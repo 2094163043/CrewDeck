@@ -1,0 +1,13 @@
+{
+  "apiType": "stageMode",
+  "buildOption": {
+    "arkOptions": {
+      "runtimeOnly": {
+        "sdkArk": "1.0.0"
+      }
+    }
+  },
+  "targetSdkVersion": "12.0.0",
+  "compatibleSdkVersion": "12.0.0",
+  "runtimeOS": "HarmonyOS"
+}

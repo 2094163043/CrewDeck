@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "TailAI 桌面端最小权限：仅远端网页、回环地址与自动更新",
+  "windows": ["main"],
+  "permissions": ["core:default", "opener:default", "notification:default", "updater:default", "allow-tailai-workbench-bridge"],
+  "remote": {
+    "urls": [
+      "https://*",
+      "https://*:*",
+      "http://127.0.0.1:*",
+      "http://localhost:*",
+      "http://(100\\.6[4-9]\\.[0-9]+\\.[0-9]+|100\\.[7-9][0-9]\\.[0-9]+\\.[0-9]+|100\\.1[01][0-9]\\.[0-9]+\\.[0-9]+|100\\.12[0-7]\\.[0-9]+\\.[0-9]+):*"
+    ]
+  }
+}

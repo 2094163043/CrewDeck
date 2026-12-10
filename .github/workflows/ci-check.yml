@@ -1,0 +1,63 @@
+name: CI 检查
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  static-and-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: JavaScript 语法
+        run: |
+          node --check clients/shared/bridge-contract/bridge-shim.js
+          node --check clients/shared/connect-ui/connect.js
+          node --check clients/scripts/sync_connect_assets.mjs
+          node --test clients/scripts/tests/*.test.js
+      - name: Python 语法与单测
+        run: |
+          python3 -m py_compile clients/shared/pc-bridge-agent/tailai_pc_agent.py clients/scripts/generate_manifest.py clients/scripts/generate_release_notes.py
+          python3 -m unittest discover -s clients/shared/pc-bridge-agent/tests -v
+          python3 -m unittest discover -s clients/scripts/tests -v
+      - name: 桌面配置与资源一致性
+        run: |
+          # clients/desktop/dist/ 被 .gitignore 忽略，首次检出需先同步生成再字节级校验。
+          node clients/scripts/sync_connect_assets.mjs
+          node clients/scripts/sync_connect_assets.mjs --check
+          git diff --exit-code clients/mobile-android/app/src/main/assets/connect clients/mobile-ios/Resources/connect clients/mobile-harmony/entry/src/main/resources/rawfile/connect
+          python3 -c "import json,pathlib; [json.loads(p.read_text()) for p in pathlib.Path('clients/desktop').rglob('*.json')]"
+          python3 -c "import pathlib; p=pathlib.Path('clients/desktop/src-tauri/icons'); assert all((p/n).stat().st_size > 100 for n in ['32x32.png','128x128.png','128x128@2x.png','icon.png','icon.ico'])"
+      - name: Hub 后端与前端基础静态检查
+        run: |
+          python3 -W error -m compileall -q app.py router.py modules/
+          node --check static/app.js
+
+  desktop-rust-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Tauri Linux 编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file libxdo-dev libssl-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust 单元测试
+        run: cargo test --manifest-path clients/desktop/src-tauri/Cargo.toml

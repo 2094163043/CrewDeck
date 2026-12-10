@@ -1,0 +1,31 @@
+# TailAI Hub 单机 / VPS 网页版一键部署配置
+# 启动：docker compose up -d
+# 查看初始管理员密码（仅首次启动生成，首次登录后自动销毁）：
+#   cat ./data/initial_admin_password.txt
+
+services:
+  tail-ai-hub:
+    build: .
+    container_name: tail-ai-hub
+    restart: unless-stopped
+    # 安全默认：仅暴露在宿主机回环地址，由 Tailscale Serve 或 Caddy 提供 HTTPS 入口
+    ports:
+      - "127.0.0.1:18880:18880"
+    environment:
+      HUB_HTTP_HOST: "0.0.0.0"
+      HUB_HTTP_PORT: "18880"
+      # password：公网/反向代理强制账号密码登录（推荐用于 Caddy 域名反代）
+      # private ：仅放行受信任内网（配合下方 HUB_ALLOWED_CIDRS 与 tailscale serve 使用）
+      HUB_ACCESS_MODE: "${HUB_ACCESS_MODE:-password}"
+      HUB_TIMEZONE: "${HUB_TIMEZONE:-Asia/Shanghai}"
+      # 可选：自定义首次管理员密码（留空则自动生成一次性密码写入 data/initial_admin_password.txt）
+      HUB_AUTH_PASSWORD: "${HUB_AUTH_PASSWORD:-}"
+      # 可选：全局上游代理，如 socks5://host.docker.internal:1080
+      HUB_UPSTREAM_PROXY: "${HUB_UPSTREAM_PROXY:-}"
+      # 若切为 private 模式并通过宿主机 tailscale serve 转发，需放行容器网桥并信任宿主机代理头：
+      # HUB_TRUST_PROXY_IPS: "172.16.0.0/12"
+      # HUB_ALLOWED_CIDRS: "172.16.0.0/12"
+    volumes:
+      - ./data:/app/data
+      - ./workspaces:/app/workspaces
+      - ./home:/app/home

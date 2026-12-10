@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f7f5f0">
+  <title>选择 TailAI 工作台</title>
+  <link rel="stylesheet" href="./connect.css">
+  <script src="./theme-init.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 52 52" width="52" height="52" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="brand-bg" x1="7" y1="3" x2="45" y2="50" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#17233B"/>
+              <stop offset="0.55" stop-color="#0C1425"/>
+              <stop offset="1" stop-color="#070D19"/>
+            </linearGradient>
+            <linearGradient id="brand-gold" x1="18" y1="12" x2="35" y2="40" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#FFF0B8"/>
+              <stop offset="0.45" stop-color="#E8BE62"/>
+              <stop offset="1" stop-color="#B97E27"/>
+            </linearGradient>
+            <linearGradient id="orbit-warm" x1="9" y1="18" x2="42" y2="35" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#F5D58B"/>
+              <stop offset="1" stop-color="#B98232"/>
+            </linearGradient>
+            <linearGradient id="orbit-ice" x1="12" y1="36" x2="41" y2="17" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#8FD8FF"/>
+              <stop offset="1" stop-color="#4D8EC9"/>
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="50" height="50" rx="15" fill="url(#brand-bg)" stroke="#35435B" stroke-width="1"/>
+          <ellipse cx="26" cy="26" rx="19" ry="7.2" transform="rotate(-31 26 26)" stroke="url(#orbit-warm)" stroke-width="1.5"/>
+          <ellipse cx="26" cy="26" rx="19" ry="7.2" transform="rotate(31 26 26)" stroke="url(#orbit-ice)" stroke-width="1.5"/>
+          <path d="M26 9.5C27.2 19.4 30.8 23.1 42.5 26C30.8 28.4 27.2 32.1 26 42.5C24.8 32.1 21.2 28.4 9.5 26C21.2 23.1 24.8 19.4 26 9.5Z" fill="url(#brand-gold)"/>
+          <path d="M26 18.2C26.7 22.5 28.4 24.2 33.8 26C28.4 27.3 26.7 29.1 26 33.8C25.3 29.1 23.6 27.3 18.2 26C23.6 24.2 25.3 22.5 26 18.2Z" fill="#FFFBEB" fill-opacity="0.94"/>
+          <circle cx="10.8" cy="17.2" r="1.7" fill="#FFF0B8"/>
+          <circle cx="41.4" cy="34.8" r="1.5" fill="#9BDCFF"/>
+        </svg>
+      </div>
+      <h1>切换工作台</h1>
+      <p class="subtitle">在本机与远程 VPS 之间切换。</p>
+    </header>
+
+    <section id="update-banner" class="update-banner" aria-live="polite" hidden>
+      <div class="update-copy">
+        <strong id="update-title">发现新版本</strong>
+        <p id="update-notes" class="update-notes"></p>
+        <p id="update-error" class="update-error" role="alert" hidden></p>
+        <a id="update-manual" class="update-manual" href="#" target="_blank" rel="noopener noreferrer" hidden>手动下载更新</a>
+        <div id="update-progress" class="update-progress" hidden><span id="update-progress-bar"></span></div>
+      </div>
+      <div class="update-actions">
+        <button id="update-install" class="button primary" type="button">立即更新</button>
+        <button id="update-dismiss" class="icon-button" type="button" aria-label="关闭更新提示">×</button>
+      </div>
+    </section>
+
+    <div id="page-error" class="error-banner" role="alert" hidden>
+      <span id="page-error-text"></span>
+      <button id="close-page-error" class="icon-button small" type="button" aria-label="关闭错误提示">×</button>
+    </div>
+
+    <section class="panel" aria-labelledby="servers-title">
+      <div class="section-head">
+        <h2 id="servers-title">选择工作台</h2>
+        <button id="add-server" class="button secondary" type="button">＋ 连接远程 VPS</button>
+      </div>
+      <div id="startup-options" class="startup-options">
+        <article class="startup-card">
+          <span class="startup-label">本机</span>
+          <h3>使用本机工作台</h3>
+          <p>使用本机内置引擎直接运行本地 CLI，无需另外部署服务器。</p>
+          <button id="start-local" class="button primary startup-action" type="button">使用本机工作台</button>
+        </article>
+        <article class="startup-card">
+          <span class="startup-label">远程</span>
+          <h3>连接远程 VPS 工作台</h3>
+          <p>连接已部署的远程 TailAI Hub 服务器，随时继续你的工作。</p>
+          <button id="start-remote" class="button secondary startup-action" type="button">连接远程 VPS 工作台</button>
+        </article>
+      </div>
+      <div id="quick-local" class="quick-local" hidden>
+        <div>
+          <strong>使用本机工作台</strong>
+          <p>一键切回内置引擎，无需重复填写地址。</p>
+        </div>
+        <button id="switch-local" class="button secondary" type="button">使用本机工作台</button>
+      </div>
+      <div id="saved-servers">
+        <div id="server-list" class="server-list" aria-live="polite"></div>
+        <div id="empty" class="empty" hidden>
+          <p>暂时没有连接方式。</p>
+          <button id="restore-defaults" class="button secondary" type="button">恢复默认入口</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="editor" class="panel editor" aria-labelledby="editor-title" hidden>
+      <div class="section-head">
+        <h2 id="editor-title">添加连接方式</h2>
+        <button id="close-editor" class="icon-button" type="button" aria-label="关闭编辑面板">×</button>
+      </div>
+      <form id="server-form" novalidate>
+        <div class="mode-field">
+          <span class="field-label">连接类型</span>
+          <div class="mode-switch" role="group" aria-label="连接类型">
+            <button class="mode-button active" type="button" data-mode="vps" aria-pressed="true">远程 VPS</button>
+            <button class="mode-button" type="button" data-mode="local" aria-pressed="false">本机服务</button>
+          </div>
+        </div>
+        <label for="server-name">显示名称</label>
+        <input id="server-name" name="name" type="text" maxlength="60" placeholder="例如：远程 VPS 工作台" required autocomplete="off">
+        <label for="server-url">连接地址</label>
+        <input id="server-url" name="url" type="text" inputmode="url" placeholder="https://hub.example.com" required autocomplete="off" spellcheck="false">
+        <p id="mode-hint" class="hint">填写你自己部署的 TailAI Hub 服务器地址，例如 https://hub.example.com 或 http://100.x.x.x:18880</p>
+        <div class="actions">
+          <button id="delete-server" class="button dangerGhost delete-button" type="button" hidden>删除</button>
+          <div class="action-spacer"></div>
+          <button id="cancel-edit" class="button ghost" type="button">取消</button>
+          <button id="save-server" class="button primary" type="submit">保存</button>
+        </div>
+      </form>
+    </section>
+
+    <footer id="native-status" class="footer">
+      <span id="native-version">网页预览</span>
+      <button id="check-update" class="button update-check" type="button" hidden>检查更新</button>
+    </footer>
+  </main>
+  <script src="./connect.js"></script>
+</body>
+</html>

@@ -1,0 +1,352 @@
+import hashlib
+import json
+import multiprocessing
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from modules import subagent_snapshot as ss
+
+
+@pytest.fixture
+def ws(tmp_path):
+    root = tmp_path / 'workspace'
+    root.mkdir()
+    return root
+
+
+def capture(ws, **kwargs):
+    return ss.capture_run_baseline(str(ws), 'run-1', snap_root=ws.parent / 'snapshots', **kwargs)
+
+
+def git(ws, *args):
+    subprocess.run(['git', '-C', ws, *args], check=True, capture_output=True)
+
+
+def test_paths(ws):
+    assert ss.normalize_allowed_paths(str(ws), ['./lib/', 'lib', '', str(ws / 'safe/a'), 'b\\c']) == ['lib', 'safe/a', 'b/c']
+    assert ss.normalize_allowed_paths(str(ws), ' , ./a, a, ./b/') == ['a', 'b']
+    assert ss.is_path_allowed('lib', ['lib']) and ss.is_path_allowed('lib/a', ['lib'])
+    assert not ss.is_path_allowed('library/a', ['lib'])
+    assert ss.is_path_allowed('library/a', [])
+    (ws / 'link').symlink_to(ws.parent, target_is_directory=True)
+    (ws / 'meta').symlink_to(ws / '.git')
+    for unsafe in ('a/../a', '../x', str(ws.parent), '.git', './.git/config', 'link/x', 'link/workspace', 'meta/config', 'C:\\tmp\\file'):
+        with pytest.raises(ValueError):
+            ss.normalize_allowed_paths(str(ws), unsafe)
+
+
+def test_storage(ws, tmp_path, monkeypatch):
+    db = SimpleNamespace(db_path=tmp_path / 'fake.db')
+    assert ss.default_storage_root('subagent_snaps', db) == tmp_path / 'subagent_snaps'
+    monkeypatch.setenv('PYTEST_CURRENT_TEST', '')
+    assert ss.default_storage_root('subagent_locks') == Path(tempfile.gettempdir()) / 'tailai_subagent_locks'
+    monkeypatch.delenv('PYTEST_CURRENT_TEST')
+    assert ss.default_storage_root('subagent_locks') == ss.DATA_DIR / 'subagent_locks'
+    with pytest.raises(ValueError):
+        ss.capture_run_baseline(str(ws), 'run', snap_root=ws / 'snaps')
+    with pytest.raises(ValueError):
+        with ss.acquire_workspace_write_lock(str(ws), lock_root=ws):
+            pass
+    with pytest.raises(ValueError):
+        ss.capture_run_baseline(str(ws), '../escape', snap_root=tmp_path)
+    assert not list(ws.iterdir())
+
+
+def test_service_root_storage_and_runtime_dirs(ws, tmp_path, monkeypatch):
+    monkeypatch.setattr(ss, 'DATA_DIR', ws / 'data')
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    monkeypatch.delenv('PYTEST_CURRENT_TEST')
+    git(ws, 'init')
+    for rel in ('data', 'home', 'logs', 'src/data'):
+        (ws / rel).mkdir(parents=True)
+        (ws / rel / 'file').touch()
+    (ws / 'alias').symlink_to(ws / 'data/file')
+    db = SimpleNamespace(db_path=ws / 'data/test.db')
+    for kind in ('subagent_snaps', 'subagent_locks'):
+        assert ss.default_storage_root(kind, db, ws) == tmp_path / f'tailai_{kind}'
+    with ss.acquire_workspace_write_lock(str(ws)):
+        assert ss.is_workspace_write_locked(str(ws), tmp_path / 'tailai_subagent_locks')
+        base = ss.capture_run_baseline(str(ws), 'example', allowed_paths=['home', 'data/file'])
+    assert Path(base['snap_dir']) == tmp_path / 'tailai_subagent_snaps/example'
+    assert set(base['files']) == {'src/data/file'}
+
+
+def _check_lock(ws, lock_root, pipe):
+    busy = ss.is_workspace_write_locked(ws, lock_root)
+    try:
+        with ss.acquire_workspace_write_lock(ws, 'child', lock_root):
+            pass
+    except ValueError as exc:
+        pipe.send((busy, str(exc)))
+    else:
+        pipe.send((busy, ''))
+
+
+def test_interprocess_lock(ws, tmp_path):
+    storage = tmp_path / 'locks'
+    assert not ss.is_workspace_write_locked(str(ws), storage)
+    alias = tmp_path / 'alias'
+    alias.symlink_to(ws)
+    with pytest.raises(RuntimeError):
+        with ss.acquire_workspace_write_lock(str(ws), 'round1', storage):
+            ctx = multiprocessing.get_context('spawn')
+            reader, writer = ctx.Pipe(False)
+            worker = ctx.Process(target=_check_lock, args=(str(alias), storage, writer))
+            worker.start()
+            worker.join(10)
+            assert worker.exitcode == 0
+            assert reader.recv() == (True, '当前工作区已有写模式子代理正在执行，请等待完成或改用只读模式')
+            name = hashlib.sha256(os.fsencode(ws)).hexdigest() + '.locks'
+            active, = (storage / name).glob('[!.]*.lock')
+            meta = json.loads(active.read_text())
+            assert meta['allowed_paths'] == []
+            assert meta['run_id'] == 'round1' and meta['pid'] == os.getpid() and meta['ts'] > 0
+            raise RuntimeError
+    assert not ss.is_workspace_write_locked(str(alias), storage)
+    with ss.acquire_workspace_write_lock(str(ws), lock_root=storage):
+        assert ss.is_workspace_write_locked(str(ws), storage)
+
+
+def _hold_scoped_lock(ws, storage, scope, ready, release):
+    with ss.acquire_workspace_write_lock(ws, scope, storage, allowed_paths=[scope]):
+        ready.set()
+        assert release.wait(30)
+
+
+def test_disjoint_interprocess_locks(ws, tmp_path):
+    storage = tmp_path / 'locks'
+    ctx = multiprocessing.get_context('spawn')
+    release = ctx.Event()
+    workers = []
+    try:
+        for scope in ('dir_a', 'dir_b'):
+            ready = ctx.Event()
+            worker = ctx.Process(target=_hold_scoped_lock, args=(str(ws), storage, scope, ready, release))
+            worker.start()
+            workers.append(worker)
+            assert ready.wait(10)
+        for targets in (['dir_a/sub'], 'dir_b', None):
+            assert ss.is_workspace_write_locked(str(ws), storage, target_paths=targets)
+            with pytest.raises(ValueError, match='已有写模式子代理'):
+                with ss.acquire_workspace_write_lock(str(ws), lock_root=storage, allowed_paths=targets):
+                    pytest.fail('重叠的写锁不应获取成功')
+        assert not ss.is_workspace_write_locked(str(ws), storage, target_paths='dir_ab')
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(10)
+    assert all(worker.exitcode == 0 for worker in workers)
+    assert not ss.is_workspace_write_locked(str(ws), storage)
+
+
+def test_git_net_changes(ws):
+    git(ws, 'init')
+    for name in ('prior', 'changed'):
+        (ws / name).write_text('committed\n')
+    git(ws, 'add', '.')
+    git(ws, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-m', 'first')
+    for name in ('prior', 'changed'):
+        (ws / name).write_text('before run\n')
+    base = capture(ws)
+    assert base['is_git'] and base['head']
+    (ws / 'changed').write_text('after run\n')
+    git(ws, 'add', 'changed')
+    git(ws, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-m', 'second')
+    result = ss.collect_run_changes(str(ws), base)
+    assert result['changed_files'] == ['changed']
+    assert result['head_changed'] and 'HEAD' in result['summary']
+    diff = result['diff_excerpt']
+    assert '--- a/changed' in diff and '+++ b/changed' in diff
+    assert '-before run\n+after run' in diff and 'committed' not in diff
+
+
+@pytest.mark.parametrize('secret', ['sk-' + 'A' * 20, 'AIza' + 'b' * 35, 'ghp_' + 'c' * 36, '-----BEGIN OPENSSH PRIVATE KEY-----'])
+def test_non_git_diff_and_warnings(ws, secret):
+    (ws / 'allowed').mkdir()
+    (ws / 'allowed/key').write_text(secret + '\n')
+    base = capture(ws, allowed_paths=['allowed'])
+    (ws / 'allowed/key').write_text('removed key\n')
+    (ws / 'other').write_text(secret + '\n')
+    result = ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'])
+    assert result['changed_files'] == ['allowed/key', 'other']
+    assert result['out_of_scope_files'] == result['secret_warning_files'] == ['other']
+    assert result['diff_excerpt'] == '' and '警告' in result['summary']
+    ok, bad = result['file_changes']
+    assert ok['added_lines'] == ok['removed_lines'] == 1 and not ok['warnings']
+    assert bad['added_lines'] == 1 and bad['removed_lines'] == 0
+    assert bad['warnings'] == ['超出允许修改路径', '疑似硬编码密钥或私钥']
+    assert '+' + secret in bad['diff_text']
+    assert '-'+secret not in ss.inspect_run_change([ok, bad], './other')
+    assert ss.inspect_run_change([ok, bad], max_chars=17) == ok['diff_text'][:17]
+    assert '未找到' in ss.inspect_run_change([ok, bad], 'missing')
+
+
+def test_read_only(ws, monkeypatch):
+    monkeypatch.setattr(ss, '_candidates', lambda *args: pytest.fail('不应扫描工作区'))
+    base = capture(ws, read_only=True)
+    assert base == dict(read_only=True, is_git=False, head='', snap_dir='', files={})
+    assert not (ws.parent / 'snapshots').exists()
+    for baseline in (base, {}):
+        result = ss.collect_run_changes(str(ws), baseline)
+        assert not any(result.values())
+
+
+def test_safe_rollback(ws):
+    (ws / 'edit').write_bytes(b'old\r\n')
+    (ws / 'del.png').write_bytes(b'\x00\xff')
+    base = capture(ws)
+    (ws / 'del.png').unlink()
+    (ws / 'edit').write_bytes(b'new')
+    (ws / 'add').touch()
+    added, deleted, modified = ss.collect_run_changes(str(ws), base)['file_changes']
+    assert [item['change_type'] for item in (added, deleted, modified)] == ['added', 'deleted', 'modified']
+    assert deleted['diff_text'] == '[二进制文件变更]' and deleted['after_sha256'] == ''
+    for item in (added, deleted, modified):
+        path = ws / item['path']
+        previous = path.read_bytes() if path.exists() else None
+        path.write_bytes(b'human')
+        assert ss.revert_single_file(str(ws), item) == dict(ok=False, path=item['path'], error='文件在本轮结束后已被修改，已拒绝覆盖以保护新改动')
+        assert path.read_bytes() == b'human'
+        if previous is None:
+            path.unlink()
+        else:
+            path.write_bytes(previous)
+        res = ss.revert_single_file(str(ws), item)
+        assert res['ok'] and res['action'] == ('restored' if item['pre_exists'] else 'deleted')
+        assert ss.revert_single_file(str(ws), dict(item, reverted=True))['already_reverted']
+    assert (ws / 'del.png').read_bytes() == b'\x00\xff' and (ws / 'edit').read_bytes() == b'old\r\n'
+    assert not (ws / 'add').exists()
+
+
+def test_limits_and_links(ws):
+    outside = ws.parent / 'outside'
+    outside.write_text('private')
+    (ws / 'link').symlink_to(outside)
+    (ws / 'big').write_bytes(b'x' * (1024 * 1024 + 1))
+    base = capture(ws)
+    assert set(base['files']) == {'big'} and not base['files']['big']['pre_snap_file']
+    (ws / 'big').write_text('new')
+    item, = ss.collect_run_changes(str(ws), base)['file_changes']
+    assert not ss.revert_single_file(str(ws), item)['ok'] and (ws / 'big').read_text() == 'new'
+    for path in ('link', '../outside', str(outside), '.git/config'):
+        assert not ss.revert_single_file(str(ws), dict(item, path=path, reverted=True))['ok']
+    assert outside.read_text() == 'private'
+    for i in range(32):
+        (ws / f'f-{i:02d}').touch()
+    result = ss.collect_run_changes(str(ws), base)
+    assert result['changed_files'] == ['big'] + [f'f-{i:02d}' for i in range(29)]
+    assert '33' in result['summary']
+
+
+def test_depth_size_and_display_boundaries(ws):
+    deep = ws / 'a/b/c/d/e/f'
+    deep.mkdir(parents=True)
+    (deep / 'outside_depth').touch()
+    (deep / 'specified').touch()
+    skipped = ws / 'node_modules'
+    skipped.mkdir()
+    (skipped / 'ignored').touch()
+    (ws / 'font.WOFF2').write_bytes(b'x' * (1024 * 1024))
+    rules = ['a/b/c/d/e/f/specified']
+    base = capture(ws, allowed_paths=rules)
+    assert sorted(base['files']) == rules + ['font.WOFF2']
+    font = base['files']['font.WOFF2']
+    assert font['is_binary'] and Path(font['pre_snap_file']).stat().st_size == font['size'] == 1024 * 1024
+    (deep / 'specified').write_text('line\n' * 6000 + 'ghp_' + 'x' * 36 + '\n')
+    result = ss.collect_run_changes(str(ws), base, allowed_paths=rules)
+    item, = result['file_changes']
+    assert item['added_lines'] == 6001 and len(item['diff_text']) == 24000
+    assert item['secret_warning'] and not item['out_of_scope']
+
+
+def test_saturated_scan_does_not_offer_to_delete_existing_file(ws, monkeypatch):
+    monkeypatch.setattr(ss, '_LIMIT', 2)
+    for name in ('a', 'b', 'c'):
+        (ws / name).touch()
+    base = capture(ws)
+    (ws / 'a').unlink()
+    result = ss.collect_run_changes(str(ws), base)
+    assert result['changed_files'] == ['a'] and '上限' in result['summary']
+
+
+def test_tmp_snapshot_uses_compact_ttl(tmp_path, monkeypatch):
+    tmp_root = tmp_path / 'tmp'
+    tmp_root.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_root))
+    monkeypatch.setenv('HUB_SUBAGENT_SNAP_TTL_SEC', '1000')
+    monkeypatch.setenv('HUB_TMP_SUBAGENT_SNAP_TTL_SEC', '100')
+    snap_root = tmp_root / 'snapshots'
+    expired = snap_root / 'expired'
+    recent = snap_root / 'recent'
+    persistent = tmp_path / 'persistent'
+    persistent_expired = persistent / 'expired'
+    for directory in (expired, recent, persistent_expired):
+        directory.mkdir(parents=True)
+    old_time = time.time() - 500
+    os.utime(expired, (old_time, old_time))
+    os.utime(persistent_expired, (old_time, old_time))
+    assert ss.prune_expired_snapshots(snap_root, force=True) == 1
+    assert not expired.exists() and recent.exists()
+    assert ss.prune_expired_snapshots(persistent, force=True) == 0
+    assert persistent_expired.exists()
+
+
+def test_snapshot_ttl_env_overrides(tmp_path, monkeypatch):
+    tmp_root = tmp_path / 'tmp'
+    tmp_root.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_root))
+    monkeypatch.setenv('HUB_SUBAGENT_SNAP_TTL_SEC', '100')
+    monkeypatch.setenv('HUB_TMP_SUBAGENT_SNAP_TTL_SEC', '1000')
+    snap_root = tmp_root / 'snapshots'
+    tmp_expired = snap_root / 'expired'
+    persistent = tmp_path / 'persistent'
+    persistent_expired = persistent / 'expired'
+    tmp_expired.mkdir(parents=True)
+    persistent_expired.mkdir(parents=True)
+    old_time = time.time() - 500
+    os.utime(tmp_expired, (old_time, old_time))
+    os.utime(persistent_expired, (old_time, old_time))
+    assert ss.prune_expired_snapshots(snap_root, force=True) == 0
+    assert tmp_expired.exists()
+    assert ss.prune_expired_snapshots(persistent, force=True) == 1
+    assert not persistent_expired.exists()
+
+
+def test_collect_without_changes_removes_empty_snapshot_dir(ws):
+    (ws / 'same').write_text('unchanged\n')
+    base = capture(ws)
+    snap_dir = Path(base['snap_dir'])
+    assert snap_dir.is_dir() and any(snap_dir.iterdir())
+    result = ss.collect_run_changes(str(ws), base)
+    assert result['changed_files'] == []
+    assert not snap_dir.exists()
+    assert base['files']['same']['pre_snap_file'] == ''
+
+
+def test_unreadable_file_permission_scope(ws, monkeypatch):
+    # 白名单外的无读权限文件应跳过，命中白名单时则向上抛出。
+    blocked = ws / 'blocked'
+    blocked.write_text('private\n')
+    fingerprint = ss._fingerprint
+
+    def deny_blocked(path, *args, **kwargs):
+        if Path(path) == blocked:
+            raise PermissionError('denied')
+        return fingerprint(path, *args, **kwargs)
+
+    monkeypatch.setattr(ss, '_fingerprint', deny_blocked)
+    base = ss.capture_run_baseline(str(ws), 'outside', allowed_paths=['allowed'],
+                                   snap_root=ws.parent / 'snapshots-outside')
+    assert 'blocked' not in base['files']
+    assert ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'])['changed_files'] == []
+    with pytest.raises(PermissionError):
+        ss.capture_run_baseline(str(ws), 'blocked', allowed_paths=['blocked'],
+                                snap_root=ws.parent / 'snapshots-blocked')
+    with pytest.raises(PermissionError):
+        ss.collect_run_changes(str(ws), base, allowed_paths=['blocked'])

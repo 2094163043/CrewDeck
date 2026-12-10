@@ -1,0 +1,618 @@
+"""外部 CLI 发现、启停管理与最小 ACP/Headless 调用封装。
+
+本模块只负责“发现与接入”，不替代现有核心引擎 runner。
+所有子进程均通过 asyncio.create_subprocess_exec 启动，不经过 shell。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from .config import APP_ROOT, ENGINE_SPECS, HOME_DIR, get_default_direct_exit_id, merge_exits
+from . import cli_platform
+from .custom_providers import get_custom_provider, upsert_custom_provider
+
+DISCOVERY_SETTING_KEY = "discovered_cli_registry_v1"
+BUILTIN_AGENT_ID = "builtin_agent"
+
+_CLI_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_BINARY_RE = re.compile(r"^[A-Za-z0-9_./:@+\-]+$")
+_ACP_MARK_RE = re.compile(r"(?<![a-z])acp(?![a-z])|agent[- ]client[- ]protocol")
+_SCAN_TTL = 30.0
+_PROBE_TIMEOUT = 1.1
+_SCAN_CACHE: dict[tuple[str, ...], tuple[float, dict[str, dict[str, Any]]]] = {}
+
+
+class _TurnAborted(Exception):
+    """调用方取消当前 CLI 轮次。"""
+
+
+def _c(cli_id: str, name: str, vendor: str, binaries: list[str], tier: str, protocol: str,
+       headless_args: list[str], acp_args: list[str], homepage: str, description: str) -> dict[str, Any]:
+    return dict(id=cli_id, name=name, vendor=vendor, binaries=binaries, tier=tier,
+                protocol=protocol, headless_args=headless_args, acp_args=acp_args,
+                homepage=homepage, description=description)
+
+
+# 25 项内置目录：11 个核心引擎 + 14 个可发现外部 CLI。
+CLI_CATALOG: tuple[dict[str, Any], ...] = (
+    _c("agy", "AGY (Gemini)", "Google Antigravity", ["agy"], "core", "headless", [], [], "https://antigravity.google", "Google Antigravity 智能体 CLI"),
+    _c("codex", "Codex", "OpenAI", ["codex"], "core", "headless", [], [], "https://github.com/openai/codex", "OpenAI Codex 编程智能体"),
+    _c("claude", "Claude Code", "Anthropic", ["claude"], "core", "headless", [], [], "https://github.com/anthropics/claude-code", "Anthropic Claude Code"),
+    _c("droid", "Factory Droid", "Factory", ["droid"], "core", "headless", [], [], "https://factory.ai", "Factory Droid 工程智能体"),
+    _c("kimi", "Kimi Code", "Moonshot AI", ["kimi"], "core", "headless", [], [], "https://github.com/MoonshotAI/kimi-cli", "Moonshot Kimi 编程 CLI"),
+    _c("glm", "GLM Coding", "智谱 AI", ["glm"], "core", "headless", [], [], "https://z.ai", "智谱 GLM Coding Plan"),
+    _c("workbuddy", "WorkBuddy", "腾讯", ["workbuddy"], "core", "headless", [], [], "", "腾讯 WorkBuddy CLI"),
+    _c("muse", "Meta Muse", "Meta", ["muse"], "core", "headless", [], [], "", "Meta Muse Code CLI"),
+    _c("pi", "Pi Coding Agent", "Pi", ["pi"], "core", "headless", [], [], "", "Pi 原生编程智能体"),
+    _c("openclaw", "OpenClaw", "OpenClaw", ["openclaw"], "core", "headless", [], [], "https://openclaw.ai", "OpenClaw 嵌入式智能体"),
+    _c("deepseek", "DeepSeek Harness", "DeepSeek", ["dsh"], "core", "acp", [], [], "https://api-docs.deepseek.com", "DeepSeek 官方 Harness CLI（dsh）"),
+    _c("qwen", "Qwen Code", "阿里云", ["qwen"], "discovered", "acp", ["-p"], ["--acp"], "https://github.com/QwenLM/qwen-code", "通义千问编程 CLI"),
+    _c("opencode", "OpenCode", "SST", ["opencode"], "discovered", "acp", ["run"], ["acp"], "https://opencode.ai", "开源终端编程智能体"),
+    _c("goose", "Goose", "Block", ["goose"], "discovered", "acp", ["run", "-t"], ["acp"], "https://block.github.io/goose", "Block 开源 AI 智能体"),
+    _c("gemini", "Gemini CLI", "Google", ["gemini"], "discovered", "headless", ["-p"], [], "https://github.com/google-gemini/gemini-cli", "Google Gemini 终端智能体"),
+    _c("cursor-agent", "Cursor Agent", "Cursor", ["cursor-agent"], "discovered", "headless", ["-p"], [], "https://cursor.com/cli", "Cursor 命令行智能体"),
+    _c("copilot", "GitHub Copilot CLI", "GitHub", ["copilot"], "discovered", "headless", ["-p"], [], "https://github.com/github/copilot-cli", "GitHub Copilot 终端助手"),
+    _c("aider", "Aider", "Aider", ["aider"], "discovered", "headless", ["--message"], [], "https://aider.chat", "结对编程命令行工具"),
+    _c("hermes", "Hermes", "Nous Research", ["hermes"], "discovered", "headless", ["-p"], [], "", "Hermes 智能体 CLI"),
+    _c("auggie", "Auggie", "Augment Code", ["auggie"], "discovered", "headless", ["-p"], [], "https://www.augmentcode.com", "Augment Code CLI"),
+    _c("qoder", "Qoder", "Qoder", ["qoder"], "discovered", "headless", ["-p"], [], "https://qoder.com", "Qoder 编程智能体"),
+    _c("vibe", "Mistral Vibe", "Mistral AI", ["vibe"], "discovered", "headless", ["-p"], [], "https://github.com/mistralai/mistral-vibe", "Mistral Vibe CLI"),
+    _c("amp", "Amp", "Sourcegraph", ["amp"], "discovered", "headless", ["-p"], [], "https://ampcode.com", "Sourcegraph Amp 智能体"),
+    _c("cline", "Cline", "Cline", ["cline"], "discovered", "headless", ["-p"], [], "https://cline.bot", "Cline 命令行智能体"),
+    _c("kiro", "Kiro", "AWS", ["kiro"], "discovered", "headless", ["-p"], [], "https://kiro.dev", "AWS Kiro 智能体 CLI"),
+)
+
+# 公网主流 OpenAI 兼容预设；仅保存配置，不包含明文密钥。
+BUILTIN_AGENT_PRESETS: tuple[dict[str, Any], ...] = (
+    dict(id="openai", name="OpenAI", base_url="https://api.openai.com/v1",
+         models=["gpt-5.4", "gpt-5.4-mini"], default_model="gpt-5.4", description="OpenAI 官方 API"),
+    dict(id="deepseek", name="DeepSeek", base_url="https://api.deepseek.com/v1",
+         models=["deepseek-chat", "deepseek-reasoner"], default_model="deepseek-chat", description="DeepSeek 官方 API"),
+    dict(id="openrouter", name="OpenRouter", base_url="https://openrouter.ai/api/v1",
+         models=["openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro"],
+         default_model="openai/gpt-5.4", description="OpenRouter 聚合路由"),
+    dict(id="anthropic_compat", name="Anthropic (OpenAI 兼容)", base_url="https://api.anthropic.com/v1",
+         models=["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+         default_model="claude-sonnet-4-6", description="Anthropic OpenAI 兼容端点"),
+    dict(id="siliconflow", name="硅基流动", base_url="https://api.siliconflow.cn/v1",
+         models=["deepseek-ai/DeepSeek-V3.2", "Qwen/Qwen3.5-235B-A22B"],
+         default_model="deepseek-ai/DeepSeek-V3.2", description="SiliconFlow 模型广场"),
+    dict(id="gemini_openai", name="Gemini (OpenAI 兼容)", base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+         models=["gemini-2.5-pro", "gemini-2.5-flash"], default_model="gemini-2.5-pro", description="Google Gemini 兼容端点"),
+    dict(id="moonshot", name="Moonshot Kimi", base_url="https://api.moonshot.cn/v1",
+         models=["kimi-k2.5", "kimi-k2-thinking"], default_model="kimi-k2.5", description="Moonshot 开放平台"),
+    dict(id="zhipu", name="智谱 GLM", base_url="https://open.bigmodel.cn/api/paas/v4",
+         models=["glm-5.3", "glm-4.7"], default_model="glm-5.3", description="智谱开放平台"),
+)
+
+
+def _exits() -> dict[str, dict[str, Any]]:
+    try:
+        return merge_exits()
+    except (ValueError, OSError):
+        return {}
+
+
+def _pick_exit(value: Any, exits: dict[str, dict[str, Any]] | None = None) -> str:
+    """校验出口；auto、空值或已失效出口回退默认直连。"""
+    exits = _exits() if exits is None else exits
+    candidate = str(value or "").strip()
+    if candidate and candidate != "auto" and candidate in exits:
+        return candidate
+    return get_default_direct_exit_id(exits or None)
+
+
+def _state(db: Any) -> dict[str, Any]:
+    raw = db.get_setting(DISCOVERY_SETTING_KEY) if db is not None else None
+    raw = raw if isinstance(raw, dict) else {}
+    enabled = raw.get("enabled") if isinstance(raw.get("enabled"), dict) else {}
+    exits = raw.get("exits") if isinstance(raw.get("exits"), dict) else {}
+    custom = raw.get("custom_clis") if isinstance(raw.get("custom_clis"), list) else []
+    return {"enabled": dict(enabled), "exits": dict(exits),
+            "custom_clis": [dict(x) for x in custom if isinstance(x, dict) and x.get("id")]}
+
+
+def _save_state(db: Any, state: dict[str, Any]) -> None:
+    db.set_setting(DISCOVERY_SETTING_KEY, state)
+
+
+def _search_dirs(extra_search_dirs: list[str] | None = None) -> list[str]:
+    separator = ";" if cli_platform.is_windows_platform() else os.pathsep
+    dirs = cli_platform.build_cli_search_path(home=HOME_DIR).split(separator)
+    for path in extra_search_dirs or []:
+        text = str(path)
+        if text and text not in dirs:
+            dirs.append(text)
+    return dirs
+
+
+def _is_exec_file(path: Path) -> bool:
+    """判断可执行普通文件；无权限目录等 OSError 按不存在处理。"""
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _resolve_binary(name: Any, dirs: list[str]) -> str:
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    if os.sep in text or (os.altsep and os.altsep in text):
+        path = Path(text).expanduser()
+        return str(path) if _is_exec_file(path) else ""
+    for directory in dirs:
+        path = Path(directory) / text
+        if _is_exec_file(path):
+            return str(path)
+    return cli_platform.resolve_cli_binary(text, extra_dirs=dirs) or ""
+
+
+def _probe_text(binary: str, flag: str) -> str:
+    try:
+        env = cli_platform.ensure_runner_env(os.environ.copy(), default_home=HOME_DIR)
+        proc = subprocess.run(cli_platform.prepare_subprocess_command([binary, flag], env=env),
+                              capture_output=True, text=True, errors="replace", env=env,
+                              timeout=_PROBE_TIMEOUT, stdin=subprocess.DEVNULL, check=False,
+                              **cli_platform.subprocess_kwargs())
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return ((proc.stdout or "") + (proc.stderr or "")).strip()
+
+
+def _probe(binary: str) -> dict[str, Any]:
+    """短超时探测版本与帮助，帮助中出现 acp 标记即视为支持 ACP。"""
+    version_text = _probe_text(binary, "--version")
+    version = version_text.splitlines()[0][:120] if version_text else ""
+    help_text = _probe_text(binary, "--help").lower()
+    return {"version": version, "acp": bool(_ACP_MARK_RE.search(help_text))}
+
+
+def _detect(dirs: list[str], force: bool) -> dict[str, dict[str, Any]]:
+    key = tuple(dirs)
+    now = time.time()
+    cached = _SCAN_CACHE.get(key)
+    if not force and cached and now - cached[0] <= _SCAN_TTL:
+        return cached[1]
+    found: dict[str, dict[str, Any]] = {}
+    for item in CLI_CATALOG:
+        if item["tier"] != "discovered":
+            continue
+        binary = ""
+        for name in item["binaries"]:
+            binary = _resolve_binary(name, dirs)
+            if binary:
+                break
+        info: dict[str, Any] = {"installed": bool(binary), "binary_path": binary,
+                                "version": "", "acp": False}
+        if binary:
+            info.update(_probe(binary))
+        found[item["id"]] = info
+    _SCAN_CACHE[key] = (now, found)
+    return found
+
+
+def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = None,
+                         force: bool = False) -> dict[str, Any]:
+    """扫描外部 CLI，合并自定义项与启停状态；探测结果缓存 30 秒。"""
+    dirs = _search_dirs(extra_search_dirs)
+    detected = _detect(dirs, force)
+    state = _state(db)
+    exits = _exits()
+    fallback = get_default_direct_exit_id(exits or None)
+    items: list[dict[str, Any]] = []
+    core_count = discovered_count = installed_count = 0
+    for spec in CLI_CATALOG:
+        row = dict(spec)
+        if spec["tier"] == "core":
+            core_count += 1
+            engine = ENGINE_SPECS.get(spec["id"]) or {}
+            binary = _resolve_binary(engine.get("binary") or spec["binaries"][0], dirs)
+            row.update(installed=bool(binary), binary_path=binary, version="", acp=False,
+                       enabled=True, default_exit=str(engine.get("default_exit") or fallback),
+                       source="catalog")
+        else:
+            discovered_count += 1
+            info = detected.get(spec["id"]) or {"installed": False, "binary_path": "", "version": "", "acp": False}
+            row.update(info)
+            row["enabled"] = bool(state["enabled"].get(spec["id"], False))
+            stored = state["exits"].get(spec["id"])
+            row["default_exit"] = stored if stored in exits else fallback
+            row["source"] = "catalog"
+            if row["installed"]:
+                installed_count += 1
+        items.append(row)
+    custom_clis = [_custom_row(rec, dirs, state) for rec in state["custom_clis"]]
+    return {"core_count": core_count, "discovered_count": discovered_count,
+            "installed_count": installed_count, "items": items,
+            "custom_clis": custom_clis, "scanned_at": time.time()}
+
+
+def _custom_row(rec: dict[str, Any], dirs: list[str], state: dict[str, Any]) -> dict[str, Any]:
+    binary = str(rec.get("binary") or "")
+    path = _resolve_binary(binary, dirs)
+    protocol = str(rec.get("protocol") or "headless")
+    row = dict(rec)
+    row.update(tier="custom", binaries=[binary], installed=bool(path), binary_path=path,
+               enabled=bool(state["enabled"].get(rec["id"], True)),
+               default_exit=_pick_exit(state["exits"].get(rec["id"]), None),
+               headless_args=list(rec.get("args_template") or []),
+               acp_args=list(rec.get("acp_args") or (["acp"] if protocol == "acp" else [])),
+               source="custom")
+    return row
+
+
+def toggle_discovered_cli(db: Any, cli_id: str, enabled: bool,
+                          default_exit: str = "auto") -> dict[str, Any]:
+    """保存单个外部 CLI 的启停状态与出口。"""
+    cli_id = str(cli_id or "").strip()
+    catalog_ids = {item["id"] for item in CLI_CATALOG if item["tier"] == "discovered"}
+    state = _state(db)
+    custom_ids = {str(rec.get("id")) for rec in state["custom_clis"]}
+    if cli_id in {item["id"] for item in CLI_CATALOG if item["tier"] == "core"}:
+        raise ValueError("核心引擎请在引擎管理中启停")
+    if cli_id not in catalog_ids and cli_id not in custom_ids:
+        raise ValueError("未知的 CLI 标识")
+    exit_id = _pick_exit(default_exit)
+    state["enabled"][cli_id] = bool(enabled)
+    state["exits"][cli_id] = exit_id
+    _save_state(db, state)
+    return {"id": cli_id, "enabled": bool(enabled), "default_exit": exit_id}
+
+
+def _validate_args(value: Any, field: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)) or len(value) > 40:
+        raise ValueError(f"{field} 必须是字符串列表")
+    args: list[str] = []
+    for arg in value:
+        if not isinstance(arg, str) or len(arg) > 1000 or "\x00" in arg or "\n" in arg or "\r" in arg:
+            raise ValueError(f"{field} 含非法参数")
+        args.append(arg)
+    return args
+
+
+def register_custom_cli(db: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """新增或更新用户自定义 CLI，二进制必须真实可执行。"""
+    cli_id = str(payload.get("id") or "").strip()
+    if not _CLI_ID_RE.fullmatch(cli_id):
+        raise ValueError("id 需为 2-32 位小写字母、数字、下划线或连字符")
+    if cli_id in {item["id"] for item in CLI_CATALOG} or cli_id == BUILTIN_AGENT_ID:
+        raise ValueError("id 与内置项冲突")
+    binary = str(payload.get("binary") or "").strip()
+    if not binary or len(binary) > 500 or not _BINARY_RE.fullmatch(binary):
+        raise ValueError("binary 含危险字符或为空")
+    dirs = _search_dirs(None)
+    if not _resolve_binary(binary, dirs):
+        raise ValueError("binary 不存在或不可执行")
+    protocol = str(payload.get("protocol") or "headless").strip()
+    if protocol not in ("headless", "acp"):
+        raise ValueError("protocol 仅支持 headless 或 acp")
+    args = _validate_args(payload.get("args_template"), "args_template")
+    acp_args = _validate_args(payload.get("acp_args"), "acp_args")
+    if protocol == "acp" and not acp_args:
+        acp_args = ["acp"]
+    exit_id = _pick_exit(payload.get("default_exit") or "auto")
+    name = str(payload.get("name") or "").strip()[:60] or cli_id
+    state = _state(db)
+    record = {"id": cli_id, "name": name, "binary": binary, "protocol": protocol,
+              "args_template": args, "acp_args": acp_args, "default_exit": exit_id,
+              "description": str(payload.get("description") or "").strip()[:200],
+              "added_at": time.time()}
+    existing = next((x for x in state["custom_clis"] if x.get("id") == cli_id), None)
+    if existing:
+        record["added_at"] = existing.get("added_at") or record["added_at"]
+        state["custom_clis"][state["custom_clis"].index(existing)] = record
+    else:
+        state["custom_clis"].append(record)
+    state["enabled"].setdefault(cli_id, True)
+    state["exits"][cli_id] = exit_id
+    _save_state(db, state)
+    return _custom_row(record, dirs, state)
+
+
+def delete_custom_cli(db: Any, cli_id: str) -> bool:
+    """删除自定义 CLI 及其启停记录。"""
+    cli_id = str(cli_id or "").strip()
+    state = _state(db)
+    kept = [rec for rec in state["custom_clis"] if str(rec.get("id")) != cli_id]
+    if len(kept) == len(state["custom_clis"]):
+        return False
+    state["custom_clis"] = kept
+    state["enabled"].pop(cli_id, None)
+    state["exits"].pop(cli_id, None)
+    _save_state(db, state)
+    return True
+
+
+def get_enabled_discovered_engines(db: Any, extra_search_dirs: list[str] | None = None) -> list[dict[str, Any]]:
+    """返回已启用且已安装的外部引擎，engine_id 统一为 ext:<id>。"""
+    result = scan_discovered_clis(db, extra_search_dirs)
+    rows = result["items"] + result["custom_clis"]
+    engines: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("tier") == "core" or not row.get("enabled") or not row.get("installed"):
+            continue
+        engines.append({
+            "engine_id": f"ext:{row['id']}", "id": row["id"], "name": row.get("name") or row["id"],
+            "vendor": row.get("vendor") or "自定义 CLI", "binary": row.get("binary_path") or "",
+            "protocol": row.get("protocol") or "headless",
+            "headless_args": list(row.get("headless_args") or []),
+            "acp_args": list(row.get("acp_args") or []),
+            "default_exit": row.get("default_exit") or _pick_exit("auto"),
+            "custom": row.get("tier") == "custom",
+        })
+    return engines
+
+
+def get_builtin_agent_status(db: Any) -> dict[str, Any]:
+    """读取内置 Agent 配置，只返回脱敏后的密钥。"""
+    provider = get_custom_provider(db, "custom_" + BUILTIN_AGENT_ID, include_secret=False) or {}
+    base_url = str(provider.get("base_url") or "")
+    preset_id = ""
+    for preset in BUILTIN_AGENT_PRESETS:
+        if base_url.rstrip("/") == preset["base_url"].rstrip("/"):
+            preset_id = preset["id"]
+            break
+    return {
+        "id": BUILTIN_AGENT_ID, "configured": bool(provider.get("has_key") and base_url),
+        "name": str(provider.get("name") or ""), "base_url": base_url,
+        "model": str(provider.get("default_model") or ""),
+        "default_exit": str(provider.get("default_exit") or ""),
+        "masked_key": str(provider.get("masked_key") or ""),
+        "has_key": bool(provider.get("has_key")), "preset_id": preset_id,
+        "presets": [dict(p) for p in BUILTIN_AGENT_PRESETS],
+    }
+
+
+def configure_builtin_agent(db: Any, preset_id: str = "openai", api_key: str = "",
+                            base_url: str = "", model: str = "",
+                            default_exit: str = "direct", name: str = "") -> dict[str, Any]:
+    """按预设写入内置 Agent；api_key 为空时保留既有密钥。"""
+    preset = next((p for p in BUILTIN_AGENT_PRESETS if p["id"] == preset_id), None)
+    if preset is None:
+        raise ValueError("未知的内置 Agent 预设")
+    target_url = (base_url or preset["base_url"]).strip()
+    target_model = (model or preset["default_model"]).strip()
+    models = list(dict.fromkeys([target_model] + list(preset["models"])))
+    upsert_custom_provider(
+        db, name or preset["name"], target_url, api_key=api_key, protocol="openai",
+        default_exit=default_exit, models=models, default_model=target_model,
+        provider_id=BUILTIN_AGENT_ID, source="builtin_agent",
+    )
+    return get_builtin_agent_status(db)
+
+
+def _headless_args(spec: dict[str, Any], prompt: str) -> list[str]:
+    template = spec.get("headless_args") or spec.get("args_template") or []
+    args = [str(x) for x in template] if isinstance(template, (list, tuple)) else []
+    replaced = False
+    for index, arg in enumerate(args):
+        if "{prompt}" in arg:
+            args[index] = arg.replace("{prompt}", prompt)
+            replaced = True
+    if not replaced:
+        args.append(prompt)
+    return args
+
+
+async def _drain(stream: Any, limit: int = 8192) -> bytes:
+    tail = b""
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            return tail
+        tail = (tail + chunk)[-limit:]
+
+
+async def _read_line(stream: Any, cancel_event: asyncio.Event | None, deadline: float) -> bytes | None:
+    """读取一行，同时响应超时与取消；EOF 返回 None。"""
+    read_task = asyncio.create_task(stream.readline())
+    cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event else None
+    waiting = {read_task, cancel_task} if cancel_task else {read_task}
+    done, _ = await asyncio.wait(waiting, timeout=max(0.01, deadline - time.monotonic()),
+                                 return_when=asyncio.FIRST_COMPLETED)
+    if not done:
+        read_task.cancel()
+        await asyncio.gather(read_task, return_exceptions=True)
+        if cancel_task:
+            cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
+        raise asyncio.TimeoutError
+    if cancel_task and cancel_task in done:
+        read_task.cancel()
+        await asyncio.gather(read_task, return_exceptions=True)
+        raise _TurnAborted
+    if cancel_task:
+        cancel_task.cancel()
+        await asyncio.gather(cancel_task, return_exceptions=True)
+    return read_task.result() or None
+
+
+async def _read_json(reader: Any, cancel_event: asyncio.Event | None,
+                     deadline: float) -> dict[str, Any] | None:
+    line = await _read_line(reader, cancel_event, deadline)
+    if line is None:
+        return None
+    try:
+        message = json.loads(line)
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return message if isinstance(message, dict) else {}
+
+
+def _acp_text(message: dict[str, Any]) -> str:
+    update = (message.get("params") or {}).get("update") or {}
+    if update.get("sessionUpdate") not in ("agent_message_chunk", "agent_message"):
+        return ""
+    content = update.get("content")
+    if isinstance(content, dict):
+        return str(content.get("text") or "") if content.get("type", "text") == "text" else ""
+    if isinstance(content, list):
+        return "".join(str(part.get("text") or "") for part in content
+                       if isinstance(part, dict) and part.get("type") == "text")
+    return ""
+
+
+def _rpc_error(message: dict[str, Any]) -> str:
+    error = message.get("error")
+    if isinstance(error, dict):
+        return str(error.get("message") or error.get("code") or "ACP 错误")[:500]
+    return str(error or "ACP 错误")[:500]
+
+
+async def _stream_headless(proc: asyncio.subprocess.Process, cancel_event: asyncio.Event | None,
+                           deadline: float) -> AsyncIterator[dict[str, Any]]:
+    stderr_task = asyncio.create_task(_drain(proc.stderr))
+    emitted = False
+    try:
+        while True:
+            line = await _read_line(proc.stdout, cancel_event, deadline)
+            if line is None:
+                break
+            text = line.decode("utf-8", "replace")
+            if text:
+                emitted = True
+                yield {"type": "text", "text": text}
+        try:
+            returncode = await asyncio.wait_for(proc.wait(), max(0.1, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            raise
+        stderr = (await stderr_task).decode("utf-8", "replace").strip()
+        if returncode and not emitted and stderr:
+            yield {"type": "text", "text": stderr[-2000:]}
+    finally:
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+
+
+async def _stream_acp(proc: asyncio.subprocess.Process, prompt: str,
+                      cancel_event: asyncio.Event | None, deadline: float) -> AsyncIterator[dict[str, Any]]:
+    """最小 JSON-RPC stdio ACP：initialize -> session/new -> session/prompt。"""
+    async def send(payload: dict[str, Any]) -> None:
+        proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        await proc.stdin.drain()
+
+    await send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {},
+                           "clientInfo": {"name": "tail-ai-hub", "version": "1.0"}}})
+    phase, session_id, prompt_id = "init", "", 3
+    prompt_finished = False
+    while True:
+        try:
+            message = await _read_json(proc.stdout, cancel_event, deadline)
+        except asyncio.TimeoutError:
+            if prompt_finished:
+                return
+            raise
+        if message is None:
+            if prompt_finished:
+                return
+            raise RuntimeError("ACP 进程提前退出")
+        message_id = message.get("id")
+        if message_id == 1:
+            if "error" in message:
+                raise RuntimeError(_rpc_error(message))
+            await send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                        "params": {"cwd": str(APP_ROOT), "mcpServers": []}})
+            phase = "session"
+        elif message_id == 2:
+            if "error" in message:
+                raise RuntimeError(_rpc_error(message))
+            session_id = str((message.get("result") or {}).get("sessionId") or "")
+            if not session_id:
+                raise RuntimeError("ACP 未返回 sessionId")
+            await send({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
+                        "params": {"sessionId": session_id,
+                                   "prompt": [{"type": "text", "text": prompt}]}})
+            phase = "prompt"
+        elif message_id == prompt_id:
+            if "error" in message:
+                raise RuntimeError(_rpc_error(message))
+            try:
+                proc.stdin.close()
+            except (AttributeError, OSError):
+                pass
+            # 部分实现会在响应后补发最后的文本通知，关闭输入后继续读取到 EOF。
+            prompt_finished = True
+            deadline = min(deadline, time.monotonic() + 2.0)
+        elif phase == "prompt":
+            text = _acp_text(message)
+            if text:
+                yield {"type": "text", "text": text}
+
+
+async def _stop(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        return
+    try:
+        await asyncio.wait_for(proc.wait(), 1.5)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+
+
+async def run_discovered_cli_turn(spec: dict[str, Any], prompt: str, workspace_dir: str,
+                                  exit_proxy_env: dict[str, str] | None = None,
+                                  timeout: float = 300.0,
+                                  cancel_event: asyncio.Event | None = None) -> AsyncIterator[dict[str, Any]]:
+    """执行单个外部 CLI 轮次，流式产出文本与 done 事件。"""
+    if cancel_event is not None and cancel_event.is_set():
+        yield {"type": "done", "returncode": -1}
+        return
+    binary = _resolve_binary(spec.get("binary_path") or spec.get("binary"), _search_dirs(None))
+    if not binary:
+        raise ValueError("外部 CLI 不可执行")
+    protocol = str(spec.get("protocol") or "headless")
+    if protocol == "acp":
+        command = [binary] + [str(x) for x in (spec.get("acp_args") or ["acp"])]
+    else:
+        command = [binary] + _headless_args(spec, prompt)
+    env = cli_platform.ensure_runner_env(os.environ.copy(), default_home=HOME_DIR)
+    if exit_proxy_env:
+        env.update({str(k): str(v) for k, v in exit_proxy_env.items()})
+    cwd = workspace_dir if workspace_dir and os.path.isdir(workspace_dir) else str(APP_ROOT)
+    proc = await asyncio.create_subprocess_exec(
+        *cli_platform.prepare_subprocess_command(command, env=env), cwd=cwd, env=env,
+        stdin=asyncio.subprocess.PIPE if protocol == "acp" else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=1 << 20,
+        **cli_platform.subprocess_kwargs(),
+    )
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    returncode = -1
+    try:
+        stream = _stream_acp(proc, prompt, cancel_event, deadline) if protocol == "acp" \
+            else _stream_headless(proc, cancel_event, deadline)
+        async for event in stream:
+            yield event
+        if protocol == "acp":
+            try:
+                await asyncio.wait_for(proc.wait(), 2.0)
+            except asyncio.TimeoutError:
+                pass
+        returncode = proc.returncode if proc.returncode is not None else 0
+    except asyncio.TimeoutError:
+        yield {"type": "text", "text": "外部 CLI 执行超时"}
+    except _TurnAborted:
+        pass
+    except Exception as exc:  # 进程启动后失败也以事件收口，避免中断上层流
+        yield {"type": "text", "text": f"外部 CLI 执行失败: {exc}"}
+    finally:
+        await _stop(proc)
+    yield {"type": "done", "returncode": returncode}

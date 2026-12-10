@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "local-connect",
+  "description": "仅本地连接页可读写服务器档案并切换工作台",
+  "windows": ["main"],
+  "local": true,
+  "permissions": ["allow-tailai-local-connect"]
+}

@@ -1,0 +1,882 @@
+"""TailAI 常驻主动任务（Proactive Dots）纯标准库调度解析器与后台生命周期管理器。"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import inspect
+import json
+import os
+import logging
+import math
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from . import cli_runners, engine_accounts as ea, inbox_core
+from .config import DEFAULT_WORKSPACES, ENGINE_SPECS, HUB_INSTANCE_ID, HUB_RUNTIME_DIR, HUB_SLOT
+from .db import HubDatabase
+
+# 后台轮询间隔（秒）与分布式实例抢占租约时长（秒）
+POLL_INTERVAL_SECONDS = 5.0
+DEFAULT_LEASE_SECONDS = 900.0
+
+# Cron 向前扫描的最大分钟数（366 天 = 527040 分钟）
+CRON_MAX_SCAN_MINUTES = 366 * 24 * 60
+
+# 静默巡检正常回复前缀标记
+SILENT_OK_PREFIX = "[静默巡检正常]"
+
+# 支持的枚举集合
+VALID_SCHEDULE_KINDS = ("interval", "daily", "cron", "once")
+VALID_PERMISSION_MODES = ("delegate", "plan", "auto")
+VALID_NOTIFY_POLICIES = ("important", "always")
+VALID_THREAD_MODES = ("reuse", "new_each")
+
+
+def _parse_cron_field(
+    raw_field: str,
+    min_val: int,
+    max_val: int,
+    field_label: str,
+    *,
+    is_weekday: bool = False,
+) -> tuple[set[int], bool]:
+    """解析单个 Cron 字段，返回匹配整数集合以及该字段是否为通配符 '*'。"""
+    token = raw_field.strip()
+    if not token:
+        raise ValueError(f"Cron 表达式的「{field_label}」字段不能为空")
+    if token == "*":
+        if is_weekday:
+            return set(range(0, 7)), True
+        return set(range(min_val, max_val + 1)), True
+
+    values: set[int] = set()
+    for part in token.split(","):
+        item = part.strip()
+        if not item:
+            raise ValueError(f"Cron 表达式的「{field_label}」字段存在空列表项：{raw_field}")
+
+        step = 1
+        if "/" in item:
+            slash_parts = item.split("/")
+            if len(slash_parts) != 2 or not re.fullmatch(r"\d+", slash_parts[1].strip()):
+                raise ValueError(f"Cron 表达式的「{field_label}」步长格式无效：{item}")
+            step = int(slash_parts[1].strip())
+            if step <= 0:
+                raise ValueError(f"Cron 表达式的「{field_label}」步长必须为正整数：{item}")
+            range_part = slash_parts[0].strip()
+        else:
+            range_part = item
+
+        if range_part == "*":
+            # 星期字段的 */step 在标准 0~6 周期上展开
+            upper = 6 if is_weekday else max_val
+            for v in range(min_val, upper + 1, step):
+                values.add(v % 7 if is_weekday else v)
+        elif "-" in range_part:
+            bounds = range_part.split("-")
+            if len(bounds) != 2 or not (
+                re.fullmatch(r"\d+", bounds[0].strip()) and re.fullmatch(r"\d+", bounds[1].strip())
+            ):
+                raise ValueError(f"Cron 表达式的「{field_label}」范围格式无效：{item}")
+            start_v = int(bounds[0].strip())
+            end_v = int(bounds[1].strip())
+            if start_v < min_val or end_v > max_val or start_v > end_v:
+                raise ValueError(
+                    f"Cron 表达式的「{field_label}」范围越界或起止倒置（允许 {min_val}~{max_val}）：{item}"
+                )
+            for v in range(start_v, end_v + 1, step):
+                values.add(0 if (is_weekday and v == 7) else v)
+        else:
+            if "/" in item or not re.fullmatch(r"\d+", range_part):
+                raise ValueError(f"Cron 表达式的「{field_label}」取值格式无效：{item}")
+            val = int(range_part)
+            if val < min_val or val > max_val:
+                raise ValueError(
+                    f"Cron 表达式的「{field_label}」数值超出范围（允许 {min_val}~{max_val}）：{item}"
+                )
+            values.add(0 if (is_weekday and val == 7) else val)
+
+    if not values:
+        raise ValueError(f"Cron 表达式的「{field_label}」未解析出有效匹配值：{raw_field}")
+    return values, False
+
+
+def validate_and_compute_next_run(
+    schedule_kind: str,
+    schedule_expr: str,
+    base_ts: float | None = None,
+) -> float:
+    """校验调度配置并基于基准时间计算下一次运行的 Unix 秒级时间戳。"""
+    base = float(base_ts) if base_ts is not None else time.time()
+    if not math.isfinite(base):
+        raise ValueError("基准时间戳无效")
+
+    kind = str(schedule_kind or "").strip().lower()
+    expr = str(schedule_expr or "").strip()
+    if kind not in VALID_SCHEDULE_KINDS:
+        raise ValueError(f"不支持的调度类型：{schedule_kind}（仅支持 interval、daily、cron、once）")
+    if not expr:
+        raise ValueError("调度表达式不能为空")
+
+    if kind == "interval":
+        match = re.fullmatch(r"([+-]?\d+)[mM]?", expr)
+        if not match:
+            raise ValueError("间隔调度格式无效，请填写 5~10080 的整数分钟（如 60 或 60m）")
+        mins = int(match.group(1))
+        if not (5 <= mins <= 10080):
+            raise ValueError("间隔调度分钟数必须在 5~10080 之间（5 分钟至 7 天）")
+        return float(base + mins * 60)
+
+    if kind == "daily":
+        match = re.fullmatch(r"(\d{1,2}):(\d{2})", expr)
+        if not match:
+            raise ValueError("每日定时格式无效，请使用 24 小时制 HH:MM（如 09:00）")
+        hour = int(match.group(1))
+        minute = int(match.group(2))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError("每日定时时间超出范围，小时须为 00~23，分钟须为 00~59")
+        base_dt = datetime.datetime.fromtimestamp(base)
+        target_time = datetime.time(hour=hour, minute=minute, second=0)
+        candidate_dt = datetime.datetime.combine(base_dt.date(), target_time)
+        candidate_ts = candidate_dt.timestamp()
+        if candidate_ts <= base:
+            tomorrow_date = base_dt.date() + datetime.timedelta(days=1)
+            candidate_ts = datetime.datetime.combine(tomorrow_date, target_time).timestamp()
+        return float(candidate_ts)
+
+    if kind == "cron":
+        parts = expr.split()
+        if len(parts) != 5:
+            raise ValueError("Cron 表达式必须为标准 5 段格式：分 时 日 月 周")
+        min_set, _ = _parse_cron_field(parts[0], 0, 59, "分钟")
+        hour_set, _ = _parse_cron_field(parts[1], 0, 23, "小时")
+        dom_set, dom_is_star = _parse_cron_field(parts[2], 1, 31, "日期")
+        month_set, _ = _parse_cron_field(parts[3], 1, 12, "月份")
+        dow_set, dow_is_star = _parse_cron_field(parts[4], 0, 7, "星期", is_weekday=True)
+        both_restricted = (not dom_is_star) and (not dow_is_star)
+
+        # 从 base_ts 的下一整分钟开始向前扫描，最多扫描 366 天（527040 分钟）
+        start_ts = (math.floor(base / 60.0) + 1) * 60
+        max_ts = start_ts + (CRON_MAX_SCAN_MINUTES - 1) * 60
+        cur_ts = int(start_ts)
+
+        while cur_ts <= max_ts:
+            dt = datetime.datetime.fromtimestamp(cur_ts)
+
+            if dt.month not in month_set:
+                # 跳至下个月 1 日 00:00（并保证时间戳严格递增）
+                if dt.month == 12:
+                    next_month_dt = datetime.datetime(dt.year + 1, 1, 1, 0, 0, 0)
+                else:
+                    next_month_dt = datetime.datetime(dt.year, dt.month + 1, 1, 0, 0, 0)
+                next_ts = int(math.floor(next_month_dt.timestamp() / 60.0)) * 60
+                cur_ts = max(cur_ts + 60, next_ts)
+                continue
+
+            # Python weekday() 周一为 0、周日为 6，换算为标准 Cron 周日为 0、周一至周六为 1~6
+            cron_dow = (dt.weekday() + 1) % 7
+            if both_restricted:
+                day_matched = (dt.day in dom_set) or (cron_dow in dow_set)
+            else:
+                day_matched = (dt.day in dom_set) and (cron_dow in dow_set)
+
+            if not day_matched:
+                # 跳至次日 00:00
+                next_day_dt = datetime.datetime.combine(
+                    dt.date() + datetime.timedelta(days=1),
+                    datetime.time(0, 0, 0),
+                )
+                next_ts = int(math.floor(next_day_dt.timestamp() / 60.0)) * 60
+                cur_ts = max(cur_ts + 60, next_ts)
+                continue
+
+            if dt.hour not in hour_set:
+                # 跳至下一整点
+                cur_ts += (60 - dt.minute) * 60
+                continue
+
+            if dt.minute not in min_set:
+                cur_ts += 60
+                continue
+
+            if cur_ts > base:
+                return float(cur_ts)
+            cur_ts += 60
+
+        raise ValueError("Cron 表达式在未来 366 天内无匹配执行时刻，请检查日期与月份组合是否有效")
+
+    # kind == "once"
+    if expr.startswith("+") or expr.lower().endswith("m"):
+        rel_match = re.fullmatch(r"\+([+-]?\d+)[mM]", expr)
+        if not rel_match:
+            raise ValueError("单次相对延迟格式无效，请使用 +Nm（如 +30m，支持 1~10080 分钟）")
+        mins = int(rel_match.group(1))
+        if not (1 <= mins <= 10080):
+            raise ValueError("单次相对延迟分钟数必须在 1~10080 之间")
+        return float(base + mins * 60)
+
+    if not re.fullmatch(r"-?\d+(?:\.\d+)?", expr):
+        raise ValueError("单次调度格式无效，请填写 +Nm（1~10080 分钟）或未来的 Unix 秒级时间戳")
+    target_ts = float(expr)
+    if not math.isfinite(target_ts):
+        raise ValueError("单次调度时间戳数值无效")
+    if target_ts <= base:
+        raise ValueError("单次调度的 Unix 时间戳必须大于当前基准时间")
+    return float(target_ts)
+
+
+def _coerce_bool(value: Any, default: bool = True) -> bool:
+    """将输入值规范化转换为布尔值。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off", ""):
+            return False
+    return bool(value)
+
+
+def _extract_clean_summary(
+    content: str,
+    *,
+    outcome: str,
+    error_text: str = "",
+    fallback_excerpt: str = "",
+) -> str:
+    """清洗掉静默巡检前缀并提取不超过 140 字的单行结果摘要。"""
+    if outcome == "error":
+        err_line = " ".join((error_text or content or "").split()).strip()
+        return (err_line or "常驻任务本轮执行异常")[:140]
+
+    cleaned = str(content or "").lstrip()
+    if cleaned.startswith(SILENT_OK_PREFIX):
+        cleaned = cleaned[len(SILENT_OK_PREFIX) :]
+        cleaned = re.sub(r"^[\s:：\-—]+", "", cleaned)
+
+    single_line = " ".join(cleaned.split()).strip()
+    if not single_line:
+        if outcome == "silent":
+            single_line = "静默巡检正常"
+        elif outcome == "needs_confirm" and fallback_excerpt:
+            single_line = " ".join(fallback_excerpt.split()).strip()
+        else:
+            single_line = "已完成本轮常驻主动任务"
+    return single_line[:140]
+
+
+class ProactiveDotsManager:
+    """常驻主动任务（Proactive Dots）后台调度、执行编排与风险门禁管理器。"""
+
+    def __init__(self, db: HubDatabase, runner: Any) -> None:
+        """初始化常驻主动任务管理器。"""
+        self.db = db
+        self.runner = runner
+        # 统一推送底座由 app.py 注入，缺省时保持既有常驻任务行为。
+        self.push_hub: Any = None
+        self._stopped = False
+        self._leases: set[tuple[str, str]] = set()
+        self._stop_event: asyncio.Event | None = None
+        self._poll_task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        """启动后台每 5 秒一次的常驻任务到期检查协程。"""
+        if self._poll_task is not None and not self._poll_task.done():
+            return
+        self._stopped = False
+        self._stop_event = asyncio.Event()
+        self._poll_task = asyncio.create_task(self._poll_loop(), name="proactive-dots-loop")
+
+    async def stop(self) -> None:
+        """设置停止标志并退出轮询协程，不强制中断已在 runner 中运行的云端会话。"""
+        self._stopped = True
+        if self._stop_event is not None:
+            self._stop_event.set()
+        task = self._poll_task
+        self._poll_task = None
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _poll_loop(self) -> None:
+        """后台定时轮询循环：每 5 秒调用一次 tick() 检查并触发到期任务。"""
+        stop_event = self._stop_event
+        while not self._stopped:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.exception("常驻主动任务轮询 tick 执行异常")
+
+            if self._stopped:
+                break
+            try:
+                if stop_event is not None:
+                    await asyncio.wait_for(stop_event.wait(), timeout=POLL_INTERVAL_SECONDS)
+                    break
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            except asyncio.TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                raise
+
+    def public_summary(self) -> dict[str, Any]:
+        """汇总常驻任务整体状态与本地今日零点以来的通知/静默统计。"""
+        tasks = self.db.list_dots_tasks()
+        today_start_ts = datetime.datetime.combine(
+            datetime.date.today(),
+            datetime.time.min,
+        ).timestamp()
+        counts = self.db.count_dots_runs_since(today_start_ts)
+        return {
+            "total": len(tasks),
+            "enabled": sum(1 for t in tasks if t.get("enabled")),
+            "running": sum(1 for t in tasks if t.get("last_status") == "running"),
+            "needs_confirm": sum(1 for t in tasks if t.get("last_status") == "needs_confirm"),
+            "notified_today": int(counts.get("notified", 0)),
+            "silent_today": int(counts.get("silent", 0)),
+        }
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        """返回全部常驻主动任务列表。"""
+        return self.db.list_dots_tasks()
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        """查询指定 ID 的常驻主动任务。"""
+        return self.db.get_dots_task(task_id)
+
+    def _validate_engine_account(self, engine: str, raw_account: Any) -> str:
+        if engine.startswith("custom_"):
+            raise ValueError("常驻任务须使用原生 CLI 引擎。请先在「设置 → 模型与账号」中将该渠道挂载到具体 CLI，再选择该 CLI 和对应账号。")
+        if engine not in ENGINE_SPECS:
+            raise ValueError(f"无效或不存在的引擎：{engine}")
+        group = ea.accounts(self.db, engine)
+        requested = str(raw_account or "").strip() or group.get("active") or ea.DEFAULT
+        return ea.choose(self.db, engine, requested, allow_initial_default=True)
+
+    def _validate_common_fields(self, merged: dict[str, Any]) -> dict[str, Any]:
+        """统一校验常驻任务的核心业务字段并返回规范化字典。"""
+        title = str(merged.get("title") or "").strip()
+        if not (1 <= len(title) <= 80):
+            raise ValueError("任务标题不能为空，且长度须在 1~80 字之间")
+
+        goal_prompt = str(merged.get("goal_prompt") or "").strip()
+        if not goal_prompt:
+            raise ValueError("任务目标指令（goal_prompt）不能为空")
+
+        raw_ws = merged.get("workspace_dir")
+        workspace_dir = str(raw_ws if raw_ws is not None else DEFAULT_WORKSPACES[0]["path"]).strip()
+        if not workspace_dir:
+            workspace_dir = str(DEFAULT_WORKSPACES[0]["path"]).strip()
+        ws_path = Path(workspace_dir)
+        if ws_path.exists() and not ws_path.is_dir():
+            raise ValueError(f"工作区路径不是有效目录：{workspace_dir}")
+        try:
+            cli_runners.ensure_workspace(ws_path)
+        except OSError as exc:
+            raise ValueError(f"工作区目录不可用：{exc}") from exc
+
+        engine = str(merged.get("engine") or "agy").strip()
+        account_id = self._validate_engine_account(engine, merged.get("account_id"))
+
+        permission_mode = str(merged.get("permission_mode") or "delegate").strip()
+        if permission_mode not in VALID_PERMISSION_MODES:
+            raise ValueError("权限模式无效，仅支持 delegate、plan 或 auto")
+
+        notify_policy = str(merged.get("notify_policy") or "important").strip()
+        if notify_policy not in VALID_NOTIFY_POLICIES:
+            raise ValueError("通知策略无效，仅支持 important 或 always")
+
+        thread_mode = str(merged.get("thread_mode") or "reuse").strip()
+        if thread_mode not in VALID_THREAD_MODES:
+            raise ValueError("会话复用模式无效，仅支持 reuse 或 new_each")
+
+        schedule_kind = str(merged.get("schedule_kind") or "interval").strip().lower()
+        schedule_expr = str(merged.get("schedule_expr") or "").strip()
+
+        return {
+            "title": title,
+            "goal_prompt": goal_prompt,
+            "workspace_dir": workspace_dir,
+            "schedule_kind": schedule_kind,
+            "schedule_expr": schedule_expr,
+            "engine": engine,
+            "account_id": account_id,
+            "model": str(merged.get("model") or "").strip(),
+            "effort": str(merged.get("effort") or "").strip(),
+            "exit_id": str(merged.get("exit_id") or "auto").strip() or "auto",
+            "permission_mode": permission_mode,
+            "default_subagent": str(merged.get("default_subagent") or "").strip(),
+            "thread_mode": thread_mode,
+            "bound_thread_id": str(merged.get("bound_thread_id") or "").strip(),
+            "notify_policy": notify_policy,
+        }
+
+    def create_task(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """校验参数并新建一条常驻主动任务。"""
+        if not isinstance(payload, dict):
+            raise ValueError("常驻任务参数必须为字典对象")
+
+        normalized = self._validate_common_fields(payload)
+        enabled = _coerce_bool(payload.get("enabled"), default=True)
+        computed_next = validate_and_compute_next_run(
+            normalized["schedule_kind"],
+            normalized["schedule_expr"],
+        )
+        next_run_at = computed_next if enabled else 0.0
+
+        create_fields: dict[str, Any] = {
+            **normalized,
+            "enabled": enabled,
+            "next_run_at": next_run_at,
+        }
+        if payload.get("id"):
+            create_fields["id"] = str(payload["id"]).strip()
+        return self.db.create_dots_task(**create_fields)
+
+    def update_task(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """合并更新指定常驻主动任务配置并按需重算下次触发时间。"""
+        if not isinstance(payload, dict):
+            raise ValueError("常驻任务更新参数必须为字典对象")
+
+        existing = self.db.get_dots_task(task_id)
+        if not existing:
+            raise KeyError("常驻任务不存在")
+
+        merged: dict[str, Any] = dict(existing)
+        editable_keys = (
+            "title",
+            "goal_prompt",
+            "workspace_dir",
+            "schedule_kind",
+            "schedule_expr",
+            "engine",
+            "account_id",
+            "model",
+            "effort",
+            "exit_id",
+            "permission_mode",
+            "default_subagent",
+            "thread_mode",
+            "bound_thread_id",
+            "notify_policy",
+        )
+        for key in editable_keys:
+            if key in payload and payload[key] is not None:
+                merged[key] = payload[key]
+
+        # 若切换了引擎且调用方未显式指定 account_id，回退为 default 避免旧引擎专属账号越界
+        if (
+            "engine" in payload
+            and payload.get("engine") is not None
+            and str(payload["engine"]).strip() != existing.get("engine")
+            and "account_id" not in payload
+        ):
+            merged["account_id"] = "default"
+
+        normalized = self._validate_common_fields(merged)
+        old_enabled = bool(existing.get("enabled"))
+        enabled = _coerce_bool(payload.get("enabled"), default=old_enabled)
+
+        schedule_changed = (
+            normalized["schedule_kind"] != str(existing.get("schedule_kind") or "").strip().lower()
+            or normalized["schedule_expr"] != str(existing.get("schedule_expr") or "").strip()
+        )
+        reenabled = (not old_enabled) and enabled
+
+        if enabled:
+            old_next = float(existing.get("next_run_at") or 0.0)
+            if schedule_changed or reenabled or old_next <= 0.0:
+                next_run_at = validate_and_compute_next_run(
+                    normalized["schedule_kind"],
+                    normalized["schedule_expr"],
+                )
+            else:
+                next_run_at = old_next
+        else:
+            if schedule_changed:
+                validate_and_compute_next_run(
+                    normalized["schedule_kind"],
+                    normalized["schedule_expr"],
+                )
+            next_run_at = 0.0
+
+        updated = self.db.update_dots_task(
+            task_id,
+            **normalized,
+            enabled=enabled,
+            next_run_at=next_run_at,
+        )
+        if not updated:
+            raise KeyError("常驻任务不存在")
+        return updated
+
+    def delete_task(self, task_id: str) -> bool:
+        """删除指定常驻主动任务及其历史运行记录。"""
+        return self.db.delete_dots_task(task_id)
+
+    def list_runs(self, task_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """查询指定常驻任务最近的历史运行记录。"""
+        return self.db.list_dots_runs(task_id, limit=limit)
+
+    @staticmethod
+    def _next_schedule_for_claim(task: dict[str, Any], now_ts: float) -> tuple[float, int]:
+        """在原子抢占到期任务时计算下一轮触发时间戳与启用状态。"""
+        kind = str(task.get("schedule_kind") or "").strip().lower()
+        if kind == "once":
+            return 0.0, 0
+        try:
+            next_ts = validate_and_compute_next_run(
+                kind,
+                str(task.get("schedule_expr") or ""),
+                base_ts=now_ts,
+            )
+            return float(next_ts), 1
+        except ValueError:
+            logging.exception("常驻任务下次运行时间计算失败，已自动停用 (task_id=%s)", task.get("id"))
+            return 0.0, 0
+
+    @staticmethod
+    def _build_dots_prompt(task: dict[str, Any], trigger_kind: str) -> str:
+        """构造附带权限模式引导、高风险操作门禁与静默汇报协议的常驻任务提示词。"""
+        title = str(task.get("title") or "").strip()
+        goal = str(task.get("goal_prompt") or "").strip()
+        perm = str(task.get("permission_mode") or "delegate").strip()
+        notify_policy = str(task.get("notify_policy") or "important").strip()
+        trigger_label = "手动立即触发" if trigger_kind == "manual" else "后台定时调度"
+
+        lines = [
+            f"【TailAI 常驻主动任务（类 OpenAI Dots / Meta Muse 后台调度模式）· {trigger_label}】",
+            f"任务标题：{title}",
+            f"当前权限模式：{perm}（请严格按照 {perm} 模式进行巡检、规划或转发委派给合适的子代理执行）。",
+            "",
+            "【任务目标指令】",
+            goal,
+            "",
+            "【高风险门禁硬性约束】",
+            "严禁自动执行改数据库表结构、改防火墙/路由/Caddy、停启线上服务、删除数据或对外发信等高风险操作！",
+            "若巡检或分析发现需要执行高风险动作，或存在需要人工拍板决策的事项，请停止自动变更，并必须在回复末尾以明确的确认问句（如 `请确认是否执行……？`）收尾，以便系统自动归入全局「待办（待确认）」等待人工确认。",
+        ]
+        if notify_policy == "important":
+            lines.extend(
+                [
+                    "",
+                    "【零打扰通知约定（important 模式）】",
+                    f"若本次巡检一切正常、无异常风险且无需打扰用户，你的回复正文第一行必须严格以 `{SILENT_OK_PREFIX}` 开头，并仅附 1~2 句简短摘要；若存在异常、重要发现或需人工确认，请勿携带该前缀。",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "【每次通知约定（always 模式）】",
+                    "请在完成后清晰简明地汇报本次检查或执行的重点结论摘要。",
+                ]
+            )
+        return "\n".join(lines)
+
+    def can_claim(self) -> bool:
+        if self._stopped:
+            return False
+        if HUB_SLOT == "single":
+            return True
+        path = Path(os.environ.get("HUB_ROUTER_STATE_PATH", HUB_RUNTIME_DIR / "router_state.json"))
+        try:
+            state = json.loads(path.read_text())
+            return HUB_SLOT in ("blue", "green") and state["active_slot"] == HUB_SLOT
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def renew_leases(self):
+        # 心跳独立于领取循环：旧槽排空期间也要保护仍在执行的轮次。
+        self.db.renew_dots_leases(self._leases, time.time() + DEFAULT_LEASE_SECONDS)
+
+    async def tick(self, now_ts: float | None = None) -> int:
+        """逐个领取，避免切流后旧槽还持有整批未启动的任务。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        launched_count = 0
+        while self.can_claim():
+            claimed = self.db.claim_due_dots_tasks(
+                now, HUB_INSTANCE_ID, self._next_schedule_for_claim,
+                lease_sec=DEFAULT_LEASE_SECONDS, limit=1,
+            )
+            if not claimed:
+                break
+            task = claimed[0]
+            try:
+                res = await self._launch_claimed_task(task, trigger_kind="schedule", manual=False)
+                if res is not None:
+                    launched_count += 1
+            except Exception:
+                logging.exception("启动到期常驻任务失败 (task_id=%s)", task.get("id"))
+            await asyncio.sleep(0)
+        return launched_count
+
+    async def trigger_task_now(self, task_id: str, trigger_kind: str = "manual") -> dict[str, Any]:
+        """立即触发指定常驻任务执行一轮并返回运行与关联会话信息。"""
+        task = self.get_task(task_id)
+        if not task:
+            raise KeyError("常驻任务不存在")
+        if not self.can_claim():
+            raise RuntimeError("当前实例不是主槽或正在排空，请稍后再试")
+        task = self.db.claim_manual_dots_task(task_id, HUB_INSTANCE_ID, time.time(), DEFAULT_LEASE_SECONDS)
+        if not task:
+            raise RuntimeError("常驻任务已在运行中，请稍后再试")
+        launched = await self._launch_claimed_task(task, trigger_kind=trigger_kind, manual=True)
+        assert launched is not None
+        run_id, thread_id = launched
+        return {
+            "ok": True,
+            "task": self.get_task(task_id),
+            "run_id": run_id,
+            "thread_id": thread_id,
+        }
+
+    async def _launch_claimed_task(
+        self,
+        task: dict[str, Any],
+        trigger_kind: str = "schedule",
+        manual: bool = False,
+    ) -> tuple[int, str] | None:
+        """为已抢占或手动触发的常驻任务准备会话、写入运行记录并发起模型轮次。"""
+        task_id = str(task["id"])
+        key = (task_id, task["lease_instance_id"])
+        self._leases.add(key)
+        try:
+            result = await self._start_owned_turn(task, trigger_kind, manual)
+        except BaseException:
+            self._leases.discard(key)
+            self.db.release_dots_claim(*key, "error")
+            raise
+        if result is None:
+            self._leases.discard(key)
+            self.db.release_dots_claim(*key, "idle")
+        return result
+
+    async def _start_owned_turn(self, task, trigger_kind, manual):
+        task_id = task["id"]
+        token = task["lease_instance_id"]
+        engine = str(task.get("engine") or "agy")
+        account = self._validate_engine_account(engine, task.get("account_id"))
+        thread_mode = str(task.get("thread_mode") or "reuse").strip()
+        bound_tid = str(task.get("bound_thread_id") or "").strip()
+
+        existing_thread = (
+            self.db.get_thread(bound_tid)
+            if (thread_mode == "reuse" and bound_tid)
+            else None
+        )
+        if existing_thread is not None:
+            is_busy = (
+                bool(self.runner.is_running(bound_tid))
+                if hasattr(self.runner, "is_running")
+                else False
+            )
+            if is_busy:
+                if manual:
+                    raise RuntimeError("关联常驻会话正在运行中，请稍后再试")
+                # 定时触发遇到上一轮仍在运行时归还租约并静默跳过
+                return None
+            thread_id = bound_tid
+        else:
+            cli_runners.ensure_workspace(Path(str(task["workspace_dir"])))
+            created_thread = self.db.create_thread(
+                title=f"[常驻] {task['title']}"[:80],
+                workspace_dir=str(task["workspace_dir"]),
+                preferred_engine=engine,
+                preferred_model=str(task.get("model") or ""),
+                preferred_effort=str(task.get("effort") or ""),
+                preferred_exit=str(task.get("exit_id") or "auto"),
+                permission_mode=str(task.get("permission_mode") or "delegate"),
+            )
+            thread_id = str(created_thread["id"])
+
+        run_id = self.db.create_dots_run(task_id, thread_id, trigger_kind=trigger_kind, token=token)
+        prompt = self._build_dots_prompt(task, trigger_kind)
+
+        def _on_done(result: dict[str, Any]) -> None:
+            """模型轮次完成后的结果归类、静默消红点、记录落库与全局广播回调。"""
+            self._leases.discard((task_id, token))
+            res_dict = result or {}
+            latest_task = self.get_task(task_id) or task
+            notify_policy = str(latest_task.get("notify_policy") or "important").strip()
+
+            thread_row = self.db.get_thread(thread_id) or {
+                "id": thread_id,
+                "title": f"[常驻] {latest_task.get('title', '')}"[:80],
+                "workspace_dir": str(latest_task.get("workspace_dir") or ""),
+                "updated_at": time.time(),
+                "unread_done": 1 if res_dict.get("status") == "done" else 2,
+            }
+            # 回调触发时本轮已结束，确保运行态标记为 False 以供收件箱分类器判定
+            thread_row = dict(thread_row, running=False)
+
+            last_msg = self.db.list_threads_last_messages([thread_id]).get(thread_id)
+            raw_content = res_dict.get("content")
+            if raw_content is None:
+                msgs = self.db.list_messages(thread_id)
+                raw_content = str(msgs[-1].get("content") or "") if msgs else ""
+            content = str(raw_content or "")
+            error_text = str(
+                res_dict.get("error_text")
+                or (last_msg.get("error_text") if last_msg else "")
+                or ""
+            ).strip()
+            res_status = str(
+                res_dict.get("status")
+                or (last_msg.get("status") if last_msg else "")
+                or ""
+            ).strip()
+            msg_id = int(
+                res_dict.get("message_id")
+                or (last_msg.get("id") if last_msg and int(last_msg.get("id") or 0) > 0 else 0)
+                or 0
+            )
+
+            # 兼容未向 messages 表写入本轮助手消息的轻量测试桩，确保收件箱分类器拿到本轮最新回复
+            if (content or error_text or msg_id) and (
+                not last_msg
+                or last_msg.get("role") != "assistant"
+                or (
+                    res_dict.get("message_id")
+                    and int(last_msg.get("id") or 0) != int(res_dict["message_id"])
+                )
+            ):
+                last_msg = {
+                    "id": msg_id or -1,
+                    "thread_id": thread_id,
+                    "role": "assistant",
+                    "status": res_status or "done",
+                    "error_text": error_text,
+                    "content_head": content[:200],
+                    "content_tail": content[-500:],
+                }
+
+            inbox_item = inbox_core.classify_inbox_item(
+                thread_row,
+                last_msg,
+                inbox_core.read_acks(self.db),
+            )
+
+            if res_status != "done" or bool(error_text):
+                outcome = "error"
+                task_status = "error"
+            elif inbox_item and inbox_item.get("kind") == "needs_confirm":
+                outcome = "needs_confirm"
+                task_status = "needs_confirm"
+            elif notify_policy == "important" and content.lstrip().startswith(SILENT_OK_PREFIX):
+                outcome = "silent"
+                task_status = "ok_silent"
+            else:
+                outcome = "notified"
+                task_status = "notified"
+
+            summary = _extract_clean_summary(
+                content,
+                outcome=outcome,
+                error_text=error_text,
+                fallback_excerpt=str((inbox_item or {}).get("excerpt") or ""),
+            )
+            owned = self.db.finish_dots_run(
+                run_id,
+                task_id, token=token,
+                status=task_status,
+                outcome=outcome,
+                summary=summary,
+                message_id=msg_id,
+                thread_id=thread_id,
+            )
+            if not owned:
+                return
+            if outcome == "silent":
+                read_thread = self.db.mark_thread_read(thread_id)
+                if hasattr(self.runner, "broadcast_global"):
+                    self.runner.broadcast_global({"type": "thread_read", "thread_id": thread_id})
+                    if read_thread:
+                        if hasattr(self.runner, "enrich_thread_state"):
+                            self.runner.enrich_thread_state(read_thread)
+                        inbox_core.decorate(self.db, [read_thread])
+                        self.runner.broadcast_global({"type": "thread_state", "thread": read_thread})
+            if owned and outcome != "silent" and self.push_hub is not None:
+                try:
+                    event_type = (
+                        "error" if outcome == "error"
+                        else "needs_confirm" if outcome == "needs_confirm"
+                        else "dots"
+                    )
+                    self.push_hub.notify_task_event(
+                        event_type=event_type,
+                        scope="cloud",
+                        target_id=thread_id,
+                        title=f"[常驻] {latest_task.get('title', '')}"[:80],
+                        body=summary[:160],
+                        status=task_status,
+                        dedup_token=f"dots:{run_id}:{outcome}",
+                    )
+                except Exception:
+                    # 推送失败只记录日志，不得影响常驻任务归属收尾与后续调度。
+                    logging.exception("常驻任务推送异常 (run_id=%s, thread_id=%s)", run_id, thread_id)
+            if hasattr(self.runner, "broadcast_global"):
+                self.runner.broadcast_global(
+                    {
+                        "type": "dots_updated",
+                        "summary": self.public_summary(),
+                        "task_id": task_id,
+                        "outcome": outcome,
+                        "thread_id": thread_id,
+                    }
+                )
+
+        full_kwargs: dict[str, Any] = {
+            "thread_id": thread_id,
+            "user_text": prompt,
+            "engine": engine,
+            "model": str(task.get("model") or ""),
+            "effort": str(task.get("effort") or ""),
+            "exit_choice": str(task.get("exit_id") or "auto"),
+            "permission_mode": str(task.get("permission_mode") or "delegate"),
+            "workspace_dir": str(task.get("workspace_dir") or ""),
+            "account": account,
+            "default_subagent": str(task.get("default_subagent") or ""),
+            "on_turn_finished": _on_done,
+        }
+
+        sig_params = inspect.signature(self.runner.start_turn).parameters
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
+        call_kwargs = (
+            full_kwargs
+            if accepts_var_kw
+            else {k: v for k, v in full_kwargs.items() if k in sig_params}
+        )
+
+        if accepts_var_kw or "suppress_push" in sig_params:
+            # 常驻轮次由 Dots 回调统一推送，避免普通会话收尾重复误推。
+            call_kwargs["suppress_push"] = True
+
+        try:
+            turn_call = self.runner.start_turn(**call_kwargs)
+            if inspect.isawaitable(turn_call):
+                await turn_call
+        except Exception as exc:
+            err_summary = _extract_clean_summary("", outcome="error", error_text=str(exc))
+            self.db.finish_dots_run(
+                run_id,
+                task_id, token=token,
+                status="error",
+                outcome="error",
+                summary=err_summary,
+                thread_id=thread_id,
+            )
+            raise
+
+        return run_id, thread_id

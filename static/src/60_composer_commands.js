@@ -1,0 +1,1394 @@
+  // 附件、队列、斜杠命令、差异审查与提交。
+  let files = [];
+  let sending = false;
+  let interruptingTurnId=null;
+  let interactiveQuestionDockConfigured=false;
+  // 在途新会话按预分配编号索引，侧栏升级与再次点开都复用同一份乐观消息。
+  state.pendingNewThreads = state.pendingNewThreads || new Map();
+  function renderFiles() {
+    syncComposerActions();
+    const box = $('attachmentList');
+    box.replaceChildren();
+    for (const f of files) {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'soft-btn';
+      btn.textContent = `${f.name} ×`; btn.title = `移除 ${f.name}`;
+      if(f.type.startsWith('image/')) {const img=new Image();img.src=previewUrl(f);img.className='file-preview';btn.prepend(img);}
+      btn.onclick = () => { if (!sending) { releasePreview(f);encodedFiles.delete(f);files = files.filter(x => x !== f); renderFiles(); } };
+      box.append(btn);
+    }
+  }
+  function queueFiles(added) {
+    if (sending) return;
+    if (state.activePcSessionId) return showToast('附件目前仅支持云端会话');
+    const next = files.concat(Array.from(added));
+    if (next.length > 8 || next.reduce((n, f) => n + f.size, 0) > 8 * 1024 * 1024) return showToast('每条消息最多 8 个附件，合计不超过 8 MiB');
+    files = next; renderFiles();
+    // 添加后立即在后台预编码，发送时直接复用同一份结果，避免首帧等待 Base64 转换。
+    for (const f of next) void getEncodedFile(f);
+  }
+  function encodeFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('无法读取附件：' + file.name));
+      reader.onload = () => resolve({name: file.name, data: reader.result.split(',')[1]});
+      reader.readAsDataURL(file);
+    });
+  }
+  const encodedFiles = new WeakMap();
+  function getEncodedFile(file) {
+    // 动态调用 encodeFile，保证测试及运行时替换编码实现后仍能命中缓存逻辑。
+    if (!file || typeof file !== 'object') return encodeFile(file);
+    if (encodedFiles.has(file)) return encodedFiles.get(file);
+    const pending = Promise.resolve().then(() => encodeFile(file));
+    pending.catch(() => { if (encodedFiles.get(file) === pending) encodedFiles.delete(file); });
+    encodedFiles.set(file, pending);
+    return pending;
+  }
+  function isConversationRunning() {
+    return Boolean(state.compactingThreads.has(state.activeThreadId)||state.activeThread?.compacting||state.activeThread?.running || state.activePcSession?.running || state.messages.some(message=>message.status==='streaming'));
+  }
+
+  function hasComposerDraft() {
+    return Boolean($('promptInput')?.value?.trim() || files.length || state.quotes.length);
+  }
+
+  function newRequestId(){
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+  }
+  // 与服务端首句标题保持同一提炼顺序：忽略引用和代码块，优先保留有效任务短语。
+  function optimisticFirstTurnTitle(rawText, batch) {
+    const raw = String(rawText || '').slice(0, 8192).split(/\n本轮附件(?:（相对于当前工作区）)?[：:]/, 1)[0];
+    const plain = raw.replace(/```[\s\S]*?(?:```|$)/g, ' ').split(/\r?\n/)
+      .filter(line => !line.trimStart().startsWith('>')).join('\n');
+    const lead = /^(?:你好[呀啊]?|您好|麻烦你?|能不能|可不可以|可以帮我|请问|请你?|帮我|我想要?|我希望|我需要|最好(?:能)?|(?:现在)?你(?:先)?(?:仔细)?看一下|(?:然后|还有|以及|另外)|(?:could you|can you|please|i would like to)\b)[ ，,：:]*/i;
+    const filler = /^(?:你|我)?(?:先|再|仔细)?(?:看|查|检查|了解|讨论|改)(?:一下|一看)(?:吧)?$|^(?:是这样的|新功能|查看附件|看看|谢谢|你能理解吗|能懂吗|还需要改动的一点是)$/;
+    let title = '';
+    for (const chunk of plain.split(/[\n。！？!?；;，]|,\s+|\.\s+|(?:并且|同时还要)/)) {
+      let phrase = chunk.trim().replace(/^[\s#>*-`：:]+|[\s#>*-`：:]+$/g, '');
+      while (phrase) {
+        const shorter = phrase.replace(lead, '').trim();
+        if (shorter === phrase) break;
+        phrase = shorter;
+      }
+      phrase = phrase.replace(/(?:可以吗|好吗|谢谢你?|一下吧|改一下|是什么|的问题)[.。？?！! ]*$/, '').trim().replace(/^[ .：:、]+|[ .：:、]+$/g, '');
+      if (!phrase || filler.test(phrase)) continue;
+      title = phrase;
+      break;
+    }
+    if (!title) {
+      const name = String(batch?.[0]?.name || '').split('/').pop();
+      return name ? '查看附件：' + name.slice(0, 20) : '新对话';
+    }
+    return title.length > 32 ? title.slice(0, 31).trimEnd() + '…' : title;
+  }
+  function runningAction(thread=state.activePcSessionId?null:state.activeThread){
+    if(!state.turnControls || !thread?.active_turn_id) return 'queue';
+    if(thread.running_input_mode==='steer' || thread.supports_steer) return 'steer';
+    if(thread.running_input_mode==='interrupt' || thread.supports_interrupt) return 'interrupt';
+    return 'queue';
+  }
+  const runningInputCopy={
+    steer:{label:'追加到当前轮',hint:'Enter 追加到当前轮 · Tab 排队发送',placeholder:'补充或修正指令…（Enter 追加到当前轮）'},
+    interrupt:{label:'打断并续聊',hint:'Enter 打断当前轮并续聊 · Tab 排队发送',placeholder:'输入新指令打断并继续…（Enter 打断并续聊）'},
+    queue:{label:'排队发送',hint:'当前对话暂不支持同轮追加，将排队发送',placeholder:'补充或修正指令…（Enter 排队发送）'}
+  };
+  // 选择栏回调只注册一次；模块缺失或尚未切到云端会话时保持静默降级。
+  function syncInteractiveQuestionDock() {
+    const iq = typeof window !== 'undefined' ? window.TailAIInteractiveQuestions : null;
+    if (!iq || typeof iq.configure !== 'function' || typeof iq.sync !== 'function') return;
+
+    function clearQuestionState(threadId) {
+      const path = '/api/threads/' + encodeURIComponent(threadId);
+      if (typeof evictDetailCache === 'function') evictDetailCache(path);
+      else if (typeof detailCache !== 'undefined' && detailCache && typeof detailCache.delete === 'function') detailCache.delete(path);
+      const cleared = {awaiting_input: false, pending_question: null, pending_question_count: 0, pending_question_mode: null};
+      if (state.activeThread && String(state.activeThread.id) === String(threadId)) Object.assign(state.activeThread, cleared);
+      const row = state.threads.find(item => String(item.id) === String(threadId));
+      if (row) Object.assign(row, cleared);
+    }
+
+    if (!interactiveQuestionDockConfigured) {
+      iq.configure({
+        getActiveThreadId: () => state.activeThreadId,
+        onToast: (text, kind) => showToast(text, kind),
+        onSubmit: async (threadId, payload) => {
+          const res = await apiFetch('/api/threads/' + encodeURIComponent(threadId) + '/question-response', {method: 'POST', body: JSON.stringify(payload)});
+          clearQuestionState(threadId);
+          if (res.mode === 'followup' && res.started) {
+            // 现有后端 started 为布尔值；兼容携带 started.thread 的扩展响应。
+            const started = typeof res.started === 'object' ? res.started : null;
+            const nextThread = (started && started.thread) || res.thread || (state.activeThread && String(state.activeThread.id) === String(threadId)
+              ? {...state.activeThread, id: threadId, running: true} : {id: threadId, running: true});
+            applyQueueThread(nextThread);
+            if (started) mergeTurn(started);
+            connectThreadWs(threadId);
+          } else {
+            renderThreads(new Set([threadId]));
+            syncComposerActions();
+            showToast(res.summary || '已提交回答，继续执行中…', 2600);
+          }
+        },
+        onSkip: async (threadId, payload) => {
+          const res = await apiFetch('/api/threads/' + encodeURIComponent(threadId) + '/question-response', {method: 'POST', body: JSON.stringify({...payload, action: 'skip'})});
+          clearQuestionState(threadId);
+          renderThreads(new Set([threadId]));
+          syncComposerActions();
+          showToast(res.summary || '已跳过提问', 2400);
+        },
+      });
+      interactiveQuestionDockConfigured = true;
+    }
+
+    if (state.activePcSessionId || !state.activeThread || !(state.activeThread.awaiting_input || state.activeThread.pending_question)) iq.sync(null);
+    else iq.sync(state.activeThread);
+  }
+
+  function syncComposerActions() {
+    if(slashItems.length && !mentionKey) showSlashMenu(false);
+    const running=isConversationRunning(), draft=hasComposerDraft();
+    const pcCloudMode=Boolean(state.activePcSessionId && state.pcTargetMode!=='B');
+    const awaiting=!state.activePcSessionId && Boolean(state.activeThread && (state.activeThread.awaiting_input || state.activeThread.pending_question));
+    const send=$('sendBtn'), queue=$('queueBtn'), stop=$('stopBtn'), input=$('promptInput'), hint=$('turnHint');
+    const action=runningAction(), copy=runningInputCopy[action], label=pcCloudMode?'转至云端发送':copy.label;
+    if(stop) stop.hidden=!running;
+    if(queue) queue.hidden=!running || !draft || pcCloudMode;
+    if(hint){hint.hidden=!running&&!awaiting;hint.textContent=awaiting?(running
+      ?'待回答 · 请在上方选择栏作答并点击「提交并继续」，提交后原轮自动继续'
+      :'待回答 · 请在上方选择栏选择或填写自定义回复，提交后自动继续')
+      :pcCloudMode?'本机正在运行 · 发送消息或点「立即转云端继续 (A)」将直接接管到云端':!state.turnControls?'运行中发送需要服务升级，草稿会保留':copy.hint;}
+    if(send){
+      send.hidden=running && !draft;
+      send.classList?.toggle('is-queue',running && !pcCloudMode && action==='queue');
+      send.classList?.toggle('is-interrupt',running && !pcCloudMode && action==='interrupt');
+      send.title=running?label+' (Enter)':'发送消息 (Enter)';
+      send.setAttribute?.('aria-label',running?label:'发送');
+    }
+    const icon=$('sendBtnIcon'); if(icon && icon.innerHTML!==ICONS.arrowUp) icon.innerHTML=ICONS.arrowUp;
+    if(input) input.placeholder=running?(pcCloudMode?'输入补充指令并直接转云端继续…（Enter 发送）':copy.placeholder):state.activePcSession ?
+      (state.pcTargetMode==='B'?`直接在本机 (${state.activePcSession.workspace_dir || '原目录'}) 运行 Agent 读写代码…`:'输入问题发送，或点上方「立即云端接力 (A)」直接转入云端…'):'输入任务或提问…（输入 / 查看命令）';
+    // 运行结束或压缩状态变化时立即重算提示条，让按钮在「结束后可压缩」与可点击之间即时切换。
+    if (typeof renderContextAlertBanner === 'function') renderContextAlertBanner();
+    syncInteractiveQuestionDock();
+  }
+
+  function currentQueue(){
+    return (state.activePcSessionId ? state.activePcSession : state.activeThread)?.queued_turns || [];
+  }
+  function renderQueueTray(){
+    const tray=$('queueTray'); if(!tray?.classList) return;
+    const items=currentQueue(), running=isConversationRunning();
+    const paused=!running || (state.activePcSessionId?state.activePcSession?.queue_paused:state.activeThread?.queue_paused);
+    tray.hidden=!items.length;
+    tray.innerHTML=!items.length?'':`<div class="queue-header"><strong>⏳ 待发队列 (${items.length})</strong><span class="${paused?'queue-paused':''}">${paused?'已暂停自动续发 · 可点「立即发送」或「编辑」':'已排队 · 本轮完成后逐条发送'}</span>${items.length>=2?'<button type="button" data-clear-queue="1">清空队列</button>':''}</div>`+items.map((item,index)=>{
+      const id=escapeHtml(String(item.id));
+      return `<div class="queue-row"><span>${index+1}</span><span class="queue-summary">${escapeHtml(item.text || '附件')}</span>${item.attachments?.length?`<span>📎 ${item.attachments.length}</span>`:''}<div class="queue-tools">${running?'':`<button type="button" data-promote-queue="${id}">立即发送</button>`}<button type="button" data-edit-queue="${id}">✎ 编辑</button><button type="button" data-del-queue="${id}" aria-label="删除待发项">✕</button></div></div>`;
+    }).join('');
+  }
+
+  function applyQueueThread(thread){
+    if(!thread) return;
+    const index=state.threads.findIndex(item=>item.id===thread.id);
+    if(index<0) state.threads.unshift(thread); else state.threads[index]=thread;
+    if(thread.id===state.activeThreadId) state.activeThread=thread;
+    renderThreads(new Set([thread.id])); renderQueueTray(); syncComposerActions();
+  }
+  function settlePreviousTurn(messages,result){
+    if(!result.assistant_message) return;
+    for(const item of messages){
+      if(item.id===result.assistant_message.id) continue;
+      if(result.interrupted && (item.status==='streaming' || item.id===result.interrupted_turn_id)) item.status='cancelled';
+      else if(item.status==='streaming') item.status='done';
+    }
+  }
+  function mergeTurn(result){
+    settlePreviousTurn(state.messages,result);
+    for(const message of [result.user_message,result.assistant_message]){
+      if(!message) continue;
+      const existing=state.messages.find(item=>item.id===message.id);
+      if(!existing) state.messages.push(message);
+      else if(existing.status!=='streaming' || !existing.content) {Object.assign(existing,message);if(cards.has(existing.id))cards.get(existing.id).sig=null;}
+    }
+    renderStream(); scrollBottom(true);
+  }
+
+  async function queueAction(button){
+    const data=button.dataset, id=data.promoteQueue ?? data.editQueue ?? data.delQueue;
+    const item=currentQueue().find(entry=>String(entry.id)===id), epoch=navigation, origin=draftKey();
+    if(!item && !data.clearQueue) return;
+    if(state.activePcSessionId){
+      const path=`/api/pc/sessions/${encodeURIComponent(state.activePcSessionId)}/queue`+(item?'/'+encodeURIComponent(id):'');
+      const result=await apiFetch(path+(data.promoteQueue?'/promote':''),{method:data.promoteQueue?'POST':'DELETE'});
+      if(epoch===navigation){Object.assign(state.activePcSession,result.session||result);if(data.promoteQueue)mergeTurn(result);}
+    } else {
+      const tid=state.activeThreadId, path=`/api/threads/${encodeURIComponent(tid)}/queue`+(item?'/'+encodeURIComponent(id):'');
+      const result=data.promoteQueue ? await apiFetch(path+'/promote',{method:'POST'}) : await apiFetch(path,{method:'DELETE'});
+      applyQueueThread(result.thread);
+      if(epoch===navigation && data.promoteQueue){mergeTurn(result);connectThreadWs(tid);}
+      if(data.editQueue && result.removed===false) return;
+    }
+    if(data.editQueue){
+      if(epoch!==navigation){const draft=drafts.get(origin);storeDraft(origin,[draft?.text,item.text].filter(Boolean).join('\n'),draft?.attachments||[],draft?.quotes||[]);return;}
+      const input=$('promptInput'); input.value=[input.value,item.text].filter(Boolean).join('\n');
+      input.dispatchEvent(new Event('input')); input.focus?.();
+      if(item.attachments?.length) showToast('文本已恢复，附件需重新选择');
+    }
+    renderQueueTray(); syncComposerActions();
+  }
+
+  async function stopActiveRun(){
+    if(loadingConversation || !isConversationRunning()) return;
+    if(sending && !(state.activeThread?.active_turn_id || state.activePcSession?.active_turn_id)){stopQueued=true;return;}
+    const sid=state.activePcSessionId, id=sid || state.activeThreadId; if(!id) return;
+
+    await apiFetch(`${sid?'/api/pc/sessions':'/api/threads'}/${encodeURIComponent(id)}/stop`,{method:'POST',body:JSON.stringify({turn_id:(sid?state.activePcSession:state.activeThread)?.active_turn_id})});
+    renderQueueTray();
+  }
+
+  function sendOrStop() {
+    const pcCloudMode = Boolean(state.activePcSessionId && state.pcTargetMode !== 'B');
+    return submitComposer(!pcCloudMode && isConversationRunning() ? runningAction() : undefined);
+  }
+
+  function applyPcHandoffResult(pcsid, hoRes, opts = {}) {
+    const pcRow = state.pcSessions.find((item) => item.id === pcsid);
+    if (pcRow) {
+      pcRow.imported_thread_id = hoRes.thread.id;
+      pcRow.running = false;
+    }
+    // 云端接力成功后同步清理内存与持久化详情缓存
+    const pcPath = '/api/pc/sessions/' + encodeURIComponent(pcsid);
+    const threadPath = '/api/threads/' + encodeURIComponent(hoRes.thread.id);
+    (typeof evictDetailCache === 'function' ? evictDetailCache(pcPath) : detailCache.delete(pcPath));
+    (typeof evictDetailCache === 'function' ? evictDetailCache(threadPath) : detailCache.delete(threadPath));
+    const cloudThread = Object.assign({}, hoRes.thread, { running: Boolean(hoRes.started || hoRes.thread.running) });
+    state.threads = [cloudThread, ...state.threads.filter((x) => x.id !== cloudThread.id)];
+    if (opts.epoch !== undefined && opts.epoch !== navigation) {
+      renderThreads();
+      if (opts.notify) showToast('云端接力已完成，可在云端会话列表查看');
+      return;
+    }
+    closePcSessionWs();
+    state.activePcSessionId = null;
+    state.activePcSession = null;
+    state.sideScope = 'cloud';
+    state.activeThreadId = cloudThread.id;
+    updateHistoryLocation(cloudThread.id);
+    rememberOpen(cloudThread.id, false);
+    state.activeThread = cloudThread;
+    resetHistory();
+    state.messages = hoRes.messages || [];
+    state.compactEvents=hoRes.compact_events||[];state.compactionStatus=hoRes.compaction_status??null;
+    if (opts.carryDraft) {
+      storeDraft(opts.origin, '', [], []);
+      const ta = $('promptInput');
+      if (ta) { ta.value = opts.rawDraft || ''; ta.style.height = 'auto'; }
+      state.quotes = opts.activeQuotes || [];
+      storeDraft(cloudThread.id, opts.rawDraft || '', [], state.quotes);
+      renderQuoteTray();
+    }
+    connectThreadWs(state.activeThreadId);
+    renderThreads();
+    renderStream();
+    syncControlsUI();
+    scrollBottom(true);
+    if (opts.focusComposer && !cloudThread.running) {
+      if (typeof matchMedia !== 'function' || !matchMedia('(pointer: coarse)').matches) $('promptInput')?.focus?.();
+    }
+    if (opts.notify) {
+      if (opts.resumeError) showToast('已导入云端会话，但自动续跑失败：' + opts.resumeError, 4500);
+      else if (opts.stopWarning) showToast(opts.stopWarning, 4200);
+      else if (opts.action === 'took_over_running') showToast('已停止本机运行并转至云端继续执行');
+      else if (opts.action === 'resumed_pending') showToast('已导入本机会话并在云端继续回复');
+      else if (opts.action === 'imported') showToast('已导入并跳转至云端会话');
+    }
+  }
+
+  async function handoffActivePcSession() {
+    if (loadingConversation || sending || state.pcHandoffInFlight) return;
+    if (!state.activePcSessionId || !state.activePcSession) return;
+    const pcsid = state.activePcSessionId;
+    const sess = state.activePcSession;
+    const epoch = navigation;
+    const origin = draftKey();
+    const ta = $('promptInput');
+    const rawDraft = ta ? ta.value : '';
+    const activeQuotes = cloneQuotes(state.quotes);
+    const wasRunning = Boolean(sess.running || state.messages.some((m) => m.status === 'streaming'));
+    const activeTurnId = sess.active_turn_id;
+
+    state.pcTargetMode = 'A';
+    state.pcHandoffInFlight = true;
+    rememberModelChoice(false);
+    syncControlsUI();
+
+    try {
+      const hoRes = await apiFetch(`/api/pc/sessions/${encodeURIComponent(pcsid)}/handoff`, {
+        method: 'POST',
+        body: JSON.stringify({
+          text: '',
+          resume_pending: true,
+          takeover_running: true,
+          engine: state.selectedEngine,
+          model: state.selectedModel,
+          effort: state.selectedEffort,
+          exit_id: state.selectedExit,
+          permission_mode: state.permissionMode,
+          ...mainAccountOptions(), ...subagentOptions(),
+          workspace_dir: state.workspaceDir
+        })
+      });
+
+      let action = hoRes.handoff_action || 'imported';
+      let stopWarning = hoRes.stop_warning || '';
+      let resumeError = '';
+
+      // 兼容尚未重启加载新版 handoff 的旧后端：由前端补齐停止本机 + 末尾未回复/运行中续跑
+      if (!hoRes.handoff_handled_takeover) {
+        if (wasRunning) {
+          try {
+            await apiFetch(`/api/pc/sessions/${encodeURIComponent(pcsid)}/stop`, {
+              method: 'POST',
+              silent: true,
+              body: JSON.stringify(activeTurnId != null ? { turn_id: activeTurnId } : {})
+            });
+          } catch (_) {
+            stopWarning = '本机未确认停止，已直接转至云端继续';
+          }
+        }
+        if (!hoRes.started) {
+          const importedMsgs = Array.isArray(hoRes.messages) ? hoRes.messages : [];
+          let effectiveTail = null;
+          let skippedEmptyAsst = false;
+          for (let i = importedMsgs.length - 1; i >= 0; i--) {
+            const m = importedMsgs[i];
+            if (m.role !== 'assistant') { effectiveTail = m; break; }
+            const hasBody = Boolean((m.content || '').trim());
+            const hasTools = Boolean(Array.isArray(m.tool_events) && m.tool_events.length);
+            const hasErr = Boolean((m.error_text || '').trim());
+            if (!hasBody && !hasTools && !hasErr) {
+              skippedEmptyAsst = true;
+              continue;
+            }
+            effectiveTail = m;
+            break;
+          }
+          const hasAnyUser = importedMsgs.some((m) => m.role === 'user' && (m.content || '').trim());
+          try {
+            if (effectiveTail && effectiveTail.role === 'user' && (effectiveTail.content || '').trim()) {
+              const started = await apiFetch(
+                `/api/threads/${encodeURIComponent(hoRes.thread.id)}/messages/${encodeURIComponent(effectiveTail.id)}/regenerate`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    engine: state.selectedEngine,
+                    model: state.selectedModel,
+                    effort: state.selectedEffort,
+                    permission_mode: state.permissionMode,
+                    ...mainAccountOptions(), ...subagentOptions()
+                  })
+                }
+              );
+              hoRes.started = started;
+              if (started.thread) hoRes.thread = started.thread;
+              const kept = importedMsgs.filter((m) => m.id <= effectiveTail.id);
+              if (started.assistant_message) kept.push(started.assistant_message);
+              hoRes.messages = kept;
+              action = wasRunning ? 'took_over_running' : 'resumed_pending';
+            } else if (
+              effectiveTail && effectiveTail.role === 'assistant' && hasAnyUser && (
+                wasRunning
+                || skippedEmptyAsst
+                || ['streaming', 'cancelled', 'interrupted'].includes(effectiveTail.status)
+                || (!(effectiveTail.content || '').trim() && Array.isArray(effectiveTail.tool_events) && effectiveTail.tool_events.length)
+              )
+            ) {
+              const started = await apiFetch(`/api/threads/${encodeURIComponent(hoRes.thread.id)}/send`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  text: '已从本机转至云端接力，请结合以上前序对话与已完成进展，直接继续完成用户的上一条未完任务。',
+                  engine: state.selectedEngine,
+                  model: state.selectedModel,
+                  effort: state.selectedEffort,
+                  exit_id: state.selectedExit,
+                  permission_mode: state.permissionMode,
+                  ...mainAccountOptions(), ...subagentOptions(),
+                  workspace_dir: state.workspaceDir
+                })
+              });
+              hoRes.started = started;
+              if (started.thread) hoRes.thread = started.thread;
+              const nextMsgs = importedMsgs.slice();
+              if (started.user_message) nextMsgs.push(started.user_message);
+              if (started.assistant_message) nextMsgs.push(started.assistant_message);
+              hoRes.messages = nextMsgs;
+              action = wasRunning ? 'took_over_running' : 'resumed_pending';
+            }
+          } catch (err) {
+            resumeError = err.message || '请检查连接';
+          }
+        }
+      }
+
+      applyPcHandoffResult(pcsid, hoRes, {
+        epoch,
+        origin,
+        rawDraft,
+        activeQuotes,
+        carryDraft: true,
+        focusComposer: true,
+        action,
+        stopWarning,
+        resumeError,
+        notify: true
+      });
+    } catch (err) {
+      showToast('云端接力失败：' + (err.message || '请检查连接'));
+    } finally {
+      state.pcHandoffInFlight = false;
+      syncControlsUI();
+    }
+  }
+
+  function openResumeList(){
+    if(window.innerWidth<=860) toggleMobileSidebar(true);
+    else $('appShell').classList.remove('sidebar-collapsed');
+    const tab=$(state.sideScope==='pc'?'scopePcTab':'scopeCloudTab');
+    tab?.focus();
+  }
+
+  async function updateThreadMeta(tid,patch){
+    try {
+      const result=await apiFetch(`/api/threads/${encodeURIComponent(tid)}`,{method:'PATCH',body:JSON.stringify(patch)});
+      if (Object.hasOwn(patch,'title')) {applyUpdatedThreadTitle(result.thread);return true;}
+      const row=state.threads.find(item=>item.id===tid);
+      if(row) Object.assign(row,result.thread);
+      renderThreads();
+      if(state.activeThreadId===tid && state.activeThread){Object.assign(state.activeThread,result.thread);syncControlsUI();}
+      return true;
+    } catch(err){showToast(err.message);return false;}
+  }
+
+  function openRenameSheet(thread){
+    if(!thread) return showToast('请在已有云端会话中使用 /rename');
+    openSheet('重命名会话','<form id="renameForm" class="title-rename-form"><input class="clean-input" id="renameTitle" required maxlength="180" aria-label="会话标题"><div class="title-actions"><button type="button" class="soft-btn" id="renameAiSuggestBtn">AI 生成标题</button><button type="submit" class="solid-btn">保存</button></div></form>');
+    const form=$('renameForm'), input=$('renameTitle');
+    const suggest=$('renameAiSuggestBtn'), save=form.querySelector('[type="submit"]');
+    input.value=thread.title; input.focus(); input.select();
+    suggest.onclick=async ()=>{
+      if (pendingTitleRequests.has(thread.id)) return;
+      input.readOnly=true; save.disabled=true;
+      try {
+        const updated=await regenerateThreadTitle(thread.id,suggest);
+        if(updated) input.value=updated.title;
+      } finally {input.readOnly=false; save.disabled=false;}
+    };
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      if(save.disabled || pendingTitleRequests.has(thread.id)) return;
+      const title=input.value.trim();
+      if(!title) return;
+      save.disabled=suggest.disabled=true;
+      try {if(await updateThreadMeta(thread.id,{title}) && $('renameForm')===form) closeSheet();}
+      finally {save.disabled=suggest.disabled=false;}
+    };
+  }
+
+  // 本机版本的命令参考快照，不包含用户技能；安装包条目也可能受账号、平台和功能开关限制。
+  const slashCatalog = {
+    "kimi": [
+        "Kimi CLI 1.51.0",
+        "init compact clear yolo afk plan add-dir export import exit help btw version model editor changelog feedback new title sessions task theme web vis upgrade mcp hooks undo fork quit h ? reset release-notes rename resume"
+    ],
+    "codex": [
+        "Codex CLI 0.128.0",
+        "model fast approvals permissions keymap experimental autoreview memories skills review rename new resume fork init compact plan goal collab agent side copy diff mention status debug-config title statusline theme mcp apps plugins logout quit exit feedback ps stop clean clear personality realtime settings subagents"
+    ],
+    "claude": [
+        "Claude Code 2.1.333",
+        "access add-dir advisor agents artifacts auto-mode-setup autocompact autofix-pr background branch brief btw bug cd clear cloud-plugins color compact config context copy daemon design-consent design-login design-revoke desktop diff effort exit export extra-usage fast feedback focus fork goal help hooks ide import init insights install install-github-app install-slack-app list-agents login logout mcp memory mobile model output-style passes pause-memory permissions plan plugin powerup privacy-settings pro-trial-expired project rate-limit-options recap reload-plugins reload-skills remote-control remote-env rename restart resume scroll-speed session setup-bedrock setup-vertex skill-doctor skills status stop subtask tasks team-onboarding teleport terminal-setup theme tui ultraplan ultrareview upgrade usage usage-credits use-case version voice web-setup wellbeing workflows"
+    ],
+    "droid": [
+        "Factory Droid 1.24.0",
+        "account agent-effectiveness-report answer archive automations billing btw bug cd clear commands compact compress connectors context copy cost create-skill cwd diagnostics droids exit fast favorite fork handoff help hooks ide install-slack-app language limits link-work login logout loop mcp missions model new pin plugins quit readiness-fix readiness-report rename resume review rewind-conversation sessions settings settings-debug setup-incident-response share side skills stats status statusline terminal-setup themes tree tui vim workstreams"
+    ],
+    "workbuddy": [
+        "WorkBuddy / CodeBuddy 2.188.0",
+        "help clear new login logout doctor status add-dir agents multitask branch btw compact config context cost init mcp memory model model:lite model:reasoning agent-mode model:image-gen model:video-gen permissions plan goal upgrade bashes terminal-setup todos statusline security-review theme export feedback fork resume rewind sandbox stats ide plugin plugin-validate reload-plugins skills insights simplify code-review verify copy debug"
+    ],
+    "agy": [
+        "AGY 1.5.20",
+        "agents artifact btw changelog clear config context copy credits dictate diff effort exit feedback fork help hooks keybindings logout mcp model open permissions plugin projects rename resume rewind search skills statusline tasks thinking title usage"
+    ],
+    "pi": ["Pi Coding Agent", "login logout settings model new resume"],
+    "openclaw": ["OpenClaw 嵌入式", "model config"],
+    "muse": [
+        "Muse 1.4.25-R9361.1",
+        "clear compact copy effort exit export feedback login logout model new permissions plan quit resume skills usage"
+    ]
+};
+  function slashDriver(){
+    const id=state.selectedEngine;
+    return id==='glm' || (id==='kimi' && state.kimiConfig.has_key) ? 'claude' : id;
+  }
+  function nativeNames(){return (slashCatalog[slashDriver()]?.[1] || '').split(' ').filter(Boolean);}
+  function lastSlashReply(){return state.messages.findLast(m=>m.role==='assistant' && m.content && m.status!=='streaming');}
+  async function copySlashReply(){showToast(await copyTextSafe(lastSlashReply()?.content) ? '已复制最近一条回复' : '未能复制回复');}
+  async function exportSlashChat(){
+    const tid=state.activeThreadId, epoch=navigation;
+    const data=await apiFetch(`/api/threads/${encodeURIComponent(tid)}?peek=1`);
+    if(navigation!==epoch) return;
+    const text=(data.messages||[]).filter(m=>['assistant','user'].includes(m.role)).map(m=>`## ${m.role==='user'?'用户':'助手'}\n\n${m.content||''}`).join('\n\n');
+    const url=URL.createObjectURL(new Blob([text],{type:'text/markdown;charset=utf-8'}));
+    const link=document.createElement('a');link.href=url;link.download=`TailAI-${tid}.md`;
+    document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
+    showToast('已导出对话 Markdown');
+  }
+  const workspaceApi=(path,dir)=>path+'?workspace_dir='+encodeURIComponent(dir||'');
+  const postWorkbench=(path,data)=>apiFetch(path,{method:'POST',body:JSON.stringify(data)});
+  function learnFromTurn(index){
+    const input=$('promptInput');if(!input || !savedCloud()) return;
+    const source=Number.isInteger(index)?`第 ${index+1} 条消息`:'刚才的讨论';
+    input.value=`请从${source}提炼已确认的约束、适用范围和验证方法，去重后更新本目录 AGENTS.local.md；如需修改 AGENTS.md，请先列出改动并等我确认。`;
+    storeDraft();syncComposerActions();input.focus?.();
+  }
+  async function openRulesSheet(initialTab='workspace'){
+    if(state.activePcSessionId) return showToast('请选择云端工作区');
+    const dir=state.workspaceDir;
+    openSheet('分层规则','<section id="rulesPane">正在读取规则…</section>',true);
+    const pane=$('rulesPane');if(!pane) return;
+    let bundle, tab=initialTab, armedKey='', armedTimer=null;
+    const clearArm=()=>{armedKey='';clearTimeout(armedTimer);};
+    const draw=()=>{
+      clearArm();
+      const ws=bundle.workspace, global=tab==='global', local=!global && ws.mode!=='dedicated';
+      // 规则锁兼容新字段 rule_locked 与旧字段 is_protected_thesis。
+      const locked=Boolean(ws.rule_locked ?? ws.is_protected_thesis);
+      const doc=global?bundle.global_rules:ws, content=local?ws.local_supplement:doc.content;
+      const stamp=local?ws.local_supplement_updated_at:doc.updated_at;
+      const lockTools=global?'':
+        `<button type="button" class="soft-btn is-sm" data-rule-lock-toggle aria-pressed="${locked}">${locked?'已锁定独立规则':'锁定独立规则'}</button>${locked?'<span class="wb-lock-hint">不受全局规则覆盖</span>':''}`;
+      pane.innerHTML=`<div class="seg-tabs is-two"><button type="button" class="seg-tab ${global?'':'is-active'}" data-scope="workspace">当前工作区规则</button><button type="button" class="seg-tab ${global?'is-active':''}" data-scope="global">全局总规则</button></div>
+        <p class="quota-note">${global?'修改将同步作用于 Gemini / Codex / Claude / GLM / Kimi / WorkBuddy 及所有继承目录，保存自动留存历史备份。':ws.mode==='inherited'?'当前目录继承全局 AGENTS.md 真源；以下仅编辑本目录附加补充规则。':local?'本目录尚无主规则，可先添加补充规则。':'当前目录使用独立 AGENTS.md。'}</p>
+        <div class="wb-tools"><code class="mono">${escapeHtml(local?ws.local_supplement_path:doc.path)}</code>${lockTools}${global?'':local?'<button type="button" class="soft-btn is-sm" data-convert="dedicated">转为独立 AGENTS.md</button>':locked?'':'<button type="button" class="soft-btn is-sm" data-convert="inherit_global">恢复继承全局规则</button>'}</div>
+        <textarea class="wb-editor clean-input" maxlength="128000" aria-label="规则正文"></textarea><div class="wb-tools"><button type="button" class="solid-btn" data-save>保存规则</button><output></output></div>`;
+      const editor=pane.querySelector('textarea'), status=pane.querySelector('output');editor.value=content||'';
+      const report=()=>{status.textContent=`${editor.value.length} 字符 · ${stamp?new Date(stamp*1000).toLocaleString():'尚未修改'}${bundle.backup_path?' · 备份：'+bundle.backup_path.split('/').pop():''}`;};report();editor.oninput=report;
+      pane.onclick=async event=>{
+        const button=event.target.closest('button');if(!button || pane.dataset.busy) return;
+        if(button.dataset.scope){
+          if(button.dataset.scope===tab) return;
+          if(editor.value!==content && armedKey!=='scope:'+button.dataset.scope){
+            armedKey='scope:'+button.dataset.scope;clearTimeout(armedTimer);armedTimer=setTimeout(clearArm,4000);
+            showToast('有未保存修改，再次点击标签将放弃修改并切换');return;
+          }
+          clearArm();tab=button.dataset.scope;draw();return;
+        }
+        // 锁定/解除锁定独立规则：直接提交，成功后用返回的 bundle 重绘面板。
+        if(button.hasAttribute('data-rule-lock-toggle')){
+          clearArm();pane.dataset.busy='1';button.disabled=true;editor.readOnly=true;
+          try{bundle=await postWorkbench('/api/workspaces/rule-lock',{workspace_dir:dir,locked:!locked});draw();showToast(locked?'已解除独立规则锁定':'已锁定独立规则');}
+          catch(error){showToast(error.message);}finally{delete pane.dataset.busy;button.disabled=false;editor.readOnly=false;}
+          return;
+        }
+        const convert=button.dataset.convert;
+        if(convert && armedKey!=='convert:'+convert){
+          armedKey='convert:'+convert;clearTimeout(armedTimer);armedTimer=setTimeout(clearArm,4000);
+          showToast(convert==='dedicated'?'再次点击确认：复制全局规则为本目录独立文件':'再次点击确认：恢复继承全局规则（当前文件将自动备份）');return;
+        }
+        clearArm();
+        pane.dataset.busy='1';button.disabled=true;editor.readOnly=true;
+        try{bundle=await postWorkbench('/api/rules',{scope:tab,workspace_dir:dir,workspace_mode:convert||(local?'supplement':'dedicated'),content:convert==='dedicated'?bundle.global_rules.content:editor.value});draw();showToast('规则已保存');}
+        catch(error){showToast(error.message);}finally{delete pane.dataset.busy;button.disabled=false;editor.readOnly=false;}
+      };
+    };
+    try{bundle=await apiFetch(workspaceApi('/api/rules',dir));draw();}catch(error){pane.textContent=error.message;}
+  }
+  const diffResults=new Map(),diffRequests=new Map();
+  let diffTimer;
+  function scheduleDiff(force=false){
+    clearTimeout(diffTimer);
+    if(!state.uiPrefs.drawer_open)return;
+    const badge=$('drawerDiff'),dir=state.workspaceDir;if(!badge)return;
+    const btn=badge.closest?.('button');
+    const paint=result=>{if(!state.uiPrefs.drawer_open||state.activePcSessionId||state.workspaceDir!==dir)return;
+      if(btn)btn.disabled=!result.is_git;badge.classList?.toggle('is-changed',Boolean(result.summary.changed));badge.textContent=result.is_git?String(result.summary.changed):'非 Git';};
+    const cached=diffResults.get(dir);
+    if(dir&&!state.activePcSessionId&&!force&&cached&&Date.now()-cached.time<15000){paint(cached.result);return;}
+    if(btn)btn.disabled=true;badge.textContent='—';badge.classList?.remove?.('is-changed');
+    if(!dir||state.activePcSessionId)return;
+    diffTimer=setTimeout(()=>{
+      if(!state.uiPrefs.drawer_open)return;
+      if(!diffRequests.has(dir))diffRequests.set(dir,apiFetch(workspaceApi('/api/workspaces/git-diff',dir),{silent:true}).then(result=>{
+        diffResults.set(dir,{result,time:Date.now()});paint(result);refreshOverview();
+      }).catch(()=>{}).finally(()=>diffRequests.delete(dir)));
+    },180);
+  }
+  function renderUnifiedDiff(text){return `<pre class="wb-diff">${text.split('\n').map(line=>`<code class="${line.startsWith('@@')?'wb-hunk':line.startsWith('+')?'wb-add':line.startsWith('-')?'wb-del':''}">${escapeHtml(line)||' '}</code>`).join('')}</pre>`;}
+  // 跟踪文件带 Git 头，未跟踪文件只有统一差异头；块内的加减号始终是正文。
+  function diffPath(raw){
+    let path=(raw||'').split('\t')[0];
+    if(path.startsWith('"')){
+      try{path=JSON.parse(path.replace(/(?:\\[0-7]{3})+/g,oct=>decodeURIComponent(oct.replace(/\\([0-7]{3})/g,(_,n)=>'%'+parseInt(n,8).toString(16).padStart(2,'0')))));}catch{}
+    }
+    return path==='/dev/null'?'':path.replace(/^[ab]\//,'');
+  }
+  function parseDiffSections(diffText,files=[],targetFile=''){
+    if(!diffText)return [];
+    const lines=diffText.replace(/\n$/,'').split('\n'), sections=new Map();
+    let current=null,oldLeft=0,newLeft=0,gitHeader=false;
+    const start=path=>{
+      path=path||targetFile||(files.length===1&&files[0].path)||'当前差异';
+      if(!sections.has(path))sections.set(path,{path,lines:[],add:0,del:0});
+      current=sections.get(path);oldLeft=newLeft=0;
+    };
+    for(let index=0;index<lines.length;index++){
+      const line=lines[index];
+      if(line.startsWith('diff --git ')){
+        const match=line.match(/^diff --git (?:"(?:\\.|[^"\\])*"|.*?) ("b\/.*"|b\/.*)$/);
+        start(diffPath(match?.[1]));gitHeader=true;
+      }else if(!oldLeft&&!newLeft&&line.startsWith('--- ')&&lines[index+1]?.startsWith('+++ ')){
+        const path=diffPath(lines[index+1].slice(4))||diffPath(line.slice(4));
+        if(!gitHeader||current.path!==path)start(path);
+        current.lines.push(line,lines[++index]);gitHeader=false;continue;
+      }else{
+        if(!current)start('');
+        const hunk=line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/);
+        if(hunk){oldLeft=Number(hunk[1]??1);newLeft=Number(hunk[2]??1);gitHeader=false;}
+        else if(line.startsWith('+')){current.add++;newLeft=Math.max(0,newLeft-1);}
+        else if(line.startsWith('-')){current.del++;oldLeft=Math.max(0,oldLeft-1);}
+        else if(line.startsWith(' ')){oldLeft=Math.max(0,oldLeft-1);newLeft=Math.max(0,newLeft-1);}
+      }
+      current.lines.push(line);
+    }
+    return [...sections.values()];
+  }
+  function diffTree(files){
+    const group=()=>({dirs:new Map(),rows:[]}),root=group();
+    for(const file of files){
+      let parent=root;const parts=file.path.split('/'),name=parts.pop();
+      for(const dir of parts){if(!parent.dirs.has(dir))parent.dirs.set(dir,group());parent=parent.dirs.get(dir);}
+      parent.rows.push(`<button type="button" class="diff-tree-btn" data-review="${escapeHtml(file.path)}"><span class="diff-st mono">${escapeHtml((file.status||'').trim()||'M')}</span><span class="diff-tree-name mono">${escapeHtml(name)}</span><span class="diff-stat mono"><i class="is-add">+${file.add}</i> / <i class="is-del">-${file.del}</i></span></button>`);
+    }
+    const render=(name,node)=>`<details open data-diff-dir><summary>${escapeHtml(name)}</summary>${node.rows.join('')}${[...node.dirs].map(([dir,child])=>render(dir,child)).join('')}</details>`;
+    return render('根目录',root);
+  }
+  function renderDiffView(result,{targetFile=''}={}){
+    const files=result.files||[], sections=parseDiffSections(result.diff,files,targetFile), partial=Boolean(targetFile||result.truncated);
+    const stats=new Map(files.map(file=>[file.path,{...file,add:Number(file.insertions)||0,del:Number(file.deletions)||0}]));
+    for(const part of sections){
+      const file=stats.get(part.path)||{path:part.path};
+      file.add=partial?(file.insertions??part.add):part.add;file.del=partial?(file.deletions??part.del):part.del;stats.set(part.path,file);
+    }
+    const rows=[...stats.values()],sum=key=>rows.reduce((total,file)=>total+file[key],0),summary=partial?result.summary||{}:{};
+    const large=stats.size>3||sections.reduce((total,part)=>total+part.lines.length,0)>240;
+    const cards=sections.map((part,index)=>{
+      const {add,del}=stats.get(part.path),open=targetFile||!large||(index<3&&part.lines.length<=80);
+      return `<details class="diff-file-card" data-diff-file="${escapeHtml(part.path)}" ${open?'open':''}><summary>${escapeHtml(part.path)} · +${add} / -${del} · ${add+del} 行改动</summary>${renderUnifiedDiff(part.lines.join('\n'))}</details>`;
+    }).join('');
+    return `<div class="wb-tools"><strong>${escapeHtml(result.branch)}</strong><code class="mono">${escapeHtml(result.repo_root)}</code><b>修改 ${summary.changed??stats.size} 个文件 · +${summary.insertions??sum('add')} / -${summary.deletions??sum('del')}</b><button type="button" class="soft-btn is-sm is-accent" data-worktree>新建 Worktree</button><button type="button" class="soft-btn is-sm" data-diff-open="1">全部展开</button><button type="button" class="soft-btn is-sm" data-diff-open="0">全部折叠</button></div><div class="diff-filter-row"><input type="search" class="clean-input diff-filter-inp" data-diff-filter aria-label="按路径筛选" placeholder="按路径筛选…"><button type="button" class="soft-btn is-sm" data-review="">全部改动</button></div><nav class="diff-tree">${diffTree(rows)}</nav>${cards||'暂无文本差异'}${result.truncated?'<p class="quota-note">差异已截断，可按文件查看。</p>':''}`;
+  }
+  function filterDiffView(pane,value){
+    const term=value.trim().toLowerCase();
+    for(const row of pane.querySelectorAll('.diff-tree [data-review],[data-diff-file]'))row.hidden=!(row.dataset.review??row.dataset.diffFile).toLowerCase().includes(term);
+    for(const dir of pane.querySelectorAll('[data-diff-dir]'))dir.hidden=!dir.querySelector('[data-review]:not([hidden])');
+  }
+  async function openDiffSheet(targetFile=''){
+    const dir=state.workspaceDir;openSheet('Git 改动审查','<section id="diffPane">正在读取差异…</section>',true);
+    const pane=$('diffPane');if(!pane)return;
+    try{const result=await apiFetch(workspaceApi('/api/workspaces/git-diff',dir)+'&file='+encodeURIComponent(targetFile));
+      if(!result.is_git){pane.textContent='当前工作区不是 Git 仓库';return;}
+      pane.innerHTML=renderDiffView(result,{targetFile});
+      // 渲染 Git 差异后接入行内批注能力，按工作区目录隔离批注作用域。
+      window.DiffAnnotations?.enhanceDiffPane?.(pane, { scopeKey: 'git:' + dir, dir });
+      pane.oninput=event=>{if(event.target.matches('[data-diff-filter]'))filterDiffView(pane,event.target.value);};
+      pane.onclick=event=>{
+        const button=event.target.closest('button');if(!button)return;
+        if(button.hasAttribute('data-worktree'))openWorktree();
+        else if(button.hasAttribute('data-review'))openDiffSheet(button.dataset.review);
+        else if(button.hasAttribute('data-diff-open'))for(const card of pane.querySelectorAll('[data-diff-file]'))card.open=button.dataset.diffOpen==='1';
+      };
+    }catch(error){pane.textContent=error.message;}
+  }
+  function openWorktree(){
+    const dir=state.workspaceDir;
+    openSheet('新建隔离分支对话 (Worktree)',`<form id="worktreeCreateForm" class="custom-form-box"><p class="quota-note">在独立 Git Worktree 目录中新建分支会话，避免污染当前工作区改动。</p><label class="field-label" for="worktreeLabelInp">分支简短标识（可选，留空自动命名）</label><input id="worktreeLabelInp" class="clean-input mono" maxlength="48" placeholder="例如：feat-cache / fix-ui" autocomplete="off"><div class="quota-actions"><button type="button" class="soft-btn" id="worktreeCancelBtn">取消</button><button type="submit" class="solid-btn" id="worktreeSubmitBtn">创建并进入对话</button></div></form>`);
+    const form=$('worktreeCreateForm'), input=$('worktreeLabelInp'), cancel=$('worktreeCancelBtn'), submit=$('worktreeSubmitBtn');
+    input?.focus();
+    if(cancel) cancel.onclick=()=>closeSheet();
+    if(form) form.onsubmit=async event=>{
+      event.preventDefault();
+      if(submit) submit.disabled=true;
+      try{
+        const result=await postWorkbench('/api/workspaces/worktree',{workspace_dir:dir,label:(input?.value||'').trim()});
+        state.workspaces=result.workspaces;closeSheet();await startFreshCanvas(result.worktree_path);
+        showToast('已创建隔离 Worktree 分支');
+      }catch(error){if(submit) submit.disabled=false;showToast(error.message);}
+    };
+  }
+  const savedCloud=()=>Boolean(state.activeThreadId && !state.activePcSessionId);
+  // 与后端一致的官方上游目录；动态发现不可用时才使用本地回退，不混入网页动作或终端占位项。
+  const upstreamFallback = {
+    agy: [
+      ['goal', '持续执行，直到指定目标完全达成。'],
+      ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact'],
+      ['schedule', '按周期计划或一次性定时执行指令。'],
+      ['browser', '调用浏览器智能体处理网页任务。'],
+      ['plan', '执行任务前先制定详细计划。'],
+      ['grill-me', '通过交互式问答对齐方案细节。'],
+      ['teamwork', '调用多智能体协作团队自主完成大型项目。'],
+      ['learn', '总结近期经验或修正项，沉淀为可复用的技能或规则。'],
+      ['boost', '调用 Boost 多智能体编排器深度处理复杂任务。'],
+      ['agy-customizations', '加载 Antigravity 定制系统参考指南（规则、技能、插件、Hooks 与 MCP）。', 'native_passthrough', 'skill'],
+      ['antigravity-guide', '查询 Google Antigravity（CLI、桌面端、IDE 与 SDK）官方使用与配置指南。', 'native_passthrough', 'skill'],
+      ['run-workflow', '编写并运行编排多智能体并行与流水线任务的 Python 工作流脚本。', 'native_passthrough', 'skill'],
+      ['swarm', '启动多智能体集群在共享消息板上并行协作与交叉核验。']
+    ],
+    codex: [
+      ['init', '初始化工作区 AGENTS.md 协作规则说明。'],
+      ['review', '调用上游代码审查器检查当前工作区改动。', 'native_rpc'],
+      ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact'],
+      ['goal', '持续执行，直到指定目标完全达成。']
+    ],
+    claude: [
+      ['init', '初始化项目 CLAUDE.md 协作引导文件。'],
+      ['review', '审查当前分支或工作区的代码变更。'],
+      ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact'],
+      ['goal', '持续执行，直到指定目标完全达成。']
+    ],
+    workbuddy: [
+      ['init', '初始化当前项目协作配置。'],
+      ['security-review', '审查当前工作区代码的安全隐患。'],
+      ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact'],
+      ['goal', '持续执行，直到指定目标完全达成。']
+    ],
+    kimi: [
+      ['init', '初始化当前工作区上下文引导。'],
+      ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact']
+    ],
+    droid: [
+      ['review', '审查当前工作区的代码变更。'],
+      ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact']
+    ],
+    pi: [], deepseek: [], muse: [], openclaw: []
+  };
+  const slashCache=new Map(), slashRequests=new Map();
+  const slashKey=()=>JSON.stringify([state.selectedEngine,state.workspaceDir]);
+  let lastSlashKey=null;
+  async function refreshSlashDirectory(force=false){
+    if(!state.slashCaps?.discovery){lastSlashKey=null;return;}
+    const key=slashKey();if(!force && lastSlashKey===key)return;
+    lastSlashKey=key;
+    const request=Symbol();slashRequests.set(key,request);
+    try{
+      const data=await apiFetch(`/api/slash-commands?engine=${encodeURIComponent(state.selectedEngine)}&workspace_dir=${encodeURIComponent(state.workspaceDir||'')}`,{silent:true});
+      if(!Array.isArray(data.commands))throw Error('命令目录无效');
+      if(slashRequests.get(key)===request)slashCache.set(key,data);
+    }catch{if(slashRequests.get(key)===request)slashCache.delete(key);}
+    finally{if(slashRequests.get(key)===request)slashRequests.delete(key);}
+    if(key===slashKey() && document.activeElement===$('promptInput'))showSlashMenu(false);
+  }
+  function slashDirectory(){
+    const driver=slashDriver(), live=state.slashCaps?.discovery && slashCache.get(slashKey());
+    let rows;
+    if(Array.isArray(live?.commands)){
+      const isLegacyBackend=live.commands.some(r=>r && ['web','terminal'].includes(r.source));
+      if(!isLegacyBackend){
+        // 动态目录只展示官方上游原生命令与技能，并保持后端返回的原始顺序。
+        rows=live.commands.filter(row=>row && ['native','skill'].includes(row.source)).map(row=>({...row,aliases:[...(row.aliases||[])]}));
+      }else{
+        // 双槽排空过渡期：旧实例仍返回网页/终端槽，按官方目录兜底并追加新发现的技能。
+        rows=(upstreamFallback[driver]||[]).map(([name,description,execution='native_passthrough',source='native'])=>({
+          name:'/'+name,source,execution,description,aliases:[]
+        }));
+        const names=new Set(rows.map(row=>row.name));
+        rows.push(...live.commands.filter(row=>row && row.source==='skill' && !names.has(row.name)).map(row=>({...row,aliases:[...(row.aliases||[])]})));
+      }
+    }else{
+      rows=(upstreamFallback[driver]||[]).map(([name,description,execution='native_passthrough',source='native'])=>({
+        name:'/'+name,source,execution,description,aliases:[]
+      }));
+    }
+    const compact=rows.find(row=>row.name==='/compact');
+    if(compact && !compact.aliases.includes('/compress'))compact.aliases.push('/compress');
+    return {rows,live:Array.isArray(live?.commands)?live:null,driver};
+  }
+  function slashReason(row){
+    // 菜单与提交共用原生压缩校验；其他上游命令始终由官方 CLI 处理。
+    if(row?.name!=='/compact' && row?.execution!=='native_compact')return '';
+    const local=Boolean(state.activePcSessionId);
+    if(local)return '需已保存云端会话';
+    if(state.compactingThreads.has(state.activeThreadId)||state.activeThread?.compacting)return '本会话正在压缩上下文';
+    if(isConversationRunning())return '当前回复完成后可用';
+    if(!state.activeThreadId)return '请先发送消息';
+    if(!state.slashCaps?.compact)return '后端未加载压缩接口';
+    return '';
+  }
+  // 全局命令面板复用工作台动作，斜杠菜单只保留官方上游命令与技能。
+  if(typeof window!=='undefined'){
+    window.TailWorkbenchActions=Object.assign(window.TailWorkbenchActions||{},{
+      openDiffSheet,openRulesSheet,openWorktree,openDotsSheet,openContextBreakdownSheet,showSlashUsage
+    });
+  }
+  function showSlashHelp(){
+    const {rows,driver,live}=slashDirectory();
+    const label=live?.cli_label || slashCatalog[driver]?.[0] || driver;
+    const items=rows.map(row=>`<li><strong>${escapeHtml([row.name,...row.aliases].join(' · '))}</strong>：${escapeHtml(row.description)}</li>`).join('');
+    openSheet('官方上游命令与技能',`<p>${escapeHtml(label)} · 当前引擎的官方上游命令与技能</p><section class="quota-card"><ul>${items||'<li>暂无官方上游命令与技能</li>'}</ul></section>`);
+  }
+  let slashIndex = 0, slashItems = [];
+  let mentionKey='', mentionTimer, mentionVersion=0, harnessRequest, harnessRows;
+  function mentionAt(input){
+    if(!input || state.activePcSessionId) return null;
+    const end=input.selectionStart??input.value.length;
+    if((input.selectionEnd??end)!==end)return null;
+    const text=input.value.slice(0,end);
+    // 子代理提及允许冒号或横向空白作为分隔符；普通文件提及仍以空白结束。
+    const sub=text.match(/(?:^|[\s（(，。；：、])(@sub(?:(?::[ \t]*|[ \t]+)([^\s@`]*))?)$/iu);
+    if(sub)return {start:end-sub[1].length,end,query:sub[2]||'',subagent:true};
+    const match=text.match(/(?:^|[\s（(，。；：、])@([^\s@`]*?)$/u);
+    return match?{start:end-match[1].length-1,end,query:match[1]}:null;
+  }
+  function clearMention(){
+    mentionKey='';mentionVersion++;
+    if(mentionTimer!==undefined){clearTimeout(mentionTimer);mentionTimer=undefined;}
+  }
+  function setSuggestVisible(visible){
+    for(const box of [$('composerSuggest'),$('slashMenu')]) if(box)box.hidden=!visible;
+  }
+  // 统一的单色线性图标，只用于斜杠命令，不改变 @ 提及的既有渲染结构。
+  const slashIconPaths={
+    goal:'<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M9 2h6M12 2v3M18.5 6.5l1.5-1.5"/>',
+    compact:'<path d="M12 3v6M8.5 6.5 12 3l3.5 3.5M12 21v-6M8.5 17.5 12 21l3.5-3.5"/>',
+    schedule:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    browser:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/>',
+    plan:'<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 9h16M9 9v11M13 13h4M13 16h4"/>',
+    'grill-me':'<path d="M3 4h11a3 3 0 0 1 3 3v4a3 3 0 0 1-3 3H8l-5 3V4Z"/><path d="M17 9h1a3 3 0 0 1 3 3v5l-3-2h-6a3 3 0 0 1-3-3"/>',
+    teamwork:'<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.5 7 7 15.5M13.5 7l3.5 8.5M7.5 18h9"/>',
+    swarm:'<circle cx="12" cy="12" r="3"/><circle cx="5" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="m6.5 6.5 3 3M14.5 9.5l3-3M6.5 17.5l3-3M14.5 14.5l3 3"/>',
+    learn:'<path d="M9 18h6M10 21h4M8.5 15.5a6 6 0 1 1 7 0c-.8.6-1.5 1.4-1.5 2.5h-4c0-1.1-.7-1.9-1.5-2.5Z"/>',
+    boost:'<path d="m13 2-9 12h7l-1 8 10-13h-7l1-7Z"/>',
+    review:'<path d="M12 3 4.5 6v5.5c0 4.5 3 7.7 7.5 9.5 4.5-1.8 7.5-5 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+    'security-review':'<path d="M12 3 4.5 6v5.5c0 4.5 3 7.7 7.5 9.5 4.5-1.8 7.5-5 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+    init:'<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8l-5-5Z"/><path d="M14 3v5h5M12 11v6M9 14h6"/>',
+    default:'<path d="m12 3 2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4L12 3Z"/>'
+  };
+  function slashIcon(name){
+    const key=name.replace(/^\//,'').toLowerCase();
+    const paths=slashIconPaths[key]||slashIconPaths[key==='security-review'?key:'default'];
+    return `<i class="slash-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${paths}</svg></i>`;
+  }
+  function drawSuggestions(){
+    const input=$('promptInput'), menu=$('slashMenu');if(!menu || !input)return;
+    setSuggestVisible(Boolean(slashItems.length));
+    if(mentionKey){
+      // @sub 与 @文件提及沿用原结构，确保选择器及补全行为完全兼容。
+      menu.innerHTML=slashItems.map(([name,hint,,completion],index)=>`<button type="button" tabindex="-1" role="option" id="slash-opt-${index}" data-slash="${escapeHtml(name)}" aria-selected="${index===slashIndex}"><strong>${escapeHtml(name)}</strong><span>${escapeHtml(hint+(completion?' · '+completion:''))}</span></button>`).join('');
+    }else{
+      menu.innerHTML=slashItems.map(([name,hint],index)=>{
+        const visibleName=name.replace(/^\//,'');
+        return `<button type="button" tabindex="-1" role="option" id="slash-opt-${index}" data-slash="${escapeHtml(name)}" aria-selected="${index===slashIndex}">${slashIcon(name)}<strong>${escapeHtml(visibleName)}</strong><span title="${escapeHtml(hint)}">${escapeHtml(hint)}</span></button>`;
+      }).join('');
+      // 鼠标点击只补全参数；阻止冒泡以兼容旧菜单监听器传入的 Enter 语义。
+      for(const button of menu.querySelectorAll?.('[data-slash]')||[])button.onclick=event=>{event.stopPropagation();acceptSlash(button.dataset.slash,false);};
+    }
+    if(slashItems.length)input.setAttribute?.('aria-activedescendant',`slash-opt-${slashIndex}`);
+    else input.removeAttribute?.('aria-activedescendant');
+  }
+  function showMentions(input,token){
+    const value=input.value, key=JSON.stringify([state.workspaceDir,navigation,value,token.end]);if(key===mentionKey)return;
+    clearMention();mentionKey=key;slashItems=[];slashIndex=0;
+    const version=mentionVersion, dir=state.workspaceDir, epoch=navigation;
+    const current=()=>version===mentionVersion && epoch===navigation && state.workspaceDir===dir && mentionAt(input)?.end===token.end && input.value===value;
+    const query=token.query.toLowerCase();
+    const agentChoices=rows=>rows.flatMap(row=>{
+      if(!isNativeCli(row) || !row.installed || !row.logged_in)return [];
+      const title=({codex:'Codex',claude:'Claude Code',agy:'AGY (Gemini)',droid:'Factory Droid'})[row.id]||row.name;
+      if(![row.id,row.name,title,...(row.aliases||[])].join(' ').toLowerCase().includes(query))return [];
+      const name='@sub:'+row.id;
+      return [[name,'🤖 '+title+' Harness',name+' ']];
+    });
+    let agents=harnessRows?agentChoices(harnessRows):[], paths=[];
+    const draw=()=>{if(current()){const selected=slashItems[slashIndex]?.[0];slashItems=[...agents,...paths];slashIndex=Math.max(0,slashItems.findIndex(row=>row[0]===selected));drawSuggestions();}};
+    draw();
+    if(!harnessRows)requestHarnesses().then(rows=>{agents=agentChoices(rows);draw();});
+    if(token.subagent)return;
+    mentionTimer=setTimeout(async()=>{mentionTimer=undefined;
+      try{const result=await apiFetch(workspaceApi('/api/workspaces/files',dir)+'&q='+encodeURIComponent(token.query)+'&limit=24',{silent:true});
+        paths=(result.files||[]).map(file=>['@'+file.path,'工作区文件','`'+file.path+'`']);draw();}catch{/* 检索失败不影响已就绪的子代理。 */}
+    },120);
+  }
+  function hideSlashMenu(){
+    clearMention();slashItems=[];slashIndex=0;setSuggestVisible(false);
+    $('promptInput')?.removeAttribute?.('aria-activedescendant');
+  }
+  function showSlashMenu(reset=true){
+    const input=$('promptInput');if(!input)return;
+    const token=mentionAt(input);if(token)return showMentions(input,token);
+    if(mentionKey)clearMention();
+    // 只识别行首连续命令后的最后一个斜杠词，支持 /plan /gr 这样的叠加输入。
+    const match=input.value.match(/^(?:\/[\w:-]+\s+)*\/([^\s/]*)$/u);
+    if(!match || files.length || state.quotes.length)return hideSlashMenu();
+    const keyword=match[1].toLowerCase(), query='/'+keyword;
+    slashItems=slashDirectory().rows.flatMap(row=>{
+      const score=name=>name.toLowerCase()===query?0:name.toLowerCase().startsWith(query)?1:name.toLowerCase().slice(1).includes(keyword)?2:3;
+      const match=[row.name,...row.aliases].sort((left,right)=>score(left)-score(right))[0], rank=score(match);
+      if(rank===3 && !row.description?.toLowerCase().includes(keyword))return [];
+      return [[match,(match!==row.name?row.name+' · ':'')+row.description,null,row.source,null,rank]];
+    }).sort((left,right)=>keyword?left[5]-right[5]:0);
+    if(!slashItems.length) return hideSlashMenu();
+    if(reset || slashIndex>=slashItems.length) slashIndex=0;
+    drawSuggestions();
+    if(!reset && document.activeElement===input) document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});
+  }
+  function acceptSlash(name,fromEnter=false){
+    const input=$('promptInput');if(!input)return;
+    if(mentionKey){
+      const token=mentionAt(input), choice=slashItems.find(row=>row[0]===name);
+      if(!token || !choice || mentionKey!==JSON.stringify([state.workspaceDir,navigation,input.value,token.end]))return hideSlashMenu();
+      const value=choice[2], caret=token.start+value.length;
+      const reuseSpace=value.startsWith('@sub:') && input.value[token.end]===' ';
+      input.value=input.value.slice(0,token.start)+value+input.value.slice(token.end+Number(reuseSpace));input.setSelectionRange?.(caret,caret);
+      hideSlashMenu();storeDraft();syncComposerActions();input.focus?.();return;
+    }
+    const match=input.value.match(/^(?:\/[\w:-]+\s+)*\/([^\s/]*)$/u);
+    if(!match)return hideSlashMenu();
+    const canonicalName=name.startsWith('/')?name:'/'+name;
+    const compactOnly=/^\/comp(?:act|ress)$/iu.test(canonicalName);
+    const prefix=input.value.slice(0,match[0].length-match[1].length-1);
+    if(fromEnter===true && compactOnly && !prefix && savedCloud() && !isConversationRunning()){
+      input.value=canonicalName;
+      return submitComposer();
+    }
+    input.value=prefix+canonicalName+' ';
+    const caret=input.value.length;
+    input.setSelectionRange?.(caret,caret);
+    storeDraft();hideSlashMenu();syncComposerActions();input.focus?.();
+  }
+  function slashKeys(event){
+    if(event.key==='Escape' && mentionKey){event.preventDefault();event.stopPropagation?.();hideSlashMenu();return true;}
+    if(!slashItems.length || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
+    if(!['ArrowUp','ArrowDown','Tab','Enter','Escape'].includes(event.key)) return false;
+    event.preventDefault(); event.stopPropagation?.();
+    if(event.key==='Escape') hideSlashMenu();
+    else if(event.key==='Tab' || event.key==='Enter') acceptSlash(slashItems[slashIndex][0],event.key==='Enter');
+    else {slashIndex=(slashIndex+slashItems.length+(event.key==='ArrowDown'?1:-1))%slashItems.length;drawSuggestions();document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});}
+    return true;
+  }
+
+  const compactRequests=new Set(), compactNotices=new Map();
+  function setCompactState(tid,meta,thread){
+    if(meta)state.compactingThreads.set(tid,meta);else state.compactingThreads.delete(tid);
+    for(const item of [state.threads.find(row=>row.id===tid),tid===state.activeThreadId&&state.activeThread]){
+      if(item)Object.assign(item,{compacting:!!meta,compacting_meta:meta,running:!!meta||!!thread?.running});
+    }
+    if(meta&&tid===state.activeThreadId&&visiblePage()){
+      const clock=$('chatStream')?.querySelector('[data-compact-clock]');
+      if(clock)clock.textContent=compactElapsed(meta);
+    }
+  }
+  function syncCompactThread(thread){
+    if(thread.compacting)setCompactState(thread.id,thread.compacting_meta||{engine:thread.last_engine,started_at:Date.now()/1000},thread);
+    else if(!compactRequests.has(thread.id)&&state.compactingThreads.has(thread.id))setCompactState(thread.id,null,thread);
+  }
+  function mergeCompactResult(tid,result){
+    // 压缩结果合并后同步清理内存与持久化详情缓存
+    const p='/api/threads/'+encodeURIComponent(tid);
+    (typeof evictDetailCache==='function'?evictDetailCache(p):detailCache.delete(p));
+    if(tid!==state.activeThreadId)return;
+    if(result.compaction_status!==undefined)state.compactionStatus=result.compaction_status;
+    if(Array.isArray(result.compact_events))state.compactEvents=result.compact_events;
+    else if(result.event&&!state.compactEvents.some(event=>event.id===result.event.id))state.compactEvents.push(result.event);
+    // 压缩完成瞬间立刻刷新底栏与高占用提示条，避免提示条残留旧占用。
+    if (typeof updateConversationMeters === 'function') updateConversationMeters();
+    if(meterMenu?.kind==='context')drawMeter(meterMenu);
+  }
+  function compactNotice(tid,title,result){
+    const key=result.started_at||result.event?.id;
+    if(key&&compactNotices.get(tid)===key)return;
+    if(key)compactNotices.set(tid,key);
+    const active=tid===state.activeThreadId;
+    const label=result.message||(result.mode==='native'?'工具原生压缩已完成':'上下文压缩已完成');
+    showToast((active?'':`「${title||tid}」`)+label+(result.duration_ms!=null?` · ${fmtDuration(result.duration_ms)}`:''),active?4200:4800);
+  }
+  function handleCompactResult(thread,result){
+    setCompactState(thread.id,null,thread);mergeCompactResult(thread.id,result);
+    if(!compactRequests.has(thread.id))compactNotice(thread.id,thread.title,result);
+  }
+  async function compactFromComposer(instructions=''){
+    const reason=slashReason({name:'/compact',execution:'native_compact'});if(reason)return showToast(reason);
+    const tid=state.activeThreadId,title=state.activeThread?.title||tid,engine=state.selectedEngine;
+    if(compactRequests.has(tid))return showToast('本会话正在压缩上下文');
+    const startedMs=Date.now();
+    compactRequests.add(tid);setCompactState(tid,{engine,started_at:startedMs/1000,phase:'正在准备压缩'});
+    syncComposerActions();renderThreads();renderStream();scrollBottom(true);showToast(`正在压缩上下文（${agentName(engine)}）…`,3200);
+    try {
+      const result=await apiFetch(`/api/threads/${encodeURIComponent(tid)}/compact`,{method:'POST',body:JSON.stringify({engine,instructions,fallback_web:true})});
+      if(tid===state.activeThreadId&&!('compact_events' in result)&&!('event' in result)&&!('compaction_status' in result)&&result.mode&&!['cancelled','error'].includes(result.mode)&&result.compacted!==false&&!(result.mode==='web_fallback'&&result.message?.includes('没有需要压缩'))){
+        const now=Date.now();
+        result.event={id:'local-'+now,after_msg_id:state.messages.at(-1)?.id||0,mode:result.mode,engine:result.engine||engine,message:result.message||'',summary:result.summary||'',reason:result.reason||'',duration_ms:result.duration_ms??(now-startedMs),created_at:now/1000};
+      }
+      mergeCompactResult(tid,result);compactNotice(tid,title,result);
+    } catch(e){compactNotice(tid,title,{message:e.message});}
+    // 压缩收尾时同步清理内存与持久化详情缓存
+    finally{const p='/api/threads/'+encodeURIComponent(tid);(typeof evictDetailCache==='function'?evictDetailCache(p):detailCache.delete(p));compactRequests.delete(tid);if(state.compactingThreads.has(tid))setCompactState(tid,null);renderThreads();if(tid===state.activeThreadId){syncComposerActions();renderStream();}}
+  }
+
+  async function showSlashUsage(){
+    const tid=state.activeThreadId, pc=state.activePcSessionId, engine=state.selectedEngine;
+    openSheet('当前会话用量', '<div class="quota-card"><strong>会话 Token · 已结束轮次</strong><div id="slashTokens">读取中…</div></div><div class="quota-card"><strong>所选引擎账号额度</strong><div id="slashQuota">读取中…</div></div>');
+    const tokens=$('slashTokens'), quota=$('slashQuota');
+    async function readTokens(){
+      if(pc || !tid){tokens.textContent=pc?'本机会话未提供实报统计':'0 Token · 尚无消息';return;}
+      try {
+        const u=await apiFetch(`/api/threads/${encodeURIComponent(tid)}/usage`);
+        tokens.textContent=(!u.turns?'尚无已结束轮次':u.reported_turns?`实报合计 ${u.reported_tokens.toLocaleString()} Token`:'暂无实报 Token') + (u.turns>u.reported_turns?`；${u.turns-u.reported_turns} 轮无完整实报，未计入`: '');
+      } catch(e){tokens.textContent='无法读取：'+e.message;}
+    }
+    async function readQuota(){
+      try {
+        const res=await apiFetch('/api/usage/summary?days=7');
+        const q=(res.quotas||[]).find(item=>item.engine===engine), parts=[];
+        if(q?.credits_total!=null) parts.push(`剩余 ${q.credits_total} 积分`);
+        else if(q?.credits) parts.push(`余额 ${q.credits}`);
+        for(const w of q?.windows||[]){
+          const value=w.value_text || (Number.isFinite(w.used_pct)?`剩余 ${(100-w.used_pct).toFixed(1)}%`:'');
+          if(value) parts.push(`${w.label}：${value}`);
+        }
+        quota.textContent=`${q?.name || engine} · ${parts.join('；') || '当前无法查询剩余额度'}`+(q?.stale && parts.length?'（上次查询结果）':'');
+      } catch(e){quota.textContent='无法读取：'+e.message;}
+    }
+    await Promise.all([readTokens(),readQuota()]);
+  }
+
+  let composing=false;
+  function enterSubmits(event){
+    if(!isTouchLayout())return true;
+    const ipad=/iPad/.test(navigator.userAgent)||(navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
+    const soft=window.visualViewport && innerHeight-window.visualViewport.height>120;
+    return (event.ctrlKey || event.metaKey || pointerKind==='mouse' || (ipad && !soft && event.code==='Enter') || localStorage.getItem('tailai:enter')==='on');
+  }
+  function composerKeydown(event){
+    if(composing || event.isComposing || event.keyCode===229) return;
+    if(isConversationRunning() && !(state.activePcSessionId && state.pcTargetMode!=='B') && hasComposerDraft() && event.key==='Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey){
+      event.preventDefault();return submitComposer('queue');
+    }
+    if(slashKeys(event)) return;
+    if(event.key!=='Enter' || event.shiftKey || event.altKey) return;
+    if(!enterSubmits(event))return;
+    if(isConversationRunning()){event.preventDefault();if(hasComposerDraft())return sendOrStop();return;}
+    event.preventDefault();
+    return sendOrStop();
+  }
+
+  async function submitComposer(mode) {
+    if (loadingConversation || sending) return;
+
+    const ta = $('promptInput');
+    const originalDraft = ta.value, rawDraft = originalDraft.trim();
+    const batch = files.slice();
+    const activeQuotes = cloneQuotes(state.quotes);
+    if (!rawDraft && !batch.length && !activeQuotes.length) return;
+
+    const ref=activeQuotes.find(q=>q.threadId), snippets=activeQuotes.filter(q=>!q.threadId);
+    if(ref && (!state.threadHistoryEnabled || state.activePcSessionId)){showToast('当前会话不支持云端引用');return;}
+    let nativeSlash=false, draft=rawDraft;
+    if(!batch.length && !activeQuotes.length && rawDraft.startsWith('/')){
+      const token=rawDraft.split(/\s+/,1)[0], args=rawDraft.slice(token.length).trim();
+      const rows=slashDirectory().rows, matches=name=>name.toLowerCase()===token.toLowerCase();
+      const row=rows.find(item=>matches(item.name)) || rows.find(item=>item.aliases.some(matches));
+      // 压缩保留完整原生状态条、进度与结果合并逻辑，且仅在提交时检查可用状态。
+      if(row?.execution==='native_compact'){
+        const reason=slashReason(row);if(reason)return showToast(reason);
+        ta.value='';ta.style.height='auto';hideSlashMenu();storeDraft();syncComposerActions();
+        return compactFromComposer(args);
+      }
+      const nativeDriver=Boolean(upstreamFallback[slashDriver()]) || ['pi','deepseek','muse','openclaw'].includes(slashDriver());
+      nativeSlash=Boolean(row) || (nativeDriver && /^\/[a-zA-Z0-9][\w:-]{0,95}$/u.test(token));
+      if(nativeSlash && row)draft=row.name+rawDraft.slice(token.length);
+    }
+    let text = formatQuotePayload(snippets,draft);
+
+    // 先立即保存本次模型选择，供在途新建对话读取；远端同步定时器在发送前暂停。
+    rememberModelChoice(false);
+
+    if(ref && !text)text='请结合所选历史继续讨论。';
+    const turnId=state.activeThread?.active_turn_id;
+    const requestId=mode==='steer'?newRequestId():null;
+    const target = state.activeThreadId || 'new';
+    const targetId = state.activeThreadId;
+    // 已有空闲会话且长连接仍处于 OPEN 态时，发送全程复用该连接。
+    const reuseOpenThreadWs = !mode && !state.activePcSessionId && target !== 'new' && Boolean(state.threadWs && state.threadWs.readyState === 1);
+    if(mode && !state.turnControls){showToast('服务升级后可在运行中发送，草稿已保留');return;}
+    const origin=draftKey(), epoch=navigation, pair=mode?[]:waitingPair(text,batch);
+    const pcWasRunning = Boolean(state.activePcSessionId && (state.activePcSession?.running || state.messages.some((m) => m.status === 'streaming')));
+    const pcActiveTurnId = state.activePcSession?.active_turn_id;
+    if(state.activePcSessionId && state.pcTargetMode==='B' && !(primaryPcHost()?.mode==='B' && primaryPcHost()?.ws_connected)){openPcControlSheet(true);return;}
+    if(mode && state.activePcSessionId && state.pcTargetMode!=='B'){showToast('请先切换至本机模式 B 后再续发');return;}
+    if(!mode){if(state.activePcSessionId) closePcSessionWs();else if (!reuseOpenThreadWs) connectThreadWs(null);
+      state.messages.push(...pair);renderStream();scrollBottom(true);}
+    // 通过全部前置校验后立即让出隧道带宽，远端偏好同步延后到发送收尾。
+    if (typeof stopIdleDetail === 'function') stopIdleDetail();
+    if (prefsSaveTimer) { clearTimeout(prefsSaveTimer); prefsSaveTimer = null; }
+    files=[];renderFiles();storeDraft(origin,'',[],[]);
+    sending = true;stopQueued=false;
+    let clientThreadId = '', optimisticNewThread = null;
+    if (!mode && !state.activePcSessionId && target === 'new') {
+      do { clientThreadId = newRequestId().slice(0, 12).toLowerCase(); }
+      while (!/^[0-9a-f]{12}$/.test(clientThreadId) || state.threads.some(t => t.id === clientThreadId));
+      const nowSec = Date.now() / 1000;
+      optimisticNewThread = {
+        id: clientThreadId, title: optimisticFirstTurnTitle(draft || text, batch), title_source: 'heuristic',
+        workspace_dir: state.workspaceDir, preferred_engine: state.selectedEngine, preferred_model: state.selectedModel,
+        preferred_effort: state.selectedEffort, preferred_exit: state.selectedExit, permission_mode: state.permissionMode,
+        last_engine: state.selectedEngine, last_model: state.selectedModel, last_status: 'running',
+        last_started_at: nowSec, created_at: nowSec, updated_at: nowSec, message_count: 2,
+        unread_done: 0, running: true, optimistic: true
+      };
+      state.pendingNewThreads.set(clientThreadId, { thread: optimisticNewThread, pair });
+      state.compactEvents = []; state.compactionStatus = null;
+      state.activeThreadId = clientThreadId; state.activeThread = optimisticNewThread;
+      state.threads = [optimisticNewThread, ...state.threads.filter(t => t.id !== clientThreadId)];
+      updateHistoryLocation(clientThreadId);
+      if (typeof migrateDraftSubagentOverride === 'function') migrateDraftSubagentOverride(clientThreadId);
+      renderThreads(new Set([clientThreadId])); syncControlsUI();
+    }
+    // 排队与追加先乐观上屏；失败时只回滚本次临时项，不改动已同步的服务端数据。
+    let prevQueuedTurns, prevQueuedCount, optimisticThread;
+    let steerTargetMsg = null;
+    if (!state.activePcSessionId && mode === 'queue' && state.activeThread) {
+      optimisticThread = state.activeThread;
+      prevQueuedTurns = Array.isArray(optimisticThread.queued_turns) ? optimisticThread.queued_turns.slice() : undefined;
+      prevQueuedCount = optimisticThread.queued_count;
+      optimisticThread.queued_turns = [...(prevQueuedTurns || []), { id: 'tmpq_' + Date.now(), text, attachments: batch.map(f => ({ name: f.name })), optimistic: true }];
+      optimisticThread.queued_count = optimisticThread.queued_turns.length;
+      renderQueueTray(); syncComposerActions();
+    }
+    if (!state.activePcSessionId && mode === 'steer' && turnId != null) {
+      steerTargetMsg = state.messages.find(x => x.id === turnId);
+      if (steerTargetMsg) {
+        steerTargetMsg.instructions = [...(steerTargetMsg.instructions || []), { id: requestId, text, status: 'sending', created_at: Date.now() / 1000, attachments: batch.map(f => ({ name: f.name, is_image: Boolean(f.type && f.type.startsWith('image/')), preview: (f.type && f.type.startsWith('image/')) ? previewUrl(f) : '' })), optimistic: true }];
+        if (cards.has(steerTargetMsg.id)) cards.get(steerTargetMsg.id).sig = null;
+        renderStream(); scrollBottom(true);
+      }
+    }
+    if(mode==='interrupt') interruptingTurnId=turnId;
+    pendingQuoteSlots={key:origin,texts:snippets.map(item=>item.text)};
+    ta.value = '';
+    ta.style.height = 'auto';
+    state.quotes = [];
+    renderQuoteTray();
+
+    // 已接收的消息只重新同步界面，不再恢复到草稿。
+    let accepted=false;
+    try {
+      if(mode==='steer') showToast('等待接收');
+      if(mode==='interrupt') showToast('正在打断当前轮并续聊…');
+      if (state.activePcSessionId && state.activePcSession) {
+        const pcsid = state.activePcSessionId;
+        const host = primaryPcHost();
+        const isModeB = Boolean(host && host.mode === 'B' && host.ws_connected);
+
+        if (state.pcTargetMode === 'B') {
+          if (!isModeB) {
+            ta.value = originalDraft;
+            state.quotes = activeQuotes;
+            files=batch;renderFiles();storeDraft();renderQuoteTray();
+            openPcControlSheet(true);
+            return;
+          }
+          const execRes = await apiFetch(`/api/pc/sessions/${encodeURIComponent(pcsid)}/exec`, {
+            method: 'POST',
+            body: JSON.stringify({
+              text, mode,
+              engine: state.selectedEngine,
+              model: state.selectedModel,
+              effort: state.selectedEffort,
+              permission_mode: state.permissionMode === 'delegate' ? 'auto' : state.permissionMode,
+              workspace_dir: state.activePcSession.workspace_dir || ''
+            })
+          });
+          accepted=true;
+          if(epoch!==navigation)return;
+          if(execRes.queued){Object.assign(state.activePcSession,execRes);renderQueueTray();showToast('已排队');return;}
+          if(mode){state.activePcSession=execRes.session;mergeTurn(execRes);connectPcSessionWs(pcsid);return;}
+          state.activePcSession = Object.assign(execRes.session, { running: true });
+          bindPair(pair,execRes);connectPcSessionWs(pcsid);
+          renderThreads();
+          renderStream();
+          syncControlsUI();
+          scrollBottom(true);
+          return;
+        }
+
+        // Mode A Default: Seamless Cloud Handoff on Oracle
+        const hoRes = await apiFetch(`/api/pc/sessions/${encodeURIComponent(pcsid)}/handoff`, {
+          method: 'POST',
+          body: JSON.stringify({
+            text,
+            takeover_running: true,
+            engine: state.selectedEngine,
+            model: state.selectedModel,
+            effort: state.selectedEffort,
+            exit_id: state.selectedExit,
+            permission_mode: state.permissionMode, ...mainAccountOptions(), ...subagentOptions(),
+            workspace_dir: state.workspaceDir
+          })
+        });
+        accepted=true;
+        let stopWarning = hoRes.stop_warning || '';
+        if (pcWasRunning && !hoRes.handoff_handled_takeover) {
+          try {
+            await apiFetch(`/api/pc/sessions/${encodeURIComponent(pcsid)}/stop`, {
+              method: 'POST',
+              silent: true,
+              body: JSON.stringify(pcActiveTurnId != null ? { turn_id: pcActiveTurnId } : {})
+            });
+          } catch (_) {
+            stopWarning = '本机未确认停止，已直接转至云端继续';
+          }
+        }
+        applyPcHandoffResult(pcsid, hoRes, {
+          epoch,
+          action: hoRes.handoff_action || (pcWasRunning ? 'took_over_running' : 'sent'),
+          stopWarning,
+          notify: Boolean(stopWarning || pcWasRunning)
+        });
+        return;
+      }
+
+      const res = await apiFetch(`/api/threads/${encodeURIComponent(target)}/${batch.length ? 'send-with-files' : 'send'}`, {
+        method: 'POST',
+        priority: 'high',
+        body: JSON.stringify({
+          text,
+          ...(clientThreadId ? {client_thread_id: clientThreadId} : {}),
+          ...(target==='new'?{subagent_override:getThreadSubagentOverride(clientThreadId || '__draft__')}:{}),
+          engine: state.selectedEngine,
+          model: state.selectedModel,
+          effort: state.selectedEffort,
+          exit_id: state.selectedExit,
+          permission_mode: state.permissionMode, ...mainAccountOptions(), ...subagentOptions(),
+          workspace_dir: state.workspaceDir,
+          ...(nativeSlash ? {native_slash:true} : {}),
+          ...(ref ? {thread_reference:{thread_id:ref.threadId,messages:ref.items.map(({id,version})=>({id,version}))}} : {}),
+          ...(mode ? {mode} : {}),
+          ...(mode==='steer'?{turn_id:turnId,request_id:requestId}:{}),
+          ...(mode==='interrupt'?{turn_id:turnId}:{}),
+          ...(batch.length ? {attachments: await Promise.all(batch.map(getEncodedFile))} : {})
+        })
+      });
+      accepted=true;
+      if(mode){
+        batch.forEach(releasePreview);
+        if(mode==='steer'){
+          if(origin===draftKey()){
+            const msg=steerTargetMsg || state.messages.find(x=>x.id===turnId), item=res.instruction;
+            if(msg){
+              // WebSocket 可能先送来同一正式回执，合并时按标识去重。
+              const rest = (msg.instructions || []).filter(i => !(i?.optimistic && i.id === requestId));
+              msg.instructions = (item && !rest.some(i => i.id === item.id)) ? [...rest, item] : rest;
+              if (cards.has(msg.id)) cards.get(msg.id).sig = null;
+              renderStream();
+            }
+          }
+          return;
+        }
+        applyQueueThread(res.thread);
+        if(epoch!==navigation) return;
+        if(res.queued){showToast('已排队');return;}
+        mergeTurn(res);
+        connectThreadWs(res.thread.id);
+        if(res.interrupted) showToast('已打断当前轮，正在续聊');
+        return;
+      }
+      if (clientThreadId && optimisticNewThread) {
+        state.pendingNewThreads.delete(clientThreadId);
+        const realThread = Object.assign({}, res.thread, { running: true });
+        // 即使用户已切走，也必须把乐观行原位升级为正式行，不能留下幽灵会话。
+        const oldIndex = state.threads.findIndex(t => t.id === clientThreadId || t.id === res.thread.id);
+        state.threads = state.threads.filter(t => t.id !== res.thread.id && t.id !== clientThreadId);
+        state.threads.splice(Math.max(0, oldIndex), 0, realThread);
+        // 服务端极端碰撞回退编号时，把已迁移的草稿覆盖配置转移到真实编号。
+        if (res.thread.id !== clientThreadId && state.threadSubagentOverrides?.[clientThreadId]) {
+          state.threadSubagentOverrides[res.thread.id] = state.threadSubagentOverrides[clientThreadId];
+          delete state.threadSubagentOverrides[clientThreadId];
+          if (typeof saveThreadSubagentOverrides === 'function') saveThreadSubagentOverrides(state.threadSubagentOverrides);
+        }
+        confirmThreadSubagentOverride(res.thread);
+        const stillOnThisNewThread = (epoch === navigation) || state.activeThreadId === clientThreadId;
+        if (!stillOnThisNewThread) {
+          batch.forEach(releasePreview); renderThreads(new Set([res.thread.id])); return;
+        }
+        state.activeThreadId = res.thread.id; state.activeThread = realThread;
+        updateHistoryLocation(res.thread.id); bindPair(pair, res);
+        connectThreadWs(res.thread.id);
+        batch.forEach(releasePreview);
+        renderThreads(new Set([res.thread.id])); renderStream(); syncControlsUI(); scrollBottom(true);
+        return;
+      }
+      if(epoch!==navigation){batch.forEach(releasePreview);return;}
+      if(state.activeThreadId!==res.thread.id){state.compactEvents=[];state.compactionStatus=null;}
+      state.activeThreadId=res.thread.id;updateHistoryLocation(res.thread.id);
+      if(typeof migrateDraftSubagentOverride==='function')migrateDraftSubagentOverride(res.thread.id);
+      state.activeThread = Object.assign(res.thread, { running: true });
+      state.threads=[state.activeThread,...state.threads.filter(thread=>thread.id!==res.thread.id)];
+      bindPair(pair,res);
+      if (!(reuseOpenThreadWs && state.threadWs && state.threadWs.readyState === 1 && res.thread.id === target)) connectThreadWs(res.thread.id);
+      batch.forEach(releasePreview);
+      renderThreads(new Set([res.thread.id]));
+      renderStream();
+      syncControlsUI();
+      scrollBottom(true);
+    } catch (err) {
+      if(accepted){
+        if(epoch!==navigation)return;
+        try {
+          if(state.activeThreadId)connectThreadWs(state.activeThreadId);
+          else if(state.activePcSessionId)connectPcSessionWs(state.activePcSessionId);
+          else throw err;
+          showToast('消息已接收，正在重新同步会话，请勿重复发送');
+        } catch(_){showToast('消息已接收，请刷新页面查看，不必重新发送');}
+        return;
+      }
+      if(mode==='steer' && err instanceof TypeError){
+        try {
+          const receipt=await apiFetch(`/api/threads/${encodeURIComponent(targetId)}/messages/${turnId}/instructions/${requestId}`,{silent:true});
+          if(receipt.instruction){batch.forEach(releasePreview);if(origin===draftKey())connectThreadWs(targetId);return;}
+        } catch(_) {showToast('连接中断，无法核对追加回执；未自动重发，请先查看本轮记录');}
+      }
+      if (optimisticThread && state.activeThread === optimisticThread) {
+        optimisticThread.queued_turns = prevQueuedTurns;
+        optimisticThread.queued_count = prevQueuedCount;
+        renderQueueTray();
+      }
+      if (steerTargetMsg) {
+        steerTargetMsg.instructions = (steerTargetMsg.instructions || []).filter(i => !(i?.optimistic && i.id === requestId));
+        if (cards.has(steerTargetMsg.id)) cards.get(steerTargetMsg.id).sig = null;
+      }
+      if (optimisticNewThread) {
+        state.pendingNewThreads.delete(clientThreadId);
+        state.threads = state.threads.filter(t => t !== optimisticNewThread && !(t.id === clientThreadId && t.optimistic));
+        if (state.activeThreadId === clientThreadId) {
+          if (state.threadSubagentOverrides?.[clientThreadId]) {
+            state.threadSubagentOverrides.__draft__ = state.threadSubagentOverrides[clientThreadId];
+            delete state.threadSubagentOverrides[clientThreadId];
+            if (typeof saveThreadSubagentOverrides === 'function') saveThreadSubagentOverrides(state.threadSubagentOverrides);
+          }
+          // 先回到空白画布，下面的 origin 比较才会把原文、附件与引用恢复进来。
+          state.activeThreadId = null; state.activeThread = null; updateHistoryLocation(null);
+        }
+        renderThreads(); syncControlsUI();
+      }
+      showToast('发送失败：'+(err.message || '请检查连接'));
+      if(origin!==draftKey()){const old=drafts.get(origin)||{};storeDraft(origin,[originalDraft,old.text].filter(Boolean).join('\n'),[...batch,...(old.attachments||[])],[...activeQuotes,...(old.quotes||[])]);return;}
+      state.messages=state.messages.filter(msg=>!pair.includes(msg));
+      ta.value=[originalDraft,ta.value].filter(Boolean).join('\n');files=[...batch,...files];state.quotes=[...activeQuotes,...state.quotes];storeDraft();renderFiles();renderQuoteTray();renderStream();
+      if(state.activeThreadId)connectThreadWs(state.activeThreadId);else if(state.activePcSessionId)connectPcSessionWs(state.activePcSessionId);
+    } finally {
+      pendingQuoteSlots=null;interruptingTurnId=null;sending=false;syncComposerActions();
+      // 仅恢复发送前已保存偏好的远端同步，不读取发送期间切换到的其他会话模型。
+      if (Object.keys(pendingRemotePrefs).length && !prefsSaveTimer) prefsSaveTimer = setTimeout(flushRemotePrefs, 320);
+      if(stopQueued && epoch===navigation)stopActiveRun().catch(err=>showToast(err.message));
+    }
+  }

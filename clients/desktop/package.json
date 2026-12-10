@@ -1,0 +1,16 @@
+{
+  "name": "tailai-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TailAI 多端客户端桌面壳",
+  "scripts": {
+    "tauri": "tauri",
+    "sync:connect": "node ../scripts/sync_connect_assets.mjs",
+    "check": "npm run sync:connect -- --check",
+    "build": "npm run sync:connect && tauri build",
+    "dev": "npm run sync:connect && tauri dev"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

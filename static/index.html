@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#f6f7fa" id="metaThemeColor" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TailAI" />
+  <title>TailAI</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg?v=20261206-perf" />
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=20261206-perf" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <script>
+    (() => {
+      try {
+        // 尽早标记苹果触控设备与主屏独立模式，避免首屏因字号判定闪烁
+        const isAppleTouch = /iPad|iPhone|iPod/i.test(navigator.userAgent || '') || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+        const isStandalone = navigator.standalone === true || (typeof matchMedia === 'function' && matchMedia('(display-mode: standalone)').matches);
+        if (isAppleTouch) document.documentElement.classList.add('is-apple-touch');
+        if (isStandalone) document.documentElement.classList.add('is-standalone');
+        // 主屏启动时若残留滚动偏移，立即归零，修复首屏被放大裁切
+        if (isAppleTouch && isStandalone && (window.scrollX || window.scrollY)) {
+          window.scrollTo(0, 0);
+        }
+        const saved = localStorage.getItem('tailai_theme') || 'light';
+        const t = saved === 'dark' ? 'dark' : 'light';
+        document.documentElement.setAttribute('data-theme', t);
+        const mc = document.getElementById('metaThemeColor');
+        if (mc) mc.setAttribute('content', t === 'dark' ? '#0b0e14' : '#f6f7fa');
+        const w = localStorage.getItem('tailai_chat_width') || 'full';
+        document.documentElement.setAttribute('data-chat-width', w === 'wide' || w === 'standard' ? w : 'full');
+        if (typeof fetch === 'function') {
+          window.__tailaiBootstrapPreload = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(() => null);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css?v=b14a337941" />
+  <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="/static/vendor/markdown-it.min.js?v=20261206-perf" as="script" />
+  <link rel="preload" href="/static/vendor/purify.min.js?v=20261206-perf" as="script" />
+  <script defer src="/static/app.js?v=216fd8439f"></script>
+</head>
+<body>
+  <div id="loadBar" aria-hidden="true"></div>
+  <div id="imageOverlay" class="sheet-overlay img-lightbox" role="dialog" aria-modal="true" aria-label="图片详情预览" tabindex="-1" hidden>
+    <div class="img-lb-head">
+      <div class="img-lb-meta">
+        <strong id="imgLbTitle" class="img-lb-title">图片预览</strong>
+        <small id="imgLbInfo" class="img-lb-info mono"></small>
+      </div>
+      <div class="img-lb-actions">
+        <button type="button" id="imgLbZoom" class="img-lb-btn" title="切换 1:1 放大与适应窗口">1:1 放大</button>
+        <button type="button" id="imgLbOrig" class="img-lb-btn" hidden title="加载无损原图">加载原图</button>
+        <button type="button" id="imgLbCopy" class="img-lb-btn" hidden title="复制原始文件路径">复制路径</button>
+        <a id="imgLbOpen" class="img-lb-btn" target="_blank" rel="noopener noreferrer" title="新标签打开原图">新窗口</a>
+        <button type="button" id="imgLbClose" class="img-lb-btn is-close" aria-label="关闭大图">×</button>
+      </div>
+    </div>
+    <div id="imgLbStage" class="img-lb-stage">
+      <button type="button" id="imgLbPrev" class="img-lb-nav is-prev" aria-label="上一张" hidden>‹</button>
+      <img id="fullImage" alt="">
+      <button type="button" id="imgLbNext" class="img-lb-nav is-next" aria-label="下一张" hidden>›</button>
+    </div>
+  </div>
+  <div id="appShell" class="app-shell">
+    <div id="sidebarBackdrop" class="backdrop" hidden></div>
+
+    <!-- Refined Architectural Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="历史对话与导航">
+      <div class="side-top">
+        <div class="side-brand">
+          <img src="/static/icon.svg?v=20261206-perf" alt="" width="26" height="26" class="brand-logo" />
+          <span class="brand-name">TailAI</span>
+          <span id="tailnetDot" class="tailnet-pill" title="Tailscale 内网加密直连">
+            <i class="net-dot"></i>Tailnet
+          </span>
+        </div>
+      </div>
+
+      <button id="newChatSideBtn" class="new-chat-capsule" type="button">
+        <span class="nc-left">
+          <span class="side-ic" data-ic="plus"></span>
+          <span>开启新对话</span>
+        </span>
+        <kbd class="nc-kbd mono">/new</kbd>
+      </button>
+
+      <div class="side-scope-tabs" role="tablist" aria-label="会话来源切换">
+        <button id="scopeCloudTab" class="scope-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="threadList" data-scope-tab="cloud">
+          <span>云端会话</span>
+          <span id="cloudThreadCount" class="scope-cnt mono">0</span>
+        </button>
+        <button id="scopePcTab" class="scope-tab" type="button" role="tab" aria-selected="false" aria-controls="threadList" data-scope-tab="pc">
+          <span class="scope-pc-lbl"><i id="pcSideDot" class="live-dot"></i>本机会话</span>
+          <span id="pcSessionCount" class="scope-cnt mono">0</span>
+        </button>
+      </div>
+      <button type="button" id="historySearchBtn" class="soft-btn history-search" hidden><span class="side-ic" data-ic="search"></span><span>搜索云端历史</span></button>
+      <div id="pcFilterBox" class="pc-filter-box" hidden>
+        <div class="pc-eng-chips" id="pcEngChips">
+          <button type="button" class="pc-eng-chip is-active" data-pc-eng="">全部</button>
+          <button type="button" class="pc-eng-chip" data-pc-eng="agy">AGY</button>
+          <button type="button" class="pc-eng-chip" data-pc-eng="codex">Codex</button>
+          <button type="button" class="pc-eng-chip" data-pc-eng="claude">Claude</button>
+          <button type="button" class="pc-eng-chip" data-pc-eng="workbuddy">WB</button>
+        </div>
+        <div class="pc-search-row">
+          <input id="pcSearchInp" type="search" class="pc-search-inp" placeholder="搜索本机标题或目录…" autocomplete="off" />
+          <button id="pcRefreshBtn" type="button" class="pc-mini-btn" title="刷新本机会话与状态" aria-label="刷新本机会话与状态"><span data-ic="refresh"></span></button>
+        </div>
+      </div>
+      <div id="sideFolderToolbar" class="side-folder-toolbar">
+        <span id="sideFolderHeading" class="side-folder-heading">项目</span>
+        <div class="side-folder-actions">
+          <button id="sideAddFolderBtn" type="button" class="side-folder-btn is-add" title="手动添加或新建工作区文件夹">+ 文件夹</button>
+          <button id="sideGroupModeBtn" type="button" class="side-folder-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="sideFilterPopover" aria-label="侧栏筛选：项目" title="侧栏筛选与分组"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M7 12h10m-7 5h4"/></svg><span id="sideGroupModeLabel">项目</span><span aria-hidden="true">▾</span></button>
+        </div>
+      </div>
+      <div id="sideActiveFilterBar" class="side-active-filters" role="group" aria-label="已启用的会话筛选" hidden>
+        <span id="sideActiveFilterChips" aria-live="polite"></span><button id="sideClearFilters" type="button" aria-label="清除筛选" title="清除筛选">×</button>
+      </div>
+      <div id="threadList" class="thread-list"></div>
+
+      <div class="settings-footer"><button id="sideExtensionsBtn" class="soft-btn" type="button" title="扩展中心（Skill · 市场 · MCP · 插件）"><span class="side-ic" data-ic="puzzle"></span><span>扩展</span></button><button id="sideSettingsBtn" class="soft-btn" type="button"><span class="side-ic" data-ic="settings"></span><span>设置</span></button><button id="sideRefreshBtn" class="ghost-icon-btn" type="button" title="刷新页面与最新资源" aria-label="刷新页面"><span data-ic="refresh"></span></button><button id="themeBtn" class="ghost-icon-btn" type="button" title="切换浅色/深色" aria-label="切换主题"></button></div>
+    </aside>
+
+    <!-- Main Open Canvas with Ambient Light -->
+    <main id="mainStage" class="main-stage is-empty">
+      <div class="ambient-glow" aria-hidden="true"></div>
+
+      <!-- Feather-light Floating Header -->
+      <header class="floating-header">
+        <div class="fh-left">
+          <button id="toggleSidebarBtn" class="ghost-icon-btn" type="button" title="展开/收起侧栏" aria-label="切换侧栏" aria-expanded="true">
+            <span data-ic="sidebar"></span>
+          </button>
+          <button id="workspaceBtn" class="crumb-btn" type="button" title="切换宿主机本地工作目录（Agent 可直接读写）">
+            <span class="ws-folder-ic" data-ic="folder"></span>
+            <span id="workspaceName">默认远程 AI 空间</span>
+            <span class="chevron" data-ic="chevronDown"></span>
+          </button>
+        </div>
+
+        <div class="fh-right">
+          <button id="topInboxBtn" class="top-usage-btn" type="button" aria-label="全局待办"><span class="top-usage-ic" data-ic="bell"></span><span>待办</span><b id="topInboxBadge" hidden>0</b></button>
+          <button id="topUsageBtn" class="top-usage-btn" type="button" title="用量与配额 (/usage)" aria-label="用量与配额">
+            <span class="top-usage-ic" data-ic="chart"></span>
+            <span class="top-usage-lbl">用量</span>
+          </button>
+          <button id="topPtyBtn" class="top-usage-btn" type="button" data-open-pty="1" title="打开宿主机原生终端" aria-label="打开终端"><span class="top-usage-ic" data-ic="terminal"></span><span class="top-usage-lbl">终端</span></button>
+          <button id="topMultiChatBtn" class="top-usage-btn" type="button" title="多对话并排看板 (/split)" aria-label="多对话并排"><span class="top-usage-ic" data-ic="columns"></span><span class="top-usage-lbl">并排</span></button>
+          <div class="pc-combo-pill" id="topPcCombo" hidden><button id="topPcModeBtn" class="pc-top-pill" type="button" title="查看本机会话同步与 A/B 双档状态">
+            <i id="topPcDot" class="live-dot"></i>
+            <span id="topPcLabel">本机 A</span>
+          </button>
+          <button id="topPcPullBtn" class="pc-pull-btn" type="button" title="立即从电脑拉取最新本机会话（只读模式 A，免输 PIN）" aria-label="拉取本机会话">
+            <span class="pc-pull-ic" data-ic="refresh"></span>
+            <span id="topPcPullLabel">拉取本机</span>
+          </button>
+          </div>
+          <button id="topRefreshBtn" class="ghost-icon-btn" type="button" title="刷新页面与最新资源" aria-label="刷新页面">
+            <span data-ic="refresh"></span>
+          </button>
+          <button id="newChatTopBtn" class="ghost-icon-btn" type="button" title="新建对话 (/new)" aria-label="新建对话">
+            <span data-ic="plus"></span>
+          </button>
+          <button id="toggleDrawerBtn" class="ghost-icon-btn" title="工作台概览（工具 / 任务 / 额度）" aria-label="工作台概览" aria-controls="overviewDrawer" aria-expanded="false"><span data-ic="panelRight"></span></button>
+        </div>
+      </header>
+
+      <!-- Conversation Stream -->
+      <section id="chatScroll" class="chat-scroll">
+        <button id="olderMessages" class="soft-btn" type="button" hidden>↑ 查看更早消息</button>
+        <div id="chatStream" class="chat-stream"></div>
+      </section>
+
+      <nav id="msgNav" class="msg-nav-rail" aria-label="对话消息导航" hidden>
+        <button data-nav="prev" aria-label="上一条" title="上一条（Alt+↑）">↑</button>
+        <button id="msgNavCount" data-nav="toggle" aria-controls="msgNavPanel" aria-expanded="false" title="消息目录">0 / 0</button>
+        <div id="msgNavTrack" role="group" aria-label="消息刻度"></div>
+        <button data-nav="next" aria-label="下一条" title="下一条（Alt+↓）">↓</button>
+        <aside id="msgNavPreview" role="tooltip" hidden><b></b><small></small><span></span></aside>
+        <section id="msgNavPanel" aria-label="消息导航" hidden>
+          <header><strong>消息导航</strong><button data-nav="close" aria-label="收起目录">收起</button></header>
+          <div class="msg-nav-tools"><button data-nav="all" aria-pressed="true">全部</button><button data-nav="user" aria-pressed="false">仅提问</button><button data-nav="top">顶部</button><button data-nav="bottom">底部</button></div>
+          <input id="msgNavSearch" type="search" aria-label="搜索消息" placeholder="搜索消息摘要"><button id="msgNavOlder" data-nav="older" hidden>加载更早消息</button>
+          <div id="msgNavList"></div>
+          <footer class="msg-nav-status"><small id="msgNavStats" role="status"></small></footer>
+        </section>
+      </nav>
+      <!-- Centerpiece / Bottom Floating Composer Stage -->
+      <div class="composer-stage">
+        <button id="backBottom" class="soft-btn" hidden>↓ 回到底部</button>
+        <div class="composer-inner">
+          <div id="emptyHero" class="empty-hero">
+            <h1 class="hero-title">今天想让哪个 Agent 帮你推进？</h1>
+          </div>
+
+          <div id="handoffHint" class="handoff-whisper" hidden>
+            <span data-ic="swap"></span>
+            <span id="handoffHintText">下一轮将自动同步前序上下文</span>
+          </div>
+
+          <!-- 仅原生壳展示；浏览器模式由桥接层保持 hidden。 -->
+          <div id="clientUpdateBanner" class="context-nudge client-update-banner" hidden role="status" aria-live="polite">
+            <div class="context-nudge-left client-update-copy">
+              <span class="live-dot is-warn" aria-hidden="true"></span>
+              <div class="client-update-text">
+                <strong id="clientUpdateText"></strong>
+                <small id="clientUpdateNotes" class="client-update-notes" hidden></small>
+              </div>
+            </div>
+            <div class="context-nudge-actions client-update-actions">
+              <button type="button" id="clientUpdateManualBtn" class="context-nudge-btn" hidden>手动下载</button>
+              <button type="button" id="clientUpdateDetailsBtn" class="context-nudge-btn">查看详情</button>
+              <button type="button" id="clientUpdateInstallBtn" class="context-nudge-btn is-primary">立即更新</button>
+              <button type="button" id="clientUpdateDismissBtn" class="context-nudge-close" aria-label="忽略此客户端版本" title="忽略此版本">×</button>
+            </div>
+          </div>
+
+          <div id="quickAuthBanner" class="auth-nudge" hidden>
+            <div class="auth-nudge-left">
+              <span class="live-dot is-warn"></span>
+              <span id="quickAuthChipText">当前引擎尚未登录授权</span>
+            </div>
+            <button type="button" id="quickAuthChip" class="auth-nudge-btn">立即完成授权/配置 →</button>
+          </div>
+
+          <div id="pcSessionBar" class="pc-session-bar" hidden>
+            <div class="pcs-info">
+              <span class="pcs-badge" id="pcsOriginBadge">本机会话</span>
+              <span class="pcs-ws mono" id="pcsWorkspaceLabel"></span>
+              <button type="button" id="pcsJumpThreadBtn" class="pcs-jump-btn" hidden>查看已接力会话 →</button>
+            </div>
+            <div class="pcs-modes">
+              <button type="button" id="pcsModeABtn" class="pcs-mode-btn is-active" title="立即导入当前本机会话并跳转云端（末尾未回复或本机运行中也会直接转云端继续）">
+                立即云端接力 (A)
+              </button>
+              <button type="button" id="pcsModeBBtn" class="pcs-mode-btn" title="按需模式 B：验证本机独立 PIN 后，在电脑本地原目录直接运行 Agent 读写代码">
+                本机执行 (B)
+              </button>
+              <button type="button" id="pcsLockABtn" class="pcs-lock-btn" hidden title="立即退出真机执行，锁回只读模式 A">锁回 A</button>
+            </div>
+          </div>
+
+          <div id="contextAlertBanner" class="context-nudge" hidden role="status" aria-live="polite">
+            <div class="context-nudge-left">
+              <span id="contextAlertDot" class="live-dot is-warn" aria-hidden="true"></span>
+              <span id="contextAlertText"></span>
+            </div>
+            <div class="context-nudge-actions">
+              <button type="button" id="contextAlertCompactBtn" class="context-nudge-btn">执行 /compact</button>
+              <button type="button" id="contextAlertDismissBtn" class="context-nudge-close" aria-label="暂时关闭上下文提醒" title="本轮不再提醒">×</button>
+            </div>
+          </div>
+
+          <div class="composer-island">
+            <small id="turnHint" role="status" hidden></small>
+            <div id="queueTray" class="queue-tray" hidden aria-live="polite"></div>
+            <div id="quoteTray" class="quote-tray" hidden aria-live="polite"></div>
+            <div id="composerSuggest" hidden><div id="slashMenu" role="listbox" aria-label="命令、子代理和工作区文件" hidden></div></div>
+            <div class="composer-text-row">
+            <textarea
+              aria-controls="slashMenu" aria-autocomplete="list" id="promptInput"
+              class="composer-textarea"
+              rows="1"
+              placeholder="输入任务或提问…（选中回复文字可「引用追问」，输入 /usage 查配额）"
+            ></textarea>
+            <button type="button" id="clearDraftText" aria-label="清空输入文字" title="清空输入文字">×</button>
+            </div>
+
+            <div id="attachmentList" aria-live="polite"></div>
+            <input id="attachmentPicker" type="file" multiple hidden>
+            <div class="composer-bar">
+              <div class="composer-pills">
+                <button id="attachBtn" type="button" class="pill-trigger" title="添加附件或粘贴图片" aria-label="添加附件或粘贴图片"><span data-ic="plus"></span></button>
+                <div id="modelModeCombo" class="model-mode-combo">
+                  <button id="modelChipBtn" class="pill-trigger is-model" type="button" aria-expanded="false" aria-controls="modelPopover" aria-haspopup="dialog" title="切换引擎与模型">
+                    <span id="modelChipIcon" class="provider-dot"></span>
+                    <span id="modelChipLabel">Gemini</span>
+                    <span id="modelChipDepth" hidden></span>
+                  </button>
+                  <button id="modeChipBtn" aria-expanded="false" aria-controls="modelPopover" class="pill-trigger is-subtle" type="button" aria-haspopup="dialog" title="切换执行模式">
+                    <span class="mode-chip-ic" data-ic="layers" aria-hidden="true"></span><span id="modeChipText">读写执行</span><span class="chevron" data-ic="chevronDown" aria-hidden="true"></span>
+                  </button>
+                </div>
+                <button id="contextChipBtn" aria-expanded="false" aria-controls="contextPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前会话上下文窗口拆解 (/context)" hidden>
+                    <svg class="ctx-ring" viewBox="0 0 18 18" width="13" height="13">
+                      <circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="2.2"/>
+                      <circle id="ctxRingArc" cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="0 41" transform="rotate(-90 9 9)"/>
+                    </svg>
+                    <span id="contextChipText">0k</span>
+                    <span id="contextChipExtra" class="ctx-extra" aria-hidden="true"></span>
+                  </button>
+                <button id="speedChip" class="pill-trigger is-subtle mono speed-chip-btn" type="button" aria-expanded="false" aria-controls="statsPopover" aria-haspopup="dialog" title="查看当前会话统计" hidden><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 17a9 9 0 1 1 18 0M12 15l5-6"/></svg><span></span></button>
+              </div>
+              <button type="button" id="composerMoreBtn" class="pill-trigger is-subtle composer-more-btn" aria-expanded="false" aria-controls="composerMoreTools">更多 <span class="chevron" data-ic="chevronDown"></span></button>
+              <div id="composerMoreTools" class="composer-more-tools is-collapsed">
+                <button id="exitChipBtn" class="pill-trigger" type="button" title="切换进程级防裸连 AI 出口">
+                  <span id="exitChipDot" class="live-dot is-ok"></span>
+                  <span id="exitChipLabel">本机直连</span>
+                  <span class="chevron" data-ic="chevronDown"></span>
+                </button>
+              </div>
+              <div class="composer-actions">
+                <button id="queueBtn" class="composer-steer-btn" type="button" hidden title="当前轮结束后按顺序发送 (Tab)">排队发送</button>
+                <button id="stopBtn" class="send-orb is-stop" type="button" hidden aria-label="停止生成" title="停止当前运行"><span id="stopBtnIcon" data-ic="stop"></span></button>
+                <button id="sendBtn" class="send-orb" type="button" aria-label="发送" title="发送消息 (Enter)"><span id="sendBtnIcon" data-ic="arrowUp"></span></button>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </main>
+    <button id="drawerShade" type="button" hidden aria-label="关闭概览"></button>
+    <aside id="overviewDrawer" class="overview-drawer" aria-label="工作台概览" hidden>
+      <header><strong>概览</strong><button id="drawerPin" type="button" title="钉住概览" aria-label="钉住概览" aria-pressed="false"><span data-ic="pin"></span></button><button id="drawerClose" class="dialog-close-btn" type="button" aria-label="关闭概览">×</button></header>
+      <section class="overview-drawer-tools"><h3>工作区工具</h3>
+        <button type="button" data-drawer-tool="diff"><i data-ic="diff"></i>审查（Diff）<small id="drawerDiff">—</small></button>
+        <button type="button" data-drawer-tool="rules"><i data-ic="file"></i>规则（AGENTS.md）</button>
+        <button type="button" data-drawer-tool="preview"><i data-ic="file"></i>实时预览</button>
+        <button type="button" data-drawer-tool="board"><i data-ic="layers"></i>并行看板</button>
+        <button type="button" data-drawer-tool="split"><i data-ic="columns"></i>多对话并排</button>
+        <button type="button" data-drawer-tool="pty"><i data-ic="terminal"></i>宿主机终端</button>
+        <button type="button" data-drawer-tool="tree"><i data-ic="swap"></i>工作树（Worktree）</button>
+        <button type="button" data-drawer-tool="cli-diag"><i data-ic="monitor"></i>CLI 步级诊断</button></section>
+      <div class="overview-drawer-body">
+        <section><h3>后台任务 <small id="taskCount">0</small></h3><div id="drawerTasks"></div></section>
+        <section><h3>当前任务进度</h3><div id="drawerProgress"></div></section>
+        <section><h3>当前额度 <small id="quotaCount">0</small><button id="drawerRefresh" type="button" aria-label="强制刷新额度" title="强制刷新额度"><span data-ic="refresh"></span></button><button type="button" data-drawer-tool="usage">详情 ›</button></h3><div id="drawerQuotas"></div></section>
+      </div>
+    </aside>
+    <button id="subagentShade" type="button" hidden tabindex="-1" aria-label="关闭执行详情"></button>
+    <aside id="subagentPane" hidden role="dialog" tabindex="-1" aria-labelledby="subagentTitle">
+      <header><nav id="subagentCrumbs" aria-label="子代理导航"></nav>
+        <div class="subagent-toolbar"><h2 id="subagentTitle">执行详情</h2>
+          <button id="subagentBack" class="soft-btn" type="button">← 返回上一层</button>
+          <button id="subagentRefresh" class="soft-btn" type="button">刷新</button>
+          <button id="subagentClose" class="soft-btn" type="button">关闭</button>
+        </div>
+      </header>
+      <div id="subagentNotice" role="status" hidden></div>
+      <div id="subagentBody"></div>
+    </aside>
+    <button id="branchShade" type="button" hidden aria-label="关闭侧边对话"></button>
+    <aside id="branchPane" class="branch-pane" hidden aria-label="侧边对话">
+      <header><strong id="branchTitle">侧边对话</strong><button id="branchBack" class="soft-btn" type="button">回到分叉点</button><button id="branchClose" class="soft-btn" type="button" aria-label="收起侧边对话">收起</button></header>
+      <p class="branch-note">分支消息不会写回主线，工作区文件共享。</p>
+      <button id="branchOlder" type="button" class="soft-btn" hidden>↑ 查看更早消息</button>
+      <div id="branchLog" class="branch-log"></div>
+      <form id="branchForm"><label for="branchInput">只发到侧边对话</label><textarea id="branchInput" rows="3" placeholder="在这条分支里追问…"></textarea><div><span id="branchStatus" role="status"></span><button id="branchQueue" class="soft-btn" type="button" hidden>排队发送</button><button id="branchStop" class="soft-btn" type="button" hidden>停止</button><button id="branchSend" class="solid-btn">发送</button></div></form>
+    </aside>
+  </div>
+
+  <!-- Universal Sleek Modal / Mobile Bottom Sheet -->
+  <div id="sheetOverlay" class="sheet-overlay" hidden>
+    <div id="sheetPanel" class="sheet-panel" role="dialog" aria-modal="true">
+      <div class="sheet-drag-handle"></div>
+      <div class="sheet-header">
+        <h3 id="sheetTitle" class="sheet-title">选择</h3>
+        <button id="sheetCloseBtn" class="ghost-icon-btn dialog-close-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="sheetBody" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <!-- Centered Floating Native PTY Window (Bottom Sheet on Mobile) -->
+  <div id="ptyOverlay" class="pty-overlay" hidden>
+    <div class="pty-drawer" role="dialog" aria-modal="true" aria-label="原生终端">
+      <div class="sheet-drag-handle"></div>
+      <div class="pty-top">
+        <div class="pty-top-left">
+          <span class="pty-win-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="pty-heading">原生终端</span>
+          <span id="ptyCwdChip" class="pty-cwd-chip mono" hidden></span>
+          <button id="ptyExitBtn" class="pty-pill is-exit" type="button" title="切换终端实时代理出口">
+            <span class="live-dot is-ok"></span>
+            <span id="ptyExitLabel">本机直连</span>
+            <span class="pty-caret">▾</span>
+          </button>
+          <span id="ptyConnState" class="pty-conn-state" aria-live="polite">连接中…</span>
+        </div>
+        <div class="pty-top-right">
+          <button type="button" class="pty-pill is-active" id="ptyQuickToggleBtn" aria-expanded="true" aria-controls="ptyQuickBar" title="展开或收起快捷命令栏">
+            <span class="pty-ic" data-ic="zap"></span>
+            <span>快捷命令</span>
+          </button>
+          <div class="pty-login-wrap">
+            <button type="button" class="pty-pill" id="ptyLoginMenuBtn" aria-expanded="false" aria-controls="ptyLoginMenu" aria-haspopup="menu" title="一键启动各模型服务与工具的登录授权">
+              <span class="pty-ic" data-ic="key"></span>
+              <span>引擎登录</span>
+              <span class="pty-caret">▾</span>
+            </button>
+            <div id="ptyLoginMenu" class="pty-login-menu" role="menu" hidden>
+              <div class="pty-login-menu-head">引擎与 CLI 授权登录</div>
+              <div id="ptyLoginGrid" class="pty-login-grid">
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="agy">登 AGY</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="codex">登 Codex</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="claude">登 Claude</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="kimi">登 Kimi</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="workbuddy">登 WorkBuddy</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="muse">登 Muse</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="pi">登 Pi</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="openclaw">配置 OpenClaw</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="deepseek" title="打开交互式向导配置 DeepSeek API Key">配 DeepSeek</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="droid" title="打开交互式 Factory Droid 完成登录授权">登 Factory</button>
+              </div>
+              <div class="pty-login-foot"><button type="button" class="pty-menu-sub" role="menuitem" data-pty-login="factory-status" title="运行 droid doctor --checks auth 核对并续期 Factory 授权">查 Factory 授权状态</button></div>
+            </div>
+          </div>
+          <button type="button" class="pty-pill" id="ptyClearBtn" title="清屏 (Ctrl+L)">清屏</button>
+          <button type="button" class="pty-close-btn dialog-close-btn" id="ptyCloseBtn" aria-label="关闭终端" title="关闭终端 (Esc)">✕</button>
+        </div>
+      </div>
+
+      <div id="ptyQuickBar" class="pty-quick-bar" aria-label="终端快捷命令">
+        <div class="pty-quick-list" id="ptyQuickList">
+          <button type="button" class="pty-qcmd is-net" id="ptyTestIpBtn" title="检测当前终端出口 IP 与地区">测出口</button>
+          <button type="button" class="pty-qcmd" data-pty-cmd="git status -sb" title="查看 Git 工作区状态 (Shift+点击仅填入)">git status</button>
+          <button type="button" class="pty-qcmd" data-pty-cmd="git diff --stat" title="查看改动统计 (Shift+点击仅填入)">git diff</button>
+          <button type="button" class="pty-qcmd" data-pty-cmd="git log -n 8 --oneline --decorate" title="查看最近 8 条提交 (Shift+点击仅填入)">git log</button>
+          <button type="button" class="pty-qcmd" data-pty-cmd="ls -la" title="列出当前目录文件 (Shift+点击仅填入)">ls -la</button>
+          <button type="button" class="pty-qcmd" data-pty-cmd="tailscale status" title="查看 Tailscale 内网节点状态 (Shift+点击仅填入)">tailscale</button>
+          <button type="button" class="pty-qcmd" data-pty-cmd="df -h && free -h" title="查看磁盘与内存占用 (Shift+点击仅填入)">磁盘/内存</button>
+          <span class="pty-quick-custom" id="ptyCustomCmds"></span>
+        </div>
+        <button type="button" class="pty-qcmd is-add" id="ptyAddCmdBtn" aria-controls="ptyQuickForm" title="添加自定义快捷命令">+ 自定义</button>
+      </div>
+
+      <form id="ptyQuickForm" class="pty-quick-form" hidden>
+        <input id="ptyCmdLabelInp" type="text" class="pty-q-inp is-label" maxlength="24" aria-label="按钮名称" placeholder="按钮名称（如：看日志）" required autocomplete="off" />
+        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="命令内容（如：journalctl -u tail-ai-hub -n 40）" required autocomplete="off" spellcheck="false" />
+        <div class="pty-quick-actions">
+          <label class="pty-q-check" title="勾选后点击只输入命令，不自动按回车执行"><input type="checkbox" id="ptyCmdFillOnly" /><span>仅填入</span></label>
+          <button type="submit" class="pty-pill is-highlight">保存</button>
+          <button type="button" class="pty-pill" id="ptyCmdCancelBtn">取消</button>
+        </div>
+      </form>
+
+      <div id="ptyAuthBar" class="pty-auth-bar" hidden>
+        <div class="pty-auth-info">
+          <span class="live-dot is-ok"></span>
+          <span id="ptyAuthStatusText">已捕获登录授权入口</span>
+          <span id="ptyAuthCodeBox" hidden>/ 设备码 <strong id="ptyAuthCode" class="mono"></strong></span>
+        </div>
+        <div class="pty-auth-actions">
+          <button type="button" id="ptyCopyCodeBtn" class="pty-pill is-highlight" hidden>复制验证码</button>
+          <a id="ptyOpenUrlBtn" href="#" target="_blank" rel="noopener noreferrer" class="pty-pill is-highlight" hidden>1. 打开官方授权页 ↗</a>
+          <button type="button" id="ptyCopyUrlBtn" class="pty-pill" title="复制原始授权链接，可在其他浏览器打开" hidden>复制链接</button>
+          <form id="ptyAuthPasteForm" class="pty-code-form" hidden>
+            <input id="ptyAuthCodeInput" type="text" class="pty-code-input mono" placeholder="2. 粘贴网页返回的授权码..." autocomplete="off" spellcheck="false" />
+            <button type="submit" id="ptySubmitCodeBtn" class="pty-pill is-submit">提交登录</button>
+          </form>
+        </div>
+      </div>
+
+      <div id="xtermMount" class="xterm-box"></div>
+
+      <div class="pty-footer">
+        <span class="pty-kb-hint">支持直接键入 · Shift+点快捷命令仅填入不回车</span>
+        <div class="pty-keys" role="group" aria-label="终端辅助键">
+          <div class="pty-keys-scroll">
+            <button type="button" data-tkey="esc">Esc</button>
+            <button type="button" data-tkey="tab">Tab</button>
+            <button type="button" data-tkey="ctrlc">Ctrl+C</button>
+            <button type="button" data-tkey="ctrll">Ctrl+L</button>
+            <button type="button" data-tkey="ctrld" class="is-mob-only">Ctrl+D</button>
+            <button type="button" data-tkey="up" class="is-mob-only" aria-label="上方向键">↑</button>
+            <button type="button" data-tkey="down" class="is-mob-only" aria-label="下方向键">↓</button>
+          </div>
+          <div class="pty-keys-primary">
+            <button type="button" id="ptyPasteBtn">粘贴</button>
+            <button type="button" data-tkey="enter">Enter</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="lockOverlay" class="sheet-overlay" hidden>
+    <form id="unlockForm" class="lock-dialog" novalidate>
+      <img src="/static/icon.svg?v=20261206-perf" alt="" width="44" height="44" />
+      <h3 id="unlockTitle">登录 TailAI Hub</h3>
+      <p id="unlockHint">请输入管理员账号与密码以继续访问工作台</p>
+      <div class="lock-fields">
+        <label class="lock-field" for="unlockUser">
+          <span>用户名</span>
+          <input id="unlockUser" name="username" type="text" class="clean-input" value="admin" placeholder="输入管理员用户名" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+        </label>
+        <label class="lock-field" for="unlockInput">
+          <span>密码</span>
+          <div class="lock-pass-wrap">
+            <input id="unlockInput" name="password" type="password" class="clean-input" placeholder="输入管理员密码" autocomplete="current-password" required />
+            <button type="button" id="unlockTogglePwd" class="lock-eye-btn" aria-label="显示或隐藏密码" aria-pressed="false">显示</button>
+          </div>
+        </label>
+      </div>
+      <div id="unlockErr" class="err-msg" hidden role="alert"></div>
+      <button type="submit" id="unlockSubmitBtn" class="solid-btn">登录工作台</button>
+    </form>
+  </div>
+
+  <div id="selectionPopover" class="sel-popover" hidden role="toolbar" aria-label="选中文本快捷操作">
+    <button id="selQuoteBtn" type="button" class="sel-pop-btn is-primary">❝ 批注引用</button>
+    <span class="sel-pop-sep" aria-hidden="true"></span>
+    <button id="selCopyBtn" type="button" class="sel-pop-btn">复制选中</button>
+  </div>
+  <section id="inlineQuotePopover" hidden role="dialog" aria-label="引用并添加批注">
+    <strong id="inlineQuoteSource"></strong><blockquote id="inlineQuotePreview"></blockquote>
+    <textarea id="inlineQuoteInput" rows="2" aria-label="批注内容" placeholder="写下对这段原文的批注…"></textarea>
+    <small>Enter 添加 · Shift+Enter 换行 · Ctrl/⌘+Enter 发送</small>
+    <div class="inline-quote-actions">
+      <button type="button" class="soft-btn" data-quote-action="add">添加批注</button>
+      <button type="button" class="soft-btn" data-quote-action="send">直接发送</button>
+      <button type="button" class="soft-btn" data-quote-action="quote">仅引用</button>
+      <button type="button" class="soft-btn" data-quote-action="cancel">取消</button>
+    </div>
+  </section>
+  <div id="uxToast" class="ux-toast" hidden role="status" aria-live="polite"></div>
+  <div id="taskPopupStack" class="task-popup-stack" aria-live="polite" aria-label="任务完成提醒"></div>
+
+<section id="modePopover" role="dialog" aria-label="执行模式与子代理配置" aria-hidden="true" hidden></section>
+<section id="contextPopover" role="dialog" aria-label="上下文窗口" hidden></section>
+<section id="statsPopover" role="dialog" aria-label="会话统计" hidden></section>
+<section id="modelPopover" role="dialog" aria-label="模型与执行模式" hidden></section>
+<section id="sideFilterPopover" role="dialog" aria-label="侧栏筛选与分组" hidden>
+  <div id="sideFilterMain" class="side-filter-card">
+    <button id="sideFilterGroup" type="button" class="side-filter-row" data-side-choice="group" aria-expanded="false" aria-controls="sideFilterChoices"><span>分组方式</span><span class="side-filter-value"><span id="sideFilterGroupValue">项目</span><span aria-hidden="true">›</span></span></button>
+    <div id="sideFilterGroupSlot"></div>
+    <button id="sideFilterSort" type="button" class="side-filter-row" data-side-choice="sort" aria-expanded="false" aria-controls="sideFilterChoices"><span>排序方式</span><span class="side-filter-value"><span id="sideFilterSortValue">手动排序</span><span aria-hidden="true">›</span></span></button>
+    <div id="sideFilterSortSlot"></div>
+    <div class="side-filter-row side-filter-archive"><span id="sideArchivedLabel">仅已归档</span><button id="sideArchivedOnly" type="button" role="switch" aria-checked="false" aria-labelledby="sideArchivedLabel" aria-describedby="sideArchiveNote"></button></div>
+    <div id="sideArchiveNote" hidden>仅对云端会话生效</div>
+    <hr class="side-filter-rule" />
+    <button id="sideFilterAdvanced" type="button" class="side-filter-row" aria-expanded="false" aria-controls="sideFilterAdvancedBody"><span>高级 <span id="sideAdvancedCount" class="qf-cnt" hidden></span></span><span class="side-filter-arrow" aria-hidden="true">⌄</span></button>
+    <div id="sideFilterAdvancedBody" hidden>
+      <div id="sideQuickFilters" class="side-quick-filters" role="group" aria-label="会话状态筛选">
+        <button id="runningOnlyBtn" type="button" class="soft-btn running-only" aria-pressed="false">运行中<span id="runningOnlyCnt" class="qf-cnt" hidden></span></button>
+        <button id="inboxOnlyBtn" type="button" class="soft-btn inbox-only" aria-pressed="false">需处理<span id="inboxOnlyCnt" class="qf-cnt" hidden></span></button>
+        <button id="doneOnlyBtn" type="button" class="soft-btn done-only" aria-pressed="false">已完成<span id="doneOnlyCnt" class="qf-cnt" hidden></span></button>
+      </div>
+    </div>
+  </div>
+  <div id="sideFilterChoices" class="side-filter-card" role="group" hidden></div>
+</section>
+</body>
+</html>

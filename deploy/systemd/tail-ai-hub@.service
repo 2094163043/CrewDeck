@@ -1,0 +1,26 @@
+[Unit]
+Description=TailAI Hub (%i)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tailai-hub
+Group=tailai-hub
+WorkingDirectory=/opt/tail-ai-hub
+Environment="HOME=/opt/tail-ai-hub/home"
+Environment="PATH=/usr/local/bin:/root/.local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="HUB_HTTP_HOST=127.0.0.1"
+EnvironmentFile=/opt/tail-ai-hub/deploy/env/%i.env
+ExecStart=/opt/tail-ai-hub/.venv/bin/python /opt/tail-ai-hub/app.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=3600
+# 按宿主机内存弹性限额：软上限 60%、硬上限 80%，避免写死容量后在不同规格机器上误杀
+MemoryHigh=60%
+MemoryMax=80%
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,353 @@
+import asyncio
+import json
+import os
+import signal
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from modules import agy_acp_server, cli_runners as cli, codex_server, custom_providers as cp
+from modules import engine_accounts as ea, gateway_bridge as gb, pi_rpc_server
+from modules.config import ENGINE_SPECS
+from modules.db import HubDatabase
+from modules.drain_control import DrainOptions
+from modules.exit_proxy import LocalExitProxyRouter
+from modules.http_routes import build_api_app
+from modules.turn_control import TurnControl, adapter_for
+
+
+ADAPTERS = {
+    'codex': 'app-server', 'agy': 'agy-acp', 'pi': 'pi-rpc',
+    'claude': 'one-shot', 'droid': 'one-shot', 'glm': 'one-shot', 'kimi': 'one-shot',
+    'muse': 'one-shot', 'openclaw': 'one-shot', 'workbuddy': 'one-shot',
+    'deepseek': 'dsh-acp',
+}
+
+
+@pytest.mark.parametrize('engine,adapter', ADAPTERS.items())
+def test_running_input_mode(engine, adapter):
+    assert ENGINE_SPECS.keys() == ADAPTERS.keys()
+    assert adapter_for(engine) == adapter
+    control = TurnControl(1, adapter, lambda _: None)
+    assert control.supports_steer == (adapter != 'one-shot')
+    assert control.supports_interrupt == (adapter == 'one-shot')
+    assert control.running_input_mode == ('interrupt' if control.supports_interrupt else 'steer')
+    control.close()
+    assert not control.supports_interrupt and control.running_input_mode is None
+
+
+@pytest.fixture
+def anyio_backend():
+    return 'asyncio'
+
+
+@pytest.fixture
+async def hub(tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setattr(ea, 'ROOT', home / '.engine-accounts')
+    monkeypatch.setattr(gb, 'HOME_DIR', home)
+    monkeypatch.setattr(cli, 'get_runner_user_env', lambda: ({'HOME': str(home), 'PATH': os.defpath}, os.setsid))
+    db = HubDatabase(tmp_path / 'hub.db')
+    ws = tmp_path / 'work'
+    tid = db.create_thread(workspace_dir=str(ws))['id']
+    router = LocalExitProxyRouter(port=0)
+    monkeypatch.setattr(router, 'before_turn', AsyncMock(return_value={'ok': True}))
+    runner = cli.ThreadRunManager(db, router)
+    app = build_api_app(db, router, runner)
+    url = f'/api/threads/{tid}'
+    headers = {'X-Real-IP': '100.64.0.1', 'X-TailAI-Admin-Node': '1'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
+                                headers=headers, timeout=5) as client:
+        async def post(path='/send', *, status=200, **body):
+            async with asyncio.timeout(5):
+                response = await client.post(url + path, json=body)
+            assert response.status_code == status, response.text
+            return response.json()
+
+        try:
+            yield SimpleNamespace(db=db, ws=ws, tid=tid, runner=runner, app=app, router=router, client=client, post=post)
+        finally:
+            runner.clear_queued_turns(tid)
+            async with asyncio.timeout(5):
+                await runner.stop_and_wait(tid)
+            db.close()
+
+
+@pytest.mark.anyio
+async def test_turn_started_websocket_includes_thread_control_state(hub, monkeypatch):
+    release = asyncio.Event()
+
+    async def execute(**kwargs):
+        await release.wait()
+        return kwargs['acc'], 0, ''
+
+    monkeypatch.setattr(hub.runner, '_execute_cli_once', execute)
+    q = hub.runner.subscribe(hub.tid)
+    try:
+        started = await hub.post(text='检查启动事件控制态', engine='agy')
+        async with asyncio.timeout(5):
+            while True:
+                raw = await q.get()
+                event = json.loads(raw.text) if hasattr(raw, 'text') else raw
+                if event['type'] == 'turn_started':
+                    break
+        thread = event['thread']
+        assert thread['id'] == hub.tid
+        assert thread['running'] is True
+        assert thread['active_turn_id'] == started['thread']['active_turn_id']
+        assert thread['active_turn_id'] is not None
+        assert thread['supports_steer'] is True
+        assert thread['supports_interrupt'] is False
+        assert thread['running_input_mode'] == 'steer'
+        release.set()
+        await asyncio.wait_for(hub.runner._active_tasks[hub.tid], 3)
+    finally:
+        release.set()
+        hub.runner.unsubscribe(hub.tid, q)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('engine', ['agy', 'pi'])
+@pytest.mark.parametrize('local', [False, True])
+async def test_pooled_main_dispatch_and_command_fallback(hub, monkeypatch, engine, local):
+    monkeypatch.setattr(gb, 'local_gateway', lambda *_: local)
+    routed_env = hub.router.build_cli_env
+    routed = []
+
+    def build_env(*args, **kwargs):
+        routed.append(args[1])
+        return routed_env(*args, **kwargs)
+
+    calls = asyncio.Queue()
+
+    async def run(**kwargs):
+        proc = SimpleNamespace(pid=2**31 - 1, returncode=0)
+        kwargs['register'](proc)
+        assert hub.runner._active_procs[hub.tid] is proc
+        calls.put_nowait(kwargs)
+        raise cp.ProviderBudgetStopped('测试预算拦截')
+
+    commands = []
+
+    def build_command(engine, prompt, workspace_dir, model, effort, permission_mode, resume_session_id, **kwargs):
+        commands.append((prompt, resume_session_id))
+        return [sys.executable, '-c', 'pass', '--session-id', 'native-session'], None
+
+    monkeypatch.setattr(hub.router, 'build_cli_env', build_env)
+    monkeypatch.setattr(cli, f'run_{"agy_acp" if engine == "agy" else "pi_rpc"}_server', run)
+    monkeypatch.setattr(cli, 'build_cli_command', build_command)
+    started = await hub.runner.start_turn(hub.tid, '主调度', engine)
+    assert started['thread']['running_input_mode'] == 'steer'
+    await asyncio.wait_for(hub.runner._active_tasks[hub.tid], 3)
+    kwargs = calls.get_nowait()
+    assert kwargs['reuse_pool'] and kwargs['control'].adapter == ADAPTERS[engine]
+    assert isinstance(kwargs['stop_event'], asyncio.Event)
+    assert bool(routed) == (not local)
+    assert hub.tid not in hub.runner._active_proc_meta and not commands
+    assert '测试预算拦截' in hub.db.list_messages(hub.tid)[-1]['error_text']
+
+    started = await hub.runner.start_turn(hub.tid, '/fixture', engine, native_slash=True)
+    assert started['thread']['running_input_mode'] == 'interrupt'
+    assert not started['thread']['supports_steer']
+    await asyncio.wait_for(hub.runner._active_tasks[hub.tid], 3)
+    _, rc, error = await asyncio.wait_for(hub.runner._execute_cli_once(
+        thread_id=hub.tid, assistant_msg_id=None, engine=engine, prompt_to_send='/compact',
+        workspace_dir=str(hub.ws), model='', effort='', permission_mode='plan', effective_exit='direct',
+        resume_session_id='compact-session', exit_ip='', native_slash=True, compact_only=True), 3)
+    assert (rc, error) == (0, '') and calls.empty()
+    assert commands == [('/fixture', None), ('/compact', 'compact-session')]
+    assert hub.runner.enrich_thread_state({'id': hub.tid})['running_input_mode'] is None
+
+
+ONE_SHOT = '''
+import json, signal, sys, time
+from pathlib import Path
+
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, **fields)), flush=True)
+
+def interrupted(*_):
+    time.sleep(.65)
+    event('tool_result', id='read', output='工具已保存')
+    event('delta', delta='，还有 SIGINT 后的内容')
+    sys.exit(0)
+
+mode = sys.argv[1]
+if mode == 'old':
+    signal.signal(signal.SIGINT, interrupted)
+    event('tool_use', id='read', name='读取')
+    event('delta', delta='已生成部分')
+    Path('ready').touch()
+    time.sleep(15)
+elif mode == 'continue':
+    while not Path('continue').exists():
+        time.sleep(.01)
+event('message', role='assistant', text='测试完成')
+'''
+
+
+async def wait_for_file(path):
+    async with asyncio.timeout(3):
+        while not path.exists():
+            await asyncio.sleep(.01)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('has_session', [True, False])
+async def test_http_soft_interrupt_continue_with_context_queue_and_files(hub, monkeypatch, has_session):
+    if has_session:
+        hub.db.add_message(hub.tid, 'user', '已同步的旧历史', status='done')
+        synced = hub.db.add_message(hub.tid, 'assistant', '旧回复', engine='droid', status='done')
+        hub.db.update_thread(hub.tid, engine_sessions={'droid': {'session_id': 'native-session', 'synced_msg_id': synced['id']}})
+
+    commands = asyncio.Queue()
+    modes = iter(('old', 'continue', 'queued'))
+
+    def build_command(**kwargs):
+        commands.put_nowait(kwargs)
+        return [sys.executable, '-c', ONE_SHOT, next(modes)], None
+
+    monkeypatch.setattr(cli, 'build_cli_command', build_command)
+    started = await hub.post(text='旧轮的请求', engine='droid')
+    old_id = started['thread']['active_turn_id']
+    await wait_for_file(hub.ws / 'ready')
+    await asyncio.wait_for(commands.get(), 2)
+    item = (await hub.post(mode='queue', text='原本的待发消息', engine='droid'))['queued_item']
+    attachment = dict(name='例子.txt', data='YQ==')
+    await hub.post('/send-with-files', status=409, mode='interrupt', turn_id=old_id + 1,
+                   text='旧轮次标识不匹配', engine='droid', attachments=[attachment])
+    assert not list((hub.ws / '.tailai_uploads').iterdir())
+    assert hub.runner._active_procs[hub.tid].returncode is None
+
+    continued = await hub.post('/send-with-files', mode='interrupt', turn_id=old_id,
+                               text='继续处理', engine='droid', attachments=[attachment])
+    assert continued['interrupted'] and continued['interrupted_turn_id'] == old_id
+    assert continued['thread']['queued_turns'] == [item] and not continued['thread']['queue_paused']
+    assert hub.tid not in hub.runner._cancelled_threads and hub.tid not in hub.runner._suppress_auto_dequeue
+    old = next(msg for msg in hub.db.list_messages(hub.tid) if msg['id'] == old_id)
+    assert (old['status'], old['content']) == ('cancelled', '已生成部分，还有 SIGINT 后的内容')
+    assert old['tool_events'][0]['output'] == '工具已保存'
+
+    command = await asyncio.wait_for(commands.get(), 2)
+    rel_path = continued['user_message']['attachments'][0]['rel_path']
+    prompt = command['prompt']
+    assert command['resume_session_id'] == ('native-session' if has_session else None)
+    assert ('增量历史上下文' if has_session else '完整历史上下文') in prompt
+    assert all(text in prompt for text in ('本轮由用户停止', 'SIGINT 后的内容', '读取', '继续处理', rel_path))
+    assert '已同步的旧历史' not in prompt
+    assert (hub.ws / '.tailai_uploads' / rel_path).read_bytes() == b'a'
+    assert commands.empty()
+
+    continuation = hub.runner._active_tasks[hub.tid]
+    (hub.ws / 'continue').touch()
+    await asyncio.wait_for(continuation, 3)
+    queued_command = await asyncio.wait_for(commands.get(), 2)
+    assert '原本的待发消息' in queued_command['prompt']
+    await asyncio.wait_for(hub.runner._active_tasks[hub.tid], 3)
+
+
+@pytest.mark.anyio
+async def test_interrupt_serialization_and_finished_turn_fallback(hub, monkeypatch):
+    completions = asyncio.Queue()
+
+    async def execute(**kwargs):
+        complete = asyncio.Event()
+        completions.put_nowait(complete)
+        await complete.wait()
+        return kwargs['acc'], 0, ''
+
+    waiting, release = asyncio.Event(), asyncio.Event()
+    stop_calls = []
+    original_stop = hub.runner.stop_and_wait
+
+    async def stop(tid, *, soft=False):
+        stop_calls.append(soft)
+        waiting.set()
+        await release.wait()
+        if soft:
+            old_completion.set()
+        await original_stop(tid, soft=soft)
+
+    monkeypatch.setattr(hub.runner, '_execute_cli_once', execute)
+    monkeypatch.setattr(hub.runner, 'stop_and_wait', stop)
+    first = await hub.post(text='起始', engine='droid')
+    old_id = first['thread']['active_turn_id']
+    old_completion = await asyncio.wait_for(completions.get(), 2)
+    first_request = asyncio.create_task(hub.post(mode='interrupt', text='续聊', engine='droid', turn_id=old_id))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        second_request = asyncio.create_task(hub.post(status=409, mode='interrupt', text='并发旧请求', engine='droid', turn_id=old_id))
+        await asyncio.sleep(0)
+        assert not second_request.done()
+    finally:
+        release.set()
+    continued = await first_request
+    await second_request
+    assert continued['interrupted_turn_id'] == old_id and stop_calls == [True]
+
+    completion = await asyncio.wait_for(completions.get(), 2)
+    task = hub.runner._active_tasks[hub.tid]
+    completion.set()
+    await asyncio.wait_for(task, 2)
+    fallback = await hub.post(mode='interrupt', text='原轮刚结束', engine='droid', turn_id=continued['thread']['active_turn_id'])
+    assert not fallback['interrupted'] and fallback['interrupted_turn_id'] is None
+    assert stop_calls == [True]
+    completion = await asyncio.wait_for(completions.get(), 2)
+    task = hub.runner._active_tasks[hub.tid]
+    completion.set()
+    await asyncio.wait_for(task, 2)
+
+    pooled = await hub.post(text='常驻能力检查', engine='agy')
+    await hub.post(status=409, mode='interrupt', text='应当拒绝', engine='agy', turn_id=pooled['thread']['active_turn_id'])
+    assert stop_calls == [True]
+    with pytest.raises(ValueError, match='不可直接作为主引擎'):
+        await hub.runner.interrupt_and_continue(hub.tid, None, '自定义渠道', engine='custom_fixture')
+    response = await hub.client.post('/api/threads/new/send', json=dict(mode='interrupt', text='新会话', engine='droid'))
+    assert response.status_code == 409
+
+
+@pytest.mark.anyio
+async def test_interrupt_escalates_signals(monkeypatch):
+    signals = []
+
+    def kill(pid, sig):
+        assert pid == -2**31
+        if sig:
+            signals.append(sig)
+
+    monkeypatch.setattr(cli.os, 'kill', kill)
+    await cli._terminate_pids_and_pgid(2**31, (), grace_seconds=0, first_signal=signal.SIGINT)
+    assert signals == [signal.SIGCONT, signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+
+
+@pytest.mark.anyio
+async def test_account_gateway_and_drain_close_all_pools(hub, monkeypatch):
+    closures = [AsyncMock() for _ in range(3)]
+    for module, name, close in zip((codex_server, agy_acp_server, pi_rpc_server),
+                                   ('close_codex_pool', 'close_agy_pool', 'close_pi_pool'), closures):
+        monkeypatch.setattr(module, name, close)
+    monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
+    monkeypatch.setattr(cp.socket, 'getaddrinfo', lambda *a, **kw: [])
+
+    account = ea.change(hub.db, 'agy', name='备用账号')['items'][-1]['id']
+    switched = await hub.client.post('/api/engine-accounts/agy/switch', json={'account': account})
+    assert switched.status_code == 200 and switched.json()['active'] == account
+    assert [close.await_count for close in closures] == [1, 1, 1]
+
+    provider = cp.upsert_custom_provider(hub.db, '测试渠道', 'https://example.test/v1',
+                                         'test-only', 'openai', 'direct', ['test-model'], provider_id='fixture')
+    changed = await hub.client.post('/api/gateways/bind-cli', json={'engine': 'pi', 'provider_id': provider['id']})
+    assert changed.status_code == 200, changed.text
+    assert [close.await_count for close in closures] == [2, 2, 2]
+
+    drain = hub.app.state.drain
+    try:
+        assert (await drain.begin(DrainOptions()))['draining']
+        assert [close.await_count for close in closures] == [3, 3, 3]
+    finally:
+        await drain.close(hub.db)
+    assert [close.await_count for close in closures] == [4, 4, 4]

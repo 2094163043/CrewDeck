@@ -1,0 +1,15 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+httpx[socks]>=0.27.0
+pydantic>=2.9.0
+# 48.0.1 为最新提供 macOS universal2 静态 OpenSSL 预编译 wheel 的版本，避免 Intel macOS 源码编译动态链接 Homebrew libssl.3.dylib 与 PyInstaller 内置库发生符号冲突。
+cryptography>=43.0.0,<49.0.0
+websockets>=13.0
+PyYAML>=6.0
+python-multipart>=0.0.9
+lark-oapi>=1.4.0
+segno>=1.6.0
+orjson>=3.10.0
+Pillow>=10.0.0
+pytest>=8.0.0
+tzdata>=2024.1

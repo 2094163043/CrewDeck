@@ -1,0 +1,179 @@
+TailAI 多端统一客户端 Monorepo
+==============================
+
+**桌面安装包（Windows .exe / macOS .dmg / Linux .AppImage）已内嵌独立 TailAI Hub 后端引擎，无需预装 Python 或配置 Tailscale。双击安装版即可免密直进空白对话画布，随时可从托盘「切换工作台（本机 / 远程）」连接远程 VPS；退出客户端时自动回收内置引擎及其子进程。**
+
+本仓库包含共享桥接契约、统一连接页、Tauri v2 桌面壳、本机桥接伴随代理、Android / iOS / HarmonyOS 原生壳与 tag 发布流水线。六端共用 shared/ 资产；仓库已初始化 Git 并托管在 GitHub，发版与打 tag 命令见下文。
+
+六端架构与目录
+--------------
+
+clients/
+├── shared/
+│   ├── bridge-contract/          六端 window.TailAINative v1 契约、垫片与说明
+│   ├── connect-ui/               唯一连接页与本机启动过渡页（HTML/CSS/JavaScript）
+│   └── pc-bridge-agent/          纯 Python 标准库本机桥接伴随代理及测试
+├── desktop/
+│   ├── package.json              Tauri CLI 与连接页同步命令
+│   ├── dist/                    连接页构建副本（由同步脚本生成）
+│   └── src-tauri/
+│       ├── src/                  配置、桥接、更新、托盘、内置引擎托管
+│       ├── capabilities/         远端域名与插件最小权限
+│       ├── hub-engine/           PyInstaller 独立后端产物（.gitkeep 占位）
+│       ├── icons/                Windows/macOS/Linux 图标
+│       ├── Cargo.toml            桌面应用壳版本（1.0.0）
+│       └── tauri.conf.json       NSIS、DMG、AppImage、deb 与更新配置
+├── mobile-android/               Android WebView 原生壳（Kotlin，Gradle 8.9，versionName/versionCode）
+├── mobile-ios/                   iOS WKWebView 原生壳（Swift，XcodeGen project.yml）
+├── mobile-harmony/              HarmonyOS ArkWeb 原生壳（ArkTS，app.json5 versionName）
+├── scripts/
+│   ├── sync_connect_assets.mjs   连接页同步与字节级校验
+│   ├── build_icons.py           全端品牌图标重绘与 Windows/Apple 容器封装
+│   ├── build_hub_sidecar.py     PyInstaller 独立后端构建与接口冒烟测试
+│   ├── generate_manifest.py      发布清单、更新索引与 SHA256 校验和
+│   └── tests/                   清单生成单测与连接页真机视口验收
+├── .github/workflows/
+│   ├── ci-check.yml              推送 main 与 PR 静态检查
+│   └── release.yml               v* tag 与手动触发的多端构建发布
+├── README.txt
+└── .gitignore
+
+桌面壳构建 Windows x64、macOS arm64/x64、Linux x64/arm64 五种产物，连同 Android、iOS、HarmonyOS 构成六端。桌面首次启动优先使用内置本机引擎；移动端默认连接本机 18880 服务，远程 VPS 地址由用户自行填写。连接页与启动过渡页自动同步到四处：
+
+  desktop/dist/
+  mobile-android/app/src/main/assets/connect/
+  mobile-ios/Resources/connect/
+  mobile-harmony/entry/src/main/resources/rawfile/connect/
+
+共享桥接协议
+------------
+
+bridge-shim.js 与三端原生注入脚本统一暴露 version、protocolVersion、platform、arch、capabilities，以及九种方法：setTheme、notify、openServerPicker、checkShellUpdate、installShellUpdate、openExternal、pcBridgeStatus、pcBridgeStart、pcBridgeStop。
+
+version 是字符串应用壳版本号（如 1.0.0）；protocolVersion 是数字协议版本，固定为 1。platform 严格限定为 windows、macos、linux、android、ios、harmony。桌面读取 Cargo 包版本，Android 读取 VERSION_NAME，iOS 读取 CFBundleShortVersionString，HarmonyOS 读取 APP_VERSION。判断协议兼容性必须使用 protocolVersion，不能使用 version。
+
+Android / iOS / HarmonyOS 的 capabilities.pcBridge 恒为 false；三个 pcBridge* 方法均返回 resolved Promise，对象为 {running:false, supported:false, reason:'移动端不支持本机桥接'}，调用端不会出现 undefined 方法错误。
+
+原生通知点击和原生事件分别通过 window.__tailaiOpenTask(scope, id)、window.__tailaiNativeEvent(type, payload) 回传页面。
+
+桌面初始化脚本自动注入 __TAILAI_SHELL_PLATFORM 与 __TAILAI_SHELL_ARCH；updater.rs 按 SemVer（语义化版本）比较版本，并在下载、安装阶段推送 downloading / installing 进度。托盘「检查更新」会唤醒主窗口，发现新版本时发送系统通知。
+
+伴随代理只提供 heartbeat 和 list_workspaces RPC，不提供 shell、任意文件读取或任意命令执行。令牌通过 x-tailai-pc-token 请求头发送，桌面壳通过子进程环境变量传递，不写入配置、日志或仓库。
+
+v1.0.0 核心能力
+---------------
+
+- 原生多 CLI 统一编排与「主审子做」：支持跨引擎只读规划、并行派单、`--allowed-paths` 文件级写锁、步级执行轨迹、客观验收与 Git Diff 行内审阅。
+- 桌面端内嵌独立后端：首次启动展示本机 / 远程工作台选择页，记住所选档案；可从托盘快速切换，退出或切换时自动回收内置引擎。
+- 六端统一连接页与品牌图标：桌面、Android、iOS、HarmonyOS 与 PWA 共用连接体验；Tauri v2.13+ 采用最小权限 ACL，桌面与移动端均支持签名更新。
+- Fail-Closed 多出口与蓝绿发布：按引擎或会话分配直连、HTTP、SOCKS5 出口，受保护代理故障时显式阻断；服务端支持双槽蓝绿、活跃任务排空与仅回环控制面。
+- 本地用量台账与 IM 远程控制：本地 SQLite 记录词元、缓存、TTFT / TPS、上下文与等效费用；支持微信、飞书、Telegram 远程发起、查看与终止任务。
+
+双轨热更新机制
+--------------
+
+第一轨是连接页更新：修改 shared/connect-ui/ 后运行同步脚本，四处副本与源文件字节级一致，随下一次应用壳构建发布。连接页不单独请求可执行脚本，也不执行远端任意 JavaScript。
+
+第二轨是应用壳更新：每个服务器档案提供以下端点，{target} 为 macos-aarch64、macos-x86_64、linux-x86_64 或 linux-aarch64：
+
+  {server_url}/api/client/tauri-updater/{target}/{current_version}
+
+桌面壳检查并安装 Tauri 已签名更新包，响应为 Tauri latest.json 结构，包含 version、notes、pub_date、platforms；当前目标须含 signature 与 url。Android / iOS / HarmonyOS 由各自服务端更新接口下发对应已签名 APK / IPA / HAP，安装前校验版本与签名。发布流水线生成 releases-manifest.json、latest.json、SHA256SUMS.txt 供镜像端统一下发。
+
+统一连接页（shared/connect-ui/）在原生壳内服务器探活成功后自动检查应用壳更新，展示更新提示横幅与进度，并提供底部版本号和手动「检查更新」按钮。Android 检查阶段仅读取元数据，点击安装后按需流式下载并校验 SHA-256（安全散列算法），兼容安全重定向；iOS 与 HarmonyOS 均对齐 Hub 的 platforms/update 响应结构与 shell-update 事件。
+
+连接页与安装包均须按版本同步发布；不能只更新 shared/ 源文件而遗漏四处副本，也不能用未签名产物覆盖线上更新索引。
+
+多端构建发布流水线（v* tag）
+----------------------------
+
+.github/workflows/release.yml 是统一发布入口，监听 v* tag 推送与手动 workflow_dispatch，任务名「多端构建发布」。桌面任务并行构建五种产物（Windows x64、macOS arm64/x64、Linux x64/arm64）：Windows x64 使用 windows-latest 构建 NSIS；macOS arm64 使用 macos-15，macOS x64 使用 macos-15-intel，均构建 DMG 与 .app；Linux x64（ubuntu-22.04）与 arm64（ubuntu-22.04-arm）构建 deb 与 AppImage。Linux 构建固定 NO_STRIP=true 与 APPIMAGE_EXTRACT_AND_RUN=1。macOS 打包使用 desktop/src-tauri/icons/icon.icns，缺失会导致 dmg 构建失败。
+
+Android 任务在 ubuntu-24.04 上以 JDK 17 与 Gradle 8.9 构建签名 APK：签名证书由 ANDROID_KEYSTORE_BASE64 解码到临时目录，密码、别名与密钥密码取自对应 Secrets，产物经 apksigner verify 校验后上传。
+
+Android 版本号由 tag 推导：versionName 取去掉 v 前缀的完整 SemVer，versionCode 按 major * 10000 + minor * 100 + patch 计算（v1.0.0 为 10000），不再手工维护；手动触发时可用 inputs.tag 指定版本。
+
+iOS 与鸿蒙任务默认跳过，仅当手动触发勾选 build_ios / build_harmony，或仓库变量 TAILAI_ENABLE_IOS / TAILAI_ENABLE_HARMONY 为 true 时执行。
+
+汇总任务要求桌面五种产物与 Android APK 全部成功，iOS / 鸿蒙成功或跳过，随后清洗文件名、校验更新产物与 .sig 配对，调用 scripts/generate_manifest.py 生成 releases-manifest.json、latest.json 与 SHA256SUMS.txt，并校验清单至少包含 macos、linux、android 三个平台；任一必要条件不满足则不发布 Release。
+
+本机验证
+--------
+
+在仓库 clients 目录运行：
+
+  node --check shared/bridge-contract/bridge-shim.js
+  node --check shared/connect-ui/connect.js
+  node --check scripts/sync_connect_assets.mjs
+  python3 -m py_compile shared/pc-bridge-agent/tailai_pc_agent.py scripts/generate_manifest.py
+  python3 scripts/build_icons.py
+  python3 -m unittest discover -s shared/pc-bridge-agent/tests -v
+  python3 -m unittest discover -s scripts/tests -v
+  node scripts/tests/verify_connect_ui.mjs
+  node scripts/sync_connect_assets.mjs
+  node scripts/sync_connect_assets.mjs --check
+  python3 -c "import json,pathlib; [json.loads(p.read_text()) for p in pathlib.Path('desktop').rglob('*.json')]"
+  xmllint --noout mobile-android/app/src/main/AndroidManifest.xml mobile-android/app/src/main/res/xml/*.xml mobile-android/app/src/main/res/values/*.xml mobile-android/app/src/main/res/layout/*.xml
+  python3 -c "import plistlib,pathlib; [plistlib.loads(p.read_bytes()) for p in pathlib.Path('mobile-ios').rglob('*.plist')]"
+
+桌面开发：
+
+  cd desktop
+  npm install
+  npm run dev
+
+桌面打包需要 Rust stable、Node.js 24，以及各平台 Tauri 系统依赖。Linux 需要 webkit2gtk-4.1、libappindicator、librsvg 和 patchelf。发布包内自动携带 tailai_pc_agent.py；运行机器须有 python3 或 python。原生编译分别需要 Android SDK/JDK 17、Xcode/XcodeGen、DevEco Studio 与 HarmonyOS SDK；当前环境未安装这些工具时，应先完成静态校验，再由对应平台构建机执行原生编译。
+
+发布 tag v1.0.0
+---------------
+
+先在 GitHub 配置下述 Secrets / Variables。以下命令均在主仓根目录执行；仓库远端为 https://github.com/2094163043/tail-ai-hub.git：
+
+  git add .
+  git commit -m "release(v1.0.0): 发布多端统一客户端"
+  git push origin main
+  git tag -a v1.0.0 -m "TailAI v1.0.0"
+  git push origin v1.0.0
+
+推送 v* tag 触发 release.yml 多端构建发布：Windows x64、macOS arm64/x64、Linux x64/arm64 与 Android 签名 APK 一并构建并汇总发布，iOS 与鸿蒙默认跳过。修改应用壳版本时须同步 Cargo.toml、tauri.conf.json、desktop/package.json、Android build.gradle.kts 的 versionName 默认值、iOS project.yml APP_VERSION、HarmonyOS app.json5 versionName，并使用新的 vX.Y.Z tag；Android versionCode 由 tag 自动推导，无需手改。iOS 默认只构建 Archive 与 IPA，仓库变量 TAILAI_UPLOAD_TESTFLIGHT=true 且 Apple 凭据有效时上传 TestFlight。
+
+GitHub Actions Secrets 清单
+---------------------------
+
+桌面更新签名：
+- TAURI_SIGNING_PRIVATE_KEY
+- TAURI_SIGNING_PRIVATE_KEY_PASSWORD（私钥有密码时必填）
+- TAURI_SIGNING_PUBLIC_KEY（与 tauri.conf.json 的 updater.pubkey 一致）
+
+Android 签名：
+- ANDROID_KEYSTORE_BASE64
+- ANDROID_KEYSTORE_PASSWORD
+- ANDROID_KEY_ALIAS
+- ANDROID_KEY_PASSWORD
+
+iOS / TestFlight：
+- APPLE_API_KEY_BASE64
+- APPLE_API_KEY_ID
+- APPLE_API_ISSUER_ID
+- APPLE_TEAM_ID
+
+HarmonyOS 签名：
+- HARMONY_SIGNING_CONFIG（工作流写入临时 build-signing.json5，不提交仓库）
+
+可选自建服务端镜像同步：
+- 仓库变量 TAILAI_RELEASE_WEBHOOK_URL（不具敏感性，不放 Secret）
+- Secret TAILAI_RELEASE_WEBHOOK_SECRET（与镜像端接收的 HMAC 密钥一致）
+
+可选仓库变量：
+- TAILAI_UPLOAD_TESTFLIGHT=true（上传 TestFlight）
+
+所有私钥、密码、令牌只放 GitHub Secrets 或本机安全环境变量；严禁提交 .env、keystore、p12、AuthKey、build-signing.json5 或私钥文件。
+
+TailAI Hub 服务端设置页配置一键同步镜像
+------------------------------------------
+
+1. 在 GitHub 仓库 Settings → Secrets and variables → Actions 配置 TAILAI_RELEASE_WEBHOOK_SECRET；在 Variables 配置 TAILAI_RELEASE_WEBHOOK_URL，例如 https://hub.example.com/api/client/release-webhook（以镜像端实际接口为准）。
+2. 登录 TailAI Hub 管理台，进入设置页的客户端 / 镜像同步配置（字段名以当前页面为准），启用 GitHub Release 镜像同步，填写 GitHub 仓库 owner/repo、默认分支 main、接收端点 URL 与同一 HMAC 密钥。仓库地址用于拉取 release 元数据，不填写 Access Token；需要私有仓库时使用服务端安全凭据，不写进本文或仓库。
+3. 保存后先执行一次配置校验 / 手动同步，确认能读取仓库 release 元数据且签名校验通过，再打 tag。不要在未配置密钥时开启自动同步。
+4. 推送 v1.0.0 tag 并等待多端构建成功（iOS 与鸿蒙默认跳过）。工作流向 TAILAI_RELEASE_WEBHOOK_URL 发送 release.published，携带 X-TailAI-Event 与 X-TailAI-Signature: sha256=<hex>；镜像端校验签名后拉取对应 Release 产物、latest.json、releases-manifest.json 与 SHA256SUMS.txt，更新镜像并返回成功。
+5. 在 TailAI 设置页查看同步状态，并抽查镜像中的产物哈希、更新索引与 TailAI 设置页当前版本。失败时保留上一版镜像，修正 Secrets、变量或签名后手动重试，不直接删除线上旧产物。

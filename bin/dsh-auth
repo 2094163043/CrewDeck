@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""DeepSeek Harness 配 Key 向导：维护 ~/.dsh/.credentials.yaml。"""
+import getpass
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+FILENAME = '.credentials.yaml'
+ENV_NAME = 'DEEPSEEK_API_KEY'
+_KEY_LINE = re.compile(r'^(?P<indent>[ \t]*)(?P<key>["\']?DEEPSEEK_API_KEY["\']?)[ \t]*:[ \t]*(?P<value>.*)$')
+_REFS_LINE = re.compile(r'^refs[ \t]*:[ \t]*(?:#.*)?$')
+_VERSION_LINE = re.compile(r'^version[ \t]*:', re.M)
+
+
+def credentials_path():
+    root = os.environ.get('DSH_HOME') or str(Path.home() / '.dsh')
+    return Path(root).expanduser() / FILENAME
+
+
+def _scalar(raw):
+    value = str(raw or '').strip()
+    if not value:
+        return ''
+    if value[0] in ('"', "'"):
+        quote = value[0]
+        end = value.find(quote, 1)
+        return value[1:end] if end > 0 else value[1:]
+    for marker in (' #', '\t#'):
+        if marker in value:
+            value = value.split(marker, 1)[0]
+    return value.strip()
+
+
+def read_key(path=None):
+    path = Path(path or credentials_path())
+    try:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return ''
+    for line in text.splitlines():
+        match = _KEY_LINE.match(line)
+        if match:
+            value = _scalar(match.group('value'))
+            if value:
+                return value
+    return ''
+
+
+def mask_key(key):
+    if not key:
+        return ''
+    if len(key) <= 9:
+        return '•' * len(key)
+    return key[:5] + '•' * (len(key) - 9) + key[-4:]
+
+
+def _render(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def upsert_key(text, key):
+    """写入或替换 DEEPSEEK_API_KEY，保留文件中其他键和注释。"""
+    rendered = '%s: %s' % (ENV_NAME, _render(key))
+    lines = text.splitlines(True)
+    refs_index = None
+    for index, line in enumerate(lines):
+        if _REFS_LINE.match(line.rstrip('\r\n')):
+            refs_index = index
+            break
+    if refs_index is not None:
+        end = len(lines)
+        child_indent = '  '
+        for index in range(refs_index + 1, len(lines)):
+            stripped = lines[index].strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            indent = lines[index][:len(lines[index]) - len(lines[index].lstrip(' \t'))]
+            if indent == '':
+                end = index
+                break
+            child_indent = indent
+            match = _KEY_LINE.match(lines[index].rstrip('\r\n'))
+            if match:
+                lines[index] = '%s%s: %s\n' % (match.group('indent'), ENV_NAME, _render(key))
+                return ''.join(lines)
+        insert_at = refs_index + 1
+        while insert_at < end and (not lines[insert_at].strip() or lines[insert_at].lstrip().startswith('#')):
+            insert_at += 1
+        lines.insert(insert_at, '%s%s\n' % (child_indent, rendered))
+        return ''.join(lines)
+    for index, line in enumerate(lines):
+        match = _KEY_LINE.match(line.rstrip('\r\n'))
+        if match and not match.group('indent'):
+            lines[index] = '%s: %s\n' % (ENV_NAME, _render(key))
+            return ''.join(lines)
+    if not text.strip():
+        return 'version: 1\nrefs:\n  %s\n' % rendered
+    if not text.endswith('\n'):
+        text += '\n'
+    if _VERSION_LINE.search(text):
+        return text + 'refs:\n  %s\n' % rendered
+    return text + '%s: %s\n' % (ENV_NAME, _render(key))
+
+
+def remove_key(text):
+    """删除 DEEPSEEK_API_KEY 行，保留其他键和注释。"""
+    kept = []
+    for line in text.splitlines(True):
+        if _KEY_LINE.match(line.rstrip('\r\n')):
+            continue
+        kept.append(line)
+    return ''.join(kept)
+
+
+def write_text(path, text):
+    """原子写入凭据文件，并确保权限为 0600。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=str(path.parent), prefix='.credentials-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+        os.chmod(path, 0o600)
+    finally:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+
+
+def print_status(path=None):
+    path = Path(path or credentials_path())
+    key = read_key(path)
+    if key:
+        print('DeepSeek API Key 已配置：%s' % mask_key(key))
+    else:
+        print('尚未配置 DeepSeek API Key。')
+    print('凭据文件：%s' % path)
+    return 0
+
+
+def interactive():
+    path = credentials_path()
+    while True:
+        key = read_key(path)
+        print()
+        if key:
+            print('当前 DeepSeek API Key：%s' % mask_key(key))
+        else:
+            print('当前尚未配置 DeepSeek API Key。')
+        print('[1] 输入/更新 DeepSeek API Key')
+        print('[2] 清除已保存的 Key')
+        print('[3] 退出')
+        try:
+            choice = input('请选择 [1/2/3]：').strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if choice == '1':
+            try:
+                value = getpass.getpass('请输入 DeepSeek API Key（输入不回显）：').strip()
+            except (EOFError, KeyboardInterrupt):
+                print('\n已取消输入。')
+                continue
+            if not value:
+                print('Key 不能为空，未做修改。')
+                continue
+            try:
+                text = path.read_text(encoding='utf-8')
+            except (OSError, UnicodeError):
+                text = ''
+            write_text(path, upsert_key(text, value))
+            print('已保存到 %s（权限 0600）。' % path)
+        elif choice == '2':
+            try:
+                text = path.read_text(encoding='utf-8')
+            except (OSError, UnicodeError):
+                text = ''
+            if not read_key(path):
+                print('当前没有已保存的 Key。')
+                continue
+            write_text(path, remove_key(text))
+            print('已清除保存的 DeepSeek API Key。')
+        elif choice == '3':
+            return 0
+        else:
+            print('请输入 1、2 或 3。')
+
+
+def main(argv):
+    args = [item for item in argv[1:] if item]
+    if '--status' in args:
+        return print_status()
+    if args and args != ['--help']:
+        print('用法：dsh-auth [--status]')
+        return 2
+    if args == ['--help']:
+        print('用法：dsh-auth [--status]')
+        return 0
+    return interactive()
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

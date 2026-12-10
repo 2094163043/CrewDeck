@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TailAI</string>
+    <string name="notification_channel_name">任务与安全提醒</string>
+    <string name="notification_channel_description">接收 TailAI 任务完成与安全通知</string>
+</resources>

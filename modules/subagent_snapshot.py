@@ -1,0 +1,790 @@
+from __future__ import annotations
+
+import errno
+try:
+    import fcntl
+except ImportError:  # Windows 无 fcntl
+    fcntl = None
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+from contextlib import ExitStack, contextmanager
+from pathlib import Path, PureWindowsPath
+
+from .config import DATA_DIR
+
+# 与执行器保持相同的遍历边界，不反向导入执行器。
+_SKIP_DIRS = {'.git', 'node_modules', '.node24', '.node24-global', '__pycache__', 'backups', '.tailai_uploads',
+              '.pytest_cache', 'subagent_snaps', 'subagent_locks'}
+
+
+def _is_skip_dir(name: str) -> bool:
+    """判断目录是否跳过扫描：命中基础名单，或目录名包含 venv（如 .venv、.doc-venv、my_venv）。"""
+    return name in _SKIP_DIRS or 'venv' in str(name).lower()
+
+
+_RUNTIME_DIRS = {'data', 'home', 'logs', 'workspaces'}
+_RECENT_LOCKS_TTL_SECONDS = 2 * 3600
+_RECENT_LOCKS_LIMIT = 200
+_BINARY = set('.png .jpg .jpeg .gif .webp .pdf .doc .docx .xls .xlsx .ppt .pptx .zip .gz .tar .sqlite .db .bin .woff .woff2 .so .exe'.split())
+_SECRET = re.compile(r'sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{35}|ghp_[A-Za-z0-9]{36}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')
+_LIMIT = 2000
+_MIB = 1024 * 1024
+_BUSY = '当前工作区已有写模式子代理正在执行，请等待完成或改用只读模式'
+_CONFLICT = '文件在本轮结束后已被修改，已拒绝覆盖以保护新改动'
+
+
+def _relative(root, value, *, absolute=False, no_links=False):
+    path = Path(value)
+    if '..' in path.parts or '\x00' in value or '.git' in path.parts:
+        raise ValueError(f'不安全的路径：{value}')
+    if path.is_absolute():
+        if not absolute or not path.is_relative_to(root):
+            raise ValueError(f'路径越界：{value}')
+        path = path.relative_to(root)
+    current = root
+    for component in path.parts:
+        current /= component
+        if current.is_symlink():
+            try:
+                target = current.resolve().relative_to(root)
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise ValueError(f'不安全的符号链接：{value}') from exc
+            if no_links or '.git' in target.parts:
+                raise ValueError(f'不安全的符号链接：{value}')
+    return path.as_posix()
+
+
+def normalize_allowed_paths(workspace_dir: str, raw_paths: list[str] | str | None = None) -> list[str]:
+    root = Path(workspace_dir).resolve()
+    items = raw_paths.split(',') if isinstance(raw_paths, str) else raw_paths or []
+    result = []
+    for item in items:
+        value = item.strip().replace('\\', '/')
+        if not value:
+            continue
+        if PureWindowsPath(value).drive:
+            raise ValueError(f'路径越界：{value}')
+        rel = _relative(root, value, absolute=True)
+        if rel != '.' and rel not in result:
+            result.append(rel)
+    return result
+
+
+def is_path_allowed(rel_path: str, allowed_paths: list[str] | None = None) -> bool:
+    return not allowed_paths or any(rel_path == r or rel_path.startswith(r + '/') for r in allowed_paths)
+
+
+def default_storage_root(kind: str, db=None, workspace_dir: str | Path | None = None) -> Path:
+    if kind not in ('subagent_snaps', 'subagent_locks'):
+        raise ValueError('未知存储类型')
+    if getattr(db, 'db_path', None):
+        candidate = Path(db.db_path).parent / kind
+    elif 'PYTEST_CURRENT_TEST' in os.environ:
+        candidate = Path(tempfile.gettempdir()) / f'tailai_{kind}'
+    else:
+        candidate = DATA_DIR / kind
+    if workspace_dir is not None and candidate.resolve().is_relative_to(Path(workspace_dir).resolve()):
+        return Path(tempfile.gettempdir()) / f'tailai_{kind}'
+    return candidate
+
+
+def _storage(root, override, kind):
+    storage = Path(default_storage_root(kind, workspace_dir=root) if override is None else override).resolve()
+    if storage.is_relative_to(root):
+        raise ValueError('快照和锁必须存储在工作区之外')
+    return storage
+
+
+def _lock_dir(workspace_dir, lock_root):
+    root = Path(workspace_dir).resolve()
+    key = hashlib.sha256(os.fsencode(root)).hexdigest()
+    return _storage(root, lock_root, 'subagent_locks') / (key + '.locks')
+
+
+def _try_lock(fd):
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        raise
+    return True
+
+
+def paths_overlap(paths_a: list[str] | None, paths_b: list[str] | None) -> bool:
+    return not paths_a or not paths_b or any(
+        a == b or a.startswith(b + '/') or b.startswith(a + '/') for a in paths_a for b in paths_b)
+
+
+@contextmanager
+def _coordinated(directory):
+    # 协调锁文件不删除，避免并发调用锁住不同的索引节点。
+    fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _held_workspace_locks(directory):
+    for path in directory.glob('*.lock'):
+        if path.name == '.coord.lock':
+            continue
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'r', encoding='utf-8') as stream:
+            if _try_lock(stream.fileno()):
+                path.unlink()
+                continue
+            try:
+                meta = json.load(stream)
+            except (ValueError, RecursionError):
+                meta = None
+        metadata_valid = isinstance(meta, dict)
+        meta = meta if metadata_valid else {}
+        paths = meta.get('allowed_paths')
+        # 元数据不完整时，只信任内核的持锁状态，按整工作区冲突处理。
+        if not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths):
+            paths = []
+        ts = meta.get('ts')
+        lock = dict(run_id=meta['run_id'] if isinstance(meta.get('run_id'), str) else '',
+                    pid=meta['pid'] if type(meta.get('pid')) is int and meta['pid'] > 0 else None,
+                    ts=ts if type(ts) is int or isinstance(ts, float) and math.isfinite(ts) else 0,
+                    allowed_paths=paths)
+        if metadata_valid:
+            holder_kind = meta.get('holder_kind')
+            lock.update(thread_id=meta.get('thread_id') if isinstance(meta.get('thread_id'), str) else '',
+                        holder_kind=holder_kind if isinstance(holder_kind, str) and holder_kind else 'subagent',
+                        title=meta.get('title') if isinstance(meta.get('title'), str) else '')
+        # 损坏元数据没有可扩展字段，保留旧形状以兼容既有精确断言。
+        yield lock
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    """判断进程存在且未处于僵尸或已退出状态。"""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        status = Path(f'/proc/{pid}/status').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    for line in status.splitlines():
+        if line.startswith('State:'):
+            fields = line.split(':', 1)[1].split()
+            return bool(fields) and fields[0] not in ('Z', 'X', 'x')
+    return False
+
+
+def _is_ancestor_pid(ancestor_pid: int | None, child_pid: int | None = None) -> bool:
+    pid = os.getpid() if child_pid is None else child_pid
+    if type(ancestor_pid) is not int or ancestor_pid <= 0 or ancestor_pid == pid:
+        return False
+    seen = set()
+    # 从子进程向上最多走 32 条父子关系，并确认命中的父进程未退出。
+    for _ in range(33):
+        if type(pid) is not int or pid <= 0 or pid in seen:
+            return False
+        seen.add(pid)
+        try:
+            status = dict(line.split(':', 1) for line in
+                          Path(f'/proc/{pid}/status').read_text(encoding='utf-8', errors='replace').splitlines()
+                          if ':' in line)
+            state = status['State'].split()[0]
+            if state in ('Z', 'X', 'x'):
+                return False
+            if pid == ancestor_pid:
+                return True
+            pid = int(status['PPid'])
+        except (OSError, ValueError, KeyError, IndexError):
+            return False
+    return False
+
+
+def _has_conflict(directory, paths, *, ignore_run_ids: set[str] | frozenset[str] | None = None):
+    ignored = ignore_run_ids or ()
+    return any(other['run_id'] not in ignored and paths_overlap(paths, other['allowed_paths'])
+               for other in _held_workspace_locks(directory))
+
+
+def inspect_workspace_lock_conflicts(workspace_dir: str, lock_root: Path | str | None = None, *,
+                                     target_paths: list[str] | str | None = None,
+                                     ignore_run_ids: set[str] | frozenset[str] | None = None) -> list[dict]:
+    ignored = ignore_run_ids or ()
+    targets = normalize_allowed_paths(workspace_dir, target_paths)
+    directory = _lock_dir(workspace_dir, lock_root)
+    if not directory.exists():
+        return []
+    conflicts = []
+    with _coordinated(directory):
+        for lock in _held_workspace_locks(directory):
+            other = lock['allowed_paths']
+            if lock['run_id'] in ignored or not paths_overlap(targets, other):
+                continue
+            overlaps = (list(dict.fromkeys(
+                a if len(a) >= len(b) else b for a in targets for b in other if paths_overlap([a], [b])
+            ))[:4] if targets and other else ['全工作区'])
+            conflicts.append(dict(lock, overlap_paths=overlaps))
+    return sorted(conflicts, key=lambda lock: lock['ts'])
+
+
+def format_lock_conflict_summary(conflicts: list[dict]) -> tuple[str, str]:
+    """将锁冲突列表格式化为持锁任务与重叠路径摘要。"""
+    holder_names = []
+    for lock in conflicts:
+        title = str(lock.get('title') or '').strip()
+        if lock.get('holder_kind') == 'main_turn' and title:
+            name = f'会话「{title[:24]}」'
+        else:
+            name = lock.get('run_id') or (f"PID {lock['pid']}" if lock.get('pid') else '未知任务')
+        if name not in holder_names:
+            holder_names.append(name)
+    holders = '、'.join(holder_names[:4]) + (' 等' if len(holder_names) > 4 else '') if holder_names else '未知任务'
+    overlap_paths = []
+    for lock in conflicts:
+        for path in lock.get('overlap_paths') or []:
+            if path not in overlap_paths:
+                overlap_paths.append(path)
+    overlaps = '、'.join(overlap_paths[:4]) if overlap_paths else '待确认'
+    return holders, overlaps
+
+
+def is_workspace_write_locked(workspace_dir: str, lock_root: Path | str | None = None, *,
+                              target_paths: list[str] | str | None = None,
+                              ignore_run_ids: set[str] | frozenset[str] | None = None) -> bool:
+    targets = normalize_allowed_paths(workspace_dir, target_paths)
+    directory = _lock_dir(workspace_dir, lock_root)
+    if not directory.exists():
+        return False
+    with _coordinated(directory):
+        return _has_conflict(directory, targets, ignore_run_ids=ignore_run_ids)
+
+
+def _record_recent_workspace_lock(directory, run_id, started_ts, ended_ts, paths):
+    """在协调锁内原子记录近期写锁，账本异常不得阻塞释放锁。"""
+    temporary = ''
+    try:
+        ledger = directory / '.recent_locks.json'
+        try:
+            records = json.loads(ledger.read_text(encoding='utf-8'))
+            if not isinstance(records, list):
+                records = []
+        except (OSError, ValueError, RecursionError):
+            records = []
+        records = [item for item in records if isinstance(item, dict)
+                   and type(item.get('ended_ts')) in (int, float)
+                   and item['ended_ts'] >= ended_ts - _RECENT_LOCKS_TTL_SECONDS]
+        records.append(dict(run_id=run_id, started_ts=started_ts, ended_ts=ended_ts, allowed_paths=paths))
+        records = sorted(records, key=lambda item: item['ended_ts'])[-_RECENT_LOCKS_LIMIT:]
+        # 临时文件与账本同目录，保证 os.replace 不会跨文件系统。
+        fd, temporary = tempfile.mkstemp(prefix='.recent_locks.', suffix='.tmp', dir=directory)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(records, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, ledger)
+        temporary = ''
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def collect_concurrent_locked_paths(workspace_dir: str, lock_root=None, *, run_id="", since_ts=0.0,
+                                    until_ts=None, ignore_run_ids=None) -> list[str]:
+    """汇总同期存活及近期已释放写锁的非空白名单路径。"""
+    directory = _lock_dir(workspace_dir, lock_root)
+    if not directory.exists():
+        return []
+    ignored = ignore_run_ids or ()
+    until = time.time() if until_ts is None else until_ts
+    collected = []
+
+    def add_paths(raw_paths):
+        if not isinstance(raw_paths, list) or not raw_paths:
+            return
+        for value in raw_paths:
+            try:
+                rel, = normalize_allowed_paths(workspace_dir, [value])
+            except (OSError, ValueError, TypeError):
+                continue
+            if rel not in collected:
+                collected.append(rel)
+
+    with _coordinated(directory):
+        for lock in _held_workspace_locks(directory):
+            if lock['run_id'] != run_id and lock['run_id'] not in ignored:
+                add_paths(lock['allowed_paths'])
+        try:
+            records = json.loads((directory / '.recent_locks.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError, RecursionError):
+            records = []
+        if isinstance(records, list):
+            for item in records:
+                if not isinstance(item, dict) or item.get('run_id') == run_id or item.get('run_id') in ignored:
+                    continue
+                started, ended = item.get('started_ts'), item.get('ended_ts')
+                if (type(started) not in (int, float) or type(ended) not in (int, float)
+                        or not math.isfinite(started) or not math.isfinite(ended)):
+                    continue
+                if ended >= since_ts and started <= until:
+                    add_paths(item.get('allowed_paths'))
+    return collected
+
+
+@contextmanager
+def acquire_workspace_write_lock(workspace_dir: str, run_id: str = '', lock_root: Path | str | None = None, *,
+                                 allowed_paths: list[str] | str | None = None,
+                                 ignore_run_ids: set[str] | frozenset[str] | None = None,
+                                 thread_id: str = '', holder_kind: str = 'subagent', title: str = ''):
+    paths = normalize_allowed_paths(workspace_dir, allowed_paths)
+    started_ts = time.time()
+    directory = _lock_dir(workspace_dir, lock_root)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / (uuid.uuid4().hex + '.lock')
+    with ExitStack() as stack:
+        with _coordinated(directory):
+            if _has_conflict(directory, paths, ignore_run_ids=ignore_run_ids):
+                raise ValueError(_BUSY)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            stream = stack.enter_context(os.fdopen(fd, 'w'))
+            try:
+                if not _try_lock(fd):
+                    raise ValueError(_BUSY)
+                json.dump(dict(run_id=run_id, pid=os.getpid(), ts=time.time(), allowed_paths=paths,
+                                thread_id=str(thread_id or ''), holder_kind=str(holder_kind or 'subagent'),
+                                title=str(title or '')), stream)
+                stream.flush()
+            except BaseException:
+                path.unlink()
+                raise
+        try:
+            yield
+        finally:
+            with _coordinated(directory):
+                if paths:
+                    _record_recent_workspace_lock(directory, run_id, started_ts, time.time(), paths)
+                path.unlink()
+
+
+def _git(root, *args):
+    result = subprocess.run(['git', '--no-optional-locks', '-C', root, *args], capture_output=True)
+    return result.stdout if result.returncode == 0 else b''
+
+
+def _head(root):
+    return _git(root, 'rev-parse', '--verify', 'HEAD').decode().strip()
+
+
+def _walk(directory, depth=None):
+    service_root = Path(directory).resolve() == DATA_DIR.parent.resolve()
+    for parent, dirs, files in os.walk(directory):
+        level = len(Path(parent).relative_to(directory).parts) + 1
+        skip = _RUNTIME_DIRS if service_root and level == 1 else set()
+        dirs[:] = sorted(d for d in dirs if d not in skip and not _is_skip_dir(d) and (depth is None or level < depth))
+        for name in sorted(files):
+            yield Path(parent) / name
+
+
+def _candidates(root, is_git, rules):
+    runtime_dirs = {root / d for d in _RUNTIME_DIRS} if root == DATA_DIR.parent.resolve() else set()
+
+    def runtime_path(path):
+        if not runtime_dirs:
+            return False
+        return any(p.is_relative_to(d) for p in (path, path.resolve()) for d in runtime_dirs)
+
+    def paths():
+        if is_git:
+            prefix = os.fsdecode(_git(root, 'rev-parse', '--show-prefix').removesuffix(b'\n'))
+            excludes = [f':(exclude){d}' for d in _RUNTIME_DIRS] if runtime_dirs else []
+            rows = _git(root, 'status', '--porcelain', '--no-renames', '-uall', '-z', '--', '.', *excludes)
+            for row in rows.split(b'\0'):
+                name = os.fsdecode(row[3:])
+                if name and name.startswith(prefix):
+                    yield root / name[len(prefix):]
+        for rule in rules:
+            path = root / rule
+            if runtime_path(path):
+                continue
+            if path.is_dir():
+                yield from _walk(path)
+            else:
+                yield path
+        yield from _walk(root, 5)
+
+    found = set()
+    for path in paths():
+        try:
+            rel = _relative(root, path.relative_to(root).as_posix())
+            if rel not in found and not runtime_path(path) and path.is_file():
+                found.add(rel)
+        except (OSError, ValueError):
+            continue
+        if len(found) > _LIMIT:
+            found.remove(rel)
+            return found, True
+    return found, False
+
+
+def _fingerprint(path, backup=None):
+    with path.open('rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('不是常规文件')
+        snap_file = ''
+        if backup and info.st_size <= _MIB:
+            data = stream.read(_MIB + 1)
+            if len(data) <= _MIB:
+                backup.write_bytes(data)
+                snap_file = str(backup)
+                digest = hashlib.sha256(data)
+            else:
+                stream.seek(0)
+                digest = hashlib.file_digest(stream, 'sha256')
+        else:
+            digest = hashlib.file_digest(stream, 'sha256')
+    return dict(sha256=digest.hexdigest(), size=info.st_size, mtime_ns=info.st_mtime_ns,
+                is_binary=path.suffix.lower() in _BINARY, pre_snap_file=snap_file)
+
+
+def capture_run_baseline(workspace_dir: str, run_id: str, *, allowed_paths: list[str] | None = None,
+                         read_only: bool = False, snap_root: Path | str | None = None) -> dict:
+    root = Path(workspace_dir).resolve()
+    is_git = _git(root, 'rev-parse', '--is-inside-work-tree').strip() == b'true'
+    result = dict(read_only=read_only, is_git=is_git, head=_head(root) if is_git else '', snap_dir='', files={})
+    if read_only:
+        return result
+    rules = normalize_allowed_paths(workspace_dir, allowed_paths)
+    if not run_id or Path(run_id).name != run_id or run_id in ('.', '..'):
+        raise ValueError('无效的执行编号')
+    directory = _storage(root, snap_root, 'subagent_snaps') / run_id
+    if directory.resolve().is_relative_to(root):
+        raise ValueError('快照不能位于工作区中')
+    directory.mkdir(mode=0o700, parents=True)
+    result['snap_dir'] = str(directory)
+    result['captured_at'] = time.time()
+    candidates, result['scan_limited'] = _candidates(root, is_git, rules)
+    for rel in candidates:
+        backup = directory / (hashlib.sha1(os.fsencode(rel)).hexdigest() + '.before')
+        # 兼容既有二进制文件回滚能力；文本监测文件不再落盘，避免海量写放大。
+        backup = backup if not rules or is_path_allowed(rel, rules) or Path(rel).suffix.lower() in _BINARY else None
+        try:
+            result['files'][rel] = _fingerprint(root / rel, backup)
+        except PermissionError:
+            # 背景扫描跳过白名单外无读权限文件；显式写目标无权限时仍正常抛出。
+            if rules and is_path_allowed(rel, rules):
+                raise
+    return result
+
+
+def _diff(root, rel, before, exists, before_bytes=None):
+    # 只改写差异头；截断展示后仍统计后续行并检测密钥。
+    output = []
+    remaining = 24000
+    added = removed = 0
+    secret = hunk = False
+    with tempfile.TemporaryDirectory() as tmp:
+        if before:
+            shutil.copyfile(before, Path(tmp) / 'before')
+        elif before_bytes is not None:
+            (Path(tmp) / 'before').write_bytes(before_bytes)
+        if exists:
+            shutil.copyfile(root / rel, Path(tmp) / 'after')
+        args = ['git', 'diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv',
+                '--src-prefix=a/', '--dst-prefix=b/', '--unified=3', '--',
+                'before' if before or before_bytes is not None else os.devnull, 'after' if exists else os.devnull]
+        with subprocess.Popen(args, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            for raw in proc.stdout:
+                line = raw.decode(errors='replace')
+                if line.startswith('@@ '):
+                    hunk = True
+                if not hunk:
+                    if line.startswith('diff --git '):
+                        line = f'diff --git a/{rel} b/{rel}\n'
+                    elif line.startswith('--- '):
+                        line = f'--- a/{rel}\n'
+                    elif line.startswith('+++ '):
+                        line = f'+++ b/{rel}\n'
+                    elif line.startswith('Binary files '):
+                        line = '[二进制文件变更]\n'
+                elif line.startswith('+'):
+                    added += 1
+                    secret |= not line.startswith('+++') and bool(_SECRET.search(line))
+                elif line.startswith('-'):
+                    removed += 1
+                if remaining:
+                    output.append(line[:remaining])
+                    remaining -= len(output[-1])
+            if proc.wait() not in (0, 1):
+                raise ValueError('无法生成本轮差异')
+    return ''.join(output), added, removed, secret
+
+
+_SNAP_TTL_SECONDS = 7 * 86400
+_TMP_SNAP_TTL_SECONDS = 2 * 86400
+_SNAP_PRUNE_INTERVAL = 3600.0
+_LAST_PRUNE_AT: dict[str, float] = {}
+
+
+def _env_ttl_seconds(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _snapshot_ttl_seconds(snap_root: Path | str) -> float:
+    root = Path(snap_root).resolve()
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    if root.is_relative_to(tmp_root):
+        return _env_ttl_seconds('HUB_TMP_SUBAGENT_SNAP_TTL_SEC', _TMP_SNAP_TTL_SECONDS)
+    return _env_ttl_seconds('HUB_SUBAGENT_SNAP_TTL_SEC', _SNAP_TTL_SECONDS)
+
+
+def prune_expired_snapshots(snap_root: Path | str, *, max_age_sec: float | None = None,
+                            active_run_ids: set[str] | frozenset[str] | None = None,
+                            force: bool = False) -> int:
+    """清理超过 TTL 的历史子代理快照目录，跳过仍处于活跃集合中的 run_id。"""
+    root = Path(snap_root)
+    if not root.is_dir():
+        return 0
+    if max_age_sec is None:
+        max_age_sec = _snapshot_ttl_seconds(root)
+    key = str(root.resolve())
+    now_mono = time.monotonic()
+    if not force and now_mono - _LAST_PRUNE_AT.get(key, 0.0) < _SNAP_PRUNE_INTERVAL:
+        return 0
+    _LAST_PRUNE_AT[key] = now_mono
+    cutoff = time.time() - max(0.0, float(max_age_sec))
+    protected = set(active_run_ids or ())
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.name in protected or not entry.is_dir() or entry.is_symlink():
+            continue
+        try:
+            st = entry.stat()
+            if st.st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def collect_run_changes(workspace_dir: str, baseline: dict, *, allowed_paths: list[str] | None = None,
+                       concurrent_allowed_paths: list[str] | None = None,
+                       self_touched_paths: set[str] | None = None) -> dict:
+    result = dict(is_git=bool(baseline and baseline.get('is_git')), changed_files=[], file_changes=[],
+                  out_of_scope_files=[], secret_warning_files=[], head_changed=False, summary='', diff_excerpt='')
+    if not baseline or baseline.get('read_only'):
+        return result
+    root = Path(workspace_dir).resolve()
+    rules = normalize_allowed_paths(workspace_dir, allowed_paths)
+    concurrent_rules = normalize_allowed_paths(workspace_dir, concurrent_allowed_paths)
+    self_touched = set(normalize_allowed_paths(workspace_dir, list(self_touched_paths or ())))
+    old = baseline['files']
+    result['head_changed'] = _head(root) != baseline['head']
+    changes = 0
+    kept_snaps: set[str] = set()
+    candidates, limited = _candidates(root, result['is_git'], rules)
+    if baseline.get('scan_limited'):
+        # 未备份不等于原先不存在；不能把溢出扫描范围的旧文件当作可删除的新文件。
+        candidates.intersection_update(old)
+    for rel in sorted(candidates | old.keys()):
+        path = root / rel
+        try:
+            _relative(root, rel)
+        except ValueError:
+            continue
+        prior = old.get(rel, {})
+        exists = path.is_file()
+        if prior and exists and rules and not is_path_allowed(rel, rules):
+            # 白名单外的无关文件用已采集元信息快速排重，仍对目标文件严格计算摘要。
+            try:
+                st = path.stat()
+                if (st.st_size == prior.get('size') and st.st_mtime_ns == prior.get('mtime_ns')
+                        and st.st_mtime_ns > 0):
+                    continue
+            except OSError:
+                pass
+        try:
+            digest = _fingerprint(path)['sha256'] if exists else ''
+        except PermissionError:
+            # 背景扫描跳过白名单外无读权限文件；显式写目标无权限时仍正常抛出。
+            if rules and is_path_allowed(rel, rules):
+                raise
+            continue
+        if digest == prior.get('sha256', ''):
+            continue
+        outside = not is_path_allowed(rel, rules)
+        if outside:
+            if (concurrent_rules and is_path_allowed(rel, concurrent_rules)
+                    and not (self_touched and is_path_allowed(rel, list(self_touched)))):
+                result.setdefault('concurrent_external_files', []).append(rel)
+                continue
+            result['out_of_scope_files'].append(rel)
+        changes += 1
+        if changes > 30:
+            continue
+        snap = prior.get('pre_snap_file', '')
+        if snap:
+            kept_snaps.add(snap)
+        text, added, removed, secret = '', 0, 0, False
+        if path.suffix.lower() in _BINARY:
+            text = '[二进制文件变更]'
+        elif not prior or snap or (outside and result['is_git'] and baseline.get('head')):
+            before_bytes = None
+            if prior and not snap and result['is_git'] and baseline.get('head'):
+                # 越界文件未落盘备份时，按需从基线 HEAD 读取原文用于精准 diff。
+                before_bytes = _git(root, 'cat-file', '-p', f"{baseline['head']}:{rel}")
+            if not prior or snap or before_bytes:
+                text, added, removed, secret = _diff(root, rel, snap, exists, before_bytes)
+        warnings = ['超出允许修改路径'] if outside else []
+        if secret:
+            warnings.append('疑似硬编码密钥或私钥')
+            result['secret_warning_files'].append(rel)
+        result['changed_files'].append(rel)
+        result['file_changes'].append(dict(path=rel, change_type=('deleted' if not exists else 'modified' if prior else 'added'),
+                                          added_lines=added, removed_lines=removed, out_of_scope=outside, secret_warning=secret,
+                                          warnings=warnings, diff_text=text, pre_exists=bool(prior), pre_snap_file=snap,
+                                          after_sha256=digest, reverted=False))
+    # 立即清理未发生修改文件的 .before 备份，防止只改少数文件时整目录历史快照无限膨胀。
+    snap_dir_raw = baseline.get('snap_dir') or ''
+    if snap_dir_raw:
+        snap_dir = Path(snap_dir_raw)
+        for prior in old.values():
+            pre_snap = prior.get('pre_snap_file') or ''
+            if pre_snap and pre_snap not in kept_snaps:
+                try:
+                    Path(pre_snap).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                prior['pre_snap_file'] = ''
+        try:
+            if changes == 0 and snap_dir.is_dir() and not any(snap_dir.iterdir()):
+                snap_dir.rmdir()
+        except OSError:
+            pass
+        # 按存储位置对应的 TTL 节流清理同根目录下的历史过期快照目录，跳过本次 run_id。
+        prune_expired_snapshots(snap_dir.parent, active_run_ids={snap_dir.name})
+    result['summary'] = f'检测到 {changes} 项净变化，最多展示 30 项'
+    if limited or baseline.get('scan_limited'):
+        result['summary'] += '；警告：文件扫描达到上限，报告可能不完整'
+    if result.get('concurrent_external_files'):
+        result['summary'] += f"（已排除 {len(result['concurrent_external_files'])} 项同期并发任务文件）"
+    for key, label in [('out_of_scope_files', '超出允许修改路径'), ('secret_warning_files', '疑似硬编码密钥或私钥'), ('head_changed', 'Git HEAD 已改变')]:
+        if result[key]:
+            result['summary'] += f'；警告：{label}'
+    if result['is_git']:
+        result['diff_excerpt'] = '\n'.join(c['diff_text'] for c in result['file_changes'])[:3500]
+    return result
+
+
+def inspect_run_change(file_changes: list[dict], file_path: str = '', max_chars: int = 24000) -> str:
+    if file_path:
+        name = Path(file_path.strip().replace('\\', '/')).as_posix()
+        for item in file_changes:
+            if item['path'] == name:
+                return (f"{name} ({item['change_type']}, +{item['added_lines']} -{item['removed_lines']})\n" + item['diff_text'])[:max_chars]
+        return f'未找到文件变更：{name}'
+    return '\n'.join(item['diff_text'] for item in file_changes)[:max_chars]
+
+
+@contextmanager
+def _parent_fd(root, rel, create):
+    # 固定父目录描述符，避免在检查后跟随被替换的目录链接。
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    fd = os.open(root, flags)
+    try:
+        for part in Path(rel).parts[:-1]:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def revert_single_file(workspace_dir: str, change_item: dict) -> dict:
+    root = Path(workspace_dir).resolve()
+    rel = change_item.get('path', '')
+    try:
+        rel = _relative(root, rel, no_links=True)
+        if rel == '.':
+            raise ValueError('文件路径不能为空')
+        if change_item.get('reverted'):
+            return dict(ok=True, path=rel, action='noop', already_reverted=True, message='该文件此前已回滚')
+        name = Path(rel).name
+        deleted = change_item['change_type'] == 'deleted'
+        conflict = dict(ok=False, path=rel, error=_CONFLICT)
+        snap = Path(change_item.get('pre_snap_file') or '.')
+        with _parent_fd(root, rel, deleted) as fd:
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                info = None
+            if deleted:
+                if info is not None:
+                    return conflict
+            else:
+                if not info or not stat.S_ISREG(info.st_mode):
+                    return conflict
+                with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), 'rb') as stream:
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() != change_item.get('after_sha256'):
+                        return conflict
+            if not change_item.get('pre_exists'):
+                os.unlink(name, dir_fd=fd)
+                return dict(ok=True, path=rel, action='deleted', already_reverted=False, message=f'已移除本轮新建文件 {rel}')
+            if not snap.is_file() or snap.is_symlink():
+                return dict(ok=False, path=rel, error='执行前快照缺失')
+            temp = '.rollback-' + uuid.uuid4().hex
+            tmp_fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd)
+            try:
+                with os.fdopen(tmp_fd, 'wb') as dest, snap.open('rb') as src:
+                    shutil.copyfileobj(src, dest)
+                    if info and hasattr(os, 'fchmod'):
+                        os.fchmod(dest.fileno(), info.st_mode & 0o777)
+                if deleted:
+                    # 不覆盖在复制快照期间重新出现的同名文件。
+                    try:
+                        os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+                    except FileExistsError:
+                        return conflict
+                else:
+                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino, current.st_ctime_ns) != (info.st_dev, info.st_ino, info.st_ctime_ns):
+                        return conflict
+                    os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+            return dict(ok=True, path=rel, action='restored', already_reverted=False, message=f'已恢复文件 {rel} 至执行前状态')
+    except FileNotFoundError:
+        return dict(ok=False, path=rel, error=_CONFLICT)
+    except (OSError, ValueError) as exc:
+        return dict(ok=False, path=rel, error=str(exc))

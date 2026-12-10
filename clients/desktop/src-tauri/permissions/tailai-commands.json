@@ -1,0 +1,32 @@
+{
+  "permission": [
+    {
+      "identifier": "allow-tailai-workbench-bridge",
+      "description": "允许工作台调用主题、通知、工作台切换、外链、更新与本机桥接命令",
+      "commands": {
+        "allow": [
+          "tailai_set_theme",
+          "tailai_notify",
+          "tailai_open_server_picker",
+          "tailai_open_external",
+          "tailai_check_shell_update",
+          "tailai_install_shell_update",
+          "tailai_pc_bridge_status",
+          "tailai_pc_bridge_start",
+          "tailai_pc_bridge_stop"
+        ]
+      }
+    },
+    {
+      "identifier": "allow-tailai-local-connect",
+      "description": "仅允许本地连接页读取与保存服务器档案并切换工作台",
+      "commands": {
+        "allow": [
+          "tailai_get_state",
+          "tailai_save_servers",
+          "tailai_connect_server"
+        ]
+      }
+    }
+  ]
+}

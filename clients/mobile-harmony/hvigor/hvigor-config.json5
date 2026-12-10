@@ -1,0 +1,20 @@
+{
+  "hvigorVersion": "5.0.5",
+  "dependencies": {
+    "@ohos/hvigor-ohos-plugin": "5.0.5"
+  },
+  "execution": {
+    "daemon": true,
+    "incremental": true,
+    "parallel": true,
+    "typeCheck": true,
+    "es6TrailingComma": true
+  },
+  "logging": {
+    "level": "info"
+  },
+  "androidMini": false,
+  "hvigorCache": {
+    "active": true
+  }
+}

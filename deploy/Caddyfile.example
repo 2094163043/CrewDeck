@@ -1,0 +1,11 @@
+# TailAI Hub Caddy 反向代理示例（自动申请并续签 HTTPS 证书）
+# 使用方式：将 hub.example.com 替换为你的域名，并确保 HUB_ACCESS_MODE=password。
+
+hub.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:18880 {
+        # 流式对话与 SSE/WebSocket 保持即时刷新
+        flush_interval -1
+    }
+}

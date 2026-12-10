@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Android 的域名配置不支持 CIDR；为兼容 100.64.0.0/10 与 localhost 调试，明文由应用层仅允许用户配置的服务器。 -->
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="false">
+        <!-- 示例域名默认要求 HTTPS；本机与 Tailnet 地址由应用层显式放行。 -->
+        <domain includeSubdomains="true">hub.example.com</domain>
+    </domain-config>
+</network-security-config>

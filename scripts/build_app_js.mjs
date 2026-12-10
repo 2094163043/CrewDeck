@@ -1,0 +1,317 @@
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { promisify } from 'node:util';
+import { Script } from 'node:vm';
+import * as zlib from 'node:zlib';
+
+const base = new URL('../static/', import.meta.url);
+const modules = [
+  '00_state_markdown', '10_shell_threads', '20_messages_modes', '30_usage_analytics',
+  '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',
+  '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '88_motion_craft', '89_extensions_hub', '89_interactive_questions', '90_events_init',
+].map(name => `${name}.js`);
+
+const precompressTargets = [
+  'app.js',
+  'app.css',
+  'vendor/markdown-it.min.js',
+  'vendor/purify.min.js',
+  'vendor/mermaid.min.js',
+  'vendor/xterm.js',
+  'vendor/xterm.css',
+  'vendor/addon-fit.js',
+  'vendor/katex/katex.min.js',
+  'vendor/katex/katex.min.css',
+];
+
+const asset = name => new URL(name, base);
+const shortHash = buf => createHash('sha256').update(buf).digest('hex').slice(0, 10);
+
+// 压缩与校验的并发上限：至少 2 路，最多 6 路，避免在超大核数机器上把内存打满。
+const concurrency = Math.min(Math.max(availableParallelism(), 2), 6);
+
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
+
+// Node 24 内置 zstd；Node 22 无内置实现时回落到系统 /usr/bin/zstd 做多核异步兜底。
+const hasNativeZstd = typeof zlib.zstdCompress === 'function' && typeof zlib.zstdDecompress === 'function';
+const zstdCli = hasNativeZstd ? '' : (existsSync('/usr/bin/zstd') ? '/usr/bin/zstd' : '');
+const hasZstd = hasNativeZstd || Boolean(zstdCli);
+const zstdCompressAsync = hasNativeZstd ? promisify(zlib.zstdCompress) : null;
+const zstdDecompressAsync = hasNativeZstd ? promisify(zlib.zstdDecompress) : null;
+const zstdLevel = zlib.constants?.ZSTD_c_compressionLevel;
+
+// 通过 stdin/stdout 管道调用 zstd CLI，全程异步，不阻塞事件循环。
+function runZstdCli(args, input) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(zstdCli, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const stdout = [];
+    const stderr = [];
+    child.stdout.on('data', chunk => stdout.push(chunk));
+    child.stderr.on('data', chunk => stderr.push(chunk));
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code === 0) resolve(Buffer.concat(stdout));
+      else reject(new Error(`zstd 退出码 ${code}：${Buffer.concat(stderr).toString('utf8').trim()}`));
+    });
+    // 子进程提前退出时可能触发 EPIPE，这里吞掉以避免未捕获异常掩盖真实错误。
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
+}
+
+const zstdCompress = buf => hasNativeZstd
+  ? zstdCompressAsync(buf, zstdLevel === undefined ? undefined : { params: { [zstdLevel]: 15 } })
+  : runZstdCli(['-15', '-T0', '-q', '-c'], buf);
+
+const zstdDecompress = buf => hasNativeZstd
+  ? zstdDecompressAsync(buf)
+  : runZstdCli(['-d', '-q', '-c'], buf);
+
+// 受控并发池：最多 limit 个任务同时在跑，其余按入队顺序等待。
+function createPool(limit) {
+  const queue = [];
+  let active = 0;
+  const pump = () => {
+    while (active < limit && queue.length) {
+      const { run, resolve, reject } = queue.shift();
+      active++;
+      Promise.resolve()
+        .then(run)
+        .then(resolve, reject)
+        .finally(() => {
+          active--;
+          pump();
+        });
+    }
+  };
+  return run => new Promise((resolve, reject) => {
+    queue.push({ run, resolve, reject });
+    pump();
+  });
+}
+
+const pool = createPool(concurrency);
+
+function publish(name, data) {
+  // pid + 随机后缀避免并发任务写临时文件时互相覆盖；renameSync 保证发布是原子的。
+  const temporary = asset(`${name}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+  writeFileSync(temporary, data, { flag: 'wx' });
+  renameSync(temporary, asset(name));
+}
+
+// 已有压缩文件解压后与源 Buffer 完全一致即视为可复用，省去重复压缩的开销。
+async function compressedEquals(fileUrl, raw, decompress) {
+  if (!existsSync(fileUrl)) return false;
+  try {
+    const packed = readFileSync(fileUrl);
+    if (!packed.length) return false;
+    return raw.equals(await decompress(packed));
+  } catch {
+    return false;
+  }
+}
+
+// 零语法风险的保守 JS 瘦身：仅剔除不在模板字面量中的纯整行单行注释、空行与行尾空白，
+// 完整保留行内代码与两格缩进锚点（如 "  init();"），确保全部测试与运行行为 100% 一致。
+function slimJs(source) {
+  const lines = source.split('\n');
+  const out = [];
+  let inTemplate = false;
+  let inBlockComment = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!inTemplate && !inBlockComment) {
+      if (!trimmed || trimmed.startsWith('//')) continue;
+      if (trimmed.startsWith('/*') && trimmed.endsWith('*/') && !trimmed.slice(2, -2).includes('*/')) continue;
+    }
+    const line = inTemplate ? rawLine : rawLine.replace(/[ \t]+$/, '');
+    out.push(line);
+
+    // 轻量词法扫描更新行尾是否仍处于模板字符串或块注释中
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      const next = rawLine[i + 1];
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') { inBlockComment = false; i++; }
+        continue;
+      }
+      if (inSingle) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (inTemplate) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === '`') inTemplate = false;
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+      if (ch === "'") { inSingle = true; continue; }
+      if (ch === '"') { inDouble = true; continue; }
+      if (ch === '`') { inTemplate = true; continue; }
+    }
+  }
+  return out.join('\n') + '\n';
+}
+
+// 安全 CSS 瘦身：跳过引号字符串，剔除 /*...*/ 注释，去除首尾冗余空白与空行（保留 calc() 运算符空格）。
+function slimCss(css) {
+  let noComments = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    const next = css[i + 1];
+    if (inSingle) {
+      noComments += ch;
+      if (ch === '\\' && i + 1 < css.length) { noComments += next; i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      noComments += ch;
+      if (ch === '\\' && i + 1 < css.length) { noComments += next; i++; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = css.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    noComments += ch;
+  }
+  const compact = noComments
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .join('\n') + '\n';
+  const opens = (compact.match(/\{/g) || []).length;
+  const closes = (compact.match(/\}/g) || []).length;
+  if (opens !== closes) throw Error(`static/app.css 括号不匹配 (${opens} vs ${closes})`);
+  return compact;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const checkOnly = args.length === 1 && args[0] === '--check';
+  if (args.length && !checkOnly) throw Error('仅支持 --check 参数');
+
+  const actual = readdirSync(asset('src/')).filter(name => name.endsWith('.js')).sort();
+  if (actual.join() !== modules.join()) throw Error('static/src 与固定模块清单不一致');
+
+  const parts = modules.map(name => {
+    const text = readFileSync(asset(`src/${name}`), 'utf8');
+    new Script(text, { filename: name });
+    return slimJs(text);
+  });
+  const script = "(() => {\n  'use strict';\n" + parts.join('') + '})();\n';
+  new Script(script, { filename: 'static/app.js' });
+  const jsBytes = Buffer.from(script, 'utf8');
+
+  const cssRaw = readFileSync(asset('app.css'), 'utf8');
+  const cssSlim = slimCss(cssRaw);
+  const cssBytes = Buffer.from(cssSlim, 'utf8');
+
+  const jsHash = shortHash(jsBytes);
+  const cssHash = shortHash(cssBytes);
+  const swHash = shortHash(Buffer.from(`${jsHash}:${cssHash}`));
+
+  const htmlOrig = readFileSync(asset('index.html'), 'utf8');
+  const htmlNext = htmlOrig
+    .replace(/\/static\/app\.css\?[^"'\s>]+/g, `/static/app.css?v=${cssHash}`)
+    .replace(/\/static\/app\.js\?[^"'\s>]+/g, `/static/app.js?v=${jsHash}`);
+
+  const swOrig = readFileSync(asset('sw.js'), 'utf8');
+  const swNext = swOrig
+    .replace(/const SHELL = 'tailai-shell-[^']+';/, `const SHELL = 'tailai-shell-${swHash}';`)
+    .replace(/const STATIC = 'tailai-static-[^']+';/, `const STATIC = 'tailai-static-${swHash}';`);
+
+  const present = precompressTargets.filter(rel => existsSync(asset(rel)));
+  // 大文件优先入队，让 mermaid.min.js 这类重任务尽早开始，压缩整体关键路径。
+  const sortedSources = () => present
+    .map(rel => ({ rel, raw: readFileSync(asset(rel)) }))
+    .sort((a, b) => b.raw.length - a.raw.length);
+
+  if (checkOnly) {
+    const bySize = sortedSources();
+    if (!jsBytes.equals(readFileSync(asset('app.js')))) throw Error('static/app.js 与源码不一致');
+    if (!cssBytes.equals(readFileSync(asset('app.css')))) throw Error('static/app.css 未执行构建瘦身');
+    if (htmlNext !== htmlOrig) throw Error('static/index.html 中的内容哈希与静态产物不一致');
+    if (swNext !== swOrig) throw Error('static/sw.js 中的缓存版本与静态产物不一致');
+    // .gz 与 .zst 拆成独立任务并发校验，避免单个大文件串行拖慢整体检查。
+    const jobs = [];
+    for (const { rel, raw } of bySize) {
+      jobs.push(pool(async () => {
+        const gzUrl = asset(`${rel}.gz`);
+        if (!existsSync(gzUrl)) throw Error(`缺少预压缩文件 static/${rel}.gz`);
+        if (!raw.equals(await gunzipAsync(readFileSync(gzUrl)))) throw Error(`static/${rel}.gz 与源文件不一致`);
+      }));
+      jobs.push(pool(async () => {
+        const zstUrl = asset(`${rel}.zst`);
+        if (!existsSync(zstUrl)) throw Error(`缺少预压缩文件 static/${rel}.zst`);
+        const zstBuf = readFileSync(zstUrl);
+        if (!zstBuf.length) throw Error(`static/${rel}.zst 为空`);
+        if (hasZstd && !raw.equals(await zstdDecompress(zstBuf))) throw Error(`static/${rel}.zst 与源文件不一致`);
+      }));
+    }
+    await Promise.all(jobs);
+    console.log(`模块语法、内容哈希与预压缩产物一致性通过（js=${jsHash}, css=${cssHash}, zstd校验=${hasZstd ? '完整' : '存在性'}）`);
+    return;
+  }
+
+  // 无改动时不重写 app.js，避免刷新 mtime 触发下游无谓的重新加载与重复部署。
+  if (!existsSync(asset('app.js')) || !jsBytes.equals(readFileSync(asset('app.js')))) publish('app.js', jsBytes);
+  if (cssSlim !== cssRaw) publish('app.css', cssBytes);
+  if (htmlNext !== htmlOrig) publish('index.html', Buffer.from(htmlNext, 'utf8'));
+  if (swNext !== swOrig) publish('sw.js', Buffer.from(swNext, 'utf8'));
+
+  // 必须在发布 app.js/app.css 之后再读取源字节，确保压缩的是最新产物。
+  const bySize = sortedSources();
+  const stats = { gzNew: 0, gzReused: 0, zstNew: 0, zstReused: 0 };
+  // .gz 与 .zst 各自独立入池：mermaid 的 gzip 与 zstd 可同时占用不同并发位，互不阻塞。
+  const jobs = [];
+  for (const { rel, raw } of bySize) {
+    // 增量复用：.gz 解压后与源字节一致则跳过重压，直接保留原文件。
+    jobs.push(pool(async () => {
+      if (await compressedEquals(asset(`${rel}.gz`), raw, gunzipAsync)) stats.gzReused++;
+      else {
+        publish(`${rel}.gz`, await gzipAsync(raw, { level: 9 }));
+        stats.gzNew++;
+      }
+    }));
+    if (!hasZstd) continue;
+    // .zst 同理：解压校验字节一致即复用；解压失败或内容不符才重压。
+    jobs.push(pool(async () => {
+      if (await compressedEquals(asset(`${rel}.zst`), raw, zstdDecompress)) stats.zstReused++;
+      else {
+        publish(`${rel}.zst`, await zstdCompress(raw));
+        stats.zstNew++;
+      }
+    }));
+  }
+  await Promise.all(jobs);
+
+  const gzCount = stats.gzNew + stats.gzReused;
+  const zstCount = stats.zstNew + stats.zstReused;
+  console.log(`已构建静态产物（app.js=${jsBytes.length}B [${jsHash}], app.css=${cssBytes.length}B [${cssHash}], sw=${swHash}），生成 ${gzCount} 个 .gz 与 ${zstCount} 个 .zst（新增压缩 ${stats.gzNew + stats.zstNew} 个，复用 ${stats.gzReused + stats.zstReused} 个，并发 ${concurrency}）`);
+}
+
+main().catch(error => {
+  console.error(`${error.message}；请核对源码并重新运行 node scripts/build_app_js.mjs`);
+  process.exitCode = 1;
+});

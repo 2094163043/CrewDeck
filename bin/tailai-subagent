@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+export PYTHONPATH="$SCRIPT_DIR"
+PY="${SCRIPT_DIR}/.venv/bin/python"
+if [[ ! -x "$PY" ]]; then
+  if [[ -n "${TAILAI_PYTHON:-}" && -x "$TAILAI_PYTHON" ]]; then
+    PY="$TAILAI_PYTHON"
+  elif [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
+    PY="${VIRTUAL_ENV}/bin/python"
+  else
+    PY="python3"
+  fi
+fi
+exec "$PY" -m modules.subagent_harness "$@"

@@ -1,0 +1,56 @@
+name: TailAI
+options:
+  bundleIdPrefix: dev.tailai
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+settings:
+  APP_VERSION: "1.0.0"
+  MARKETING_VERSION: "$(APP_VERSION)"
+  CURRENT_PROJECT_VERSION: "1"
+  SWIFT_VERSION: "5.0"
+  IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+  ENABLE_USER_SCRIPT_SANDBOXING: YES
+  CODE_SIGN_STYLE: Automatic
+configs:
+  Debug:
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+  Release:
+    SWIFT_COMPILATION_MODE: wholemodule
+    SWIFT_OPTIMIZATION_LEVEL: -O
+targets:
+  TailAI:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+        excludes:
+          - Info.plist
+    resources:
+      - path: Resources/connect
+      - path: Assets.xcassets
+    info:
+      path: Sources/Info.plist
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.tailai.client
+      PRODUCT_NAME: TailAI
+      EXECUTABLE_NAME: "$(EXECUTABLE_PREFIX)$(PRODUCT_NAME)$(EXECUTABLE_SUFFIX)"
+      MARKETING_VERSION: "$(APP_VERSION)"
+      GENERATE_INFOPLIST_FILE: NO
+      INFOPLIST_FILE: Sources/Info.plist
+      TARGETED_DEVICE_FAMILY: "1,2"
+      SUPPORTS_MACCATALYST: NO
+      SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      ENABLE_USER_SCRIPT_SANDBOXING: YES
+      SWIFT_STRICT_CONCURRENCY: minimal
+schemes:
+  TailAI:
+    build:
+      targets:
+        TailAI: all
+    run:
+      config: Debug
+    archive:
+      config: Release

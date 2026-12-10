@@ -1,0 +1,11 @@
+{
+  "color": [
+    { "name": "shell_background", "value": "#101214" },
+    { "name": "shell_text", "value": "#F5F6F8" },
+    { "name": "shell_secondary_text", "value": "#AAB2BD" },
+    { "name": "shell_accent", "value": "#3B82F6" },
+    { "name": "shell_panel", "value": "#191D23" },
+    { "name": "shell_input", "value": "#242A32" },
+    { "name": "shell_danger", "value": "#FF6B6B" }
+  ]
+}

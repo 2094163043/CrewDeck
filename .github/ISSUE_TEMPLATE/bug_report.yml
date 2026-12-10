@@ -1,0 +1,42 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior / 报告 Bug 或异常行为
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version / 版本号
+      description: Release tag or commit hash (e.g. v1.0.0) / 发布版本号或提交哈希
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / 运行平台
+      options:
+        - Desktop — Windows (x64)
+        - Desktop — macOS (Apple Silicon / arm64)
+        - Desktop — macOS (Intel / x64)
+        - Desktop — Linux (x64 / ARM64)
+        - Android APK
+        - Browser / Mobile PWA (Source / VPS / Docker)
+    validations:
+      required: true
+  - type: input
+    id: engine
+    attributes:
+      label: Related AI CLI or Engine / 涉及的 AI CLI 或引擎（可选）
+      placeholder: e.g. claude / codex / agy / custom API
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述与复现步骤
+      description: Clear steps to reproduce and expected vs. actual behavior / 请提供复现步骤、预期行为与实际表现
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots / 日志或截图（可选，注意脱敏密钥与隐私）
+      render: text

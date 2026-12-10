@@ -1,0 +1,481 @@
+name: 多端构建发布
+
+# 统一发布入口：推 v* tag 或手动触发，构建 Windows/macOS/Linux/Android 四端。
+# iOS 与鸿蒙默认跳过，仅在手动勾选或仓库变量开启时构建。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 发布标签
+        type: string
+        default: 'v1.0.0'
+      publish:
+        description: 发布 GitHub Release
+        type: boolean
+        default: true
+      build_ios:
+        description: 构建 iOS
+        type: boolean
+        default: false
+      build_harmony:
+        description: 构建 HarmonyOS
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+  # 统一 Python 输出编码，避免中文日志乱码。
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  desktop:
+    name: 桌面 ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-latest, target: windows-x86_64, rust_target: x86_64-pc-windows-msvc, bundles: 'nsis' }
+          - { name: macOS arm64, os: macos-15, target: macos-aarch64, rust_target: aarch64-apple-darwin, bundles: 'dmg,app' }
+          - { name: macOS x64, os: macos-15-intel, target: macos-x86_64, rust_target: x86_64-apple-darwin, bundles: 'dmg,app' }
+          - { name: Linux x64, os: ubuntu-22.04, target: linux-x86_64, rust_target: x86_64-unknown-linux-gnu, bundles: 'deb,appimage' }
+          - { name: Linux arm64, os: ubuntu-22.04-arm, target: linux-aarch64, rust_target: aarch64-unknown-linux-gnu, bundles: 'deb,appimage' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+      - name: Linux 系统依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 构建并冒烟测试内嵌后端
+        shell: bash
+        run: |
+          python -m pip install -r requirements.txt pyinstaller
+          python clients/scripts/build_hub_sidecar.py --hub-root . --out-dir clients/desktop/hub-engine --smoke-test
+      - name: 校验内嵌后端架构
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          engine="clients/desktop/hub-engine/tailai-hub-engine"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            engine="${engine}.exe"
+            python - <<'PY'
+          import struct
+          from pathlib import Path
+
+          binary = Path('clients/desktop/hub-engine/tailai-hub-engine.exe')
+          if not binary.is_file() or binary.stat().st_size == 0:
+              raise SystemExit('Windows 内嵌后端缺失或为空')
+          if not binary.with_name('_internal').is_dir():
+              raise SystemExit('Windows 内嵌后端缺少 _internal 目录')
+          with binary.open('rb') as stream:
+              stream.seek(0x3C)
+              pe_offset = struct.unpack('<I', stream.read(4))[0]
+              stream.seek(pe_offset)
+              if stream.read(4) != b'PE\0\0':
+                  raise SystemExit('Windows 内嵌后端不是有效 PE 文件')
+              machine = struct.unpack('<H', stream.read(2))[0]
+          if machine != 0x8664:
+              raise SystemExit('Windows 内嵌后端不是 x86_64 架构：0x%04x' % machine)
+          print('Windows 内嵌后端架构校验通过：x86_64')
+          PY
+          else
+            test -s "$engine"
+            description=$(file -b "$engine")
+            printf '内嵌后端架构：%s\n' "$description"
+            case "$RUST_TARGET" in
+              x86_64-*)
+                if ! printf '%s\n' "$description" | grep -Eiq 'x86_64|x86-64'; then
+                  echo '::error::内嵌后端不是 x86_64 架构' >&2
+                  exit 1
+                fi
+                ;;
+              aarch64-*)
+                if ! printf '%s\n' "$description" | grep -Eiq 'aarch64|arm64'; then
+                  echo '::error::内嵌后端不是 arm64/aarch64 架构' >&2
+                  exit 1
+                fi
+                ;;
+              *)
+                printf '::error::未知 Rust 目标：%s\n' "$RUST_TARGET" >&2
+                exit 1
+                ;;
+            esac
+          fi
+      - name: 安装依赖并校验连接页
+        working-directory: clients/desktop
+        # 使用 bash，确保各 runner 上命令参数行为一致。
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          # .gitignore 忽略 clients/desktop/dist/，首次检出需先同步生成再字节级校验。
+          npm run sync:connect
+          npm run sync:connect -- --check
+      - name: 构建并签名
+        working-directory: clients/desktop
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            export NO_STRIP=true
+            export APPIMAGE_EXTRACT_AND_RUN=1
+          fi
+          npx tauri build --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundles }}
+      - name: 校验打包资源层级
+        shell: bash
+        env:
+          BUNDLE_DIR: clients/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            app=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -type d -name '*.app' -print -quit)
+            test -n "$app"
+            test -d "$app/Contents/Resources/hub-engine/_internal"
+            test -s "$app/Contents/Resources/hub-engine/tailai-hub-engine"
+            echo 'macOS 打包资源层级校验通过'
+          elif [ "${{ runner.os }}" = "Linux" ]; then
+            deb=$(find "$BUNDLE_DIR/deb" -maxdepth 1 -type f -name '*.deb' -print -quit)
+            test -n "$deb"
+            listing=$(dpkg-deb -c "$deb")
+            printf '%s\n' "$listing" | grep -E 'hub-engine/_internal/'
+            printf '%s\n' "$listing" | grep -E 'hub-engine/tailai-hub-engine$'
+            echo 'Linux 打包资源层级校验通过'
+          else
+            test -s clients/desktop/hub-engine/tailai-hub-engine.exe
+            test -d clients/desktop/hub-engine/_internal
+            test -n "$(find clients/desktop/hub-engine/_internal -type f -print -quit)"
+            nsis=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -type f \( -name '*.exe' -o -name '*.nsis.zip' \) -print -quit)
+            test -n "$nsis"
+            echo 'Windows NSIS 产物与源资源层级校验通过'
+          fi
+      - name: 收集产物到平坦目录
+        shell: bash
+        env:
+          BUNDLE_DIR: clients/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+
+          suffixes = ('.exe', '.msi', '.dmg', '.appimage', '.deb',
+                      '.app.tar.gz', '.nsis.zip', '.appimage.tar.gz', '.sig')
+          source = Path(os.environ['BUNDLE_DIR'])
+          target = Path(os.environ['RUNNER_TEMP']) / 'release-flat'
+          if not source.is_dir():
+              print('::error::未找到产物目录：%s' % source)
+              sys.exit(1)
+
+          shutil.rmtree(target, ignore_errors=True)
+          target.mkdir(parents=True)
+          seen = set()
+          count = 0
+          for path in sorted(source.rglob('*')):
+              if not path.is_file():
+                  continue
+              # 仅收集 bundle/<bundler>/ 下的直接文件，跳过 appimage 等子目录里
+              # 打包阶段下载的临时工具（如 linuxdeploy-*.AppImage）。
+              in_bundler_root = path.parent.parent == source
+              if not in_bundler_root or not path.name.lower().startswith('tailai'):
+                  continue
+              if not path.name.lower().endswith(suffixes):
+                  continue
+              if path.name in seen:
+                  print('::error::产物目录内存在重名文件：%s' % path.name)
+                  sys.exit(1)
+              seen.add(path.name)
+              shutil.copy2(path, target / path.name)
+              count += 1
+          if count == 0:
+              print('::error::未在 %s 下找到可发布的桌面产物' % source)
+              sys.exit(1)
+          for path in sorted(target.iterdir()):
+              print('%s %d bytes' % (path.name, path.stat().st_size))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ runner.temp }}/release-flat/*
+          if-no-files-found: error
+
+  android:
+    name: Android 签名 APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: 准备 Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_HOME:-}"
+          sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+          test -x "$sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: 解析版本
+        shell: bash
+        run: |
+          tag="${RELEASE_TAG:-v1.0.0}"
+          version="${tag#v}"
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          code=$(printf '%s' "$version" | awk -F. 'NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { print $1 * 10000 + $2 * 100 + $3; exit }')
+          echo "VERSION_CODE=${code:-2}" >> "$GITHUB_ENV"
+      - name: 同步并校验连接页
+        run: |
+          # .gitignore 忽略 clients/desktop/dist/，先同步生成再字节级校验。
+          node clients/scripts/sync_connect_assets.mjs
+          node clients/scripts/sync_connect_assets.mjs --check
+          git diff --exit-code clients/mobile-android/app/src/main/assets/connect
+      - name: 解码 Android 签名证书
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+      - name: 构建并验证签名 APK
+        working-directory: clients/mobile-android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle --no-daemon assembleRelease -PAPP_VERSION="$VERSION" -PAPP_VERSION_CODE="$VERSION_CODE"
+          apk=$(find app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)
+          test -n "$apk"
+          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$build_tools/apksigner" verify --verbose "$apk"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$apk" "$GITHUB_WORKSPACE/out/TailAI_${VERSION}_android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: out/TailAI_*.apk
+          if-no-files-found: error
+
+  ios:
+    name: iOS XcodeGen 构建
+    runs-on: macos-15
+    if: ${{ inputs.build_ios == true || vars.TAILAI_ENABLE_IOS == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+      - name: 同步并校验连接页
+        run: |
+          # .gitignore 忽略 clients/desktop/dist/，先同步生成再字节级校验。
+          node clients/scripts/sync_connect_assets.mjs
+          node clients/scripts/sync_connect_assets.mjs --check
+      - name: Archive 与可选 IPA
+        working-directory: clients/mobile-ios
+        env:
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          xcodegen generate
+          xcodebuild -project TailAI.xcodeproj -scheme TailAI -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/TailAI.xcarchive" archive
+          printf 'method: app-store-connect\nteamID: %s\n' "$APPLE_TEAM_ID" > "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/TailAI.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/ios-export"
+          if [ -n "$APPLE_API_KEY_BASE64" ] && [ "${{ vars.TAILAI_UPLOAD_TESTFLIGHT }}" = 'true' ]; then
+            printf '%s' "$APPLE_API_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/AuthKey.p8"
+            xcrun altool --upload-app -f "$RUNNER_TEMP/ios-export/TailAI.ipa" -t ios \
+              --apiKey "$APPLE_API_KEY_ID" --apiIssuer "$APPLE_API_ISSUER_ID"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: ${{ runner.temp }}/ios-export/*.ipa
+          if-no-files-found: error
+
+  harmony:
+    name: 纯血鸿蒙 HAP
+    runs-on: ubuntu-24.04
+    if: ${{ inputs.build_harmony == true || vars.TAILAI_ENABLE_HARMONY == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 同步并校验连接页
+        run: |
+          # .gitignore 忽略 clients/desktop/dist/，先同步生成再字节级校验。
+          node clients/scripts/sync_connect_assets.mjs
+          node clients/scripts/sync_connect_assets.mjs --check
+      - name: 构建 HAP
+        working-directory: clients/mobile-harmony
+        env:
+          HOS_SIGNING_CONFIG: ${{ secrets.HARMONY_SIGNING_CONFIG }}
+        run: |
+          test -n "$HOS_SIGNING_CONFIG"
+          printf '%s' "$HOS_SIGNING_CONFIG" > build-signing.json5
+          chmod 600 build-signing.json5
+          ./hvigorw --no-daemon assembleHap --mode module -p product=default
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-harmony
+          path: |
+            clients/mobile-harmony/**/build/**/outputs/**/*.hap
+            clients/mobile-harmony/**/build/**/outputs/hap/**/*.hap
+          if-no-files-found: error
+
+  publish:
+    name: 汇总清单与发布
+    needs: [desktop, android, ios, harmony]
+    runs-on: ubuntu-24.04
+    if: always() && needs.desktop.result == 'success' && needs.android.result == 'success' && (needs.ios.result == 'success' || needs.ios.result == 'skipped') && (needs.harmony.result == 'success' || needs.harmony.result == 'skipped')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: downloaded
+      - name: 解析版本
+        shell: bash
+        run: |
+          tag="${RELEASE_TAG:-v1.0.0}"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+      - name: 清洗文件名并校验更新产物签名配对
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import shutil
+          import sys
+          from pathlib import Path
+
+          root = Path('downloaded')
+          dist = Path('dist')
+          shutil.rmtree(dist, ignore_errors=True)
+          dist.mkdir(parents=True)
+
+          invalid = re.compile(r'[^A-Za-z0-9._-]')
+          arch_marker = re.compile(r'(?:^|[._-])(?:x86_64|amd64|x64|aarch64|arm64)(?:[._-]|$)')
+          desktop_prefixes = ('windows-', 'macos-', 'linux-')
+          updater_suffixes = ('.exe', '.msi', '.appimage', '.appimage.tar.gz',
+                              '.app.tar.gz', '.nsis.zip')
+
+          def clean(name):
+              return invalid.sub('_', re.sub(r'\s+', '_', name.strip()))
+
+          seen = {}
+          for artifact_dir in sorted(path for path in root.iterdir() if path.is_dir()):
+              prefix = artifact_dir.name.removeprefix('release-')
+              for path in sorted(artifact_dir.rglob('*')):
+                  if not path.is_file():
+                      continue
+                  name = clean(path.name)
+                  if not name:
+                      raise SystemExit('无法整理文件名：%s' % path)
+                  if prefix.startswith(desktop_prefixes) and not arch_marker.search(name.lower()):
+                      name = '%s-%s' % (prefix, name)
+                  if name in seen:
+                      raise SystemExit('产物重名：%s（%s 与 %s）' % (name, seen[name], path))
+                  seen[name] = path
+                  shutil.copy2(path, dist / name)
+
+          # 每个安装包类更新产物都必须有同名 .sig，供 latest.json 写入签名正文。
+          for name in sorted(seen):
+              if name.lower().endswith(updater_suffixes) and not (dist / (name + '.sig')).is_file():
+                  raise SystemExit('更新产物缺少签名配对：%s.sig' % name)
+          print('整理完成：%d 个文件' % len(seen))
+          PY
+      - name: 生成并校验发布清单
+        run: |
+          python3 clients/scripts/generate_manifest.py dist --version "$VERSION" --notes "TailAI ${RELEASE_TAG} 多端发布"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          dist = Path('dist')
+          for name in ('releases-manifest.json', 'latest.json', 'SHA256SUMS.txt'):
+              path = dist / name
+              assert path.is_file() and path.stat().st_size > 0, '清单缺失或为空：%s' % name
+
+          manifest = json.loads((dist / 'releases-manifest.json').read_text(encoding='utf-8'))
+          assert manifest.get('version') == os.environ['VERSION'], '清单版本不一致'
+          missing = {'windows', 'macos', 'linux', 'android'} - set(manifest.get('platforms') or {})
+          assert not missing, '清单缺少平台：%s' % ', '.join(sorted(missing))
+          latest = json.loads((dist / 'latest.json').read_text(encoding='utf-8'))
+          assert latest.get('version') == os.environ['VERSION'], 'latest.json 版本不一致'
+          print('发布清单校验通过：%d 个更新目标' % len(latest.get('platforms') or {}))
+          PY
+          find dist -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+      - name: 生成 GitHub Release 正文
+        run: |
+          python3 clients/scripts/generate_release_notes.py \
+            --version "$VERSION" \
+            --changelog CHANGELOG.md \
+            --manifest dist/releases-manifest.json \
+            --output release-notes.md
+          test -s release-notes.md
+      - name: 发布 GitHub Release
+        if: github.ref_type == 'tag' || inputs.publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: TailAI ${{ env.RELEASE_TAG }}
+          body_path: release-notes.md
+          make_latest: true
+          generate_release_notes: false
+          files: dist/*
+          fail_on_unmatched_files: true
+      - name: 可选通知 TailAI Hub 服务端同步镜像
+        if: (github.ref_type == 'tag' || inputs.publish) && vars.TAILAI_RELEASE_WEBHOOK_URL != ''
+        env:
+          WEBHOOK_URL: ${{ vars.TAILAI_RELEASE_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.TAILAI_RELEASE_WEBHOOK_SECRET }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          payload=$(jq -n --arg event 'release.published' --arg tag "$RELEASE_TAG" --arg repository "$REPOSITORY" \
+            '{event:$event,tag:$tag,repository:$repository}')
+          signature=$(printf '%s' "$payload" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | awk '{print $NF}')
+          curl --fail --silent --show-error --max-time 20 -X POST "$WEBHOOK_URL" \
+            -H 'Content-Type: application/json' -H "X-TailAI-Event: release.published" \
+            -H "X-TailAI-Signature: sha256=$signature" --data "$payload"

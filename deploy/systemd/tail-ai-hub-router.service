@@ -1,0 +1,20 @@
+[Unit]
+Description=TailAI Hub blue-green router
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tailai-hub
+Group=tailai-hub
+WorkingDirectory=/opt/tail-ai-hub
+Environment="HOME=/opt/tail-ai-hub/home"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/opt/tail-ai-hub/.venv/bin/python /opt/tail-ai-hub/router.py
+Restart=always
+RestartSec=3
+MemoryMax=512M
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

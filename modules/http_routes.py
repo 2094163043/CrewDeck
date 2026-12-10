@@ -1,0 +1,4259 @@
+from __future__ import annotations
+
+import asyncio
+import codecs
+import copy
+import hashlib
+import hmac
+import inspect
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+from collections import OrderedDict
+from contextlib import closing, suppress
+
+from .attachments import read_attachment_request, save_attachments, upload_path
+from . import thread_history, inbox_core, interactive_questions
+from . import client_releases as cr
+from . import push_routes as pr
+from . import im_routes as imr
+from . import cli_discovery as cd, hub_extensions_routes as her
+from . import cli_platform
+from . import local_media
+from . import workbench_ops as workbench
+from pydantic import BaseModel
+from .config import ensure_workspace
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from .precompressed_static import PrecompressedStaticFiles
+
+from .cli_runners import CUSTOM_MAIN_ENGINE_ERROR, ThreadRunManager
+from .fast_json import FastORJSONResponse
+from . import auth_core
+from . import config as _hub_config
+from .config import (
+    DEFAULT_EXITS,
+    DEFAULT_WORKSPACES,
+    ENGINE_SPECS,
+    HOME_DIR,
+    HUB_INSTANCE_ID,
+    STATIC_DIR,
+    WORKSPACES_ROOT,
+    is_network_access_allowed,
+    is_tailnet_request_allowed,
+    resolve_client_ip,
+)
+from .custom_providers import (
+    BUDGET_INPUT_FIELDS,
+    OFFICIAL_ID,
+    PROVIDER_PRESETS,
+    check_gateway_destination,
+    configure_official,
+    delete_custom_provider,
+    fetch_remote_models,
+    fetch_remote_models_with_meta,
+    get_custom_provider,
+    get_glm_config,
+    get_kimi_config,
+    list_custom_providers,
+    set_provider_budget,
+    set_glm_config,
+    set_kimi_config,
+    upsert_custom_provider,
+    with_provider_budgets,
+)
+from .streaming_slim import compact_streaming_stage_metrics, compact_streaming_tools
+from . import compaction_reader, slash_commands, cli_powertools
+from .drain_control import DrainControl, mount_control
+from .db import HubDatabase, plan_event as _plan_event
+from .exit_proxy import LocalExitProxyRouter
+from .pc_bridge import PCBridgeManager
+from . import engine_accounts as ea
+from . import gateway_bridge as gb
+from . import subagent_harness
+from .turn_control import close_cli_pools
+from .pty_manager import InteractivePtySession, valid_embedded_login
+from .swr import Snapshot
+from . import usage_core
+from . import telemetry_core
+from .usage_core import QuotaInspector, _get_tailai_home, context_catalog, inspect_muse_local_auth
+from .quota_forecast import attach_quota_forecasts
+from .engine_extensions import EngineExtensionRegistry
+from . import general_settings_routes as gsr
+from .provider_remote_quota import REMOTE_QUOTA_PRESETS, describe_remote_quota
+from . import thread_titles
+
+
+async def _await_first_and_cleanup(tasks: list[asyncio.Task[Any]]) -> None:
+    """Wait until one WebSocket pump finishes, cancel peers, and consume exceptions cleanly."""
+    from anyio import CancelScope
+
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        with CancelScope(shield=True):
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _optional_json(request: Request) -> dict[str, Any]:
+    """读取可选 JSON 请求体；空体、非对象或非法 JSON 一律回退为空字典。"""
+    try:
+        raw = await request.body()
+    except Exception:
+        return {}
+    if not raw or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+class RulesUpdate(BaseModel):
+    scope: str
+    content: str
+    workspace_dir: str = ''
+    workspace_mode: str = ''
+
+
+class WorktreeCreate(BaseModel):
+    workspace_dir: str = ''
+    label: str = ''
+    register_workspace: bool = True
+
+
+class WorkspaceDirectoryCreate(BaseModel):
+    parent_path: str = ''
+    name: str = ''
+
+
+def _digest(value):
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(payload.encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def _threads_snapshot_version(threads, context_windows) -> str:
+    keys = ('id', 'updated_at', 'pinned', 'running', 'last_status', 'unread_done', 'queued_count',
+            'queue_paused', 'message_count', 'title', 'title_source', 'last_model', 'last_duration_ms', 'total_tokens', 'total_cost_usd',
+            'inbox_kind', 'inbox_manual', 'last_msg_id', 'awaiting_input',
+            'pending_question_count', 'pending_question_mode','preferred_engine','preferred_model','preferred_effort',
+            'preferred_account_mode','preferred_account','subagent_override')
+    return _digest([context_windows, [[thread.get(key) for key in keys] for thread in threads]])
+
+
+def _clean_title_engine(value: Any) -> str:
+    engine = value.strip()[:64] if isinstance(value, str) else ''
+    if engine in ('workbuddy', 'agy', 'local') or re.fullmatch(r'custom_[a-zA-Z0-9_-]+', engine):
+        return engine
+    return ''
+
+
+def _clean_title_model(value: Any) -> str:
+    if not isinstance(value, str):
+        return ''
+    return ''.join(char for char in value if char.isprintable()).strip()[:120].rstrip()
+
+
+def _clean_unique_ids(values: list, width: int, cap: int) -> list[str]:
+    clean: dict[str, None] = {}
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if not value or len(value) > width:
+            continue
+        try:
+            value.encode('utf-8')
+        except UnicodeError:
+            continue
+        clean[value] = None
+        if len(clean) >= cap:
+            break
+    return list(clean)
+
+
+def _fingerprint(value):
+    if isinstance(value, str) and len(value) > 256:
+        return ('摘要', hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest())
+    if isinstance(value, dict):
+        return {key: _fingerprint(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return ('列表', [_fingerprint(item) for item in value])
+    return value
+
+
+# 主聊天流 slim 视图中子代理卡片与汇总所需的轻量字段白名单。
+_SUBAGENT_SLIM_KEYS = (
+    'id',
+    'thread_id',
+    'message_id',
+    'parent_run_id',
+    'root_run_id',
+    'resumed_from_run_id',
+    'depth',
+    'harness',
+    'harness_name',
+    'model',
+    'effort',
+    'permission_mode',
+    'exit_id',
+    'status',
+    'round_index',
+    'max_rounds',
+    'task_kind',
+    'routing_reason',
+    'task_preview',
+    'error_text',
+    'duration_ms',
+    'tool_count',
+    'changed_files_count',
+    'input_tokens',
+    'cached_tokens',
+    'output_tokens',
+    'reasoning_tokens',
+    'cost_usd',
+    'child_count',
+    'activity_kind',
+    'activity_text',
+    'created_at',
+    'updated_at',
+    'finished_at',
+)
+_SUBAGENT_TASK_MAX_CHARS = 240
+_SUBAGENT_METRICS_SCALAR_KEYS = ('cost_known', 'cost_usd', 'total_tokens', 'account_id', 'account_label')
+
+
+def _slim_subagent_run(run: Any) -> Any:
+    """裁剪主聊天流中子代理摘要的超长任务全文与巨型遥测明细，不原地修改入参字典。"""
+    if not isinstance(run, dict):
+        return run
+    slim: dict[str, Any] = {key: run[key] for key in _SUBAGENT_SLIM_KEYS if key in run}
+    if 'task' in run:
+        task = run['task']
+        if isinstance(task, str) and len(task) > _SUBAGENT_TASK_MAX_CHARS:
+            preview = run.get('task_preview')
+            slim['task'] = preview if isinstance(preview, str) and preview else task[:_SUBAGENT_TASK_MAX_CHARS]
+        else:
+            slim['task'] = task
+    if 'stage_metrics' in run:
+        metrics = run['stage_metrics']
+        if isinstance(metrics, dict):
+            # 仅保留卡片展示与费用汇总所需轻量字段，剔除 api_steps/phases/steps/tool_calls/pricing/events 等大对象。
+            slim_metrics: dict[str, Any] = {
+                key: metrics[key] for key in _SUBAGENT_METRICS_SCALAR_KEYS if key in metrics
+            }
+            replan = metrics.get('replan')
+            if isinstance(replan, dict):
+                slim_replan = {key: replan[key] for key in ('needed', 'reason') if key in replan}
+                if slim_replan:
+                    slim_metrics['replan'] = slim_replan
+            checkpoint = metrics.get('checkpoint')
+            if isinstance(checkpoint, dict):
+                slim_checkpoint = {key: checkpoint[key] for key in ('stopped', 'steer_note') if key in checkpoint}
+                if slim_checkpoint:
+                    slim_metrics['checkpoint'] = slim_checkpoint
+            effort_adj = metrics.get('effort_adjustment')
+            if isinstance(effort_adj, dict):
+                slim_adj = {key: effort_adj[key] for key in ('requested', 'effective', 'source') if key in effort_adj}
+                if slim_adj:
+                    slim_metrics['effort_adjustment'] = slim_adj
+            slim['stage_metrics'] = slim_metrics
+        else:
+            slim['stage_metrics'] = metrics
+    return slim
+
+
+_TRACE_SKELETON_KEYS = ('kind', 'ts_ms', 'duration_ms', 'tool_id', 'instruction_id')
+
+
+def _slim_message(msg):
+    if '_plans' in msg:
+        msg = msg.copy()
+        projected = msg.pop('_plans')
+        chars, total, duration = (msg.pop(key) for key in ('_chars', '_tools', '_tool_ms'))
+    else:
+        projected = None
+    # 无论消息是否处于 streaming，只要包含子代理列表均统一瘦身，且不原地改动入参。
+    raw_runs = msg.get('subagent_runs')
+    slim_runs = [_slim_subagent_run(run) for run in raw_runs] if isinstance(raw_runs, list) and raw_runs else raw_runs
+    if msg.get('status') == 'streaming':
+        tools = msg.get('tool_events')
+        slim_tools = compact_streaming_tools(tools) if isinstance(tools, list) else tools
+        metrics = msg.get('stage_metrics')
+        slim_metrics = compact_streaming_stage_metrics(metrics) if isinstance(metrics, dict) else metrics
+        if slim_tools is tools and slim_metrics is metrics and slim_runs is raw_runs:
+            return msg
+        out = dict(msg, tool_events=slim_tools, stage_metrics=slim_metrics)
+        if 'subagent_runs' in msg:
+            out['subagent_runs'] = slim_runs
+        return out
+    thinking = msg.get('thinking') or ''
+    tools = msg.get('tool_events') or []
+    plans = json.loads(projected) if projected is not None else [tool for tool in tools if _plan_event(tool)]
+    if projected is None:
+        chars, total, duration = len(thinking), len(tools), sum(tool.get('duration_ms') or 0 for tool in tools)
+    count = total - len(plans)
+    metrics = (msg.get('stage_metrics') or {}).copy()
+    trimmed_metrics = {key: metrics.pop(key) for key in ('phases', 'api_steps', 'steps', 'trace_stream') if key in metrics}
+    trace_stream = trimmed_metrics.get('trace_stream')
+    if (bool(slim_runs) or bool(msg.get('instructions'))) and isinstance(trace_stream, list) and trace_stream:
+        skeleton = [
+            {key: item[key] for key in _TRACE_SKELETON_KEYS if key in item and item[key] is not None}
+            for item in trace_stream if isinstance(item, dict)
+        ]
+        skeleton = [item for item in skeleton if item]
+        if skeleton:
+            metrics['trace_skeleton'] = skeleton
+    phases = trimmed_metrics.get('phases') or {}
+    # 折叠条保留真实思考摘要，避免为了标题和时长再次拉取完整 /trace。
+    if 'thinking_ms' in metrics:
+        if metrics['thinking_ms'] is None:
+            metrics['thinking_ms'] = (phases.get('thinking') or {}).get('duration_ms', 0)
+    elif isinstance(phases.get('thinking'), dict) and 'duration_ms' in phases['thinking']:
+        metrics['thinking_ms'] = phases['thinking']['duration_ms']
+    steps = trimmed_metrics.get('api_steps') or []
+    last = {}
+    if metrics.get('agy_usage_scope') != 'prompt':
+        last = next((step for step in reversed(steps) if step.get('input_tokens', 0) > 0), {})
+    if trimmed_metrics:
+        metrics['ctx_stats'] = [phases.get('tools', {}).get('duration_ms', duration),
+                                len(steps), last.get('input_tokens'), last.get('output_tokens'),
+                                last.get('cached_tokens') if last.get('cache_reported', bool(last.get('cached_tokens'))) else None,
+                                *[phases.get(key, {}).get('tokens') for key in ('context_input', 'thinking', 'tools', 'answer')]]
+    out = dict(msg, thinking='', tool_events=plans, thinking_chars=chars, tool_count=count,
+               stage_metrics=metrics, has_stage_detail=bool(trimmed_metrics), has_thinking=bool(chars),
+               has_tools=bool(count), trace_deferred=bool(chars or count or trimmed_metrics))
+    if 'subagent_runs' in msg:
+        out['subagent_runs'] = slim_runs
+    return out
+
+
+_SIDEBAR_DROP_KEYS = (
+    'engine_sessions',
+    'last_preview',
+    'total_cost_usd',
+    'turn_count',
+    'fork_message_id',
+    'last_model',
+    'permission_mode',
+)
+
+
+def _slim_sidebar_thread(thread: dict[str, Any]) -> dict[str, Any]:
+    """裁剪侧栏列表无用冗长载荷及静止会话默认运行态字段，减小 /api/threads 与 events_snapshot 体积。"""
+    for key in _SIDEBAR_DROP_KEYS:
+        thread.pop(key, None)
+    # 提问选项全文只出现在会话详情，侧栏与全局快照始终剥离重对象。
+    thread.pop('pending_question', None)
+    if not thread.get('awaiting_input'):
+        for key in ('awaiting_input', 'pending_question_count', 'pending_question_mode'):
+            thread.pop(key, None)
+    if not thread.get('compacting'):
+        thread.pop('compacting', None)
+        thread.pop('compacting_meta', None)
+    if not thread.get('running') and thread.get('active_turn_id') is None:
+        thread.pop('active_turn_id', None)
+        if not thread.get('supports_steer'):
+            thread.pop('supports_steer', None)
+        if not thread.get('supports_interrupt'):
+            thread.pop('supports_interrupt', None)
+        if thread.get('running_input_mode') is None:
+            thread.pop('running_input_mode', None)
+    if not thread.get('queued_count') and not thread.get('queue_paused'):
+        thread.pop('queued_turns', None)
+        thread.pop('queue_paused', None)
+    if not thread.get('inbox_excerpt'):
+        thread.pop('inbox_excerpt', None)
+    return thread
+
+
+def _enrich_thread(runner, thread):
+    if hasattr(runner, 'enrich_thread_state'):
+        return runner.enrich_thread_state(thread)
+    thread['running'] = runner.is_running(thread['id'])
+    return thread
+
+
+def _foreign_active_slot(db, runner, thread_id: str) -> str | None:
+    if runner.is_running(thread_id):
+        return None
+    with closing(db._reader()) as conn:
+        row = conn.execute(
+            'SELECT instance_id, slot, updated_at FROM active_run_leases WHERE thread_id=?', (thread_id,)
+        ).fetchone()
+    if row and row['instance_id'] != HUB_INSTANCE_ID and time.time() - float(row['updated_at'] or 0) < 120.0:
+        return str(row['slot'] or '')
+    return None
+
+
+def _extract_client_ip(headers: Any, client_host: str) -> tuple[str, str, str]:
+    xff = headers.get("x-forwarded-for", "")
+    xri = headers.get("x-real-ip", "")
+    return client_host or "", xff, xri
+
+
+def _effective_tailnet_ip(peer_ip: str, xff: str, xri: str) -> str:
+    if xri.strip():
+        return xri.strip()
+    if xff.strip():
+        return xff.split(",")[0].strip()
+    return peer_ip
+
+
+def _check_same_origin_write(request: Request) -> bool:
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return True
+    sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sfs in ("cross-site",):
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        parsed = urlsplit(origin)
+        req_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+        if parsed.netloc and req_host and parsed.netloc.lower() != req_host.lower():
+            return False
+    return True
+
+
+def _is_allowed_ws_origin(websocket: WebSocket) -> bool:
+    """浏览器 WebSocket 必须与请求目标精确同源；无 Origin 仅允许纯本机工具。"""
+    origin = (websocket.headers.get("origin") or "").strip()
+    if not origin:
+        browser_headers = ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
+        if any(name in websocket.headers for name in browser_headers):
+            return False
+        return "mozilla/" not in (websocket.headers.get("user-agent") or "").lower()
+
+    try:
+        parsed = urlsplit(origin)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            return False
+        origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+        host_header = (websocket.headers.get("host") or "").strip()
+        if not host_header:
+            return False
+        target = urlsplit("//" + host_header)
+        if not target.hostname or target.username is not None or target.password is not None:
+            return False
+        target_port = target.port
+
+        forwarded_proto = (websocket.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        if forwarded_proto:
+            if forwarded_proto not in ("http", "https"):
+                return False
+            target_scheme = forwarded_proto
+        else:
+            ws_scheme = str(websocket.url.scheme or "ws").lower()
+            if ws_scheme not in ("ws", "wss"):
+                return False
+            target_scheme = "https" if ws_scheme == "wss" else "http"
+        if target_port is None:
+            target_port = 443 if target_scheme == "https" else 80
+        return (
+            parsed.scheme == target_scheme
+            and parsed.hostname.lower() == target.hostname.lower()
+            and int(origin_port) == int(target_port)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+class TailscaleWhoisCache:
+    def __init__(self) -> None:
+        self._cache: dict[str, tuple[float, dict[str, str]]] = {}
+
+    async def lookup(self, ip_str: str) -> dict[str, str]:
+        now = time.time()
+        cached = self._cache.get(ip_str)
+        if cached and (now - cached[0]) < 300.0:
+            return cached[1]
+
+        info = {"ip": ip_str, "node": "", "user": ""}
+        if ip_str.startswith("127.") or ip_str == "::1":
+            info["node"] = _hub_config.get_node_display_name()
+            self._cache[ip_str] = (now, info)
+            return info
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cli_platform.prepare_subprocess_command([
+                "tailscale",
+                "whois",
+                "--json",
+                ip_str]),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                **cli_platform.subprocess_kwargs(),
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            if proc.returncode == 0 and out:
+                data = json.loads(out.decode("utf-8", errors="replace"))
+                node = (data.get("Node") or {}).get("ComputedName") or (data.get("Node") or {}).get("Name") or ""
+                user = (data.get("UserProfile") or {}).get("LoginName") or ""
+                info["node"] = str(node).rstrip(".")
+                info["user"] = str(user)
+        except Exception:
+            pass
+        self._cache[ip_str] = (now, info)
+        return info
+
+
+def _permission_mode(value: Any) -> str:
+    mode = str(value or '').strip().lower()
+    return mode if mode in ('auto', 'plan', 'delegate') else 'auto'
+
+
+def inspect_muse_account_config(db: HubDatabase, account: str | None = None) -> dict[str, Any]:
+    """检查指定 Muse 账号槽位的本地授权状态，仅返回脱敏布尔与文本元数据，严禁包含任何明文密钥。"""
+    try:
+        chosen = ea.choose(db, "muse", account or ea.active(db, "muse"))
+    except ValueError:
+        chosen = ea.DEFAULT
+    home = ea.home("muse", chosen, usage_core._get_tailai_home())
+    auth = usage_core.inspect_muse_local_auth(home)
+    return {
+        "has_auth": bool(auth.get("logged_in")),
+        "has_key": auth.get("auth_mode") == "api_key",
+        "logged_in": bool(auth.get("logged_in")),
+        "auth_mode": str(auth.get("auth_mode") or ""),
+        "account": chosen,
+        "account_email": str(auth.get("account") or ""),
+        "plan": str(auth.get("plan") or ""),
+    }
+
+
+_WORKSPACE_GIT_TTL = 15.0
+_WORKSPACE_GIT_CACHE_SIZE = 256
+_GIT_MARKER_LIMIT = 4096
+_GIT_SENSITIVE_ROOTS = tuple(Path(p) for p in ('/etc', '/proc', '/sys', '/dev', '/boot', '/root', '/run'))
+_NO_WORKSPACE_GIT = ('', '', False)
+
+
+def _git_path_blocked(path: Path, home: Path) -> bool:
+    return path == Path(path.anchor) or any(path.is_relative_to(root)
+                                           for root in (*_GIT_SENSITIVE_ROOTS, HOME_DIR, home))
+
+
+def _git_safe_dir(path: Path, home: Path) -> Path:
+    if not path.is_absolute() or _git_path_blocked(path, home):
+        raise ValueError('Git 元数据路径不允许探测')
+    resolved = path.resolve(strict=True)
+    if _git_path_blocked(resolved, home) or not resolved.is_dir():
+        raise ValueError('Git 元数据路径不是允许探测的目录')
+    return resolved
+
+
+def _read_git_marker(path: Path) -> str:
+    # 只读小型普通文件；禁止跟随标记软链，也不因文件被替换成管道而阻塞请求。
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError('Git 标记不是普通文件')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Git 标记不是普通文件')
+        raw = stream.read(_GIT_MARKER_LIMIT + 1)
+    line = raw.decode('utf-8').strip()
+    if len(raw) > _GIT_MARKER_LIMIT or not line or any(c in line for c in '\0\r\n'):
+        raise ValueError('Git 标记内容无效')
+    return line
+
+
+def _gitfile_repo(marker: Path, home: Path) -> tuple[Path, bool]:
+    line = _read_git_marker(marker)
+    ref = line.removeprefix('gitdir: ').strip()
+    if not line.startswith('gitdir: ') or not ref:
+        raise ValueError('gitdir 标记无效')
+    gitdir = _git_safe_dir(marker.parent / ref, home)
+    try:
+        common_ref = _read_git_marker(gitdir / 'commondir')
+    except FileNotFoundError:
+        common = gitdir.parent.parent
+        if gitdir.parent.name != 'worktrees' or common.name != '.git':
+            # 子模块或使用独立 Git 目录的检出仍是仓库，但不是关联工作树。
+            return marker.parent, False
+    else:
+        common = _git_safe_dir(gitdir / common_ref, home)
+        if common == gitdir:
+            return marker.parent, False
+    if common.name != '.git':
+        # 独立的公共 Git 目录无法仅凭路径反推出主检出位置。
+        return marker.parent, True
+    return _git_safe_dir(common.parent, home), True
+
+
+def _detect_workspace_git(raw_path: str) -> tuple[str, str, bool]:
+    """只读取文件系统中的 Git 标记，不启动子进程。"""
+    managed = False
+    try:
+        home = HOME_DIR.resolve()
+        ws = _git_safe_dir(Path(raw_path), home)
+        managed_root = WORKSPACES_ROOT.resolve() / '.worktrees'
+        managed = ws != managed_root and ws.is_relative_to(managed_root)
+        for directory in (ws, *ws.parents):
+            # 托管工作树缺少标记时，不借用工作树容器上方的仓库。
+            if _git_path_blocked(directory, home) or (managed and directory == managed_root):
+                break
+            marker = directory / '.git'
+            try:
+                mode = marker.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(mode):
+                repo, linked = directory, False
+            elif stat.S_ISREG(mode):
+                repo, linked = _gitfile_repo(marker, home)
+            else:
+                break
+            # 文件系统路径可能含非 UTF-8 字节，不让它破坏 JSON 响应。
+            root = str(repo)
+            root.encode('utf-8')
+            return root, repo.name, linked or managed
+    except (OSError, RuntimeError, ValueError):
+        # 缺失、不可读或无效的标记不应影响侧栏加载。
+        pass
+    return ('', '', True) if managed else _NO_WORKSPACE_GIT
+
+
+def build_api_app(
+    db: HubDatabase,
+    exit_router: LocalExitProxyRouter,
+    runner: ThreadRunManager,
+    wb_checkin: Any = None,
+    pc_bridge: PCBridgeManager | None = None,
+    dots: Any = None,
+    extensions: EngineExtensionRegistry | None = None,
+    push_hub: Any = None,
+    im_hub: Any = None,
+) -> FastAPI:
+    # 默认 JSON 响应改走 orjson 快速编码；显式 JSONResponse 返回保持原样。
+    app = FastAPI(title="TailAI Remote Hub", docs_url=None, redoc_url=None, openapi_url=None,
+                  default_response_class=FastORJSONResponse)
+    whois_cache = TailscaleWhoisCache()
+    whois_snapshots = {}
+    checkin_mgr = wb_checkin
+    ext_registry = extensions or EngineExtensionRegistry()
+    # 签到模块缺省时不注册，避免无该模块时启动失败。
+    if checkin_mgr is not None and ext_registry.get('account_checkin') is None:
+        ext_registry.register('account_checkin', checkin_mgr)
+    bridge_mgr = pc_bridge or PCBridgeManager(db=db, runner=runner)
+
+    def _pc_agent_auth_host_id(token: str) -> str | None:
+        """兼容新旧设备令牌校验，并提取新接口返回的绑定 host_id。"""
+        authenticate = getattr(bridge_mgr, "authenticate_sync_token", None)
+        if callable(authenticate):
+            result = authenticate(token)
+            if result is None or result is False:
+                return None
+            if isinstance(result, dict):
+                if result.get("ok") is False:
+                    return None
+                host_id = result.get("host_id") or result.get("bound_host_id") or ""
+            elif isinstance(result, (tuple, list)):
+                if not result or result[0] is False:
+                    return None
+                host_id = result[0] if len(result) == 1 else result[1]
+            else:
+                host_id = result
+            return str(host_id or "").strip()
+        return "" if bridge_mgr.verify_sync_token(token) else None
+    # 初始化常驻主动任务管理器；若并发落盘期模块暂不可用则兼容置空并在路由访问时惰性挂载
+    if dots is not None:
+        dots_mgr = dots
+    else:
+        try:
+            from .proactive_dots import ProactiveDotsManager
+            dots_mgr = ProactiveDotsManager(db=db, runner=runner)
+        except Exception:
+            dots_mgr = None
+    app.state.dots = dots_mgr
+    control = DrainControl(runner, bridge_mgr, checkin_mgr, dots=dots_mgr, extensions=ext_registry)
+    mount_control(app, control)
+    quota_inspector = QuotaInspector(exit_router=exit_router, db=db, wb_checkin=checkin_mgr,
+                                     extensions=ext_registry)
+    multi_account_quotas_cache: dict[Any, tuple[float, list[dict[str, Any]]]] = {}
+    # 多账号配额缓存写入优先级（普通=0、force=True=1、live_agy=True=2）与单调写入序号。
+    multi_account_quotas_rank: dict[Any, tuple[int, int]] = {}
+    multi_account_write_seq = 0
+    # 多账号后台刷新单飞登记：同一账户组合只保留一笔在途刷新，避免并发请求重复探测远端。
+    multi_account_bg_tasks: dict[Any, asyncio.Task[None]] = {}
+
+    quota_cache_versions = dict.fromkeys(ENGINE_SPECS, 0)
+
+    def invalidate_account_quota_cache(engine=None):
+        for key in tuple(multi_account_quotas_cache):
+            if engine is None or key[0] == engine:
+                del multi_account_quotas_cache[key]
+                multi_account_quotas_rank.pop(key, None)
+        # 受影响引擎的在途后台刷新只摘除登记、不主动取消：fetch_account_quotas 自带版本守卫，
+        # 旧结果不会写回；保留在途探测也可被随后调度复用，避免取消共享中的远端请求。
+        for key in tuple(multi_account_bg_tasks):
+            if engine is None or key[0] == engine:
+                multi_account_bg_tasks.pop(key, None)
+        for name in ([engine] if engine else quota_cache_versions):
+            quota_cache_versions[name] += 1
+
+    def account_quota_key(engine, group):
+        return (engine, tuple((str(it["id"]), str(it.get("name"))) for it in group["items"]),
+                str(group.get("active") or ea.DEFAULT))
+
+    async def fetch_account_quotas(key, *, force=False, live_agy=False):
+        nonlocal multi_account_write_seq
+        version = quota_cache_versions[key[0]]
+        before = multi_account_quotas_cache.get(key)
+        # 本轮写入优先级：live_agy 最高，其次强刷，普通刷新最低。
+        rank = 2 if live_agy else (1 if force else 0)
+        cards = await quota_inspector.inspect_engine_accounts(key[0], force=force, live_agy=live_agy)
+        latest = multi_account_quotas_cache.get(key)
+        latest_rank = multi_account_quotas_rank.get(key, (0, 0))
+        # 较早的请求完成时，按优先级决定是否沿用期间已经提交的新结果。
+        if latest is not None and latest is not before and not live_agy:
+            if rank == 0:
+                # 普通刷新期间有任何更新提交都沿用它，避免回退到更旧的结果。
+                return latest[1]
+            if latest_rank[0] > rank:
+                # 强刷期间已写入更高优先级的 live_agy 结果，不做降级覆盖。
+                return latest[1]
+            # 强刷期间只结束了普通后台刷新时，保留并写回自己的强刷结果。
+        if version == quota_cache_versions[key[0]]:
+            multi_account_write_seq += 1
+            multi_account_quotas_cache[key] = (time.monotonic(), cards)
+            multi_account_quotas_rank[key] = (rank, multi_account_write_seq)
+        return cards
+
+    def _invalidate_quota_caches() -> None:
+        """统一清理配额探测器缓存与多账号汇总短效缓存。"""
+        quota_inspector.invalidate_cache()
+        invalidate_account_quota_cache()
+
+    # 自动切号：向运行器注入配额探测器与切号回调，保证切号后额度缓存同步失效。
+    runner.quota_inspector = quota_inspector
+
+    def _on_auto_account_switched(switched_engine: str) -> None:
+        invalidate_account_quota_cache(switched_engine)
+        quota_inspector.invalidate_cache()
+
+    runner.on_account_switched_hook = _on_auto_account_switched
+    # 直接调用 build_api_app 的入口与测试不经过 create_app，这里补绑使用中签到钩子。
+    if checkin_mgr is not None:
+        if getattr(runner, 'on_engine_used_hook', None) is None and callable(getattr(checkin_mgr, 'on_engine_used', None)):
+            runner.on_engine_used_hook = checkin_mgr.on_engine_used
+        # 后台自动或使用中签到成功后失效配额缓存：先调用既有回调链，再清空本引擎的配额缓存。
+        _prev_claimed = getattr(checkin_mgr, 'on_checkin_claimed', None)
+
+        def _on_workbuddy_claimed(*args: Any, **kwargs: Any) -> None:
+            if callable(_prev_claimed):
+                _prev_claimed(*args, **kwargs)
+            invalidate_account_quota_cache('workbuddy')
+            quota_inspector.invalidate_cache()
+
+        checkin_mgr.on_checkin_claimed = _on_workbuddy_claimed
+    usage_gateways = Snapshot('usage_gateways', 60, db)
+    gb.register_gateway_routes(app, db, runner, quota_inspector, exit_router, usage_gateways)
+
+    quota_prefetch_tasks: set[asyncio.Task[None]] = set()
+    agy_prefetch_accounts: set[str] = set()
+
+    async def prefetch_agy(used_model: str | None) -> None:
+        account = ea.active(db, 'agy')
+        if account in agy_prefetch_accounts or not quota_inspector.agy_refresh_due(max_age=90.0):
+            return
+        agy_prefetch_accounts.add(account)
+        try:
+            await quota_inspector.query_agy_quota_now(model=used_model)
+            invalidate_account_quota_cache("agy")
+        finally:
+            agy_prefetch_accounts.discard(account)
+
+    async def prefetch_quotas(engine: str, used_model: str | None) -> None:
+        await asyncio.sleep(0.5)
+        if control.draining:
+            return
+        # 不继承完成轮次的账号上下文，始终按当前活跃账号刷新。
+        with ea.bound(db, fresh=True):
+            refreshes = [quota_inspector.get_all_quotas(force=True)]
+            if engine == 'agy':
+                refreshes.append(prefetch_agy(used_model))
+            results = await asyncio.gather(*refreshes, return_exceptions=True)
+            # 方案 A：本轮引擎卡片已刷新完成，多账号积分制引擎顺手刷新账号级到期快照，
+            # 保证下一轮发前预切能读到新鲜数据；单飞后台执行，不阻塞本轮收尾。
+            if not control.draining and engine in ENGINE_SPECS:
+                cards = results[0] if results and isinstance(results[0], list) else []
+                engine_card = next(
+                    (card for card in cards if isinstance(card, dict) and card.get('engine') == engine), None,
+                )
+                is_credits = engine == 'workbuddy' or (
+                    isinstance(engine_card, dict) and str(engine_card.get('display_mode') or '') == 'credits'
+                )
+                if is_credits:
+                    try:
+                        grp = ea.accounts(db, engine)
+                    except Exception:
+                        grp = {}
+                    if len(list(grp.get('items') or [])) > 1:
+                        _schedule_bg_multi_refresh(engine, account_quota_key(engine, grp))
+        if not control.draining:
+            runner.broadcast_global({'type': 'usage_updated'})
+
+    def schedule_quota_prefetch(engine: str, used_model: str | None) -> None:
+        if runner.on_turn_done_hook is not schedule_quota_prefetch or control.draining:
+            return
+        task = asyncio.create_task(prefetch_quotas(engine, used_model))
+        quota_prefetch_tasks.add(task)
+
+        def finished(done):
+            quota_prefetch_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+
+    async def stop_quota_prefetch() -> None:
+        runner.on_turn_done_hook = None
+        tasks = tuple(quota_prefetch_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await quota_inspector.cancel_pending_refreshes()
+
+    app.state.schedule_quota_prefetch = schedule_quota_prefetch
+    app.state.stop_quota_prefetch = stop_quota_prefetch
+
+    def _schedule_bg_multi_refresh(eng_name: str, c_key: Any) -> None:
+        """调度多账号配额后台刷新；同一账户组合单飞，避免并发请求重复探测远端。"""
+        if control.draining:
+            return
+        existing = multi_account_bg_tasks.get(c_key)
+        if existing is not None and not existing.done():
+            # 已有在途刷新时直接跳过，复用其结果写回缓存。
+            return
+
+        async def _bg_job() -> None:
+            try:
+                await fetch_account_quotas(c_key)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        bg_task = asyncio.create_task(_bg_job())
+        multi_account_bg_tasks[c_key] = bg_task
+        quota_prefetch_tasks.add(bg_task)
+
+        def _finished(done: asyncio.Task[None]) -> None:
+            # 完成回调同时清理单飞登记与退出等待集合，并取回异常避免未消费告警。
+            if multi_account_bg_tasks.get(c_key) is done:
+                multi_account_bg_tasks.pop(c_key, None)
+            quota_prefetch_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        bg_task.add_done_callback(_finished)
+
+    auth_mgr = auth_core.AuthManager(db)
+    auth_mgr.bootstrap_initial_credentials()
+    app.state.auth = auth_mgr
+
+    def _is_unlocked(request_or_ws: Request | WebSocket) -> bool:
+        return auth_mgr.is_cookie_valid(request_or_ws.cookies.get(auth_core.AUTH_COOKIE_NAME, ""))
+
+    browser_ws_connections: dict[int, dict[str, Any]] = {}
+
+    def _register_browser_ws(websocket: WebSocket) -> dict[str, Any]:
+        record = {
+            "websocket": websocket,
+            "token": websocket.cookies.get(auth_core.AUTH_COOKIE_NAME, ""),
+            "session": None,
+        }
+        browser_ws_connections[id(websocket)] = record
+        return record
+
+    def _unregister_browser_ws(record: dict[str, Any]) -> None:
+        browser_ws_connections.pop(id(record["websocket"]), None)
+
+    async def _watch_browser_ws_auth(record: dict[str, Any]) -> None:
+        websocket = record["websocket"]
+        while True:
+            await asyncio.sleep(1.0)
+            if auth_mgr.is_cookie_valid(record["token"]):
+                continue
+            session = record.get("session")
+            if session is not None:
+                with suppress(Exception):
+                    session.close()
+            with suppress(Exception):
+                await websocket.close(code=4401, reason="session revoked")
+            return
+
+    async def _close_browser_ws(*, token: str | None = None, all_sessions: bool = False) -> None:
+        records = [
+            record for record in tuple(browser_ws_connections.values())
+            if all_sessions or (token is not None and record.get("token") == token)
+        ]
+        for record in records:
+            browser_ws_connections.pop(id(record["websocket"]), None)
+            session = record.get("session")
+            if session is not None:
+                with suppress(Exception):
+                    session.close()
+
+        async def _close_one(record: dict[str, Any]) -> None:
+            with suppress(Exception):
+                await record["websocket"].close(code=4401, reason="session revoked")
+
+        if records:
+            await asyncio.gather(*(_close_one(record) for record in records))
+
+    def _client_ip_for_auth(request: Request) -> str:
+        peer_ip, xff, xri = _extract_client_ip(request.headers, request.client.host if request.client else "")
+        return resolve_client_ip(peer_ip, xff, xri)
+
+    def _set_auth_cookie(request: Request, response: Response, token: str) -> None:
+        if not token:
+            response.delete_cookie(auth_core.AUTH_COOKIE_NAME)
+            return
+        response.set_cookie(
+            auth_core.AUTH_COOKIE_NAME,
+            token,
+            max_age=auth_core.AUTH_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https",
+        )
+
+    @app.middleware("http")
+    async def tailnet_and_csrf_guard(request: Request, call_next: Any) -> Response:
+        peer_ip = request.client.host if request.client else ""
+        peer_ip, xff, xri = _extract_client_ip(request.headers, peer_ip)
+        if not is_network_access_allowed(peer_ip, xff, xri):
+            return JSONResponse({"error": "Forbidden: Tailscale internal network only"}, status_code=403)
+        path = request.url.path
+        if path.startswith("/api/pc/agent/"):
+            agent_tok = request.headers.get("x-tailai-pc-token") or ""
+            auth_host_id = _pc_agent_auth_host_id(agent_tok)
+            if auth_host_id is None:
+                return JSONResponse({"error": "Invalid PC sync token"}, status_code=401)
+            request.state.pc_agent_host_id = auth_host_id
+        else:
+            if not _check_same_origin_write(request):
+                return JSONResponse({"error": "Cross-site write request blocked"}, status_code=403)
+            public_client_read = request.method in ("GET", "HEAD") and (
+                path == "/api/client/releases"
+                or path == "/api/auth/desktop-bootstrap"
+                or path.startswith("/api/client/tauri-updater/")
+                or path.startswith("/api/client/download/")
+            )
+            if (path.startswith("/api/") and not public_client_read
+                    and path not in ("/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/unlock")):
+                if not _is_unlocked(request):
+                    return JSONResponse({"error": "Locked", "locked": True}, status_code=401)
+
+        response = await control.admit(request, call_next)
+        if path == '/':
+            response.headers['Cache-Control'] = 'no-cache'
+        elif response.status_code == 200 and path.startswith('/static/') and ('v' in request.query_params or path.endswith(('.woff2','.woff','.ttf'))):
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "same-origin"
+        return response
+
+    def _desktop_bootstrap_allowed(request: Request) -> bool:
+        """仅允许持有共享令牌的真实回环客户端，拒绝代理转发头伪造来源。"""
+        expected = (os.environ.get('HUB_DESKTOP_BOOTSTRAP_TOKEN') or '').strip()
+        client_host = request.client.host if request.client else ''
+        if not expected or client_host not in ('127.0.0.1', '::1'):
+            return False
+        if any(name == 'forwarded' or name.startswith('x-forwarded-') or name == 'x-real-ip'
+               for name in request.headers):
+            return False
+        authorization = request.headers.get('authorization', '')
+        supplied = (authorization[7:].strip() if authorization.lower().startswith('bearer ') else
+                    request.headers.get('x-tailai-desktop-bootstrap-token', '').strip())
+        if not supplied:
+            # Tauri 顶层跳转通过查询参数传递一次性引导令牌。
+            supplied = (request.query_params.get('token') or '').strip()
+        return hmac.compare_digest(supplied.encode('utf-8'), expected.encode('utf-8'))
+
+    @app.get('/api/auth/desktop-bootstrap')
+    async def api_auth_desktop_bootstrap(request: Request) -> RedirectResponse:
+        if not _desktop_bootstrap_allowed(request):
+            raise HTTPException(status_code=403, detail='Invalid desktop bootstrap request')
+        redirect = RedirectResponse(url='/', status_code=302)
+        redirect.headers['Cache-Control'] = 'no-store'
+        if auth_mgr.is_password_required():
+            _set_auth_cookie(request, redirect, auth_mgr.create_session_token())
+        return redirect
+
+    @app.get("/api/health")
+    async def api_health() -> dict[str, Any]:
+        status = control.status()
+        return {"ok": True, "service": "tail-ai-hub", "ts": int(time.time()),
+                **{key: status[key] for key in ("slot", "instance_id", "pid", "draining", "active_count")}}
+
+    @app.get("/api/auth/status")
+    async def api_auth_status(request: Request) -> dict[str, Any]:
+        return auth_mgr.status_payload(
+            unlocked=_is_unlocked(request),
+            client_ip=_client_ip_for_auth(request),
+        )
+
+    async def _handle_login(request: Request, response: Response, *, allow_legacy_passcode: bool) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求格式无效")
+        has_user_field = "username" in body and str(body.get("username") or "").strip() != ""
+        username = str(body.get("username") or "").strip()
+        password = body.get("password")
+        if password is None and allow_legacy_passcode:
+            password = body.get("passcode")
+        result = auth_mgr.authenticate(
+            username,
+            str(password or ""),
+            client_ip=_client_ip_for_auth(request),
+            legacy_passcode_only=allow_legacy_passcode and not has_user_field and "passcode" in body,
+        )
+        if not result.get("ok"):
+            status_code = int(result.get("status_code") or 403)
+            if status_code == 403:
+                await asyncio.sleep(0.35)
+            headers = {"Retry-After": str(result["retry_after"])} if result.get("retry_after") else None
+            raise HTTPException(status_code=status_code, detail=result.get("detail") or "用户名或密码不正确", headers=headers)
+        if result.get("cookie_token"):
+            _set_auth_cookie(request, response, result["cookie_token"])
+        return {
+            "ok": True,
+            "username": result.get("username") or "",
+            "auth": auth_mgr.status_payload(unlocked=True),
+        }
+
+    @app.post("/api/auth/login")
+    async def api_auth_login(request: Request, response: Response) -> dict[str, Any]:
+        return await _handle_login(request, response, allow_legacy_passcode=False)
+
+    @app.post("/api/auth/unlock")
+    async def api_auth_unlock(request: Request, response: Response) -> dict[str, Any]:
+        return await _handle_login(request, response, allow_legacy_passcode=True)
+
+    @app.post("/api/auth/logout")
+    async def api_auth_logout(request: Request, response: Response) -> dict[str, Any]:
+        raw = await request.body()
+        body: dict[str, Any] = {}
+        if raw:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    body = parsed
+            except Exception:
+                body = {}
+        revoked_all = False
+        token = request.cookies.get(auth_core.AUTH_COOKIE_NAME, "")
+        if bool(body.get("all_sessions")):
+            auth_mgr.revoke_all_sessions()
+            await _close_browser_ws(all_sessions=True)
+            revoked_all = True
+        else:
+            auth_mgr.revoke_session(token)
+            await _close_browser_ws(token=token)
+        response.delete_cookie(auth_core.AUTH_COOKIE_NAME)
+        return {
+            "ok": True,
+            "revoked_all": revoked_all,
+            "auth": auth_mgr.status_payload(unlocked=not auth_mgr.is_password_required()),
+        }
+
+    @app.post("/api/auth/credentials")
+    async def api_update_credentials(request: Request, response: Response) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求格式无效")
+        try:
+            res = auth_mgr.update_credentials(
+                username=body.get("username"),
+                new_password=body.get("password"),
+                current_password=body.get("current_password"),
+                disable_password=bool(body.get("disable_password")),
+                require_current_when_set=True,
+            )
+        except PermissionError as exc:
+            await asyncio.sleep(0.35)
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await _close_browser_ws(all_sessions=True)
+        _set_auth_cookie(request, response, res.get("cookie_token") or "")
+        st = auth_mgr.status_payload(unlocked=True)
+        return {
+            "ok": True,
+            "has_password": bool(res["has_password"]),
+            "has_passcode": bool(res["has_password"]),
+            "username": res["username"],
+            "auth": st,
+        }
+
+    @app.post("/api/auth/passcode")
+    async def api_set_passcode(request: Request, response: Response) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求格式无效")
+        new_code = str(body.get("password") if "password" in body else body.get("passcode") or "")
+        disable = bool(body.get("disable_password")) or (not new_code.strip() and "username" not in body)
+        try:
+            res = auth_mgr.update_credentials(
+                username=body.get("username"),
+                new_password=new_code,
+                current_password=body.get("current_password"),
+                disable_password=disable,
+                require_current_when_set="current_password" in body,
+            )
+        except PermissionError as exc:
+            await asyncio.sleep(0.35)
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await _close_browser_ws(all_sessions=True)
+        _set_auth_cookie(request, response, res.get("cookie_token") or "")
+        st = auth_mgr.status_payload(unlocked=True)
+        return {
+            "ok": True,
+            "has_password": bool(res["has_password"]),
+            "has_passcode": bool(res["has_password"]),
+            "username": res["username"],
+            "auth": st,
+        }
+
+    def _registered_workspaces() -> list[dict[str, str]]:
+        custom = db.get_setting("custom_workspaces")
+        try:
+            return _hub_config.merge_workspaces(custom if isinstance(custom, list) else None)
+        except ValueError:
+            # 环境变量或历史脏配置非法时不阻断侧栏，回落到内置默认工作区。
+            return [dict(ws) for ws in DEFAULT_WORKSPACES]
+
+    # 启动时应用出口、模型元数据、本机网关与工作台定制的运行时设置，并挂载通用设置路由。
+    gsr.apply_runtime_customizations(db, exit_router)
+    gsr.register_general_settings_routes(
+        app, db, exit_router, runner, quota_inspector, usage_gateways,
+        _invalidate_quota_caches, _registered_workspaces,
+    )
+    her.register_hub_extension_routes(app, db=db, get_allowed_workspaces=_registered_workspaces, dots=dots)
+    cr.register_client_release_routes(app, db=db)
+    pr.register_push_routes(app, push_hub=push_hub)
+    imr.register_im_routes(app, im_hub=im_hub)
+
+    workspace_git_cache: OrderedDict[str, tuple[float, tuple[str, str, bool]]] = OrderedDict()
+
+    def _merged_workspaces() -> list[dict[str, Any]]:
+        # 正负结果都短期缓存；元数据只随响应返回，不回写工作区配置。
+        now = time.monotonic()
+        out = []
+        for ws in _registered_workspaces():
+            path = ws['path']
+            cached = workspace_git_cache.get(path)
+            if cached is None or cached[0] <= now:
+                cached = now + _WORKSPACE_GIT_TTL, _detect_workspace_git(path)
+                workspace_git_cache[path] = cached
+            workspace_git_cache.move_to_end(path)
+            if len(workspace_git_cache) > _WORKSPACE_GIT_CACHE_SIZE:
+                workspace_git_cache.popitem(last=False)
+            repo_root, repo_name, is_worktree = cached[1]
+            out.append(dict(ws, repo_root=repo_root, repo_name=repo_name, is_worktree=is_worktree))
+        return out
+
+    def _choice_patch(body, *, sending=False):
+        prefix = '' if sending else 'preferred_'
+        mode_key, account_key = prefix + 'account_mode', prefix + 'account'
+        patch = {}
+        if mode_key in body or account_key in body:
+            mode = body.get(mode_key) or ('fixed' if body.get(account_key) else 'auto')
+            account = body.get(account_key) or ''
+            if mode not in ('fixed','auto') or not isinstance(account, str) or len(account) > 64:
+                raise HTTPException(400, '账号选择无效')
+            if mode == 'fixed' and not account.strip():
+                raise HTTPException(400, '请为固定模式选择账号')
+            patch.update(preferred_account_mode=mode, preferred_account=account.strip() if mode == 'fixed' else '')
+        if 'subagent_override' in body:
+            value = body['subagent_override']
+            if value is not None:
+                if not isinstance(value, dict) or not isinstance(value.get('harness'), str) or not value['harness'].strip():
+                    raise HTTPException(400, '会话子代理缺少引擎')
+                if any(not isinstance(value.get(key, ''), str) for key in ('model','effort','account')):
+                    raise HTTPException(400, '会话子代理选项无效')
+                locked = value.get('account_locked', bool(value.get('account')))
+                if not isinstance(locked, bool) or (locked and not value.get('account')):
+                    raise HTTPException(400, '会话子代理账号锁定无效')
+                value = {key:value.get(key, '').strip()[:limit] for key, limit in (
+                    ('harness', 160), ('model', 160), ('effort', 32), ('account', 64))}
+                value['account_locked'] = locked
+            patch['subagent_override'] = value
+        return patch
+
+    def _subagent_options(body, thread=None):
+        options = _sanitize_ui_prefs({key: body[key] for key in ('default_subagent', 'default_subagent_model',
+            'default_subagent_effort', 'default_subagent_account', 'default_subagent_timeout',
+            'subagent_step_timeout', 'subagent_verify_rounds',
+            'agy_native_orchestrator', 'delegate_review_rounds', 'delegate_max_parallel', 'subagent_lock_wait_sec') if key in body})
+        options = {key: value for key, value in options.items() if value is not None}
+        # 子代理账号锁定是可选的显式布尔值：缺省 None 交给运行链路按锁定表自动判断。
+        if isinstance(body.get('default_subagent_account_locked'), bool):
+            options['default_subagent_account_locked'] = body['default_subagent_account_locked']
+        policy = _choice_patch(body, sending=True)
+        override = policy.get('subagent_override', (thread or {}).get('subagent_override'))
+        if override:
+            options.update(default_subagent=override['harness'], default_subagent_model=override['model'],
+                default_subagent_effort=override['effort'], default_subagent_account=override['account'],
+                default_subagent_account_locked=override['account_locked'])
+        if 'preferred_account_mode' in policy:
+            options.update(account_mode=policy['preferred_account_mode'], account=policy['preferred_account'])
+        return options
+
+    def _reject_custom_main_engine(engine: str) -> None:
+        if engine.startswith('custom_'):
+            raise HTTPException(400, CUSTOM_MAIN_ENGINE_ERROR)
+
+    def _validate_main_engine(engine: str) -> None:
+        """校验主引擎；扩展引擎必须已启用且已安装，原有 custom_* 禁用规则优先。"""
+        _reject_custom_main_engine(engine)
+        if engine == cd.BUILTIN_AGENT_ID or engine in ENGINE_SPECS:
+            return
+        if engine.startswith('ext:') and any(
+            spec.get('engine_id') == engine for spec in cd.get_enabled_discovered_engines(db)
+        ):
+            return
+        if engine.startswith('ext:'):
+            raise HTTPException(400, '该扩展 CLI 未启用或未安装')
+        raise HTTPException(400, f'不支持的引擎: {engine}')
+
+    def _sanitize_lock_map(raw_map: Any, *, keep_empty: bool = False) -> dict[str, str]:
+        """归一化引擎账号锁定表：引擎键截断 64 字符，账号值截断 48 字符。
+
+        keep_empty=True 用于保存补丁，保留空串标记以便调用方执行删除；
+        展示/全量清洗时丢弃空字符串，确保落库与下发都只含有效锁定项。
+        """
+        if not isinstance(raw_map, dict):
+            return {}
+        out: dict[str, str] = {}
+        for engine_key, account_value in list(raw_map.items())[:40]:
+            if not isinstance(engine_key, str):
+                continue
+            key = engine_key.strip()[:64]
+            if not key:
+                continue
+            if account_value is None:
+                value = ''
+            elif isinstance(account_value, str):
+                value = account_value.strip()[:48]
+            else:
+                continue
+            if keep_empty or value:
+                out[key] = value
+        return out
+
+    def _sanitize_ui_prefs(raw: Any, *, keep_empty_locks: bool = False) -> dict[str, Any]:
+        """校验并归一化跨端界面偏好，保留未随补丁提交的偏好。"""
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for skey in (
+            "last_model",
+            "last_effort",
+            "last_exit",
+            "last_permission_mode",
+            "last_workspace_dir",
+            "sidebar_mode",
+        ):
+            if skey in raw and isinstance(raw[skey], str):
+                out[skey] = raw[skey].strip()[:240]
+        last_engine = raw.get('last_engine')
+        if isinstance(last_engine, str) and (last_engine.strip() in ENGINE_SPECS
+                or last_engine.strip() == cd.BUILTIN_AGENT_ID or last_engine.strip().startswith('ext:')):
+            out['last_engine'] = last_engine.strip()
+        if raw.get('last_account_mode') in ('auto','fixed'):
+            out['last_account_mode'] = raw['last_account_mode']
+            out['last_account'] = str(raw.get('last_account') or '')[:64] if raw['last_account_mode'] == 'fixed' else ''
+        if 'default_subagent' in raw:
+            from .subagent_harness import resolve_harness_spec
+            value = str(raw['default_subagent'] or '').strip()
+            # 渠道已删除或引擎无效时保留原值，由派单入口显式报错，禁止静默换成 codex。
+            try:
+                out['default_subagent'] = resolve_harness_spec(value or 'codex', db=db)[0]
+            except ValueError:
+                out['default_subagent'] = value
+        efforts = ('', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'adaptive', 'ultra')
+        def clean_model(value):
+            return value.strip()[:160] if isinstance(value, str) else ''
+        if isinstance(raw.get('default_subagent_account'), str):
+            out['default_subagent_account'] = raw['default_subagent_account'].strip()[:48]
+        for key in ('subagent_escalate_effort', 'agy_native_orchestrator'):
+            if isinstance(raw.get(key), bool):
+                out[key] = raw[key]
+        # 运行参数：None 表示恢复出厂默认（保存时删除该键），其余按统一范围归一。
+        from .subagent_harness import SUBAGENT_RUNTIME_DEFAULTS, clamp_runtime_value
+        for key in SUBAGENT_RUNTIME_DEFAULTS:
+            if key in raw:
+                out[key] = None if raw[key] is None else clamp_runtime_value(key, raw[key])
+        if 'default_subagent_model' in raw:
+            out['default_subagent_model'] = clean_model(raw['default_subagent_model'])
+        if 'default_subagent_effort' in raw:
+            value = raw['default_subagent_effort']
+            out['default_subagent_effort'] = value if value in efforts else ''
+        if 'delegate_max_parallel' in raw:
+            from .subagent_harness import clamp_delegate_max_parallel
+            out['delegate_max_parallel'] = clamp_delegate_max_parallel(raw['delegate_max_parallel'])
+        if 'subagent_lock_wait_sec' in raw:
+            from .subagent_harness import clamp_lock_wait_sec
+            out['subagent_lock_wait_sec'] = clamp_lock_wait_sec(raw['subagent_lock_wait_sec'])
+        if 'agy_auto_compact_tokens' in raw:
+            parsed = usage_core.parse_agy_auto_compact_tokens(raw['agy_auto_compact_tokens'])
+            if parsed is not None:
+                out['agy_auto_compact_tokens'] = parsed
+        if isinstance(raw.get('subagent_models'), dict):
+            out['subagent_models'] = {key.strip()[:64]: dict(model=clean_model(item.get('model')),
+                effort=item['effort'] if item.get('effort') in efforts else '',
+                **({'account': item['account'].strip()[:48]} if isinstance(item.get('account'), str) else {}))
+                for key, item in list(raw['subagent_models'].items())[:40] if isinstance(key, str) and isinstance(item, dict)}
+        # 引擎账号锁定表：展示/全量清洗时剔除空值；保存补丁时可保留空值以表达删除意图。
+        for key in ('account_locks', 'subagent_account_locks'):
+            if isinstance(raw.get(key), dict):
+                out[key] = _sanitize_lock_map(raw[key], keep_empty=keep_empty_locks)
+        if 'last_permission_mode' in out:
+            out['last_permission_mode'] = _permission_mode(out['last_permission_mode'])
+        for key in ("show_unauth_engines", "drawer_open", "drawer_pinned", "show_local_gateways",
+                    "auto_switch_account", "prefer_expiring_credits"):
+            if isinstance(raw.get(key), bool):
+                out[key] = raw[key]
+        if "hide_thinking" in raw:
+            out["hide_thinking"] = bool(raw["hide_thinking"])
+        thinking_display = raw.get('thinking_display')
+        if isinstance(thinking_display, str) and thinking_display in ('auto', 'expanded', 'compact', 'hidden'):
+            out['thinking_display'] = thinking_display
+            out['hide_thinking'] = thinking_display == 'hidden'
+        elif out.get('hide_thinking') is True:
+            # 旧客户端只提交布尔开关时，补齐新枚举以保持双向同步。
+            out['thinking_display'] = 'hidden'
+        if isinstance(raw.get("engine_models"), dict):
+            em_clean: dict[str, dict[str, str]] = {}
+            for ek, ev in list(raw["engine_models"].items())[:40]:
+                if isinstance(ek, str) and isinstance(ev, dict):
+                    em_clean[ek.strip()[:64]] = {
+                        "model": str(ev.get("model") or "").strip()[:160],
+                        "effort": str(ev.get("effort") or "").strip()[:32],
+                        **({k: ev.get(k, '') for k in ('account_mode', 'account')}
+                           if ev.get('account_mode') in ('fixed','auto') and isinstance(ev.get('account',''), str) else {}),
+                    }
+            out["engine_models"] = em_clean
+        if isinstance(raw.get("recent_models"), list):
+            rec_clean: list[dict[str, str]] = []
+            for it in raw["recent_models"][:8]:
+                if isinstance(it, dict) and it.get("engine"):
+                    rec_clean.append(
+                        {
+                            "engine": str(it.get("engine") or "").strip()[:64],
+                            "model": str(it.get("model") or "").strip()[:160],
+                            "effort": str(it.get("effort") or "").strip()[:32],
+                            **({k: it.get(k, '') for k in ('account_mode','account')}
+                               if it.get('account_mode') in ('fixed','auto') and isinstance(it.get('account',''), str) else {}),
+                        }
+                    )
+            out["recent_models"] = rec_clean
+        for key, allowed in (
+            ('sidebar_group_by', ('project', 'repo', 'env', 'status', 'none')),
+            ('sidebar_sort_by', ('manual', 'updated', 'created')),
+        ):
+            value = raw.get(key)
+            if isinstance(value, str) and value in allowed:
+                out[key] = value
+        if isinstance(raw.get('sidebar_archived_only'), bool):
+            out['sidebar_archived_only'] = raw['sidebar_archived_only']
+        # 非法字段不参加浅合并；显式传空列表仍可清空已有偏好。
+        for key, width, cap in (('sidebar_manual_order', 160, 200), ('archived_threads', 64, 300)):
+            values = raw.get(key)
+            if not isinstance(values, list):
+                continue
+            out[key] = _clean_unique_ids(values, width, cap)
+        for lkey, cap in (("sidebar_folders", 60), ("collapsed_folders", 120)):
+            if isinstance(raw.get(lkey), list):
+                dedup: list[str] = []
+                seen_p: set[str] = set()
+                for p in raw[lkey]:
+                    ps = str(p or "").strip()[:300]
+                    if ps and ps not in seen_p:
+                        seen_p.add(ps)
+                        dedup.append(ps)
+                    if len(dedup) >= cap:
+                        break
+                out[lkey] = dedup
+        if 'hud_capsules' in raw:
+            # 只保留前端已支持的胶囊项并去重，非法值静默丢弃。
+            allowed_capsules = ('context', 'delta', 'cache', 'speed', 'ttft', 'cost', 'phase')
+            capsules = raw.get('hud_capsules')
+            if isinstance(capsules, list):
+                clean_capsules: list[str] = []
+                for item in capsules:
+                    if isinstance(item, str) and item in allowed_capsules and item not in clean_capsules:
+                        clean_capsules.append(item)
+                out['hud_capsules'] = clean_capsules
+        if 'auto_translate_thinking' in raw:
+            out['auto_translate_thinking'] = bool(raw['auto_translate_thinking'])
+        if 'auto_title_enabled' in raw:
+            out['auto_title_enabled'] = bool(raw['auto_title_enabled'])
+        if 'auto_title_engine' in raw:
+            out['auto_title_engine'] = _clean_title_engine(raw['auto_title_engine'])
+        if 'auto_title_model' in raw:
+            out['auto_title_model'] = _clean_title_model(raw['auto_title_model'])
+        if 'auto_title_priority' in raw:
+            # 标题模型优先级：去空、截断、去重，最多 20 项；非列表值静默忽略。
+            values = raw['auto_title_priority']
+            if isinstance(values, list):
+                priority: list[str] = []
+                for item in values:
+                    if not isinstance(item, str):
+                        continue
+                    text = item.strip()[:64]
+                    if text and text not in priority:
+                        priority.append(text)
+                    if len(priority) >= 20:
+                        break
+                out['auto_title_priority'] = priority
+        return out
+
+    snapshots = {}
+    versions = {}
+    # 有界 LRU 详情响应缓存：仅存已完成 _slim_message 且带合法 version 的稳定详情，上限 64 条。
+    detail_payloads: OrderedDict[Any, tuple[str, dict[str, Any]]] = OrderedDict()
+    detail_payload_limit = 64
+    compaction_inputs = {}
+    epoch = secrets.token_hex(8)
+
+    def list_stamp():
+        db_list_rev = db.list_revision() if hasattr(db, 'list_revision') else db.revision()
+        return db_list_rev, getattr(runner, 'state_revision', 0)
+
+    def detail_stamp(local, owner):
+        if local:
+            ext_rev = db.external_revision() if hasattr(db, 'external_revision') else db.revision()
+            pc_rev = bridge_mgr.session_revision(owner) if hasattr(bridge_mgr, 'session_revision') else getattr(bridge_mgr, 'state_revision', 0)
+            return ext_rev, pc_rev
+        db_rev = db.thread_revision(owner) if hasattr(db, 'thread_revision') else db.revision()
+        run_rev = runner.thread_state_revision(owner) if hasattr(runner, 'thread_state_revision') else getattr(runner, 'state_revision', 0)
+        return db_rev, run_rev
+
+    async def cloud_compaction(owner, db_rev):
+        # 数据库切点按线程版本复用；原生日志在数据库无写入时也能独立追加。
+        cached = compaction_inputs.get(owner)
+        if not cached or cached['rev'] != db_rev:
+            thread = db.get_thread(owner)
+            if not thread:
+                return None, None
+            cached = dict(rev=db_rev, thread=thread, events=db.list_compact_events(owner),
+                          checkpoint=db.compact_checkpoint(owner))
+            if len(compaction_inputs) >= 512 and owner not in compaction_inputs:
+                compaction_inputs.pop(next(iter(compaction_inputs)))
+            compaction_inputs[owner] = cached
+        checkpoint = cached['checkpoint']
+        if not checkpoint.get('cutoff'):
+            native = await asyncio.to_thread(compaction_reader.read_native, cached['thread'])
+            if native is not None:
+                return cached, native
+        if 'fallback' not in cached:
+            cached['fallback'] = compaction_reader.read_db_status(db, owner, checkpoint, cached['events'])
+        return cached, cached['fallback']
+
+    def live_detail_stamp(owner, page, before, slim, compaction_status):
+        """为运行中会话生成瞬时游标，避免 HTTP 拉取后建 WS 重复下发整份快照。"""
+        live = getattr(runner, 'agy_live_metrics', {}).get(owner)
+        context = (live[0], live[1].get('agy_context_updated_at')) if live else None
+        return _digest([epoch, 'live', owner, page, before, bool(slim), detail_stamp(False, owner), compaction_status, context])
+
+    def restore_agy_history(messages, thread, compaction_status):
+        # 精简 SQL 投影已去掉已完成的工具明细。只有疑似旧回执且有工具的记录需要查原生步标记。
+        candidates = [msg['id'] for msg in messages if msg.get('engine') == 'agy' and msg.get('_tools') and
+                      not (msg.get('stage_metrics') or {}).get('agy_usage_scope') and
+                      cli_powertools.legacy_agy_prompt_usage(msg, msg.get('stage_metrics') or {})]
+        stream_json = set()
+        for offset in range(0, len(candidates), 128):
+            ids = candidates[offset:offset + 128]
+            markers = ','.join('?' for _ in ids)
+            with closing(db._reader()) as conn:
+                stream_json.update(row[0] for row in conn.execute(f"""
+                    SELECT id FROM messages WHERE thread_id=? AND id IN ({markers}) AND EXISTS (
+                        SELECT 1 FROM json_each(CASE WHEN json_valid(tool_events_json) THEN tool_events_json ELSE '[]' END)
+                        WHERE json_valid(value) AND json_extract(value, '$.id') GLOB 'agy-step-*'
+                    )
+                """, (thread['id'], *ids)))
+        logs = {}
+        for index, msg in enumerate(messages):
+            if msg['id'] in stream_json:
+                msg = dict(msg, stage_metrics=dict(msg['stage_metrics'], agy_usage_scope='step'))
+            messages[index] = cli_powertools.with_agy_context(msg, thread, compaction=compaction_status, logs=logs)
+
+    async def attach_followup_question(thread, messages, slim):
+        """为详情补齐历史兜底提问；slim 视图最多额外读取末条完整消息一次。"""
+        if thread.get('pending_question') or thread.get('running') or not messages:
+            return
+        last_message = messages[-1]
+        followup = runner.followup_question_for_thread(thread, last_message)
+        if followup is None and slim and last_message.get('role') == 'assistant' and last_message.get('status') == 'done':
+            complete = await asyncio.to_thread(db.message_page, thread['id'], last_message['id'] + 1, slim=False)
+            complete_last = (complete['messages'] or [None])[-1]
+            followup = runner.followup_question_for_thread(thread, complete_last)
+        if followup:
+            thread.update(awaiting_input=True, pending_question=followup,
+                          pending_question_count=len(followup['questions']),
+                          pending_question_mode='followup')
+            if hasattr(runner, '_followup_badges'):
+                runner._followup_badges[thread['id']] = (followup['message_id'], len(followup['questions']))
+                # 角标仅存内存，显式推进版本，让已缓存的侧栏与 WS 快照立即失效。
+                runner.state_revision += 1
+                runner.bump_thread_state(thread['id'])
+
+    def attach_live_agy(messages, thread, compaction_status):
+        live = getattr(runner, 'agy_live_metrics', {}).get(thread['id'])
+        for index, msg in enumerate(messages):
+            if live and msg.get('status') == 'streaming' and msg.get('id') == live[0]:
+                msg = dict(msg, stage_metrics=live[1])
+                model = (live[1].get('context_snapshot') or {}).get('model')
+                if model and not msg.get('model'):
+                    msg['model'] = model
+                messages[index] = cli_powertools.with_agy_context(msg, thread, compaction=compaction_status)
+
+    def threads_snapshot():
+        rev = list_stamp()
+        if snapshots.get('rev') == rev and time.monotonic() < snapshots['expires']:
+            return snapshots['value']
+        # 未被单测替换 list_threads 时，直接单次聚合查库并复用末条消息片段，省去二次回表。
+        if (hasattr(db, 'list_threads_with_last_messages')
+                and 'list_threads' not in getattr(db, '__dict__', {})
+                and type(db).list_threads is HubDatabase.list_threads):
+            raw_threads, last_messages = db.list_threads_with_last_messages(limit=100)
+            threads = inbox_core.decorate(db, [_enrich_thread(runner, thread) for thread in raw_threads],
+                                          last_messages=last_messages)
+        else:
+            threads = inbox_core.decorate(db, [_enrich_thread(runner, thread) for thread in db.list_threads(limit=100)])
+        leases = db.list_live_leased_thread_ids()
+        badges = getattr(runner, '_followup_badges', {})
+        dismissed = runner.get_dismissed_followup_questions()
+        for thread in threads:
+            # 旧会话缺少来源时保留未知状态，避免误计为自动标题。
+            thread.setdefault('title_source', None)
+            if thread.get('last_status') == 'running' and thread['id'] in leases:
+                if not thread.get('running'):
+                    # 跨槽租约只证明其它实例在运行，不能把本实例的空控制态覆盖到旧槽的同轮追加状态。
+                    for key in ('active_turn_id', 'supports_steer', 'supports_interrupt', 'running_input_mode'):
+                        thread.pop(key, None)
+                    thread['running'] = True
+            badge = badges.get(thread['id'])
+            if (not thread.get('running') and not thread.get('awaiting_input') and badge
+                    and str(thread.get('last_msg_id')) == str(badge[0])
+                    and str(dismissed.get(str(thread['id']))) != str(badge[0])):
+                thread.update(awaiting_input=True, pending_question_mode='followup',
+                              pending_question_count=badge[1])
+            _slim_sidebar_thread(thread)
+        windows = context_catalog(db)
+        result = threads, windows, _digest([windows, threads])
+        snapshots.update(rev=rev, value=result, expires=time.monotonic()+12)
+        return result
+
+    app.state.threads_snapshot = threads_snapshot
+    # 跨端界面偏好快照：供蓝绿排空轮询比对其它槽写入的偏好变化。
+    app.state.ui_prefs_snapshot = lambda: _sanitize_ui_prefs(db.get_setting('ui_prefs') or {})
+
+    async def cached_detail(kind, owner, page, before, slim, known, peek=True, limit=16):
+        local = kind == 'pc'
+        key = kind, owner, page, before, slim, limit
+        rev = detail_stamp(local, owner)
+        if not local:
+            inputs, compaction_status = await cloud_compaction(owner, rev[0])
+            if not inputs:
+                return None
+            rev += (compaction_status,)
+        prior = versions.get(key)
+        if prior and prior[0] == rev and (peek or not prior[2]) and time.monotonic() < prior[5]:
+            if not local or bridge_mgr.get_host(prior[3]) == prior[4]:
+                if known and prior[1] == known:
+                    return dict(unchanged=True, version=known)
+                # 无 known_version 或版本不等时复用同版本稳定详情缓存，跳过查库与后处理。
+                cached_entry = detail_payloads.get(key)
+                if cached_entry and cached_entry[0] == prior[1]:
+                    detail_payloads.move_to_end(key)
+                    return cached_entry[1].copy()
+        if local:
+            detail = bridge_mgr.session_page(owner, before) if page == 1 else bridge_mgr.get_session_detail(owner)
+            if not detail:
+                return None
+        else:
+            thread = inputs['thread'].copy()
+
+            def load_cloud_history():
+                # 数据库读取与已读状态写入均在工作线程完成，避免并发预取卡住事件循环。
+                current_thread = thread
+                marked_read = False
+                if not peek and current_thread.get('unread_done'):
+                    current_thread = db.mark_thread_read(owner)
+                    marked_read = True
+                history = (db.message_page(owner, before, slim=slim) if page == 1
+                           else dict(messages=db.list_messages(owner, slim=slim)))
+                return current_thread, history, marked_read
+
+            thread, history, marked_read = await asyncio.to_thread(load_cloud_history)
+            if marked_read:
+                runner.broadcast_global(dict(type='thread_read', thread_id=owner))
+                rev = (*detail_stamp(False, owner), compaction_status)
+            if any(msg.get('engine') == 'agy' and msg.get('role') == 'assistant' and msg.get('status') != 'streaming'
+                   for msg in history['messages']):
+                await asyncio.to_thread(restore_agy_history, history['messages'], thread, compaction_status)
+            attach_live_agy(history['messages'], thread, compaction_status)
+            detail = dict(thread=_enrich_thread(runner, thread), compact_events=inputs['events'],
+                          compaction_status=compaction_status, **history)
+            await attach_followup_question(detail['thread'], detail['messages'], slim)
+        meta = detail.get('session') if local else detail['thread']
+        version = None
+        if not meta.get('running') and not any(msg.get('status') == 'streaming' for msg in detail['messages']):
+            def build_version():
+                # 摘要可能遍历较多消息，纯计算同样移出事件循环。
+                context = [(msg['id'], metrics.get('context_snapshot')) for msg in detail['messages']
+                           if (metrics := msg.get('stage_metrics') or {}).get('agy_usage_scope') == 'prompt']
+                version = _digest([epoch, key, rev, detail.get('host'), context])
+                expires = time.monotonic() + 5 if any(snap is None for _, snap in context) else float('inf')
+                return version, expires
+
+            version, expires = await asyncio.to_thread(build_version)
+            if len(versions) >= 1024 and key not in versions:
+                versions.pop(next(iter(versions)))
+            versions[key] = rev, version, meta.get('unread_done'), meta.get('host_id'), detail.get('host'), expires
+            if known == version:
+                return dict(unchanged=True, version=version)
+            detail['version'] = version
+        if slim:
+            detail['messages'] = await asyncio.to_thread(
+                lambda: [_slim_message(msg) for msg in detail['messages']]
+            )
+        if version is not None:
+            # 存入已完成瘦身且带合法 version 的稳定详情，并返回顶层浅拷贝防止外部修改污染缓存。
+            detail_payloads[key] = (version, detail)
+            detail_payloads.move_to_end(key)
+            while len(detail_payloads) > detail_payload_limit:
+                detail_payloads.popitem(last=False)
+            return detail.copy()
+        # 运行中或流式态会话不缓存完整载荷，同时清掉旧条目以免残留。
+        detail_payloads.pop(key, None)
+        return detail
+
+    @app.get("/api/bootstrap")
+    async def api_bootstrap(request: Request) -> dict[str, Any]:
+        peer_ip, xff, xri = _extract_client_ip(request.headers, request.client.host if request.client else "")
+        eff_ip = _effective_tailnet_ip(peer_ip, xff, xri)
+        is_admin_tunnel = request.headers.get("x-tailai-admin-node") == "1"
+        engines_task = asyncio.create_task(runner.inspect_engines_status(force=False))
+        exits_task = asyncio.create_task(exit_router.list_exits_with_status(force_probe=False))
+        threads_task = asyncio.create_task(asyncio.to_thread(threads_snapshot))
+        if is_admin_tunnel:
+            engines, exits, threads_snapshot_result = await asyncio.gather(
+                engines_task, exits_task, threads_task
+            )
+            peer_info = {"ip": "admin-tunnel", "node": "管理员专属节点", "user": "admin"}
+        else:
+            if eff_ip not in whois_snapshots:
+                whois_snapshots[eff_ip] = Snapshot('whois', 300)
+            peer_info = await whois_snapshots[eff_ip].get(lambda: dict(ip=eff_ip, node='', user=''), lambda: whois_cache.lookup(eff_ip))
+            engines, exits, threads_snapshot_result = await asyncio.gather(
+                engines_task, exits_task, threads_task
+            )
+        threads, windows, version = threads_snapshot_result
+
+        def _build_bootstrap_sync_payload() -> dict[str, Any]:
+            # 配置、数据库与文件系统读取统一移至后台线程，避免阻塞主事件循环。
+            cur_dots = getattr(app.state, "dots", None) or dots_mgr
+            try:
+                admin_panel_url = _hub_config.get_admin_panel_url(db)
+            except ValueError:
+                admin_panel_url = ''
+
+            return {
+            "context_windows": windows,
+            "threads_version": version,
+            "thread_history_enabled": db.get_setting('thread_history_enabled', True),
+            "turn_controls": 1,
+            "slash_capabilities": {"compact": True, "diff": True, "native": True, "discovery": True},
+            "engines": engines,
+            "discovered_engines": cd.get_enabled_discovered_engines(db),
+            "builtin_agent": cd.get_builtin_agent_status(db),
+            "engine_accounts": ea.all_accounts(db),
+            "gateway_bindings": gb.bindings(db),
+            "gateway_model_efforts": gb.public_model_efforts(db),
+            "default_account_meta": gb.default_account_meta(db),
+            "custom_providers": list_custom_providers(db, include_secret=False),
+            "glm_config": dict(get_glm_config(db), account=ea.active(db, "glm")),
+            "kimi_config": dict(get_kimi_config(db), account=ea.active(db, "kimi")),
+            "muse_config": inspect_muse_account_config(db, ea.active(db, "muse")),
+            "dots_enabled": True,
+            "dots_summary": (
+                cur_dots.public_summary()
+                if cur_dots is not None
+                else {
+                    "total": 0,
+                    "enabled": 0,
+                    "running": 0,
+                    "needs_confirm": 0,
+                    "notified_today": 0,
+                    "silent_today": 0,
+                }
+            ),
+            "exits": exits,
+            "workspaces": _merged_workspaces(),
+            "threads": threads,
+            "pc_status": bridge_mgr.get_public_summary(),
+            "pty_exit_id": exit_router.pty_exit_id,
+            "peer": peer_info,
+            "has_passcode": bool(auth_mgr.status_payload(unlocked=True)["has_password"]),
+            "auth": auth_mgr.status_payload(unlocked=True),
+            "ui_prefs": _sanitize_ui_prefs(db.get_setting("ui_prefs") or {}),
+            "remote_quota_presets": list(REMOTE_QUOTA_PRESETS),
+            "provider_presets": list(PROVIDER_PRESETS),
+            "local_title_models": thread_titles.list_local_title_models(db),
+            "model_metadata_overrides": db.get_setting('model_metadata_overrides') or {},
+            # 有效单价表：内置 < 自定义渠道上游单价 < 用户覆盖，前端直接以此为准。
+            "model_pricing": telemetry_core.effective_model_pricing(db),
+            "local_gateways": gb.list_local_gateways(db),
+            "gateway_plugin_config": gb.get_gateway_plugin_config(db),
+            "custom_exits": db.get_setting('custom_exits') or {},
+            "admin_panel_url": admin_panel_url,
+            "workbench_customization": gsr.public_workbench_customization(db),
+            "native_orchestrator": subagent_harness.get_native_orchestrator_spec(db),
+            # 子代理运行参数出厂默认值与范围，前端「恢复默认」和缺省展示都以此为准。
+            "subagent_runtime_defaults": dict(subagent_harness.SUBAGENT_RUNTIME_DEFAULTS),
+            "subagent_runtime_limits": {key: list(value) for key, value in subagent_harness.SUBAGENT_RUNTIME_LIMITS.items()},
+                "timezone": _hub_config.get_timezone_info() if hasattr(_hub_config, 'get_timezone_info') else {'name': 'Asia/Shanghai', 'offset_minutes': 480, 'label': '东八区'},
+            }
+
+        return await asyncio.to_thread(_build_bootstrap_sync_payload)
+
+    @app.get("/api/ui-prefs")
+    async def api_get_ui_prefs() -> dict[str, Any]:
+        return {"ui_prefs": _sanitize_ui_prefs(db.get_setting("ui_prefs") or {})}
+
+    def merge_ui_prefs(body):
+        existing = _sanitize_ui_prefs(db.get_setting("ui_prefs") or {})
+        # 保存变更前的独立副本，用于判断本次提交是否真正产生了变化。
+        before = copy.deepcopy(existing)
+        patch = _sanitize_ui_prefs(body)
+        if isinstance(body, dict) and 'last_engine' in body:
+            engine = str(body['last_engine'] or '').strip()
+            _validate_main_engine(engine)
+            if engine != existing.get('last_engine'):
+                saved = (existing.get('engine_models') or {}).get(engine, {})
+                for key in ('model', 'effort', 'account_mode', 'account'):
+                    field = 'last_' + key
+                    if field not in patch:
+                        if key in saved:
+                            patch[field] = saved[key]
+                        else:
+                            existing.pop(field, None)
+        if isinstance(body, dict) and ('last_account_mode' in body or 'last_account' in body):
+            requested = {k:body['last_' + k] for k in ('account_mode', 'account') if 'last_' + k in body}
+            policy = _choice_patch(requested, sending=True)
+            patch.update(last_account_mode=policy['preferred_account_mode'], last_account=policy['preferred_account'])
+        # 引擎级偏好按键浅合并：一端只提交某个引擎时，保留另一端已保存的其它引擎条目。
+        for key in ("subagent_models", "engine_models"):
+            if isinstance(patch.get(key), dict) and isinstance(existing.get(key), dict):
+                merged = dict(existing[key])
+                merged.update(patch[key])
+                patch[key] = merged
+        # 账号锁定表按引擎键增量合并：非空字符串写入，空字符串或 None 删除该引擎键。
+        for key in ('account_locks', 'subagent_account_locks'):
+            raw_map = body.get(key) if isinstance(body, dict) else None
+            if not isinstance(raw_map, dict):
+                continue
+            merged = dict(existing[key]) if isinstance(existing.get(key), dict) else {}
+            for engine_key, account_value in _sanitize_lock_map(raw_map, keep_empty=True).items():
+                if account_value:
+                    merged[engine_key] = account_value
+                else:
+                    merged.pop(engine_key, None)
+            patch[key] = merged
+        existing.update(patch)
+        for key in [key for key, value in existing.items() if value is None]:
+            existing.pop(key)
+        # 落库只保留非空锁定项，但清空时保留空字典，确保跨端广播能明确表达“已解锁”。
+        for key in ('account_locks', 'subagent_account_locks'):
+            value = existing.get(key)
+            if isinstance(value, dict):
+                existing[key] = {engine_key: account for engine_key, account in value.items() if account}
+        mode = patch.get('last_account_mode')
+        engine = existing.get('last_engine')
+        if engine and mode:
+            try:
+                account = gb.resolve_main_account(db, engine, existing.get('last_model'), mode,
+                                                  existing.get('last_account', ''))
+                gb.validate_main_effort(db, engine, existing.get('last_model'), existing.get('last_effort'), account)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        db.set_setting("ui_prefs", existing)
+        return before, patch, existing
+
+    def save_ui_prefs(body):
+        with db._lock, db._connect() as conn:
+            if not conn.in_transaction:
+                conn.execute('BEGIN IMMEDIATE')
+            return merge_ui_prefs(body)
+
+    @app.post("/api/ui-prefs")
+    async def api_save_ui_prefs(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        before, patch, existing = await asyncio.to_thread(save_ui_prefs, body)
+        # 本机网关显示开关变化时，作废旧快照，避免下次读取复用隐藏前的探测结果。
+        if bool(before.get("show_local_gateways", False)) != bool(existing.get("show_local_gateways", False)):
+            usage_gateways.invalidate()
+        # 仅当确有字段变化时才广播，避免重复提交相同值触发无意义的多端刷新。
+        if patch and existing != before:
+            runner.broadcast_global({'type': 'ui_prefs_updated', 'ui_prefs': existing})
+        return {"ok": True, "ui_prefs": existing}
+
+    @app.post("/api/exits/probe")
+    async def api_probe_exits() -> dict[str, Any]:
+        exits = await exit_router.list_exits_with_status(force_probe=True)
+        return {"exits": exits, "pty_exit_id": exit_router.pty_exit_id}
+
+    @app.post("/api/engines/refresh")
+    async def api_refresh_engines() -> dict[str, Any]:
+        engine_accounts = ea.prune_unlogged_defaults(db)
+        engines = await runner.inspect_engines_status(force=True)
+        return {
+            "engines": engines,
+            "engine_accounts": engine_accounts,
+            "gateway_bindings": gb.bindings(db),
+            "gateway_model_efforts": gb.public_model_efforts(db),
+            "default_account_meta": gb.default_account_meta(db),
+            "custom_providers": list_custom_providers(db, include_secret=False),
+            "glm_config": dict(get_glm_config(db), account=ea.active(db, "glm")),
+            "kimi_config": dict(get_kimi_config(db), account=ea.active(db, "kimi")),
+            "muse_config": inspect_muse_account_config(db, ea.active(db, "muse")),
+        }
+
+    def _set_main_account_lock(engine: str, account: str, lock: bool) -> tuple[bool, dict[str, Any]]:
+        """仅维护 ui_prefs.account_locks[engine]，不改动任何子代理账号偏好。"""
+        original = db.get_setting('ui_prefs') or {}
+        original = copy.deepcopy(original) if isinstance(original, dict) else {}
+        prefs = copy.deepcopy(original)
+        locks = dict(prefs.get('account_locks')) if isinstance(prefs.get('account_locks'), dict) else {}
+        if lock and account:
+            locks[engine] = account
+        else:
+            locks.pop(engine, None)
+        if locks:
+            prefs['account_locks'] = locks
+        elif 'account_locks' in prefs:
+            # 解锁后保留空字典，便于清洗与广播明确下发 account_locks: {} 清除其他标签页旧锁；
+            # 原本没有该键时不凭空写入，避免影响旧场景断言。
+            prefs['account_locks'] = {}
+        if prefs != original:
+            db.set_setting('ui_prefs', prefs)
+            return True, prefs
+        return False, original
+
+    def _sync_subagent_account_prefs(engine: str, account: str, *, previous_account: str,
+                                     main_engine: str, lock: bool | None) -> tuple[bool, dict[str, Any]]:
+        """调用账号模块反向同步子代理偏好；lock 参数按并行模块实际签名兼容传入。"""
+        kwargs: dict[str, Any] = dict(previous_account=previous_account, main_engine=main_engine)
+        supports_lock = False
+        try:
+            params = inspect.signature(ea.sync_subagent_prefs_on_account_change).parameters
+            supports_lock = 'lock' in params or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+        except (TypeError, ValueError):
+            supports_lock = False
+        if lock is not None and supports_lock:
+            kwargs['lock'] = lock
+        changed, updated = ea.sync_subagent_prefs_on_account_change(db, engine, account, **kwargs)
+        if lock is not None and not supports_lock:
+            # 并行模块尚未合入 lock 参数时，本地兜底只维护主账号锁定表，保证不丢锁定意图。
+            lock_changed, lock_prefs = _set_main_account_lock(engine, account, lock)
+            if lock_changed:
+                return True, lock_prefs
+        return changed, updated
+
+    def verified_account(engine, body, *, allow_initial_default=False):
+        try:
+            return ea.choose(db, engine, body.get('account', ea.DEFAULT), allow_initial_default=allow_initial_default)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get('/api/engine-accounts/{engine}')
+    async def account_list(engine: str):
+        try:
+            return dict(ea.accounts(db, engine), default_account_meta=gb.default_account_meta(db))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get('/api/engine-accounts/{engine}/quotas')
+    async def account_quotas(engine: str, force: bool = False) -> dict[str, Any]:
+        """按引擎并发查询其下所有已登记账号的独立配额与容量预测。"""
+        try:
+            group = ea.accounts(db, engine)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        c_key = account_quota_key(engine, group)
+        cached_entry = multi_account_quotas_cache.get(c_key)
+        if not force and cached_entry is not None:
+            # 非强刷直接命中多账号缓存，超过 15 秒时只触发后台刷新，不阻塞本次响应。
+            if (time.monotonic() - cached_entry[0]) >= 15.0:
+                _schedule_bg_multi_refresh(engine, c_key)
+            accounts = [dict(card) for card in cached_entry[1]]
+        else:
+            accounts = await fetch_account_quotas(c_key, force=force, live_agy=force)
+        return {
+            "ok": True,
+            "engine": engine,
+            "active": group["active"],
+            "items": group["items"],
+            "accounts": accounts,
+        }
+
+    @app.get('/api/engine-accounts/{engine}/{account}/key-config')
+    async def account_key_config(engine: str, account: str):
+        if engine not in ('glm', 'kimi', 'muse'):
+            raise HTTPException(400, '该引擎不使用内置 Key 配置')
+        chosen = verified_account(engine, {'account': account}, allow_initial_default=True)
+        if engine == 'muse':
+            # 读取隔离目录中的 Muse 本地授权状态，仅返回脱敏布尔与元数据，严禁返回明文密钥
+            home = ea.home('muse', chosen, usage_core._get_tailai_home())
+            auth = usage_core.inspect_muse_local_auth(home)
+            return {
+                'has_key': auth['auth_mode'] == 'api_key',
+                'logged_in': auth['logged_in'],
+                'auth_mode': auth['auth_mode'],
+                'account_email': auth['account'],
+                'plan': auth['plan'],
+                'account': chosen,
+            }
+        with ea.bound(db, engine, chosen):
+            return (get_glm_config if engine == 'glm' else get_kimi_config)(db)
+
+    @app.post('/api/engine-accounts/{engine}/switch-next')
+    async def account_switch_next(engine: str, request: Request):
+        # 需注册在通用 /{engine}/{action} 之前，避免被当作账号操作 action。
+        # 请求体可选：旧调用方不传 body 时按空模型处理，保持完全兼容。
+        body = await _optional_json(request)
+        model = str(body.get('model') or '').strip()
+        before_active = ''
+        if engine in ENGINE_SPECS:
+            try:
+                before_active = ea.accounts(db, engine)['active']
+            except Exception:
+                before_active = ''
+        result = cli_powertools.switch_next_available_account(db, engine, model=model)
+        prefs_changed = False
+        updated_prefs: dict[str, Any] = {}
+        if result.get('switched'):
+            await close_cli_pools()
+            runner.invalidate_auth_cache()
+            _invalidate_quota_caches()
+            runner.broadcast_global({'type': 'engine_account_changed', 'engine': engine,
+                                     'group': result.get('group'), 'preserve_model': bool(model)})
+            prefs_changed, updated_prefs = ea.sync_subagent_prefs_on_account_change(
+                db, engine, result.get('active_account') or '',
+                previous_account=before_active,
+                main_engine=str(body.get('main_engine') or '').strip(),
+            )
+        sanitized = None
+        if prefs_changed:
+            sanitized = _sanitize_ui_prefs(updated_prefs)
+        elif isinstance(result.get('ui_prefs'), dict) and result.get('ui_prefs'):
+            # 自动切号可能顺带清除账号锁定；即使未判为 prefs_changed，
+            # 也要把清洗后的偏好（含空锁定表）广播给其他标签页。
+            sanitized = _sanitize_ui_prefs(result['ui_prefs'])
+        if sanitized is not None and isinstance(result.get('ui_prefs'), dict):
+            # 兜底：无论上面的分支取自哪份偏好，只要切号确实把锁表清空，都要让空字典随广播下发，
+            # 避免其他标签页残留旧锁（原本没有该键时不会补写，保持旧场景不变）。
+            for lock_key in ('account_locks', 'subagent_account_locks'):
+                cleared = result['ui_prefs'].get(lock_key)
+                if isinstance(cleared, dict) and not cleared and lock_key not in sanitized:
+                    sanitized[lock_key] = {}
+        if sanitized is not None:
+            runner.broadcast_global({'type': 'ui_prefs_updated', 'ui_prefs': sanitized})
+        payload = dict(result, default_account_meta=gb.default_account_meta(db))
+        if sanitized is not None:
+            payload['ui_prefs'] = sanitized
+        return payload
+
+    @app.post('/api/cli-powertools/translate-thinking')
+    async def api_translate_thinking(request: Request):
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, '请求体不是合法 JSON') from exc
+        text = str((body or {}).get('text') or '') if isinstance(body, dict) else ''
+        # 出口选择交给翻译模块按配置解析；旧调用方只接受 proxy_url 时按同一规则动态选出口。
+        try:
+            params = inspect.signature(cli_powertools.translate_thinking_text).parameters
+        except (TypeError, ValueError):
+            params = {}
+        supports_exit_router = 'exit_router' in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+        if supports_exit_router:
+            return await cli_powertools.translate_thinking_text(text, exit_router=exit_router, db=db)
+        chosen = cli_powertools._pick_translate_exit(exit_router)
+        proxy_url = exit_router.proxy_url_for(chosen) if chosen else None
+        return await cli_powertools.translate_thinking_text(text, proxy_url=proxy_url, db=db)
+
+    @app.post('/api/engine-accounts/{engine}/{action}')
+    async def account_action(engine: str, action: str, request: Request):
+        body = await request.json()
+        # lock 仅在显式布尔时生效；缺省 None 表示沿用既有自动选号行为。
+        lock_opt = body.get('lock') if isinstance(body, dict) and isinstance(body.get('lock'), bool) else None
+        before_active = ea.accounts(db, engine)['active'] if engine in ENGINE_SPECS else ''
+        gateway_unbound = False
+        updated_prefs: dict[str, Any] = {}
+        try:
+            if not isinstance(body, dict):
+                raise ValueError('账号请求无效')
+            if action == 'add':
+                group = ea.change(db, engine, name=body.get('name', ''))
+            elif action == 'switch':
+                group = ea.change(db, engine, activate=body.get('account'))
+            elif action == 'rename':
+                group = ea.change(db, engine, rename=(body.get('account'), body.get('name')))
+            elif action == 'remove':
+                account = str(body.get('account') or '').strip()
+                if account in gb.bindings(db).get(engine, {}):
+                    updated_prefs = gb.unbind_cli(db, engine, account, with_prefs=True)
+                    group = ea.accounts(db, engine)
+                    gateway_unbound = True
+                else:
+                    group = ea.change(db, engine, remove=account)
+            else:
+                raise ValueError('不支持的账号操作')
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        active_changed = group.get('active') != before_active
+        if action in ('switch', 'remove') or (action == 'add' and active_changed):
+            await close_cli_pools()
+        if action in ('switch', 'rename', 'remove') or (action == 'add' and active_changed):
+            runner.invalidate_auth_cache()
+            _invalidate_quota_caches()
+            runner.broadcast_global({'type': 'engine_account_changed', 'engine': engine, 'group': group})
+        elif action == 'add':
+            invalidate_account_quota_cache()
+        if action in ('rename', 'remove'):
+            group = dict(group, gateway_bindings=gb.bindings(db))
+        # 切换/移除后反向同步子代理账号偏好；switch 无论 active_changed 与否都执行，
+        # 以修复历史错位（before_active 已是新号但子代理偏好仍指向旧号）。
+        prefs_changed = False
+        if action == 'switch':
+            sync_sub = not isinstance(body, dict) or body.get('sync_subagent', True) is not False
+            if not sync_sub and lock_opt is not None:
+                # 仅同步锁定状态：绝不触碰与锁定无关的子代理账号偏好。
+                prefs_changed, updated_prefs = _set_main_account_lock(
+                    engine, group.get('active') or '', lock_opt)
+            elif sync_sub:
+                # sync_subagent 非 False 时交由账号模块同步，并透传可选 lock。
+                prefs_changed, updated_prefs = _sync_subagent_account_prefs(
+                    engine, group.get('active') or '',
+                    previous_account=before_active,
+                    main_engine=str(body.get('main_engine') or '').strip(),
+                    lock=lock_opt,
+                )
+        elif action == 'remove' and not gateway_unbound:
+            prefs_changed, updated_prefs = ea.sync_subagent_prefs_on_account_change(
+                db, engine, group.get('active') or '',
+                previous_account=before_active,
+                removed_account=str(body.get('account') or '').strip(),
+                main_engine=str(body.get('main_engine') or '').strip(),
+            )
+        elif gateway_unbound:
+            prefs_changed = updated_prefs is not None
+        sanitized = None
+        if prefs_changed:
+            sanitized = _sanitize_ui_prefs(updated_prefs)
+            runner.broadcast_global({'type': 'ui_prefs_updated', 'ui_prefs': sanitized})
+        result = dict(group, default_account_meta=gb.default_account_meta(db))
+        if prefs_changed:
+            result['ui_prefs'] = sanitized
+        return result
+
+    # --- WorkBuddy 每日 100 积分签到接口（支持可选 account 指定分账号） ---
+    @app.post("/api/workbuddy/checkin/claim")
+    async def api_wb_claim(request: Request) -> dict[str, Any]:
+        if checkin_mgr is None:
+            raise HTTPException(status_code=503, detail="签到模块未启用")
+        body = await _optional_json(request)
+        acct = body.get("account")
+        if isinstance(acct, str) and acct.strip():
+            chosen = verified_account("workbuddy", body)
+            with ea.bound(db, "workbuddy", chosen):
+                res = await checkin_mgr.claim_daily_credit(trigger="manual", account_id=chosen)
+        else:
+            res = await checkin_mgr.claim_daily_credit(trigger="manual")
+        invalidate_account_quota_cache()
+        _invalidate_quota_caches()
+        return res
+
+    @app.post("/api/workbuddy/checkin/toggle")
+    async def api_wb_toggle(request: Request) -> dict[str, Any]:
+        if checkin_mgr is None:
+            raise HTTPException(status_code=503, detail="签到模块未启用")
+        body = await _optional_json(request)
+        enabled = bool(body.get("enabled", True))
+        acct = body.get("account")
+        if isinstance(acct, str) and acct.strip():
+            chosen = verified_account("workbuddy", body)
+            with ea.bound(db, "workbuddy", chosen):
+                summary = checkin_mgr.set_auto_enabled(enabled, account_id=chosen)
+        else:
+            summary = checkin_mgr.set_auto_enabled(enabled)
+        invalidate_account_quota_cache()
+        _invalidate_quota_caches()
+        # 国际站不支持签到，管理器返回 None 时明确拒绝且不伪造签到卡片。
+        if summary is None:
+            return {"ok": False, "message": "仅中国站支持每日签到", "checkin": None}
+        return {"ok": True, "checkin": summary}
+
+    # --- AGY 按需实时额度探测接口（支持指定分账号） ---
+    @app.post("/api/usage/agy-query")
+    async def api_agy_live_query(
+        model: str | None = None,
+        account: str | None = None,
+        body: dict | None = Body(None),
+    ) -> dict[str, Any]:
+        from .agy_quota_probe import valid_agy_model
+        selected = model if model is not None else (body or {}).get('model')
+        if selected not in (None, '') and not valid_agy_model(selected):
+            raise HTTPException(422, '无效的 AGY 模型标识')
+        raw_acct = account if account is not None else (body or {}).get('account')
+        chosen_acct: str | None = None
+        if raw_acct not in (None, ''):
+            if not isinstance(raw_acct, str):
+                raise HTTPException(400, '无效的引擎账号')
+            chosen_acct = verified_account('agy', {'account': raw_acct.strip()})
+        res = await quota_inspector.query_agy_quota_now(model=selected, account=chosen_acct)
+        if isinstance(res, dict) and isinstance(res.get("quota"), dict):
+            if chosen_acct is not None:
+                with ea.bound(db, 'agy', chosen_acct):
+                    enriched, _ = await asyncio.to_thread(attach_quota_forecasts, db, [res["quota"]])
+            else:
+                enriched, _ = await asyncio.to_thread(attach_quota_forecasts, db, [res["quota"]])
+            if enriched:
+                res["quota"] = enriched[0]
+        invalidate_account_quota_cache("agy")
+        return res
+
+    # --- GLM / Kimi / Muse 内置 API Key 配置接口 ---
+    @app.post("/api/providers/glm-key")
+    async def api_save_glm_key(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        api_key = str(body.get("api_key") or "").strip()
+        site = str(body.get("site") or "cn").strip()
+        account = verified_account('glm', body, allow_initial_default=True)
+        with ea.bound(db, 'glm', account):
+            set_glm_config(db, api_key=api_key, site=site)
+        ea.sync_engine(db, 'glm')
+        runner.invalidate_auth_cache()
+        _invalidate_quota_caches()
+        engines = await runner.inspect_engines_status(force=True)
+        return {
+            "ok": True,
+            "glm_config": dict(get_glm_config(db), account=ea.active(db, "glm")),
+            "engine_accounts": ea.all_accounts(db),
+            "default_account_meta": gb.default_account_meta(db),
+            "engines": engines,
+        }
+
+    @app.post("/api/providers/kimi-key")
+    async def api_save_kimi_key(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        api_key = str(body.get("api_key") or "").strip()
+        account = verified_account('kimi', body, allow_initial_default=True)
+        with ea.bound(db, 'kimi', account):
+            set_kimi_config(db, api_key=api_key)
+        ea.sync_engine(db, 'kimi')
+        runner.invalidate_auth_cache()
+        _invalidate_quota_caches()
+        engines = await runner.inspect_engines_status(force=True)
+        return {
+            "ok": True,
+            "kimi_config": dict(get_kimi_config(db), account=ea.active(db, "kimi")),
+            "engine_accounts": ea.all_accounts(db),
+            "default_account_meta": gb.default_account_meta(db),
+            "engines": engines,
+        }
+
+    @app.post("/api/providers/muse-key")
+    async def api_save_muse_key(request: Request) -> dict[str, Any]:
+        """按隔离账号目录安全配置或归档清理 Muse API Key（全程禁止密钥进入命令行参数或日志）。"""
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "请输入有效 JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(400, "请求格式无效")
+        raw_key = body.get("api_key")
+        if raw_key is not None and not isinstance(raw_key, str):
+            raise HTTPException(400, "Muse API Key 格式无效")
+        raw_str = raw_key or ""
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+            raise HTTPException(400, "Muse API Key 格式无效：严禁包含换行或控制字符")
+        api_key = raw_str.strip()
+        account = verified_account("muse", body, allow_initial_default=True)
+
+        legacy_home = usage_core._get_tailai_home()
+        target_home = ea.home("muse", account, legacy_home)
+        target_home.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(target_home, 0o700)
+        except OSError:
+            pass
+
+        if not api_key or api_key == "__CLEAR__":
+            # 将现有授权文件移入回收站备份归档，避免误执行硬删除
+            if HOME_DIR != ea._INIT_HOME_DIR:
+                trash_base = Path(HOME_DIR) / ".engine-accounts-trash"
+            elif _hub_config.HOME_DIR != ea._INIT_HOME_DIR:
+                trash_base = Path(_hub_config.HOME_DIR) / ".engine-accounts-trash"
+            else:
+                trash_base = ea._trash_root()
+            trash_dir = trash_base / "muse"
+            for rel_parts in (
+                (".config", "muse", "auth.json"),
+                (".muse", "auth.json"),
+                (".local", "share", "muse", "auth.json"),
+            ):
+                cand = target_home.joinpath(*rel_parts)
+                if cand.is_file():
+                    trash_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    try:
+                        os.chmod(trash_dir, 0o700)
+                    except OSError:
+                        pass
+                    archived = trash_dir / f"{account}-{int(time.time() * 1000)}-{secrets.token_hex(4)}-auth.json"
+                    shutil.move(str(cand), str(archived))
+                    try:
+                        os.chmod(archived, 0o600)
+                    except OSError:
+                        pass
+        else:
+            if len(api_key) > 4096 or not api_key.isprintable() or any(ch.isspace() for ch in api_key):
+                raise HTTPException(400, "Muse API Key 格式无效：仅允许单行无空白可打印字符")
+            sub_env = dict(os.environ, HOME=str(legacy_home))
+            sub_env = ea.environment(sub_env, "muse", account)
+            for env_key in ("XDG_CONFIG_HOME", "MUSE_AUTH_PATH", "MUSE_API_KEY", "META_API_KEY"):
+                sub_env.pop(env_key, None)
+            sub_env["HOME"] = str(target_home)
+            sub_env["MUSE_NO_AUTO_UPDATE"] = "1"
+
+            cli_saved = False
+            sub_env = cli_platform.ensure_runner_env(sub_env, default_home=target_home)
+            muse_bin = cli_platform.resolve_cli_binary(ENGINE_SPECS['muse']['binary'], env=sub_env)
+            if muse_bin:
+                proc = None
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cli_platform.prepare_subprocess_command([muse_bin,
+                        "auth",
+                        "set",
+                        "--api-key-stdin"], env=sub_env),
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        env=sub_env,
+                        **cli_platform.subprocess_kwargs(),
+                    )
+                    await asyncio.wait_for(
+                        proc.communicate((api_key + "\n").encode("utf-8")),
+                        timeout=8.0,
+                    )
+                    if proc.returncode == 0 and usage_core.inspect_muse_local_auth(target_home).get("logged_in"):
+                        cli_saved = True
+                except Exception:
+                    if proc is not None and proc.returncode is None:
+                        try:
+                            proc.kill()
+                            await proc.wait()
+                        except Exception:
+                            pass
+                    cli_saved = False
+
+            if not cli_saved:
+                # 若无网络或启动器尚未拉起，按 Muse 标准结构以 0600 权限原子落盘
+                auth_dir = target_home / ".config" / "muse"
+                auth_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                try:
+                    os.chmod(auth_dir, 0o700)
+                except OSError:
+                    pass
+                auth_file = auth_dir / "auth.json"
+                payload_bytes = (
+                    json.dumps(
+                        {"providers": {"meta": {"mechanism": "api_key", "api_key": api_key}}},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                tmp_file = auth_dir / f".auth.json.tmp.{secrets.token_hex(6)}"
+                fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, payload_bytes)
+                finally:
+                    os.close(fd)
+                os.replace(str(tmp_file), str(auth_file))
+                os.chmod(auth_file, 0o600)
+
+        ea.sync_engine(db, "muse")
+        runner.invalidate_auth_cache()
+        _invalidate_quota_caches()
+        engines = await runner.inspect_engines_status(force=True)
+        return {
+            "ok": True,
+            "account": account,
+            "muse_auth": usage_core.inspect_muse_local_auth(target_home),
+            "muse_config": inspect_muse_account_config(db, ea.active(db, "muse")),
+            "engine_accounts": ea.all_accounts(db),
+            "default_account_meta": gb.default_account_meta(db),
+            "engines": engines,
+        }
+
+    # --- Multi-Channel Custom URL + Key CRUD & Auto Model Fetch ---
+    @app.get("/api/custom-providers")
+    async def api_list_custom_providers() -> dict[str, Any]:
+        return {"custom_providers": await asyncio.to_thread(list_custom_providers, db, include_budget=True)}
+
+    @app.post("/api/providers/openai-official")
+    async def api_configure_official(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) - {"api_key", "default_exit", "remote_quota", *BUDGET_INPUT_FIELDS}:
+            raise HTTPException(status_code=400, detail="官方 API 地址和协议固定，不接受自定义参数")
+        try:
+            save_kwargs = {key: body[key] for key in BUDGET_INPUT_FIELDS if key in body}
+            # 请求体带 remote_quota 时才透传，未带则保留原配置。
+            if "remote_quota" in body:
+                save_kwargs["remote_quota"] = body.get("remote_quota")
+            await configure_official(db, exit_router, str(body.get("api_key") or ""),
+                                     str(body.get("default_exit") or "direct"), **save_kwargs)
+            try:
+                gb.sync_accounts(db, get_custom_provider(db, OFFICIAL_ID, include_secret=False))
+            finally:
+                await close_cli_pools()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        usage_gateways.invalidate()
+        quota_inspector.invalidate_cache()
+        runner.invalidate_auth_cache()
+        return {"ok": True, "custom_providers": list_custom_providers(db, include_budget=True),
+                "engines": await runner.inspect_engines_status(force=True), "gateway_bindings": gb.bindings(db),
+                "gateway_model_efforts": gb.public_model_efforts(db),
+                "default_account_meta": gb.default_account_meta(db)}
+
+    @app.post("/api/custom-providers/fetch-models")
+    async def api_fetch_custom_models(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        base_url = str(body.get("base_url") or "").strip()
+        api_key = str(body.get("api_key") or "").strip()
+        provider_id = str(body.get("provider_id") or "").strip()
+        if provider_id in (OFFICIAL_ID, OFFICIAL_ID.removeprefix("custom_")):
+            raise HTTPException(status_code=400, detail="请使用 OpenAI 官方 API 专用入口")
+        exit_id = str(body.get("default_exit") or "direct").strip()
+
+        if not api_key and provider_id:
+            existing = get_custom_provider(db, provider_id, include_secret=True)
+            if existing:
+                api_key = existing.get("api_key", "")
+                if not base_url:
+                    base_url = existing.get("base_url", "")
+
+        try:
+            check_gateway_destination(db, provider_id, base_url)
+            try:
+                models, model_metadata = await fetch_remote_models_with_meta(
+                    base_url=base_url,
+                    api_key=api_key,
+                    exit_router=exit_router,
+                    exit_id=exit_id,
+                )
+            except Exception:
+                # 兼容仍只替换 fetch_remote_models 的调用方：元数据嗅探失败时退回纯模型列表。
+                models = await fetch_remote_models(
+                    base_url=base_url,
+                    api_key=api_key,
+                    exit_router=exit_router,
+                    exit_id=exit_id,
+                )
+                model_metadata = {}
+            # If refreshing an already-saved provider, persist updated model list immediately
+            if provider_id:
+                existing = get_custom_provider(db, provider_id, include_secret=True)
+                if existing:
+                    saved = upsert_custom_provider(
+                        db=db,
+                        provider_id=provider_id,
+                        name=existing["name"],
+                        base_url=base_url or existing["base_url"],
+                        api_key=api_key,
+                        protocol=existing["protocol"],
+                        default_exit=exit_id or existing["default_exit"],
+                        models=models,
+                        default_model=existing.get("default_model") if existing.get("default_model") in models else (models[0] if models else ""),
+                        # 嗅探到有效元数据时随模型列表一并落盘，空结果保留旧值。
+                        **({'model_metadata': model_metadata} if model_metadata else {}),
+                    )
+                    try:
+                        gb.sync_accounts(db, saved)
+                    finally:
+                        await close_cli_pools()
+                    usage_gateways.invalidate()
+                    quota_inspector.invalidate_cache()
+                    runner.invalidate_auth_cache()
+            engines = await runner.inspect_engines_status(force=True) if provider_id else None
+            return {"ok": True, "models": models, "count": len(models), "engines": engines,
+                    "model_metadata": model_metadata,
+                    "gateway_bindings": gb.bindings(db), "gateway_model_efforts": gb.public_model_efforts(db),
+                    "default_account_meta": gb.default_account_meta(db)}
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/custom-providers")
+    async def api_save_custom_provider(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        allowed_fields = {"id", "name", "base_url", "api_key", "protocol", "default_exit", "default_model",
+                          "models", "cost_multiplier", "source", "gateway_meta", "remote_quota",
+                          "model_metadata", *BUDGET_INPUT_FIELDS}
+        if not isinstance(body, dict) or set(body) - allowed_fields:
+            raise HTTPException(status_code=400, detail="自定义渠道存在不支持的参数")
+        name = str(body.get("name") or "").strip()
+        base_url = str(body.get("base_url") or "").strip()
+        api_key = str(body.get("api_key") or "").strip()
+        protocol = str(body.get("protocol") or "openai").strip()
+        default_exit = str(body.get("default_exit") or "direct").strip()
+        provider_id = str(body.get("id") or "").strip()
+        if provider_id in (OFFICIAL_ID, OFFICIAL_ID.removeprefix("custom_")):
+            raise HTTPException(status_code=400, detail="请使用 OpenAI 官方 API 专用入口")
+        default_model = str(body.get("default_model") or "").strip()
+        models_in = body.get("models")
+
+        eff_key = api_key
+        if not eff_key and provider_id:
+            prev = get_custom_provider(db, provider_id, include_secret=True)
+            if prev:
+                eff_key = prev.get("api_key", "")
+
+        try:
+            check_gateway_destination(db, provider_id, base_url)
+            if provider_id:
+                normalized_id = 'custom_' + provider_id.removeprefix('custom_')
+                for bound_engine, _, _ in gb.find_bindings_for_provider(db, normalized_id):
+                    gb.validate_protocol(bound_engine, 'openai-responses' if protocol == 'codex' else protocol)
+            models_list: list[str] | None = None
+            sniffed_meta: dict[str, dict[str, Any]] = {}
+            if isinstance(models_in, list) and models_in:
+                models_list = [str(m).strip() for m in models_in if str(m).strip()]
+            elif eff_key and base_url:
+                try:
+                    models_list, sniffed_meta = await fetch_remote_models_with_meta(
+                        base_url=base_url,
+                        api_key=eff_key,
+                        exit_router=exit_router,
+                        exit_id=default_exit,
+                    )
+                except Exception:
+                    # 元数据嗅探失败时退回纯模型列表，保持对旧调用钩子的兼容。
+                    try:
+                        models_list = await fetch_remote_models(
+                            base_url=base_url,
+                            api_key=eff_key,
+                            exit_router=exit_router,
+                            exit_id=default_exit,
+                        )
+                    except Exception:
+                        models_list = []
+
+            # 远端额度与模型元数据：提交了显式值就透传（None 表示清空），否则用拉取结果补充元数据。
+            extra_kwargs: dict[str, Any] = {}
+            if 'remote_quota' in body:
+                extra_kwargs['remote_quota'] = body.get('remote_quota')
+            if 'model_metadata' in body:
+                extra_kwargs['model_metadata'] = body.get('model_metadata')
+            elif sniffed_meta:
+                extra_kwargs['model_metadata'] = sniffed_meta
+
+            saved = upsert_custom_provider(
+                db=db,
+                name=name,
+                base_url=base_url,
+                api_key=api_key,
+                protocol=protocol,
+                default_exit=default_exit,
+                cost_multiplier=body.get("cost_multiplier"),
+                models=models_list,
+                default_model=default_model,
+                provider_id=provider_id,
+                **extra_kwargs,
+                **{key: body[key] for key in BUDGET_INPUT_FIELDS if key in body},
+            )
+            try:
+                if provider_id:
+                    gb.sync_accounts(db, saved)
+            finally:
+                await close_cli_pools()
+            usage_gateways.invalidate()
+            quota_inspector.invalidate_cache()
+            runner.invalidate_auth_cache()
+            engines = await runner.inspect_engines_status(force=True)
+            return {
+                "ok": True,
+                "provider": saved,
+                "gateway_bindings": gb.bindings(db),
+                "gateway_model_efforts": gb.public_model_efforts(db),
+                "default_account_meta": gb.default_account_meta(db),
+                "custom_providers": list_custom_providers(db, include_budget=True),
+                "engines": engines,
+            }
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+
+    @app.post("/api/custom-providers/{provider_id}/budget")
+    async def api_save_provider_budget(provider_id: str, request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) - set(BUDGET_INPUT_FIELDS):
+            raise HTTPException(status_code=400, detail="仅接受每日费用限额、累计费用限额及累计限额起算时间")
+        try:
+            if not set_provider_budget(db, provider_id, **body):
+                raise HTTPException(status_code=404, detail="API 渠道不存在或尚未配置")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await close_cli_pools()
+        usage_gateways.invalidate()
+        quota_inspector.invalidate_cache()
+        providers = await asyncio.to_thread(list_custom_providers, db, include_budget=True)
+        return {"ok": True, "custom_providers": providers,
+                "budget": next((p['budget'] for p in providers if p['id'] == provider_id), None)}
+
+    @app.delete("/api/custom-providers/{provider_id}")
+    async def api_delete_custom_provider(provider_id: str) -> dict[str, Any]:
+        try:
+            affected, ui_prefs = gb.unbind_provider(db, provider_id, with_prefs=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        deleted = delete_custom_provider(db, provider_id)
+        await close_cli_pools()
+        usage_gateways.invalidate()
+        quota_inspector.invalidate_cache()
+        runner.invalidate_auth_cache()
+        for engine in affected:
+            runner.broadcast_global(dict(type='engine_account_changed', engine=engine, group=ea.accounts(db, engine)))
+        engines = await runner.inspect_engines_status(force=True)
+        result = {
+            "ok": deleted,
+            "custom_providers": list_custom_providers(db, include_secret=False),
+            "engine_accounts": ea.all_accounts(db),
+            "gateway_bindings": gb.bindings(db),
+            "gateway_model_efforts": gb.public_model_efforts(db),
+            "default_account_meta": gb.default_account_meta(db),
+            "engines": engines,
+        }
+        if ui_prefs is not None:
+            runner.broadcast_global(dict(type='ui_prefs_updated', ui_prefs=ui_prefs))
+            result["ui_prefs"] = ui_prefs
+        return result
+
+    @app.post("/api/pty/exit")
+    async def api_set_pty_exit(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        eid = str(body.get("exit_id") or "direct").strip()
+        if eid == "auto" or eid not in DEFAULT_EXITS:
+            eid = "direct"
+        exit_router.pty_exit_id = eid
+        probe = await exit_router.probe_exit(eid, force=False)
+        return {"ok": True, "pty_exit_id": eid, "probe": probe}
+
+    async def _workbench_call(func, *args):
+        try:
+            return await asyncio.to_thread(func, *args)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get('/api/rules')
+    async def api_rules(workspace_dir: str = ''):
+        return await _workbench_call(workbench.inspect_rules_bundle, workspace_dir, _registered_workspaces())
+
+    @app.post('/api/rules')
+    async def api_save_rules(body: RulesUpdate):
+        return await _workbench_call(workbench.save_rules_content, body.scope, body.content, body.workspace_dir,
+                                     _registered_workspaces(), body.workspace_mode)
+
+    @app.get('/api/workspaces/browse')
+    async def api_workspace_browse(path: str = '', show_hidden: bool = False, limit: int = 300):
+        return await _workbench_call(workbench.browse_host_directories, path, _registered_workspaces(), show_hidden, limit)
+
+    @app.post('/api/workspaces/mkdir')
+    async def api_workspace_mkdir(body: WorkspaceDirectoryCreate):
+        return await _workbench_call(workbench.create_browsed_directory, body.parent_path, body.name)
+
+    @app.get('/api/workspaces/files')
+    async def api_workspace_files(workspace_dir: str = '', q: str = '', limit: int = 40):
+        try:
+            return {'files': await workbench.search_workspace_files(workspace_dir, _registered_workspaces(), q, limit)}
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get('/api/workspaces/git-diff')
+    async def api_workspace_git(workspace_dir: str = '', file: str = ''):
+        return await _workbench_call(workbench.inspect_workspace_git, workspace_dir, _registered_workspaces(), file)
+
+    @app.post('/api/workspaces/worktree')
+    async def api_workspace_worktree(body: WorktreeCreate):
+        info = await _workbench_call(workbench.create_git_worktree, body.workspace_dir, _registered_workspaces(), body.label)
+        if body.register_workspace:
+            item = dict(id='wt_' + info['branch'].split('-')[-1], name=info['name'], path=info['worktree_path'], description='Git 工作树')
+            db.set_setting('custom_workspaces', [*(db.get_setting('custom_workspaces') or []), item])
+            workspace_git_cache.pop(item['path'], None)
+        return dict(info, workspaces=_merged_workspaces())
+
+    @app.get('/api/subagents/harnesses')
+    async def api_subagents():
+        from .subagent_harness import list_available_harnesses
+        return {'harnesses': await _workbench_call(list_available_harnesses, db)}
+
+    @app.post("/api/workspaces")
+    async def api_add_workspace(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        raw_path = str(body.get("path") or "").strip()
+        name = str(body.get("name") or "").strip()
+        if not raw_path:
+            raise HTTPException(status_code=400, detail="请输入文件夹名称或服务器绝对路径")
+        if raw_path.startswith("/"):
+            p = Path(raw_path).resolve()
+        else:
+            # 允许直接输入文件夹名，在默认 workspaces 根目录下自动创建独立项目空间
+            clean_rel = raw_path.strip("/\\").replace("..", "").strip()
+            if not clean_rel or "/" in clean_rel or "\\" in clean_rel:
+                raise HTTPException(status_code=400, detail="文件夹名称不合法，或请输入以 / 开头的绝对路径")
+            p = (WORKSPACES_ROOT / clean_rel).resolve()
+            if not p.is_relative_to(WORKSPACES_ROOT.resolve()):
+                raise HTTPException(status_code=400, detail="路径越界")
+        try:
+            p = workbench.validate_workspace_target(p)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            ensure_workspace(p)
+        except (PermissionError, OSError) as exc:
+            raise HTTPException(status_code=400, detail='目标目录无写入或创建权限') from exc
+        workspace_git_cache.pop(str(p), None)
+        for dw in DEFAULT_WORKSPACES:
+            if Path(dw["path"]).resolve() == p:
+                return {"workspaces": _merged_workspaces(), "added": dw}
+        custom = db.get_setting("custom_workspaces") or []
+        item = {
+            "id": f"ws_{int(time.time())}",
+            "name": name or p.name or str(p),
+            "path": str(p),
+            "description": "自定义工作目录",
+        }
+        custom = [x for x in custom if isinstance(x, dict) and x.get("path") != str(p)]
+        custom.append(item)
+        db.set_setting("custom_workspaces", custom)
+        return {"workspaces": _merged_workspaces(), "added": item}
+
+    def require_thread_history():
+        if not db.get_setting('thread_history_enabled', True):
+            raise HTTPException(404, '云端历史功能未启用')
+
+    @app.post('/api/history/resolve')
+    async def resolve_history(request: Request, response: Response):
+        require_thread_history()
+        response.headers['Cache-Control'] = 'private, no-store'
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(400, '请输入有效 JSON')
+        return await asyncio.to_thread(thread_history.resolve, db, body.get('ids') if isinstance(body, dict) else None)
+
+    @app.get('/api/history/search')
+    async def search_thread_history(q: str, response: Response):
+        require_thread_history()
+        response.headers['Cache-Control'] = 'private, no-store'
+        return await asyncio.to_thread(thread_history.search, db, q)
+
+    @app.get('/api/threads/{thread_id}/reference')
+    async def preview_thread_reference(thread_id: str, response: Response, before: int | None = None):
+        response.headers['Cache-Control'] = 'private, no-store'
+        if before is not None and not 0 < before < 2**63:
+            raise HTTPException(400, '分页编号无效')
+        return await asyncio.to_thread(thread_history.preview, db, thread_id, before)
+
+    @app.get('/api/inbox')
+    async def api_inbox(limit: int = 120):
+        return await asyncio.to_thread(inbox_core.build_inbox_summary, db, runner, max(1, limit))
+
+    @app.post('/api/inbox/ack')
+    async def api_inbox_ack(body: dict):
+        items = body.get('items', [body])
+        if (not isinstance(items, list)
+                or any(not isinstance(item, dict) or not isinstance(item.get('thread_id'), str)
+                       or 'message_id' not in item
+                       or (item['message_id'] is not None and type(item['message_id']) is not int)
+                       for item in items)
+                or type(body.get('mark_read', False)) is not bool):
+            raise HTTPException(422, '请提供会话和消息编号')
+        await asyncio.to_thread(db.ack_inbox, {item['thread_id']: item['message_id'] for item in items}, body.get('mark_read', False))
+        snapshots.clear()
+        runner.broadcast_global({'type': 'inbox_updated'})
+        summary = await asyncio.to_thread(inbox_core.build_inbox_summary, db, runner, 0)
+        return {'ok': True, 'counts': summary['counts'], 'acks': summary['acks']}
+
+    @app.post('/api/inbox/manual-confirm')
+    async def api_inbox_manual_confirm(body: dict):
+        thread_id = body.get('thread_id')
+        enabled = body.get('enabled')
+        if not isinstance(thread_id, str) or not thread_id.strip() or type(enabled) is not bool:
+            raise HTTPException(422, '请提供会话编号和布尔状态')
+        thread_id = thread_id.strip()
+        updated = await asyncio.to_thread(db.set_manual_confirm, thread_id, enabled)
+        if updated is None:
+            raise HTTPException(404, '对话不存在')
+        enriched = _enrich_thread(runner, updated)
+        inbox_core.decorate(db, [enriched])
+        snapshots.clear()
+        runner.broadcast_global({'type': 'thread_state', 'thread': enriched})
+        runner.broadcast_global({'type': 'inbox_updated'})
+        summary = await asyncio.to_thread(inbox_core.build_inbox_summary, db, runner, 0)
+        return {'ok': True, 'thread': enriched, 'manual_confirm': enabled, 'counts': summary['counts']}
+
+    # --- 常驻主动任务 Dots 全套 REST 路由 ---
+    def _require_dots() -> Any:
+        """获取或惰性初始化常驻主动任务管理器并挂载至 app.state.dots。"""
+        nonlocal dots_mgr
+        current = getattr(app.state, "dots", None) or dots_mgr
+        if current is not None:
+            return current
+        try:
+            from .proactive_dots import ProactiveDotsManager
+            dots_mgr = ProactiveDotsManager(db=db, runner=runner)
+            app.state.dots = dots_mgr
+            control.dots = dots_mgr
+            return dots_mgr
+        except Exception as exc:
+            raise HTTPException(503, f"常驻主动任务模块暂不可用: {exc}") from exc
+
+    @app.get("/api/dots")
+    async def api_dots_list() -> dict[str, Any]:
+        d = _require_dots()
+        return {"ok": True, "tasks": d.list_tasks(), "summary": d.public_summary()}
+
+    @app.post("/api/dots")
+    async def api_dots_create(request: Request) -> dict[str, Any]:
+        d = _require_dots()
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "请输入有效 JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(400, "常驻任务参数必须为对象")
+        try:
+            task = d.create_task(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        summary = d.public_summary()
+        runner.broadcast_global({"type": "dots_updated", "summary": summary, "task_id": task.get("id")})
+        return {"ok": True, "task": task, "summary": summary}
+
+    @app.put("/api/dots/{task_id}")
+    @app.patch("/api/dots/{task_id}")
+    async def api_dots_update(task_id: str, request: Request) -> dict[str, Any]:
+        d = _require_dots()
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "请输入有效 JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(400, "常驻任务参数必须为对象")
+        try:
+            task = d.update_task(task_id, body)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        summary = d.public_summary()
+        runner.broadcast_global({"type": "dots_updated", "summary": summary, "task_id": task_id})
+        return {"ok": True, "task": task, "summary": summary}
+
+    @app.delete("/api/dots/{task_id}")
+    async def api_dots_delete(task_id: str) -> dict[str, Any]:
+        d = _require_dots()
+        ok = d.delete_task(task_id)
+        if not ok:
+            raise HTTPException(404, "常驻任务不存在")
+        summary = d.public_summary()
+        runner.broadcast_global({"type": "dots_updated", "summary": summary, "task_id": task_id})
+        return {"ok": True, "summary": summary}
+
+    @app.post("/api/dots/{task_id}/run-now")
+    async def api_dots_run_now(task_id: str) -> dict[str, Any]:
+        d = _require_dots()
+        try:
+            res = await d.trigger_task_now(task_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        summary = d.public_summary()
+        runner.broadcast_global({"type": "dots_updated", "summary": summary, "task_id": task_id})
+        return dict(res, summary=summary)
+
+    @app.get("/api/dots/{task_id}/runs")
+    async def api_dots_runs(task_id: str, limit: int = 20) -> dict[str, Any]:
+        d = _require_dots()
+        if not d.get_task(task_id):
+            raise HTTPException(404, "常驻任务不存在")
+        safe_limit = max(1, min(200, int(limit)))
+        return {"ok": True, "task_id": task_id, "runs": d.list_runs(task_id, limit=safe_limit)}
+
+    @app.get("/api/threads")
+    async def api_list_threads() -> dict[str, Any]:
+        threads = (await asyncio.to_thread(threads_snapshot))[0]
+        return {"threads": threads}
+
+    @app.post('/api/threads/{thread_id}/regenerate-title')
+    async def api_regenerate_thread_title(thread_id: str, body: dict | None = Body(None)):
+        from . import thread_titles
+
+        body = body or {}
+        force = body.get('force', True)
+        if not isinstance(force, bool):
+            raise HTTPException(400, 'force 必须为布尔值')
+        try:
+            return await thread_titles.regenerate_thread_title(
+                db, exit_router, runner, thread_id, engine=_clean_title_engine(body.get('engine')) or None,
+                model=_clean_title_model(body.get('model')) or None, force=force,
+            )
+        except ValueError as exc:
+            if '不存在' in str(exc):
+                raise HTTPException(404, '对话不存在') from exc
+            if '暂无' in str(exc):
+                raise HTTPException(400, '该对话暂无可总结的消息内容') from exc
+            raise HTTPException(400, '无法按当前参数生成对话标题') from exc
+        except thread_titles._TitleFailure as exc:
+            raise HTTPException(502, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(502, '标题生成服务暂时不可用') from exc
+
+    @app.post('/api/threads/regenerate-titles-batch')
+    async def api_regenerate_titles_batch(body: dict | None = Body(None)):
+        from . import thread_titles
+
+        body = body or {}
+        scope = body.get('scope', 'non_manual')
+        if scope not in ('heuristic', 'non_manual', 'all'):
+            raise HTTPException(400, '标题筛选范围无效')
+        limit = body.get('limit', 20)
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise HTTPException(400, 'limit 必须为整数')
+        thread_ids = body.get('thread_ids')
+        if thread_ids is not None:
+            if not isinstance(thread_ids, list):
+                raise HTTPException(400, '会话编号必须为列表')
+            thread_ids = _clean_unique_ids(thread_ids, 64, 50)
+        try:
+            return await thread_titles.regenerate_titles_batch(
+                db, exit_router, runner, thread_ids=thread_ids, scope=scope, limit=max(1, min(50, limit)),
+                engine=_clean_title_engine(body.get('engine')) or None,
+                model=_clean_title_model(body.get('model')) or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, '无法按当前参数批量生成对话标题') from exc
+        except thread_titles._TitleFailure as exc:
+            raise HTTPException(502, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(502, '标题生成服务暂时不可用') from exc
+
+    @app.post("/api/threads")
+    async def api_create_thread(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        engine = str(body.get('preferred_engine') or body.get('engine') or 'agy').strip()
+        _validate_main_engine(engine)
+        t = db.create_thread(
+            **_choice_patch(body),
+            title=str(body.get("title") or "新对话"),
+            workspace_dir=body.get("workspace_dir"),
+            preferred_engine=engine,
+            preferred_model=str(body.get("preferred_model") or ""),
+            preferred_effort=str(body.get("preferred_effort") or ""),
+            preferred_exit=str(body.get("preferred_exit") or "auto"),
+            permission_mode=_permission_mode(body.get("permission_mode")),
+        )
+        return {"thread": _enrich_thread(runner, t), "messages": []}
+
+    @app.post('/api/threads/{thread_id}/messages/{msg_id}/fork')
+    async def fork_conversation(thread_id: str, msg_id: int):
+        try:
+            thread = _enrich_thread(runner, db.fork_thread(thread_id, msg_id))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        runner.broadcast_global(dict(type='thread_state', thread=thread))
+        return dict(thread=thread)
+
+    @app.get('/api/threads/{thread_id}/usage')
+    async def thread_usage(thread_id: str):
+        if not db.get_thread(thread_id):
+            raise HTTPException(404, '对话不存在')
+        return db.thread_reported_usage(thread_id)
+
+    @app.get('/api/slash-commands')
+    async def slash_catalog(engine: str, workspace_dir: str = ''):
+        if engine not in ENGINE_SPECS and not (engine.startswith('custom_') and get_custom_provider(db,engine)):
+            raise HTTPException(400,'未知引擎')
+        try:
+            workspace = workbench.resolve_allowed_workspace(workspace_dir, _registered_workspaces())
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise HTTPException(400,'工作区路径无效') from exc
+        return await asyncio.to_thread(slash_commands.catalog, slash_commands.scope(db, engine, workspace))
+
+    @app.post('/api/threads/{thread_id}/compact')
+    async def compact_thread(thread_id: str, body: dict | None = Body(default=None)):
+        options = body or {}
+        for key, kind in [('engine',str), ('instructions',str), ('fallback_web',bool)]:
+            if key in options and not isinstance(options[key],kind):
+                raise HTTPException(422, f'{key} 类型无效')
+        thread = db.get_thread(thread_id)
+        _reject_custom_main_engine((options.get('engine') or (thread or {}).get('last_engine') or (thread or {}).get('preferred_engine') or '').strip())
+        return await slash_commands.compact(db, runner, thread_id, options)
+
+    @app.get("/api/threads/{thread_id}")
+    async def api_get_thread(thread_id: str, response: Response, peek: int = 0, known_version: str = '', page: int = 0, before: int | None = None, slim: str = '') -> dict[str, Any]:
+        detail = await cached_detail('thread', thread_id, page, before, slim == '1', known_version, peek)
+        if not detail:
+            raise HTTPException(status_code=404, detail="对话不存在")
+        if 'version' not in detail:
+            response.headers['X-TailAI-Live-Stamp'] = live_detail_stamp(thread_id, page, before, slim == '1', detail['compaction_status'])
+        return detail
+
+    @app.get('/api/threads/{thread_id}/cli-diagnostics')
+    async def api_thread_cli_diagnostics(thread_id: str, anomaly: str = ''):
+        if not db.get_thread(thread_id):
+            raise HTTPException(404, '对话不存在')
+        result = cli_powertools.inspect_cli_session_diagnostics(db, thread_id=thread_id)
+        if anomaly:
+            result['matching_steps'] = [step for step in result.get('steps', []) if anomaly in step.get('anomalies', [])]
+        return result
+
+    @app.get('/api/threads/{thread_id}/messages/{message_id}/subagents')
+    async def api_message_subagents(thread_id: str, message_id: int):
+        if not db.message_exists(thread_id, message_id):
+            raise HTTPException(404, '消息不存在')
+        return dict(ok=True, runs=db.list_subagent_runs_for_message(thread_id, message_id))
+
+    @app.get('/api/subagents/runs/{run_id}')
+    async def api_subagent_run(run_id: str):
+        run = db.get_subagent_run(run_id)
+        if run is None:
+            raise HTTPException(404, '子对话不存在')
+        return dict(ok=True, run=run)
+
+    @app.get('/api/subagents/runs/{run_id}/diff')
+    async def api_subagent_run_diff(run_id: str, path: str = ''):
+        run = db.get_subagent_run(run_id)
+        if run is None:
+            raise HTTPException(404, '子对话不存在')
+        changes = run.get('file_changes') or []
+        if changes:
+            from . import subagent_snapshot
+            diff_text = subagent_snapshot.inspect_run_change(changes, path)
+        else:
+            diff_text = run.get('diff_excerpt') or ''
+        return dict(ok=True, run_id=run_id, path=path, diff=diff_text)
+
+    @app.post('/api/subagents/runs/{run_id}/revert-file')
+    async def api_subagent_revert_file(run_id: str, body: dict = Body(...)):
+        path = str(body.get('path') or '').strip()
+        if not path:
+            raise HTTPException(422, '文件路径不能为空')
+        internal_run = db.get_subagent_run(run_id, include_internal=True)
+        if internal_run is None:
+            raise HTTPException(404, '子对话不存在')
+        if internal_run.get('status') == 'running':
+            raise HTTPException(409, '子代理仍在执行中，请等待结束后再回滚文件')
+        from . import subagent_snapshot
+        workspace = internal_run['workspace_dir']
+        item = next((item for item in internal_run.get('file_changes') or [] if item.get('path') == path), None)
+        if item is None:
+            raise HTTPException(404, '未找到该文件的本轮变更记录')
+        lock_root = subagent_snapshot.default_storage_root('subagent_locks', db, workspace)
+
+        def revert_locked():
+            if subagent_snapshot.is_workspace_write_locked(workspace, lock_root, target_paths=[path]):
+                raise ValueError('当前文件有写任务正在执行，暂不可回滚')
+            # 检查后仍须持有目标文件的锁，避免新写任务在回滚前抢入。
+            with subagent_snapshot.acquire_workspace_write_lock(workspace, run_id, lock_root, allowed_paths=[path]):
+                return subagent_snapshot.revert_single_file(workspace, item)
+
+        try:
+            res = await asyncio.to_thread(revert_locked)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not res.get('ok'):
+            raise HTTPException(409, res.get('error') or res.get('message') or '单文件回滚失败')
+        updated = db.mark_subagent_file_reverted(run_id, path)
+        return dict(ok=True, result=res, run=updated)
+
+    @app.post('/api/subagents/runs/{run_id}/checkpoint-stop')
+    async def api_subagent_checkpoint_stop(run_id: str, request: Request):
+        """通知运行中的子代理温和收口，保留已产生变更并交回主审复核。"""
+        raw_body = await request.body()
+        if raw_body and raw_body.strip():
+            try:
+                body = json.loads(raw_body)
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(400, '请求体不是有效 JSON') from exc
+            if not isinstance(body, dict):
+                raise HTTPException(400, '请求体必须为 JSON 对象')
+        else:
+            body = {}
+        note = str(body.get('note') or '').strip()[:400]
+        internal_run = db.get_subagent_run(run_id, include_internal=True)
+        if internal_run is None:
+            raise HTTPException(404, '子对话不存在')
+        if internal_run.get('status') != 'running':
+            raise HTTPException(409, '子代理已结束，无需中途收口')
+        from . import subagent_harness
+        subagent_harness.write_subagent_signal(
+            run_id, 'checkpoint_stop', note=note,
+            thread_id=str(internal_run.get('thread_id') or ''), db=db,
+        )
+        return {'ok': True, 'run_id': run_id, 'action': 'checkpoint_stop', 'note': note}
+
+    def _load_slim_thread_trace(tid, mid):
+        trace = db.message_trace(tid, mid)
+        if trace is not None:
+            if trace.get('subagent_runs'):
+                trace['subagent_runs'] = [_slim_subagent_run(run) for run in trace['subagent_runs']]
+            else:
+                trace.pop('subagent_runs', None)
+        return trace
+
+    @app.get('/api/threads/{thread_id}/messages/{message_id}/trace')
+    async def api_thread_trace(thread_id: str, message_id: int):
+        trace = await asyncio.to_thread(_load_slim_thread_trace, thread_id, message_id)
+        if trace is None:
+            raise HTTPException(404, '消息不存在')
+        return dict(ok=True, **trace)
+
+    @app.post('/api/threads/{thread_id}/read')
+    async def api_read_thread(thread_id: str):
+        thread = db.mark_thread_read(thread_id)
+        if not thread:
+            raise HTTPException(404, '对话不存在')
+        runner.broadcast_global(dict(type='thread_read', thread_id=thread_id))
+        return dict(ok=True, thread=_enrich_thread(runner, thread))
+
+    @app.patch("/api/threads/{thread_id}")
+    async def api_patch_thread(thread_id: str, request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if 'pinned' in body and body['pinned'] not in (0, 1):
+            raise HTTPException(400, 'pinned 必须为 0 或 1')
+        if body.get('preferred_engine'):
+            _validate_main_engine(str(body['preferred_engine']).strip())
+        policy = _choice_patch(body)
+        if 'preferred_account_mode' in policy:
+            original = require_thread(thread_id)
+            try:
+                engine = body.get('preferred_engine') or original['preferred_engine']
+                model = body.get('preferred_model', original['preferred_model'])
+                selected = gb.resolve_main_account(db, engine, model, policy['preferred_account_mode'],
+                                                   policy['preferred_account'])
+                gb.validate_main_effort(db, engine, model, body.get('preferred_effort'), selected)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        elif body.get('preferred_engine'):
+            previous = require_thread(thread_id)
+            if previous['preferred_engine'] != body['preferred_engine']:
+                policy.update(preferred_account_mode='', preferred_account='')
+        title = body.get('title')
+        rename = {'title': title.strip(), 'title_source': 'manual'} if isinstance(title, str) and title.strip() else {}
+        # 元数据变更（置顶/取消置顶、重命名、偏好与目录切换）不刷新 updated_at，避免打乱对话时间排序。
+        updated = db.update_thread(
+            thread_id,
+            touch_updated_at=False,
+            **rename, **policy,
+            workspace_dir=body.get("workspace_dir"),
+            preferred_engine=body.get("preferred_engine"),
+            preferred_model=body.get("preferred_model"),
+            preferred_effort=body.get("preferred_effort"),
+            preferred_exit=body.get("preferred_exit"),
+            permission_mode=_permission_mode(body["permission_mode"]) if "permission_mode" in body else None,
+            pinned=body.get("pinned"),
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="对话不存在")
+        enriched = _enrich_thread(runner, updated)
+        if policy or any(key in body for key in ('preferred_engine','preferred_model','preferred_effort')):
+            runner.broadcast_global(dict(type='thread_state', thread_id=thread_id, thread=enriched))
+        return {"thread": enriched}
+
+    @app.delete("/api/threads/{thread_id}")
+    async def api_delete_thread(thread_id: str) -> dict[str, Any]:
+        if hasattr(runner, 'clear_queued_turns'):
+            runner.clear_queued_turns(thread_id, cleanup_files=True)
+        if runner.is_running(thread_id):
+            await runner.stop_turn(thread_id)
+        ok = db.delete_thread(thread_id)
+        return {"ok": ok}
+
+    @app.post("/api/threads/{thread_id}/messages")
+    @app.post("/api/threads/{thread_id}/send-with-files")
+    @app.post("/api/threads/{thread_id}/send")
+    async def api_send_message(thread_id: str, request: Request) -> dict[str, Any]:
+        importing = request.url.path.endswith("/send-with-files")
+        body = await read_attachment_request(request) if importing else await request.json()
+        if 'native_slash' in body and not isinstance(body['native_slash'],bool):
+            raise HTTPException(422,'native_slash 应为布尔值')
+        mode = str(body.get('mode') or '').strip().lower()
+        if mode not in ('', 'start', 'queue', 'steer', 'interrupt'):
+            raise HTTPException(400, f'不支持的发送模式: {mode}')
+        new_thread = thread_id == 'new'
+        if mode == 'interrupt' and new_thread:
+            raise HTTPException(409, '没有可软打断的会话')
+        text = str(body.get("text") or "").strip()
+        if 'thread_reference' in body:
+            text = await asyncio.to_thread(thread_history.attach_reference, db, text, body['thread_reference'])
+        if not text and not importing:
+            raise HTTPException(status_code=400, detail="消息内容不能为空")
+        thread = {} if new_thread else await asyncio.to_thread(require_thread, thread_id)
+        engine = str(body.get('engine') or thread.get('preferred_engine') or 'agy').strip()
+        _validate_main_engine(engine)
+        same_engine = engine == thread.get('preferred_engine')
+        model = str(body.get('model', thread.get('preferred_model') if same_engine else '') or '').strip()
+        effort = str(body.get('effort', thread.get('preferred_effort') if same_engine else '') or '').strip()
+        exit_choice = str(body.get('exit_id') or thread.get('preferred_exit') or 'auto').strip()
+        permission_mode = _permission_mode(body.get('permission_mode', thread.get('permission_mode')))
+        policy = _choice_patch(body, sending=True)
+        if 'subagent_override' in policy:
+            body = dict(body, subagent_override=policy['subagent_override'])
+        workspace_dir = body.get("workspace_dir")
+
+        if mode == 'steer' and new_thread:
+            raise HTTPException(409, '没有可追加的当前轮')
+        if new_thread:
+            create_options = dict(
+                **policy, workspace_dir=workspace_dir, preferred_engine=engine, preferred_model=model,
+                preferred_effort=effort, preferred_exit=exit_choice, permission_mode=permission_mode,
+            )
+            raw_cid = body.get("client_thread_id")
+            if isinstance(raw_cid, str):
+                cid = raw_cid.strip().lower()
+                if re.fullmatch(r'[0-9a-f]{12}', cid):
+                    create_options['thread_id'] = cid
+            thread = await asyncio.to_thread(db.create_thread, **create_options)
+            thread_id = thread['id']
+        elif 'subagent_override' in policy and mode != 'steer' and thread.get('subagent_override') != policy['subagent_override']:
+            thread = await asyncio.to_thread(db.update_thread, thread_id, touch_updated_at=False,
+                                             subagent_override=policy['subagent_override'])
+        had_manual = False if new_thread else thread_id in await asyncio.to_thread(db.get_manual_confirms)
+        folder = None
+        attachments = []
+        if importing:
+            thread = await asyncio.to_thread(db.get_thread, thread_id)
+            if not thread:
+                raise HTTPException(404, '会话不存在')
+            if mode in ('', 'start') and runner.is_running(thread_id):
+                raise HTTPException(409, '当前会话正在运行')
+            ws = Path(thread['workspace_dir'] if mode == 'steer' else workspace_dir or thread['workspace_dir'])
+            ensure_workspace(ws)
+            try:
+                folder, attachments = await asyncio.to_thread(save_attachments, ws, body.get('attachments'))
+            except Exception:
+                if new_thread:
+                    await asyncio.to_thread(db.delete_thread, thread_id)
+                raise
+            text = text or '请查看附件。'
+            if mode not in ('', 'start', 'interrupt'):
+                workspace_dir = str(ws)
+        try:
+            options = dict(
+                **({'native_slash': True} if body.get('native_slash') else {}),
+                thread_id=thread_id,
+                user_text=text,
+                **_subagent_options(body, thread),
+                attachments=attachments,
+                engine=engine,
+                model=model,
+                effort=effort,
+                exit_choice=exit_choice,
+                permission_mode=permission_mode,
+                workspace_dir=workspace_dir,
+            )
+            if mode == 'queue':
+                started = await runner.enqueue_turn(**options, attachment_folders=[str(folder)] if folder else [])
+            elif mode == 'steer':
+                started = runner.steer_turn(thread_id, body.get('turn_id'), body.get('request_id'), text, attachments)
+            elif mode == 'interrupt':
+                started = await runner.interrupt_and_continue(expected_turn_id=body.get('turn_id'), **options)
+            else:
+                started = await runner.start_turn(
+                    **options,
+                    preloaded_thread=thread if new_thread and not importing else None,
+                    is_new_thread=bool(new_thread),
+                )
+            if mode != 'steer' or attachments == started['instruction']['attachments']:
+                folder = None
+            if had_manual:
+                await asyncio.to_thread(db.clear_manual_confirm, thread_id)
+                snapshots.clear()
+                runner.broadcast_global({'type': 'inbox_updated'})
+            return started
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        finally:
+            if folder is not None:
+                shutil.rmtree(folder, ignore_errors=True)
+
+    def require_thread(thread_id):
+        thread = db.get_thread(thread_id)
+        if not thread:
+            raise HTTPException(404, '会话不存在')
+        return thread
+
+    @app.post('/api/threads/{thread_id}/question-response')
+    async def api_question_response(thread_id: str, body: dict | None = None):
+        # 跨槽检查与发送入口一致，旧槽不得抢占仍归新槽管理的会话。
+        foreign_slot = await asyncio.to_thread(_foreign_active_slot, db, runner, thread_id)
+        if foreign_slot:
+            raise HTTPException(503, '当前会话由其他活跃槽位处理，请稍后重试',
+                                headers={'X-TailAI-Draining': '1'})
+        thread = require_thread(thread_id)
+        body = body if isinstance(body, dict) else {}
+        question_id = str(body.get('question_id') or '').strip()
+        if not question_id:
+            raise HTTPException(400, 'question_id 不能为空')
+        action = str(body.get('action') or 'submit').strip()
+        answers = body.get('answers') if isinstance(body.get('answers'), dict) else None
+        note = str(body.get('note') or '')
+        control = runner._controls.get(thread_id)
+        if control is not None and control.pending_question is not None:
+            try:
+                return runner.respond_pending_question(thread_id, question_id, action, answers, note)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            except (KeyError, LookupError) as exc:
+                raise HTTPException(409, str(exc)) from exc
+
+        followup = await asyncio.to_thread(runner.followup_question_for_thread, thread)
+        if not followup or str(followup.get('id')) != question_id:
+            raise HTTPException(409, '该提问已过期或已处理')
+        try:
+            cleaned_answers, cleaned_note = interactive_questions.validate_question_submission(
+                followup, action, answers, note)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if action in ('skip', 'decline', 'cancel'):
+            runner.dismiss_followup_question(thread_id, followup['message_id'])
+            message_id = followup['message_id']
+            runner._broadcast(thread_id, dict(
+                type='turn_question', thread_id=thread_id, message_id=message_id,
+                awaiting_input=False, pending_question=None, event=action))
+            fresh = _enrich_thread(runner, thread)
+            runner.broadcast_global(dict(type='thread_state', thread_id=thread_id, thread=fresh))
+            return dict(ok=True, mode='followup', action=action, summary='已跳过提问')
+
+        answer_text = interactive_questions.format_followup_answer_text(
+            followup, cleaned_answers, cleaned_note)
+        try:
+            await runner.start_turn(
+                **_subagent_options({}, thread),
+                thread_id=thread_id,
+                user_text=answer_text,
+                engine=str(thread.get('preferred_engine') or 'agy'),
+                model=str(thread.get('preferred_model') or ''),
+                effort=str(thread.get('preferred_effort') or ''),
+                exit_choice=str(thread.get('preferred_exit') or 'auto'),
+                permission_mode=str(thread.get('permission_mode') or 'auto'),
+                workspace_dir=thread.get('workspace_dir'),
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400 if isinstance(exc, ValueError) else 409, str(exc)) from exc
+        runner.dismiss_followup_question(thread_id, followup['message_id'])
+        return dict(ok=True, mode='followup', action='submit',
+                    summary=interactive_questions.summarize_question_answers(
+                        followup, 'submit', cleaned_answers, cleaned_note),
+                    answer_text=answer_text, started=True)
+
+    @app.get('/api/threads/{thread_id}/messages/{mid}/instructions/{key}')
+    async def instruction_receipt(thread_id: str, mid: int, key: str):
+        return dict(instruction=db.instruction_receipt(thread_id, mid, key))
+
+    @app.delete('/api/threads/{thread_id}/queue/{queue_id}')
+    async def remove_queued(thread_id: str, queue_id: str):
+        thread = require_thread(thread_id)
+        removed = runner.remove_queued_turn(thread_id, queue_id, cleanup_files=True)
+        if removed is None:
+            raise HTTPException(404, '排队消息不存在')
+        return dict(ok=True, removed=removed, queued_turns=runner.list_queued_turns(thread_id), thread=_enrich_thread(runner, thread))
+
+    @app.delete('/api/threads/{thread_id}/queue')
+    async def clear_queued(thread_id: str):
+        thread = require_thread(thread_id)
+        cleared = runner.clear_queued_turns(thread_id, cleanup_files=True)
+        return dict(ok=True, cleared=cleared, queued_turns=[], thread=_enrich_thread(runner, thread))
+
+    @app.post('/api/threads/{thread_id}/queue/{queue_id}/promote')
+    async def promote_queued(thread_id: str, queue_id: str, body: dict | None = None):
+        require_thread(thread_id)
+        try:
+            return await runner.promote_queued_turn(thread_id, queue_id, mode='start')
+        except KeyError as exc:
+            raise HTTPException(404, exc.args[0]) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get('/api/threads/{thread_id}/uploads/{rel_path:path}')
+    async def preview(thread_id: str, rel_path: str, w: int | None = Query(None)):
+        thread = db.get_thread(thread_id)
+        if not thread:
+            raise HTTPException(404, '会话不存在')
+        path = upload_path(Path(thread['workspace_dir']), rel_path)
+        # 图片可按需转码为 WebP 缩略图；其余文件保持原样返回
+        if w is not None and path.suffix.lower() in local_media.IMAGE_EXT_MIME:
+            serve_path, serve_mime, extra_headers = await asyncio.to_thread(
+                local_media.maybe_make_thumbnail, path, None, w,
+            )
+            return FileResponse(serve_path, media_type=serve_mime, headers={
+                'Cache-Control': 'private, max-age=86400',
+                'Content-Security-Policy': "sandbox; default-src 'none'",
+                'X-Content-Type-Options': 'nosniff',
+                **extra_headers,
+            })
+        return FileResponse(path, headers={'Cache-Control': 'private, max-age=86400',
+                                           'Content-Security-Policy': "sandbox; default-src 'none'"})
+
+    @app.post('/api/threads/{thread_id}/messages/{msg_id}/regenerate')
+    @app.post('/api/threads/{thread_id}/messages/{msg_id}/edit')
+    async def replay_message(thread_id: str, msg_id: int, request: Request):
+        body = await request.json() if await request.body() else {}
+        editing = request.url.path.endswith('/edit')
+        restore_requested = body.get('restore_workspace', False)
+        if type(restore_requested) is not bool or (restore_requested and not editing):
+            raise HTTPException(400, 'restore_workspace 仅支持在编辑时传入布尔值')
+        thread = db.get_thread(thread_id)
+        history = db.list_messages(thread_id)
+        target = next((msg for msg in history if msg['id'] == msg_id), None)
+        if not thread or not target:
+            raise HTTPException(404, '消息不存在')
+        user = next((msg for msg in reversed(history) if msg['id'] <= msg_id and msg['role'] == 'user'), None)
+        if not user or (editing and user != target):
+            raise HTTPException(400, '目标不是用户消息')
+        text = body.get('content') if editing else user['content']
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPException(400, '消息不能为空')
+        engine = str(body.get('engine') or target['engine'] or thread['preferred_engine']).strip()
+        _validate_main_engine(engine)
+        run_options = _subagent_options(body, thread)
+        mode = run_options.get('account_mode')
+        account = run_options.get('account', '')
+        if not mode and engine == thread['preferred_engine']:
+            mode, account = thread.get('preferred_account_mode'), thread.get('preferred_account', '')
+        try:
+            gb.resolve_main_account(db, engine, body.get('model', target['model']), mode, account)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if runner.is_running(thread_id):
+            suppressed = getattr(runner, '_suppress_auto_dequeue', set())
+            if thread_id in suppressed:
+                raise HTTPException(409, '会话正在切换轮次')
+            suppressed.add(thread_id)
+            try:
+                await runner.stop_and_wait(thread_id)
+            finally:
+                suppressed.discard(thread_id)
+        if runner.is_running(thread_id):
+            raise HTTPException(409, '会话正在运行')
+        from .workspace_checkpoint import result
+        restoration = db.restore_workspace(thread_id, user['id']) if restore_requested else result()
+        db.truncate_messages(thread_id, user['id'] if editing else user['id'] + 1)
+        started = await runner.start_turn(thread_id, text, engine, model=body.get('model', target['model']),
+                                       effort=body.get('effort', target['effort']), exit_choice=thread['preferred_exit'],
+                                       permission_mode=_permission_mode(body.get('permission_mode', thread['permission_mode'])),
+                                       **run_options, attachments=user['attachments'],
+                                       reuse_user=None if editing else user)
+        return {**started, **restoration} if editing else started
+
+    @app.post('/api/threads/{thread_id}/bypass-lock')
+    async def api_bypass_turn_lock(thread_id: str) -> dict[str, Any]:
+        require_thread(thread_id)
+        return runner.bypass_turn_lock(thread_id)
+
+    @app.post("/api/threads/{thread_id}/stop")
+    async def api_stop_turn(thread_id: str, body: dict | None = None) -> dict[str, Any]:
+        if body and body.get('turn_id') is not None and runner.enrich_thread_state({'id': thread_id})['active_turn_id'] != body['turn_id']:
+            raise HTTPException(409, '目标轮次已结束；没有停止其他轮次')
+        stopped = await runner.stop_turn(thread_id)
+        return {"ok": True, "stopped": stopped}
+
+    async def _authorize_socket(websocket):
+        peer_ip = websocket.client.host if websocket.client else ""
+        peer_ip, xff, xri = _extract_client_ip(websocket.headers, peer_ip)
+        if (not _is_allowed_ws_origin(websocket)
+                or not is_network_access_allowed(peer_ip, xff, xri)
+                or not _is_unlocked(websocket)):
+            await websocket.close(code=4403)
+            return False
+
+        return True
+
+    async def _stream_queue(websocket, q):
+        async def _recv_loop() -> None:
+            while True:
+                msg = await websocket.receive_text()
+                if msg == "ping":
+                    await websocket.send_json({"type": "pong"})
+
+        async def _send_loop() -> None:
+            while True:
+                ev = await q.get()
+                if hasattr(ev, 'text'):
+                    await websocket.send_text(ev.text)
+                else:
+                    await websocket.send_json(ev)
+
+        await _await_first_and_cleanup(
+            [asyncio.create_task(_recv_loop()), asyncio.create_task(_send_loop())]
+        )
+
+    @app.websocket('/ws/events')
+    async def ws_events(websocket: WebSocket):
+        if not await _authorize_socket(websocket):
+            return
+        await websocket.accept()
+        record = _register_browser_ws(websocket)
+        watch_task = asyncio.create_task(_watch_browser_ws_auth(record))
+        q = runner.subscribe_global()
+        try:
+            threads, windows, version = await asyncio.to_thread(threads_snapshot)
+            known_version = websocket.query_params.get('known_version', '').strip()
+            snapshot = dict(unchanged=True) if known_version == version else dict(context_windows=windows, threads=threads)
+            await websocket.send_json(dict(type='events_snapshot', version=version, **snapshot))
+            await _stream_queue(websocket, q)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            watch_task.cancel()
+            _unregister_browser_ws(record)
+            runner.unsubscribe_global(q)
+
+    def _build_turn_heartbeat(thread_id: str) -> dict[str, Any]:
+        with closing(db._reader()) as conn:
+            row = conn.execute(
+                "SELECT id FROM messages WHERE thread_id=? AND role='assistant' "
+                "AND status='streaming' ORDER BY id DESC LIMIT 1", (thread_id,)
+            ).fetchone()
+        server_ts = time.time()
+        heartbeat: dict[str, Any] = dict(type='turn_heartbeat', thread_id=thread_id, server_ts=server_ts)
+        if row:
+            msg_id = row['id']
+            runs = db.list_subagent_runs_for_message(thread_id, msg_id)
+            # 长工具没有中间事件时也推进秒表，但不修改已落库的耗时。
+            for run in runs:
+                if run['status'] in ('running', 'queued') and run.get('created_at'):
+                    run['duration_ms'] = max(run['duration_ms'], int((server_ts - run['created_at']) * 1000))
+            heartbeat.update(message_id=msg_id, subagent_runs=runs)
+        return heartbeat
+
+    @app.websocket("/ws/threads/{thread_id}")
+    async def ws_thread_stream(websocket: WebSocket, thread_id: str) -> None:
+        if not await _authorize_socket(websocket):
+            return
+        await websocket.accept()
+        record = _register_browser_ws(websocket)
+        watch_task = asyncio.create_task(_watch_browser_ws_auth(record))
+        q = runner.subscribe(thread_id)
+        try:
+            params = websocket.query_params
+            page_i = int(params.get('page', 0))
+            before_i = int(params['before']) if params.get('before') else None
+            is_slim = params.get('slim') == '1'
+            live_stamp = params.get('live_stamp', '').strip()
+            inputs, status = await cloud_compaction(thread_id, detail_stamp(False, thread_id)[0]) if live_stamp else (None, None)
+            if inputs and live_stamp == live_detail_stamp(thread_id, page_i, before_i, is_slim, status):
+                await websocket.send_json(dict(type='snapshot', unchanged=True, live_stamp=live_stamp))
+            else:
+                detail = await cached_detail('thread', thread_id, page_i, before_i, is_slim, params.get('known_version'))
+                if not detail:
+                    await websocket.close(code=4404)
+                    return
+                await websocket.send_json(dict(type='snapshot', **detail))
+
+            async def receive_thread() -> None:
+                while True:
+                    if await websocket.receive_text() == 'ping':
+                        await websocket.send_json({'type': 'pong'})
+
+            async def send_thread() -> None:
+                last_sent = time.monotonic()
+                foreign_since = None
+                last_checked_lease_rev = None
+                cached_foreign_slot: str | None = None
+                while True:
+                    is_running = runner.is_running(thread_id)
+                    timeout = 1.5
+                    if is_running:
+                        timeout = min(timeout, max(.01, last_sent + 2.0 - time.monotonic()))
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=timeout)
+                    except TimeoutError:
+                        is_draining = getattr(getattr(app.state, 'drain', None), 'draining', False)
+                        is_running = runner.is_running(thread_id)
+                        now = time.monotonic()
+                        # 空闲且非排空时，仅在 lease_revision 变化后才检查跨槽租约，避免每 1.5s 重复查库。
+                        cur_lease_rev = ((await asyncio.to_thread(db.lease_revision))
+                                         if hasattr(db, 'lease_revision') else None)
+                        if is_running:
+                            slot = None
+                        elif (not is_draining and cached_foreign_slot is None
+                              and cur_lease_rev is not None and cur_lease_rev == last_checked_lease_rev):
+                            slot = None
+                        else:
+                            slot = await asyncio.to_thread(_foreign_active_slot, db, runner, thread_id)
+                            cached_foreign_slot = slot
+                            last_checked_lease_rev = cur_lease_rev
+                        if slot:
+                            if foreign_since is None:
+                                foreign_since = now
+                            # 非排空槽先等路由器刷新归属，防止重连落回本槽。
+                            if is_draining or now - foreign_since >= 1.2:
+                                await websocket.send_json(dict(type='slot_redirect', thread_id=thread_id, slot=slot))
+                                await websocket.close(code=4012, reason='slot_redirect')
+                                return
+                        else:
+                            foreign_since = None
+                        if is_running and now - last_sent >= 2.0:
+                            heartbeat = await asyncio.to_thread(_build_turn_heartbeat, thread_id)
+                            await websocket.send_json(heartbeat)
+                            last_sent = time.monotonic()
+                    else:
+                        if hasattr(ev, 'text'):
+                            await websocket.send_text(ev.text)
+                        else:
+                            await websocket.send_json(ev)
+                        last_sent = time.monotonic()
+                        foreign_since = None
+
+            await _await_first_and_cleanup([asyncio.create_task(receive_thread()), asyncio.create_task(send_thread())])
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            watch_task.cancel()
+            _unregister_browser_ws(record)
+            runner.unsubscribe(thread_id, q)
+
+
+    # --- Local PC Session Sync (Mode A) & On-Demand Bridge (Mode B) ---
+    @app.post("/api/pc/agent/sync")
+    async def api_pc_agent_sync(request: Request) -> dict[str, Any]:
+        peer_ip, xff, xri = _extract_client_ip(request.headers, request.client.host if request.client else "")
+        eff_ip = _effective_tailnet_ip(peer_ip, xff, xri)
+        body = await request.json()
+        bound_host_id = str(getattr(request.state, "pc_agent_host_id", "") or "").strip()
+        body_host_id = str(body.get("host_id") or "").strip()
+        if bound_host_id and body_host_id and bound_host_id != body_host_id:
+            raise HTTPException(status_code=403, detail="PC token is bound to another host")
+        if eff_ip in ("127.0.0.1", "::1") and str(body.get("tailscale_ip") or "").startswith("100."):
+            eff_ip = str(body.get("tailscale_ip"))
+        return bridge_mgr.upsert_synced_sessions(
+            host_id=bound_host_id or body_host_id,
+            host_label=str(body.get("host_label") or ""),
+            tailscale_ip=eff_ip,
+            sessions=body.get("sessions") if isinstance(body.get("sessions"), list) else [],
+            mode=str(body.get("mode") or "A"),
+            mode_b_expires_at=float(body.get("mode_b_expires_at") or 0.0),
+            capabilities=body.get("capabilities") if isinstance(body.get("capabilities"), dict) else None,
+        )
+
+    @app.post("/api/pc/agent/heartbeat")
+    async def api_pc_agent_heartbeat(request: Request) -> dict[str, Any]:
+        peer_ip, xff, xri = _extract_client_ip(request.headers, request.client.host if request.client else "")
+        eff_ip = _effective_tailnet_ip(peer_ip, xff, xri)
+        body = await request.json()
+        bound_host_id = str(getattr(request.state, "pc_agent_host_id", "") or "").strip()
+        body_host_id = str(body.get("host_id") or "").strip()
+        if bound_host_id and body_host_id and bound_host_id != body_host_id:
+            raise HTTPException(status_code=403, detail="PC token is bound to another host")
+        if eff_ip in ("127.0.0.1", "::1") and str(body.get("tailscale_ip") or "").startswith("100."):
+            eff_ip = str(body.get("tailscale_ip"))
+        host = bridge_mgr.record_heartbeat(
+            host_id=bound_host_id or body_host_id,
+            host_label=str(body.get("host_label") or ""),
+            tailscale_ip=eff_ip,
+            mode=str(body.get("mode") or "A"),
+            mode_b_expires_at=float(body.get("mode_b_expires_at") or 0.0),
+            capabilities=body.get("capabilities") if isinstance(body.get("capabilities"), dict) else None,
+        )
+        return {"ok": True, "host": host}
+
+    @app.get("/api/pc/sessions")
+    async def api_list_pc_sessions(limit: int = 100, engine: str = "", host_id: str = "", q: str = "") -> dict[str, Any]:
+        def _load_pc_sessions() -> dict[str, Any]:
+            return {
+                "hosts": bridge_mgr.list_hosts(),
+                "sessions": bridge_mgr.list_sessions(limit=limit, engine=engine, host_id=host_id, query=q),
+            }
+        return await asyncio.to_thread(_load_pc_sessions)
+
+    @app.get("/api/pc/sessions/{session_id}")
+    async def api_get_pc_session(session_id: str, known_version: str = '', page: int = 0, before: int | None = None, slim: str = '') -> dict[str, Any]:
+        detail = await cached_detail('pc', session_id, page, before, slim == '1', known_version)
+        if not detail:
+            raise HTTPException(status_code=404, detail="本机会话不存在")
+        return detail
+
+    @app.get('/api/pc/sessions/{session_id}/cli-diagnostics')
+    async def api_pc_cli_diagnostics(session_id: str, anomaly: str = ''):
+        if not bridge_mgr.get_session_detail(session_id):
+            raise HTTPException(404, '本机会话不存在')
+        result = cli_powertools.inspect_cli_session_diagnostics(db, pc_session_id=session_id)
+        if anomaly:
+            result['matching_steps'] = [step for step in result.get('steps', []) if anomaly in step.get('anomalies', [])]
+        return result
+
+    @app.get('/api/pc/sessions/{session_id}/messages/{message_id}/trace')
+    async def api_pc_trace(session_id: str, message_id: int):
+        trace = await asyncio.to_thread(bridge_mgr.message_trace, session_id, message_id)
+        if trace is None:
+            raise HTTPException(404, '消息不存在')
+        return dict(ok=True, **trace)
+
+    @app.delete("/api/pc/sessions/{session_id}")
+    async def api_delete_pc_session(session_id: str) -> dict[str, Any]:
+        return {"ok": bridge_mgr.delete_session(session_id)}
+
+    @app.post("/api/pc/sessions/{session_id}/handoff")
+    async def api_pc_session_handoff(session_id: str, request: Request) -> dict[str, Any]:
+        body = await request.json()
+        with closing(db._reader()) as conn:
+            source = conn.execute('SELECT engine,model FROM pc_sessions WHERE id=?', (session_id,)).fetchone()
+        if source is None:
+            raise HTTPException(404, '本机会话不存在')
+        engine = str(body.get('engine') or source['engine'] or 'agy').strip()
+        model = str(body.get('model', source['model'] if engine == source['engine'] else '') or '').strip()
+        _validate_main_engine(engine)
+        policy = _choice_patch(body, sending=True)
+        try:
+            account = gb.resolve_main_account(db, engine, model, policy.get('preferred_account_mode'),
+                                              policy.get('preferred_account', ''))
+            gb.validate_main_effort(db, engine, model, body.get('effort'), account)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        try:
+            text = str(body.get('text') or '').strip()
+            resume_pending = bool(body.get('resume_pending'))
+            takeover_running = bool(body.get('takeover_running'))
+            # 若本机正在跑，先在数据库锁外尽力停止并落盘最新缓冲，避免持锁跨 await
+            takeover = await bridge_mgr.takeover_running_session(session_id) if takeover_running else None
+            with db._lock, db._connect():
+                imported = await bridge_mgr.handoff_to_cloud_thread(
+                    session_id=session_id,
+                    user_text=text,
+                    engine=engine, model=model,
+                    effort=str(body.get('effort') or ''),
+                    exit_id=str(body.get('exit_id') or 'auto'),
+                    permission_mode=_permission_mode(body.get('permission_mode')),
+                    workspace_dir=body.get('workspace_dir'),
+                    resume_pending=resume_pending,
+                    takeover_info=takeover,
+                    start_turn=False,
+                )
+                if policy:
+                    imported['thread'] = db.update_thread(imported['thread']['id'], touch_updated_at=False, **policy)
+            resume_plan = imported.pop('_resume_plan', None)
+            thread = imported['thread']
+            if text:
+                imported['started'] = await runner.start_turn(thread['id'], text, thread['preferred_engine'],
+                    model=thread['preferred_model'], effort=thread['preferred_effort'], exit_choice=thread['preferred_exit'],
+                    **_subagent_options(body, thread), permission_mode=thread['permission_mode'], workspace_dir=thread['workspace_dir'])
+                imported['messages'] = db.list_messages(thread['id'])
+                imported['thread'] = db.get_thread(thread['id'])
+            elif resume_plan:
+                reuse_user = resume_plan.get('user_msg') if resume_plan.get('mode') == 'reuse_user' else None
+                imported['started'] = await runner.start_turn(
+                    thread['id'],
+                    resume_plan['text'],
+                    thread['preferred_engine'],
+                    model=thread['preferred_model'],
+                    effort=thread['preferred_effort'],
+                    exit_choice=thread['preferred_exit'],
+                    **_subagent_options(body, thread),
+                    permission_mode=thread['permission_mode'],
+                    workspace_dir=thread['workspace_dir'],
+                    reuse_user=reuse_user,
+                )
+                imported['messages'] = db.list_messages(thread['id'])
+                imported['thread'] = db.get_thread(thread['id'])
+            _enrich_thread(runner, imported['thread'])
+            return imported
+        except ValueError as ve:
+            raise HTTPException(status_code=404, detail=str(ve)) from ve
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/pc/sync-now")
+    async def api_pc_sync_now(request: Request) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        try:
+            raw_b = await request.body()
+            if raw_b:
+                body = json.loads(raw_b.decode("utf-8", errors="replace"))
+        except Exception:
+            body = {}
+        host_id = str(body.get("host_id") or "").strip()
+        return await bridge_mgr.trigger_sync_now(host_id=host_id)
+
+    @app.post("/api/pc/unlock-b")
+    async def api_pc_unlock_b(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        host_id = str(body.get("host_id") or "").strip()
+        pin = str(body.get("pin") or "")
+        ttl = int(body.get("ttl_minutes") or 60)
+        if not host_id:
+            hosts = bridge_mgr.list_hosts()
+            if not hosts:
+                raise HTTPException(status_code=404, detail="尚未检测到已绑定的本机节点")
+            host_id = hosts[0]["host_id"]
+        try:
+            return await bridge_mgr.unlock_mode_b(host_id=host_id, pin=pin, ttl_minutes=ttl)
+        except PermissionError as pe:
+            await asyncio.sleep(0.35)
+            raise HTTPException(status_code=403, detail=str(pe)) from pe
+        except RuntimeError as re_err:
+            raise HTTPException(status_code=409, detail=str(re_err)) from re_err
+
+    @app.post("/api/pc/lock-a")
+    async def api_pc_lock_a(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        host_id = str(body.get("host_id") or "").strip()
+        if not host_id:
+            hosts = bridge_mgr.list_hosts()
+            if hosts:
+                host_id = hosts[0]["host_id"]
+        if not host_id:
+            return {"ok": True}
+        return await bridge_mgr.lock_mode_a(host_id=host_id)
+
+    @app.post("/api/pc/sessions/{session_id}/exec")
+    async def api_pc_session_exec(session_id: str, request: Request) -> dict[str, Any]:
+        body = await request.json()
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="消息内容不能为空")
+        try:
+            return await bridge_mgr.send_pc_turn(
+                mode=body.get('mode') or 'start', session_id=session_id,
+                user_text=text,
+                engine=str(body.get("engine") or ""),
+                model=str(body.get("model") or ""),
+                effort=str(body.get("effort") or ""),
+                permission_mode='plan' if _permission_mode(body.get("permission_mode")) == 'plan' else 'auto',
+                workspace_dir=str(body.get("workspace_dir") or ""),
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=404, detail=str(ve)) from ve
+        except PermissionError as pe:
+            raise HTTPException(status_code=403, detail=str(pe)) from pe
+        except RuntimeError as re_err:
+            raise HTTPException(status_code=409, detail=str(re_err)) from re_err
+
+    @app.delete('/api/pc/sessions/{sid}/queue')
+    @app.delete('/api/pc/sessions/{sid}/queue/{key}')
+    async def remove_pc_queue(sid: str, key: str | None = None):
+        try:
+            return bridge_mgr.remove_pc_item(sid, key)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post('/api/pc/sessions/{sid}/queue/{key}/promote')
+    async def promote_pc_queue(sid: str, key: str):
+        try:
+            return await bridge_mgr.start_pc_item(sid, key)
+        except (ValueError, RuntimeError, PermissionError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/pc/sessions/{session_id}/stop")
+    async def api_pc_session_stop(session_id: str, body: dict | None = None) -> dict[str, Any]:
+        if body and body.get('turn_id') is not None and bridge_mgr.queue_state(session_id)['active_turn_id'] != body['turn_id']:
+            raise HTTPException(409, '目标本机轮次已结束')
+        try:
+            return await bridge_mgr.stop_pc_exec_turn(session_id=session_id)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.websocket("/ws/pc-agent")
+    async def ws_pc_agent_endpoint(websocket: WebSocket) -> None:
+        if (websocket.headers.get("origin") or "").strip():
+            await websocket.close(code=4403)
+            return
+        peer_ip = websocket.client.host if websocket.client else ""
+        peer_ip, xff, xri = _extract_client_ip(websocket.headers, peer_ip)
+        if not is_network_access_allowed(peer_ip, xff, xri):
+            await websocket.close(code=4403)
+            return
+        tok = websocket.headers.get("x-tailai-pc-token") or websocket.query_params.get("token") or ""
+        auth_host_id = _pc_agent_auth_host_id(tok)
+        if auth_host_id is None:
+            await websocket.close(code=4401)
+            return
+        eff_ip = _effective_tailnet_ip(peer_ip, xff, xri)
+        kwargs: dict[str, Any] = {"tailscale_ip": eff_ip}
+        handler = bridge_mgr.handle_agent_ws
+        parameters = inspect.signature(handler).parameters
+        if auth_host_id and ("auth_host_id" in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())):
+            kwargs["auth_host_id"] = auth_host_id
+        await handler(websocket, **kwargs)
+
+    @app.websocket("/ws/pc-sessions/{session_id}")
+    async def ws_pc_session_stream(websocket: WebSocket, session_id: str) -> None:
+        if not await _authorize_socket(websocket):
+            return
+        await websocket.accept()
+        record = _register_browser_ws(websocket)
+        watch_task = asyncio.create_task(_watch_browser_ws_auth(record))
+        q = bridge_mgr.subscribe_session(session_id)
+        try:
+            params = websocket.query_params
+            detail = await cached_detail('pc', session_id, int(params.get('page', 0)), int(params['before']) if params.get('before') else None,
+                                   params.get('slim') == '1', params.get('known_version'))
+            if not detail:
+                await websocket.close(code=4404)
+                return
+            await websocket.send_json(dict(type='snapshot', **detail))
+            await _stream_queue(websocket, q)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            watch_task.cancel()
+            _unregister_browser_ws(record)
+            bridge_mgr.unsubscribe_session(session_id, q)
+
+    @app.websocket("/ws/pty")
+    async def ws_pty_terminal(websocket: WebSocket) -> None:
+        if not await _authorize_socket(websocket):
+            return
+
+        qp = websocket.query_params
+        engine = qp.get('engine', '')
+        try:
+            if engine:
+                requested = qp.get('account') or ea.accounts(db, engine)['active'] or ea.DEFAULT
+                account = ea.choose(db, engine, requested, allow_initial_default=True)
+            else:
+                account = ea.DEFAULT
+            if qp.get('account') and not engine:
+                raise ValueError('缺少引擎')
+        except ValueError:
+            await websocket.close(code=4400)
+            return
+        init_cmd = qp.get("cmd", "")
+        if not valid_embedded_login(engine, init_cmd):
+            await websocket.close(code=4400)
+            return
+        cwd = qp.get("cwd", "") or None
+        cols = int(qp.get("cols", "100") or 100)
+        rows = int(qp.get("rows", "28") or 28)
+        exit_override = qp.get("exit_id", "").strip()
+        if exit_override and exit_override in DEFAULT_EXITS and exit_override != "auto":
+            exit_router.pty_exit_id = exit_override
+
+        await websocket.accept()
+        record = _register_browser_ws(websocket)
+        watch_task = asyncio.create_task(_watch_browser_ws_auth(record))
+        out_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=1024)
+
+        def _on_windows_output(chunk: bytes) -> None:
+            try:
+                out_queue.put_nowait(chunk or None)
+            except asyncio.QueueFull:
+                pass
+
+        windows_pty = cli_platform.is_windows_platform()
+        session = InteractivePtySession(
+            exit_router=exit_router,
+            initial_cmd=init_cmd,
+            engine=engine, account=account,
+            cwd=cwd,
+            cols=cols,
+            rows=rows,
+            output_callback=_on_windows_output if windows_pty else None,
+        )
+        session.spawn()
+        record["session"] = session
+        assert session.master_fd is not None or session._win_pty is not None or session._pipe_proc is not None
+        master_fd = session.master_fd
+        loop = asyncio.get_running_loop()
+
+        if not windows_pty:
+            assert master_fd is not None
+
+            def _on_pty_readable() -> None:
+                if session.master_fd is None:
+                    return
+                try:
+                    chunk = os.read(session.master_fd, 16384)
+                    if not chunk:
+                        out_queue.put_nowait(None)
+                    else:
+                        out_queue.put_nowait(chunk)
+                except BlockingIOError:
+                    return
+                except OSError:
+                    try:
+                        out_queue.put_nowait(None)
+                    except asyncio.QueueFull:
+                        pass
+
+        if os.name == 'nt':
+            # Windows 的 Proactor 事件环不支持 add_reader，由后台管道任务推送输出。
+            def _on_windows_output(chunk: bytes) -> None:
+                try:
+                    out_queue.put_nowait(chunk)
+                except asyncio.QueueFull:
+                    pass
+
+            session.output_callback = _on_windows_output
+        else:
+            loop.add_reader(session.master_fd, _on_pty_readable)
+
+        probe_warn_task: asyncio.Task[None] | None = None
+        try:
+            banner = (
+                f"\x1b[38;5;39m● TailAI 内置终端已就绪\x1b[0m "
+                f"(当前终端出口: \x1b[32m{exit_router.pty_exit_id}\x1b[0m，可随时在上方下拉框热切换)\r\n"
+            )
+            await websocket.send_json({"type": "output", "data": banner})
+
+            async def _warn_if_pty_exit_down(checked_exit_id: str) -> None:
+                try:
+                    pr = await exit_router.probe_exit(checked_exit_id, force=False)
+                    if not pr.get("ok", True):
+                        warn = (
+                            f"\r\n\x1b[33m⚠ 提醒：当前终端出口 [{checked_exit_id}] 探测暂不可达，"
+                            f"正在等待反向隧道自动重连；提交单次 OAuth 授权码前建议先点上方「测出口」确认恢复，避免 502 Bad Gateway。\x1b[0m\r\n"
+                        )
+                        await websocket.send_json({"type": "output", "data": warn})
+                except Exception:
+                    pass
+
+            probe_warn_task = asyncio.create_task(_warn_if_pty_exit_down(exit_router.pty_exit_id))
+
+            async def _pump_out() -> None:
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                while True:
+                    chunk = await out_queue.get()
+                    if chunk is None:
+                        await websocket.send_json({"type": "exit"})
+                        break
+                    txt = decoder.decode(chunk)
+                    await websocket.send_json({"type": "output", "data": txt})
+                    hints = session.extract_auth_hints(txt)
+                    if hints:
+                        await websocket.send_json({"type": "auth_helper", **hints})
+
+            async def _pump_in() -> None:
+                while True:
+                    raw = await websocket.receive_text()
+                    if not _is_unlocked(websocket):
+                        session.close()
+                        await websocket.close(code=4401, reason="session revoked")
+                        return
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        session.write(raw)
+                        continue
+                    mtype = msg.get("type")
+                    if mtype == "input":
+                        session.write(str(msg.get("data") or ""))
+                    elif mtype == "resize":
+                        session.resize(int(msg.get("rows") or 28), int(msg.get("cols") or 100))
+                    elif mtype == "run_cmd":
+                        cmd_line = str(msg.get("cmd") or "").strip()
+                        if cmd_line:
+                            session.write(cmd_line + "\n")
+
+            await _await_first_and_cleanup(
+                [asyncio.create_task(_pump_out()), asyncio.create_task(_pump_in()), watch_task]
+            )
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            if probe_warn_task is not None and not probe_warn_task.done():
+                probe_warn_task.cancel()
+            if not watch_task.done():
+                watch_task.cancel()
+            _unregister_browser_ws(record)
+            if os.name != 'nt':
+                try:
+                    loop.remove_reader(master_fd)
+                except Exception:
+                    pass
+            session.close()
+
+    @app.get("/api/usage/summary")
+    async def api_usage_summary(days: int = 7, force_quota: bool = False) -> dict[str, Any]:
+        # 预先识别多账号引擎以决定是否并入顶层并发查询；单账号引擎保持零额外子进程与零额外耗时
+        now_mono = time.monotonic()
+        engine_groups: dict[str, dict[str, Any]] = {}
+        multi_fetch_engines: dict[str, Any] = {}
+
+        for eng_name in ENGINE_SPECS:
+            try:
+                grp = ea.accounts(db, eng_name)
+            except ValueError:
+                continue
+            engine_groups[eng_name] = grp
+            items = list(grp.get("items") or [])
+            if len(items) > 1:
+                c_key = account_quota_key(eng_name, grp)
+                cached_entry = multi_account_quotas_cache.get(c_key)
+                if not force_quota and cached_entry is not None:
+                    # 真正的 SWR：无论缓存多久都先返回旧快照，绝不加入同步等待集合；
+                    # 仅在超过 15 秒时调度单飞后台刷新，用户请求不再被远端探测阻塞。
+                    if (now_mono - cached_entry[0]) >= 15.0:
+                        _schedule_bg_multi_refresh(eng_name, c_key)
+                else:
+                    # 仅强刷或冷启动（缓存被显式清空）时才同步拉取。
+                    multi_fetch_engines[eng_name] = c_key
+
+        # 先读取显示偏好与公开渠道列表，供预算计算和按需网关探测共用。
+        ui_prefs = _sanitize_ui_prefs(db.get_setting('ui_prefs') or {})
+        show_local_gateways = bool(ui_prefs.get('show_local_gateways', False))
+        raw_providers = await asyncio.to_thread(list_custom_providers, db, include_secret=False)
+        imported_sources = {p.get('source') for p in raw_providers
+                            if p.get('source') in ('magpie', 'sub2api', 'local_gateway')}
+
+        async def _fetch_gateways():
+            # 关闭显示且没有导入来源时完全跳过，既不探测本机网关，也不读写快照缓存。
+            if not show_local_gateways and not imported_sources:
+                return None
+            return await usage_gateways.get(
+                lambda: None, lambda: gb.usage_gateways_snapshot(db, force=force_quota),
+                force_quota, warm_after=warm_after)
+
+        # 并行拉取本地统计、各引擎额度、渠道预算、多账号分卡（按需）与出口网关状态，缩短强刷端到端等待。
+        warm_after = None if force_quota else 15.0
+        multi_eng_names = list(multi_fetch_engines.keys())
+        # 记录本轮拉取前的写入序号，用于识别期间新写入的更高优先级结果。
+        multi_rank_before = {
+            en: multi_account_quotas_rank.get(multi_fetch_engines[en], (0, 0))[1]
+            for en in multi_eng_names
+        }
+        gathered = await asyncio.gather(
+            asyncio.to_thread(db.query_usage_analytics, days=days),
+            quota_inspector.get_all_quotas(force=force_quota, warm_after=warm_after),
+            quota_inspector.fetch_custom_provider_remote_quotas(force=force_quota),
+            exit_router.list_exits_with_status(force_probe=False),
+            _fetch_gateways(),
+            asyncio.to_thread(lambda: with_provider_budgets(db, raw_providers)),
+            *(fetch_account_quotas(multi_fetch_engines[en], force=force_quota) for en in multi_eng_names),
+        )
+        analytics, quotas, remote_quotas, exits, gateways, providers = gathered[:6]
+        fetched_multi_map = dict(zip(multi_eng_names, gathered[6:]))
+        exit_traffic = [
+            {
+                "id": ex["id"],
+                "name": ex["name"],
+                "short_name": ex["short_name"],
+                "ip": (ex.get("probe") or {}).get("ip", ""),
+                "ok": (ex.get("probe") or {}).get("ok", True),
+                "tx_bytes": (ex.get("stats") or {}).get("tx_bytes", 0),
+                "rx_bytes": (ex.get("stats") or {}).get("rx_bytes", 0),
+                "total_conns": (ex.get("stats") or {}).get("total_conns", 0),
+                "blocked_conns": (ex.get("stats") or {}).get("blocked_conns", 0),
+            }
+            for ex in exits
+            if ex["id"] != "auto"
+        ]
+        quotas, quota_forecasts = await asyncio.to_thread(attach_quota_forecasts, db, quotas)
+        enriched_quotas: list[dict[str, Any]] = []
+        for raw_q in quotas:
+            q = {k: v for k, v in raw_q.items() if k != "accounts_quotas"}
+            eng_name = str(q.get("engine") or "")
+            grp = engine_groups.get(eng_name)
+            if grp is None and eng_name:
+                try:
+                    grp = ea.accounts(db, eng_name)
+                except ValueError:
+                    grp = None
+            if grp is not None:
+                items = list(grp.get("items") or [])
+                active_id = str(grp.get("active") or "")
+                active_label = next(
+                    (str(it.get("name") or active_id) for it in items if str(it.get("id")) == active_id),
+                    "默认账号" if active_id == ea.DEFAULT else active_id,
+                )
+                q["account_count"] = len(items)
+                q["active_account_id"] = active_id
+                q["active_account_label"] = active_label
+                c_key = account_quota_key(eng_name, grp)
+                entry = multi_account_quotas_cache.get(c_key)
+                if len(items) > 1:
+                    if force_quota and eng_name in fetched_multi_map:
+                        # 强刷优先采用本轮同步拉取结果，避免被期间写回的普通后台缓存截流。
+                        cards = fetched_multi_map[eng_name]
+                        entry_rank = multi_account_quotas_rank.get(c_key)
+                        if (entry is not None and entry_rank and entry_rank[0] == 2
+                                and entry_rank[1] > multi_rank_before.get(eng_name, 0)):
+                            # 期间已写入更高优先级的 live_agy 结果，沿用缓存不降级。
+                            cards = entry[1]
+                    else:
+                        cards = entry[1] if entry else fetched_multi_map.get(eng_name, [])
+                elif entry and not force_quota and time.monotonic() - entry[0] < 60:
+                    cards = entry[1]
+                elif items:
+                    cards = [dict(q, account_id=active_id, account_label=active_label, is_active=True)]
+                else:
+                    cards = []
+
+                account_cards = [dict(card) for card in cards]
+                current = next((card for card in account_cards if card.get("is_active")), None)
+                if current:
+                    if eng_name == "agy" and (q.get("updated_at") or 0) > (current.get("updated_at") or 0):
+                        # 顶层刚读到较新的单号快照，子列表的活跃账号也用该快照。
+                        current.update({k: v for k, v in q.items()
+                                        if k not in ("account_count", "active_account_id", "active_account_label")})
+                    else:
+                        q.update({k: v for k, v in current.items()
+                                  if k not in ("account_id", "account_label", "is_active", "gateway_binding")})
+                q["accounts_quotas"] = account_cards
+            enriched_quotas.append(q)
+        quotas = enriched_quotas
+        providers_with_remote_quotas = []
+        for provider in providers:
+            # 合并前先固化渠道自身的额度配置，避免实时快照覆盖掉持久化配置。
+            existing_cfg = provider.get('remote_quota_config')
+            if existing_cfg is None:
+                saved = provider.get('remote_quota')
+                if isinstance(saved, dict) and 'ok' not in saved:
+                    existing_cfg = copy.deepcopy(saved)
+            if 'remote_quota_effective' not in provider:
+                # 补齐额度来源描述，缺失时按渠道配置与地址自动识别。
+                provider['remote_quota_effective'] = describe_remote_quota(provider)
+            remote_quota = remote_quotas.get(str(provider.get('id') or ''))
+            provider = dict(provider, remote_quota_config=existing_cfg)
+            if remote_quota is not None:
+                # 有实时快照时展示快照。
+                provider['remote_quota'] = remote_quota
+            else:
+                # 无快照时移除残留的持久化配置对象，避免前端误判为查询失败；
+                # 额度配置只保留在 remote_quota_config 中。
+                provider.pop('remote_quota', None)
+            provider.pop('api_key', None)
+            providers_with_remote_quotas.append(provider)
+        providers = providers_with_remote_quotas
+        # 导入数是本机实时状态，不随远端网关快照过期；不要修改共享快照。
+        if gateways is not None:
+            merged_gateways: dict[str, Any] = {}
+            for source, card in gateways.items():
+                if source == 'generic' and isinstance(card, list):
+                    # 通用本机网关的已导入渠道 source 是 local_gateway，
+                    # 是否可见按 local_gateway 判断，不能拿 source 本身比对。
+                    if not (show_local_gateways or 'local_gateway' in imported_sources):
+                        continue
+                    # 按条目逐一统计已导入渠道数，保持列表结构不变。
+                    rows: list[Any] = []
+                    for item in card:
+                        if not isinstance(item, dict):
+                            rows.append(item)
+                            continue
+                        gateway_id = item.get('id')
+                        imported_count = sum(
+                            1 for p in providers
+                            if p.get('source') == 'local_gateway'
+                            and (p.get('gateway_meta') or {}).get('gateway_id') == gateway_id
+                        )
+                        rows.append(dict(item, imported_count=imported_count))
+                    if not show_local_gateways:
+                        # 未开启显示时只回传已导入的网关条目，全被过滤则不写该段。
+                        rows = [row for row in rows
+                                if isinstance(row, dict) and int(row.get('imported_count') or 0) > 0]
+                    if show_local_gateways or rows:
+                        merged_gateways[source] = rows
+                    continue
+                if not (show_local_gateways or source in imported_sources):
+                    continue
+                merged_gateways[source] = dict(
+                    card, imported_count=sum(p.get('source') == source for p in providers))
+            gateways = merged_gateways
+        return {
+            "quotas": quotas,
+            "quota_forecasts": quota_forecasts,
+            "gateways": gateways,
+            "custom_providers": providers,
+            "analytics": analytics,
+            "exit_traffic": exit_traffic,
+        }
+
+    @app.get("/manifest.webmanifest")
+    async def pwa_manifest() -> FileResponse:
+        return FileResponse(STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+
+    @app.get("/sw.js")
+    async def pwa_sw() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "sw.js",
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    app.mount("/static", PrecompressedStaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    # 按 mtime_ns 与 size 缓存 index.html 内容，避免每次首屏访问重复读盘。
+    _index_cache: dict[str, Any] = {"sig": None, "html": ""}
+
+    @app.get("/{full_path:path}")
+    async def spa_index(full_path: str, request: Request) -> Response:
+        if full_path.startswith(("api/", "downloads/")):
+            raise HTTPException(status_code=404, detail="Not Found")
+        index_file = STATIC_DIR / "index.html"
+        st = index_file.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        etag = '"' + hashlib.sha256(f"{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest() + '"'
+        if_none_match = request.headers.get("if-none-match", "")
+        if if_none_match:
+            candidates = [tag.strip().removeprefix("W/") for tag in if_none_match.split(",")]
+            if "*" in candidates or etag in candidates:
+                return Response(status_code=304, headers={"Cache-Control": "no-cache", "ETag": etag})
+        if _index_cache["sig"] != sig:
+            _index_cache["html"] = index_file.read_text(encoding="utf-8")
+            _index_cache["sig"] = sig
+        return HTMLResponse(
+            _index_cache["html"],
+            headers={"Cache-Control": "no-cache", "ETag": etag},
+        )
+
+    return app

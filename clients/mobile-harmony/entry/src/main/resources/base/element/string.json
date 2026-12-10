@@ -1,0 +1,9 @@
+{
+  "string": [
+    { "name": "app_name", "value": "TailAI" },
+    { "name": "ability_description", "value": "TailAI 原生工作台连接壳" },
+    { "name": "internet_permission_reason", "value": "用于连接已配置的 TailAI 服务器、检查健康状态与检查客户端更新。" },
+    { "name": "notification_channel_name", "value": "任务提醒" },
+    { "name": "notification_channel_description", "value": "接收 TailAI 任务完成与重要状态提醒。" }
+  ]
+}

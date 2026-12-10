@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""TailAI 原生 CLI 步级监控命令行工具。
+
+用法：
+  tailai-cli-monitor --list [--limit 15] [--json]
+  tailai-cli-monitor --thread <thread_id> [--anomaly <kind>] [--json]
+  tailai-cli-monitor --engine <engine> --session <native_sid> [--json]
+  tailai-cli-monitor --switch-next <engine> [--json]
+"""
+import argparse
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _reexec_with_preferred_python() -> None:
+    """按仓库虚拟环境、显式环境变量、当前虚拟环境的顺序选择解释器。"""
+    candidates = [PROJECT_ROOT / '.venv/bin/python']
+    for env_name in ('TAILAI_PYTHON', 'VIRTUAL_ENV'):
+        value = os.environ.get(env_name, '').strip()
+        if value:
+            candidates.append(Path(value) / 'bin/python' if env_name == 'VIRTUAL_ENV' else Path(value))
+    for candidate in candidates:
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if os.path.realpath(candidate) == os.path.realpath(sys.executable):
+            return
+        os.execv(str(candidate), [str(candidate), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+_reexec_with_preferred_python()
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from modules import cli_powertools
+from modules.config import DB_PATH
+from modules.db import HubDatabase
+
+
+def _dump(payload) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _print_list(rows) -> None:
+    if not rows:
+        print('暂无云端会话')
+        return
+    print(f"{'会话ID':<14}{'引擎':<10}{'模型':<28}{'窗口':>7}{'缓存':>7}{'异常':>6}  标题")
+    for row in rows:
+        window = row.get('window_pct')
+        cache = row.get('cache_hit_pct')
+        print(
+            f"{str(row.get('thread_id'))[:12]:<14}{str(row.get('engine'))[:9]:<10}"
+            f"{str(row.get('model'))[:27]:<28}"
+            f"{(f'{window:.1f}%' if window is not None else '-'):>7}"
+            f"{(f'{cache:.1f}%' if cache is not None else '-'):>7}"
+            f"{row.get('anomaly_count', 0):>6}  {str(row.get('title'))[:36]}"
+        )
+
+
+def _print_report(report, anomaly: str = '') -> None:
+    steps = report.get('steps') or []
+    if anomaly:
+        steps = [step for step in steps if anomaly in (step.get('anomalies') or [])]
+    if not steps:
+        print('未解析到逐跳记录' + (f'（异常类型：{anomaly}）' if anomaly else ''))
+    else:
+        print(f"{'#':<4}{'轮':<3}{'来源':<9}{'引擎':<9}{'模型':<22}{'输入':>8}{'缓存':>8}{'增量':>9}{'输出':>7}{'命中':>7}{'窗口':>7}{'耗时ms':>8}{'TTFT':>7}{'TPS':>6}  异常")
+        for step in steps:
+            cache = step.get('cache_hit_pct')
+            window = step.get('window_pct')
+            delta = step.get('delta_tokens')
+            print(
+                f"{step.get('step_no'):<4}{step.get('turn_index'):<3}{str(step.get('source'))[:8]:<9}"
+                f"{str(step.get('engine'))[:8]:<9}{str(step.get('model'))[:21]:<22}"
+                f"{step.get('input_tokens'):>8}{step.get('cached_tokens'):>8}"
+                f"{(delta if delta is not None else '-'):>9}{step.get('output_tokens'):>7}"
+                f"{(f'{cache:.1f}%' if cache is not None else '-'):>7}"
+                f"{(f'{window:.1f}%' if window is not None else '-'):>7}"
+                f"{step.get('duration_ms') or 0:>8}"
+                f"{(step.get('ttft_ms') if step.get('ttft_ms') is not None else '-'):>7}"
+                f"{(step.get('tps') if step.get('tps') is not None else '-'):>6}  "
+                f"{'、'.join(step.get('anomalies') or [])}"
+            )
+    latest = report.get('latest_window') or {}
+    if latest:
+        print(f"\n最新窗口：{latest.get('used_tokens')}/{latest.get('window_tokens')} "
+              f"({latest.get('window_pct')}%)，缓存命中 {latest.get('cache_hit_pct')}%，"
+              f"较上步 Δ{latest.get('delta_tokens')}")
+    summary = report.get('anomalies_summary') or {}
+    hits = [(name.get('name'), name.get('count')) for name in summary.values() if name.get('count')]
+    print('\n异常汇总：' + ('、'.join(f'{name}×{count}' for name, count in hits) if hits else '无'))
+    models = report.get('model_summaries') or []
+    for row in models:
+        print(f"模型 {row.get('model') or '未知'}：{row.get('calls')} 步，"
+              f"输入 {row.get('input_tokens')}，缓存 {row.get('cached_tokens')}，输出 {row.get('output_tokens')}，"
+              f"平均命中 {row.get('cache_hit_pct')}%，平均 TPS {row.get('avg_tps')}，"
+              f"平均 TTFT {row.get('avg_ttft_ms')}ms，估算 ${row.get('cost_usd')}")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description='TailAI 原生 CLI 步级监控')
+    parser.add_argument('--list', action='store_true', help='列出最近云端会话')
+    parser.add_argument('--limit', type=int, default=15, help='--list 返回条数')
+    parser.add_argument('--thread', default='', help='云端会话 thread_id')
+    parser.add_argument('--anomaly', default='', help='只看命中该异常类型的步骤')
+    parser.add_argument('--engine', default='', help='原生 CLI 引擎（agy/codex/claude）')
+    parser.add_argument('--session', default='', help='原生会话 ID')
+    parser.add_argument('--switch-next', default='', metavar='ENGINE', help='切换到该引擎下一个可用备用账号')
+    parser.add_argument('--json', action='store_true', help='输出 JSON')
+    args = parser.parse_args(argv)
+
+    if not args.list and not args.thread and not (args.engine and args.session) and not args.switch_next:
+        parser.error('请指定 --list、--thread、--engine/--session 或 --switch-next 之一')
+
+    if args.engine and not args.session and not args.switch_next:
+        parser.error('--engine 需与 --session 一起使用')
+
+    db_path = Path(DB_PATH)
+    if not db_path.exists():
+        print(json.dumps(dict(ok=False, error=f'数据库不存在：{db_path}'), ensure_ascii=False))
+        return 2
+    db = HubDatabase(db_path, read_only=True)
+    try:
+        if args.switch_next:
+            result = cli_powertools.switch_next_available_account(db, args.switch_next)
+            if args.json:
+                _dump(result)
+            elif result.get('switched'):
+                print(f"已切换 {result.get('engine')}：{result.get('previous_account')} → "
+                      f"{result.get('active_account')}（{result.get('active_label')}）")
+            else:
+                print(result.get('reason') or '没有可切换的备用账号')
+            return 0 if result.get('ok') else 1
+
+        if args.thread:
+            report = cli_powertools.inspect_cli_session_diagnostics(db, thread_id=args.thread)
+            if not report.get('engine') and not report.get('steps'):
+                print(json.dumps(dict(ok=False, error='对话不存在或暂无逐跳记录'), ensure_ascii=False))
+                return 2
+        elif args.list:
+            rows = cli_powertools.summarize_recent_sessions(db, limit=args.limit)
+            if args.json:
+                _dump(dict(ok=True, sessions=rows))
+            else:
+                _print_list(rows)
+            return 0
+        else:
+            report = cli_powertools.inspect_cli_session_diagnostics(
+                db, engine=args.engine, session_id=args.session)
+        if args.anomaly:
+            report['matching_steps'] = [step for step in report.get('steps', [])
+                                        if args.anomaly in (step.get('anomalies') or [])]
+        if args.json:
+            _dump(report)
+        else:
+            _print_report(report, anomaly=args.anomaly)
+        return 0
+    finally:
+        db.close()
+
+
+if __name__ == '__main__':
+    # 兼容 | head 等管道截断：忽略 SIGPIPE 由 Python 抛 BrokenPipeError，再静默退出 0。
+    try:
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    except (AttributeError, ValueError):
+        pass
+    try:
+        raise SystemExit(main())
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except OSError:
+            pass
+        raise SystemExit(0)

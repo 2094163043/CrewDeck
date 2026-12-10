@@ -1,0 +1,19 @@
+node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+*.keystore
+*.jks
+*.p12
+# Tauri 更新签名私钥，禁止提交仓库
+*.key
+build-signing.json5
