@@ -34,6 +34,29 @@ VALID_PERMISSION_MODES = ("delegate", "plan", "auto")
 VALID_NOTIFY_POLICIES = ("important", "always")
 VALID_THREAD_MODES = ("reuse", "new_each")
 
+# 引擎提示词缓存窗口 TTL（秒）：短窗口引擎 5 分钟，其余长窗口 1 小时。
+# 用于「下次唤醒时缓存大概率已过期」的热缓存提前压缩判定。
+WARM_CACHE_TTL_BY_ENGINE: dict[str, float] = {
+    "claude": 300.0,
+    "workbuddy": 300.0,
+    "glm": 300.0,
+    "kimi": 300.0,
+    "agy": 3600.0,
+    "codex": 3600.0,
+    "openai": 3600.0,
+    "pi": 3600.0,
+    "droid": 3600.0,
+    "muse": 3600.0,
+    "deepseek": 3600.0,
+}
+# 未知引擎回退长窗口默认 TTL
+DEFAULT_WARM_CACHE_TTL = 3600.0
+
+# 热缓存提前压缩的 settings 开关 key（默认开启）与上下文压力门槛
+WARM_COMPACT_ENABLED_SETTING = "dots_warm_compact_enabled"
+WARM_COMPACT_MIN_CONTEXT_PCT = 0.30          # 最近上下文占用占比门槛
+WARM_COMPACT_MIN_UNCOMPRESSED_ROUNDS = 4     # 未压缩轮次门槛（估算兜底）
+
 
 def _parse_cron_field(
     raw_field: str,
@@ -273,6 +296,62 @@ def _extract_clean_summary(
     return single_line[:140]
 
 
+def _engine_warm_cache_ttl(engine: str) -> float:
+    """查询指定引擎的提示词缓存窗口 TTL（秒），未知引擎回退长窗口默认值。"""
+    return float(WARM_CACHE_TTL_BY_ENGINE.get(str(engine or "").strip().lower(), DEFAULT_WARM_CACHE_TTL))
+
+
+def should_warm_cache_compact(
+    task: dict[str, Any],
+    thread: dict[str, Any],
+    now: float,
+    next_run_at: float,
+    context_info: dict[str, Any],
+) -> tuple[bool, str]:
+    """判定任务轮末是否应触发热缓存窗口提前压缩，返回 (是否触发, 原因说明)。
+
+    触发条件（全部满足）：
+    1. 非 once 单次任务（任务成功结束的判定由调用方在触发前完成）；
+    2. 存在下次运行时间，且剩余间隔超过缓存 TTL 的 85%（下次唤醒时缓存大概率已过期）；
+    3. 上下文压力达门槛：最近上下文占用占比 >= 30%，或未压缩轮次 >= 4 轮。
+    """
+    task = task if isinstance(task, dict) else {}
+    thread = thread if isinstance(thread, dict) else {}
+    info = context_info if isinstance(context_info, dict) else {}
+
+    # 条件 1：once 单次任务没有下次预热的意义
+    if str(task.get("schedule_kind") or "").strip().lower() == "once":
+        return False, "once 单次任务无需热缓存提前压缩"
+
+    # 条件 2：下次唤醒间隔需大概率超过引擎缓存 TTL（剩余 <= 85% TTL 时缓存仍热）
+    engine = str(
+        thread.get("last_engine") or thread.get("preferred_engine") or task.get("engine") or ""
+    ).strip().lower()
+    cache_ttl = _engine_warm_cache_ttl(engine)
+    next_run = float(next_run_at or 0.0)
+    now_val = float(now or 0.0)
+    if next_run <= 0.0:
+        return False, "任务已停用或无下次运行时间，跳过提前压缩"
+    remaining = next_run - now_val
+    if remaining <= cache_ttl * 0.85:
+        return False, (
+            f"距下次唤醒 {remaining:.0f}s 未超过 {engine or 'default'} 缓存 TTL 的 85%"
+            f"（{cache_ttl * 0.85:.0f}s），缓存大概率仍热"
+        )
+
+    # 条件 3：上下文压力门槛，避免空对话或极短会话无谓压缩
+    pct = info.get("context_pct")
+    rounds = int(info.get("uncompressed_rounds") or 0)
+    pct_ok = isinstance(pct, (int, float)) and math.isfinite(float(pct)) and float(pct) >= WARM_COMPACT_MIN_CONTEXT_PCT
+    rounds_ok = rounds >= WARM_COMPACT_MIN_UNCOMPRESSED_ROUNDS
+    if not (pct_ok or rounds_ok):
+        return False, (
+            "上下文占用未达 30% 且未压缩轮次不足 4 轮，跳过提前压缩"
+        )
+    pressure = f"上下文占用 {float(pct):.0%}" if pct_ok else f"未压缩轮次 {rounds} 轮"
+    return True, f"{pressure}，距下次唤醒 {remaining:.0f}s 超过 {engine or 'default'} 缓存 TTL 窗口"
+
+
 class ProactiveDotsManager:
     """常驻主动任务（Proactive Dots）后台调度、执行编排与风险门禁管理器。"""
 
@@ -286,6 +365,9 @@ class ProactiveDotsManager:
         self._leases: set[tuple[str, str]] = set()
         self._stop_event: asyncio.Event | None = None
         self._poll_task: asyncio.Task[None] | None = None
+        # 热缓存提前压缩：线程级防重入集合与后台任务强引用（防止被 GC 提前回收）
+        self._warm_compact_inflight: set[str] = set()
+        self._warm_compact_tasks: set[asyncio.Task[None]] = set()
 
     def start(self) -> None:
         """启动后台每 5 秒一次的常驻任务到期检查协程。"""
@@ -304,6 +386,9 @@ class ProactiveDotsManager:
         self._poll_task = None
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
+        # 取消仍在等待的热缓存提前压缩后台任务，避免排空期间悬挂
+        for warm_task in tuple(self._warm_compact_tasks):
+            warm_task.cancel()
 
     async def _poll_loop(self) -> None:
         """后台定时轮询循环：每 5 秒调用一次 tick() 检查并触发到期任务。"""
@@ -581,7 +666,125 @@ class ProactiveDotsManager:
                     "请在完成后清晰简明地汇报本次检查或执行的重点结论摘要。",
                 ]
             )
-        return "\n".join(lines)
+            return "\n".join(lines)
+
+    def _read_thread_context_info(self, thread_id: str) -> dict[str, Any]:
+        """读取线程最近一轮上下文占用占比与压缩检查点之后的未压缩轮次估算。
+
+        上下文占用占比 = (input_tokens + cached_tokens) / context_window，
+        取最近一条带 context_window 的助手消息；无法读取时占比为 None。
+        未压缩轮次 = 压缩检查点 cutoff 之后的助手消息条数。
+        """
+        info: dict[str, Any] = {"context_pct": None, "uncompressed_rounds": 0}
+        try:
+            messages = self.db.list_messages(thread_id, slim=True)
+        except Exception:
+            messages = []
+        assistant_rows = [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
+        for row in reversed(assistant_rows):
+            window = float(row.get("context_window") or 0)
+            if window > 0:
+                used = float(row.get("input_tokens") or 0) + float(row.get("cached_tokens") or 0)
+                info["context_pct"] = max(0.0, min(1.0, used / window))
+                break
+        try:
+            cutoff = int((self.db.compact_checkpoint(thread_id) or {}).get("cutoff") or 0)
+        except Exception:
+            cutoff = 0
+        info["uncompressed_rounds"] = sum(
+            1 for row in assistant_rows if int(row.get("id") or 0) > cutoff
+        )
+        return info
+
+    def _schedule_warm_cache_compact(
+        self,
+        task: dict[str, Any],
+        thread_id: str,
+        outcome: str,
+        now: float,
+    ) -> None:
+        """以独立后台任务调度热缓存提前压缩；当前线程无运行中事件循环时静默跳过。"""
+        next_run_at = float(task.get("next_run_at") or 0.0)
+        try:
+            warm_task = asyncio.create_task(
+                self._maybe_warm_cache_compact(task, thread_id, outcome, next_run_at, now)
+            )
+        except RuntimeError:
+            # 回调可能来自没有运行中事件循环的线程，安全跳过即可
+            return
+        self._warm_compact_tasks.add(warm_task)
+        warm_task.add_done_callback(self._warm_compact_tasks.discard)
+
+    async def _maybe_warm_cache_compact(
+        self,
+        task: dict[str, Any],
+        thread_id: str,
+        outcome: str,
+        next_run_at: float,
+        now: float | None = None,
+    ) -> None:
+        """热缓存窗口提前压缩执行器：全部条件满足时调用 compact，任何异常仅记日志。
+
+        绝不阻塞主流程，也绝不改变原有任务结果与通知链路。
+        """
+        try:
+            # settings 开关：默认开启，可通过 'dots_warm_compact_enabled' 一键关闭
+            enabled = self.db.get_setting(WARM_COMPACT_ENABLED_SETTING, True)
+            if not _coerce_bool(enabled, default=True):
+                return
+            # 仅任务成功结束（非 error / 非 aborted）时触发
+            if str(outcome or "").strip().lower() in ("error", "aborted"):
+                return
+            thread = self.db.get_thread(thread_id)
+            if thread is None:
+                return
+            # 线程必须已空闲且未在压缩中，且同线程无进行中的提前压缩
+            is_busy = (
+                bool(self.runner.is_running(thread_id))
+                if hasattr(self.runner, "is_running")
+                else False
+            )
+            if (
+                is_busy
+                or thread_id in getattr(self.runner, "_compacting", set())
+                or thread_id in self._warm_compact_inflight
+            ):
+                return
+            now_val = float(now) if now is not None else time.time()
+            context_info = self._read_thread_context_info(thread_id)
+            should, reason = should_warm_cache_compact(task, thread, now_val, next_run_at, context_info)
+            if not should:
+                logging.info("常驻任务跳过热缓存提前压缩 (thread_id=%s)：%s", thread_id, reason)
+                return
+            self._warm_compact_inflight.add(thread_id)
+            try:
+                # 局部导入避免模块加载期循环依赖
+                from . import slash_commands
+
+                result = await slash_commands.compact(
+                    self.db, self.runner, thread_id, {"reason": "warm_cache_precompact"}
+                )
+                logging.info(
+                    "常驻任务热缓存提前压缩完成 (thread_id=%s, task_id=%s, result=%s)",
+                    thread_id, task.get("id"), result,
+                )
+                # 广播留痕，便于前端与排障追踪
+                if hasattr(self.runner, "broadcast_global"):
+                    self.runner.broadcast_global({
+                        "type": "dots_warm_compact",
+                        "thread_id": thread_id,
+                        "task_id": str(task.get("id") or ""),
+                        "reason": "warm_cache_precompact",
+                        "result": result if isinstance(result, dict) else {},
+                    })
+            except Exception:
+                logging.exception(
+                    "常驻任务热缓存提前压缩失败（不影响任务主流程）(thread_id=%s)", thread_id
+                )
+            finally:
+                self._warm_compact_inflight.discard(thread_id)
+        except Exception:
+            logging.exception("常驻任务热缓存提前压缩调度异常 (thread_id=%s)", thread_id)
 
     def can_claim(self) -> bool:
         if self._stopped:
@@ -834,6 +1037,11 @@ class ProactiveDotsManager:
                         "thread_id": thread_id,
                     }
                 )
+
+            # ---- 轮末热缓存窗口提前压缩：仅成功收尾（非 error / 非 aborted）后异步触发 ----
+            # 内部自带开关、空闲检查、防重入与全量异常兜底，绝不影响本轮任务结果与通知链路。
+            if outcome not in ("error", "aborted"):
+                self._schedule_warm_cache_compact(latest_task, thread_id, outcome, time.time())
 
         full_kwargs: dict[str, Any] = {
             "thread_id": thread_id,

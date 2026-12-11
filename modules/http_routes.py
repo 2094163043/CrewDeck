@@ -14,12 +14,26 @@ import shutil
 import stat
 from collections import OrderedDict
 from contextlib import closing, suppress
+from datetime import datetime, timedelta, timezone
 
 from .attachments import read_attachment_request, save_attachments, upload_path
 from . import thread_history, inbox_core, interactive_questions
+from . import host_metrics, subagent_questions
 from . import client_releases as cr
 from . import push_routes as pr
 from . import im_routes as imr
+from .reminder_routes import register_reminder_routes
+from .relay_routes import register_relay_routes
+# 副屏只读监工薄接入：模块完全独立（见 monitor_routes.py），此处仅装配守卫与路由注册器。
+from .monitor_routes import monitor_readonly_guard_response, register_monitor_routes
+# AGY 会话写入口复用：占位模型识别与思考档位后缀判定（与接力回退共用同一份实现）。
+from .agy_quota_probe import agy_model_has_thought_suffix, is_placeholder_agy_model
+# W2-D：Agent OS 五大后端模块薄装配所需的类型与集中路由注册器
+from .agent_os_routes import register_agent_os_routes
+from .action_gate import ActionGateManager
+from .connector_vault import ConnectorVault
+from .event_connectors import EventTriggerManager
+from .spaces_core import SpacesManager
 from . import cli_discovery as cd, hub_extensions_routes as her
 from . import cli_platform
 from . import local_media
@@ -32,7 +46,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from .precompressed_static import PrecompressedStaticFiles
 
 from .cli_runners import CUSTOM_MAIN_ENGINE_ERROR, ThreadRunManager
@@ -86,10 +100,26 @@ from . import usage_core
 from . import telemetry_core
 from .usage_core import QuotaInspector, _get_tailai_home, context_catalog, inspect_muse_local_auth
 from .quota_forecast import attach_quota_forecasts
+from .workbuddy_checkin import WorkBuddyCheckinManager
 from .engine_extensions import EngineExtensionRegistry
 from . import general_settings_routes as gsr
 from .provider_remote_quota import REMOTE_QUOTA_PRESETS, describe_remote_quota
 from . import thread_titles
+
+
+async def _terminate_subagents_for_runs(runs, *, reason='', grace_seconds=2.0) -> int:
+    """按运行记录终止子代理进程树，兼容回收模块尚未就绪的情况。"""
+    if not runs:
+        return 0
+    try:
+        from . import turn_control
+        terminate = getattr(turn_control, 'terminate_subagent_runs_async', None)
+        if not callable(terminate):
+            return 0
+        return int(await terminate(runs, reason=reason, grace_seconds=grace_seconds) or 0)
+    except Exception:
+        # 清理失败不得阻断原有的 HTTP 响应。
+        return 0
 
 
 async def _await_first_and_cleanup(tasks: list[asyncio.Task[Any]]) -> None:
@@ -149,7 +179,9 @@ def _threads_snapshot_version(threads, context_windows) -> str:
             'queue_paused', 'message_count', 'title', 'title_source', 'last_model', 'last_duration_ms', 'total_tokens', 'total_cost_usd',
             'inbox_kind', 'inbox_manual', 'last_msg_id', 'awaiting_input',
             'pending_question_count', 'pending_question_mode','preferred_engine','preferred_model','preferred_effort',
-            'preferred_account_mode','preferred_account','subagent_override')
+            'preferred_account_mode','preferred_account','subagent_override',
+            # 等待接力摘要与跑完推送标记纳入版本哈希，保障侧栏与 /ws/events 即时感知。
+            'waiting_relay', 'push_when_done')
     return _digest([context_windows, [[thread.get(key) for key in keys] for thread in threads]])
 
 
@@ -633,23 +665,29 @@ def build_api_app(
     db: HubDatabase,
     exit_router: LocalExitProxyRouter,
     runner: ThreadRunManager,
-    wb_checkin: Any = None,
+    wb_checkin: WorkBuddyCheckinManager | None = None,
     pc_bridge: PCBridgeManager | None = None,
     dots: Any = None,
     extensions: EngineExtensionRegistry | None = None,
     push_hub: Any = None,
     im_hub: Any = None,
+    reminder_service: Any = None,
+    relay_service: Any = None,
+    action_gate: Any = None,
+    spaces_mgr: Any = None,
+    event_mgr: Any = None,
+    connector_vault: Any = None,
 ) -> FastAPI:
     # 默认 JSON 响应改走 orjson 快速编码；显式 JSONResponse 返回保持原样。
     app = FastAPI(title="TailAI Remote Hub", docs_url=None, redoc_url=None, openapi_url=None,
                   default_response_class=FastORJSONResponse)
     whois_cache = TailscaleWhoisCache()
     whois_snapshots = {}
-    checkin_mgr = wb_checkin
+    checkin_mgr = wb_checkin or WorkBuddyCheckinManager(db=db, exit_router=exit_router)
     ext_registry = extensions or EngineExtensionRegistry()
-    # 签到模块缺省时不注册，避免无该模块时启动失败。
-    if checkin_mgr is not None and ext_registry.get('account_checkin') is None:
-        ext_registry.register('account_checkin', checkin_mgr)
+    # 兼容未显式注入注册表的调用方：签到管理仍需登记，排空时统一停止且不重复停止。
+    if ext_registry.get('workbuddy_checkin') is None:
+        ext_registry.register('workbuddy_checkin', checkin_mgr)
     bridge_mgr = pc_bridge or PCBridgeManager(db=db, runner=runner)
 
     def _pc_agent_auth_host_id(token: str) -> str | None:
@@ -681,7 +719,73 @@ def build_api_app(
         except Exception:
             dots_mgr = None
     app.state.dots = dots_mgr
-    control = DrainControl(runner, bridge_mgr, checkin_mgr, dots=dots_mgr, extensions=ext_registry)
+    # 长任务提醒与跨会话接力服务：显式注入优先（生产由 app.py 装配并随 lifespan 启停）；
+    # 缺省时基于 db/runner/push_hub 惰性实例化，模块暂不可用则安全跳过，
+    # 确保旧调用方（含既有单测直接 build_api_app(db, router, runner)）无需改动即可挂载新路由。
+    if reminder_service is None:
+        try:
+            from .reminder_engine import LongTaskReminderService
+            reminder_service = LongTaskReminderService(db, runner, push_hub)
+        except Exception:
+            reminder_service = None
+    if relay_service is None:
+        try:
+            from .relay_engine import ThreadRelayService
+            relay_service = ThreadRelayService(db, runner, push_hub=push_hub,
+                                               reminder_service=reminder_service)
+        except Exception:
+            relay_service = None
+    app.state.reminder_service = reminder_service
+    app.state.relay_service = relay_service
+    # ------------------------------------------------------------------
+    # W2-D：Agent OS 五大模块薄装配 —— 未显式传入时基于 db 安全构建默认实例，
+    # 既有调用方（含旧单测直接 build_api_app(db, router, runner)）零改动即自动启用。
+    # ------------------------------------------------------------------
+    if connector_vault is None:
+        try:
+            connector_vault = ConnectorVault()
+        except Exception:
+            connector_vault = None
+    if action_gate is None:
+        try:
+            action_gate = ActionGateManager(
+                db,
+                # 广播与推送优先复用运行器的全局 WS 广播与统一推送底座
+                broadcast_fn=getattr(runner, 'broadcast_global', None),
+                push_hub=push_hub,
+            )
+        except Exception:
+            action_gate = None
+    if spaces_mgr is None:
+        try:
+            spaces_mgr = SpacesManager(
+                db, broadcast_fn=getattr(runner, 'broadcast_global', None))
+        except Exception:
+            spaces_mgr = None
+    if event_mgr is None and connector_vault is not None:
+        try:
+            event_mgr = EventTriggerManager(
+                db, connector_vault,
+                runner=runner,
+                action_gate=action_gate,
+                spaces_core=spaces_mgr,
+                push_hub=push_hub,
+            )
+        except Exception:
+            event_mgr = None
+    # IM 通道管理器复用同一份审批闸门：IM 侧动作也统一走 action_gate 审批。
+    if im_hub is not None and action_gate is not None:
+        try:
+            setattr(im_hub, 'action_gate', action_gate)
+        except Exception:
+            pass  # 个别管理器使用 __slots__ 等受限结构时静默跳过，不阻断装配
+    # 挂载到 app.state 供 lifespan 与其他模块读取
+    app.state.connector_vault = connector_vault
+    app.state.action_gate = action_gate
+    app.state.spaces_mgr = spaces_mgr
+    app.state.event_mgr = event_mgr
+    control = DrainControl(runner, bridge_mgr, checkin_mgr, dots=dots_mgr,
+                           extensions=ext_registry, event_mgr=event_mgr)
     mount_control(app, control)
     quota_inspector = QuotaInspector(exit_router=exit_router, db=db, wb_checkin=checkin_mgr,
                                      extensions=ext_registry)
@@ -749,19 +853,18 @@ def build_api_app(
 
     runner.on_account_switched_hook = _on_auto_account_switched
     # 直接调用 build_api_app 的入口与测试不经过 create_app，这里补绑使用中签到钩子。
-    if checkin_mgr is not None:
-        if getattr(runner, 'on_engine_used_hook', None) is None and callable(getattr(checkin_mgr, 'on_engine_used', None)):
-            runner.on_engine_used_hook = checkin_mgr.on_engine_used
-        # 后台自动或使用中签到成功后失效配额缓存：先调用既有回调链，再清空本引擎的配额缓存。
-        _prev_claimed = getattr(checkin_mgr, 'on_checkin_claimed', None)
+    if getattr(runner, 'on_engine_used_hook', None) is None and callable(getattr(checkin_mgr, 'on_engine_used', None)):
+        runner.on_engine_used_hook = checkin_mgr.on_engine_used
+    # 后台自动或使用中签到成功后失效配额缓存：先调用既有回调链，再清空本引擎的配额缓存。
+    _prev_claimed = getattr(checkin_mgr, 'on_checkin_claimed', None)
 
-        def _on_workbuddy_claimed(*args: Any, **kwargs: Any) -> None:
-            if callable(_prev_claimed):
-                _prev_claimed(*args, **kwargs)
-            invalidate_account_quota_cache('workbuddy')
-            quota_inspector.invalidate_cache()
+    def _on_workbuddy_claimed(*args: Any, **kwargs: Any) -> None:
+        if callable(_prev_claimed):
+            _prev_claimed(*args, **kwargs)
+        invalidate_account_quota_cache('workbuddy')
+        quota_inspector.invalidate_cache()
 
-        checkin_mgr.on_checkin_claimed = _on_workbuddy_claimed
+    checkin_mgr.on_checkin_claimed = _on_workbuddy_claimed
     usage_gateways = Snapshot('usage_gateways', 60, db)
     gb.register_gateway_routes(app, db, runner, quota_inspector, exit_router, usage_gateways)
 
@@ -948,12 +1051,20 @@ def build_api_app(
             if auth_host_id is None:
                 return JSONResponse({"error": "Invalid PC sync token"}, status_code=401)
             request.state.pc_agent_host_id = auth_host_id
+        elif path.startswith("/api/events/webhook/"):
+            # 事件 webhook 回调：路由内部强制 HMAC-SHA256 / Bearer 验签，
+            # 放行登录 Cookie 与同源写校验（外部回调方没有会话 Cookie 与 Origin）。
+            pass
         else:
             if not _check_same_origin_write(request):
                 return JSONResponse({"error": "Cross-site write request blocked"}, status_code=403)
+            # 副屏只读监工守卫：命中只读上下文（请求头/Referer/Query/Cookie/局域网开关）的
+            # 写操作一律 403，先于解锁检查执行；GET/HEAD/OPTIONS 与主站正常写零误伤。
+            ro_resp = monitor_readonly_guard_response(request)
+            if ro_resp is not None:
+                return ro_resp
             public_client_read = request.method in ("GET", "HEAD") and (
                 path == "/api/client/releases"
-                or path == "/api/auth/desktop-bootstrap"
                 or path.startswith("/api/client/tauri-updater/")
                 or path.startswith("/api/client/download/")
             )
@@ -970,33 +1081,6 @@ def build_api_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         return response
-
-    def _desktop_bootstrap_allowed(request: Request) -> bool:
-        """仅允许持有共享令牌的真实回环客户端，拒绝代理转发头伪造来源。"""
-        expected = (os.environ.get('HUB_DESKTOP_BOOTSTRAP_TOKEN') or '').strip()
-        client_host = request.client.host if request.client else ''
-        if not expected or client_host not in ('127.0.0.1', '::1'):
-            return False
-        if any(name == 'forwarded' or name.startswith('x-forwarded-') or name == 'x-real-ip'
-               for name in request.headers):
-            return False
-        authorization = request.headers.get('authorization', '')
-        supplied = (authorization[7:].strip() if authorization.lower().startswith('bearer ') else
-                    request.headers.get('x-tailai-desktop-bootstrap-token', '').strip())
-        if not supplied:
-            # Tauri 顶层跳转通过查询参数传递一次性引导令牌。
-            supplied = (request.query_params.get('token') or '').strip()
-        return hmac.compare_digest(supplied.encode('utf-8'), expected.encode('utf-8'))
-
-    @app.get('/api/auth/desktop-bootstrap')
-    async def api_auth_desktop_bootstrap(request: Request) -> RedirectResponse:
-        if not _desktop_bootstrap_allowed(request):
-            raise HTTPException(status_code=403, detail='Invalid desktop bootstrap request')
-        redirect = RedirectResponse(url='/', status_code=302)
-        redirect.headers['Cache-Control'] = 'no-store'
-        if auth_mgr.is_password_required():
-            _set_auth_cookie(request, redirect, auth_mgr.create_session_token())
-        return redirect
 
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:
@@ -1153,6 +1237,19 @@ def build_api_app(
     cr.register_client_release_routes(app, db=db)
     pr.register_push_routes(app, push_hub=push_hub)
     imr.register_im_routes(app, im_hub=im_hub)
+    # 挂载长任务提醒与跨会话接力路由：服务缺省时路由仍可用，仅触发/全局阈值类操作降级报错。
+    register_reminder_routes(app, db, push_hub, reminder_service)
+    register_relay_routes(app, db, relay_service)
+    # 挂载 Agent OS 五组路由（记忆/审批闸门/动态空间/事件触发器/连接器凭据）：
+    # 依赖缺省时由 register_agent_os_routes 内部基于 db 安全降级。
+    register_agent_os_routes(
+        app, db,
+        action_gate=action_gate,
+        spaces_mgr=spaces_mgr,
+        event_mgr=event_mgr,
+        vault=connector_vault,
+        broadcast_fn=getattr(runner, 'broadcast_global', None),
+    )
 
     workspace_git_cache: OrderedDict[str, tuple[float, tuple[str, str, bool]]] = OrderedDict()
 
@@ -1202,10 +1299,13 @@ def build_api_app(
         return patch
 
     def _subagent_options(body, thread=None):
+        # 顾问位键名与 W-Wire-1（runner 侧接线）对齐：仅当请求体显式携带时
+        # 才进入清洗与透传，旧 runner 未接受这些形参时保持旧行为，避免既有调用方报 TypeError。
         options = _sanitize_ui_prefs({key: body[key] for key in ('default_subagent', 'default_subagent_model',
             'default_subagent_effort', 'default_subagent_account', 'default_subagent_timeout',
             'subagent_step_timeout', 'subagent_verify_rounds',
-            'agy_native_orchestrator', 'delegate_review_rounds', 'delegate_max_parallel', 'subagent_lock_wait_sec') if key in body})
+            'agy_native_orchestrator', 'delegate_review_rounds', 'delegate_max_parallel', 'subagent_lock_wait_sec',
+            'advisor_enabled', 'advisor_harness', 'advisor_gate_limit', 'advisor_breaker_pct') if key in body})
         options = {key: value for key, value in options.items() if value is not None}
         # 子代理账号锁定是可选的显式布尔值：缺省 None 交给运行链路按锁定表自动判断。
         if isinstance(body.get('default_subagent_account_locked'), bool):
@@ -1316,6 +1416,31 @@ def build_api_app(
         if 'subagent_lock_wait_sec' in raw:
             from .subagent_harness import clamp_lock_wait_sec
             out['subagent_lock_wait_sec'] = clamp_lock_wait_sec(raw['subagent_lock_wait_sec'])
+        # 稀缺顾问位（Advisor）偏好：仅当请求显式携带时参与清洗合并，
+        # 缺省即默认语义（advisor_enabled=False、advisor_harness=''、
+        # advisor_gate_limit=3、advisor_breaker_pct=30），
+        # 与 subagent_harness.resolve_advisor_runtime 的兜底口径保持一致。
+        if 'advisor_enabled' in raw:
+            value = raw['advisor_enabled']
+            out['advisor_enabled'] = value if isinstance(value, bool) else False
+        if 'advisor_harness' in raw:
+            # 白名单清理：仅保留可打印且可 UTF-8 编码的字符，去首尾空白并截断 40；
+            # 非字符串一律回落空串（空串表示未指定顾问引擎）。
+            value = raw['advisor_harness']
+            if isinstance(value, str):
+                cleaned = ''.join(ch for ch in value if ch.isprintable()).strip()
+                try:
+                    cleaned.encode('utf-8')
+                except UnicodeError:
+                    cleaned = ''
+                out['advisor_harness'] = cleaned[:40]
+            else:
+                out['advisor_harness'] = ''
+        # 顾问位运行参数：统一经 clamp_advisor_runtime_value 夹紧（次数 1..10、百分比 5..80），
+        # None/布尔/非法值回落出厂默认（3 次与 30%）。
+        for advisor_key in ('advisor_gate_limit', 'advisor_breaker_pct'):
+            if advisor_key in raw:
+                out[advisor_key] = subagent_harness.clamp_advisor_runtime_value(advisor_key, raw[advisor_key])
         if 'agy_auto_compact_tokens' in raw:
             parsed = usage_core.parse_agy_auto_compact_tokens(raw['agy_auto_compact_tokens'])
             if parsed is not None:
@@ -1530,8 +1655,43 @@ def build_api_app(
                     msg['model'] = model
                 messages[index] = cli_powertools.with_agy_context(msg, thread, compaction=compaction_status)
 
+    def _relay_push_overlays():
+        """读取等待接力摘要（按目标会话）与开启“跑完推我”的会话名单。
+
+        接力与提醒写入走独立路径（不触发 list_revision），因此把两者的摘要
+        并入快照 rev；读取失败降级为空，不阻断侧栏加载。
+        """
+        try:
+            relays_map = db.list_waiting_relay_summary_map()
+        except Exception:
+            relays_map = {}
+        try:
+            push_ids = sorted(str(row.get('thread_id') or '')
+                              for row in db.list_thread_reminders(push_when_done_only=True)
+                              if row.get('thread_id'))
+        except Exception:
+            push_ids = []
+        return relays_map, push_ids
+
+    def _waiting_relay_with_titles(relays_map: dict, thread_id: str):
+        """把等待接力摘要补上上游中文标题（结构与侧栏快照完全一致），无则 None。"""
+        summary = relays_map.get(str(thread_id))
+        if not summary:
+            return None
+        titles = []
+        for wid in summary.get('watch_thread_ids') or []:
+            try:
+                upstream = db.get_thread(str(wid))
+            except Exception:
+                upstream = None
+            titles.append(str((upstream or {}).get('title') or wid))
+        return dict(summary, watch_titles=titles)
+
     def threads_snapshot():
-        rev = list_stamp()
+        relays_map, push_ids = _relay_push_overlays()
+        # 接力/提醒摘要并入 rev：创建或取消接力、开关“跑完推我”后立即失效重建，
+        # 无需等待 12 秒 TTL，保障侧栏开屏与 /ws/events 即时刷新。
+        rev = (*list_stamp(), _digest([relays_map, push_ids]))
         if snapshots.get('rev') == rev and time.monotonic() < snapshots['expires']:
             return snapshots['value']
         # 未被单测替换 list_threads 时，直接单次聚合查库并复用末条消息片段，省去二次回表。
@@ -1561,6 +1721,9 @@ def build_api_app(
                     and str(dismissed.get(str(thread['id']))) != str(badge[0])):
                 thread.update(awaiting_input=True, pending_question_mode='followup',
                               pending_question_count=badge[1])
+            # 轻量附加等待接力摘要与跑完推送标记：有接力则带上游中文标题列表，无则为 None。
+            thread['waiting_relay'] = _waiting_relay_with_titles(relays_map, thread['id'])
+            thread['push_when_done'] = thread['id'] in set(push_ids)
             _slim_sidebar_thread(thread)
         windows = context_catalog(db)
         result = threads, windows, _digest([windows, threads])
@@ -2087,8 +2250,6 @@ def build_api_app(
     # --- WorkBuddy 每日 100 积分签到接口（支持可选 account 指定分账号） ---
     @app.post("/api/workbuddy/checkin/claim")
     async def api_wb_claim(request: Request) -> dict[str, Any]:
-        if checkin_mgr is None:
-            raise HTTPException(status_code=503, detail="签到模块未启用")
         body = await _optional_json(request)
         acct = body.get("account")
         if isinstance(acct, str) and acct.strip():
@@ -2103,8 +2264,6 @@ def build_api_app(
 
     @app.post("/api/workbuddy/checkin/toggle")
     async def api_wb_toggle(request: Request) -> dict[str, Any]:
-        if checkin_mgr is None:
-            raise HTTPException(status_code=503, detail="签到模块未启用")
         body = await _optional_json(request)
         enabled = bool(body.get("enabled", True))
         acct = body.get("account")
@@ -2341,7 +2500,7 @@ def build_api_app(
             if "remote_quota" in body:
                 save_kwargs["remote_quota"] = body.get("remote_quota")
             await configure_official(db, exit_router, str(body.get("api_key") or ""),
-                                     str(body.get("default_exit") or "direct"), **save_kwargs)
+                                     str(body.get("default_exit") or "native_us"), **save_kwargs)
             try:
                 gb.sync_accounts(db, get_custom_provider(db, OFFICIAL_ID, include_secret=False))
             finally:
@@ -2612,8 +2771,24 @@ def build_api_app(
             raise HTTPException(400, str(exc)) from exc
 
     @app.get('/api/workspaces/git-diff')
-    async def api_workspace_git(workspace_dir: str = '', file: str = ''):
-        return await _workbench_call(workbench.inspect_workspace_git, workspace_dir, _registered_workspaces(), file)
+    async def api_workspace_git(workspace_dir: str = '', file: str = '', thread_id: str = '',
+                                only_turn: bool = False):
+        # 提供 thread_id 时读取该会话“本轮变更”文件清单：only_turn=True 只保留命中文件；
+        # 无论是否过滤都在返回体附带 turn_files_count（本轮变更文件总数）供前端渲染切换条徽标。
+        only_files = None
+        turn_files_count = 0
+        if thread_id:
+            turn_files = await asyncio.to_thread(db.get_thread_turn_changed_files, thread_id)
+            turn_files_count = len(turn_files)
+            if only_turn:
+                only_files = turn_files
+        result = await _workbench_call(
+            lambda allowed: workbench.inspect_workspace_git(
+                workspace_dir, allowed, file, only_files=only_files),
+            _registered_workspaces())
+        if thread_id:
+            result = dict(result, turn_files_count=turn_files_count)
+        return result
 
     @app.post('/api/workspaces/worktree')
     async def api_workspace_worktree(body: WorktreeCreate):
@@ -2697,9 +2872,35 @@ def build_api_app(
             raise HTTPException(400, '分页编号无效')
         return await asyncio.to_thread(thread_history.preview, db, thread_id, before)
 
+    def _inbox_snooze_view(summary: dict, include_snoozed: bool, limit: int) -> dict:
+        """对收件箱聚合结果应用暂搁过滤：未到期已暂搁的线程默认不计入待确认红点。
+
+        include_snoozed=True 时把暂搁项（附带 snoozed/snooze_until 标记）重新并入 items
+        便于前端展开查看，但 counts 仍只统计未暂搁项；snoozed_count 单独返回。
+        """
+        items = [item for item in (summary.get('items') or []) if isinstance(item, dict)]
+        kept: list[dict] = []
+        snoozed: list[dict] = []
+        for item in items:
+            thread = db.get_thread(str(item.get('thread_id') or ''))
+            if isinstance(thread, dict) and thread.get('is_snoozed'):
+                snoozed.append(dict(item, snoozed=True, snooze_until=thread.get('snooze_until')))
+            else:
+                kept.append(item)
+        counts = {'all': len(kept),
+                  **{kind: sum(item.get('kind') == kind for item in kept) for kind in inbox_core.KINDS}}
+        view_items = [*kept, *snoozed] if include_snoozed else kept
+        # 与 build_inbox_summary 保持同一排序语义，保证插入暂搁项后顺序仍稳定。
+        view_items.sort(key=lambda it: (inbox_core.KINDS.index(it['kind'])
+                                        if it.get('kind') in inbox_core.KINDS else len(inbox_core.KINDS),
+                                        -(it.get('updated_at') or 0)))
+        return dict(summary, items=view_items[:max(1, limit)], counts=counts, snoozed_count=len(snoozed))
+
     @app.get('/api/inbox')
-    async def api_inbox(limit: int = 120):
-        return await asyncio.to_thread(inbox_core.build_inbox_summary, db, runner, max(1, limit))
+    async def api_inbox(limit: int = 120, include_snoozed: bool = False):
+        # 先取全量聚合（counts 基于全部待办，与原语义一致），暂搁过滤后再按 limit 截断返回项。
+        summary = await asyncio.to_thread(inbox_core.build_inbox_summary, db, runner, 10 ** 9)
+        return await asyncio.to_thread(_inbox_snooze_view, summary, include_snoozed, max(1, limit))
 
     @app.post('/api/inbox/ack')
     async def api_inbox_ack(body: dict):
@@ -2734,6 +2935,12 @@ def build_api_app(
         runner.broadcast_global({'type': 'inbox_updated'})
         summary = await asyncio.to_thread(inbox_core.build_inbox_summary, db, runner, 0)
         return {'ok': True, 'thread': enriched, 'manual_confirm': enabled, 'counts': summary['counts']}
+
+    @app.get('/api/host-metrics')
+    async def api_host_metrics(force: bool = False):
+        """宿主机负载指标；?force=1 跳过短 TTL 缓存强制重新采样。"""
+        metrics = await asyncio.to_thread(host_metrics.get_host_metrics, force=force)
+        return {'ok': True, 'metrics': metrics}
 
     # --- 常驻主动任务 Dots 全套 REST 路由 ---
     def _require_dots() -> Any:
@@ -2889,13 +3096,22 @@ def build_api_app(
         body = await request.json()
         engine = str(body.get('preferred_engine') or body.get('engine') or 'agy').strip()
         _validate_main_engine(engine)
+        preferred_model = str(body.get("preferred_model") or "")
+        preferred_effort = str(body.get("preferred_effort") or "")
+        if engine == 'agy':
+            # AGY 会话写入口拦截内部占位模型 ID，避免脏模型入库后才在接力触发时暴露「模型出错了」。
+            if is_placeholder_agy_model(preferred_model):
+                raise HTTPException(400, f'无效的 AGY 模型 ID：{preferred_model}')
+            # 模型已自带思考档位（后缀或 orchestrator 融合模型）时，冗余 effort 自动清空。
+            if agy_model_has_thought_suffix(preferred_model):
+                preferred_effort = ''
         t = db.create_thread(
             **_choice_patch(body),
             title=str(body.get("title") or "新对话"),
             workspace_dir=body.get("workspace_dir"),
             preferred_engine=engine,
-            preferred_model=str(body.get("preferred_model") or ""),
-            preferred_effort=str(body.get("preferred_effort") or ""),
+            preferred_model=preferred_model,
+            preferred_effort=preferred_effort,
             preferred_exit=str(body.get("preferred_exit") or "auto"),
             permission_mode=_permission_mode(body.get("permission_mode")),
         )
@@ -2943,6 +3159,16 @@ def build_api_app(
         detail = await cached_detail('thread', thread_id, page, before, slim == '1', known_version, peek)
         if not detail:
             raise HTTPException(status_code=404, detail="对话不存在")
+        if not detail.get('unchanged') and 'thread' in detail:
+            # 详情出口与侧栏列表口径对齐：附加等待接力摘要与跑完推送标记。
+            # cached_detail 命中缓存时只返回浅拷贝，必须再浅拷贝 detail 与
+            # detail['thread'] 后才能写附加字段，绝不污染缓存中的原始 dict。
+            relays_map, push_ids = await asyncio.to_thread(_relay_push_overlays)
+            detail = detail.copy()
+            thread_overlay = dict(detail['thread'])
+            thread_overlay['waiting_relay'] = _waiting_relay_with_titles(relays_map, thread_id)
+            thread_overlay['push_when_done'] = thread_id in set(push_ids)
+            detail['thread'] = thread_overlay
         if 'version' not in detail:
             response.headers['X-TailAI-Live-Stamp'] = live_detail_stamp(thread_id, page, before, slim == '1', detail['compaction_status'])
         return detail
@@ -3072,6 +3298,23 @@ def build_api_app(
             raise HTTPException(400, 'pinned 必须为 0 或 1')
         if body.get('preferred_engine'):
             _validate_main_engine(str(body['preferred_engine']).strip())
+        # AGY 会话在写入口拦截占位模型并规范化冗余思考档位：缺省 engine/model/effort
+        # 均沿用原线程当前值。preferred_model/preferred_effort 只落 threads 表，
+        # thread_model_choice 缓存仅存账号模式与子代理覆盖项，路由层清空后两者天然一致。
+        if body.get('preferred_engine') or 'preferred_model' in body or 'preferred_effort' in body:
+            current = db.get_thread(thread_id)
+            if current:
+                effective_engine = str(body.get('preferred_engine') or current.get('preferred_engine') or '').strip()
+                if effective_engine == 'agy':
+                    explicit_model = body.get('preferred_model')
+                    if explicit_model is not None and is_placeholder_agy_model(str(explicit_model)):
+                        raise HTTPException(400, f'无效的 AGY 模型 ID：{explicit_model}')
+                    effective_model = str(body.get('preferred_model', current.get('preferred_model')) or '')
+                    effective_effort = str(body.get('preferred_effort', current.get('preferred_effort')) or '')
+                    if agy_model_has_thought_suffix(effective_model) and (
+                            'preferred_model' in body or 'preferred_effort' in body or effective_effort):
+                        # 模型自带思考档位时写入的冗余 effort 自动清空（含遗留脏 effort 的归一化）。
+                        body['preferred_effort'] = ''
         policy = _choice_patch(body)
         if 'preferred_account_mode' in policy:
             original = require_thread(thread_id)
@@ -3114,7 +3357,54 @@ def build_api_app(
         if hasattr(runner, 'clear_queued_turns'):
             runner.clear_queued_turns(thread_id, cleanup_files=True)
         if runner.is_running(thread_id):
-            await runner.stop_turn(thread_id)
+            try:
+                stop_and_wait = getattr(runner, 'stop_and_wait', None)
+                if callable(stop_and_wait):
+                    try:
+                        parameters = inspect.signature(stop_and_wait).parameters
+                    except (TypeError, ValueError):
+                        parameters = {}
+                    supports_timeout = 'timeout' in parameters or any(
+                        parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters.values()
+                    )
+                    if supports_timeout:
+                        await stop_and_wait(thread_id, timeout=3.0)
+                    else:
+                        # 旧版停止接口没有超时参数，由路由层保证删除等待有上界。
+                        await asyncio.wait_for(stop_and_wait(thread_id), timeout=3.0)
+                else:
+                    await runner.stop_turn(thread_id)
+            except Exception:
+                # 停止主回合失败不能阻断后续子代理清理与删除流程。
+                pass
+        running_runs = []
+        try:
+            list_running = getattr(db, 'list_running_subagent_runs_for_thread', None)
+            if callable(list_running):
+                running_runs = list_running(thread_id) or []
+            else:
+                list_runs = getattr(db, 'list_subagent_runs_for_thread', None)
+                if callable(list_runs):
+                    running_runs = [run for run in (list_runs(thread_id) or [])
+                                    if run.get('status') == 'running']
+                else:
+                    list_messages = getattr(db, 'list_messages', None)
+                    if callable(list_messages):
+                        running_runs = [
+                            run for message in (list_messages(thread_id) or [])
+                            for run in (message.get('subagent_runs') or [])
+                            if run.get('status') == 'running'
+                        ]
+        except Exception:
+            # 查询失败不能阻断会话删除。
+            running_runs = []
+        if running_runs:
+            try:
+                await _terminate_subagents_for_runs(
+                    running_runs, reason='所属会话已删除，后台子任务已终止', grace_seconds=2.0)
+            except Exception:
+                pass
         ok = db.delete_thread(thread_id)
         return {"ok": ok}
 
@@ -3219,6 +3509,13 @@ def build_api_app(
                 await asyncio.to_thread(db.clear_manual_confirm, thread_id)
                 snapshots.clear()
                 runner.broadcast_global({'type': 'inbox_updated'})
+            if thread.get('is_snoozed'):
+                # 用户发新消息即视为回归会话：自动解除暂搁（不刷新 updated_at），
+                # 避免该会话的待办继续被收件箱红点过滤吞掉。
+                fresh = await asyncio.to_thread(db.set_thread_snooze, thread_id, 0.0)
+                snapshots.clear()
+                runner.broadcast_global({'type': 'thread_state',
+                                         'thread': _enrich_thread(runner, fresh or thread)})
             return started
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve)) from ve
@@ -3234,6 +3531,59 @@ def build_api_app(
         if not thread:
             raise HTTPException(404, '会话不存在')
         return thread
+
+    @app.post('/api/threads/{thread_id}/snooze')
+    async def api_thread_snooze(thread_id: str, body: dict | None = None):
+        """设置会话暂搁：1h/tomorrow/indefinite/clear/custom；不刷新 updated_at。
+
+        写库后统一广播 thread_state，让所有在线端即时刷新侧栏与红点。
+        """
+        require_thread(thread_id)
+        body = body if isinstance(body, dict) else {}
+        mode = str(body.get('mode') or '').strip().lower()
+        if mode == '1h':
+            until = time.time() + 3600.0
+        elif mode == 'tomorrow':
+            # 次日 UTC+8 09:00：固定东八区偏移计算，不依赖宿主机时区。
+            tz8 = timezone(timedelta(hours=8))
+            expected = (datetime.now(tz8) + timedelta(days=1)).replace(
+                hour=9, minute=0, second=0, microsecond=0)
+            until = expected.timestamp()
+        elif mode == 'indefinite':
+            until = -1.0
+        elif mode == 'clear':
+            until = 0.0
+        elif mode == 'custom':
+            raw = body.get('snooze_until')
+            if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+                raise HTTPException(400, 'snooze_until 必须是数值时间戳')
+            try:
+                until = float(raw)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(400, 'snooze_until 必须是数值时间戳') from exc
+        else:
+            raise HTTPException(400, f'不支持的暂搁模式: {mode or "(空)"}')
+        try:
+            updated = await asyncio.to_thread(db.set_thread_snooze, thread_id, until)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, '会话不存在')
+        fresh = _enrich_thread(runner, updated)
+        snapshots.clear()
+        runner.broadcast_global({'type': 'thread_state', 'thread': fresh})
+        return {'ok': True, 'thread_id': thread_id, 'snooze_until': fresh.get('snooze_until'),
+                'is_snoozed': bool(fresh.get('is_snoozed'))}
+
+    @app.get('/api/threads/{thread_id}/subagents/tree')
+    async def api_thread_subagent_tree(thread_id: str, limit: int = 80):
+        """整会话子代理谱系树（主→子→孙）+ 当前线程未决的 saq_* 冒泡提问列表。"""
+        require_thread(thread_id)
+        tree = await asyncio.to_thread(db.list_thread_subagent_tree, thread_id, limit)
+        pending = await asyncio.to_thread(subagent_questions.list_pending_subagent_questions, thread_id)
+        return {'ok': True, 'thread_id': thread_id, **tree,
+                'pending_questions': [subagent_questions.format_question_for_thread_ui(record)
+                                      for record in pending]}
 
     @app.post('/api/threads/{thread_id}/question-response')
     async def api_question_response(thread_id: str, body: dict | None = None):
@@ -3251,13 +3601,30 @@ def build_api_app(
         answers = body.get('answers') if isinstance(body.get('answers'), dict) else None
         note = str(body.get('note') or '')
         control = runner._controls.get(thread_id)
-        if control is not None and control.pending_question is not None:
+        pending = control.pending_question if control is not None else None
+        if pending is not None and str(pending.get('id')) == question_id:
             try:
                 return runner.respond_pending_question(thread_id, question_id, action, answers, note)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
             except (KeyError, LookupError) as exc:
                 raise HTTPException(409, str(exc)) from exc
+        if question_id.startswith('saq_'):
+            # saq_* 子代理冒泡提问：运行时控制槽未命中时直接落盘应答，
+            # 让跨进程中继的子代理提问也能经 question-response 顺畅回流。
+            try:
+                record = await asyncio.to_thread(
+                    subagent_questions.answer_subagent_question, question_id, action, answers, note)
+            except ValueError as exc:
+                status = 400 if '不支持' in str(exc) else 409
+                raise HTTPException(status, str(exc)) from exc
+            fresh = _enrich_thread(runner, await asyncio.to_thread(db.get_thread, thread_id) or thread)
+            runner.broadcast_global({'type': 'thread_state', 'thread_id': thread_id, 'thread': fresh})
+            formatted = subagent_questions.format_question_for_thread_ui(record)
+            return dict(ok=True, mode='live', source='subagent', action=action,
+                        question_id=question_id, title=formatted.get('title'),
+                        summary=interactive_questions.summarize_question_answers(
+                            formatted, action, answers, note))
 
         followup = await asyncio.to_thread(runner.followup_question_for_thread, thread)
         if not followup or str(followup.get('id')) != question_id:
@@ -3392,7 +3759,39 @@ def build_api_app(
             raise HTTPException(409, '会话正在运行')
         from .workspace_checkpoint import result
         restoration = db.restore_workspace(thread_id, user['id']) if restore_requested else result()
-        db.truncate_messages(thread_id, user['id'] if editing else user['id'] + 1)
+        cutoff_id = user['id'] if editing else user['id'] + 1
+        running_runs = []
+        try:
+            list_running = getattr(db, 'list_running_subagent_runs_from_message', None)
+            if callable(list_running):
+                running_runs = list_running(thread_id, cutoff_id) or []
+            else:
+                list_runs = getattr(db, 'list_subagent_runs_for_thread', None)
+                if callable(list_runs):
+                    candidates = list_runs(thread_id) or []
+                else:
+                    list_messages = getattr(db, 'list_messages', None)
+                    candidates = [] if not callable(list_messages) else [
+                        run for message in (list_messages(thread_id) or [])
+                        for run in (message.get('subagent_runs') or [])
+                    ]
+                for run in candidates:
+                    try:
+                        affected = int(run.get('message_id') or 0) >= cutoff_id
+                    except (TypeError, ValueError):
+                        affected = False
+                    if affected and run.get('status') == 'running':
+                        running_runs.append(run)
+        except Exception:
+            # 查询失败不能阻断原有的重生成或编辑流程。
+            running_runs = []
+        if running_runs:
+            try:
+                await _terminate_subagents_for_runs(
+                    running_runs, reason='原回复已重新生成或编辑截断，后台子任务已终止', grace_seconds=2.0)
+            except Exception:
+                pass
+        db.truncate_messages(thread_id, cutoff_id)
         started = await runner.start_turn(thread_id, text, engine, model=body.get('model', target['model']),
                                        effort=body.get('effort', target['effort']), exit_choice=thread['preferred_exit'],
                                        permission_mode=_permission_mode(body.get('permission_mode', thread['permission_mode'])),
@@ -3910,7 +4309,6 @@ def build_api_app(
         )
         session.spawn()
         record["session"] = session
-        assert session.master_fd is not None or session._win_pty is not None or session._pipe_proc is not None
         master_fd = session.master_fd
         loop = asyncio.get_running_loop()
 
@@ -3934,17 +4332,7 @@ def build_api_app(
                     except asyncio.QueueFull:
                         pass
 
-        if os.name == 'nt':
-            # Windows 的 Proactor 事件环不支持 add_reader，由后台管道任务推送输出。
-            def _on_windows_output(chunk: bytes) -> None:
-                try:
-                    out_queue.put_nowait(chunk)
-                except asyncio.QueueFull:
-                    pass
-
-            session.output_callback = _on_windows_output
-        else:
-            loop.add_reader(session.master_fd, _on_pty_readable)
+            loop.add_reader(master_fd, _on_pty_readable)
 
         probe_warn_task: asyncio.Task[None] | None = None
         try:
@@ -3985,7 +4373,6 @@ def build_api_app(
                 while True:
                     raw = await websocket.receive_text()
                     if not _is_unlocked(websocket):
-                        session.close()
                         await websocket.close(code=4401, reason="session revoked")
                         return
                     try:
@@ -4016,11 +4403,10 @@ def build_api_app(
             if not watch_task.done():
                 watch_task.cancel()
             _unregister_browser_ws(record)
-            if os.name != 'nt':
-                try:
-                    loop.remove_reader(master_fd)
-                except Exception:
-                    pass
+            try:
+                loop.remove_reader(master_fd)
+            except Exception:
+                pass
             session.close()
 
     @app.get("/api/usage/summary")
@@ -4231,6 +4617,18 @@ def build_api_app(
         )
 
     app.mount("/static", PrecompressedStaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    # 副屏只读监工路由薄接入（GET /monitor 与 GET /api/monitor/snapshot）。
+    # 必须注册于 /static 挂载与 SPA catch-all 之前，确保 /monitor 优先返回真实 monitor.html；
+    # threads_snapshot 为零参同步函数，返回 (threads, windows, version) 元组，由监工模块自行适配。
+    register_monitor_routes(
+        app,
+        db=db,
+        static_dir=STATIC_DIR,
+        threads_snapshot_fn=threads_snapshot,
+        quota_inspector=quota_inspector,
+        active_slot_fn=lambda: _hub_config.HUB_SLOT,
+    )
 
     # 按 mtime_ns 与 size 缓存 index.html 内容，避免每次首屏访问重复读盘。
     _index_cache: dict[str, Any] = {"sig": None, "html": ""}

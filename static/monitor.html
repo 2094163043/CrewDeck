@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <!-- 副屏监工：独立页面，只读防误触，禁止任何写操作 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" id="metaThemeColor" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="CrewDeck 监工" />
+  <title>CrewDeck 副屏监工</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg?v=20261211-m4" />
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=20261211-m4" />
+  <script>
+    // 首屏前恢复主题记忆，避免暗/亮闪跳
+    (() => {
+      try {
+        const saved = localStorage.getItem('tailai_monitor_theme');
+        const t = saved === 'light' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', t);
+        const mc = document.getElementById('metaThemeColor');
+        if (mc) mc.setAttribute('content', t === 'dark' ? '#0b0e14' : '#f5f7fa');
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/monitor.css?v=8bf23c7d06" />
+</head>
+<body>
+  <!-- ═══ 顶部单行紧凑状态条 ═══ -->
+  <header class="mon-topbar">
+    <div class="mon-brand">
+      <img class="mon-brand-logo" src="/static/icon.svg?v=20261211-m4" alt="CrewDeck" width="22" height="22" />
+      <strong class="mon-brand-title">副屏监工</strong>
+      <div class="mon-lock-wrap">
+        <button type="button" id="readonlyBadge" class="mon-lock-badge" title="只读防误触状态" aria-haspopup="dialog" aria-expanded="false">
+          <i class="mon-lock-ico" aria-hidden="true"></i><span>只读</span>
+        </button>
+        <!-- 轻量只读防误触提示卡：仅 GET 跳转切换整机只读锁，不发任何 POST -->
+        <div id="readonlyCard" class="mon-lock-card" role="dialog" aria-label="只读防误触说明" hidden>
+          <h4>只读防误触</h4>
+          <p>本副屏处于纯监工模式：不提供任何写操作按钮，所有请求只读，并携带 <code>X-TailAI-Monitor-Readonly: 1</code> 头。</p>
+          <p id="lockDeviceHint">可对整机启用只读锁，锁住后副屏仅渲染、不可交互写入口。</p>
+          <div class="mon-lock-card-actions">
+            <a id="lockOnLink" href="/monitor?lock_device=1">启用整机只读锁</a>
+            <a id="lockOffLink" href="/monitor?lock_device=0">解除只读锁</a>
+            <button type="button" id="lockCardClose">知道了</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 分段控制器：看板 / 星盘（弹簧滑块） -->
+    <nav class="mon-seg" id="viewSeg" role="tablist" aria-label="视图切换">
+      <span class="seg-thumb" id="segThumb" aria-hidden="true"></span>
+      <button type="button" class="seg-btn is-active" data-view="board" role="tab" aria-selected="true">看板</button>
+      <button type="button" class="seg-btn" data-view="orbit" role="tab" aria-selected="false">星盘</button>
+    </nav>
+
+    <div class="mon-top-right">
+      <span id="monClock" class="mon-clock" title="东八区实时时钟">--:--:--</span>
+      <span id="chanState" class="mon-chan is-wait" title="实时通道状态">
+        <i class="mon-chan-dot" aria-hidden="true"></i><em id="chanLabel">连接中</em>
+      </span>
+      <button type="button" id="themeBtn" class="mon-top-btn" title="切换暗/亮主题">暗</button>
+      <button type="button" id="fsBtn" class="mon-top-btn" title="切换全屏">全屏</button>
+      <a class="mon-top-btn mon-main-link" href="/" target="_blank" rel="noopener noreferrer" title="在新标签打开主工作台">主工作台</a>
+    </div>
+  </header>
+
+  <!-- 断连与优雅降级提示条 -->
+  <div id="degradeBar" class="mon-degrade" role="status" hidden>
+    <i class="mon-degrade-dot" aria-hidden="true"></i>
+    <span id="degradeText">实时通道中断，已切换为轮询模式，正在静默重连…</span>
+  </div>
+
+  <main id="boardView" class="mon-view" role="tabpanel" aria-label="监工看板">
+    <!-- 4 枚紧凑 KPI 翻牌卡 -->
+    <section class="mon-kpis" aria-label="核心指标">
+      <div class="mon-kpi" id="kpiRunning">
+        <span class="mon-kpi-label">在跑会话</span>
+        <span class="mon-kpi-num" data-tick="0">0</span>
+        <span class="mon-kpi-sub" id="kpiRunningSub">—</span>
+      </div>
+      <div class="mon-kpi" id="kpiSubagents">
+        <span class="mon-kpi-label">并行子代理</span>
+        <span class="mon-kpi-num" data-tick="0">0</span>
+        <span class="mon-kpi-sub" id="kpiSubagentsSub">—</span>
+      </div>
+      <div class="mon-kpi" id="kpiRelays">
+        <span class="mon-kpi-label">等待接力</span>
+        <span class="mon-kpi-num" data-tick="0">0</span>
+        <span class="mon-kpi-sub" id="kpiRelaysSub">—</span>
+      </div>
+      <div class="mon-kpi is-alert" id="kpiAlerts">
+        <span class="mon-kpi-label">待人工处理</span>
+        <span class="mon-kpi-num" data-tick="0">0</span>
+        <span class="mon-kpi-sub" id="kpiAlertsSub">—</span>
+      </div>
+    </section>
+
+    <!-- 主画布响应式双栏 -->
+    <div class="mon-grid">
+      <div class="mon-col-main">
+        <!-- 活跃作业与子代理 2D 轻拓扑 -->
+        <section class="mon-panel" id="jobsPanel">
+          <header class="mon-panel-head">
+            <h2>活跃作业与子代理</h2>
+            <span class="mon-panel-cap" id="jobsCap">—</span>
+          </header>
+          <div class="mon-panel-body" id="jobsWrap"></div>
+        </section>
+
+        <!-- 跨会话接力流水线 -->
+        <section class="mon-panel" id="relayPanel">
+          <header class="mon-panel-head">
+            <h2>跨会话接力流水线</h2>
+            <span class="mon-panel-cap" id="relayCap">—</span>
+          </header>
+          <div class="mon-panel-body" id="relayWrap"></div>
+        </section>
+
+        <!-- 最近实况动态流 -->
+        <section class="mon-panel" id="eventsPanel">
+          <header class="mon-panel-head">
+            <h2>最近实况</h2>
+            <span class="mon-panel-cap">东八区</span>
+          </header>
+          <div class="mon-panel-body" id="eventsWrap"></div>
+        </section>
+      </div>
+
+      <aside class="mon-col-side">
+        <!-- 需人工处理告警 -->
+        <section class="mon-panel" id="alertsPanel">
+          <header class="mon-panel-head">
+            <h2>需人工处理</h2>
+            <span class="mon-panel-cap" id="alertsCap">—</span>
+          </header>
+          <div class="mon-panel-body" id="alertsWrap"></div>
+        </section>
+
+        <!-- 全引擎真实额度环 -->
+        <section class="mon-panel" id="quotaPanel">
+          <header class="mon-panel-head">
+            <h2>全引擎额度</h2>
+            <span class="mon-panel-cap" id="quotaCap">—</span>
+          </header>
+          <div class="mon-panel-body" id="quotaWrap"></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <!-- ═══ 氛围星盘视图 ═══ -->
+  <section id="orbitView" class="mon-view mon-view-orbit" role="tabpanel" aria-label="氛围星盘" hidden>
+    <div class="orbit-layout">
+      <!-- 主舞台：精密双层星盘 -->
+      <div class="orbit-stage" id="orbitStage">
+        <canvas id="orbitCanvas" aria-label="星盘动画：活跃会话、接力与哨兵态势"></canvas>
+        <!-- 只读星体详情浮卡 -->
+        <div id="orbitTooltip" class="orbit-tooltip" role="tooltip" hidden></div>
+        <!-- 精密图例胶囊条 -->
+        <div class="orbit-legend" aria-hidden="true">
+          <span class="legend-pill"><i class="lg-dot lg-core"></i>主审星枢</span>
+          <span class="legend-pill"><i class="lg-dot lg-worker"></i>并行执行</span>
+          <span class="legend-pill"><i class="lg-dot lg-relay"></i>跨会话接力</span>
+          <span class="legend-pill"><i class="lg-dot lg-sentinel"></i>顾问与主动管家</span>
+        </div>
+      </div>
+      <!-- 紧凑实况条：桌面/iPad 横屏在侧边，竖屏/手机落到底部 -->
+      <aside class="orbit-hud" id="orbitHud" aria-label="星盘实况">
+        <div class="orbit-hud-row" id="hudRings"></div>
+        <div class="orbit-hud-row" id="hudPills"></div>
+        <div class="orbit-hud-events" id="hudEvents"></div>
+      </aside>
+    </div>
+  </section>
+
+  <script src="/static/monitor.js?v=59bcb08838" defer></script>
+</body>
+</html>

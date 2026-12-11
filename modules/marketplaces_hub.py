@@ -38,7 +38,7 @@ ZIP_DOWNLOAD_LIMIT = 25 * 1024 * 1024
 ZIP_MAX_FILES = 300
 ZIP_MAX_TOTAL_SIZE = 40 * 1024 * 1024
 SKILL_FILE_MAX_BYTES = 8 * 1024 * 1024
-CLI_HOME_DIRS = (".claude", ".codex", ".gemini", ".kimi", ".workbuddy")
+CLI_HOME_DIRS = (".claude", ".codex", ".gemini", ".kimi-code", ".kimi", ".workbuddy")
 
 _SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+$")

@@ -24,7 +24,7 @@ _CONFIG_KEY = 'im_channels_config'
 _STATE_KEY = 'im_channels_state'
 _LEASE_KEY = 'im_channels_leader_lease'
 _LEASE_TTL = 25.0
-_PUBLIC_BASE = ''
+_PUBLIC_BASE = os.environ.get('HUB_PUBLIC_BASE_URL', '').rstrip('/')
 
 
 def _defaults() -> dict:
@@ -55,8 +55,11 @@ class IMChannelManager:
     """所有配置和运行状态均保存在 settings 表，不新增数据库结构。"""
 
     def __init__(self, db, runner, *, telegram_adapter=None, wechat_adapter=None,
-                 feishu_adapter=None, ws_runner_factory=None):
+                 feishu_adapter=None, ws_runner_factory=None, action_gate=None):
         self.db, self.runner = db, runner
+        # 动作审批闸门：显式注入优先；未注入时按需经 db 兜底构造（见 _action_gate）。
+        self.action_gate = action_gate
+        self._gate_fallback = None
         # 延迟导入，避免无 IM 适配器依赖时影响核心模块导入。
         from .im_protocols import FeishuAdapter, TelegramAdapter, WeChatILinkAdapter
         self.adapters = {'telegram': telegram_adapter or TelegramAdapter(),
@@ -344,7 +347,9 @@ class IMChannelManager:
             await self._send(msg.chat_id or msg.sender_id,
                              '可用命令：\n/help 命令帮助\n/new [标题] 新建会话\n/status 查看状态\n'
                              '/threads 最近会话\n/use <编号或会话ID> 切换会话\n'
-                             '/engine [引擎名] 查看或切换引擎\n/stop 停止当前任务', msg, reply_id)
+                             '/engine [引擎名] 查看或切换引擎\n/stop 停止当前任务\n'
+                             '/approve <审批码> 批准动作审批\n/reject <审批码> 拒绝动作审批\n'
+                             '（也可直接发送：批准 <审批码> / 拒绝 <审批码>）', msg, reply_id)
             return
         if text.startswith('/new'):
             title = text[4:].strip()[:80] or 'IM 新对话'
@@ -392,6 +397,12 @@ class IMChannelManager:
             await self._maybe_await(stop(tid))
             await self._send(msg.chat_id or msg.sender_id, '已请求停止当前会话任务。', msg, reply_id)
             return
+        # 薄接入动作审批快捷指令：/stop 之后、落入普通对话之前解析
+        # /approve <审批码> / /reject <审批码> 与中文 批准/拒绝，命中即回执不触发对话。
+        approval_reply = self._approval_reply(text, msg.channel)
+        if approval_reply is not None:
+            await self._send(msg.chat_id or msg.sender_id, approval_reply, msg, reply_id)
+            return
         tid = self._active_thread(msg)
         if not tid:
             first_line = next((line.strip() for line in text.splitlines() if line.strip()), 'IM 新对话')
@@ -414,6 +425,48 @@ class IMChannelManager:
             await self.runner.start_turn(tid, text, on_turn_finished=callback, suppress_push=True, **options)
         except Exception as exc:
             await self._send(msg.chat_id or msg.sender_id, f'任务启动失败：{self._error_text(exc)}', msg, reply_id)
+
+    def _action_gate(self):
+        """按需获取动作审批闸门：显式注入优先，否则基于 db 兜底构造并缓存。"""
+        if self.action_gate is not None:
+            return self.action_gate
+        if self._gate_fallback is None:
+            from .action_gate import ActionGateManager
+            self._gate_fallback = ActionGateManager(self.db)
+        return self._gate_fallback
+
+    def _approval_reply(self, text: str, channel: str) -> str | None:
+        """解析并执行 IM 审批指令，返回简明中文回执；非审批指令返回 None。
+
+        命中 /approve /reject 或中文 批准/拒绝 后直接拍板对应审批单；
+        解析与执行任何异常都收敛为回执文本，绝不把异常抛回消息循环。
+        """
+        try:
+            parsed = self._action_gate().parse_im_approval_command(text)
+        except Exception:
+            return None
+        if parsed is None:
+            return None
+        action, code, note = parsed
+        try:
+            if action == 'approve':
+                result = self._action_gate().approve(code, channel=channel, note=note)
+            else:
+                result = self._action_gate().reject(code, channel=channel, note=note)
+        except Exception as exc:
+            return f'审批 {code} 处理失败：{exc}'
+        if not result.get('ok'):
+            return f'审批 {code} 处理失败：{result.get("error") or "审批单不存在"}'
+        approval = result.get('approval') or {}
+        title = str(approval.get('title') or '').strip()
+        title_part = f'（{title}）' if title else ''
+        if result.get('already_decided'):
+            status = str(result.get('status') or approval.get('status') or '')
+            return f'审批 {code}{title_part} 已处理过（{status or "已办结"}），本次未变更。'
+        verb = '已批准' if action == 'approve' else '已拒绝'
+        if result.get('executed'):
+            return f'审批 {code}{title_part}{verb}并已执行。'
+        return f'审批 {code}{title_part}{verb}。'
 
     def _peer(self, msg: InboundIMMessage) -> str:
         return f'{msg.channel}:{msg.chat_id or msg.sender_id}'

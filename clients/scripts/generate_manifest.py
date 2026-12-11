@@ -207,7 +207,7 @@ def generate(directory, version="1.0.0", notes="", min_supported_version="0.0.0"
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="生成 TailAI 全端发布清单")
+    parser = argparse.ArgumentParser(description="生成 CrewDeck 全端发布清单")
     parser.add_argument("artifacts", help="构建产物根目录")
     parser.add_argument("--version", default="1.0.0")
     parser.add_argument("--notes", default="")

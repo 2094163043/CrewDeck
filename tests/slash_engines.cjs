@@ -19,13 +19,14 @@ const officialAgy=[
   ['run-workflow','编写并运行编排多智能体并行与流水线任务的 Python 工作流脚本。','native_passthrough','skill'],
   ['swarm','启动多智能体集群在共享消息板上并行协作与交叉核验。']
 ];
+const expectedWebNames=['/relay','/remind'];
 const liveCommands=[
   ...officialAgy.map(([name,description,execution='native_passthrough',source='native'])=>({name:'/'+name,description,execution,source,aliases:[]})),
   {name:'/kdocs',aliases:['/docs'],source:'skill',execution:'native_passthrough',description:'查询官方文档'},
   {name:'/diff',source:'web',execution:'web_action',description:'网页差异'},
   {name:'/fork',source:'terminal',execution:'terminal_only',description:'终端占位'}
 ];
-const ctx={performance,setInterval,clearInterval,setTimeout:fn=>fn(),Blob,URL,navigator:{},window:{},localStorage:{getItem:()=>null},document:{addEventListener(){},body:{appendChild(){}},createElement:()=>({dataset:{},click(){},remove(){}}),getElementById:id=>({promptInput:input,slashMenu:menu,composerSuggest:popup})[id]||null},toasts,sheets,
+const ctx={performance,setInterval,clearInterval,setTimeout:fn=>fn(),Blob,URL,navigator:{},window:{addEventListener(){}},localStorage:{getItem:()=>null},document:{addEventListener(){},head:{append(){},appendChild(){}},querySelector:()=>null,querySelectorAll:()=>[],body:{appendChild(){}},createElement:()=>({dataset:{},style:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){},removeAttribute(){},addEventListener(){},appendChild(){},querySelector:()=>null,querySelectorAll:()=>[],click(){},remove(){}}),getElementById:id=>({promptInput:input,slashMenu:menu,composerSuggest:popup})[id]||null},toasts,sheets,
   async request(path,opts={}){
     calls.push({path,method:opts.method,body:opts.body && JSON.parse(opts.body),silent:opts.silent});
     if(path.startsWith('/api/slash-commands')){
@@ -49,12 +50,12 @@ async function sent(value,canonical=value){await submit(value);const call=calls.
   await ctx.refreshSlashDirectory();assert.equal(calls.length,0);
   // 离线回退严格保持官方图 2 的 AGY 顺序、中文释义与干净名称。
   const fallbackHtml=type('/');
-  assert.deepEqual([...fallbackHtml.matchAll(/data-slash="([^"]+)"/g)].map(match=>match[1]),officialAgy.map(row=>'/'+row[0]));
+  assert.deepEqual([...fallbackHtml.matchAll(/data-slash="([^"]+)"/g)].map(match=>match[1]),[...officialAgy.map(row=>'/'+row[0]),...expectedWebNames]);
   for(const [name,description] of officialAgy){
     assert.match(fallbackHtml,new RegExp(`data-slash="/${name}"[^>]*>.*?<strong>${name}</strong><span title="${description.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}">${description}</span>`));
   }
   assert.doesNotMatch(fallbackHtml,/slash-badge|<small|工具原生|仅终端|网页工作台|aria-disabled/);
-  assert.equal((fallbackHtml.match(/class="slash-ico"/g)||[]).length,officialAgy.length);
+  assert.equal((fallbackHtml.match(/class="slash-ico"/g)||[]).length,officialAgy.length+expectedWebNames.length);
   assert.match(fallbackHtml,/<svg[^>]*stroke="currentColor"[^>]*fill="none"[^>]*stroke-width="1\.65"/);
   assert.doesNotMatch(fallbackHtml,/<strong>\/goal<\/strong>/);
   assert.match(type('/compac'),/data-slash="\/compact"/);assert.doesNotMatch(menu.innerHTML,/请先发送消息|aria-disabled/);
@@ -91,7 +92,7 @@ async function sent(value,canonical=value){await submit(value);const call=calls.
   // 动态目录只保留 native 与 skill，并保持后端顺序；网页及终端项绝不出现在菜单中。
   state.slashCaps.discovery=true;await ctx.refreshSlashDirectory();assert.equal(calls.at(-1).silent,true);assert.match(decodeURIComponent(calls.at(-1).path),/engine=agy&workspace_dir=\/工作区/);
   const liveHtml=type('/');
-  assert.deepEqual([...liveHtml.matchAll(/data-slash="([^"]+)"/g)].map(match=>match[1]),liveCommands.filter(row=>['native','skill'].includes(row.source)).map(row=>row.name));
+  assert.deepEqual([...liveHtml.matchAll(/data-slash="([^"]+)"/g)].map(match=>match[1]),[...liveCommands.filter(row=>['native','skill'].includes(row.source)).map(row=>row.name),...expectedWebNames]);
   assert.doesNotMatch(liveHtml,/slash-badge|aria-disabled|data-slash="\/(diff|fork)"/);
   assert.match(type('/kdoc'),/data-slash="\/kdocs"/);key('Escape');assert.equal(popup.hidden,true);
 
@@ -113,13 +114,13 @@ async function sent(value,canonical=value){await submit(value);const call=calls.
 
   state.selectedEngine='codex';type('/rev');assert.match(menu.innerHTML,/data-slash="\/review"/);assert.doesNotMatch(menu.innerHTML,/aria-disabled/);key('Escape');assert.equal(popup.hidden,true);
   await ctx.refreshSlashDirectory(true);await sent('/review 关注并发');
-  for(const driver of ['pi','deepseek','muse','openclaw','custom_acme']){
+  for(const driver of ['pi','kimi','muse','openclaw','custom_acme']){
     state.selectedEngine=driver;await ctx.refreshSlashDirectory(true);
-    if(driver.startsWith('custom_')){type('/');assert.equal(menu.hidden,true);}
+    if(driver.startsWith('custom_')){type('/');assert.equal(menu.hidden,false);assert.match(menu.innerHTML,/data-slash="\/relay"/);assert.match(menu.innerHTML,/data-slash="\/remind"/);}
     else{await ctx.refreshSlashDirectory(true);}
   }
-  for(const driver of ['custom_alpha','custom_beta']){state.selectedEngine=driver;await ctx.refreshSlashDirectory(true);type('/');assert.equal(menu.hidden,true);}
-  type('/');assert.equal(menu.hidden,true);assert.equal(popup.hidden,true);
+  for(const driver of ['custom_alpha','custom_beta']){state.selectedEngine=driver;await ctx.refreshSlashDirectory(true);type('/');assert.equal(menu.hidden,false);assert.match(menu.innerHTML,/data-slash="\/relay"/);assert.match(menu.innerHTML,/data-slash="\/remind"/);}
+  type('/');assert.equal(menu.hidden,false);assert.match(menu.innerHTML,/data-slash="\/relay"/);assert.match(menu.innerHTML,/data-slash="\/remind"/);assert.equal(popup.hidden,false);
   state.selectedEngine='agy';offline=true;const count=toasts.length;await ctx.refreshSlashDirectory(true);assert.equal(toasts.length,count);assert.match(type('/compac'),/\/compact/);
   assert.equal(menu.hidden,false);ctx.showSlashHelp();assert.match(sheets.pop(),/官方上游命令与技能/);
   for(const token of ['goal','grill-me','teamwork','boost','schedule','browser','swarm'])assert.match(type('/'+token),new RegExp(`data-slash="/${token}"`));

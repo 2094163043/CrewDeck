@@ -83,6 +83,18 @@
     callGlobal('openSheet', [title, html, wide]);
   }
 
+  // 插件加载态骨架样式：模块内注入一次，固定最小高度防止首屏与渲染后高度猛跳。
+  function ensurePluginLoadingStyles() {
+    if (qs('#pluginLoadingStyles') || !document.head) return;
+    const style = el('style', '', `
+.plugin-loading{display:grid;gap:10px;min-height:200px;align-content:start;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--surface-soft)}
+.plugin-skeleton-line{display:block;height:14px;border-radius:7px;background:color-mix(in srgb,var(--ink-3) 18%,transparent)}
+.plugin-loading-text{color:var(--ink-3);font-size:12.5px}
+`);
+    style.id = 'pluginLoadingStyles';
+    document.head.appendChild(style);
+  }
+
   function closeSheetSafely() {
     callGlobal('closeSheet', []);
   }
@@ -745,6 +757,12 @@
     return card;
   }
 
+  // 与 renderCuratedCard 的已安装匹配规则保持一致：key 命中或 engine+id 命中，且 installed 为真。
+  function isCuratedInstalled(plugin) {
+    return plugins.some((item) => item && item.installed
+      && (item.key === plugin.key || (item.engine === plugin.engine && item.id === plugin.id)));
+  }
+
   function renderCuratedCard(plugin) {
     const card = el('article', 'plugin-card plugin-curated-card');
     const head = el('div', 'plugin-card-head');
@@ -801,20 +819,25 @@
       empty.textContent = loadError || (searchQuery.trim() ? '没有匹配的插件' : '当前引擎暂无插件');
     }
 
+    // 过滤掉已安装的精选插件，避免与已安装列表同屏重复成卡。
+    const visibleCurated = curated.filter((plugin) => !isCuratedInstalled(plugin));
     const curatedGrid = qs('.plugin-curated-grid');
     if (curatedGrid) {
       curatedGrid.innerHTML = '';
-      curated.forEach((plugin) => curatedGrid.appendChild(renderCuratedCard(plugin)));
-      curatedGrid.hidden = curated.length === 0;
+      visibleCurated.forEach((plugin) => curatedGrid.appendChild(renderCuratedCard(plugin)));
+      curatedGrid.hidden = visibleCurated.length === 0;
     }
     const curatedEmpty = qs('.plugin-curated-empty');
-    if (curatedEmpty) curatedEmpty.hidden = curated.length > 0;
+    if (curatedEmpty) {
+      curatedEmpty.hidden = visibleCurated.length > 0;
+      curatedEmpty.textContent = curated.length > 0 ? '全部精选插件均已安装' : '暂无精选推荐';
+    }
     const listSection = qs('.plugin-list-section');
     const listCount = listSection && qs('.plugin-section-count', listSection);
     if (listCount) listCount.textContent = `${list.length} 项`;
     const curatedSection = qs('.plugin-curated');
     const curatedCount = curatedSection && qs('.plugin-section-count', curatedSection);
-    if (curatedCount) curatedCount.textContent = `${curated.length} 项`;
+    if (curatedCount) curatedCount.textContent = `${visibleCurated.length} 项`;
   }
 
   function renderAll() {
@@ -975,6 +998,19 @@
 
   async function openPluginsCenterSheet() {
     openSheetSafely('原生插件中心', '<div class="plugin-loading">正在加载插件…</div>', true);
+    // 加载期间立即前置扩展中心导航与骨架占位：切换页签时顶部导航不再闪断消失。
+    ensurePluginLoadingStyles();
+    const body = qs('#sheetBody');
+    if (body) {
+      body.appendChild(makeBackBar('管理 AGY / Codex / Pi 原生插件'));
+      const loading = qs('.plugin-loading', body);
+      if (loading) {
+        loading.innerHTML = '<span class="plugin-skeleton-line"></span>' +
+          '<span class="plugin-skeleton-line is-wide"></span>' +
+          '<span class="plugin-skeleton-line"></span>' +
+          '<span class="plugin-loading-text">正在加载插件…</span>';
+      }
+    }
     try { await refreshPlugins(false); } catch (_) { /* 失败状态已在面板内展示 */ }
   }
 

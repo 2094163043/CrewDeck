@@ -119,9 +119,8 @@ AUTH_WINDOW = 16384
 def valid_embedded_login(engine, command):
     if engine == 'deepseek':
         # DeepSeek Harness 仅放行专用凭据配置脚本与只读诊断命令。
-        return command in (str(Path(__file__).resolve().parents[1] / 'bin/dsh-auth'),
-                           str(APP_ROOT / 'bin/dsh-auth'), './bin/dsh-auth', 'bin/dsh-auth',
-                           'dsh --version', 'dsh web --no-open')
+        allowed = str(Path(APP_ROOT) / 'bin' / 'dsh-auth')
+        return command in (allowed, 'dsh-auth', 'dsh --version', 'dsh web --no-open')
     if engine == 'pi':
         return command in ('pi', 'pi --list-models') or bool(re.fullmatch(r'pi auth login [a-zA-Z0-9][a-zA-Z0-9._-]*', command))
     return engine != 'openclaw' or command in ('openclaw configure', 'openclaw onboard',
@@ -148,11 +147,6 @@ class InteractivePtySession:
         self.cols = max(40, min(cols, 300))
         self.rows = max(12, min(rows, 120))
         self.master_fd: int | None = None
-        self._win_pty: Any = None
-        self._pipe_proc: subprocess.Popen[bytes] | None = None
-        self._read_task: asyncio.Task[None] | None = None
-        self.output_callback: Any = None
-        self.on_exit: Any = None
         self.pid: int | None = None
         self.output_callback = output_callback
         self._win_pty = None
@@ -214,12 +208,7 @@ class InteractivePtySession:
 
         ea.environment(env, self.engine, self.account)
         os.makedirs(self.cwd, exist_ok=True)
-        if os.name == 'nt' or pty is None:
-            self._spawn_windows(env)
-            return
 
-        master_fd, slave_fd = pty.openpty()
-        self._set_winsize(slave_fd, self.rows, self.cols)
         pid = os.fork()
         if pid == 0:
             try:
@@ -249,59 +238,6 @@ class InteractivePtySession:
 
         if self.initial_cmd:
             os.write(master_fd, (self.initial_cmd + "\n").encode("utf-8"))
-
-    def _spawn_windows(self, env: dict[str, str]) -> None:
-        """优先使用 ConPTY，未安装 pywinpty 时退回可读写的子进程管道。"""
-        shell = os.environ.get('COMSPEC', 'cmd.exe')
-        command = [shell, '/Q']
-        try:
-            from winpty import PtyProcess  # type: ignore
-        except ImportError:
-            PtyProcess = None
-        if PtyProcess is not None:
-            try:
-                terminal = PtyProcess.spawn(command, dimensions=(self.rows, self.cols), cwd=self.cwd, env=env)
-                self._win_pty = terminal
-                self.pid = terminal.pid
-                self._read_task = asyncio.create_task(self._pump_windows_output())
-                if self.initial_cmd:
-                    terminal.write(self.initial_cmd + '\r')
-                return
-            except Exception:
-                self._win_pty = None
-        creationflags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-        self._pipe_proc = subprocess.Popen(command, cwd=self.cwd, env=env,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            creationflags=creationflags)
-        self.pid = self._pipe_proc.pid
-        self.master_fd = self._pipe_proc.stdout.fileno() if self._pipe_proc.stdout else None
-        self._read_task = asyncio.create_task(self._pump_windows_output())
-        if self.initial_cmd:
-            self.write(self.initial_cmd + '\r')
-
-    async def _pump_windows_output(self) -> None:
-        try:
-            while not self._closed:
-                if self._win_pty is not None:
-                    data = await asyncio.to_thread(self._win_pty.read, 16384)
-                elif self.master_fd is not None:
-                    data = await asyncio.to_thread(os.read, self.master_fd, 16384)
-                else:
-                    break
-                if not data:
-                    break
-                await self._emit_output(data)
-        except (OSError, EOFError):
-            pass
-        finally:
-            if self.on_exit:
-                self.on_exit()
-
-    async def _emit_output(self, data: bytes) -> None:
-        if self.output_callback is not None:
-            result = self.output_callback(data)
-            if result is not None:
-                await result
 
     @staticmethod
     def _windows_shell_command(env: dict[str, str]) -> list[str]:
@@ -550,18 +486,12 @@ class InteractivePtySession:
                 pass
             self.master_fd = None
         if self.pid is not None:
-            if os.name == 'posix' and hasattr(os, 'killpg') and hasattr(os, 'getpgid'):
-                try:
-                    os.killpg(os.getpgid(self.pid), signal.SIGTERM)
-                except Exception:
-                    try:
-                        os.kill(self.pid, signal.SIGTERM)
-                    except Exception:
-                        pass
-            else:
+            try:
+                os.killpg(os.getpgid(self.pid), signal.SIGTERM)
+            except Exception:
                 try:
                     os.kill(self.pid, signal.SIGTERM)
-                except OSError:
+                except Exception:
                     pass
             try:
                 os.waitpid(self.pid, os.WNOHANG)

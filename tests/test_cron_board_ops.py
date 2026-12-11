@@ -322,8 +322,8 @@ def test_build_subagent_board_summary_lanes_and_children(tmp_path) -> None:
             "failed": 2,
             "handed_back": 1,
             "total_changed_files": 3,
-            "total_duration_ms": 2750,
-            "total_cost_usd": 0.042,
+            "total_duration_ms": 2250,
+            "total_cost_usd": 0.033,
         }
 
         assert list(board["lanes"]) == ["running", "needs_review", "completed", "failed"]

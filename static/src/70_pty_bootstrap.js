@@ -208,6 +208,31 @@
     lightBoxState.origPath='';
   }
   // 图片加载失败时切换为友好占位，保留下方复制路径按钮。
+  // 在同一消息范围内为图片引用胶囊查找已渲染的图片卡片：依次按槽位、原始路径、引用源匹配。
+  function findCardForImgRef(scope, imgRef){
+    if(!imgRef)return null;
+    const cards=scope.querySelectorAll?.('.md-img-card')||[];
+    const slot=imgRef.dataset?.imgSlot;
+    if(slot){
+      const slotted=scope.querySelectorAll?.('.md-img-card[data-img-card-slot]')||[];
+      const matched=[...slotted].find(item=>item.dataset?.imgCardSlot===slot);
+      if(matched)return matched;
+    }
+    const orig=imgRef.dataset?.imgOrig;
+    if(orig){
+      const matched=[...cards].find(item=>item.querySelector?.('.md-img-wrap')?.dataset?.imgOrig===orig);
+      if(matched)return matched;
+    }
+    const refSrc=imgRef.dataset?.imgRefSrc;
+    if(refSrc){
+      const matched=[...cards].find(item=>{
+        const wrap=item.querySelector?.('.md-img-wrap');
+        return wrap?.dataset?.fullSrc===refSrc||item.querySelector?.('img')?.getAttribute('src')===refSrc;
+      });
+      if(matched)return matched;
+    }
+    return null;
+  }
   function markBrokenMdImage(img){
     if(!img||img.dataset.broken==='1')return;
     const rawSrc=img.getAttribute('src')||'';
@@ -235,6 +260,15 @@
       for(const ref of refs)if(ref.dataset?.imgSlot===slot)ref.classList.add('is-broken');
     }
     const wrap=img.closest('.md-img-wrap');
+    // 无槽位的引用胶囊按原始路径或引用源匹配，同样标记破损。
+    if(scope.querySelectorAll){
+      const orig=wrap?.dataset?.imgOrig;
+      const fullSrc=wrap?.dataset?.fullSrc||rawSrc;
+      const refs=scope.querySelectorAll('.md-img-inline-ref')||[];
+      for(const ref of refs){
+        if((orig&&ref.dataset?.imgOrig===orig)||(fullSrc&&ref.dataset?.imgRefSrc===fullSrc))ref.classList.add('is-broken');
+      }
+    }
     const host=wrap||card;
     if(host){
       host.dataset.broken='1';
@@ -614,7 +648,7 @@
       Object.assign(state.customDraft, {
         id: officialId,
         base_url: openAIBase,
-        default_exit: found?.default_exit || 'direct',
+        default_exit: found?.default_exit || 'cloud_us',
         remote_quota: officialQuota ? JSON.parse(JSON.stringify(officialQuota)) : null
       });
       return;
@@ -1058,8 +1092,20 @@
     };
     window.addEventListener('resize',()=>{if(!floatingSidebar())toggleMobileSidebar(false);syncSidebarToggleAria();fitViewport();});
     window.addEventListener('orientationchange',scheduleViewportSync);
-    // iPadOS 独立 PWA 收起软键盘时不会触发可靠的高度变化回调，靠失焦补一次回弹。
-    document.addEventListener('focusout',()=>{if(isAppleTouch&&isStandalonePwa())scheduleViewportSync();});
+    // 文本输入类控件判定：软键盘只可能由这些控件唤起；checkbox/radio/button 等选择与按钮型 INPUT 不算。
+    const isTextInputTarget=(el)=>{
+      const tag=el&&el.tagName;
+      if(tag==='TEXTAREA'||tag==='SELECT')return true;
+      if(el&&el.isContentEditable)return true;
+      return tag==='INPUT'&&!/^(checkbox|radio|button|submit|reset|file|range|color)$/i.test(el.type||'');
+    };
+    // iPadOS 独立 PWA 收起软键盘时不会触发可靠的高度变化回调，靠文本输入控件失焦补一次回弹；
+    // 仅当键盘态已开或失焦目标是文本输入类控件时才双档重算。从带 tabindex='0' 的侧栏对话行、
+    // 普通按钮移开焦点不再误触发 120ms/350ms 视口重算与 scrollTo(0,0)，真实收键盘行为保持不变。
+    document.addEventListener('focusout',(event)=>{
+      if(!(isAppleTouch&&isStandalonePwa()))return;
+      if(document.documentElement.classList.contains('is-vk-open')||isTextInputTarget(event?.target))scheduleViewportSync();
+    });
     // 主屏 PWA 冷启动或从后台热唤醒时不一定触发 resize，靠 pageshow 与回到前台补齐视口校验。
     window.addEventListener('pageshow',()=>{if(isAppleTouch&&isStandalonePwa())scheduleViewportSync();});
     document.addEventListener('visibilitychange',()=>{if(!document.hidden&&isAppleTouch&&isStandalonePwa())scheduleViewportSync();});
@@ -1151,12 +1197,10 @@
     document.addEventListener('click',event=>{
       const ttl=event.target.closest('[data-ttl]');if(ttl){$('pcTtlSel').value=ttl.dataset.ttl;ttl.parentElement.querySelectorAll('button').forEach(btn=>btn.classList.toggle('is-active',btn===ttl));}
       const trigger=event.target.closest('[data-preview]');if(trigger)openImagePreview(trigger);
-      const imgRef=event.target.closest('[data-img-slot]');
+      const imgRef=event.target.closest('.md-img-inline-ref, [data-img-slot]');
       if(imgRef){
         const scope=imgRef.closest('.turn-assistant, .turn-user, .branch-prose, .run-section, .preview-md, .mcb-md')||document;
-        const slot=imgRef.dataset.imgSlot;
-        const cards=scope.querySelectorAll?.('.md-img-card[data-img-card-slot]')||[];
-        const card=[...cards].find(item=>item.dataset?.imgCardSlot===slot);
+        const card=findCardForImgRef(scope, imgRef);
         if(card){
           if(card.classList.contains('is-broken')){
             const orig=imgRef.dataset.imgOrig;

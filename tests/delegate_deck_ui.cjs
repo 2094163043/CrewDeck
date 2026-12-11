@@ -50,7 +50,7 @@ async function* scenario(){
   state.activeThreadId='thread'; state.uiPrefs.drawer_open=false;
   Object.assign(state.uiPrefs,{subagent_escalate_effort:false,subagent_models:{codex:{model:'test-model',effort:'low'}}});
   // 出厂默认值与范围由 bootstrap 下发，这里按后端口径注入。
-  state.subagentRuntimeDefaults={subagent_step_timeout:180,default_subagent_timeout:900,
+  state.subagentRuntimeDefaults={subagent_step_timeout:180,default_subagent_timeout:1500,
     subagent_verify_rounds:2,delegate_review_rounds:2,delegate_direct_max_files:2};
   state.subagentRuntimeLimits={subagent_step_timeout:[60,600],default_subagent_timeout:[180,1800],
     subagent_verify_rounds:[0,3],delegate_review_rounds:[1,3],delegate_direct_max_files:[0,3]};
@@ -93,7 +93,7 @@ async function* scenario(){
   await preference('[data-runtime-reset]',{subagent_step_timeout:null,default_subagent_timeout:null,subagent_verify_rounds:null,
     delegate_review_rounds:null,delegate_direct_max_files:null,subagent_escalate_effort:true});
   check(Number(one(eco(),'[data-runtime-input="subagent_step_timeout"]').value)===180
-    &&Number(one(eco(),'[data-runtime-input="default_subagent_timeout"]').value)===900
+    &&Number(one(eco(),'[data-runtime-input="default_subagent_timeout"]').value)===1500
     &&one(eco(),'[data-runtime-reset]').disabled,'恢复默认后未回落出厂值');
   $('modeChipBtn').click();
 
@@ -158,7 +158,7 @@ async function* scenario(){
   }
   const waitKey='subagent_lock_wait_sec',parallelKey='delegate_max_parallel';
   const current=attr=>one(pop,`[data-${attr}][aria-pressed="true"]`);
-  for(const [attr,label,value] of [['step-timeout','3m','180'],['timeout','15m','900'],['verify-rounds','2 轮','2'],['direct-files','2 文件','2'],['review-rounds','2 轮','2'],['lock-wait','3m','180'],['delegate-parallel','积极 4 路','4']]){
+  for(const [attr,label,value] of [['step-timeout','3m','180'],['timeout','25m','1500'],['verify-rounds','2 轮','2'],['direct-files','2 文件','2'],['review-rounds','2 轮','2'],['lock-wait','3m','180'],['delegate-parallel','积极 4 路','4']]){
     const button=current(attr);
     check(button.textContent===label && button.getAttribute('data-'+attr)===value && getComputedStyle(button).boxShadow!=='none','默认高亮 '+label);
   }
@@ -166,7 +166,7 @@ async function* scenario(){
     yield {width,height};
     await until(()=>innerWidth===width && innerHeight===height,'视口尺寸错误');
     document.documentElement.dataset.theme=theme;
-    if(width>640)check(pop.offsetWidth===368,'桌面或平板浮层宽度 '+pop.offsetWidth);
+    if(width>640)check(pop.offsetWidth===428,'桌面或平板浮层宽度 '+pop.offsetWidth);
     checkRuntimeLayout();
     if(width<=640){
       const ecoBox=one(pop,'.mode-eco-box');if(!ecoBox.open)one(ecoBox,'summary').click();

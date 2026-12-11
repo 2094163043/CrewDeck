@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-REPO_URL = "https://github.com/2094163043/tail-ai-hub"
+REPO_URL = "https://github.com/2094163043/CrewDeck"
 
 # 按平台与架构顺序提取面向人工下载的安装包，排除 .sig 与内部更新包。
 INSTALLER_TARGETS: Tuple[Tuple[str, str, str, Tuple[str, ...]], ...] = (
@@ -90,12 +90,12 @@ def _default_installers(version: str) -> List[Tuple[str, List[str]]]:
     """未提供 manifest 时按标准命名给出各平台下载文件名。"""
     ver = normalize_version(version)
     return [
-        ("Windows (x64)", [f"TailAI_{ver}_x64-setup.exe"]),
-        ("macOS (Apple Silicon / arm64)", [f"TailAI_{ver}_aarch64.dmg"]),
-        ("macOS (Intel / x64)", [f"TailAI_{ver}_x64.dmg"]),
-        ("Linux (x64)", [f"TailAI_{ver}_amd64.AppImage", f"TailAI_{ver}_amd64.deb"]),
-        ("Linux (ARM64)", [f"TailAI_{ver}_aarch64.AppImage", f"TailAI_{ver}_arm64.deb"]),
-        ("Android", [f"TailAI_{ver}_android.apk"]),
+        ("Windows (x64)", [f"CrewDeck_{ver}_x64-setup.exe"]),
+        ("macOS (Apple Silicon / arm64)", [f"CrewDeck_{ver}_aarch64.dmg"]),
+        ("macOS (Intel / x64)", [f"CrewDeck_{ver}_x64.dmg"]),
+        ("Linux (x64)", [f"CrewDeck_{ver}_amd64.AppImage", f"CrewDeck_{ver}_amd64.deb"]),
+        ("Linux (ARM64)", [f"CrewDeck_{ver}_aarch64.AppImage", f"CrewDeck_{ver}_arm64.deb"]),
+        ("Android", [f"CrewDeck_{ver}_android.apk"]),
     ]
 
 
@@ -109,7 +109,7 @@ def build_release_notes(
     tag = f"v{ver}"
     section = extract_changelog_section(changelog_text, ver)
     if not section:
-        section = f"- Multi-platform desktop and mobile builds for **TailAI {tag}**."
+        section = f"- Multi-platform desktop and mobile builds for **CrewDeck {tag}**."
 
     rows = _collect_installers_from_manifest(manifest) if isinstance(manifest, dict) else []
     if not rows:
@@ -142,7 +142,7 @@ def build_release_notes(
         "## First Launch & Verification / 首次启动与校验",
         "",
         "- **Windows**: Open-source `.exe` builds are not commercially signed yet. If SmartScreen appears, click **More info → Run anyway**（如遇 SmartScreen 拦截，点「更多信息 → 仍要运行」）。",
-        "- **macOS**: After dragging `TailAI.app` to Applications, run `xattr -dr com.apple.quarantine /Applications/TailAI.app`, or allow it in **System Settings → Privacy & Security**。",
+        "- **macOS**: After dragging `CrewDeck.app` to Applications, run `xattr -dr com.apple.quarantine /Applications/CrewDeck.app`, or allow it in **System Settings → Privacy & Security**。",
         f"- **Checksums / 校验**: Verify downloads against [`SHA256SUMS.txt`]({REPO_URL}/releases/download/{tag}/SHA256SUMS.txt).",
         "",
         f"Full changelog: [`CHANGELOG.md`]({REPO_URL}/blob/main/CHANGELOG.md) · Docs: [English]({REPO_URL}/blob/main/docs/GUIDE.md) / [简体中文]({REPO_URL}/blob/main/docs/GUIDE_zh_CN.md)",
@@ -151,7 +151,7 @@ def build_release_notes(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="生成 TailAI GitHub Release 正文")
+    parser = argparse.ArgumentParser(description="生成 CrewDeck GitHub Release 正文")
     parser.add_argument("--version", required=True, help="发布版本号，如 1.0.0 或 v1.0.0")
     parser.add_argument("--changelog", default="CHANGELOG.md", help="CHANGELOG.md 路径")
     parser.add_argument("--manifest", default="", help="可选 releases-manifest.json 路径")

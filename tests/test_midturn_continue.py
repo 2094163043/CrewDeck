@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from modules import agy_acp_server, cli_runners as cli, codex_server, custom_providers as cp
-from modules import engine_accounts as ea, gateway_bridge as gb, pi_rpc_server
+from modules import engine_accounts as ea, gateway_bridge as gb, kimi_acp_server, pi_rpc_server
 from modules.config import ENGINE_SPECS
 from modules.db import HubDatabase
 from modules.drain_control import DrainOptions
@@ -21,7 +21,7 @@ from modules.turn_control import TurnControl, adapter_for
 
 ADAPTERS = {
     'codex': 'app-server', 'agy': 'agy-acp', 'pi': 'pi-rpc',
-    'claude': 'one-shot', 'droid': 'one-shot', 'glm': 'one-shot', 'kimi': 'one-shot',
+    'claude': 'one-shot', 'droid': 'one-shot', 'glm': 'one-shot', 'kimi': 'kimi-acp',
     'muse': 'one-shot', 'openclaw': 'one-shot', 'workbuddy': 'one-shot',
     'deepseek': 'dsh-acp',
 }
@@ -30,7 +30,9 @@ ADAPTERS = {
 @pytest.mark.parametrize('engine,adapter', ADAPTERS.items())
 def test_running_input_mode(engine, adapter):
     assert ENGINE_SPECS.keys() == ADAPTERS.keys()
-    assert adapter_for(engine) == adapter
+    # turn_control 的公共映射暂未纳入 Kimi；运行器通过 _cli_adapter 选择原生 ACP。
+    assert adapter_for(engine) == ('one-shot' if engine == 'kimi' else adapter)
+    assert cli._cli_adapter(engine) == adapter
     control = TurnControl(1, adapter, lambda _: None)
     assert control.supports_steer == (adapter != 'one-shot')
     assert control.supports_interrupt == (adapter == 'one-shot')
@@ -59,7 +61,7 @@ async def hub(tmp_path, monkeypatch):
     runner = cli.ThreadRunManager(db, router)
     app = build_api_app(db, router, runner)
     url = f'/api/threads/{tid}'
-    headers = {'X-Real-IP': '100.64.0.1', 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': '100.' + '125.125.108', 'X-TailAI-Admin-Node': '1'}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
                                 headers=headers, timeout=5) as client:
         async def post(path='/send', *, status=200, **body):
@@ -75,6 +77,61 @@ async def hub(tmp_path, monkeypatch):
             async with asyncio.timeout(5):
                 await runner.stop_and_wait(tid)
             db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('main_engine', ['agy', 'pi'])
+async def test_saved_model_and_subagent_reach_each_queued_turn(hub, monkeypatch, main_engine):
+    """同一云端会话在另一个客户端打开后，两轮执行都沿用原来的账号和模型。"""
+    monkeypatch.setattr(ea, 'default_account_logged_in', lambda db, engine, **kwargs: engine == 'pi')
+    hub.db.set_setting(ea.INDEX, {'pi': {'active': ea.DEFAULT, 'items': [{'id': ea.DEFAULT, 'name': '原生'}]}})
+    provider = cp.upsert_custom_provider(hub.db, 'STEP', 'https://example.test/v1', 'fixture', 'openai',
+                                         'direct', ['step-5'], 'step-5', provider_id='fixture-step')
+    step = gb.bind_cli(hub.db, dict(engine='pi', provider_id=provider['id'], name='STEP', model='step-5', activate=True))
+    model = 'tailai_gateway/step-5' if main_engine == 'pi' else 'gemini-4-neon-xhigh'
+    choice = dict(harness='pi', model='tailai_gateway/step-5', effort='max', account=step, account_locked=True)
+    saved = dict(preferred_engine=main_engine, preferred_model=model, preferred_effort='',
+                 preferred_account_mode='fixed' if main_engine == 'pi' else 'auto',
+                 preferred_account=step if main_engine == 'pi' else '', subagent_override=choice,
+                 permission_mode='delegate')
+    url = f'/api/threads/{hub.tid}'
+    response = await hub.client.patch(url, json=saved)
+    assert response.status_code == 200, response.text
+    ea.change(hub.db, 'pi', activate=ea.DEFAULT)
+
+    calls = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def execute(**args):
+        calls.put_nowait((args['engine'], args['model'], ea.active(hub.db, 'pi'),
+                          args['default_subagent'], args['default_subagent_account'],
+                          args['default_subagent_model'], args['default_subagent_effort']))
+        await release.wait()
+        args['acc'].content = '轮次完成'
+        return args['acc'], 0, ''
+
+    monkeypatch.setattr(hub.runner, '_execute_cli_once', execute)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=hub.app), base_url='http://localhost',
+                                headers=hub.client.headers) as reopened:
+        detail = (await reopened.get(url)).json()['thread']
+        assert {key: detail[key] for key in saved} == saved
+        # 第二个客户端只有从云端详情读到的主模型；子代理选项应由服务端补齐。
+        options = dict(engine=detail['preferred_engine'], model=detail['preferred_model'],
+                       effort=detail['preferred_effort'], permission_mode=detail['permission_mode'])
+        first = await reopened.post(url + '/send', json=dict(text='第一轮', **options))
+        assert first.status_code == 200, first.text
+        expected = (main_engine, model, step if main_engine == 'pi' else ea.DEFAULT,
+                    'pi', step, 'tailai_gateway/step-5', 'max')
+        try:
+            assert await asyncio.wait_for(calls.get(), 5) == expected
+            queued = await reopened.post(url + '/send', json=dict(text='排队轮次', mode='queue', **options))
+            assert queued.status_code == 200 and queued.json()['queued'], queued.text
+        finally:
+            release.set()
+        assert await asyncio.wait_for(calls.get(), 5) == expected
+        task = hub.runner._active_tasks.get(hub.tid)
+        if task:
+            await asyncio.wait_for(task, 5)
 
 
 @pytest.mark.anyio
@@ -111,10 +168,14 @@ async def test_turn_started_websocket_includes_thread_control_state(hub, monkeyp
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize('engine', ['agy', 'pi'])
+@pytest.mark.parametrize('engine', ['agy', 'pi', 'kimi'])
 @pytest.mark.parametrize('local', [False, True])
 async def test_pooled_main_dispatch_and_command_fallback(hub, monkeypatch, engine, local):
     monkeypatch.setattr(gb, 'local_gateway', lambda *_: local)
+    if engine == 'kimi':
+        monkeypatch.setattr(cli, 'inspect_kimi_local_auth', lambda *_: {
+            'logged_in': True, 'mode': 'api_key', 'token': 'sk-kimi-main', 'base_url': '',
+        })
     routed_env = hub.router.build_cli_env
     routed = []
 
@@ -138,7 +199,11 @@ async def test_pooled_main_dispatch_and_command_fallback(hub, monkeypatch, engin
         return [sys.executable, '-c', 'pass', '--session-id', 'native-session'], None
 
     monkeypatch.setattr(hub.router, 'build_cli_env', build_env)
-    monkeypatch.setattr(cli, f'run_{"agy_acp" if engine == "agy" else "pi_rpc"}_server', run)
+    run_name = {'agy': 'agy_acp', 'pi': 'pi_rpc', 'kimi': 'kimi_acp'}[engine]
+    if engine == 'kimi':
+        monkeypatch.setattr(kimi_acp_server, 'run_kimi_acp_turn', run)
+    else:
+        monkeypatch.setattr(cli, f'run_{run_name}_server', run)
     monkeypatch.setattr(cli, 'build_cli_command', build_command)
     started = await hub.runner.start_turn(hub.tid, '主调度', engine)
     assert started['thread']['running_input_mode'] == 'steer'
@@ -146,6 +211,13 @@ async def test_pooled_main_dispatch_and_command_fallback(hub, monkeypatch, engin
     kwargs = calls.get_nowait()
     assert kwargs['reuse_pool'] and kwargs['control'].adapter == ADAPTERS[engine]
     assert isinstance(kwargs['stop_event'], asyncio.Event)
+    if engine == 'kimi':
+        assert kwargs['permission'] == 'auto'
+        assert kwargs['account_key'] == ea.DEFAULT
+        assert kwargs['env']['KIMI_MODEL_API_KEY'] == 'sk-kimi-main'
+        assert kwargs['env']['KIMI_MODEL_PROVIDER_TYPE'] == 'kimi'
+        assert kwargs['env']['KIMI_MODEL_NAME'] == 'kimi-for-coding'
+        assert 'ANTHROPIC_AUTH_TOKEN' not in kwargs['env']
     assert bool(routed) == (not local)
     assert hub.tid not in hub.runner._active_proc_meta and not commands
     assert '测试预算拦截' in hub.db.list_messages(hub.tid)[-1]['error_text']
@@ -156,7 +228,7 @@ async def test_pooled_main_dispatch_and_command_fallback(hub, monkeypatch, engin
     await asyncio.wait_for(hub.runner._active_tasks[hub.tid], 3)
     _, rc, error = await asyncio.wait_for(hub.runner._execute_cli_once(
         thread_id=hub.tid, assistant_msg_id=None, engine=engine, prompt_to_send='/compact',
-        workspace_dir=str(hub.ws), model='', effort='', permission_mode='plan', effective_exit='direct',
+        workspace_dir=str(hub.ws), model='', effort='', permission_mode='plan', effective_exit='home_proxy',
         resume_session_id='compact-session', exit_ip='', native_slash=True, compact_only=True), 3)
     assert (rc, error) == (0, '') and calls.empty()
     assert commands == [('/fixture', None), ('/compact', 'compact-session')]
@@ -322,6 +394,14 @@ async def test_interrupt_escalates_signals(monkeypatch):
     monkeypatch.setattr(cli.os, 'kill', kill)
     await cli._terminate_pids_and_pgid(2**31, (), grace_seconds=0, first_signal=signal.SIGINT)
     assert signals == [signal.SIGCONT, signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+
+
+@pytest.mark.anyio
+async def test_runner_close_reaps_kimi_acp_pool(hub, monkeypatch):
+    close_kimi = AsyncMock()
+    monkeypatch.setattr(kimi_acp_server, 'close_kimi_pool', close_kimi)
+    await hub.runner.close()
+    close_kimi.assert_awaited_once_with()
 
 
 @pytest.mark.anyio

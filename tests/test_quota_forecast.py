@@ -201,8 +201,8 @@ def test_per_model_pricing_breakdown_and_reprice_history(tmp_path):
     assert (r1["matched_model"], r1["in_per_1m"], r1["out_per_1m"]) == ("gemini-4-carbon-high", 4.0, 20.0)
     r2 = resolve_model_rates("claude", "anthropic/claude-opus-4-6-20260205")
     assert (r2["matched_model"], r2["in_per_1m"], r2["out_per_1m"]) == ("claude-opus-4-6", 5.0, 25.0)
-    r3 = resolve_model_rates("custom", "openai/gpt-5.4-xhigh")
-    assert (r3["matched_model"], r3["in_per_1m"], r3["out_per_1m"]) == ("gpt-5.4", 2.5, 15.0)
+    r3 = resolve_model_rates("custom", "gpt-6.2-astra-xhigh")
+    assert (r3["matched_model"], r3["in_per_1m"], r3["out_per_1m"]) == ("gpt-6.2-astra", 8.0, 40.0)
 
     # 多模型 modelUsage 分别按各自价格求和
     mu_cost, mu_known, mu_rows = estimate_model_usage_cost_usd(

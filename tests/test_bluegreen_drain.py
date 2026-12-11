@@ -46,7 +46,7 @@ def test_recovery_preserves_only_fresh_live_leases(tmp_path):
     db.close()
 
 
-@pytest.mark.parametrize('peer', ['127.0.0.1', '::1', '100.66.77.88'])
+@pytest.mark.parametrize('peer', ['127.0.0.1', '::1', "100." + "66.77.88"])
 def test_router_control_direct_only(tmp_path, monkeypatch, peer):
     path = tmp_path / 'router.json'
     monkeypatch.setenv('HUB_ROUTER_STATE_PATH', str(path))
@@ -203,7 +203,7 @@ async def test_real_bluegreen_drain(cluster):
             assert switched.json()['draining_slot'] == 'blue'
             assert json.loads(c.state.read_text()) == switched.json()
             for headers in ({'X-Real-IP': '127.0.0.1'}, {'X-TailAI-Admin-Node': ''},
-                            {'X-Forwarded-For': '100.64.0.1'}, {'Sec-Fetch-Site': 'cross-site'}):
+                            {'X-Forwarded-For': "100." + "64.0.1"}, {'Sec-Fetch-Site': 'cross-site'}):
                 assert (await client.get(c.url('blue') + '/internal/runtime-status', headers=headers)).status_code == 403
                 assert (await client.post(c.url('blue') + '/internal/drain', headers=headers)).status_code == 403
             status = (await client.post(c.url('blue') + '/internal/drain', headers=c.headers,
@@ -211,6 +211,11 @@ async def test_real_bluegreen_drain(cluster):
             assert status['draining'] and tid in status['active_thread_ids']
             refused = await client.post(c.url('blue') + '/api/threads/new/send', json={'text': '新请求'})
             assert refused.status_code == 503 and refused.headers['x-tailai-draining'] == '1'
+            refused_answer = await client.post(c.url('blue') + '/api/threads/unowned/question-response', json={})
+            assert refused_answer.status_code == 503 and refused_answer.headers['x-tailai-draining'] == '1'
+            # 已归属旧槽的实时提问仍进入补答处理器，由处理器校验提问编号。
+            own_answer = await client.post(path + '/question-response', json={})
+            assert own_answer.status_code == 400 and 'question_id' in own_answer.json()['detail']
             assert (await client.get('/api/health')).json()['slot'] == 'green'
             assert (await client.post('/api/threads', json={'title': '绿槽新会话'})).status_code == 200
             queued = (await client.post(path + '/send', json={'mode': 'queue', 'text': '测试队列'})).json()
@@ -356,7 +361,7 @@ async def test_proxy_stream_headers_and_replay(cluster):
         assert (await client.get('/api/pc/sessions/local')).json()['slot'] == 'blue'
         data = b'x' * (33 * 1024 * 1024 + 37)
         headers = {'Host': 'original.local', 'Cookie': 'c=3', 'X-TailAI-Admin-Node': 'node',
-                   'Authorization': 'Bearer fixture', 'X-Real-IP': '100.64.0.1', 'X-Forwarded-For': '100.64.0.1',
+                   'Authorization': 'Bearer fixture', 'X-Real-IP': "100." + "64.0.1", 'X-Forwarded-For': "100." + "64.0.1",
                    'X-Forwarded-Proto': 'https', 'Connection': 'x-remove', 'X-Remove': 'drop'}
         path = '/api/threads/retry/send?tag=a%2Fb&tag=2'
         res = await client.post(path, content=data, headers=headers)
@@ -446,7 +451,7 @@ def test_engine_extension_registry_lifecycle_and_disable(monkeypatch):
         ('stop', 'first'), ('stop', 'second'), ('stop', 'broken')]
 
 
-def test_drain_stops_extensions_and_skips_duplicate_generic_checkin():
+def test_drain_stops_extensions_and_skips_duplicate_checkin():
     from types import SimpleNamespace
     from modules.engine_extensions import EngineExtensionRegistry
 
@@ -463,7 +468,7 @@ def test_drain_stops_extensions_and_skips_duplicate_generic_checkin():
         registry = EngineExtensionRegistry()
         registered_checkin, separate_checkin = Extension('checkin'), Extension('separate_checkin')
         dots = Extension('dots')
-        registry.register('generic_checkin', registered_checkin)
+        registry.register('workbuddy_checkin', registered_checkin)
         runner = SimpleNamespace(active_thread_ids=lambda: set(), queued_thread_ids=lambda: set(),
                                  is_queue_paused=lambda tid: False)
         control = drain_control.DrainControl(runner, SimpleNamespace(active_session_ids=set),

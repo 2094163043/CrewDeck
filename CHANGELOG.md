@@ -1,15 +1,60 @@
 # Changelog
 
-All notable changes to **TailAI Hub** and its bundled multi-platform desktop/mobile clients are documented here.
+All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
+
+## v1.1.0 (2026-12-11)
+
+### Brand, clients & compatibility
+
+- **CrewDeck brand upgrade**: the former `tail-ai-hub` project is now **CrewDeck**, a proactive multi-CLI orchestration and relay workbench. Repository and releases: `https://github.com/2094163043/CrewDeck`. The web workbench and all six native clients adopt the **M4 icon system**.
+- **Six native clients + Web/PWA**: Windows, macOS, and Linux Tauri desktop apps; Android, iOS, and HarmonyOS native apps; plus installable Web/PWA. Desktop builds embed the backend engine, and mobile clients share the multi-server connect experience.
+- **Unified icon and connection assets**: `clients/scripts/build_icons.py` generates the M4 vector master and platform icons; `clients/scripts/sync_connect_assets.mjs` synchronizes the shared connection UI into Android, iOS, and HarmonyOS, with a CI consistency check.
+- **Hot-update compatibility retained**: existing installations keep `dev.tailai.client`, the Tauri update public key, `window.TailAINative`, and `tailai.servers.v1`. `bin/tailai-subagent` also keeps its name so existing scripts continue to work.
+- **Release integrity and rollback**: tagged builds publish platform packages, signed update metadata where applicable, `releases-manifest.json`, `latest.json`, and `SHA256SUMS.txt`. Desktop and Android are required jobs; iOS and HarmonyOS remain optional. Keep the previous package and data backup for client rollback; blue-green deployments provide status and non-destructive rollback instructions.
+
+### Crew orchestration & advisor gate
+
+- **Hub-Worker delegation**: native multi-engine dispatch combines read-only planning, `--allowed-paths` write locks, zero-token lock queuing, `--verify-cmd` acceptance checks, and same-side read-only blind review. Interrupted dispatch chains clean up orphaned processes, signal files, locks, queues, and snapshots.
+- **Advisor gate with explicit enums**: `--advisor-gate` accepts exactly `visual_or_tone`, `major_plan_fork`, or `rework_arbitration`. Consultations are plain text only (≤ 3 KB), tool-free, and limited to 3 per rolling 5 hours. `--advisor-dry-run` preflights without consuming quota; `--advisor-override` with `--advisor-reason` records an intentional break-glass call.
+
+### Official ACP Registry & Kimi Code CLI 2.10.0
+
+- **Official ACP Registry 1.0.0 catalog sync**: CrewDeck bundles a slim **47-entry Apache-2.0 official snapshot** and exposes **36 deduplicated `ext:*` ACP extensions** after core-engine mapping and legacy-ID filtering. The CLI / ACP discovery sheet supports online synchronization through `POST /api/cli-discovery/sync-registry`; network or payload failures preserve the previous cache or built-in snapshot.
+- **Complete universal ACP runtime**: registry metadata supplies the exact ACP arguments and safe environment defaults, while the shared stdio client handles JSON-RPC/NDJSON streaming, text/thinking/plan/tool/usage events, plan read-only and auto read-write approvals, multi-turn load/resume with new-session fallback, cancellation, and process-group cleanup. The discovery UI shows host architecture and ARM64 compatibility, provides copyable terminal commands for manual installation, and keeps rows, actions, install hints, and UTC+8 sync time uncut across desktop light/dark, iPad, and mobile viewports.
+- **Kimi Code CLI 2.10.0 resident ACP adaptation**: the `kimi` driver runs `kimi acp` through a pooled adapter isolated by account, model, proxy, and CLI home. It supports the current `.kimi-code` layout with legacy `.kimi` fallback, China `kimi.com` / international `kimi.ai` OAuth with **5h/7d quota snapshots**, and native `KIMI_MODEL_*` API-key mode. Coding models expose a **256K (262,144-token) context window**; plan mode enforces native read-only behavior and rejects write/execute approvals, while auto mode permits scoped read-write work. Native slash and compaction-only requests retain a safe one-shot fallback.
+
+### Agent OS & proactive work
+
+- **Meta Muse Spaces**: goal-based dynamic project spaces with structured status, metrics, checklist, feed, digest, and web-watch cards. Conversations can bind to a space and receive a concise space context prefix; card fields and rendering are normalized and injection-safe.
+- **Cross-session long-term memory**: explicit user preferences and established rules persist at global, workspace, or space scope. Suspected credentials are rejected on write and filtered during context injection.
+- **Muse Sentinel action approvals**: sensitive email, external webhook, external IM, high-risk shell, and browser-submit actions require approval. The audit chain covers pending, approved, rejected, executed, and expired states, with masked previews for sensitive payload fields.
+- **Event triggers and connectors**: Webhook, read-only incremental IMAP email, public-web watch, and relay-hook events can start or update a target conversation. Connector secrets are isolated and only masked values are returned; public-web URLs receive SSRF validation.
+- **Dot / Muse proactive assistants**: resident scheduled inspections and reports wake their target conversations when due, push progress updates, and pre-compact hot context after a turn to keep long-running sessions light.
+
+### Relay, monitoring & interaction quality
+
+- **New `/relay` cross-session handoff**: relay setup can create a blank downstream conversation from a running upstream conversation or an empty canvas, as well as target an existing conversation. Single-upstream waits and multi-path fan-in consume no tokens while idle.
+- **Safe model fallback**: new relay targets sanitize inherited model and effort settings through `resolve_safe_model_choice`; AGY placeholder or invalid cached models fall back to a valid remembered model, a known model, or the CLI default.
+- **1,200-character handoff budget**: the generated handoff header is capped at 1,200 characters, with summary/file degradation for many upstreams. Handoff modes include `summary`, `diff_only`, and `minimal`; optional recommended-answer adoption prevents confirmation questions from stalling a relay.
+- **`/monitor` read-only second screen**: `/monitor` and `GET /api/monitor/snapshot` provide a no-store aggregate view of active work. Monitor-originated mutating requests are rejected, making the second screen safe for observation without dispatching changes.
+- **Long-task reminders**: configurable milestone pushes for tasks running 30 minutes or longer, plus per-session “notify me when done”, through supported push and IM channels.
+- **Frontend micro-interactions**: pre-send Canvas image annotation, ≥ 32 KiB paste auto-fold, Prompt Stash draft parking, Git Diff multi-line annotations with all-uncommitted / this-turn filters, body file-capsule preview/edit/download/add-to-draft, multi-session snooze, and todo batch flow.
+- **Mobile and iPad fixes**: responsive streaming and navigation, touch-safe sheets, stable controls without overlap, preserved drafts, Android theme persistence, and composer text of at least `16px` to prevent iOS focus zoom.
+- **Live execution transparency**: streaming turns keep a trailing status line with the current tool and elapsed time; subagent questions bubble to the parent with a Hub → Sub → Grandchild lineage view.
+
+### Quota governance & privacy
+
+- **Honest quota boundaries**: the local ledger records tokens, cache hits, TTFT/TPS, context use, available quota windows, and equivalent cost. Quota cards and forecasts help planning; same-channel accounts use explicit selection and locks. Custom API channels support daily and total cost limits. CrewDeck does not claim quota-driven automatic dispatch or automatic account switching.
+- **Privacy audit tooling**: `scripts/privacy_audit.py` scans release content for forbidden private accounts, domains, local paths, and internal IP ranges; v1.1.0 documentation and bundled skills pass with zero findings.
 
 ## v1.0.0 (2026-12-10)
 
-- **Native multi-CLI orchestration & unified extensions hub**: Bring official coding CLIs and custom OpenAI / Anthropic providers into one workbench with unified Skill & MCP marketplaces, 8-engine symlink/config discovery and sync, plugins, and slash commands.
-- **Reviewer-worker delegation & decoupled account binding**: Delegate read-only planning and scoped implementation across engines with `--allowed-paths` write locks, decoupled model/account persistence, per-thread subagent overrides, upstream fallback retries, objective acceptance checks, and inline Git diff review.
-- **Interactive questions, streaming motion & live tool status**: Support interactive single/multi-select question cards, manual needs-confirmation flags, smooth streaming text reveal, and live trailing tool/elapsed status across desktop, tablet, and mobile viewports.
-- **Embedded desktop backend & first-run workbench picker**: Windows, macOS, and Linux installers bundle the complete TailAI Hub engine, requiring no Python or Tailscale setup; choose a local or remote workbench on first launch and switch profiles from the tray.
-- **Secure native clients & signed updates**: Six-platform clients share one connection experience and the new TailAI brand icons; the Tauri v2.13+ desktop shell uses least-privilege ACLs and signed in-app updates, while mobile clients support signed package installation and update progress.
-- **Fail-Closed multi-exit routing & blue-green releases**: Route engines or threads through direct, HTTP, or SOCKS5 exits without silent fallback, and deploy always-on services with blue-green slots, active-run draining, and loopback-only controls.
-- **Local usage ledger & transparent quotas**: Track tokens, cache hits, TTFT/TPS, context usage, rate-limit windows, and equivalent API costs in local SQLite without third-party telemetry.
-- **IM remote control & multi-session workflows**: Pair WeChat, Feishu, or Telegram to launch, inspect, and stop long-running tasks remotely; compare up to six engines side by side and continue work across desktop, mobile, and terminal.
-- **Open-source release infrastructure**: Include cross-platform source launchers, multi-architecture GitHub Actions builds, release manifests, SHA-256 checksums, and unified update metadata for self-hosted and public distributions.
+- **Native multi-CLI orchestration & unified extensions hub**: official coding CLIs and custom OpenAI / Anthropic providers in one workbench, with Skill and MCP marketplaces, plugin management, and slash-command discovery.
+- **Reviewer-worker delegation**: read-only planning and scoped implementation across engines with write locks, model/account preferences, per-thread overrides, objective acceptance checks, and inline Git diff review.
+- **Interactive questions & streaming UI**: single/multi-select question cards, needs-confirmation markers, streaming motion, and live tool status across desktop, tablet, and mobile.
+- **Embedded desktop backend**: Windows, macOS, and Linux installers bundle the engine; first launch selects a local or remote workbench.
+- **Secure clients & updates**: shared connection flow, least-privilege Tauri configuration, signed desktop update metadata, and signed Android packages.
+- **Fail-Closed exits & blue-green releases**: direct, HTTP, and SOCKS5 exits fail explicitly; always-on deployments switch slots and drain active runs.
+- **Local usage ledger**: tokens, cache hits, TTFT/TPS, context windows, quota snapshots, and equivalent API costs in local SQLite without third-party telemetry.
+- **IM control & multi-session workflows**: pair supported IM channels to launch, inspect, and stop work; compare up to six sessions side by side.
+- **Release infrastructure**: cross-platform launchers, multi-architecture GitHub Actions builds, manifests, checksums, and unified update metadata.

@@ -19,6 +19,7 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 from .config import APP_ROOT, DATA_DIR, HOME_DIR
 from .workbench_ops import resolve_allowed_workspace
@@ -27,7 +28,7 @@ __all__ = [
     'classify_preview_kind', 'resolve_preview_target', 'list_workspace_tree',
     'stat_preview_file', 'read_preview_file', 'save_preview_file',
     'render_office_to_pdf', 'list_file_git_history', 'read_file_git_revision',
-    'get_office_tools_status',
+    'get_office_tools_status', 'build_download_headers', 'resolve_file_within_workspace',
 ]
 
 MAX_TEXT_BYTES = 1024 * 1024
@@ -191,6 +192,65 @@ def resolve_preview_target(raw_workspace: str | None, rel_path: str,
     if require_exists and not target.is_file():
         raise ValueError('文件不存在或不是普通文件')
     return ws, target, rel
+
+
+def build_download_headers(path: Path) -> dict[str, str]:
+    """生成 RFC 5987 兼容的附件下载响应头（Content-Disposition: attachment）。
+
+    中文等非 ASCII 文件名走 filename*=UTF-8''percent-encoding，同时提供 ASCII
+    fallback filename 保证旧客户端可用；先剔除引号、反斜杠与全部控制字符
+    （含 CR/LF），杜绝 HTTP 头注入。
+    """
+    raw = Path(path).name or 'download'
+    # 防注入清洗：只保留可打印字符并去掉引号与反斜杠，文件名不可能换行或携带引号。
+    cleaned = ''.join(ch for ch in raw if ch not in '"\\' and ord(ch) >= 32 and ord(ch) != 127)
+    name = cleaned.strip() or 'download'
+    try:
+        fallback = name.encode('ascii').decode('ascii')
+    except UnicodeEncodeError:
+        fallback = ''
+    if not fallback or fallback != name:
+        suffix = PurePosixPath(name.lower()).suffix
+        fallback = f'download{suffix}' if re.fullmatch(r'\.[a-z0-9]{1,12}', suffix or '') else 'download'
+    # RFC 5987 attr-char 白名单之外全部转义；quote 不会转义字母数字与 safe 集合。
+    quoted = quote(name, safe="!#$&+-.^_`|~")
+    disposition = f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quoted}'
+    return {'Content-Disposition': disposition}
+
+
+def resolve_file_within_workspace(raw_path: str, workspace_dir: str | None,
+                                  allowed_workspaces: list[dict[str, Any]]) -> tuple[Path, str]:
+    """把正文中引用的本地文件（绝对路径或相对路径）安全转换为 (绝对路径, 工作区相对路径)。
+
+    仅接受位于已授权工作区内的普通文件：绝对路径先 realpath 再复核包含关系，
+    相对路径复用 _norm_rel/_resolve_rel 校验（拒绝 ..、敏感目录与软链逃逸），
+    便于前端点击本地文件胶囊直接定位到右侧预览。
+    """
+    ws = resolve_allowed_workspace(workspace_dir, allowed_workspaces or ())
+    text = str(raw_path or '').strip()
+    if not text or '\x00' in text:
+        raise ValueError('路径不能为空')
+    if len(text) > 4096:
+        raise ValueError('路径过长')
+    if text.startswith('/'):
+        try:
+            real = Path(text).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError('路径解析失败') from exc
+        if not _inside(real, ws):
+            raise ValueError('路径越界或指向工作区外')
+    else:
+        rel = _norm_rel(text.replace('\\', '/'), allow_empty=False)
+        real = _resolve_rel(ws, rel)
+    if _sensitive_name(real.name) or _sensitive_path(real):
+        raise ValueError('该文件属于敏感文件或位于敏感目录，禁止访问')
+    if not real.is_file():
+        raise ValueError('文件不存在或不是普通文件')
+    try:
+        rel_path = real.relative_to(ws).as_posix()
+    except ValueError as exc:
+        raise ValueError('路径越界或指向工作区外') from exc
+    return real, rel_path
 
 
 def _etag(rel: str, st: os.stat_result) -> str:

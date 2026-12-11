@@ -135,7 +135,7 @@ test('首次无激活档案展示两张引导入口且不自动保存或连接',
   await flush();
   assert.equal(harness.heading.textContent, '选择工作台');
   assert.equal(harness.subtitle.textContent, '使用本机内置引擎运行本地 CLI，或连接已部署的远程 VPS');
-  assert.equal(harness.window.document.title, '选择 TailAI 工作台');
+  assert.equal(harness.window.document.title, '选择 CrewDeck 工作台');
   assert.equal(harness.elements['startup-options'].hidden, false);
   assert.equal(harness.elements['saved-servers'].hidden, true);
   assert.match(html, /<h3>使用本机工作台<\/h3>/);
@@ -198,7 +198,7 @@ test('已有激活档案展示切换态、当前标签与本机快捷入口', as
   await flush();
   assert.equal(harness.heading.textContent, '切换工作台');
   assert.equal(harness.subtitle.textContent, '在本机与远程 VPS 之间切换。');
-  assert.equal(harness.window.document.title, '切换 TailAI 工作台');
+  assert.equal(harness.window.document.title, '切换 CrewDeck 工作台');
   assert.equal(harness.elements['startup-options'].hidden, true);
   assert.equal(harness.elements['saved-servers'].hidden, false);
   assert.equal(harness.elements['quick-local'].hidden, false);

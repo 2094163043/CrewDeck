@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 from collections import deque
 from pathlib import Path
 
@@ -121,6 +122,8 @@ class _StdioConnection:
         self.proc = proc
         self.serial = 0
         self._closed = False
+        # 看门狗等收尾路径可显式禁止归还连接池；None 表示按底层状态判定。
+        self._reusable_override: bool | None = None
         self._flush_task = None
         self._write_error = None
         self._stderr = asyncio.create_task(self._drain(proc.stderr))
@@ -155,7 +158,15 @@ class _StdioConnection:
 
     @property
     def reusable(self):
+        if self._reusable_override is not None:
+            return self._reusable_override
         return not self._closed and self._write_error is None and self.proc.returncode is None
+
+    @reusable.setter
+    def reusable(self, value):
+        # 只允许收紧复用资格（标记失联/残留连接），不允许把坏连接放宽为可复用。
+        if not value:
+            self._reusable_override = False
 
     def write(self, frame):
         if not self.reusable or self.proc.stdin.is_closing():
@@ -319,7 +330,15 @@ async def _run_pooled(*, pool, key, open_connection, run, acc, control, register
             finally:
                 control.send_native = None
                 if conn is not None:
-                    if healthy and reuse_pool and (stop_event is None or not stop_event.is_set()):
+                    if (healthy and getattr(conn, 'reusable', True) and reuse_pool
+                            and (stop_event is None or not stop_event.is_set())):
+                        # 归还温热连接前封口本轮上下文，标记失败不得影响连接复用。
+                        turn_ctx = getattr(conn, 'turn_ctx', None)
+                        if turn_ctx is not None:
+                            try:
+                                turn_ctx.mark_ended()
+                            except Exception:
+                                pass
                         await pool.put(key, conn)
                     else:
                         await conn.aclose()
@@ -564,7 +583,36 @@ def _feed_update(acc, update):
     return False
 
 
-async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress, *, stop_event=None, home_dir=None):
+_SCHEDULE_TOOL_RE = re.compile(r'schedule|cron|timer', re.IGNORECASE)
+# 看门狗自动收尾时追加在正文末尾的中文尾注，明确说明正文完整保留。
+_SILENCE_TAIL_NOTE = ('\n\n> [系统提示] 正文已完整保留；因静默超时（疑似残留后台进程）'
+                      '已自动结束本轮挂起。')
+
+
+def _has_running_schedule_tool(acc):
+    """检查是否存在仍处于运行状态的 schedule/cron/timer 等待类工具，看门狗须豁免。"""
+    for tool in acc.tool_events:
+        if tool.get('status') != 'running':
+            continue
+        text = f"{tool.get('title', '')} {tool.get('detail', '')}"
+        if _SCHEDULE_TOOL_RE.search(text):
+            return True
+    return False
+
+
+def _callable_flag(callback):
+    """安全调用注入的布尔回调；缺失或抛异常一律按 False 处理，不影响主流程。"""
+    if not callable(callback):
+        return False
+    try:
+        return bool(callback())
+    except Exception:
+        return False
+
+
+async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress, *, stop_event=None, home_dir=None,
+                      silence_warn_sec=300.0, silence_cancel_sec=900.0, silence_drain_cancel_sec=300.0,
+                      silence_poll_sec=5.0, has_active_subagents=None, is_draining=None):
     # 只有显式提供提问回调且控制对象支持挂起时，才启用原生表单交互。
     interactive = callable(getattr(control, 'on_question', None)) and hasattr(control, 'open_question')
     pending_questions: set[asyncio.Task] = set()
@@ -597,6 +645,10 @@ async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progre
         return await _run_prompt_loop(
             conn, workspace, prompt, attachments, control, acc, progress,
             stop_event=stop_event, home_dir=home_dir, start_question=start_question,
+            pending_questions=pending_questions,
+            silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
+            silence_drain_cancel_sec=silence_drain_cancel_sec, silence_poll_sec=silence_poll_sec,
+            has_active_subagents=has_active_subagents, is_draining=is_draining,
         )
     finally:
         try:
@@ -612,12 +664,61 @@ async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progre
 
 
 async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, progress, *,
-                           stop_event, home_dir, start_question):
+                           stop_event, home_dir, start_question, pending_questions=(),
+                           silence_warn_sec=300.0, silence_cancel_sec=900.0, silence_drain_cancel_sec=300.0,
+                           silence_poll_sec=5.0, has_active_subagents=None, is_draining=None):
+    loop = asyncio.get_running_loop()
     active_prompt_id = conn.prompt(prompt, workspace, attachments)
     superseded_ids, steer_items = {}, {}
     pending_steers = deque()
     completed = None
     verify_retries = 0
+    # 分层静默看门狗状态：最近一次收到上游帧的时刻与已预警时的静默时长。
+    last_activity = loop.time()
+    warned_at_idle: float | None = None
+
+    def _silence_exempt() -> bool:
+        # 豁免条件：尚无实质正文、有待回答提问、子代理仍在跑、或存在等待类定时任务工具。
+        # 正文可能已被工具事件归档（acc.content 被清空），需连同归档段一起判定。
+        if (acc.content or '').strip() or any(str(part or '').strip() for part in getattr(acc, '_archived_parts', ())):
+            pass
+        else:
+            return True
+        if pending_questions:
+            return True
+        if _callable_flag(has_active_subagents):
+            return True
+        return _has_running_schedule_tool(acc)
+
+    def _clear_silence_warning():
+        # 收到新进展即撤销预警，避免前端残留过期的静默提示。
+        if acc.stage_metrics.pop('silence_watchdog', None) is not None:
+            progress()
+
+    def mark_activity():
+        nonlocal warned_at_idle, last_activity
+        last_activity = loop.time()
+        if warned_at_idle is not None:
+            warned_at_idle = None
+            _clear_silence_warning()
+
+    async def _drain_terminal_frames(deadline):
+        # 自动收尾前短暂排空结束帧：读到本 prompt 的响应或到时即停，绝不死等。
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            try:
+                frame = await asyncio.wait_for(conn.read(), timeout=min(remaining, 0.5))
+            except (TimeoutError, *_IO_ERRORS):
+                return
+            if conn.is_response(frame) and frame.get('id') in ({active_prompt_id, *superseded_ids}):
+                return
+            if frame.get('method') == 'session/update':
+                params = frame.get('params')
+                update = params.get('update') if isinstance(params, dict) else None
+                if isinstance(update, dict):
+                    _feed_update(acc, update)
 
     def dispatch():
         nonlocal active_prompt_id
@@ -652,7 +753,46 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
     control.send_native = steer
     control.flush_native()
     while True:
-        frame = await conn.read()
+        try:
+            frame = await asyncio.wait_for(conn.read(), timeout=max(silence_poll_sec, 0.05))
+        except TimeoutError:
+            # 豁免期间每轮都刷新静默起点并清除旧预警，避免长耗时任务刚结束时被瞬间误杀。
+            if _silence_exempt():
+                mark_activity()
+                continue
+            # 分层静默看门狗：正文已产出且无豁免条件时，先预警再自动收尾，防止孤儿进程拖死整轮。
+            idle = loop.time() - last_activity
+            draining = _callable_flag(is_draining)
+            cancel_limit = (min(silence_cancel_sec, silence_drain_cancel_sec) if draining
+                            else silence_cancel_sec)
+            if idle >= cancel_limit:
+                # 仍有工具在运行时属于强行中断，不能沿用正文完整保留的自动收尾语义。
+                has_running_tool = any(t.get('status') == 'running' for t in acc.tool_events)
+                try:
+                    conn.cancel()
+                except _IO_ERRORS:
+                    pass
+                # 收尾后禁止归还连接池：疑似残留后台进程的连接不可复用。
+                conn.reusable = False
+                await _drain_terminal_frames(loop.time() + 3.0)
+                acc.stage_metrics['silence_watchdog'] = dict(
+                    state='auto_ended', idle_sec=int(idle), draining=draining,
+                    unfinished_tools=has_running_tool)
+                if has_running_tool:
+                    acc.agy_cli_error = True
+                    progress()
+                    return 1, f'因静默超时（仍有未结束的工具调用，已静默 {max(1, int(idle // 60))} 分钟）已自动中断本轮，请检查后继续'
+                acc.content = (acc.content or '').rstrip() + _SILENCE_TAIL_NOTE
+                progress()
+                return 0, ''
+            if idle >= silence_warn_sec and (warned_at_idle is None or idle - warned_at_idle >= 30):
+                warned_at_idle = idle
+                acc.stage_metrics['silence_watchdog'] = dict(
+                    state='warning', idle_sec=int(idle), draining=draining, warned_at=time.time(),
+                    message=f'正文已输出，已静默 {max(1, int(idle // 60))} 分钟，疑似遗留后台进程')
+                progress()
+            continue
+        mark_activity()
         start_question(frame)
         if frame.get('method') == 'session/update':
             params = frame.get('params')
@@ -764,7 +904,9 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
 
 async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, effort, permission,
                              resume, attachments, control, acc, progress, register, reuse_pool=False,
-                             stop_event=None):
+                             stop_event=None, silence_warn_sec=300.0, silence_cancel_sec=900.0,
+                             silence_drain_cancel_sec=300.0, silence_poll_sec=5.0,
+                             has_active_subagents=None, is_draining=None):
     """执行一轮 AGY ACP 会话，支持原生移交、恢复和进程复用。"""
     mode = 'plan' if permission == 'plan' else 'auto'
 
@@ -801,7 +943,11 @@ async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, 
             acc.mark_prompt_dispatched()
         progress()
         return await _run_prompt(conn, workspace, prompt, attachments, control, acc, progress,
-                                 stop_event=stop_event, home_dir=env.get('HOME'))
+                                 stop_event=stop_event, home_dir=env.get('HOME'),
+                                 silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
+                                 silence_drain_cancel_sec=silence_drain_cancel_sec,
+                                 silence_poll_sec=silence_poll_sec,
+                                 has_active_subagents=has_active_subagents, is_draining=is_draining)
 
     return await _run_pooled(pool=_POOL, key=_pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS),
                              open_connection=open_connection, run=run, acc=acc, control=control,

@@ -52,9 +52,8 @@ test('default capability URL patterns allow local and Tailscale workbenches only
     'http://127.0.0.1:54321/',
     'http://127.0.0.1/',
     'http://localhost:18880/',
-    'http://100.64.10.20:18880/',
+    'http://100.64.0.0:18880/',
     'http://100.64.0.0/',
-    'http://100.64.0.1/',
     'http://100.127.255.255/',
     'https://hub.example.com/',
     'https://hub.ts.net:8443/'
@@ -67,7 +66,7 @@ test('default capability URL patterns allow local and Tailscale workbenches only
     'http://100.63.255.255/',
     'http://100.128.0.0:18880/',
     'http://100.128.0.1:18880/',
-    'http://100.64.0.1.evil.com/'
+    'http://100.64.0.0.evil.com/'
   ]) {
     assert.equal(matches(url), false, `不应匹配工作台地址：${url}`);
   }

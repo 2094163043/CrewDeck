@@ -227,15 +227,16 @@
           (expanded ? detail : '') + (ui.syncId === id ? syncHtml(s) : '') + '</div>';
       }).join('');
       host.innerHTML =
-        (assistants.length > 0 ? '<div class="assistant-caps">' + assistants.map(a =>
+        (assistants.length > 0 ? '<div class="assistant-caps is-preset-strip"><span class="assistant-strip-label">助手预设</span>' + assistants.map(a =>
           '<button type="button" class="caps' + (a.id === ui.assistantId ? ' is-active' : '') + '" data-asst="' + esc(a.id) + '">' + esc(a.name || a.id) + '</button>').join('') + '</div>' : '') +
         '<div class="skill-filter">' + SKILL_LAYERS.map(l => {
           const count = l[0] === 'all' ? skills.length : skills.filter(s => s.layer === l[0]).length;
           return '<button type="button" class="caps' + (ui.layer === l[0] ? ' is-active' : '') + '" data-layer="' + l[0] + '">' + l[1] + ' ' + count + '</button>';
         }).join('') +
-          '<input type="search" class="skill-kw" placeholder="搜索技能…" value="' + esc(ui.keyword) + '" style="font-size:16px">' +
-          '<button type="button" id="skillNewBtn" class="soft-btn is-sm is-accent">新建自定义</button>' +
-          '<button type="button" id="goSkillMarketBtn" class="soft-btn is-sm">去技能市场</button></div>' +
+          '<span class="ext-search-wrap"><span class="ext-search-icon" aria-hidden="true">' +
+          '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="4"/><path d="m9.2 9.2 3.3 3.3"/></svg></span>' +
+          '<input type="search" class="skill-kw" placeholder="搜索技能…" value="' + esc(ui.keyword) + '" style="font-size:16px"></span>' +
+          '<button type="button" id="skillNewBtn" class="soft-btn is-sm is-accent">新建自定义</button></div>' +
         editorHtml() + '<div class="skill-list">' + (rows || '<div class="empty">暂无匹配技能</div>') + '</div>';
 
       host.querySelectorAll('[data-asst]').forEach(b => b.onclick = () => {
@@ -307,10 +308,6 @@
 
       const newBtn = document.getElementById('skillNewBtn');
       if (newBtn) newBtn.onclick = () => openEditor(null);
-      const marketBtn = document.getElementById('goSkillMarketBtn');
-      if (marketBtn) marketBtn.onclick = () => {
-        if (typeof window.openExtensionsHubSheet === 'function') window.openExtensionsHubSheet('skill-market');
-      };
       host.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => {
         const s = byId(b.dataset.edit);
         if (s) void openEditor(s);
@@ -406,13 +403,22 @@
 
   /* ==================== 多标签实时文件预览 ==================== */
 
-  const preview = { tabs: [], active: 0, tree: [], tools: { office_cli: false, libreoffice: false }, timer: null, autoSync: false, treeFilter: '' };
+  const preview = { tabs: [], active: 0, tree: [], tools: { office_cli: false, libreoffice: false }, timer: null, autoSync: false, treeFilter: '', workspace: '' };
   const esc = s => escapeHtml(s == null ? '' : String(s));
   function stopPreviewTimer() { if (preview.timer) { clearInterval(preview.timer); preview.timer = null; } }
 
-  // 根据扩展名推断文件类型
-  function fileKind(rel) {
+  // 常见二进制扩展名集合：后端 kind 缺失时兜底拦截包体/媒体/字体/数据库等二进制文件
+  const BINARY_EXTS = ['apk', 'ipa', 'aab', 'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'exe', 'msi', 'dmg', 'pkg',
+    'deb', 'rpm', 'bin', 'so', 'dylib', 'dll', 'wasm', 'jar', 'aar', 'class', 'pyc', 'mp4', 'mkv', 'mov', 'avi', 'webm',
+    'mp3', 'wav', 'flac', 'aac', 'ogg', 'ttf', 'otf', 'woff', 'woff2', 'sqlite', 'db', 'ico'];
+
+  // 根据后端 kind 与扩展名推断文件类型：优先采纳后端结论，'text' 归入 'code'
+  function fileKind(rel, backendKind) {
+    const backendMap = { binary: 'binary', image: 'image', pdf: 'pdf', office: 'office', csv: 'csv',
+      markdown: 'markdown', html: 'html', diff: 'diff', text: 'code' };
+    if (backendKind && backendMap[backendKind]) return backendMap[backendKind];
     const ext = (rel.split('.').pop() || '').toLowerCase();
+    if (BINARY_EXTS.includes(ext)) return 'binary';
     if (ext === 'md' || ext === 'markdown') return 'markdown';
     if (ext === 'html' || ext === 'htm') return 'html';
     if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) return 'image';
@@ -423,12 +429,33 @@
     return 'code';
   }
 
-  // 打开实时预览弹窗
-  async function openPreviewSheet(initialRelPath) {
-    preview.tabs = []; preview.active = 0; preview.autoSync = false;
+  // 目录树请求：无外部工作区覆盖时保持裸路径（兼容旧 mock 的精确 URL 匹配）
+  function previewTreeUrl() {
+    return preview.workspace ? '/api/preview/tree?workspace=' + encodeURIComponent(preview.workspace) : '/api/preview/tree';
+  }
+  // 带 path 的接口统一 path= 为第一个查询参数，workspace 追加在后
+  function previewPathUrl(base, rel) {
+    let url = base + '?path=' + encodeURIComponent(rel);
+    if (preview.workspace) url += '&workspace=' + encodeURIComponent(preview.workspace);
+    return url;
+  }
+  // raw 直链：path 在前，工作区优先取预览面板锚定值，兜底外部选中工作区
+  function previewRawUrl(rel, extra) {
+    const ws = preview.workspace || previewWorkspaceDir();
+    let url = '/api/preview/raw?path=' + encodeURIComponent(rel);
+    if (ws) url += '&workspace=' + encodeURIComponent(ws);
+    return url + (extra || '');
+  }
+
+  // 打开实时预览弹窗：workspaceDir 为外部（消息胶囊/预览桥）解析出的允许工作区目录
+  async function openPreviewSheet(initialRelPath, workspaceDir) {
+    preview.tabs = []; preview.active = 0; preview.autoSync = false; preview.treeFilter = '';
+    // 仅当传入有效 workspace_dir 时记录，保证后续预览请求锚定同一工作区
+    preview.workspace = typeof workspaceDir === 'string' && workspaceDir ? workspaceDir : '';
     stopPreviewTimer(); renderPreviewShell();
     await Promise.all([
-      apiFetch('/api/preview/tree').then(t => { preview.tree = Array.isArray(t) ? t : []; }).catch(() => {}),
+      // 兼容后端 { nodes } 与旧 mock 数组两种目录树结构
+      apiFetch(previewTreeUrl()).then(t => { preview.tree = Array.isArray(t) ? t : (t && Array.isArray(t.nodes) ? t.nodes : []); }).catch(() => {}),
       apiFetch('/api/preview/tools').then(t => { preview.tools = t || preview.tools; }).catch(() => {})
     ]);
     renderPreviewShell();
@@ -449,8 +476,10 @@
     const tab = activeTab();
     if (!tab) return;
     try {
-      const d = (await apiFetch('/api/preview/file?path=' + encodeURIComponent(tab.rel))) || {};
+      const d = (await apiFetch(previewPathUrl('/api/preview/file', tab.rel))) || {};
       tab.body = d; tab.etag = d.etag || null; tab.mtime = d.mtime_ns || null;
+      // 后端返回有效 kind 时纠正扩展名推断，二进制文件据此走专用信息卡
+      if (d.kind) tab.kind = fileKind(tab.rel, d.kind);
     } catch (e) { tab.body = { error: '加载失败' }; }
     renderPreviewShell();
   }
@@ -465,31 +494,107 @@
       const tab = activeTab();
       if (!tab || tab.mode === 'edit') return;
       try {
-        const st = await apiFetch('/api/preview/stat?path=' + encodeURIComponent(tab.rel));
+        const st = await apiFetch(previewPathUrl('/api/preview/stat', tab.rel));
         if (tab.etag != null && st.etag !== tab.etag) reloadPreviewTab();
       } catch (e) { /* 单次失败忽略 */ }
     }, 3000);
   }
 
+  // 右栏统一空态：单色线性文件图标 + 主文案 + 副提示，收口为单一舒展居中空态。
+  function previewStandbyHtml() {
+    return '<div class="preview-empty is-standby"><span class="preview-empty-icon" aria-hidden="true">' +
+      '<svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M4.5 8.5A2.5 2.5 0 0 1 7 6h5l2.5 3h6.5A2.5 2.5 0 0 1 23.5 11.5v9A2.5 2.5 0 0 1 21 23H7a2.5 2.5 0 0 1-2.5-2.5Z"/></svg></span>' +
+      '<span class="preview-empty-title">从左栏选择文件开始预览</span>' +
+      '<span class="preview-empty-hint">支持代码、Markdown、图片与表格文件</span></div>';
+  }
+
+  // 判定二进制预览：显式 binary 类型，或文本类接口返回 content 为 null
+  function isBinaryPreview(tab) {
+    if (!tab) return false;
+    if (tab.kind === 'binary') return true;
+    if (!tab.body || tab.body.error) return false;
+    if (['image', 'pdf', 'office', 'html'].includes(tab.kind)) return false;
+    return tab.body.content === null;
+  }
+
+  // 仅文本类文件可编辑；二进制文件绝不出现「编辑」「保存」入口
+  function isEditableTab(tab) {
+    return !!tab && ['code', 'diff', 'markdown', 'html'].includes(tab.kind) && !isBinaryPreview(tab);
+  }
+
+  // 文件大小人性化（B/KB/MB/GB/TB），非法输入返回空串
+  function formatPreviewSize(bytes) {
+    const n = Number(bytes);
+    if (!isFinite(n) || n < 0) return '';
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = n / 1024, i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return v.toFixed(1) + ' ' + units[i];
+  }
+
+  // 单色线性 SVG 图标库（stroke=currentColor，16 网格基准），杜绝系统彩色 Emoji
+  function pvIcon(name, size) {
+    const s = size || 13;
+    const bodies = {
+      folder: '<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3.2l1.6 1.8h4.2A1.5 1.5 0 0 1 14 6.3v5.2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5Z"/>',
+      file: '<path d="M4 2h5.2L12 4.8V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z"/><path d="M9.2 2v2.8H12"/>',
+      binary: '<path d="M4 2h5.2L12 4.8V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z"/><path d="M9.2 2v2.8H12"/><path d="m5.6 9.2 2.4 2.4 2.4-2.4"/>',
+      refresh: '<path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.7"/><path d="M13.4 2.4v2.8h-2.8"/>',
+      sync: '<path d="M3 8a5 5 0 0 1 8.5-3.5L13 6"/><path d="M13 2.8V6h-3.2"/><path d="M13 8a5 5 0 0 1-8.5 3.5L3 10"/><path d="M3 13.2V10h3.2"/>',
+      edit: '<path d="m3.4 10.7 6.3-6.3 1.9 1.9-6.3 6.3-2.2.3Z"/><path d="m9.7 4.4 1.9 1.9"/>',
+      save: '<path d="M3 3h7.6L13 5.4V13a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M5.2 3v3h5.4V3"/><path d="M5.2 14v-4h5.6v4"/>',
+      download: '<path d="M8 2.6v7.2"/><path d="m5.2 7 2.8 2.8L10.8 7"/><path d="M3 13h10"/>',
+      draft: '<path d="M4 2h5.2L12 4.8V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z"/><path d="M8 6.6v4.2"/><path d="M5.9 8.7h4.2"/>',
+      history: '<circle cx="8" cy="8" r="5.6"/><path d="M8 4.8V8l2.3 1.5"/>',
+      close: '<path d="m4.5 4.5 7 7"/><path d="m11.5 4.5-7 7"/>'
+    };
+    return '<svg width="' + s + '" height="' + s + '" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (bodies[name] || bodies.file) + '</svg>';
+  }
+
   function renderPreviewBody(tab) {
-    if (!tab) return '<div class="preview-empty">从左栏选择文件开始预览</div>';
+    if (!tab) return previewStandbyHtml();
     if (!tab.body) return '<div class="preview-empty">加载中…</div>';
     if (tab.body.error) return '<div class="preview-empty">' + esc(tab.body.error) + '</div>';
-    const raw = '/api/preview/raw?path=' + encodeURIComponent(tab.rel) + '&t=' + Date.now();
-    const editable = ['code', 'diff', 'markdown', 'html'].includes(tab.kind);
+    // 二进制文件：居中信息卡替代空灰条，绝不渲染编辑器与代码块
+    if (isBinaryPreview(tab)) {
+      const ext = (tab.rel.split('.').pop() || '').toLowerCase();
+      const size = formatPreviewSize(tab.body.size);
+      const meta = '<em>' + esc(ext ? ext.toUpperCase() : '二进制') + '</em>' + (size ? '<em>' + esc(size) + '</em>' : '');
+      return '<div class="preview-binary-card">' +
+        '<span class="pv-bin-icon" aria-hidden="true">' + pvIcon('binary', 40) + '</span>' +
+        '<span class="pv-bin-name" title="' + esc(tab.rel) + '">' + esc(tab.rel.split('/').pop() || tab.rel) + '</span>' +
+        '<span class="pv-bin-path" title="' + esc(tab.rel) + '">' + esc(tab.rel) + '</span>' +
+        '<span class="pv-bin-meta">' + meta + '</span>' +
+        '<span class="pv-bin-hint">二进制文件暂不支持在线预览，可下载到本地查看</span>' +
+        '<span class="pv-bin-actions">' +
+        '<button type="button" class="pv-op-btn is-primary" data-pv-action="download">' + pvIcon('download') + '<span>下载到本地</span></button>' +
+        '<button type="button" class="pv-op-btn" data-pv-action="draft">' + pvIcon('draft') + '<span>加入草稿</span></button>' +
+        '</span></div>';
+    }
+    const raw = previewRawUrl(tab.rel, '&t=' + Date.now());
+    const editable = isEditableTab(tab);
     if (editable && tab.mode === 'edit')
       return '<textarea class="preview-editor" id="previewEditor">' + esc(tab.body.content || '') + '</textarea>';
+    // 空文本文件：柔和居中空态提示，仍可通过顶部「编辑」写入内容，避免一条扁空灰条
+    if (editable && tab.body.content === '')
+      return '<div class="preview-empty is-empty-file">空文件，点击顶部「编辑」填写内容</div>';
     switch (tab.kind) {
-      case 'markdown': return '<div class="preview-md">' + (tab.body.rendered_html || renderMarkdown(tab.body.content || '', 'preview-md')) + '</div>';
+      case 'markdown': return '<div class="preview-md">' + (tab.body.rendered_html ||
+        (typeof renderMarkdown === 'function' ? renderMarkdown(tab.body.content || '', 'preview-md') : '<pre class="preview-code"><code>' + esc(tab.body.content || '') + '</code></pre>')) + '</div>';
       case 'html': return '<iframe class="preview-frame" sandbox="allow-scripts" src="' + raw + '"></iframe>';
       case 'image': return '<img class="preview-img" src="' + raw + '" alt="' + esc(tab.rel) + '">';
       case 'pdf': return '<iframe class="preview-frame" src="' + raw + '"></iframe>';
-      case 'office': return '<iframe class="preview-frame" src="/api/preview/office-pdf?path=' + encodeURIComponent(tab.rel) + '"></iframe>';
+      case 'office': return '<iframe class="preview-frame" src="' + previewPathUrl('/api/preview/office-pdf', tab.rel) + '"></iframe>';
       case 'csv': {
-        const rows = tab.body.csv_rows || [];
+        // 兼容后端 { csv_header, csv_rows } 与旧 mock 仅 { csv_rows }（首行为表头）两种结构
+        const rows = Array.isArray(tab.body.csv_rows) ? tab.body.csv_rows : [];
+        const header = Array.isArray(tab.body.csv_header) ? tab.body.csv_header : (rows[0] || []);
+        const bodyRows = Array.isArray(tab.body.csv_header) ? rows : rows.slice(1);
         return '<div class="preview-csv-wrap"><table class="preview-csv"><thead><tr>' +
-          (rows[0] || []).map(c => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>' +
-          rows.slice(1).map(rw => '<tr>' + rw.map(c => '<td>' + esc(c) + '</td>').join('') + '</tr>').join('') +
+          header.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>' +
+          bodyRows.map(rw => '<tr>' + (rw || []).map(c => '<td>' + esc(c) + '</td>').join('') + '</tr>').join('') +
           '</tbody></table></div>';
       }
       default: return '<pre class="preview-code"><code>' + esc(tab.body.content || '') + '</code></pre>';
@@ -497,54 +602,133 @@
   }
 
   function renderHistory(tab) {
-    const items = (Array.isArray(tab.history) ? tab.history.filter(Boolean) : []).map(h =>
-      '<div class="prev-item" data-rev="' + esc(h.commit || h.rev || '') + '"><span class="prev-msg">' + esc(h.message || '') +
-      '</span><span class="prev-time">' + esc(h.time || '') + '</span></div>').join('');
+    // 兼容旧数组与后端 { commits } 两种版本历史结构
+    const list = Array.isArray(tab.history) ? tab.history :
+      (tab.history && Array.isArray(tab.history.commits) ? tab.history.commits : []);
+    const items = (Array.isArray(list) ? list.filter(Boolean) : []).map(h => {
+      const rev = h.commit || h.rev || h.hash || h.short_hash || '';
+      const msg = h.message || h.subject || '';
+      const time = h.time || h.date || '';
+      const author = h.author || '';
+      return '<div class="prev-item" data-rev="' + esc(rev) + '"><span class="prev-msg">' + esc(msg) +
+        '</span><span class="prev-time">' + (author ? esc(author) + ' · ' : '') + esc(time) + '</span></div>';
+    }).join('');
     const diff = tab.revision ? '<pre class="preview-code prev-diff">' + esc(tab.revision.diff || tab.revision.content || '') + '</pre>' : '';
-    return '<div class="prev-panel"><div class="prev-list">' + (items || '<div class="empty">无历史版本</div>') + '</div>' + diff + '</div>';
+    // 历史面板顶部标题栏 + 收起按钮
+    return '<div class="prev-panel"><div class="prev-head"><span class="prev-title">版本历史</span>' +
+      '<button type="button" id="pvHistoryClose" class="pv-op-btn" title="收起历史" aria-label="收起历史">' + pvIcon('close') + '</button></div>' +
+      '<div class="prev-list">' + (items || '<div class="empty">无历史版本</div>') + '</div>' + diff + '</div>';
   }
 
-  function renderPreviewShell() {
+  // 渲染目录树行（含过滤与空态）；独立成函数供搜索局部刷新复用
+  function renderTreeHtml() {
     const kw = preview.treeFilter.toLowerCase();
     const treeRows = [];
     (function walk(nodes, depth) {
       (Array.isArray(nodes) ? nodes.filter(Boolean) : []).forEach(n => {
-        const match = !kw || (n.rel || '').toLowerCase().includes(kw);
-        if (n.type === 'dir') {
+        // 兼容后端 rel_path/is_dir 与旧 mock rel/type 两种节点字段
+        const nodeRel = n.rel_path || n.rel || '';
+        const isDir = n.is_dir === true || n.type === 'dir';
+        const match = !kw || nodeRel.toLowerCase().includes(kw) || String(n.name || '').toLowerCase().includes(kw);
+        if (isDir) {
           if (match || depth < 6) {
-            treeRows.push('<div class="ptree-dir" style="padding-left:' + depth * 12 + 'px">' + esc(n.name) + '</div>');
+            treeRows.push('<div class="ptree-dir" style="padding-left:' + depth * 12 + 'px">' +
+              '<span class="ptree-ico" aria-hidden="true">' + pvIcon('folder') + '</span>' +
+              '<span class="ptree-label" title="' + esc(nodeRel) + '">' + esc(n.name || nodeRel) + '</span></div>');
             walk(n.children, depth + 1);
           }
         } else if (match) {
-          treeRows.push('<div class="ptree-file' + (activeTab() && activeTab().rel === n.rel ? ' is-active' : '') +
-            '" style="padding-left:' + depth * 12 + 'px" data-open="' + esc(n.rel) + '">' + esc(n.name) + '</div>');
+          treeRows.push('<div class="ptree-file' + (activeTab() && activeTab().rel === nodeRel ? ' is-active' : '') +
+            '" style="padding-left:' + depth * 12 + 'px" data-open="' + esc(nodeRel) + '">' +
+            '<span class="ptree-ico" aria-hidden="true">' + pvIcon('file') + '</span>' +
+            '<span class="ptree-label" title="' + esc(nodeRel) + '">' + esc(n.name || nodeRel) + '</span></div>');
         }
       });
     })(preview.tree, 0);
+    return treeRows.join('') || '<div class="empty ptree-empty"><span class="ptree-empty-icon" aria-hidden="true">' +
+      '<svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h6a2 2 0 0 1 2 2V16a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg></span>' +
+      '<span class="ptree-empty-text">空目录</span><span class="ptree-empty-hint">工作区暂无可预览文件</span></div>';
+  }
+
+  // 仅为目录树行绑定打开事件（供整面板渲染与搜索局部刷新共用）
+  function bindTreeEvents() {
+    document.querySelectorAll('[data-open]').forEach(el => el.onclick = () => openPreviewTab(el.dataset.open));
+  }
+
+  // 元信息条：左侧完整相对路径，右侧扩展名/类型/大小/行数徽章
+  function renderMetaBar(tab) {
+    const ext = (tab.rel.split('.').pop() || '').toLowerCase();
+    const kindLabels = { code: '代码', markdown: 'Markdown', html: 'HTML', image: '图片', pdf: 'PDF',
+      office: 'Office', csv: 'CSV', diff: 'Diff', binary: '二进制' };
+    const chips = [];
+    if (ext) chips.push('<span class="pv-meta-chip">' + esc(ext) + '</span>');
+    chips.push('<span class="pv-meta-chip">' + esc(kindLabels[tab.kind] || '文件') + '</span>');
+    if (tab.body && tab.body.size != null) {
+      const size = formatPreviewSize(tab.body.size);
+      if (size) chips.push('<span class="pv-meta-chip">' + esc(size) + '</span>');
+    }
+    if (tab.body && typeof tab.body.line_count === 'number' && tab.body.line_count > 0)
+      chips.push('<span class="pv-meta-chip">' + esc(String(tab.body.line_count)) + ' 行</span>');
+    return '<div class="pv-meta-bar"><span class="pv-meta-path" title="' + esc(tab.rel) + '">' + esc(tab.rel) + '</span>' +
+      '<span class="pv-meta-badges">' + chips.join('') + '</span></div>';
+  }
+
+  // 操作工具栏：按钮统一 pv-op-btn + 单色线性图标；主组常用操作，次组下载/草稿/历史
+  function renderOpBar(tab) {
+    const btn = (id, icon, label, cls) =>
+      '<button type="button" id="' + id + '" class="pv-op-btn' + (cls ? ' ' + cls : '') + '" title="' + label + '">' +
+      pvIcon(icon) + '<span>' + label + '</span></button>';
+    const mainGroup = btn('pvRefresh', 'refresh', '刷新') +
+      '<button type="button" id="pvAuto" class="pv-op-btn' + (preview.autoSync ? ' is-on' : '') + '" title="自动同步">' +
+      pvIcon('sync') + '<span>自动同步</span><span class="pv-sync-dot" aria-hidden="true"></span></button>';
+    const editGroup = (isEditableTab(tab) ? btn('pvToggle', 'edit', tab.mode === 'edit' ? '预览' : '编辑') : '') +
+      (isEditableTab(tab) && tab.mode === 'edit' ? btn('pvSave', 'save', '保存', 'is-primary') : '');
+    const endGroup = btn('pvDownload', 'download', '下载到本地') +
+      btn('pvToDraft', 'draft', '加入草稿') +
+      btn('pvHistory', 'history', '版本历史', tab.history ? 'is-on' : '');
+    return '<span class="pops-group">' + mainGroup + editGroup + '</span>' +
+      '<span class="pops-group is-end">' + endGroup + '</span>';
+  }
+
+  function renderPreviewShell() {
     const tab = activeTab();
+    // 页签：图标 + 名称（title 完整相对路径）+ 独立关闭符，长文件名省略时 × 不被裁切
     const tabBar = preview.tabs.map((t, i) =>
       '<button type="button" class="ptab' + (i === preview.active ? ' is-active' : '') + '" data-tab="' + i + '">' +
-      esc(t.rel.split('/').pop()) + '<span class="ptab-x" data-close="' + i + '">×</span></button>').join('');
-    const editable = tab && ['code', 'diff', 'markdown', 'html'].includes(tab.kind);
-    const opBar = tab ?
-      '<button type="button" id="pvRefresh">刷新</button>' +
-      '<button type="button" id="pvAuto" class="' + (preview.autoSync ? 'is-on' : '') + '">自动同步</button>' +
-      (editable ? '<button type="button" id="pvToggle">' + (tab.mode === 'edit' ? '预览' : '编辑') + '</button>' : '') +
-      (tab.mode === 'edit' ? '<button type="button" id="pvSave">保存</button>' : '') +
-      '<button type="button" id="pvHistory">版本历史</button>' : '';
-    const toolsBadge = '<span class="tool-badge' + (preview.tools.office_cli ? ' ok' : '') + '">OfficeCLI</span>' +
-      '<span class="tool-badge' + (preview.tools.libreoffice ? ' ok' : '') + '">LibreOffice</span>';
+      '<span class="ptab-ico" aria-hidden="true">' + pvIcon(t.kind === 'binary' ? 'binary' : 'file') + '</span>' +
+      '<span class="ptab-name" title="' + esc(t.rel) + '">' + esc(t.rel.split('/').pop()) + '</span>' +
+      '<span class="ptab-x" data-close="' + i + '" title="关闭标签" aria-label="关闭标签">×</span></button>').join('');
+    // 引擎徽标：兼容后端 officecli/soffice 对象结构与旧 mock 布尔字段
+    const tools = preview.tools || {};
+    const officeCliOk = !!(tools.office_cli || (tools.officecli && tools.officecli.available));
+    const libreOfficeOk = !!(tools.libreoffice || (tools.soffice && tools.soffice.available) || tools.pdf_ready);
+    const toolsBadge = '<span class="tool-badge' + (officeCliOk ? ' ok' : '') + '"><span class="tool-dot" aria-hidden="true"></span>OfficeCLI</span>' +
+      '<span class="tool-badge' + (libreOfficeOk ? ' ok' : '') + '"><span class="tool-dot" aria-hidden="true"></span>LibreOffice</span>';
+    // 左栏：预览引擎条 + 带放大镜图标的树搜索框（soft-input 化，消灭浏览器原生黑边方框）。
     const html = '<div class="preview-board"><div class="preview-left">' +
-      '<div class="preview-tools">' + toolsBadge + '</div>' +
-      '<input type="search" id="pvTreeSearch" placeholder="搜索文件…" value="' + esc(preview.treeFilter) + '">' +
-      '<div class="ptree">' + (treeRows.join('') || '<div class="empty">空目录</div>') + '</div></div>' +
-      '<div class="preview-right"><div class="ptabs">' + (tabBar || '<span class="empty">从左栏选择文件</span>') + '</div>' +
-      '<div class="pops">' + opBar + '</div><div class="pbody">' + renderPreviewBody(tab) + '</div>' +
+      '<div class="preview-tools preview-tools-bar"><span class="preview-tools-label">预览引擎</span>' + toolsBadge + '</div>' +
+      '<div class="pv-search-wrap"><span class="pv-search-icon" aria-hidden="true">' +
+      '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="4"/><path d="m9.2 9.2 3.3 3.3"/></svg></span>' +
+      '<input type="search" id="pvTreeSearch" class="soft-input pv-tree-search" placeholder="搜索文件…" value="' + esc(preview.treeFilter) + '"></div>' +
+      '<div class="ptree">' + renderTreeHtml() + '</div></div>' +
+      // 无标签时整体隐藏页签条，避免与右栏空态重复输出「从左栏选择文件」虚线框。
+      '<div class="preview-right"><div class="ptabs"' + (preview.tabs.length ? '' : ' hidden') + '>' + tabBar + '</div>' +
+      (tab ? renderMetaBar(tab) : '') +
+      // 无标签时隐藏操作栏，避免留空边框。
+      '<div class="pops"' + (tab ? '' : ' hidden') + '>' + (tab ? renderOpBar(tab) : '') + '</div>' +
+      '<div class="pbody">' + renderPreviewBody(tab) + '</div>' +
       (tab && tab.history ? renderHistory(tab) : '') + '</div></div>';
     openSheet('工作区实时预览', html, true);
-    document.querySelectorAll('[data-open]').forEach(el => el.onclick = () => openPreviewTab(el.dataset.open));
+    bindTreeEvents();
+    // 搜索仅局部刷新 .ptree 并重绑 [data-open]，绝不整面板重绘导致输入框丢焦点
     const search = document.getElementById('pvTreeSearch');
-    if (search) search.oninput = () => { preview.treeFilter = search.value; renderPreviewShell(); };
+    if (search) search.oninput = () => {
+      preview.treeFilter = search.value;
+      const treeEl = document.querySelector('.ptree');
+      if (treeEl) treeEl.innerHTML = renderTreeHtml();
+      bindTreeEvents();
+    };
     document.querySelectorAll('[data-tab]').forEach(el => el.onclick = e => {
       if (e.target.dataset.close !== undefined) return;
       preview.active = +el.dataset.tab; renderPreviewShell();
@@ -558,10 +742,18 @@
     const bind = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
     bind('pvRefresh', reloadPreviewTab);
     bind('pvAuto', () => { preview.autoSync = !preview.autoSync; ensurePreviewTimer(); renderPreviewShell(); });
-    bind('pvToggle', () => { const t = activeTab(); if (t) { t.mode = t.mode === 'edit' ? 'render' : 'edit'; renderPreviewShell(); } });
+    bind('pvToggle', () => { const t = activeTab(); if (t && isEditableTab(t)) { t.mode = t.mode === 'edit' ? 'render' : 'edit'; renderPreviewShell(); } });
     bind('pvSave', savePreviewTab);
     bind('pvHistory', loadPreviewHistory);
+    bind('pvHistoryClose', loadPreviewHistory);
+    bind('pvDownload', downloadActivePreviewFile);
+    bind('pvToDraft', appendActivePreviewToDraft);
     document.querySelectorAll('[data-rev]').forEach(el => el.onclick = () => loadPreviewRevision(el.dataset.rev));
+    // 二进制信息卡内的动作按钮
+    document.querySelectorAll('[data-pv-action]').forEach(el => el.onclick = () => {
+      if (el.dataset.pvAction === 'download') downloadActivePreviewFile();
+      else if (el.dataset.pvAction === 'draft') appendActivePreviewToDraft();
+    });
   }
 
   async function savePreviewTab() {
@@ -569,7 +761,8 @@
     if (!tab || !editor) return;
     try {
       await apiFetch('/api/preview/file', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: tab.rel, content: editor.value, expected_mtime_ns: tab.mtime }) });
+        body: JSON.stringify({ path: tab.rel, content: editor.value, expected_mtime_ns: tab.mtime,
+          workspace: preview.workspace || previewWorkspaceDir() || undefined }) });
       showToast('已保存'); tab.mode = 'render'; reloadPreviewTab();
     } catch (e) { showToast(e.status === 409 ? '文件已被修改，请刷新后再保存' : '保存失败'); }
   }
@@ -577,8 +770,11 @@
   async function loadPreviewHistory() {
     const tab = activeTab();
     if (!tab) return;
+    // 已展开且未出错时再次点击即收起
+    if (tab.history) { tab.history = null; tab.revision = null; renderPreviewShell(); return; }
     try {
-      tab.history = await apiFetch('/api/preview/git-history?path=' + encodeURIComponent(tab.rel)); tab.revision = null; renderPreviewShell();
+      tab.history = await apiFetch(previewPathUrl('/api/preview/git-history', tab.rel));
+      tab.revision = null; renderPreviewShell();
     } catch (e) { showToast('历史加载失败'); }
   }
 
@@ -586,8 +782,67 @@
     const tab = activeTab();
     if (!tab || !rev) return;
     try {
-      tab.revision = await apiFetch('/api/preview/git-revision?path=' + encodeURIComponent(tab.rel) + '&rev=' + encodeURIComponent(rev)); renderPreviewShell();
+      tab.revision = await apiFetch(previewPathUrl('/api/preview/git-revision', tab.rel) + '&rev=' + encodeURIComponent(rev));
+      renderPreviewShell();
     } catch (e) { showToast('版本加载失败'); }
+  }
+
+  // 当前预览对应的允许工作区目录（raw 下载与路径解析共用）
+  function previewWorkspaceDir() {
+    return (state.selectedWorkspace && state.selectedWorkspace.dir) || '';
+  }
+
+  // 「下载到本地」：走后端 download=1 的 attachment 响应头触发浏览器附件下载
+  function downloadActivePreviewFile() {
+    const tab = activeTab();
+    if (!tab || !tab.rel) { showToast('当前没有可下载的文件'); return; }
+    const a = document.createElement('a');
+    // workspace 优先取预览面板锚定值，path 保持首参；download=1 触发浏览器附件下载
+    a.href = previewRawUrl(tab.rel, '&download=1');
+    a.download = tab.rel.split('/').pop() || 'download';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  // 「加入草稿」：把当前预览文件以 @路径 简洁引用追加到对话输入框末尾并保存草稿
+  function appendActivePreviewToDraft() {
+    const tab = activeTab();
+    if (!tab || !tab.rel) { showToast('当前没有可引用的文件'); return; }
+    // 优先对话主输入框（index.html 中的 promptInput），找不到时回退到页面首个文本域
+    const input = document.getElementById('promptInput') ||
+      document.querySelector('.composer-textarea') || document.querySelector('textarea');
+    if (!input) { showToast('未找到对话输入框'); return; }
+    const ref = '@' + tab.rel;
+    const cur = String(input.value || '');
+    if (cur === ref || cur.endsWith(' ' + ref) || cur.endsWith('\n' + ref)) { input.focus(); return; }
+    input.value = cur + (cur && !/\s$/.test(cur) ? ' ' : '') + ref;
+    // 触发 input 事件让草稿自动保存逻辑生效，并聚焦方便续写
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.focus();
+    showToast('已将文件路径加入草稿');
+  }
+
+  // 供外部按原始路径直达预览：先经后端安全解析（工作区白名单 + 逃逸/敏感文件复核），合法时打开预览定位该文件
+  async function openPreviewByPath(rawPath, workspaceDir) {
+    const target = String(rawPath || '').trim();
+    if (!target) return { ok: false, reason: '路径为空' };
+    let data;
+    try {
+      data = await apiFetch('/api/preview/resolve?workspace_dir=' + encodeURIComponent(workspaceDir || '') +
+        '&path=' + encodeURIComponent(target));
+    } catch (e) {
+      // 非 200（越界/不存在/敏感文件）：返回失败原因，调用方可优雅降级为复制路径
+      return { ok: false, reason: (e && e.status === 404) ? '文件不存在' : (e && e.message) || '路径解析失败' };
+    }
+    if (!data || data.ok === false || !data.rel_path) return { ok: false, reason: '路径不在允许工作区内' };
+    if (data.is_dir) return { ok: false, reason: '目标是目录，无法预览' };
+    // 预览面板已打开时单标签复用直接定位；否则整体打开预览抽屉并加载该文件
+    const sheet = document.getElementById('sheetOverlay');
+    if (sheet && !sheet.hidden && document.querySelector('.preview-board')) openPreviewTab(data.rel_path);
+    // 把解析出的有效工作区目录传给预览面板，后续 tree/file/stat 等请求锚定同一工作区
+    else void openPreviewSheet(data.rel_path, data.workspace_dir || workspaceDir || '');
+    return { ok: true, workspace_dir: data.workspace_dir || workspaceDir || '', rel_path: data.rel_path };
   }
 
   /* ==================== 并行子代理任务看板 ==================== */
@@ -638,5 +893,7 @@
   window.openCoworkSkillsSheet = openCoworkSkillsSheet;
   window.openPreviewSheet = openPreviewSheet;
   window.openSubagentBoardSheet = openSubagentBoardSheet;
-  window.CoworkPreviewBoard = { preview, coworkState, loadCoworkState, syncCoworkChip, openCoworkSkillsSheet, openPreviewSheet, openSubagentBoardSheet, stopPreviewTimer };
+  // 路径直达预览桥：外部（消息正文胶囊等）可按原始路径打开预览，失败时优雅降级
+  window.TailAIPreviewBridge = { openPreviewByPath };
+  window.CoworkPreviewBoard = { preview, coworkState, loadCoworkState, syncCoworkChip, openCoworkSkillsSheet, openPreviewSheet, openSubagentBoardSheet, stopPreviewTimer, openPreviewByPath };
 })();

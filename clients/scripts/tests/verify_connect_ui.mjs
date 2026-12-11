@@ -287,14 +287,14 @@ async function assertPage(cdp, sessionId, origin, label, errors) {
       theme: document.documentElement.dataset.theme
     };
   })()`);
-  assert(state.version && state.version.includes('TailAI 桌面版 v1.0.0'), `${label} 原生版本错误：${state.version}`);
+  assert(state.version && state.version.includes('CrewDeck 桌面版 v1.0.0'), `${label} 原生版本错误：${state.version}`);
   assert(state.updateVisible, `${label} 检查更新按钮不可见`);
   for (const word of forbidden) assert(!state.text.includes(word), `${label} 页面泄露禁用文本：${word}`);
   assert(state.startupVisible, `${label} 首次引导入口未展示`);
-  assert(state.title === '选择 TailAI 工作台' && state.heading === '选择工作台', `${label} 首次引导标题错误`);
+  assert(state.title === '选择 CrewDeck 工作台' && state.heading === '选择工作台', `${label} 首次引导标题错误`);
   assert(state.subtitle === '使用本机内置引擎运行本地 CLI，或连接已部署的远程 VPS', `${label} 首次引导副标题错误`);
   assert(state.cards.length === 2 && state.cards[0] === '使用本机工作台' && state.cards[1] === '连接远程 VPS 工作台', `${label} 引导入口错误：${state.cards}`);
-  assert(state.descriptions.length === 2 && state.descriptions[0].includes('本机内置引擎') && state.descriptions[1].includes('远程 TailAI Hub'), `${label} 引导说明错误：${state.descriptions}`);
+  assert(state.descriptions.length === 2 && state.descriptions[0].includes('本机内置引擎') && state.descriptions[1].includes('远程 CrewDeck Hub'), `${label} 引导说明错误：${state.descriptions}`);
   assert(!state.tutorial, `${label} 切换面板仍包含教程区`);
   assert(state.urls.length === 0, `${label} 首次引导不应展示未保存档案地址`);
   assert(state.enterEnabled.length === 0, `${label} 首次引导不应展示档案进入按钮`);
@@ -385,7 +385,7 @@ try {
       assert(remoteDefault.name === '远程 VPS 工作台', `远程工作台默认名称错误：${remoteDefault.name}`);
       assert(remoteDefault.placeholder === 'https://hub.example.com', `远程地址占位提示错误：${remoteDefault.placeholder}`);
       assert(remoteDefault.submit === '保存并连接', `远程工作台提交文案错误：${remoteDefault.submit}`);
-      assert(remoteDefault.hint === '填写你自己部署的 TailAI Hub 服务器地址，例如 https://hub.example.com 或 http://100.x.x.x:18880', `远程地址帮助提示错误：${remoteDefault.hint}`);
+      assert(remoteDefault.hint === '填写你自己部署的 CrewDeck Hub 服务器地址，例如 https://hub.example.com 或 http://100.x.x.x:18880', `远程地址帮助提示错误：${remoteDefault.hint}`);
       assert(remoteDefault.remotePressed === 'true', '远程 VPS 模式未默认选中');
       await click(cdp, sessionId, '[data-mode="local"]');
       const editor = await evaluate(cdp, sessionId, `(() => {

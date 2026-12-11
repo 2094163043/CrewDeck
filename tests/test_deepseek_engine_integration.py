@@ -29,7 +29,8 @@ def test_engine_spec_fields():
     assert spec['vendor'] == 'DeepSeek Harness CLI (dsh)'
     assert spec['binary'] == '/usr/local/bin/dsh'
     assert spec['default_exit'] == 'direct'
-    assert spec['login_cmd'] == str(Path(__file__).resolve().parents[1] / 'bin/dsh-auth')
+    assert Path(spec['login_cmd']) == Path(ENGINE_SPECS['deepseek']['login_cmd']).resolve()
+    assert Path(spec['login_cmd']).name == 'dsh-auth'
     ids = [row['id'] for row in spec['preset_models']]
     assert ids == ['', 'deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-chat', 'deepseek-reasoner']
     assert spec['efforts'] == ['', 'low', 'medium', 'high']
@@ -65,7 +66,7 @@ def test_engine_accounts_isolates_dsh_home(tmp_path, monkeypatch):
 
 def test_pty_whitelist_allows_only_dsh_auth_commands():
     """PTY 登录白名单只放行 dsh 专用脚本与只读诊断命令。"""
-    assert pty_manager.valid_embedded_login('deepseek', str(Path(__file__).resolve().parents[1] / 'bin/dsh-auth'))
+    assert pty_manager.valid_embedded_login('deepseek', ENGINE_SPECS['deepseek']['login_cmd'])
     assert pty_manager.valid_embedded_login('deepseek', 'dsh --version')
     assert pty_manager.valid_embedded_login('deepseek', 'dsh web --no-open')
     assert not pty_manager.valid_embedded_login('deepseek', 'bash -i')
@@ -79,8 +80,9 @@ def test_slash_commands_declare_deepseek():
     assert '.agents/skills' in slash_commands.LAYOUT['deepseek'][1]
 
 
-def test_usage_core_deepseek_status_card():
+def test_usage_core_deepseek_status_card(monkeypatch):
     """配额状态卡对 deepseek 返回安装态与凭据配置态，默认窗口为 128K。"""
+    monkeypatch.setattr(QuotaInspector, '_engine_installed', lambda self, engine: True)
     inspector = QuotaInspector(LocalExitProxyRouter(host='127.0.0.1', port=0), _FakeDB())
     card = inspector._local_card('deepseek')
     assert card['engine'] == 'deepseek'

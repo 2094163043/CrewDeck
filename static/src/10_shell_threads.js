@@ -36,7 +36,7 @@
         if (!st || typeof st !== 'object') return;
         state.authInfo = Object.assign({}, state.authInfo, st);
         state.hasPasscode = Boolean(st.has_password || st.has_passcode);
-        if (titleEl) titleEl.textContent = '登录 TailAI Hub';
+        if (titleEl) titleEl.textContent = '登录 CrewDeck';
         if (hintEl && !customHint) {
           hintEl.textContent = st.access_mode === 'password'
             ? '当前已启用远程账号密码登录，请输入管理员用户名与密码'
@@ -148,7 +148,7 @@
     if (permResult?.error) return `通知权限申请失败：${permResult.error}，请直接点击重试`;
     if (permResult?.permission === 'denied') {
       return env?.isAppleTouch
-        ? '通知权限已被 iPad/iPhone 系统拒绝，请在「设置 → 通知 → TailAI」开启允许通知；若列表无 TailAI 或仍受限，请移除主屏图标后用 Safari 重新「添加到主屏幕」'
+        ? '通知权限已被 iPad/iPhone 系统拒绝，请在「设置 → 通知 → CrewDeck」开启允许通知；若列表无 CrewDeck 或仍受限，请移除主屏图标后用 Safari 重新「添加到主屏幕」'
         : '通知权限已被浏览器阻止，请点击地址栏站点图标允许通知后重试';
     }
     if (permResult?.permission === 'default') {
@@ -486,10 +486,27 @@
     return found?.name || (isLegacyProvider(eid) ? legacyProviderName(eid) : eid);
   }
 
+  // 重叠引擎图标栈：会话曾切换过引擎（engine_history 去重保序后仍 ≥2 个）时渲染层叠图标，
+  // 最多取最近 4 个有效引擎 ID；单引擎时完全维持原 iconForEngine 的图标结构，不引入额外包装节点。
+  function renderEngineIconStack(thread) {
+    const history = Array.isArray(thread?.engine_history) ? thread.engine_history : [];
+    const valid = [];
+    for (const item of history) {
+      const id = typeof item === 'string' ? item.trim()
+        : (item && typeof item === 'object' ? String(item.engine_id || item.id || item.engine || '').trim() : '');
+      if (!id || valid.includes(id)) continue;
+      valid.push(id);
+    }
+    const recent = valid.slice(-4);
+    if (recent.length < 2) return iconForEngine(thread?.engine || recent[0] || '');
+    const title = `已切换引擎：${recent.map(id => shortTabTitle(id)).join(' → ')}`;
+    return `<span class="engine-icon-stack" title="${escapeHtml(title)}">${recent.map(id => `<span class="engine-stack-item">${iconForEngine(id)}</span>`).join('')}</span>`;
+  }
+
   function resolveEffectiveExit() {
     let tid = state.selectedExit;
     if (!tid || tid === 'auto') {
-      tid = getEngineSpec(state.selectedEngine).default_exit || 'direct';
+      tid = getEngineSpec(state.selectedEngine).default_exit || 'oracle_sg';
     }
     return state.exits.find((x) => x.id === tid) || state.exits[0];
   }
@@ -1577,6 +1594,8 @@
       $('chatStream').classList.toggle('is-hide-thinking', thinkingDisplay === 'hidden');
       $('chatStream').dataset.thinkingDisplay = thinkingDisplay;
     }
+    // 切换/刷新当前会话时同步渲染零耗等待接力横条（无接力或本机会话时自动清理）。
+    renderWaitRelayBanner();
     syncSideFilterUI();
     renderQuoteTray();
     syncPcStatusUI();
@@ -1674,7 +1693,7 @@
       ? '正在转入云端…'
       : (pcRunning ? '立即转云端继续 (A)' : '立即云端接力 (A)');
     btnA.title = pcRunning
-      ? '立即停止本机运行并转至云端接着执行'
+      ? '立即停止本机运行并转至甲骨文云端接着执行'
       : '立即导入当前本机会话并跳转云端（若末尾为未回复消息将自动接着跑）';
     btnB.classList.toggle('is-mode-b', true);
     btnB.classList.toggle('is-active', state.pcTargetMode === 'B');
@@ -1813,6 +1832,7 @@
     return titleLocalModelsList().find(([id]) => id === model)?.[1] || model;
   }
   function titleProviderRank(provider) {
+    if (provider.name?.trim().toLowerCase() === 'npu365' || /^https?:\/\/api\.npu365\.com(?:[:/]|$)/i.test(provider.base_url)) return 0;
     return provider.id === 'custom_openai_official' ? 1 : 2;
   }
   // 用户显式配置 auto_title_priority 时按列表顺序排，未匹配的渠道排在末尾并保持原顺序。
@@ -2034,14 +2054,14 @@
       return;
     }
     if(msg.type==='engine_account_changed'){
-      // 后端额度触顶自动切号时带标记：保留当前模型，并给一条说明来源与目标的轻提示。
+      // 后端账号切换时带标记：保留当前模型，并给一条说明来源与目标的轻提示。
       accountChanged(msg.engine,msg.group,{preserveModel:Boolean(msg.preserve_model||msg.auto_switched)});
       if(msg.auto_switched){
-        // 积分制因即将到期而优先消耗时使用专门文案；其余触发条件维持原额度用尽说明。
+        // 积分制因即将到期而优先消耗时使用专门文案；其余触发条件使用通用说明。
         if(msg.trigger==='expiring_credits'){
-          showToast(`${cleanEngineTitle(msg.engine)}优先消耗即将到期积分，已自动切至「${msg.to_label||msg.to_account||'备用账号'}」按原模型继续`);
+          showToast(`${cleanEngineTitle(msg.engine)}优先消耗即将到期积分，已切换至「${msg.to_label||msg.to_account||'备用账号'}」按原模型继续`);
         }else{
-          showToast(`${cleanEngineTitle(msg.engine)}「${msg.from_label||msg.from_account||'原账号'}」额度已用完，已自动切至「${msg.to_label||msg.to_account||'备用账号'}」按原模型继续`);
+          showToast(`${cleanEngineTitle(msg.engine)}已由「${msg.from_label||msg.from_account||'原账号'}」切换至「${msg.to_label||msg.to_account||'备用账号'}」按原模型继续`);
         }
       }
       return;
@@ -2114,6 +2134,8 @@
   }
   function inferredInbox(thread){
     if(thread.running)return null;
+    // 已暂搁会话自动退出待办判断，避免收件箱红点对暂搁项持续打扰。
+    if(isThreadSnoozed(thread))return null;
     const preview=(thread.last_preview||'').trim();
     if(thread.inbox_manual)return {...thread,thread_id:thread.id,kind:'needs_confirm',manual_confirm:true,excerpt:thread.inbox_excerpt||preview||'手动标记为待确认，等待继续处理'};
     if(thread.last_status==='cancelled')return null;
@@ -2150,20 +2172,32 @@
   }
   function inboxItems(){return (inboxRemote?Array.from(inboxRemote.values()):state.threads.map(inferredInbox).filter(item=>item&&!localAckMatches(item))).filter(item=>!isThreadArchived(item.thread_id));}
   function inboxSideBadge(thread){
+    // 已暂搁会话不再计入「需处理」徽标与未确认筛选，改由行内暂搁徽标提示。
+    if(isThreadSnoozed(thread))return '';
     const item=inboxRemote?inboxRemote.get(thread.id):inferredInbox(thread);
     if(!item||(!inboxRemote&&localAckMatches(item))||item.kind==='unread_done')return '';
     const title=item.manual_confirm?' title="手动标记为待确认（发新消息后自动解除）"':'';
     return `<small class="inbox-tag ${item.kind}"${title}>${item.kind==='interrupted'?'中断':'待确认'}</small>`;
   }
-  function inboxButton(attr,text,pressed){return `<button type="button" class="soft-btn" ${attr}${pressed===undefined?'':` aria-pressed="${pressed}"`}>${text}</button>`;}
+  // 待办弹窗按钮：opts.chip 时加 is-toggle-chip 与状态点（开关态一眼可辨），opts.danger 时加 is-danger-ghost（危险动作分层）。
+  function inboxButton(attr,text,pressed,opts){
+    const {chip=false,danger=false}=opts||{};
+    const dot=chip?'<i class="inbox-toggle-dot" aria-hidden="true"></i>':'';
+    const cls=`soft-btn${chip?' is-toggle-chip':''}${danger?' is-danger-ghost':''}`;
+    return `<button type="button" class="${cls}" ${attr}${pressed===undefined?'':` aria-pressed="${pressed}"`}>${dot}${text}</button>`;
+  }
   function inboxContent(items){
     const filters=Object.entries({all:'全部',...inboxLabels,unread_done:'未读完成'}).map(([key,label])=>inboxButton(`data-inbox-filter="${key}"`,`${label} ${key==='all'?items.length:items.filter(item=>item.kind===key).length}`,key===inboxFilter)).join('');
-    const buttons=inboxButton('data-inbox-action="notify"','桌面提醒',state.uiPrefs.browser_notify)+inboxButton('data-inbox-action="popup"','完成弹窗',state.uiPrefs.task_popup_notify)+inboxButton('data-inbox-action="all"','全部忽略');
+    // 通知开关组与「全部忽略」之间加分隔线：开关态（带状态点）与危险动作视觉分层。
+    const buttons=inboxButton('data-inbox-action="notify"','桌面提醒',state.uiPrefs.browser_notify,{chip:true})
+      +inboxButton('data-inbox-action="popup"','完成弹窗',state.uiPrefs.task_popup_notify,{chip:true})
+      +'<span class="inbox-opt-sep" aria-hidden="true"></span>'
+      +inboxButton('data-inbox-action="all"','全部忽略',undefined,{danger:true});
     const rows=items.filter(item=>inboxFilter==='all'||item.kind===inboxFilter).map(item=>{
       const action=(key,label)=>inboxButton(`data-inbox-action="${key}"`,label);
       const manual=Boolean(item.manual_confirm);
       const actions=manual?action('open','打开')+action('unconfirm','取消待确认'):`${item.kind==='unread_done'?'':action('run',item.kind==='needs_confirm'?'✓ 确认执行':'↻ 继续推进')}${action('open',item.kind==='unread_done'?'查看':'打开')}${action('ignore','忽略')}`;
-      return `<article class="inbox-card is-${item.kind}" data-inbox-id="${escapeHtml(item.thread_id)}"><div class="inbox-card-head"><small class="inbox-tag ${item.kind}">${inboxLabels[item.kind]}</small><strong>${escapeHtml(item.title||'未命名会话')}</strong></div><p class="inbox-meta mono">${manual?'手动标记 · ':''}${escapeHtml(fmtFullTime(item.updated_at))} · ${escapeHtml(item.workspace_dir||'默认工作区')}</p><p class="inbox-excerpt">${escapeHtml(item.excerpt||'暂无摘要')}</p><div class="inbox-tools inbox-card-actions">${actions}</div></article>`;
+      return `<article class="inbox-card is-${item.kind}" data-inbox-id="${escapeHtml(item.thread_id)}" tabindex="0"><div class="inbox-card-head"><small class="inbox-tag ${item.kind}">${inboxLabels[item.kind]}</small><strong>${escapeHtml(item.title||'未命名会话')}</strong></div><p class="inbox-meta mono">${manual?'手动标记 · ':''}${escapeHtml(fmtFullTime(item.updated_at))} · ${escapeHtml(item.workspace_dir||'默认工作区')}</p><p class="inbox-excerpt">${escapeHtml(item.excerpt||'暂无摘要')}</p><div class="inbox-tools inbox-card-actions">${actions}</div></article>`;
     }).join('');
     return `<div class="inbox-bar"><div class="inbox-tools inbox-filters">${filters}</div><div class="inbox-tools inbox-options">${buttons}</div></div>${rows||'<div class="inbox-empty">暂无此类待办</div>'}`;
   }
@@ -2287,6 +2321,102 @@
   function toggleManualConfirm(id){
     const thread=state.threads.find(item=>item.id===id)||{id};
     return setThreadManualConfirm(id,!isManualConfirm(thread));
+  }
+
+  // ===== 侧栏多会话批复流：暂搁（Snooze）与连续批复跳转（Send & Next）=====
+  // 模式与后端 /api/threads/{id}/snooze 契约一致：1h / tomorrow / indefinite / clear / custom。
+  const SNOOZE_TOASTS={ '1h':'已暂搁 1 小时', tomorrow:'已暂搁至明早 09:00', indefinite:'已暂搁', clear:'已取消暂搁' };
+  // 前端本地兜底估算到期时间；真实值以服务端响应 snooze_until 为准。
+  function snoozeUntilFor(mode){
+    if(mode==='1h')return Date.now()/1000+3600;
+    if(mode==='tomorrow'){const d=new Date(Date.now()+86400000);d.setHours(9,0,0,0);return d.getTime()/1000;}
+    if(mode==='indefinite')return -1;
+    return 0;
+  }
+  // 与后端口径一致：is_snoozed 为真，或 snooze_until 为 -1（无限期）/ 仍大于当前时间。
+  function isThreadSnoozed(t){
+    if(!t||typeof t!=='object')return false;
+    if(t.is_snoozed===true)return true;
+    const until=Number(t.snooze_until);
+    if(!Number.isFinite(until))return false;
+    return until<0||until>Date.now()/1000;
+  }
+  // 会话行副信息中的柔和暂搁徽标：带到期简短时间，点击即可一键取消暂搁。
+  function snoozePillHtml(t){
+    if(!isThreadSnoozed(t))return '';
+    const until=Number(t?.snooze_until);
+    const due=Number.isFinite(until)&&until>0?fmtFullTime(until).slice(11,16):'';
+    return `<span class="snooze-pill" data-unsnooze-tid="${escapeHtml(t.id)}" title="${due?'已暂搁 '+due:'已暂搁'}，点击取消暂搁">${due?'已暂搁 '+due:'已暂搁'}</span>`;
+  }
+  async function snoozeThread(tid,mode){
+    const m=String(mode||'indefinite').trim().toLowerCase()||'indefinite';
+    if(!tid)return false;
+    try{
+      const data=await apiFetch('/api/threads/'+encodeURIComponent(tid)+'/snooze',{method:'POST',body:JSON.stringify({mode:m})});
+      const until=Number(data?.snooze_until);
+      const snoozed=data?.is_snoozed!=null?Boolean(data.is_snoozed):m!=='clear';
+      const patch={snooze_until:Number.isFinite(until)?until:snoozeUntilFor(m),is_snoozed:snoozed};
+      const row=state.threads.find(t=>t.id===tid);
+      if(row)Object.assign(row,patch);
+      if(state.activeThread?.id===tid)Object.assign(state.activeThread,patch);
+      if(inboxRemote?.has(tid)&&snoozed)inboxRemote.delete(tid);
+      renderThreads(new Set([tid]));
+      paintInbox();
+      showToast(SNOOZE_TOASTS[m]||(snoozed?'已暂搁':'已取消暂搁'));
+      return true;
+    }catch(err){
+      showToast('暂搁操作失败：'+(err?.message||err));
+      return false;
+    }
+  }
+  // 暂搁徽标一键取消：捕获阶段拦截行点击，避免误触发行打开。
+  if(typeof document!=='undefined'&&typeof document.addEventListener==='function'){
+    document.addEventListener('click',event=>{
+      const pill=event.target&&typeof event.target.closest==='function'?event.target.closest('[data-unsnooze-tid]'):null;
+      if(!pill)return;
+      event.preventDefault();
+      event.stopPropagation();
+      const tid=pill.dataset?.unsnoozeTid||pill.getAttribute('data-unsnooze-tid')||'';
+      if(tid)void snoozeThread(tid,'clear');
+    },true);
+  }
+  // 当前选中会话 ID：兼容 currentThreadId 命名，实际回落到 activeThreadId。
+  const currentThreadId=()=>state.currentThreadId||state.activeThreadId||'';
+  // 连续批复跳转（Send & Next）：跳过排除项与已暂搁会话，优先待回答，其次待确认。
+  function getNextPendingTriageThread(excludeTid){
+    const threads=Array.isArray(state.threads)?state.threads:[];
+    const candidates=threads.filter(t=>t&&t.id&&t.id!==excludeTid&&!isThreadSnoozed(t)&&!isThreadArchived(t.id));
+    return candidates.find(t=>t.awaiting_input||t.pending_question)||
+      candidates.find(t=>isManualConfirm(t)||(!t.running&&inferredInbox(t)?.kind==='needs_confirm'))||null;
+  }
+  // Send & Next 跳转：无 opts 时与原行为完全一致（立即查候选并 selectThread）。
+  // opts: { delayMs, sentNotice, toastMs, guard } —— 极速轻提示后短暂等待，再校验 guard 与候选兜底后跳转。
+  async function jumpToNextPendingTriage(excludeTid, opts){
+    const o=opts||{};
+    const sentNotice=Boolean(o.sentNotice);
+    const toastMs=Number(o.toastMs)||0;
+    const next=getNextPendingTriageThread(excludeTid);
+    if(!next){
+      // 无候选：立即提示，绝不空等 delayMs。
+      if(sentNotice)showToast('已发送，待处理会话已全部清零',Math.max(toastMs||1100,1100));
+      else showToast('待处理会话已全部清零');
+      return null;
+    }
+    const delayMs=Math.min(2000,Math.max(0,Number(o.delayMs)||0));
+    if(delayMs>0){
+      // 先立即弹快速轻提示，再等待极短延迟，让用户感知「已发送」而不拖慢节奏。
+      showToast(sentNotice?'已发送，切至下一条…':'正切至下一条…',toastMs||1000);
+      await new Promise(resolve=>setTimeout(resolve,delayMs));
+      // 等待期间用户可能已手动切走或输入了新草稿：guard 不通过则取消跳转。
+      if(typeof o.guard==='function'&&!o.guard())return null;
+      // 延迟期间候选可能被处理掉：兜底重查一次，已无候选则放弃。
+      const target=getNextPendingTriageThread(excludeTid);
+      if(!target)return null;
+      await selectThread(target.id);
+      return target;
+    }
+    await selectThread(next.id);
+    return next;
   }
   async function openInboxThread(id){closeSheet();state.sideScope='cloud';await selectThread(id);}
   async function runInboxAction(item,action){
@@ -2541,7 +2671,7 @@
 
   // 创建常驻任务表单草稿默认值
   function createDotsDraft(overrides = {}) {
-    const defWs = state.workspaceDir || state.workspaces?.[0]?.path || '/workspace/my-proj';
+    const defWs = state.workspaceDir || state.workspaces?.[0]?.path || '/workspace';
     const defEngine = restoreCliChoice(state.selectedEngine || 'agy').engine;
     const defAcc = engineGroup(defEngine).active;
     const draft = Object.assign({
@@ -2691,7 +2821,7 @@
       </div>
       <div class="dots-presets-strip" style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
         <span style="font-size:11.8px;color:var(--ink-3);">一键模板：</span>
-        <div class="effort-pills">${presets}</div>
+        <div class="effort-pills" data-mc-no-slider>${presets}</div>
       </div>
     `;
   }
@@ -2707,7 +2837,7 @@
     // 工作区列表（若编辑任务包含额外目录则自动补齐显示）
     const baseWs = state.workspaces?.length
       ? state.workspaces.slice()
-      : [{ name: '默认工作区', path: state.workspaceDir || '/workspace/my-proj' }];
+      : [{ name: '默认工作区', path: state.workspaceDir || '/workspace' }];
     if (d.workspace_dir && !baseWs.some((w) => normWsPath(w.path) === normWsPath(d.workspace_dir))) {
       baseWs.push({ name: workspaceLabelForPath(d.workspace_dir), path: d.workspace_dir });
     }
@@ -3034,7 +3164,7 @@
     const payload = {
       title,
       goal_prompt: goal,
-      workspace_dir: d.workspace_dir || state.workspaceDir || '/workspace/my-proj',
+      workspace_dir: d.workspace_dir || state.workspaceDir || '/workspace',
       schedule_kind: d.schedule_kind || 'interval',
       schedule_expr: expr,
       engine: d.engine || 'agy',
@@ -3252,7 +3382,7 @@
         goal_prompt: task.goal_prompt || '',
         schedule_kind: task.schedule_kind || 'interval',
         schedule_expr: task.schedule_expr || '60m',
-        workspace_dir: task.workspace_dir || state.workspaceDir || '/workspace/my-proj',
+        workspace_dir: task.workspace_dir || state.workspaceDir || '/workspace',
         engine: task.engine || 'agy',
         account_id: task.account_id || 'default',
         permission_mode: task.permission_mode || 'delegate',
@@ -3328,13 +3458,40 @@
         try{await handleDotsPanelClick(dotsBtn);}catch(err){showToast(err.message||'操作失败');}
         return;
       }
-      const btn=event.target.closest('#inboxPanel button');if(!btn)return;
+      const btn=event.target.closest('#inboxPanel button');
+      if(!btn){
+        // 卡片空白区域点击直接打开会话：先排除按钮/链接/表单等交互控件，避免与卡片内部操作重复触发。
+        if(event.target.closest?.('button, a, input, textarea, select, label'))return;
+        const card=event.target.closest?.('#inboxPanel [data-inbox-id]');
+        const inboxId=card?.dataset?.inboxId;
+        if(!inboxId)return;
+        // 正在卡片内划选文本时不误跳转；单测环境可能没有 window.getSelection 或 card.contains，全部做能力探测。
+        const selection=typeof window!=='undefined'&&typeof window.getSelection==='function'?window.getSelection():null;
+        const selectedText=selection&&typeof selection.toString==='function'?String(selection.toString()):'';
+        const anchorNode=selection?.anchorNode;
+        if(selectedText&&anchorNode&&card&&typeof card.contains==='function'&&card.contains(anchorNode))return;
+        const item=inboxItems().find(row=>row.thread_id===inboxId);
+        if(!item)return;
+        try{await runInboxAction(item,'open');}catch(err){showToast(err.message);}
+        return;
+      }
       try{if(btn.dataset.inboxFilter){inboxFilter=btn.dataset.inboxFilter;paintInbox();return;}
         const action=btn.dataset.inboxAction;if(action==='notify'){await toggleInboxNotify();return;}
         if(action==='popup'){saveUiPrefs({task_popup_notify:!state.uiPrefs.task_popup_notify});paintInbox();return;}
         const items=inboxItems();if(action==='all'){await ackInbox(items);return;}
         const item=items.find(row=>row.thread_id===btn.closest('[data-inbox-id]')?.dataset.inboxId);if(item)await runInboxAction(item,action);
       }catch(err){showToast(err.message);}
+    });
+    $('sheetBody').addEventListener('keydown',async event=>{
+      // 卡片自身获得焦点时按 Enter/Space 直接打开会话；焦点在内部按钮上时交还给按钮，避免重复触发。
+      if(event.key!=='Enter'&&event.key!==' '&&event.key!=='Spacebar')return;
+      const card=event.target?.closest?.('#inboxPanel [data-inbox-id]');
+      if(!card||event.target!==card)return;
+      const inboxId=card?.dataset?.inboxId;
+      const item=inboxId?inboxItems().find(row=>row.thread_id===inboxId):null;
+      if(!item)return;
+      if(typeof event.preventDefault==='function')event.preventDefault();
+      try{await runInboxAction(item,'open');}catch(err){showToast(err.message);}
     });
   }
   let eventsWsEverOpened=false, eventsWsNeedPrefsSync=false;
@@ -3362,7 +3519,12 @@
     const phase=({thinking:'思考中',tools:'工具执行中',answer:'回复中',connecting:'连接中'})[progress?.phase]||'运行中';
     return phase+' · '+fmtDuration(Date.now()-(progress?.startedAtMs||start||Date.now()))+(progress?.tokens?' · ≈ '+fmtTokens(progress.tokens)+' tok':'');
   }
-  function updateClock(clock){clock.textContent=runText(clock.dataset.runClock,Number(clock.dataset.start));}
+  // 运行计时就地刷新：存在专用文案节点时只刷文案，保留胶囊内呼吸点与引擎微标等固定前置指示。
+  function updateClock(clock){
+    const textNode=clock.querySelector?.('[data-run-clock-text]');
+    if(textNode){textNode.textContent=runText(clock.dataset.runClock,Number(clock.dataset.start));return;}
+    clock.textContent=runText(clock.dataset.runClock,Number(clock.dataset.start));
+  }
   // 侧栏时间就地刷新：无变化的行不重建 DOM，空闲时只在次日零点后补刷一次。
   let sidebarTimeTimer=null;
   function clearSidebarTimeTimer(){
@@ -3477,6 +3639,90 @@
     // 常显简短时间，悬停时换成完成时间（当天只给时分，非当天补日期）；附带原始秒级时间戳供后台就地刷新。
     return `<time class="thread-time" data-short-ts="${ts}" title="${done?'完成于':'更新于'} ${fmtFullTime(ts)}">${fmtShortTime(ts)}</time>${done?`<time class="thread-done-hover" data-done-ts="${ts}" title="完成于 ${fmtFullTime(ts)}">${fmtDoneClock(ts)}</time>`:''}`;
   }
+  // —— 跨会话零耗接力（window.TailAIWaitRelay）薄挂载：侧栏徽标与顶部等待横条 ——
+  // 侧栏会话行徽标：模块未加载或会话缺失时返回空串，不影响原有待回答/待确认/运行中状态渲染。
+  function wrSidebarBadgeHtml(item) {
+    const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
+    if (!relay || typeof relay.renderSidebarBadge !== 'function') return '';
+    if (!item || item.id == null) return '';
+    try { return String(relay.renderSidebarBadge(item) || ''); }
+    catch (_) { return ''; }
+  }
+  // 等待横条停靠宿主：优先取 index.html 静态 #waitRelayTray；测试桩或旧 DOM 缺失该节点时，
+  // 在 .composer-island 内 #queueTray 正上方动态兜底插入同结构节点。
+  function ensureWaitRelayTrayHost() {
+    const existed = $('waitRelayTray');
+    if (existed && typeof existed.appendChild === 'function') return existed;
+    if (typeof document === 'undefined') return null;
+    const island = document.querySelector('.composer-island');
+    const queueTray = island ? island.querySelector('#queueTray') : null;
+    if (!island || !queueTray || typeof island.insertBefore !== 'function') return null;
+    const host = document.createElement('div');
+    host.id = 'waitRelayTray';
+    host.className = 'wr-tray-host';
+    host.hidden = true;
+    host.setAttribute('aria-live', 'polite');
+    island.insertBefore(host, queueTray);
+    return host;
+  }
+  // 当前云端会话顶部零耗等待横条：固定停靠输入框正上方（#waitRelayTray，紧贴 #queueTray），
+  // 跟随 syncControlsUI 在切换/刷新时幂等渲染；无等待接力或本机会话时传入 null 清理横条，
+  // 并顺手移除 #chatStream 中旧版残留横条，避免双横条。
+  function renderWaitRelayBanner() {
+    const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
+    if (!relay || typeof relay.renderWaitingBanner !== 'function') return;
+    if (typeof document === 'undefined') return;
+    const stream = $('chatStream');
+    // 旧版横条挂在 #chatStream，迁移到停靠宿主后清理残留。
+    if (stream && typeof stream.querySelectorAll === 'function') {
+      for (const legacy of stream.querySelectorAll('.wr-wait-banner')) {
+        if (legacy && typeof legacy.remove === 'function') legacy.remove();
+      }
+    }
+    const host = ensureWaitRelayTrayHost();
+    if (!host) return;
+    const thread = state.activePcSessionId ? null
+      : (state.activeThread && state.activeThread.id ? state.activeThread
+        : (state.threads.find(t => t.id === state.activeThreadId) || null));
+    // unchanged 详情缓存不带 waiting_relay/push_when_done 字段时，用侧栏行快照兜底补齐，
+    // 避免横条与徽标被误清；详情显式返回 null 表示后端已清除，此时不覆盖。
+    if (thread && typeof thread === 'object') {
+      const row = state.threads.find(t => t.id === thread.id);
+      if (row) {
+        if (!('waiting_relay' in thread) && row.waiting_relay) thread.waiting_relay = row.waiting_relay;
+        if (!('push_when_done' in thread) && row.push_when_done) thread.push_when_done = true;
+      }
+    }
+    try {
+      relay.renderWaitingBanner(host, thread, {
+        threads: state.threads,
+        apiFetch,
+        showToast,
+        getThreads: () => state.threads,
+        onRefresh: () => { renderThreads(); syncControlsUI(); },
+        // 接力被编辑/取消/立即触发后立即同步内存态：优先走模块统一入口 applySavedRelayToState，
+        // 模块未提供时手动清/写 state.threads 与 activeThread 的 waiting_relay。
+        onRelayMutated: (nextRelay, tid) => {
+          const id = tid ?? thread?.id ?? state.activeThreadId;
+          try { relay.applySavedRelayToState?.(state, nextRelay, null, id); } catch (_) { /* 失败走手动兜底 */ }
+          if (id != null && typeof relay.applySavedRelayToState !== 'function') {
+            const applyRelay = (target) => {
+              if (!target || target.id == null || String(target.id) !== String(id)) return;
+              if (nextRelay && typeof nextRelay === 'object') target.waiting_relay = nextRelay;
+              else delete target.waiting_relay;
+            };
+            applyRelay(state.threads.find(t => t.id === id));
+            if (state.activeThreadId === id && state.activeThread) applyRelay(state.activeThread);
+          }
+          renderThreads();
+          syncControlsUI();
+        },
+      });
+      // 宿主仅在确实渲染出横条时展示，无接力时保持隐藏不占位。
+      const bannerEl = typeof host.querySelector === 'function' ? host.querySelector('.wr-wait-banner') : null;
+      if ('hidden' in host) host.hidden = !bannerEl;
+    } catch (_) { /* 横条渲染失败不影响会话主体 */ }
+  }
   function rowSub(item,pc=false){
     if(!pc&&(item.compacting||state.compactingThreads.has(item.id)))return '<div class="thread-row-sub"><span class="run-live-pill">压缩中</span></div>';
     const unread=unreadOf(item,pc),key=quickFilterKey(item,pc);
@@ -3485,12 +3731,14 @@
     const awaitingPill=awaiting?`<span class="iq-status-pill-sm"><span class="iq-status-dot" aria-hidden="true"></span>待回答${questionCount>1?' · '+questionCount+' 题':''}</span>`:'';
     const start=positive(item.last_started_at||item.source_updated_at||item.updated_at)*1000||Date.now();
     const duration=item.last_duration_ms?' · '+fmtDuration(item.last_duration_ms):'';
-    const pill=item.running?`<span class="run-live-pill" data-run-clock="${escapeHtml(key)}" data-start="${start}">${runText(key,start)}</span>`:unread?`<span class="${unread===1?'done':'err'}-unread-pill">${unread===1?'已完成':'执行异常'}${duration}</span>`:'';
+    // 运行胶囊：文案前置轻呼吸点与紧凑引擎来源微标；计时文案单独成节点，供 ticker 就地刷新而不破坏指示元素。
+    const runEng=(typeof iconForEngine==='function'&&item.engine)?`<span class="run-pill-eng" aria-hidden="true">${iconForEngine(item.engine)}</span>`:'';
+    const pill=item.running?`<span class="run-live-pill" data-run-clock="${escapeHtml(key)}" data-start="${start}"><i class="run-pulse-dot" aria-hidden="true"></i>${runEng}<span data-run-clock-text>${runText(key,start)}</span></span>`:unread?`<span class="${unread===1?'done':'err'}-unread-pill">${unread===1?'已完成':'执行异常'}${duration}</span>`:'';
     const finished=!item.running&&positive(item.last_done_at)&&unread!==2&&(!item.last_status||item.last_status==='done');
     const retainedStatus = (!item.running && !unread && isUnsuccessful(item)) || (runningOnly && runningViewOrder.get(key) === false && isUnsuccessful(item))
       ? `<span class="err-unread-pill">${item.last_status === 'cancelled' ? '已取消' : (item.last_status === 'error' || item.last_status === 'failed') ? '执行异常' : '已中断'}${duration}</span>` : '';
     const label=awaiting?awaitingPill+(item.running?pill:''):finished?`<span class="${unread?'done-unread-pill':'row-finished'}">完成 ${fmtFullTime(item.last_done_at).slice(11,16)}${duration}</span>`:pill||retainedStatus||(!item.running?duration.slice(3):'');
-    return `<div class="thread-row-sub mono">${label}${!item.running&&item.total_tokens?`<span>${fmtTokens(item.total_tokens)}</span>`:''}</div>`;
+    return `<div class="thread-row-sub mono">${snoozePillHtml(item)}${label}${wrSidebarBadgeHtml(item)}${!item.running&&item.total_tokens?`<span>${fmtTokens(item.total_tokens)}</span>`:''}</div>`;
   }
   function normFolderKey(key) {
     const path = String(key || '').trim();
@@ -3580,8 +3828,11 @@
       return;
     }
     if (!wasArchived) { ids.add(id); dismissTaskPopups('cloud', id); }
+    // 归档会增删侧栏行，重排前后交给统一 FLIP 底座平滑补位。
+    const flip=window.TailMotion?.captureFlip?.($('threadList'),'[data-tid]');
     saveUiPrefs({archived_threads:[...ids]});
     renderThreads();
+    window.TailMotion?.playFlip?.(flip,$('threadList'),'[data-tid]');
     showToast(wasArchived ? '已取消归档' : '已归档');
   }
   const sidebarUpdated = (item, pc) => Number((pc && item.source_updated_at) || item.updated_at || 0);
@@ -3617,8 +3868,11 @@
   function moveSidebarThread(id, delta) {
     const order = sidebarMovePlan(id, delta);
     if (!order) return;
+    // 侧栏会话行以 data-tid 为稳定标识，先捕获旧几何再播放新位置。
+    const flip=window.TailMotion?.captureFlip?.($('threadList'),'[data-tid]');
     saveUiPrefs({sidebar_sort_by:'manual',sidebar_manual_order:order});
     renderThreads();
+    window.TailMotion?.playFlip?.(flip,$('threadList'),'[data-tid]');
     showToast(delta < 0 ? '已上移' : '已下移');
   }
   const envGroups = [['env:cloud_dir','云端常规目录'],['env:worktree','Worktree（分支工作树）'],['env:pc','本机会话']];
@@ -3724,33 +3978,43 @@
     sidebarEnvFetchStarted = true;
     void refreshPcSessions(false, true);
   }
-  function renderSidebarGroup({key, label, path = label, items, pc = false, children}, collapsedSet) {
+  // 折叠组下的当前活跃行：优先用 row 渲染器补 is-collapsed-active 标识，缺省时退化为在生成的行 HTML 上补类。
+  function collapsedActiveRowHtml(item, pc, children, row) {
+    if (typeof row === 'function') return row(item, 'is-collapsed-active');
+    return String(children([item]) || '').replace('class="thread-row ', 'class="thread-row is-collapsed-active ');
+  }
+  function renderSidebarGroup({key, label, path = label, items, pc = false, children, row}, collapsedSet) {
     const collapsed = collapsedSet.has(key);
-    const active = items.some(item => item.id === (pc ? state.activePcSessionId : state.activeThreadId));
+    const active = items.some(item => item.id === (pc ? state.activePcSessionId : currentThreadId()));
     const runBadge = folderRunBadge(items, pc);
     const {rows, hidden, expanded, collapsible} = collapsed ? {rows: items, hidden: 0, expanded: false, collapsible: 0} : visibleFolderItems(items, key, pc);
+    // 折叠文件夹保留当前打开会话：组内包含当前活跃会话时，折叠组头下方仍单独渲染这一条，其余同组会话继续隐藏。
+    const activeItem = collapsed ? items.find(item => item.id === (pc ? state.activePcSessionId : currentThreadId())) : null;
+    const collapsedActiveHtml = activeItem ? collapsedActiveRowHtml(activeItem, pc, children, row) : '';
     return `<div class="${folderGroupClasses(collapsed, active, runBadge)}">
       <div class="folder-head" data-toggle-folder="${escapeHtml(key)}" role="button" tabindex="0" aria-expanded="${!collapsed}" title="${escapeHtml(path)}">
         <span class="folder-caret">${ICONS.chevronDown}</span><span class="folder-ic">${ICONS.folder}</span><span class="folder-title">${escapeHtml(label)}</span>
         ${folderBadges(items, pc, runBadge)}<span class="folder-cnt mono">${items.length}</span>
-      </div><div class="folder-children">${collapsed ? '' : children(rows) + folderMoreRow(key, hidden, expanded, collapsible)}</div></div>`;
+      </div><div class="folder-children">${collapsed ? collapsedActiveHtml : children(rows) + folderMoreRow(key, hidden, expanded, collapsible)}</div></div>`;
   }
-  function renderPcSidebarRow(s, showWs = true) {
+  function renderPcSidebarRow(s, showWs = true, extraClass = '') {
     const active = s.id === state.activePcSessionId ? 'is-active' : '';
     const wsShort = basenamePath(s.workspace_dir) || s.host_id;
     const title = cleanSessionTitle(s.title);
-    return `<div class="thread-row is-pc-row ${active}" data-pcsid="${escapeHtml(s.id)}" role="button" tabindex="0" ${active ? 'aria-current="true"' : ''} title="${escapeHtml(s.workspace_dir || title)}">
-      <div class="pc-row-top"><span class="pc-row-ic">${iconForEngine(s.engine)}</span>${rowState(s,true)}<span class="thread-row-title">${escapeHtml(title)}</span>${rowTime(s,true)}</div>
+    // 做法A：运行中行加 is-running-row，行首主位让给高对比转圈（引擎图标退居副行微标）；排队等锁的不算。
+    const runningRow = s.running && !s.waiting_lock ? 'is-running-row' : '';
+    return `<div class="thread-row is-pc-row ${active} ${extraClass} ${runningRow}" data-pcsid="${escapeHtml(s.id)}" role="button" tabindex="0" ${active ? 'aria-current="true"' : ''} title="${escapeHtml(s.workspace_dir || title)}">
+      <div class="pc-row-top"><span class="pc-row-ic">${renderEngineIconStack(s)}</span>${rowState(s,true)}<span class="thread-row-title">${escapeHtml(title)}</span>${rowTime(s,true)}</div>
       ${rowSub(s,true)}<div class="pc-row-sub" hidden><span class="pc-row-ws mono">${escapeHtml(showWs ? wsShort : cleanEngineTitle(s.engine))}</span><span class="mono">${Number(s.message_count || 0)} 条</span></div>
     </div>`;
   }
-  function statusSidebarHtml(items, pc, children, collapsedSet) {
+  function statusSidebarHtml(items, pc, children, collapsedSet, row) {
     const buckets = new Map(statusGroups.map(([key]) => [key, []]));
     for (const item of items) buckets.get(sidebarStatusKey(item, pc)).push(item);
     return statusGroups.map(([key, label]) => {
       const rows = buckets.get(key);
       if (key === 'status:done') rows.sort((a, b) => (pc ? 0 : Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))) || donePriority(b, pc) - donePriority(a, pc));
-      return rows.length ? renderSidebarGroup({key,label,items:rows,pc,children}, collapsedSet) : '';
+      return rows.length ? renderSidebarGroup({key,label,items:rows,pc,children,row}, collapsedSet) : '';
     }).join('');
   }
   const sidebarEmpty = text => `<div style="padding:12px 10px;font-size:12.5px;color:var(--ink-3);">${text}</div>`;
@@ -3768,17 +4032,24 @@
     const nodes = [...rendered.children].map(fresh => {
       const row = existingRows.get(fresh.dataset.tid);
       if (!row) return fresh;
-      for (const name of ['is-active', 'branch-current', 'is-awaiting-row']) row.classList.toggle(name, fresh.classList.contains(name));
+      // 行级状态类全量对齐：漏同步任何一项都会让复用行与全量渲染不一致（运行行首槽位 / 折叠活跃行 / 暂搁行等）。
+      for (const name of ['is-active', 'branch-current', 'is-awaiting-row', 'is-running-row', 'is-snoozed-row', 'is-collapsed-active']) row.classList.toggle(name, fresh.classList.contains(name));
       if (fresh.hasAttribute('aria-current')) row.setAttribute('aria-current', 'true');
       else row.removeAttribute('aria-current');
       row.style.marginInlineStart = fresh.style.marginInlineStart;
-      if (changedRows.has(row.dataset.tid)) {
+      // 结构漂移兜底：复用行缺失标题区（.thread-row-top）而新渲染仍有时，说明该行内容已部分残缺，
+      // 立即整行强制重画，杜绝「文件夹标题下方出现只剩绿色完成副行的无标题孤立行」。
+      const structureDiverged = Boolean(row.querySelector?.('.thread-row-top')) !== Boolean(fresh.querySelector?.('.thread-row-top'));
+      if (changedRows.has(row.dataset.tid) || structureDiverged) {
         row.title = fresh.title;
         if (row.innerHTML !== fresh.innerHTML) row.innerHTML = fresh.innerHTML;
       }
       return row;
     });
     placeSidebarNodes(container, nodes);
+    // 孤立残留清扫：凡是脱离 .thread-row、直接挂在列表容器上的副行 / 完成绿字片段一律移除。
+    // running→done 切换或增量部分更新时产生的这类碎片，正是「无标题孤立绿字行」的可见形态。
+    for (const stray of container.querySelectorAll?.(':scope > .thread-row-sub, :scope > .row-finished') || []) stray.remove?.();
   }
   let prevSidebarGroup;
   function renderThreads(changedRows = null) {
@@ -3815,18 +4086,19 @@
         return;
       }
       const renderRows = items => items.map(s => renderPcSidebarRow(s)).join('');
+      const pcRow = (s, extra) => renderPcSidebarRow(s, true, extra);
       if (isFlatMode || q || runningOnly || doneOnly) {
         if (doneOnly) sortDoneItems(filtered, true);
         box.innerHTML = renderRows(filtered);
         return;
       }
       if (groupBy === 'status') {
-        box.innerHTML = statusSidebarHtml(filtered, true, renderRows, collapsedSet);
+        box.innerHTML = statusSidebarHtml(filtered, true, renderRows, collapsedSet, pcRow);
         return;
       }
       if (groupBy === 'env' || groupBy === 'repo') {
         const [key,label] = groupBy === 'env' ? envGroups[2] : ['repo:__non_repo__','未关联仓库'];
-        box.innerHTML = renderSidebarGroup({key,label,items:filtered,pc:true,children:renderRows}, collapsedSet);
+        box.innerHTML = renderSidebarGroup({key,label,items:filtered,pc:true,children:renderRows,row:pcRow}, collapsedSet);
         return;
       }
       // 本机会话按文件夹分组（只显示有会话的文件夹）
@@ -3844,21 +4116,26 @@
         pcGroups.get(key).items.push(s);
       }
       box.innerHTML = Array.from(pcGroups.values()).map(g => renderSidebarGroup({key:g.key,label:g.label,
-        path:g.fullPath,items:g.items,pc:true,children:items => items.map(s => renderPcSidebarRow(s,false)).join('')}, collapsedSet)).join('');
+        path:g.fullPath,items:g.items,pc:true,children:items => items.map(s => renderPcSidebarRow(s,false)).join(''),
+        row:(s,extra) => renderPcSidebarRow(s,false,extra)}, collapsedSet)).join('');
       return;
     }
 
     const cloudItems = sortedSidebarItems(visibleCloudThreads());
-    const renderCloudRow = (t, depth=0) => {
+    // extraClass 供折叠组单独渲染当前活跃行等场景补充行级标识类。
+    const renderCloudRow = (t, depth=0, extraClass='') => {
       const active = t.id === state.activeThreadId ? 'is-active' : '';
+      const snoozed = isThreadSnoozed(t);
       const prefix = (t.parent_thread_id?'⑂ ':'')+(t.pinned?ICONS.pin:'');
       const title = escapeHtml(cleanSessionTitle(t.title));
       const archiveLabel = isThreadArchived(t.id) ? '取消归档' : '归档';
       const manual = isManualConfirm(t);
       const dir = groupBy === 'repo' && !runningOnly && !inboxOnly && !doneOnly ? basenamePath(t.workspace_dir) : '';
+      // 做法A：运行中行加 is-running-row，行首主位让给高对比转圈（引擎图标退居副行微标）；排队等锁的不算。
+      const runningRow = isThreadRunning(t,false) && !t.waiting_lock ? 'is-running-row' : '';
       return `
-        <div class="thread-row ${active} ${side?.thread.id===t.id?'branch-current':''} ${(t.awaiting_input||t.pending_question)?'is-awaiting-row':''}" style="margin-inline-start:${Math.min(depth,4)*10}px" data-tid="${escapeHtml(t.id)}" role="button" tabindex="0" ${active ? 'aria-current="true"' : ''} title="${title}">
-          <div class="thread-row-top">${rowState(t)}${inboxSideBadge(t)}<span class="thread-row-title">${prefix}<span data-thread-title-text>${title}</span></span>${t.queued_count > 0 ? `<span class="queue-badge">⏳${Number(t.queued_count)}</span>` : ''}${rowTime(t)}<span class="thread-actions">
+        <div class="thread-row ${active} ${extraClass} ${side?.thread.id===t.id?'branch-current':''} ${(t.awaiting_input||t.pending_question)?'is-awaiting-row':''} ${snoozed?'is-snoozed-row':''} ${runningRow}" style="margin-inline-start:${Math.min(depth,4)*10}px" data-tid="${escapeHtml(t.id)}" role="button" tabindex="0" ${active ? 'aria-current="true"' : ''} title="${title}">
+          <div class="thread-row-top"><span class="pc-row-ic">${renderEngineIconStack(t)}</span>${rowState(t)}${inboxSideBadge(t)}<span class="thread-row-title">${prefix}<span data-thread-title-text>${title}</span></span>${t.queued_count > 0 ? `<span class="queue-badge">⏳${Number(t.queued_count)}</span>` : ''}${rowTime(t)}<span class="thread-actions">
           <button type="button" class="thread-del history-more" data-history-menu="${escapeHtml(t.id)}" aria-label="对话操作" title="对话操作">⋯</button><button type="button" class="thread-del" data-archive-tid="${escapeHtml(t.id)}" aria-label="${archiveLabel}" title="${archiveLabel}">${ICONS.archive}</button><button class="thread-del" data-pin="${escapeHtml(t.id)}" title="${t.pinned?'取消置顶':'置顶'}">${ICONS.pin}</button><button type="button" class="thread-del ${manual?'is-manual-confirm':''}" data-manual-confirm="${escapeHtml(t.id)}" aria-label="${manual?'取消待确认':'设为待确认'}" title="${manual?'取消待确认':'设为待确认'}">${ICONS.flag}</button><button class="thread-del" data-name="${escapeHtml(t.id)}" title="重命名">${ICONS.edit}</button>
           <button type="button" class="thread-del" data-del-tid="${escapeHtml(t.id)}" title="删除">${ICONS.trash}</button></span></div>${dir ? `<span class="thread-repo-context" title="${escapeHtml(t.workspace_dir)}">${escapeHtml(dir)}</span>` : ''}${rowSub(t)}
         </div>
@@ -3898,7 +4175,7 @@
       return;
     }
     if (groupBy === 'status') {
-      box.innerHTML = statusSidebarHtml(cloudItems, false, items => cloudTree(items, true), collapsedSet) || sidebarEmpty('暂无会话');
+      box.innerHTML = statusSidebarHtml(cloudItems, false, items => cloudTree(items, true), collapsedSet, (t, extra) => renderCloudRow(t, 0, extra)) || sidebarEmpty('暂无会话');
       return;
     }
     if (groupBy === 'env') {
@@ -3908,7 +4185,9 @@
       if (!archivedOnly()) dirs.set('env:pc', sortedSidebarItems(state.pcSessions || [], true));
       box.innerHTML = envGroups.map(([key,label]) => {
         const items = dirs.get(key), pc = key === 'env:pc';
-        return items.length ? renderSidebarGroup({key,label,items,pc,children:pc ? rows => rows.map(s => renderPcSidebarRow(s)).join('') : cloudTree}, collapsedSet) : '';
+        return items.length ? renderSidebarGroup({key,label,items,pc,
+          children:pc ? rows => rows.map(s => renderPcSidebarRow(s)).join('') : cloudTree,
+          row:pc ? (s,extra) => renderPcSidebarRow(s,true,extra) : (t,extra) => renderCloudRow(t,0,extra)}, collapsedSet) : '';
       }).join('') || sidebarEmpty('暂无会话');
       return;
     }
@@ -3917,7 +4196,7 @@
       for (const t of cloudItems) {
         const {root,name} = sidebarWorkspaceInfo(t.workspace_dir || state.workspaces[0]?.path);
         const key = 'repo:' + (root || '__non_repo__');
-        if (!repos.has(key)) repos.set(key, {key,label:name,path:root || name,items:[],children:cloudTree});
+        if (!repos.has(key)) repos.set(key, {key,label:name,path:root || name,items:[],children:cloudTree,row:(t,extra) => renderCloudRow(t,0,extra)});
         repos.get(key).items.push(t);
       }
       box.innerHTML = [...repos.values()].map(g => renderSidebarGroup(g, collapsedSet)).join('') || sidebarEmpty('暂无会话');
@@ -3988,8 +4267,11 @@
         ? `<button type="button" class="folder-mini-act is-remove" data-unpin-folder="${escapeHtml(g.normPath)}" title="从侧栏移除此空文件夹">✕</button>`
         : '';
       const {rows, hidden, expanded, collapsible} = isCollapsed ? {rows: g.threads, hidden: 0, expanded: false, collapsible: 0} : visibleFolderItems(g.threads, g.normPath, false);
+      // 与 renderSidebarGroup 同口径：折叠时仍单独渲染组内当前打开的会话，避免折叠后迷路。
+      const collapsedActiveItem = isCollapsed ? g.threads.find(t => t.id === currentThreadId()) : null;
+      const collapsedActiveHtml = collapsedActiveItem ? renderCloudRow(collapsedActiveItem, 0, 'is-collapsed-active') : '';
       const childrenHtml = g.threads.length
-        ? (isCollapsed ? '' : cloudTree(rows) + folderMoreRow(g.normPath, hidden, expanded, collapsible))
+        ? (isCollapsed ? collapsedActiveHtml : cloudTree(rows) + folderMoreRow(g.normPath, hidden, expanded, collapsible))
         : isCollapsed ? '' : `<button type="button" class="folder-empty-row" data-new-in-folder="${escapeHtml(g.path)}">+ 在此文件夹开启新对话</button>`;
 
       return `
@@ -4040,4 +4322,264 @@
       // 所有渲染分支渲染完成后统一刷新时间，复用行也能在超过 60 秒后原地更新「刚刚」。
       scheduleSidebarTimeRefresh();
     }
+  }
+
+  // ==================== 移动端顶栏「更多」控制器 ====================
+  // 手机端顶栏按钮过多导致重叠：<=640px 时由 app.css 白名单只保留 5 枚按钮，
+  // 其余静态与动态注入按钮（审批/记忆/空间/用量/终端/并排/本机同步及未来新增）
+  // 全部收折进本控制器弹出的底部抽屉；>640px 时按钮原样展示、抽屉入口由 CSS 隐藏。
+  // 本控制器只挂载 #topMoreBtn 与抽屉逻辑，绝不改动 92/93 模块与 index.html。
+
+  // 白名单 5 枚按钮：手机端常驻顶栏，其余全部收折。
+  const MORE_WHITELIST = new Set(['topInboxBtn', 'topRefreshBtn', 'newChatTopBtn', 'toggleDrawerBtn', 'topMoreBtn']);
+  // 预设收录的已知按钮 id。
+  const MORE_KNOWN_IDS = new Set(['spwsTopBtn', 'tmaApprovalsBtn', 'tmaMemoryBtn', 'topUsageBtn', 'topPtyBtn', 'topMultiChatBtn', 'topMonitorBtn']);
+  // 已知按钮的图标兜底与文案（优先抽取原按钮内真实 SVG，兜底才用 ICONS）。
+  const MORE_ITEM_META = [
+    { id: 'spwsTopBtn', icon: 'layers', label: '项目空间', desc: '空间与项目记忆' },
+    { id: 'tmaApprovalsBtn', icon: 'check', label: '动作审批', desc: '待审操作确认' },
+    { id: 'tmaMemoryBtn', icon: 'brain', label: '长期记忆', desc: '跨会话记忆' },
+    { id: 'topUsageBtn', icon: 'chart', label: '用量与配额', desc: '额度与统计' },
+    { id: 'topPtyBtn', icon: 'terminal', label: '宿主机终端', desc: '原生 PTY 终端' },
+    { id: 'topMultiChatBtn', icon: 'columns', label: '多对话并排', desc: '并排看板' },
+    // 副屏监工：无顶栏宿主按钮的抽屉专属直达入口（external 标记始终渲染），
+    // 点击由 proxyTrigger 关抽屉后 window.open('/monitor')，零顶栏占宽。
+    { id: 'topMonitorBtn', icon: 'monitor', label: '副屏监工', desc: '独立看板 / 星盘动画', external: true }
+  ];
+  const MORE_ICON_FALLBACK = Object.fromEntries(MORE_ITEM_META.map(m => [m.id, m.icon]));
+  // 复用宿主 openSheet 的目标：点击时不预关抽屉，由目标处理器在同一同步调用栈内
+  // 用 openSheet 原子替换 #sheetBody 内容。其余目标（审批/记忆/空间/终端/并排等
+  // 自带独立遮罩）先同步关闭抽屉再触发原按钮，避免双层浮层叠加。
+  const MORE_SHEET_REUSE_IDS = new Set(['topUsageBtn', 'topPcModeBtn', 'topPcPullBtn']);
+
+  // 实时同步入口按钮 aria-expanded：以「更多抽屉是否仍挂在 #sheetBody」为准。
+  function syncTopMoreExpanded() {
+    const btn = $('topMoreBtn');
+    if (!btn) return;
+    const overlay = $('sheetOverlay');
+    const open = Boolean(overlay && !overlay.hidden && $('sheetBody')?.querySelector('.top-more-sheet'));
+    const val = String(open);
+    if (btn.getAttribute('aria-expanded') !== val) btn.setAttribute('aria-expanded', val);
+  }
+
+  // 抽屉内实时同步：审批角标数值、本机同步卡片状态点/文案、并排看板激活态。
+  // 所有写回前先判重（值相同直接跳过），杜绝 MutationObserver 自激死循环。
+  function syncMoreSheetLive(root) {
+    const src = $('tmaApprovalsBadge'), dst = root.querySelector('[data-more-badge="tmaApprovalsBadge"]');
+    if (src && dst) {
+      const n = src.hidden ? 0 : Math.max(0, parseInt(String(src.textContent), 10) || 0);
+      const show = n > 0;
+      if (dst.hidden !== !show) dst.hidden = !show;
+      if (dst.textContent !== String(n)) dst.textContent = String(n);
+      const cls = 'top-more-item-badge' + (show ? ' has-attention' : '');
+      if (dst.className !== cls) dst.className = cls;
+    }
+    const combo = $('topPcCombo'), card = root.querySelector('.top-more-pc');
+    if (combo && card && !combo.hidden) {
+      const dot = $('topPcDot'), lab = $('topPcLabel');
+      const dDot = card.querySelector('.live-dot'), dLab = card.querySelector('#topMorePcLabel');
+      if (dot && dDot && dDot.className !== String(dot.className)) dDot.className = String(dot.className);
+      if (lab && dLab && dLab.textContent !== lab.textContent) dLab.textContent = lab.textContent;
+      if (card.hidden) card.hidden = false;
+    } else if (card && (!combo || combo.hidden)) {
+      if (!card.hidden) card.hidden = true;
+    }
+    const mc = $('topMultiChatBtn'), dMc = root.querySelector('[data-more-proxy="topMultiChatBtn"]');
+    if (mc && dMc) {
+      const want = mc.classList.contains('is-active');
+      if (dMc.classList.contains('is-active') !== want) dMc.classList.toggle('is-active', want);
+    }
+  }
+
+  // 顶栏角标透传：#tmaApprovalsBadge 待审数 → #topMoreBadge；抽屉开着时同步抽屉内部。
+  function syncTopMoreLive() {
+    const badge = $('topMoreBadge'), src = $('tmaApprovalsBadge');
+    if (badge) {
+      const n = (src && !src.hidden) ? Math.max(0, parseInt(String(src.textContent), 10) || 0) : 0;
+      const show = n > 0;
+      if (badge.hidden !== !show) badge.hidden = !show;
+      if (badge.textContent !== String(n)) badge.textContent = String(n);
+      const cls = 'top-more-badge' + (show ? ' has-badge' : '');
+      if (badge.className !== cls) badge.className = cls;
+    }
+    const overlay = $('sheetOverlay');
+    if (overlay && !overlay.hidden) {
+      const root = $('sheetBody')?.querySelector('.top-more-sheet');
+      if (root) syncMoreSheetLive(root);
+    }
+  }
+
+  // 宫格卡片行：优先复用原按钮内的真实 SVG，缺失时回退单色线性 ICONS。
+  function moreItemHtml(id, label, desc, btn) {
+    const svg = btn?.querySelector('svg')?.outerHTML || ICONS[MORE_ICON_FALLBACK[id]] || ICONS.more;
+    const active = btn?.classList.contains('is-active') ? ' is-active' : '';
+    let badge = '';
+    if (id === 'tmaApprovalsBtn') {
+      const src = $('tmaApprovalsBadge');
+      const n = (src && !src.hidden) ? Math.max(0, parseInt(String(src.textContent), 10) || 0) : 0;
+      badge = '<b class="top-more-item-badge' + (n > 0 ? ' has-attention' : '') + '" data-more-badge="tmaApprovalsBadge"' + (n > 0 ? '' : ' hidden') + '>' + n + '</b>';
+    }
+    return '<button type="button" class="top-more-item' + active + '" data-more-proxy="' + escapeHtml(id) + '">'
+      + '<span class="top-more-item-ic" aria-hidden="true">' + svg + '</span>'
+      + '<span class="top-more-item-txt"><b>' + escapeHtml(label) + '</b><small>' + escapeHtml(desc) + '</small></span>'
+      + badge + '</button>';
+  }
+
+  // 构建抽屉内容：本机同步卡片条（仅 #topPcCombo 可见时）+ 已知功能宫格 + 未知按钮兜底。
+  function buildMoreSheetHtml() {
+    const dock = document.querySelector('.floating-header .fh-right');
+    const parts = [];
+    const combo = $('topPcCombo');
+    if (dock && combo && !combo.hidden) {
+      const dot = $('topPcDot'), lab = $('topPcLabel');
+      const dotCls = dot ? String(dot.className) : 'live-dot';
+      const labTxt = (lab ? String(lab.textContent || '').trim() : '') || '本机';
+      parts.push('<div class="top-more-pc">'
+        + '<span class="top-more-pc-info"><i class="' + escapeHtml(dotCls) + '" aria-hidden="true"></i><b id="topMorePcLabel">' + escapeHtml(labTxt) + '</b></span>'
+        + '<span class="top-more-pc-acts">'
+        + '<button type="button" class="top-more-pc-btn" data-more-proxy="topPcModeBtn">状态</button>'
+        + '<button type="button" class="top-more-pc-btn" data-more-proxy="topPcPullBtn">拉取本机</button>'
+        + '</span></div>');
+    }
+    const items = [];
+    for (const meta of MORE_ITEM_META) {
+      const btn = dock ? dock.querySelector('#' + meta.id) : document.getElementById(meta.id);
+      if (!btn && !meta.external) continue;
+      items.push(moreItemHtml(meta.id, meta.label, meta.desc, btn));
+    }
+    // 架构级兜底：遍历 .fh-right 直接子级中未在白名单与预设清单里的可见按钮，
+    // 未来任何模块动态挂载的新功能按钮都会自动进入宫格，防止顶栏再次溢出。
+    if (dock) {
+      for (const el of dock.children) {
+        if (el.tagName !== 'BUTTON' || !el.id || el.hidden) continue;
+        if (MORE_WHITELIST.has(el.id) || MORE_KNOWN_IDS.has(el.id)) continue;
+        const label = el.getAttribute('aria-label') || el.title || String(el.textContent || '').trim() || '功能';
+        items.push(moreItemHtml(el.id, label.slice(0, 12), '扩展功能', el));
+      }
+    }
+    parts.push('<div class="top-more-grid">' + items.join('') + '</div>');
+    return '<div class="top-more-sheet" role="group" aria-label="更多功能列表">' + parts.join('') + '</div>';
+  }
+
+  // 抽屉项代理触发：区分「复用 openSheet」与「独立浮层」两类目标，防误关。
+  function proxyTrigger(id) {
+    // 副屏监工为纯外链直达入口：无顶栏宿主按钮可代理，先同步关抽屉再新标签页打开 /monitor。
+    if (id === 'topMonitorBtn') {
+      closeSheet();
+      syncTopMoreExpanded();
+      window.open('/monitor', '_blank', 'noopener');
+      return;
+    }
+    const target = id && document.getElementById(id);
+    if (!target) return;
+    if (MORE_SHEET_REUSE_IDS.has(id)) {
+      // 宿主 openSheet/closeSheet 均为同步 hidden 切换（无延时关闭动画定时器）：
+      // 目标处理器会在同一同步调用栈内以 openSheet 原子替换 #sheetBody 内容，
+      // 绝不会被旧关闭流程把新弹窗关掉；「拉取本机」这类不开面板的目标则保持抽屉。
+      target.click();
+    } else {
+      // 独立浮层目标：先立即同步关闭更多抽屉再触发原按钮，避免双层遮罩叠加；
+      // 全程同步执行，即使目标内部再调 openSheet 也会在同一栈内重新打开。
+      closeSheet();
+      syncTopMoreExpanded();
+      target.click();
+    }
+    syncTopMoreExpanded();
+  }
+
+  // 打开/关闭「更多功能」底部抽屉：复用宿主 openSheet 获得统一明暗样式与下滑手势。
+  function toggleMoreSheet() {
+    const overlay = $('sheetOverlay');
+    if (overlay && !overlay.hidden && $('sheetBody')?.querySelector('.top-more-sheet')) {
+      closeSheet();
+      syncTopMoreExpanded();
+      return;
+    }
+    openSheet('更多功能', buildMoreSheetHtml(), true);
+    const root = $('sheetBody')?.querySelector('.top-more-sheet');
+    if (root) {
+      // 事件委托到抽屉根节点：innerHTML 每次打开都重建，监听器随节点一起销毁。
+      root.addEventListener('click', (ev) => {
+        const item = ev.target.closest('[data-more-proxy]');
+        if (item && root.contains(item)) proxyTrigger(String(item.getAttribute('data-more-proxy') || ''));
+      });
+      syncMoreSheetLive(root);
+    }
+    syncTopMoreExpanded();
+  }
+
+  // 幂等挂载入口按钮：置于 .fh-right 末尾，内置 ICONS.more 防止错过首次图标水合。
+  function ensureTopMoreBtn() {
+    const dock = document.querySelector('.floating-header .fh-right');
+    if (!dock) return null;
+    let btn = document.getElementById('topMoreBtn');
+    if (btn && !btn.isConnected) btn.remove();
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'topMoreBtn';
+      btn.className = 'ghost-icon-btn top-more-btn';
+      btn.type = 'button';
+      btn.title = '更多工具与功能';
+      btn.setAttribute('aria-label', '更多功能');
+      btn.setAttribute('aria-haspopup', 'dialog');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.innerHTML = '<span data-ic="more">' + (ICONS.more || '') + '</span><b id="topMoreBadge" class="top-more-badge" hidden>0</b>';
+      dock.appendChild(btn);
+    }
+    if (!btn._topMoreBound) {
+      btn.addEventListener('click', toggleMoreSheet);
+      btn._topMoreBound = true;
+    }
+    return btn;
+  }
+
+  // 观察器与收口：sheetOverlay 显隐 → aria 同步；.fh-right 子树（含晚到的 92 按钮、
+  // 审批角标数值、本机状态点）→ 实时透传（全部判重写入防死循环）；窗口放大到桌面
+  // 宽度时自动收起仍开着的抽屉。
+  let topMoreLiveObserver = null;
+  let topMoreOverlayObserved = false;
+  function installTopMoreObservers() {
+    const overlay = $('sheetOverlay');
+    if (!overlay || topMoreOverlayObserved || typeof MutationObserver !== 'function') return;
+    topMoreOverlayObserved = true;
+    new MutationObserver(() => syncTopMoreExpanded())
+      .observe(overlay, { attributes: true, attributeFilter: ['hidden'] });
+    const dock = document.querySelector('.floating-header .fh-right');
+    if (dock) {
+      topMoreLiveObserver = new MutationObserver(() => syncTopMoreLive());
+      topMoreLiveObserver.observe(dock, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ['class', 'hidden'], characterData: true
+      });
+    }
+    window.addEventListener('resize', () => {
+      if (window.innerWidth > 640 && !$('sheetOverlay')?.hidden && $('sheetBody')?.querySelector('.top-more-sheet')) {
+        closeSheet();
+        syncTopMoreExpanded();
+      }
+    });
+    syncTopMoreLive();
+  }
+
+  // 初始化：defer 脚本按片段顺序拼接，共享助手（如 $）在后续片段才完成初始化，
+  // 因此统一延后到本轮脚本全部求值完成后再挂载，避免 TDZ 引用错误；
+  // .fh-right 异常缺失或初始化异常时短暂重试后放弃。
+  (function initTopMoreController() {
+    if (typeof document === 'undefined') return;
+    let tries = 0;
+    const boot = () => {
+      try {
+        const btn = ensureTopMoreBtn();
+        installTopMoreObservers();
+        if (btn) { syncTopMoreLive(); return; }
+      } catch (err) { /* 共享助手尚未就绪时静默重试 */ }
+      if (++tries <= 20) setTimeout(boot, 250);
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+    else setTimeout(boot, 0);
+  })();
+
+  // 侧栏批复流统一出口：供其他模块、命令面板与单测调用。
+  if (typeof window !== 'undefined') {
+    window.TailAISidebarTriage = { isThreadSnoozed, snoozeThread, getNextPendingTriageThread, jumpToNextPendingTriage, renderEngineIconStack };
   }

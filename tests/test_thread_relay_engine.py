@@ -1,0 +1,1132 @@
+# -*- coding: utf-8 -*-
+"""跨会话零耗接力引擎（Wait-Then-Run）与独立路由全面单测。
+
+使用临时 HubDatabase + fake runner + FastAPI TestClient，全部数据落在 tmp_path，
+不触碰线上库、真实引擎与 db.py / cli_runners.py / http_routes.py。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from modules import config
+from modules import relay_engine
+from modules.agy_quota_probe import (
+    _agy_discovered_models,
+    agy_model_has_thought_suffix,
+    is_placeholder_agy_model,
+    list_known_agy_models,
+    resolve_safe_model_choice,
+)
+from modules.db import HubDatabase
+from modules.relay_engine import (
+    HANDOFF_HEADER_MAX_CHARS,
+    MULTI_UPSTREAM_SUMMARY_MAX_CHARS,
+    PROMPT_MAX_CHARS,
+    SUMMARY_MAX_CHARS,
+    ThreadRelayService,
+    _clamp_handoff_header,
+    _is_noise_changed_path,
+    _normalize_prompt,
+    build_handoff_context,
+    extract_recommended_answers,
+)
+from modules.relay_routes import register_relay_routes
+
+
+# ---------------- 测试替身 ----------------
+
+class FakeRunner:
+    """假运行器：记录 enqueue_turn / respond_pending_question / broadcast_global 调用。"""
+
+    def __init__(self, *, enqueue_error: Exception | None = None, enqueue_delay: float = 0.0):
+        self.enqueued: list[dict] = []
+        self.answers: list[dict] = []
+        self.events: list[dict] = []
+        self.enqueue_error = enqueue_error
+        self.enqueue_delay = enqueue_delay
+
+    async def enqueue_turn(self, thread_id, user_text, **kwargs):
+        if self.enqueue_delay:
+            await asyncio.sleep(self.enqueue_delay)
+        if self.enqueue_error is not None:
+            raise self.enqueue_error
+        self.enqueued.append({'thread_id': thread_id, 'text': user_text, **kwargs})
+        return {'queued': False, 'thread_id': thread_id}
+
+    def respond_pending_question(self, thread_id, question_id, action='submit', answers=None, note=''):
+        self.answers.append({'thread_id': thread_id, 'question_id': question_id,
+                             'action': action, 'answers': answers})
+        return {'ok': True}
+
+    def broadcast_global(self, event):
+        self.events.append(event)
+
+
+class FakePush:
+    """假推送底座：记录 notify_task_event 调用。"""
+
+    def __init__(self):
+        self.notified: list[dict] = []
+
+    def notify_task_event(self, **kwargs):
+        self.notified.append(kwargs)
+        return True
+
+
+class FakeReminder:
+    """假提醒服务：记录接力触发 / 阻塞回调。"""
+
+    def __init__(self):
+        self.triggered: list[dict] = []
+        self.blocked: list[dict] = []
+
+    def notify_relay_triggered(self, relay):
+        self.triggered.append(relay)
+
+    def notify_relay_blocked(self, relay):
+        self.blocked.append(relay)
+
+
+# ---------------- 公共工具 ----------------
+
+@pytest.fixture
+def db(tmp_path) -> HubDatabase:
+    database = HubDatabase(tmp_path / 'relay_engine.db')
+    yield database
+    database.close()
+
+
+def make_service(db: HubDatabase, runner: FakeRunner, **kwargs) -> ThreadRelayService:
+    kwargs.setdefault('push_hub', FakePush())
+    kwargs.setdefault('reminder_service', FakeReminder())
+    kwargs.setdefault('instance_id', 'slot-a')
+    return ThreadRelayService(db, runner, **kwargs)
+
+
+def make_client(db: HubDatabase, service: ThreadRelayService) -> TestClient:
+    app = FastAPI()
+    register_relay_routes(app, db, service)
+    return TestClient(app)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def finish_thread(db: HubDatabase, thread_id: str, *, status: str = 'done', duration_ms: int = 65000,
+                  content: str = '上游本轮结论', changed_files: list[str] | None = None) -> None:
+    """把上游会话推进到终态：写入助手消息、运行状态与可选变更文件。"""
+    db.add_message(thread_id, role='assistant', content=content, status=status)
+    db.set_thread_run_state(thread_id, last_status=status, last_duration_ms=duration_ms)
+    if changed_files:
+        db.save_thread_turn_changed_files(thread_id, changed_files)
+
+
+# ---------------- 交接包组装 ----------------
+
+def test_handoff_context_summary_mode_contains_links_summary_and_files(db):
+    upstream = db.create_thread(title='调研会话')
+    finish_thread(db, upstream['id'], content='调研结论：方案 A 可行',
+                  changed_files=['docs/plan.md', 'src/main.py'])
+    relay = db.create_thread_relay('tTarget', [upstream['id']], '按调研结论落地实现')
+    context = build_handoff_context(db, relay)
+    # 会话标题链接、终态与耗时
+    assert f'[调研会话](conversation://{upstream["id"]})' in context
+    assert '状态：done（已完成）' in context
+    assert '耗时' in context
+    # 末条摘要（限长）与变更文件清单
+    assert '调研结论：方案 A 可行' in context
+    assert 'docs/plan.md' in context and 'src/main.py' in context
+    # 衔接用户原定的接力提示词
+    assert '【接力任务指令】' in context and '按调研结论落地实现' in context
+
+
+def test_handoff_context_modes_and_length_guard(db):
+    upstream = db.create_thread(title='超长会话')
+    finish_thread(db, upstream['id'], content='很长的结论' * 300,
+                  changed_files=[f'f{i}.py' for i in range(40)])
+    relay = db.create_thread_relay('tT', [upstream['id']], '指令', handoff_mode='summary')
+    summary_ctx = build_handoff_context(db, relay)
+    assert '末条摘要' in summary_ctx and '变更文件' in summary_ctx
+    # 摘要限长防撑爆：140 字 + 省略号
+    summary_line = next(line for line in summary_ctx.splitlines() if '末条摘要' in line)
+    assert len(summary_line.replace('  末条摘要：', '')) <= 141
+    # 变更文件最多展示 5 个，超限附「等共 N 个文件」总览
+    files_line = next(line for line in summary_ctx.splitlines() if '变更文件' in line)
+    assert files_line.count('.py') == 5
+    assert '等共 40 个文件' in files_line
+    # 单条文件列表的字符预算（不含「等共」后缀）不超 CHANGED_FILES_MAX_CHARS
+    assert files_line.count('、') == 4
+
+    diff_relay = db.create_thread_relay('tT2', [upstream['id']], '指令', handoff_mode='diff_only')
+    diff_ctx = build_handoff_context(db, diff_relay)
+    assert '变更文件' in diff_ctx and '末条摘要' not in diff_ctx
+
+    minimal_relay = db.create_thread_relay('tT3', [upstream['id']], '指令', handoff_mode='minimal')
+    minimal_ctx = build_handoff_context(db, minimal_relay)
+    assert f'conversation://{upstream["id"]}' in minimal_ctx
+    assert '末条摘要' not in minimal_ctx and '变更文件' not in minimal_ctx
+
+
+# ---------------- 推荐项解析（绝不盲猜） ----------------
+
+def test_extract_recommended_answers_all_recommended():
+    payload = {'id': 'q1', 'questions': [
+        {'id': 'qa', 'input_kind': 'choice', 'options': [
+            {'id': 'o1', 'value': 'yes', 'label': '方案 A', 'recommended': True},
+            {'id': 'o2', 'value': 'no', 'label': '方案 B'},
+        ]},
+        {'id': 'qb', 'input_kind': 'choice', 'options': [
+            {'id': 'o3', 'value': 'fast', 'label': '（推荐）快路径'},
+            {'id': 'o4', 'value': 'slow', 'label': '慢路径'},
+        ]},
+    ]}
+    answers = extract_recommended_answers(payload)
+    assert answers == {
+        'qa': {'selected': ['yes'], 'other_text': ''},
+        'qb': {'selected': ['fast'], 'other_text': ''},
+    }
+
+
+def test_extract_recommended_answers_is_recommended_and_single_question_payload():
+    # is_recommended 字段兼容
+    payload = {'questions': [{'id': 'q', 'options': [
+        {'value': 'v1', 'label': 'A', 'is_recommended': True},
+        {'value': 'v2', 'label': 'B'},
+    ]}]}
+    assert extract_recommended_answers(payload) == {'q': {'selected': ['v1'], 'other_text': ''}}
+    # 单题 confirm/select 结构：payload 自身即问题定义
+    single = {'id': 's1', 'input_kind': 'choice',
+              'options': [{'value': 'go', 'label': '继续', 'recommended': True},
+                          {'value': 'stop', 'label': '停止'}]}
+    assert extract_recommended_answers(single) == {'s1': {'selected': ['go'], 'other_text': ''}}
+    # 单题 confirm：recommended=True 明确放行
+    confirm = {'id': 'c1', 'input_kind': 'confirm', 'recommended': True}
+    assert extract_recommended_answers(confirm) == {'c1': {'selected': [True], 'other_text': ''}}
+
+
+def test_extract_recommended_answers_never_guesses_when_missing():
+    # 任意一题缺推荐项 → 整体返回 None
+    partial = {'questions': [
+        {'id': 'a', 'options': [{'value': 'x', 'label': 'A', 'recommended': True}]},
+        {'id': 'b', 'options': [{'value': 'y', 'label': 'B'}, {'value': 'z', 'label': 'C'}]},
+    ]}
+    assert extract_recommended_answers(partial) is None
+    # 全部无推荐 → None
+    none_marked = {'questions': [{'id': 'q', 'options': [{'value': 'x', 'label': 'A'}]}]}
+    assert extract_recommended_answers(none_marked) is None
+    # 文本题 / 无选项题 → None
+    assert extract_recommended_answers({'questions': [{'id': 't', 'input_kind': 'text'}]}) is None
+    # confirm 缺 recommended → None
+    assert extract_recommended_answers({'questions': [{'id': 'c', 'input_kind': 'confirm'}]}) is None
+    # 单选出现多个推荐项无法唯一确定 → None
+    ambiguous = {'questions': [{'id': 'm', 'options': [
+        {'value': 'a', 'label': 'A', 'recommended': True},
+        {'value': 'b', 'label': 'B', 'recommended': True},
+    ]}]}
+    assert extract_recommended_answers(ambiguous) is None
+    # 多选题：两个推荐项都选
+    multi = {'questions': [{'id': 'ms', 'multi_select': True, 'options': [
+        {'value': 'a', 'label': 'A', 'recommended': True},
+        {'value': 'b', 'label': 'B', 'recommended': True},
+        {'value': 'c', 'label': 'C'},
+    ]}]}
+    assert extract_recommended_answers(multi) == {'ms': {'selected': ['a', 'b'], 'other_text': ''}}
+    # 空 payload → None
+    assert extract_recommended_answers({}) is None
+
+
+# ---------------- 单路与多路 Fan-in 接力 ----------------
+
+def test_single_relay_triggers_downstream_with_full_handoff(db):
+    upstream = db.create_thread(title='调研上游')
+    target = db.create_thread(title='执行下游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '继续完成实现')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'], content='调研结论已就绪', changed_files=['docs/plan.md'])
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'triggered' and fresh['triggered_at'] > 0 and fresh['last_error'] == ''
+    assert len(runner.enqueued) == 1
+    call = runner.enqueued[0]
+    assert call['thread_id'] == target['id']
+    assert '继续完成实现' in call['text']
+    assert f'[调研上游](conversation://{upstream["id"]})' in call['text']
+    assert 'docs/plan.md' in call['text']
+    # 读取目标会话偏好唤醒下游
+    assert call['engine'] == target['preferred_engine']
+    assert call['workspace_dir'] == target['workspace_dir']
+    # 触发通知：reminder 回调 + push + relay_updated 广播
+    assert len(service.reminder_service.triggered) == 1
+    assert any(n.get('status') == 'triggered' for n in service.push_hub.notified)
+    assert any(e.get('type') == 'relay_updated' and e.get('reason') == 'triggered' for e in runner.events)
+
+
+def test_fan_in_requires_all_upstreams_before_trigger(db):
+    target = db.create_thread(title='汇合下游')
+    u1 = db.create_thread(title='上游一')
+    u2 = db.create_thread(title='上游二')
+    relay = db.create_thread_relay(target['id'], [u1['id'], u2['id']], '两路齐活再开工')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    finish_thread(db, u1['id'])
+
+    # 仅一路完成：未齐活，不触发。
+    first = run(service.handle_upstream_finished(u1['id'], 'done'))
+    assert first == [] and runner.enqueued == []
+    mid = db.get_thread_relay(relay['id'])
+    assert mid['status'] == 'waiting' and mid['completed_ids'] == [u1['id']]
+
+    # 第二路完成：齐活触发，交接包包含两路上游。
+    second = run(service.handle_upstream_finished(u2['id'], 'done'))
+    assert len(second) == 1 and second[0]['triggered'] is True
+    assert len(runner.enqueued) == 1
+    text = runner.enqueued[0]['text']
+    assert f'conversation://{u1["id"]}' in text and f'conversation://{u2["id"]}' in text
+    assert db.get_thread_relay(relay['id'])['status'] == 'triggered'
+
+
+def test_trigger_on_done_blocks_on_upstream_failure_with_notifications(db):
+    target = db.create_thread(title='目标')
+    u1 = db.create_thread(title='上游一')
+    u2 = db.create_thread(title='上游二')
+    relay = db.create_thread_relay(target['id'], [u1['id'], u2['id']], '要求全绿')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+
+    executed = run(service.handle_upstream_finished(u1['id'], 'error'))
+    # done 触发遇失败转 blocked：不触发、不唤醒下游，但发阻塞通知并广播。
+    assert executed == [] and runner.enqueued == []
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'blocked' and u1['id'] in fresh['last_error']
+    assert len(service.reminder_service.blocked) == 1
+    assert any(n.get('status') == 'blocked' for n in service.push_hub.notified)
+    assert any(e.get('type') == 'relay_updated' and e.get('reason') == 'blocked' for e in runner.events)
+    # blocked 后另一路结束不再推进。
+    assert run(service.handle_upstream_finished(u2['id'], 'done')) == []
+    assert len(runner.enqueued) == 0
+
+
+def test_trigger_on_any_end_tolerates_failure_and_takes_over(db):
+    target = db.create_thread(title='接管下游')
+    u1 = db.create_thread(title='失败上游')
+    u2 = db.create_thread(title='成功上游')
+    relay = db.create_thread_relay(target['id'], [u1['id'], u2['id']], 'any_end 照常接管',
+                                   trigger_on='any_end')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+
+    assert run(service.handle_upstream_finished(u1['id'], 'interrupted')) == []
+    assert db.get_thread_relay(relay['id'])['status'] == 'waiting'
+    results = run(service.handle_upstream_finished(u2['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'triggered'
+    assert fresh['failed_ids'] == [u1['id']] and fresh['completed_ids'] == [u2['id']]
+    # 交接包把失败上游标注出来。
+    text = runner.enqueued[0]['text']
+    assert f'conversation://{u1["id"]}' in text and '失败' in text
+
+
+def test_execute_relay_error_marks_failed(db):
+    target = db.create_thread(title='目标')
+    upstream = db.create_thread(title='上游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '指令')
+    runner = FakeRunner(enqueue_error=RuntimeError('引擎不可用'))
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'])
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1
+    assert results[0]['triggered'] is False and results[0]['reason'] == 'error'
+    assert '引擎不可用' in results[0]['error']
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'failed' and '引擎不可用' in fresh['last_error']
+    assert any(e.get('type') == 'relay_updated' and e.get('reason') == 'failed' for e in runner.events)
+
+
+# ---------------- 自动采纳推荐项 ----------------
+
+def test_auto_accept_submits_only_when_all_recommended(db):
+    upstream = db.create_thread(title='会提问的上游')
+    target = db.create_thread(title='等待的下游')
+    db.create_thread_relay(target['id'], [upstream['id']], '自动放行', auto_accept_recommended=True)
+    runner = FakeRunner()
+    service = make_service(db, runner)
+
+    good_payload = {'id': 'q_live_1', 'questions': [
+        {'id': 'qa', 'input_kind': 'choice', 'options': [
+            {'value': 'yes', 'label': '方案 A', 'recommended': True},
+            {'value': 'no', 'label': '方案 B'},
+        ]},
+        {'id': 'qb', 'input_kind': 'confirm', 'recommended': True},
+    ]}
+    assert service.maybe_auto_accept_question(upstream['id'], good_payload) is True
+    assert len(runner.answers) == 1
+    submitted = runner.answers[0]
+    assert submitted['thread_id'] == upstream['id']
+    assert submitted['question_id'] == 'q_live_1'
+    assert submitted['action'] == 'submit'
+    assert submitted['answers'] == {
+        'qa': {'selected': ['yes'], 'other_text': ''},
+        'qb': {'selected': [True], 'other_text': ''},
+    }
+
+    # 第二题缺推荐项：绝不瞎猜，不放行。
+    bad_payload = {'id': 'q_live_2', 'questions': [
+        {'id': 'qa', 'options': [{'value': 'x', 'label': 'A', 'recommended': True}]},
+        {'id': 'qb', 'options': [{'value': 'y', 'label': 'B'}]},
+    ]}
+    assert service.maybe_auto_accept_question(upstream['id'], bad_payload) is False
+    assert len(runner.answers) == 1
+
+    # 未被盯守的会话不放行。
+    stranger = db.create_thread(title='无关会话')
+    assert service.maybe_auto_accept_question(stranger['id'], good_payload) is False
+    assert len(runner.answers) == 1
+
+
+def test_auto_accept_disabled_relay_not_watched(db):
+    upstream = db.create_thread(title='上游')
+    target = db.create_thread(title='下游')
+    # 未开启 auto_accept_recommended：盯守集合为空，不放行。
+    db.create_thread_relay(target['id'], [upstream['id']], '不开自动采纳')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    payload = {'id': 'q1', 'questions': [
+        {'id': 'qa', 'options': [{'value': 'x', 'label': 'A', 'recommended': True}]}]}
+    assert service.maybe_auto_accept_question(upstream['id'], payload) is False
+    assert runner.answers == []
+
+
+# ---------------- 兜底巡检补漏（跨槽重启） ----------------
+
+def test_tick_recovers_missed_terminal_upstream(db, monkeypatch):
+    # 钉住主槽判定，避免宿主环境注入 HUB_SLOT 使测试依赖真实路由状态文件。
+    monkeypatch.setattr(config, 'HUB_SLOT', 'single')
+    target = db.create_thread(title='目标')
+    upstream = db.create_thread(title='上游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '补漏触发')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    # 模拟重启丢事件：上游已到终态但从未经过 handle_upstream_finished。
+    finish_thread(db, upstream['id'], status='done', changed_files=['a.py'])
+    assert run(service.tick()) == 1
+    assert len(runner.enqueued) == 1 and '补漏触发' in runner.enqueued[0]['text']
+    assert db.get_thread_relay(relay['id'])['status'] == 'triggered'
+    # 幂等：齐活规则已推进，二次 tick 不再触发。
+    assert run(service.tick()) == 0
+    assert len(runner.enqueued) == 1
+
+
+def test_tick_ignores_idle_upstream_and_non_main_slot(db, tmp_path, monkeypatch):
+    # 先钉住 single 主槽，保证 idle 上游判定不依赖宿主环境。
+    monkeypatch.setattr(config, 'HUB_SLOT', 'single')
+    target = db.create_thread(title='目标')
+    upstream = db.create_thread(title='从未运行的上游')
+    db.create_thread_relay(target['id'], [upstream['id']], '不应触发')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    # last_status='idle'（从未运行）不是终态，不补记不触发。
+    db.set_thread_run_state(upstream['id'], last_status='idle')
+    assert run(service.tick()) == 0
+    assert runner.enqueued == []
+
+    # 非主槽（router_state 缺失或指向别槽）不执行兜底巡检。
+    finish_thread(db, upstream['id'], status='done')
+    monkeypatch.setattr(config, 'HUB_SLOT', 'green')
+    empty_dir = tmp_path / 'runtime_empty'
+    empty_dir.mkdir()
+    non_main = ThreadRelayService(db, FakeRunner(), instance_id='slot-green-1', runtime_dir=empty_dir)
+    assert run(non_main.tick()) == 0
+
+    # router_state 指向本槽（green）时恢复巡检并补漏触发。
+    state_dir = tmp_path / 'runtime_green'
+    state_dir.mkdir()
+    (state_dir / 'router_state.json').write_text(json.dumps({'active_slot': 'green'}))
+    main_green = ThreadRelayService(db, runner, instance_id='slot-green-2', runtime_dir=state_dir)
+    assert main_green.can_claim() is True
+    assert run(main_green.tick()) == 1
+    assert len(runner.enqueued) == 1
+
+
+# ---------------- 静默看门狗假完成防护 ----------------
+
+WATCHDOG_NOTE = '因静默超时（疑似残留后台进程）已自动结束本轮挂起'
+
+
+def finish_watchdog_thread(db: HubDatabase, thread_id: str, *, marker: str) -> None:
+    """模拟看门狗以 rc=0 收尾：消息与线程状态仍是 done，但指标或尾注暴露真相。"""
+    msg = db.add_message(
+        thread_id, role='assistant', status='done',
+        content='已保留的部分结论\n\n' + (WATCHDOG_NOTE if marker == 'note' else ''))
+    if marker == 'metrics':
+        db.update_message(msg['id'], stage_metrics={
+            'silence_watchdog': {'state': 'auto_ended', 'draining': False}})
+    db.set_thread_run_state(thread_id, last_status='done')
+
+
+@pytest.mark.parametrize('marker', ['metrics', 'note'])
+@pytest.mark.parametrize('entry', ['callback', 'tick'])
+def test_silence_auto_ended_done_blocks_done_relay(db, monkeypatch, marker, entry):
+    """回调与重启兜底巡检都不得把看门狗自动收尾的 done 放行为正常完成。"""
+    monkeypatch.setattr(config, 'HUB_SLOT', 'single')
+    target = db.create_thread(title='下游')
+    upstream = db.create_thread(title='看门狗上游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '完成后才接力')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    finish_watchdog_thread(db, upstream['id'], marker=marker)
+
+    # 即使传入 done、DB last_status=done，命中指标或尾注也应按 interrupted 登记。
+    result = (run(service.handle_upstream_finished(upstream['id'], 'done'))
+              if entry == 'callback' else run(service.tick()))
+    assert result in ([], 0)
+    assert runner.enqueued == []
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'blocked' and fresh['failed_ids'] == [upstream['id']]
+    assert fresh['completed_ids'] == []
+    # 两条推进路径都必须发送阻塞提醒、推送与 relay_updated 广播。
+    assert len(service.reminder_service.blocked) == 1
+    assert any(n.get('status') == 'blocked' for n in service.push_hub.notified)
+    assert any(e.get('type') == 'relay_updated' and e.get('reason') == 'blocked'
+               for e in runner.events)
+    # 单轴修复不篡改普通会话状态，历史假完成仍保持原值。
+    assert db.get_thread(upstream['id'])['last_status'] == 'done'
+
+
+def test_silence_auto_ended_then_normal_done_allows_new_relay(db):
+    """只检查最新助手消息：后续用户续聊正常完成后，新接力可正常触发。"""
+    target = db.create_thread(title='下游')
+    upstream = db.create_thread(title='续聊上游')
+    finish_watchdog_thread(db, upstream['id'], marker='metrics')
+    db.add_message(upstream['id'], role='user', content='继续处理', status='done')
+    finish_thread(db, upstream['id'], content='续聊已正常完成')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '续聊后接力')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    assert db.get_thread_relay(relay['id'])['status'] == 'triggered'
+    assert db.get_thread_relay(relay['id'])['failed_ids'] == []
+    assert len(runner.enqueued) == 1
+
+
+def test_silence_auto_ended_any_end_records_failure_and_triggers(db):
+    """any_end 接力可接管失败上游，但必须把看门狗轮次记入 failed_ids。"""
+    target = db.create_thread(title='接管下游')
+    upstream = db.create_thread(title='看门狗上游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '无论成败都接管',
+                                   trigger_on='any_end')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    finish_watchdog_thread(db, upstream['id'], marker='metrics')
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'triggered'
+    assert fresh['failed_ids'] == [upstream['id']] and fresh['completed_ids'] == []
+    assert len(runner.enqueued) == 1
+
+
+def test_silence_status_resolution_handles_mock_db_variants():
+    """旧 mock 无 slim 参数、缺列表方法或空消息时均安全降级不抛错。"""
+    class LegacyMockDB:
+        def list_messages(self, thread_id):
+            return [{'role': 'assistant', 'content': WATCHDOG_NOTE}]
+
+    service = ThreadRelayService.__new__(ThreadRelayService)
+    service.db = LegacyMockDB()
+    assert service._resolve_upstream_relay_status('wid', 'done') == 'interrupted'
+    service.db = object()
+    assert service._resolve_upstream_relay_status('wid', 'done') == 'done'
+    service.db = SimpleNamespace(list_messages=lambda *args, **kwargs: [])
+    assert service._resolve_upstream_relay_status('wid', 'done') == 'done'
+
+
+# ---------------- 原子租约防双槽双发 ----------------
+
+def test_claim_lease_mutex_prevents_double_send(db):
+    target = db.create_thread(title='目标')
+    upstream = db.create_thread(title='上游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '只能发一次')
+    runner_a = FakeRunner(enqueue_delay=0.05)
+    runner_b = FakeRunner()
+    service_a = ThreadRelayService(db, runner_a, instance_id='slot-blue')
+    service_b = ThreadRelayService(db, runner_b, instance_id='slot-green')
+    relay_dict = db.get_thread_relay(relay['id'])
+    finish_thread(db, upstream['id'])
+
+    # 模拟同一齐活事件被蓝绿双槽并发消费。
+    async def both():
+        return await asyncio.gather(
+            service_a._execute_relay(relay_dict), service_b._execute_relay(relay_dict))
+
+    result_a, result_b = asyncio.run(both())
+    triggered = [r for r in (result_a, result_b) if r.get('triggered')]
+    busy = [r for r in (result_a, result_b) if r.get('reason') == 'lease_busy']
+    assert len(triggered) == 1 and len(busy) == 1
+    assert len(runner_a.enqueued) + len(runner_b.enqueued) == 1
+    # 先抢到租约的槽是 blue。
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'triggered'
+    assert triggered[0]['relay']['lease_instance_id'] == 'slot-blue'
+
+
+# ---------------- 立即强制触发 ----------------
+
+def test_trigger_relay_now_forces_waiting_and_blocked(db):
+    target = db.create_thread(title='目标')
+    upstream = db.create_thread(title='上游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '不等了')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    # 上游仍在运行中也允许强制触发。
+    db.set_thread_run_state(upstream['id'], last_status='running')
+    result = run(service.trigger_relay_now(relay['id']))
+    assert result['triggered'] is True
+    assert len(runner.enqueued) == 1 and '不等了' in runner.enqueued[0]['text']
+    assert db.get_thread_relay(relay['id'])['status'] == 'triggered'
+
+    # blocked 规则同样可以立即强制触发。
+    blocked_relay = db.create_thread_relay(target['id'], [upstream['id']], '阻塞后手动放行')
+    db.record_relay_upstream_outcome(upstream['id'], 'error')
+    assert db.get_thread_relay(blocked_relay['id'])['status'] == 'blocked'
+    result2 = run(service.trigger_relay_now(blocked_relay['id']))
+    assert result2['triggered'] is True
+    assert len(runner.enqueued) == 2
+
+    # 已触发的规则不可重复立即触发；不存在的规则报 KeyError。
+    with pytest.raises(ValueError):
+        run(service.trigger_relay_now(relay['id']))
+    with pytest.raises(KeyError):
+        run(service.trigger_relay_now('missing'))
+
+
+# ---------------- REST API 闭环 ----------------
+
+def test_api_create_list_and_thread_scope(db):
+    upstream = db.create_thread(title='上游 A')
+    target = db.create_thread(title='下游 B')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    client = make_client(db, service)
+
+    resp = client.post(f'/api/threads/{target["id"]}/relays',
+                       json={'watch_thread_ids': [upstream['id']], 'prompt': '接力指令'})
+    assert resp.status_code == 200
+    body = resp.json()
+    relay = body['relay']
+    assert relay['status'] == 'waiting'
+    assert relay['watch_thread_ids'] == [upstream['id']]
+    assert body['target_thread']['id'] == target['id']
+
+    # GET /api/relays：列表 + 标题映射 + 过滤
+    listing = client.get('/api/relays').json()
+    assert [r['id'] for r in listing['relays']] == [relay['id']]
+    assert listing['titles'][upstream['id']] == '上游 A'
+    assert listing['titles'][target['id']] == '下游 B'
+    assert client.get('/api/relays', params={'status': 'triggered'}).json()['relays'] == []
+    assert len(client.get('/api/relays', params={'status': 'waiting'}).json()['relays']) == 1
+    assert len(client.get('/api/relays', params={'watch_thread_id': upstream['id']}).json()['relays']) == 1
+    assert client.get('/api/relays', params={'target_thread_id': upstream['id']}).json()['relays'] == []
+
+    # GET 会话维度：目标视角与上游视角都能看到这条规则。
+    as_target = client.get(f'/api/threads/{target["id"]}/relays').json()
+    as_watch = client.get(f'/api/threads/{upstream["id"]}/relays').json()
+    assert [r['id'] for r in as_target['relays']] == [relay['id']]
+    assert [r['id'] for r in as_watch['relays']] == [relay['id']]
+
+
+def test_api_create_target_quick_relay_inherits_prefs(db, tmp_path):
+    workspace = tmp_path / 'ws'
+    workspace.mkdir()
+    upstream = db.create_thread(title='源会话', workspace_dir=str(workspace), preferred_engine='codex',
+                                preferred_model='m-1', preferred_effort='high',
+                                permission_mode='plan')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    client = make_client(db, service)
+
+    resp = client.post(f'/api/threads/{upstream["id"]}/relays',
+                       json={'prompt': '接着上游继续', 'create_target': True})
+    assert resp.status_code == 200
+    body = resp.json()
+    target_thread = body['target_thread']
+    relay = body['relay']
+    # 中文标题『接力 · <上游标题>』并继承工作区与偏好。
+    assert target_thread['title'] == '接力 · 源会话'
+    assert target_thread['workspace_dir'] == str(workspace)
+    assert target_thread['preferred_engine'] == 'codex'
+    assert target_thread['preferred_model'] == 'm-1'
+    assert target_thread['preferred_effort'] == 'high'
+    assert target_thread['permission_mode'] == 'plan'
+    # 绑定 waiting 接力规则，上游 = thread_id（合并额外盯守需存在）。
+    assert relay['target_thread_id'] == target_thread['id']
+    assert relay['watch_thread_ids'] == [upstream['id']]
+    assert relay['status'] == 'waiting'
+
+    # 额外盯守对象合并去重。
+    extra = db.create_thread(title='额外上游')
+    resp2 = client.post(f'/api/threads/{upstream["id"]}/relays',
+                        json={'prompt': 'x', 'create_target': True,
+                              'watch_thread_ids': [extra['id'], upstream['id']]})
+    relay2 = resp2.json()['relay']
+    assert relay2['watch_thread_ids'] == [upstream['id'], extra['id']]
+
+    # 快捷创建的下游立即被接力唤醒（API 全闭环）。
+    finish_thread(db, upstream['id'], content='上游完成')
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    assert runner.enqueued[0]['thread_id'] == target_thread['id']
+
+
+def test_api_validation_cycle_and_not_found(db):
+    a = db.create_thread(title='A')
+    b = db.create_thread(title='B')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    client = make_client(db, service)
+
+    # 必填项缺失 / 会话不存在
+    assert client.post(f'/api/threads/{b["id"]}/relays',
+                       json={'watch_thread_ids': [a['id']], 'prompt': ''}).status_code == 400
+    assert client.post(f'/api/threads/{b["id"]}/relays',
+                       json={'watch_thread_ids': [], 'prompt': 'x'}).status_code == 400
+    assert client.post('/api/threads/ghost/relays',
+                       json={'watch_thread_ids': [a['id']], 'prompt': 'x'}).status_code == 404
+    assert client.post(f'/api/threads/{b["id"]}/relays',
+                       json={'watch_thread_ids': ['ghost'], 'prompt': 'x'}).status_code == 404
+
+    # 环校验：A 等 B 已建立后，再让 B 等 A → 400
+    first = client.post(f'/api/threads/{a["id"]}/relays',
+                        json={'watch_thread_ids': [b['id']], 'prompt': 'A 等 B'})
+    assert first.status_code == 200
+    cycle = client.post(f'/api/threads/{b["id"]}/relays',
+                        json={'watch_thread_ids': [a['id']], 'prompt': 'B 等 A'})
+    assert cycle.status_code == 400
+    relay = first.json()['relay']
+
+    # PATCH：等待中可编辑
+    patched = client.patch(f'/api/threads/{a["id"]}/relays/{relay["id"]}',
+                           json={'prompt': '新指令', 'handoff_mode': 'diff_only',
+                                 'trigger_on': 'any_end', 'auto_accept_recommended': True})
+    assert patched.status_code == 200
+    updated = patched.json()['relay']
+    assert updated['prompt'] == '新指令' and updated['handoff_mode'] == 'diff_only'
+    assert updated['trigger_on'] == 'any_end' and updated['auto_accept_recommended'] is True
+    # PATCH 非法枚举 → 400；上游不存在 → 404；规则不存在 → 404
+    assert client.patch(f'/api/threads/{a["id"]}/relays/{relay["id"]}',
+                        json={'handoff_mode': 'bad'}).status_code == 400
+    assert client.patch(f'/api/threads/{a["id"]}/relays/{relay["id"]}',
+                        json={'watch_thread_ids': ['ghost']}).status_code == 404
+    assert client.patch(f'/api/threads/{a["id"]}/relays/ghost',
+                        json={'prompt': 'x'}).status_code == 404
+
+    # 转 blocked 后 PATCH 拒绝编辑（仅等待中的接力可编辑）。
+    # 注意上面 PATCH 已把原规则 trigger_on 改为 any_end（失败不阻塞），
+    # 因此这里另建一条 trigger_on='done' 的规则制造 blocked 场景。
+    blocked_relay = db.create_thread_relay(a['id'], [b['id']], '要求全绿')
+    db.record_relay_upstream_outcome(b['id'], 'error')
+    assert db.get_thread_relay(blocked_relay['id'])['status'] == 'blocked'
+    assert client.patch(f'/api/threads/{a["id"]}/relays/{blocked_relay["id"]}',
+                        json={'prompt': 'x'}).status_code == 400
+
+    # DELETE：取消等待 → ok；再次取消 → 404
+    deleted = client.delete(f'/api/threads/{a["id"]}/relays/{relay["id"]}')
+    assert deleted.status_code == 200 and deleted.json()['ok'] is True
+    assert deleted.json()['relay']['status'] == 'cancelled'
+    assert client.delete(f'/api/threads/{a["id"]}/relays/{relay["id"]}').status_code == 404
+    assert client.delete(f'/api/threads/{a["id"]}/relays/ghost').status_code == 404
+
+
+def test_api_trigger_now_endpoint(db):
+    upstream = db.create_thread(title='上游')
+    target = db.create_thread(title='目标')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    client = make_client(db, service)
+
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '立即触发')
+    db.set_thread_run_state(upstream['id'], last_status='running')  # 上游未结束
+
+    resp = client.post(f'/api/threads/{target["id"]}/relays/{relay["id"]}/trigger-now')
+    assert resp.status_code == 200
+    assert resp.json()['triggered'] is True
+    assert len(runner.enqueued) == 1 and runner.enqueued[0]['thread_id'] == target['id']
+    assert db.get_thread_relay(relay['id'])['status'] == 'triggered'
+
+    # 已触发规则再触发 → 400；不存在 → 404；目标不匹配 → 404
+    assert client.post(f'/api/threads/{target["id"]}/relays/{relay["id"]}/trigger-now').status_code == 400
+    assert client.post(f'/api/threads/{target["id"]}/relays/ghost/trigger-now').status_code == 404
+    assert client.post(f'/api/threads/{upstream["id"]}/relays/{relay["id"]}/trigger-now').status_code == 404
+
+
+def test_api_closure_create_then_auto_trigger(db):
+    """API 创建 → 上游结束 → 引擎自动触发下游的端到端闭环。"""
+    upstream = db.create_thread(title='端到端上游')
+    target = db.create_thread(title='端到端下游')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    client = make_client(db, service)
+
+    resp = client.post(f'/api/threads/{target["id"]}/relays',
+                       json={'watch_thread_ids': [upstream['id']], 'prompt': '端到端接力',
+                             'handoff_mode': 'summary'})
+    assert resp.status_code == 200
+    finish_thread(db, upstream['id'], content='端到端结论', changed_files=['main.py'])
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert results[0]['triggered'] is True
+    # API 视角看到规则已触发
+    listing = client.get('/api/relays', params={'status': 'triggered'}).json()
+    assert len(listing['relays']) == 1
+    text = runner.enqueued[0]['text']
+    assert '端到端接力' in text and 'main.py' in text
+    assert f'conversation://{upstream["id"]}' in text
+
+
+# ---------------- 服务生命周期 ----------------
+
+def test_service_stop_prevents_tick(db):
+    target = db.create_thread(title='目标')
+    upstream = db.create_thread(title='上游')
+    db.create_thread_relay(target['id'], [upstream['id']], '停止后不巡检')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'], status='done')
+    run(service.stop())
+    # 停止后 can_claim 为 False，tick 不再触发。
+    assert service.can_claim() is False
+    assert run(service.tick()) == 0
+    assert runner.enqueued == []
+
+
+# ---------------- AGY 模型校验与安全回退 ----------------
+
+def test_is_placeholder_agy_model_recognizes_internal_ids():
+    assert is_placeholder_agy_model('MODEL_PLACEHOLDER_M26') is True
+    assert is_placeholder_agy_model('model_placeholder_x9') is True
+    assert is_placeholder_agy_model(' Model_Placeholder_M1 ') is True
+    assert is_placeholder_agy_model('gemini-4-neon-xhigh') is False
+    assert is_placeholder_agy_model('') is False
+    assert is_placeholder_agy_model(None) is False
+
+
+def test_agy_model_has_thought_suffix_detection():
+    assert agy_model_has_thought_suffix('gemini-4-neon-xhigh') is True
+    assert agy_model_has_thought_suffix('Gemini-4-Neon-HIGH') is True
+    assert agy_model_has_thought_suffix('gemini-pro-orchestrator-neon') is True
+    assert agy_model_has_thought_suffix('gemini-2.5-pro') is False
+    assert agy_model_has_thought_suffix('claude-sonnet-4-6') is False
+    assert agy_model_has_thought_suffix('') is False
+
+
+def test_resolve_safe_model_falls_back_to_ui_prefs_last_model(db):
+    # 占位模型触发回退，优先采纳 ui_prefs.last_model（last_engine 为 agy）。
+    db.set_setting('ui_prefs', {'last_engine': 'agy', 'last_model': 'gemini-2.5-flash'})
+    safe_model, safe_effort, changed = resolve_safe_model_choice(db, 'agy', 'MODEL_PLACEHOLDER_M26', 'xhigh')
+    assert safe_model == 'gemini-2.5-flash'
+    # 占位符回退后冗余 effort 一并清空。
+    assert safe_effort == '' and changed is True
+
+
+def test_resolve_safe_model_falls_back_to_first_discovered_model(db):
+    # 无 ui_prefs 时回退到 agy_last_discovered_models 首项。
+    db.set_setting('agy_last_discovered_models', ['gemini-4-neon-xhigh', 'gemini-2.5-pro'])
+    safe_model, safe_effort, changed = resolve_safe_model_choice(db, 'agy', 'MODEL_PLACEHOLDER_M26', 'xhigh')
+    assert safe_model == 'gemini-4-neon-xhigh'
+    # 回退后的模型自带 -xhigh 思考档位，冗余 effort 清空。
+    assert safe_effort == '' and changed is True
+
+
+def test_resolve_safe_model_keeps_custom_model_when_cache_empty(db):
+    # 缓存为空：仅拦截占位符，不误杀用户手工填写的未知自定义模型。
+    safe_model, safe_effort, changed = resolve_safe_model_choice(db, 'agy', 'my-custom-model', 'high')
+    assert (safe_model, safe_effort, changed) == ('my-custom-model', 'high', False)
+    # 非占位但缓存非空时的未知模型 → 回退已知首项。
+    db.set_setting('agy_last_discovered_models', ['gemini-2.5-pro'])
+    safe_model, _, changed = resolve_safe_model_choice(db, 'agy', 'totally-unknown-model', '')
+    assert safe_model == 'gemini-2.5-pro' and changed is True
+
+
+def test_resolve_safe_model_clears_effort_for_thought_suffix_models(db):
+    # 模型自带思考档位后缀时，即使模型本身合法也清空冗余 effort。
+    safe_model, safe_effort, changed = resolve_safe_model_choice(db, 'agy', 'gemini-4-neon-xhigh', 'high')
+    assert safe_model == 'gemini-4-neon-xhigh' and safe_effort == '' and changed is True
+
+
+def test_resolve_safe_model_passthrough_non_agy_and_prefs_guards(db):
+    # 非 agy 引擎原样放行，占位模型也不清洗（各引擎模型空间独立）。
+    assert resolve_safe_model_choice(db, 'codex', 'MODEL_PLACEHOLDER_M26', 'xhigh') == \
+        ('MODEL_PLACEHOLDER_M26', 'xhigh', False)
+    # ui_prefs.last_model 是占位符 → 跳过①，回退已知首项。
+    db.set_setting('ui_prefs', {'last_engine': 'agy', 'last_model': 'MODEL_PLACEHOLDER_M26'})
+    db.set_setting('agy_last_discovered_models', ['gemini-2.5-pro'])
+    assert resolve_safe_model_choice(db, 'agy', 'MODEL_PLACEHOLDER_M26', 'xhigh')[0] == 'gemini-2.5-pro'
+    # ui_prefs.last_engine 不是 agy → 跳过①。
+    db.set_setting('ui_prefs', {'last_engine': 'codex', 'last_model': 'm-1'})
+    assert resolve_safe_model_choice(db, 'agy', 'MODEL_PLACEHOLDER_M26', 'xhigh')[0] == 'gemini-2.5-pro'
+    # 合法已知模型不带思考后缀：原样放行。
+    assert resolve_safe_model_choice(db, 'agy', 'gemini-2.5-pro', 'high') == ('gemini-2.5-pro', 'high', False)
+
+
+def test_list_known_agy_models_merges_cache_and_presets(db):
+    db.set_setting('agy_last_discovered_models', ['MODEL_PLACEHOLDER_M26', 'gemini-4-neon-xhigh'])
+    known = list_known_agy_models(db)
+    # 已发现缓存优先、过滤占位符，出厂预设去重保序排在后面。
+    assert known[0] == 'gemini-4-neon-xhigh'
+    assert 'MODEL_PLACEHOLDER_M26' not in known
+    assert 'gemini-2.5-pro' in known and known.index('gemini-4-neon-xhigh') < known.index('gemini-2.5-pro')
+
+
+def test_discovered_cache_dict_items_and_ui_prefs_fallback(db):
+    # 真实 hub.db 中缓存是对象数组（[{"id": ...}, ...]），必须兼容而非整表丢弃。
+    db.set_setting('agy_last_discovered_models', [
+        {'id': 'gemini-4-neon-high', 'label': 'Gemini 4 Neon (High)'},
+        {'id': 'gemini-4-neon-xhigh', 'label': 'Gemini 4 Neon (XHigh)'},
+        {'id': 'MODEL_PLACEHOLDER_M26', 'label': '内部占位'},
+    ])
+    discovered = _agy_discovered_models(db)
+    assert discovered == ['gemini-4-neon-high', 'gemini-4-neon-xhigh']
+    # 缓存非空时占位模型不在已知集合 → 回退 ui_prefs.last_model（对象数组形态）。
+    db.set_setting('ui_prefs', {'last_engine': 'agy', 'last_model': 'gemini-4-neon-xhigh'})
+    safe_model, safe_effort, changed = resolve_safe_model_choice(db, 'agy', 'MODEL_PLACEHOLDER_M26', 'xhigh')
+    assert safe_model == 'gemini-4-neon-xhigh'
+    assert safe_effort == '' and changed is True
+    # 混合形态（dict + str 混排）同样兼容。
+    db.set_setting('ui_prefs', {})
+    db.set_setting('agy_last_discovered_models', [
+        {'id': 'gemini-4-neon-high'}, 'gemini-4-carbon-low'])
+    assert _agy_discovered_models(db) == ['gemini-4-neon-high', 'gemini-4-carbon-low']
+
+
+# ---------------- 接力路由：create_target 继承前清洗脏模型 ----------------
+
+def test_api_create_target_cleans_placeholder_model(db):
+    upstream = db.create_thread(title='脏模型上游', preferred_engine='agy',
+                                preferred_model='MODEL_PLACEHOLDER_M26', preferred_effort='xhigh')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    client = make_client(db, service)
+
+    resp = client.post(f'/api/threads/{upstream["id"]}/relays',
+                       json={'prompt': '接力', 'create_target': True})
+    assert resp.status_code == 200
+    target_thread = resp.json()['target_thread']
+    # 占位模型在创建下游会话前被清洗为已知合法模型，冗余 effort 同步清空。
+    assert target_thread['preferred_model'] == 'gemini-2.5-pro'
+    assert target_thread['preferred_effort'] == ''
+    assert target_thread['preferred_engine'] == 'agy'
+
+
+# ---------------- 接力引擎：触发时兜底回退脏模型 ----------------
+
+def test_execute_relay_self_heals_placeholder_model(db, caplog):
+    target = db.create_thread(title='目标', preferred_engine='agy',
+                              preferred_model='MODEL_PLACEHOLDER_M26', preferred_effort='xhigh')
+    upstream = db.create_thread(title='上游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '指令')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'])
+
+    with caplog.at_level(logging.WARNING):
+        results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    # 入队参数已回退为合法模型并清空冗余 effort。
+    assert len(runner.enqueued) == 1
+    call = runner.enqueued[0]
+    assert call['engine'] == 'agy' and call['model'] == 'gemini-2.5-pro' and call['effort'] == ''
+    # 目标线程被回写自愈，下次触发不再重复报错。
+    healed = db.get_thread(target['id'])
+    assert healed['preferred_model'] == 'gemini-2.5-pro' and healed['preferred_effort'] == ''
+    # 触发记录包含 relay_id / target_id 与旧模型信息。
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and '回退' in r.getMessage()]
+    assert any('MODEL_PLACEHOLDER_M26' in msg and relay['target_thread_id'] in msg for msg in warnings)
+
+
+# ---------------- 交接包瘦身：噪音过滤 / 预算护栏 / 摘要与指令排版 ----------------
+
+def test_changed_files_noise_filter_and_budget(db):
+    upstream = db.create_thread(title='带噪音上游')
+    finish_thread(db, upstream['id'], content='结论', changed_files=[
+        '.android-toolchain/gradle-home/.tmp/infra-20261209.json.gz',
+        'docs/plan.md',
+        'src/__pycache__/cache.pyc',
+        'logs/build.log',
+        'subagent_snaps/run-1.json',
+        'node_modules/left-pad/index.js',
+        'backups/db-2026.zst',
+        'src/main.py',
+        'a/b/c.bin',
+        '.cache/tmp/x.tmp',
+    ])
+    relay = db.create_thread_relay('tT', [upstream['id']], '指令')
+    context = build_handoff_context(db, relay)
+    files_line = next(line for line in context.splitlines() if '变更文件' in line)
+    # 噪音路径全部剔除，只保留有效文件。
+    assert 'docs/plan.md、src/main.py' in files_line
+    assert 'gradle-home' not in files_line and '__pycache__' not in files_line
+    assert 'node_modules' not in files_line and 'subagent_snaps' not in files_line
+    assert 'backups' not in files_line and '.cache' not in files_line
+    # 单元级噪音判定：目录段与文件名后缀均按大小写兼容检查。
+    assert _is_noise_changed_path('.android-toolchain/gradle-home/.tmp/x.json.gz') is True
+    assert _is_noise_changed_path('SubAgent_Snaps/run.json') is True
+    assert _is_noise_changed_path('src/main.PY') is False
+    assert _is_noise_changed_path('docs/plan.md') is False
+    assert _is_noise_changed_path('') is True
+
+
+def _assert_summary_follows_header(header: str, title_prefixes: list[str]) -> None:
+    """行序断言：每条上游的「末条摘要：」必须紧跟在其标题行的下一行。"""
+    lines = header.split('\n')
+    for idx, line in enumerate(lines):
+        if line.startswith('- [') and any(line.startswith(p) for p in title_prefixes):
+            assert lines[idx + 1].startswith('  末条摘要：'), \
+                f'摘要未紧跟对应标题行: {line!r} -> {lines[idx + 1]!r}'
+
+
+def test_handoff_multi_upstream_header_budget(db):
+    # 5 个上游各带超长摘要与大量文件：总头部严控在 1200 字预算内。
+    watch_ids = []
+    for i in range(5):
+        upstream = db.create_thread(title=f'上游 {i}')
+        finish_thread(db, upstream['id'], content='很长的结论' * 100,
+                      changed_files=[f'dir{i}/file-{j}.py' for j in range(10)])
+        watch_ids.append(upstream['id'])
+    relay = db.create_thread_relay('tT', watch_ids, '指令')
+    context = build_handoff_context(db, relay)
+    # 去掉与【接力任务指令】之间的空行分隔后再量预算（分隔符不计入交接包头）。
+    header = context.split('【接力任务指令】')[0].rstrip('\n')
+    assert header.startswith('【跨会话接力交接包】')
+    assert len(header) <= HANDOFF_HEADER_MAX_CHARS
+    # 行序：每条上游的摘要紧跟其标题行，不脱节。
+    _assert_summary_follows_header(header, ['- [上游 '])
+    # 多上游时摘要采用更紧的预算。
+    assert MULTI_UPSTREAM_SUMMARY_MAX_CHARS == 90
+    for line in context.splitlines():
+        if '末条摘要' in line:
+            assert len(line.replace('  末条摘要：', '')) <= MULTI_UPSTREAM_SUMMARY_MAX_CHARS + 1
+        if '变更文件' in line:
+            assert len(line) <= 200 and line.count('、') <= 4
+
+
+def test_clamp_handoff_header_truncates_at_line_boundary():
+    long_header = '\n'.join(['【跨会话接力交接包】'] + [f'- 上游 {i} ' + 'x' * 200 for i in range(20)])
+    clamped = _clamp_handoff_header(long_header)
+    assert len(clamped) <= HANDOFF_HEADER_MAX_CHARS
+    assert clamped.endswith('已截断）')
+    # 未超预算时原样返回。
+    short = '【跨会话接力交接包】\n- 上游'
+    assert _clamp_handoff_header(short) == short
+
+
+def test_handoff_five_upstreams_keeps_all_headers_within_budget(db):
+    """5 路上游汇合（含预览目录变更与 **粗体**/### 标题摘要）的真实形态回归。"""
+    watch_ids = []
+    for i in range(5):
+        upstream = db.create_thread(title=f'主审上游 {i}')
+        finish_thread(db, upstream['id'],
+                      content=f'**审查结论：通过**\n\n### 改动摘要 {i}\n\n核心结论 {i}：' + '细节' * 60,
+                      changed_files=[
+                          '.tailai_previews/preview-shot-1.png',
+                          '.tailai_previews/preview-shot-2.png',
+                          f'src/module_{i}.py',
+                          f'docs/plan-{i}.md',
+                      ])
+        watch_ids.append(upstream['id'])
+    relay = db.create_thread_relay('tT', watch_ids, '按各上游结论落地')
+    context = build_handoff_context(db, relay)
+    header = context.split('【接力任务指令】')[0].rstrip('\n')
+    # 总预算严控在 1200 字内。
+    assert len(header) <= HANDOFF_HEADER_MAX_CHARS
+    # 5 条上游的标题链接与状态行全部完整露出，绝不整条截丢。
+    for i, wid in enumerate(watch_ids):
+        assert f'[主审上游 {i}](conversation://{wid})' in header
+        assert f'状态：done（已完成）' in header
+    # .tailai_previews 预览目录被过滤，不挤占核心源码变更列表。
+    assert '.tailai_previews' not in header
+    assert 'src/module_0.py' in header and 'docs/plan-4.md' in header
+    # 摘要不残余孤立的 '**' 粗体标记或 '###' 标题井号。
+    assert '**' not in header
+    assert '###' not in header
+    assert '审查结论：通过' in header and '改动摘要 4' in header
+    # 行序：每条上游的摘要紧跟其标题行，不脱节。
+    _assert_summary_follows_header(header, ['- [主审上游 '])
+
+
+def test_handoff_degrades_before_dropping_any_upstream_header(db):
+    """超预算时先降级摘要/文件行，全部上游标题状态行依然完整（8 路极端场景）。"""
+    watch_ids = []
+    for i in range(8):
+        upstream = db.create_thread(title=f'汇合上游 {i}')
+        finish_thread(db, upstream['id'], content='很长的结论' * 100,
+                      changed_files=[f'dir{i}/file-{j}.py' for j in range(10)])
+        watch_ids.append(upstream['id'])
+    relay = db.create_thread_relay('tT', watch_ids, '指令')
+    context = build_handoff_context(db, relay)
+    header = context.split('【接力任务指令】')[0].rstrip('\n')
+    assert len(header) <= HANDOFF_HEADER_MAX_CHARS
+    for i, wid in enumerate(watch_ids):
+        assert f'[汇合上游 {i}](conversation://{wid})' in header
+    # 降级后（丢文件行、收紧摘要）摘要行仍紧跟各自标题行，不脱节。
+    assert '末条摘要' in header and '变更文件' not in header
+    _assert_summary_follows_header(header, ['- [汇合上游 '])
+    # 极端兜底行级截断标记只允许出现在真正放不下标题行时（此处不应触发）。
+    assert '已截断' not in header
+
+
+def test_handoff_summary_prefers_content_head_and_strips_junk(db):
+    # content_head 优先：摘要从完整句首开始，而非尾巴半句。
+    upstream = db.create_thread(title='长结论上游')
+    finish_thread(db, upstream['id'], content='完整结论开头句子。' + '细节' * 300)
+    relay = db.create_thread_relay('tT', [upstream['id']], '指令')
+    context = build_handoff_context(db, relay)
+    summary_line = next(line for line in context.splitlines() if '末条摘要' in line)
+    assert '完整结论开头句子' in summary_line
+
+    # 残缺 Markdown 开头（'**：对截图…'）被清理后再截断。
+    junk = db.create_thread(title='残缺开头上游')
+    finish_thread(db, junk['id'], content='**：对截图的补充说明 ' + '内容' * 200)
+    relay2 = db.create_thread_relay('tT2', [junk['id']], '指令')
+    context2 = build_handoff_context(db, relay2)
+    summary_line2 = next(line for line in context2.splitlines() if '末条摘要' in line)
+    assert summary_line2.startswith('  末条摘要：对截图的补充说明')
+
+
+def test_normalize_prompt_keeps_multiline_structure():
+    prompt = '第一步：分析现状\r\n\r\n第二步：实现方案\r\n\r\n\r\n\r\n第三步：回归验证\r\n'
+    normalized = _normalize_prompt(prompt, PROMPT_MAX_CHARS)
+    lines = normalized.split('\n')
+    assert lines[0] == '第一步：分析现状'
+    assert lines[1] == '' and lines[2] == '第二步：实现方案'
+    # 3 个及以上连续空行折叠为 2 个换行（保留 1 个空行）。
+    assert lines[3] == '' and lines[4] == '第三步：回归验证'
+    assert '\n\n\n' not in normalized
+    # 超限截断加省略号。
+    long_prompt = '段落' * (PROMPT_MAX_CHARS + 10)
+    clamped = _normalize_prompt(long_prompt, PROMPT_MAX_CHARS)
+    assert len(clamped) <= PROMPT_MAX_CHARS and clamped.endswith('…')
+
+
+def test_handoff_prompt_keeps_multiline_in_context(db):
+    upstream = db.create_thread(title='上游')
+    finish_thread(db, upstream['id'])
+    relay = db.create_thread_relay(
+        'tT', [upstream['id']], '第一步：核对结论\n\n第二步：落地实现\n\n第三步：回归验证')
+    context = build_handoff_context(db, relay)
+    prompt_part = context.split('【接力任务指令】\n', 1)[1]
+    # 多行结构与分段空行完整保留，不再被压成单行。
+    assert prompt_part.split('\n') == [
+        '第一步：核对结论', '', '第二步：落地实现', '', '第三步：回归验证']

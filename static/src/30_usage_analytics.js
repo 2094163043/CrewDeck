@@ -419,8 +419,9 @@
     </div>`;
   }
 
+  // gatewayChoices 渲染原生 radio 的 label 胶囊组，切态不靠 aria-pressed/is-active：data-mc-no-slider 阻止滑块引擎接管。
   function gatewayChoices(label, name, choices, current) {
-    return `<fieldset class="gw-choices"><legend>${label}</legend><div class="effort-pills">${choices.map(([value, text]) =>
+    return `<fieldset class="gw-choices"><legend>${label}</legend><div class="effort-pills" data-mc-no-slider>${choices.map(([value, text]) =>
       `<label class="mini-seg is-radio-pill"><input class="sr-only-radio" type="radio" name="${name}" value="${escapeHtml(value)}" ${value === current ? 'checked' : ''}><span>${escapeHtml(text)}</span></label>`
     ).join('')}</div></fieldset>`;
   }
@@ -465,7 +466,7 @@
     const err = g => g?.error ? `<p class="gw-notice">${escapeHtml(g.error)}</p>` : '';
     // Sub2API 入口优先展示插件配置里的实际地址，未配置时回退到原来的固定文案。
     const localEntry = plugin.sub2api_local_url || '127.0.0.1:8080/v1';
-    const publicEntry = plugin.sub2api_public_url || 'api.example.com/v1';
+    const publicEntry = plugin.sub2api_public_url || 'https://api.example.com/v1';
     const protocolLabel = protocol => gatewayProtocols.find(([id]) => id === normalizeGatewayProtocol(protocol))?.[1] || 'OpenAI /v1';
     const genericCards = generic.map(item => `<article class="gw-block gw-generic-card">
         <div class="gw-heading"><h5>${escapeHtml(item.name || item.id)}</h5>${gatewayStatus({ok: item.ok})}</div>
@@ -698,7 +699,7 @@
       const value = String(values[field] ?? '');
       return `<div class="budget-field"><label><span class="field-label">${label} ($)</span>
         <input class="clean-input mono budget-amount" name="${field}" type="number" inputmode="decimal" step="any" min="0" placeholder="不限" value="${escapeHtml(value)}"></label>
-        <div class="budget-presets" role="group" aria-label="${label}预设">${['5','10','50','100',''].map(n => {
+        <div class="budget-presets" data-mc-slider-key="budget-preset-${field}" role="group" aria-label="${label}预设">${['5','10','50','100',''].map(n => {
           const active = presetMatches(value, n);
           return `<button type="button" class="mini-seg${active ? ' is-active' : ''}" aria-pressed="${active}" data-budget-field="${field}" data-budget-preset="${n}">${n ? '$'+n : '不限'}</button>`;
         }).join('')}</div></div>`;
@@ -1064,7 +1065,7 @@
     // 官方预设始终保留在首位：后端未下发时自动补齐，确保 OpenAI 官方接口可选。
     if (!valid.some(item => item.id === 'openai_official')) {
       valid.unshift({id: 'openai_official', name: 'OpenAI 官方', protocol: 'openai-responses', base_url: openAIBase,
-        default_exit: 'direct', remote_quota_preset: 'openai_billing', hint: 'OpenAI 官方 API Key'});
+        default_exit: 'cloud_us', remote_quota_preset: 'openai_billing', hint: 'OpenAI 官方 API Key'});
     }
     return valid;
   }
@@ -1078,7 +1079,12 @@
     // 出口按钮跟随后端下发的线路清单，排除智能分流后保留各线路短名。
     const exits = Array.isArray(state.exits) ? state.exits.filter(ex => ex && ex.id && ex.id !== 'auto') : [];
     if (exits.length) return exits.map(ex => ({id: ex.id, label: ex.short_name || ex.name || ex.id}));
-    return [{ id: 'direct', label: '本机直连' }];
+    return [
+      { id: 'oracle_sg', label: '新加坡直出' },
+      { id: 'home_att', label: 'AT&T 家宽' },
+      { id: 'cloud_us', label: '云端出口' },
+      { id: 'home_us', label: '家宽出口' }
+    ];
   }
   function renderProviderPresetBar(draft) {
     const presets = providerPresetOptions();
@@ -2385,7 +2391,7 @@
       actionBtns = `<button type="button" class="soft-btn is-sm ${q.logged_in ? '' : 'is-accent'}" data-cfg-glm="1">${q.logged_in ? '更换 Key' : '配置 Key'}</button>`;
     } else if (q.engine === 'kimi') {
       actionBtns = `
-        <button type="button" class="soft-btn is-sm" data-cfg-kimi="1">${state.kimiConfig.has_key ? '更换 Key' : '填 Key'}</button>
+        <button type="button" class="soft-btn is-sm" data-cfg-kimi="1">${state.kimiConfig.has_key ? '更换 Key' : '配置 Key'}</button>
         <button type="button" class="soft-btn is-sm" data-login-engine="kimi">${q.logged_in ? '终端 /usage' : '扫码登录'}</button>
       `;
     } else {
@@ -2970,7 +2976,7 @@
     openSheet(
       '配置 Kimi 授权 · '+accountName('kimi',keyDraft.account),
       `<div style="font-size:12.5px;color:var(--ink-2);line-height:1.55;">
-         Kimi Code 支持两种方式：点击下方<strong>终端扫码登录</strong>运行官方 <code>kimi login</code>，或直接粘贴控制台 <code>sk-kimi-...</code> 密钥，两者均支持实时读取 5h 与周限额百分比。
+         Kimi Code CLI 2.10.0 支持两种授权方式：在终端运行 <code>kimi login</code> 扫码登录中国站 kimi.com 或国际站 kimi.ai，也可直接粘贴 <code>sk-kimi-...</code> API Key。两种方式均可实时读取 5h 与周限额。
        </div>
        <div style="display:flex;gap:8px;">
          <button type="button" class="soft-btn is-accent" data-login-engine="kimi">打开内置终端扫码 (kimi login)</button>

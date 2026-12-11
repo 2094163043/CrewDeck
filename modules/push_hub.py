@@ -22,15 +22,25 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-_EVENT_TYPES = ('done', 'needs_confirm', 'error', 'dots', 'pc_done')
+# remind：长任务运行中/完工/待回答催办等精细提醒；relay：跨会话接力流转通知；
+# action_approval：高危动作待审批；event_trigger：事件触发器巡检通知。
+_EVENT_TYPES = ('done', 'needs_confirm', 'error', 'dots', 'pc_done', 'remind', 'relay',
+                'action_approval', 'event_trigger')
 _LEVELS = ('timeSensitive', 'active', 'passive')
 _FORMATS = ('generic', 'ntfy', 'feishu')
-_DEFAULT_BASE = ''
+_DEFAULT_BASE = os.environ.get('HUB_PUBLIC_BASE_URL', 'https://example.com').rstrip('/')
+_DEFAULT_VAPID_SUBJECT = os.environ.get('HUB_VAPID_SUBJECT', 'mailto:notify@example.com')
 _DEDUP_TTL = 60.0
 _DEDUP_CAPACITY = 512
 _KEYS_SETTING = 'push_vapid_keys'
 _SUBS_SETTING = 'push_subscriptions'
 _CONFIG_SETTING = 'push_config'
+# 长任务默认阈值：30 分钟（半小时），写入时夹紧到 5..240。
+_LONG_TASK_THRESHOLD_DEFAULT = 30
+_LONG_TASK_THRESHOLD_RANGE = (5, 240)
+# 待回答催办默认超时：10 分钟，0 表示关闭；写入时夹紧到 0..120。
+_QUESTION_TIMEOUT_DEFAULT = 10
+_QUESTION_TIMEOUT_RANGE = (0, 120)
 
 
 def _b64u(data: bytes) -> str:
@@ -64,7 +74,7 @@ def generate_vapid_keypair() -> dict[str, str]:
                                 serialization.PrivateFormat.PKCS8,
                                 serialization.NoEncryption()).decode('ascii')
     return {'public_key': _b64u(public), 'private_pem': private,
-            'subject': 'mailto:admin@example.com'}
+            'subject': _DEFAULT_VAPID_SUBJECT}
 
 
 def build_vapid_headers(endpoint: str, vapid_private_pem: str,
@@ -195,6 +205,8 @@ def _mask_url(value: str) -> str:
 def _default_config() -> dict:
     return {'web_push_enabled': True, 'public_base_url': _DEFAULT_BASE,
             'events': {event: True for event in _EVENT_TYPES},
+            'long_task_threshold_min': _LONG_TASK_THRESHOLD_DEFAULT,
+            'question_timeout_min': _QUESTION_TIMEOUT_DEFAULT,
             'bark': {'enabled': False, 'url': '', 'group': 'TailAI', 'sound': '', 'level': 'timeSensitive'},
             'webhook': {'enabled': False, 'url': '', 'secret': '', 'format': 'generic'}}
 
@@ -220,6 +232,13 @@ class PushHubManager:
         for key in ('web_push_enabled', 'public_base_url'):
             if key in saved:
                 config[key] = saved[key]
+        # 长任务提醒阈值：读取路径安全钳位，存量脏数据回退默认值而非报错。
+        config['long_task_threshold_min'] = self._clamp_int_setting(
+            saved.get('long_task_threshold_min'),
+            _LONG_TASK_THRESHOLD_DEFAULT, *_LONG_TASK_THRESHOLD_RANGE)
+        config['question_timeout_min'] = self._clamp_int_setting(
+            saved.get('question_timeout_min'),
+            _QUESTION_TIMEOUT_DEFAULT, *_QUESTION_TIMEOUT_RANGE)
         if isinstance(saved.get('events'), dict):
             config['events'].update({k: v for k, v in saved['events'].items() if k in _EVENT_TYPES})
         for channel in ('bark', 'webhook'):
@@ -253,10 +272,10 @@ class PushHubManager:
         saved = self.db.get_setting(_KEYS_SETTING)
         if isinstance(saved, dict) and saved.get('public_key') and saved.get('private_pem'):
             # 保存时验证完整性，但任何情况下都不回传私钥。
-            build_vapid_headers('https://hub.example.com', saved['private_pem'], saved['public_key'],
-                                saved.get('subject') or 'mailto:admin@example.com', now=0)
+            build_vapid_headers(_DEFAULT_BASE, saved['private_pem'], saved['public_key'],
+                                saved.get('subject') or _DEFAULT_VAPID_SUBJECT, now=0)
             return {'public_key': saved['public_key'],
-                    'subject': saved.get('subject') or 'mailto:admin@example.com'}
+                    'subject': saved.get('subject') or _DEFAULT_VAPID_SUBJECT}
         keys = generate_vapid_keypair()
         self.db.set_setting(_KEYS_SETTING, keys)
         return {'public_key': keys['public_key'], 'subject': keys['subject']}
@@ -271,6 +290,8 @@ class PushHubManager:
         return {'ok': True, 'web_push_ready': bool(keys.get('public_key')),
                 'vapid_public_key': keys['public_key'], 'web_push_enabled': enabled,
                 'public_base_url': config['public_base_url'], 'events': dict(config['events']),
+                'long_task_threshold_min': int(config['long_task_threshold_min']),
+                'question_timeout_min': int(config['question_timeout_min']),
                 'bark': {'enabled': bool(bark['enabled']), 'configured': bool(bark['url']),
                          'url_masked': _mask_url(bark['url']) if bark['url'] else '',
                          'group': str(bark['group'] or ''), 'sound': str(bark['sound'] or ''),
@@ -296,6 +317,35 @@ class PushHubManager:
             raise ValueError(f'{name} 包含非法控制字符')
         return value
 
+    @staticmethod
+    def _clamp_int_setting(value: Any, default: int, low: int, high: int) -> int:
+        """读取路径的整数钳位：非法或越界的存量值回退默认/边界，不抛错。"""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        return max(low, min(high, int(value)))
+
+    @staticmethod
+    def _validated_int_setting(value: Any, name: str, low: int, high: int) -> int:
+        """写入路径的整数校验：必须为整数（布尔除外），越界值夹紧到合法区间。"""
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f'{name} 必须是整数')
+        return max(low, min(high, value))
+
+    def get_reminder_settings(self) -> dict:
+        """返回长任务提醒与待回答催办的全局默认阈值（分钟）。"""
+        config = self._config()
+        return {'long_task_threshold_min': int(config['long_task_threshold_min']),
+                'question_timeout_min': int(config['question_timeout_min'])}
+
+    def update_reminder_settings(self, payload: dict) -> dict:
+        """更新长任务提醒全局阈值；复用 update_config 的校验、钳位与持久化。"""
+        if not isinstance(payload, dict):
+            raise ValueError('配置必须是对象')
+        self.update_config({key: payload[key]
+                            for key in ('long_task_threshold_min', 'question_timeout_min')
+                            if key in payload})
+        return self.get_reminder_settings()
+
     def update_config(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise ValueError('配置必须是对象')
@@ -315,6 +365,12 @@ class PushHubManager:
                     if not isinstance(payload['events'][event], bool):
                         raise ValueError('事件开关必须为布尔值')
                     config['events'][event] = payload['events'][event]
+        if 'long_task_threshold_min' in payload:
+            config['long_task_threshold_min'] = self._validated_int_setting(
+                payload['long_task_threshold_min'], '长任务提醒阈值（分钟）', *_LONG_TASK_THRESHOLD_RANGE)
+        if 'question_timeout_min' in payload:
+            config['question_timeout_min'] = self._validated_int_setting(
+                payload['question_timeout_min'], '待回答催办超时（分钟）', *_QUESTION_TIMEOUT_RANGE)
         for channel in ('bark', 'webhook'):
             if channel not in payload:
                 continue

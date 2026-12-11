@@ -9,14 +9,126 @@
     syncComposerActions();
     const box = $('attachmentList');
     box.replaceChildren();
-    for (const f of files) {
+    files.forEach((f, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button'; btn.className = 'soft-btn';
       btn.textContent = `${f.name} ×`; btn.title = `移除 ${f.name}`;
       if(f.type.startsWith('image/')) {const img=new Image();img.src=previewUrl(f);img.className='file-preview';btn.prepend(img);}
       btn.onclick = () => { if (!sending) { releasePreview(f);encodedFiles.delete(f);files = files.filter(x => x !== f); renderFiles(); } };
       box.append(btn);
-    }
+      // 图片附件追加「标注」入口：保存后原位替换文件，不打乱队列顺序。
+      if(f.type.startsWith('image/') && typeof window!=='undefined' && window.TailAIComposerEnhancements?.openImageAnnotator){
+        const mark=document.createElement('button');
+        mark.type='button';mark.className='soft-btn';mark.textContent='标注';
+        mark.title='打开图片原位圈画标注';mark.setAttribute('data-annotate-file',String(idx));
+        mark.onclick=()=>annotateAttachedImage(idx);
+        box.append(mark);
+      }
+      // 大文本折叠附件追加「展开」入口：一键还原回输入框并移除胶囊。
+      if(typeof f.__tailaiLargePasteText==='string' && typeof window!=='undefined' && window.TailAIComposerEnhancements?.expandPastedAttachment){
+        const expand=document.createElement('button');
+        expand.type='button';expand.className='soft-btn';expand.textContent='展开';
+        expand.title='把折叠的大文本还原回输入框';expand.setAttribute('data-expand-paste',String(idx));
+        expand.onclick=()=>expandLargePasteFile(idx);
+        box.append(expand);
+      }
+    });
+    syncComposerStashControls();
+  }
+
+  // 图片标注保存回调：原位替换附件、释放旧预览并丢弃旧编码缓存。
+  function annotateAttachedImage(idx){
+    if(sending) return;
+    const old=files[idx];
+    const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
+    if(!old || !enh?.openImageAnnotator) return;
+    enh.openImageAnnotator(old, nextFile => {
+      const pos=files.indexOf(old);
+      if(pos<0 || !nextFile) return;
+      files[pos]=nextFile;
+      if(typeof releasePreview==='function') releasePreview(old);
+      encodedFiles.delete(old);
+      renderFiles();
+      showToast('图片标注已应用');
+    });
+  }
+
+  // 大文本折叠附件一键展开：还原到输入框光标处并移除该附件。
+  function expandLargePasteFile(idx){
+    if(sending) return;
+    const file=files[idx];
+    const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
+    const ta=$('promptInput');
+    if(!file || typeof file.__tailaiLargePasteText!=='string' || !enh?.expandPastedAttachment || !ta) return;
+    enh.expandPastedAttachment(file, ta, ()=>{
+      encodedFiles.delete(file);
+      files=files.filter(x=>x!==file);
+      renderFiles();
+      syncComposerActions();
+    });
+  }
+
+  // 大文本粘贴拦截转发：供 90_events_init.js 或粘贴链路一行调用。
+  function handleComposerPasteEnhancement(ev){
+    const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
+    if(!enh || typeof enh.handleLargePaste!=='function') return false;
+    return enh.handleLargePaste(ev, { queueFiles, showToast: text=>showToast(text) });
+  }
+
+  // 暂存作用域：按工作区目录隔离，同目录下跨会话可无损交换恢复。
+  function stashScopeKey(){
+    return 'ws:' + (state.workspaceDir || 'default');
+  }
+
+  // 幂等挂载「暂存 / 草稿栈」内联微图标簇：挂到输入行右上角靠近 #clearDraftText，
+  // 呈现、显隐与角标计数全部由增强模块 mountStashInlineBar 统一管理；附件变化经 renderFiles 间接触发同步。
+  function syncComposerStashControls(){
+    if(typeof document==='undefined') return;
+    const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
+    if(!enh?.stashDraft || !enh.renderStashPopover || typeof enh.mountStashInlineBar!=='function') return;
+    enh.mountStashInlineBar({
+      getTextarea: ()=>$('promptInput'),
+      hasContent: ()=>hasComposerDraft(),
+      getCount: ()=>enh.listStashes ? enh.listStashes(stashScopeKey()).length : 0,
+      onStash: ()=>stashCurrentDraft(),
+      onOpenStack: anchor=>openStashPopover(anchor),
+    });
+  }
+
+  // 暂存当前草稿：文本与引用落入草稿栈，附件转入内存仓，随后清空输入区。
+  function stashCurrentDraft(){
+    const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
+    const ta=$('promptInput');
+    if(!enh?.stashDraft || !ta) return;
+    if(!hasComposerDraft()) return showToast('暂无内容可暂存');
+    enh.stashDraft({ scopeKey: stashScopeKey(), text: ta.value, quotes: cloneQuotes(state.quotes), files: files.slice() });
+    ta.value='';ta.style.height='auto';
+    for(const f of files){ if(typeof releasePreview==='function') releasePreview(f); encodedFiles.delete(f); }
+    files=[];state.quotes=[];
+    storeDraft();renderFiles();renderQuoteTray();syncComposerActions();
+    showToast('草稿已暂存，可点「草稿栈」恢复');
+    ta.focus?.();
+  }
+
+  // 打开草稿栈浮层：当前非空草稿由 popStash 无损压回栈顶，再回填所选条目。
+  function openStashPopover(anchor){
+    const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
+    const ta=$('promptInput');
+    if(!enh?.renderStashPopover || !anchor) return;
+    enh.renderStashPopover(anchor, {
+      scopeKey: stashScopeKey(),
+      getCurrentDraft: ()=> (ta?.value || ''),
+      onRestore: entry => {
+        if(!entry) return;
+        for(const f of files){ if(typeof releasePreview==='function') releasePreview(f); encodedFiles.delete(f); }
+        files=Array.isArray(entry.files)?entry.files.slice():[];
+        state.quotes=Array.isArray(entry.quotes)?cloneQuotes(entry.quotes):[];
+        if(ta){ ta.value=typeof entry.text==='string'?entry.text:''; ta.style.height='auto'; }
+        storeDraft();renderFiles();renderQuoteTray();syncComposerActions();
+        showToast('草稿已恢复');
+        ta?.focus?.();
+      },
+    });
   }
   function queueFiles(added) {
     if (sending) return;
@@ -149,6 +261,9 @@
     const running=isConversationRunning(), draft=hasComposerDraft();
     const pcCloudMode=Boolean(state.activePcSessionId && state.pcTargetMode!=='B');
     const awaiting=!state.activePcSessionId && Boolean(state.activeThread && (state.activeThread.awaiting_input || state.activeThread.pending_question));
+    // 空闲态云端待处理会话（待回答 / 待提问 / 手动待确认 / 推断待确认）：按 Send & Next 模式显示快捷键提示。
+    const pendingCloudIdle=!running && !pcCloudMode && !state.activePcSessionId && Boolean(state.activeThreadId && state.activeThread && (state.activeThread.awaiting_input || state.activeThread.pending_question || state.activeThread.inbox_manual || state.activeThread.inbox_kind==='needs_confirm'));
+    const sendNextMode=pendingCloudIdle?readSendNextMode():'off';
     const send=$('sendBtn'), queue=$('queueBtn'), stop=$('stopBtn'), input=$('promptInput'), hint=$('turnHint');
     const action=runningAction(), copy=runningInputCopy[action], label=pcCloudMode?'转至云端发送':copy.label;
     if(stop) stop.hidden=!running;
@@ -161,12 +276,13 @@
       send.hidden=running && !draft;
       send.classList?.toggle('is-queue',running && !pcCloudMode && action==='queue');
       send.classList?.toggle('is-interrupt',running && !pcCloudMode && action==='interrupt');
-      send.title=running?label+' (Enter)':'发送消息 (Enter)';
+      // 空闲态云端待处理会话按 Send & Next 模式提示快捷键；其余场景保持原样。
+      send.title=running?label+' (Enter)':sendNextMode==='enter'?'发送并切至下一条 (Enter)':sendNextMode==='ctrl_enter'?'发送消息 (Enter · Ctrl+Enter 切下一条)':'发送消息 (Enter)';
       send.setAttribute?.('aria-label',running?label:'发送');
     }
     const icon=$('sendBtnIcon'); if(icon && icon.innerHTML!==ICONS.arrowUp) icon.innerHTML=ICONS.arrowUp;
     if(input) input.placeholder=running?(pcCloudMode?'输入补充指令并直接转云端继续…（Enter 发送）':copy.placeholder):state.activePcSession ?
-      (state.pcTargetMode==='B'?`直接在本机 (${state.activePcSession.workspace_dir || '原目录'}) 运行 Agent 读写代码…`:'输入问题发送，或点上方「立即云端接力 (A)」直接转入云端…'):'输入任务或提问…（输入 / 查看命令）';
+      (state.pcTargetMode==='B'?`直接在本机 (${state.activePcSession.workspace_dir || '原目录'}) 运行 Agent 读写代码…`:'输入问题发送，或点上方「立即云端接力 (A)」直接转入云端…'):sendNextMode==='enter'?'输入回复…（Enter 发送并切下一条，Shift+Enter 换行）':sendNextMode==='ctrl_enter'?'输入回复…（Enter 发送，Ctrl+Enter 发送并切下一条）':'输入任务或提问…（输入 / 查看命令）';
     // 运行结束或压缩状态变化时立即重算提示条，让按钮在「结束后可压缩」与可点击之间即时切换。
     if (typeof renderContextAlertBanner === 'function') renderContextAlertBanner();
     syncInteractiveQuestionDock();
@@ -497,8 +613,8 @@
   // 本机版本的命令参考快照，不包含用户技能；安装包条目也可能受账号、平台和功能开关限制。
   const slashCatalog = {
     "kimi": [
-        "Kimi CLI 1.51.0",
-        "init compact clear yolo afk plan add-dir export import exit help btw version model editor changelog feedback new title sessions task theme web vis upgrade mcp hooks undo fork quit h ? reset release-notes rename resume"
+        "Kimi Code CLI 2.10.0",
+        "yolo auto permission settings plan swarm tower model secondary-model effort provider btw help find new sessions worktree tasks mcp plugins add-dir lab reload reload-tui compact goal init fork title usage status workspace feedback undo editor theme logout login export-md export-debug-zip import-sessions copy web desktop remote-control exit version yes config providers thinking task experiments experimental clear rename disconnect export install-desktop rc quit q h ?"
     ],
     "codex": [
         "Codex CLI 0.128.0",
@@ -527,9 +643,14 @@
         "clear compact copy effort exit export feedback login logout model new permissions plan quit resume skills usage"
     ]
 };
+  // 网页级斜杠命令（等待接力/提醒）：不发给上游 CLI，由 submitComposer 本地分发打开面板。
+  const wrWebCommands = [
+    { name: '/relay', source: 'web', execution: 'wr_relay', description: '跨会话零耗接力：等待其他会话结束后自动继续（支持多路汇合）', aliases: [] },
+    { name: '/remind', source: 'web', execution: 'wr_remind', description: '长任务提醒设置；/remind on|off 切换当前会话跑完推我', aliases: [] },
+  ];
   function slashDriver(){
     const id=state.selectedEngine;
-    return id==='glm' || (id==='kimi' && state.kimiConfig.has_key) ? 'claude' : id;
+    return id==='glm' ? 'claude' : id;
   }
   function nativeNames(){return (slashCatalog[slashDriver()]?.[1] || '').split(' ').filter(Boolean);}
   function lastSlashReply(){return state.messages.findLast(m=>m.role==='assistant' && m.content && m.status!=='streaming');}
@@ -540,7 +661,7 @@
     if(navigation!==epoch) return;
     const text=(data.messages||[]).filter(m=>['assistant','user'].includes(m.role)).map(m=>`## ${m.role==='user'?'用户':'助手'}\n\n${m.content||''}`).join('\n\n');
     const url=URL.createObjectURL(new Blob([text],{type:'text/markdown;charset=utf-8'}));
-    const link=document.createElement('a');link.href=url;link.download=`TailAI-${tid}.md`;
+    const link=document.createElement('a');link.href=url;link.download=`CrewDeck-${tid}.md`;
     document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
     showToast('已导出对话 Markdown');
   }
@@ -552,7 +673,51 @@
     input.value=`请从${source}提炼已确认的约束、适用范围和验证方法，去重后更新本目录 AGENTS.local.md；如需修改 AGENTS.md，请先列出改动并等我确认。`;
     storeDraft();syncComposerActions();input.focus?.();
   }
+  // 弹窗结构样式自注入（幂等）：分层规则头部/底栏与 Worktree 说明卡/前缀胶囊。
+  // app.css 属禁改范围，故沿用 89_composer_enhancements.js 的 injectStyle 模式在 JS 侧补样式；
+  // 颜色全部走站点 CSS 变量并带兜底值适配明暗主题，过渡只含颜色属性并尊重 prefers-reduced-motion。
+  function ensureComposerCmdStyles(){
+    if(typeof document==='undefined') return;
+    const STYLE_ID='tailai-composer-commands-style';
+    let el=document.getElementById(STYLE_ID);
+    if(el) return;
+    el=document.createElement('style');
+    el.id=STYLE_ID;
+    el.textContent=[
+      // —— 分层规则编辑器：头部工具条（左路径胶囊 + 右操作组）与底栏（左 meta + 右主按钮） ——
+      '.wb-editor-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:2px 0 8px}',
+      '.wb-path-pill{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 10px;border:1px solid var(--border,var(--line,#d8dde6));border-radius:999px;background:var(--surface,#fff);color:var(--ink-3,#6b7280);font-size:12px}',
+      '.wb-path-pill svg{flex:none;opacity:.75;color:var(--accent,#4c7dff)}',
+      '.wb-path-pill code{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.wb-head-actions{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.wb-lock-hint{font-size:11px;color:var(--accent,#4c7dff);opacity:.85}',
+      '.wb-editor-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px}',
+      '.wb-foot-meta{font-size:11px;color:var(--ink-3,#6b7280);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      // —— Worktree 弹窗：说明卡 + 内嵌前缀标识的输入容器 + 前缀快捷胶囊 ——
+      '.wt-intro-card{display:flex;align-items:flex-start;gap:9px;padding:9px 12px;margin:0 0 4px;border:1px solid var(--border,var(--line,#d8dde6));border-radius:10px;background:var(--surface,#fff);color:var(--ink-2,#4a5060)}',
+      '.wt-intro-card svg{flex:none;margin-top:1px;color:var(--accent,#4c7dff);opacity:.8}',
+      '.wt-intro-card p{margin:0;font-size:12px;line-height:1.55}',
+      '.wt-input-wrap{position:relative;display:block;margin-top:2px}',
+      '.wt-input-wrap .clean-input{padding-left:54px}',
+      '.wt-input-prefix{position:absolute;left:12px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;font-size:11px;color:var(--ink-3,#6b7280);pointer-events:none}',
+      '.wt-input-prefix::after{content:"";width:1px;height:14px;background:var(--border,var(--line,#d8dde6));margin-left:6px}',
+      '.wt-prefix-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px}',
+      '.wt-chip{font-size:11px;padding:3px 11px;border:1px solid var(--border,var(--line,#d8dde6));border-radius:999px;background:transparent;color:var(--ink-3,#6b7280);cursor:pointer;transition:border-color .15s ease,color .15s ease,background-color .15s ease}',
+      '.wt-chip:hover{border-color:var(--accent,#4c7dff);color:var(--accent,#4c7dff);background:var(--accent-soft,rgba(76,125,255,.08))}',
+      // 无障碍：偏好减少动效时关闭胶囊过渡
+      '@media (prefers-reduced-motion:reduce){.wt-chip,.wb-path-pill{transition:none!important}}'
+    ].join('\n');
+    document.head.appendChild(el);
+  }
+  // 24 小时制本地时间格式：YYYY-MM-DD HH:mm:ss（补零，绝无 AM/PM 英文时段）
+  function formatDateTime24(ms){
+    const d=new Date(ms), p=n=>String(n).padStart(2,'0');
+    return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+  }
+  // 分层规则编辑器的路径胶囊微图标（单色线性文件图标）
+  const RULES_PATH_ICON='<svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8l-5-5Z"/><path d="M14 3v5h5"/></svg>';
   async function openRulesSheet(initialTab='workspace'){
+    ensureComposerCmdStyles();
     if(state.activePcSessionId) return showToast('请选择云端工作区');
     const dir=state.workspaceDir;
     openSheet('分层规则','<section id="rulesPane">正在读取规则…</section>',true);
@@ -568,12 +733,14 @@
       const stamp=local?ws.local_supplement_updated_at:doc.updated_at;
       const lockTools=global?'':
         `<button type="button" class="soft-btn is-sm" data-rule-lock-toggle aria-pressed="${locked}">${locked?'已锁定独立规则':'锁定独立规则'}</button>${locked?'<span class="wb-lock-hint">不受全局规则覆盖</span>':''}`;
+      const convertTools=global?'':local?'<button type="button" class="soft-btn is-sm" data-convert="dedicated">转为独立 AGENTS.md</button>':locked?'':'<button type="button" class="soft-btn is-sm" data-convert="inherit_global">恢复继承全局规则</button>';
       pane.innerHTML=`<div class="seg-tabs is-two"><button type="button" class="seg-tab ${global?'':'is-active'}" data-scope="workspace">当前工作区规则</button><button type="button" class="seg-tab ${global?'is-active':''}" data-scope="global">全局总规则</button></div>
-        <p class="quota-note">${global?'修改将同步作用于 Gemini / Codex / Claude / GLM / Kimi / WorkBuddy 及所有继承目录，保存自动留存历史备份。':ws.mode==='inherited'?'当前目录继承全局 AGENTS.md 真源；以下仅编辑本目录附加补充规则。':local?'本目录尚无主规则，可先添加补充规则。':'当前目录使用独立 AGENTS.md。'}</p>
-        <div class="wb-tools"><code class="mono">${escapeHtml(local?ws.local_supplement_path:doc.path)}</code>${lockTools}${global?'':local?'<button type="button" class="soft-btn is-sm" data-convert="dedicated">转为独立 AGENTS.md</button>':locked?'':'<button type="button" class="soft-btn is-sm" data-convert="inherit_global">恢复继承全局规则</button>'}</div>
-        <textarea class="wb-editor clean-input" maxlength="128000" aria-label="规则正文"></textarea><div class="wb-tools"><button type="button" class="solid-btn" data-save>保存规则</button><output></output></div>`;
+        <p class="quota-note">${global?'修改将同步作用于 Gemini / Codex / Claude / GLM / Kimi（含 .kimi-code/AGENTS.md）/ WorkBuddy 及所有继承目录，保存自动留存历史备份。':ws.mode==='inherited'?'当前目录继承全局 AGENTS.md 真源；以下仅编辑本目录附加补充规则。':local?'本目录尚无主规则，可先添加补充规则。':'当前目录使用独立 AGENTS.md。'}</p>
+        <div class="wb-editor-head"><span class="wb-path-pill">${RULES_PATH_ICON}<code class="mono">${escapeHtml(local?ws.local_supplement_path:doc.path)}</code></span><span class="wb-head-actions">${lockTools}${convertTools}</span></div>
+        <textarea class="wb-editor clean-input" maxlength="128000" aria-label="规则正文"></textarea>
+        <div class="wb-editor-foot"><output class="wb-foot-meta"></output><button type="button" class="solid-btn" data-save>保存规则</button></div>`;
       const editor=pane.querySelector('textarea'), status=pane.querySelector('output');editor.value=content||'';
-      const report=()=>{status.textContent=`${editor.value.length} 字符 · ${stamp?new Date(stamp*1000).toLocaleString():'尚未修改'}${bundle.backup_path?' · 备份：'+bundle.backup_path.split('/').pop():''}`;};report();editor.oninput=report;
+      const report=()=>{status.textContent=`${editor.value.length} 字符 · ${stamp?'更新于 '+formatDateTime24(stamp*1000):'尚未修改'}${bundle.backup_path?' · 备份：'+bundle.backup_path.split('/').pop():''}`;};report();editor.oninput=report;
       pane.onclick=async event=>{
         const button=event.target.closest('button');if(!button || pane.dataset.busy) return;
         if(button.dataset.scope){
@@ -693,14 +860,57 @@
     for(const row of pane.querySelectorAll('.diff-tree [data-review],[data-diff-file]'))row.hidden=!(row.dataset.review??row.dataset.diffFile).toLowerCase().includes(term);
     for(const dir of pane.querySelectorAll('[data-diff-dir]'))dir.hidden=!dir.querySelector('[data-review]:not([hidden])');
   }
+  // ---- PURE-HELPERS-BEGIN ----
+  // 纯函数：构造 git-diff 请求 URL。workspace_dir 恒带；有云端会话就带 thread_id；仅本轮模式追加 only_turn=1。
+  function buildDiffSheetUrl(dir, opts){
+    const o=opts||{};
+    const params=['workspace_dir='+encodeURIComponent(dir||'')];
+    if(o.threadId)params.push('thread_id='+encodeURIComponent(String(o.threadId)));
+    if(o.onlyTurn)params.push('only_turn=1');
+    if(o.targetFile)params.push('file='+encodeURIComponent(o.targetFile));
+    return '/api/workspaces/git-diff?'+params.join('&');
+  }
+  // 纯函数：归一化 Send & Next 模式。仅 enter / ctrl_enter / off 有效，空值或非法值一律回退默认 enter。
+  function normalizeSendNextMode(raw){
+    return raw==='enter'||raw==='ctrl_enter'||raw==='off'?raw:'enter';
+  }
+  // 纯函数：Send & Next 判定。enter 模式下普通 Enter 与 Ctrl/Cmd+Enter 均可触发；ctrl_enter 模式仅 Ctrl/Cmd+Enter。
+  function sendNextJumpDecision(event, ctx){
+    const c=ctx||{};
+    const mode=normalizeSendNextMode(c.mode);
+    if(mode==='off') return false;
+    if(!event || event.key!=='Enter' || event.shiftKey || event.altKey) return false;
+    if(mode==='ctrl_enter' && !(event.metaKey || event.ctrlKey)) return false;
+    if(c.isPcSession) return false;
+    if(!c.hasDraft) return false;
+    if(!c.threadId || !c.thread) return false;
+    const thread=c.thread;
+    return Boolean(thread.awaiting_input || thread.pending_question || thread.inbox_manual || thread.inbox_kind==='needs_confirm');
+  }
+  // ---- PURE-HELPERS-END ----
+  // 「全部未提交 / 仅看本轮改动」筛选模式；模块级记忆，切换后重新拉取差异。
+  let diffFilterMode='all';
   async function openDiffSheet(targetFile=''){
     const dir=state.workspaceDir;openSheet('Git 改动审查','<section id="diffPane">正在读取差异…</section>',true);
     const pane=$('diffPane');if(!pane)return;
-    try{const result=await apiFetch(workspaceApi('/api/workspaces/git-diff',dir)+'&file='+encodeURIComponent(targetFile));
+    try{const result=await apiFetch(buildDiffSheetUrl(dir,{
+        targetFile,
+        threadId:state.activeThreadId && !state.activePcSessionId ? state.activeThreadId : '',
+        onlyTurn:diffFilterMode==='turn',
+      }));
       if(!result.is_git){pane.textContent='当前工作区不是 Git 仓库';return;}
       pane.innerHTML=renderDiffView(result,{targetFile});
       // 渲染 Git 差异后接入行内批注能力，按工作区目录隔离批注作用域。
       window.DiffAnnotations?.enhanceDiffPane?.(pane, { scopeKey: 'git:' + dir, dir });
+      // 挂载「全部未提交 / 仅看本轮改动」切换条；切换后按新模式重新拉取差异。
+      const turnCount=Number(result.turn_files_count)||0;
+      window.DiffAnnotations?.mountTurnFilterBar?.(pane,{
+        mode:diffFilterMode,
+        turnFilesCount:turnCount,
+        allFilesCount:(result.files||[]).length,
+        hasTurnData:turnCount>0,
+        onChange:mode=>{diffFilterMode=mode==='turn'?'turn':'all';openDiffSheet(targetFile);},
+      });
       pane.oninput=event=>{if(event.target.matches('[data-diff-filter]'))filterDiffView(pane,event.target.value);};
       pane.onclick=event=>{
         const button=event.target.closest('button');if(!button)return;
@@ -710,10 +920,21 @@
       };
     }catch(error){pane.textContent=error.message;}
   }
+  // Worktree 弹窗说明卡的单色线性分支图标
+  const WORKTREE_INTRO_ICON='<svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" fill="none" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 7.5v9M8.5 5h5a3 3 0 0 1 3 3v1.5M13.5 12H12a4 4 0 0 0-4 4v.5"/></svg>';
   function openWorktree(){
+    ensureComposerCmdStyles();
     const dir=state.workspaceDir;
-    openSheet('新建隔离分支对话 (Worktree)',`<form id="worktreeCreateForm" class="custom-form-box"><p class="quota-note">在独立 Git Worktree 目录中新建分支会话，避免污染当前工作区改动。</p><label class="field-label" for="worktreeLabelInp">分支简短标识（可选，留空自动命名）</label><input id="worktreeLabelInp" class="clean-input mono" maxlength="48" placeholder="例如：feat-cache / fix-ui" autocomplete="off"><div class="quota-actions"><button type="button" class="soft-btn" id="worktreeCancelBtn">取消</button><button type="submit" class="solid-btn" id="worktreeSubmitBtn">创建并进入对话</button></div></form>`);
+    openSheet('新建隔离分支对话 (Worktree)',`<form id="worktreeCreateForm" class="custom-form-box"><div class="wt-intro-card">${WORKTREE_INTRO_ICON}<p>在独立 Git Worktree 目录中新建分支会话，与当前工作区改动完全隔离，互不污染。</p></div><label class="field-label" for="worktreeLabelInp">分支简短标识（可选，留空自动命名）</label><div class="wt-input-wrap"><span class="wt-input-prefix mono" aria-hidden="true">分支</span><input id="worktreeLabelInp" class="clean-input mono" maxlength="48" placeholder="例如：feat-cache / fix-ui" autocomplete="off"></div><div class="wt-prefix-chips" role="group" aria-label="常用分支前缀"><button type="button" class="wt-chip mono" data-wt-prefix="feat-">feat-</button><button type="button" class="wt-chip mono" data-wt-prefix="fix-">fix-</button><button type="button" class="wt-chip mono" data-wt-prefix="chore-">chore-</button></div><div class="quota-actions"><button type="button" class="soft-btn" id="worktreeCancelBtn">取消</button><button type="submit" class="solid-btn" id="worktreeSubmitBtn">创建并进入对话</button></div></form>`);
     const form=$('worktreeCreateForm'), input=$('worktreeLabelInp'), cancel=$('worktreeCancelBtn'), submit=$('worktreeSubmitBtn');
+    // 常用前缀微胶囊：点击把前缀填入输入框并聚焦；已输入的正文保留，仅替换旧前缀。
+    for(const chip of (form?.querySelectorAll('[data-wt-prefix]')||[])){
+      chip.onclick=()=>{
+        if(!input) return;
+        input.value=(chip.dataset.wtPrefix||'')+input.value.replace(/^(?:feat-|fix-|chore-)/,'');
+        input.focus();
+      };
+    }
     input?.focus();
     if(cancel) cancel.onclick=()=>closeSheet();
     if(form) form.onsubmit=async event=>{
@@ -725,6 +946,115 @@
         showToast('已创建隔离 Worktree 分支');
       }catch(error){if(submit) submit.disabled=false;showToast(error.message);}
     };
+  }
+  // —— /relay 与 /remind 网页级命令实现：调用 window.TailAIWaitRelay 打开接力弹窗或提醒面板 ——
+  // 收集当前编辑器已选配置，作为空白新对话创建接力时的 draftConfig；
+  // 字段口径与后端 POST /api/relays 的 create_target 入参完全一致。
+  function wrRelayDraftConfig(){
+    return {
+      workspace_dir: state.workspaceDir || '',
+      engine: state.selectedEngine || '',
+      model: state.selectedModel || '',
+      reasoning_effort: state.selectedEffort || '',
+      permission_mode: state.permissionMode || '',
+      exit_mode: state.selectedExit || '',
+    };
+  }
+  // 接力保存后的内存态同步：优先走 91 导出的 applySavedRelayToState 契约方法；
+  // 模块暂未提供时本地兜底合并（upsert 新会话行并挂 waiting_relay），保证提交后侧栏徽标零延迟可见。
+  function wrApplyRelaySavedMemory(savedRelay, newThread, explicitTargetId){
+    const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
+    let handled = false;
+    if (relay && typeof relay.applySavedRelayToState === 'function') {
+      try { relay.applySavedRelayToState(state, savedRelay, newThread, explicitTargetId); handled = true; }
+      catch (_) { handled = false; }
+    }
+    if (!handled) {
+      const targetId = String(explicitTargetId || savedRelay?.target_thread_id || newThread?.id || '');
+      if (savedRelay && typeof savedRelay === 'object' && targetId) {
+        const row = state.threads.find(item => String(item.id) === targetId) || null;
+        if (row) row.waiting_relay = Object.assign({}, row.waiting_relay || {}, savedRelay);
+        if (state.activeThread && String(state.activeThread.id) === targetId) {
+          state.activeThread.waiting_relay = Object.assign({}, state.activeThread.waiting_relay || {}, savedRelay);
+        }
+      }
+      if (newThread && newThread.id != null) {
+        const nid = String(newThread.id);
+        const index = state.threads.findIndex(item => String(item.id) === nid);
+        if (index < 0) state.threads.unshift(newThread);
+        else state.threads[index] = Object.assign({}, state.threads[index], newThread);
+        if (state.activeThreadId === nid) state.activeThread = Object.assign({}, state.activeThread || {}, newThread);
+      }
+    }
+    // 返回了新建下游会话（from_upstream 或空白新对话 create_target）时立即切入。
+    if (newThread && newThread.id != null) void selectThread(newThread.id, true);
+    renderThreads();
+    syncControlsUI();
+  }
+  // 提醒开关切换后的内存态同步：优先走 91 导出的 applyReminderToState 契约方法；
+  // 缺失时本地兜底写入 push_when_done 开关，随后刷新侧栏徽标与状态条。
+  function wrApplyReminderMemory(threadId, pushWhenDone){
+    const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
+    const tid = String(threadId == null ? '' : threadId);
+    const pushOn = pushWhenDone === true;
+    let handled = false;
+    if (relay && typeof relay.applyReminderToState === 'function') {
+      try { relay.applyReminderToState(state, tid, pushOn); handled = true; }
+      catch (_) { handled = false; }
+    }
+    if (!handled && tid) {
+      for (const row of [state.threads.find(item => String(item.id) === tid),
+        state.activeThread && String(state.activeThread.id) === tid ? state.activeThread : null]) {
+        if (!row) continue;
+        row.push_when_done = pushOn;
+        if (row.reminder && typeof row.reminder === 'object') row.reminder.push_when_done = pushOn;
+      }
+    }
+    renderThreads();
+    syncControlsUI();
+  }
+  // /relay：已有空闲云端会话时为其配置接力（for_target）；运行/压缩中时按「完成后接力到新会话」打开（from_upstream）；
+  // 空白新对话（无 activeThread 或 id 为空）以目标视角打开，附带 draftConfig 与 create_target 标记，由后端新建目标会话。
+  function openWaitRelaySlash(){
+    const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
+    if (!relay || typeof relay.openRelayModal !== 'function') return showToast('接力模块尚未加载，请稍后重试');
+    if (state.activePcSessionId) return showToast('接力仅支持云端会话');
+    const thread = (state.activeThread && state.activeThread.id) ? state.activeThread
+      : (state.threads.find(t => t.id === state.activeThreadId) || null);
+    const hooks = { getThreads: () => state.threads, onToast: (text) => showToast(text) };
+    if (thread && (thread.running || thread.compacting)) {
+      relay.openRelayModal({ mode: 'from_upstream', upstreamThread: thread, threads: state.threads, apiFetch, showToast, hooks,
+        onSaved: (savedRelay, newThread) => {
+          // 立即合并内存态；waiting_relay 必须挂下游目标行，explicitTargetId 传空串，
+          // 由 savedRelay.target_thread_id 解析目标，绝不能传上游 thread.id 以免徽标挂错且无法清理。
+          wrApplyRelaySavedMemory(savedRelay, newThread, '');
+        } });
+    } else {
+      const opts = { mode: 'for_target', targetThread: thread, threads: state.threads, apiFetch, showToast, hooks,
+        onSaved: (savedRelay, newThread) => {
+          wrApplyRelaySavedMemory(savedRelay, newThread, thread ? thread.id : '');
+        } };
+      if (!thread) { opts.draftConfig = wrRelayDraftConfig(); opts.create_target = true; opts.createTarget = true; }
+      relay.openRelayModal(opts);
+    }
+  }
+  // /remind：on|off 切换当前云端会话「跑完推我」（切换后立即同步内存态并刷新侧栏与状态条）；
+  // 无参数直接打开全局提醒设置弹窗（长任务默认 30 分钟）。
+  function openWaitRemindSlash(args){
+    const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
+    if (!relay || typeof relay.openReminderSettingsModal !== 'function') return showToast('提醒模块尚未加载，请稍后重试');
+    const arg = String(args || '').trim().toLowerCase();
+    if (arg !== 'on' && arg !== 'off') return void relay.openReminderSettingsModal({ apiFetch, showToast });
+    if (state.activePcSessionId || !state.activeThreadId) return showToast('请先打开一个云端会话再切换推送');
+    if (typeof relay.togglePushWhenDone !== 'function') return showToast('提醒模块尚未加载，请稍后重试');
+    const thread = (state.activeThread && state.activeThread.id) ? state.activeThread
+      : (state.threads.find(t => t.id === state.activeThreadId) || null);
+    const pushOn = Boolean(thread && (thread.push_when_done === true || thread?.reminder?.push_when_done === true));
+    if ((arg === 'on') === pushOn) return showToast(arg === 'on' ? '当前会话已开启「跑完推我」' : '当前会话未开启「跑完推我」');
+    void relay.togglePushWhenDone(state.activeThreadId, pushOn, { apiFetch, showToast,
+      // 切换受理后立即合并内存态（优走 91 契约方法），侧栏铃铛徽标零延迟刷新。
+      onChanged: (finalVal, tid) => { wrApplyReminderMemory(tid, finalVal === true); },
+      onRefresh: () => { renderThreads(); syncControlsUI(); } });
   }
   const savedCloud=()=>Boolean(state.activeThreadId && !state.activePcSessionId);
   // 与后端一致的官方上游目录；动态发现不可用时才使用本地回退，不混入网页动作或终端占位项。
@@ -763,8 +1093,54 @@
       ['goal', '持续执行，直到指定目标完全达成。']
     ],
     kimi: [
-      ['init', '初始化当前工作区上下文引导。'],
-      ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact']
+      ['yolo', '按需询问：常规编辑与命令自动执行，风险操作、提问与计划仍会确认。'],
+      ['auto', '永不询问：全部自动执行，仅计划模式中的计划等待审核。'],
+      ['permission', '选择权限模式。'],
+      ['settings', '打开终端界面设置。'],
+      ['plan', '切换计划模式。'],
+      ['swarm', '切换集群模式，或以集群模式执行单个任务。'],
+      ['tower', '查看 Tower 状态、切换 Tower 模式或指定基础分支启用。'],
+      ['model', '切换大语言模型。'],
+      ['secondary-model', '配置子智能体使用的次要模型。'],
+      ['effort', '切换思考强度。'],
+      ['provider', '管理 AI 提供商（添加、删除或刷新）。'],
+      ['btw', '向分叉的侧边智能体提问。'],
+      ['help', '显示可用命令与快捷键。'],
+      ['find', '搜索会话内容。'],
+      ['new', '在当前环境开始新会话。'],
+      ['clear', '开始新会话（new 的别名）。'],
+      ['sessions', '浏览并恢复历史会话。'],
+      ['worktree', '打开、创建或删除当前仓库的 worktree。'],
+      ['tasks', '浏览后台任务与运行中的前台智能体。'],
+      ['mcp', '显示 MCP 服务器状态。'],
+      ['plugins', '管理插件。'],
+      ['add-dir', '添加或列出额外工作区目录。'],
+      ['lab', '打开实验室管理 Beta 与实验功能。'],
+      ['reload', '重新加载会话并应用 config.toml 与 tui.toml 设置。'],
+      ['reload-tui', '仅重新加载 tui.toml 界面设置。'],
+      ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact'],
+      ['goal', '启动或管理自主目标。'],
+      ['init', '分析代码库并生成 AGENTS.md。'],
+      ['fork', '将当前会话分叉为副本且不切换过去。'],
+      ['title', '设置或显示会话标题。'],
+      ['usage', '显示会话 Token、上下文窗口与套餐配额。'],
+      ['status', '显示当前会话与运行时状态。'],
+      ['workspace', '切换个人或企业工作区。'],
+      ['feedback', '发送反馈帮助改进 Kimi Code。'],
+      ['undo', '撤回最近一次提问。'],
+      ['editor', '设置 Ctrl-G 使用的外部编辑器。'],
+      ['theme', '设置终端界面主题。'],
+      ['logout', '退出已配置的提供商。'],
+      ['login', '选择平台并完成认证。'],
+      ['export-md', '将当前会话导出为 Markdown 文件。'],
+      ['export-debug-zip', '将当前会话导出为调试 ZIP 压缩包。'],
+      ['import-sessions', '导入近期 Claude Code 与 Codex 会话。'],
+      ['copy', '复制最近一条助手消息。'],
+      ['web', '启动新服务器并在 Web 界面打开当前会话。'],
+      ['desktop', '在浏览器中打开 Kimi Code 桌面应用页面。'],
+      ['remote-control', '通过 Kimi Remote Control 打开当前会话。'],
+      ['exit', '退出应用。'],
+      ['version', '显示版本信息。']
     ],
     droid: [
       ['review', '审查当前工作区的代码变更。'],
@@ -811,6 +1187,8 @@
     }
     const compact=rows.find(row=>row.name==='/compact');
     if(compact && !compact.aliases.includes('/compress'))compact.aliases.push('/compress');
+    // 追加 /relay 与 /remind 网页级命令：同名去重，避免与后端目录未来条目冲突。
+    rows=[...rows,...wrWebCommands.filter(row=>!rows.some(item=>item.name===row.name))];
     return {rows,live:Array.isArray(live?.commands)?live:null,driver};
   }
   function slashReason(row){
@@ -889,8 +1267,9 @@
         const visibleName=name.replace(/^\//,'');
         return `<button type="button" tabindex="-1" role="option" id="slash-opt-${index}" data-slash="${escapeHtml(name)}" aria-selected="${index===slashIndex}">${slashIcon(name)}<strong>${escapeHtml(visibleName)}</strong><span title="${escapeHtml(hint)}">${escapeHtml(hint)}</span></button>`;
       }).join('');
-      // 鼠标点击只补全参数；阻止冒泡以兼容旧菜单监听器传入的 Enter 语义。
-      for(const button of menu.querySelectorAll?.('[data-slash]')||[])button.onclick=event=>{event.stopPropagation();acceptSlash(button.dataset.slash,false);};
+      // 鼠标点击：网页级 /relay 与 /remind 直接弹窗（viaClick=true），其余命令仍只补全参数；
+      // 阻止冒泡以兼容旧菜单监听器传入的 Enter 语义。
+      for(const button of menu.querySelectorAll?.('[data-slash]')||[])button.onclick=event=>{event.stopPropagation();acceptSlash(button.dataset.slash,false,true);};
     }
     if(slashItems.length)input.setAttribute?.('aria-activedescendant',`slash-opt-${slashIndex}`);
     else input.removeAttribute?.('aria-activedescendant');
@@ -941,7 +1320,7 @@
     drawSuggestions();
     if(!reset && document.activeElement===input) document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});
   }
-  function acceptSlash(name,fromEnter=false){
+  function acceptSlash(name,fromEnter=false,viaClick=false){
     const input=$('promptInput');if(!input)return;
     if(mentionKey){
       const token=mentionAt(input), choice=slashItems.find(row=>row[0]===name);
@@ -959,6 +1338,17 @@
     if(fromEnter===true && compactOnly && !prefix && savedCloud() && !isConversationRunning()){
       input.value=canonicalName;
       return submitComposer();
+    }
+    // 网页级 /relay 与 /remind：回车或点击菜单命中时直接关闭菜单、清掉行尾斜杠触发词并立即打开
+    // 对应弹窗，不再要求二次回车；Tab 补全路径（fromEnter 与 viaClick 均为假）保持原补全行为。
+    const wrRow=wrWebCommands.find(row=>row.name===canonicalName || (row.aliases||[]).includes(canonicalName));
+    if(wrRow && (fromEnter===true || viaClick===true)){
+      input.value=prefix;
+      if(input.style) input.style.height='auto';
+      hideSlashMenu();storeDraft();syncComposerActions();
+      if(wrRow.execution==='wr_relay') openWaitRelaySlash();
+      else openWaitRemindSlash('');
+      return;
     }
     input.value=prefix+canonicalName+' ';
     const caret=input.value.length;
@@ -1068,6 +1458,36 @@
     const soft=window.visualViewport && innerHeight-window.visualViewport.height>120;
     return (event.ctrlKey || event.metaKey || pointerKind==='mouse' || (ipad && !soft && event.code==='Enter') || localStorage.getItem('tailai:enter')==='on');
   }
+  // 局部安全读取 Send & Next 模式：优先 A 路设置读取器，缺失时回退 localStorage 并经纯函数归一化。
+  // 注意：不得命名为 getSendNextMode，避免与 40_settings_history.js 同 IIFE 内的同名读取器冲突。
+  function readSendNextMode(){
+    if(typeof getSendNextMode==='function'){try{return normalizeSendNextMode(getSendNextMode());}catch(_){return 'enter';}}
+    try{return normalizeSendNextMode(localStorage.getItem('tailai:send_next_mode'));}catch(_){return 'enter';}
+  }
+  // Send & Next 判定包装：把当前会话状态与用户模式注入纯函数，便于单测覆盖判定逻辑。
+  function shouldJumpNextAfterSend(event){
+    return sendNextJumpDecision(event,{
+      mode:readSendNextMode(),
+      threadId:state.activeThreadId,
+      thread:state.activeThread,
+      hasDraft:hasComposerDraft(),
+      isPcSession:Boolean(state.activePcSessionId),
+    });
+  }
+  // 发送完成后异步跳到下一条待处理会话；仅在发送被服务端受理且草稿未回填、用户未手动切走时触发。
+  const SEND_NEXT_JUMP_DELAY_MS=150;
+  function sendWithJumpNext(){
+    const curTid=state.activeThreadId;
+    const startNav=typeof navigation==='number'?navigation:0;
+    const stillHere=()=>state.activeThreadId===curTid&&(typeof navigation!=='number'||navigation===startNav);
+    return Promise.resolve(sendOrStop()).then((accepted)=>{
+      if(accepted!==true||hasComposerDraft()||!stillHere())return;
+      const triage=window.TailAISidebarTriage;
+      if(triage&&typeof triage.jumpToNextPendingTriage==='function'){
+        void triage.jumpToNextPendingTriage(curTid,{delayMs:SEND_NEXT_JUMP_DELAY_MS,sentNotice:true,toastMs:1000,guard:stillHere});
+      }
+    });
+  }
   function composerKeydown(event){
     if(composing || event.isComposing || event.keyCode===229) return;
     if(isConversationRunning() && !(state.activePcSessionId && state.pcTargetMode!=='B') && hasComposerDraft() && event.key==='Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey){
@@ -1076,32 +1496,39 @@
     if(slashKeys(event)) return;
     if(event.key!=='Enter' || event.shiftKey || event.altKey) return;
     if(!enterSubmits(event))return;
-    if(isConversationRunning()){event.preventDefault();if(hasComposerDraft())return sendOrStop();return;}
+    const jumpNext=shouldJumpNextAfterSend(event);
+    if(isConversationRunning()){event.preventDefault();if(hasComposerDraft())return jumpNext?sendWithJumpNext():sendOrStop();return;}
     event.preventDefault();
-    return sendOrStop();
+    return jumpNext?sendWithJumpNext():sendOrStop();
   }
 
+  // 返回值约定：请求真正被服务端受理且正常结束返回 true；校验拦截 / 本地网页命令 / 异常一律返回 false，
+  // 供 sendWithJumpNext 判断是否跳转下一条，避免失败或本地命令误触发跳转。
   async function submitComposer(mode) {
-    if (loadingConversation || sending) return;
+    if (loadingConversation || sending) return false;
 
     const ta = $('promptInput');
     const originalDraft = ta.value, rawDraft = originalDraft.trim();
     const batch = files.slice();
     const activeQuotes = cloneQuotes(state.quotes);
-    if (!rawDraft && !batch.length && !activeQuotes.length) return;
+    if (!rawDraft && !batch.length && !activeQuotes.length) return false;
 
     const ref=activeQuotes.find(q=>q.threadId), snippets=activeQuotes.filter(q=>!q.threadId);
-    if(ref && (!state.threadHistoryEnabled || state.activePcSessionId)){showToast('当前会话不支持云端引用');return;}
+    if(ref && (!state.threadHistoryEnabled || state.activePcSessionId)){showToast('当前会话不支持云端引用');return false;}
     let nativeSlash=false, draft=rawDraft;
     if(!batch.length && !activeQuotes.length && rawDraft.startsWith('/')){
       const token=rawDraft.split(/\s+/,1)[0], args=rawDraft.slice(token.length).trim();
       const rows=slashDirectory().rows, matches=name=>name.toLowerCase()===token.toLowerCase();
       const row=rows.find(item=>matches(item.name)) || rows.find(item=>item.aliases.some(matches));
+      // 网页级动作命令：/relay 与 /remind 不进入上游 CLI，本地直接打开接力弹窗或提醒面板。
+      if(row?.execution==='wr_relay'){ta.value='';ta.style.height='auto';hideSlashMenu();storeDraft();syncComposerActions();openWaitRelaySlash();return false;}
+      if(row?.execution==='wr_remind'){ta.value='';ta.style.height='auto';hideSlashMenu();storeDraft();syncComposerActions();openWaitRemindSlash(args);return false;}
       // 压缩保留完整原生状态条、进度与结果合并逻辑，且仅在提交时检查可用状态。
       if(row?.execution==='native_compact'){
         const reason=slashReason(row);if(reason)return showToast(reason);
         ta.value='';ta.style.height='auto';hideSlashMenu();storeDraft();syncComposerActions();
-        return compactFromComposer(args);
+        void compactFromComposer(args);
+        return false;
       }
       const nativeDriver=Boolean(upstreamFallback[slashDriver()]) || ['pi','deepseek','muse','openclaw'].includes(slashDriver());
       nativeSlash=Boolean(row) || (nativeDriver && /^\/[a-zA-Z0-9][\w:-]{0,95}$/u.test(token));
@@ -1119,12 +1546,12 @@
     const targetId = state.activeThreadId;
     // 已有空闲会话且长连接仍处于 OPEN 态时，发送全程复用该连接。
     const reuseOpenThreadWs = !mode && !state.activePcSessionId && target !== 'new' && Boolean(state.threadWs && state.threadWs.readyState === 1);
-    if(mode && !state.turnControls){showToast('服务升级后可在运行中发送，草稿已保留');return;}
+    if(mode && !state.turnControls){showToast('服务升级后可在运行中发送，草稿已保留');return false;}
     const origin=draftKey(), epoch=navigation, pair=mode?[]:waitingPair(text,batch);
     const pcWasRunning = Boolean(state.activePcSessionId && (state.activePcSession?.running || state.messages.some((m) => m.status === 'streaming')));
     const pcActiveTurnId = state.activePcSession?.active_turn_id;
-    if(state.activePcSessionId && state.pcTargetMode==='B' && !(primaryPcHost()?.mode==='B' && primaryPcHost()?.ws_connected)){openPcControlSheet(true);return;}
-    if(mode && state.activePcSessionId && state.pcTargetMode!=='B'){showToast('请先切换至本机模式 B 后再续发');return;}
+    if(state.activePcSessionId && state.pcTargetMode==='B' && !(primaryPcHost()?.mode==='B' && primaryPcHost()?.ws_connected)){openPcControlSheet(true);return false;}
+    if(mode && state.activePcSessionId && state.pcTargetMode!=='B'){showToast('请先切换至本机模式 B 后再续发');return false;}
     if(!mode){if(state.activePcSessionId) closePcSessionWs();else if (!reuseOpenThreadWs) connectThreadWs(null);
       state.messages.push(...pair);renderStream();scrollBottom(true);}
     // 通过全部前置校验后立即让出隧道带宽，远端偏好同步延后到发送收尾。
@@ -1195,7 +1622,7 @@
             state.quotes = activeQuotes;
             files=batch;renderFiles();storeDraft();renderQuoteTray();
             openPcControlSheet(true);
-            return;
+            return false;
           }
           const execRes = await apiFetch(`/api/pc/sessions/${encodeURIComponent(pcsid)}/exec`, {
             method: 'POST',
@@ -1209,16 +1636,16 @@
             })
           });
           accepted=true;
-          if(epoch!==navigation)return;
-          if(execRes.queued){Object.assign(state.activePcSession,execRes);renderQueueTray();showToast('已排队');return;}
-          if(mode){state.activePcSession=execRes.session;mergeTurn(execRes);connectPcSessionWs(pcsid);return;}
+          if(epoch!==navigation)return true;
+          if(execRes.queued){Object.assign(state.activePcSession,execRes);renderQueueTray();showToast('已排队');return true;}
+          if(mode){state.activePcSession=execRes.session;mergeTurn(execRes);connectPcSessionWs(pcsid);return true;}
           state.activePcSession = Object.assign(execRes.session, { running: true });
           bindPair(pair,execRes);connectPcSessionWs(pcsid);
           renderThreads();
           renderStream();
           syncControlsUI();
           scrollBottom(true);
-          return;
+          return true;
         }
 
         // Mode A Default: Seamless Cloud Handoff on Oracle
@@ -1254,7 +1681,7 @@
           stopWarning,
           notify: Boolean(stopWarning || pcWasRunning)
         });
-        return;
+        return true;
       }
 
       const res = await apiFetch(`/api/threads/${encodeURIComponent(target)}/${batch.length ? 'send-with-files' : 'send'}`, {
@@ -1292,15 +1719,15 @@
               renderStream();
             }
           }
-          return;
+          return true;
         }
         applyQueueThread(res.thread);
-        if(epoch!==navigation) return;
-        if(res.queued){showToast('已排队');return;}
+        if(epoch!==navigation) return true;
+        if(res.queued){showToast('已排队');return true;}
         mergeTurn(res);
         connectThreadWs(res.thread.id);
         if(res.interrupted) showToast('已打断当前轮，正在续聊');
-        return;
+        return true;
       }
       if (clientThreadId && optimisticNewThread) {
         state.pendingNewThreads.delete(clientThreadId);
@@ -1318,16 +1745,16 @@
         confirmThreadSubagentOverride(res.thread);
         const stillOnThisNewThread = (epoch === navigation) || state.activeThreadId === clientThreadId;
         if (!stillOnThisNewThread) {
-          batch.forEach(releasePreview); renderThreads(new Set([res.thread.id])); return;
+          batch.forEach(releasePreview); renderThreads(new Set([res.thread.id])); return true;
         }
         state.activeThreadId = res.thread.id; state.activeThread = realThread;
         updateHistoryLocation(res.thread.id); bindPair(pair, res);
         connectThreadWs(res.thread.id);
         batch.forEach(releasePreview);
         renderThreads(new Set([res.thread.id])); renderStream(); syncControlsUI(); scrollBottom(true);
-        return;
+        return true;
       }
-      if(epoch!==navigation){batch.forEach(releasePreview);return;}
+      if(epoch!==navigation){batch.forEach(releasePreview);return true;}
       if(state.activeThreadId!==res.thread.id){state.compactEvents=[];state.compactionStatus=null;}
       state.activeThreadId=res.thread.id;updateHistoryLocation(res.thread.id);
       if(typeof migrateDraftSubagentOverride==='function')migrateDraftSubagentOverride(res.thread.id);
@@ -1340,21 +1767,22 @@
       renderStream();
       syncControlsUI();
       scrollBottom(true);
+      return true;
     } catch (err) {
       if(accepted){
-        if(epoch!==navigation)return;
+        if(epoch!==navigation)return false;
         try {
           if(state.activeThreadId)connectThreadWs(state.activeThreadId);
           else if(state.activePcSessionId)connectPcSessionWs(state.activePcSessionId);
           else throw err;
           showToast('消息已接收，正在重新同步会话，请勿重复发送');
         } catch(_){showToast('消息已接收，请刷新页面查看，不必重新发送');}
-        return;
+        return false;
       }
       if(mode==='steer' && err instanceof TypeError){
         try {
           const receipt=await apiFetch(`/api/threads/${encodeURIComponent(targetId)}/messages/${turnId}/instructions/${requestId}`,{silent:true});
-          if(receipt.instruction){batch.forEach(releasePreview);if(origin===draftKey())connectThreadWs(targetId);return;}
+          if(receipt.instruction){batch.forEach(releasePreview);if(origin===draftKey())connectThreadWs(targetId);return false;}
         } catch(_) {showToast('连接中断，无法核对追加回执；未自动重发，请先查看本轮记录');}
       }
       if (optimisticThread && state.activeThread === optimisticThread) {
@@ -1381,14 +1809,27 @@
         renderThreads(); syncControlsUI();
       }
       showToast('发送失败：'+(err.message || '请检查连接'));
-      if(origin!==draftKey()){const old=drafts.get(origin)||{};storeDraft(origin,[originalDraft,old.text].filter(Boolean).join('\n'),[...batch,...(old.attachments||[])],[...activeQuotes,...(old.quotes||[])]);return;}
+      if(origin!==draftKey()){const old=drafts.get(origin)||{};storeDraft(origin,[originalDraft,old.text].filter(Boolean).join('\n'),[...batch,...(old.attachments||[])],[...activeQuotes,...(old.quotes||[])]);return false;}
       state.messages=state.messages.filter(msg=>!pair.includes(msg));
       ta.value=[originalDraft,ta.value].filter(Boolean).join('\n');files=[...batch,...files];state.quotes=[...activeQuotes,...state.quotes];storeDraft();renderFiles();renderQuoteTray();renderStream();
       if(state.activeThreadId)connectThreadWs(state.activeThreadId);else if(state.activePcSessionId)connectPcSessionWs(state.activePcSessionId);
+      return false;
     } finally {
       pendingQuoteSlots=null;interruptingTurnId=null;sending=false;syncComposerActions();
       // 仅恢复发送前已保存偏好的远端同步，不读取发送期间切换到的其他会话模型。
       if (Object.keys(pendingRemotePrefs).length && !prefsSaveTimer) prefsSaveTimer = setTimeout(flushRemotePrefs, 320);
       if(stopQueued && epoch===navigation)stopActiveRun().catch(err=>showToast(err.message));
     }
+  }
+
+  // 统一暴露粘贴拦截与暂存控件挂载入口，便于 90_events_init.js 一行接入。
+  if(typeof window!=='undefined'){
+    window.TailAIComposerHooks=Object.assign(window.TailAIComposerHooks||{},{
+      handleComposerPasteEnhancement,
+      syncComposerStashControls,
+    });
+  }
+  // 首帧渲染后幂等补挂暂存控件，不依赖附件入队时机。
+  if(typeof window!=='undefined' && typeof requestAnimationFrame==='function'){
+    requestAnimationFrame(()=>{try{syncComposerStashControls();}catch{/* 挂载失败不影响主流程 */}});
   }

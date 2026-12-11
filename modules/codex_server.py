@@ -744,6 +744,13 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
             await conn.aclose()
             raise
         cleanup()
+        # 归还温热连接前封口本轮上下文，标记失败不得影响连接复用。
+        turn_ctx = getattr(conn, 'turn_ctx', None)
+        if turn_ctx is not None:
+            try:
+                turn_ctx.mark_ended()
+            except Exception:
+                pass
         await _pool_put(key, conn)
         return result
     return acc, 1, 'App Server 握手超时'

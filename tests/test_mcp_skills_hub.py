@@ -119,8 +119,8 @@ def test_list_mcp_targets_reports_install_and_config_state(tmp_path, home, monke
     (home / ".claude.json").write_text("{}", encoding="utf-8")
     (home / ".gemini").mkdir()
     (home / ".gemini" / "settings.json").write_text("{}", encoding="utf-8")
-    (home / ".kimi").mkdir()
-    (home / ".kimi" / "mcp.json").write_text("{}", encoding="utf-8")
+    (home / ".kimi-code").mkdir()
+    (home / ".kimi-code" / "mcp.json").write_text("{}", encoding="utf-8")
 
     targets = hub.list_mcp_targets(home)
 
@@ -132,7 +132,7 @@ def test_list_mcp_targets_reports_install_and_config_state(tmp_path, home, monke
         {"id": "pi", "label": "Pi", "config_path": str(home / ".pi/agent/mcp.json"), "installed": False, "config_exists": False},
         {"id": "claude", "label": "Claude Code", "config_path": str(home / ".claude.json"), "installed": True, "config_exists": True},
         {"id": "gemini", "label": "Gemini CLI", "config_path": str(home / ".gemini/settings.json"), "installed": True, "config_exists": True},
-        {"id": "kimi", "label": "Kimi Code", "config_path": str(home / ".kimi/mcp.json"), "installed": False, "config_exists": True},
+        {"id": "kimi", "label": "Kimi Code", "config_path": str(home / ".kimi-code/mcp.json"), "installed": False, "config_exists": True},
         {"id": "workbuddy", "label": "WorkBuddy", "config_path": str(home / ".workbuddy/mcp.json"), "installed": False, "config_exists": False},
     ]
     assert "list_mcp_targets" in hub.__all__
@@ -242,6 +242,25 @@ def test_detect_additional_cli_configs_and_import_unknown_targets(tmp_path, home
     assert hub.detect_local_mcp_servers(home)["gemini"][0]["targets"] == ["gemini"]
 
 
+def test_detect_kimi_mcp_prefers_new_path_and_falls_back_to_legacy(home):
+    legacy = home / ".kimi" / "mcp.json"
+    current = home / ".kimi-code" / "mcp.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({"mcpServers": {"legacy": {"command": "legacy-cmd"}}}), encoding="utf-8")
+
+    detected = hub.detect_local_mcp_servers(home)["kimi"]
+    assert [item["id"] for item in detected] == ["legacy"]
+    assert detected[0]["source_path"] == ".kimi/mcp.json"
+    target = next(item for item in hub.list_mcp_targets(home) if item["id"] == "kimi")
+    assert target["config_path"] == str(current) and target["config_exists"] is True
+
+    current.parent.mkdir(parents=True)
+    current.write_text(json.dumps({"mcpServers": {"current": {"command": "current-cmd"}}}), encoding="utf-8")
+    detected = hub.detect_local_mcp_servers(home)["kimi"]
+    assert [item["id"] for item in detected] == ["current"]
+    assert detected[0]["source_path"] == ".kimi-code/mcp.json"
+
+
 def test_detect_empty_keeps_only_original_targets(home):
     assert hub.detect_local_mcp_servers(home) == {target: [] for target in hub.MCP_TARGETS}
 
@@ -315,7 +334,7 @@ def test_sync_dry_run_then_apply_preserves_fields(tmp_path, home, db):
     assert dry["dry_run"] is True
     assert all(r["ok"] and r["backup_path"] is None for r in dry["results"])
     assert (home / ".claude.json").read_text(encoding="utf-8") == before_claude
-    assert not (home / ".kimi" / "mcp.json").exists()
+    assert not (home / ".kimi-code" / "mcp.json").exists()
     assert not (app_root / "backups").exists()
 
     done = hub.sync_mcp_to_clis(db, home_dir=home, app_root=app_root, dry_run=False)
@@ -347,7 +366,8 @@ def test_sync_dry_run_then_apply_preserves_fields(tmp_path, home, db):
     assert droid["mcpServers"]["fs-tools"]["command"] == "npx"
     pi = json.loads((home / ".pi/agent/mcp.json").read_text(encoding="utf-8"))
     assert pi["mcpServers"]["remote_http"]["type"] == "http"
-    assert json.loads((home / ".kimi" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["fs-tools"]["command"] == "npx"
+    assert json.loads((home / ".kimi-code" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["fs-tools"]["command"] == "npx"
+    assert not (home / ".kimi" / "mcp.json").exists()
     assert json.loads((home / ".workbuddy" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["remote_http"]["type"] == "http"
 
     backups = list((app_root / "backups" / "mcp-sync").iterdir())
@@ -424,7 +444,8 @@ def test_local_skills_discovery_order_sources_and_detail(tmp_path, home, monkeyp
         "droid-native": ".factory/skills/droid-native",
         "droid-tool": ".factory/tools/demo/skill-data/droid-tool",
         "pi-native": ".pi/agent/skills/pi-native",
-        "kimi-native": ".kimi/skills/kimi-native",
+        "kimi-native": ".kimi-code/skills/kimi-native",
+        "kimi-legacy-native": ".kimi/skills/kimi-legacy-native",
         "workbuddy-native": ".workbuddy/skills/workbuddy-native",
         "codebuddy-native": ".codebuddy/skills/codebuddy-native",
         "kdocs-skill": ".local/share/kdocs-skill",
@@ -432,6 +453,10 @@ def test_local_skills_discovery_order_sources_and_detail(tmp_path, home, monkeyp
     }
     for slug, relative in local_specs.items():
         _write_skill(home / relative / "SKILL.md", slug, "本机技能", f"{slug} 正文。")
+    # 新旧 Kimi 目录指向同一真实技能时只保留一条。
+    (home / ".kimi/skills/legacy-alias").symlink_to(
+        home / ".kimi-code/skills/kimi-native", target_is_directory=True,
+    )
 
     # 同名缓存版本只保留首条；custom 的 CLI 软链按真实路径去重。
     _write_skill(home / ".gemini/skills/duplicate-cache/SKILL.md", "首条", "本机", "首条。")
@@ -463,6 +488,8 @@ def test_local_skills_discovery_order_sources_and_detail(tmp_path, home, monkeyp
     assert by_slug["droid-native"]["source"] == "Droid"
     assert by_slug["pi-native"]["source"] == "Pi"
     assert by_slug["kimi-native"]["source"] == "Kimi"
+    assert by_slug["kimi-legacy-native"]["source"] == "Kimi"
+    assert "legacy-alias" not in by_slug
     assert by_slug["workbuddy-native"]["source"] == "WorkBuddy"
     assert by_slug["kdocs-child"]["source"] == "kdocs"
     assert by_slug["alpha"]["source"] == "内置"
@@ -753,7 +780,7 @@ def test_dry_run_probe_is_opt_in_uses_four_seconds_and_never_follows_redirects(m
     "http://[::1]/mcp",
     "http://10.0.0.1/mcp",
     "http://169.254.169.254/mcp",
-    "http://100.64.0.1/mcp",
+    "http://100." + "64.0.1/mcp",
 ])
 def test_dry_run_probe_rejects_local_and_private_addresses(url, monkeypatch):
     def forbidden_opener(*args, **kwargs):
@@ -822,7 +849,7 @@ def test_sync_skill_links_all_targets_and_safe_selective_cleanup(tmp_path, home)
     sentinel.write_text("保留", encoding="utf-8")
     other = tmp_path / "other-skill"
     other.mkdir()
-    kimi_link = home / ".kimi/skills/linked"
+    kimi_link = home / ".kimi-code/skills/linked"
     kimi_link.unlink()
     kimi_link.symlink_to(other, target_is_directory=True)
 
@@ -915,7 +942,7 @@ def test_custom_skill_edit_update_and_delete_clean_all_targets(tmp_path, home):
     account = home / ".engine-accounts/agy/account-a"
     account.mkdir(parents=True)
     hub.sync_skill_links("editable", home_dir=home)
-    kimi_link = home / ".kimi/skills/editable"
+    kimi_link = home / ".kimi-code/skills/editable"
     kimi_link.unlink()
     kimi_link.mkdir()
     sentinel = kimi_link / "keep.txt"

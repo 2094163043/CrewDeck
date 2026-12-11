@@ -111,32 +111,7 @@ _REMOTE_URI_PREFIXES = (
     "javascript:", "data:", "vbscript:", "/api/", "/static/",
 )
 # 未显式传入工作区时，允许作为相对图片路径基站的易失目录
-_SNAPSHOT_BASE_ROOTS = (
-    hub_config.WORKSPACES_ROOT,
-    hub_config.APP_ROOT,
-    Path(tempfile.gettempdir()).resolve(),
-)
-
-
-def _extra_media_roots() -> list[Path]:
-    """按系统路径分隔符解析可选额外媒体目录。"""
-    roots: list[Path] = []
-    for raw in os.environ.get('HUB_MEDIA_EXTRA_ROOTS', '').split(os.pathsep):
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            root = _resolve_root(raw)
-        except (OSError, RuntimeError):
-            continue
-        if root not in roots:
-            roots.append(root)
-    return roots
-
-
-def _media_base_roots() -> tuple[Path, ...]:
-    """返回快照与外部路径校验共用的基础目录。"""
-    return (*_SNAPSHOT_BASE_ROOTS, *_extra_media_roots())
+_SNAPSHOT_BASE_ROOTS = (str(hub_config.APP_ROOT), str(Path(tempfile.gettempdir())))
 
 _READ_CHUNK = 4096
 
@@ -260,7 +235,6 @@ def _app_root_allowed(
     allowed_dirs.extend([
         home_dir / ".gemini" / "antigravity-cli" / "brain",
         home_dir / ".codex" / "visualizations",
-        *_extra_media_roots(),
     ])
     if any(_is_under(target, d) for d in allowed_dirs):
         return True
@@ -298,8 +272,8 @@ def _app_root_allowed(
 
 
 def _outside_allowed(target: Path, *, workspace_paths: list[Path]) -> bool:
-    """校验 APP_ROOT 外部路径：仅允许工作区、应用目录、临时目录与显式扩展目录。"""
-    allowed_dirs = [*workspace_paths, *_media_base_roots()]
+    """校验 APP_ROOT 外部路径：仅显式工作区、应用目录与系统临时目录。"""
+    allowed_dirs = [*workspace_paths, Path(hub_config.APP_ROOT), Path(tempfile.gettempdir())]
     return any(_is_under(target, _resolve_root(d)) for d in allowed_dirs)
 
 
@@ -515,7 +489,7 @@ def snapshot_ephemeral_images(
                 relative_base = workspace_paths[0]
         elif thread_base and any(
             _is_under(thread_base, _resolve_root(root))
-            for root in _media_base_roots()
+            for root in (*_SNAPSHOT_BASE_ROOTS, hub_config.WORKSPACES_ROOT)
         ):
             relative_base = thread_base
         for raw in _iter_referenced_paths(content):

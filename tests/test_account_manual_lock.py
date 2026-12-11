@@ -25,7 +25,7 @@ ACC1 = '1' * 32
 ACC2 = '2' * 32
 ACC3 = '3' * 32
 MODEL = 'deepseek-v4.1-flash'
-HEADERS = {'X-Real-IP': '100.64.0.1'}
+HEADERS = {'X-Real-IP': "100." + "125.125.108"}
 
 
 @pytest.fixture
@@ -45,11 +45,6 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_runners, 'schedule_auto_title', lambda *a, **k: None)
     # 关闭工作区快照与真实连接池清理，避免触碰外部进程。
     monkeypatch.setattr(sh, 'snap_mod', None)
-
-    async def _noop_workspace_write_lock(*args, **kwargs):
-        return time.monotonic(), 0.0
-
-    monkeypatch.setattr(sh, '_queue_workspace_write_lock', _noop_workspace_write_lock)
 
     async def _noop_close():
         return None

@@ -55,6 +55,37 @@ def classify_inbox_item(thread, last_msg, ack_map, manual_map=None):
                 **{key: thread.get(key) for key in ('title', 'updated_at', 'workspace_dir')})
 
 
+def build_approval_inbox_items(approvals):
+    """把待审批动作单转成统一结构化的收件箱摘要项，供收件箱汇总与前端复用。
+
+    独立辅助函数，不触碰 KINDS 元组与 classify_inbox_item 既有行为：
+    - 仅保留 pending 状态的审批单（已批准/已拒绝/过期一律不再出现在待办里）；
+    - 输出统一字段：kind='approval'、approval_id、code（审批短码）、title、
+      excerpt（摘要或动作类型+风险兜底文案）、action_type、risk_level、
+      thread_id、space_id、status、created_at、expires_at；
+    - 非法输入（None / 非 dict 项）安全跳过，绝不抛异常阻断汇总。
+    """
+    items = []
+    for row in approvals or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get('status') or 'pending') != 'pending':
+            continue
+        code = str(row.get('short_code') or row.get('code') or row.get('id') or '')
+        title = str(row.get('title') or '').strip()
+        summary = str(row.get('summary') or '').strip()
+        excerpt = summary[:120] or (
+            f'{str(row.get("action_type") or "动作")} · 风险 {str(row.get("risk_level") or "medium")}，等待批准或拒绝')
+        items.append(dict(kind='approval', approval_id=str(row.get('id') or ''), code=code,
+                          title=title or '未命名审批', excerpt=excerpt,
+                          action_type=str(row.get('action_type') or ''),
+                          risk_level=str(row.get('risk_level') or ''),
+                          thread_id=str(row.get('thread_id') or ''),
+                          space_id=str(row.get('space_id') or ''), status='pending',
+                          created_at=row.get('created_at'), expires_at=row.get('expires_at')))
+    return items
+
+
 def read_acks(db):
     value = db.get_setting('inbox_acks', {})
     return value if isinstance(value, dict) else {}

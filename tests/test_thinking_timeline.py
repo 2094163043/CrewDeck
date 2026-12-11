@@ -162,6 +162,42 @@ def test_tools_settle_thinking_skip_plan_and_deduplicate_updates(clock):
     assert acc.tool_events[-1]['status'] == 'done'
 
 
+def test_tool_run_time_is_excluded_from_thinking_ms(clock):
+    """思考 → 工具执行 → 再思考：工具耗时不得计入思考时长，前后两段思考正常累加。"""
+    acc = StreamTurnAccumulator('codex')
+    acc.append_thinking('第一段思考')
+    clock[0] += 0.25
+    acc.upsert_tool('t1', '读取', status='running')
+    # 工具启动即暂停思考计时器：已累计 250ms，计时锚点被清空。
+    assert acc.thinking_duration_ms == 250
+    assert acc._think_start_mono is None
+    clock[0] += 0.75
+    acc.upsert_tool('t1', '读取', status='done', output='结果')
+    # 工具执行期间思考时长保持不变。
+    assert acc.thinking_duration_ms == 250
+    clock[0] += 0.25
+    acc.append_thinking('第二段思考')
+    # thinking.setter 在计时器清空后自动重启新锚点。
+    assert acc._think_start_mono == clock[0] == 101.25
+    clock[0] += 0.125
+    metrics = telemetry(acc, finished=True)
+    assert metrics['thinking_ms'] == 375
+    assert [item['duration_ms'] for item in acc.trace_stream if item['kind'] == 'thinking'] == [250, 125]
+
+
+def test_plan_tool_running_keeps_thinking_timer(clock):
+    """规划类工具不打断思考：运行态下思考计时器照常累计。"""
+    acc = StreamTurnAccumulator('codex')
+    acc.append_thinking('推理')
+    clock[0] += 0.25
+    acc.upsert_tool('plan', 'update_plan', status='running')
+    assert acc._think_start_mono == 100.0
+    clock[0] += 0.25
+    acc.upsert_tool('plan', 'update_plan', status='done')
+    assert acc._think_start_mono == 100.0
+    assert telemetry(acc, finished=True)['thinking_ms'] == 500
+
+
 @pytest.mark.parametrize(('title', 'expected'), [
     ('update_plan', True),
     ('Tool: update_steps', True),
@@ -496,7 +532,7 @@ def hub(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': '100.64.0.1', 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client
     db.close()

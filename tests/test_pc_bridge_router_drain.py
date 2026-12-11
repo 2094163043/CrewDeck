@@ -43,7 +43,7 @@ def test_edge_router_proxy_ws_handles_bytearray_denial_body(tmp_path, monkeypatc
 
     monkeypatch.setattr(edge_router.websockets, "connect", _RejectingConnect)
     app = edge_router.create_router()
-    with TestClient(app, client=("100.64.0.1", 54321)) as client:
+    with TestClient(app, client=("100." + "125.125.108", 54321)) as client:
         with pytest.raises(WebSocketDisconnect) as exc_info:
             with client.websocket_connect("/ws/pc-agent"):
                 pass

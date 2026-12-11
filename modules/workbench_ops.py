@@ -22,7 +22,7 @@ _SYSTEM_SENSITIVE_ROOTS = tuple(Path(path) for path in (
 # 任意层级命中这些目录名时强制屏蔽，不因显示隐藏项而放行。
 _FORCED_SENSITIVE_NAMES = frozenset({
     '.ssh', '.gnupg', '.aws', '.kube', '.docker', '.codex', '.gemini', '.claude',
-    '.engine-accounts', '.tailai_uploads', '.codebuddy', '.workbuddy', '.kimi',
+    '.engine-accounts', '.tailai_uploads', '.codebuddy', '.workbuddy', '.kimi-code', '.kimi',
 })
 # 默认隐藏的构建缓存噪声；显示隐藏项时除 .git 外仍可浏览。
 _HIDDEN_NOISE_NAMES = frozenset({
@@ -35,7 +35,7 @@ RULES_BACKUP_DIR = APP_ROOT / 'backups/rules-history'
 RULE_LOCK_MARKER = '.tailai-rule-lock'
 _LOCK = threading.RLock()
 _ALIASES = ('.gemini/GEMINI.md', '.codex/AGENTS.md', '.claude/CLAUDE.md',
-            '.codebuddy/CODEBUDDY.md', '.workbuddy/AGENTS.md', '.kimi/AGENTS.md')
+            '.codebuddy/CODEBUDDY.md', '.workbuddy/AGENTS.md', '.kimi-code/AGENTS.md', '.kimi/AGENTS.md')
 _IGNORES = ('.git', 'node_modules', '__pycache__', '.tailai_uploads', '.pytest_cache')
 _DENIED = '不允许访问未授权的工作区路径'
 
@@ -62,27 +62,9 @@ def validate_workspace_target(path: Path) -> Path:
     return resolved
 
 
-def _extra_browse_roots() -> list[Path]:
-    """按系统路径分隔符解析可选额外浏览目录。"""
-    roots: list[Path] = []
-    for raw in os.environ.get('HUB_EXTRA_BROWSE_ROOTS', '').split(os.pathsep):
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            root = Path(raw).expanduser().resolve()
-        except (OSError, RuntimeError):
-            continue
-        if root not in roots:
-            roots.append(root)
-    return roots
-
-
 def _browse_target_allowed(target: Path) -> bool:
-    """根目录、工作区、用户主目录与显式扩展目录可浏览。"""
-    allowed_roots = (Path(target.anchor), WORKSPACES_ROOT.resolve(), Path.home().resolve(),
-                     *_extra_browse_roots())
-    return target in allowed_roots or not _sensitive(target)
+    """根目录与工作区容器可浏览，但不可直接选为工作区。"""
+    return target in (Path('/'), WORKSPACES_ROOT.resolve()) or not _sensitive(target)
 
 
 def browse_host_directories(
@@ -95,8 +77,6 @@ def browse_host_directories(
     raw = (raw_path or '').strip()
     if not raw:
         target = WORKSPACES_ROOT.resolve()
-        if not target.is_dir():
-            target = Path.home().resolve()
     else:
         if not raw.startswith('/'):
             raise ValueError('浏览路径必须是以 / 开头的绝对路径')
@@ -178,12 +158,12 @@ def browse_host_directories(
 
     roots = []
     seen_roots = set()
-    root_candidates = [
-        ('工作区空间', WORKSPACES_ROOT.resolve()),
-        ('用户主目录', Path.home().resolve()),
-    ]
-    root_candidates.extend((root.name or str(root), root) for root in _extra_browse_roots())
-    for label, raw_root in root_candidates:
+    for label, raw_root in (
+        ('工作区空间', str(WORKSPACES_ROOT.resolve())),
+        ('应用目录', str(APP_ROOT.resolve())),
+        ('用户主目录', str(Path.home().resolve())),
+        ('根目录 /', '/'),
+    ):
         try:
             root = Path(raw_root).resolve()
             if root in seen_roots or not root.exists() or not root.is_dir():
@@ -561,11 +541,37 @@ def _out(ws, *args):
     return result.stdout.decode(errors='replace')
 
 
-def inspect_workspace_git(workspace_dir, allowed_workspaces, target_file='', max_diff_chars=120_000):
+def _normalize_turn_file_filter(only_files) -> set[str] | None:
+    """把本轮变更文件入参规范化为 POSIX 相对路径集合；入参为 None 时返回 None 表示不过滤。
+
+    绝对路径、包含 .. 的越界项与空串永远无法命中 porcelain 相对路径，直接丢弃不报错。
+    """
+    if only_files is None:
+        return None
+    items = [only_files] if isinstance(only_files, str) else only_files
+    normalized: set[str] = set()
+    for item in items if isinstance(items, (list, tuple, set)) else ():
+        if not isinstance(item, str):
+            continue
+        text = item.strip().replace('\\', '/')
+        while text.startswith('./'):
+            text = text[2:]
+        text = text.strip('/')
+        if not text or text.startswith('/') or text == '..' or '/../' in f'/{text}/' or '\0' in text:
+            continue
+        normalized.add(text)
+    return normalized
+
+
+def inspect_workspace_git(workspace_dir, allowed_workspaces, target_file='', max_diff_chars=120_000, only_files=None):
     ws = resolve_allowed_workspace(workspace_dir, allowed_workspaces)
     if target_file and (Path(target_file).is_absolute() or '..' in Path(target_file).parts or target_file.startswith('-') or '\0' in target_file):
         raise ValueError('目标文件必须是工作区内的相对路径')
-    result = {'is_git': False, 'repo_root': '', 'branch': '', 'files': [], 'summary': {'changed': 0, 'insertions': 0, 'deletions': 0}, 'diff': '', 'truncated': False}
+    # only_files 非 None 时进入“本轮变更”过滤模式：只保留命中的文件并重算汇总。
+    turn_filter = _normalize_turn_file_filter(only_files)
+    result = {'is_git': False, 'repo_root': '', 'branch': '', 'files': [],
+              'summary': {'changed': 0, 'insertions': 0, 'deletions': 0}, 'diff': '', 'truncated': False,
+              'filtered_by_turn': turn_filter is not None, 'turn_files_count': 0}
     top = _git(ws, 'rev-parse', '--show-toplevel')
     if top.returncode:
         return result
@@ -578,6 +584,8 @@ def inspect_workspace_git(workspace_dir, allowed_workspaces, target_file='', max
     for entry in filter(None, status.split('\0')):
         rel = (root / entry[3:]).relative_to(ws).as_posix()
         files[rel] = {'path': rel, 'status': entry[:2], 'insertions': 0, 'deletions': 0}
+    if turn_filter is not None:
+        files = {rel: item for rel, item in files.items() if rel in turn_filter}
     chunks = []
     for revisions in ([['HEAD']] if head else [[], ['--cached']]):
         args = ('diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--relative', *revisions)
@@ -586,7 +594,17 @@ def inspect_workspace_git(workspace_dir, allowed_workspaces, target_file='', max
             if rel in files:
                 files[rel]['insertions'] += int(added) if added.isdigit() else 0
                 files[rel]['deletions'] += int(removed) if removed.isdigit() else 0
-        chunks.append(_out(ws, *args, '--', target_file or '.'))
+        if turn_filter is None:
+            # 原有行为：全量 diff 或按 target_file 单文件过滤，保持 100% 向后兼容。
+            chunks.append(_out(ws, *args, '--', target_file or '.'))
+        elif target_file:
+            # 本轮过滤模式下，target_file 不在命中集合中时必须返回空 diff。
+            if target_file in turn_filter:
+                chunks.append(_out(ws, *args, '--', target_file))
+        else:
+            matched = sorted(set(files) & turn_filter)
+            if matched:
+                chunks.append(_out(ws, *args, '--', *matched))
     for rel, item in files.items():
         path = ws / rel
         if item['status'] != '??' or not _regular(path) or path.resolve() != path or _sensitive(path) or path.stat().st_size > 65536:
@@ -601,8 +619,14 @@ def inspect_workspace_git(workspace_dir, allowed_workspaces, target_file='', max
                     chunks.append('\n\\ No newline at end of file\n')
     diff = ''.join(chunks)
     cap = max(0, max_diff_chars)
-    result.update(files=list(files.values()), diff=diff[:cap], truncated=len(diff) > cap,
-                  summary={'changed': len(files), **{key: sum(row[key] for row in files.values()) for key in ('insertions', 'deletions')}})
+    insertions = sum(row['insertions'] for row in files.values())
+    deletions = sum(row['deletions'] for row in files.values())
+    summary = {'changed': len(files), 'insertions': insertions, 'deletions': deletions}
+    if turn_filter is not None:
+        # 本轮过滤模式追加语义化别名键，原 changed/insertions/deletions 保持同值兼容。
+        summary.update(files_count=len(files), added=insertions, removed=deletions)
+    result.update(files=list(files.values()), diff=diff[:cap], truncated=len(diff) > cap, summary=summary,
+                  turn_files_count=len(files) if turn_filter is not None else 0)
     return result
 
 

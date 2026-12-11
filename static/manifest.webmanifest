@@ -1,6 +1,6 @@
 {
-  "name": "TailAI 远程 AI 工作台",
-  "short_name": "TailAI",
+  "name": "CrewDeck 远程 AI 工作台",
+  "short_name": "CrewDeck",
   "description": "基于 Tailscale 内网的原生 CLI (AGY / Codex / Claude) 多出口远程 AI 中枢",
   "id": "/",
   "start_url": "/",

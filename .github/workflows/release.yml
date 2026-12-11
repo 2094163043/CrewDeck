@@ -1,7 +1,7 @@
 name: 多端构建发布
 
-# 统一发布入口：推 v* tag 或手动触发，构建 Windows/macOS/Linux/Android 四端。
-# iOS 与鸿蒙默认跳过，仅在手动勾选或仓库变量开启时构建。
+# 统一发布入口：推 v* tag 或手动触发，默认构建 Windows/macOS/Linux/Android。
+# 六端客户端另含 iOS 与 HarmonyOS，两者默认跳过，仅在手动勾选或仓库变量开启时构建。
 on:
   push:
     tags: ['v*']
@@ -10,7 +10,7 @@ on:
       tag:
         description: 发布标签
         type: string
-        default: 'v1.0.0'
+        default: 'v1.1.0'
       publish:
         description: 发布 GitHub Release
         type: boolean
@@ -124,6 +124,61 @@ jobs:
                 ;;
             esac
           fi
+      - name: 同步桌面端版本号
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          # 从 RELEASE_TAG 去掉前缀 v 得到纯版本号，并严格校验 SemVer 格式。
+          tag = os.environ.get('RELEASE_TAG', '').strip()
+          if not tag:
+              raise SystemExit('RELEASE_TAG 未设置，无法同步桌面端版本号')
+          version = tag[1:] if tag.startswith('v') else tag
+          if not re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?', version):
+              raise SystemExit('RELEASE_TAG 不是合法 SemVer：%s' % tag)
+
+          pkg_path = Path('clients/desktop/package.json')
+          conf_path = Path('clients/desktop/src-tauri/tauri.conf.json')
+          cargo_path = Path('clients/desktop/src-tauri/Cargo.toml')
+
+          pkg = json.loads(pkg_path.read_text(encoding='utf-8'))
+          pkg['version'] = version
+          pkg_path.write_text(json.dumps(pkg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+          conf = json.loads(conf_path.read_text(encoding='utf-8'))
+          conf['version'] = version
+          conf_path.write_text(json.dumps(conf, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+          cargo_text = cargo_path.read_text(encoding='utf-8')
+          # 仅改写 [package] 段内的 version，保持 package.name 等契约不变。
+          cargo_text, count = re.subn(
+              r'(?m)^(\[package\][^\[]*?version\s*=\s*")[^"]+(")',
+              r'\g<1>%s\g<2>' % version,
+              cargo_text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit('未能在 Cargo.toml [package] 段定位 version 字段')
+          cargo_path.write_text(cargo_text, encoding='utf-8')
+
+          # 回读三处写入后的值，确保完全一致后才继续构建。
+          pkg_version = json.loads(pkg_path.read_text(encoding='utf-8'))['version']
+          conf_version = json.loads(conf_path.read_text(encoding='utf-8'))['version']
+          cargo_match = re.search(
+              r'(?m)^\[package\][^\[]*?version\s*=\s*"([^"]+)"',
+              cargo_path.read_text(encoding='utf-8'),
+          )
+          if not cargo_match:
+              raise SystemExit('Cargo.toml [package] 段 version 回读失败')
+          written = (pkg_version, conf_version, cargo_match.group(1))
+          if written != (version, version, version):
+              raise SystemExit('三处版本同步不一致：%s / %s / %s，预期 %s' % (*written, version))
+          print('桌面端版本号已同步：%s' % version)
+          PY
       - name: 安装依赖并校验连接页
         working-directory: clients/desktop
         # 使用 bash，确保各 runner 上命令参数行为一致。
@@ -200,8 +255,9 @@ jobs:
                   continue
               # 仅收集 bundle/<bundler>/ 下的直接文件，跳过 appimage 等子目录里
               # 打包阶段下载的临时工具（如 linuxdeploy-*.AppImage）。
+              # 兼容 productName 为 TailAI / CrewDeck 两种历史的打包产物前缀（大小写不敏感）。
               in_bundler_root = path.parent.parent == source
-              if not in_bundler_root or not path.name.lower().startswith('tailai'):
+              if not in_bundler_root or not path.name.lower().startswith(('tailai', 'crewdeck')):
                   continue
               if not path.name.lower().endswith(suffixes):
                   continue
@@ -250,7 +306,7 @@ jobs:
       - name: 解析版本
         shell: bash
         run: |
-          tag="${RELEASE_TAG:-v1.0.0}"
+          tag="${RELEASE_TAG:-v1.1.0}"
           version="${tag#v}"
           echo "VERSION=${version}" >> "$GITHUB_ENV"
           code=$(printf '%s' "$version" | awk -F. 'NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { print $1 * 10000 + $2 * 100 + $3; exit }')
@@ -281,11 +337,11 @@ jobs:
           build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           "$build_tools/apksigner" verify --verbose "$apk"
           mkdir -p "$GITHUB_WORKSPACE/out"
-          cp "$apk" "$GITHUB_WORKSPACE/out/TailAI_${VERSION}_android.apk"
+          cp "$apk" "$GITHUB_WORKSPACE/out/CrewDeck_${VERSION}_android.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: release-android
-          path: out/TailAI_*.apk
+          path: out/CrewDeck_*.apk
           if-no-files-found: error
 
   ios:
@@ -343,6 +399,15 @@ jobs:
           # .gitignore 忽略 clients/desktop/dist/，先同步生成再字节级校验。
           node clients/scripts/sync_connect_assets.mjs
           node clients/scripts/sync_connect_assets.mjs --check
+      - name: 校验 HarmonyOS 构建环境
+        shell: bash
+        env:
+          DEVECO_SDK_HOME: ${{ vars.DEVECO_SDK_HOME }}
+        run: |
+          set -euo pipefail
+          command -v hvigorw >/dev/null 2>&1 || { echo '::error::HarmonyOS 构建需要可执行文件 hvigorw 位于 PATH' >&2; exit 1; }
+          test -n "${DEVECO_SDK_HOME:-}" || { echo '::error::请配置仓库变量 DEVECO_SDK_HOME 指向 HarmonyOS SDK' >&2; exit 1; }
+          test -d "$DEVECO_SDK_HOME" || { echo '::error::DEVECO_SDK_HOME 目录不存在' >&2; exit 1; }
       - name: 构建 HAP
         working-directory: clients/mobile-harmony
         env:
@@ -351,7 +416,7 @@ jobs:
           test -n "$HOS_SIGNING_CONFIG"
           printf '%s' "$HOS_SIGNING_CONFIG" > build-signing.json5
           chmod 600 build-signing.json5
-          ./hvigorw --no-daemon assembleHap --mode module -p product=default
+          hvigorw --no-daemon assembleHap --mode module -p product=default
       - uses: actions/upload-artifact@v4
         with:
           name: release-harmony
@@ -377,7 +442,7 @@ jobs:
       - name: 解析版本
         shell: bash
         run: |
-          tag="${RELEASE_TAG:-v1.0.0}"
+          tag="${RELEASE_TAG:-v1.1.0}"
           echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
       - name: 清洗文件名并校验更新产物签名配对
         run: |
@@ -422,11 +487,24 @@ jobs:
           for name in sorted(seen):
               if name.lower().endswith(updater_suffixes) and not (dist / (name + '.sig')).is_file():
                   raise SystemExit('更新产物缺少签名配对：%s.sig' % name)
+
+          # 桌面安装器产物文件名必须携带当前 VERSION，防止再次出现版本号错配。
+          installer_suffixes = ('.exe', '.dmg', '.appimage', '.deb')
+          version = os.environ.get('VERSION', '').strip()
+          if not version:
+              raise SystemExit('VERSION 未设置，无法校验桌面安装器版本号')
+          for name in sorted(seen):
+              if name.lower().endswith(installer_suffixes) and version not in name:
+                  raise SystemExit('桌面安装器文件名缺少版本 %s：%s' % (version, name))
           print('整理完成：%d 个文件' % len(seen))
           PY
+      - name: 隐私防漏审计门禁
+        run: |
+          # 命令行自带 --forbid 词，需按规范行内豁免本行自命中。
+          python3 scripts/privacy_audit.py --forbid tsw188 --forbid npu365 --forbid 'aiii\.fun'  # privacy-audit: ignore
       - name: 生成并校验发布清单
         run: |
-          python3 clients/scripts/generate_manifest.py dist --version "$VERSION" --notes "TailAI ${RELEASE_TAG} 多端发布"
+          python3 clients/scripts/generate_manifest.py dist --version "$VERSION" --notes "CrewDeck ${RELEASE_TAG} 多端发布"
           python3 - <<'PY'
           import json
           import os
@@ -459,7 +537,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: TailAI ${{ env.RELEASE_TAG }}
+          name: CrewDeck ${{ env.RELEASE_TAG }}
           body_path: release-notes.md
           make_latest: true
           generate_release_notes: false

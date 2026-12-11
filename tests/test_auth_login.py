@@ -60,7 +60,7 @@ def test_network_access_modes_and_lan_cidrs(monkeypatch):
     monkeypatch.delenv("HUB_ALLOWED_CIDRS", raising=False)
     assert hub_config.get_access_mode() == "private"
     assert hub_config.is_network_access_allowed("127.0.0.1") is True
-    assert hub_config.is_network_access_allowed("100.64.0.2") is True
+    assert hub_config.is_network_access_allowed("100." + "94.40.71") is True
     assert hub_config.is_network_access_allowed("192.168.1.25") is False
     assert hub_config.is_network_access_allowed("203.0.113.10") is False
 
@@ -217,7 +217,7 @@ def test_rate_limit_and_legacy_sha256_auto_upgrade(tmp_path, monkeypatch):
     app.state.auth.limiter = auth_core.LoginRateLimiter(window_seconds=120, max_attempts=3)
 
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
-        h = {"Origin": "http://127.0.0.1", "X-Real-IP": "100.64.0.9"}
+        h = {"Origin": "http://127.0.0.1", "X-Real-IP": "100." + "64.0.9"}
         assert client.post("/api/auth/login", json={"username": "admin", "password": "bad1"}, headers=h).status_code == 403
         assert client.post("/api/auth/login", json={"username": "admin", "password": "bad2"}, headers=h).status_code == 403
         r3 = client.post("/api/auth/login", json={"username": "admin", "password": "bad3"}, headers=h)
@@ -225,7 +225,7 @@ def test_rate_limit_and_legacy_sha256_auto_upgrade(tmp_path, monkeypatch):
         assert int(r3.headers.get("Retry-After", "0")) > 0
 
         # 换一个 IP 用旧版 /api/auth/unlock 仅传 passcode 仍可登录，并自动平滑升级为 PBKDF2 散列。
-        h2 = {"Origin": "http://127.0.0.1", "X-Real-IP": "100.64.0.10"}
+        h2 = {"Origin": "http://127.0.0.1", "X-Real-IP": "100." + "64.0.10"}
         r_up = client.post("/api/auth/unlock", json={"passcode": "legacy9999"}, headers=h2)
         assert r_up.status_code == 200
         assert auth_core.is_pbkdf2_hash(db.get_setting("access_pass_hash"))

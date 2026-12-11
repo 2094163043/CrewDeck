@@ -32,6 +32,7 @@ from modules.engine_extensions import EngineExtensionRegistry
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
 from modules.pc_bridge import PCBridgeManager
+from modules.workbuddy_checkin import WorkBuddyCheckinManager
 
 # 兼容导入常驻主动任务管理器（若并发合入前模块尚未落盘则回退为空，合入后自动激活）
 try:
@@ -56,6 +57,22 @@ except ModuleNotFoundError as _im_err:
     if _im_err.name != "modules.im_channels":
         raise
     IMChannelManager = None
+
+# 兼容导入长任务精细提醒引擎（若并发合入前模块尚未落盘则回退为空，合入后自动激活）
+try:
+    from modules.reminder_engine import LongTaskReminderService
+except ModuleNotFoundError as _reminder_err:
+    if _reminder_err.name != "modules.reminder_engine":
+        raise
+    LongTaskReminderService = None
+
+# 兼容导入跨会话零耗接力引擎（若并发合入前模块尚未落盘则回退为空，合入后自动激活）
+try:
+    from modules.relay_engine import ThreadRelayService
+except ModuleNotFoundError as _relay_err:
+    if _relay_err.name != "modules.relay_engine":
+        raise
+    ThreadRelayService = None
 
 
 # 后台 WAL PASSIVE 检查点默认间隔（秒）；环境变量 <=0 时关闭该循环。
@@ -103,6 +120,10 @@ def create_app() -> FastAPI:
     db = HubDatabase(DB_PATH)
     exit_router = LocalExitProxyRouter(host=EXIT_PROXY_HOST, port=EXIT_PROXY_PORT)
     runner = ThreadRunManager(db=db, exit_router=exit_router)
+    wb_checkin = WorkBuddyCheckinManager(db=db, exit_router=exit_router)
+    # 将 WorkBuddy 使用事件接入签到管理器，实现使用中即时唤醒签到。
+    if callable(getattr(wb_checkin, 'on_engine_used', None)):
+        runner.on_engine_used_hook = wb_checkin.on_engine_used
     pc_bridge = PCBridgeManager(db=db, runner=runner)
     push_hub_cls: Any = PushHubManager
     if push_hub_cls is None:
@@ -134,8 +155,19 @@ def create_app() -> FastAPI:
     dots = dots_cls(db=db, runner=runner) if dots_cls is not None else None
     if dots is not None:
         dots.push_hub = push_hub
-    # 统一登记需要随服务启停的引擎扩展。
+    # 长任务精细提醒与跨会话接力服务：复用同一 db/runner/push_hub 装配；
+    # 模块未落盘时置空，路由挂载与注入自动降级，不影响主服务启动。
+    reminder_service = (LongTaskReminderService(db, runner, push_hub)
+                        if LongTaskReminderService is not None else None)
+    relay_service = (ThreadRelayService(db, runner, push_hub=push_hub,
+                                        reminder_service=reminder_service)
+                     if ThreadRelayService is not None else None)
+    # W-Wire-1 契约：runner 侧轮次终态回调（跑完推我）与上游结束事件经这两个属性联动。
+    runner.reminder_service = reminder_service
+    runner.relay_service = relay_service
+    # 统一登记需要随服务启停的引擎扩展，签到管理由注册表驱动。
     extensions = EngineExtensionRegistry()
+    extensions.register('workbuddy_checkin', wb_checkin)
     if im_hub is not None:
         extensions.register('im_channels', im_hub)
 
@@ -147,6 +179,27 @@ def create_app() -> FastAPI:
         # 启动常驻主动任务 Dots 调度循环
         if dots is not None:
             dots.start()
+        # 启动长任务提醒巡检与接力兜底巡检：start 兼容同步/异步两种实现，
+        # 单个服务启动失败只记录日志，不阻断蓝绿主流程。
+        for service in (reminder_service, relay_service):
+            try:
+                starter = getattr(service, 'start', None)
+                if callable(starter):
+                    start_result = starter()
+                    if inspect.isawaitable(start_result):
+                        await start_result
+            except Exception:
+                logging.exception("提醒/接力服务启动异常")
+        # 启动事件触发器后台轮询：start 兼容同步/异步两种实现，
+        # 启动失败只记录日志，不阻断蓝绿主流程（webhook 等路由仍可用）。
+        event_mgr = getattr(_app.state, 'event_mgr', None)
+        if event_mgr is not None:
+            try:
+                start_result = event_mgr.start()
+                if inspect.isawaitable(start_result):
+                    await start_result
+            except Exception:
+                logging.exception("事件触发器服务启动异常")
         _app.state.drain.start(db, _app.state.threads_snapshot,
                                getattr(_app.state, 'ui_prefs_snapshot', None))
         runner.on_turn_done_hook = _app.state.schedule_quota_prefetch
@@ -166,9 +219,32 @@ def create_app() -> FastAPI:
                     await wal_task
             await _app.state.stop_quota_prefetch()
             await _app.state.drain.close(db)
+            # drain 负责在跑轮次收口；再由运行器统一关闭 Kimi ACP 常驻进程，避免蓝绿槽残留。
+            await runner.close()
             # 停止常驻主动任务 Dots 调度循环
             if dots is not None:
                 await dots.stop()
+            # 容错停止接力与提醒巡检（先于推送底座收尾，遵循蓝绿排空优雅停机规范）。
+            for service in (relay_service, reminder_service):
+                stopper = getattr(service, 'stop', None) if service is not None else None
+                if callable(stopper):
+                    try:
+                        stop_result = stopper()
+                        if inspect.isawaitable(stop_result):
+                            await stop_result
+                    except Exception:
+                        # 单个服务停止失败不得阻断其余服务收尾。
+                        logging.exception("提醒/接力服务停止异常")
+            # 容错停止事件触发器轮询：stop 兼容同步/异步实现，
+            # 先于推送底座收尾，确保排空/停机期间不再发起新一轮触发检查。
+            event_mgr = getattr(_app.state, 'event_mgr', None)
+            if event_mgr is not None:
+                try:
+                    stop_result = event_mgr.stop()
+                    if inspect.isawaitable(stop_result):
+                        await stop_result
+                except Exception:
+                    logging.exception("事件触发器服务停止异常")
             if push_hub is not None:
                 try:
                     await push_hub.stop()
@@ -182,6 +258,7 @@ def create_app() -> FastAPI:
         db=db,
         exit_router=exit_router,
         runner=runner,
+        wb_checkin=wb_checkin,
         pc_bridge=pc_bridge,
         extensions=extensions,
     )
@@ -198,18 +275,31 @@ def create_app() -> FastAPI:
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
     ):
         build_kwargs["dots"] = dots
+    if "reminder_service" in sig_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+    ):
+        build_kwargs["reminder_service"] = reminder_service
+    if "relay_service" in sig_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+    ):
+        build_kwargs["relay_service"] = relay_service
     api_app = build_api_app(**build_kwargs)
     api_app.router.lifespan_context = lifespan
     api_app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=1)
     api_app.state.db = db
     api_app.state.exit_router = exit_router
     api_app.state.runner = runner
+    api_app.state.wb_checkin = wb_checkin
     api_app.state.extensions = extensions
     api_app.state.pc_bridge = pc_bridge
     api_app.state.push_hub = push_hub
     api_app.state.im_hub = im_hub
     api_app.state.dots = dots
+    api_app.state.reminder_service = reminder_service
+    api_app.state.relay_service = relay_service
     api_app.state.drain.dots = dots
+    # 注入排空态探测回调：蓝绿旧槽排空时，AGY 静默看门狗据此缩短自动收尾阈值。
+    runner.drain_probe = lambda: bool(getattr(api_app.state.drain, 'draining', False))
     return api_app
 
 

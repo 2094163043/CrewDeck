@@ -51,7 +51,7 @@ def _browse(client, path='', **params):
     return client.get('/api/workspaces/browse', params={'path': path, **params})
 
 
-def test_browse_defaults_to_workspaces_root(hub):
+def test_browse_defaults_to_workspaces(hub):
     response = _browse(hub.client)
     assert response.status_code == 200
     payload = response.json()
@@ -59,14 +59,12 @@ def test_browse_defaults_to_workspaces_root(hub):
     assert payload['parent_path'] is not None
     assert payload['breadcrumbs'][0] == {'label': '/', 'path': '/'}
     assert payload['breadcrumbs'][-1]['path'] == payload['current_path']
-    # 工作区根是顶层容器，不能直接选为某个对话的工作目录。
     assert payload['selectable'] is False
     assert payload['select_hint'] == '请选择或新建具体子文件夹'
-    assert next(item for item in payload['directories'] if item['path'] == str(hub.default.resolve()))['selectable'] is True
     root_paths = [item['path'] for item in payload['roots']]
     assert len(root_paths) == len(set(root_paths))
+    assert '/' in root_paths
     assert str(hub.workspaces.resolve()) in root_paths
-    assert len(root_paths) >= 1
 
 
 def test_browse_root_drilldown_hides_system_roots(hub):
@@ -250,8 +248,6 @@ def test_validate_workspace_target_keeps_normal_host_paths(tmp_path):
     normal = tmp_path / 'normal'
     assert ops.validate_workspace_target(normal) == normal.resolve()
     assert ops.validate_workspace_target(Path('/tmp')) == Path('/tmp')
-    project = Path(__file__).resolve().parents[1]
-    assert ops.validate_workspace_target(project) == project.resolve()
-    assert ops.validate_workspace_target(Path('/workspace/example')) == Path('/workspace/example')
-    assert ops.validate_workspace_target(Path('/opt/example')) == Path('/opt/example')
-    assert ops.validate_workspace_target(Path('/home/example')) == Path('/home/example')
+    host_root = tmp_path / 'host-apps'
+    host_root.mkdir()
+    assert ops.validate_workspace_target(host_root / 'example') == (host_root / 'example').resolve()

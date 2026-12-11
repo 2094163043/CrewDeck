@@ -1,5 +1,5 @@
-const SHELL = 'tailai-shell-e28411cb98';
-const STATIC = 'tailai-static-e28411cb98';
+const SHELL = 'tailai-shell-239043c791';
+const STATIC = 'tailai-static-239043c791';
 self.addEventListener('push', event => {
   event.waitUntil((async () => {
     let payload = {};
@@ -15,7 +15,7 @@ self.addEventListener('push', event => {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) payload = {};
     const registration = self.registration;
     if (typeof registration?.showNotification === 'function') {
-      await registration.showNotification(payload.title || 'TailAI 提醒', {
+      await registration.showNotification(payload.title || 'CrewDeck 提醒', {
         body: payload.body || '',
         icon: payload.icon || '/static/apple-touch-icon.png',
         badge: '/static/apple-touch-icon.png',

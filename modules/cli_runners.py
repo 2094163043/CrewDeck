@@ -5,7 +5,6 @@ import contextlib
 import hashlib
 import json
 import logging
-import ntpath
 import os
 try:
     import pwd
@@ -31,7 +30,7 @@ from . import config as hub_config
 from . import cli_discovery as cd, mcp_skills_hub as msh
 from . import local_media
 from . import gateway_bridge as gb
-from . import compaction_reader, inbox_core, interactive_questions, slash_commands
+from . import compaction_reader, host_metrics, inbox_core, interactive_questions, memory_core, slash_commands, subagent_questions
 from .agy_acp_server import agy_upstream_efforts, run_agy_acp_server
 from .config import ENGINE_SPECS, HOME_DIR, ensure_workspace
 from .context_bridge import TurnContextPlan, prepare_turn_context, apply_checkpoint
@@ -43,6 +42,7 @@ from .pi_rpc_server import run_pi_rpc_server
 from .config import DEFAULT_WORKSPACES
 from .workbench_ops import local_rules_text, resolve_allowed_workspace
 from .swr import Snapshot
+from .spaces_core import SpacesManager
 from .telemetry_core import build_stage_metrics
 from .streaming_slim import compact_streaming_stage_metrics, compact_streaming_tools
 from .usage_core import has_local_auth
@@ -73,6 +73,21 @@ CANCEL_STREAM_DRAIN_SECONDS = 0.2
 TURN_TOKEN_ENV = 'TAILAI_TURN_TOKEN'
 
 
+async def _terminate_running_subagents(runs, *, reason='', grace_seconds=2.0) -> int:
+    """按运行记录终止子代理进程树，兼容回收模块尚未就绪的情况。"""
+    if not runs:
+        return 0
+    try:
+        from . import turn_control
+        terminate = getattr(turn_control, 'terminate_subagent_runs_async', None)
+        if not callable(terminate):
+            return 0
+        return int(await terminate(runs, reason=reason, grace_seconds=grace_seconds) or 0)
+    except Exception:
+        # 清理失败不得改变主回合原有的结束结果。
+        return 0
+
+
 def _is_shared_default_workspace(workspace_dir: str | Path | None) -> bool:
     """判断是否为公共默认远程 AI 空间（workspaces/default）；公共空间承载多任务对话，免除跨对话锁与并发提示。"""
     if not workspace_dir or not DEFAULT_WORKSPACES:
@@ -86,8 +101,6 @@ def _is_shared_default_workspace(workspace_dir: str | Path | None) -> bool:
 def _find_pids_by_turn_token(turn_token: str) -> list[int]:
     if not turn_token:
         return []
-    if os.name != 'posix' or not Path('/proc').is_dir():
-        return []
     marker = os.fsencode(f'{TURN_TOKEN_ENV}={turn_token}')
     protected = set()
     pid = os.getpid()
@@ -97,7 +110,7 @@ def _find_pids_by_turn_token(turn_token: str) -> list[int]:
             pid = int(Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[1].split()[1])
         except (OSError, IndexError, ValueError):
             return []
-    uid = os.geteuid() if hasattr(os, 'geteuid') else None
+    uid = os.geteuid()
     matches = []
     for entry in Path('/proc').iterdir():
         if not entry.name.isdecimal() or int(entry.name) in protected:
@@ -127,42 +140,39 @@ async def _terminate_pids_and_pgid(pgid: int | None, extra_pids: Iterable[int], 
         try:
             os.kill(target, sig)
             return True
-        except (PermissionError, ProcessLookupError, OSError):
+        except (PermissionError, ProcessLookupError):
             return False
 
-    # Windows 不支持进程组与 SIGCONT/SIGKILL，仅向具体进程发送可用的终止信号。
-    is_posix = os.name == 'posix'
-    group = {-pgid} if is_posix and pgid and pgid > 1 and pgid != os.getpgrp() else set()
+    group = {-pgid} if pgid and pgid > 1 and pgid != os.getpgrp() else set()
     targets = group | {pid for pid in extra_pids if pid > 1 and pid != os.getpid()}
-    if is_posix:
-        for target in targets:
-            send(target, signal.SIGCONT)
+    for target in targets:
+        send(target, signal.SIGCONT)
     phases = [(signal.SIGTERM, grace_seconds)]
     if first_signal != signal.SIGTERM:
         phases.insert(0, (first_signal, 1.0))
-    kill_signal = getattr(signal, 'SIGKILL', signal.SIGTERM)
     for sig, grace in phases:
         for target in targets:
             send(target, sig)
         deadline = time.monotonic() + grace
-        while targets and is_posix:
+        while targets:
             targets = {target for target in targets if send(target, 0)}
             remaining = deadline - time.monotonic()
             if not targets or remaining <= 0:
                 break
             await asyncio.sleep(min(0.05, remaining))
-        if not is_posix:
-            await asyncio.sleep(grace)
     if turn_token:
         targets.update(_find_pids_by_turn_token(turn_token))
     for target in targets:
-        send(target, kill_signal)
+        send(target, signal.SIGKILL)
 
 
 def _cli_adapter(engine, *, native_slash=False, compact_only=False):
     adapter = adapter_for(engine)
-    # dsh 的 ACP 常驻适配器不支持原生斜杠与压缩分流时回退一次性通道。
-    if adapter in ('agy-acp', 'pi-rpc', 'dsh-acp') and (native_slash or compact_only):
+    # Kimi 原生 ACP 负责 plan/auto 权限、thinking、usage 与会话续聊。
+    if engine == 'kimi' and not (native_slash or compact_only):
+        return 'kimi-acp'
+    # ACP 常驻适配器不支持原生斜杠与压缩分流时回退一次性通道。
+    if adapter in ('agy-acp', 'pi-rpc', 'dsh-acp', 'kimi-acp') and (native_slash or compact_only):
         return 'one-shot'
     return adapter
 
@@ -312,7 +322,8 @@ def build_subagent_prompt_prefix(permission_mode: str, default_subagent: str, pr
         default_subagent_account='', delegate_max_parallel: int = 4, main_engine: str = '',
         main_model: str = '', main_effort: str = '', main_account: str = '',
         default_subagent_account_locked: bool | None = None, delegate_direct_max_files: int | None = None,
-        subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None) -> str:
+        subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
+        advisor_enabled: bool = False, advisor_harness: str = '') -> str:
     from .subagent_harness import clamp_runtime_value
     default_subagent_timeout = clamp_runtime_value('default_subagent_timeout', default_subagent_timeout)
     step_timeout = clamp_runtime_value('subagent_step_timeout', subagent_step_timeout)
@@ -343,6 +354,11 @@ def build_subagent_prompt_prefix(permission_mode: str, default_subagent: str, pr
         # 交接与早停回交条款：要求结构化派单，子代理早停/收口时主审先裁决再派下一单。
         handoff_note = ('派单尽量按「目标与约束 / 改动步骤 / 验收命令 / 回交条件」组织（可传 --handoff 附交接上下文）；'
                         '若子代理返回 [NEED_REPLAN]、触发连续失败早停或中途收口，主审须先调整方案或裁决阻塞点后再派下一单。')
+        cost_note = ('主审降耗硬约束：前置摸底外包：≤3~5 次只读可主审自查；'
+                     '涉及 3 个及以上文件、跨模块或超此读取量，先派 1 个只读子代理（--mode plan --read-only）汇总文件路径、关键行号与结构摘要，再拆单派写任务。'
+                     '严禁后台轮询：派发 tailai-subagent 后不得调用 manage_task / sleep / 定时轮询查进度，直接等待命令返回或系统异步唤醒。'
+                     '收口外包：大任务的修单测、静态构建、全量回归与更新 README.txt 作为最后一步收口子单委派（附 --verify-cmd）；'
+                     '收到【子代理侧验收通过】后只做极轻量抽查、蓝绿切槽与显式裁决，严禁亲自 edit_file/write_file 修业务或测试代码，也不重跑已通过的整套构建与测试。')
         same_hint = ''
         if main_engine:
             # 同模型同深度轻提示：仅在能力可用时追加，任何异常都不影响既有前缀。
@@ -368,6 +384,19 @@ def build_subagent_prompt_prefix(permission_mode: str, default_subagent: str, pr
             if verify_rounds else
             '派单可附带 --verify-cmd "<客观验收命令>" 与 --acceptance "<验收条件>"，交卷后由系统自动核验并将结果随报告返回。'
         )
+        # 四段单轴派单提示：每张子单正文固定按「目标与约束 / 改动步骤 / 验收命令 / 回交条件」
+        # 单轴四段组织；目标段保留用户原话并显式写 Non-goals 禁止范围，验收段拆分机检与目视。
+        axis_note = ('单轴派单四段提示：每张子单按「目标与约束 / 改动步骤 / 验收命令 / 回交条件」四段单轴组织：'
+                     '目标与约束段完整保留用户原话，并显式写明 Non-goals 禁止范围（逐条列出本轮禁止改动的文件、模块与行为）；'
+                     '改动步骤段按单轴顺序列步骤；验收命令段拆分机检命令（--verify-cmd 客观命令，可自动执行）'
+                     '与人工目视项（--acceptance 单列，需人工确认的视觉/交互/文案项）。')
+        # 高门槛顾问位三关口提示：仅在显式启用顾问位时追加一行，避免普通会话误消耗稀缺顾问名额。
+        advisor_note = ''
+        if advisor_enabled:
+            advisor_engine_txt = f'（顾问引擎：{advisor_harness.strip()}）' if str(advisor_harness or '').strip() else ''
+            advisor_note = ('高门槛顾问位：仅 visual_or_tone / major_plan_fork / rework_arbitration 三关口可调用 '
+                            f'tailai-subagent --advisor-gate{advisor_engine_txt}（简报限 <=3KB 纯文本），'
+                            '其余决策一律不得打扰顾问位。')
         return ('主审子做四步硬契约：1）派单执行。主对话作为主审官，负责需求拆解、只读巡检、明确子任务和验收标准。'
                 f'{scope_note}均委派给默认子代理 {label}{description}：'
                 f'tailai-subagent --cwd "$PWD" --mode auto{options} "<具体任务与验收标准>"'
@@ -379,11 +408,12 @@ def build_subagent_prompt_prefix(permission_mode: str, default_subagent: str, pr
                 '派单可加 --allowed-paths "路径1,路径2" 限定修改范围；用 --task-kind review 指定只读审查任务，或用 --read-only 盲审。'
                 '用 tailai-subagent --inspect <会话ID> [--file <路径>] 查看完整本轮净 Diff；打回优先用 tailai-subagent --resume <会话ID> "<整改清单>" 原会话续跑并自动升档思考深度。'
                 '4）验收通过后简洁汇报审查发现、返工项与最终结果。'
+                f'{cost_note}'
                 '账号与渠道边界：自动切号仅限在当前默认子代理渠道内切换同渠道备用账号并保持原模型；'
                 '若当前渠道全部已登录可用账号均已耗尽额度（或子代理返回「渠道额度已耗尽」停机提示），'
                 '严禁自行查询或擅自改派其他渠道（如 Codex / AGY / Droid / Pi 等），'
                 '必须立即停止后续派单并如实向用户汇报当前进度与耗尽状态，由用户决定切换至哪个渠道或模型。'
-                f'{handoff_note}{same_hint}{delegate_parallel_strategy(delegate_max_parallel)}\n')
+                f'{handoff_note}{same_hint}{axis_note}{advisor_note}{delegate_parallel_strategy(delegate_max_parallel)}\n')
     if re.search(r'子代理|subagent|harness|@sub:', prompt_text, re.I):
         account_note = f'（{label}）' if account and account != ea.DEFAULT else ''
         return f'子任务可使用 tailai-subagent --cwd "$PWD" --mode {permission_mode}{options} "<任务>"{account_note}（{f"默认引擎为 {label}，" if label else ""}也可用 --harness 换其他引擎）。\n'
@@ -434,6 +464,22 @@ def codex_usage_baseline(codex_home: str, session_id: str) -> dict[str, int] | N
         cached_tokens=int(baseline.get('cached_input_tokens') or 0),
         reasoning_tokens=int(baseline.get('reasoning_output_tokens') or 0),
     )
+
+
+def _apply_kimi_api_key_env(env: dict[str, str], auth: dict[str, Any], model: str = '', effort: str = '') -> None:
+    """将 Kimi API Key 与思考深度注入原生 2.10.0 CLI 环境。"""
+    env['KIMI_MODEL_NAME'] = str(model or 'kimi-for-coding')
+    env['KIMI_MODEL_API_KEY'] = str(auth.get('token') or '')
+    env['KIMI_MODEL_PROVIDER_TYPE'] = 'kimi'
+    env['KIMI_MODEL_BASE_URL'] = str(auth.get('base_url') or 'https://api.kimi.com/coding/v1')
+    if effort in ('low', 'medium', 'high'):
+        env['KIMI_MODEL_THINKING_EFFORT'] = effort
+    else:
+        env.pop('KIMI_MODEL_THINKING_EFFORT', None)
+    # 清理旧版 Kimi -> Claude Code 耦合残留，避免原生 CLI 误读代理认证。
+    for key in ('CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN',
+                'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'):
+        env.pop(key, None)
 
 
 def build_cli_command(
@@ -490,7 +536,7 @@ def build_cli_command(
         cmd.append("-")
         return cmd, prompt.encode("utf-8")
 
-    if engine in ("claude", "glm") or (engine == "kimi" and kimi_mode == "api_key"):
+    if engine in ("claude", "glm"):
         bin_path = ENGINE_SPECS["claude"]["binary"]
         cmd = [
             bin_path,
@@ -506,37 +552,20 @@ def build_cli_command(
             cmd.append("--dangerously-skip-permissions")
         if model:
             cmd.extend(["--model", model])
-        if effort in ('low', 'medium', 'high', 'max') and engine in ('claude', 'glm', 'kimi'):
+        if effort in ('low', 'medium', 'high', 'max') and engine in ('claude', 'glm'):
             cmd.extend(["--effort", effort])
         if resume_session_id:
             cmd.extend(["--resume", resume_session_id])
         return cmd, prompt.encode("utf-8")
 
     if engine == "kimi":
-        bin_path = ENGINE_SPECS["kimi"]["binary"]
-        cmd = [
-            bin_path,
-            "--print",
-            "--input-format",
-            "text",
-            "--output-format",
-            "stream-json",
-            "--work-dir",
-            workspace_dir,
-        ]
-        if perm == "plan":
-            cmd.append("--plan")
-        else:
-            cmd.append("--yolo")
+        # 2.10.0 原生单次模式；plan/auto 与 thinking 由 ACP 通道负责。
+        cmd = [ENGINE_SPECS["kimi"]["binary"], '-p', prompt, '--output-format', 'stream-json']
         if model:
-            cmd.extend(["--model", model])
-        if effort in ("medium", "high", "max"):
-            cmd.append("--thinking")
-        elif effort == "low":
-            cmd.append("--no-thinking")
+            cmd.extend(['-m', model])
         if resume_session_id:
-            cmd.extend(["--session", resume_session_id])
-        return cmd, prompt.encode("utf-8")
+            cmd.extend(['-S', resume_session_id])
+        return cmd, None
 
     if engine == "agy":
         bin_path = ENGINE_SPECS["agy"]["binary"]
@@ -775,6 +804,8 @@ class StreamTurnAccumulator:
         self._agy_acp_home = None
         self._agy_checkpoint_checked = float('-inf')
         self._agy_checkpoint_cursor = None
+        # 看门狗等扩展阶段指标：随 build_telemetry 透传到实时遥测与终态落盘。
+        self.stage_metrics: dict[str, dict[str, Any]] = {}
 
     @property
     def thinking(self):
@@ -1032,6 +1063,9 @@ class StreamTurnAccumulator:
         metrics['thinking_ms'] = int(think_ms or 0)
         if self.prompt_dispatched:
             metrics['prompt_dispatched'] = True
+        # 看门狗预警/自动收尾状态随遥测透传，实时广播与落盘共用同一字段。
+        if self.stage_metrics:
+            metrics.update(self.stage_metrics)
         headline = _extract_thinking_headline(self.thinking)
         if headline:
             metrics['thinking_headline'] = headline
@@ -1179,6 +1213,12 @@ class StreamTurnAccumulator:
             self._settle_active_thinking()
         now = time.perf_counter()
         if status == 'running':
+            # 工具执行期间不得继续累计思考时长：与思考段落切分规则保持一致，
+            # 规划类工具不打断思考（计时器照常运行），其余工具进入运行态时
+            # 同步暂停思考计时器，防止工具执行耗时被计入 thinking_duration_ms。
+            # 工具结束后模型再次输出思考流时，thinking.setter 会自动重启 _think_start_mono。
+            if not _is_plan_tool_title(title):
+                self._stop_thinking()
             self._tool_start_monos.setdefault(key, now)
         start = self._tool_start_monos.pop(key, None) if status in ('done', 'error', 'cancelled') else None
         if key in self._tool_index:
@@ -1357,9 +1397,41 @@ class StreamTurnAccumulator:
         return changed | self._feed_agy(ev)
 
     def _feed_kimi(self, ev: dict[str, Any]) -> set[str]:
-        """Parse kimi-cli `--print --output-format stream-json` OpenAI-message style NDJSON lines."""
+        """Parse native Kimi Code 2.10.0 stream-json metadata and messages."""
         changed: set[str] = set()
         role = ev.get("role")
+        etype = ev.get("type")
+        if role == 'meta':
+            if etype == 'session.resume_hint':
+                session_id = str(ev.get('session_id') or '').strip()
+                if session_id:
+                    self.session_id = session_id
+                    changed.add('session')
+            elif etype == 'turn.step.retrying':
+                error_name = str(ev.get('error_name') or 'Kimi 上游重试')
+                error_message = str(ev.get('error_message') or ev.get('message') or '')
+                attempt = str(ev.get('next_attempt') or '')
+                maximum = str(ev.get('max_attempts') or '')
+                suffix = f'（{attempt}/{maximum}）' if attempt and maximum else (f'（第 {attempt} 次）' if attempt else '')
+                self.record_commentary(f'{error_name}{suffix}：{error_message}'.strip('：'))
+                changed.add('content')
+            # system.version 仅为启动元数据，不进入正文或错误。
+            return changed
+        if etype == 'error':
+            code = str(ev.get('code') or '').strip()
+            message = str(ev.get('message') or ev.get('error') or ev.get('details') or 'Kimi 返回错误')
+            self.errors.append(f'{code}: {message}' if code else message)
+            changed.add('content')
+            return changed
+        if etype == 'goal.summary':
+            # tokensUsed 是目标累计 token 数，仅能补充上下文占用，不能冒充输入/输出分项。
+            tokens = ev.get('tokensUsed')
+            if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
+                self.context_window = max(self.context_window, tokens)
+                self.agy_context_snapshot = dict(used=tokens, size=self.context_window)
+                self.agy_context_updated_at = time.time()
+                changed.add('usage')
+            return changed
         if role == "assistant":
             content = ev.get("content")
             if isinstance(content, str) and content:
@@ -2072,14 +2144,46 @@ def _reserve_thread_start(method):
     return run
 
 
+# 子代理冒泡提问的短 TTL 缓存：enrich_thread_state 调用频繁，避免每次都扫描提问目录。
+_SAQ_LIST_CACHE: dict[str, tuple[float, list]] = {}
+_SAQ_LIST_TTL = 1.0
+
+
+def _list_pending_subagent_questions_cached(thread_id: str) -> list:
+    """带 1 秒 TTL 的未决子代理提问列表；查询失败一律按空列表兜底。"""
+    thread_id = str(thread_id or '')
+    now = time.monotonic()
+    cached = _SAQ_LIST_CACHE.get(thread_id)
+    if cached is not None and now - cached[0] < _SAQ_LIST_TTL:
+        return cached[1]
+    try:
+        records = subagent_questions.list_pending_subagent_questions(thread_id)
+    except Exception:
+        records = []
+    if len(_SAQ_LIST_CACHE) > 512:
+        _SAQ_LIST_CACHE.clear()
+    _SAQ_LIST_CACHE[thread_id] = (now, records)
+    return records
+
+
+def _invalidate_saq_list_cache(thread_id: str = '') -> None:
+    """提问状态发生写入后立即失效缓存，保证广播出去的状态不含过期冒泡。"""
+    if thread_id:
+        _SAQ_LIST_CACHE.pop(str(thread_id), None)
+    else:
+        _SAQ_LIST_CACHE.clear()
+
+
 class ThreadRunManager:
     """Manages active CLI runs, WebSocket pub/sub, cancellation, and auth status."""
 
-    def __init__(self, db: HubDatabase, exit_router: LocalExitProxyRouter) -> None:
+    def __init__(self, db: HubDatabase, exit_router: LocalExitProxyRouter, *, drain_probe=None) -> None:
         self.db = db
         self.snapshot = Snapshot('engines', 90, db)
         exit_router.snapshot.db = db
         self.exit_router = exit_router
+        # 排空态探测回调：由 app 层注入，AGY 静默看门狗据此缩短旧槽排空期的收尾阈值。
+        self.drain_probe = drain_probe
         self._controls = {}
         # 当前轮活跃累加器；追加提交先于适配器启动时也能按原顺序补记锚点。
         self._turn_accs: dict[str, StreamTurnAccumulator] = {}
@@ -2118,6 +2222,43 @@ class ThreadRunManager:
         # 可选注入：额度探测器与切号成功回调，缺省时自动切号仍可基于本地冷却记录工作。
         self.quota_inspector = None
         self.on_account_switched_hook: Callable[[str], Any] | None = None
+        # 可选注入：跨会话零耗接力服务（relay_engine.ThreadRelayService）。缺省 None 时
+        # on_question 不做自动采纳，轮次终态也不触发 handle_upstream_finished。
+        self.relay_service: Any = None
+        # 可选注入：长任务精细提醒服务（reminder_engine.LongTaskReminderService）。缺省 None 时
+        # 轮次终态收口不发送完工提醒，提醒引擎仍可通过自身 5 秒巡检独立工作。
+        self.reminder_service: Any = None
+
+    async def close(self) -> None:
+        """关闭运行器持有的常驻引擎连接；当前显式回收 Kimi ACP 空闲进程。"""
+        from .kimi_acp_server import close_kimi_pool
+        await close_kimi_pool()
+
+    def _build_agy_drain_probe(self):
+        """构造排空态探测回调；探测缺失或异常一律按未排空处理，不影响主流程。"""
+        probe = getattr(self, 'drain_probe', None)
+
+        def is_draining() -> bool:
+            try:
+                return bool(probe()) if callable(probe) else False
+            except Exception:
+                return False
+        return is_draining
+
+    def _build_agy_subagent_probe(self, thread_id, assistant_msg_id):
+        """构造子代理在跑探测回调：优先按消息实时轻查，缺消息 ID 时回退按会话查询。"""
+        def has_active_subagents() -> bool:
+            try:
+                if assistant_msg_id is not None:
+                    list_running = getattr(self.db, 'list_running_subagent_runs_for_message', None)
+                    if callable(list_running):
+                        return bool(list_running(thread_id, assistant_msg_id))
+                    return False
+                list_running = getattr(self.db, 'list_running_subagent_runs_for_thread', None)
+                return bool(list_running(thread_id)) if callable(list_running) else False
+            except Exception:
+                return False
+        return has_active_subagents
 
     def _notify_engine_used(self, engine: str, account_id: str) -> None:
         """通知一次引擎使用中签到；签到失败不得阻断主对话流程。"""
@@ -2249,9 +2390,22 @@ class ThreadRunManager:
         thread.update(running=self.is_running(tid), queued_turns=items, queued_count=len(items),
                       queue_paused=self.is_queue_paused(tid))
         live_q = control.pending_question if control else None
+        if live_q is None:
+            # 主线程自身没有实时提问时，冒泡未决的子代理提问，让用户能在会话侧直接回答。
+            pending_saq = _list_pending_subagent_questions_cached(tid)
+            if pending_saq:
+                try:
+                    live_q = subagent_questions.format_question_for_thread_ui(pending_saq[0])
+                except Exception:
+                    live_q = None
         thread.update(awaiting_input=bool(live_q), pending_question=live_q,
                       pending_question_count=len(live_q.get('questions') or []) if live_q else 0,
                       pending_question_mode=live_q.get('mode') if live_q else None)
+        # 暂搁、引擎轨迹与本轮变更文件始终透出；内存态残缺字典按缺省值兜底，兼容旧库。
+        thread.update(snooze_until=thread.get('snooze_until') or 0.0,
+                      is_snoozed=bool(thread.get('is_snoozed')),
+                      engine_history=list(thread.get('engine_history') or []),
+                      last_turn_changed_files=list(thread.get('last_turn_changed_files') or []))
         return thread
 
     def get_dismissed_followup_questions(self) -> dict:
@@ -2290,7 +2444,40 @@ class ThreadRunManager:
 
     def respond_pending_question(self, thread_id: str, question_id: str, action: str,
                                  answers: dict | None = None, note: str = '') -> dict:
-        """校验并回答实时提问，立即解除引擎任务的等待。"""
+        """校验并回答实时提问，立即解除引擎任务的等待。
+
+        question_id 以 saq_ 开头时优先走子代理冒泡提问中继：回答落盘后立即广播
+        解除 awaiting_input，等待中的子代理进程轮询到结果后自行恢复。
+        """
+        if str(question_id or '').startswith(subagent_questions.QID_PREFIX):
+            record = subagent_questions.get_subagent_question(question_id)
+            if record is None:
+                raise LookupError('该子代理提问已过期或已处理')
+            try:
+                formatted = subagent_questions.format_question_for_thread_ui(record)
+            except Exception:
+                formatted = {'questions': []}
+            cleaned_answers, cleaned_note = interactive_questions.validate_question_submission(
+                formatted, action, answers, note)
+            subagent_questions.answer_subagent_question(
+                question_id, action=action, answers=cleaned_answers, note=cleaned_note)
+            _invalidate_saq_list_cache(thread_id)
+            # 中继完成后立即刷新会话状态：解除 awaiting_input 并推送最新线程快照。
+            try:
+                self.state_revision += 1
+                self.bump_thread_state(thread_id)
+                self._broadcast(thread_id, dict(type='turn_question', thread_id=thread_id, message_id=None,
+                                                awaiting_input=False, pending_question=None, event=action))
+                current = self.enrich_thread_state(self.db.get_thread(thread_id) or {'id': thread_id})
+                current.pop('pending_question', None)
+                self.broadcast_global(dict(type='thread_state', thread_id=thread_id, thread=current))
+            except Exception:
+                # 广播旁路失败不影响中继结果，子代理侧轮询仍能读到落盘回答。
+                logging.exception("子代理提问回答广播异常 (thread_id=%s)", thread_id)
+            return dict(ok=True, mode='live', source='subagent', action=action, question_id=question_id,
+                        run_id=str(record.get('run_id') or ''),
+                        summary=interactive_questions.summarize_question_answers(
+                            formatted, action, cleaned_answers, cleaned_note))
         control = self._controls.get(thread_id)
         pending = control.pending_question if control else None
         if not pending:
@@ -2330,6 +2517,8 @@ class ThreadRunManager:
                            subagent_lock_wait_sec: int | None = None, agy_native_orchestrator: bool | None = None,
                            default_subagent_account_locked: bool | None = None,
                            subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
+                           advisor_enabled: bool = False,
+                           advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
                            **run_options) -> dict[str, Any]:
         if engine.startswith('custom_'):
             raise ValueError(CUSTOM_MAIN_ENGINE_ERROR)
@@ -2354,6 +2543,9 @@ class ThreadRunManager:
                        delegate_max_parallel=delegate_max_parallel, subagent_lock_wait_sec=subagent_lock_wait_sec,
                        subagent_step_timeout=subagent_step_timeout, subagent_verify_rounds=subagent_verify_rounds,
                        agy_native_orchestrator=agy_native_orchestrator,
+                       advisor_enabled=advisor_enabled,
+                       advisor_harness=advisor_harness, advisor_gate_limit=advisor_gate_limit,
+                       advisor_breaker_pct=advisor_breaker_pct,
                        workspace_dir=workspace_dir or thread['workspace_dir'], attachments=list(attachments or []))
         if not self.is_running(thread_id) and not self._queued_turns.get(thread_id):
             started = await self.start_turn(thread_id, user_text, **options)
@@ -2561,6 +2753,59 @@ class ThreadRunManager:
         finally:
             if proc is not None and not soft:
                 _close_proc_pipes(proc)
+        # 即使本槽已无主进程，也要按会话收口跨槽或孤儿子代理。
+        if self.db is not None:
+            running_runs = []
+            try:
+                list_running = getattr(self.db, 'list_running_subagent_runs_for_thread', None)
+                if callable(list_running):
+                    running_runs = list_running(thread_id) or []
+                else:
+                    list_runs = getattr(self.db, 'list_subagent_runs_for_thread', None)
+                    if callable(list_runs):
+                        running_runs = [run for run in (list_runs(thread_id) or [])
+                                        if run.get('status') == 'running']
+                    else:
+                        list_messages = getattr(self.db, 'list_messages', None)
+                        if callable(list_messages):
+                            running_runs = [
+                                run for message in (list_messages(thread_id) or [])
+                                for run in (message.get('subagent_runs') or [])
+                                if run.get('status') == 'running'
+                            ]
+            except Exception:
+                # 查询失败不能阻断原有的主进程停止流程。
+                running_runs = []
+            if running_runs:
+                reason = '用户已手动停止对话，后台子任务已终止'
+                try:
+                    await _terminate_running_subagents(running_runs, reason=reason, grace_seconds=2.0)
+                except Exception:
+                    pass
+                message_ids = []
+                seen_message_ids = set()
+                for run in running_runs:
+                    try:
+                        message_id = int(run.get('message_id') or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if message_id > 0 and message_id not in seen_message_ids:
+                        seen_message_ids.add(message_id)
+                        message_ids.append(message_id)
+                for message_id in message_ids:
+                    try:
+                        interrupt = getattr(self.db, 'interrupt_message_subagent_runs', None)
+                        if callable(interrupt):
+                            interrupt(thread_id, message_id, error_text=reason)
+                    except Exception:
+                        pass
+                    if self._subscribers.get(thread_id):
+                        try:
+                            runs = self.db.list_subagent_runs_for_message(thread_id, message_id)
+                            self._broadcast(thread_id, dict(type='turn_update', thread_id=thread_id,
+                                            message_id=message_id, subagent_runs=runs))
+                        except Exception:
+                            pass
         return True
 
     async def stop_and_wait(self, thread_id, *, soft=False):
@@ -2634,6 +2879,8 @@ class ThreadRunManager:
         is_new_thread: bool = False,
         account_mode: str = "",
         _from_queue: bool = False,
+        advisor_enabled: bool = False,
+        advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
     ) -> dict[str, Any]:
         if engine.startswith('custom_'):
             raise ValueError(CUSTOM_MAIN_ENGINE_ERROR)
@@ -2667,11 +2914,16 @@ class ThreadRunManager:
             title_fields = {}
             if (not prior_messages and thread["title"] in ("新对话", "New Chat")
                     and thread.get('title_source') not in ('manual', 'ai')):
-                title_fields = dict(title=first_turn_title(user_text, attachments), title_source='heuristic')
+                title_fields = dict(title=first_turn_title(user_text or '', attachments), title_source='heuristic')
 
             # 检查点只在存在历史时读取，并与其余同步数据库操作共享一次线程池往返。
             checkpoint = self.db.compact_checkpoint(thread_id) if prior_messages else None
             self.db.upsert_run_lease(thread_id)
+            # 轮次启动即记录引擎轨迹（保序去重写入 engine_history）；失败不影响启动。
+            try:
+                self.db.record_thread_engine(thread_id, engine)
+            except Exception:
+                pass
             # 待发项按入队快照执行；期间用户为后续轮次保存的模型、账号和工作区应保留。
             if not _from_queue:
                 title_fields.update(account_prefs, workspace_dir=ws_dir, preferred_engine=engine,
@@ -2685,10 +2937,26 @@ class ThreadRunManager:
         thread, chosen_account, mode, ws_dir, prior_messages, checkpoint = await asyncio.to_thread(prepare_turn)
         if thread_id in self._cancelled_threads:
             raise RuntimeError("轮次已在启动过程中停止")
+        # 薄接入显式记忆轻量捕获：本轮开始处理用户消息时提炼「记住：…」等长期偏好语句；
+        # 任何异常都容错不阻断正常对话；命中条目经全局广播通知前端刷新记忆面板。
+        if user_text and not native_slash:
+            captured_memories: list[dict] = []
+            try:
+                captured_memories = memory_core.capture_explicit_memories(
+                    self.db, user_text, thread_id=thread_id,
+                    space_id=self._session_memory_space_id(thread_id), workspace_dir=ws_dir)
+            except Exception:
+                captured_memories = []
+            if captured_memories:
+                try:
+                    self.broadcast_global({'type': 'memory_update', 'thread_id': thread_id,
+                                           'count': len(captured_memories)})
+                except Exception:
+                    pass
         try:
             # 普通文本不读取斜杠配置；只有显式原生命令或以斜杠开头的文本才进入检测。
             is_native_slash = bool(native_slash)
-            if not native_slash and user_text.lstrip().startswith('/'):
+            if not native_slash and (user_text or '').lstrip().startswith('/'):
                 is_native_slash = bool(slash_commands.passthrough(_main_slash_scope(self.db, engine, ws_dir), user_text))
             # 主账号被手动锁定时，本轮强制使用锁定账号并彻底关闭预切与中途自动切号。
             locked_main = ''
@@ -2734,7 +3002,14 @@ class ThreadRunManager:
             with ea.bound(self.db, engine, scoped_account):
                 effective_exit = gb.effective_exit(self.db, engine, exit_choice,
                     provider=_builtin_agent_provider(self.db) if engine == cd.BUILTIN_AGENT_ID else None)
-                prompt = user_text
+                prompt = user_text or ''
+                # 宿主机负载超载提示：正常态返回空串零开销；异常态把单行提示轻量附入本轮上下文。
+                try:
+                    load_notice = host_metrics.build_agent_load_notice()
+                except Exception:
+                    load_notice = ''
+                if load_notice:
+                    prompt = load_notice + '\n\n' + prompt
                 missing_paths = ['.tailai_uploads/' + item['rel_path'] for item in attachments or []
                                  if '.tailai_uploads/' + item['rel_path'] not in prompt]
                 if missing_paths:
@@ -2757,7 +3032,7 @@ class ThreadRunManager:
                             thread_id=thread_id,
                             role="user",
                             attachments=attachments,
-                            content=user_text,
+                            content=user_text or '',
                             engine=engine,
                             model=model,
                             effort=effort,
@@ -2818,7 +3093,17 @@ class ThreadRunManager:
                     # 全局列表只带轻量状态，选项全文仅走当前会话与详情。
                     current.pop('pending_question', None)
                     self.broadcast_global(dict(type='thread_state', thread_id=thread_id, thread=current))
-                    if (event_kind == 'opened' and self.push_hub is not None and not suppress_push):
+                    # 跨会话接力自动采纳：提问刚打开且目标会话正被接力盯守时，先尝试代答
+                    # 全部带唯一明确推荐项的题目；采纳成功即放行轮次，无需再推打扰通知。
+                    auto_accepted = False
+                    if event_kind == 'opened' and self.relay_service is not None and pending_payload:
+                        try:
+                            auto_accepted = bool(self.relay_service.maybe_auto_accept_question(thread_id, pending_payload))
+                        except Exception:
+                            # 自动采纳仅为旁路优化：任何异常都不影响提问链路与主轮次。
+                            logging.exception("接力自动采纳提问异常 (thread_id=%s)", thread_id)
+                    if (event_kind == 'opened' and self.push_hub is not None and not suppress_push
+                            and not auto_accepted):
                         try:
                             self.push_hub.notify_task_event(
                                 event_type='needs_confirm', scope='cloud', target_id=thread_id,
@@ -2862,6 +3147,10 @@ class ThreadRunManager:
                         exit_choice=exit_choice,
                         account_locked=bool(locked_main),
                         explicit_account=mode == 'fixed',
+                        advisor_enabled=advisor_enabled,
+                        advisor_harness=advisor_harness,
+                        advisor_gate_limit=advisor_gate_limit,
+                        advisor_breaker_pct=advisor_breaker_pct,
                     )
                 )
                 self._active_tasks[thread_id] = task
@@ -2900,16 +3189,15 @@ class ThreadRunManager:
                     os.symlink(str(shared_rules), str(claude_md))
             except Exception:
                 pass
-        if pwd is not None and hasattr(os, 'geteuid') and hasattr(os, 'chown'):
-            try:
-                pw = pwd.getpwnam("tailai")
-                if os.geteuid() == 0:
-                    os.chown(cdir, pw.pw_uid, pw.pw_gid)
-                    os.chown(cfg_json, pw.pw_uid, pw.pw_gid)
-                    if hasattr(os, 'lchown') and claude_md.is_symlink():
-                        os.lchown(claude_md, pw.pw_uid, pw.pw_gid)
-            except Exception:
-                pass
+        try:
+            pw = pwd.getpwnam("tailai")
+            if os.geteuid() == 0:
+                os.chown(cdir, pw.pw_uid, pw.pw_gid)
+                os.chown(cfg_json, pw.pw_uid, pw.pw_gid)
+                if claude_md.is_symlink():
+                    os.lchown(claude_md, pw.pw_uid, pw.pw_gid)
+        except Exception:
+            pass
         return str(cdir)
 
     @ea.pinned
@@ -2938,6 +3226,9 @@ class ThreadRunManager:
         return acc.session_id or session_id, acc.content or acc.compact_summary
 
     _RESUME_RULE_REMINDER = ('【续聊提醒】继续遵守主审子做四步硬契约（小单直做豁免外的改动与测试委派 tailai-subagent 并尽量附带 --verify-cmd / --acceptance 验收条件；'
+                             '前置摸底外包：≤3~5 次只读可自查，涉及 3 个及以上文件、跨模块或超此读取量先派只读子代理（--mode plan --read-only）汇总路径、关键行号与结构摘要再拆单；'
+                             '严禁后台轮询：派发后不得调用 manage_task / sleep / 定时轮询，直接等命令返回或系统异步唤醒；'
+                             '收口外包：大任务修单测、静态构建、全量回归、更新 README.txt 走最后收口子单（附 --verify-cmd），收到【子代理侧验收通过】后只轻量抽查、蓝绿切槽与显式裁决，不亲自 edit_file/write_file 修业务或测试，不重跑已通过的全套构建与测试；'
                              '验收未通过由子代理侧自动复审整改，主对话做轻量终验并给出显式审查结论；'
                              '同渠道全部账号额度耗尽时严禁擅自改派其他渠道，须立即停下询问用户）。\n')
 
@@ -2948,7 +3239,9 @@ class ThreadRunManager:
                                   *, main_model: str = '', main_effort: str = '', main_account: str = '',
                                   native_orchestrator: str = '', default_subagent_account_locked: bool | None = None,
                                   delegate_direct_max_files: int | None = None,
-                                  subagent_verify_rounds: int | None = None) -> str:
+                                  subagent_verify_rounds: int | None = None,
+                                  advisor_enabled: bool = False,
+                                  advisor_harness: str = '', memory_fp: str = '') -> str:
         """生成补充规则与协作模式的稳定短指纹，用于判断续聊时是否可跳过重复注入。"""
         from .subagent_harness import clamp_delegate_max_parallel
         payload = [supplement, permission_mode, default_subagent, default_subagent_model,
@@ -2960,6 +3253,9 @@ class ThreadRunManager:
         # 原生直通模型仅在命中时纳入指纹，未命中时与历史指纹保持完全一致。
         if native_orchestrator:
             payload.append(native_orchestrator)
+        # 顾问位开关与引擎仅在显式启用时纳入指纹，缺省关闭保持旧指纹完全兼容。
+        if advisor_enabled:
+            payload.append(('advisor_gate', advisor_harness or 'on'))
         # 锁定标记仅在显式布尔时纳入指纹，缺省 None 保持旧指纹完全兼容。
         if default_subagent_account_locked is not None:
             payload.append(('account_locked', default_subagent_account_locked))
@@ -2967,6 +3263,9 @@ class ThreadRunManager:
             payload.append(('direct_max_files', delegate_direct_max_files))
         if subagent_verify_rounds is not None:
             payload.append(('verify_rounds', subagent_verify_rounds))
+        # 跨会话长期记忆指纹仅在非空时纳入：无记忆时与改动前的指纹逐字节一致，零影响。
+        if memory_fp:
+            payload.append(('memory_fp', memory_fp))
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()[:16]
 
     def _compose_prompt_with_rules(self, *, engine: str, resume_session_id: str | None, permission_mode: str,
@@ -2979,8 +3278,17 @@ class ThreadRunManager:
                                    native_orchestrator: str = '',
                                    default_subagent_account_locked: bool | None = None,
                                    subagent_step_timeout: int | None = None,
-                                   subagent_verify_rounds: int | None = None) -> tuple[str, str | None]:
-        """按原生会话指纹决定是否注入完整规则；返回 (最终提示词, 待登记的指纹)。"""
+                                   subagent_verify_rounds: int | None = None,
+                                   advisor_enabled: bool = False,
+                                   advisor_harness: str = '', advisor_gate_limit: int = 3,
+                                   advisor_breaker_pct: float = 30,
+                                   memory_fp: str = '', memory_block: str = '') -> tuple[str, str | None]:
+        """按原生会话指纹决定是否注入完整规则；返回 (最终提示词, 待登记的指纹)。
+
+        memory_fp / memory_block 为跨会话长期记忆的独立指纹位与上下文块：
+        记忆变化会改变指纹，从而在续聊时重新注入完整规则与最新记忆块；
+        记忆未变化时走既有跳过路径，不重复注入记忆内容。
+        """
         from .subagent_harness import resolve_subagent_runtime
         runtime = resolve_subagent_runtime(
             self.db,
@@ -2998,6 +3306,8 @@ class ThreadRunManager:
             default_subagent_account_locked=default_subagent_account_locked,
             delegate_direct_max_files=direct_max,
             subagent_verify_rounds=verify_rounds,
+            advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
+            memory_fp=memory_fp,
         )
         if resume_session_id and self._session_rule_fingerprints.get((engine, resume_session_id)) == fingerprint:
             # 同一原生会话续聊且补充规则与模式未变：不再重复拼接数千字契约。
@@ -3029,14 +3339,46 @@ class ThreadRunManager:
             delegate_direct_max_files=direct_max,
             subagent_step_timeout=step_timeout,
             subagent_verify_rounds=verify_rounds,
+            advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
         )
         prefix = f'当前工作区补充规则：\n{supplement[:128000]}\n\n' if supplement else ''
+        # 跨会话长期记忆块：仅在非空时并入本轮上下文前缀，记忆为空零注入零开销。
+        if memory_block:
+            prefix = memory_block + '\n\n' + prefix if prefix else memory_block + '\n\n'
         if permission_mode == 'delegate' and native_orchestrator:
             # 原生规划器与执行器共用上下文，不再注入要求外部 tailai-subagent 的四步硬契约。
             native_hint = (f'当前会话已直通 AGY 原生 Orchestrator（{native_orchestrator}），'
                            '由原生规划器与执行器在同上下文内完成规划、改动与复核，无需调用 tailai-subagent。\n')
             return prefix + native_hint + prompt_to_send, fingerprint
         return prefix + hint + prompt_to_send, fingerprint
+
+    def _session_memory_space_id(self, thread_id: str) -> str:
+        """安全获取会话归属的 space_id（取首个绑定空间）；任何异常返回空串。"""
+        try:
+            thread_space_ids = self.db.list_thread_space_ids(thread_id)
+            return str(thread_space_ids[0]) if thread_space_ids else ''
+        except Exception:
+            return ''
+
+    def _session_memory_context(self, thread_id: str, prompt: str, workspace_dir: str) -> tuple[str, str]:
+        """安全获取跨会话长期记忆块与指纹位；任何异常返回 ('', '')，绝不阻断主对话。
+
+        会话归属空间经 list_thread_space_ids 取首个（容错）；记忆块按
+        space / workspace / global 作用域过滤，touch=True 更新命中统计。
+        """
+        space_id = self._session_memory_space_id(thread_id)
+        try:
+            return memory_core.build_memory_context_block(
+                self.db, prompt, space_id=space_id, workspace_dir=workspace_dir, touch=True)
+        except Exception:
+            return ('', '')
+
+    def _session_space_prefix(self, thread_id: str) -> str:
+        """安全获取会话归属空间的上下文前缀；任何异常返回空串，绝不阻断主对话。"""
+        try:
+            return SpacesManager(self.db).build_space_context_prefix(thread_id)
+        except Exception:
+            return ''
 
     def _remember_rule_fingerprint(self, acc: StreamTurnAccumulator, engine: str) -> None:
         """本轮拿到有效原生 session_id 后登记指纹，供下一轮续聊判断。"""
@@ -3070,6 +3412,8 @@ class ThreadRunManager:
         prior_messages: list[dict[str, Any]] | None = None,
         agy_native_orchestrator: bool | None = None,
         account_switches: list[dict[str, Any]] | None = None,
+        advisor_enabled: bool = False,
+        advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
     ) -> tuple[StreamTurnAccumulator, int, str]:
         acc = acc or StreamTurnAccumulator(engine, model=model)
         control = self._controls.get(thread_id)
@@ -3175,6 +3519,9 @@ class ThreadRunManager:
         base_env['TAILAI_DEFAULT_SUBAGENT'] = default_subagent
         base_env.update(TAILAI_PARENT_PERMISSION_MODE=permission_mode, TAILAI_THREAD_ID=str(thread_id or ''),
                         TAILAI_MESSAGE_ID=str(assistant_msg_id or ''), TAILAI_PARENT_SUBAGENT_ID='', TAILAI_SUBAGENT_DEPTH='0')
+        if not str(base_env.get('TAILAI_PARENT_THREAD_ID') or '').strip():
+            # 主对话自动透传父线程 ID（若尚未透传），供子代理 --ask-question 冒泡提问定位展示会话。
+            base_env['TAILAI_PARENT_THREAD_ID'] = str(thread_id or '')
         if engine == 'droid':
             base_env['HOME'] = str(ea._default_home('droid'))
         if engine in ENGINE_SPECS:
@@ -3247,6 +3594,8 @@ class ThreadRunManager:
 
         if not native_slash:
             supplement = local_rules_text(workspace_dir).strip()
+            # 薄接入跨会话长期记忆：安全获取记忆块与独立指纹位（异常零阻断）。
+            memory_block, memory_fp = self._session_memory_context(thread_id, prompt_to_send, workspace_dir)
             prompt_to_send, pending_fingerprint = self._compose_prompt_with_rules(
                 engine=engine, resume_session_id=resume_session_id, permission_mode=permission_mode,
                 prompt_to_send=prompt_to_send, supplement=supplement, default_subagent=default_subagent,
@@ -3259,11 +3608,17 @@ class ThreadRunManager:
                 default_subagent_account_locked=default_subagent_account_locked,
                 subagent_step_timeout=subagent_runtime['subagent_step_timeout'],
                 subagent_verify_rounds=subagent_runtime['subagent_verify_rounds'],
+                advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
+                advisor_gate_limit=advisor_gate_limit, advisor_breaker_pct=advisor_breaker_pct,
+                memory_fp=memory_fp, memory_block=memory_block,
             )
             cowork_prefix = msh.build_cowork_context_prefix(self.db, thread_id, workspace_dir=workspace_dir)
-            if cowork_prefix:
-                # 协作上下文只进入本轮提示词，不改写数据库中的用户原消息。
-                prompt_to_send = cowork_prefix + '\n\n' + prompt_to_send
+            # 薄接入空间上下文前缀：会话归属空间时附加到本轮上下文前缀（不改写用户原消息）。
+            space_prefix = self._session_space_prefix(thread_id)
+            context_prefix = '\n\n'.join(part for part in (space_prefix, cowork_prefix) if part)
+            if context_prefix:
+                # 协作/空间上下文只进入本轮提示词，不改写数据库中的用户原消息。
+                prompt_to_send = context_prefix + '\n\n' + prompt_to_send
             if pending_fingerprint:
                 # 等本轮真正拿到原生 session_id 后再登记，避免失败轮次污染指纹表。
                 acc.rule_fingerprint_pending = pending_fingerprint
@@ -3292,6 +3647,14 @@ class ThreadRunManager:
                     self._active_proc_meta.pop(thread_id)
                     self._active_procs.pop(thread_id, None)
 
+        kimi_auth = None
+        if engine == 'kimi':
+            kimi_auth = inspect_kimi_local_auth(home_path, self.db)
+            if not kimi_auth['logged_in']:
+                return acc, 1, "Kimi Code 尚未授权，请打开内置终端执行 kimi login 扫码或配置 sk-kimi- 密钥。"
+            if kimi_auth['mode'] == 'api_key':
+                _apply_kimi_api_key_env(base_env, kimi_auth, effective_model, effective_effort)
+
         adapter = _cli_adapter(engine, native_slash=native_slash, compact_only=compact_only)
         if engine.startswith('ext:') or engine == cd.BUILTIN_AGENT_ID:
             # 无原生进程时也登记停止事件，确保停止按钮能传到扩展进程或工具循环。
@@ -3304,13 +3667,42 @@ class ThreadRunManager:
                     err = ''
                     async for event in cd.run_discovered_cli_turn(
                         spec, prompt_to_send, workspace_dir, exit_proxy_env=env, cancel_event=stop_event,
+                        permission_mode=permission_mode, resume_session_id=resume_session_id,
                     ):
-                        if event.get('type') == 'text':
+                        event_type = event.get('type')
+                        if event_type == 'session' and event.get('session_id'):
+                            acc.session_id = str(event['session_id'])
+                        elif event_type == 'text':
                             acc.content += str(event.get('text') or '')
-                        elif event.get('type') == 'error':
+                        elif event_type == 'thinking':
+                            acc.append_thinking(str(event.get('text') or ''))
+                        elif event_type == 'tool':
+                            # ACP 同一 call_id 会连续推送开始/状态/结果，统一走时间线 upsert。
+                            call_id = str(event.get('call_id') or '') or f"acp_tool_{len(acc.tool_events)}"
+                            status = str(event.get('status') or 'pending')
+                            if status in ('completed', 'success'):
+                                status = 'done'
+                            elif status == 'failed':
+                                status = 'error'
+                            elif status in ('pending', 'in_progress', 'permission'):
+                                status = 'running'
+                            detail = json.dumps(event.get('input'), ensure_ascii=False) if event.get('input') is not None else ''
+                            output = event.get('output')
+                            if not isinstance(output, str):
+                                output = json.dumps(output, ensure_ascii=False) if output is not None else ''
+                            acc.upsert_tool(call_id, str(event.get('name') or '工具调用'),
+                                            detail=detail, status=status, output=output)
+                        elif event_type == 'usage' and isinstance(event.get('usage'), dict):
+                            # 复用既有解析器合并 input/output/cached/reasoning，并处理累计值差值。
+                            changed = acc.feed_line(json.dumps({'usage': event['usage']}, ensure_ascii=False))
+                            if 'usage' in changed:
+                                persist_live_usage()
+                        elif event_type == 'error':
                             err = str(event.get('text') or event.get('error') or '扩展 CLI 执行失败')
-                        elif event.get('type') == 'done':
+                        elif event_type == 'done':
                             rc = int(event.get('returncode') or 0)
+                            if not acc.session_id and event.get('session_id'):
+                                acc.session_id = str(event['session_id'])
                         _on_progress()
                     return acc, rc, err
 
@@ -3331,6 +3723,8 @@ class ThreadRunManager:
                     delegate_max_parallel=delegate_max_parallel, subagent_lock_wait_sec=subagent_lock_wait_sec,
                     subagent_step_timeout=subagent_runtime['subagent_step_timeout'],
                     subagent_verify_rounds=subagent_runtime['subagent_verify_rounds'],
+                    advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
+                    advisor_gate_limit=advisor_gate_limit, advisor_breaker_pct=advisor_breaker_pct,
                     prior_context=prior_messages,
                 )
                 return acc, rc, err
@@ -3358,11 +3752,21 @@ class ThreadRunManager:
                 if adapter == 'app-server':
                     return await run_codex_server(**args, native_slash=native_slash and prompt_to_send.split(None, 1)[:1] == ['/review'])
                 if adapter == 'agy-acp':
-                    return await run_agy_acp_server(**args, stop_event=stop_event)
+                    # 分层静默看门狗：注入排空态与子代理在跑探测回调，
+                    # 防止孤儿后台进程把单轮对话或旧槽排空无限期拖死。
+                    return await run_agy_acp_server(
+                        **args, stop_event=stop_event,
+                        is_draining=self._build_agy_drain_probe(),
+                        has_active_subagents=self._build_agy_subagent_probe(thread_id, assistant_msg_id))
                 if adapter == 'dsh-acp':
                     # 延迟导入：dsh_acp_server 与主流程并行落盘，按需加载避免启动期耦合。
                     from . import dsh_acp_server
                     return await dsh_acp_server.run_dsh_acp_server(**args, stop_event=stop_event)
+                if adapter == 'kimi-acp':
+                    from .kimi_acp_server import run_kimi_acp_turn
+                    return await run_kimi_acp_turn(
+                        **{**args, 'permission': 'plan' if permission_mode == 'plan' else 'auto'},
+                        stop_event=stop_event, account_key=main_account)
                 return await run_pi_rpc_server(**args, stop_event=stop_event)
             except ProviderBudgetStopped as exc:
                 return acc, 1, str(exc)
@@ -3388,36 +3792,16 @@ class ThreadRunManager:
                 resume_session_id=resume_session_id,
             )
         elif engine == "kimi":
-            k_auth = inspect_kimi_local_auth(home_path, self.db)
-            if not k_auth["logged_in"]:
-                return acc, 1, "Kimi Code 尚未授权，请打开内置终端执行 kimi login 扫码或配置 sk-kimi- 密钥。"
-            if k_auth["mode"] == "api_key":
-                iso_dir = self._ensure_isolated_claude_home(base_env["HOME"], ".claude-kimi")
-                base_env["CLAUDE_CONFIG_DIR"] = iso_dir
-                base_env["ANTHROPIC_BASE_URL"] = "https://api.kimi.com/coding"
-                base_env["ANTHROPIC_AUTH_TOKEN"] = str(k_auth["token"])
-                base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-                cmd, stdin_bytes = build_cli_command(
-                    engine="kimi",
-                    prompt=prompt_to_send,
-                    workspace_dir=workspace_dir,
-                    model=effective_model,
-                    effort=effective_effort,
-                    permission_mode=permission_mode,
-                    resume_session_id=resume_session_id,
-                    kimi_mode="api_key",
-                )
-            else:
-                cmd, stdin_bytes = build_cli_command(
-                    engine="kimi",
-                    prompt=prompt_to_send,
-                    workspace_dir=workspace_dir,
-                    model=effective_model,
-                    effort=effective_effort,
-                    permission_mode=permission_mode,
-                    resume_session_id=resume_session_id,
-                    kimi_mode="oauth",
-                )
+            # 原生斜杠等不支持 ACP 的少量场景回退到 2.10.0 单次命令。
+            cmd, stdin_bytes = build_cli_command(
+                engine="kimi",
+                prompt=prompt_to_send,
+                workspace_dir=workspace_dir,
+                model=effective_model,
+                effort=effective_effort,
+                permission_mode=permission_mode,
+                resume_session_id=resume_session_id,
+            )
         elif engine in ('pi', 'openclaw'):
             cmd, stdin_bytes = await asyncio.to_thread(build_cli_command, engine, prompt_to_send, workspace_dir,
                 effective_model, effective_effort, permission_mode, resume_session_id, env=base_env)
@@ -3593,6 +3977,8 @@ class ThreadRunManager:
         account_locked: bool = False,
         explicit_account: bool = False,
         user_msg_id: int | None = None,
+        advisor_enabled: bool = False,
+        advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
     ) -> None:
         t0 = time.perf_counter()
         acc = StreamTurnAccumulator(engine, model=model, turn_start=t0)
@@ -3705,14 +4091,35 @@ class ThreadRunManager:
                 checkpoint_changed = await acc.refresh_agy_checkpoint()
                 progress(heartbeat_only=not checkpoint_changed)
                 now = time.monotonic()
-                if self._subscribers.get(thread_id) and now - checked >= 1.5:
+                if now - checked >= 1.5:
                     checked = now
-                    runs = self.db.list_subagent_runs_for_message(thread_id, assistant_msg_id)
-                    if runs != last_runs:
-                        self._broadcast(thread_id, dict(type='turn_update', thread_id=thread_id,
-                                        message_id=assistant_msg_id, subagent_runs=runs))
-                        last_runs = runs
+                    # 无论前端是否订阅，都及时回收已经死亡但尚未落终态的子代理进程。
+                    reap_dead = getattr(self.db, 'reap_dead_subagent_runs', None)
+                    if callable(reap_dead):
+                        try:
+                            reap_dead(thread_id, assistant_msg_id)
+                        except Exception:
+                            # 旧版数据库没有该方法或回收失败时，不得打断主回合心跳。
+                            pass
+                    if self._subscribers.get(thread_id):
+                        runs = self.db.list_subagent_runs_for_message(thread_id, assistant_msg_id)
+                        if runs != last_runs:
+                            self._broadcast(thread_id, dict(type='turn_update', thread_id=thread_id,
+                                            message_id=assistant_msg_id, subagent_runs=runs))
+                            last_runs = runs
                 await asyncio.sleep(.25)
+
+        # 轮始轻量采集工作区文件基线（仅当工作区是合法目录；失败不阻塞轮次）。
+        turn_baseline: dict[str, Any] | None = None
+        if workspace_dir and Path(workspace_dir).is_dir():
+            try:
+                from . import subagent_snapshot as _ss
+                # run_id 附带随机后缀：快照根目录可能被同进程多会话共享，避免历史目录残留导致 mkdir 冲突。
+                turn_baseline = await asyncio.to_thread(
+                    _ss.capture_run_baseline, workspace_dir,
+                    f'main-turn-{assistant_msg_id}-{uuid.uuid4().hex[:8]}')
+            except Exception:
+                turn_baseline = None
 
         ticker = asyncio.create_task(heartbeat())
         try:
@@ -3805,6 +4212,8 @@ class ThreadRunManager:
                         subagent_step_timeout=subagent_step_timeout, subagent_verify_rounds=subagent_verify_rounds,
                         agy_native_orchestrator=agy_native_orchestrator,
                         account_switches=account_switches,
+                        advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
+                        advisor_gate_limit=advisor_gate_limit, advisor_breaker_pct=advisor_breaker_pct,
                         resume_session_id=current_plan.resume_session_id,
                         exit_ip=exit_ip,
                         attachments=attachments,
@@ -4022,6 +4431,8 @@ class ThreadRunManager:
                             subagent_step_timeout=subagent_step_timeout, subagent_verify_rounds=subagent_verify_rounds,
                             agy_native_orchestrator=agy_native_orchestrator,
                             account_switches=account_switches,
+                            advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
+                            advisor_gate_limit=advisor_gate_limit, advisor_breaker_pct=advisor_breaker_pct,
                             resume_session_id=None,
                             exit_ip=exit_ip,
                             attachments=attachments,
@@ -4133,16 +4544,48 @@ class ThreadRunManager:
                 if not model and effective_model:
                     upd_kwargs['model'] = effective_model
                 self.db.update_message(assistant_msg_id, **upd_kwargs)
-                # 父轮次失败或取消时同步收口残留子代理，避免后台任务跨轮继续运行。
-                if final_status in ('error', 'cancelled', 'interrupted'):
-                    reap_fn = getattr(self.db, 'interrupt_message_subagent_runs', None)
-                    if callable(reap_fn):
-                        try:
-                            reap_fn(thread_id, assistant_msg_id,
-                                    error_text='父轮次异常结束或已取消，后台子任务已中断')
-                        except Exception:
-                            # 旧版数据库没有该方法或收口失败时，不得掩盖父轮次原有结果。
-                            pass
+                # 父轮次进入任意终态后都收口残留子代理，避免已完成消息仍显示运行中。
+                reap_fn = getattr(self.db, 'interrupt_message_subagent_runs', None)
+                reaped_runs = 0
+                reap_err = (
+                    '所属对话轮次已结束，未正常收口的子任务已标记为中断'
+                    if final_status == 'done'
+                    else '父轮次异常结束或已取消，后台子任务已中断'
+                )
+                running_runs = []
+                try:
+                    list_running = getattr(self.db, 'list_running_subagent_runs_for_message', None)
+                    if callable(list_running):
+                        running_runs = list_running(thread_id, assistant_msg_id) or []
+                    else:
+                        list_runs = getattr(self.db, 'list_subagent_runs_for_message', None)
+                        if callable(list_runs):
+                            running_runs = [run for run in (list_runs(thread_id, assistant_msg_id) or [])
+                                            if run.get('status') == 'running']
+                except Exception:
+                    # 查询失败不阻碍数据库中断标记与父轮次原有收尾结果。
+                    running_runs = []
+                if callable(reap_fn):
+                    try:
+                        reaped_runs = int(reap_fn(thread_id, assistant_msg_id, error_text=reap_err) or 0)
+                    except Exception:
+                        # 旧版数据库没有该方法或收口失败时，不得掩盖父轮次原有结果。
+                        pass
+                if reaped_runs > 0:
+                    try:
+                        runs = self.db.list_subagent_runs_for_message(thread_id, assistant_msg_id)
+                    except Exception:
+                        # 子代理列表读取失败不影响父轮次原有收尾结果。
+                        pass
+                    else:
+                        self._broadcast(thread_id, dict(type='turn_update', thread_id=thread_id,
+                                        message_id=assistant_msg_id, subagent_runs=runs))
+                if running_runs:
+                    try:
+                        await _terminate_running_subagents(running_runs, reason=reap_err, grace_seconds=2.0)
+                    except Exception:
+                        # 进程清理失败不得覆盖主回合已有的终态与返回值。
+                        pass
                 if acc.context_window and effective_model:
                     self.db.save_reported_window(engine, effective_model, acc.context_window)
                     self.broadcast_global(dict(type='context_windows', context_windows=context_catalog(self.db)))
@@ -4157,6 +4600,33 @@ class ThreadRunManager:
                 if self._active_tasks.get(thread_id) is asyncio.current_task():
                     self._active_tasks.pop(thread_id, None)
                     self.bump_thread_state(thread_id)
+            # 子代理遗留提问兜底清理：父轮收尾后，归属运行已终态的未决冒泡提问一并取消。
+            try:
+                from .subagent_harness import cancel_stale_subagent_questions
+                cancel_stale_subagent_questions(thread_id, self.db)
+            except Exception:
+                pass
+            # 轮末计算本轮变更文件（含本轮子代理写入清单）并落库；失败不影响既有收尾结果。
+            changed_files: list[str] = []
+            if turn_baseline is not None:
+                try:
+                    from . import subagent_snapshot as _ss
+                    changes = await asyncio.to_thread(_ss.collect_run_changes, workspace_dir, turn_baseline)
+                    changed = [str(item) for item in (changes.get('changed_files') or []) if item]
+                    try:
+                        for run in self.db.list_subagent_runs_for_message(thread_id, assistant_msg_id):
+                            detail = self.db.get_subagent_run(str(run.get('id') or ''))
+                            for path in (detail or {}).get('changed_files') or []:
+                                text = str(path or '').strip()
+                                if text and text not in changed:
+                                    changed.append(text)
+                    except Exception:
+                        # 子代理清单合并失败不影响主对话侧变更记录落库。
+                        pass
+                    changed_files = changed
+                    self.db.save_thread_turn_changed_files(thread_id, changed)
+                except Exception:
+                    pass
             fresh = self.db.get_thread(thread_id)
             if fresh:
                 self.enrich_thread_state(fresh)
@@ -4211,6 +4681,35 @@ class ThreadRunManager:
                     except Exception:
                         # 配额预刷只做后台优化，不能打断本轮收尾或队列续跑。
                         pass
+            # 长任务提醒引擎终态回调：『跑完推我』与长任务完工摘要走独立 remind: 命名空间。
+            # 任何异常都只记日志，绝不影响结束回调、队列续跑或本轮收尾清理。
+            if self.reminder_service is not None:
+                try:
+                    self.reminder_service.on_turn_finished({
+                        'thread_id': thread_id,
+                        'message_id': assistant_msg_id,
+                        'status': final_status,
+                        'duration_ms': duration_ms,
+                        'content': final_content,
+                        'error_text': final_error,
+                        'changed_files': list(changed_files),
+                    })
+                except Exception:
+                    logging.exception("长任务提醒终态回调异常 (thread_id=%s, message_id=%s)", thread_id, assistant_msg_id)
+            # 跨会话接力引擎上游结束回调：登记终态并原子推进盯守本会话的接力规则。
+            # 任何异常都只记日志，绝不影响结束回调、队列续跑或本轮收尾清理。
+            if self.relay_service is not None:
+                try:
+                    # 静默看门狗自动收尾虽保持 rc=0，但并非任务真正完成；仅降级接力结果，
+                    # 不改变普通会话的 last_status、消息状态或前端展示。
+                    relay_status = final_status
+                    watchdog = metrics.get('silence_watchdog') if isinstance(metrics, dict) else None
+                    if (final_status == 'done' and isinstance(watchdog, dict)
+                            and watchdog.get('state') == 'auto_ended'):
+                        relay_status = 'interrupted'
+                    await self.relay_service.handle_upstream_finished(thread_id, relay_status)
+                except Exception:
+                    logging.exception("接力上游结束回调异常 (thread_id=%s, status=%s)", thread_id, final_status)
             # 在消息与会话状态均已写入 SQLite 后，安全调用结束回调（兼容同步函数与协程）
             if on_turn_finished is not None:
                 try:

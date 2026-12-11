@@ -12,14 +12,23 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 from .config import APP_ROOT, ENGINE_SPECS, HOME_DIR, get_default_direct_exit_id, merge_exits
 from . import cli_platform
+from .acp_client import run_acp_turn
+from .acp_registry_snapshot import (
+    ACP_REGISTRY_BUILTIN_AGENTS,
+    ACP_REGISTRY_URL,
+    detect_host_acp_target,
+    normalize_registry_payload,
+)
 from .custom_providers import get_custom_provider, upsert_custom_provider
 
 DISCOVERY_SETTING_KEY = "discovered_cli_registry_v1"
+ACP_REGISTRY_CACHE_KEY = "acp_registry_cache_v1"
 BUILTIN_AGENT_ID = "builtin_agent"
 
 _CLI_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
@@ -47,7 +56,7 @@ CLI_CATALOG: tuple[dict[str, Any], ...] = (
     _c("codex", "Codex", "OpenAI", ["codex"], "core", "headless", [], [], "https://github.com/openai/codex", "OpenAI Codex 编程智能体"),
     _c("claude", "Claude Code", "Anthropic", ["claude"], "core", "headless", [], [], "https://github.com/anthropics/claude-code", "Anthropic Claude Code"),
     _c("droid", "Factory Droid", "Factory", ["droid"], "core", "headless", [], [], "https://factory.ai", "Factory Droid 工程智能体"),
-    _c("kimi", "Kimi Code", "Moonshot AI", ["kimi"], "core", "headless", [], [], "https://github.com/MoonshotAI/kimi-cli", "Moonshot Kimi 编程 CLI"),
+    _c("kimi", "Kimi Code", "Moonshot AI", ["kimi"], "core", "headless", [], [], "https://github.com/MoonshotAI/kimi-code", "Moonshot Kimi Code CLI 编程智能体"),
     _c("glm", "GLM Coding", "智谱 AI", ["glm"], "core", "headless", [], [], "https://z.ai", "智谱 GLM Coding Plan"),
     _c("workbuddy", "WorkBuddy", "腾讯", ["workbuddy"], "core", "headless", [], [], "", "腾讯 WorkBuddy CLI"),
     _c("muse", "Meta Muse", "Meta", ["muse"], "core", "headless", [], [], "", "Meta Muse Code CLI"),
@@ -73,7 +82,7 @@ CLI_CATALOG: tuple[dict[str, Any], ...] = (
 # 公网主流 OpenAI 兼容预设；仅保存配置，不包含明文密钥。
 BUILTIN_AGENT_PRESETS: tuple[dict[str, Any], ...] = (
     dict(id="openai", name="OpenAI", base_url="https://api.openai.com/v1",
-         models=["gpt-5.4", "gpt-5.4-mini"], default_model="gpt-5.4", description="OpenAI 官方 API"),
+         models=["gpt-5.4", "gpt-5.4-mini", "gpt-6.2-astra"], default_model="gpt-5.4", description="OpenAI 官方 API"),
     dict(id="deepseek", name="DeepSeek", base_url="https://api.deepseek.com/v1",
          models=["deepseek-chat", "deepseek-reasoner"], default_model="deepseek-chat", description="DeepSeek 官方 API"),
     dict(id="openrouter", name="OpenRouter", base_url="https://openrouter.ai/api/v1",
@@ -92,6 +101,83 @@ BUILTIN_AGENT_PRESETS: tuple[dict[str, Any], ...] = (
     dict(id="zhipu", name="智谱 GLM", base_url="https://open.bigmodel.cn/api/paas/v4",
          models=["glm-5.3", "glm-4.7"], default_model="glm-5.3", description="智谱开放平台"),
 )
+
+
+def _registry_cache(db: Any) -> dict[str, Any]:
+    raw = db.get_setting(ACP_REGISTRY_CACHE_KEY) if db is not None else None
+    return raw if isinstance(raw, dict) else {}
+
+
+def _normalized_registry(db: Any) -> tuple[dict[str, Any], bool]:
+    """优先使用在线缓存；缓存损坏时安全退回官方内置快照。"""
+    cache = _registry_cache(db)
+    payload = cache.get("payload")
+    if cache and isinstance(payload, dict):
+        try:
+            normalized = normalize_registry_payload(payload)
+        except ValueError:
+            pass  # 旧缓存损坏不能阻断 CLI 发现
+        else:
+            return normalized, False
+    normalized = normalize_registry_payload({
+        "version": "1.0.0", "agents": list(ACP_REGISTRY_BUILTIN_AGENTS),
+    })
+    return normalized, True
+
+
+def sync_acp_registry(db: Any, *, proxy_url: str | None = None,
+                      timeout: float = 15.0) -> dict[str, Any]:
+    """在线同步官方 ACP 目录；任何网络或结构错误均保留既有缓存。"""
+    handlers: list[Any] = []
+    if proxy_url:
+        # 仅本次请求使用出口代理，不修改进程级 urllib 默认 opener。
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener = urllib.request.build_opener(*handlers) if handlers else urllib.request.build_opener()
+    request = urllib.request.Request(ACP_REGISTRY_URL, headers={
+        "User-Agent": "TailAI-Hub/1.0 (+ACP registry sync)", "Accept": "application/json",
+    })
+    try:
+        with opener.open(request, timeout=max(0.1, float(timeout))) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        normalized = normalize_registry_payload(payload)
+    except Exception as exc:
+        # 统一中文错误便于路由展示，且此处尚未写入任何设置。
+        raise RuntimeError(f"ACP 官方目录同步失败，已保留原有缓存：{exc}") from exc
+    synced_at = time.time()
+    cache = {"synced_at": synced_at, "source_url": ACP_REGISTRY_URL,
+             "registry_version": normalized.get("version", ""), "payload": payload}
+    db.set_setting(ACP_REGISTRY_CACHE_KEY, cache)
+    return {"ok": True, "synced_at": synced_at,
+            "total_registry": normalized["total_raw"],
+            "extension_count": len(normalized["entries"])}
+
+
+def _merge_registry_rows(rows: list[dict[str, Any]], normalized: dict[str, Any]) -> None:
+    """按 cli_id 融合官方扩展；核心项仅补充元数据，绝不变成外部引擎。"""
+    core_rows = {row["id"]: row for row in rows if row.get("tier") == "core"}
+    for engine_id, registry_ids in normalized.get("core_map", {}).items():
+        row = core_rows.get(engine_id)
+        if row is not None and registry_ids:
+            row["registry_id"] = registry_ids[0]
+            row["registry_ids"] = list(registry_ids)
+            row["source"] = "acp_registry"
+    by_id = {row["id"]: row for row in rows if row.get("tier") != "core"}
+    for entry in normalized.get("entries", []):
+        row = by_id.get(entry["cli_id"])
+        if row is None:
+            row = dict(id=entry["cli_id"], name=entry["name"], vendor=entry["vendor"],
+                       binaries=[], tier="discovered", protocol="acp", headless_args=[],
+                       homepage=entry["homepage"], description=entry["description"])
+            rows.append(row)
+            by_id[row["id"]] = row
+        row.update({key: entry[key] for key in (
+            "registry_id", "version", "distribution_kind", "arm64_compatible",
+            "host_compatible", "install_hint", "acp_env", "acp_args")})
+        # 旧 cli_id/启停配置保持不变，仅扩展真实二进制候选与协议元数据。
+        row["binaries"] = list(dict.fromkeys(list(row.get("binaries") or []) + entry["binaries"]))
+        row["protocol"] = "acp"
+        row["registry_version"] = normalized.get("version", "")
+        row["source"] = "acp_registry"
 
 
 def _exits() -> dict[str, dict[str, Any]]:
@@ -176,16 +262,14 @@ def _probe(binary: str) -> dict[str, Any]:
     return {"version": version, "acp": bool(_ACP_MARK_RE.search(help_text))}
 
 
-def _detect(dirs: list[str], force: bool) -> dict[str, dict[str, Any]]:
-    key = tuple(dirs)
+def _detect(dirs: list[str], force: bool, specs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    key = tuple(dirs) + (tuple((s["id"], tuple(s.get("binaries") or [])) for s in specs),)
     now = time.time()
     cached = _SCAN_CACHE.get(key)
     if not force and cached and now - cached[0] <= _SCAN_TTL:
         return cached[1]
     found: dict[str, dict[str, Any]] = {}
-    for item in CLI_CATALOG:
-        if item["tier"] != "discovered":
-            continue
+    for item in specs:
         binary = ""
         for name in item["binaries"]:
             binary = _resolve_binary(name, dirs)
@@ -202,23 +286,27 @@ def _detect(dirs: list[str], force: bool) -> dict[str, dict[str, Any]]:
 
 def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = None,
                          force: bool = False) -> dict[str, Any]:
-    """扫描外部 CLI，合并自定义项与启停状态；探测结果缓存 30 秒。"""
+    """扫描外部 CLI，融合官方 ACP 目录、自定义项与启停状态；探测缓存 30 秒。"""
     dirs = _search_dirs(extra_search_dirs)
-    detected = _detect(dirs, force)
+    normalized, using_snapshot = _normalized_registry(db)
     state = _state(db)
     exits = _exits()
     fallback = get_default_direct_exit_id(exits or None)
+    rows = [dict(spec) for spec in CLI_CATALOG]
+    _merge_registry_rows(rows, normalized)
+    external_specs = [row for row in rows if row["tier"] != "core"]
+    detected = _detect(dirs, force, external_specs)
     items: list[dict[str, Any]] = []
     core_count = discovered_count = installed_count = 0
-    for spec in CLI_CATALOG:
-        row = dict(spec)
+    for row in rows:
+        spec = row
         if spec["tier"] == "core":
             core_count += 1
             engine = ENGINE_SPECS.get(spec["id"]) or {}
             binary = _resolve_binary(engine.get("binary") or spec["binaries"][0], dirs)
             row.update(installed=bool(binary), binary_path=binary, version="", acp=False,
                        enabled=True, default_exit=str(engine.get("default_exit") or fallback),
-                       source="catalog")
+                       source="acp_registry" if row.get("registry_id") else "catalog")
         else:
             discovered_count += 1
             info = detected.get(spec["id"]) or {"installed": False, "binary_path": "", "version": "", "acp": False}
@@ -226,14 +314,28 @@ def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = N
             row["enabled"] = bool(state["enabled"].get(spec["id"], False))
             stored = state["exits"].get(spec["id"])
             row["default_exit"] = stored if stored in exits else fallback
-            row["source"] = "catalog"
+            row["source"] = ("acp_registry" if row.get("registry_id") else
+                              "builtin" if any(spec["id"] == row["id"] for spec in CLI_CATALOG) else "catalog")
             if row["installed"]:
                 installed_count += 1
         items.append(row)
     custom_clis = [_custom_row(rec, dirs, state) for rec in state["custom_clis"]]
+    installed_acp_count = sum(1 for row in items + custom_clis
+                              if row.get("protocol") == "acp" and row.get("installed"))
+    cache = _registry_cache(db)
+    synced_at = cache.get("synced_at") if not using_snapshot else None
     return {"core_count": core_count, "discovered_count": discovered_count,
             "installed_count": installed_count, "items": items,
-            "custom_clis": custom_clis, "scanned_at": time.time()}
+            "custom_clis": custom_clis, "scanned_at": time.time(),
+            "builtin_agent": get_builtin_agent_status(db),
+            "acp_registry": {
+                "source_url": ACP_REGISTRY_URL, "synced_at": synced_at,
+                "using_snapshot": using_snapshot,
+                "total_count": normalized["total_raw"],
+                "extension_count": len(normalized["entries"]),
+                "installed_acp_count": installed_acp_count,
+                "host_arch": detect_host_acp_target(),
+            }}
 
 
 def _custom_row(rec: dict[str, Any], dirs: list[str], state: dict[str, Any]) -> dict[str, Any]:
@@ -254,7 +356,12 @@ def toggle_discovered_cli(db: Any, cli_id: str, enabled: bool,
                           default_exit: str = "auto") -> dict[str, Any]:
     """保存单个外部 CLI 的启停状态与出口。"""
     cli_id = str(cli_id or "").strip()
+    # 官方在线目录也可能新增可启停的扩展项，不能只认旧 CLI_CATALOG。
+    normalized, _snapshot = _normalized_registry(db)
+    registry_rows: list[dict[str, Any]] = []
+    _merge_registry_rows(registry_rows, normalized)
     catalog_ids = {item["id"] for item in CLI_CATALOG if item["tier"] == "discovered"}
+    catalog_ids.update(row["id"] for row in registry_rows)
     state = _state(db)
     custom_ids = {str(rec.get("id")) for rec in state["custom_clis"]}
     if cli_id in {item["id"] for item in CLI_CATALOG if item["tier"] == "core"}:
@@ -286,7 +393,12 @@ def register_custom_cli(db: Any, payload: dict[str, Any]) -> dict[str, Any]:
     cli_id = str(payload.get("id") or "").strip()
     if not _CLI_ID_RE.fullmatch(cli_id):
         raise ValueError("id 需为 2-32 位小写字母、数字、下划线或连字符")
-    if cli_id in {item["id"] for item in CLI_CATALOG} or cli_id == BUILTIN_AGENT_ID:
+    # 自定义 id 同样不能覆盖官方目录，避免静默替换。
+    normalized, _snapshot = _normalized_registry(db)
+    registry_rows: list[dict[str, Any]] = []
+    _merge_registry_rows(registry_rows, normalized)
+    if cli_id in {item["id"] for item in CLI_CATALOG} or cli_id == BUILTIN_AGENT_ID \
+            or cli_id in {row["id"] for row in registry_rows}:
         raise ValueError("id 与内置项冲突")
     binary = str(payload.get("binary") or "").strip()
     if not binary or len(binary) > 500 or not _BINARY_RE.fullmatch(binary):
@@ -348,6 +460,13 @@ def get_enabled_discovered_engines(db: Any, extra_search_dirs: list[str] | None 
             "protocol": row.get("protocol") or "headless",
             "headless_args": list(row.get("headless_args") or []),
             "acp_args": list(row.get("acp_args") or []),
+            "acp_env": dict(row.get("acp_env") or {}),
+            "registry_id": row.get("registry_id") or "",
+            "registry_version": row.get("registry_version") or "",
+            "source": row.get("source") or "catalog",
+            "install_hint": row.get("install_hint") or "",
+            "arm64_compatible": bool(row.get("arm64_compatible")),
+            "host_compatible": bool(row.get("host_compatible")),
             "default_exit": row.get("default_exit") or _pick_exit("auto"),
             "custom": row.get("tier") == "custom",
         })
@@ -571,8 +690,10 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
 async def run_discovered_cli_turn(spec: dict[str, Any], prompt: str, workspace_dir: str,
                                   exit_proxy_env: dict[str, str] | None = None,
                                   timeout: float = 300.0,
-                                  cancel_event: asyncio.Event | None = None) -> AsyncIterator[dict[str, Any]]:
-    """执行单个外部 CLI 轮次，流式产出文本与 done 事件。"""
+                                  cancel_event: asyncio.Event | None = None, *,
+                                  permission_mode: str = "auto",
+                                  resume_session_id: str = "") -> AsyncIterator[dict[str, Any]]:
+    """执行外部 CLI 轮次；ACP 委托通用客户端，Headless 保持原有无交互流。"""
     if cancel_event is not None and cancel_event.is_set():
         yield {"type": "done", "returncode": -1}
         return
@@ -585,9 +706,18 @@ async def run_discovered_cli_turn(spec: dict[str, Any], prompt: str, workspace_d
     else:
         command = [binary] + _headless_args(spec, prompt)
     env = cli_platform.ensure_runner_env(os.environ.copy(), default_home=HOME_DIR)
+    env.update({str(k): str(v) for k, v in (spec.get("acp_env") or {}).items()})
     if exit_proxy_env:
         env.update({str(k): str(v) for k, v in exit_proxy_env.items()})
     cwd = workspace_dir if workspace_dir and os.path.isdir(workspace_dir) else str(APP_ROOT)
+    if protocol == "acp":
+        # 完整 ACP 客户端负责权限、会话恢复、思考/工具/用量与进程组回收。
+        async for event in run_acp_turn(command, prompt, cwd, env=env,
+                                        permission_mode=permission_mode,
+                                        resume_session_id=resume_session_id,
+                                        timeout=timeout, cancel_event=cancel_event):
+            yield event
+        return
     proc = await asyncio.create_subprocess_exec(
         *cli_platform.prepare_subprocess_command(command, env=env), cwd=cwd, env=env,
         stdin=asyncio.subprocess.PIPE if protocol == "acp" else asyncio.subprocess.DEVNULL,
@@ -597,15 +727,9 @@ async def run_discovered_cli_turn(spec: dict[str, Any], prompt: str, workspace_d
     deadline = time.monotonic() + max(1.0, float(timeout))
     returncode = -1
     try:
-        stream = _stream_acp(proc, prompt, cancel_event, deadline) if protocol == "acp" \
-            else _stream_headless(proc, cancel_event, deadline)
+        stream = _stream_headless(proc, cancel_event, deadline)
         async for event in stream:
             yield event
-        if protocol == "acp":
-            try:
-                await asyncio.wait_for(proc.wait(), 2.0)
-            except asyncio.TimeoutError:
-                pass
         returncode = proc.returncode if proc.returncode is not None else 0
     except asyncio.TimeoutError:
         yield {"type": "text", "text": "外部 CLI 执行超时"}

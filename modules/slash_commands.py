@@ -27,7 +27,19 @@ UPSTREAM_COMMANDS = {
     'codex': [('init', 'native'), ('review', 'native'), ('compact', 'native'), ('goal', 'native')],
     'claude': [('init', 'native'), ('review', 'native'), ('compact', 'native'), ('goal', 'native')],
     'workbuddy': [('init', 'native'), ('security-review', 'native'), ('compact', 'native'), ('goal', 'native')],
-    'kimi': [('init', 'native'), ('compact', 'native')],
+    'kimi': [('yolo', 'native'), ('auto', 'native'), ('permission', 'native'), ('settings', 'native'),
+            ('plan', 'native'), ('swarm', 'native'), ('tower', 'native'), ('model', 'native'),
+            ('secondary-model', 'native'), ('effort', 'native'), ('provider', 'native'), ('btw', 'native'),
+            ('help', 'native'), ('find', 'native'), ('new', 'native'), ('clear', 'native'),
+            ('sessions', 'native'), ('worktree', 'native'), ('tasks', 'native'), ('mcp', 'native'),
+            ('plugins', 'native'), ('add-dir', 'native'), ('lab', 'native'), ('reload', 'native'),
+            ('reload-tui', 'native'), ('compact', 'native'), ('goal', 'native'), ('init', 'native'),
+            ('fork', 'native'), ('title', 'native'), ('usage', 'native'), ('status', 'native'),
+            ('workspace', 'native'), ('feedback', 'native'), ('undo', 'native'), ('editor', 'native'),
+            ('theme', 'native'), ('logout', 'native'), ('login', 'native'), ('export-md', 'native'),
+            ('export-debug-zip', 'native'), ('import-sessions', 'native'), ('copy', 'native'),
+            ('web', 'native'), ('desktop', 'native'), ('remote-control', 'native'), ('exit', 'native'),
+            ('version', 'native')],
     'droid': [('review', 'native'), ('compact', 'native')],
     'pi': [], 'deepseek': [], 'muse': [], 'openclaw': [],
 }
@@ -48,6 +60,49 @@ UPSTREAM_ZH_DESCRIPTIONS = {
     'init': '初始化工作区 AGENTS.md 协作规则说明。',
     'review': '调用上游代码审查器检查当前工作区改动。',
     'security-review': '审查当前工作区代码的安全隐患。',
+    'yolo': '按需询问：常规编辑与命令自动执行，风险操作、提问与计划仍会确认。',
+    'auto': '永不询问：全部自动执行，仅计划模式中的计划等待审核。',
+    'permission': '选择权限模式。',
+    'settings': '打开终端界面设置。',
+    'swarm': '切换集群模式，或以集群模式执行单个任务。',
+    'tower': '查看 Tower 状态、切换 Tower 模式或指定基础分支启用。',
+    'model': '切换大语言模型。',
+    'secondary-model': '配置子智能体使用的次要模型。',
+    'effort': '切换思考强度。',
+    'provider': '管理 AI 提供商（添加、删除或刷新）。',
+    'btw': '向分叉的侧边智能体提问。',
+    'help': '显示可用命令与快捷键。',
+    'find': '搜索会话内容。',
+    'new': '在当前环境开始新会话。',
+    'clear': '开始新会话（new 的别名）。',
+    'sessions': '浏览并恢复历史会话。',
+    'worktree': '打开、创建或删除当前仓库的 worktree。',
+    'tasks': '浏览后台任务与运行中的前台智能体。',
+    'mcp': '显示 MCP 服务器状态。',
+    'plugins': '管理插件。',
+    'add-dir': '添加或列出额外工作区目录。',
+    'lab': '打开实验室管理 Beta 与实验功能。',
+    'reload': '重新加载会话并应用 config.toml 与 tui.toml 设置。',
+    'reload-tui': '仅重新加载 tui.toml 界面设置。',
+    'title': '设置或显示会话标题。',
+    'usage': '显示会话 Token、上下文窗口与套餐配额。',
+    'status': '显示当前会话与运行时状态。',
+    'workspace': '切换个人或企业工作区。',
+    'feedback': '发送反馈帮助改进 CLI。',
+    'undo': '撤回最近一次提问。',
+    'editor': '设置 Ctrl-G 使用的外部编辑器。',
+    'theme': '设置终端界面主题。',
+    'logout': '退出已配置的提供商。',
+    'login': '选择平台并完成认证。',
+    'export-md': '将当前会话导出为 Markdown 文件。',
+    'export-debug-zip': '将当前会话导出为调试 ZIP 压缩包。',
+    'import-sessions': '导入近期 Claude Code 与 Codex 会话。',
+    'copy': '复制最近一条助手消息。',
+    'web': '启动新服务器并在 Web 界面打开当前会话。',
+    'desktop': '在浏览器中打开桌面应用页面。',
+    'remote-control': '通过远程控制打开当前会话。',
+    'exit': '退出应用。',
+    'version': '显示版本信息。',
 }
 # 兼容旧调用方；目录与直通判断只使用 UPSTREAM_COMMANDS。
 NATIVE = {driver: ' '.join(name for name, _ in rows) for driver, rows in UPSTREAM_COMMANDS.items()}
@@ -56,7 +111,7 @@ TERMINAL = dict(codex='logout keymap', claude='login logout terminal-setup tui',
 LAYOUT = dict(codex=('.codex/skills .codex/prompts .agents/skills', '.codex/skills .agents/skills'),
               claude=('.claude/commands .claude/skills .agents/skills', '.claude/commands .claude/skills'),
               agy=('.gemini/antigravity-cli/skills .gemini/antigravity-cli/commands', '.agent/skills .gemini/skills'),
-              kimi=('.kimi/skills .agents/skills', '.kimi/skills'), workbuddy=('.codebuddy/commands .codebuddy/skills', '.codebuddy/commands .codebuddy/skills'),
+              kimi=('.kimi-code/skills .kimi/skills .agents/skills', '.kimi-code/skills .kimi/skills'), workbuddy=('.codebuddy/commands .codebuddy/skills', '.codebuddy/commands .codebuddy/skills'),
               droid=('.factory/commands .factory/skills', '.factory/commands'), muse=('.agents/skills', '.agents/skills'),
               deepseek=('.dsh/skills', '.dsh/skills .agents/skills'))
 VALID = re.compile(r'[a-zA-Z0-9][\w:-]{0,95}\Z')
@@ -68,7 +123,7 @@ DESCRIPTIONS = dict(UPSTREAM_ZH_DESCRIPTIONS)
 DESCRIPTIONS_BY_ENGINE = {driver: dict(UPSTREAM_ZH_DESCRIPTIONS) for driver in UPSTREAM_COMMANDS}
 DESCRIPTIONS_BY_ENGINE['claude'].update(init='初始化项目 CLAUDE.md 协作引导文件。', review='审查当前分支或工作区的代码变更。')
 DESCRIPTIONS_BY_ENGINE['workbuddy'].update(init='初始化当前项目协作配置。')
-DESCRIPTIONS_BY_ENGINE['kimi'].update(init='初始化当前工作区上下文引导。')
+DESCRIPTIONS_BY_ENGINE['kimi'].update(init='分析代码库并生成 AGENTS.md。')
 DESCRIPTIONS_BY_ENGINE['droid'].update(review='审查当前工作区的代码变更。')
 # 手动输入时可直达上游的 CLI 面板命令，不把这些面板命令展示为 ACP 菜单项。
 CLI_DIRECT_COMMANDS = {
@@ -76,7 +131,7 @@ CLI_DIRECT_COMMANDS = {
     'codex': frozenset('model approval logout mcp status'.split()),
     'claude': frozenset('model permissions mcp login logout terminal-setup vim help cost status'.split()),
     'workbuddy': frozenset('model permissions login logout terminal-setup help status'.split()),
-    'kimi': frozenset('model editor login logout help status'.split()),
+    'kimi': frozenset('yes config providers thinking task experiments experimental rename disconnect export install-desktop rc quit q h ?'.split()),
     'droid': frozenset('model vim tui login logout terminal-setup help status'.split()),
     'pi': frozenset('model settings login logout help status'.split()),
     'deepseek': frozenset('model login logout help status'.split()),
@@ -253,9 +308,8 @@ def _read_external_skill(target: Path) -> str | None:
 
 
 def scope(db, engine, workspace):
-    from .custom_providers import get_kimi_config
     account = ea.active(db, engine)
-    driver = 'claude' if engine == 'glm' or engine == 'kimi' and get_kimi_config(db)['has_key'] else engine
+    driver = 'claude' if engine == 'glm' else engine
     return engine, driver, str(ea.home(engine, account, HOME_DIR)), str(Path(workspace).absolute())
 
 

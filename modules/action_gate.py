@@ -1,0 +1,522 @@
+"""动作级审批闸门（Muse Sentinel）。
+
+对敏感写操作（发邮件、外部 webhook 写入、外部 IM、高危命令、表单提交等）
+在真正执行前强制挂起，等待用户通过 Web / IM 明确批准或拒绝：
+
+- evaluate_action_policy：只读动作直接放行；危险命令升格 critical；写操作硬挂起；
+- sanitize_action_payload：递归脱敏 password/secret/token/api_key/authorization/cookie
+  等敏感字段并截断超长值，保证审批预览不泄露凭据；
+- ActionGateManager：审批单的创建、批准、拒绝与受控执行。
+  批准动作经 db.decide_action_approval 原子落状态，天然防重放：
+  非 pending 状态的审批单不会二次触发执行器；
+- parse_im_approval_command：解析 IM 文本指令（/approve A102 备注 等），
+  供 im_channels.py 直接复用。
+
+本模块通过鸭子类型调用 db 层审批契约方法（create_action_approval /
+decide_action_approval / mark_action_approval_executed / expire_stale_action_approvals），
+不修改 db.py。
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import re
+import threading
+import time
+from typing import Any, Callable
+
+# 合法动作类型白名单：只有这些类型允许进入审批闸门。
+VALID_ACTION_TYPES = (
+    'send_email', 'webhook_write', 'external_im',
+    'shell_high_risk', 'browser_submit', 'custom',
+)
+
+# 合法风险等级白名单：审批单只允许落这三档。
+VALID_RISK_LEVELS = ('medium', 'high', 'critical')
+
+# 各动作类型的默认风险档位。
+_ACTION_DEFAULT_RISK = {
+    'send_email': 'medium',
+    'external_im': 'medium',
+    'webhook_write': 'high',
+    'browser_submit': 'high',
+    'shell_high_risk': 'critical',
+    'custom': 'medium',
+}
+
+# 风险等级从低到高的排序表，用于“只升不降”合并。
+_RISK_ORDER = {'medium': 1, 'high': 2, 'critical': 3}
+
+# 危险命令特征（小写匹配）：payload 中出现任一特征即升格 critical。
+CRITICAL_COMMAND_PATTERNS = (
+    'rm -rf', 'rm -fr', 'drop table', 'drop database', 'truncate table',
+    'systemctl restart', 'systemctl stop', 'systemctl disable',
+    'iptables', 'mkfs', 'dd if=', 'shutdown', 'reboot', 'halt',
+    'kill -9', 'chmod -r 777', '> /dev/sd', 'format c:', 'fork bomb',
+)
+
+# 敏感字段关键词（子串匹配，键名统一小写并把连字符归一为下划线）。
+SENSITIVE_KEY_PATTERNS = (
+    'password', 'passwd', 'secret', 'token', 'api_key', 'apikey',
+    'authorization', 'cookie', 'auth',
+)
+
+# 脱敏后的占位值。
+MASKED_VALUE = '***'
+
+# 单个字符串字段的最大保留长度（超出截断并标注）。
+PAYLOAD_MAX_STR_LEN = 500
+
+# 容器（dict/list）最大条目数，防止超大 payload 撑爆审批预览。
+PAYLOAD_MAX_ITEMS = 50
+
+# 递归最大深度，超过深度直接折叠为占位字符串。
+PAYLOAD_MAX_DEPTH = 6
+
+# IM 审批指令正则：斜杠命令式（/approve A102 备注）。
+_IM_SLASH_RE = re.compile(
+    r'^/(approve|reject)\s+([A-Za-z]{1,4}\d{1,8})(?:\s+(.*))?$',
+    re.IGNORECASE,
+)
+# IM 审批指令正则：中文动词式（批准 A102 备注）。
+_IM_CN_RE = re.compile(
+    r'^(批准|拒绝)\s*([A-Za-z]{1,4}\d{1,8})(?:[\s,，:：]+(.*))?$'
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    """判断字段名是否命中敏感关键词（大小写与连字符归一后子串匹配）。"""
+    norm = str(key).strip().lower().replace('-', '_').replace(' ', '_')
+    return any(pattern in norm for pattern in SENSITIVE_KEY_PATTERNS)
+
+
+def _truncate_str(value: str, max_len: int = PAYLOAD_MAX_STR_LEN) -> str:
+    """超长字符串截断并追加标注，保证审批预览体积可控。"""
+    if len(value) <= max_len:
+        return value
+    return value[:max_len] + f'…(截断，原长{len(value)}字符)'
+
+
+def sanitize_action_payload(payload: dict | None) -> dict:
+    """递归脱敏审批 payload：敏感字段置为掩码、超长值截断、结构收敛。
+
+    规则：
+    - 命中 password/secret/token/api_key/authorization/cookie 等关键词的
+      字段值一律替换为 '***'（保留字段名，方便用户理解被隐藏的内容）；
+    - 字符串值超过上限截断；dict/list 条目数超限裁剪；深度超限折叠；
+    - 非 JSON 安全类型（对象/字节等）转字符串再截断；
+    - 非法输入（None/非 dict）一律返回空 dict。
+    """
+    if not isinstance(payload, dict):
+        return {}
+
+    def _walk(value: Any, depth: int) -> Any:
+        if depth > PAYLOAD_MAX_DEPTH:
+            return '…(层级过深，已折叠)'
+        if isinstance(value, dict):
+            items = list(value.items())[:PAYLOAD_MAX_ITEMS]
+            out: dict = {}
+            for key, val in items:
+                if _is_sensitive_key(key):
+                    out[str(key)] = MASKED_VALUE
+                else:
+                    out[str(key)] = _walk(val, depth + 1)
+            if len(value) > PAYLOAD_MAX_ITEMS:
+                out['…'] = f'(其余{len(value) - PAYLOAD_MAX_ITEMS}项已省略)'
+            return out
+        if isinstance(value, (list, tuple)):
+            items = list(value)[:PAYLOAD_MAX_ITEMS]
+            out_list = [_walk(item, depth + 1) for item in items]
+            if len(value) > PAYLOAD_MAX_ITEMS:
+                out_list.append(f'…(其余{len(value) - PAYLOAD_MAX_ITEMS}项已省略)')
+            return out_list
+        if isinstance(value, bool) or value is None:
+            return value
+        if isinstance(value, (int, float)):
+            return value
+        # 其余类型（含 str/bytes/对象）统一转字符串并截断。
+        return _truncate_str(str(value))
+
+    return _walk(payload, 0)
+
+
+def _scan_critical_commands(payload: dict | None) -> list[str]:
+    """扫描 payload 文本中出现的危险命令特征，返回命中的特征列表。"""
+    if not isinstance(payload, dict):
+        return []
+    try:
+        text = json.dumps(payload, ensure_ascii=False, default=str).lower()
+    except (TypeError, ValueError):
+        text = str(payload).lower()
+    return [p for p in CRITICAL_COMMAND_PATTERNS if p in text]
+
+
+def evaluate_action_policy(
+    action_type: str,
+    payload: dict | None = None,
+    *,
+    read_only: bool = False,
+) -> dict:
+    """评估动作策略：是否需要人工审批、风险档位与依据。
+
+    规则：
+    - read_only=True：只读动作直接放行，requires_approval=False；
+    - payload 命中危险命令特征（rm -rf / DROP TABLE / systemctl restart /
+      iptables 等）：风险升格 critical，强制审批；
+    - 发邮件 / 外部写操作 / 表单提交等写动作：requires_approval=True；
+    - 未知动作类型：按最保守策略处理（视为 critical 并强制审批）。
+    """
+    base = {
+        'action_type': action_type,
+        'valid': action_type in VALID_ACTION_TYPES,
+        'read_only': bool(read_only),
+        'requires_approval': True,
+        'risk_level': 'critical',
+        'matched_patterns': [],
+        'reason': '',
+    }
+    # 只读动作：不产生外部副作用，直接放行。
+    if read_only:
+        base['risk_level'] = 'low'
+        base['requires_approval'] = False
+        base['reason'] = '只读动作，无外部副作用，直接放行'
+        return base
+    # 未知动作类型：fail-safe，按最保守策略强制审批。
+    if action_type not in VALID_ACTION_TYPES:
+        base['reason'] = f'未知动作类型 {action_type!r}，按最保守策略强制审批'
+        return base
+    # 危险命令特征扫描：命中即升格 critical（覆盖默认档位，只升不降）。
+    matched = _scan_critical_commands(payload)
+    if matched:
+        base['risk_level'] = 'critical'
+        base['matched_patterns'] = matched
+        base['requires_approval'] = True
+        base['reason'] = f'payload 命中危险命令特征：{", ".join(matched)}，升格 critical'
+        return base
+    # 常规写动作：按类型默认档位强制审批。
+    base['risk_level'] = _ACTION_DEFAULT_RISK[action_type]
+    base['requires_approval'] = True
+    base['reason'] = f'外部写操作（{action_type}），需人工批准后执行'
+    return base
+
+
+def _risk_max(a: str, b: str) -> str:
+    """取两档风险中更高的一档（未知档位按 critical 兜底）。"""
+    return a if _RISK_ORDER.get(a, 3) >= _RISK_ORDER.get(b, 3) else b
+
+
+class ActionGateManager:
+    """动作审批闸门管理器：审批单创建 / 批准 / 拒绝 / 受控执行。"""
+
+    def __init__(
+        self,
+        db: Any,
+        *,
+        broadcast_fn: Callable[[dict], Any] | None = None,
+        push_hub: Any = None,
+        default_ttl_sec: int = 86400,
+    ) -> None:
+        self.db = db
+        self.broadcast_fn = broadcast_fn
+        self.push_hub = push_hub
+        self.default_ttl_sec = max(60, int(default_ttl_sec))
+        # 已注册的受控执行器：action_type -> fn(payload) -> 任意结果。
+        self._executors: dict[str, Callable[[dict], Any]] = {}
+        # 进程内锁：保证“原子决策 + 防重放检查 + 执行”序列串行化。
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------------
+    # 基础设施
+    # ------------------------------------------------------------------
+    def _broadcast(self, event: dict) -> None:
+        """广播 WS 事件；广播失败不阻断主流程。"""
+        if self.broadcast_fn is None:
+            return
+        try:
+            self.broadcast_fn(event)
+        except Exception:
+            pass
+
+    def _notify_push(self, approval: dict) -> None:
+        """经推送中心通知用户有待审批动作；任何异常都吞掉，不阻断主流程。"""
+        if self.push_hub is None:
+            return
+        try:
+            self.push_hub.notify_task_event(
+                event_type='action_approval',
+                scope='action_approval',
+                target_id=str(approval.get('id') or approval.get('code') or ''),
+                title=f'动作审批待处理：{approval.get("title", "")}',
+                body=(
+                    f'[{approval.get("code", "")}] {approval.get("action_type", "")} '
+                    f'风险 {approval.get("risk_level", "")}，等待批准或拒绝'
+                ),
+                status='pending',
+                dedup_token=str(approval.get('id') or ''),
+            )
+        except Exception:
+            pass
+
+    def register_executor(self, action_type: str, fn: Callable[[dict], Any]) -> None:
+        """注册批准后的受控执行器；执行器只在对应动作被批准后调用。"""
+        if action_type not in VALID_ACTION_TYPES:
+            raise ValueError(f'非法动作类型：{action_type!r}（白名单：{VALID_ACTION_TYPES}）')
+        if not callable(fn):
+            raise ValueError('执行器必须是可调用对象')
+        self._executors[action_type] = fn
+
+    def _decide_approval(self, ref: str, decision: str, *, channel: str, note: str):
+        """调用 db.decide_action_approval 并把返回值归一化为决策字典。
+
+        兼容两种契约：
+        - 真实 db.py：decide_action_approval(ref, decision, *,
+          decision_channel, decision_note) 返回 (record, changed) 元组，
+          记录不存在返回 (None, False)；
+        - 测试假桩：decide_action_approval(ref, *, status, channel, note)
+          返回 {'approval': ..., 'changed': ...} 字典或 None。
+        统一返回 {'approval': record, 'changed': bool}；记录不存在返回 None。
+        """
+        try:
+            raw = self.db.decide_action_approval(
+                ref, decision, decision_channel=channel, decision_note=note,
+            )
+        except TypeError:
+            # 假桩契约回退：status/channel/note 全关键字形态。
+            raw = self.db.decide_action_approval(
+                ref, status=decision, channel=channel, note=note,
+            )
+        if raw is None:
+            return None
+        if isinstance(raw, dict):
+            record = raw.get('approval')
+            changed = bool(raw.get('changed'))
+        else:
+            # 真实库契约：解包 (record, changed) 元组。
+            record, changed = raw
+        if record is None:
+            return None
+        return {'approval': record, 'changed': bool(changed)}
+
+    # ------------------------------------------------------------------
+    # 审批单创建
+    # ------------------------------------------------------------------
+    def request_approval(
+        self,
+        action_type: str,
+        title: str,
+        *,
+        summary: str = '',
+        payload: dict | None = None,
+        risk_level: str | None = None,
+        source_kind: str = 'chat',
+        thread_id: str = '',
+        space_id: str = '',
+        ttl_sec: int | None = None,
+    ) -> dict:
+        """创建审批单：策略评估 → 脱敏 → 落库 → 广播 WS + 推送通知。
+
+        返回 db.create_action_approval 产生的审批单记录（含 id / code）。
+        risk_level 传入时只能收紧（升档）不能放宽（降档）；critical 不可降。
+        """
+        policy = evaluate_action_policy(action_type, payload)
+        effective_risk = policy['risk_level']
+        if risk_level is not None:
+            if risk_level not in VALID_RISK_LEVELS:
+                raise ValueError(f'非法风险等级：{risk_level!r}（白名单：{VALID_RISK_LEVELS}）')
+            effective_risk = _risk_max(effective_risk, risk_level)
+        # 落库前脱敏：审批预览永远看不到明文凭据。
+        safe_payload = sanitize_action_payload(payload)
+        ttl = max(60, int(ttl_sec)) if ttl_sec is not None else self.default_ttl_sec
+        expires_at = time.time() + ttl
+        record = self.db.create_action_approval(
+            action_type,
+            title=title,
+            summary=summary,
+            payload=safe_payload,
+            risk_level=effective_risk,
+            source_kind=source_kind,
+            thread_id=thread_id,
+            space_id=space_id,
+            expires_at=expires_at,
+        )
+        self._broadcast({
+            'type': 'action_approval_update',
+            'approval': record,
+        })
+        self._notify_push(record)
+        return record
+
+    # ------------------------------------------------------------------
+    # 批准 / 拒绝
+    # ------------------------------------------------------------------
+    def approve(
+        self,
+        id_or_code: str,
+        *,
+        channel: str = 'web',
+        note: str = '',
+        execute: bool = True,
+    ) -> dict:
+        """批准审批单；execute=True 且已注册执行器时立即受控执行。
+
+        防重放：先 expire_stale_action_approvals 清理过期单，再经
+        db.decide_action_approval 原子决策；非本次变更（已被决定/过期）
+        返回 already_decided=True，绝不二次触发执行器。
+        """
+        with self._lock:
+            # 过期单先统一清理，避免僵尸 pending 单被批准。
+            try:
+                self.db.expire_stale_action_approvals()
+            except Exception:
+                pass
+            decision = self._decide_approval(
+                id_or_code, 'approved', channel=channel, note=note,
+            )
+            if decision is None:
+                return {'ok': False, 'error': f'审批单不存在：{id_or_code}',
+                        'already_decided': False, 'executed': False, 'approval': None}
+            record = decision['approval']
+            self._broadcast({'type': 'action_approval_update', 'approval': record})
+            if not decision['changed']:
+                # 幂等防重放：该单已在先前被批准/拒绝/过期，直接返回现状。
+                return {'ok': True, 'already_decided': True, 'executed': False,
+                        'status': record.get('status'), 'approval': record}
+            # 本次决策成功：若要求执行且执行器已注册，则受控执行。
+            if execute:
+                record = self._execute_approval(record)
+            return {'ok': True, 'already_decided': False,
+                    'executed': record.get('status') in ('executed', 'failed'),
+                    'status': record.get('status'), 'approval': record}
+
+    def reject(self, id_or_code: str, *, channel: str = 'web', note: str = '') -> dict:
+        """拒绝审批单：原子落 rejected 并广播 WS；重复拒绝幂等返回。"""
+        with self._lock:
+            try:
+                self.db.expire_stale_action_approvals()
+            except Exception:
+                pass
+            decision = self._decide_approval(
+                id_or_code, 'rejected', channel=channel, note=note,
+            )
+            if decision is None:
+                return {'ok': False, 'error': f'审批单不存在：{id_or_code}',
+                        'already_decided': False, 'approval': None}
+            record = decision['approval']
+            self._broadcast({'type': 'action_approval_update', 'approval': record})
+            return {'ok': True, 'already_decided': not decision['changed'],
+                    'status': record.get('status'), 'approval': record}
+
+    # ------------------------------------------------------------------
+    # 受控执行
+    # ------------------------------------------------------------------
+    def _execute_approval(self, record: dict) -> dict:
+        """执行已批准的审批单：找到执行器则执行，并落 executed/failed 状态。
+
+        执行器支持同步函数与协程函数：
+        - 当前无事件循环时，协程用 asyncio.run 同步跑完再落状态；
+        - 已处于事件循环内时，调度为后台任务并在完成回调中落状态。
+        未注册执行器时保持 approved 状态（可稍后由人工通道补执行）。
+        """
+        action_type = str(record.get('action_type') or '')
+        fn = self._executors.get(action_type)
+        if fn is None:
+            return record
+        payload = record.get('payload') if isinstance(record.get('payload'), dict) else {}
+        # 同步执行器：异常就地捕获，落 failed 状态，绝不让异常外溢。
+        try:
+            result = fn(payload)
+        except Exception as exc:
+            return self._finalize_execution(record, None, error=repr(exc))
+        # 同步路径：拿到结果立即落状态并广播。
+        if not inspect.isawaitable(result):
+            return self._finalize_execution(record, result, error=None)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # 无运行中的事件循环：同步驱动协程到完成。
+            try:
+                value = asyncio.run(result)
+            except Exception as exc:
+                return self._finalize_execution(record, None, error=repr(exc))
+            return self._finalize_execution(record, value, error=None)
+        # 事件循环内：后台任务完成后回调落状态（不阻塞当前调用方）。
+        task = loop.create_task(result)
+
+        def _done(done_task: 'asyncio.Task') -> None:
+            exc = None
+            value = None
+            if done_task.cancelled():
+                exc = RuntimeError('执行器任务被取消')
+            elif done_task.exception() is not None:
+                exc = done_task.exception()
+            else:
+                value = done_task.result()
+            self._finalize_execution(record, value, error=exc)
+
+        task.add_done_callback(_done)
+        record = dict(record)
+        record['status'] = 'running'
+        return record
+
+    def _finalize_execution(self, record: dict, result: Any, *, error: Any) -> dict:
+        """落执行结果状态（executed/failed）与摘要，并广播 WS。"""
+        approval_id = str(record.get('id') or '')
+        if error is not None:
+            status = 'failed'
+            result_summary = _truncate_str(f'执行失败：{error}', 500)
+        else:
+            status = 'executed'
+            result_summary = _truncate_str(
+                json.dumps(result, ensure_ascii=False, default=str)
+                if not isinstance(result, str) else result,
+                500,
+            )
+            if not result_summary:
+                result_summary = '执行完成（无返回值）'
+        try:
+            record = self.db.mark_action_approval_executed(
+                approval_id, status=status, result_summary=result_summary,
+            ) or dict(record)
+        except TypeError:
+            # 兼容仅收 result_summary 的旧 db 实现：状态由调用方兜底回填。
+            try:
+                record = self.db.mark_action_approval_executed(
+                    approval_id, result_summary=result_summary,
+                ) or dict(record)
+            except Exception:
+                record = dict(record)
+        except Exception:
+            record = dict(record)
+        record['status'] = status
+        record['result_summary'] = result_summary
+        self._broadcast({'type': 'action_approval_update', 'approval': record})
+        return record
+
+    # ------------------------------------------------------------------
+    # IM 审批指令解析
+    # ------------------------------------------------------------------
+    def parse_im_approval_command(self, text: str) -> tuple[str, str, str] | None:
+        """解析 IM 审批指令文本，供 im_channels.py 直接复用。
+
+        支持形式：
+        - '/approve A102 备注'  -> ('approve', 'A102', '备注')
+        - '/reject A102 原因'   -> ('reject', 'A102', '原因')
+        - '批准 A102'           -> ('approve', 'A102', '')
+        - '拒绝 A102 原因'      -> ('reject', 'A102', '原因')
+        其余文本返回 None（不是审批指令）。
+        """
+        if not isinstance(text, str):
+            return None
+        stripped = text.strip()
+        if not stripped:
+            return None
+        match = _IM_SLASH_RE.match(stripped)
+        if match:
+            action = match.group(1).lower()
+            return (action, match.group(2).upper(), (match.group(3) or '').strip())
+        match = _IM_CN_RE.match(stripped)
+        if match:
+            action = 'approve' if match.group(1) == '批准' else 'reject'
+            return (action, match.group(2).upper(), (match.group(3) or '').strip())
+        return None

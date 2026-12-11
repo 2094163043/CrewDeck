@@ -1,20 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-try:
-    import fcntl
-except ImportError:  # Windows 无 fcntl
-    fcntl = None
 import json
 import os
-try:
-    import pty
-except ImportError:  # Windows 无 pty
-    pty = None
-try:
-    import pwd
-except ImportError:  # Windows 无 pwd
-    pwd = None
 import re
 import signal
 import struct
@@ -192,6 +180,157 @@ def valid_agy_model(model):
     return value if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', value) else None
 
 
+# ---------------- AGY 模型校验与安全回退（relay_routes / relay_engine 共享） ----------------
+
+# 内部占位模型 ID 前缀（大小写不敏感）：历史遗留的 MODEL_PLACEHOLDER_* 不是合法 AGY 模型。
+_PLACEHOLDER_MODEL_PREFIX = 'model_placeholder_'
+
+# AGY 模型自带思考档位后缀：gemini-4-neon-xhigh 这类模型名已内嵌思考深度，
+# 再叠加 effort 档位属冗余配置，需要清空。
+_THOUGHT_SUFFIX_RE = re.compile(r'-(?:minimal|low|medium|high|xhigh|max|ultra)$', re.IGNORECASE)
+
+
+def is_placeholder_agy_model(model: str) -> bool:
+    """识别内部占位模型 ID（MODEL_PLACEHOLDER_* 开头，大小写不敏感）。"""
+    return str(model or '').strip().lower().startswith(_PLACEHOLDER_MODEL_PREFIX)
+
+
+def agy_model_has_thought_suffix(model: str) -> bool:
+    """判断 AGY 模型是否已自带思考档位（后缀命中或 orchestrator 融合模型）。"""
+    value = str(model or '').strip()
+    if not value:
+        return False
+    if 'orchestrator' in value.lower():
+        # orchestrator 融合模型自身已内嵌路由与思考档位，不需要额外 effort。
+        return True
+    return bool(_THOUGHT_SUFFIX_RE.search(value))
+
+
+def _agy_discovered_models(db: Any) -> list[str]:
+    """读取激活账号作用域与全局的 agy_last_discovered_models 原始缓存（过滤占位符）。
+
+    与 list_known_agy_models 的区别：不并入出厂预设，仅反映真实探测到的模型清单，
+    供回退判定区分「从未探测过」与「清单里只有预设」两种场景。
+    真实 hub.db 里该缓存可能是对象数组（[{"id": "gemini-4-neon-high", ...}]），
+    也可能是纯字符串数组，两种形态都兼容。
+    """
+    found: list[str] = []
+    seen: set[str] = set()
+    get_setting = getattr(db, 'get_setting', None) if db is not None else None
+    if not callable(get_setting):
+        return found
+    try:
+        account = ea.active(db, 'agy')
+    except Exception:
+        account = ea.DEFAULT
+    scoped_key = ea.scoped('agy_last_discovered_models', account)
+    keys = [scoped_key] if scoped_key != 'agy_last_discovered_models' else []
+    keys.append('agy_last_discovered_models')
+    for key in keys:
+        try:
+            cached = get_setting(key, [])
+        except TypeError:
+            # 个别轻量 db 实现不支持 default 参数，退化为单参调用。
+            try:
+                cached = get_setting(key)
+            except Exception:
+                cached = []
+        except Exception:
+            cached = []
+        if isinstance(cached, (list, tuple)):
+            for item in cached:
+                # 对象数组形态取 id 字段，字符串形态直接使用。
+                raw_id = item.get('id') if isinstance(item, dict) else item
+                mid = valid_agy_model(raw_id)
+                if mid and not is_placeholder_agy_model(mid) and mid not in seen:
+                    seen.add(mid)
+                    found.append(mid)
+    return found
+
+
+def list_known_agy_models(db: Any) -> list[str]:
+    """汇总当前可用的 AGY 模型清单：激活账号作用域与全局已发现缓存 + 出厂预设。
+
+    - 读取 agy_last_discovered_models（先账号作用域键，再全局键，双缓存合并）；
+    - 合并 ENGINE_SPECS['agy']['preset_models'] 中非空且格式合法的模型 ID；
+    - 过滤占位符与非法 ID，去重保序返回；db 为 None 或缺 get_setting 时仅返回预设。
+    """
+    known: list[str] = []
+    seen: set[str] = set()
+
+    def _push(raw: Any) -> None:
+        mid = valid_agy_model(raw)
+        if mid and not is_placeholder_agy_model(mid) and mid not in seen:
+            seen.add(mid)
+            known.append(mid)
+
+    for mid in _agy_discovered_models(db):
+        _push(mid)
+    for preset in (ENGINE_SPECS.get('agy') or {}).get('preset_models') or []:
+        if isinstance(preset, dict):
+            _push(preset.get('id'))
+    return known
+
+
+def resolve_safe_model_choice(db: Any, engine: str, model: str, effort: str = '') -> tuple[str, str, bool]:
+    """清洗接力继承的 AGY 模型与思考档位，返回 (safe_model, safe_effort, changed)。
+
+    - 非 agy 引擎原样放行；
+    - agy 引擎：占位模型（MODEL_PLACEHOLDER_*）或已发现缓存非空时不在已知集合中的
+      失效模型，按「ui_prefs.last_model > 已知列表首项 > 空串（CLI 默认）」回退；
+    - 最终模型自带思考档位后缀（或发生占位符回退）时清空冗余 effort，避免出现
+      MODEL_PLACEHOLDER_M26+xhigh 回退到 gemini-4-neon-xhigh 后仍残留多余档位。
+    """
+    clean_model = str(model or '').strip()
+    clean_effort = str(effort or '').strip()
+    if str(engine or '').strip().lower() != 'agy':
+        return clean_model, clean_effort, False
+
+    try:
+        known = list_known_agy_models(db)
+    except Exception:
+        known = []
+    try:
+        discovered = _agy_discovered_models(db)
+    except Exception:
+        discovered = []
+    # 已发现缓存为空说明从未探测过模型清单，此时只拦截占位符，
+    # 避免误杀用户手工填写的自定义模型；缓存非空则模型必须在已知集合中。
+    invalid = is_placeholder_agy_model(clean_model) or (
+        bool(clean_model) and bool(discovered) and clean_model not in known)
+
+    fallback = False
+    if invalid:
+        fallback = True
+        chosen = ''
+        # 回退①：ui_prefs.last_model（非空、非占位符、已知列表非空时须在列表内、
+        # last_engine 存在时须为 agy）。
+        prefs = {}
+        try:
+            get_setting = getattr(db, 'get_setting', None)
+            if callable(get_setting):
+                prefs = get_setting('ui_prefs') or {}
+        except Exception:
+            prefs = {}
+        if isinstance(prefs, dict):
+            last_engine = str(prefs.get('last_engine') or '').strip().lower()
+            last_model = str(prefs.get('last_model') or '').strip()
+            engine_ok = not last_engine or last_engine == 'agy'
+            known_ok = not known or last_model in known
+            if last_model and not is_placeholder_agy_model(last_model) and engine_ok and known_ok \
+                    and valid_agy_model(last_model):
+                chosen = last_model
+        # 回退②：已知列表首个合法模型；回退③：仍无效则空串交由 AGY CLI 默认。
+        if not chosen:
+            chosen = known[0] if known else ''
+        clean_model = chosen
+    # 模型自带思考档位，或发生过占位符回退时，effort 属冗余/脏值，统一清空。
+    if agy_model_has_thought_suffix(clean_model) or (fallback and is_placeholder_agy_model(str(model or '').strip())):
+        clean_effort = ''
+    changed = clean_model != str(model or '').strip() or clean_effort != str(effort or '').strip()
+    return clean_model, clean_effort, changed
+
+
 def _agy_command(model, *, headless):
     flags = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '10s'] if headless else []
     binary = cli_platform.resolve_cli_binary(ENGINE_SPECS['agy']['binary']) or ENGINE_SPECS['agy']['binary']
@@ -228,12 +367,9 @@ async def cancel_agy_quota_probes(exit_router: LocalExitProxyRouter) -> None:
 async def _reap(proc):
     if proc.returncode is not None:
         return
-    for sig in (signal.SIGTERM, getattr(signal, 'SIGKILL', signal.SIGTERM)):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            if os.name == 'posix' and hasattr(os, 'killpg'):
-                os.killpg(proc.pid, sig)
-            else:
-                proc.terminate() if sig == signal.SIGTERM else proc.kill()
+            os.killpg(proc.pid, sig)
         except ProcessLookupError:
             break
         except PermissionError:
@@ -256,10 +392,7 @@ async def _reap(proc):
 async def _reap_pty(pid):
     def signal_child(sig):
         try:
-            if os.name == 'posix' and hasattr(os, 'killpg'):
-                os.killpg(pid, sig)
-            else:
-                os.kill(pid, sig)
+            os.killpg(pid, sig)
         except ProcessLookupError:
             try:
                 os.kill(pid, sig)
@@ -272,7 +405,7 @@ async def _reap_pty(pid):
             if os.waitpid(pid, os.WNOHANG)[0]:
                 return
             await asyncio.sleep(0.05)
-        signal_child(getattr(signal, 'SIGKILL', signal.SIGTERM))
+        signal_child(signal.SIGKILL)
         await asyncio.to_thread(os.waitpid, pid, 0)
     except ChildProcessError:
         pass
@@ -280,7 +413,7 @@ async def _reap_pty(pid):
 
 async def _probe(exit_router, home, model):
     # 使用仅探测进程可访问的临时空目录，避免扫描服务工作区与备份。
-    uid = os.geteuid() if hasattr(os, 'geteuid') else os.getpid()
+    uid = os.geteuid() if hasattr(os, 'geteuid') else 'desktop'
     with tempfile.TemporaryDirectory(prefix=f'tailai-agy-probe-{uid}-') as probe_cwd:
         return await _probe_in_directory(exit_router, home, model, probe_cwd)
 
@@ -347,9 +480,6 @@ async def _probe_in_directory(exit_router, home, model, probe_cwd):
     # 第二步：退回伪终端，捕获 /usage 面板。
     pty_env = exit_router.build_cli_env(base_env, ENGINE_SPECS["agy"]["default_exit"], pty_mode=False)
     pty_env["TERM"] = "xterm-256color"
-    if pty is None or fcntl is None or termios is None or not hasattr(os, 'fork'):
-        return {"ok": False, "auth_required": False, "queried_model": model,
-                "error": "当前平台不支持 AGY 伪终端配额探测"}
     master_fd, slave_fd = pty.openpty()
     winsize = struct.pack("HHHH", 34, 110, 0, 0)
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)

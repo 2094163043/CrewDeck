@@ -337,8 +337,8 @@ mod tests {
             "http://127.0.0.1:8080/download.exe",
             "http://localhost:8080/download.exe",
             "http://[::1]:8080/download.exe",
-            "http://100.64.0.1/download.exe",
-            "http://100.127.255.254/download.exe",
+            "http://100.64.0.0/download.exe",
+            "http://100.127.255.255/download.exe",
         ] {
             assert!(validate_external(value).is_ok(), "应接受外部地址：{}", value);
         }

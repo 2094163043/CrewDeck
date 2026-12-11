@@ -41,7 +41,7 @@ function boot(initialPrefs, remote = {}) {
   const ctx = {
     window: {}, navigator: {}, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, localStorage: storage(initialPrefs), innerWidth: 1280, innerHeight: 800,
     location: { protocol: 'https:', host: 'example.test' },
-    document: { hidden: false, addEventListener() {}, removeEventListener() {}, documentElement: { dataset: {}, style: { setProperty() {} }, getAttribute() { return null; } }, getElementById: () => element(), querySelector: () => null, querySelectorAll: () => [], createElement: () => element() },
+    document: { hidden: false, documentElement: { dataset: {}, style: { setProperty() {} }, getAttribute() { return null; } }, getElementById: () => element(), querySelector: () => null, querySelectorAll: () => [], createElement: () => element() },
     console, setTimeout, clearTimeout, performance: { now: () => 0 },
     __remote: remote,
     __apiFetch: async (url, options = {}) => {
@@ -284,8 +284,11 @@ async function main() {
   assert.match(settingsSource, /saveUiPrefs\(\{thinking_display:value,hide_thinking:value==='hidden'\}\);[\s\S]*?for\(const key of state\.traceOpenOverrides\.keys\(\)\)if\(key\.endsWith\(':think'\)\)state\.traceOpenOverrides\.delete\(key\);[\s\S]*?renderStream\(\)/);
   assert.match(settingsSource, /for\(const key of state\.traceOpenOverrides\.keys\(\)\)if\(key\.endsWith\(':think'\)\)state\.traceOpenOverrides\.delete\(key\);\n        for\(const key of state\.traceOpenOverrides\.keys\(\)\)if\(\/:think_\\d\+\$\/\.test\(key\)\)state\.traceOpenOverrides\.delete\(key\);\n        for\(const key of state\.traceOpenOverrides\.keys\(\)\)if\(\/:\(\?:plan\|subagents\(\?:_\\d\+\)\?\)\$\/\.test\(key\)\)state\.traceOpenOverrides\.delete\(key\);/);
   const cowork = tools.renderCoworkSettingsCards();
-  assert.match(cowork, /原生插件中心[\s\S]*data-cowork-open="plugins"/);
+  assert.match(cowork, /原生插件中心[\s\S]*data-open-ext-hub="skills"/);
   const events = fs.readFileSync(path.join(root, 'static/src/90_events_init.js'), 'utf8');
+  assert.match(events, /extHubTab && typeof openExtensionsHubSheet === 'function'\) openExtensionsHubSheet\(extHubTab\)/);
+  const extensions = fs.readFileSync(path.join(root, 'static/src/89_extensions_hub.js'), 'utf8');
+  assert.match(extensions, /if \(initialTab === 'plugins'\) return callGlobal\('openPluginsCenterSheet', \[options\]\)/);
   assert.match(events, /coworkOpen === 'plugins' && typeof openPluginsCenterSheet === 'function'\) openPluginsCenterSheet\(\)/);
   assert.match(events, /setBoundedMap\(state\.traceOpenOverrides, tkey, opening, 300\)/);
 
@@ -594,7 +597,7 @@ async function main() {
   }
   assert.doesNotMatch(thinkDetails(interleaved.renderCard(message({ content: stageReport }), 0)), / open>/, '纯单步问答出现正文后仍自动收起');
 
-  // 21. 步骤与思考解耦：固定消息级 key，流式全完成也保持展开，结束后仅保留一份摘要。
+  // 21. 步骤与思考解耦：流式有步骤时以执行步骤为主默认展开，思考收起为单行动态摘要，结束后双收起。
   const stepsRuntime = boot();
   stepsRuntime.state.uiPrefs.thinking_display = 'auto';
   for (const toolName of ['update_steps', 'TodoWrite']) {
@@ -605,7 +608,8 @@ async function main() {
     ] });
     const liveStepsHtml = stepsRuntime.renderCard(stepMsg, 0);
     const liveSteps = liveStepsHtml.match(/<details class="trace-item is-steps-worklog codex-steps-worklog"[^>]*>[\s\S]*?<\/details>/)?.[0] || '';
-    assert.match(liveSteps, /data-trace-key="null_60:plan" open>/, toolName + ' 使用固定消息级步骤 key');
+    assert.match(liveSteps, /data-trace-key="null_60:plan" open>/, toolName + ' 使用固定消息级步骤 key 且流式默认展开');
+    assert.doesNotMatch(thinkDetails(liveStepsHtml), / open>/, '有步骤时自动模式思考默认收起');
     assert.match(liveSteps, /class="worklog-sum-label">执行步骤<\/span><span class="worklog-plan-pill">⊙ 2\/2 步/, '流式全完成仍展示执行中摘要');
     assert.match(liveSteps, /<li class="plan-done"><b>✓<\/b><span>核对配置<\/span><\/li>/, '独立步骤块保留完成列表');
     const liveWorklog = liveStepsHtml.match(/<details class="trace-item is-thinking is-worklog codex-worklog[^>]*>[\s\S]*?<\/details>/)?.[0] || '';
@@ -629,10 +633,17 @@ async function main() {
     detail: JSON.stringify({ steps: [{ title: '核对配置', status: 'done' }, { title: '<检查边界>', status: 'in_progress' }] }) }] });
   const activeStepsHtml = stepsRuntime.renderCard(activeStepMsg, 0);
   assert.match(activeStepsHtml, /class="worklog-sum-label">执行步骤 · &lt;检查边界&gt;<\/span><span class="worklog-plan-pill">⊙ 1\/2 步/, '进行中步骤标题转义并进入摘要');
-  const oldPlanSig = stepsRuntime.streamCardMeta(activeStepMsg, { thinking: '', content: '' }, true, 0).fastMeta;
+  const oldPlanMeta = stepsRuntime.streamCardMeta(activeStepMsg, { thinking: '', content: '' }, true, 0);
   activeStepMsg.tool_events[0].detail = JSON.stringify({ steps: [{ title: '核对配置', status: 'done' }, { title: '<检查边界>', status: 'done' }] });
-  const newPlanSig = stepsRuntime.streamCardMeta(activeStepMsg, { thinking: '', content: '' }, true, 0).fastMeta;
-  assert.notEqual(newPlanSig, oldPlanSig, '步骤状态与标题变化必须立即刷新独立步骤块');
+  const newPlanMeta = stepsRuntime.streamCardMeta(activeStepMsg, { thinking: '', content: '' }, true, 0);
+  assert.notEqual(newPlanMeta.planSig, oldPlanMeta.planSig, '步骤状态与标题变化必须进入 planSig 并立即刷新独立步骤块');
+  assert.equal(newPlanMeta.fastMeta, oldPlanMeta.fastMeta, '步骤状态与标题变化不得踢出 fast 路径触发整卡重绘');
+  stepsRuntime.state.uiPrefs.thinking_display = 'auto';
+  assert.doesNotMatch(thinkDetails(stepsRuntime.renderCard(activeStepMsg, 0)), / open>/, '有执行步骤时 auto 模式思考默认收起');
+  stepsRuntime.state.traceOpenOverrides.set('null_61:think', true);
+  assert.match(thinkDetails(stepsRuntime.renderCard(activeStepMsg, 0)), / open>/, '用户手动展开覆盖有步骤时的自动收起');
+  stepsRuntime.state.traceOpenOverrides.delete('null_61:think');
+  assert.match(thinkDetails(stepsRuntime.renderCard(message({ id: 63 }), 0)), / open>/, '无步骤的交错任务保持思考展开规则');
   stepsRuntime.state.uiPrefs.thinking_display = 'expanded';
   assert.match(stepsRuntime.renderCard({ ...activeStepMsg, status: 'done' }, 0), /data-trace-key="null_61:plan" open>/, '展开模式完成后仍保持步骤展开');
 

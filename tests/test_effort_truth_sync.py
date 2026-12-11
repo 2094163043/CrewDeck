@@ -20,52 +20,44 @@ from modules.pi_rpc_server import close_pi_pool, run_pi_rpc_server
 from modules.turn_control import TurnControl
 
 
-def _install_demo_pi_catalog(tmp_path: Path, monkeypatch) -> None:
-    """在临时目录写入脱敏且自包含的 Pi 目录与兜底映射，避免依赖本机全局目录或私有模型代号。"""
-    cat_dir = tmp_path / 'pi_models_data'
-    cat_dir.mkdir(exist_ok=True)
-    (cat_dir / 'google-ai-ultra.json').write_text(json.dumps([
-        {
-            'id': 'gemini-2.5-pro', 'reasoning': True,
-            'thinkingLevelMap': {'off': None, 'minimal': None, 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': None, 'max': None},
-        },
-        {
-            'id': 'gemini-2.5-pro-max', 'reasoning': True,
-            'thinkingLevelMap': {'off': None, 'minimal': None, 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': None},
-        },
-        {
-            'id': 'gemini-2.5-flash-lite', 'reasoning': True,
-            'thinkingLevelMap': {'off': None, 'minimal': 'minimal', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': None, 'max': None},
-        },
-    ]), encoding='utf-8')
-    monkeypatch.setattr(pmc, 'PI_AI_MODELS_DIR', cat_dir)
-    pmc._catalog_index.cache_clear()
-    monkeypatch.setitem(pmc.FALLBACK_MODEL_SPECS, 'demo-reasoning-5', {
-        'reasoning': True, 'contextWindow': 1_000_000, 'maxTokens': 65_536, 'input': ['text', 'image'],
-        'thinkingLevelMap': {'off': None, 'minimal': None, 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'max'},
-    })
-    monkeypatch.setitem(pmc.FALLBACK_MODEL_SPECS, 'demo-reasoning-preview', {
-        'reasoning': True, 'contextWindow': 1_000_000, 'maxTokens': 65_536, 'input': ['text', 'image'],
-        'thinkingLevelMap': {'off': None, 'minimal': None, 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': None, 'max': None},
-    })
+def _use_fixture_catalog(tmp_path, monkeypatch):
+    """用临时目录复刻 pi-ai 目录契约，避免测试依赖本机 Node 安装。"""
+    directory = tmp_path / 'pi-models'
+    directory.mkdir()
+    base = {'off': None, 'minimal': None, 'low': 'low', 'medium': 'medium', 'high': 'high'}
+    payload = {'provider': 'google-ai-ultra', 'api': 'google-generative-ai', 'models': {
+        'gemini-4-carbon': {'reasoning': True, 'thinkingLevelMap': base},
+        'gemini-4-neon': {'reasoning': True, 'thinkingLevelMap': {**base, 'xhigh': 'xhigh'}},
+        'gemini-3.5-flash-lite': {'reasoning': True, 'thinkingLevelMap': {**base, 'minimal': 'minimal'}},
+    }}
+    (directory / 'google.json').write_text(json.dumps(payload), encoding='utf-8')
+    monkeypatch.setattr(pmc, 'PI_AI_MODELS_DIR', directory)
+
+
+def test_droid_legacy_effort_uses_selected_bound_model(monkeypatch):
+    row = {'model': 'default-model', 'models': ['default-model', 'second-model'], 'protocol': 'openai'}
+    monkeypatch.setattr(gb, 'bindings', lambda db: {'droid': {'team': row}})
+    monkeypatch.setattr(gb, 'gateway_model_efforts', lambda engine, model, protocol: [model])
+    for selection in ('second-model', 'custom:TailAI-Gateway-1'):
+        assert harness.resolve_model_efforts('droid', selection, db=object(), account='team') == ['second-model']
 
 
 def test_pi_model_efforts_aligns_with_pi_ai_catalog_and_overrides(tmp_path, monkeypatch):
     """Pi 单模型思考深度与 pi-ai thinkingLevelMap 规则对齐，且支持动态覆写。"""
-    _install_demo_pi_catalog(tmp_path, monkeypatch)
-    assert pmc.pi_model_efforts('tailai_gateway/demo-reasoning-5', 'openai-completions') == [
+    _use_fixture_catalog(tmp_path, monkeypatch)
+    assert pmc.pi_model_efforts('tailai_gateway/step-5', 'openai-completions') == [
         '', 'low', 'medium', 'high', 'xhigh', 'max',
     ]
-    assert pmc.pi_model_efforts('demo-reasoning-preview', 'openai-completions') == [
+    assert pmc.pi_model_efforts('step-5-preview', 'openai-completions') == [
         '', 'low', 'medium', 'high',
     ]
-    assert pmc.pi_model_efforts('google-ai-ultra/gemini-2.5-pro') == [
+    assert pmc.pi_model_efforts('google-ai-ultra/gemini-4-carbon') == [
         '', 'low', 'medium', 'high',
     ]
-    assert pmc.pi_model_efforts('google-ai-ultra/gemini-2.5-pro-max') == [
+    assert pmc.pi_model_efforts('google-ai-ultra/gemini-4-neon') == [
         '', 'low', 'medium', 'high', 'xhigh',
     ]
-    assert pmc.pi_model_efforts('google-ai-ultra/gemini-2.5-flash-lite') == [
+    assert pmc.pi_model_efforts('google-ai-ultra/gemini-3.5-flash-lite') == [
         '', 'minimal', 'low', 'medium', 'high',
     ]
     # 未知无 reasoning 元数据的模型在 Pi 中会被压成 off，前端标为固定深度。
@@ -95,8 +87,8 @@ def test_workbuddy_catalog_extracts_model_efforts_and_clamped_cap(tmp_path):
     (tmp_path / 'product.json').write_text(json.dumps({
         'models': [
             {
-                'id': 'gpt-5.4-pro',
-                'name': 'GPT-5.4 Pro',
+                'id': 'gpt-6-astra',
+                'name': 'GPT-6-Astra',
                 'supportsReasoning': True,
                 'reasoning': {'supportedEfforts': ['low', 'medium', 'high', 'xhigh', 'max']},
             },
@@ -107,8 +99,8 @@ def test_workbuddy_catalog_extracts_model_efforts_and_clamped_cap(tmp_path):
                 'reasoning': {'supportedEfforts': ['high']},
             },
             {
-                'id': 'deepseek-reasoner',
-                'name': 'DeepSeek Reasoner',
+                'id': 'deepseek-v4.1-flash',
+                'name': 'DeepSeek V4.1 Flash',
                 'supportsReasoning': True,
                 'reasoning': {'effort': 'high'},
             },
@@ -119,11 +111,11 @@ def test_workbuddy_catalog_extracts_model_efforts_and_clamped_cap(tmp_path):
             },
         ],
     }), encoding='utf-8')
-    help_text = '--model <model> Currently supported: (gpt-5.4-pro, hy4-preview, deepseek-reasoner, plain-chat)'
+    help_text = '--model <model> Currently supported: (gpt-6-astra, hy4-preview, deepseek-v4.1-flash, plain-chat)'
     rows = {row['id']: row for row in wb.catalog(tmp_path, cli_bin, help_text, site='International')}
-    assert rows['gpt-5.4-pro']['efforts'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
+    assert rows['gpt-6-astra']['efforts'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
     assert rows['hy4-preview']['efforts'] == ['', 'high']
-    assert rows['deepseek-reasoner']['efforts'] == ['', 'minimal', 'low', 'medium', 'high']
+    assert rows['deepseek-v4.1-flash']['efforts'] == ['', 'minimal', 'low', 'medium', 'high']
     assert rows['plain-chat']['efforts'] == ['']
     assert wb.model_efforts(tmp_path, cli_bin, 'hy4-preview', site='International') == ['', 'high']
 
@@ -154,8 +146,8 @@ def test_codex_model_list_filters_hidden_and_ultra():
     """Codex model/list 过滤隐藏模型和会静默压档的 ultra，保留 low~max。"""
     parsed = codex_server.parse_codex_model_list([
         {
-            'id': 'gpt-5.4-pro',
-            'displayName': 'GPT-5.4 Pro',
+            'id': 'gpt-6.2-astra',
+            'displayName': 'GPT-6.2 Astra',
             'hidden': False,
             'supportedReasoningEfforts': [
                 {'reasoningEffort': 'low'}, {'reasoningEffort': 'medium'},
@@ -164,8 +156,7 @@ def test_codex_model_list_filters_hidden_and_ultra():
             ],
         },
         {
-            'id': 'gpt-5.4',
-            'displayName': 'GPT-5.4',
+            'id': 'gpt-5.5',
             'hidden': False,
             'supportedReasoningEfforts': ['low', 'medium', 'high', 'xhigh'],
         },
@@ -175,14 +166,13 @@ def test_codex_model_list_filters_hidden_and_ultra():
             'supportedReasoningEfforts': ['high'],
         },
     ])
-    assert [row['id'] for row in parsed] == ['gpt-5.4-pro', 'gpt-5.4']
+    assert [row['id'] for row in parsed] == ['gpt-6.2-astra', 'gpt-5.5']
     assert parsed[0]['efforts'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
     assert parsed[1]['efforts'] == ['', 'low', 'medium', 'high', 'xhigh']
 
 
 def test_gateway_bridge_public_bindings_and_engine_status_include_efforts(tmp_path, monkeypatch):
     """网关绑定视图为 Pi/Codex/Droid 下发准确的单模型 efforts 与 model_efforts。"""
-    _install_demo_pi_catalog(tmp_path, monkeypatch)
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setattr(ea, 'ROOT', tmp_path / 'accounts')
@@ -191,17 +181,17 @@ def test_gateway_bridge_public_bindings_and_engine_status_include_efforts(tmp_pa
     db = HubDatabase(tmp_path / 'hub.db')
     try:
         provider = cp.upsert_custom_provider(
-            db, 'DemoGW', 'https://example.test/v1', 'sk-test-secret', 'openai',
-            'direct', ['demo-reasoning-5', 'demo-reasoning-preview'], 'demo-reasoning-5', provider_id='gw_demo',
+            db, 'STEP', 'https://example.test/v1', 'sk-test-secret', 'openai',
+            'direct', ['step-5', 'step-5-preview'], 'step-5', provider_id='gw_step',
         )
-        pi_acc = gb.bind_cli(db, dict(engine='pi', provider_id=provider['id'], name='Demo-Pi', model='demo-reasoning-5', activate=True))
-        droid_acc = gb.bind_cli(db, dict(engine='droid', provider_id=provider['id'], name='Demo-Droid', model='demo-reasoning-5', activate=True))
-        codex_acc = gb.bind_cli(db, dict(engine='codex', provider_id=provider['id'], name='Demo-Codex', model='demo-reasoning-5', activate=True))
+        pi_acc = gb.bind_cli(db, dict(engine='pi', provider_id=provider['id'], name='STEP-Pi', model='step-5', activate=True))
+        droid_acc = gb.bind_cli(db, dict(engine='droid', provider_id=provider['id'], name='STEP-Droid', model='step-5', activate=True))
+        codex_acc = gb.bind_cli(db, dict(engine='codex', provider_id=provider['id'], name='STEP-Codex', model='step-5', activate=True))
 
         pi_status = gb.engine_status(db, 'pi')
         pi_by_id = {m['id']: m['efforts'] for m in pi_status['preset_models']}
-        assert pi_by_id['tailai_gateway/demo-reasoning-5'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
-        assert pi_by_id['tailai_gateway/demo-reasoning-preview'] == ['', 'low', 'medium', 'high']
+        assert pi_by_id['tailai_gateway/step-5'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
+        assert pi_by_id['tailai_gateway/step-5-preview'] == ['', 'low', 'medium', 'high']
 
         droid_status = gb.engine_status(db, 'droid')
         assert all(m['efforts'] == [''] for m in droid_status['preset_models'])
@@ -210,29 +200,38 @@ def test_gateway_bridge_public_bindings_and_engine_status_include_efforts(tmp_pa
         assert codex_status['preset_models'][0]['efforts'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
 
         pub = gb.public_model_efforts(db)
-        assert pub['pi'][pi_acc]['demo-reasoning-5'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
-        assert pub['pi'][pi_acc]['demo-reasoning-preview'] == ['', 'low', 'medium', 'high']
-        assert pub['droid'][droid_acc]['demo-reasoning-5'] == ['']
-        assert pub['codex'][codex_acc]['demo-reasoning-5'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
+        assert pub['pi'][pi_acc]['step-5'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
+        assert pub['pi'][pi_acc]['step-5-preview'] == ['', 'low', 'medium', 'high']
+        assert pub['droid'][droid_acc]['step-5'] == ['']
+        assert pub['codex'][codex_acc]['step-5'] == ['', 'low', 'medium', 'high', 'xhigh', 'max']
     finally:
         db.close()
 
 
-def test_kimi_api_key_command_passes_effort_and_ui_prefs_keeps_off_adaptive(tmp_path):
-    """Kimi api_key 模式透传 --effort，ui_prefs 白名单保留 off 与 adaptive，slim 保留 effort_adjustment。"""
-    cmd, _ = cli.build_cli_command('kimi', '测试', '/tmp', model='kimi-for-coding', effort='high', kimi_mode='api_key')
-    assert '--effort' in cmd and cmd[cmd.index('--effort') + 1] == 'high'
+def test_kimi_api_key_native_effort_and_ui_prefs_keeps_off_adaptive(tmp_path):
+    """Kimi API Key 使用原生命令与 KIMI_MODEL_THINKING_EFFORT，不再借用 Claude --effort。"""
+    cmd, payload = cli.build_cli_command(
+        'kimi', '测试', '/tmp', model='kimi-for-coding', effort='high', kimi_mode='api_key')
+    assert cmd[:4] == [cli.ENGINE_SPECS['kimi']['binary'], '-p', '测试', '--output-format']
+    assert cmd[4:] == ['stream-json', '-m', 'kimi-for-coding']
+    assert payload is None
+    assert '--effort' not in cmd and '--thinking' not in cmd
+    env = {}
+    cli._apply_kimi_api_key_env(env, {'token': 'sk-kimi-test'}, 'kimi-for-coding', 'high')
+    assert env['KIMI_MODEL_THINKING_EFFORT'] == 'high'
+    assert env['KIMI_MODEL_PROVIDER_TYPE'] == 'kimi'
+    assert env['KIMI_MODEL_API_KEY'] == 'sk-kimi-test'
 
     db = HubDatabase(tmp_path / 'hub.db')
     try:
         app = build_api_app(db, LocalExitProxyRouter(port=0), cli.ThreadRunManager(db, LocalExitProxyRouter(port=0)))
-        headers = {'X-Real-IP': '127.0.0.1', 'X-TailAI-Admin-Node': '1'}
+        headers = {'X-Real-IP': '100.' + '125.125.108', 'X-TailAI-Admin-Node': '1'}
         client = TestClient(app, headers=headers, client=('127.0.0.1', 50001))
         resp = client.post('/api/ui-prefs', json={
             'default_subagent': 'pi',
             'default_subagent_effort': 'off',
             'subagent_models': {
-                'pi': {'model': 'tailai_gateway/demo-reasoning-5', 'effort': 'off'},
+                'pi': {'model': 'tailai_gateway/step-5', 'effort': 'off'},
                 'openclaw': {'model': 'x', 'effort': 'adaptive'},
             },
         })
@@ -256,14 +255,14 @@ def test_kimi_api_key_command_passes_effort_and_ui_prefs_keeps_off_adaptive(tmp_
 
 def test_escalate_effort_respects_model_capabilities(tmp_path, monkeypatch):
     """打回升档按目标模型实际支持档位阶梯递增，不超过上限且不破坏无模型上下文旧行为。"""
-    _install_demo_pi_catalog(tmp_path, monkeypatch)
-    # demo-reasoning-5: high -> xhigh -> max -> max
-    assert harness.escalate_effort('high', 'pi', model='tailai_gateway/demo-reasoning-5') == 'xhigh'
-    assert harness.escalate_effort('xhigh', 'pi', model='tailai_gateway/demo-reasoning-5') == 'max'
-    assert harness.escalate_effort('max', 'pi', model='tailai_gateway/demo-reasoning-5') == 'max'
-    # demo-reasoning-preview / gemini-2.5-pro: 上限为 high，不再盲升 xhigh
-    assert harness.escalate_effort('high', 'pi', model='demo-reasoning-preview') == 'high'
-    assert harness.escalate_effort('high', 'pi', model='google-ai-ultra/gemini-2.5-pro') == 'high'
+    _use_fixture_catalog(tmp_path, monkeypatch)
+    # step-5: high -> xhigh -> max -> max
+    assert harness.escalate_effort('high', 'pi', model='tailai_gateway/step-5') == 'xhigh'
+    assert harness.escalate_effort('xhigh', 'pi', model='tailai_gateway/step-5') == 'max'
+    assert harness.escalate_effort('max', 'pi', model='tailai_gateway/step-5') == 'max'
+    # step-5-preview / gemini-4-carbon: 上限为 high，不再盲升 xhigh
+    assert harness.escalate_effort('high', 'pi', model='step-5-preview') == 'high'
+    assert harness.escalate_effort('high', 'pi', model='google-ai-ultra/gemini-4-carbon') == 'high'
     # 固定深度模型不升档
     assert harness.escalate_effort('high', 'droid', efforts=['']) == ''
     # 兼容旧双参调用
@@ -295,7 +294,7 @@ for line in sys.stdin:
     if cmd == 'get_state':
         print(json.dumps({'type':'response','id':rid,'command':cmd,'success':True,'data':{
             'sessionId':'sess-clamp','sessionFile':'/tmp/x.jsonl',
-            'model':{'provider':'tailai_gateway','id':'demo-reasoning-preview','contextWindow':1000000},
+            'model':{'provider':'tailai_gateway','id':'step-5-preview','contextWindow':1000000},
             'thinkingLevel':thinking,'isStreaming':False,'pendingMessageCount':0
         }}), flush=True)
     elif cmd == 'set_thinking_level':
@@ -311,13 +310,13 @@ for line in sys.stdin:
     fake_pi.chmod(0o755)
 
     async def _run_pi_clamp():
-        acc = cli.StreamTurnAccumulator('pi', model='tailai_gateway/demo-reasoning-preview')
+        acc = cli.StreamTurnAccumulator('pi', model='tailai_gateway/step-5-preview')
         acc.requested_effort = 'max'
         control = TurnControl('t1', 'pi-rpc', lambda _: None)
         try:
             _, rc, err = await run_pi_rpc_server(
                 binary=str(fake_pi), env={'HOME': str(tmp_path)}, preexec=None, workspace=str(tmp_path),
-                prompt='hi', model='tailai_gateway/demo-reasoning-preview', effort='max', permission='auto',
+                prompt='hi', model='tailai_gateway/step-5-preview', effort='max', permission='auto',
                 resume=None, attachments=[], control=control, acc=acc, progress=lambda: None,
                 register=lambda _: None, reuse_pool=False,
             )
@@ -366,6 +365,50 @@ for line in sys.stdin:
             cp.httpx.AsyncClient = saved_client
 
     asyncio.run(_run_custom_clamp())
+
+
+def test_kimi_subagent_uses_native_acp_plan_and_api_key_env(tmp_path, monkeypatch):
+    """Kimi 子代理保持 engine=kimi，plan 落入 ACP 只读模式且 API Key 走原生命令环境。"""
+    home = tmp_path / 'home'
+    home.mkdir()
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    monkeypatch.setattr(ea, 'ROOT', tmp_path / 'accounts')
+    monkeypatch.setattr(gb, 'HOME_DIR', home)
+    monkeypatch.setattr(cli, 'HOME_DIR', home)
+    monkeypatch.setattr(harness, 'HOME_DIR', home)
+    monkeypatch.setattr(cli, 'inspect_kimi_local_auth', lambda *_: {
+        'logged_in': True, 'mode': 'api_key', 'token': 'sk-kimi-subagent', 'base_url': '',
+    })
+    db = HubDatabase(tmp_path / 'hub.db')
+    captured = {}
+
+    async def fake_kimi_acp(**kwargs):
+        captured.update(kwargs)
+        acc = kwargs['acc']
+        assert acc.engine == 'kimi'
+        acc.session_id = 'kimi-acp-subagent-1'
+        acc.content = 'Kimi ACP 只读完成'
+        kwargs['progress']()
+        return acc, 0, ''
+
+    from modules import kimi_acp_server
+    monkeypatch.setattr(kimi_acp_server, 'run_kimi_acp_turn', fake_kimi_acp)
+    try:
+        res = asyncio.run(harness.run_harness_subagent(
+            harness='kimi', task='只读检查', workspace_dir=str(ws),
+            permission_mode='plan', model='kimi-for-coding', effort='high',
+            db=db, read_only=True,
+        ))
+        assert res['ok'] is True, res
+        assert captured['permission'] == 'plan'
+        assert captured['model'] == 'kimi-for-coding' and captured['effort'] == 'high'
+        assert captured['env']['KIMI_MODEL_API_KEY'] == 'sk-kimi-subagent'
+        assert captured['env']['KIMI_MODEL_THINKING_EFFORT'] == 'high'
+        assert captured['env']['KIMI_MODEL_PROVIDER_TYPE'] == 'kimi'
+        assert 'Kimi ACP 只读完成' in res['content']
+    finally:
+        db.close()
 
 
 def test_deepseek_subagent_routes_through_dsh_acp_with_model_and_effort(tmp_path, monkeypatch):

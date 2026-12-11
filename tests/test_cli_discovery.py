@@ -9,7 +9,12 @@ import stat
 import sys
 from pathlib import Path
 
+from unittest.mock import Mock
+
 import pytest
+
+from modules import cli_discovery as cd_module
+from modules.acp_registry_snapshot import ACP_REGISTRY_URL
 
 from modules.cli_discovery import (
     CLI_CATALOG,
@@ -21,6 +26,7 @@ from modules.cli_discovery import (
     delete_custom_cli,
     get_enabled_discovered_engines,
     run_discovered_cli_turn,
+    sync_acp_registry,
     configure_builtin_agent,
     get_builtin_agent_status,
 )
@@ -70,12 +76,15 @@ def test_scan_with_fake_headless_and_acp(db, fake_bin_dir):
 
     result = scan_discovered_clis(db, extra_search_dirs=[str(fake_bin_dir)])
     assert result["core_count"] == 11
-    assert result["discovered_count"] == 14
+    assert result["discovered_count"] == 38
 
     gemini = next(i for i in result["items"] if i["id"] == "gemini")
     assert gemini["installed"] is True
     assert "1.0.0" in gemini["version"]
     assert gemini["acp"] is False
+    assert gemini["protocol"] == "acp"
+    assert result["acp_registry"]["extension_count"] >= 35
+    assert result["builtin_agent"]["id"] == BUILTIN_AGENT_ID
 
     qwen = next(i for i in result["items"] if i["id"] == "qwen")
     assert qwen["installed"] is True
@@ -193,7 +202,7 @@ def test_run_headless_streaming(fake_bin_dir):
 def test_run_acp_minimal_streaming(fake_bin_dir):
     # 最小 JSON-RPC ACP 伪进程
     py = (
-        "import sys, json\n"
+        "import sys, json, time\n"
         "for line in sys.stdin:\n"
         "    msg = json.loads(line)\n"
         "    mid = msg.get('id')\n"
@@ -202,8 +211,9 @@ def test_run_acp_minimal_streaming(fake_bin_dir):
         "    elif msg.get('method') == 'session/new':\n"
         "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s1'}}), flush=True)\n"
         "    elif msg.get('method') == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'hello acp'}}}}), flush=True)\n"
         "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{}}), flush=True)\n"
-        "        print(json.dumps({'jsonrpc':'2.0','method':'update','params':{'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'hello acp'}}}}), flush=True)\n"
+        "        time.sleep(0.05)\n"
     )
     path = fake_bin_dir / "mini_acp.py"
     path.write_text(py, encoding="utf-8")
@@ -224,7 +234,7 @@ def test_run_acp_minimal_streaming(fake_bin_dir):
 
     events = asyncio.run(_collect())
     texts = [e["text"] for e in events if e.get("type") == "text"]
-    assert any("hello acp" in t for t in texts)
+    assert any("hello acp" in t for t in texts), events
     assert events[-1]["type"] == "done"
 
 
@@ -252,6 +262,104 @@ def test_run_discovered_cli_env_pass_through(fake_bin_dir, monkeypatch):
     events = asyncio.run(_collect())
     texts = [e["text"] for e in events if e.get("type") == "text"]
     assert any("socks5://127.0.0.1:1080" in t for t in texts)
+
+
+# ---------- 官方 ACP 目录融合与同步 ----------
+
+def test_official_snapshot_merges_extensions_without_core_duplicates(db):
+    result = scan_discovered_clis(db, force=True)
+    registry = result["acp_registry"]
+    assert registry["total_count"] == 47
+    assert registry["extension_count"] == 36
+    assert registry["using_snapshot"] is True
+    assert registry["synced_at"] is None
+    assert registry["source_url"] == ACP_REGISTRY_URL
+    assert registry["host_arch"]
+    assert result["discovered_count"] == 38
+    ids = [row["id"] for row in result["items"]]
+    assert len(ids) == len(set(ids))
+    external = [row for row in result["items"] if row["tier"] == "discovered"]
+    assert len(external) == 38
+    assert all(row["protocol"] == "acp" for row in external if row["source"] == "acp_registry")
+    assert all("source" in row and "registry_id" in row and "registry_version" in row
+               and "distribution_kind" in row and "arm64_compatible" in row
+               and "host_compatible" in row and "install_hint" in row and "acp_env" in row
+               for row in external if row["source"] == "acp_registry")
+    # 36 项官方扩展 + aider/hermes 两项非官方内置项，核心映射只附元数据。
+    assert sum(row["source"] == "acp_registry" for row in external) == 36
+    assert {row["id"] for row in external if row["source"] == "builtin"} == {"aider", "hermes"}
+    assert {"grok-build", "devin", "kilo", "minimax-code", "junie", "stakpak", "vtcode"} <= set(ids)
+    for cli_id in ("qwen", "gemini", "cursor-agent", "copilot", "vibe", "amp", "opencode",
+                   "goose", "auggie", "qoder", "cline", "kiro"):
+        row = next(row for row in external if row["id"] == cli_id)
+        assert row["protocol"] == "acp" and row["install_hint"]
+        assert isinstance(row["arm64_compatible"], bool)
+    assert all(row["tier"] == "core" for row in result["items"] if row["id"] in {
+        "agy", "claude", "codex", "droid", "kimi", "glm", "workbuddy", "muse", "pi"})
+    assert next(row for row in result["items"] if row["id"] == "codex")["registry_id"] == "codex-acp"
+
+
+def test_sync_acp_registry_caches_and_failure_preserves_old(db, monkeypatch):
+    import io
+    payload = {"version": "2.0.0", "agents": [{"id": "test-agent", "name": "Test",
+               "distribution": {"npx": {"package": "test-agent@1.0.0", "args": ["acp"]}}}]}
+    response = io.BytesIO(json.dumps(payload).encode())
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(cd_module.urllib.request, "build_opener", Mock(return_value=opener))
+    result = sync_acp_registry(db, proxy_url="http://127.0.0.1:9999", timeout=3)
+    assert result["ok"] is True and result["total_registry"] == 1
+    old = db.get_setting(cd_module.ACP_REGISTRY_CACHE_KEY)
+    assert old["registry_version"] == "2.0.0" and old["payload"] == payload
+    request = opener.open.call_args.args[0]
+    assert request.full_url == ACP_REGISTRY_URL
+    assert request.get_header("User-agent")
+    assert opener.open.call_args.kwargs["timeout"] == 3
+    # HTTP 失败与非法 JSON/结构均不能覆盖旧缓存。
+    opener.open.side_effect = OSError("模拟网络断开")
+    with pytest.raises(RuntimeError, match="保留原有缓存"):
+        sync_acp_registry(db)
+    assert db.get_setting(cd_module.ACP_REGISTRY_CACHE_KEY) == old
+    opener.open.side_effect = None
+    opener.open.return_value = io.BytesIO(b"not json")
+    with pytest.raises(RuntimeError, match="同步失败"):
+        sync_acp_registry(db)
+    assert db.get_setting(cd_module.ACP_REGISTRY_CACHE_KEY) == old
+    opener.open.return_value = io.BytesIO(b'{"agents": {}}')
+    with pytest.raises(RuntimeError, match="同步失败"):
+        sync_acp_registry(db)
+    assert db.get_setting(cd_module.ACP_REGISTRY_CACHE_KEY) == old
+
+
+def test_run_acp_delegates_events_env_and_resume(fake_bin_dir, monkeypatch):
+    seen = {}
+
+    async def fake_turn(command, prompt, cwd, **kwargs):
+        seen.update(command=command, prompt=prompt, cwd=cwd, **kwargs)
+        for event in ({"type": "session", "session_id": "s-new"},
+                      {"type": "thinking", "text": "思考"},
+                      {"type": "tool", "call_id": "t1", "status": "completed"},
+                      {"type": "text", "text": "正文"},
+                      {"type": "usage", "usage": {"inputTokens": 2}},
+                      {"type": "done", "returncode": 0}):
+            yield event
+
+    monkeypatch.setattr(cd_module, "run_acp_turn", fake_turn)
+    executable = _make_exec(fake_bin_dir / "fake-acp", "#!/bin/sh\nexit 0")
+    spec = {"binary_path": executable, "protocol": "acp", "acp_args": ["--acp"],
+            "acp_env": {"ACP_TEST": "yes"}}
+
+    async def collect():
+        return [event async for event in run_discovered_cli_turn(
+            spec, "问题", str(fake_bin_dir), {"HTTPS_PROXY": "http://proxy"},
+            permission_mode="plan", resume_session_id="s-old")]
+
+    events = asyncio.run(collect())
+    assert [event["type"] for event in events] == ["session", "thinking", "tool", "text", "usage", "done"]
+    assert seen["prompt"] == "问题" and seen["cwd"] == str(fake_bin_dir)
+    assert seen["command"][1:] == ["--acp"]
+    assert seen["permission_mode"] == "plan" and seen["resume_session_id"] == "s-old"
+    assert seen["env"]["ACP_TEST"] == "yes" and seen["env"]["HTTPS_PROXY"] == "http://proxy"
 
 
 # ---------- 内置 Agent 配置 ----------

@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#f6f7fa" id="metaThemeColor" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="TailAI" />
-  <title>TailAI</title>
-  <link rel="icon" type="image/svg+xml" href="/static/icon.svg?v=20261206-perf" />
-  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=20261206-perf" />
+  <meta name="apple-mobile-web-app-title" content="CrewDeck" />
+  <title>CrewDeck</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg?v=20261211-m4" />
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=20261211-m4" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <script>
     (() => {
@@ -36,11 +36,11 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app.css?v=b14a337941" />
+  <link rel="stylesheet" href="/static/app.css?v=15dd9202b3" />
   <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/static/vendor/markdown-it.min.js?v=20261206-perf" as="script" />
   <link rel="preload" href="/static/vendor/purify.min.js?v=20261206-perf" as="script" />
-  <script defer src="/static/app.js?v=216fd8439f"></script>
+  <script defer src="/static/app.js?v=8a6f65da72"></script>
 </head>
 <body>
   <div id="loadBar" aria-hidden="true"></div>
@@ -71,8 +71,8 @@
     <aside id="sidebar" class="sidebar" aria-label="历史对话与导航">
       <div class="side-top">
         <div class="side-brand">
-          <img src="/static/icon.svg?v=20261206-perf" alt="" width="26" height="26" class="brand-logo" />
-          <span class="brand-name">TailAI</span>
+          <img src="/static/icon.svg?v=20261211-m4" alt="" width="26" height="26" class="brand-logo" />
+          <span class="brand-name">CrewDeck</span>
           <span id="tailnetDot" class="tailnet-pill" title="Tailscale 内网加密直连">
             <i class="net-dot"></i>Tailnet
           </span>
@@ -258,6 +258,7 @@
 
           <div class="composer-island">
             <small id="turnHint" role="status" hidden></small>
+            <div id="waitRelayTray" class="wr-tray-host" hidden aria-live="polite"></div>
             <div id="queueTray" class="queue-tray" hidden aria-live="polite"></div>
             <div id="quoteTray" class="quote-tray" hidden aria-live="polite"></div>
             <div id="composerSuggest" hidden><div id="slashMenu" role="listbox" aria-label="命令、子代理和工作区文件" hidden></div></div>
@@ -300,7 +301,7 @@
               <div id="composerMoreTools" class="composer-more-tools is-collapsed">
                 <button id="exitChipBtn" class="pill-trigger" type="button" title="切换进程级防裸连 AI 出口">
                   <span id="exitChipDot" class="live-dot is-ok"></span>
-                  <span id="exitChipLabel">本机直连</span>
+                  <span id="exitChipLabel">新加坡直出</span>
                   <span class="chevron" data-ic="chevronDown"></span>
                 </button>
               </div>
@@ -378,7 +379,7 @@
           <span id="ptyCwdChip" class="pty-cwd-chip mono" hidden></span>
           <button id="ptyExitBtn" class="pty-pill is-exit" type="button" title="切换终端实时代理出口">
             <span class="live-dot is-ok"></span>
-            <span id="ptyExitLabel">本机直连</span>
+            <span id="ptyExitLabel">新加坡直出</span>
             <span class="pty-caret">▾</span>
           </button>
           <span id="ptyConnState" class="pty-conn-state" aria-live="polite">连接中…</span>
@@ -482,8 +483,8 @@
 
   <div id="lockOverlay" class="sheet-overlay" hidden>
     <form id="unlockForm" class="lock-dialog" novalidate>
-      <img src="/static/icon.svg?v=20261206-perf" alt="" width="44" height="44" />
-      <h3 id="unlockTitle">登录 TailAI Hub</h3>
+      <img src="/static/icon.svg?v=20261211-m4" alt="" width="44" height="44" />
+      <h3 id="unlockTitle">登录 CrewDeck</h3>
       <p id="unlockHint">请输入管理员账号与密码以继续访问工作台</p>
       <div class="lock-fields">
         <label class="lock-field" for="unlockUser">

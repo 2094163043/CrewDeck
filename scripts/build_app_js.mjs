@@ -10,12 +10,14 @@ const base = new URL('../static/', import.meta.url);
 const modules = [
   '00_state_markdown', '10_shell_threads', '20_messages_modes', '30_usage_analytics',
   '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',
-  '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '88_motion_craft', '89_extensions_hub', '89_interactive_questions', '90_events_init',
+  '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '88_motion_craft', '89_composer_enhancements', '89_extensions_hub', '89_interactive_questions',   '90_events_init', '91_wait_relay', '92_memory_approvals', '93_spaces_workspace', '94_events_connectors',
 ].map(name => `${name}.js`);
 
 const precompressTargets = [
   'app.js',
   'app.css',
+  'monitor.js',
+  'monitor.css',
   'vendor/markdown-it.min.js',
   'vendor/purify.min.js',
   'vendor/mermaid.min.js',
@@ -236,6 +238,23 @@ async function main() {
     .replace(/\/static\/app\.css\?[^"'\s>]+/g, `/static/app.css?v=${cssHash}`)
     .replace(/\/static\/app\.js\?[^"'\s>]+/g, `/static/app.js?v=${jsHash}`);
 
+  // 副屏是独立 HTML 壳，不经过主应用打包；同样按源文件 SHA256 前 10 位回写版本参数。
+  let monitorJsHash = '';
+  let monitorCssHash = '';
+  let monitorHtmlOrig = '';
+  let monitorHtmlNext = '';
+  if (existsSync(asset('monitor.html'))) {
+    if (!existsSync(asset('monitor.js')) || !existsSync(asset('monitor.css'))) {
+      throw Error('static/monitor.html 存在时，static/monitor.js 与 static/monitor.css 必须同时存在');
+    }
+    monitorJsHash = shortHash(readFileSync(asset('monitor.js')));
+    monitorCssHash = shortHash(readFileSync(asset('monitor.css')));
+    monitorHtmlOrig = readFileSync(asset('monitor.html'), 'utf8');
+    monitorHtmlNext = monitorHtmlOrig
+      .replace(/\/static\/monitor\.css\?[^"'\s>]+/g, `/static/monitor.css?v=${monitorCssHash}`)
+      .replace(/\/static\/monitor\.js\?[^"'\s>]+/g, `/static/monitor.js?v=${monitorJsHash}`);
+  }
+
   const swOrig = readFileSync(asset('sw.js'), 'utf8');
   const swNext = swOrig
     .replace(/const SHELL = 'tailai-shell-[^']+';/, `const SHELL = 'tailai-shell-${swHash}';`)
@@ -252,6 +271,7 @@ async function main() {
     if (!jsBytes.equals(readFileSync(asset('app.js')))) throw Error('static/app.js 与源码不一致');
     if (!cssBytes.equals(readFileSync(asset('app.css')))) throw Error('static/app.css 未执行构建瘦身');
     if (htmlNext !== htmlOrig) throw Error('static/index.html 中的内容哈希与静态产物不一致');
+    if (monitorHtmlNext && monitorHtmlNext !== monitorHtmlOrig) throw Error('static/monitor.html 中的内容哈希与静态产物不一致');
     if (swNext !== swOrig) throw Error('static/sw.js 中的缓存版本与静态产物不一致');
     // .gz 与 .zst 拆成独立任务并发校验，避免单个大文件串行拖慢整体检查。
     const jobs = [];
@@ -270,7 +290,8 @@ async function main() {
       }));
     }
     await Promise.all(jobs);
-    console.log(`模块语法、内容哈希与预压缩产物一致性通过（js=${jsHash}, css=${cssHash}, zstd校验=${hasZstd ? '完整' : '存在性'}）`);
+    const monitorInfo = monitorJsHash ? `, monitor.js=${monitorJsHash}, monitor.css=${monitorCssHash}` : '';
+    console.log(`模块语法、内容哈希与预压缩产物一致性通过（js=${jsHash}, css=${cssHash}${monitorInfo}, zstd校验=${hasZstd ? '完整' : '存在性'}）`);
     return;
   }
 
@@ -278,29 +299,34 @@ async function main() {
   if (!existsSync(asset('app.js')) || !jsBytes.equals(readFileSync(asset('app.js')))) publish('app.js', jsBytes);
   if (cssSlim !== cssRaw) publish('app.css', cssBytes);
   if (htmlNext !== htmlOrig) publish('index.html', Buffer.from(htmlNext, 'utf8'));
+  if (monitorHtmlNext && monitorHtmlNext !== monitorHtmlOrig) publish('monitor.html', Buffer.from(monitorHtmlNext, 'utf8'));
   if (swNext !== swOrig) publish('sw.js', Buffer.from(swNext, 'utf8'));
 
   // 必须在发布 app.js/app.css 之后再读取源字节，确保压缩的是最新产物。
   const bySize = sortedSources();
   const stats = { gzNew: 0, gzReused: 0, zstNew: 0, zstReused: 0 };
+  // 既有性能契约按主应用 10 个目标统计；副屏 2 个目标单列，避免改变历史日志断言。
+  const monitorStats = { gzNew: 0, gzReused: 0, zstNew: 0, zstReused: 0 };
+  const statsFor = rel => (rel === 'monitor.js' || rel === 'monitor.css' ? monitorStats : stats);
   // .gz 与 .zst 各自独立入池：mermaid 的 gzip 与 zstd 可同时占用不同并发位，互不阻塞。
   const jobs = [];
   for (const { rel, raw } of bySize) {
+    const targetStats = statsFor(rel);
     // 增量复用：.gz 解压后与源字节一致则跳过重压，直接保留原文件。
     jobs.push(pool(async () => {
-      if (await compressedEquals(asset(`${rel}.gz`), raw, gunzipAsync)) stats.gzReused++;
+      if (await compressedEquals(asset(`${rel}.gz`), raw, gunzipAsync)) targetStats.gzReused++;
       else {
         publish(`${rel}.gz`, await gzipAsync(raw, { level: 9 }));
-        stats.gzNew++;
+        targetStats.gzNew++;
       }
     }));
     if (!hasZstd) continue;
     // .zst 同理：解压校验字节一致即复用；解压失败或内容不符才重压。
     jobs.push(pool(async () => {
-      if (await compressedEquals(asset(`${rel}.zst`), raw, zstdDecompress)) stats.zstReused++;
+      if (await compressedEquals(asset(`${rel}.zst`), raw, zstdDecompress)) targetStats.zstReused++;
       else {
         publish(`${rel}.zst`, await zstdCompress(raw));
-        stats.zstNew++;
+        targetStats.zstNew++;
       }
     }));
   }
@@ -309,6 +335,11 @@ async function main() {
   const gzCount = stats.gzNew + stats.gzReused;
   const zstCount = stats.zstNew + stats.zstReused;
   console.log(`已构建静态产物（app.js=${jsBytes.length}B [${jsHash}], app.css=${cssBytes.length}B [${cssHash}], sw=${swHash}），生成 ${gzCount} 个 .gz 与 ${zstCount} 个 .zst（新增压缩 ${stats.gzNew + stats.zstNew} 个，复用 ${stats.gzReused + stats.zstReused} 个，并发 ${concurrency}）`);
+  const monitorGzCount = monitorStats.gzNew + monitorStats.gzReused;
+  const monitorZstCount = monitorStats.zstNew + monitorStats.zstReused;
+  if (monitorGzCount || monitorZstCount) {
+    console.log(`副屏静态产物（monitor.js=${monitorJsHash}, monitor.css=${monitorCssHash}），生成 ${monitorGzCount} 个 .gz 与 ${monitorZstCount} 个 .zst（新增压缩 ${monitorStats.gzNew + monitorStats.zstNew} 个，复用 ${monitorStats.gzReused + monitorStats.zstReused} 个）`);
+  }
 }
 
 main().catch(error => {

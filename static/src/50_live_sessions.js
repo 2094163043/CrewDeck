@@ -227,7 +227,7 @@
         }
         renderStream();
       } else if (msg.type === 'turn_account_switched' && msg.thread_id === state.activeThreadId) {
-        // 运行中自动切号：写入阶段指标后强制刷新该卡片，让切号提示条即时出现
+        // 运行中账号切换：写入阶段指标后强制刷新该卡片，让切换提示条即时出现
         const m = state.messages.find(x => x.id === msg.message_id);
         if (m) {
           const prevSwitches = Array.isArray(m.stage_metrics?.account_switches) ? m.stage_metrics.account_switches : [];

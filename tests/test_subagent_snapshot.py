@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,7 +64,7 @@ def test_service_root_storage_and_runtime_dirs(ws, tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
     monkeypatch.delenv('PYTEST_CURRENT_TEST')
     git(ws, 'init')
-    for rel in ('data', 'home', 'logs', 'src/data'):
+    for rel in ('data', 'home', 'logs', 'workspaces', 'src/data'):
         (ws / rel).mkdir(parents=True)
         (ws / rel / 'file').touch()
     (ws / 'alias').symlink_to(ws / 'data/file')
@@ -75,6 +76,177 @@ def test_service_root_storage_and_runtime_dirs(ws, tmp_path, monkeypatch):
         base = ss.capture_run_baseline(str(ws), 'example', allowed_paths=['home', 'data/file'])
     assert Path(base['snap_dir']) == tmp_path / 'tailai_subagent_snaps/example'
     assert set(base['files']) == {'src/data/file'}
+    # workspaces 作为独立工作区时，不应被服务根目录的运行时目录规则误排除。
+    monkeypatch.setattr(ss, 'DATA_DIR', ws / 'src/data')
+    child_base = ss.capture_run_baseline(str(ws / 'workspaces'), 'child', snap_root=ws.parent / 'child-snapshots')
+    assert set(child_base['files']) == {'file'}
+
+
+def test_concurrent_live_locks_and_self_touched_guard(ws, tmp_path):
+    storage = tmp_path / 'locks'
+    (ws / 'allowed').mkdir()
+    (ws / 'allowed/file').write_text('before')
+    base = capture(ws, allowed_paths=['allowed'])
+    assert base['captured_at'] > 0
+    with ss.acquire_workspace_write_lock(str(ws), 'current', storage, allowed_paths=['allowed']):
+        with ss.acquire_workspace_write_lock(str(ws), 'peer', storage, allowed_paths=['peer', 'peer-dir']):
+            assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='current') == ['peer', 'peer-dir']
+            assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='current',
+                                                       ignore_run_ids={'peer'}) == []
+            assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='peer') == ['allowed']
+            (ws / 'allowed/file').write_text('after')
+            (ws / 'peer').write_text('peer changed')
+            (ws / 'peer-dir').mkdir()
+            (ws / 'peer-dir/file').write_text('peer changed')
+            (ws / 'true-outside').write_text('true outside')
+            result = ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'],
+                                            concurrent_allowed_paths=['peer', 'peer-dir'])
+            assert result['changed_files'] == ['allowed/file', 'true-outside']
+            assert result['out_of_scope_files'] == ['true-outside']
+            assert result['concurrent_external_files'] == ['peer', 'peer-dir/file']
+            assert '已排除 2 项同期并发任务文件' in result['summary']
+            assert [item['path'] for item in result['file_changes']] == result['changed_files']
+    # 本任务写工具实际触达的路径（含整目录），不得因同期并发锁而漏报为外部文件。
+    guarded = ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'],
+                                     concurrent_allowed_paths=['peer', 'peer-dir'],
+                                     self_touched_paths={'./peer', str(ws / 'peer-dir')})
+    assert guarded['changed_files'] == ['allowed/file', 'peer', 'peer-dir/file', 'true-outside']
+    assert guarded['out_of_scope_files'] == ['peer', 'peer-dir/file', 'true-outside']
+    assert 'concurrent_external_files' not in guarded
+
+
+def test_concurrent_released_lock_ledger_and_legacy_out_of_scope(ws, tmp_path):
+    storage = tmp_path / 'locks'
+    (ws / 'allowed').mkdir()
+    base = capture(ws, allowed_paths=['allowed'])
+    with ss.acquire_workspace_write_lock(str(ws), 'released-peer', storage, allowed_paths=['./peer', 'peer']):
+        pass
+    assert not ss.is_workspace_write_locked(str(ws), storage)
+    lock_dir = ss._lock_dir(str(ws), storage)
+    records = json.loads((lock_dir / '.recent_locks.json').read_text(encoding='utf-8'))
+    assert len(records) == 1
+    record = records[0]
+    assert record['run_id'] == 'released-peer' and record['allowed_paths'] == ['peer']
+    assert record['workspace_dir'] == str(ws.resolve())
+    assert record['started_ts'] <= record['ended_ts']
+    assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='released-peer') == []
+    assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='current',
+                                               ignore_run_ids={'released-peer'}) == []
+    assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='current',
+                                               since_ts=record['ended_ts'] + 1) == []
+    assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='current',
+                                               until_ts=record['started_ts'] - 1) == []
+    (ws / 'peer').write_text('released peer changed')
+    assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='current', since_ts=base['captured_at']) == ['peer']
+    result = ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'], concurrent_allowed_paths=['peer'])
+    assert result['changed_files'] == [] and result['out_of_scope_files'] == []
+    assert result['concurrent_external_files'] == ['peer']
+    # 无并发锁时保持旧行为，白名单外文件仍如实报告为越界。
+    legacy = ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'])
+    assert legacy['changed_files'] == legacy['out_of_scope_files'] == ['peer']
+    assert 'concurrent_external_files' not in legacy
+
+
+@pytest.mark.parametrize('released', [False, True])
+@pytest.mark.parametrize('child_paths, expected', [(['src'], ['nested/src']), ([], ['nested'])])
+def test_nested_child_workspace_locks_are_translated(ws, tmp_path, released, child_paths, expected):
+    storage = tmp_path / 'locks'
+    child = ws / 'nested'
+    child.mkdir()
+    if released:
+        with ss.acquire_workspace_write_lock(str(child), 'child-peer', storage, allowed_paths=child_paths):
+            pass
+    context = nullcontext() if released else ss.acquire_workspace_write_lock(
+        str(child), 'child-peer', storage, allowed_paths=child_paths)
+    with context:
+        assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='parent-current') == expected
+        assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='child-peer') == []
+        assert ss.collect_concurrent_locked_paths(str(ws), storage, run_id='parent-current',
+                                                   ignore_run_ids={'child-peer'}) == []
+        if not released:
+            lock_dir = ss._lock_dir(str(child), storage)
+            active, = lock_dir.glob('[!.]*.lock')
+            assert json.loads(active.read_text(encoding='utf-8'))['workspace_dir'] == str(child.resolve())
+    lock_dir = ss._lock_dir(str(child), storage)
+    records = json.loads((lock_dir / '.recent_locks.json').read_text(encoding='utf-8'))
+    assert records[-1]['workspace_dir'] == str(child.resolve())
+    assert records[-1]['allowed_paths'] == child_paths
+
+
+@pytest.mark.parametrize('released', [False, True])
+def test_nested_parent_workspace_lock_paths_are_translated(ws, tmp_path, released):
+    storage = tmp_path / 'locks'
+    child = ws / 'nested'
+    child.mkdir()
+    parent_paths = ['nested/src', 'outside']
+    if released:
+        with ss.acquire_workspace_write_lock(str(ws), 'parent-peer', storage, allowed_paths=parent_paths):
+            pass
+    context = nullcontext() if released else ss.acquire_workspace_write_lock(
+        str(ws), 'parent-peer', storage, allowed_paths=parent_paths)
+    with context:
+        assert ss.collect_concurrent_locked_paths(str(child), storage, run_id='child-current') == ['src']
+        assert ss.collect_concurrent_locked_paths(str(child), storage, run_id='parent-peer') == []
+
+
+@pytest.mark.parametrize('released', [False, True])
+def test_nested_parent_whole_workspace_lock_is_not_translated(ws, tmp_path, released):
+    storage = tmp_path / 'locks'
+    child = ws / 'nested'
+    child.mkdir()
+    if released:
+        with ss.acquire_workspace_write_lock(str(ws), 'parent-whole', storage):
+            pass
+    context = nullcontext() if released else ss.acquire_workspace_write_lock(str(ws), 'parent-whole', storage)
+    with context:
+        assert ss.collect_concurrent_locked_paths(str(child), storage, run_id='child-current') == []
+
+
+def test_same_workspace_recent_whole_lock_does_not_hide_scope_violation(ws, tmp_path):
+    storage = tmp_path / 'locks'
+    (ws / 'allowed').mkdir()
+    base = capture(ws, allowed_paths=['allowed'])
+    with ss.acquire_workspace_write_lock(str(ws), 'whole-peer', storage):
+        pass
+    lock_dir = ss._lock_dir(str(ws), storage)
+    record, = json.loads((lock_dir / '.recent_locks.json').read_text(encoding='utf-8'))
+    assert record['workspace_dir'] == str(ws.resolve()) and record['allowed_paths'] == []
+    (ws / 'true-outside').write_text('真实越界修改', encoding='utf-8')
+    concurrent = ss.collect_concurrent_locked_paths(str(ws), storage, run_id='current',
+                                                     since_ts=base['captured_at'])
+    assert concurrent == []
+    result = ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'],
+                                    concurrent_allowed_paths=concurrent)
+    assert result['changed_files'] == result['out_of_scope_files'] == ['true-outside']
+    assert result['runtime_noise_files'] == []
+
+
+def test_recent_lock_ledger_ttl_limit_and_safe_io(ws, tmp_path, monkeypatch):
+    storage = tmp_path / 'locks'
+    with ss.acquire_workspace_write_lock(str(ws), 'initial', storage, allowed_paths=['initial']):
+        pass
+    lock_dir = ss._lock_dir(str(ws), storage)
+    ledger = lock_dir / '.recent_locks.json'
+    now = time.time()
+    records = [dict(run_id=f'old-{index}', started_ts=now - 3 * 3600, ended_ts=now - 3 * 3600,
+                    allowed_paths=[f'old-{index}']) for index in range(5)]
+    records += [dict(run_id=f'recent-{index}', started_ts=now - 100, ended_ts=now - index,
+                     allowed_paths=[f'recent-{index}']) for index in range(205)]
+    ledger.write_text(json.dumps(records), encoding='utf-8')
+    with ss.acquire_workspace_write_lock(str(ws), 'latest', storage, allowed_paths=['latest']):
+        pass
+    saved = json.loads(ledger.read_text(encoding='utf-8'))
+    assert len(saved) == 200 and saved[-1]['run_id'] == 'latest'
+    assert all(item['ended_ts'] >= saved[-1]['ended_ts'] - 2 * 3600 for item in saved)
+    assert not list(lock_dir.glob('*.tmp'))
+    # 账本写入失败不得让锁无法释放。
+    def fail_replace(*args):
+        raise OSError('模拟账本写入失败')
+    monkeypatch.setattr(ss.os, 'replace', fail_replace)
+    with ss.acquire_workspace_write_lock(str(ws), 'io-failure', storage, allowed_paths=['io-failure']):
+        pass
+    assert not ss.is_workspace_write_locked(str(ws), storage)
+    assert not list(lock_dir.glob('*.tmp'))
 
 
 def _check_lock(ws, lock_root, pipe):
@@ -166,7 +338,7 @@ def test_git_net_changes(ws):
     assert '-before run\n+after run' in diff and 'committed' not in diff
 
 
-@pytest.mark.parametrize('secret', ['sk-' + 'A' * 20, 'AIza' + 'b' * 35, 'ghp_' + 'c' * 36, '-----BEGIN OPENSSH PRIVATE KEY-----'])
+@pytest.mark.parametrize('secret', ['sk-' + 'A' * 20, 'AIza' + 'b' * 35, 'ghp_' + 'c' * 36, '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----'])
 def test_non_git_diff_and_warnings(ws, secret):
     (ws / 'allowed').mkdir()
     (ws / 'allowed/key').write_text(secret + '\n')
@@ -185,6 +357,50 @@ def test_non_git_diff_and_warnings(ws, secret):
     assert '-'+secret not in ss.inspect_run_change([ok, bad], './other')
     assert ss.inspect_run_change([ok, bad], max_chars=17) == ok['diff_text'][:17]
     assert '未找到' in ss.inspect_run_change([ok, bad], 'missing')
+
+
+def test_runtime_db_noise_suffixes():
+    for suffix in ss._RUNTIME_DB_SUFFIXES:
+        assert ss._is_runtime_db_noise('state/app' + suffix)
+        assert ss._is_runtime_db_noise('state/app' + suffix.upper())
+        assert not ss._is_runtime_db_noise('state/app' + suffix + '.txt')
+
+
+def test_runtime_db_bypass_writes_are_reported_as_noise(ws):
+    (ws / 'allowed').mkdir()
+    base = capture(ws, allowed_paths=['allowed'])
+    noise = ['app.db', 'app.db-wal', 'app.db-shm', 'app.db-journal', 'app.sqlite', 'app.sqlite3',
+             'app.sqlite-wal', 'app.sqlite-shm', 'app.sqlite3-wal', 'app.sqlite3-shm', 'STATE.DB']
+    for name in noise:
+        (ws / name).write_bytes(b'runtime state\n')
+    (ws / 'true-outside.txt').write_text('真实越界修改', encoding='utf-8')
+    result = ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'])
+    assert result['runtime_noise_files'] == sorted(noise)
+    assert result['changed_files'] == ['true-outside.txt']
+    assert result['out_of_scope_files'] == ['true-outside.txt']
+    assert [item['path'] for item in result['file_changes']] == ['true-outside.txt']
+    assert '警告：超出允许修改路径' in result['summary']
+
+
+def test_runtime_db_changes_remain_visible_when_allowed_or_self_touched(ws):
+    (ws / 'allowed').mkdir()
+    (ws / 'runtime').mkdir()
+    base = capture(ws, allowed_paths=['allowed'])
+    allowed_db = 'allowed/app.db'
+    touched_file = 'side.db'
+    touched_directory_file = 'runtime/state.sqlite'
+    for rel in (allowed_db, touched_file, touched_directory_file):
+        (ws / rel).write_bytes(b'runtime state\n')
+    result = ss.collect_run_changes(str(ws), base, allowed_paths=['allowed'],
+                                    self_touched_paths={'./side.db', str(ws / 'runtime')})
+    assert result['changed_files'] == sorted([allowed_db, touched_file, touched_directory_file])
+    assert result['out_of_scope_files'] == sorted([touched_file, touched_directory_file])
+    assert result['runtime_noise_files'] == []
+    assert [item['path'] for item in result['file_changes']] == result['changed_files']
+    assert [item['path'] for item in result['file_changes'] if item['out_of_scope']] == result['out_of_scope_files']
+    unscoped = ss.collect_run_changes(str(ws), base)
+    assert unscoped['changed_files'] == result['changed_files']
+    assert unscoped['out_of_scope_files'] == unscoped['runtime_noise_files'] == []
 
 
 def test_read_only(ws, monkeypatch):

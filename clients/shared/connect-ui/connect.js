@@ -10,7 +10,7 @@
   var VPS_NAME = '远程 VPS 工作台';
   var LOCAL_URL = PRESETS[0].url;
   var MODE_HINTS = {
-    vps: '填写你自己部署的 TailAI Hub 服务器地址，例如 https://hub.example.com 或 http://100.x.x.x:18880',
+    vps: '填写你自己部署的 CrewDeck Hub 服务器地址，例如 https://hub.example.com 或 http://100.x.x.x:18880',
     local: '使用桌面客户端内置引擎，或连接本机 18880 服务。'
   };
   var servers = [];
@@ -383,7 +383,7 @@
   function updateNativeStatus() {
     var shell = getShell();
     var mobile = shell && ['android', 'ios', 'harmony'].indexOf(shell.platform) !== -1;
-    nativeVersion.textContent = shell ? 'TailAI ' + (mobile ? '客户端 ' : '桌面版 ') + versionLabel(shell.version) : '网页预览';
+    nativeVersion.textContent = shell ? 'CrewDeck ' + (mobile ? '客户端 ' : '桌面版 ') + versionLabel(shell.version) : '网页预览';
     checkUpdateButton.hidden = !shell;
   }
   function setProbe(server, state) {
@@ -419,7 +419,7 @@
   }
   function render() {
     var firstRun = isStartupMode();
-    document.title = firstRun ? '选择 TailAI 工作台' : '切换 TailAI 工作台';
+    document.title = firstRun ? '选择 CrewDeck 工作台' : '切换 CrewDeck 工作台';
     document.querySelector('h1').textContent = firstRun ? '选择工作台' : '切换工作台';
     document.querySelector('.subtitle').textContent = firstRun ?
       '使用本机内置引擎运行本地 CLI，或连接已部署的远程 VPS' : '在本机与远程 VPS 之间切换。';

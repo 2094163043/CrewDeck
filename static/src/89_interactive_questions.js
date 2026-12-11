@@ -107,6 +107,26 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .iq-btn.is-loading .iq-spinner{display:inline-block}
 @keyframes iq-spin{to{transform:rotate(360deg)}}
 .iq-dock button:focus-visible,.iq-editor:focus-visible{outline:2px solid var(--accent,#4f63eb);outline-offset:2px}
+/* 子代理冒泡提问来源条：克制的主题色细边框与淡底，仅文字与按钮，无模糊无动画。 */
+.iq-subagent-origin{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin:0 0 10px;padding:7px 10px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 22%,var(--line,#e5e7eb));border-radius:9px;background:color-mix(in srgb,var(--accent,#4f63eb) 6%,var(--surface,#fff));color:var(--ink-2,#455166);font-size:11.5px;line-height:1.4}
+.iq-subagent-origin[hidden]{display:none!important}
+.iq-subagent-origin>span{min-width:0;overflow-wrap:anywhere}
+.iq-subagent-jump{flex:none;display:inline-flex;align-items:center;min-height:26px;padding:3px 9px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 32%,var(--line,#e5e7eb));border-radius:7px;background:transparent;color:var(--accent,#4f63eb);font-family:inherit;font-size:11px;font-weight:600;line-height:1.2;cursor:pointer;transition:background-color .15s ease,color .15s ease}
+.iq-subagent-jump:hover:not(:disabled){background:color-mix(in srgb,var(--accent,#4f63eb) 10%,transparent)}
+.iq-subagent-jump:disabled{cursor:not-allowed;opacity:.55}
+/* 侧栏多引擎重叠图标栈：纯 transform/opacity 层叠，静态呈现、不做模糊与动画；颜色沿用主题变量，明暗主题自动适配。 */
+.engine-icon-stack{display:inline-flex;align-items:center;position:relative;width:15px;height:15px;flex:none;vertical-align:middle}
+.engine-icon-stack svg{width:12px;height:12px}
+.engine-stack-item{position:absolute;left:0;top:0;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;line-height:1}
+.engine-stack-item:first-child{opacity:.42;transform:translate(-2.5px,.5px) scale(.88)}
+.engine-stack-item:last-child{transform:none}
+/* 暂搁徽标：柔和灰底胶囊，点击一键取消暂搁。 */
+.snooze-pill{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 7px;border:1px solid var(--line,#e5e7eb);border-radius:999px;background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494);font-size:10.5px;font-weight:600;line-height:1.2;white-space:nowrap;vertical-align:middle;cursor:pointer;transition:background-color .15s ease,color .15s ease}
+.snooze-pill:hover{color:var(--ink-2,#455166);border-color:var(--line-strong,rgba(15,23,42,.14))}
+/* 折叠文件夹下保留的当前活跃会话行：左缘细高亮标记当前会话位置不丢。 */
+.thread-row.is-collapsed-active{box-shadow:inset 2px 0 0 var(--accent,#4f63eb);background:var(--surface-soft,#f3f5f9)}
+/* 暂搁中的会话行保持副信息可见，让取消暂搁入口始终可达。 */
+.thread-row.is-snoozed-row .thread-row-sub{display:flex}
 /* iPad 横竖屏保持紧凑，避免选择栏挤占消息区。 */
 @media (min-width:761px) and (max-width:1180px){.iq-dock{padding:12px}.iq-body{max-height:clamp(170px,32vh,310px)}.iq-dock-hint{display:none}}
 /* 手机窄屏：输入字号保持 16px，按钮触控高度不低于 40px。 */
@@ -355,6 +375,37 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     return button;
   }
 
+  // 解析子代理详情抽屉入口：优先同 bundle 作用域的 openSubagent，其次 window 挂载的同名函数。
+  function resolveOpenSubagent() {
+    if (typeof openSubagent === 'function') return openSubagent;
+    if (typeof window !== 'undefined' && typeof window.openSubagent === 'function') return window.openSubagent;
+    return null;
+  }
+
+  // 识别子代理冒泡提问：source === 'subagent' 或携带 source_run_id 即视为来自子代理。
+  function subagentOriginInfo(pending) {
+    if (!pending || typeof pending !== 'object') return null;
+    const runId = String(pending.source_run_id ?? pending.run_id ?? '').trim();
+    if (pending.source !== 'subagent' && !runId) return null;
+    return { runId, label: String(pending.source_label || pending.subagent_label || '').trim() };
+  }
+
+  // 按当前提问来源显隐来源条，并同步跳转按钮携带的 run_id。
+  function syncSubagentOrigin(pending) {
+    if (!refs || !refs.origin) return;
+    const info = subagentOriginInfo(pending);
+    if (!info) {
+      refs.origin.root.hidden = true;
+      refs.origin.jump.setAttribute('data-jump-subagent', '');
+      refs.origin.jump.disabled = true;
+      return;
+    }
+    refs.origin.label.textContent = info.label ? '来自子代理：' + info.label : '来自子代理';
+    refs.origin.jump.setAttribute('data-jump-subagent', info.runId);
+    refs.origin.jump.disabled = !info.runId;
+    refs.origin.root.hidden = false;
+  }
+
   function ensureDock() {
     if (dock && refs) return dock;
     if (typeof document.createElement !== 'function') return null;
@@ -380,6 +431,26 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     head.appendChild(heading);
     head.appendChild(makeElement('span', 'iq-dock-hint', '选择后继续'));
     dock.appendChild(head);
+
+    // 子代理冒泡提问的来源条：默认隐藏，sync 时按提问来源显隐；点击按钮打开子代理详情抽屉。
+    const origin = makeElement('div', 'iq-subagent-origin');
+    origin.hidden = true;
+    const originLabel = makeElement('span', 'iq-subagent-origin-label');
+    const originJump = makeElement('button', 'iq-subagent-jump', '查看子代理');
+    originJump.type = 'button';
+    originJump.setAttribute('data-jump-subagent', '');
+    originJump.addEventListener('click', () => {
+      const runId = originJump.getAttribute('data-jump-subagent') || '';
+      const open = resolveOpenSubagent();
+      if (open && runId) {
+        try { open(runId); } catch (_) { showToast('打开子代理详情失败'); }
+      } else if (!open) {
+        showToast('当前环境暂不支持查看子代理详情');
+      }
+    });
+    origin.appendChild(originLabel);
+    origin.appendChild(originJump);
+    dock.appendChild(origin);
 
     const stepper = makeElement('div', 'iq-stepper');
     stepper.setAttribute('aria-label', '问题切换');
@@ -417,6 +488,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     refs = {
       headTitle: title,
       dockHint: head.querySelector('.iq-dock-hint'),
+      origin: { root: origin, label: originLabel, jump: originJump },
       stepper,
       body,
       feedback,
@@ -742,6 +814,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
       if (dockQuestionId && hasThreadContext) drafts.delete(dockQuestionId);
       dockDraft = null;
       renderedSignature = '';
+      if (refs && refs.origin) refs.origin.root.hidden = true;
       if (dock) dock.hidden = true;
       return dock;
     }
@@ -757,6 +830,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     if (!questions.length) {
       dockDraft = null;
       renderedSignature = '';
+      if (refs.origin) refs.origin.root.hidden = true;
       dock.hidden = true;
       return dock;
     }
@@ -774,6 +848,8 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     refs.pending = pending;
     refs.pendingId = questionId;
     refs.questions = questions;
+    // 来源条在结构重建与轻量更新两条路径上都保持与最新提问一致。
+    syncSubagentOrigin(pending);
     refs.currentIndex = Math.max(0, Math.min(Number(draft.current_index) || 0, questions.length - 1));
 
     if (identityChanged || renderedSignature !== signature) {

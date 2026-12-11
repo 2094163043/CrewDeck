@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 TailAI 六端品牌图标，并按 Windows 与 Apple 容器规范封装。"""
+"""生成 CrewDeck 六端与 Web 品牌图标（M4 极简小精灵指挥甲板），并按 Windows 与 Apple 容器规范封装。"""
 
 from __future__ import annotations
 
@@ -16,233 +16,213 @@ RSVG_CONVERT = "/usr/bin/rsvg-convert"
 SUPERSAMPLE = 2048
 
 
-def svg_document(*, compact: bool = False, ios: bool = False) -> str:
-    """构建透明圆角版、小尺寸增强版或 iOS 满幅版的 SVG 源码。"""
+def svg_document(*, compact: bool = False, ios: bool = False, web_full: bool = False) -> str:
+    """构建常规圆角版、小尺寸增强版、iOS 满幅不透明版或 Web 满幅圆角版的 M4 SVG 源码。"""
     if ios:
-        background = '<rect width="1024" height="1024" fill="url(#background)"/>'
-        top_light = '<rect width="1024" height="1024" fill="url(#topLight)"/>'
-        inner_edge = ""
-        orbit_gold_width = 26
-        orbit_ice_width = 22
-        companion_gold_radius = 34
-        companion_green_radius = 25
+        frame_clip = '<rect width="1024" height="1024"/>'
+        bg_rect = '<rect width="1024" height="1024" fill="url(#bg)"/>'
+        spot_rect = '<rect width="1024" height="1024" fill="url(#bgSpot)"/>'
+        rim_markup = ""
+        scene_transform = ""
+    elif web_full:
+        frame_clip = '<rect x="0" y="0" width="1024" height="1024" rx="228"/>'
+        bg_rect = '<rect x="0" y="0" width="1024" height="1024" rx="228" fill="url(#bg)"/>'
+        spot_rect = '<rect x="0" y="0" width="1024" height="1024" rx="228" fill="url(#bgSpot)"/>'
+        rim_markup = '<rect x="3" y="3" width="1018" height="1018" rx="225" fill="none" stroke="url(#rim)" stroke-width="5"/>'
+        scene_transform = ""
     else:
-        top_light = ""
-        frame_x = 16 if compact else 32
-        frame_size = 992 if compact else 960
-        frame_radius = 220 if compact else 216
-        outline_width = 3
-        inner_inset = 13 if compact else 11
-        background = (
-            f'<rect x="{frame_x}" y="{frame_x}" width="{frame_size}" '
-            f'height="{frame_size}" rx="{frame_radius}" fill="url(#background)"/>'
-            f'<rect x="{frame_x}" y="{frame_x}" width="{frame_size}" '
-            f'height="{frame_size}" rx="{frame_radius}" fill="url(#topLight)"/>'
+        fx = 16 if compact else 32
+        fw = 992 if compact else 960
+        fr = 220 if compact else 216
+        frame_clip = f'<rect x="{fx}" y="{fx}" width="{fw}" height="{fw}" rx="{fr}"/>'
+        bg_rect = f'<rect x="{fx}" y="{fx}" width="{fw}" height="{fw}" rx="{fr}" fill="url(#bg)"/>'
+        spot_rect = f'<rect x="{fx}" y="{fx}" width="{fw}" height="{fw}" rx="{fr}" fill="url(#bgSpot)"/>'
+        rim_markup = (
+            f'<rect x="{fx + 2}" y="{fx + 2}" width="{fw - 4}" height="{fw - 4}" rx="{fr - 2}" '
+            f'fill="none" stroke="url(#rim)" stroke-width="{5 if compact else 4}"/>'
         )
-        inner_edge = (
-            f'<rect x="{frame_x + outline_width}" y="{frame_x + outline_width}" '
-            f'width="{frame_size - outline_width * 2}" '
-            f'height="{frame_size - outline_width * 2}" '
-            f'rx="{frame_radius - outline_width}" fill="none" '
-            'stroke="url(#innerEdge)" stroke-width="3"/>'
-            f'<rect x="{frame_x + inner_inset}" y="{frame_x + inner_inset}" '
-            f'width="{frame_size - inner_inset * 2}" '
-            f'height="{frame_size - inner_inset * 2}" '
-            f'rx="{frame_radius - inner_inset}" fill="none" '
-            'stroke="#ffffff" stroke-opacity="0.055" stroke-width="2"/>'
-        )
-        orbit_gold_width = 44 if compact else 26
-        orbit_ice_width = 38 if compact else 22
-        companion_gold_radius = 38 if compact else 34
-        companion_green_radius = 30 if compact else 25
-
-    # 小尺寸放大主星，常规版与 iOS 版保持纤细的内凹四芒星比例。
-    if compact:
-        outer_star_path = (
-            "M512 160 C536 396 628 488 864 512 C628 536 536 628 512 864 "
-            "C488 628 396 536 160 512 C396 488 488 396 512 160 Z"
-        )
-        inner_star_path = (
-            "M512 288 C528 428 584 484 724 512 C584 540 528 596 512 736 "
-            "C496 596 440 540 300 512 C440 484 496 428 512 288 Z"
-        )
-        facet_path = (
-            "M512 160 C488 396 396 488 160 512 "
-            "C396 536 488 628 512 864 Z"
-        )
-    else:
-        outer_star_path = (
-            "M512 192 C532 404 620 492 832 512 C620 532 532 620 512 832 "
-            "C492 620 404 532 192 512 C404 492 492 404 512 192 Z"
-        )
-        inner_star_path = (
-            "M512 308 C525 434 578 487 704 512 C578 537 525 590 512 716 "
-            "C499 590 446 537 320 512 C446 487 499 434 512 308 Z"
-        )
-        facet_path = (
-            "M512 192 C492 404 404 492 192 512 "
-            "C404 532 492 620 512 832 Z"
+        scene_transform = (
+            ' transform="translate(512 520) scale(1.07) translate(-512 -520)"'
+            if compact
+            else ""
         )
 
-    # 所有装饰均限制在底板内部，圆角外不会出现阴影或杂色。
-    decorations = f"""
-    <g clip-path="url(#frameClip)">
-      <ellipse cx="512" cy="512" rx="362" ry="168" transform="rotate(-28 512 512)"
-        fill="none" stroke="url(#goldOrbit)" stroke-width="{orbit_gold_width}"
-        stroke-linecap="round" filter="url(#softGlow)"/>
-      <ellipse cx="512" cy="512" rx="362" ry="168" transform="rotate(32 512 512)"
-        fill="none" stroke="url(#iceOrbit)" stroke-width="{orbit_ice_width}"
-        stroke-linecap="round" filter="url(#softGlow)"/>
-      <ellipse cx="512" cy="512" rx="362" ry="168" transform="rotate(-28 512 512)"
-        fill="none" stroke="#fff7d6" stroke-opacity="0.46" stroke-width="3"/>
-      <ellipse cx="512" cy="512" rx="362" ry="168" transform="rotate(32 512 512)"
-        fill="none" stroke="#e0f2fe" stroke-opacity="0.42" stroke-width="3"/>
+    # 小尺寸增强版整体放大场景并加粗眼灯，常规版保持纤细比例。
+    lew = 34 if compact else 30
+    leh = 64 if compact else 58
+    ler = 17 if compact else 15
+    sew = 24 if compact else 20
+    seh = 48 if compact else 42
+    ser = 12 if compact else 10
+    ssw = 13 if compact else 10
 
-      <ellipse cx="512" cy="512" rx="208" ry="176" fill="url(#centerGlow)"/>
-
-      <path d="{outer_star_path}"
-        fill="#9a3412" opacity="0.42" transform="translate(0 12)" filter="url(#starShadow)"/>
-      <path d="{outer_star_path}"
-        fill="url(#starGold)" stroke="#ffe8a3" stroke-opacity="0.7"
-        stroke-width="4" stroke-linejoin="round" filter="url(#starGlow)"/>
-      <path d="{facet_path}"
-        fill="url(#starFacet)" opacity="0.42"/>
-      <path d="{inner_star_path}"
-        fill="url(#whiteCore)" opacity="0.96"/>
-
-      <circle cx="790" cy="228" r="{companion_gold_radius + 14}"
-        fill="#fde047" opacity="0.16" filter="url(#softGlow)"/>
-      <circle cx="790" cy="228" r="{companion_gold_radius}"
-        fill="url(#goldCompanion)" stroke="#fff7c2" stroke-opacity="0.8" stroke-width="3"/>
-      <circle cx="781" cy="218" r="{companion_gold_radius * 0.25}"
-        fill="#fffbeb" opacity="0.92"/>
-      <circle cx="242" cy="366" r="{companion_green_radius + 14}"
-        fill="#34d399" opacity="0.16" filter="url(#softGlow)"/>
-      <circle cx="242" cy="366" r="{companion_green_radius}"
-        fill="url(#greenCompanion)" stroke="#a7f3d0" stroke-opacity="0.76" stroke-width="3"/>
-      <circle cx="234" cy="357" r="{companion_green_radius * 0.24}"
-        fill="#ecfdf5" opacity="0.9"/>
-
-      <g fill="#e0f2fe">
-        <circle cx="210" cy="214" r="4" opacity="0.62"/>
-        <circle cx="822" cy="624" r="4" opacity="0.52"/>
-        <circle cx="706" cy="814" r="3" opacity="0.48"/>
-        <circle cx="310" cy="792" r="3" opacity="0.4"/>
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#172434"/>
+      <stop offset="0.52" stop-color="#0E1521"/>
+      <stop offset="1" stop-color="#080C14"/>
+    </linearGradient>
+    <radialGradient id="bgSpot" cx="50%" cy="34%" r="60%">
+      <stop offset="0" stop-color="#2B4664" stop-opacity="0.6"/>
+      <stop offset="0.55" stop-color="#152336" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#080C14" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#D8ECFF" stop-opacity="0.24"/>
+      <stop offset="0.38" stop-color="#9BC2E6" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.36"/>
+    </linearGradient>
+    <linearGradient id="leftBody" x1="0.3" y1="0.04" x2="0.72" y2="0.96">
+      <stop offset="0" stop-color="#6B9CD4"/>
+      <stop offset="0.34" stop-color="#4877B1"/>
+      <stop offset="0.74" stop-color="#315587"/>
+      <stop offset="1" stop-color="#223D66"/>
+    </linearGradient>
+    <linearGradient id="leftEdge" x1="0.1" y1="0.1" x2="0.9" y2="0.85">
+      <stop offset="0" stop-color="#B0D4FF" stop-opacity="0.52"/>
+      <stop offset="0.45" stop-color="#6FA6E2" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#223D66" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rightBody" x1="0.7" y1="0.04" x2="0.28" y2="0.96">
+      <stop offset="0" stop-color="#5EC8B5"/>
+      <stop offset="0.34" stop-color="#39A192"/>
+      <stop offset="0.74" stop-color="#26766E"/>
+      <stop offset="1" stop-color="#1A5450"/>
+    </linearGradient>
+    <linearGradient id="rightEdge" x1="0.9" y1="0.1" x2="0.1" y2="0.85">
+      <stop offset="0" stop-color="#B6FFF0" stop-opacity="0.48"/>
+      <stop offset="0.45" stop-color="#63D0BE" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#1A5450" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="leadBody" x1="0.5" y1="0.02" x2="0.5" y2="0.98">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.28" stop-color="#F6F9FC"/>
+      <stop offset="0.68" stop-color="#E1E8F2"/>
+      <stop offset="1" stop-color="#CBD6E4"/>
+    </linearGradient>
+    <linearGradient id="leadShadeL" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0" stop-color="#A8B8CE" stop-opacity="0.58"/>
+      <stop offset="0.48" stop-color="#CFD9E7" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="leadShadeR" x1="1" y1="0.5" x2="0" y2="0.5">
+      <stop offset="0" stop-color="#A8B8CE" stop-opacity="0.58"/>
+      <stop offset="0.48" stop-color="#CFD9E7" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="leadCrease" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#BCC9DB" stop-opacity="0"/>
+      <stop offset="0.55" stop-color="#B0BFD3" stop-opacity="0.46"/>
+      <stop offset="1" stop-color="#96A8BF" stop-opacity="0.58"/>
+    </linearGradient>
+    <radialGradient id="visorFill" cx="50%" cy="62%" r="64%">
+      <stop offset="0" stop-color="#132438"/>
+      <stop offset="0.58" stop-color="#0A121D"/>
+      <stop offset="1" stop-color="#070C14"/>
+    </radialGradient>
+    <linearGradient id="visorRim" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#3E546E" stop-opacity="0.72"/>
+      <stop offset="0.5" stop-color="#172434" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#89B9E0" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="eyeCyan" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#EEFAFF"/>
+      <stop offset="0.52" stop-color="#9CE4FF"/>
+      <stop offset="1" stop-color="#58C4FF"/>
+    </linearGradient>
+    <linearGradient id="eyeMint" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#F2FFFC"/>
+      <stop offset="0.52" stop-color="#9EFCE8"/>
+      <stop offset="1" stop-color="#59E7CA"/>
+    </linearGradient>
+    <linearGradient id="deckSilver" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0" stop-color="#48637E" stop-opacity="0"/>
+      <stop offset="0.16" stop-color="#6F94B4" stop-opacity="0.68"/>
+      <stop offset="0.38" stop-color="#BBDDF5" stop-opacity="0.92"/>
+      <stop offset="0.5" stop-color="#F6FBFF" stop-opacity="1"/>
+      <stop offset="0.62" stop-color="#BBDDF5" stop-opacity="0.92"/>
+      <stop offset="0.84" stop-color="#6F94B4" stop-opacity="0.68"/>
+      <stop offset="1" stop-color="#48637E" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="deckDarkPlate" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0" stop-color="#0E1520" stop-opacity="0"/>
+      <stop offset="0.18" stop-color="#1B283A" stop-opacity="0.95"/>
+      <stop offset="0.5" stop-color="#273A52" stop-opacity="0.98"/>
+      <stop offset="0.82" stop-color="#1B283A" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#0E1520" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="deckUnderGlow" cx="50%" cy="74%" r="36%">
+      <stop offset="0" stop-color="#76BEEF" stop-opacity="0.24"/>
+      <stop offset="0.58" stop-color="#233B57" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#080C14" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="eyeGlow" x="-65%" y="-65%" width="230%" height="230%">
+      <feGaussianBlur stdDeviation="10" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="softBlur" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <clipPath id="frameClip">{frame_clip}</clipPath>
+    <clipPath id="aboveDeckClip">
+      <path d="M 0 0 H 1024 V 756 Q 512 612 0 756 Z"/>
+    </clipPath>
+  </defs>
+  {bg_rect}
+  {spot_rect}
+  <g clip-path="url(#frameClip)">
+    <g{scene_transform}>
+      <ellipse cx="512" cy="762" rx="345" ry="82" fill="url(#deckUnderGlow)"/>
+      <g clip-path="url(#aboveDeckClip)">
+        <g id="agent-left">
+          <path d="M 284 352 C 218 352, 178 398, 178 462 C 178 518, 168 576, 152 628 C 144 654, 156 676, 178 688 C 190 695, 198 712, 206 734 L 378 734 L 378 438 C 374 384, 338 352, 284 352 Z" fill="url(#leftBody)"/>
+          <path d="M 284 356 C 224 356, 186 398, 185 462 C 184 514, 174 568, 160 620 C 176 582, 190 532, 196 470 C 202 412, 234 374, 286 370 C 320 368, 346 380, 360 404 C 344 370, 318 356, 284 356 Z" fill="url(#leftEdge)"/>
+          <path d="M 218 536 C 210 598, 200 656, 184 716 L 222 722 C 228 666, 232 606, 234 544 Z" fill="#1D365C" opacity="0.34"/>
+          <path d="M 214 446 C 214 422, 238 412, 282 412 C 326 412, 350 422, 350 446 L 348 492 C 346 520, 322 534, 282 534 C 242 534, 218 520, 216 492 Z" fill="url(#visorFill)" stroke="url(#visorRim)" stroke-width="4.5"/>
+          <g filter="url(#eyeGlow)">
+            <rect x="{250 - sew // 2}" y="{472 - seh // 2}" width="{sew}" height="{seh}" rx="{ser}" fill="url(#eyeCyan)"/>
+            <rect x="{314 - sew // 2}" y="{472 - seh // 2}" width="{sew}" height="{seh}" rx="{ser}" fill="url(#eyeCyan)"/>
+          </g>
+        </g>
+        <g id="agent-right">
+          <path d="M 740 352 C 806 352, 846 398, 846 462 C 846 518, 856 576, 872 628 C 880 654, 868 676, 846 688 C 834 695, 826 712, 818 734 L 646 734 L 646 438 C 650 384, 686 352, 740 352 Z" fill="url(#rightBody)"/>
+          <path d="M 740 356 C 800 356, 838 398, 839 462 C 840 514, 850 568, 864 620 C 848 582, 834 532, 828 470 C 822 412, 790 374, 738 370 C 704 368, 678 380, 664 404 C 680 370, 706 356, 740 356 Z" fill="url(#rightEdge)"/>
+          <path d="M 806 536 C 814 598, 824 656, 840 716 L 802 722 C 796 666, 792 606, 790 544 Z" fill="#144542" opacity="0.34"/>
+          <path d="M 674 446 C 674 422, 698 412, 742 412 C 786 412, 810 422, 810 446 L 808 492 C 806 520, 782 534, 742 534 C 702 534, 678 520, 676 492 Z" fill="url(#visorFill)" stroke="url(#visorRim)" stroke-width="4.5"/>
+          <g filter="url(#eyeGlow)">
+            <rect x="{710 - sew // 2}" y="{472 - seh // 2}" width="{sew}" height="{seh}" rx="{ser}" fill="url(#eyeMint)"/>
+            <rect x="{774 - sew // 2}" y="{472 - seh // 2}" width="{sew}" height="{seh}" rx="{ser}" fill="url(#eyeMint)"/>
+          </g>
+        </g>
+        <path d="M 512 280 C 406 280, 354 344, 348 446 C 342 534, 328 614, 310 704 L 714 704 C 696 614, 682 534, 676 446 C 670 344, 618 280, 512 280 Z" fill="#040811" opacity="0.56" filter="url(#softBlur)"/>
+        <g id="agent-lead">
+          <path d="M 512 276 C 414 276, 360 338, 354 434 C 348 526, 332 612, 314 702 L 710 702 C 692 612, 676 526, 670 434 C 664 338, 610 276, 512 276 Z" fill="url(#leadBody)"/>
+          <path d="M 354 434 C 348 526, 332 612, 314 702 L 386 702 C 388 628, 390 554, 392 486 C 392 430, 382 396, 354 434 Z" fill="url(#leadShadeL)"/>
+          <path d="M 670 434 C 676 526, 692 612, 710 702 L 638 702 C 636 628, 634 554, 632 486 C 632 430, 642 396, 670 434 Z" fill="url(#leadShadeR)"/>
+          <path d="M 398 532 C 394 592, 388 648, 380 702 L 410 702 C 412 648, 412 592, 410 538 Z" fill="url(#leadCrease)"/>
+          <path d="M 626 532 C 630 592, 636 648, 644 702 L 614 702 C 612 648, 612 592, 614 538 Z" fill="url(#leadCrease)"/>
+          <path d="M 512 282 C 434 282, 382 324, 370 390 C 396 340, 444 312, 512 312 C 580 312, 628 340, 654 390 C 642 324, 590 282, 512 282 Z" fill="#FFFFFF" opacity="0.92"/>
+          <path d="M 384 422 C 384 374, 426 356, 512 356 C 598 356, 640 374, 640 422 L 636 474 C 632 518, 592 540, 512 540 C 432 540, 392 518, 388 474 Z" fill="#9FB0C6" opacity="0.45" transform="translate(0, 6)" filter="url(#softBlur)"/>
+          <path d="M 386 418 C 386 372, 428 356, 512 356 C 596 356, 638 372, 638 418 L 634 470 C 630 512, 590 532, 512 532 C 434 532, 394 512, 390 470 Z" fill="url(#visorFill)" stroke="#C2D0E2" stroke-opacity="0.6" stroke-width="5"/>
+          <path d="M 392 420 C 392 378, 432 362, 512 362 C 592 362, 632 378, 632 420 L 628 468 C 624 506, 586 526, 512 526 C 438 526, 400 506, 396 468 Z" fill="none" stroke="url(#visorRim)" stroke-width="3"/>
+          <g filter="url(#eyeGlow)">
+            <rect x="{448 - lew // 2}" y="{438 - leh // 2}" width="{lew}" height="{leh}" rx="{ler}" fill="url(#eyeCyan)"/>
+            <rect x="{576 - lew // 2}" y="{438 - leh // 2}" width="{lew}" height="{leh}" rx="{ler}" fill="url(#eyeCyan)"/>
+            <path d="M 484 484 Q 512 503 540 484" fill="none" stroke="url(#eyeCyan)" stroke-width="{ssw}" stroke-linecap="round"/>
+          </g>
+        </g>
       </g>
-      <g fill="#fef3c7">
-        <circle cx="842" cy="380" r="3" opacity="0.56"/>
-        <circle cx="184" cy="590" r="3" opacity="0.42"/>
+      <g id="deck-arc">
+        <path d="M 148 758 Q 512 618 876 758 Q 512 694 148 758 Z" fill="url(#deckDarkPlate)"/>
+        <path d="M 152 756 Q 512 640 872 756" fill="none" stroke="url(#deckSilver)" stroke-width="{20 if compact else 18}" stroke-linecap="round"/>
+        <path d="M 310 709 Q 512 670 714 709" fill="none" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="6" stroke-linecap="round"/>
+        <path d="M 178 768 Q 512 686 846 768" fill="none" stroke="url(#deckSilver)" stroke-width="4" stroke-opacity="0.4" stroke-linecap="round"/>
       </g>
     </g>
-    """
-
-    frame_clip = (
-        '<rect width="1024" height="1024"/>'
-        if ios
-        else f'<rect x="{16 if compact else 32}" y="{16 if compact else 32}" '
-        f'width="{992 if compact else 960}" height="{992 if compact else 960}" '
-        f'rx="{220 if compact else 216}"/>'
-    )
-    frame_outline = "" if ios else f"""
-    <rect x="{16 if compact else 32}" y="{16 if compact else 32}"
-      width="{992 if compact else 960}" height="{992 if compact else 960}"
-      rx="{220 if compact else 216}" fill="none" stroke="url(#frameStroke)"
-      stroke-width="{outline_width}"/>
-    """
-
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="background" x1="0" y1="0" x2="0.86" y2="1">
-      <stop offset="0" stop-color="#1f2842"/>
-      <stop offset="0.46" stop-color="#111626"/>
-      <stop offset="1" stop-color="#080a11"/>
-    </linearGradient>
-    <linearGradient id="topLight" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#dbeafe" stop-opacity="0.15"/>
-      <stop offset="0.38" stop-color="#dbeafe" stop-opacity="0.035"/>
-      <stop offset="0.72" stop-color="#000000" stop-opacity="0"/>
-      <stop offset="1" stop-color="#000000" stop-opacity="0.2"/>
-    </linearGradient>
-    <linearGradient id="frameStroke" x1="0" y1="0" x2="0.7" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.52"/>
-      <stop offset="0.26" stop-color="#fde68a" stop-opacity="0.3"/>
-      <stop offset="0.62" stop-color="#93c5fd" stop-opacity="0.16"/>
-      <stop offset="1" stop-color="#fbbf24" stop-opacity="0.32"/>
-    </linearGradient>
-    <linearGradient id="innerEdge" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.2"/>
-      <stop offset="0.48" stop-color="#ffffff" stop-opacity="0.025"/>
-      <stop offset="1" stop-color="#fbbf24" stop-opacity="0.13"/>
-    </linearGradient>
-    <linearGradient id="goldOrbit" x1="0.1" y1="0" x2="0.9" y2="1">
-      <stop offset="0" stop-color="#fde68a"/>
-      <stop offset="0.34" stop-color="#f59e0b"/>
-      <stop offset="0.72" stop-color="#d97706"/>
-      <stop offset="1" stop-color="#fbbf24"/>
-    </linearGradient>
-    <linearGradient id="iceOrbit" x1="0.9" y1="0" x2="0.1" y2="1">
-      <stop offset="0" stop-color="#bfdbfe"/>
-      <stop offset="0.38" stop-color="#60a5fa"/>
-      <stop offset="1" stop-color="#2563eb"/>
-    </linearGradient>
-    <radialGradient id="centerGlow">
-      <stop offset="0" stop-color="#fbbf24" stop-opacity="0.24"/>
-      <stop offset="0.48" stop-color="#f59e0b" stop-opacity="0.1"/>
-      <stop offset="1" stop-color="#f59e0b" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="starGold" x1="0.12" y1="0.08" x2="0.86" y2="0.94">
-      <stop offset="0" stop-color="#fef08a"/>
-      <stop offset="0.3" stop-color="#fde047"/>
-      <stop offset="0.58" stop-color="#fbbf24"/>
-      <stop offset="0.84" stop-color="#f59e0b"/>
-      <stop offset="1" stop-color="#ea580c"/>
-    </linearGradient>
-    <linearGradient id="starFacet" x1="0" y1="0" x2="1" y2="0.8">
-      <stop offset="0" stop-color="#fff7d6" stop-opacity="0.68"/>
-      <stop offset="0.46" stop-color="#fef3c7" stop-opacity="0.12"/>
-      <stop offset="1" stop-color="#c2410c" stop-opacity="0.4"/>
-    </linearGradient>
-    <linearGradient id="starCore" x1="0" y1="0" x2="0.9" y2="1">
-      <stop offset="0" stop-color="#fffbeb"/>
-      <stop offset="0.42" stop-color="#fef08a"/>
-      <stop offset="1" stop-color="#fbbf24"/>
-    </linearGradient>
-    <radialGradient id="whiteCore">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="0.52" stop-color="#fffbeb"/>
-      <stop offset="1" stop-color="#fef3c7" stop-opacity="0.78"/>
-    </radialGradient>
-    <radialGradient id="goldCompanion" cx="0.35" cy="0.28" r="0.78">
-      <stop offset="0" stop-color="#fffbeb"/>
-      <stop offset="0.36" stop-color="#fde047"/>
-      <stop offset="1" stop-color="#f59e0b"/>
-    </radialGradient>
-    <radialGradient id="greenCompanion" cx="0.34" cy="0.26" r="0.8">
-      <stop offset="0" stop-color="#d1fae5"/>
-      <stop offset="0.4" stop-color="#34d399"/>
-      <stop offset="1" stop-color="#059669"/>
-    </radialGradient>
-    <clipPath id="frameClip">{frame_clip}</clipPath>
-    <filter id="softGlow" x="-60%" y="-60%" width="220%" height="220%">
-      <feGaussianBlur stdDeviation="10"/>
-    </filter>
-    <filter id="starGlow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur in="SourceAlpha" stdDeviation="9" result="blur"/>
-      <feFlood flood-color="#fbbf24" flood-opacity="0.34" result="color"/>
-      <feComposite in="color" in2="blur" operator="in" result="glow"/>
-      <feMerge><feMergeNode in="glow"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-    <filter id="starShadow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="13"/>
-    </filter>
-  </defs>
-  {background}
-  {top_light}
-  {inner_edge}
-  {decorations}
-  {frame_outline}
-</svg>
-"""
+  </g>
+  {rim_markup}
+</svg>'''
 
 
 def render(svg: str, size: int, mode: str = "RGBA") -> Image.Image:
@@ -363,13 +343,14 @@ def write_asset(relative_path: str, data: bytes) -> None:
 
 
 def main() -> None:
-    """生成三套母版及全部桌面、移动端图标产物。"""
+    """生成四套母版及全部桌面、移动端与 Web 图标产物。"""
     regular_svg = svg_document()
     compact_svg = svg_document(compact=True)
     ios_svg = svg_document(ios=True)
+    web_svg = svg_document(web_full=True)
 
     # 常规版用于桌面与移动端，紧凑版用于 Windows 最小帧。
-    regular_sizes = (48, 64, 72, 96, 128, 144, 256, 512, 1024)
+    regular_sizes = (48, 64, 72, 96, 128, 144, 192, 256, 512, 1024)
     compact_sizes = (16, 24, 32)
     regular_images = {size: render(regular_svg, size) for size in regular_sizes}
     compact_images = {size: render(compact_svg, size) for size in compact_sizes}
@@ -395,9 +376,18 @@ def main() -> None:
     for relative_path, image in android_pngs.items():
         write_asset(relative_path, png_bytes(image))
 
-    # iOS 满幅不透明母版仅用于 App Store 图标，macOS 继续使用透明圆角版。
+    # iOS 满幅不透明母版用于 App Store 图标、鸿蒙启动图标与 Apple 触屏图标。
     ios_image = render(ios_svg, 1024, "RGB")
     write_asset("mobile-ios/Assets.xcassets/AppIcon.appiconset/Icon-1024.png", png_bytes(ios_image))
+    start_image = render(ios_svg, 180, "RGB")
+    write_asset("mobile-harmony/entry/src/main/resources/base/media/startIcon.png", png_bytes(start_image))
+    apple_touch_image = render(ios_svg, 180, "RGB")
+    write_asset("../static/apple-touch-icon.png", png_bytes(apple_touch_image))
+
+    # Web/PWA 图标写入仓库根目录 static/：SVG 为 UTF-8 文本，PNG 由常规母版缩放。
+    write_asset("../static/icon.svg", web_svg.encode("utf-8"))
+    write_asset("../static/icon-512.png", png_bytes(regular_images[512]))
+    write_asset("../static/icon-192.png", png_bytes(regular_images[192]))
 
     icns_images = {
         32: compact_images[32],
@@ -412,6 +402,11 @@ def main() -> None:
     print("desktop/src-tauri/icons/icon.ico: 6 帧（5 × DIB + 1 × PNG）")
     print("desktop/src-tauri/icons/icon.icns: 6 个 PNG chunk")
     print("mobile-ios/Assets.xcassets/AppIcon.appiconset/Icon-1024.png: 1024x1024 RGB")
+    print("mobile-harmony/entry/src/main/resources/base/media/startIcon.png: 180x180 RGB")
+    print("../static/icon.svg: Web 满幅圆角 SVG（UTF-8 文本）")
+    print("../static/icon-512.png: 512x512 RGBA")
+    print("../static/icon-192.png: 192x192 RGBA")
+    print("../static/apple-touch-icon.png: 180x180 RGB")
 
 
 if __name__ == "__main__":

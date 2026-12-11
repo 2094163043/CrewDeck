@@ -1,5 +1,6 @@
 // 84 前端体验增强（独立模块）：全局命令面板、乐观更新 + 撤销、全窗口拖拽落区、
-// 移动端底部抽屉手势与侧栏左滑快操作、搜索防抖与 FLIP 平滑位移。
+// 移动端底部抽屉手势与侧栏左滑快操作、搜索防抖（列表重排 FLIP 已统一收口至
+// 88_motion_craft.js 的 TailMotion.captureFlip/playFlip，本模块不再劫持 renderThreads）。
 // 所有辅助函数封装在 initUxEnhancements 内部，任何依赖缺失时静默降级，保证健壮独立。
 function initUxEnhancements() {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
@@ -34,17 +35,24 @@ function initUxEnhancements() {
     const style = document.createElement('style');
     style.id = STYLE_ID;
     style.textContent = `
-.ux-kbtn{border:1px solid var(--line,#e5e7eb);background:transparent;color:var(--ink-3,#6b7280);font:500 11.5px/1 ui-monospace,SFMono-Regular,Menlo,monospace;border-radius:7px;padding:5px 7px;cursor:pointer;opacity:.72;transition:opacity .15s,background .15s}
-.ux-kbtn:hover{opacity:1;background:rgba(127,127,127,.1)}
 .ux-palette-mask{position:fixed;inset:0;z-index:9998;background:rgba(10,12,18,.48);display:flex;align-items:flex-start;justify-content:center;padding-top:12vh}
 .ux-palette{width:min(620px,92vw);max-height:66vh;display:flex;flex-direction:column;background:var(--bg,#fff);color:var(--ink,#111);border:1px solid var(--line,#e5e7eb);border-radius:18px;box-shadow:0 24px 60px rgba(0,0,0,.28);overflow:hidden;transform-origin:50% 0;animation:uxPaletteIn .28s cubic-bezier(.22,1,.36,1) both}
 @keyframes uxPaletteIn{from{opacity:0;transform:scale(.97) translateY(-8px)}to{opacity:1;transform:scale(1) translateY(0)}}
 .ux-palette-inp{width:100%;border:0;outline:0;background:transparent;color:inherit;font-size:16px;padding:15px 16px;border-bottom:1px solid var(--line,#eee)}
 .ux-palette-list{overflow:auto;padding:6px}
 .ux-palette-group{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3,#8b8f96);padding:8px 10px 4px}
-.ux-palette-item{display:flex;gap:10px;align-items:center;padding:9px 10px;border-radius:10px;cursor:pointer;font-size:13.5px;transition:background .18s ease,color .18s ease,transform .18s cubic-bezier(.22,1,.36,1)}
-.ux-palette-item:hover{background:var(--hover,rgba(127,127,127,.1))}
-.ux-palette-item:active{transform:scale(.985)}
+/* 基础 transition 不含 transform：触屏下完全不依赖缩放动画。 */
+.ux-palette-item{display:flex;gap:10px;align-items:center;padding:9px 10px;border-radius:10px;cursor:pointer;font-size:13.5px;transition:background .18s ease,color .18s ease}
+/* 悬停高亮与按压缩放仅在精确指针（鼠标）且非 Apple 触屏环境生效，
+   避免 iPad 触摸滑动命令面板时误触发缩放或粘滞 hover。
+   用 :where() 包裹 :root:not(.is-apple-touch) 排除条件，使整条选择器
+   与 .ux-palette-item 保持同特异性，不覆盖末尾 prefers-reduced-motion
+   下的 transition:none 降级（该规则在源码顺序上更靠后）。 */
+@media (hover: hover) and (pointer: fine){
+  :where(:root:not(.is-apple-touch)) .ux-palette-item{transition:background .18s ease,color .18s ease,transform .18s cubic-bezier(.22,1,.36,1)}
+  :where(:root:not(.is-apple-touch)) .ux-palette-item:hover{background:var(--hover,rgba(127,127,127,.1))}
+  :where(:root:not(.is-apple-touch)) .ux-palette-item:active{transform:scale(.985)}
+}
 .ux-palette-item.is-on{background:rgba(80,120,255,.14);color:var(--accent,#4169e1)}
 .ux-palette-item .ux-palette-hint{margin-left:auto;font-size:11px;color:var(--ink-3,#8b8f96);max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ux-palette-empty{padding:18px 12px;font-size:13px;color:var(--ink-3,#8b8f96)}
@@ -100,6 +108,14 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
       { label: '查看上下文窗口', hint: '检查当前会话上下文占用', run: () => runAction(() => window.TailWorkbenchActions?.openContextBreakdownSheet?.()) },
       { label: '文件预览', hint: '浏览工作区文件', run: () => runAction(() => typeof openPreviewSheet === 'function' && openPreviewSheet()) },
       { label: '切换「仅看运行中」', hint: '侧栏筛选', run: () => { const btn = $id('runningOnlyBtn'); if (btn) btn.click(); } },
+      // Agent OS 三模块直达入口：模块全局导出缺失时由 typeof 守卫静默跳过。
+      { label: '打开 Spaces 项目空间', hint: '动态项目空间总览', run: () => runAction(() => typeof window.TailAISpacesWorkspace?.open === 'function' && window.TailAISpacesWorkspace.open()) },
+      { label: '打开跨会话长期记忆', hint: '长期记忆条目管理', run: () => runAction(() => typeof window.TailAIMemoryApprovals?.openMemorySheet === 'function' && window.TailAIMemoryApprovals.openMemorySheet()) },
+      { label: '打开动作审批闸门', hint: '待审批动作与历史审计', run: () => runAction(() => typeof window.TailAIMemoryApprovals?.openApprovalsSheet === 'function' && window.TailAIMemoryApprovals.openApprovalsSheet()) },
+      { label: '打开事件触发与连接器', hint: 'Webhook / 网页巡检 / 安全凭据', run: () => runAction(() => typeof window.TailAIEventsConnectors?.openEventsSheet === 'function' && window.TailAIEventsConnectors.openEventsSheet()) },
+      // 副屏监工直达入口：新标签页打开独立只读看板路由。
+      { label: '打开副屏监工模式', hint: '/monitor 独立只读看板', run: () => runAction(() => window.open('/monitor', '_blank', 'noopener')) },
+      { label: '副屏星盘动画', hint: '/monitor?view=orbit 星轨动效', run: () => runAction(() => window.open('/monitor?view=orbit', '_blank', 'noopener')) },
     ];
   }
 
@@ -269,21 +285,7 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
     if (palette.mask) palette.mask.hidden = true;
   }
 
-  function installPaletteButton() {
-    if ($id('uxPaletteBtn')) return;
-    const host = sel('.fh-right') || sel('.side-top');
-    if (!host) return;
-    const btn = document.createElement('button');
-    btn.id = 'uxPaletteBtn';
-    btn.type = 'button';
-    btn.className = 'ux-kbtn';
-    btn.title = '命令面板（⌘K / Ctrl+K）';
-    btn.setAttribute('aria-label', '命令面板');
-    btn.textContent = '⌘K';
-    btn.addEventListener('click', openPalette);
-    host.appendChild(btn);
-  }
-
+  // 顶栏 ⌘K 按钮已移除（概览反馈不佳），命令面板仅通过 Cmd/Ctrl+K 快捷键唤起。
   window.addEventListener('keydown', (e) => {
     if (composing(e)) return;
     if ((e.metaKey || e.ctrlKey) && !e.altKey && String(e.key || '').toLowerCase() === 'k') {
@@ -293,7 +295,6 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
     }
     if (e.key === 'Escape' && palette.open) { e.preventDefault(); closePalette(); }
   }, true);
-  installPaletteButton();
 
   // ---------- 2. 乐观更新 + 5 秒撤销条 ----------
   let toastEl = null;
@@ -704,49 +705,17 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
   }
   installSearchDebounce();
 
-  // ---------- 6. 轻量 FLIP：置顶 / 状态重排时只做 transform 过渡 ----------
+  // ---------- 6. 列表重排 FLIP（已统一收口至 TailMotion，不再劫持 renderThreads）----------
+  // 历史遗留问题：本函数曾包装全局 renderThreads，每次普通事件刷新都会无重入取消地
+  // 写入 translateY + 260ms 定时器，既引发侧栏高频重绘串台抽风，又与
+  // 88_motion_craft.js 的 FLIP 引擎互相踩踏（双 FLIP 冲突）。
+  // 现侧栏置顶 / 归档 / 调序已在 00_state_markdown.js 与 10_shell_threads.js 中
+  // 显式调用 window.TailMotion.captureFlip / playFlip（见 88_motion_craft.js），
+  // 故此处降级为轻量无侵入空实现：保留函数与调用点以维持初始化序列不变，
+  // 不再覆写任何全局函数。
   function installFlip() {
-    if (typeof renderThreads !== 'function' || renderThreads.__uxFlipWrapped) return;
-    const original = renderThreads;
-    const wrapped = function (...args) {
-      const list = $id('threadList');
-      if (!list || reducedMotion() || typeof list.getBoundingClientRect !== 'function') {
-        return original.apply(this, args);
-      }
-      const before = new Map();
-      for (const row of selAll('[data-tid]', list)) {
-        before.set(row.dataset.tid, row.getBoundingClientRect().top);
-      }
-      const result = original.apply(this, args);
-      const moved = [];
-      for (const row of selAll('[data-tid]', list)) {
-        const prevTop = before.get(row.dataset.tid);
-        if (prevTop == null) continue;
-        const nowTop = row.getBoundingClientRect().top;
-        const delta = prevTop - nowTop;
-        if (Math.abs(delta) < 1) continue;
-        row.style.transition = 'none';
-        row.style.transform = 'translateY(' + delta + 'px)';
-        moved.push(row);
-      }
-      if (!moved.length) return result;
-      // 强制一次样式计算后再释放 transform，确保动画从偏移位置开始。
-      void list.offsetHeight;
-      for (const row of moved) {
-        row.style.transition = 'transform 220ms cubic-bezier(.2,.8,.2,1)';
-        row.style.transform = 'translateY(0)';
-      }
-      window.setTimeout(() => {
-        for (const row of moved) {
-          if (!row || !row.style) continue;
-          row.style.transition = '';
-          row.style.transform = '';
-        }
-      }, 260);
-      return result;
-    };
-    wrapped.__uxFlipWrapped = true;
-    renderThreads = wrapped;
+    // 列表重排 FLIP 统一交由 88_motion_craft.js 的 TailMotion.captureFlip/playFlip
+    // 显式处理；此处刻意不做任何包装，避免高频重入与双 FLIP 冲突。
   }
   installFlip();
 

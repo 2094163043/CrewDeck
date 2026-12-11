@@ -8,10 +8,6 @@ import ipaddress
 import json
 import math
 import os
-try:
-    import pwd
-except ImportError:  # Windows 无 pwd
-    pwd = None
 import secrets
 import socket
 import time
@@ -24,6 +20,7 @@ import httpx
 
 from . import config
 from . import cli_platform
+from . import host_metrics
 from .config import DEFAULT_EXITS, HOME_DIR, get_default_direct_exit_id, merge_exits
 from .attachments import image_paths
 from .telemetry_core import estimate_model_usage_cost_usd, estimate_text_tokens, estimate_turn_cost_usd, resolve_model_rates
@@ -38,7 +35,7 @@ except ImportError:
 CUSTOM_PROVIDERS_KEY = "custom_providers"
 OFFICIAL_ID = "custom_openai_official"
 OFFICIAL_BASE = "https://api.openai.com/v1"
-OFFICIAL_DEFAULT_EXIT = "direct"
+OFFICIAL_DEFAULT_EXIT = "native_us"
 OFFICIAL_SETTING = "openai_official_config"
 BUDGET_FIELDS = ("daily_limit_usd", "total_limit_usd")
 BUDGET_INPUT_FIELDS = ("daily_limit_usd", "total_limit_usd", "total_limit_since")
@@ -52,7 +49,7 @@ KIMI_CONFIG_KEY = "kimi_coding_config"
 # 供应商一键预设：只含公开地址与建议参数，供前端新建渠道时带出，绝不包含密钥。
 PROVIDER_PRESETS = (
     dict(id="openai_official", name="OpenAI 官方 API", protocol="openai",
-         base_url="https://api.openai.com/v1", default_exit="direct",
+         base_url="https://api.openai.com/v1", default_exit="native_us",
          remote_quota_preset="openai_billing", suggested_cli="codex",
          hint="官方 Key 建议优先使用专用官方入口，可启用预算与模型白名单。"),
     dict(id="deepseek", name="DeepSeek", protocol="openai",
@@ -84,9 +81,9 @@ PROVIDER_PRESETS = (
          remote_quota_preset="air_outer", suggested_cli="codex",
          hint="自动识别桌面端用量汇总，支持限额与不限额两种展示。"),
     dict(id="anthropic_official", name="Anthropic 官方 API", protocol="anthropic",
-         base_url="https://api.anthropic.com", default_exit="direct",
+         base_url="https://api.anthropic.com", default_exit="home_proxy",
          remote_quota_preset="", suggested_cli="claude",
-         hint="官方 Key 建议单独配置预算与模型白名单。"),
+         hint="官方 Key 默认走住宅代理出口，可按部署环境调整。"),
     dict(id="one_api", name="One-API / New-API 中转", protocol="openai",
          base_url="", default_exit="direct",
          remote_quota_preset="openai_billing", suggested_cli="codex",
@@ -886,7 +883,7 @@ async def _fetch_models_and_meta(
         candidates.append(f"{clean_url}/v1/models")
         candidates.append(f"{clean_url}/models")
 
-    eff_exit = exit_id if exit_id in DEFAULT_EXITS and exit_id != "auto" else get_default_direct_exit_id(DEFAULT_EXITS)
+    eff_exit = exit_id if exit_id in DEFAULT_EXITS and exit_id != "auto" else "direct"
     headers = {
         "Authorization": f"Bearer {key}",
         "x-api-key": key,
@@ -1329,6 +1326,8 @@ async def run_openai_chat_agent_turn(
     default_subagent_account: str = '',
     delegate_max_parallel: int = 4, subagent_lock_wait_sec: int | None = None,
     subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
+    advisor_enabled: bool = False,
+    advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
 ) -> tuple[int, str]:
     """流式调用 OpenAI 兼容接口，执行并回传工作区工具结果。"""
     v1_base = normalize_openai_v1_base(provider["base_url"])
@@ -1394,7 +1393,7 @@ async def run_openai_chat_agent_turn(
         Path(workspace_dir) / "AGENTS.md",
         Path(workspace_dir) / "CLAUDE.md",
         Path(workspace_dir) / "GEMINI.md",
-        Path(os.environ.get("HOME") or str(HOME_DIR)) / ".agents" / "AGENTS.md",
+        Path(os.environ.get("HOME", str(Path.home()))) / ".agents" / "AGENTS.md",
     ):
         try:
             if _cand.is_file():
@@ -1410,6 +1409,33 @@ async def run_openai_chat_agent_turn(
     if supplement:
         rules_text += '\n\n当前工作区补充规则：\n' + supplement[:128000]
 
+    delegate_cost_rules = (
+        '前置摸底外包：≤3~5 次只读可主审自查；涉及 3 个及以上文件、跨模块或超此读取量，'
+        '先派 1 个只读子代理（调用 run_subagent 并传 read_only=True）汇总文件路径、关键行号与结构摘要，再拆单派写任务。'
+        '严禁后台轮询：派发子代理后不得调用 manage_task / sleep / 定时轮询查进度，直接等待命令返回或系统异步唤醒。'
+        '收口外包：大任务的修单测、静态构建、全量回归与更新 README.txt 作为最后一步收口子单委派（附 verify_cmds）；'
+        '收到【子代理侧验收通过】后只做极轻量抽查、蓝绿切槽与显式裁决，严禁亲自 edit_file/write_file 修业务或测试代码，也不重跑已通过的整套构建与测试。'
+    ) if is_delegate else ''
+    if is_delegate:
+        # 四段单轴派单条款：目标段保留用户原话并显式写 Non-goals，验收段拆分机检与人工目视。
+        delegate_cost_rules += (
+            '单轴派单四段提示：每张子单按「目标与约束 / 改动步骤 / 验收命令 / 回交条件」四段单轴组织：'
+            '目标与约束段完整保留用户原话，并显式写明 Non-goals 禁止范围（逐条列出本轮禁止改动的文件、模块与行为）；'
+            '改动步骤段按单轴顺序列步骤；验收命令段拆分机检命令（verify_cmds 客观命令，可自动执行）'
+            '与人工目视项（acceptance 单列，需人工确认的视觉/交互/文案项）。'
+        )
+        if advisor_enabled:
+            # 高门槛顾问位三关口条款：仅在显式启用顾问位时追加，避免误消耗稀缺顾问名额。
+            delegate_cost_rules += (
+                '高门槛顾问位：仅 visual_or_tone / major_plan_fork / rework_arbitration 三关口可调用 '
+                f'tailai-subagent --advisor-gate（简报限 <=3KB 纯文本，单轮默认最多 {advisor_gate_limit} 次），'
+                '其余决策一律不得打扰顾问位。'
+            )
+        # 宿主机负载超载提示：正常态返回空串零开销；异常态把单行提示轻量附入系统提示。
+    try:
+        host_load_notice = host_metrics.build_agent_load_notice()
+    except Exception:
+        host_load_notice = ''
     sys_prompt = (
         f"你是运行在 TailAI 远程工作台上的编程与运维助手。当前工作区目录为 `{workspace_dir}`。"
         + ("你可以使用工具读取/修改工作区文件或运行命令。" if allow_direct_writes else
@@ -1418,9 +1444,12 @@ async def run_openai_chat_agent_turn(
               if direct_max_files else "不能直接改文件或跑终端命令。所有")
            + f"修改与验证均调用 run_subagent 委派，默认引擎为 {default_subagent}，模型 {default_subagent_model or '默认'}，思考深度 {default_subagent_effort or '默认'}；用户明确指定其他引擎时以其为准。派单可传 allowed_paths、task_kind、verify_cmds（客观验收命令）与 acceptance（验收条件）；子代理交卷后由系统自动执行验收命令并按需派同侧只读盲审，未通过直接在子代理侧原会话打回整改（最多 {subagent_verify_rounds} 轮），不打扰主对话。核验用 inspect_diff(run_id=...) 查看本轮净变更，打回优先传 resume_run_id 原会话续跑并自动升档。2）客观核验：严禁盲信自述，核对【工作区客观变更】；收到【子代理侧验收通过】报告后做轻量终验与关键 diff 抽查即可，无需重复跑已通过命令。3）显式裁决：给出「审查结论：通过」或「审查结论：不通过，打回重做」，不通过列整改清单，再次调用 run_subagent 返工，最多自动打回 {review_rounds} 轮，仍不通过列出遗留项。4）验收通过后简报审查发现、返工项与最终结果。派单尽量按「目标与约束 / 改动步骤 / 验收命令 / 回交条件」组织（可传 handoff 附交接上下文）；若子代理返回 [NEED_REPLAN]、触发早停或中途收口，先修正方案或裁决阻塞点后再派下一单。账号与渠道边界：自动切号仅限同渠道内备用账号；若当前渠道全部已登录可用账号均已耗尽额度（或子代理返回「渠道额度已耗尽」停机提示），严禁擅自改派其他渠道，必须立即停止派单并告知用户，由用户选择切换哪个渠道或模型。" if is_delegate else
            "当前为只读规划模式，仅可读取文件与目录。")
+        + delegate_cost_rules
         + (delegate_parallel_strategy(max_parallel, 'allowed_paths') if is_delegate else '')
         + (f"\n\n以下为必须严格遵守的工作区与全局规则：\n\n{rules_text}" if rules_text else "")
     )
+    if host_load_notice:
+        sys_prompt += '\n\n' + host_load_notice
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": sys_prompt},
         *[dict(role=row['role'], content=row['content']) for row in prior_context or [] if isinstance(row, dict)

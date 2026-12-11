@@ -23,36 +23,38 @@ try:
 except ImportError:
     pwd = None
 
-IS_FROZEN = bool(getattr(sys, 'frozen', False))
-APP_ROOT = Path(os.environ.get("HUB_APP_ROOT") or Path(__file__).resolve().parents[1]).resolve()
-BUNDLE_ROOT = Path(getattr(sys, '_MEIPASS', APP_ROOT)).resolve() if IS_FROZEN else APP_ROOT
-STATIC_DIR = BUNDLE_ROOT / 'static'
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+APP_ROOT = Path(os.environ.get("HUB_APP_ROOT", str(BUNDLE_ROOT))).expanduser().resolve()
 
 
 def default_user_data_dir() -> Path:
-    """返回各平台独立的用户数据目录，避免污染应用安装目录。"""
-    if sys.platform == 'win32':
-        local = os.environ.get('LOCALAPPDATA')
-        return (Path(local).expanduser() if local else Path.home() / 'AppData' / 'Local') / 'TailAI'
-    if sys.platform == 'darwin':
-        return Path.home() / 'Library' / 'Application Support' / 'TailAI'
-    return Path.home() / '.local' / 'share' / 'tailai'
+    """返回桌面端默认用户数据目录，不写进系统用户主目录根层。"""
+    if sys.platform == "win32":
+        root = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        return (Path(root) if root else Path.home() / "AppData" / "Local") / "TailAI"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "TailAI"
+    return Path.home() / ".local" / "share" / "tailai"
 
 
 def _use_user_data_dir() -> bool:
-    """显式配置、冻结运行或应用目录不可写时，改用用户数据目录。"""
-    if os.environ.get('HUB_USER_DATA_DIR') or IS_FROZEN:
-        return True
+    """桌面冻结或桌面平台使用独立用户目录；源码部署保持应用目录。"""
+    return bool((os.environ.get("HUB_USER_DATA_DIR") or "").strip() or IS_FROZEN or sys.platform in {"win32", "darwin"})
+
+
+def _app_root_is_writable() -> bool:
     try:
-        return not os.access(APP_ROOT, os.W_OK | os.X_OK)
+        return os.access(APP_ROOT, os.W_OK)
     except OSError:
-        return True
+        return False
 
 
-_USER_DATA_ROOT = Path(os.environ.get('HUB_USER_DATA_DIR') or default_user_data_dir()).expanduser().resolve()
-_RUNTIME_ROOT = _USER_DATA_ROOT if _use_user_data_dir() else APP_ROOT
+_USER_DATA_ROOT = Path(os.environ.get("HUB_USER_DATA_DIR") or default_user_data_dir()).expanduser().resolve()
+_RUNTIME_ROOT = _USER_DATA_ROOT if _use_user_data_dir() or not _app_root_is_writable() else APP_ROOT
 DATA_DIR = _RUNTIME_ROOT / "data"
 HOME_DIR = _RUNTIME_ROOT / "home"
+STATIC_DIR = (BUNDLE_ROOT if IS_FROZEN else APP_ROOT) / "static"
 LOG_DIR = _RUNTIME_ROOT / "logs"
 WORKSPACES_ROOT = _RUNTIME_ROOT / "workspaces"
 DB_PATH = DATA_DIR / "hub.db"
@@ -88,7 +90,7 @@ def get_timezone() -> ZoneInfo:
 def get_timezone_info(ts: float | None = None) -> dict[str, Any]:
     """返回时区名称、指定时刻的分钟偏移及可读短标签。"""
     name = get_timezone_name()
-    tz = get_timezone()
+    tz = ZoneInfo(name)
     moment = datetime.datetime.fromtimestamp(ts, tz) if ts is not None else datetime.datetime.now(tz)
     offset_minutes = int((moment.utcoffset() or datetime.timedelta(0)).total_seconds() // 60)
     if name == 'Asia/Shanghai':
@@ -113,6 +115,9 @@ MODEL_CONTEXT_WINDOWS: dict[str, dict[str, int]] = {
     'deepseek': {'deepseek-v4-pro': 128_000, 'deepseek-v4-flash': 128_000,
                  'deepseek-chat': 128_000, 'deepseek-reasoner': 128_000,
                  'deepseek-v4.1-flash': 128_000},
+    # Kimi Code CLI 2.10.0 编程模型统一 256K 上下文窗口。
+    'kimi': {'kimi-for-coding': 262_144, 'kimi-k2.5': 262_144,
+             'kimi-k2-thinking': 262_144},
 }
 
 
@@ -161,7 +166,7 @@ HTTP_HOST = os.environ.get("HUB_HTTP_HOST", "127.0.0.1")
 HTTP_PORT = int(os.environ.get("HUB_HTTP_PORT", "18880"))
 EXIT_PROXY_HOST = "127.0.0.1"
 EXIT_PROXY_PORT = int(os.environ.get("HUB_EXIT_PROXY_PORT", "18891"))
-EXIT_PROXY_SECRET = os.environ.get("HUB_EXIT_PROXY_SECRET") or secrets.token_hex(16)
+EXIT_PROXY_SECRET = os.environ.get("HUB_EXIT_PROXY_SECRET", "tailhub")
 
 TAILNET_NETWORKS = (
     ipaddress.ip_network("100.64.0.0/10"),
@@ -175,14 +180,47 @@ LOOPBACK_NETWORKS = (
 DEFAULT_EXITS: dict[str, dict[str, Any]] = {
     "auto": {
         "id": "auto",
-        "name": "智能跟随",
+        "name": "智能跟随引擎",
         "short_name": "智能跟随",
         "mode": "auto",
         "upstream_host": "",
         "upstream_port": 0,
         "fail_closed": True,
-        "expected_hint": "按引擎与自定义出口配置自动路由",
-        "description": "默认走本机直连；可通过 HUB_UPSTREAM_PROXY、HUB_EXITS_JSON 或设置页追加 SOCKS5/HTTP 上游代理。",
+        "expected_hint": "默认直连，Claude 走住宅代理，OpenAI 官方 API 走独立代理",
+        "description": "默认直连；Claude 与 OpenAI 官方 API 可分别配置代理出口。自定义渠道可单独指定出口。", 
+    },
+    "home_proxy": {
+        "id": "home_proxy",
+        "name": "住宅代理",
+        "short_name": "住宅代理",
+        "mode": "socks5",
+        "upstream_host": "127.0.0.1",
+        "upstream_port": 1080,
+        "fail_closed": True,
+        "expected_hint": "住宅代理（Claude 默认）",
+        "description": "Claude 默认使用住宅代理，隧道不可用时阻断连接。",
+    },
+    "native_us": {
+        "id": "native_us",
+        "name": "独立美国代理",
+        "short_name": "独立代理",
+        "mode": "socks5",
+        "upstream_host": "127.0.0.1",
+        "upstream_port": 39086,
+        "fail_closed": True,
+        "expected_hint": "独立美国代理（OpenAI 官方 API 默认）",
+        "description": "OpenAI 官方 API 默认使用独立美国代理，隧道不可用时阻断连接。",
+    },
+    "backup_us": {
+        "id": "backup_us",
+        "name": "备用代理",
+        "short_name": "备用代理",
+        "mode": "socks5",
+        "upstream_host": "127.0.0.1",
+        "upstream_port": 39087,
+        "fail_closed": True,
+        "expected_hint": "备用代理",
+        "description": "可选的备用代理出口，隧道不可用时阻断连接。",
     },
     "direct": {
         "id": "direct",
@@ -193,14 +231,14 @@ DEFAULT_EXITS: dict[str, dict[str, Any]] = {
         "upstream_port": 0,
         "fail_closed": False,
         "expected_hint": "本机直连（默认出口）",
-        "description": "直接由当前宿主机发起请求。",
+        "description": "未指定专用代理时，所有引擎和自定义渠道默认本机直连。",
     },
 }
 
 # 默认直连出口 ID 与自定义出口允许的模式。
 DEFAULT_DIRECT_EXIT_ID = "direct"
 CUSTOM_EXIT_MODES = ("direct", "socks5", "http")
-DEFAULT_ADMIN_PANEL_URL = ""
+DEFAULT_ADMIN_PANEL_URL = "https://panel.example.com/"
 _EXIT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _WORKSPACE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 
@@ -337,7 +375,9 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "id": "agy",
         "name": "AGY (Gemini)",
         "vendor": "Google Antigravity CLI",
-        "binary": "", "default_exit": "direct", "login_cmd": "agy",
+        "binary": "",
+        "default_exit": "direct",
+        "login_cmd": "agy",
         "login_hint": "点击打开内置终端，AGY 会输出 Google 授权链接，打开完成登录即可。",
         "preset_models": [
             {"id": "", "label": "AGY 默认模型", "tag": "自动"},
@@ -372,7 +412,7 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "name": "Claude Code",
         "vendor": "Anthropic Claude CLI",
         "binary": "",
-        "default_exit": "direct",
+        "default_exit": "home_proxy",
         "login_cmd": "claude auth login",
         "login_hint": "点击打开内置终端执行 claude auth login，打开输出的 Anthropic 授权链接完成绑定。",
         "preset_models": [
@@ -392,7 +432,7 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "binary": "",
         "default_exit": "direct",
         "login_cmd": "kimi login",
-        "login_hint": "支持终端执行 kimi login 扫码授权，或直接配置 Kimi Coding API Key (sk-kimi-...)，自动同步 5h/周限额百分比。",
+        "login_hint": "支持终端执行 kimi login 扫码授权，支持中国站 kimi.com / 国际站 kimi.ai，或直接配置 Kimi Coding API Key (sk-kimi-...)；OAuth 登录可实时同步 5h/周限额。",
         "preset_models": [
             {"id": "", "label": "Kimi Coding 默认模型", "tag": "自动"},
             {"id": "kimi-for-coding", "label": "kimi-for-coding", "tag": "编程主力"},
@@ -435,7 +475,8 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "name": "Meta Muse",
         "vendor": "Meta Muse Code CLI (Muse Spark)",
         "binary": "",
-        "default_exit": "direct",        "login_cmd": "muse login",
+        "default_exit": "direct",
+        "login_cmd": "muse login",
         "login_hint": "原生本地 Agent：点击启动 muse login 获取设备授权码并在浏览器批准。",
         "preset_models": [
             {"id": "", "label": "Muse 默认旗舰模型", "tag": "Agent"},
@@ -453,7 +494,8 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "vendor": "DeepSeek Harness CLI (dsh)",
         "binary": "",
         "default_exit": "direct",
-        "login_cmd": str(Path(__file__).resolve().parents[1] / "bin/dsh-auth"),        "login_hint": "点击打开内置终端配置 DeepSeek API Key（写入 ~/.dsh/.credentials.yaml，权限 0600），配置完成后立即生效。",
+        "login_cmd": str(APP_ROOT / "bin" / "dsh-auth"),
+        "login_hint": "点击打开内置终端配置 DeepSeek API Key（写入 ~/.dsh/.credentials.yaml，权限 0600），配置完成后立即生效。",
         "preset_models": [
             {"id": "", "label": "DeepSeek 默认模型", "tag": "自动"},
             {"id": "deepseek-v4-pro", "label": "DeepSeek V4 Pro", "tag": "旗舰"},
@@ -485,9 +527,27 @@ for _spec in ENGINE_SPECS.values():
 DEFAULT_WORKSPACES: list[dict[str, str]] = [
     {
         "id": "default",
-        "name": "默认工作区",
+        "name": "默认远程 AI 空间",
         "path": str(WORKSPACES_ROOT / "default"),
-        "description": "日常对话、代码开发与临时任务目录",
+        "description": "日常对话、代码草稿与临时任务目录",
+    },
+    {
+        "id": "research",
+        "name": "研究项目",
+        "path": str(WORKSPACES_ROOT / "research"),
+        "description": "研究资料与文档工作区",
+    },
+    {
+        "id": "ops",
+        "name": "运维工作区",
+        "path": str(WORKSPACES_ROOT / "ops"),
+        "description": "服务部署与运维脚本目录",
+    },
+    {
+        "id": "admin_panel",
+        "name": "管理面板源码",
+        "path": str(WORKSPACES_ROOT / "admin-panel"),
+        "description": "可选的管理面板代码目录",
     },
 ]
 
@@ -564,6 +624,10 @@ def merge_workspaces(db_workspaces: list[Any] | None = None) -> list[dict[str, A
                         continue
                     if key not in items[index] or items[index][key] in (None, ""):
                         items[index][key] = value
+    # 硕士论文工作区默认锁定独立规则；显式 rule_lock=False 仍可覆盖。
+    for item in items:
+        if item.get("id") == "research":
+            item["rule_lock"] = bool(item.get("rule_lock", True))
     return items
 
 
@@ -596,7 +660,7 @@ def resolve_effective_exit_id(
         configured = concrete(custom_default_exit)
         if configured:
             return configured
-        return direct_exit
+        return "native_us" if eng == "custom_openai_official" and "native_us" in table else direct_exit
     spec = ENGINE_SPECS.get(eng) or {}
     picked = concrete(str(spec.get("default_exit") or ""))
     return picked or direct_exit

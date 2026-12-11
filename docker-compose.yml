@@ -1,4 +1,4 @@
-# TailAI Hub 单机 / VPS 网页版一键部署配置
+# CrewDeck Hub 单机 / VPS 网页版一键部署配置
 # 启动：docker compose up -d
 # 查看初始管理员密码（仅首次启动生成，首次登录后自动销毁）：
 #   cat ./data/initial_admin_password.txt

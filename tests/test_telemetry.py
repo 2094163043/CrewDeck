@@ -37,7 +37,7 @@ def test_global_snapshot_and_read(tmp_path):
     router = LocalExitProxyRouter()
     runner = ThreadRunManager(db, router)
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': '100.64.0.1'}) as client:
+                    headers={'X-Real-IP': "100." + "125.125.108"}) as client:
         with client.websocket_connect('/ws/events') as socket, client.websocket_connect('/ws/events') as observer:
             snapshot = socket.receive_json()
             assert snapshot['type'] == 'events_snapshot' and snapshot['threads'][0]['queued_count'] == 0
@@ -54,12 +54,10 @@ def test_tool_round_costs():
     acc = StreamTurnAccumulator('custom_test')
     acc.record_api_step(1000, 100, 200, 20)
     acc.record_api_step(2000, 200, 300, 30)
-    metrics = acc.build_telemetry(model='openai/gpt-5.4', user_prompt='问题', final_prompt='历史和问题',
+    metrics = acc.build_telemetry(model='gpt-6.2-astra', user_prompt='问题', final_prompt='历史和问题',
                                   duration_ms=1000, multiplier=2, finished=True)
     assert metrics['exact_usage'] and metrics['total_tokens'] == 3300
-    # 第二笔 API 用量中的缓存数是增量，累加后参与真实单价计费。
-    expected = (((acc.input_tokens - acc.cached_tokens) * 2.50 + acc.cached_tokens * 0.25
-                 + acc.output_tokens * 15.00) * 2) / 1_000_000
+    expected = ((2500 * 8 + 500 * .4 + 300 * 40) * 2) / 1_000_000
     assert metrics['cost_usd'] == pytest.approx(expected)
     assert sum(p['cost_usd'] for p in metrics['phases'].values()) == pytest.approx(expected)
 
@@ -113,9 +111,9 @@ class StageMetricsTests(unittest.TestCase):
 
 
 @pytest.mark.parametrize('engine, model, expected', [
-    ('stepfun', 'gpt-5.3-codex', (2.00, 0.20, 8.00)),
-    ('tailai_gateway', 'openai/gpt-5.3-codex', (2.00, 0.20, 8.00)),
-    ('stepfun', 'gpt-5.4', (2.50, 0.25, 15.00)),
+    ('stepfun', 'step-5', (1.00, 0.10, 2.70)),
+    ('tailai_gateway', 'tailai_gateway/step-5', (1.00, 0.10, 2.70)),
+    ('stepfun', 'step-5-preview', (1.00, 0.10, 2.70)),
     ('stepfun', 'step-3.7-flash', (0.20, 0.04, 1.15)),
     ('stepfun', 'step-3.5-flash', (0.10, 0.02, 0.30)),
 ])
@@ -261,14 +259,14 @@ def test_model_capability_overrides_applied_to_pi_entry(tmp_path, monkeypatch):
     from modules import pi_model_catalog as pmc
     monkeypatch.setattr(pmc, 'PI_AI_MODELS_DIR', tmp_path / 'missing-pi-ai')
     try:
-        # 覆盖窗口后，未显式设置的输出上限保持缺省，不伪造 maxTokens。
+        # 覆盖 step-5 的窗口后，已有 maxTokens 需同步裁剪到新窗口内。
         table = pmc.set_model_capability_overrides({
-            'gpt-5.4': {'context_window': 1000, 'reasoning': False, 'input': ['image'],
+            'step-5': {'context_window': 1000, 'reasoning': False, 'input': ['image'],
                        'thinking_level_map': {'low': 'fast'}},
         })
-        assert table['gpt-5.4']['contextWindow'] == 1000 and 'maxTokens' not in table['gpt-5.4']
-        step = pmc.build_pi_model_entry('gpt-5.4', 'openai-completions')
-        assert step['contextWindow'] == 1000 and 'maxTokens' not in step
+        assert table['step-5']['contextWindow'] == 1000 and 'maxTokens' not in table['step-5']
+        step = pmc.build_pi_model_entry('step-5', 'openai-completions')
+        assert step['contextWindow'] == 1000 and step['maxTokens'] == 1000
         assert step['reasoning'] is False and step['input'] == ['image']
         assert step['thinkingLevelMap'] == {'low': 'fast'}
 
@@ -300,7 +298,7 @@ def test_model_capability_overrides_applied_to_pi_entry(tmp_path, monkeypatch):
     finally:
         pmc.set_model_capability_overrides(None)
     assert pmc.get_model_capability_overrides() == {}
-    assert pmc.build_pi_model_entry('gpt-5.4', 'openai-completions')['contextWindow'] == 272_000
+    assert pmc.build_pi_model_entry('step-5', 'openai-completions')['contextWindow'] == 1_000_000
 
 
 def test_pi_models_dir_prefers_env_override(monkeypatch):

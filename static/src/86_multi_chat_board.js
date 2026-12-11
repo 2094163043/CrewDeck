@@ -414,7 +414,8 @@
     return [
       '<div class="mcb-head">',
       '<span class="mcb-engine">' + hostIcon(th.engine) + '</span>',
-      '<span class="mcb-dot"></span>',
+      // 行首单槽位：运行态由 syncHead 切换为高对比转圈独占，空闲态不再叠加蓝色小圆点，避免双蓝点贴脸。
+      '<span class="mcb-run-slot" hidden title="正在运行"><i class="spin-ring"></i></span>',
       '<span class="mcb-title" title="' + hostEscape(title) + '">' + hostEscape(title) + '</span>',
       '<span class="mcb-live-pill" hidden>运行中</span>',
       '<div class="mcb-head-acts">',
@@ -512,6 +513,9 @@
     if (icEl) icEl.innerHTML = hostIcon(th.engine);
     const running = isThreadRunning(th) || panel.sending;
     if (card.classList) card.classList.toggle('is-running', running);
+    // 运行态行首单槽位：转圈与引擎图标互斥展示，空闲时转圈隐藏、仅保留清晰引擎图标。
+    const runSlot = card.querySelector('.mcb-run-slot');
+    if (runSlot) runSlot.hidden = !running;
     const pill = card.querySelector('.mcb-live-pill');
     if (pill) pill.hidden = !running;
     const stopBtn = card.querySelector('.mcb-stop');
@@ -717,10 +721,15 @@
 
   function quickItemMarkup(th) {
     const running = isThreadRunning(th);
+    // 行首单槽位：运行态由高对比转圈独占，不再与蓝色引擎图标/小蓝点叠加；引擎来源以小微标挂在右侧运行胶囊前。
+    const lead = running
+      ? '<span class="mcb-run-slot" title="正在运行"><i class="spin-ring"></i></span>'
+      : '<span class="mcb-row-engine">' + hostIcon(th.engine) + '</span>';
+    const engMini = running ? '<span class="mcb-row-engine is-mini">' + hostIcon(th.engine) + '</span>' : '';
     return '<button type="button" class="mcb-ghost-item" data-ghost-add="' + hostEscape(th.id) + '">' +
-      '<span class="mcb-row-dot' + (running ? ' is-running' : '') + '"></span>' +
-      '<span class="mcb-row-engine">' + hostIcon(th.engine) + '</span>' +
+      lead +
       '<span class="mcb-ghost-title">' + hostEscape(th.title || th.id) + '</span>' +
+      engMini +
       '<span class="mcb-ghost-tag' + (running ? ' is-running' : '') + '">' + (running ? '运行中' : '加入') + '</span>' +
       '</button>';
   }

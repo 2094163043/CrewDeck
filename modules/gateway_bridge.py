@@ -28,11 +28,11 @@ from .config import DATA_DIR, ENGINE_SPECS, HOME_DIR, resolve_effective_exit_id
 from .pi_model_catalog import build_pi_model_entry, pi_model_efforts
 
 PANEL = 'http://127.0.0.1:18788'
-PANEL_HOST = ''
-MAGPIE = 'http://127.0.0.1:3430/v1'
-SUB2API_ADMIN_USER = ''
-SUB_LOCAL = 'http://127.0.0.1:8080/v1'
-SUB_PUBLIC = ''
+PANEL_HOST = os.environ.get('HUB_PANEL_HOST', 'panel.example.com')
+MAGPIE = os.environ.get('HUB_MAGPIE_URL', 'http://127.0.0.1:3430/v1')
+SUB2API_ADMIN_USER = os.environ.get('HUB_SUB2API_ADMIN_USER', '')
+SUB_LOCAL = os.environ.get('HUB_SUB2API_LOCAL_URL', 'http://127.0.0.1:8080/v1')
+SUB_PUBLIC = os.environ.get('HUB_SUB2API_PUBLIC_URL', 'https://api.example.com/v1')
 # 默认不启用任何通用本机网关，避免升级后自动探测现网机器的开放端口。
 DEFAULT_GENERIC_LOCAL_GATEWAYS = ()
 BINDINGS = 'engine_account_gateway_bindings_v1'
@@ -713,8 +713,7 @@ def _write_config(engine, account, row):
         try:
             tmp.write(_config(engine, row))
             tmp.flush()
-            if hasattr(os, 'fchmod'):
-                os.fchmod(tmp.fileno(), 0o600)
+            os.fchmod(tmp.fileno(), 0o600)
             os.fsync(tmp.fileno())
             os.replace(tmp.name, path)
         finally:
@@ -1063,9 +1062,7 @@ def _panel_cookie():
         return ''
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(fd)
-        posix_owner_ok = (os.name != 'posix' or not hasattr(os, 'geteuid')
-                          or info.st_uid == os.geteuid())
-        if not stat.S_ISREG(info.st_mode) or not posix_owner_ok or (os.name == 'posix' and info.st_mode & 0o077):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise PanelError('面板会话文件权限无效')
         cookie = stream.read(4097).decode('ascii').strip()
         if not cookie.isprintable() or len(cookie) > 4096:

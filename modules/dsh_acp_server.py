@@ -642,6 +642,13 @@ async def _run_pooled(*, pool, key, open_connection, run, acc, control, register
                     control.send_native = None
                 if conn is not None:
                     if healthy and reuse_pool and (stop_event is None or not stop_event.is_set()):
+                        # 归还温热连接前封口本轮上下文，标记失败不得影响连接复用。
+                        turn_ctx = getattr(conn, 'turn_ctx', None)
+                        if turn_ctx is not None:
+                            try:
+                                turn_ctx.mark_ended()
+                            except Exception:
+                                pass
                         await pool.put(key, conn)
                     else:
                         await conn.aclose()

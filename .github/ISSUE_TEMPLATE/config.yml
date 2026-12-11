@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: Full Documentation / 完整使用文档
-    url: https://github.com/2094163043/tail-ai-hub/blob/main/docs/GUIDE_zh_CN.md
+    url: https://github.com/2094163043/CrewDeck/blob/main/docs/GUIDE_zh_CN.md
     about: Read CLI setup, VPS 3-step deployment, and troubleshooting guides / 查看 CLI 接入、VPS 3 步部署与常见问题
   - name: Report a Security Vulnerability / 反馈安全漏洞
-    url: https://github.com/2094163043/tail-ai-hub/security/advisories/new
+    url: https://github.com/2094163043/CrewDeck/security/advisories/new
     about: Privately report security issues / 请通过私密通道提交安全漏洞

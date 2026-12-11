@@ -15,25 +15,6 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _reexec_with_preferred_python() -> None:
-    """按仓库虚拟环境、显式环境变量、当前虚拟环境的顺序选择解释器。"""
-    candidates = [PROJECT_ROOT / '.venv/bin/python']
-    for env_name in ('TAILAI_PYTHON', 'VIRTUAL_ENV'):
-        value = os.environ.get(env_name, '').strip()
-        if value:
-            candidates.append(Path(value) / 'bin/python' if env_name == 'VIRTUAL_ENV' else Path(value))
-    for candidate in candidates:
-        if not candidate.is_file() or not os.access(candidate, os.X_OK):
-            continue
-        if os.path.realpath(candidate) == os.path.realpath(sys.executable):
-            return
-        os.execv(str(candidate), [str(candidate), str(Path(__file__).resolve()), *sys.argv[1:]])
-
-
-_reexec_with_preferred_python()
-
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 

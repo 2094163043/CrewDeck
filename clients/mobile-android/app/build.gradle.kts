@@ -16,8 +16,8 @@ android {
         applicationId = "dev.tailai.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("APP_VERSION_CODE") as String?)?.toIntOrNull() ?: 10000
-        versionName = project.findProperty("APP_VERSION")?.toString() ?: "1.0.0"
+        versionCode = (project.findProperty("APP_VERSION_CODE") as String?)?.toIntOrNull() ?: 10100
+        versionName = project.findProperty("APP_VERSION")?.toString() ?: "1.1.0"
     }
 
     signingConfigs {

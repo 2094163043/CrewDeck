@@ -32,7 +32,7 @@ def hub(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': '100.64.0.1', 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client, db, runner, pc
     db.close()

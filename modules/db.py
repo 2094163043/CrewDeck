@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import socket
 import threading
 import time
 import uuid
@@ -209,6 +210,10 @@ _CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
 def _app_tz():
     return config.get_timezone()
 _SUBAGENT_USAGE_FIELDS = (*_USAGE_TOKEN_FIELDS, 'cost_usd')
+# 消息终态集合：阻止已结束消息继续派生子代理或恢复运行态。
+_TERMINAL_MESSAGE_STATUSES = frozenset({'done', 'error', 'cancelled', 'interrupted', 'failed'})
+# 子代理中断态集合：取消与中断后均禁止运行时字段回写。
+_INTERRUPTED_SUBAGENT_STATUSES = frozenset({'cancelled', 'interrupted'})
 # 进程内缓存旧子代理记录的 token 估算，避免每次用量查询重复解析 25MB 历史 tool_events_json。
 _LEGACY_SUBAGENT_USAGE_CACHE: dict[tuple[str, float], tuple[int, int, int, int]] = {}
 _LEGACY_USAGE_CACHE_LOCK = threading.Lock()
@@ -221,6 +226,74 @@ def _json_value(raw, default):
     except (ValueError, TypeError, RecursionError):
         return default
     return value if isinstance(value, type(default)) else default
+
+
+def _read_proc_stat_info(pid: int) -> tuple[str, int] | None:
+    """读取本机 proc 进程状态与启动节拍，兼容进程名中的括号和空格。"""
+    stat_path = Path(f'/proc/{pid}/stat')
+    try:
+        if not stat_path.exists():
+            return None
+        raw = stat_path.read_text(encoding='utf-8', errors='replace')
+    except (OSError, UnicodeError):
+        return None
+    # 进程名 comm 可能含括号，只能从右侧最后一个括号开始拆分字段。
+    comm_end = raw.rfind(')')
+    if comm_end < 0:
+        return None
+    fields = raw[comm_end + 1:].split()
+    if len(fields) < 20 or len(fields[0]) != 1:
+        return None
+    try:
+        starttime = int(fields[19])
+    except ValueError:
+        return None
+    if starttime <= 0:
+        return None
+    return fields[0], starttime
+
+
+def _is_local_runner_alive(stage_metrics: Any) -> bool | None:
+    """校验本机 runner 进程活性，证据不足时返回 None 以避免误回收。"""
+    if not isinstance(stage_metrics, dict):
+        return None
+    pid = stage_metrics.get('runner_pid')
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    host = str(stage_metrics.get('runner_host') or '').strip()
+    if host and host != socket.gethostname():
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # 无权限发送信号仍说明进程存在，继续用 proc 信息识别僵尸和 PID 复用。
+        pass
+    except (OSError, OverflowError):
+        return None
+    if Path('/proc').is_dir():
+        stat_info = _read_proc_stat_info(pid)
+        if stat_info is None:
+            # proc 目录仍在但 stat 不可读时保持保守，只有进程目录消失才判定死亡。
+            return False if not Path(f'/proc/{pid}').exists() else None
+        state, starttime = stat_info
+        if state == 'Z':
+            return False
+        expected_ticks = stage_metrics.get('runner_start_ticks')
+        if (not isinstance(expected_ticks, bool) and isinstance(expected_ticks, int)
+                and expected_ticks > 0):
+            if expected_ticks != starttime:
+                return False
+        else:
+            # 旧记录没有启动节拍时，空 cmdline 可作为进程已退出的补充证据。
+            try:
+                cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+            except OSError:
+                cmdline = None
+            if cmdline == b'':
+                return False
+    return True
 
 
 def _legacy_usage_cache_key(row):
@@ -1090,6 +1163,181 @@ class HubDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_proactive_dots_runs_task ON proactive_dots_runs(task_id, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_proactive_dots_due ON proactive_dots_tasks(enabled, next_run_at);
+
+                -- 跨会话零耗接力规则：目标会话等待一组上游会话结束后自动交接。
+                CREATE TABLE IF NOT EXISTS thread_relays (
+                    id TEXT PRIMARY KEY,
+                    target_thread_id TEXT NOT NULL,
+                    watch_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+                    completed_ids_json TEXT NOT NULL DEFAULT '[]',
+                    failed_ids_json TEXT NOT NULL DEFAULT '[]',
+                    trigger_on TEXT NOT NULL DEFAULT 'done',
+                    auto_accept_recommended INTEGER NOT NULL DEFAULT 0,
+                    prompt TEXT NOT NULL DEFAULT '',
+                    handoff_mode TEXT NOT NULL DEFAULT 'summary',
+                    status TEXT NOT NULL DEFAULT 'waiting',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    lease_instance_id TEXT NOT NULL DEFAULT '',
+                    lease_until REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    triggered_at REAL NOT NULL DEFAULT 0
+                );
+                -- 部分索引：仅加速等待中的接力规则扫描（侧栏徽标与上游结果回收）。
+                CREATE INDEX IF NOT EXISTS idx_thread_relays_waiting ON thread_relays(status, updated_at) WHERE status = 'waiting';
+                CREATE INDEX IF NOT EXISTS idx_thread_relays_target ON thread_relays(target_thread_id, status);
+
+                -- 长任务精细提醒配置：每会话一行，记录推送与超时阈值及已通知水位。
+                CREATE TABLE IF NOT EXISTS thread_reminders (
+                    thread_id TEXT PRIMARY KEY,
+                    push_when_done INTEGER NOT NULL DEFAULT 0,
+                    long_task_threshold_min INTEGER NOT NULL DEFAULT 0,
+                    question_timeout_min INTEGER NOT NULL DEFAULT 0,
+                    last_long_notified_msg_id INTEGER NOT NULL DEFAULT 0,
+                    last_question_notified_key TEXT NOT NULL DEFAULT '',
+                    lease_instance_id TEXT NOT NULL DEFAULT '',
+                    lease_until REAL NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+
+                -- ===================== Dot/Muse 个人管家层：7 张独立增量表 =====================
+
+                -- 长期记忆：跨会话沉淀的用户偏好与事实，scope 区分全局/项目维度。
+                CREATE TABLE IF NOT EXISTS user_memories (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    scope_id TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'preference',
+                    title TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    source_thread_id TEXT NOT NULL DEFAULT '',
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    use_count INTEGER NOT NULL DEFAULT 0,
+                    last_used_at REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_memories_scope ON user_memories(scope, scope_id, enabled, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_user_memories_enabled ON user_memories(enabled, pinned DESC, updated_at DESC);
+
+                -- 高危动作审批：pending → approved/rejected → executed/expired 的完整审计链。
+                CREATE TABLE IF NOT EXISTS action_approvals (
+                    id TEXT PRIMARY KEY,
+                    short_code TEXT NOT NULL DEFAULT '',
+                    thread_id TEXT NOT NULL DEFAULT '',
+                    space_id TEXT NOT NULL DEFAULT '',
+                    source_kind TEXT NOT NULL DEFAULT 'chat',
+                    action_type TEXT NOT NULL,
+                    risk_level TEXT NOT NULL DEFAULT 'high',
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    decision_channel TEXT NOT NULL DEFAULT '',
+                    decision_note TEXT NOT NULL DEFAULT '',
+                    decided_at REAL NOT NULL DEFAULT 0,
+                    executed_at REAL NOT NULL DEFAULT 0,
+                    result_summary TEXT NOT NULL DEFAULT '',
+                    expires_at REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_action_approvals_status ON action_approvals(status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_action_approvals_short_code ON action_approvals(short_code);
+                CREATE INDEX IF NOT EXISTS idx_action_approvals_space ON action_approvals(space_id, status, created_at DESC);
+
+                -- 空间：个人管家的工作台容器，聚合卡片与绑定的会话。
+                CREATE TABLE IF NOT EXISTS spaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    icon TEXT NOT NULL DEFAULT 'compass',
+                    color_token TEXT NOT NULL DEFAULT 'blue',
+                    description TEXT NOT NULL DEFAULT '',
+                    goal TEXT NOT NULL DEFAULT '',
+                    workspace_dir TEXT NOT NULL DEFAULT '',
+                    default_engine TEXT NOT NULL DEFAULT '',
+                    default_model TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                -- 空间卡片：空间内的状态/速记/清单等展示单元。
+                CREATE TABLE IF NOT EXISTS space_cards (
+                    id TEXT PRIMARY KEY,
+                    space_id TEXT NOT NULL,
+                    card_type TEXT NOT NULL DEFAULT 'status',
+                    title TEXT NOT NULL,
+                    subtitle TEXT NOT NULL DEFAULT '',
+                    data_json TEXT NOT NULL DEFAULT '{}',
+                    refresh_source TEXT NOT NULL DEFAULT 'manual',
+                    refresh_ref_id TEXT NOT NULL DEFAULT '',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    last_refreshed_at REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_cards_space ON space_cards(space_id, pinned DESC, sort_order);
+
+                -- 空间-会话绑定：多对多关联，删除空间或会话时各自联动清理。
+                CREATE TABLE IF NOT EXISTS space_threads (
+                    space_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (space_id, thread_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_threads_thread ON space_threads(thread_id);
+
+                -- 事件触发器：poll 轮询型触发器带租约字段，支持蓝绿双槽原子领取。
+                CREATE TABLE IF NOT EXISTS event_triggers (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    space_id TEXT NOT NULL DEFAULT '',
+                    trigger_type TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    prompt_template TEXT NOT NULL DEFAULT '',
+                    target_thread_id TEXT NOT NULL DEFAULT '',
+                    thread_mode TEXT NOT NULL DEFAULT 'reuse',
+                    engine TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    permission_mode TEXT NOT NULL DEFAULT 'plan',
+                    require_approval_for_writes INTEGER NOT NULL DEFAULT 1,
+                    poll_interval_sec INTEGER NOT NULL DEFAULT 300,
+                    state_json TEXT NOT NULL DEFAULT '{}',
+                    lease_owner TEXT NOT NULL DEFAULT '',
+                    lease_until REAL NOT NULL DEFAULT 0,
+                    last_checked_at REAL NOT NULL DEFAULT 0,
+                    last_triggered_at REAL NOT NULL DEFAULT 0,
+                    last_status TEXT NOT NULL DEFAULT 'idle',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_event_triggers_due ON event_triggers(enabled, trigger_type, lease_until);
+                CREATE INDEX IF NOT EXISTS idx_event_triggers_space ON event_triggers(space_id, enabled);
+
+                -- 事件执行记录：每次触发留下的运行轨迹，便于审计与排障。
+                CREATE TABLE IF NOT EXISTS event_runs (
+                    id TEXT PRIMARY KEY,
+                    trigger_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'triggered',
+                    event_summary TEXT NOT NULL DEFAULT '',
+                    payload_excerpt TEXT NOT NULL DEFAULT '',
+                    thread_id TEXT NOT NULL DEFAULT '',
+                    approval_id TEXT NOT NULL DEFAULT '',
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    finished_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_event_runs_trigger ON event_runs(trigger_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_event_runs_created ON event_runs(created_at);
                 """
             )
             # 两个槽同时启动时串行检查与补列，防止重复迁移。
@@ -1120,7 +1368,12 @@ class HubDatabase:
                     'title_source': "TEXT NOT NULL DEFAULT ''",
                     'fork_message_id': 'INTEGER', 'last_status': "TEXT NOT NULL DEFAULT 'idle'",
                     'last_started_at': 'REAL NOT NULL DEFAULT 0.0', 'last_done_at': 'REAL NOT NULL DEFAULT 0.0',
-                    'last_duration_ms': 'INTEGER NOT NULL DEFAULT 0', 'unread_done': 'INTEGER NOT NULL DEFAULT 0'}.items():
+                    'last_duration_ms': 'INTEGER NOT NULL DEFAULT 0', 'unread_done': 'INTEGER NOT NULL DEFAULT 0',
+                    # 体验升级第 1 波：暂搁（0=未暂搁，-1=无限期，>0=到期 Unix 秒）、
+                    # 最近引擎历史（保序去重，最多 4 个）与最近一轮变更文件（相对路径 JSON 数组）。
+                    'snooze_until': 'REAL NOT NULL DEFAULT 0',
+                    'engine_history_json': "TEXT NOT NULL DEFAULT '[]'",
+                    'last_turn_changed_files_json': "TEXT NOT NULL DEFAULT '[]'"}.items():
                 if name not in thread_cols:
                     conn.execute(f'ALTER TABLE threads ADD COLUMN {name} {definition}')
             existing_cols = {
@@ -1371,6 +1624,43 @@ class HubDatabase:
                 ('thread_model_choice:' + thread_id, json.dumps(patch, ensure_ascii=False), time.time()))
 
     @staticmethod
+    def _parse_rel_path_list(raw) -> list[str]:
+        """把 JSON 数组列解析为去空的相对路径字符串列表，非法内容安全回退为空列表。"""
+        try:
+            data = json.loads(raw) if isinstance(raw, str) and raw.strip() else []
+        except (ValueError, TypeError, RecursionError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, str) and item.strip()]
+
+    @staticmethod
+    def _decorate_thread_record(d: dict[str, Any]) -> dict[str, Any]:
+        """解析暂搁、引擎历史与最近一轮变更文件列，输出前端可直接消费的派生字段。
+
+        派生字段只读不落库：snooze_until/is_snoozed 按当前时间即时判定；
+        engine_history 为空时安全回退到 preferred_engine，保证旧库与旧测试不破坏。
+        """
+        raw_snooze = d.pop('snooze_until', 0)
+        try:
+            snooze_until = float(raw_snooze)
+        except (TypeError, ValueError, OverflowError):
+            snooze_until = 0.0
+        if not math.isfinite(snooze_until):
+            snooze_until = 0.0
+        d['snooze_until'] = snooze_until
+        # -1 表示无限期暂搁；>0 时只有到期时刻仍在未来才算暂搁中。
+        d['is_snoozed'] = bool(snooze_until < 0 or snooze_until > time.time())
+        engine_history = HubDatabase._parse_rel_path_list(d.pop('engine_history_json', None))
+        engine_history = [str(item) for item in engine_history if str(item).strip()]
+        if not engine_history:
+            preferred = str(d.get('preferred_engine') or '').strip()
+            engine_history = [preferred] if preferred else []
+        d['engine_history'] = engine_history
+        d['last_turn_changed_files'] = HubDatabase._parse_rel_path_list(d.pop('last_turn_changed_files_json', None))
+        return d
+
+    @staticmethod
     def _row_to_thread(row: sqlite3.Row) -> dict[str, Any]:
         d = HubDatabase._unpack_thread_choice(dict(row))
         try:
@@ -1379,7 +1669,7 @@ class HubDatabase:
             d["engine_sessions"] = {}
         d["pinned"] = bool(d.get("pinned"))
         d.setdefault('title_source', '')
-        return d
+        return HubDatabase._decorate_thread_record(d)
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
@@ -1582,7 +1872,8 @@ class HubDatabase:
             SELECT t.id, t.title, t.title_source, t.workspace_dir, t.preferred_engine,
                    t.preferred_model, t.preferred_effort, t.preferred_exit, t.permission_mode,
                    t.pinned, t.created_at, t.updated_at, t.parent_thread_id, t.fork_message_id,
-                   t.last_status, t.last_started_at, t.last_done_at, t.last_duration_ms, t.unread_done
+                   t.last_status, t.last_started_at, t.last_done_at, t.last_duration_ms, t.unread_done,
+                   t.snooze_until, t.engine_history_json, t.last_turn_changed_files_json
             FROM threads t
             ORDER BY t.pinned DESC, t.updated_at DESC
             LIMIT ?
@@ -1595,6 +1886,15 @@ class HubDatabase:
             FROM messages m
             INNER JOIN top_threads tt ON tt.id = m.thread_id
             GROUP BY m.thread_id
+        ),
+        -- 首条用户消息：候选列表前置“工作摘要”取材。单条聚合 SQL 复用
+        -- idx_messages_thread_id(thread_id, id)，MIN(id) 走索引无 N+1 回表。
+        first_user AS (
+            SELECT m.thread_id, MIN(m.id) AS first_user_msg_id
+            FROM messages m
+            INNER JOIN top_threads tt ON tt.id = m.thread_id
+            WHERE m.role = 'user' AND m.inherited = 0
+            GROUP BY m.thread_id
         )
         SELECT tt.*, c.value_json AS _model_choice,
                COALESCE(ms.message_count, 0) AS message_count,
@@ -1604,13 +1904,34 @@ class HubDatabase:
                lm.status AS _lm_status,
                lm.error_text AS _lm_error_text,
                substr(lm.content, 1, 200) AS _lm_head,
-               substr(lm.content, -500) AS _lm_tail
+               substr(lm.content, -500) AS _lm_tail,
+               substr(fum.content, 1, 240) AS _fu_head
         FROM top_threads tt
         LEFT JOIN settings c ON c.key='thread_model_choice:'||tt.id
         LEFT JOIN msg_stats ms ON ms.thread_id = tt.id
         LEFT JOIN messages lm ON lm.id = ms.last_msg_id
+        LEFT JOIN first_user fu ON fu.thread_id = tt.id
+        LEFT JOIN messages fum ON fum.id = fu.first_user_msg_id
         ORDER BY tt.pinned DESC, tt.updated_at DESC
     """
+
+    @staticmethod
+    def _clean_first_user_head(raw: Any) -> str:
+        """把首条用户消息片段清洗为候选前置“工作摘要”：折叠空白、去装饰前缀并截断 150 字。
+
+        SQL 侧只取 substr(content, 1, 240)，这里折叠多余空白与换行、剥掉开头的
+        Markdown 装饰符号（#、>、-、*、+ 与空白），最多保留 150 字并附省略号；
+        没有用户消息（无消息或仅助手消息）时返回空串。
+        """
+        text = ' '.join(str(raw or '').split())
+        if not text:
+            return ''
+        text = re.sub(r'^[\s#>\-*+]+', '', text).strip()
+        if not text:
+            return ''
+        if len(text) > 150:
+            text = text[:150] + '…'
+        return text
 
     def list_threads_with_last_messages(self, limit: int = 100) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         """单次聚合查询返回会话列表与末条消息片段，供侧栏与待办归类共享，消除重复回表。"""
@@ -1626,8 +1947,12 @@ class HubDatabase:
             lm_error = item.pop('_lm_error_text', None)
             lm_head = item.pop('_lm_head', None)
             lm_tail = item.pop('_lm_tail', None)
+            fu_head = item.pop('_fu_head', None)
             item['pinned'] = bool(item.get('pinned'))
             item.setdefault('title_source', '')
+            self._decorate_thread_record(item)
+            # 首条用户消息摘要：零模型开销的候选前置简述，无用户消息时为空串。
+            item['first_user_head'] = self._clean_first_user_head(fu_head)
             if lm_id is not None:
                 last_messages[item['id']] = {
                     'id': lm_id,
@@ -1738,10 +2063,214 @@ class HubDatabase:
                 deleted = cur.rowcount > 0
                 if deleted:
                     conn.execute("DELETE FROM settings WHERE key=?", ('thread_model_choice:' + thread_id,))
+                    # 会话删除后同步清理：该会话作为目标仍在等待的接力规则，以及其精细提醒配置行。
+                    conn.execute("DELETE FROM thread_relays WHERE target_thread_id=? AND status='waiting'", (thread_id,))
+                    conn.execute("DELETE FROM thread_reminders WHERE thread_id=?", (thread_id,))
+                    # Dot/Muse 空间绑定联动清理：仅解除绑定关系，不动记忆与审批审计记录。
+                    conn.execute("DELETE FROM space_threads WHERE thread_id=?", (thread_id,))
             if deleted:
                 self._after_write(thread_id=thread_id, affects_list=True, affects_usage=True)
                 self.clear_manual_confirm(thread_id)
             return deleted
+
+    def set_thread_snooze(self, thread_id: str, snooze_until: float) -> dict[str, Any] | None:
+        """设置会话暂搁到期时刻；0=取消暂搁，-1=无限期，>0=到期 Unix 秒。
+
+        刻意不刷新 updated_at：暂搁是整理动作，不应把会话顶到列表最前。
+        """
+        try:
+            value = float(snooze_until)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError('snooze_until 必须是数值') from exc
+        if not math.isfinite(value):
+            raise ValueError('snooze_until 必须是有限数值')
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                changed = conn.execute('UPDATE threads SET snooze_until=? WHERE id=?',
+                                       (value, thread_id)).rowcount
+                if not changed:
+                    return None
+                row = conn.execute(self._thread_query + ' WHERE t.id=?', (thread_id,)).fetchone()
+                updated = self._row_to_thread(row) if row else None
+            self._after_write(thread_id=thread_id, affects_list=True)
+            return updated
+
+    def record_thread_engine(self, thread_id: str, engine: str, max_items: int = 4) -> list[str]:
+        """记录会话使用过的引擎：保序去重、最新在末尾，仅保留最近 max_items 个。
+
+        重复记录同一引擎只移动位置不产生重复项（幂等）；不刷新 updated_at。
+        """
+        name = str(engine or '').strip()
+        limit = max(1, int(max_items) if isinstance(max_items, (int, float)) else 4)
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute('SELECT engine_history_json FROM threads WHERE id=?', (thread_id,)).fetchone()
+                if row is None:
+                    return []
+                history = [item for item in self._parse_rel_path_list(row['engine_history_json'])
+                           if isinstance(item, str)]
+                if name:
+                    if name in history:
+                        history.remove(name)
+                    history.append(name)
+                    history = history[-limit:]
+                    conn.execute('UPDATE threads SET engine_history_json=? WHERE id=?',
+                                 (json.dumps(history, ensure_ascii=False), thread_id))
+            self._after_write(thread_id=thread_id)
+            return history
+
+    def save_thread_turn_changed_files(self, thread_id: str, files: list[str], max_items: int = 200) -> list[str]:
+        """规范化去重保存最近一轮涉及的相对文件路径；不刷新 updated_at。
+
+        规范化仅做保守清洗：统一 POSIX 分隔符、去除 ./ 前缀与首尾空白，
+        丢弃空串、绝对路径与包含 .. 的越界项；超出 max_items 时按原始顺序保留前 N 个。
+        """
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in files if isinstance(files, (list, tuple)) else []:
+            if not isinstance(item, str):
+                continue
+            rel = item.strip().replace('\\', '/')
+            while rel.startswith('./'):
+                rel = rel[2:]
+            if not rel or rel.startswith('/') or rel == '..' or '/../' in f'/{rel}/' or rel in seen:
+                continue
+            rel = rel.strip('/')
+            if not rel or rel in seen:
+                continue
+            seen.add(rel)
+            cleaned.append(rel)
+        cleaned = cleaned[:max(1, int(max_items) if isinstance(max_items, (int, float)) else 200)]
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                exists = conn.execute('SELECT 1 FROM threads WHERE id=?', (thread_id,)).fetchone()
+                if exists is not None:
+                    conn.execute('UPDATE threads SET last_turn_changed_files_json=? WHERE id=?',
+                                 (json.dumps(cleaned, ensure_ascii=False), thread_id))
+                else:
+                    return []
+            self._after_write(thread_id=thread_id)
+            return cleaned
+
+    def get_thread_turn_changed_files(self, thread_id: str) -> list[str]:
+        """合并 threads 持久化列表与最新一条有变更子代理消息的 changed_files，返回去重保序列表。
+
+        子代理侧只读取 subagent_runs.changed_files_json 轻量列，不触碰冷表大字段。
+        """
+        with self._lock, self._connect() as conn:
+            row = conn.execute('SELECT last_turn_changed_files_json FROM threads WHERE id=?',
+                               (thread_id,)).fetchone()
+            merged: list[str] = list(self._parse_rel_path_list(row['last_turn_changed_files_json'])) if row else []
+            run_rows = conn.execute("""
+                SELECT changed_files_json FROM subagent_runs
+                WHERE thread_id=? AND coalesce(changed_files_json, '') NOT IN ('', '[]')
+                  AND json_valid(changed_files_json)
+                  AND message_id=(SELECT MAX(message_id) FROM subagent_runs
+                                  WHERE thread_id=? AND coalesce(changed_files_json, '') NOT IN ('', '[]'))
+                ORDER BY created_at ASC, id ASC
+            """, (thread_id, thread_id)).fetchall()
+        for run_row in run_rows:
+            merged.extend(self._parse_rel_path_list(run_row['changed_files_json']))
+        seen: set[str] = set()
+        out: list[str] = []
+        for path in merged:
+            rel = str(path).strip()
+            if rel and rel not in seen:
+                seen.add(rel)
+                out.append(rel)
+        return out
+
+    def list_thread_subagent_tree(self, thread_id: str, limit: int = 80) -> dict[str, Any]:
+        """整会话子代理谱系树：按 parent_run_id 组装嵌套结构，供右侧概览抽屉展示。
+
+        只读取 subagent_runs 主表轻量列（严禁触碰 subagent_run_blobs 大字段），
+        账号/费用/用量从 stage_metrics_json 解析；返回 nodes（扁平索引）+ roots
+        （嵌套树）+ stats（状态计数），保证毫秒级响应。
+        """
+        try:
+            safe_limit = max(1, min(int(limit), 400))
+        except (TypeError, ValueError, OverflowError):
+            safe_limit = 80
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("""
+                SELECT id, message_id, parent_run_id, root_run_id, depth, round_index, max_rounds,
+                       task_kind, harness, harness_name, model, effort, status, task, routing_reason,
+                       json_array_length(changed_files_json) AS changed_files_count,
+                       tool_count, duration_ms, input_tokens, output_tokens, cost_usd,
+                       stage_metrics_json, created_at, finished_at
+                FROM subagent_runs WHERE thread_id=?
+                ORDER BY created_at DESC, id DESC LIMIT ?
+            """, (thread_id, safe_limit)).fetchall()
+        # 倒序取最近 N 条后恢复时间正序，保证父节点先于子节点入索引，可一次装配。
+        rows = list(reversed(rows))
+        nodes: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            metrics = row['stage_metrics_json']
+            try:
+                stage = json.loads(metrics) if metrics else {}
+            except (ValueError, TypeError, RecursionError):
+                stage = {}
+            if not isinstance(stage, dict):
+                stage = {}
+            try:
+                cost_usd = float(stage.get('cost_usd', row['cost_usd']))
+            except (TypeError, ValueError, OverflowError):
+                cost_usd = float(row['cost_usd'] or 0.0)
+            if not math.isfinite(cost_usd):
+                cost_usd = 0.0
+            try:
+                tokens = int(stage.get('tokens', (row['input_tokens'] or 0) + (row['output_tokens'] or 0)))
+            except (TypeError, ValueError, OverflowError):
+                tokens = int((row['input_tokens'] or 0) + (row['output_tokens'] or 0))
+            nodes[row['id']] = {
+                'id': row['id'],
+                'parent_run_id': row['parent_run_id'] or '',
+                'root_run_id': row['root_run_id'] or '',
+                'message_id': int(row['message_id'] or 0),
+                'depth': int(row['depth'] or 1),
+                'round_index': int(row['round_index'] or 1),
+                'max_rounds': int(row['max_rounds'] or 3),
+                'task_kind': row['task_kind'] or '',
+                'status': row['status'] or '',
+                'task_preview': (row['task'] or '')[:160],
+                'harness': row['harness'] or '',
+                'harness_name': row['harness_name'] or '',
+                'model': row['model'] or '',
+                'effort': row['effort'] or '',
+                'account_id': str(stage.get('account_id') or ''),
+                'account_label': str(stage.get('account_label') or ''),
+                'cost_usd': cost_usd,
+                'tokens': tokens,
+                'changed_files_count': int(row['changed_files_count'] or 0),
+                'tool_count': int(row['tool_count'] or 0),
+                'duration_ms': int(row['duration_ms'] or 0),
+                'created_at': float(row['created_at'] or 0.0),
+                'finished_at': float(row['finished_at'] or 0.0),
+                'children': [],
+            }
+        roots: list[dict[str, Any]] = []
+        for row in rows:
+            node = nodes[row['id']]
+            parent = nodes.get(node['parent_run_id']) if node['parent_run_id'] else None
+            if parent is not None:
+                parent['children'].append(node)
+            else:
+                roots.append(node)
+        stats = {'total': len(nodes), 'running': 0, 'done': 0, 'error': 0, 'cancelled': 0}
+        for node in nodes.values():
+            status = node['status']
+            if status == 'running':
+                stats['running'] += 1
+            elif status == 'done':
+                stats['done'] += 1
+            elif status in ('error', 'failed'):
+                stats['error'] += 1
+            elif status in ('cancelled', 'interrupted'):
+                stats['cancelled'] += 1
+        return {'nodes': nodes, 'roots': roots, 'stats': stats}
 
     def capture_workspace(self, message_id, work):
         try:
@@ -1827,14 +2356,39 @@ class HubDatabase:
                             harness='', harness_name='', model='', effort='', permission_mode='auto',
                             exit_id='', workspace_dir='', task='', root_run_id='', resumed_from_run_id='',
                             round_index=1, max_rounds=3, task_kind='implement', allowed_paths=None, routing_reason='',
-                            stage_metrics: dict | None = None) -> dict:
+                            stage_metrics: dict | None = None, require_active_parent: bool = False) -> dict | None:
         now = time.time()
         run_id = run_id or f'sa_{uuid.uuid4().hex[:12]}'
         # 仅接受非空 dict，异常入参直接落空对象，避免序列化出非法 JSON。
         stage_json = json.dumps(stage_metrics, ensure_ascii=False) if isinstance(stage_metrics, dict) and stage_metrics else '{}'
         with self._lock:
-            self._before_write()
             with self._connect() as conn:
+                # 生产调用显式开启严格校验；默认关闭以兼容既有独立调用和历史测试夹具。
+                strict_parent = bool(
+                    require_active_parent
+                    and str(thread_id or '').strip()
+                    and int(message_id or 0) > 0
+                )
+                if strict_parent:
+                    # 先取得写锁再校验，确保消息、父运行与插入操作处于同一事务。
+                    if not conn.in_transaction:
+                        conn.execute('BEGIN IMMEDIATE')
+                    message = conn.execute(
+                        'SELECT status FROM messages WHERE id=? AND thread_id=?',
+                        (int(message_id or 0), thread_id),
+                    ).fetchone()
+                    if not message or (message['status'] or '') in _TERMINAL_MESSAGE_STATUSES:
+                        return None
+                    parent_id = str(parent_run_id or '').strip()
+                    if parent_id:
+                        parent = conn.execute(
+                            'SELECT status FROM subagent_runs WHERE id=?',
+                            (parent_id,),
+                        ).fetchone()
+                        # 父运行已完成仍可继续派发二级盲审，仅取消或中断禁止再派生。
+                        if not parent or (parent['status'] or '') in _INTERRUPTED_SUBAGENT_STATUSES:
+                            return None
+                self._before_write()
                 conn.execute('INSERT INTO subagent_runs (id,thread_id,message_id,parent_run_id,depth,harness,'
                              'harness_name,model,effort,permission_mode,exit_id,workspace_dir,task,created_at,updated_at,'
                              'root_run_id,resumed_from_run_id,round_index,max_rounds,task_kind,allowed_paths_json,routing_reason,'
@@ -1871,11 +2425,32 @@ class HubDatabase:
             return self.get_subagent_run(run_id)
         now = time.time()
         with self._lock:
-            self._before_write()
             with self._connect() as conn:
                 current = conn.execute(self._run_detail_sql + ' WHERE r.id=?', (run_id,)).fetchone()
                 if not current:
                     return None
+
+                current_status = current['status'] or ''
+                attempted_status = values.get('status')
+                # 已取消或中断的记录只允许保留终态元数据，禁止恢复运行态或续写执行过程。
+                if current_status in _INTERRUPTED_SUBAGENT_STATUSES and (
+                    attempted_status in {'running', 'done', 'error', 'failed'}
+                    or any(key in fields for key in ('content', 'thinking', 'tool_events'))
+                ):
+                    return self._run_record(current)
+
+                run_thread_id = str(current['thread_id'] or '').strip()
+                run_message_id = int(current['message_id'] or 0)
+                if run_thread_id and run_message_id > 0:
+                    message_exists = conn.execute(
+                        'SELECT 1 FROM messages WHERE id=? AND thread_id=?',
+                        (run_message_id, run_thread_id),
+                    ).fetchone() is not None
+                    # 消息被截断或删除后，仅允许明确的终态收口，拒绝心跳把孤儿运行重新激活。
+                    if not message_exists and attempted_status not in _TERMINAL_MESSAGE_STATUSES:
+                        return None
+
+                self._before_write()
 
                 def effective_blob(name):
                     main_value = current[name]
@@ -1939,6 +2514,51 @@ class HubDatabase:
                 sql += ' WHERE thread_id=? AND message_id=? AND status="running"'
                 params.extend((thread_id, message_id))
                 changed = conn.execute(sql, params).rowcount
+            if changed:
+                self._after_write(affects_list=False, affects_usage=False, thread_id=thread_id)
+            return changed
+
+    def reap_dead_subagent_runs(
+        self,
+        thread_id: str,
+        message_id: int | None = None,
+        *,
+        error_text: str = '子代理进程已提前退出或被外部终止，未完成收口',
+    ) -> int:
+        """仅回收有明确死亡证据的本机子代理进程，避免误伤存活或跨主机记录。"""
+        with self._lock:
+            with self._connect() as conn:
+                if message_id is not None:
+                    rows = conn.execute(
+                        "SELECT id, stage_metrics_json FROM subagent_runs "
+                        "WHERE thread_id=? AND message_id=? AND status='running'",
+                        (thread_id, message_id),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT id, stage_metrics_json FROM subagent_runs "
+                        "WHERE thread_id=? AND status='running'",
+                        (thread_id,),
+                    ).fetchall()
+                if not rows:
+                    return 0
+                dead_ids = []
+                for row in rows:
+                    stage_metrics = _json_value(row['stage_metrics_json'], {})
+                    if _is_local_runner_alive(stage_metrics) is False:
+                        dead_ids.append(row['id'])
+                if not dead_ids:
+                    return 0
+                now = time.time()
+                self._before_write()
+                conn.execute('BEGIN IMMEDIATE')
+                placeholders = ','.join('?' for _ in dead_ids)
+                changed = conn.execute(
+                    "UPDATE subagent_runs SET status='interrupted', updated_at=?, finished_at=?, "
+                    "error_text=CASE WHEN COALESCE(error_text, '') = '' THEN ? ELSE error_text END "
+                    f"WHERE status='running' AND id IN ({placeholders})",
+                    (now, now, error_text, *dead_ids),
+                ).rowcount
             if changed:
                 self._after_write(affects_list=False, affects_usage=False, thread_id=thread_id)
             return changed
@@ -2066,6 +2686,62 @@ class HubDatabase:
     def list_subagent_runs_for_message(self, thread_id: str, message_id: int) -> list[dict]:
         with self._lock, self._connect() as conn:
             return self._run_summaries(conn, 'r.thread_id=? AND r.message_id=?', (thread_id, message_id))
+
+    def list_running_subagent_runs_for_message(self, thread_id: str, message_id: int) -> list[dict]:
+        """查询指定消息下仍在运行的子代理，并复用摘要反序列化逻辑。"""
+        with self._lock, self._connect() as conn:
+            return self._run_summaries(
+                conn,
+                'r.thread_id=? AND r.message_id=? AND r.status=?',
+                (thread_id, message_id, 'running'),
+            )
+
+    def list_running_subagent_runs_for_thread(self, thread_id: str) -> list[dict]:
+        """查询指定线程下仍在运行的子代理，并复用摘要反序列化逻辑。"""
+        with self._lock, self._connect() as conn:
+            return self._run_summaries(
+                conn,
+                'r.thread_id=? AND r.status=?',
+                (thread_id, 'running'),
+            )
+
+    def list_running_subagent_runs_from_message(self, thread_id: str, cutoff_message_id: int) -> list[dict]:
+        """查询指定线程从某条消息起仍在运行的子代理。"""
+        with self._lock, self._connect() as conn:
+            return self._run_summaries(
+                conn,
+                'r.thread_id=? AND r.message_id>=? AND r.status=?',
+                (thread_id, cutoff_message_id, 'running'),
+            )
+
+    def is_subagent_upstream_ended(self, thread_id: str, message_id: int, run_id: str = '') -> tuple[bool, str]:
+        """只读判断子代理上游消息或父运行是否已结束。"""
+        normalized_thread_id = str(thread_id or '').strip()
+        normalized_message_id = int(message_id or 0)
+        if not normalized_thread_id or normalized_message_id <= 0:
+            return False, ''
+        normalized_run_id = str(run_id or '').strip()
+        with self._lock, self._connect() as conn:
+            message = conn.execute(
+                'SELECT status FROM messages WHERE id=? AND thread_id=?',
+                (normalized_message_id, normalized_thread_id),
+            ).fetchone()
+            if not message:
+                return True, 'message_deleted'
+            message_status = message['status'] or ''
+            if message_status in _TERMINAL_MESSAGE_STATUSES:
+                return True, f'message_{message_status}'
+            if normalized_run_id:
+                run = conn.execute(
+                    'SELECT status FROM subagent_runs WHERE id=?',
+                    (normalized_run_id,),
+                ).fetchone()
+                if not run:
+                    return True, 'run_deleted'
+                run_status = run['status'] or ''
+                if run_status in _INTERRUPTED_SUBAGENT_STATUSES:
+                    return True, f'run_{run_status}'
+        return False, ''
 
     def get_subagent_run(self, run_id: str, *, include_internal: bool = False) -> dict | None:
         with self._lock, self._connect() as conn:
@@ -3301,3 +3977,1732 @@ class HubDatabase:
                 (float(since_ts),),
             ).fetchall()
             return {str(r["outcome"]): int(r["cnt"]) for r in rows}
+
+    # ===================== 跨会话零耗接力（thread_relays） =====================
+    # 接力触发时机与交接模式的合法取值。
+    RELAY_TRIGGER_ON_VALUES = ('done', 'any_end')
+    RELAY_HANDOFF_MODE_VALUES = ('summary', 'diff_only', 'minimal')
+
+    @staticmethod
+    def _clean_relay_watch_ids(watch_thread_ids: Any) -> list[str]:
+        """清洗上游会话列表：转字符串、去空白、丢弃空串并保序去重。"""
+        if watch_thread_ids is None:
+            return []
+        items = watch_thread_ids if isinstance(watch_thread_ids, (list, tuple, set)) else [watch_thread_ids]
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in items:
+            wid = str(item or '').strip()
+            if wid and wid not in seen:
+                seen.add(wid)
+                out.append(wid)
+        return out
+
+    @staticmethod
+    def _decode_relay_id_list(raw: Any) -> list[str]:
+        """解码 JSON 存储的会话 ID 列表；脏数据按空列表兜底。"""
+        if raw is None or raw == '':
+            return []
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return HubDatabase._clean_relay_watch_ids(data)
+
+    @staticmethod
+    def _row_to_thread_relay(row: sqlite3.Row) -> dict[str, Any]:
+        """将接力规则行转换为标准字典：JSON 列解码为列表、布尔列转 bool。"""
+        d = dict(row)
+        d['watch_thread_ids'] = HubDatabase._decode_relay_id_list(d.pop('watch_thread_ids_json', '[]'))
+        d['completed_ids'] = HubDatabase._decode_relay_id_list(d.pop('completed_ids_json', '[]'))
+        d['failed_ids'] = HubDatabase._decode_relay_id_list(d.pop('failed_ids_json', '[]'))
+        d['auto_accept_recommended'] = bool(d.get('auto_accept_recommended'))
+        return d
+
+    def _waiting_relay_edges(self, conn: sqlite3.Connection) -> list[tuple[str, str, list[str]]]:
+        """读取全部 waiting 接力规则的依赖边：(relay_id, target, watch_ids)。"""
+        rows = conn.execute(
+            "SELECT id, target_thread_id, watch_thread_ids_json FROM thread_relays WHERE status = 'waiting'"
+        ).fetchall()
+        return [
+            (str(r['id']), str(r['target_thread_id']), self._decode_relay_id_list(r['watch_thread_ids_json']))
+            for r in rows
+        ]
+
+    @staticmethod
+    def _relay_cycle_detected(
+        edges: list[tuple[str, str, list[str]]],
+        target_thread_id: str,
+        watch_thread_ids: list[str],
+        exclude_relay_id: str = '',
+    ) -> bool:
+        """判断 target→watch 依赖沿既有 waiting 规则是否形成有向环。
+
+        exclude_relay_id 用于更新盯守列表时排除被更新规则自身的旧边。
+        """
+        target = str(target_thread_id or '').strip()
+        watch = [w for w in (watch_thread_ids or []) if w]
+        if not target or not watch:
+            return False
+        # 直接等待自己（A 等 A）同样视为环。
+        if target in set(watch):
+            return True
+        graph: dict[str, list[str]] = {}
+        for rid, tgt, wids in edges:
+            if exclude_relay_id and rid == exclude_relay_id:
+                continue
+            graph.setdefault(tgt, []).extend(wids)
+        # 从 target 的新盯守列表出发沿 waiting 规则走，若能回到 target 即成环。
+        visited: set[str] = set()
+        stack = list(watch)
+        while stack:
+            node = stack.pop()
+            if node == target:
+                return True
+            if node in visited:
+                continue
+            visited.add(node)
+            stack.extend(graph.get(node, []))
+        return False
+
+    def has_relay_cycle(self, target_thread_id: str, watch_thread_ids: list[str]) -> bool:
+        """检查盯守列表是否包含自身或沿现有 waiting 规则形成有向环。"""
+        target = str(target_thread_id or '').strip()
+        watch = self._clean_relay_watch_ids(watch_thread_ids)
+        with self._lock, self._connect() as conn:
+            edges = self._waiting_relay_edges(conn)
+        return self._relay_cycle_detected(edges, target, watch)
+
+    def create_thread_relay(
+        self,
+        target_thread_id: str,
+        watch_thread_ids: list[str],
+        prompt: str,
+        *,
+        trigger_on: str = 'done',
+        auto_accept_recommended: bool = False,
+        handoff_mode: str = 'summary',
+        relay_id: str | None = None,
+    ) -> dict[str, Any]:
+        """新建跨会话零耗接力规则并返回解码后的完整字典。"""
+        target = str(target_thread_id or '').strip()
+        if not target:
+            raise ValueError('target_thread_id 不能为空')
+        watch = self._clean_relay_watch_ids(watch_thread_ids)
+        if not watch:
+            raise ValueError('watch_thread_ids 去重清洗后不能为空')
+        trig = str(trigger_on or 'done').strip()
+        if trig not in self.RELAY_TRIGGER_ON_VALUES:
+            raise ValueError(f'trigger_on 仅支持 {self.RELAY_TRIGGER_ON_VALUES}')
+        mode = str(handoff_mode or 'summary').strip()
+        if mode not in self.RELAY_HANDOFF_MODE_VALUES:
+            raise ValueError(f'handoff_mode 仅支持 {self.RELAY_HANDOFF_MODE_VALUES}')
+        rid = str(relay_id or uuid.uuid4().hex[:12]).strip()
+        now = time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                # 环校验与写入放在同一写事务内，防止并发创建时绕过检测。
+                if not conn.in_transaction:
+                    conn.execute('BEGIN IMMEDIATE')
+                edges = self._waiting_relay_edges(conn)
+                if self._relay_cycle_detected(edges, target, watch):
+                    raise ValueError('接力等待关系将形成有向环，已拒绝创建')
+                conn.execute(
+                    """
+                    INSERT INTO thread_relays (
+                        id, target_thread_id, watch_thread_ids_json, completed_ids_json,
+                        failed_ids_json, trigger_on, auto_accept_recommended, prompt,
+                        handoff_mode, status, last_error, lease_instance_id, lease_until,
+                        created_at, updated_at, triggered_at
+                    ) VALUES (?, ?, ?, '[]', '[]', ?, ?, ?, ?, 'waiting', '', '', 0, ?, ?, 0)
+                    """,
+                    (
+                        rid, target, json.dumps(watch, ensure_ascii=False), trig,
+                        1 if auto_accept_recommended else 0, str(prompt or ''), mode, now, now,
+                    ),
+                )
+                row = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
+                created = self._row_to_thread_relay(row)
+            self._after_write()
+            return created
+
+    def get_thread_relay(self, relay_id: str) -> dict[str, Any] | None:
+        """按主键查询单条接力规则。"""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM thread_relays WHERE id = ?', (str(relay_id or '').strip(),)
+            ).fetchone()
+            return self._row_to_thread_relay(row) if row else None
+
+    def list_thread_relays(
+        self,
+        *,
+        status: str | None = None,
+        target_thread_id: str | None = None,
+        watch_thread_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """按更新时间倒序列出接力规则，支持状态/目标/盯守上游过滤。"""
+        conds: list[str] = []
+        params: list[Any] = []
+        if status:
+            conds.append('status = ?')
+            params.append(str(status))
+        if target_thread_id:
+            conds.append('target_thread_id = ?')
+            params.append(str(target_thread_id))
+        sql = 'SELECT * FROM thread_relays'
+        if conds:
+            sql += ' WHERE ' + ' AND '.join(conds)
+        sql += ' ORDER BY updated_at DESC'
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 200
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        wid_filter = str(watch_thread_id or '').strip()
+        for row in rows:
+            d = self._row_to_thread_relay(row)
+            if wid_filter and wid_filter not in d['watch_thread_ids']:
+                continue
+            out.append(d)
+            if cap > 0 and len(out) >= cap:
+                break
+        return out
+
+    def update_thread_relay(self, relay_id: str, **fields: Any) -> dict[str, Any] | None:
+        """按白名单字段更新接力规则并返回解码后的最新字典。"""
+        rid = str(relay_id or '').strip()
+        allowed = {
+            'prompt', 'trigger_on', 'auto_accept_recommended', 'handoff_mode',
+            'status', 'last_error', 'triggered_at', 'watch_thread_ids',
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        new_watch: list[str] | None = None
+        for key, value in fields.items():
+            if key not in allowed or value is None:
+                continue
+            if key == 'trigger_on':
+                trig = str(value).strip()
+                if trig not in self.RELAY_TRIGGER_ON_VALUES:
+                    raise ValueError(f'trigger_on 仅支持 {self.RELAY_TRIGGER_ON_VALUES}')
+                sets.append('trigger_on = ?')
+                vals.append(trig)
+            elif key == 'handoff_mode':
+                mode = str(value).strip()
+                if mode not in self.RELAY_HANDOFF_MODE_VALUES:
+                    raise ValueError(f'handoff_mode 仅支持 {self.RELAY_HANDOFF_MODE_VALUES}')
+                sets.append('handoff_mode = ?')
+                vals.append(mode)
+            elif key == 'auto_accept_recommended':
+                sets.append('auto_accept_recommended = ?')
+                vals.append(1 if value else 0)
+            elif key == 'triggered_at':
+                sets.append('triggered_at = ?')
+                vals.append(float(value))
+            elif key == 'watch_thread_ids':
+                cleaned = self._clean_relay_watch_ids(value)
+                if not cleaned:
+                    raise ValueError('watch_thread_ids 去重清洗后不能为空')
+                new_watch = cleaned
+            else:  # prompt / status / last_error
+                sets.append(f'{key} = ?')
+                vals.append(str(value))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
+                if row is None:
+                    return None
+                if new_watch is not None:
+                    # 更新盯守列表同样要做环校验；排除自身旧边避免误判。
+                    if not conn.in_transaction:
+                        conn.execute('BEGIN IMMEDIATE')
+                    edges = self._waiting_relay_edges(conn)
+                    if self._relay_cycle_detected(edges, str(row['target_thread_id']), new_watch, exclude_relay_id=rid):
+                        raise ValueError('接力等待关系将形成有向环，已拒绝更新')
+                    sets.append('watch_thread_ids_json = ?')
+                    vals.append(json.dumps(new_watch, ensure_ascii=False))
+                if not sets:
+                    return self._row_to_thread_relay(row)
+                sets.append('updated_at = ?')
+                vals.append(time.time())
+                vals.append(rid)
+                conn.execute(f"UPDATE thread_relays SET {', '.join(sets)} WHERE id = ?", vals)
+                fresh = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
+                updated = self._row_to_thread_relay(fresh) if fresh else None
+            if updated is not None:
+                self._after_write()
+            return updated
+
+    def cancel_thread_relay(self, relay_id: str) -> dict[str, Any] | None:
+        """取消接力规则：仅 waiting/blocked 状态允许置为 cancelled。"""
+        rid = str(relay_id or '').strip()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute('SELECT status FROM thread_relays WHERE id = ?', (rid,)).fetchone()
+                if row is None or str(row['status']) not in ('waiting', 'blocked'):
+                    return None
+                conn.execute(
+                    """
+                    UPDATE thread_relays
+                    SET status = 'cancelled', last_error = '', lease_instance_id = '', lease_until = 0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (time.time(), rid),
+                )
+                fresh = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
+                cancelled = self._row_to_thread_relay(fresh) if fresh else None
+            if cancelled is not None:
+                self._after_write()
+            return cancelled
+
+    def record_relay_upstream_outcome(self, watch_thread_id: str, outcome_status: str) -> list[dict[str, Any]]:
+        """登记某上游会话的结束结果，推进所有盯守它的 waiting 接力规则。
+
+        - outcome_status == 'done'：计入 completed_ids；
+        - 其他（error/failed/interrupted/cancelled 等）：计入 failed_ids；
+        - trigger_on='done' 且出现失败上游：规则转 blocked 并记录 last_error；
+        - completed ∪ failed 覆盖全部盯守对象视为『已齐活』，保持 waiting 纳入
+          返回列表，交由 claim_due_thread_relay 原子领取后再推进触发。
+        """
+        wid = str(watch_thread_id or '').strip()
+        outcome = str(outcome_status or '').strip().lower()
+        if not wid:
+            return []
+        done = outcome == 'done'
+        now = time.time()
+        touched = False
+        results: list[dict[str, Any]] = []
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                if not conn.in_transaction:
+                    conn.execute('BEGIN IMMEDIATE')
+                rows = conn.execute(
+                    "SELECT * FROM thread_relays WHERE status = 'waiting' ORDER BY updated_at DESC"
+                ).fetchall()
+                for row in rows:
+                    watch_ids = self._decode_relay_id_list(row['watch_thread_ids_json'])
+                    if wid not in watch_ids:
+                        continue
+                    completed = self._decode_relay_id_list(row['completed_ids_json'])
+                    failed = self._decode_relay_id_list(row['failed_ids_json'])
+                    bucket = completed if done else failed
+                    # 重复登记幂等：同一上游不重复入列。
+                    if wid not in bucket:
+                        bucket.append(wid)
+                    covered = (set(completed) | set(failed)) >= set(watch_ids)
+                    if str(row['trigger_on']) == 'done' and failed:
+                        # done 触发的规则一旦出现失败上游即阻塞，等待人工介入。
+                        touched = True
+                        conn.execute(
+                            """
+                            UPDATE thread_relays
+                            SET completed_ids_json = ?, failed_ids_json = ?,
+                                status = 'blocked', last_error = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                json.dumps(completed, ensure_ascii=False),
+                                json.dumps(failed, ensure_ascii=False),
+                                '上游会话未完成: ' + ', '.join(failed),
+                                now, str(row['id']),
+                            ),
+                        )
+                    elif covered:
+                        # 已齐活：保持 waiting，仅持久化累计结果，等原子领取后推进。
+                        touched = True
+                        conn.execute(
+                            """
+                            UPDATE thread_relays
+                            SET completed_ids_json = ?, failed_ids_json = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                json.dumps(completed, ensure_ascii=False),
+                                json.dumps(failed, ensure_ascii=False),
+                                now, str(row['id']),
+                            ),
+                        )
+                        fresh = conn.execute(
+                            'SELECT * FROM thread_relays WHERE id = ?', (str(row['id']),)
+                        ).fetchone()
+                        if fresh:
+                            results.append(self._row_to_thread_relay(fresh))
+                    else:
+                        # 未齐活：仅累计进度，不纳入返回列表。
+                        touched = True
+                        conn.execute(
+                            """
+                            UPDATE thread_relays
+                            SET completed_ids_json = ?, failed_ids_json = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                json.dumps(completed, ensure_ascii=False),
+                                json.dumps(failed, ensure_ascii=False),
+                                now, str(row['id']),
+                            ),
+                        )
+            if touched:
+                self._after_write()
+        return results
+
+    def claim_due_thread_relay(
+        self,
+        relay_id: str,
+        instance_id: str,
+        *,
+        lease_sec: float = 120.0,
+        now_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        """原子领取一条 waiting 接力规则：条件 UPDATE 写租约，防蓝绿双槽重复触发。
+
+        仅当 status='waiting' 且（租约已到期或本实例已持有时）允许领取。
+        """
+        rid = str(relay_id or '').strip()
+        inst = str(instance_id or '').strip()
+        now = float(now_ts) if now_ts is not None else time.time()
+        lease_until = now + max(1.0, float(lease_sec))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE thread_relays
+                    SET lease_instance_id = ?, lease_until = ?, updated_at = ?
+                    WHERE id = ? AND status = 'waiting'
+                      AND (lease_until <= ? OR lease_instance_id = ?)
+                    """,
+                    (inst, lease_until, now, rid, now, inst),
+                )
+                if not cur.rowcount:
+                    return None
+                row = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
+                claimed = self._row_to_thread_relay(row) if row else None
+            if claimed is not None:
+                self._after_write()
+            return claimed
+
+    def list_waiting_relay_summary_map(self) -> dict[str, dict[str, Any]]:
+        """按目标会话汇总最新一条 waiting/blocked 接力规则，供侧栏徽标展示。"""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM thread_relays
+                WHERE status IN ('waiting', 'blocked')
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        summary: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            target = str(row['target_thread_id'])
+            if target in summary:
+                # 仅保留每个目标会话最新的一条规则。
+                continue
+            prompt = str(row['prompt'] or '')
+            summary[target] = {
+                'relay_id': str(row['id']),
+                'watch_thread_ids': self._decode_relay_id_list(row['watch_thread_ids_json']),
+                'completed_ids': self._decode_relay_id_list(row['completed_ids_json']),
+                'failed_ids': self._decode_relay_id_list(row['failed_ids_json']),
+                'trigger_on': str(row['trigger_on']),
+                'auto_accept_recommended': bool(row['auto_accept_recommended']),
+                'status': str(row['status']),
+                'prompt_preview': prompt[:80],
+            }
+        return summary
+
+    def list_watched_auto_accept_thread_ids(self) -> set[str]:
+        """返回被 waiting 且 auto_accept_recommended=1 的接力规则盯守的全部上游会话 ID。"""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT watch_thread_ids_json FROM thread_relays "
+                "WHERE status = 'waiting' AND auto_accept_recommended = 1"
+            ).fetchall()
+        watched: set[str] = set()
+        for row in rows:
+            watched.update(self._decode_relay_id_list(row['watch_thread_ids_json']))
+        return watched
+
+    # ===================== 长任务精细提醒（thread_reminders） =====================
+
+    @staticmethod
+    def _row_to_thread_reminder(row: sqlite3.Row) -> dict[str, Any]:
+        """将提醒配置行转换为标准字典：布尔列转 bool。"""
+        d = dict(row)
+        d['push_when_done'] = bool(d.get('push_when_done'))
+        return d
+
+    def get_thread_reminder(self, thread_id: str) -> dict[str, Any] | None:
+        """查询指定会话的精细提醒配置。"""
+        tid = str(thread_id or '').strip()
+        with self._lock, self._connect() as conn:
+            row = conn.execute('SELECT * FROM thread_reminders WHERE thread_id = ?', (tid,)).fetchone()
+            return self._row_to_thread_reminder(row) if row else None
+
+    def set_thread_reminder(self, thread_id: str, **fields: Any) -> dict[str, Any]:
+        """新建或更新会话精细提醒配置并返回最新字典；未提供的字段保持原值/默认值。"""
+        tid = str(thread_id or '').strip()
+        if not tid:
+            raise ValueError('thread_id 不能为空')
+        allowed = ('push_when_done', 'long_task_threshold_min', 'question_timeout_min')
+        now = time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                existing = conn.execute(
+                    'SELECT * FROM thread_reminders WHERE thread_id = ?', (tid,)
+                ).fetchone()
+                if existing is None:
+                    current: dict[str, Any] = {
+                        'push_when_done': 0, 'long_task_threshold_min': 0, 'question_timeout_min': 0,
+                    }
+                else:
+                    current = {k: existing[k] for k in allowed}
+                for key in allowed:
+                    if key not in fields or fields[key] is None:
+                        continue
+                    if key == 'push_when_done':
+                        current[key] = 1 if fields[key] else 0
+                    else:
+                        try:
+                            num = int(fields[key])
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError(f'{key} 必须是整数') from exc
+                        current[key] = max(0, num)
+                conn.execute(
+                    """
+                    INSERT INTO thread_reminders (
+                        thread_id, push_when_done, long_task_threshold_min, question_timeout_min, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(thread_id) DO UPDATE SET
+                        push_when_done = excluded.push_when_done,
+                        long_task_threshold_min = excluded.long_task_threshold_min,
+                        question_timeout_min = excluded.question_timeout_min,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        tid, current['push_when_done'],
+                        current['long_task_threshold_min'], current['question_timeout_min'], now,
+                    ),
+                )
+                row = conn.execute('SELECT * FROM thread_reminders WHERE thread_id = ?', (tid,)).fetchone()
+                saved = self._row_to_thread_reminder(row)
+            self._after_write(thread_id=tid)
+            return saved
+
+    def list_thread_reminders(self, *, push_when_done_only: bool = False) -> list[dict[str, Any]]:
+        """列出提醒配置；push_when_done_only=True 时仅返回完成推送已开启的会话。"""
+        sql = 'SELECT * FROM thread_reminders'
+        if push_when_done_only:
+            sql += ' WHERE push_when_done = 1'
+        sql += ' ORDER BY updated_at DESC'
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql).fetchall()
+            return [self._row_to_thread_reminder(r) for r in rows]
+
+    def consume_thread_push_when_done(self, thread_id: str) -> bool:
+        """原子消费完成推送标志：置 0 并返回消费前是否为开启状态。"""
+        tid = str(thread_id or '').strip()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                cur = conn.execute(
+                    'UPDATE thread_reminders SET push_when_done = 0, updated_at = ? '
+                    'WHERE thread_id = ? AND push_when_done = 1',
+                    (time.time(), tid),
+                )
+                consumed = cur.rowcount > 0
+            if consumed:
+                self._after_write(thread_id=tid)
+            return consumed
+
+    def mark_thread_reminder_notified(
+        self,
+        thread_id: str,
+        *,
+        long_msg_id: int | None = None,
+        question_key: str | None = None,
+    ) -> None:
+        """记录已提醒水位（长任务消息 ID / 追问通知键），避免重复打扰。"""
+        tid = str(thread_id or '').strip()
+        if not tid:
+            return
+        now = time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                # 配置行尚不存在时先落一行默认配置，保证水位可写。
+                conn.execute(
+                    'INSERT OR IGNORE INTO thread_reminders (thread_id, updated_at) VALUES (?, ?)',
+                    (tid, now),
+                )
+                sets: list[str] = []
+                vals: list[Any] = []
+                if long_msg_id is not None:
+                    sets.append('last_long_notified_msg_id = ?')
+                    vals.append(max(0, int(long_msg_id)))
+                if question_key is not None:
+                    sets.append('last_question_notified_key = ?')
+                    vals.append(str(question_key))
+                if sets:
+                    sets.append('updated_at = ?')
+                    vals.append(now)
+                    vals.append(tid)
+                    conn.execute(
+                        f"UPDATE thread_reminders SET {', '.join(sets)} WHERE thread_id = ?", vals
+                    )
+            self._after_write(thread_id=tid)
+
+    # ===================== Dot/Muse 个人管家层（7 张独立表） =====================
+
+    @staticmethod
+    def _decode_json_dict(raw: Any) -> dict[str, Any]:
+        """解码 JSON 存储的对象字段；脏数据按空字典兜底。"""
+        if raw is None or raw == '':
+            return {}
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _row_to_user_memory(row: sqlite3.Row) -> dict[str, Any]:
+        """将长期记忆行转换为标准字典：布尔列转 bool。"""
+        d = dict(row)
+        d['pinned'] = bool(d.get('pinned'))
+        d['enabled'] = bool(d.get('enabled'))
+        return d
+
+    @staticmethod
+    def _row_to_action_approval(row: sqlite3.Row) -> dict[str, Any]:
+        """将审批行转换为标准字典：payload_json 解码为 payload 对象。"""
+        d = dict(row)
+        d['payload'] = HubDatabase._decode_json_dict(d.pop('payload_json', '{}'))
+        return d
+
+    @staticmethod
+    def _row_to_space(row: sqlite3.Row) -> dict[str, Any]:
+        """将空间行转换为标准字典：meta_json 解码为 meta 对象、布尔列转 bool。"""
+        d = dict(row)
+        d['meta'] = HubDatabase._decode_json_dict(d.pop('meta_json', '{}'))
+        d['pinned'] = bool(d.get('pinned'))
+        d['archived'] = bool(d.get('archived'))
+        return d
+
+    @staticmethod
+    def _row_to_space_card(row: sqlite3.Row) -> dict[str, Any]:
+        """将空间卡片行转换为标准字典：data_json 解码为 data 对象。"""
+        d = dict(row)
+        d['data'] = HubDatabase._decode_json_dict(d.pop('data_json', '{}'))
+        d['pinned'] = bool(d.get('pinned'))
+        return d
+
+    @staticmethod
+    def _row_to_event_trigger(row: sqlite3.Row) -> dict[str, Any]:
+        """将事件触发器行转换为标准字典：config/state JSON 解码为对象、布尔列转 bool。"""
+        d = dict(row)
+        d['config'] = HubDatabase._decode_json_dict(d.pop('config_json', '{}'))
+        d['state'] = HubDatabase._decode_json_dict(d.pop('state_json', '{}'))
+        d['enabled'] = bool(d.get('enabled'))
+        d['require_approval_for_writes'] = bool(d.get('require_approval_for_writes'))
+        return d
+
+    @staticmethod
+    def _row_to_event_run(row: sqlite3.Row) -> dict[str, Any]:
+        """将事件执行记录行转换为标准字典（无 JSON/布尔列）。"""
+        return dict(row)
+
+    # ---------- 长期记忆（user_memories） ----------
+
+    def create_user_memory(
+        self,
+        content: str,
+        *,
+        scope: str = 'global',
+        scope_id: str = '',
+        category: str = 'preference',
+        title: str = '',
+        source_thread_id: str = '',
+        confidence: float = 1.0,
+        pinned: bool = False,
+        enabled: bool = True,
+        memory_id: str | None = None,
+    ) -> dict[str, Any]:
+        """新建一条长期记忆并返回解码后的完整字典。"""
+        text = str(content or '').strip()
+        if not text:
+            raise ValueError('content 不能为空')
+        mid = str(memory_id or uuid.uuid4().hex[:16]).strip()
+        now = time.time()
+        try:
+            conf = float(confidence)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('confidence 必须是数值') from exc
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO user_memories (
+                        id, scope, scope_id, category, title, content, source_thread_id,
+                        confidence, pinned, enabled, use_count, last_used_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                    """,
+                    (
+                        mid, str(scope or 'global'), str(scope_id or ''), str(category or 'preference'),
+                        str(title or ''), text, str(source_thread_id or ''), conf,
+                        1 if pinned else 0, 1 if enabled else 0, now, now,
+                    ),
+                )
+                row = conn.execute('SELECT * FROM user_memories WHERE id = ?', (mid,)).fetchone()
+                created = self._row_to_user_memory(row)
+            self._after_write()
+            return created
+
+    def get_user_memory(self, memory_id: str) -> dict[str, Any] | None:
+        """按主键查询单条长期记忆。"""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM user_memories WHERE id = ?', (str(memory_id or '').strip(),)
+            ).fetchone()
+            return self._row_to_user_memory(row) if row else None
+
+    def list_user_memories(
+        self,
+        *,
+        scope: str | None = None,
+        scope_id: str | None = None,
+        category: str | None = None,
+        enabled: bool | None = None,
+        enabled_only: bool | None = None,
+        query: str = '',
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """按置顶优先、更新时间倒序列出长期记忆，支持维度过滤。
+
+        - enabled_only 为兼容参数：True 等价于 enabled=True；False 表示
+          不过滤启用态（与 memory_core 假桩契约一致，用于去重时取全量），
+          与 enabled 同时提供时以 enabled_only 为准；
+        - query 非空时对 title / content 做模糊包含过滤。
+        """
+        # 兼容 enabled_only 命名：False 语义为「不过滤」而非「只看禁用」。
+        if enabled_only is not None:
+            enabled = True if enabled_only else None
+        conds: list[str] = []
+        params: list[Any] = []
+        if scope:
+            conds.append('scope = ?')
+            params.append(str(scope))
+        if scope_id is not None:
+            conds.append('scope_id = ?')
+            params.append(str(scope_id))
+        if category:
+            conds.append('category = ?')
+            params.append(str(category))
+        if enabled is not None:
+            conds.append('enabled = ?')
+            params.append(1 if enabled else 0)
+        if query:
+            # LIKE 通配符转义，防止用户输入 %/_ 造成全表通配。
+            escaped = (str(query).replace('\\', '\\\\')
+                       .replace('%', '\\%').replace('_', '\\_'))
+            conds.append("(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')")
+            params.extend([f'%{escaped}%', f'%{escaped}%'])
+        sql = 'SELECT * FROM user_memories'
+        if conds:
+            sql += ' WHERE ' + ' AND '.join(conds)
+        sql += ' ORDER BY pinned DESC, updated_at DESC'
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 200
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out = [self._row_to_user_memory(r) for r in rows]
+        return out if cap <= 0 else out[:cap]
+
+    def update_user_memory(self, memory_id: str, **fields: Any) -> dict[str, Any] | None:
+        """按白名单字段更新长期记忆并返回解码后的最新字典。"""
+        mid = str(memory_id or '').strip()
+        allowed = {
+            'scope', 'scope_id', 'category', 'title', 'content', 'source_thread_id',
+            'confidence', 'pinned', 'enabled',
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed or value is None:
+                continue
+            if key in ('pinned', 'enabled'):
+                sets.append(f'{key} = ?')
+                vals.append(1 if value else 0)
+            elif key == 'confidence':
+                sets.append('confidence = ?')
+                vals.append(float(value))
+            else:
+                sets.append(f'{key} = ?')
+                vals.append(str(value))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute('SELECT * FROM user_memories WHERE id = ?', (mid,)).fetchone()
+                if row is None:
+                    return None
+                if not sets:
+                    return self._row_to_user_memory(row)
+                sets.append('updated_at = ?')
+                vals.append(time.time())
+                vals.append(mid)
+                conn.execute(f"UPDATE user_memories SET {', '.join(sets)} WHERE id = ?", vals)
+                fresh = conn.execute('SELECT * FROM user_memories WHERE id = ?', (mid,)).fetchone()
+                updated = self._row_to_user_memory(fresh) if fresh else None
+            if updated is not None:
+                self._after_write()
+            return updated
+
+    def delete_user_memory(self, memory_id: str) -> bool:
+        """删除单条长期记忆。"""
+        mid = str(memory_id or '').strip()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                deleted = conn.execute(
+                    'DELETE FROM user_memories WHERE id = ?', (mid,)
+                ).rowcount > 0
+            if deleted:
+                self._after_write()
+            return deleted
+
+    def touch_user_memories(self, memory_ids: Any, *, now_ts: float | None = None) -> int:
+        """批量登记记忆使用：use_count 自增并刷新 last_used_at，返回实际命中的行数。"""
+        items = memory_ids if isinstance(memory_ids, (list, tuple, set)) else [memory_ids]
+        seen: set[str] = set()
+        ids: list[str] = []
+        for item in items:
+            mid = str(item or '').strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                ids.append(mid)
+        if not ids:
+            return 0
+        now = float(now_ts) if now_ts is not None else time.time()
+        marks = ','.join('?' * len(ids))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                touched = conn.execute(
+                    f'UPDATE user_memories SET use_count = use_count + 1, last_used_at = ? '
+                    f'WHERE id IN ({marks})',
+                    [now] + ids,
+                ).rowcount
+            if touched:
+                self._after_write()
+            return touched
+
+    # ---------- 动作审批（action_approvals） ----------
+
+    APPROVAL_DECISION_VALUES = ('approved', 'rejected')
+
+    def _resolve_action_approval_id(self, conn: sqlite3.Connection, ref: str) -> str | None:
+        """解析审批引用：支持完整 id 或不区分大小写的 short_code。"""
+        key = str(ref or '').strip()
+        if not key:
+            return None
+        row = conn.execute(
+            'SELECT id FROM action_approvals WHERE id = ? OR UPPER(short_code) = UPPER(?)',
+            (key, key),
+        ).fetchone()
+        return str(row['id']) if row else None
+
+    def _next_action_short_code(self, conn: sqlite3.Connection) -> str:
+        """生成未冲突的 A+4 位随机审批短码；极端耗尽后按序号兜底扫描。"""
+        for _ in range(64):
+            digits = int(uuid.uuid4().hex[:6], 16) % 10000
+            code = f'A{digits:04d}'
+            row = conn.execute(
+                'SELECT 1 FROM action_approvals WHERE short_code = ?', (code,)
+            ).fetchone()
+            if row is None:
+                return code
+        for seq in range(10000):
+            code = f'A{seq:04d}'
+            row = conn.execute(
+                'SELECT 1 FROM action_approvals WHERE short_code = ?', (code,)
+            ).fetchone()
+            if row is None:
+                return code
+        raise ValueError('审批短码空间已耗尽')
+
+    def create_action_approval(
+        self,
+        action_type: str,
+        title: str,
+        *,
+        short_code: str = '',
+        thread_id: str = '',
+        space_id: str = '',
+        source_kind: str = 'chat',
+        risk_level: str = 'high',
+        summary: str = '',
+        payload: dict[str, Any] | None = None,
+        expires_at: float = 0,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        """新建一条高危动作审批并返回解码后的完整字典。
+
+        未显式提供 short_code 时自动生成 A+4 位随机短码，并在同一写事务内查重保证不冲突。
+        """
+        atype = str(action_type or '').strip()
+        if not atype:
+            raise ValueError('action_type 不能为空')
+        atitle = str(title or '').strip()
+        if not atitle:
+            raise ValueError('title 不能为空')
+        aid = str(approval_id or uuid.uuid4().hex[:16]).strip()
+        now = time.time()
+        payload_json = json.dumps(payload if isinstance(payload, dict) else {}, ensure_ascii=False)
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                if not conn.in_transaction:
+                    conn.execute('BEGIN IMMEDIATE')
+                code = str(short_code or '').strip()
+                if code:
+                    # 自定义短码同样查重，避免短路检索时出现二义。
+                    dup = conn.execute(
+                        'SELECT 1 FROM action_approvals WHERE short_code = ?', (code,)
+                    ).fetchone()
+                    if dup is not None:
+                        raise ValueError(f'审批短码 {code} 已存在')
+                else:
+                    code = self._next_action_short_code(conn)
+                conn.execute(
+                    """
+                    INSERT INTO action_approvals (
+                        id, short_code, thread_id, space_id, source_kind, action_type,
+                        risk_level, title, summary, payload_json, status, expires_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                    """,
+                    (
+                        aid, code, str(thread_id or ''), str(space_id or ''),
+                        str(source_kind or 'chat'), atype, str(risk_level or 'high'),
+                        atitle, str(summary or ''), payload_json, float(expires_at), now, now,
+                    ),
+                )
+                row = conn.execute('SELECT * FROM action_approvals WHERE id = ?', (aid,)).fetchone()
+                created = self._row_to_action_approval(row)
+            self._after_write()
+            return created
+
+    def get_action_approval(self, ref: str) -> dict[str, Any] | None:
+        """按完整 id 或不区分大小写的 short_code 查询单条审批。"""
+        with self._lock, self._connect() as conn:
+            aid = self._resolve_action_approval_id(conn, str(ref or ''))
+            if aid is None:
+                return None
+            row = conn.execute('SELECT * FROM action_approvals WHERE id = ?', (aid,)).fetchone()
+            return self._row_to_action_approval(row) if row else None
+
+    def list_action_approvals(
+        self,
+        *,
+        status: str | None = None,
+        thread_id: str | None = None,
+        space_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """按创建时间倒序列出审批，支持状态/会话/空间过滤。"""
+        conds: list[str] = []
+        params: list[Any] = []
+        if status:
+            conds.append('status = ?')
+            params.append(str(status))
+        if thread_id:
+            conds.append('thread_id = ?')
+            params.append(str(thread_id))
+        if space_id:
+            conds.append('space_id = ?')
+            params.append(str(space_id))
+        sql = 'SELECT * FROM action_approvals'
+        if conds:
+            sql += ' WHERE ' + ' AND '.join(conds)
+        sql += ' ORDER BY created_at DESC'
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 200
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out = [self._row_to_action_approval(r) for r in rows]
+        return out if cap <= 0 else out[:cap]
+
+    def count_pending_action_approvals(self, *, space_id: str | None = None) -> int:
+        """统计待审批数量；提供 space_id 时仅统计该空间。"""
+        sql = "SELECT COUNT(*) AS c FROM action_approvals WHERE status = 'pending'"
+        params: list[Any] = []
+        if space_id:
+            sql += ' AND space_id = ?'
+            params.append(str(space_id))
+        with self._lock, self._connect() as conn:
+            row = conn.execute(sql, params).fetchone()
+            return int(row['c']) if row else 0
+
+    def decide_action_approval(
+        self,
+        ref: str,
+        decision: str,
+        *,
+        decision_channel: str = '',
+        decision_note: str = '',
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """原子裁决审批：仅当 status='pending' 时允许流转，防双通道重复决策。
+
+        返回 (最新记录, 是否本次发生变更)；记录不存在时返回 (None, False)。
+        """
+        dec = str(decision or '').strip().lower()
+        if dec not in self.APPROVAL_DECISION_VALUES:
+            raise ValueError(f'decision 仅支持 {self.APPROVAL_DECISION_VALUES}')
+        now = time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                aid = self._resolve_action_approval_id(conn, str(ref or ''))
+                if aid is None:
+                    return (None, False)
+                cur = conn.execute(
+                    """
+                    UPDATE action_approvals
+                    SET status = ?, decision_channel = ?, decision_note = ?,
+                        decided_at = ?, updated_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (dec, str(decision_channel or ''), str(decision_note or ''), now, now, aid),
+                )
+                changed = cur.rowcount > 0
+                row = conn.execute('SELECT * FROM action_approvals WHERE id = ?', (aid,)).fetchone()
+                record = self._row_to_action_approval(row) if row else None
+            if changed:
+                self._after_write()
+            return (record, changed)
+
+    def mark_action_approval_executed(
+        self, ref: str, *, status: str | None = None, result_summary: str = ''
+    ) -> dict[str, Any] | None:
+        """登记审批对应动作的执行结果：写入 executed_at 与 result_summary。
+
+        status 可选传 'executed' / 'failed' 同步更新状态列；缺省（None）时
+        保持既有状态不变（兼容旧调用语义：仅登记执行痕迹，状态维持 approved）。
+        """
+        st = str(status or '').strip().lower()
+        if st and st not in ('executed', 'failed'):
+            raise ValueError("status 仅支持 'executed' 或 'failed'")
+        now = time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                aid = self._resolve_action_approval_id(conn, str(ref or ''))
+                if aid is None:
+                    return None
+                if st:
+                    conn.execute(
+                        'UPDATE action_approvals SET status = ?, executed_at = ?, '
+                        'result_summary = ?, updated_at = ? WHERE id = ?',
+                        (st, now, str(result_summary or ''), now, aid),
+                    )
+                else:
+                    conn.execute(
+                        'UPDATE action_approvals SET executed_at = ?, result_summary = ?, '
+                        'updated_at = ? WHERE id = ?',
+                        (now, str(result_summary or ''), now, aid),
+                    )
+                row = conn.execute('SELECT * FROM action_approvals WHERE id = ?', (aid,)).fetchone()
+                record = self._row_to_action_approval(row) if row else None
+            if record is not None:
+                self._after_write()
+            return record
+
+    def expire_stale_action_approvals(self, *, now_ts: float | None = None) -> int:
+        """把已过期仍 pending 的审批批量置为 expired，返回过期数量。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                expired = conn.execute(
+                    "UPDATE action_approvals SET status = 'expired', updated_at = ? "
+                    "WHERE status = 'pending' AND expires_at > 0 AND expires_at <= ?",
+                    (now, now),
+                ).rowcount
+            if expired:
+                self._after_write()
+            return expired
+
+    # ---------- 空间（spaces / space_cards / space_threads） ----------
+
+    def create_space(
+        self,
+        name: str,
+        *,
+        icon: str = 'compass',
+        color_token: str = 'blue',
+        description: str = '',
+        goal: str = '',
+        workspace_dir: str = '',
+        default_engine: str = '',
+        default_model: str = '',
+        pinned: bool = False,
+        sort_order: int = 0,
+        meta: dict[str, Any] | None = None,
+        space_id: str | None = None,
+    ) -> dict[str, Any]:
+        """新建空间并返回解码后的完整字典。"""
+        name = str(name or '').strip()
+        if not name:
+            raise ValueError('name 不能为空')
+        sid = str(space_id or uuid.uuid4().hex[:16]).strip()
+        now = time.time()
+        meta_json = json.dumps(meta if isinstance(meta, dict) else {}, ensure_ascii=False)
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO spaces (
+                        id, name, icon, color_token, description, goal, workspace_dir,
+                        default_engine, default_model, pinned, archived, sort_order,
+                        meta_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid, name, str(icon or 'compass'), str(color_token or 'blue'),
+                        str(description or ''), str(goal or ''), str(workspace_dir or ''),
+                        str(default_engine or ''), str(default_model or ''),
+                        1 if pinned else 0, int(sort_order), meta_json, now, now,
+                    ),
+                )
+                row = conn.execute('SELECT * FROM spaces WHERE id = ?', (sid,)).fetchone()
+                created = self._row_to_space(row)
+            self._after_write()
+            return created
+
+    def get_space(self, space_id: str) -> dict[str, Any] | None:
+        """按主键查询单个空间。"""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM spaces WHERE id = ?', (str(space_id or '').strip(),)
+            ).fetchone()
+            return self._row_to_space(row) if row else None
+
+    def list_spaces(self, *, include_archived: bool = False, limit: int = 500) -> list[dict[str, Any]]:
+        """列出空间：置顶优先、sort_order 升序，默认排除已归档。"""
+        sql = 'SELECT * FROM spaces'
+        if not include_archived:
+            sql += ' WHERE archived = 0'
+        sql += ' ORDER BY pinned DESC, sort_order ASC, updated_at DESC'
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 500
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql).fetchall()
+        out = [self._row_to_space(r) for r in rows]
+        return out if cap <= 0 else out[:cap]
+
+    def update_space(self, space_id: str, **fields: Any) -> dict[str, Any] | None:
+        """按白名单字段更新空间并返回解码后的最新字典。"""
+        sid = str(space_id or '').strip()
+        allowed = {
+            'name', 'icon', 'color_token', 'description', 'goal', 'workspace_dir',
+            'default_engine', 'default_model', 'pinned', 'archived', 'sort_order', 'meta',
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed or value is None:
+                continue
+            if key in ('pinned', 'archived'):
+                sets.append(f'{key} = ?')
+                vals.append(1 if value else 0)
+            elif key == 'sort_order':
+                sets.append('sort_order = ?')
+                vals.append(int(value))
+            elif key == 'meta':
+                sets.append('meta_json = ?')
+                vals.append(json.dumps(value if isinstance(value, dict) else {}, ensure_ascii=False))
+            else:
+                sets.append(f'{key} = ?')
+                vals.append(str(value))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute('SELECT * FROM spaces WHERE id = ?', (sid,)).fetchone()
+                if row is None:
+                    return None
+                if not sets:
+                    return self._row_to_space(row)
+                sets.append('updated_at = ?')
+                vals.append(time.time())
+                vals.append(sid)
+                conn.execute(f"UPDATE spaces SET {', '.join(sets)} WHERE id = ?", vals)
+                fresh = conn.execute('SELECT * FROM spaces WHERE id = ?', (sid,)).fetchone()
+                updated = self._row_to_space(fresh) if fresh else None
+            if updated is not None:
+                self._after_write()
+            return updated
+
+    def delete_space(self, space_id: str) -> bool:
+        """删除空间并级联清理其卡片与空间-会话绑定。"""
+        sid = str(space_id or '').strip()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                deleted = conn.execute('DELETE FROM spaces WHERE id = ?', (sid,)).rowcount > 0
+                if deleted:
+                    conn.execute('DELETE FROM space_cards WHERE space_id = ?', (sid,))
+                    conn.execute('DELETE FROM space_threads WHERE space_id = ?', (sid,))
+            if deleted:
+                self._after_write()
+            return deleted
+
+    def create_space_card(
+        self,
+        space_id: str,
+        title: str,
+        *,
+        card_type: str = 'status',
+        subtitle: str = '',
+        data: dict[str, Any] | None = None,
+        refresh_source: str = 'manual',
+        refresh_ref_id: str = '',
+        sort_order: int = 0,
+        pinned: bool = False,
+        card_id: str | None = None,
+    ) -> dict[str, Any]:
+        """在空间内新建一张卡片并返回解码后的完整字典。"""
+        sid = str(space_id or '').strip()
+        if not sid:
+            raise ValueError('space_id 不能为空')
+        ctitle = str(title or '').strip()
+        if not ctitle:
+            raise ValueError('title 不能为空')
+        cid = str(card_id or uuid.uuid4().hex[:16]).strip()
+        now = time.time()
+        data_json = json.dumps(data if isinstance(data, dict) else {}, ensure_ascii=False)
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO space_cards (
+                        id, space_id, card_type, title, subtitle, data_json,
+                        refresh_source, refresh_ref_id, sort_order, pinned,
+                        last_refreshed_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        cid, sid, str(card_type or 'status'), ctitle, str(subtitle or ''),
+                        data_json, str(refresh_source or 'manual'), str(refresh_ref_id or ''),
+                        int(sort_order), 1 if pinned else 0, now, now,
+                    ),
+                )
+                row = conn.execute('SELECT * FROM space_cards WHERE id = ?', (cid,)).fetchone()
+                created = self._row_to_space_card(row)
+            self._after_write()
+            return created
+
+    def get_space_card(self, card_id: str) -> dict[str, Any] | None:
+        """按主键查询单张卡片。"""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM space_cards WHERE id = ?', (str(card_id or '').strip(),)
+            ).fetchone()
+            return self._row_to_space_card(row) if row else None
+
+    def list_space_cards(self, space_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
+        """列出指定空间的卡片：置顶优先、sort_order 升序。"""
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 500
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                'SELECT * FROM space_cards WHERE space_id = ? '
+                'ORDER BY pinned DESC, sort_order ASC, created_at DESC',
+                (str(space_id or '').strip(),),
+            ).fetchall()
+        out = [self._row_to_space_card(r) for r in rows]
+        return out if cap <= 0 else out[:cap]
+
+    def update_space_card(self, card_id: str, **fields: Any) -> dict[str, Any] | None:
+        """按白名单字段更新卡片并返回解码后的最新字典。"""
+        cid = str(card_id or '').strip()
+        allowed = {
+            'title', 'subtitle', 'data', 'refresh_source', 'refresh_ref_id',
+            'sort_order', 'pinned', 'last_refreshed_at',
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed or value is None:
+                continue
+            if key == 'pinned':
+                sets.append('pinned = ?')
+                vals.append(1 if value else 0)
+            elif key == 'sort_order':
+                sets.append('sort_order = ?')
+                vals.append(int(value))
+            elif key == 'last_refreshed_at':
+                sets.append('last_refreshed_at = ?')
+                vals.append(float(value))
+            elif key == 'data':
+                sets.append('data_json = ?')
+                vals.append(json.dumps(value if isinstance(value, dict) else {}, ensure_ascii=False))
+            else:
+                sets.append(f'{key} = ?')
+                vals.append(str(value))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute('SELECT * FROM space_cards WHERE id = ?', (cid,)).fetchone()
+                if row is None:
+                    return None
+                if not sets:
+                    return self._row_to_space_card(row)
+                sets.append('updated_at = ?')
+                vals.append(time.time())
+                vals.append(cid)
+                conn.execute(f"UPDATE space_cards SET {', '.join(sets)} WHERE id = ?", vals)
+                fresh = conn.execute('SELECT * FROM space_cards WHERE id = ?', (cid,)).fetchone()
+                updated = self._row_to_space_card(fresh) if fresh else None
+            if updated is not None:
+                self._after_write()
+            return updated
+
+    def delete_space_card(self, card_id: str) -> bool:
+        """删除单张卡片。"""
+        cid = str(card_id or '').strip()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                deleted = conn.execute(
+                    'DELETE FROM space_cards WHERE id = ?', (cid,)
+                ).rowcount > 0
+            if deleted:
+                self._after_write()
+            return deleted
+
+    def bind_thread_to_space(self, space_id: str, thread_id: str) -> bool:
+        """把会话绑定到空间；重复绑定幂等返回 False。"""
+        sid = str(space_id or '').strip()
+        tid = str(thread_id or '').strip()
+        if not sid or not tid:
+            raise ValueError('space_id 与 thread_id 不能为空')
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                bound = conn.execute(
+                    'INSERT OR IGNORE INTO space_threads (space_id, thread_id, created_at) '
+                    'VALUES (?, ?, ?)',
+                    (sid, tid, time.time()),
+                ).rowcount > 0
+            if bound:
+                self._after_write()
+            return bound
+
+    def unbind_thread_from_space(self, space_id: str, thread_id: str) -> bool:
+        """解除会话与空间的绑定；不存在时返回 False。"""
+        sid = str(space_id or '').strip()
+        tid = str(thread_id or '').strip()
+        if not sid or not tid:
+            raise ValueError('space_id 与 thread_id 不能为空')
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                unbound = conn.execute(
+                    'DELETE FROM space_threads WHERE space_id = ? AND thread_id = ?',
+                    (sid, tid),
+                ).rowcount > 0
+            if unbound:
+                self._after_write()
+            return unbound
+
+    def list_space_thread_ids(self, space_id: str) -> list[str]:
+        """列出空间绑定的全部会话 ID，按绑定时间升序。"""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                'SELECT thread_id FROM space_threads WHERE space_id = ? ORDER BY created_at ASC',
+                (str(space_id or '').strip(),),
+            ).fetchall()
+        return [str(r['thread_id']) for r in rows]
+
+    def list_thread_space_ids(self, thread_id: str) -> list[str]:
+        """列出会话被绑定的全部空间 ID，按绑定时间升序。"""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                'SELECT space_id FROM space_threads WHERE thread_id = ? ORDER BY created_at ASC',
+                (str(thread_id or '').strip(),),
+            ).fetchall()
+        return [str(r['space_id']) for r in rows]
+
+    # ---------- 事件触发器（event_triggers / event_runs） ----------
+
+    def create_event_trigger(
+        self,
+        name: str,
+        trigger_type: str,
+        *,
+        space_id: str = '',
+        enabled: bool = True,
+        config: dict[str, Any] | None = None,
+        prompt_template: str = '',
+        target_thread_id: str = '',
+        thread_mode: str = 'reuse',
+        engine: str = '',
+        model: str = '',
+        permission_mode: str = 'plan',
+        require_approval_for_writes: bool = True,
+        poll_interval_sec: int = 300,
+        trigger_id: str | None = None,
+    ) -> dict[str, Any]:
+        """新建事件触发器并返回解码后的完整字典。"""
+        tname = str(name or '').strip()
+        if not tname:
+            raise ValueError('name 不能为空')
+        ttype = str(trigger_type or '').strip()
+        if not ttype:
+            raise ValueError('trigger_type 不能为空')
+        tid = str(trigger_id or uuid.uuid4().hex[:16]).strip()
+        now = time.time()
+        config_json = json.dumps(config if isinstance(config, dict) else {}, ensure_ascii=False)
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO event_triggers (
+                        id, name, space_id, trigger_type, enabled, config_json,
+                        prompt_template, target_thread_id, thread_mode, engine, model,
+                        permission_mode, require_approval_for_writes, poll_interval_sec,
+                        state_json, lease_owner, lease_until, last_checked_at,
+                        last_triggered_at, last_status, last_error, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '', 0, 0, 0, 'idle', '', ?, ?)
+                    """,
+                    (
+                        tid, tname, str(space_id or ''), ttype, 1 if enabled else 0, config_json,
+                        str(prompt_template or ''), str(target_thread_id or ''),
+                        str(thread_mode or 'reuse'), str(engine or ''), str(model or ''),
+                        str(permission_mode or 'plan'), 1 if require_approval_for_writes else 0,
+                        max(1, int(poll_interval_sec)), now, now,
+                    ),
+                )
+                row = conn.execute('SELECT * FROM event_triggers WHERE id = ?', (tid,)).fetchone()
+                created = self._row_to_event_trigger(row)
+            self._after_write()
+            return created
+
+    def get_event_trigger(self, trigger_id: str) -> dict[str, Any] | None:
+        """按主键查询单个事件触发器。"""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM event_triggers WHERE id = ?', (str(trigger_id or '').strip(),)
+            ).fetchone()
+            return self._row_to_event_trigger(row) if row else None
+
+    def list_event_triggers(
+        self,
+        *,
+        space_id: str | None = None,
+        trigger_type: str | None = None,
+        enabled: bool | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """按更新时间倒序列出事件触发器，支持空间/类型/启用态过滤。"""
+        conds: list[str] = []
+        params: list[Any] = []
+        if space_id:
+            conds.append('space_id = ?')
+            params.append(str(space_id))
+        if trigger_type:
+            conds.append('trigger_type = ?')
+            params.append(str(trigger_type))
+        if enabled is not None:
+            conds.append('enabled = ?')
+            params.append(1 if enabled else 0)
+        sql = 'SELECT * FROM event_triggers'
+        if conds:
+            sql += ' WHERE ' + ' AND '.join(conds)
+        sql += ' ORDER BY updated_at DESC'
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 500
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out = [self._row_to_event_trigger(r) for r in rows]
+        return out if cap <= 0 else out[:cap]
+
+    def update_event_trigger(self, trigger_id: str, **fields: Any) -> dict[str, Any] | None:
+        """按白名单字段更新事件触发器并返回解码后的最新字典。"""
+        tid = str(trigger_id or '').strip()
+        allowed = {
+            'name', 'space_id', 'trigger_type', 'enabled', 'config', 'prompt_template',
+            'target_thread_id', 'thread_mode', 'engine', 'model', 'permission_mode',
+            'require_approval_for_writes', 'poll_interval_sec', 'state',
+            'last_checked_at', 'last_triggered_at', 'last_status', 'last_error',
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed or value is None:
+                continue
+            if key in ('enabled', 'require_approval_for_writes'):
+                sets.append(f'{key} = ?')
+                vals.append(1 if value else 0)
+            elif key == 'poll_interval_sec':
+                sets.append('poll_interval_sec = ?')
+                vals.append(max(1, int(value)))
+            elif key in ('last_checked_at', 'last_triggered_at'):
+                sets.append(f'{key} = ?')
+                vals.append(float(value))
+            elif key == 'config':
+                sets.append('config_json = ?')
+                vals.append(json.dumps(value if isinstance(value, dict) else {}, ensure_ascii=False))
+            elif key == 'state':
+                sets.append('state_json = ?')
+                vals.append(json.dumps(value if isinstance(value, dict) else {}, ensure_ascii=False))
+            else:
+                sets.append(f'{key} = ?')
+                vals.append(str(value))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute('SELECT * FROM event_triggers WHERE id = ?', (tid,)).fetchone()
+                if row is None:
+                    return None
+                if not sets:
+                    return self._row_to_event_trigger(row)
+                sets.append('updated_at = ?')
+                vals.append(time.time())
+                vals.append(tid)
+                conn.execute(f"UPDATE event_triggers SET {', '.join(sets)} WHERE id = ?", vals)
+                fresh = conn.execute('SELECT * FROM event_triggers WHERE id = ?', (tid,)).fetchone()
+                updated = self._row_to_event_trigger(fresh) if fresh else None
+            if updated is not None:
+                self._after_write()
+            return updated
+
+    def delete_event_trigger(self, trigger_id: str) -> bool:
+        """删除事件触发器并级联清理其执行记录。"""
+        tid = str(trigger_id or '').strip()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                deleted = conn.execute(
+                    'DELETE FROM event_triggers WHERE id = ?', (tid,)
+                ).rowcount > 0
+                if deleted:
+                    conn.execute('DELETE FROM event_runs WHERE trigger_id = ?', (tid,))
+            if deleted:
+                self._after_write()
+            return deleted
+
+    def claim_due_event_triggers(
+        self,
+        instance_id: str,
+        *,
+        now_ts: float | None = None,
+        lease_sec: float = 900.0,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """原子领取到期的 enabled 轮询触发器，写入租约防蓝绿双槽重复触发。
+
+        到期判定：lease_until <= now 且 last_checked_at + poll_interval_sec <= now。
+        轮询型类型覆盖 'poll'（既有约定）与 'email_imap' / 'web_watch'
+        （event_connectors 引擎实际创建的轮询触发器类型）。
+        整个候选筛选与逐条条件更新放在同一 BEGIN IMMEDIATE 事务内完成。
+        """
+        inst = str(instance_id or '').strip()
+        if not inst:
+            raise ValueError('instance_id 不能为空')
+        now = float(now_ts) if now_ts is not None else time.time()
+        lease_until = now + max(1.0, float(lease_sec))
+        try:
+            cap = max(1, int(limit))
+        except (TypeError, ValueError):
+            cap = 20
+        claimed: list[dict[str, Any]] = []
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                if not conn.in_transaction:
+                    conn.execute('BEGIN IMMEDIATE')
+                rows = conn.execute(
+                    """
+                    SELECT id FROM event_triggers
+                    WHERE enabled = 1
+                      AND trigger_type IN ('poll', 'email_imap', 'web_watch')
+                      AND lease_until <= ?
+                      AND (last_checked_at + poll_interval_sec) <= ?
+                    ORDER BY last_checked_at ASC
+                    LIMIT ?
+                    """,
+                    (now, now, cap),
+                ).fetchall()
+                for row in rows:
+                    # 条件更新与候选筛选条件一致，确保领取的原子性与互斥。
+                    cur = conn.execute(
+                        """
+                        UPDATE event_triggers
+                        SET lease_owner = ?, lease_until = ?, updated_at = ?
+                        WHERE id = ? AND enabled = 1
+                          AND trigger_type IN ('poll', 'email_imap', 'web_watch')
+                          AND lease_until <= ?
+                          AND (last_checked_at + poll_interval_sec) <= ?
+                        """,
+                        (inst, lease_until, now, str(row['id']), now, now),
+                    )
+                    if cur.rowcount:
+                        fresh = conn.execute(
+                            'SELECT * FROM event_triggers WHERE id = ?', (str(row['id']),)
+                        ).fetchone()
+                        if fresh:
+                            claimed.append(self._row_to_event_trigger(fresh))
+            if claimed:
+                self._after_write()
+            return claimed
+
+    def release_event_trigger_lease(
+        self, trigger_id: str, instance_id: str, *, now_ts: float | None = None
+    ) -> bool:
+        """释放轮询触发器租约：仅租约持有者或已过期租约允许释放。"""
+        tid = str(trigger_id or '').strip()
+        inst = str(instance_id or '').strip()
+        now = float(now_ts) if now_ts is not None else time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                released = conn.execute(
+                    """
+                    UPDATE event_triggers
+                    SET lease_owner = '', lease_until = 0, updated_at = ?
+                    WHERE id = ? AND (lease_owner = ? OR lease_until <= ?)
+                    """,
+                    (now, tid, inst, now),
+                ).rowcount > 0
+            if released:
+                self._after_write()
+            return released
+
+    def create_event_run(
+        self,
+        trigger_id: str,
+        *,
+        status: str = 'triggered',
+        event_summary: str = '',
+        payload_excerpt: str = '',
+        thread_id: str = '',
+        approval_id: str = '',
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """新建一条事件执行记录并返回完整字典。"""
+        tid = str(trigger_id or '').strip()
+        if not tid:
+            raise ValueError('trigger_id 不能为空')
+        rid = str(run_id or uuid.uuid4().hex[:16]).strip()
+        now = time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO event_runs (
+                        id, trigger_id, status, event_summary, payload_excerpt,
+                        thread_id, approval_id, duration_ms, created_at, finished_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0)
+                    """,
+                    (
+                        rid, tid, str(status or 'triggered'), str(event_summary or ''),
+                        str(payload_excerpt or ''), str(thread_id or ''), str(approval_id or ''), now,
+                    ),
+                )
+                row = conn.execute('SELECT * FROM event_runs WHERE id = ?', (rid,)).fetchone()
+                created = self._row_to_event_run(row)
+            self._after_write()
+            return created
+
+    def update_event_run(self, run_id: str, **fields: Any) -> dict[str, Any] | None:
+        """按白名单字段更新事件执行记录并返回最新字典。"""
+        rid = str(run_id or '').strip()
+        allowed = {
+            'status', 'event_summary', 'payload_excerpt', 'thread_id',
+            'approval_id', 'duration_ms', 'finished_at',
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed or value is None:
+                continue
+            if key == 'duration_ms':
+                sets.append('duration_ms = ?')
+                vals.append(max(0, int(value)))
+            elif key == 'finished_at':
+                sets.append('finished_at = ?')
+                vals.append(float(value))
+            else:
+                sets.append(f'{key} = ?')
+                vals.append(str(value))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute('SELECT * FROM event_runs WHERE id = ?', (rid,)).fetchone()
+                if row is None:
+                    return None
+                if not sets:
+                    return self._row_to_event_run(row)
+                vals.append(rid)
+                conn.execute(f"UPDATE event_runs SET {', '.join(sets)} WHERE id = ?", vals)
+                fresh = conn.execute('SELECT * FROM event_runs WHERE id = ?', (rid,)).fetchone()
+                updated = self._row_to_event_run(fresh) if fresh else None
+            if updated is not None:
+                self._after_write()
+            return updated
+
+    def list_event_runs(
+        self,
+        *,
+        trigger_id: str | None = None,
+        status: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """按创建时间倒序列出事件执行记录，支持触发器/状态过滤。"""
+        conds: list[str] = []
+        params: list[Any] = []
+        if trigger_id:
+            conds.append('trigger_id = ?')
+            params.append(str(trigger_id))
+        if status:
+            conds.append('status = ?')
+            params.append(str(status))
+        sql = 'SELECT * FROM event_runs'
+        if conds:
+            sql += ' WHERE ' + ' AND '.join(conds)
+        sql += ' ORDER BY created_at DESC'
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 200
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out = [self._row_to_event_run(r) for r in rows]
+        return out if cap <= 0 else out[:cap]

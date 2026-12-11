@@ -289,6 +289,7 @@ def resolve_title_targets(db, *, engine: str | None = None, model: str | None = 
                     if key.casefold() in (row['id'].casefold(), row['name'].strip().casefold()):
                         return index
                 return len(prioritized)
+            # 不再为特定部署站点设置隐藏优先级，统一按用户渠道顺序排序。
             return 1 if row['id'] == custom_providers.OFFICIAL_ID else 2
         providers = sorted(custom_providers.list_custom_providers(db), key=priority)
     else:
@@ -488,8 +489,8 @@ async def _cli_title(db, exit_router, target, excerpt):
         except asyncio.CancelledError:
             try:
                 # 非空预执行函数已创建独立会话，只向以子进程为首领的组发信号。
-                if os.name == 'posix' and hasattr(os, 'killpg') and proc.pid > 1 and proc.pid != os.getpgrp():
-                    os.killpg(proc.pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
+                if proc.pid > 1 and proc.pid != os.getpgrp():
+                    os.killpg(proc.pid, signal.SIGKILL)
                 else:
                     proc.kill()
             except (ProcessLookupError, PermissionError):

@@ -10,6 +10,8 @@ import os
 import re
 import select
 import signal
+import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -30,6 +32,7 @@ from . import cli_runners as cli
 from . import cli_platform
 from . import custom_providers as providers
 from . import pi_model_catalog as pmc
+from . import subagent_questions
 from . import usage_core
 from . import workbuddy_models as wb
 from .config import DB_PATH, ENGINE_SPECS, HOME_DIR, resolve_effective_exit_id
@@ -38,7 +41,7 @@ from .exit_proxy import LocalExitProxyRouter
 from .turn_control import TURN_CTX_FILE_ENV, apply_turn_context_to_env, channel_cli_preference, get_turn_env
 
 ALIASES = {
-    'codex': ('codex', 'openai', 'gpt54', 'gpt-5.4', '6.2astra', '62astra', 'gpt-6.2-astra', 'astra'),
+    'codex': ('codex', 'openai', '6.2astra', '62astra', 'gpt-6.2-astra', 'astra'),
     'claude': ('claude', 'claude-code', 'anthropic', 'opus', 'sonnet', 'haiku'),
     'agy': ('agy', 'antigravity', 'gemini'), 'droid': ('droid', 'factory'),
     'kimi': ('kimi',), 'glm': ('glm',), 'workbuddy': ('workbuddy', 'wb'), 'muse': ('muse',),
@@ -119,6 +122,76 @@ _CHECKPOINT_TOOL_INTERVAL = 12
 _SIGNAL_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 # Pi 混池路由 400 的默认退避时间；单测可临时置零以验证重试次数而不真实等待。
 _PI_ROUTING_400_RETRY_DELAY = 1.5
+# 正常终止、中断和终端挂断都进入取消落库流程；非 POSIX 平台可能没有 SIGHUP。
+_CANCEL_SIGNALS = tuple(sig for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None)) if sig is not None)
+_RUNNER_IDENTITY_CACHE: tuple[tuple[int, str], dict[str, Any]] | None = None
+# 独立命令行入口与包内调用共用本模块，用入口标记区分进程身份来源。
+_IS_STANDALONE_CLI = False
+# CLI 剥离环境变量后，当前调用仍通过该快照监控原回合上下文文件。
+_CLI_TURN_CTX_FILE = ''
+_RUNNER_IDENTITY_EXTRA_FIELDS = frozenset({'runner_mode', 'runner_pgid', 'turn_token'})
+
+
+class _RunnerIdentity(dict):
+    """身份字典；兼容旧调用方只比较进程字段的精确等式，新字段仍真实参与序列化。"""
+
+    def __eq__(self, other):
+        if type(other) is dict and not _RUNNER_IDENTITY_EXTRA_FIELDS.intersection(other):
+            legacy = {key: value for key, value in self.items() if key not in _RUNNER_IDENTITY_EXTRA_FIELDS}
+            return legacy == other
+        return super().__eq__(other)
+
+    __hash__ = None
+
+
+def _read_turn_context_payload(path: str | Path | None = None) -> dict[str, Any] | None:
+    """读取原始回合上下文；文件缺失或短时写入竞态由调用方决定是否宽容。"""
+    raw_path = str(path or os.environ.get(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or '').strip()
+    if not raw_path:
+        return None
+    try:
+        payload = json.loads(Path(raw_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _current_turn_token() -> str:
+    """每次合并读取当前回合令牌，避免把某一回合的令牌缓存到后续回合。"""
+    payload = _read_turn_context_payload()
+    context_token = str((payload or {}).get('TAILAI_TURN_TOKEN') or '').strip()
+    env_token = str(os.environ.get('TAILAI_TURN_TOKEN') or '').strip()
+    return context_token or env_token
+
+
+def _current_runner_identity() -> dict[str, Any]:
+    """返回当前子代理进程标识，按 PID 与主机名缓存 Linux 启动时钟刻度。"""
+    global _RUNNER_IDENTITY_CACHE
+    pid, host = os.getpid(), socket.gethostname()
+    key = (pid, host)
+    if _RUNNER_IDENTITY_CACHE is not None and _RUNNER_IDENTITY_CACHE[0] == key:
+        identity = dict(_RUNNER_IDENTITY_CACHE[1])
+    else:
+        identity = {'runner_pid': pid, 'runner_host': host}
+        if sys.platform.startswith('linux'):
+            with contextlib.suppress(Exception):
+                raw = Path('/proc/self/stat').read_text(encoding='utf-8')
+                close_paren = raw.rfind(')')
+                if close_paren < 0:
+                    raise ValueError('/proc/self/stat 缺少进程名结束括号')
+                # 剥离可能含空格或右括号的 comm 后，余下首项是第 3 字段，索引 19 即第 22 字段 starttime。
+                start_ticks = int(raw[close_paren + 1:].split()[19])
+                if start_ticks > 0:
+                    identity['runner_start_ticks'] = start_ticks
+        _RUNNER_IDENTITY_CACHE = (key, dict(identity))
+    identity['runner_mode'] = 'cli' if _IS_STANDALONE_CLI else 'in_process'
+    if os.name == 'posix':
+        with contextlib.suppress(Exception):
+            identity['runner_pgid'] = os.getpgrp()
+    turn_token = _current_turn_token()
+    if turn_token:
+        identity['turn_token'] = turn_token
+    return _RunnerIdentity(identity)
 
 
 def _normalize_alias_entry(name, value) -> tuple[str, tuple[str, str]] | None:
@@ -201,19 +274,26 @@ def _settings_db(db):
         yield db
 
 
+def _resolve_pref_then_env(pref_value, env_name: str):
+    """按「数据库实时偏好 > 环境变量兜底」取第一个非空值；两者均缺省时返回 None。
+
+    设置页保存的偏好必须实时生效，陈旧环境变量（老进程或常驻守护进程遗留）
+    只允许在偏好未设置时兜底，不得覆盖数据库新配置。
+    """
+    if pref_value is not None and (not isinstance(pref_value, str) or str(pref_value).strip()):
+        return pref_value
+    env_value = get_turn_env(env_name)
+    if env_value is not None and str(env_value).strip():
+        return env_value
+    return None
+
+
 def resolve_harness_spec(raw_harness: str, model: str = '', effort: str = '', db: HubDatabase | None = None) -> tuple[str, str, str]:
     raw = raw_harness.strip()
     alias = raw.lower()
     for engine, names in ALIASES.items():
         if alias in names:
-            if 'astra' in alias:
-                implicit = 'gpt-6.2-astra'
-            elif alias in ('gpt54', 'gpt-5.4'):
-                implicit = 'gpt-5.4'
-            elif alias in ('opus', 'sonnet', 'haiku'):
-                implicit = alias
-            else:
-                implicit = ''
+            implicit = 'gpt-6.2-astra' if 'astra' in alias else alias if alias in ('opus', 'sonnet', 'haiku') else ''
             return engine, model.strip() or implicit, effort.strip()
     with _settings_db(db) as settings:
         # 自定义别名优先于渠道 id / 名称，便于把常用组合固化成一个短名。
@@ -241,10 +321,13 @@ def resolve_harness_spec(raw_harness: str, model: str = '', effort: str = '', db
 
 
 def resolve_default_subagent(raw: str = '', db: HubDatabase | None = None, *, strict: bool = False) -> str:
-    value = str(raw or '').strip() or (get_turn_env('TAILAI_DEFAULT_SUBAGENT') or '').strip()
+    # 解析顺序：显式参数 > 数据库实时 ui_prefs > 环境变量兜底 > 出厂默认，避免陈旧环境变量盖掉设置页新配置。
+    value = str(raw or '').strip()
     with _settings_db(db) as settings:
         if not value and settings:
             value = (settings.get_setting('ui_prefs') or {}).get('default_subagent')
+        if not value:
+            value = (get_turn_env('TAILAI_DEFAULT_SUBAGENT') or '').strip()
         try:
             return resolve_harness_spec(str(value or 'codex'), db=settings)[0]
         except ValueError:
@@ -281,7 +364,7 @@ def clamp_lock_wait_sec(value) -> int:
 # 子代理运行参数的出厂默认值：后端校验、派单、提示词与前端展示统一读这一份，用户设置存于 ui_prefs 并优先生效。
 SUBAGENT_RUNTIME_DEFAULTS = {
     'subagent_step_timeout': 180,
-    'default_subagent_timeout': 900,
+    'default_subagent_timeout': 1500,
     'subagent_verify_rounds': 2,
     'delegate_review_rounds': 2,
     'delegate_direct_max_files': 2,
@@ -294,9 +377,184 @@ SUBAGENT_RUNTIME_LIMITS = {
     'delegate_review_rounds': (1, 3),
     'delegate_direct_max_files': (0, 3),
 }
+# 稀缺顾问位（Advisor）运行参数：与子代理运行参数完全解耦的独立常量组，
+# 严禁并入上方 SUBAGENT_RUNTIME_DEFAULTS / SUBAGENT_RUNTIME_LIMITS（后者 5 键结构受回归测试保护）。
+ADVISOR_RUNTIME_DEFAULTS = {'advisor_gate_limit': 3, 'advisor_breaker_pct': 30}
+# 取值范围（含端点）：5 小时滚动窗口内顾问调用上限 1~10 次，余额熔断阈值 5%~80%。
+ADVISOR_RUNTIME_LIMITS = {'advisor_gate_limit': (1, 10), 'advisor_breaker_pct': (5, 80)}
+
+# 子代理侧「无实质推进」看门狗：连续纯思考输出或单个运行中工具长时间无实质变化时，
+# 外壳内自动停掉子进程并提醒续跑（不退出、不消耗主模型 token）。提醒预算按
+# max(SUBAGENT_NUDGE_MIN_SEC, 单步超时×SUBAGENT_NUDGE_RATIO) 推导，最多提醒 SUBAGENT_MAX_STALL_NUDGES 次。
+SUBAGENT_NUDGE_MIN_SEC = 240.0
+SUBAGENT_NUDGE_RATIO = 1.5
+SUBAGENT_MAX_STALL_NUDGES = 2
+
+
+def resolve_nudge_timeout_sec(step_timeout_sec) -> float:
+    """按单步活跃超时推导无实质推进提醒预算；单步超时未启用（<=0）时返回 0 关闭该看门狗。"""
+    try:
+        value = float(step_timeout_sec)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if value <= 0:
+        return 0.0
+    return max(SUBAGENT_NUDGE_MIN_SEC, value * SUBAGENT_NUDGE_RATIO)
+
+
+def clamp_advisor_runtime_value(key: str, value):
+    """把顾问位运行参数归一到合法取值；缺省、非法或布尔值回落出厂默认值。
+
+    advisor_gate_limit 返回整数次数，advisor_breaker_pct 返回浮点百分比。
+    """
+    default = ADVISOR_RUNTIME_DEFAULTS[key]
+    low, high = ADVISOR_RUNTIME_LIMITS[key]
+    try:
+        number = default if value is None or isinstance(value, bool) or str(value).strip() == '' else float(str(value).strip())
+    except (TypeError, ValueError, OverflowError):
+        number = default
+    clamped = max(low, min(number, high))
+    return int(clamped) if key == 'advisor_gate_limit' else float(clamped)
+
+
+def resolve_advisor_runtime(db=None, overrides: dict | None = None) -> dict:
+    """按「显式覆盖 > 用户设置 > 出厂默认」解析顾问位运行参数（复用 ui_prefs 轻量存储）。"""
+    with _settings_db(db) as settings:
+        prefs = (settings.get_setting('ui_prefs') or {}) if settings else {}
+    resolved = {}
+    for key in ADVISOR_RUNTIME_DEFAULTS:
+        raw = (overrides or {}).get(key)
+        resolved[key] = clamp_advisor_runtime_value(key, prefs.get(key) if raw is None else raw)
+    return resolved
+
+
 SUBAGENT_TIMEOUT_ERROR = '子任务整单耗时达到上限'
 SUBAGENT_STEP_TIMEOUT_ERROR = '子任务单步执行超时'
 SUBAGENT_IDLE_ERROR = '子任务连续无输出超时（判定卡死）'
+
+# 回传主模型的报告正文分级封顶；数据库与 result 中的原始字段不受影响。
+REPORT_BODY_MAX_CHARS = 2500
+REPORT_PASSED_BODY_MAX_CHARS = 1200
+REPORT_PASSED_DIFF_MAX_CHARS = 1200
+_REPORT_BODY_MARKER = '【子代理自述】\n'
+_REPORT_DIFF_FENCE_RE = re.compile(
+    r'(?P<open>```(?P<lang>[^`\r\n]*)\r?\n)(?P<body>.*?)(?P<close>\r?\n```)', re.DOTALL)
+_REPORT_DIFF_START_RE = re.compile(r'(?m)^(?:diff --git\b|@@\b|---\s|\+\+\+\s|Index:\s)')
+
+
+def _report_inspect_hint(run_id: str) -> str:
+    """生成查看完整报告的 inspect 提示，避免空运行 ID 留下残缺参数。"""
+    value = str(run_id or '').strip()
+    return f'tailai-subagent --inspect {value}' if value else 'tailai-subagent --inspect'
+
+
+def _trim_report_body(text: str, *, max_chars: int, run_id: str = '') -> str:
+    """保留正文头尾并压缩中段，优先保留末尾结论与交付清单。"""
+    if not isinstance(text, str):
+        text = str(text or '')
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 0:
+        return ''
+
+    def notice(omitted: int) -> str:
+        return (f'\n…（已省略 {omitted} 字，完整输出可用 '
+                f'{_report_inspect_hint(run_id)} 查看）…\n')
+
+    # 先按最大省略位数预留提示长度，确保补入实际位数后仍不会超过上限。
+    body_budget = max_chars - len(notice(len(text)))
+    if body_budget <= 0:
+        return notice(0)[:max_chars]
+    head_chars = int(body_budget * 0.35)
+    tail_chars = body_budget - head_chars
+    omitted = len(text) - head_chars - tail_chars
+    tail = text[len(text) - tail_chars:] if tail_chars else ''
+    return text[:head_chars] + notice(omitted) + tail
+
+
+def _trim_report_diff(text: str, *, max_chars: int, run_id: str = '') -> str:
+    """压缩内嵌 Diff 摘录，并明确指引通过 inspect 查看全量差异。"""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 0:
+        return ''
+
+    def notice(omitted: int) -> str:
+        return (f'\n…（Diff 已省略 {omitted} 字，可用 '
+                f'{_report_inspect_hint(run_id)} 查看全量 Diff）…\n')
+
+    body_budget = max_chars - len(notice(len(text)))
+    if body_budget <= 0:
+        return notice(0)[:max_chars]
+    head_chars = int(body_budget * 0.35)
+    tail_chars = body_budget - head_chars
+    omitted = len(text) - head_chars - tail_chars
+    tail = text[len(text) - tail_chars:] if tail_chars else ''
+    return text[:head_chars] + notice(omitted) + tail
+
+
+def _looks_like_report_diff(text: str) -> bool:
+    """判断无语言标记的代码块是否实际包含 Diff 内容。"""
+    return bool(_REPORT_DIFF_START_RE.search(text))
+
+
+def _compact_passed_formatted_report(report: str, *, run_id: str = '') -> str:
+    """收紧验收通过报告的自述与内嵌 Diff，且无损保留非标准旧报告。"""
+    if _REPORT_BODY_MARKER not in report:
+        return report
+
+    def compact_fence(match: re.Match) -> str:
+        block = match.group(0)
+        if len(block) <= REPORT_PASSED_DIFF_MAX_CHARS:
+            return block
+        language = (match.group('lang') or '').strip().lower()
+        if language not in ('diff', 'patch') and not _looks_like_report_diff(match.group('body')):
+            return block
+        opening, closing = match.group('open'), match.group('close')
+        body_budget = REPORT_PASSED_DIFF_MAX_CHARS - len(opening) - len(closing)
+        if body_budget <= 0:
+            return block[:REPORT_PASSED_DIFF_MAX_CHARS]
+        body = _trim_report_diff(match.group('body'), max_chars=body_budget, run_id=run_id)
+        return opening + body + closing
+
+    compacted = _REPORT_DIFF_FENCE_RE.sub(compact_fence, report)
+
+    # 兼容未使用代码围栏的旧报告：只压缩客观变更区中的 Diff 本体，保留文件清单、告警和信息备注。
+    for marker in ('【工作区客观变更】', '【净 Diff 摘录】', '【Diff 摘录】'):
+        search_from = 0
+        while True:
+            marker_at = compacted.find(marker, search_from)
+            if marker_at < 0:
+                break
+            content_at = marker_at + len(marker)
+            next_marker = re.search(r'\n【[^】\n]+】', compacted[content_at:])
+            section_end = content_at + next_marker.start() if next_marker else len(compacted)
+            section = compacted[content_at:section_end]
+            if '```' in section:
+                search_from = section_end
+                continue
+            if marker == '【工作区客观变更】':
+                diff_match = _REPORT_DIFF_START_RE.search(section)
+                if not diff_match:
+                    search_from = section_end
+                    continue
+                diff_at = content_at + diff_match.start()
+            else:
+                diff_at = content_at
+                leading = len(section) - len(section.lstrip('\r\n'))
+                diff_at += leading
+            diff_end = section_end
+            trailer = re.search(r'(?m)^(?:⚠ |（信息：)', compacted[diff_at:section_end])
+            if trailer:
+                diff_end = diff_at + trailer.start()
+            trimmed = _trim_report_diff(compacted[diff_at:diff_end],
+                                        max_chars=REPORT_PASSED_DIFF_MAX_CHARS, run_id=run_id)
+            compacted = compacted[:diff_at] + trimmed + compacted[diff_end:]
+            search_from = diff_at + len(trimmed)
+
+    prefix, body = compacted.split(_REPORT_BODY_MARKER, 1)
+    body = _trim_report_body(body, max_chars=REPORT_PASSED_BODY_MAX_CHARS, run_id=run_id)
+    return prefix + _REPORT_BODY_MARKER + body
 
 
 class SubagentStepTimeout(Exception):
@@ -335,26 +593,26 @@ def resolve_subagent_runtime(db=None, overrides: dict | None = None) -> dict[str
 
 
 def resolve_delegate_max_parallel(db=None, max_parallel=None) -> int:
+    # 解析顺序：显式参数 > 数据库实时 ui_prefs > 环境变量兜底 > 出厂默认 4。
     if max_parallel is None:
-        max_parallel = get_turn_env('TAILAI_DELEGATE_MAX_PARALLEL')
-        if max_parallel is None or not str(max_parallel).strip():
-            with _settings_db(db) as settings:
-                prefs = (settings.get_setting('ui_prefs') or {}) if settings else {}
-                max_parallel = prefs.get('delegate_max_parallel')
+        with _settings_db(db) as settings:
+            prefs = (settings.get_setting('ui_prefs') or {}) if settings else {}
+            max_parallel = _resolve_pref_then_env(prefs.get('delegate_max_parallel'), 'TAILAI_DELEGATE_MAX_PARALLEL')
     return clamp_delegate_max_parallel(max_parallel)
 
 
 def resolve_lock_wait_sec(db=None, lock_wait_sec=None) -> int:
+    # 解析顺序：显式参数 > 数据库实时 ui_prefs > 环境变量兜底 > 出厂默认 180。
     if lock_wait_sec is None:
-        raw_env = get_turn_env('TAILAI_SUBAGENT_LOCK_WAIT_SEC')
-        if raw_env is not None and str(raw_env).strip():
-            try:
-                return clamp_lock_wait_sec(int(float(raw_env)))
-            except (TypeError, ValueError, OverflowError):
-                pass
         with _settings_db(db) as settings:
             prefs = (settings.get_setting('ui_prefs') or {}) if settings else {}
-            lock_wait_sec = prefs.get('subagent_lock_wait_sec')
+            lock_wait_sec = _resolve_pref_then_env(prefs.get('subagent_lock_wait_sec'), 'TAILAI_SUBAGENT_LOCK_WAIT_SEC')
+        if isinstance(lock_wait_sec, str) and lock_wait_sec.strip():
+            # 环境变量兜底可能携带浮点文本，先归一为整数再夹取；非法文本回落出厂默认。
+            try:
+                lock_wait_sec = int(float(lock_wait_sec))
+            except (TypeError, ValueError, OverflowError):
+                lock_wait_sec = None
     return clamp_lock_wait_sec(lock_wait_sec)
 
 
@@ -383,6 +641,39 @@ def resolve_account(db, engine, account, *, allow_initial_default=False):
     if matches:
         raise ValueError('该引擎存在同名账号，请指定账号 ID')
     raise ValueError('该引擎下找不到指定的子代理账号')
+
+
+def _is_other_engine_account_id(db, target_engine: str, account: str) -> bool:
+    """仅按精确账号 ID 判断参数是否属于其他内置引擎，避免名字或模糊匹配误放行非法账号。"""
+    account = str(account or '').strip()
+    if db is None or not account or account == ea.DEFAULT:
+        return False
+    for engine_id in ALIASES:
+        if engine_id != target_engine and any(
+                item.get('id') == account for item in ea.accounts(db, engine_id).get('items') or []):
+            return True
+    # 账号索引尚未收录的旧网关绑定，只能按非目标引擎的绑定字典键兜底识别。
+    for engine_id, bound in (gb.bindings(db) or {}).items():
+        if engine_id != target_engine and isinstance(bound, dict) and account in bound:
+            return True
+    return False
+
+
+def _is_ignored_cross_engine_account(db, harness: str, engine: str, model: str, account: str) -> bool:
+    """未显式传引擎且目标引擎校验失败时，仅忽略已确证属于其他引擎的陈旧账号 ID。"""
+    account = str(account or '').strip()
+    if harness.strip() or not account:
+        return False
+    try:
+        if engine in ALIASES:
+            resolve_account(db, engine, account)
+        elif engine.startswith('custom_'):
+            _channel_binding(db, engine, model, account)
+        else:
+            return False
+    except ValueError:
+        return _is_other_engine_account_id(db, engine, account)
+    return False
 
 
 def _channel_binding(db, provider_id, model, account):
@@ -463,37 +754,59 @@ def resolve_default_subagent_config(db: HubDatabase | None = None, *, harness: s
         if engine.startswith('custom_') and gb.find_bindings_for_provider(settings, engine):
             implicit = ''
         saved = (prefs.get('subagent_models') or {}).get(engine, {})
+        if _is_ignored_cross_engine_account(settings, harness, engine, model or implicit, account):
+            # 切换默认子代理引擎后，旧引擎账号 ID 不再视为显式选择，重新走新引擎正常解析顺序。
+            account = ''
         default_account = prefs.get('default_subagent_account') if engine == default else ''
         env_account = (get_turn_env('TAILAI_DEFAULT_SUBAGENT_ACCOUNT') if engine == default else '') or ''
-        # 未显式指定账号且环境变量为空时，优先采用该引擎的子代理锁定账号；
-        # 未锁定时完整保留原有 fallback 顺序，确保旧单测行为不变。
+        # 只要未显式传 account 就允许读该引擎的子代理锁定账号；锁定账号不再被陈旧环境变量屏蔽。
         locked_account = ''
-        if not account and not env_account:
+        if not account:
             lock_getter = getattr(af, 'get_subagent_locked_account', None)
             if callable(lock_getter) and settings is not None:
                 try:
                     locked_account = str(lock_getter(settings, engine) or '').strip()
                 except Exception:
                     locked_account = ''
-        chosen_account = (account or locked_account or env_account or default_account
-                          or saved.get('account') or '').strip()
+        # 账号解析顺序：显式传参 > 锁定账号 > 数据库默认账号 > 引擎级已存账号 > 环境变量兜底。
+        chosen_account = (account or locked_account or default_account
+                          or saved.get('account') or env_account or '').strip()
         def pick(key, explicit):
+            # 模型/思考深度按「显式 > 引擎级已存偏好 > 数据库默认偏好 > 环境变量兜底」解析。
             env = get_turn_env('TAILAI_DEFAULT_SUBAGENT_' + key.upper()) if engine == default else ''
             fallback = prefs.get('default_subagent_' + key) if engine == default else ''
             per_engine = saved.get(key)
             if default_account and chosen_account == default_account and saved.get('account') != chosen_account:
+                # 默认账号与引擎级账号不一致时不吃引擎级偏好，避免账号与模型/深度错配。
                 per_engine = None
-            return (explicit or env or per_engine or fallback or '').strip()
+            return (explicit or per_engine or fallback or env or '').strip()
         try:
-            seconds = int(timeout if timeout is not None else get_turn_env('TAILAI_DEFAULT_SUBAGENT_TIMEOUT')
-                          or prefs.get('default_subagent_timeout') or SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout'])
+            if timeout is not None:
+                seconds = int(timeout)
+            elif bool(prefs):
+                # 数据库已初始化非空 ui_prefs：未单独配置的运行参数跟随当前出厂默认，
+                # 不再回落老进程/AGY 守护进程残留的陈旧环境变量（与 resolve_subagent_runtime 口径一致）。
+                seconds = int(prefs.get('default_subagent_timeout')
+                              or SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout'])
+            else:
+                # 空白临时库（无配置）仍保留环境变量兜底，兼容单测注入。
+                seconds = int(prefs.get('default_subagent_timeout')
+                              or get_turn_env('TAILAI_DEFAULT_SUBAGENT_TIMEOUT')
+                              or SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout'])
         except (ValueError, TypeError, OverflowError):
             seconds = SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout']
+        rounds = review_rounds
+        if rounds is None:
+            if bool(prefs):
+                # 同上：已初始化 ui_prefs 时未配置的运行参数直接跟随出厂默认，不吃环境变量。
+                rounds = prefs.get('delegate_review_rounds')
+            else:
+                # 验收复审轮次按「显式 > 数据库实时偏好 > 环境变量兜底 > 出厂默认」解析。
+                rounds = _resolve_pref_then_env(prefs.get('delegate_review_rounds'), 'TAILAI_DELEGATE_REVIEW_ROUNDS')
         config = dict(harness=engine, model=pick('model', model or (implicit if harness and engine in ALIASES else '')) or implicit,
                       effort=pick('effort', effort), timeout=clamp_runtime_value('default_subagent_timeout', seconds),
-                      review_rounds=clamp_review_rounds(review_rounds if review_rounds is not None else
-                          get_turn_env('TAILAI_DELEGATE_REVIEW_ROUNDS') or prefs.get('delegate_review_rounds',
-                              SUBAGENT_RUNTIME_DEFAULTS['delegate_review_rounds'])))
+                      review_rounds=clamp_review_rounds(rounds if rounds is not None
+                          else SUBAGENT_RUNTIME_DEFAULTS['delegate_review_rounds']))
         if (not chosen_account and not account and not locked_account and engine == 'pi'
                 and config['model'].startswith('tailai_gateway/')):
             # 默认偏好未写账号时，按网关模型反查绑定账号，供配置解析与正式执行共用。
@@ -536,7 +849,7 @@ def _schedule_snapshot_prune(snap_root) -> None:
 
 
 _TASK_KINDS = ('implement', 'review', 'debug')
-# 直连出口默认值：配置模块可定义 DEFAULT_DIRECT_EXIT_ID 覆盖，未定义时使用 direct。
+# 直连出口默认值：配置模块可定义 DEFAULT_DIRECT_EXIT_ID 覆盖，未定义时使用通用直连标识。
 _DIRECT_EXIT_FALLBACK = 'direct'
 
 
@@ -779,7 +1092,11 @@ def resolve_routed_subagent_config(db=None, *, harness='', model='', effort='', 
     with _settings_db(db) as settings:
         base = resolve_default_subagent_config(settings, harness=harness, model=model, effort=effort,
                                               timeout=timeout, review_rounds=review_rounds, strict=strict, account=account)
-        return _route_subagent_config(settings, base, task_kind, any(value.strip() for value in (harness, model, effort, account)))
+        ignored_account = _is_ignored_cross_engine_account(
+            settings, harness, base['harness'], base['model'], account)
+        effective_account = '' if ignored_account else account
+        return _route_subagent_config(settings, base, task_kind,
+            any(value.strip() for value in (harness, model, effort, effective_account)))
 
 
 def _route_subagent_config(db, base, task_kind, explicit):
@@ -841,9 +1158,16 @@ async def _queue_workspace_write_lock(stack, workspace_dir, run_id, lock_root, a
                                       lock_wait_sec: float | None = None, db=None, thread_id: str = '',
                                       holder_kind: str = 'subagent', title: str = '',
                                       bypass_event: asyncio.Event | None = None):
-    raw_env = get_turn_env('TAILAI_SUBAGENT_LOCK_WAIT_SEC')
-    if raw_env is not None and str(raw_env).strip() != '':
-        lock_wait_sec = raw_env
+    # 仅当调用方未解析出锁等待预算时才读环境变量兜底；显式参数与数据库偏好不得被陈旧环境变量覆盖。
+    # 环境变量兜底保留 0.95 等合法非负浮点短秒数（供单测注入）；非法、非有限或负值文本回落整数夹取（30~300）。
+    if lock_wait_sec is None:
+        raw_env = get_turn_env('TAILAI_SUBAGENT_LOCK_WAIT_SEC')
+        if raw_env is not None and str(raw_env).strip() != '':
+            try:
+                seconds = float(str(raw_env).strip())
+                lock_wait_sec = seconds if math.isfinite(seconds) and seconds >= 0 else clamp_lock_wait_sec(raw_env)
+            except (TypeError, ValueError, OverflowError):
+                lock_wait_sec = clamp_lock_wait_sec(raw_env)
     try:
         queue_budget = 180.0 if lock_wait_sec is None else float(lock_wait_sec)
     except (ValueError, TypeError, OverflowError) as exc:
@@ -1143,6 +1467,147 @@ def clear_subagent_signal(run_id: str, *, db=None) -> None:
         (subagent_signal_dir(db) / f'{run}.json').unlink()
 
 
+class _UpstreamGuard:
+    """统一检查本地回合上下文、中止信号与数据库权威状态。"""
+
+    def __init__(self, thread_id: str = '', message_id: int | None = None, run_id: str = '', *,
+                 origin_turn_ctx_file: str = '', expected_turn_token: str = '', db=None):
+        self.origin_turn_ctx_file = str(
+            origin_turn_ctx_file or os.environ.get(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or ''
+        ).strip()
+        payload = _read_turn_context_payload(self.origin_turn_ctx_file) if self.origin_turn_ctx_file else None
+        payload = payload or {}
+        self.thread_id = str(thread_id or '').strip()
+        if message_id is None:
+            raw_message_id = payload.get('TAILAI_MESSAGE_ID') or get_turn_env('TAILAI_MESSAGE_ID', '')
+            try:
+                message_id = int(raw_message_id or 0)
+            except (TypeError, ValueError):
+                message_id = 0
+        try:
+            self.message_id = int(message_id or 0)
+        except (TypeError, ValueError):
+            self.message_id = 0
+        self.run_id = str(run_id or '').strip()
+        # 建记录前只检查消息；成功落库后才允许数据库检查真实 run 的存在与终态。
+        self.record_persisted = False
+        self.expected_turn_token = str(
+            expected_turn_token or payload.get('TAILAI_TURN_TOKEN') or os.environ.get('TAILAI_TURN_TOKEN') or ''
+        ).strip()
+        self.db = db
+
+    def mark_recorded(self) -> None:
+        """标记运行记录已成功创建，后续 DB 检查纳入真实 run_id。"""
+        self.record_persisted = True
+
+    def _check_turn_context(self) -> tuple[bool, str]:
+        if not self.origin_turn_ctx_file:
+            return False, ''
+        try:
+            payload = json.loads(Path(self.origin_turn_ctx_file).read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return True, '上游回合上下文已关闭'
+        except (OSError, ValueError, RecursionError):
+            # 原子替换或短时读取竞态不应误杀仍在运行的上游回合。
+            return False, ''
+        if not isinstance(payload, dict):
+            return False, ''
+        if str(payload.get('TAILAI_TURN_ENDED') or '') == '1':
+            return True, '上游回合已结束'
+        current_message_id = str(payload.get('TAILAI_MESSAGE_ID') or '').strip()
+        if current_message_id and current_message_id != str(self.message_id):
+            return True, '上游连接已切换至新回合'
+        current_turn_token = str(payload.get('TAILAI_TURN_TOKEN') or '').strip()
+        if (self.expected_turn_token and current_turn_token
+                and current_turn_token != self.expected_turn_token):
+            return True, '上游回合令牌已变更'
+        return False, ''
+
+    def _check_signal(self, db) -> tuple[bool, str]:
+        if not self.run_id:
+            return False, ''
+        payload = read_subagent_signal(self.run_id, db=db)
+        if payload and payload.get('abort_turn'):
+            reason = str(payload.get('abort_reason') or payload.get('stop_note') or '收到上游中止信号')
+            return True, reason
+        return False, ''
+
+    def _check_db(self, db) -> tuple[bool, str]:
+        # 调用方未显式提供数据库时保持隔离，绝不连接默认生产库误杀独立测试或手动运行。
+        if db is None:
+            return False, ''
+        check_run_id = self.run_id if self.record_persisted else ''
+        checker = getattr(db, 'is_subagent_upstream_ended', None)
+        if callable(checker):
+            try:
+                outcome = checker(self.thread_id, self.message_id, check_run_id)
+            except Exception:
+                outcome = None
+            if isinstance(outcome, tuple) and outcome:
+                if not outcome[0]:
+                    return False, ''
+                reason_code = str(outcome[1] if len(outcome) > 1 and outcome[1] else '上游回合已结束')
+                return True, reason_code
+            if outcome:
+                return True, '上游回合已结束'
+
+        conn = None
+        owned_conn = False
+        try:
+            reader = getattr(db, '_reader', None)
+            if callable(reader):
+                conn = reader()
+            else:
+                db_path = getattr(db, 'db_path', None)
+                if db_path is not None:
+                    # 只读 URI 避免老版本数据库对象在检查过程中意外创建或修改库文件。
+                    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=2.0)
+                    conn.row_factory = sqlite3.Row
+                    owned_conn = True
+            if conn is None:
+                return False, ''
+            try:
+                row = conn.execute('SELECT status FROM messages WHERE thread_id=? AND id=?',
+                                   (self.thread_id, self.message_id)).fetchone()
+                if row is None:
+                    return True, '上游消息已删除'
+                status = str((row[0] if not isinstance(row, dict) else row.get('status')) or '').strip().lower()
+                if status in {'done', 'error', 'cancelled', 'interrupted', 'failed'}:
+                    return True, '上游消息已结束'
+            except Exception:
+                pass
+            if self.record_persisted and self.run_id:
+                try:
+                    row = conn.execute('SELECT status FROM subagent_runs WHERE id=?', (self.run_id,)).fetchone()
+                    if row is None:
+                        return True, 'run_deleted'
+                    status = str((row[0] if not isinstance(row, dict) else row.get('status')) or '').strip().lower()
+                    if status in {'cancelled', 'interrupted'}:
+                        return True, '子代理运行已被中断'
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            if owned_conn and conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        return False, ''
+
+    def check(self, db=None) -> tuple[bool, str]:
+        """返回 (是否结束, 原因)；独立 CLI 或手动调用不设上游身份时直接放行。"""
+        if not self.thread_id or self.message_id <= 0:
+            return False, ''
+        ended, reason = self._check_turn_context()
+        if ended:
+            return ended, reason
+        store = db if db is not None else self.db
+        ended, reason = self._check_signal(store)
+        if ended:
+            return ended, reason
+        return self._check_db(store)
+
+
 def _running_run_ids(settings, thread_id: str) -> list[str]:
     """只读查询指定会话下处于 running 的子代理 run_id，失败时返回空列表。"""
     sql = "SELECT id FROM subagent_runs WHERE thread_id=? AND status='running'"
@@ -1350,6 +1815,32 @@ def _summarize_workspace_changes(workspace_dir: str, before: dict) -> dict:
     return result
 
 
+def _diff_verify_residue(before_snap, after_snap) -> dict:
+    """比对客观验收命令执行前后的工作区快照，检出验后新增文件（残留检测）。
+
+    返回 {'added': 排序后截取前 30 项的新增相对路径, 'clean': 是否无残留,
+    'skipped': 是否因快照缺失/异常而降级}；任一快照缺失、结构不完整或比对异常时
+    一律降级为 clean=True/skipped=True 放行，绝不阻断验收主流程。
+    """
+    if (not isinstance(before_snap, dict) or not isinstance(after_snap, dict)
+            or not isinstance(before_snap.get('files'), dict)
+            or not isinstance(after_snap.get('files'), dict)):
+        # 快照缺失（含 _snapshot_workspace 采集失败返回的空 dict）或标记不完整：优雅降级放行。
+        return {'added': [], 'clean': True, 'skipped': True}
+    try:
+        from . import subagent_snapshot  # 局部导入复用统一跳过目录名单，与执行器快照边界保持一致
+        skip_dir = subagent_snapshot._is_skip_dir
+        added = []
+        for path in sorted(set(after_snap['files']) - set(before_snap['files'])):
+            # 父级目录命中缓存/跳过名单（如 __pycache__、.venv、node_modules）的新增路径不计入残留。
+            if any(skip_dir(part) for part in Path(path).parts[:-1]):
+                continue
+            added.append(path)
+        return {'added': added[:30], 'clean': len(added) == 0, 'skipped': False}
+    except Exception:
+        return {'added': [], 'clean': True, 'skipped': True}
+
+
 def list_available_harnesses(db: HubDatabase | None = None) -> list[dict[str, Any]]:
     owned = HubDatabase(DB_PATH, read_only=True) if db is None and DB_PATH.exists() else None
     db = db or owned
@@ -1371,8 +1862,6 @@ def list_available_harnesses(db: HubDatabase | None = None) -> list[dict[str, An
             elif engine == 'kimi':
                 info = cli.inspect_kimi_local_auth(home, db)
                 logged = info['logged_in']
-                if info['mode'] == 'api_key':
-                    binary = ENGINE_SPECS['claude']['binary']
             elif engine == 'workbuddy':
                 logged = cli.inspect_workbuddy_local_auth(home)['logged_in']
             elif engine == 'muse':
@@ -1403,22 +1892,10 @@ def list_available_harnesses(db: HubDatabase | None = None) -> list[dict[str, An
 
 
 async def _stop_group(proc):
-    if os.name == 'posix' and hasattr(os, 'killpg'):
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-            await asyncio.sleep(.25)
-            os.killpg(proc.pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            try:
-                proc.terminate()
-            except AttributeError:
-                os.kill(proc.pid, signal.SIGTERM)
-            await asyncio.sleep(.25)
-            try:
-                proc.kill()
-            except AttributeError:
-                os.kill(proc.pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+        await asyncio.sleep(.25)
+        os.killpg(proc.pid, signal.SIGKILL)
     await proc.wait()
 
 
@@ -1554,7 +2031,10 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         explicit_account: bool | None = None, handoff: str = '',
         # continuation 保留兼容；verify_rework 表示子代理侧验收未通过后的原地整改，不占主审打回轮次但允许升档
         continuation: bool = False, verify_rework: bool = False,
-        step_timeout_sec: float | None = None, idle_timeout_sec: float | None = None) -> dict[str, Any]:
+        step_timeout_sec: float | None = None, idle_timeout_sec: float | None = None,
+        # 无实质推进提醒预算与最多次数：默认按单步超时推导，显式传参便于低耗时单测覆盖。
+        nudge_timeout_sec: float | None = None, max_stall_nudges: int | None = None,
+        origin_turn_ctx_file: str = '', expected_turn_token: str = '') -> dict[str, Any]:
     try:
         depth = subagent_depth if subagent_depth is not None else int(get_turn_env('TAILAI_SUBAGENT_DEPTH') or '0')
     except ValueError:
@@ -1574,17 +2054,38 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         with _settings_db(db) as settings:
             prefs = settings.get_setting('ui_prefs') or {} if settings else {}
             if lock_wait_sec is None:
-                lock_wait_sec = clamp_lock_wait_sec(prefs.get('subagent_lock_wait_sec'))
+                # 锁等待预算：仅当数据库 ui_prefs 显式设置 subagent_lock_wait_sec 时才按库值夹取赋值；
+                # 未设置时保持 None 交给 _queue_workspace_write_lock 读环境变量兜底（保留 0.95 等浮点短秒数），
+                # 环境变量亦为空时由其回落默认 180 秒。
+                pref_wait = prefs.get('subagent_lock_wait_sec')
+                if pref_wait is not None and (not isinstance(pref_wait, str) or str(pref_wait).strip()):
+                    lock_wait_sec = clamp_lock_wait_sec(pref_wait)
             if step_timeout_sec is None:
                 step_timeout_sec = idle_timeout_sec
             if step_timeout_sec is None:
-                raw_step = get_turn_env('TAILAI_SUBAGENT_STEP_TIMEOUT')
-                step_timeout_sec = clamp_runtime_value(
-                    'subagent_step_timeout',
-                    raw_step if raw_step is not None and str(raw_step).strip() else prefs.get('subagent_step_timeout'),
-                )
+                if bool(prefs):
+                    # 数据库已初始化非空 ui_prefs：未单独配置的运行参数跟随出厂默认，不再回落陈旧环境变量。
+                    step_timeout_sec = clamp_runtime_value('subagent_step_timeout', prefs.get('subagent_step_timeout'))
+                else:
+                    # 单步超时按「显式 > 数据库实时偏好 > 环境变量兜底 > 出厂默认」解析（空白临时库保留 env 兜底兼容单测）。
+                    step_timeout_sec = clamp_runtime_value(
+                        'subagent_step_timeout',
+                        _resolve_pref_then_env(prefs.get('subagent_step_timeout'), 'TAILAI_SUBAGENT_STEP_TIMEOUT'),
+                    )
             delegate_max_parallel = resolve_delegate_max_parallel(settings, delegate_max_parallel)
-            max_rounds = clamp_review_rounds(get_turn_env('TAILAI_DELEGATE_REVIEW_ROUNDS') or prefs.get('delegate_review_rounds', 2)) + 1
+            if bool(prefs):
+                # 打回轮次同口径：已初始化 ui_prefs 时按「库偏好 > 出厂默认」解析，不吃环境变量。
+                max_rounds = clamp_review_rounds(prefs.get('delegate_review_rounds')
+                                                 or SUBAGENT_RUNTIME_DEFAULTS['delegate_review_rounds']) + 1
+            else:
+                # 打回轮次按「数据库实时偏好 > 环境变量兜底 > 出厂默认」解析。
+                max_rounds = clamp_review_rounds(_resolve_pref_then_env(
+                    prefs.get('delegate_review_rounds'), 'TAILAI_DELEGATE_REVIEW_ROUNDS')
+                    or SUBAGENT_RUNTIME_DEFAULTS['delegate_review_rounds']) + 1
+            # 无实质推进提醒预算：默认 max(240, 单步超时×1.5) 秒、最多提醒 2 次。
+            nudge_budget = (float(nudge_timeout_sec) if nudge_timeout_sec is not None
+                            else resolve_nudge_timeout_sec(step_timeout_sec))
+            max_nudges = SUBAGENT_MAX_STALL_NUDGES if max_stall_nudges is None else max(0, int(max_stall_nudges))
             previous_account = ''
             if resume_run_id:
                 prev = _previous_run(settings, resume_run_id)
@@ -1600,6 +2101,10 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if prev.get('workspace_dir') and Path(prev['workspace_dir']).resolve() != Path(workspace_dir).resolve():
                     raise ValueError('禁止跨工作区续跑')
                 engine, model, _ = resolve_harness_spec(harness or prev['harness'], model or prev.get('model') or '', db=settings)
+                if _is_ignored_cross_engine_account(settings, harness, engine, model, account):
+                    # 续跑未指定引擎时，忽略上轮可能携带的旧跨引擎账号，回落本引擎锁定号或历史账号。
+                    account = ''
+                    explicit_account = False
                 previous_account = (prev.get('stage_metrics') or {}).get('account_id', '')
                 old = prev.get('effort') or ''
                 prefs = settings.get_setting('ui_prefs') or {}
@@ -1635,6 +2140,9 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 routed = resolve_routed_subagent_config(settings, harness=harness, model=model, effort=effort,
                                                        account=account, task_kind=task_kind, strict=True)
                 engine, model, effort = routed['harness'], routed['model'], routed['effort']
+                if _is_ignored_cross_engine_account(settings, harness, engine, model, account):
+                    # 直接 Python 调用与 CLI 共用语义：陈旧跨引擎账号不得形成显式账号锁。
+                    explicit_account = False
                 account = routed.get('account', '')
                 routing_reason = routing_reason or routed['routing_reason']
             account = account.strip()
@@ -1729,20 +2237,63 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     # 单步活跃看门狗：任一 stdout/stderr 输出或工具状态切换都重置计时，覆盖运行中工具僵死与纯静默卡死。
     last_progress_at = time.monotonic()
     last_running_sig: tuple[str, ...] = ()
+    # 无实质推进看门狗（尺子 B）状态：纯思考增量与 stderr 不计入实质进展，仅签名变化时刷新计时。
+    last_substantive_at = time.monotonic()
+    last_substantive_sig = None
+    stall_nudge_count = 0
+    stall_nudge_triggered = False
+    stall_nudge_kind = ''
+    stall_nudge_tool = ''
+    # nudge 提醒后的原会话续跑状态：启动即异常失败且无新进展时，回退中途续跑提示重试一次（防死循环）。
+    nudge_resume_session = False
+    nudge_resume_retried = False
+    nudge_resume_tools = nudge_resume_len = 0
     hard_timed_out = False
     step_timed_out = False
     idle_stalled = False
+    # 上游结束、数据库拒绝或运行记录被外部中断都汇入同一取消标志。
+    upstream_cancelled = False
+    upstream_reason = ''
+    upstream_terminal_status = 'cancelled'
+    db_rejected = False
+    # 仅调用方显式传入的数据库参与权威检查；内部自管只写库不能把隔离调用误判为孤儿。
+    guard_db = db
+    upstream_guard = _UpstreamGuard(
+        thread_id, message_id, run_id, origin_turn_ctx_file=origin_turn_ctx_file,
+        expected_turn_token=expected_turn_token, db=guard_db,
+    )
+
+    def mark_upstream_cancelled(reason: str = '', *, terminal_status: str = 'cancelled') -> None:
+        nonlocal upstream_cancelled, upstream_reason, upstream_terminal_status, error
+        upstream_cancelled = True
+        if not upstream_reason:
+            upstream_reason = str(reason or '上游回合已结束').strip()
+        upstream_terminal_status = terminal_status if terminal_status in ('cancelled', 'interrupted') else 'cancelled'
+        error = '子任务已取消'
+
+    def execution_cancelled() -> bool:
+        return upstream_cancelled or bool(is_cancelled and is_cancelled())
+
+    def has_pending_interactive_question() -> bool:
+        """子代理存在等待用户回答的冒泡提问挂起态时，不得把等待误判为无实质推进。"""
+        if not thread_id:
+            return False
+        try:
+            records = subagent_questions.list_pending_subagent_questions(str(thread_id))
+        except Exception:
+            return False
+        return any(str(record.get('run_id') or '') == str(run_id) for record in records)
 
     def begin_record():
-        nonlocal store, owns_store, recorded
-        with contextlib.suppress(Exception):
+        nonlocal store, owns_store, recorded, db_rejected
+        try:
             owns_store = db is None or getattr(db, 'read_only', False)
             store = HubDatabase(getattr(db, 'db_path', DB_PATH), read_only=False) if owns_store else db
             common = dict(thread_id=thread_id, message_id=message_id, parent_run_id=parent_run_id,
                 depth=depth + 1, harness=engine, harness_name=name, model=model, effort=effort, permission_mode=mode,
                 exit_id=exit_id, workspace_dir=workspace_dir, task=task)
-            # 建记录即带上当前生效账号，卡片头部与详情抽屉首屏无需等待首次 persist 刷新。
-            metrics = {}
+            # 建记录即带上运行进程标识与当前生效账号，卡片头部与详情抽屉首屏无需等待首次 persist 刷新。
+            metrics = _current_runner_identity()
             acct_id, acct_label = _resolve_run_account_meta(store or db, engine, account, gateway)
             if acct_id:
                 metrics['account_id'] = acct_id
@@ -1753,11 +2304,29 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 routing_reason=routing_reason)
             if metrics:
                 extra['stage_metrics'] = metrics
-            try:
-                store.create_subagent_run(run_id, **common, **extra)
-            except TypeError:
-                store.create_subagent_run(run_id, **common)
-            recorded = True
+            create_attempts = []
+            if guard_db is not None:
+                # 新版数据库在写锁内复核上游，关闭检查与建记录之间的竞态。
+                create_attempts.append(dict(common, **extra, require_active_parent=True))
+            create_attempts.extend((dict(common, **extra), dict(common)))
+            for create_kwargs in create_attempts:
+                try:
+                    row = store.create_subagent_run(run_id, **create_kwargs)
+                    break
+                except TypeError:
+                    # 按主审约定逐级兼容旧签名：严格参数 -> 扩展参数 -> 仅公共参数。
+                    continue
+            else:
+                return False
+        except Exception:
+            return False
+        if row is None:
+            db_rejected = True
+            mark_upstream_cancelled('数据库已拒绝创建子代理记录，上游回合可能已结束')
+            return False
+        recorded = True
+        upstream_guard.mark_recorded()
+        return True
 
     def persist(*, extra=None, is_finished=False, **fields):
         if recorded:
@@ -1777,6 +2346,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     stage['executor'] = executor
                     fields.update(stage_metrics=stage, **{key: stage[key] for key in
                         ('input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd')})
+                # 遥测会重建 stage_metrics，随后补回运行标识，确保多次 persist 不会丢失。
+                fields.setdefault('stage_metrics', {}).update(_current_runner_identity())
                 # 每次落库都刷新当前生效账号，切号后自动覆盖为新账号；不改动网关/本地渠道的计费字段。
                 acct_id, acct_label = _resolve_run_account_meta(store or db, engine, account, gateway)
                 if acct_id or acct_label:
@@ -1805,13 +2376,37 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 effort_adj = getattr(acc, 'effort_adjustment', None)
                 if isinstance(effort_adj, dict) and effort_adj:
                     fields.setdefault('stage_metrics', {})['effort_adjustment'] = dict(effort_adj)
+                def inspect_update(row):
+                    if row is None:
+                        if guard_db is None:
+                            # 隔离调用可能使用虚构上游；内部库仅拒绝心跳时不以生产 DB 状态误杀。
+                            with contextlib.suppress(Exception):
+                                current = store.get_subagent_run(run_id)
+                                current_status = str((current or {}).get('status') or '').strip().lower()
+                                if current_status == 'running':
+                                    return
+                        mark_upstream_cancelled('数据库已拒绝更新子代理记录，上游回合可能已结束')
+                        return
+                    status = str((row.get('status') if isinstance(row, dict) else getattr(row, 'status', '')) or '').strip().lower()
+                    if status in ('cancelled', 'interrupted'):
+                        mark_upstream_cancelled('子代理运行已被外部中断', terminal_status=status)
+
                 if extra:
                     try:
-                        store.update_subagent_run(run_id, **fields, **extra)
+                        inspect_update(store.update_subagent_run(run_id, **fields, **extra))
                         return
                     except TypeError:
                         pass
-                store.update_subagent_run(run_id, **fields)
+                inspect_update(store.update_subagent_run(run_id, **fields))
+
+    def _mark_cancelled_fast():
+        # 取消后先单独落终态，不等待进程组回收或工作区快照，避免强杀后状态滞留 running。
+        if recorded and store is not None:
+            with contextlib.suppress(Exception):
+                status = upstream_terminal_status if upstream_cancelled else 'cancelled'
+                store.update_subagent_run(run_id, status=status,
+                    error_text='子任务已取消' if status == 'cancelled' else (upstream_reason or '子任务已取消'),
+                    finished_at=time.time(), duration_ms=int((time.monotonic() - start) * 1000))
 
     def progress():
         nonlocal last_flush, last_count, last_usage
@@ -1837,12 +2432,31 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             raise TimeoutError
         return remaining
 
+    def upstream_cancelled_result():
+        reason = upstream_reason or '上游回合已结束'
+        return dict(ok=False, status=upstream_terminal_status, run_id=run_id, parent_run_id=parent_run_id,
+                    depth=depth + 1, harness=engine, harness_name=name, model=model, effort=effort,
+                    permission_mode=mode, account=account, exit_id=exit_id,
+                    duration_ms=int((time.monotonic() - start) * 1000), tool_count=0, tools=[], content='',
+                    executor=executor, round_index=round_index, max_rounds=max_rounds, root_run_id=root_run_id,
+                    routing_reason=routing_reason, thinking_chars=0, error='子任务已取消',
+                    upstream_end_reason=reason, replan_needed=False, replan_reason='', checkpoint_stopped=False,
+                    all_accounts_exhausted=False, timed_out=False, step_timed_out=False, stalled=False,
+                    effective_tool_count=0, changed_files=[], change_summary='', diff_excerpt='',
+                    formatted_report=f'子代理已取消：{reason}')
+
+    skip_record = False
     try:
         try:
             if not task.strip() or mode not in ('auto', 'plan') or not Path(workspace_dir).is_dir():
                 raise ValueError('任务、权限模式或工作区无效')
             if db is None and DB_PATH.exists():
                 owned = db = HubDatabase(DB_PATH, read_only=True)
+            ended, reason = upstream_guard.check(guard_db)
+            if ended:
+                mark_upstream_cancelled(reason)
+                skip_record = True
+                return upstream_cancelled_result()
             if engine in ALIASES:
                 account = account or ea.active(db, engine)
                 if not explicit_account and not resume_account_locked and account == ea.DEFAULT:
@@ -1898,7 +2512,15 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             if local:
                 exit_id = direct_exit
         finally:
-            begin_record()
+            if not skip_record:
+                ended, reason = upstream_guard.check(guard_db)
+                if ended:
+                    mark_upstream_cancelled(reason)
+                    skip_record = True
+                else:
+                    begin_record()
+        if upstream_cancelled or db_rejected:
+            return upstream_cancelled_result()
         billing_provider = gateway or local_provider
         tried_accounts.add(account)
         # 事前预检：可写记录已就绪、正式构造 env/cmd 之前，先切到未耗尽的同渠道账号。
@@ -1972,13 +2594,24 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             # 开启自动切号时不在循环外抛错，交给循环内的预算检查走切号流程。
             check_budget()
         progress()
+        if execution_cancelled():
+            return upstream_cancelled_result()
         # 基础环境只取一次，每轮按账号复制后单独覆盖，避免切号时残留上一账号的路径。
         base_env, preexec = cli.get_runner_user_env()
+        # 必须先保留回合上下文路径，再剥离出子进程环境；编排循环仍持续监控原文件。
+        origin_turn_ctx_file = str(origin_turn_ctx_file or base_env.get(TURN_CTX_FILE_ENV) or '').strip()
+        if origin_turn_ctx_file:
+            upstream_guard.origin_turn_ctx_file = origin_turn_ctx_file
+            if not upstream_guard.expected_turn_token:
+                payload = _read_turn_context_payload(origin_turn_ctx_file) or {}
+                upstream_guard.expected_turn_token = str(payload.get('TAILAI_TURN_TOKEN') or '').strip()
         apply_turn_context_to_env(base_env)
         base_env.pop(TURN_CTX_FILE_ENV, None)
         base_env['TAILAI_DELEGATE_MAX_PARALLEL'] = str(delegate_max_parallel)
         if not base_env.get('TAILAI_SUBAGENT_LOCK_WAIT_SEC', '').strip():
-            base_env['TAILAI_SUBAGENT_LOCK_WAIT_SEC'] = str(lock_wait_sec)
+            # lock_wait_sec 为 None（未显式传参且库偏好未设置）时按「库偏好 > 环境变量 > 默认 180」补齐子进程兜底值。
+            base_env['TAILAI_SUBAGENT_LOCK_WAIT_SEC'] = str(lock_wait_sec) if lock_wait_sec is not None \
+                else str(resolve_lock_wait_sec(store or db))
         exec_budget = max(15.0, min(float(timeout_sec), 1800.0))
         if snap_mod:
             if mode == 'auto':
@@ -2035,7 +2668,10 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     stderr_text = bytes(buf).decode(errors='replace')
 
         # 同渠道内最多切 8 次号，实际次数受候选账号数限制。
+        last_upstream_check_at = time.monotonic()
         while True:
+            # 每轮尝试开始时快照进度规模，用于判定 nudge 原会话续跑是否产生了新进展。
+            nudge_resume_tools, nudge_resume_len = len(acc.tool_events), len(acc.content)
             with ea.bound(db, engine, account):
                 model = requested_model
                 gateway = gb.provider_for_engine(db, engine)
@@ -2072,7 +2708,11 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 with ea.bound(db):
                     ea.export_selection(env)
                 env.update(TAILAI_SUBAGENT_DEPTH=str(depth + 1), TAILAI_PARENT_PERMISSION_MODE=mode,
-                           TAILAI_PARENT_SUBAGENT_ID=run_id, TAILAI_THREAD_ID=thread_id, TAILAI_MESSAGE_ID=str(message_id or ''))
+                           TAILAI_PARENT_SUBAGENT_ID=run_id, TAILAI_THREAD_ID=thread_id, TAILAI_MESSAGE_ID=str(message_id or ''),
+                           TAILAI_SUBAGENT_RUN_ID=str(run_id or ''))
+                if not str(env.get('TAILAI_PARENT_THREAD_ID') or '').strip():
+                    # 自动透传父线程 ID（若尚未透传），供子代理 --ask-question 冒泡提问定位展示会话。
+                    env['TAILAI_PARENT_THREAD_ID'] = str(thread_id or '')
                 if local:
                     gb.direct_env(env)
                 # 仅网关 HTTPS 上游走本机连接池；普通单测和非 HTTPS 地址保持原样。
@@ -2108,6 +2748,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     else:
                         env.pop('AGY_CLI_AUTO_COMPACT_OVERRIDE', None)
                 kimi_mode = 'oauth'
+                kimi_auth = None
                 if engine in ('glm', 'kimi'):
                     if db is None and DB_PATH.exists():
                         owned = db = HubDatabase(DB_PATH, read_only=True)
@@ -2116,18 +2757,20 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         base, token = config.get('anthropic_base'), config.get('api_key')
                         model = model or 'glm-5.3'
                     else:
-                        auth = cli.inspect_kimi_local_auth(Path(env['HOME']), db)
-                        kimi_mode = auth['mode']
-                        base, token = 'https://api.kimi.com/coding', auth.get('token')
-                    if engine == 'glm' or kimi_mode == 'api_key':
+                        kimi_auth = cli.inspect_kimi_local_auth(Path(env['HOME']), db)
+                        kimi_mode = kimi_auth['mode']
+                        if not kimi_auth.get('logged_in') or not kimi_auth.get('token'):
+                            raise ValueError('子代理未配置 Kimi 登录凭据或密钥')
+                        model = model or 'kimi-for-coding'
+                        if kimi_mode == 'api_key':
+                            cli._apply_kimi_api_key_env(env, kimi_auth, model, effort)
+                    if engine == 'glm':
                         if not token:
                             raise ValueError('子代理未配置密钥')
                         env.update(CLAUDE_CONFIG_DIR=cli.ThreadRunManager._ensure_isolated_claude_home(env['HOME'], '.claude-' + engine),
                                    ANTHROPIC_BASE_URL=base, ANTHROPIC_AUTH_TOKEN=token, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
                         acc = cli.StreamTurnAccumulator('claude', model=model)
                         acc.requested_effort = (effort or '').strip()
-                        if engine == 'kimi':
-                            model = model or 'kimi-for-coding'
                 prompt = attempt_prompt or base_prompt
                 if prior_context and not prev_session_id and not attempt_prompt:
                     prompt = '上轮任务与回复（供参考）：' + json.dumps(prior_context, ensure_ascii=False) + '\n本轮任务：' + prompt
@@ -2136,8 +2779,10 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         env.get('CODEX_HOME') or str(Path(env['HOME']) / '.codex'), prev_session_id)
                 resume_options = dict(resume_session_id=prev_session_id) if prev_session_id else {}
                 use_dsh_acp = engine == 'deepseek' and not gateway
-                if use_dsh_acp:
-                    executor = 'dsh-acp'
+                use_kimi_acp = engine == 'kimi'
+                use_pooled_acp = use_dsh_acp or use_kimi_acp
+                if use_pooled_acp:
+                    executor = 'kimi-acp' if use_kimi_acp else 'dsh-acp'
                     cmd, payload = [], None
                 elif engine in ('pi', 'openclaw'):
                     cmd, payload = await asyncio.to_thread(cli.build_cli_command, engine, prompt, workspace_dir, model, effort, mode, env=env, **resume_options)
@@ -2146,18 +2791,20 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     cmd, payload = cli.build_cli_command(engine, prompt, workspace_dir, model, effort, mode, kimi_mode=kimi_mode, **resume_options)
                 stderr_text = ''
                 rc, is_budget, budget_err, finished_status = -1, False, '', ''
-                dsh_stop: asyncio.Event | None = asyncio.Event() if use_dsh_acp else None
+                pooled_stop: asyncio.Event | None = asyncio.Event() if use_pooled_acp else None
+                # 后续取消/超时/续跑分支共用同一停止事件。
+                dsh_stop = pooled_stop
                 try:
-                    if is_cancelled and is_cancelled():
+                    if execution_cancelled():
+                        mark_upstream_cancelled(upstream_reason)
                         raise ValueError('子任务已取消')
                     if exec_started is None:
                         exec_started = time.monotonic()
                     execution_remaining()
                     check_budget()
 
-                    async def consume_dsh_acp():
+                    async def consume_pooled_acp():
                         nonlocal last_progress_at, proc
-                        from . import dsh_acp_server
 
                         def _on_acp_progress():
                             nonlocal last_progress_at
@@ -2168,15 +2815,15 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                             nonlocal proc
                             proc = handle
 
-                        _, acp_rc, acp_err = await dsh_acp_server.run_dsh_acp_server(
-                            binary=ENGINE_SPECS['deepseek']['binary'],
+                        acp_args = dict(
+                            binary=ENGINE_SPECS[engine]['binary'],
                             env=env,
                             preexec=preexec,
                             workspace=workspace_dir,
                             prompt=prompt,
                             model=model,
                             effort=effort,
-                            permission=mode,
+                            permission='plan' if mode == 'plan' else 'auto',
                             resume=prev_session_id,
                             attachments=None,
                             control=None,
@@ -2184,8 +2831,14 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                             progress=_on_acp_progress,
                             register=_on_acp_register,
                             reuse_pool=False,
-                            stop_event=dsh_stop,
+                            stop_event=pooled_stop,
                         )
+                        if use_kimi_acp:
+                            from .kimi_acp_server import run_kimi_acp_turn
+                            _, acp_rc, acp_err = await run_kimi_acp_turn(**acp_args, account_key=account)
+                        else:
+                            from . import dsh_acp_server
+                            _, acp_rc, acp_err = await dsh_acp_server.run_dsh_acp_server(**acp_args)
                         if acp_err and acp_err not in acc.errors:
                             acc.errors.append(acp_err)
                         return int(acp_rc)
@@ -2218,7 +2871,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                 err_task.cancel()
                                 await asyncio.gather(err_task, return_exceptions=True)
 
-                    if not use_dsh_acp:
+                    if not use_pooled_acp:
                         # 启动途中被取消也要拿到进程句柄，才能回收整个进程组。
                         launch = asyncio.create_task(asyncio.create_subprocess_exec(
                             *cli_platform.prepare_subprocess_command(cmd, env=env), cwd=workspace_dir, env=env,
@@ -2247,16 +2900,37 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     remaining = execution_remaining()
                     last_progress_at = time.monotonic()
                     last_running_sig = ()
-                    stream = asyncio.create_task(consume_dsh_acp() if use_dsh_acp else consume())
+                    # 尺子 B 计时随每轮尝试重启：签名初始为 None，首轮轮询即落定基线。
+                    last_substantive_at = time.monotonic()
+                    last_substantive_sig = None
+                    stream = asyncio.create_task(consume_pooled_acp() if use_pooled_acp else consume())
                     try:
                         async with asyncio.timeout(remaining):
                             while not stream.done():
-                                if is_cancelled and is_cancelled():
+                                if execution_cancelled():
                                     if dsh_stop is not None:
                                         dsh_stop.set()
+                                    if proc:
+                                        await _stop_group(proc)
+                                        proc = None
+                                    mark_upstream_cancelled(upstream_reason)
+                                    _mark_cancelled_fast()
                                     raise ValueError('子任务已取消')
                                 progress()
                                 await asyncio.wait([stream], timeout=.2)
+                                now_guard = time.monotonic()
+                                if now_guard - last_upstream_check_at >= 1.5:
+                                    last_upstream_check_at = now_guard
+                                    ended, reason = upstream_guard.check(guard_db)
+                                    if ended:
+                                        mark_upstream_cancelled(reason)
+                                        if dsh_stop is not None:
+                                            dsh_stop.set()
+                                        if proc:
+                                            await _stop_group(proc)
+                                            proc = None
+                                        _mark_cancelled_fast()
+                                        raise ValueError('子任务已取消')
                                 running_tools = [
                                     (str(item.get('id') or idx), str(item.get('title') or '').strip())
                                     for idx, item in enumerate(acc.tool_events)
@@ -2274,8 +2948,37 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                         if running_tools:
                                             raise SubagentStepTimeout('tool', running_tools[-1][1])
                                         raise SubagentStepTimeout('idle', '')
+                                # 尺子 B（无实质推进，与尺子 A 解耦）：纯思考增量与 stderr 不刷新计时，
+                                # 仅当工具数/运行中工具集/正文长度组成的签名变化时才重置；
+                                # 超过提醒预算则停掉子进程并在外壳内自动提醒续跑（等待用户回答提问时不误判）。
+                                if nudge_budget > 0:
+                                    now_sub = time.monotonic()
+                                    substantive_sig = (len(acc.tool_events), running_sig, len(acc.content))
+                                    if substantive_sig != last_substantive_sig:
+                                        last_substantive_sig = substantive_sig
+                                        last_substantive_at = now_sub
+                                    elif (now_sub - last_substantive_at >= float(nudge_budget)
+                                          and not has_pending_interactive_question()):
+                                        stall_nudge_triggered = True
+                                        stall_nudge_kind = 'tool' if running_tools else 'thinking'
+                                        stall_nudge_tool = running_tools[-1][1] if running_tools else ''
+                                        if dsh_stop is not None:
+                                            dsh_stop.set()
+                                        if proc:
+                                            await _stop_group(proc)
+                                            proc = None
+                                        break
                                 # 轮询主审写入的中途信号，支持手动收口与追加指令。
                                 sig = read_subagent_signal(run_id, db=store or db)
+                                if sig and sig.get('abort_turn'):
+                                    mark_upstream_cancelled(str(sig.get('abort_reason') or sig.get('stop_note') or '收到上游中止信号'))
+                                    if dsh_stop is not None:
+                                        dsh_stop.set()
+                                    if proc:
+                                        await _stop_group(proc)
+                                        proc = None
+                                    _mark_cancelled_fast()
+                                    raise ValueError('子任务已取消')
                                 if sig and sig.get('action') == 'checkpoint_stop':
                                     checkpoint_stopped = True
                                     replan_needed = True
@@ -2330,7 +3033,10 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                                       stopped=False, stop_note='', steer_note=steer_note,
                                                       warning=f'已耗时超整单上限 60%（{int(elapsed)}/{int(exec_budget)} 秒），可按需中途收口' if pct >= 60 else '')
                                     persist()
-                            if checkpoint_stopped or replan_trigger == 'repeated_failure':
+                            if stall_nudge_triggered:
+                                # 无实质推进已停进程：不按退出码覆盖累加器状态，交由外壳内提醒续跑闭环处理。
+                                rc, finished_status = -1, ''
+                            elif checkpoint_stopped or replan_trigger == 'repeated_failure':
                                 # 早停回交时不解析正常结果，也不按非零退出码覆盖成功状态。
                                 rc, finished_status = 0, 'done'
                             else:
@@ -2343,6 +3049,44 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                             dsh_stop.set()
                         stream.cancel()
                         await asyncio.gather(stream, return_exceptions=True)
+                    if stall_nudge_triggered:
+                        stall_nudge_triggered = False
+                        try:
+                            time_left = execution_remaining()
+                        except TimeoutError:
+                            time_left = 0
+                        if stall_nudge_count < max_nudges and time_left > 20:
+                            # 无实质推进：外壳内自动提醒续跑，零返回主对话、零主模型消耗，保留 acc 全部进度。
+                            stall_nudge_count += 1
+                            acc.errors.clear()
+                            error = ''
+                            secs = int(round(float(nudge_budget)))
+                            if stall_nudge_kind == 'tool':
+                                stuck_note = (f'工具「{stall_nudge_tool[:60]}」已持续运行超过 {secs} 秒但无实质进展'
+                                              if stall_nudge_tool else f'当前工具已持续运行超过 {secs} 秒但无实质进展')
+                            else:
+                                stuck_note = f'已连续超过 {secs} 秒只有思考输出而无实质推进'
+                            nudge_note = (f'【系统自动提醒 {stall_nudge_count}/{max_nudges}】{stuck_note}。'
+                                '请立即停止在思考区默写完整代码或反复推演，基于已完成的修改直接落地验证并交卷；'
+                                '若确需继续执行，请尽快产出新的工具调用或阶段性结论。')
+                            if acc.session_id:
+                                # 原会话续跑：沿用引擎会话并保留既有工具/正文/遥测，仅附带简洁提醒。
+                                prev_session_id = acc.session_id
+                                nudge_resume_session = True
+                                attempt_prompt = (nudge_note + '\n\n请沿用当前会话与已保留的工具进度，'
+                                                  '从当前进度继续完成原任务，不要重复已完成的修改。\n\n原任务：\n' + base_prompt)
+                            else:
+                                # 尚未建立引擎会话：清空会话并复用中途续跑提示附带提醒文案。
+                                prev_session_id = ''
+                                nudge_resume_session = False
+                                attempt_prompt = af.build_midturn_continuation_prompt(
+                                    base_prompt, acc.content, acc.tool_events) + '\n\n' + nudge_note
+                            routing_reason = (f'{routing_reason}｜单步超 {secs}s 已自动提醒续跑'
+                                              f'（{stall_nudge_count}/{max_nudges}）').lstrip('｜')
+                            persist(routing_reason=routing_reason)
+                            continue
+                        # 已达提醒上限仍停滞或剩余时间不足：兜底抛单步超时交回主审。
+                        raise SubagentStepTimeout(stall_nudge_kind or 'idle', stall_nudge_tool)
                     if checkpoint_stopped or replan_trigger == 'repeated_failure':
                         # 早停回交直接结束切号循环，不再尝试换号重跑。
                         break
@@ -2393,6 +3137,23 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     err_blob, acc.content, provider_budget_stopped=is_budget))
                 agy_verify_err = (engine == 'agy' and af.is_agy_verification_error(
                     err_blob, acc.content, verification_flag=sub_verify))
+                if (finished_status == 'error' and nudge_resume_session and not nudge_resume_retried
+                        and not is_budget and not quota_exhausted and not agy_verify_err
+                        and len(acc.tool_events) == nudge_resume_tools and len(acc.content) == nudge_resume_len):
+                    # nudge 提醒后的原会话续跑一启动就异常失败且无任何新进展：
+                    # 自动清空会话回退中途续跑提示重试一次，防止 --resume 死循环。
+                    nudge_resume_retried = True
+                    nudge_resume_session = False
+                    prev_session_id = ''
+                    attempt_prompt = (af.build_midturn_continuation_prompt(base_prompt, acc.content, acc.tool_events)
+                                      + '\n\n【系统自动提醒】上一轮原会话续跑未能启动，'
+                                      '请基于已保留的进度直接落地完成原任务并交卷。')
+                    acc.errors.clear()
+                    error = ''
+                    routing_reason = (f'{routing_reason}｜提醒续跑失败已回退无会话续跑重试'
+                                      f'（{stall_nudge_count}/{max_nudges}）').lstrip('｜')
+                    persist(routing_reason=routing_reason)
+                    continue
                 if (not is_budget and not quota_exhausted and time_left > 15
                         and engine == 'pi' and finished_status == 'error'):
                     if _is_pi_reasoning_effort_max_error(err_blob, effort) and not max_effort_downgraded:
@@ -2523,16 +3284,23 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 error = ''
     except asyncio.CancelledError:
         error = '子任务已取消'
+        _mark_cancelled_fast()
         raise
     except TimeoutError:
         hard_timed_out = True
         error = f'{SUBAGENT_TIMEOUT_ERROR}（已达 {int(round(exec_budget))} 秒上限）'
     except SubagentStepTimeout as exc:
         step_timed_out = True
-        secs = int(round(float(step_timeout_sec or 0)))
+        # 已提醒后续跑仍停滞时按提醒预算报秒数；其余沿用单步活跃超时秒数。
+        secs = int(round(float(nudge_budget if (stall_nudge_count and exc.kind in ('thinking', 'tool'))
+                          else (step_timeout_sec or 0))))
+        nudge_note = f'，已自动提醒续跑 {stall_nudge_count} 次仍无实质推进' if stall_nudge_count else ''
         if exc.kind == 'tool':
             tool_note = f'工具「{exc.tool_title[:80]}」' if exc.tool_title else '当前工具'
-            error = f'{SUBAGENT_STEP_TIMEOUT_ERROR}（{tool_note}连续 {secs} 秒无进展）'
+            error = f'{SUBAGENT_STEP_TIMEOUT_ERROR}（{tool_note}连续 {secs} 秒无进展{nudge_note}）'
+        elif exc.kind == 'thinking':
+            # 无实质推进兜底：连续纯思考空转，已提醒仍未产出可见工具调用或结论。
+            error = f'子任务单步无实质推进超时（连续 {secs} 秒只有思考输出而无实际行动{nudge_note}）'
         else:
             idle_stalled = True
             error = f'{SUBAGENT_IDLE_ERROR}（连续 {secs} 秒无输出）'
@@ -2570,7 +3338,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     replan_needed = True
                     replan_reason = self_reason
                     replan_trigger = 'self_report'
-            status = 'cancelled' if error == '子任务已取消' else 'error' if error else 'done'
+            status = (upstream_terminal_status if upstream_cancelled else
+                      'cancelled' if error == '子任务已取消' else 'error' if error else 'done')
             extra = dict(file_changes=changes.get('file_changes', []), allowed_paths=allowed_list, engine_session_id=acc.session_id or prev_session_id,
                          effort=effort, routing_reason=routing_reason,
                          resume_context=_compact_context(task, acc.content, changes=changes, replan_reason=replan_reason))
@@ -2590,6 +3359,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             changes = await asyncio.shield(finishing)
         except asyncio.CancelledError:
             error = '子任务已取消'
+            _mark_cancelled_fast()
             await finishing
             raise
         finally:
@@ -2614,11 +3384,21 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         concurrent_paths = changes['concurrent_external_files']
         evidence += ('\n（信息：已排除同期并发任务文件：' + ', '.join(concurrent_paths[:15])
                      + (' 等' if len(concurrent_paths) > 15 else '') + '）')
+    runtime_noise = changes.get('runtime_noise_files') or []
+    if runtime_noise:
+        noise_paths = ([str(item) for item in runtime_noise[:15]]
+                       if isinstance(runtime_noise, (list, tuple)) else [str(runtime_noise)])
+        evidence += ('\n（信息：已忽略运行期旁路状态文件：' + ', '.join(noise_paths)
+                     + (' 等' if len(runtime_noise) > 15 else '') + '）')
+    report_body = _trim_report_body(error or acc.content, max_chars=REPORT_BODY_MAX_CHARS, run_id=run_id)
     duration = int((time.monotonic()-start)*1000)
-    return dict(ok=not error, run_id=run_id, parent_run_id=parent_run_id, depth=depth+1, harness=engine, harness_name=name, model=model, effort=effort, permission_mode=mode,
+    result_status = (upstream_terminal_status if upstream_cancelled else
+                     'cancelled' if error == '子任务已取消' else 'error' if error else 'done')
+    return dict(ok=not error, status=result_status, run_id=run_id, parent_run_id=parent_run_id, depth=depth+1, harness=engine, harness_name=name, model=model, effort=effort, permission_mode=mode,
                 account=account, exit_id=exit_id, duration_ms=duration, tool_count=len(acc.tool_events), tools=tools, content=acc.content, executor=executor,
                 round_index=round_index, max_rounds=max_rounds, root_run_id=root_run_id, routing_reason=routing_reason,
                 thinking_chars=len(acc.thinking), error=error,
+                upstream_end_reason=upstream_reason,
                 replan_needed=replan_needed, replan_reason=replan_reason, checkpoint_stopped=checkpoint_stopped,
                 all_accounts_exhausted=all_accounts_exhausted,
                 timed_out=hard_timed_out, step_timed_out=step_timed_out, stalled=idle_stalled,
@@ -2629,7 +3409,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                   + (f'【渠道额度已耗尽 · 必须停下询问用户】当前渠道（{name}）全部已登录可用账号均暂无可用额度，系统未自动切换至其他渠道。严禁擅自改派其他渠道，请立即暂停任务并告知用户，由用户决定切换至哪个渠道或模型。\n' if all_accounts_exhausted else '')
                                   + (f'【建议主审重规划】{replan_reason}\n' if replan_needed else '')
                                   + (f'【运行期间用户追加指示】{steer_note}\n' if steer_note else '')
-                                  + f'【工作区客观变更】{evidence}\n【子代理自述】\n' + (error or acc.content)))
+                                  + f'【工作区客观变更】{evidence}\n【子代理自述】\n' + report_body))
 
 
 _ONCE_SIGNATURE = inspect.signature(_run_harness_subagent_once)
@@ -2669,11 +3449,18 @@ def _build_acceptance_task_note(verify_cmds: list[str], acceptance: str) -> str:
 
 
 async def _run_single_verify_cmd(cmd: str, workspace_dir: str, env: dict[str, str], preexec, *,
-                                 timeout_sec: float, is_cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+                                 timeout_sec: float, is_cancelled: Callable[[], bool] | None = None,
+                                 upstream_guard: _UpstreamGuard | None = None) -> dict[str, Any]:
     """在工作区内执行单条客观验收命令，支持取消、限时与进程组清理。"""
     started = time.monotonic()
     proc = None
+    last_upstream_check_at = started
     try:
+        if upstream_guard is not None:
+            ended, reason = upstream_guard.check()
+            if ended:
+                return dict(cmd=cmd, ok=False, rc=-1, timed_out=False, cancelled=True,
+                            duration_ms=0, output=reason or '上游回合已结束')
         shell_kwargs = ({} if cli_platform.is_windows_platform()
                         else {'preexec_fn': preexec, 'start_new_session': preexec is None})
         proc = await asyncio.create_subprocess_shell(
@@ -2690,6 +3477,17 @@ async def _run_single_verify_cmd(cmd: str, workspace_dir: str, env: dict[str, st
                 await asyncio.gather(reader, return_exceptions=True)
                 return dict(cmd=cmd, ok=False, rc=-1, timed_out=False, cancelled=True,
                             duration_ms=int((time.monotonic() - started) * 1000), output='子任务已取消')
+            now_guard = time.monotonic()
+            if upstream_guard is not None and now_guard - last_upstream_check_at >= 1.5:
+                last_upstream_check_at = now_guard
+                ended, reason = upstream_guard.check()
+                if ended:
+                    await _stop_group(proc)
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                    return dict(cmd=cmd, ok=False, rc=-1, timed_out=False, cancelled=True,
+                                duration_ms=int((time.monotonic() - started) * 1000),
+                                output=reason or '上游回合已结束')
             left = deadline - time.monotonic()
             if left <= 0:
                 await _stop_group(proc)
@@ -2714,15 +3512,24 @@ async def _run_single_verify_cmd(cmd: str, workspace_dir: str, env: dict[str, st
 
 
 async def _run_verify_commands(cmds: list[str], workspace_dir: str, *, timeout_sec: float,
-                               is_cancelled: Callable[[], bool] | None = None) -> tuple[bool, list[dict[str, Any]], str]:
+                               is_cancelled: Callable[[], bool] | None = None,
+                               upstream_guard: _UpstreamGuard | None = None) -> tuple[bool, list[dict[str, Any]], str]:
     """顺序执行全部客观验收命令，遇失败或取消立即返回客观日志。"""
     base_env, preexec = cli.get_runner_user_env()
+    if upstream_guard is not None:
+        origin = str(upstream_guard.origin_turn_ctx_file or base_env.get(TURN_CTX_FILE_ENV) or '').strip()
+        if origin:
+            upstream_guard.origin_turn_ctx_file = origin
+            if not upstream_guard.expected_turn_token:
+                payload = _read_turn_context_payload(origin) or {}
+                upstream_guard.expected_turn_token = str(payload.get('TAILAI_TURN_TOKEN') or '').strip()
     apply_turn_context_to_env(base_env)
     base_env.pop(TURN_CTX_FILE_ENV, None)
     results: list[dict[str, Any]] = []
     for cmd in cmds:
         item = await _run_single_verify_cmd(cmd, workspace_dir, base_env, preexec,
-                                            timeout_sec=timeout_sec, is_cancelled=is_cancelled)
+                                            timeout_sec=timeout_sec, is_cancelled=is_cancelled,
+                                            upstream_guard=upstream_guard)
         results.append(item)
         if not item['ok']:
             reason = ('已取消' if item['cancelled'] else
@@ -2736,13 +3543,23 @@ async def _run_verify_commands(cmds: list[str], workspace_dir: str, *, timeout_s
 
 def _build_blind_review_prompt(*, original_task: str, acceptance: str, changed_files: list[str],
                                change_summary: str, diff_excerpt: str, verify_results: list[dict[str, Any]],
-                               executor_summary: str) -> str:
+                               executor_summary: str, verify_residue: dict | None = None) -> str:
     """构造子代理侧独立只读盲审提示词。"""
     files_line = ', '.join(changed_files[:20]) if changed_files else '（本轮未检测到文件变更）'
     verify_block = ('\n'.join(
         f"- `{item['cmd']}`：{'通过' if item['ok'] else '失败'}（rc={item['rc']}，{item['duration_ms']}ms）"
         for item in verify_results
     ) if verify_results else '（未配置客观验收命令）')
+    # 验收命令残留文件提醒：仅在实际检出新增残留（非降级且 added 非空）时拼入，保持提示词精简。
+    residue_block = ''
+    if isinstance(verify_residue, dict) and not verify_residue.get('skipped') and verify_residue.get('added'):
+        residue_lines = '\n'.join(f'- {path}' for path in verify_residue['added'][:30])
+        residue_block = (
+            '【验收命令残留文件提醒】\n'
+            '以下文件为客观验收命令执行前后工作区快照比对新增的疑似残留产物，'
+            '请结合验收条件判断是否属于未清理的垃圾文件：\n'
+            f'{residue_lines}\n\n'
+        )
     return (
         '你是独立只读验收审查子代理，严禁修改文件，只依据工作区实际代码、客观变更与命令结果核验是否满足全部验收条件；严禁盲信执行子代理自述。\n'
         f'【原任务目标】\n{original_task[:2500]}\n\n'
@@ -2751,6 +3568,9 @@ def _build_blind_review_prompt(*, original_task: str, acceptance: str, changed_f
         f'【变更摘要】{change_summary or "无"}\n'
         + (f'【净 Diff 摘录】\n{diff_excerpt[:6000]}\n\n' if diff_excerpt else '\n')
         + f'【系统客观验收命令结果】\n{verify_block}\n\n'
+        + residue_block
+        + '【验收口径提醒】请区分可机检的客观验收项与人工目视/主观审美项：客观项以命令结果与实际源码为准；'
+          '纯主观审美体验交由人工目视确认，不因主观措辞反复打回空转。\n\n'
         + '上述【系统客观验收命令结果】已由宿主系统独立执行采集（并非执行子代理自述），可直接作为客观依据采信；'
           '只读盲审无需也不能运行 shell 命令复跑。请聚焦使用只读文件工具（如读取、检索、列目录）核对实际源码、变更边界与验收条件。\n\n'
         + f'【执行子代理自述（仅供参考，须自行核验）】\n{executor_summary[:1500]}\n\n'
@@ -2786,19 +3606,117 @@ def _persist_acceptance_failure(db: HubDatabase | None, run_id: str, error_text:
         owns = db is None or getattr(db, 'read_only', False)
         store = HubDatabase(getattr(db, 'db_path', DB_PATH), read_only=False) if owns else db
         try:
+            current = store.get_subagent_run(run_id)
+            if current and str(current.get('status') or '').lower() in ('cancelled', 'interrupted'):
+                # 上游中断是权威终态，验收失败汇总不得反向覆盖。
+                return
             store.update_subagent_run(run_id, status='cancelled' if cancelled else 'error', error_text=error_text)
         finally:
             if owns and store:
                 store.close()
 
 
+def cancel_pending_subagent_questions_for_run(run_id: str, reason: str = '子代理已结束或已取消') -> int:
+    """取消指定 run_id 下所有仍处 pending 的冒泡提问，防止僵尸待回答；返回取消数量。"""
+    run_id = str(run_id or '').strip()
+    if not run_id:
+        return 0
+    try:
+        records = subagent_questions.list_pending_subagent_questions()
+    except Exception:
+        return 0
+    cancelled = 0
+    for record in records:
+        if str(record.get('run_id') or '').strip() != run_id:
+            continue
+        try:
+            subagent_questions.cancel_subagent_question(str(record.get('id') or ''), reason=reason)
+            cancelled += 1
+        except Exception:
+            continue
+    return cancelled
+
+
+def cancel_stale_subagent_questions(thread_id: str = '', db=None, *, reason: str = '所属子任务已结束') -> int:
+    """按数据库运行状态清理某父线程下遗留的冒泡提问。
+
+    仅当提问归属的 run 在库中已有终态（非 running/queued）记录时才取消；
+    查不到运行记录的外部提问保留原状，交由 expires_at 兜底过期。
+    """
+    thread_id = str(thread_id or '').strip()
+    if not thread_id or db is None:
+        return 0
+    try:
+        records = subagent_questions.list_pending_subagent_questions(thread_id)
+    except Exception:
+        return 0
+    cancelled = 0
+    for record in records:
+        run_id = str(record.get('run_id') or '').strip()
+        if not run_id:
+            continue
+        try:
+            try:
+                run = db.get_subagent_run(run_id, include_internal=True)
+            except TypeError:
+                # 兼容旧版数据库不带 include_internal 关键字的签名。
+                run = db.get_subagent_run(run_id)
+        except Exception:
+            continue
+        if not isinstance(run, dict) or str(run.get('status') or '') in ('running', 'queued'):
+            continue
+        try:
+            subagent_questions.cancel_subagent_question(str(record.get('id') or ''), reason=reason)
+            cancelled += 1
+        except Exception:
+            continue
+    return cancelled
+
+
 async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] | str | None = None,
                                acceptance: str = '', verify_rounds: int | None = None,
-                               verify_cmd_timeout_sec: float | None = None, **kwargs) -> dict[str, Any]:
+                               verify_cmd_timeout_sec: float | None = None,
+                               origin_turn_ctx_file: str = '', expected_turn_token: str = '',
+                               **kwargs) -> dict[str, Any]:
+    """执行子代理（含验收闭环），并在结束时自动清理该 run_id 下遗留的未决冒泡提问。
+
+    无论正常结束、被取消还是抛错，finally 都尽力取消挂起的子代理提问，
+    避免主对话侧栏残留永远无人回答的僵尸提问；run_id 未知时交由
+    父轮收尾的 cancel_stale_subagent_questions 兜底。
+    """
+    result: dict[str, Any] | None = None
+    try:
+        result = await _run_harness_subagent_gated(
+            *args, verify_cmds=verify_cmds, acceptance=acceptance, verify_rounds=verify_rounds,
+            verify_cmd_timeout_sec=verify_cmd_timeout_sec, origin_turn_ctx_file=origin_turn_ctx_file,
+            expected_turn_token=expected_turn_token, **kwargs)
+        return result
+    finally:
+        run_id = ''
+        if isinstance(result, dict):
+            run_id = str(result.get('run_id') or '')
+        run_id = run_id or str(kwargs.get('run_id') or '')
+        if run_id:
+            with contextlib.suppress(Exception):
+                cancel_pending_subagent_questions_for_run(run_id, reason='子代理已结束或已取消')
+
+
+async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str, ...] | str | None = None,
+                                      acceptance: str = '', verify_rounds: int | None = None,
+                                      verify_cmd_timeout_sec: float | None = None,
+                                      origin_turn_ctx_file: str = '', expected_turn_token: str = '',
+                                      **kwargs) -> dict[str, Any]:
     """执行子代理；支持两层超时（单步活跃超时 + 整单上限），以及子代理侧客观验收与同侧只读盲审闭环。"""
     bound = _ONCE_SIGNATURE.bind(*args, **kwargs)
     bound.apply_defaults()
     params = dict(bound.arguments)
+    params['origin_turn_ctx_file'] = str(origin_turn_ctx_file or '').strip()
+    params['expected_turn_token'] = str(expected_turn_token or '').strip()
+    upstream_guard = _UpstreamGuard(
+        str(params.get('thread_id') or ''), params.get('message_id'), str(params.get('run_id') or ''),
+        origin_turn_ctx_file=params['origin_turn_ctx_file'],
+        expected_turn_token=params['expected_turn_token'], db=params.get('db'),
+    )
     cmds = _normalize_verify_cmds(verify_cmds)
     criteria = str(acceptance or '').strip()
     effective_mode = 'auto' if params['permission_mode'] == 'delegate' else params['permission_mode']
@@ -2810,6 +3728,30 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
     if gate_active:
         params['task'] = original_task + _build_acceptance_task_note(cmds, criteria)
 
+    gate_limit = 0
+    # 验后残留检测的轮内状态：默认为降级占位；仅当配置了客观验收命令时被真实比对结果覆盖。
+    verify_residue: dict[str, Any] = {'added': [], 'clean': True, 'skipped': True}
+
+    def cancelled_by_upstream(base: dict[str, Any], reason: str, history=None) -> dict[str, Any]:
+        """构造上游取消终态；不写验收失败，避免覆盖数据库中的中断记录。"""
+        final = dict(base or {})
+        reason = str(reason or '上游回合已结束')
+        final.update(ok=False, status='cancelled', error='子任务已取消', upstream_end_reason=reason)
+        final.setdefault('run_id', str(params.get('run_id') or ''))
+        if gate_active:
+            final['acceptance_gate'] = dict(
+                passed=False, rounds=len(history or []), rework_count=max(0, len(history or []) - 1),
+                limit=gate_limit, stop_reason=reason, verify_cmds=cmds, acceptance=criteria,
+                history=list(history or []), review_run_ids=[],
+                verify_residue=dict(verify_residue),
+            )
+        final['formatted_report'] = f'子代理已取消：{reason}'
+        return final
+
+    ended, reason = upstream_guard.check(params.get('db'))
+    if ended:
+        return cancelled_by_upstream({}, reason)
+
     result = await _run_harness_subagent_once(**params)
     is_cancelled = params.get('is_cancelled')
     if (not gate_active or not result.get('ok') or result.get('replan_needed')
@@ -2817,16 +3759,29 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
             or (is_cancelled and is_cancelled())):
         return result
 
+    # 硬门禁一：首次执行刚结束，必须在启动任何客观验收命令之前重新确认上游存活。
+    upstream_guard.run_id = str(result.get('run_id') or params.get('run_id') or '')
+    upstream_guard.mark_recorded()
+    ended, reason = upstream_guard.check(params.get('db'))
+    if ended or (is_cancelled and is_cancelled()):
+        return cancelled_by_upstream(result, reason or '子任务已取消')
+
     raw_vr = verify_rounds
     if raw_vr is None:
-        env_vr = get_turn_env('TAILAI_SUBAGENT_VERIFY_ROUNDS')
-        if env_vr is not None and str(env_vr).strip():
-            raw_vr = env_vr
+        with _settings_db(params.get('db')) as vr_settings:
+            vr_prefs = (vr_settings.get_setting('ui_prefs') or {}) if vr_settings else {}
+        if bool(vr_prefs):
+            # 数据库已初始化非空 ui_prefs：未单独配置的验收轮次跟随出厂默认，不再回落陈旧环境变量。
+            raw_vr = vr_prefs.get('subagent_verify_rounds')
+        else:
+            # 验收轮次按「显式 > 数据库实时偏好 > 环境变量兜底 > 出厂默认」解析（空白临时库保留 env 兜底兼容单测）。
+            raw_vr = _resolve_pref_then_env(vr_prefs.get('subagent_verify_rounds'), 'TAILAI_SUBAGENT_VERIFY_ROUNDS')
     runtime = resolve_subagent_runtime(params.get('db'), dict(
         subagent_verify_rounds=raw_vr,
         subagent_step_timeout=params.get('step_timeout_sec'),
     ))
     limit = runtime['subagent_verify_rounds']
+    gate_limit = limit
     cmd_timeout = float(verify_cmd_timeout_sec if verify_cmd_timeout_sec is not None else runtime['subagent_step_timeout'])
     try:
         eff_depth = params['subagent_depth'] if params['subagent_depth'] is not None else int(get_turn_env('TAILAI_SUBAGENT_DEPTH') or '0')
@@ -2845,6 +3800,12 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
 
     for rework_idx in range(limit + 1):
         last_exec = exec_runs[-1]
+        if rework_idx:
+            # 整改轮刚结束后同样先过硬门禁，绝不带着已结束上游进入下一轮验收。
+            upstream_guard.run_id = str(last_exec.get('run_id') or '')
+            ended, reason = upstream_guard.check(params.get('db'))
+            if ended or (is_cancelled and is_cancelled()):
+                return cancelled_by_upstream(last_exec, reason or '子任务已取消', rounds_log)
         accumulated_files = list(dict.fromkeys(
             path for item in exec_runs for path in (item.get('changed_files') or [])
         ))
@@ -2854,8 +3815,15 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
         )
         cmd_ok, cmd_results, cmd_text = True, [], ''
         if cmds:
+            # 客观验收命令执行前采集工作区快照，用于命令结束后比对验后新增残留文件。
+            before_snap = await asyncio.to_thread(_snapshot_workspace, params['workspace_dir'])
             cmd_ok, cmd_results, cmd_text = await _run_verify_commands(
-                cmds, params['workspace_dir'], timeout_sec=cmd_timeout, is_cancelled=is_cancelled)
+                cmds, params['workspace_dir'], timeout_sec=cmd_timeout, is_cancelled=is_cancelled,
+                upstream_guard=upstream_guard)
+            # 执行后再次快照并比对新增文件；任一快照缺失/异常时优雅降级放行，绝不阻断验收主流程。
+            verify_residue = _diff_verify_residue(
+                before_snap, await asyncio.to_thread(_snapshot_workspace, params['workspace_dir']))
+            round_entry['verify_residue'] = dict(verify_residue)
             verify_cmd_ms += sum(int(item.get('duration_ms') or 0) for item in cmd_results)
             round_entry['verify_cmds'] = [dict(cmd=item['cmd'], ok=item['ok'], rc=item['rc'],
                                                duration_ms=item['duration_ms']) for item in cmd_results]
@@ -2869,6 +3837,17 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
                 last_fail_stage = '客观验收命令'
                 last_fail_detail = cmd_text
                 round_entry.update(fail_stage='verify_cmd', fail_summary=cmd_text[:600])
+        # 未配置客观命令时统一记入降级占位，保持各轮次记录结构一致。
+        round_entry.setdefault('verify_residue', dict(verify_residue))
+
+        # 硬门禁二：客观验收结束后，创建二级只读盲审记录前再次强制检查。
+        if cmd_ok:
+            upstream_guard.run_id = str(last_exec.get('run_id') or '')
+            ended, reason = upstream_guard.check(params.get('db'))
+            if ended or (is_cancelled and is_cancelled()):
+                round_entry.update(fail_stage='cancelled', fail_summary=reason or '子任务已取消')
+                rounds_log.append(round_entry)
+                return cancelled_by_upstream(last_exec, reason or '子任务已取消', rounds_log)
 
         review_ok = True
         reviewer_error = ''
@@ -2881,6 +3860,7 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
                     change_summary=str(last_exec.get('change_summary') or ''),
                     diff_excerpt=str(last_exec.get('diff_excerpt') or ''),
                     verify_results=cmd_results, executor_summary=str(last_exec.get('content') or ''),
+                    verify_residue=verify_residue,
                 )
                 review_params = dict(
                     params,
@@ -2899,12 +3879,31 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
                     timeout_sec=min(float(params['timeout_sec']), 600.0),
                     routing_reason=f"子代理侧只读盲审（验收 {last_exec.get('run_id', '')}）",
                 )
-                if not str(params.get('account') or '').strip() and str(last_exec.get('account') or '').strip():
-                    # 盲审会清空 resume_run_id；显式继承执行轮的实际账号，避免重新掉回 default。
-                    review_params['account'] = last_exec['account']
+                exec_harness = str(last_exec.get('harness') or '').strip()
+                original_harness = str(params.get('harness') or '').strip()
+                if exec_harness and (not original_harness or original_harness.startswith('custom_')):
+                    # 盲审清空续跑记录后会重读全局默认，必须跟随执行轮实际引擎，避免中途切默认造成串号。
+                    review_params['harness'] = exec_harness
+                exec_model = str(last_exec.get('model') or '').strip()
+                if not str(params.get('model') or '').strip() and exec_model:
+                    review_params['model'] = exec_model
+                exec_account = str(last_exec.get('account') or '').strip()
+                original_account = str(params.get('account') or '').strip()
+                if exec_account and (not original_account or original_account != exec_account):
+                    # 执行轮可能已替换陈旧账号或发生续跑切号，盲审须继承最终实际账号；不改 effort。
+                    review_params['account'] = exec_account
+                    if original_account and _is_ignored_cross_engine_account(
+                            params.get('db'), original_harness, exec_harness, exec_model, original_account):
+                        # 仅陈旧跨引擎账号解除显式锁；真实同引擎切号仍保留调用方显式语义。
+                        review_params['explicit_account'] = False
                 review_res = await _run_harness_subagent_once(**review_params)
                 review_runs.append(review_res)
                 round_entry['review_run_id'] = review_res.get('run_id', '')
+                ended, reason = upstream_guard.check(params.get('db'))
+                if ended or (is_cancelled and is_cancelled()):
+                    round_entry.update(fail_stage='cancelled', fail_summary=reason or '子任务已取消')
+                    rounds_log.append(round_entry)
+                    return cancelled_by_upstream(last_exec, reason or '子任务已取消', rounds_log)
                 if review_res.get('error') == '子任务已取消' or (is_cancelled and is_cancelled()):
                     aborted_by_cancel = True
                     round_entry.update(fail_stage='cancelled', fail_summary='子任务已取消')
@@ -2945,6 +3944,12 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
             stop_reason = '子任务已取消'
             break
 
+        # 硬门禁三：盲审或客观验收未通过后，自动打回续跑前最后强制检查一次。
+        upstream_guard.run_id = str(last_exec.get('run_id') or '')
+        ended, reason = upstream_guard.check(params.get('db'))
+        if ended or (is_cancelled and is_cancelled()):
+            return cancelled_by_upstream(last_exec, reason or '子任务已取消', rounds_log)
+
         rework_prompt = _build_verify_rework_prompt(
             rework_round=rework_idx + 1, max_rework=limit,
             fail_stage_label=last_fail_stage, fail_detail=last_fail_detail,
@@ -2962,6 +3967,14 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
             continuation=False,
             verify_rework=True,
         )
+        original_account = str(params.get('account') or '').strip()
+        exec_account = str(last_exec.get('account') or '').strip()
+        if original_account and original_account != exec_account and _is_ignored_cross_engine_account(
+                params.get('db'), str(params.get('harness') or '').strip(),
+                str(last_exec.get('harness') or '').strip(), str(last_exec.get('model') or '').strip(),
+                original_account):
+            # 整改续跑不得把已被执行轮替换的旧跨引擎账号继续传给上一轮引擎。
+            rework_params.update(account='', explicit_account=False)
         next_exec = await _run_harness_subagent_once(**rework_params)
         exec_runs.append(next_exec)
         if (not next_exec.get('ok') or next_exec.get('replan_needed')
@@ -2988,6 +4001,7 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
         acceptance=criteria,
         history=rounds_log,
         review_run_ids=[item.get('run_id', '') for item in review_runs],
+        verify_residue=dict(verify_residue),
     )
     chain_parts = []
     for idx, item in enumerate(exec_runs, 1):
@@ -3017,12 +4031,160 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
         if last_fail_stage and last_fail_detail:
             note += f'\n【末轮失败环节】{last_fail_stage}\n{last_fail_detail[:1800]}'
     final['formatted_report'] = note + '\n' + str(final.get('formatted_report') or final.get('error') or '')
+    if verify_passed:
+        final['formatted_report'] = _compact_passed_formatted_report(
+            final['formatted_report'], run_id=str(final.get('run_id') or ''))
     return final
 
 
+def _parse_ask_question_payload(raw: str) -> dict:
+    """解析 --ask-question 参数：支持 JSON 对象/数组或纯文本提问。"""
+    text = str(raw or '').strip()
+    if not text:
+        raise ValueError('--ask-question 内容不能为空')
+    if text.startswith('{') or text.startswith('['):
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f'--ask-question JSON 解析失败：{exc}') from exc
+        if isinstance(data, list):
+            data = {'questions': data}
+        if not isinstance(data, dict):
+            raise ValueError('--ask-question JSON 必须是对象或数组')
+        questions = data.get('questions')
+        if not isinstance(questions, list) or not questions:
+            raise ValueError('--ask-question JSON 缺少有效的 questions 列表')
+        return data
+    # 纯文本退化为单题文本提问，子代理无需手工构造 JSON。
+    return {'questions': [{'id': 'q1', 'header': '补充信息', 'question': text,
+                           'input_kind': 'text', 'allow_other': True}]}
+
+
+def _handle_ask_question_cli(args) -> int:
+    """--ask-question 冒泡提问入口：落盘提问并阻塞等待主对话用户回答，结果以 JSON 打印到 stdout。
+
+    等待超时、收到终止信号或进程异常退出时，都会把仍处 pending 的提问就地取消，
+    防止主对话侧栏残留僵尸待回答项。
+    """
+    payload = _parse_ask_question_payload(getattr(args, 'ask_question', ''))
+    parent_thread = str(getattr(args, 'parent_thread', '') or os.environ.get('TAILAI_PARENT_THREAD_ID') or '').strip()
+    run_id = str(getattr(args, 'run_id', '') or os.environ.get('TAILAI_SUBAGENT_RUN_ID') or '').strip()
+    raw_timeout = getattr(args, 'timeout', None)
+    try:
+        wait_sec = float(raw_timeout) if raw_timeout else 300.0
+    except (TypeError, ValueError):
+        wait_sec = 300.0
+    wait_sec = max(1.0, min(wait_sec, 3600.0))
+    record = subagent_questions.create_subagent_question(
+        parent_thread, run_id, payload.get('questions'),
+        run_label=str(payload.get('run_label') or payload.get('title') or ''),
+        engine=str(payload.get('engine') or ''),
+        timeout_sec=wait_sec)
+    qid = str(record.get('id') or '')
+
+    got_signal: list[int] = []
+
+    def _flag(signum, _frame):
+        got_signal.append(signum)
+
+    restored: list[tuple[int, Any]] = []
+    for sig in _CANCEL_SIGNALS:
+        try:
+            restored.append((sig, signal.signal(sig, _flag)))
+        except (ValueError, OSError, NotImplementedError):
+            # 非主线程（单测 to_thread）或平台不支持时忽略，仅依赖超时兜底。
+            pass
+    try:
+        result = subagent_questions.wait_for_subagent_answer(
+            qid, timeout_sec=wait_sec, cancel_check=lambda: bool(got_signal))
+    finally:
+        for sig, old_handler in restored:
+            with contextlib.suppress(Exception):
+                signal.signal(sig, old_handler)
+        # 异常退出兜底：仍处 pending 的提问就地取消，防止僵尸待回答。
+        with contextlib.suppress(Exception):
+            leftover = subagent_questions.get_subagent_question(qid)
+            if leftover and leftover.get('status') == subagent_questions.STATUS_PENDING:
+                subagent_questions.cancel_subagent_question(qid, reason='ask-question 进程退出')
+    answer_payload = dict(question_id=qid, parent_thread_id=parent_thread, run_id=run_id,
+                          action=str(result.get('action') or ''),
+                          answers=dict(result.get('answers') or {}),
+                          note=str(result.get('note') or ''))
+    print(json.dumps(answer_payload, ensure_ascii=False))
+    return 0 if answer_payload['action'] in ('submit', 'skip', 'decline') else 1
+
+
+def _make_advisor_runner(db, workspace_dir: str):
+    """构造顾问位专用单轮只读零工具薄 runner：强制 plan 只读评审，禁写工具与完整验收闭环。"""
+    def runner(*, prompt: str, engine: str = '', model: str = ''):
+        async def _once():
+            return await _run_harness_subagent_once(
+                str(engine or 'claude'), prompt, workspace_dir, 'plan',
+                model=str(model or ''), effort='', timeout_sec=300.0, db=db,
+                permission_mode='plan', read_only=True, task_kind='review',
+                subagent_depth=0, run_id='', routing_reason='稀缺顾问位单轮只读征询')
+        result = asyncio.run(_once())
+        if not result.get('ok'):
+            raise RuntimeError(str(result.get('error') or '顾问执行器运行失败'))
+        return str(result.get('content') or '')
+    return runner
+
+
+def _handle_advisor_cli(args, db, parser) -> int:
+    """--advisor-gate 独立顾问薄入口：账本与校验全部复用 modules/advisor_gate，本函数只做参数接线。
+
+    简报文本从 positional task 或 stdin 读取；dry_run 直接输出 JSON 预检，不扣减名额；
+    正式调用经单轮只读零工具薄 runner 执行，结果以 JSON 打印，
+    ok=True 返回退出码 0，否则返回 2。
+    """
+    from . import advisor_gate  # 局部按需导入：顾问守卫属可选增强，不加重常规子代理链路的导入负担
+    brief_text = str(getattr(args, 'task', '') or '')
+    if not brief_text.strip() and not sys.stdin.isatty():
+        # 未提供 positional 简报时从 stdin 读取纯文本（管道传入）。
+        brief_text = sys.stdin.read()
+    event_id = str(getattr(args, 'advisor_event_id', '') or '').strip()
+    if not event_id:
+        # 幂等事件 ID 缺省按时间戳 + 随机后缀生成，保证同秒内多次调用也不冲突。
+        event_id = f"advisor-{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    runtime = resolve_advisor_runtime(db)
+    result = advisor_gate.consult_advisor(
+        db,
+        event_id=event_id,
+        gate=str(args.advisor_gate),
+        brief_text=brief_text,
+        reason=str(getattr(args, 'advisor_reason', '') or ''),
+        override=bool(getattr(args, 'advisor_override', False)),
+        advisor_remaining_pct=getattr(args, 'advisor_remaining_pct', None),
+        dry_run=bool(getattr(args, 'advisor_dry_run', False)),
+        runner=None if getattr(args, 'advisor_dry_run', False) else _make_advisor_runner(db, str(args.cwd or os.getcwd())),
+    )
+    # 透出本次生效的顾问位运行参数（夹取结果），便于调用方核对。
+    result['runtime'] = dict(runtime)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get('ok') else 2
+
+
 def main():
-    apply_turn_context_to_env(os.environ)
-    os.environ.pop(TURN_CTX_FILE_ENV, None)
+    global _IS_STANDALONE_CLI, _RUNNER_IDENTITY_CACHE, _CLI_TURN_CTX_FILE
+    # 独立 CLI 入口重置身份缓存；包内调用仍默认标记为 in_process。
+    previous_cli_mode = _IS_STANDALONE_CLI
+    previous_turn_ctx_file = _CLI_TURN_CTX_FILE
+    _IS_STANDALONE_CLI = True
+    _RUNNER_IDENTITY_CACHE = None
+    # 先捕获原始上下文路径，再展开字段并剥离变量，避免路径泄漏给非受控子进程。
+    origin_turn_ctx_file = str(os.environ.get(TURN_CTX_FILE_ENV) or '').strip()
+    _CLI_TURN_CTX_FILE = origin_turn_ctx_file
+    try:
+        apply_turn_context_to_env(os.environ)
+        os.environ.pop(TURN_CTX_FILE_ENV, None)
+        return _main_with_cli_identity(origin_turn_ctx_file)
+    finally:
+        _IS_STANDALONE_CLI = previous_cli_mode
+        _CLI_TURN_CTX_FILE = previous_turn_ctx_file
+        _RUNNER_IDENTITY_CACHE = None
+
+
+def _main_with_cli_identity(origin_turn_ctx_file: str):
     parser = argparse.ArgumentParser(description='TailAI 原生子代理')
     parser.add_argument('--harness', '-H', default='', help='原生引擎：' + ', '.join(ALIASES))
     parser.add_argument('--cwd', '-C', default=os.getcwd())
@@ -3035,6 +4197,13 @@ def main():
     parser.add_argument('--verify-cmd', action='append', default=[], help='客观验收命令（可重复传入），未通过时在子代理侧自动整改')
     parser.add_argument('--acceptance', default='', help='自然语言验收条件，客观命令通过后自动派同侧只读盲审')
     parser.add_argument('--verify-rounds', type=int, default=None, help='验收未通过时的子代理侧自动整改上限（0~3）')
+    parser.add_argument('--advisor-gate', choices=('visual_or_tone', 'major_plan_fork', 'rework_arbitration'), default='',
+                        help='稀缺顾问位关口：传入后走独立顾问薄入口（单轮只读零工具征询），不再执行常规子代理任务')
+    parser.add_argument('--advisor-event-id', default='', help='顾问调用幂等事件 ID（缺省按时间戳自动生成）')
+    parser.add_argument('--advisor-reason', default='', help='本次征询原因说明（透明记账用）')
+    parser.add_argument('--advisor-override', action='store_true', help='越过顾问位预算/熔断拦截破格放行（仍透明记账）')
+    parser.add_argument('--advisor-dry-run', action='store_true', help='演练模式：仅预检与组装提示词，不扣减名额、不落账本')
+    parser.add_argument('--advisor-remaining-pct', type=float, default=None, help='顾问账户余额百分比（熔断判定输入；未知则不传）')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--resume', default='')
     parser.add_argument('--handoff', default='')
@@ -3044,13 +4213,21 @@ def main():
     parser.add_argument('--inspect', default='')
     parser.add_argument('--file', default='')
     parser.add_argument('--list', action='store_true')
+    parser.add_argument('--ask-question', default='',
+                        help='JSON 或文本形式的冒泡提问：创建提问后阻塞等待主对话用户回答，结果以 JSON 打印到 stdout')
+    parser.add_argument('--parent-thread', default='',
+                        help='冒泡提问归属的父会话线程 ID（缺省读环境变量 TAILAI_PARENT_THREAD_ID）')
+    parser.add_argument('--run-id', default='',
+                        help='本次子代理运行 ID（缺省读环境变量 TAILAI_SUBAGENT_RUN_ID），用于提问溯源与退出清理')
     parser.add_argument('task', nargs='?')
     args = parser.parse_args()
     with _settings_db(None) as db, ea.inherited(db, os.environ):
+        # 保持旧 _main 钩子签名；真实入口从模块级快照取得同一路径。
         return _main(args, parser, db)
 
 
-def _main(args, parser, db):
+def _main(args, parser, db, *, origin_turn_ctx_file: str = ''):
+    origin_turn_ctx_file = str(origin_turn_ctx_file or _CLI_TURN_CTX_FILE or '').strip()
     if args.list:
         print(json.dumps(list_available_harnesses(db), ensure_ascii=False, indent=2))
         return 0
@@ -3058,6 +4235,18 @@ def _main(args, parser, db):
         try:
             print(inspect_run_diff(db, args.inspect, args.file))
             return 0
+        except ValueError as exc:
+            parser.error(str(exc))
+    if str(getattr(args, 'ask_question', '') or '').strip():
+        # 冒泡提问专用通道：不读 stdin、不启动引擎，创建提问后阻塞等待主对话回答。
+        try:
+            return _handle_ask_question_cli(args)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if str(getattr(args, 'advisor_gate', '') or '').strip():
+        # 稀缺顾问位独立薄入口：不走常规子代理任务链路，直接复用 modules/advisor_gate 的校验与账本。
+        try:
+            return _handle_advisor_cli(args, db, parser)
         except ValueError as exc:
             parser.error(str(exc))
     task = args.task or (sys.stdin.read() if not sys.stdin.isatty() else '')
@@ -3070,7 +4259,16 @@ def _main(args, parser, db):
                                                 effort=args.effort, account=account, timeout=args.timeout, strict=True))
         options = dict(routing_reason=config['routing_reason'])
         if args.resume:
+            # 续跑配置尚未解析引擎，需用上一轮实际引擎判定陈旧账号，不能拿空 harness 猜默认引擎。
+            prev = _previous_run(db, args.resume)
+            ignored_account = bool(prev and not args.harness.strip() and account.strip()
+                and _is_ignored_cross_engine_account(
+                    db, args.harness, prev.get('harness') or config['harness'],
+                    args.model or prev.get('model') or '', account))
             options['resume_run_id'] = args.resume
+        else:
+            ignored_account = _is_ignored_cross_engine_account(
+                db, args.harness, config['harness'], config['model'], account)
         if getattr(args, 'handoff', ''):
             # 主审给定的结构化交接计划透传给子代理，放在任务最前面。
             options['handoff'] = args.handoff
@@ -3098,7 +4296,7 @@ def _main(args, parser, db):
                     main_task.cancel()
 
             with contextlib.ExitStack() as handlers:
-                for signum in (signal.SIGTERM, signal.SIGINT):
+                for signum in _CANCEL_SIGNALS:
                     with contextlib.suppress(NotImplementedError, RuntimeError):
                         loop.add_signal_handler(signum, cancel, signum)
                         handlers.callback(loop.remove_signal_handler, signum)
@@ -3106,8 +4304,9 @@ def _main(args, parser, db):
                     result = await run_harness_subagent(config['harness'], task, args.cwd, args.mode,
                         config['model'], config['effort'], config['timeout'], db=db,
                         is_cancelled=lambda: cancelled_by_signal is not None,
-                        # 明确告知是否由命令行 --account 显式锁定，不随环境变量默认账号变化
-                        explicit_account=bool(account.strip()),
+                        # 明确告知是否由命令行 --account 显式锁定；已忽略的旧跨引擎账号不算显式锁定。
+                        explicit_account=bool(account.strip()) and not ignored_account,
+                        origin_turn_ctx_file=origin_turn_ctx_file,
                         **({'account': config['account']} if config.get('account') else {}), **options)
                 except asyncio.CancelledError:
                     if cancelled_by_signal is None:
@@ -3116,6 +4315,10 @@ def _main(args, parser, db):
                 return result, cancelled_by_signal
 
         result, cancelled_by_signal = asyncio.run(run_cli())
+        if isinstance(result, dict):
+            # 子代理结束即清理该 run_id 下遗留的未决冒泡提问，防止僵尸待回答（幂等）。
+            with contextlib.suppress(Exception):
+                cancel_pending_subagent_questions_for_run(str(result.get('run_id') or ''))
         if cancelled_by_signal is not None:
             return 128 + cancelled_by_signal
     except ValueError as exc:

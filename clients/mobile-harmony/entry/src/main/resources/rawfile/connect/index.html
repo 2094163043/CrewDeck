@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f7f5f0">
-  <title>选择 TailAI 工作台</title>
+  <title>选择 CrewDeck 工作台</title>
   <link rel="stylesheet" href="./connect.css">
   <script src="./theme-init.js"></script>
 </head>
@@ -81,7 +81,7 @@
         <article class="startup-card">
           <span class="startup-label">远程</span>
           <h3>连接远程 VPS 工作台</h3>
-          <p>连接已部署的远程 TailAI Hub 服务器，随时继续你的工作。</p>
+          <p>连接已部署的远程 CrewDeck Hub 服务器，随时继续你的工作。</p>
           <button id="start-remote" class="button secondary startup-action" type="button">连接远程 VPS 工作台</button>
         </article>
       </div>
@@ -118,7 +118,7 @@
         <input id="server-name" name="name" type="text" maxlength="60" placeholder="例如：远程 VPS 工作台" required autocomplete="off">
         <label for="server-url">连接地址</label>
         <input id="server-url" name="url" type="text" inputmode="url" placeholder="https://hub.example.com" required autocomplete="off" spellcheck="false">
-        <p id="mode-hint" class="hint">填写你自己部署的 TailAI Hub 服务器地址，例如 https://hub.example.com 或 http://100.x.x.x:18880</p>
+        <p id="mode-hint" class="hint">填写你自己部署的 CrewDeck Hub 服务器地址，例如 https://hub.example.com 或 http://100.x.x.x:18880</p>
         <div class="actions">
           <button id="delete-server" class="button dangerGhost delete-button" type="button" hidden>删除</button>
           <div class="action-spacer"></div>

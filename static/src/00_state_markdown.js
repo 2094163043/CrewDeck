@@ -404,7 +404,7 @@
     merge('auto_title_engine', value => typeof value === 'string');
     merge('auto_title_model', value => typeof value === 'string');
     merge('auto_title_priority', Array.isArray, value => sidebarIdList(value, 20, 64));
-    // 额度用尽自动切号偏好同样跨端同步；本地存在未发改动时保留本地值。
+    // 账号切换偏好同样跨端同步；本地存在未发改动时保留本地值。
     if (typeof remote.auto_switch_account === 'boolean' && !localSidebarEdits.has('auto_switch_account')) {
       state.uiPrefs.auto_switch_account = remote.auto_switch_account;
     }
@@ -523,7 +523,7 @@
       // 未配置时默认展示全部 5 个监控胶囊；允许用户自由增减。
       hud_capsules: cleanHudCapsules(initPrefs.hud_capsules),
       auto_translate_thinking: initPrefs.auto_translate_thinking === true,
-      // 额度用尽自动切号默认开启，旧版本无该值时保持开启。
+      // 保留旧客户端账号切换偏好字段，缺省值维持历史兼容。
       auto_switch_account: initPrefs.auto_switch_account !== false,
       // 积分制优先消耗即将到期账号默认开启，旧版本无该值时保持开启。
       prefer_expiring_credits: initPrefs.prefer_expiring_credits !== false,
@@ -538,7 +538,7 @@
     thinkTranslatePending: new Set(),
     quotes: [],
     pendingSelection: null,
-    ptyExitId: 'direct',
+    ptyExitId: 'oracle_sg',
     peer: null,
     hasPasscode: false,
     authInfo: {
@@ -565,7 +565,7 @@
       id: '',
       name: '',
       protocol: 'openai',
-      default_exit: 'direct',
+      default_exit: 'oracle_sg',
       base_url: '',
       api_key: '',
       models: [],
@@ -609,11 +609,11 @@
     museConfig: { logged_in: false }
   };
 
-  // 默认直连出口：从已加载出口中取首个 direct 出口；配置尚未加载完时回退到通用直连标识。
+  // 默认直连出口：从已加载出口中取首个 direct 出口；配置尚未加载完时回退历史默认值。
   function defaultDirectExitId() {
     const list = Array.isArray(state.exits) ? state.exits : [];
     const direct = list.find(item => item && item.id && item.mode === 'direct');
-    return direct ? direct.id : 'direct';
+    return direct ? direct.id : 'oracle_sg';
   }
 
   // 本地只保存用量汇总接口的公开快照；恢复后先显示，再异步核对。
@@ -814,8 +814,24 @@
   }
 
   function restoreCliChoice(engine, model='', effort='', notify=false) {
+    // 冷启动快照可能早于原生引擎就绪，先恢复已启用的扩展执行器。
+    if (String(engine || '').startsWith('ext:')) {
+      const extension = (Array.isArray(state.discoveredEngines) ? state.discoveredEngines : []).find((row) =>
+        row && row.enabled !== false && (row.engine_id === engine || 'ext:' + row.id === engine));
+      if (extension) {
+        const modelRows = Array.isArray(extension.models) ? extension.models : extension.preset_models;
+        const models = (Array.isArray(modelRows) ? modelRows : []).map((row) =>
+          typeof row === 'string' ? {id: row, label: row} : row).filter((row) => row && (row.id || row.model || row.name));
+        const match = models.find((row) => [row.id, row.model, row.name, row.label].includes(model));
+        const defaultModel = extension.default_model || models[0]?.id || models[0]?.model || models[0]?.name || '';
+        const allowedEfforts = Array.isArray(extension.efforts) ? extension.efforts : match?.efforts;
+        const restoredEffort = Array.isArray(allowedEfforts) && allowedEfforts.length && !allowedEfforts.includes(effort) ? '' : effort;
+        return {engine, model:match?.id || match?.model || match?.name || defaultModel, effort:restoredEffort};
+      }
+    }
     const engines = nativeCliEngines();
-    if (!engines.length) return {engine: isLegacyProvider(engine) ? 'codex' : engine, model:'', effort:''};
+    // 扩展已停用或缓存缺失时必须落到原生核心引擎，不能把失效 ext:* 直接交给执行器。
+    if (!engines.length) return {engine: isLegacyProvider(engine) || String(engine || '').startsWith('ext:') ? 'codex' : engine, model:'', effort:''};
     const legacy = isLegacyProvider(engine), target = legacy && legacyCliTarget(engine);
     const spec = engines.find(row => row.id === (legacy ? target?.engine : engine));
     if (!spec) {
@@ -1355,11 +1371,11 @@
         tokens.lastIndex=end+2;
       }else if(token[0][0]==='\n')boundary=tokens.lastIndex;
     }
-    const options={codeIndex:previous?.codeIndex||0,imgIndex:previous?.imgIndex||0};
+    const options={codeIndex:previous?.codeIndex||0,imgIndex:previous?.imgIndex||0,seenImages:new Map(previous?.seenImages||[])};
     const added=boundary?renderMarkdown(rest.slice(0,boundary),id,options):'';
-    // 尾部用副本试渲染，返回的槽位只推进到已稳定前缀，避免下一段重复占号。
-    const tail=renderMarkdown(rest.slice(boundary),id,{...options});
-    return {end:start+boundary,codeIndex:options.codeIndex,imgIndex:options.imgIndex,stable:(previous?.stable||'')+added,added,tail};
+    // 尾部用副本试渲染（图片去重表同样用副本），返回的槽位只推进到已稳定前缀，避免下一段重复占号。
+    const tail=renderMarkdown(rest.slice(boundary),id,{...options,seenImages:new Map(options.seenImages)});
+    return {end:start+boundary,codeIndex:options.codeIndex,imgIndex:options.imgIndex,seenImages:options.seenImages,stable:(previous?.stable||'')+added,added,tail};
   }
   let markdownEngine, markdownLoading, usedFallback=false;
   function ensureMarkdownEngine(){
@@ -1390,6 +1406,16 @@
   function mdBasename(target){
     const name=String(target||'').replace(/[?#].*$/,'').replace(/\\/g,'/');
     return name.slice(name.lastIndexOf('/')+1)||'';
+  }
+  const mdExtensionlessFiles=new Set(['makefile','dockerfile','caddyfile','license','readme','changelog','procfile','vagrantfile','gemfile','rakefile','brewfile','justfile','taskfile']);
+  // 无扩展名且非常见文件名的末段按目录处理；带 #L 或 :行号 的链接永远按文件处理。
+  function isLikelyDirPath(rawPath){
+    const value=String(rawPath||'');
+    if(/#L\d+(?:-L?\d+)?/i.test(value)||/:\d+(?:-\d+)?$/.test(value))return false;
+    const path=value.replace(/[?#].*$/,'').replace(/\\/g,'/');
+    if(/\/$/.test(path))return true;
+    const base=path.slice(path.lastIndexOf('/')+1);
+    return !!base&&!base.includes('.')&&!mdExtensionlessFiles.has(base.toLowerCase());
   }
   function currentImageThreadId(options){
     if(options&&options.threadId)return String(options.threadId);
@@ -1455,7 +1481,7 @@
     const label=String(altText==null?'':altText).trim()||mdBasename(resolved.origPath)||'图片';
     if(resolved.kind==='win-local'){
       const path=escapeHtml(resolved.origPath);
-      return `<button class="md-file-chip file-badge is-local-win-img" type="button" data-copy-path="${path}" title="本机图片（未同步到服务端），点击复制：${path}"><span aria-hidden="true">🖼</span> ${escapeHtml(altText||mdBasename(resolved.origPath)||'图片')} <small>· 本机图片</small></button>`;
+      return `<button class="md-file-chip file-badge is-local-win-img" type="button" data-copy-path="${path}" title="本机图片（未同步到服务端），点击复制：${path}">${escapeHtml(altText||mdBasename(resolved.origPath)||'图片')} <small>· 本机图片</small></button>`;
     }
     const fullSrc=resolved.src;
     // 常规正文图片默认 960 宽，紧凑内联图片默认 480 宽；按钮上同时保留高清与原图地址供灯箱按需升清。
@@ -1466,9 +1492,23 @@
     const bar=inlineLink||resolved.origPath?`<span class="md-img-bar"><span class="md-img-name" title="${escapeHtml(resolved.origPath||label)}">${escapeHtml(label)}</span>${resolved.origPath?`<button type="button" class="md-img-copy" data-copy-path="${escapeHtml(resolved.origPath)}" title="复制路径：${escapeHtml(resolved.origPath)}">复制路径</button>`:''}</span>`:'';
     return `<span class="md-img-card${inlineLink?' is-inline-link':''}"${slotKey&&resolved.kind!=='win-local'?` data-img-card-slot="${escapeHtml(slotKey)}"`:''}>${wrap}${bar}</span>`;
   }
+  // 同一消息内的图片去重键：优先用原始本地路径，其次解码 local-image 的 path 参数，最后退回 src。
+  function imageDedupKey(resolved){
+    if(resolved?.kind!=='img')return '';
+    if(resolved.origPath)return 'path:'+resolved.origPath;
+    const src=String(resolved.src||'');
+    if(/^\/api\/local-image\b/.test(src)&&/[?&]path=/.test(src)){
+      const param=src.match(/[?&]path=([^&#]*)/);
+      const decoded=param?mdDecode(param[1]):null;
+      if(decoded)return 'path:'+decoded;
+    }
+    return src?'src:'+src:'';
+  }
+  // 重复引用胶囊：有槽位时指向已渲染卡片；无槽位时携带 ref-src 供前端定位原卡片。
   function renderImageInlineRef(resolved,altText,slotKey){
     const label=String(altText==null?'':altText).trim()||mdBasename(resolved.origPath)||'图片';
-    return `<button type="button" class="md-img-inline-ref" data-img-slot="${escapeHtml(slotKey)}"${resolved.origPath?` data-img-orig="${escapeHtml(resolved.origPath)}"`:''} title="点击查看大图：${escapeHtml(label)}"><span aria-hidden="true">🖼</span> ${escapeHtml(label)}</button>`;
+    const slotAttr=slotKey?` data-img-slot="${escapeHtml(slotKey)}"`:` data-img-ref-src="${escapeHtml(resolved.src||'')}"`;
+    return `<button type="button" class="md-img-inline-ref"${slotAttr}${resolved.origPath?` data-img-orig="${escapeHtml(resolved.origPath)}"`:''} title="点击查看大图：${escapeHtml(label)}"><span aria-hidden="true">🖼</span> ${escapeHtml(label)}</button>`;
   }
   function buildMarkdown(factory){
     const engine=factory({html:false,linkify:true,typographer:false,breaks:true});
@@ -1573,32 +1613,39 @@
         body.children=out;
       }
     });
-    // 按软硬换行拆分逻辑行，纯图片行合并为卡片栈，混排行仍在原位保留图片引用。
+    // 按软硬换行拆分逻辑行，纯图片行合并为卡片栈，混排行仍在原位保留图片引用；
+    // 同一消息内已渲染过的图片（seenImages）不再生成重复卡片，只保留引用胶囊。
     engine.core.ruler.after('tailai_file_img_links','tailai_separate_mixed_images',state=>{
+      const seenImages=state.env.seenImages instanceof Map?state.env.seenImages:new Map();
       const imageInfo=token=>{
         if(token.type!=='tailai_file_image'&&token.type!=='image')return null;
         const url=token.type==='image'?(token.attrGet('src')||''):(token.meta?.href||'');
-        const resolved=resolveImageSource(url,'');
-        return resolved?.kind==='img'?{resolved,token}:null;
+        const resolved=resolveImageSource(url,state.env.threadId,state.env.workspace);
+        return resolved?.kind==='img'?{resolved,key:imageDedupKey(resolved),token}:null;
       };
-      const pureImageItems=children=>{
+      // 仅当整组图片全部是新图（不在 seenImages 中且组内 key 互不重复）时返回条目，否则返回 null。
+      const freshPureImageItems=children=>{
         const items=[];
         for(const token of children){
           if(token.type==='softbreak'||token.type==='hardbreak')continue;
           if(token.type==='text'&&!token.content.trim())continue;
-          if(!imageInfo(token))return null;
+          const image=imageInfo(token);
+          if(!image)return null;
+          if(!image.key||seenImages.has(image.key))return null;
+          if(items.some(item=>item.key===image.key))return null;
           const inlineLink=token.type==='tailai_file_image';
           const label=inlineLink?(token.meta?.label||''):(token.attrGet('alt')||'');
           const href_or_src=inlineLink?token.meta?.href:token.attrGet('src');
-          items.push({href_or_src,label,inlineLink,children:token.children||[],seqOffset:0,slotKey:''});
+          items.push({href_or_src,key:image.key,label,inlineLink,children:token.children||[],seqOffset:0,slotKey:'',isDup:false});
         }
         return items.length?items:null;
       };
       for(const body of state.tokens){
         if(body.type!=='inline'||!Array.isArray(body.children)||!body.children.length)continue;
-        // 整段只有图片、换行和空白时，一次性去掉段内换行并生成无槽位卡片栈。
-        const wholeItems=pureImageItems(body.children);
+        // 整段只有新图、换行和空白时，一次性去掉段内换行、登记去重表并生成无槽位卡片栈。
+        const wholeItems=freshPureImageItems(body.children);
         if(wholeItems&&wholeItems.length>=2){
+          wholeItems.forEach(item=>seenImages.set(item.key,''));
           const stack=new state.Token('tailai_img_stack','',0);stack.meta={items:wholeItems};
           body.children=[stack];continue;
         }
@@ -1610,20 +1657,22 @@
         if(segment.length)lines.push(segment);
         const out=[];
         for(const line of lines){
-          const pureItems=pureImageItems(line);
+          const pureItems=freshPureImageItems(line);
           if(pureItems&&pureItems.length>=2){
+            // 纯新图 >=2：登记后输出无槽位并排卡片栈。
+            pureItems.forEach(item=>seenImages.set(item.key,''));
             const stack=new state.Token('tailai_img_stack','',0);stack.meta={items:pureItems};
             out.push(stack);
             const tailBreak=line.at(-1);
             if(tailBreak?.type==='softbreak'||tailBreak?.type==='hardbreak')out.push(tailBreak);
             continue;
           }
-          const images=line.map(imageInfo).filter(Boolean);
-          const mixed=images.length&&line.some(token=>{
-            if(token.type==='softbreak'||token.type==='hardbreak'||imageInfo(token))return false;
-            return token.type!=='text'||!!token.content.trim();
-          });
-          if(!mixed){out.push(...line);continue;}
+          if(pureItems&&pureItems.length===1){
+            // 纯新图 ===1：登记后原样保留该行（由常规 image 规则渲染成无槽位卡片）。
+            if(pureItems[0].key)seenImages.set(pureItems[0].key,'');
+            out.push(...line);continue;
+          }
+          if(!line.some(token=>imageInfo(token))){out.push(...line);continue;}
           const items=[];
           // 软硬换行移到图片栈之后，由 CSS 吸收，避免文字与卡片之间出现空行。
           const tailBreak=line.at(-1);
@@ -1634,12 +1683,24 @@
             const inlineLink=token.type==='tailai_file_image';
             const label=inlineLink?(token.meta?.label||''):(token.attrGet('alt')||'');
             const href_or_src=inlineLink?token.meta?.href:token.attrGet('src');
-            const item={href_or_src,label,inlineLink,children:token.children||[],seqOffset:0,slotKey:''};
+            if(image.key&&seenImages.has(image.key)){
+              // 已见图片：只输出引用胶囊（isDup），不并入图片栈、不生成重复卡片、不占新槽位。
+              const ref=new state.Token('tailai_img_inline_ref','',0);
+              ref.meta={item:{href_or_src,label,inlineLink,children:token.children||[],slotKey:seenImages.get(image.key)||'',isDup:true}};
+              out.push(ref);
+              continue;
+            }
+            const slotKey=`${state.env.msgId}_img_${state.env.options.imgIndex++}`;
+            if(image.key)seenImages.set(image.key,slotKey);
+            const item={href_or_src,label,inlineLink,children:token.children||[],seqOffset:0,slotKey,isDup:false};
             const ref=new state.Token('tailai_img_inline_ref','',0);ref.meta={item};
             items.push(item);out.push(ref);
           }
-          const stack=new state.Token('tailai_img_stack','',0);stack.meta={items};
-          out.push(stack);
+          // 仅在混排行里确实出现新图时才追加图片栈。
+          if(items.length){
+            const stack=new state.Token('tailai_img_stack','',0);stack.meta={items};
+            out.push(stack);
+          }
           if(hasTailBreak)out.push(tailBreak);
         }
         body.children=out;
@@ -1649,7 +1710,8 @@
       const item=tokens[index].meta?.item;
       const resolved=item&&resolveImageSource(item.href_or_src,env&&env.threadId,env&&env.workspace);
       if(!resolved)return '';
-      item.slotKey=`${env.msgId}_img_${env.options.imgIndex++}`;
+      // 重复引用与已预分配槽位的引用不再自增占号。
+      if(!item.isDup&&!item.slotKey)item.slotKey=`${env.msgId}_img_${env.options.imgIndex++}`;
       const alt=item.inlineLink?item.label:renderer.renderInlineAsText(item.children||[],opts,env);
       return renderImageInlineRef(resolved,alt,item.slotKey);
     };
@@ -1667,7 +1729,7 @@
     const conversation=/^conversation:\/\/[\w.:-]+$/i,web=/^https?:\/\//i,local=/^\/(?:api|static)\//;
     engine.validateLink=url=>!!fileTarget(url)||conversation.test(url)||web.test(url)||local.test(url)||!!resolveImageSource(url,'');
     rules.link_open=(tokens,index)=>{const url=tokens[index].attrGet('href'),file=fileTarget(url);
-      if(file)return `<button class="md-file-chip file-badge" type="button" data-copy-path="${escapeHtml(file.path)}" title="复制 ${escapeHtml(file.path)}"><span aria-hidden="true">📄</span> `;
+      if(file)return `<button class="md-file-chip file-badge"${isLikelyDirPath(url)?' data-file-kind="dir"':''} type="button" data-copy-path="${escapeHtml(file.path)}" title="复制 ${escapeHtml(file.path)}">`;
       if(conversation.test(url))return `<a class="md-file-chip" href="${escapeHtml(url)}">`;
       return web.test(url)?`<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">`:'<span>';
     };
@@ -1683,12 +1745,14 @@
     const purifier=window.DOMPurify||globalThis.DOMPurify;
     if(!factory||!purifier?.sanitize){usedFallback=true;return fallbackMarkdown(md,msgId,options);}
     markdownEngine ||= buildMarkdown(factory);options.codeIndex ||= 0;options.imgIndex ||= 0;
+    // 图片去重表：由调用方（streamParts）跨片段续用；一次性渲染用私有表且不回写普通 options。
+    const seenImages=options.seenImages instanceof Map?options.seenImages:new Map();
     const values=new Map();let prefix;
     const protect=(name,value)=>{
       prefix ||= 'tailaimd'+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')+'x';
       const key=prefix+values.size;values.set(`data-${name}="${key}"`,`data-${name}="${escapeHtml(value)}"`);return key;
     };
-    const html=markdownEngine.render(String(md||''),{msgId,options,protect,threadId:currentImageThreadId(options),workspace:currentImageWorkspace(options)});
+    const html=markdownEngine.render(String(md||''),{msgId,options,protect,threadId:currentImageThreadId(options),workspace:currentImageWorkspace(options),seenImages});
     const clean=purifier.sanitize(html,markdownPolicy);
     return values.size?clean.replace(new RegExp(`data-(?:mermaid-src|tex)="${prefix}\\d+"`,'g'),attr=>values.get(attr)??attr):clean;
   }
@@ -1701,6 +1765,8 @@
     }).split('\n');
     const out = [], lists = [];
     let codeIndex = options.codeIndex||0, imgIndex = options.imgIndex||0;
+    // 图片去重表：复用调用方传入的 Map，否则用私有表（不回写普通 options）。
+    const seenImages = options.seenImages instanceof Map ? options.seenImages : new Map();
     const threadId = currentImageThreadId(options);
     const workspace = currentImageWorkspace(options);
     function inline(text) {
@@ -1727,46 +1793,64 @@
           const path=decodeURIComponent(file[2]).replace(/^\/(?=[A-Za-z]:\/)/,'');
           if(!/[\u0000-\u001f\u007f]/.test(path)) {
             const target=escapeHtml(path+(file[3]?':'+file[3]+(file[4]?'-'+file[4]:''):''));
-            return {html:`<button type="button" class="md-file-chip file-badge" data-copy-path="${target}" title="复制 ${target}"><span aria-hidden="true">📄</span> ${linkLabel(file[1])}${file[3]?` <small>· L${file[3]}${file[4]?'–'+file[4]:''}</small>`:''}</button>`,visible:true};
+            const kind=!file[3]&&isLikelyDirPath(file[2])?' data-file-kind="dir"':'';
+            return {html:`<button class="md-file-chip file-badge"${kind} type="button" data-copy-path="${target}" title="复制 ${target}">${linkLabel(file[1])}${file[3]?` <small>· L${file[3]}${file[4]?'–'+file[4]:''}</small>`:''}</button>`,visible:true};
           }
         } catch (_) {}
         const link = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
         if (link) return {html:webLink(link[2],linkLabel(link[1])),visible:true};
         return {html:escapeHtml(part),visible:true};
       });
-      const mixed=parts.some(part=>part.image)&&parts.some(part=>part.visible&&!part.image);
-      if(!mixed)return parts.map(part=>part.html).join('');
-      const stack=[];
-      const body=parts.map(part=>{
-        if(!part.image)return part.html;
-        const slotKey=`${msgId}_img_${imgIndex++}`;
-        stack.push(renderImageCard(part.image.resolved,part.image.label,part.image.inlineLink,slotKey));
-        return renderImageInlineRef(part.image.resolved,part.image.label,slotKey);
-      }).join('');
-      return body+`<span class="md-img-stack">${stack.join('')}</span>`;
+      const imageParts=parts.filter(part=>part.image);
+      if(imageParts.length){
+        // 整行全是未见且互不重复的纯图片：登记去重表后输出单卡或并排画廊。
+        const wholeItems=parts.every(part=>part.image||!part.visible)
+          ?imageParts.map(part=>({resolved:part.image.resolved,key:imageDedupKey(part.image.resolved),label:part.image.label,inlineLink:part.image.inlineLink}))
+          :null;
+        if(wholeItems&&wholeItems.every(item=>item.key&&!seenImages.has(item.key))
+          &&wholeItems.every((item,index)=>wholeItems.findIndex(other=>other.key===item.key)===index)){
+          wholeItems.forEach(item=>seenImages.set(item.key,''));
+          const cards=wholeItems.map(item=>renderImageCard(item.resolved,item.label,item.inlineLink));
+          return cards.length===1?cards[0]:`<span class="md-img-stack">${cards.join('')}</span>`;
+        }
+        // 其余含图片行按去重表处理：已见图片只留引用胶囊，新图分配槽位、登记并入图片栈。
+        const stack=[];
+        const body=parts.map(part=>{
+          if(!part.image)return part.html;
+          const key=imageDedupKey(part.image.resolved);
+          if(key&&seenImages.has(key))return renderImageInlineRef(part.image.resolved,part.image.label,seenImages.get(key)||'');
+          const slotKey=`${msgId}_img_${imgIndex++}`;
+          if(key)seenImages.set(key,slotKey);
+          stack.push(renderImageCard(part.image.resolved,part.image.label,part.image.inlineLink,slotKey));
+          return renderImageInlineRef(part.image.resolved,part.image.label,slotKey);
+        }).join('');
+        // 仅在确实产生新图卡片时才追加图片栈。
+        return stack.length?body+`<span class="md-img-stack">${stack.join('')}</span>`:body;
+      }
+      return parts.map(part=>part.html).join('');
     }
-    // 普通文本行仅由本地图片和空白组成时返回卡片 HTML，否则返回 null。
-    function pureImageLine(line) {
+    // 无副作用解析：普通文本行仅由本地图片和空白组成时返回图片项数组（含去重键），否则返回 null。
+    function parsePureImageLine(line) {
       if (typeof line !== 'string' || !line.trim() || /^\s*(?:[-*+]|\d+[.)])\s+/.test(line) || /^\s*#{1,6}(?:\s|$)/.test(line)
         || /^\s*>/.test(line) || /^\s*\|/.test(line) || /^\s*(?:`{3,}|~{3,})/.test(line)
         || /^\s*(?:-{3,}|\*{3,})\s*$/.test(line)) return null;
-      const cards = [], pattern = /!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\((file:\/\/\/?[^)\s]+)\)/gi;
+      const items = [], pattern = /!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\((file:\/\/\/?[^)\s]+)\)/gi;
       let end = 0;
       for (const match of line.matchAll(pattern)) {
         if (line.slice(end, match.index).trim()) return null;
         if (match[1] !== undefined) {
           const resolved = resolveImageSource(match[2], threadId, workspace);
           if (resolved?.kind !== 'img') return null;
-          cards.push(renderImageCard(resolved, match[1], false));
+          items.push({resolved, key: imageDedupKey(resolved), label: match[1], inlineLink: false});
         } else {
           if (/#L\d+/i.test(match[4])) return null;
           const resolved = resolveImageSource(match[4], threadId, workspace);
           if (resolved?.kind !== 'img') return null;
-          cards.push(renderImageCard(resolved, match[3], true));
+          items.push({resolved, key: imageDedupKey(resolved), label: match[3], inlineLink: true});
         }
         end = match.index + match[0].length;
       }
-      return cards.length && !line.slice(end).trim() ? cards : null;
+      return items.length && !line.slice(end).trim() ? items : null;
     }
     const closeList = () => out.push(`</li></${lists.pop().tag}>`);
     const cells = row => row.trim().replace(/^\||\|$/g,'').split(/(?<!\\)\|/).map(cell=>cell.trim().replace(/\\\|/g,'|'));
@@ -1805,10 +1889,18 @@
       } else if (head) out.push(`<h${head[1].length}>${inline(head[2])}</h${head[1].length}>`);
       else if (/^\s*(?:-{3,}|\*{3,})\s*$/.test(line)) out.push('<hr>');
       else if (line.trim()) {
-        const cards = pureImageLine(line);
-        if (cards?.length) {
-          while (pureImageLine(lines[pos + 1])?.length) cards.push(...pureImageLine(lines[++pos]));
-          out.push(`<p>${cards.length === 1 ? cards[0] : `<span class="md-img-stack">${cards.join('')}</span>`}</p>`);
+        // 连续纯图片行：先无副作用收集原文与图片项，全部是新图且互不重复时登记并输出画廊，否则按混排行去重渲染。
+        const rawLines = [line];
+        let allItems = parsePureImageLine(line);
+        if (allItems?.length) {
+          for (let next; (next = parsePureImageLine(lines[pos + 1]))?.length;) { rawLines.push(lines[++pos]); allItems.push(...next); }
+          const fresh = allItems.every(item => item.key && !seenImages.has(item.key))
+            && allItems.every((item, index) => allItems.findIndex(other => other.key === item.key) === index);
+          if (fresh) {
+            allItems.forEach(item => seenImages.set(item.key, ''));
+            const cards = allItems.map(item => renderImageCard(item.resolved, item.label, item.inlineLink));
+            out.push(`<p>${cards.length === 1 ? cards[0] : `<span class="md-img-stack">${cards.join('')}</span>`}</p>`);
+          } else out.push(`<p>${rawLines.map(row => inline(row)).join('<br>')}</p>`);
         } else out.push(`<p>${inline(line)}</p>`);
       }
     }
@@ -1850,6 +1942,8 @@
   // 收紧裸 12 位十六进制会话候选：排除路径/哈希边界字符与常见 commit/sha/container 前缀，
   // 避免将正文 commit hash 或容器 ID 误送到 /api/history/resolve 触发后端全表扫描。
   const convCandidates=/\b(?:pc:[\w.:-]{1,64}:[\w.:-]{1,32}:[\w.:-]{1,140}|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b|[\da-f]{12}\b)/gi;
+  const convInlineMdLink=/^\[([^\]]+)\]\(conversation:\/\/([\w.:-]+)\)$/i;
+  const convWholeCandidate=new RegExp('^(?:'+convCandidates.source+')$','i');
   const convBareHex12=/^[\da-f]{12}$/i;
   const convHexBoundary=/[-\/_.:#@=]/;
   const convHashContext=/(?:^|[\s([{"'`:=-])(?:commit|commits|sha|sha1|sha256|sha512|md5|hash|digest|container|image|docker|podman|git|rev|tag|0x)\s*[:=#-]?\s*$/i;
@@ -1913,15 +2007,30 @@
       const walker=document.createTreeWalker(area,NodeFilter.SHOW_TEXT),nodes=[];
       while(walker.nextNode())if(!walker.currentNode.parentElement.closest('a,'+convExclude))nodes.push(walker.currentNode);
       for(const node of nodes){
-        const text=node.data,parts=[];let offset=0;
-        for(const match of text.matchAll(convCandidates)){
-          const rawId=match[0], allowRemote=isLikelyBareConvRef(text, match.index, rawId);
-          const hit=lookup(rawId, allowRemote);if(!hit)continue;
-          const chip=conversationChip(hit,rawId),codeEl=node.parentElement;
-          if(codeEl.matches('code')&&codeEl.childNodes.length===1&&text.trim()===rawId){
-            codeEl.replaceWith(chip);replaced=true;break;
+        const text=node.data,codeEl=node.parentElement;
+        if(codeEl.matches('code')){
+          if(codeEl.childNodes.length!==1||codeEl.firstChild!==node)continue;
+          const trimmed=text.trim(),inline=trimmed.match(convInlineMdLink);
+          if(inline){
+            const label=inline[1],rawId=inline[2],hit=lookup(rawId,true);
+            if(hit){
+              const anchor=document.createElement('a');anchor.textContent=label;
+              codeEl.replaceWith(conversationChip(hit,rawId,anchor));replaced=true;
+            }
+            continue;
           }
-          parts.push(text.slice(offset,match.index),chip);offset=match.index+rawId.length;
+          if(convWholeCandidate.test(trimmed)&&isLikelyBareConvRef(trimmed,0,trimmed)){
+            const hit=lookup(trimmed,true);
+            if(hit){codeEl.replaceWith(conversationChip(hit,trimmed));replaced=true;}
+          }
+          continue;
+        }
+        const parts=[];let offset=0;
+        for(const match of text.matchAll(convCandidates)){
+          const rawId=match[0];
+          if(!isLikelyBareConvRef(text,match.index,rawId))continue;
+          const hit=lookup(rawId,true);if(!hit)continue;
+          parts.push(text.slice(offset,match.index),conversationChip(hit,rawId));offset=match.index+rawId.length;
         }
         if(parts.length){node.replaceWith(...parts,text.slice(offset));replaced=true;}
       }
@@ -2005,20 +2114,51 @@
   function showHistoryMenu(id) {
     const t=state.threads.find(row=>row.id===id);
     if(!t)return;
-    const copyActions=state.threadHistoryEnabled?`<code>${escapeHtml(id)}</code><button type="button" class="soft-btn" id="copyHistoryId">复制对话 ID</button><button type="button" class="soft-btn" id="copyHistoryRef">复制对话引用</button>`:'';
     const manual = typeof isManualConfirm === 'function' && isManualConfirm(t);
-    openSheet(t.title, `<div class="history-actions" data-title-thread="${escapeHtml(id)}">${copyActions}<button type="button" class="soft-btn" id="historyRegenTitle">AI 总结标题</button><button type="button" class="soft-btn ${manual?'is-active':''}" id="historyManualConfirm" data-manual-confirm-tid="${escapeHtml(id)}">${manual?'取消待确认':'设为待确认'}</button><button type="button" class="soft-btn" id="historyArchive" data-archive-tid="${escapeHtml(id)}">${isThreadArchived(id)?'取消归档':'归档'}</button><button type="button" class="soft-btn" id="historyMoveUp" ${sidebarMovePlan(id,-1)?'':'disabled'}>上移</button><button type="button" class="soft-btn" id="historyMoveDown" ${sidebarMovePlan(id,1)?'':'disabled'}>下移</button><span class="history-touch-tools"><button type="button" class="soft-btn" id="historyPin">${t.pinned?'取消置顶':'置顶'}</button><button type="button" class="soft-btn" id="historyRename">重命名</button><button type="button" class="soft-btn" id="historyDelete">删除</button></span></div>`);
+    // 统一 14×14 线性图标，沿用按钮现有配色与禁用态。
+    const historyIcon = paths => `<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+    const historyActionButton = (index,buttonId,label,paths,extraClass='',attrs='') => `<button type="button" class="soft-btn mc-stagger-item${extraClass?' '+extraClass:''}" style="--mc-i:${index}" id="${buttonId}"${attrs?' '+attrs:''}>${historyIcon(paths)}<span>${label}</span></button>`;
+    const copyActions=state.threadHistoryEnabled?`<div class="history-id-bar" id="historyIdBar"><div class="history-id-meta" style="display:flex;align-items:center;gap:8px;min-width:0"><span class="history-id-dot" aria-hidden="true"></span><span class="history-id-lbl" style="flex:none;font-size:11px;font-weight:650;letter-spacing:.04em;color:var(--ink-3)">会话 ID</span><code class="history-id-code">${escapeHtml(id)}</code></div><div class="history-id-btns" style="display:flex;gap:6px;flex-wrap:wrap;margin-inline-start:auto"><button type="button" class="soft-btn is-sm" id="copyHistoryId">复制对话 ID</button><button type="button" class="soft-btn is-sm" id="copyHistoryRef">复制对话引用</button></div></div>`:'';
+    // 暂搁操作组：未暂搁时提供三档快捷暂搁（1 小时/明早/无限期），已暂搁时提供一键取消；点击统一交给侧栏批复流出口。
+    const triage=window.TailAISidebarTriage;
+    const snoozed=typeof triage?.isThreadSnoozed==='function'&&triage.isThreadSnoozed(t);
+    const snoozeBtn=(index,btnId,label,mode,paths)=>historyActionButton(index,btnId,label,paths,'',`data-snooze-mode="${mode}"`);
+    const snoozeActions=snoozed
+      ?`<section class="history-action-group" aria-label="暂搁"><span class="history-action-label">暂搁</span>${snoozeBtn(8,'historySnoozeClear','取消暂搁','clear','<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6"/><path d="m15 9-6 6"/>')}</section>`
+      :`<section class="history-action-group" aria-label="暂搁"><span class="history-action-label">暂搁</span>${snoozeBtn(8,'historySnooze1h','暂搁 1 小时','1h','<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>')}${snoozeBtn(9,'historySnoozeTomorrow','暂搁至明早','tomorrow','<path d="M12 3v2"/><path d="m5 8 1.4 1.4"/><path d="m19 8-1.4 1.4"/><path d="M3 17h18"/><path d="m8 21 4-6 4 6"/>')}${snoozeBtn(10,'historySnoozeIndefinite','暂搁','indefinite','<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>')}</section>`;
+    openSheet(t.title, `<div class="history-actions" data-title-thread="${escapeHtml(id)}">${copyActions}<section class="history-action-group" aria-label="快捷操作"><span class="history-action-label">快捷操作</span>${historyActionButton(0,'historyRegenTitle','AI 总结标题','<path d="m12 3 1.2 3.8L17 8l-3.8 1.2L12 13l-1.2-3.8L7 8l3.8-1.2L12 3Z"/><path d="m5 14 .8 2.2L8 17l-2.2.8L5 20l-.8-2.2L2 17l2.2-.8L5 14Z"/>')}${historyActionButton(1,'historyManualConfirm',manual?'取消待确认':'设为待确认','<path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/>',manual?'is-active':'',`data-manual-confirm-tid="${escapeHtml(id)}"`)}${historyActionButton(2,'historyArchive',isThreadArchived(id)?'取消归档':'归档','<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/>','',`data-archive-tid="${escapeHtml(id)}"`)}</section>${snoozeActions}<section class="history-action-group" aria-label="排序与管理"><span class="history-action-label">排序与管理</span>${historyActionButton(3,'historyMoveUp','上移','<path d="m6 15 6-6 6 6"/>','',sidebarMovePlan(id,-1)?'':'disabled')}${historyActionButton(4,'historyMoveDown','下移','<path d="m6 9 6 6 6-6"/>','',sidebarMovePlan(id,1)?'':'disabled')}<span class="history-touch-tools">${historyActionButton(5,'historyPin',t.pinned?'取消置顶':'置顶','<path d="M12 17v5"/><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6Z"/>')}${historyActionButton(6,'historyRename','重命名','<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/>')}${historyActionButton(7,'historyDelete','删除','<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="m19 6-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/>','is-danger')}</span></section></div>`);
     $('historyRegenTitle').onclick=()=>regenerateThreadTitle(t.id, $('historyRegenTitle'));
     $('historyManualConfirm').onclick=()=>{closeSheet();void toggleManualConfirm(id);};
-    const copy=async(value,label)=>{const ok=await copyTextSafe(value);if(ok)closeSheet();showToast(ok?'已复制'+label:'复制失败，请检查剪贴板权限');};
+    // 暂搁菜单项：关闭面板后调用统一出口（1h/tomorrow/indefinite/clear），列表刷新由其内部完成。
+    document.querySelectorAll('#sheetOverlay [data-snooze-mode]').forEach(btn=>{
+      btn.onclick=()=>{closeSheet();void window.TailAISidebarTriage?.snoozeThread(id,btn.dataset.snoozeMode);};
+    });
+    const copy=async(value,label,button)=>{
+      const bar=$('historyIdBar');
+      const ok=await copyTextSafe(value);
+      if(ok){
+        // 先播标识条扫光与按钮绿勾，延迟关闭以便反馈完整可见。
+        window.TailMotion?.markCopySuccess?.(button,bar);
+      }
+      showToast(ok?'已复制'+label:'复制失败，请检查剪贴板权限');
+      if(ok){
+        const closeAfterFeedback=()=>{if(!$('sheetOverlay')?.hidden&&$('historyIdBar')===bar)closeSheet();};
+        if(typeof window.setTimeout==='function')window.setTimeout(closeAfterFeedback,360);else closeAfterFeedback();
+      }
+    };
     if(state.threadHistoryEnabled){
-      $('copyHistoryId').onclick=()=>copy(id,'对话 ID');
-      $('copyHistoryRef').onclick=()=>copy('conversation://'+id,'对话引用');
+      $('copyHistoryId').onclick=event=>copy(id,'对话 ID',event.currentTarget);
+      $('copyHistoryRef').onclick=event=>copy('conversation://'+id,'对话引用',event.currentTarget);
     }
     $('historyArchive').onclick=()=>{closeSheet();toggleThreadArchive(id);};
     $('historyMoveUp').onclick=()=>{closeSheet();moveSidebarThread(id,-1);};
     $('historyMoveDown').onclick=()=>{closeSheet();moveSidebarThread(id,1);};
-    $('historyPin').onclick=async()=>{closeSheet();try{await updateThreadMeta(id,{pinned:t.pinned?0:1});}catch(err){showToast(err.message);}};
+    $('historyPin').onclick=async()=>{
+      closeSheet();
+      // 置顶会改变云端会话排序，沿用侧栏行的稳定标识做平滑重排。
+      const flip=window.TailMotion?.captureFlip?.($('threadList'),'[data-tid]');
+      try{await updateThreadMeta(id,{pinned:t.pinned?0:1});}catch(err){showToast(err.message);}finally{window.TailMotion?.playFlip?.(flip,$('threadList'),'[data-tid]');}
+    };
     $('historyRename').onclick=()=>openRenameSheet(t);
     $('historyDelete').onclick=event=>confirmSidebarDelete(event.currentTarget,id,true);
   }

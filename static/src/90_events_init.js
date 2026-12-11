@@ -946,6 +946,92 @@
     } catch (_) {}
   }
 
+  // —— 跨会话零耗接力（window.TailAIWaitRelay）会话菜单挂载 ——
+  // 会话菜单统一入口：先按原逻辑打开菜单，再把等待接力三项动作幂等挂进菜单底部。
+  function openHistoryMenuWithRelay(id) {
+    showHistoryMenu(id);
+    mountWaitRelayMenuActions(id);
+  }
+  function wrRelayMenuThread(id) {
+    return state.threads.find(row => String(row.id) === String(id)) || null;
+  }
+  function wrRelayMenuButton(action, label) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'soft-btn mc-stagger-item';
+    btn.setAttribute('data-wr-action', action);
+    btn.textContent = label;
+    return btn;
+  }
+  // 幂等注入：菜单里已存在三项入口时只更新文案（跑完推我跟随会话开关状态），绝不重复追加。
+  function mountWaitRelayMenuActions(id) {
+    try {
+      const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
+      if (!relay || typeof relay.openRelayModal !== 'function') return;
+      if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+      const thread = wrRelayMenuThread(id);
+      if (!thread) return;
+      const host = $('sheetBody')?.querySelector?.('.history-actions');
+      if (!host || typeof host.appendChild !== 'function' || host.dataset?.titleThread !== String(id)) return;
+      const pushOn = Boolean(thread.push_when_done === true || thread?.reminder?.push_when_done === true);
+      let group = host.querySelector('[data-wr-menu-group]');
+      if (!group) {
+        group = document.createElement('section');
+        group.className = 'history-action-group';
+        group.setAttribute('aria-label', '等待接力');
+        group.setAttribute('data-wr-menu-group', '1');
+        const label = document.createElement('span');
+        label.className = 'history-action-label';
+        label.textContent = '等待接力';
+        group.appendChild(label);
+        const relayBtn = wrRelayMenuButton('relay', '完成后接力');
+        const pushBtn = wrRelayMenuButton('push_done', pushOn ? '取消跑完推我' : '跑完推我');
+        const remindBtn = wrRelayMenuButton('remind_cfg', '长任务提醒设置');
+        relayBtn.onclick = () => wrRelayMenuAction('relay', id);
+        pushBtn.onclick = () => wrRelayMenuAction('push_done', id);
+        remindBtn.onclick = () => wrRelayMenuAction('remind_cfg', id);
+        group.appendChild(relayBtn);
+        group.appendChild(pushBtn);
+        group.appendChild(remindBtn);
+        host.appendChild(group);
+      } else {
+        const pushBtn = group.querySelector('[data-wr-action="push_done"]');
+        if (pushBtn) pushBtn.textContent = pushOn ? '取消跑完推我' : '跑完推我';
+      }
+    } catch (_) { /* 菜单挂载失败不影响原有菜单 */ }
+  }
+  // 菜单动作分发：分别打开接力弹窗（新建下游会话并切入）、切换跑完推我、打开全局提醒设置。
+  function wrRelayMenuAction(action, id) {
+    try {
+      const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
+      const thread = wrRelayMenuThread(id);
+      if (!relay || !thread) return;
+      const hooks = { getThreads: () => state.threads, onToast: (text) => showToast(text) };
+      if (action === 'relay') {
+        closeSheet();
+        relay.openRelayModal({ mode: 'from_upstream', upstreamThread: thread, threads: state.threads, apiFetch, showToast, hooks,
+          onSaved: (savedRelay, newThread) => {
+            // 立即合并内存态（优走 91 的 applySavedRelayToState 契约方法，60 内含本地兜底）；
+            // waiting_relay 挂下游目标行：explicitTargetId 传空串由 savedRelay.target_thread_id 解析，
+            // 不能传上游 thread.id，否则徽标挂错到上游且 relay_updated 终态清理无法命中。
+            wrApplyRelaySavedMemory(savedRelay, newThread, '');
+          } });
+      } else if (action === 'push_done') {
+        closeSheet();
+        const pushOn = Boolean(thread.push_when_done === true || thread?.reminder?.push_when_done === true);
+        void relay.togglePushWhenDone(thread.id, pushOn, {
+          apiFetch, showToast,
+          // 切换受理后立即合并内存态并刷新侧栏与状态条。
+          onChanged: (finalVal, tid) => { wrApplyReminderMemory(tid, finalVal === true); },
+          onRefresh: () => { renderThreads(); if (state.activeThreadId === thread.id) syncControlsUI(); },
+        });
+      } else if (action === 'remind_cfg') {
+        closeSheet();
+        void relay.openReminderSettingsModal({ apiFetch, showToast });
+      }
+    } catch (_) { /* 动作失败不影响会话菜单 */ }
+  }
+
   function bindEvents() {
     document.addEventListener('click', event => {
       const imBtn = event.target.closest?.('#imChannelsBlock button[data-im-toggle], #imChannelsBlock button[data-im-action], #imChannelsBlock button[data-im-tab], #imChannelsBlock button[data-im-domain]');
@@ -1123,11 +1209,15 @@
     };
     $('attachBtn').onclick = () => $('attachmentPicker').click();
     $('attachmentPicker').onchange = e => { queueFiles(e.target.files); e.target.value = ''; };
+    // 幂等挂载「暂存 / 草稿栈」紧凑控件：钩子未就绪时静默跳过，不影响原有附件流程。
+    window.TailAIComposerHooks?.syncComposerStashControls?.();
     ta.addEventListener('paste', e => {
       const clip = e.clipboardData;
       if (!clip) return;
       const pasted = clip.files.length ? [...clip.files] : [...clip.items].filter(x => x.kind === 'file').map(x => x.getAsFile()).filter(Boolean);
       if (pasted.length) { e.preventDefault(); queueFiles(pasted); return; }
+      // 大文本粘贴拦截：无图片文件时先交给增强钩子，>=32KiB 长文本已折叠为附件（返回 true）则直接终止默认插入。
+      if (window.TailAIComposerHooks?.handleComposerPasteEnhancement?.(e) === true) return;
       const id=parsedReference(clip.getData('text/plain'));
       if(id && state.threadHistoryEnabled && !state.activePcSessionId){e.preventDefault();selectReference(id);}
     });
@@ -1356,9 +1446,9 @@
       row.click();
     });
     $('historySearchBtn').onclick=openHistorySearch;
-    listBox.addEventListener('contextmenu',e=>{const row=hoverRow(e);if(row?.dataset.tid){e.preventDefault();showHistoryMenu(row.dataset.tid);}});
+    listBox.addEventListener('contextmenu',e=>{const row=hoverRow(e);if(row?.dataset.tid){e.preventDefault();openHistoryMenuWithRelay(row.dataset.tid);}});
     $('threadList').addEventListener('click', async (e) => {
-      const menu=e.target.closest('[data-history-menu]');if(menu){closeSideFilter();showHistoryMenu(menu.dataset.historyMenu);return;}
+      const menu=e.target.closest('[data-history-menu]');if(menu){closeSideFilter();openHistoryMenuWithRelay(menu.dataset.historyMenu);return;}
       const archive=e.target.closest('[data-archive-tid]');if(archive){toggleThreadArchive(archive.dataset.archiveTid);return;}
       const newInFolder = e.target.closest('[data-new-in-folder]');
       if (newInFolder) {
@@ -1399,6 +1489,15 @@
         toggleMobileSidebar(false);
         return;
       }
+      // 侧栏暂搁徽标一键取消：拦截点击（stopPropagation + preventDefault）避免触发行打开。
+      const unsnoozeBtn=e.target.closest('[data-unsnooze-tid]');
+      if(unsnoozeBtn){
+        e.stopPropagation();
+        e.preventDefault();
+        const unsnoozeTid=unsnoozeBtn.getAttribute('data-unsnooze-tid')||'';
+        if(unsnoozeTid)void window.TailAISidebarTriage?.snoozeThread(unsnoozeTid,'clear');
+        return;
+      }
       const mcBtn=e.target.closest('[data-manual-confirm]');
       if(mcBtn){e.stopPropagation();void toggleManualConfirm(mcBtn.dataset.manualConfirm);return;}
       const act=e.target.closest('[data-pin],[data-name]');
@@ -1423,6 +1522,8 @@
           try{await selectThread(thread.parent_thread_id,true);if(state.activeThreadId===thread.parent_thread_id)openBranch(thread);}catch(err){showToast(err.message);}
         }else await selectThread(row.dataset.tid,true);
         window.TailMotion?.syncSliders?.(true);
+        // 切换会话后幂等刷新暂存控件与草稿栈徽标。
+        window.TailAIComposerHooks?.syncComposerStashControls?.();
         toggleMobileSidebar(false);
       }
     });
@@ -2257,7 +2358,21 @@
       }
 
       const fileBadge = e.target.closest('[data-copy-path]');
-      if(fileBadge){showToast(await copyTextSafe(fileBadge.dataset.copyPath)?'已复制文件路径':'复制失败');return;}
+      if(fileBadge){
+        const badgePath=fileBadge.dataset.copyPath||'';
+        // 非目录文件胶囊且未按 Shift/Alt 强复制修饰键：先尝试右侧单标签预览直达。
+        const directPreview=!fileBadge.classList.contains('is-dir') && !e.shiftKey && !e.altKey && badgePath
+          && typeof window.TailAIPreviewBridge?.openPreviewByPath==='function';
+        if(directPreview){
+          try{
+            const res=await window.TailAIPreviewBridge.openPreviewByPath(badgePath,state.workspaceDir);
+            if(res && res.ok===true)return; // 预览已打开（单标签复用），直接完成
+          }catch(_){/* 预览异常时走下方降级复制 */}
+        }
+        // 目录胶囊、Shift/Alt 点击或预览失败（不在工作区等）：优雅降级走原逻辑复制路径。
+        showToast(await copyTextSafe(badgePath)?'已复制文件路径':'复制失败');
+        return;
+      }
       const wrapBtn=e.target.closest('[data-wrap-code]');
       if (wrapBtn) {
         const pre=document.getElementById(wrapBtn.dataset.wrapCode)?.closest('pre');
@@ -3091,6 +3206,15 @@
   // 锁定用户手动点击展开/收起的思考与工具折叠状态，防止流式重绘弹回
   function handleChatStreamClick(e) {
     if(e.target.closest('[data-stop-compact]')){stopActiveRun().catch(error=>showToast(error.message));return;}
+    // 静默残留告警条上的「结束本轮」：防连点禁用按钮并即时反馈，复用既有 stopActiveRun。
+    const stopSilence=e.target.closest('[data-stop-silence]');
+    if(stopSilence){
+      if(stopSilence.disabled)return;
+      stopSilence.disabled=true;
+      stopSilence.textContent='正在结束…';
+      stopActiveRun().catch(error=>{stopSilence.disabled=false;stopSilence.textContent='结束本轮';showToast(error.message);});
+      return;
+    }
     const sumEl = e.target.closest('details.trace-item > summary');
     if (sumEl) {
       const det = sumEl.parentElement;
@@ -3111,6 +3235,36 @@
         if(msg && cards.has(msg.id)){cards.get(msg.id).sig=null;updateCard(msg,index);}
       }
     }
+  }
+
+  // 冷启动只恢复扩展执行器所需的公开字段，白名单清洗避免缓存夹带凭据或脏对象。
+  function cleanCachedDiscoveredEngines(raw) {
+    if (!Array.isArray(raw)) return Array.isArray(state.discoveredEngines) ? state.discoveredEngines : [];
+    const text = (value, max = 500) => typeof value === 'string' ? value.slice(0, max) : '';
+    const texts = (value) => Array.isArray(value) ? value.filter((item) => typeof item === 'string').slice(0, 100).map((item) => item.slice(0, 500)) : [];
+    const engines = [];
+    for (const row of raw.slice(0, 200)) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+      const rawId = text(row.engine_id || row.id);
+      const id = rawId.replace(/^ext:/, '');
+      if (!id) continue;
+      const model = (item) => {
+        if (typeof item === 'string') return {id: item.slice(0, 500), label: item.slice(0, 500)};
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+        const modelId = text(item.id || item.model || item.name);
+        return modelId ? {id: modelId, label: text(item.label || modelId), efforts: texts(item.efforts), tag: text(item.tag, 100)} : null;
+      };
+      const models = (Array.isArray(row.models) ? row.models : []).slice(0, 300).map(model).filter(Boolean);
+      engines.push({
+        engine_id: 'ext:' + id, id, name: text(row.name || id), vendor: text(row.vendor),
+        binary: text(row.binary || row.binary_path), protocol: text(row.protocol, 30),
+        default_exit: text(row.default_exit, 100), custom: row.custom === true,
+        enabled: row.enabled !== false, headless_args: texts(row.headless_args), acp_args: texts(row.acp_args),
+        default_model: text(row.default_model), efforts: texts(row.efforts),
+        models: models.length ? models : (Array.isArray(row.preset_models) ? row.preset_models.slice(0, 300).map(model).filter(Boolean) : [])
+      });
+    }
+    return engines;
   }
 
   async function init() {
@@ -3140,9 +3294,16 @@
     }
     try {
       const cached=JSON.parse(localStorage.getItem('tailai:shell:v17')||'null');
-      if(cached && ['engines','threads','workspaces','exits'].every(key=>Array.isArray(cached[key]))){for(const key of ['engines','threads','workspaces','exits'])state[key]=cached[key];applyLastUsedModelPrefs(false);state.workspaceDir=state.uiPrefs.last_workspace_dir||cached.workspaces[0]?.path||'';syncControlsUI();renderThreads();}
+      if(cached && typeof cached==='object'){
+        const snapshotKeys=['engines','threads','workspaces','exits'];
+        if(snapshotKeys.every(key=>Array.isArray(cached[key])))for(const key of snapshotKeys)state[key]=cached[key];
+        if(Array.isArray(cached.discoveredEngines))state.discoveredEngines=cleanCachedDiscoveredEngines(cached.discoveredEngines);
+        if(snapshotKeys.every(key=>Array.isArray(cached[key]))){applyLastUsedModelPrefs(false);state.workspaceDir=state.uiPrefs.last_workspace_dir||cached.workspaces[0]?.path||'';syncControlsUI();renderThreads();}
+      }
     }catch(_){}
     restoreDraft('new');
+    // 草稿恢复后补挂暂存控件，保证暂存按钮与草稿栈徽标立即可用（幂等）。
+    window.TailAIComposerHooks?.syncComposerStashControls?.();
     try {
       await loadBootstrap();
       // 首次冷启动的会话深链在引导数据就绪后兜底处理，避免依赖历史开关。
@@ -3164,6 +3325,70 @@
   applyThreadEvent = function (msg) {
     applyThreadEventBeforeMultiChat(msg);
     window.MultiChatBoard?.handleWsEvent?.(msg);
+    // 等待接力转发：relay_updated 由基础 applyThreadEvent 忽略，必须先在此把最新接力规则
+    // 合并进 state.threads 与当前活跃会话（waiting/blocked 合并摘要，triggered/failed 等终态移除），
+    // 再刷新侧栏与等待横条，避免只空跑 renderThreads 渲染旧数据。
+    if (msg && msg.type === 'relay_updated') {
+      try {
+        const relayList = Array.isArray(msg.relays) ? msg.relays
+          : (msg.relay ? [msg.relay] : (msg.detail && msg.detail.relay ? [msg.detail.relay] : []));
+        for (const relayData of relayList) {
+          if (!relayData || typeof relayData !== 'object') continue;
+          const rid = String(relayData.target_thread_id ?? relayData.thread_id ?? '');
+          if (!rid) continue;
+          const status = String(relayData.status || '');
+          for (const row of [state.threads.find(item => String(item.id) === rid),
+            state.activeThread && String(state.activeThread.id) === rid ? state.activeThread : null]) {
+            if (!row) continue;
+            if (status && !['waiting', 'blocked'].includes(status)) {
+              // 已触发/失败等终态：接力不再等待，按规则标识移除内存中的等待横条数据源。
+              if (row.waiting_relay && (!row.waiting_relay.relay_id
+                || String(row.waiting_relay.relay_id) === String(relayData.id || row.waiting_relay.relay_id))) {
+                delete row.waiting_relay;
+              }
+            } else {
+              row.waiting_relay = Object.assign({}, row.waiting_relay || {}, relayData);
+            }
+          }
+        }
+      } catch (_) { /* 合并失败不影响事件转发 */ }
+      try { renderThreads(); syncControlsUI(); } catch (_) { /* 刷新失败由后续事件兜底 */ }
+    }
+    // relay_updated / thread_state 交给 91 的 handleGlobalEvent 轻刷新；thread_state 的会话行
+    // 已由基础处理器合并，这里补齐横条与侧栏的双刷新，保证接力上游状态即时可见。
+    try {
+      if (msg && (msg.type === 'relay_updated' || msg.type === 'thread_state')) {
+        window.TailAIWaitRelay?.handleGlobalEvent?.(msg, {
+          refreshThreads: () => renderThreads(),
+          refreshBanner: () => syncControlsUI(),
+          onRefresh: () => { renderThreads(); syncControlsUI(); },
+          onThreadState: () => { renderThreads(); syncControlsUI(); },
+        });
+      }
+    } catch (_) { /* 转发失败不影响原事件处理 */ }
+    // 92/93/94 三模块转发：与等待接力共用同一 try/catch 包装器，转发失败不影响主事件链路。
+    try {
+      if (msg) {
+        const t = msg.type;
+        if (t === 'action_approval_update' || t === 'memory_update') {
+          window.TailAIMemoryApprovals?.handleWsEvent?.(msg);
+        }
+        if (t === 'space_card_update' || t === 'action_approval_update' || t === 'event_trigger_update') {
+          window.TailAISpacesWorkspace?.handleWsEvent?.(msg);
+        }
+        if (t === 'event_trigger_update') {
+          window.TailAIEventsConnectors?.handleWsEvent?.(msg);
+        }
+      }
+    } catch (_) { /* 转发失败不影响原事件处理 */ }
   };
+
+  // 92/93/94 在本模块之后才完成全局注册：延后一拍（微任务）幂等初始化，
+  // 模块自带 ready 守卫保证重复调用无副作用；不依赖 setTimeout，兼容 VM 沙箱与非常规宿主。
+  Promise.resolve().then(() => {
+    try { window.TailAIMemoryApprovals?.init?.(); } catch (_) { /* 初始化失败不影响主界面 */ }
+    try { window.TailAISpacesWorkspace?.init?.(); } catch (_) { /* 初始化失败不影响主界面 */ }
+    try { window.TailAIEventsConnectors?.init?.(); } catch (_) { /* 初始化失败不影响主界面 */ }
+  });
 
   init();

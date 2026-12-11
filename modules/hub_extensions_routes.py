@@ -70,6 +70,7 @@ def register_hub_extension_routes(
     home_dir: str | Path | None = None,
     app_root: str | Path | None = None,
     preview_cache_dir: str | Path | None = None,
+    get_exit_router: Callable[[], Any] | None = None,
 ) -> None:
     """向 app 注册 MCP / 技能 / 助手 / 预览 / CLI 发现 / 定时任务等扩展路由。"""
     del dots  # 预留参数，当前未使用
@@ -487,14 +488,18 @@ def register_hub_extension_routes(
         workspace: str | None = Query(None),
         path: str = Query(""),
         w: int | None = Query(None),
+        download: bool = Query(False),
     ) -> Response:
         # 解析目标并按类型返回原始内容；HTML 强制加沙箱 CSP 头
         _ws, target, _norm = _wrap_errors(
             wp.resolve_preview_target, _ws_arg(workspace), path, _allowed(), require_exists=True,
         )
         kind, _lang = wp.classify_preview_kind(target)
+        # download=True 时附加 RFC 5987 附件下载头（attachment），原 inline 行为保持不变
+        download_headers = wp.build_download_headers(target) if download else {}
         if kind == "html" or target.suffix.lower() in (".html", ".htm"):
-            return FileResponse(target, media_type="text/html", headers=_HTML_RAW_HEADERS)
+            return FileResponse(target, media_type="text/html",
+                                headers={**_HTML_RAW_HEADERS, **download_headers})
         # 图片携带 w 时按需转码为 WebP，其余分支保持原有响应
         if kind == "image" and w is not None:
             serve_path, serve_mime, extra_headers = await run_in_threadpool(
@@ -507,10 +512,27 @@ def register_hub_extension_routes(
                     "X-Content-Type-Options": "nosniff",
                     "Content-Security-Policy": "sandbox; default-src 'none'",
                     "Cache-Control": "private, max-age=86400",
+                    **download_headers,
                     **extra_headers,
                 },
             )
-        return FileResponse(target, headers={"X-Content-Type-Options": "nosniff"})
+        return FileResponse(target, headers={"X-Content-Type-Options": "nosniff", **download_headers})
+
+    @app.get("/api/preview/resolve")
+    def preview_resolve(
+        workspace_dir: str | None = Query(None),
+        path: str = Query(""),
+    ) -> dict[str, Any]:
+        """把正文中引用的本地文件胶囊（相对/绝对路径）解析为右侧预览可直接使用的定位信息。
+
+        先经工作区白名单校验，再复用 resolve_file_within_workspace 做
+        realpath/软链逃逸/敏感文件复核；越界或敏感目标一律拒绝。
+        """
+        raw_ws = _ws_arg(workspace_dir)
+        ws_root = _wrap_errors(wp.resolve_allowed_workspace, raw_ws, _allowed())
+        target, rel_path = _wrap_errors(wp.resolve_file_within_workspace, path, raw_ws, _allowed())
+        return {'ok': True, 'workspace_dir': str(ws_root), 'rel_path': rel_path,
+                'name': target.name, 'is_dir': False}
 
     @app.get("/api/local-image")
     async def local_image(
@@ -587,6 +609,37 @@ def register_hub_extension_routes(
         return _wrap_errors(wp.read_file_git_revision, _ws_arg(workspace), path, rev, _allowed())
 
     # ---------- CLI 发现 ----------
+    def _registry_proxy_url(request: Request | None, exit_id: str) -> str | None:
+        """优先使用已装配出口路由；独立测试/未装配应用安全回退默认连接。"""
+        # getattr 兼容未挂载 exit_router 的独立 FastAPI 应用，避免空 Body 前 500。
+        router = getattr(app.state, "exit_router", None) if request is not None else None
+        if router is None and get_exit_router is not None:
+            try:
+                router = get_exit_router()
+            except Exception:
+                router = None
+        resolver = getattr(router, "proxy_url_for", None)
+        if not callable(resolver):
+            return None
+        chosen = cd._pick_exit(exit_id, cd._exits())
+        if chosen == config.get_default_direct_exit_id(cd._exits()):
+            return None
+        try:
+            return str(resolver(chosen) or "") or None
+        except Exception:
+            # 出口未就绪不阻断同步，urllib 使用自身安全默认配置。
+            return None
+
+    @app.post("/api/cli-discovery/sync-registry")
+    async def cli_discovery_sync_registry(payload: dict[str, Any] | None = Body(None),
+                                          request: Request = None) -> dict[str, Any]:
+        body = _json_body(payload)
+        proxy_url = _registry_proxy_url(request, str(body.get("exit_id") or "auto"))
+        synced = await run_in_threadpool(
+            _wrap_errors, cd.sync_acp_registry, db, proxy_url=proxy_url)
+        scan = await run_in_threadpool(_wrap_errors, cd.scan_discovered_clis, db=db, force=True)
+        return {**synced, "scan": scan}
+
     @app.get("/api/cli-discovery")
     def cli_discovery_scan(
         force: bool = Query(False), request: Request = None,

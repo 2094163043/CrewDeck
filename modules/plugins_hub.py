@@ -316,8 +316,7 @@ def _atomic_write_config(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temp_name = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=path.parent)
     try:
-        if hasattr(os, 'fchmod'):
-            os.fchmod(fd, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, ensure_ascii=False, indent=2)
             stream.write("\n")

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import json
 import math
 import re
 import threading
@@ -728,3 +730,5 @@ def attach_quota_forecasts(
             pass
 
     return enriched, summary_rows
+
+

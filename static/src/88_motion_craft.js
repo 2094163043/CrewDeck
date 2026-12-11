@@ -9,12 +9,26 @@ function initMotionCraft() {
   const motionQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
   const numberFrames = new WeakMap();
   const activeNumbers = new Set();
+  const motionTimers = new Set();
   const flashTimers = new WeakMap();
+  const copyTargetTimers = new WeakMap();
   const copyFlashTimes = new WeakMap();
+  const copySuccessTimes = new WeakMap();
+  const copyDoneTimers = new WeakMap();
+  const foldTimers = new WeakMap();
+  const shakeTimers = new WeakMap();
+  const spinTimers = new WeakMap();
+  const paneTimers = new WeakMap();
   const sliders = new Map();
   const sliderObservers = new Map();
+  const sliderPainted = new WeakSet();
+  const lastSliderRects = new Map();
+  // 记录每个已渲染 host 上一次对应的激活项节点：激活项未切换时滑块只静默对齐，绝不重播弹簧。
+  const lastSliderActive = new WeakMap();
   const overlayHosts = new Map();
   const overlayObservers = new Map();
+  const backdropStates = new Map();
+  const flipStates = new Set();
   let syncRaf = 0;
   let syncTimer = 0;
   let resizeObserver = null;
@@ -32,6 +46,19 @@ function initMotionCraft() {
     if (!id) return;
     if (typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(id);
     else window.clearTimeout(id);
+  };
+  const later = (fn, delay) => {
+    const id = window.setTimeout(() => {
+      motionTimers.delete(id);
+      fn();
+    }, Math.max(0, Number(delay) || 0));
+    motionTimers.add(id);
+    return id;
+  };
+  const clearLater = (id) => {
+    if (!id) return;
+    window.clearTimeout(id);
+    motionTimers.delete(id);
   };
 
   // 数字与文案分离，保留货币符号、正负号、单位、千分位和小数位。
@@ -85,18 +112,76 @@ function initMotionCraft() {
     frame.raf = nextFrame(tick);
   }
 
+  // 绿勾微标与按钮文案完全分离，重复触发时保留较晚的清理时刻。
+  function markCopyDone(el, duration) {
+    if (!el?.classList) return;
+    const previous = copyDoneTimers.get(el);
+    const expires = performance.now() + duration;
+    if (previous && previous.expires >= expires) return;
+    if (previous) clearLater(previous.id);
+    el.classList.add('mc-copy-done');
+    const entry = { id: 0, expires };
+    entry.id = later(() => {
+      el.classList.remove('mc-copy-done');
+      if (copyDoneTimers.get(el) === entry) copyDoneTimers.delete(el);
+    }, duration);
+    copyDoneTimers.set(el, entry);
+  }
+
   function pulseCheck(el) {
     if (!el || !el.classList || !shouldAnimate()) return;
     const old = flashTimers.get(el);
-    if (old) window.clearTimeout(old);
+    if (old) clearLater(old);
     el.classList.remove('mc-copy-ok');
     // 重启动画前读取一次布局，重复点击也能清晰看到弹簧回弹。
     void el.offsetWidth;
     el.classList.add('mc-copy-ok');
-    flashTimers.set(el, window.setTimeout(() => {
+    flashTimers.set(el, later(() => {
       el.classList.remove('mc-copy-ok');
       flashTimers.delete(el);
-    }, shouldAnimate() ? 560 : 0));
+    }, 560));
+    markCopyDone(el, 1250);
+  }
+
+  function copyTargetFor(button, targetEl) {
+    if (targetEl?.classList) return targetEl;
+    if (!button) return null;
+    const direct = button.querySelector?.('code,input,textarea');
+    if (direct) return direct;
+    const adjacent = button.parentElement?.querySelector?.('code,input,textarea');
+    if (adjacent) return adjacent;
+    const scope = button.closest?.('.code-card,.tool-command,.copy-field,.input-row,.field-row,.setting-choice');
+    return scope?.querySelector?.('code,input,textarea') || null;
+  }
+
+  function markCopySuccess(btnEl, targetEl) {
+    if (!btnEl?.classList || !shouldAnimate()) return;
+    const now = performance.now();
+    const previous = copySuccessTimes.get(btnEl) ?? -Infinity;
+    // 点击捕获与复制成功回调可能相隔数百毫秒，180ms 内合并为一次反馈。
+    if (now - previous < 180) return;
+    copySuccessTimes.set(btnEl, now);
+    const old = flashTimers.get(btnEl);
+    if (old) clearLater(old);
+    btnEl.classList.remove('mc-copy-ok');
+    void btnEl.offsetWidth;
+    btnEl.classList.add('mc-copy-ok');
+    flashTimers.set(btnEl, later(() => {
+      btnEl.classList.remove('mc-copy-ok');
+      flashTimers.delete(btnEl);
+    }, 560));
+    markCopyDone(btnEl, 1350);
+    const target = copyTargetFor(btnEl, targetEl);
+    if (!target?.classList) return;
+    const oldTarget = copyTargetTimers.get(target);
+    if (oldTarget) clearLater(oldTarget);
+    target.classList.remove('mc-copy-flash');
+    void target.offsetWidth;
+    target.classList.add('mc-copy-flash');
+    copyTargetTimers.set(target, later(() => {
+      target.classList.remove('mc-copy-flash');
+      copyTargetTimers.delete(target);
+    }, 560));
   }
 
   function flashCopied(codeEl, btnEl) {
@@ -119,42 +204,104 @@ function initMotionCraft() {
     // 捕获点击与复制成功回调最多间隔数百毫秒，180ms 内合并为一次反馈。
     if (now - previous < 180) return;
     copyFlashTimes.set(target, now);
-    const old = flashTimers.get(target);
-    if (old) window.clearTimeout(old);
+    const old = copyTargetTimers.get(target);
+    if (old) clearLater(old);
     target.classList.remove('mc-code-copied');
     void target.offsetWidth;
     target.classList.add('mc-code-copied');
-    flashTimers.set(target, window.setTimeout(() => {
+    copyTargetTimers.set(target, later(() => {
       target.classList.remove('mc-code-copied');
-      flashTimers.delete(target);
+      copyTargetTimers.delete(target);
     }, 520));
     if (button) pulseCheck(button);
   }
 
   // 复制反馈使用捕获阶段，先于原复制逻辑响应；不改变按钮文案及既有事件返回行为。
   function installCopyFeedback() {
+    const selector = '[data-copy-code],[data-copy-path],[data-copy-command],[data-copy-msg],[data-diag-copy],[data-im-action="copy-pair"],#selCopyBtn,#ptyCopyCodeBtn,#ptyCopyUrlBtn,#imgLbCopy';
     document.addEventListener('click', (event) => {
-      const button = event.target && event.target.closest ? event.target.closest('[data-copy-code]') : null;
-      if (button) flashCopied(document.getElementById(button.getAttribute('data-copy-code')), button);
+      const button = event.target && event.target.closest ? event.target.closest(selector) : null;
+      if (!button) return;
+      if (button.hasAttribute('data-copy-code')) {
+        flashCopied(document.getElementById(button.getAttribute('data-copy-code')), button);
+      } else {
+        markCopySuccess(button);
+      }
     }, true);
   }
 
-  const sliderSelector = '.side-scope-tabs,.sheet-tabs,.seg-group,.pc-eng-chips,[role="tablist"]';
-  const sliderItemSelector = 'button,[role="tab"],.scope-tab,.seg-tab,.mini-seg,.pc-eng-chip';
+  const sliderSelector = '.side-scope-tabs,.sheet-tabs,.seg-group,.seg-tabs,.setting-seg,.pc-eng-chips,.ext-hub-tabs,.mcp-subtabs,.mode-scope-bar,.mode-segments,.model-tabs,.model-depth-pills,.mode-efforts,.mode-timeout-group,.effort-pills,.budget-presets,.budget-since-modes,.ctx-preset-seg,.mcb-cols,.mcb-tabs,.ptabs,.client-artifact-pills,.cli-diag-filters,.inbox-filters,.cli-account-choices,[role="tablist"],.settings-nav-list';
+  const sliderItemSelector = 'button,[role="tab"],.scope-tab,.seg-tab,.mini-seg,.pc-eng-chip,.ctx-preset-btn,[data-level],[data-settings-tab],[data-setting]';
 
   function sliderItems(host) {
     return Array.from(host.children || []).filter((el) => el instanceof Element && el.matches(sliderItemSelector));
   }
 
-  function activeItem(items) {
-    return items.find((el) => el.classList.contains('is-active') || el.classList.contains('active')
+  // 单选激活判定：aria-current 需排除 'false'/空值，避免误判接管多选容器。
+  function isActiveItem(el) {
+    return el.classList.contains('is-active') || el.classList.contains('active')
       || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true'
-      || el.hasAttribute('aria-current')) || null;
+      || Boolean(el.getAttribute('aria-current') && el.getAttribute('aria-current') !== 'false');
+  }
+
+  // 滑块接管标记统一出入口：退出接管时压平胶囊并摘除标记；点亮前先判重，杜绝 MutationObserver 自激循环。
+  function setSliderActive(host, pill, visible) {
+    if (visible) {
+      if (host.getAttribute('data-mc-slider-active') !== '1') host.setAttribute('data-mc-slider-active', '1');
+    } else {
+      if (pill.style.opacity !== '0') pill.style.opacity = '0';
+      if (host.hasAttribute('data-mc-slider-active')) host.removeAttribute('data-mc-slider-active');
+    }
+  }
+
+  // 稳定键用于跨 innerHTML 重绘续滑，优先使用渲染层显式标记。
+  function stableSliderKey(host) {
+    if (host.dataset.mcSliderKey) return host.dataset.mcSliderKey;
+    if (host.id) return host.id;
+    const classes = Array.from(host.classList || []).filter((name) => name && name !== 'mc-slider-host' && !name.startsWith('is-'));
+    const base = classes.includes('settings-nav-list') ? 'settings-nav' : (classes[0] || host.tagName.toLowerCase());
+    const setting = host.querySelector?.('[data-setting]')?.getAttribute('data-setting');
+    if (setting) return base + ':' + setting;
+    const scopeRoot = host.parentElement?.closest?.('[id]') || null;
+    const contextId = scopeRoot?.id || '';
+    const extra = classes.find((name) => name !== base);
+    let key = extra ? base + ':' + extra : (contextId ? base + ':' + contextId : base);
+    // 同一表单/浮层内常有多个同类容器（多个 .mode-timeout-group/.mode-efforts/.effort-pills/.budget-presets）：
+    // 同 base 宿主超过 1 个时叠加首个子项的 data-* 语义特征与稳定序号兜底，确保跨重绘续滑绝不撞键。
+    if (scopeRoot && classes.length) {
+      const twins = Array.from(scopeRoot.querySelectorAll('.' + base)).filter((el) => el instanceof Element && !el.hasAttribute('data-mc-no-slider'));
+      if (twins.length > 1) {
+        const index = Math.max(0, twins.indexOf(host));
+        const firstItem = sliderItems(host)[0];
+        const feature = firstItem ? (Array.from(firstItem.attributes || []).find((attr) => attr.name.startsWith('data-') && !attr.name.startsWith('data-mc-')) || {}).name || '' : '';
+        key += ':' + (feature ? feature.slice(5) + '@' + index : 'idx@' + index);
+      }
+    }
+    return key;
+  }
+
+  function writeSliderRect(pill, rect, from) {
+    pill.style.width = rect.width + 'px';
+    pill.style.height = rect.height + 'px';
+    pill.style.borderRadius = rect.radius;
+    if (from && rect.width > 0 && rect.height > 0) {
+      // 宽度与高度差折算为缩放，真正运动的属性始终只有 transform 和 opacity。
+      const scaleX = from.width / rect.width;
+      const scaleY = from.height / rect.height;
+      pill.style.transform = 'translate3d(' + from.x + 'px,' + from.y + 'px,0) scale(' + scaleX + ',' + scaleY + ')';
+    } else {
+      pill.style.transform = 'translate3d(' + rect.x + 'px,' + rect.y + 'px,0)';
+    }
+    pill.style.opacity = '1';
+  }
+
+  function sliderRectChanged(previous, next) {
+    return Boolean(previous && (Math.abs(previous.x - next.x) > 1 || Math.abs(previous.y - next.y) > 1 || Math.abs(previous.width - next.width) > 1));
   }
 
   // 第一阶段只读几何，第二阶段统一写入；滑块不接收指针事件，绝不遮挡原按钮。
-  function paintSliders() {
-    if (isPaused() || destroyed) return;
+  function paintSliders(settle) {
+    if (destroyed || (isPaused() && !settle)) return;
     const reads = [];
     for (const [host, pill] of sliders) {
       if (!host.isConnected) {
@@ -165,30 +312,83 @@ function initMotionCraft() {
         sliders.delete(host);
         continue;
       }
-      if (!host.getClientRects().length || host.hidden) { pill.style.opacity = '0'; continue; }
+      // 不满足单选滑块展示条件（宿主隐藏、多选、折行、零尺寸）时一律退出接管：隐藏胶囊、摘除标记后跳过。
+      const drop = () => setSliderActive(host, pill, false);
+      if (!host.getClientRects().length || host.hidden) { drop(); continue; }
       const style = window.getComputedStyle(host);
       const items = sliderItems(host).filter((el) => el.getClientRects().length && !el.hidden);
-      const active = activeItem(items);
-      if (!active || items.length < 2 || style.flexWrap === 'wrap' || style.display === 'none') { pill.style.opacity = '0'; continue; }
+      const actives = items.filter(isActiveItem);
+      // 多选开关组（actives.length > 1）或无激活项时滑块自动退出接管，100% 恢复原按钮框。
+      if (actives.length !== 1 || items.length < 2 || style.display === 'none') { drop(); continue; }
       const rects = items.map((el) => el.getBoundingClientRect());
       const tops = rects.map((rect) => rect.top);
-      // 同一行允许少量基线误差，跨行分段容器直接放弃共享滑块。
-      if (Math.max.apply(null, tops) - Math.min.apply(null, tops) > 4) { pill.style.opacity = '0'; continue; }
+      const topSpread = Math.max.apply(null, tops) - Math.min.apply(null, tops);
+      const settingsNav = host.matches('.settings-nav-list');
+      // 设置导航在桌面纵向、手机三列网格均可定位；其他分段控件折行时同样退出接管。
+      if (!settingsNav && topSpread > 4) { drop(); continue; }
+      const active = actives[0];
       const hostRect = host.getBoundingClientRect();
       const activeRect = active.getBoundingClientRect();
-      if (!activeRect.width || !activeRect.height) { pill.style.opacity = '0'; continue; }
-      reads.push({ host, pill, x: activeRect.left - hostRect.left + host.scrollLeft, y: activeRect.top - hostRect.top + host.scrollTop, width: activeRect.width, height: activeRect.height, radius: style.borderRadius });
+      if (!activeRect.width || !activeRect.height) { drop(); continue; }
+      const activeStyle = window.getComputedStyle(active);
+      const key = stableSliderKey(host);
+      reads.push({
+        host, pill, key, active,
+        x: activeRect.left - hostRect.left + host.scrollLeft,
+        y: activeRect.top - hostRect.top + host.scrollTop,
+        width: activeRect.width,
+        height: activeRect.height,
+        radius: activeStyle.borderRadius || style.borderRadius,
+        previous: lastSliderRects.get(key),
+      });
     }
     for (const read of reads) {
-      read.pill.style.width = read.width + 'px';
-      read.pill.style.height = read.height + 'px';
-      read.pill.style.borderRadius = read.radius;
-      read.pill.style.transform = 'translate3d(' + read.x + 'px,' + read.y + 'px,0)';
-      read.pill.style.opacity = '1';
+      const animate = shouldAnimate() && !settle;
+      const changed = sliderRectChanged(read.previous, read);
+      const firstPaint = !sliderPainted.has(read.host);
+      // 激活项是否真的切换：徽标数字变化或字体加载只引起尺寸微调，不属于激活切换。
+      const activeChanged = lastSliderActive.get(read.host) !== read.active;
+      if (!animate) {
+        read.pill.classList.add('mc-no-anim');
+        read.pill.classList.remove('mc-sl-animate');
+        writeSliderRect(read.pill, read);
+      } else if (firstPaint && changed) {
+        // 跨 innerHTML 重建的新宿主命中旧坐标时先无动画落回旧位置，再弹簧续滑向新激活项。
+        read.pill.classList.add('mc-no-anim');
+        writeSliderRect(read.pill, read, read.previous);
+        void read.pill.offsetWidth;
+        read.pill.classList.remove('mc-no-anim');
+        read.pill.classList.add('mc-sl-animate');
+        writeSliderRect(read.pill, read);
+      } else if (firstPaint) {
+        // 首次定位禁止从原点飞入，位置稳定后才启用共享弹簧过渡。
+        read.pill.classList.add('mc-no-anim');
+        writeSliderRect(read.pill, read);
+        void read.pill.offsetWidth;
+        read.pill.classList.remove('mc-no-anim');
+        read.pill.classList.add('mc-sl-animate');
+      } else if (activeChanged) {
+        // 只有激活项真正切换才从当前位置弹簧滑向新目标，保住跨重建的续滑体验。
+        read.pill.classList.remove('mc-no-anim');
+        read.pill.classList.add('mc-sl-animate');
+        writeSliderRect(read.pill, read);
+      } else {
+        // 同一宿主激活项未切换：保持 mc-no-anim 静默落位对齐，不移除该类、不播 340ms 弹性动画。
+        read.pill.classList.add('mc-no-anim');
+        read.pill.classList.remove('mc-sl-animate');
+        writeSliderRect(read.pill, read);
+      }
+      // 滑块已实际接管并完成落位，才点亮 active 标记（setSliderActive 内部已判重，防自激）。
+      setSliderActive(read.host, read.pill, true);
+      sliderPainted.add(read.host);
+      lastSliderActive.set(read.host, read.active);
+      lastSliderRects.set(read.key, { x: read.x, y: read.y, width: read.width, height: read.height, radius: read.radius });
     }
   }
 
   function scheduleSync(delay) {
+    if (destroyed) return;
+    if (isPaused()) { paintSliders(true); return; }
     if (syncTimer) window.clearTimeout(syncTimer);
     syncTimer = window.setTimeout(() => {
       syncTimer = 0;
@@ -197,15 +397,18 @@ function initMotionCraft() {
     }, delay == null ? 64 : delay);
   }
 
+  // 返回是否新注册了滑块宿主：供全局 MutationObserver 判断是否值得重测全页滑块。
   function discoverSliders(node) {
-    if (!node || node.nodeType !== 1) return;
+    if (!node || node.nodeType !== 1) return false;
+    // data-mc-no-slider 标记的容器（多选开关组、纯动作按钮条、原生 radio 组）不注册滑块宿主。
     let hosts = [];
-    if (node.matches && node.matches(sliderSelector)) hosts.push(node);
-    if (node.querySelectorAll) hosts = hosts.concat(Array.from(node.querySelectorAll(sliderSelector)));
+    if (node.matches && node.matches(sliderSelector) && !node.hasAttribute('data-mc-no-slider')) hosts.push(node);
+    if (node.querySelectorAll) hosts = hosts.concat(Array.from(node.querySelectorAll(sliderSelector)).filter((el) => el instanceof Element && !el.hasAttribute('data-mc-no-slider')));
+    let added = false;
     for (const host of hosts) {
       if (sliders.has(host) || !host.isConnected) continue;
       const pill = document.createElement('span');
-      pill.className = 'mc-pill-slider';
+      pill.className = 'mc-pill-slider mc-no-anim';
       pill.setAttribute('aria-hidden', 'true');
       host.classList.add('mc-slider-host');
       if (window.getComputedStyle(host).position === 'static') host.style.position = 'relative';
@@ -215,7 +418,9 @@ function initMotionCraft() {
         try { resizeObserver.observe(host); } catch (_) { /* 静默 */ }
       }
       observeSlider(host);
+      added = true;
     }
+    return added;
   }
 
   function observeSlider(host) {
@@ -233,6 +438,7 @@ function initMotionCraft() {
   function syncSliders() {
     if (destroyed) return;
     discoverSliders(root);
+    if (!shouldAnimate()) { paintSliders(true); return; }
     scheduleSync(0);
   }
 
@@ -249,31 +455,158 @@ function initMotionCraft() {
 
   function contentTarget(details) {
     const children = Array.from(details.children || []);
-    // 思考与步骤动画覆盖完整内容区，不再只作用于内部第一个工具条。
-    return children.find((el) => el.matches?.('.worklog-panel, .worklog-plan-list')) || children.find((el) => el.tagName !== 'SUMMARY') || null;
+    // 设置折叠优先使用实际内容壳，流式思考与步骤继续覆盖完整内容区。
+    return children.find((el) => el.matches?.('.setting-fold-body,.independent-api-body,.im-sub-fold-body,.option-list,.worklog-panel,.worklog-plan-list,.diff-file-body,.subagent-file-body'))
+      || children.find((el) => el.tagName !== 'SUMMARY') || null;
   }
 
   function installDetails() {
-    const selector = 'details.steps-card,.history-source details';
+    const selector = 'details';
     document.addEventListener('toggle', (event) => {
       const details = event.target;
-      // 聊天 trace-item 由渲染层按用户点击显式驱动，程序设 open 与流式 morph 不补播。
-      if (!details || !details.matches || !details.matches(selector) || details.closest?.('#chatStream')) return;
-      if (!details.open || !shouldAnimate()) return;
+      // 聊天思考与步骤流仍由消息渲染层控制，仅放行错误卡的技术详情。
+      if (!details || !details.matches || !details.matches(selector)) return;
+      if (details.closest?.('#chatStream') && !details.matches('details.err-details')) return;
       const content = contentTarget(details);
       if (!content) return;
-      content.classList.remove('mc-fold-open');
+      const old = foldTimers.get(content);
+      if (old) clearLater(old);
+      if (!details.open || !shouldAnimate()) {
+        if (content.classList.contains('mc-fold-open')) content.classList.remove('mc-fold-open');
+        foldTimers.delete(content);
+        return;
+      }
+      if (content.classList.contains('mc-fold-open')) content.classList.remove('mc-fold-open');
       void content.offsetWidth;
-      content.classList.add('mc-fold-open');
-      window.setTimeout(() => content.classList.remove('mc-fold-open'), 280);
+      if (!content.classList.contains('mc-fold-open')) content.classList.add('mc-fold-open');
+      foldTimers.set(content, later(() => {
+        if (content.classList.contains('mc-fold-open')) content.classList.remove('mc-fold-open');
+        foldTimers.delete(content);
+      }, 300));
     }, true);
   }
 
+  function shake(el) {
+    if (!el?.classList || !shouldAnimate()) return;
+    const old = shakeTimers.get(el);
+    if (old) clearLater(old);
+    el.classList.remove('mc-shake');
+    void el.offsetWidth;
+    el.classList.add('mc-shake');
+    shakeTimers.set(el, later(() => {
+      el.classList.remove('mc-shake');
+      shakeTimers.delete(el);
+    }, 420));
+  }
+
+  function spinIcon(el, kind) {
+    if (!el?.classList || !shouldAnimate()) return;
+    // 旋转类必须落在真实图标节点，才能命中现有 SVG 与图标子元素动画规则。
+    const icon = el.matches?.('svg,.side-ic,[data-ic]') ? el : el.querySelector?.('svg,.side-ic,[data-ic]');
+    if (!icon?.classList) return;
+    const className = kind === 'theme' ? 'mc-theme-spin' : 'mc-spin-once';
+    const old = spinTimers.get(icon);
+    if (old) clearLater(old);
+    if (icon.classList.contains('mc-theme-spin')) icon.classList.remove('mc-theme-spin');
+    if (icon.classList.contains('mc-spin-once')) icon.classList.remove('mc-spin-once');
+    void icon.offsetWidth;
+    if (!icon.classList.contains(className)) icon.classList.add(className);
+    spinTimers.set(icon, later(() => {
+      if (icon.classList.contains(className)) icon.classList.remove(className);
+      spinTimers.delete(icon);
+    }, kind === 'theme' ? 440 : 540));
+  }
+
   // 浮层打开后才挂动画类，关闭立即可断言 hidden；不写内联 transform，避免与定位样式冲突。
-  const overlayIds = ['modelPopover', 'contextPopover', 'statsPopover', 'sideFilterPopover', 'modePopover', 'inlineQuotePopover', 'sheetPanel', 'subagentPane'];
-  const overlaySelector = overlayIds.map((id) => '#' + id).join(',');
+  const overlayIds = ['modelPopover', 'contextPopover', 'statsPopover', 'sideFilterPopover', 'modePopover', 'inlineQuotePopover', 'subagentPane', 'overviewDrawer', 'selectionPopover', 'ptyLoginMenu', 'mcbAddMenu'];
+  const overlayBackdropIds = ['sheetOverlay', 'ptyOverlay', 'lockOverlay'];
+  const overlayAllIds = overlayIds.concat(overlayBackdropIds);
+  const overlaySelector = overlayAllIds.map((id) => '#' + id).join(',');
+
+  function backdropPanel(id) {
+    if (id === 'sheetOverlay') return document.getElementById('sheetPanel');
+    if (id === 'ptyOverlay') return document.getElementById('ptyOverlay')?.querySelector?.('.pty-drawer') || null;
+    if (id === 'lockOverlay') return document.getElementById('lockOverlay')?.querySelector?.('.lock-dialog') || null;
+    return null;
+  }
+
+  function replayPane(paneEl) {
+    if (!paneEl?.classList || !shouldAnimate()) return;
+    const old = paneTimers.get(paneEl);
+    if (old) clearLater(old);
+    paneEl.classList.remove('mc-pane-in');
+    void paneEl.offsetWidth;
+    paneEl.classList.add('mc-pane-in');
+    paneTimers.set(paneEl, later(() => {
+      paneEl.classList.remove('mc-pane-in');
+      paneTimers.delete(paneEl);
+    }, 320));
+  }
+
+  function clearPaneClasses(paneEl) {
+    if (paneEl?.classList) {
+      const old = paneTimers.get(paneEl);
+      if (old) clearLater(old);
+      paneEl.classList.remove('mc-pane-in');
+      paneTimers.delete(paneEl);
+    }
+    for (const pane of document.querySelectorAll('.mc-pane-in')) pane.classList.remove('mc-pane-in');
+  }
+
+  function syncBackdrop(id, forceReplay) {
+    let el = overlayHosts.get(id);
+    if (!el || !el.isConnected) {
+      const oldObserver = overlayObservers.get(id);
+      if (oldObserver) oldObserver.disconnect();
+      overlayObservers.delete(id);
+      overlayHosts.delete(id);
+      el = document.getElementById(id);
+      if (el) registerOverlay(id, el);
+    }
+    if (!el) return;
+    const visible = !el.hidden && el.getClientRects().length > 0;
+    const wasVisible = backdropStates.get(id) === true;
+    const panel = backdropPanel(id);
+    if (!visible) {
+      if (el.classList.contains('mc-backdrop-in')) el.classList.remove('mc-backdrop-in');
+      if (panel?.classList.contains('mc-overlay-in')) panel.classList.remove('mc-overlay-in');
+      if (id === 'sheetOverlay' && wasVisible) clearPaneClasses();
+      backdropStates.set(id, false);
+      return;
+    }
+    if (shouldAnimate()) {
+      if (!el.classList.contains('mc-backdrop-in')) el.classList.add('mc-backdrop-in');
+      if (!wasVisible || forceReplay) {
+        // 强制移除并回流，确保父级 hidden 再次打开时面板动画可靠重播。
+        if (panel?.classList.contains('mc-overlay-in')) panel.classList.remove('mc-overlay-in');
+        if (panel) void panel.offsetWidth;
+        if (panel && !panel.classList.contains('mc-overlay-in')) panel.classList.add('mc-overlay-in');
+      }
+    } else {
+      if (el.classList.contains('mc-backdrop-in')) el.classList.remove('mc-backdrop-in');
+      if (panel?.classList.contains('mc-overlay-in')) panel.classList.remove('mc-overlay-in');
+    }
+    backdropStates.set(id, true);
+  }
+
+  function onSheetStateChange(isOpen, opts = {}) {
+    const settings = opts && typeof opts === 'object' ? opts : {};
+    const overlay = document.getElementById('sheetOverlay');
+    const panel = document.getElementById('sheetPanel');
+    if (!isOpen) {
+      backdropStates.set('sheetOverlay', false);
+      if (overlay?.classList.contains('mc-backdrop-in')) overlay.classList.remove('mc-backdrop-in');
+      if (panel?.classList.contains('mc-overlay-in')) panel.classList.remove('mc-overlay-in');
+      clearPaneClasses(settings.paneEl);
+      return;
+    }
+    if (!overlay || overlay.hidden || !shouldAnimate()) return;
+    if (settings.wasClosed) syncBackdrop('sheetOverlay', true);
+    if (settings.paneEl) replayPane(settings.paneEl);
+  }
 
   function syncOverlay(id) {
+    if (overlayBackdropIds.includes(id)) { syncBackdrop(id); return; }
     let el = overlayHosts.get(id);
     if (!el || !el.isConnected) {
       const oldObserver = overlayObservers.get(id);
@@ -295,14 +628,15 @@ function initMotionCraft() {
   function registerOverlay(id, el) {
     if (overlayObservers.has(id) || typeof window.MutationObserver !== 'function') return;
     const observer = new window.MutationObserver(() => syncOverlay(id));
+    // 遮罩只监听 hidden，动画类写入绝不回流观察器，从根上杜绝 class 自激循环。
     // 每个浮层独立观察，不遍历 body，也不观察子树。
-    observer.observe(el, { attributes: true, attributeFilter: ['hidden', 'class'] });
+    observer.observe(el, { attributes: true, attributeFilter: overlayBackdropIds.includes(id) ? ['hidden'] : ['hidden', 'class'] });
     overlayObservers.set(id, observer);
   }
 
   function discoverOverlays(node) {
     if (!node || node.nodeType !== 1) return;
-    if (overlayIds.includes(node.id)) {
+    if (overlayAllIds.includes(node.id)) {
       overlayHosts.set(node.id, node);
       registerOverlay(node.id, node);
       syncOverlay(node.id);
@@ -317,12 +651,104 @@ function initMotionCraft() {
   }
 
   function installOverlays() {
-    for (const id of overlayIds) {
+    for (const id of overlayAllIds) {
       const el = document.getElementById(id);
       if (el) { overlayHosts.set(id, el); registerOverlay(id, el); }
     }
-    for (const id of overlayIds) syncOverlay(id);
-    return () => { for (const id of overlayIds) syncOverlay(id); };
+    for (const id of overlayAllIds) syncOverlay(id);
+    return () => { for (const id of overlayAllIds) syncOverlay(id); };
+  }
+
+  function flipKey(el) {
+    for (const name of ['data-id', 'data-tid', 'data-thread-id', 'data-key', 'data-pcsid']) {
+      const value = el.getAttribute?.(name);
+      if (value) return value;
+    }
+    return el.id || el;
+  }
+
+  function visibleFlipItems(container, selector) {
+    return Array.from(container.querySelectorAll(selector)).filter((el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== 'hidden';
+    });
+  }
+
+  function captureFlip(container, selector) {
+    if (!container?.querySelectorAll || !shouldAnimate()) return null;
+    // 捕获前先清理同容器在途的 FLIP 动画：cleanupFlip 会把节点 transform 归位，
+    // 确保快照读到的一定是真实布局坐标，绝不取到半途动画的偏移值。
+    for (const state of Array.from(flipStates)) {
+      if (state.container === container) cleanupFlip(state);
+    }
+    const snapshot = new Map();
+    for (const el of visibleFlipItems(container, selector)) snapshot.set(flipKey(el), el.getBoundingClientRect());
+    return snapshot;
+  }
+
+  function finishFlipState(state) {
+    if (state.raf) cancelFrame(state.raf);
+    if (state.timer) clearLater(state.timer);
+    state.raf = 0;
+    state.timer = 0;
+    flipStates.delete(state);
+  }
+
+  function cleanupFlipNode(state, el) {
+    const entry = state.nodes.get(el);
+    if (!entry) return;
+    if (entry.handler) el.removeEventListener('transitionend', entry.handler);
+    el.style.transition = '';
+    el.style.transform = '';
+    state.nodes.delete(el);
+    if (!state.nodes.size) finishFlipState(state);
+  }
+
+  function cleanupFlip(state) {
+    for (const el of Array.from(state.nodes.keys())) cleanupFlipNode(state, el);
+    finishFlipState(state);
+  }
+
+  function playFlip(snapshot, container, selector, opts) {
+    if (!snapshot || !container?.querySelectorAll || !shouldAnimate()) return;
+    for (const state of Array.from(flipStates)) {
+      if (state.container === container) cleanupFlip(state);
+    }
+    const state = { container, nodes: new Map(), raf: 0, timer: 0 };
+    const moved = [];
+    // 纵向位移安全上限：列表大幅展开/折叠或整页跳转属于布局级跳变，整栏飞跃没有意义。
+    const maxSpan = Math.max((container.clientHeight || 0) * 1.5, 600);
+    for (const el of visibleFlipItems(container, selector)) {
+      const old = snapshot.get(flipKey(el));
+      if (!old) continue;
+      const rect = el.getBoundingClientRect();
+      const dx = (old.left ?? old.x) - rect.left;
+      const dy = (old.top ?? old.y) - rect.top;
+      // 纵向位移超过容器 1.5 倍高度（至少 600px）时跳过该元素，不参与 FLIP。
+      if (Math.abs(dy) > maxSpan) continue;
+      if (Math.abs(dx) <= 0.5 && Math.abs(dy) <= 0.5) continue;
+      state.nodes.set(el, { handler: null });
+      el.style.transition = 'none';
+      el.style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0)';
+      moved.push(el);
+    }
+    if (!moved.length) return;
+    flipStates.add(state);
+    // 统一写入后只强制一次回流，再在下一帧切到终态 transition。
+    for (const el of moved) void el.offsetWidth;
+    state.raf = nextFrame(() => {
+      state.raf = 0;
+      if (!shouldAnimate()) { cleanupFlip(state); return; }
+      for (const [el, entry] of state.nodes) {
+        el.style.transition = 'transform 280ms cubic-bezier(0.22,1,0.36,1)';
+        el.style.transform = 'none';
+        entry.handler = (event) => {
+          if (event.target === el && event.propertyName === 'transform') cleanupFlipNode(state, el);
+        };
+        el.addEventListener('transitionend', entry.handler);
+      }
+    });
+    state.timer = later(() => cleanupFlip(state), 340);
   }
 
   function installArrivalClasses() {
@@ -353,10 +779,16 @@ function initMotionCraft() {
       if (isPaused() || destroyed) return;
       let needsSync = false;
       for (const record of records) {
-        if (record.type === 'childList') {
-          for (const node of record.addedNodes) { discoverSliders(node); discoverOverlays(node); markArrivals(node); }
-          needsSync = needsSync || Boolean(record.addedNodes.length);
-        } else needsSync = true;
+        // 该观察器只挂 body 的 childList+subtree，其余类型不会出现。
+        if (record.type !== 'childList') continue;
+        let foundSlider = false;
+        for (const node of record.addedNodes) {
+          if (discoverSliders(node)) foundSlider = true;
+          discoverOverlays(node); markArrivals(node);
+        }
+        // 只有真的发现新滑块宿主，或变动发生在已注册滑块宿主内才重测滑块；
+        // #chatStream 流式追加消息、#threadList 更新会话行等高频 DOM 变更不再触发全页重测。
+        if (foundSlider || record.target?.closest?.('.mc-slider-host')) needsSync = true;
       }
       if (needsSync) scheduleSync(64);
       syncOverlays();
@@ -380,14 +812,27 @@ function initMotionCraft() {
       numberFrames.delete(el);
       activeNumbers.delete(el);
     }
-    for (const el of document.querySelectorAll('.mc-code-copied,.mc-copy-ok')) el.classList.remove('mc-code-copied', 'mc-copy-ok');
-    root.classList.add('mc-paused');
+    for (const id of Array.from(motionTimers)) clearLater(id);
     if (syncRaf) { cancelFrame(syncRaf); syncRaf = 0; }
     if (syncTimer) { window.clearTimeout(syncTimer); syncTimer = 0; }
-    for (const el of overlayHosts.values()) el.classList.remove('mc-overlay-in');
+    for (const state of Array.from(flipStates)) cleanupFlip(state);
+    for (const el of document.querySelectorAll('.mc-code-copied,.mc-copy-ok,.mc-copy-done,.mc-copy-flash,.mc-shake,.mc-theme-spin,.mc-spin-once,.mc-pane-in,.mc-backdrop-in,.mc-overlay-in,.mc-fold-open')) {
+      el.classList.remove('mc-code-copied', 'mc-copy-ok', 'mc-copy-done', 'mc-copy-flash', 'mc-shake', 'mc-theme-spin', 'mc-spin-once', 'mc-pane-in', 'mc-backdrop-in', 'mc-overlay-in', 'mc-fold-open');
+    }
+    root.classList.add('mc-paused');
+    // 暂停时滑块仍落到当前终值，恢复后不会从半帧位置继续。
+    paintSliders(true);
   }
 
   let syncOverlays = () => {};
+  function resumeMotion() {
+    if (destroyed) return;
+    if (document.hidden || isReducedMotion()) { finishAnimations(); return; }
+    root.classList.remove('mc-paused');
+    syncSliders();
+    syncOverlays();
+  }
+
   function bootMotionCraft() {
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', bootMotionCraft, { once: true });
@@ -397,16 +842,26 @@ function initMotionCraft() {
       const target = event.target && event.target.closest ? event.target.closest(sliderSelector) : null;
       if (target) scheduleSync(0);
     }, true);
-    window.addEventListener('resize', () => scheduleSync(80), { passive: true });
+    document.addEventListener('click', (event) => {
+      const themeButton = event.target && event.target.closest ? event.target.closest('#themeBtn,#themeToggleBtn,[data-setting="theme"]') : null;
+      if (themeButton) {
+        // 原主题处理会替换按钮内容，待冒泡完成后重新锁定新图标再旋转。
+        if (shouldAnimate()) later(() => spinIcon(themeButton, 'theme'), 0);
+        return;
+      }
+      const refreshButton = event.target && event.target.closest ? event.target.closest('#refreshBtn,#topRefreshBtn,#sideRefreshBtn,#pcRefreshBtn,#pcSheetRefreshBtn,[data-action="refresh"]') : null;
+      if (refreshButton) spinIcon(refreshButton, 'once');
+    }, true);
+    window.addEventListener('resize', () => {
+      for (const state of Array.from(flipStates)) cleanupFlip(state);
+      scheduleSync(80);
+    }, { passive: true });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) finishAnimations();
-      else { root.classList.remove('mc-paused'); syncSliders(); syncOverlays(); }
+      else resumeMotion();
     }, { passive: true });
     if (motionQuery && typeof motionQuery.addEventListener === 'function') {
-      motionQuery.addEventListener('change', () => {
-        if (isReducedMotion()) finishAnimations();
-        else { root.classList.remove('mc-paused'); syncSliders(); syncOverlays(); }
-      });
+      motionQuery.addEventListener('change', resumeMotion);
     }
     installCopyFeedback();
     installDetails();
@@ -418,7 +873,12 @@ function initMotionCraft() {
     syncOverlays = installOverlays();
     installSliders();
     installArrivalClasses();
-    window.TailMotion = { animateNumber, syncSliders, flashCopied, pulseCheck, isReducedMotion, __motionCraftReady: true };
+    window.TailMotion = {
+      animateNumber, syncSliders, flashCopied, pulseCheck, markCopySuccess,
+      shake, captureFlip, playFlip, spinIcon, onSheetStateChange,
+      isReducedMotion, __motionCraftReady: true,
+    };
+    if (document.hidden || isReducedMotion()) finishAnimations();
   }
   bootMotionCraft();
   return null;

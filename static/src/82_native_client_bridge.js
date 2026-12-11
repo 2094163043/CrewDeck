@@ -783,7 +783,7 @@
     }
   }
 
-  async function copyClientUrl(value) {
+  async function copyClientUrl(value, button) {
     const url = safeClientUrl(value);
     if (!url) return clientToast('没有可复制的直链');
     let copied = false;
@@ -798,6 +798,7 @@
         }
       } catch (_) {}
     }
+    if (copied) window.TailMotion?.markCopySuccess?.(button);
     clientToast(copied ? '直链已复制' : '复制失败，请检查剪贴板权限');
   }
 
@@ -1138,7 +1139,7 @@
       return `<div class="client-platform-group" data-client-group="${group.id}"><div class="client-group-label">${clientEscape(group.label)}</div><div class="client-platform-grid">${tiles}</div></div>`;
     }).join('');
 
-    const selected = clientPlatforms.find(platform => platform.id === selectedId) || clientPlatforms[0] || { id: 'windows', name: 'Windows', format: '(Edge / Chrome)' };
+    const selected = clientPlatforms.find(platform => platform.id === selectedId) || clientPlatforms[0] || { id: 'windows', name: 'Windows', format: '(.exe)' };
     const selEntry = releaseEntry(selected.id);
     const selMeta = releaseMeta(selEntry, selected.id);
     const selVersion = String(selEntry.version || selMeta.latest.version || selMeta.compatVersion || '');
@@ -1268,6 +1269,8 @@
       }
     }
     if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
+    // 客户端卡片重绘后重新发现分段滑块，避免新增平台胶囊丢失共享滑块。
+    window.TailMotion?.syncSliders?.(true);
   }
 
   function setClientButtonBusy(button, busy, label) {
@@ -1303,6 +1306,7 @@
       if (!opts.skipReload) await loadClientAppsData(true);
       return true;
     } catch (error) {
+      window.TailMotion?.shake?.(form);
       clientToast(`保存配置失败：${clientErrorMessage(error, '请检查配置')}`);
       return false;
     } finally {
@@ -1315,6 +1319,7 @@
     const field = form.elements.github_repo;
     const repo = String(field ? field.value : '').trim();
     if (!repo) {
+      window.TailMotion?.shake?.(form);
       clientToast('请先填写 GitHub 仓库，格式为 owner/repo');
       if (field && typeof field.focus === 'function') field.focus();
       return;
@@ -1328,6 +1333,7 @@
       clientToast(`同步完成，更新 ${Number(result && result.synced_assets) || 0} 个安装包`);
       await loadClientAppsData(true);
     } catch (error) {
+      window.TailMotion?.shake?.(form);
       clientToast(`同步 GitHub 失败：${clientErrorMessage(error, '请稍后重试')}`);
     } finally {
       setClientButtonBusy(button, false);
@@ -1338,6 +1344,7 @@
     const action = String(button.dataset.clientAction || '');
     if (button.disabled) return;
     if (action === 'refresh') {
+      window.TailMotion?.spinIcon?.(button, 'once');
       setClientButtonBusy(button, true, '刷新中…');
       try { await loadClientAppsData(true); } finally { setClientButtonBusy(button, false); }
       return;
@@ -1347,7 +1354,7 @@
       return;
     }
     if (action === 'copy-url') {
-      await copyClientUrl(button.dataset.clientUrl);
+      await copyClientUrl(button.dataset.clientUrl, button);
       return;
     }
     if (action === 'pwa-guide') {
@@ -1376,6 +1383,7 @@
         : button.dataset.clientPlatform === 'ios'
           ? '本站地址已复制，可在 Safari 打开并添加到主屏幕'
           : '本站地址已复制，可在华为浏览器打开并添加至桌面';
+      if (copied) window.TailMotion?.markCopySuccess?.(button);
       clientToast(copied ? copiedMessage : '复制失败，请手动复制浏览器地址栏链接');
       return;
     }
@@ -1457,6 +1465,7 @@
       return;
     }
     if (action === 'sync-github') {
+      window.TailMotion?.spinIcon?.(button, 'once');
       const form = button.closest('[data-client-config-form]');
       if (form) await syncGithubRelease(form);
     }
@@ -1473,6 +1482,11 @@
       event.preventDefault();
       void handleClientAction(target);
     });
+    root.addEventListener('invalid', event => {
+      const form = event.target && event.target.closest ? event.target.closest('[data-client-config-form]') : null;
+      if (!form || !root.contains(form) || !form.closest('#clientAppsSection')) return;
+      window.TailMotion?.shake?.(form);
+    }, true);
     root.addEventListener('submit', event => {
       const form = event.target && event.target.closest ? event.target.closest('[data-client-config-form]') : null;
       if (!form || !root.contains(form) || !form.closest('#clientAppsSection')) return;

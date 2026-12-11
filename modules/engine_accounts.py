@@ -490,6 +490,9 @@ def environment(env, engine, account):
             env.setdefault('OPENCLAW_CONFIG_PATH', str(Path(state) / 'openclaw.json'))
         return env
     if account == DEFAULT:
+        if engine == 'kimi':
+            env['KIMI_CODE_HOME'] = str(Path(env['HOME']) / '.kimi-code')
+            env['KIMI_CODE_TRUST_WORKSPACE'] = '1'
         return env
     target = home(engine, account, env['HOME'])
     if not target.is_dir():
@@ -500,6 +503,11 @@ def environment(env, engine, account):
                  'CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR '
                  'ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL '
                  'KIMI_SHARE_DIR KIMI_CONFIG_FILE KIMI_API_KEY KIMI_BASE_URL MOONSHOT_API_KEY '
+                 'KIMI_CODE_HOME KIMI_CODE_BASE_URL KIMI_CODE_OAUTH_HOST KIMI_OAUTH_HOST '
+                 'KIMI_MODEL_NAME KIMI_MODEL_API_KEY KIMI_MODEL_PROVIDER_TYPE KIMI_MODEL_BASE_URL '
+                 'KIMI_MODEL_MAX_CONTEXT_SIZE KIMI_MODEL_THINKING_EFFORT KIMI_MODEL_ADAPTIVE_THINKING '
+                 'KIMI_MODEL_CAPABILITIES KIMI_MODEL_DISPLAY_NAME KIMI_MODEL_OUTPUT_FORMAT '
+                 'KIMI_MODEL_REASONING_KEY '
                  'GEMINI_CLI_HOME GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS '
                  'FACTORY_API_KEY FACTORY_CONFIG_DIR CODEBUDDY_API_KEY CODEBUDDY_AUTH_TOKEN '
                  'CODEBUDDY_CONFIG_DIR WORKBUDDY_CONFIG_DIR MUSE_AUTH_PATH MUSE_API_KEY META_API_KEY '
@@ -512,6 +520,9 @@ def environment(env, engine, account):
     # DeepSeek 独立账号槽位：把 dsh 的配置根指向槽位内 .dsh，实现凭据隔离。
     if engine == 'deepseek':
         env['DSH_HOME'] = str(target / '.dsh')
+    if engine == 'kimi':
+        env['KIMI_CODE_HOME'] = str(target / '.kimi-code')
+        env['KIMI_CODE_TRUST_WORKSPACE'] = '1'
     return env
 
 

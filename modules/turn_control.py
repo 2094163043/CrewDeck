@@ -3,6 +3,9 @@ import asyncio
 import json
 import os
 import re
+import signal
+import socket
+import sys
 import tempfile
 import time
 import uuid
@@ -13,13 +16,29 @@ from .config import DATA_DIR
 
 
 TURN_CTX_FILE_ENV = 'TAILAI_TURN_CTX_FILE'
+TURN_TOKEN_ENV = 'TAILAI_TURN_TOKEN'
+TURN_ENDED_ENV = 'TAILAI_TURN_ENDED'
 TURN_CTX_ENV_KEYS = (
-    'TAILAI_THREAD_ID', 'TAILAI_MESSAGE_ID', 'TAILAI_PARENT_SUBAGENT_ID', 'TAILAI_SUBAGENT_DEPTH',
+    'TAILAI_THREAD_ID', 'TAILAI_MESSAGE_ID', TURN_TOKEN_ENV, 'TAILAI_PARENT_SUBAGENT_ID', 'TAILAI_SUBAGENT_DEPTH',
     'TAILAI_PARENT_PERMISSION_MODE', 'TAILAI_DEFAULT_SUBAGENT', 'TAILAI_DEFAULT_SUBAGENT_MODEL',
     'TAILAI_DEFAULT_SUBAGENT_EFFORT', 'TAILAI_DEFAULT_SUBAGENT_ACCOUNT', 'TAILAI_DEFAULT_SUBAGENT_TIMEOUT',
     'TAILAI_SUBAGENT_STEP_TIMEOUT', 'TAILAI_SUBAGENT_VERIFY_ROUNDS',
     'TAILAI_DELEGATE_REVIEW_ROUNDS', 'TAILAI_DELEGATE_MAX_PARALLEL', 'TAILAI_SUBAGENT_LOCK_WAIT_SEC',
 )
+
+
+_SUBAGENT_RUN_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    """通过同目录临时文件与原子替换写入 JSON。"""
+    fd, temp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(payload, stream, ensure_ascii=False)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 class TurnContextFile:
@@ -29,22 +48,315 @@ class TurnContextFile:
         directory = Path(os.getenv('HUB_RUNTIME_DIR') or (DATA_DIR / 'runtime')).resolve() / 'turn_ctx'
         directory.mkdir(parents=True, exist_ok=True)
         self.path = directory / f'turn-{os.getpid()}-{uuid.uuid4().hex}.json'
+        self._last_payload: dict | None = None
 
     def write_from_env(self, env):
         values = {key: str(env.get(key, '')) for key in TURN_CTX_ENV_KEYS}
-        fd, temp = tempfile.mkstemp(dir=self.path.parent)
+        # 新回合快照必须恢复活跃状态，不能继承上一轮的结束标记。
+        values.pop(TURN_ENDED_ENV, None)
+        _atomic_write_json(self.path, values)
+        self._last_payload = dict(values)
+
+    def mark_ended(self) -> None:
+        """原子标记当前回合已结束，写入失败时不影响主流程。"""
         try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump(values, stream)
-            os.replace(temp, self.path)
-        finally:
-            Path(temp).unlink(missing_ok=True)
+            if not self.path.exists():
+                return
+            if isinstance(self._last_payload, dict):
+                payload = dict(self._last_payload)
+            else:
+                payload = json.loads(self.path.read_text(encoding='utf-8'))
+            if not isinstance(payload, dict):
+                return
+            payload[TURN_ENDED_ENV] = '1'
+            _atomic_write_json(self.path, payload)
+        except Exception:
+            pass
 
     def close(self):
         try:
             self.path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _subagent_signal_directory(signal_dir: Path | None = None) -> Path:
+    if signal_dir is not None:
+        return Path(signal_dir)
+    return Path(os.getenv('HUB_RUNTIME_DIR') or (DATA_DIR / 'runtime')).resolve() / 'subagent_signals'
+
+
+def subagent_signal_file_path(run_id: str, signal_dir: Path | None = None) -> Path | None:
+    """校验运行标识并返回信号文件路径，非法标识直接拒绝。"""
+    if not isinstance(run_id, str) or not _SUBAGENT_RUN_ID_RE.fullmatch(run_id):
+        return None
+    return _subagent_signal_directory(signal_dir) / f'{run_id}.json'
+
+
+def write_subagent_abort_signal(run_id: str, reason: str = '', signal_dir: Path | None = None) -> bool:
+    """原子合并写入子代理中止信号，供运行中的进程树协同收口。"""
+    path = subagent_signal_file_path(run_id, signal_dir)
+    if path is None:
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            existing = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, RecursionError):
+            existing = {}
+        payload = dict(existing) if isinstance(existing, dict) else {}
+        note = str(reason or '')
+        payload.update(abort_turn=True, checkpoint_stop=True, stop_note=note,
+                       abort_reason=note, updated_at=time.time())
+        _atomic_write_json(path, payload)
+        return True
+    except Exception:
+        return False
+
+
+def _read_linux_proc_stat(pid: int) -> tuple[str, int, int, int] | None:
+    """读取 Linux 进程状态、父进程、进程组与启动节拍。"""
+    try:
+        raw = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+    except (OSError, UnicodeError):
+        return None
+    # 进程名可能包含空格与括号，只能从最后一个右括号之后拆分字段。
+    comm_end = raw.rfind(')')
+    if comm_end < 0:
+        return None
+    fields = raw[comm_end + 1:].split()
+    if len(fields) < 20 or len(fields[0]) != 1:
+        return None
+    try:
+        return fields[0], int(fields[1]), int(fields[2]), int(fields[19])
+    except (ValueError, IndexError):
+        return None
+
+
+def _read_linux_proc_cmdline(pid: int) -> str:
+    """读取 Linux 进程命令行，并将参数分隔符转换为空格。"""
+    try:
+        raw = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except OSError:
+        return ''
+    return raw.replace(b'\x00', b' ').decode('utf-8', errors='replace').strip()
+
+
+def is_standalone_subagent_pid(pid: int, *, expected_start_ticks: int | None = None,
+                               expected_host: str = '', runner_mode: str = '',
+                               allow_cmdline_tokens: tuple[str, ...] = (
+                                   'subagent_harness', 'tailai-subagent')) -> bool:
+    """严格识别本机独立子代理进程，拒绝槽进程、复用 PID 与无关进程。"""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        return False
+    host = str(expected_host or '').strip()
+    if host and host != socket.gethostname():
+        return False
+    if str(runner_mode or '').strip().lower() == 'in_process':
+        return False
+    if sys.platform.startswith('linux'):
+        stat_info = _read_linux_proc_stat(pid)
+        if stat_info is None or stat_info[0] == 'Z':
+            return False
+        if expected_start_ticks not in (None, ''):
+            if isinstance(expected_start_ticks, bool):
+                return False
+            try:
+                expected_ticks = int(expected_start_ticks)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if expected_ticks > 0 and expected_ticks != stat_info[3]:
+                return False
+        cmdline = _read_linux_proc_cmdline(pid)
+        if not cmdline:
+            return False
+        if (('app.py' in cmdline or 'router.py' in cmdline)
+                and 'subagent_harness' not in cmdline):
+            return False
+        tokens = tuple(token for token in allow_cmdline_tokens if isinstance(token, str) and token)
+        return any(token in cmdline for token in tokens)
+    return True
+
+
+def collect_descendant_pids(root_pids: set[int]) -> set[int]:
+    """扫描 Linux 进程表，收集给定根进程的全部后代 PID。"""
+    roots = {pid for pid in root_pids
+             if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid()}
+    if not roots or not sys.platform.startswith('linux'):
+        return set()
+    children: dict[int, set[int]] = {}
+    try:
+        stat_paths = list(Path('/proc').glob('[0-9]*/stat'))
+    except OSError:
+        return set()
+    for stat_path in stat_paths:
+        try:
+            pid = int(stat_path.parent.name)
+        except ValueError:
+            continue
+        stat_info = _read_linux_proc_stat(pid)
+        if stat_info is not None:
+            children.setdefault(stat_info[1], set()).add(pid)
+    descendants: set[int] = set()
+    seen = set(roots)
+    pending = list(roots)
+    while pending:
+        parent = pending.pop()
+        for child in children.get(parent, ()):
+            if child in seen:
+                continue
+            seen.add(child)
+            if child <= 1 or child == os.getpid():
+                continue
+            descendants.add(child)
+            pending.append(child)
+    return descendants
+
+
+def _run_stage_metrics(run: dict) -> dict:
+    metrics = run.get('stage_metrics') if isinstance(run, dict) else None
+    if isinstance(metrics, dict):
+        return metrics
+    raw = run.get('stage_metrics_json') if isinstance(run, dict) else None
+    if isinstance(raw, str):
+        try:
+            metrics = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            return {}
+        return metrics if isinstance(metrics, dict) else {}
+    return {}
+
+
+def _positive_int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r'\d+', value.strip()):
+        return int(value.strip())
+    return None
+
+
+def _pid_matches_start(pid: int, start_ticks: int) -> bool:
+    stat_info = _read_linux_proc_stat(pid)
+    if stat_info is None or stat_info[0] == 'Z':
+        return False
+    return not start_ticks or start_ticks <= 0 or stat_info[3] == start_ticks
+
+
+def terminate_subagent_runs_sync(runs: list[dict], *, reason: str = '', grace_seconds: float = 2.0,
+                                 signal_dir: Path | None = None,
+                                 allow_cmdline_tokens: tuple[str, ...] = (
+                                     'subagent_harness', 'tailai-subagent')) -> int:
+    """先写中止信号再优雅终止，超时后级联杀掉独立子代理进程树。"""
+    prepared = [(run, _run_stage_metrics(run)) for run in runs if isinstance(run, dict)]
+    for run, _metrics in prepared:
+        run_id = run.get('id')
+        if isinstance(run_id, str):
+            write_subagent_abort_signal(run_id, reason, signal_dir)
+
+    targets: dict[int, int] = {}
+    for _run, metrics in prepared:
+        pid = _positive_int(metrics.get('runner_pid'))
+        if pid is None:
+            continue
+        expected_ticks = _positive_int(metrics.get('runner_start_ticks'))
+        if not is_standalone_subagent_pid(
+                pid, expected_start_ticks=expected_ticks,
+                expected_host=str(metrics.get('runner_host') or ''),
+                runner_mode=str(metrics.get('runner_mode') or ''),
+                allow_cmdline_tokens=allow_cmdline_tokens):
+            continue
+        stat_info = _read_linux_proc_stat(pid) if sys.platform.startswith('linux') else None
+        if sys.platform.startswith('linux') and (stat_info is None or stat_info[0] == 'Z'):
+            continue
+        actual_ticks = stat_info[3] if stat_info is not None else (expected_ticks or 0)
+        if expected_ticks and expected_ticks > 0 and actual_ticks != expected_ticks:
+            continue
+        targets[pid] = actual_ticks
+
+    initial_descendants = collect_descendant_pids(set(targets))
+    descendant_ticks: dict[int, int] = {}
+    for pid in initial_descendants:
+        stat_info = _read_linux_proc_stat(pid)
+        if stat_info is not None and stat_info[0] != 'Z':
+            descendant_ticks[pid] = stat_info[3]
+
+    signaled_targets: set[int] = set()
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            signaled_targets.add(pid)
+        except OSError:
+            pass
+
+    try:
+        grace = max(0.0, float(grace_seconds))
+    except (TypeError, ValueError, OverflowError):
+        grace = 0.0
+    deadline = time.monotonic() + grace
+    live_targets = dict(targets)
+    while True:
+        live_targets = {pid: ticks for pid, ticks in targets.items() if _pid_matches_start(pid, ticks)}
+        live_descendants = {pid for pid, ticks in descendant_ticks.items() if _pid_matches_start(pid, ticks)}
+        if not live_targets and not live_descendants:
+            return len(signaled_targets)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.08, remaining))
+
+    # 目标可能在宽限期内派生新后代，杀进程前重新扫描仍存活的目标。
+    latest_descendants = collect_descendant_pids(set(live_targets))
+    for pid in latest_descendants:
+        if pid in descendant_ticks:
+            continue
+        stat_info = _read_linux_proc_stat(pid)
+        if stat_info is not None and stat_info[0] != 'Z':
+            descendant_ticks[pid] = stat_info[3]
+    live_descendants = {pid for pid, ticks in descendant_ticks.items() if _pid_matches_start(pid, ticks)}
+    kill_pids = set(live_targets) | live_descendants
+
+    # 只补杀由目标或后代持有的独立进程组，避免波及其它进程。
+    process_groups: set[int] = set()
+    own_group = os.getpgrp()
+    for pid in kill_pids:
+        stat_info = _read_linux_proc_stat(pid)
+        if stat_info is None:
+            continue
+        pgid = stat_info[2]
+        if pgid > 1 and pgid != own_group and pgid in kill_pids:
+            process_groups.add(pgid)
+
+    for pid in kill_pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            if pid in targets:
+                signaled_targets.add(pid)
+        except OSError:
+            pass
+    for pgid in process_groups:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+            signaled_targets.update(pid for pid in targets if pid in process_groups)
+        except OSError:
+            pass
+
+    # 给内核一次短暂的退出机会，调用方随后可可靠等待直接子进程。
+    kill_deadline = time.monotonic() + 0.5
+    while kill_deadline > time.monotonic():
+        if not any(_pid_matches_start(pid, ticks) for pid, ticks in targets.items()) and not any(
+                _pid_matches_start(pid, descendant_ticks.get(pid, 0)) for pid in live_descendants):
+            break
+        time.sleep(0.02)
+    return len(signaled_targets)
+
+
+async def terminate_subagent_runs_async(runs: list[dict], *, reason: str = '', grace_seconds: float = 2.0,
+                                        signal_dir: Path | None = None) -> int:
+    """在线程中执行同步终止逻辑，避免阻塞事件循环。"""
+    return await asyncio.to_thread(
+        terminate_subagent_runs_sync, runs, reason=reason, grace_seconds=grace_seconds, signal_dir=signal_dir)
 
 
 def read_turn_context_env(environ=None) -> dict[str, str]:
@@ -78,6 +390,10 @@ OPENAI_FAMILY_RE = re.compile(r'^(gpt-|o\d|codex-|chatgpt-)')
 
 
 def adapter_for(engine):
+    # ext:* 是每轮独立启动的通用 ACP/Headless 进程，保持 one-shot：
+    # 停止按钮走 stop_event + 进程回收，不冒充支持原生插话的常驻适配器。
+    if isinstance(engine, str) and engine.startswith('ext:'):
+        return 'one-shot'
     # deepseek 走 dsh 官方 ACP 常驻适配器，其余保持历史映射。
     return {'codex': 'app-server', 'agy': 'agy-acp', 'pi': 'pi-rpc', 'deepseek': 'dsh-acp'}.get(engine, 'one-shot')
 

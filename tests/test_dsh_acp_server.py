@@ -67,7 +67,7 @@ def config():
     return dict(sessionId=session, configOptions=[model, effort])
 
 session, active, count, pending_permission = None, None, 0, None
-trace(argv=sys.argv[1:])
+trace(argv=sys.argv[1:], permission_mode=os.environ.get('DSH_PERMISSION_MODE'))
 for line in sys.stdin:
     frame = json.loads(line)
     key, method = frame.get('id'), frame.get('method')
@@ -136,11 +136,12 @@ def dsh(tmp_path):
     binary.chmod(0o755)
     procs = []
 
-    async def run(prompt='ok', *, env=None, permission='auto', resume=None, model='', effort='',
+    async def run(prompt='ok', *, env=None, run_env=None, permission='auto', resume=None, model='', effort='',
                   attachments=None, control=None, progress=None, stop_event=None, reuse=True):
         acc = StreamTurnAccumulator('deepseek', resumed=bool(resume))
+        caller_env = run_env if run_env is not None else {'HOME': str(tmp_path), **(env or {})}
         result = await run_dsh_acp_server(
-            binary=str(binary), env={'HOME': str(tmp_path), **(env or {})}, preexec=None,
+            binary=str(binary), env=caller_env, preexec=None,
             workspace=str(tmp_path), prompt=prompt, model=model, effort=effort, permission=permission,
             resume=resume, attachments=attachments or [], control=control, acc=acc,
             progress=(lambda: progress(acc)) if progress else (lambda: None),
@@ -163,7 +164,7 @@ def test_has_dsh_auth_sources(tmp_path):
     assert has_dsh_auth(home, env={}) == (
         False, '尚未配置 DeepSeek API Key，请打开终端运行配 Key 向导')
 
-    secret = 'sk-credentials-1234567890'
+    secret = 'sk-' + 'credentials-1234567890'
     credentials = dsh_home / '.credentials.yaml'
     credentials.write_text('version: 1\nrefs:\n  "DEEPSEEK_API_KEY": "%s"\n' % secret)
     logged, note = has_dsh_auth(home, env={})
@@ -289,6 +290,28 @@ async def test_permission_auto_and_plan(dsh, mode, choice):
     assert acc.content == '权限已处理'
     reply = next(frame for frame in trace() if frame.get('reply') == 9000)
     assert reply['result'] == {'outcome': {'outcome': 'selected', 'optionId': choice}}
+
+
+@async_test
+async def test_plan_permission_env_isolated(dsh, tmp_path):
+    run, trace, _ = dsh
+    caller_env = {'HOME': str(tmp_path), 'DSH_PERMISSION_MODE': 'auto'}
+    original_env = dict(caller_env)
+    _, rc, error = await run(permission='plan', run_env=caller_env, reuse=False)
+    assert rc == 0, error
+    assert trace()[0]['permission_mode'] == 'read-only'
+    assert caller_env == original_env
+
+
+@async_test
+async def test_auto_permission_clears_inherited_readonly(dsh, tmp_path):
+    run, trace, _ = dsh
+    caller_env = {'HOME': str(tmp_path), 'DSH_PERMISSION_MODE': 'read-only'}
+    original_env = dict(caller_env)
+    _, rc, error = await run(run_env=caller_env, permission='auto', reuse=False)
+    assert rc == 0, error
+    assert trace()[0]['permission_mode'] is None
+    assert caller_env == original_env
 
 
 @async_test

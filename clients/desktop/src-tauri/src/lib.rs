@@ -47,7 +47,7 @@ pub fn run() {
                 StartupTarget::Remote(url) => WebviewUrl::External(url),
             };
             let window_builder = WebviewWindowBuilder::new(app, "main", url)
-                .title("TailAI")
+                .title("CrewDeck")
                 .min_inner_size(360.0, 480.0)
                 .inner_size(1280.0, 820.0)
                 .visible(false)
@@ -87,10 +87,10 @@ pub fn run() {
             let picker = MenuItem::with_id(app, "switch_server", "切换工作台（本机 / 远程）", true, None::<&str>)?;
             let bridge_item = MenuItem::with_id(app, "toggle_bridge", "启停本机桥接", true, None::<&str>)?;
             let update = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出 TailAI", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 CrewDeck", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &picker, &bridge_item, &update, &quit])?;
             let tray = TrayIconBuilder::with_id("tailai-main")
-                .tooltip("TailAI")
+                .tooltip("CrewDeck")
                 .icon(app.default_window_icon().cloned().ok_or("缺少托盘图标")?)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -134,8 +134,8 @@ pub fn run() {
                                 if let Some(version) = payload.get("latest_version").or_else(|| payload.get("version")).and_then(|item| item.as_str()) {
                                     // 窗口隐藏时用户也能从系统通知得知新版本。
                                     let _ = handle.notification().builder()
-                                        .title(format!("发现 TailAI 新版本 v{}", version.trim_start_matches('v')))
-                                        .body("打开 TailAI 即可查看并安装更新。")
+                                        .title(format!("发现 CrewDeck 新版本 v{}", version.trim_start_matches('v')))
+                                        .body("打开 CrewDeck 即可查看并安装更新。")
                                         .show();
                                 }
                             }

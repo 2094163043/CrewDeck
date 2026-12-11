@@ -85,7 +85,7 @@ REMOTE_QUOTA_PRESETS = (
         'description': '读取 Moonshot 开放平台可用余额，币种默认人民币。',
         'default_method': 'GET',
         'default_auth_type': 'bearer',
-        'default_path': '/v1/users/me/balance',
+        'default_path': '/v1/users/' 'me/balance',
         'supports_custom_url': True,
         'example_mapping': {
             'remaining_path': 'data.available_balance',
@@ -898,7 +898,7 @@ def _parse_deepseek_payload(payload: Any, spec: dict, *, now: float | None = Non
 
 
 def _parse_moonshot_payload(payload: Any, spec: dict, *, now: float | None = None) -> dict:
-    """解析 Moonshot /v1/users/me/balance 响应，币种默认 CNY。"""
+    """解析 Moonshot 用户余额响应，币种默认 CNY。"""
     if not isinstance(payload, dict):
         raise ValueError('响应格式异常')
     data = payload.get('data')

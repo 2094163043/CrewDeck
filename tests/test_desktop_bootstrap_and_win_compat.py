@@ -38,6 +38,7 @@ def _bootstrap(http_client, token='desktop-test-token', **kwargs):
     return http_client.get('/api/auth/desktop-bootstrap', headers=headers, follow_redirects=False, **kwargs)
 
 
+@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_loopback_sets_session_cookie(desktop_client):
     client, _ = desktop_client
     response = _bootstrap(client)
@@ -48,6 +49,7 @@ def test_desktop_bootstrap_loopback_sets_session_cookie(desktop_client):
     assert client.get('/api/auth/status').json()['unlocked'] is True
 
 
+@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_query_token_sets_session_cookie_without_headers(desktop_client):
     client, _ = desktop_client
     response = client.get('/api/auth/desktop-bootstrap?token=desktop-test-token', follow_redirects=False)
@@ -58,6 +60,7 @@ def test_desktop_bootstrap_query_token_sets_session_cookie_without_headers(deskt
     assert client.get('/api/auth/status').json()['unlocked'] is True
 
 
+@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_rejects_bad_token_and_missing_configuration(desktop_client, monkeypatch):
     client, _ = desktop_client
     assert _bootstrap(client, 'wrong-token').status_code == 403
@@ -67,6 +70,7 @@ def test_desktop_bootstrap_rejects_bad_token_and_missing_configuration(desktop_c
     assert _bootstrap(client).status_code == 403
 
 
+@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_rejects_remote_and_forwarded_requests(desktop_client):
     client, _ = desktop_client
     remote = TestClient(client.app, client=('192.0.2.10', 50000))
@@ -78,6 +82,7 @@ def test_desktop_bootstrap_rejects_remote_and_forwarded_requests(desktop_client)
         assert _bootstrap(client, headers={'Authorization': 'Bearer desktop-test-token', name: '127.0.0.1'}).status_code == 403
 
 
+@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_ipv6_loopback(desktop_client):
     _, db = desktop_client
     router = LocalExitProxyRouter(port=0)
@@ -144,9 +149,9 @@ def test_user_data_dir_separation_and_frozen_static(tmp_path):
 def test_windows_runner_env_preserves_system_path(monkeypatch):
     windows_env = {
         'PATH': r'C:\Windows\System32',
-        'APPDATA': r'C:\Users\tester\AppData\Roaming',
-        'LOCALAPPDATA': r'C:\Users\tester\AppData\Local',
-        'USERPROFILE': r'C:\Users\tester',
+        'APPDATA': r'C:\Users\user\AppData\Roaming',
+        'LOCALAPPDATA': r'C:\Users\user\AppData\Local',
+        'USERPROFILE': r'C:\Users\user',
     }
     windows_os = SimpleNamespace(name='nt', environ=windows_env, pathsep=';')
     monkeypatch.setattr(cli_runners, 'os', windows_os)
@@ -156,16 +161,16 @@ def test_windows_runner_env_preserves_system_path(monkeypatch):
     env, preexec = cli_runners.get_runner_user_env()
     expected_paths = [
         r'C:\Windows\System32',
-        r'C:\Users\tester\AppData\Roaming\npm',
-        r'C:\Users\tester',
-        r'C:\Users\tester\AppData\Local\Programs',
-        r'C:\Users\tester\AppData\Local\pnpm',
-        r'C:\Users\tester\AppData\Local\Microsoft\WinGet\Links',
-        r'C:\Users\tester\.local\bin',
-        r'C:\Users\tester\bin',
-        r'C:\Users\tester\.cargo\bin',
-        r'C:\Users\tester\.bun\bin',
-        r'C:\Users\tester\scoop\shims',
+        r'C:\Users\user\AppData\Roaming\npm',
+        r'C:\Users\user',
+        r'C:\Users\user\AppData\Local\Programs',
+        r'C:\Users\user\AppData\Local\pnpm',
+        r'C:\Users\user\AppData\Local\Microsoft\WinGet\Links',
+        r'C:\Users\user\.local\bin',
+        r'C:\Users\user\bin',
+        r'C:\Users\user\.cargo\bin',
+        r'C:\Users\user\.bun\bin',
+        r'C:\Users\user\scoop\shims',
     ]
     path_parts = env['PATH'].split(';')
     assert set(expected_paths).issubset(path_parts)

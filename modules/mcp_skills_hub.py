@@ -45,7 +45,7 @@ MCP_TARGET_LABELS = {
 }
 SKILL_SYNC_TARGETS = MCP_TARGETS
 # 保留旧版目录常量，避免破坏既有导入；新逻辑统一使用技能目标映射。
-CLI_HOME_DIRS = (".claude", ".codex", ".gemini", ".kimi", ".workbuddy")
+CLI_HOME_DIRS = (".claude", ".codex", ".gemini", ".kimi-code", ".kimi", ".workbuddy")
 
 _MCP_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 _SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -496,9 +496,13 @@ def _mcp_config_paths(home: Path) -> dict[str, Path]:
         "pi": home / ".pi" / "agent" / "mcp.json",
         "claude": home / ".claude.json",
         "gemini": home / ".gemini" / "settings.json",
-        "kimi": home / ".kimi" / "mcp.json",
+        "kimi": home / ".kimi-code" / "mcp.json",
         "workbuddy": home / ".workbuddy" / "mcp.json",
     }
+
+
+def _kimi_legacy_mcp_path(home: Path) -> Path:
+    return home / ".kimi" / "mcp.json"
 
 
 def list_mcp_targets(home_dir: str | Path | None = None) -> list[dict[str, Any]]:
@@ -508,12 +512,13 @@ def list_mcp_targets(home_dir: str | Path | None = None) -> list[dict[str, Any]]
     result: list[dict[str, Any]] = []
     for target in MCP_TARGETS:
         path = paths[target]
+        config_exists = path.exists() or (target == "kimi" and _kimi_legacy_mcp_path(home).exists())
         result.append({
             "id": target,
             "label": MCP_TARGET_LABELS[target],
             "config_path": str(path),
             "installed": _target_installed(target),
-            "config_exists": path.exists(),
+            "config_exists": config_exists,
         })
     return result
 
@@ -536,7 +541,8 @@ def detect_local_mcp_servers(home_dir: str | Path = HOME_DIR) -> dict[str, list[
     collect_json("gemini", home / ".gemini" / "settings.json")
     collect_json("agy", home / ".gemini" / "config" / "mcp_config.json")
     collect_json("agy", home / ".gemini" / "antigravity-cli" / "mcp_config.json")
-    collect_json("kimi", home / ".kimi" / "mcp.json")
+    kimi_mcp_path = home / ".kimi-code" / "mcp.json"
+    collect_json("kimi", kimi_mcp_path if kimi_mcp_path.exists() else _kimi_legacy_mcp_path(home))
     collect_json("workbuddy", home / ".workbuddy" / "mcp.json")
     collect_json("workbuddy", home / ".codebuddy" / "mcp.json")
     collect_json("workbuddy", home / ".codebuddy" / "settings.json")
@@ -850,7 +856,7 @@ def _skill_target_dirs(home: Path) -> dict[str, list[Path]]:
         "pi": [home / ".pi/agent/skills"],
         "claude": [home / ".claude/skills"],
         "gemini": [home / ".gemini/skills"],
-        "kimi": [home / ".kimi/skills"],
+        "kimi": [home / ".kimi-code/skills"],
         "workbuddy": [home / ".workbuddy/skills"],
     }
 
@@ -1168,7 +1174,7 @@ def list_skills(
         ("Claude", [("*/SKILL.md", home / ".claude/skills")]),
         ("Droid", [("*/SKILL.md", home / ".factory/skills"), ("*/skill-data/*/SKILL.md", home / ".factory/tools")]),
         ("Pi", [("*/SKILL.md", home / ".pi/agent/skills")]),
-        ("Kimi", [("*/SKILL.md", home / ".kimi/skills")]),
+        ("Kimi", [("*/SKILL.md", home / ".kimi-code/skills"), ("*/SKILL.md", home / ".kimi/skills")]),
         ("WorkBuddy", [("*/SKILL.md", home / ".workbuddy/skills"), ("*/SKILL.md", home / ".codebuddy/skills")]),
     ]
     # 只有真实 HOME 才允许读取受信任映射，避免临时测试目录串读宿主配置。

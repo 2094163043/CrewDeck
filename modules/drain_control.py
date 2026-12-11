@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import re
@@ -30,7 +31,7 @@ def local_direct(peer, headers):
 CONTROL_TOKEN_HEADER = 'x-tailai-control-token'
 DENIED_CONTROL_CGROUPS = (
     'tailscaled.service', 'oracle-caddy.service', 'caddy.service',
-    'podman-', 'libpod-', 'roundcube.service',
+    'podman-', 'libpod-', 'app-', 'roundcube.service',
     'schematic-review-', 'magpie.service', 'sub2api-',
 )
 
@@ -43,8 +44,7 @@ def ensure_control_token() -> str:
     token = secrets.token_urlsafe(32)
     fd, temporary = tempfile.mkstemp(prefix='.control.token.', dir=runtime)
     try:
-        if hasattr(os, 'fchmod'):
-            os.fchmod(fd, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, 'w') as out:
             out.write(token)
             out.flush()
@@ -61,8 +61,7 @@ def ensure_control_token() -> str:
     with os.fdopen(file_fd) as inp:
         if not os.path.isfile(path):
             raise OSError('控制令牌不是普通文件')
-        if hasattr(os, 'fchmod'):
-            os.fchmod(inp.fileno(), 0o600)
+        os.fchmod(inp.fileno(), 0o600)
         return inp.read().strip()
 
 
@@ -77,8 +76,6 @@ def hmac_compare(given: str, expected: str) -> bool:
 
 
 def direct_socket(client, server):
-    if os.name != 'posix' or not hasattr(os, 'getuid'):
-        return False
     # Tailscale Serve 的纯 TCP 转发不带 HTTP 代理头。反查客户端一端的套接字，
     # 同时拒绝代理/业务 cgroup，以及（ss 提供时）非运维 UID。
     host, port = client
@@ -144,7 +141,7 @@ class DrainOptions(BaseModel):
 
 
 class DrainControl:
-    def __init__(self, runner, bridge, checkin=None, dots=None, extensions=None):
+    def __init__(self, runner, bridge, checkin=None, dots=None, extensions=None, event_mgr=None):
         self.runner = runner
         self.bridge = bridge
         self.checkin = checkin
@@ -152,6 +149,8 @@ class DrainControl:
         self.dots = dots
         # 引擎扩展注册表；排空时统一停止其中登记的扩展
         self.extensions = extensions
+        # 事件触发器管理器（默认空值以保持 100% 向后兼容）：排空与关闭时优雅停止轮询
+        self.event_mgr = event_mgr
         self.started_at = time.time()
         self.draining = False
         self.pending = Counter()
@@ -212,6 +211,14 @@ class DrainControl:
             # 进入蓝绿排空后立即停止旧槽抢占新的常驻主动任务
             if self.dots is not None:
                 await self.dots.stop()
+            # 进入蓝绿排空后立即停止事件触发器轮询：排空期间不再发起新一轮检查
+            if self.event_mgr is not None:
+                try:
+                    stop_result = self.event_mgr.stop()
+                    if inspect.isawaitable(stop_result):
+                        await stop_result
+                except Exception:
+                    logging.exception('排空停止事件触发器轮询异常')
             if self.bridge is not None and hasattr(self.bridge, 'close_idle_agent_sockets'):
                 await self.bridge.close_idle_agent_sockets()
             await close_cli_pools()
@@ -307,6 +314,14 @@ class DrainControl:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+        # 关闭时优雅停止事件触发器管理器（stop 兼容同步/协程两种实现）
+        if self.event_mgr is not None:
+            try:
+                stop_result = self.event_mgr.stop()
+                if inspect.isawaitable(stop_result):
+                    await stop_result
+            except Exception:
+                logging.exception('关闭停止事件触发器管理器异常')
         try:
             await close_cli_pools()
         finally:

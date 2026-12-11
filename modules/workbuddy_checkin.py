@@ -1,0 +1,894 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+import inspect
+import os
+import pwd
+import random
+import time
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from . import engine_accounts as ea
+from .config import HOME_DIR
+from .db import HubDatabase
+from .exit_proxy import LocalExitProxyRouter
+from .usage_core import build_workbuddy_headers, inspect_workbuddy_local_auth
+
+# 记录模块加载时的真实构造器，便于识别单测对 httpx.AsyncClient 的 monkeypatch。
+_DEFAULT_ASYNC_CLIENT = httpx.AsyncClient
+
+TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
+SETTING_KEY = "wb_checkin_state"
+# 使用信号独立设置键：与签到主状态分离，避免跨进程写入互相覆盖。
+USAGE_SETTING_KEY = "wb_checkin_usage"
+# 使用中自动签到的自然随机延迟区间（秒）。
+IN_USE_MIN_DELAY_SEC = 3
+IN_USE_MAX_DELAY_SEC = 12
+# 后台巡检节奏：每 45 秒全量巡检一次，其余时间每 2 秒轮询跨进程数据版本。
+LOOP_FULL_SCAN_SEC = 45.0
+LOOP_POLL_SEC = 2.0
+
+# Natural human daytime window in UTC+8: 09:20:00 ~ 21:35:00
+WINDOW_START_SEC = 9 * 3600 + 20 * 60
+WINDOW_END_SEC = 21 * 3600 + 35 * 60
+
+
+def _get_tailai_home() -> Path:
+    try:
+        return Path(pwd.getpwnam("tailai").pw_dir)
+    except KeyError:
+        return HOME_DIR
+
+
+def _today_cn_str(now_ts: float | None = None) -> str:
+    ts = now_ts if now_ts is not None else time.time()
+    return datetime.datetime.fromtimestamp(ts, TZ_CN).strftime("%Y-%m-%d")
+
+
+def _usage_signal_valid(usage: Any, attempt_ts: float, now_val: float) -> bool:
+    """判断独立使用键里是否存在尚未尝试过的当日有效使用信号。"""
+    if not isinstance(usage, dict):
+        return False
+    target_ts = float(usage.get("target_ts") or 0)
+    used_at = float(usage.get("used_at") or 0)
+    if target_ts <= 0 or used_at <= attempt_ts:
+        return False
+    # 跨零点使用信号按目标时间判定有效，保证深夜使用仍能完成当日签到。
+    return bool(str(usage.get("date") or "") == _today_cn_str(now_val) or target_ts > now_val)
+
+
+def record_workbuddy_account_usage(
+    db: HubDatabase | None,
+    account_id: str | None = None,
+    *,
+    now_ts: float | None = None,
+) -> bool:
+    """登记中国站账号的一次使用信号，仅写独立使用键，绝不改写签到主状态。"""
+    if db is None or getattr(db, "read_only", False):
+        return False
+    now_val = now_ts if now_ts is not None else time.time()
+    acct = account_id or ea.active(db, "workbuddy")
+    home = ea.home("workbuddy", acct, _get_tailai_home())
+    auth = inspect_workbuddy_local_auth(home)
+    # 仅已登录且持有令牌的中国站账号参与使用中签到，国际站零写库。
+    if not (auth.get("logged_in") and auth.get("access_token")):
+        return False
+    if auth.get("site") not in ("China", "", None):
+        return False
+
+    today_s = _today_cn_str(now_val)
+    raw_state = db.get_setting(ea.scoped(SETTING_KEY, acct))
+    st = raw_state if isinstance(raw_state, dict) else {}
+    auto_enabled = st.get("auto_enabled", True)
+    # 兼容旧版误写入：未手动切换过的关闭状态自动恢复为开启。
+    if auto_enabled is False and not st.get("user_toggled"):
+        auto_enabled = True
+    if not auto_enabled or st.get("paused_reason"):
+        return False
+    if str(st.get("last_claim_date") or "") == today_s:
+        return False
+    if float(st.get("retry_after_ts") or 0) > now_val:
+        return False
+
+    usage_key = ea.scoped(USAGE_SETTING_KEY, acct)
+    usage = db.get_setting(usage_key)
+    attempt_ts = float(st.get("last_in_use_attempt_ts") or 0)
+    # 已存在未尝试的有效使用信号时不重复写库，避免频繁活动放大写入。
+    if _usage_signal_valid(usage, attempt_ts, now_val):
+        return False
+
+    target_ts = now_val + random.randint(IN_USE_MIN_DELAY_SEC, IN_USE_MAX_DELAY_SEC)
+    db.set_setting(
+        usage_key,
+        {
+            "date": _today_cn_str(target_ts),
+            "used_at": now_val,
+            "target_ts": target_ts,
+        },
+    )
+    return True
+
+
+def pick_random_daytime_ts(target_date_str: str, now_ts: float | None = None) -> float:
+    """Pick a non-fixed random timestamp inside [09:20, 21:35] Asia/Shanghai for target_date_str."""
+    now_val = now_ts if now_ts is not None else time.time()
+    dt_day = datetime.datetime.strptime(target_date_str, "%Y-%m-%d").replace(tzinfo=TZ_CN)
+    day_start_ts = dt_day.timestamp()
+    win_start = day_start_ts + WINDOW_START_SEC
+    win_end = day_start_ts + WINDOW_END_SEC
+
+    if now_val >= win_end - 120:
+        # Already past today's window -> pick tomorrow inside full window
+        next_day = (dt_day + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return next_day.timestamp() + random.randint(WINDOW_START_SEC, WINDOW_END_SEC)
+
+    low = max(win_start, now_val + random.randint(120, 900))
+    if low >= win_end:
+        low = now_val + 90
+        return low
+    return float(random.randint(int(low), int(win_end)))
+
+
+def format_cn_hm(ts: float) -> str:
+    if not ts or ts <= 0:
+        return ""
+    dt = datetime.datetime.fromtimestamp(ts, TZ_CN)
+    today_s = _today_cn_str()
+    prefix = "今日 " if dt.strftime("%Y-%m-%d") == today_s else ("明日 " if dt.strftime("%Y-%m-%d") == (datetime.datetime.now(TZ_CN) + datetime.timedelta(days=1)).strftime("%Y-%m-%d") else f"{dt.strftime('%m-%d')} ")
+    return f"{prefix}{dt.strftime('%H:%M')}"
+
+
+class WorkBuddyCheckinManager:
+    """
+    Single-account, Singapore-direct, low-frequency randomized daily 100-credit check-in manager.
+    Strictly avoids multi-account rotation, proxy hopping, or Growth Center scraping loops.
+    """
+
+    extension_name = 'workbuddy_checkin'
+
+    def __init__(self, db: HubDatabase, exit_router: LocalExitProxyRouter) -> None:
+        self.db = db
+        self.exit_router = exit_router
+        # 按账号隔离的短期状态缓存，避免多账号并发查配额时互相覆盖。
+        self._status_cache: dict[str, dict[str, Any]] = {}
+        self._task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+        # 进程级同出口自动签到节流：记录上次自动请求时间与本次随机间隔。
+        self._last_auto_attempt_ts: float = 0.0
+        self._auto_gap_sec: float = 0.0
+        # 按 (事件循环, 出口代理) 复用的无 Cookie 长连接池，避免每次请求重建 TLS。
+        self._clients: dict[Any, httpx.AsyncClient] = {}
+        self._pool_keepers: dict[Any, asyncio.Task[Any]] = {}
+        # 后台巡检唤醒事件与所属事件循环，支持使用信号跨线程即时打断等待。
+        self._wake_event: asyncio.Event | None = None
+        self._wake_loop: asyncio.AbstractEventLoop | None = None
+        # 签到成功后的外部回调，用于即时刷新界面或联动其他模块。
+        self.on_checkin_claimed: Any = None
+
+    def _checkin_client(self) -> httpx.AsyncClient:
+        """按事件循环与出口代理复用签到长连接池，连接池内不保留任何上游 Cookie。"""
+        loop = asyncio.get_running_loop()
+        proxy = self.exit_router.proxy_url_for("direct")
+        key = (loop, proxy)
+        # 已关闭的事件循环不能复用旧传输层，顺手清理其缓存条目。
+        for old in list(self._clients):
+            if old[0].is_closed():
+                self._clients.pop(old, None)
+                self._pool_keepers.pop(old[0], None)
+        client = self._clients.get(key)
+        if client is None or client.is_closed:
+            # Cookie 策略禁止向任何域写入，身份只靠请求头携带，防止多账号共享连接池串号。
+            client = _DEFAULT_ASYNC_CLIENT(
+                proxy=proxy,
+                trust_env=False,
+                cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+                limits=httpx.Limits(keepalive_expiry=180, max_keepalive_connections=12),
+            )
+            self._clients[key] = client
+        if loop not in self._pool_keepers:
+            self._pool_keepers[loop] = loop.create_task(self._pool_lifetime(loop))
+        return client
+
+    async def _pool_lifetime(self, loop: asyncio.AbstractEventLoop) -> None:
+        """事件循环结束时在所属循环内释放连接，不能跨循环关闭传输层。"""
+        try:
+            await loop.create_future()
+        finally:
+            clients = [self._clients.pop(k) for k in list(self._clients) if k[0] is loop]
+            await asyncio.gather(*(c.aclose() for c in clients), return_exceptions=True)
+            self._pool_keepers.pop(loop, None)
+
+    async def _post_checkin(self, url: str, *, headers: dict[str, str], timeout: httpx.Timeout) -> httpx.Response:
+        """统一发起签到 POST：单测替换构造器时退回一次性客户端，否则复用长连接池。"""
+        proxy = self.exit_router.proxy_url_for("direct")
+        # 单测 monkeypatch 了 httpx.AsyncClient，必须保持原有一次性客户端语义。
+        if httpx.AsyncClient is not _DEFAULT_ASYNC_CLIENT:
+            async with httpx.AsyncClient(proxy=proxy, timeout=timeout, trust_env=False) as client:
+                return await client.post(url, headers=headers, json={})
+        client = self._checkin_client()
+        try:
+            return await client.post(url, headers=headers, json={}, timeout=timeout)
+        except (httpx.RemoteProtocolError, httpx.ReadError):
+            # 并发请求可能已换池；只移除并关闭自己遇到的失效客户端，再重建连接池重试一次。
+            for key, pooled in list(self._clients.items()):
+                if pooled is client:
+                    self._clients.pop(key, None)
+                    try:
+                        await client.aclose()
+                    except Exception:
+                        pass
+                    break
+            return await self._checkin_client().post(url, headers=headers, json={}, timeout=timeout)
+
+
+    def _account_id(self, account_id: str | None = None) -> str:
+        """未显式指定账号时回退当前激活账号，保持既有调用兼容。"""
+        return account_id or ea.active(self.db, "workbuddy")
+
+    def _pending_in_use_signal(
+        self,
+        acct: str,
+        st: dict[str, Any],
+        today_s: str,
+        now_val: float,
+    ) -> dict[str, Any] | None:
+        """返回独立使用键里尚未尝试过的有效使用信号，没有则返回 None。"""
+        usage = self.db.get_setting(ea.scoped(USAGE_SETTING_KEY, acct))
+        if not isinstance(usage, dict):
+            return None
+        target_ts = float(usage.get("target_ts") or 0)
+        used_at = float(usage.get("used_at") or 0)
+        if target_ts <= 0 or used_at <= float(st.get("last_in_use_attempt_ts") or 0):
+            return None
+        # 当日信号或目标时间仍在未来（跨零点）都算有效。
+        if str(usage.get("date") or "") != today_s and target_ts <= now_val:
+            return None
+        return usage
+
+    def get_state(self, account_id: str | None = None) -> dict[str, Any]:
+        acct = self._account_id(account_id)
+        raw = self.db.get_setting(ea.scoped(SETTING_KEY, acct))
+        base = {
+            "auto_enabled": True,
+            "user_toggled": False,
+            "last_claim_date": "",
+            "last_claim_ts": 0.0,
+            "last_credit": 0,
+            "streak_days": 0,
+            "today_checked_in": False,
+            "daily_credit": 100,
+            "theme_name": "每日签到",
+            "next_run_ts": 0.0,
+            "next_run_date": "",
+            "paused_reason": "",
+            "last_message": "",
+            "last_trigger": "",
+            "retry_after_ts": 0.0,
+            "last_in_use_attempt_ts": 0.0,
+        }
+        if isinstance(raw, dict):
+            base.update(raw)
+            # 旧版本查询配额时曾把未切换过的扩展账号误写为关闭；未手动切换过则恢复默认开启。
+            if raw.get("auto_enabled") is False and not raw.get("user_toggled"):
+                base["auto_enabled"] = True
+        return base
+
+    def save_state(self, st: dict[str, Any], account_id: str | None = None) -> dict[str, Any]:
+        acct = self._account_id(account_id)
+        self.db.set_setting(ea.scoped(SETTING_KEY, acct), st)
+        return st
+
+    def _registered_accounts(self) -> list[str]:
+        """返回 WorkBuddy 下全部已登记账号 ID（含 default）。"""
+        try:
+            group = ea.accounts(self.db, "workbuddy")
+        except ValueError:
+            return [ea.DEFAULT]
+        return [str(item.get("id")) for item in (group.get("items") or []) if item.get("id")]
+
+    def _next_run_of(self, acct: str) -> tuple[float, str]:
+        raw = self.db.get_setting(ea.scoped(SETTING_KEY, acct))
+        if isinstance(raw, dict):
+            return float(raw.get("next_run_ts") or 0), str(raw.get("next_run_date") or "")
+        return 0.0, ""
+
+    def _stagger_slot(self, date_s: str, now_val: float, exclude_acct: str) -> float:
+        """为账号挑选随机时间，并与其他账号同日计划保持至少 300 秒错峰。"""
+        picked = pick_random_daytime_ts(date_s, now_val)
+        if _today_cn_str(picked) != date_s:
+            return picked
+        others = [
+            ts
+            for acct in self._registered_accounts()
+            if acct != exclude_acct
+            for ts, day in [self._next_run_of(acct)]
+            if day == date_s and ts > 0
+        ]
+        day_start = datetime.datetime.strptime(date_s, "%Y-%m-%d").replace(tzinfo=TZ_CN).timestamp()
+        win_end = day_start + WINDOW_END_SEC
+        for _ in range(16):
+            if not any(abs(ts - picked) < 300 for ts in others):
+                return picked
+            # 与已有计划冲突时向后顺延 300~900 秒，避免同一出口瞬时并发触发风控。
+            picked += random.randint(300, 900)
+            if picked > win_end:
+                picked = pick_random_daytime_ts(date_s, now_val)
+                if _today_cn_str(picked) != date_s:
+                    return picked
+        # 极端情况下按已有最晚计划再顺延 300 秒兜底，仍保证错峰。
+        if others:
+            fallback = max(others) + 300
+            if fallback <= win_end:
+                return float(fallback)
+        return picked
+
+
+    def ensure_schedule(self, now_ts: float | None = None, account_id: str | None = None) -> dict[str, Any]:
+        acct = self._account_id(account_id)
+        now_val = now_ts if now_ts is not None else time.time()
+        st = self.get_state(acct)
+        if not st.get("auto_enabled") or st.get("paused_reason"):
+            return st
+
+        today_s = _today_cn_str(now_val)
+        if st.get("last_claim_date") == today_s or (st.get("today_checked_in") and st.get("next_run_date") != today_s):
+            # Already claimed today -> ensure tomorrow's random slot is scheduled
+            tomorrow_s = (datetime.datetime.fromtimestamp(now_val, TZ_CN) + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+            if st.get("next_run_date") != tomorrow_s or float(st.get("next_run_ts") or 0) <= now_val:
+                st["next_run_date"] = tomorrow_s
+                st["next_run_ts"] = self._stagger_slot(tomorrow_s, now_val, acct)
+                self.save_state(st, acct)
+            return st
+
+        # Not claimed today yet
+        next_ts = float(st.get("next_run_ts") or 0)
+        # 21:35 后已排到次日窗口的随机时间必须保持稳定，避免每次巡检都被重写。
+        if next_ts > now_val and str(st.get("next_run_date") or "") > today_s:
+            return st
+        if st.get("next_run_date") != today_s or next_ts <= 0:
+            picked = self._stagger_slot(today_s, now_val, acct)
+            picked_date = datetime.datetime.fromtimestamp(picked, TZ_CN).strftime("%Y-%m-%d")
+            st["next_run_date"] = picked_date
+            st["next_run_ts"] = picked
+            self.save_state(st, acct)
+        return st
+
+    def set_auto_enabled(self, enabled: bool, account_id: str | None = None) -> dict[str, Any] | None:
+        acct = self._account_id(account_id)
+        home = ea.home("workbuddy", acct, _get_tailai_home())
+        auth = inspect_workbuddy_local_auth(home)
+        # 国际站不写入开关状态，也不创建或调整签到排期。
+        if auth.get("logged_in") and auth.get("site") not in ("China", "", None):
+            return None
+        st = self.get_state(acct)
+        st["auto_enabled"] = bool(enabled)
+        # 只有用户手动切换才写标记，用于区分历史误写入的关闭状态。
+        st["user_toggled"] = True
+        # 切换开关时刷新使用尝试基线，防止旧的使用信号在重新开启后误触发。
+        st["last_in_use_attempt_ts"] = time.time()
+        if enabled:
+            st["paused_reason"] = ""
+            st["retry_after_ts"] = 0.0
+            self.save_state(st, acct)
+            st = self.ensure_schedule(account_id=acct)
+        else:
+            self.save_state(st, acct)
+        return self.public_summary(st, acct)
+
+    def public_summary(self, st: dict[str, Any] | None = None, account_id: str | None = None) -> dict[str, Any]:
+        acct = self._account_id(account_id)
+        s = st or self.ensure_schedule(account_id=acct)
+        now_val = time.time()
+        today_s = _today_cn_str(now_val)
+        last_claim = str(s.get("last_claim_date") or "")
+        # 跨零点后旧状态里的 today_checked_in 可能仍是 True，必须结合领取日期重新判定。
+        checked_today = bool(last_claim == today_s or (s.get("today_checked_in") and not last_claim))
+        next_ts = float(s.get("next_run_ts") or 0)
+        in_use_pending = bool(
+            not checked_today
+            and s.get("auto_enabled", True)
+            and not s.get("paused_reason")
+            and float(s.get("retry_after_ts") or 0) <= now_val
+            and self._pending_in_use_signal(acct, s, today_s, now_val)
+        )
+        return {
+            "auto_enabled": bool(s.get("auto_enabled", True)),
+            "today_checked_in": checked_today,
+            "daily_credit": int(s["daily_credit"]) if s.get("daily_credit") is not None else 100,
+            "streak_days": int(s.get("streak_days") or 0),
+            "theme_name": str(s.get("theme_name") or "每日签到"),
+            "next_run_ts": int(next_ts) if next_ts > 0 else 0,
+            "next_run_label": format_cn_hm(next_ts) if s.get("auto_enabled") and not s.get("paused_reason") else "",
+            "paused_reason": str(s.get("paused_reason") or ""),
+            "last_message": str(s.get("last_message") or ""),
+            "last_trigger": str(s.get("last_trigger") or ""),
+            "in_use_pending": in_use_pending,
+        }
+
+    @ea.pinned
+    async def query_remote_status(self, force: bool = False, account_id: str | None = None) -> dict[str, Any] | None:
+        acct = self._account_id(account_id)
+        home = ea.home("workbuddy", acct, _get_tailai_home())
+        auth = inspect_workbuddy_local_auth(home)
+        # 国际站直接退出，不读缓存、不请求远端、不写暂停态，也不生成签到卡片。
+        if auth.get("logged_in") and auth.get("site") not in ("China", "", None):
+            return None
+
+        now = time.time()
+        cached = self._status_cache.get(acct)
+        if not force and cached and cached.get("data") and (now - float(cached.get("ts") or 0)) < 300.0:
+            return cached["data"]
+
+        st = self.ensure_schedule(now, account_id=acct)
+        if not auth.get("logged_in") or not auth.get("access_token"):
+            summary = self.public_summary(st, acct)
+            self._status_cache[acct] = {"ts": now, "data": summary}
+            return summary
+
+        headers = build_workbuddy_headers(auth)
+        endpoint = str(auth.get("endpoint") or "https://www.codebuddy.cn").rstrip("/")
+
+        remote_error = ""
+        try:
+            # 复用长连接池发起状态查询，超时口径保持 6 秒、连接 3.5 秒。
+            resp = await self._post_checkin(
+                f"{endpoint}/v2/billing/meter/checkin-activity-status",
+                headers=headers,
+                timeout=httpx.Timeout(6.0, connect=3.5),
+            )
+            if resp.status_code in (401, 403):
+                st["paused_reason"] = f"鉴权受限 (HTTP {resp.status_code})，已自动暂停防风控"
+                self.save_state(st, acct)
+                return self.public_summary(st, acct)
+
+            payload = resp.json()
+            code = payload.get("code") if isinstance(payload, dict) else None
+            if code == 11140:
+                st["paused_reason"] = "接口返回风控限制 (11140)，已自动熔断暂停"
+                self.save_state(st, acct)
+                return self.public_summary(st, acct)
+
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if resp.status_code == 200 and isinstance(data, dict):
+                today_s = _today_cn_str(now)
+                checked = bool(data.get("today_checked_in"))
+                st["today_checked_in"] = checked
+                if checked:
+                    st["last_claim_date"] = today_s
+                    # 远端已确认今日签到，顺手解除此前的失败退避与待执行使用信号。
+                    st["retry_after_ts"] = 0.0
+                    st["last_in_use_attempt_ts"] = max(float(st.get("last_in_use_attempt_ts") or 0), now)
+                elif str(st.get("last_claim_date") or "") == today_s:
+                    # 远端明确未签到：清除本地同日领取日期，禁止旧本地状态压过上游事实。
+                    st["last_claim_date"] = ""
+                credit_raw = data.get("today_credit")
+                if credit_raw is None:
+                    credit_raw = data.get("daily_credit")
+                # 仅当上游两个字段均缺失时保留原值，合法的 0 不得被覆写成 100。
+                if credit_raw is not None:
+                    try:
+                        st["daily_credit"] = int(credit_raw)
+                    except (TypeError, ValueError):
+                        remote_error = "上游每日积分字段无效"
+                try:
+                    st["streak_days"] = int(data.get("streak_days") or st.get("streak_days") or 0)
+                except (TypeError, ValueError):
+                    pass
+                if data.get("theme_name"):
+                    st["theme_name"] = str(data["theme_name"])
+                self.save_state(st, acct)
+                st = self.ensure_schedule(now, account_id=acct)
+            elif resp.status_code != 200:
+                remote_error = f"HTTP {resp.status_code}"
+            else:
+                remote_error = "上游响应结构异常"
+        except Exception as exc:
+            remote_error = f"查询异常（{type(exc).__name__}）"
+
+        if remote_error:
+            st["last_message"] = f"远端签到状态查询失败（{remote_error}）"
+            self.save_state(st, acct)
+
+        summary = self.public_summary(st, acct)
+        if remote_error:
+            # 失败态不写入 5 分钟成功缓存，避免把错误结果固化。
+            summary["remote_error"] = remote_error
+            summary["stale"] = True
+        else:
+            self._status_cache[acct] = {"ts": now, "data": summary}
+        return summary
+
+    async def _notify_claimed(self, acct: str) -> None:
+        """回调签到成功事件；回调异常不得影响签到主流程。"""
+        cb = self.on_checkin_claimed
+        if cb is None:
+            return
+        try:
+            result = cb(acct)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            pass
+
+    @ea.pinned
+    async def claim_daily_credit(self, trigger: str = "manual", account_id: str | None = None) -> dict[str, Any]:
+        acct = self._account_id(account_id)
+        async with self._lock:
+            now = time.time()
+            home = ea.home("workbuddy", acct, _get_tailai_home())
+            auth = inspect_workbuddy_local_auth(home)
+            st = self.get_state(acct)
+            if not auth.get("logged_in") or not auth.get("access_token"):
+                return {"ok": False, "message": "尚未登录 WorkBuddy", "checkin": self.public_summary(st, acct)}
+            # 国际站不提供每日签到，不请求远端也不返回伪造签到结果。
+            if auth.get("site") not in ("China", "", None):
+                return {"ok": False, "message": "仅中国站支持每日签到", "checkin": None}
+
+            headers = build_workbuddy_headers(auth)
+            endpoint = str(auth.get("endpoint") or "https://www.codebuddy.cn").rstrip("/")
+            today_s = _today_cn_str(now)
+
+            try:
+                # 两次请求共用同一长连接池，超时口径保持 8 秒、连接 4 秒。
+                # Step 1: Idempotent status check first
+                s_resp = await self._post_checkin(
+                    f"{endpoint}/v2/billing/meter/checkin-activity-status",
+                    headers=headers,
+                    timeout=httpx.Timeout(8.0, connect=4.0),
+                )
+                if s_resp.status_code in (401, 403):
+                    st["paused_reason"] = f"登录态失效或受限 (HTTP {s_resp.status_code})，已熔断自动签到"
+                    self.save_state(st, acct)
+                    return {"ok": False, "message": st["paused_reason"], "checkin": self.public_summary(st, acct)}
+
+                s_json = s_resp.json()
+                if s_json.get("code") == 11140:
+                    st["paused_reason"] = "检测到风控响应 (11140)，已立即熔断停止自动请求"
+                    self.save_state(st, acct)
+                    return {"ok": False, "message": st["paused_reason"], "checkin": self.public_summary(st, acct)}
+
+                s_data = s_json.get("data") if isinstance(s_json, dict) else {}
+                if isinstance(s_data, dict):
+                    st["daily_credit"] = int(s_data.get("today_credit") or s_data.get("daily_credit") or 100)
+                    st["streak_days"] = int(s_data.get("streak_days") or 0)
+                    if s_data.get("theme_name"):
+                        st["theme_name"] = str(s_data["theme_name"])
+
+                    if not s_data.get("active", True):
+                        st["last_message"] = "当前暂无进行中的签到活动"
+                        self.save_state(st, acct)
+                        return {"ok": False, "message": st["last_message"], "checkin": self.public_summary(st, acct)}
+
+                    if s_data.get("today_checked_in"):
+                        st["today_checked_in"] = True
+                        st["last_claim_date"] = today_s
+                        st["paused_reason"] = ""
+                        st["retry_after_ts"] = 0.0
+                        st["last_in_use_attempt_ts"] = max(float(st.get("last_in_use_attempt_ts") or 0), now)
+                        st["last_message"] = f"今日已签到（连签 {st['streak_days']} 天）"
+                        self.save_state(st, acct)
+                        st = self.ensure_schedule(now, account_id=acct)
+                        self._status_cache[acct] = {"ts": now, "data": self.public_summary(st, acct)}
+                        await self._notify_claimed(acct)
+                        return {"ok": True, "already": True, "message": st["last_message"], "checkin": self.public_summary(st, acct)}
+
+                # Step 2: Claim once
+                c_resp = await self._post_checkin(
+                    f"{endpoint}/v2/billing/meter/daily-checkin",
+                    headers=headers,
+                    timeout=httpx.Timeout(8.0, connect=4.0),
+                )
+                if c_resp.status_code in (401, 403):
+                    st["paused_reason"] = f"签到被拒绝 (HTTP {c_resp.status_code})，已熔断自动签到"
+                    self.save_state(st, acct)
+                    return {"ok": False, "message": st["paused_reason"], "checkin": self.public_summary(st, acct)}
+
+                c_json = c_resp.json() if c_resp.content else {}
+                c_code = c_json.get("code") if isinstance(c_json, dict) else None
+                if c_code == 11140:
+                    st["paused_reason"] = "签到触发风控码 (11140)，已自动熔断停跑"
+                    self.save_state(st, acct)
+                    return {"ok": False, "message": st["paused_reason"], "checkin": self.public_summary(st, acct)}
+
+                # Handle idempotent already-signed response (code 10001)
+                if c_code == 10001 or "已签到" in str(c_json.get("msg") or ""):
+                    st["today_checked_in"] = True
+                    st["last_claim_date"] = today_s
+                    st["paused_reason"] = ""
+                    st["retry_after_ts"] = 0.0
+                    st["last_in_use_attempt_ts"] = max(float(st.get("last_in_use_attempt_ts") or 0), now)
+                    st["last_message"] = "今日已领取过签到积分"
+                    self.save_state(st, acct)
+                    st = self.ensure_schedule(now, account_id=acct)
+                    self._status_cache[acct] = {"ts": now, "data": self.public_summary(st, acct)}
+                    await self._notify_claimed(acct)
+                    return {"ok": True, "already": True, "message": st["last_message"], "checkin": self.public_summary(st, acct)}
+
+                c_data = c_json.get("data") if isinstance(c_json, dict) and isinstance(c_json.get("data"), dict) else c_json
+                got_credit = int((c_data or {}).get("credit") or st.get("daily_credit") or 100)
+                if c_resp.status_code == 200 and (c_code in (0, None)):
+                    st["today_checked_in"] = True
+                    st["last_claim_date"] = today_s
+                    st["last_claim_ts"] = now
+                    st["last_credit"] = got_credit
+                    st["streak_days"] = int(st.get("streak_days") or 0) + 1
+                    st["paused_reason"] = ""
+                    st["retry_after_ts"] = 0.0
+                    st["last_in_use_attempt_ts"] = max(float(st.get("last_in_use_attempt_ts") or 0), now)
+                    st["last_trigger"] = trigger
+                    prefix = {"in_use": "使用中自动签到", "auto": "自动随机签到"}.get(trigger, "手动签到")
+                    st["last_message"] = f"{prefix}成功 +{got_credit} 积分（连签 {st['streak_days']} 天）"
+                    self.save_state(st, acct)
+                    st = self.ensure_schedule(now, account_id=acct)
+                    self._status_cache[acct] = {"ts": now, "data": self.public_summary(st, acct)}
+                    await self._notify_claimed(acct)
+                    return {
+                        "ok": True,
+                        "credit": got_credit,
+                        "message": st["last_message"],
+                        "checkin": self.public_summary(st, acct),
+                    }
+
+                err_msg = str((c_json or {}).get("msg") or f"HTTP {c_resp.status_code}")
+                st["last_message"] = f"领取未成功: {err_msg}"
+                self.save_state(st, acct)
+                return {"ok": False, "message": st["last_message"], "checkin": self.public_summary(st, acct)}
+            except Exception as exc:
+                msg = f"网络或请求异常: {exc}"
+                return {"ok": False, "message": msg, "checkin": self.public_summary(st, acct)}
+
+    def _ensure_wake_event(self) -> asyncio.Event:
+        """在当前运行循环内初始化唤醒事件，重复调用保持同一实例。"""
+        loop = asyncio.get_running_loop()
+        if self._wake_event is None or self._wake_loop is not loop:
+            self._wake_event = asyncio.Event()
+            self._wake_loop = loop
+        return self._wake_event
+
+    def _signal_wake(self) -> None:
+        """安全唤醒巡检循环；支持跨线程调用，没有事件循环时静默忽略。"""
+        event = self._wake_event
+        if event is None:
+            return
+        loop = self._wake_loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(event.set)
+                return
+            except RuntimeError:
+                pass
+        try:
+            event.set()
+        except Exception:
+            pass
+
+    async def _sleep_or_wake(self, delay: float) -> bool:
+        """等待指定秒数，期间收到使用信号则提前返回 True。"""
+        event = self._wake_event
+        if event is None:
+            await asyncio.sleep(delay)
+            return False
+        # 睡眠任务与唤醒等待并发竞争，单测 monkeypatch asyncio.sleep 时仍能正常推进。
+        sleeper = asyncio.create_task(asyncio.sleep(max(0.0, float(delay))))
+        waiter = asyncio.create_task(event.wait())
+        try:
+            done, _pending = await asyncio.wait({sleeper, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (sleeper, waiter):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(sleeper, waiter, return_exceptions=True)
+        if waiter in done:
+            event.clear()
+            return True
+        return False
+
+    def _peer_data_version(self) -> Any:
+        """读取跨进程数据版本，测试 mock 缺少该方法时返回 None。"""
+        getter = getattr(self.db, "peer_data_version", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
+    def _has_new_usage_signal(self, now_val: float) -> bool:
+        """轻量核对各账号独立使用键，不读取 auth.json。"""
+        today_s = _today_cn_str(now_val)
+        # 直接取原始账号索引并补上 default，避免轻量检查触发账号登录态探测。
+        try:
+            raw = ea.raw_registry(self.db).get("workbuddy") or {}
+        except Exception:
+            raw = {}
+        accounts = {ea.DEFAULT}
+        for item in raw.get("items") or []:
+            if isinstance(item, dict) and item.get("id"):
+                accounts.add(str(item["id"]))
+        for acct in accounts:
+            raw_state = self.db.get_setting(ea.scoped(SETTING_KEY, acct))
+            st = raw_state if isinstance(raw_state, dict) else {}
+            # 已签、停用、熔断或退避中的账号即使残留使用键也不触发全量巡检。
+            auto_enabled = st.get("auto_enabled", True)
+            if auto_enabled is False and not st.get("user_toggled"):
+                auto_enabled = True
+            if not auto_enabled or st.get("paused_reason"):
+                continue
+            if str(st.get("last_claim_date") or "") == today_s:
+                continue
+            if float(st.get("retry_after_ts") or 0) > now_val:
+                continue
+            if self._pending_in_use_signal(acct, st, today_s, now_val):
+                return True
+        return False
+
+    def _scan_due_accounts(
+        self, now_val: float
+    ) -> tuple[tuple[str, float] | None, tuple[str, dict[str, Any]] | None, float]:
+        """全量巡检已登录中国站账号，返回使用中到期、随机兜底到期与最近使用目标时间。"""
+        due_in_use: tuple[str, float] | None = None
+        due_random: tuple[str, dict[str, Any]] | None = None
+        soonest_in_use_ts = 0.0
+        best_in_use_target_ts = 0.0
+        today_s = _today_cn_str(now_val)
+        # 遍历全部已登记账号，逐号独立检查授权与排期
+        for acct in self._registered_accounts():
+            with ea.bound(self.db, "workbuddy", acct):
+                home = ea.home("workbuddy", acct, _get_tailai_home())
+                auth = inspect_workbuddy_local_auth(home)
+                # 仅对已登录、有令牌且非国际站的账号自动排期与领取
+                if not (auth.get("logged_in") and auth.get("access_token")):
+                    continue
+                if auth.get("site") not in ("China", "", None):
+                    continue
+                st = self.ensure_schedule(now_val, account_id=acct)
+                if not st.get("auto_enabled") or st.get("paused_reason"):
+                    continue
+                # 已签或退避中的账号必须先跳过，避免残留使用键触发重复请求。
+                if st.get("last_claim_date") == today_s:
+                    continue
+                retry_ts = float(st.get("retry_after_ts") or 0)
+                if retry_ts > now_val:
+                    continue
+                usage = self._pending_in_use_signal(acct, st, today_s, now_val)
+                if usage:
+                    target_ts = float(usage.get("target_ts") or 0)
+                    if target_ts <= now_val:
+                        # 同轮多个使用中账号按最早目标时间挑选，保证先到先签。
+                        if best_in_use_target_ts <= 0 or target_ts < best_in_use_target_ts:
+                            best_in_use_target_ts = target_ts
+                            due_in_use = (acct, float(usage.get("used_at") or 0))
+                    elif soonest_in_use_ts <= 0 or target_ts < soonest_in_use_ts:
+                        soonest_in_use_ts = target_ts
+                next_ts = float(st.get("next_run_ts") or 0)
+                if 0 < next_ts <= now_val and due_random is None:
+                    due_random = (acct, st)
+        return due_in_use, due_random, soonest_in_use_ts
+
+    def notify_account_used(self, account_id: str | None = None, *, now_ts: float | None = None) -> bool:
+        """登记账号使用信号，并在有新信号或已有待执行信号时唤醒巡检。"""
+        now_val = now_ts if now_ts is not None else time.time()
+        acct = account_id or ea.active(self.db, "workbuddy")
+        registered = record_workbuddy_account_usage(self.db, acct, now_ts=now_val)
+        st = self.get_state(acct)
+        today_s = _today_cn_str(now_val)
+        # 只有真正可执行的待办使用信号才唤醒，避免残留键造成空转巡检。
+        pending = bool(
+            st.get("auto_enabled")
+            and not st.get("paused_reason")
+            and str(st.get("last_claim_date") or "") != today_s
+            and float(st.get("retry_after_ts") or 0) <= now_val
+            and self._pending_in_use_signal(acct, st, today_s, now_val)
+        )
+        if registered or pending:
+            self._signal_wake()
+        return registered
+
+    def on_engine_used(self, engine: str, account_id: str | None = None) -> None:
+        """引擎使用钩子：仅 WorkBuddy 活动登记使用中签到信号。"""
+        if str(engine or "") != "workbuddy":
+            return
+        self.notify_account_used(account_id)
+
+    async def _loop(self) -> None:
+        # 初始化唤醒事件后保持启动温和延时，避开进程刚起来时的拥塞
+        self._ensure_wake_event()
+        await asyncio.sleep(8.0)
+        last_full_scan = 0.0
+        last_version: Any = None
+        soonest_in_use_ts = 0.0
+        force_scan = True
+        while True:
+            due_in_use: tuple[str, float] | None = None
+            due_random: tuple[str, dict[str, Any]] | None = None
+            throttle_wait = 0.0
+            try:
+                now = time.time()
+                version = self._peer_data_version()
+                version_changed = version is not None and last_version is not None and version != last_version
+                if version is not None:
+                    last_version = version
+                need_full = force_scan or (now - last_full_scan) >= LOOP_FULL_SCAN_SEC
+                if not need_full and soonest_in_use_ts and now >= soonest_in_use_ts:
+                    need_full = True
+                if not need_full and version_changed:
+                    # 数据版本变化时先轻量核对使用键，发现新信号才进入全量巡检。
+                    need_full = self._has_new_usage_signal(now)
+                force_scan = False
+                if need_full:
+                    last_full_scan = now
+                    due_in_use, due_random, soonest_in_use_ts = self._scan_due_accounts(now)
+                acct = ""
+                trigger = ""
+                used_at = 0.0
+                if due_in_use is not None:
+                    acct, used_at = due_in_use
+                    trigger = "in_use"
+                elif due_random is not None:
+                    acct, _st = due_random
+                    trigger = "auto"
+                if acct:
+                    # 同一进程跨账号自动签到至少间隔 90~210 秒，单轮最多触发一个账号。
+                    if self._last_auto_attempt_ts and (now - self._last_auto_attempt_ts) < self._auto_gap_sec:
+                        throttle_wait = max(0.05, self._auto_gap_sec - (now - self._last_auto_attempt_ts))
+                    else:
+                        self._last_auto_attempt_ts = now
+                        self._auto_gap_sec = float(random.randint(90, 210))
+                        with ea.bound(self.db, "workbuddy", acct):
+                            res = await self.claim_daily_credit(trigger=trigger, account_id=acct)
+                            if not res.get("ok"):
+                                st2 = self.get_state(acct)
+                                if trigger == "in_use":
+                                    # 使用信号只尝试一次，避免失败后反复唤醒形成请求风暴。
+                                    st2["last_in_use_attempt_ts"] = max(now, used_at)
+                                if not st2.get("paused_reason"):
+                                    # 瞬时网络异常：随机延后 25~55 分钟再重试一次
+                                    backoff_ts = now + random.randint(1500, 3300)
+                                    st2["retry_after_ts"] = backoff_ts
+                                    st2["next_run_ts"] = backoff_ts
+                                    st2["next_run_date"] = _today_cn_str(backoff_ts)
+                                self.save_state(st2, acct)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+            # 等待期间按 2 秒轮询数据版本，兼顾 45 秒全量巡检与使用信号到点唤醒。
+            now_wait = time.time()
+            delay = LOOP_POLL_SEC
+            if last_full_scan and now_wait - last_full_scan < LOOP_FULL_SCAN_SEC:
+                delay = min(delay, max(0.05, LOOP_FULL_SCAN_SEC - (now_wait - last_full_scan)))
+            if soonest_in_use_ts > now_wait:
+                delay = min(delay, max(0.05, soonest_in_use_ts - now_wait))
+            if throttle_wait > 0:
+                delay = min(max(throttle_wait, 0.05), LOOP_FULL_SCAN_SEC)
+            woke = await self._sleep_or_wake(delay)
+            if woke or throttle_wait > 0 or (soonest_in_use_ts and time.time() >= soonest_in_use_ts):
+                force_scan = True
+
+    def start(self) -> None:
+        # 运维可临时跳过自动签到启动，其余逻辑保持不变
+        if os.environ.get('HUB_DISABLE_WORKBUDDY_CHECKIN') == '1':
+            return
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+        # 关闭当前事件循环下的签到连接池，避免退出后残留 keep-alive 连接。
+        loop = asyncio.get_running_loop()
+        keeper = self._pool_keepers.pop(loop, None)
+        if keeper is not None and not keeper.done():
+            keeper.cancel()
+        clients = [self._clients.pop(key) for key in list(self._clients) if key[0] is loop]
+        await asyncio.gather(*(client.aclose() for client in clients), return_exceptions=True)

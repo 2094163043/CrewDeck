@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..');
 const staticRoot = path.join(root, 'static');
@@ -246,6 +247,39 @@ async function startServer() {
       return new Promise(resolve => server.close(resolve));
     },
   };
+}
+
+async function verifyNativeStringRejection() {
+  const source = fs.readFileSync(path.join(staticRoot, 'src/82_native_client_bridge.js'), 'utf8');
+  const toasts = [];
+  const pickerError = 'Command tailai_open_server_picker not allowed by ACL';
+  const bridgeError = 'Command tailai_pc_bridge_status not allowed by ACL';
+  const context = {
+    window: {
+      location: { href: 'http://127.0.0.1:18880/', origin: 'http://127.0.0.1:18880', hostname: '127.0.0.1', protocol: 'http:', port: '18880' },
+      TailAINative: {
+        protocolVersion: 1, platform: 'windows', arch: 'x86_64', version: '1.0.5',
+        capabilities: { serverSwitcher: true, pcBridge: true, updater: true, notify: true, themeSync: true },
+        openServerPicker: () => Promise.reject(pickerError),
+        pcBridgeStatus: () => Promise.reject(bridgeError),
+      },
+    },
+    state: {},
+    showToast: message => toasts.push(message),
+    document: { querySelector: () => null, documentElement: { dataset: {} } },
+    URL, URLSearchParams, Promise, console,
+  };
+  vm.runInNewContext(source + '; globalThis.__nativeBridgeTest = { clientErrorMessage, handleClientAction, loadPcBridgeStatus };', context, { filename: '82_native_client_bridge.js' });
+  const bridge = context.__nativeBridgeTest;
+  await bridge.handleClientAction({ dataset: { clientAction: 'switch-server' }, disabled: false });
+  await bridge.loadPcBridgeStatus();
+  assert.ok(toasts.some(message => message.includes(pickerError)), 'openServerPicker 字符串 rejection 原样透出');
+  assert.equal(context.state.clientShellPcBridgeError, bridgeError, 'pcBridgeStatus 字符串 rejection 原样保存');
+  assert.equal(bridge.clientErrorMessage('  ACL 原因  ', '兜底'), 'ACL 原因', '字符串错误去除首尾空白');
+  assert.equal(bridge.clientErrorMessage({ message: '对象原因' }, '兜底'), '对象原因', '对象 message 优先');
+  assert.equal(bridge.clientErrorMessage({ message: ' ', error: '备用原因' }, '兜底'), '备用原因', '空 message 回退 error');
+  assert.equal(bridge.clientErrorMessage(null, '兜底'), '兜底', '无错误原因时使用兜底');
+  console.log('通过｜原生桥错误透传｜字符串 rejection 与对象错误原因');
 }
 
 function findChromium() {
@@ -517,6 +551,7 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
     await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
     await cdp.waitFor(`!document.getElementById('sidebar')?.classList.contains('is-mobile-open')`, message);
+    await cdp.waitFor(`document.getElementById('sidebar')?.getAnimations().every(animation => animation.playState === 'finished') === true`, `${message} 侧栏关闭动画结束`);
   };
   // 四个视口都在设置弹窗外实测，窄屏先展开侧栏，确保两个刷新按钮均可见。
   const originalState = await cdp.evalJs(`(() => {
@@ -540,6 +575,17 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
       const rect = button.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && rect.left >= -1 && rect.top >= -1 && rect.right <= window.innerWidth + 1 && rect.bottom <= window.innerHeight + 1;
     })()`, `${label} 侧栏刷新按钮动画完成后进入视口`);
+    await cdp.waitFor(`(() => {
+      const sidebar = document.getElementById('sidebar');
+      const button = document.getElementById('sideRefreshBtn');
+      if (!sidebar || !button) return false;
+      const rect = button.getBoundingClientRect();
+      const previous = window.__sideRefreshRectForTest;
+      window.__sideRefreshRectForTest = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+      const stable = previous && Math.abs(previous.left - rect.left) < 0.5 && Math.abs(previous.top - rect.top) < 0.5
+        && Math.abs(previous.right - rect.right) < 0.5 && Math.abs(previous.bottom - rect.bottom) < 0.5;
+      return stable && sidebar.getAnimations().every(animation => animation.playState === 'finished');
+    })()`, `${label} 侧栏动画结束且刷新按钮矩形稳定`);
   }
   if (testStandaloneRefresh) {
     await cdp.evalJs(`document.documentElement.classList.add('is-standalone')`);
@@ -618,6 +664,18 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
     if (originalState.narrow) {
       await closeMobileSidebar(`${label} 顶栏刷新前关闭移动侧栏`);
     }
+    await cdp.waitFor(`(() => {
+      const button = document.getElementById('topRefreshBtn');
+      if (!button) return false;
+      const rect = button.getBoundingClientRect();
+      const previous = window.__topRefreshRectForTest;
+      window.__topRefreshRectForTest = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+      const stable = previous && Math.abs(previous.left - rect.left) < 0.5 && Math.abs(previous.top - rect.top) < 0.5
+        && Math.abs(previous.right - rect.right) < 0.5 && Math.abs(previous.bottom - rect.bottom) < 0.5;
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return stable && button.getAnimations().every(animation => animation.playState === 'finished')
+        && Boolean(hit && (hit === button || button.contains(hit)));
+    })()`, `${label} 顶栏刷新按钮动画结束、矩形稳定且中心点可点击`);
     await cdp.click('#topRefreshBtn');
     await cdp.waitFor(`window.__reloadHookFired === 2`, `${label} 顶栏刷新触发统一刷新钩子`);
     assert.equal(await cdp.evalJs(`JSON.parse(sessionStorage.getItem('tailai_reload_draft_v1') || '{}').text`), draft, `${label} 顶栏刷新保存未发送草稿`);
@@ -637,6 +695,8 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
     await cdp.evalJs(`(() => {
       delete window.__tailaiReloadHook;
       delete window.__reloadHookFired;
+      delete window.__sideRefreshRectForTest;
+      delete window.__topRefreshRectForTest;
       document.documentElement.classList.toggle('is-standalone', ${JSON.stringify(originalState.standalone)});
       const input = document.getElementById('promptInput');
       if (input) {
@@ -824,7 +884,6 @@ async function readSelectedBar(cdp) {
       pressed: pills.filter(element => element.getAttribute('aria-pressed') === 'true').length,
       downloadUrl: download?.dataset.clientUrl || '',
       copyUrl: copy?.dataset.clientUrl || '',
-      actionCount: bar.querySelectorAll('.client-app-actions button').length,
       size: bar.querySelector('.client-app-meta span')?.textContent.trim() || '',
       mirror: bar.querySelector('.client-app-mirror')?.textContent.trim() || '',
     };
@@ -898,7 +957,6 @@ async function verifyArtifactPills(cdp, label) {
   await cdp.waitFor(`document.querySelector('.client-selected-bar')?.dataset.selectedPlatform === 'windows'`, `${label} 回到 Windows 操作条`);
   const windows = await readSelectedBar(cdp);
   assert.equal(windows.pillCount, 0, `${label} 单包平台不渲染胶囊`);
-  assert.equal(windows.actionCount, 2, `${label} Windows 有包时保留下载与复制直链两个按钮`);
   assert.ok(windows.downloadUrl.endsWith('TailAI-Setup-1.1.0.exe'), `${label} Windows 单包直链 ${windows.downloadUrl}`);
 
   await clickPlatform(cdp, 'linux');
@@ -1248,18 +1306,16 @@ async function verifyHarmonyCard(cdp, fixture, label, testFallback) {
           guideAccent: guideButton?.classList.contains('is-accent') === true,
           guideText: guideButton?.textContent.trim() || '',
           guideExpanded: guideButton?.getAttribute('aria-expanded') || '',
-          actionTexts: [...(bar?.querySelectorAll('.client-app-actions button') || [])].map(button => button.textContent.trim()),
         };
       })()`);
       assert.equal(windowsFallback.ready, true, `${label} 回退后 Windows 方卡为可用状态`);
       assert.equal(windowsFallback.unavailable, false, `${label} 回退后 Windows 方卡无待同步状态`);
       assert.equal(windowsFallback.cardStatus, '桌面直达', `${label} 回退后 Windows 方卡状态为桌面直达`);
       assert.equal(windowsFallback.version, '桌面直达', `${label} 回退后 Windows 操作条版本为桌面直达`);
-      assert.equal(windowsFallback.format, '(Edge / Chrome)', `${label} 回退后 Windows 包格式为 Edge / Chrome`);
+      assert.equal(windowsFallback.format, clientFormatByPlatform.windows, `${label} 回退后 Windows 包格式为桌面直达`);
       assert.equal(windowsFallback.downloadCount, 0, `${label} 回退后 Windows 不渲染下载按钮`);
       assert.equal(windowsFallback.guideAccent, true, `${label} 回退后 Windows 添加至桌面按钮为主操作`);
       assert.equal(windowsFallback.guideText, '添加至桌面', `${label} 回退后 Windows 添加至桌面按钮文案`);
-      assert.deepEqual(windowsFallback.actionTexts, ['添加至桌面', '复制本站地址'], `${label} 回退后 Windows 仅展示两个桌面直达按钮`);
       assert.equal(windowsFallback.guideExpanded, 'false', `${label} 回退后 Windows 指引初始收起`);
       await cdp.click('.client-selected-bar [data-client-action="pwa-guide"][data-client-platform="windows"]');
       await cdp.waitFor(`Boolean(document.querySelector('.client-harmony-guide[data-windows-guide="1"]'))`, `${label} 回退后 Windows 桌面指引展开`);
@@ -1587,6 +1643,7 @@ async function runCase(cdp, fixture, viewport, theme, nativePlatform) {
 }
 
 async function main() {
+  await verifyNativeStringRejection();
   if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
   const fixture = await startServer();
   const cdp = await launchChromium();

@@ -11,6 +11,7 @@ except ImportError:
     pwd = None
 import subprocess
 import time
+import tomllib
 from datetime import datetime, timedelta, timezone
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
@@ -705,7 +706,8 @@ def build_workbuddy_headers(auth: dict[str, Any]) -> dict[str, str]:
 
 
 def inspect_kimi_local_auth(home: Path, db: HubDatabase | None = None) -> dict[str, Any]:
-    """Inspect Kimi Code CLI OAuth credentials (~/.kimi/credentials/*.json) or configured API key."""
+    """Inspect Kimi Code CLI 2.10.0 credentials, with legacy CLI compatibility."""
+    home = Path(home)
     result: dict[str, Any] = {
         "logged_in": False,
         "mode": "",
@@ -713,45 +715,128 @@ def inspect_kimi_local_auth(home: Path, db: HubDatabase | None = None) -> dict[s
         "account": "",
         "detail": "尚未登录 Kimi Code（支持终端扫码或填入 sk-kimi- 密钥）",
     }
+    cn_base_url = "https://api.kimi.com/coding/v1"
+    global_base_url = "https://api.kimi.ai/coding/v1"
 
     if db is not None:
         kcfg = get_kimi_config(db, include_secret=True)
         k_key = str(kcfg.get("api_key") or "").strip()
         if k_key:
-            result["logged_in"] = True
-            result["mode"] = "api_key"
-            result["token"] = k_key
             masked = str(kcfg.get("masked_key") or "")
-            result["account"] = masked
-            result["detail"] = f"Kimi API Key 已就绪 ({masked})"
+            result.update(logged_in=True, mode="api_key", token=k_key, account=masked,
+                          region="mainland-cn", base_url=cn_base_url,
+                          detail=f"Kimi API Key 已就绪 ({masked})")
             return result
 
-    kimi_dir = home / ".kimi"
-    cred_candidates: list[Path] = []
-    if (kimi_dir / "credentials").exists():
-        cred_candidates.extend(sorted((kimi_dir / "credentials").glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True))
-    if kimi_dir.exists():
-        cred_candidates.extend(sorted(kimi_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True))
-
-    for fp in cred_candidates:
-        if not fp.is_file():
-            continue
+    def _mtime(path: Path) -> float:
         try:
-            jd = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            continue
-        if isinstance(jd, dict):
-            tok = str(jd.get("access_token") or jd.get("accessToken") or jd.get("api_key") or "").strip()
-            if len(tok) >= 8:
-                result["logged_in"] = True
-                result["mode"] = "oauth"
-                result["token"] = tok
-                acct = str(jd.get("email") or jd.get("user_id") or jd.get("name") or "")
-                result["account"] = acct
-                result["detail"] = "Kimi Code OAuth 已授权" + (f" ({acct})" if acct else "")
-                return result
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
 
-    return result
+    def _credential_candidates(folder: Path, preferred: str = "", *, include_root: bool = True) -> list[Path]:
+        candidates: list[Path] = []
+        credentials = folder / "credentials"
+        if credentials.is_dir():
+            candidates.extend(credentials.glob("*.json"))
+        if include_root and folder.is_dir():
+            candidates.extend(folder.glob("*.json"))
+        return sorted(
+            (path for path in candidates if path.is_file()),
+            key=lambda path: (0 if preferred and path.name == preferred else 1, -_mtime(path), path.name),
+        )
+
+    def _inspect_credentials(candidates: list[Path], *, region: str = "", base_url: str = "") -> dict[str, Any] | None:
+        for path in candidates:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or str(data.get("revoked_reason_code") or "").strip():
+                continue
+            token = str(data.get("access_token") or data.get("accessToken") or
+                        data.get("api_key") or data.get("token") or "").strip()
+            if len(token) < 8:
+                continue
+            account = str(data.get("email") or data.get("user_id") or data.get("name") or "")
+            user = data.get("user")
+            if not account and isinstance(user, dict):
+                account = str(user.get("email") or user.get("id") or user.get("name") or "")
+            found = dict(result)
+            found.update(
+                logged_in=True,
+                mode="oauth",
+                token=token,
+                account=account,
+                detail="Kimi Code OAuth 已授权" + (f" ({account})" if account else ""),
+            )
+            found_region = region or str(data.get("region") or "").strip()
+            found_base_url = base_url or str(data.get("base_url") or "").strip()
+            if found_region:
+                found["region"] = found_region
+            if found_base_url:
+                found["base_url"] = found_base_url
+            return found
+        return None
+
+    # 2.10.0 将凭据迁至 .kimi-code；region 文件决定默认站点与凭据优先级。
+    code_home = home / ".kimi-code"
+    region = "mainland-cn"
+    try:
+        raw_region = (code_home / "region").read_text(encoding="utf-8", errors="replace").strip().strip("'\"").lower()
+        if raw_region == "global":
+            region = "global"
+    except OSError:
+        pass
+    if region == "global":
+        preferred, base_url = "kimi-code-env-", global_base_url
+    else:
+        preferred, base_url = "kimi-code.json", cn_base_url
+    # global 环境凭据是带后缀的文件名，mainland 则优先精确文件名。
+    if region == "global":
+        new_candidates = _credential_candidates(code_home, include_root=False)
+        new_candidates.sort(key=lambda path: (0 if path.name.startswith(preferred) else 1, -_mtime(path), path.name))
+    else:
+        new_candidates = _credential_candidates(code_home, preferred, include_root=False)
+    found = _inspect_credentials(new_candidates, region=region, base_url=base_url)
+    if found:
+        return found
+
+    # 部分 2.10.0 配置直接使用 config.toml 中的 API Key。
+    config_file = code_home / "config.toml"
+    if config_file.is_file():
+        try:
+            with config_file.open("rb") as handle:
+                config_data = tomllib.load(handle)
+
+            def _find_api_key(value: Any) -> str:
+                if isinstance(value, dict):
+                    direct = str(value.get("api_key") or "").strip()
+                    if direct:
+                        return direct
+                    for child in value.values():
+                        nested = _find_api_key(child)
+                        if nested:
+                            return nested
+                elif isinstance(value, list):
+                    for child in value:
+                        nested = _find_api_key(child)
+                        if nested:
+                            return nested
+                return ""
+
+            config_key = _find_api_key(config_data)
+            if config_key:
+                result.update(logged_in=True, mode="api_key", token=config_key,
+                              region=region, base_url=base_url,
+                              detail="Kimi Code API Key 已配置")
+                return result
+        except (OSError, ValueError, tomllib.TOMLDecodeError):
+            pass
+
+    # 向后兼容旧版 ~/.kimi/credentials/*.json 与 ~/.kimi/*.json。
+    found = _inspect_credentials(_credential_candidates(home / ".kimi"))
+    return found or result
 
 
 def _scrub_muse_subs_usage(val: Any) -> Any:
@@ -1136,6 +1221,8 @@ def has_local_auth(home, engine):
                 return credential.is_file() and credential.stat().st_size > 0
             except OSError:
                 return False
+    if engine == 'kimi':
+        return bool(inspect_kimi_local_auth(home).get('logged_in'))
     if engine == 'droid' and all((home / '.factory' / name).is_file() for name in ('auth.v2.file', 'auth.v2.key')):
         return True
     candidates = {
@@ -1304,11 +1391,10 @@ class QuotaInspector:
         self.db = db
         from .swr import Snapshot
         self.snapshot = Snapshot('quotas', 60, db)
-        # 未显式注入签到管理器时，复用扩展注册表中登记的同一实例。
-        acct_checkin = wb_checkin
-        if acct_checkin is None and extensions is not None:
-            acct_checkin = extensions.get('account_checkin')
-        self.acct_checkin = acct_checkin
+        # 未显式注入签到管理器时，复用扩展注册表中登记的同一实例
+        if wb_checkin is None and extensions is not None:
+            wb_checkin = extensions.get('workbuddy_checkin')
+        self.wb_checkin = wb_checkin
         self.extensions = extensions
         self.remote_quota_store = ProviderRemoteQuotaStore()
         self._remote_quota_force_lock = asyncio.Lock()
@@ -1323,15 +1409,6 @@ class QuotaInspector:
         self._pool_keepers = {}
         self._claude_status = {}
         self._muse_signed_out = {}
-
-    @property
-    def wb_checkin(self) -> Any:
-        """兼容旧调用方读取签到管理器属性。"""
-        return self.acct_checkin
-
-    @wb_checkin.setter
-    def wb_checkin(self, value: Any) -> None:
-        self.acct_checkin = value
 
     def _quota_client(self, exit_id):
         loop = asyncio.get_running_loop()
@@ -2123,13 +2200,15 @@ class QuotaInspector:
 
         failure = ""
         try:
+            base_url = str(k_auth.get("base_url") or "https://api.kimi.com/coding/v1").rstrip("/")
+            quota_url = f"{base_url}/usages"
             headers = {
                 "Authorization": f"Bearer {k_auth['token']}",
                 "Accept": "application/json",
-                "User-Agent": "KimiCLI/1.51.0",
+                "User-Agent": "kimi-code-cli/2.10.0",
             }
             resp = await self._quota_request(
-                "direct", "GET", "https://api.kimi.com/coding/v1/usages", headers=headers,
+                "direct", "GET", quota_url, headers=headers,
                 timeout=httpx.Timeout(6.0, connect=3.5),
             )
             if resp.status_code != 200:
@@ -2174,6 +2253,38 @@ class QuotaInspector:
                     if rst_ts:
                         row_out["reset_at"] = rst_ts
                     return row_out
+
+                raw_usages = payload.get("usages")
+                if isinstance(raw_usages, dict):
+                    ratio_windows = (
+                        ("limit_5h", "5 小时窗口"),
+                        ("limit_7d", "7 天周限额"),
+                        ("limit_month_total", "月度总限额"),
+                        ("limit_month_code", "月度代码限额"),
+                    )
+                    for key, default_label in ratio_windows:
+                        detail = raw_usages.get(key)
+                        if not isinstance(detail, dict):
+                            continue
+                        ratio = detail.get("used_ratio")
+                        if ratio is None:
+                            row = _parse_row(detail, default_label)
+                            if row:
+                                windows.append(row)
+                            continue
+                        pct = _safe_float(ratio)
+                        if pct <= 1.0:
+                            pct *= 100.0
+                        pct = min(100.0, max(0.0, round(pct, 1)))
+                        row_out = {
+                            "label": str(detail.get("name") or detail.get("title") or detail.get("label") or default_label),
+                            "used_pct": pct,
+                        }
+                        reset_iso = str(detail.get("reset_time") or detail.get("reset_at") or
+                                        detail.get("resetAt") or detail.get("resetTime") or "")
+                        if reset_iso:
+                            row_out["reset_at_iso"] = reset_iso
+                        windows.append(row_out)
 
                 raw_limits = payload.get("limits")
                 if isinstance(raw_limits, list):
@@ -2364,12 +2475,12 @@ class QuotaInspector:
 
         async def _fetch_checkin() -> Any:
             # 仅中国站支持签到，国际站不得发起任何签到状态请求。
-            if auth["site"] != "China" or self.acct_checkin is None:
+            if auth["site"] != "China" or self.wb_checkin is None:
                 return None
             try:
-                return await self.acct_checkin.query_remote_status(force=force)
+                return await self.wb_checkin.query_remote_status(force=force)
             except Exception:
-                return self.acct_checkin.public_summary()
+                return self.wb_checkin.public_summary()
 
         fetch_errors: dict[str, str] = {}
 

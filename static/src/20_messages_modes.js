@@ -1312,6 +1312,8 @@
     const start=positive(msg.created_at);
     return positive(msg.done_at)||(start?start+positive(msg.duration_ms)/1000:0);
   }
+  // 右侧轮次导航条仅长对话展示：少于该条数（约 3 轮）时完全隐藏，避免短对话被悬浮条推歪
+  const MSG_NAV_MIN_MESSAGES=6;
   const msgNavState={bound:false,scope:null,rows:[],filter:'all',query:'',current:-1,dirty:false,layoutDirty:true,cachedTop:0,frame:0,lock:null};
   function scheduleMsgNav(dirty=false, relayout=false){
     const nav=msgNavState;if(!nav.bound)return;
@@ -1403,8 +1405,10 @@
   function paintMsgNav(){
     const nav=msgNavState,root=$('msgNav'),panel=$('msgNavPanel'),sc=$('chatScroll');
     const scope=JSON.stringify([state.activeThreadId,state.activePcSessionId]);
-    if(nav.scope!==scope||!state.messages.length){nav.scope=scope;nav.filter='all';nav.query=$('msgNavSearch').value='';panel.hidden=true;nav.lock=null;nav.dirty=true;nav.layoutDirty=true;}
-    const shouldHide=!state.messages.length;
+    const tooShort=state.messages.length<MSG_NAV_MIN_MESSAGES;
+    if(nav.scope!==scope||!state.messages.length||tooShort){nav.scope=scope;nav.filter='all';nav.query=$('msgNavSearch').value='';panel.hidden=true;nav.lock=null;nav.dirty=true;nav.layoutDirty=true;}
+    // 隐藏与否只看会话总消息数；「仅看我」或搜索过滤导致行数变少不影响导航条显示
+    const shouldHide=tooShort;
     if(root.hidden!==shouldHide){root.hidden=shouldHide;if(!shouldHide)nav.layoutDirty=true;}
     if(shouldHide){nav.rows=[];nav.current=-1;navPreview(null);return;}
     if(nav.dirty){
@@ -1531,6 +1535,28 @@
     const hasBody = Boolean(String(body || '').trim());
     const bodyGrowAt = positive(msg._lastBodyGrowAt);
     const bodyJustGrew = hasBody && (bodyGrowAt > 0 ? (now - bodyGrowAt < 8000) : (!events.length && !segmentTraceItems(sm).length && (lastProgressAt > 0 ? now - lastProgressAt < 8000 : true)));
+    // 静默残留双保险：后端 silence_watchdog 警示，或正文已输出且前端自计 idle 达 3 分钟（复用 1s 心跳实时条路径，不新增定时器）。
+    const sw = msg.stage_metrics?.silence_watchdog ?? sm?.silence_watchdog;
+    const swState = String(sw?.state || '');
+    const idleMs = lastProgressAt > 0 ? Math.max(0, now - lastProgressAt) : 0;
+    const serverIdleMs = sw?.idle_sec ? Number(sw.idle_sec) * 1000 : 0;
+    const lastSilenceTool = events.at(-1)?.tool;
+    // schedule 定时等待豁免：最新工具为 schedule 类且正在等待或刚触发定时休眠，不算残留。
+    const scheduleWaiting = Boolean(lastSilenceTool && /schedule/i.test(toolName(lastSilenceTool)) && (lastSilenceTool.status === 'running' || /wait|sleep|timer|等待|休眠|定时/i.test(`${toolText(lastSilenceTool.detail)} ${toolResult(lastSilenceTool.output)}`)));
+    const silenceFront = hasBody && !bodyJustGrew && !scheduleWaiting && idleMs >= 180000;
+    if (!scheduleWaiting && (swState === 'warning' || silenceFront)) {
+      const rawMins = Math.floor(Math.max(idleMs, serverIdleMs) / 60000);
+      const mins = (silenceFront || rawMins >= 3) ? Math.max(3, rawMins) : Math.max(1, rawMins);
+      return {
+        tone: 'silence',
+        label: `正文已输出 · 已静默 ${mins} 分钟，疑似残留后台进程`,
+        showStopAction: Boolean(!state.activePcSessionId),
+        showIdle: true,
+        idleThresholdSec: 10,
+        startedAtMs,
+        lastProgressAt,
+      };
+    }
     if (livePhase === 'connecting' && !hasBody && !events.length) {
       return {
         tone: 'wait',
@@ -1605,7 +1631,8 @@
     };
   }
   function liveStatusSignature(model) {
-    return `${model.tone}|${model.label}|${model.showIdle ? 1 : 0}|${model.idleThresholdSec || 10}|${model.lastProgressAt > 0 ? 1 : 0}`;
+    // silence 分钟数变化体现在 label；showStopAction 变化（如进入 PC 会话）也必须实时刷新 DOM。
+    return `${model.tone}|${model.label}|${model.showIdle ? 1 : 0}|${model.idleThresholdSec || 10}|${model.lastProgressAt > 0 ? 1 : 0}|${model.showStopAction ? 1 : 0}`;
   }
   function renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ) {
     if (msg.status !== 'streaming') return '';
@@ -1623,7 +1650,9 @@
     const idleSec = model.showIdle && model.lastProgressAt > 0 ? Math.max(0, Math.floor((now - model.lastProgressAt) / 1000)) : 0;
     const threshold = model.idleThresholdSec || 10;
     const idleText = idleSec >= threshold ? `距上次进展 ${fmtZhDuration(idleSec * 1000, { integerUnderMin: true })}` : '';
-    return `<div class="turn-live-bar is-${escapeHtml(model.tone)}" role="status" aria-live="polite" data-live-status-bar="1" data-live-tone="${escapeHtml(model.tone)}" data-live-started="${model.startedAtMs || ''}" data-live-progress="${model.lastProgressAt || ''}" data-live-show-idle="${model.showIdle ? '1' : '0'}" data-live-idle-threshold="${threshold}"><i class="turn-live-dot" aria-hidden="true"></i><span class="turn-live-label" title="${escapeHtml(model.label)}">${escapeHtml(model.label)}</span><span class="turn-live-meta mono"><span class="turn-live-elapsed" data-live-bar-elapsed="1">已用 ${escapeHtml(elapsedZh)}</span><span class="turn-live-idle" data-live-bar-idle="1"${idleText ? '' : ' hidden'}>${idleText ? ` · ${escapeHtml(idleText)}` : ''}</span></span></div>`;
+    // 静默残留告警附带快捷「结束本轮」按钮，复用既有 stopActiveRun 委托。
+    const stopBtn = model.showStopAction ? `<button type="button" class="turn-live-stop-btn" data-stop-silence="1">结束本轮</button>` : '';
+    return `<div class="turn-live-bar is-${escapeHtml(model.tone)}" role="status" aria-live="polite" data-live-status-bar="1" data-live-tone="${escapeHtml(model.tone)}" data-live-started="${model.startedAtMs || ''}" data-live-progress="${model.lastProgressAt || ''}" data-live-show-idle="${model.showIdle ? '1' : '0'}" data-live-idle-threshold="${threshold}"><i class="turn-live-dot" aria-hidden="true"></i><span class="turn-live-label" title="${escapeHtml(model.label)}">${escapeHtml(model.label)}</span><span class="turn-live-meta mono"><span class="turn-live-elapsed" data-live-bar-elapsed="1">已用 ${escapeHtml(elapsedZh)}</span><span class="turn-live-idle" data-live-bar-idle="1"${idleText ? '' : ' hidden'}>${idleText ? ` · ${escapeHtml(idleText)}` : ''}</span></span>${stopBtn}</div>`;
   }
   function updateStreamingLiveBarSlot(node, msg, parsed, body, index) {
     const slot = node?.querySelector?.('[data-live-status-slot="1"]');
@@ -1714,11 +1743,11 @@
     const trace=`<div class="trace-block ${timeline||stepsCard?'':'is-only-thinking'}">${live?(traceItems.length?'':stepsCard+timeline):`${stepsCard}${timeline}${stages}${execution}`}</div>`;
     const hasWorklog = segments.some(seg => seg.type === 'worklog');
     const folded=msg.status==='done' && Boolean(stages||hasWorklog||timeline||stepsCard||execution);
-    // 自动切号提示条：优先读原始 stage_metrics，避免裁剪后的阶段指标丢失切号记录
+    // 账号切换提示条：优先读原始 stage_metrics，避免裁剪后的阶段指标丢失切换记录。
     const rawSwitches=msg.stage_metrics?.account_switches??sm.account_switches;
     const switches=Array.isArray(rawSwitches)?rawSwitches:[];
     const lastSw=switches[switches.length-1];
-    const switchBanner=switches.length?`<div class="account-switch-divider" data-account-switch-banner="1"><span>${lastSw.trigger==='expiring_credits'?`⇄ 优先消耗即将到期积分，已由「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:lastSw.trigger==='agy_verification_required'?`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」触发二次核验拦截，已自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」额度已用完，已自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`}${switches.length>1?`（共切换 ${switches.length} 次）`:''}</span></div>`:'';
+    const switchBanner=switches.length?`<div class="account-switch-divider" data-account-switch-banner="1"><span>${lastSw.trigger==='expiring_credits'?`⇄ 优先消耗即将到期积分，已由「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」切换至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:lastSw.trigger==='agy_verification_required'?`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」触发二次核验拦截，已切换至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」已切换至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`}${switches.length>1?`（共切换 ${switches.length} 次）`:''}</span></div>`:'';
     // 引擎压档/调整思考深度提示：底层实际生效深度与请求不一致时给出轻提示，避免静默降级不可见。
     const rawEffAdj=msg.stage_metrics?.effort_adjustment??sm.effort_adjustment;
     const effortAdjustBanner=(rawEffAdj && rawEffAdj.requested && rawEffAdj.effective && rawEffAdj.requested!==rawEffAdj.effective)
@@ -1976,7 +2005,7 @@
       // 纯计时秒数交给头部普通刷新，留在快速签名里会每秒击穿正文柔焦。
       const elapsed=null;
       const statusDetail=status==='error'?(run.error_text||''):queuedRunHint(run,status);
-      // 账户解析结果与落库字段一并入签名，自动切号或账户回填时触发卡片头部增量刷新。
+      // 账户解析结果与落库字段一并入签名，账号切换或账户回填时触发卡片头部增量刷新。
       const acct=subagentAccountInfo(run);
       return [run.id, run.model, status, run.tool_count, run.child_count, run.round_index, run.task_kind, statusDetail, elapsed, run.activity_kind || '', run.activity_text || '',
         acct?.id || '', acct?.label || '', run.stage_metrics?.account_id || '', run.stage_metrics?.account_label || '',
@@ -2635,7 +2664,11 @@
       default_subagent_account_locked:accountLocked || Boolean(target?.account),
       delegate_max_parallel:delegateMaxParallel(prefs.delegate_max_parallel),subagent_lock_wait_sec:subagentLockWait(prefs.subagent_lock_wait_sec),
       subagent_step_timeout:runtimePref('subagent_step_timeout'),subagent_verify_rounds:runtimePref('subagent_verify_rounds'),
-      delegate_review_rounds:runtimePref('delegate_review_rounds'),default_subagent_timeout:runtimePref('default_subagent_timeout')};
+      delegate_review_rounds:runtimePref('delegate_review_rounds'),default_subagent_timeout:runtimePref('default_subagent_timeout'),
+      // 高门槛顾问位：随发送选项整包透传，后端 _sanitize_ui_prefs 按同名键接线。
+      // 顾问位缺省关闭、引擎缺省随推荐（空串）。
+      advisor_enabled:prefs.advisor_enabled===true,
+      advisor_harness:String(prefs.advisor_harness||''),advisor_gate_limit:advisorGateLimit(prefs.advisor_gate_limit)};
     // 本会话覆盖优先于全局默认，且只影响选项计算，不回写 state.uiPrefs。
     const ov=!ignoreThreadOverride && typeof getThreadSubagentOverride==='function'?getThreadSubagentOverride(thread?.id || activeThreadOverrideKey(), thread):null;
     if(ov?.harness){
@@ -2671,6 +2704,8 @@
     return n<=1?1:n===2?2:4;
   }
   function subagentLockWait(value){return Math.max(30,Math.min(300,runtimeInteger(value,180)));}
+  // 高门槛顾问位 5 小时自动关口上限：缺省 3 次，非整数或越界一律收敛回 1~10。
+  function advisorGateLimit(value){return Math.max(1,Math.min(10,runtimeInteger(value,3)));}
   function syncModeChip() {
     const mode=state.permissionMode, chip=$('modeChipBtn');
     const {default_subagent:id,default_subagent_account:account,default_subagent_account_locked:accountLocked,
@@ -2917,7 +2952,8 @@
     const hiddenCount=rows.length-visible.length;
     const selected=rows.find(item=>item.id===id)||spec,exit=state.exits.find(item=>item.id===(selected.default_exit||spec.default_exit));
     const accounts=renderCliAccountChoices(id,effectiveAccount,'subagent-account',{expanded:Boolean(modeMenu.accountPickerOpen),lockedAccount:lockInfo.account,lockSource:lockInfo.source});
-    const btn=(key,value,text,on)=>`<button type="button" data-${key}="${escapeHtml(String(value))}" aria-pressed="${!!on}">${text}</button>`;
+    // title 为可选说明文案：eco-box 新开关用它承载配额联动/顾问位语义，不新增样式类。
+    const btn=(key,value,text,on,title)=>`<button type="button" data-${key}="${escapeHtml(String(value))}" aria-pressed="${!!on}"${title?` title="${escapeHtml(title)}"`:''}>${text}</button>`;
     const summary=(label,value)=>`<div><span>${label}</span><b title="${escapeHtml(value)}">${escapeHtml(value)}</b></div>`;
     // WorkBuddy 的 tag 本身就是倍率文案，与提取出的 rate 重复时只保留一条倍率。
     const modelBadges=item=>{
@@ -2926,34 +2962,46 @@
       return `${!rateTag&&tag?`<small>${escapeHtml(tag)}</small> `:''}${rate?`<small class="mono">${escapeHtml(rate)}</small>`:''}`.trim();
     };
     const prefs=state.uiPrefs,ecoOpen=pop.querySelector('.mode-eco-box')?.open;
-    const toggle=(key,label)=>btn('toggle-pref',key,(prefs[key]!==false?'✓ ':'')+label,prefs[key]!==false);
+    // 开关默认值语义：defaultsOn 的键缺省视为开（仅显式 false 为关）；默认关闭的高门槛顾问位仅显式 true 视为开。
+    const toggle=(key,label,desc,defaultsOn=true)=>{const on=defaultsOn?prefs[key]!==false:prefs[key]===true;
+      return btn('toggle-pref',key,(on?'✓ ':'')+label,on,desc);};
     const stepTimeout=runtimePref('subagent_step_timeout'),verifyRounds=runtimePref('subagent_verify_rounds'),directFiles=runtimePref('delegate_direct_max_files');
     const runtimeInput=(key,label,unit)=>{
       const [low,high]=state.subagentRuntimeLimits?.[key] || (key==='default_subagent_timeout'?[180,1800]:[60,600]);const value=runtimePref(key);
       return `<label class="mode-runtime-input"><span>${label}</span><input class="clean-input" type="number" inputmode="numeric" min="${low}" max="${high}" step="10" data-runtime-input="${key}" value="${value??''}" aria-label="${label}"><small>${unit}</small></label>`;
     };
-    const customized=SUBAGENT_RUNTIME_KEYS.some(key=>Number.isInteger(prefs[key]))||prefs.subagent_escalate_effort===false;
+    // 高门槛顾问位配置行：advisor_harness 空串表示未指定、随推荐引擎；5h 关口上限缺省 3 次、范围 1~10。
+    // 仅在 advisor_enabled 开启时渲染，且整体位于默认折叠的 eco-box 内，不增加浮层初始高度。
+    const advisorEnabled=prefs.advisor_enabled===true,advisorHarness=String(prefs.advisor_harness||''),advisorGate=advisorGateLimit(prefs.advisor_gate_limit);
+    const advisorHarnessOptions=[['','随推荐'],['claude','Claude'],['agy','AGY'],['codex','Codex'],['droid','Droid'],['pi','Pi'],['custom','自定义']];
+    // 顾问引擎胶囊组沿用 mode-efforts 单选样式（测试契约钉死该模板前缀）；外层在渲染时包 mode-advisor-box 分层收纳胶囊组与 5h 关口上限。
+    const advisorRow=advisorEnabled?`<div class="mode-efforts">${advisorHarnessOptions.map(([value,text])=>btn('advisor-harness',value,text,advisorHarness===value)).join('')}</div>`:'';
+    const customized=SUBAGENT_RUNTIME_KEYS.some(key=>Number.isInteger(prefs[key]))||prefs.subagent_escalate_effort===false
+      // 新偏好偏离出厂默认同样点亮「恢复默认」。
+      ||prefs.advisor_enabled===true||Boolean(prefs.advisor_harness)
+      ||(Number.isInteger(prefs.advisor_gate_limit)&&prefs.advisor_gate_limit!==3);
     modeMenu.renderedMode=mode;modeMenu.groups=groups;modeMenu.group=group;modeMenu.tab='subagent';
     const footerHtml=hiddenCount
       ? `<footer><span>已隐藏 ${hiddenCount} 个未登录项</span><button type="button" data-all>临时展开</button><button type="button" data-settings="auth">去授权</button></footer>`
       : `<footer><button type="button" class="is-full" data-settings="auth">管理模型与账号 →</button></footer>`;
     const headerState=JSON.stringify([mode,state.selectedEngine,state.selectedModel,state.selectedEffort,subagentSummary,threadScoped,nativeOrch?.label||'']);
     const markup=`<div class="mode-subagent-content">
-      <div class="mode-scope-row"><span class="mode-scope-lbl">生效范围</span><div class="mode-scope-bar" role="group" aria-label="子代理作用域">${btn('subagent-scope','global','全局默认',scope==='global')}${btn('subagent-scope','thread','仅本会话',scope==='thread')}</div>${threadScoped?'<button type="button" class="mode-scope-reset" data-clear-thread-subagent>恢复默认</button>':''}</div><div class="model-tabs">${visible.map(item=>btn('harness',item.id,`<i class="live-dot ${ready(item)?'is-ok':'is-warn'}"></i>${escapeHtml(agentName(item.id))}`,item.id===id)).join('')}</div>
+      <div class="mode-scope-row"><span class="mode-scope-lbl">生效范围</span><div class="mode-scope-bar" data-mc-slider-key="subagent-scope" role="group" aria-label="子代理作用域">${btn('subagent-scope','global','全局默认',scope==='global')}${btn('subagent-scope','thread','仅本会话',scope==='thread')}</div>${threadScoped?'<button type="button" class="mode-scope-reset" data-clear-thread-subagent>恢复默认</button>':''}</div><div class="model-tabs" data-mc-slider-key="subagent-harness-tabs">${visible.map(item=>btn('harness',item.id,`<i class="live-dot ${ready(item)?'is-ok':'is-warn'}"></i>${escapeHtml(agentName(item.id))}`,item.id===id)).join('')}</div>
       ${accounts}
       ${!ready(selected) && !gatewayAccountBinding(id,effectiveAccount)?'<p>尚未授权或配置密钥 <button type="button" data-settings="auth">去授权</button></p>':''}
-      <div class="model-depth-bar mode-depth-bar" role="group" aria-label="思考深度"><span class="model-depth-lbl">思考</span>${group?.options.some(opt=>opt.level)?`<div class="mode-efforts">${group.options.map((opt,index)=>btn('level',index,depthName(opt.level)||'默认',group.grouped?opt.id===model:opt.level===effort)).join('')}</div>`:'<small class="mode-depth-fixed">该模型固定深度</small>'}</div>
+      <div class="model-depth-bar mode-depth-bar" role="group" aria-label="思考深度"><span class="model-depth-lbl">思考</span>${group?.options.some(opt=>opt.level)?`<div class="mode-efforts" data-mc-slider-key="subagent-depth">${group.options.map((opt,index)=>btn('level',index,depthName(opt.level)||'默认',group.grouped?opt.id===model:opt.level===effort)).join('')}</div>`:'<small class="mode-depth-fixed">该模型固定深度</small>'}</div>
       ${groups.length>8?'<input class="clean-input" data-filter aria-label="搜索子代理模型" placeholder="搜索模型">':''}<div class="mode-models">${groups.map((item,index)=>{const badges=modelBadges(item),title=String(item.tag||item.id||'');return `<button type="button" data-model="${index}" aria-pressed="${item===group}"${title?` title="${escapeHtml(title)}"`:''}><span>${escapeHtml(item.label)}${badges?' '+badges:''}</span><b>${item===group?'✓':''}</b></button>`;}).join('')}</div>
       <details class="mode-manual"><summary>手动输入模型 ID</summary><form><input class="clean-input" name="model" maxlength="160" required placeholder="例如 gpt-5.4 / gemini-2.5-pro" aria-label="模型 ID"><button type="submit">使用</button></form></details>
-      <div class="mode-runtime-grid"><div class="mode-runtime is-wide"><strong>单步超时</strong><div class="mode-timeout-group">${[60,120,180,300,600].map(sec=>btn('step-timeout',sec,sec/60+'m',stepTimeout===sec)).join('')}</div></div>
-      <div class="mode-runtime is-wide"><strong>整单上限</strong><div class="mode-timeout-group">${[300,600,900,1200,1800].map(sec=>btn('timeout',sec,sec/60+'m',timeout===sec)).join('')}</div></div>
-      <div class="mode-runtime"><strong>验收复审</strong><div class="mode-timeout-group">${[[0,'关'],[1,'1 轮'],[2,'2 轮'],[3,'3 轮']].map(([n,label])=>btn('verify-rounds',n,label,verifyRounds===n)).join('')}</div></div>
-      <div class="mode-runtime"><strong>小单直做</strong><div class="mode-timeout-group">${[[0,'关'],[1,'1 文件'],[2,'2 文件'],[3,'3 文件']].map(([n,label])=>btn('direct-files',n,label,directFiles===n)).join('')}</div></div>
-      <div class="mode-runtime"><strong>主审打回</strong><div class="mode-timeout-group">${[1,2,3].map(n=>btn('review-rounds',n,n+' 轮',rounds===n)).join('')}</div></div>
-      <div class="mode-runtime"><strong>等锁超时</strong><div class="mode-timeout-group">${[60,120,180,300].map(sec=>btn('lock-wait',sec,sec/60+'m',lockWait===sec)).join('')}</div></div>
-      <div class="mode-runtime is-wide"><strong>并行拆分</strong><div class="mode-timeout-group">${[[1,'串行'],[2,'2 路'],[4,'积极 4 路']].map(([n,label])=>btn('delegate-parallel',n,label,parallel===n)).join('')}</div></div></div>
+      <div class="mode-runtime-grid"><div class="mode-runtime is-wide"><strong>单步超时</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-step-timeout">${[60,120,180,300,600].map(sec=>btn('step-timeout',sec,sec/60+'m',stepTimeout===sec)).join('')}</div></div>
+      <div class="mode-runtime is-wide"><strong>整单上限</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-timeout">${[300,600,900,1200,1500,1800].map(sec=>btn('timeout',sec,sec/60+'m',timeout===sec)).join('')}</div></div>
+      <div class="mode-runtime"><strong>验收复审</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-verify-rounds">${[[0,'关'],[1,'1 轮'],[2,'2 轮'],[3,'3 轮']].map(([n,label])=>btn('verify-rounds',n,label,verifyRounds===n)).join('')}</div></div>
+      <div class="mode-runtime"><strong>小单直做</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-direct-files">${[[0,'关'],[1,'1 文件'],[2,'2 文件'],[3,'3 文件']].map(([n,label])=>btn('direct-files',n,label,directFiles===n)).join('')}</div></div>
+      <div class="mode-runtime"><strong>主审打回</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-review-rounds">${[1,2,3].map(n=>btn('review-rounds',n,n+' 轮',rounds===n)).join('')}</div></div>
+      <div class="mode-runtime"><strong>等锁超时</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-lock-wait">${[60,120,180,300].map(sec=>btn('lock-wait',sec,sec/60+'m',lockWait===sec)).join('')}</div></div>
+      <div class="mode-runtime is-wide"><strong>并行拆分</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-delegate-parallel">${[[1,'串行'],[2,'2 路'],[4,'积极 4 路']].map(([n,label])=>btn('delegate-parallel',n,label,parallel===n)).join('')}</div></div></div>
       <details class="mode-manual mode-eco-box"${ecoOpen?' open':''}><summary>验收与升档</summary>
-        <div class="mode-efforts">${toggle('subagent_escalate_effort','打回自动升档')}${toggle('agy_native_orchestrator','AGY 原生编排')}</div>
+        <div class="mode-toggle-group" data-mc-no-slider role="group" aria-label="验收与升档开关">${toggle('subagent_escalate_effort','打回自动升档')}${toggle('agy_native_orchestrator','AGY 原生编排')}${toggle('advisor_enabled','高门槛顾问位','仅视觉定调/架构分叉/2轮打回仲裁，<=3KB纯文本',false)}</div>
+        ${advisorRow?`<div class="mode-advisor-box"><div class="mode-advisor-head"><span>顾问引擎</span>${advisorRow}</div><div class="mode-advisor-gate"><label class="mode-runtime-input"><span>5h 关口上限</span><input class="clean-input" type="number" inputmode="numeric" min="1" max="10" step="1" data-advisor-gate-input value="${advisorGate}" aria-label="顾问5小时关口上限"><small>次</small></label></div></div>`:''}
         <div class="mode-runtime-inputs">${runtimeInput('subagent_step_timeout','单步超时','秒')}${runtimeInput('default_subagent_timeout','整单上限','秒')}</div>
         <p>有输出或工具完成即重置单步计时，仅当某步或运行中工具静默超过单步超时、或总耗时达到整单上限时终止。附带验收条件时，交卷后自动执行客观命令与同侧只读盲审，未通过则在子代理侧原地整改并按需升档。AGY 同账号 Neon/Carbon + Hydrogen 自动直通原生 Orchestrator。</p>
         <button type="button" class="mode-runtime-reset" data-runtime-reset${customized?'':' disabled'}>恢复默认</button></details>
@@ -3076,11 +3124,17 @@
         commitSubagent(id,opt.id,group.grouped?'':opt.level,currentOpt.default_subagent_account);
         pop.querySelector('[data-level][aria-pressed="true"]')?.focus?.({preventScroll:true});
       }
-      else if(['subagent_escalate_effort','agy_native_orchestrator'].includes(data.togglePref)){
-        saveUiPrefs({[data.togglePref]:state.uiPrefs[data.togglePref]===false});syncModeChip();renderModePopover();
+      else if(['subagent_escalate_effort','agy_native_orchestrator','advisor_enabled'].includes(data.togglePref)){
+        // 打回升档与原生编排默认开启，沿用「仅显式 false 为关」翻转；高门槛顾问位默认关闭，按「仅显式 true 为开」翻转。
+        const on=data.togglePref==='advisor_enabled'?state.uiPrefs[data.togglePref]!==true:state.uiPrefs[data.togglePref]===false;
+        saveUiPrefs({[data.togglePref]:on});syncModeChip();renderModePopover();
+      }else if(data.advisorHarness!==undefined){
+        // 顾问引擎胶囊：点击即切换目标引擎，选回「随推荐」清空为未指定（advisor_harness 默认 ''）。
+        setRuntimePref({advisor_harness:String(data.advisorHarness||'')},'advisor-harness');
       }else if(data.runtimeReset!==undefined){
-        // 置 null 交给后端删除对应键，回落出厂默认值；升档开关默认开启。
-        setRuntimePref({...Object.fromEntries(SUBAGENT_RUNTIME_KEYS.map(key=>[key,null])),subagent_escalate_effort:true},'step-timeout');
+        // 置 null 交给后端删除对应键，回落出厂默认值；升档默认开启，顾问位默认关闭、引擎随推荐、关口上限 3。
+        setRuntimePref({...Object.fromEntries(SUBAGENT_RUNTIME_KEYS.map(key=>[key,null])),subagent_escalate_effort:true,
+          advisor_enabled:false,advisor_harness:null,advisor_gate_limit:null},'step-timeout');
         showToast('子代理运行参数已恢复默认');
       }
       else if(data.stepTimeout)setRuntimePref({subagent_step_timeout:Number(data.stepTimeout)},'step-timeout');
@@ -3094,6 +3148,12 @@
       else if(data.settings){closeModePopover();openSettingsSheet(data.settings);}
     });
     pop.addEventListener('change',event=>{
+      // 高门槛顾问位 5h 关口上限：1~10 越界收敛，空值/非法输入置 null 回落默认 3（由后端删键）。
+      if(modeMenu && event.target?.dataset?.advisorGateInput!==undefined){
+        const raw=String(event.target.value).trim(),value=Math.round(Number(raw));
+        saveUiPrefs({advisor_gate_limit:raw&&Number.isFinite(value)?Math.max(1,Math.min(10,value)):null});
+        syncModeChip();renderModePopover();return;
+      }
       const key=event.target?.dataset?.runtimeInput;if(!key||!modeMenu)return;
       const [low,high]=state.subagentRuntimeLimits?.[key] || (key==='default_subagent_timeout'?[180,1800]:[60,600]);
       let value=Math.round(Number(event.target.value));
@@ -3116,6 +3176,8 @@
   }
   let sheetFocusReturn = null;
   function openSheet(title, html, wide = false) {
+    const wasClosed = Boolean($('sheetOverlay')?.hidden);
+    const wasOpen = !wasClosed;
     closeMeter();
     // 打开新面板前清理可能残留的未保存确认层，避免遮挡新内容
     $('settingsUnsavedDialog')?.remove();
@@ -3125,6 +3187,9 @@
     $('sheetPanel').classList.toggle('is-wide', Boolean(wide));
     $('sheetBody').innerHTML = html;
     $('sheetOverlay').hidden = false;
+    // 弹窗状态变化与新内容滑块发现必须同帧联动，精简环境缺失底座时静默降级。
+    window.TailMotion?.onSheetStateChange?.(true,{wasClosed});
+    window.TailMotion?.syncSliders?.(true);
     $('sheetBody').scrollTop = 0;
     requestAnimationFrame(() => {
       // 将初始焦点交给面板容器本身，避免右上角关闭按钮 × 被套上刺眼的蓝色焦点框。
@@ -3141,6 +3206,7 @@
     // 关闭面板时同步移除未保存确认层
     $('settingsUnsavedDialog')?.remove();
     $('sheetOverlay').hidden = true;
+    window.TailMotion?.onSheetStateChange?.(false);
     $('sheetPanel').classList.toggle('is-wide', false);
     $('sheetPanel').classList.toggle('is-settings', false);
     if (wasOpen && sheetFocusReturn && sheetFocusReturn.isConnected) sheetFocusReturn.focus();

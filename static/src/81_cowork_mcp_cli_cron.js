@@ -46,6 +46,28 @@
     return field;
   }
 
+  // 骨架占位样式：模块内注入一次，固定加载态最小高度，消除窄白框突跳。
+  function ensureSkeletonStyles() {
+    if (qs('#coworkSkeletonStyles') || !document.head) return;
+    const style = el('style', '', `
+.cowork-skeleton-box{display:grid;gap:10px;min-height:220px;align-content:start;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--surface-soft)}
+.cowork-skeleton-line{display:block;height:14px;border-radius:7px;background:color-mix(in srgb,var(--ink-3) 18%,transparent)}
+.cowork-skeleton-line.is-wide{width:72%}
+.cowork-skeleton-text{color:var(--ink-3);font-size:12.5px}
+`);
+    style.id = 'coworkSkeletonStyles';
+    document.head.appendChild(style);
+  }
+
+  // 统一的三条柔和骨架条加载态 HTML（保留「加载中…」文字）。
+  function skeletonBoxHtml(text) {
+    return '<div class="cowork-skeleton-box">' +
+      '<span class="cowork-skeleton-line"></span>' +
+      '<span class="cowork-skeleton-line is-wide"></span>' +
+      '<span class="cowork-skeleton-line"></span>' +
+      '<span class="cowork-skeleton-text">' + text + '</span></div>';
+  }
+
   // 统一的两列表单网格
   function makeFormGrid(cls) {
     return el('div', cls || 'mcp-form-grid');
@@ -93,7 +115,7 @@
     agy: 'AGY', codex: 'Codex', droid: 'Droid', pi: 'Pi', claude: 'Claude',
     gemini: 'Gemini', kimi: 'Kimi', workbuddy: 'WorkBuddy'
   };
-  const discoveredCliCache = { items: [], custom_clis: [] };
+  const discoveredCliCache = { items: [], custom_clis: [], acp_registry: null };
 
   function setMcpButtonBusy(button, busy, pendingText) {
     if (!button) return;
@@ -134,8 +156,13 @@
 
   // ===== 1. MCP 配置中心 =====
   async function openMcpCenterSheet(opts = {}) {
-    openSheet('MCP 配置中心', '<div class="mcp-loading">加载中…</div>', true);
+    ensureSkeletonStyles();
+    openSheet('MCP 配置中心', skeletonBoxHtml('加载中…'), true);
+    // 初始骨架直接内嵌扩展中心导航，切到 MCP 时不再闪断顶部 4 页签。
     const body = qs('#sheetBody');
+    if (body && typeof window.renderExtensionsHubNav === 'function') {
+      body.insertBefore(window.renderExtensionsHubNav('mcp', '统一维护 MCP 服务、在线市场模板与多端 CLI 同步'), body.firstChild);
+    }
     const options = opts && typeof opts === 'object' ? opts : {};
     const ui = {
       subTab: options.subTab === 'market' ? 'market' : 'local',
@@ -358,7 +385,12 @@
           const imported = hostedIds.has(item.id);
           const card = el('div', 'card is-detected mcp-detected-card');
           const head = el('div', 'card-head');
-          head.innerHTML = `<strong>${escapeHtml(item.name || item.id)}</strong><span class="mono">${escapeHtml(item.id)}</span>` +
+          // 名称与 ID（去空白后）相同时不再左右重复展示 mono ID，仅不同时输出辅助标识。
+          const displayName = String(item.name || item.id || '').trim();
+          const displayId = String(item.id || '').trim();
+          const showAuxId = displayId && displayName !== displayId;
+          head.innerHTML = `<strong>${escapeHtml(displayName)}</strong>` +
+            (showAuxId ? `<span class="mono">${escapeHtml(displayId)}</span>` : '') +
             `<span class="badge">${escapeHtml(item.transport || '')}</span>`;
           item.sources.forEach((source) => head.appendChild(el('span', 'badge is-source', source)));
           if (imported) head.appendChild(el('span', 'badge is-imported', '已导入'));
@@ -557,21 +589,90 @@
     await refresh();
   }
 
+  // 目录项与 bootstrap 的扩展引擎共用同一份启用状态，切换后无需整页刷新。
+  function discoveryRows(discovery) {
+    return [
+      ...(Array.isArray(discovery?.items) ? discovery.items : []),
+      ...(Array.isArray(discovery?.custom_clis) ? discovery.custom_clis : [])
+    ].filter((row) => row && typeof row === 'object');
+  }
+
+  function syncDiscoveredEngines(discovery) {
+    state.discoveredEngines = discoveryRows(discovery)
+      .filter((row) => row.tier !== 'core' && row.enabled !== false && row.installed !== false)
+      .map((row) => ({
+        engine_id: 'ext:' + String(row.engine_id || row.id || '').replace(/^ext:/, ''),
+        id: String(row.engine_id || row.id || '').replace(/^ext:/, ''),
+        name: row.name || row.id || '',
+        vendor: row.vendor || '自定义 CLI',
+        binary: row.binary_path || row.binary || '',
+        protocol: row.protocol || (row.acp ? 'acp' : 'headless'),
+        headless_args: Array.isArray(row.headless_args) ? row.headless_args : [],
+        acp_args: Array.isArray(row.acp_args) ? row.acp_args : [],
+        default_exit: row.default_exit || 'auto',
+        custom: row.source === 'custom' || row.tier === 'custom' || row.custom === true,
+        ...(Array.isArray(row.models) ? {models: row.models} : {}),
+        ...(Array.isArray(row.preset_models) ? {preset_models: row.preset_models} : {}),
+        ...(row.default_model ? {default_model: row.default_model} : {}),
+        ...(Array.isArray(row.efforts) ? {efforts: row.efforts} : {})
+      }))
+      .filter((row) => row.id);
+  }
+
+  // 东八区目录时间统一显示为 MM-DD HH:mm，UTC+8 由状态条标签注明。
+  function formatAcpSyncTime(timestamp) {
+    const seconds = Number(timestamp);
+    if (!Number.isFinite(seconds) || seconds <= 0) return '尚未同步';
+    const date = new Date(seconds * 1000);
+    if (Number.isNaN(date.getTime())) return '尚未同步';
+    const parts = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    }).formatToParts(date);
+    const value = type => parts.find((part) => part.type === type)?.value || '';
+    return `${value('month')}-${value('day')} ${value('hour')}:${value('minute')}`;
+  }
+
   // ===== 2. CLI / ACP 自动发现 =====
   async function openCliDiscoverySheet() {
-    openSheet('CLI / ACP 自动发现', '<div class="loading">加载中…</div>', true);
+    ensureSkeletonStyles();
+    openSheet('CLI / ACP 自动发现', skeletonBoxHtml('加载中…'), true);
     const body = qs('#sheetBody');
+    let currentBuiltin = {}, currentDiscovery = {items: [], custom_clis: []};
+
+    const applyDiscovery = (discovery) => {
+      currentDiscovery = {...(discovery && typeof discovery === 'object' ? discovery : {})};
+      // 旧版 mock 只有 cores/extras，不能补出空 items 掩盖其真实结构。
+      if (Array.isArray(currentDiscovery.items)) currentDiscovery.items = currentDiscovery.items.filter(Boolean);
+      else delete currentDiscovery.items;
+      if (Array.isArray(currentDiscovery.custom_clis)) currentDiscovery.custom_clis = currentDiscovery.custom_clis.filter(Boolean);
+      else delete currentDiscovery.custom_clis;
+      discoveredCliCache.items = Array.isArray(currentDiscovery.items) ? currentDiscovery.items : [];
+      discoveredCliCache.custom_clis = Array.isArray(currentDiscovery.custom_clis) ? currentDiscovery.custom_clis : [];
+      discoveredCliCache.acp_registry = currentDiscovery.acp_registry || null;
+      syncDiscoveredEngines(currentDiscovery);
+      return currentDiscovery;
+    };
+
+    const refreshExtensionState = async () => {
+      // 先同步内存与已打开的选模浮层，再拉取完整引导数据刷新其他依赖。
+      if (typeof isCoworkEngine === 'function' && isCoworkEngine(state.selectedEngine)
+          && !coworkEngineSpecs().some((row) => row.id === state.selectedEngine)) {
+        restoreComposerChoice(state.selectedEngine, state.selectedModel, state.selectedEffort);
+      }
+      if (typeof syncControlsUI === 'function') syncControlsUI();
+      if (typeof modelMenu !== 'undefined' && modelMenu && typeof openModelSheet === 'function') {
+        openModelSheet(modelMenu.engId, false, modelMenu.tab || 'main');
+      }
+      if (typeof loadBootstrap === 'function') await loadBootstrap();
+    };
 
     const refresh = async (force) => {
       const [builtinRes, discRes] = await Promise.all([
         apiFetch('/api/builtin-agent'),
         apiFetch('/api/cli-discovery' + (force ? '?force=1' : ''))
       ]);
-      const builtin = builtinRes || {};
-      const discovery = discRes || {};
-      discoveredCliCache.items = Array.isArray(discovery.items) ? discovery.items.filter(Boolean) : [];
-      discoveredCliCache.custom_clis = Array.isArray(discovery.custom_clis) ? discovery.custom_clis.filter(Boolean) : [];
-      render(builtin, discovery);
+      currentBuiltin = builtinRes || {};
+      render(currentBuiltin, applyDiscovery(discRes));
     };
 
     const render = (builtin, discovery) => {
@@ -647,27 +748,106 @@
       builtinCard.append(builtinGrid, builtinActions);
       body.appendChild(builtinCard);
 
-      // 两层 CLI / ACP 自动发现
+      // 两层 CLI / ACP 自动发现：默认只展开已安装项，未安装目录仍沿用原折叠契约。
       const discCard = el('div', 'card');
+      discCard.id = 'cliDiscoveryCard';
       discCard.innerHTML = '<h4>两层 CLI / ACP 自动发现</h4>';
-      const topBar = el('div', 'section-toolbar');
+      const topBar = el('div', 'section-toolbar cli-discovery-toolbar');
+      const syncRegistryBtn = btn('', 'soft-btn cli-sync-registry', async () => {
+        syncRegistryBtn.disabled = true;
+        syncRegistryBtn.setAttribute('aria-busy', 'true');
+        try {
+          const result = await apiFetch('/api/cli-discovery/sync-registry', {method: 'POST', body: JSON.stringify({})});
+          if (result?.ok === false) throw new Error(result.error || result.message || '服务端未完成同步');
+          if (result?.scan && typeof result.scan === 'object') render(currentBuiltin, applyDiscovery(result.scan));
+          else await refresh();
+          await refreshExtensionState();
+          showToast('官方 ACP 目录已同步');
+        } catch (error) {
+          showToast('同步官方 ACP 目录失败：' + (error?.message || '未知错误'), 3500);
+        } finally {
+          syncRegistryBtn.disabled = false;
+          syncRegistryBtn.setAttribute('aria-busy', 'false');
+        }
+      });
+      syncRegistryBtn.id = 'cliSyncRegistry';
+      syncRegistryBtn.type = 'button';
+      const syncSpinner = el('span', 'cli-sync-spinner');
+      syncSpinner.setAttribute('aria-hidden', 'true');
+      const syncLabel = el('span', '', '同步官方 ACP 目录');
+      syncRegistryBtn.append(syncSpinner, syncLabel);
       topBar.append(
-        btn('重新扫描', 'soft-btn', () => refresh(true)),
-        btn('登记自定义 CLI', 'soft-btn', () => showCustomForm())
+        btn('重新扫描', 'soft-btn', async () => {
+          try { await refresh(true); await refreshExtensionState(); showToast('本机发现已刷新'); }
+          catch (error) { showToast('重新扫描失败：' + (error?.message || '未知错误')); }
+        }),
+        btn('登记自定义 CLI', 'soft-btn', () => showCustomForm()),
+        syncRegistryBtn
       );
       discCard.appendChild(topBar);
 
+      const registry = discovery.acp_registry && typeof discovery.acp_registry === 'object' ? discovery.acp_registry : null;
+      if (registry) {
+        const registryBar = el('div', 'cli-registry-status');
+        registryBar.id = 'cliRegistryStatus';
+        registryBar.setAttribute('role', 'status');
+        const stats = [
+          ['总扩展数', registry.total_count],
+          ['本机已装', registry.installed_acp_count],
+          ['宿主架构', registry.host_arch],
+          [registry.using_snapshot ? '目录来源' : '同步(UTC+8)', registry.using_snapshot ? '内置快照' : formatAcpSyncTime(registry.synced_at)]
+        ];
+        stats.forEach(([label, value]) => {
+          const stat = el('span', 'cli-registry-stat');
+          stat.append(el('span', 'cli-registry-label', label), el('strong', '', value === null || value === undefined || value === '' ? '—' : String(value)));
+          registryBar.appendChild(stat);
+        });
+        discCard.appendChild(registryBar);
+      }
+
+      const controls = el('div', 'cli-discovery-controls');
+      const search = el('input', 'soft-input cli-discovery-search');
+      search.id = 'cliDiscoverySearch';
+      search.type = 'search';
+      search.autocomplete = 'off';
+      search.placeholder = '搜索名称、厂商或安装命令';
+      search.setAttribute('aria-label', '搜索外部 CLI');
+      const filters = el('div', 'cli-discovery-filters');
+      filters.setAttribute('role', 'group');
+      filters.setAttribute('aria-label', '筛选外部 CLI');
+      const filterDefs = [['all', '全部'], ['installed', '已安装'], ['acp', '官方 ACP'], ['custom', '自定义']];
+      let activeFilter = 'all';
+      controls.append(search, filters);
+      discCard.appendChild(controls);
+
+      const list = el('div', 'cli-list');
+      list.id = 'cliDiscoveryList';
+      discCard.appendChild(list);
       const hasRealSchema = Array.isArray(discovery.items);
+      const allItems = hasRealSchema ? discoveryRows(discovery)
+        : [...(Array.isArray(discovery.cores) ? discovery.cores : []), ...(Array.isArray(discovery.extras) ? discovery.extras : [])];
+
       const renderCliRow = (c, isLegacyMock) => {
-        const row = el('div', 'cli-row');
+        const row = el('div', 'cli-row cli-discovery-row');
+        row.dataset.cliId = String(c.id || c.name || '');
         const info = el('span', 'cli-info');
         const isCore = c.tier === 'core';
+        const isAcp = c.source === 'acp_registry' || String(c.protocol || '').toLowerCase() === 'acp' || c.acp === true;
         const isCustom = Boolean(c.custom || c.tier === 'custom' || c.source === 'custom');
+        const protocol = isAcp ? 'ACP' : 'Headless';
         info.innerHTML = `<strong>${escapeHtml(c.name || c.id || '')}</strong>` +
-          `${c.version ? ' v' + escapeHtml(c.version) : ''}` +
+          ` <span class="badge cli-protocol-badge${isAcp ? ' acp' : ''}">${protocol}</span>` +
           `${isCore ? ' <span class="badge">核心</span>' : ''}` +
-          `${c.acp ? ' <span class="badge acp">ACP</span>' : ''}` +
           `${isCustom ? ' <span class="badge custom">自定义</span>' : ''}`;
+        const badges = el('span', 'cli-badges');
+        const latestVersion = c.registry_version === null || c.registry_version === undefined || c.registry_version === '' ? '—' : String(c.registry_version);
+        badges.appendChild(el('span', 'badge cli-version-badge',
+          `最新 ${escapeHtml(latestVersion)} · 本机 ${c.version ? escapeHtml(String(c.version)) : '未探测'}`));
+        if (c.arm64_compatible === false) badges.appendChild(el('span', 'badge cli-arm64-badge is-warn', '不支持 ARM64'));
+        else if (c.arm64_compatible === true) badges.appendChild(el('span', 'badge cli-arm64-badge is-ok', 'ARM64 兼容'));
+        if (c.host_compatible === false) badges.appendChild(el('span', 'badge cli-arm64-badge is-warn', '当前架构不兼容'));
+        info.appendChild(badges);
+        if (c.description) info.appendChild(el('div', 'cli-description', c.description));
         const actions = el('span', 'cli-actions');
         if (!isLegacyMock && isCore) {
           actions.appendChild(el('span', 'subtle-tag is-ok', '已自动接入'));
@@ -675,46 +855,75 @@
           actions.appendChild(el('span', 'subtle-tag', '未安装'));
         } else {
           const toggle = btn(c.enabled ? '已启用' : '已停用', c.enabled ? 'solid-btn is-sm small' : 'soft-btn is-sm small', async () => {
-            await apiFetch(`/api/cli-discovery/toggle`, {
-              method: 'POST',
-              body: JSON.stringify({ cli_id: c.id || c.name, name: c.name, enabled: !c.enabled })
-            });
-            await refresh();
-            if (typeof loadBootstrap === 'function') await loadBootstrap();
+            toggle.disabled = true;
+            try {
+              await apiFetch(`/api/cli-discovery/toggle`, {
+                method: 'POST',
+                body: JSON.stringify({ cli_id: c.id || c.name, name: c.name, enabled: !c.enabled })
+              });
+              await refresh();
+              await refreshExtensionState();
+            } catch (error) { showToast('切换失败：' + (error?.message || '未知错误')); }
+            finally { toggle.disabled = false; }
           });
           actions.appendChild(toggle);
         }
         if (isCustom) {
           actions.appendChild(btn('删除', 'soft-btn is-sm small is-danger danger', async () => {
             if (!confirm('确认删除自定义项？')) return;
-            await apiFetch(`/api/cli-discovery/custom/${encodeURIComponent(c.id || c.name)}`, { method: 'DELETE' });
-            await refresh();
-            if (typeof loadBootstrap === 'function') await loadBootstrap();
+            try {
+              await apiFetch(`/api/cli-discovery/custom/${encodeURIComponent(c.id || c.name)}`, { method: 'DELETE' });
+              await refresh();
+              await refreshExtensionState();
+            } catch (error) { showToast('删除失败：' + (error?.message || '未知错误')); }
           }));
         }
-        // 可执行路径作为名称下方的副行，让右侧操作标签始终水平右对齐
-        if (c.binary_path) {
-          info.appendChild(el('div', 'cli-path mono', c.binary_path));
-        }
+        // 可执行路径作为名称下方的副行，让右侧操作标签始终水平右对齐。
+        if (c.binary_path) info.appendChild(el('div', 'cli-path mono', c.binary_path));
         row.append(info, actions);
+        if (!isLegacyMock && c.installed === false && c.install_hint) {
+          const hint = String(c.install_hint);
+          const install = el('div', 'cli-install-hint');
+          const installLabel = el('span', 'cli-install-label', '终端手动安装');
+          const code = el('code', 'cli-install-command mono', hint);
+          code.title = hint;
+          const copy = btn('复制', 'soft-btn is-sm small cli-copy-hint', async () => {
+            const ok = await copyTextSafe(hint);
+            copy.classList.toggle('is-copied', ok);
+            copy.textContent = ok ? '✓ 已复制' : '复制失败';
+            showToast(ok ? '安装命令已复制，请在终端手动执行' : '复制失败，请检查剪贴板权限');
+            clearTimeout(copy.copyTimer);
+            copy.copyTimer = setTimeout(() => { copy.classList.remove('is-copied'); copy.textContent = '复制'; }, 1600);
+          });
+          copy.type = 'button';
+          copy.setAttribute('aria-label', '复制安装命令');
+          install.append(installLabel, code, copy);
+          row.appendChild(install);
+        }
         return row;
       };
 
-      const list = el('div', 'cli-list');
-      if (hasRealSchema) {
-        const allItems = [
-          ...discovery.items.filter(Boolean),
-          ...(Array.isArray(discovery.custom_clis) ? discovery.custom_clis.filter(Boolean) : [])
-        ];
-        const installedRows = allItems.filter((c) => c.installed);
-        const missingRows = allItems.filter((c) => !c.installed);
-        if (installedRows.length) {
-          installedRows.forEach((c) => list.appendChild(renderCliRow(c, false)));
-        } else {
-          list.appendChild(el('div', 'empty-tip', '当前未在本机 PATH 扫描到已安装的 CLI。'));
-        }
-        discCard.appendChild(list);
-        if (missingRows.length) {
+      const renderFiltered = () => {
+        const query = search.value.trim().toLowerCase();
+        const filtered = allItems.filter((c) => {
+          if (activeFilter === 'installed' && c.installed === false) return false;
+          if (activeFilter === 'acp' && c.source !== 'acp_registry') return false;
+          if (activeFilter === 'custom' && !(c.custom || c.tier === 'custom' || c.source === 'custom')) return false;
+          if (!query) return true;
+          return [c.name, c.id, c.vendor, c.registry_id, c.install_hint, c.description]
+            .some((value) => String(value || '').toLowerCase().includes(query));
+        });
+        list.replaceChildren();
+        // 有搜索或主动筛选时直接展示全部匹配项，避免关键结果藏在折叠组中。
+        const installedRows = filtered.filter((c) => c.installed !== false);
+        const missingRows = filtered.filter((c) => c.installed === false);
+        const showAll = Boolean(query) || activeFilter !== 'all';
+        const visibleRows = showAll ? filtered : installedRows;
+        visibleRows.forEach((c) => list.appendChild(renderCliRow(c, !hasRealSchema)));
+        if (!filtered.length) list.appendChild(el('div', 'empty-tip', '没有匹配的 CLI，请更换搜索词或筛选条件。'));
+        else if (!visibleRows.length) list.appendChild(el('div', 'empty-tip', '当前未在本机 PATH 扫描到已安装的 CLI。'));
+        qsa('.cli-missing-fold', discCard).forEach((fold) => fold.remove());
+        if (!showAll && missingRows.length) {
           const fold = document.createElement('details');
           fold.className = 'setting-fold cli-missing-fold';
           const sum = document.createElement('summary');
@@ -724,12 +933,27 @@
           fold.append(sum, missingList);
           discCard.appendChild(fold);
         }
-      } else {
-        const cores = Array.isArray(discovery.cores) ? discovery.cores.filter(Boolean) : [];
-        const extras = Array.isArray(discovery.extras) ? discovery.extras.filter(Boolean) : [];
-        [...cores, ...extras].forEach((c) => list.appendChild(renderCliRow(c, true)));
-        discCard.appendChild(list);
-      }
+      };
+
+      const filterButtons = filterDefs.map(([key, label]) => {
+        const filter = btn(label, 'soft-btn cli-filter-pill', () => {
+          activeFilter = key;
+          filterButtons.forEach((item) => {
+            const active = item.dataset.filter === key;
+            item.classList.toggle('is-active', active);
+            item.setAttribute('aria-pressed', String(active));
+          });
+          renderFiltered();
+        });
+        filter.type = 'button';
+        filter.dataset.filter = key;
+        filter.classList.toggle('is-active', key === 'all');
+        filter.setAttribute('aria-pressed', String(key === 'all'));
+        filters.appendChild(filter);
+        return filter;
+      });
+      search.addEventListener('input', renderFiltered);
+      renderFiltered();
       body.appendChild(discCard);
 
       const showCustomForm = () => {
@@ -779,7 +1003,7 @@
           });
           showToast('已登记');
           await refresh();
-          if (typeof loadBootstrap === 'function') await loadBootstrap();
+          await refreshExtensionState();
         });
         const cancelBtn = btn('取消', 'soft-btn', () => wrap.remove());
 
@@ -800,7 +1024,8 @@
 
   // ===== 3. Cron 速填助手 =====
   async function openCronHelperSheet() {
-    openSheet('Cron 速填助手', '<div class="loading">加载中…</div>', true);
+    ensureSkeletonStyles();
+    openSheet('Cron 速填助手', skeletonBoxHtml('加载中…'), true);
     const body = qs('#sheetBody');
 
     const data = (await apiFetch('/api/cron/presets')) || {};

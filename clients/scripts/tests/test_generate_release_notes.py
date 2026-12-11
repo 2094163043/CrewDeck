@@ -24,27 +24,27 @@ SAMPLE_MANIFEST = {
     "platforms": {
         "windows": {
             "artifacts": [
-                {"arch": "x86_64", "format": "exe", "filename": "TailAI_1.0.0_x64-setup.exe"},
+                {"arch": "x86_64", "format": "exe", "filename": "CrewDeck_1.0.0_x64-setup.exe"},
             ]
         },
         "macos": {
             "artifacts": [
-                {"arch": "aarch64", "format": "dmg", "filename": "TailAI_1.0.0_aarch64.dmg"},
-                {"arch": "aarch64", "format": "app.tar.gz", "filename": "macos-aarch64-TailAI.app.tar.gz"},
-                {"arch": "x86_64", "format": "dmg", "filename": "TailAI_1.0.0_x64.dmg"},
+                {"arch": "aarch64", "format": "dmg", "filename": "CrewDeck_1.0.0_aarch64.dmg"},
+                {"arch": "aarch64", "format": "app.tar.gz", "filename": "macos-aarch64-CrewDeck.app.tar.gz"},
+                {"arch": "x86_64", "format": "dmg", "filename": "CrewDeck_1.0.0_x64.dmg"},
             ]
         },
         "linux": {
             "artifacts": [
-                {"arch": "x86_64", "format": "appimage", "filename": "TailAI_1.0.0_amd64.AppImage"},
-                {"arch": "x86_64", "format": "deb", "filename": "TailAI_1.0.0_amd64.deb"},
-                {"arch": "aarch64", "format": "appimage", "filename": "TailAI_1.0.0_aarch64.AppImage"},
-                {"arch": "aarch64", "format": "deb", "filename": "TailAI_1.0.0_arm64.deb"},
+                {"arch": "x86_64", "format": "appimage", "filename": "CrewDeck_1.0.0_amd64.AppImage"},
+                {"arch": "x86_64", "format": "deb", "filename": "CrewDeck_1.0.0_amd64.deb"},
+                {"arch": "aarch64", "format": "appimage", "filename": "CrewDeck_1.0.0_aarch64.AppImage"},
+                {"arch": "aarch64", "format": "deb", "filename": "CrewDeck_1.0.0_arm64.deb"},
             ]
         },
         "android": {
             "artifacts": [
-                {"arch": "universal", "format": "apk", "filename": "TailAI_1.0.0_android.apk"},
+                {"arch": "universal", "format": "apk", "filename": "CrewDeck_1.0.0_android.apk"},
             ]
         },
     },
@@ -59,17 +59,17 @@ class GenerateReleaseNotesTest(unittest.TestCase):
 
     def test_build_release_notes_uses_manifest_and_filters_updater_tarball(self):
         notes = grn.build_release_notes("1.0.0", SAMPLE_CHANGELOG, SAMPLE_MANIFEST)
-        self.assertIn("TailAI_1.0.0_x64-setup.exe", notes)
-        self.assertIn("TailAI_1.0.0_aarch64.dmg", notes)
-        self.assertIn("TailAI_1.0.0_android.apk", notes)
+        self.assertIn("CrewDeck_1.0.0_x64-setup.exe", notes)
+        self.assertIn("CrewDeck_1.0.0_aarch64.dmg", notes)
+        self.assertIn("CrewDeck_1.0.0_android.apk", notes)
         self.assertIn("releases/download/v1.0.0/SHA256SUMS.txt", notes)
         # 下载表格不应推荐内部自动更新归档 .app.tar.gz。
-        self.assertNotIn("macos-aarch64-TailAI.app.tar.gz", notes)
+        self.assertNotIn("macos-aarch64-CrewDeck.app.tar.gz", notes)
 
     def test_build_release_notes_fallback_without_changelog_match(self):
         notes = grn.build_release_notes("9.9.9", SAMPLE_CHANGELOG, None)
-        self.assertIn("TailAI v9.9.9", notes)
-        self.assertIn("TailAI_9.9.9_x64-setup.exe", notes)
+        self.assertIn("CrewDeck v9.9.9", notes)
+        self.assertIn("CrewDeck_9.9.9_x64-setup.exe", notes)
 
 
 if __name__ == "__main__":

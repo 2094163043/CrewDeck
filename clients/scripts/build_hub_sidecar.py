@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""将 TailAI Hub 打包为桌面客户端内置的独立后端引擎。"""
+"""将 CrewDeck Hub 打包为桌面客户端内置的独立后端引擎。"""
 
 from __future__ import annotations
 
@@ -146,8 +146,11 @@ def check_smoke_endpoints(
     with opener.open(f"{base_url}/", timeout=3) as response:
         _assert_status("/", 200, response.status)
         html = response.read().decode("utf-8", errors="replace")
-    if "<html" not in html.lower() or "tailai" not in html.lower():
-        raise RuntimeError("静态前端响应缺少 html 或 TailAI 内容")
+    # 兼容历史与新版页面品牌标识（大小写不敏感）。
+    if "<html" not in html.lower() or (
+        "tailai" not in html.lower() and "crewdeck" not in html.lower()
+    ):
+        raise RuntimeError("静态前端响应缺少 html 或 CrewDeck/TailAI 内容")
 
     with opener.open(f"{base_url}/api/bootstrap", timeout=5) as response:
         _assert_status("/api/bootstrap", 200, response.status)
@@ -249,8 +252,8 @@ def build(hub_root: Path, out_dir: Path, run_smoke_test: bool = False) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="构建 TailAI Hub 独立桌面后端")
-    parser.add_argument("--hub-root", type=Path, required=True, help="TailAI Hub 源码目录")
+    parser = argparse.ArgumentParser(description="构建 CrewDeck Hub 独立桌面后端")
+    parser.add_argument("--hub-root", type=Path, required=True, help="CrewDeck Hub 源码目录")
     parser.add_argument("--out-dir", type=Path, default=Path("desktop/hub-engine"), help="引擎输出目录")
     parser.add_argument("--smoke-test", action="store_true", help="构建后启动冻结引擎检查免密引导与初始化链路")
     args = parser.parse_args()

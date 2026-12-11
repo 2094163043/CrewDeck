@@ -122,6 +122,11 @@
     return value == null || value === '' ? [] : [value];
   }
 
+  // 单色线性放大镜图标：技能市场与 MCP 市场搜索框共用。
+  function searchIconSvg() {
+    return '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="4"/><path d="m9.2 9.2 3.3 3.3"/></svg>';
+  }
+
   function normalizeTargets(payload) {
     const list = Array.isArray(payload) ? payload : payload && payload.targets;
     return asArray(list).filter(item => item && typeof item === 'object').map(item => ({
@@ -147,7 +152,24 @@
     if (qs('#extensionsHubStyles') || !document.head) return;
     const style = el('style', '', `
 #sheetBody .ext-hub-head{margin-bottom:10px}
+// 紧凑顶栏默认单行横向布局（>640px），窄屏 ≤640px 才允许折行；与 app.css 的 min-width:641px 强制规则配套
+#sheetBody .ext-hub-head.is-compact-bar{display:flex;flex-direction:row;flex-wrap:nowrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;padding:6px 10px;border:1px solid var(--line);border-radius:12px;background:var(--surface-soft)}
+@media(max-width:640px){#sheetBody .ext-hub-head.is-compact-bar{flex-wrap:wrap}}
 #sheetBody .ext-hub-tabs{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px;scrollbar-width:thin}
+#sheetBody .is-compact-bar .ext-hub-tabs{flex:1 1 auto;min-width:0;padding:0}
+#sheetBody .is-compact-bar .ext-hub-tabs button{min-height:32px;padding:5px 12px}
+#sheetBody .is-compact-bar .cowork-back-btn{flex:0 0 auto;min-height:32px;padding:5px 12px;border-color:transparent;background:transparent;color:var(--ink-2);font-size:12.5px;cursor:pointer}
+#sheetBody .ext-search-wrap{position:relative;display:inline-flex;align-items:center;min-width:0}
+#sheetBody .ext-search-wrap .ext-search-icon{position:absolute;left:10px;display:inline-flex;align-items:center;color:var(--ink-3);pointer-events:none}
+#sheetBody .ext-search-wrap input{width:100%;padding-left:30px}
+#sheetBody .skill-filter .ext-search-wrap{flex:1 1 160px;max-width:280px}
+#sheetBody .ext-market-toolbar .ext-search-wrap{flex:1 1 220px}
+#sheetBody .ext-repo-import-bar.is-secondary-bar{margin:0 0 10px;padding:7px 9px;border:1px solid var(--line);border-radius:10px;background:var(--surface-soft)}
+#sheetBody .ext-repo-label{display:inline-flex;flex:0 0 auto;align-items:center;gap:6px;color:var(--ink-2);font-size:12.5px}
+#sheetBody .ext-repo-label svg{color:var(--ink-3)}
+#sheetBody .is-secondary-bar .soft-input{flex:1 1 160px;min-width:0}
+#sheetBody .ext-market-card-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:8px;border-top:1px solid color-mix(in srgb,var(--line) 60%,transparent)}
+#sheetBody .ext-market-card-foot .ext-foot-link{color:var(--ink-3);font-size:12.5px}
 #sheetBody .ext-hub-tabs button{flex:0 0 auto;min-height:36px;padding:7px 13px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-2);font-size:13px;cursor:pointer}
 #sheetBody .ext-hub-tabs button.is-active{border-color:color-mix(in srgb,var(--accent) 40%,var(--line));background:var(--accent-soft);color:var(--accent)}
 #sheetBody .ext-market-toolbar,#sheetBody .ext-repo-import-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;margin:10px 0}
@@ -177,14 +199,14 @@
     document.head.appendChild(style);
   }
 
-  // 返回统一扩展中心导航节点，宿主页面可直接插入弹窗顶部。
+  // 返回统一扩展中心导航节点：单行紧凑顶栏（左侧 4 页签分段条 + 右侧轻量返回按钮）。
   function renderExtensionsHubNav(activeTab, hintText, backBtnId) {
     ensureStyles();
-    const head = el('div', 'ext-hub-head');
-    const top = el('div', 'cowork-subhead');
-    const back = btn('← 返回扩展与自动化', 'cowork-back-btn', () => callGlobal('openSettingsSheet', ['cowork']));
-    if (backBtnId) back.id = backBtnId;
-    top.append(back, el('span', 'cowork-subhead-hint', hintText || ''));
+    // 说明文案降级为悬浮提示，不再单独占一行，直接减少一整行高度堆叠。
+    const head = el('div', 'ext-hub-head is-compact-bar');
+    if (hintText) head.title = hintText;
+    head.setAttribute('role', 'toolbar');
+    head.setAttribute('aria-label', '扩展中心导航');
 
     const tabs = el('div', 'ext-hub-tabs');
     tabs.setAttribute('role', 'tablist');
@@ -206,7 +228,10 @@
       tab.classList.toggle('is-active', id === activeTab);
       tabs.appendChild(tab);
     });
-    head.append(top, tabs);
+    // 右侧轻量化返回按钮，保留 backBtnId 传参支持（如 coworkSkillsBackBtn）。
+    const back = btn('← 返回扩展与自动化', 'cowork-back-btn', () => callGlobal('openSettingsSheet', ['cowork']));
+    if (backBtnId) back.id = backBtnId;
+    head.append(tabs, back);
     return head;
   }
 
@@ -332,13 +357,20 @@
     search.type = 'search';
     search.placeholder = '搜索技能名称、描述或标签…';
     bindSearch(search, value => { ui.q = value; void loadMarket(); });
+    // 主搜索框外包放大镜图标容器，与插件中心搜索样式保持一致。
+    const searchWrap = el('div', 'ext-search-wrap');
+    searchWrap.innerHTML = '<span class="ext-search-icon" aria-hidden="true">' + searchIconSvg() + '</span>';
+    searchWrap.appendChild(search);
     const refresh = btn('刷新', 'soft-btn', () => { clearTimeout(refreshTimer); void loadMarket(true); });
     let refreshTimer = null;
     const toolbar = el('div', 'ext-market-toolbar');
-    toolbar.append(filter, search, refresh);
+    toolbar.append(filter, searchWrap, refresh);
     panel.appendChild(toolbar);
 
-    const repoBar = el('div', 'ext-repo-import-bar');
+    // 仓库导入降级为紧凑次级附属条：GitHub 图标 + 短标签，输入框保持常显供测试与快捷导入。
+    const repoBar = el('div', 'ext-repo-import-bar is-secondary-bar');
+    const repoLabel = el('span', 'ext-repo-label');
+    repoLabel.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg><span>从仓库导入</span>';
     const repoInput = el('input', 'soft-input');
     repoInput.type = 'text';
     repoInput.placeholder = '输入 GitHub 仓库或目录，如 anthropics/skills 或 https://github.com/...';
@@ -350,7 +382,7 @@
       marketSection.hidden = false;
     });
     clearRepoBtn.hidden = true;
-    repoBar.append(repoInput, scanBtn, clearRepoBtn);
+    repoBar.append(repoLabel, repoInput, scanBtn, clearRepoBtn);
     panel.appendChild(repoBar);
 
     const warningBox = el('div');
@@ -402,18 +434,20 @@
       const meta = el('div', 'ext-market-card-meta');
       meta.appendChild(el('span', 'badge', cardSourceLabel(item)));
       if (item.version) meta.appendChild(el('span', 'badge', 'v' + item.version));
+      // 统计徽章仅在数值大于 0 时渲染，彻底清除「安装 0 / 下载 0 / 星标 0」垃圾胶囊。
       const metrics = [
         ['installs', '安装'], ['downloads', '下载'], ['stars', '星标']
       ];
       metrics.forEach(([key, label]) => {
-        if (item[key] != null) meta.appendChild(el('span', 'badge', label + ' ' + formatCount(item[key])));
+        if (Number(item[key]) > 0) meta.appendChild(el('span', 'badge', label + ' ' + formatCount(item[key])));
       });
       if (item.installed || item.installed_slug) meta.appendChild(el('span', 'badge is-imported', '已安装'));
       card.appendChild(meta);
+      // 紧凑标签行：最多展示 4 个，避免标签海撑爆卡片。
       const tags = asArray(item.tags);
       if (tags.length) {
         const tagRow = el('div', 'ext-market-card-meta');
-        tags.slice(0, 8).forEach(tag => tagRow.appendChild(el('span', 'badge', typeof tag === 'string' ? tag : (tag.name || tag))));
+        tags.slice(0, 4).forEach(tag => tagRow.appendChild(el('span', 'badge', typeof tag === 'string' ? tag : (tag.name || tag))));
         card.appendChild(tagRow);
       }
     }
@@ -448,15 +482,14 @@
       };
     }
 
-    function addInstaller(card, item) {
+    // 安装面板构造：不再直接挂卡，由 renderCard 收拢进结构化页脚右侧。
+    function addInstaller(item) {
       const holder = el('div', 'ext-inline-panel');
       holder.hidden = true;
       const open = btn(item.installed ? '重新安装' : '安装', 'soft-btn is-sm', () => {
         if (!holder.hidden) { holder.hidden = true; return; }
         holder.hidden = false;
       });
-      card.appendChild(open);
-      card.appendChild(holder);
 
       const fields = el('div', 'ext-install-fields');
       const slugLabel = el('label');
@@ -501,6 +534,7 @@
       const toSkills = btn('前往我的技能', 'soft-btn is-sm', () => callGlobal('openCoworkSkillsSheet', []));
       actions.appendChild(toSkills);
       holder.appendChild(actions);
+      return { open, holder };
     }
 
     function renderCard(item) {
@@ -513,16 +547,23 @@
       card.appendChild(head);
       addMarketBadges(card, item);
       if (item.description || item.summary) card.appendChild(el('div', 'ext-market-desc', item.description || item.summary));
+      const togglePreview = addPreview(card, item);
+      // 卡片底部收拢为结构化页脚：左侧「查看上游」轻链接，右侧紧凑「安装」按钮，替代通栏大灰条。
+      const foot = el('div', 'ext-market-card-foot');
       const link = safeHttpsUrl(item.url || item.homepage);
       if (link) {
-        const anchor = el('a', '', '查看上游');
+        const anchor = el('a', 'ext-foot-link', '查看上游');
         anchor.href = link;
         anchor.target = '_blank';
         anchor.rel = 'noopener noreferrer';
-        card.appendChild(anchor);
+        foot.appendChild(anchor);
+      } else {
+        foot.appendChild(el('span', 'ext-foot-spacer'));
       }
-      const togglePreview = addPreview(card, item);
-      addInstaller(card, item);
+      const installer = addInstaller(item);
+      foot.appendChild(installer.open);
+      card.appendChild(foot);
+      card.appendChild(installer.holder);
       return card;
     }
 
@@ -641,9 +682,13 @@
     search.type = 'search';
     search.placeholder = '搜索 MCP 名称、分类或描述…';
     bindSearch(search, value => { ui.q = value; void load(false); });
+    // 主搜索框外包放大镜图标容器，与技能市场保持一致。
+    const searchWrap = el('div', 'ext-search-wrap');
+    searchWrap.innerHTML = '<span class="ext-search-icon" aria-hidden="true">' + searchIconSvg() + '</span>';
+    searchWrap.appendChild(search);
     const refresh = btn('刷新', 'soft-btn', () => void load(true));
     const toolbar = el('div', 'ext-market-toolbar');
-    toolbar.append(filter, search, refresh);
+    toolbar.append(filter, searchWrap, refresh);
     const warnings = el('div');
     const meta = el('div', 'ext-market-meta');
     const grid = el('div', 'ext-market-grid');

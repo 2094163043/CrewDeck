@@ -1,4 +1,4 @@
-# TailAI Hub Documentation & Architecture Guide
+# CrewDeck Documentation & Architecture Guide
 
 [← Back to README](../README.md) · [简体中文文档](GUIDE_zh_CN.md)
 
@@ -6,19 +6,23 @@
 
 ## Supported Native AI CLIs
 
-TailAI Hub drives official native CLI processes installed on your machine rather than reducing them to generic chat-completion wrappers. Your existing OAuth sessions, subscription quotas, file/command toolchains, MCP servers, Skills, native plugins, and `/` slash commands continue to be managed natively by each CLI.
+CrewDeck drives official native CLI processes installed on your machine rather than reducing them to generic chat-completion wrappers. Your existing OAuth sessions, subscription quotas, file/command toolchains, MCP servers, Skills, native plugins, and `/` slash commands continue to be managed natively by each CLI. For AI-agent-driven setup, see the [Agent Start Protocol](AGENT_START.md). CrewDeck v1.1.0 also provides Meta Muse Spaces, long-term memory, Muse Sentinel action approvals, event connectors, and Dot / Muse proactive assistants; these are documented below.
+
+## Cost, Quota & Account Boundaries
+
+The local usage ledger records tokens, cache hits, TTFT/TPS, context use, available quota windows, and equivalent cost. Quota cards and forecasts help you plan; they do **not** dispatch work automatically. Accounts on one channel are selected and locked explicitly. Custom API channels can enforce daily and total cost limits, blocking requests at the configured limit (and blocking requests that cannot be safely metered when a limit is configured). Provider quota and billing pages remain authoritative. There is no promised quota-driven routing, automatic account rotation, or cross-channel failover.
 
 | Driver ID | Native CLI | Detection Check | Credential & Multi-Account Reuse |
 | :--- | :--- | :--- | :--- |
 | `claude` | Claude Code | `command -v claude && claude --version` | Reuses terminal login; supports native login via built-in PTY |
-| `codex` | OpenAI Codex | `command -v codex && codex --version` | Reuses terminal OAuth / API key; multi-account auto-switch & manual lock |
+| `codex` | OpenAI Codex | `command -v codex && codex --version` | Reuses terminal OAuth / API key; same-channel accounts have explicit selection and lock boundaries |
 | `agy` | Google Antigravity / Gemini | `command -v agy && agy --version` | Reuses native AGY login via built-in PTY QR/OAuth |
 | `dsh` | DeepSeek Harness | `command -v dsh && dsh --version` | Reads `~/.dsh/.credentials.yaml`; configure interactively via `./bin/dsh-auth` |
 | `droid` | Factory Droid | `command -v droid && droid --version` | Reuses Droid terminal login or native authorization flow |
 | `pi` | Pi Coding Agent | `command -v pi && pi --version` | Reuses native Pi config, skills, and plugins |
 | `kimi` | Kimi Code | `command -v kimi && kimi --version` | Reuses Kimi CLI login and subscription quota |
 | `glm` | GLM Coding | `command -v glm && glm --version` | Reuses GLM Coding login and Coding Plan quota |
-| `workbuddy` | WorkBuddy | `command -v workbuddy && workbuddy --version` | Multi-site accounts with expiring-credits-first priority |
+| `workbuddy` | WorkBuddy | `command -v workbuddy && workbuddy --version` | Reuses native accounts; account selection and locks are explicit |
 | `muse` | Meta Muse | `command -v muse && muse --version` | Reuses native Muse login and settings |
 | `openclaw` | OpenClaw | `command -v openclaw && openclaw --version` | Reuses native OpenClaw agent config and toolchain |
 | Custom Provider | OpenAI / Responses / Anthropic API | Settings → Models & Accounts | No native CLI needed; configure Base URL, wire protocol, model, and API key |
@@ -29,11 +33,67 @@ Verify available engines from the terminal:
 ./bin/tailai-subagent --list
 ```
 
+### Official ACP Registry 1.0.0 & Universal ACP Runtime
+
+CrewDeck ships a slim **47-entry Apache-2.0 official snapshot** of the ACP Registry. Core engines are mapped to their existing drivers, legacy duplicate IDs are filtered, and the remaining **36 deduplicated ACP extensions** are exposed as `ext:<id>` engines. The bundled snapshot keeps discovery available offline; an online refresh can bring in newer registry metadata without replacing the native core drivers.
+
+| View field | Meaning |
+| :--- | :--- |
+| Official ACP | Entry comes from the official registry and uses ACP rather than a generic headless wrapper |
+| Latest / local version | Registry version beside the version detected on this machine |
+| Host architecture / ARM64 | Normalized target such as `linux-aarch64`, plus an explicit compatibility warning when no matching binary exists |
+| Terminal manual install | Copyable npm/uvx command or official download guidance; CrewDeck never runs the installer for you |
+| Snapshot / sync time | Whether the catalog is using the built-in snapshot or the last successful online cache; sync time is shown in UTC+8 |
+
+**Enable an extension or roll back:**
+
+1. Open **Settings → Extensions & Automation → CLI / ACP Auto-discovery**.
+2. Select **Sync official ACP catalog**. The workbench calls `POST /api/cli-discovery/sync-registry`; a failed request keeps the previous cache or built-in snapshot.
+3. Search or filter by **Official ACP**, check the host architecture and ARM64 badge, then copy the manual install command into your own terminal.
+4. After installation and the CLI's own login/authorization, select **Rescan** and enable the row. It appears in the model picker and scheduling list as `ext:<id>`.
+5. Run a small **Plan** task first, then an **Auto** task inside a disposable workspace. Send a follow-up to verify multi-turn context, and inspect the tool timeline for permission decisions.
+6. To fall back, disable the extension and select the built-in driver again. Disabling does not uninstall the CLI or delete its credentials.
+
+The shared ACP client covers streaming text, thinking, plans, tool calls and usage; **Plan** allows only explicitly read-only tools and rejects unknown or write/execute requests, while **Auto** approves scoped read-write operations. Session load/resume is attempted before a safe new-session fallback, and completed or cancelled turns clean up their processes. The directory layout is verified on desktop light/dark, iPad and mobile viewports so rows, buttons, install hints and sync time are not clipped.
+
+### Kimi Code CLI 2.10.0 Resident ACP
+
+Kimi Code CLI **2.10.0** is driven through `kimi acp` by default. The resident adapter pools connections while isolating them by account, model, proxy and CLI home; coding models use a **256K (262,144-token) context window**. CrewDeck reads the current `.kimi-code` directory first and falls back to the legacy `.kimi` layout.
+
+**Install and verify the CLI:**
+
+```bash
+npm install -g @moonshot-ai/kimi-code@2.10.0
+kimi --version                    # Expected: 2.10.0
+```
+
+**Choose one authorization mode:**
+
+- **OAuth (recommended for subscription quotas):** run `kimi login`, then follow the terminal prompts for **kimi.com (China)** or **kimi.ai (international)**. CrewDeck reuses the resulting native credentials and can display **5h / 7d quota snapshots**; provider pages remain authoritative.
+- **Native API Key:** use **Configure Kimi authorization** in the workbench, or inject the following variables through a secure process environment. Replace the placeholders locally and never commit or paste real keys into documentation or logs.
+
+```bash
+export KIMI_MODEL_API_KEY='YOUR_KIMI_CODING_KEY'
+export KIMI_MODEL_BASE_URL='https://api.kimi.com/coding/v1'      # China
+export KIMI_MODEL_NAME='kimi-for-coding'
+# International site: https://api.kimi.ai/coding/v1
+```
+
+**Verify the resident ACP path:**
+
+1. Confirm `kimi` is installed and authorized in CLI discovery or **Settings → Models & Accounts**.
+2. In a disposable workspace, run a **Plan** request that asks Kimi to inspect files only. It must not edit files or execute write commands; write/execute permission requests are rejected.
+3. Run an **Auto** request with a small, explicitly allowed change. Tool calls should appear in the timeline and the change should stay inside the requested workspace.
+4. Send a follow-up referring to the previous answer to verify session continuity. If resume/load is unavailable or stale, the adapter safely creates a new session.
+5. Refresh the quota view and check the available **5h / 7d** windows. Quota display is informational and does not dispatch or rotate accounts automatically.
+
+Native slash commands and compaction-only requests intentionally use the one-shot Kimi CLI path because those flows are not handled by the resident ACP adapter; ordinary conversation, plan/auto permissions, thinking, usage and multi-turn continuation stay on ACP.
+
 ## Quick Start (5 Minutes)
 
 ### 1. Desktop App or Source Launch
 
-- **Desktop installer (recommended)**: Download the Windows `.exe`, macOS `.dmg`, or Linux `.AppImage` / `.deb` package from [GitHub Releases](https://github.com/2094163043/tail-ai-hub/releases/latest). Desktop builds embed the local backend engine—on first launch, pick **Local Workbench** (no Python or Tailscale required) or connect to a remote VPS; subsequent launches reopen your chosen workbench automatically.
+- **Desktop installer (recommended)**: Download the Windows `.exe`, macOS `.dmg`, or Linux `.AppImage` / `.deb` package from [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest). Desktop builds embed the local backend engine—on first launch, pick **Local Workbench** (no Python or Tailscale required) or connect to a remote VPS; subsequent launches reopen your chosen workbench automatically.
 - **One-click source launchers**:
   - Windows: double-click `start.bat`
   - macOS: double-click `start.command`
@@ -41,8 +101,8 @@ Verify available engines from the terminal:
 - **Manual virtual environment** (Python 3.11+):
 
 ```bash
-git clone https://github.com/2094163043/tail-ai-hub.git
-cd tail-ai-hub
+git clone https://github.com/2094163043/CrewDeck.git
+cd CrewDeck
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -76,9 +136,21 @@ Open `http://127.0.0.1:18880`.
 ./bin/tailai-subagent --list
 ./bin/tailai-subagent --harness codex --cwd ./repo --mode plan "Review cache concurrency risks"
 ./bin/tailai-subagent --harness claude --cwd ./repo --mode auto "Implement fix and unit tests" \
-  --allowed-paths src/cache,tests/test_cache.py --json
+  --allowed-paths src/cache,tests/test_cache.py --verify-cmd "pytest -q" --json
 ./bin/tailai-subagent --inspect <run_id>
 ./bin/tailai-subagent --resume <run_id> --mode auto "Add missing edge-case test"
+
+# Advisor gate: exactly three enum values; plain text ≤ 3 KB, no tools, 3 calls per rolling 5h
+./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+  --advisor-gate major_plan_fork "Keep two cache backends or consolidate to one?" --json
+# Other values: visual_or_tone / rework_arbitration
+# Preflight without consuming a consultation
+./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+  --advisor-gate visual_or_tone "Choose a calmer visual direction" --advisor-dry-run --json
+# Audited break-glass call (the actual override flag is --advisor-override)
+./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+  --advisor-gate rework_arbitration "Two rework rounds stalled; decide the next step" \
+  --advisor-override --advisor-reason "Incident commander approved" --json
 ```
 
 #### `./bin/tailai-cli-monitor` — Step-Level Telemetry
@@ -118,13 +190,13 @@ Open `http://127.0.0.1:18880`.
 
 ### VPS Web Workbench Setup (3 Steps)
 
-#### Step 1: Start TailAI Hub on your Linux host (`127.0.0.1:18880`)
+#### Step 1: Start CrewDeck on your Linux host (`127.0.0.1:18880`)
 
 - **Option 1 — Direct host install (best when using host-installed native CLIs like `claude`, `codex`, `agy`)**:
 
 ```bash
-git clone https://github.com/2094163043/tail-ai-hub.git
-cd tail-ai-hub
+git clone https://github.com/2094163043/CrewDeck.git
+cd CrewDeck
 ./start.sh
 ```
 
@@ -133,8 +205,8 @@ For production always-on hosting with zero-downtime upgrades, install the units 
 - **Option 2 — Docker Compose (fast isolated setup for API providers or containerized workspaces)**:
 
 ```bash
-git clone https://github.com/2094163043/tail-ai-hub.git
-cd tail-ai-hub
+git clone https://github.com/2094163043/CrewDeck.git
+cd CrewDeck
 docker compose up -d
 cat data/initial_admin_password.txt   # One-time initial password (deleted after first login)
 ```
@@ -159,9 +231,23 @@ Set `HUB_ACCESS_MODE=password` and copy `deploy/Caddyfile.example` to your Caddy
 - **iPhone / iPad**: Open in Safari → **Share → Add to Home Screen** for a full-screen PWA.
 - **Native clients**: Download the desktop or Android app from GitHub Releases and enter your server URL in the unified connect page.
 
+## Six Native Clients, M4 Icons & Release Rollback
+
+CrewDeck v1.1.0 ships six native clients plus Web/PWA: Windows, macOS, Linux, Android, iOS, and HarmonyOS. Desktop apps embed the backend; mobile apps use the shared connect page. Official assets are on [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest).
+
+- **M4 icons**: `clients/scripts/build_icons.py` renders the shared vector master and platform sizes. Regenerate with `python3 clients/scripts/build_icons.py`.
+- **Shared connect UI**: `clients/scripts/sync_connect_assets.mjs` synchronizes Android, iOS, and HarmonyOS assets; check with `node clients/scripts/sync_connect_assets.mjs --check`.
+- **Release contents**: desktop and Android are required jobs. iOS (`.ipa` / TestFlight) and HarmonyOS (`.hap`) are optional and may be skipped. Verify the assets actually attached to the release. `SHA256SUMS.txt` verifies packages; update signatures and `releases-manifest.json` support in-app updates.
+- **Rollback**: keep the previous installer and a compatible data backup before upgrading. Reinstall the previous package to roll back a native client. For self-hosted blue-green deployments, inspect `./scripts/bluegreen_deploy.sh --status` and use `--rollback` for non-destructive instructions.
+- **Compatibility**: the upgrade from `tail-ai-hub` preserves `dev.tailai.client`, the Tauri update public key, `window.TailAINative`, and `tailai.servers.v1`. Do not rename `bin/tailai-subagent`.
+
+### First-launch notes
+
+Windows open-source builds are not commercially signed: choose **More info → Run anyway** if SmartScreen appears. macOS builds are not notarized: run `xattr -dr com.apple.quarantine /Applications/CrewDeck.app` or allow the app in System Settings → Privacy & Security. See the [Code Signing Policy](code-signing-policy.md).
+
 ## System Architecture
 
-<img src="images/architecture.svg" alt="TailAI Hub three-layer architecture" width="100%" />
+<img src="images/architecture.svg" alt="CrewDeck three-layer architecture" width="100%" />
 
 ```text
                       ┌──────────────────────┐
@@ -174,38 +260,121 @@ Set `HUB_ACCESS_MODE=password` and copy `deploy/Caddyfile.example` to your Caddy
 
 ## Key Views
 
-### Light Workbench & Parallel Subagents
+CrewDeck v1.1.0 uses one workbench across desktop, tablet, and mobile. The guide no longer embeds pre-upgrade screenshots; use the current application to inspect the live UI.
 
-![Light workbench with workspace folders and parallel subagents](images/01-workbench-light.png)
+| View | What it shows |
+| :--- | :--- |
+| Light / dark workbench | Workspace groups, streaming messages, tool status, model controls, and responsive navigation |
+| Subagent trace drawer | Hub → Sub → Grandchild lineage, live states, write-lock waits, tool steps, and unified diffs |
+| Usage & quotas | Local token/cache ledger, available quota cards, forecasts, context use, and API channel cost limits |
+| Exit routing | Per-engine or per-session direct / HTTP / SOCKS5 exits with Fail-Closed behavior |
+| CLI / ACP discovery | Official registry sync, `ext:*` enable/disable, host/ARM64 badges, copyable manual install hints, and built-in fallback |
+| IM channels | One-time pairing and remote launch / inspect / stop controls |
+| Mobile / iPad | Touch-safe streaming, stable bottom navigation, sheets, and a composer of at least `16px` |
+| Native connect page | Multi-server profiles for Windows, macOS, Linux, Android, iOS, and HarmonyOS |
+| `/monitor` | Read-only second-screen snapshot without mutation controls |
 
-### Subagent Trace Drawer & Unified Diff
+## High-Frequency Workbench Interactions (v1.1.0)
 
-![Dark mode subagent drilldown drawer and unified diff](images/02-subagent-drilldown-dark.png)
+All features below work directly inside the workbench UI; CLI-only items are marked.
 
-### Local Usage Ledger & Quota Analytics
+### Git Diff Multi-Line Range Annotations & This-Turn Filter
 
-![7-day usage trend, cache hit rate, and model cost breakdown](images/03-usage-analytics.png)
+1. Open the Git change review via the command palette or `/diff`.
+2. Click a line number to annotate a single line; `Shift+click` or drag across lines to annotate a `file:Lstart-Lend` range — code excerpts attach automatically.
+3. The Diff panel header offers an "All uncommitted / This turn only" segmented filter: after a subagent run finishes, switch to "This turn only" to review just the files it touched.
+4. The summary panel lists all comments: "add to references" for the next turn, or "rework now" to send straight back to the subagent.
+5. Annotations are stored per workspace directory or per run, so threads never cross-contaminate.
 
-### Fail-Closed Multi-Exit Proxy Routing
+### Canvas Annotation Before Sending Images
 
-![AI exit routing modal with proxy guard and SOCKS5 exit](images/04-settings-exits.png)
+1. After pasting or dropping an image into the composer, click the pending image thumbnail to open the annotator.
+2. Four tools are available — rectangle / arrow / freehand pen / numbered badge — with four-color switching and `Undo / Ctrl+Z` to step back.
+3. Click "Save" and the annotated copy ships with the message; the original image stays untouched.
 
-### IM Remote Control (WeChat / Feishu / Telegram)
+### Large-Paste Auto-Fold to Attachments
 
-![IM channel pairing with one-time code](images/05-im-channels.png)
+- Plain-text pastes above 32 KiB fold into an attachment card automatically, keeping the context and the composer clean.
+- Hold `Shift+paste` to force inline insertion; attachment cards expand back to the cursor with one click.
 
-### Mobile PWA & Six-Platform Unified Connect Page
+### Prompt Stash Draft Parking
 
-<table>
-  <tr>
-    <td width="260" align="center" valign="top">
-      <img src="images/06-mobile-pwa.png" width="240" alt="Mobile PWA streaming workbench" />
-    </td>
-    <td width="540" align="center" valign="top">
-      <img src="images/07-client-connect.png" width="520" alt="Unified client server picker" />
-    </td>
-  </tr>
-</table>
+- The stash icon at the composer's top-right shows and hides itself based on content: click it to park the current draft (attachments included) on a stack of up to 20.
+- Reopen the popover to swap and restore any draft losslessly, delete single entries, or clear the stack.
+- "Add to draft" in the right-hand preview drawer feeds file contents into the same stash for reuse across sessions.
+
+### Workspace File Live Preview & In-Place Editing
+
+Open any file from the workspace entry or the `Cmd/Ctrl+K` command palette to enter the live preview drawer: view the latest content, edit in place, and save — changes take effect immediately, no terminal switch needed. File capsules quoted in a message body jump straight to the same drawer for live preview, in-place editing, download to local, or "add to draft"; directory capsules and `Shift/Alt+click` still copy the path.
+
+### Session Snooze & Todo Batch Flow
+
+- Right-click a session you can't handle now and snooze it: get reminded in 1 hour or tomorrow at 09:00; snoozed sessions fold away and the snooze can be cancelled anytime.
+- Todo batch flow: work through todo sessions one by one — after sending the current reply with `Cmd/Ctrl+Enter`, the next pending session opens automatically so you clear the whole backlog in one pass.
+- When a session has switched across multiple engines, its sidebar entry renders an overlapping engine icon stack so the most recent engines are visible at a glance.
+- Workspace project groups collapse, but the currently open session stays visible.
+- Interrupted sessions resume from their checkpoint with context and run history intact.
+
+### Subagent Question Bubbling & Lineage Tree
+
+- When a subagent stalls on an interactive question (single / multi-select), it bubbles up to the parent thread with an attention marker; click the notification to jump to the question card, answer, and the run continues.
+- The right-side overview drawer shows the full hub → sub → grandchild lineage with live status: who is running, who is waiting on a lock, who is waiting for you.
+- If a dispatch chain is interrupted, the five-layer orphan-subagent defense reaps leftover processes, signal files, write locks, queues, and snapshots automatically.
+
+### Agent OS: Meta Muse Spaces, Memory, Approvals & Connectors
+
+Agent OS turns a project goal into a persistent workspace rather than a single chat:
+
+- **Meta Muse Spaces**: create a space from a goal and organize status, metrics, checklist, feed, digest, and web-watch cards. Bind conversations to the space so relevant turns receive a concise context prefix.
+- **Long-term memory**: store explicit preferences and established rules at global, workspace, or space scope. Suspected credentials are rejected on write and filtered during use. Memory is not a place for secrets.
+- **Muse Sentinel**: sensitive actions such as email, external webhook writes, external IM, high-risk shell commands, and browser form submission require approval. Review the masked preview and approve or reject before execution.
+- **Event connectors**: Webhook, read-only incremental IMAP email, public-web watch, and relay-hook triggers can wake a target conversation. Connector secrets stay in an isolated vault with masked readback; IMAP is read-only and public-web URLs are checked against SSRF.
+
+Use harmless test data during setup. Do not send real email or invoke external write endpoints merely to verify an approval.
+
+### Cross-Session Relay: `/relay` and `/remind`
+
+```text
+/relay          Open the relay panel: choose an existing target or create a blank
+                downstream conversation. Wait on one upstream or fan in several;
+                inherited models are sanitized by resolve_safe_model_choice.
+/remind         Set per-session reminders: long tasks push milestones beyond 30
+                minutes by default, or use "notify me when done"
+```
+
+Waiting consumes no model tokens. The generated handoff header is capped at **1,200 characters** and degrades from summary + files to status-only when necessary. Choose `summary`, `diff_only`, or `minimal` to control the payload. Optional recommended-answer adoption prevents confirmation questions upstream from stalling the relay. Relay state belongs to the Hub's own data store; it is not a distributed queue.
+
+### `/monitor`: Read-Only Second Screen
+
+Open `/monitor` on a tablet or phone to observe active work without controlling it. `GET /api/monitor/snapshot` returns a no-store aggregate snapshot. Requests identified as coming from the monitor view are blocked if they attempt mutations, so the second screen cannot accidentally dispatch a change.
+
+### Dot / Muse Proactive Assistants
+
+- **Scheduled inspections and reports**: resident Dots wake a target conversation when due and can proactively report or push progress.
+- **End-of-turn hot-cache pre-compaction**: background compaction keeps long threads light between turns.
+- **Host monitor bar**: CPU / memory / disk headroom stays visible; only genuinely tight resources inject a single-line hint to the Agent.
+
+### CLI: Advisor Gate & Privacy Audit
+
+```bash
+# Advisor gate: exactly visual_or_tone / major_plan_fork / rework_arbitration
+./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+  --advisor-gate major_plan_fork "Keep two cache backends or consolidate to one?" --json
+# Dry-run preflight (no consultation consumed)
+./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+  --advisor-gate visual_or_tone "Choose a calmer visual direction" --advisor-dry-run --json
+# Audited break-glass call
+./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+  --advisor-gate rework_arbitration "Two rework rounds stalled; decide the next step" \
+  --advisor-override --advisor-reason "Incident commander approved" --json
+```
+
+Before publishing or open-sourcing, run the privacy audit to confirm the repo carries no private accounts, domains, or internal IPs (exit code 0 means pass):
+
+```bash
+python scripts/privacy_audit.py --root . \
+  --forbid 'YOUR_OLD_ACCOUNT' --forbid 'YOUR_PRIVATE\.DOMAIN' --forbid 'PRIVATE_IP_REGEX'
+```
 
 ## Environment Variables
 
@@ -236,14 +405,14 @@ Set `HUB_ACCESS_MODE=password` and copy `deploy/Caddyfile.example` to your Caddy
 ## Directory Layout
 
 ```text
-tail-ai-hub/
+CrewDeck/
 ├── start.bat / start.command / start.sh  # One-click cross-platform launchers
 ├── app.py / router.py                    # Backend entrypoint & blue-green sticky router
 ├── bin/                                  # tailai-subagent, tailai-cli-monitor, dsh-auth
-├── clients/                              # Six-platform native shells & PC Bridge
-├── modules/                              # Native CLI runners, locks, leases, usage, exits, IM
-├── static/                               # Zero-framework frontend & PWA assets
-├── scripts/                              # build_app_js.mjs & bluegreen_deploy.sh
+├── clients/                              # Six native clients, shared connect UI, icon tools, PC Bridge
+├── modules/                              # CLI runners, locks, relay, monitor, Agent OS, quotas, exits, IM
+├── static/                               # Zero-framework frontend, monitor view & PWA assets
+├── scripts/                              # Frontend build, icon/connect sync, privacy audit, blue-green deploy
 ├── deploy/systemd/                       # Router & blue/green systemd unit templates
 ├── tests/                                # Backend & multi-viewport UI verification suites
 └── docs/                                 # Full guides, code signing policy, and images

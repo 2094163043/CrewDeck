@@ -46,6 +46,13 @@ jobs:
         run: |
           python3 -W error -m compileall -q app.py router.py modules/
           node --check static/app.js
+          node scripts/build_app_js.mjs --check
+      - name: 隐私防漏审计与后端测试
+        run: |
+          # 命令行自带 --forbid 词，需按规范行内豁免本行自命中。
+          python3 scripts/privacy_audit.py --forbid tsw188 --forbid npu365 --forbid 'aiii\.fun'  # privacy-audit: ignore
+          python3 -m pip install -q pytest
+          python3 -m pytest -q tests/test_privacy_audit.py clients/scripts/tests
 
   desktop-rust-tests:
     runs-on: ubuntu-24.04

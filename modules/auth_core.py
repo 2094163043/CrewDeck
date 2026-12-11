@@ -490,8 +490,7 @@ class AuthManager:
             fd, temp_name = tempfile.mkstemp(prefix=".initial_admin_password.", dir=str(password_path.parent))
             fd_open = False
             try:
-                if hasattr(os, 'fchmod'):
-                    os.fchmod(fd, 0o600)
+                os.fchmod(fd, 0o600)
                 handle = os.fdopen(fd, "w", encoding="utf-8")
                 fd_open = True
                 with handle:

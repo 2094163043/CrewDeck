@@ -5,7 +5,7 @@ import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from modules import cli_runners, subagent_harness, usage_core
+from modules import cli_platform, cli_runners, subagent_harness, usage_core
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 
@@ -36,6 +36,8 @@ def test_uninstalled_cli_skipped_in_engines_quotas_and_harnesses(tmp_path: Path,
     monkeypatch.setattr(usage_core, "ENGINE_SPECS", fake_specs)
     monkeypatch.setattr(subagent_harness, "ENGINE_SPECS", fake_specs)
     monkeypatch.setattr(cli_runners, "get_runner_user_env", lambda: ({"HOME": str(tmp_path)}, None))
+    # 禁止动态发现把假缺失路径覆盖成宿主机真实安装的 /usr/local/bin/kimi 等 CLI。
+    monkeypatch.setattr(cli_platform, "refresh_engine_binaries", lambda specs, **kwargs: {})
 
     # 即使残留本地登录文件，未安装的 CLI 也不得误报为已登录或拉起子进程。
     (tmp_path / ".claude.json").write_text('{"oauthAccount": {"emailAddress": "x@example.com"}}', encoding="utf-8")
