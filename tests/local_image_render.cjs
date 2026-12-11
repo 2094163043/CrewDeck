@@ -180,14 +180,14 @@ for(const pattern of [/&amp;w=960/,/&amp;w=480/,/data-hd-src="[^"]*&amp;w=1600"/
 
 // 13. 本机会话仅相对路径透传工作区，绝对路径与流式/降级渲染保持一致
 api.state.activePcSessionId='pc-1';
-api.state.pcSessions=[{id:'pc-1',workspace_dir:'/data/apps/pc-ws'}];
+api.state.pcSessions=[{id:'pc-1',workspace_dir:'/srv/demo/pc-ws'}];
 const pcOptions={};
-assert.equal(api.currentImageWorkspace(pcOptions),'/data/apps/pc-ws');
+assert.equal(api.currentImageWorkspace(pcOptions),'/srv/demo/pc-ws');
 const pcAbsolute=html('![pc](/tmp/h.png)','m0',pcOptions);
 assert.doesNotMatch(pcAbsolute,/thread_id=|workspace=/);
 const pcMarkdown='![pc](/tmp/h.png)\n\n![rel](sub/pic.png)';
 const pcFull=html(pcMarkdown,'pc-stream',pcOptions);
-assert.match(pcFull,/workspace=%2Fdata%2Fapps%2Fpc-ws/);
+assert.match(pcFull,/workspace=%2Fsrv%2Fdemo%2Fpc-ws/);
 let pcPrev=null,pcText='';
 for(const chunk of ['![pc](/tmp/h.png)\n\n','![rel](sub/pic.png)']){
   pcText+=chunk;
@@ -261,11 +261,11 @@ relativePrev=api.streamParts(relativeMixed,'relative-mixed',relativePrev);
 assert.equal(relativePrev.stable+relativePrev.tail,relativeCloud,'相对路径图文混排流式逐字节等价');
 assert.equal(normalize(api.fallbackMarkdown(relativeMixed,'relative-mixed')),normalize(relativeCloud),'相对路径图文混排降级渲染严格等价');
 api.state.activePcSessionId='pc-1';
-api.state.pcSessions=[{id:'pc-1',workspace_dir:'/data/apps/pc-ws'}];
+api.state.pcSessions=[{id:'pc-1',workspace_dir:'/srv/demo/pc-ws'}];
 const relativePc=html(relativeMixed,'relative-pc',{});
 const relativePcStack=relativePc.match(/<span class="md-img-stack">([\s\S]*)<\/span><\/p>\s*$/);
 assert.ok(relativePcStack);
-assert.match(relativePcStack[1],/<img src="[^"]*path=sub%2Fmix\.png&amp;workspace=%2Fdata%2Fapps%2Fpc-ws(?:&amp;w=\d+)?"/);
+assert.match(relativePcStack[1],/<img src="[^"]*path=sub%2Fmix\.png&amp;workspace=%2Fsrv%2Fdemo%2Fpc-ws(?:&amp;w=\d+)?"/);
 let relativePcPrev=null;
 for(const chunk of ['文字 ![混排','相对](sub/mix.png)']){
   const parts=api.streamParts((relativePcPrev?.text||'')+chunk,'relative-pc',relativePcPrev);

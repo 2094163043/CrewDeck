@@ -1832,8 +1832,7 @@
     return titleLocalModelsList().find(([id]) => id === model)?.[1] || model;
   }
   function titleProviderRank(provider) {
-    if (provider.name?.trim().toLowerCase() === 'npu365' || /^https?:\/\/api\.npu365\.com(?:[:/]|$)/i.test(provider.base_url)) return 0;
-    return provider.id === 'custom_openai_official' ? 1 : 2;
+    return provider.id === 'custom_openai_official' ? 0 : 1;
   }
   // 用户显式配置 auto_title_priority 时按列表顺序排，未匹配的渠道排在末尾并保持原顺序。
   function titlePriorityRank(priority) {

@@ -1,5 +1,5 @@
-const SHELL = 'tailai-shell-239043c791';
-const STATIC = 'tailai-static-239043c791';
+const SHELL = 'tailai-shell-d07e571baf';
+const STATIC = 'tailai-static-d07e571baf';
 self.addEventListener('push', event => {
   event.waitUntil((async () => {
     let payload = {};

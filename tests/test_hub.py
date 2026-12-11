@@ -297,7 +297,7 @@ def test_workbuddy_random_schedule_and_custom_providers(tmp_path: Path):
         db=db,
         name="示例网关",
         base_url="https://api.example.com/v1",
-        api_key="sk-npu365-secret-9999",
+        api_key="sk-demo-gateway-9999",
         protocol="openai",
         models=["gpt-5.4", "claude-sonnet-4-6"],
     )
@@ -311,7 +311,7 @@ def test_workbuddy_random_schedule_and_custom_providers(tmp_path: Path):
     )
     listed = list_custom_providers(db, include_secret=False)
     assert len(listed) == 2
-    assert "secret" not in listed[0]["masked_key"]
+    assert "gateway" not in listed[0]["masked_key"]
     assert delete_custom_provider(db, p2["id"]) is True
     assert len(list_custom_providers(db)) == 1
 
