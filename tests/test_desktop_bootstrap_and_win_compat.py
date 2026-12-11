@@ -38,7 +38,6 @@ def _bootstrap(http_client, token='desktop-test-token', **kwargs):
     return http_client.get('/api/auth/desktop-bootstrap', headers=headers, follow_redirects=False, **kwargs)
 
 
-@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_loopback_sets_session_cookie(desktop_client):
     client, _ = desktop_client
     response = _bootstrap(client)
@@ -49,7 +48,6 @@ def test_desktop_bootstrap_loopback_sets_session_cookie(desktop_client):
     assert client.get('/api/auth/status').json()['unlocked'] is True
 
 
-@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_query_token_sets_session_cookie_without_headers(desktop_client):
     client, _ = desktop_client
     response = client.get('/api/auth/desktop-bootstrap?token=desktop-test-token', follow_redirects=False)
@@ -60,7 +58,6 @@ def test_desktop_bootstrap_query_token_sets_session_cookie_without_headers(deskt
     assert client.get('/api/auth/status').json()['unlocked'] is True
 
 
-@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_rejects_bad_token_and_missing_configuration(desktop_client, monkeypatch):
     client, _ = desktop_client
     assert _bootstrap(client, 'wrong-token').status_code == 403
@@ -70,7 +67,6 @@ def test_desktop_bootstrap_rejects_bad_token_and_missing_configuration(desktop_c
     assert _bootstrap(client).status_code == 403
 
 
-@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_rejects_remote_and_forwarded_requests(desktop_client):
     client, _ = desktop_client
     remote = TestClient(client.app, client=('192.0.2.10', 50000))
@@ -82,7 +78,6 @@ def test_desktop_bootstrap_rejects_remote_and_forwarded_requests(desktop_client)
         assert _bootstrap(client, headers={'Authorization': 'Bearer desktop-test-token', name: '127.0.0.1'}).status_code == 403
 
 
-@pytest.mark.skip(reason='生产版已移除桌面 bootstrap 路由，此历史用例待客户端迁移复核')
 def test_desktop_bootstrap_ipv6_loopback(desktop_client):
     _, db = desktop_client
     router = LocalExitProxyRouter(port=0)
@@ -93,6 +88,50 @@ def test_desktop_bootstrap_ipv6_loopback(desktop_client):
         assert response.status_code == 302 and response.cookies.get(AUTH_COOKIE_NAME)
     finally:
         client.close()
+
+
+def test_desktop_bootstrap_custom_header_sets_session_cookie(desktop_client):
+    client, _ = desktop_client
+    response = client.get('/api/auth/desktop-bootstrap', follow_redirects=False,
+                          headers={'x-tailai-desktop-bootstrap-token': 'desktop-test-token'})
+    assert response.status_code == 302 and response.headers['location'] == '/'
+    assert response.cookies.get(AUTH_COOKIE_NAME)
+
+
+def test_desktop_bootstrap_without_password_does_not_set_cookie(desktop_client):
+    client, db = desktop_client
+    db.set_setting('access_pass_hash', '')
+    response = _bootstrap(client)
+    assert response.status_code == 302 and response.headers['Cache-Control'] == 'no-store'
+    assert AUTH_COOKIE_NAME not in response.cookies
+
+
+def test_windows_imports_without_pwd_and_fcntl(tmp_path):
+    # 模拟 Windows 缺少 Unix 模块，同时执行主目录降级与工作区锁回退。
+    env = os.environ.copy()
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), HUB_USER_DATA_DIR=str(tmp_path / 'user-data'))
+    script = '''
+import sys
+from pathlib import Path
+sys.modules['pwd'] = None
+sys.modules['fcntl'] = None
+from modules import workbuddy_checkin, subagent_snapshot
+assert workbuddy_checkin.pwd is None
+assert subagent_snapshot.fcntl is None
+assert workbuddy_checkin._get_tailai_home() == Path.home()
+import modules.http_routes
+import app
+root = Path(sys.argv[1])
+workspace = root / 'workspace'
+workspace.mkdir()
+storage = root / 'locks'
+with subagent_snapshot.acquire_workspace_write_lock(str(workspace), 'windows', storage):
+    assert subagent_snapshot.is_workspace_write_locked(str(workspace), storage)
+assert not subagent_snapshot.is_workspace_write_locked(str(workspace), storage)
+'''
+    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)], env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_default_user_data_dir_platforms(tmp_path, monkeypatch):

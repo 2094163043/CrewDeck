@@ -4,7 +4,10 @@ import asyncio
 import datetime
 import inspect
 import os
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None
 import random
 import time
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -39,9 +42,12 @@ WINDOW_END_SEC = 21 * 3600 + 35 * 60
 
 
 def _get_tailai_home() -> Path:
+    if pwd is None:
+        # Windows 没有 pwd 模块，按桌面端环境变量与系统主目录降级。
+        return Path(os.environ.get('USERPROFILE') or Path.home()).expanduser()
     try:
         return Path(pwd.getpwnam("tailai").pw_dir)
-    except KeyError:
+    except (KeyError, OSError):
         return HOME_DIR
 
 

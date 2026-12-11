@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    try:
+        import msvcrt
+    except ImportError:
+        msvcrt = None
 import hashlib
 import json
 import math
@@ -15,6 +22,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from threading import RLock
 
 from .config import DATA_DIR
 
@@ -46,6 +54,20 @@ _LIMIT = 2000
 _MIB = 1024 * 1024
 _BUSY = '当前工作区已有写模式子代理正在执行，请等待完成或改用只读模式'
 _CONFLICT = '文件在本轮结束后已被修改，已拒绝覆盖以保护新改动'
+# Windows 缺少 O_NOFOLLOW；同进程锁操作串行化，避免线程同时操作文件锁。
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_PROCESS_FILE_LOCK = RLock()
+_PROCESS_HELD_LOCKS: set[tuple[int, int]] = set()
+
+
+def _file_identity(fd):
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+def _release_process_lock(fd):
+    with _PROCESS_FILE_LOCK:
+        _PROCESS_HELD_LOCKS.discard(_file_identity(fd))
 
 
 def _relative(root, value, *, absolute=False, no_links=False):
@@ -122,12 +144,26 @@ def _lock_dir(workspace_dir, lock_root):
 
 
 def _try_lock(fd):
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        if exc.errno in (errno.EACCES, errno.EAGAIN):
+    with _PROCESS_FILE_LOCK:
+        identity = _file_identity(fd)
+        if fcntl is None and identity in _PROCESS_HELD_LOCKS:
             return False
-        raise
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                # 非 Windows 且没有 fcntl 的极端环境仅协调本进程线程。
+                _PROCESS_HELD_LOCKS.add(identity)
+                return True
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                return False
+            raise
+        if fcntl is None:
+            _PROCESS_HELD_LOCKS.add(identity)
     return True
 
 
@@ -139,10 +175,15 @@ def paths_overlap(paths_a: list[str] | None, paths_b: list[str] | None) -> bool:
 @contextmanager
 def _coordinated(directory):
     # 协调锁文件不删除，避免并发调用锁住不同的索引节点。
-    fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        with _PROCESS_FILE_LOCK:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            yield
     finally:
         os.close(fd)
 
@@ -151,8 +192,9 @@ def _held_workspace_locks(directory):
     for path in directory.glob('*.lock'):
         if path.name == '.coord.lock':
             continue
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'r', encoding='utf-8') as stream:
+        with os.fdopen(os.open(path, os.O_RDONLY | _NOFOLLOW), 'r', encoding='utf-8') as stream:
             if _try_lock(stream.fileno()):
+                _release_process_lock(stream.fileno())
                 path.unlink()
                 continue
             try:
@@ -188,7 +230,16 @@ def is_pid_alive(pid: int | None) -> bool:
     try:
         status = Path(f'/proc/{pid}/status').read_text(encoding='utf-8', errors='replace')
     except OSError:
-        return False
+        # Windows 没有 /proc，改用系统信号 0 探测进程是否存在。
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
     for line in status.splitlines():
         if line.startswith('State:'):
             fields = line.split(':', 1)[1].split()
@@ -436,7 +487,7 @@ def acquire_workspace_write_lock(workspace_dir: str, run_id: str = '', lock_root
         with _coordinated(directory):
             if _has_conflict(directory, paths, ignore_run_ids=ignore_run_ids):
                 raise ValueError(_BUSY)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
             stream = stack.enter_context(os.fdopen(fd, 'w'))
             try:
                 if not _try_lock(fd):
@@ -453,7 +504,8 @@ def acquire_workspace_write_lock(workspace_dir: str, run_id: str = '', lock_root
         finally:
             with _coordinated(directory):
                 _record_recent_workspace_lock(directory, run_id, started_ts, time.time(), paths, str(root))
-                path.unlink()
+                path.unlink(missing_ok=True)
+                _release_process_lock(fd)
 
 
 def _git(root, *args):
