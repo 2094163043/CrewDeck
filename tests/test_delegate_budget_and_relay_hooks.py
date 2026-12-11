@@ -267,6 +267,23 @@ def test_on_question_auto_accept_wired_through_real_start_turn(db, tmp_path, mon
 
 # ==================== 5) 终态收口触发 reminder / relay 回调 ====================
 
+def test_start_turn_notifies_relay_after_running_state_persisted(db, tmp_path, monkeypatch):
+    thread = db.create_thread(title='续聊回退', workspace_dir=str(tmp_path / 'ws'), preferred_engine='codex')
+    tid = thread['id']
+    db.set_thread_run_state(tid, last_status='done')
+    manager = make_manager(db)
+    relay = FakeAsyncRelayService()
+    manager.relay_service = relay
+
+    async def fake_run_turn_task(self, **kwargs):
+        return None
+
+    monkeypatch.setattr(ThreadRunManager, '_run_turn_task', fake_run_turn_task)
+    asyncio.run(manager.start_turn(tid, '继续处理', 'codex'))
+    assert relay.started == [tid]
+    assert db.get_thread(tid)['last_status'] == 'running'
+
+
 class FakeReminderService:
     def __init__(self, raise_error=False):
         self.raise_error = raise_error
@@ -283,6 +300,13 @@ class FakeAsyncRelayService:
     def __init__(self, raise_error=False):
         self.raise_error = raise_error
         self.calls = []
+        self.started = []
+
+    def handle_upstream_started(self, thread_id):
+        self.started.append(thread_id)
+        if self.raise_error:
+            raise RuntimeError('接力开始回调内部故障')
+        return []
 
     async def handle_upstream_finished(self, thread_id, status):
         self.calls.append((thread_id, status))
@@ -383,6 +407,50 @@ def test_run_turn_task_survives_raising_reminder_and_relay(db, tmp_path, monkeyp
     assert recorder.call_count == 1
     assert db.get_thread(tid)['last_status'] == 'error'
     assert manager._controls.get(tid) is None
+
+
+def test_run_turn_task_survives_raising_start_hook(db, tmp_path, monkeypatch):
+    thread = db.create_thread(title='开始回调容错', workspace_dir=str(tmp_path / 'ws'), preferred_engine='codex')
+    manager = make_manager(db)
+    manager.relay_service = FakeAsyncRelayService(raise_error=True)
+
+    async def fake_run_turn_task(self, **kwargs):
+        return None
+
+    monkeypatch.setattr(ThreadRunManager, '_run_turn_task', fake_run_turn_task)
+    result = asyncio.run(manager.start_turn(thread['id'], '继续', 'codex'))
+    assert result['thread']['id'] == thread['id']
+
+
+def test_intermediate_turn_with_unpaused_queue_skips_relay_completion(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(gb, 'local_gateway', lambda db_, engine, row=None: True)
+    thread = db.create_thread(title='连续队列', workspace_dir=str(tmp_path / 'ws'), preferred_engine='codex')
+    tid = thread['id']
+    _, assistant_id, plan = _prepare_turn(db, tid, tmp_path / 'ws')
+    manager = make_manager(db)
+    relay = FakeAsyncRelayService()
+    manager.relay_service = relay
+    manager._queued_turns[tid] = [{'text': '下一条'}]
+    manager._queue_paused[tid] = False
+
+    async def fake_execute_cli_once(*, acc, **kwargs):
+        acc.content = '中间轮完成'
+        return acc, 0, ''
+
+    manager._execute_cli_once = fake_execute_cli_once
+    manager._controls[tid] = TurnControl('turn-queue', 'app-server', lambda _: None)
+    # 阻止测试真实启动下一轮，只验证本轮不应误登记接力结束。
+    async def no_next(_tid):
+        return None
+
+    manager._start_next_queued = no_next
+    asyncio.run(manager._run_turn_task(
+        thread_id=tid, assistant_msg_id=assistant_id, user_text='派单任务',
+        prior_messages=[], plan=plan, engine='codex', model='', effort='',
+        effective_exit='direct', permission_mode='plan', workspace_dir=str(tmp_path / 'ws')))
+    assert relay.calls == []
+    assert relay.started == []
+    assert db.get_thread(tid)['last_status'] == 'done'
 
 
 def test_run_turn_task_without_services_still_finishes(db, tmp_path, monkeypatch):

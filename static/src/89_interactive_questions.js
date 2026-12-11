@@ -123,8 +123,8 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 /* 暂搁徽标：柔和灰底胶囊，点击一键取消暂搁。 */
 .snooze-pill{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 7px;border:1px solid var(--line,#e5e7eb);border-radius:999px;background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494);font-size:10.5px;font-weight:600;line-height:1.2;white-space:nowrap;vertical-align:middle;cursor:pointer;transition:background-color .15s ease,color .15s ease}
 .snooze-pill:hover{color:var(--ink-2,#455166);border-color:var(--line-strong,rgba(15,23,42,.14))}
-/* 折叠文件夹下保留的当前活跃会话行：左缘细高亮标记当前会话位置不丢。 */
-.thread-row.is-collapsed-active{box-shadow:inset 2px 0 0 var(--accent,#4f63eb);background:var(--surface-soft,#f3f5f9)}
+/* 折叠文件夹下保留的当前活跃会话行：仅非选中行使用轻提示，绝不覆盖 static/app.css 的 is-active 主色样式。 */
+.thread-row.is-collapsed-active:not(.is-active){box-shadow:0 0 0 1px color-mix(in srgb,var(--accent,#4f63eb) 20%,var(--line,#e5e7eb));background:color-mix(in srgb,var(--accent,#4f63eb) 5%,var(--surface,#fff))}
 /* 暂搁中的会话行保持副信息可见，让取消暂搁入口始终可达。 */
 .thread-row.is-snoozed-row .thread-row-sub{display:flex}
 /* iPad 横竖屏保持紧凑，避免选择栏挤占消息区。 */

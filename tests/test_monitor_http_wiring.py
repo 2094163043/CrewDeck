@@ -9,12 +9,15 @@
 """
 from __future__ import annotations
 
+import inspect
+import time
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from modules import cli_runners as cli
+from modules import http_routes, usage_core
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
@@ -72,7 +75,18 @@ def test_monitor_snapshot_contract(hub):
                 'recent_events', 'orbit'):
         assert key in data, f'缺少顶层字段 {key}'
     # 真实线程经 threads_snapshot 薄接入出现在活跃列表（零 TypeError 即通过）。
-    assert any(t.get('title') == '副屏快照探针' for t in data['active_threads'])
+    probe = next(t for t in data['active_threads'] if t.get('title') == '副屏快照探针')
+    assert probe['is_live'] is False
+    assert probe['last_started_at'] == 0
+    assert probe['last_done_at'] == 0
+    assert probe['last_duration_ms'] == 0
+    assert probe['elapsed_sec'] == 0
+    assert probe['updated_at'] > 0
+    assert isinstance(data['recent_events'], list)
+    assert data['orbit']['core']['state'] in ('active', 'alert', 'idle')
+    approval_sentinel = data['orbit']['sentinels'][2]
+    assert approval_sentinel['count'] == data['summary']['pending_approvals'] + data['summary']['needs_confirm']
+    assert approval_sentinel['alert'] == (approval_sentinel['count'] > 0)
 
 
 # ===================== 只读守卫经真实中间件拦截写操作 =====================
@@ -121,3 +135,138 @@ def test_plain_write_without_marks_not_blocked(hub):
     resp = hub.client.post('/api/threads', json={'title': '普通写探针'})
     assert resp.status_code == 200, resp.text
     assert resp.json()['thread']['id']
+
+
+# ===================== 多账号只读缓存薄接线 =====================
+
+def _capture_monitor_wiring(monkeypatch, tmp_path):
+    captured = {}
+    real_register = http_routes.register_monitor_routes
+
+    def capture(app, **kwargs):
+        captured.update(kwargs)
+        return real_register(app, **kwargs)
+
+    monkeypatch.setattr(http_routes, 'register_monitor_routes', capture)
+    db = HubDatabase(tmp_path / 'wiring.db')
+    router = LocalExitProxyRouter(port=0)
+    runner = cli.ThreadRunManager(db, router)
+    app = http_routes.build_api_app(db, router, runner)
+    db.close()
+    return app, captured['multi_account_quotas_fn']
+
+
+def test_real_app_passes_optional_multi_account_reader(monkeypatch, tmp_path):
+    app, reader = _capture_monitor_wiring(monkeypatch, tmp_path)
+    assert inspect.iscoroutinefunction(reader)
+    assert any(route.path == '/api/monitor/snapshot' for route in app.routes)
+    variables = inspect.getclosurevars(reader)
+    for name in ('multi_account_quotas_cache', 'multi_account_bg_tasks',
+                 'account_quota_key', '_schedule_bg_multi_refresh'):
+        assert name in variables.nonlocals
+    assert variables.globals['ea'] is http_routes.ea
+    scheduler = variables.nonlocals['_schedule_bg_multi_refresh']
+    assert 'fetch_account_quotas' in inspect.getclosurevars(scheduler).nonlocals
+
+
+def test_monitor_reader_swr_and_cold_shield_are_readonly(monkeypatch, tmp_path):
+    import asyncio
+    import anyio
+
+    _, reader = _capture_monitor_wiring(monkeypatch, tmp_path)
+    cells = {name: cell for name, cell in zip(reader.__code__.co_freevars, reader.__closure__)}
+    scheduler = inspect.getclosurevars(reader).nonlocals['_schedule_bg_multi_refresh']
+    job_cells = {name: cell for name, cell in zip(scheduler.__code__.co_freevars, scheduler.__closure__)}
+    calls = []
+    group = {'active': 'a', 'items': [{'id': 'a', 'name': '主号'}, {'id': 'b', 'name': '备号'}]}
+    monkeypatch.setattr(http_routes.ea, 'accounts', lambda db, engine: group)
+    cells['control'].cell_contents = SimpleNamespace(draining=False)
+    cache, tasks = {}, {}
+    cells['multi_account_quotas_cache'].cell_contents = cache
+    cells['multi_account_bg_tasks'].cell_contents = tasks
+    job_cells['quota_prefetch_tasks'].cell_contents = set()
+    key = ('workbuddy', (('a', '主号'), ('b', '备号')), 'a')
+
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_inspect(engine, force=False, *, live_agy=False):
+            calls.append((engine, force, live_agy))
+            started.set()
+            await release.wait()
+            return [{'account_label': '主号', 'logged_in': True}]
+
+        # 保留真实 fetch_account_quotas，验证其优先级/版本守卫与缓存写入。
+        fetch_fn = inspect.getclosurevars(scheduler).nonlocals['fetch_account_quotas']
+        fetch_cells = {name: cell for name, cell in zip(fetch_fn.__code__.co_freevars, fetch_fn.__closure__)}
+        fetch_cells['quota_inspector'].cell_contents = SimpleNamespace(
+            inspect_engine_accounts=fake_inspect,
+        )
+        original_wait_for = asyncio.wait_for
+
+        async def short_wait_for(awaitable, timeout):
+            return await original_wait_for(awaitable, timeout=0.02)
+
+        monkeypatch.setattr(http_routes.asyncio, 'wait_for', short_wait_for)
+        assert await reader('workbuddy') == []  # 冷缓存超时
+        await started.wait()
+        assert key in tasks and not tasks[key].done()  # 后台任务未被取消
+        release.set()
+        await tasks[key]
+        assert cache[key][1] == [{'account_label': '主号', 'logged_in': True}]
+        monkeypatch.setattr(http_routes.asyncio, 'wait_for', original_wait_for)
+        fresh = await reader('workbuddy')
+        assert fresh == [{'account_label': '主号', 'logged_in': True}]
+        assert fresh is not cache[key][1]
+        assert len(calls) == 1
+
+        # 陈旧缓存立即返回旧列表，并仅调度一次普通后台刷新。
+        release.clear()
+        started.clear()
+        cache[key] = (time.monotonic() - 61, [{'account_label': '旧值'}])
+        stale = await reader('workbuddy')
+        assert stale == [{'account_label': '旧值'}]
+        await started.wait()
+        await reader('workbuddy')
+        assert len(calls) == 2
+        release.set()
+        await tasks[key]
+        assert calls == [('workbuddy', False, False), ('workbuddy', False, False)]
+
+    anyio.run(run)
+
+
+def test_real_monitor_snapshot_uses_pool_cache_without_live_refresh(hub, monkeypatch):
+    group = {'active': 'a', 'items': [{'id': 'a', 'name': '主号'}, {'id': 'b', 'name': '备号'}]}
+    real_accounts = http_routes.ea.accounts
+
+    def accounts(db, engine):
+        return group if engine == 'workbuddy' else real_accounts(db, engine)
+
+    async def get_all_quotas(self, force=False, **kwargs):
+        assert force is False
+        return [{'engine': 'workbuddy', 'name': 'WorkBuddy', 'logged_in': True,
+                 'account': 'main@example.com', 'windows': []}]
+
+    fetch_calls = []
+
+    async def inspect_accounts(self, engine, force=False, *, live_agy=False):
+        fetch_calls.append((force, live_agy))
+        return [
+            {'engine': engine, 'account_label': '主号', 'is_active': True, 'logged_in': True,
+             'credits_total': 60, 'credits_capacity': 1000, 'windows': []},
+            {'engine': engine, 'account_label': '备号', 'is_active': False, 'logged_in': True,
+             'credits_total': 1000, 'credits_capacity': 1000, 'windows': []},
+        ]
+
+    monkeypatch.setattr(http_routes.ea, 'accounts', accounts)
+    monkeypatch.setattr(usage_core.QuotaInspector, 'get_all_quotas', get_all_quotas)
+    monkeypatch.setattr(usage_core.QuotaInspector, 'inspect_engine_accounts', inspect_accounts)
+    response = hub.client.get('/api/monitor/snapshot')
+    assert response.status_code == 200, response.text
+    card = response.json()['quotas'][0]
+    assert card['account_count'] == 2
+    assert card['pool_remaining_pct'] == 53
+    assert card['pool_summary'] == '活跃 主号 · 共剩 1,060 积分'
+    assert fetch_calls == [(False, False)]

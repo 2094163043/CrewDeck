@@ -4,7 +4,7 @@
 
 # CrewDeck
 
-**v1.1.0 · Proactive Multi-CLI Orchestration & Relay Workbench**
+**v1.1.1 · Proactive Multi-CLI Orchestration & Relay Workbench**
 
 Drive native AI CLIs as one accountable crew: a Hub reviews, Executors build, an Advisor handles high-stakes forks, and Dot / Muse keep long-running work moving.
 
@@ -15,12 +15,12 @@ Drive native AI CLIs as one accountable crew: a Hub reviews, Executors build, an
 [![License](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#run-from-source)
 
-[Download](#download-six-native-clients--webpwa) · [v1.1.0 capabilities](#v110-capability-matrix) · [Agent setup](#agent-one-shot-setup) · [Docs](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
+[Download](#download-six-native-clients--webpwa) · [v1.1.1 capabilities](#v111-capability-matrix) · [Agent setup](#agent-one-shot-setup) · [Docs](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 <p align="center">
-  <img alt="CrewDeck v1.1.0 architecture: six native clients, Agent OS, native CLIs, and safe exits" src="docs/images/architecture.svg" width="92%">
+  <img alt="CrewDeck v1.1.1 architecture: six native clients, Agent OS, native CLIs, and safe exits" src="docs/images/architecture.svg" width="92%">
 </p>
 
 ## Why CrewDeck
@@ -37,9 +37,9 @@ The operating model is a **three-body crew**:
 
 **Cost and account boundary.** CrewDeck records usage locally, visualizes available 5h/7d quotas, and forecasts remaining capacity. Accounts on the same channel have **explicit selection and lock boundaries**; custom API channels support **daily/total cost limits** and stop requests when a configured limit is reached. CrewDeck does **not** promise quota-driven automatic dispatch, automatic account rotation, or cross-channel failover. The provider's own quota and billing pages remain authoritative.
 
-## v1.1.0 Capability Matrix
+## v1.1.1 Capability Matrix
 
-| Area | What you can do in v1.1.0 |
+| Area | What you can do in v1.1.1 |
 | :--- | :--- |
 | **Hub-Worker delegation + native scheduling** | Delegate read-only planning and scoped writes across 11 native CLI drivers plus custom API providers; enforce file-level write locks, queue overlapping work without token burn, run `--verify-cmd`, and request same-side read-only blind review. |
 | **Official ACP Registry 1.0.0 + universal ACP runtime** | Start from a built-in **47-entry Apache-2.0 official snapshot**, sync the live catalog online, and enable **36 deduplicated `ext:*` ACP extensions**; includes host/ARM64 compatibility checks, copyable manual install commands, plan/auto approvals, multi-turn resume, and a four-viewport discovery UI. |
@@ -50,8 +50,8 @@ The operating model is a **three-body crew**:
 | **Long-term memory + sensitive-data guardrails** | Persist explicit user preferences and established rules across conversations at global, workspace, or space scope; suspected credentials are rejected at memory write and filtered on use. |
 | **Muse Sentinel action approval** | Review sensitive actions before execution: email, external webhook writes, external IM, high-risk shell commands, and browser form submissions. Approvals support pending / approved / rejected / executed / expired states. |
 | **Event connectors** | Trigger a target conversation from Webhook, read-only incremental IMAP email, public-web watch, or relay-hook events; keep connector secrets in an isolated vault with masked readback. |
-| **New `/relay`** | Start from a blank new conversation or an existing target; wait on one upstream or fan in several; inherit safe model settings through `resolve_safe_model_choice`; keep the generated handoff header within **1,200 characters** to prevent context bloat. |
-| **`/monitor` read-only second screen** | Open `/monitor` for a read-only snapshot of running work. Mutating requests from the monitor view are blocked; `GET /api/monitor/snapshot` returns a no-store aggregate snapshot. |
+| **New `/relay`** | Start from a blank new conversation or an existing target; wait on one upstream or fan in several; inherit safe model settings through `resolve_safe_model_choice`; keep the generated handoff header within **1,200 characters**. Zero-token wait state survives snapshots and detail-cache reloads, and a new upstream turn clears stale completion state. |
+| **`/monitor` read-only second screen** | Open `/monitor` for a dual-theme, read-only view of running work and authenticated multi-account quota pools. Mutating requests from the monitor view are blocked; `GET /api/monitor/snapshot` returns a no-store aggregate snapshot. |
 | **Fast mobile / iPad interactions** | Responsive streaming, stable bottom navigation, touch-safe sheets, non-overlapping controls, and a composer of at least `16px` to avoid iOS focus zoom. |
 | **Blue-green releases** | Start the standby slot, switch the fixed router, drain active work from the old slot, and inspect status or rollback instructions with `scripts/bluegreen_deploy.sh`. |
 | **Privacy audit** | Run `scripts/privacy_audit.py` as the release gate for forbidden private accounts, domains, local paths, and internal network ranges. |
@@ -66,7 +66,7 @@ The universal ACP runtime streams text, thinking, plans, tool calls and usage; a
 
 ## Download: Six Native Clients + Web/PWA
 
-All official builds live in [**GitHub Releases**](https://github.com/2094163043/CrewDeck/releases/latest). v1.1.0 uses the same **M4 icon system** on the web and all six native platforms.
+All official builds live in [**GitHub Releases**](https://github.com/2094163043/CrewDeck/releases/latest). v1.1.1 uses the same **M4 icon system** on the web and all six native platforms.
 
 | Platform | Native client | Release format |
 | :--- | :--- | :--- |
@@ -82,7 +82,7 @@ Desktop packages include the local engine: choose a local workbench or a remote 
 
 **Artifacts and rollback**
 
-- Desktop and Android are required release jobs; iOS and HarmonyOS are optional and may be skipped unless enabled in the workflow. Check the assets actually attached to the v1.1.0 Release rather than assuming every optional package exists.
+- Desktop and Android are required release jobs; iOS and HarmonyOS are optional and may be skipped unless enabled in the workflow. Check the assets actually attached to the v1.1.1 Release rather than assuming every optional package exists.
 - Manual installs use the platform package. `.sig`, `.app.tar.gz`, `latest.json`, and `releases-manifest.json` support signed in-app updates and integrity checks; `SHA256SUMS.txt` verifies downloads.
 - Keep the previous installer and a backup of the application data before upgrading. To roll back a native client, install the previous platform package and restore its compatible data backup. For self-hosted blue-green deployments, use `./scripts/bluegreen_deploy.sh --status` and `--rollback`; the script prints non-destructive instructions rather than deleting data.
 - Windows builds are not commercially signed and macOS builds are not notarized. See [Download notes](docs/GUIDE.md#first-launch-notes) and the [Code Signing Policy](docs/code-signing-policy.md).
@@ -162,7 +162,7 @@ Then open `http://127.0.0.1:18880`. The built-in skill is at [`skills/builtin/cr
 /remind    Configure per-session reminders and "notify me when done".
 ```
 
-Waiting itself does not run model turns. The generated relay handoff header is capped at 1,200 characters; choose `summary`, `diff_only`, or `minimal` handoff mode to control how much context is carried.
+Waiting itself does not run model turns. Relay wait state survives snapshot refreshes and detail-cache reloads, while a new upstream turn clears stale completion state. The generated relay handoff header is capped at 1,200 characters; choose `summary`, `diff_only`, or `minimal` handoff mode to control how much context is carried.
 
 ### Privacy audit and blue-green status
 
@@ -204,8 +204,8 @@ Open `http://127.0.0.1:18880`. For a 24/7 shared workbench, run on an always-on 
 | Quota governance | Local usage ledger, available quota cards, forecasts, explicit account selection/locks, API provider cost limits | Provider quota and billing pages are authoritative; no automatic cross-channel dispatch |
 | Write locks & verification | Scoped write locking, queued waits, `--verify-cmd`, same-side blind review | Test exit codes do not prove semantic correctness |
 | Advisor gate | Three enum values, ≤ 3 KB plain text, 5h / 3-call circuit breaker, dry-run and audited override | Underlying CLI and account must be available |
-| `/relay` | Zero-token waiting, fan-in, blank-target creation, safe AGY model fallback, 1,200-character handoff header | Relay state belongs to one Hub data store; it is not a distributed queue |
-| `/monitor` | Read-only monitor view and no-store snapshot API; monitor-originated mutations are rejected | Reachable Hub and appropriate view permissions are required |
+| `/relay` | Zero-token waiting, fan-in, blank-target creation, safe AGY model fallback, 1,200-character handoff header, snapshot/cache persistence, upstream re-run status reset | Relay state belongs to one Hub data store; it is not a distributed queue |
+| `/monitor` | Read-only dual-theme monitor, authenticated multi-account pool quota summary, no-store snapshot API; monitor-originated mutations are rejected | Reachable Hub and appropriate view permissions are required |
 | Agent OS | Spaces, cards, memory guardrails, approvals, event connectors, masked connector secrets | IMAP, webhooks, web watch, Chromium, and external services need their own configuration |
 | Native clients | Six platform sources and CI release jobs | Optional iOS / HarmonyOS builds may be skipped; native CLIs still need a compatible host |
 | Blue-green deploy | Slot switching, active-run draining, status and rollback instructions | Requires systemd; first bootstrap needs a maintenance window |

@@ -513,11 +513,56 @@ async function testWaitingBannerRenderAndIdempotent() {
   // 数据变化时内容重建但节点仍复用。
   const advanced = JSON.parse(JSON.stringify(thread));
   advanced.waiting_relay.completed_ids = ['u1', 'u2'];
-  api.renderWaitingBanner(container, advanced, hooks);
+  api.renderWaitingBanner(container, advanced, { ...hooks, getThreads: () => [{ id: 'u1', last_status: 'done' }, { id: 'u2', last_status: 'done' }] });
   assert.equal(container.querySelectorAll('.wr-wait-banner').length, 1);
   assert.match(container.querySelector('.wr-wait-count').textContent, /2 \/ 2/, '上游全部完成后进度必须更新');
   assert.equal(container.querySelector('.wr-wait-banner'), banner);
   assert.equal(toasts.length, 0, '渲染路径不应弹提示');
+}
+
+// ===== 等待横条：上游续聊后实时运行态压过陈旧完成/失败登记 =====
+async function testWaitingBannerUpstreamRerunPriority() {
+  const app = boot();
+  const { api, document } = app;
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  let upstreams = [
+    { id: 'u1', last_status: 'done' },
+    { id: 'u2', last_status: 'done' },
+  ];
+  const hooks = { ...app.hooks, getThreads: () => upstreams };
+  const thread = {
+    id: 'd1', waiting_relay: {
+      relay_id: 'r1', status: 'waiting', watch_thread_ids: ['u1', 'u2'],
+      completed_ids: ['u1', 'u2'], failed_ids: ['u2'], prompt_preview: '继续汇总',
+    },
+  };
+  assert.equal(api.renderWaitingBanner(container, thread, hooks), true);
+  assert.match(container.querySelector('.wr-wait-count').textContent, /已完成 1 \/ 2/);
+  assert.equal(container.querySelectorAll('.wr-pill.is-fail').length, 1, '非运行态失败登记优先于完成登记');
+  assert.equal(container.querySelectorAll('.wr-pill.is-done').length, 1, '失败上游不计入完成数');
+
+  // u1 重新开始跑且服务端进度尚未回退：运行中优先于 completed/failed，并立即重绘。
+  upstreams = [{ id: 'u1', running: true, last_status: 'running' }, { id: 'u2', last_status: 'done' }];
+  assert.equal(api.renderWaitingBanner(container, thread, hooks), true);
+  const banner = container.querySelector('.wr-wait-banner');
+  assert.equal(banner.querySelectorAll('.wr-pill.is-run').length, 1);
+  assert.equal(banner.querySelectorAll('.wr-pill.is-fail').length, 1);
+  assert.equal(banner.querySelectorAll('.wr-pill.is-done').length, 0);
+  assert.match(banner.querySelector('.wr-wait-count').textContent, /已完成 0 \/ 2/);
+  assert.match(banner.querySelector('.wr-wait-title').getAttribute('data-wr-title-mini'), /等待 0\/2 路完成/);
+
+  // 失败登记清除且两路都完成时，才计入 2/2。
+  thread.waiting_relay.failed_ids = [];
+  upstreams = [{ id: 'u1', last_status: 'done' }, { id: 'u2', last_status: 'done' }];
+  assert.equal(api.renderWaitingBanner(container, thread, hooks), true);
+  assert.match(container.querySelector('.wr-wait-count').textContent, /已完成 2 \/ 2/);
+
+  // 仅 last_status=running 也应优先于完成登记，且 lookupThread 查询链路有效。
+  upstreams = [{ id: 'u1', last_status: 'running' }];
+  assert.equal(api.renderWaitingBanner(container, thread, { ...hooks, lookupThread: (id) => upstreams.find((item) => item.id === id) }), true);
+  assert.equal(container.querySelectorAll('.wr-pill.is-run').length, 1);
+  assert.match(container.querySelector('.wr-wait-count').textContent, /已完成 1 \/ 2/);
 }
 
 // ===== 等待横条：立即触发 trigger-now =====
@@ -999,6 +1044,15 @@ async function testGlobalEventHandler() {
   assert.deepEqual(seen.refresh, ['relay_updated']);
   assert.equal(seen.relay, 1);
 
+  const payloads = [];
+  const relayHooks = { ...hooks, onRelayUpdated: (relay) => payloads.push(relay), onRefresh: (kind, relay) => payloads.push(relay) };
+  assert.equal(api.handleGlobalEvent({ type: 'relay_updated', relays: [{ id: 'r2' }, { id: 'r3' }] }, relayHooks), true);
+  assert.deepEqual(payloads, [[{ id: 'r2' }, { id: 'r3' }], [{ id: 'r2' }, { id: 'r3' }]], 'relays 数组须原样传给两个刷新回调');
+  assert.equal(api.handleGlobalEvent({ type: 'relay_updated', relays: { id: 'r4' } }, relayHooks), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(payloads.at(-1))), [{ id: 'r4' }], '单个 relays 对象载荷统一包装为单元素数组（跨 VM realm 比较结构）');
+  assert.equal(api.handleGlobalEvent({ type: 'app-event', detail: { type: 'relay_updated', relays: [{ id: 'r5' }] } }, relayHooks), true);
+  assert.deepEqual(payloads.at(-1), [{ id: 'r5' }], 'detail 中 relays 数组须兼容');
+
   assert.equal(api.handleGlobalEvent({ type: 'thread_state', thread: { id: 't1' } }, hooks), true);
   assert.equal(seen.thread.id, 't1');
 
@@ -1350,6 +1404,7 @@ async function run() {
     testSidebarBadgeBlockedAndBell,
     testSidebarBadgeXssEscape,
     testWaitingBannerRenderAndIdempotent,
+    testWaitingBannerUpstreamRerunPriority,
     testWaitingBannerTriggerNow,
     testWaitingBannerTriggerFailureAndCancel,
     testWaitingBannerEditHookAndCleanup,

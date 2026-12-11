@@ -305,8 +305,17 @@
   function applyQueueThread(thread){
     if(!thread) return;
     const index=state.threads.findIndex(item=>item.id===thread.id);
-    if(index<0) state.threads.unshift(thread); else state.threads[index]=thread;
-    if(thread.id===state.activeThreadId) state.activeThread=thread;
+    const previous=index>=0?state.threads[index]:(thread.id===state.activeThreadId?state.activeThread:null);
+    // 精简快照未下发的接力字段沿用本地状态，显式 null/false 仍按新值清除。
+    const merge=typeof mergeThreadKeepingTurnControl==='function'
+      ? (prev,next)=>mergeThreadKeepingTurnControl(prev,next) : (prev,next)=>({...prev,...next});
+    const incoming={...thread};
+    for(const key of ['waiting_relay','push_when_done']){
+      if(!Object.hasOwn(thread,key) && previous && Object.hasOwn(previous,key)) incoming[key]=previous[key];
+    }
+    const next=previous?merge(previous,incoming):incoming;
+    if(index<0) state.threads.unshift(next); else state.threads[index]=next;
+    if(thread.id===state.activeThreadId) state.activeThread=next;
     renderThreads(new Set([thread.id])); renderQueueTray(); syncComposerActions();
   }
   function settlePreviousTurn(messages,result){

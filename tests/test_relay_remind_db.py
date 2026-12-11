@@ -220,6 +220,8 @@ def test_trigger_on_done_blocks_on_failure(tmp_path):
 def test_claim_mutual_exclusion_between_slots(tmp_path):
     db = _make_db(tmp_path)
     relay = _relay(db, 'tA', ['tB'])
+    # 领取前必须先齐活；旧测试直接领取未完成规则不再合法。
+    db.record_relay_upstream_outcome('tB', 'done')
     now = 1_000_000.0
     first = db.claim_due_thread_relay(relay['id'], 'slot-blue', now_ts=now)
     assert first is not None and first['lease_instance_id'] == 'slot-blue'
@@ -415,3 +417,75 @@ def test_delete_thread_without_relay_rows(tmp_path):
     assert db.get_thread_reminder(tid) is None
     assert db.list_thread_relays() == []
     db.close()
+
+
+# ---------------- 上游续聊回退与领取实时状态护栏 ----------------
+
+def test_reset_upstream_progress_rolls_back_and_invalidates_target(tmp_path):
+    db = _make_db(tmp_path)
+    target = db.create_thread(title='目标')['id']
+    relay = _relay(db, target, ['up', 'other'])
+    db.record_relay_upstream_outcome('up', 'done')
+    before_rev = db.thread_revision(target)
+    affected = db.reset_relay_upstream_progress('up')
+    assert [item['id'] for item in affected] == [relay['id']]
+    fresh = affected[0]
+    assert fresh['status'] == 'waiting' and fresh['completed_ids'] == []
+    assert fresh['failed_ids'] == [] and fresh['last_error'] == ''
+    assert db.thread_revision(target) != before_rev
+    # 未登记的重复回退不写库、不返回假变化。
+    assert db.reset_relay_upstream_progress('up') == []
+
+
+def test_blocked_upstream_reset_restores_waiting_only_when_last_failure_clears(tmp_path):
+    db = _make_db(tmp_path)
+    single = _relay(db, 't1', ['up'])
+    db.record_relay_upstream_outcome('up', 'error')
+    db.update_thread_relay(single['id'], lease_instance_id='old', lease_until=9999999999)
+    restored = db.reset_relay_upstream_progress('up')[0]
+    assert restored['status'] == 'waiting' and restored['failed_ids'] == []
+    assert restored['last_error'] == '' and restored['lease_instance_id'] == ''
+    assert restored['lease_until'] == 0
+
+    multi = _relay(db, 't2', ['up', 'other'])
+    db.record_relay_upstream_outcome('up', 'error')
+    db.record_relay_upstream_outcome('other', 'error')
+    still_blocked = db.reset_relay_upstream_progress('up')[0]
+    assert still_blocked['id'] == multi['id'] and still_blocked['status'] == 'blocked'
+    assert still_blocked['failed_ids'] == ['other']
+
+
+def test_outcome_buckets_stay_exclusive_and_blocked_success_can_trigger(tmp_path):
+    db = _make_db(tmp_path)
+    relay = _relay(db, 'target', ['up'])
+    assert db.record_relay_upstream_outcome('up', 'error') == []
+    assert db.get_thread_relay(relay['id'])['failed_ids'] == ['up']
+    results = db.record_relay_upstream_outcome('up', 'done')
+    assert len(results) == 1
+    assert results[0]['completed_ids'] == ['up'] and results[0]['failed_ids'] == []
+    assert results[0]['status'] == 'waiting' and results[0]['last_error'] == ''
+    assert db.claim_due_thread_relay(relay['id'], 'slot-a') is not None
+
+    reverse = _relay(db, 'target2', ['up2'])
+    db.record_relay_upstream_outcome('up2', 'done')
+    assert db.record_relay_upstream_outcome('up2', 'error') == []
+    assert db.get_thread_relay(reverse['id'])['completed_ids'] == []
+    assert db.get_thread_relay(reverse['id'])['failed_ids'] == ['up2']
+
+
+def test_claim_rejects_unready_and_running_upstreams(tmp_path):
+    db = _make_db(tmp_path)
+    relay = _relay(db, 'target', ['up'])
+    assert db.claim_due_thread_relay(relay['id'], 'slot') is None
+    db.record_relay_upstream_outcome('up', 'done')
+    up = db.create_thread(title='运行上游')['id']
+    db.update_thread_relay(relay['id'], watch_thread_ids=[up, 'late'])
+    db.record_relay_upstream_outcome('late', 'done')
+    db.set_thread_run_state(up, last_status='running')
+    assert db.claim_due_thread_relay(relay['id'], 'slot') is None
+    db.set_thread_run_state(up, last_status='done')
+    db.record_relay_upstream_outcome(up, 'done')
+    db.upsert_run_lease(up)
+    assert db.claim_due_thread_relay(relay['id'], 'slot') is None
+    db.delete_run_lease(up)
+    assert db.claim_due_thread_relay(relay['id'], 'slot') is not None

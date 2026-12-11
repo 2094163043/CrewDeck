@@ -1625,11 +1625,14 @@ def build_api_app(
             cached['fallback'] = compaction_reader.read_db_status(db, owner, checkpoint, cached['events'])
         return cached, cached['fallback']
 
-    def live_detail_stamp(owner, page, before, slim, compaction_status):
-        """为运行中会话生成瞬时游标，避免 HTTP 拉取后建 WS 重复下发整份快照。"""
+    async def live_detail_stamp(owner, page, before, slim, compaction_status, relay_state=None):
+        """为运行中会话生成瞬时游标，接力与提醒变化也必须穿透快速路径。"""
         live = getattr(runner, 'agy_live_metrics', {}).get(owner)
         context = (live[0], live[1].get('agy_context_updated_at')) if live else None
-        return _digest([epoch, 'live', owner, page, before, bool(slim), detail_stamp(False, owner), compaction_status, context])
+        if relay_state is None:
+            relay_state = await _thread_relay_push_state(owner)
+        return _digest([epoch, 'live', owner, page, before, bool(slim), detail_stamp(False, owner),
+                        compaction_status, context, relay_state])
 
     def restore_agy_history(messages, thread, compaction_status):
         # 精简 SQL 投影已去掉已完成的工具明细。只有疑似旧回执且有工具的记录需要查原生步标记。
@@ -1659,7 +1662,8 @@ def build_api_app(
             return
         last_message = messages[-1]
         followup = runner.followup_question_for_thread(thread, last_message)
-        if followup is None and slim and last_message.get('role') == 'assistant' and last_message.get('status') == 'done':
+        if (followup is None and slim
+                and last_message.get('role') == 'assistant' and last_message.get('status') == 'done'):
             complete = await asyncio.to_thread(db.message_page, thread['id'], last_message['id'] + 1, slim=False)
             complete_last = (complete['messages'] or [None])[-1]
             followup = runner.followup_question_for_thread(thread, complete_last)
@@ -1690,12 +1694,13 @@ def build_api_app(
         并入快照 rev；读取失败降级为空，不阻断侧栏加载。
         """
         try:
-            relays_map = db.list_waiting_relay_summary_map()
+            relays_map = db.list_waiting_relay_summary_map() if hasattr(db, 'list_waiting_relay_summary_map') else {}
         except Exception:
             relays_map = {}
         try:
             push_ids = sorted(str(row.get('thread_id') or '')
-                              for row in db.list_thread_reminders(push_when_done_only=True)
+                              for row in (db.list_thread_reminders(push_when_done_only=True)
+                                          if hasattr(db, 'list_thread_reminders') else [])
                               if row.get('thread_id'))
         except Exception:
             push_ids = []
@@ -1714,6 +1719,24 @@ def build_api_app(
                 upstream = None
             titles.append(str((upstream or {}).get('title') or wid))
         return dict(summary, watch_titles=titles)
+
+    def _thread_relay_push_state_sync(thread_id):
+        """读取单个目标会话的接力与提醒附加状态，异常时按空状态降级。"""
+        relays_map, push_ids = _relay_push_overlays()
+        return dict(waiting_relay=_waiting_relay_with_titles(relays_map, str(thread_id)),
+                    push_when_done=str(thread_id) in set(push_ids))
+
+    async def _thread_relay_push_state(thread_id):
+        """异步读取附加状态，SQLite 查询不阻塞事件循环。"""
+        return await asyncio.to_thread(_thread_relay_push_state_sync, thread_id)
+
+    def _decorate_thread_relay_push(detail, relay_state):
+        """浅拷贝详情与线程后附加状态，避免污染 detail_payloads 中的原始缓存。"""
+        if 'thread' not in detail or detail.get('unchanged'):
+            return detail
+        decorated = detail.copy()
+        decorated['thread'] = dict(detail['thread'], **relay_state)
+        return decorated
 
     def threads_snapshot():
         relays_map, push_ids = _relay_push_overlays()
@@ -1770,7 +1793,8 @@ def build_api_app(
             inputs, compaction_status = await cloud_compaction(owner, rev[0])
             if not inputs:
                 return None
-            rev += (compaction_status,)
+            relay_state = await _thread_relay_push_state(owner)
+            rev += (compaction_status, _digest(relay_state))
         prior = versions.get(key)
         if prior and prior[0] == rev and (peek or not prior[2]) and time.monotonic() < prior[5]:
             if not local or bridge_mgr.get_host(prior[3]) == prior[4]:
@@ -1780,7 +1804,10 @@ def build_api_app(
                 cached_entry = detail_payloads.get(key)
                 if cached_entry and cached_entry[0] == prior[1]:
                     detail_payloads.move_to_end(key)
-                    return cached_entry[1].copy()
+                    copied = cached_entry[1].copy()
+                    if 'thread' in copied:
+                        copied['thread'] = dict(copied['thread'])
+                    return copied
         if local:
             detail = bridge_mgr.session_page(owner, before) if page == 1 else bridge_mgr.get_session_detail(owner)
             if not detail:
@@ -1802,7 +1829,7 @@ def build_api_app(
             thread, history, marked_read = await asyncio.to_thread(load_cloud_history)
             if marked_read:
                 runner.broadcast_global(dict(type='thread_read', thread_id=owner))
-                rev = (*detail_stamp(False, owner), compaction_status)
+                rev = (*detail_stamp(False, owner), compaction_status, _digest(relay_state))
             if any(msg.get('engine') == 'agy' and msg.get('role') == 'assistant' and msg.get('status') != 'streaming'
                    for msg in history['messages']):
                 await asyncio.to_thread(restore_agy_history, history['messages'], thread, compaction_status)
@@ -1810,6 +1837,7 @@ def build_api_app(
             detail = dict(thread=_enrich_thread(runner, thread), compact_events=inputs['events'],
                           compaction_status=compaction_status, **history)
             await attach_followup_question(detail['thread'], detail['messages'], slim)
+            detail = _decorate_thread_relay_push(detail, relay_state)
         meta = detail.get('session') if local else detail['thread']
         version = None
         if not meta.get('running') and not any(msg.get('status') == 'streaming' for msg in detail['messages']):
@@ -3187,18 +3215,10 @@ def build_api_app(
         detail = await cached_detail('thread', thread_id, page, before, slim == '1', known_version, peek)
         if not detail:
             raise HTTPException(status_code=404, detail="对话不存在")
-        if not detail.get('unchanged') and 'thread' in detail:
-            # 详情出口与侧栏列表口径对齐：附加等待接力摘要与跑完推送标记。
-            # cached_detail 命中缓存时只返回浅拷贝，必须再浅拷贝 detail 与
-            # detail['thread'] 后才能写附加字段，绝不污染缓存中的原始 dict。
-            relays_map, push_ids = await asyncio.to_thread(_relay_push_overlays)
-            detail = detail.copy()
-            thread_overlay = dict(detail['thread'])
-            thread_overlay['waiting_relay'] = _waiting_relay_with_titles(relays_map, thread_id)
-            thread_overlay['push_when_done'] = thread_id in set(push_ids)
-            detail['thread'] = thread_overlay
         if 'version' not in detail:
-            response.headers['X-TailAI-Live-Stamp'] = live_detail_stamp(thread_id, page, before, slim == '1', detail['compaction_status'])
+            response.headers['X-TailAI-Live-Stamp'] = await live_detail_stamp(
+                thread_id, page, before, slim == '1', detail['compaction_status'],
+                {key: detail['thread'].get(key) for key in ('waiting_relay', 'push_when_done')})
         return detail
 
     @app.get('/api/threads/{thread_id}/cli-diagnostics')
@@ -3923,7 +3943,7 @@ def build_api_app(
             is_slim = params.get('slim') == '1'
             live_stamp = params.get('live_stamp', '').strip()
             inputs, status = await cloud_compaction(thread_id, detail_stamp(False, thread_id)[0]) if live_stamp else (None, None)
-            if inputs and live_stamp == live_detail_stamp(thread_id, page_i, before_i, is_slim, status):
+            if inputs and live_stamp == await live_detail_stamp(thread_id, page_i, before_i, is_slim, status):
                 await websocket.send_json(dict(type='snapshot', unchanged=True, live_stamp=live_stamp))
             else:
                 detail = await cached_detail('thread', thread_id, page_i, before_i, is_slim, params.get('known_version'))
@@ -4646,6 +4666,37 @@ def build_api_app(
 
     app.mount("/static", PrecompressedStaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    async def _monitor_multi_account_quotas(engine: str) -> list[dict[str, Any]]:
+        """副屏复用主屏多账号缓存；只读探测，冷缓存最多等待 2.8 秒。"""
+        try:
+            group = ea.accounts(db, engine)
+            if len(list(group.get("items") or [])) <= 1:
+                return []
+            c_key = account_quota_key(engine, group)
+        except Exception:
+            return []
+        cached = multi_account_quotas_cache.get(c_key)
+        if cached is not None and time.monotonic() - cached[0] < 60:
+            return list(cached[1])
+        if cached is not None:
+            _schedule_bg_multi_refresh(engine, c_key)
+            return list(cached[1])
+        if control.draining:
+            return []
+        _schedule_bg_multi_refresh(engine, c_key)
+        task = multi_account_bg_tasks.get(c_key)
+        if task is None:
+            return []
+        try:
+            # shield + wait_for：请求超时/被取消都不会取消共享后台任务。
+            await asyncio.wait_for(asyncio.shield(task), timeout=2.8)
+            # 后台任务只负责写共享缓存；完成后直接读取，避免依赖任务返回值。
+            refreshed = multi_account_quotas_cache.get(c_key)
+            return list(refreshed[1]) if refreshed is not None else []
+        except Exception:
+            # 包括 TimeoutError：仅放弃本次等待，shield 保证后台任务继续。
+            return []
+
     # 副屏只读监工路由薄接入（GET /monitor 与 GET /api/monitor/snapshot）。
     # 必须注册于 /static 挂载与 SPA catch-all 之前，确保 /monitor 优先返回真实 monitor.html；
     # threads_snapshot 为零参同步函数，返回 (threads, windows, version) 元组，由监工模块自行适配。
@@ -4656,6 +4707,7 @@ def build_api_app(
         threads_snapshot_fn=threads_snapshot,
         quota_inspector=quota_inspector,
         active_slot_fn=lambda: _hub_config.HUB_SLOT,
+        multi_account_quotas_fn=_monitor_multi_account_quotas,
     )
 
     # 按 mtime_ns 与 size 缓存 index.html 内容，避免每次首屏访问重复读盘。

@@ -577,37 +577,139 @@ class ThreadRelayService:
             return 'interrupted'
         return status
 
-    # ---------------- 兜底巡检补漏 ----------------
+    # ---------------- 上游开始 / 兜底巡检补漏 ----------------
+
+    def _build_relay_event_payload(self, relay: dict) -> dict:
+        """组装前端刷新接力所需的完整摘要，标题读取失败时回退上游 ID。"""
+        relay = relay if isinstance(relay, dict) else {}
+        watch_ids = [str(wid) for wid in (relay.get('watch_thread_ids') or [])]
+        titles: list[str] = []
+        for wid in watch_ids:
+            try:
+                thread = self.db.get_thread(wid) or {}
+            except Exception:
+                thread = {}
+            titles.append(str(thread.get('title') or wid))
+        return {
+            'id': str(relay.get('id') or ''),
+            'relay_id': str(relay.get('id') or ''),
+            'target_thread_id': str(relay.get('target_thread_id') or ''),
+            'watch_thread_ids': watch_ids,
+            'watch_titles': titles,
+            'completed_ids': list(relay.get('completed_ids') or []),
+            'failed_ids': list(relay.get('failed_ids') or []),
+            'trigger_on': str(relay.get('trigger_on') or ''),
+            'auto_accept_recommended': bool(relay.get('auto_accept_recommended')),
+            'status': str(relay.get('status') or ''),
+            'prompt_preview': str(relay.get('prompt') or '')[:80],
+            'last_error': str(relay.get('last_error') or ''),
+        }
+
+    def _bump_target_thread(self, relay: dict) -> None:
+        """目标线程摘要含接力进度，安全推进其缓存版本。"""
+        bump = getattr(self.runner, 'bump_thread_state', None)
+        target_id = str((relay or {}).get('target_thread_id') or '')
+        if target_id and callable(bump):
+            try:
+                bump(target_id)
+            except Exception:
+                logging.exception('接力目标线程版本推进失败 (target_id=%s)', target_id)
+
+    def _upstream_is_running(self, thread_id: str, thread: dict | None = None) -> bool:
+        """综合运行器、持久状态与未暂停队列判断上游是否仍在连续工作。"""
+        running = getattr(self.runner, 'is_running', None)
+        if callable(running):
+            try:
+                if running(thread_id):
+                    return True
+            except Exception:
+                logging.exception('接力上游运行态读取异常 (watch=%s)', thread_id)
+        if thread is None:
+            try:
+                thread = self.db.get_thread(thread_id) or {}
+            except Exception:
+                thread = {}
+        if str(thread.get('last_status') or '') == 'running':
+            return True
+        queued = getattr(self.runner, '_queued_turns', None)
+        if isinstance(queued, dict) and queued.get(thread_id):
+            paused = getattr(self.runner, 'is_queue_paused', None)
+            if callable(paused):
+                try:
+                    return not bool(paused(thread_id))
+                except Exception:
+                    pass
+            paused_map = getattr(self.runner, '_queue_paused', {})
+            if isinstance(paused_map, dict):
+                return not bool(paused_map.get(thread_id))
+            return True
+        return False
+
+    def handle_upstream_started(self, thread_id: str) -> list[dict]:
+        """同步回退上游结束标记并广播，兼容同步/异步调用且不阻断启动链路。"""
+        wid = str(thread_id or '').strip()
+        if not wid:
+            return []
+        try:
+            affected = self.db.reset_relay_upstream_progress(wid) or []
+        except Exception:
+            logging.exception('接力上游开始回退异常 (watch=%s)', wid)
+            return []
+        for relay in affected:
+            self._bump_target_thread(relay)
+        if affected:
+            self._broadcast_relay_updated(
+                [self._build_relay_event_payload(relay) for relay in affected],
+                reason='upstream_started')
+        return affected
+
+    def _broadcast_progress_relays(self, relay_ids: set[str]) -> None:
+        """广播尚未触发、仅进度或阻塞恢复发生变化的完整接力摘要。"""
+        relays: list[dict] = []
+        for rid in relay_ids:
+            try:
+                fresh = self.db.get_thread_relay(rid)
+            except Exception:
+                continue
+            if fresh and str(fresh.get('status') or '') in ('waiting', 'blocked'):
+                relays.append(self._build_relay_event_payload(fresh))
+                self._bump_target_thread(fresh)
+        if relays:
+            self._broadcast_relay_updated(relays, reason='progress')
 
     async def tick(self, now_ts: float | None = None) -> int:
-        """扫描 waiting 规则中上游 DB last_status 已到终态但漏过内存事件的情况。
-
-        兼容蓝绿切换 / 服务重启后丢事件：以 DB 持久状态为准补记上游结果，
-        齐活规则经 _execute_relay 原子领取后触发下游。返回成功触发的规则数。
-        """
+        """巡检 waiting/blocked 规则：回退运行中陈旧标记，补记真正结束的上游。"""
         if not self.can_claim():
             return 0
         try:
             waiting = self.db.list_thread_relays(status='waiting', limit=500)
+            blocked = self.db.list_thread_relays(status='blocked', limit=500)
         except Exception:
-            logging.exception('接力兜底巡检读取 waiting 规则失败')
+            logging.exception('接力兜底巡检读取等待规则失败')
             return 0
-        # 补记前保留规则状态快照，兜底巡检转 blocked 时同样发送提醒与广播。
+        relays = [*waiting, *blocked]
         before = {str(r['id']): str(r.get('status') or '')
-                  for r in waiting if isinstance(r, dict) and r.get('id')}
+                  for r in relays if isinstance(r, dict) and r.get('id')}
         ready: dict[str, dict] = {}
-        for relay in waiting:
+        progress_ids: set[str] = set()
+        reset_ids: set[str] = set()
+        for relay in relays:
             if not isinstance(relay, dict):
                 continue
             watch_ids = [str(w) for w in (relay.get('watch_thread_ids') or []) if str(w or '').strip()]
             recorded = {str(x) for x in (relay.get('completed_ids') or [])} | {
                 str(x) for x in (relay.get('failed_ids') or [])}
             for wid in watch_ids:
-                if wid in recorded:
-                    continue
                 try:
                     thread = self.db.get_thread(wid) or {}
                 except Exception:
+                    thread = {}
+                if self._upstream_is_running(wid, thread):
+                    if wid in recorded and wid not in reset_ids:
+                        reset_ids.add(wid)
+                        self.handle_upstream_started(wid)
+                    continue
+                if wid in recorded:
                     continue
                 status = str(thread.get('last_status') or '')
                 if not thread or status not in TERMINAL_THREAD_STATUSES:
@@ -616,6 +718,7 @@ class ThreadRelayService:
                 status = self._resolve_upstream_relay_status(wid, status)
                 try:
                     results = self.db.record_relay_upstream_outcome(wid, status)
+                    progress_ids.add(str(relay.get('id') or ''))
                 except Exception:
                     logging.exception('接力兜底补记上游结果失败 (watch=%s)', wid)
                     continue
@@ -623,6 +726,8 @@ class ThreadRelayService:
                     if isinstance(fresh, dict) and fresh.get('id'):
                         ready[str(fresh['id'])] = fresh
         self._notify_blocked_relays(before)
+        progress_ids -= set(ready)
+        self._broadcast_progress_relays(progress_ids)
         triggered = 0
         for rid, relay in ready.items():
             try:
@@ -646,10 +751,13 @@ class ThreadRelayService:
         if not wid:
             return []
         watching = self.db.list_thread_relays(watch_thread_id=wid, status='waiting')
-        before = {str(r['id']): str(r.get('status') or '') for r in watching if isinstance(r, dict)}
+        blocked = self.db.list_thread_relays(watch_thread_id=wid, status='blocked')
+        before = {str(r['id']): str(r.get('status') or '')
+                  for r in [*watching, *blocked] if isinstance(r, dict)}
         outcome_status = self._resolve_upstream_relay_status(wid, outcome_status)
         results = self.db.record_relay_upstream_outcome(wid, outcome_status)
         self._notify_blocked_relays(before)
+        self._broadcast_progress_relays(set(before) - {str(r.get('id') or '') for r in results})
         executed: list[dict] = []
         for relay in results:
             if not isinstance(relay, dict):
@@ -696,9 +804,10 @@ class ThreadRelayService:
                     )
                 except Exception:
                     logging.exception('接力阻塞推送异常 (relay_id=%s)', relay.get('id'))
-        self._broadcast_relay_updated([{'id': str(r.get('id') or ''),
-                                        'target_thread_id': str(r.get('target_thread_id') or ''),
-                                        'status': 'blocked'} for r in newly_blocked], reason='blocked')
+        self._broadcast_relay_updated(
+            [self._build_relay_event_payload(relay) for relay in newly_blocked], reason='blocked')
+        for relay in newly_blocked:
+            self._bump_target_thread(relay)
 
     # ---------------- 触发执行 ----------------
 
@@ -715,6 +824,29 @@ class ThreadRelayService:
         if not rid:
             return {'triggered': False, 'reason': 'missing_relay'}
         if not force:
+            # 领取前以最新持久状态复核，避免完成回调和 tick 使用过期快照。
+            try:
+                latest = self.db.get_thread_relay(rid)
+            except Exception:
+                return {'triggered': False, 'reason': 'not_ready'}
+            if not latest or str(latest.get('status') or '') != 'waiting':
+                return {'triggered': False, 'reason': 'not_ready'}
+            relay = latest
+            watch_ids = [str(wid) for wid in (relay.get('watch_thread_ids') or [])]
+            for wid in watch_ids:
+                try:
+                    thread = self.db.get_thread(wid) or {}
+                except Exception:
+                    thread = {}
+                if self._upstream_is_running(wid, thread):
+                    self.handle_upstream_started(wid)
+                    return {'triggered': False, 'reason': 'upstream_running'}
+            completed = {str(x) for x in (relay.get('completed_ids') or [])}
+            failed = {str(x) for x in (relay.get('failed_ids') or [])}
+            if not (completed | failed) >= set(watch_ids):
+                return {'triggered': False, 'reason': 'not_ready'}
+            if str(relay.get('trigger_on') or '') == 'done' and failed:
+                return {'triggered': False, 'reason': 'not_ready'}
             claimed = self.db.claim_due_thread_relay(rid, self.instance_id)
             if claimed is None:
                 return {'triggered': False, 'reason': 'lease_busy'}
@@ -761,9 +893,10 @@ class ThreadRelayService:
                 self.db.update_thread_relay(rid, status='failed', last_error=error_text)
             except Exception:
                 logging.exception('接力失败状态回写异常 (relay_id=%s)', rid)
+            failed_relay = self.db.get_thread_relay(rid) or {**relay, 'status': 'failed', 'last_error': error_text}
             self._broadcast_relay_updated(
-                [{'id': rid, 'target_thread_id': target_id, 'status': 'failed', 'error': error_text}],
-                reason='failed')
+                [self._build_relay_event_payload(failed_relay)], reason='failed')
+            self._bump_target_thread(failed_relay)
             return {'triggered': False, 'reason': 'error', 'error': error_text}
         updated = self.db.update_thread_relay(
             rid, status='triggered', triggered_at=time.time(), last_error='')
@@ -788,7 +921,8 @@ class ThreadRelayService:
             except Exception:
                 logging.exception('接力触发推送异常 (relay_id=%s)', rid)
         self._broadcast_relay_updated(
-            [{'id': rid, 'target_thread_id': target_id, 'status': 'triggered'}], reason='triggered')
+            [self._build_relay_event_payload(updated or relay)], reason='triggered')
+        self._bump_target_thread(updated or relay)
         return {'triggered': True, 'relay': updated or relay, 'result': result}
 
     async def trigger_relay_now(self, relay_id: str) -> dict:
@@ -802,12 +936,14 @@ class ThreadRelayService:
         return await self._execute_relay(relay, force=True)
 
     def _broadcast_relay_updated(self, relays: list[dict], *, reason: str) -> None:
-        """向全局广播 relay_updated 事件；广播失败不影响主流程。"""
+        """统一补齐完整摘要后广播；广播失败不影响主流程。"""
         broadcast = getattr(self.runner, 'broadcast_global', None)
         if not callable(broadcast):
             return
         try:
-            broadcast({'type': 'relay_updated', 'reason': reason, 'relays': relays})
+            payloads = [item if 'watch_titles' in item else self._build_relay_event_payload(item)
+                        for item in relays]
+            broadcast({'type': 'relay_updated', 'reason': reason, 'relays': payloads})
         except Exception:
             logging.exception('接力状态全局广播异常 (reason=%s)', reason)
 

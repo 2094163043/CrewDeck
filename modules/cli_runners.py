@@ -3063,6 +3063,13 @@ class ThreadRunManager:
                     self.db.update_message(assistant_msg['id'], status='interrupted', error_text='启动过程中已停止')
                     self.db.set_thread_run_state(thread_id, last_status='interrupted')
                     raise RuntimeError("轮次已在启动过程中停止")
+                # 上游续聊立即回退旧完成/失败标记，避免接力误用上一轮结果。
+                started_hook = getattr(self.relay_service, 'handle_upstream_started', None)
+                if callable(started_hook):
+                    try:
+                        started_hook(thread_id)
+                    except Exception:
+                        logging.exception("接力上游开始回调异常 (thread_id=%s)", thread_id)
 
                 def publish(instructions):
                     fields = dict(instructions=instructions)
@@ -4698,7 +4705,10 @@ class ThreadRunManager:
                     logging.exception("长任务提醒终态回调异常 (thread_id=%s, message_id=%s)", thread_id, assistant_msg_id)
             # 跨会话接力引擎上游结束回调：登记终态并原子推进盯守本会话的接力规则。
             # 任何异常都只记日志，绝不影响结束回调、队列续跑或本轮收尾清理。
-            if self.relay_service is not None:
+            # 中间轮结束但仍有未暂停的排队消息时，整段队列尚未结束，不能登记接力完成。
+            queue_will_continue = (final_status == 'done' and bool(self._queued_turns.get(thread_id))
+                                    and not bool(self._queue_paused.get(thread_id)))
+            if self.relay_service is not None and not queue_will_continue:
                 try:
                     # 静默看门狗自动收尾虽保持 rc=0，但并非任务真正完成；仅降级接力结果，
                     # 不改变普通会话的 last_status、消息状态或前端展示。

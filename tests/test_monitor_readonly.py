@@ -31,7 +31,8 @@ LONG_PROMPT = '接力提示词超长内容，' * 20        # 远超 80 字
 
 
 def _make_thread(tid, *, title='', running=False, awaiting=False, confirm=False,
-                 updated_at=None, queued=0, engine='codex', model='gpt-x'):
+                 updated_at=None, queued=0, engine='codex', model='gpt-x',
+                 last_status=None, last_started_at=0, last_done_at=0, last_duration_ms=0):
     """构造一条线程快照行，字段名与真实 db 输出对齐。"""
     return {
         'id': tid,
@@ -39,13 +40,16 @@ def _make_thread(tid, *, title='', running=False, awaiting=False, confirm=False,
         'running': running,
         'awaiting_input': awaiting,
         'inbox_kind': 'needs_confirm' if confirm else '',
-        'last_status': 'running' if running else ('needs_confirm' if confirm else 'idle'),
+        'last_status': last_status or ('running' if running else ('needs_confirm' if confirm else 'idle')),
         'engine': engine,
         'last_engine': engine,
         'model': model,
         'last_model': model,
         'queued_count': queued,
         'updated_at': updated_at if updated_at is not None else time.time(),
+        'last_started_at': last_started_at,
+        'last_done_at': last_done_at,
+        'last_duration_ms': last_duration_ms,
     }
 
 
@@ -172,6 +176,25 @@ class TestMaskAndTruncate:
 
     def test_truncate_within_limit_untouched(self):
         assert truncate_text('短文本', 50) == '短文本'
+
+    def test_service_names_match_main_site(self):
+        expected = {
+            'agy': 'AGY (Gemini)',
+            'codex': 'Codex',
+            'claude': 'Claude',
+            'kimi': 'Kimi Code',
+            'glm': 'GLM Coding',
+            'workbuddy': 'WorkBuddy',
+            'droid': 'Factory Droid',
+            'pi': 'Pi Coding Agent',
+            'muse': 'Meta Muse',
+            'deepseek': 'DeepSeek',
+            'openclaw': 'OpenClaw',
+            'local': '本地服务',
+        }
+        for key, label in expected.items():
+            assert mr._SERVICE_NAMES[key] == label
+            assert mr._service_name(key) == label
 
 
 # ---------------------------------------------------------------------------
@@ -386,10 +409,12 @@ def _rich_db():
         'updated_at': now - 5,
     }
     threads = [
-        _make_thread('t-run', title='主审会话', running=True, queued=2, updated_at=now - 30),
+        _make_thread('t-run', title='主审会话', running=True, queued=2, updated_at=now - 30,
+                     last_started_at=now - 30, last_duration_ms=1200),
         _make_thread('t-wait', title='等待输入', awaiting=True, updated_at=now - 60),
         _make_thread('t-confirm', title='待确认', confirm=True, updated_at=now - 90),
-        _make_thread('t-old', title='陈旧会话', updated_at=now - 8 * 3600),
+        _make_thread('t-old', title='陈旧会话', updated_at=now - 8 * 3600,
+                     last_status='done', last_done_at=now - 8 * 3600),
     ]
     relays = [
         {   # waiting：恒保留
@@ -505,11 +530,21 @@ class TestSnapshotContract:
         for key in ('id', 'title', 'engine', 'model', 'status', 'running',
                     'awaiting_input', 'needs_confirm', 'pending_question_title',
                     'queued_count', 'updated_at', 'elapsed_sec', 'current_tool',
+                    'is_live', 'last_started_at', 'last_done_at', 'last_duration_ms',
                     'subagents'):
             assert key in first, f'活跃线程缺少字段 {key}'
         assert first['running'] is True
         assert first['queued_count'] == 2
         assert first['elapsed_sec'] >= 0
+        assert first['is_live'] is True
+        assert first['last_started_at'] > 0
+        assert first['last_done_at'] == 0
+        assert first['last_duration_ms'] == 1200
+        by_id = {thread['id']: thread for thread in threads}
+        assert by_id['t-wait']['is_live'] is True
+        assert by_id['t-wait']['elapsed_sec'] == 0
+        assert by_id['t-confirm']['is_live'] is True
+        assert by_id['t-confirm']['elapsed_sec'] == 0
         # 子代理字段契约
         sub = first['subagents'][0]
         for key in ('id', 'harness', 'model', 'status', 'round_index',
@@ -633,7 +668,9 @@ class TestSnapshotContract:
                 assert key in sentinel, f'哨兵缺少字段 {key}'
         approval_sentinel = sentinels[2]
         assert approval_sentinel['label'] == '审批与待答'
-        assert approval_sentinel['count'] == 1
+        # pending 审批与 needs_confirm 均计入「审批与待答」哨兵。
+        assert approval_sentinel['count'] == 2
+        assert approval_sentinel['status'] == 'alert'
         assert approval_sentinel['alert'] is True
 
     def test_threads_snapshot_fn_preferred_over_db(self, tmp_path):
@@ -654,6 +691,114 @@ class TestSnapshotContract:
         client = TestClient(app)
         data = client.get('/api/monitor/snapshot').json()
         assert [t['id'] for t in data['active_threads']] == ['t-tuple']
+
+    def test_needs_confirm_alone_alerts_approval_sentinel(self, tmp_path):
+        db = FakeDb(threads=[_make_thread('t-confirm', confirm=True)])
+        app = _make_app(db, static_dir=tmp_path)
+        data = TestClient(app).get('/api/monitor/snapshot').json()
+        sentinel = data['orbit']['sentinels'][2]
+        assert sentinel['count'] == 1
+        assert sentinel['alert'] is True
+        assert sentinel['status'] == 'alert'
+        assert data['summary']['pending_approvals'] == 0
+        assert data['orbit']['core']['state'] == 'alert'
+        assert data['orbit']['core']['alert_count'] == 1
+
+    def test_active_thread_metadata_defaults_and_recent_done(self, tmp_path):
+        now = time.time()
+        db = FakeDb(threads=[
+            _make_thread('t-done', title='已完成会话', last_status='done',
+                         updated_at=now - 60, last_done_at=now - 60, last_duration_ms=84000),
+            _make_thread('t-idle', title='较早完成会话', last_status='done',
+                         updated_at=now - 5 * 3600, last_started_at=now - 6 * 3600,
+                         last_done_at=now - 5 * 3600, last_duration_ms=1000),
+        ])
+        app = _make_app(db, static_dir=tmp_path)
+        data = TestClient(app).get('/api/monitor/snapshot').json()
+        by_id = {thread['id']: thread for thread in data['active_threads']}
+        done = by_id['t-done']
+        assert done['is_live'] is False
+        assert done['last_started_at'] == 0
+        assert done['last_done_at'] == now - 60
+        assert done['last_duration_ms'] == 84000
+        assert done['elapsed_sec'] == 0
+        events = data['recent_events']
+        done_event = next(event for event in events if event['id'].startswith('thread_done:t-done:'))
+        assert done_event['kind'] == 'thread_done'
+        assert done_event['level'] == 'ok'
+        assert done_event['ts'] == now - 60
+        assert done_event['detail'] == 'Codex · 上一轮已完成 · 耗时 1m 24s'
+        # 超出 2 小时活跃窗口、但在 24 小时事件窗口内的完成记录仍可进入事件流。
+        idle_event = next(event for event in events if event['id'].startswith('thread_done:t-idle:'))
+        assert idle_event['ts'] == now - 5 * 3600
+
+    def test_recent_events_include_safe_thread_and_subagent_activity(self, tmp_path):
+        now = time.time()
+        secret_task = '子代理任务原文_SECRET_TASK'
+        secret_message = '消息正文_SECRET_MESSAGE'
+        relay_prompt = '接力提示词原文_SECRET_PROMPT'
+        db = FakeDb(threads=[
+            _make_thread('t-run', title='运行中的引擎会话', running=True, engine='kimi',
+                         updated_at=now - 20, last_started_at=now - 20),
+            _make_thread('t-done', title='已完成会话', last_status='done', engine='codex',
+                         updated_at=now - 25, last_done_at=now - 25, last_duration_ms=1000),
+            _make_thread('t-error', title='异常会话', last_status='error', engine='claude',
+                         updated_at=now - 30, last_done_at=now - 30),
+            _make_thread('t-interrupted', title='中断会话', last_status='interrupted',
+                         updated_at=now - 40, last_done_at=now - 40),
+        ], subagents={'t-run': [{
+            'id': 'sub-safe', 'harness': 'claude', 'model': 'model-x', 'status': 'running',
+            'duration_ms': 65000, 'updated_at': now - 10,
+            'task': secret_task, 'task_preview': secret_task,
+            'content': secret_message, 'thinking': secret_message, 'error_text': secret_message,
+        }]}, relays=[{
+            'id': 'relay-safe', 'status': 'triggered', 'trigger_on': 'done',
+            'handoff_mode': 'full', 'prompt': relay_prompt,
+            'watch_thread_ids_json': '["t-error"]', 'completed_ids_json': '[]',
+            'target_thread_id': 't-run', 'updated_at': now - 50,
+        }])
+        app = _make_app(db, static_dir=tmp_path)
+        data = TestClient(app).get('/api/monitor/snapshot').json()
+        events = data['recent_events']
+        by_kind = {event['kind']: event for event in events}
+        assert {'thread_running', 'thread_done', 'thread_error', 'thread_interrupted',
+                'subagent_running', 'relay_triggered'} <= set(by_kind)
+        assert by_kind['thread_running']['level'] == 'info'
+        assert by_kind['thread_running']['ts'] == now - 20
+        assert by_kind['thread_done']['level'] == 'ok'
+        assert by_kind['thread_error']['level'] == 'danger'
+        assert by_kind['thread_interrupted']['level'] == 'warn'
+        relay_event = by_kind['relay_triggered']
+        assert relay_event['detail'] == '接力已触发 · 目标：运行中的服务会话'
+        for event in events:
+            assert event['level'] in ('info', 'ok', 'warn', 'danger')
+            assert '引擎' not in event['title'] + event['detail']
+        serialized = str(events)
+        for secret in (secret_task, secret_message, relay_prompt, 'prompt_preview',
+                       'payload', 'decision_note', 'token', 'api_key'):
+            assert secret not in serialized
+        # 去重、倒序、上限 20 均保持。
+        assert len({event['id'] for event in events}) == len(events)
+        assert [event['ts'] for event in events] == sorted(
+            [event['ts'] for event in events], reverse=True)
+        assert len(events) <= 20
+
+    def test_no_window_quotas_remain_cards_with_none_lowest(self, tmp_path):
+        class Inspector:
+            async def get_all_quotas(self, force=False):
+                return [
+                    {'engine': 'codex', 'name': '未登录服务', 'logged_in': False, 'windows': []},
+                    {'engine': 'kimi', 'name': '已就绪服务', 'logged_in': True, 'windows': []},
+                    {'engine': 'agy', 'name': '无有效窗口服务', 'logged_in': True,
+                     'windows': [None, {'label': '无数据'}]},
+                ]
+
+        app = _make_app(FakeDb(), static_dir=tmp_path, quota_inspector=Inspector())
+        data = TestClient(app).get('/api/monitor/snapshot').json()
+        assert len(data['quotas']) == 3
+        assert [card['logged_in'] for card in data['quotas']] == [False, True, True]
+        assert all(card['lowest_remaining_pct'] is None for card in data['quotas'])
+        assert all(card['windows'] == [] for card in data['quotas'])
 
     def test_max_24_active_threads(self, tmp_path):
         now = time.time()
@@ -745,6 +890,216 @@ class TestGracefulDegradation:
         client = TestClient(app)
         data = client.get('/api/monitor/snapshot').json()
         assert data['slot'] == 'single'
+
+
+# ---------------------------------------------------------------------------
+# 多账号全池配额：加权/均值/无窗口/异常降级与脱敏
+# ---------------------------------------------------------------------------
+
+class _AccountsInspector:
+    def __init__(self, cards):
+        self.cards = cards
+
+    async def get_all_quotas(self, force=False):
+        assert force is False
+        return self.cards
+
+
+def _accounts_snapshot(tmp_path, cards, **kwargs):
+    app = _make_app(FakeDb(), static_dir=tmp_path,
+                    quota_inspector=_AccountsInspector(cards), **kwargs)
+    response = TestClient(app).get('/api/monitor/snapshot')
+    assert response.status_code == 200
+    return response.json()
+
+
+def _window(label, remaining):
+    return {'label': label, 'remaining_pct': remaining, 'used_pct': 100 - remaining}
+
+
+class TestMultiAccountPool:
+    def test_workbuddy_credit_pool_weighted_masked_and_sorted(self, tmp_path):
+        def account(index, remaining, *, active=False, logged_in=True):
+            return {
+                'engine': 'workbuddy', 'account_id': f'wb-{index}',
+                'account_label': f'acc-{index}@private.example', 'account': f'raw{index}@private.example',
+                'is_active': active, 'logged_in': logged_in, 'plan': '中国站 · 体验版',
+                'credits_total': remaining, 'credits_capacity': 1000,
+                'windows': [_window('套餐基础额度', 0)] if active else [],
+                'source': '官方实时积分', 'token': f'TOKEN-SECRET-{index}',
+                'api_key': f'API-SECRET-{index}',
+                'gateway_binding': {'provider_id': f'GATEWAY-SECRET-{index}'},
+            }
+
+        active = account(0, 60, active=True)
+        backups = [account(index, 1000) for index in range(1, 6)]
+        offline = account(6, 1000, logged_in=False)
+        data = _accounts_snapshot(tmp_path, [{
+            'engine': 'workbuddy', 'name': 'WorkBuddy', 'plan': '中国站',
+            'account': active['account'], 'logged_in': True,
+            'credits_total': 60, 'credits_capacity': 1000,
+            'windows': active['windows'], 'accounts_quotas': [offline, *reversed(backups), active],
+        }])
+        card = data['quotas'][0]
+        assert card['account_count'] == 6
+        assert len(card['accounts']) == 6
+        assert card['accounts'][0]['is_active'] is True
+        assert card['accounts'][0]['primary_remaining_pct'] == 6
+        assert card['accounts'][0]['lowest_remaining_pct'] == 0
+        assert card['accounts'][0]['level'] == 'danger'
+        assert card['accounts'][0]['remaining_text'] == '60/1k'
+        assert card['pool_remaining_pct'] == 84  # (60 + 5 * 1000) / 6000
+        assert card['pool_available_count'] == 6
+        assert card['active_account_label'] == 'ac***@private.example'
+        assert card['pool_summary'] == '活跃 ac***@private.example · 共剩 5,060 积分'
+        labels = [item['label'] for item in card['accounts'][1:]]
+        assert labels == sorted(labels)
+        assert all(len(item['label']) <= 24 for item in card['accounts'])
+        assert all(set(item) == {
+            'label', 'is_active', 'logged_in', 'plan', 'primary_remaining_pct',
+            'lowest_remaining_pct', 'remaining_text', 'source', 'level',
+        } for item in card['accounts'])
+        serialized = str(data)
+        for secret in ('raw0@private.example', 'acc-2@private.example', 'TOKEN-SECRET',
+                       'API-SECRET', 'GATEWAY-SECRET', 'gateway_binding'):
+            assert secret not in serialized
+        assert '引擎' not in card['pool_summary']
+        # 原有单号字段完整保留。
+        for key in ('engine', 'name', 'plan', 'account_masked', 'logged_in',
+                    'lowest_remaining_pct', 'credits_text', 'source', 'windows'):
+            assert key in card
+
+    def test_agy_window_pool_average_and_callback(self, tmp_path):
+        calls = []
+
+        async def multi(engine):
+            calls.append(engine)
+            return [
+                {'account_label': 'AGY 主号', 'account': 'agy.main@example.com',
+                 'is_active': True, 'logged_in': True, 'windows': [_window('5 小时', 26)]},
+                {'account_label': 'agy.backup@example.com', 'is_active': False,
+                 'logged_in': True, 'windows': [_window('5 小时', 14)]},
+            ]
+
+        data = _accounts_snapshot(tmp_path, [{
+            'engine': 'agy', 'name': 'AGY', 'logged_in': True, 'windows': [],
+        }], multi_account_quotas_fn=multi)
+        card = data['quotas'][0]
+        assert calls == ['agy']
+        assert card['pool_remaining_pct'] == 20
+        assert card['account_count'] == 2
+        assert [item['primary_remaining_pct'] for item in card['accounts']] == [26, 14]
+        assert card['accounts'][1]['label'] == 'ag***@example.com'
+        assert card['pool_summary'] == '活跃 AGY 主号 · 2 号池 · 均余 20%'
+        assert 'agy.main@example.com' not in str(data)
+        assert 'agy.backup@example.com' not in str(data)
+
+    def test_pi_mixed_pool_ignores_unknown_account_percentage(self, tmp_path):
+        data = _accounts_snapshot(tmp_path, [{
+            'engine': 'pi', 'name': 'Pi', 'logged_in': True, 'windows': [],
+            'accounts_quotas': [
+                {'account_label': '默认账号', 'is_active': False, 'logged_in': True, 'windows': []},
+                {'account_label': 'STEP', 'is_active': True, 'logged_in': True,
+                 'windows': [_window('账户总额度', 69)]},
+            ],
+        }])
+        card = data['quotas'][0]
+        default = next(item for item in card['accounts'] if item['label'] == '默认账号')
+        assert default['primary_remaining_pct'] is None
+        assert default['lowest_remaining_pct'] is None
+        assert default['level'] == 'none'
+        assert default['source'] == '已就绪'
+        assert card['pool_remaining_pct'] == 69
+        assert card['pool_available_count'] == 2
+        assert card['pool_summary'] == '活跃 STEP · 2 号池 · 均余 69%'
+
+    def test_all_accounts_logged_out_has_empty_pool(self, tmp_path):
+        data = _accounts_snapshot(tmp_path, [{
+            'engine': 'pi', 'logged_in': True, 'windows': [_window('总额度', 50)],
+            'accounts_quotas': [
+                {'account_label': '离线 1', 'logged_in': False, 'windows': [_window('总额度', 80)]},
+                {'account_label': '离线 2', 'logged_in': False, 'windows': []},
+            ],
+        }])
+        card = data['quotas'][0]
+        assert card['accounts'] == []
+        assert card['account_count'] == 0
+        assert card['pool_remaining_pct'] is None
+        assert card['pool_available_count'] == 0
+        assert card['pool_summary'] == ''
+
+    def test_single_card_pool_defaults_and_credit_fallback(self, tmp_path):
+        data = _accounts_snapshot(tmp_path, [
+            {'engine': 'codex', 'logged_in': True, 'windows': [_window('5 小时', 18)]},
+            {'engine': 'kimi', 'logged_in': False, 'windows': []},
+        ])
+        ready, offline = data['quotas']
+        assert ready['account_count'] == 1
+        assert ready['accounts'] == []
+        assert ready['active_account_label'] == ''
+        assert ready['pool_remaining_pct'] == 18
+        assert ready['pool_available_count'] == 1
+        assert ready['pool_summary'] == ''
+        assert offline['account_count'] == 0
+        assert offline['pool_remaining_pct'] is None
+        assert offline['pool_available_count'] == 0
+
+    @pytest.mark.parametrize('mode', ['raise', 'timeout'])
+    def test_multi_account_failure_degrades(self, tmp_path, monkeypatch, mode):
+        import asyncio
+
+        async def multi(engine):
+            if mode == 'raise':
+                raise RuntimeError('SECRET-ERROR')
+            await asyncio.sleep(30)
+
+        monkeypatch.setattr(mr, 'MONITOR_MULTI_ACCOUNT_TIMEOUT', 0.05)
+        data = _accounts_snapshot(tmp_path, [{
+            'engine': 'codex', 'logged_in': True, 'windows': [_window('5 小时', 18)],
+        }], multi_account_quotas_fn=multi)
+        assert data['ok'] is True
+        card = data['quotas'][0]
+        assert card['pool_remaining_pct'] == 18
+        assert card['account_count'] == 1
+        assert card['accounts'] == []
+        assert 'SECRET-ERROR' not in str(data)
+
+    def test_sync_multi_account_failure_degrades(self, tmp_path):
+        def broken(engine):
+            raise ValueError('secret')
+
+        data = _accounts_snapshot(tmp_path, [{
+            'engine': 'pi', 'logged_in': True, 'windows': [],
+        }], multi_account_quotas_fn=broken)
+        assert data['ok'] is True
+        assert data['quotas'][0]['pool_remaining_pct'] is None
+
+
+class TestCreditParsing:
+    @pytest.mark.parametrize('raw,expected', [
+        ({'credits_remaining': '1,200.5', 'credits_total': '2,000'}, (1200.5, 2000.0)),
+        ({'credits_total': '189', 'credits_capacity': '3,400'}, (189.0, 3400.0)),
+        ({'credits_text': '剩余 1,200.5 / 2,000 Credits'}, (1200.5, 2000.0)),
+        ({'credits_text': '¥1,200.5 / $2,000'}, (1200.5, 2000.0)),
+        ({'windows': [{'value_text': '剩余 188.9 / 3.4k 积分'}]}, (188.9, 3400.0)),
+        ({'credits_text': '$18.20'}, None),
+        ({'credits_text': '没有配额'}, None),
+    ])
+    def test_extract_pair(self, raw, expected):
+        assert mr._extract_credit_pair(raw) == expected
+
+    def test_primary_prefers_total_window_then_minimum(self):
+        raw = {'credits_text': '剩余 188.9 / 3,400 积分'}
+        windows = [_window('5 小时', 5), _window('总可用积分', 6)]
+        assert mr._account_primary_pct(raw, windows) == 6
+        assert mr._account_primary_pct({}, windows) == 6
+        assert mr._account_primary_pct({}, [_window('5 小时', 5)]) == 5
+        assert mr._account_primary_pct({}, []) is None
+
+    def test_currency_and_plain_remaining_text(self):
+        assert mr._credit_remaining_text({'credits_text': '¥3,450'}, None) == '¥3,450'
+        assert mr._credit_remaining_text({'credits_text': '$18.20'}, None) == '$18.2'
+        assert mr._credit_remaining_text({'credits_text': '剩 188.9'}, None) == '剩 188.9'
 
 
 # ---------------------------------------------------------------------------

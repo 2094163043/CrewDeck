@@ -3334,30 +3334,52 @@
           : (msg.relay ? [msg.relay] : (msg.detail && msg.detail.relay ? [msg.detail.relay] : []));
         for (const relayData of relayList) {
           if (!relayData || typeof relayData !== 'object') continue;
-          const rid = String(relayData.target_thread_id ?? relayData.thread_id ?? '');
+          const rid = String(relayData.target_thread_id ?? relayData.thread_id
+            ?? relayData.target_thread?.id ?? '');
           if (!rid) continue;
+          const relayId=relayData.relay_id || relayData.id || '';
           const status = String(relayData.status || '');
-          for (const row of [state.threads.find(item => String(item.id) === rid),
-            state.activeThread && String(state.activeThread.id) === rid ? state.activeThread : null]) {
-            if (!row) continue;
-            if (status && !['waiting', 'blocked'].includes(status)) {
-              // 已触发/失败等终态：接力不再等待，按规则标识移除内存中的等待横条数据源。
-              if (row.waiting_relay && (!row.waiting_relay.relay_id
-                || String(row.waiting_relay.relay_id) === String(relayData.id || row.waiting_relay.relay_id))) {
-                delete row.waiting_relay;
+          if (status && !['waiting', 'blocked'].includes(status)) {
+            // 终态统一清掉侧栏行与活动会话的等待数据源，兼容模块尚未挂载的情况。
+            if (typeof window.TailAIWaitRelay?.applySavedRelayToState === 'function') {
+              window.TailAIWaitRelay.applySavedRelayToState(state, null, null, rid);
+            }
+            for (const row of [state.threads.find(item => String(item.id) === rid),
+              state.activeThread && String(state.activeThread.id) === rid ? state.activeThread : null]) {
+              if (!row) continue;
+              if (row.waiting_relay && (!relayId || !row.waiting_relay.relay_id
+                || String(row.waiting_relay.relay_id) === String(relayId))) {
+                row.waiting_relay = null;
               }
-            } else {
-              row.waiting_relay = Object.assign({}, row.waiting_relay || {}, relayData);
+            }
+          } else {
+            const build=window.TailAIWaitRelay?.buildWaitingRelaySummary;
+            for (const row of [state.threads.find(item => String(item.id) === rid),
+              state.activeThread && String(state.activeThread.id) === rid ? state.activeThread : null]) {
+              if (!row) continue;
+              const prev=row.waiting_relay || {};
+              // 进度事件可能只带局部字段：未下发的上游清单、标题与指令预览继续沿用旧值。
+              const merged=Object.assign({},prev,relayData,{
+                relay_id:relayData.relay_id || relayData.id || prev.relay_id || '',
+              });
+              row.waiting_relay=typeof build==='function' ? build(merged,state.threads) : merged;
             }
           }
         }
       } catch (_) { /* 合并失败不影响事件转发 */ }
       try { renderThreads(); syncControlsUI(); } catch (_) { /* 刷新失败由后续事件兜底 */ }
     }
-    // relay_updated / thread_state 交给 91 的 handleGlobalEvent 轻刷新；thread_state 的会话行
-    // 已由基础处理器合并，这里补齐横条与侧栏的双刷新，保证接力上游状态即时可见。
+    // relay_updated / thread_state 交给 91 的 handleGlobalEvent 轻刷新；会话事件若命中接力上游，
+    // 立即重绘横条与侧栏，避免陈旧完成状态在下一拍才刷新。
     try {
-      if (msg && (msg.type === 'relay_updated' || msg.type === 'thread_state')) {
+      const upstreamIds=(msg?.type==='events_snapshot' && !msg.unchanged)
+        ? (msg.threads || (msg.thread ? [msg.thread] : []))
+        : (msg?.type==='thread_state' && msg.thread ? [msg.thread] : []);
+      const upstreamKeys=new Set(upstreamIds.filter(Boolean).map(item=>String(item.id)));
+      const waiting=state.activeThread?.waiting_relay;
+      const relayTouched=Boolean(waiting && (waiting.watch_thread_ids || []).some(id=>upstreamKeys.has(String(id))));
+      if (relayTouched) { renderThreads(); syncControlsUI(); }
+      if (msg && (msg.type === 'relay_updated' || msg.type === 'thread_state' || relayTouched)) {
         window.TailAIWaitRelay?.handleGlobalEvent?.(msg, {
           refreshThreads: () => renderThreads(),
           refreshBanner: () => syncControlsUI(),

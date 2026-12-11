@@ -1,6 +1,6 @@
 /* ═══════════════════════════════════════════════════════════
    CrewDeck 副屏监工 · monitor.js
-   只读数据同步 + 看板差量渲染 + 氛围星盘 Canvas 2D 引擎
+   只读数据同步 + 看板差量渲染 + 氛围星盘 Canvas 2D 动画
    红线：零写操作（fetch 均携带 X-TailAI-Monitor-Readonly: 1）；
         切后台立即停 rAF；prefers-reduced-motion 只绘静态帧。
    ═══════════════════════════════════════════════════════════ */
@@ -11,6 +11,66 @@
   const $ = (sel, root) => (root || document).querySelector(sel);
   const READONLY_HEADER = { 'X-TailAI-Monitor-Readonly': '1' };
   const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  // 服务标识到展示名的固定映射，未知名称保留可读兜底
+  const SERVICE_NAMES = {
+    agy: 'AGY (Gemini)', codex: 'Codex', claude: 'Claude', kimi: 'Kimi Code',
+    glm: 'GLM Coding', workbuddy: 'WorkBuddy', droid: 'Factory Droid',
+    pi: 'Pi Coding Agent', muse: 'Meta Muse', deepseek: 'DeepSeek', openclaw: 'OpenClaw',
+    gemini: 'AGY (Gemini)'
+  };
+  function serviceDisplayName(id, fallbackName) {
+    const key = String(id || '').trim().toLowerCase();
+    if (SERVICE_NAMES[key]) return SERVICE_NAMES[key];
+    return fallbackName || (key ? String(id) : '未命名服务');
+  }
+  function finiteNumber(value) {
+    if (value == null || value === '') return null;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+  }
+  // 额度主环统一采用全池口径，并兼容尚未提供新字段的旧快照
+  function quotaDisplayPct(q) {
+    return finiteNumber(q && q.pool_remaining_pct) ?? finiteNumber(q && q.lowest_remaining_pct);
+  }
+  function loggedAccounts(q) {
+    return Array.isArray(q && q.accounts)
+      ? q.accounts.filter((a) => a && a.logged_in !== false)
+      : [];
+  }
+
+  // 统一状态与业务枚举的中文展示
+  const STATUS_NAMES = {
+    running: '运行中', done: '已完成', idle: '空闲', error: '异常', failed: '异常',
+    interrupted: '已中断', waiting: '等待中', needs_confirm: '待确认', awaiting_input: '待回答',
+    triggered: '已触发', blocked: '已阻断', pending: '等待中',
+    active: '运行中', working: '运行中', complete: '已完成', completed: '已完成', ok: '正常'
+  };
+  const ALERT_KIND_NAMES = {
+    approval: '待审批', question: '待回答', awaiting_input: '待回答', needs_confirm: '待确认'
+  };
+  const EVENT_KIND_NAMES = {
+    approval: '待审批', question: '待回答', awaiting_input: '待回答', needs_confirm: '待确认',
+    relay: '跨会话接力', relay_triggered: '接力已触发', relay_failed: '接力异常', relay_blocked: '接力已阻断',
+    tool: '工具调用', file: '文件变更', subagent: '子代理', done: '已完成', alert: '告警'
+  };
+  const TRIGGER_NAMES = { done: '完成后触发', any_end: '结束即触发' };
+  const HANDOFF_NAMES = { summary: '摘要交接', full: '完整交接', diff_only: '差异交接', minimal: '精简交接', auto: '自动交接' };
+  const SENTINEL_NAMES = { advisor: '顾问把关', keeper: '主动管家', approval: '审批与待答' };
+  const statusDisplayName = (value) => STATUS_NAMES[String(value || '').toLowerCase()] || value || '—';
+  const relayEnumName = (map, value) => map[String(value || '').toLowerCase()] || value || '';
+  const eventKindName = (value) => EVENT_KIND_NAMES[String(value || '').toLowerCase()] || statusDisplayName(value);
+  const eventDetailText = (value) => String(value || '')
+    .replace(/接力triggered/g, '接力已触发').replace(/接力failed/g, '接力异常').replace(/接力blocked/g, '接力已阻断');
+  const isLiveThread = (t) => !!(t && (t.running || t.awaiting_input || t.needs_confirm));
+
+  // 历史耗时使用中文单位，不显示无意义的 00:00
+  function durationText(ms) {
+    const total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+    if (!total) return '';
+    const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+    return [h ? h + ' 小时' : '', m ? m + ' 分' : '', s || !m ? s + ' 秒' : ''].filter(Boolean).join(' ');
+  }
 
   // HTML 转义，所有服务端文本渲染前必须过一遍
   function esc(s) {
@@ -61,7 +121,7 @@
     state.theme = t === 'light' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', state.theme);
     const mc = $('#metaThemeColor');
-    if (mc) mc.setAttribute('content', state.theme === 'dark' ? '#0b0e14' : '#f5f7fa');
+    if (mc) mc.setAttribute('content', state.theme === 'dark' ? '#0a0e16' : '#edf1f6');
     const btn = $('#themeBtn');
     if (btn) btn.textContent = state.theme === 'dark' ? '亮' : '暗';
     try { localStorage.setItem(THEME_KEY, state.theme); } catch (_) {}
@@ -132,7 +192,7 @@
     return 'board';
   }
 
-  /* ───────── 数据同步引擎（只读） ───────── */
+  /* ───────── 数据同步（只读） ───────── */
   async function fetchSnapshot() {
     let res;
     try {
@@ -247,7 +307,7 @@
     });
   }
 
-  /* ───────── Number Ticker（320ms 平滑插值） ───────── */
+  /* ───────── 数字滚动（320ms 平滑插值） ───────── */
   const tickerMap = new WeakMap();
   function tickNumber(el, target) {
     target = Math.max(0, Math.round(target || 0));
@@ -296,46 +356,62 @@
     set('#kpiAlertsSub', '待审批 / 待回答 / 待确认');
   }
 
-  // 活跃作业区：卡片 + 纯 SVG 树形连接分支
+  // 作业区：实时会话优先，历史会话柔和分层
   function renderJobs(s) {
     const wrap = $('#jobsWrap');
     if (!wrap) return;
-    const list = (s && s.active_threads) || [];
+    const list = ((s && s.active_threads) || []).slice().sort((a, b) => Number(isLiveThread(b)) - Number(isLiveThread(a)));
     const cap = $('#jobsCap');
-    if (cap) cap.textContent = list.length ? list.length + ' 条在跑' : '静默';
+    if (cap) cap.textContent = list.length ? list.length + ' 条会话' : '静默';
     if (!list.length) {
-      wrap.innerHTML = '<div class="mon-empty">全线静默待命 · 当前没有活跃作业，星枢持续低耗巡航监听中</div>';
+      wrap.innerHTML = '<div class="mon-empty">全线静默待命 · 当前没有会话任务</div>';
       return;
     }
     let html = '';
     for (const t of list) {
       const subs = t.subagents || [];
-      const elapsed = t.running ? '<span class="mon-elapsed" data-sec="' + (t.elapsed_sec || 0) + '">' + fmtSec(t.elapsed_sec) + '</span>' : '<span class="mon-elapsed">' + fmtSec(t.elapsed_sec) + '</span>';
-      html += '<div class="job-card" data-thread="' + esc(t.id) + '">'
+      const wideClass = subs.length ? ' is-wide' : '';
+      const live = isLiveThread(t);
+      const statusText = t.awaiting_input ? '待回答' : t.needs_confirm ? '待确认' : statusDisplayName(t.status);
+      const threadTone = t.awaiting_input || t.needs_confirm ? 'is-warn' : statusClass(t.status);
+      // 待确认/待回答即使快照残留 running 标志，也不显示蓝色运行脉冲或运行计时。
+      const activelyRunning = t.running === true && !t.awaiting_input && !t.needs_confirm;
+      const elapsed = activelyRunning
+        ? '<span class="mon-elapsed" data-sec="' + (t.elapsed_sec || 0) + '">' + fmtSec(t.elapsed_sec) + '</span>'
+        : '';
+      const previous = !activelyRunning ? durationText(t.last_duration_ms) : '';
+      const updated = t.updated_at ? utc8Parts(t.updated_at).hm : '';
+      const waitingDot = !activelyRunning && (t.awaiting_input || t.needs_confirm)
+        ? '<i class="job-state-dot is-wait" aria-hidden="true"></i>' : '';
+      const timeHtml = activelyRunning
+        ? '<span class="job-live-time"><i class="pulse-dot" aria-hidden="true"></i>' + elapsed + '</span>'
+        : waitingDot + [previous ? '<span>耗时 ' + previous + '</span>' : '', updated ? '<span>更新 ' + updated + '</span>' : ''].filter(Boolean).join('<span class="job-time-sep">·</span>');
+      const service = serviceDisplayName(t.engine, '');
+      const serviceLine = [service, t.model || ''].filter(Boolean).join(' · ');
+      html += '<article class="job-card' + wideClass + ' ' + (live ? 'is-live' : 'is-history') + ' ' + threadTone + '" data-thread="' + esc(t.id) + '">'
         + '<div class="job-head">'
-        + '<span class="job-title">' + threadLink(t.id, esc(t.title || t.id)) + '</span>'
-        + '<span class="job-status-pill ' + statusClass(t.status) + '">' + esc(t.status || '—') + '</span>'
-        + (t.needs_confirm ? '<span class="job-status-pill is-warn">待确认</span>' : '')
-        + (t.awaiting_input ? '<span class="job-status-pill is-warn">待回答</span>' : '')
+        + '<span class="job-title">' + threadLink(t.id, esc(t.title || '未命名会话')) + '</span>'
+        + '<span class="job-status-pill ' + threadTone + '">' + esc(statusText) + '</span>'
         + '</div>'
         + '<div class="job-meta">'
-        + '<span>' + esc(t.engine || '') + ' · ' + esc(t.model || '') + '</span>'
-        + elapsed
-        + (t.current_tool ? '<span class="job-tool">' + esc(t.current_tool) + '</span>' : '')
+        + (t.current_tool ? '<span class="job-tool" title="' + esc(t.current_tool) + '">' + esc(t.current_tool) + '</span>' : '')
         + (t.queued_count ? '<span>队列 ' + t.queued_count + '</span>' : '')
-        + '</div>';
+        + '</div>'
+        + '<div class="job-foot"><span class="job-service" title="' + esc(serviceLine) + '">' + esc(serviceLine) + '</span><span class="job-time">' + (timeHtml || '—') + '</span></div>';
       if (subs.length) {
         html += '<div class="job-tree"><div class="subagent-grid">';
         for (const sg of subs) {
+          const subStatus = statusDisplayName(sg.status);
+          const subMeta = [sg.model || '', (sg.max_rounds ? (sg.round_index || 0) + '/' + sg.max_rounds : ''), sg.duration_ms > 0 ? durationText(sg.duration_ms) : ''].filter(Boolean).join(' · ');
           html += '<div class="subagent-node">'
-            + '<span class="job-status-pill ' + statusClass(sg.status) + '">' + esc(sg.harness || sg.status || '—') + '</span>'
-            + '<span class="subagent-name">' + esc(sg.task_preview || sg.id || '') + '</span>'
-            + '<span class="subagent-meta">' + esc(sg.model || '') + ' · ' + (sg.round_index || 0) + '/' + (sg.max_rounds || 0) + ' · ' + fmtSec((sg.duration_ms || 0) / 1000) + '</span>'
+            + '<span class="job-status-pill ' + statusClass(sg.status) + '">' + esc(subStatus) + '</span>'
+            + '<span class="subagent-name" title="' + esc(sg.task_preview || sg.id || '') + '">' + esc(sg.task_preview || sg.id || '') + '</span>'
+            + '<span class="subagent-meta">' + esc(subMeta) + '</span>'
             + '</div>';
         }
         html += '</div></div>';
       }
-      html += '</div>';
+      html += '</article>';
     }
     wrap.innerHTML = html;
     // 布局完成后测量子代理节点，绘制精准 SVG 树形分支
@@ -383,59 +459,52 @@
     });
   }
 
-  // 接力流水线：纯 SVG 贝塞尔有向流向图（A ──▶ B，多路汇合）
+  // 接力流水线：三栏语义布局（上游列表 → SVG 流光箭头 → 下游目标），多上游绝不叠字
   function renderRelays(s) {
     const wrap = $('#relayWrap');
     if (!wrap) return;
     const relays = (s && s.relays) || [];
+    const panel = $('#relayPanel');
+    if (panel) panel.classList.toggle('is-compact-empty', !relays.length);
     const cap = $('#relayCap');
-    if (cap) cap.textContent = relays.length ? relays.length + ' 条链路' : '空闲';
+    if (cap) cap.textContent = relays.length ? relays.length + ' 条链路' : '待命';
     if (!relays.length) {
-      wrap.innerHTML = '<div class="mon-empty">暂无跨会话接力 · 流水线静默待命</div>';
+      wrap.innerHTML = '<div class="compact-status"><i class="status-dot" aria-hidden="true"></i>跨会话接力待命中</div>';
       return;
     }
-    // 固定 680×96 的协调逻辑比例：左侧上游 300px，右侧下游卡 336px，右缘留 18px
-    // 每条链路独立卡片行，SVG 高度锁死为 96px，不再被宽容器纵向拉成巨字
-    const rowH = 96, topPad = 8, W = 680;
-    const H = topPad * 2 + relays.length * rowH;
-    let svg = '<svg width="100%" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMid meet"'
-      + ' style="height:' + H + 'px;max-height:' + H + 'px;display:block" font-size="12" aria-label="跨会话接力流向">';
-    // 按 UTF-8 字节安全截断，避免半个多字节字符与无限长文字挤出画布
-    const clip = (value, maxBytes, maxChars) => {
-      const chars = Array.from(String(value || ''));
-      let out = '', bytes = 0;
-      for (const ch of chars) {
-        const size = ch.charCodeAt(0) > 255 ? 3 : 1;
-        if (bytes + size > maxBytes || out.length >= maxChars) return out + '…';
-        out += ch; bytes += size;
-      }
-      return out;
-    };
-    let y = topPad;
+    let html = '<div class="relay-flow">';
     for (const r of relays) {
       const ups = (r.upstream || []).slice(0, 4);
       if (!ups.length) ups.push({ id: 'upstream-empty', title: '上游待定', done: false });
-      const downY = y + rowH / 2;
-      const cardX = 322, cardW = 340, cardH = 72;
-      // 下游卡片：标题与触发说明各占一行，右缘内边距不小于 14px
-      svg += '<rect class="relay-node-card" x="' + cardX + '" y="' + (downY - cardH / 2) + '" width="' + cardW + '" height="' + cardH + '" rx="10"/>'
-        + '<text x="' + (cardX + 12) + '" y="' + (downY - 9) + '" class="relay-node-title">' + esc(clip(r.downstream && (r.downstream.title || r.downstream.id) || '下游', 72, 23)) + '</text>'
-        + '<text x="' + (cardX + 12) + '" y="' + (downY + 15) + '" class="relay-node-label">' + esc(clip((r.trigger_on ? '触发: ' + r.trigger_on : '自动接力') + (r.handoff_mode ? ' · ' + r.handoff_mode : ''), 78, 25)) + '</text>';
-      // 多路上游按行均布，名称与状态上下分行，连线由标签区右侧汇入下游卡左缘
-      ups.forEach((u, i) => {
-        const n = ups.length;
-        const uy = y + rowH / 2 + (i - (n - 1) / 2) * 18;
-        const waiting = !u.done && /wait/i.test(r.status || '');
-        const stateText = u.done ? '已完成 ✓' : waiting ? '等待接力' : '进行中';
-        svg += '<path class="relay-link' + (waiting ? ' is-waiting' : '') + '" d="M306 ' + uy + ' C 318 ' + uy + ', 314 ' + downY + ', ' + (cardX - 4) + ' ' + downY + '"/>'
-          + '<circle cx="' + (cardX - 4) + '" cy="' + downY + '" r="2.5" fill="var(--run)"/>'
-          + '<text x="8" y="' + (uy - 1) + '" class="relay-node-title">' + esc(clip(u.title || u.id || '上游', 68, 22)) + '</text>'
-          + '<text x="8" y="' + (uy + 14) + '" class="relay-node-state' + (u.done ? ' is-done' : waiting ? ' is-waiting' : '') + '">' + stateText + '</text>';
+      const waiting = /wait|pend/i.test(r.status || '');
+      const triggered = /trigger|done|complete/i.test(r.status || '');
+      const bridgeText = waiting ? '等待接力' : triggered ? '已触发' : statusDisplayName(r.status);
+      const bridgeClass = waiting ? ' is-waiting' : '';
+      const triggerText = relayEnumName(TRIGGER_NAMES, r.trigger_on) || '自动接力';
+      const handoffText = relayEnumName(HANDOFF_NAMES, r.handoff_mode);
+      const relayMeta = [triggerText, handoffText].filter(Boolean).join(' · ');
+      html += '<div class="relay-row" data-relay="' + esc(r.id || '') + '"><div class="relay-upstreams">';
+      ups.forEach((u) => {
+        const upWaiting = !u.done && waiting;
+        const upClass = u.done ? ' is-done' : upWaiting ? ' is-waiting' : ' is-running';
+        const stateText = u.done ? '已完成' : upWaiting ? '等待接力' : '进行中';
+        html += '<div class="relay-upstream" title="' + esc(u.title || u.id || '上游') + '">'
+          + '<i class="relay-state-dot' + upClass + '" aria-hidden="true"></i>'
+          + '<span class="relay-upstream-title">' + esc(u.title || u.id || '上游') + '</span>'
+          + '<span class="relay-upstream-state' + upClass + '">' + stateText + '</span></div>';
       });
-      y += rowH;
+      html += '</div><div class="relay-bridge' + bridgeClass + '"><svg viewBox="0 0 96 56" preserveAspectRatio="none" aria-hidden="true">';
+      ups.forEach((u, i) => {
+        const uy = ups.length === 1 ? 28 : 10 + (i / (ups.length - 1)) * 36;
+        html += '<path class="relay-link' + ((!u.done && waiting) ? ' is-waiting' : '') + '" d="M2 ' + uy + ' C 32 ' + uy + ', 60 28, 92 28"/>';
+      });
+      html += '<path class="relay-arrow-head" d="M85 22 L93 28 L85 34"/></svg>'
+        + '<span class="relay-bridge-label">' + esc(bridgeText) + '</span></div>'
+        + '<div class="relay-downstream" title="' + esc(relayMeta) + '">'
+        + '<span class="relay-downstream-title">' + esc(r.downstream && (r.downstream.title || r.downstream.id) || '下游') + '</span>'
+        + '<span class="relay-downstream-meta">' + esc(relayMeta) + '</span></div></div>';
     }
-    svg += '</svg>';
-    wrap.innerHTML = '<div class="relay-flow">' + svg + '</div>';
+    wrap.innerHTML = html + '</div>';
   }
 
   // 最近实况动态流
@@ -450,11 +519,13 @@
     let html = '';
     for (const ev of events.slice(0, 12)) {
       const t = utc8Parts(ev.ts || Date.now());
-      html += '<div class="event-item">'
+      const kind = String(ev.kind || '');
+      const eventClass = /error|fail|danger/.test(kind) ? 'is-danger' : /alert|approval|question|awaiting|confirm|relay/.test(kind) ? 'is-warn' : /done|complete|ok/.test(kind) ? 'is-ok' : 'is-run';
+      html += '<div class="event-item ' + eventClass + '">'
         + '<span class="event-ts">' + esc(t.hms) + '</span>'
-        + '<span class="event-title">' + esc(ev.title || ev.kind || '') + '</span>'
-        + (ev.detail ? '<span class="event-detail">' + esc(String(ev.detail).slice(0, 40)) + '</span>' : '')
-        + '</div>';
+        + '<span class="event-body"><span class="event-title">' + esc(ev.title || eventKindName(ev.kind)) + '</span>'
+        + (ev.detail ? '<span class="event-detail">' + esc(eventDetailText(String(ev.detail).slice(0, 64))) + '</span>' : '')
+        + '</span></div>';
     }
     wrap.innerHTML = html;
   }
@@ -464,10 +535,12 @@
     const wrap = $('#alertsWrap');
     if (!wrap) return;
     const alerts = (s && s.alerts) || [];
+    const panel = $('#alertsPanel');
+    if (panel) panel.classList.toggle('is-compact-empty', !alerts.length);
     const cap = $('#alertsCap');
-    if (cap) cap.textContent = alerts.length ? alerts.length + ' 项待处理' : '清空';
+    if (cap) cap.textContent = alerts.length ? alerts.length + ' 项待处理' : '正常';
     if (!alerts.length) {
-      wrap.innerHTML = '<div class="mon-empty">无待人工处理事项 · 一切在轨</div>';
+      wrap.innerHTML = '<div class="compact-status"><span class="compact-check" aria-hidden="true">✓</span>全部正常，当前无待审批或待回答项</div>';
       return;
     }
     let html = '';
@@ -480,8 +553,8 @@
         + '<div class="alert-title">' + esc(a.title || '告警') + '</div>'
         + (a.summary ? '<div class="alert-summary">' + esc(a.summary) + '</div>' : '')
         + '<div class="alert-meta">'
-        + '<span class="alert-kind-tag">' + esc(a.kind || '') + '</span>'
-        + (a.risk_level ? '<span>风险 ' + esc(a.risk_level) + '</span>' : '')
+        + '<span class="alert-kind-tag">' + esc(ALERT_KIND_NAMES[String(a.kind || '').toLowerCase()] || a.kind || '待处理') + '</span>'
+        + (a.risk_level ? '<span>风险 ' + esc({ high: '高', medium: '中', low: '低' }[String(a.risk_level).toLowerCase()] || a.risk_level) + '</span>' : '')
         + (a.short_code ? '<span class="mono">' + esc(a.short_code) + '</span>' : '')
         + '<span>' + esc(t.hms) + '</span>'
         + '</div></div>'
@@ -491,7 +564,7 @@
     wrap.innerHTML = html;
   }
 
-  // 额度环：SVG 主环进度 + Ticker 剩余百分比 + 窗口与重置倒计时
+  // 额度环：SVG 主环进度 + 数字滚动剩余百分比 + 窗口与重置倒计时
   const RING_R = 22, RING_C = 2 * Math.PI * RING_R;
   function ringColor(pct) {
     if (pct <= 20) return 'var(--danger)';
@@ -521,27 +594,74 @@
   function renderQuotas(s) {
     const wrap = $('#quotaWrap');
     if (!wrap) return;
-    const quotas = (s && s.quotas) || [];
+    // 未登录通道不展示、不占位，也不参与任何百分比绘制
+    const quotas = ((s && s.quotas) || []).filter((q) => q && q.logged_in !== false);
     const cap = $('#quotaCap');
-    if (cap) cap.textContent = quotas.length ? quotas.length + ' 引擎' : '—';
+    if (cap) cap.textContent = quotas.length ? quotas.length + ' 个已就绪' : '暂无已登录模型服务';
     if (!quotas.length) {
-      wrap.innerHTML = '<div class="mon-empty">暂无引擎额度数据</div>';
+      wrap.innerHTML = '<div class="compact-status"><i class="status-dot" aria-hidden="true"></i>暂无已登录模型服务</div>';
       return;
     }
-    let html = '';
+    const withWindow = [], ready = [];
     for (const q of quotas) {
-      const pct = Math.round(Number(q.lowest_remaining_pct) || 0);
-      const wins = (q.windows || []).map((w) => {
-        const cls = w.level === 'danger' ? 'lvl-danger' : w.level === 'warn' ? 'lvl-warn' : '';
-        return '<span class="q-window ' + cls + '">' + esc(w.label || '') + ' ' + Math.round(Number(w.remaining_pct) || 0) + '% · ' + esc(resetText(w.reset_at)) + '</span>';
-      }).join('');
-      html += '<div class="quota-item">'
+      (quotaDisplayPct(q) != null ? withWindow : ready).push(q);
+    }
+    withWindow.sort((a, b) => quotaDisplayPct(a) - quotaDisplayPct(b));
+    let html = '';
+    for (const q of withWindow) {
+      const displayPct = quotaDisplayPct(q);
+      const pct = Math.round(displayPct);
+      const serviceName = serviceDisplayName(q.engine, q.name);
+      const accs = loggedAccounts(q);
+      const isPool = accs.length > 1;
+      let nameRow, subLine, windows = '', accounts = '';
+      if (isPool) {
+        const available = finiteNumber(q.pool_available_count);
+        const badgeTitle = available == null ? accs.length + ' 个已登录账号' : '全池可用 ' + available + '/' + accs.length;
+        nameRow = '<div class="q-name-row"><div class="q-name" title="' + esc(q.name || serviceName) + '">' + esc(serviceName)
+          + '</div><span class="q-pool-badge" title="' + esc(badgeTitle) + '">' + accs.length + ' 个账号</span></div>';
+        subLine = String(q.pool_summary || '').trim() || [q.active_account_label, q.plan].filter(Boolean).join(' · ');
+        accounts = '<div class="q-accounts-grid">' + accs.map((a, index) => {
+          const rawPct = finiteNumber(a.primary_remaining_pct);
+          const hasPct = rawPct != null;
+          const accountPct = hasPct ? Math.round(rawPct) : null;
+          const level = !hasPct ? 'none' : (['ok', 'warn', 'danger'].includes(a.level) ? a.level : (accountPct <= 20 ? 'danger' : accountPct <= 35 ? 'warn' : 'ok'));
+          const accountName = a.label || (a.is_active && q.active_account_label) || '账号 ' + (index + 1);
+          const titleParts = [accountName + (a.is_active ? '（当前活跃）' : '')];
+          if (a.remaining_text) titleParts.push('剩余 ' + a.remaining_text);
+          const width = hasPct ? Math.min(100, Math.max(0, rawPct)) : 0;
+          return '<div class="q-acc-chip' + (a.is_active ? ' is-active' : '') + ' lvl-' + level + '" title="' + esc(titleParts.join(' · ')) + '">'
+            + '<div class="q-acc-head"><span class="q-acc-name">' + (a.is_active ? '<span class="q-acc-star" aria-hidden="true">★</span>' : '') + esc(accountName) + '</span>'
+            + '<span class="q-acc-pct">' + (hasPct ? accountPct + '%' : '已就绪') + '</span></div>'
+            + '<div class="q-acc-bar"><i style="width:' + width.toFixed(1) + '%"></i></div></div>';
+        }).join('') + '</div>';
+      } else {
+        nameRow = '<div class="q-name" title="' + esc(q.name || serviceName) + '">' + esc(q.name || serviceName) + '</div>';
+        subLine = [q.plan, q.account_masked, q.credits_text].filter(Boolean).join(' · ');
+        const wins = (q.windows || []).map((w) => {
+          const cls = w.level === 'danger' ? 'lvl-danger' : w.level === 'warn' ? 'lvl-warn' : '';
+          const reset = resetText(w.reset_at);
+          const windowPct = Number.isFinite(Number(w.remaining_pct)) ? Math.round(Number(w.remaining_pct)) : 0;
+          const label = [String(w.label || '窗口'), windowPct + '%'].filter(Boolean).join(' ');
+          // 无有效重置时间时不拼分隔符，避免窗口末尾留下孤立点号
+          return '<span class="q-window ' + cls + '">' + esc(label) + (reset ? '<span class="q-window-reset"> · ' + esc(reset) + '</span>' : '') + '</span>';
+        }).join('');
+        windows = wins ? '<div class="q-windows">' + wins + '</div>' : '';
+      }
+      html += '<div class="quota-item' + (isPool ? ' is-pool' : '') + '">'
         + '<div class="q-ring-wrap">' + ringSvg(pct, 'md') + '<span class="q-num" style="color:' + ringColor(pct) + '">' + pct + '%</span></div>'
-        + '<div class="q-info">'
-        + '<div class="q-name">' + esc(q.name || q.engine || '') + '</div>'
-        + '<div class="q-sub">' + esc([q.engine, q.plan, q.account_masked, q.credits_text].filter(Boolean).join(' · ')) + (q.logged_in === false ? ' · 未登录' : '') + '</div>'
-        + (wins ? '<div class="q-windows">' + wins + '</div>' : '')
+        + '<div class="q-info">' + nameRow
+        + (subLine ? '<div class="q-sub">' + esc(subLine) + '</div>' : '')
+        + windows + accounts
         + '</div></div>';
+    }
+    if (ready.length) {
+      html += '<div class="quota-ready-section"><div class="quota-ready-title">已就绪 · 无周期限额</div><div class="quota-ready-list">'
+        + ready.map((q) => {
+          const name = serviceDisplayName(q.engine, q.name);
+          const meta = q.source || q.plan || '已就绪';
+          return '<span class="quota-ready-pill" title="' + esc(name + ' · ' + meta) + '"><i class="status-dot" aria-hidden="true"></i><b>' + esc(name) + '</b><span>' + esc(meta) + '</span></span>';
+        }).join('') + '</div></div>';
     }
     wrap.innerHTML = html;
   }
@@ -557,18 +677,32 @@
     renderHud(s);
   }
 
-  /* ───────── 星盘 HUD 紧凑实况条 ───────── */
+  /* ───────── 星盘实况条 ───────── */
   function renderHud(s) {
     const rings = $('#hudRings'), pills = $('#hudPills'), evBox = $('#hudEvents');
     if (!rings) return;
-    const quotas = (s && s.quotas) || [];
-    rings.innerHTML = quotas.slice(0, 4).map((q) => {
-      const pct = Math.round(Number(q.lowest_remaining_pct) || 0);
+    const quotas = ((s && s.quotas) || [])
+      .filter((q) => q && q.logged_in === true && quotaDisplayPct(q) != null)
+      .sort((a, b) => quotaDisplayPct(a) - quotaDisplayPct(b))
+      .slice(0, 4);
+    rings.innerHTML = quotas.length ? quotas.map((q) => {
+      const pct = Math.round(quotaDisplayPct(q));
+      const name = serviceDisplayName(q.engine, q.name);
+      const accs = loggedAccounts(q);
+      let status;
+      if (accs.length > 1) {
+        const active = String(q.active_account_label || '').trim() || (accs.find((a) => a.is_active) || {}).label || '';
+        const available = finiteNumber(q.pool_available_count);
+        const suffix = active ? '活跃 ' + active : (available != null && available === accs.length ? '全池可用' : '');
+        status = accs.length + ' 号池' + (suffix ? ' · ' + suffix : '');
+      } else {
+        status = '剩余额度 · ' + (q.plan || '周期窗口');
+      }
       return '<div class="hud-ring">' + ringSvg(pct, 'sm')
-        + '<div class="hud-ring-data"><div class="hud-ring-top"><span class="hud-ring-name">' + esc(q.name || q.engine || '未知引擎')
+        + '<div class="hud-ring-data"><div class="hud-ring-top"><span class="hud-ring-name">' + esc(name)
         + '</span><span class="hud-ring-remaining" style="color:' + ringColor(pct) + '">' + pct + '%</span></div>'
-        + '<div class="hud-ring-status">剩余额度 · ' + esc(q.plan || q.engine || '实时') + '</div></div></div>';
-    }).join('');
+        + '<div class="hud-ring-status">' + esc(status) + '</div></div></div>';
+    }).join('') : '<div class="hud-empty"><i class="status-dot" aria-hidden="true"></i>已就绪服务暂无周期限额</div>';
     const sum = (s && s.summary) || {};
     const orbitO = (s && s.orbit) || {};
     const core = orbitO.core || {};
@@ -584,13 +718,13 @@
     if (evBox) {
       evBox.innerHTML = '<div class="hud-events-cap">最新实况</div>' + events.slice(0, 4).map((ev) => {
         const t = utc8Parts(ev.ts || Date.now());
-        return '<div class="event-item"><span class="event-ts">' + esc(t.hms) + '</span><span class="event-title">' + esc(ev.title || '') + '</span></div>';
+        return '<div class="event-item"><span class="event-ts">' + esc(t.hms) + '</span><span class="event-title">' + esc(ev.title || eventKindName(ev.kind)) + '</span></div>';
       }).join('');
     }
   }
 
   /* ═══════════════════════════════════════════════════
-     氛围星盘 Canvas 2D 精密动画引擎
+     氛围星盘 Canvas 2D 精密动画
      ═══════════════════════════════════════════════════ */
   const orbit = (() => {
     const canvas = $('#orbitCanvas');
@@ -617,7 +751,8 @@
         ring: 'rgba(155,180,220,0.12)', ringMid: 'rgba(155,180,220,0.18)',
         coreActive: '#4f8cff', coreAlert: '#f0a533', coreIdle: '#8ea6c8',
         coreGlow: ['79,140,255', '240,165,51', '142,166,200'],
-        worker: '#26c281', workerRun: '#4f8cff', workerIdle: '#5b6473',
+        worker: '#26c281', workerRun: '#4f8cff', workerWarn: '#f0a533', workerError: '#ef5b5b', workerIdle: '#7b879b',
+        workerGlow: ['79,140,255', '240,165,51', '239,91,91', '38,194,129'],
         relay: '#9d7bff', sentinel: '#f0a533', sentinelAlert: '#ef5b5b',
         text: '#eef2f8', textDim: 'rgba(238,242,248,0.55)',
         pulse: 'rgba(79,140,255,0.55)', ripple: 'rgba(239,91,91,0.5)', rippleWarn: 'rgba(240,165,51,0.5)'
@@ -627,7 +762,8 @@
         ring: 'rgba(17,24,39,0.07)', ringMid: 'rgba(17,24,39,0.11)',
         coreActive: '#2f6fe4', coreAlert: '#c77f14', coreIdle: '#64748b',
         coreGlow: ['47,111,228', '199,127,20', '100,116,139'],
-        worker: '#149a63', workerRun: '#2f6fe4', workerIdle: '#94a3b8',
+        worker: '#149a63', workerRun: '#2f6fe4', workerWarn: '#b77911', workerError: '#d94848', workerIdle: '#8a98ab',
+        workerGlow: ['47,111,228', '199,127,20', '217,72,72', '20,154,99'],
         relay: '#6d4fd6', sentinel: '#c77f14', sentinelAlert: '#d94848',
         text: '#111827', textDim: 'rgba(17,24,39,0.55)',
         pulse: 'rgba(47,111,228,0.45)', ripple: 'rgba(217,72,72,0.4)', rippleWarn: 'rgba(199,127,20,0.4)'
@@ -686,6 +822,7 @@
           engine: wk.engine || '', status: wk.status || '',
           thread_id: wk.thread_id || '', alert: !!wk.alert,
           elapsed_sec: wk.elapsed_sec || 0,
+          updated_at: wk.updated_at || 0, last_duration_ms: wk.last_duration_ms || 0,
           orbitR: rInner, ang, cx, cy,
           x: cx + Math.cos(ang) * rInner,
           y: cy + Math.sin(ang) * rInner,
@@ -711,7 +848,7 @@
         const ang0 = -Math.PI / 2 + (i * Math.PI * 2) / 3;
         list.push({
           id: 'sentinel-' + (sn.id || i), kind: 'sentinel', role: sn.role || '',
-          label: sn.label || '哨兵', status: sn.status || '', count: sn.count || 0,
+          label: SENTINEL_NAMES[sn.role] || sn.label || '审批与待答', status: sn.status || '', count: sn.count || 0,
           alert: !!sn.alert, orbitR: rOuter, ang0, cx, cy,
           x: cx + Math.cos(ang0) * rOuter,
           y: cy + Math.sin(ang0) * rOuter,
@@ -719,7 +856,7 @@
         });
       });
       nodes = list;
-      idleMode = !((data && data.active_threads) || []).length;
+      idleMode = !((data && data.active_threads) || []).some((t) => t.running || t.awaiting_input || t.needs_confirm);
       return { cx, cy, rInner, rMid, rOuter, base, links, workers, sentinels: sents };
     }
 
@@ -861,12 +998,15 @@
       const wob = Math.sin(t * 0.7) * 1.5;
       nodes.filter((nd) => nd.kind === 'worker').forEach((nd, idx) => {
         // 微光环
-        const running = /run|active/i.test(nd.status);
-        const col = nd.alert ? pal.coreAlert : running ? pal.workerRun : nd.status ? pal.worker : pal.workerIdle;
+        const st = String(nd.status || '').toLowerCase();
+        const running = /run|active|working/.test(st);
+        const waiting = nd.alert || /await|confirm|wait|pend/.test(st);
+        const failed = /error|fail/.test(st);
+        const col = failed ? pal.workerError : waiting ? pal.workerWarn : running ? pal.workerRun : st ? pal.worker : pal.workerIdle;
+        const rgb = failed ? pal.workerGlow[2] : waiting ? pal.workerGlow[1] : running ? pal.workerGlow[0] : pal.workerGlow[3];
         ctx.save();
         ctx.translate(nd.x, nd.y);
         const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, nd.r * 2.6);
-        const rgb = nd.alert ? '240,165,51' : running ? '79,140,255' : '38,194,129';
         glow.addColorStop(0, 'rgba(' + rgb + ',0.28)');
         glow.addColorStop(1, 'rgba(' + rgb + ',0)');
         ctx.fillStyle = glow;
@@ -882,15 +1022,17 @@
           ctx.stroke();
           ctx.globalAlpha = 1;
         }
-        // 引擎简称胶囊
+        // 服务简称胶囊
         ctx.fillStyle = pal.textDim;
         ctx.font = '9.5px -apple-system, "Segoe UI", sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(engineShort(nd.engine || nd.wkind), 0, -nd.r - 8);
         // 清晰不重叠标签
         ctx.fillStyle = pal.text;
-        ctx.font = '10.5px -apple-system, "Segoe UI", sans-serif';
-        const label = nd.label.length > 14 ? nd.label.slice(0, 13) + '…' : nd.label;
+        const narrow = W < 460;
+        ctx.font = (narrow ? 10 : 10.5) + 'px -apple-system, "Segoe UI", sans-serif';
+        const labelLimit = narrow ? 6 : 14;
+        const label = nd.label.length > labelLimit ? nd.label.slice(0, labelLimit - 1) + '…' : nd.label;
         ctx.fillText(label, 0, nd.r + 14);
         ctx.restore();
       });
@@ -899,7 +1041,8 @@
     function drawRelays(geo, t, now, speedK) {
       const links = geo.links || [];
       if (!links.length) return;
-      const wmap = new Map(nodes.filter((nd) => nd.kind === 'worker').map((nd) => [nd.thread_id || nd.id, nd]));
+      // 只允许主线程参与索引，避免子代理覆盖同线程的连线端点
+      const wmap = new Map(nodes.filter((nd) => nd.kind === 'worker' && nd.wkind !== 'subagent').map((nd) => [nd.thread_id || nd.id, nd]));
       links.forEach((lk, i) => {
         const from = wmap.get(lk.from_id) || nodes.find((nd) => nd.kind === 'relay' && nd.link === lk);
         const to = wmap.get(lk.to_id) || nodes.find((nd) => nd.kind === 'relay' && nd.link === lk);
@@ -1104,7 +1247,7 @@
       }
     }
 
-    /* ── 交互：hover / 触摸命中 → 只读详情浮卡 ── */
+    /* ── 交互：悬浮 / 触摸命中 → 只读详情浮卡 ── */
     function hitTest(px, py) {
       let best = null, bestD = 18 * 18;
       for (const nd of nodes) {
@@ -1117,18 +1260,20 @@
 
     function showTip(nd, px, py) {
       if (!tooltip || !nd) return;
-      const statusTxt = esc(nd.status || '—');
+      const statusTxt = esc(statusDisplayName(nd.status));
       let rows = '';
       if (nd.kind === 'worker') {
-        rows = '<div class="tt-row"><span>类型</span><b>' + (nd.wkind === 'subagent' ? '并行子代理' : '活跃会话') + '</b></div>'
-          + '<div class="tt-row"><span>引擎</span><b>' + esc(nd.engine || '—') + '</b></div>'
+        const running = /run|active|working/i.test(String(nd.status || ''));
+        const timeText = running ? fmtSec(nd.elapsed_sec) : [durationText(nd.last_duration_ms) ? '耗时 ' + durationText(nd.last_duration_ms) : '', nd.updated_at ? '更新 ' + utc8Parts(nd.updated_at).hm : ''].filter(Boolean).join(' · ') || '—';
+        rows = '<div class="tt-row"><span>类型</span><b>' + (nd.wkind === 'subagent' ? '并行子代理' : '会话') + '</b></div>'
+          + '<div class="tt-row"><span>模型服务</span><b>' + esc(serviceDisplayName(nd.engine, '')) + '</b></div>'
           + '<div class="tt-row"><span>状态</span><b>' + statusTxt + '</b></div>'
-          + '<div class="tt-row"><span>耗时</span><b>' + esc(fmtSec(nd.elapsed_sec)) + '</b></div>';
+          + '<div class="tt-row"><span>' + (running ? '运行耗时' : '耗时 / 更新时间') + '</span><b>' + esc(timeText) + '</b></div>';
       } else if (nd.kind === 'relay') {
         rows = '<div class="tt-row"><span>类型</span><b>跨会话接力</b></div>'
           + '<div class="tt-row"><span>状态</span><b>' + statusTxt + '</b></div>';
       } else {
-        rows = '<div class="tt-row"><span>类型</span><b>哨兵 · ' + esc(nd.role || '') + '</b></div>'
+        rows = '<div class="tt-row"><span>角色</span><b>' + esc(SENTINEL_NAMES[nd.role] || '审批与待答') + '</b></div>'
           + '<div class="tt-row"><span>状态</span><b>' + statusTxt + '</b></div>'
           + '<div class="tt-row"><span>计数</span><b>' + String(nd.count || 0) + '</b></div>';
       }

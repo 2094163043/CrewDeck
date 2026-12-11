@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[3]
 CLIENTS = ROOT / "clients"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
 CI_YML = ROOT / ".github" / "workflows" / "ci-check.yml"
-EXPECTED_VERSION = "1.1.0"
+EXPECTED_VERSION = "1.1.1"
 EXPECTED_PUBKEY = (
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNFNEQ1N0Q4NEEzNDU2ODEK"
     "UldTQlZqUksyRmROUHBMbjRmRW1nWDQxanVZaGNrcVZISUx5WDByTFQ3ME9RTFNNS3AvL0RmTUIK"
@@ -30,8 +30,8 @@ def _one_match(pattern: str, text: str, label: str) -> re.Match:
 class ReleaseVersionSyncTests(unittest.TestCase):
     """发布版本与兼容契约的标准 unittest 回归用例。"""
 
-    def test_six_client_versions_are_1_1_0(self):
-        """桌面三份配置与 Android/iOS/HarmonyOS 版本统一为 1.1.0。"""
+    def test_six_client_versions_are_1_1_1(self):
+        """桌面三份配置与 Android/iOS/HarmonyOS 版本统一为 1.1.1。"""
         pkg_version = json.loads(_read("desktop/package.json"))["version"]
         conf_version = json.loads(_read("desktop/src-tauri/tauri.conf.json"))["version"]
         cargo_version = _one_match(
@@ -75,11 +75,11 @@ class ReleaseVersionSyncTests(unittest.TestCase):
         self.assertEqual(conf_version, EXPECTED_VERSION)
         self.assertEqual(cargo_version, EXPECTED_VERSION)
         self.assertEqual(android_name, EXPECTED_VERSION)
-        self.assertEqual(android_code, "10100")
+        self.assertEqual(android_code, "10101")
         self.assertEqual(set(ios_versions), {EXPECTED_VERSION})
-        self.assertEqual(ios_build, "2")
+        self.assertEqual(ios_build, "3")
         self.assertEqual(harmony_name, EXPECTED_VERSION)
-        self.assertEqual(harmony_code, "10100")
+        self.assertEqual(harmony_code, "10101")
         self.assertEqual(harmony_packages, [EXPECTED_VERSION, EXPECTED_VERSION])
         self.assertEqual(native_bridge_version, EXPECTED_VERSION)
 

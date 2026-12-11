@@ -180,6 +180,64 @@ def _create_relay_with_new_target(
     return relay, target_thread
 
 
+def _broadcast_relay_change(db: HubDatabase, service: ThreadRelayService | None,
+                             relay: dict[str, Any], *, reason: str) -> None:
+    """创建/编辑/取消后广播完整摘要并推进目标缓存，旁路失败不影响接口。"""
+    builder = getattr(service, '_build_relay_event_payload', None) if service is not None else None
+    if callable(builder):
+        try:
+            payload = builder(relay)
+        except Exception:
+            payload = {}
+    else:
+        payload = {}
+    if not payload:
+        # 无服务或旧测试替身缺少组装方法时仍保证字段完整。
+        payload = {
+            'id': str(relay.get('id') or ''), 'relay_id': str(relay.get('id') or ''),
+            'target_thread_id': str(relay.get('target_thread_id') or ''),
+            'watch_thread_ids': list(relay.get('watch_thread_ids') or []),
+            'watch_titles': _watch_titles_list(db, relay.get('watch_thread_ids') or []),
+            'completed_ids': list(relay.get('completed_ids') or []),
+            'failed_ids': list(relay.get('failed_ids') or []),
+            'trigger_on': str(relay.get('trigger_on') or ''),
+            'auto_accept_recommended': bool(relay.get('auto_accept_recommended')),
+            'status': str(relay.get('status') or ''),
+            'prompt_preview': str(relay.get('prompt') or '')[:80],
+            'last_error': str(relay.get('last_error') or ''),
+        }
+    broadcaster = getattr(service, '_broadcast_relay_updated', None) if service is not None else None
+    if callable(broadcaster):
+        broadcaster([payload], reason=reason)
+        bump = getattr(service, '_bump_target_thread', None)
+        if callable(bump):
+            bump(relay)
+        else:
+            runner = getattr(service, 'runner', None)
+            target_id = str(relay.get('target_thread_id') or '')
+            bump_runner = getattr(runner, 'bump_thread_state', None)
+            if target_id and callable(bump_runner):
+                try:
+                    bump_runner(target_id)
+                except Exception:
+                    pass
+        return
+    runner = getattr(service, 'runner', None)
+    broadcast = getattr(runner, 'broadcast_global', None)
+    if callable(broadcast):
+        try:
+            broadcast({'type': 'relay_updated', 'reason': reason, 'relays': [payload]})
+        except Exception:
+            pass
+    bump = getattr(runner, 'bump_thread_state', None)
+    target_id = str(relay.get('target_thread_id') or '')
+    if target_id and callable(bump):
+        try:
+            bump(target_id)
+        except Exception:
+            pass
+
+
 def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRelayService | None) -> None:
     """注册接力规则的列表、创建、编辑、取消与立即触发共 6 个路由。"""
 
@@ -248,7 +306,9 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
         except ValueError as exc:
             # 环校验失败或枚举字段非法等业务校验错误统一返回 400（新建会话已回滚）。
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return _decorate_relay_payload(db, relay, target_thread)
+        payload = _decorate_relay_payload(db, relay, target_thread)
+        _broadcast_relay_change(db, relay_service, relay, reason='created')
+        return payload
 
     @app.post('/api/threads/{thread_id}/relays')
     async def create_thread_relay(thread_id: str, request: Request):
@@ -278,7 +338,9 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
                     db, watch_ids, prompt,
                     trigger_on=trigger_on, handoff_mode=handoff_mode,
                     auto_accept=auto_accept)
-                return _decorate_relay_payload(db, relay, target_thread)
+                payload = _decorate_relay_payload(db, relay, target_thread)
+                _broadcast_relay_change(db, relay_service, relay, reason='created')
+                return payload
 
             # 常规模式：thread_id 为下游目标会话。
             _require_thread(db, thread_id, label='目标会话')
@@ -290,7 +352,9 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
                 thread_id, raw_watch, prompt,
                 trigger_on=trigger_on, auto_accept_recommended=auto_accept,
                 handoff_mode=handoff_mode)
-            return _decorate_relay_payload(db, relay, db.get_thread(thread_id))
+            payload = _decorate_relay_payload(db, relay, db.get_thread(thread_id))
+            _broadcast_relay_change(db, relay_service, relay, reason='created')
+            return payload
         except HTTPException:
             raise
         except ValueError as exc:
@@ -323,7 +387,9 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail='接力规则不存在')
-        return {'relay': _relay_with_watch_titles(db, updated)}
+        updated_payload = _relay_with_watch_titles(db, updated)
+        _broadcast_relay_change(db, relay_service, updated, reason='updated')
+        return {'relay': updated_payload}
 
     @app.delete('/api/threads/{thread_id}/relays/{relay_id}')
     async def cancel_thread_relay(thread_id: str, relay_id: str):
@@ -332,6 +398,7 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
         cancelled = db.cancel_thread_relay(relay_id)
         if cancelled is None:
             raise HTTPException(status_code=404, detail='接力规则不存在或已结束，无法取消')
+        _broadcast_relay_change(db, relay_service, cancelled, reason='cancelled')
         return {'ok': True, 'relay': cancelled}
 
     @app.post('/api/threads/{thread_id}/relays/{relay_id}/trigger-now')

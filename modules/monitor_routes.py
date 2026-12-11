@@ -33,6 +33,9 @@ MONITOR_RO_HEADER = 'x-tailai-monitor-readonly'
 # 配额拉取超时（秒），避免副屏聚合被慢配额源拖垮；测试可 monkeypatch。
 MONITOR_QUOTA_TIMEOUT = 3.0
 
+# 多账号配额总超时：冷缓存由接线层限时等待，此处兜底任意注入的数据源。
+MONITOR_MULTI_ACCOUNT_TIMEOUT = 3.2
+
 # 东八区时区对象
 _TZ_UTF8 = timezone(timedelta(hours=8))
 
@@ -41,6 +44,28 @@ _MAX_ACTIVE_THREADS = 24
 _MAX_SUBAGENTS_PER_THREAD = 12
 # 接力记录保留窗口：waiting 恒保留，非 waiting 需在该秒数内更新过
 _RELAY_FRESH_WINDOW_SEC = 2 * 3600
+# 会话活动事件保留窗口与事件流上限
+_THREAD_EVENT_FRESH_WINDOW_SEC = 24 * 3600
+_MAX_RECENT_EVENTS = 20
+
+# 用户可见的服务名与状态文案（不暴露底层配置或运行错误原文）。
+_SERVICE_NAMES = {
+    'agy': 'AGY (Gemini)',
+    'codex': 'Codex',
+    'claude': 'Claude',
+    'kimi': 'Kimi Code',
+    'glm': 'GLM Coding',
+    'workbuddy': 'WorkBuddy',
+    'droid': 'Factory Droid',
+    'pi': 'Pi Coding Agent',
+    'muse': 'Meta Muse',
+    'deepseek': 'DeepSeek',
+    'openclaw': 'OpenClaw',
+    'local': '本地服务',
+}
+_RELAY_EVENT_LABELS = {
+    'triggered': '接力已触发', 'failed': '接力失败', 'blocked': '接力已阻断',
+}
 
 # 只读拦截命中的安全方法
 _SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
@@ -232,6 +257,31 @@ def _threads_from_raw(raw: Any) -> list[dict]:
     return []
 
 
+def _event_title(title: Any) -> str:
+    """事件标题只取会话标题，并统一用户可见措辞。"""
+    return truncate_text(str(title or '').replace('引擎', '服务'), 80) or '(未命名会话)'
+
+
+def _service_name(raw: Any) -> str:
+    """把内部服务标识转换为简洁的中文展示名。"""
+    key = str(raw or '').strip().lower()
+    if key in _SERVICE_NAMES:
+        return _SERVICE_NAMES[key]
+    if key.startswith('custom_'):
+        return '自定义服务'
+    return '当前服务'
+
+
+def _duration_text(duration_ms: int) -> str:
+    """整数毫秒转换为简洁中文耗时。"""
+    seconds = max(0, _as_int(duration_ms)) // 1000
+    if seconds >= 3600:
+        return f'{seconds // 3600}h {(seconds % 3600) // 60}m'
+    if seconds >= 60:
+        return f'{seconds // 60}m {seconds % 60}s'
+    return f'{seconds}s'
+
+
 def _thread_engine(thread: dict) -> str:
     """推断线程引擎字段，兼容多种历史字段名。"""
     for key in ('engine', 'last_engine', 'preferred_engine'):
@@ -329,6 +379,9 @@ def _adapt_quota_card(card: dict) -> dict | None:
     for win in card.get('windows') or []:
         if not isinstance(win, dict):
             continue
+        # 没有实际用量/剩余量的占位窗口不算有效窗口，最低剩余必须保持 None。
+        if win.get('used_pct') is None and win.get('remaining_pct') is None:
+            continue
         used_pct = _as_float(win.get('used_pct'), 0.0)
         raw_remaining = win.get('remaining_pct')
         if raw_remaining is None:
@@ -362,6 +415,252 @@ def _adapt_quota_card(card: dict) -> dict | None:
     }
 
 
+_CREDIT_NUMBER = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[kK])?'
+_CREDIT_PAIR_RE = re.compile(
+    rf'(?:剩余|剩|余额)?\s*([¥$]?\s*{_CREDIT_NUMBER})\s*/\s*([¥$]?\s*{_CREDIT_NUMBER})'
+)
+_CREDIT_SINGLE_RE = re.compile(
+    rf'([¥$]\s*{_CREDIT_NUMBER}|{_CREDIT_NUMBER}\s*(?:积分|元|美元))'
+)
+_CREDIT_WINDOW_RE = re.compile(r'总可用积分|总积分|Credits|累计', re.IGNORECASE)
+
+
+def _number(value: Any) -> float | None:
+    """只接受有限数值，拒绝布尔值与 NaN/Infinity。"""
+    if isinstance(value, bool) or value is None or value == '':
+        return None
+    try:
+        number = float(str(value).replace(',', '').strip())
+    except (TypeError, ValueError):
+        return None
+    return number if 0 <= number < float('inf') else None
+
+
+def _text_number(raw: str) -> float | None:
+    text = raw.replace('¥', '').replace('$', '').strip()
+    value = _number(text[:-1] if text.lower().endswith('k') else text)
+    return value * 1000 if value is not None and text.lower().endswith('k') else value
+
+
+def _extract_credit_pair(raw_card: dict) -> tuple[float, float] | None:
+    """提取剩余/总额；兼容数值字段和「剩余 X / Y」短文案。"""
+    remaining = _number(raw_card.get('credits_remaining'))
+    total = _number(raw_card.get('credits_total'))
+    capacity = _number(raw_card.get('credits_capacity'))
+    if remaining is not None:
+        if total is not None:
+            return remaining, total
+        if capacity is not None:
+            return remaining, capacity
+    # WorkBuddy 原始卡的 credits_total 是剩余量，credits_capacity 才是总额。
+    if remaining is None and total is not None and capacity is not None:
+        return total, capacity
+    texts = [str(raw_card.get('credits_text') or '')]
+    for win in raw_card.get('windows') or []:
+        if isinstance(win, dict):
+            texts.append(str(win.get('value_text') or ''))
+    for text in texts:
+        match = _CREDIT_PAIR_RE.search(text)
+        if match:
+            rem, tot = (_text_number(part) for part in match.groups())
+            if rem is not None and tot is not None:
+                return rem, tot
+    return None
+
+
+def _account_primary_pct(raw_card: dict, adapted_windows: list[dict]) -> int | None:
+    """单号主配额：积分/金额优先，其次总额窗口，最后最低窗口；绝不补零。"""
+    pair = _extract_credit_pair(raw_card)
+    if pair is not None and pair[1] > 0:
+        return int(round(max(0.0, min(100.0, pair[0] / pair[1] * 100))))
+    preferred = [
+        win['remaining_pct'] for win in adapted_windows
+        if _CREDIT_WINDOW_RE.search(str(win.get('label') or ''))
+        and win.get('remaining_pct') is not None
+    ]
+    if preferred:
+        return min(preferred)
+    pcts = [win['remaining_pct'] for win in adapted_windows if win.get('remaining_pct') is not None]
+    return min(pcts) if pcts else None
+
+
+def _credit_remaining_text(raw_card: dict, pair: tuple[float, float] | None) -> str:
+    """仅输出数值与固定单位，不回显原始积分文案。"""
+    if pair is not None:
+        remaining, total = pair
+        if total >= 1000:
+            compact_total = f'{total / 1000:.1f}'.rstrip('0').rstrip('.') + 'k'
+            return f'{remaining:,.0f}/{compact_total}'
+        if remaining < 1000:
+            return f'{remaining:,.1f}'.rstrip('0').rstrip('.')
+        return f'{remaining:,.0f}'
+    for text in (str(raw_card.get('credits_text') or ''), *(
+        str(win.get('value_text') or '') for win in raw_card.get('windows') or []
+        if isinstance(win, dict)
+    )):
+        if '剩' in text and '/' not in text:
+            value = _text_number(text.split('剩', 1)[1])
+            if value is not None:
+                return f'剩 {value:,.1f}'.rstrip('0').rstrip('.')
+        match = _CREDIT_SINGLE_RE.search(text)
+        if match:
+            value = _text_number(match.group(1))
+            if value is not None:
+                if '¥' in match.group(1) or '元' in match.group(1):
+                    return f'¥{value:,.2f}'.rstrip('0').rstrip('.')
+                if '$' in match.group(1) or '美元' in match.group(1):
+                    return f'${value:,.2f}'.rstrip('0').rstrip('.')
+                return f'剩 {value:,.1f}'.rstrip('0').rstrip('.')
+    return ''
+
+
+def _account_source(raw_card: dict) -> str:
+    if raw_card.get('is_gateway_binding') or raw_card.get('gateway_binding'):
+        return '网关通道'
+    source = truncate_text(str(raw_card.get('source') or '').replace('引擎', '服务'), 24)
+    if source:
+        return source
+    if raw_card.get('display_mode') == 'credits' or _extract_credit_pair(raw_card):
+        return '官方实时积分'
+    if _as_bool(raw_card.get('logged_in')) and not raw_card.get('windows'):
+        return '已就绪'
+    return '实时配额'
+
+
+def _adapt_multi_accounts(raw_accounts: list) -> tuple[list[dict], list[tuple[float, float]]]:
+    """多账号白名单脱敏，仅保留已登录账号，不复制任何原始字段。"""
+    accounts: list[dict] = []
+    pairs: list[tuple[float, float]] = []
+    for raw in raw_accounts:
+        if not isinstance(raw, dict) or not _as_bool(raw.get('logged_in')):
+            continue
+        windows = _adapt_quota_card(raw)['windows'] or []
+        pct = _account_primary_pct(raw, windows)
+        pair = _extract_credit_pair(raw)
+        if pair is not None:
+            pairs.append(pair)
+        label = truncate_text(str(
+            raw.get('account_label') or raw.get('label') or raw.get('name') or raw.get('account') or ''
+        ), 24)
+        if '@' in label:
+            label = truncate_text(mask_email_or_account(label), 24)
+        else:
+            label = label.replace('引擎', '服务')
+        source = _account_source(raw)
+        level = 'none' if pct is None else ('danger' if pct <= 10 else ('warn' if pct <= 30 else 'ok'))
+        lowest = min((win['remaining_pct'] for win in windows), default=None)
+        accounts.append({
+            'label': label,
+            'is_active': _as_bool(raw.get('is_active')),
+            'logged_in': True,
+            'plan': truncate_text(str(raw.get('plan') or raw.get('plan_name') or '').replace('引擎', '服务'), 24),
+            'primary_remaining_pct': pct,
+            'lowest_remaining_pct': lowest,
+            'remaining_text': _credit_remaining_text(raw, pair),
+            'source': source,
+            'level': level,
+        })
+    accounts.sort(key=lambda item: (
+        0 if item['is_active'] else 1,
+        0 if item['primary_remaining_pct'] is not None else 1,
+        -(item['primary_remaining_pct'] or 0),
+        item['label'],
+    ))
+    return accounts, pairs
+
+
+def _pool_summary(accounts: list[dict], pairs: list[tuple[float, float]]) -> str:
+    if len(accounts) <= 1:
+        return ''
+    active = next((item['label'] for item in accounts if item['is_active']), '')
+    prefix = f'活跃 {active}' if active else '当前账号池'
+    valid_pairs = [(rem, total) for rem, total in pairs if total > 0]
+    if valid_pairs:
+        return f"{prefix} · 共剩 {sum(rem for rem, _ in valid_pairs):,.0f} 积分"
+    pcts = [item['primary_remaining_pct'] for item in accounts if item['primary_remaining_pct'] is not None]
+    if pcts:
+        return f'{prefix} · {len(accounts)} 号池 · 均余 {int(round(sum(pcts) / len(pcts)))}%'
+    available = sum(1 for item in accounts if item['primary_remaining_pct'] is None and item['source'] == '已就绪')
+    return f'{prefix} · 可用 {available}/{len(accounts)}'
+
+
+def _attach_multi_account_summary(
+    adapted: dict, raw_card: dict, raw_accounts: list | None, *, injected: bool = False,
+) -> None:
+    """所有配额卡统一挂载全池字段；无多号数据时保持原单号展示。"""
+    # 原卡显式注入空列表也代表多号结果；回调冷缓存/失败的空列表则回退单号。
+    has_multi_data = injected or bool(raw_accounts)
+    accounts, pairs = _adapt_multi_accounts(raw_accounts or []) if has_multi_data else ([], [])
+    active = next((item for item in accounts if item['is_active']), None)
+    if active:
+        active_label = active['label']
+    elif raw_accounts:
+        # 活跃号未登录时仍可展示脱敏备注，但不计入已登录分号。
+        active_label = next((truncate_text(str(item.get('account_label') or item.get('label') or item.get('name') or ''), 24)
+                             for item in raw_accounts if isinstance(item, dict) and _as_bool(item.get('is_active'))), '')
+    else:
+        active_label = ''
+    if '@' in active_label:
+        active_label = truncate_text(mask_email_or_account(active_label), 24)
+    single_pct = _account_primary_pct(raw_card, adapted['windows'])
+    valid_pairs = [(rem, total) for rem, total in pairs if total > 0]
+    pcts = [item['primary_remaining_pct'] for item in accounts if item['primary_remaining_pct'] is not None]
+    if valid_pairs:
+        pool_pct = int(round(max(0.0, min(100.0, sum(rem for rem, _ in valid_pairs)
+                                        / sum(total for _, total in valid_pairs) * 100))))
+    elif pcts:
+        pool_pct = int(round(sum(pcts) / len(pcts)))
+    else:
+        # 未拿到分号列表时沿用主卡；显式分号结果全部未登录则必须保持 None。
+        pool_pct = single_pct if not has_multi_data and adapted['logged_in'] else None
+    if accounts:
+        account_count = len(accounts)
+        available = sum(1 for item in accounts if (
+            (item['primary_remaining_pct'] is not None and item['primary_remaining_pct'] > 0)
+            or (item['primary_remaining_pct'] is None and item['source'] == '已就绪')
+        ))
+    else:
+        account_count = int(bool(adapted['logged_in'])) if not has_multi_data else 0
+        available = int(account_count > 0 and (single_pct is None or single_pct > 0))
+    adapted.update({
+        'account_count': account_count,
+        'active_account_label': active_label.replace('引擎', '服务'),
+        'accounts': accounts,
+        'pool_remaining_pct': pool_pct,
+        'pool_available_count': available,
+        'pool_summary': _pool_summary(accounts, pairs),
+    })
+
+
+async def _pull_multi_account_quotas(
+    quota_cards: list, multi_account_quotas_fn: Callable[[str], Any] | None,
+) -> dict[int, list]:
+    """并发读取各服务分号配额，总超时与单项异常均不影响主快照。"""
+    results: dict[int, list] = {}
+
+    async def _fetch(index: int, engine: str) -> None:
+        try:
+            raw = multi_account_quotas_fn(engine)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            results[index] = raw if isinstance(raw, list) else []
+        except Exception:
+            results[index] = []
+
+    pending = [
+        _fetch(index, str(card.get('engine') or ''))
+        for index, card in enumerate(quota_cards)
+        if isinstance(card, dict) and not isinstance(card.get('accounts_quotas'), list)
+    ]
+    if not pending:
+        return results
+    try:
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=MONITOR_MULTI_ACCOUNT_TIMEOUT)
+    except Exception:
+        pass
+    return results
+
+
 # ---------------------------------------------------------------------------
 # 快照聚合
 # ---------------------------------------------------------------------------
@@ -373,6 +672,7 @@ async def build_monitor_snapshot(
     quota_inspector: Any = None,
     active_slot_fn: Callable[[], str] | None = None,
     request: Request | None = None,
+    multi_account_quotas_fn: Callable[[str], Any] | None = None,
 ) -> dict:
     """聚合副屏只读看板快照，严格遵循前端 W2 消费的 JSON 契约。
 
@@ -463,6 +763,10 @@ async def build_monitor_snapshot(
             'pending_question_title': truncate_text(row.get('pending_question_title') or '', 120),
             'queued_count': _as_int(row.get('queued_count')),
             'updated_at': updated_at,
+            'is_live': bool(running or awaiting or needs_confirm),
+            'last_started_at': _as_float(row.get('last_started_at')),
+            'last_done_at': _as_float(row.get('last_done_at')),
+            'last_duration_ms': _as_int(row.get('last_duration_ms')),
             'elapsed_sec': _as_int(max(0.0, now - updated_at)) if running else 0,
             'current_tool': truncate_text(row.get('current_tool') or '', 120),
             'subagents': subagents,
@@ -589,8 +893,8 @@ async def build_monitor_snapshot(
         recent_events.append({
             'id': f"approval:{approval.get('id')}",
             'kind': 'approval',
-            'title': title,
-            'detail': truncate_text(summary, 160),
+            'title': _event_title(title),
+            'detail': truncate_text(str(summary or '').replace('引擎', '服务'), 160),
             'ts': created_at,
             'thread_id': str(approval.get('thread_id') or ''),
         })
@@ -612,8 +916,9 @@ async def build_monitor_snapshot(
             recent_events.append({
                 'id': f"awaiting:{entry['id']}",
                 'kind': 'awaiting_input',
-                'title': entry['title'] or '(未命名会话)',
-                'detail': entry['pending_question_title'] or '会话等待人工输入',
+                'title': _event_title(entry['title']),
+                'detail': truncate_text(
+                    str(entry['pending_question_title'] or '会话等待人工输入').replace('引擎', '服务'), 160),
                 'ts': entry['updated_at'],
                 'thread_id': entry['id'],
             })
@@ -632,26 +937,110 @@ async def build_monitor_snapshot(
             recent_events.append({
                 'id': f"confirm:{entry['id']}",
                 'kind': 'needs_confirm',
-                'title': entry['title'] or '(未命名会话)',
+                'title': _event_title(entry['title']),
                 'detail': '会话产生待确认动作',
                 'ts': entry['updated_at'],
                 'thread_id': entry['id'],
             })
 
-    # 刚触发/失败的接力也进入最近事件流
+    # 刚触发/失败的接力只描述状态与目标，绝不拼接 prompt 原文。
     for relay_out in relays_out:
-        if relay_out['status'] in ('triggered', 'failed', 'blocked'):
+        status = relay_out['status']
+        if status in _RELAY_EVENT_LABELS:
+            target_title = _event_title(relay_out['downstream'].get('title'))
             recent_events.append({
                 'id': f"relay:{relay_out['id']}",
-                'kind': f"relay_{relay_out['status']}",
-                'title': relay_out['downstream'].get('title') or '(未知会话)',
-                'detail': f"接力{relay_out['status']}: {relay_out['prompt_preview']}",
+                'kind': f"relay_{status}",
+                'title': target_title,
+                'detail': f"{_RELAY_EVENT_LABELS[status]} · 目标：{target_title}",
                 'ts': relay_out['updated_at'],
                 'thread_id': relay_out['downstream'].get('id') or '',
             })
 
-    recent_events.sort(key=lambda e: -_as_float(e.get('ts')))
-    recent_events = recent_events[:20]
+    # ---- 近期会话活动：仅使用状态/时间/服务元数据，不读取消息或任务正文 ----
+    active_ids = {entry['id'] for entry in active_threads}
+    recent_rows = [row for row in raw_threads if str(row.get('id')) not in active_ids]
+    event_rows = list(zip(active_rows, active_threads)) + [(row, None) for row in recent_rows]
+    for row, entry in event_rows:
+        tid = str(row.get('id') or '')
+        if not tid:
+            continue
+        title = _event_title(row.get('title'))
+        updated_at = _as_float(row.get('updated_at'))
+        started_at = _as_float(row.get('last_started_at'))
+        done_at = _as_float(row.get('last_done_at'))
+        duration_ms = _as_int(row.get('last_duration_ms'))
+        running = entry['running'] if entry is not None else _as_bool(row.get('running'))
+        status = str(row.get('last_status') or row.get('status') or '').lower()
+
+        if running:
+            ts = started_at or updated_at
+            if ts <= 0 or now - ts <= _THREAD_EVENT_FRESH_WINDOW_SEC:
+                recent_events.append({
+                    'id': f'thread_running:{tid}:{_as_int(ts)}',
+                    'kind': 'thread_running',
+                    'level': 'info',
+                    'title': title,
+                    'detail': f'{_service_name(_thread_engine(row))} · 正在运行',
+                    'ts': ts,
+                    'thread_id': tid,
+                })
+            continue
+
+        terminal_ts = done_at or updated_at
+        if terminal_ts <= 0 or now - terminal_ts > _THREAD_EVENT_FRESH_WINDOW_SEC:
+            continue
+        if status in ('error', 'failed'):
+            kind, level, detail = 'thread_error', 'danger', f'{_service_name(_thread_engine(row))} · 运行异常'
+        elif status in ('interrupted', 'cancelled', 'canceled'):
+            kind, level, detail = 'thread_interrupted', 'warn', f'{_service_name(_thread_engine(row))} · 已中断'
+        elif status in ('done', 'completed', 'success', 'succeeded'):
+            kind, level = 'thread_done', 'ok'
+            duration = f' · 耗时 {_duration_text(duration_ms)}' if duration_ms > 0 else ''
+            detail = f'{_service_name(_thread_engine(row))} · 上一轮已完成{duration}'
+        else:
+            continue
+        recent_events.append({
+            'id': f'{kind}:{tid}:{_as_int(terminal_ts)}',
+            'kind': kind,
+            'level': level,
+            'title': title,
+            'detail': detail,
+            'ts': terminal_ts,
+            'thread_id': tid,
+        })
+
+    # 活跃子代理只携带运行元数据；标题不取 task_preview，不读取任务内容。
+    for entry in active_threads:
+        for sub in entry['subagents']:
+            if str(sub.get('status') or '').lower() != 'running':
+                continue
+            ts = _as_float(sub.get('updated_at')) or _as_float(entry.get('updated_at'))
+            if ts <= 0 or now - ts > _THREAD_EVENT_FRESH_WINDOW_SEC:
+                continue
+            service = _service_name(sub.get('harness'))
+            duration_ms = _as_int(sub.get('duration_ms'))
+            duration = f' · 已运行 {_duration_text(duration_ms)}' if duration_ms > 0 else ''
+            recent_events.append({
+                'id': f"subagent_running:{entry['id']}:{sub['id']}",
+                'kind': 'subagent_running',
+                'level': 'info',
+                'title': f"{_event_title(entry['title'])} · 子代理",
+                'detail': f'{service} · 正在运行{duration}',
+                'ts': ts,
+                'thread_id': entry['id'],
+            })
+
+    # 审批与等待类事件沿用既有字段，仅补充展示级别。
+    for event in recent_events:
+        event.setdefault('level', 'info')
+
+    # 按事件键去重，避免快照函数与 db 数据重叠或重复子代理记录造成噪音。
+    deduped_events: dict[str, dict] = {}
+    for event in recent_events:
+        deduped_events[str(event['id'])] = event
+    recent_events = sorted(deduped_events.values(), key=lambda e: -_as_float(e.get('ts')))
+    recent_events = recent_events[:_MAX_RECENT_EVENTS]
     alerts.sort(key=lambda a: -_as_float(a.get('created_at')))
 
     # ---- 配额（超时/异常优雅降级为空列表） ----
@@ -661,9 +1050,16 @@ async def build_monitor_snapshot(
             quota_cards = await _pull_quotas(quota_inspector)
         except Exception:
             quota_cards = []
-        for card in quota_cards:
+        multi_results = await _pull_multi_account_quotas(quota_cards, multi_account_quotas_fn) \
+            if multi_account_quotas_fn is not None else {}
+        for index, card in enumerate(quota_cards):
             adapted = _adapt_quota_card(card) if isinstance(card, dict) else None
             if adapted is not None:
+                raw_accounts = card.get('accounts_quotas')
+                injected = isinstance(raw_accounts, list)
+                if not injected:
+                    raw_accounts = multi_results.get(index)
+                _attach_multi_account_summary(adapted, card, raw_accounts, injected=injected)
                 quotas.append(adapted)
 
     # ---- 汇总 ----
@@ -701,6 +1097,7 @@ async def build_monitor_snapshot(
             })
 
     approval_alert_count = sum(1 for a in alerts if a['kind'] == 'approval')
+    approval_pending_count = approval_alert_count + confirm_count
     awaiting_alert_count = awaiting_count
     keeper_count = waiting_relays_count
 
@@ -734,9 +1131,9 @@ async def build_monitor_snapshot(
                 'id': 'sentinel-approval',
                 'role': 'approval',
                 'label': '审批与待答',
-                'status': 'alert' if approval_alert_count > 0 else 'idle',
-                'count': approval_alert_count,
-                'alert': approval_alert_count > 0,
+                'status': 'alert' if approval_pending_count > 0 else 'idle',
+                'count': approval_pending_count,
+                'alert': approval_pending_count > 0,
             },
         ],
     }
@@ -781,6 +1178,7 @@ def register_monitor_routes(
     threads_snapshot_fn: Callable[[], Any] | None = None,
     quota_inspector: Any = None,
     active_slot_fn: Callable[[], str] | None = None,
+    multi_account_quotas_fn: Callable[[str], Any] | None = None,
 ) -> None:
     """向主应用注册副屏只读监工路由（薄接入点，零耦合）。
 
@@ -818,5 +1216,6 @@ def register_monitor_routes(
             quota_inspector=quota_inspector,
             active_slot_fn=active_slot_fn,
             request=request,
+            multi_account_quotas_fn=multi_account_quotas_fn,
         )
         return JSONResponse(snapshot, headers={'Cache-Control': 'no-store'})

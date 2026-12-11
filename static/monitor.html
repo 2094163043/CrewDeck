@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <!-- 副屏监工：独立页面，只读防误触，禁止任何写操作 -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b0e14" id="metaThemeColor" />
+  <meta name="theme-color" content="#0a0e16" id="metaThemeColor" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="CrewDeck 监工" />
@@ -19,23 +19,23 @@
         const t = saved === 'light' ? 'light' : 'dark';
         document.documentElement.setAttribute('data-theme', t);
         const mc = document.getElementById('metaThemeColor');
-        if (mc) mc.setAttribute('content', t === 'dark' ? '#0b0e14' : '#f5f7fa');
+        if (mc) mc.setAttribute('content', t === 'dark' ? '#0a0e16' : '#edf1f6');
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/monitor.css?v=8bf23c7d06" />
+  <link rel="stylesheet" href="/static/monitor.css?v=7efad172ef" />
 </head>
 <body>
   <!-- ═══ 顶部单行紧凑状态条 ═══ -->
   <header class="mon-topbar">
     <div class="mon-brand">
       <img class="mon-brand-logo" src="/static/icon.svg?v=20261211-m4" alt="CrewDeck" width="22" height="22" />
-      <strong class="mon-brand-title">副屏监工</strong>
+      <strong class="mon-brand-title">CrewDeck 监工</strong>
       <div class="mon-lock-wrap">
         <button type="button" id="readonlyBadge" class="mon-lock-badge" title="只读防误触状态" aria-haspopup="dialog" aria-expanded="false">
           <i class="mon-lock-ico" aria-hidden="true"></i><span>只读</span>
         </button>
-        <!-- 轻量只读防误触提示卡：仅 GET 跳转切换整机只读锁，不发任何 POST -->
+        <!-- 轻量只读防误触提示卡：仅通过页面跳转切换整机只读锁，不发起写请求 -->
         <div id="readonlyCard" class="mon-lock-card" role="dialog" aria-label="只读防误触说明" hidden>
           <h4>只读防误触</h4>
           <p>本副屏处于纯监工模式：不提供任何写操作按钮，所有请求只读，并携带 <code>X-TailAI-Monitor-Readonly: 1</code> 头。</p>
@@ -139,10 +139,10 @@
           <div class="mon-panel-body" id="alertsWrap"></div>
         </section>
 
-        <!-- 全引擎真实额度环 -->
+        <!-- 已登录模型服务真实额度环 -->
         <section class="mon-panel" id="quotaPanel">
           <header class="mon-panel-head">
-            <h2>全引擎额度</h2>
+            <h2>模型服务额度</h2>
             <span class="mon-panel-cap" id="quotaCap">—</span>
           </header>
           <div class="mon-panel-body" id="quotaWrap"></div>
@@ -176,6 +176,6 @@
     </div>
   </section>
 
-  <script src="/static/monitor.js?v=59bcb08838" defer></script>
+  <script src="/static/monitor.js?v=8f2067b954" defer></script>
 </body>
 </html>

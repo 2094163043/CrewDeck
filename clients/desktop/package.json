@@ -1,6 +1,6 @@
 {
   "name": "tailai-desktop",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "CrewDeck 多端客户端桌面壳",
   "scripts": {

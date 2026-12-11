@@ -15778,6 +15778,12 @@
         return;
       }
       if (msg.type === 'snapshot' && msg.thread && msg.thread.id === state.activeThreadId) {
+        const current=state.activeThread, row=state.threads.find(item=>item.id===state.activeThreadId);
+        for(const key of ['waiting_relay','push_when_done']){
+          if(Object.hasOwn(msg.thread,key)) continue;
+          if(current && Object.hasOwn(current,key)) msg.thread[key]=current[key];
+          else if(row && Object.hasOwn(row,key)) msg.thread[key]=row[key];
+        }
         state.compactEvents=msg.compact_events||[];state.compactionStatus=msg.compaction_status??null;syncCompactThread(msg.thread);
         applyQueueThread(msg.thread);
         resetHistory(msg);state.messages=mergeLiveMessages(msg.messages||[],state.messages,true);
@@ -16312,11 +16318,15 @@
     const path=`/api/threads/${encodeURIComponent(tid)}`, result=await conversationData(path,epoch);
     const data=result?.unchanged?detailCache.get(path):result;
     if(!data || navigation!==epoch || state.activeThreadId!==tid)return;
+    const row = state.threads.find(item => item.id === data.thread.id);
+    for(const key of ['waiting_relay','push_when_done']){
+      if(result?.unchanged && row && Object.hasOwn(row,key)) data.thread[key]=row[key];
+      else if(!Object.hasOwn(data.thread,key) && row && Object.hasOwn(row,key)) data.thread[key]=row[key];
+    }
     state.activeThreadId = data.thread.id;
     confirmThreadSubagentOverride(data.thread);
     overlayThreadChoice(data.thread,data.thread,!result.unchanged);
     state.activeThread = data.thread;
-    const row = state.threads.find(item => item.id === data.thread.id);
     if (row) Object.assign(row, mergeThreadKeepingTurnControl(row, data.thread));
     state.compactEvents=data.compact_events||[];state.compactionStatus=data.compaction_status??null;syncCompactThread(data.thread);
     if(!result.unchanged || renderedPath!==path || renderedVersion!==data.version){
@@ -16640,8 +16650,16 @@
   function applyQueueThread(thread){
     if(!thread) return;
     const index=state.threads.findIndex(item=>item.id===thread.id);
-    if(index<0) state.threads.unshift(thread); else state.threads[index]=thread;
-    if(thread.id===state.activeThreadId) state.activeThread=thread;
+    const previous=index>=0?state.threads[index]:(thread.id===state.activeThreadId?state.activeThread:null);
+    const merge=typeof mergeThreadKeepingTurnControl==='function'
+      ? (prev,next)=>mergeThreadKeepingTurnControl(prev,next) : (prev,next)=>({...prev,...next});
+    const incoming={...thread};
+    for(const key of ['waiting_relay','push_when_done']){
+      if(!Object.hasOwn(thread,key) && previous && Object.hasOwn(previous,key)) incoming[key]=previous[key];
+    }
+    const next=previous?merge(previous,incoming):incoming;
+    if(index<0) state.threads.unshift(next); else state.threads[index]=next;
+    if(thread.id===state.activeThreadId) state.activeThread=next;
     renderThreads(new Set([thread.id])); renderQueueTray(); syncComposerActions();
   }
   function settlePreviousTurn(messages,result){
@@ -29444,8 +29462,8 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 /* 暂搁徽标：柔和灰底胶囊，点击一键取消暂搁。 */
 .snooze-pill{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 7px;border:1px solid var(--line,#e5e7eb);border-radius:999px;background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494);font-size:10.5px;font-weight:600;line-height:1.2;white-space:nowrap;vertical-align:middle;cursor:pointer;transition:background-color .15s ease,color .15s ease}
 .snooze-pill:hover{color:var(--ink-2,#455166);border-color:var(--line-strong,rgba(15,23,42,.14))}
-/* 折叠文件夹下保留的当前活跃会话行：左缘细高亮标记当前会话位置不丢。 */
-.thread-row.is-collapsed-active{box-shadow:inset 2px 0 0 var(--accent,#4f63eb);background:var(--surface-soft,#f3f5f9)}
+/* 折叠文件夹下保留的当前活跃会话行：仅非选中行使用轻提示，绝不覆盖 static/app.css 的 is-active 主色样式。 */
+.thread-row.is-collapsed-active:not(.is-active){box-shadow:0 0 0 1px color-mix(in srgb,var(--accent,#4f63eb) 20%,var(--line,#e5e7eb));background:color-mix(in srgb,var(--accent,#4f63eb) 5%,var(--surface,#fff))}
 /* 暂搁中的会话行保持副信息可见，让取消暂搁入口始终可达。 */
 .thread-row.is-snoozed-row .thread-row-sub{display:flex}
 /* iPad 横竖屏保持紧凑，避免选择栏挤占消息区。 */
@@ -33296,19 +33314,33 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           : (msg.relay ? [msg.relay] : (msg.detail && msg.detail.relay ? [msg.detail.relay] : []));
         for (const relayData of relayList) {
           if (!relayData || typeof relayData !== 'object') continue;
-          const rid = String(relayData.target_thread_id ?? relayData.thread_id ?? '');
+          const rid = String(relayData.target_thread_id ?? relayData.thread_id
+            ?? relayData.target_thread?.id ?? '');
           if (!rid) continue;
+          const relayId=relayData.relay_id || relayData.id || '';
           const status = String(relayData.status || '');
-          for (const row of [state.threads.find(item => String(item.id) === rid),
-            state.activeThread && String(state.activeThread.id) === rid ? state.activeThread : null]) {
-            if (!row) continue;
-            if (status && !['waiting', 'blocked'].includes(status)) {
-              if (row.waiting_relay && (!row.waiting_relay.relay_id
-                || String(row.waiting_relay.relay_id) === String(relayData.id || row.waiting_relay.relay_id))) {
-                delete row.waiting_relay;
+          if (status && !['waiting', 'blocked'].includes(status)) {
+            if (typeof window.TailAIWaitRelay?.applySavedRelayToState === 'function') {
+              window.TailAIWaitRelay.applySavedRelayToState(state, null, null, rid);
+            }
+            for (const row of [state.threads.find(item => String(item.id) === rid),
+              state.activeThread && String(state.activeThread.id) === rid ? state.activeThread : null]) {
+              if (!row) continue;
+              if (row.waiting_relay && (!relayId || !row.waiting_relay.relay_id
+                || String(row.waiting_relay.relay_id) === String(relayId))) {
+                row.waiting_relay = null;
               }
-            } else {
-              row.waiting_relay = Object.assign({}, row.waiting_relay || {}, relayData);
+            }
+          } else {
+            const build=window.TailAIWaitRelay?.buildWaitingRelaySummary;
+            for (const row of [state.threads.find(item => String(item.id) === rid),
+              state.activeThread && String(state.activeThread.id) === rid ? state.activeThread : null]) {
+              if (!row) continue;
+              const prev=row.waiting_relay || {};
+              const merged=Object.assign({},prev,relayData,{
+                relay_id:relayData.relay_id || relayData.id || prev.relay_id || '',
+              });
+              row.waiting_relay=typeof build==='function' ? build(merged,state.threads) : merged;
             }
           }
         }
@@ -33316,7 +33348,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try { renderThreads(); syncControlsUI(); } catch (_) { /* 刷新失败由后续事件兜底 */ }
     }
     try {
-      if (msg && (msg.type === 'relay_updated' || msg.type === 'thread_state')) {
+      const upstreamIds=(msg?.type==='events_snapshot' && !msg.unchanged)
+        ? (msg.threads || (msg.thread ? [msg.thread] : []))
+        : (msg?.type==='thread_state' && msg.thread ? [msg.thread] : []);
+      const upstreamKeys=new Set(upstreamIds.filter(Boolean).map(item=>String(item.id)));
+      const waiting=state.activeThread?.waiting_relay;
+      const relayTouched=Boolean(waiting && (waiting.watch_thread_ids || []).some(id=>upstreamKeys.has(String(id))));
+      if (relayTouched) { renderThreads(); syncControlsUI(); }
+      if (msg && (msg.type === 'relay_updated' || msg.type === 'thread_state' || relayTouched)) {
         window.TailAIWaitRelay?.handleGlobalEvent?.(msg, {
           refreshThreads: () => renderThreads(),
           refreshBanner: () => syncControlsUI(),
@@ -33778,8 +33817,6 @@ function initWaitRelay() {
   }
   function upstreamStatusLabel(info, id, hooks) {
     const key = String(id);
-    if (info.failed.has(key)) return { label: '失败', cls: 'is-fail' };
-    if (info.completed.has(key)) return { label: '已完成', cls: 'is-done' };
     const hk = hooks && typeof hooks === 'object' ? hooks : {};
     let thread = null;
     try {
@@ -33793,6 +33830,8 @@ function initWaitRelay() {
     if (thread && (thread.running === true || String(thread.last_status || '') === 'running')) {
       return { label: '运行中', cls: 'is-run' };
     }
+    if (info.failed.has(key)) return { label: '失败', cls: 'is-fail' };
+    if (info.completed.has(key)) return { label: '已完成', cls: 'is-done' };
     if (thread && String(thread.last_status || '') === 'done') return { label: '已完成', cls: 'is-done' };
     return { label: '等待中', cls: 'is-wait' };
   }
@@ -33830,7 +33869,7 @@ function initWaitRelay() {
     }
     if (isDock) containerEl.hidden = false;
     const statusList = info.ids.map((id) => upstreamStatusLabel(info, id, hk));
-    const doneCount = info.ids.filter((id) => info.completed.has(String(id))).length;
+    const doneCount = statusList.filter((item) => item.cls === 'is-done').length;
     const collapsed = readCollapsed(relayId);
     const signature = JSON.stringify([
       relayId, info.status, info.ids, info.promptPreview, collapsed,
@@ -34615,7 +34654,8 @@ function initWaitRelay() {
     }
     if (!type) return false;
     if (type === 'relay_updated') {
-      const relay = ev.relay || (detail && detail.relay) || null;
+      const relay = Array.isArray(ev.relays) ? ev.relays
+        : (ev.relays ? [ev.relays] : (ev.relay || (detail && (detail.relays || detail.relay)) || null));
       if (typeof hk.onRelayUpdated === 'function') {
         try { hk.onRelayUpdated(relay, ev); } catch (_) { /* 回调异常不阻断刷新 */ }
       }

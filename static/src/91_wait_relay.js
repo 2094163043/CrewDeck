@@ -497,11 +497,9 @@ function initWaitRelay() {
     return html;
   }
 
-  // 上游完成状态解析：先看接力规则登记，再查当前会话列表兜底。
+  // 上游完成状态解析：实时运行态优先于可能陈旧的接力完成/失败登记。
   function upstreamStatusLabel(info, id, hooks) {
     const key = String(id);
-    if (info.failed.has(key)) return { label: '失败', cls: 'is-fail' };
-    if (info.completed.has(key)) return { label: '已完成', cls: 'is-done' };
     const hk = hooks && typeof hooks === 'object' ? hooks : {};
     let thread = null;
     try {
@@ -515,6 +513,8 @@ function initWaitRelay() {
     if (thread && (thread.running === true || String(thread.last_status || '') === 'running')) {
       return { label: '运行中', cls: 'is-run' };
     }
+    if (info.failed.has(key)) return { label: '失败', cls: 'is-fail' };
+    if (info.completed.has(key)) return { label: '已完成', cls: 'is-done' };
     if (thread && String(thread.last_status || '') === 'done') return { label: '已完成', cls: 'is-done' };
     return { label: '等待中', cls: 'is-wait' };
   }
@@ -560,7 +560,8 @@ function initWaitRelay() {
     if (isDock) containerEl.hidden = false;
 
     const statusList = info.ids.map((id) => upstreamStatusLabel(info, id, hk));
-    const doneCount = info.ids.filter((id) => info.completed.has(String(id))).length;
+    // 上游续聊后即使 completed_ids 尚未回退，实时运行中也不计入完成数。
+    const doneCount = statusList.filter((item) => item.cls === 'is-done').length;
     const collapsed = readCollapsed(relayId);
     // 内容签名：数据与折叠态均无变化时跳过重建，避免心跳刷新打断按钮交互。
     const signature = JSON.stringify([
@@ -1445,7 +1446,8 @@ function initWaitRelay() {
     }
     if (!type) return false;
     if (type === 'relay_updated') {
-      const relay = ev.relay || (detail && detail.relay) || null;
+      const relay = Array.isArray(ev.relays) ? ev.relays
+        : (ev.relays ? [ev.relays] : (ev.relay || (detail && (detail.relays || detail.relay)) || null));
       if (typeof hk.onRelayUpdated === 'function') {
         try { hk.onRelayUpdated(relay, ev); } catch (_) { /* 回调异常不阻断刷新 */ }
       }

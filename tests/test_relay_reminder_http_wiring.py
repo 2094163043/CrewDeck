@@ -246,12 +246,149 @@ def test_get_thread_detail_waiting_relay_and_push_when_done(hub):
     second = client.get(f'/api/threads/{target_id}').json()
     assert second['thread']['waiting_relay']['relay_id'] == relay_id
 
-    # 取消接力（不改线程 rev，第三次拉取复用同一条缓存载荷）：
-    # waiting_relay 必须归 None；若出口曾就地修改缓存 dict，这里会残留旧摘要被捕获。
+    # 取消接力后旧 known_version 必须失效，waiting_relay 归 None；
+    # 装饰逻辑若就地修改缓存 dict，这里也会残留旧摘要被捕获。
     assert client.delete(f'/api/threads/{target_id}/relays/{relay_id}').status_code == 200
     third = client.get(f'/api/threads/{target_id}').json()
     assert third['thread']['waiting_relay'] is None
     assert third['thread']['push_when_done'] is True
+
+
+def _ws_thread_snapshot(client, thread_id, **params):
+    """读取线程 WS 的首帧，并在断言失败时仍确保连接正常关闭。"""
+    query = '&'.join(f'{key}={value}' for key, value in params.items())
+    with client.websocket_connect(f'/ws/threads/{thread_id}?{query}') as ws:
+        return ws.receive_json()
+
+
+def test_ws_thread_snapshot_has_latest_relay_and_push_fields(hub):
+    """WS 首帧与无 known_version 重连都携带完整接力摘要和提醒开关。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='WS 上游任务')['id']
+    created = client.post(f'/api/threads/{upstream}/relays', json={
+        'prompt': 'WS 完成后继续回归', 'create_target': True}).json()
+    target_id, relay_id = created['target_thread']['id'], created['relay']['id']
+    assert client.post(f'/api/threads/{target_id}/reminder',
+                       json={'push_when_done': True}).status_code == 200
+
+    for params in ({'page': 1}, {'page': 1}):
+        snapshot = _ws_thread_snapshot(client, target_id, **params)
+        assert snapshot['type'] == 'snapshot' and not snapshot.get('unchanged')
+        thread = snapshot['thread']
+        assert thread['id'] == target_id
+        assert thread['waiting_relay']['relay_id'] == relay_id
+        assert thread['waiting_relay']['watch_thread_ids'] == [upstream]
+        assert thread['waiting_relay']['watch_titles'] == ['WS 上游任务']
+        assert thread['waiting_relay']['completed_ids'] == []
+        assert thread['push_when_done'] is True
+
+    # 进度变化后无 known_version 重连也必须看到最新 completed_ids。
+    db.record_relay_upstream_outcome(upstream, 'done')
+    snapshot = _ws_thread_snapshot(client, target_id, page=1)
+    assert snapshot['thread']['waiting_relay']['completed_ids'] == [upstream]
+    assert snapshot['thread']['waiting_relay']['watch_titles'] == ['WS 上游任务']
+    assert snapshot['thread']['push_when_done'] is True
+
+
+def test_detail_known_version_invalidated_by_relay_and_reminder_changes(hub):
+    """接力创建、编辑、进度、回退、取消及提醒变化均使 HTTP/WS 旧版本失效。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='失效上游任务')['id']
+    target_id = db.create_thread(title='失效目标任务')['id']
+    db.add_message(target_id, 'assistant', '目标会话已有回复', status='done')
+    url = f'/api/threads/{target_id}?page=1'
+
+    first = client.get(url).json()
+    version = first['version']
+    assert first['thread']['waiting_relay'] is None
+    assert first['thread']['push_when_done'] is False
+    assert client.get(f'{url}&known_version={version}').json() == {
+        'unchanged': True, 'version': version}
+    assert _ws_thread_snapshot(client, target_id, page=1, known_version=version) == {
+        'type': 'snapshot', 'unchanged': True, 'version': version}
+
+    response = client.post(f'/api/threads/{target_id}/relays', json={
+        'watch_thread_ids': [upstream], 'prompt': '旧版接力提示'})
+    assert response.status_code == 200, response.text
+    relay_id = response.json()['relay']['id']
+    current = client.get(f'{url}&known_version={version}').json()
+    assert not current.get('unchanged') and current['version'] != version
+    assert current['thread']['waiting_relay']['prompt_preview'] == '旧版接力提示'
+    version = current['version']
+
+    assert client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json={
+        'prompt': '编辑后的接力提示', 'trigger_on': 'any_end'}).status_code == 200
+    current = client.get(f'{url}&known_version={version}').json()
+    assert not current.get('unchanged') and current['version'] != version
+    assert current['thread']['waiting_relay']['prompt_preview'] == '编辑后的接力提示'
+    assert current['thread']['waiting_relay']['trigger_on'] == 'any_end'
+    version = current['version']
+
+    db.record_relay_upstream_outcome(upstream, 'done')
+    current = _ws_thread_snapshot(client, target_id, page=1, known_version=version)
+    assert not current.get('unchanged') and current['version'] != version
+    assert current['thread']['waiting_relay']['completed_ids'] == [upstream]
+    assert current['thread']['waiting_relay']['watch_titles'] == ['失效上游任务']
+    version = current['version']
+
+    # 上游重跑回退结束标记，旧 known_version 同样不能命中。
+    db.reset_relay_upstream_progress(upstream)
+    current = client.get(f'{url}&known_version={version}').json()
+    assert not current.get('unchanged') and current['version'] != version
+    assert current['thread']['waiting_relay']['completed_ids'] == []
+    version = current['version']
+
+    assert client.post(f'/api/threads/{target_id}/reminder',
+                       json={'push_when_done': True}).status_code == 200
+    current = _ws_thread_snapshot(client, target_id, page=1, known_version=version)
+    assert not current.get('unchanged') and current['version'] != version
+    assert current['thread']['push_when_done'] is True
+    version = current['version']
+
+    assert client.delete(f'/api/threads/{target_id}/relays/{relay_id}').status_code == 200
+    current = client.get(f'{url}&known_version={version}').json()
+    assert not current.get('unchanged') and current['version'] != version
+    assert current['thread']['waiting_relay'] is None
+    assert current['thread']['push_when_done'] is True
+    version = current['version']
+
+    assert client.post(f'/api/threads/{target_id}/reminder',
+                       json={'push_when_done': False}).status_code == 200
+    current = _ws_thread_snapshot(client, target_id, page=1, known_version=version)
+    assert not current.get('unchanged') and current['version'] != version
+    assert current['thread']['waiting_relay'] is None
+    assert current['thread']['push_when_done'] is False
+
+    # 最终状态无变化时，HTTP 与 WS 都正常命中 unchanged 快速路径。
+    assert client.get(f'{url}&known_version={current["version"]}').json() == {
+        'unchanged': True, 'version': current['version']}
+    assert _ws_thread_snapshot(client, target_id, page=1,
+                               known_version=current['version']) == {
+        'type': 'snapshot', 'unchanged': True, 'version': current['version']}
+
+
+def test_running_detail_live_stamp_invalidated_by_relay_change(hub, monkeypatch):
+    """运行中没有 version 时，接力变化同样使 live_stamp 失效而非误返 unchanged。"""
+    client, db, runner = hub.client, hub.db, hub.runner
+    upstream = db.create_thread(title='运行中上游')['id']
+    target_id = db.create_thread(title='运行中目标')['id']
+    db.add_message(target_id, 'assistant', '正在执行', status='streaming')
+    monkeypatch.setattr(runner, 'is_running', lambda thread_id: thread_id == target_id)
+    url = f'/api/threads/{target_id}?page=1'
+    first = client.get(url)
+    stamp = first.headers['X-TailAI-Live-Stamp']
+    assert 'version' not in first.json()
+    assert _ws_thread_snapshot(client, target_id, page=1, live_stamp=stamp) == {
+        'type': 'snapshot', 'unchanged': True, 'live_stamp': stamp}
+
+    response = client.post(f'/api/threads/{target_id}/relays', json={
+        'watch_thread_ids': [upstream], 'prompt': '运行中接力'})
+    assert response.status_code == 200, response.text
+    relay_id = response.json()['relay']['id']
+    snapshot = _ws_thread_snapshot(client, target_id, page=1, live_stamp=stamp)
+    assert not snapshot.get('unchanged')
+    assert snapshot['thread']['waiting_relay']['relay_id'] == relay_id
+    assert snapshot['thread']['waiting_relay']['watch_titles'] == ['运行中上游']
 
 
 def test_sidebar_list_first_user_head_preserved(hub):

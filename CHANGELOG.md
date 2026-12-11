@@ -2,6 +2,15 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## v1.1.1 (2026-12-11)
+
+### Monitor, relay & client refresh
+
+- **Read-only companion monitor overhaul**: polished `/monitor` across light and dark themes with an aligned two-column layout, non-overlapping multi-upstream relay flow cards, de-collided orbit labels on mobile, and multi-account pooled quota cards. Per-account quota bars use a compact two-column layout, while the Orbit HUD summarizes the pool, hides unauthenticated services, and avoids misleading 0% rings for accounts without quota windows.
+- **Sidebar active-thread highlight**: increased light/dark contrast for active conversations and fixed active-thread visibility inside collapsed folders.
+- **Zero-token relay persistence & upstream re-run rollback**: preserve `waiting_relay` / `push_when_done` across WebSocket snapshots and thread-detail caches; reset stale upstream completion/failure buckets when an upstream starts a new turn; prioritize live running state over stale labels.
+- **Desktop and multi-platform client refresh**: bumped all desktop installers, including the Windows x64 EXE with bundled backend sidecar, and mobile packages to **v1.1.1** with updated embedded engine and web UI.
+
 ## v1.1.0 (2026-12-11)
 
 ### Brand, clients & compatibility

@@ -155,4 +155,143 @@ if (fs.existsSync(bundle)) {
   assert.match(text,/const wrWebCommands = \[/, '打包产物应收录 60_composer_commands 的 wrWebCommands 斜杠命令表');
 }
 
-console.log('等待接力薄挂载契约通过：停靠宿主 #waitRelayTray、侧栏徽标、onRelayMutated 内存态同步、会话菜单幂等注入、全局事件转发与 /relay /remind 直弹均已就位');
+// 8. 动态契约：直接执行白名单源码中的合并函数，验证快照不会抹掉接力状态。
+const live=read('50_live_sessions.js');
+function functionSource(source,startMarker,endMarker){
+  const start=source.indexOf(startMarker),end=source.indexOf(endMarker,start+startMarker.length);
+  assert.ok(start>=0 && end>start,'应能定位源码片段：'+startMarker);
+  return source.slice(start,end);
+}
+const mergeControl=functionSource(shell,'  function mergeThreadKeepingTurnControl(','  // 统一唤起管理员登录弹窗');
+const applyQueueSource=functionSource(composer,'  function applyQueueThread(','  function settlePreviousTurn(');
+const connectWsSource=functionSource(live,'  function connectThreadWs(','  function closePcSessionWs(');
+const loadThreadSource=functionSource(live,'  async function loadThread(','  async function startFreshCanvas(');
+const cleanIdSource=functionSource(relay,'  function cleanIdList(','  // 过长 ID');
+const shortIdSource=functionSource(relay,'  function shortId(','  function clampInt(');
+const buildSummarySource=functionSource(relay,'  function buildWaitingRelaySummary(','  // 在 state.threads 中按 id');
+const findThreadSource=functionSource(relay,'  function findThreadById(','  // ===== 对外辅助 2');
+const applySavedSource=functionSource(relay,'  function applySavedRelayToState(','  // ===== 对外辅助 3');
+const eventWrapperSource=functionSource(events,'  const applyThreadEventBeforeMultiChat = applyThreadEvent;','  // 92/93/94 在本模块之后');
+
+function queueHarness(){
+  const state={threads:[],activeThreadId:'d1',activeThread:null};
+  const context={state,renderThreads(){},renderQueueTray(){},syncComposerActions(){}};
+  context.applyQueueThread=vm.runInNewContext('(()=>{'+mergeControl+applyQueueSource+'return applyQueueThread;})()',context);
+  return {state,apply:context.applyQueueThread};
+}
+{
+  const {state,apply}=queueHarness();
+  state.threads=[{id:'d1',title:'下游',waiting_relay:{relay_id:'r1'},push_when_done:true}];
+  state.activeThread=state.threads[0];
+  apply({id:'d1',running:true,title:'新标题'});
+  assert.equal(state.threads[0].waiting_relay.relay_id,'r1','缺 waiting_relay 的快照必须保留接力');
+  assert.equal(state.activeThread.waiting_relay.relay_id,'r1','活动会话同样保留接力');
+  assert.equal(state.activeThread.push_when_done,true,'缺 push_when_done 时保留开关');
+  apply({id:'d1',waiting_relay:null,push_when_done:false});
+  assert.equal(state.threads[0].waiting_relay,null,'显式 null 必须清除接力');
+  assert.equal(state.activeThread.waiting_relay,null,'活动会话显式 null 必须生效');
+  assert.equal(state.activeThread.push_when_done,false,'显式 false 必须清除推送开关');
+  // 合并仍须保留同轮控制能力，不能退化为无条件覆盖。
+  state.threads[0].active_turn_id=7;state.threads[0].supports_steer=true;
+  apply({id:'d1',running:true,active_turn_id:null});
+  assert.equal(state.activeThread.active_turn_id,7);
+  assert.equal(state.activeThread.supports_steer,true);
+}
+
+async function testSnapshotAndLoadThread(){
+  const {state,apply}=queueHarness();
+  let socket;
+  class FakeWebSocket{constructor(){socket=this;}}
+  const context={
+    state,WebSocket:FakeWebSocket,location:{protocol:'http:',host:'test'},
+    validVersion:()=>false,reconnectOnClose(){},retryDelays:{threadWs:1000},
+    connectThreadWs(){},syncCompactThread(){},resetHistory(){},mergeLiveMessages:(next)=>next,
+    renderStream(){},syncControlsUI(){},scrollBottom(){},applyQueueThread:apply,
+  };
+  context.connectThreadWs=vm.runInNewContext('(()=>{'+connectWsSource+'return connectThreadWs;})()',context);
+  state.threads=[{id:'d1',waiting_relay:{relay_id:'row'},push_when_done:true}];
+  state.activeThread={id:'d1'};
+  context.connectThreadWs('d1');
+  await socket.onmessage({data:JSON.stringify({type:'snapshot',thread:{id:'d1',running:false},messages:[]})});
+  assert.equal(state.activeThread.waiting_relay.relay_id,'row','WS 快照从侧栏行补齐接力');
+  assert.equal(state.activeThread.push_when_done,true,'WS 快照从侧栏行补齐推送开关');
+  state.activeThread.waiting_relay={relay_id:'active'};state.activeThread.push_when_done=false;
+  await socket.onmessage({data:JSON.stringify({type:'snapshot',thread:{id:'d1',waiting_relay:null,push_when_done:false},messages:[]})});
+  assert.equal(state.activeThread.waiting_relay,null,'WS 快照显式 null 仍清除');
+  assert.equal(state.threads[0].waiting_relay,null,'侧栏行同步清除');
+
+  const loadContext={
+    state:{threads:[],activeThreadId:'d1',activeThread:null,messages:[],uiPrefs:{},pendingNewThreads:new Map()},
+    navigation:0,renderedPath:'',renderedVersion:undefined,
+    visiblePage:()=>false,markThreadRead(){},beginSelection:()=>0,
+    conversationData:async()=>({unchanged:true}),detailCache:new Map(),
+    confirmThreadSubagentOverride(){},overlayThreadChoice(){},
+    mergeThreadKeepingTurnControl:(prev,next)=>({...prev,...next}),mergeLiveMessages:(next)=>next,
+    resetHistory(){},restoreComposerChoice(){},finishConversationView(){},
+    updateHistoryLocation(){},rememberOpen(){},connectThreadWs(){},syncCompactThread(){},
+  };
+  const load=vm.runInNewContext('(()=>{'+loadThreadSource+'return loadThread;})()',loadContext);
+  const oldThread={id:'d1',waiting_relay:{relay_id:'old'},push_when_done:false};
+  loadContext.detailCache.set('/api/threads/d1',{thread:{...oldThread},messages:[]});
+  loadContext.state.threads=[{id:'d1',waiting_relay:{relay_id:'new'},push_when_done:true}];
+  await load('d1',false);
+  assert.equal(loadContext.state.activeThread.waiting_relay.relay_id,'new','unchanged 缓存必须采用侧栏较新的接力');
+  assert.equal(loadContext.state.activeThread.push_when_done,true,'unchanged 缓存必须采用侧栏较新的推送开关');
+  // 网络详情缺字段时保留侧栏值；显式 null/false 则允许清除。
+  loadContext.conversationData=async()=>({unchanged:false,thread:{id:'d1'},messages:[]});
+  await load('d1',false);
+  assert.equal(loadContext.state.activeThread.waiting_relay.relay_id,'new','非 unchanged 缺字段同样保留');
+  loadContext.conversationData=async()=>({unchanged:false,thread:{id:'d1',waiting_relay:null,push_when_done:false},messages:[]});
+  await load('d1',false);
+  assert.equal(loadContext.state.activeThread.waiting_relay,null,'网络详情显式 null 必须清除');
+  assert.equal(loadContext.state.threads[0].push_when_done,false,'网络详情显式 false 必须同步侧栏');
+}
+
+function eventHarness(withHelper=true){
+  const state={threads:[{id:'d1',waiting_relay:{
+    relay_id:'r1',watch_thread_ids:['u1'],watch_titles:['旧标题'],completed_ids:['u1'],failed_ids:[],
+    prompt_preview:'旧指令',trigger_on:'done',
+  }}],activeThreadId:'d1'};
+  state.activeThread=state.threads[0];
+  let refreshes=0;
+  const waitRelay={buildWaitingRelaySummary:null,applySavedRelayToState:null};
+  const context={
+    state,window:{TailAIWaitRelay:withHelper?waitRelay:null,MultiChatBoard:null},
+    applyThreadEvent(){},renderThreads(){refreshes+=1;},syncControlsUI(){refreshes+=1;},
+  };
+  vm.runInNewContext('(()=>{'+cleanIdSource+shortIdSource+buildSummarySource+findThreadSource+applySavedSource+
+    'window.TailAIWaitRelay={buildWaitingRelaySummary,applySavedRelayToState};'+eventWrapperSource+
+    'return applyThreadEvent;})()',context);
+  return {state,apply:context.applyThreadEvent,getRefreshes:()=>refreshes};
+}
+{
+  const {state,apply}=eventHarness();
+  apply({type:'relay_updated',relays:[{id:'r1',target_thread_id:'d1',status:'waiting',completed_ids:[]}]});
+  assert.equal(state.activeThread.waiting_relay.relay_id,'r1','增量进度须对齐原 relay_id');
+  assert.deepEqual(Array.from(state.activeThread.waiting_relay.watch_thread_ids),['u1'],'增量载荷保留上游清单');
+  assert.deepEqual(Array.from(state.activeThread.waiting_relay.completed_ids),[],'上游重跑时完成进度须可回退');
+  assert.equal(state.activeThread.waiting_relay.prompt_preview,'旧指令','增量载荷保留指令预览');
+  apply({type:'relay_updated',relay:{relay_id:'r1',thread_id:'d1',status:'blocked',watch_thread_ids:['u1','u2'],watch_titles:['甲','乙'],completed_ids:['u1'],failed_ids:['u2'],prompt_preview:'新指令'}});
+  assert.deepEqual(Array.from(state.activeThread.waiting_relay.watch_thread_ids),['u1','u2'],'完整载荷覆盖上游清单');
+  assert.equal(state.activeThread.waiting_relay.status,'blocked');
+  assert.equal(state.activeThread.waiting_relay.watch_titles[1],'乙');
+  assert.equal(state.activeThread.waiting_relay.prompt_preview,'新指令');
+  apply({type:'relay_updated',detail:{relay:{id:'r1',target_thread_id:'d1',status:'triggered'}}});
+  assert.equal(state.threads[0].waiting_relay,null,'终态清除侧栏接力');
+  assert.equal(state.activeThread.waiting_relay,null,'终态清除活动接力');
+
+  const fallback=eventHarness(false);
+  fallback.apply({type:'relay_updated',relay:{id:'r1',target_thread_id:'d1',status:'failed'}});
+  assert.equal(fallback.state.activeThread.waiting_relay,null,'模块未挂载时终态兜底清理');
+
+  const refresh=eventHarness();
+  refresh.state.activeThread.waiting_relay.watch_thread_ids=['u1'];
+  const before=refresh.getRefreshes();
+  refresh.apply({type:'events_snapshot',threads:[{id:'other'}]});
+  assert.equal(refresh.getRefreshes(),before,'无关会话快照不强制刷新接力');
+  refresh.apply({type:'events_snapshot',threads:[{id:'u1',running:true}]});
+  assert.ok(refresh.getRefreshes()>before,'接力上游快照须立即刷新横条');
+}
+testSnapshotAndLoadThread().then(()=>{
+  console.log('等待接力薄挂载契约通过：停靠宿主 #waitRelayTray、侧栏徽标、接力状态合并/快照保留/实时运行态优先级、事件载荷兼容与全局转发均已就位');
+}).catch((error)=>{console.error(error);process.exitCode=1;});

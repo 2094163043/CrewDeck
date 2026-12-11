@@ -51,6 +51,14 @@ class FakeRunner:
         self.events: list[dict] = []
         self.enqueue_error = enqueue_error
         self.enqueue_delay = enqueue_delay
+        self.running: set[str] = set()
+        self.bumped: list[str] = []
+
+    def is_running(self, thread_id):
+        return thread_id in self.running
+
+    def bump_thread_state(self, thread_id):
+        self.bumped.append(thread_id)
 
     async def enqueue_turn(self, thread_id, user_text, **kwargs):
         if self.enqueue_delay:
@@ -127,6 +135,136 @@ def finish_thread(db: HubDatabase, thread_id: str, *, status: str = 'done', dura
     db.set_thread_run_state(thread_id, last_status=status, last_duration_ms=duration_ms)
     if changed_files:
         db.save_thread_turn_changed_files(thread_id, changed_files)
+
+
+# ---------------- 续聊回退与广播完整性 ----------------
+
+_RELAY_PAYLOAD_FIELDS = {
+    'id', 'relay_id', 'target_thread_id', 'watch_thread_ids', 'watch_titles',
+    'completed_ids', 'failed_ids', 'trigger_on', 'auto_accept_recommended',
+    'status', 'prompt_preview', 'last_error',
+}
+
+
+def test_restarted_upstream_rolls_back_and_other_completion_does_not_trigger(db):
+    target = db.create_thread(title='目标')['id']
+    u1 = db.create_thread(title='上游一')['id']
+    u2 = db.create_thread(title='上游二')['id']
+    relay = db.create_thread_relay(target, [u1, u2], '两路汇合')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    assert run(service.handle_upstream_finished(u1, 'done')) == []
+    assert db.get_thread_relay(relay['id'])['completed_ids'] == [u1]
+
+    runner.events.clear()
+    db.set_thread_run_state(u1, last_status='running')
+    affected = service.handle_upstream_started(u1)
+    assert affected[0]['completed_ids'] == []
+    event = runner.events[-1]
+    assert event['reason'] == 'upstream_started'
+    assert _RELAY_PAYLOAD_FIELDS <= set(event['relays'][0])
+    assert event['relays'][0]['watch_titles'] == ['上游一', '上游二']
+    assert runner.bumped[-1] == target
+
+    runner.events.clear()
+    assert run(service.handle_upstream_finished(u2, 'done')) == []
+    assert not runner.enqueued
+    progress = [e for e in runner.events if e['reason'] == 'progress']
+    assert progress and _RELAY_PAYLOAD_FIELDS <= set(progress[0]['relays'][0])
+    db.set_thread_run_state(u1, last_status='done')
+    assert run(service.handle_upstream_finished(u1, 'done'))[0]['triggered'] is True
+
+
+def test_blocked_upstream_restart_and_success_restores_then_triggers(db):
+    target = db.create_thread(title='目标')['id']
+    upstream = db.create_thread(title='阻塞上游')['id']
+    relay = db.create_thread_relay(target, [upstream], '重跑后接力')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    assert run(service.handle_upstream_finished(upstream, 'error')) == []
+    assert db.get_thread_relay(relay['id'])['status'] == 'blocked'
+    db.set_thread_run_state(upstream, last_status='running')
+    service.handle_upstream_started(upstream)
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'waiting' and fresh['last_error'] == ''
+    db.set_thread_run_state(upstream, last_status='done')
+    assert run(service.handle_upstream_finished(upstream, 'done'))[0]['triggered'] is True
+    assert db.get_thread_relay(relay['id'])['failed_ids'] == []
+
+
+def test_execute_relay_rejects_running_upstream_and_resets_stale_progress(db):
+    target = db.create_thread(title='目标')['id']
+    upstream = db.create_thread(title='运行上游')['id']
+    relay = db.create_thread_relay(target, [upstream], '不可误触发')
+    db.record_relay_upstream_outcome(upstream, 'done')
+    runner = FakeRunner()
+    runner.running.add(upstream)
+    service = make_service(db, runner)
+    result = run(service._execute_relay(relay))
+    assert result == {'triggered': False, 'reason': 'upstream_running'}
+    assert db.get_thread_relay(relay['id'])['completed_ids'] == []
+    assert not runner.enqueued
+    runner.running.clear()
+    db.set_thread_run_state(upstream, last_status='running')
+    stale = db.record_relay_upstream_outcome(upstream, 'done')[0]
+    assert run(service._execute_relay(stale))['reason'] == 'upstream_running'
+    assert db.get_thread_relay(relay['id'])['completed_ids'] == []
+
+
+def test_execute_relay_rejects_unpaused_queued_upstream(db):
+    target = db.create_thread(title='目标')['id']
+    upstream = db.create_thread(title='排队上游')['id']
+    relay = db.create_thread_relay(target, [upstream], '队列未停不接力')
+    db.record_relay_upstream_outcome(upstream, 'done')
+    runner = FakeRunner()
+    runner._queued_turns = {upstream: [{'text': '继续'}]}
+    runner._queue_paused = {}
+    runner.is_queue_paused = lambda tid: False
+    service = make_service(db, runner)
+    assert run(service._execute_relay(relay))['reason'] == 'upstream_running'
+    assert db.get_thread_relay(relay['id'])['completed_ids'] == []
+    assert not runner.enqueued
+
+
+def test_tick_corrects_stale_completed_and_failed_markers(db, monkeypatch):
+    monkeypatch.setattr(config, 'HUB_SLOT', 'single')
+    target = db.create_thread(title='目标')['id']
+    upstream = db.create_thread(title='巡检上游')['id']
+    done_relay = db.create_thread_relay(target, [upstream], '完成回退')
+    db.record_relay_upstream_outcome(upstream, 'done')
+    db.set_thread_run_state(upstream, last_status='running')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    assert run(service.tick()) == 0
+    assert db.get_thread_relay(done_relay['id'])['completed_ids'] == []
+    assert any(e['reason'] == 'upstream_started' for e in runner.events)
+
+    failed_relay = db.create_thread_relay(target, [upstream], '失败回退')
+    db.record_relay_upstream_outcome(upstream, 'error')
+    assert db.get_thread_relay(failed_relay['id'])['status'] == 'blocked'
+    assert run(service.tick()) == 0
+    fresh = db.get_thread_relay(failed_relay['id'])
+    assert fresh['status'] == 'waiting' and fresh['failed_ids'] == []
+    assert not runner.enqueued
+
+
+def test_route_changes_broadcast_full_payloads_and_bump(db):
+    upstream = db.create_thread(title='路由上游')['id']
+    target = db.create_thread(title='路由目标')['id']
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    client = make_client(db, service)
+    created = client.post(f'/api/threads/{target}/relays',
+                          json={'watch_thread_ids': [upstream], 'prompt': '路由接力'}).json()['relay']
+    client.patch(f'/api/threads/{target}/relays/{created["id"]}',
+                 json={'prompt': '编辑后的接力'})
+    cancelled = client.delete(f'/api/threads/{target}/relays/{created["id"]}').json()['relay']
+    assert [e['reason'] for e in runner.events] == ['created', 'updated', 'cancelled']
+    for event in runner.events:
+        assert _RELAY_PAYLOAD_FIELDS <= set(event['relays'][0])
+        assert event['relays'][0]['watch_titles'] == ['路由上游']
+    assert runner.events[-1]['relays'][0]['status'] == cancelled['status'] == 'cancelled'
+    assert runner.bumped == [target, target, target]
 
 
 # ---------------- 交接包组装 ----------------
@@ -567,6 +705,8 @@ def test_claim_lease_mutex_prevents_double_send(db):
     service_b = ThreadRelayService(db, runner_b, instance_id='slot-green')
     relay_dict = db.get_thread_relay(relay['id'])
     finish_thread(db, upstream['id'])
+    # 模拟已登记齐活后的陈旧快照被蓝绿双槽并发消费。
+    relay_dict = db.record_relay_upstream_outcome(upstream['id'], 'done')[0]
 
     # 模拟同一齐活事件被蓝绿双槽并发消费。
     async def both():

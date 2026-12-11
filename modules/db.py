@@ -4126,7 +4126,7 @@ class HubDatabase:
                 )
                 row = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
                 created = self._row_to_thread_relay(row)
-            self._after_write()
+            self._after_write(thread_id=target)
             return created
 
     def get_thread_relay(self, relay_id: str) -> dict[str, Any] | None:
@@ -4238,7 +4238,7 @@ class HubDatabase:
                 fresh = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
                 updated = self._row_to_thread_relay(fresh) if fresh else None
             if updated is not None:
-                self._after_write()
+                self._after_write(thread_id=str(updated.get('target_thread_id') or ''))
             return updated
 
     def cancel_thread_relay(self, relay_id: str) -> dict[str, Any] | None:
@@ -4261,8 +4261,63 @@ class HubDatabase:
                 fresh = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
                 cancelled = self._row_to_thread_relay(fresh) if fresh else None
             if cancelled is not None:
-                self._after_write()
+                self._after_write(thread_id=str(cancelled.get('target_thread_id') or ''))
             return cancelled
+
+    def reset_relay_upstream_progress(self, watch_thread_id: str) -> list[dict[str, Any]]:
+        """上游重新运行时回退其结束标记，返回所有受影响的 waiting/blocked 规则。"""
+        wid = str(watch_thread_id or '').strip()
+        if not wid:
+            return []
+        now = time.time()
+        affected: list[dict[str, Any]] = []
+        targets: set[str] = set()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                if not conn.in_transaction:
+                    conn.execute('BEGIN IMMEDIATE')
+                rows = conn.execute(
+                    "SELECT * FROM thread_relays WHERE status IN ('waiting', 'blocked') ORDER BY updated_at DESC"
+                ).fetchall()
+                for row in rows:
+                    watch_ids = self._decode_relay_id_list(row['watch_thread_ids_json'])
+                    if wid not in watch_ids:
+                        continue
+                    completed = self._decode_relay_id_list(row['completed_ids_json'])
+                    failed = self._decode_relay_id_list(row['failed_ids_json'])
+                    if wid not in completed and wid not in failed:
+                        continue
+                    was_failed = wid in failed
+                    completed = [item for item in completed if item != wid]
+                    failed = [item for item in failed if item != wid]
+                    restore = str(row['status']) == 'blocked' and was_failed and not failed
+                    conn.execute(
+                        """
+                        UPDATE thread_relays
+                        SET completed_ids_json = ?, failed_ids_json = ?, status = ?,
+                            last_error = ?, lease_instance_id = '', lease_until = 0, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            json.dumps(completed, ensure_ascii=False),
+                            json.dumps(failed, ensure_ascii=False),
+                            'waiting' if restore else str(row['status']),
+                            '' if restore else str(row['last_error'] or ''),
+                            now, str(row['id']),
+                        ),
+                    )
+                    fresh = conn.execute(
+                        'SELECT * FROM thread_relays WHERE id = ?', (str(row['id']),)
+                    ).fetchone()
+                    if fresh:
+                        relay = self._row_to_thread_relay(fresh)
+                        affected.append(relay)
+                        targets.add(str(relay.get('target_thread_id') or ''))
+            # 接力摘要依附目标会话，目标线程的详情缓存也必须同步失效。
+            for target_id in targets - {''}:
+                self._after_write(thread_id=target_id)
+        return affected
 
     def record_relay_upstream_outcome(self, watch_thread_id: str, outcome_status: str) -> list[dict[str, Any]]:
         """登记某上游会话的结束结果，推进所有盯守它的 waiting 接力规则。
@@ -4281,13 +4336,14 @@ class HubDatabase:
         now = time.time()
         touched = False
         results: list[dict[str, Any]] = []
+        targets: set[str] = set()
         with self._lock:
             self._before_write()
             with self._connect() as conn:
                 if not conn.in_transaction:
                     conn.execute('BEGIN IMMEDIATE')
                 rows = conn.execute(
-                    "SELECT * FROM thread_relays WHERE status = 'waiting' ORDER BY updated_at DESC"
+                    "SELECT * FROM thread_relays WHERE status IN ('waiting', 'blocked') ORDER BY updated_at DESC"
                 ).fetchall()
                 for row in rows:
                     watch_ids = self._decode_relay_id_list(row['watch_thread_ids_json'])
@@ -4296,64 +4352,52 @@ class HubDatabase:
                     completed = self._decode_relay_id_list(row['completed_ids_json'])
                     failed = self._decode_relay_id_list(row['failed_ids_json'])
                     bucket = completed if done else failed
-                    # 重复登记幂等：同一上游不重复入列。
-                    if wid not in bucket:
+                    other = failed if done else completed
+                    # 两桶严格互斥：重跑成功/失败时先移出另一桶。
+                    other[:] = [item for item in other if item != wid]
+                    changed = wid not in bucket
+                    if changed:
                         bucket.append(wid)
                     covered = (set(completed) | set(failed)) >= set(watch_ids)
-                    if str(row['trigger_on']) == 'done' and failed:
-                        # done 触发的规则一旦出现失败上游即阻塞，等待人工介入。
-                        touched = True
+                    restore = str(row['status']) == 'blocked' and done and not failed
+                    status = str(row['status'])
+                    last_error = str(row['last_error'] or '')
+                    if restore:
+                        # 唯一失败上游重跑成功，解除阻塞并清理旧租约/错误。
+                        status, last_error = 'waiting', ''
+                        changed = True
+                    elif str(row['trigger_on']) == 'done' and failed:
+                        status = 'blocked'
+                        error_text = '上游会话未完成: ' + ', '.join(failed)
+                        changed = changed or status != str(row['status']) or error_text != last_error
+                        last_error = error_text
+                    if changed:
                         conn.execute(
                             """
                             UPDATE thread_relays
-                            SET completed_ids_json = ?, failed_ids_json = ?,
-                                status = 'blocked', last_error = ?, updated_at = ?
+                            SET completed_ids_json = ?, failed_ids_json = ?, status = ?,
+                                last_error = ?, lease_instance_id = ?, lease_until = ?, updated_at = ?
                             WHERE id = ?
                             """,
                             (
                                 json.dumps(completed, ensure_ascii=False),
-                                json.dumps(failed, ensure_ascii=False),
-                                '上游会话未完成: ' + ', '.join(failed),
-                                now, str(row['id']),
-                            ),
-                        )
-                    elif covered:
-                        # 已齐活：保持 waiting，仅持久化累计结果，等原子领取后推进。
-                        touched = True
-                        conn.execute(
-                            """
-                            UPDATE thread_relays
-                            SET completed_ids_json = ?, failed_ids_json = ?, updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                json.dumps(completed, ensure_ascii=False),
-                                json.dumps(failed, ensure_ascii=False),
+                                json.dumps(failed, ensure_ascii=False), status, last_error,
+                                '' if restore else str(row['lease_instance_id'] or ''),
+                                0 if restore else float(row['lease_until'] or 0),
                                 now, str(row['id']),
                             ),
                         )
                         fresh = conn.execute(
                             'SELECT * FROM thread_relays WHERE id = ?', (str(row['id']),)
                         ).fetchone()
-                        if fresh:
-                            results.append(self._row_to_thread_relay(fresh))
+                        targets.add(str(row['target_thread_id']))
                     else:
-                        # 未齐活：仅累计进度，不纳入返回列表。
-                        touched = True
-                        conn.execute(
-                            """
-                            UPDATE thread_relays
-                            SET completed_ids_json = ?, failed_ids_json = ?, updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                json.dumps(completed, ensure_ascii=False),
-                                json.dumps(failed, ensure_ascii=False),
-                                now, str(row['id']),
-                            ),
-                        )
-            if touched:
-                self._after_write()
+                        fresh = row
+                    # 仅已齐活且可领取的规则返回给引擎，阻塞/进度变化由广播补足。
+                    if fresh and covered and status == 'waiting':
+                        results.append(self._row_to_thread_relay(fresh))
+            for target_id in targets - {''}:
+                self._after_write(thread_id=target_id)
         return results
 
     def claim_due_thread_relay(
@@ -4366,7 +4410,7 @@ class HubDatabase:
     ) -> dict[str, Any] | None:
         """原子领取一条 waiting 接力规则：条件 UPDATE 写租约，防蓝绿双槽重复触发。
 
-        仅当 status='waiting' 且（租约已到期或本实例已持有时）允许领取。
+        仅当已齐活、无运行中上游、无有效运行租约且规则可领取时写入租约。
         """
         rid = str(relay_id or '').strip()
         inst = str(instance_id or '').strip()
@@ -4375,6 +4419,39 @@ class HubDatabase:
         with self._lock:
             self._before_write()
             with self._connect() as conn:
+                # 读取与领取置于同一写事务，避免两次校验之间上游状态变化。
+                if not conn.in_transaction:
+                    conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute(
+                    "SELECT * FROM thread_relays WHERE id = ? AND status = 'waiting'", (rid,)
+                ).fetchone()
+                if row is None:
+                    return None
+                watch_ids = self._decode_relay_id_list(row['watch_thread_ids_json'])
+                completed = set(self._decode_relay_id_list(row['completed_ids_json']))
+                failed = set(self._decode_relay_id_list(row['failed_ids_json']))
+                if not (completed | failed) >= set(watch_ids):
+                    return None
+                if str(row['trigger_on']) == 'done' and failed:
+                    return None
+                for wid in watch_ids:
+                    thread = conn.execute(
+                        'SELECT last_status FROM threads WHERE id = ?', (wid,)
+                    ).fetchone()
+                    if thread is not None and str(thread['last_status'] or '') == 'running':
+                        return None
+                has_leases = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'active_run_leases'"
+                ).fetchone()
+                if has_leases and watch_ids:
+                    # 租约表记录的是心跳 updated_at，按既有口径结合心跳时长与进程存活判断。
+                    leases = conn.execute(
+                        "SELECT * FROM active_run_leases WHERE thread_id IN (%s)"
+                        % ','.join('?' for _ in watch_ids),
+                        watch_ids,
+                    ).fetchall()
+                    if any(self._lease_live(lease, now, 120) for lease in leases):
+                        return None
                 cur = conn.execute(
                     """
                     UPDATE thread_relays
@@ -4386,10 +4463,10 @@ class HubDatabase:
                 )
                 if not cur.rowcount:
                     return None
-                row = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
-                claimed = self._row_to_thread_relay(row) if row else None
+                fresh = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
+                claimed = self._row_to_thread_relay(fresh) if fresh else None
             if claimed is not None:
-                self._after_write()
+                self._after_write(thread_id=str(claimed.get('target_thread_id') or ''))
             return claimed
 
     def list_waiting_relay_summary_map(self) -> dict[str, dict[str, Any]]:

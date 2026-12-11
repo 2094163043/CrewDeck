@@ -129,6 +129,13 @@
         return;
       }
       if (msg.type === 'snapshot' && msg.thread && msg.thread.id === state.activeThreadId) {
+        // 建连/重连快照可能缺接力字段，先用活动态与侧栏行补齐，避免横条被旧槽快照清掉。
+        const current=state.activeThread, row=state.threads.find(item=>item.id===state.activeThreadId);
+        for(const key of ['waiting_relay','push_when_done']){
+          if(Object.hasOwn(msg.thread,key)) continue;
+          if(current && Object.hasOwn(current,key)) msg.thread[key]=current[key];
+          else if(row && Object.hasOwn(row,key)) msg.thread[key]=row[key];
+        }
         state.compactEvents=msg.compact_events||[];state.compactionStatus=msg.compaction_status??null;syncCompactThread(msg.thread);
         applyQueueThread(msg.thread);
         resetHistory(msg);state.messages=mergeLiveMessages(msg.messages||[],state.messages,true);
@@ -695,11 +702,16 @@
     const path=`/api/threads/${encodeURIComponent(tid)}`, result=await conversationData(path,epoch);
     const data=result?.unchanged?detailCache.get(path):result;
     if(!data || navigation!==epoch || state.activeThreadId!==tid)return;
+    const row = state.threads.find(item => item.id === data.thread.id);
+    // 缓存详情可能早于接力变更：命中旧缓存时以侧栏新态为准；网络详情缺字段时保留本地值。
+    for(const key of ['waiting_relay','push_when_done']){
+      if(result?.unchanged && row && Object.hasOwn(row,key)) data.thread[key]=row[key];
+      else if(!Object.hasOwn(data.thread,key) && row && Object.hasOwn(row,key)) data.thread[key]=row[key];
+    }
     state.activeThreadId = data.thread.id;
     confirmThreadSubagentOverride(data.thread);
     overlayThreadChoice(data.thread,data.thread,!result.unchanged);
     state.activeThread = data.thread;
-    const row = state.threads.find(item => item.id === data.thread.id);
     if (row) Object.assign(row, mergeThreadKeepingTurnControl(row, data.thread));
     state.compactEvents=data.compact_events||[];state.compactionStatus=data.compaction_status??null;syncCompactThread(data.thread);
     if(!result.unchanged || renderedPath!==path || renderedVersion!==data.version){
