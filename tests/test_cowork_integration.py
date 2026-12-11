@@ -130,7 +130,7 @@ def _api_client(tmp_path, isolated_paths):
 def test_full_api_app_bootstrap_extension_routes_and_engine_redlines(tmp_path, isolated_paths):
     db, _runner, client = _api_client(tmp_path, isolated_paths)
     assert db.db_path.is_relative_to(tmp_path)
-    headers = {"X-Real-IP": "100." + "125.125.108", "X-TailAI-Admin-Node": "1"}
+    headers = {"X-Real-IP": "100." + "64.0.9", "X-TailAI-Admin-Node": "1"}
 
     bootstrap = client.get("/api/bootstrap", headers=headers)
     assert bootstrap.status_code == 200, bootstrap.text

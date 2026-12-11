@@ -295,7 +295,7 @@ def test_bootstrap_exposes_native_orchestrator_and_timezone(db, monkeypatch):
     monkeypatch.setattr(router, 'list_exits_with_status', AsyncMock(return_value=[]))
     app = build_api_app(db, router, runner)
     with TestClient(app, client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'}) as client:
+                    headers={'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}) as client:
         data = client.get('/api/bootstrap').json()
         assert data['native_orchestrator'] == custom
         assert data['timezone'] == timezone_info
@@ -306,7 +306,7 @@ def test_bootstrap_exposes_native_orchestrator_and_timezone(db, monkeypatch):
 
 def test_ui_prefs_read_write_agy_native_orchestrator(db):
     with TestClient(make_app(db), client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         assert client.get('/api/ui-prefs').json()['ui_prefs'].get('agy_native_orchestrator', True) is True
         for value in (False, True):
             response = client.post('/api/ui-prefs', json={'agy_native_orchestrator': value})
@@ -327,7 +327,7 @@ def test_subagent_options_passes_agy_native_orchestrator(db, tmp_path, monkeypat
     monkeypatch.setattr(runner, 'enqueue_turn', enqueue)
     app = build_api_app(db, runner.exit_router, runner)
     with TestClient(app, client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         response = client.post(f'/api/threads/{thread["id"]}/send', json={
             'text': '测试开关透传', 'engine': 'agy', 'permission_mode': 'delegate',
             'agy_native_orchestrator': False, 'mode': 'queue'})

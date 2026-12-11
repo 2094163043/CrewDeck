@@ -73,7 +73,7 @@ def test_ui_prefs(db, monkeypatch):
     router = LocalExitProxyRouter()
     runner = cli.ThreadRunManager(db, router)
     client = TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 1234))
-    headers = {'X-Real-IP': "100." + "125.125.108"}
+    headers = {'X-Real-IP': "100." + "64.0.9"}
     db.set_setting('ui_prefs', dict(delegate_max_parallel=3, subagent_lock_wait_sec=-1))
     def saved():
         return client.get('/api/ui-prefs', headers=headers).json()['ui_prefs']

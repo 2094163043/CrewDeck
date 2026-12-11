@@ -636,7 +636,7 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
 
         monkeypatch.setattr(http_routes, 'QuotaInspector', capture_inspector)
         app = http_routes.build_api_app(db, router, runner)
-        headers = {'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'}
+        headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
         with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as client:
             response = client.get('/api/usage/summary?force_quota=true')
 

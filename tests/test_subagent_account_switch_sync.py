@@ -28,13 +28,13 @@ MAIN = '1' * 32
 OTHER = '2' * 32
 THIRD = '3' * 32
 SMALL = '4' * 32
-GHX = '5' * 32
+FIFTH = '5' * 32
 SPARE = '6' * 32
 
 MODEL = 'deepseek-v4.1-flash'
 EFFORT = 'max'
 # 模拟 Tailscale 内网来源，绕过仅限内网的访问守卫。
-_HEADERS = {'X-Real-IP': "100." + "125.125.108"}
+_HEADERS = {'X-Real-IP': "100." + "64.0.9"}
 _CLIENT = ('127.0.0.1', 50001)
 
 
@@ -334,67 +334,67 @@ def test_delete_provider_broadcasts_cleared_gateway_model(hub, monkeypatch):
 def test_cross_engine_switch_syncs_all_subagent_account_fields(hub, monkeypatch):
     """跨引擎切号：顶层字段、per-engine 条目全部对齐，保留模型与深度。"""
     db, runner = hub
-    _seed(db, 'workbuddy', [(SMALL, 'small'), (GHX, 'ghx')], SMALL)
+    _seed(db, 'workbuddy', [(SMALL, 'small'), (FIFTH, '账号五')], SMALL)
     _seed(db, 'agy', [(MAIN, 'main')], MAIN)
-    # 主审停在 agy，子代理使用 workbuddy 小号，属于跨引擎场景。
+    # 主审停在 agy，子代理使用 workbuddy 备用账号，属于跨引擎场景。
     _write_prefs(db, last_engine='agy', sub_engine='workbuddy', account=SMALL)
     events = _record_events(runner, monkeypatch)
 
     with _client(db, runner) as client:
-        resp = client.post('/api/engine-accounts/workbuddy/switch', json={'account': GHX})
+        resp = client.post('/api/engine-accounts/workbuddy/switch', json={'account': FIFTH})
         assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert body['active'] == GHX
+        assert body['active'] == FIFTH
         # 响应体必须回传 ui_prefs，便于前端就地刷新。
-        assert body['ui_prefs']['default_subagent_account'] == GHX
+        assert body['ui_prefs']['default_subagent_account'] == FIFTH
 
     prefs = db.get_setting('ui_prefs')
-    assert prefs['default_subagent_account'] == GHX
-    assert prefs['subagent_models']['workbuddy'] == {'model': MODEL, 'effort': EFFORT, 'account': GHX}
+    assert prefs['default_subagent_account'] == FIFTH
+    assert prefs['subagent_models']['workbuddy'] == {'model': MODEL, 'effort': EFFORT, 'account': FIFTH}
 
     pushed = _sync_events(events)
-    assert pushed and pushed[0]['ui_prefs']['default_subagent_account'] == GHX
+    assert pushed and pushed[0]['ui_prefs']['default_subagent_account'] == FIFTH
 
     # 解析函数立即读到新账号，说明反向同步已对派单入口生效。
     cfg = sh.resolve_default_subagent_config(db)
     assert cfg['harness'] == 'workbuddy'
-    assert cfg['account'] == GHX
+    assert cfg['account'] == FIFTH
     assert cfg['model'] == MODEL
     assert cfg['effort'] == EFFORT
 
 
 def test_switch_again_realigns_stale_subagent_prefs(hub, monkeypatch):
-    """历史错位：active 已是 GHX 但偏好仍指向小号，再次切号仍会纠正。"""
+    """历史错位：active 已是 FIFTH 但偏好仍指向备用账号，再次切号仍会纠正。"""
     db, runner = hub
-    _seed(db, 'workbuddy', [(SMALL, 'small'), (GHX, 'ghx')], GHX)
+    _seed(db, 'workbuddy', [(SMALL, 'small'), (FIFTH, '账号五')], FIFTH)
     _write_prefs(db, last_engine='agy', sub_engine='workbuddy', account=SMALL)
     events = _record_events(runner, monkeypatch)
 
     with _client(db, runner) as client:
-        resp = client.post('/api/engine-accounts/workbuddy/switch', json={'account': GHX})
+        resp = client.post('/api/engine-accounts/workbuddy/switch', json={'account': FIFTH})
         assert resp.status_code == 200, resp.text
-        assert resp.json()['ui_prefs']['default_subagent_account'] == GHX
+        assert resp.json()['ui_prefs']['default_subagent_account'] == FIFTH
 
     prefs = db.get_setting('ui_prefs')
-    assert prefs['default_subagent_account'] == GHX
-    assert prefs['subagent_models']['workbuddy']['account'] == GHX
+    assert prefs['default_subagent_account'] == FIFTH
+    assert prefs['subagent_models']['workbuddy']['account'] == FIFTH
     assert _sync_events(events)
 
 
 def test_switch_can_skip_subagent_sync(hub, monkeypatch):
     """显式传 sync_subagent=False 时完全不改 ui_prefs，也不广播。"""
     db, runner = hub
-    _seed(db, 'workbuddy', [(SMALL, 'small'), (GHX, 'ghx')], SMALL)
+    _seed(db, 'workbuddy', [(SMALL, 'small'), (FIFTH, '账号五')], SMALL)
     _write_prefs(db, last_engine='agy', sub_engine='workbuddy', account=SMALL)
     before = db.get_setting('ui_prefs')
     events = _record_events(runner, monkeypatch)
 
     with _client(db, runner) as client:
         resp = client.post('/api/engine-accounts/workbuddy/switch',
-                           json={'account': GHX, 'sync_subagent': False})
+                           json={'account': FIFTH, 'sync_subagent': False})
         assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert body['active'] == GHX
+        assert body['active'] == FIFTH
         assert 'ui_prefs' not in body
 
     assert db.get_setting('ui_prefs') == before
@@ -440,12 +440,12 @@ def test_same_engine_default_subagent_follows_switch(hub, monkeypatch):
 def test_remove_in_use_account_realigns_subagent_to_new_active(hub, monkeypatch):
     """删除子代理正在使用的账号时，子代理自动改指新的 active 账号。"""
     db, runner = hub
-    _seed(db, 'workbuddy', [(SMALL, 'small'), (GHX, 'ghx')], GHX)
-    _write_prefs(db, last_engine='agy', sub_engine='workbuddy', account=GHX)
+    _seed(db, 'workbuddy', [(SMALL, 'small'), (FIFTH, '账号五')], FIFTH)
+    _write_prefs(db, last_engine='agy', sub_engine='workbuddy', account=FIFTH)
     events = _record_events(runner, monkeypatch)
 
     with _client(db, runner) as client:
-        resp = client.post('/api/engine-accounts/workbuddy/remove', json={'account': GHX})
+        resp = client.post('/api/engine-accounts/workbuddy/remove', json={'account': FIFTH})
         assert resp.status_code == 200, resp.text
         body = resp.json()
         # 删除当前激活账号后，索引回落到剩余的第一个账号。

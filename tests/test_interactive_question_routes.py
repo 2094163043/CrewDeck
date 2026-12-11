@@ -55,7 +55,7 @@ async def hub(tmp_path, paths):
     router.before_turn = monkeypatch_router
     runner = cli.ThreadRunManager(db, router)
     app = hr.build_api_app(db, router, runner)
-    headers = {'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
                                 headers=headers, timeout=5) as client:
         try:

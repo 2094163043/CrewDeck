@@ -58,7 +58,7 @@ def client(hub, monkeypatch):
     monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
     monkeypatch.setattr(hub.router, 'list_exits_with_status', AsyncMock(return_value=[]))
     app = build_api_app(hub.db, hub.router, hub.runner)
-    headers = {'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
     with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as c:
         yield c
 

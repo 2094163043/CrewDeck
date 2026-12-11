@@ -60,7 +60,7 @@ def test_network_access_modes_and_lan_cidrs(monkeypatch):
     monkeypatch.delenv("HUB_ALLOWED_CIDRS", raising=False)
     assert hub_config.get_access_mode() == "private"
     assert hub_config.is_network_access_allowed("127.0.0.1") is True
-    assert hub_config.is_network_access_allowed("100." + "94.40.71") is True
+    assert hub_config.is_network_access_allowed("100." + "64.0.9") is True
     assert hub_config.is_network_access_allowed("192.168.1.25") is False
     assert hub_config.is_network_access_allowed("203.0.113.10") is False
 

@@ -85,7 +85,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(sh, 'snap_mod', None)
     db = HubDatabase(tmp_path / 'hub.db')
     db.set_setting(ea.INDEX, {'workbuddy': {'active': 'default', 'items': [
-        {'id': 'default', 'name': 'htw'}, {'id': ACC2, 'name': 'zyd'}]}})
+        {'id': 'default', 'name': '主账号'}, {'id': ACC2, 'name': '备用账号'}]}})
     ws = tmp_path / 'ws'
     ws.mkdir()
     af._MEM_EXHAUSTED.clear()
@@ -96,15 +96,15 @@ def hub(tmp_path, monkeypatch):
     db.close()
 
 
-def _install_proc(monkeypatch, calls, *, htw_stdout=b'', htw_stderr=b'', htw_rc=0,
-                  zyd_stdout=b'done_by_zyd\n'):
+def _install_proc(monkeypatch, calls, *, main_stdout=b'', main_stderr=b'', main_rc=0,
+                  spare_stdout=b'done_by_spare\n'):
     """按 env['HOME'] 分流：命中 ACC2 目录返回成功账号，否则返回首个账号。"""
 
     async def fake_exec(*cmd, env=None, **_kwargs):
         calls.append(list(cmd))
         if ACC2 in str((env or {}).get('HOME', '')):
-            return FakeProc(stdout=zyd_stdout, rc=0)
-        return FakeProc(stdout=htw_stdout, stderr=htw_stderr, rc=htw_rc)
+            return FakeProc(stdout=spare_stdout, rc=0)
+        return FakeProc(stdout=main_stdout, stderr=main_stderr, rc=main_rc)
 
     monkeypatch.setattr(sh.asyncio, 'create_subprocess_exec', fake_exec)
 
@@ -112,7 +112,7 @@ def _install_proc(monkeypatch, calls, *, htw_stdout=b'', htw_stderr=b'', htw_rc=
 def test_subagent_stderr_429_failover_preserves_model(hub, monkeypatch):
     db, ws = hub
     calls = []
-    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
+    _install_proc(monkeypatch, calls, main_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', main_rc=1)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
         model=MODEL, effort='max', db=db, explicit_account=False))
     assert result['ok'] is True
@@ -129,19 +129,19 @@ def test_subagent_soft_429_rc0_failover(hub, monkeypatch):
     db, ws = hub
     calls = []
     soft_429 = '429 您的使用量已超出频率限制，将在 2026-12-08 12:10:03 UTC+8 重置，您也可以切换其他模型继续使用。\n'
-    _install_proc(monkeypatch, calls, htw_stdout=soft_429.encode(), htw_rc=0)
+    _install_proc(monkeypatch, calls, main_stdout=soft_429.encode(), main_rc=0)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
         model=MODEL, effort='max', db=db, explicit_account=False))
     assert result['ok'] is True
     assert len(calls) == 2
-    assert 'done_by_zyd' in result['content']
+    assert 'done_by_spare' in result['content']
     assert ea.active(db, 'workbuddy') == ACC2
 
 
 def test_subagent_explicit_account_no_failover(hub, monkeypatch):
     db, ws = hub
     calls = []
-    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
+    _install_proc(monkeypatch, calls, main_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', main_rc=1)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
         model=MODEL, effort='max', db=db, account='default', explicit_account=True))
     # 显式指定账号时只跑一次，绝不自动切号。
@@ -240,7 +240,7 @@ def test_subagent_workbuddy_expiring_credits_pre_switch(hub, monkeypatch):
     async def fake_exec(*cmd, env=None, **_kwargs):
         # 账号目录通过 HOME 传递，记录 HOME 才能确认子进程实际落在哪个账号。
         calls.append({'cmd': list(cmd), 'home': str((env or {}).get('HOME', ''))})
-        return FakeProc(stdout=b'done_by_zyd\n', rc=0)
+        return FakeProc(stdout=b'done_by_spare\n', rc=0)
 
     monkeypatch.setattr(sh.asyncio, 'create_subprocess_exec', fake_exec)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
@@ -249,7 +249,7 @@ def test_subagent_workbuddy_expiring_credits_pre_switch(hub, monkeypatch):
     # 预切发生在首轮执行前，因此只会拉起一次子进程，且直接落在 ACC2 目录。
     assert len(calls) == 1
     assert ACC2 in calls[0]['home']
-    assert 'done_by_zyd' in result['content']
+    assert 'done_by_spare' in result['content']
     assert ea.active(db, 'workbuddy') == ACC2
     row = db.get_subagent_run(result['run_id'])
     assert '优先消耗即将到期积分' in row['routing_reason']
@@ -264,7 +264,7 @@ def test_subagent_workbuddy_expiring_credits_respects_explicit_account(hub, monk
 
     async def fake_exec(*cmd, env=None, **_kwargs):
         calls.append({'cmd': list(cmd), 'home': str((env or {}).get('HOME', ''))})
-        return FakeProc(stdout=b'done_by_htw\n', rc=0)
+        return FakeProc(stdout=b'done_by_main\n', rc=0)
 
     monkeypatch.setattr(sh.asyncio, 'create_subprocess_exec', fake_exec)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
@@ -272,7 +272,7 @@ def test_subagent_workbuddy_expiring_credits_respects_explicit_account(hub, monk
     assert result['ok'] is True
     assert len(calls) == 1
     assert ACC2 not in calls[0]['home']
-    assert 'done_by_htw' in result['content']
+    assert 'done_by_main' in result['content']
     assert ea.active(db, 'workbuddy') == 'default'
     row = db.get_subagent_run(result['run_id'])
     assert '优先消耗即将到期积分' not in row['routing_reason']

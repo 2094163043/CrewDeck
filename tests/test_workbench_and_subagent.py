@@ -412,7 +412,7 @@ def test_api_boundaries(workspace, tmp_path):
     db = HubDatabase(tmp_path / 'db.sqlite')
     router = LocalExitProxyRouter()
     client = TestClient(build_api_app(db, router, ThreadRunManager(db, router)), client=('127.0.0.1', 1234))
-    headers = {'X-Real-IP': "100." + "125.125.108"}
+    headers = {'X-Real-IP': "100." + "64.0.9"}
     # 失效渠道或未知引擎保留原值，由派单入口显式报错，禁止静默换成 codex。
     for raw, expected in [('unknown', 'unknown'), ('anthropic', 'claude')]:
         assert client.post('/api/ui-prefs', headers=headers, json={'default_subagent': raw}).json()['ui_prefs']['default_subagent'] == expected

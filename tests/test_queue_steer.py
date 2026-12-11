@@ -40,7 +40,7 @@ async def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, '_execute_cli_once', execute)
     app = build_api_app(db, router, runner)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
-                                headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+                                headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         url = f'/api/threads/{tid}'
 
         async def post(path, **body):

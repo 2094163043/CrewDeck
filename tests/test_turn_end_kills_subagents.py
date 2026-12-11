@@ -67,7 +67,7 @@ def http_hub(tmp_path, monkeypatch):
     with TestClient(
         app,
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield SimpleNamespace(db=db, runner=runner, tid=tid, client=client)
     db.close()

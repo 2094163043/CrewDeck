@@ -225,7 +225,7 @@ def test_kimi_api_key_native_effort_and_ui_prefs_keeps_off_adaptive(tmp_path):
     db = HubDatabase(tmp_path / 'hub.db')
     try:
         app = build_api_app(db, LocalExitProxyRouter(port=0), cli.ThreadRunManager(db, LocalExitProxyRouter(port=0)))
-        headers = {'X-Real-IP': '100.' + '125.125.108', 'X-TailAI-Admin-Node': '1'}
+        headers = {'X-Real-IP': '100.' + '64.0.9', 'X-TailAI-Admin-Node': '1'}
         client = TestClient(app, headers=headers, client=('127.0.0.1', 50001))
         resp = client.post('/api/ui-prefs', json={
             'default_subagent': 'pi',

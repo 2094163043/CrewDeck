@@ -35,7 +35,7 @@ def test_edit_checkpoint(tmp_path, monkeypatch, case):
     runner = ThreadRunManager(db, router)
     monkeypatch.setattr(runner, '_run_turn_task', AsyncMock())
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         sent = client.post('/api/threads/new/send', json=dict(text='old', workspace_dir=str(work), engine='droid')).json()
         tid, mid = sent['thread']['id'], sent['user_message']['id']
         if case == 'missing':

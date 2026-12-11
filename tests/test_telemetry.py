@@ -37,7 +37,7 @@ def test_global_snapshot_and_read(tmp_path):
     router = LocalExitProxyRouter()
     runner = ThreadRunManager(db, router)
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         with client.websocket_connect('/ws/events') as socket, client.websocket_connect('/ws/events') as observer:
             snapshot = socket.receive_json()
             assert snapshot['type'] == 'events_snapshot' and snapshot['threads'][0]['queued_count'] == 0

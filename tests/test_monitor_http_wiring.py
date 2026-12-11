@@ -24,7 +24,7 @@ from modules.http_routes import build_api_app
 from modules.monitor_routes import MONITOR_RO_COOKIE
 
 # 与生产一致的回环地址与管理员节点头：绕过鉴权，专注验证业务接线。
-HEADERS = {'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'}
+HEADERS = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
 
 
 @pytest.fixture

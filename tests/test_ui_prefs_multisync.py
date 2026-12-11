@@ -25,7 +25,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(router, 'list_exits_with_status', empty)
     app = build_api_app(db, router, runner)
     with TestClient(app, client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         yield dict(client=client, db=db, runner=runner, app=app, db_path=db_path)
     db.close()
 

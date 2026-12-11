@@ -726,7 +726,7 @@ def test_http_contract(hub, upstream, monkeypatch):
     monkeypatch.setattr(hub.router, 'list_exits_with_status', AsyncMock(return_value=[]))
     broadcasts = []
     monkeypatch.setattr(hub.runner, 'broadcast_global', broadcasts.append)
-    headers = {'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
     with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as client:
         def call(method, path, status=200, **kw):
             res = client.request(method, '/api/' + path, **kw)
@@ -887,7 +887,7 @@ def test_account_panel_save_direct_key_then_bind(hub, monkeypatch):
     model = 'gpt-fixture-model'
     secret = uuid.uuid4().hex
     client = TestClient(build_api_app(hub.db, hub.router, hub.runner),
-                        headers={'X-Real-IP': "100." + "125.125.108"}, client=('127.0.0.1', 50000))
+                        headers={'X-Real-IP': "100." + "64.0.9"}, client=('127.0.0.1', 50000))
     saved = client.post('/api/custom-providers', json=dict(name='直配账号', base_url='https://api.openai.com/v1',
                         api_key=secret, protocol='openai-responses', models=[model], default_model=model))
     assert saved.status_code == 200 and secret not in saved.text

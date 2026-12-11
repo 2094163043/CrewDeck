@@ -25,7 +25,7 @@ ACC1 = '1' * 32
 ACC2 = '2' * 32
 ACC3 = '3' * 32
 MODEL = 'deepseek-v4.1-flash'
-HEADERS = {'X-Real-IP': "100." + "125.125.108"}
+HEADERS = {'X-Real-IP': "100." + "64.0.9"}
 
 
 @pytest.fixture

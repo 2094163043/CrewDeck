@@ -71,7 +71,7 @@ def build_app(db):
 
 def build_client(db):
     # 测试客户端模拟 Tailscale 内网来源，绕过仅限内网的访问守卫。
-    return TestClient(build_app(db), headers={'X-Real-IP': "100." + "125.125.108"},
+    return TestClient(build_app(db), headers={'X-Real-IP': "100." + "64.0.9"},
                       client=('127.0.0.1', 50001))
 
 

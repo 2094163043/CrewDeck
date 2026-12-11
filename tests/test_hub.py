@@ -40,12 +40,12 @@ from modules.workbuddy_checkin import WorkBuddyCheckinManager, pick_random_dayti
 
 
 def test_tailnet_ip_boundary():
-    assert is_tailnet_request_allowed("100." + "125.125.108") is True
+    assert is_tailnet_request_allowed("100." + "64.0.9") is True
     assert is_tailnet_request_allowed("fd7a:115c:a1e0::1") is True
-    assert is_tailnet_request_allowed("127.0.0.1", x_real_ip="100." + "125.125.108") is True
+    assert is_tailnet_request_allowed("127.0.0.1", x_real_ip="100." + "64.0.9") is True
     assert is_tailnet_request_allowed("203.0.113.9") is False
     assert is_tailnet_request_allowed("127.0.0.1", x_real_ip="203.0.113.9") is False
-    assert is_tailnet_request_allowed("127.0.0.1", x_forwarded_for="100." + "125.125.108, 8.8.8.8") is False
+    assert is_tailnet_request_allowed("127.0.0.1", x_forwarded_for="100." + "64.0.9, 8.8.8.8") is False
 
 
 @pytest.mark.parametrize("chosen", ["auto", "unknown"])
@@ -362,19 +362,19 @@ def test_http_api_security_and_custom_routes(tmp_path: Path, monkeypatch):
     r_pub = client.get("/api/health", headers={"X-Real-IP": "8.8.8.8"})
     assert r_pub.status_code == 403
 
-    r_ok = client.get("/api/health", headers={"X-Real-IP": "100." + "125.125.108"})
+    r_ok = client.get("/api/health", headers={"X-Real-IP": "100." + "64.0.9"})
     assert r_ok.status_code == 200 and r_ok.json()["ok"] is True
 
     r_cp = client.post(
         "/api/custom-providers",
         json={
-            "name": "NPU365 主站",
+            "name": "示例站点",
             "base_url": "https://api.example.com/v1",
             "api_key": "sk-test-1234567890",
             "protocol": "openai",
             "models": ["gpt-5.4", "claude-sonnet-4-6"],
         },
-        headers={"X-Real-IP": "100." + "125.125.108"},
+        headers={"X-Real-IP": "100." + "64.0.9"},
     )
     assert r_cp.status_code == 200
     prov_id = r_cp.json()["provider"]["id"]
@@ -383,7 +383,7 @@ def test_http_api_security_and_custom_routes(tmp_path: Path, monkeypatch):
     r_tog = client.post(
         "/api/workbuddy/checkin/toggle",
         json={"enabled": True},
-        headers={"X-Real-IP": "100." + "125.125.108"},
+        headers={"X-Real-IP": "100." + "64.0.9"},
     )
     assert r_tog.status_code == 200 and r_tog.json()["checkin"]["auto_enabled"] is True
 
@@ -402,7 +402,7 @@ def test_admin_node_tunnel_header_bootstrap(tmp_path: Path, monkeypatch):
 def test_removed_android_routes_and_pwa(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HUB_APP_ROOT", str(tmp_path))
     client = TestClient(create_app(), client=("127.0.0.1", 50000))
-    headers = {"X-Real-IP": "100." + "125.125.108"}
+    headers = {"X-Real-IP": "100." + "64.0.9"}
 
     for path in ("/api/app/info", "/downloads/TailAI.apk", "/static/downloads/TailAI.apk"):
         assert client.get(path, headers=headers).status_code == 404, path
@@ -687,7 +687,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     # 1. Invalid sync token must be rejected with 401
     r_bad = client.post(
         "/api/pc/agent/sync",
-        headers={"X-Real-IP": "100." + "125.125.108", "X-TailAI-PC-Token": "wrong_token"},
+        headers={"X-Real-IP": "100." + "64.0.9", "X-TailAI-PC-Token": "wrong_token"},
         json={"host_id": "laptop-k9ljf0le", "sessions": []},
     )
     assert r_bad.status_code == 401
@@ -695,7 +695,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     # 2. Valid Mode A sync upserts local sessions cleanly
     r_sync = client.post(
         "/api/pc/agent/sync",
-        headers={"X-Real-IP": "100." + "125.125.108", "X-TailAI-PC-Token": tok},
+        headers={"X-Real-IP": "100." + "64.0.9", "X-TailAI-PC-Token": tok},
         json={
             "host_id": "laptop-k9ljf0le",
             "host_label": "Windows 本机",
@@ -727,20 +727,20 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     assert r_sync.status_code == 200 and r_sync.json()["upserted"] == 1
 
     # 3. Listing & reading PC sessions works even when PC goes offline
-    r_list = client.get("/api/pc/sessions", headers={"X-Real-IP": "100." + "125.125.108"})
+    r_list = client.get("/api/pc/sessions", headers={"X-Real-IP": "100." + "64.0.9"})
     assert r_list.status_code == 200
     sessions = r_list.json()["sessions"]
     assert len(sessions) == 1
     pcsid = sessions[0]["id"]
 
-    r_det = client.get(f"/api/pc/sessions/{pcsid}", headers={"X-Real-IP": "100." + "125.125.108"})
+    r_det = client.get(f"/api/pc/sessions/{pcsid}", headers={"X-Real-IP": "100." + "64.0.9"})
     assert r_det.status_code == 200
     assert len(r_det.json()["messages"]) == 2
 
     # 4. Mode B remote execution must be blocked when in Mode A / disconnected
     r_exec_blocked = client.post(
         f"/api/pc/sessions/{pcsid}/exec",
-        headers={"X-Real-IP": "100." + "125.125.108"},
+        headers={"X-Real-IP": "100." + "64.0.9"},
         json={"text": "尝试未授权远程执行"},
     )
     assert r_exec_blocked.status_code in (403, 409)
@@ -748,7 +748,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     # 5. Mode A Cloud Handoff creates cloud thread WITH full context & ZERO cloud billing pollution
     r_ho = client.post(
         f"/api/pc/sessions/{pcsid}/handoff",
-        headers={"X-Real-IP": "100." + "125.125.108"},
+        headers={"X-Real-IP": "100." + "64.0.9"},
         json={"text": "", "engine": "codex"},
     )
     assert r_ho.status_code == 200
@@ -761,7 +761,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     # 6. Active pull endpoint gracefully falls back to cached archive when PC is offline
     r_pull = client.post(
         "/api/pc/sync-now",
-        headers={"X-Real-IP": "100." + "125.125.108"},
+        headers={"X-Real-IP": "100." + "64.0.9"},
         json={"host_id": "laptop-k9ljf0le"},
     )
     assert r_pull.status_code == 200
@@ -815,7 +815,7 @@ def test_split_leading_think_and_ui_prefs_workspace_routes(tmp_path: Path):
     runner = ThreadRunManager(db, router)
     app = build_api_app(db, router, runner)
     client = TestClient(app, client=("127.0.0.1", 50000))
-    hdrs = {"X-Real-IP": "100." + "125.125.108"}
+    hdrs = {"X-Real-IP": "100." + "64.0.9"}
 
     r_save = client.post(
         "/api/ui-prefs",

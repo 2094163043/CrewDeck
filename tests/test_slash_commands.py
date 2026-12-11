@@ -23,7 +23,7 @@ def test_compact_and_usage(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'native_compact', AsyncMock(side_effect=RuntimeError('不可用')))
     url = f'/api/threads/{tid}'
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': '100.' + '125.125.108'}) as c:
+                    headers={'X-Real-IP': '100.' + '64.0.9'}) as c:
         assert '没有需要压缩' in c.post(url+'/compact').json()['message']
         for i, source in enumerate(['reported', 'mixed', 'estimated']):
             db.add_message(tid, 'user', '问题'+str(i))
@@ -137,7 +137,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(router, 'build_cli_env', lambda env, *args, **kw: env)
     monkeypatch.setattr(cli_runners, 'get_runner_user_env', lambda: ({'HOME':str(tmp_path)}, None))
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP':'100.' + '125.125.108'}) as client:
+                    headers={'X-Real-IP':'100.' + '64.0.9'}) as client:
         yield db, runner, client
 
 

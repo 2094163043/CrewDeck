@@ -178,7 +178,7 @@ def test_workbuddy_expiring_credits_pre_switch(hub, monkeypatch):
     db, ws, router = hub
     wb_model = 'deepseek-v4.1-flash'
     db.set_setting(ea.INDEX, {'workbuddy': {'active': 'default', 'items': [
-        {'id': 'default', 'name': 'htw'}, {'id': ACC2, 'name': 'zyd'}]}})
+        {'id': 'default', 'name': '主账号'}, {'id': ACC2, 'name': '备用账号'}]}})
     now = time.time()
     af.record_credit_quota_snapshots(db, 'workbuddy', [
         {'account_id': 'default', 'display_mode': 'credits', 'credits_remaining': 500,

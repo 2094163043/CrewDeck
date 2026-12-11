@@ -56,7 +56,7 @@ def test_devices_keys_and_terminal_target(hub, monkeypatch, tmp_path):
     app = build_api_app(db, runner.exit_router, runner)
     monkeypatch.setattr(runner, 'inspect_engines_status', AsyncMock(return_value=[]))
     set_glm_config(db, 'test-default')
-    headers = {'X-Real-IP': '100.' + '125.125.108'}
+    headers = {'X-Real-IP': '100.' + '64.0.9'}
     with TestClient(app, headers=headers, client=('127.0.0.1',50001)) as phone, TestClient(app, headers=headers, client=('127.0.0.1',50001)) as pc:
         path = '/api/engine-accounts/glm'
         response = phone.post(path+'/add', json={'name':'工作'})
@@ -211,7 +211,7 @@ def test_web_account_rename_and_remove_preserve_archive(hub, monkeypatch, tmp_pa
     db.set_setting(gb.BINDINGS, {'codex': {key: {'name': '第二个账号', 'provider_id': 'custom_mock'}}})
     ea.change(db, 'codex', activate=key)
     client = TestClient(build_api_app(db, runner.exit_router, runner),
-                        headers={'X-Real-IP': '100.' + '125.125.108'}, client=('127.0.0.1', 50001))
+                        headers={'X-Real-IP': '100.' + '64.0.9'}, client=('127.0.0.1', 50001))
     path = '/api/engine-accounts/codex/'
     agy_path = '/api/engine-accounts/agy/'
     # 尚未写入索引的引擎（如 agy）可直接改默认账号备注名并持久化
@@ -502,7 +502,7 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         app = build_api_app(db, runner.exit_router, runner)
         monkeypatch.setattr(runner, 'inspect_engines_status', AsyncMock(return_value=[]))
 
-        headers = {'X-Real-IP': '100.' + '125.125.108'}
+        headers = {'X-Real-IP': '100.' + '64.0.9'}
         with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as client:
             listed = client.get('/api/engine-accounts/codex').raise_for_status().json()
             assert listed['active'] == codex_account and listed['items'] == expected_codex['items']

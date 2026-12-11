@@ -19,7 +19,7 @@ def test_official_channel(tmp_path, monkeypatch):
         return [cp.build_dynamic_engine_spec(p) for p in cp.list_custom_providers(db)]
     monkeypatch.setattr(runner, 'inspect_engines_status', specs)
     client = TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                        headers={'X-Real-IP': "100." + "125.125.108"})
+                        headers={'X-Real-IP': "100." + "64.0.9"})
     calls = []
     secret = 'test-only-official-credential'
     def upstream(req):

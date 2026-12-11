@@ -185,7 +185,7 @@ def test_international_checkin_toggle_route_returns_rejection(tmp_path, monkeypa
     response = client.post(
         "/api/workbuddy/checkin/toggle",
         json={"enabled": True},
-        headers={"X-Real-IP": "100." + "125.125.108"},
+        headers={"X-Real-IP": "100." + "64.0.9"},
     )
 
     assert response.status_code == 200

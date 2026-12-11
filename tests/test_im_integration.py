@@ -89,7 +89,7 @@ def test_build_api_app_mounts_all_eight_im_routes(runtime):
         ('/api/im/wechat/logout', 'POST'),
     }
     client_options = {'client': ('127.0.0.1', 50000),
-                      'headers': {'X-Real-IP': "100." + "125.125.108"}}
+                      'headers': {'X-Real-IP': "100." + "64.0.9"}}
     with TestClient(api, **client_options) as client:
         response = client.get('/api/im/config')
         assert response.status_code == 200 and response.json()['ok'] is True
@@ -159,7 +159,7 @@ def test_create_app_wires_im_hub_push_hub_and_extensions(tmp_path, monkeypatch):
         # 证明 build_api_app 的 inspect.signature 分支确实收到了 IM 实例。
         # 不进入 lifespan：本用例只验证装配，避免启动真实出口代理监听。
         client = TestClient(api, client=('127.0.0.1', 50000),
-                            headers={'X-Real-IP': "100." + "125.125.108"})
+                            headers={'X-Real-IP': "100." + "64.0.9"})
         assert client.get('/api/im/config').json()['ok'] is True
     finally:
         api.state.db.close()

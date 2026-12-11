@@ -91,7 +91,7 @@ def hub(tmp_path, monkeypatch):
     db = HubDatabase(tmp_path / 'hub.db')
     db.set_setting(ea.INDEX, {
         'workbuddy': {'active': 'default', 'items': [
-            {'id': 'default', 'name': 'htw'}, {'id': ACC2, 'name': '小号'}]},
+            {'id': 'default', 'name': '主账号'}, {'id': ACC2, 'name': '备用账号'}]},
         'agy': {'active': 'default', 'items': [
             {'id': 'default', 'name': '默认账号'},
             {'id': AGY_5X, 'name': '5x'}, {'id': AGY_20X, 'name': '20X'}]},
@@ -113,14 +113,14 @@ def test_create_subagent_run_round_trips_account_meta(tmp_path):
     db = HubDatabase(tmp_path / 'badge.db')
     try:
         db.create_subagent_run('sa_meta', thread_id='th_meta', message_id=7,
-                               stage_metrics={'account_id': 'acc1', 'account_label': '小号'})
+                               stage_metrics={'account_id': 'acc1', 'account_label': '备用账号'})
         row = db.get_subagent_run('sa_meta')
         assert row['stage_metrics']['account_id'] == 'acc1'
-        assert row['stage_metrics']['account_label'] == '小号'
+        assert row['stage_metrics']['account_label'] == '备用账号'
         listed = db.list_subagent_runs_for_message('th_meta', 7)
         assert len(listed) == 1
         assert listed[0]['stage_metrics']['account_id'] == 'acc1'
-        assert listed[0]['stage_metrics']['account_label'] == '小号'
+        assert listed[0]['stage_metrics']['account_label'] == '备用账号'
     finally:
         db.close()
 
@@ -149,7 +149,7 @@ def test_slim_subagent_run_keeps_account_meta_drops_heavy_payload():
     run = {
         'id': 'sa_slim', 'task': '短任务', 'status': 'done',
         'stage_metrics': {
-            'account_id': 'acc1', 'account_label': '小号',
+            'account_id': 'acc1', 'account_label': '备用账号',
             'cost_known': True, 'cost_usd': 0.01,
             'api_steps': [{'input_tokens': 1, 'blob': 'x' * 5000}],
             'phases': {'tools': {'duration_ms': 12}},
@@ -163,7 +163,7 @@ def test_slim_subagent_run_keeps_account_meta_drops_heavy_payload():
     assert slim is not run
     metrics = slim['stage_metrics']
     assert metrics['account_id'] == 'acc1'
-    assert metrics['account_label'] == '小号'
+    assert metrics['account_label'] == '备用账号'
     assert metrics['cost_known'] is True
     assert metrics['cost_usd'] == 0.01
     for key in ('api_steps', 'phases', 'steps', 'tool_calls', 'pricing', 'events'):
@@ -181,8 +181,8 @@ def test_slim_subagent_run_keeps_account_meta_drops_heavy_payload():
 def test_resolve_run_account_meta_named_accounts(hub):
     """WorkBuddy 具名子号与 default 槽位具名、AGY 具名账号都按账号 id 取备注名。"""
     db, _ = hub
-    assert sh._resolve_run_account_meta(db, 'workbuddy', 'default') == ('default', 'htw')
-    assert sh._resolve_run_account_meta(db, 'workbuddy', ACC2) == (ACC2, '小号')
+    assert sh._resolve_run_account_meta(db, 'workbuddy', 'default') == ('default', '主账号')
+    assert sh._resolve_run_account_meta(db, 'workbuddy', ACC2) == (ACC2, '备用账号')
     assert sh._resolve_run_account_meta(db, 'agy', AGY_5X) == (AGY_5X, '5x')
     assert sh._resolve_run_account_meta(db, 'agy', AGY_20X) == (AGY_20X, '20X')
 
@@ -231,26 +231,26 @@ def test_run_harness_records_initial_and_final_account_meta(hub, monkeypatch):
     assert result['ok'] is True
     # 建记录时已写入当前生效账号，卡片首屏无需等待首次 persist。
     assert captured['stage_metrics']['account_id'] == 'default'
-    assert captured['stage_metrics']['account_label'] == 'htw'
+    assert captured['stage_metrics']['account_label'] == '主账号'
     assert {'runner_pid', 'runner_pgid', 'runner_host', 'runner_mode'} <= set(captured['stage_metrics'])
     row = db.get_subagent_run(result['run_id'])
     assert row['stage_metrics']['account_id'] == 'default'
-    assert row['stage_metrics']['account_label'] == 'htw'
+    assert row['stage_metrics']['account_label'] == '主账号'
 
 
 def test_run_harness_failover_refreshes_account_meta(hub, monkeypatch):
-    """自动切号：小号触发 429 后切至 htw，落库账号字段实时更新为新账号。"""
+    """自动切号：备用账号触发 429 后切至 main，落库账号字段实时更新为新账号。"""
     db, ws = hub
-    # 初始激活为具名子号「小号」，备用账号为 default 槽位的「htw」。
+    # 初始激活为具名子号「备用账号」，备用账号为 default 槽位的「main」。
     db.set_setting(ea.INDEX, {'workbuddy': {'active': ACC2, 'items': [
-        {'id': 'default', 'name': 'htw'}, {'id': ACC2, 'name': '小号'}]}})
+        {'id': 'default', 'name': '主账号'}, {'id': ACC2, 'name': '备用账号'}]}})
     calls = []
 
     async def fake_exec(*cmd, env=None, **_kwargs):
         calls.append(list(cmd))
         if ACC2 in str((env or {}).get('HOME', '')):
             return FakeProc(stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', rc=1)
-        return FakeProc(stdout=b'done_by_htw\n', rc=0)
+        return FakeProc(stdout=b'done_by_main\n', rc=0)
 
     monkeypatch.setattr(sh.asyncio, 'create_subprocess_exec', fake_exec)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
@@ -259,9 +259,9 @@ def test_run_harness_failover_refreshes_account_meta(hub, monkeypatch):
     assert len(calls) == 2
     assert ea.active(db, 'workbuddy') == 'default'
     row = db.get_subagent_run(result['run_id'])
-    # 切号后账号 id 与展示名都必须同步为新账号，不能停留在小号。
+    # 切号后账号 id 与展示名都必须同步为新账号，不能停留在备用账号。
     assert row['stage_metrics']['account_id'] == 'default'
-    assert row['stage_metrics']['account_label'] == 'htw'
+    assert row['stage_metrics']['account_label'] == '主账号'
     switch = row['stage_metrics']['account_switches'][0]
-    assert (switch['from_account'], switch['from_label']) == (ACC2, '小号')
-    assert (switch['to_account'], switch['to_label']) == ('default', 'htw')
+    assert (switch['from_account'], switch['from_label']) == (ACC2, '备用账号')
+    assert (switch['to_account'], switch['to_label']) == ('default', '主账号')

@@ -103,7 +103,7 @@ def test_inbox_api(db):
     router = LocalExitProxyRouter()
     app = build_api_app(db, router, ThreadRunManager(db, router))
     with TestClient(app, client=('127.0.0.1', 50000), headers={
-        'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1',
+        'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1',
     }) as client:
         summary = client.get('/api/inbox?limit=1').json()
         assert summary['items'][0]['thread_id'] == owner and len(summary['items']) == 1
@@ -263,7 +263,7 @@ def test_manual_confirm_api(db, monkeypatch):
     monkeypatch.setattr(runner, 'broadcast_global', record)
     app = build_api_app(db, router, runner)
     with TestClient(app, client=('127.0.0.1', 50000), headers={
-        'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1',
+        'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1',
     }) as client:
         before = next(row for row in client.get('/api/threads').json()['threads'] if row['id'] == owner)
         digest = _threads_snapshot_version([before], {})
@@ -323,7 +323,7 @@ def test_ack_clears_manual_confirms(db):
     router = LocalExitProxyRouter()
     app = build_api_app(db, router, ThreadRunManager(db, router))
     with TestClient(app, client=('127.0.0.1', 50000), headers={
-        'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1',
+        'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1',
     }) as client:
         for bad in (
             {'thread_id': owner},
@@ -378,7 +378,7 @@ def test_send_modes_clear_manual_confirms(db, monkeypatch, mode, method):
     monkeypatch.setattr(runner, method, fake_sync if method == 'steer_turn' else fake_async)
     app = build_api_app(db, router, runner)
     with TestClient(app, client=('127.0.0.1', 50000), headers={
-        'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1',
+        'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1',
     }) as client:
         body = {'text': '继续处理', 'engine': 'agy', 'mode': mode}
         if mode == 'steer':

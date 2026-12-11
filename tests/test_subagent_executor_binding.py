@@ -196,7 +196,7 @@ def test_web_prefs_keep_deleted_channel_instead_of_codex(db, monkeypatch, tmp_pa
     cp.delete_custom_provider(db, pid)
     client = TestClient(build_api_app(db, router := LocalExitProxyRouter(port=0), ThreadRunManager(db, router)),
                        client=('127.0.0.1', 1234))
-    headers = {'X-Real-IP': "100." + "125.125.108"}
+    headers = {'X-Real-IP': "100." + "64.0.9"}
     saved = client.post('/api/ui-prefs', headers=headers, json={'default_subagent': pid}).json()['ui_prefs']
     assert saved['default_subagent'] == pid
     assert client.get('/api/ui-prefs', headers=headers).json()['ui_prefs']['default_subagent'] == pid

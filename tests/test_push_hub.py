@@ -535,7 +535,7 @@ def test_build_api_app_mounts_push_routes_and_requires_hub(tmp_path):
     push_hub = PushHubManager(db)
     app = build_api_app(db, exit_router, runner, push_hub=push_hub)
     client_kwargs = {'client': ('127.0.0.1', 50000),
-                     'headers': {'X-Real-IP': "100." + "125.125.108"}}
+                     'headers': {'X-Real-IP': "100." + "64.0.9"}}
 
     with TestClient(app, **client_kwargs) as client:
         response = client.get('/api/push/config')

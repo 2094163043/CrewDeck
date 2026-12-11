@@ -195,7 +195,7 @@ def test_bootstrap_swr(tmp_path, monkeypatch, saved):
     monkeypatch.setattr(router, '_refresh_exits', slow)
     with TestClient(build_api_app(db,router,runner), client=('127.0.0.1',50000)) as client:
         tick = time.perf_counter()
-        response = client.get('/api/bootstrap',headers={'X-Real-IP':"100." + "125.125.108"})
+        response = client.get('/api/bootstrap',headers={'X-Real-IP':"100." + "64.0.9"})
         elapsed = (time.perf_counter()-tick)*1000
         print(f'bootstrap saved={saved}: {elapsed:.2f} ms')
         assert response.status_code == 200 and elapsed < 50
@@ -207,7 +207,7 @@ def test_replay_and_attachments(tmp_path, monkeypatch):
     router = LocalExitProxyRouter()
     runner = ThreadRunManager(db,router)
     monkeypatch.setattr(runner, '_run_turn_task', AsyncMock())
-    with TestClient(build_api_app(db,router,runner),client=('127.0.0.1',50000),headers={'X-Real-IP':"100." + "125.125.108"}) as client:
+    with TestClient(build_api_app(db,router,runner),client=('127.0.0.1',50000),headers={'X-Real-IP':"100." + "64.0.9"}) as client:
         def post(url, **payload):
             response = client.post('/api/threads/'+url,json=payload)
             assert response.status_code == 200, response.text

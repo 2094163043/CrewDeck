@@ -18,7 +18,7 @@ def test_pages_match_full_snapshot_and_handshake(tmp_path):
         messages=[dict(role='user', content=str(i)) for i in range(39)])])
     sid = pc.list_sessions()[0]['id']
     with TestClient(build_api_app(db, router, runner, pc_bridge=pc), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         for url, ws in [(f'/api/threads/{tid}', f'/ws/threads/{tid}'),
                         (f'/api/pc/sessions/{sid}', f'/ws/pc-sessions/{sid}')]:
             full = client.get(url).json()['messages']

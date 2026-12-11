@@ -75,7 +75,7 @@ def test_routes_auth_and_external_cache_invalidation(db):
     router = LocalExitProxyRouter()
     app = build_api_app(db, router, ThreadRunManager(db, router))
     prefix = f'/api/threads/{tid}/messages/{mid}'
-    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         assert client.get(prefix+'/subagents').json() == dict(ok=True, runs=[])
         url = f'/api/threads/{tid}?page=1&slim=1'
         version = client.get(url).json()['version']

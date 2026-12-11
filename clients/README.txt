@@ -107,11 +107,11 @@ scripts/build_icons.py 按 CrewDeck M4 定稿纯矢量母版生成全端图标�
 
 发版前须同时核对下列版本与资产，任一项缺失都不应打 tag：
 
-- Desktop：desktop/package.json、desktop/src-tauri/tauri.conf.json、desktop/src-tauri/Cargo.toml 均为 1.1.0；identifier 保持 dev.tailai.client，updater.pubkey 保持不变。
+- Desktop：desktop/package.json、desktop/src-tauri/tauri.conf.json、desktop/src-tauri/Cargo.toml 均为 1.1.1；identifier 保持 dev.tailai.client，updater.pubkey 保持不变。
 - Desktop 图标：desktop/src-tauri/icons/ 下 32x32.png、128x128.png、128x128@2x.png、icon.png、icon.ico、icon.icns 均来自同一套 M4 母版。
-- Android：mobile-android/app/build.gradle.kts 默认 versionName 为 1.1.0、versionCode 为 10100；mipmap-mdpi/hdpi/xhdpi/xxhdpi 的 ic_launcher.png 均为 M4 图标。
-- iOS：mobile-ios/project.yml 的 MARKETING_VERSION 为 1.1.0、CURRENT_PROJECT_VERSION 为 2；Assets.xcassets/AppIcon.appiconset/Icon-1024.png 为 M4 满幅图标。
-- HarmonyOS：AppScope/app.json5 的 versionName 为 1.1.0、versionCode 为 10100；oh-package.json5、entry/oh-package.json5 与 entry/src/main/ets/bridge/NativeBridge.ets 的 APP_VERSION 均为 1.1.0；app_icon.png、icon.png、startIcon.png 均为 M4 图标。
+- Android：mobile-android/app/build.gradle.kts 默认 versionName 为 1.1.1、versionCode 为 10101；mipmap-mdpi/hdpi/xhdpi/xxhdpi 的 ic_launcher.png 均为 M4 图标。
+- iOS：mobile-ios/project.yml 的 MARKETING_VERSION 为 1.1.1、CURRENT_PROJECT_VERSION 为 3；Assets.xcassets/AppIcon.appiconset/Icon-1024.png 为 M4 满幅图标。
+- HarmonyOS：AppScope/app.json5 的 versionName 为 1.1.1、versionCode 为 10101；oh-package.json5、entry/oh-package.json5 与 entry/src/main/ets/bridge/NativeBridge.ets 的 APP_VERSION 均为 1.1.1；app_icon.png、icon.png、startIcon.png 均为 M4 图标。
 - 连接页：修改 shared/connect-ui/ 后运行 sync_connect_assets.mjs，再用 --check 验证 desktop/dist/、Android、iOS、HarmonyOS 四处副本字节级一致；用户可见品牌统一为 CrewDeck。
 - 兼容红线：window.TailAINative、tailai.servers.v1、内部 Rust crate 名、sidecar 二进制名与 pi_model_catalog.py 公共入口不得因改名而改变。
 

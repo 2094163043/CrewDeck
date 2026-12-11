@@ -10,7 +10,7 @@ on:
       tag:
         description: 发布标签
         type: string
-        default: 'v1.1.0'
+        default: 'v1.1.1'
       publish:
         description: 发布 GitHub Release
         type: boolean
@@ -306,7 +306,7 @@ jobs:
       - name: 解析版本
         shell: bash
         run: |
-          tag="${RELEASE_TAG:-v1.1.0}"
+          tag="${RELEASE_TAG:-v1.1.1}"
           version="${tag#v}"
           echo "VERSION=${version}" >> "$GITHUB_ENV"
           code=$(printf '%s' "$version" | awk -F. 'NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { print $1 * 10000 + $2 * 100 + $3; exit }')
@@ -442,7 +442,7 @@ jobs:
       - name: 解析版本
         shell: bash
         run: |
-          tag="${RELEASE_TAG:-v1.1.0}"
+          tag="${RELEASE_TAG:-v1.1.1}"
           echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
       - name: 清洗文件名并校验更新产物签名配对
         run: |

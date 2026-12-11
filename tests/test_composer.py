@@ -37,7 +37,7 @@ def test_import_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'start_turn', start)
     payload = {'attachments': [{'name': '../截图.png', 'data': 'AP8='}, {'name': '截图.png', 'data': 'YQ=='}]}
     url = f'/api/threads/{tid}/send-with-files'
-    headers = {'X-Real-IP': "100." + "125.125.108"}
+    headers = {'X-Real-IP': "100." + "64.0.9"}
     res = client.post(url, json=payload, headers=headers)
     assert res.status_code == 200
     paths = [upload_path(ws, item['rel_path']) for item in captured['attachments']]

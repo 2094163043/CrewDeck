@@ -11,7 +11,7 @@ def test_detail_handshake(tmp_path):
     msg = db.add_message(tid, 'assistant', '原文')
     router = LocalExitProxyRouter()
     runner = ThreadRunManager(db, router)
-    headers = {'X-Real-IP': "100." + "125.125.108"}
+    headers = {'X-Real-IP': "100." + "64.0.9"}
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000), headers=headers) as client:
         api = f'/api/threads/{tid}'
         ws = f'/ws/threads/{tid}'

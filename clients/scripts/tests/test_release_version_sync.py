@@ -164,10 +164,10 @@ class ReleaseVersionSyncTests(unittest.TestCase):
                 self.assertNotIn("--ignore-glob", line, "%s 仍存在隐私审计忽略项" % path.name)
 
     def test_release_defaults_and_build_matrix_cover_desktop_and_android(self):
-        """发布默认标签为 v1.1.0，桌面五产物与 Android 均自动构建。"""
+        """发布默认标签为 v1.1.1，桌面五产物与 Android 均自动构建。"""
         text = RELEASE_YML.read_text(encoding="utf-8")
-        self.assertIn("default: 'v1.1.0'", text)
-        self.assertIn('tag="${RELEASE_TAG:-v1.1.0}"', text)
+        self.assertIn("default: 'v1.1.1'", text)
+        self.assertIn('tag="${RELEASE_TAG:-v1.1.1}"', text)
         self.assertNotIn("v1.0.0", text)
         for marker in (
             "windows-x86_64",

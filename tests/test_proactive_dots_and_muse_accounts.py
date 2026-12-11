@@ -33,7 +33,7 @@ from modules.usage_core import inspect_muse_local_auth, parse_muse_usage_payload
 from modules.workbuddy_checkin import WorkBuddyCheckinManager
 
 
-TAILNET_HEADERS = {"X-Real-IP": "100." + "125.125.108"}
+TAILNET_HEADERS = {"X-Real-IP": "100." + "64.0.9"}
 
 
 @pytest.fixture

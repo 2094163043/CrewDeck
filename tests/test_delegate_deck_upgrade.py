@@ -242,7 +242,7 @@ def test_http_scoped_revert(db, work, native):
     app = build_api_app(db, router, ThreadRunManager(db, router))
     url = '/api/subagents/runs/' + run_id
     lock_root = snapshot.default_storage_root('subagent_locks', db, str(work))
-    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         def detail():
             response = client.get(url)
             assert response.status_code == 200

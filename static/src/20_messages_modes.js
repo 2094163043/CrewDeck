@@ -2774,7 +2774,7 @@
     if(modelMenu?.tab==='subagent')positionModelMenu();
   }
   // 全局作用域显式切换子代理账号时，同步把该账号设为对应引擎的全局默认账号，
-  // 避免「子代理已用小号、用量页仍显示旧全局账号」的割裂。
+  // 避免「子代理已用备用账号、用量页仍显示旧全局账号」的割裂。
   function syncGlobalAccountForSubagent(engine,account,opts={}){
     // 同引擎共用账号（主审/子代理同号）、未选引擎或仅本会话作用域一律不切全局账号。
     if(!engine || !account || modeMenu?.scope==='thread')return;

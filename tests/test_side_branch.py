@@ -45,7 +45,7 @@ def test_fork_route(tmp_path):
     other = db.create_thread()['id']
     mid = db.add_message(parent, 'assistant', '进行中', status='streaming')['id']
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "125.125.108", 'Origin':'http://testserver'}) as client:
+                    headers={'X-Real-IP': "100." + "64.0.9", 'Origin':'http://testserver'}) as client:
         def fork(tid):
             return client.post(f'/api/threads/{tid}/messages/{mid}/fork')
         assert fork(other).status_code == 404 and fork(parent).status_code == 409

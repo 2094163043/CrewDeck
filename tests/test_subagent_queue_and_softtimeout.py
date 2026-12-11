@@ -444,7 +444,7 @@ def test_thread_socket_redirect_or_heartbeat_closes_readers(work_db, monkeypatch
             self.conn.close()
 
     monkeypatch.setattr(db, '_reader', Reader)
-    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': "100." + "125.125.108"}) as client:
+    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': "100." + "64.0.9"}) as client:
         with client.websocket_connect(f'/ws/threads/{tid}?page=1&slim=1') as ws:
             assert ws.receive_json()['type'] == 'snapshot'
             frame = ws.receive_json()

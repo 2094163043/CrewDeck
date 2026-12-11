@@ -129,7 +129,7 @@ def test_official_sync_pool_and_delete_routes(hub, monkeypatch):
     monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
     broadcast = []
     monkeypatch.setattr(hub.runner, 'broadcast_global', broadcast.append)
-    headers = {'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
     client = TestClient(build_api_app(hub.db, hub.router, hub.runner), headers=headers, client=('127.0.0.1', 50001))
     url = '/api/providers/openai-official'
     saved = client.post(url, json=dict(api_key=hub.key, default_exit='direct', daily_limit_usd=2, total_limit_usd=5))
@@ -174,7 +174,7 @@ def test_custom_provider_routes_and_account_prefs(hub, monkeypatch):
     close = AsyncMock()
     monkeypatch.setattr(codex_server, 'close_codex_pool', close)
     monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
-    headers = {'X-Real-IP': "100." + "125.125.108", 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
     client = TestClient(build_api_app(hub.db, hub.router, hub.runner), headers=headers, client=('127.0.0.1', 50001))
     payload = dict(id=channel['id'], name=channel['name'], base_url=channel['base_url'],
                    protocol='codex', models=MODELS[1:], default_exit='direct')
