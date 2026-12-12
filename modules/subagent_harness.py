@@ -442,10 +442,11 @@ _REPORT_DIFF_FENCE_RE = re.compile(
 _REPORT_DIFF_START_RE = re.compile(r'(?m)^(?:diff --git\b|@@\b|---\s|\+\+\+\s|Index:\s)')
 
 
-def _report_inspect_hint(run_id: str) -> str:
-    """生成查看完整报告的 inspect 提示，避免空运行 ID 留下残缺参数。"""
+def _report_inspect_hint(run_id: str, *, full: bool = False) -> str:
+    """生成查看完整报告/正文的 inspect 提示，避免空运行 ID 留下残缺参数。"""
     value = str(run_id or '').strip()
-    return f'tailai-subagent --inspect {value}' if value else 'tailai-subagent --inspect'
+    suffix = ' --full' if full else ''
+    return f'tailai-subagent --inspect {value}{suffix}' if value else f'tailai-subagent --inspect{suffix}'
 
 
 def _trim_report_body(text: str, *, max_chars: int, run_id: str = '') -> str:
@@ -459,7 +460,7 @@ def _trim_report_body(text: str, *, max_chars: int, run_id: str = '') -> str:
 
     def notice(omitted: int) -> str:
         return (f'\n…（已省略 {omitted} 字，完整输出可用 '
-                f'{_report_inspect_hint(run_id)} 查看）…\n')
+                f'{_report_inspect_hint(run_id, full=True)} 查看）…\n')
 
     # 先按最大省略位数预留提示长度，确保补入实际位数后仍不会超过上限。
     body_budget = max_chars - len(notice(len(text)))
@@ -1113,11 +1114,17 @@ def _previous_run(db, run_id):
         return db.get_subagent_run(run_id)
 
 
-def inspect_run_diff(db, run_id, path='', workspace_dir=None):
+def inspect_run_output(db, run_id, workspace_dir=None):
+    """读取指定运行的完整正文与元信息，供 --full 和无 Diff 的 inspect 使用。"""
     with _settings_db(db) as settings:
-        run = settings.get_subagent_run(run_id.strip()) if settings else None
+        run = settings.get_subagent_run(str(run_id or '').strip()) if settings else None
     if not run or (workspace_dir and Path(run['workspace_dir']).resolve() != Path(workspace_dir).resolve()):
         raise ValueError('当前工作区未找到子代理记录')
+    return run
+
+
+def inspect_run_diff(db, run_id, path='', workspace_dir=None):
+    run = inspect_run_output(db, run_id, workspace_dir)
     path = Path(path).as_posix() if path else ''
     items = run.get('file_changes') or []
     if path and not any(item.get('path') == path for item in items):
@@ -3850,10 +3857,26 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
                 return cancelled_by_upstream(last_exec, reason or '子任务已取消', rounds_log)
 
         review_ok = True
+        blind_review_skipped_depth = False
         reviewer_error = ''
         if cmd_ok and criteria:
             if eff_depth >= 1:
-                round_entry['review_skipped'] = '已达最大嵌套深度，仅执行客观命令'
+                # 深度上限不能替代语义验收：客观命令通过也不得伪报完整验收通过。
+                blind_review_skipped_depth = True
+                review_ok = False
+                skip_detail = f'已达最大嵌套深度，语义盲审已跳过；主审需人工复核验收条件：{criteria}'
+                last_fail_stage = '语义盲审'
+                last_fail_detail = skip_detail
+                stop_reason = '客观命令通过，语义盲审因深度上限跳过，需人工复核验收条件'
+                round_entry.update(
+                    review_skipped='已达最大嵌套深度，仅执行客观命令',
+                    blind_review_skipped_depth=True,
+                    verification_status='partially_verified',
+                    fail_stage='blind_review_skipped_depth',
+                    fail_summary=skip_detail[:600],
+                )
+                rounds_log.append(round_entry)
+                break
             else:
                 review_prompt = _build_blind_review_prompt(
                     original_task=original_task, acceptance=criteria, changed_files=accumulated_files,
@@ -3991,8 +4014,14 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
                             + sum(int(item.get('duration_ms') or 0) for item in review_runs)
                             + verify_cmd_ms)
     final['tool_count'] = sum(int(item.get('tool_count') or 0) for item in exec_runs)
+    if blind_review_skipped_depth:
+        final['blind_review_skipped_depth'] = True
+        final['verification_status'] = 'partially_verified'
     final['acceptance_gate'] = dict(
         passed=verify_passed,
+        blind_review_skipped_depth=blind_review_skipped_depth,
+        verification_status=('partially_verified' if blind_review_skipped_depth else
+                             ('verified' if verify_passed else 'unverified')),
         rounds=len(rounds_log),
         rework_count=len(exec_runs) - 1,
         limit=limit,
@@ -4022,12 +4051,18 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
         note += '。主对话仅需轻量终验，无需重复执行上述已通过命令。'
     else:
         brief = last_fail_detail.splitlines()[0][:240] if last_fail_detail else stop_reason
-        if final.get('ok'):
+        if final.get('ok') and not blind_review_skipped_depth:
+            # 深度跳过仅表示验收未完整验证，不把已成功完成的执行本身改判为失败。
+            # acceptance_gate.passed 仍为 False，汇报明确要求主审人工复核。
             err_msg = '子任务已取消' if aborted_by_cancel else f'验收未通过（{stop_reason}）：{brief}'
             final['ok'] = False
             final['error'] = err_msg
             _persist_acceptance_failure(params.get('db'), final.get('run_id', ''), err_msg, cancelled=aborted_by_cancel)
-        note = f"【子代理侧验收未通过】{chain_text}；终止原因：{stop_reason or '未通过'}"
+        if blind_review_skipped_depth:
+            note = (f"【客观命令通过 · 语义盲审因深度上限跳过】{chain_text}；"
+                    f"验证状态：partially_verified；主审需人工复核语义验收条件：{criteria}")
+        else:
+            note = f"【子代理侧验收未通过】{chain_text}；终止原因：{stop_reason or '未通过'}"
         if last_fail_stage and last_fail_detail:
             note += f'\n【末轮失败环节】{last_fail_stage}\n{last_fail_detail[:1800]}'
     final['formatted_report'] = note + '\n' + str(final.get('formatted_report') or final.get('error') or '')
@@ -4211,6 +4246,7 @@ def _main_with_cli_identity(origin_turn_ctx_file: str):
     parser.add_argument('--allowed-paths', default='')
     parser.add_argument('--read-only', action='store_true')
     parser.add_argument('--inspect', default='')
+    parser.add_argument('--full', action='store_true', help='配合 --inspect 输出指定运行的完整未截断回复正文')
     parser.add_argument('--file', default='')
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--ask-question', default='',
@@ -4233,7 +4269,19 @@ def _main(args, parser, db, *, origin_turn_ctx_file: str = ''):
         return 0
     if args.inspect:
         try:
-            print(inspect_run_diff(db, args.inspect, args.file))
+            run = inspect_run_output(db, args.inspect)
+            content = str(run.get('content') or '')
+            if getattr(args, 'full', False):
+                print(content)
+                return 0
+            output = inspect_run_diff(db, args.inspect, args.file)
+            if not args.file and output == '本轮没有可查看的差异' and content:
+                print(f"【无文件变更 · 完整输出】{args.inspect}")
+                print(content)
+            else:
+                print(output)
+                if not args.file and run.get('file_changes') and content:
+                    print(f'查看完整回复正文：{_report_inspect_hint(args.inspect, full=True)}')
             return 0
         except ValueError as exc:
             parser.error(str(exc))

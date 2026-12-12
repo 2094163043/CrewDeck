@@ -61,8 +61,18 @@
   function syncLiveThread(update){
     const thread=state.activeThread;
     if(update?.id && thread?.id===update.id && !state.activePcSessionId){
-      // 结束事件可能晚于续聊响应抵达，不覆盖已开始的新轮状态。
-      if(!update.running && update.last_msg_id!=null && thread.active_turn_id>update.last_msg_id) return;
+      const titleChanged = (Object.hasOwn(update,'title') && update.title !== thread.title)
+        || (Object.hasOwn(update,'title_source') && update.title_source !== thread.title_source);
+      // 结束事件可能晚于续聊响应抵达，不覆盖已开始的新轮状态，但标题变更仍需立即生效。
+      if(!update.running && update.last_msg_id!=null && thread.active_turn_id>update.last_msg_id){
+        if(titleChanged){
+          for(const key of ['title','title_source']) if(Object.hasOwn(update,key)) thread[key]=update[key];
+          const row=state.threads.find(item=>item.id===thread.id);
+          if(row) for(const key of ['title','title_source']) if(Object.hasOwn(update,key)) row[key]=update[key];
+          syncThreadHeaderTitle();renderThreads(new Set([thread.id]));renderQuoteTray();refreshOverview();
+        }
+        return;
+      }
       const incoming=mergeThreadKeepingTurnControl(thread,update);
       overlayThreadChoice(incoming,update,true);
       state.activeThread=incoming;
@@ -75,6 +85,12 @@
       if(mainChanged || subChanged){
         syncControlsUI();
         if(modelMenu)openModelSheet(modelMenu.engId,false,modelMenu.tab);
+      }
+      if(titleChanged){
+        const row=state.threads.find(item=>item.id===thread.id);
+        if(row) for(const key of ['title','title_source']) if(Object.hasOwn(update,key)) row[key]=update[key];
+        syncThreadHeaderTitle();renderThreads(new Set([thread.id]));renderQuoteTray();refreshOverview();
+        window.MultiChatBoard?.refreshThreadTitle?.(thread.id);
       }
       renderQueueTray();syncComposerActions();
     }
@@ -137,6 +153,8 @@
           else if(row && Object.hasOwn(row,key)) msg.thread[key]=row[key];
         }
         state.compactEvents=msg.compact_events||[];state.compactionStatus=msg.compaction_status??null;syncCompactThread(msg.thread);
+        // 快照与增量共用标题同步入口，重连后也能补齐标题来源与浏览器标题。
+        syncLiveThread(msg.thread);
         applyQueueThread(msg.thread);
         resetHistory(msg);state.messages=mergeLiveMessages(msg.messages||[],state.messages,true);
         renderStream();
@@ -234,7 +252,7 @@
         }
         renderStream();
       } else if (msg.type === 'turn_account_switched' && msg.thread_id === state.activeThreadId) {
-        // 运行中账号切换：写入阶段指标后强制刷新该卡片，让切换提示条即时出现
+        // 运行中自动切号：写入阶段指标后强制刷新该卡片，让切号提示条即时出现
         const m = state.messages.find(x => x.id === msg.message_id);
         if (m) {
           const prevSwitches = Array.isArray(m.stage_metrics?.account_switches) ? m.stage_metrics.account_switches : [];

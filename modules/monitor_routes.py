@@ -47,6 +47,11 @@ _RELAY_FRESH_WINDOW_SEC = 2 * 3600
 # 会话活动事件保留窗口与事件流上限
 _THREAD_EVENT_FRESH_WINDOW_SEC = 24 * 3600
 _MAX_RECENT_EVENTS = 20
+# 副屏星系：主星、卫星、光流上限；终态回执仅保留最近一分钟。
+_RECENT_TERMINAL_SUBAGENT_WINDOW_SEC = 60.0
+_MAX_PLANETS = 6
+_MAX_SATELLITES = 24
+_MAX_ORBIT_STREAMS = 32
 
 # 用户可见的服务名与状态文案（不暴露底层配置或运行错误原文）。
 _SERVICE_NAMES = {
@@ -62,7 +67,21 @@ _SERVICE_NAMES = {
     'deepseek': 'DeepSeek',
     'openclaw': 'OpenClaw',
     'local': '本地服务',
+    'hub': 'CrewDeck 工作台',
 }
+_PLANET_ORDER = (
+    'agy', 'pi', 'codex', 'claude', 'workbuddy', 'kimi',
+    'droid', 'glm', 'deepseek', 'openclaw', 'muse', 'local',
+)
+_PLANET_SHORT_LABELS = {
+    'agy': 'AGY', 'pi': 'Pi', 'codex': 'Codex', 'claude': 'Claude',
+    'workbuddy': 'WB', 'kimi': 'Kimi', 'droid': 'Droid', 'glm': 'GLM',
+    'deepseek': 'DS', 'openclaw': 'OC', 'muse': 'Muse', 'local': '本地', 'hub': 'Hub',
+}
+_TERMINAL_SUBAGENT_STATUSES = frozenset({
+    'done', 'completed', 'success', 'succeeded', 'failed', 'error',
+    'cancelled', 'canceled', 'interrupted',
+})
 _RELAY_EVENT_LABELS = {
     'triggered': '接力已触发', 'failed': '接力失败', 'blocked': '接力已阻断',
 }
@@ -262,6 +281,57 @@ def _event_title(title: Any) -> str:
     return truncate_text(str(title or '').replace('引擎', '服务'), 80) or '(未命名会话)'
 
 
+def _normalize_cli_key(raw: Any) -> str:
+    """将历史 harness/engine 名称稳定归一到配额服务键，未知值回退 hub。"""
+    key = str(raw or '').strip().lower().replace(' ', '-')
+    if key in _SERVICE_NAMES:
+        return key
+    compact = re.sub(r'[^a-z0-9]+', '', key)
+    aliases = (
+        ('agy', ('agysdk', 'antigravity')),
+        ('workbuddy', ('workbuddycli',)),
+        ('openclaw', ('openclawcli',)),
+        ('deepseek', ('deepseekcoder',)),
+        ('claude', ('claudecode', 'anthropic')),
+        ('codex', ('openai', 'codexcli', 'gpt')),
+        ('pi', ('piagent', 'picodingagent', 'pie', 'pir',)),
+        ('kimi', ('kimicode', 'moonshot')),
+        ('droid', ('factorydroid', 'factory')),
+        ('glm', ('zhipu', 'chatglm')),
+        ('muse', ('metamuse',)),
+    )
+    for canonical, prefixes in aliases:
+        if compact.startswith(prefixes):
+            return canonical
+    # 带版本/渠道后缀的名称（如 pi_agent、6.2astra）按已知品牌词归一。
+    for token, canonical in (
+        ('codex', 'codex'), ('claude', 'claude'), ('workbuddy', 'workbuddy'),
+        ('openclaw', 'openclaw'), ('deepseek', 'deepseek'), ('factory', 'droid'),
+        ('droid', 'droid'), ('moonshot', 'kimi'), ('kimi', 'kimi'),
+        ('antigravity', 'agy'), ('picodingagent', 'pi'), ('piagent', 'pi'),
+        ('metamuse', 'muse'), ('chatglm', 'glm'), ('zhipu', 'glm'),
+    ):
+        if token in compact:
+            return canonical
+    if compact in ('62astra', 'gpt52', 'gpt5', 'openai'):
+        return 'codex'
+    return 'hub'
+
+
+_SECRET_TEXT_RE = re.compile(
+    r'(?i)(?:bearer\s+)[a-z0-9._~+/=-]+|\bsk-[a-z0-9_-]{4,}|'
+    r'\b(?:api[_-]?key|access[_-]?token|token|password|secret)\s*[:=]\s*[^\s,;]+|'
+    r'[a-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+|'
+    r'(?:^|\s)(?:~?/|[a-z]:\\|\\)[^\s]*'
+)
+
+
+def _sanitize_preview(raw: Any, limit: int = 120) -> str:
+    """活动/摘要轻量脱敏：屏蔽凭据、邮箱与路径，再压平截断。"""
+    text = _SECRET_TEXT_RE.sub('[已脱敏]', str(raw or ''))
+    return truncate_text(text.replace('引擎', '服务'), limit)
+
+
 def _service_name(raw: Any) -> str:
     """把内部服务标识转换为简洁的中文展示名。"""
     key = str(raw or '').strip().lower()
@@ -270,6 +340,7 @@ def _service_name(raw: Any) -> str:
     if key.startswith('custom_'):
         return '自定义服务'
     return '当前服务'
+
 
 
 def _duration_text(duration_ms: int) -> str:
@@ -661,6 +732,276 @@ async def _pull_multi_account_quotas(
     return results
 
 
+def _safe_subagent_metadata(run: dict) -> dict:
+    """子代理安全白名单；运行中与终态回执共用，不复制正文或路径。"""
+    return {
+        'parent_run_id': str(run.get('parent_run_id') or ''),
+        'root_run_id': str(run.get('root_run_id') or ''),
+        'resumed_from_run_id': str(run.get('resumed_from_run_id') or ''),
+        'task_kind': str(run.get('task_kind') or ''),
+        'created_at': _as_float(run.get('created_at')),
+        'finished_at': _as_float(run.get('finished_at')),
+        'changed_files_count': _as_int(run.get('changed_files_count'), len(_parse_json_list(run.get('changed_files_json')))),
+        'activity_text': _sanitize_preview(run.get('activity_text') or run.get('last_tool_summary'), 120),
+        'engine_key': _normalize_cli_key(run.get('harness') or run.get('harness_name') or run.get('engine')),
+    }
+
+
+def _recent_terminal_subagents(db: Any, active_threads: list[dict], now: float) -> list[dict]:
+    """只读获取最近一分钟终态子代理；db 无专用查询时回退会话树，再回退空。"""
+    since = now - _RECENT_TERMINAL_SUBAGENT_WINDOW_SEC
+    candidates: list[Any] = []
+    query = getattr(db, 'list_recent_terminal_subagent_runs', None)
+    if callable(query):
+        try:
+            candidates = list(query(since=since, limit=200) or [])
+        except Exception:
+            candidates = []
+    tree_fn = getattr(db, 'list_thread_subagent_tree', None)
+    if callable(tree_fn):
+        for entry in active_threads:
+            try:
+                nodes = (tree_fn(entry['id']) or {}).get('nodes', {}).values()
+                # 真实 db 谱系节点不含 thread_id；必须补当前会话归属供回执路由使用。
+                candidates.extend(
+                    dict(node, thread_id=node.get('thread_id') or entry['id'])
+                    for node in nodes if isinstance(node, dict)
+                )
+            except Exception:
+                continue
+    out: list[dict] = []
+    seen: set[str] = set()
+    for run in candidates:
+        if not isinstance(run, dict):
+            continue
+        run_id = str(run.get('id') or '')
+        status = str(run.get('status') or '').lower()
+        finished_at = _as_float(run.get('finished_at'))
+        if not run_id or run_id in seen or status not in _TERMINAL_SUBAGENT_STATUSES:
+            continue
+        if not since <= finished_at <= now:
+            continue
+        seen.add(run_id)
+        safe = _safe_subagent_metadata(run)
+        safe.update({
+            'id': run_id, 'thread_id': str(run.get('thread_id') or ''),
+            'harness': str(run.get('harness') or run.get('harness_name') or ''),
+            'model': _sanitize_preview(run.get('model'), 80), 'status': status,
+            'round_index': _as_int(run.get('round_index')), 'max_rounds': _as_int(run.get('max_rounds')),
+            'task_preview': _sanitize_preview(run.get('task_preview') or run.get('task'), 90),
+            'tool_count': _as_int(run.get('tool_count')), 'duration_ms': _as_int(run.get('duration_ms')),
+            'updated_at': finished_at,
+        })
+        out.append(safe)
+    out.sort(key=lambda item: (-item['finished_at'], item['id']))
+    return out
+
+
+def _quota_level(pct: int | None) -> str:
+    return 'none' if pct is None else ('low' if pct <= 10 else ('warn' if pct <= 30 else 'ok'))
+
+
+def _build_orbit_galaxy(
+    active_threads: list[dict], recent_terminals: list[dict], quotas: list[dict],
+    relays: list[dict], relay_links: list[dict], alerts: list[dict],
+    thread_map: dict[str, dict], now: float,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """根据真实运行、终态回执、接力与提醒元数据构建多 CLI 星系。"""
+    thread_sats: dict[str, dict] = {}
+    satellites: list[dict] = []
+
+    def add_sat(sat: dict) -> None:
+        if len(satellites) < _MAX_SATELLITES:
+            satellites.append(sat)
+            if sat['kind'] == 'thread':
+                thread_sats[sat['thread_id']] = sat
+
+    def base_sat(sid: str, kind: str, label: str, engine: str, thread_id: str,
+                 model: str, status: str, alert: bool, created: float, updated: float,
+                 finished: float = 0.0, elapsed: int = 0, duration: int = 0) -> dict:
+        return {
+            'id': sid, 'kind': kind, 'planet_id': f'planet:{engine}', 'parent_planet_id': '',
+            'parent_sat_id': '', 'thread_id': thread_id, 'run_id': '',
+            'label': _sanitize_preview(label, 90), 'engine': engine,
+            'model': _sanitize_preview(model, 80), 'status': status, 'task_kind': '',
+            'round_index': 0, 'max_rounds': 0, 'is_rework': False,
+            'is_recent_terminal': False, 'alert': alert, 'tool_count': 0,
+            'changed_files_count': 0, 'elapsed_sec': elapsed, 'duration_ms': duration,
+            'activity_text': '', 'created_at': created, 'updated_at': updated, 'finished_at': finished,
+        }
+
+    for entry in active_threads:
+        tid = entry['id']
+        engine = _normalize_cli_key(_thread_engine(thread_map.get(tid, {})) or entry['engine'])
+        add_sat(base_sat(
+            f'sat:thread:{tid}', 'thread', entry['title'] or '(未命名会话)', engine, tid,
+            entry['model'], entry['status'], bool(entry['awaiting_input'] or entry['needs_confirm']),
+            _as_float(entry.get('last_started_at')), _as_float(entry.get('updated_at')),
+            elapsed=entry['elapsed_sec']))
+
+    running_subs = [(entry, sub) for entry in active_threads for sub in entry['subagents']
+                    if str(sub.get('status') or '').lower() == 'running']
+    terminal_subs = [(entry, run) for run in recent_terminals for entry in active_threads
+                     if entry['id'] == run.get('thread_id')]
+    terminal_subs.extend(({}, run) for run in recent_terminals
+                         if not any(run['id'] == sub['id'] for _, sub in terminal_subs))
+    all_subs = [*running_subs, *terminal_subs]
+    run_planets = {str(sub.get('id')): _normalize_cli_key(
+        sub.get('engine_key') or sub.get('harness') or sub.get('harness_name')) for _, sub in all_subs}
+    for entry, sub in all_subs:
+        run_id = str(sub.get('id') or '')
+        if not run_id:
+            continue
+        engine = _normalize_cli_key(sub.get('engine_key') or sub.get('harness') or sub.get('harness_name'))
+        tid = str(sub.get('thread_id') or entry.get('id') or '')
+        terminal = str(sub.get('status') or '').lower() != 'running'
+        parent_thread = thread_sats.get(tid)
+        parent_run = next((s for s in satellites if s['run_id'] == sub.get('parent_run_id')), None)
+        parent_sat = parent_run or parent_thread
+        parent_engine = parent_sat['engine'] if parent_sat else run_planets.get(
+            str(sub.get('parent_run_id') or ''), _normalize_cli_key(_thread_engine(thread_map.get(tid, {}))))
+        finished = _as_float(sub.get('finished_at'))
+        duration = _as_int(sub.get('duration_ms'))
+        sat = base_sat(
+            f'sat:sub:{run_id}', 'review_subagent' if sub.get('task_kind') == 'review' and not terminal else 'subagent',
+            sub.get('task_preview') or _service_name(engine), engine, tid, sub.get('model'),
+            str(sub.get('status') or ''), False, _as_float(sub.get('created_at')),
+            _as_float(sub.get('updated_at')), finished,
+            duration // 1000 if terminal else _as_int(max(0.0, now - _as_float(sub.get('created_at'), now))), duration)
+        sat.update({
+            'parent_planet_id': f'planet:{parent_engine}',
+            'parent_sat_id': parent_sat['id'] if parent_sat else '',
+            'run_id': run_id, 'task_kind': str(sub.get('task_kind') or ''),
+            'round_index': _as_int(sub.get('round_index')), 'max_rounds': _as_int(sub.get('max_rounds')),
+            'is_rework': _as_int(sub.get('round_index')) > 1 or bool(sub.get('resumed_from_run_id')),
+            'is_recent_terminal': terminal, 'tool_count': _as_int(sub.get('tool_count')),
+            'changed_files_count': _as_int(sub.get('changed_files_count')),
+            'activity_text': _sanitize_preview(sub.get('activity_text'), 120),
+        })
+        add_sat(sat)
+
+    relay_engines: set[str] = set()
+    for link in relay_links:
+        for tid in (link.get('from_id'), link.get('to_id')):
+            row = thread_map.get(str(tid), {})
+            if row:
+                relay_engines.add(_normalize_cli_key(_thread_engine(row)))
+    quota_map = {_normalize_cli_key(q.get('engine')): q for q in quotas}
+    candidates = {sat['engine'] for sat in satellites} | relay_engines
+    # 终态回执的父会话可能已不活跃：父主星仍是真实光流端点，必须参与候选。
+    candidates.update(sat['parent_planet_id'].removeprefix('planet:') for sat in satellites
+                       if sat['parent_planet_id'])
+    candidates.update(_normalize_cli_key(q.get('engine')) for q in quotas if q.get('logged_in'))
+    if len(candidates) > 1:
+        candidates.discard('hub')
+    if not candidates:
+        candidates.add('hub')
+
+    planets: list[dict] = []
+    for engine in candidates:
+        entries = [t for t in active_threads if _normalize_cli_key(t['engine']) == engine]
+        running = sum(1 for t in entries if t['running'])
+        subs = [sub for _, sub in running_subs if _normalize_cli_key(sub.get('engine_key') or sub.get('harness')) == engine]
+        returns = sum(1 for _, sub in terminal_subs if sub['engine_key'] == engine)
+        entry_ids = {t['id'] for t in entries}
+        alert_count = sum(1 for a in alerts if str(a.get('thread_id') or '') in entry_ids)
+        has_relay = engine in relay_engines
+        reviewing = any(sub.get('task_kind') == 'review' for sub in subs)
+        quota = quota_map.get(engine, {})
+        pct = quota.get('pool_remaining_pct')
+        if pct is None:
+            pct = quota.get('primary_remaining_pct')
+        models: list[str] = []
+        for raw in [*(t.get('model') for t in entries), *(s.get('model') for s in subs)]:
+            model = _sanitize_preview(raw, 32)
+            if model and model not in models:
+                models.append(model)
+            if len(models) == 2:
+                break
+        group = 0 if running or subs else (1 if returns or has_relay or alert_count else 2)
+        state = 'alert' if alert_count else ('reviewing' if reviewing else ('busy' if running or subs else ('returning' if returns else 'idle')))
+        role = ('主审中枢' if running else ('子代理执行' if subs else (
+            '盲审验真' if reviewing else ('协同中' if has_relay else ('回执返回' if returns else ('待确认' if alert_count else '待命'))))))
+        planets.append({
+            'id': f'planet:{engine}', 'engine': engine, 'label': _SERVICE_NAMES[engine],
+            'short_label': _PLANET_SHORT_LABELS[engine], 'state': state,
+            'active_threads': len(entries), 'running_subagents': len(subs), 'recent_returns': returns,
+            'alert_count': alert_count, 'quota_pct': pct, 'quota_level': _quota_level(pct),
+            'account_count': _as_int(quota.get('account_count')), 'role_hint': role,
+            'models': models, '_group': group,
+        })
+    order = {key: index for index, key in enumerate(_PLANET_ORDER)}
+    planets.sort(key=lambda p: (p['_group'], order.get(p['engine'], 99), p['engine']))
+    planets = planets[:_MAX_PLANETS]
+    for planet in planets:
+        planet.pop('_group', None)
+    planet_ids = {p['id'] for p in planets}
+    satellites = [sat for sat in satellites if sat['planet_id'] in planet_ids]
+    sat_ids = {sat['id'] for sat in satellites}
+    for sat in satellites:
+        if sat['parent_sat_id'] not in sat_ids:
+            sat['parent_sat_id'] = ''
+
+    streams: list[dict] = []
+    stream_ids: set[str] = set()
+
+    def add_stream(sid: str, source: str, target: str, kind: str, label: str, active: bool,
+                   ts: float, thread_id: str = '', run_id: str = '', via: str = '', round_index: int = 0) -> None:
+        if (sid in stream_ids or source == target or len(streams) >= _MAX_ORBIT_STREAMS
+                or source not in planet_ids | sat_ids or target not in planet_ids | sat_ids):
+            return
+        source_planet = source if source.startswith('planet:') else next(
+            (s['planet_id'] for s in satellites if s['id'] == source), '')
+        target_planet = target if target.startswith('planet:') else next(
+            (s['planet_id'] for s in satellites if s['id'] == target), '')
+        stream_ids.add(sid)
+        streams.append({
+            'id': sid, 'from_id': source, 'to_id': target, 'via_sat_id': via,
+            'same_planet': bool(source_planet and source_planet == target_planet),
+            'kind': kind, 'label': label, 'active': active, 'round_index': round_index,
+            'ts': ts, 'thread_id': thread_id, 'run_id': run_id,
+        })
+
+    for sat in satellites:
+        if not sat['run_id']:
+            continue
+        parent_planet = sat['parent_planet_id']
+        same = sat['planet_id'] == parent_planet
+        ts = sat['finished_at'] or sat['updated_at'] or sat['created_at'] or now
+        if sat['is_recent_terminal']:
+            kind = 'return' if sat['status'] in ('done', 'completed', 'success', 'succeeded') else 'failed'
+            add_stream(f"stream:{kind}:{sat['run_id']}", sat['id'] if same else sat['planet_id'],
+                       parent_planet, kind, '交卷回执' if kind == 'return' else '异常回执', False, ts,
+                       sat['thread_id'], sat['run_id'], sat['id'], sat['round_index'])
+        else:
+            kind = 'review' if sat['task_kind'] == 'review' else ('rework' if sat['is_rework'] else 'dispatch')
+            label = {'review': '只读盲审', 'rework': '打回重做', 'dispatch': '派单执行'}[kind]
+            add_stream(f"stream:{kind}:{sat['run_id']}", parent_planet, sat['id'] if same else sat['planet_id'],
+                       kind, label, True, ts, sat['thread_id'], sat['run_id'], sat['id'], sat['round_index'])
+
+    for link in relay_links:
+        source_sat, target_sat = f"sat:thread:{link['from_id']}", f"sat:thread:{link['to_id']}"
+        source_thread, target_thread = thread_sats.get(link['from_id']), thread_sats.get(link['to_id'])
+        same = bool(source_thread and target_thread and source_thread['engine'] == target_thread['engine']
+                    and source_sat in sat_ids and target_sat in sat_ids)
+        source = source_sat if same else f"planet:{_normalize_cli_key(_thread_engine(thread_map.get(link['from_id'], {})))}"
+        target = target_sat if same else f"planet:{_normalize_cli_key(_thread_engine(thread_map.get(link['to_id'], {})))}"
+        relay = next((r for r in relays if str(r.get('id')) == str(link.get('id'))), {})
+        add_stream(f"stream:relay:{link.get('id')}:{link['from_id']}:{link['to_id']}", source, target,
+                   'relay', '跨会话接力', str(relay.get('status') or '') != 'waiting',
+                   _as_float(relay.get('updated_at')), str(link['to_id']))
+
+    for alert in alerts:
+        tid = str(alert.get('thread_id') or '')
+        planet_id = f"planet:{_normalize_cli_key(_thread_engine(thread_map.get(tid, {})))}"
+        source = f'sat:thread:{tid}'
+        if planet_id not in planet_ids or source not in sat_ids:
+            continue
+        add_stream(f"stream:alert:{alert.get('id')}", source, planet_id, 'alert', '待确认提醒', True,
+                   _as_float(alert.get('created_at')), tid)
+    return planets, satellites, streams
+
+
 # ---------------------------------------------------------------------------
 # 快照聚合
 # ---------------------------------------------------------------------------
@@ -729,17 +1070,19 @@ async def build_monitor_snapshot(
         for run in runs[:_MAX_SUBAGENTS_PER_THREAD]:
             if not isinstance(run, dict):
                 continue
+            safe = _safe_subagent_metadata(run)
             out.append({
                 'id': str(run.get('id') or ''),
                 'harness': str(run.get('harness') or run.get('harness_name') or ''),
-                'model': str(run.get('model') or ''),
+                'model': _sanitize_preview(run.get('model'), 80),
                 'status': str(run.get('status') or ''),
                 'round_index': _as_int(run.get('round_index')),
                 'max_rounds': _as_int(run.get('max_rounds')),
-                'task_preview': truncate_text(run.get('task') or run.get('task_preview') or '', 90),
+                'task_preview': _sanitize_preview(run.get('task') or run.get('task_preview'), 90),
                 'tool_count': _as_int(run.get('tool_count')),
                 'duration_ms': _as_int(run.get('duration_ms')),
                 'updated_at': _as_float(run.get('updated_at')),
+                **safe,
             })
         return out
 
@@ -771,6 +1114,9 @@ async def build_monitor_snapshot(
             'current_tool': truncate_text(row.get('current_tool') or '', 120),
             'subagents': subagents,
         })
+
+    # ---- 最近 60 秒终态子代理（独立安全字段，不混入运行中列表） ----
+    recent_terminal_subagents = _recent_terminal_subagents(db, active_threads, now)
 
     # ---- 接力规则 ----
     relay_rows: list[dict] = []
@@ -1101,6 +1447,10 @@ async def build_monitor_snapshot(
     awaiting_alert_count = awaiting_count
     keeper_count = waiting_relays_count
 
+    planets, satellites, streams = _build_orbit_galaxy(
+        active_threads, recent_terminal_subagents, quotas, relays_out, relay_links,
+        alerts, thread_map, now,
+    )
     orbit = {
         'core': {
             'label': 'CrewDeck 主审',
@@ -1136,6 +1486,9 @@ async def build_monitor_snapshot(
                 'alert': approval_pending_count > 0,
             },
         ],
+        'planets': planets,
+        'satellites': satellites,
+        'streams': streams,
     }
 
     return {

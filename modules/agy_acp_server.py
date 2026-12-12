@@ -348,12 +348,33 @@ async def _run_pooled(*, pool, key, open_connection, run, acc, control, register
 
 
 class _AgyConnection(_StdioConnection):
+    # 类级默认值兼容测试或旧调用方绕过 __init__ 构造的连接对象。
+    permission = 'auto'
+    allow_elicitation = False
+    capabilities = {}
+    session_id = None
+    session_title = ''
+    system_rules_native = False
+    system_prompt_append_supported = False
+    applied_system_rules = ''
+    _pending_system_rules = ''
+    available_commands = ()
+    slash_key = None
+    config_options = {}
+    _applied_mode = None
+    _applied_model = None
+    _applied_effort = None
+
     def __init__(self, proc, permission):
         super().__init__(proc)
         self.permission = permission
         self.allow_elicitation = False
         self.capabilities = {}
         self.session_id = None
+        self.session_title = ''
+        self.system_rules_native = False
+        self.applied_system_rules = ''
+        self._pending_system_rules = ''
         self.available_commands: list[dict] = []
         self.slash_key = None
         self.config_options = {}
@@ -402,8 +423,8 @@ class _AgyConnection(_StdioConnection):
             if isinstance(update, dict) and update.get('sessionUpdate') == 'available_commands_update':
                 commands = update.get('availableCommands')
                 self.available_commands = commands if isinstance(commands, list) else []
-                if self.slash_key is not None:
-                    slash_commands.record_upstream(self.slash_key, self.available_commands)
+                if getattr(self, 'slash_key', None) is not None:
+                    slash_commands.record_upstream(self.slash_key, getattr(self, 'available_commands', ()))
             elif (params.get('sessionId') == self.session_id and isinstance(update, dict)
                     and update.get('sessionUpdate') == 'config_option_update'):
                 self.update_options(update)
@@ -419,22 +440,42 @@ class _AgyConnection(_StdioConnection):
         # 顺带记录上游实报的思考档位，不改变原有 ACP 调用链路。
         _remember_thought_levels(self.config_options)
 
-    async def bind(self, workspace, resume, model, effort):
+    async def bind(self, workspace, resume, model, effort, system_rules=''):
         # 同一进程已绑定会话时直接沿用，避免重复加载历史及重设服务端状态。
         if not resume or self.session_id != resume:
             caps = self.capabilities.get('sessionCapabilities') or {}
             if self.session_id and 'close' in caps:
                 await self.call('session/close', sessionId=self.session_id)
             params = dict(cwd=workspace, mcpServers=[])
+            native_append = bool(system_rules and (getattr(self, 'system_prompt_append_supported', False)
+                or (self.capabilities.get('_meta') or {}).get('antigravity', {}).get('systemPrompt', {}).get('append')))
+            if native_append:
+                params['_meta'] = {'antigravity': {'systemPrompt': {'append': system_rules}}}
+
+            async def bind_call(method, **values):
+                nonlocal native_append
+                try:
+                    return await self.call(method, **values)
+                except _ProtocolError:
+                    if not native_append:
+                        raise
+                    # 能力声明可能来自不同版本；失败时安全退回用户消息前的独立规则段。
+                    native_append = False
+                    self.system_rules_native = False
+                    values.pop('_meta', None)
+                    return await self.call(method, **values)
+
             if resume:
                 try:
-                    state = await self.call('session/resume', sessionId=resume, **params)
+                    state = await bind_call('session/resume', sessionId=resume, **params)
                 except _ProtocolError as exc:
                     if exc.code is None or not (self.capabilities.get('loadSession') or 'load' in caps):
                         raise
-                    state = await self.call('session/load', sessionId=resume, **params)
+                    state = await bind_call('session/load', sessionId=resume, **params)
             else:
-                state = await self.call('session/new', **params)
+                state = await bind_call('session/new', **params)
+            self.system_rules_native = native_append
+            self.applied_system_rules = system_rules if native_append else ''
             self.session_id = state.get('sessionId') or resume
             if not self.session_id or (resume and self.session_id != resume):
                 raise _ProtocolError('AGY 返回的会话与本轮不一致')
@@ -444,8 +485,15 @@ class _AgyConnection(_StdioConnection):
             self._applied_mode = None
             self._applied_model = None
             self._applied_effort = None
-        if self.slash_key is not None:
-            slash_commands.record_upstream(self.slash_key, self.available_commands)
+        if self.session_id == resume and resume and system_rules:
+            native_append = bool(getattr(self, 'system_prompt_append_supported', False)
+                or (self.capabilities.get('_meta') or {}).get('antigravity', {}).get('systemPrompt', {}).get('append'))
+            self.system_rules_native = native_append
+            if native_append:
+                # 同会话规则变化按协议在 prompt 上追加，避免重新加载历史。
+                self.applied_system_rules = ''
+        if getattr(self, 'slash_key', None) is not None:
+            slash_commands.record_upstream(self.slash_key, getattr(self, 'available_commands', ()))
         # 既有契约要求每轮绑定都显式同步权限模式，不能按缓存跳过。
         await self.call('session/set_mode', sessionId=self.session_id, modeId=self.permission)
         self._applied_mode = self.permission
@@ -476,7 +524,12 @@ class _AgyConnection(_StdioConnection):
         blocks = [dict(type='text', text=_attachment_text(text, attachments, include_images=not image))]
         if image:
             blocks.extend(_image_blocks(workspace, attachments))
-        return self.request('session/prompt', sessionId=self.session_id, prompt=blocks)
+        values = dict(sessionId=self.session_id, prompt=blocks)
+        if (self.system_rules_native and self.applied_system_rules != self._pending_system_rules
+                and self._pending_system_rules):
+            values['_meta'] = {'antigravity': {'systemPrompt': {
+                'append': self._pending_system_rules}}}
+        return self.request('session/prompt', **values)
 
 
 _POOL = _IdlePool(_POOL_MAX_IDLE, _POOL_IDLE_SECONDS)
@@ -532,8 +585,18 @@ _AGY_TOOL_METADATA_KEYS = (
 )
 
 
-def _feed_update(acc, update):
+def _feed_update(acc, update, on_title=None):
     kind = update.get('sessionUpdate')
+    if kind == 'session_info_update':
+        from .thread_titles import is_polluted_native_title
+        raw = update.get('title')
+        if isinstance(raw, str) and raw.strip() and not is_polluted_native_title(raw):
+            acc.native_title = raw.strip()
+            acc.native_title_received = True
+            if callable(on_title):
+                on_title(raw)
+            return True
+        return False
     if kind in ('agent_message_chunk', 'agent_thought_chunk'):
         block = update.get('content') or {}
         text = block.get('text') if block.get('type') == 'text' else None
@@ -610,7 +673,7 @@ def _callable_flag(callback):
         return False
 
 
-async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress, *, stop_event=None, home_dir=None,
+async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress, *, stop_event=None, home_dir=None, on_title=None,
                       silence_warn_sec=300.0, silence_cancel_sec=900.0, silence_drain_cancel_sec=300.0,
                       silence_poll_sec=5.0, has_active_subagents=None, is_draining=None):
     # 只有显式提供提问回调且控制对象支持挂起时，才启用原生表单交互。
@@ -644,7 +707,7 @@ async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progre
     try:
         return await _run_prompt_loop(
             conn, workspace, prompt, attachments, control, acc, progress,
-            stop_event=stop_event, home_dir=home_dir, start_question=start_question,
+            stop_event=stop_event, home_dir=home_dir, start_question=start_question, on_title=on_title,
             pending_questions=pending_questions,
             silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
             silence_drain_cancel_sec=silence_drain_cancel_sec, silence_poll_sec=silence_poll_sec,
@@ -666,7 +729,7 @@ async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progre
 async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, progress, *,
                            stop_event, home_dir, start_question, pending_questions=(),
                            silence_warn_sec=300.0, silence_cancel_sec=900.0, silence_drain_cancel_sec=300.0,
-                           silence_poll_sec=5.0, has_active_subagents=None, is_draining=None):
+                           silence_poll_sec=5.0, has_active_subagents=None, is_draining=None, on_title=None):
     loop = asyncio.get_running_loop()
     active_prompt_id = conn.prompt(prompt, workspace, attachments)
     superseded_ids, steer_items = {}, {}
@@ -702,6 +765,16 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
             warned_at_idle = None
             _clear_silence_warning()
 
+    def apply_title(update):
+        from .thread_titles import is_polluted_native_title
+        raw = update.get('title')
+        if isinstance(raw, str) and raw.strip() and not is_polluted_native_title(raw):
+            conn.session_title = raw.strip()
+            acc.native_title = raw.strip()
+            acc.native_title_received = True
+            if callable(on_title):
+                on_title(raw)
+
     async def _drain_terminal_frames(deadline):
         # 自动收尾前短暂排空结束帧：读到本 prompt 的响应或到时即停，绝不死等。
         while True:
@@ -718,6 +791,8 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
                 params = frame.get('params')
                 update = params.get('update') if isinstance(params, dict) else None
                 if isinstance(update, dict):
+                    if update.get('sessionUpdate') == 'session_info_update':
+                        apply_title(update)
                     _feed_update(acc, update)
 
     def dispatch():
@@ -800,6 +875,8 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
                 continue
             update = params.get('update')
             if params.get('sessionId') == conn.session_id and isinstance(update, dict):
+                if update.get('sessionUpdate') == 'session_info_update':
+                    apply_title(update)
                 if update.get('sessionUpdate') == 'config_option_update':
                     entries = _config_entries(update)
                     thinking = _thought_level_option(entries)
@@ -906,7 +983,7 @@ async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, 
                              resume, attachments, control, acc, progress, register, reuse_pool=False,
                              stop_event=None, silence_warn_sec=300.0, silence_cancel_sec=900.0,
                              silence_drain_cancel_sec=300.0, silence_poll_sec=5.0,
-                             has_active_subagents=None, is_draining=None):
+                             has_active_subagents=None, is_draining=None, system_rules='', on_title=None):
     """执行一轮 AGY ACP 会话，支持原生移交、恢复和进程复用。"""
     mode = 'plan' if permission == 'plan' else 'auto'
 
@@ -917,6 +994,7 @@ async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, 
         return conn
 
     async def run(conn, borrowed):
+        nonlocal prompt
         try:
             if not borrowed:
                 reply = await conn.call('initialize', protocolVersion=1,
@@ -925,10 +1003,28 @@ async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, 
                 if reply.get('protocolVersion') != 1:
                     raise _ProtocolError('AGY ACP 协议版本不兼容')
                 conn.capabilities = reply.get('agentCapabilities') or {}
-            await conn.bind(str(workspace), resume, model, effort)
+                # 兼容 append 能力放在 initialize 顶层 _meta 的 CLI 版本。
+                if isinstance(reply.get('_meta'), dict):
+                    conn.system_prompt_append_supported = bool((reply.get('_meta') or {}).get(
+                        'antigravity', {}).get('systemPrompt', {}).get('append'))
+                    conn.capabilities = {**conn.capabilities, '_meta': reply['_meta']}
+            conn._pending_system_rules = system_rules
+            if system_rules:
+                await conn.bind(str(workspace), resume, model, effort, system_rules=system_rules)
+            else:
+                await conn.bind(str(workspace), resume, model, effort)
+            conn.applied_system_rules = system_rules if conn.system_rules_native else ''
         except _IO_ERRORS as exc:
             raise _SetupFailed(_error_text(exc)) from exc
         acc.session_id = conn.session_id
+        if conn.session_title:
+            acc.native_title = conn.session_title
+            acc.native_title_received = True
+            if callable(on_title):
+                on_title(conn.session_title)
+        if system_rules and not conn.system_rules_native:
+            # 未声明 append 能力或上游拒绝时，规则仍以独立段包裹，不散落在用户首句各处。
+            prompt = f'<workspace-rules>\n{system_rules}\n</workspace-rules>\n\n' + prompt
         active_model = model or conn.config_options.get('model', {}).get('currentValue')
         if not model:
             thinking = _thought_level_option(conn.config_options)
@@ -943,7 +1039,7 @@ async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, 
             acc.mark_prompt_dispatched()
         progress()
         return await _run_prompt(conn, workspace, prompt, attachments, control, acc, progress,
-                                 stop_event=stop_event, home_dir=env.get('HOME'),
+                                 stop_event=stop_event, home_dir=env.get('HOME'), on_title=on_title,
                                  silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
                                  silence_drain_cancel_sec=silence_drain_cancel_sec,
                                  silence_poll_sec=silence_poll_sec,

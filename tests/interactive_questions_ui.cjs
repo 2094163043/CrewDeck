@@ -198,6 +198,7 @@ class FakeElement {
   }
   focus() {
     if (this.ownerDocument) this.ownerDocument.activeElement = this;
+    this.dispatchEvent(new FakeEvent('focus'));
   }
   setSelectionRange(start, end) {
     this.selectionStart = start;
@@ -359,7 +360,7 @@ function multiThread() {
   };
 }
 
-function boot() {
+function boot(options = {}) {
   const document = new FakeDocument();
   const composerInner = document.createElement('div');
   composerInner.className = 'composer-inner';
@@ -369,13 +370,42 @@ function boot() {
   document.body.appendChild(composerInner);
   const window = new FakeWindow(document);
   document.defaultView = window;
+  const timers = new Map();
+  const timerDelays = [];
+  let timerSequence = 0;
+  let clock = 0;
+  const scheduleTimer = (callback, delay = 0) => {
+    const id = ++timerSequence;
+    const wait = Math.max(0, Number(delay) || 0);
+    timers.set(id, {callback, at: clock + wait});
+    timerDelays.push(wait);
+    return id;
+  };
+  const cancelTimer = id => timers.delete(id);
+  const advanceTime = milliseconds => {
+    const target = clock + Math.max(0, Number(milliseconds) || 0);
+    while (true) {
+      const due = [...timers.entries()]
+        .filter(([, timer]) => timer.at <= target)
+        .sort((first, second) => first[1].at - second[1].at || first[0] - second[0])[0];
+      if (!due) break;
+      const [id, timer] = due;
+      timers.delete(id);
+      clock = timer.at;
+      timer.callback();
+    }
+    clock = target;
+  };
+  window.setTimeout = scheduleTimer;
+  window.clearTimeout = cancelTimer;
+  window.matchMedia = () => ({matches: Boolean(options.reducedMotion), addEventListener() {}});
 
   const calls = [];
   const toasts = [];
   let activeThreadId = 'thread-a';
   let submitHandler = async () => {};
   let skipHandler = async () => {};
-  const sandbox = { window, document, console, setTimeout, clearTimeout };
+  const sandbox = { window, document, console, setTimeout: scheduleTimer, clearTimeout: cancelTimer };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(SOURCE, sandbox, { filename: '89_interactive_questions.js' });
@@ -402,6 +432,9 @@ function boot() {
     island,
     calls,
     toasts,
+    advanceTime,
+    timerDelays,
+    pendingTimers: () => timers.size,
     setSubmitHandler(handler) { submitHandler = handler; },
     setSkipHandler(handler) { skipHandler = handler; },
     setActiveThreadId(value) { activeThreadId = value; },
@@ -454,6 +487,12 @@ async function testApiMountAndStyle() {
   assert.match(css, /\.iq-option/);
   assert.match(css, /\.iq-other-row/);
   assert.match(css, /\.iq-footer/);
+  assert.match(css, /\.iq-collapse-btn\{[^}]*min-height:\s*36px/);
+  assert.match(css, /\.iq-dock\.is-collapsed \.iq-body[^}]*display:\s*none/);
+  assert.match(css, /max-height:\s*clamp\(150px,30vh,300px\)/);
+  assert.match(css, /max-height:\s*clamp\(140px,28vh,260px\)/);
+  assert.match(css, /max-height:\s*clamp\(140px,28vh,250px\)/);
+  assert.match(css, /@keyframes iq-dock-collapse-in/);
   assert.match(css, /prefers-reduced-motion/);
   assert.match(css, /font-size:\s*16px/);
   assert.match(css, /min-height:\s*40px/);
@@ -628,6 +667,250 @@ async function testNormalizedBackendContract() {
     },
     note: '',
   });
+}
+
+function autoAdvanceThread() {
+  return {
+    id: 'thread-a',
+    pending_question: {
+      id: 'pq-auto-advance',
+      title: '多题自动切题验收',
+      questions: [
+        {id: 'auto-one', title: '自动第一题', type: 'single', required: true,
+          options: [{value: 'auto-a', label: '选项甲'}, {value: 'auto-b', label: '选项乙'}]},
+        {id: 'auto-two', title: '自动第二题', type: 'single', required: true,
+          options: [{value: 'next-a', label: '下一题甲'}, {value: 'next-b', label: '下一题乙'}]},
+        {id: 'auto-three', title: '自动第三题', input_kind: 'confirm', required: true, options: []},
+      ],
+    },
+  };
+}
+
+async function testAutoAdvancePositiveAndBoundaries() {
+  for (const trigger of ['click', 'digit']) {
+    const app = boot();
+    app.api.sync(autoAdvanceThread());
+    if (trigger === 'click') optionsOf(app)[0].click();
+    else {
+      app.document.body.focus();
+      assert.equal(press(app.document.body, {key: '1'}).defaultPrevented, true);
+    }
+    assert.deepEqual(app.timerDelays, [160], trigger + ' 必须采用 160ms 确认拍');
+    assert.equal(titleOf(app), '自动第一题');
+    assert.equal(optionsOf(app)[0].classList.contains('is-selected'), true);
+    assert.equal(stepsOf(app)[0].classList.contains('is-answered'), true);
+    assert.equal(dockOf(app).querySelector('.iq-progress').textContent, '已答 1 / 3 题');
+    app.advanceTime(159);
+    assert.equal(titleOf(app), '自动第一题', trigger + ' 在确认拍结束前不得切题');
+    app.advanceTime(1);
+    assert.equal(titleOf(app), '自动第二题', trigger + ' 必须在约 160ms 后自动切题');
+    assert.equal(stepsOf(app)[0].classList.contains('is-answered'), true, '切题后第 1 题必须保留已答标记');
+    assert.equal(app.pendingTimers(), 0, '自动切题后不得残留定时器');
+  }
+
+  for (const inputKind of ['confirm', 'boolean']) {
+    const synthesized = boot();
+    synthesized.api.sync({
+      id: 'thread-a',
+      pending_question: {id: 'pq-' + inputKind, questions: [
+        {id: 'synth-confirm', title: '合成单选确认题', input_kind: inputKind, required: true, options: []},
+        {id: 'synth-next', title: '合成单选后的下一题', type: 'text', required: true, options: []},
+      ]},
+    });
+    optionsOf(synthesized)[0].click();
+    synthesized.advanceTime(160);
+    assert.equal(titleOf(synthesized), '合成单选后的下一题', inputKind + ' 合成单选必须自动切题');
+    assert.equal(stepsOf(synthesized)[0].classList.contains('is-answered'), true);
+  }
+
+  const text = boot();
+  text.api.sync({
+    id: 'thread-a',
+    pending_question: {id: 'pq-text-auto', questions: [
+      {id: 'text-first', title: '文本第一题', type: 'text', required: true, options: []},
+      {id: 'text-second', title: '文本第二题', type: 'single', required: true,
+        options: [{value: 'text-next', label: '下一题'}]},
+    ]},
+  });
+  typeInto(editorOf(text), '文本题严禁自动切题');
+  text.advanceTime(500);
+  assert.equal(titleOf(text), '文本第一题', '文本题输入后严禁自动切题');
+  assert.equal(text.pendingTimers(), 0);
+
+  const reduced = boot({reducedMotion: true});
+  reduced.api.sync(autoAdvanceThread());
+  optionsOf(reduced)[0].click();
+  assert.deepEqual(reduced.timerDelays, [60], '减少动态效果环境必须采用 60ms 极短确认拍');
+  reduced.advanceTime(59);
+  assert.equal(titleOf(reduced), '自动第一题');
+  reduced.advanceTime(1);
+  assert.equal(titleOf(reduced), '自动第二题');
+
+  const multiple = boot();
+  const multipleThread = autoAdvanceThread();
+  multipleThread.pending_question.questions[0].type = 'multiple';
+  multiple.api.sync(multipleThread);
+  optionsOf(multiple)[0].click();
+  optionsOf(multiple)[1].click();
+  multiple.advanceTime(500);
+  assert.equal(titleOf(multiple), '自动第一题', '多选题点选后严禁自动切题');
+  assert.equal(multiple.pendingTimers(), 0);
+
+  const cancelled = boot();
+  cancelled.api.sync(autoAdvanceThread());
+  optionsOf(cancelled)[0].click();
+  optionsOf(cancelled)[0].click();
+  cancelled.advanceTime(500);
+  assert.equal(titleOf(cancelled), '自动第一题', '单选再次点击取消后严禁自动切题');
+  assert.equal(optionsOf(cancelled)[0].classList.contains('is-selected'), false);
+  assert.equal(cancelled.pendingTimers(), 0);
+
+  for (const lastKind of ['single', 'confirm']) {
+    const last = boot();
+    const lastThread = autoAdvanceThread();
+    if (lastKind === 'confirm') {
+      lastThread.pending_question.questions = [
+        {id: 'last-one', title: '倒数第二题', type: 'single', required: true,
+          options: [{value: 'one', label: '一'}]},
+        {id: 'last-confirm', title: '末题确认', input_kind: 'confirm', required: true, options: []},
+      ];
+    }
+    last.api.sync(lastThread);
+    stepsOf(last).at(-1).click();
+    optionsOf(last)[0].click();
+    last.advanceTime(500);
+    assert.equal(titleOf(last), lastKind === 'confirm' ? '末题确认' : '自动第三题', '末题必须停留在原题');
+    assert.equal(last.calls.length, 0, '末题单选或 confirm 严禁自动提交');
+    assert.equal(last.pendingTimers(), 0, '末题不得安排自动切题定时器');
+  }
+}
+
+async function testAutoAdvanceCancellationAndRaceGuards() {
+  for (const manual of ['next', 'step']) {
+    const app = boot();
+    app.api.sync(autoAdvanceThread());
+    optionsOf(app)[0].click();
+    if (manual === 'next') actionOf(app, 'next').click();
+    else stepsOf(app)[1].click();
+    app.advanceTime(500);
+    assert.equal(titleOf(app), '自动第二题', manual + ' 手动切题后不得发生第二次跳转');
+    assert.equal(app.pendingTimers(), 0);
+  }
+
+  for (const interrupt of ['focus', 'input']) {
+    const app = boot();
+    app.api.sync(autoAdvanceThread());
+    optionsOf(app)[0].click();
+    const editor = editorOf(app);
+    if (interrupt === 'focus') editor.focus();
+    else typeInto(editor, '用户主动补充备注');
+    app.advanceTime(500);
+    assert.equal(titleOf(app), '自动第一题', interrupt + ' 自定义回复必须取消自动切题');
+    assert.equal(editorOf(app), editor, interrupt + ' 后不得重建输入框');
+    assert.equal(app.pendingTimers(), 0);
+  }
+
+  for (const interrupt of ['clear', 'thread', 'question', 'hide', 'empty', 'submit', 'skip']) {
+    const app = boot();
+    app.api.sync(autoAdvanceThread());
+    optionsOf(app)[0].click();
+    if (interrupt === 'clear') app.api.clearDraft('pq-auto-advance');
+    else if (interrupt === 'thread') app.api.sync({...autoAdvanceThread(), id: 'thread-b'});
+    else if (interrupt === 'question') {
+      const replacement = autoAdvanceThread();
+      replacement.pending_question.id = 'pq-replacement';
+      app.api.sync(replacement);
+    } else if (interrupt === 'hide') app.api.sync({id: 'thread-a', pending_question: null});
+    else if (interrupt === 'empty') app.api.sync({id: 'thread-a', pending_question: {id: 'pq-empty', questions: []}});
+    else if (interrupt === 'submit') actionOf(app, 'submit').click();
+    else actionOf(app, 'skip').click();
+    await flush();
+    app.advanceTime(500);
+    assert.equal(app.pendingTimers(), 0, interrupt + ' 必须清理自动切题定时器');
+    if (interrupt === 'thread' || interrupt === 'question') {
+      assert.equal(titleOf(app), '自动第一题', interrupt + ' 后旧定时器不得切换到新提问第 2 题');
+      assert.equal(optionsOf(app)[0].classList.contains('is-selected'), false, interrupt + ' 后不得串用旧选中态');
+    } else if (interrupt === 'clear') {
+      assert.equal(titleOf(app), '自动第一题');
+      assert.equal(optionsOf(app)[0].classList.contains('is-selected'), false);
+    } else if (interrupt === 'submit' || interrupt === 'skip') {
+      assert.equal(app.calls.length, 1, interrupt + ' 只能发出一次动作请求');
+      assert.equal(dockOf(app).hidden, true);
+    } else {
+      assert.equal(dockOf(app).hidden, true);
+    }
+  }
+}
+
+async function testDockCollapseStateAndDraftPreservation() {
+  const app = boot();
+  app.api.sync(autoAdvanceThread());
+  typeInto(editorOf(app), '收起后必须保留的备注');
+  optionsOf(app)[0].click();
+  assert.equal(app.pendingTimers(), 1, '单选自动切题定时器应已建立');
+  const before = clone(app.api.getDraft('pq-auto-advance'));
+  const collapse = actionOf(app, 'toggle-collapse');
+  collapse.click();
+  assert.equal(dockOf(app).classList.contains('is-collapsed'), true, '点击切换按钮必须进入收起态');
+  assert.equal(collapse.getAttribute('aria-expanded'), 'false');
+  assert.equal(collapse.textContent, '展开');
+  assert.equal(app.pendingTimers(), 0, '收起时必须立即取消自动切题定时器');
+  assert.deepEqual(clone(app.api.getDraft('pq-auto-advance')), before, '收起不得丢失任何选项或备注草稿');
+  assert.equal(titleOf(app), '自动第一题', '收起不得改变当前题号');
+  assert.equal(editorOf(app).value, '收起后必须保留的备注');
+  assert.equal(dockOf(app).querySelector('.iq-dock-summary').textContent, '第 1 / 3 题 · 已答 1 / 3');
+
+  app.api.sync(clone(autoAdvanceThread()));
+  assert.equal(dockOf(app).classList.contains('is-collapsed'), true, '同 questionId 心跳不得强行展开');
+  assert.equal(collapse.getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(clone(app.api.getDraft('pq-auto-advance')), before, '心跳刷新必须保留完整草稿');
+  assert.equal(titleOf(app), '自动第一题');
+  assert.equal(editorOf(app).value, '收起后必须保留的备注');
+
+  collapse.click();
+  assert.equal(dockOf(app).classList.contains('is-collapsed'), false, '再次点击按钮必须展开');
+  assert.equal(collapse.getAttribute('aria-expanded'), 'true');
+  assert.equal(collapse.textContent, '收起');
+  assert.deepEqual(clone(app.api.getDraft('pq-auto-advance')), before, '展开不得丢失草稿');
+
+  collapse.click();
+  dockOf(app).querySelector('.iq-dock-head').click();
+  assert.equal(dockOf(app).classList.contains('is-collapsed'), false, '收起态点击整条头部必须一键展开');
+  assert.equal(collapse.getAttribute('aria-expanded'), 'true');
+
+  collapse.click();
+  const replacement = autoAdvanceThread();
+  replacement.pending_question.id = 'pq-collapse-replacement';
+  app.api.sync(replacement);
+  assert.equal(dockOf(app).classList.contains('is-collapsed'), false, '新 questionId 必须恢复默认展开');
+  assert.equal(actionOf(app, 'toggle-collapse').textContent, '收起');
+
+  collapse.click();
+  assert.equal(app.api.clearDraft('pq-collapse-replacement'), true);
+  assert.equal(dockOf(app).classList.contains('is-collapsed'), false, 'clearDraft 必须清理收起记忆并展开');
+
+  collapse.click();
+  app.api.sync({id: 'thread-a', pending_question: null});
+  app.api.sync(replacement);
+  assert.equal(dockOf(app).classList.contains('is-collapsed'), false, '隐藏后重新出现必须默认展开');
+
+  for (const action of ['submit', 'skip']) {
+    const actionApp = boot();
+    actionApp.api.sync(singleThread());
+    if (action === 'submit') optionsOf(actionApp)[0].click();
+    let release;
+    const handler = () => new Promise((resolve) => { release = resolve; });
+    if (action === 'submit') actionApp.setSubmitHandler(handler);
+    else actionApp.setSkipHandler(handler);
+    actionOf(actionApp, action).click();
+    await flush();
+    actionOf(actionApp, 'toggle-collapse').click();
+    assert.equal(dockOf(actionApp).classList.contains('is-collapsed'), true, action + ' 等待期间仍允许手动收起');
+    release();
+    await flush();
+    assert.equal(dockOf(actionApp).hidden, true, action + ' 成功后选择栏必须隐藏');
+    assert.equal(dockOf(actionApp).classList.contains('is-collapsed'), false, action + ' 成功必须恢复默认展开状态');
+  }
 }
 
 async function testCustomOnlySecretAndTextarea() {
@@ -1192,6 +1475,9 @@ async function run() {
     testPendingModeHints,
     testSingleSelectPayload,
     testMultipleWithOtherText,
+    testAutoAdvancePositiveAndBoundaries,
+    testAutoAdvanceCancellationAndRaceGuards,
+    testDockCollapseStateAndDraftPreservation,
     testNormalizedBackendContract,
     testCustomOnlySecretAndTextarea,
     testMultiNavigationAnsweredAndValidation,

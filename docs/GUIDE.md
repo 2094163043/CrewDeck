@@ -6,7 +6,7 @@
 
 ## Supported Native AI CLIs
 
-CrewDeck drives official native CLI processes installed on your machine rather than reducing them to generic chat-completion wrappers. Your existing OAuth sessions, subscription quotas, file/command toolchains, MCP servers, Skills, native plugins, and `/` slash commands continue to be managed natively by each CLI. For AI-agent-driven setup, see the [Agent Start Protocol](AGENT_START.md). CrewDeck v1.1.0 also provides Meta Muse Spaces, long-term memory, Muse Sentinel action approvals, event connectors, and Dot / Muse proactive assistants; these are documented below.
+CrewDeck drives official native CLI processes installed on your machine rather than reducing them to generic chat-completion wrappers. Your existing OAuth sessions, subscription quotas, file/command toolchains, MCP servers, Skills, native plugins, and `/` slash commands continue to be managed natively by each CLI. For AI-agent-driven setup, see the [Agent Start Protocol](AGENT_START.md). CrewDeck v1.2.0 also provides Meta Muse Spaces, long-term memory, Muse Sentinel action approvals, event connectors, and Dot / Muse proactive assistants; these are documented below.
 
 ## Cost, Quota & Account Boundaries
 
@@ -111,7 +111,25 @@ python app.py
 
 Open `http://127.0.0.1:18880`.
 
-### 2. Execution Modes & Composer Shortcuts
+### 2. Recommended Settings (Optional)
+
+**Required:** on first use, select the local workbench or a remote server and ensure at least one CLI engine is logged in or one custom API channel is configured. The remaining recommendations are optional: apply them together from the setup wizard or skip it and reopen it later in Settings.
+
+| Recommendation | Practical setup |
+| :--- | :--- |
+| **Conversation titles** | AGY / Kimi native CLI titles are preferred and sync automatically with no extra model cost. For Codex / Claude / Pi / Droid and other engines, open **Settings → Conversation Titles** and choose a lightweight model such as `gemini-2.5-flash`, `gpt-5.4-nano`, or a small local offline model. Avoid heavy reasoning models that can hit the **25-second timeout**. Codex supports title write-back to keep native and workbench titles consistent. |
+| **Default main model & subagent roles** | Pin your usual default engine and preferred subagent in Settings instead of choosing them for every task. |
+| **Workspace rules & completion alerts** | Keep project-specific rules in `AGENTS.local.md`; enable **Settings → Notifications → System desktop notifications** for finished long-running tasks. |
+| **Network exit** | Configure a proxy only when your network needs it. If direct access works, leave the exit unchanged. |
+
+### 3. Desktop EXE First Launch & Recommended Wizard
+
+The Windows desktop installer has a two-step first launch:
+
+1. **Connection picker — required.** Choose **Use Local Workbench** or **Connect to Remote VPS**.
+2. **Recommended Setup Wizard — optional.** After entering the workbench, the wizard appears automatically. Select **Apply Recommended Settings** for a one-click setup, or **Skip for now** to start chatting. Reopen it from Settings whenever you are ready; later launches reuse the selected connection profile.
+
+### 4. Execution Modes & Composer Shortcuts
 
 | Mode | Behavior | Best For |
 | :--- | :--- | :--- |
@@ -128,7 +146,7 @@ Open `http://127.0.0.1:18880`.
 | `Tab` while running | Queue the next message to fire when the current step completes |
 | `Ctrl+K` / `⌘K` | Global command palette (`/split`, `/diff`, Worktree, `AGENTS.md`, Plugin Center) |
 
-### 3. CLI Tools
+### 5. CLI Tools
 
 #### `./bin/tailai-subagent` — Cross-Engine Delegation
 
@@ -233,7 +251,7 @@ Set `HUB_ACCESS_MODE=password` and copy `deploy/Caddyfile.example` to your Caddy
 
 ## Six Native Clients, M4 Icons & Release Rollback
 
-CrewDeck v1.1.0 ships six native clients plus Web/PWA: Windows, macOS, Linux, Android, iOS, and HarmonyOS. Desktop apps embed the backend; mobile apps use the shared connect page. Official assets are on [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest).
+CrewDeck v1.2.0 ships six native clients plus Web/PWA: Windows, macOS, Linux, Android, iOS, and HarmonyOS. Desktop apps embed the backend; mobile apps use the shared connect page. Official assets are on [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest).
 
 - **M4 icons**: `clients/scripts/build_icons.py` renders the shared vector master and platform sizes. Regenerate with `python3 clients/scripts/build_icons.py`.
 - **Shared connect UI**: `clients/scripts/sync_connect_assets.mjs` synchronizes Android, iOS, and HarmonyOS assets; check with `node clients/scripts/sync_connect_assets.mjs --check`.
@@ -260,7 +278,7 @@ Windows open-source builds are not commercially signed: choose **More info → R
 
 ## Key Views
 
-CrewDeck v1.1.0 uses one workbench across desktop, tablet, and mobile. The guide no longer embeds pre-upgrade screenshots; use the current application to inspect the live UI.
+CrewDeck v1.2.0 uses one workbench across desktop, tablet, and mobile. The guide no longer embeds pre-upgrade screenshots; use the current application to inspect the live UI.
 
 | View | What it shows |
 | :--- | :--- |
@@ -274,7 +292,7 @@ CrewDeck v1.1.0 uses one workbench across desktop, tablet, and mobile. The guide
 | Native connect page | Multi-server profiles for Windows, macOS, Linux, Android, iOS, and HarmonyOS |
 | `/monitor` | Read-only second-screen snapshot without mutation controls |
 
-## High-Frequency Workbench Interactions (v1.1.0)
+## High-Frequency Workbench Interactions (v1.2.0)
 
 All features below work directly inside the workbench UI; CLI-only items are marked.
 

@@ -19,6 +19,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from modules import cli_runners as cli
+from modules import engine_accounts as ea
+from modules import gateway_bridge as gb
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
@@ -97,9 +99,9 @@ def test_relay_routes_create_trigger_and_cancel(hub):
     """接力路由挂载可用：create_target=true 快捷创建、trigger-now 唤醒下游、取消生效。"""
     client, db, calls = hub.client, hub.db, hub.enqueue_calls
     upstream = db.create_thread(title='上游构建任务')['id']
-    # 快捷模式：thread_id 为上游，自动新建下游会话并绑定等待规则。
+    # 快捷模式默认仅发指令；显式 links 验证上游标题作为用户任务上下文送达。
     response = client.post(f'/api/threads/{upstream}/relays',
-                           json={'prompt': '上游完成后继续部署', 'create_target': True})
+                           json={'prompt': '上游完成后继续部署', 'create_target': True, 'handoff_mode': 'links'})
     assert response.status_code == 200, response.text
     payload = response.json()
     relay, target = payload['relay'], payload['target_thread']
@@ -492,6 +494,337 @@ def test_post_relays_explicit_overrides_validation_and_rollback(hub, monkeypatch
     assert '环校验失败' in failed.json()['detail']
     after = {t['id'] for t in db.list_threads(limit=500)}
     assert after == before
+
+
+def test_post_relays_explicit_model_depth_and_fixed_account(hub):
+    """空白接力显式模型/深度/fixed 账号全部透传；切引擎不继承旧模型、深度和账号。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(
+        title='旧引擎上游', preferred_engine='agy',
+        preferred_model='MODEL_PLACEHOLDER_M26', preferred_effort='xhigh',
+        preferred_account_mode='fixed', preferred_account='old-account')['id']
+    created = client.post('/api/relays', json={
+        'create_target': True, 'watch_thread_ids': [upstream], 'prompt': '显式配置接力',
+        'engine': 'codex', 'model': 'gpt-5.4', 'reasoning_effort': 'high',
+        'preferred_account_mode': 'fixed', 'preferred_account': 'default'})
+    assert created.status_code == 200, created.text
+    target = created.json()['target_thread']
+    assert target['preferred_engine'] == 'codex'
+    assert target['preferred_model'] == 'gpt-5.4'
+    assert target['preferred_effort'] == 'high'
+    assert target['preferred_account_mode'] == 'fixed'
+    assert target['preferred_account'] == 'default'
+    assert db.get_thread(target['id'])['preferred_account'] == 'default'
+
+    # 仅切引擎、不传模型/账号：旧引擎模型、深度、固定账号一律清空。
+    switched = client.post('/api/relays', json={
+        'create_target': True, 'watch_thread_ids': [upstream], 'prompt': '仅切引擎',
+        'engine': 'claude'})
+    assert switched.status_code == 200, switched.text
+    clean = switched.json()['target_thread']
+    assert clean['preferred_engine'] == 'claude'
+    assert clean['preferred_model'] == clean['preferred_effort'] == ''
+    assert clean['preferred_account_mode'] == clean['preferred_account'] == ''
+
+
+def test_post_relays_same_engine_inherits_model_and_account(hub):
+    """同引擎空白接力继承首个上游的模型/深度/fixed 账号；auto 策略清空残留账号。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(
+        title='同引擎上游', preferred_engine='codex', preferred_model='gpt-5.4',
+        preferred_effort='xhigh', preferred_account_mode='fixed',
+        preferred_account='default')['id']
+    inherited = client.post('/api/relays', json={
+        'create_target': True, 'watch_thread_ids': [upstream], 'prompt': '继承配置'})
+    assert inherited.status_code == 200, inherited.text
+    target = inherited.json()['target_thread']
+    assert (target['preferred_engine'], target['preferred_model'], target['preferred_effort']) == (
+        'codex', 'gpt-5.4', 'xhigh')
+    assert target['preferred_account_mode'] == 'fixed'
+    assert target['preferred_account'] == 'default'
+
+    db.update_thread(upstream, preferred_account_mode='auto', preferred_account='stale')
+    automatic = client.post('/api/relays', json={
+        'create_target': True, 'watch_thread_ids': [upstream], 'prompt': '自动账号'})
+    assert automatic.status_code == 200, automatic.text
+    target = automatic.json()['target_thread']
+    assert target['preferred_account_mode'] == 'auto'
+    assert target['preferred_account'] == ''
+
+
+@pytest.mark.parametrize('route_kind', ['new', 'shortcut'])
+@pytest.mark.parametrize('cleared_field,inherited_field', [
+    ('model', 'preferred_effort'),
+    ('reasoning_effort', 'preferred_model'),
+])
+def test_new_target_routes_explicit_empty_clears_inherited_config(
+        hub, route_kind, cleared_field, inherited_field):
+    """两条新建路由显式空模型/空深度只清空对应字段，另一缺省字段仍按同引擎规则继承。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(
+        title='显式空值上游', preferred_engine='codex', preferred_model='gpt-5.4',
+        preferred_effort='xhigh')['id']
+    body = {'create_target': True, 'prompt': '显式清空配置', cleared_field: ''}
+    if route_kind == 'new':
+        body['watch_thread_ids'] = [upstream]
+        response = client.post('/api/relays', json=body)
+    else:
+        response = client.post(f'/api/threads/{upstream}/relays', json=body)
+    assert response.status_code == 200, response.text
+    target = response.json()['target_thread']
+    expected_model = '' if cleared_field == 'model' else 'gpt-5.4'
+    expected_effort = '' if cleared_field == 'reasoning_effort' else 'xhigh'
+    assert target['preferred_engine'] == 'codex'
+    assert target['preferred_model'] == expected_model
+    assert target['preferred_effort'] == expected_effort
+    assert target[inherited_field] == {'preferred_model': 'gpt-5.4', 'preferred_effort': 'xhigh'}[
+        inherited_field]
+    stored = db.get_thread(target['id'])
+    assert stored['preferred_model'] == expected_model
+    assert stored['preferred_effort'] == expected_effort
+
+
+def test_thread_relay_create_target_forwards_all_overrides(hub):
+    """快捷分支与 POST /api/relays 对齐，显式覆盖引擎/模型/深度/账号及附属字段。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='快捷上游', preferred_engine='agy',
+                                preferred_model='old-model', preferred_effort='low')['id']
+    response = client.post(f'/api/threads/{upstream}/relays', json={
+        'create_target': True, 'prompt': '快捷覆盖', 'engine': 'codex',
+        'model': 'gpt-5.4', 'reasoning_effort': 'high',
+        'preferred_account_mode': 'fixed', 'preferred_account': 'default',
+        'permission_mode': 'suggest', 'exit_mode': 'auto',
+        'title': '快捷自定义标题', 'workspace_dir': '/tmp/ws-relay-override'})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    target = payload['target_thread']
+    assert payload['relay']['watch_thread_ids'] == [upstream]
+    assert target['title'] == '快捷自定义标题'
+    assert target['workspace_dir'] == '/tmp/ws-relay-override'
+    assert target['permission_mode'] == 'suggest'
+    assert target['preferred_engine'] == 'codex'
+    assert target['preferred_model'] == 'gpt-5.4'
+    assert target['preferred_effort'] == 'high'
+    assert target['preferred_account_mode'] == 'fixed'
+    assert target['preferred_account'] == 'default'
+
+
+def test_thread_relay_create_existing_updates_target_and_rolls_back_on_failure(hub, monkeypatch):
+    """既有目标会话可覆盖模型并返回 target_thread；环校验失败时偏好完整回滚。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='既有目标上游')['id']
+    target_id = db.create_thread(
+        title='既有目标', preferred_engine='agy', preferred_model='gemini-2.5-pro',
+        preferred_effort='high', preferred_account_mode='fixed',
+        preferred_account='default')['id']
+    body = {'watch_thread_ids': [upstream], 'prompt': '覆盖目标模型',
+            'engine': 'codex', 'model': 'gpt-5.4', 'reasoning_effort': 'xhigh',
+            'preferred_account_mode': 'fixed', 'preferred_account': 'default'}
+    response = client.post(f'/api/threads/{target_id}/relays', json=body)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert {'relay', 'target_thread'} <= payload.keys()
+    target = payload['target_thread']
+    assert target['id'] == target_id
+    assert target['preferred_engine'] == 'codex'
+    assert target['preferred_model'] == 'gpt-5.4'
+    assert target['preferred_effort'] == 'xhigh'
+    assert target['preferred_account_mode'] == 'fixed'
+    assert target['preferred_account'] == 'default'
+    before = db.get_thread(target_id)
+
+    def fail_rule(*args, **kwargs):
+        raise ValueError('环校验失败')
+
+    monkeypatch.setattr(db, 'create_thread_relay', fail_rule)
+    failed = client.post(f'/api/threads/{target_id}/relays', json={
+        **body, 'model': 'gpt-5.3-codex', 'reasoning_effort': 'low'})
+    monkeypatch.undo()
+    assert failed.status_code == 400, failed.text
+    assert '环校验失败' in failed.json()['detail']
+    restored = db.get_thread(target_id)
+    for key in ('preferred_engine', 'preferred_model', 'preferred_effort',
+                'preferred_account_mode', 'preferred_account'):
+        assert restored[key] == before[key]
+
+
+def test_thread_relay_create_existing_engine_switch_clears_old_config(hub):
+    """既有目标会话切引擎但未传模型/账号时，不把旧引擎配置继续写在目标会话上。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='切换上游')['id']
+    target_id = db.create_thread(
+        title='切换目标', preferred_engine='agy', preferred_model='gemini-2.5-pro',
+        preferred_effort='high', preferred_account_mode='fixed',
+        preferred_account='default')['id']
+    response = client.post(f'/api/threads/{target_id}/relays', json={
+        'watch_thread_ids': [upstream], 'prompt': '切换引擎', 'engine': 'codex'})
+    assert response.status_code == 200, response.text
+    target = response.json()['target_thread']
+    assert target['preferred_engine'] == 'codex'
+    assert target['preferred_model'] == target['preferred_effort'] == ''
+    assert target['preferred_account_mode'] == target['preferred_account'] == ''
+
+
+def test_patch_relay_updates_rules_and_model_then_model_only(hub):
+    """PATCH 可同时更新规则与模型，也可仅更新模型；响应保留 relay 并附最新 target_thread。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='编辑上游')['id']
+    target_id = db.create_thread(title='编辑目标', preferred_engine='agy',
+                                 preferred_model='gemini-2.5-pro')['id']
+    relay_id = db.create_thread_relay(target_id, [upstream], '原指令')['id']
+    url = f'/api/threads/{target_id}/relays/{relay_id}'
+    response = client.patch(url, json={
+        'prompt': '新指令', 'trigger_on': 'any_end', 'engine': 'codex',
+        'model': 'gpt-5.4', 'reasoning_effort': 'high',
+        'preferred_account_mode': 'fixed', 'preferred_account': 'default'})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert {'relay', 'target_thread'} <= payload.keys()
+    assert payload['relay']['prompt'] == '新指令'
+    assert payload['relay']['trigger_on'] == 'any_end'
+    target = payload['target_thread']
+    assert target['preferred_engine'] == 'codex'
+    assert target['preferred_model'] == 'gpt-5.4'
+    assert target['preferred_effort'] == 'high'
+    assert target['preferred_account_mode'] == 'fixed'
+    assert target['preferred_account'] == 'default'
+
+    model_only = client.patch(url, json={'model': 'gpt-5.3-codex'})
+    assert model_only.status_code == 200, model_only.text
+    assert model_only.json()['target_thread']['preferred_model'] == 'gpt-5.3-codex'
+    assert db.get_thread(target_id)['preferred_model'] == 'gpt-5.3-codex'
+    # 仅模型字段也必须刷新接力广播。
+    assert db.list_waiting_relay_summary_map()[target_id]['prompt_preview'] == '新指令'
+
+
+def test_patch_relay_rule_failure_rolls_back_target(hub, monkeypatch):
+    """PATCH 规则校验失败时已写入的目标模型偏好恢复原快照。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='回滚上游')['id']
+    target_id = db.create_thread(title='回滚目标', preferred_engine='codex',
+                                 preferred_model='gpt-5.4', preferred_effort='high')['id']
+    relay_id = db.create_thread_relay(target_id, [upstream], '原指令')['id']
+    before = db.get_thread(target_id)
+    response = client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json={
+        'model': 'gpt-5.3-codex', 'trigger_on': 'not-a-trigger'})
+    assert response.status_code == 400, response.text
+    after = db.get_thread(target_id)
+    assert after['preferred_model'] == before['preferred_model']
+    assert after['preferred_effort'] == before['preferred_effort']
+
+
+@pytest.mark.parametrize('model_fields', [
+    {'preferred_account_mode': 'unknown'},
+    {'preferred_account_mode': 'fixed', 'preferred_account': '   '},
+    {'preferred_account_mode': 'fixed', 'preferred_account': 'x' * 65},
+])
+def test_relay_model_routes_reject_bad_account_without_dirty_write(hub, model_fields):
+    """四条模型写入口统一拒绝非法账号模式/空 fixed/超长账号，且不产生任何脏写。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='非法账号上游')['id']
+    target_id = db.create_thread(title='非法账号目标', preferred_engine='codex',
+                                 preferred_model='gpt-5.4')['id']
+    relay_id = db.create_thread_relay(target_id, [upstream], '原指令')['id']
+    before = db.get_thread(target_id)
+    thread_count = len(db.list_threads(limit=500))
+    rule_count = len(db.list_thread_relays())
+    responses = [
+        client.post('/api/relays', json={'create_target': True, 'watch_thread_ids': [upstream],
+                                        'prompt': '非法账号新建', 'engine': 'codex', **model_fields}),
+        client.post(f'/api/threads/{upstream}/relays', json={
+            'create_target': True, 'prompt': '非法账号快捷', 'engine': 'codex', **model_fields}),
+        client.post(f'/api/threads/{target_id}/relays', json={
+            'watch_thread_ids': [upstream], 'prompt': '非法账号既有', 'engine': 'codex', **model_fields}),
+        client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json=model_fields),
+    ]
+    for response in responses:
+        assert response.status_code == 400, response.text
+        assert response.json()['detail'] in ('账号选择无效', '请为固定模式选择账号')
+    assert db.get_thread(target_id) == before
+    assert len(db.list_threads(limit=500)) == thread_count
+    assert len(db.list_thread_relays()) == rule_count
+
+
+@pytest.mark.parametrize('account_len,expected_status', [(62, 200), (63, 400), (64, 400), (65, 400)])
+def test_relay_account_length_checks_raw_value_before_trim(hub, account_len, expected_status):
+    """账号按主会话口径先校验原始长度：原始总长 64 可存，65/66/67 均拒绝。"""
+    client, db = hub.client, hub.db
+    account = 'a' * account_len
+    raw_account = f' {account} '
+    assert len(raw_account) == account_len + 2
+    # 注册真实固定账号，避免把边界长度校验与账号存在性校验混在一起。
+    db.set_setting(ea.INDEX, {'codex': {
+        'active': account, 'items': [{'id': account, 'name': '边界账号'}]}})
+    upstream = db.create_thread(title='账号长度上游', preferred_engine='codex')['id']
+    target_id = db.create_thread(title='账号长度目标', preferred_engine='codex')['id']
+    relay_id = db.create_thread_relay(target_id, [upstream], '原指令')['id']
+    before = db.get_thread(target_id)
+    thread_count = len(db.list_threads(limit=500))
+    rule_count = len(db.list_thread_relays())
+    model_fields = {'preferred_account_mode': 'fixed', 'preferred_account': raw_account}
+    responses = [
+        client.post('/api/relays', json={'create_target': True, 'watch_thread_ids': [upstream],
+                                        'prompt': '长度边界新建', 'engine': 'codex', **model_fields}),
+        client.post(f'/api/threads/{upstream}/relays', json={
+            'create_target': True, 'prompt': '长度边界快捷', 'engine': 'codex', **model_fields}),
+        client.post(f'/api/threads/{target_id}/relays', json={
+            'watch_thread_ids': [upstream], 'prompt': '长度边界既有', 'engine': 'codex', **model_fields}),
+        client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json=model_fields),
+    ]
+    for index, response in enumerate(responses):
+        assert response.status_code == expected_status, (index, response.text)
+        if expected_status == 200:
+            target = response.json()['target_thread']
+            assert target['preferred_account'] == account
+            assert db.get_thread(target['id'])['preferred_account'] == account
+    if expected_status == 400:
+        for response in responses:
+            assert response.json()['detail'] == '账号选择无效'
+        assert db.get_thread(target_id) == before
+        assert len(db.list_threads(limit=500)) == thread_count
+        assert len(db.list_thread_relays()) == rule_count
+
+
+def test_relay_account_and_effort_compatibility_errors_return_400(hub, monkeypatch):
+    """账号不存在或深度不兼容时返回 400，目标偏好与接力规则均不半更新。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='兼容性上游')['id']
+    target_id = db.create_thread(title='兼容性目标', preferred_engine='codex',
+                                 preferred_model='gpt-5.4')['id']
+    relay_id = db.create_thread_relay(target_id, [upstream], '原指令')['id']
+    before = db.get_thread(target_id)
+    response = client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json={
+        'model': 'gpt-5.3-codex', 'preferred_account_mode': 'fixed',
+        'preferred_account': 'missing-account'})
+    assert response.status_code == 400, response.text
+    assert '没有这个账号' in response.json()['detail']
+    assert db.get_thread(target_id) == before
+
+    def reject_effort(*args, **kwargs):
+        raise ValueError('所选模型不支持此思考深度，请重新选择')
+
+    monkeypatch.setattr(gb, 'validate_main_effort', reject_effort)
+    response = client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json={
+        'reasoning_effort': 'high', 'preferred_account_mode': 'auto'})
+    monkeypatch.undo()
+    assert response.status_code == 400, response.text
+    assert '不支持此思考深度' in response.json()['detail']
+    assert db.get_thread(target_id) == before
+
+
+def test_patch_relay_agy_suffix_clears_redundant_effort(hub):
+    """PATCH 仅模型/深度也复用 AGY 后缀清洗，冗余 effort 不落库。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='后缀上游')['id']
+    target_id = db.create_thread(title='后缀目标', preferred_engine='agy')['id']
+    relay_id = db.create_thread_relay(target_id, [upstream], '原指令')['id']
+    response = client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json={
+        'model': 'gemini-4-neon-xhigh', 'reasoning_effort': 'xhigh'})
+    assert response.status_code == 200, response.text
+    target = response.json()['target_thread']
+    assert target['preferred_model'] == 'gemini-4-neon-xhigh'
+    assert target['preferred_effort'] == ''
+    assert db.get_thread(target_id)['preferred_effort'] == ''
 
 
 # ===================== send 路由透传 =====================

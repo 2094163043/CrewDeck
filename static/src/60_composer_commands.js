@@ -664,13 +664,24 @@
   function nativeNames(){return (slashCatalog[slashDriver()]?.[1] || '').split(' ').filter(Boolean);}
   function lastSlashReply(){return state.messages.findLast(m=>m.role==='assistant' && m.content && m.status!=='streaming');}
   async function copySlashReply(){showToast(await copyTextSafe(lastSlashReply()?.content) ? '已复制最近一条回复' : '未能复制回复');}
+  function safeMarkdownFilename(title) {
+    let name=String(title||'').replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g,' ')
+      .replace(/\s+/g,' ').replace(/^[. ]+|[. ]+$/g,'').slice(0,80).replace(/[. ]+$/g,'');
+    if(!name) return 'CrewDeck-.md';
+    // Windows 保留名即使带扩展名也不能作为文件名。
+    if(/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name='CrewDeck-'+name;
+    return name+'.md';
+  }
   async function exportSlashChat(){
     const tid=state.activeThreadId, epoch=navigation;
     const data=await apiFetch(`/api/threads/${encodeURIComponent(tid)}?peek=1`);
     if(navigation!==epoch) return;
-    const text=(data.messages||[]).filter(m=>['assistant','user'].includes(m.role)).map(m=>`## ${m.role==='user'?'用户':'助手'}\n\n${m.content||''}`).join('\n\n');
+    const rawTitle=data.thread?.title || state.activeThread?.title || '未命名会话';
+    const title=String(rawTitle).replace(/\s*\r?\n\s*/g,' ').trim() || '未命名会话';
+    const body=(data.messages||[]).filter(m=>['assistant','user'].includes(m.role)).map(m=>`## ${m.role==='user'?'用户':'助手'}\n\n${m.content||''}`).join('\n\n');
+    const text='# '+title+'\n\n'+body;
     const url=URL.createObjectURL(new Blob([text],{type:'text/markdown;charset=utf-8'}));
-    const link=document.createElement('a');link.href=url;link.download=`CrewDeck-${tid}.md`;
+    const link=document.createElement('a');link.href=url;link.download=safeMarkdownFilename(title);
     document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
     showToast('已导出对话 Markdown');
   }
@@ -965,6 +976,8 @@
       engine: state.selectedEngine || '',
       model: state.selectedModel || '',
       reasoning_effort: state.selectedEffort || '',
+      preferred_account_mode: state.selectedAccountMode || '',
+      preferred_account: state.selectedAccountMode === 'fixed' ? (state.selectedAccount || '') : '',
       permission_mode: state.permissionMode || '',
       exit_mode: state.selectedExit || '',
     };
@@ -972,6 +985,7 @@
   // 接力保存后的内存态同步：优先走 91 导出的 applySavedRelayToState 契约方法；
   // 模块暂未提供时本地兜底合并（upsert 新会话行并挂 waiting_relay），保证提交后侧栏徽标零延迟可见。
   function wrApplyRelaySavedMemory(savedRelay, newThread, explicitTargetId){
+    const prevActiveId = state.activeThreadId != null ? String(state.activeThreadId) : '';
     const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
     let handled = false;
     if (relay && typeof relay.applySavedRelayToState === 'function') {
@@ -995,8 +1009,14 @@
         if (state.activeThreadId === nid) state.activeThread = Object.assign({}, state.activeThread || {}, newThread);
       }
     }
+    // 原地编辑当前活跃会话时，先同步目标偏好与底栏；新建不同会话时才切过去。
+    const currentUpdated = Boolean(newThread && newThread.id != null && prevActiveId && String(newThread.id) === prevActiveId);
+    if (currentUpdated) {
+      const hooks = buildWaitRelayHooks();
+      if (hooks && typeof hooks.onTargetThreadUpdated === 'function') hooks.onTargetThreadUpdated(newThread);
+    }
     // 返回了新建下游会话（from_upstream 或空白新对话 create_target）时立即切入。
-    if (newThread && newThread.id != null) void selectThread(newThread.id, true);
+    if (newThread && newThread.id != null && !currentUpdated) void selectThread(newThread.id, true);
     renderThreads();
     syncControlsUI();
   }
@@ -1030,16 +1050,15 @@
     if (state.activePcSessionId) return showToast('接力仅支持云端会话');
     const thread = (state.activeThread && state.activeThread.id) ? state.activeThread
       : (state.threads.find(t => t.id === state.activeThreadId) || null);
-    const hooks = { getThreads: () => state.threads, onToast: (text) => showToast(text) };
     if (thread && (thread.running || thread.compacting)) {
-      relay.openRelayModal({ mode: 'from_upstream', upstreamThread: thread, threads: state.threads, apiFetch, showToast, hooks,
+      relay.openRelayModal({ mode: 'from_upstream', upstreamThread: thread, threads: state.threads, apiFetch, showToast, hooks: buildWaitRelayHooks(),
         onSaved: (savedRelay, newThread) => {
           // 立即合并内存态；waiting_relay 必须挂下游目标行，explicitTargetId 传空串，
           // 由 savedRelay.target_thread_id 解析目标，绝不能传上游 thread.id 以免徽标挂错且无法清理。
           wrApplyRelaySavedMemory(savedRelay, newThread, '');
         } });
     } else {
-      const opts = { mode: 'for_target', targetThread: thread, threads: state.threads, apiFetch, showToast, hooks,
+      const opts = { mode: 'for_target', targetThread: thread, threads: state.threads, apiFetch, showToast, hooks: buildWaitRelayHooks(),
         onSaved: (savedRelay, newThread) => {
           wrApplyRelaySavedMemory(savedRelay, newThread, thread ? thread.id : '');
         } };
@@ -1657,7 +1676,7 @@
           return true;
         }
 
-        // Mode A Default: Seamless Cloud Handoff on Oracle
+        // 默认模式：无缝云端接力
         const hoRes = await apiFetch(`/api/pc/sessions/${encodeURIComponent(pcsid)}/handoff`, {
           method: 'POST',
           body: JSON.stringify({

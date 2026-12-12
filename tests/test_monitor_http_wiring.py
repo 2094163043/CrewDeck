@@ -84,6 +84,17 @@ def test_monitor_snapshot_contract(hub):
     assert probe['updated_at'] > 0
     assert isinstance(data['recent_events'], list)
     assert data['orbit']['core']['state'] in ('active', 'alert', 'idle')
+    # 动态星系与旧星盘契约并存；真实空库也不输出未登录占位主星。
+    orbit = data['orbit']
+    assert {'core', 'workers', 'relay_links', 'sentinels', 'planets', 'satellites', 'streams'} <= set(orbit)
+    assert len(orbit['planets']) <= 6
+    assert isinstance(orbit['satellites'], list) and isinstance(orbit['streams'], list)
+    for planet in orbit['planets']:
+        assert {'id', 'engine', 'label', 'short_label', 'state', 'active_threads',
+                'running_subagents', 'recent_returns', 'alert_count', 'quota_pct',
+                'quota_level', 'account_count', 'role_hint', 'models'} <= set(planet)
+        assert planet['id'] == f"planet:{planet['engine']}"
+        assert planet['quota_level'] in ('ok', 'warn', 'low', 'none')
     approval_sentinel = data['orbit']['sentinels'][2]
     assert approval_sentinel['count'] == data['summary']['pending_approvals'] + data['summary']['needs_confirm']
     assert approval_sentinel['alert'] == (approval_sentinel['count'] > 0)
@@ -270,3 +281,6 @@ def test_real_monitor_snapshot_uses_pool_cache_without_live_refresh(hub, monkeyp
     assert card['pool_remaining_pct'] == 53
     assert card['pool_summary'] == '活跃 主号 · 共剩 1,060 积分'
     assert fetch_calls == [(False, False)]
+    planet = next(p for p in response.json()['orbit']['planets'] if p['engine'] == 'workbuddy')
+    assert planet['quota_pct'] == 53 and planet['quota_level'] == 'ok'
+    assert planet['account_count'] == 2 and planet['models'] == []

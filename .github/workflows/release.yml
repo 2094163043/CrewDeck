@@ -10,7 +10,7 @@ on:
       tag:
         description: 发布标签
         type: string
-        default: 'v1.1.1'
+        default: 'v1.2.0'
       publish:
         description: 发布 GitHub Release
         type: boolean
@@ -27,6 +27,11 @@ on:
 permissions:
   contents: write
 
+# 同一标签只允许一条发布流水线，避免重复构建与 Release 资产竞争。
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
@@ -36,9 +41,56 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  metadata:
+    name: 解析发布通道
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.parse.outputs.version }}
+      channel: ${{ steps.parse.outputs.channel }}
+      prerelease: ${{ steps.parse.outputs.prerelease }}
+      make_latest: ${{ steps.parse.outputs.make_latest }}
+      version_code: ${{ steps.parse.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 解析 SemVer 与发布策略
+        id: parse
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          from clients.scripts.generate_manifest import compute_android_version_code, infer_channel
+
+          tag = os.environ['RELEASE_TAG'].strip()
+          version = tag[1:] if tag.startswith('v') else tag
+          if not re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?', version):
+              raise SystemExit('RELEASE_TAG 不是合法 SemVer：%s' % tag)
+          channel = infer_channel(version)
+          # alpha/beta/rc 都走测试版通道，不得抢占正式版 latest。
+          prerelease = channel == 'beta'
+          publish = os.environ.get('PUBLISH_RELEASE', 'true').lower() == 'true'
+          make_latest = publish and not prerelease
+          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
+              for key, value in {
+                  'version': version, 'channel': channel,
+                  'prerelease': str(prerelease).lower(),
+                  'make_latest': str(make_latest).lower(),
+                  'version_code': str(compute_android_version_code(version)),
+              }.items():
+                  output.write('%s=%s\n' % (key, value))
+          PY
+        env:
+          PUBLISH_RELEASE: ${{ github.ref_type == 'tag' || inputs.publish }}
+
   desktop:
     name: 桌面 ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -281,7 +333,9 @@ jobs:
 
   android:
     name: Android 签名 APK
+    needs: metadata
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -306,11 +360,10 @@ jobs:
       - name: 解析版本
         shell: bash
         run: |
-          tag="${RELEASE_TAG:-v1.1.1}"
-          version="${tag#v}"
+          version="${{ needs.metadata.outputs.version }}"
+          code="${{ needs.metadata.outputs.version_code }}"
           echo "VERSION=${version}" >> "$GITHUB_ENV"
-          code=$(printf '%s' "$version" | awk -F. 'NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { print $1 * 10000 + $2 * 100 + $3; exit }')
-          echo "VERSION_CODE=${code:-2}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=${code}" >> "$GITHUB_ENV"
       - name: 同步并校验连接页
         run: |
           # .gitignore 忽略 clients/desktop/dist/，先同步生成再字节级校验。
@@ -347,6 +400,7 @@ jobs:
   ios:
     name: iOS XcodeGen 构建
     runs-on: macos-15
+    timeout-minutes: 50
     if: ${{ inputs.build_ios == true || vars.TAILAI_ENABLE_IOS == 'true' }}
     steps:
       - uses: actions/checkout@v4
@@ -388,6 +442,7 @@ jobs:
   harmony:
     name: 纯血鸿蒙 HAP
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     if: ${{ inputs.build_harmony == true || vars.TAILAI_ENABLE_HARMONY == 'true' }}
     steps:
       - uses: actions/checkout@v4
@@ -427,8 +482,9 @@ jobs:
 
   publish:
     name: 汇总清单与发布
-    needs: [desktop, android, ios, harmony]
+    needs: [metadata, desktop, android, ios, harmony]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     if: always() && needs.desktop.result == 'success' && needs.android.result == 'success' && (needs.ios.result == 'success' || needs.ios.result == 'skipped') && (needs.harmony.result == 'success' || needs.harmony.result == 'skipped')
     steps:
       - uses: actions/checkout@v4
@@ -442,8 +498,8 @@ jobs:
       - name: 解析版本
         shell: bash
         run: |
-          tag="${RELEASE_TAG:-v1.1.1}"
-          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+          echo "VERSION=${{ needs.metadata.outputs.version }}" >> "$GITHUB_ENV"
+          echo "RELEASE_CHANNEL=${{ needs.metadata.outputs.channel }}" >> "$GITHUB_ENV"
       - name: 清洗文件名并校验更新产物签名配对
         run: |
           python3 - <<'PY'
@@ -502,9 +558,17 @@ jobs:
         run: |
           # 命令行自带 --forbid 词，需按规范行内豁免本行自命中。
           python3 scripts/privacy_audit.py --forbid tsw188 --forbid npu365 --forbid 'aiii\.fun'  # privacy-audit: ignore
+      - name: 提取完整多行更新说明
+        run: |
+          python3 clients/scripts/generate_release_notes.py \
+            --version "$VERSION" --changelog CHANGELOG.md \
+            --plain-notes-out release-plain-notes.md
+          test -s release-plain-notes.md
       - name: 生成并校验发布清单
         run: |
-          python3 clients/scripts/generate_manifest.py dist --version "$VERSION" --notes "CrewDeck ${RELEASE_TAG} 多端发布"
+          python3 clients/scripts/generate_manifest.py dist --version "$VERSION" \
+            --notes-file release-plain-notes.md --channel "$RELEASE_CHANNEL" \
+            --android-version-code "${{ needs.metadata.outputs.version_code }}"
           python3 - <<'PY'
           import json
           import os
@@ -517,6 +581,14 @@ jobs:
 
           manifest = json.loads((dist / 'releases-manifest.json').read_text(encoding='utf-8'))
           assert manifest.get('version') == os.environ['VERSION'], '清单版本不一致'
+          assert manifest.get('channel') == os.environ['RELEASE_CHANNEL'], '发布通道不一致'
+          assert manifest.get('auto_notify') is (os.environ['RELEASE_CHANNEL'] == 'stable'), '测试版不得自动通知'
+          notes = Path('release-plain-notes.md').read_text(encoding='utf-8').replace('\r\n', '\n').strip('\n')
+          assert manifest.get('notes') == notes, '多行更新说明未完整进入清单'
+          assert manifest.get('notes_lines') == notes.split('\n'), '结构化更新说明不完整'
+          assert '  latest.json\n' in (dist / 'SHA256SUMS.txt').read_text(encoding='utf-8'), 'latest.json 未纳入校验和'
+          apk = manifest['platforms']['android']['artifacts'][0]
+          assert apk['version_code'] > 0, 'Android versionCode 无效'
           missing = {'windows', 'macos', 'linux', 'android'} - set(manifest.get('platforms') or {})
           assert not missing, '清单缺少平台：%s' % ', '.join(sorted(missing))
           latest = json.loads((dist / 'latest.json').read_text(encoding='utf-8'))
@@ -530,6 +602,7 @@ jobs:
             --version "$VERSION" \
             --changelog CHANGELOG.md \
             --manifest dist/releases-manifest.json \
+            --plain-notes-out release-plain-notes.md \
             --output release-notes.md
           test -s release-notes.md
       - name: 发布 GitHub Release
@@ -539,20 +612,23 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           name: CrewDeck ${{ env.RELEASE_TAG }}
           body_path: release-notes.md
-          make_latest: true
+          prerelease: ${{ needs.metadata.outputs.prerelease }}
+          make_latest: ${{ needs.metadata.outputs.make_latest }}
           generate_release_notes: false
           files: dist/*
           fail_on_unmatched_files: true
       - name: 可选通知 TailAI Hub 服务端同步镜像
+        continue-on-error: true
         if: (github.ref_type == 'tag' || inputs.publish) && vars.TAILAI_RELEASE_WEBHOOK_URL != ''
         env:
+          RELEASE_CHANNEL: ${{ needs.metadata.outputs.channel }}
           WEBHOOK_URL: ${{ vars.TAILAI_RELEASE_WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.TAILAI_RELEASE_WEBHOOK_SECRET }}
           RELEASE_TAG: ${{ env.RELEASE_TAG }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          payload=$(jq -n --arg event 'release.published' --arg tag "$RELEASE_TAG" --arg repository "$REPOSITORY" \
-            '{event:$event,tag:$tag,repository:$repository}')
+          payload=$(jq -n --arg event 'release.published' --arg tag "$RELEASE_TAG" --arg repository "$REPOSITORY" --arg channel "$RELEASE_CHANNEL" \
+            '{event:$event,tag:$tag,repository:$repository,channel:$channel}')
           signature=$(printf '%s' "$payload" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | awk '{print $NF}')
           curl --fail --silent --show-error --max-time 20 -X POST "$WEBHOOK_URL" \
             -H 'Content-Type: application/json' -H "X-TailAI-Event: release.published" \

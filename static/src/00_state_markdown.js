@@ -404,7 +404,7 @@
     merge('auto_title_engine', value => typeof value === 'string');
     merge('auto_title_model', value => typeof value === 'string');
     merge('auto_title_priority', Array.isArray, value => sidebarIdList(value, 20, 64));
-    // 账号切换偏好同样跨端同步；本地存在未发改动时保留本地值。
+    // 额度用尽自动切号偏好同样跨端同步；本地存在未发改动时保留本地值。
     if (typeof remote.auto_switch_account === 'boolean' && !localSidebarEdits.has('auto_switch_account')) {
       state.uiPrefs.auto_switch_account = remote.auto_switch_account;
     }
@@ -484,6 +484,9 @@
     uiPrefs: {
       browser_notify: initPrefs.browser_notify === true,
       task_popup_notify: initPrefs.task_popup_notify !== false,
+      client_update_channel: initPrefs.client_update_channel === 'beta' ? 'beta' : 'stable',
+      default_relay_handoff_mode: ['none', 'links', 'summary'].includes(initPrefs.default_relay_handoff_mode)
+        ? initPrefs.default_relay_handoff_mode : 'none',
       subagent_escalate_effort: initPrefs.subagent_escalate_effort !== false,
       // AGY 同账号原生编排直通：旧偏好缺省时默认开启。
       agy_native_orchestrator: initPrefs.agy_native_orchestrator !== false,
@@ -523,7 +526,7 @@
       // 未配置时默认展示全部 5 个监控胶囊；允许用户自由增减。
       hud_capsules: cleanHudCapsules(initPrefs.hud_capsules),
       auto_translate_thinking: initPrefs.auto_translate_thinking === true,
-      // 保留旧客户端账号切换偏好字段，缺省值维持历史兼容。
+      // 额度用尽自动切号默认开启，旧版本无该值时保持开启。
       auto_switch_account: initPrefs.auto_switch_account !== false,
       // 积分制优先消耗即将到期账号默认开启，旧版本无该值时保持开启。
       prefer_expiring_credits: initPrefs.prefer_expiring_credits !== false,
@@ -538,7 +541,7 @@
     thinkTranslatePending: new Set(),
     quotes: [],
     pendingSelection: null,
-    ptyExitId: 'oracle_sg',
+    ptyExitId: 'direct',
     peer: null,
     hasPasscode: false,
     authInfo: {
@@ -565,7 +568,7 @@
       id: '',
       name: '',
       protocol: 'openai',
-      default_exit: 'oracle_sg',
+      default_exit: 'direct',
       base_url: '',
       api_key: '',
       models: [],
@@ -613,7 +616,7 @@
   function defaultDirectExitId() {
     const list = Array.isArray(state.exits) ? state.exits : [];
     const direct = list.find(item => item && item.id && item.mode === 'direct');
-    return direct ? direct.id : 'oracle_sg';
+    return direct ? direct.id : 'direct';
   }
 
   // 本地只保存用量汇总接口的公开快照；恢复后先显示，再异步核对。
@@ -711,6 +714,43 @@
     }
     if (prefsSaveTimer) clearTimeout(prefsSaveTimer);
     prefsSaveTimer = setTimeout(flushRemotePrefs, 320);
+  }
+
+  // 推荐设置等安全表单专用：绕过防抖，等待服务端确认后再报告成功。
+  // remove_keys 转换为后端已有的 null 删除语义；响应缺失 ui_prefs 或 HTTP 失败均如实返回。
+  async function saveUiPrefsNow(patch = {}, options = {}) {
+    const source = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+    const removeKeys = [...new Set([...(Array.isArray(options?.remove_keys) ? options.remove_keys : []),
+      ...(Array.isArray(options?.removeKeys) ? options.removeKeys : [])])].filter(key => typeof key === 'string' && key);
+    const payload = Object.assign({}, source);
+    for (const key of Object.keys(payload)) {
+      if (MERGE_PREF_KEYS.includes(key) && payload[key] && typeof payload[key] === 'object') {
+        payload[key] = Object.assign({}, pendingRemotePrefs[key] || {}, source[key] || {});
+      }
+      delete pendingRemotePrefs[key];
+    }
+    for (const key of removeKeys) { payload[key] = null; delete pendingRemotePrefs[key]; }
+    if (prefsSaveTimer) { clearTimeout(prefsSaveTimer); prefsSaveTimer = null; }
+    try {
+      // 先提交本地快照；失败时仍保留用户输入，下一次重试可再次提交。
+      saveUiPrefs(payload, false);
+      const data = await apiFetch('/api/ui-prefs', {method:'POST', body:JSON.stringify(payload), silent:true});
+      const prefs = data && data.ui_prefs;
+      if (!data || data.ok === false || !prefs || typeof prefs !== 'object' || Array.isArray(prefs)) {
+        throw new Error(data?.detail || data?.error || '服务端未返回有效的偏好确认');
+      }
+      for (const key of Object.keys(payload)) {
+        if (MERGE_PREF_KEYS.includes(key) && prefs[key] && typeof prefs[key] === 'object') {
+          state.uiPrefs[key] = Object.assign({}, state.uiPrefs[key] || {}, prefs[key]);
+        } else if (Object.hasOwn(prefs, key)) state.uiPrefs[key] = prefs[key];
+        else if (payload[key] === null) delete state.uiPrefs[key];
+      }
+      if (typeof applyRemoteUiPrefs === 'function') applyRemoteUiPrefs(prefs);
+      try { localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(state.uiPrefs)); } catch (_) {}
+      return {ok:true, prefs, error:''};
+    } catch (error) {
+      return {ok:false, prefs:state.uiPrefs, error:error?.message || String(error || '偏好保存失败')};
+    }
   }
 
   function mainAccountOptions(mode=state.selectedAccountMode, account=state.selectedAccount) {
@@ -2109,7 +2149,10 @@
     return /^conversation:\/\/([0-9a-f]{12})$/i.exec(String(value).trim())?.[1].toLowerCase() || '';
   }
   function referenceLink(id,title) {
-    return `<a class="md-file-chip" data-history-link="${escapeHtml(id)}" href="#thread=${escapeHtml(id)}">↗ ${escapeHtml(title || id)}</a>`;
+    // 引用芯片按会话 ID 取最新标题，避免改名后仍展示创建引用时的旧快照。
+    const latest = state.threads.find(row => row.id === id)?.title;
+    const label = String(latest || title || '').trim() || '未命名会话';
+    return `<a class="md-file-chip" data-history-link="${escapeHtml(id)}" href="#thread=${escapeHtml(id)}">↗ ${escapeHtml(label)}</a>`;
   }
   function showHistoryMenu(id) {
     const t=state.threads.find(row=>row.id===id);
@@ -2236,7 +2279,7 @@
       return;
     }
     tray.hidden = false;
-    tray.innerHTML = state.quotes.map((q, idx) => q.threadId ? `<div class="quote-card-item"><div class="quote-card-body">${referenceLink(q.threadId,q.title)}<button type="button" class="soft-btn is-sm" data-edit-reference="${idx}">查看 / 修改 ${q.items.length} 条节选</button></div><button type="button" class="quote-card-del" data-del-quote="${idx}" aria-label="移除对话引用">✕</button></div>` : `
+    tray.innerHTML = state.quotes.map((q, idx) => q.threadId ? `<div class="quote-card-item"><div class="quote-card-body">${referenceLink(q.threadId,state.threads.find(row => row.id === q.threadId)?.title || q.title)}<button type="button" class="soft-btn is-sm" data-edit-reference="${idx}">查看 / 修改 ${q.items.length} 条节选</button></div><button type="button" class="quote-card-del" data-del-quote="${idx}" aria-label="移除对话引用">✕</button></div>` : `
       <div class="quote-card-item">
         <div class="quote-card-body">
           <div class="quote-card-src">❝ 引用 ${escapeHtml(q.source || '回复')}</div>

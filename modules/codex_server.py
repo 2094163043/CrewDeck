@@ -1,6 +1,7 @@
 """主会话的 App Server 标准输入输出适配器；子代理仍使用 exec。"""
 import asyncio
 import json
+import logging
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -40,6 +41,11 @@ class _CodexConnection:
         self.alive = True
         self.allow_interactive_requests = False
         self._closed = False
+        self.thread_id = ''
+        # 最近一次回写值用于识别 thread/name/updated 回声；请求回执不进入业务 pending。
+        self._title_echo = {}
+        self._title_requests = set()
+        _ACTIVE_CONNECTIONS.add(self)
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
     def refresh_turn_context(self, env):
@@ -109,6 +115,7 @@ class _CodexConnection:
         if self._closed:
             return
         self._closed = True
+        _ACTIVE_CONNECTIONS.discard(self)
         try:
             await self._close_process()
         finally:
@@ -147,6 +154,8 @@ class _PoolEntry:
 
 # 键为 (binary, workspace, 环境指纹)，值为绑定该事件循环的空闲连接列表。
 _POOL: dict[tuple, list[_PoolEntry]] = {}
+# 包含运行中与温热池内的连接，供标题异步回写定位；关闭连接时移除。
+_ACTIVE_CONNECTIONS: set[_CodexConnection] = set()
 # Codex app-server model/list 轻量缓存：避免每次刷新频繁拉起进程。
 _CODEX_MODEL_CACHE: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
 _CODEX_MODEL_CACHE_TTL = 300.0
@@ -275,6 +284,7 @@ async def _pool_take(key, binary, env, preexec, workspace):
         if entry.loop is not loop:
             # 跨事件循环的进程无法安全 await，直接杀掉丢弃，避免悬空进程。
             entries.pop()
+            _ACTIVE_CONNECTIONS.discard(entry.conn)
             entry.conn.alive = False
             if entry.conn.turn_ctx is not None:
                 entry.conn.turn_ctx.close()
@@ -510,9 +520,42 @@ class _TurnText:
                             thinking=moved or was_thinking or part.in_thinking)
 
 
+async def sync_title_to_codex_async(db, thread_id, title):
+    """非阻塞回写已绑定且仍活跃的 Codex 连接；失败只记警告。"""
+    from .thread_titles import is_polluted_native_title
+    if is_polluted_native_title(title):
+        return False
+    try:
+        thread = db.get_thread(thread_id) or {}
+        sessions = thread.get('engine_sessions') or {}
+        ids = {str((value or {}).get('session_id') or '') if isinstance(value, dict) else str(value or '')
+               for key, value in sessions.items() if str(key).startswith('codex')}
+        ids.discard('')
+        sent = False
+        for conn in list(_ACTIVE_CONNECTIONS):
+            if conn.thread_id not in ids or not conn.reusable:
+                continue
+            if conn._title_echo.get(conn.thread_id) == title:
+                continue
+            # 先登记再写 IO，原生通知即使同步到达也会被识别为回声。
+            conn._title_echo[conn.thread_id] = title
+            try:
+                key = conn.request('thread/name/set', dict(threadId=conn.thread_id, name=title))
+            except Exception:
+                conn._title_echo.pop(conn.thread_id, None)
+                raise
+            conn._title_requests.add(key)
+            sent = True
+        return sent
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Codex 标题回写失败 thread_id=%s reason=%s',
+                                           thread_id, type(exc).__name__)
+        return False
+
+
 async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, effort, permission,
                            resume, attachments, control, acc, progress, register, native_slash: bool = False,
-                           reuse_pool: bool = False):
+                           reuse_pool: bool = False, system_rules='', on_title=None):
     """执行一轮原生 app-server 会话；reuse_pool=True 时优先复用温热连接。"""
     turn = None
 
@@ -524,6 +567,7 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
         pending = {}
         texts = _TurnText(acc)
         thread = ''
+        turn_prompt = prompt
 
         def tool_snapshot(key):
             index = acc._tool_index.get(key)
@@ -557,15 +601,28 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
                 opts['model'] = model
             if resume:
                 opts['threadId'] = resume
-            reply = await conn.handshake('thread/resume' if resume else 'thread/start', opts)
+            if system_rules:
+                # 独立开发者指令通道；续聊指纹未变时调用方传空串，不重复注入。
+                opts['developerInstructions'] = system_rules
+            try:
+                reply = await conn.handshake('thread/resume' if resume else 'thread/start', opts)
+            except (RuntimeError, OSError, ValueError, TimeoutError, KeyError):
+                if not system_rules:
+                    raise
+                # 旧版 app-server 不支持该字段时安全退回独立用户段。
+                # 构造新字典，避免修改调用方已记录的请求快照。
+                opts = {key: value for key, value in opts.items() if key != 'developerInstructions'}
+                reply = await conn.handshake('thread/resume' if resume else 'thread/start', opts)
+                turn_prompt = f'<workspace-rules>\n{system_rules}\n</workspace-rules>\n\n' + turn_prompt
             thread = acc.session_id = reply['thread']['id']
-            args = dict(threadId=thread, input=inputs(prompt, attachments))
+            conn.thread_id = thread
+            args = dict(threadId=thread, input=inputs(turn_prompt, attachments))
             if effort:
                 args['effort'] = effort
             early = deque()
-            words = prompt.split(None, 1)
+            words = turn_prompt.split(None, 1)
             if native_slash or words[:1] == ['/review']:
-                instructions = (words[1] if len(words) > 1 else '') if words[:1] == ['/review'] else prompt
+                instructions = (words[1] if len(words) > 1 else '') if words[:1] == ['/review'] else turn_prompt
                 target = dict(type='custom', instructions=instructions) if instructions else dict(type='uncommittedChanges')
                 reply = await conn.handshake('review/start', dict(threadId=thread, target=target, delivery='inline'), early)
             else:
@@ -622,12 +679,25 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
         try:
             while True:
                 msg = early.popleft() if early else await conn.read()
+                if 'method' not in msg and msg.get('id') in conn._title_requests:
+                    conn._title_requests.discard(msg['id'])
+                    continue
                 if 'method' not in msg and msg.get('id') in pending:
                     item = pending.pop(msg['id'])
                     confirmed = (msg.get('result') or {}).get('turnId') == turn
                     control.resolve(item, None if confirmed else (msg.get('error') or {}).get('message') or '原生轮次未确认')
                     continue
                 method, p = msg.get('method'), msg.get('params') or {}
+                if method == 'thread/name/updated':
+                    sid, raw = p.get('threadId'), p.get('threadName')
+                    if sid == thread and isinstance(raw, str) and raw.strip():
+                        from .thread_titles import is_polluted_native_title
+                        if not is_polluted_native_title(raw) and conn._title_echo.get(sid) != raw.strip():
+                            acc.native_title = raw.strip()
+                            acc.native_title_received = True
+                            if callable(on_title):
+                                on_title(raw)
+                    continue
                 if 'id' in msg and method in ('item/tool/requestUserInput', 'mcpServer/elicitation/request'):
                     # MCP 提问可能没有 turnId；带轮次标识时必须属于当前轮。
                     if ((p.get('threadId') and p['threadId'] != thread)
@@ -687,7 +757,9 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
             conn.allow_interactive_requests = False
             try:
                 # 解除提问等待后立即取消任务，避免关闭或停止时泄漏协程。
-                control.cancel_pending_question('本轮已结束')
+                cancel_question = getattr(control, 'cancel_pending_question', None)
+                if callable(cancel_question):
+                    cancel_question('本轮已结束')
             finally:
                 tasks = list(pending_questions)
                 for task in tasks:

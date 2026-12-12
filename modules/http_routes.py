@@ -1298,6 +1298,18 @@ def build_api_app(
             out.append(dict(ws, repo_root=repo_root, repo_name=repo_name, is_worktree=is_worktree))
         return out
 
+    def _authorize_workspace(raw_path):
+        try:
+            return workbench.authorize_workspace(raw_path, _registered_workspaces())
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    def _authorize_remote_workspace(raw_path):
+        try:
+            return workbench.authorize_remote_workspace(raw_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
     def _choice_patch(body, *, sending=False):
         prefix = '' if sending else 'preferred_'
         mode_key, account_key = prefix + 'account_mode', prefix + 'account'
@@ -1426,7 +1438,9 @@ def build_api_app(
         if isinstance(raw.get('default_subagent_account'), str):
             out['default_subagent_account'] = raw['default_subagent_account'].strip()[:48]
         for key in ('subagent_escalate_effort', 'agy_native_orchestrator'):
-            if isinstance(raw.get(key), bool):
+            if key in raw and raw[key] is None:
+                out[key] = None
+            elif isinstance(raw.get(key), bool):
                 out[key] = raw[key]
         # 运行参数：None 表示恢复出厂默认（保存时删除该键），其余按统一范围归一。
         from .subagent_harness import SUBAGENT_RUNTIME_DEFAULTS, clamp_runtime_value
@@ -1440,10 +1454,12 @@ def build_api_app(
             out['default_subagent_effort'] = value if value in efforts else ''
         if 'delegate_max_parallel' in raw:
             from .subagent_harness import clamp_delegate_max_parallel
-            out['delegate_max_parallel'] = clamp_delegate_max_parallel(raw['delegate_max_parallel'])
+            out['delegate_max_parallel'] = (None if raw['delegate_max_parallel'] is None
+                else clamp_delegate_max_parallel(raw['delegate_max_parallel']))
         if 'subagent_lock_wait_sec' in raw:
             from .subagent_harness import clamp_lock_wait_sec
-            out['subagent_lock_wait_sec'] = clamp_lock_wait_sec(raw['subagent_lock_wait_sec'])
+            out['subagent_lock_wait_sec'] = (None if raw['subagent_lock_wait_sec'] is None
+                else clamp_lock_wait_sec(raw['subagent_lock_wait_sec']))
         # 稀缺顾问位（Advisor）偏好：仅当请求显式携带时参与清洗合并，
         # 缺省即默认语义（advisor_enabled=False、advisor_harness=''、
         # advisor_gate_limit=3、advisor_breaker_pct=30），
@@ -1485,8 +1501,11 @@ def build_api_app(
         if 'last_permission_mode' in out:
             out['last_permission_mode'] = _permission_mode(out['last_permission_mode'])
         for key in ("show_unauth_engines", "drawer_open", "drawer_pinned", "show_local_gateways",
-                    "auto_switch_account", "prefer_expiring_credits"):
-            if isinstance(raw.get(key), bool):
+                    "auto_switch_account", "prefer_expiring_credits", "task_popup_notify", "browser_notify"):
+            # false 是有效显式值；null 表达删除覆盖并恢复缺省语义，不能被 bool(None) 吞掉。
+            if key in raw and raw[key] is None:
+                out[key] = None
+            elif isinstance(raw.get(key), bool):
                 out[key] = raw[key]
         if "hide_thinking" in raw:
             out["hide_thinking"] = bool(raw["hide_thinking"])
@@ -1525,10 +1544,16 @@ def build_api_app(
         for key, allowed in (
             ('sidebar_group_by', ('project', 'repo', 'env', 'status', 'none')),
             ('sidebar_sort_by', ('manual', 'updated', 'created')),
+            # 推荐设置弹窗：非法枚举不覆盖已保存值；缺省时更新渠道按 stable 处理。
+            ('client_update_channel', ('stable', 'beta')),
+            ('default_relay_handoff_mode', ('none', 'links', 'summary')),
         ):
-            value = raw.get(key)
-            if isinstance(value, str) and value in allowed:
-                out[key] = value
+            if key in raw and raw[key] is None:
+                out[key] = None
+            else:
+                value = raw.get(key)
+                if isinstance(value, str) and value in allowed:
+                    out[key] = value
         if isinstance(raw.get('sidebar_archived_only'), bool):
             out['sidebar_archived_only'] = raw['sidebar_archived_only']
         # 非法字段不参加浅合并；显式传空列表仍可清空已有偏好。
@@ -1562,7 +1587,8 @@ def build_api_app(
         if 'auto_translate_thinking' in raw:
             out['auto_translate_thinking'] = bool(raw['auto_translate_thinking'])
         if 'auto_title_enabled' in raw:
-            out['auto_title_enabled'] = bool(raw['auto_title_enabled'])
+            out['auto_title_enabled'] = None if raw['auto_title_enabled'] is None else bool(raw['auto_title_enabled'])
+        # 兼容旧标题设置契约：None 仍归一为空字符串并保留键；精准删键由 remove_keys 表达。
         if 'auto_title_engine' in raw:
             out['auto_title_engine'] = _clean_title_engine(raw['auto_title_engine'])
         if 'auto_title_model' in raw:
@@ -1965,6 +1991,8 @@ def build_api_app(
         return {"ui_prefs": _sanitize_ui_prefs(db.get_setting("ui_prefs") or {})}
 
     def merge_ui_prefs(body):
+        # 快照回滚契约：白名单字段显式传 null 即删除该覆盖键（标题引擎/模型保留旧空串语义）；
+        # remove_keys 可精准删除任意已保存的白名单覆盖键，用于还原“原本键不存在”的快照。
         existing = _sanitize_ui_prefs(db.get_setting("ui_prefs") or {})
         # 保存变更前的独立副本，用于判断本次提交是否真正产生了变化。
         before = copy.deepcopy(existing)
@@ -2003,6 +2031,13 @@ def build_api_app(
                 else:
                     merged.pop(engine_key, None)
             patch[key] = merged
+        # 显式删键仅作用于已清洗白名单中的字段；未知键与敏感键既不会落库也不会被删除。
+        remove_keys = body.get('remove_keys') if isinstance(body, dict) else None
+        if isinstance(remove_keys, list):
+            for key in remove_keys[:100]:
+                if isinstance(key, str) and (key in existing or key in patch):
+                    existing.pop(key, None)
+                    patch.pop(key, None)
         existing.update(patch)
         for key in [key for key, value in existing.items() if value is None]:
             existing.pop(key)
@@ -3152,6 +3187,7 @@ def build_api_app(
         body = await request.json()
         engine = str(body.get('preferred_engine') or body.get('engine') or 'agy').strip()
         _validate_main_engine(engine)
+        workspace_dir = _authorize_workspace(body.get("workspace_dir"))
         preferred_model = str(body.get("preferred_model") or "")
         preferred_effort = str(body.get("preferred_effort") or "")
         if engine == 'agy':
@@ -3164,7 +3200,7 @@ def build_api_app(
         t = db.create_thread(
             **_choice_patch(body),
             title=str(body.get("title") or "新对话"),
-            workspace_dir=body.get("workspace_dir"),
+            workspace_dir=workspace_dir,
             preferred_engine=engine,
             preferred_model=preferred_model,
             preferred_effort=preferred_effort,
@@ -3342,6 +3378,8 @@ def build_api_app(
     @app.patch("/api/threads/{thread_id}")
     async def api_patch_thread(thread_id: str, request: Request) -> dict[str, Any]:
         body = await request.json()
+        if 'workspace_dir' in body:
+            body['workspace_dir'] = _authorize_workspace(body['workspace_dir'])
         if 'pinned' in body and body['pinned'] not in (0, 1):
             raise HTTPException(400, 'pinned 必须为 0 或 1')
         if body.get('preferred_engine'):
@@ -3396,7 +3434,13 @@ def build_api_app(
         if not updated:
             raise HTTPException(status_code=404, detail="对话不存在")
         enriched = _enrich_thread(runner, updated)
-        if policy or any(key in body for key in ('preferred_engine','preferred_model','preferred_effort')):
+        if rename:
+            # 手动改名必须即时广播，并异步回写已绑定的 Codex 原生会话。
+            runner.broadcast_global(dict(type='thread_state', thread=enriched, title_updated=True))
+            sync = getattr(runner, 'sync_title_to_native_async', None)
+            if callable(sync):
+                sync(thread_id, updated['title'])
+        elif policy or any(key in body for key in ('preferred_engine','preferred_model','preferred_effort')):
             runner.broadcast_global(dict(type='thread_state', thread_id=thread_id, thread=enriched))
         return {"thread": enriched}
 
@@ -3486,7 +3530,10 @@ def build_api_app(
         policy = _choice_patch(body, sending=True)
         if 'subagent_override' in policy:
             body = dict(body, subagent_override=policy['subagent_override'])
-        workspace_dir = body.get("workspace_dir")
+        workspace_dir = _authorize_workspace(body.get("workspace_dir"))
+        # 未显式切换目录时，仍校验会话现有工作区；新会话则先校验数据库默认目录。
+        effective_workspace = _authorize_workspace(
+            workspace_dir or thread.get('workspace_dir') or DEFAULT_WORKSPACES[0]['path'])
 
         if mode == 'steer' and new_thread:
             raise HTTPException(409, '没有可追加的当前轮')
@@ -3514,7 +3561,7 @@ def build_api_app(
                 raise HTTPException(404, '会话不存在')
             if mode in ('', 'start') and runner.is_running(thread_id):
                 raise HTTPException(409, '当前会话正在运行')
-            ws = Path(thread['workspace_dir'] if mode == 'steer' else workspace_dir or thread['workspace_dir'])
+            ws = Path(effective_workspace)
             ensure_workspace(ws)
             try:
                 folder, attachments = await asyncio.to_thread(save_attachments, ws, body.get('attachments'))
@@ -3694,6 +3741,7 @@ def build_api_app(
 
         answer_text = interactive_questions.format_followup_answer_text(
             followup, cleaned_answers, cleaned_note)
+        workspace_dir = _authorize_workspace(thread.get('workspace_dir'))
         try:
             await runner.start_turn(
                 **_subagent_options({}, thread),
@@ -3704,7 +3752,7 @@ def build_api_app(
                 effort=str(thread.get('preferred_effort') or ''),
                 exit_choice=str(thread.get('preferred_exit') or 'auto'),
                 permission_mode=str(thread.get('permission_mode') or 'auto'),
-                workspace_dir=thread.get('workspace_dir'),
+                workspace_dir=workspace_dir,
             )
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(400 if isinstance(exc, ValueError) else 409, str(exc)) from exc
@@ -3785,6 +3833,8 @@ def build_api_app(
             raise HTTPException(400, '消息不能为空')
         engine = str(body.get('engine') or target['engine'] or thread['preferred_engine']).strip()
         _validate_main_engine(engine)
+        # 历史脏目录必须在停止运行、截断消息或恢复工作区之前被拒绝。
+        workspace_dir = _authorize_workspace(thread.get('workspace_dir'))
         run_options = _subagent_options(body, thread)
         mode = run_options.get('account_mode')
         account = run_options.get('account', '')
@@ -3844,6 +3894,7 @@ def build_api_app(
                                        effort=body.get('effort', target['effort']), exit_choice=thread['preferred_exit'],
                                        permission_mode=_permission_mode(body.get('permission_mode', thread['permission_mode'])),
                                        **run_options, attachments=user['attachments'],
+                                       workspace_dir=workspace_dir,
                                        reuse_user=None if editing else user)
         return {**started, **restoration} if editing else started
 
@@ -4107,6 +4158,11 @@ def build_api_app(
         engine = str(body.get('engine') or source['engine'] or 'agy').strip()
         model = str(body.get('model', source['model'] if engine == source['engine'] else '') or '').strip()
         _validate_main_engine(engine)
+        # PC 接力最终创建的是云端会话，必须按云端默认/显式目录授权，且早于接管、写消息与启动。
+        target_ws = str(body.get('workspace_dir') or DEFAULT_WORKSPACES[0]['path']).strip()
+        if target_ws.startswith(("C:", "c:", "D:", "d:", "E:", "e:", "\\\\")) or not target_ws.startswith('/'):
+            target_ws = DEFAULT_WORKSPACES[0]['path']
+        target_ws = _authorize_workspace(target_ws)
         policy = _choice_patch(body, sending=True)
         try:
             account = gb.resolve_main_account(db, engine, model, policy.get('preferred_account_mode'),
@@ -4128,7 +4184,7 @@ def build_api_app(
                     effort=str(body.get('effort') or ''),
                     exit_id=str(body.get('exit_id') or 'auto'),
                     permission_mode=_permission_mode(body.get('permission_mode')),
-                    workspace_dir=body.get('workspace_dir'),
+                    workspace_dir=target_ws,
                     resume_pending=resume_pending,
                     takeover_info=takeover,
                     start_turn=False,
@@ -4215,6 +4271,12 @@ def build_api_app(
         text = str(body.get("text") or "").strip()
         if not text:
             raise HTTPException(status_code=400, detail="消息内容不能为空")
+        # 真机路径属于远端文件系统：在 RPC 前执行独立词授权，不能套用 Hub 路径解析。
+        detail = await asyncio.to_thread(bridge_mgr.get_session_detail, session_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail='本机会话不存在')
+        remote_ws = _authorize_remote_workspace(
+            body.get('workspace_dir') or detail['session'].get('workspace_dir') or '')
         try:
             return await bridge_mgr.send_pc_turn(
                 mode=body.get('mode') or 'start', session_id=session_id,
@@ -4223,7 +4285,7 @@ def build_api_app(
                 model=str(body.get("model") or ""),
                 effort=str(body.get("effort") or ""),
                 permission_mode='plan' if _permission_mode(body.get("permission_mode")) == 'plan' else 'auto',
-                workspace_dir=str(body.get("workspace_dir") or ""),
+                workspace_dir=remote_ws,
             )
         except ValueError as ve:
             raise HTTPException(status_code=404, detail=str(ve)) from ve

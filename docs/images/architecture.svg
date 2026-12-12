@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">
-  <title id="title">CrewDeck v1.1.0 系统架构与核心能力</title>
+  <title id="title">CrewDeck v1.2.0 系统架构与核心能力</title>
   <desc id="desc">CrewDeck 三栏架构示意图：六端原生客户端与 Web/PWA 接入，CrewDeck 控制面负责主审子做、Agent OS、接力与监工，右侧连接原生 AI CLI、自定义 API 渠道与安全出口。</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
@@ -11,7 +11,7 @@
     </marker>
   </defs>
   <rect x="8" y="8" width="1184" height="604" rx="24" fill="url(#bg)" stroke="#CBD5E1"/>
-  <text x="48" y="54" fill="#0F172A" font-size="25" font-weight="750">CrewDeck v1.1.0</text>
+  <text x="48" y="54" fill="#0F172A" font-size="25" font-weight="750">CrewDeck v1.2.0</text>
   <text x="48" y="80" fill="#475569" font-size="13">主动式多 CLI 编排与跨会话接力工作台 · 六端原生客户端 + Web/PWA</text>
   <rect x="966" y="34" width="186" height="34" rx="17" fill="#EFF6FF" stroke="#BFDBFE"/>
   <text x="1059" y="56" text-anchor="middle" fill="#1D4ED8" font-size="12" font-weight="700">M4 统一图标体系</text>

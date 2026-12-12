@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """六端发布版本、M4 图标、CI/Release 与热更新兼容契约回归测试。"""
 
+import importlib.util
 import json
 import re
 import unittest
@@ -10,7 +11,13 @@ ROOT = Path(__file__).resolve().parents[3]
 CLIENTS = ROOT / "clients"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
 CI_YML = ROOT / ".github" / "workflows" / "ci-check.yml"
-EXPECTED_VERSION = "1.1.1"
+MANIFEST_SPEC = importlib.util.spec_from_file_location(
+    "generate_manifest", CLIENTS / "scripts" / "generate_manifest.py"
+)
+generate_manifest = importlib.util.module_from_spec(MANIFEST_SPEC)
+MANIFEST_SPEC.loader.exec_module(generate_manifest)
+EXPECTED_VERSION = "1.2.0"
+EXPECTED_ANDROID_VERSION_CODE = str(generate_manifest.compute_android_version_code(EXPECTED_VERSION))
 EXPECTED_PUBKEY = (
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNFNEQ1N0Q4NEEzNDU2ODEK"
     "UldTQlZqUksyRmROUHBMbjRmRW1nWDQxanVZaGNrcVZISUx5WDByTFQ3ME9RTFNNS3AvL0RmTUIK"
@@ -30,8 +37,8 @@ def _one_match(pattern: str, text: str, label: str) -> re.Match:
 class ReleaseVersionSyncTests(unittest.TestCase):
     """发布版本与兼容契约的标准 unittest 回归用例。"""
 
-    def test_six_client_versions_are_1_1_1(self):
-        """桌面三份配置与 Android/iOS/HarmonyOS 版本统一为 1.1.1。"""
+    def test_six_client_versions_are_1_2_0(self):
+        """桌面三份配置与 Android/iOS/HarmonyOS 版本统一为 1.2.0。"""
         pkg_version = json.loads(_read("desktop/package.json"))["version"]
         conf_version = json.loads(_read("desktop/src-tauri/tauri.conf.json"))["version"]
         cargo_version = _one_match(
@@ -75,11 +82,12 @@ class ReleaseVersionSyncTests(unittest.TestCase):
         self.assertEqual(conf_version, EXPECTED_VERSION)
         self.assertEqual(cargo_version, EXPECTED_VERSION)
         self.assertEqual(android_name, EXPECTED_VERSION)
-        self.assertEqual(android_code, "10101")
+        self.assertEqual(android_code, EXPECTED_ANDROID_VERSION_CODE)
+        self.assertEqual(EXPECTED_ANDROID_VERSION_CODE, "1020099")
         self.assertEqual(set(ios_versions), {EXPECTED_VERSION})
-        self.assertEqual(ios_build, "3")
+        self.assertEqual(ios_build, "4")
         self.assertEqual(harmony_name, EXPECTED_VERSION)
-        self.assertEqual(harmony_code, "10101")
+        self.assertEqual(harmony_code, EXPECTED_ANDROID_VERSION_CODE)
         self.assertEqual(harmony_packages, [EXPECTED_VERSION, EXPECTED_VERSION])
         self.assertEqual(native_bridge_version, EXPECTED_VERSION)
 
@@ -164,10 +172,10 @@ class ReleaseVersionSyncTests(unittest.TestCase):
                 self.assertNotIn("--ignore-glob", line, "%s 仍存在隐私审计忽略项" % path.name)
 
     def test_release_defaults_and_build_matrix_cover_desktop_and_android(self):
-        """发布默认标签为 v1.1.1，桌面五产物与 Android 均自动构建。"""
+        """发布默认标签为 v1.2.0，桌面五产物与 Android 均自动构建。"""
         text = RELEASE_YML.read_text(encoding="utf-8")
-        self.assertIn("default: 'v1.1.1'", text)
-        self.assertIn('tag="${RELEASE_TAG:-v1.1.1}"', text)
+        self.assertIn("default: 'v1.2.0'", text)
+        self.assertIn('needs.metadata.outputs.version', text)
         self.assertNotIn("v1.0.0", text)
         for marker in (
             "windows-x86_64",
@@ -178,7 +186,7 @@ class ReleaseVersionSyncTests(unittest.TestCase):
             "name: release-android",
         ):
             self.assertIn(marker, text, "发布矩阵缺少：%s" % marker)
-        self.assertIn("needs: [desktop, android, ios, harmony]", text)
+        self.assertIn("needs: [metadata, desktop, android, ios, harmony]", text)
         self.assertIn("CrewDeck_${VERSION}_android.apk", text)
         self.assertIn("TAURI_SIGNING_PRIVATE_KEY", text)
 

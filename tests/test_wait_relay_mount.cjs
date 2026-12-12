@@ -67,6 +67,83 @@ assert.match(shell,/state\.activePcSessionId \? null/, '本机会话应传 null 
 // 停靠宿主展示状态跟随横条：无接力时隐藏不占位。
 assert.match(shell,/host\.hidden = !bannerEl/, '无等待接力时停靠宿主必须保持隐藏不占位');
 
+// 3b. 接力模型选择宿主契约：只读目录 + 会话偏好回写，三处入口共享同一 hooks 构造器。
+{
+  const start=shell.indexOf('  function buildWaitRelayHooks()');
+  const end=shell.indexOf('  // 等待横条停靠宿主',start);
+  assert.ok(start>=0 && end>start,'10_shell_threads.js 应定义共用 buildWaitRelayHooks');
+  const hooksSource=shell.slice(start,end);
+  for (const method of ['getModelCatalog','getEngineModels','formatModelChoice','onTargetThreadUpdated']) {
+    assert.match(hooksSource,new RegExp('\\b'+method+'\\s*:'),'共用 hooks 应暴露 '+method);
+  }
+  for (const helper of ['nativeCliEngines','groupEngineModels','subagentAccountSpec','gatewayAccountBinding','accountName','cleanEngineTitle','cleanModelName','depthName','modelRateSuffix','restoreComposerChoice','syncControlsUI']) {
+    assert.match(hooksSource,new RegExp('\\b'+helper+'\\b'),'模型目录 hooks 应复用宿主助手 '+helper);
+  }
+  // AGY 展示名与分组标题共用末尾档位清理：覆盖连字符、空格、下划线与括号后缀。
+  assert.ok(hooksSource.includes("const modelLevelSuffix = /(?:[-_\\s]+|\\s*\\()(minimal|low|medium|high|xhigh|max)\\)?$/i;"),
+    'AGY 档位后缀正则必须覆盖分隔符与括号形式');
+  const cleanerStart=hooksSource.indexOf('    const modelLevelSuffix =');
+  const cleanerEnd=hooksSource.indexOf('    const invoke =',cleanerStart);
+  assert.ok(cleanerStart>=0 && cleanerEnd>cleanerStart,'应能定位统一档位清理助手');
+  const cleanAgyModelName=vm.runInNewContext(`(() => { const text = value => value == null ? '' : String(value);\n${hooksSource.slice(cleanerStart,cleanerEnd)}\nreturn cleanAgyModelName; })()`);
+  for (const label of ['Gemini 4 Neon -Low','Gemini 4 Neon Low','Gemini 4 Neon_Medium','Gemini 4 Neon (High)','Gemini 4 Neon (Xhigh)']) {
+    assert.equal(cleanAgyModelName(label),'Gemini 4 Neon','展示名应清理末尾档位：'+label);
+  }
+  assert.equal(cleanAgyModelName('Gemini 4 Neon High Quality'),'Gemini 4 Neon High Quality','不得误删非末尾档位词');
+  assert.doesNotMatch(hooksSource,/\b(?:commitModel|rememberModelChoice|saveUiPrefs|switchModelAccount)\s*\(/,
+    '只读 hooks 严禁提交模型、持久化偏好或切换全局账号');
+  assert.match(hooksSource,/onTargetThreadUpdated: targetThread =>/,'目标会话偏好回调应只接收目标线程');
+  assert.match(hooksSource,/preferred_account: state\.selectedAccountMode === 'fixed'/, '固定账号策略以外不得透传账号锁');
+  // 思考深度：AGY/显式禁用/无 efforts 均为空；目录能力标记必须跟随实际档位数。
+  const effortStart=hooksSource.indexOf('    const effortRows =');
+  const groupedStart=hooksSource.indexOf('    const groupedModels =');
+  const modelInfoStart=hooksSource.indexOf('    const modelInfo =');
+  assert.ok(effortStart>=0 && groupedStart>effortStart && modelInfoStart>groupedStart,'应能定位深度、分组与文案助手');
+  const effortSource=hooksSource.slice(effortStart,groupedStart);
+  assert.match(effortSource,/text\(engine\)\.toLowerCase\(\) === 'agy' \|\| spec\?\.supports_effort === false\) return \[\];/,
+    'AGY 与 supports_effort=false 不得返回独立思考档位');
+  assert.match(effortSource,/if \(!Array\.isArray\(spec\?\.efforts\) \|\| !spec\.efforts\.length\) return \[\];/,
+    '未声明 efforts 的引擎不得硬塞默认档位');
+  assert.doesNotMatch(effortSource,/\['', 'low', 'medium', 'high'\]/,'不得虚构默认思考档位');
+  assert.match(hooksSource,/supports_effort: efforts\.length > 0/,'目录能力标记必须与实际 efforts 对齐');
+  // 分组：仅内嵌多档位展开 levels；普通单模型必须保持空 levels。
+  const groupedSource=hooksSource.slice(groupedStart,modelInfoStart);
+  assert.match(groupedSource,/cleanAgyModelName\(invoke\(cleanModelName, text\(group\?\.label\) \|\| group\?\.id\)\)/,
+    'AGY 多档位分组标题必须复用统一档位清理');
+  assert.match(groupedSource,/const multiLevel = group\?\.grouped === true && options\.length > 1;/,
+    '仅 grouped 且多个 options 时展开档位');
+  assert.match(groupedSource,/id: multiLevel \? text\(group\?\.id\)\.replace\(depthSuffix, ''\) : text\(group\?\.id\)/,
+    'AGY 多档位分组 ID 必须规范为去除 depthSuffix 的模型基名');
+  assert.match(groupedSource,/singleModelId: multiLevel \? '' : text\(group\?\.id\)/,'单模型必须直接回传模型 ID');
+  assert.match(groupedSource,/levels: multiLevel \? options\.map\([\s\S]*?\)\) : \[\]/,
+    '非分组单模型 levels 必须为空数组');
+  // 文案：AGY 后缀提取有效深度；summary/compact 不重复拼接账号徽标。
+  assert.match(relay,/main\.textContent = summary;/,'触发按钮主文案应直接显示摘要，不重复执行模型前缀');
+  assert.match(relay,/main\.title = summary;/,'触发按钮 title 应保留完整摘要');
+  assert.match(relay,/const btn = pill\(String\(level\.label \|\| id\), 'data-wr-model', id, draft\.model === id,/,
+    'AGY 档位必须复用 pill 胶囊助手');
+  assert.match(relay,/btn\.setAttribute\('data-wr-level', String\(level\.effort \|\| ''\)\);/,
+    'AGY 档位胶囊必须保留 data-wr-level 契约');
+  assert.doesNotMatch(relay,/\.wr-model-levels[\s\S]{0,500}const btn = makeElement\('button', 'wr-model-option'\)/,
+    'AGY 档位容器不得再渲染整行 wr-model-option 卡片');
+  // 文案：AGY 后缀提取有效深度；summary/compact 不重复拼接账号徽标。
+  const modelInfoSource=hooksSource.slice(modelInfoStart,hooksSource.indexOf('    return {',modelInfoStart));
+  assert.match(modelInfoSource,/if \(isAgy\) modelLabel = cleanAgyModelName\(modelLabel\);/,
+    'AGY 摘要模型名必须复用统一档位清理');
+  assert.match(modelInfoSource,/modelId\.match\(depthSuffix\)/,'AGY 应从模型 ID 提取内嵌档位');
+  assert.match(modelInfoSource,/const effectiveEffort = text\(effort\) \|\| embeddedEffort;/,
+    '显式 effort 优先，空值时回退 AGY 内嵌档位');
+  assert.match(modelInfoSource,/invoke\(depthName,\s*effectiveEffort\)/,'深度文案必须使用有效档位');
+  assert.match(modelInfoSource,/const summary = \[engineLabel, modelLabel, effortLabel\]/,'summary 仅含引擎、模型与深度');
+  assert.match(modelInfoSource,/const compact = \[engineLabel, modelLabel\]/,'compact 仅含引擎与模型');
+  assert.match(modelInfoSource,/const accountBadge = fixed && text\(account\) \? '锁定 · '/,
+    '账号徽件独立返回且使用锁定文案');
+  for (const [name,code] of [['10_shell_threads.js',shell],['60_composer_commands.js',composer],['90_events_init.js',events]]) {
+    assert.match(code,/hooks: buildWaitRelayHooks\(\)/,name+' 的接力入口必须注入完整 hooks');
+  }
+  assert.match(shell,/hooks\.onTargetThreadUpdated\(target\)/,'横条保存/变更后应同步目标会话偏好');
+}
+
 // 4. 90_events_init.js：会话菜单幂等注入三项入口 + 全局事件转发 + onSaved 内存态同步。
 assert.match(events,/function openHistoryMenuWithRelay\(id\)/, '应定义会话菜单统一入口');
 assert.match(events,/showHistoryMenu\(id\);\s*\n\s*mountWaitRelayMenuActions\(id\);/, '入口应先打开原菜单再挂载接力动作');
@@ -112,6 +189,9 @@ assert.match(composer,/else openWaitRemindSlash\(''\);/, 'acceptSlash /remind �
 // 空白新对话：无 activeThread 时附带 draftConfig 与 create_target 标记，由后端新建下游会话。
 assert.match(composer,/function wrRelayDraftConfig\(\)/, '应实现 draftConfig 收集助手');
 assert.match(composer,/workspace_dir: state\.workspaceDir \|\| '',/, 'draftConfig 必须携带工作区目录');
+assert.match(composer,/reasoning_effort: state\.selectedEffort \|\| '',/, 'draftConfig 必须携带思考深度');
+assert.match(composer,/preferred_account_mode: state\.selectedAccountMode \|\| '',/, 'draftConfig 必须携带账号策略');
+assert.match(composer,/preferred_account: state\.selectedAccountMode === 'fixed' \? \(state\.selectedAccount \|\| ''\) : '',/, 'draftConfig 仅在固定账号模式携带账号 ID');
 assert.match(composer,/if \(!thread\) \{ opts\.draftConfig = wrRelayDraftConfig\(\); opts\.create_target = true; opts\.createTarget = true; \}/, '空白新对话必须附带 draftConfig 与 create_target 标记');
 // onSaved 调用内存态同步辅助：60 内 wrApplyRelaySavedMemory 优走 91 的 applySavedRelayToState。
 assert.match(composer,/function wrApplyRelaySavedMemory\(savedRelay, newThread, explicitTargetId\)/, '应实现接力保存内存态同步助手');
@@ -120,6 +200,10 @@ assert.match(composer,/relay\.applySavedRelayToState === 'function'/, '内存态
 assert.match(composer,/relay\.applyReminderToState === 'function'/, '提醒同步必须优走 91 的 applyReminderToState');
 assert.match(composer,/wrApplyRelaySavedMemory\(savedRelay, newThread, ''\)/, '/relay 运行中场景 onSaved 同步内存态（explicitTargetId 传空串）');
 assert.match(composer,/wrApplyRelaySavedMemory\(savedRelay, newThread, thread \? thread\.id : ''\)/, '/relay 空闲场景 onSaved 同步内存态');
+assert.match(composer,/const prevActiveId = state\.activeThreadId != null \? String\(state\.activeThreadId\) : '';/, '同步内存前必须记录原活跃会话 ID');
+assert.match(composer,/const currentUpdated = Boolean\(newThread && newThread\.id != null && prevActiveId && String\(newThread\.id\) === prevActiveId\);/, '仅 newThread.id 等于原活跃会话 ID 时视为原地更新');
+assert.match(composer,/hooks\.onTargetThreadUpdated\(newThread\)/, '当前活跃会话保存后应同步目标模型与底栏');
+assert.match(composer,/if \(newThread && newThread\.id != null && !currentUpdated\) void selectThread\(newThread\.id, true\);/, '仅新建不同会话时保持原有切入逻辑');
 assert.match(composer,/onChanged: \(finalVal, tid\) => \{ wrApplyReminderMemory\(tid, finalVal === true\); \}/, '/remind 切换受理后应同步内存态');
 // /relay 模式选择：运行中 → from_upstream；空闲/无会话 → for_target。
 assert.match(composer,/mode: 'from_upstream', upstreamThread: thread,/, '/relay 运行中会话应按 from_upstream 打开');
@@ -206,6 +290,7 @@ async function testSnapshotAndLoadThread(){
     state,WebSocket:FakeWebSocket,location:{protocol:'http:',host:'test'},
     validVersion:()=>false,reconnectOnClose(){},retryDelays:{threadWs:1000},
     connectThreadWs(){},syncCompactThread(){},resetHistory(){},mergeLiveMessages:(next)=>next,
+    syncLiveThread:(update)=>apply(update),
     renderStream(){},syncControlsUI(){},scrollBottom(){},applyQueueThread:apply,
   };
   context.connectThreadWs=vm.runInNewContext('(()=>{'+connectWsSource+'return connectThreadWs;})()',context);

@@ -1,6 +1,7 @@
 """scripts/privacy_audit.py 单元测试（全部使用 tmp_path 动态合成样例）。"""
 from __future__ import annotations
 
+import ipaddress
 import json
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def test_detects_personal_paths_and_secrets(tmp_path: Path):
     fake_pat = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2'
     fake_key = 'sk-' + 'proj-' + 'Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2'
     fake_pem = '-----BEGIN ' + 'OPENSSH ' + 'PRIVATE KEY-----'
-    fake_ip = '100.' + '94.40.71'  # privacy-audit: ignore
+    fake_ip = str(ipaddress.IPv4Address('100.64.0.0') + 1)
     fake_win = 'C:\\Users\\' + 'AlicePersonal' + '\\Desktop\\'
 
     (tmp_path / 'leak.txt').write_text(
@@ -62,7 +63,7 @@ def test_detects_personal_paths_and_secrets(tmp_path: Path):
 
 def test_inline_ignore_and_skip_dirs_and_custom_forbid(tmp_path: Path, capsys):
     """行内豁免、跳过 backups/.git、ignore-glob 与自定义 forbid 均应按预期生效。"""
-    fake_ip = '100.' + '64.0.1'
+    fake_ip = str(ipaddress.IPv4Address('100.64.0.0') + 1)
     (tmp_path / 'doc.md').write_text(
         f'Demo host: {fake_ip}  # privacy-audit: ignore\n'
         'Legacy handle: old_private_brand_token\n',

@@ -1080,7 +1080,7 @@
     const exits = Array.isArray(state.exits) ? state.exits.filter(ex => ex && ex.id && ex.id !== 'auto') : [];
     if (exits.length) return exits.map(ex => ({id: ex.id, label: ex.short_name || ex.name || ex.id}));
     return [
-      { id: 'oracle_sg', label: '新加坡直出' },
+      { id: 'direct', label: '默认直连' },
       { id: 'home_att', label: 'AT&T 家宽' },
       { id: 'cloud_us', label: '云端出口' },
       { id: 'home_us', label: '家宽出口' }

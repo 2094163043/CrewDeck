@@ -1,5 +1,5 @@
-const SHELL = 'tailai-shell-bdb4ed848a';
-const STATIC = 'tailai-static-bdb4ed848a';
+const SHELL = 'tailai-shell-8f075f64de';
+const STATIC = 'tailai-static-8f075f64de';
 self.addEventListener('push', event => {
   event.waitUntil((async () => {
     let payload = {};
@@ -69,25 +69,31 @@ self.addEventListener('notificationclick', event => {
     if (typeof client.postMessage === 'function') client.postMessage({type: 'tailai_open_task', scope, id});
   })().catch(() => {}));
 });
+self.addEventListener('message', event => {
+  if (event.data?.type === 'SKIP_WAITING') self.skipWaiting();
+});
 self.addEventListener('install', event => {
-  // 并行预热同源首页外壳并跳过等待，预热失败不影响激活。
+  // 预缓存成功后立即结束 install，进入可供前端监听的 waiting；失败则保留旧壳。
   const shellUrl = new URL('/', self.location.origin).href;
-  event.waitUntil(Promise.all([
-    fetch(shellUrl, {cache:'no-cache'}).then(response => {
-      if (!response.ok) return;
-      return caches.open(SHELL).then(cache => cache.put(shellUrl, response.clone())).catch(() => {});
-    }).catch(() => {}),
-    self.skipWaiting()
-  ]));
+  event.waitUntil((async () => {
+    const response = await fetch(shellUrl, {cache: 'no-cache'});
+    if (!response.ok) throw new Error('shell precache HTTP ' + response.status);
+    const cache = await caches.open(SHELL);
+    await cache.put(shellUrl, response.clone());
+    // 不调用 skipWaiting：由安全协调器在用户确认后发送 SKIP_WAITING。
+  })());
 });
 self.addEventListener('activate', event => event.waitUntil((async () => {
-  const old = (await caches.keys()).filter(key => /^tailai-(shell|static)-/.test(key) && ![SHELL, STATIC].includes(key));
+  // 只删除带明确版本号的旧壳/静态缓存，未知第三方缓存不动。
+  const old = (await caches.keys()).filter(key => /^tailai-(shell|static)-[0-9a-f]{8,}$/.test(key) && ![SHELL, STATIC].includes(key));
   await Promise.all(old.map(key => caches.delete(key)));
   await self.clients.claim();
 })()));
 
 async function fetchAndStore(bucket, request, options) {
   const response = await fetch(request, options);
+  // 服务端瞬断返回的错误页不能覆盖可用外壳。
+  if (response.status >= 500) throw new Error('origin HTTP ' + response.status);
   if (response.ok) await caches.open(bucket).then(cache => cache.put(request, response.clone())).catch(() => {});
   return response;
 }

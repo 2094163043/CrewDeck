@@ -21,8 +21,12 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebResourceError
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.Gravity
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var currentPageUrl: String = ServerStore.CONNECT_URL
     private var pendingInstall: String? = null
     private var chooserCallback: ValueCallback<Array<Uri>>? = null
+    private lateinit var offlinePage: LinearLayout
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         emitNativeEvent("notification-permission", """{"granted":$granted}""")
@@ -82,6 +87,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         webView = findViewById(R.id.web_view)
+        buildOfflinePage()
         ViewCompat.setOnApplyWindowInsetsListener(webView) { view, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
@@ -99,6 +105,7 @@ class MainActivity : AppCompatActivity() {
         }
         // 文档首帧脚本可能同步调用 JavaScript 接口，必须先完成注册。
         webView.addJavascriptInterface(bridge, "TailAINativeInternal")
+        webView.addJavascriptInterface(this, "TailAIUpdateBridge")
         configureWebView()
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(webView, bridge.documentStartScript(), setOf("*"))
@@ -216,15 +223,25 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 pageReady = false
+                offlinePage.visibility = View.GONE
+                webView.visibility = View.VISIBLE
                 if (!url.isNullOrBlank()) currentPageUrl = url
                 bridge.setCurrentUrl(url.orEmpty())
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
-                if (bridge.isAllowedOrigin(url.orEmpty())) bridge.inject()
+                if (bridge.isAllowedOrigin(url.orEmpty())) {
+                    bridge.inject()
+                    installUpdateChannelBridge()
+                }
                 pageReady = bridge.isAllowedOrigin(url.orEmpty())
                 deliverPendingTask()
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                // 子资源失败不应覆盖正常页面；只有主文档失败才展示离线兜底。
+                if (request.isForMainFrame) showOfflinePage()
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
@@ -249,6 +266,84 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    /** 为共享连接页补第二个通道参数，旧原生桥接协议保持兼容。 */
+    private fun installUpdateChannelBridge() {
+        val script = """
+            (function () {
+              var native = window.TailAINative;
+              var bridge = window.TailAIUpdateBridge;
+              if (!native || !bridge || native.__tailaiChannelPatched) return;
+              native.checkShellUpdate = function (serverUrl, channel) {
+                return Promise.resolve(bridge.requestUpdate(serverUrl || '', channel || 'stable'));
+              };
+              Object.defineProperty(native, '__tailaiChannelPatched', {value:true});
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script, null)
+    }
+
+    @JavascriptInterface
+    fun requestUpdate(serverUrl: String, channel: String): String {
+        if (!bridge.isAllowedOrigin(currentPageUrl)) return "{\"status\":\"error\",\"message\":\"origin_not_allowed\"}"
+        val safeChannel = AppUpdater.normalizeChannel(channel) ?: return "{\"status\":\"invalid-metadata\"}"
+        updater.check(BuildConfig.VERSION_NAME, serverUrl.ifBlank { null }, safeChannel)
+        return "{\"status\":\"checking\"}"
+    }
+
+    @JavascriptInterface
+    fun cancelUpdateCheck() {
+        if (bridge.isAllowedOrigin(currentPageUrl)) updater.cancelCheck()
+    }
+
+    private fun showOfflinePage() {
+        pageReady = false
+        pendingTask = null
+        webView.visibility = View.GONE
+        offlinePage.visibility = View.VISIBLE
+    }
+
+    private fun retryPage() {
+        clearPageError()
+        offlinePage.visibility = View.GONE
+        webView.visibility = View.VISIBLE
+        val url = currentPageUrl.takeIf { it.isNotBlank() } ?: ServerStore.CONNECT_URL
+        webView.loadUrl(url)
+    }
+
+    private fun buildOfflinePage() {
+        offlinePage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(48, 32, 48, 32)
+            setBackgroundColor(Color.parseColor(store.bgHex()))
+            visibility = View.GONE
+        }
+        offlinePage.addView(TextView(this).apply {
+            text = "暂时无法连接"
+            textSize = 23f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(store.theme().let { if (it == "light") "#1d2430" else "#eef1f7" }))
+        })
+        offlinePage.addView(TextView(this).apply {
+            text = "请检查网络与服务器地址，恢复连接后重试。"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(0, 16, 0, 28)
+            setTextColor(Color.parseColor("#697180"))
+        })
+        offlinePage.addView(Button(this).apply {
+            text = "立即重试"
+            setOnClickListener { retryPage() }
+        })
+        (webView.parent as? android.view.ViewGroup)?.addView(
+            offlinePage,
+            android.view.ViewGroup.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
     }
 
     private fun downloadWithManager(url: String, userAgent: String, contentDisposition: String?, mimeType: String?) {

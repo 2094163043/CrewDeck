@@ -879,9 +879,35 @@
       || ['customProviderForm','passForm','customModelForm','glmKeyForm','kimiKeyForm','addWsForm'].includes(form.id));
   }
 
+  // 刷新草稿携带会话作用域，防止本机会话与云端会话之间张冠李戴。
+  function reloadDraftScope() {
+    if (typeof state !== 'undefined' && state?.activePcSessionId) return { scope: 'pc', id: String(state.activePcSessionId) };
+    return { scope: 'cloud', id: String(state?.activeThreadId || '') };
+  }
+
+  function flushReloadDraft() {
+    const input = $('promptInput');
+    if (!input) return null;
+    const target = reloadDraftScope();
+    const draft = {
+      scope: target.scope, id: target.id, text: String(input.value || ''),
+      tid: target.id, // 兼容旧恢复器与既有调试工具
+      ts: Date.now()
+    };
+    try { sessionStorage.setItem('tailai_reload_draft_v1', JSON.stringify(draft)); } catch (_) {}
+    return draft;
+  }
+
+  function hasUnsentAttachments() {
+    // 附件是 60_composer_commands.js 的内存状态；通过其渲染的稳定列表检测，不侵入该模块。
+    const list = $('attachmentList');
+    return Boolean(list && Array.from(list.children).some(node => node.tagName === 'BUTTON'));
+  }
+
   // 统一刷新入口：保留输入草稿，限时检查更新，再交给浏览器或测试钩子重载。
   function reloadWorkbenchApp() {
     if (window.__tailaiReloading === true) return;
+    if (hasUnsentAttachments() && !window.confirm('当前还有未发送的内存附件，刷新后会丢失。请先发送、移除或暂存附件；仍要刷新吗？')) return;
     const doReload = async () => {
       window.__tailaiReloading = true;
       const refreshButtons = [$('topRefreshBtn'), $('sideRefreshBtn')].filter(Boolean);
@@ -890,16 +916,7 @@
         button.setAttribute('aria-busy', 'true');
         button.disabled = true;
       }
-      const input = $('promptInput');
-      if (input && input.value) {
-        try {
-          sessionStorage.setItem('tailai_reload_draft_v1', JSON.stringify({
-            text: input.value,
-            tid: (typeof state !== 'undefined' && state.activeThreadId) || '',
-            ts: Date.now()
-          }));
-        } catch (_) {}
-      }
+      flushReloadDraft();
       // 更新检查最多等待 1.2 秒，网络异常或浏览器不支持时也继续重载。
       const checkServiceWorkerUpdate = async () => {
         try {
@@ -930,20 +947,114 @@
   }
   window.reloadWorkbenchApp = reloadWorkbenchApp;
 
-  // 启动完成后仅恢复一次未发送草稿，过期或输入框已有内容时直接丢弃。
-  function restoreReloadDraft() {
+  // 仅在对应会话恢复；目标已不存在时丢弃，避免把草稿写进另一个会话。
+  async function restoreReloadDraft() {
+    let draft;
     try {
       const raw = sessionStorage.getItem('tailai_reload_draft_v1');
       if (!raw) return;
       sessionStorage.removeItem('tailai_reload_draft_v1');
-      const draft = JSON.parse(raw);
-      const input = $('promptInput');
-      const age = Date.now() - Number(draft?.ts);
-      if (input && !input.value && typeof draft?.text === 'string' && Number.isFinite(age) && age >= 0 && age <= 60000) {
-        input.value = draft.text;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-    } catch (_) {}
+      draft = JSON.parse(raw);
+    } catch (_) { return; }
+    const age = Date.now() - Number(draft?.ts);
+    if (!draft || typeof draft.text !== 'string' || !Number.isFinite(age) || age < 0 || age > 60000) return;
+    const scope = draft.scope || (draft.tid ? 'cloud' : 'new');
+    const id = String(draft.id || draft.tid || '');
+    const current = scope === 'pc' ? String(state.activePcSessionId || '') : scope === 'cloud' ? String(state.activeThreadId || '') : '';
+    try {
+      if (scope === 'pc' && current !== id) {
+        if (!id || typeof selectPcSession !== 'function') return;
+        await selectPcSession(id, true);
+      } else if (scope === 'cloud' && current !== id) {
+        if (!id || typeof selectThread !== 'function') return;
+        await selectThread(id, true);
+      } else if (scope === 'new' && (state.activeThreadId || state.activePcSessionId)) return;
+    } catch (_) { return; }
+    const restored = scope === 'pc' ? String(state.activePcSessionId || '') : scope === 'cloud' ? String(state.activeThreadId || '') : '';
+    if (restored !== id) return;
+    const input = $('promptInput');
+    if (input && !input.value) {
+      input.value = draft.text;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  // 安全 Web 更新协调器：只提示，流式/输入法/编辑中不刷新；刷新前再次 flush。
+  function installSafeWebUpdater(initialRegistration) {
+    if (!('serviceWorker' in navigator) || window.__tailaiSafeWebUpdaterReady) return;
+    window.__tailaiSafeWebUpdaterReady = true;
+    let registration = null, waiting = null, bar = null, disposed = false, uncontrolledFallbackTimer = 0;
+    const composing = () => Boolean(window.__tailaiComposerComposing)
+      || Array.from(document.querySelectorAll('input,textarea,[contenteditable="true"]')).some(el => el === document.activeElement);
+    const streaming = () => Boolean(typeof state !== 'undefined' && state && (
+      state.messages?.some(m => m.status === 'streaming')
+      || state.activeThread?.running || state.activePcSession?.running
+      || state.pendingNewThreads?.size));
+    const busy = () => composing() || streaming();
+    const ensureBar = () => {
+      if (bar?.isConnected) return bar;
+      bar = document.createElement('div');
+      bar.id = 'tailaiSwUpdateBar';
+      bar.setAttribute('role', 'status');
+      bar.style.cssText = 'position:fixed;right:16px;bottom:max(16px,env(safe-area-inset-bottom));z-index:9990;display:flex;align-items:center;gap:12px;padding:10px 14px;border:1px solid var(--line,#dbe2ea);border-radius:12px;background:var(--bg,#fff);color:var(--ink,#172033);box-shadow:0 8px 28px rgba(0,0,0,.16);font-size:13px';
+      const text = document.createElement('span'); text.textContent = '发现新版本，点击无损刷新';
+      const apply = document.createElement('button'); apply.type = 'button'; apply.textContent = '无损刷新';
+      const later = document.createElement('button'); later.type = 'button'; later.textContent = '稍后';
+      apply.addEventListener('click', () => {
+        if (busy()) { text.textContent = '正在输出或编辑，请空闲后再刷新'; return; }
+        if (hasUnsentAttachments() && !window.confirm('还有未发送的内存附件，刷新后会丢失。请先发送、移除或暂存；仍要刷新吗？')) return;
+        flushReloadDraft();
+        const reload = () => { if (!disposed) window.location.reload(); };
+        let changed = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => { changed = true; reload(); }, {once: true});
+        if (waiting) waiting.postMessage({type: 'SKIP_WAITING'});
+        else registration?.active?.postMessage?.({type: 'SKIP_WAITING'});
+        setTimeout(() => { if (!changed) reload(); }, 1500);
+      });
+      later.addEventListener('click', () => bar.remove());
+      bar.append(text, apply, later);
+      document.body.appendChild(bar);
+      return bar;
+    };
+    const watch = (reg) => {
+      if (registration === reg) return;
+      registration = reg;
+      const showWhenWaiting = (worker) => {
+        if (worker.state !== 'installed') return;
+        waiting = worker;
+        ensureBar();
+        // 无主控页面没有旧 SW 可协调：仅在此场景设置一次 90 秒兜底。
+        if (!navigator.serviceWorker.controller && !uncontrolledFallbackTimer) {
+          uncontrolledFallbackTimer = setTimeout(() => {
+            uncontrolledFallbackTimer = 0;
+            const current = reg.waiting || worker;
+            if (!disposed && current?.state === 'installed') current.postMessage({type: 'SKIP_WAITING'});
+          }, 90000);
+        }
+      };
+      // 即使当前没有 installing/waiting，也必须持续监听后续 updatefound。
+      reg.addEventListener('updatefound', () => {
+        const worker = reg.installing;
+        if (worker) worker.addEventListener('statechange', () => showWhenWaiting(worker));
+      });
+      const candidate = reg.installing || reg.waiting;
+      if (!candidate) return;
+      if (candidate.state === 'installed') showWhenWaiting(candidate);
+      else candidate.addEventListener('statechange', () => showWhenWaiting(candidate));
+    };
+    if (initialRegistration) watch(initialRegistration);
+    navigator.serviceWorker.getRegistration?.().then(reg => { if (reg) watch(reg); }).catch(() => {});
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      // 非用户主动刷新（如另一标签页激活）不强制重载，避免打断当前流式输出。
+    });
+    setInterval(() => {
+      if (document.hidden) return;
+      navigator.serviceWorker.getRegistration?.().then(reg => {
+        if (reg?.waiting) watch(reg);
+        else reg?.update?.().catch(() => {});
+      }).catch(() => {});
+    }, 60000);
+    window.__tailaiFlushReloadDraft = flushReloadDraft;
   }
 
   // —— 跨会话零耗接力（window.TailAIWaitRelay）会话菜单挂载 ——
@@ -1006,10 +1117,9 @@
       const relay = typeof window !== 'undefined' ? window.TailAIWaitRelay : null;
       const thread = wrRelayMenuThread(id);
       if (!relay || !thread) return;
-      const hooks = { getThreads: () => state.threads, onToast: (text) => showToast(text) };
       if (action === 'relay') {
         closeSheet();
-        relay.openRelayModal({ mode: 'from_upstream', upstreamThread: thread, threads: state.threads, apiFetch, showToast, hooks,
+        relay.openRelayModal({ mode: 'from_upstream', upstreamThread: thread, threads: state.threads, apiFetch, showToast, hooks: buildWaitRelayHooks(),
           onSaved: (savedRelay, newThread) => {
             // 立即合并内存态（优走 91 的 applySavedRelayToState 契约方法，60 内含本地兜底）；
             // waiting_relay 挂下游目标行：explicitTargetId 传空串由 savedRelay.target_thread_id 解析，
@@ -1033,6 +1143,7 @@
   }
 
   function bindEvents() {
+    bindOnboardingGuide();
     document.addEventListener('click', event => {
       const imBtn = event.target.closest?.('#imChannelsBlock button[data-im-toggle], #imChannelsBlock button[data-im-action], #imChannelsBlock button[data-im-tab], #imChannelsBlock button[data-im-domain]');
       if (imBtn) {
@@ -1124,14 +1235,34 @@
           : titleSummaryModelOptions(engine, '')[1]?.[0] || '');
         saveUiPrefs({auto_title_engine:engine, auto_title_model:model});
         $('autoTitleModelSel').innerHTML = titleSelectOptions(titleSummaryModelOptions(engine), model);
+        const notice=$('[data-title-heavy-notice]');
+        if(notice) notice.innerHTML=titleHeavyNotice();
         // 即时保存后给出反馈，并同步底部保存栏状态。
         if (typeof markSettingsSavedFlash === 'function') markSettingsSavedFlash('已即时保存');
       } else if (field.matches('[data-auto-title-model]')) {
         saveUiPrefs({auto_title_model:field.value});
+        const notice=$('[data-title-heavy-notice]');
+        if(notice) notice.innerHTML=titleHeavyNotice();
         if (typeof markSettingsSavedFlash === 'function') markSettingsSavedFlash('已即时保存');
       }
     });
     $('sheetBody').addEventListener('click', event => {
+      if (event.target.closest('#openOnboardingGuideBtn')) {
+        if(typeof guardSettingsLeave==='function') guardSettingsLeave('打开向导',()=>openOnboardingGuide());
+        else openOnboardingGuide();
+        return;
+      }
+      if (event.target.closest('#useRecommendedTitleModelBtn')) {
+        const engine=state.uiPrefs.auto_title_engine,model=recommendedTitleModel(engine);
+        if(!model) { showToast('当前渠道暂未发现可用轻模型，请手动选择');return; }
+        saveUiPrefs({auto_title_engine:engine,auto_title_model:model});
+        if($('autoTitleModelSel')) $('autoTitleModelSel').innerHTML=titleSelectOptions(titleSummaryModelOptions(engine),model);
+        const notice=$('[data-title-heavy-notice]');
+        if(notice) notice.innerHTML=titleHeavyNotice();
+        if(typeof markSettingsSavedFlash==='function') markSettingsSavedFlash('已即时保存');
+        showToast('已切换标题总结模型：'+model);
+        return;
+      }
       if (event.target.closest('#openBatchRegenTitlesBtn')) {
         // 设置页有未保存修改时先确认再切换。
         if (typeof guardSettingsLeave === 'function') guardSettingsLeave('切换', () => openBatchRegenTitlesSheet());
@@ -1529,7 +1660,6 @@
     });
 
     // 锁定用户手动点击展开/收起的思考与工具折叠状态，防止流式重绘弹回
-    $('chatStream').addEventListener('click', handleChatStreamClick);
     $('chatStream').addEventListener('click', handleChatStreamClick);
 
     bindQuoteSelection();
@@ -3065,8 +3195,14 @@
   function syncBranchThread(update){
     const b=side;
     if(!b || update.id!==b.thread.id) return;
-    if(!update.running && update.last_msg_id!=null && b.thread.active_turn_id>update.last_msg_id) return;
-    b.thread=mergeThreadKeepingTurnControl(b.thread,update);branchControls(b);
+    const titleChanged=Object.hasOwn(update,'title') && update.title!==b.thread.title;
+    if(!update.running && update.last_msg_id!=null && b.thread.active_turn_id>update.last_msg_id){
+      if(titleChanged){b.thread.title=update.title;if($('branchTitle'))$('branchTitle').textContent=update.title||'未命名会话';}
+      return;
+    }
+    b.thread=mergeThreadKeepingTurnControl(b.thread,update);
+    if(titleChanged && $('branchTitle')) $('branchTitle').textContent=String(update.title||'').trim()||'未命名会话';
+    branchControls(b);
   }
   function branchHistory(b){
     const log=$('branchLog'), expanded=log.querySelector('details')?.open;
@@ -3215,13 +3351,32 @@
       stopActiveRun().catch(error=>{stopSilence.disabled=false;stopSilence.textContent='结束本轮';showToast(error.message);});
       return;
     }
+    const trigger=e.target.closest('[data-open-trace-key]');
+    if(trigger){
+      const tkey=trigger.dataset?.openTraceKey||trigger.getAttribute?.('data-open-trace-key');
+      const card=trigger.closest('[data-msg-idx]'),index=Number(card?.dataset?.msgIdx),msg=state.messages[index];
+      if(tkey&&msg&&card){
+        e.preventDefault();
+        setBoundedMap(state.traceOpenOverrides,tkey,true,300);
+        if(/:think(?:_\d+)?$/.test(tkey))maybeAutoTranslateThink(msg);
+        if(msg.trace_deferred||msg._traceNeedsFullUpgrade){msg._traceReadRequested=true;void readTrace(msg);}
+        const escaped=typeof CSS!=='undefined'&&CSS.escape?CSS.escape(tkey):tkey.replace(/[\\"]/g,'\\$&');
+        const det=[...card.querySelectorAll('details.trace-item[data-trace-key]')].find(item=>item.getAttribute('data-trace-key')===tkey)||
+          card.querySelector(`details.trace-item[data-trace-key="${escaped}"]`);
+        if(!det||!toggleTraceItemDom(det,msg,index,tkey,true)){
+          cards.get(msg.id).sig=null;updateCard(msg,index);
+        }
+      }
+      return;
+    }
     const sumEl = e.target.closest('details.trace-item > summary');
     if (sumEl) {
       const det = sumEl.parentElement;
       const tkey = det && det.getAttribute('data-trace-key');
       if (tkey) {
         e.preventDefault();
-        const opening=!det.open;
+        // 平滑收起动画期间 open 仍为 true；此时点击应取消动画并明确展开。
+        const opening=!det.open||Boolean(det.classList?.contains?.('is-auto-folding'));
         setBoundedMap(state.traceOpenOverrides, tkey, opening, 300);
         const index=Number(det.closest('[data-msg-idx]').dataset.msgIdx), msg=state.messages[index];
         // 开启「英文思考自动附中文译文」后，展开思考块即静默触发一次翻译。
@@ -3276,8 +3431,11 @@
     bindBranch();
     if (typeof initNativeClientBridge === 'function') void initNativeClientBridge();
     const openThreadHash = () => {
-      const id = /^#thread=([0-9a-f]{12})$/.exec(location.hash)?.[1];
-      if (!id) return;
+      let id = /^#thread=([0-9a-f]{12})$/i.exec(location.hash)?.[1];
+      if (!id) id = new URLSearchParams(location.search).get('thread') || '';
+      if (!/^[0-9a-f]{12}$/i.test(id)) return;
+      // 70_pty_bootstrap 可能已打开 hash 深链；统一入口按当前会话去重。
+      if (String(state.activeThreadId || '') === id && !state.activePcSessionId) return;
       // 历史检索关闭时仍允许通知深链按会话 ID 直接打开。
       const opening = state.threadHistoryEnabled ? jumpHistory(id) : openInboxThread(id);
       Promise.resolve(opening).catch(err => showToast(err?.message || '打开会话失败')).finally(() => window.TailMotion?.syncSliders?.(true));
@@ -3290,7 +3448,9 @@
         // Service Worker 已发出系统通知时回传页面，登记互斥状态并关闭同目标网页卡片。
         if(msg?.type==='tailai_system_notified'&&['cloud','pc'].includes(msg.scope)&&typeof msg.id==='string'&&msg.id&&typeof noteSystemNotified==='function')noteSystemNotified(msg.scope,msg.id);
       });
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.register('/sw.js').then(reg => {
+        installSafeWebUpdater(reg);
+      }).catch(() => {});
     }
     try {
       const cached=JSON.parse(localStorage.getItem('tailai:shell:v17')||'null');
@@ -3302,12 +3462,15 @@
       }
     }catch(_){}
     restoreDraft('new');
+    document.addEventListener('compositionstart', () => { window.__tailaiComposerComposing = true; }, true);
+    document.addEventListener('compositionend', () => { window.__tailaiComposerComposing = false; }, true);
+    installSafeWebUpdater();
     // 草稿恢复后补挂暂存控件，保证暂存按钮与草稿栈徽标立即可用（幂等）。
     window.TailAIComposerHooks?.syncComposerStashControls?.();
     try {
       await loadBootstrap();
-      // 首次冷启动的会话深链在引导数据就绪后兜底处理，避免依赖历史开关。
-      if (!state.threadHistoryEnabled) openThreadHash();
+      // 两种深链统一在引导数据就绪后处理；hash 已打开的目标由当前会话去重。
+      openThreadHash();
       if (!$('sheetOverlay').hidden && ['general', 'channels'].includes($('settingsPane')?.dataset.tab)) openSettingsSheet($('settingsPane').dataset.tab);
     } catch (err) {
       console.error(err);

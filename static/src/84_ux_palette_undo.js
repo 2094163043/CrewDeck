@@ -365,6 +365,39 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
     } catch (_) { /* 静默 */ }
   }
 
+  // 到期提交只依赖稳定的会话动作，不再依赖可能已被重绘断开的按钮节点。
+  async function commitOptimisticThreadAction(item) {
+    if (!item || !item.threadId) return false;
+    const id = item.threadId;
+    if (item.action === 'archive') {
+      if (typeof toggleThreadArchive === 'function') { toggleThreadArchive(id); return true; }
+      return false;
+    }
+    if (item.action !== 'delete' || typeof apiFetch !== 'function') return false;
+    try {
+      await apiFetch('/api/threads/' + encodeURIComponent(id), {method: 'DELETE'});
+      const delPath = '/api/threads/' + encodeURIComponent(id);
+      if (typeof evictDetailCache === 'function') evictDetailCache(delPath);
+      else if (typeof detailCache !== 'undefined') detailCache.delete(delPath);
+      if (typeof closeSheet === 'function') closeSheet();
+      if (typeof side !== 'undefined' && (side?.thread.id === id || side?.thread.parent_thread_id === id) && typeof closeBranch === 'function') closeBranch();
+      if (typeof state !== 'undefined' && state) {
+        state.threads = (state.threads || []).filter(t => t.id !== id);
+        for (const t of state.threads) if (t.parent_thread_id === id) t.parent_thread_id = null;
+        const patch = {};
+        if (typeof isThreadArchived === 'function' && isThreadArchived(id)) patch.archived_threads = (state.uiPrefs?.archived_threads || []).filter(key => key !== id);
+        if (state.uiPrefs?.sidebar_manual_order?.includes(id)) patch.sidebar_manual_order = state.uiPrefs.sidebar_manual_order.filter(key => key !== id);
+        if (Object.keys(patch).length && typeof saveUiPrefs === 'function') saveUiPrefs(patch);
+        if (state.activeThreadId === id && typeof startFreshCanvas === 'function') await startFreshCanvas();
+        else if (typeof renderThreads === 'function') renderThreads();
+      }
+      return true;
+    } catch (err) {
+      if (typeof showToast === 'function') showToast(err.message || '删除失败');
+      return false;
+    }
+  }
+
   // 行动画独立于 5 秒撤销计时，重渲染或撤销都不会留下悬挂定时器。
   const rowMotions = new WeakMap();
   const rowMotionStyle = ['height', 'opacity', 'transform', 'margin', 'padding', 'transition', 'overflow', 'boxSizing'];
@@ -461,18 +494,26 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
       const isArchive = btn.hasAttribute('data-archive-tid');
       const prevDisplay = row.style.display;
       hideRowOptimistic(row);                          // 乐观更新：先平滑收缩
-      // 记录原始节点引用：若 5 秒内列表被重渲染，撤销时按 id 重新定位。
+      // 保存结构化意图：归档/删除到期按 ID 提交，即使原按钮已断开也能完成。
       const tid = row.dataset.tid || '';
+      const item = { action: isArchive ? 'archive' : 'delete', threadId: tid, wasArchived: isArchive && btn.getAttribute('aria-label') === '取消归档' };
       const label = isArchive
-        ? (btn.getAttribute('aria-label') === '取消归档' ? '已取消归档' : '已归档会话')
+        ? (item.wasArchived ? '已取消归档' : '已归档会话')
         : '已删除会话';
-      showUndoToast(label, () => replayClick(btn), () => {
+      showUndoToast(label, async () => {
+        const ok = await commitOptimisticThreadAction(item);
+        if (!ok) {
+          const live = (tid && sel('#threadList [data-tid="' + String(tid).replace(/"/g, '') + '"]')) || row;
+          if (live && live.style) restoreRowOptimistic(live, prevDisplay);
+        }
+      }, () => {
         const live = (tid && sel('#threadList [data-tid="' + String(tid).replace(/"/g, '') + '"]')) || row;
         if (live && live.style) restoreRowOptimistic(live, prevDisplay);
       });
     }, true);
   }
   installOptimisticSidebar();
+  if (typeof window !== 'undefined') window.TailAIUxUndoTest = { commitOptimisticThreadAction };
 
   // ---------- 3. 全窗口拖拽落区 ----------
   function installDropZone() {

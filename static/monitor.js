@@ -55,7 +55,10 @@
     tool: '工具调用', file: '文件变更', subagent: '子代理', done: '已完成', alert: '告警'
   };
   const TRIGGER_NAMES = { done: '完成后触发', any_end: '结束即触发' };
-  const HANDOFF_NAMES = { summary: '摘要交接', full: '完整交接', diff_only: '差异交接', minimal: '精简交接', auto: '自动交接' };
+  const HANDOFF_NAMES = {
+    none: '仅发指令', links: '附前置链接', summary: '摘要交接',
+    full: '完整交接', diff_only: '差异交接', minimal: '精简交接', auto: '自动交接'
+  };
   const SENTINEL_NAMES = { advisor: '顾问把关', keeper: '主动管家', approval: '审批与待答' };
   const statusDisplayName = (value) => STATUS_NAMES[String(value || '').toLowerCase()] || value || '—';
   const relayEnumName = (map, value) => map[String(value || '').toLowerCase()] || value || '';
@@ -110,10 +113,15 @@
     clockTimer: 0,
     ws: null,
     wsRetry: 0,
-    degraded: false
+    degraded: false,
+    snapshotSeq: 0,
+    snapshotRequest: null,
+    snapshotAbort: null,
+    lastUpdatedAt: 0
   };
 
-  const VIEW_KEY = 'tailai_monitor_view';
+  const VIEW_KEY = 'tailai_monitor_last_view';
+  const LEGACY_VIEW_KEY = 'tailai_monitor_view';
   const THEME_KEY = 'tailai_monitor_theme';
 
   /* ───────── 主题与 URL / 视图管理 ───────── */
@@ -167,8 +175,7 @@
     // 同步 URL（不刷页）
     try {
       const url = new URL(location.href);
-      if (v === 'orbit') url.searchParams.set('view', 'orbit');
-      else url.searchParams.delete('view');
+      url.searchParams.set('view', v);
       history.replaceState(null, '', url.toString());
     } catch (_) {}
     try { localStorage.setItem(VIEW_KEY, v); } catch (_) {}
@@ -188,33 +195,51 @@
     try {
       const saved = localStorage.getItem(VIEW_KEY);
       if (saved === 'orbit' || saved === 'board') return saved;
+      const legacy = localStorage.getItem(LEGACY_VIEW_KEY);
+      if (legacy === 'orbit' || legacy === 'board') return legacy;
     } catch (_) {}
     return 'board';
   }
 
   /* ───────── 数据同步（只读） ───────── */
   async function fetchSnapshot() {
-    let res;
-    try {
-      res = await fetch('/api/monitor/snapshot', {
-        method: 'GET',
-        headers: READONLY_HEADER,
-        credentials: 'same-origin',
-        cache: 'no-store'
-      });
-    } catch (_) {
-      markChannel('down');
-      return null;
+    // 单飞：轮询/推送并发时复用同一请求，避免慢响应反复覆盖新状态。
+    if (state.snapshotRequest) return state.snapshotRequest;
+    if (state.hidden || document.hidden) return null;
+    const seq = ++state.snapshotSeq;
+    const controller = new AbortController();
+    state.snapshotAbort = controller;
+    const request = (async () => {
+      let res;
+      try {
+        res = await fetch('/api/monitor/snapshot', {
+          method: 'GET', headers: READONLY_HEADER, credentials: 'same-origin', cache: 'no-store',
+          signal: controller.signal
+        });
+      } catch (_) {
+        if (seq === state.snapshotSeq && !state.hidden) markChannel('down');
+        return null;
+      }
+      if (!res.ok) { if (seq === state.snapshotSeq && !state.hidden) markChannel('down'); return null; }
+      let data;
+      try { data = await res.json(); } catch (_) { if (seq === state.snapshotSeq && !state.hidden) markChannel('down'); return null; }
+      // 序号+可见性双守卫：过期慢响应、隐藏期间响应一律丢弃。
+      if (seq !== state.snapshotSeq || state.hidden || document.hidden) return null;
+      if (!data || data.ok !== true) { markChannel('down'); return null; }
+      markChannel(state.ws && state.ws.readyState === 1 ? 'live' : 'poll');
+      state.snapshot = data;
+      state.lastUpdatedAt = Date.now();
+      renderAll();
+      orbit.syncData(data);
+      return data;
+    })();
+    state.snapshotRequest = request;
+    try { return await request; } finally {
+      if (state.snapshotRequest === request) {
+        state.snapshotRequest = null;
+        state.snapshotAbort = null;
+      }
     }
-    if (!res.ok) { markChannel('down'); return null; }
-    let data;
-    try { data = await res.json(); } catch (_) { markChannel('down'); return null; }
-    if (!data || data.ok !== true) { markChannel('down'); return null; }
-    markChannel(state.ws && state.ws.readyState === 1 ? 'live' : 'poll');
-    state.snapshot = data;
-    renderAll();
-    orbit.syncData(data);
-    return data;
   }
 
   function refresh() { return fetchSnapshot(); }
@@ -229,6 +254,7 @@
     if (label) {
       label.textContent = ch === 'live' ? 'WS 实时' : ch === 'poll' ? '轮询' : ch === 'down' ? '已断连' : '连接中';
     }
+    updateFreshness();
     const bar = $('#degradeBar');
     if (bar) bar.hidden = !(ch === 'down' || ch === 'poll');
   }
@@ -236,8 +262,11 @@
   // WS 推送 → 350ms 防抖增量刷新
   let pushDebounce = 0;
   function onWsPush() {
+    if (document.hidden || state.hidden) return;
     clearTimeout(pushDebounce);
-    pushDebounce = setTimeout(() => { fetchSnapshot(); }, 350);
+    pushDebounce = setTimeout(() => {
+      if (!document.hidden && !state.hidden) fetchSnapshot();
+    }, 350);
   }
 
   function wsUrl() {
@@ -251,17 +280,35 @@
     try { ws = new WebSocket(wsUrl()); } catch (_) { enterPollMode(); return; }
     state.ws = ws;
     let opened = false;
+    let lastMessageAt = 0, heartbeatTimer = 0, watchdogTimer = 0;
+    const clearWsTimers = () => { clearInterval(heartbeatTimer); clearInterval(watchdogTimer); heartbeatTimer = watchdogTimer = 0; };
     ws.onopen = () => {
       opened = true;
       state.wsRetry = 0;
       stopPolling();
       markChannel('live');
+      lastMessageAt = Date.now();
+      clearWsTimers();
+      // 应用层心跳 + 任何消息/pong 活跃超期检测，25–30 秒无消息即降级。
+      heartbeatTimer = setInterval(() => {
+        if (state.hidden || ws.readyState !== 1) return;
+        try { ws.send(JSON.stringify({type: 'ping', ts: Date.now()})); } catch (_) {}
+      }, 10000);
+      watchdogTimer = setInterval(() => {
+        if (state.hidden || state.ws !== ws || ws.readyState !== 1) return;
+        if (Date.now() - lastMessageAt > 28000) {
+          try { ws.close(); } catch (_) {}
+        }
+      }, 5000);
     };
     ws.onmessage = (ev) => {
-      // 任何推送事件均触发防抖增量快照
+      lastMessageAt = Date.now();
+      if (!state.hidden) state.lastUpdatedAt = lastMessageAt;
+      // 任何推送事件均触发防抖增量快照；心跳 pong 只证明通道存活。
       if (ev && ev.data) onWsPush();
     };
     ws.onclose = ws.onerror = () => {
+      clearWsTimers();
       if (state.ws === ws) state.ws = null;
       enterPollMode();
       scheduleWsReconnect();
@@ -278,12 +325,12 @@
   }
 
   function enterPollMode() {
-    if (state.channel !== 'live') markChannel(state.snapshot ? 'poll' : 'down');
+    markChannel(state.snapshot ? 'poll' : 'down');
     startPolling();
   }
 
   function startPolling() {
-    if (state.pollTimer) return;
+    if (state.hidden || document.hidden || state.pollTimer) return;
     state.pollTimer = setInterval(() => {
       if (!state.hidden) fetchSnapshot();
     }, 4000); // 4 秒轮询
@@ -296,8 +343,15 @@
     if (bar) bar.hidden = true;
   }
 
+  function updateFreshness() {
+    const el = $('#freshness');
+    if (!el || state.hidden) return; // 后台冻结读数，回前台由 tickLocal 恢复
+    el.textContent = state.hidden || !state.lastUpdatedAt ? '最后更新 —' : '最后更新 ' + Math.max(0, Math.floor((Date.now() - state.lastUpdatedAt) / 1000)) + ' 秒前';
+  }
+
   /* ───────── 本地读秒定时器：时钟 + elapsed_sec ───────── */
   function tickLocal() {
+    updateFreshness();
     const c = $('#monClock');
     if (c) c.textContent = utc8Parts(Date.now()).hms;
     document.querySelectorAll('.mon-elapsed[data-sec]').forEach((el) => {
@@ -309,6 +363,7 @@
 
   /* ───────── 数字滚动（320ms 平滑插值） ───────── */
   const tickerMap = new WeakMap();
+  const tickerRafs = new Set();
   function tickNumber(el, target) {
     target = Math.max(0, Math.round(target || 0));
     const from = tickerMap.get(el);
@@ -320,19 +375,24 @@
     if (from === target) return;
     const start = performance.now(), dur = 320;
     const step = (now) => {
+      tickerRafs.delete(step.rafId);
       const t = Math.min(1, (now - start) / dur);
       const eased = 1 - Math.pow(1 - t, 3);
       el.textContent = String(Math.round(from + (target - from) * eased));
-      if (t < 1) requestAnimationFrame(step);
-      else tickerMap.set(el, target);
+      if (t < 1) {
+        step.rafId = requestAnimationFrame(step);
+        tickerRafs.add(step.rafId);
+      } else tickerMap.set(el, target);
     };
-    requestAnimationFrame(step);
+    const firstRaf = requestAnimationFrame(step);
+    step.rafId = firstRaf;
+    tickerRafs.add(firstRaf);
     tickerMap.set(el, target);
   }
 
   /* ───────── 看板渲染 ───────── */
   const threadLink = (id, inner) =>
-    '<a href="/?thread=' + encodeURIComponent(id) + '" target="_blank" rel="noopener noreferrer">' + inner + '</a>';
+    '<a href="/#thread=' + encodeURIComponent(id) + '" target="_blank" rel="noopener noreferrer">' + inner + '</a>';
 
   function statusClass(st) {
     st = (st || '').toLowerCase();
@@ -414,8 +474,9 @@
       html += '</article>';
     }
     wrap.innerHTML = html;
-    // 布局完成后测量子代理节点，绘制精准 SVG 树形分支
-    requestAnimationFrame(() => drawJobTrees(wrap));
+    // reduced-motion 下同步测量，隐藏态不排队后台绘制任务。
+    if (REDUCED_MOTION.matches) drawJobTrees(wrap);
+    else if (!document.hidden) requestAnimationFrame(() => drawJobTrees(wrap));
   }
 
   // 为含子代理的会话绘制树形连接线（主分支 → 各子代理节点）
@@ -558,7 +619,7 @@
         + (a.short_code ? '<span class="mono">' + esc(a.short_code) + '</span>' : '')
         + '<span>' + esc(t.hms) + '</span>'
         + '</div></div>'
-        + '<a class="alert-open" href="/?thread=' + encodeURIComponent(a.thread_id || '') + '" target="_blank" rel="noopener noreferrer">主台处理</a>'
+        + '<a class="alert-open" href="/#thread=' + encodeURIComponent(a.thread_id || '') + '" target="_blank" rel="noopener noreferrer">主台处理</a>'
         + '</div>';
     }
     wrap.innerHTML = html;
@@ -730,607 +791,614 @@
     const canvas = $('#orbitCanvas');
     const stage = $('#orbitStage');
     const tooltip = $('#orbitTooltip');
-    if (!canvas || !stage) return { start() {}, stop() {}, syncData() {}, applyTheme() {}, drawStaticIfIdle() {}, nodes: () => [] };
-
+    if (!canvas || !stage) {
+      return { start() {}, stop() {}, syncData() {}, applyTheme() {}, drawStaticIfIdle() {}, nodes: () => [], getSnapshot: () => ({ planets: [], satellites: [], streams: [] }) };
+    }
     const ctx = canvas.getContext('2d');
-    let W = 0, H = 0, DPR = 1;
-    let rafId = 0;
-    let running = false;
-    let paused = false;
-    let pausedAt = 0;         // 暂停时刻：恢复时平移动画时间轴，避免星体跳变
-    let startTs = performance.now();
-    let lastFrame = 0;
-    let idleMode = false;      // 空闲态：降速静默巡航
-    let nodes = [];            // 命中检测用星体列表
-    let data = null;
+    const TAU = Math.PI * 2;
+    const MAX_PACKETS = 28, MAX_RIPPLES = 10, MAX_PLANETS = 6, MAX_SATELLITES = 96;
+    const VIEW_MEMORY_KEY = 'tailai_monitor_last_view';
+    let W = 0, H = 0, DPR = 1, rafId = 0, running = false;
+    let data = null, snapshot = { planets: [], satellites: [], streams: [] };
+    let nodes = [], planets = [], satellites = [], visibleSats = [], geo = null;
+    let selectedId = null, hoverNd = null, tipNode = null, tipPlacementRaf = 0;
+    let animTime = 0, lastFrame = 0, idleMode = true;
+    const packets = [], ripples = [], seenStreams = new Map(), streamClock = new Map();
+    const reduced = () => REDUCED_MOTION.matches;
 
-    // 深/浅主题各自专门调校的星盘配色
     const PALETTES = {
       dark: {
-        dial: 'rgba(155,180,220,0.20)', dialStrong: 'rgba(175,200,240,0.38)',
-        ring: 'rgba(155,180,220,0.12)', ringMid: 'rgba(155,180,220,0.18)',
-        coreActive: '#4f8cff', coreAlert: '#f0a533', coreIdle: '#8ea6c8',
-        coreGlow: ['79,140,255', '240,165,51', '142,166,200'],
-        worker: '#26c281', workerRun: '#4f8cff', workerWarn: '#f0a533', workerError: '#ef5b5b', workerIdle: '#7b879b',
-        workerGlow: ['79,140,255', '240,165,51', '239,91,91', '38,194,129'],
-        relay: '#9d7bff', sentinel: '#f0a533', sentinelAlert: '#ef5b5b',
-        text: '#eef2f8', textDim: 'rgba(238,242,248,0.55)',
-        pulse: 'rgba(79,140,255,0.55)', ripple: 'rgba(239,91,91,0.5)', rippleWarn: 'rgba(240,165,51,0.5)'
+        dial: 'rgba(151,177,211,0.16)', dialStrong: 'rgba(178,201,234,0.34)',
+        ring: 'rgba(151,177,211,0.10)', ringMid: 'rgba(151,177,211,0.17)',
+        text: '#eef4fc', textDim: '#9eacc1', faint: '#718198', disk: '#0d141f',
+        dispatch: '#80c8ff', review: '#b39aff', rework: '#ffb45f', return: '#62dfae',
+        failed: '#ff7f7f', relay: '#62d7df', alert: '#ffc45f', neutral: '#93a6bd'
       },
       light: {
-        dial: 'rgba(17,24,39,0.14)', dialStrong: 'rgba(17,24,39,0.24)',
-        ring: 'rgba(17,24,39,0.07)', ringMid: 'rgba(17,24,39,0.11)',
-        coreActive: '#2f6fe4', coreAlert: '#c77f14', coreIdle: '#64748b',
-        coreGlow: ['47,111,228', '199,127,20', '100,116,139'],
-        worker: '#149a63', workerRun: '#2f6fe4', workerWarn: '#b77911', workerError: '#d94848', workerIdle: '#8a98ab',
-        workerGlow: ['47,111,228', '199,127,20', '217,72,72', '20,154,99'],
-        relay: '#6d4fd6', sentinel: '#c77f14', sentinelAlert: '#d94848',
-        text: '#111827', textDim: 'rgba(17,24,39,0.55)',
-        pulse: 'rgba(47,111,228,0.45)', ripple: 'rgba(217,72,72,0.4)', rippleWarn: 'rgba(199,127,20,0.4)'
+        dial: 'rgba(30,48,72,0.15)', dialStrong: 'rgba(30,48,72,0.30)',
+        ring: 'rgba(30,48,72,0.08)', ringMid: 'rgba(30,48,72,0.14)',
+        text: '#101b2d', textDim: '#4b5e78', faint: '#6c7d94', disk: '#fbfdff',
+        dispatch: '#166da8', review: '#7151bf', rework: '#a75b12', return: '#137c5a',
+        failed: '#c33d4a', relay: '#087e8b', alert: '#9a650d', neutral: '#64778f'
       }
     };
-    let pal = PALETTES.dark;
+    const BRAND = {
+      dark: { agy: '#8dcfff', pi: '#e7bd6d', codex: '#6bd6b4', claude: '#df9b73', workbuddy: '#a99cf4', kimi: '#83b7ef', other: '#a9c3ce' },
+      light: { agy: '#1674a8', pi: '#966515', codex: '#16775c', claude: '#a95d36', workbuddy: '#6551aa', kimi: '#2b639e', other: '#52707c' }
+    };
+    const STATE_NAMES = { busy: '执行中', reviewing: '盲审中', alert: '待处理', returning: '回传中', idle: '待命' };
+    const STREAM_NAMES = { dispatch: '派单', review: '盲审验真', rework: '打回重做', return: '交卷回执', failed: '失败回执', relay: '跨会话接力', alert: '待确认' };
+    let pal = PALETTES.dark, brands = BRAND.dark;
     function theme() { return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'; }
+    function hash(s) { let h = 2166136261; s = String(s || ''); for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967295; }
+    function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+    function safeArray(v) { return Array.isArray(v) ? v.filter((x) => x && typeof x === 'object') : []; }
+    function engineKey(v) { return String(v || '').toLowerCase(); }
+    function brandColor(engine) {
+      const k = engineKey(engine);
+      if (k.includes('agy') || k.includes('gemini') || k.includes('antigravity')) return brands.agy;
+      if (k.includes('pi')) return brands.pi;
+      if (k.includes('codex') || k.includes('gpt')) return brands.codex;
+      if (k.includes('claude')) return brands.claude;
+      if (k.includes('workbuddy')) return brands.workbuddy;
+      if (k.includes('kimi')) return brands.kimi;
+      return brands.other;
+    }
+    function shortLabel(p) {
+      const known = { agy: 'AGY', pi: 'PI', codex: 'CX', claude: 'CL', workbuddy: 'WB', kimi: 'KI' };
+      const k = engineKey(p.engine);
+      if (p.short_label) return String(p.short_label).slice(0, 8);
+      if (known[k]) return known[k];
+      return String(p.label || k || 'CLI').slice(0, 4).toUpperCase();
+    }
+    function pidsEndpointOwner(id, ps, satOwners) {
+      if (!id) return null;
+      if (ps.some((p) => p.id === id)) return id;
+      return satOwners.get(id) || null;
+    }
+    function normalize(snap) {
+      const s = snap && typeof snap === 'object' ? snap : {};
+      const rawOrbit = s.orbit && typeof s.orbit === 'object' ? s.orbit : {};
+      let ps = safeArray(rawOrbit.planets);
+      let ss = safeArray(rawOrbit.satellites);
+      let fs = safeArray(rawOrbit.streams);
+      if (!Array.isArray(rawOrbit.planets)) {
+        // 旧快照兼容：由会话、子代理、额度和接力链合成同一星体模型。
+        const workers = safeArray(rawOrbit.workers);
+        const quotas = safeArray(s.quotas).filter((q) => q.logged_in !== false);
+        const threads = safeArray(s.active_threads);
+        const pmap = new Map(), smap = new Map(), threadPlanet = new Map();
+        ps = []; ss = []; fs = [];
+        const ensurePlanet = (engine, label) => {
+          const key = engineKey(engine) || 'monitor';
+          if (pmap.has(key)) return pmap.get(key);
+          const q = quotas.find((x) => engineKey(x.engine) === key);
+          const id = 'planet:' + key;
+          const p = {
+            id, engine: key, label: label || serviceDisplayName(engine, key), short_label: '',
+            state: 'idle', active_threads: 0, running_subagents: 0, recent_returns: 0, alert_count: 0,
+            quota_pct: q ? quotaDisplayPct(q) : null,
+            quota_level: !q || quotaDisplayPct(q) == null ? 'none' : quotaDisplayPct(q) <= 20 ? 'low' : quotaDisplayPct(q) <= 35 ? 'warn' : 'ok',
+            account_count: q ? loggedAccounts(q).length : 0, role_hint: '', models: []
+          };
+          pmap.set(key, p); ps.push(p); return p;
+        };
+        for (const q of quotas) ensurePlanet(q.engine, q.name);
+        for (const t of threads) {
+          const p = ensurePlanet(t.engine, serviceDisplayName(t.engine, ''));
+          const id = 'sat:thread:' + (t.id || ss.length);
+          const live = isLiveThread(t);
+          smap.set(String(t.id), { id, kind: 'thread', planet_id: p.id, parent_planet_id: p.id, parent_sat_id: null, thread_id: t.id, run_id: '', label: t.title || '会话', engine: t.engine || p.engine, model: t.model || '', status: t.awaiting_input || t.needs_confirm ? 'waiting' : t.status || (live ? 'running' : 'idle'), task_kind: 'thread', round_index: 0, max_rounds: 0, is_rework: false, is_recent_terminal: !live && !!t.updated_at, alert: !!(t.awaiting_input || t.needs_confirm), tool_count: 0, changed_files_count: 0, elapsed_sec: t.elapsed_sec || 0, duration_ms: t.last_duration_ms || 0, activity_text: t.current_tool || '', created_at: t.created_at || 0, updated_at: t.updated_at || 0, finished_at: live ? null : t.updated_at });
+          threadPlanet.set(String(t.id), p);
+        }
+        for (const wk of workers) {
+          const parentId = String(wk.thread_id || '');
+          const parent = ss.find((x) => String(x.thread_id) === parentId && x.kind === 'thread');
+          const p = parent ? ps.find((x) => x.id === parent.planet_id) || ensurePlanet(wk.engine) : ensurePlanet(wk.engine);
+          const isSub = wk.kind === 'subagent';
+          const id = isSub ? 'sat:sub:' + (wk.id || ss.length) : 'sat:thread:' + (wk.thread_id || wk.id || ss.length);
+          if (smap.has(id)) continue;
+          const sat = { id, kind: isSub ? 'subagent' : 'thread', planet_id: p.id, parent_planet_id: p.id, parent_sat_id: parent ? parent.id : null, thread_id: wk.thread_id || '', run_id: '', label: wk.label || (isSub ? '子代理' : '会话'), engine: wk.engine || p.engine, model: '', status: wk.status || 'idle', task_kind: isSub ? 'subagent' : 'thread', round_index: 0, max_rounds: 0, is_rework: false, is_recent_terminal: /done|complete|finish/.test(String(wk.status || '')), alert: !!wk.alert, tool_count: 0, changed_files_count: 0, elapsed_sec: wk.elapsed_sec || 0, duration_ms: wk.last_duration_ms || 0, activity_text: wk.sublabel || '', created_at: wk.updated_at || 0, updated_at: wk.updated_at || 0, finished_at: null };
+          smap.set(id, sat);
+          if (parent && !parent.parent_sat_id) parent.parent_sat_id = parent.id;
+        }
+        for (const t of safeArray(s.active_threads)) for (const sub of safeArray(t.subagents)) {
+          const parent = ss.find((x) => String(x.thread_id) === String(t.id) && x.kind === 'thread');
+          if (!parent || ss.some((x) => x.id === 'sat:sub:' + sub.id)) continue;
+          ss.push({ id: 'sat:sub:' + (sub.id || ss.length), kind: 'subagent', planet_id: parent.planet_id, parent_planet_id: parent.planet_id, parent_sat_id: parent.id, thread_id: t.id, run_id: '', label: sub.task_preview || '子代理', engine: t.engine, model: sub.model || '', status: sub.status || 'running', task_kind: 'subagent', round_index: sub.round_index || 0, max_rounds: sub.max_rounds || 0, is_rework: false, is_recent_terminal: /done|complete|finish/.test(String(sub.status || '')), alert: false, tool_count: 0, changed_files_count: 0, elapsed_sec: 0, duration_ms: sub.duration_ms || 0, activity_text: '', created_at: sub.updated_at || 0, updated_at: sub.updated_at || 0, finished_at: null });
+        }
+        ss = Array.from(smap.values()).concat(ss.filter((x) => !smap.has(x.id))).slice(0, MAX_SATELLITES);
+        const active = (x) => x && /run|active|working/i.test(String(x.status || ''));
+        for (const sat of ss) {
+          const p = ps.find((x) => x.id === sat.planet_id) || ps[0];
+          if (!p) continue;
+          if (sat.kind !== 'thread') p.running_subagents++;
+          else if (active(sat)) p.active_threads++;
+          if (sat.alert) p.alert_count++;
+          if (active(sat)) { p.state = 'busy'; fs.push({ id: 'legacy-dispatch:' + sat.id, from_id: p.id, to_id: sat.id, via_sat_id: sat.id, same_planet: true, kind: 'dispatch', label: '派单', active: true, ts: sat.updated_at || 0, thread_id: sat.thread_id || '', run_id: sat.run_id || '' }); }
+        }
+        for (const lk of safeArray(rawOrbit.relay_links)) {
+          const fromSat = ss.find((x) => String(x.thread_id) === String(lk.from_id));
+          const toSat = ss.find((x) => String(x.thread_id) === String(lk.to_id));
+          const from = fromSat ? ps.find((p) => p.id === fromSat.planet_id) : ps.find((p) => p.id === lk.from_planet_id);
+          const to = toSat ? ps.find((p) => p.id === toSat.planet_id) : ps.find((p) => p.id === lk.to_planet_id);
+          if (from && to) fs.push({ id: 'legacy-relay:' + (lk.id || fs.length), from_id: from.id, to_id: to.id, via_sat_id: null, same_planet: from.id === to.id, kind: 'relay', label: lk.status || '接力', active: !/wait|pend/i.test(String(lk.status || '')), ts: lk.updated_at || Date.now(), thread_id: lk.from_id || '', run_id: '' });
+        }
+        for (const a of safeArray(s.alerts)) {
+          const sat = ss.find((x) => String(x.thread_id) === String(a.thread_id));
+          const p = sat ? ps.find((x) => x.id === sat.planet_id) : ps.find((x) => x.state !== 'idle' || x.active_threads > 0 || x.running_subagents > 0) || ps[0];
+          if (p) fs.push({ id: 'legacy-alert:' + (a.id || fs.length), from_id: sat ? sat.id : p.id, to_id: sat ? p.id : p.id, via_sat_id: sat ? sat.id : null, same_planet: true, kind: 'alert', label: a.title || '待确认', active: true, ts: a.created_at || Date.now(), thread_id: a.thread_id || '', run_id: '' });
+        }
+        for (const p of ps) if (p.state === 'busy') p.state = 'busy';
+        if (!ps.length) ps.push({ id: 'planet:monitor', engine: 'monitor', label: '监工星枢', short_label: 'MON', state: 'idle', active_threads: 0, running_subagents: 0, recent_returns: 0, alert_count: 0, quota_pct: null, quota_level: 'none', account_count: 0, role_hint: '等待 CLI 接入', models: [] });
+      }
+      const used = new Set();
+      ps = ps.slice(0, MAX_PLANETS).map((p, i) => {
+        let id = String(p.id || 'planet:' + i);
+        while (used.has(id)) id += ':' + i;
+        used.add(id);
+        return { ...p, id, engine: String(p.engine || 'cli'), label: String(p.label || serviceDisplayName(p.engine, 'CLI')), state: STATE_NAMES[p.state] ? p.state : 'idle', quota_pct: finiteNumber(p.quota_pct) == null ? null : clamp(Number(p.quota_pct), 0, 100) };
+      });
+      // 只让真正有工作的主星上场；纯待命 CLI 不占画布、也不生成无意义光流。
+      const streamEndpoints = new Set(fs.flatMap((f) => [f && f.from_id, f && f.to_id]));
+      const satOwners = new Map(ss.map((s) => [String(s.id), s.planet_id]));
+      const endpointOwners = new Set([...streamEndpoints].map((id) => pidsEndpointOwner(id, ps, satOwners)));
+      ps = ps.filter((p) => p.state !== 'idle' || Number(p.active_threads) > 0 || Number(p.running_subagents) > 0
+        || Number(p.recent_returns) > 0 || Number(p.alert_count) > 0 || endpointOwners.has(p.id));
+      const pids = new Set(ps.map((p) => p.id));
+      ss = ss.slice(0, MAX_SATELLITES).map((x, i) => ({ ...x, id: String(x.id || 'sat:' + i), planet_id: pids.has(x.planet_id) ? x.planet_id : ps[0]?.id, parent_planet_id: pids.has(x.parent_planet_id) ? x.parent_planet_id : ps[0]?.id }));
+      ss = ss.filter((s) => pids.has(s.planet_id) && (isActiveStatus(s.status) || recentTerminal(s) || s.alert || streamEndpoints.has(s.id)));
+      const sids = new Set(ss.map((x) => x.id));
+      fs = fs.filter((f) => f && (pids.has(f.from_id) || sids.has(f.from_id)) && (pids.has(f.to_id) || sids.has(f.to_id))).slice(0, 128);
+      if (!ps.length) ps.push({ id: 'planet:quiet', engine: 'quiet', label: '当前无活跃任务', short_label: '静', sublabel: '待命中', state: 'idle', active_threads: 0, running_subagents: 0, recent_returns: 0, alert_count: 0, quota_pct: null, quota_level: 'none', account_count: 0, isEmptyPlaceholder: true });
+      return { planets: ps, satellites: ss, streams: fs };
+    }
 
-    // 尺寸自适应：DPR 上限 2，防超高刷屏发烫
     function resize() {
       const rect = stage.getBoundingClientRect();
-      // 隐藏视图的 rect 为零；冷启动与隐藏测量均保持无尺寸，禁止进入绘制流程
-      if (stage.hidden || !stage.offsetParent || rect.width < 80 || rect.height < 80) {
-        W = 0; H = 0; DPR = 1;
-        canvas.width = 1; canvas.height = 1;
-        return false;
+      if (stage.hidden || document.hidden || !stage.offsetParent || rect.width < 80 || rect.height < 80) {
+        W = 0; H = 0; canvas.width = 1; canvas.height = 1; return false;
       }
-      W = Math.round(rect.width);
-      H = Math.round(rect.height);
-      DPR = Math.min(2, window.devicePixelRatio || 1);
-      canvas.width = Math.round(W * DPR);
-      canvas.height = Math.round(H * DPR);
+      W = Math.round(rect.width); H = Math.round(rect.height); DPR = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
       ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
       return true;
     }
-
-    /* ── 数据 → 星体布局 ── */
-    const engineShort = (name) => {
-      const s = String(name || '').toLowerCase();
-      if (s.indexOf('claude') >= 0) return 'CL';
-      if (s.indexOf('codex') >= 0 || s.indexOf('gpt') >= 0) return 'CX';
-      if (s.indexOf('gemini') >= 0) return 'GM';
-      if (s.indexOf('glm') >= 0 || s.indexOf('zhipu') >= 0) return 'GL';
-      if (s.indexOf('deepseek') >= 0) return 'DS';
-      if (s.indexOf('qwen') >= 0) return 'QW';
-      return (String(name || 'EN').slice(0, 2)).toUpperCase();
-    };
+    function applyTheme() { const t = theme(); pal = PALETTES[t]; brands = BRAND[t]; }
+    function quotaColor(p) {
+      if (p.quota_pct == null) return pal.neutral;
+      if (p.quota_level === 'low' || p.quota_pct <= 20) return pal.failed;
+      if (p.quota_level === 'warn' || p.quota_pct <= 35) return pal.alert;
+      return pal.return;
+    }
+    function isActiveStatus(st) { return /run|active|working|busy|review|return/i.test(String(st || '')); }
+    function recentTerminal(s) { return !!s.is_recent_terminal; }
+    function related(a, b) {
+      if (!a || !b || a === b) return a === b;
+      if (a.kind !== 'planet' && (a.parent_planet_id === b.id || a.parent_sat_id === b.id)) return true;
+      if (b.kind !== 'planet' && (b.parent_planet_id === a.id || b.parent_sat_id === a.id)) return true;
+      return snapshot.streams.some((f) => (f.from_id === a.id && f.to_id === b.id) || (f.to_id === a.id && f.from_id === b.id));
+    }
+    function relatedIds(a, b) {
+      return related(nodes.find((n) => n.id === a), nodes.find((n) => n.id === b));
+    }
+    function nodeAlpha(nd) { return selectedId && !related(nd, nodes.find((x) => x.id === selectedId)) ? 0.24 : 1; }
 
     function layout() {
-      const o = (data && data.orbit) || {};
-      const workers = o.workers || [];
-      const links = o.relay_links || [];
-      const sentinels = o.sentinels || [];
-      const cx = W / 2, cy = H / 2;
-      const base = Math.max(24, Math.min(W, H) / 2 - 34);
-      const rInner = base * 0.5, rMid = base * 0.75, rOuter = base * 0.97;
-      const list = [];
-      // 内轨：活跃会话与子代理（按 thread 分组顺序排布）
-      const n = Math.max(1, workers.length);
-      workers.forEach((wk, i) => {
-        const ang = -Math.PI / 2 + (i / n) * Math.PI * 2;
-        list.push({
-          id: wk.id, kind: 'worker', wkind: wk.kind || 'thread',
-          label: String(wk.label || wk.id || '').slice(0, 18),
-          sublabel: wk.sublabel || '',
-          engine: wk.engine || '', status: wk.status || '',
-          thread_id: wk.thread_id || '', alert: !!wk.alert,
-          elapsed_sec: wk.elapsed_sec || 0,
-          updated_at: wk.updated_at || 0, last_duration_ms: wk.last_duration_ms || 0,
-          orbitR: rInner, ang, cx, cy,
-          x: cx + Math.cos(ang) * rInner,
-          y: cy + Math.sin(ang) * rInner,
-          r: wk.kind === 'subagent' ? 6.5 : 9
-        });
+      const narrow = W < 560;
+      const base = Math.max(50, Math.min(W * 0.43, H * 0.37));
+      const cx = W / 2, cy = H / 2 - (narrow ? 6 : 2);
+      geo = { cx, cy, base, narrow, rx: base, ry: base * 0.76 };
+      planets = snapshot.planets.map((p, i, arr) => {
+        const n = arr.length;
+        let x = cx, y = cy, orbitR = 0, angle = 0;
+        if (n === 2) {
+          angle = i * Math.PI;
+          orbitR = base * 0.52;
+          x = cx + Math.cos(angle) * orbitR; y = cy + Math.sin(angle) * orbitR;
+        } else if (n > 2) {
+          angle = -Math.PI / 2 + (i / n) * TAU;
+          orbitR = base * 0.78;
+          x = cx + Math.cos(angle) * orbitR; y = cy + Math.sin(angle) * orbitR * 0.72;
+        }
+        const busy = p.state !== 'idle' || p.active_threads > 0 || p.running_subagents > 0;
+        return { ...p, kind: 'planet', label: p.label || serviceDisplayName(p.engine, 'CLI'), x, y, orbitR, phase: angle, r: clamp(Math.min(W, H) * (n > 4 ? 0.037 : 0.046), 18, 29), color: brandColor(p.engine), active: busy };
       });
-      // 中轨：接力节点（每条链一枚桥接星）
-      links.forEach((lk, i) => {
-        const ang = -Math.PI / 2 + ((i + 0.5) / Math.max(1, links.length)) * Math.PI * 2 + Math.PI / links.length;
-        list.push({
-          id: 'relay-' + lk.id, kind: 'relay',
-          label: String(lk.from_label || '') + ' → ' + String(lk.to_label || ''),
-          status: lk.status || '', orbitR: rMid, ang, cx, cy,
-          x: cx + Math.cos(ang) * rMid,
-          y: cy + Math.sin(ang) * rMid,
-          r: 6, link: lk
+      const pmap = new Map(planets.map((p) => [p.id, p]));
+      const linkedSatIds = new Set(snapshot.streams.filter((f) => f && f.active).flatMap((f) => [f.from_id, f.to_id]));
+      visibleSats = [];
+      for (const p of planets) {
+        const all = snapshot.satellites.filter((s) => s.planet_id === p.id);
+        const limit = narrow ? 3 : 4;
+        const ranked = all.slice().sort((a, b) => {
+          // 活跃光流端点（尤其近 60 秒回执与同 CLI 自派）必须保持可见，不能被普通卫星聚合挤出画布。
+          const score = (s) => (s.alert ? 8 : 0) + (linkedSatIds.has(s.id) ? 6 : 0) + (isActiveStatus(s.status) ? 2 : 0) + (!recentTerminal(s) ? 1 : 0);
+          return score(b) - score(a) || hash(a.id) - hash(b.id);
         });
-      });
-      // 外轨：3 枚哨兵，120° 均布
-      const sents = sentinels.slice(0, 3);
-      while (sents.length < 3) sents.push({ id: 'sent-empty-' + sents.length, role: ['advisor', 'keeper', 'approval'][sents.length], label: ['顾问把关', '主动管家', '审批待答'][sents.length], status: 'idle', count: 0, alert: false });
-      sents.forEach((sn, i) => {
-        const ang0 = -Math.PI / 2 + (i * Math.PI * 2) / 3;
-        list.push({
-          id: 'sentinel-' + (sn.id || i), kind: 'sentinel', role: sn.role || '',
-          label: SENTINEL_NAMES[sn.role] || sn.label || '审批与待答', status: sn.status || '', count: sn.count || 0,
-          alert: !!sn.alert, orbitR: rOuter, ang0, cx, cy,
-          x: cx + Math.cos(ang0) * rOuter,
-          y: cy + Math.sin(ang0) * rOuter,
-          r: 7.5
+        const shown = ranked.slice(0, limit), rest = ranked.slice(limit);
+        p.allSats = all; p.hiddenSats = rest;
+        shown.forEach((s, i) => {
+          // 卫星只分布在主星上方与左右安全弧，避开正下方 55°–125° 的标题/副标题扇区。
+          const safeStart = -215 * Math.PI / 180, safeSpan = 250 * Math.PI / 180;
+          const slot = safeSpan / Math.max(1, shown.length);
+          const a = safeStart + (i + 0.5) * slot;
+          const rr = p.r + (narrow ? 26 : 30) + (i % 2) * 6;
+          visibleSats.push({ ...s, kind: 'satellite', entity_kind: s.kind, label: String(s.label || s.id), parent: p, x: p.x + Math.cos(a) * rr, y: p.y + Math.sin(a) * rr * 0.82, r: s.kind === 'thread' ? 4.2 : 3.6, color: s.kind === 'thread' ? pal.text : brandColor(s.engine || p.engine) });
         });
-      });
-      nodes = list;
-      idleMode = !((data && data.active_threads) || []).some((t) => t.running || t.awaiting_input || t.needs_confirm);
-      return { cx, cy, rInner, rMid, rOuter, base, links, workers, sentinels: sents };
-    }
-
-    /* ── 粒子系统（数量严格受控） ── */
-    const pulses = [];   // 中心 → 活跃星体 光脉冲
-    const beads = [];    // 接力弧上的流光珠
-    const ripples = [];  // 哨兵告警雷达波纹
-    let pulseClock = 0, beadClock = 0, rippleClock = 0;
-
-    function spawnPulses(geo, t) {
-      if (pulses.length >= 18) return; // 硬上限，克制
-      // 仅向运行中的活跃星体发射柔和光脉冲
-      const act = nodes.filter((nd) => nd.kind === 'worker' && /run|active/i.test(nd.status));
-      if (!act.length) return;
-      const nd = act[Math.floor(Math.random() * act.length)];
-      // 二次贝塞尔控制点：中垂线外推
-      const mx = (geo.cx + nd.x) / 2, my = (geo.cy + nd.y) / 2;
-      const dx = nd.x - geo.cx, dy = nd.y - geo.cy;
-      const len = Math.hypot(dx, dy) || 1;
-      const px = mx - (dy / len) * len * 0.18, py = my + (dx / len) * len * 0.18;
-      pulses.push({ x0: geo.cx, y0: geo.cy, x1: nd.x, y1: nd.y, cx: px, cy: py, t0: t, dur: 1400 + Math.random() * 500, target: nd.id });
-    }
-
-    function stepPulses(now, dt) {
-      for (let i = pulses.length - 1; i >= 0; i--) {
-        const p = pulses[i];
-        const k = (now - p.t0) / p.dur;
-        if (k >= 1) { pulses.splice(i, 1); continue; }
-        const u = k;
-        const a = (1 - u) * (1 - u), b = 2 * (1 - u) * u, c = u * u;
-        p.x = a * p.x0 + b * p.cx + c * p.x1;
-        p.y = a * p.y0 + b * p.cy + c * p.y1;
-        p.alpha = 0.85 * (1 - Math.abs(u - 0.5) * 1.2);
+        if (rest.length) {
+          // 聚合点固定右上安全角，绝不公转穿过主星下方文字区。
+          const a = -38 * Math.PI / 180, rr = p.r + 34;
+          visibleSats.push({ id: 'aggregate:' + p.id, kind: 'aggregate', label: '+' + rest.length, planet_id: p.id, parent: p, parent_sat_id: p.id, count: rest.length, x: p.x + Math.cos(a) * rr, y: p.y + Math.sin(a) * rr * 0.82, r: 7.5, color: pal.textDim, status: 'idle' });
+        }
       }
+      nodes = planets.concat(visibleSats);
+      return pmap;
     }
 
-    function stepBeads(now, dt) {
-      beads.forEach((b) => { b.k = ((now - b.t0) / b.dur) % 1; });
-      // 防泄漏：超过 3 个周期的流光珠回收
-      for (let i = beads.length - 1; i >= 0; i--) {
-        if (now - beads[i].t0 > beads[i].dur * 3) beads.splice(i, 1);
-      }
-      while (beads.length > 12) beads.shift();
+    function curveFor(f, pmap, nmap) {
+      const from = pmap.get(f.from_id) || nmap.get(f.from_id);
+      const to = pmap.get(f.to_id) || nmap.get(f.to_id);
+      if (!from || !to) return null;
+      const fp = pmap.get(from.planet_id || from.id) || from;
+      const tp = pmap.get(to.planet_id || to.id) || to;
+      const same = !!f.same_planet || fp.id === tp.id;
+      const vx = to.x - from.x, vy = to.y - from.y, len = Math.hypot(vx, vy) || 1;
+      // 使用规范化（小编号 → 大编号）弦法线，再按流向取正反侧。
+      // 若直接用法线乘以流向符号，反向曲线的两个符号会相消，导致往返重叠。
+      const forward = String(f.from_id) < String(f.to_id);
+      const nx = (forward ? vy : -vy) / len, ny = (forward ? -vx : vx) / len;
+      const side = forward ? 1 : -1;
+      const bend = same ? clamp(len * 0.24, 10, 23) : clamp(len * 0.17, 24, Math.min(W, H) * 0.15);
+      return { stream: f, from, to, same, side, x0: from.x, y0: from.y, x1: to.x, y1: to.y, cx: (from.x + to.x) / 2 + nx * bend * side, cy: (from.y + to.y) / 2 + ny * bend * side, color: pal[f.kind] || pal.neutral };
     }
-    function stepRipples(now) {
-      for (let i = ripples.length - 1; i >= 0; i--) {
-        const r = ripples[i];
-        r.k = (now - r.t0) / 1600;
-        if (r.k >= 1) ripples.splice(i, 1);
+    function curves(pmap) {
+      const nmap = new Map(nodes.map((n) => [n.id, n]));
+      return snapshot.streams.map((f) => curveFor(f, pmap, nmap)).filter(Boolean);
+    }
+    function quad(c, u) {
+      const v = 1 - u;
+      return { x: v * v * c.x0 + 2 * v * u * c.cx + u * u * c.x1, y: v * v * c.y0 + 2 * v * u * c.cy + u * u * c.y1 };
+    }
+    function spawnPacket(c, now, burst) {
+      if (packets.length >= MAX_PACKETS) packets.shift();
+      // 只保存流标识与进度；曲线坐标必须随每帧星体位置重新解析。
+      packets.push({ streamId: c.stream.id, t0: now, dur: 2000 + hash(c.stream.id) * 200, burst });
+    }
+    function syncEvents(now, all) {
+      const current = new Set();
+      for (const c of all) {
+        const f = c.stream, key = String(f.id) + '|' + String(f.ts == null ? '' : f.ts);
+        current.add(key);
+        if (!seenStreams.has(key)) {
+          seenStreams.set(key, now);
+          if (seenStreams.size > 512) { const first = seenStreams.keys().next().value; seenStreams.delete(first); }
+          // 首次连接不补放历史首发；仅快照增量触发高能包。
+          if (seenStreams.size > 1 && ['dispatch', 'rework', 'return', 'failed'].includes(f.kind)) spawnPacket(c, now, true);
+        }
       }
+      for (const key of seenStreams.keys()) if (!current.has(key) && now - seenStreams.get(key) > 120000) seenStreams.delete(key);
+    }
+    function stepEffects(dt, all, now) {
+      const curveMap = new Map(all.map((c) => [c.stream.id, c]));
+      for (let i = packets.length - 1; i >= 0; i--) {
+        const p = packets[i], c = curveMap.get(p.streamId);
+        // 流已退出快照时回收光包，绝不继续沿过期曲线飞行。
+        if (!c) { packets.splice(i, 1); continue; }
+        if (p.t0 > now) continue;
+        if (now - p.t0 >= p.dur) {
+          if (!p.arrived) {
+            p.arrived = true;
+            if (['return', 'failed', 'dispatch', 'rework'].includes(c.stream.kind) && ripples.length < MAX_RIPPLES) ripples.push({ x: c.to.x, y: c.to.y, t0: now, color: c.color });
+          }
+          packets.splice(i, 1);
+        }
+      }
+      for (let i = ripples.length - 1; i >= 0; i--) if (now - ripples[i].t0 > 1400) ripples.splice(i, 1);
+      for (const c of all) {
+        if (!c.stream.active) continue;
+        const id = c.stream.id;
+        const last = streamClock.get(id) || 0;
+        const period = 1900 + hash(id) * 300;
+        if (now - last >= period && packets.length < MAX_PACKETS) {
+          streamClock.set(id, now); spawnPacket(c, now, false);
+        }
+      }
+      if (packets.length > MAX_PACKETS) packets.splice(0, packets.length - MAX_PACKETS);
+      if (ripples.length > MAX_RIPPLES) ripples.splice(0, ripples.length - MAX_RIPPLES);
+      if (!dt) for (const k of streamClock.keys()) if (!snapshot.streams.some((f) => f.id === k)) streamClock.delete(k);
     }
 
-    /* ── 绘制 ── */
-    function drawDial(geo, t) {
+    function drawDial() {
+      // 一条呼吸留白中的参考微轨；不再绘制刻度、轴线或多层圆环。
       const { cx, cy, base } = geo;
-      // 外圈 72 格细分刻度
-      ctx.save();
-      ctx.translate(cx, cy);
-      const tickR = base + 14;
-      for (let i = 0; i < 72; i++) {
-        const a = (i / 72) * Math.PI * 2;
-        const long = i % 6 === 0;
-        ctx.strokeStyle = long ? pal.dialStrong : pal.dial;
-        ctx.lineWidth = long ? 1.4 : 1;
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * tickR, Math.sin(a) * tickR);
-        ctx.lineTo(Math.cos(a) * (tickR + (long ? 8 : 4)), Math.sin(a) * (tickR + (long ? 8 : 4)));
-        ctx.stroke();
-      }
-      // 十字微标
-      ctx.strokeStyle = pal.dialStrong;
-      ctx.lineWidth = 1;
-      for (const a of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) {
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * (tickR + 10), Math.sin(a) * (tickR + 10));
-        ctx.lineTo(Math.cos(a) * (tickR + 16), Math.sin(a) * (tickR + 16));
-        ctx.stroke();
-      }
-      // 3 条同心精密轨道环
-      ctx.strokeStyle = pal.ring; ctx.lineWidth = 1;
-      for (const r of [geo.rInner, geo.rMid, geo.rOuter]) {
-        ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.stroke();
-      }
-      // 中轨微椭圆修饰
-      ctx.strokeStyle = pal.ringMid;
-      ctx.beginPath(); ctx.ellipse(0, 0, geo.rMid * 1.015, geo.rMid * 0.985, 0.12, 0, Math.PI * 2); ctx.stroke();
+      ctx.save(); ctx.translate(cx, cy); ctx.lineWidth = 1; ctx.globalAlpha = 0.14;
+      ctx.strokeStyle = pal.dial;
+      ctx.beginPath(); ctx.ellipse(0, 0, base * (planets.length >= 2 ? 0.86 : 0.38), base * (planets.length >= 2 ? 0.64 : 0.30), 0, 0, TAU); ctx.stroke();
       ctx.restore();
     }
-
-    function drawCore(geo, t, speedK) {
-      const { cx, cy } = geo;
-      const o = (data && data.orbit) || {};
-      const core = o.core || {};
-      const st = core.state || (idleMode ? 'idle' : 'active');
-      const mainColor = st === 'alert' ? pal.coreAlert : st === 'active' ? pal.coreActive : pal.coreIdle;
-      const rgb = st === 'alert' ? pal.coreGlow[1] : st === 'active' ? pal.coreGlow[0] : pal.coreGlow[2];
-      // 呼吸内核
-      const breath = 1 + Math.sin(t * (idleMode ? 0.9 : 1.6)) * 0.06;
-      const coreR = 26 * breath;
-      const glow = ctx.createRadialGradient(cx, cy, 2, cx, cy, coreR * 2.4);
-      glow.addColorStop(0, 'rgba(' + rgb + ',0.30)');
-      glow.addColorStop(1, 'rgba(' + rgb + ',0)');
-      ctx.fillStyle = glow;
-      ctx.beginPath(); ctx.arc(cx, cy, coreR * 2.4, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = mainColor;
-      ctx.beginPath(); ctx.arc(cx, cy, coreR * 0.42, 0, Math.PI * 2); ctx.fill();
-      // 双层反向旋转分段游标弧环
-      const drawSeg = (radius, rot, segs, span, width, color, alpha) => {
-        ctx.save();
-        ctx.translate(cx, cy); ctx.rotate(rot);
-        ctx.strokeStyle = color; ctx.globalAlpha = alpha; ctx.lineWidth = width; ctx.lineCap = 'round';
-        for (let i = 0; i < segs; i++) {
-          const a0 = (i / segs) * Math.PI * 2;
-          ctx.beginPath(); ctx.arc(0, 0, radius, a0, a0 + span); ctx.stroke();
-        }
-        ctx.restore();
-        ctx.globalAlpha = 1;
-      };
-      drawSeg(coreR * 1.9, t * 0.5 * speedK, 3, Math.PI * 0.42, 2.6, mainColor, 0.85);
-      drawSeg(coreR * 2.5, -t * 0.32 * speedK, 5, Math.PI * 0.22, 1.6, mainColor, 0.45);
-      // 先绘实底圆核与清晰描边，再绘数字，彻底隔开数字与呼吸光晕
-      const bg = state.theme === 'light' ? '#ffffff' : '#101722';
-      const edge = state.theme === 'light' ? '#cbd5e1' : 'rgba(175,200,240,0.55)';
-      const diskR = 23;
-      ctx.fillStyle = bg;
-      ctx.beginPath(); ctx.arc(cx, cy, diskR, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = edge; ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.arc(cx, cy, diskR, 0, Math.PI * 2); ctx.stroke();
-      ctx.fillStyle = pal.text;
-      ctx.font = '700 24px -apple-system, "Segoe UI", sans-serif';
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(String(core.active_count != null ? core.active_count : ((data && data.summary && data.summary.running_threads) || 0)), cx, cy - 1);
-      ctx.fillStyle = pal.textDim;
-      ctx.font = '11px -apple-system, "Segoe UI", sans-serif';
-      ctx.fillText(core.label || '主审星枢', cx, cy + coreR * 0.42 + 14);
+    function drawStream(c, now) {
+      const active = !!c.stream.active;
+      const waiting = c.stream.kind === 'relay' && /wait|pend/i.test(String(c.stream.label || ''));
+      const rel = selectedId && !relatedIds(c.stream.from_id, c.stream.to_id);
+      ctx.save(); ctx.globalAlpha = (rel ? 0.18 : 1) * (active ? 0.66 : 0.28);
+      ctx.strokeStyle = c.color; ctx.lineWidth = active ? 1.35 : 1;
+      ctx.setLineDash(waiting ? [3, 7] : c.stream.kind === 'review' ? [5, 4] : []);
+      ctx.beginPath(); ctx.moveTo(c.x0, c.y0); ctx.quadraticCurveTo(c.cx, c.cy, c.x1, c.y1); ctx.stroke();
+      ctx.setLineDash([]);
+      if (reduced()) {
+        const p = quad(c, 0.56), q = quad(c, 0.60), ang = Math.atan2(q.y - p.y, q.x - p.x);
+        ctx.translate(p.x, p.y); ctx.rotate(ang); ctx.globalAlpha = 0.95;
+        ctx.fillStyle = c.color; ctx.beginPath(); ctx.moveTo(5, 0); ctx.lineTo(-4, -3.5); ctx.lineTo(-4, 3.5); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.arc(10, 0, 1.8, 0, TAU); ctx.fill();
+      }
+      ctx.restore();
     }
-
-    function drawWorkers(geo, t, speedK) {
-      const wob = Math.sin(t * 0.7) * 1.5;
-      nodes.filter((nd) => nd.kind === 'worker').forEach((nd, idx) => {
-        // 微光环
-        const st = String(nd.status || '').toLowerCase();
-        const running = /run|active|working/.test(st);
-        const waiting = nd.alert || /await|confirm|wait|pend/.test(st);
-        const failed = /error|fail/.test(st);
-        const col = failed ? pal.workerError : waiting ? pal.workerWarn : running ? pal.workerRun : st ? pal.worker : pal.workerIdle;
-        const rgb = failed ? pal.workerGlow[2] : waiting ? pal.workerGlow[1] : running ? pal.workerGlow[0] : pal.workerGlow[3];
-        ctx.save();
-        ctx.translate(nd.x, nd.y);
-        const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, nd.r * 2.6);
-        glow.addColorStop(0, 'rgba(' + rgb + ',0.28)');
-        glow.addColorStop(1, 'rgba(' + rgb + ',0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath(); ctx.arc(0, 0, nd.r * 2.6, 0, Math.PI * 2); ctx.fill();
-        // 本体
-        ctx.fillStyle = col;
-        ctx.beginPath(); ctx.arc(wob * 0.4, 0, nd.r, 0, Math.PI * 2); ctx.fill();
-        // 运行中旋转扫描弧
-        if (running) {
-          ctx.strokeStyle = col; ctx.lineWidth = 1.6; ctx.globalAlpha = 0.8;
-          ctx.beginPath();
-          ctx.arc(0, 0, nd.r + 4.5, t * (2.4 + (idx % 3) * 0.4) * speedK, t * (2.4 + (idx % 3) * 0.4) * speedK + Math.PI * 0.62);
-          ctx.stroke();
-          ctx.globalAlpha = 1;
-        }
-        // 服务简称胶囊
-        ctx.fillStyle = pal.textDim;
-        ctx.font = '9.5px -apple-system, "Segoe UI", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(engineShort(nd.engine || nd.wkind), 0, -nd.r - 8);
-        // 清晰不重叠标签
-        ctx.fillStyle = pal.text;
-        const narrow = W < 460;
-        ctx.font = (narrow ? 10 : 10.5) + 'px -apple-system, "Segoe UI", sans-serif';
-        const labelLimit = narrow ? 6 : 14;
-        const label = nd.label.length > labelLimit ? nd.label.slice(0, labelLimit - 1) + '…' : nd.label;
-        ctx.fillText(label, 0, nd.r + 14);
-        ctx.restore();
-      });
-    }
-
-    function drawRelays(geo, t, now, speedK) {
-      const links = geo.links || [];
-      if (!links.length) return;
-      // 只允许主线程参与索引，避免子代理覆盖同线程的连线端点
-      const wmap = new Map(nodes.filter((nd) => nd.kind === 'worker' && nd.wkind !== 'subagent').map((nd) => [nd.thread_id || nd.id, nd]));
-      links.forEach((lk, i) => {
-        const from = wmap.get(lk.from_id) || nodes.find((nd) => nd.kind === 'relay' && nd.link === lk);
-        const to = wmap.get(lk.to_id) || nodes.find((nd) => nd.kind === 'relay' && nd.link === lk);
-        if (!from || !to) return;
-        // 弧形传导轨：控制点外推
-        const mx = (from.x + to.x) / 2, my = (from.y + to.y) / 2;
-        const vx = to.x - from.x, vy = to.y - from.y;
-        const cxp = mx - vy * 0.22, cyp = my + vx * 0.22;
-        const waiting = /wait|pend/i.test(lk.status || '');
-        ctx.strokeStyle = waiting ? pal.sentinel : pal.relay;
-        ctx.globalAlpha = waiting ? 0.4 : 0.65;
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash(waiting ? [3, 7] : [7, 5]);
-        ctx.beginPath();
-        ctx.moveTo(from.x, from.y);
-        ctx.quadraticCurveTo(cxp, cyp, to.x, to.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.globalAlpha = 1;
-        // 定向流光珠
-        if (!waiting && beads.filter((b) => b.link === lk).length < 2) {
-          beads.push({ link: lk, x0: from.x, y0: from.y, cx: cxp, cy: cyp, x1: to.x, y1: to.y, t0: now, dur: 1800 });
-        }
-        // 方向箭头
-        const ang = Math.atan2(to.y - cyp, to.x - cxp);
-        ctx.save();
-        ctx.translate(to.x - Math.cos(ang) * 10, to.y - Math.sin(ang) * 10);
-        ctx.rotate(ang);
-        ctx.fillStyle = pal.relay;
-        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-7, -3.4); ctx.lineTo(-7, 3.4); ctx.closePath(); ctx.fill();
-        ctx.restore();
-      });
-      // 流光珠渲染
-      beads.forEach((b) => {
-        const u = b.k;
-        const a = (1 - u) * (1 - u), bb = 2 * (1 - u) * u, c = u * u;
-        const x = a * b.x0 + bb * b.cx + c * b.x1;
-        const y = a * b.y0 + bb * b.cy + c * b.y1;
-        const g = ctx.createRadialGradient(x, y, 0, x, y, 7);
-        g.addColorStop(0, pal.relay);
-        g.addColorStop(1, 'rgba(157,123,255,0)');
-        ctx.fillStyle = g;
-        ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
-      });
-    }
-
-    function drawSentinels(geo, t, now, speedK) {
-      nodes.filter((nd) => nd.kind === 'sentinel').forEach((nd, i) => {
-        // 缓速巡航
-        const ang = nd.ang0 + t * 0.06 * speedK;
-        nd.x = nd.cx + Math.cos(ang) * nd.orbitR;
-        nd.y = nd.cy + Math.sin(ang) * nd.orbitR;
-        const active = nd.alert || nd.count > 0;
-        const col = nd.alert ? pal.sentinelAlert : active ? pal.sentinel : pal.workerIdle;
-        ctx.save();
-        ctx.translate(nd.x, nd.y);
-        // 同心雷达波纹（告警/计数>0 时持续散发）
-        if (active) {
-          if (now - rippleClock > 700 && ripples.filter((r) => r.sent === nd).length < 3) {
-            ripples.push({ sent: nd, x: nd.x, y: nd.y, t0: now });
-            rippleClock = now;
-          }
-        }
-        ctx.fillStyle = col;
-        ctx.beginPath(); ctx.arc(0, 0, nd.r, 0, Math.PI * 2); ctx.fill();
-        // 三角稳定外框
-        ctx.strokeStyle = col; ctx.globalAlpha = 0.55; ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        for (let k = 0; k < 3; k++) {
-          const a = -Math.PI / 2 + (k / 3) * Math.PI * 2 + t * 0.3 * speedK;
-          const px = Math.cos(a) * (nd.r + 6), py = Math.sin(a) * (nd.r + 6);
-          if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        }
-        ctx.closePath(); ctx.stroke();
-        ctx.globalAlpha = 1;
-        // 数字徽标与标签
-        ctx.fillStyle = pal.text;
-        ctx.font = '10.5px -apple-system, "Segoe UI", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(nd.label, 0, nd.r + 16);
-        if (nd.count > 0) {
-          // 徽标固定落在星体右上偏移位，外描边与三角哨兵本体完全分离
-          const bx = 12, by = -12, br = 7.5;
-          ctx.fillStyle = nd.alert ? pal.sentinelAlert : pal.sentinel;
-          ctx.strokeStyle = state.theme === 'light' ? '#ffffff' : '#0b0e14';
-          ctx.lineWidth = 2;
-          ctx.beginPath(); ctx.arc(bx, by, br + 1, 0, Math.PI * 2); ctx.stroke();
-          ctx.beginPath(); ctx.arc(bx, by, br - 0.5, 0, Math.PI * 2); ctx.fill();
-          ctx.fillStyle = '#fff';
-          ctx.font = '600 9px sans-serif';
-          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-          ctx.fillText(String(nd.count), bx, by + 0.5);
-        }
-        ctx.restore();
-      });
-      // 波纹环渲染
-      ripples.forEach((r) => {
-        const rr = 10 + r.k * 34;
-        ctx.strokeStyle = (r.sent && r.sent.alert ? pal.ripple : pal.rippleWarn);
-        ctx.globalAlpha = 0.7 * (1 - r.k);
-        ctx.lineWidth = 1.6;
-        ctx.beginPath(); ctx.arc(r.x, r.y, rr, 0, Math.PI * 2); ctx.stroke();
-        ctx.globalAlpha = 1;
-      });
-    }
-
-    function drawPulseDots() {
-      pulses.forEach((p) => {
-        if (p.x == null) return;
-        const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, 5);
-        g.addColorStop(0, pal.pulse);
-        g.addColorStop(1, 'rgba(79,140,255,0)');
-        ctx.fillStyle = g;
-        ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, Math.PI * 2); ctx.fill();
-      });
-    }
-
-    function frame(now) {
-      if (W < 80 || H < 80 || !running || paused) return;
-      const dt = Math.min(100, now - lastFrame);
-      lastFrame = now;
-      const t = (now - startTs) / 1000;
-      // 空闲态：角速度降至 35% 静默巡航
-      const speedK = idleMode ? 0.35 : 1;
-      const geo = layout();
-      // 粒子步进与发射节拍
-      pulseClock += dt; beadClock += dt; rippleClock = rippleClock || 0;
-      if (pulseClock > (idleMode ? 2200 : 900)) { pulseClock = 0; spawnPulses(geo, now); }
-      stepPulses(now, dt);
-      stepBeads(now, dt);
-      stepRipples(now);
-      // 清屏（实心底色，避免残影）
-      ctx.clearRect(0, 0, W, H);
-      drawDial(geo, t);
-      drawRelays(geo, t, now, speedK);
-      drawPulseDots();
-      drawWorkers(geo, t, speedK);
-      drawSentinels(geo, t, now, speedK);
-      drawCore(geo, t, speedK);
-      rafId = requestAnimationFrame(frame);
-    }
-
-    function drawStatic() {
-      if (W < 80 || H < 80) return;
-      // reduced-motion / 暂停：绘制一帧清晰静态构图
-      const t = 1.2;
-      const geo = layout();
-      const speedK = idleMode ? 0.35 : 1;
-      ctx.clearRect(0, 0, W, H);
-      drawDial(geo, t);
-      drawRelays(geo, t, 0, speedK);
-      drawWorkers(geo, t, speedK);
-      drawSentinels(geo, t, 0, speedK);
-      drawCore(geo, t, speedK);
-    }
-
-    function start() {
-      if (!canvas || document.hidden || state.view !== 'orbit') return;
-      if (!resize()) return;
-      if (REDUCED_MOTION.matches) { drawStatic(); return; } // 只绘一帧，不启动 rAF
-      if (!running || paused) {
-        const now = performance.now();
-        // 从暂停恢复时补偿停绘时长；首次启动则重新建立动画时间基准
-        if (paused && pausedAt > 0) startTs += now - pausedAt;
-        else if (!running) startTs = now;
-        pausedAt = 0;
-        lastFrame = now;
-        running = true;
-        paused = false;
-        rafId = requestAnimationFrame(frame);
+    function drawEffects(now, curveMap) {
+      for (const p of packets) {
+        if (p.t0 > now) continue;
+        const c = curveMap.get(p.streamId);
+        if (!c) continue;
+        const linked = !selectedId || relatedIds(c.stream.from_id, c.stream.to_id);
+        if (!linked) continue;
+        const u = clamp((now - p.t0) / p.dur, 0, 1), pt = quad(c, u);
+        const tail = quad(c, Math.max(0, u - (p.burst ? 0.13 : 0.09)));
+        const grad = ctx.createLinearGradient(tail.x, tail.y, pt.x, pt.y);
+        grad.addColorStop(0, 'rgba(255,255,255,0)'); grad.addColorStop(1, c.color);
+        ctx.save(); ctx.strokeStyle = grad; ctx.lineWidth = p.burst ? 3 : 2; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(tail.x, tail.y); ctx.lineTo(pt.x, pt.y); ctx.stroke();
+        ctx.fillStyle = pal.disk; ctx.strokeStyle = c.color; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, p.burst ? 4 : 2.8, 0, TAU); ctx.fill(); ctx.stroke(); ctx.restore();
+      }
+      for (const r of ripples) {
+        const k = (now - r.t0) / 1400;
+        ctx.save(); ctx.globalAlpha = (1 - k) * (1 - k) * 0.36; ctx.strokeStyle = r.color; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(r.x, r.y, 5 + k * 21, 0, TAU); ctx.stroke(); ctx.restore();
       }
     }
-
-    function stop() {
-      running = false;
-      paused = false;
-      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    function drawPlanet(p, now) {
+      const selected = selectedId === p.id;
+      const alpha = nodeAlpha(p);
+      const quota = p.quota_pct;
+      const quiet = !!p.isEmptyPlaceholder;
+      const breath = quiet ? 0 : 0.5 + Math.sin(now / 3600 * TAU) * 0.5;
+      ctx.save(); ctx.globalAlpha = alpha;
+      if (p.active && !quiet) {
+        const halo = ctx.createRadialGradient(p.x, p.y, p.r * 0.88, p.x, p.y, p.r + 8 + breath * 4);
+        halo.addColorStop(0, p.color + '00'); halo.addColorStop(0.68, p.color + '18'); halo.addColorStop(1, p.color + '00');
+        ctx.globalAlpha = alpha * (0.34 + breath * 0.30); ctx.fillStyle = halo;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 8 + breath * 4, 0, TAU); ctx.fill();
+      } else if (quiet || p.state === 'alert' || p.alert_count > 0) {
+        const k = (now / 3600) % 1;
+        ctx.globalAlpha = alpha * (quiet ? 0.10 : (1 - k) * 0.30); ctx.strokeStyle = quiet ? pal.faint : pal.alert; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 7 + k * (quiet ? 4 : 17), 0, TAU); ctx.stroke();
+      }
+      const ambient = ctx.createRadialGradient(p.x, p.y, p.r * 0.5, p.x, p.y, p.r * 1.75);
+      ambient.addColorStop(0, p.color + (quiet ? '0d' : '20')); ambient.addColorStop(1, p.color + '00');
+      ctx.globalAlpha = alpha * (quiet ? 0.65 : 0.9); ctx.fillStyle = ambient;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 1.75, 0, TAU); ctx.fill();
+      const disk = ctx.createRadialGradient(p.x - p.r * 0.28, p.y - p.r * 0.32, p.r * 0.08, p.x, p.y, p.r);
+      disk.addColorStop(0, quiet ? pal.disk : p.color + '24'); disk.addColorStop(0.62, pal.disk); disk.addColorStop(1, p.color + (quiet ? '0d' : '29'));
+      ctx.globalAlpha = alpha * (quiet ? 0.82 : 0.96); ctx.fillStyle = disk;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, TAU); ctx.fill();
+      ctx.strokeStyle = selected ? pal.text : p.color; ctx.lineWidth = selected ? 1.4 : 0.9;
+      ctx.globalAlpha = alpha * (selected ? 0.8 : quiet ? 0.26 : 0.48); ctx.stroke();
+      if (quota != null && !quiet) {
+        ctx.lineCap = 'round'; ctx.lineWidth = 1.8; ctx.strokeStyle = pal.faint; ctx.globalAlpha = alpha * 0.12;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 5, 0, TAU); ctx.stroke();
+        ctx.strokeStyle = quotaColor(p); ctx.globalAlpha = alpha * 0.72;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 5, -Math.PI / 2, -Math.PI / 2 + TAU * quota / 100); ctx.stroke();
+      }
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.globalAlpha = alpha * (quiet ? 0.56 : 0.92);
+      ctx.fillStyle = quiet ? pal.faint : p.color;
+      ctx.font = '600 ' + Math.max(10, p.r * 0.43) + 'px -apple-system, "Segoe UI", sans-serif'; ctx.fillText(shortLabel(p), p.x, p.y - 1);
+      ctx.textBaseline = 'alphabetic'; ctx.fillStyle = quiet ? pal.textDim : pal.text;
+      ctx.font = '500 ' + (geo.narrow ? 10 : 11) + 'px -apple-system, "PingFang SC", sans-serif';
+      const name = geo.narrow && !quiet ? shortLabel(p) : String(p.label);
+      ctx.fillText(name, p.x, p.y + p.r + (quiet ? 26 : 28));
+      const meta = [];
+      if (p.running_subagents) meta.push(p.running_subagents + ' 子代理');
+      else if (p.active_threads) meta.push(p.active_threads + ' 会话');
+      if (p.alert_count) meta.push(p.alert_count + ' 告警');
+      if (quota != null) meta.push('余 ' + Math.round(quota) + '%');
+      else if (!p.running_subagents && !p.active_threads && p.recent_returns) meta.push('已就绪');
+      if (meta.length) {
+        ctx.fillStyle = pal.textDim; ctx.globalAlpha = alpha * 0.72;
+        ctx.font = '400 9px -apple-system, "PingFang SC", sans-serif'; ctx.fillText(meta.join(' · '), p.x, p.y + p.r + 41);
+      } else if (quiet) {
+        ctx.fillStyle = pal.faint; ctx.globalAlpha = alpha * 0.58;
+        ctx.font = '400 9px -apple-system, "PingFang SC", sans-serif'; ctx.fillText(p.sublabel, p.x, p.y + p.r + 40);
+      }
+      ctx.restore();
     }
-
-    function pause() {
-      pausedAt = performance.now();
-      paused = true;
-      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    function drawSatellite(s, now) {
+      const p = s.parent;
+      if (!p || p.isEmptyPlaceholder) return;
+      const entityKind = s.entity_kind || s.kind;
+      ctx.save(); ctx.globalAlpha = nodeAlpha(s);
+      if (entityKind === 'aggregate') {
+        ctx.fillStyle = pal.disk; ctx.strokeStyle = pal.textDim; ctx.lineWidth = 0.8; ctx.globalAlpha *= 0.55;
+        ctx.beginPath(); ctx.roundRect(s.x - s.r, s.y - s.r, s.r * 2, s.r * 1.6, 5); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = pal.textDim; ctx.globalAlpha = nodeAlpha(s) * 0.76;
+        ctx.font = '500 8px -apple-system, "Segoe UI", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(s.label, s.x, s.y + 0.5); ctx.restore(); return;
+      }
+      ctx.globalAlpha = nodeAlpha(s) * (s.is_recent_terminal ? 0.38 : 0.88);
+      ctx.strokeStyle = s.alert ? pal.alert : s.color; ctx.fillStyle = entityKind === 'thread' ? pal.disk : s.color;
+      ctx.lineWidth = entityKind === 'thread' ? 1 : 0.8;
+      if (entityKind !== 'thread') { ctx.shadowColor = s.color; ctx.shadowBlur = 5; }
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, TAU); ctx.fill(); ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.restore();
     }
-
-    function isPaused() {
-      return paused || !running;
+    function draw(now) {
+      if (W < 80 || H < 80) return;
+      // animTime 的单位永远是秒：rAF 时间戳为毫秒，必须显式换算，避免千倍转速。
+      const dtMs = reduced() ? 0 : Math.min(80, Math.max(0, now - lastFrame));
+      const dtSec = dtMs / 1000;
+      lastFrame = now;
+      animTime += dtSec;
+      idleMode = !planets.some((p) => p.active || p.state === 'alert') && !satellites.some((s) => isActiveStatus(s.status));
+      const pmap = layout();
+      const all = curves(pmap);
+      if (!reduced()) { syncEvents(now, all); stepEffects(dtSec, all, now); }
+      ctx.clearRect(0, 0, W, H); drawDial();
+      all.forEach((c) => drawStream(c, reduced() ? 0 : now));
+      if (!reduced()) drawEffects(now, new Map(all.map((c) => [c.stream.id, c])));
+      // 每颗有可见卫星的主星只绘一圈微轨，避免多卫星叠加透明度。
+      planets.forEach((p) => {
+        if (p.isEmptyPlaceholder || !visibleSats.some((s) => s.parent === p)) return;
+        ctx.save(); ctx.strokeStyle = pal.dial; ctx.lineWidth = 0.8; ctx.globalAlpha = nodeAlpha(p) * 0.12;
+        ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r + 30, (p.r + 30) * 0.82, 0, 0, TAU); ctx.stroke(); ctx.restore();
+      });
+      visibleSats.forEach((s) => drawSatellite(s, reduced() ? 0 : now));
+      planets.forEach((p) => drawPlanet(p, reduced() ? 0 : now));
+      if (tipNode) positionTip(tipNode);
     }
-
-    function applyTheme() { pal = PALETTES[theme()] || PALETTES.dark; }
-
-    function drawStaticIfIdle() {
-      if (state.view !== 'orbit' || (running && !REDUCED_MOTION.matches)) return;
-      if (resize()) drawStatic();
+    function frame(now) {
+      if (!running || document.hidden || state.view !== 'orbit' || reduced()) { running = false; rafId = 0; return; }
+      draw(now); rafId = requestAnimationFrame(frame);
     }
-
+    function start() {
+      if (document.hidden || state.view !== 'orbit') return;
+      if (!resize()) return;
+      if (reduced()) { running = false; if (rafId) cancelAnimationFrame(rafId); rafId = 0; draw(performance.now()); return; }
+      if (running) return;
+      running = true; lastFrame = performance.now(); rafId = requestAnimationFrame(frame);
+    }
+    function stop() { running = false; if (rafId) cancelAnimationFrame(rafId); rafId = 0; }
+    function pause() { stop(); }
+    function drawStatic() { if (resize()) draw(performance.now()); }
     function syncData(snap) {
       data = snap;
-      if (state.view === 'orbit') {
-        if (REDUCED_MOTION.matches) drawStatic();
-        else if ((!running || paused) && !document.hidden) start();
+      try { snapshot = normalize(snap); } catch (_) { snapshot = { planets: [{ id: 'planet:monitor', engine: 'monitor', label: '监工星枢', short_label: 'MON', state: 'idle', quota_pct: null, quota_level: 'none', account_count: 0 }], satellites: [], streams: [] }; }
+      const summary = $('#orbitSummary');
+      if (summary) summary.textContent = snapshot.planets.length + ' 颗 CLI 主星，' + snapshot.satellites.length + ' 颗会话与子代理卫星，' + snapshot.streams.filter((f) => f.active).length + ' 条活跃光流。';
+      if (state.view === 'orbit' && !document.hidden) {
+        if (reduced()) drawStatic(); else if (!running) start();
+        if (tipNode) { const nd = nodes.find((n) => n.id === tipNode.id); if (nd) showTip(nd, nd.x, nd.y); else hideTip(); }
       }
     }
 
-    /* ── 交互：悬浮 / 触摸命中 → 只读详情浮卡 ── */
     function hitTest(px, py) {
-      let best = null, bestD = 18 * 18;
+      let best = null, bestD = Infinity;
       for (const nd of nodes) {
-        const d = (nd.x - px) * (nd.x - px) + (nd.y - py) * (nd.y - py);
-        const rad = Math.max(nd.r + 10, 16);
+        const rad = Math.max(nd.r + (nd.kind === 'planet' ? 12 : 8), 16);
+        const d = (nd.x - px) ** 2 + (nd.y - py) ** 2;
         if (d <= rad * rad && d < bestD) { best = nd; bestD = d; }
       }
       return best;
     }
-
+    function threadRows(s) {
+      const p = planets.find((x) => x.id === s.planet_id);
+      const all = p ? p.allSats || [] : [];
+      if (!all.length) return '<div class="tt-row"><span>会话</span><b>暂无环绕任务</b></div>';
+      return all.slice(0, 10).map((x) => '<div class="tt-row"><span>' + esc(x.kind === 'thread' ? '会话' : x.kind === 'review_subagent' ? '盲审子代理' : '子代理') + '</span><b title="' + esc(x.label || '') + '">' + esc(String(x.label || x.id).slice(0, 18)) + ' · ' + esc(statusDisplayName(x.status)) + '</b></div>').join('')
+        + (all.length > 10 ? '<div class="tt-row"><span>其余</span><b>+' + (all.length - 10) + '</b></div>' : '');
+    }
+    function streamRows(s) {
+      const list = snapshot.streams.filter((f) => f.from_id === s.id || f.to_id === s.id).slice(-5).reverse();
+      if (!list.length) return '<div class="tt-row"><span>光流</span><b>暂无收发</b></div>';
+      const name = (id) => { const n = nodes.find((x) => x.id === id); return n ? shortLabel(n.parent || n) : '未知节点'; };
+      return list.map((f) => '<div class="tt-row"><span>' + esc(STREAM_NAMES[f.kind] || f.kind) + '</span><b>' + (f.from_id === s.id ? '发出 → ' : '← 来自 ') + esc(name(f.from_id === s.id ? f.to_id : f.from_id)) + '</b></div>').join('');
+    }
     function showTip(nd, px, py) {
       if (!tooltip || !nd) return;
-      const statusTxt = esc(statusDisplayName(nd.status));
-      let rows = '';
-      if (nd.kind === 'worker') {
-        const running = /run|active|working/i.test(String(nd.status || ''));
-        const timeText = running ? fmtSec(nd.elapsed_sec) : [durationText(nd.last_duration_ms) ? '耗时 ' + durationText(nd.last_duration_ms) : '', nd.updated_at ? '更新 ' + utc8Parts(nd.updated_at).hm : ''].filter(Boolean).join(' · ') || '—';
-        rows = '<div class="tt-row"><span>类型</span><b>' + (nd.wkind === 'subagent' ? '并行子代理' : '会话') + '</b></div>'
-          + '<div class="tt-row"><span>模型服务</span><b>' + esc(serviceDisplayName(nd.engine, '')) + '</b></div>'
-          + '<div class="tt-row"><span>状态</span><b>' + statusTxt + '</b></div>'
-          + '<div class="tt-row"><span>' + (running ? '运行耗时' : '耗时 / 更新时间') + '</span><b>' + esc(timeText) + '</b></div>';
-      } else if (nd.kind === 'relay') {
-        rows = '<div class="tt-row"><span>类型</span><b>跨会话接力</b></div>'
-          + '<div class="tt-row"><span>状态</span><b>' + statusTxt + '</b></div>';
+      let body = '';
+      if (nd.kind === 'planet') {
+        body = '<div class="tt-section">态势</div><div class="tt-row"><span>状态</span><b>' + esc(STATE_NAMES[nd.state] || '待命') + '</b></div>'
+          + '<div class="tt-row"><span>全池剩余</span><b>' + (nd.quota_pct == null ? '暂无周期额度' : Math.round(nd.quota_pct) + '%') + '</b></div>'
+          + '<div class="tt-row"><span>账号池</span><b>' + Math.max(0, Number(nd.account_count) || 0) + ' 个账号</b></div>'
+          + '<div class="tt-row"><span>活跃 / 子代理</span><b>' + Math.max(0, Number(nd.active_threads) || 0) + ' / ' + Math.max(0, Number(nd.running_subagents) || 0) + '</b></div>'
+          + '<div class="tt-section">会话与子代理' + (nd.hiddenSats && nd.hiddenSats.length ? ' · 聚合 ' + nd.hiddenSats.length + ' 颗' : '') + '</div>' + threadRows(nd)
+          + '<div class="tt-section">最近收发</div>' + streamRows(nd);
       } else {
-        rows = '<div class="tt-row"><span>角色</span><b>' + esc(SENTINEL_NAMES[nd.role] || '审批与待答') + '</b></div>'
-          + '<div class="tt-row"><span>状态</span><b>' + statusTxt + '</b></div>'
-          + '<div class="tt-row"><span>计数</span><b>' + String(nd.count || 0) + '</b></div>';
+        const running = isActiveStatus(nd.status);
+        const elapsed = running ? fmtSec(nd.elapsed_sec) : durationText(nd.duration_ms) || '—';
+        const rounds = nd.max_rounds ? (nd.round_index || 0) + ' / ' + nd.max_rounds : (nd.round_index ? 'R' + nd.round_index : '—');
+        body = '<div class="tt-row"><span>归属主星</span><b>' + esc(nd.parent ? nd.parent.label : serviceDisplayName(nd.engine, 'CLI')) + '</b></div>'
+          + '<div class="tt-row"><span>状态</span><b>' + esc(statusDisplayName(nd.status)) + '</b></div>'
+          + '<div class="tt-row"><span>任务摘要</span><b title="' + esc(nd.activity_text || nd.label || '') + '">' + esc(String(nd.activity_text || nd.label || '—').slice(0, 24)) + '</b></div>'
+          + '<div class="tt-row"><span>轮次</span><b>' + esc(rounds) + (nd.is_rework ? ' · 重做' : '') + '</b></div>'
+          + '<div class="tt-row"><span>工具 / 变更文件</span><b>' + Math.max(0, Number(nd.tool_count) || 0) + ' / ' + Math.max(0, Number(nd.changed_files_count) || 0) + '</b></div>'
+          + '<div class="tt-row"><span>' + (running ? '运行耗时' : '耗时') + '</span><b>' + esc(elapsed) + '</b></div>'
+          + '<div class="tt-row"><span>主星额度</span><b>' + (nd.parent && nd.parent.quota_pct != null ? Math.round(nd.parent.quota_pct) + '%' : '暂无周期额度') + '</b></div>'
+          + '<div class="tt-section">最近收发</div>' + streamRows(nd);
       }
-      let link = '';
-      if (nd.kind === 'worker' && nd.thread_id) {
-        link = '<a class="tt-link" href="/?thread=' + encodeURIComponent(nd.thread_id) + '" target="_blank" rel="noopener noreferrer">主台查看</a>';
-      }
-      tooltip.innerHTML = '<h4>' + esc(nd.label || nd.id || '') + '</h4>' + rows + link;
-      tooltip.hidden = false;
-      // 不越界定位
-      const sr = stage.getBoundingClientRect();
-      const tw = tooltip.offsetWidth || 240, th = tooltip.offsetHeight || 120;
-      let tx = px + 16, ty = py + 14;
-      if (tx + tw > sr.width - 8) tx = px - tw - 16;
-      if (ty + th > sr.height - 8) ty = py - th - 14;
-      tooltip.style.left = Math.max(8, tx) + 'px';
-      tooltip.style.top = Math.max(8, ty) + 'px';
+      const link = nd.thread_id ? '<a class="tt-link" href="/#thread=' + encodeURIComponent(nd.thread_id) + '" target="_blank" rel="noopener noreferrer">在主工作台查看</a>' : '';
+      tooltip.innerHTML = '<h4>' + esc(nd.kind === 'aggregate' ? nd.parent.label + ' · 聚合卫星' : nd.label || nd.id) + '</h4>' + body + link;
+      tooltip.hidden = false; tipNode = nd; positionTip(nd);
     }
-
-    function hideTip() { if (tooltip) { tooltip.hidden = true; tooltip.innerHTML = ''; } }
-
-    let hoverNd = null;
+    function positionTip(nd) {
+      if (!tooltip || tooltip.hidden) return;
+      const sr = stage.getBoundingClientRect();
+      const tw = tooltip.offsetWidth || 250, th = tooltip.offsetHeight || 140;
+      let tx = nd.x + 18, ty = nd.y + 14;
+      if (tx + tw > sr.width - 8) tx = nd.x - tw - 18;
+      if (ty + th > sr.height - 8) ty = nd.y - th - 14;
+      tooltip.style.left = clamp(tx, 8, Math.max(8, sr.width - tw - 8)) + 'px';
+      tooltip.style.top = clamp(ty, 8, Math.max(8, sr.height - th - 8)) + 'px';
+      // 浮卡内容可能在首次测量后完成换行/滚动区布局；按真实边界逐帧收敛到舞台内。
+      if (!tipPlacementRaf) {
+        const correct = (attempt) => {
+          tipPlacementRaf = 0;
+          if (!tooltip || tooltip.hidden || !tipNode) return;
+          const stageRect = stage.getBoundingClientRect(), tipRect = tooltip.getBoundingClientRect();
+          let dx = 0, dy = 0;
+          if (tipRect.right > stageRect.right - 8) dx = stageRect.right - 8 - tipRect.right;
+          else if (tipRect.left < stageRect.left + 8) dx = stageRect.left + 8 - tipRect.left;
+          if (tipRect.bottom > stageRect.bottom - 8) dy = stageRect.bottom - 8 - tipRect.bottom;
+          else if (tipRect.top < stageRect.top + 8) dy = stageRect.top + 8 - tipRect.top;
+          if (dx || dy) {
+            tooltip.style.left = (parseFloat(tooltip.style.left || '0') + dx) + 'px';
+            tooltip.style.top = (parseFloat(tooltip.style.top || '0') + dy) + 'px';
+            if (attempt < 3) tipPlacementRaf = requestAnimationFrame(() => correct(attempt + 1));
+          }
+        };
+        tipPlacementRaf = requestAnimationFrame(() => correct(0));
+      }
+    }
+    function hideTip() { if (tooltip) { tooltip.hidden = true; tooltip.innerHTML = ''; } tipNode = null; if (tipPlacementRaf) cancelAnimationFrame(tipPlacementRaf); tipPlacementRaf = 0; }
     function onPoint(ev) {
-      const rect = canvas.getBoundingClientRect();
-      const px = ev.clientX - rect.left, py = ev.clientY - rect.top;
-      const nd = hitTest(px, py);
-      if (nd) showTip(nd, px, py); else hideTip();
+      const rect = canvas.getBoundingClientRect(), nd = hitTest(ev.clientX - rect.left, ev.clientY - rect.top);
       hoverNd = nd;
+      if (nd) showTip(nd, nd.x, nd.y); else if (!selectedId) hideTip();
+      canvas.style.cursor = nd ? 'pointer' : 'default';
+    }
+    function onClick(ev) {
+      const rect = canvas.getBoundingClientRect(), nd = hitTest(ev.clientX - rect.left, ev.clientY - rect.top);
+      if (!nd) {
+        selectedId = null; hoverNd = null; hideTip();
+        if (reduced()) drawStatic();
+        return;
+      }
+      selectedId = selectedId === nd.id ? null : nd.id;
+      showTip(nd, nd.x, nd.y);
+      if (reduced()) drawStatic();
     }
     canvas.addEventListener('mousemove', onPoint);
-    canvas.addEventListener('click', onPoint);
-    canvas.addEventListener('mouseleave', hideTip);
-    canvas.addEventListener('touchstart', (ev) => {
-      const t0 = ev.touches && ev.touches[0];
-      if (t0) onPoint({ clientX: t0.clientX, clientY: t0.clientY });
-    }, { passive: true });
+    canvas.addEventListener('mouseleave', () => { hoverNd = null; canvas.style.cursor = 'default'; if (!selectedId) hideTip(); else { const nd = nodes.find((n) => n.id === selectedId); if (nd) showTip(nd, nd.x, nd.y); } });
+    canvas.addEventListener('click', onClick);
+    canvas.addEventListener('touchstart', (ev) => { const t = ev.touches && ev.touches[0]; if (t) onPoint({ clientX: t.clientX, clientY: t.clientY }); }, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { if (state.view === 'orbit' && !document.hidden) { resize(); if (reduced() || !running) drawStatic(); } }).observe(stage);
+    window.addEventListener('resize', () => { if (state.view === 'orbit' && !document.hidden) { resize(); if (reduced() || !running) drawStatic(); } });
 
-    // 尺寸自适应
-    if (typeof ResizeObserver !== 'undefined') {
-      new ResizeObserver(() => {
-        if (state.view !== 'orbit') return;
-        if (resize() && (REDUCED_MOTION.matches || !running)) drawStatic();
-      }).observe(stage);
-    }
-    window.addEventListener('resize', () => {
-      if (state.view !== 'orbit') return;
-      if (resize() && (!running || REDUCED_MOTION.matches)) drawStatic();
-    });
-
-    applyTheme();
-
-    return {
-      start, stop, pause, isPaused, syncData, applyTheme, drawStaticIfIdle, resize,
-      nodes: () => nodes.map((nd) => ({ id: nd.id, kind: nd.kind, label: nd.label, status: nd.status, x: Math.round(nd.x), y: Math.round(nd.y) })),
+    const api = {
+      start, stop, pause, isPaused: () => !running, syncData, applyTheme, drawStaticIfIdle: drawStatic, resize,
+      nodes: () => nodes.map((n) => ({ id: n.id, kind: n.kind, label: n.label, status: n.status, planet_id: n.planet_id, x: Math.round(n.x), y: Math.round(n.y), radius: n.r })),
       isIdle: () => idleMode,
-      hasHover: () => hoverNd != null
+      hasHover: () => hoverNd != null,
+      getSnapshot: () => ({ planets: planets.map((p) => ({ id: p.id, engine: p.engine, label: p.label, state: p.state, x: p.x, y: p.y, phase: p.phase, quota_pct: p.quota_pct, hidden_satellites: (p.hiddenSats || []).length, isEmptyPlaceholder: !!p.isEmptyPlaceholder })), satellites: snapshot.satellites, streams: snapshot.streams }),
+      getStreamCurves: () => geo ? curves(new Map(planets.map((p) => [p.id, p]))) : [],
+      getSelection: () => selectedId,
+      selectNode: (id) => { selectedId = nodes.some((n) => n.id === id) ? id : null; if (reduced()) drawStatic(); },
+      isReducedMotion: reduced,
+      getAnimTime: () => animTime,
+      getPacketCount: () => packets.length,
+      getRippleCount: () => ripples.length,
+      getViewMemoryKey: () => VIEW_MEMORY_KEY
     };
+    window.__MONITOR_DEBUG__ = api;
+    return api;
   })();
 
   /* ───────── 可见性管理：切后台立即零开销 ───────── */
@@ -1338,9 +1406,17 @@
     if (document.hidden) {
       state.hidden = true;
       document.body.classList.add('mon-paused');
+      clearTimeout(pushDebounce);
+      for (const id of tickerRafs) cancelAnimationFrame(id);
+      tickerRafs.clear();
       orbit.pause();
       clearInterval(state.pollTimer); state.pollTimer = 0;
       clearInterval(state.clockTimer); state.clockTimer = 0;
+      // 页面隐藏时取消在途快照并提升序号，隐藏期间的慢响应不能回写。
+      state.snapshotSeq++;
+      state.snapshotAbort?.abort();
+      state.snapshotRequest = null;
+      updateFreshness();
     } else {
       state.hidden = false;
       document.body.classList.remove('mon-paused');
@@ -1348,7 +1424,8 @@
       fetchSnapshot();
       if (!state.clockTimer) state.clockTimer = setInterval(tickLocal, 1000);
       if (state.view === 'orbit') orbit.start();
-      if (!state.ws) { connectWs(); startPolling(); }
+      if (state.ws?.readyState === 1) markChannel('live');
+      else if (!state.ws) { connectWs(); startPolling(); }
     }
   }
   document.addEventListener('visibilitychange', onVisibility);
@@ -1412,6 +1489,9 @@
         channel: state.channel,
         hidden: state.hidden,
         idleMode: orbit.isIdle ? orbit.isIdle() : false,
+        snapshotSeq: state.snapshotSeq,
+        snapshotInFlight: Boolean(state.snapshotRequest),
+        lastUpdatedAt: state.lastUpdatedAt,
         snapshot: state.snapshot
       };
     },
@@ -1422,7 +1502,16 @@
       || state.view !== 'orbit'
       || REDUCED_MOTION.matches
       || (orbit.isPaused ? orbit.isPaused() : true),
-    getOrbitNodes: () => (orbit.nodes ? orbit.nodes() : [])
+    getOrbitNodes: () => (orbit.nodes ? orbit.nodes() : []),
+    getOrbitSnapshot: () => (orbit.getSnapshot ? orbit.getSnapshot() : { planets: [], satellites: [], streams: [] }),
+    getOrbitStreamCurves: () => (orbit.getStreamCurves ? orbit.getStreamCurves() : []),
+    getOrbitSelection: () => (orbit.getSelection ? orbit.getSelection() : null),
+    selectOrbitNode: (id) => orbit.selectNode && orbit.selectNode(id),
+    isReducedMotion: () => REDUCED_MOTION.matches,
+    getAnimTime: () => (orbit.getAnimTime ? orbit.getAnimTime() : 0),
+    getOrbitPacketCount: () => (orbit.getPacketCount ? orbit.getPacketCount() : 0),
+    getOrbitRippleCount: () => (orbit.getRippleCount ? orbit.getRippleCount() : 0),
+    getViewMemoryKey: () => 'tailai_monitor_last_view'
   };
 
   /* ───────── 启动 ───────── */
@@ -1436,11 +1525,13 @@
     applyTheme(saved === 'light' ? 'light' : 'dark');
     syncSegThumb(false);
     tickLocal();
-    state.clockTimer = setInterval(tickLocal, 1000);
-    fetchSnapshot();
-    connectWs();
-    startPolling(); // WS 就绪后 onopen 会停掉轮询
-    if (state.view === 'orbit') orbit.start();
+    if (!state.hidden && !document.hidden) {
+      state.clockTimer = setInterval(tickLocal, 1000);
+      fetchSnapshot();
+      connectWs();
+      startPolling(); // WS 就绪后 onopen 会停掉轮询
+      if (state.view === 'orbit') orbit.start();
+    }
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

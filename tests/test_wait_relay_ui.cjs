@@ -304,6 +304,20 @@ function typeInto(node, value) {
   node.dispatchEvent(new FakeEvent('input', { bubbles: true }));
 }
 
+// 发送内容必须只有两项，顺序、文案与默认选中态均保持稳定。
+function assertHandoffOptions(mask, initial = 'none') {
+  const buttons = mask.querySelectorAll('[data-wr-handoff]');
+  assert.equal(buttons.length, 2, '发送内容只能渲染两个分段按钮');
+  assert.deepEqual(buttons.map((btn) => btn.getAttribute('data-wr-handoff')), ['none', 'links']);
+  assert.deepEqual(buttons.map((btn) => btn.textContent), ['仅发指令', '附前置会话链接']);
+  buttons.forEach((btn) => {
+    assert.equal(btn.classList.contains('is-selected'), btn.getAttribute('data-wr-handoff') === initial,
+      '发送内容选中态必须与当前模式一致');
+  });
+  assert.ok(mask.textContent.includes('发送内容'), '字段标签必须显示为发送内容');
+  assert.ok(!mask.textContent.includes('交接内容'), '不得再显示旧交接内容标签');
+}
+
 // ===== 样式注入与契约 =====
 async function testApiMountAndStyleContract() {
   const app = boot();
@@ -351,6 +365,32 @@ async function testApiMountAndStyleContract() {
   // 候选双行卡片：状态/耗时胶囊与进度计数必须等宽数字，避免跳动。
   assert.match(css, /\.wr-cand-status\{[^}]*font-variant-numeric:tabular-nums/, '候选状态胶囊必须 tabular-nums');
   assert.match(css, /\.wr-wait-count\{[^}]*font-variant-numeric:tabular-nums/, '横条进度计数必须 tabular-nums');
+  // 执行模型折叠行与所有胶囊/行按钮均满足 40px 触控下限。
+  assert.match(css, /\.wr-model-trigger\{[^}]*min-height:\s*40px/);
+  ['.wr-model-pill', '.wr-model-option', '.wr-model-account-action'].forEach((selector) => {
+    const rule = css.match(new RegExp('\\' + selector + '\\{[^}]*\\}'));
+    assert.ok(rule && /min-height:\s*40px/.test(rule[0]), selector + ' 必须满足 40px 触控高度');
+  });
+  // AGY 档位与独立深度均为横向并排胶囊，保留 40px 触控高度。
+  assert.match(css, /\.wr-model-levels\{[^}]*display:\s*flex[^}]*flex-wrap:\s*wrap[^}]*align-items:\s*center[^}]*gap:\s*6px/);
+  assert.match(css, /\.wr-model-pill\{[^}]*border-radius:\s*999px/);
+  // 折叠面板必须完全退出布局；展开仅用 opacity/transform 入场，不做高度过渡。
+  const panelRule = css.match(/\.wr-model-panel\{[^}]*\}/)[0];
+  assert.match(panelRule, /display:\s*none/);
+  const panelOpenRule = css.match(/\.wr-model-panel\.is-open\{[^}]*\}/)[0];
+  assert.match(panelOpenRule, /display:\s*block/);
+  assert.match(panelOpenRule, /animation:\s*wrModelIn\s+\.18s\s+ease/);
+  assert.doesNotMatch(panelOpenRule, /transition:[^;]*(?:height|width|visibility|margin|padding)/);
+  const modelIn = (css.match(/@keyframes\s+wrModelIn\{[\s\S]*?\}\}/) || [])[0];
+  assert.ok(modelIn, '展开面板必须有 wrModelIn 关键帧');
+  assert.doesNotMatch(modelIn, /\b(?:height|width|top|left|right|bottom|margin|padding)\s*:/);
+  // 作者样式覆盖 [hidden] 时，自定义模型容器仍须强制隐藏。
+  ['.wr-model-accounts', '.wr-model-efforts', '.wr-model-levels', '.wr-model-account-row', '.wr-model-account-badge']
+    .forEach((selector) => {
+      const escaped = selector.replace('.', '\\.');
+      const rule = css.match(new RegExp(escaped + '\\[hidden\\][^{}]*\\{[^}]*\\}'));
+      assert.ok(rule && /display:\s*none\s*!important/.test(rule[0]), selector + '[hidden] 必须强制隐藏');
+    });
   // 零原生 select：源码与运行时 DOM 都不允许出现。
   assert.ok(!SOURCE.includes('<select'), '源码不得使用原生 select');
   assert.equal(document.querySelectorAll('select').length, 0);
@@ -701,6 +741,11 @@ async function testRelayModalFromUpstreamCreateTarget() {
   assert.equal(mask.parentNode, document.body, '弹层必须挂载到 body');
   assert.ok(document.getElementById('wr-relay-modal'), '弹层必须可用 id 查询');
   assert.match(mask.querySelector('.wr-modal-title').textContent, /接力到新会话/);
+  assert.equal(mask.querySelector('.wr-modal-sub').textContent,
+    '上游结束后自动新建下游会话并发送指令；等待期间不消耗额度。');
+  assert.equal(mask.querySelector('.wr-prompt').placeholder,
+    '前置结束后要发送的指令，例如：继续完成下一步，或检查是否有遗漏更新…');
+  assertHandoffOptions(mask);
 
   // 候选排序：运行中的排前面；当前上游预选并锁定。
   const cands = mask.querySelectorAll('.wr-cand');
@@ -740,7 +785,7 @@ async function testRelayModalFromUpstreamCreateTarget() {
   assert.deepEqual(create.body.watch_thread_ids, ['up1', 'up2']);
   assert.equal(create.body.prompt, '汇总两路结论并继续收尾');
   assert.equal(create.body.trigger_on, 'done', '默认触发策略必须是全部成功触发');
-  assert.equal(create.body.handoff_mode, 'summary', '默认交接模式必须是完整摘要');
+  assert.equal(create.body.handoff_mode, 'none', '默认发送内容必须是仅发指令');
   assert.equal(create.body.auto_accept_recommended, false);
   assert.equal(savedRelay.id, 'r9', 'onSaved 必须收到新建规则');
   assert.equal(savedThread.id, 'new1', 'onSaved 必须收到新建的下游会话以便切换');
@@ -763,17 +808,23 @@ async function testRelayModalFanInForTarget() {
     threads,
   });
   assert.match(mask.querySelector('.wr-modal-title').textContent, /多路汇合/);
+  assert.equal(mask.querySelector('.wr-modal-sub').textContent,
+    '该会话将零耗等待所选前置会话结束后自动发送你的指令。');
+  assertHandoffOptions(mask);
   assert.ok(!SOURCE.includes('<select'), '多选必须用自定义胶囊而非原生 select');
 
   // 默认触发策略选中『全部成功触发』。
   assert.equal(mask.querySelector('[data-wr-trigger="done"]').classList.contains('is-selected'), true);
   assert.equal(mask.querySelector('[data-wr-trigger="any_end"]').classList.contains('is-selected'), false);
 
-  // 切换为结束即触发、仅变更文件、打开自动采纳。
+  // 切换为结束即触发、附前置会话链接、打开自动采纳。
   mask.querySelector('[data-wr-trigger="any_end"]').click();
   assert.equal(mask.querySelector('[data-wr-trigger="any_end"]').classList.contains('is-selected'), true);
-  assert.match(mask.querySelector('.wr-field-hint').textContent, /接管/);
-  mask.querySelector('[data-wr-handoff="diff_only"]').click();
+  assert.match(mask.querySelector('.wr-field-hint').textContent, /全部前置会话结束即触发/);
+  assert.match(mask.querySelector('.wr-field-hint').textContent, /失败项会标注（失败）/);
+  mask.querySelector('[data-wr-handoff="links"]').click();
+  assertHandoffOptions(mask, 'links');
+  assert.match(mask.textContent, /仅在指令前附一行前置会话链接/);
   const switchRow = mask.querySelector('.wr-switch-row');
   assert.equal(switchRow.getAttribute('aria-checked'), 'false');
   switchRow.click();
@@ -795,7 +846,7 @@ async function testRelayModalFanInForTarget() {
   assert.equal(create.body.create_target, undefined, '常规模式不得带 create_target');
   assert.deepEqual(create.body.watch_thread_ids, ['w2', 'w1', 'w3']);
   assert.equal(create.body.trigger_on, 'any_end');
-  assert.equal(create.body.handoff_mode, 'diff_only');
+  assert.equal(create.body.handoff_mode, 'links');
   assert.equal(create.body.auto_accept_recommended, true);
   assert.equal(document.getElementById('wr-relay-modal'), null);
 }
@@ -827,12 +878,14 @@ async function testRelayModalEditPatch() {
     '编辑必须预选规则里的上游清单',
   );
   assert.equal(mask.querySelector('[data-wr-trigger="done"]').classList.contains('is-selected'), true);
+  assertHandoffOptions(mask, 'links');
   assert.equal(mask.querySelector('.wr-prompt').value, '旧指令');
 
-  // 改指令、切触发策略、换交接模式。
-  typeInto(mask.querySelector('.wr-prompt'), '新指令：仅合并变更文件');
+  // 历史 summary 映射为 links 后，可切回 none 提交 PATCH。
+  typeInto(mask.querySelector('.wr-prompt'), '新指令：只发送下一步安排');
   mask.querySelector('[data-wr-trigger="any_end"]').click();
-  mask.querySelector('[data-wr-handoff="minimal"]').click();
+  mask.querySelector('[data-wr-handoff="none"]').click();
+  assertHandoffOptions(mask, 'none');
   app.setResponder(() => jsonReply({
     relay: { id: 'r1', target_thread_id: 'down1', status: 'waiting' },
   }));
@@ -841,13 +894,62 @@ async function testRelayModalEditPatch() {
   const patch = calls.find((call) => call.path === '/api/threads/down1/relays/r1');
   assert.ok(patch, '编辑必须提交 PATCH');
   assert.equal(patch.method, 'PATCH');
-  assert.equal(patch.body.prompt, '新指令：仅合并变更文件');
+  assert.equal(patch.body.prompt, '新指令：只发送下一步安排');
   assert.deepEqual(patch.body.watch_thread_ids, ['u1', 'u3']);
   assert.equal(patch.body.trigger_on, 'any_end');
-  assert.equal(patch.body.handoff_mode, 'minimal');
+  assert.equal(patch.body.handoff_mode, 'none');
   assert.equal(patch.body.auto_accept_recommended, false);
   assert.equal(saved.id, 'r1', 'onSaved 必须收到保存后的规则');
   assert.match(toasts.at(-1).text, /已保存/);
+  assert.equal(document.getElementById('wr-relay-modal'), null);
+}
+
+// ===== 接力弹窗：历史发送内容映射与 none 切换到 links 的 PATCH =====
+async function testRelayModalEditHandoffModes() {
+  const app = boot();
+  const { api, document, calls } = app;
+  const threads = [{ id: 'u1', title: '上游甲' }];
+  const openEdit = (handoffMode, includeMode = true) => api.openRelayModal({
+    mode: 'edit',
+    relay: {
+      id: 'r1', target_thread_id: 'down1', watch_thread_ids: ['u1'], prompt: '继续下一步',
+      ...(includeMode ? { handoff_mode: handoffMode } : {}),
+    },
+    threads,
+  });
+
+  // 旧摘要档必须映射为 links，不能留下无选中态的旧值。
+  ['summary', 'diff_only', 'minimal'].forEach((mode) => {
+    const mask = openEdit(mode);
+    assertHandoffOptions(mask, 'links');
+    mask.querySelector('[data-wr-action="close"]').click();
+  });
+  ['none', 'links'].forEach((mode) => {
+    const mask = openEdit(mode);
+    assertHandoffOptions(mask, mode);
+    mask.querySelector('[data-wr-action="close"]').click();
+  });
+  [undefined, '', 'full', 'auto', 'unknown'].forEach((mode) => {
+    const mask = openEdit(mode);
+    assertHandoffOptions(mask, 'none');
+    mask.querySelector('[data-wr-action="close"]').click();
+  });
+  const missingMode = openEdit(undefined, false);
+  assertHandoffOptions(missingMode, 'none');
+  missingMode.querySelector('[data-wr-action="close"]').click();
+
+  // 编辑 none 规则时切换到 links，提交 PATCH 必须原样携带 links。
+  const mask = openEdit('none');
+  mask.querySelector('[data-wr-handoff="links"]').click();
+  assertHandoffOptions(mask, 'links');
+  assert.match(mask.textContent, /需要看结果时可自行查阅，不拼摘要和文件清单/);
+  app.setResponder(() => jsonReply({ relay: { id: 'r1', status: 'waiting' } }));
+  mask.querySelector('[data-wr-action="submit"]').click();
+  await flush();
+  const patch = calls.find((call) => call.path === '/api/threads/down1/relays/r1');
+  assert.ok(patch, '编辑必须提交 PATCH');
+  assert.equal(patch.method, 'PATCH');
+  assert.equal(patch.body.handoff_mode, 'links');
   assert.equal(document.getElementById('wr-relay-modal'), null);
 }
 
@@ -1210,6 +1312,7 @@ async function testRelayModalBlankTargetGlobalCreate() {
   assert.equal(create.method, 'POST');
   assert.equal(create.body.create_target, true, 'payload 必须带 create_target=true 由后端新建下游');
   assert.equal(create.body.prompt, '等待重构完成后输出迁移报告');
+  assert.equal(create.body.handoff_mode, 'none', '空白新对话默认仅发指令');
   assert.deepEqual(create.body.watch_thread_ids, ['u1']);
   // draftConfig 非空字段必须透传给后端建会话。
   assert.equal(create.body.workspace_dir, '/data/ws/demo');
@@ -1397,6 +1500,550 @@ async function testDockedWaitingBannerLifecycle() {
   assert.equal(host.querySelector('.wr-wait-banner'), null, '取消成功后横条必须移除');
 }
 
+// ===== 执行模型：真实目录桩（AGY 分组档位 / 独立深度 / 多账号 / 六个模型搜索） =====
+function modelFixture() {
+  const catalog = {
+    engines: [
+      {
+        id: 'claude', label: 'Claude', logged_in: false, default_model: 'claude-default', supports_effort: false,
+        efforts: [], accounts: [{ id: 'c1', label: '普通账号', active: true, gateway_bound: false }],
+      },
+      {
+        id: 'agy', label: 'AGY', logged_in: true, default_model: 'neon-high', supports_effort: false,
+        efforts: [], accounts: [
+          { id: 'a1', label: '账号甲', active: true, gateway_bound: false },
+          { id: 'a2', label: '网关账号乙', active: false, gateway_bound: true },
+        ], active_account: 'a1',
+      },
+      {
+        id: 'codex', label: 'Codex', logged_in: true, default_model: 'codex-pro', supports_effort: true,
+        efforts: [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }],
+        accounts: [{ id: 'x1', label: 'Codex 账号', active: true, gateway_bound: false }],
+      },
+    ],
+    currentChoice: { engine: 'agy', model: 'neon-high', reasoning_effort: 'high', preferred_account_mode: 'auto', preferred_account: '' },
+  };
+  const queries = [];
+  const hooks = {
+    getModelCatalog: () => catalog,
+    getEngineModels({ engine, account_mode, account }) {
+      queries.push({ engine, account_mode, account });
+      if (engine === 'agy') return {
+        groups: [{ id: 'neon', label: 'Gemini 4 Neon', rateSuffix: '×1', levels: account === 'a2' ? [
+          { id: 'neon-low', label: 'Neon Low', effort: 'low', rateSuffix: '×1' },
+        ] : [
+          { id: 'neon-low', label: 'Neon Low', effort: 'low', rateSuffix: '×1' },
+          { id: 'neon-high', label: 'Neon High', effort: 'high', rateSuffix: '×2' },
+        ] }],
+        efforts: [], default_model: account === 'a2' ? 'neon-low' : 'neon-high', default_effort: account === 'a2' ? 'low' : 'high',
+        accounts: catalog.engines[1].accounts, active_account: account || 'a1',
+        account_hint: account || '',
+      };
+      if (engine === 'codex') return {
+        groups: ['pro', 'fast', 'mini', 'air', 'max', 'lite'].map((id) => ({
+          id, label: 'Codex ' + id, singleModelId: 'codex-' + id, rateSuffix: '×1',
+        })),
+        efforts: catalog.engines[2].efforts, default_model: 'codex-pro', default_effort: 'low',
+        accounts: catalog.engines[2].accounts, active_account: 'x1',
+      };
+      return {
+        groups: [{ id: 'claude-default', label: 'Claude Default', singleModelId: 'claude-default' }],
+        efforts: [], default_model: 'claude-default', default_effort: '',
+        accounts: catalog.engines[0].accounts, active_account: 'c1',
+      };
+    },
+    formatModelChoice(choice) {
+      return { summary: choice.engine + ' · ' + choice.model + ' · ' + choice.reasoning_effort, compact: choice.model };
+    },
+  };
+  return { catalog, hooks, queries };
+}
+
+async function openModelModal(app, extra = {}) {
+  const mask = app.api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down1' }, threads: [{ id: 'up1', title: '上游' }],
+    hooks: extra.hooks || modelFixture().hooks, ...extra,
+  });
+  await flush();
+  return mask;
+}
+
+function fillAndSubmit(app, mask) {
+  mask.querySelectorAll('.wr-cand')[0].click();
+  mask.querySelector('.wr-prompt').value = '继续执行';
+  mask.querySelector('[data-wr-action="submit"]').click();
+}
+
+// 展开/折叠与字段位置：执行模型必须位于接力指令之后、触发时机之前。
+async function testExecutionModelExpandCollapseAndFallback() {
+  const app = boot();
+  const fixture = modelFixture();
+  const mask = await openModelModal(app, { hooks: fixture.hooks });
+  const trigger = mask.querySelector('.wr-model-trigger');
+  const panel = mask.querySelector('.wr-model-panel');
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(panel.classList.contains('is-open'), false);
+  assert.equal(trigger.querySelector('.wr-model-trigger-main').textContent, 'agy · neon-high · high');
+  assert.equal(trigger.querySelector('.wr-model-trigger-main').title, 'agy · neon-high · high');
+  assert.doesNotMatch(trigger.querySelector('.wr-model-trigger-main').textContent, /执行模型 · /, '字段标签已有执行模型，主文案不得重复前缀');
+  assert.match(trigger.textContent, /默认继承/);
+  const labels = mask.querySelectorAll('.wr-field-label').map((node) => node.textContent);
+  assert.ok(labels.indexOf('接力指令') < labels.indexOf('执行模型'));
+  assert.ok(labels.indexOf('执行模型') < labels.indexOf('触发时机'));
+  assert.equal(mask.querySelectorAll('select').length, 0);
+  trigger.click();
+  assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(panel.classList.contains('is-open'), true);
+  assert.deepEqual(mask.querySelectorAll('[data-wr-engine]').map((node) => node.getAttribute('data-wr-engine')),
+    ['agy', 'codex', 'claude'], '已登录引擎优先，当前未登录引擎仍保底显示');
+  assert.equal(mask.querySelector('[data-wr-engine="agy"]').classList.contains('is-selected'), true);
+  assert.equal(mask.querySelector('.wr-model-efforts'), null, 'AGY 内嵌档位不得渲染独立思考深度栏');
+  assert.ok(mask.querySelector('.wr-model-levels'), 'AGY 内嵌档位通过分组 levels 展示');
+  const groupBtn = mask.querySelector('[data-wr-model-group="neon"]');
+  if (groupBtn.getAttribute('aria-expanded') !== 'true') groupBtn.click();
+  const levelBar = mask.querySelector('.wr-model-levels');
+  const levelPills = Array.from(levelBar.querySelectorAll('.wr-model-pill'));
+  assert.deepEqual(levelPills.map((node) => node.getAttribute('data-wr-model')), ['neon-low', 'neon-high']);
+  assert.deepEqual(levelPills.map((node) => node.getAttribute('data-wr-level')), ['low', 'high']);
+  levelPills.forEach((node) => {
+    assert.equal(node.getAttribute('aria-pressed'), node.getAttribute('data-wr-model') === 'neon-high' ? 'true' : 'false');
+    assert.equal(node.classList.contains('is-selected'), node.getAttribute('data-wr-model') === 'neon-high');
+  });
+  assert.equal(levelBar.querySelectorAll('.wr-model-option').length, 0, 'AGY 档位不得使用整行卡片');
+  assert.match(mask.querySelector('.wr-model-account-row').textContent, /账号：自动（当前 账号甲）/);
+  trigger.click();
+  assert.equal(panel.classList.contains('is-open'), false);
+
+  // 无任何模型 hooks：摘要来自已加载的目标线程草稿，展开只给优雅提示，仍提交归一化五字段。
+  const legacy = await openModelModal(app, {
+    hooks: {}, targetThread: { id: 'down2', preferred_engine: 'codex', preferred_model: 'legacy-model' },
+  });
+  assert.match(legacy.querySelector('.wr-model-trigger').textContent, /codex · legacy-model/);
+  legacy.querySelector('.wr-model-trigger').click();
+  assert.match(legacy.querySelector('.wr-model-panel').textContent, /未提供模型目录/);
+  app.setResponder(() => jsonReply({ relay: { id: 'r', status: 'waiting' } }));
+  fillAndSubmit(app, legacy);
+  await flush();
+  const body = app.calls.find((call) => call.path === '/api/threads/down2/relays').body;
+  assert.deepEqual({
+    engine: body.engine, model: body.model, reasoning_effort: body.reasoning_effort,
+    preferred_account_mode: body.preferred_account_mode, preferred_account: body.preferred_account,
+  }, { engine: 'codex', model: 'legacy-model', reasoning_effort: '', preferred_account_mode: 'auto', preferred_account: '' });
+
+  // 完全无模型 hooks、无模型草稿的旧调用仍保持原载荷，不凭空增加五个空字段。
+  const legacyEmpty = await openModelModal(app, { hooks: {}, targetThread: { id: 'down3' } });
+  legacyEmpty.querySelector('.wr-model-trigger').click();
+  fillAndSubmit(app, legacyEmpty);
+  await flush();
+  const emptyBody = app.calls.find((call) => call.path === '/api/threads/down3/relays').body;
+  ['engine', 'model', 'reasoning_effort', 'preferred_account_mode', 'preferred_account'].forEach((key) => {
+    assert.equal(emptyBody[key], undefined, '旧调用不得凭空增加字段 ' + key);
+  });
+}
+
+// 切引擎清理旧账号/深度，并自动重置为新引擎默认模型；六模型显示搜索。
+async function testExecutionModelEngineSwitchClearsAndSearches() {
+  const app = boot();
+  const fixture = modelFixture();
+  const mask = await openModelModal(app, {
+    hooks: fixture.hooks,
+    targetThread: { id: 'down1', preferred_account_mode: 'fixed', preferred_account: 'a2' },
+  });
+  mask.querySelector('.wr-model-trigger').click();
+  assert.match(mask.querySelector('.wr-model-account-text').textContent, /已锁定/);
+  mask.querySelector('[data-wr-engine="codex"]').click();
+  await flush();
+  assert.deepEqual(fixture.queries.at(-1), { engine: 'codex', account_mode: 'auto', account: '' });
+  assert.equal(mask.querySelector('[data-wr-engine="codex"]').classList.contains('is-selected'), true);
+  assert.equal(mask.querySelector('[data-wr-model="codex-pro"]').classList.contains('is-selected'), true);
+  assert.equal(mask.querySelector('[data-wr-effort="low"]').classList.contains('is-selected'), true);
+  assert.equal(mask.querySelector('.wr-model-account-row'), null, '单普通账号必须隐藏账号策略行');
+  assert.ok(mask.querySelector('.wr-model-search'), '六个模型必须显示搜索框');
+  typeInto(mask.querySelector('.wr-model-search'), 'codex-fast');
+  assert.equal(mask.querySelectorAll('.wr-model-option').length, 1);
+  assert.equal(mask.querySelector('.wr-model-search').value, 'codex-fast');
+  mask.querySelector('[data-wr-engine="claude"]').click();
+  await flush();
+  assert.equal(mask.querySelector('[data-wr-model="claude-default"]').classList.contains('is-selected'), true);
+  assert.equal(mask.querySelectorAll('[data-wr-effort]').length, 0, '不支持深度的引擎自动隐藏档位');
+  assert.match(mask.querySelector('.wr-model-trigger').textContent, /已自定义/);
+}
+
+// 单个 AGY 分组包含六个 levels 时按六个模型计数，自动显示搜索框并可过滤档位。
+async function testExecutionModelSingleAgYGroupSixLevelsSearch() {
+  const app = boot();
+  const base = modelFixture();
+  const levels = Array.from({ length: 6 }, (_, index) => ({
+    id: 'neon-' + (index + 1), label: 'Neon ' + (index + 1), effort: index % 2 ? 'high' : 'low',
+  }));
+  const hooks = {
+    ...base.hooks,
+    getEngineModels(args) {
+      const data = base.hooks.getEngineModels(args);
+      return args.engine === 'agy'
+        ? { ...data, groups: [{ id: 'neon', label: 'Gemini 4 Neon', levels }] } : data;
+    },
+  };
+  const mask = await openModelModal(app, { hooks });
+  mask.querySelector('.wr-model-trigger').click();
+  assert.equal(mask.querySelectorAll('[data-wr-model]').length, 6, '单组六档必须渲染六个模型条目');
+  const search = mask.querySelector('.wr-model-search');
+  assert.ok(search, '单 AGY 组六个 levels 也必须显示模型搜索框');
+  typeInto(search, 'Neon 5');
+  assert.equal(mask.querySelectorAll('[data-wr-model]').length, 1);
+  assert.equal(mask.querySelectorAll('[data-wr-model="neon-5"]').length, 1);
+  assert.equal(mask.querySelector('.wr-model-levels').querySelector('[data-wr-model="neon-5"]').textContent, 'Neon 5');
+  assert.equal(mask.querySelector('.wr-model-levels').querySelectorAll('.wr-model-pill').length, 1);
+}
+
+// AGY 仅通过分组 levels 切模型 ID 且清空冗余 effort；Codex 仍保留独立思考深度。
+async function testExecutionModelAgYLevelsAndIndependentEffort() {
+  const app = boot();
+  const mask = await openModelModal(app);
+  mask.querySelector('.wr-model-trigger').click();
+  assert.equal(mask.querySelector('[data-wr-model-group="neon"]').getAttribute('aria-expanded'), 'true');
+  assert.equal(mask.querySelector('.wr-model-efforts'), null, 'AGY 不得渲染第二条独立思考深度栏');
+  assert.ok(mask.querySelector('.wr-model-levels'), 'AGY 内嵌档位通过分组 levels 展示');
+  const levelBar = mask.querySelector('.wr-model-levels');
+  assert.equal(levelBar.querySelectorAll('.wr-model-pill[data-wr-model]').length, 2, 'AGY 档位全部渲染为胶囊');
+  assert.deepEqual(Array.from(levelBar.querySelectorAll('.wr-model-pill')).map((node) => node.getAttribute('data-wr-level')),
+    ['low', 'high'], 'AGY 胶囊必须保留 data-wr-level 契约');
+  assert.equal(levelBar.querySelectorAll('.wr-model-option').length, 0, 'AGY 档位不得渲染整行卡片');
+  assert.equal(mask.querySelectorAll('[data-wr-model]').length, 2);
+  mask.querySelector('[data-wr-model="neon-low"]').click();
+  assert.equal(mask.querySelector('[data-wr-model="neon-low"]').classList.contains('is-selected'), true);
+  assert.equal(mask.querySelector('.wr-model-efforts'), null);
+  mask.querySelector('[data-wr-model="neon-high"]').click();
+  assert.equal(mask.querySelector('[data-wr-model="neon-high"]').classList.contains('is-selected'), true);
+  assert.equal(mask.querySelector('.wr-model-efforts'), null);
+  assert.equal(mask.querySelector('[data-wr-model-group="neon"]').getAttribute('aria-expanded'), 'true');
+  app.setResponder(() => jsonReply({ relay: { id: 'agy-levels', status: 'waiting' } }));
+  fillAndSubmit(app, mask);
+  await flush();
+  const agyBody = app.calls.find((call) => call.path === '/api/threads/down1/relays').body;
+  assert.equal(agyBody.model, 'neon-high');
+  assert.equal(agyBody.reasoning_effort, '', 'AGY 档位已编码在模型 ID 中，不得提交冗余 reasoning_effort');
+
+  const codexMask = await openModelModal(app, {
+    targetThread: { id: 'down1', preferred_engine: 'codex', preferred_model: 'codex-fast', preferred_effort: 'low' },
+  });
+  codexMask.querySelector('.wr-model-trigger').click();
+  codexMask.querySelector('[data-wr-model="codex-fast"]').click();
+  assert.equal(codexMask.querySelector('[data-wr-effort="low"]').classList.contains('is-selected'), true);
+  codexMask.querySelector('[data-wr-effort="high"]').click();
+  assert.equal(codexMask.querySelector('[data-wr-effort="high"]').classList.contains('is-selected'), true);
+  assert.match(codexMask.querySelector('.wr-model-trigger').textContent, /codex-fast · high/);
+}
+
+// 账号策略：自动 → 锁定 → 指定网关账号 → 恢复自动，并同引擎重查目录。
+async function testExecutionModelAccountLockCycle() {
+  const app = boot();
+  const fixture = modelFixture();
+  const mask = await openModelModal(app, { hooks: fixture.hooks });
+  mask.querySelector('.wr-model-trigger').click();
+  const row = mask.querySelector('.wr-model-account-row');
+  assert.equal(row.querySelector('[data-wr-account-action="lock"]').textContent, '锁定');
+  row.querySelector('[data-wr-account-action="lock"]').click();
+  await flush();
+  assert.deepEqual(fixture.queries.at(-1), { engine: 'agy', account_mode: 'fixed', account: 'a1' });
+  assert.match(mask.querySelector('.wr-model-account-text').textContent, /已锁定（账号甲）/);
+  mask.querySelector('[data-wr-account="a2"]').click();
+  await flush();
+  assert.deepEqual(fixture.queries.at(-1), { engine: 'agy', account_mode: 'fixed', account: 'a2' });
+  assert.equal(mask.querySelector('[data-wr-model="neon-low"]').classList.contains('is-selected'), true,
+    '固定账号目录不含旧模型时必须切到该账号默认模型');
+  mask.querySelector('[data-wr-account-action="auto"]').click();
+  await flush();
+  assert.deepEqual(fixture.queries.at(-1), { engine: 'agy', account_mode: 'auto', account: '' });
+  assert.match(mask.querySelector('.wr-model-account-text').textContent, /账号：自动/);
+  assert.equal(mask.querySelector('.wr-model-account-badge').hidden, true);
+}
+
+// 四种模式均携带完整五字段；draftConfig 优先于 catalog。
+async function testExecutionModelFourModePayloads() {
+  const app = boot();
+  const fixture = modelFixture();
+  const blank = await openModelModal(app, {
+    hooks: fixture.hooks, mode: 'for_target', targetThread: null,
+    draftConfig: { engine: 'codex', model: 'codex-fast', reasoning_effort: 'low' },
+  });
+  assert.match(blank.querySelector('.wr-model-trigger').textContent, /codex · codex-fast · low/);
+  app.setResponder(() => jsonReply({ relay: { id: 'blank', status: 'waiting' } }));
+  fillAndSubmit(app, blank);
+  await flush();
+  const blankBody = app.calls.find((call) => call.path === '/api/relays').body;
+  assert.deepEqual({
+    engine: blankBody.engine, model: blankBody.model, reasoning_effort: blankBody.reasoning_effort,
+    preferred_account_mode: blankBody.preferred_account_mode, preferred_account: blankBody.preferred_account,
+  }, { engine: 'codex', model: 'codex-fast', reasoning_effort: 'low', preferred_account_mode: 'auto', preferred_account: '' });
+
+  const quick = await openModelModal(app, {
+    hooks: fixture.hooks, mode: 'from_upstream', targetThread: null,
+    upstreamThread: { id: 'up1', preferred_engine: 'codex', preferred_model: 'codex-pro', preferred_effort: 'high', preferred_account_mode: 'fixed', preferred_account: 'x1' },
+  });
+  assert.match(quick.querySelector('.wr-model-trigger').textContent, /codex · codex-pro · high/);
+  app.setResponder(() => jsonReply({ relay: { id: 'quick', status: 'waiting' } }));
+  fillAndSubmit(app, quick);
+  await flush();
+  const quickBody = app.calls.find((call) => call.path === '/api/threads/up1/relays').body;
+  assert.equal(quickBody.create_target, true);
+  assert.deepEqual({
+    engine: quickBody.engine, model: quickBody.model, reasoning_effort: quickBody.reasoning_effort,
+    preferred_account_mode: quickBody.preferred_account_mode, preferred_account: quickBody.preferred_account,
+  }, { engine: 'codex', model: 'codex-pro', reasoning_effort: 'high', preferred_account_mode: 'fixed', preferred_account: 'x1' });
+
+  const target = await openModelModal(app, {
+    hooks: fixture.hooks, targetThread: { id: 'down1', preferred_engine: 'codex', preferred_model: 'codex-mini', preferred_effort: 'low' },
+  });
+  // 不展开、不改模型，仅修改指令后直接提交，也必须携带已初始化的五字段。
+  app.setResponder(() => jsonReply({ relay: { id: 'target', status: 'waiting' } }));
+  fillAndSubmit(app, target);
+  await flush();
+  const targetBody = app.calls.find((call) => call.path === '/api/threads/down1/relays').body;
+  assert.deepEqual({
+    engine: targetBody.engine, model: targetBody.model, reasoning_effort: targetBody.reasoning_effort,
+    preferred_account_mode: targetBody.preferred_account_mode, preferred_account: targetBody.preferred_account,
+  }, { engine: 'codex', model: 'codex-mini', reasoning_effort: 'low', preferred_account_mode: 'auto', preferred_account: '' });
+
+  const updated = [];
+  const returnedTarget = { id: 'down1', preferred_engine: 'codex', preferred_model: 'codex-max', preferred_effort: 'high' };
+  const edit = await openModelModal(app, {
+    hooks: { ...fixture.hooks, onTargetThreadUpdated(thread) { updated.push(thread); } },
+    mode: 'edit', upstreamThread: { id: 'upstream', preferred_engine: 'agy', preferred_model: 'neon-low' },
+    targetThread: { id: 'down1', preferred_engine: 'codex', preferred_model: 'codex-pro', preferred_effort: 'high' },
+    relay: { id: 'r1', watch_thread_ids: ['up1'], prompt: '旧指令', handoff_mode: 'summary' },
+  });
+  assert.match(edit.querySelector('.wr-model-trigger').textContent, /codex · codex-pro · high/);
+  assertHandoffOptions(edit, 'links');
+  // 编辑模式同样在不改模型时提交目标线程的完整五字段。
+  app.setResponder(() => jsonReply({ relay: { id: 'r1', status: 'waiting' }, target_thread: returnedTarget }));
+  edit.querySelector('[data-wr-action="submit"]').click();
+  await flush();
+  const patch = app.calls.find((call) => call.path === '/api/threads/down1/relays/r1').body;
+  assert.deepEqual({
+    engine: patch.engine, model: patch.model, reasoning_effort: patch.reasoning_effort,
+    preferred_account_mode: patch.preferred_account_mode, preferred_account: patch.preferred_account,
+  }, { engine: 'codex', model: 'codex-pro', reasoning_effort: 'high', preferred_account_mode: 'auto', preferred_account: '' });
+  assert.equal(patch.handoff_mode, 'links');
+  assert.deepEqual(updated, [returnedTarget]);
+}
+
+// 包装形式 { hooks, ...顶层回调 }：编辑/触发/取消均保留宿主同步与刷新，且内层 hooks 优先。
+async function testWaitingBannerWrappedOptionsCallbacks() {
+  const app = boot();
+  const host = app.document.createElement('div');
+  app.document.body.appendChild(host);
+  const thread = {
+    id: 'down1',
+    waiting_relay: { relay_id: 'r1', status: 'waiting', watch_thread_ids: ['up1'], prompt_preview: '继续' },
+  };
+  const edits = [];
+  const mutations = [];
+  const refreshes = [];
+  const options = {
+    hooks: { getThreads: () => [{ id: 'up1', title: '上游' }] },
+    onEditRelay(relay, target) { edits.push({ relay, target }); },
+    onRelayMutated(relay, tid) { mutations.push({ relay, tid }); },
+    onRefresh(kind, tid) { refreshes.push({ kind, tid }); },
+  };
+  app.api.renderWaitingBanner(host, thread, options);
+  host.querySelector('[data-wr-action="edit"]').click();
+  assert.equal(edits.length, 1, '包装形式不得丢失顶层 onEditRelay');
+  assert.equal(edits[0].relay.id, 'r1');
+  assert.equal(edits[0].target.id, 'down1');
+  assert.equal(app.document.getElementById('wr-relay-modal'), null, '宿主接管编辑时不得再打开兜底弹窗');
+
+  app.setResponder(() => jsonReply({ ok: true, relay: { id: 'r1', status: 'triggered' } }));
+  host.querySelector('[data-wr-action="trigger"]').click();
+  await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(mutations.at(-1))),
+    { relay: null, tid: 'down1' }, '触发成功后必须回调顶层 onRelayMutated 清理等待态');
+  assert.deepEqual(refreshes.at(-1), { kind: 'trigger_now', tid: 'down1' }, '触发成功必须回调顶层 onRefresh');
+
+  app.api.renderWaitingBanner(host, thread, options);
+  app.setResponder(() => jsonReply({ ok: true, relay: { id: 'r1', status: 'cancelled' } }));
+  host.querySelector('[data-wr-action="cancel"]').click();
+  await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(mutations.at(-1))),
+    { relay: null, tid: 'down1' }, '取消成功后必须回调顶层 onRelayMutated 清理等待态');
+  assert.deepEqual(refreshes.at(-1), { kind: 'relay_cancelled', tid: 'down1' }, '取消成功必须回调顶层 onRefresh');
+
+  // 同名回调冲突时明确以内存 hooks 为优先，旧式顶层 hooks 调用仍保持原行为。
+  const priorityHost = app.document.createElement('div');
+  app.document.body.appendChild(priorityHost);
+  const winners = [];
+  app.api.renderWaitingBanner(priorityHost, {
+    id: 'down2', waiting_relay: { relay_id: 'r2', status: 'waiting', watch_thread_ids: ['up1'] },
+  }, {
+    onEditRelay() { winners.push('outer'); },
+    hooks: { onEditRelay() { winners.push('inner'); } },
+  });
+  priorityHost.querySelector('[data-wr-action="edit"]').click();
+  assert.deepEqual(winners, ['inner'], '包装调用同名回调必须内层 hooks 优先');
+}
+
+// 仅使用 engine/model/reasoning_effort 别名时，模型变化也必须刷新等待横条。
+async function testWaitingBannerAliasModelRefresh() {
+  const app = boot();
+  const host = app.document.createElement('div');
+  app.document.body.appendChild(host);
+  let thread = {
+    id: 'down1', engine: 'agy', model: 'neon-high', reasoning_effort: 'high',
+    waiting_relay: { relay_id: 'r1', status: 'waiting', watch_thread_ids: ['up1'] },
+  };
+  app.api.renderWaitingBanner(host, thread, {});
+  assert.match(host.querySelector('.wr-wait-model-full').textContent, /agy · neon-high · high/);
+  const changes = [
+    ['engine', 'codex'], ['model', 'neon-low'], ['reasoning_effort', 'low'],
+  ];
+  changes.forEach(([key, value]) => {
+    thread = { ...thread, [key]: value };
+    app.api.renderWaitingBanner(host, thread, {});
+    assert.ok(host.querySelector('.wr-wait-model-full').textContent.includes(value),
+      '别名字段 ' + key + ' 变更后横条必须立即刷新');
+  });
+  assert.match(host.querySelector('.wr-wait-model-full').textContent, /codex · neon-low · low/);
+}
+
+// 等待横条展示目标模型摘要，五项偏好变化均触发刷新；编辑回退保留 handoff_mode。
+async function testWaitingBannerModelSummaryRefreshAndHandoff() {
+  const app = boot();
+  const host = app.document.createElement('div');
+  app.document.body.appendChild(host);
+  const fixture = modelFixture();
+  const formatted = [];
+  const thread = {
+    id: 'down1', preferred_engine: 'agy', preferred_model: 'neon-high', preferred_effort: 'high',
+    preferred_account_mode: 'fixed', preferred_account: 'a2',
+    waiting_relay: { relay_id: 'r1', status: 'waiting', watch_thread_ids: ['up1'], handoff_mode: 'summary', prompt_preview: '继续' },
+  };
+  const hooks = { ...fixture.hooks, formatModelChoice(choice) {
+    formatted.push(choice);
+    return {
+      summary: choice.engine + ' · ' + choice.model + ' · High',
+      compact: '目标：' + choice.model,
+      accountBadge: '锁定 · 账号乙',
+    };
+  } };
+  app.api.renderWaitingBanner(host, thread, { hooks });
+  let banner = host.querySelector('.wr-wait-banner');
+  assert.equal(banner.querySelector('.wr-wait-model-full').textContent,
+    'agy · neon-high · High · 锁定 · 账号乙', '展开态必须保留完整摘要、思考深度与锁定账号徽标');
+  assert.equal(banner.querySelector('.wr-wait-model-compact').textContent, '目标：neon-high',
+    '折叠态必须优先使用宿主提供的精简 compact 摘要');
+  assert.equal(formatted[0].preferred_account, 'a2');
+  banner.querySelector('.wr-wait-toggle').click();
+  assert.equal(banner.querySelector('.wr-wait-model-compact').textContent, '目标：neon-high',
+    '折叠后仅展示精简摘要，不混入深度与账号徽标');
+  banner.querySelector('.wr-wait-toggle').click();
+  assert.equal(banner.querySelector('.wr-wait-model-full').textContent,
+    'agy · neon-high · High · 锁定 · 账号乙', '再次展开仍展示完整摘要与锁定账号');
+  banner.querySelector('.wr-wait-toggle').click();
+  app.sessionStore.delete('tailai_wr_banner_collapsed_r1');
+  banner.querySelector('.wr-wait-toggle').click();
+  app.sessionStore.delete('tailai_wr_banner_collapsed_r1');
+  banner.querySelector('.wr-wait-toggle').click();
+  ['preferred_engine', 'preferred_model', 'preferred_effort', 'preferred_account_mode', 'preferred_account'].forEach((key) => {
+    const before = formatted.length;
+    const next = { ...thread, [key]: 'changed-' + key };
+    app.api.renderWaitingBanner(host, next, { hooks });
+    assert.ok(formatted.length > before, key + ' 必须进入 renderSig');
+  });
+  app.api.renderWaitingBanner(host, thread, { hooks });
+  banner = host.querySelector('.wr-wait-banner');
+  banner.querySelector('[data-wr-action="edit"]').click();
+  const modal = app.document.getElementById('wr-relay-modal');
+  assertHandoffOptions(modal, 'links');
+
+  // 无 format hook 时内置摘要包含账号，折叠态仍保留引擎·模型。
+  const fallbackHost = app.document.createElement('div');
+  app.document.body.appendChild(fallbackHost);
+  app.api.renderWaitingBanner(fallbackHost, thread, {});
+  banner = fallbackHost.querySelector('.wr-wait-banner');
+  assert.match(banner.querySelector('.wr-wait-model-full').textContent, /agy · neon-high · high · 账号 a2/);
+  banner.querySelector('.wr-wait-toggle').click();
+  assert.match(banner.querySelector('.wr-wait-model-compact').textContent, /agy · neon-high/);
+
+  // 横条内编辑保存：宿主未返回 target_thread 时补上最新目标偏好，供横条与底栏即时同步。
+  const editHost = app.document.createElement('div');
+  app.document.body.appendChild(editHost);
+  const mutations = [];
+  const newThread = { id: 'down1', preferred_engine: 'codex', preferred_model: 'gpt-5-codex', preferred_effort: 'high' };
+  app.api.renderWaitingBanner(editHost, thread, { onRelayMutated(relay) { mutations.push(relay); } });
+  editHost.querySelector('[data-wr-action="edit"]').click();
+  app.setResponder(() => jsonReply({ relay: { id: 'r1', status: 'waiting' }, target_thread: newThread }));
+  app.document.getElementById('wr-relay-modal').querySelector('[data-wr-action="submit"]').click();
+  await flush();
+  assert.equal(mutations.length, 1, '横条编辑保存后必须同步变更');
+  assert.deepEqual(mutations[0].target_thread, newThread, 'onRelayMutated 必须收到最新目标线程偏好');
+  assert.equal(mutations[0].id, 'r1', '补传目标线程时保留原 relay 字段');
+}
+
+// 保存后的 target_thread 偏好合并到既有目标与活跃对象。
+async function testApplySavedRelayMergesTargetModelPrefs() {
+  const app = boot();
+  const active = { id: 'down1', title: '目标' };
+  const state = { threads: [active], activeThreadId: 'down1', activeThread: active };
+  app.api.applySavedRelayToState(state, { relay_id: 'r1', status: 'waiting', target_thread_id: 'down1', watch_thread_ids: ['up1'] }, null, '');
+  app.api.applySavedRelayToState(state, {
+    relay_id: 'r1', status: 'waiting', target_thread_id: 'down1', watch_thread_ids: ['up1'],
+    target_thread: {
+      id: 'down1', preferred_engine: 'codex', preferred_model: 'codex-fast', preferred_effort: 'high',
+      preferred_account_mode: 'fixed', preferred_account: 'x1',
+    },
+  }, null, '');
+  assert.equal(active.preferred_engine, 'codex');
+  assert.equal(active.preferred_model, 'codex-fast');
+  assert.equal(active.preferred_effort, 'high');
+  assert.equal(active.preferred_account_mode, 'fixed');
+  assert.equal(active.preferred_account, 'x1');
+  assert.equal(state.threads[0], active);
+  const created = {
+    id: 'down2', title: '新建下游',
+    preferred_engine: 'codex', preferred_model: 'codex-fast', preferred_effort: 'high',
+    preferred_account_mode: 'fixed', preferred_account: 'x1',
+  };
+  const beforeActive = state.activeThread;
+  app.api.applySavedRelayToState(state, {
+    relay_id: 'r2', status: 'waiting', target_thread_id: 'down2', watch_thread_ids: ['up2'],
+  }, created, '');
+  const createdEntry = state.threads.find(item => item.id === 'down2');
+  assert.equal(state.activeThreadId, 'down2', '传入 newThread 时必须同步切换活跃会话 ID');
+  assert.equal(state.activeThread, createdEntry, '传入 newThread 时必须同步切换活跃对象');
+  assert.notEqual(state.activeThread, beforeActive, '新建下游不得继续指向原活跃会话');
+  assert.equal(createdEntry.waiting_relay.relay_id, 'r2');
+  for (const key of ['preferred_engine', 'preferred_model', 'preferred_effort', 'preferred_account_mode', 'preferred_account']) {
+    assert.equal(state.activeThread[key], created[key], '切入 newThread 时必须保留偏好字段：' + key);
+  }
+}
+
+// 独立提取五个纯函数，验证 applySavedRelayToState 不依赖外部助手且终态清除安全。
+async function testApplySavedRelaySelfContainedClear() {
+  function extract(startMarker, endMarker) {
+    const start = SOURCE.indexOf(startMarker);
+    const end = SOURCE.indexOf(endMarker, start + startMarker.length);
+    assert.ok(start >= 0 && end > start, '无法定位单函数提取片段：' + startMarker);
+    return SOURCE.slice(start, end);
+  }
+  const cleanIdSource = extract('  function cleanIdList(', '  // 过长 ID');
+  const shortIdSource = extract('  function shortId(', '  function clampInt(');
+  const buildSummarySource = extract('  function buildWaitingRelaySummary(', '  // 在 state.threads 中按 id');
+  const findThreadSource = extract('  function findThreadById(', '  // ===== 对外辅助 2');
+  const applySavedSource = extract('  function applySavedRelayToState(', '  // ===== 对外辅助 3');
+  assert.doesNotMatch(applySavedSource, /\b(?:resultTargetForSync|mergeThreadModelPrefs)\s*\(/,
+    'applySavedRelayToState 必须完全自包含');
+  const applySavedRelayToState = vm.runInNewContext(
+    '(()=>{' + cleanIdSource + shortIdSource + buildSummarySource + findThreadSource + applySavedSource
+      + 'return applySavedRelayToState;})()',
+    {},
+  );
+  const target = { id: 'd1', waiting_relay: { relay_id: 'r1', status: 'waiting' } };
+  const state = { threads: [target], activeThreadId: 'd1', activeThread: target };
+  assert.doesNotThrow(() => applySavedRelayToState(state, null, null, 'd1'));
+  assert.equal(target.waiting_relay, null, '独立提取的清除路径必须清理目标条目');
+  assert.equal(state.activeThread.waiting_relay, null, '独立提取的清除路径必须清理活跃对象');
+}
+
 async function run() {
   const tests = [
     testApiMountAndStyleContract,
@@ -1411,6 +2058,7 @@ async function run() {
     testRelayModalFromUpstreamCreateTarget,
     testRelayModalFanInForTarget,
     testRelayModalEditPatch,
+    testRelayModalEditHandoffModes,
     testRelayModalValidationAndDuplicateGuard,
     testTogglePushWhenDone,
     testReminderSettingsModal,
@@ -1419,6 +2067,17 @@ async function run() {
     testRelayModalBlankTargetGlobalCreate,
     testCandidateDualRowCardsAndSearch,
     testDockedWaitingBannerLifecycle,
+    testExecutionModelExpandCollapseAndFallback,
+    testExecutionModelEngineSwitchClearsAndSearches,
+    testExecutionModelSingleAgYGroupSixLevelsSearch,
+    testExecutionModelAgYLevelsAndIndependentEffort,
+    testExecutionModelAccountLockCycle,
+    testExecutionModelFourModePayloads,
+    testWaitingBannerWrappedOptionsCallbacks,
+    testWaitingBannerAliasModelRefresh,
+    testWaitingBannerModelSummaryRefreshAndHandoff,
+    testApplySavedRelayMergesTargetModelPrefs,
+    testApplySavedRelaySelfContainedClear,
   ];
   for (const test of tests) {
     await test();

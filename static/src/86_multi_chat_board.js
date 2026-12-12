@@ -368,7 +368,7 @@
     card.innerHTML = cardMarkup(id);
     board.grid.appendChild(card);
 
-    const panel = { id, card, thread: threadOf(id), messages: [], loading: false, sending: false, error: '', painted: false };
+    const panel = { id, card, thread: threadOf(id), messages: [], failedDrafts: [], loading: false, sending: false, error: '', painted: false };
     board.panels.set(id, panel);
 
     const input = card.querySelector('.mcb-input');
@@ -489,7 +489,7 @@
     const list = getHostThreads();
     const found = list.find((t) => t && String(t.id) === String(id));
     const panel = board.panels.get(id);
-    return found || (panel && panel.thread) || { id, title: id, engine: '' };
+    return found || (panel && panel.thread) || { id, title: '未命名会话', engine: '' };
   }
 
   function isThreadRunning(th) {
@@ -503,7 +503,7 @@
     const th = threadOf(id);
     panel.thread = th;
     const card = panel.card;
-    const title = th.title || id;
+    const title = String(th.title || '').trim() || '未命名会话';
     const titleEl = card.querySelector('.mcb-title');
     if (titleEl) {
       titleEl.textContent = title;
@@ -612,6 +612,11 @@
     }
 
     if (panel.error) parts.push('<div class="mcb-err">' + hostEscape(panel.error) + '</div>');
+    // 失败原文独立留存：即使用户已开始写新内容，也不会随乐观消息回滚而丢失。
+    for (const failed of panel.failedDrafts || []) {
+      parts.push('<details class="mcb-failed-draft"><summary>发送失败原文（未覆盖当前输入）</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">' +
+        hostEscape(failed.text) + '</pre><div class="mcb-err">' + hostEscape(failed.reason || '') + '</div></details>');
+    }
 
     const showTyping = running && (lastRole === 'user' || !(lastRole === 'assistant' && lastText));
     if (showTyping) parts.push(typingMarkup());
@@ -666,19 +671,58 @@
     return payload;
   }
 
+  // 普通发送没有服务端幂等键：网络/5xx 失败只能恢复原文并阻止盲目重发。
+  function isUncertainDelivery(err) {
+    const status = Number(err && (err.status || err.statusCode));
+    if (status >= 500) return true;
+    if (status > 0 && status < 500) return false;
+    const message = String(err && err.message || err || '');
+    return /timeout|timed?\s*out|abort|network|failed to fetch|fetch failed|502|503|504|econn|offline|中断|超时|网络/i.test(message);
+  }
+
+  function restoreFailedDraft(panel, input, rawText) {
+    if (!input) return false;
+    const current = String(input.value || '');
+    // 用户在请求失败前已开始写新内容时，不覆盖它，保留原文供用户复制。
+    if (current.trim()) return false;
+    input.value = rawText;
+    autosizeInput(input);
+    board.drafts.set(panel.id, rawText);
+    return true;
+  }
+
+  function rememberFailedDraft(panel, rawText, reason, uncertain) {
+    const failedDrafts = panel.failedDrafts || (panel.failedDrafts = []);
+    const duplicate = failedDrafts.some(item => item.text === rawText && item.uncertain === uncertain);
+    if (!duplicate) failedDrafts.push({text: rawText, reason, uncertain, ts: Date.now()});
+  }
+
+  const uncertainDeliveries = new Map(); // threadId -> 原始文本，刷新核对前不允许静默重发
+
   async function sendMessage(id) {
     const panel = board.panels.get(id);
     if (!panel || panel.sending) return;
     const input = panel.card.querySelector('.mcb-input');
     const text = input ? String(input.value || '').trim() : '';
     if (!text) return;
+    if (uncertainDeliveries.get(id) === text) {
+      const warning = '请求可能已送达，请先核对再重试。确认没有重复消息后再点一次发送。';
+      panel.error = warning;
+      hostToast(warning);
+      syncHead(id);
+      // 同一文本首次点击仅提示；用户明确确认后的下一次点击才允许重发。
+      uncertainDeliveries.set(id, text + '\u0000confirmed');
+      return;
+    }
+    const rawText = input ? String(input.value || '') : text;
     const payload = buildSendPayload(id, text);
     panel.sending = true;
     panel.error = '';
     if (input) { input.value = ''; autosizeInput(input); }
     board.drafts.set(id, '');
     // 乐观插入用户消息，让并排面板即时可见
-    panel.messages.push({ role: 'user', content: text });
+    const optimistic = { role: 'user', content: rawText };
+    panel.messages.push(optimistic);
     syncHead(id);
     if (payload.mode === 'queue') hostToast('已加入队列，当前轮结束后自动执行');
     try {
@@ -688,9 +732,25 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
+      uncertainDeliveries.delete(id);
+      panel.failedDrafts = (panel.failedDrafts || []).filter(item => item.text !== rawText);
     } catch (err) {
-      panel.error = '发送失败：' + (err && err.message ? err.message : String(err));
-      hostToast('发送失败');
+      const uncertain = isUncertainDelivery(err);
+      const reason = err && err.message ? err.message : String(err);
+      // 4xx 等明确未受理可移除占位；网络/5xx 保留明确失败态，避免误删已送达消息。
+      if (!uncertain) {
+        panel.messages = panel.messages.filter(msg => msg !== optimistic);
+        uncertainDeliveries.delete(id);
+      } else {
+        optimistic.failed = true;
+        uncertainDeliveries.set(id, text);
+      }
+      panel.error = '发送失败：' + reason + (uncertain ? '。请求可能已送达，请先核对再重试' : '');
+      // 无论是否恢复输入框，都在面板内独立保留完整原文，确保任何失败路径都不丢文。
+      rememberFailedDraft(panel, rawText, panel.error, uncertain);
+      hostToast(panel.error);
+      restoreFailedDraft(panel, input, rawText);
+      renderMessages(id);
     } finally {
       panel.sending = false;
       const still = board.panels.get(id);
@@ -942,7 +1002,7 @@
   function eventThreadId(ev) {
     if (!ev) return '';
     const data = ev.data && typeof ev.data === 'object' ? ev.data : {};
-    const raw = ev.thread_id || ev.threadId || data.thread_id || data.threadId || ev.id || '';
+    const raw = ev.thread_id || ev.threadId || data.thread_id || data.threadId || ev.thread?.id || data.thread?.id || ev.id || '';
     return raw == null ? '' : String(raw);
   }
 
@@ -970,12 +1030,21 @@
     return { threadIds: board.threadIds.slice(), columns: board.columns };
   }
 
+  // 标题更新无需重拉消息，直接刷新已打开面板的头部。
+  function refreshThreadTitle(id) {
+    const panel = board.panels.get(String(id));
+    if (!panel) return;
+    panel.thread = threadOf(id);
+    syncHead(id);
+  }
+
   // 统一挂在 window 上，供 90_events_init.js 与外部调用
   const api = {
     open, close, toggle,
     isOpen: () => Boolean(board.open),
     addThread, removeThread, setColumns, loadRunningThreads,
-    handleWsEvent, computeEffectiveColumns, getState
+    handleWsEvent, refreshThreadTitle, computeEffectiveColumns, getState,
+    __test: { isUncertainDelivery, restoreFailedDraft }
   };
   if (typeof window !== 'undefined') window.MultiChatBoard = api;
   else if (typeof globalThis !== 'undefined') globalThis.MultiChatBoard = api;

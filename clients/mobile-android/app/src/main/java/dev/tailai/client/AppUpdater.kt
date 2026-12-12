@@ -6,10 +6,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.content.FileProvider
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.math.BigInteger
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
@@ -18,11 +20,19 @@ class AppUpdater(private val activity: Activity) {
     private val executor = Executors.newSingleThreadExecutor()
     @Volatile private var downloading = false
     @Volatile private var latestMeta: JSONObject? = null
+    @Volatile private var requestGeneration = 0L
 
-    fun check(currentVersion: String, serverOverride: String? = null) {
+    /** channel 缺省正式版；只有用户主动检查并选择测试版时才传 beta。 */
+    fun check(currentVersion: String, serverOverride: String? = null, channel: String = "stable") {
         if (downloading) return
+        val normalizedChannel = normalizeChannel(channel) ?: run {
+            emit("shell-update", JSONObject().put("status", "invalid-metadata"))
+            return
+        }
+        val generation = requestGeneration + 1
+        requestGeneration = generation
         latestMeta = null
-        emit("shell-update", JSONObject().put("status", "checking"))
+        emit("shell-update", JSONObject().put("status", "checking").put("channel", normalizedChannel))
         executor.execute {
             try {
                 val server = ServerStore.normalizeUrl(serverOverride)
@@ -30,76 +40,95 @@ class AppUpdater(private val activity: Activity) {
                 val arch = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"
                 val endpoint = URL(
                     "$server/api/client/releases?platform=android" +
-                        "&current_version=${Uri.encode(currentVersion)}&arch=${Uri.encode(arch)}"
+                        "&current_version=${Uri.encode(currentVersion)}&arch=${Uri.encode(arch)}" +
+                        "&channel=$normalizedChannel"
                 )
                 val root = readMetadata(endpoint)
-                // Hub 实际接口把信息放在 platforms.android 与 update 节点，同时兼容旧的平铺结构。
+                if (generation != requestGeneration) return@execute
                 val platform = root.optJSONObject("platforms")?.optJSONObject("android")
                 val update = root.optJSONObject("update")
                 val release = root.optJSONObject("release")
                 val data = root.optJSONObject("data")
                 val nodes = listOfNotNull(platform, update, release, data, root)
-                val artifacts = artifactsOf(platform, update, release, data)
-                val version = text(nodes, "version", "latest_version", "version_name")
+
+                // 版本、versionCode、URL、SHA-256、大小必须来自同一个 artifact。
+                val artifact = selectArtifact(activity, nodes, arch, currentVersion)
+                val version = text(listOfNotNull(artifact, platform, update, release, data, root),
+                    "version", "latest_version", "version_name")
                 if (version.isBlank()) {
-                    emit("shell-update", JSONObject().put("status", "invalid-metadata"))
+                    emitInvalid(generation)
                     return@execute
                 }
-                if (!isNewer(version, currentVersion)) {
+                val rawDownload = text(listOfNotNull(artifact, platform, update, release, data, root),
+                    "download_url", "url", "remote_url", "updater_url")
+                val sha = text(listOfNotNull(artifact, platform, update, release, data, root), "sha256")
+                    .lowercase()
+                if (rawDownload.isBlank() || !Regex("^[0-9a-f]{64}$").matches(sha)) {
+                    emitInvalid(generation)
+                    return@execute
+                }
+                val remoteCode = firstVersionCode(artifact)
+                val newer = isNewer(version, currentVersion) || (remoteCode != null && remoteCode > currentVersionCode())
+                if (!newer) {
                     emit(
                         "shell-update",
                         JSONObject().put("status", "up-to-date")
                             .put("available", false)
                             .put("has_update", false)
                             .put("version", version)
+                            .put("channel", releaseChannel(artifact, nodes, normalizedChannel))
                     )
                     return@execute
                 }
-                val rawDownload = text(nodes + artifacts, "download_url", "url", "remote_url", "updater_url")
-                if (rawDownload.isBlank()) {
-                    emit("shell-update", JSONObject().put("status", "invalid-metadata"))
-                    return@execute
-                }
                 val download = resolveDownloadUrl(server, rawDownload)
-                val sha = sha256Of(root, platform, update, release, data, artifacts)
-                if (!Regex("^[0-9a-f]{64}$").matches(sha)) {
-                    emit("shell-update", JSONObject().put("status", "invalid-metadata"))
-                    return@execute
-                }
-                val notes = text(nodes, "notes")
-                val size = sizeOf(nodes, artifacts)
+                val notes = text(listOfNotNull(artifact, platform, update, release, data, root), "notes")
+                val notesLines = notesLines(artifact, platform, update, release, data, root, notes)
+                val size = sizeOf(artifact)
+                val metadataChannel = releaseChannel(artifact, nodes, normalizedChannel)
+                val autoNotify = boolValue(artifact, nodes, "auto_notify", metadataChannel == "stable")
+                val forceUpdate = boolValue(artifact, nodes, "force_update", false)
                 val metadata = JSONObject()
                     .put("version", version)
+                    .put("versionCode", remoteCode ?: -1)
+                    .put("version_code", remoteCode ?: -1)
                     .put("url", download)
                     .put("sha256", sha)
                     .put("notes", notes)
+                    .put("notes_lines", JSONArray(notesLines))
                     .put("size", size)
+                    .put("channel", metadataChannel)
+                    .put("auto_notify", autoNotify)
+                    .put("force_update", forceUpdate)
+                    .put("min_supported_version", text(nodes, "min_supported_version"))
                     .put("server", server)
                 latestMeta = metadata
                 val apk = apkFile(activity)
                 val downloaded = apk.isFile && runCatching { digest(apk) == sha }.getOrDefault(false)
                 emit(
                     "shell-update",
-                    JSONObject().put("status", "ready")
+                    JSONObject(metadata.toString())
+                        .put("status", "ready")
                         .put("available", true)
                         .put("has_update", true)
-                        .put("version", version)
                         .put("latest_version", version)
-                        .put("url", download)
-                        .put("sha256", sha)
-                        .put("notes", notes)
-                        .put("size", size)
                         .put("downloaded", downloaded)
-                        .put("server", server)
                 )
             } catch (error: Exception) {
-                emit(
-                    "shell-update",
-                    JSONObject().put("status", "error")
-                        .put("message", error.message?.take(200) ?: "network_error")
-                )
+                if (generation == requestGeneration) {
+                    emit(
+                        "shell-update",
+                        JSONObject().put("status", "error")
+                            .put("message", error.message?.take(200) ?: "network_error")
+                    )
+                }
             }
         }
+    }
+
+    /** 切换服务器或页面后丢弃旧检查结果。 */
+    fun cancelCheck() {
+        requestGeneration += 1
+        latestMeta = null
     }
 
     fun install(activity: Activity, rawPayload: String) {
@@ -133,9 +162,7 @@ class AppUpdater(private val activity: Activity) {
         executor.execute {
             try {
                 val downloadedApk = download(server, downloadUrl, sha, total,
-                    onProgress = { downloaded, expectedTotal ->
-                        emitProgress(downloaded, expectedTotal)
-                    },
+                    onProgress = { downloaded, expectedTotal -> emitProgress(downloaded, expectedTotal) },
                     onVerifying = {
                         emit("shell-update", JSONObject().put("status", "verifying"))
                     }
@@ -164,7 +191,6 @@ class AppUpdater(private val activity: Activity) {
     private fun openInstaller(activity: Activity, apk: File, source: JSONObject) {
         if (!hasInstallPermission(activity)) {
             if (activity is MainActivity) {
-                // 由 Activity 接收系统授权结果，返回后使用同一份元数据自动续装。
                 val payload = source.toString()
                 activity.requestInstallPermission(payload)
             } else {
@@ -194,9 +220,7 @@ class AppUpdater(private val activity: Activity) {
             setRequestProperty("Accept", "application/json")
         }
         try {
-            if (connection.responseCode !in 200..299) {
-                throw IllegalStateException("http_${connection.responseCode}")
-            }
+            if (connection.responseCode !in 200..299) throw IllegalStateException("http_${connection.responseCode}")
             val text = connection.inputStream.bufferedReader().use { reader ->
                 val buffer = CharArray(8192)
                 val output = StringBuilder()
@@ -214,7 +238,10 @@ class AppUpdater(private val activity: Activity) {
         }
     }
 
-    /** 按节点优先级取第一个非空字符串字段。 */
+    private fun emitInvalid(generation: Long) {
+        if (generation == requestGeneration) emit("shell-update", JSONObject().put("status", "invalid-metadata"))
+    }
+
     private fun text(nodes: List<JSONObject>, vararg keys: String): String {
         for (node in nodes) {
             for (key in keys) {
@@ -225,56 +252,70 @@ class AppUpdater(private val activity: Activity) {
         return ""
     }
 
-    private fun artifactsOf(
-        platform: JSONObject?,
-        update: JSONObject?,
-        release: JSONObject?,
-        data: JSONObject?
-    ): List<JSONObject> {
+    private fun artifactsOf(node: JSONObject?): List<JSONObject> {
         val result = ArrayList<JSONObject>()
-        platform?.optJSONArray("artifacts")?.let { array ->
+        node?.optJSONArray("artifacts")?.let { array ->
             for (index in 0 until array.length()) array.optJSONObject(index)?.let { result.add(it) }
         }
-        update?.optJSONObject("artifact")?.let { result.add(it) }
-        update?.optJSONArray("artifacts")?.let { array ->
-            for (index in 0 until array.length()) array.optJSONObject(index)?.let { result.add(it) }
-        }
-        release?.optJSONArray("artifacts")?.let { array ->
-            for (index in 0 until array.length()) array.optJSONObject(index)?.let { result.add(it) }
-        }
-        data?.optJSONArray("artifacts")?.let { array ->
-            for (index in 0 until array.length()) array.optJSONObject(index)?.let { result.add(it) }
-        }
+        node?.optJSONObject("artifact")?.let { result.add(it) }
         return result
     }
 
-    /** SHA-256 优先取平台产物，其次取 update.artifact，最后回退旧的平铺字段。 */
-    private fun sha256Of(
-        root: JSONObject,
-        platform: JSONObject?,
-        update: JSONObject?,
-        release: JSONObject?,
-        data: JSONObject?,
-        artifacts: List<JSONObject>
-    ): String {
-        val candidates = ArrayList<String>()
-        artifacts.forEach { candidates.add(it.optString("sha256")) }
-        candidates.add(update?.optString("sha256").orEmpty())
-        candidates.add(platform?.optString("sha256").orEmpty())
-        candidates.add(release?.optString("sha256").orEmpty())
-        candidates.add(data?.optString("sha256").orEmpty())
-        candidates.add(root.optString("sha256"))
-        return candidates.firstOrNull { Regex("^[0-9a-fA-F]{64}$").matches(it.trim()) }
-            ?.trim()?.lowercase().orEmpty()
+    /** 先匹配可安装 APK，再按完整 SemVer/versionCode 选最优项，绝不跨 artifact 拼字段。 */
+    private fun selectArtifact(activity: Activity, nodes: List<JSONObject>, arch: String, current: String): JSONObject? {
+        val candidates = nodes.flatMap(::artifactsOf).filter { item ->
+            val format = item.optString("format").lowercase()
+            val itemArch = item.optString("arch").lowercase()
+            val filename = item.optString("filename").lowercase()
+            val url = item.optString("download_url").ifBlank { item.optString("url") }.lowercase()
+            // 缺少版本、URL 或 SHA-256 的条目不得借用其他节点字段拼装。
+            val complete = item.optString("version").isNotBlank() && url.isNotBlank() &&
+                Regex("^[0-9a-f]{64}$").matches(item.optString("sha256").lowercase())
+            complete && (format == "apk" || filename.endsWith(".apk") || url.contains(".apk")) &&
+                (itemArch.isBlank() || itemArch == "universal" || itemArch == arch ||
+                    (arch.startsWith("arm64") && itemArch == "aarch64") ||
+                    (arch.startsWith("x86_64") && itemArch in setOf("x86_64", "amd64", "x64")))
+        }
+        return candidates.maxWithOrNull(compareBy<JSONObject> { item ->
+            if (SemVersion.parse(item.optString("version")) != null) 1 else 0
+        }.thenBy { item -> item.optLong("version_code", item.optLong("versionCode", 0L)) }
+            .thenBy { item -> if (isNewer(item.optString("version"), current)) 1 else 0 })
     }
 
-    private fun sizeOf(nodes: List<JSONObject>, artifacts: List<JSONObject>): Long {
-        for (node in nodes + artifacts) {
-            val size = node.optLong("size", 0L)
-            if (size > 0L) return size
+    private fun firstVersionCode(vararg nodes: JSONObject?): Long? {
+        for (node in nodes) {
+            val value = node?.optLong("version_code", node?.optLong("versionCode", -1L) ?: -1L) ?: -1L
+            if (value > 0L) return value
         }
-        return 0L
+        return null
     }
+
+    private fun currentVersionCode(): Long = try {
+        val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+    } catch (_: Exception) { 0L }
+
+    private fun notesLines(vararg nodes: JSONObject?, fallback: String): List<String> {
+        for (node in nodes) {
+            val array = node?.optJSONArray("notes_lines") ?: continue
+            val lines = ArrayList<String>()
+            for (index in 0 until array.length()) lines.add(array.optString(index))
+            if (lines.isNotEmpty()) return lines
+        }
+        return fallback.split('\n').filter { it.isNotBlank() }
+    }
+
+    private fun releaseChannel(artifact: JSONObject?, nodes: List<JSONObject>, fallback: String): String =
+        normalizeChannel(text(listOfNotNull(artifact) + nodes, "channel")) ?: fallback
+
+    private fun boolValue(artifact: JSONObject?, nodes: List<JSONObject>, key: String, fallback: Boolean): Boolean {
+        val value = listOfNotNull(artifact) + nodes
+        for (node in value) if (node.has(key) && node.opt(key) is Boolean) return node.optBoolean(key)
+        return fallback
+    }
+
+    private fun sizeOf(artifact: JSONObject?): Long =
+        artifact?.optLong("size", 0L)?.coerceAtLeast(0L) ?: 0L
 
     private fun hasDownloadMetadata(value: JSONObject): Boolean =
         value.optString("url").isNotBlank() && value.optString("sha256").isNotBlank()
@@ -342,12 +383,8 @@ class AppUpdater(private val activity: Activity) {
             }
             val actualSha = digest.digest().toHex()
             onVerifying()
-            if (actualSha != expectedSha || downloaded == 0L) {
-                throw IllegalStateException("sha256_mismatch")
-            }
-            if (finalFile.exists() && !finalFile.delete()) {
-                throw IllegalStateException("cannot_replace_apk")
-            }
+            if (actualSha != expectedSha || downloaded == 0L) throw IllegalStateException("sha256_mismatch")
+            if (finalFile.exists() && !finalFile.delete()) throw IllegalStateException("cannot_replace_apk")
             if (!partial.renameTo(finalFile)) throw IllegalStateException("cannot_save_apk")
             return finalFile
         } catch (error: Exception) {
@@ -381,14 +418,8 @@ class AppUpdater(private val activity: Activity) {
             val location = connection.getHeaderField("Location")
             connection.disconnect()
             if (location.isNullOrBlank()) throw IllegalStateException("redirect_not_allowed")
-            val next = try {
-                URL(current, location)
-            } catch (_: Exception) {
-                throw IllegalStateException("redirect_not_allowed")
-            }
-            if (next.protocol != "https" || !isAllowedDownloadUrl(server, next)) {
-                throw IllegalStateException("redirect_not_allowed")
-            }
+            val next = try { URL(current, location) } catch (_: Exception) { throw IllegalStateException("redirect_not_allowed") }
+            if (next.protocol != "https" || !isAllowedDownloadUrl(server, next)) throw IllegalStateException("redirect_not_allowed")
             current = next
         }
         throw IllegalStateException("redirect_not_allowed")
@@ -410,15 +441,55 @@ class AppUpdater(private val activity: Activity) {
     private fun effectivePort(url: URL): Int =
         if (url.port != -1) url.port else if (url.protocol.equals("https", ignoreCase = true)) 443 else 80
 
+    /** 完整 SemVer 优先级比较；任一侧非法均不视为升级。 */
     private fun isNewer(next: String, current: String): Boolean {
-        val nextParts = Regex("\\d+").findAll(next).map { it.value.toInt() }.toList()
-        val currentParts = Regex("\\d+").findAll(current).map { it.value.toInt() }.toList()
-        for (index in 0 until maxOf(nextParts.size, currentParts.size)) {
-            val nextPart = nextParts.getOrNull(index) ?: 0
-            val currentPart = currentParts.getOrNull(index) ?: 0
-            if (nextPart != currentPart) return nextPart > currentPart
+        val nextVersion = SemVersion.parse(next) ?: return false
+        val currentVersion = SemVersion.parse(current) ?: return false
+        return nextVersion > currentVersion
+    }
+
+    private data class SemVersion(
+        val core: List<Long>,
+        val prerelease: List<String>
+    ) : Comparable<SemVersion> {
+        override fun compareTo(other: SemVersion): Int {
+            for (index in 0 until 3) {
+                val compared = core[index].compareTo(other.core[index])
+                if (compared != 0) return compared
+            }
+            if (prerelease.isEmpty() && other.prerelease.isNotEmpty()) return 1
+            if (prerelease.isNotEmpty() && other.prerelease.isEmpty()) return -1
+            for (index in 0 until minOf(prerelease.size, other.prerelease.size)) {
+                val left = prerelease[index]
+                val right = other.prerelease[index]
+                if (left == right) continue
+                val leftNumeric = left.all { it in '0'..'9' }
+                val rightNumeric = right.all { it in '0'..'9' }
+                return when {
+                    leftNumeric && rightNumeric -> BigInteger(left).compareTo(BigInteger(right))
+                    leftNumeric -> -1
+                    rightNumeric -> 1
+                    else -> left.compareTo(right)
+                }
+            }
+            return prerelease.size.compareTo(other.prerelease.size)
         }
-        return false
+
+        companion object {
+            fun parse(raw: String): SemVersion? {
+                val value = raw.trim().removePrefix("v")
+                if (!Regex("^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$").matches(value)) return null
+                val withoutBuild = value.substringBefore('+')
+                val coreText = withoutBuild.substringBefore('-').split('.')
+                if (coreText.any { part -> part.length > 1 && part.startsWith('0') }) return null
+                val core = runCatching { coreText.map(String::toLong) }.getOrNull() ?: return null
+                if (core.any { it < 0L }) return null
+                val prerelease = if ('-' in withoutBuild) withoutBuild.substringAfter('-').split('.') else emptyList()
+                if (prerelease.any { part -> part.isEmpty() || !Regex("^[0-9A-Za-z-]+$").matches(part) ||
+                        (part.length > 1 && part.startsWith('0') && part.all { it in '0'..'9' }) }) return null
+                return SemVersion(core, prerelease)
+            }
+        }
     }
 
     private fun emit(type: String, payload: JSONObject) {
@@ -447,6 +518,12 @@ class AppUpdater(private val activity: Activity) {
             "release-assets.githubusercontent.com",
             "github-releases.githubusercontent.com"
         )
+
+        fun normalizeChannel(channel: String?): String? = when (channel?.trim()?.lowercase()) {
+            null, "", "stable" -> "stable"
+            "beta" -> "beta"
+            else -> null
+        }
 
         fun hasInstallPermission(activity: Activity): Boolean =
             activity.packageManager.canRequestPackageInstalls()

@@ -6,7 +6,10 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import tempfile
+import time
+from pathlib import Path
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
@@ -88,6 +91,101 @@ _REJECTION = re.compile(
 _CREDENTIAL = re.compile(r'\b(?:sk-[\w-]{10,}|Bearer\s+[A-Za-z0-9_.~+/=-]+)|'
                          r'(?:api[_ -]?key|access[_ -]?token|password|密码|令牌)\s*[:=：]\s*["\']?[^"\'\s,，;；}]+', re.I)
 _EMPTY = '该对话暂无可总结的消息内容'
+_TITLE_PLACEHOLDERS = {'新对话', '新的对话', '新会话', 'new chat', 'new conversation', 'untitled', '无标题'}
+_NATIVE_TITLE_RULE_NOISE = re.compile(
+    r'当前工作区补充规则|主审子做|四步硬契约|<workspace-rules>|</workspace-rules>|'
+    r'AGENTS\.local\.md|续聊提醒|tailai-subagent|蓝绿发布规则|发布规则')
+_NATIVE_TITLE_DRIFT = re.compile(r'双槽蓝绿|蓝绿发布|发布规则|切槽|排空')
+_NATIVE_TITLE_DRIFT_PROMPT = re.compile(r'蓝绿|发布|排空|切槽')
+
+
+def _workspace_rule_titles() -> tuple[str, ...]:
+    """从当前工作区规则标题提取污染词，不绑定任何特定部署或运维命名。"""
+    titles = []
+    for name in ('AGENTS.local.md', 'AGENTS.md'):
+        try:
+            lines = (Path.cwd() / name).read_text(encoding='utf-8').splitlines()[:80]
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            match = re.match(r'^#{1,3}\s+(.+?)\s*#*$', line)
+            if match and 4 <= len(match.group(1)) <= 80:
+                titles.append(match.group(1))
+    return tuple(dict.fromkeys(titles))
+
+
+def is_polluted_native_title(title, user_prompt='') -> bool:
+    """拒绝空值、占位、规则拼接与明显跑题的 CLI 标题；不改写原始值。"""
+    if not isinstance(title, str) or not title.strip() or '\x00' in title:
+        return True
+    text = title.strip()
+    if text.casefold() in _TITLE_PLACEHOLDERS or len(text) > 80 or len(text.splitlines()) != 1:
+        return True
+    if text.endswith('…') and len(text) >= 64:
+        return True
+    if _NATIVE_TITLE_RULE_NOISE.search(text):
+        return True
+    if any(rule_title in text for rule_title in _workspace_rule_titles()):
+        return True
+    prompt = user_prompt if isinstance(user_prompt, str) else ''
+    if _NATIVE_TITLE_DRIFT.search(text) and not _NATIVE_TITLE_DRIFT_PROMPT.search(prompt):
+        return True
+    return False
+
+
+def format_markdown_link_title(title) -> str:
+    """仅净化渲染副本，数据库原始标题保持不变。"""
+    text = ' '.join(str(title or '').split())
+    return re.sub(r'([\\\[\]()])', r'\\\1', text)
+
+
+def sanitize_quote_title(title) -> str:
+    """折叠历史引用标题中的换行与可破坏 Markdown 块结构的前缀。"""
+    lines = [' '.join(line.split()) for line in str(title or '').splitlines()]
+    text = ' '.join(line for line in lines if line)
+    return re.sub(r'^[\s>#]+', '', text).lstrip('-+* ')
+
+
+def apply_native_cli_title(db, runner, thread_id, raw_title, *, engine='', user_prompt='') -> str:
+    """以条件写保护手动标题，成功后广播新的会话状态。"""
+    if is_polluted_native_title(raw_title, user_prompt):
+        return ''
+    title = raw_title.strip()
+    thread = db.get_thread(thread_id)
+    if thread is None or thread.get('title_source') == 'manual' or thread.get('title') == title:
+        return ''
+    # 数据库接口只接受单值 CAS；逐个允许的来源重试，手动来源始终不在白名单内。
+    fresh = None
+    for source in ('', 'heuristic', 'ai', 'cli'):
+        fresh = db.update_thread(thread_id, title=title, title_source='cli', touch_updated_at=False,
+                                 if_title_source=source)
+        if fresh is not None:
+            break
+    if fresh is None:
+        return ''
+    runner.enrich_thread_state(fresh)
+    inbox_core.decorate(db, [fresh])
+    runner.broadcast_global(dict(type='thread_state', thread=fresh, title_updated=True))
+    return title
+
+
+def read_agy_native_title_from_db(account, session_id, home_dir=HOME_DIR) -> str:
+    """只读查询指定 AGY 账号自己的标题库，绝不遍历或回退其他账号。"""
+    if not account or not session_id:
+        return ''
+    home = Path(home_dir) / '.gemini' / 'antigravity-cli' / 'conversation_summaries.db'
+    conn = None
+    try:
+        # URI 只读模式且设置 busy_timeout，防止写库锁定导致回合收尾卡住。
+        conn = sqlite3.connect(home.resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)
+        row = conn.execute('SELECT title FROM conversation_summaries WHERE conversation_id=? LIMIT 1',
+                           (str(session_id),)).fetchone()
+        return str(row[0] or '').strip() if row else ''
+    except (OSError, ValueError, sqlite3.Error):
+        return ''
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def clean_generated_title(raw: str) -> str:
@@ -545,6 +643,7 @@ def _in_scope(thread, scope):
     source = thread.get('title_source', '')
     if scope == 'heuristic':
         return source in ('', 'heuristic')
+    # heuristic 批量范围不得覆盖原生 CLI 标题，即使历史数据里混有其它来源。
     return scope == 'all' or source != 'manual'
 
 
@@ -582,6 +681,9 @@ async def _regenerate(db, exit_router, runner, thread_id, *, engine=None, model=
     runner.enrich_thread_state(fresh)
     inbox_core.decorate(db, [fresh])
     runner.broadcast_global(dict(type='thread_state', thread=fresh, title_updated=True))
+    sync = getattr(runner, 'sync_title_to_native_async', None)
+    if callable(sync):
+        sync(thread_id, fresh['title'])
     return dict(ok=True, thread=fresh, old_title=current['title'], **generated)
 
 
@@ -603,12 +705,23 @@ def schedule_auto_title(db, exit_router, runner, thread_id: str) -> asyncio.Task
             slots = _auto_slots[loop] = asyncio.Semaphore(3)
 
         async def run():
+            started = time.monotonic()
+            thread = db.get_thread(thread_id) or {}
             try:
                 async with slots:
-                    if _title_prefs(db)['auto_title_enabled']:
+                    # 原生标题在等待额度期间也可能到达，进入槽位后再检查一次。
+                    current = db.get_thread(thread_id) or {}
+                    if (current.get('title_source') not in ('cli', 'manual')
+                            and _title_prefs(db)['auto_title_enabled']):
                         await _regenerate(db, exit_router, runner, thread_id, scope='heuristic', first_turn_only=True)
-            except Exception:
-                logging.getLogger(__name__).debug('已跳过后台标题生成')
+            except Exception as exc:
+                # 只记录固定类型与错误类型，不透传渠道正文、凭据或代理地址。
+                reason = str(exc)[:160] if isinstance(exc, _TitleFailure) else type(exc).__name__
+                logging.getLogger(__name__).warning(
+                    '后台标题生成失败 thread_id=%s engine=%s model=%s elapsed_ms=%d reason=%s',
+                    thread_id, thread.get('engine') or thread.get('preferred_engine') or '',
+                    thread.get('model') or thread.get('preferred_model') or '',
+                    int((time.monotonic() - started) * 1000), reason)
 
         def finished(task):
             # 即使在协程启动前取消，也必须允许下一次调度。

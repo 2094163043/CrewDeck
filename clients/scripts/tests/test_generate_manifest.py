@@ -13,7 +13,8 @@ SIGNATURE = ("dW50cnVzdGVkIGNvbW1lbnQ6IFRhaUxBSSB0ZXN0IHNpZ25hdHVyZQpydW50aW1l"
              "IHNpZ25hdHVyZSBib2R5Cg==")
 ARTIFACT_FIELDS = {
     "filename", "arch", "format", "size", "sha256", "signature", "tauri_target",
-    "version", "notes", "pub_date", "remote_url", "updater_url", "local_cached",
+    "version", "channel", "notes", "notes_lines", "version_code",
+    "pub_date", "remote_url", "updater_url", "local_cached",
 }
 
 
@@ -41,8 +42,8 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(item["format"], "exe")
             self.assertEqual(item["tauri_target"], "windows")
             self.assertEqual(item["signature"], SIGNATURE)
-            self.assertEqual(latest["platforms"]["windows-x86_64"],
-                             {"signature": SIGNATURE, "url": "TailAI_1.0.0_x64-setup.exe"})
+            self.assertEqual(latest["platforms"]["windows-x86_64"]["signature"], SIGNATURE)
+            self.assertEqual(latest["platforms"]["windows-x86_64"]["url"], "TailAI_1.0.0_x64-setup.exe")
 
     def test_multi_platform_classification_including_harmony(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -146,7 +147,8 @@ class ManifestTests(unittest.TestCase):
             }
             self.assertEqual(set(latest["platforms"]), set(expected_latest))
             for key, url in expected_latest.items():
-                self.assertEqual(latest["platforms"][key], {"signature": SIGNATURE, "url": url})
+                self.assertEqual(latest["platforms"][key]["signature"], SIGNATURE)
+                self.assertEqual(latest["platforms"][key]["url"], url)
 
     def test_generated_manifest_matches_backend_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -197,8 +199,62 @@ class ManifestTests(unittest.TestCase):
                              r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
             sums = (root / "SHA256SUMS.txt").read_text(encoding="utf-8")
             self.assertIn("  releases-manifest.json\n", sums)
+            self.assertIn("  latest.json\n", sums)
             for name in ("TailAI_1.0.0_x64-setup.exe", "TailAI_1.0.0_x64-setup.exe.sig"):
                 self.assertIn(name, sums)
+
+    def test_android_version_code_is_monotonic_across_stages(self):
+        versions = ["1.1.1", "1.2.0-beta.1", "1.2.0-beta.2", "1.2.0-beta.10",
+                    "1.2.0-rc.1", "1.2.0-rc.2", "1.2.0"]
+        codes = [generate_manifest.compute_android_version_code(version) for version in versions]
+        self.assertEqual(codes, sorted(set(codes)))
+        self.assertEqual(codes[0], 1_010_199)
+        self.assertEqual(codes[-1], 1_020_099)
+        self.assertGreater(codes[1], codes[0])
+        self.assertGreater(codes[-1], codes[-2])
+        self.assertEqual(generate_manifest.compute_android_version_code("1.2.0-alpha.2"), 1_020_002)
+
+    def test_android_version_code_rejects_stage_serial_overflow(self):
+        self.assertEqual(generate_manifest.compute_android_version_code("1.2.0-beta.80"), 1_020_089)
+        self.assertEqual(generate_manifest.compute_android_version_code("1.2.0-rc.9"), 1_020_098)
+        for version in ("1.2.0-beta.81", "1.2.0-beta.100", "1.2.0-rc.10", "1.2.0-alpha.10"):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(ValueError, "可表示范围"):
+                    generate_manifest.compute_android_version_code(version)
+
+    def test_beta_channel_never_auto_notifies_and_notes_stay_multiline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_files(root, {"CrewDeck_1.2.0-beta.1_android.apk": b"apk"})
+            notes_file = root / "notes.md"
+            notes_file.write_bytes("- 第一条\r\n\r\n- 第二条\r\n- 第三条\r\n".encode("utf-8"))
+            # 即便显式误传 stable，beta 版本也必须防御性关闭自动通知。
+            manifest, latest = generate_manifest.generate(
+                root, "1.2.0-beta.1", channel="stable", notes_file=notes_file)
+            expected = "- 第一条\n\n- 第二条\n- 第三条"
+            self.assertFalse(manifest["auto_notify"])
+            self.assertFalse(latest["auto_notify"])
+            self.assertEqual(manifest["notes"], expected)
+            self.assertEqual(manifest["notes_lines"], expected.split("\n"))
+            self.assertEqual(latest["notes"], expected)
+            apk = manifest["platforms"]["android"]["artifacts"][0]
+            self.assertEqual(apk["version_code"], 1_020_010)
+            self.assertEqual(apk["channel"], "stable")
+            self.assertEqual(apk["notes_lines"], expected.split("\n"))
+
+    def test_channel_inference_and_stable_notification(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_files(root, {"CrewDeck_1.2.0-rc.1_android.apk": b"apk"})
+            manifest, latest = generate_manifest.generate(root, "1.2.0-rc.1", "第一行\n第二行")
+            self.assertEqual(manifest["channel"], "beta")
+            self.assertEqual(latest["channel"], "beta")
+            self.assertFalse(manifest["auto_notify"])
+            write_files(root, {"CrewDeck_1.2.0_android.apk": b"apk"})
+            manifest, latest = generate_manifest.generate(root, "1.2.0", "正式版")
+            self.assertEqual(manifest["channel"], "stable")
+            self.assertTrue(manifest["auto_notify"])
+            self.assertTrue(latest["auto_notify"])
 
 
 if __name__ == "__main__":

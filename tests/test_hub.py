@@ -291,7 +291,7 @@ def test_workbuddy_random_schedule_and_custom_providers(tmp_path: Path):
     with pytest.raises(ValueError):
         validate_public_base_url("http://127.0.0.1:18788/v1")
     with pytest.raises(ValueError):
-        validate_public_base_url("http://100." + "125.47.79:18880/v1")
+        validate_public_base_url("http://100.64.0.0:18880/v1")
 
     p1 = upsert_custom_provider(
         db=db,

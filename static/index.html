@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#f6f7fa" id="metaThemeColor" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -36,11 +36,11 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app.css?v=bbb5b915e0" />
+  <link rel="stylesheet" href="/static/app.css?v=e1c2eed5d0" />
   <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/static/vendor/markdown-it.min.js?v=20261206-perf" as="script" />
   <link rel="preload" href="/static/vendor/purify.min.js?v=20261206-perf" as="script" />
-  <script defer src="/static/app.js?v=3d2f403cfd"></script>
+  <script defer src="/static/app.js?v=6c481c7a0d"></script>
 </head>
 <body>
   <div id="loadBar" aria-hidden="true"></div>
@@ -144,6 +144,7 @@
         </div>
 
         <div class="fh-right">
+          <button id="coworkChipBtn" class="top-usage-btn" type="button" data-cowork-open="skills" title="当前会话助手预设与三层 Skills" aria-label="助手与技能"><span class="top-usage-ic" data-ic="sparkles"></span><span id="coworkChipText">技能</span></button>
           <button id="topInboxBtn" class="top-usage-btn" type="button" aria-label="全局待办"><span class="top-usage-ic" data-ic="bell"></span><span>待办</span><b id="topInboxBadge" hidden>0</b></button>
           <button id="topUsageBtn" class="top-usage-btn" type="button" title="用量与配额 (/usage)" aria-label="用量与配额">
             <span class="top-usage-ic" data-ic="chart"></span>
@@ -301,9 +302,10 @@
               <div id="composerMoreTools" class="composer-more-tools is-collapsed">
                 <button id="exitChipBtn" class="pill-trigger" type="button" title="切换进程级防裸连 AI 出口">
                   <span id="exitChipDot" class="live-dot is-ok"></span>
-                  <span id="exitChipLabel">新加坡直出</span>
+                  <span id="exitChipLabel">当前出口</span>
                   <span class="chevron" data-ic="chevronDown"></span>
                 </button>
+                <button id="coworkChipBtn" class="pill-trigger is-subtle" type="button" title="当前会话助手预设与三层 Skills"><span class="mode-chip-ic" data-ic="zap" aria-hidden="true"></span><span id="coworkChipText">技能</span></button>
               </div>
               <div class="composer-actions">
                 <button id="queueBtn" class="composer-steer-btn" type="button" hidden title="当前轮结束后按顺序发送 (Tab)">排队发送</button>
@@ -379,7 +381,7 @@
           <span id="ptyCwdChip" class="pty-cwd-chip mono" hidden></span>
           <button id="ptyExitBtn" class="pty-pill is-exit" type="button" title="切换终端实时代理出口">
             <span class="live-dot is-ok"></span>
-            <span id="ptyExitLabel">新加坡直出</span>
+            <span id="ptyExitLabel">当前出口</span>
             <span class="pty-caret">▾</span>
           </button>
           <span id="ptyConnState" class="pty-conn-state" aria-live="polite">连接中…</span>
@@ -433,7 +435,7 @@
 
       <form id="ptyQuickForm" class="pty-quick-form" hidden>
         <input id="ptyCmdLabelInp" type="text" class="pty-q-inp is-label" maxlength="24" aria-label="按钮名称" placeholder="按钮名称（如：看日志）" required autocomplete="off" />
-        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="命令内容（如：journalctl -u tail-ai-hub -n 40）" required autocomplete="off" spellcheck="false" />
+        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="命令内容（如：journalctl -u crewdeck -n 40）" required autocomplete="off" spellcheck="false" />
         <div class="pty-quick-actions">
           <label class="pty-q-check" title="勾选后点击只输入命令，不自动按回车执行"><input type="checkbox" id="ptyCmdFillOnly" /><span>仅填入</span></label>
           <button type="submit" class="pty-pill is-highlight">保存</button>
@@ -522,6 +524,9 @@
   </section>
   <div id="uxToast" class="ux-toast" hidden role="status" aria-live="polite"></div>
   <div id="taskPopupStack" class="task-popup-stack" aria-live="polite" aria-label="任务完成提醒"></div>
+
+<!-- 首次 / 桌面版推荐设置向导：独立轻量层，可跳过且不自动改写安全配置。 -->
+<div id="onboardingOverlay" class="onboarding-overlay" hidden aria-hidden="true"></div>
 
 <section id="modePopover" role="dialog" aria-label="执行模式与子代理配置" aria-hidden="true" hidden></section>
 <section id="contextPopover" role="dialog" aria-label="上下文窗口" hidden></section>

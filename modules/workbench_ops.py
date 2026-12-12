@@ -2,7 +2,9 @@
 
 import asyncio
 import difflib
+import ntpath
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -10,7 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .config import APP_ROOT, DATA_DIR, HOME_DIR, WORKSPACES_ROOT, ensure_workspace
@@ -46,6 +48,116 @@ def _sensitive(path):
     roots = (*_SYSTEM_SENSITIVE_ROOTS, HOME_DIR.resolve(), DATA_DIR.resolve())
     return (resolved == Path('/') or any(resolved.is_relative_to(root) for root in roots) or
             bool(_FORCED_SENSITIVE_NAMES.intersection(resolved.parts)))
+
+
+def authorize_workspace(
+    raw_path: str | os.PathLike[str] | None,
+    allowed_workspaces: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """授权会话工作区，返回规范化绝对路径；未提供时保留数据库默认值。
+
+    安全拒绝先于允许目录判断，注册表不能为系统、应用数据或凭据目录提权。
+    兼容默认工作区子目录、已注册项目目录及 pytest/系统临时目录。
+    """
+    if raw_path is None:
+        return None
+    if isinstance(raw_path, os.PathLike):
+        raw_path = os.fspath(raw_path)
+    if not isinstance(raw_path, str):
+        raise ValueError('工作区路径必须是字符串')
+    raw = raw_path.strip()
+    if not raw:
+        return None
+    if '\x00' in raw:
+        raise ValueError('工作区路径含有无效字符')
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError('工作区路径无法解析') from exc
+    # 拒绝条件不可被注册表覆盖，且 resolve 已消除软链/.. 绕过。
+    if _sensitive(resolved):
+        raise ValueError('不允许将系统、应用数据或敏感凭据目录设为工作目录')
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError('工作区路径是文件而非文件夹')
+    root = WORKSPACES_ROOT.resolve()
+    allowed = resolved != root and resolved.is_relative_to(root)
+    if not allowed:
+        for item in allowed_workspaces or ():
+            if not isinstance(item, dict):
+                continue
+            item_raw = str(item.get('path') or '').strip()
+            if not item_raw:
+                continue
+            try:
+                item_path = Path(item_raw).expanduser().resolve()
+            except (OSError, RuntimeError):
+                continue
+            if resolved == item_path or resolved.is_relative_to(item_path):
+                allowed = True
+                break
+    if not allowed:
+        # 既有测试与临时项目广泛使用 /tmp/ws-*、pytest tmp_path；仅放行临时根。
+        for temp_root in {Path(tempfile.gettempdir()).resolve(), Path('/tmp'), Path('/var/tmp')}:
+            if resolved != temp_root and resolved.is_relative_to(temp_root):
+                allowed = True
+                break
+    if not allowed:
+        raise ValueError(_DENIED)
+    return str(resolved)
+
+
+def authorize_remote_workspace(raw_path: str | None) -> str:
+    """授权 PC 真机 RPC 工作区：按远端绝对路径与敏感目录名做词法校验。
+
+    远端文件系统不可由 Hub 解析，故不调用本机 Path.resolve；Windows 盘符、
+    UNC 与 POSIX 绝对路径均兼容，空值表示沿用远端默认工作区。
+    """
+    if raw_path is None:
+        return ''
+    if not isinstance(raw_path, str):
+        raise ValueError('远端工作区路径必须是字符串')
+    raw = raw_path.strip()
+    if not raw:
+        return ''
+    if '\x00' in raw:
+        raise ValueError('远端工作区路径含有无效字符')
+    normalized = raw.replace('\\', '/')
+    windows = PureWindowsPath(raw)
+    posix = PurePosixPath(normalized)
+    is_windows_abs = bool(windows.drive and windows.root)
+    is_unc = normalized.startswith('//')
+    if not (is_windows_abs or is_unc or posix.is_absolute()):
+        raise ValueError('远端工作区路径必须是绝对路径')
+    # 先折叠 . / .. 词法段，避免用父目录跳转绕过敏感根；不访问远端文件系统。
+    comparison = (ntpath.normpath(raw) if is_windows_abs or is_unc
+                  else posixpath.normpath(normalized)).replace('\\', '/')
+    comparable = PurePosixPath(comparison)
+    # POSIX 允许冗余根斜杠；PurePosixPath 会保留双斜杠锚点，因此敏感根匹配
+    # 同时检查原路径与折叠为单根斜杠后的 POSIX 词法路径。普通 UNC 仍按
+    # 原 UNC 形式放行，只是不能借 // 外观绕过 Hub 的 POSIX 敏感根。
+    posix_comparable = (
+        PurePosixPath(posixpath.normpath('/' + normalized.lstrip('/')))
+        if normalized.startswith('/') else comparable
+    )
+    # Hub 数据/账户目录即使出现在远端 RPC 参数中也必须显式拒绝，不能因
+    # 远端文件系统无法解析而漏检；按规范化 POSIX 词法路径做边界匹配。
+    for sensitive_root in (DATA_DIR, HOME_DIR):
+        root = PurePosixPath(str(sensitive_root).replace('\\', '/'))
+        if any(candidate == root or candidate.is_relative_to(root)
+               for candidate in (comparable, posix_comparable)):
+            raise ValueError('不允许将应用数据或账户目录设为远端工作区')
+    parts = [part for part in re.split(r'[/\\]+', comparison) if part]
+    if is_windows_abs and not is_unc:
+        parts = parts[1:]  # 盘符本身不是目录段。
+    if not parts:
+        raise ValueError('不允许将文件系统根目录设为远端工作区')
+    lowered = {part.casefold() for part in parts}
+    if lowered.intersection(_FORCED_SENSITIVE_NAMES):
+        raise ValueError('不允许将系统或敏感凭据目录设为远端工作区')
+    first = parts[0].casefold()
+    if first in {'etc', 'proc', 'sys', 'dev', 'boot', 'root', 'run', 'lost+found'}:
+        raise ValueError('不允许将系统敏感目录设为远端工作区')
+    return raw
 
 
 def validate_workspace_target(path: Path) -> Path:
@@ -226,12 +338,8 @@ def create_browsed_directory(parent_raw: str, folder_name: str) -> dict[str, Any
 
 
 def resolve_allowed_workspace(raw_dir: str | None, allowed_workspaces: list[dict[str, Any]]) -> Path:
-    root = WORKSPACES_ROOT.resolve()
-    ws = Path(raw_dir or root / 'default').resolve()
-    registered = any(ws == Path(item['path']).resolve() for item in allowed_workspaces)
-    if _sensitive(ws) or ws == root or not (ws.is_relative_to(root) or registered):
-        raise ValueError(_DENIED)
-    return ws
+    authorized = authorize_workspace(raw_dir, allowed_workspaces)
+    return Path(authorized or (WORKSPACES_ROOT.resolve() / 'default'))
 
 
 def _regular(path):

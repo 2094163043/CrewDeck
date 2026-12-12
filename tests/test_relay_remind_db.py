@@ -48,8 +48,23 @@ def test_create_relay_dedupes_watch_ids(tmp_path):
     assert relay['trigger_on'] == 'done'
     assert relay['auto_accept_recommended'] is False
     assert relay['prompt'] == '接力提示'
+    assert relay['handoff_mode'] == 'none'                 # 新库与缺省创建均仅发指令
     assert relay['id'] == 'r1'                          # 自定义主键
     assert relay['lease_until'] == 0 and relay['triggered_at'] == 0
+    db.close()
+
+
+def test_create_relay_handoff_modes_and_empty_fallback(tmp_path):
+    """默认与空值均回退 none，显式模式完整保留历史兼容值。"""
+    db = _make_db(tmp_path)
+    assert _relay(db, 'tA', ['tB'])['handoff_mode'] == 'none'
+    assert _relay(db, 'tA', ['tB'], handoff_mode='')['handoff_mode'] == 'none'
+    assert _relay(db, 'tA', ['tB'], handoff_mode=None)['handoff_mode'] == 'none'
+    assert _relay(db, 'tA', ['tB'], handoff_mode='   ')['handoff_mode'] == 'none'
+    assert _relay(db, 'tA', ['tB'], handoff_mode='links')['handoff_mode'] == 'links'
+    for mode in ('summary', 'diff_only', 'minimal'):
+        assert _relay(db, 'tA', ['tB'], handoff_mode=mode)['handoff_mode'] == mode
+    assert db.RELAY_HANDOFF_MODE_VALUES == ('none', 'links', 'summary', 'diff_only', 'minimal')
     db.close()
 
 
@@ -125,6 +140,18 @@ def test_relay_update_validates_enum_fields(tmp_path):
     assert updated['auto_accept_recommended'] is True
     assert updated['status'] == 'blocked'
     assert updated['last_error'] == '上游挂了'
+    db.close()
+
+
+def test_relay_update_switches_none_and_links(tmp_path):
+    """等待中的规则可在仅发指令与仅附链接之间切换。"""
+    db = _make_db(tmp_path)
+    relay = _relay(db, 'tA', ['tB'])
+    assert db.update_thread_relay(relay['id'], handoff_mode='links')['handoff_mode'] == 'links'
+    assert db.update_thread_relay(relay['id'], handoff_mode='none')['handoff_mode'] == 'none'
+    with pytest.raises(ValueError):
+        db.update_thread_relay(relay['id'], handoff_mode='bad')
+    assert db.get_thread_relay(relay['id'])['handoff_mode'] == 'none'
     db.close()
 
 

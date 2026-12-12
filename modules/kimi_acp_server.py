@@ -242,8 +242,15 @@ def _feed_update(acc, update, callbacks=None):
         acc.current_mode = update.get('currentModeId') or ''
         return True
     elif kind == 'session_info_update':
-        acc.session_title = update.get('title') or ''
-        return True
+        from .thread_titles import is_polluted_native_title
+        raw = update.get('title')
+        if isinstance(raw, str) and raw.strip() and not is_polluted_native_title(raw):
+            acc.session_title = raw.strip()
+            acc.native_title = raw.strip()
+            acc.native_title_received = True
+            _callback(callbacks, 'on_title', raw)
+            return True
+        return False
     return False
 
 
@@ -771,7 +778,7 @@ async def run_kimi_acp_turn(
         resume=None, attachments=None, control=None, acc=None, progress=None, register=None,
         reuse_pool=True, stop_event=None, account_key='', env_sig=None, callbacks=None,
         on_delta=None, on_thinking=None, on_tool=None, on_usage=None, on_session=None,
-        on_plan=None, on_notice=None, on_warning=None):
+        on_plan=None, on_notice=None, on_warning=None, on_title=None):
     """执行一轮 Kimi ACP 会话；调用签名与 run_dsh_acp_server 兼容。
 
     account_key/env_sig 可显式细分连接池；默认环境指纹已覆盖 Kimi 凭据、
@@ -787,7 +794,7 @@ async def run_kimi_acp_turn(
     callbacks = dict(callbacks or {})
     callbacks.update({key: value for key, value in dict(
         on_delta=on_delta, on_thinking=on_thinking, on_tool=on_tool, on_usage=on_usage,
-        on_session=on_session, on_plan=on_plan, on_notice=on_notice, on_warning=on_warning,
+        on_session=on_session, on_plan=on_plan, on_notice=on_notice, on_warning=on_warning, on_title=on_title,
     ).items() if value is not None})
 
     async def open_connection():
@@ -815,6 +822,10 @@ async def run_kimi_acp_turn(
             acc.config_warnings.append(warning)
             _callback(callbacks, 'on_warning', warning)
         _callback(callbacks, 'on_session', acc.session_id)
+        if getattr(acc, 'session_title', ''):
+            acc.native_title = acc.session_title
+            acc.native_title_received = True
+            _callback(callbacks, 'on_title', acc.session_title)
         progress()
         return await _run_prompt(conn, workspace, prompt, attachments, acc, progress, callbacks)
 

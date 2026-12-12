@@ -1118,3 +1118,326 @@ class TestSnapshotDirectCall:
         data = anyio.run(run)
         assert data['ok'] is True
         assert 'summary' in data and 'orbit' in data
+
+
+# ---------------------------------------------------------------------------
+# 动态多 CLI 星系：主星、卫星、双向光流与安全边界
+# ---------------------------------------------------------------------------
+
+class GalaxyDb(FakeDb):
+    """提供可选的只读终态查询，同时保留会话树降级路径。"""
+
+    def __init__(self, *, recent=None, **kwargs):
+        super().__init__(**kwargs)
+        self.recent = recent or []
+
+    def list_recent_terminal_subagent_runs(self, *, since, limit=200):
+        assert since <= time.time()
+        return [r for r in self.recent if r.get('finished_at', 0) >= since][:limit]
+
+    def list_thread_subagent_tree(self, thread_id):
+        runs = [*self.subagents.get(thread_id, []), *self.recent]
+        return {'nodes': {r['id']: r for r in runs if r.get('thread_id') == thread_id}}
+
+
+def _quota_inspector(cards):
+    class Inspector:
+        async def get_all_quotas(self, force=False):
+            return cards
+    return Inspector()
+
+
+def _galaxy_run(run_id, thread_id, harness='claude', **kwargs):
+    now = time.time()
+    run = {
+        'id': run_id, 'thread_id': thread_id, 'harness': harness, 'harness_name': harness,
+        'model': 'model-short', 'status': 'running', 'round_index': 1, 'max_rounds': 3,
+        'task_kind': 'execute', 'task_preview': '安全任务摘要', 'tool_count': 2,
+        'duration_ms': 12000, 'created_at': now - 20, 'updated_at': now - 3,
+        'finished_at': 0, 'activity_text': '正在读取文件', 'changed_files_count': 1,
+    }
+    run.update(kwargs)
+    return run
+
+
+class TestDynamicGalaxy:
+    @pytest.mark.parametrize('raw, expected', [
+        ('pi_agent', 'pi'), ('pi-coding-agent', 'pi'), ('6.2astra', 'codex'),
+        ('claude-code', 'claude'), ('WorkBuddy', 'workbuddy'), ('factory-droid', 'droid'),
+        ('agy-sdk', 'agy'), ('openclaw-cli', 'openclaw'), ('moonshot', 'kimi'),
+        ('zhipu', 'glm'), ('deepseek-coder', 'deepseek'), ('meta-muse', 'muse'),
+        (None, 'hub'), ('unregistered-service', 'hub'),
+    ])
+    def test_normalize_cli_key(self, raw, expected):
+        assert mr._normalize_cli_key(raw) == expected
+
+    def test_preview_redacts_secrets_email_and_path(self):
+        raw = ('Bearer abc.def-123 sk-secretKEY123 api_key=topsecret '
+               'alice.wang@example.com /home/alice/private.txt')
+        clean = mr._sanitize_preview(raw, 200)
+        for secret in ('abc.def-123', 'sk-secretKEY123', 'topsecret',
+                       'alice.wang@example.com', '/home/alice/private.txt'):
+            assert secret not in clean
+        assert len(clean) <= 200
+
+    def test_more_than_three_planets_logged_in_filter_and_stable_order(self):
+        threads = [_make_thread(f't-{key}', title=key, running=True, engine=key)
+                   for key in ('codex', 'claude', 'pi')]
+        cards = [
+            {'engine': 'agy', 'logged_in': True, 'credits_remaining': 80, 'credits_total': 100},
+            {'engine': 'kimi', 'logged_in': True, 'credits_remaining': 20, 'credits_total': 100},
+            {'engine': 'glm', 'logged_in': False},
+            {'engine': 'droid', 'logged_in': True},
+            {'engine': 'workbuddy', 'logged_in': True},
+        ]
+        db = GalaxyDb(threads=threads)
+
+        async def run():
+            return await build_monitor_snapshot(db=db, quota_inspector=_quota_inspector(cards))
+
+        first = anyio_run(run)['orbit']
+        second = anyio_run(run)['orbit']
+        assert len(first['planets']) == 6
+        engines = [p['engine'] for p in first['planets']]
+        assert engines[:3] == ['pi', 'codex', 'claude']
+        assert engines[3:] == ['agy', 'workbuddy', 'kimi']
+        assert 'glm' not in engines and 'droid' not in engines
+        assert [p['id'] for p in first['planets']] == [p['id'] for p in second['planets']]
+        agy = next(p for p in first['planets'] if p['engine'] == 'agy')
+        assert agy['quota_pct'] == 80 and agy['quota_level'] == 'ok'
+        assert agy['account_count'] == 1
+
+    def test_empty_snapshot_has_hub_fallback(self):
+        async def run():
+            return await build_monitor_snapshot(db=GalaxyDb())
+
+        orbit = anyio_run(run)['orbit']
+        assert len(orbit['planets']) == 1
+        assert orbit['planets'][0]['engine'] == 'hub'
+        assert orbit['satellites'] == [] and orbit['streams'] == []
+        assert orbit['core']['state'] == 'idle'
+        assert orbit['workers'] == [] and orbit['relay_links'] == []
+
+    def test_cross_cli_dispatch_review_rework_return_failed_and_alert(self):
+        now = time.time()
+        threads = [
+            _make_thread('main', title='主审', running=True, engine='pi_agent', updated_at=now - 2),
+            _make_thread('reviewer', title='盲审', running=True, engine='claude', updated_at=now - 2),
+        ]
+        running = {
+            'main': [
+                _galaxy_run('dispatch', 'main', 'codex', parent_run_id='', root_run_id='',
+                            task_preview='Bearer dispatchSECRET /home/alice/task.txt',
+                            activity_text='sk-activeSECRET alice@example.com'),
+                _galaxy_run('review', 'main', harness_name='claude', task_kind='review'),
+                _galaxy_run('rework', 'main', 'glm', round_index=2, resumed_from_run_id='old'),
+            ],
+            'reviewer': [],
+        }
+        recent = [
+            _galaxy_run('done', 'main', 'codex', status='done', finished_at=now - 5,
+                        task_preview='sk-leakSECRET123 alice@example.com'),
+            _galaxy_run('failed', 'main', 'kimi', status='error', finished_at=now - 10),
+            _galaxy_run('cancelled', 'main', 'droid', status='cancelled', finished_at=now - 12),
+            _galaxy_run('done', 'main', 'codex', status='done', finished_at=now - 5),
+            _galaxy_run('old', 'main', 'kimi', status='done', finished_at=now - 61),
+        ]
+        db = GalaxyDb(threads=threads, subagents=running, recent=recent)
+
+        async def run():
+            return await build_monitor_snapshot(db=db)
+
+        data = anyio_run(run)
+        orbit = data['orbit']
+        by_run = {s['run_id']: s for s in orbit['satellites'] if s['run_id']}
+        assert 'old' not in by_run
+        assert by_run['review']['kind'] == 'review_subagent'
+        assert by_run['rework']['is_rework'] is True
+        assert by_run['done']['is_recent_terminal'] is True
+        assert by_run['done']['parent_planet_id'] == 'planet:pi'
+        assert by_run['done']['parent_sat_id'] == 'sat:thread:main'
+        streams = {s['run_id']: s for s in orbit['streams'] if s['run_id']}
+        assert streams['dispatch']['kind'] == 'dispatch' and streams['dispatch']['active'] is True
+        assert streams['dispatch']['from_id'] == 'planet:pi' and streams['dispatch']['to_id'] == 'planet:codex'
+        assert streams['dispatch']['same_planet'] is False
+        assert streams['review']['kind'] == 'review'
+        assert streams['rework']['kind'] == 'rework' and streams['rework']['round_index'] == 2
+        assert streams['done']['kind'] == 'return' and streams['done']['active'] is False
+        assert streams['done']['from_id'] == 'planet:codex' and streams['done']['to_id'] == 'planet:pi'
+        assert 'old' not in by_run
+        assert len([s for s in orbit['satellites'] if s['run_id'] == 'done']) == 1
+        assert streams['failed']['kind'] == 'failed'
+        assert streams['cancelled']['kind'] == 'failed'
+        # 运行中列表与汇总绝不混入终态记录，旧字段保持存在。
+        assert data['summary']['running_subagents'] == 3
+        main = next(t for t in data['active_threads'] if t['id'] == 'main')
+        assert [s['id'] for s in main['subagents']] == ['dispatch', 'review', 'rework']
+        for sub in main['subagents']:
+            assert {'parent_run_id', 'root_run_id', 'resumed_from_run_id', 'task_kind',
+                    'created_at', 'finished_at', 'changed_files_count', 'activity_text',
+                    'engine_key', 'id', 'harness', 'model', 'status', 'round_index',
+                    'max_rounds', 'task_preview', 'tool_count', 'duration_ms', 'updated_at'} <= set(sub)
+        safe = str(by_run['done']) + str(orbit['streams']) + str(main['subagents'])
+        for secret in ('sk-leakSECRET123', 'alice@example.com', 'dispatchSECRET',
+                       '/home/alice/task.txt', 'sk-activeSECRET'):
+            assert secret not in safe
+
+    @pytest.mark.parametrize('status, kind', [('done', 'return'), ('error', 'failed')])
+    def test_global_terminal_receipt_keeps_inactive_parent_planet_without_dangling_satellite(self, status, kind):
+        now = time.time()
+        # 父会话超过活跃窗口；仅凭全局终态查询与线程映射恢复父主星。
+        parent = _make_thread('inactive-parent', title='已结束父会话', running=False,
+                              engine='pi_agent', updated_at=now - 3 * 3600,
+                              last_status='done', last_done_at=now - 3 * 3600)
+        terminal = _galaxy_run('global-terminal', parent['id'], 'codex', status=status,
+                               finished_at=now - 5)
+        db = GalaxyDb(threads=[parent], recent=[terminal])
+
+        async def run():
+            return await build_monitor_snapshot(db=db)
+
+        data = anyio_run(run)
+        orbit = data['orbit']
+        assert data['active_threads'] == []
+        assert data['summary']['running_subagents'] == 0
+        planets = {p['engine']: p for p in orbit['planets']}
+        assert set(planets) == {'pi', 'codex'}
+        sat = next(s for s in orbit['satellites'] if s['run_id'] == 'global-terminal')
+        assert sat['planet_id'] == 'planet:codex'
+        assert sat['parent_planet_id'] == 'planet:pi'
+        assert sat['parent_sat_id'] == ''
+        satellite_ids = {s['id'] for s in orbit['satellites']}
+        assert all(not s['parent_sat_id'] or s['parent_sat_id'] in satellite_ids
+                   for s in orbit['satellites'])
+        edge = next(s for s in orbit['streams'] if s['kind'] == kind)
+        assert edge['from_id'] == 'planet:codex' and edge['to_id'] == 'planet:pi'
+        assert edge['run_id'] == 'global-terminal' and edge['active'] is False
+        assert edge['same_planet'] is False
+
+    @pytest.mark.parametrize('status, kind', [('done', 'return'), ('error', 'failed')])
+    def test_real_tree_shape_without_thread_id_routes_receipt_to_active_parent(self, status, kind):
+        now = time.time()
+        parent = _make_thread('tree-parent', title='真实谱系父会话', running=True,
+                              engine='pi_agent', updated_at=now - 2)
+        terminal = _galaxy_run('tree-terminal', parent['id'], 'codex', status=status,
+                               finished_at=now - 5)
+
+        class RealTreeDb(FakeDb):
+            # 与生产一致：没有专用终态查询；谱系 nodes 不带 thread_id。
+            def list_thread_subagent_tree(self, thread_id):
+                assert thread_id == parent['id']
+                node = {key: value for key, value in terminal.items() if key != 'thread_id'}
+                return {'nodes': {terminal['id']: node}}
+
+        db = RealTreeDb(threads=[parent])
+        assert not hasattr(db, 'list_recent_terminal_subagent_runs')
+
+        async def run():
+            return await build_monitor_snapshot(db=db)
+
+        data = anyio_run(run)
+        orbit = data['orbit']
+        assert {p['engine'] for p in orbit['planets']} == {'pi', 'codex'}
+        sat = next(s for s in orbit['satellites'] if s['run_id'] == 'tree-terminal')
+        assert sat['thread_id'] == parent['id']
+        assert sat['planet_id'] == 'planet:codex'
+        assert sat['parent_planet_id'] == 'planet:pi'
+        assert sat['parent_sat_id'] == 'sat:thread:tree-parent'
+        assert sat['is_recent_terminal'] is True
+        assert data['summary']['running_subagents'] == 0
+        edge = next(s for s in orbit['streams'] if s['kind'] == kind)
+        assert edge['from_id'] == 'planet:codex' and edge['to_id'] == 'planet:pi'
+        assert edge['run_id'] == 'tree-terminal' and edge['thread_id'] == parent['id']
+        assert edge['active'] is False and edge['same_planet'] is False
+
+    def test_same_cli_self_dispatch_and_return_use_star_satellite_edges(self):
+        now = time.time()
+        thread = _make_thread('same', running=True, engine='pi', updated_at=now - 1)
+        running = [_galaxy_run('self-run', 'same', 'pi_agent')]
+        recent = [_galaxy_run('self-done', 'same', 'pi', status='done', finished_at=now - 2)]
+        db = GalaxyDb(threads=[thread], subagents={'same': running}, recent=recent)
+
+        async def run():
+            return await build_monitor_snapshot(db=db)
+
+        orbit = anyio_run(run)['orbit']
+        assert [p['engine'] for p in orbit['planets']] == ['pi']
+        dispatch = next(s for s in orbit['streams'] if s['kind'] == 'dispatch')
+        returned = next(s for s in orbit['streams'] if s['kind'] == 'return')
+        assert dispatch['from_id'] == 'planet:pi' and dispatch['to_id'] == 'sat:sub:self-run'
+        assert dispatch['same_planet'] is True and dispatch['via_sat_id'] == 'sat:sub:self-run'
+        assert returned['from_id'] == 'sat:sub:self-done' and returned['to_id'] == 'planet:pi'
+        assert returned['same_planet'] is True
+
+    def test_cross_cli_and_same_cli_relays_and_alert(self):
+        threads = [
+            _make_thread('up', title='上游', running=True, engine='codex'),
+            _make_thread('down', title='下游', running=True, engine='claude'),
+            _make_thread('peer', title='同服务', running=True, engine='codex'),
+        ]
+        relays = [
+            {'id': 'cross', 'status': 'triggered', 'watch_thread_ids_json': '["up"]',
+             'completed_ids_json': '[]', 'target_thread_id': 'down', 'updated_at': time.time() - 10},
+            {'id': 'local', 'status': 'waiting', 'watch_thread_ids_json': '["up"]',
+             'completed_ids_json': '[]', 'target_thread_id': 'peer', 'updated_at': time.time() - 10},
+        ]
+        approvals = [{'id': 'alert', 'status': 'pending', 'thread_id': 'up',
+                      'title': '待审批', 'summary': '', 'risk_level': 'low', 'created_at': time.time()}]
+        db = GalaxyDb(threads=threads, relays=relays, approvals=approvals)
+
+        async def run():
+            return await build_monitor_snapshot(db=db)
+
+        streams = anyio_run(run)['orbit']['streams']
+        cross = next(s for s in streams if s['kind'] == 'relay' and s['id'].startswith('stream:relay:cross'))
+        local = next(s for s in streams if s['kind'] == 'relay' and s['id'].startswith('stream:relay:local'))
+        alert = next(s for s in streams if s['kind'] == 'alert')
+        assert cross['from_id'] == 'planet:codex' and cross['to_id'] == 'planet:claude'
+        assert cross['active'] is True and cross['same_planet'] is False
+        assert local['from_id'] == 'sat:thread:up' and local['to_id'] == 'sat:thread:peer'
+        assert local['same_planet'] is True and local['active'] is False
+        assert alert['from_id'] == 'sat:thread:up' and alert['to_id'] == 'planet:codex'
+        assert alert['active'] is True
+
+    def test_galaxy_hard_caps_and_deduped_terminal_receipts(self):
+        now = time.time()
+        threads = [_make_thread(f't-{i}', running=True, engine='pi', updated_at=now - 1)
+                   for i in range(4)]
+        subagents = {t['id']: [_galaxy_run(f'r-{t["id"]}-{i}', t['id'], 'pi') for i in range(6)]
+                     for t in threads}
+        recent = [_galaxy_run(f'done-{i}', 't-0', 'pi', status='done', finished_at=now - 2)
+                  for i in range(40)]
+        db = GalaxyDb(threads=threads, subagents=subagents, recent=recent)
+
+        async def run():
+            return await build_monitor_snapshot(db=db)
+
+        orbit = anyio_run(run)['orbit']
+        assert len(orbit['planets']) <= 6
+        assert len(orbit['satellites']) <= 24
+        assert len(orbit['streams']) <= 32
+        assert len({s['id'] for s in orbit['satellites']}) == len(orbit['satellites'])
+        assert len({s['id'] for s in orbit['streams']}) == len(orbit['streams'])
+        assert orbit['streams'], '运行中派单应保留光流'
+
+    def test_missing_optional_db_methods_degrade_and_legacy_orbit_is_unchanged(self):
+        class MinimalDb:
+            def list_threads_with_last_messages(self, limit=100):
+                return ([_make_thread('t', running=True, engine='codex')], {})
+
+            def list_running_subagent_runs_for_thread(self, thread_id):
+                return []
+
+        async def run():
+            return await build_monitor_snapshot(db=MinimalDb())
+
+        orbit = anyio_run(run)['orbit']
+        assert {'core', 'workers', 'relay_links', 'sentinels', 'planets', 'satellites', 'streams'} <= set(orbit)
+        assert len(orbit['sentinels']) == 3
+        assert orbit['planets'][0]['engine'] == 'codex'
+        assert orbit['satellites'][0]['kind'] == 'thread'
+
+
+def anyio_run(awaitable):
+    import anyio
+    return anyio.run(awaitable)

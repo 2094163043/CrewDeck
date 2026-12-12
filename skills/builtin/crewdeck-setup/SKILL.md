@@ -1,10 +1,10 @@
 ---
 name: crewdeck-setup
-description: 在新机器上完成 CrewDeck v1.1.0 的访谈摸底、分工确认、六端接入、官方 ACP Registry / Kimi Code CLI 与 Agent OS 安装验活
+description: 在新机器上完成 CrewDeck v1.2.0 的访谈摸底、分工确认、六端接入、官方 ACP Registry / Kimi Code CLI 与 Agent OS 安装验活
 tags: [crewdeck, setup, orchestration, agent-os, native-clients, acp-registry, kimi, onboarding]
 ---
 
-# CrewDeck v1.1.0 自动配置与验活
+# CrewDeck v1.2.0 自动配置与验活
 
 ## 原则
 

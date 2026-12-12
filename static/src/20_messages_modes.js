@@ -790,25 +790,74 @@
     if (Array.isArray(sm?.trace_skeleton) && sm.trace_skeleton.length > 0) return sm.trace_skeleton;
     return [];
   }
+  function isQuestionToolEvent(tool) {
+    if(!tool)return false;
+    return ['name','tool','title','kind'].some(field=>/ask_?question|askuserquestion|request_?user_?input|requestuserinput|elicitation/i.test(String(tool[field]||'')));
+  }
+  function isPlanToolEvent(tool) {
+    const name=toolName(tool);
+    if(/^update_focus$/i.test(name)&&!toolResult(tool.output).text.trim())return false;
+    if(!/^(update_steps|TodoWrite)$/i.test(name)&&typeof tool.detail!=='object'&&!/"(?:steps|todos)"\s*:/.test(tool.detail||''))return false;
+    const args=parseToolJson(tool.detail)||{};
+    const list=args.steps??args.todos??(parseToolJson(tool.output)||{}).steps;
+    return Array.isArray(list)&&list.some(item=>typeof item==='string'?item.trim():String(item?.content||item?.step||item?.title||item?.description||item?.name||'').trim());
+  }
+  // 仅提升待回答时紧邻提问/计划工具之前、且后续没有普通工具/插话/子代理打断的判断内容。
+  function findAwaitingBriefCommentary(msg, sm, index) {
+    if(msg?.status!=='streaming')return null;
+    const tools=(msg.tool_events||[]).map(item=>item.tool||item);
+    const runningQuestion=tools.some(tool=>tool.status==='running'&&isQuestionToolEvent(tool));
+    if(!isMessageAwaitingInput(msg,index)&&!runningQuestion)return null;
+    const trace=segmentTraceItems(sm);
+    let lastCommIdx=-1;
+    for(let i=trace.length-1;i>=0;i--){
+      if(trace[i]?.kind==='commentary'&&String(trace[i].text||'').trim()){lastCommIdx=i;break;}
+    }
+    if(lastCommIdx<0)return null;
+    const splitEvents=splitTraceTools(tools).events;
+    for(const item of trace.slice(lastCommIdx+1)){
+      if(item?.kind==='thinking')continue;
+      if(item?.kind==='steer'||item?.kind==='subagent')return null;
+      if(item?.kind!=='tool')continue;
+      const toolId=String(item.tool_id);
+      const tool=tools.find(entry=>String(entry.id)===toolId)||splitEvents.find(entry=>String(entry.tool.id)===toolId)?.tool;
+      if(!tool)return null;
+      if(!isQuestionToolEvent(tool)&&!isPlanToolEvent(tool))return null;
+    }
+    const item=trace[lastCommIdx];
+    return {item,index:lastCommIdx,text:String(item.text||'').trim()};
+  }
   // 已归档 commentary 后仍在正文重复吐同句半截时，仅屏蔽这段流式残留，终态原文不受影响。
-  function effectiveStreamBody(msg, sm, rawBody) {
+  function resolveNonPromotedStreamBody(msg, sm, rawBody) {
     const raw=String(rawBody||'').trim();
-    if(msg?.status!=='streaming'||!raw)return rawBody;
+    if(!raw)return '';
+    if(msg?.status!=='streaming')return rawBody;
     const trace=segmentTraceItems(sm);
     let lastCommIdx=-1;
     for(let i=0;i<trace.length;i++)if(trace[i]?.kind==='commentary')lastCommIdx=i;
-    if(lastCommIdx<0)return rawBody;
-    const hasLaterStep=trace.slice(lastCommIdx+1).some(item=>['tool','thinking','steer','subagent'].includes(item?.kind));
-    const events=(msg.tool_events||[]).map(item=>item.tool||item);
-    const hasRunningTool=events.some(tool=>tool.status==='running');
-    const hasActiveRun=(msg.subagent_runs||[]).some(run=>['running','queued'].includes(visualRunStatus(run)));
-    if(!hasLaterStep&&!hasRunningTool&&!hasActiveRun)return rawBody;
-    const commentary=String(trace[lastCommIdx]?.text||'').trim();
-    const normalize=text=>String(text||'').replace(/\s+/g,' ').trim();
-    const normalizedRaw=normalize(raw),normalizedCommentary=normalize(commentary);
-    if(commentary===raw||commentary.startsWith(raw))return '';
-    if(raw.length>=6&&(normalizedCommentary.includes(normalizedRaw)||normalizedCommentary.startsWith(normalizedRaw)))return '';
+    if(lastCommIdx>=0){
+      const hasLaterStep=trace.slice(lastCommIdx+1).some(item=>['tool','thinking','steer','subagent'].includes(item?.kind));
+      const events=(msg.tool_events||[]).map(item=>item.tool||item);
+      const hasRunningTool=events.some(tool=>tool.status==='running');
+      const hasActiveRun=(msg.subagent_runs||[]).some(run=>['running','queued'].includes(visualRunStatus(run)));
+      if(hasLaterStep||hasRunningTool||hasActiveRun){
+        const commentary=String(trace[lastCommIdx]?.text||'').trim();
+        const normalize=text=>String(text||'').replace(/\s+/g,' ').trim();
+        const normalizedRaw=normalize(raw),normalizedCommentary=normalize(commentary);
+        if(commentary===raw||commentary.startsWith(raw)||(raw.length>=6&&(normalizedCommentary.includes(normalizedRaw)||normalizedCommentary.startsWith(normalizedRaw))))return '';
+      }
+    }
     return rawBody;
+  }
+  function effectiveStreamBody(msg, sm, rawBody, index) {
+    const resolved=resolveNonPromotedStreamBody(msg,sm,rawBody);
+    if(String(resolved||'').trim())return resolved;
+    return findAwaitingBriefCommentary(msg,sm,index)?.text||'';
+  }
+  function promotedAwaitingBriefItem(msg, sm, parsed, index) {
+    if(msg?.status!=='streaming')return null;
+    if(String(resolveNonPromotedStreamBody(msg,sm,parsed?.content)||'').trim())return null;
+    return findAwaitingBriefCommentary(msg,sm,index)?.item||null;
   }
   function thinkingTraceSignature(sm) {
     const trace = thinkingTraceItems(sm), tail = trace.at(-1);
@@ -835,6 +884,8 @@
     const mode = getThinkingDisplayMode();
     if (mode === 'expanded') return true;
     if (mode !== 'auto' || msg.status !== 'streaming') return false;
+    // 选择/提问栏弹出后暂停本轮：自动模式立即让出空间，用户仍可点击摘要查看。
+    if (isMessageAwaitingInput(msg)) return false;
     // 执行计划出现后由独立步骤槽承担主展开视图，思考收为实时单行摘要。
     if (splitTraceTools(msg?.tool_events || []).plan.length > 0) return false;
     // 无执行步骤时，多步任务的阶段汇报仍属于过程直播，活跃思考段保持展开。
@@ -879,7 +930,9 @@
     const ids=new Set(items.filter(item=>item.kind==='tool').map(item=>String(item.tool_id)));
     const chars = msg.trace_deferred ? positive(msg.thinking_chars)||parsed.thinking.length : parsed.thinking.length;
     const toolCount = msg.trace_deferred ? positive(msg.tool_count) : ids.size || splitTraceTools(msg.tool_events || []).events.length;
-    if (msg.status === 'streaming' && !(segOpts.closedBySteer || segOpts.closedBySubagent) && phase !== 'answer') {
+    if (msg.status === 'streaming' && !(segOpts.closedBySteer || segOpts.closedBySubagent)) {
+      if (isMessageAwaitingInput(msg, segOpts.msgIndex)) return '<i class="thinking-dot is-awaiting"></i>已暂停思考 · 等待你回答';
+      if (phase !== 'answer') {
       if (phase === 'tools') return `<i class="thinking-dot is-tool"></i>正在执行工具（${toolCount} 步）${duration ? ` · ${fmtThinkDuration(duration)}` : ''}`;
       if (phase === 'connecting') {
         const lockQueue=msg.stage_metrics?.lock_queue || sm?.lock_queue;
@@ -887,6 +940,7 @@
         return (msg._promptDispatched || sm?.prompt_dispatched) ? '<i class="thinking-dot"></i>已发送 · 等待模型首字…' : '<i class="thinking-dot"></i>正在连接…';
       }
       return `<i class="thinking-dot"></i>正在思考${headline ? ' · ' + escapeHtml(headline) : '…'}`;
+      }
     }
     if(spanMs>0)return `用时 ${fmtThinkDuration(spanMs)}`;
     if(toolCount)return `思考过程 · 工具 ${toolCount} 步`;
@@ -900,8 +954,9 @@
     if(worklogMdCache.has(key))return worklogMdCache.get(key);
     return setBoundedMap(worklogMdCache,key,renderMarkdown(raw,cacheSlotKey),400);
   }
-  function renderThinkingWorklog(msg, sm, parsed, details, trans, seg={}) {
-    const trace = seg.items || thinkingTraceItems(sm), segIdx=seg.segIndex??0, tools = msg.tool_events || [];
+  function renderThinkingWorklog(msg, sm, parsed, details, trans, seg={}, index) {
+    const promoted=promotedAwaitingBriefItem(msg,sm,parsed,index);
+    const trace = (seg.items || thinkingTraceItems(sm)).filter(item=>item!==promoted&&!(promoted?.id&&item?.id&&String(item.id)===String(promoted.id))), segIdx=seg.segIndex??0, tools = msg.tool_events || [];
     const { events } = splitTraceTools(tools), roots = msg.subagent_runs?.filter(run => !run.parent_run_id);
     // 工具事件按 ID 建索引，长轨迹逐项查找由 O(N²) 降为 O(N)。
     const eventsById=new Map(events.map(entry=>[String(entry.tool.id),entry]));
@@ -923,21 +978,28 @@
       if (referenced.has(event.tool.id) || allReferenced.has(String(event.tool.id))) continue;
       rows.push(`<div class="worklog-step is-tool-seg" data-worklog-kind="tool">${renderToolStep(event, details, ids[event.index], context)}</div>`);
     }
-    const body = rows.length ? rows.join('') : `<div class="worklog-think-prose trace-content md-prose">${worklogRenderMd(parsed.thinking, segIdx ? `think_${msg.id}_${segIdx}` : `think_${msg.id}`)}</div>`;
+    const body = rows.length ? rows.join('') : String(parsed.thinking||'').trim() ? `<div class="worklog-think-prose trace-content md-prose">${worklogRenderMd(parsed.thinking, segIdx ? `think_${msg.id}_${segIdx}` : `think_${msg.id}`)}</div>` : '';
     const thinkingText=trace.filter(item=>item.kind==='thinking').map(item=>String(item.text||'')).join('\n') || (!trace.length?parsed.thinking:'');
     const han=(thinkingText.match(/[\u4e00-\u9fff]/g)||[]).length;
     const toolbar=thinkingText.trim() && (trans?.text || han/Math.max(1,thinkingText.length)<=0.25)
       ? `<div class="think-toolbar"><button type="button" class="think-translate-link" data-translate-think="${escapeHtml(msg.id)}">${trans?.text ? (trans.show ? '收起译文' : '显示中文译文') : '译为中文对照'}</button></div>` : '';
+    if(!body&&!toolbar&&!(trans?.text&&trans.show))return '';
     // 统一折叠内容容器，点击展开动画与样式过渡均作用于整块面板。
     return `<div class="worklog-panel">${toolbar}<div class="worklog-body">${body}</div>${trans?.text && trans.show ? `<div class="think-translation-box md-prose">${worklogRenderMd(trans.text, `think_zh_${msg.id}_${segIdx}`)}</div>` : ''}</div>`;
   }
-  function renderThinkingCompactFeed(msg, sm, details, seg={}) {
+  function renderThinkingCompactFeed(msg, sm, details, seg={}, index) {
+    const promoted=promotedAwaitingBriefItem(msg,sm,extractInlineThink(msg.content,msg.thinking),index);
     const trace = seg.items || thinkingTraceItems(sm), mode = getThinkingDisplayMode(), segIdx=seg.segIndex??0;
+    const traceKey=worklogTraceScope(msg,segIdx),userOpened=state.traceOpenOverrides.get(traceKey)===true;
+    const parsed=extractInlineThink(msg.content,msg.thinking);
+    const hasThinking=Boolean(parsed.thinking||trace.some(item=>item.kind==='thinking')||
+      (msg.trace_deferred&&(msg.has_thinking||positive(msg.thinking_chars)||positive(sm?.thinking_segments))));
+    let hasPhaseTrigger=false;
     const roots = msg.subagent_runs?.filter(run => !run.parent_run_id), ids = toolRunIds(msg.tool_events || [], roots);
     // 整轮已归属工具集用于尾段补漏；各段只渲染自己的工具，避免插话后重复追加前段工具。
     const fullTrace = thinkingTraceItems(sm); const allReferenced = new Set(fullTrace.filter(item => item.kind === "tool").map(item => String(item.tool_id)));
     const context={msg,scope:`${state.activePcSessionId || state.activeThreadId}_${msg.id}`,roots,runs:msg.subagent_runs};
-    const rows = trace.map((item,index)=>item.kind==='commentary'?`<div class="worklog-compact-item is-commentary"><div class="md-prose">${renderMarkdown(String(item.text||''),`comm_${msg.id}_${segIdx}_${index}`)}</div></div>`:'').filter(Boolean);
+    const rows = trace.map((item,index)=>item.kind==='commentary'&&item!==promoted&&!(promoted?.id&&item?.id&&String(item.id)===String(promoted.id))?`<div class="worklog-compact-item is-commentary"><div class="md-prose">${renderMarkdown(String(item.text||''),`comm_${msg.id}_${segIdx}_${index}`)}</div></div>`:'').filter(Boolean);
     const segReferenced=new Set(trace.filter(item=>item.kind==='tool').map(item=>String(item.tool_id)));
     for (const event of splitTraceTools(msg.tool_events || []).events) {
       const toolId=String(event.tool.id);
@@ -947,8 +1009,18 @@
       rows.push(`<div class="worklog-compact-item is-tool-seg">${renderToolStep(event, details, ids[event.index], context)}</div>`);
     }
     // 老消息没有交错轨迹时，也保留一行实时阶段状态，避免紧凑模式只剩空白。
-    if (!rows.length && msg.status === 'streaming') rows.push(`<div class="worklog-compact-item is-phase">${thinkingSummary(msg, sm, extractInlineThink(msg.content, msg.thinking),seg)}</div>`);
-    if (!rows.length) return '';
+    if (!rows.length && msg.status === 'streaming') {
+      const phaseSummary=thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index});
+      if(mode==='hidden'&&!userOpened){
+        rows.push(`<button type="button" class="worklog-compact-item is-phase is-think-trigger" data-open-trace-key="${escapeHtml(traceKey)}" role="button" tabindex="0" aria-label="查看思考过程">${phaseSummary}</button>`);
+        hasPhaseTrigger=true;
+      }else rows.push(`<div class="worklog-compact-item is-phase">${phaseSummary}</div>`);
+    }
+    if(mode==='hidden'&&hasThinking&&!userOpened&&!hasPhaseTrigger){
+      rows.unshift(`<button type="button" class="worklog-hidden-think-toggle" data-open-trace-key="${escapeHtml(traceKey)}" aria-label="查看思考过程">查看思考过程 ›</button>`);
+    }
+    // 隐藏模式保留空feed，手动展开再收起时才能原地补回入口。
+    if (!rows.length) return mode==='hidden'?'<div class="worklog-compact-feed" data-worklog-compact="1"></div>':'';
     return `<div class="worklog-compact-feed" data-worklog-compact="1">${rows.join('')}</div>`;
   }
   function shouldAutoTranslateOpen(msg, scope) {
@@ -1167,6 +1239,7 @@
     if (det._autoFoldTimer) clearTimeout(det._autoFoldTimer);
     det._autoFoldTimer = 0;
     det.classList?.remove?.('is-auto-folding');
+    // 手动接管或规则刷新时彻底清除动画中间态，避免 maxHeight:0 锁死正文。
     const panel = det.querySelector?.(':scope > .worklog-panel');
     if (panel?.style) panel.style.maxHeight = '';
   }
@@ -1198,9 +1271,27 @@
     const panel = det?.querySelector?.('.worklog-panel, .worklog-plan-list');
     if (panel?.classList?.add && !motionReduced() && !document.hidden) markMotionClass(panel, 'mc-fold-open');
   }
+  function syncHiddenThinkingTriggers(det,msg,index,tkey,opening){
+    if(!det.classList?.contains?.('is-thinking'))return;
+    det.classList?.toggle?.('is-user-opened',Boolean(opening));
+    if(getThinkingDisplayMode()!=='hidden'||typeof det.querySelectorAll!=='function')return;
+    const feed=det.nextElementSibling?.matches?.('.worklog-compact-feed')?det.nextElementSibling:null;
+    if(!feed)return;
+    const triggers=[...feed.querySelectorAll('[data-open-trace-key]')].filter(button=>button.getAttribute?.('data-open-trace-key')===tkey);
+    for(const trigger of triggers)trigger.hidden=Boolean(opening);
+    // 手动展开后的整卡渲染不生成入口；收起时须在原地补回，不能等下一帧。
+    if(!opening&&!triggers.length&&typeof document?.createElement==='function'){
+      const button=document.createElement('button');
+      button.type='button';button.className='worklog-hidden-think-toggle';
+      button.setAttribute('data-open-trace-key',tkey);
+      button.setAttribute('aria-label','查看思考过程');button.textContent='查看思考过程 ›';
+      feed.append(button);
+    }
+  }
   function toggleTraceItemDom(det,msg,index,tkey,opening){
     // 手动操作立即接管自动收拢，用户展开不再被旧定时器关回。
     cancelThinkingAutoFold(det);
+    syncHiddenThinkingTriggers(det,msg,index,tkey,opening);
     if(!opening)flattenStreamTokens(det);
     // Node 轻量沙箱没有真实子树能力，保留 updateCard 回退，避免把占位元素误判为浏览器 DOM。
     if(typeof det?.querySelector!=='function'||(!Array.isArray(det.childNodes)&&typeof det.childNodes?.length!=='number')||
@@ -1225,7 +1316,8 @@
     if(typeof document?.createElement!=='function')return false;
     const sm=ensureStageMetrics(msg),parsed=extractInlineThink(msg.content,msg.thinking);
     const segIndex=match[1]?Number(match[1]):0;
-    const seg=buildTurnSegments(msg,sm,parsed).filter(item=>item.type==='worklog')[segIndex];
+    const worklogs=buildTurnSegments(msg,sm,parsed).filter(item=>item.type==='worklog');
+    const seg=worklogs[segIndex]||worklogs.at(-1)||worklogs[0];
     if(!seg)return false;
     const scope=`${state.activePcSessionId||state.activeThreadId}_${msg.id}`;
     const details=(id,cls,sumText,inside,auto=false)=>{
@@ -1234,9 +1326,9 @@
       const content=open&&deferred?'<div role="status">正在读取明细…</div>':typeof inside==='function'?(open?inside():''):inside;
       return `<details class="trace-item ${cls}" data-trace-key="${escapeHtml(key)}" ${open?'open':''}><summary><span class="trace-caret" aria-hidden="true">▸</span>${sumText}</summary>${content}</details>`;
     };
-    const bodyHtml=msg.trace_deferred?'<div role="status">正在读取明细…</div>':renderThinkingWorklog(msg,sm,parsed,details,trans,seg);
+    const bodyHtml=msg.trace_deferred?'<div role="status">正在读取明细…</div>':renderThinkingWorklog(msg,sm,parsed,details,trans,seg,index);
     // 摘要只做轻量同步，正文以片段原子替换；绝不重跑整卡 renderCard。
-    const summaryHtml=`<span class="worklog-sum-label">${thinkingSummary(msg,sm,parsed,seg)}</span><span class="trace-caret" aria-hidden="true">›</span>`;
+    const summaryHtml=`<span class="worklog-sum-label">${thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index})}</span><span class="trace-caret" aria-hidden="true">›</span>`;
     if(summary._sumHtml!==summaryHtml&&typeof summary.innerHTML!=='undefined'){summary.innerHTML=summaryHtml;summary._sumHtml=summaryHtml;}
     const template=document.createElement('template');template.innerHTML=bodyHtml;
     if(det.replaceChildren){det.replaceChildren(summary,...template.content.childNodes);}
@@ -1459,7 +1551,9 @@
   }
   function isMessageAwaitingInput(msg, index) {
     if (!msg || msg.status !== 'streaming' || state.activePcSessionId) return false;
-    const thread = state.activeThread;
+    if(index===undefined)index=state.messages.at(-1)===msg?state.messages.length-1:-1;
+    const thread = state.activeThread?.id===state.activeThreadId ? state.activeThread
+      : state.threads?.find(item=>item.id===state.activeThreadId);
     if (!thread || !(thread.awaiting_input || thread.pending_question)) return false;
     const pendingMsgId = thread.pending_question?.message_id;
     if (pendingMsgId != null && String(pendingMsgId) === String(msg.id)) return true;
@@ -1678,7 +1772,7 @@
       const attachments=renderMessageAttachments(msg.attachments);
       return `<div class="turn-user" data-msg-id="${key}" data-msg-idx="${index}"><div class="user-col"><div class="user-pill">${displayUserBody(msg.content)}${attachments?`<div class="attach-grid">${attachments}</div>`:''}</div><div class="user-actions">${msg.created_at?`<time class="msg-time mono" title="${fmtFullTime(msg.created_at)}">${fmtMsgTime(msg.created_at)}</time>`:''}${action('copy-msg','复制')}${action('quote-msg','引用')}${cloud?action('edit','编辑重发'):''}${fork}</div></div></div>`;
     }
-    const parsed = extractInlineThink(msg.content,msg.thinking), body = proseHtml===undefined?effectiveStreamBody(msg,ensureStageMetrics(msg),parsed.content):parsed.content, tools = msg.tool_events || [];
+    const parsed = extractInlineThink(msg.content,msg.thinking), body = msg.status==='streaming'||proseHtml===undefined?effectiveStreamBody(msg,ensureStageMetrics(msg),parsed.content,index):parsed.content, tools = msg.tool_events || [];
     const completed=cloud && state.activeThreadId && msg.role==='assistant' && msg.status==='done' && body.trim();
     const approve=completed && state.permissionMode==='plan' && index===state.messages.length-1;
     const scope = `${state.activePcSessionId || state.activeThreadId}_${key}`;
@@ -1711,9 +1805,10 @@
       const segAutoOpen=(seg.closedBySteer || seg.closedBySubagent) ? displayMode === "expanded" : autoOpen;
       const open=state.traceOpenOverrides.get(traceKey) ?? segAutoOpen;
       // 收起时不生成内部重 DOM；历史明细尚未拉回时只保留轻量加载态。
-      const bodyHtml = !open ? "" : (msg.trace_deferred ? "<div role=\"status\">正在读取明细…</div>" : renderThinkingWorklog(msg, sm, parsed, details, trans, seg));
-      const html=`<details class="trace-item is-thinking is-worklog codex-worklog${segmentTraceItems(sm).length ? ' has-trace-stream' : ''}" data-trace-key="${escapeHtml(traceKey)}"${open?' open':''}><summary><span class="worklog-sum-label">${thinkingSummary(msg,sm,parsed,seg)}</span><span class="trace-caret" aria-hidden="true">›</span></summary>${bodyHtml}</details>`;
-      const compact=['compact','hidden'].includes(displayMode)?renderThinkingCompactFeed(msg,sm,details,seg):'';
+      const bodyHtml = !open ? "" : (msg.trace_deferred ? "<div role=\"status\">正在读取明细…</div>" : renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index));
+      const userOpened=state.traceOpenOverrides.get(traceKey)===true;
+      const html=`<details class="trace-item is-thinking is-worklog codex-worklog${segmentTraceItems(sm).length ? ' has-trace-stream' : ''}${userOpened?' is-user-opened':''}" data-trace-key="${escapeHtml(traceKey)}"${open?' open':''}><summary><span class="worklog-sum-label">${thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index})}</span><span class="trace-caret" aria-hidden="true">›</span></summary>${bodyHtml}</details>`;
+      const compact=['compact','hidden'].includes(displayMode)?renderThinkingCompactFeed(msg,sm,details,seg,index):'';
       return html+compact;
     }).join('')+stepsWorklog);
     const stepsCard='';
@@ -1743,11 +1838,11 @@
     const trace=`<div class="trace-block ${timeline||stepsCard?'':'is-only-thinking'}">${live?(traceItems.length?'':stepsCard+timeline):`${stepsCard}${timeline}${stages}${execution}`}</div>`;
     const hasWorklog = segments.some(seg => seg.type === 'worklog');
     const folded=msg.status==='done' && Boolean(stages||hasWorklog||timeline||stepsCard||execution);
-    // 账号切换提示条：优先读原始 stage_metrics，避免裁剪后的阶段指标丢失切换记录。
+    // 自动切号提示条：优先读原始 stage_metrics，避免裁剪后的阶段指标丢失切号记录
     const rawSwitches=msg.stage_metrics?.account_switches??sm.account_switches;
     const switches=Array.isArray(rawSwitches)?rawSwitches:[];
     const lastSw=switches[switches.length-1];
-    const switchBanner=switches.length?`<div class="account-switch-divider" data-account-switch-banner="1"><span>${lastSw.trigger==='expiring_credits'?`⇄ 优先消耗即将到期积分，已由「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」切换至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:lastSw.trigger==='agy_verification_required'?`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」触发二次核验拦截，已切换至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」已切换至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`}${switches.length>1?`（共切换 ${switches.length} 次）`:''}</span></div>`:'';
+    const switchBanner=switches.length?`<div class="account-switch-divider" data-account-switch-banner="1"><span>${lastSw.trigger==='expiring_credits'?`⇄ 优先消耗即将到期积分，已由「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:lastSw.trigger==='agy_verification_required'?`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」触发二次核验拦截，已自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」额度已用完，已自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`}${switches.length>1?`（共切换 ${switches.length} 次）`:''}</span></div>`:'';
     // 引擎压档/调整思考深度提示：底层实际生效深度与请求不一致时给出轻提示，避免静默降级不可见。
     const rawEffAdj=msg.stage_metrics?.effort_adjustment??sm.effort_adjustment;
     const effortAdjustBanner=(rawEffAdj && rawEffAdj.requested && rawEffAdj.effective && rawEffAdj.requested!==rawEffAdj.effective)
@@ -1999,13 +2094,17 @@
     const displayMode = getThinkingDisplayMode(), livePhase = liveThinkingPhase(msg, sm, parsed.content, tools);
     // 首字前分发状态独立入签名，确保连接提示能立即切为等待模型首字。
     const promptDispatched = Boolean(msg._promptDispatched || sm?.prompt_dispatched);
-    const thinkSig = `${parsed.thinking.length}:${parsed.thinking.slice(-24)}:${traceStreamSig}:${thinkingDurationMs(msg, sm)}:${promptDispatched}:${lockQueueSig}`;
+    const awaitingInput=isMessageAwaitingInput(msg,index);
+    const questionRunning=tools.some(item=>{const tool=item.tool||item;return tool.status==='running'&&isQuestionToolEvent(tool);});
+    const promoted=promotedAwaitingBriefItem(msg,sm,parsed,index);
+    const promotedSig=promoted?`${promoted.id||''}:${String(promoted.text||'').length}:${String(promoted.text||'').slice(-24)}`:'-';
+    const thinkSig = `${parsed.thinking.length}:${parsed.thinking.slice(-24)}:${traceStreamSig}:${thinkingDurationMs(msg, sm)}:${promptDispatched}:${lockQueueSig}:${awaitingInput}:${questionRunning}:${promotedSig}`;
     const runSig = (msg.subagent_runs || []).map(run => {
       const status=visualRunStatus(run);
       // 纯计时秒数交给头部普通刷新，留在快速签名里会每秒击穿正文柔焦。
       const elapsed=null;
       const statusDetail=status==='error'?(run.error_text||''):queuedRunHint(run,status);
-      // 账户解析结果与落库字段一并入签名，账号切换或账户回填时触发卡片头部增量刷新。
+      // 账户解析结果与落库字段一并入签名，自动切号或账户回填时触发卡片头部增量刷新。
       const acct=subagentAccountInfo(run);
       return [run.id, run.model, status, run.tool_count, run.child_count, run.round_index, run.task_kind, statusDetail, elapsed, run.activity_kind || '', run.activity_text || '',
         acct?.id || '', acct?.label || '', run.stage_metrics?.account_id || '', run.stage_metrics?.account_label || '',
@@ -2027,7 +2126,7 @@
       state.permissionMode, last, index, state.activePcSessionId, state.activeThreadId
     ];
     // 完整签名覆盖阶段、轨迹与耗时；快速路径仅排除可由局部槽位接手的轨迹/耗时变化。
-    const effectiveBody = effectiveStreamBody(msg, sm, parsed.content);
+    const effectiveBody = effectiveStreamBody(msg, sm, parsed.content, index);
     const liveBarSig = liveStatusSignature(computeLiveStatusModel(msg, sm, parsed, effectiveBody, index));
     const meta = JSON.stringify([...baseMeta, planSig, traceStreamSig, thinkingDurationMs(msg, sm)]);
     const fastMeta = JSON.stringify(baseMeta);
@@ -2043,7 +2142,7 @@
     try{await apiFetch('/api/threads/' + encodeURIComponent(tid) + '/bypass-lock', { method: 'POST' });}
     catch(err){button.disabled=false;showToast(err.message);}
   });
-  function updateStreamingThinkingSlot(node, msg, parsed) {
+  function updateStreamingThinkingSlot(node, msg, parsed, index) {
     const det = [...(node?.querySelectorAll?.('details.trace-item.is-thinking.codex-worklog')||[])].at(-1);
     if (!det) return;
     const sm = ensureStageMetrics(msg), scope = `${state.activePcSessionId || state.activeThreadId}_${msg.id}`;
@@ -2068,7 +2167,7 @@
     else {
       cancelThinkingAutoFold(det);
       const next = document.createElement('template');
-      next.innerHTML = `<details class="trace-item is-thinking is-worklog codex-worklog${seg.items?.length?' has-trace-stream':''}" data-trace-key="${escapeHtml(traceKey)}" ${open ? 'open' : ''}><summary><span class="worklog-sum-label">${thinkingSummary(msg, sm, parsed, seg)}</span><span class="trace-caret" aria-hidden="true">›</span></summary>${open ? renderThinkingWorklog(msg, sm, parsed, details, trans, seg) : ""}</details>`;
+      next.innerHTML = `<details class="trace-item is-thinking is-worklog codex-worklog${seg.items?.length?' has-trace-stream':''}${open&&state.traceOpenOverrides.get(traceKey)===true?' is-user-opened':''}" data-trace-key="${escapeHtml(traceKey)}" ${open ? 'open' : ''}><summary><span class="worklog-sum-label">${thinkingSummary(msg, sm, parsed, {...seg,msgIndex:index})}</span><span class="trace-caret" aria-hidden="true">›</span></summary>${open ? renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index) : ""}</details>`;
       // 只更新最后一段思考槽位，并仅让最后一条活跃文字段增量吐字。
       const target='.worklog-body > .worklog-think-prose, .worklog-step:last-child > .worklog-think-prose, .worklog-step:last-child > .worklog-commentary-text';
       morph(det,next.content.firstElementChild,{streamToken:msg.status==='streaming'&&det.open&&open&&!autoFolding,streamTokenTarget:target,streamTokenRoot:det});
@@ -2076,7 +2175,7 @@
     const compact = det.nextElementSibling?.matches?.('.worklog-compact-feed')?det.nextElementSibling:null;
     if (compact) {
       const feed = document.createElement('template');
-      feed.innerHTML = renderThinkingCompactFeed(msg, sm, details, seg);
+      feed.innerHTML = renderThinkingCompactFeed(msg, sm, details, seg, index);
       if (feed.content.firstElementChild) morph(compact, feed.content.firstElementChild);
       else compact.remove();
     }
@@ -2098,11 +2197,11 @@
     // 完成项反馈只走节点去重标记，不依赖原生 toggle 或全局完成态观察器。
     markStreamingMotion(node?.querySelector?.('details.codex-steps-worklog') || node);
   }
-  function updateStreamingToolsSlot(node, msg, tools, events) {
+  function updateStreamingToolsSlot(node, msg, tools, events, index) {
     const det = node?.querySelector?.('details.trace-item.timeline');
     // Codex 轨迹已内联工具时，工具增量交给思考槽位中的 worklog 原地更新。
     if (!det) {
-      if (node?.querySelector?.('details.trace-item.is-thinking.is-worklog')) updateStreamingThinkingSlot(node, msg, extractInlineThink(msg.content, msg.thinking));
+      if (node?.querySelector?.('details.trace-item.is-thinking.is-worklog')) updateStreamingThinkingSlot(node, msg, extractInlineThink(msg.content, msg.thinking), index);
       return;
     }
     const summary = det.querySelector(':scope > summary');
@@ -2157,7 +2256,7 @@
       // 遥测每帧更新，先失效阶段缓存再计算摘要与轨迹签名。
       stageCache.delete(msg);
       const parsed=extractInlineThink(msg.content,msg.thinking);
-      body=effectiveStreamBody(msg,ensureStageMetrics(msg),parsed.content);
+      body=effectiveStreamBody(msg,ensureStageMetrics(msg),parsed.content,index);
       const snap=streamCardMeta(msg,parsed,last,index);
       meta=snap.meta; fastMeta=snap.fastMeta; planSig=snap.planSig; thinkSig=snap.thinkSig; toolSig=snap.toolSig; liveBarSig=snap.liveBarSig;
       const plan = splitTraceTools(snap.tools).plan, hasSteps = Boolean(plan.length);
@@ -2191,12 +2290,12 @@
         }
         prev.hasSteps = hasSteps;
         if (thinkSig !== prev.thinkSig || stepsAppeared) {
-          updateStreamingThinkingSlot(prev.node, msg, parsed);
+          updateStreamingThinkingSlot(prev.node, msg, parsed, index);
           markStreamingMotion(prev.node);
           prev.thinkSig = thinkSig;
         }
         if (toolSig !== prev.toolSig) {
-          updateStreamingToolsSlot(prev.node, msg, snap.tools, snap.events);
+          updateStreamingToolsSlot(prev.node, msg, snap.tools, snap.events, index);
           markStreamingMotion(prev.node);
           prev.toolSig = toolSig;
         }
@@ -2774,7 +2873,7 @@
     if(modelMenu?.tab==='subagent')positionModelMenu();
   }
   // 全局作用域显式切换子代理账号时，同步把该账号设为对应引擎的全局默认账号，
-  // 避免「子代理已用备用账号、用量页仍显示旧全局账号」的割裂。
+  // 避免「子代理已用小号、用量页仍显示旧全局账号」的割裂。
   function syncGlobalAccountForSubagent(engine,account,opts={}){
     // 同引擎共用账号（主审/子代理同号）、未选引擎或仅本会话作用域一律不切全局账号。
     if(!engine || !account || modeMenu?.scope==='thread')return;

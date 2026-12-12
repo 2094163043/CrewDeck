@@ -2,6 +2,20 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## v1.2.0 (2026-12-12)
+
+### Recommended settings & client updates
+
+- **Polished recommended settings**: three presets, 17 configurable options, snapshot rollback, and one-click restore.
+- **Stable / Beta client updates**: automatic updates with multi-line release-note dialogs, UA-CH architecture recommendations, 512 MiB streamed downloads, and signed release webhooks.
+
+### Interaction, relay & monitoring
+
+- **Interactive questions**: automatic progression across single-select questions, a collapsible question capsule, pending-answer state that pauses reasoning and judgement text while preserving the draft, and tap-to-open hidden reasoning.
+- **Cross-session relay**: choose engine, model, reasoning effort, and account lock inside the relay dialog; concise handoff by default, completion re-checks, and lease-release fixes.
+- **TriBody monitor**: the second screen is now a minimal optical star dial with steady-state anchoring, idle hiding, deep links, and strict-mode WebSocket heartbeats.
+- **Full-stack reliability**: native CLI title sync, a separate system-rules channel, unified workspace authorization, database PID-reuse and WAL limits, side-by-side board content preservation, and mobile zoom recovery.
+
 ## v1.1.1 (2026-12-11)
 
 ### Monitor, relay & client refresh

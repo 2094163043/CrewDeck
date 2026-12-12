@@ -46,6 +46,44 @@ MOBILE_FORMATS = {"apk", "aab", "ipa", "hap", "hsp"}
 TAURI_TARGETS = {"windows": "windows", "macos": "darwin", "linux": "linux"}
 
 
+def infer_channel(version: str) -> str:
+    """预发布版本归入 beta 通道，正式版归入 stable。"""
+    prerelease = version.split("+", 1)[0].partition("-")[2].lower()
+    return "beta" if prerelease.startswith(("alpha", "beta", "rc")) else "stable"
+
+
+def compute_android_version_code(version: str) -> int:
+    """确定性版本码：主版本*1000000 + 次版本*10000 + 修订*100 + 阶段。
+
+    alpha=1..9、beta=10..89、rc=90..98、stable=99；阶段内序号从区间
+    起点递增。序号超出区间必须报错，禁止静默截断造成 versionCode 碰撞。
+    """
+    if not SEMVER_RE.fullmatch(version):
+        raise ValueError("版本号须为语义化版本：%s" % version)
+    core, separator, prerelease = version.split("+", 1)[0].partition("-")
+    major, minor, patch = (int(part) for part in core.split("."))
+    match = re.match(r"^(alpha|beta|rc)(?:\.(\d+))?$", prerelease, re.IGNORECASE) if separator else None
+    stage_name = match.group(1).lower() if match else ("" if not separator else prerelease.lower())
+    serial = int(match.group(2) or 1) if match else 1
+    ranges = {"alpha": (1, 9), "beta": (10, 89), "rc": (90, 98)}
+    if stage_name in ranges:
+        start, end = ranges[stage_name]
+        stage = start + serial - 1
+        if stage > end:
+            raise ValueError("%s 预发布序号超出 Android versionCode 可表示范围：%s" % (stage_name, version))
+    elif stage_name == "":
+        stage = 99
+    else:
+        raise ValueError("Android 版本码仅支持 alpha/beta/rc/stable：%s" % version)
+    return major * 1_000_000 + minor * 10_000 + patch * 100 + stage
+
+
+def normalize_notes(notes: str) -> tuple[str, list[str]]:
+    """统一 LF，同时生成逐行结构化说明。"""
+    text = str(notes or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    return text, text.split("\n") if text else []
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -105,7 +143,7 @@ def updater_rank(name, platform_name):
     return None
 
 
-def build_record(path, platform_name, fmt, version, notes, pub_date):
+def build_record(path, platform_name, fmt, version, notes, pub_date, channel, version_code):
     """构造单条平台产物记录，字段与后端 validate_manifest 对齐。"""
     return {
         "filename": path.name,
@@ -116,7 +154,10 @@ def build_record(path, platform_name, fmt, version, notes, pub_date):
         "signature": read_signature(path),
         "tauri_target": TAURI_TARGETS.get(platform_name, ""),
         "version": version,
+        "channel": channel,
         "notes": notes,
+        "notes_lines": notes.split("\n") if notes else [],
+        "version_code": version_code if platform_name == "android" else None,
         "pub_date": pub_date,
         "remote_url": "",
         "updater_url": "",
@@ -124,7 +165,8 @@ def build_record(path, platform_name, fmt, version, notes, pub_date):
     }
 
 
-def generate(directory, version="1.0.0", notes="", min_supported_version="0.0.0"):
+def generate(directory, version="1.0.0", notes="", min_supported_version="0.0.0",
+             channel=None, notes_file=None, android_version_code=None):
     directory = Path(directory)
     if not directory.is_dir():
         raise ValueError("产物目录不存在：%s" % directory)
@@ -132,6 +174,15 @@ def generate(directory, version="1.0.0", notes="", min_supported_version="0.0.0"
         raise ValueError("版本号须为语义化版本：%s" % version)
     if not SEMVER_RE.fullmatch(min_supported_version):
         raise ValueError("最低支持版本须为语义化版本：%s" % min_supported_version)
+    channel = channel or infer_channel(version)
+    if channel not in {"stable", "beta"}:
+        raise ValueError("发布通道仅支持 stable 或 beta")
+    if notes_file:
+        notes = Path(notes_file).read_text(encoding="utf-8")
+    notes, notes_lines = normalize_notes(notes)
+    version_code = compute_android_version_code(version) if android_version_code is None else android_version_code
+    if not isinstance(version_code, int) or isinstance(version_code, bool) or version_code <= 0:
+        raise ValueError("Android versionCode 须为正整数")
     scanned = sorted(path for path in directory.rglob("*")
                      if path.is_file() and path.name not in OUTPUT_NAMES)
     pub_date = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -150,13 +201,18 @@ def generate(directory, version="1.0.0", notes="", min_supported_version="0.0.0"
             raise ValueError("不同子目录存在同名产物，无法生成纯文件名清单：%s" % name)
         seen_names.add(name)
         platform_name, fmt = classified
-        entries.append((platform_name, build_record(path, platform_name, fmt, version, notes, pub_date)))
+        entries.append((platform_name, build_record(
+            path, platform_name, fmt, version, notes, pub_date, channel, version_code)))
 
     platforms = {}
     for platform_name, record in entries:
         platforms.setdefault(platform_name, {
             "version": version,
+            "channel": channel,
+            "auto_notify": channel == "stable" and infer_channel(version) == "stable",
+            "force_update": False,
             "notes": notes,
+            "notes_lines": notes_lines,
             "pub_date": pub_date,
             "store_url": "",
             "artifacts": [],
@@ -174,9 +230,13 @@ def generate(directory, version="1.0.0", notes="", min_supported_version="0.0.0"
     manifest = {
         "schemaVersion": 1,
         "version": version,
+        "channel": channel,
+        "auto_notify": channel == "stable" and infer_channel(version) == "stable",
+        "force_update": False,
         "min_supported_version": min_supported_version,
         "pub_date": pub_date,
         "notes": notes,
+        "notes_lines": notes_lines,
         "generatedAt": pub_date,
         "platforms": platforms,
         "artifacts": compat,
@@ -191,16 +251,25 @@ def generate(directory, version="1.0.0", notes="", min_supported_version="0.0.0"
         key = "%s-%s" % (record["tauri_target"], record["arch"])
         if key not in best or rank < best[key][0]:
             best[key] = (rank, record)
-    latest = {"version": version, "notes": notes, "pub_date": pub_date, "platforms": {}}
+    latest = {"version": version, "channel": channel, "auto_notify": channel == "stable" and infer_channel(version) == "stable",
+              "force_update": False, "min_supported_version": min_supported_version,
+              "notes": notes, "notes_lines": notes_lines, "pub_date": pub_date, "platforms": {}}
     for key in sorted(best):
         record = best[key][1]
-        latest["platforms"][key] = {"signature": record["signature"], "url": record["filename"]}
+        latest["platforms"][key] = {
+            "signature": record["signature"], "url": record["filename"],
+            "version": record["version"], "channel": record["channel"],
+            "sha256": record["sha256"], "size": record["size"],
+            "notes": record["notes"], "notes_lines": record["notes_lines"],
+            "auto_notify": channel == "stable" and infer_channel(version) == "stable",
+        }
 
     manifest_path = directory / "releases-manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (directory / "latest.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sums = [(sha256(path), path.relative_to(directory).as_posix()) for path in scanned]
     sums.append((sha256(manifest_path), manifest_path.name))
+    sums.append((sha256(directory / "latest.json"), "latest.json"))
     (directory / "SHA256SUMS.txt").write_text(
         "".join("%s  %s\n" % (digest, name) for digest, name in sums), encoding="utf-8")
     return manifest, latest
@@ -211,10 +280,17 @@ def main(argv=None):
     parser.add_argument("artifacts", help="构建产物根目录")
     parser.add_argument("--version", default="1.0.0")
     parser.add_argument("--notes", default="")
+    parser.add_argument("--channel", choices=("stable", "beta"), default=None,
+                        help="发布通道；缺省按 SemVer 预发布标记自动推断")
+    parser.add_argument("--notes-file", default="", help="完整多行更新说明文件")
+    parser.add_argument("--android-version-code", type=int, default=None,
+                        help="APK versionCode；缺省使用确定性算法")
     args = parser.parse_args(argv)
     if not SEMVER_RE.fullmatch(args.version):
         parser.error("版本号须为语义化版本")
-    manifest, latest = generate(args.artifacts, args.version, args.notes)
+    manifest, latest = generate(
+        args.artifacts, args.version, args.notes, channel=args.channel,
+        notes_file=args.notes_file or None, android_version_code=args.android_version_code)
     print("已生成 %d 个产物记录，%d 个 Tauri 更新目标" % (
         sum(len(entry["artifacts"]) for entry in manifest["platforms"].values()), len(latest["platforms"])))
 

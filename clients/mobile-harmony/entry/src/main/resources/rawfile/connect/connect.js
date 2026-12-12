@@ -43,15 +43,19 @@
   var updateBanner = document.getElementById('update-banner');
   var updateTitle = document.getElementById('update-title');
   var updateNotes = document.getElementById('update-notes');
+  var updateMeta = document.getElementById('update-meta');
   var updateError = document.getElementById('update-error');
   var updateManual = document.getElementById('update-manual');
   var updateInstall = document.getElementById('update-install');
   var updateProgress = document.getElementById('update-progress');
   var updateProgressBar = document.getElementById('update-progress-bar');
   var checkUpdateButton = document.getElementById('check-update');
+  var BETA_KEY = 'tailai.beta-updates.v1';
   var updateState = { payload: null, checking: false, busy: false };
   var updateServer = '';
+  var updateGeneration = 0;
   var autoCheckStarted = false;
+  var betaPreference = readBetaPreference();
 
   window.addEventListener('tailai-native', function (event) {
     var detail = event.detail || {};
@@ -73,6 +77,27 @@
   }
   function hasStoredServers() {
     try { return localStorage.getItem(STORAGE_KEY) !== null; } catch (_) { return false; }
+  }
+  function readBetaPreference() {
+    try { return localStorage.getItem(BETA_KEY) === 'true'; } catch (_) { return false; }
+  }
+  function saveBetaPreference() {
+    try { localStorage.setItem(BETA_KEY, String(betaPreference)); } catch (_) {}
+  }
+  function releaseChannel(payload) {
+    var channel = String(payload && payload.channel || '').toLowerCase();
+    if (channel === 'beta' || channel === 'stable') return channel;
+    return /-(?:alpha|beta|rc)(?:\.|\+|$)/i.test(String(payload && (payload.version || payload.latest_version) || '')) ? 'beta' : 'stable';
+  }
+  function updateChannel() { return betaPreference ? 'beta' : 'stable'; }
+  function nativeServer(server, channel) {
+    if (!server) return '';
+    if (!window.__TAURI_INTERNALS__ || channel === 'stable') return server.url;
+    try {
+      var url = new URL(server.url);
+      url.searchParams.set('channel', channel);
+      return url.toString();
+    } catch (_) { return server.url; }
   }
   function formatError(error) { return typeof error === 'string' ? error : (error && error.message) || String(error || '未知错误，请稍后重试。'); }
   function showPageError(error) {
@@ -147,7 +172,8 @@
     servers = parseServers(rawList);
     activeId = activeFrom(rawActive);
     render();
-    if (!isStartupMode()) servers.forEach(probe);
+    updateGeneration += 1;
+    if (!isStartupMode()) servers.filter(function (server) { return server.id === activeId; }).forEach(probe);
   }
   /* 读取原生已保存配置；未保存的默认预设不属于已激活档案。 */
   function hydrateFromNative() {
@@ -210,15 +236,29 @@
   }
   function showUpdate(payload) {
     var latest = payload.latest_version || payload.latestVersion || payload.version || '';
-    updateState.payload = Object.assign({}, payload, { has_update: true, available: true, latest_version: latest });
+    var channel = releaseChannel(payload);
+    var current = payload.current_version || (getShell() && getShell().version) || '';
+    updateState.payload = Object.assign({}, payload, { has_update: true, available: true, latest_version: latest, channel: channel });
     updateTitle.textContent = '发现新版本' + (versionLabel(latest) ? ' ' + versionLabel(latest) : '');
-    updateNotes.textContent = String(payload.notes || payload.release_notes || '包含功能改进与问题修复。').trim().slice(0, 180);
+    var lines = Array.isArray(payload.notes_lines) && payload.notes_lines.length ? payload.notes_lines.slice() :
+      String(payload.notes || payload.release_notes || '包含功能改进与问题修复。').replace(/\r\n?/g, '\n').split('\n');
+    updateNotes.innerHTML = lines.map(function (line, index) {
+      return '<span class="update-note-line">' + escapeHTML(line.trim()) + '</span>';
+    }).join('');
+    updateNotes.scrollTop = 0;
+    var badges = '<span class="badge update-channel ' + (channel === 'beta' ? 'beta' : 'stable') + '">' +
+      (channel === 'beta' ? '测试版' : '正式版') + '</span>';
+    var comparison = current ? '<span>当前 ' + escapeHTML(versionLabel(current)) + ' → ' + escapeHTML(versionLabel(latest)) + '</span>' : '';
+    var size = Number(payload.size) > 0 ? '<span>包大小 ' + escapeHTML(formatBytes(payload.size)) + '</span>' : '';
+    updateMeta.innerHTML = badges + comparison + size;
+    updateMeta.hidden = false;
+    document.getElementById('update-dismiss').hidden = payload.force_update === true;
     updateError.hidden = true;
     updateProgress.hidden = true;
     updateProgressBar.style.width = '0%';
     updateInstall.hidden = false;
     updateInstall.disabled = false;
-    updateInstall.textContent = '立即更新';
+    updateInstall.textContent = payload.force_update === true ? '立即更新（必须）' : '立即更新';
     var href = downloadUrl(updateState.payload);
     updateManual.href = href || '#';
     updateManual.hidden = true;
@@ -300,46 +340,53 @@
     window.open(href, '_blank', 'noopener,noreferrer');
     return Promise.resolve();
   }
-  async function requestReleaseFallback(server) {
+  async function requestReleaseFallback(server, channel, generation) {
     var shell = getShell();
     if (!server || !shell) throw new Error('没有可用的服务器连接');
     setUpdating(true);
     try {
-      var params = new URLSearchParams({ platform: shell.platform, current_version: shell.version, arch: shell.arch || '' });
+      var params = new URLSearchParams({ platform: shell.platform, current_version: shell.version, arch: shell.arch || '', channel: channel });
       var response = await fetch(server.url + '/api/client/releases?' + params.toString(), { cache: 'no-store', credentials: 'omit' });
       if (!response.ok) throw new Error('HTTP ' + response.status);
       var result = await response.json();
       var update = result && result.update && typeof result.update === 'object' ? result.update : null;
+      if (generation !== updateGeneration) return;
       if (update && update.has_update === true) {
-        var href = update.download_url || (update.artifact && update.artifact.download_url) || update.store_url || '';
-        handleUpdateEvent(Object.assign({}, update, { status: 'ready', available: true, has_update: true, url: href }));
+        var artifact = update.artifact || {};
+        var href = update.download_url || artifact.download_url || artifact.url || update.store_url || '';
+        handleUpdateEvent(Object.assign({}, update, artifact, { status: 'ready', available: true, has_update: true, url: href }));
       } else handleUpdateEvent({ status: 'up-to-date', available: false, has_update: false, version: shell.version });
-    } finally { setUpdating(false); }
+    } finally { if (generation === updateGeneration) setUpdating(false); }
   }
-  async function checkUpdate(server) {
+  async function checkUpdate(server, manual) {
     var shell = getShell();
     if (!shell || updateState.checking || updateState.busy) return;
+    var generation = ++updateGeneration;
+    // 自动检查永远只查正式版；测试版仅在用户手动检查且打开偏好时请求。
+    var channel = manual === true && betaPreference ? 'beta' : 'stable';
     updateServer = server ? server.url : '';
     setUpdating(true);
     try {
       if (typeof shell.checkShellUpdate !== 'function') throw Object.assign(new Error('当前平台不支持检查更新'), { code: 'unsupported' });
       var payload;
-      try { payload = await shell.checkShellUpdate(server ? server.url : ''); }
-      catch (error) { if (!isUnsupported(error)) throw error; return await requestReleaseFallback(server); }
+      try { payload = await shell.checkShellUpdate(nativeServer(server, channel), channel); }
+      catch (error) { if (!isUnsupported(error)) throw error; return await requestReleaseFallback(server, channel, generation); }
+      if (generation !== updateGeneration) return;
       handleUpdateEvent(payload);
     } catch (error) {
+      if (generation !== updateGeneration) return;
       if (updateState.payload) showUpdateError(error);
       else {
         setUpdating(false);
         checkUpdateButton.textContent = '检查失败，重试';
         checkUpdateButton.title = formatError(error);
       }
-    } finally { setUpdating(false); }
+    } finally { if (generation === updateGeneration) setUpdating(false); }
   }
   function maybeAutoCheck(server) {
-    if (!getShell() || autoCheckStarted) return;
+    if (!getShell() || autoCheckStarted || !server || server.id !== activeId) return;
     autoCheckStarted = true;
-    checkUpdate(server);
+    checkUpdate(server, false);
   }
   async function installUpdate() {
     var shell = getShell();
@@ -524,14 +571,23 @@
     closeEditor();
     render();
     persistNative().catch(function (error) { showPageError('保存失败：' + formatError(error)); });
-    if (!isStartupMode()) servers.forEach(probe);
+    if (!isStartupMode()) servers.filter(function (server) { return server.id === activeId; }).forEach(probe);
   }
   function bind() {
     checkUpdateButton.addEventListener('click', function () {
-      checkUpdate(servers.find(function (item) { return item.id === activeId; }) || servers[0]);
+      checkUpdate(servers.find(function (item) { return item.id === activeId; }) || servers[0], true);
+    });
+    var betaToggle = document.getElementById('beta-updates');
+    betaToggle.checked = betaPreference;
+    betaToggle.addEventListener('change', function () {
+      betaPreference = betaToggle.checked;
+      saveBetaPreference();
     });
     updateInstall.addEventListener('click', function () { installUpdate(); });
-    document.getElementById('update-dismiss').addEventListener('click', function () { updateBanner.hidden = true; });
+    document.getElementById('update-dismiss').addEventListener('click', function () {
+      if (updateState.payload && updateState.payload.force_update === true) return;
+      updateBanner.hidden = true;
+    });
     updateManual.addEventListener('click', function (event) {
       event.preventDefault();
       openDownload(updateState.payload).catch(function (error) { showUpdateError(error, updateState.payload); });
@@ -593,6 +649,10 @@
       var server = servers.find(function (item) { return item.id === article.dataset.id; });
       if (server) enter(server);
     });
+    window.addEventListener('online', function () {
+      var active = servers.find(function (server) { return server.id === activeId; });
+      if (active) probe(active);
+    });
     window.addEventListener('storage', function (event) {
       if (window.__TAURI_INTERNALS__) return;
       if (event.key !== STORAGE_KEY && event.key !== ACTIVE_KEY) return;
@@ -614,8 +674,7 @@
           applyTheme(payload.theme, false);
         }
         updateNativeStatus();
-        var healthy = servers.find(function (server) { return server.id === activeId && probes.get(server.id) && probes.get(server.id).state === 'ok'; }) ||
-          servers.find(function (server) { return probes.get(server.id) && probes.get(server.id).state === 'ok'; });
+        var healthy = servers.find(function (server) { return server.id === activeId && probes.get(server.id) && probes.get(server.id).state === 'ok'; });
         maybeAutoCheck(healthy);
         return;
       }
@@ -631,7 +690,7 @@
   applyTheme(document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light', false);
   bind();
   render();
-  if (!window.__TAURI_INTERNALS__ && !isStartupMode()) servers.forEach(probe);
+  if (!window.__TAURI_INTERNALS__ && !isStartupMode()) servers.filter(function (server) { return server.id === activeId; }).forEach(probe);
   updateNativeStatus();
   hydratePromise = hydrateFromNative();
   window.TailAIConnect = {
@@ -640,7 +699,8 @@
       servers = hasStoredServers() ? parseServers(readJSON(STORAGE_KEY, [])) : [];
       activeId = activeFrom(readActive());
       render();
-      if (!isStartupMode()) servers.forEach(probe);
+      updateGeneration += 1;
+      if (!isStartupMode()) servers.filter(function (server) { return server.id === activeId; }).forEach(probe);
     }
   };
 })();

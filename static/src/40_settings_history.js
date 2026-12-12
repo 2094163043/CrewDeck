@@ -470,7 +470,7 @@
       const sel = currentId === ex.id;
       const dotCls = pr.ok === false ? 'is-err' : 'is-ok';
       const sub = ex.id === 'auto'
-        ? (ex.description || '按模型自动分流：默认走甲骨文直出，仅 Claude 走家宽，OpenAI 官方 API 走 VM')
+        ? (ex.description || '按模型自动分流：默认走云端直连，仅 Claude 走家宽，OpenAI 官方 API 走中转出口')
         : (pr.ok ? `${pr.ip} / ${pr.loc || 'US'} / ${pr.latency_ms}ms` : `离线 (${pr.error || '不可达'})`);
       const attr = forPty ? `data-set-pty-exit="${escapeHtml(ex.id)}"` : `data-set-exit="${escapeHtml(ex.id)}"`;
       return `
@@ -826,7 +826,7 @@
   const settingsWb = () => (state.workbenchCustomization && typeof state.workbenchCustomization === 'object') ? state.workbenchCustomization : {};
   const settingsDirectExitId = () => typeof defaultDirectExitId === 'function'
     ? defaultDirectExitId()
-    : ((state.exits || []).find((ex) => ex && ex.mode === 'direct')?.id || 'oracle_sg');
+    : ((state.exits || []).find((ex) => ex && ex.mode === 'direct')?.id || 'direct');
   function settingsExitOptions(current, autoLabel = '自动选择') {
     const rows = autoLabel === null ? [] : [`<option value="">${escapeHtml(autoLabel)}</option>`];
     for (const ex of (state.exits || [])) {
@@ -937,7 +937,7 @@
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">添加本机网关</button><span class="quota-note">仅支持 127.0.0.1 回环地址。</span></div>
         </form>
         <form class="gen-form-grid gen-plugin-form" data-gw-plugin-form>
-          <label class="gen-field"><span class="field-label">面板地址</span><input class="clean-input mono" name="panel_url" value="${escapeHtml(plugin.panel_url || '')}" placeholder="http://127.0.0.1:18788" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">面板地址</span><input class="clean-input mono" name="panel_url" value="${escapeHtml(plugin.panel_url || '')}" placeholder="http://127.0.0.1:18880" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">面板 Host</span><input class="clean-input mono" name="panel_host" value="${escapeHtml(plugin.panel_host || '')}" placeholder="panel.example.com" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">Sub2API 关注用户名</span><input class="clean-input mono" name="sub2api_admin_user" value="${escapeHtml(plugin.sub2api_admin_user || '')}" placeholder="留空或 * 显示全部" autocomplete="off" /></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn">保存插件配置</button></div>
@@ -1295,7 +1295,8 @@
           : '';
         return `<section class="setting-card"><div class="setting-card-head"><h4>登录与访问控制</h4></div><div id="securityPaneBody">${securityContent()}</div></section>${adminCard}${typeof renderClientAppsPanel==='function'?renderClientAppsPanel():''}${renderWorkbenchCustomPanel()}`;
       }
-      default:return `<div class="setting-group-label">界面显示</div><div class="setting-group">
+      default:return `${renderOnboardingEntry()}
+        <div class="setting-group-label">界面显示</div><div class="setting-group">
         ${settingChoice('界面主题','theme',document.documentElement.dataset.theme,[['light','浅色','sun'],['dark','深色','moon']],'切换明亮浅色或深色外观')}
         ${settingChoice('对话宽度','chat_width',document.documentElement.dataset.chatWidth||'full',[['full','铺满'],['wide','宽屏'],['standard','适中']],'调整消息流与输入框宽度（宽屏 1080px，适中 880px）')}
         ${settingChoice('思考过程','thinking_display',prefs.thinking_display||(prefs.hide_thinking?'hidden':'auto'),[['auto','自动收起'],['expanded','默认展开'],['compact','紧凑阶段'],['hidden','隐藏']],'自动模式在过程直播时展开、正文出现后收起；紧凑模式保留阶段汇报与运行工具')}
@@ -1307,12 +1308,272 @@
         <div class="setting-choice"><div class="setting-copy"><strong>底栏监控胶囊</strong><small>选择底栏实时展示的上下文与阶段信息，至少保留一项</small></div><div class="hud-capsule-picks" role="group" aria-label="底栏监控胶囊">${hudCapsuleChoices()}</div></div>
         ${renderAgyAutoCompactSetting()}
         ${settingToggle('英文思考自动附中文译文','auto_translate_thinking',prefs.auto_translate_thinking,'展开英文为主的推理过程时，自动在下方显示中文对照翻译','data-pref-toggle')}${renderTranslateConfig()}</div>
-        <div class="setting-group-label">对话标题总结</div><div class="setting-group title-settings">
-        ${settingToggle('AI 自动总结对话标题','auto_title_enabled',prefs.auto_title_enabled,'首轮回复后后台异步提炼标题，不覆盖手动重命名','data-pref-toggle')}
+        <div class="setting-group-label">对话标题</div><div class="setting-group title-settings">
+        <p class="title-settings-note">AGY / Kimi 自动优先同步原 CLI 标题（零额外消耗）；Codex / Claude / Pi / Droid 等在首轮后用下方轻模型总结，并回写同步 Codex，不覆盖手动重命名。</p>
+        ${settingToggle('自动同步 / 总结对话标题','auto_title_enabled',prefs.auto_title_enabled,'优先采用原生 CLI 标题；没有原生标题时再调用轻模型，手动重命名始终保留','data-pref-toggle')}
+        <div id="titleHeavyNotice" data-title-heavy-notice>${titleHeavyNotice()}</div>
         <label class="setting-choice"><span class="setting-copy"><strong>总结渠道</strong></span><select class="setting-select" id="autoTitleEngineSel" data-auto-title-engine>${titleEngineSelectOptions()}</select></label>
         <label class="setting-choice"><span class="setting-copy"><strong>总结模型</strong></span><select class="setting-select" id="autoTitleModelSel" data-auto-title-model>${titleSelectOptions(titleSummaryModelOptions(prefs.auto_title_engine), prefs.auto_title_model)}</select></label>
         <div class="setting-choice title-history-action"><div class="setting-copy"><strong>历史对话标题</strong><small>按批次更新旧标题，默认跳过手动重命名对话</small></div><button type="button" class="soft-btn" id="openBatchRegenTitlesBtn">批量重新生成</button></div></div>`;
     }
+  }
+  const ONBOARDING_KEY='tailai:onboarding:v1';
+  const RECOMMENDED_SNAPSHOT_KEY='tailai:recommended_snapshot:v2';
+  const recommendedPresets={
+    balanced:{name:'均衡省额',values:{subagent_step_timeout:180,default_subagent_timeout:1500,delegate_max_parallel:2,subagent_verify_rounds:2,delegate_review_rounds:2,delegate_direct_max_files:2,subagent_escalate_effort:true,auto_title_enabled:true,light_title:true,default_relay_handoff_mode:'links',task_popup_notify:true,long_task_threshold_min:30,question_timeout_min:10,auto_switch_account:true,prefer_expiring_credits:true,client_update_channel:'stable'}},
+    speed:{name:'极速开发',values:{subagent_step_timeout:120,default_subagent_timeout:1200,delegate_max_parallel:4,subagent_verify_rounds:1,delegate_review_rounds:1,delegate_direct_max_files:3,long_task_threshold_min:15,question_timeout_min:10}},
+    unattended:{name:'无人值守长跑',values:{subagent_step_timeout:300,default_subagent_timeout:1800,delegate_max_parallel:2,subagent_verify_rounds:2,delegate_review_rounds:3,delegate_direct_max_files:2,subagent_escalate_effort:true,long_task_threshold_min:60,question_timeout_min:15,auto_switch_account:true,client_update_channel:'stable'}}
+  };
+  const recommendedFields=[
+    {key:'subagent_step_timeout',group:'schedule',title:'单步活跃超时',unit:'秒',kind:'time',min:60,max:600,quick:[120,180,300,600],reason:'避免慢思考被过早打断，同时限制单步空转。',impact:'稳态'},
+    {key:'default_subagent_timeout',group:'schedule',title:'整单超时上限',unit:'秒',kind:'time',min:180,max:1800,quick:[600,1200,1500,1800],reason:'为多轮派单与验收保留完整执行预算。',impact:'稳态'},
+    {key:'delegate_max_parallel',group:'schedule',title:'并发上限',kind:'segment',choices:[[1,'1'],[2,'2'],[4,'4']],reason:'在吞吐与额度消耗之间取平衡。',impact:'省额'},
+    {key:'subagent_verify_rounds',group:'schedule',title:'自动整改轮次',kind:'segment',choices:[[0,'0'],[1,'1'],[2,'2'],[3,'3']],reason:'客观验收未过时，允许子代理在原会话继续整改。',impact:'稳态'},
+    {key:'delegate_review_rounds',group:'schedule',title:'主审打回轮次',kind:'segment',choices:[[1,'1'],[2,'2'],[3,'3']],reason:'限制返工次数，防止审查陷入无限循环。',impact:'省额'},
+    {key:'delegate_direct_max_files',group:'schedule',title:'小单直做上限',kind:'segment',choices:[[0,'关'],[1,'1 文件'],[2,'2 文件'],[3,'3 文件']],reason:'小改动无需派单；0 表示全部委派。',impact:'体验'},
+    {key:'subagent_escalate_effort',group:'schedule',title:'打回自动升档',kind:'switch',reason:'续跑打回任务时提升思考强度，不更换账号。',impact:'稳态'},
+    {key:'auto_title_enabled',group:'title',title:'自动生成对话标题',kind:'switch',reason:'优先同步原生标题，缺失时用轻模型总结。',impact:'体验'},
+    {key:'light_title',group:'title',title:'智能轻模型检测',kind:'switch',reason:'重模型容易触发标题任务 25 秒超时；仅推荐可用轻模型。',impact:'省额'},
+    {key:'default_relay_handoff_mode',group:'title',title:'新建接力默认交接',kind:'segment',choices:[['none','仅指令'],['links','附链接'],['summary','附摘要']],reason:'仅预填新接力弹窗，不改变已有会话。',impact:'体验'},
+    {key:'task_popup_notify',group:'remind',title:'页面完成弹窗',kind:'switch',reason:'任务完成时在页面内显示轻提示。',impact:'体验'},
+    {key:'browser_notify',group:'remind',title:'系统通知',kind:'switch',reason:'开启时复用现有权限检测；拒绝授权不会假装成功。',impact:'体验'},
+    {key:'long_task_threshold_min',group:'remind',title:'长任务提醒阈值',unit:'分钟',kind:'time',min:5,max:240,quick:[15,30,60,120],reason:'运行超过该时长后提醒，可避免频繁打扰。',impact:'体验'},
+    {key:'question_timeout_min',group:'remind',title:'待回答催办阈值',unit:'分钟',kind:'time',min:0,max:120,quick:[0,10,15,30],reason:'0 表示关闭；支持 0–120 分钟，超时后提醒处理待回答问题。',impact:'体验'},
+    {key:'auto_switch_account',group:'remind',title:'同渠道多号自动切号',kind:'switch',reason:'仅在同渠道至少 2 个已登录账号时可用。',impact:'稳态'},
+    {key:'prefer_expiring_credits',group:'remind',title:'临期积分优先',kind:'switch',reason:'积分制渠道优先使用最早到期的有余分账号。',impact:'省额'},
+    {key:'client_update_channel',group:'remind',title:'客户端更新通道',kind:'segment',choices:[['stable','正式版'],['beta','测试版']],reason:'测试版仅手动检查，不会自动弹出更新。',impact:'体验'}
+  ];
+  let recommendedDraft=null,recommendedCurrent=null,recommendedPreset='balanced',recommendedBusy=false,recommendedOnlyChanged=false,recommendedError='',recommendedUndoTimer=null;
+  function onboardingRecord() {
+    try {const value=JSON.parse(localStorage.getItem(ONBOARDING_KEY)||'null');return value&&['done','skipped'].includes(value.status)?value:null;} catch (_) { return null; }
+  }
+  function readRecommendedSnapshot(){
+    try{const value=JSON.parse(localStorage.getItem(RECOMMENDED_SNAPSHOT_KEY)||'null');return value?.version===2&&value.ui_prefs&&value.push_config?value:null;}catch(_){return null;}
+  }
+  function onboardingReady() {
+    const cli=(state.engines||[]).some(engine=>engine.logged_in===true),api=(state.customProviders||[]).some(provider=>provider.has_key===true);
+    return {cli,api,ready:cli||api};
+  }
+  function recommendedAccountCount(){return Math.max(0,...(state.engines||[]).map(engine=>engineGroup(engine.id).items.filter(item=>item?.id).length));}
+  function recommendedBaseValues(){
+    const p=state.uiPrefs||{},r=state.recommendedReminderConfig||{};
+    return {subagent_step_timeout:runtimePref('subagent_step_timeout')??180,default_subagent_timeout:runtimePref('default_subagent_timeout')??1500,
+      delegate_max_parallel:delegateMaxParallel(p.delegate_max_parallel),subagent_verify_rounds:runtimePref('subagent_verify_rounds')??2,delegate_review_rounds:runtimePref('delegate_review_rounds')??2,
+      delegate_direct_max_files:runtimePref('delegate_direct_max_files')??2,subagent_escalate_effort:p.subagent_escalate_effort!==false,auto_title_enabled:p.auto_title_enabled!==false,light_title:false,
+      default_relay_handoff_mode:p.default_relay_handoff_mode||'none',task_popup_notify:p.task_popup_notify!==false,browser_notify:p.browser_notify===true,
+      long_task_threshold_min:Number.isInteger(r.long_task_threshold_min)?r.long_task_threshold_min:30,question_timeout_min:Number.isInteger(r.question_timeout_min)?r.question_timeout_min:10,
+      auto_switch_account:p.auto_switch_account!==false,prefer_expiring_credits:p.prefer_expiring_credits!==false,client_update_channel:p.client_update_channel==='beta'?'beta':'stable'};
+  }
+  function recommendedActiveFields(){const s=titleSummarySelection();return recommendedFields.filter(f=>f.key!=='light_title'||(recommendedCurrent?.auto_title_enabled&&isHeavyTitleModel(s.engine,s.model)));}
+  // 纯函数：完整快照序列化与还原差分，existed=false 的键通过 remove_keys 恢复默认。
+  function serializeRecommendedSnapshot(uiPrefs,pushConfig){
+    const prefs=uiPrefs&&typeof uiPrefs==='object'?uiPrefs:{},push=pushConfig&&typeof pushConfig==='object'?pushConfig:{};
+    const entries=Object.fromEntries(Object.keys(prefs).sort().map(key=>[key,{existed:true,value:prefs[key]}]));
+    for(const field of recommendedFields)if(field.key!=='light_title'&&!Object.hasOwn(entries,field.key))entries[field.key]={existed:false,value:null};
+    return JSON.stringify({version:2,at:Date.now(),ui_prefs:entries,push_config:JSON.parse(JSON.stringify(push))});
+  }
+  function recommendedRestoreDiff(snapshot,currentPrefs={}){
+    if(!snapshot?.ui_prefs)return {patch:{},remove_keys:[]};
+    const patch={},remove_keys=[];
+    for(const [key,entry] of Object.entries(snapshot.ui_prefs)){if(entry?.existed)patch[key]=entry.value;else remove_keys.push(key);}
+    for(const key of Object.keys(currentPrefs))if(!Object.hasOwn(snapshot.ui_prefs,key))remove_keys.push(key);
+    return {patch,remove_keys:[...new Set(remove_keys)]};
+  }
+  function recommendedDiff(){
+    if(!recommendedCurrent||!recommendedDraft)return [];
+    return recommendedActiveFields().map(field=>{const current=recommendedCurrent[field.key],target=recommendedDraft[field.key],optimal=recommendedPresets.balanced.values[field.key];
+      return {...field,current,target,changed:JSON.stringify(current)!==JSON.stringify(target),optimal:optimal!==undefined&&JSON.stringify(optimal)===JSON.stringify(target)};});
+  }
+  function recommendedMatchedPreset(){
+    if(!recommendedDraft)return 'custom';
+    return Object.entries(recommendedPresets).find(([,preset])=>recommendedActiveFields().every(field=>{
+      const expected=preset.values[field.key],fallback=recommendedPresets.balanced.values[field.key];
+      return expected===undefined&&field.key!=='light_title'?true:JSON.stringify(recommendedDraft[field.key])===JSON.stringify(expected===undefined?fallback:expected);
+    }))?.[0]||'custom';
+  }
+  function recommendedFormatValue(field,value){
+    if(field.kind==='switch')return value?'开启':'关闭';
+    if(field.key==='default_relay_handoff_mode')return ({none:'仅指令',links:'附链接',summary:'附摘要'})[value]||String(value);
+    if(field.key==='client_update_channel')return value==='beta'?'测试版':'正式版';
+    return field.unit?`${value} ${field.unit}`:field.choices?.find(([id])=>String(id)===String(value))?.[1]||String(value);
+  }
+  function renderOnboardingEntry(){
+    const record=onboardingRecord(),snapshot=readRecommendedSnapshot();
+    return `<div class="setting-group onboarding-entry"><div class="setting-copy"><strong>推荐设置</strong><small>三套场景预填，子代理超时、提醒与切号均由你逐项决定${record?` · 已${record.status==='done'?'完成':'跳过'}`:''}</small></div><div class="onboarding-entry-actions">${snapshot?'<button type="button" class="soft-btn is-sm" data-onboarding-restore>还原上次设置</button>':''}<button type="button" class="soft-btn is-accent" id="openOnboardingGuideBtn">打开推荐设置</button></div></div>`;
+  }
+  function maybeOpenOnboardingGuide() {if(typeof document!=='undefined'&&$('onboardingOverlay')&&!onboardingRecord())openOnboardingGuide();}
+  function closeOnboardingGuide(status) {
+    if(status)try{localStorage.setItem(ONBOARDING_KEY,JSON.stringify({status,at:Date.now()}));}catch(_){}
+    const overlay=$('onboardingOverlay');if(!overlay||overlay.hidden)return;
+    overlay.hidden=true;overlay.setAttribute('aria-hidden','true');document.body.classList.remove('onboarding-open');
+    if(onboardingReturnFocus?.isConnected)onboardingReturnFocus.focus();
+  }
+  let onboardingReturnFocus=null;
+  function recommendedRow(field){
+    const item=recommendedDiff().find(row=>row.key===field.key);if(!item)return '';
+    const value=recommendedDraft[field.key],disabled=recommendedBusy||(field.key==='auto_switch_account'&&recommendedAccountCount()<2);
+    let control='';
+    if(field.kind==='switch')control=`<button type="button" class="setting-switch rec-switch" role="switch" aria-checked="${value}" aria-label="${field.title}" data-rec-key="${field.key}" ${disabled?'disabled':''}><span class="switch-thumb"></span></button>`;
+    else if(field.kind==='segment')control=`<div class="rec-segments" role="group" aria-label="${field.title}">${field.choices.map(([id,label])=>`<button type="button" data-rec-key="${field.key}" data-rec-value="${id}" aria-pressed="${String(value)===String(id)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div>`;
+    else control=`<div class="rec-number-control"><div class="rec-quick" role="group" aria-label="${field.title}快捷档位">${field.quick.map(n=>`<button type="button" data-rec-key="${field.key}" data-rec-value="${n}" aria-pressed="${value===n}" ${disabled?'disabled':''}>${n}</button>`).join('')}</div><label class="rec-number"><input type="number" inputmode="numeric" min="${field.min}" max="${field.max}" step="1" value="${value}" aria-label="${field.title}（${field.min}–${field.max}${field.unit}）" data-rec-number="${field.key}" ${disabled?'disabled':''}><span>${field.unit}</span></label></div>`;
+    const badge=item.changed?(item.optimal?'建议优化':'将调整'):'已匹配';
+    const hint=field.key==='auto_switch_account'&&recommendedAccountCount()<2?'当前同渠道不足 2 个已登录账号，开启前请先添加备用账号。':field.reason;
+    return `<article class="rec-row${item.changed?' is-changed':''}${recommendedError?.key===field.key?' has-error':''}" data-rec-row="${field.key}"><div class="rec-row-head"><div class="rec-row-title"><strong>${field.title}</strong><span class="rec-impact">${field.impact}</span></div><span class="rec-badge ${item.changed?'is-change':''}">${badge}</span></div><p class="rec-reason">${hint}</p><div class="rec-row-control"><div class="rec-diff" aria-label="当前值 ${escapeHtml(recommendedFormatValue(field,item.current))}，目标值 ${escapeHtml(recommendedFormatValue(field,item.target))}"><span>${escapeHtml(recommendedFormatValue(field,item.current))}</span><b aria-hidden="true">→</b><span class="rec-target">${escapeHtml(recommendedFormatValue(field,item.target))}</span></div>${control}</div></article>`;
+  }
+  function renderRecommendedBody(){
+    const overlay=$('onboardingOverlay');if(!overlay||!recommendedDraft)return;
+    const diff=recommendedDiff(),changed=diff.filter(i=>i.changed).length,optimal=diff.filter(i=>!i.changed&&i.optimal).length;
+    overlay.querySelector('[data-rec-summary]').innerHTML=`<span><strong>${changed}</strong> 项将变更 · <strong>${optimal}</strong> 项已最优</span><span class="rec-summary-note">仅预填，点击应用才写入</span>`;
+    overlay.querySelector('[data-rec-filter]').setAttribute('aria-checked',String(recommendedOnlyChanged));
+    overlay.querySelector('[data-rec-apply]').disabled=recommendedBusy||!changed;
+    overlay.querySelector('[data-rec-apply]').innerHTML=recommendedBusy?'<span class="rec-spinner" aria-hidden="true"></span> 正在保存…':`应用所选设置（${changed} 项）`;
+    overlay.querySelector('.onboarding-card').setAttribute('aria-busy',String(recommendedBusy));
+    overlay.querySelector('[data-rec-error]').hidden=!recommendedError;overlay.querySelector('[data-rec-error]').textContent=recommendedError?.message||'';
+    for(const [group,number,title,desc] of [['schedule','01','子代理调度与超时','速度、质量与额度'],['title','02','对话标题与接力','轻量总结与上下文'],['remind','03','提醒、切号与更新','及时知情，不过度打扰']]){
+      const section=overlay.querySelector(`[data-rec-group="${group}"]`);if(!section)continue;
+      section.hidden=recommendedOnlyChanged&&!diff.some(i=>i.group===group&&i.changed);
+      section.querySelector('.rec-group-grid').innerHTML=diff.filter(i=>i.group===group&&(!recommendedOnlyChanged||i.changed)).map(recommendedRow).join('')||'<p class="rec-empty">这一组没有待变更项</p>';
+    }
+    const selection=titleSummarySelection(),heavy=recommendedDraft.auto_title_enabled&&isHeavyTitleModel(selection.engine,selection.model),light=recommendedTitleModel(selection.engine);
+    overlay.querySelector('[data-rec-title-warning]').hidden=!heavy;
+    overlay.querySelector('[data-rec-title-warning]').innerHTML=heavy?(light?`当前标题模型偏重，可能超时或增加消耗。<button type="button" class="soft-btn is-sm" data-rec-light="1">一键切为可用轻模型 ${escapeHtml(light)}</button>`:'当前标题模型偏重，但此渠道没有可用轻模型。已保留原模型，不会写入半套配置。'):'';
+    overlay.querySelectorAll('[data-rec-preset]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.recPreset===recommendedPreset)));
+    overlay.querySelector('[data-rec-custom]').hidden=recommendedPreset!=='custom';overlay.querySelector('[data-rec-restore]').hidden=!readRecommendedSnapshot();
+  }
+  function setRecommendedPreset(id,render=true){
+    if(!recommendedCurrent)return;const preset=recommendedPresets[id];if(!preset)return;
+    recommendedDraft={...recommendedPresets.balanced.values,...recommendedCurrent,...preset.values};
+    // 全新用户可能没有 browser_notify 历史值；预设绝不能把安全默认覆盖成 undefined。
+    recommendedDraft.browser_notify=recommendedCurrent.browser_notify===true;
+    if(!recommendedActiveFields().some(f=>f.key==='light_title'))recommendedDraft.light_title=false;
+    recommendedPreset=id;recommendedError='';if(render)renderRecommendedBody();
+  }
+  function openOnboardingGuide() {
+    const overlay=$('onboardingOverlay');if(!overlay)return;
+    recommendedCurrent=recommendedBaseValues();recommendedOnlyChanged=false;recommendedError='';setRecommendedPreset('balanced',false);
+    onboardingReturnFocus=document.activeElement;
+    overlay.innerHTML=`<div class="onboarding-card" role="dialog" aria-modal="true" aria-labelledby="onboardingTitle" aria-describedby="onboardingDesc" tabindex="-1">
+      <header class="onboarding-head"><div class="rec-heading"><span class="onboarding-eyebrow">推荐设置 · 由你做主</span><h2 id="onboardingTitle">选一个起点，再逐项微调</h2><p id="onboardingDesc">预设只预填草稿；应用前不会写入。密码、API Key、代理与规则文件均不会自动改写。</p></div><div class="rec-head-actions"><button type="button" class="soft-btn is-sm" data-rec-restore hidden>还原上次设置</button><button type="button" class="onboarding-close" data-onboarding-close aria-label="关闭并跳过">×</button></div></header>
+      <div class="rec-preset-bar"><div class="rec-presets" role="group" aria-label="场景预设"><span class="rec-preset-slider" aria-hidden="true"></span>${Object.entries(recommendedPresets).map(([id,p])=>`<button type="button" data-rec-preset="${id}" aria-pressed="${id==='balanced'}">${p.name}${id==='balanced'?'<small>推荐</small>':''}</button>`).join('')}<span class="rec-custom" data-rec-custom hidden>自定义</span></div><p>点击仅预填，可随时修改任意单项。</p></div>
+      <div class="rec-summary-bar"><div data-rec-summary></div><button type="button" class="rec-filter" role="switch" aria-checked="false" data-rec-filter><span class="switch-thumb"></span>仅看有变化</button></div>
+      <div class="onboarding-body"><div class="rec-title-warning" data-rec-title-warning role="status" hidden></div><div class="rec-error" data-rec-error role="alert" hidden></div>
+        <section class="onboarding-section rec-section" data-rec-group="schedule"><div class="onboarding-section-head"><h3><span>01</span>子代理调度与超时</h3><small>速度、质量与额度</small></div><p>所有数值均先校验范围，再提交偏好；显式关闭也会如实保存。</p><div class="rec-group-grid"></div></section>
+        <section class="onboarding-section rec-section" data-rec-group="title"><div class="onboarding-section-head"><h3><span>02</span>对话标题与接力</h3><small>轻量总结与上下文</small></div><p>标题只在必要时切到可用轻模型；没有可用轻模型时保留当前配置。</p><div class="rec-group-grid"></div></section>
+        <section class="onboarding-section rec-section" data-rec-group="remind"><div class="onboarding-section-head"><h3><span>03</span>提醒、切号与更新</h3><small>及时知情，不过度打扰</small></div><p>系统通知遵循浏览器授权；提醒阈值通过现有提醒服务保存。</p><div class="rec-group-grid"></div></section>
+        <div class="rec-restore-confirm" data-rec-restore-confirm hidden><div><strong>还原上次设置？</strong><p>将恢复上次应用前的偏好和提醒阈值，不影响其他未涉及的设置。</p></div><button type="button" class="soft-btn is-sm" data-rec-restore-cancel>取消</button><button type="button" class="solid-btn is-sm" data-rec-restore-confirm-btn>确认还原</button></div>
+      </div><footer class="onboarding-foot"><span class="rec-foot-note">可随时从设置页重新打开</span><button type="button" class="soft-btn" data-onboarding-skip>${onboardingRecord()?'关闭':'跳过，以后再说'}</button><button type="button" class="solid-btn" data-rec-apply>应用所选设置</button></footer></div>`;
+    overlay.hidden=false;overlay.setAttribute('aria-hidden','false');document.body.classList.add('onboarding-open');renderRecommendedBody();overlay.querySelector('.onboarding-card')?.focus();
+    void apiFetch('/api/reminders/settings',{method:'GET',silent:true}).then(data=>{
+      if(!data||overlay.hidden)return;state.recommendedReminderConfig=data;
+      recommendedCurrent.long_task_threshold_min=Number.isInteger(data.long_task_threshold_min)?data.long_task_threshold_min:30;
+      recommendedCurrent.question_timeout_min=Number.isInteger(data.question_timeout_min)?data.question_timeout_min:10;
+      recommendedPreset==='custom'?renderRecommendedBody():setRecommendedPreset(recommendedPreset);
+    }).catch(error=>{if(!overlay.hidden){recommendedError={message:'读取提醒阈值失败：'+(error.message||error)+'。请检查后重试。'};renderRecommendedBody();}});
+  }
+  function recommendedValidate(){
+    for(const field of recommendedActiveFields()){
+      const value=recommendedDraft[field.key];
+      if(field.kind==='time'&&(!Number.isInteger(value)||value<field.min||value>field.max))throw Object.assign(new Error(`${field.title}需为 ${field.min}–${field.max} 的整数${field.unit}`),{key:field.key});
+      if(field.kind==='segment'&&!field.choices.some(([id])=>String(id)===String(value)))throw Object.assign(new Error(`${field.title}选项无效`),{key:field.key});
+      if(field.kind==='switch'&&typeof value!=='boolean')throw Object.assign(new Error(`${field.title}开关无效`),{key:field.key});
+    }
+  }
+  function recommendedSnapshot(){return JSON.parse(serializeRecommendedSnapshot(state.uiPrefs,{...state.pushConfig,
+    long_task_threshold_min:recommendedCurrent.long_task_threshold_min,question_timeout_min:recommendedCurrent.question_timeout_min,reminder_existed:Boolean(state.recommendedReminderConfig)}));}
+  function showRecommendedUndo(snapshot){
+    document.querySelector('.rec-undo')?.remove();clearInterval(recommendedUndoTimer);
+    const toast=document.createElement('div');toast.className='rec-undo';toast.setAttribute('role','status');
+    toast.innerHTML='<span class="rec-undo-line" aria-hidden="true"></span><div><strong>推荐设置已保存</strong><small>10 秒内可撤回本次变更</small></div><button type="button" class="soft-btn is-sm">撤回</button>';
+    document.body.appendChild(toast);const started=Date.now();
+    const timer=setInterval(()=>{const left=Math.max(0,10-Math.floor((Date.now()-started)/1000));toast.querySelector('small').textContent=left?`${left} 秒内可撤回本次变更`:'本次撤回提示已结束，仍可在设置中还原';if(!left){clearInterval(timer);toast.classList.add('is-expired');}},1000);
+    recommendedUndoTimer=timer;setTimeout(()=>{if(recommendedUndoTimer===timer)toast.remove();},10500);
+    toast.querySelector('button').onclick=()=>{void restoreRecommendedSnapshot(snapshot);};
+  }
+  async function restoreRecommendedSnapshot(snapshot){
+    if(!snapshot||recommendedBusy)return false;recommendedBusy=true;renderRecommendedBody();
+    const {patch,remove_keys}=recommendedRestoreDiff(snapshot,state.uiPrefs),result=await saveUiPrefsNow(patch,{remove_keys});
+    let error=result.ok?'':'偏好还原失败：'+result.error;const push=snapshot.push_config||{};
+    if(result.ok&&Number.isInteger(push.long_task_threshold_min)&&Number.isInteger(push.question_timeout_min)){
+      try{const saved=await apiFetch('/api/reminders/settings',{method:'POST',silent:true,body:JSON.stringify({long_task_threshold_min:push.long_task_threshold_min,question_timeout_min:push.question_timeout_min})});if(!saved||saved.ok===false)throw new Error(saved?.error||'响应无效');state.recommendedReminderConfig=saved;}catch(err){error='提醒阈值还原失败：'+(err.message||err);}
+    }
+    recommendedBusy=false;recommendedError=error?{message:error}:'';
+    if(error){renderRecommendedBody();showToast(error);return false;}
+    recommendedCurrent=recommendedBaseValues();setRecommendedPreset(recommendedPreset);document.querySelector('.rec-undo')?.remove();closeOnboardingGuide('done');showToast('已还原到上次应用前的状态');
+    if(typeof openSettingsSheet==='function'&&$('settingsPane')&&!$('settingsPane').hidden)openSettingsSheet('general');return true;
+  }
+  async function applyOnboardingGuide() {
+    const overlay=$('onboardingOverlay');if(!overlay||recommendedBusy||!recommendedDraft)return;
+    recommendedBusy=true;recommendedError='';renderRecommendedBody();
+    try{
+      recommendedValidate();const snapshot=recommendedSnapshot();
+      try{localStorage.setItem(RECOMMENDED_SNAPSHOT_KEY,JSON.stringify(snapshot));}catch(_){throw new Error('无法保存还原快照，请检查浏览器存储空间');}
+      const patch={},reminders={},diff=recommendedDiff();
+      for(const field of recommendedActiveFields()){
+        const value=recommendedDraft[field.key];if(!diff.find(i=>i.key===field.key)?.changed)continue;
+        if(field.key==='long_task_threshold_min'||field.key==='question_timeout_min')reminders[field.key]=value;else if(field.key!=='light_title')patch[field.key]=value;
+      }
+      // 通知授权必须由点击手势同步发起，且在任何网络 await 之前。
+      if(patch.browser_notify===true&&recommendedCurrent.browser_notify===false){
+        await toggleInboxNotify();if(state.uiPrefs.browser_notify!==true)throw Object.assign(new Error('系统通知未开启：请允许通知权限，或关闭该项后重试'),{key:'browser_notify'});
+      }
+      if(Object.keys(reminders).length){
+        const saved=await apiFetch('/api/reminders/settings',{method:'POST',silent:true,body:JSON.stringify(reminders)});if(!saved||saved.ok===false)throw new Error(saved?.error||saved?.detail||'提醒阈值保存失败');state.recommendedReminderConfig=saved;
+      }
+      if(Object.keys(patch).length){
+        const selection=titleSummarySelection(),heavy=isHeavyTitleModel(selection.engine,selection.model);
+        if(patch.auto_title_enabled&&recommendedDraft.light_title&&heavy){const model=recommendedTitleModel(selection.engine);if(model)Object.assign(patch,{auto_title_engine:selection.engine,auto_title_model:model});}
+        const result=await saveUiPrefsNow(patch);if(!result.ok)throw Object.assign(new Error('偏好保存失败：'+result.error),{key:patch.browser_notify===false?'browser_notify':''});
+      }
+      recommendedBusy=false;closeOnboardingGuide('done');showRecommendedUndo(snapshot);
+      if(typeof openSettingsSheet==='function'&&$('settingsPane')&&!$('settingsPane').hidden)openSettingsSheet('general');
+    }catch(error){recommendedBusy=false;recommendedError={key:error.key||'',message:(error.message||String(error))+'；已保留草稿，可修正后重试。'};renderRecommendedBody();}
+  }
+  function bindOnboardingGuide() {
+    const overlay=$('onboardingOverlay');if(!overlay)return;
+    overlay.addEventListener('click',event=>{
+      const button=event.target.closest('button');if(!button)return;
+      if(button.dataset.recPreset){setRecommendedPreset(button.dataset.recPreset);return;}
+      if(button.hasAttribute('data-rec-filter')){recommendedOnlyChanged=!recommendedOnlyChanged;renderRecommendedBody();return;}
+      if(button.hasAttribute('data-rec-light')){recommendedDraft.light_title=true;recommendedPreset='custom';renderRecommendedBody();return;}
+      if(button.dataset.recKey&&!recommendedBusy){
+        const key=button.dataset.recKey,raw=button.dataset.recValue;
+        recommendedDraft[key]=raw===undefined?!recommendedDraft[key]:raw==='true'?true:raw==='false'?false:/^\d+$/.test(raw)?Number(raw):raw;
+        recommendedPreset=recommendedMatchedPreset();recommendedError='';renderRecommendedBody();return;
+      }
+      if(button.hasAttribute('data-rec-restore')){overlay.querySelector('[data-rec-restore-confirm]').hidden=false;overlay.querySelector('[data-rec-restore-confirm]').scrollIntoView({block:'nearest'});return;}
+      if(button.hasAttribute('data-rec-restore-cancel')){overlay.querySelector('[data-rec-restore-confirm]').hidden=true;return;}
+      if(button.hasAttribute('data-rec-restore-confirm-btn')){const snapshot=readRecommendedSnapshot();if(snapshot)void restoreRecommendedSnapshot(snapshot);return;}
+      if(button.hasAttribute('data-onboarding-restore')){openOnboardingGuide();overlay.querySelector('[data-rec-restore-confirm]').hidden=false;return;}
+      if(button.hasAttribute('data-rec-apply')){void applyOnboardingGuide();return;}
+      if(event.target===overlay||button.hasAttribute('data-onboarding-skip')||button.hasAttribute('data-onboarding-close')){closeOnboardingGuide('skipped');return;}
+    });
+    overlay.addEventListener('input',event=>{
+      const input=event.target.closest('[data-rec-number]');if(!input||recommendedBusy)return;
+      const field=recommendedFields.find(i=>i.key===input.dataset.recNumber);if(!field)return;
+      const raw=input.value.trim(),value=raw===''?NaN:Number(raw),invalid=!Number.isInteger(value)||value<field.min||value>field.max;
+      recommendedDraft[field.key]=value;recommendedPreset=recommendedMatchedPreset();recommendedError='';input.setAttribute('aria-invalid',String(invalid));
+      const item=recommendedDiff().find(i=>i.key===field.key),row=input.closest('[data-rec-row]');row?.classList.toggle('has-error',invalid);
+      const target=row?.querySelector('.rec-target');if(target&&item)target.textContent=recommendedFormatValue(field,value);
+      const diff=recommendedDiff(),changed=diff.filter(i=>i.changed).length,optimal=diff.filter(i=>!i.changed&&i.optimal).length;
+      overlay.querySelector('[data-rec-summary]').innerHTML=`<span><strong>${changed}</strong> 项将变更 · <strong>${optimal}</strong> 项已最优</span><span class="rec-summary-note">仅预填，点击应用才写入</span>`;
+      overlay.querySelector('[data-rec-apply]').disabled=!changed;overlay.querySelector('[data-rec-apply]').textContent=`应用所选设置（${changed} 项）`;
+      overlay.querySelectorAll('[data-rec-preset]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.recPreset===recommendedPreset)));overlay.querySelector('[data-rec-custom]').hidden=recommendedPreset!=='custom';
+    });
+    document.addEventListener('keydown',event=>{
+      if(overlay.hidden)return;if(event.key==='Escape'&&!recommendedBusy){event.preventDefault();event.stopImmediatePropagation();closeOnboardingGuide('skipped');return;}
+      if(event.key!=='Tab')return;const focusable=[...overlay.querySelectorAll('button:not(:disabled),input:not(:disabled),[tabindex="0"]')].filter(e=>!e.closest('[hidden]'));if(!focusable.length)return;
+      const first=focusable[0],last=focusable.at(-1);
+      if(event.shiftKey&&(document.activeElement===first||document.activeElement===overlay.querySelector('.onboarding-card'))){event.preventDefault();last.focus();}
+      else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+    },true);
+  }
+
+  function titleHeavyNotice() {
+    if(!state.uiPrefs.auto_title_enabled) return '';
+    const {engine,model}=titleSummarySelection();
+    if(!isHeavyTitleModel(engine,model)) return '';
+    const recommended=recommendedTitleModel(engine);
+    return `<div class="title-heavy-notice" role="status"><div><strong>当前总结模型偏重</strong><p>高思考 / 慢速模型容易触发标题任务的 25 秒超时，也会消耗更多额度。建议改用轻模型；不会自动修改你的配置。</p>${recommended?`<small>推荐：${escapeHtml(recommended)}</small>`:''}</div>${recommended?'<button type="button" class="soft-btn" id="useRecommendedTitleModelBtn">一键切为推荐轻模型</button>':''}</div>`;
   }
   function titleEngineSelectOptions() {
     const options = titleSummaryEngineOptions(), current = state.uiPrefs.auto_title_engine;
@@ -2325,11 +2586,12 @@
         if(prefKey){
           const enabled=button.dataset.value==='true';
           saveUiPrefs({[prefKey]:enabled});
-          // 保留当前打开的页签；账号偏好位于模型与账号页，切换后不跳回通用设置。
+          // 保留当前打开的页签；自动切号开关位于模型与账号页，切换后不跳回通用设置。
           const curTab=$('settingsPane')?.dataset.tab||'general';
           openSettingsSheet(curTab);
           markSettingsSavedFlash('已即时保存');
-          if(prefKey==='prefer_expiring_credits')showToast(enabled?'已开启即将到期积分优先':'已关闭即将到期积分优先',1600);
+          if(prefKey==='auto_switch_account')showToast(enabled?'已开启额度用尽自动切号':'已关闭额度用尽自动切号',1600);
+          else if(prefKey==='prefer_expiring_credits')showToast(enabled?'已开启即将到期积分优先':'已关闭即将到期积分优先',1600);
         }
         return;
       }
@@ -2548,13 +2810,13 @@
     const methods=engine!=='glm'&&(supportsKey||supportsGateway)
       ? `<div class="setting-seg" role="group" aria-label="接入方式">${[['official','官方登录'],['key','API Key / 网关接入']].map(([value,label])=>`<button type="button" data-account-mode="${value}" aria-pressed="${method===value}">${label}</button>`).join('')}</div>` : '';
     const add=`<form id="accountAddForm" class="custom-form-box"><label class="field-label" for="accountLabel">新账号备注</label><div class="inline-form-row"><input id="accountLabel" name="account_label" class="clean-input" maxlength="48" required placeholder="例如：工作账号" autocomplete="off"><button type="submit" class="solid-btn">${method==='key'?'+ 添加并配置 Key':'+ 添加账号'}</button></div></form>`;
-    // 账号提示与模型与账号页偏好同源，避免旧键残留导致状态不一致。
-    let accountNote='手动切换账号仅对工作台的新任务生效。';
-    // 积分制引擎（如 WorkBuddy）开启到期优先时，补充即将到期积分说明。
+    // 自动切号提示与模型与账号页开关同源，避免旧键残留导致状态不一致。
+    let accountNote=state.uiPrefs.auto_switch_account!==false?'已开启额度用尽自动切号；手动切换账号仅对工作台的新任务生效。':'切换账号仅对工作台的新任务生效。';
+    // 积分制引擎（如 WorkBuddy）且两个开关均开启时，补充即将到期积分优先说明。
     const acctCards=state.accountQuotas?.[engine]?.accounts||[];
     const creditsEngine=engine==='workbuddy'||acctCards.some(a=>a&&a.display_mode==='credits');
-    if(creditsEngine&&state.uiPrefs.prefer_expiring_credits!==false){
-      accountNote+=' 同站点优先消耗即将到期积分。';
+    if(creditsEngine&&state.uiPrefs.auto_switch_account!==false&&state.uiPrefs.prefer_expiring_credits!==false){
+      accountNote=accountNote.replace('已开启额度用尽自动切号','已开启额度用尽自动切号（同站点优先消耗即将到期积分）');
     }
     pane.querySelector('.settings-pane-body').innerHTML=`<section id="accountPanel" class="account-panel" data-engine="${escapeHtml(engine)}" data-mode="${method}">${methods}
       <div class="account-note-bar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><p class="quota-note" style="margin:0">${engine==='glm'?'智谱使用专属 API Key，无需终端登录。 ':''}${accountNote}</p>${accountQuotaButton(engine, '↻ 刷新各号限额', true)}</div>
@@ -2880,7 +3142,7 @@
     const cached=previousSpec && (catalog?{...previousSpec,...catalog,logged_in:true,
       gateway_binding:{...binding,account_id:group.active},default_exit:binding.default_exit || previousSpec.default_exit}
       :nativeAccountCatalogs.get(engine));
-    // 账号切换严格保留用户当前选中的模型与思考深度，避免新账号目录差异触发重置。
+    // 自动切号严格保留用户当前选中的模型与思考深度，避免新账号目录差异触发重置。
     const keepModel=preserveModel && state.selectedEngine===engine ? state.selectedModel : null;
     const keepEffort=state.selectedEffort;
     const applyResult=(res,options)=>{
@@ -2945,12 +3207,12 @@
              <button type="button" class="soft-btn is-sm" id="refreshAuthBtn">刷新状态</button>
            </div>
          </div>`;
-    // 积分到期优先放在账号列表上方，沿用通用设置的开关形态保持一致。
-    const creditPreference=`<div class="setting-group">${settingToggle('积分到期优先','prefer_expiring_credits',state.uiPrefs.prefer_expiring_credits!==false,'多账号积分制渠道（如 WorkBuddy）手动切换账号时，优先切到同站点最早到期且有余分的账号','data-pref-toggle')}</div>`;
+    // 自动切号开关放在账号列表上方，沿用通用设置的开关形态保持一致。
+    const autoSwitch=`<div class="setting-group">${settingToggle('额度用尽自动切号','auto_switch_account',state.uiPrefs.auto_switch_account!==false,'当前账号额度用完时，自动切到同渠道其他有额度的已登录账号并按原模型继续','data-pref-toggle')}${settingToggle('积分制优先消耗即将到期账号','prefer_expiring_credits',state.uiPrefs.prefer_expiring_credits!==false,'多账号积分制渠道（如 WorkBuddy）在发消息、自动切号或快捷切号时，优先切到同站点最早到期且有余分的账号','data-pref-toggle')}</div>`;
     const listHtml = mainRows
       ? `<div class="option-list">${mainRows}</div>${unauthFold}`
       : '<div class="quota-note">当前本机未检测到已安装的内置 CLI，可前往「扩展与自动化 → CLI 发现与内置 Agent」扫描或启用内置 Agent。</div>';
-    return `${header}${creditPreference}${listHtml}`;
+    return `${header}${autoSwitch}${listHtml}`;
   }
 
   function securityContent() {

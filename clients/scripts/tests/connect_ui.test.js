@@ -52,7 +52,8 @@ const elementIds = [
   'page-error-text', 'native-version', 'update-banner', 'update-title', 'update-notes',
   'update-error', 'update-manual', 'update-install', 'update-progress',
   'update-progress-bar', 'check-update', 'empty', 'restore-defaults', 'editor-title',
-  'close-editor', 'cancel-edit', 'servers-title', 'update-dismiss', 'close-page-error'
+  'close-editor', 'cancel-edit', 'servers-title', 'update-dismiss', 'close-page-error',
+  'beta-updates', 'update-meta'
 ];
 
 function createHarness(options = {}) {
@@ -114,7 +115,7 @@ function createHarness(options = {}) {
     fetch(input) {
       const value = typeof input === 'string' ? input : (input && input.url) || '';
       if (/\/api\/health(?:[?#]|$)/.test(value)) healthRequests.push(value);
-      return Promise.resolve({ ok: false, status: 503 });
+      return Promise.resolve({ ok: options.healthOk === true, status: options.healthOk === true ? 200 : 503 });
     },
     setTimeout,
     clearTimeout,
@@ -124,6 +125,44 @@ function createHarness(options = {}) {
 
   return { elements, heading, subtitle, calls, healthRequests, storage, window };
 }
+
+test('更新说明保留全部多行内容且强制更新隐藏关闭按钮', async () => {
+  const harness = createHarness({ native: false });
+  await flush();
+  const notes = Array.from({ length: 30 }, (_, index) => '第 ' + (index + 1) + ' 条完整更新说明').join('\n');
+  harness.window.__tailaiNativeEvent('shell-update', {
+    status: 'ready', available: true, version: '1.2.0-beta.2', channel: 'beta',
+    notes, notes_lines: notes.split('\n'), size: 12345678, force_update: true
+  });
+  assert.equal(harness.elements['update-notes'].innerHTML.includes('第 30 条完整更新说明'), true);
+  assert.equal((harness.elements['update-notes'].innerHTML.match(/update-note-line/g) || []).length, 30);
+  assert.equal(harness.elements['update-meta'].innerHTML.includes('测试版'), true);
+  assert.equal(harness.elements['update-meta'].innerHTML.includes('11.8 MB'), true);
+  assert.equal(harness.elements['update-dismiss'].hidden, true);
+});
+
+test('自动检查固定正式版，手动检查才遵循测试版开关', async () => {
+  const server = { id: 'srv-1', name: '测试服', url: 'https://hub.example.com' };
+  const harness = createHarness({
+    healthOk: true,
+    config: { servers: [server], activeServerId: server.id, theme: 'system' }
+  });
+  const checks = [];
+  harness.window.TailAINative = {
+    platform: 'android', version: '1.1.1', capabilities: { updater: true },
+    checkShellUpdate(url, channel) {
+      checks.push({ url, channel });
+      return Promise.resolve({ status: 'up-to-date', available: false, version: '1.1.1' });
+    }
+  };
+  await flush();
+  assert.deepEqual(checks.map((item) => item.channel), ['stable']);
+  harness.elements['beta-updates'].checked = true;
+  await harness.elements['beta-updates'].dispatch('change');
+  await harness.elements['check-update'].dispatch('click');
+  assert.deepEqual(checks.map((item) => item.channel), ['stable', 'beta']);
+  assert.equal(harness.storage.get('tailai.beta-updates.v1'), 'true');
+});
 
 async function flush() {
   for (let index = 0; index < 12; index += 1) await Promise.resolve();

@@ -506,7 +506,7 @@
   function resolveEffectiveExit() {
     let tid = state.selectedExit;
     if (!tid || tid === 'auto') {
-      tid = getEngineSpec(state.selectedEngine).default_exit || 'oracle_sg';
+      tid = getEngineSpec(state.selectedEngine).default_exit || 'direct';
     }
     return state.exits.find((x) => x.id === tid) || state.exits[0];
   }
@@ -1362,8 +1362,10 @@
     const tail=messages.at(-1);
     let liveMsg=null;
     if(tail?.role==='assistant' && tail.status==='streaming'){
-      const phaseKey=tail._livePhase || tail.stage_metrics?.current_phase || (tail.content?'answer':tail.thinking?'thinking':((tail.tool_events||[]).length?'tools':'connecting'));
-      const labels={connecting:'连接中',thinking:'思考中',tools:'工具执行',answer:'生成中'};
+      const activeThread=state.activeThread?.id===state.activeThreadId?state.activeThread:state.threads?.find(item=>item.id===state.activeThreadId);
+      const awaitingInput=Boolean(!state.activePcSessionId&&(activeThread?.awaiting_input||activeThread?.pending_question));
+      const phaseKey=awaitingInput?'awaiting':tail._livePhase || tail.stage_metrics?.current_phase || (tail.content?'answer':tail.thinking?'thinking':((tail.tool_events||[]).length?'tools':'connecting'));
+      const labels={connecting:'连接中',thinking:'思考中',tools:'工具执行',answer:'生成中',awaiting:'待回答'};
       const elapsedMs=Number.isFinite(tail._liveElapsedMs)?tail._liveElapsedMs
         :(positive(tail.created_at)?Date.now()-tail.created_at*1000:0);
       liveMsg={phase:labels[phaseKey]||'运行中',phaseKey,liveSec:Math.max(0,Math.round(elapsedMs/1000)),
@@ -1693,7 +1695,7 @@
       ? '正在转入云端…'
       : (pcRunning ? '立即转云端继续 (A)' : '立即云端接力 (A)');
     btnA.title = pcRunning
-      ? '立即停止本机运行并转至甲骨文云端接着执行'
+      ? '立即停止本机运行并转至云端接着执行'
       : '立即导入当前本机会话并跳转云端（若末尾为未回复消息将自动接着跑）';
     btnB.classList.toggle('is-mode-b', true);
     btnB.classList.toggle('is-active', state.pcTargetMode === 'B');
@@ -1755,11 +1757,30 @@
     clearRowUnread(id, true);
   }
 
+  function activeConversationTitle() {
+    if (state.activePcSessionId) {
+      const session = state.activePcSession?.id === state.activePcSessionId ? state.activePcSession
+        : state.pcSessions.find(row => row.id === state.activePcSessionId);
+      return cleanSessionTitle(session?.title || session?.name || state.activeThread?.title);
+    }
+    const thread = state.activeThread?.id === state.activeThreadId ? state.activeThread
+      : state.threads.find(row => row.id === state.activeThreadId);
+    return cleanSessionTitle(thread?.title);
+  }
+
+  function syncDocumentTitle() {
+    if (typeof document === 'undefined') return;
+    // 空白画布与无标题会话都有明确语义，绝不把内部 thread_id 当作标题暴露。
+    const blank = !state.activeThreadId && !state.activePcSessionId;
+    document.title = blank ? '新对话 · CrewDeck' : activeConversationTitle() + ' · CrewDeck';
+  }
+
   function syncThreadHeaderTitle() {
-    const id = state.activeThreadId;
-    const thread = id && !state.activePcSessionId && (state.activeThread || state.threads.find(row => row.id === id));
+    syncDocumentTitle();
+    const blank = !state.activeThreadId && !state.activePcSessionId;
+    const title = blank ? '' : activeConversationTitle();
     let label = $('activeThreadTitle');
-    if (!thread?.title) {
+    if (!title) {
       if (label) label.hidden = true;
       return;
     }
@@ -1769,7 +1790,7 @@
       $('workspaceBtn').after(label);
     }
     label.hidden = false;
-    if (label.title !== thread.title) label.textContent = label.title = thread.title;
+    if (label.title !== title) label.textContent = label.title = title;
   }
 
   function applyUpdatedThreadTitle(thread) {
@@ -1794,6 +1815,18 @@
       if (titleNode) titleNode.textContent = display;
     } else if (!row && state.sideScope === 'cloud') renderThreads(new Set([id]));
     if ($('historyRegenTitle')?.parentElement.dataset.titleThread === id) $('sheetTitle').textContent = title;
+    // 标题是跨视图共享数据：看板、引用芯片、概览、收件箱和分支同步失效重绘。
+    window.MultiChatBoard?.refreshThreadTitle?.(id);
+    for (const quote of state.quotes) if (quote.threadId === id) quote.title = title;
+    renderQuoteTray();
+    const remote = inboxRemote?.get(id);
+    if (remote) { remote.title = title; if (!$('sheetOverlay')?.hidden && $('inboxPanel')) paintInbox(false); }
+    refreshOverview();
+    if (side?.thread?.id === id) {
+      side.thread.title = title;
+      const branchTitle = $('branchTitle');
+      if (branchTitle) branchTitle.textContent = title;
+    }
   }
 
   const titleApiModels = ['gpt-6-luna','gpt-5.6-luna','gpt-5.4-nano','gpt-4.1-nano','gpt-4o-mini','gpt-5.4-mini'];
@@ -1888,6 +1921,25 @@
     if (savedModel) ids.add(savedModel);
     return [['','使用渠道推荐模型'], ...[...ids].map(id => [id, id +
       (id === 'gpt-6-luna' ? ' · 推荐 · 极低价' : id === 'hy4flash-free' ? ' · 0× 免费' : '')])];
+  }
+
+  function isHeavyTitleModel(engine, model) {
+    const id = String(model || '').toLowerCase();
+    if (!id) return false;
+    // 高思考强度与慢速旗舰模型不适合 25 秒超时的后台标题任务。
+    return /xhigh|max|opus|gpt-6\.2|hydrogen|neon|carbon/i.test(id)
+      || (engine === 'agy' && /(?:^|[-_])(?:high|max)(?:$|[-_])/i.test(id));
+  }
+
+  function recommendedTitleModel(engine = state.uiPrefs.auto_title_engine) {
+    if (engine === 'agy') return titleCliRecommendedModels('agy')?.[0] || 'gemini-2.5-flash';
+    if (engine === 'local') return titleLocalModelsList()[0]?.[0] || '';
+    if (titleCliModels[engine]) return titleCliRecommendedModels(engine)?.[0] || '';
+    const provider = state.customProviders.find(item => item.id === engine && item.has_key);
+    const catalog = [...(provider?.models || []), provider?.default_model || '']
+      .filter(id => id && !/^gpt-image-/i.test(id));
+    return ['gpt-5.4-nano', 'gpt-6-luna', 'gpt-4.1-nano', 'gpt-4o-mini']
+      .find(id => catalog.includes(id)) || titleSummaryModelOptions(engine, '')[1]?.[0] || '';
   }
 
   function titleSummarySelection() {
@@ -2053,14 +2105,14 @@
       return;
     }
     if(msg.type==='engine_account_changed'){
-      // 后端账号切换时带标记：保留当前模型，并给一条说明来源与目标的轻提示。
+      // 后端额度触顶自动切号时带标记：保留当前模型，并给一条说明来源与目标的轻提示。
       accountChanged(msg.engine,msg.group,{preserveModel:Boolean(msg.preserve_model||msg.auto_switched)});
       if(msg.auto_switched){
-        // 积分制因即将到期而优先消耗时使用专门文案；其余触发条件使用通用说明。
+        // 积分制因即将到期而优先消耗时使用专门文案；其余触发条件维持原额度用尽说明。
         if(msg.trigger==='expiring_credits'){
-          showToast(`${cleanEngineTitle(msg.engine)}优先消耗即将到期积分，已切换至「${msg.to_label||msg.to_account||'备用账号'}」按原模型继续`);
+          showToast(`${cleanEngineTitle(msg.engine)}优先消耗即将到期积分，已自动切至「${msg.to_label||msg.to_account||'备用账号'}」按原模型继续`);
         }else{
-          showToast(`${cleanEngineTitle(msg.engine)}已由「${msg.from_label||msg.from_account||'原账号'}」切换至「${msg.to_label||msg.to_account||'备用账号'}」按原模型继续`);
+          showToast(`${cleanEngineTitle(msg.engine)}「${msg.from_label||msg.from_account||'原账号'}」额度已用完，已自动切至「${msg.to_label||msg.to_account||'备用账号'}」按原模型继续`);
         }
       }
       return;
@@ -3515,7 +3567,8 @@
   }
   function runText(key,start) {
     const progress=state.liveProgress.get(key);
-    const phase=({thinking:'思考中',tools:'工具执行中',answer:'回复中',connecting:'连接中'})[progress?.phase]||'运行中';
+    const thread=state.activeThread?.id===key?state.activeThread:state.threads?.find(item=>item.id===key);
+    const phase=(thread?.awaiting_input||thread?.pending_question)?'待回答':({thinking:'思考中',tools:'工具执行中',answer:'回复中',connecting:'连接中',awaiting:'待回答'})[progress?.phase]||'运行中';
     return phase+' · '+fmtDuration(Date.now()-(progress?.startedAtMs||start||Date.now()))+(progress?.tokens?' · ≈ '+fmtTokens(progress.tokens)+' tok':'');
   }
   // 运行计时就地刷新：存在专用文案节点时只刷文案，保留胶囊内呼吸点与引擎微标等固定前置指示。
@@ -3647,6 +3700,182 @@
     try { return String(relay.renderSidebarBadge(item) || ''); }
     catch (_) { return ''; }
   }
+  // 接力弹窗与等待横条共用的只读模型目录：只收集快照，不提交模型选择、不切换账号、不写全局偏好。
+  function buildWaitRelayHooks() {
+    const text = value => value == null ? '' : String(value);
+    const modelLevelSuffix = /(?:[-_\s]+|\s*\()(minimal|low|medium|high|xhigh|max)\)?$/i;
+    const cleanAgyModelName = value => text(value).replace(modelLevelSuffix, '').trim();
+    const invoke = (fn, ...args) => typeof fn === 'function' ? fn(...args) : undefined;
+    const relayEngines = () => {
+      const list = invoke(nativeCliEngines);
+      return Array.isArray(list) ? list : (Array.isArray(state.engines) ? state.engines : []);
+    };
+    const engineTitle = engine => text(invoke(cleanEngineTitle, engine)) || text(engine) || 'AGY';
+    const accountGroup = engine => invoke(engineGroup, engine) || { active: '', items: [] };
+    const accountBinding = (engine, account) => invoke(gatewayAccountBinding, engine, account);
+    const accountTitle = (engine, account) => text(invoke(accountName, engine, account)) || text(account);
+    const accountRows = engine => {
+      const group = accountGroup(engine);
+      const items = Array.isArray(group.items) ? group.items : [];
+      return {
+        active: text(group.active),
+        items: items.map(item => ({
+          id: text(item?.id),
+          label: accountTitle(engine, item?.id) || text(item?.name) || text(item?.id),
+          active: text(group.active) === text(item?.id),
+          gateway_bound: Boolean(accountBinding(engine, item?.id)),
+        })),
+      };
+    };
+    const engineSpec = (engine, account = '') => {
+      // 异构网关账号必须按账号目录取模型；自动态也按当前生效账号展示可用目录。
+      const scoped = account ? invoke(subagentAccountSpec, engine, account) : null;
+      const spec = scoped || invoke(getEngineSpec, engine) || relayEngines().find(row => row.id === engine);
+      return spec && typeof spec === 'object' ? spec : { id: engine, preset_models: [] };
+    };
+    const effortRows = (engine, spec) => {
+      // AGY 的思考档位内嵌在模型 ID 中；不支持独立思考的引擎不虚构档位。
+      if (text(engine).toLowerCase() === 'agy' || spec?.supports_effort === false) return [];
+      if (!Array.isArray(spec?.efforts) || !spec.efforts.length) return [];
+      const source = spec.efforts;
+      const seen = new Set();
+      return source.map(value => text(value)).filter(value => {
+        if (seen.has(value)) return false;
+        seen.add(value);
+        return true;
+      }).map(value => ({ value, label: text(invoke(depthName, value)) || (value ? value : '默认') }));
+    };
+    const groupedModels = (engine, spec) => {
+      const models = (Array.isArray(spec?.preset_models) ? spec.preset_models : [])
+        .filter(model => model && (model.id || model.model)).map(model => ({ ...model, id: text(model.id || model.model) }));
+      const grouped = invoke(groupEngineModels, engine, models, spec);
+      const rows = Array.isArray(grouped) ? grouped : models.map(model => ({
+        id: model.id, label: text(model.label) || model.id, options: [{ id: model.id, level: '' }], rate: '',
+      }));
+      return rows.map(group => {
+        const options = Array.isArray(group?.options) && group.options.length
+          ? group.options : [{ id: group?.id || '', level: '' }];
+        const rate = text(group?.rate) || text(invoke(modelRateSuffix, engine, models.find(model => model.id === group?.id))).replace(/^ · /, '');
+        // 空 levels 表示单模型；只有真正的 AGY 内嵌多档位分组才展开备选。
+        const multiLevel = group?.grouped === true && options.length > 1;
+        return {
+          id: multiLevel ? text(group?.id).replace(depthSuffix, '') : text(group?.id),
+          label: text(engine).toLowerCase() === 'agy'
+            ? cleanAgyModelName(invoke(cleanModelName, text(group?.label) || group?.id))
+            : text(invoke(cleanModelName, text(group?.label) || group?.id)) || text(group?.id),
+          rateSuffix: rate,
+          singleModelId: multiLevel ? '' : text(group?.id),
+          levels: multiLevel ? options.map(option => ({
+            id: text(option?.id || group?.id),
+            label: text(invoke(depthName, option?.level)) || (option?.level ? text(option.level) : '默认'),
+            effort: text(option?.level),
+            rateSuffix: rate,
+          })) : [],
+        };
+      });
+    };
+    const modelInfo = (engine, model, effort, accountMode, account) => {
+      const group = accountGroup(engine);
+      const fixed = text(accountMode) === 'fixed';
+      const effectiveAccount = fixed ? text(account) : text(group.active);
+      const spec = engineSpec(engine, effectiveAccount);
+      const modelId = text(model);
+      const isAgy = text(engine).toLowerCase() === 'agy';
+      const embeddedEffort = isAgy && typeof depthSuffix !== 'undefined'
+        ? text(modelId.match(depthSuffix)?.[1]).toLowerCase() : '';
+      const effectiveEffort = text(effort) || embeddedEffort;
+      const found = (Array.isArray(spec?.preset_models) ? spec.preset_models : []).find(row => text(row?.id) === modelId);
+      let modelLabel = text(found?.label) || modelId || text(spec?.default_model) || '默认模型';
+      modelLabel = text(invoke(cleanModelName, modelLabel)) || modelLabel;
+      if (isAgy) modelLabel = cleanAgyModelName(modelLabel);
+      modelLabel += text(invoke(modelRateSuffix, engine, found));
+      const accountBadge = fixed && text(account) ? '锁定 · ' + accountTitle(engine, account) : '';
+      const engineLabel = engineTitle(engine);
+      const effortLabel = text(invoke(depthName, effectiveEffort));
+      const summary = [engineLabel, modelLabel, effortLabel].filter(Boolean).join(' · ');
+      const compact = [engineLabel, modelLabel].filter(Boolean).join(' · ');
+      return {
+        summary,
+        compact,
+        engineLabel,
+        modelLabel,
+        effortLabel,
+        accountBadge,
+      };
+    };
+    return {
+      getThreads: () => state.threads,
+      onToast: (textValue, type) => invoke(showToast, textValue, type),
+      getModelCatalog: () => ({
+        engines: relayEngines().filter(engine => engine && engine.id).map(engine => {
+          const spec = engineSpec(engine.id);
+          const accounts = accountRows(engine.id);
+          const efforts = effortRows(engine.id, spec);
+          return {
+            id: text(engine.id),
+            label: engineTitle(engine.id),
+            logged_in: engine.logged_in === true,
+            default_model: text(spec?.default_model || engine.default_model),
+            supports_effort: efforts.length > 0,
+            efforts,
+            accounts: accounts.items,
+            active_account: accounts.active,
+          };
+        }),
+        currentChoice: {
+          engine: state.selectedEngine || 'agy',
+          model: state.selectedModel || '',
+          reasoning_effort: state.selectedEffort || '',
+          preferred_account_mode: state.selectedAccountMode || '',
+          preferred_account: state.selectedAccountMode === 'fixed' ? (state.selectedAccount || '') : '',
+        },
+      }),
+      getEngineModels: ({ engine, account_mode, account } = {}) => {
+        const engineId = text(engine) || state.selectedEngine || 'agy';
+        const group = accountGroup(engineId);
+        const fixed = text(account_mode) === 'fixed';
+        const selectedAccount = fixed ? text(account) : '';
+        const effectiveAccount = selectedAccount || text(group.active) || text(group.items?.[0]?.id);
+        const spec = engineSpec(engineId, effectiveAccount);
+        const binding = accountBinding(engineId, effectiveAccount);
+        return {
+          groups: groupedModels(engineId, spec),
+          efforts: effortRows(engineId, spec),
+          default_model: text(spec?.default_model),
+          default_effort: text(spec?.default_effort),
+          accounts: accountRows(engineId).items,
+          active_account: text(group.active),
+          account_hint: binding
+            ? `已锁定账号：${accountTitle(engineId, effectiveAccount)}；模型目录按该网关账号过滤。`
+            : `自动选号：模型目录按当前账号「${accountTitle(engineId, effectiveAccount) || '默认'}」展示，接力执行时仍按自动策略选号。`,
+        };
+      },
+      formatModelChoice: choice => modelInfo(
+        text(choice?.engine) || state.selectedEngine || 'agy',
+        text(choice?.model), text(choice?.reasoning_effort),
+        text(choice?.preferred_account_mode), text(choice?.preferred_account),
+      ),
+      onTargetThreadUpdated: targetThread => {
+        if (!targetThread || typeof targetThread !== 'object') return;
+        const targetId = text(targetThread.id);
+        if (!targetId) return;
+        const fields = ['preferred_engine', 'preferred_model', 'preferred_effort', 'preferred_account_mode', 'preferred_account'];
+        const row = (Array.isArray(state.threads) ? state.threads : []).find(item => item && text(item.id) === targetId);
+        for (const field of fields) {
+          if (!(field in targetThread)) continue;
+          if (row) row[field] = targetThread[field];
+          if (state.activeThread && text(state.activeThread.id) === targetId) state.activeThread[field] = targetThread[field];
+        }
+        // 仅刷新当前会话底栏；restoreComposerChoice 的 notify=false，且绝不回写 uiPrefs。
+        if (text(state.activeThreadId) !== targetId) return;
+        const accountMode = text(targetThread.preferred_account_mode);
+        const account = accountMode === 'fixed' ? text(targetThread.preferred_account) : '';
+        invoke(restoreComposerChoice, text(targetThread.preferred_engine) || state.selectedEngine || 'agy',
+          text(targetThread.preferred_model), text(targetThread.preferred_effort), false, accountMode, account);
+        invoke(syncControlsUI);
+      },
+    };
+  }
   // 等待横条停靠宿主：优先取 index.html 静态 #waitRelayTray；测试桩或旧 DOM 缺失该节点时，
   // 在 .composer-island 内 #queueTray 正上方动态兜底插入同结构节点。
   function ensureWaitRelayTrayHost() {
@@ -3698,12 +3927,16 @@
         apiFetch,
         showToast,
         getThreads: () => state.threads,
+        onToast: (text, type) => showToast(text, type),
+        hooks: buildWaitRelayHooks(),
         onRefresh: () => { renderThreads(); syncControlsUI(); },
         // 接力被编辑/取消/立即触发后立即同步内存态：优先走模块统一入口 applySavedRelayToState，
         // 模块未提供时手动清/写 state.threads 与 activeThread 的 waiting_relay。
         onRelayMutated: (nextRelay, tid) => {
           const id = tid ?? thread?.id ?? state.activeThreadId;
-          try { relay.applySavedRelayToState?.(state, nextRelay, null, id); } catch (_) { /* 失败走手动兜底 */ }
+          const hooks = buildWaitRelayHooks();
+          let updatedThread = null;
+          try { updatedThread = relay.applySavedRelayToState?.(state, nextRelay, null, id)?.thread || null; } catch (_) { /* 失败走手动兜底 */ }
           if (id != null && typeof relay.applySavedRelayToState !== 'function') {
             const applyRelay = (target) => {
               if (!target || target.id == null || String(target.id) !== String(id)) return;
@@ -3713,6 +3946,9 @@
             applyRelay(state.threads.find(t => t.id === id));
             if (state.activeThreadId === id && state.activeThread) applyRelay(state.activeThread);
           }
+          // 保存结果可能携带目标会话的新模型/账号锁，先同步当前底栏再统一刷新列表。
+          const target = updatedThread || state.threads.find(item => item && String(item.id) === String(id)) || null;
+          if (target && typeof hooks.onTargetThreadUpdated === 'function') hooks.onTargetThreadUpdated(target);
           renderThreads();
           syncControlsUI();
         },

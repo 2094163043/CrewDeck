@@ -99,6 +99,15 @@ def _default_installers(version: str) -> List[Tuple[str, List[str]]]:
     ]
 
 
+def build_plain_notes(version: str, changelog_text: str = "") -> str:
+    """仅输出更新条目正文，保留 Markdown 与完整换行，供多端更新弹窗复用。"""
+    section = extract_changelog_section(changelog_text, version)
+    if not section:
+        section = f"- Multi-platform desktop and mobile builds for **CrewDeck v{normalize_version(version)}**."
+    # 统一为 LF，避免 Windows 构建机把换行变成 CRLF。
+    return section.replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
+
+
 def build_release_notes(
     version: str,
     changelog_text: str = "",
@@ -107,9 +116,7 @@ def build_release_notes(
     """组装完整的 GitHub Release Markdown 正文。"""
     ver = normalize_version(version)
     tag = f"v{ver}"
-    section = extract_changelog_section(changelog_text, ver)
-    if not section:
-        section = f"- Multi-platform desktop and mobile builds for **CrewDeck {tag}**."
+    section = build_plain_notes(ver, changelog_text).rstrip("\n")
 
     rows = _collect_installers_from_manifest(manifest) if isinstance(manifest, dict) else []
     if not rows:
@@ -155,7 +162,8 @@ def main() -> int:
     parser.add_argument("--version", required=True, help="发布版本号，如 1.0.0 或 v1.0.0")
     parser.add_argument("--changelog", default="CHANGELOG.md", help="CHANGELOG.md 路径")
     parser.add_argument("--manifest", default="", help="可选 releases-manifest.json 路径")
-    parser.add_argument("--output", default="", help="输出文件路径，留空则输出到标准输出")
+    parser.add_argument("--output", default="", help="完整 Release 正文输出路径，留空则输出到标准输出")
+    parser.add_argument("--plain-notes-out", default="", help="仅输出完整多行更新条目的文件路径")
     args = parser.parse_args()
 
     changelog_path = Path(args.changelog)
@@ -172,6 +180,10 @@ def main() -> int:
         changelog_text=changelog_text,
         manifest=manifest_data,
     )
+    if args.plain_notes_out:
+        out_path = Path(args.plain_notes_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(build_plain_notes(args.version, changelog_text), encoding="utf-8", newline="\n")
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)

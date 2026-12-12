@@ -4,7 +4,7 @@
 
 # CrewDeck
 
-**v1.1.1 · 主动式多 CLI 编排与跨会话接力工作台**
+**v1.2.0 · 主动式多 CLI 编排与跨会话接力工作台**
 
 把原生 AI CLI 组成一支能交付、能验真的班组：中枢主审负责拆单与验收，执行小队并行施工，顾问位处理高门槛分叉，Dot / Muse 主动推进长任务。
 
@@ -15,12 +15,12 @@
 [![License](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#从源码运行)
 
-[下载](#下载六端原生客户端与-webpwa) · [v1.1.1 能力矩阵](#v111-核心能力矩阵) · [Agent 自动配置](#一句话交给-ai-agent-自动配置) · [完整文档](docs/GUIDE_zh_CN.md) · [更新日志](CHANGELOG.md)
+[下载](#下载六端原生客户端与-webpwa) · [v1.2.0 能力矩阵](#v120-核心能力矩阵) · [Agent 自动配置](#一句话交给-ai-agent-自动配置) · [完整文档](docs/GUIDE_zh_CN.md) · [更新日志](CHANGELOG.md)
 
 </div>
 
 <p align="center">
-  <img alt="CrewDeck v1.1.1 架构：六端原生客户端、Agent OS、原生 CLI 与安全出口" src="docs/images/architecture.svg" width="92%">
+  <img alt="CrewDeck v1.2.0 架构：六端原生客户端、Agent OS、原生 CLI 与安全出口" src="docs/images/architecture.svg" width="92%">
 </p>
 
 ## 为什么是 CrewDeck
@@ -37,9 +37,9 @@ CrewDeck 不是又一堆终端窗口，也不是把能力裁到最低公分母�
 
 **费用与账号边界。** CrewDeck 在本机记录用量、展示可获取的 5h/7d 配额并预测余量；同渠道账号存在**显式选择与锁定边界**，自定义 API 渠道支持**每日 / 累计费用限额**，达到已配置限额后停止请求。CrewDeck **不承诺**按配额自动派单、自动轮换切号或跨渠道故障转移。各服务商的配额与账单页面仍是最终依据。
 
-## v1.1.1 核心能力矩阵
+## v1.2.0 核心能力矩阵
 
-| 能力域 | v1.1.1 可以做什么 |
+| 能力域 | v1.2.0 可以做什么 |
 | :--- | :--- |
 | **主审子做 + 原生多引擎调度** | 只读规划与限定范围写入可委派给 11 款原生 CLI 驱动及自定义 API 渠道；文件级写锁、零词元锁排队、`--verify-cmd` 客观验收、同侧只读盲审。 |
 | **官方 ACP Registry 1.0.0 + 通用 ACP 运行时** | 内置 **47 项 Apache-2.0 官方快照**，支持在线同步与 **36 项去重 `ext:*` ACP 扩展**；含宿主 / ARM64 架构检测、手动安装命令复制、plan/auto 权限审批、多轮续聊与四端防裁切目录。 |
@@ -66,7 +66,7 @@ CrewDeck 不是又一堆终端窗口，也不是把能力裁到最低公分母�
 
 ## 下载：六端原生客户端与 Web/PWA
 
-所有官方构建均发布在 [**GitHub Releases**](https://github.com/2094163043/CrewDeck/releases/latest)。v1.1.1 的网页与六端原生客户端统一使用 **M4 图标体系**。
+所有官方构建均发布在 [**GitHub Releases**](https://github.com/2094163043/CrewDeck/releases/latest)。v1.2.0 的网页与六端原生客户端统一使用 **M4 图标体系**。
 
 | 平台 | 原生客户端 | Release 产物 |
 | :--- | :--- | :--- |
@@ -82,7 +82,7 @@ CrewDeck 不是又一堆终端窗口，也不是把能力裁到最低公分母�
 
 **产物与回滚**
 
-- 桌面端与 Android 是必需发布任务；iOS 与鸿蒙为可选任务，未启用时可能跳过。请以 v1.1.1 Release 实际附件为准，不要默认所有可选包都存在。
+- 桌面端与 Android 是必需发布任务；iOS 与鸿蒙为可选任务，未启用时可能跳过。请以 v1.2.0 Release 实际附件为准，不要默认所有可选包都存在。
 - 手动安装使用对应平台包；`.sig`、`.app.tar.gz`、`latest.json`、`releases-manifest.json` 用于签名应用内更新与完整性校验，`SHA256SUMS.txt` 用于校验下载文件。
 - 升级前保留下一个版本的安装包与应用数据备份。原生客户端回滚时安装旧平台包并恢复兼容数据备份；自建蓝绿部署先用 `./scripts/bluegreen_deploy.sh --status` 查状态，再用 `--rollback` 获取非破坏性指引，脚本不会直接删除数据。
 - Windows 构建暂未商业签名，macOS 构建未做 Apple 公证，详见[首次启动说明](docs/GUIDE_zh_CN.md#首次启动说明)与[代码签名政策](docs/code-signing-policy.md)。
@@ -110,6 +110,24 @@ cd CrewDeck
 ```
 
 启动后打开 `http://127.0.0.1:18880`。内置技能位于 [`skills/builtin/crewdeck-setup/SKILL.md`](skills/builtin/crewdeck-setup/SKILL.md)，完整协议见 [`docs/AGENT_START.md`](docs/AGENT_START.md)。验活覆盖 CLI 发现、写锁与测试、顾问预检、`/relay`、`/monitor`、Spaces、记忆护栏、动作审批、事件连接器与主动提醒。
+
+## 推荐设置（可选，效果更好）
+
+**首次使用必选：**先选择本机工作台或远程服务器，并确保至少登录 1 个 CLI 引擎，或配置 1 个自定义 API 渠道。
+
+推荐设置向导可以一键应用下列建议，也可以点「跳过，以后再说」，之后随时在设置页重新打开：
+
+1. **对话标题：**AGY / Kimi 原生 CLI 标题自动优先同步，零额外模型开销。Codex / Claude / Pi / Droid 等引擎建议在「设置 → 对话标题」选用轻量模型，如 `gemini-2.5-flash`、`gpt-5.4-nano` 或本机离线小模型；避免使用高思考重模型导致 25 秒超时。Codex 还支持自动回写标题，保持终端与工作台两边一致。
+2. **默认主模型与子代理分工：**在设置页按习惯固定默认引擎与子代理，减少每次任务重复选择。
+3. **工作区规则与完成提醒：**用 `AGENTS.local.md` 维护项目专属规则，并为长任务开启桌面完成提醒。
+4. **网络代理出口：**按需配置；直连已经可用时无需修改。
+
+### 桌面版 EXE 首次启动与推荐向导
+
+Windows 安装版首次启动分为真实的两步：
+
+1. **连接选择页（必选）：**选择「使用本机工作台」或「连接远程 VPS」。
+2. **工作台内推荐设置向导（可跳过）：**进入工作台后自动弹出「推荐设置向导」，可点「应用推荐设置」一键生效，也可点「跳过，以后再说」直接开始对话；之后随时能在设置里再次打开，后续启动会沿用已选连接档案。
 
 ## 使用
 

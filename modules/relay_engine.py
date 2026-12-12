@@ -3,19 +3,21 @@
 设计要点：
 - 零耗等待：上游会话结束前不消耗任何模型调用；仅依赖内存结束事件回调
   （handle_upstream_finished）与 5 秒兜底巡检（tick，兼容蓝绿切换/重启漏事件）。
-- 零模型开销交接包：触发时纯本地组装结构化上游交接上下文（标题链接、终态、
-  耗时、末条助手消息精简摘要、变更文件列表），不请求任何模型。
-- 原子租约：非强制触发一律先经 db.claim_due_thread_relay 原子领取，防双槽双发。
+- 零模型开销交接：默认仅发送规范化原始指令；可选附前置会话链接，历史模式
+  仍可本地组装摘要与变更文件交接包，均不请求任何模型。
+- 原子租约：所有触发一律先原子领取（强制触发仅放宽上游齐活条件），防双槽双发。
 - 自动采纳：仅当上游提问的全部题目都存在唯一明确推荐项时才代答放行，绝不盲猜。
 """
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +41,9 @@ PROMPT_MAX_CHARS = 4000
 _NOISE_PATH_SEGMENTS = frozenset({
     '.android-toolchain', 'gradle-home', '.gradle', '.tmp', '.cache', 'backups',
     '__pycache__', 'node_modules', '.pytest_cache', 'subagent_snaps', 'subagent_locks',
-    '.tailai_previews',
+    '.tailai_previews', '.kotlin',
 })
-_NOISE_PATH_SUFFIXES = ('.gz', '.zst', '.pyc', '.pyo', '.bin', '.tmp', '.log', '.lock')
+_NOISE_PATH_SUFFIXES = ('.gz', '.zst', '.pyc', '.pyo', '.bin', '.tmp', '.log', '.lock', '.salive')
 
 # 确认型问题 recommended 字段的取值映射：命中即视为明确推荐项，否则不猜。
 _CONFIRM_TRUE_TOKENS = frozenset({'true', '1', 'yes', 'y', '是', '确认', '确定', '同意'})
@@ -301,23 +303,62 @@ _FILES_LINE_PREFIX = '  变更文件：'
 _MIN_RENDERABLE_SUMMARY = 20
 
 
+def _clamp_links_header(header: str) -> str:
+    """将前置会话链接压成单行，并在超预算时附省略号。"""
+    if len(header) <= HANDOFF_HEADER_MAX_CHARS:
+        return header
+    marker = '…'
+    budget = max(0, HANDOFF_HEADER_MAX_CHARS - len(marker))
+    return header[:budget].rstrip() + marker
+
+
 def build_handoff_context(db: Any, relay: dict) -> str:
-    """零模型开销组装跨会话交接块，并衔接用户原定的接力提示词。
+    """按接力模式零模型开销组装下游输入，并衔接原始任务指令。
 
     handoff_mode：
-    - 'summary'：完整摘要 + 变更文件清单（默认）；
+    - 'none'：仅发送规范化原始指令，不读取任何上游数据（默认）；
+    - 'links'：仅附一行前置会话链接，不读取摘要、文件或耗时；
+    - 'summary'：完整摘要 + 变更文件清单；
     - 'diff_only'：仅状态与变更文件清单；
     - 'minimal'：仅标题与状态。
 
-    头部总预算护栏（HANDOFF_HEADER_MAX_CHARS）：所有上游会话的标题与状态头行
-    无条件完整生成、绝不整条截丢；超预算时按阶梯降级——①按比例收紧每条摘要
-    限长 → ②丢弃变更文件行 → ③丢弃摘要行仅留标题+状态；只有极端几十路上游
-    连纯标题行都放不下时，才对尾部做按行截断并附省略标记。
+    历史模式的头部总预算护栏（HANDOFF_HEADER_MAX_CHARS）：所有上游会话的标题与
+    状态头行无条件完整生成、绝不整条截丢；超预算时按阶梯降级——①按比例收紧
+    每条摘要限长 → ②丢弃变更文件行 → ③丢弃摘要行仅留标题+状态；只有极端几十路
+    上游连纯标题行都放不下时，才对尾部做按行截断并附省略标记。
     """
     relay = relay if isinstance(relay, dict) else {}
-    mode = str(relay.get('handoff_mode') or 'summary').strip() or 'summary'
+    mode = str(relay.get('handoff_mode') or 'none').strip() or 'none'
+    raw_prompt = str(relay.get('prompt') or '')
+
+    # 仅发指令模式必须在任何上游查询前短路，连标题也不读取。
+    if mode == 'none':
+        return _normalize_prompt(raw_prompt, PROMPT_MAX_CHARS)
+
     watch_ids = [str(item).strip() for item in (relay.get('watch_thread_ids') or []) if str(item or '').strip()]
     failed = {str(item) for item in (relay.get('failed_ids') or [])}
+
+    # 仅附链接模式只读取标题与终态，不触碰末条摘要、变更文件和耗时。
+    if mode == 'links':
+        prompt = _normalize_prompt(raw_prompt, PROMPT_MAX_CHARS)
+        if not watch_ids:
+            return prompt
+        refs: list[str] = []
+        for wid in watch_ids:
+            try:
+                thread = db.get_thread(wid) or {}
+            except Exception:
+                thread = {}
+            from .thread_titles import format_markdown_link_title
+            title = format_markdown_link_title(thread.get('title') or wid)
+            status = str(thread.get('last_status') or 'unknown')
+            is_failed = wid in failed or (status in TERMINAL_THREAD_STATUSES and status != 'done')
+            ref = f'[{title}](conversation://{wid})'
+            if is_failed:
+                ref += '（失败）'
+            refs.append(ref)
+        header = _clamp_links_header('前置会话：' + '、'.join(refs))
+        return header + ('\n\n' + prompt if prompt else '')
     # >=3 个上游时启用更紧的摘要预算，防多上游拼接后头部膨胀。
     summary_limit = MULTI_UPSTREAM_SUMMARY_MAX_CHARS if len(watch_ids) >= 3 else SUMMARY_MAX_CHARS
 
@@ -327,7 +368,8 @@ def build_handoff_context(db: Any, relay: dict) -> str:
             thread = db.get_thread(wid) or {}
         except Exception:
             thread = {}
-        title = str(thread.get('title') or wid)
+        from .thread_titles import format_markdown_link_title
+        title = format_markdown_link_title(thread.get('title') or wid)
         status = str(thread.get('last_status') or 'unknown')
         # 结果口径：登记为失败、或终态不是 done，均按失败标注。
         is_failed = wid in failed or (status in TERMINAL_THREAD_STATUSES and status != 'done')
@@ -510,6 +552,8 @@ class ThreadRelayService:
         self._stopped = False
         self._stop_event: asyncio.Event | None = None
         self._poll_task: asyncio.Task[None] | None = None
+        # 入队成功但终态写库失败时的进程内兜底，阻止本实例后续 tick 重发。
+        self._completed_relay_ids: set[str] = set()
 
     # ---------------- 生命周期 ----------------
 
@@ -678,7 +722,7 @@ class ThreadRelayService:
             self._broadcast_relay_updated(relays, reason='progress')
 
     async def tick(self, now_ts: float | None = None) -> int:
-        """巡检 waiting/blocked 规则：回退运行中陈旧标记，补记真正结束的上游。"""
+        """巡检 waiting/blocked 规则：纠正陈旧标记、补记结束上游并重试齐活规则。"""
         if not self.can_claim():
             return 0
         try:
@@ -699,12 +743,14 @@ class ThreadRelayService:
             watch_ids = [str(w) for w in (relay.get('watch_thread_ids') or []) if str(w or '').strip()]
             recorded = {str(x) for x in (relay.get('completed_ids') or [])} | {
                 str(x) for x in (relay.get('failed_ids') or [])}
+            any_running = False
             for wid in watch_ids:
                 try:
                     thread = self.db.get_thread(wid) or {}
                 except Exception:
                     thread = {}
                 if self._upstream_is_running(wid, thread):
+                    any_running = True
                     if wid in recorded and wid not in reset_ids:
                         reset_ids.add(wid)
                         self.handle_upstream_started(wid)
@@ -725,6 +771,12 @@ class ThreadRelayService:
                 for fresh in results:
                     if isinstance(fresh, dict) and fresh.get('id'):
                         ready[str(fresh['id'])] = fresh
+            # 已登记齐活但曾因上游自身活跃租约错过回调的规则，由巡检重新交给原子抢锁。
+            if (not any_running and str(relay.get('status') or '') == 'waiting'
+                    and watch_ids and recorded >= set(watch_ids)
+                    and not (str(relay.get('trigger_on') or '') == 'done'
+                             and {str(x) for x in (relay.get('failed_ids') or [])})):
+                ready[str(relay['id'])] = relay
         self._notify_blocked_relays(before)
         progress_ids -= set(ready)
         self._broadcast_progress_relays(progress_ids)
@@ -745,7 +797,8 @@ class ThreadRelayService:
         """登记上游结束结果并推进所有盯守它的接力规则。
 
         - 有规则因失败转 blocked：发送接力阻塞通知并广播全局 relay_updated；
-        - 齐活规则：逐条经 _execute_relay 原子领取后触发下游，返回触发结果列表。
+        - 主槽齐活规则：逐条经 _execute_relay 原子领取后触发下游，返回触发结果列表；
+        - 蓝绿排空旧槽：仅落库并广播进度，交由新主槽 tick 接手触发。
         """
         wid = str(thread_id or '').strip()
         if not wid:
@@ -757,6 +810,10 @@ class ThreadRelayService:
         outcome_status = self._resolve_upstream_relay_status(wid, outcome_status)
         results = self.db.record_relay_upstream_outcome(wid, outcome_status)
         self._notify_blocked_relays(before)
+        # 蓝绿排空中的旧槽只落库与广播进度，下游统一由新主槽巡检原子领取触发。
+        if not self.can_claim():
+            self._broadcast_progress_relays(set(before))
+            return []
         self._broadcast_progress_relays(set(before) - {str(r.get('id') or '') for r in results})
         executed: list[dict] = []
         for relay in results:
@@ -811,19 +868,51 @@ class ThreadRelayService:
 
     # ---------------- 触发执行 ----------------
 
+    def _claim_forced_relay(self, relay_id: str) -> dict[str, Any] | None:
+        """原子领取 waiting/blocked 规则；仅放宽上游齐活条件，不放宽互斥。"""
+        now = time.time()
+        # 强制触发使用独立租约所有者，避免同槽自动 tick 在 force 执行期间续租夺锁。
+        force_owner = f'{self.instance_id}:force:{uuid.uuid4().hex}'
+        with self.db._lock:
+            self.db._before_write()
+            with self.db._connect() as conn:
+                if not conn.in_transaction:
+                    conn.execute('BEGIN IMMEDIATE')
+                cur = conn.execute(
+                    """
+                    UPDATE thread_relays
+                    SET lease_instance_id = ?, lease_until = ?, updated_at = ?
+                    WHERE id = ? AND status IN ('waiting', 'blocked')
+                      AND lease_until <= ?
+                    """,
+                    (force_owner, now + 120.0, now, relay_id, now),
+                )
+                if not cur.rowcount:
+                    return None
+                row = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (relay_id,)).fetchone()
+                claimed = self.db._row_to_thread_relay(row) if row else None
+            if claimed is not None:
+                self.db._after_write(thread_id=str(claimed.get('target_thread_id') or ''))
+            return claimed
+
     async def _execute_relay(self, relay: dict, *, force: bool = False) -> dict:
         """触发单条接力规则：组装交接包并按目标会话偏好唤醒下游。
 
-        非 force 时先经 db.claim_due_thread_relay 原子抢锁，抢锁失败直接返回
-        {'triggered': False, 'reason': 'lease_busy'}；成功触发则置 triggered
-        并通知 reminder_service / push_hub 且广播 relay_updated；异常则记录
-        last_error 并置 failed。
+        所有触发均先原子领取租约；force 仅放宽上游必须结束的条件，并允许
+        blocked 规则手动放行。抢锁失败返回 lease_busy，成功触发置 triggered。
         """
         relay = relay if isinstance(relay, dict) else {}
         rid = str(relay.get('id') or '').strip()
         if not rid:
             return {'triggered': False, 'reason': 'missing_relay'}
-        if not force:
+        if rid in self._completed_relay_ids:
+            return {'triggered': False, 'reason': 'already_triggered'}
+        if force:
+            claimed = self._claim_forced_relay(rid)
+            if claimed is None:
+                return {'triggered': False, 'reason': 'lease_busy'}
+            relay = claimed
+        else:
             # 领取前以最新持久状态复核，避免完成回调和 tick 使用过期快照。
             try:
                 latest = self.db.get_thread_relay(rid)
@@ -856,6 +945,14 @@ class ThreadRelayService:
             target = self.db.get_thread(target_id) or {}
         except Exception:
             target = {}
+        # 归一化目标会话的账号锁：自动模式忽略残留账号，未知模式不强行指定账号。
+        preferred_account_mode = str(target.get('preferred_account_mode') or '').strip().lower()
+        preferred_account = str(target.get('preferred_account') or '').strip()
+        account_mode = account = None
+        if preferred_account_mode == 'fixed' and preferred_account:
+            account_mode, account = 'fixed', preferred_account
+        elif preferred_account_mode == 'auto':
+            account_mode = 'auto'
         # 清洗目标会话继承的脏模型/冗余档位（如 MODEL_PLACEHOLDER_M26+xhigh），
         # 发生纠正回退时记 warning 并回写目标线程实现持久自愈，避免每次触发重复报错。
         engine = str(target.get('preferred_engine') or 'agy')
@@ -877,6 +974,18 @@ class ThreadRelayService:
                 logging.exception('接力目标模型回写失败 (target_id=%s)', target_id)
         try:
             handoff = build_handoff_context(self.db, relay)
+            # 真实运行器与支持扩展参数的替身显式接收账号策略；精简旧签名 mock 保持兼容。
+            account_options = {}
+            try:
+                parameters = list(inspect.signature(self.runner.enqueue_turn).parameters.values())
+                parameter_names = {p.name for p in parameters}
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters) or {
+                    'account_mode', 'account'
+                } <= parameter_names:
+                    account_options = {'account_mode': account_mode, 'account': account}
+            except (TypeError, ValueError):
+                # 无法探测签名的历史替身按旧方式调用，避免引入额外异常。
+                pass
             result = await self.runner.enqueue_turn(
                 target_id,
                 handoff,
@@ -886,6 +995,7 @@ class ThreadRelayService:
                 exit_choice=str(target.get('preferred_exit') or 'auto'),
                 permission_mode=str(target.get('permission_mode') or 'auto'),
                 workspace_dir=str(target.get('workspace_dir') or '') or None,
+                **account_options,
             )
         except Exception as exc:
             error_text = str(exc)[:500]
@@ -898,10 +1008,24 @@ class ThreadRelayService:
                 [self._build_relay_event_payload(failed_relay)], reason='failed')
             self._bump_target_thread(failed_relay)
             return {'triggered': False, 'reason': 'error', 'error': error_text}
-        updated = self.db.update_thread_relay(
-            rid, status='triggered', triggered_at=time.time(), last_error='')
+        # 正常终态写库成功时由持久 status 防重；仅写库失败时启用进程内兜底。
         notify = getattr(self.reminder_service, 'notify_relay_triggered', None) \
             if self.reminder_service is not None else None
+        try:
+            updated = self.db.update_thread_relay(
+                rid, status='triggered', triggered_at=time.time(), last_error='')
+        except Exception as state_exc:
+            self._completed_relay_ids.add(rid)
+            logging.exception(
+                '接力已成功入队但触发终态写库失败，改记 failed 防重发 (relay_id=%s)', rid)
+            try:
+                updated = self.db.update_thread_relay(
+                    rid, status='failed',
+                    last_error=f'接力已成功入队，但触发状态回写失败：{str(state_exc)[:300]}')
+            except Exception:
+                logging.exception('接力失败兜底状态回写仍失败 (relay_id=%s)', rid)
+                updated = {**relay, 'status': 'failed',
+                           'last_error': f'接力已成功入队，但触发状态回写失败：{str(state_exc)[:300]}'}
         if callable(notify):
             try:
                 notify(updated or relay)
@@ -931,6 +1055,10 @@ class ThreadRelayService:
         relay = self.db.get_thread_relay(rid)
         if relay is None:
             raise KeyError('接力规则不存在')
+        if rid in self._completed_relay_ids:
+            return {'triggered': False, 'reason': 'already_triggered'}
+        if str(relay.get('status') or '') == 'triggered':
+            raise ValueError('接力已触发，无需重复执行')
         if str(relay.get('status') or '') not in ('waiting', 'blocked'):
             raise ValueError('仅等待中或已阻塞的接力可立即触发')
         return await self._execute_relay(relay, force=True)

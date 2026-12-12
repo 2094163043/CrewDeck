@@ -25,6 +25,39 @@ from .telemetry_core import estimate_text_tokens, estimate_turn_cost_usd, resolv
 from . import workspace_checkpoint as workspace_cp
 
 
+_LEASE_START_RE = re.compile(r'^(?P<instance>.+)\|start=(?P<ticks>\d+)$')
+_WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _proc_start_time(pid: int) -> int | None:
+    """读取 Linux /proc/<pid>/stat 的 field 22（启动 ticks），进程名中的空格/括号不参与切分。"""
+    try:
+        raw = Path(f'/proc/{int(pid)}/stat').read_text(encoding='utf-8')
+    except (OSError, ValueError, TypeError):
+        return None
+    # comm 字段可能含空格和右括号，最后一个 ')' 才是字段边界。
+    fields = raw[raw.rfind(')') + 2:].split()
+    if len(fields) < 20:
+        return None
+    try:
+        ticks = int(fields[19])
+    except (ValueError, IndexError):
+        return None
+    return ticks if ticks > 0 else None
+
+
+def _proc_start_wall_time(ticks: int) -> float | None:
+    """将启动 ticks 转为墙钟时间，用于识别同一 PID 已被新进程复用。"""
+    try:
+        hz = os.sysconf('SC_CLK_TCK')
+        boot_seconds = time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError, ValueError):
+        return None
+    if hz <= 0:
+        return None
+    return time.time() - boot_seconds + int(ticks) / hz
+
+
 def _effective_row_cost(
     engine: str,
     model: str,
@@ -698,6 +731,8 @@ class HubDatabase:
             mmap_bytes = int(os.environ.get('HUB_SQLITE_MMAP_BYTES', default_mmap_bytes))
         except ValueError:
             mmap_bytes = default_mmap_bytes
+        # 每个连接都限制 WAL 文件体积；只读连接设置该 PRAGMA 同样安全且不改变模式。
+        conn.execute(f"PRAGMA journal_size_limit={_WAL_SIZE_LIMIT_BYTES};")
         if not read_only:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
@@ -1174,7 +1209,7 @@ class HubDatabase:
                     trigger_on TEXT NOT NULL DEFAULT 'done',
                     auto_accept_recommended INTEGER NOT NULL DEFAULT 0,
                     prompt TEXT NOT NULL DEFAULT '',
-                    handoff_mode TEXT NOT NULL DEFAULT 'summary',
+                    handoff_mode TEXT NOT NULL DEFAULT 'none',
                     status TEXT NOT NULL DEFAULT 'waiting',
                     last_error TEXT NOT NULL DEFAULT '',
                     lease_instance_id TEXT NOT NULL DEFAULT '',
@@ -1430,15 +1465,36 @@ class HubDatabase:
 
     @staticmethod
     def _lease_live(row, now, fresh_sec):
+        """租约判活：保留旧格式语义，并用 Linux 进程启动标识防止 PID 复用误判。
+
+        新调用方可选在 instance_id 末尾附加 ``|start=<ticks>`` 精确绑定启动身份；未附加的
+        旧格式完全不改判活规则，仅额外排除“进程启动时间晚于租约最后心跳”的 PID 复用。
+        """
         if row['pid'] <= 0 or now - row['updated_at'] > fresh_sec:
             return False
         try:
             os.kill(row['pid'], 0)
         except PermissionError:
-            return True
+            alive = True
         except (ProcessLookupError, OverflowError):
             return False
-        return True
+        else:
+            alive = True
+
+        match = _LEASE_START_RE.match(str(row['instance_id'] or ''))
+        expected_ticks = int(match.group('ticks')) if match else None
+        actual_ticks = _proc_start_time(row['pid'])
+        if actual_ticks is not None:
+            if expected_ticks is not None:
+                return actual_ticks == expected_ticks
+            started_at = _proc_start_wall_time(actual_ticks)
+            # 留 1 秒时钟容差；新进程若在旧租约心跳后才启动，PID 必然已复用。
+            if started_at is not None and started_at > float(row['updated_at']) + 1.0:
+                return False
+        elif expected_ticks is not None:
+            # 已声明启动身份却无法核验时保守判死，避免把复用 PID 当作存活所有者。
+            return False
+        return alive
 
     def upsert_run_lease(self, thread_id, instance_id=HUB_INSTANCE_ID, pid=None, slot=HUB_SLOT,
                          http_port=HTTP_PORT, updated_at=None):
@@ -3981,7 +4037,7 @@ class HubDatabase:
     # ===================== 跨会话零耗接力（thread_relays） =====================
     # 接力触发时机与交接模式的合法取值。
     RELAY_TRIGGER_ON_VALUES = ('done', 'any_end')
-    RELAY_HANDOFF_MODE_VALUES = ('summary', 'diff_only', 'minimal')
+    RELAY_HANDOFF_MODE_VALUES = ('none', 'links', 'summary', 'diff_only', 'minimal')
 
     @staticmethod
     def _clean_relay_watch_ids(watch_thread_ids: Any) -> list[str]:
@@ -4083,7 +4139,7 @@ class HubDatabase:
         *,
         trigger_on: str = 'done',
         auto_accept_recommended: bool = False,
-        handoff_mode: str = 'summary',
+        handoff_mode: str = 'none',
         relay_id: str | None = None,
     ) -> dict[str, Any]:
         """新建跨会话零耗接力规则并返回解码后的完整字典。"""
@@ -4096,7 +4152,7 @@ class HubDatabase:
         trig = str(trigger_on or 'done').strip()
         if trig not in self.RELAY_TRIGGER_ON_VALUES:
             raise ValueError(f'trigger_on 仅支持 {self.RELAY_TRIGGER_ON_VALUES}')
-        mode = str(handoff_mode or 'summary').strip()
+        mode = str(handoff_mode or 'none').strip() or 'none'
         if mode not in self.RELAY_HANDOFF_MODE_VALUES:
             raise ValueError(f'handoff_mode 仅支持 {self.RELAY_HANDOFF_MODE_VALUES}')
         rid = str(relay_id or uuid.uuid4().hex[:12]).strip()

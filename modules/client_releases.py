@@ -10,9 +10,10 @@ import json
 import os
 import re
 import tempfile
+import hmac
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, BinaryIO
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -24,16 +25,21 @@ from .config import DATA_DIR
 CONFIG_KEY = "client_release_config"
 STANDARD_PLATFORMS = ("windows", "macos", "linux", "android", "ios", "harmony")
 MIRROR_MODES = ("local", "github_mirror", "github_redirect")
-MAX_ASSET_BYTES = 200 * 1024 * 1024
+MAX_ASSET_BYTES = 512 * 1024 * 1024
+CHANNELS = ("stable", "beta")
 GITHUB_API_LATEST = "https://api.github.com/repos/{repo}/releases/latest"
+GITHUB_API_RELEASES = "https://api.github.com/repos/{repo}/releases?per_page=20"
+GITHUB_API_TAG = "https://api.github.com/repos/{repo}/releases/tags/{tag}"
 GITHUB_ASSET_HOSTS = {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
                       "github-releases.githubusercontent.com"}
 DEFAULT_CONFIG: dict[str, Any] = {
-    "github_repo": "",
+    "github_repo": "2094163043/CrewDeck",
     "mirror_mode": "github_mirror",
     "auto_sync_assets": True,
     "ios_testflight_url": "",
     "harmony_store_url": "",
+    "prune_orphan_releases": True,
+    "keep_prev_stable": 1,
 }
 _SEMVER_RE = re.compile(
     r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
@@ -172,8 +178,42 @@ def _safe_filename(value: Any) -> str:
 
 
 def _empty_manifest() -> dict[str, Any]:
-    return {"version": "0.0.0", "pub_date": "", "notes": "",
-            "min_supported_version": "0.0.0", "platforms": {}}
+    return {"version": "0.0.0", "version_code": 0, "pub_date": "", "notes": "", "notes_lines": [],
+            "channel": "stable", "auto_notify": True, "force_update": False,
+            "min_supported_version": "0.0.0", "min_supported_shell_version": "", "platforms": {}}
+
+
+def _normalize_notes(value: Any) -> str:
+    """更新说明只统一换行，不 strip 内部空行或项目内容。"""
+    return str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _notes_lines(notes: Any, supplied: Any = None) -> list[str]:
+    """兼容换行、Markdown 项目符号、中文分号与序号，生成结构化条目。"""
+    text = _normalize_notes(notes)
+    items: list[str] = []
+    for line in text.split("\n"):
+        line = re.sub(r"^\s*(?:[-*•·]|\d+[.、)）])\s*", "", line).strip()
+        if not line:
+            continue
+        # 中文分号通常用于同一行并列条目；英文分号保留在普通说明中。
+        items.extend(part.strip() for part in re.split(r"[；;]", line) if part.strip())
+    if isinstance(supplied, list):
+        clean = [_normalize_notes(item).strip() for item in supplied]
+        items = [item for item in clean if item]
+    return items
+
+
+def _nonnegative_int(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field} 必须是非负整数")
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} 必须是非负整数") from exc
+    if number < 0:
+        raise ValueError(f"{field} 必须是非负整数")
+    return number
 
 
 def validate_config(raw: Any) -> dict[str, Any]:
@@ -189,12 +229,17 @@ def validate_config(raw: Any) -> dict[str, Any]:
         raise ValueError("mirror_mode 仅支持 local、github_mirror、github_redirect")
     if not isinstance(merged.get("auto_sync_assets"), bool):
         raise ValueError("auto_sync_assets 必须是布尔值")
+    if not isinstance(merged.get("prune_orphan_releases"), bool):
+        raise ValueError("prune_orphan_releases 必须是布尔值")
+    keep_prev = _nonnegative_int(merged.get("keep_prev_stable"), "keep_prev_stable")
     return {
         "github_repo": _validate_repo(merged.get("github_repo")),
         "mirror_mode": mode,
         "auto_sync_assets": merged["auto_sync_assets"],
         "ios_testflight_url": _https_url(merged.get("ios_testflight_url"), "ios_testflight_url"),
         "harmony_store_url": _https_url(merged.get("harmony_store_url"), "harmony_store_url"),
+        "prune_orphan_releases": merged["prune_orphan_releases"],
+        "keep_prev_stable": keep_prev,
     }
 
 
@@ -203,12 +248,27 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("发布清单必须是 JSON 对象")
     manifest = _empty_manifest()
+    channel = str(raw.get("channel") or "stable").strip().lower()
+    if channel not in CHANNELS:
+        raise ValueError("channel 仅支持 stable 或 beta")
+    manifest["channel"] = channel
+    auto_notify = raw.get("auto_notify", channel == "stable")
+    if not isinstance(auto_notify, bool):
+        raise ValueError("auto_notify 必须是布尔值")
+    manifest["auto_notify"] = False if channel == "beta" else auto_notify
+    manifest["force_update"] = bool(raw.get("force_update", False))
     manifest["version"] = str(raw.get("version") or "0.0.0")
+    manifest["version_code"] = _nonnegative_int(raw.get("version_code"), "version_code")
     manifest["min_supported_version"] = str(raw.get("min_supported_version") or "0.0.0")
+    shell_version = str(raw.get("min_supported_shell_version") or "")
+    manifest["min_supported_shell_version"] = shell_version
+    if shell_version:
+        _version_parts(shell_version)
     _version_parts(manifest["version"])
     _version_parts(manifest["min_supported_version"])
-    for field in ("pub_date", "notes"):
-        manifest[field] = str(raw.get(field) or "")
+    manifest["pub_date"] = str(raw.get("pub_date") or "")
+    manifest["notes"] = _normalize_notes(raw.get("notes"))
+    manifest["notes_lines"] = _notes_lines(manifest["notes"], raw.get("notes_lines"))
     platforms = raw.get("platforms")
     if not isinstance(platforms, dict):
         raise ValueError("platforms 必须是 JSON 对象")
@@ -218,12 +278,14 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
         clean = {
             # 无产物平台必须显式声明版本，避免从全局版本误继承出商店更新。
             "version": str(entry.get("version") or (manifest["version"] if entry.get("artifacts") else "0.0.0")),
-            "notes": str(entry.get("notes") if entry.get("notes") is not None else manifest["notes"]),
+            "version_code": _nonnegative_int(entry.get("version_code"), f"{platform}.version_code"),
+            "notes": _normalize_notes(entry.get("notes") if entry.get("notes") is not None else manifest["notes"]),
             "pub_date": str(entry.get("pub_date") or manifest["pub_date"]),
             "store_url": _https_url(entry.get("store_url"), f"{platform}.store_url"),
             "artifacts": [],
         }
         _version_parts(clean["version"])
+        clean["notes_lines"] = _notes_lines(clean["notes"], entry.get("notes_lines"))
         artifacts = entry.get("artifacts", [])
         if not isinstance(artifacts, list):
             raise ValueError(f"{platform}.artifacts 必须是数组")
@@ -231,10 +293,13 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
             if not isinstance(artifact, dict):
                 raise ValueError("更新产物必须是 JSON 对象")
             item = dict(artifact)
+            item["version_code"] = _nonnegative_int(item.get("version_code"), f"{platform}.version_code")
             item["filename"] = _safe_filename(item.get("filename"))
             item["arch"] = str(item.get("arch") or "")
             item["format"] = str(item.get("format") or "").lower()
-            item["notes"] = str(item.get("notes") or "")
+            item["notes"] = _normalize_notes(item.get("notes") or "")
+            item["notes_lines"] = _notes_lines(item["notes"], item.get("notes_lines"))
+            item["url"] = str(item.get("url") or "")
             item["pub_date"] = str(item.get("pub_date") or clean["pub_date"])
             item["signature"] = str(item.get("signature") or "")
             item["id"] = str(item.get("id") or "")
@@ -249,6 +314,11 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
             if digest and not _SHA256_RE.fullmatch(str(digest)):
                 raise ValueError("产物 sha256 格式非法")
             item["sha256"] = str(digest).lower()
+            if not item["version"]:
+                item["version"] = clean["version"]
+            _version_parts(item["version"])
+            if not item["version_code"]:
+                item["version_code"] = clean["version_code"]
             item["local_cached"] = bool(item.get("local_cached"))
             clean["artifacts"].append(item)
         manifest["platforms"][platform] = clean
@@ -326,9 +396,9 @@ def _tauri_sort_key(target: str, artifact: dict[str, Any], fallback_version: str
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
-    """同目录临时文件加原子替换，避免下载中断留下半个可执行文件。"""
+    """同目录临时文件 + fsync + replace，绝不暴露半个可执行文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".download-", dir=path.parent)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -336,19 +406,37 @@ def _atomic_write(path: Path, data: bytes) -> None:
             os.fsync(handle.fileno())
         os.replace(temp_name, path)
     finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
+        Path(temp_name).unlink(missing_ok=True)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write(path, data)
+
+
+def _release_key(manifest: dict[str, Any]) -> tuple[Any, ...]:
+    """先按 SemVer，再按 Android version_code 处理重新发布同一语义版本。"""
+    return (*_version_key(str(manifest.get("version") or "0.0.0")),
+            _nonnegative_int(manifest.get("version_code"), "version_code"))
 
 
 class ClientReleaseService:
     """共享核心：配置、清单、下载与同步逻辑均由路由和测试复用。"""
 
     def __init__(self, db: Any, releases_dir: Path | str | None = None,
-                 http_fetcher: Callable[..., bytes] | None = None) -> None:
+                 http_fetcher: Callable[..., bytes] | None = None,
+                 http_streamer: Callable[[str, Path, int], None] | None = None) -> None:
         self.db = db
         self.releases_dir = Path(releases_dir).expanduser() if releases_dir is not None else default_releases_dir()
         self.manifest_path = self.releases_dir / "manifest.json"
+        self.stable_manifest_path = self.releases_dir / "manifest-stable.json"
+        self.beta_manifest_path = self.releases_dir / "manifest-beta.json"
         self.http_fetcher = http_fetcher or self._default_fetcher
+        self._custom_fetcher = http_fetcher is not None
+        self.http_streamer = http_streamer or self._default_streamer
+        self._sync_lock = asyncio.Lock()
+        self._webhook_keys: set[str] = set()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
 
     @staticmethod
     def _validate_official_url(url: str, *, api_only: bool = False) -> None:
@@ -363,30 +451,53 @@ class ClientReleaseService:
             raise ValueError("拒绝访问非 GitHub 官方远程地址")
 
     @staticmethod
-    def _default_fetcher(url: str, *, max_bytes: int = MAX_ASSET_BYTES) -> bytes:
+    def _open_github_stream(url: str):
+        """返回 (client, response)，重定向逐跳验证，调用方负责关闭上下文。"""
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "TailAI-Hub-Client-Releases"}
-        with httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=False) as client:
-            current = url
-            # 官方 CDN 重定向逐跳复核，防止合法 GitHub 地址跳转到内网或其他主机。
-            for _ in range(6):
-                ClientReleaseService._validate_official_url(
-                    current, api_only=urlsplit(current).hostname == "api.github.com")
-                with client.stream("GET", current, headers=headers) as response:
-                    if response.is_redirect:
-                        location = response.headers.get("location", "")
-                        current = str(response.url.join(location))
-                        continue
-                    response.raise_for_status()
-                    content_length = int(response.headers.get("content-length") or 0)
-                    if content_length > max_bytes:
-                        raise AssetTooLarge("远程文件超过大小限制")
-                    chunks = bytearray()
-                    for chunk in response.iter_bytes():
-                        chunks.extend(chunk)
-                        if len(chunks) > max_bytes:
-                            raise AssetTooLarge("远程文件超过大小限制")
-                    return bytes(chunks)
+        client = httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=False)
+        current = url
+        for _ in range(6):
+            ClientReleaseService._validate_official_url(
+                current, api_only=urlsplit(current).hostname == "api.github.com")
+            response = client.send(client.build_request("GET", current, headers=headers), stream=True)
+            if response.is_redirect:
+                location = response.headers.get("location", "")
+                next_url = str(response.url.join(location))
+                response.close()
+                current = next_url
+                continue
+            response.raise_for_status()
+            return client, response
+        client.close()
         raise ValueError("GitHub 重定向次数过多")
+
+    @classmethod
+    def _default_streamer(cls, url: str, destination: Path, max_bytes: int) -> None:
+        client, response = cls._open_github_stream(url)
+        try:
+            content_length = int(response.headers.get("content-length") or 0)
+            if content_length > max_bytes:
+                raise AssetTooLarge("远程文件超过大小限制")
+            with destination.open("wb") as handle:
+                size = 0
+                for chunk in response.iter_bytes(chunk_size=1024 * 1024):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise AssetTooLarge("远程文件超过大小限制")
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            response.close()
+            client.close()
+
+    @classmethod
+    def _default_fetcher(cls, url: str, *, max_bytes: int = MAX_ASSET_BYTES) -> bytes:
+        """元数据读取有硬上限；安装包下载使用独立流式实现。"""
+        with tempfile.TemporaryDirectory(prefix="tailai-release-") as temporary:
+            path = Path(temporary) / "response"
+            cls._default_streamer(url, path, max_bytes)
+            return path.read_bytes()
 
     def get_config(self) -> dict[str, Any]:
         return validate_config(self.db.get_setting(CONFIG_KEY, DEFAULT_CONFIG))
@@ -396,19 +507,135 @@ class ClientReleaseService:
         self.db.set_setting(CONFIG_KEY, config)
         return config
 
-    def load_manifest(self) -> dict[str, Any]:
-        if not self.manifest_path.exists():
-            return _empty_manifest()
+    def _read_manifest_path(self, path: Path, expected_channel: str | None = None) -> dict[str, Any]:
         try:
-            return validate_manifest(json.loads(self.manifest_path.read_text(encoding="utf-8")))
+            manifest = validate_manifest(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError):
-            # 损坏清单不公开给下载端，也不影响其他既有接口。
             return _empty_manifest()
-
-    def save_manifest(self, raw: Any) -> dict[str, Any]:
-        manifest = validate_manifest(raw)
-        _atomic_write(self.manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+        if expected_channel and manifest["channel"] != expected_channel:
+            # 防御性纠偏：轨道文件不得把另一轨发布内容带给客户端。
+            return _empty_manifest()
         return manifest
+
+    def load_manifest(self, channel: str = "stable") -> dict[str, Any]:
+        if channel not in CHANNELS:
+            raise HTTPException(status_code=400, detail="channel 仅支持 stable 或 beta")
+        path = self.stable_manifest_path if channel == "stable" else self.beta_manifest_path
+        if path.exists():
+            return self._read_manifest_path(path, channel)
+        if channel == "stable" and self.manifest_path.exists():
+            # 迁移期 manifest.json 仍可只读兼容，首次保存后建立独立正式轨清单。
+            manifest = self._read_manifest_path(self.manifest_path)
+            return manifest if manifest["channel"] == "stable" else _empty_manifest()
+        return _empty_manifest()
+
+    def _manifest_path(self, channel: str) -> Path:
+        if channel not in CHANNELS:
+            raise HTTPException(status_code=400, detail="channel 仅支持 stable 或 beta")
+        return self.stable_manifest_path if channel == "stable" else self.beta_manifest_path
+
+    def save_manifest(self, raw: Any, channel: str | None = None) -> dict[str, Any]:
+        requested = str(channel or (raw.get("channel") if isinstance(raw, dict) else "") or "stable").lower()
+        if requested not in CHANNELS:
+            raise ValueError("channel 仅支持 stable 或 beta")
+        if isinstance(raw, dict):
+            raw = {**raw, "channel": requested}
+        manifest = validate_manifest(raw)
+        path = self._manifest_path(requested)
+        if requested == "stable":
+            previous = self.load_manifest("stable")
+            if previous["version"] != "0.0.0" and _release_key(previous) != _release_key(manifest):
+                history = self.releases_dir / f"manifest-stable-{previous['version']}-{previous.get('version_code') or 0}.json"
+                _atomic_write_json(history, previous)
+            # manifest.json 是旧客户端/旧工具的唯一入口，保持正式轨同步镜像。
+            _atomic_write_json(self.manifest_path, manifest)
+        _atomic_write_json(path, manifest)
+        return manifest
+
+    def _select_channel(self, requested: str | None, include_beta: bool = False) -> str:
+        channel = str(requested or ("beta" if include_beta else "stable")).strip().lower()
+        if channel not in CHANNELS:
+            raise HTTPException(status_code=400, detail="channel 仅支持 stable 或 beta")
+        if (channel == "beta" or include_beta) and channel != "stable":
+            stable, beta = self.load_manifest("stable"), self.load_manifest("beta")
+            if beta["version"] != "0.0.0" and _release_key(beta) > _release_key(stable):
+                return "beta"
+            return "stable"
+        if channel == "stable" and include_beta:
+            stable, beta = self.load_manifest("stable"), self.load_manifest("beta")
+            if beta["version"] != "0.0.0" and _release_key(beta) > _release_key(stable):
+                return "beta"
+        return channel
+
+    def prune_orphan_releases(self, releases_dir: Path | str | None = None,
+                              keep_prev_stable: int = 1, dry_run: bool = True) -> dict[str, Any]:
+        """仅清理未被任何清单引用的产物；默认保留当前双轨与上一正式版。"""
+        root = Path(releases_dir or self.releases_dir).expanduser().resolve()
+        keep_prev_stable = _nonnegative_int(keep_prev_stable, "keep_prev_stable")
+        if not root.is_dir():
+            return {"dry_run": bool(dry_run), "candidates": [], "deleted": [], "bytes_reclaimable": 0}
+        manifests: list[dict[str, Any]] = []
+        # 正式轨 canonical 清单优先，历史清单次之，旧 manifest.json 镜像最后；
+        # 镜像不得占用“上一稳定版”的保留名额。
+        manifest_paths = sorted(
+            root.glob("manifest*.json"),
+            key=lambda path: (path.name == "manifest.json", path.name != "manifest-stable.json", path.name),
+        )
+        for path in manifest_paths:
+            if path.is_file() and not path.is_symlink():
+                try:
+                    manifests.append(validate_manifest(json.loads(path.read_text(encoding="utf-8"))))
+                except (OSError, ValueError, TypeError):
+                    continue
+        stable_by_version: dict[tuple[str, int], dict[str, Any]] = {}
+        for manifest in manifests:
+            if manifest["channel"] != "stable":
+                continue
+            key = (manifest["version"], manifest["version_code"])
+            stable_by_version.setdefault(key, manifest)
+        stable = sorted(stable_by_version.values(), key=_release_key, reverse=True)
+        retained = stable[:keep_prev_stable + 1]
+        # 测试轨只保护当前清单；历史测试包不作为回滚名额重复保留。
+        current_beta_path = root / "manifest-beta.json"
+        if current_beta_path.is_file() and not current_beta_path.is_symlink():
+            try:
+                current_beta = validate_manifest(json.loads(current_beta_path.read_text(encoding="utf-8")))
+                if current_beta["channel"] == "beta":
+                    retained.append(current_beta)
+            except (OSError, ValueError, TypeError):
+                pass
+        referenced: set[Path] = set()
+        for manifest in retained:
+            for platform, entry in manifest.get("platforms", {}).items():
+                for artifact in entry.get("artifacts", []):
+                    try:
+                        path = (root / platform / _safe_filename(artifact["filename"])).resolve()
+                        path.relative_to(root)
+                    except (ValueError, KeyError):
+                        continue
+                    referenced.add(path)
+        candidates: list[Path] = []
+        for path in root.rglob("*"):
+            if path.is_symlink() or not path.is_file() or path.name.startswith("manifest") and path.parent == root:
+                continue
+            resolved = path.resolve()
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                continue
+            if resolved not in referenced:
+                candidates.append(resolved)
+        deleted: list[str] = []
+        if not dry_run:
+            for path in candidates:
+                try:
+                    path.unlink()
+                    deleted.append(str(path.relative_to(root)))
+                except FileNotFoundError:
+                    pass
+        candidates_text = sorted(str(path.relative_to(root)) for path in candidates)
+        return {"dry_run": bool(dry_run), "candidates": candidates_text,
+                "deleted": deleted, "bytes_reclaimable": sum(path.stat().st_size for path in candidates if path.exists())}
 
     def artifact_path(self, platform: str, filename: str) -> Path:
         if platform not in STANDARD_PLATFORMS:
@@ -425,9 +652,15 @@ class ClientReleaseService:
             raise HTTPException(status_code=404, detail="文件不存在") from exc
         return path
 
-    def find_artifact(self, platform: str, filename: str, manifest: dict[str, Any] | None = None) -> dict[str, Any] | None:
-        entry = (manifest or self.load_manifest()).get("platforms", {}).get(platform, {})
-        return next((item for item in entry.get("artifacts", []) if item["filename"] == filename), None)
+    def find_artifact(self, platform: str, filename: str, manifest: dict[str, Any] | None = None,
+                      channel: str = "stable") -> dict[str, Any] | None:
+        selected = manifest if manifest is not None else self.load_manifest(channel)
+        for candidate_channel in ((channel, "beta") if channel == "stable" else (channel,)):
+            entry = self.load_manifest(candidate_channel).get("platforms", {}).get(platform, {}) if manifest is None else selected.get("platforms", {}).get(platform, {})
+            found = next((item for item in entry.get("artifacts", []) if item["filename"] == filename), None)
+            if found:
+                return found
+        return None
 
     def _is_cached(self, platform: str, artifact: dict[str, Any]) -> bool:
         path = self.artifact_path(platform, artifact["filename"])
@@ -471,8 +704,10 @@ class ClientReleaseService:
         return max(artifacts, key=sort_key)
 
     def release_query(self, request: Request, platform: str | None = None,
-                      current_version: str | None = None, arch: str | None = None) -> dict[str, Any]:
-        manifest = self.load_manifest()
+                      current_version: str | None = None, arch: str | None = None,
+                      channel: str | None = None, include_beta: bool = False) -> dict[str, Any]:
+        selected_channel = self._select_channel(channel, include_beta)
+        manifest = self.load_manifest(selected_channel)
         if platform is not None and platform not in STANDARD_PLATFORMS:
             raise HTTPException(status_code=400, detail="非法客户端平台")
         if current_version:
@@ -514,6 +749,9 @@ class ClientReleaseService:
             platforms[name] = {
                 "version": platform_version,
                 "notes": platform_notes,
+                "notes_lines": _notes_lines(platform_notes),
+                "channel": selected_channel,
+                "auto_notify": manifest["auto_notify"],
                 "pub_date": platform_pub_date,
                 "store_url": store_url,
                 "download_url": self.download_url(request, name, latest) if latest else "",
@@ -526,9 +764,14 @@ class ClientReleaseService:
                 ],
             }
         result: dict[str, Any] = {"version": manifest["version"], "pub_date": manifest["pub_date"],
-                                  "notes": manifest["notes"],
+                                  "notes": manifest["notes"], "notes_lines": manifest["notes_lines"],
+                                  "channel": selected_channel, "auto_notify": manifest["auto_notify"],
+                                  "force_update": manifest["force_update"],
+                                  "version_code": manifest["version_code"],
                                   "min_supported_version": manifest["min_supported_version"],
-                                  "platforms": platforms, "config": config}
+                                  "min_supported_shell_version": manifest["min_supported_shell_version"],
+                                  "platforms": platforms, "config": config,
+                                  "channels": {name: self.load_manifest(name) for name in CHANNELS}}
         if platform and current_version:
             platform_entry = platforms[platform]
             latest_version = platform_entry["version"]
@@ -550,10 +793,13 @@ class ClientReleaseService:
                 "pub_date": pub_date,
                 "store_url": platform_entry["store_url"],
                 "notes": platform_entry["notes"],
+                "notes_lines": platform_entry["notes_lines"],
             }
         return result
 
-    def tauri_latest(self, request: Request, target: str, arch: str | None, current_version: str) -> dict[str, Any] | None:
+    def tauri_latest(self, request: Request, target: str, arch: str | None, current_version: str,
+                     channel: str | None = None, include_beta: bool = False) -> dict[str, Any] | None:
+        selected_channel = self._select_channel(channel, include_beta)
         platform = {"windows": "windows", "darwin": "macos", "linux": "linux"}.get(target)
         if not platform:
             raise HTTPException(status_code=404, detail="未知 Tauri target")
@@ -565,7 +811,7 @@ class ClientReleaseService:
             _version_parts(current_version)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="current_version 格式非法") from exc
-        manifest = self.load_manifest()
+        manifest = self.load_manifest(selected_channel)
         candidates = []
         for artifact in manifest.get("platforms", {}).get(platform, {}).get("artifacts", []):
             item_target = artifact.get("tauri_target") or target
@@ -585,14 +831,22 @@ class ClientReleaseService:
             raise HTTPException(status_code=404, detail="更新产物无下载地址")
         return {"version": latest.get("version") or manifest["version"],
                 "notes": latest.get("notes") or manifest["notes"],
+                "notes_lines": _notes_lines(latest.get("notes") or manifest["notes"]),
                 "pub_date": latest.get("pub_date") or manifest["pub_date"],
-                "url": remote, "signature": latest["signature"]}
+                "url": remote, "signature": latest["signature"],
+                "channel": selected_channel, "auto_notify": manifest["auto_notify"],
+                "force_update": bool(latest.get("force_update", manifest["force_update"])),
+                "min_supported_version": manifest["min_supported_version"],
+                "min_supported_shell_version": manifest["min_supported_shell_version"]}
 
     def _fetch(self, url: str, *, max_bytes: int = MAX_ASSET_BYTES) -> bytes:
         parsed = urlsplit(url)
         self._validate_official_url(url, api_only=parsed.hostname == "api.github.com")
-        if parsed.hostname == "api.github.com" and not re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/latest", parsed.path):
-            raise ValueError("仅允许访问指定仓库的 GitHub latest Release API")
+        if parsed.hostname == "api.github.com":
+            repo = re.escape(self.get_config()["github_repo"])
+            allowed = rf"/repos/{repo}/releases(?:/latest|/tags/[A-Za-z0-9_.-]+)?"
+            if parsed.query not in ("", "per_page=20") or not re.fullmatch(allowed, parsed.path):
+                raise ValueError("仅允许访问当前配置仓库的 GitHub Release API")
         data = self.http_fetcher(url, max_bytes=max_bytes)
         if not isinstance(data, bytes):
             raise ValueError("fetcher 必须返回 bytes")
@@ -606,63 +860,108 @@ class ClientReleaseService:
             return
         path = self.artifact_path(platform, artifact["filename"])
         if int(artifact.get("size") or 0) > MAX_ASSET_BYTES:
-            raise AssetTooLarge("GitHub 声明的文件超过 200MiB 限制")
-        expected = artifact.get("sha256")
+            raise AssetTooLarge("GitHub 声明的文件超过 512MiB 限制")
+        expected = str(artifact.get("sha256") or "").lower()
         if self._is_cached(platform, artifact):
             artifact["local_cached"] = True
             return
         if not download:
             return
-        data = self._fetch(remote)
-        if len(data) > MAX_ASSET_BYTES:
-            raise AssetTooLarge("远程文件超过 200MiB 限制")
-        digest = _sha256(data)
-        if expected and digest != expected:
-            raise ValueError(f"产物 SHA256 校验失败: {artifact['filename']}")
-        artifact["sha256"] = digest
-        artifact["size"] = len(data)
-        _atomic_write(path, data)
-        artifact["local_cached"] = True
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(f".{path.name}.part")
+        part.unlink(missing_ok=True)
+        digest = hashlib.sha256()
+        size = 0
+        completed = False
+        try:
+            if (self.http_streamer == self._default_streamer
+                    and (self._custom_fetcher or self.http_fetcher != self._default_fetcher)):
+                # 旧注入器仍返回 bytes；生产 fetcher 使用真正的分块流式下载。
+                data = self._fetch(remote)
+                with part.open("wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                digest.update(data)
+                size = len(data)
+            else:
+                self.http_streamer(remote, part, MAX_ASSET_BYTES)
+                with part.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                        size += len(chunk)
+                if size > MAX_ASSET_BYTES:
+                    raise AssetTooLarge("远程文件超过 512MiB 限制")
+            actual = digest.hexdigest()
+            if expected and actual != expected:
+                raise ValueError(f"产物 SHA256 校验失败: {artifact['filename']}")
+            os.replace(part, path)
+            artifact["sha256"] = actual
+            artifact["size"] = size
+            artifact["local_cached"] = True
+            completed = True
+        finally:
+            part.unlink(missing_ok=True)
+            if not completed:
+                # 失败下载不留下空平台目录，更不触碰其他已缓存产物。
+                try:
+                    path.parent.rmdir()
+                    self.releases_dir.rmdir()
+                except OSError:
+                    pass
 
-    def sync_github(self, repo: str | None = None) -> dict[str, Any]:
-        """同步最新 Release；所有网络访问均通过可注入 fetcher，便于离线测试。"""
-        config = self.get_config()
-        repo = _validate_repo(repo if repo is not None else config["github_repo"], allow_empty=False)
-        if repo != config["github_repo"]:
-            config["github_repo"] = repo
-            self.db.set_setting(CONFIG_KEY, config)
-        release = json.loads(self._fetch(GITHUB_API_LATEST.format(repo=repo), max_bytes=2 * 1024 * 1024))
-        if not isinstance(release, dict) or not isinstance(release.get("assets"), list):
+    def _github_releases(self, repo: str, channel: str) -> list[dict[str, Any]]:
+        if channel == "stable":
+            release = json.loads(self._fetch(GITHUB_API_LATEST.format(repo=repo), max_bytes=2 * 1024 * 1024))
+            releases = [release]
+        else:
+            payload = json.loads(self._fetch(GITHUB_API_RELEASES.format(repo=repo), max_bytes=2 * 1024 * 1024))
+            releases = payload if isinstance(payload, list) else payload.get("releases", []) if isinstance(payload, dict) else []
+        if not isinstance(releases, list):
             raise ValueError("GitHub Release 响应格式非法")
+        return [item for item in releases if isinstance(item, dict) and isinstance(item.get("assets"), list)]
+
+    def _manifest_from_release(self, release: dict[str, Any], channel: str) -> dict[str, Any]:
         assets = []
         for asset in release["assets"]:
             if not isinstance(asset, dict):
                 continue
             filename = _safe_filename(asset.get("name") or asset.get("filename") or "")
             item = {"id": str(asset.get("id") or ""), "filename": filename,
-                    "size": int(asset.get("size") or 0), "remote_url": _https_url(asset.get("browser_download_url"), "remote_url"),
+                    "size": _nonnegative_int(asset.get("size"), "asset.size"),
+                    "remote_url": _https_url(asset.get("browser_download_url"), "remote_url"),
                     "sha256": str(asset.get("digest") or "").removeprefix("sha256:").lower()}
             if item["sha256"] and not _SHA256_RE.fullmatch(item["sha256"]):
                 raise ValueError("GitHub 产物摘要格式非法")
             self._validate_official_url(item["remote_url"])
             assets.append(item)
         by_name = {item["filename"]: item for item in assets}
-        embedded = next((item for item in assets if item["filename"] == "releases-manifest.json"), None)
+        checksums = by_name.get("SHA256SUMS.txt")
+        if checksums:
+            content = self._fetch(checksums["remote_url"], max_bytes=1024 * 1024).decode("utf-8")
+            for line in content.splitlines():
+                match = re.match(r"^\s*([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$", line)
+                if not match or match.group(2) not in by_name:
+                    continue
+                item = by_name[match.group(2)]
+                digest = match.group(1).lower()
+                if item["sha256"] and item["sha256"] != digest:
+                    raise ValueError("GitHub digest 与 SHA256SUMS.txt 不一致")
+                item["sha256"] = digest
+        embedded = by_name.get("releases-manifest.json")
         if embedded:
             raw = json.loads(self._fetch(embedded["remote_url"], max_bytes=2 * 1024 * 1024))
+            raw["channel"] = channel
             manifest = validate_manifest(raw)
             for entry in manifest["platforms"].values():
-                # 内嵌清单以本次 Release 实际资产为同步范围，避免拉取已下架或第三方文件。
                 entry["artifacts"] = [a for a in entry.get("artifacts", []) if a["filename"] in by_name]
                 for artifact in entry["artifacts"]:
                     source = by_name[artifact["filename"]]
-                    if source:
-                        artifact.update({key: source[key] for key in ("id", "size", "remote_url")})
-                        if source["sha256"]:
-                            if artifact["sha256"] and artifact["sha256"] != source["sha256"]:
-                                raise ValueError("清单与 GitHub 产物 SHA256 不一致")
-                            artifact["sha256"] = source["sha256"]
-                    artifact["version"] = artifact.get("version") or manifest["version"]
+                    artifact.update({key: source[key] for key in ("id", "size", "remote_url")})
+                    if source["sha256"]:
+                        if artifact["sha256"] and artifact["sha256"] != source["sha256"]:
+                            raise ValueError("清单与 GitHub 产物 SHA256 不一致")
+                        artifact["sha256"] = source["sha256"]
         else:
             manifest = _empty_manifest()
             signatures: dict[str, str] = {}
@@ -676,39 +975,86 @@ class ClientReleaseService:
                     continue
                 platform, fmt = classified
                 entry = manifest["platforms"].setdefault(platform, {
-                    "version": "", "notes": "",
-                    "pub_date": "", "store_url": "", "artifacts": [],
+                    "version": "", "notes": "", "pub_date": "", "store_url": "", "artifacts": [],
                 })
                 entry["artifacts"].append({
-                    **item, "version": "", "notes": "",
-                    "pub_date": "", "arch": _arch(item["filename"]),
+                    **item, "version": "", "notes": "", "pub_date": "", "arch": _arch(item["filename"]),
                     "format": fmt, "signature": signatures.get(item["filename"], ""),
                     "updater_url": "", "local_cached": False, "tauri_target": "",
                 })
         version = str(release.get("tag_name") or manifest["version"]).removeprefix("v")
-        manifest["version"] = version
+        manifest.update(version=version, channel=channel, auto_notify=channel == "stable")
         _version_parts(version)
         if not manifest["pub_date"]:
             manifest["pub_date"] = str(release.get("published_at") or _utc_now())
         if not manifest["notes"]:
-            manifest["notes"] = str(release.get("body") or release.get("name") or "")
+            manifest["notes"] = _normalize_notes(release.get("body") or release.get("name") or "")
+        manifest["notes_lines"] = _notes_lines(manifest["notes"])
+        # 部分发布工具在 Release 自定义字段中携带 Android version_code。
+        manifest["version_code"] = _nonnegative_int(release.get("version_code"), "version_code")
         for platform, entry in manifest["platforms"].items():
             entry["version"] = str(entry.get("version") or version)
             entry["pub_date"] = entry.get("pub_date") or manifest["pub_date"]
             entry["notes"] = entry.get("notes") or manifest["notes"]
+            entry["notes_lines"] = _notes_lines(entry["notes"])
+            entry["version_code"] = entry.get("version_code") or manifest["version_code"]
             for artifact in entry["artifacts"]:
                 artifact["version"] = artifact.get("version") or entry["version"]
+                artifact["version_code"] = artifact.get("version_code") or entry["version_code"]
                 artifact["pub_date"] = artifact.get("pub_date") or entry["pub_date"]
                 artifact["notes"] = artifact.get("notes") or entry["notes"]
+                artifact["notes_lines"] = _notes_lines(artifact["notes"])
                 if platform in ("windows", "macos", "linux"):
                     target = {"windows": "windows", "macos": "darwin", "linux": "linux"}[platform]
                     if not artifact.get("tauri_target"):
                         artifact["tauri_target"] = target
                     artifact["updater_url"] = f"/api/client/tauri-updater/{target}/{artifact.get('arch') or 'x86_64'}/{{current_version}}"
-                self._download_asset(platform, artifact, download=config["auto_sync_assets"])
-        manifest = self.save_manifest(manifest)
-        return {"manifest": manifest, "github_repo": repo, "synced_assets": sum(
-            bool(a["local_cached"]) for entry in manifest["platforms"].values() for a in entry["artifacts"])}
+        return manifest
+
+    def sync_github(self, repo: str | None = None, channel: str = "stable", *,
+                    tag: str | None = None, prune: bool | None = None) -> dict[str, Any]:
+        """按稳定/测试/双通道同步；下载采用 .part 流式落盘与原子替换。"""
+        channel = str(channel or "stable").lower()
+        if channel not in ("stable", "beta", "all"):
+            raise ValueError("channel 仅支持 stable、beta 或 all")
+        config = self.get_config()
+        repo = _validate_repo(repo if repo is not None else config["github_repo"], allow_empty=False)
+        if repo != config["github_repo"]:
+            config["github_repo"] = repo
+            self.db.set_setting(CONFIG_KEY, config)
+        if tag is not None:
+            tag = _safe_filename(tag)
+            release = json.loads(self._fetch(GITHUB_API_TAG.format(repo=repo, tag=quote(tag, safe="")),
+                                           max_bytes=2 * 1024 * 1024))
+            if not isinstance(release, dict) or not isinstance(release.get("assets"), list):
+                raise ValueError("GitHub Release 响应格式非法")
+            selected = [(release, "beta" if release.get("prerelease") else "stable")]
+        else:
+            selected = []
+            for name in (("stable", "beta") if channel == "all" else (channel,)):
+                releases = self._github_releases(repo, name)
+                release = next((item for item in releases if bool(item.get("prerelease")) == (name == "beta")), None)
+                if release:
+                    selected.append((release, name))
+        manifests: dict[str, dict[str, Any]] = {}
+        synced_assets = 0
+        for release, name in selected:
+            manifest = self._manifest_from_release(release, name)
+            for platform, entry in manifest["platforms"].items():
+                for artifact in entry["artifacts"]:
+                    self._download_asset(platform, artifact, download=config["auto_sync_assets"])
+            # 所有资产校验成功后才切换公开清单，失败不会发布半个新版本。
+            manifests[name] = self.save_manifest(manifest, name)
+            synced_assets += sum(bool(a["local_cached"]) for entry in manifest["platforms"].values()
+                                 for a in entry["artifacts"])
+        if not selected:
+            raise ValueError("GitHub 没有符合条件的 Release")
+        result: dict[str, Any] = {"manifest": manifests.get(channel) or next(iter(manifests.values())),
+                                  "manifests": manifests, "github_repo": repo,
+                                  "synced_assets": synced_assets, "pruned": None}
+        if config["prune_orphan_releases"] if prune is None else prune:
+            result["pruned"] = self.prune_orphan_releases(keep_prev_stable=config["keep_prev_stable"], dry_run=False)
+        return result
 
 
 def _json_body(raw: bytes) -> dict[str, Any]:
@@ -722,23 +1068,40 @@ def _json_body(raw: bytes) -> dict[str, Any]:
 
 
 def register_client_release_routes(app: FastAPI, db: Any, releases_dir: Path | str | None = None,
-                                  http_fetcher: Callable[..., bytes] | None = None) -> ClientReleaseService:
+                                  http_fetcher: Callable[..., bytes] | None = None,
+                                  http_streamer: Callable[[str, Path, int], None] | None = None) -> ClientReleaseService:
     """薄注册入口；认证与同源校验沿用 http_routes 的全局中间件。"""
-    service = ClientReleaseService(db, releases_dir, http_fetcher)
+    service = ClientReleaseService(db, releases_dir, http_fetcher, http_streamer)
+
+    def requested_channel(request: Request, *, include_beta: bool = True) -> str | None:
+        value = request.query_params.get("channel")
+        if value is None:
+            return None
+        value = value.strip().lower()
+        if value not in CHANNELS:
+            raise HTTPException(status_code=400, detail="channel 仅支持 stable 或 beta")
+        return value
+
+    def include_beta(request: Request) -> bool:
+        return request.query_params.get("include_beta", "").strip().lower() in {"1", "true", "yes"}
 
     @app.api_route("/api/client/releases", methods=["GET", "HEAD"])
+    @app.api_route("/api/client-releases", methods=["GET", "HEAD"])
+    @app.api_route("/api/client-releases/releases", methods=["GET", "HEAD"])
     async def client_releases(request: Request):
         if request.method == "HEAD":
             return Response(headers={"Content-Type": "application/json"})
         return service.release_query(request, request.query_params.get("platform"),
-                                     request.query_params.get("current_version"), request.query_params.get("arch"))
+                                     request.query_params.get("current_version"), request.query_params.get("arch"),
+                                     requested_channel(request), include_beta(request))
 
     @app.api_route("/api/client/tauri-updater/latest.json", methods=["GET", "HEAD"])
     async def client_tauri_static(request: Request):
         # 静态端点必须先于动态端点注册；空清单也返回稳定的空 platforms 对象。
-        manifest = service.load_manifest()
+        manifest = service.load_manifest(requested_channel(request) or "stable")
         payload = {"version": manifest["version"], "notes": manifest["notes"],
-                   "pub_date": manifest["pub_date"], "platforms": {}}
+                   "notes_lines": manifest["notes_lines"], "pub_date": manifest["pub_date"],
+                   "channel": manifest["channel"], "auto_notify": manifest["auto_notify"], "platforms": {}}
         for platform, target in (("windows", "windows"), ("macos", "darwin"), ("linux", "linux")):
             best: dict[str, dict[str, Any]] = {}
             for artifact in manifest.get("platforms", {}).get(platform, {}).get("artifacts", []):
@@ -761,8 +1124,12 @@ def register_client_release_routes(app: FastAPI, db: Any, releases_dir: Path | s
         return payload
 
     @app.api_route("/api/client/tauri-updater/{target}/{arch}/{current_version}", methods=["GET", "HEAD"])
-    async def client_tauri_updater(request: Request, target: str, arch: str, current_version: str):
-        payload = service.tauri_latest(request, target, arch, current_version)
+    @app.api_route("/api/client-releases/tauri/{target}/{arch}/{current_version}", methods=["GET", "HEAD"])
+    @app.api_route("/api/client/tauri-updater/{channel}/{target}/{arch}/{current_version}", methods=["GET", "HEAD"])
+    async def client_tauri_updater(request: Request, target: str, arch: str, current_version: str,
+                                   channel: str | None = None):
+        payload = service.tauri_latest(request, target, arch, current_version,
+                                       requested_channel(request) or channel, include_beta(request))
         if payload is None:
             return Response(status_code=204)
         if request.method == "HEAD":
@@ -770,6 +1137,7 @@ def register_client_release_routes(app: FastAPI, db: Any, releases_dir: Path | s
         return payload
 
     @app.api_route("/api/client/download/{platform}/{filename}", methods=["GET", "HEAD"])
+    @app.api_route("/api/client-releases/download/{platform}/{filename}", methods=["GET", "HEAD"])
     async def client_download(request: Request, platform: str, filename: str):
         # 校验必须在读取文件和重定向之前完成，路径穿越统一返回 400。
         path = service.artifact_path(platform, filename)
@@ -799,10 +1167,13 @@ def register_client_release_routes(app: FastAPI, db: Any, releases_dir: Path | s
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/client/sync-github")
+    @app.post("/api/client-releases/sync-github")
     async def client_sync_github(request: Request):
         body = _json_body(await request.body())
         try:
-            return await asyncio.to_thread(service.sync_github, body.get("github_repo"))
+            async with service._sync_lock:
+                return await asyncio.to_thread(service.sync_github, body.get("github_repo"),
+                                                body.get("channel", "stable"), tag=body.get("tag"))
         except _FETCH_ERRORS as exc:
             raise HTTPException(status_code=502, detail=f"同步 GitHub 失败: {exc}") from exc
         except AssetTooLarge as exc:
@@ -811,12 +1182,76 @@ def register_client_release_routes(app: FastAPI, db: Any, releases_dir: Path | s
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/client/manifest")
+    @app.post("/api/client-releases/manifest")
     async def client_manifest_post(request: Request):
+        body = _json_body(await request.body())
         try:
-            manifest = service.save_manifest(_json_body(await request.body()))
+            channel = body.get("channel", "stable")
+            manifest = service.save_manifest(body, channel)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "manifest": manifest}
+
+    @app.post("/api/client/prune")
+    @app.post("/api/client-releases/prune")
+    async def client_prune(request: Request):
+        body = _json_body(await request.body())
+        if not isinstance(body.get("dry_run", True), bool):
+            raise HTTPException(status_code=400, detail="dry_run 必须是布尔值")
+        try:
+            return await asyncio.to_thread(service.prune_orphan_releases,
+                                           keep_prev_stable=body.get("keep_prev_stable", 1),
+                                           dry_run=body.get("dry_run", True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/client-releases/webhook")
+    @app.post("/api/client/webhook")
+    @app.post("/api/events/webhook/client-releases")
+    async def client_release_webhook(request: Request):
+        """GitHub release.published：原始字节 HMAC 验签后立即返回，后台幂等同步。"""
+        secret = (os.environ.get("TAILAI_CLIENT_RELEASE_WEBHOOK_SECRET")
+                  or os.environ.get("GITHUB_WEBHOOK_SECRET") or "")
+        if not secret:
+            raise HTTPException(status_code=503, detail="Webhook 密钥未配置")
+        raw = await request.body()
+        supplied = request.headers.get("x-tailai-signature") or request.headers.get("x-hub-signature-256", "")
+        supplied = supplied.strip()
+        if supplied.startswith("sha256="):
+            supplied = supplied[7:]
+        expected = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        if not supplied or not hmac.compare_digest(expected, supplied.lower()):
+            raise HTTPException(status_code=403, detail="Webhook 验签失败")
+        if request.headers.get("x-github-event", "").lower() != "release":
+            return {"ok": True, "ignored": True}
+        try:
+            event = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Webhook JSON 非法") from exc
+        if not isinstance(event, dict) or event.get("action") != "published":
+            return {"ok": True, "ignored": True}
+        release = event.get("release") if isinstance(event.get("release"), dict) else {}
+        tag = release.get("tag_name")
+        channel = str(event.get("channel") or release.get("channel") or ("beta" if release.get("prerelease") else "stable")).lower()
+        if channel not in CHANNELS:
+            raise HTTPException(status_code=400, detail="Webhook channel 非法")
+        key = f"{service.get_config()['github_repo']}:{tag}:{channel}"
+        if key in service._webhook_keys:
+            return {"ok": True, "accepted": True, "duplicate": True}
+        service._webhook_keys.add(key)
+
+        async def background_sync() -> None:
+            try:
+                async with service._sync_lock:
+                    await asyncio.to_thread(service.sync_github, channel=channel, tag=str(tag or ""))
+            except Exception:
+                # 允许运维修正仓库或临时网络问题后重试同一事件。
+                service._webhook_keys.discard(key)
+
+        task = asyncio.create_task(background_sync())
+        service._background_tasks.add(task)
+        task.add_done_callback(service._background_tasks.discard)
+        return {"ok": True, "accepted": True}
 
     return service
 

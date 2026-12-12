@@ -33,6 +33,9 @@
   let clientMetadataRequest = null;
   const CLIENT_UPDATE_CHECK_INTERVAL = 4 * 60 * 60 * 1000;
   const CLIENT_UPDATE_DISMISSED_KEY = 'tailai_client_update_dismissed_v1';
+  const CLIENT_UPDATE_DISMISSED_V2_PREFIX = 'tailai_client_update_dismissed_v2:';
+  const CLIENT_UPDATE_CHANNEL_KEY = 'tailai_client_update_channel_v1';
+  const CLIENT_SELECTED_PLATFORM_KEY = 'tailai_client_selected_platform_v1';
 
   function clientStore() {
     try {
@@ -228,8 +231,14 @@
 
   // 当前选中平台：用户显式选择优先，未选择或已失效时回落到设备识别结果。
   function currentSelectedPlatform() {
-    const selected = String(clientStore().clientSelectedPlatform || '');
+    const store = clientStore();
+    const prefs = store.uiPrefs && typeof store.uiPrefs === 'object' ? store.uiPrefs : {};
+    const selected = String(store.clientSelectedPlatform || prefs.client_selected_platform || '');
     if (releasePlatformIds.includes(selected)) return selected;
+    try {
+      const saved = typeof localStorage !== 'undefined' && localStorage.getItem(CLIENT_SELECTED_PLATFORM_KEY);
+      if (releasePlatformIds.includes(saved)) return saved;
+    } catch (_) {}
     return detectCurrentPlatform();
   }
 
@@ -260,17 +269,199 @@
     return /^v/i.test(raw) ? `v${raw.slice(1)}` : `v${raw}`;
   }
 
+  // 与 Android ServerStore 一致：HTTPS、回环 HTTP 与 Tailscale CGNAT HTTP 可信。
+  function isTailscaleIpv4(value) {
+    const match = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(String(value || ''));
+    if (!match) return false;
+    const [a, b, c, d] = match.slice(1).map(Number);
+    return a === 100 && b >= 64 && b <= 127 && c >= 0 && c <= 255 && d >= 0 && d <= 255;
+  }
+
   function safeClientUrl(value) {
     const raw = String(value || '').trim();
     if (!raw) return '';
     try {
       const url = new URL(raw, typeof window !== 'undefined' && window.location ? window.location.href : 'https://hub.example.com');
       const https = url.protocol === 'https:';
-      const loopback = url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
-      return https || loopback ? url.href : '';
+      const loopback = url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(url.hostname);
+      const tailscale = url.protocol === 'http:' && isTailscaleIpv4(url.hostname);
+      return https || loopback || tailscale ? url.href : '';
     } catch (_) {
       return '';
     }
+  }
+
+  function normalizeClientChannel(value) {
+    return String(value || '').trim().toLowerCase() === 'beta' ? 'beta' : 'stable';
+  }
+
+  function clientUpdateChannel() {
+    const prefs = clientStore().uiPrefs;
+    if (prefs && typeof prefs === 'object') return normalizeClientChannel(prefs.client_update_channel);
+    try {
+      return normalizeClientChannel(typeof localStorage !== 'undefined' && localStorage.getItem(CLIENT_UPDATE_CHANNEL_KEY));
+    } catch (_) { return 'stable'; }
+  }
+
+  function setClientUpdateChannel(channel) {
+    const next = normalizeClientChannel(channel);
+    const store = clientStore();
+    if (!store.uiPrefs || typeof store.uiPrefs !== 'object') store.uiPrefs = {};
+    store.uiPrefs.client_update_channel = next;
+    try { localStorage.setItem(CLIENT_UPDATE_CHANNEL_KEY, next); } catch (_) {}
+    // 复用全局偏好保存链路，让推荐设置与下载区保持同一份服务端偏好。
+    if (typeof saveUiPrefs === 'function') saveUiPrefs({ client_update_channel: next });
+    return next;
+  }
+
+  function currentServerOrigin() {
+    try {
+      if (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null') return window.location.origin;
+    } catch (_) {}
+    return 'unknown';
+  }
+
+  // 更新说明优先后端结构化条目；缺省时兼容 CRLF、中文分号和常见项目符号。
+  function clientNotesLines(value) {
+    const item = value && typeof value === 'object' ? value : {};
+    if (Array.isArray(item.notes_lines)) {
+      const supplied = item.notes_lines.map(line => String(line == null ? '' : line).replace(/\r\n?/g, '\n').trim()).filter(Boolean);
+      if (supplied.length) return supplied;
+    }
+    const notes = String(item.notes || '').replace(/\r\n?/g, '\n');
+    return notes.split('\n').flatMap(line => {
+      const clean = line.replace(/^\s*(?:[-*•·]|\d+[.、)）])\s*/, '').trim();
+      return clean ? clean.split(/[；;]/).map(part => part.trim()).filter(Boolean) : [];
+    });
+  }
+
+  function clientUpdateNotesText(update) {
+    return clientNotesLines(update).join('\n');
+  }
+
+  function clientUpdateChannelBadge(update) {
+    return normalizeClientChannel(update && update.channel) === 'beta' ? '测试版' : '正式版';
+  }
+
+  // 自动提醒只允许正式版且服务端允许；测试版与 auto_notify=false 永不自动弹。
+  function canAutoNotifyClientUpdate(update) {
+    return Boolean(update && update.has_update === true && update.channel !== 'beta' && update.auto_notify !== false);
+  }
+
+  function clientUpdateDismissedKey(update) {
+    const version = String(update && update.version || '').trim().replace(/^v/i, '');
+    if (!version) return '';
+    return CLIENT_UPDATE_DISMISSED_V2_PREFIX + encodeURIComponent(currentServerOrigin()) + ':'
+      + normalizeClientChannel(update && update.channel) + ':' + encodeURIComponent(version);
+  }
+
+  function isClientUpdateDismissed(update) {
+    const key = clientUpdateDismissedKey(update);
+    if (!key) return false;
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem(key) === '1') return true;
+    } catch (_) {}
+    // 仅兼容旧正式版记录；旧版本号无法区分服务器，绝不套用到测试版或其他来源。
+    const legacy = String(update && update.version || '').trim().replace(/^v/i, '');
+    try {
+      return normalizeClientChannel(update && update.channel) === 'stable' && currentServerOrigin() === 'https://hub.example.com'
+        && legacy && typeof localStorage !== 'undefined' && localStorage.getItem(CLIENT_UPDATE_DISMISSED_KEY) === legacy;
+    } catch (_) { return false; }
+  }
+
+  function rememberDismissedClientVersion(version, update) {
+    const item = update || { version, channel: clientUpdateChannel() };
+    if (item.force_update === true) return;
+    const key = clientUpdateDismissedKey(item);
+    try { if (key && typeof localStorage !== 'undefined') localStorage.setItem(key, '1'); } catch (_) {}
+  }
+
+  // 静默固定 stable；手动且开启 beta 时才携带 channel=beta&include_beta=1。
+  function clientReleaseQueryUrl(options) {
+    const opts = options || {};
+    const channel = opts.manual === true ? normalizeClientChannel(opts.channel) : 'stable';
+    const params = new URLSearchParams();
+    if (opts.platform) params.set('platform', String(opts.platform));
+    if (opts.currentVersion) params.set('current_version', String(opts.currentVersion));
+    if (opts.arch) params.set('arch', String(opts.arch));
+    if (opts.manual === true) {
+      params.set('channel', channel);
+      if (channel === 'beta') params.set('include_beta', '1');
+    }
+    const query = params.toString();
+    return '/api/client/releases' + (query ? '?' + query : '');
+  }
+
+  function normalizeClientArch(value) {
+    const arch = String(value || '').trim().toLowerCase();
+    if (['arm64', 'aarch64', 'arm64-v8a'].includes(arch)) return 'arm64';
+    if (['x64', 'x86_64', 'amd64'].includes(arch)) return 'x64';
+    if (['x86', 'i386', 'i686'].includes(arch)) return 'x86';
+    if (['universal', 'all', 'any'].includes(arch)) return 'universal';
+    return '';
+  }
+
+  function clientArchFromNavigator(nav) {
+    const source = nav || (typeof navigator !== 'undefined' ? navigator : null);
+    if (!source) return '';
+    const hints = [source.architecture, source.arch, source.userAgentData && source.userAgentData.architecture,
+      source.platform, source.userAgent || ''];
+    const text = hints.filter(Boolean).join(' ');
+    if (/arm64|aarch64|arm64-v8a/i.test(text)) return 'arm64';
+    if (/x86_64|amd64|x64|win32|intel/i.test(text)) return 'x64';
+    if (/\bx86\b|i386|i686/i.test(text)) return 'x86';
+    return '';
+  }
+
+  let clientHighEntropyArchPromise = null;
+  // UA-CH 高熵架构异步获取一次，失败时仍可使用 UA / navigator.platform 推断。
+  function detectClientArch() {
+    const immediate = normalizeClientArch(getNativeShell().arch) || clientArchFromNavigator();
+    if (immediate) return Promise.resolve(immediate);
+    if (clientHighEntropyArchPromise) return clientHighEntropyArchPromise;
+    clientHighEntropyArchPromise = (async () => {
+      try {
+        const nav = typeof navigator !== 'undefined' ? navigator : null;
+        if (nav && nav.userAgentData && typeof nav.userAgentData.getHighEntropyValues === 'function') {
+          const hints = await nav.userAgentData.getHighEntropyValues(['architecture', 'bitness', 'model']);
+          return normalizeClientArch(hints && hints.architecture) || (String(hints && hints.bitness) === '64' ? 'x64' : '');
+        }
+      } catch (_) {}
+      return '';
+    })();
+    return clientHighEntropyArchPromise;
+  }
+
+  function preferredClientArch() {
+    return clientStore().clientDetectedArch || normalizeClientArch(getNativeShell().arch) || clientArchFromNavigator();
+  }
+
+  function sortClientArtifacts(artifacts, preferredArch) {
+    const list = Array.isArray(artifacts) ? artifacts.filter(item => item && typeof item === 'object') : [];
+    const wanted = normalizeClientArch(preferredArch);
+    const rank = item => {
+      const arch = normalizeClientArch(item.arch);
+      if (wanted && arch === wanted) return 0;
+      if (wanted && arch === 'universal') return 1;
+      if (wanted && !arch) return 2;
+      return 3;
+    };
+    return list.map((item, index) => ({ item, index, rank: rank(item) })).sort((a, b) => a.rank - b.rank || a.index - b.index).map(row => row.item);
+  }
+
+  function clientArtifactRecommendation(artifact, preferredArch) {
+    const wanted = normalizeClientArch(preferredArch);
+    const arch = normalizeClientArch(artifact && artifact.arch);
+    return wanted && (arch === wanted || arch === 'universal') ? '推荐' : '其他架构';
+  }
+
+  function formatClientPubDate(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return '发布时间待同步';
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return raw;
+    try { return date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }); }
+    catch (_) { return raw; }
   }
 
   function updatePayload(shell, update) {
@@ -280,27 +471,20 @@
     return {
       version: String(item.latest_version || item.version || artifact.version || ''),
       notes: String(item.notes || artifact.notes || ''),
+      notes_lines: Array.isArray(item.notes_lines) ? item.notes_lines.slice() : clientNotesLines(item.notes || artifact.notes),
+      pub_date: String(item.pub_date || artifact.pub_date || ''),
+      channel: normalizeClientChannel(item.channel || artifact.channel),
+      auto_notify: item.auto_notify !== false,
+      force_update: item.force_update === true,
+      size: Number(item.size || artifact.size) || 0,
       url: download,
+      artifact: { ...artifact },
       signature: String(artifact.signature || item.signature || ''),
       sha256: String(artifact.sha256 || item.sha256 || ''),
       store_url: safeClientUrl(item.store_url || artifact.store_url || ''),
       platform: releasePlatformFor(shell),
       arch: shell ? shell.arch : ''
     };
-  }
-
-  // 读取本地忽略版本，只保存一个版本号，服务端发布新版本后自然恢复提示。
-  function dismissedClientVersion() {
-    try {
-      if (typeof localStorage === 'undefined') return '';
-      return String(localStorage.getItem(CLIENT_UPDATE_DISMISSED_KEY) || '').trim().replace(/^v/i, '');
-    } catch (_) { return ''; }
-  }
-
-  function rememberDismissedClientVersion(version) {
-    try {
-      if (typeof localStorage !== 'undefined' && version) localStorage.setItem(CLIENT_UPDATE_DISMISSED_KEY, String(version).replace(/^v/i, ''));
-    } catch (_) {}
   }
 
   function currentClientUpdate() {
@@ -339,23 +523,41 @@
     const banner = clientQuery('#clientUpdateBanner');
     if (!banner) return;
     const phase = clientUpdatePhase();
-    const show = Boolean(shell.active && update);
+    // 手动发现可展示；静默发现必须同时满足正式版与服务端 auto_notify。
+    const show = Boolean(shell.active && update && (update.force_update === true || update.manual === true || canAutoNotifyClientUpdate(update)));
     const force = Boolean(show && update.force_update === true);
-    const ignored = Boolean(update && dismissedClientVersion() === String(update.version || '').replace(/^v/i, ''));
+    const ignored = Boolean(update && isClientUpdateDismissed(update));
     const visible = show && (force || !ignored);
     banner.hidden = !visible;
-    if (!visible) return;
+    if (!visible) {
+      closeClientUpdateModal();
+      return;
+    }
     banner.classList.toggle('is-force', force);
     banner.dataset.updateVersion = update.version || '';
+    banner.dataset.updateChannel = normalizeClientChannel(update.channel);
     const busy = Boolean(phase && phase.busy);
     const manual = Boolean(phase && phase.manual);
     const text = clientQuery('#clientUpdateText', banner);
-    if (text) text.textContent = phase && phase.text
-      ? phase.text
-      : `发现客户端新版本 ${formatClientVersion(update.version)}（当前 ${formatClientVersion(shell.version)}）`;
+    if (text) {
+      text.textContent = phase && phase.text
+        ? phase.text
+        : `发现客户端新版本 ${formatClientVersion(update.version)}（当前 ${formatClientVersion(shell.version)}）`;
+      let badge = clientQuery('.client-update-channel-badge', text);
+      if (!badge && typeof document !== 'undefined') {
+        badge = document.createElement('span');
+        badge.className = 'client-update-channel-badge';
+        text.insertBefore(badge, text.firstChild);
+      }
+      if (badge) {
+        badge.textContent = clientUpdateChannelBadge(update);
+        badge.dataset.channel = normalizeClientChannel(update.channel);
+      }
+    }
     const notes = clientQuery('#clientUpdateNotes', banner);
     if (notes) {
-      notes.textContent = String(update.notes || '').trim();
+      // 横幅只展示首条摘要，保留完整多行说明到详情弹窗。
+      notes.textContent = clientNotesLines(update)[0] || '';
       notes.hidden = !notes.textContent;
     }
     const install = clientQuery('#clientUpdateInstallBtn', banner);
@@ -438,11 +640,13 @@
     const installLabel = !shell.capabilities.updater && canDownload
       ? '前往下载'
       : phase && phase.failed ? '重试更新' : '安装更新';
-    const actions = [
-      clientActionButton('install-shell', installLabel, {}, busy || !canInstall)
-    ];
+    const actions = [];
+    if (update) actions.push(clientActionButton('update-details', '更新详情'));
+    actions.push(clientActionButton('install-shell', installLabel, {}, busy || !canInstall));
     if (manual) actions.push(clientActionButton('manual-download', '手动下载'));
-    return `<div class="client-update-bar" data-client-update-phase="${clientEscape(phase ? phase.phase : update ? 'ready' : 'latest')}"><div><strong>${clientEscape(text)}</strong><small>${clientEscape(manual ? '可下载对应平台的安装包，按提示手动安装。' : '更新前请保存当前工作。')}</small></div><div class="client-apps-actions">${actions.join('')}</div></div>`;
+    const notes = update ? clientNotesLines(update) : [];
+    const notesHtml = notes.length ? `<div class="client-release-notes"><strong>更新说明 · ${clientEscape(clientUpdateChannelBadge(update))}</strong><ul>${notes.map(line => `<li>${clientEscape(line)}</li>`).join('')}</ul></div>` : '';
+    return `<div class="client-update-bar" data-client-update-phase="${clientEscape(phase ? phase.phase : update ? 'ready' : 'latest')}"><div><strong>${clientEscape(text)}</strong><small>${clientEscape(manual ? '可下载对应平台的安装包，按提示手动安装。' : '更新前请保存当前工作。')}</small>${notesHtml}</div><div class="client-apps-actions">${actions.join('')}</div></div>`;
   }
 
   // 原生更新事件与页面检查结果统一成设置卡片可消费的结构。
@@ -584,41 +788,46 @@
   async function requestShellUpdate(quiet) {
     const shell = getNativeShell();
     if (!shell.active || !shell.platform || !shell.version) return false;
-    // 自动检查只读服务端元数据，绝不对旧版 Android 调用可能触发大包静默下载的原生命令。
+    // 自动检查只读 stable 元数据，绝不对旧版 Android 调用可能触发大包静默下载的原生命令。
     if (clientMetadataRequest) return clientMetadataRequest;
     const store = clientStore();
-    const params = new URLSearchParams({
-      platform: releasePlatformFor(shell),
-      current_version: String(shell.version),
-      arch: shell.arch || ''
-    });
+    const manual = quiet !== true;
+    const arch = normalizeClientArch(shell.arch) || clientArchFromNavigator();
+    const url = clientReleaseQueryUrl({ manual, channel: clientUpdateChannel(),
+      platform: releasePlatformFor(shell), currentVersion: shell.version, arch });
     store.clientShellChecking = true;
     refreshClientAppsBody();
     refreshClientUpdateIndicators();
     clientMetadataRequest = (async () => {
       try {
-        const result = await clientFetch('/api/client/releases?' + params.toString(), { silent: true });
+        const result = await clientFetch(url, { silent: true });
         const update = result && result.update && typeof result.update === 'object' ? result.update : null;
+        const selectedChannel = normalizeClientChannel((result && result.channel) || (update && update.channel));
         store.clientShellCheckedAt = Date.now();
         store.clientShellUpdateError = '';
         if (update) {
           const hasUpdate = update.has_update === true;
-          store.clientShellUpdate = { has_update: hasUpdate, force_update: update.force_update === true, ...updatePayload(shell, update) };
-          if (!hasUpdate) clearClientUpdatePhase();
+          store.clientShellUpdate = { has_update: hasUpdate, manual, channel: selectedChannel,
+            auto_notify: result.auto_notify !== false, ...updatePayload(shell, update) };
+          if (!hasUpdate) {
+            clearClientUpdatePhase();
+            if (manual) clientToast('当前已是最新客户端版本');
+          }
         } else if (result && result.latest_version && result.current_version &&
           String(result.latest_version).replace(/^v/i, '') !== String(result.current_version).replace(/^v/i, '')) {
-          store.clientShellUpdate = { has_update: true, ...updatePayload(shell, result) };
+          store.clientShellUpdate = { has_update: true, manual, channel: selectedChannel, ...updatePayload(shell, result) };
         } else if (result && (result.has_update === false || result.available === false)) {
           store.clientShellUpdate = { has_update: false, version: String(shell.version) };
           clearClientUpdatePhase();
         }
-        if (store.clientShellUpdate && store.clientShellUpdate.has_update && !quiet) {
-          const latest = store.clientShellUpdate.version ? ` ${store.clientShellUpdate.version}` : '';
-          clientToast(`发现客户端新版本${latest}，可在设置中更新`, 3200);
+        if (store.clientShellUpdate && store.clientShellUpdate.has_update && manual) {
+          const latest = store.clientShellUpdate.version ? ` ${formatClientVersion(store.clientShellUpdate.version)}` : '';
+          clientToast(`发现客户端新版本${latest}`, 3200);
         }
         return true;
       } catch (error) {
         store.clientShellUpdateError = clientErrorMessage(error, '暂时无法检查更新');
+        if (manual) clientToast(`检查更新失败：${store.clientShellUpdateError}`);
         return false;
       } finally {
         store.clientShellChecking = false;
@@ -632,48 +841,11 @@
   async function checkNativeShellUpdate(quiet) {
     const shell = getNativeShell();
     if (!shell.active) {
-      clientToast('当前不在原生客户端中');
+      if (quiet !== true) clientToast('当前不在原生客户端中');
       return false;
     }
-    const store = clientStore();
-    // 手动检查优先交给原生壳；启动与定时复查仍只读取元数据，不触发旧版 Android 静默拉包。
-    if (shell.capabilities.updater && typeof window !== 'undefined' &&
-      typeof window.TailAINative.checkShellUpdate === 'function') {
-      store.clientShellChecking = true;
-      refreshClientAppsBody();
-      refreshClientUpdateIndicators();
-      try {
-        const result = await window.TailAINative.checkShellUpdate();
-        const item = result && typeof result === 'object' ? result : {};
-        if (item.status === 'checking') return true;
-        store.clientShellChecking = false;
-        if (item.available === true || item.has_update === true || item.status === 'ready') {
-          store.clientShellUpdateError = '';
-          applyNativeUpdate({ ...item, has_update: true }, quiet === true);
-          store.clientShellCheckedAt = Date.now();
-        } else if (item.available === false || item.has_update === false || item.status === 'up-to-date') {
-          store.clientShellUpdateError = '';
-          store.clientShellUpdate = { has_update: false, version: String(item.version || item.latest_version || '') };
-          store.clientShellCheckedAt = Date.now();
-          clearClientUpdatePhase();
-          if (quiet !== true) clientToast('当前已是最新客户端版本');
-        } else {
-          return requestShellUpdate(quiet === true);
-        }
-        refreshClientAppsBody();
-        refreshClientUpdateIndicators();
-        return true;
-      } catch (error) {
-        store.clientShellChecking = false;
-        if (error && error.code === 'unsupported') return requestShellUpdate(quiet === true);
-        store.clientShellUpdateError = clientErrorMessage(error, '暂时无法检查更新');
-        if (quiet !== true) clientToast(`检查壳更新失败：${store.clientShellUpdateError}`);
-        refreshClientAppsBody();
-        refreshClientUpdateIndicators();
-        return false;
-      }
-    }
-    return requestShellUpdate(quiet !== false);
+    // 静默与手动都走 Hub 元数据契约，确保 channel/auto_notify/notes_lines 精确对接且 beta 只由手动触发。
+    return requestShellUpdate(quiet === true);
   }
 
   function markClientInstallFailed(message) {
@@ -731,7 +903,7 @@
     store.clientShellAwaitingLegacyReady = false;
     setClientUpdatePhase('installing', '正在启动安装…', { busy: true });
     try {
-      if (shell.capabilities.updater && typeof window !== 'undefined' && typeof window.TailAINative.installShellUpdate === 'function') {
+      if ((shell.capabilities.updater || shell.platform === 'android') && typeof window !== 'undefined' && typeof window.TailAINative.installShellUpdate === 'function') {
         const result = await window.TailAINative.installShellUpdate(payload);
         const item = result && typeof result === 'object' ? result : {};
         if (item.status === 'not-ready' || item.code === 'not-ready') {
@@ -884,27 +1056,39 @@
     store.clientAppsErrors = {};
     refreshClientAppsBody();
     clientDataRequest = (async () => {
-      const suffix = force ? '?force=1' : '';
-      const [releaseResult, configResult] = await Promise.allSettled([
-        clientFetch('/api/client/releases' + suffix, { silent: true }),
-        clientFetch('/api/client/config' + suffix, { silent: true })
+      const suffix = force ? '&force=1' : '';
+      // 双通道都加载，切换分段即可查看对应最新包，无需等待第二次请求。
+      const [stableResult, betaResult, configResult] = await Promise.allSettled([
+        clientFetch('/api/client/releases?channel=stable' + suffix, { silent: true }),
+        clientFetch('/api/client/releases?channel=beta&include_beta=1' + suffix, { silent: true }),
+        clientFetch('/api/client/config' + (force ? '?force=1' : ''), { silent: true })
       ]);
       const errors = {};
-      if (releaseResult.status === 'fulfilled') {
-        store.clientReleases = normalizeClientReleases(releaseResult.value);
-        if (releaseResult.value && releaseResult.value.config) store.clientConfig = clientConfigFrom(releaseResult.value.config);
-      } else {
-        errors.releases = clientErrorMessage(releaseResult.reason, '版本加载失败');
+      const byChannel = {};
+      for (const [channel, result] of [['stable', stableResult], ['beta', betaResult]]) {
+        if (result.status === 'fulfilled') {
+          const normalized = normalizeClientReleases(result.value);
+          byChannel[channel] = { ...normalized, channel };
+          if (result.value && result.value.config) store.clientConfig = clientConfigFrom(result.value.config);
+        } else if (channel === 'stable') {
+          errors.releases = clientErrorMessage(result.reason, '版本加载失败');
+        } else {
+          errors.beta = clientErrorMessage(result.reason, '测试版加载失败');
+        }
       }
-      if (configResult.status === 'fulfilled') {
-        store.clientConfig = clientConfigFrom(configResult.value);
-      } else {
-        errors.config = clientErrorMessage(configResult.reason, '配置加载失败');
-      }
+      store.clientReleasesByChannel = byChannel;
+      if (byChannel[clientUpdateChannel()]) store.clientReleases = byChannel[clientUpdateChannel()];
+      if (configResult.status === 'fulfilled') store.clientConfig = clientConfigFrom(configResult.value);
+      else errors.config = clientErrorMessage(configResult.reason, '配置加载失败');
       store.clientAppsErrors = errors;
       store.clientAppsLoading = false;
       store.clientAppsLoadedAt = Date.now();
       refreshClientAppsBody();
+      void detectClientArch().then(arch => {
+        if (!arch || store.clientDetectedArch === arch) return;
+        store.clientDetectedArch = arch;
+        refreshClientAppsBody();
+      });
       return !errors.releases && !errors.config;
     })().finally(() => {
       clientDataRequest = null;
@@ -920,10 +1104,13 @@
     return `${(size / (1024 * 1024)).toFixed(size >= 10 * 1024 * 1024 ? 0 : 1)} MB`;
   }
 
-  function releaseEntry(platformId) {
-    const releases = clientStore().clientReleases || {};
+  function releaseEntry(platformId, requestedChannel) {
+    const store = clientStore();
+    const byChannel = store.clientReleasesByChannel;
+    const channel = requestedChannel ? normalizeClientChannel(requestedChannel) : clientUpdateChannel();
+    const releases = (byChannel && byChannel[channel]) || store.clientReleases || {};
     const entry = releases.platforms && releases.platforms[platformId];
-    return entry && typeof entry === 'object' ? entry : {};
+    return entry && typeof entry === 'object' ? { ...entry, channel } : {};
   }
 
   function releaseDownload(entry) {
@@ -998,11 +1185,12 @@
   // 平台内当前选中的产物：记录用户选择，失效时回落到后端默认直链对应的产物。
   function clientArtifactSelection(platformId) {
     const entry = releaseEntry(platformId);
-    const artifacts = clientArtifactList(entry);
+    const artifacts = sortClientArtifacts(clientArtifactList(entry), preferredClientArch());
     const store = clientStore();
     if (!store.clientSelectedArtifact || typeof store.clientSelectedArtifact !== 'object') store.clientSelectedArtifact = {};
     const selectedMap = store.clientSelectedArtifact;
-    const savedName = String(selectedMap[platformId] || '');
+    const selectionKey = `${platformId}:${clientUpdateChannel()}`;
+    const savedName = String(selectedMap[selectionKey] || '');
     let selected = artifacts.find(item => String(item.filename || '') === savedName) || null;
     if (!selected) {
       const defaultUrl = safeClientUrl(entry.download_url);
@@ -1012,7 +1200,7 @@
           return name && defaultUrl.includes(encodeURIComponent(name));
         }))
         || artifacts[0] || null;
-      selectedMap[platformId] = selected ? String(selected.filename || '') : '';
+      selectedMap[selectionKey] = selected ? String(selected.filename || '') : '';
     }
     return { entry, artifacts, selected };
   }
@@ -1054,7 +1242,7 @@
       }
     }
     const selection = platformId ? clientArtifactSelection(platformId) : null;
-    const artifacts = selection ? selection.artifacts : clientArtifactList(entry);
+    const artifacts = selection ? selection.artifacts : sortClientArtifacts(clientArtifactList(entry), preferredClientArch());
     const selected = selection ? selection.selected : null;
     const latest = selected
       || artifacts.find(item => !entry.version || !item.version || String(item.version) === String(entry.version))
@@ -1115,6 +1303,21 @@
     return `<div class="client-shell-banner"><div class="client-apps-env-main"><div><strong>${clientEscape(platformName)} 原生客户端</strong><small>壳版本 ${clientEscape(shell.version)} · ${clientEscape(shell.arch)}</small></div><div class="client-apps-actions">${actions.join('')}</div></div>${bridge}${updateText}</div>`;
   }
 
+  function renderClientChannelPicker() {
+    const store = clientStore();
+    const channel = clientUpdateChannel();
+    const byChannel = store.clientReleasesByChannel || {};
+    const tabs = ['stable', 'beta'].map(id => {
+      const release = byChannel[id] || {};
+      const version = String(release.version || '');
+      const active = channel === id;
+      const label = id === 'beta' ? '测试版' : '正式版';
+      return `<button type="button" class="client-channel-tab${active ? ' is-active' : ''}" data-client-action="select-channel" data-client-channel="${id}" aria-pressed="${active ? 'true' : 'false'}"><span>${label}</span><small>${version ? clientEscape(formatClientVersion(version)) : '暂无版本'}</small></button>`;
+    }).join('');
+    const errors = store.clientAppsErrors || {};
+    return `<div class="client-channel-picker" data-client-channel-picker><div class="client-channel-tabs" role="group" aria-label="客户端更新通道">${tabs}</div><p class="client-channel-hint">${channel === 'beta' ? '测试版仅手动检查更新时获取，不自动弹窗提醒；可能不稳定，请谨慎使用。' : '正式版为默认通道，静默自动检查仅获取正式版更新。'}</p>${errors.beta ? `<p class="client-apps-error" role="status">测试版加载失败：${clientEscape(errors.beta)}</p>` : ''}</div>`;
+  }
+
   // 按桌面端 / 移动端分栏渲染图标方卡，并在下方固定展示当前选中平台的下载操作条。
   function renderClientGrid() {
     const currentPlatform = detectCurrentPlatform();
@@ -1144,13 +1347,15 @@
     const selMeta = releaseMeta(selEntry, selected.id);
     const selVersion = String(selEntry.version || selMeta.latest.version || selMeta.compatVersion || '');
     const selNotes = String(selEntry.notes || selMeta.latest.notes || '');
+    const selNotesLines = clientNotesLines(selEntry.notes_lines ? selEntry : { notes: selNotes });
     const selStoreUrl = safeClientUrl(selEntry.store_url);
     // 同平台存在多个架构/格式时给一行紧凑胶囊，单包平台保持原有干净布局。
     const selPills = selMeta.artifacts.length > 1
       ? `<div class="client-artifact-pills" role="group" aria-label="安装包选择">${selMeta.artifacts.map(item => {
         const filename = String(item.filename || '');
         const active = item === selMeta.selected;
-        return `<button type="button" class="client-artifact-pill${active ? ' is-active' : ''}" data-client-action="select-artifact" data-client-platform="${clientEscape(selected.id)}" data-client-artifact="${clientEscape(filename)}" aria-pressed="${active ? 'true' : 'false'}">${clientEscape(clientArtifactLabel(selected.id, item))}</button>`;
+        const recommendation = clientArtifactRecommendation(item, preferredClientArch());
+        return `<button type="button" class="client-artifact-pill${active ? ' is-active' : ''}" data-client-action="select-artifact" data-client-platform="${clientEscape(selected.id)}" data-client-artifact="${clientEscape(filename)}" aria-pressed="${active ? 'true' : 'false'}"><span>${clientEscape(clientArtifactLabel(selected.id, item))}</span><small class="client-artifact-recommendation${recommendation === '推荐' ? ' is-recommended' : ''}">${recommendation}</small></button>`;
       }).join('')}</div>`
       : '';
     // 未同步时只留一条提示，避免大小、镜像来源与版本三处同时重复「待同步」。
@@ -1167,7 +1372,7 @@
       selMetaHtml = '<span class="client-app-notes">无需下载安装程序，用 Edge 或 Chrome 一键安装到桌面即可独立窗口运行（零系统拦截）</span>';
     } else {
       selMetaHtml = selMeta.url || selVersion
-        ? `<span>${clientEscape(formatClientSize(selMeta.latest.size))}</span><span class="client-app-mirror${selMeta.mirror === '待同步' ? ' is-muted' : ''}">${clientEscape(selMeta.mirror)}</span>${selNotes ? `<span class="client-app-notes">${clientEscape(selNotes)}</span>` : ''}`
+        ? `<span>${clientEscape(formatClientSize(selMeta.latest.size))}</span><span class="client-app-mirror${selMeta.mirror === '待同步' ? ' is-muted' : ''}">${clientEscape(selMeta.mirror)}</span>`
         : `<span class="client-app-notes">${clientEscape(selStoreUrl ? '支持通过商店安装' : '暂未同步该端安装包')}</span>`;
     }
     const selActions = selected.id === 'windows' && !selMeta.url && !selVersion
@@ -1196,7 +1401,10 @@
       selActions.push(guideButton.replace('<button type="button"', `<button type="button" aria-expanded="${guideOpen ? 'true' : 'false'}"`));
     }
     const selectedVersionText = selVersion ? formatClientVersion(selVersion) : (['windows', 'ios', 'harmony'].includes(selected.id) ? '桌面直达' : '待同步');
-    const selectedBar = `<div class="client-selected-bar" data-selected-platform="${selected.id}"><div class="client-selected-info"><div class="client-selected-head"><span class="client-selected-ic">${clientPlatformIcon(selected.id)}</span><strong>${clientEscape(selected.name)}</strong><small class="client-platform-format">${clientEscape(selected.format)}</small><span class="client-app-version">${clientEscape(selectedVersionText)}</span></div>${selPills}<div class="client-app-meta">${selMetaHtml}</div></div><div class="client-app-actions">${selActions.join('')}</div></div>`;
+    const notesHtml = selNotesLines.length
+      ? `<div class="client-release-notes" data-release-channel="${clientUpdateChannel()}"><strong>更新说明</strong><ul>${selNotesLines.map(line => `<li>${clientEscape(line)}</li>`).join('')}</ul></div>`
+      : '';
+    const selectedBar = `<div class="client-selected-bar" data-selected-platform="${selected.id}" data-selected-channel="${clientUpdateChannel()}"><div class="client-selected-info"><div class="client-selected-head"><span class="client-selected-ic">${clientPlatformIcon(selected.id)}</span><strong>${clientEscape(selected.name)}</strong><small class="client-platform-format">${clientEscape(selected.format)}</small><span class="client-app-version">${clientEscape(selectedVersionText)}</span><span class="client-update-channel-badge${clientUpdateChannel() === 'beta' ? ' is-beta' : ''}">${clientUpdateChannel() === 'beta' ? '测试版' : '正式版'}</span></div>${selPills}<div class="client-app-meta">${selMetaHtml}</div>${notesHtml}</div><div class="client-app-actions">${selActions.join('')}</div></div>`;
     const harmonyGuide = selected.id === 'harmony' && clientStore().clientHarmonyGuideOpen === true
       ? `<div class="client-harmony-guide" data-harmony-guide="1" role="region" aria-label="鸿蒙安装指引"><div class="client-harmony-guide-body"><strong>鸿蒙免审核安装指引</strong><ol class="client-harmony-guide-steps"><li><b>纯血鸿蒙 5.0+（推荐 · 永久有效）</b>：用自带华为浏览器打开本站，点右下角菜单「添加至桌面」，生成独立桌面图标即点即用；桌面模式下可点顶栏右上角刷新按钮更新页面。</li><li><b>鸿蒙 4.x / 卓易通</b>：鸿蒙 4.x 点上方下载 APK 直接安装；纯血鸿蒙可将 APK 移入「文件管理 → 我的手机 → ShareData/ShareFile」由卓易通打开安装。</li>${!selMeta.compatApk && Boolean(selMeta.url) ? '<li><b>开发者侧载 HAP</b>：纯血鸿蒙不支持手机直点安装 HAP，可下载到电脑用 HAP Installer 或 hdc install 签名安装。</li>' : ''}</ol></div><div class="client-harmony-guide-actions">${clientActionButton('copy-site-url', '复制本站地址', { platform: 'harmony' }, false)}</div></div>`
       : '';
@@ -1230,7 +1438,7 @@
   function renderClientAppsBody() {
     const store = clientStore();
     const errors = store.clientAppsErrors || {};
-    return `${renderNativeEnvironment()}${errors.releases ? `<div class="client-apps-error" role="status">版本加载失败：${clientEscape(errors.releases)}</div>` : ''}${renderClientGrid()}${renderClientConfigForm()}`;
+    return `${renderNativeEnvironment()}${renderClientChannelPicker()}${errors.releases ? `<div class="client-apps-error" role="status">版本加载失败：${clientEscape(errors.releases)}</div>` : ''}${renderClientGrid()}${renderClientConfigForm()}`;
   }
 
   function renderClientAppsPanel() {
@@ -1349,6 +1557,13 @@
       try { await loadClientAppsData(true); } finally { setClientButtonBusy(button, false); }
       return;
     }
+    if (action === 'select-channel') {
+      const channel = setClientUpdateChannel(button.dataset.clientChannel);
+      const store = clientStore();
+      store.clientReleases = (store.clientReleasesByChannel && store.clientReleasesByChannel[channel]) || store.clientReleases;
+      refreshClientAppsBody();
+      return;
+    }
     if (action === 'download') {
       await openClientUrl(button.dataset.clientUrl);
       return;
@@ -1392,7 +1607,12 @@
       const platformId = String(button.dataset.clientPlatform || '');
       if (!releasePlatformIds.includes(platformId)) return;
       const wasSelected = currentSelectedPlatform() === platformId;
-      clientStore().clientSelectedPlatform = platformId;
+      const store = clientStore();
+      store.clientSelectedPlatform = platformId;
+      if (!store.uiPrefs || typeof store.uiPrefs !== 'object') store.uiPrefs = {};
+      store.uiPrefs.client_selected_platform = platformId;
+      try { localStorage.setItem(CLIENT_SELECTED_PLATFORM_KEY, platformId); } catch (_) {}
+      if (typeof saveUiPrefs === 'function') saveUiPrefs({ client_selected_platform: platformId });
       if (!wasSelected) {
         refreshClientAppsBody();
         return;
@@ -1426,13 +1646,17 @@
       if (!selection.artifacts.some(item => String(item.filename || '') === filename)) return;
       const store = clientStore();
       if (!store.clientSelectedArtifact || typeof store.clientSelectedArtifact !== 'object') store.clientSelectedArtifact = {};
-      store.clientSelectedArtifact[platformId] = filename;
+      store.clientSelectedArtifact[`${platformId}:${clientUpdateChannel()}`] = filename;
       refreshClientAppsBody();
       return;
     }
     if (action === 'check-shell') {
       setClientButtonBusy(button, true, '检查中…');
       try { await checkNativeShellUpdate(false); } finally { setClientButtonBusy(button, false); }
+      return;
+    }
+    if (action === 'update-details') {
+      openClientUpdateModal(currentClientUpdate());
       return;
     }
     if (action === 'install-shell') {
@@ -1499,6 +1723,203 @@
     }, true);
   }
 
+  // 弹窗全部使用 createElement/textContent，更新说明与版本号绝不注入 HTML。
+  function clientUpdateModalNode(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = String(text);
+    return node;
+  }
+
+  function clientUpdateDownloadUrl(update, shell, arch) {
+    const entry = shell && shell.active ? releaseEntry(shell.platform, update.channel) : {};
+    const list = sortClientArtifacts(clientArtifactList(entry), arch || (shell && shell.arch));
+    const matching = list.find(item => !update.version || !item.version || String(item.version).replace(/^v/i, '') === String(update.version).replace(/^v/i, ''));
+    const artifact = matching || list[0] || update.artifact || {};
+    const url = clientArtifactUrl(artifact, entry, shell && shell.platform)
+      || safeClientUrl(update.url || update.store_url);
+    return { url, artifact, entry };
+  }
+
+  async function downloadClientUpdate(update, shell, button) {
+    const arch = await detectClientArch();
+    const picked = clientUpdateDownloadUrl(update, shell, arch);
+    if (!picked.url) return clientToast('暂无可下载的安装包，请稍后重试');
+    setClientButtonBusy(button, true, '准备下载…');
+    try {
+      if (shell.active) {
+        await openClientUrl(picked.url);
+      } else if (typeof document !== 'undefined') {
+        const link = document.createElement('a');
+        link.href = picked.url;
+        link.download = String(picked.artifact.filename || '');
+        link.rel = 'noopener';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } else {
+        await openClientUrl(picked.url);
+      }
+      clientToast('已开始下载，请按提示完成安装');
+    } catch (error) {
+      clientToast(`下载失败：${clientErrorMessage(error, '请稍后重试')}`);
+    } finally {
+      setClientButtonBusy(button, false);
+    }
+  }
+
+  function closeClientUpdateModal(force) {
+    const modal = clientQuery('#clientUpdateModal');
+    if (!modal) return;
+    if (force !== true && modal.dataset.forceUpdate === 'true') return;
+    const previous = modal.__previousFocus;
+    modal.remove();
+    document.documentElement.classList.remove('client-update-modal-open');
+    try { if (previous && typeof previous.focus === 'function') previous.focus(); } catch (_) {}
+  }
+
+  async function copyClientUpdateNotes(update, button) {
+    const text = clientUpdateNotesText(update);
+    if (!text) return clientToast('此版本暂无更新说明');
+    let copied = false;
+    try { if (typeof copyTextSafe === 'function') copied = await copyTextSafe(text); } catch (_) {}
+    if (!copied) {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        }
+      } catch (_) {}
+    }
+    if (copied && button) window.TailMotion?.markCopySuccess?.(button);
+    clientToast(copied ? '更新说明已复制' : '复制失败，请检查剪贴板权限');
+  }
+
+  function openClientUpdateModal(update) {
+    if (typeof document === 'undefined' || !document.body) return;
+    const item = update && typeof update === 'object' ? update : currentClientUpdate();
+    if (!item || item.has_update !== true) return clientToast('当前没有可查看的客户端更新');
+    closeClientUpdateModal(true);
+    const shell = getNativeShell();
+    const force = item.force_update === true;
+    const channel = normalizeClientChannel(item.channel);
+    const overlay = clientUpdateModalNode('div', 'client-update-modal-overlay');
+    overlay.id = 'clientUpdateModal';
+    overlay.dataset.forceUpdate = force ? 'true' : 'false';
+    overlay.setAttribute('role', 'presentation');
+    const dialog = clientUpdateModalNode('section', 'client-update-modal');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'clientUpdateModalTitle');
+    dialog.tabIndex = -1;
+
+    const header = clientUpdateModalNode('header', 'client-update-modal-head');
+    const heading = clientUpdateModalNode('div', 'client-update-modal-heading');
+    const eyebrow = clientUpdateModalNode('div', 'client-update-modal-eyebrow');
+    eyebrow.append(clientUpdateModalNode('span', `client-update-channel-badge${channel === 'beta' ? ' is-beta' : ''}`, channel === 'beta' ? '测试版' : '正式版'));
+    eyebrow.append(clientUpdateModalNode('span', '', force ? '强制更新' : '应用更新'));
+    const title = clientUpdateModalNode('h2', '', 'TailAI 客户端');
+    title.id = 'clientUpdateModalTitle';
+    heading.append(eyebrow, title);
+    header.append(heading);
+    if (!force) {
+      const close = clientUpdateModalNode('button', 'client-update-modal-close', '×');
+      close.type = 'button';
+      close.setAttribute('aria-label', '关闭更新详情');
+      close.addEventListener('click', () => closeClientUpdateModal());
+      header.append(close);
+    }
+
+    const body = clientUpdateModalNode('div', 'client-update-modal-body');
+    const versionRow = clientUpdateModalNode('div', 'client-update-version-row');
+    const current = clientUpdateModalNode('span', 'client-update-version-pill', formatClientVersion(shell.version || item.current_version || '未知'));
+    const arrow = clientUpdateModalNode('span', 'client-update-version-arrow', '→');
+    arrow.setAttribute('aria-hidden', 'true');
+    const target = clientUpdateModalNode('span', 'client-update-version-pill is-target', formatClientVersion(item.version));
+    versionRow.append(current, arrow, target);
+    const facts = clientUpdateModalNode('div', 'client-update-facts');
+    facts.append(clientUpdateModalNode('span', '', `发布时间：${formatClientPubDate(item.pub_date)}`),
+      clientUpdateModalNode('span', '', `包大小：${formatClientSize(item.size || (item.artifact && item.artifact.size))}`));
+    const notesHead = clientUpdateModalNode('div', 'client-update-notes-head');
+    notesHead.append(clientUpdateModalNode('h3', '', '更新说明'));
+    const copy = clientUpdateModalNode('button', 'soft-btn is-sm client-update-copy', '复制说明');
+    copy.type = 'button';
+    copy.addEventListener('click', () => void copyClientUpdateNotes(item, copy));
+    notesHead.append(copy);
+    const notes = clientUpdateModalNode('div', 'client-update-notes-list');
+    notes.tabIndex = 0;
+    notes.setAttribute('aria-label', '更新说明');
+    const lines = clientNotesLines(item);
+    if (lines.length) {
+      const list = clientUpdateModalNode('ul');
+      for (const line of lines) {
+        const li = clientUpdateModalNode('li');
+        li.append(clientUpdateModalNode('span', 'client-update-note-dot'));
+        li.append(clientUpdateModalNode('span', 'client-update-note-text', line));
+        list.append(li);
+      }
+      notes.append(list);
+    } else {
+      notes.append(clientUpdateModalNode('p', 'client-update-notes-empty', '此版本暂无更新说明'));
+    }
+    body.append(versionRow, facts, notesHead, notes);
+    if (force) body.append(clientUpdateModalNode('p', 'client-update-force-note', '此版本必须更新后才能继续使用。更新过程中请勿关闭应用。'));
+
+    const footer = clientUpdateModalNode('footer', 'client-update-modal-foot');
+    const secondary = clientUpdateModalNode('div', 'client-update-modal-secondary');
+    const later = clientUpdateModalNode('button', 'soft-btn', '稍后提醒');
+    later.type = 'button';
+    later.id = 'clientUpdateLaterBtn';
+    later.hidden = force;
+    later.addEventListener('click', () => closeClientUpdateModal());
+    const skip = clientUpdateModalNode('button', 'soft-btn', '跳过此版');
+    skip.type = 'button';
+    skip.id = 'clientUpdateSkipBtn';
+    skip.hidden = force;
+    skip.addEventListener('click', () => {
+      if (force || item.force_update === true) return;
+      rememberDismissedClientVersion(item.version, item);
+      closeClientUpdateModal();
+      refreshClientUpdateIndicators();
+    });
+    secondary.append(later, skip);
+    const install = clientUpdateModalNode('button', 'soft-btn is-accent client-update-primary',
+      shell.active && shell.capabilities.updater ? '立即更新' : '立即下载');
+    install.type = 'button';
+    install.id = 'clientUpdateModalInstallBtn';
+    install.addEventListener('click', async () => {
+      if (shell.active && (shell.capabilities.updater || shell.platform === 'android') && window.TailAINative.installShellUpdate) {
+        setClientButtonBusy(install, true, '正在启动…');
+        try { await installNativeShellUpdate(); } finally { setClientButtonBusy(install, false); }
+      } else {
+        await downloadClientUpdate(item, shell, install);
+      }
+    });
+    footer.append(secondary, install);
+    dialog.append(header, body, footer);
+    overlay.append(dialog);
+    overlay.__previousFocus = document.activeElement;
+    overlay.addEventListener('click', event => { if (event.target === overlay) closeClientUpdateModal(); });
+    overlay.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeClientUpdateModal();
+      }
+      if (event.key === 'Tab') {
+        const focusable = [...dialog.querySelectorAll('button:not([hidden]), [tabindex="0"]')].filter(node => !node.disabled);
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+    });
+    document.body.append(overlay);
+    document.documentElement.classList.add('client-update-modal-open');
+    dialog.focus();
+  }
+
   // 主横幅按钮只绑定一次，设置页仍使用既有事件委托。
   function bindClientUpdateBannerEvents() {
     const banner = clientQuery('#clientUpdateBanner');
@@ -1515,18 +1936,10 @@
       if (button.id === 'clientUpdateDismissBtn') {
         const update = currentClientUpdate();
         if (!update || update.force_update === true) return;
-        rememberDismissedClientVersion(update.version);
+        rememberDismissedClientVersion(update.version, update);
         refreshClientUpdateIndicators();
       }
-      if (button.id === 'clientUpdateDetailsBtn') {
-        try {
-          if (typeof openSettingsSheet === 'function') openSettingsSheet('system');
-          requestAnimationFrame(() => {
-            const section = clientQuery('#clientAppsSection');
-            if (section) section.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          });
-        } catch (_) { clientToast('请在设置的系统页面查看客户端更新'); }
-      }
+      if (button.id === 'clientUpdateDetailsBtn') openClientUpdateModal(currentClientUpdate());
     });
   }
 

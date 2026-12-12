@@ -11,7 +11,7 @@ entry/src/main/resources/rawfile/connect/ 下现有资源已与 shared/connect-u
 
 原生桥
 ------
-页面对象为 window.TailAINative，平台标识按本次鸿蒙端约定为 harmony，版本为 1.1.0。
+页面对象为 window.TailAINative，平台标识按本次鸿蒙端约定为 harmony，版本为 1.2.0。
 支持 setTheme、notify、openServerPicker、checkShellUpdate、installShellUpdate、openExternal。
 PC 桥能力为 false，对应方法以 unsupported 错误拒绝。
 桥接只允许本包 rawfile 连接页及当前已配置服务器来源；外部网页交给系统浏览器。

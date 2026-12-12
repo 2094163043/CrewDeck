@@ -11,16 +11,6 @@ fn active_url(_app: &AppHandle, state: &State<'_, Mutex<AppConfig>>) -> Result<S
     Ok(AppConfig::validate_url(&server.url)?.to_string().trim_end_matches('/').to_string())
 }
 
-/// 显式服务器地址优先；空白值视为未提供并回退到当前连接服务器。
-fn update_server(_app: &AppHandle, state: &State<'_, Mutex<AppConfig>>, server_url: Option<String>) -> Result<String, String> {
-    match server_url {
-        Some(value) if !value.trim().is_empty() => {
-            Ok(AppConfig::validate_url(&value)?.to_string().trim_end_matches('/').to_string())
-        }
-        _ => active_url(_app, state),
-    }
-}
-
 fn target_key() -> &'static str {
     match std::env::consts::OS {
         "windows" => "windows",
@@ -42,9 +32,44 @@ fn updater_key() -> String {
     format!("{}-{}", target_key(), arch_key())
 }
 
-/// 端点：{server_url}/api/client/tauri-updater/{target}/{arch}/{current_version}
+fn update_channel(channel: Option<&str>) -> Result<&'static str, String> {
+    match channel.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("stable") {
+        "stable" => Ok("stable"),
+        "beta" => Ok("beta"),
+        _ => Err("更新通道仅支持 stable 或 beta".into()),
+    }
+}
+
+/// 兼容现有单参数桥接：channel 可放在服务器 URL 查询参数中，也可由更新器显式传入。
+fn split_server_channel(server: &str) -> Result<(String, &'static str), String> {
+    let mut url = Url::parse(server).map_err(|error| error.to_string())?;
+    let pairs: Vec<_> = url.query_pairs()
+        .filter(|(key, _)| key != "channel")
+        .map(|(key, value)| format!("{}={}", key, value))
+        .collect();
+    let channel = update_channel(url.query_pairs().
+        .find(|(key, _)| key == "channel").map(|(_, value)| value.as_ref()))?;
+    url.set_query(if pairs.is_empty() { None } else { Some(&pairs.join("&")) });
+    Ok((url.to_string().trim_end_matches('/').to_string(), channel))
+}
+
+/// 桥接地址必须先摘除内部 channel 参数，再执行禁止查询参数的服务器校验。
+fn resolve_update_target(server: &str) -> Result<(String, &'static str), String> {
+    let (server, channel) = split_server_channel(server)?;
+    let server = AppConfig::validate_url(&server)?.to_string().trim_end_matches('/').to_string();
+    Ok((server, channel))
+}
+
+/// 端点：{server_url}/api/client/tauri-updater/{target}/{arch}/{current_version}?channel=...
 pub fn endpoint(server: &str, current: &str) -> String {
-    format!("{}/api/client/tauri-updater/{}/{}/{}", server.trim_end_matches('/'), target_key(), arch_key(), current)
+    let (server, channel) = split_server_channel(server).unwrap_or((server.trim_end_matches('/').to_string(), "stable"));
+    endpoint_for_channel(&server, current, channel)
+}
+
+fn endpoint_for_channel(server: &str, current: &str, channel: &str) -> String {
+    let base = server.trim_end_matches('/');
+    let separator = if base.contains('?') { "&" } else { "?" };
+    format!("{}/api/client/tauri-updater/{}/{}/{}{}channel={}", base, target_key(), arch_key(), current, separator, channel)
 }
 
 /// 仅比较 SemVer 的版本号、预发布标识与构建标识；非法输入一律视为非新版本。
@@ -155,30 +180,45 @@ mod tests {
     }
 }
 
-/// 命令注册统一在 bridge.rs 中完成，此处不再重复标注 #[tauri::command]。
-pub async fn check_shell_update(app: AppHandle, state: State<'_, Mutex<AppConfig>>, server_url: Option<String>) -> Result<serde_json::Value, String> {
-    let server = update_server(&app, &state, server_url)?;
-    let url = endpoint(&server, env!("CARGO_PKG_VERSION"));
+async fn check_shell_update_channel(app: AppHandle, state: State<'_, Mutex<AppConfig>>, server_url: Option<String>, channel: Option<&str>) -> Result<serde_json::Value, String> {
+    let (server, url_channel) = match server_url.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(requested_server) => resolve_update_target(requested_server)?,
+        None => (active_url(&app, &state)?, "stable"),
+    };
+    let channel = match channel {
+        Some(value) => update_channel(Some(value))?,
+        None => url_channel,
+    };
+    let url = endpoint_for_channel(&server, env!("CARGO_PKG_VERSION"), channel);
     let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().map_err(|error| error.to_string())?;
     let response = client.get(&url).send().await.map_err(|error| error.to_string())?;
     if response.status() == reqwest::StatusCode::NO_CONTENT {
         let current = env!("CARGO_PKG_VERSION");
         return Ok(serde_json::json!({
             "status": "up-to-date", "available": false, "has_update": false,
-            "version": current, "latest_version": current, "notes": "", "url": "", "signature": "",
-            "server": server
+            "version": current, "latest_version": current, "notes": "", "notes_lines": [],
+            "url": "", "signature": "", "channel": channel, "auto_notify": channel == "stable",
+            "force_update": false, "min_supported_version": "0.0.0", "server": server
         }));
     }
     let response = response.error_for_status().map_err(|error| error.to_string())?;
     let metadata: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
     let version = metadata.get("version").and_then(|item| item.as_str()).ok_or("更新响应缺少 version")?;
-    let notes = metadata.get("notes").and_then(|item| item.as_str()).unwrap_or("");
     let artifact = if metadata.get("url").is_some() && metadata.get("signature").is_some() {
         metadata.clone()
     } else {
         metadata.get("platforms").and_then(|item| item.as_object()).and_then(|items| items.get(&updater_key()))
             .cloned().ok_or("当前平台没有可用更新")?
     };
+    let notes = artifact.get("notes").or_else(|| metadata.get("notes")).and_then(|item| item.as_str()).unwrap_or("");
+    let notes_lines = artifact.get("notes_lines").or_else(|| metadata.get("notes_lines")).cloned()
+        .unwrap_or_else(|| serde_json::json!(notes.lines().collect::<Vec<_>>()));
+    let release_channel = artifact.get("channel").or_else(|| metadata.get("channel")).and_then(|item| item.as_str()).unwrap_or(channel);
+    let auto_notify = artifact.get("auto_notify").or_else(|| metadata.get("auto_notify")).and_then(|item| item.as_bool())
+        .unwrap_or(release_channel == "stable") && release_channel != "beta";
+    let force_update = artifact.get("force_update").or_else(|| metadata.get("force_update")).and_then(|item| item.as_bool()).unwrap_or(false);
+    let min_supported_version = artifact.get("min_supported_version").or_else(|| metadata.get("min_supported_version"))
+        .and_then(|item| item.as_str()).unwrap_or("0.0.0");
     let download_url = artifact.get("url").and_then(|item| item.as_str()).unwrap_or("");
     let signature = artifact.get("signature").and_then(|item| item.as_str()).unwrap_or("");
     if download_url.is_empty() || signature.is_empty() { return Err("更新产物缺少签名或下载地址".into()); }
@@ -189,9 +229,44 @@ pub async fn check_shell_update(app: AppHandle, state: State<'_, Mutex<AppConfig
     Ok(serde_json::json!({
         "status": if available { "ready" } else { "up-to-date" },
         "available": available, "has_update": available,
-        "version": version, "latest_version": version, "notes": notes,
+        "version": version, "latest_version": version, "notes": notes, "notes_lines": notes_lines,
+        "channel": release_channel, "auto_notify": auto_notify, "force_update": force_update,
+        "min_supported_version": min_supported_version,
         "url": download_url, "signature": signature, "server": server
     }))
+}
+
+/// 命令注册统一在 bridge.rs 中完成；保留原签名以兼容现有桥接与权限配置。
+pub async fn check_shell_update(app: AppHandle, state: State<'_, Mutex<AppConfig>>, server_url: Option<String>) -> Result<serde_json::Value, String> {
+    check_shell_update_channel(app, state, server_url, None).await
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::{endpoint_for_channel, resolve_update_target, split_server_channel, update_channel};
+
+    #[test]
+    fn appends_channel_to_update_endpoint() {
+        assert!(endpoint_for_channel("https://hub.example.com", "1.0.0", "beta").ends_with("/1.0.0?channel=beta"));
+        assert_eq!(update_channel(None), Ok("stable"));
+        assert!(update_channel(Some("nightly")).is_err());
+    }
+
+    #[test]
+    fn bridge_url_channel_is_removed_from_server_origin() {
+        let (server, channel) = split_server_channel("https://hub.example.com?channel=beta").unwrap();
+        assert_eq!(server, "https://hub.example.com");
+        assert_eq!(channel, "beta");
+    }
+
+    #[test]
+    fn bridge_beta_target_is_extracted_before_strict_url_validation() {
+        let (server, channel) = resolve_update_target("https://hub.example.com?channel=beta").unwrap();
+        assert_eq!(server, "https://hub.example.com/");
+        assert_eq!(channel, "beta");
+        assert!(resolve_update_target("https://hub.example.com?channel=beta&unexpected=1").is_err());
+        assert!(resolve_update_target("https://hub.example.com?channel=nightly").is_err());
+    }
 }
 
 /// 命令注册统一在 bridge.rs 中完成，此处不再重复标注 #[tauri::command]。
@@ -200,9 +275,14 @@ pub async fn install_shell_update(app: AppHandle, state: State<'_, Mutex<AppConf
         .and_then(|item| item.get("server"))
         .and_then(|value| value.as_str())
         .map(str::to_string);
+    let requested_channel = payload.as_ref().and_then(|item| item.get("channel")).and_then(|value| value.as_str()).map(str::to_string);
     let expected_version = payload.and_then(|item| item.get("version").and_then(|value| value.as_str()).map(str::to_string));
-    let server = update_server(&app, &state, requested_server)?;
-    let url = endpoint(&server, env!("CARGO_PKG_VERSION"));
+    let (server, url_channel) = match requested_server.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(requested_server) => resolve_update_target(requested_server)?,
+        None => (active_url(&app, &state)?, "stable"),
+    };
+    let channel = match requested_channel { Some(value) => update_channel(Some(&value))?, None => url_channel };
+    let url = endpoint_for_channel(&server, env!("CARGO_PKG_VERSION"), channel);
     let endpoint_url = Url::parse(&url).map_err(|error| error.to_string())?;
     // endpoints(...) 自身返回 Result，须先解包再 build()。
     let updater = app

@@ -32,6 +32,7 @@ from modules.cli_runners import (
 from modules.custom_providers import run_openai_chat_agent_turn
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
+from modules.relay_engine import ThreadRelayService
 from modules.turn_control import TurnControl
 
 
@@ -451,6 +452,110 @@ def test_intermediate_turn_with_unpaused_queue_skips_relay_completion(db, tmp_pa
     assert relay.calls == []
     assert relay.started == []
     assert db.get_thread(tid)['last_status'] == 'done'
+
+
+class FakeRelayRunner:
+    """接力下游运行器替身：只记录唤醒与广播，不启动真实引擎。"""
+
+    def __init__(self):
+        self.enqueued = []
+        self.events = []
+
+    def is_running(self, thread_id):
+        return False
+
+    async def enqueue_turn(self, thread_id, user_text, **kwargs):
+        self.enqueued.append((thread_id, user_text))
+        return {'queued': False}
+
+    def broadcast_global(self, event):
+        self.events.append(event)
+
+
+def test_run_turn_task_releases_lease_before_real_relay_claim(db, tmp_path, monkeypatch):
+    """正常最后一棒必须在接力回调前释放自身租约，真实原子领取可一次成功。"""
+    monkeypatch.setattr('modules.relay_engine.config.HUB_SLOT', 'single')
+    monkeypatch.setattr(gb, 'local_gateway', lambda db_, engine, row=None: True)
+    thread = db.create_thread(title='接力收尾', workspace_dir=str(tmp_path / 'ws'), preferred_engine='codex')
+    tid = thread['id']
+    target = db.create_thread(title='接力下游')['id']
+    relay = db.create_thread_relay(target, [tid], '接力收尾后启动')
+    _, assistant_id, plan = _prepare_turn(db, tid, tmp_path / 'ws')
+    manager = make_manager(db)
+    runner = FakeRelayRunner()
+    service = ThreadRelayService(db, runner)
+    manager.relay_service = service
+
+    async def fake_execute_cli_once(*, acc, **kwargs):
+        acc.content = '最后一棒已完成'
+        return acc, 0, ''
+
+    async def checked_finish(thread_id, status):
+        # 回调入口看到的正是已保存变更文件且移出活跃任务后的状态。
+        assert tid not in manager._active_tasks
+        assert tid not in db.list_live_leased_thread_ids()
+        return await original_finish(thread_id, status)
+
+    original_finish = service.handle_upstream_finished
+    service.handle_upstream_finished = checked_finish
+    manager._execute_cli_once = fake_execute_cli_once
+
+    async def scenario():
+        # 模拟 start_turn 已登记运行任务与活跃租约，收尾时由任务自身弹出。
+        manager._controls[tid] = TurnControl('turn-relay-lease', 'app-server', lambda _: None)
+        db.upsert_run_lease(tid)
+        manager._active_tasks[tid] = asyncio.current_task()
+        assert tid in db.list_live_leased_thread_ids()
+        await manager._run_turn_task(
+            thread_id=tid, assistant_msg_id=assistant_id, user_text='派单任务',
+            prior_messages=[], plan=plan, engine='codex', model='', effort='',
+            effective_exit='direct', permission_mode='plan', workspace_dir=str(tmp_path / 'ws'))
+
+    asyncio.run(scenario())
+    assert db.get_thread_relay(relay['id'])['status'] == 'triggered'
+    assert len(runner.enqueued) == 1 and runner.enqueued[0][0] == target
+    assert tid not in db.list_live_leased_thread_ids()
+
+
+def test_run_turn_task_keeps_lease_and_delays_relay_with_unpaused_queue(db, tmp_path, monkeypatch):
+    """未暂停排队消息时保留运行租约，且不得提前登记上游完成。"""
+    monkeypatch.setattr('modules.relay_engine.config.HUB_SLOT', 'single')
+    monkeypatch.setattr(gb, 'local_gateway', lambda db_, engine, row=None: True)
+    thread = db.create_thread(title='队列接力收尾', workspace_dir=str(tmp_path / 'ws'), preferred_engine='codex')
+    tid = thread['id']
+    target = db.create_thread(title='队列接力下游')['id']
+    relay = db.create_thread_relay(target, [tid], '整段队列结束后再接力')
+    _, assistant_id, plan = _prepare_turn(db, tid, tmp_path / 'ws')
+    manager = make_manager(db)
+    runner = FakeRelayRunner()
+    manager.relay_service = ThreadRelayService(db, runner)
+    manager._queued_turns[tid] = [{'text': '下一条'}]
+    manager._queue_paused[tid] = False
+
+    async def fake_execute_cli_once(*, acc, **kwargs):
+        acc.content = '中间轮完成'
+        return acc, 0, ''
+
+    async def no_next(_tid):
+        return None
+
+    manager._execute_cli_once = fake_execute_cli_once
+    manager._start_next_queued = no_next
+
+    async def scenario():
+        manager._controls[tid] = TurnControl('turn-queue-lease', 'app-server', lambda _: None)
+        db.upsert_run_lease(tid)
+        manager._active_tasks[tid] = asyncio.current_task()
+        await manager._run_turn_task(
+            thread_id=tid, assistant_msg_id=assistant_id, user_text='派单任务',
+            prior_messages=[], plan=plan, engine='codex', model='', effort='',
+            effective_exit='direct', permission_mode='plan', workspace_dir=str(tmp_path / 'ws'))
+
+    asyncio.run(scenario())
+    assert tid in db.list_live_leased_thread_ids()
+    assert runner.enqueued == []
+    fresh = db.get_thread_relay(relay['id'])
+    assert fresh['status'] == 'waiting' and fresh['completed_ids'] == []
 
 
 def test_run_turn_task_without_services_still_finishes(db, tmp_path, monkeypatch):

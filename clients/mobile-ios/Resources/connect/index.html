@@ -50,7 +50,8 @@
     <section id="update-banner" class="update-banner" aria-live="polite" hidden>
       <div class="update-copy">
         <strong id="update-title">发现新版本</strong>
-        <p id="update-notes" class="update-notes"></p>
+        <div id="update-meta" class="update-meta" hidden></div>
+        <div id="update-notes" class="update-notes" tabindex="0" aria-label="完整更新说明"></div>
         <p id="update-error" class="update-error" role="alert" hidden></p>
         <a id="update-manual" class="update-manual" href="#" target="_blank" rel="noopener noreferrer" hidden>手动下载更新</a>
         <div id="update-progress" class="update-progress" hidden><span id="update-progress-bar"></span></div>
@@ -129,8 +130,13 @@
     </section>
 
     <footer id="native-status" class="footer">
+      <p class="footer-hint">进入工作台后，可按需一键应用推荐设置，也可直接跳过，稍后在设置中打开。</p>
       <span id="native-version">网页预览</span>
       <button id="check-update" class="button update-check" type="button" hidden>检查更新</button>
+      <label class="beta-preference" for="beta-updates">
+        <input id="beta-updates" type="checkbox">
+        接收测试版更新（仅手动检查）
+      </label>
     </footer>
   </main>
   <script src="./connect.js"></script>

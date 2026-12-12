@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <!-- 副屏监工：独立页面，只读防误触，禁止任何写操作 -->
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0a0e16" id="metaThemeColor" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -23,7 +23,7 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/monitor.css?v=7efad172ef" />
+  <link rel="stylesheet" href="/static/monitor.css?v=272a86a4aa" />
 </head>
 <body>
   <!-- ═══ 顶部单行紧凑状态条 ═══ -->
@@ -59,7 +59,7 @@
     <div class="mon-top-right">
       <span id="monClock" class="mon-clock" title="东八区实时时钟">--:--:--</span>
       <span id="chanState" class="mon-chan is-wait" title="实时通道状态">
-        <i class="mon-chan-dot" aria-hidden="true"></i><em id="chanLabel">连接中</em>
+        <i class="mon-chan-dot" aria-hidden="true"></i><em id="chanLabel">连接中</em><span id="freshness" style="font-size:11px;opacity:.72">最后更新 —</span>
       </span>
       <button type="button" id="themeBtn" class="mon-top-btn" title="切换暗/亮主题">暗</button>
       <button type="button" id="fsBtn" class="mon-top-btn" title="切换全屏">全屏</button>
@@ -156,15 +156,17 @@
     <div class="orbit-layout">
       <!-- 主舞台：精密双层星盘 -->
       <div class="orbit-stage" id="orbitStage">
-        <canvas id="orbitCanvas" aria-label="星盘动画：活跃会话、接力与哨兵态势"></canvas>
+        <canvas id="orbitCanvas" role="img" aria-label="动态多 CLI 星盘：主星稳态锚定，会话与子代理环绕，彩色贝塞尔光流表示派单、盲审、打回、回执与接力" aria-describedby="orbitSummary"></canvas>
+        <p id="orbitSummary" class="sr-only" aria-live="polite">星盘正在同步态势</p>
         <!-- 只读星体详情浮卡 -->
         <div id="orbitTooltip" class="orbit-tooltip" role="tooltip" hidden></div>
         <!-- 精密图例胶囊条 -->
-        <div class="orbit-legend" aria-hidden="true">
-          <span class="legend-pill"><i class="lg-dot lg-core"></i>主审星枢</span>
-          <span class="legend-pill"><i class="lg-dot lg-worker"></i>并行执行</span>
-          <span class="legend-pill"><i class="lg-dot lg-relay"></i>跨会话接力</span>
-          <span class="legend-pill"><i class="lg-dot lg-sentinel"></i>顾问与主动管家</span>
+        <div class="orbit-legend" role="list" aria-label="光流语义图例">
+          <span class="legend-pill" role="listitem"><i class="lg-dot lg-dispatch" aria-hidden="true"></i>派单</span>
+          <span class="legend-pill" role="listitem"><i class="lg-dot lg-review" aria-hidden="true"></i>盲审</span>
+          <span class="legend-pill" role="listitem"><i class="lg-dot lg-rework" aria-hidden="true"></i>打回</span>
+          <span class="legend-pill" role="listitem"><i class="lg-dot lg-return" aria-hidden="true"></i>回执</span>
+          <span class="legend-pill" role="listitem"><i class="lg-dot lg-relay" aria-hidden="true"></i>接力</span>
         </div>
       </div>
       <!-- 紧凑实况条：桌面/iPad 横屏在侧边，竖屏/手机落到底部 -->
@@ -176,6 +178,6 @@
     </div>
   </section>
 
-  <script src="/static/monitor.js?v=8f2067b954" defer></script>
+  <script src="/static/monitor.js?v=e8017c6a7f" defer></script>
 </body>
 </html>

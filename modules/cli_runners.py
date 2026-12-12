@@ -492,6 +492,7 @@ def build_cli_command(
     resume_session_id: str | None = None,
     kimi_mode: str = "oauth",
     env: dict | None = None,
+    system_rules: str = '',
 ) -> tuple[list[str], bytes | None]:
     """Build native CLI command array and optional stdin payload."""
     model = (model or "").strip()
@@ -554,6 +555,9 @@ def build_cli_command(
             cmd.extend(["--model", model])
         if effort in ('low', 'medium', 'high', 'max') and engine in ('claude', 'glm'):
             cmd.extend(["--effort", effort])
+        if system_rules:
+            # Claude 独立系统通道，不把规则拼进 stdin 首句。
+            cmd.extend(['--append-system-prompt', system_rules])
         if resume_session_id:
             cmd.extend(["--resume", resume_session_id])
         return cmd, prompt.encode("utf-8")
@@ -783,6 +787,9 @@ class StreamTurnAccumulator:
         self._codex_partial_answers = set()
         self._codex_seen_tools = set()
         self._codex_usage_baseline: dict[str, int] | None = None
+        # 原生 CLI 标题实时状态；空值绝不清空已有标题。
+        self.native_title = ''
+        self.native_title_received = False
         self.errors: list[str] = []
         self.input_tokens: int = 0
         self.cached_tokens: int = 0
@@ -3289,12 +3296,14 @@ class ThreadRunManager:
                                    advisor_enabled: bool = False,
                                    advisor_harness: str = '', advisor_gate_limit: int = 3,
                                    advisor_breaker_pct: float = 30,
-                                   memory_fp: str = '', memory_block: str = '') -> tuple[str, str | None]:
-        """按原生会话指纹决定是否注入完整规则；返回 (最终提示词, 待登记的指纹)。
+                                   memory_fp: str = '', memory_block: str = '',
+                                   return_system_rules: bool = False):
+        """按原生会话指纹决定是否注入完整规则；缺省返回 (最终提示词, 指纹)。
 
         memory_fp / memory_block 为跨会话长期记忆的独立指纹位与上下文块：
         记忆变化会改变指纹，从而在续聊时重新注入完整规则与最新记忆块；
         记忆未变化时走既有跳过路径，不重复注入记忆内容。
+        return_system_rules=True 时返回 (纯净用户消息, 指纹, 独立系统规则)。
         """
         from .subagent_harness import resolve_subagent_runtime
         runtime = resolve_subagent_runtime(
@@ -3316,13 +3325,19 @@ class ThreadRunManager:
             advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
             memory_fp=memory_fp,
         )
+        def split_result(user_prompt, pending, rules='', reminder=''):
+            if not return_system_rules:
+                wrapped = f'<workspace-rules>\n{rules}\n</workspace-rules>\n\n' if rules else ''
+                return (wrapped + reminder + user_prompt), pending
+            return user_prompt, pending, rules + reminder
+
         if resume_session_id and self._session_rule_fingerprints.get((engine, resume_session_id)) == fingerprint:
             # 同一原生会话续聊且补充规则与模式未变：不再重复拼接数千字契约。
             if permission_mode == 'delegate' and native_orchestrator:
-                return prompt_to_send, None
+                return split_result(prompt_to_send, None)
             if permission_mode == 'delegate':
-                return self._RESUME_RULE_REMINDER + prompt_to_send, None
-            return prompt_to_send, None
+                return split_result(prompt_to_send, None, reminder=self._RESUME_RULE_REMINDER)
+            return split_result(prompt_to_send, None)
         label = _subagent_display_label(default_subagent, self.db)
         if default_subagent_account == ea.DEFAULT:
             meta = gb.inspect_default_account(self.db, default_subagent)
@@ -3356,8 +3371,8 @@ class ThreadRunManager:
             # 原生规划器与执行器共用上下文，不再注入要求外部 tailai-subagent 的四步硬契约。
             native_hint = (f'当前会话已直通 AGY 原生 Orchestrator（{native_orchestrator}），'
                            '由原生规划器与执行器在同上下文内完成规划、改动与复核，无需调用 tailai-subagent。\n')
-            return prefix + native_hint + prompt_to_send, fingerprint
-        return prefix + hint + prompt_to_send, fingerprint
+            return split_result(prompt_to_send, fingerprint, prefix + native_hint)
+        return split_result(prompt_to_send, fingerprint, prefix + hint)
 
     def _session_memory_space_id(self, thread_id: str) -> str:
         """安全获取会话归属的 space_id（取首个绑定空间）；任何异常返回空串。"""
@@ -3386,6 +3401,19 @@ class ThreadRunManager:
             return SpacesManager(self.db).build_space_context_prefix(thread_id)
         except Exception:
             return ''
+
+    def sync_title_to_native_async(self, thread_id: str, title: str) -> None:
+        """手动/AI 改名后异步对齐 Codex，不阻塞 HTTP 或标题主流程。"""
+        from .codex_server import sync_title_to_codex_async
+        try:
+            task = asyncio.create_task(sync_title_to_codex_async(self.db, thread_id, title))
+        except RuntimeError:
+            return
+
+        def finished(done):
+            if not done.cancelled() and done.exception() is not None:
+                logging.getLogger(__name__).warning('Codex 标题异步回写异常 thread_id=%s', thread_id)
+        task.add_done_callback(finished)
 
     def _remember_rule_fingerprint(self, acc: StreamTurnAccumulator, engine: str) -> None:
         """本轮拿到有效原生 session_id 后登记指纹，供下一轮续聊判断。"""
@@ -3599,11 +3627,24 @@ class ThreadRunManager:
                 if budget_guard is not None:
                     budget_guard.mark_own_write()
 
+        system_rules = ''
+
+        def apply_native_title(raw_title):
+            from .thread_titles import apply_native_cli_title
+            messages = self.db.list_messages(thread_id)
+            user_prompt = next((str(m.get('content') or '') for m in messages if m.get('role') == 'user'), '')
+            title = apply_native_cli_title(self.db, self, thread_id, raw_title,
+                                           engine=engine, user_prompt=user_prompt)
+            if title:
+                acc.native_title = title
+                acc.native_title_received = True
+            return title
+
         if not native_slash:
             supplement = local_rules_text(workspace_dir).strip()
             # 薄接入跨会话长期记忆：安全获取记忆块与独立指纹位（异常零阻断）。
             memory_block, memory_fp = self._session_memory_context(thread_id, prompt_to_send, workspace_dir)
-            prompt_to_send, pending_fingerprint = self._compose_prompt_with_rules(
+            prompt_to_send, pending_fingerprint, system_rules = self._compose_prompt_with_rules(
                 engine=engine, resume_session_id=resume_session_id, permission_mode=permission_mode,
                 prompt_to_send=prompt_to_send, supplement=supplement, default_subagent=default_subagent,
                 default_subagent_model=default_subagent_model, default_subagent_effort=default_subagent_effort,
@@ -3617,7 +3658,7 @@ class ThreadRunManager:
                 subagent_verify_rounds=subagent_runtime['subagent_verify_rounds'],
                 advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
                 advisor_gate_limit=advisor_gate_limit, advisor_breaker_pct=advisor_breaker_pct,
-                memory_fp=memory_fp, memory_block=memory_block,
+                memory_fp=memory_fp, memory_block=memory_block, return_system_rules=True,
             )
             cowork_prefix = msh.build_cowork_context_prefix(self.db, thread_id, workspace_dir=workspace_dir)
             # 薄接入空间上下文前缀：会话归属空间时附加到本轮上下文前缀（不改写用户原消息）。
@@ -3757,12 +3798,13 @@ class ThreadRunManager:
                     attachments=attachments, control=self._controls[thread_id], acc=acc, progress=_on_progress,
                     register=register_native, reuse_pool=True)
                 if adapter == 'app-server':
-                    return await run_codex_server(**args, native_slash=native_slash and prompt_to_send.split(None, 1)[:1] == ['/review'])
+                    return await run_codex_server(**args, system_rules=system_rules, on_title=apply_native_title,
+                        native_slash=native_slash and prompt_to_send.split(None, 1)[:1] == ['/review'])
                 if adapter == 'agy-acp':
                     # 分层静默看门狗：注入排空态与子代理在跑探测回调，
                     # 防止孤儿后台进程把单轮对话或旧槽排空无限期拖死。
                     return await run_agy_acp_server(
-                        **args, stop_event=stop_event,
+                        **args, stop_event=stop_event, system_rules=system_rules, on_title=apply_native_title,
                         is_draining=self._build_agy_drain_probe(),
                         has_active_subagents=self._build_agy_subagent_probe(thread_id, assistant_msg_id))
                 if adapter == 'dsh-acp':
@@ -3773,8 +3815,8 @@ class ThreadRunManager:
                     from .kimi_acp_server import run_kimi_acp_turn
                     return await run_kimi_acp_turn(
                         **{**args, 'permission': 'plan' if permission_mode == 'plan' else 'auto'},
-                        stop_event=stop_event, account_key=main_account)
-                return await run_pi_rpc_server(**args, stop_event=stop_event)
+                        stop_event=stop_event, account_key=main_account, on_title=apply_native_title)
+                return await run_pi_rpc_server(**args, stop_event=stop_event, on_title=apply_native_title)
             except ProviderBudgetStopped as exc:
                 return acc, 1, str(exc)
             finally:
@@ -3797,6 +3839,7 @@ class ThreadRunManager:
                 effort=effective_effort,
                 permission_mode=permission_mode,
                 resume_session_id=resume_session_id,
+                system_rules=system_rules,
             )
         elif engine == "kimi":
             # 原生斜杠等不支持 ACP 的少量场景回退到 2.10.0 单次命令。
@@ -3822,12 +3865,17 @@ class ThreadRunManager:
                 effort=effective_effort,
                 permission_mode=permission_mode,
                 resume_session_id=resume_session_id,
+                system_rules=system_rules,
             )
             if engine == "codex" and resume_session_id:
                 acc._codex_usage_baseline = codex_usage_baseline(
                     base_env.get("CODEX_HOME") or str(Path(base_env["HOME"]) / ".codex"), resume_session_id)
             if engine == "workbuddy" and permission_mode != "plan":
                 base_env["CODEBUDDY_IS_SANDBOX"] = "1"
+
+        # 无独立系统通道的引擎保留清晰包裹的独立规则段。
+        if system_rules and engine not in ('agy', 'codex', 'claude', 'glm'):
+            prompt_to_send = f'<workspace-rules>\n{system_rules}\n</workspace-rules>\n\n' + prompt_to_send
 
         env = gb.direct_env(base_env) if local else self.exit_router.build_cli_env(base_env, effective_exit, pty_mode=False)
         stderr_chunks: list[str] = []
@@ -4518,6 +4566,19 @@ class ThreadRunManager:
             self._turn_accs.pop(thread_id, None)
             ticker.cancel()
             await acc.refresh_agy_checkpoint(force=True)
+            if engine == 'agy' and acc.session_id and not acc.native_title_received:
+                try:
+                    from .thread_titles import read_agy_native_title_from_db
+                    account_home = ea.home(engine, current_account, HOME_DIR)
+                    raw_title = await asyncio.to_thread(read_agy_native_title_from_db,
+                                                        current_account, acc.session_id, account_home)
+                    if raw_title:
+                        from .thread_titles import apply_native_cli_title
+                        apply_native_cli_title(self.db, self, thread_id, raw_title,
+                                               engine=engine, user_prompt=user_text)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning('AGY 原生标题兜底读取失败 thread_id=%s reason=%s',
+                                                       thread_id, type(exc).__name__)
             duration_ms = int((time.perf_counter()-t0)*1000)
             if thread_id in self._cancelled_threads:
                 status = 'cancelled'
@@ -4709,6 +4770,12 @@ class ThreadRunManager:
             queue_will_continue = (final_status == 'done' and bool(self._queued_turns.get(thread_id))
                                     and not bool(self._queue_paused.get(thread_id)))
             if self.relay_service is not None and not queue_will_continue:
+                try:
+                    # 最后一棒收尾先释放本会话活跃租约，避免原子抢锁把自身误判为运行中而静默返回。
+                    # 保留外层 done_callback 兜底；兼容未实现 delete_run_lease 的测试替身。
+                    self._release_idle_lease(thread_id)
+                except Exception:
+                    logging.exception("接力前释放空闲运行租约异常 (thread_id=%s)", thread_id)
                 try:
                     # 静默看门狗自动收尾虽保持 rc=0，但并非任务真正完成；仅降级接力结果，
                     # 不改变普通会话的 last_status、消息状态或前端展示。

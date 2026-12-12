@@ -7,9 +7,13 @@ function initInteractiveQuestions() {
   }
 
   const STYLE_ID = 'iq-dock-style';
+  const AUTO_ADVANCE_DELAY_MS = 160;
+  const REDUCED_MOTION_AUTO_ADVANCE_DELAY_MS = 60;
   const DEFAULT_PLACEHOLDER = '输入你自己的回复或补充说明（可选）…';
   const hooks = {};
   const drafts = new Map();
+  // 按待回答提问 id 记忆手动收起状态，心跳刷新不得覆盖用户选择。
+  const collapsedQuestions = new Set();
   let dock = null;
   let refs = null;
   let dockThreadId = '';
@@ -17,6 +21,43 @@ function initInteractiveQuestions() {
   let dockDraft = null;
   let renderedSignature = '';
   let busyAction = '';
+  let autoAdvanceTimer = null;
+
+  // 手动导航、编辑或上下文变化时立即取消尚未执行的自动切题。
+  function cancelAutoAdvance() {
+    if (autoAdvanceTimer === null) return;
+    clearTimeout(autoAdvanceTimer);
+    autoAdvanceTimer = null;
+  }
+
+  function isDockCollapsed() {
+    return Boolean(dockQuestionId && collapsedQuestions.has(dockQuestionId));
+  }
+
+  function setDockCollapsed(collapsed) {
+    const next = Boolean(collapsed);
+    if (next) cancelAutoAdvance();
+    if (dockQuestionId) {
+      if (next) collapsedQuestions.add(dockQuestionId);
+      else collapsedQuestions.delete(dockQuestionId);
+    }
+    if (dock) dock.classList.toggle('is-collapsed', next);
+    if (refs && refs.collapseButton) {
+      refs.collapseButton.setAttribute('aria-expanded', String(!next));
+      refs.collapseButton.textContent = next ? '展开' : '收起';
+    }
+    refreshState();
+  }
+
+  // 减少动态效果环境仅保留极短确认拍，避免用户看不清选中反馈。
+  function autoAdvanceDelay() {
+    try {
+      return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? REDUCED_MOTION_AUTO_ADVANCE_DELAY_MS : AUTO_ADVANCE_DELAY_MS;
+    } catch (_) {
+      return AUTO_ADVANCE_DELAY_MS;
+    }
+  }
 
   // 中文输入法选词期间的回车与数字键一律放行。
   function isComposing(event) {
@@ -46,13 +87,23 @@ function initInteractiveQuestions() {
 .thread-state-ic.is-awaiting-input{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;font-size:12px;font-weight:600;line-height:1;color:var(--warn,#d48216);animation:none}
 .iq-status-pill-sm{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 6px;border:1px solid color-mix(in srgb,var(--warn,#d48216) 26%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--warn,#d48216) 9%,var(--surface,#fff));color:var(--warn,#d48216);font-size:10.5px;font-weight:600;line-height:1.2;white-space:nowrap;vertical-align:middle}
 .thread-row:not(.is-active).is-awaiting-row .thread-row-sub,.thread-row.is-awaiting-row .thread-row-sub{display:flex}
-.iq-dock{box-sizing:border-box;width:100%;max-width:100%;min-width:0;margin:0 0 10px;padding:14px;border:1px solid var(--line,#e5e7eb);border-top-color:color-mix(in srgb,var(--warn,#d48216) 48%,var(--line,#e5e7eb));border-radius:16px;background:var(--surface,#fff);background-image:linear-gradient(135deg,color-mix(in srgb,var(--warn,#d48216) 6%,transparent),transparent 42%);color:var(--ink,#172033);box-shadow:var(--island-shadow,0 12px 34px -12px rgba(15,23,42,.09));overflow:hidden}
+.iq-dock{box-sizing:border-box;width:100%;max-width:100%;min-width:0;margin:0 0 8px;padding:12px;border:1px solid var(--line,#e5e7eb);border-top-color:color-mix(in srgb,var(--warn,#d48216) 48%,var(--line,#e5e7eb));border-radius:16px;background:var(--surface,#fff);background-image:linear-gradient(135deg,color-mix(in srgb,var(--warn,#d48216) 6%,transparent),transparent 42%);color:var(--ink,#172033);box-shadow:var(--island-shadow,0 12px 34px -12px rgba(15,23,42,.09));overflow:hidden;transform:translateZ(0);transition:opacity .14s ease,transform .14s ease}
 .iq-dock *{box-sizing:border-box}
 .iq-dock [hidden]{display:none!important}
-.iq-dock-head{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;margin-bottom:10px}
-.iq-dock-heading{display:flex;align-items:center;gap:9px;min-width:0}
+.iq-dock-head{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;margin-bottom:9px}
+.iq-dock-heading{display:flex;align-items:center;gap:9px;min-width:0;flex:1 1 auto}
 .iq-dock-title{min-width:0;margin:0;color:var(--ink,#172033);font-size:13px;font-weight:650;line-height:1.4;overflow-wrap:anywhere}
+.iq-dock-summary{display:none;min-width:0;color:var(--ink-2,#455166);font-size:12px;font-weight:550;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.iq-dock-actions{display:flex;align-items:center;gap:8px;min-width:0;flex:0 0 auto}
 .iq-dock-hint{flex:none;color:var(--ink-3,#7b8494);font-size:11px;white-space:nowrap}
+.iq-collapse-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:36px;max-width:100%;padding:5px 10px;border:1px solid var(--line,#e5e7eb);border-radius:8px;background:var(--surface-soft,#f3f5f9);color:var(--ink-2,#455166);font-family:inherit;font-size:12px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+.iq-collapse-btn:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}
+/* 收起态只保留一行头部，摘要单行省略，点击整条即可展开。 */
+.iq-dock.is-collapsed{margin-bottom:8px;padding:6px 10px}
+.iq-dock.is-collapsed .iq-dock-head{min-height:36px;margin-bottom:0;cursor:pointer;animation:iq-dock-collapse-in 140ms ease-out}
+.iq-dock.is-collapsed .iq-dock-title,.iq-dock.is-collapsed .iq-dock-hint,.iq-dock.is-collapsed .iq-subagent-origin,.iq-dock.is-collapsed .iq-stepper,.iq-dock.is-collapsed .iq-body,.iq-dock.is-collapsed .iq-feedback,.iq-dock.is-collapsed .iq-footer{display:none!important}
+.iq-dock.is-collapsed .iq-dock-summary{display:block}
+@keyframes iq-dock-collapse-in{from{opacity:.65;transform:translateY(-2px)}to{opacity:1;transform:none}}
 .iq-stepper{display:flex;gap:6px;max-width:100%;margin:0 0 10px;padding:2px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none}
 .iq-stepper::-webkit-scrollbar{display:none}
 .iq-step{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;min-width:40px;min-height:40px;padding:0 10px;border:1px solid var(--line,#e5e7eb);border-radius:999px;background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494);font-family:inherit;font-size:12px;font-weight:600;line-height:1;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
@@ -63,8 +114,9 @@ function initInteractiveQuestions() {
 .iq-step-check{display:none;font-size:13px;line-height:1}
 .iq-step.is-answered .iq-step-number{display:none}
 .iq-step.is-answered .iq-step-check{display:inline}
-.iq-body{max-width:100%;max-height:clamp(180px,36vh,360px);padding:2px 2px 4px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
-.iq-question{min-width:0}
+.iq-body{max-width:100%;max-height:clamp(150px,30vh,300px);padding:2px 2px 4px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+.iq-question{min-width:0;animation:iq-question-enter 120ms ease-out}
+@keyframes iq-question-enter{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .iq-question-head{display:flex;align-items:flex-start;gap:8px;min-width:0;margin:0 0 10px}
 .iq-question-index{flex:none;padding-top:2px;color:var(--ink-3,#7b8494);font-size:11px;font-weight:600;white-space:nowrap}
 .iq-question-title{min-width:0;margin:0;color:var(--ink,#172033);font-size:14px;font-weight:650;line-height:1.55;overflow-wrap:anywhere}
@@ -128,17 +180,18 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 /* 暂搁中的会话行保持副信息可见，让取消暂搁入口始终可达。 */
 .thread-row.is-snoozed-row .thread-row-sub{display:flex}
 /* iPad 横竖屏保持紧凑，避免选择栏挤占消息区。 */
-@media (min-width:761px) and (max-width:1180px){.iq-dock{padding:12px}.iq-body{max-height:clamp(170px,32vh,310px)}.iq-dock-hint{display:none}}
+@media (min-width:761px) and (max-width:1180px){.iq-dock{padding:10px}.iq-body{max-height:clamp(140px,28vh,260px)}.iq-dock-hint{display:none}}
 /* 手机窄屏：输入字号保持 16px，按钮触控高度不低于 40px。 */
 @media (max-width:760px){
   .iq-dock{margin-bottom:8px;padding:10px;border-radius:14px}
-  .iq-dock-head{align-items:flex-start;flex-direction:column;gap:7px;margin-bottom:9px}
-  .iq-dock-heading{width:100%;align-items:flex-start;gap:7px}
+  .iq-dock-head{align-items:center;flex-direction:row;gap:8px;margin-bottom:9px}
+  .iq-dock-heading{width:auto;min-width:0;align-items:center;gap:7px}
   .iq-dock-title{font-size:12px}
+  .iq-dock-actions{gap:0}
   .iq-dock-hint{display:none}
   .iq-stepper{width:100%;margin-bottom:9px}
   .iq-step{min-width:40px;min-height:40px}
-  .iq-body{max-height:clamp(160px,32vh,300px);padding-right:1px;padding-left:1px}
+  .iq-body{max-height:clamp(140px,28vh,250px);padding-right:1px;padding-left:1px}
   .iq-question-title{font-size:13.5px}
   .iq-option{gap:8px;padding:10px;min-height:44px}
   .iq-option-text{font-size:13.5px}
@@ -152,7 +205,9 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   .iq-btn{min-height:42px;padding:9px 12px}
   .iq-btn-primary{width:100%}
 }
-@media (pointer:coarse){.iq-step,.iq-btn{min-height:44px}.iq-option{min-height:46px}}
+@media (pointer:coarse){.iq-step,.iq-btn,.iq-collapse-btn{min-height:44px}.iq-option{min-height:46px}}
+/* 触屏收起条仍控制在 54px 内，同时保证切换按钮易点。 */
+@media (pointer:coarse){.iq-dock.is-collapsed .iq-dock-head{min-height:44px}.iq-dock.is-collapsed{padding-top:4px;padding-bottom:4px}}
 /* 减少动态效果时关闭过渡与加载旋转，提交中仍有明确文字状态。 */
 @media (prefers-reduced-motion:reduce){.iq-dock,.iq-dock *{animation:none!important;transition:none!important}.iq-spinner{border-right-color:currentColor}}
 `;
@@ -426,10 +481,28 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     status.appendChild(dot);
     status.appendChild(makeElement('span', '', '待回答'));
     const title = makeElement('h2', 'iq-dock-title', '需要你的选择');
+    const summary = makeElement('p', 'iq-dock-summary', '待回答');
     heading.appendChild(status);
     heading.appendChild(title);
+    heading.appendChild(summary);
     head.appendChild(heading);
-    head.appendChild(makeElement('span', 'iq-dock-hint', '选择后继续'));
+    const headActions = makeElement('div', 'iq-dock-actions');
+    headActions.appendChild(makeElement('span', 'iq-dock-hint', '选择后继续'));
+    const collapseButton = makeElement('button', 'iq-collapse-btn', '收起');
+    collapseButton.type = 'button';
+    collapseButton.setAttribute('data-action', 'toggle-collapse');
+    collapseButton.setAttribute('aria-expanded', 'true');
+    collapseButton.setAttribute('aria-controls', 'questionDock');
+    collapseButton.addEventListener('click', (event) => {
+      // 按钮自身处理切换，阻止冒泡到“整条收起栏展开”监听。
+      event.stopPropagation();
+      setDockCollapsed(!isDockCollapsed());
+    });
+    headActions.appendChild(collapseButton);
+    head.appendChild(headActions);
+    head.addEventListener('click', () => {
+      if (isDockCollapsed()) setDockCollapsed(false);
+    });
     dock.appendChild(head);
 
     // 子代理冒泡提问的来源条：默认隐藏，sync 时按提问来源显隐；点击按钮打开子代理详情抽屉。
@@ -487,6 +560,8 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 
     refs = {
       headTitle: title,
+      headSummary: summary,
+      collapseButton,
       dockHint: head.querySelector('.iq-dock-hint'),
       origin: { root: origin, label: originLabel, jump: originJump },
       stepper,
@@ -630,7 +705,10 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     article.appendChild(other);
     refs.body.appendChild(article);
     refs.view = { article, question, optionRefs, editor };
+    // 用户主动编辑备注时立即接管，不能被自动切题打断。
+    editor.addEventListener('focus', cancelAutoAdvance);
     editor.addEventListener('input', () => {
+      cancelAutoAdvance();
       // 请求等待期间仍记录最新输入，失败重试时不会退回旧文案。
       drafts.set(dockQuestionId, dockDraft);
       const liveAnswer = answerFor(dockDraft, question);
@@ -653,6 +731,13 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
       if (hasAnswer(item, answerFor(dockDraft, item))) answered += 1;
     });
     refs.progress.textContent = '已答 ' + answered + ' / ' + questions.length + ' 题';
+    // 收起摘要始终展示当前题与进度，长标题由 CSS 单行省略。
+    refs.headSummary.textContent = multiple
+      ? '第 ' + (refs.currentIndex + 1) + ' / ' + questions.length + ' 题 · 已答 ' + answered + ' / ' + questions.length
+      : '待回答 · ' + pendingTitle(refs.pending);
+    const collapsed = isDockCollapsed();
+    refs.collapseButton.setAttribute('aria-expanded', String(!collapsed));
+    refs.collapseButton.textContent = collapsed ? '展开' : '收起';
     refs.progress.hidden = !multiple;
     refs.nav.hidden = !multiple;
     refs.prev.disabled = Boolean(busyAction) || refs.currentIndex <= 0;
@@ -691,6 +776,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   }
 
   function toggleOption(index) {
+    cancelAutoAdvance();
     if (!dockDraft || !refs || !refs.view) return;
     const question = refs.view.question;
     const option = question.options[index];
@@ -706,9 +792,32 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     }
     clearFeedback();
     refreshState();
+
+    const questions = currentQuestions();
+    const fromIndex = refs.currentIndex;
+    // 仅新选中的非末题单选自动前进；多选、文本、取消选中与末题均留在原题。
+    if (!busyAction && dock && !dock.hidden && question.kind === 'single'
+      && !exists && answer.selected.length > 0
+      && questions.length > 1 && fromIndex < questions.length - 1) {
+      const targetIndex = fromIndex + 1;
+      const threadId = dockThreadId;
+      const questionId = dockQuestionId;
+      autoAdvanceTimer = setTimeout(() => {
+        autoAdvanceTimer = null;
+        const current = currentQuestion();
+        const currentAnswer = current && dockDraft ? answerFor(dockDraft, current) : null;
+        // 定时器触发前再次核验身份、页面状态与选中态，杜绝切会话或手动改题后的串题竞态。
+        if (busyAction || !dock || dock.hidden || !dockDraft
+          || dockQuestionId !== questionId || dockThreadId !== threadId
+          || refs.currentIndex !== fromIndex || !current || current.kind !== 'single'
+          || !currentAnswer || currentAnswer.selected.length === 0) return;
+        goTo(targetIndex);
+      }, autoAdvanceDelay());
+    }
   }
 
   function goTo(index, focusEditor) {
+    cancelAutoAdvance();
     if (busyAction || !dockDraft) return;
     const questions = currentQuestions();
     if (!questions.length) return;
@@ -749,6 +858,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   }
 
   function submitQuestion() {
+    cancelAutoAdvance();
     if (busyAction || !dockDraft || dock.hidden) return;
     const questions = currentQuestions();
     const requiredQuestions = questions.filter((question) => question.required);
@@ -768,12 +878,14 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   }
 
   function skipQuestion() {
+    cancelAutoAdvance();
     if (busyAction || !dockDraft || dock.hidden) return;
     const payload = buildSkipPayload();
     return performAction('skip', dockThreadId, payload, dockQuestionId);
   }
 
   async function performAction(action, threadId, payload, key) {
+    cancelAutoAdvance();
     busyAction = action;
     clearFeedback();
     refreshState();
@@ -796,7 +908,10 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     }
     busyAction = '';
     drafts.delete(key);
+    // 提交或跳过成功后清理该题手动收起记忆，后续同 id 新提问仍默认展开。
+    collapsedQuestions.delete(key);
     if (dockQuestionId === key && dockThreadId === threadId) {
+      setDockCollapsed(false);
       dockDraft = null;
       renderedSignature = '';
       dock.hidden = true;
@@ -810,8 +925,13 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     const threadId = resolveThreadId(thread);
     const hasThreadContext = Boolean(thread && typeof thread === 'object') || Boolean(threadId);
     if (!pending) {
+      cancelAutoAdvance();
       // 无待回答提问时不急着建 DOM，兼容极简 DOM 桩并避免无意义节点分配。
-      if (dockQuestionId && hasThreadContext) drafts.delete(dockQuestionId);
+      if (dockQuestionId) {
+        if (hasThreadContext) drafts.delete(dockQuestionId);
+        collapsedQuestions.delete(dockQuestionId);
+        setDockCollapsed(false);
+      }
       dockDraft = null;
       renderedSignature = '';
       if (refs && refs.origin) refs.origin.root.hidden = true;
@@ -828,6 +948,9 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
       drafts.delete(dockQuestionId);
     }
     if (!questions.length) {
+      cancelAutoAdvance();
+      collapsedQuestions.delete(dockQuestionId);
+      setDockCollapsed(false);
       dockDraft = null;
       renderedSignature = '';
       if (refs.origin) refs.origin.root.hidden = true;
@@ -841,9 +964,16 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
       if (!activeQuestionIds.has(id)) delete draft.answers[id];
     });
     const identityChanged = dockQuestionId !== key || Boolean(dockThreadId && threadId && dockThreadId !== threadId);
+    if (identityChanged) {
+      cancelAutoAdvance();
+      // 新提问或切会话恢复默认展开，并清理前后身份的收起记忆。
+      collapsedQuestions.delete(dockQuestionId);
+      collapsedQuestions.delete(key);
+    }
     const signature = questionsSignature(questions);
     dockThreadId = threadId;
     dockQuestionId = key;
+    if (identityChanged) setDockCollapsed(false);
     dockDraft = draft;
     refs.pending = pending;
     refs.pendingId = questionId;
@@ -871,8 +1001,11 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   }
 
   function clearDraft(questionId) {
+    cancelAutoAdvance();
     const key = draftKey(questionId);
     const existed = drafts.delete(key);
+    collapsedQuestions.delete(key);
+    if (dockQuestionId === key) setDockCollapsed(false);
     if (dockQuestionId === key && dockDraft && refs) {
       // 当前题立即显示空白态，但草稿映射保持删除；下次用户操作再重新建立。
       dockDraft = createDraft(dockThreadId, refs.pendingId, refs.questions);

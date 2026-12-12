@@ -4,7 +4,7 @@
 
 # CrewDeck
 
-**v1.1.1 · Proactive Multi-CLI Orchestration & Relay Workbench**
+**v1.2.0 · Proactive Multi-CLI Orchestration & Relay Workbench**
 
 Drive native AI CLIs as one accountable crew: a Hub reviews, Executors build, an Advisor handles high-stakes forks, and Dot / Muse keep long-running work moving.
 
@@ -15,12 +15,12 @@ Drive native AI CLIs as one accountable crew: a Hub reviews, Executors build, an
 [![License](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#run-from-source)
 
-[Download](#download-six-native-clients--webpwa) · [v1.1.1 capabilities](#v111-capability-matrix) · [Agent setup](#agent-one-shot-setup) · [Docs](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
+[Download](#download-six-native-clients--webpwa) · [v1.2.0 capabilities](#v120-capability-matrix) · [Agent setup](#agent-one-shot-setup) · [Docs](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 <p align="center">
-  <img alt="CrewDeck v1.1.1 architecture: six native clients, Agent OS, native CLIs, and safe exits" src="docs/images/architecture.svg" width="92%">
+  <img alt="CrewDeck v1.2.0 architecture: six native clients, Agent OS, native CLIs, and safe exits" src="docs/images/architecture.svg" width="92%">
 </p>
 
 ## Why CrewDeck
@@ -37,9 +37,9 @@ The operating model is a **three-body crew**:
 
 **Cost and account boundary.** CrewDeck records usage locally, visualizes available 5h/7d quotas, and forecasts remaining capacity. Accounts on the same channel have **explicit selection and lock boundaries**; custom API channels support **daily/total cost limits** and stop requests when a configured limit is reached. CrewDeck does **not** promise quota-driven automatic dispatch, automatic account rotation, or cross-channel failover. The provider's own quota and billing pages remain authoritative.
 
-## v1.1.1 Capability Matrix
+## v1.2.0 Capability Matrix
 
-| Area | What you can do in v1.1.1 |
+| Area | What you can do in v1.2.0 |
 | :--- | :--- |
 | **Hub-Worker delegation + native scheduling** | Delegate read-only planning and scoped writes across 11 native CLI drivers plus custom API providers; enforce file-level write locks, queue overlapping work without token burn, run `--verify-cmd`, and request same-side read-only blind review. |
 | **Official ACP Registry 1.0.0 + universal ACP runtime** | Start from a built-in **47-entry Apache-2.0 official snapshot**, sync the live catalog online, and enable **36 deduplicated `ext:*` ACP extensions**; includes host/ARM64 compatibility checks, copyable manual install commands, plan/auto approvals, multi-turn resume, and a four-viewport discovery UI. |
@@ -66,7 +66,7 @@ The universal ACP runtime streams text, thinking, plans, tool calls and usage; a
 
 ## Download: Six Native Clients + Web/PWA
 
-All official builds live in [**GitHub Releases**](https://github.com/2094163043/CrewDeck/releases/latest). v1.1.1 uses the same **M4 icon system** on the web and all six native platforms.
+All official builds live in [**GitHub Releases**](https://github.com/2094163043/CrewDeck/releases/latest). v1.2.0 uses the same **M4 icon system** on the web and all six native platforms.
 
 | Platform | Native client | Release format |
 | :--- | :--- | :--- |
@@ -82,7 +82,7 @@ Desktop packages include the local engine: choose a local workbench or a remote 
 
 **Artifacts and rollback**
 
-- Desktop and Android are required release jobs; iOS and HarmonyOS are optional and may be skipped unless enabled in the workflow. Check the assets actually attached to the v1.1.1 Release rather than assuming every optional package exists.
+- Desktop and Android are required release jobs; iOS and HarmonyOS are optional and may be skipped unless enabled in the workflow. Check the assets actually attached to the v1.2.0 Release rather than assuming every optional package exists.
 - Manual installs use the platform package. `.sig`, `.app.tar.gz`, `latest.json`, and `releases-manifest.json` support signed in-app updates and integrity checks; `SHA256SUMS.txt` verifies downloads.
 - Keep the previous installer and a backup of the application data before upgrading. To roll back a native client, install the previous platform package and restore its compatible data backup. For self-hosted blue-green deployments, use `./scripts/bluegreen_deploy.sh --status` and `--rollback`; the script prints non-destructive instructions rather than deleting data.
 - Windows builds are not commercially signed and macOS builds are not notarized. See [Download notes](docs/GUIDE.md#first-launch-notes) and the [Code Signing Policy](docs/code-signing-policy.md).
@@ -110,6 +110,24 @@ cd CrewDeck
 ```
 
 Then open `http://127.0.0.1:18880`. The built-in skill is at [`skills/builtin/crewdeck-setup/SKILL.md`](skills/builtin/crewdeck-setup/SKILL.md); the full protocol is at [`docs/AGENT_START.md`](docs/AGENT_START.md). Verification covers CLI discovery, write locks and tests, advisor dry-run, `/relay`, `/monitor`, Spaces, memory guardrails, action approval, event connectors, and proactive reminders.
+
+## Recommended Settings (Optional)
+
+**Required for first use:** choose the local workbench or a remote server, then make sure at least one CLI engine is logged in or one custom API channel is configured.
+
+The optional setup wizard can apply these recommendations in one click, or you can choose **Skip for now** and reopen it from Settings at any time:
+
+1. **Conversation titles:** AGY / Kimi native CLI titles sync automatically with no extra model cost. For Codex / Claude / Pi / Droid and other engines, use **Settings → Conversation Titles** with a lightweight model such as `gemini-2.5-flash`, `gpt-5.4-nano`, or a small local offline model. Avoid heavy reasoning models, which can hit the 25-second timeout. Codex also supports title write-back to keep both sides consistent.
+2. **Default main model and subagent roles:** pin your preferred default engine and subagent in Settings to match your usual crew workflow.
+3. **Workspace rules and completion alerts:** maintain project-specific guidance in `AGENTS.local.md` and enable desktop notifications for finished long-running tasks.
+4. **Network exit:** configure a proxy only when needed; leave direct access unchanged if it already works.
+
+### Desktop EXE First Launch & Recommended Wizard
+
+The Windows installer uses a two-step first launch:
+
+1. **Connection picker (required):** choose **Use Local Workbench** or **Connect to Remote VPS**.
+2. **In-workbench recommended setup (optional):** after connecting, the **Recommended Setup Wizard** appears automatically. Choose **Apply Recommended Settings** to apply the suggestions, or **Skip for now** to start chatting. You can reopen the wizard from Settings later; subsequent launches reuse the selected connection profile.
 
 ## Usage
 

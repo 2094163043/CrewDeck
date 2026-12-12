@@ -5,16 +5,117 @@
 """
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 
+from . import cli_discovery as cd
+from . import gateway_bridge as gb
+from .custom_providers import get_custom_provider
 from .db import HubDatabase
 from .relay_engine import ThreadRelayService
 from .agy_quota_probe import resolve_safe_model_choice
+from .config import DEFAULT_WORKSPACES, ENGINE_SPECS, merge_workspaces
+from .workbench_ops import authorize_workspace
 
 # PATCH 允许编辑的字段白名单（仅等待中的接力可改）。
 _EDITABLE_FIELDS = ('prompt', 'watch_thread_ids', 'trigger_on', 'auto_accept_recommended', 'handoff_mode')
+# 模型选择五项统一解析，四条写入口共用同一套校验与账号锁规则。
+_MODEL_FIELDS = ('engine', 'model', 'reasoning_effort', 'preferred_account_mode', 'preferred_account')
+
+
+def _validate_engine(db: HubDatabase, engine: str) -> None:
+    """校验主引擎：内置/发现扩展沿用主入口规则，保留自定义渠道字符串兼容性。"""
+    if engine == cd.BUILTIN_AGENT_ID or engine in ENGINE_SPECS:
+        return
+    if engine.startswith('custom_') and get_custom_provider(db, engine, include_secret=False):
+        return
+    if engine.startswith('ext:'):
+        if any(spec.get('engine_id') == engine for spec in cd.get_enabled_discovered_engines(db)):
+            return
+        raise HTTPException(status_code=400, detail='该扩展 CLI 未启用或未安装')
+    raise HTTPException(status_code=400, detail=f'不支持的引擎: {engine}')
+
+
+def _account_config(db: HubDatabase, body: dict[str, Any], engine: str,
+                    model: str, effort: str) -> dict[str, str]:
+    """解析账号模式/固定账号，并按主会话口径校验账号兼容性与思考深度。"""
+    raw_mode = body.get('preferred_account_mode')
+    raw_account = body.get('preferred_account')
+    if raw_account is not None and (not isinstance(raw_account, str) or len(raw_account) > 64):
+        raise ValueError('账号选择无效')
+    account = (raw_account or '').strip()
+    mode = str(raw_mode).strip() if raw_mode is not None else ('fixed' if account else 'auto')
+    if mode not in ('', 'auto', 'fixed'):
+        raise ValueError('账号选择无效')
+    if mode == 'fixed' and not account:
+        raise ValueError('请为固定模式选择账号')
+    if mode != 'fixed':
+        account = ''
+    # 与 PATCH /api/threads 一致：显式账号策略才做绑定兼容性校验。
+    if mode or account:
+        try:
+            selected = gb.resolve_main_account(db, engine, model, mode, account)
+            gb.validate_main_effort(db, engine, model, effort, selected)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {'preferred_account_mode': mode, 'preferred_account': account}
+
+
+def _model_config(db: HubDatabase, body: dict[str, Any],
+                  thread: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, str]]:
+    """统一解析显式模型字段，返回（线程偏好补丁、完整生效值）。
+
+    未传引擎时沿用目标会话；切引擎且未显式传模型/深度/账号时清空旧值，
+    绝不把旧引擎配置带到新引擎。所有校验均在写库前完成。
+    """
+    current = thread or {}
+    original_engine = str(current.get('preferred_engine') or '').strip()
+    chosen_engine = str(body.get('engine') or original_engine or 'agy').strip()
+    _validate_engine(db, chosen_engine)
+    switched = bool(original_engine and original_engine != chosen_engine)
+
+    model = body.get('model') if 'model' in body else (
+        '' if switched else str(current.get('preferred_model') or ''))
+    effort = body.get('reasoning_effort') if 'reasoning_effort' in body else (
+        '' if switched else str(current.get('preferred_effort') or ''))
+    safe_model, safe_effort, _ = resolve_safe_model_choice(
+        db, chosen_engine, str(model or ''), str(effort or ''))
+    patch: dict[str, Any] = {}
+    if 'engine' in body or 'model' in body or 'reasoning_effort' in body:
+        patch.update(preferred_engine=chosen_engine, preferred_model=safe_model,
+                     preferred_effort=safe_effort)
+    elif switched:
+        patch.update(preferred_engine=chosen_engine, preferred_model='', preferred_effort='')
+
+    policy: dict[str, str] = {}
+    if 'preferred_account_mode' in body or 'preferred_account' in body:
+        policy = _account_config(db, body, chosen_engine, safe_model, safe_effort)
+        patch.update(policy)
+    elif switched:
+        # 切引擎未带账号策略：连同旧账号锁一起清空，避免账号跨引擎误用。
+        policy = {'preferred_account_mode': '', 'preferred_account': ''}
+        patch.update(policy)
+
+    effective = {
+        'engine': chosen_engine,
+        'model': safe_model if (not current or patch.get('preferred_model') is not None) else str(
+            current.get('preferred_model') or ''),
+        'effort': safe_effort if (not current or patch.get('preferred_effort') is not None) else str(
+            current.get('preferred_effort') or ''),
+        **policy,
+    }
+    return patch, effective
+
+
+def _rollback_thread(db: HubDatabase, thread_id: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """把目标会话偏好恢复为操作前快照，供模型写入后的规则失败回滚。"""
+    restored = db.update_thread(
+        thread_id, touch_updated_at=False, **{key: snapshot.get(key) for key in (
+            'preferred_engine', 'preferred_model', 'preferred_effort',
+            'preferred_account_mode', 'preferred_account')})
+    return restored or dict(snapshot)
 
 
 async def _object_body(request: Request) -> dict[str, Any]:
@@ -80,6 +181,14 @@ def _opt_str(value: Any) -> str | None:
     return text or None
 
 
+def _explicit_str(body: dict[str, Any], key: str) -> str | None:
+    """保留字段存在性：缺省返回 None 供上层继承，显式空值返回空串以清空配置。"""
+    if key not in body:
+        return None
+    value = body[key]
+    return '' if value is None else str(value).strip()
+
+
 def _watch_titles_list(db: HubDatabase, watch_ids: list[Any]) -> list[str]:
     """按盯守顺序解析上游中文标题，缺失会话回退为原始 ID（与侧栏口径一致）。"""
     titles: list[str] = []
@@ -132,6 +241,21 @@ def _decorate_relay_payload(db: HubDatabase, relay: dict[str, Any],
     return payload
 
 
+def _allowed_workspaces(db: HubDatabase) -> list[dict[str, Any]]:
+    custom = db.get_setting('custom_workspaces')
+    try:
+        return merge_workspaces(custom if isinstance(custom, list) else None)
+    except ValueError:
+        return [dict(ws) for ws in DEFAULT_WORKSPACES]
+
+
+def _authorize_workspace(db: HubDatabase, raw_path: str | None) -> str | None:
+    try:
+        return authorize_workspace(raw_path, _allowed_workspaces(db))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
 def _create_relay_with_new_target(
     db: HubDatabase,
     watch_ids: list[str],
@@ -145,29 +269,65 @@ def _create_relay_with_new_target(
     engine: str | None = None,
     model: str | None = None,
     reasoning_effort: str | None = None,
+    preferred_account_mode: str | None = None,
+    preferred_account: str | None = None,
     permission_mode: str | None = None,
     exit_mode: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """以 watch_ids 为上游集合新建下游目标会话并绑定接力规则，返回 (relay, target_thread)。
 
     配置字段优先使用调用方显式传入值，未传则继承首个上游会话的偏好；模型经
-    resolve_safe_model_choice 清洗（阻断占位/失效模型扩散到新会话）。建规则
+    resolve_safe_model_choice 清洗（阻断占位/失效模型扩散到新会话）。只有目标
+    引擎与首个上游一致时才继承模型/深度/账号，切引擎不串用旧配置。建规则
     失败时回滚新建的下游会话，避免留下孤儿会话。
     """
     upstream = db.get_thread(watch_ids[0]) or {}
-    chosen_engine = (engine or str(upstream.get('preferred_engine') or '') or 'agy').strip()
-    raw_model = model if model is not None else str(upstream.get('preferred_model') or '')
-    raw_effort = reasoning_effort if reasoning_effort is not None else str(upstream.get('preferred_effort') or '')
-    safe_model, safe_effort, _changed = resolve_safe_model_choice(db, chosen_engine, str(raw_model or ''), str(raw_effort or ''))
-    target_thread = db.create_thread(
+    upstream_engine = str(upstream.get('preferred_engine') or '').strip()
+    chosen_engine = (engine or upstream_engine or 'agy').strip()
+    inherit_model = chosen_engine == upstream_engine
+    raw_model = model if model is not None else (
+        str(upstream.get('preferred_model') or '') if inherit_model else '')
+    raw_effort = reasoning_effort if reasoning_effort is not None else (
+        str(upstream.get('preferred_effort') or '') if inherit_model else '')
+    config_body: dict[str, Any] = {'engine': chosen_engine, 'model': raw_model,
+                                   'reasoning_effort': raw_effort}
+    # 只有同引擎继承或调用方显式指定时才带账号策略，切引擎默认清空。
+    if preferred_account_mode is not None:
+        config_body['preferred_account_mode'] = preferred_account_mode
+        config_body['preferred_account'] = preferred_account or ''
+    elif preferred_account is not None:
+        config_body['preferred_account'] = preferred_account
+    elif inherit_model:
+        config_body['preferred_account_mode'] = str(upstream.get('preferred_account_mode') or '')
+        config_body['preferred_account'] = str(upstream.get('preferred_account') or '')
+    else:
+        config_body['preferred_account_mode'] = ''
+        config_body['preferred_account'] = ''
+    _validate_engine(db, chosen_engine)
+    safe_model, safe_effort, _changed = resolve_safe_model_choice(
+        db, chosen_engine, str(raw_model or ''), str(raw_effort or ''))
+    # 复用统一账号校验（显式模式或固定账号才检查绑定，普通 auto 不误伤）。
+    policy = _account_config(db, config_body, chosen_engine, safe_model, safe_effort)
+    mode = policy['preferred_account_mode']
+    account = policy['preferred_account']
+    target_workspace = _authorize_workspace(
+        db, (workspace_dir or str(upstream.get('workspace_dir') or '')).strip() or None)
+    options: dict[str, Any] = dict(
         title=title or ('接力 · ' + str(upstream.get('title') or watch_ids[0])[:80]),
-        workspace_dir=(workspace_dir or str(upstream.get('workspace_dir') or '')).strip() or None,
+        workspace_dir=target_workspace,
         preferred_engine=chosen_engine,
         preferred_model=safe_model,
         preferred_effort=safe_effort,
         preferred_exit=(exit_mode or str(upstream.get('preferred_exit') or '') or 'auto').strip(),
         permission_mode=(permission_mode or str(upstream.get('permission_mode') or '') or 'auto').strip(),
     )
+    # 精简单测的假 db 可能仍使用旧签名；仅在支持时透传账号锁字段。
+    try:
+        if {'preferred_account_mode', 'preferred_account'} <= set(inspect.signature(db.create_thread).parameters):
+            options.update(preferred_account_mode=mode, preferred_account=account)
+    except (TypeError, ValueError):
+        pass
+    target_thread = db.create_thread(**options)
     try:
         relay = db.create_thread_relay(
             str(target_thread['id']), watch_ids, prompt,
@@ -294,13 +454,15 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
             relay, target_thread = _create_relay_with_new_target(
                 db, watch_ids, prompt,
                 trigger_on=str(body.get('trigger_on') or 'done').strip(),
-                handoff_mode=str(body.get('handoff_mode') or 'summary').strip(),
+                handoff_mode=str(body.get('handoff_mode') or 'none').strip(),
                 auto_accept=bool(body.get('auto_accept_recommended')),
                 title=_opt_str(body.get('title')),
                 workspace_dir=_opt_str(body.get('workspace_dir')),
                 engine=_opt_str(body.get('engine')),
-                model=_opt_str(body.get('model')),
-                reasoning_effort=_opt_str(body.get('reasoning_effort')),
+                model=_explicit_str(body, 'model'),
+                reasoning_effort=_explicit_str(body, 'reasoning_effort'),
+                preferred_account_mode=body.get('preferred_account_mode'),
+                preferred_account=body.get('preferred_account'),
                 permission_mode=_opt_str(body.get('permission_mode')),
                 exit_mode=_opt_str(body.get('exit_mode')))
         except ValueError as exc:
@@ -323,7 +485,7 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
         if not prompt:
             raise HTTPException(status_code=400, detail='prompt 不能为空')
         trigger_on = str(body.get('trigger_on') or 'done').strip()
-        handoff_mode = str(body.get('handoff_mode') or 'summary').strip()
+        handoff_mode = str(body.get('handoff_mode') or 'none').strip()
         auto_accept = bool(body.get('auto_accept_recommended'))
         raw_watch = _clean_watch_ids(body.get('watch_thread_ids'))
 
@@ -337,21 +499,48 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
                 relay, target_thread = _create_relay_with_new_target(
                     db, watch_ids, prompt,
                     trigger_on=trigger_on, handoff_mode=handoff_mode,
-                    auto_accept=auto_accept)
+                    auto_accept=auto_accept,
+                    title=_opt_str(body.get('title')),
+                    workspace_dir=_opt_str(body.get('workspace_dir')),
+                    engine=_opt_str(body.get('engine')),
+                    model=_explicit_str(body, 'model'),
+                    reasoning_effort=_explicit_str(body, 'reasoning_effort'),
+                    preferred_account_mode=body.get('preferred_account_mode'),
+                    preferred_account=body.get('preferred_account'),
+                    permission_mode=_opt_str(body.get('permission_mode')),
+                    exit_mode=_opt_str(body.get('exit_mode')))
                 payload = _decorate_relay_payload(db, relay, target_thread)
                 _broadcast_relay_change(db, relay_service, relay, reason='created')
                 return payload
 
-            # 常规模式：thread_id 为下游目标会话。
-            _require_thread(db, thread_id, label='目标会话')
+            # 常规模式：thread_id 为下游目标会话。模型字段与规则字段先全部校验，再写库。
+            target_thread = _require_thread(db, thread_id, label='目标会话')
             if not raw_watch:
                 raise HTTPException(status_code=400, detail='watch_thread_ids 不能为空')
             for wid in raw_watch:
                 _require_thread(db, wid, label='上游会话')
-            relay = db.create_thread_relay(
-                thread_id, raw_watch, prompt,
-                trigger_on=trigger_on, auto_accept_recommended=auto_accept,
-                handoff_mode=handoff_mode)
+            model_patch: dict[str, Any] = {}
+            if any(key in body for key in _MODEL_FIELDS):
+                try:
+                    model_patch, _choice = _model_config(db, body, target_thread)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if model_patch:
+                    snapshot = dict(target_thread)
+                    updated_thread = db.update_thread(thread_id, touch_updated_at=False, **model_patch)
+                    if updated_thread is None:
+                        raise HTTPException(status_code=404, detail='目标会话不存在')
+                    target_thread = updated_thread
+            try:
+                relay = db.create_thread_relay(
+                    thread_id, raw_watch, prompt,
+                    trigger_on=trigger_on, auto_accept_recommended=auto_accept,
+                    handoff_mode=handoff_mode)
+            except Exception:
+                # 规则失败时恢复目标会话原偏好，避免留下半更新。
+                if model_patch:
+                    target_thread = _rollback_thread(db, thread_id, snapshot)
+                raise
             payload = _decorate_relay_payload(db, relay, db.get_thread(thread_id))
             _broadcast_relay_change(db, relay_service, relay, reason='created')
             return payload
@@ -363,7 +552,7 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
 
     @app.patch('/api/threads/{thread_id}/relays/{relay_id}')
     async def update_thread_relay(thread_id: str, relay_id: str, request: Request):
-        """编辑等待中接力的 prompt / watch_thread_ids / trigger_on / auto_accept_recommended / handoff_mode。"""
+        """编辑等待中接力的规则与目标会话模型选择，两者作为一次操作校验和回滚。"""
         relay = _require_owned_relay(db, thread_id, relay_id)
         if str(relay.get('status') or '') != 'waiting':
             raise HTTPException(status_code=400, detail='仅等待中的接力可编辑')
@@ -372,6 +561,8 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
         for key in _EDITABLE_FIELDS:
             if key in body and body[key] is not None:
                 fields[key] = body[key]
+        if not fields and not any(key in body for key in _MODEL_FIELDS):
+            raise HTTPException(status_code=400, detail='没有可更新的字段')
         if 'prompt' in fields and not str(fields['prompt']).strip():
             raise HTTPException(status_code=400, detail='prompt 不能为空')
         if 'watch_thread_ids' in fields:
@@ -381,15 +572,39 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
             for wid in cleaned:
                 _require_thread(db, wid, label='上游会话')
             fields['watch_thread_ids'] = cleaned
+        target_thread = _require_thread(db, thread_id, label='目标会话')
+        model_patch: dict[str, Any] = {}
+        if any(key in body for key in _MODEL_FIELDS):
+            try:
+                model_patch, _choice = _model_config(db, body, target_thread)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
+            if model_patch:
+                snapshot = dict(target_thread)
+                updated_thread = db.update_thread(thread_id, touch_updated_at=False, **model_patch)
+                if updated_thread is None:
+                    raise HTTPException(status_code=404, detail='目标会话不存在')
+                target_thread = updated_thread
             updated = db.update_thread_relay(relay_id, **fields)
         except ValueError as exc:
+            if model_patch:
+                target_thread = _rollback_thread(db, thread_id, snapshot)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            if model_patch:
+                _rollback_thread(db, thread_id, snapshot)
+            raise
         if updated is None:
+            if model_patch:
+                _rollback_thread(db, thread_id, snapshot)
             raise HTTPException(status_code=404, detail='接力规则不存在')
         updated_payload = _relay_with_watch_titles(db, updated)
         _broadcast_relay_change(db, relay_service, updated, reason='updated')
-        return {'relay': updated_payload}
+        payload: dict[str, Any] = {'relay': updated_payload}
+        if model_patch:
+            payload = _decorate_relay_payload(db, updated, target_thread)
+        return payload
 
     @app.delete('/api/threads/{thread_id}/relays/{relay_id}')
     async def cancel_thread_relay(thread_id: str, relay_id: str):

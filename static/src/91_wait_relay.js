@@ -149,7 +149,7 @@ function initWaitRelay() {
 
   // 所有颜色/阴影均取自 app.css 双主题变量（--bg/--surface/--surface-soft/--line/--line-strong/
   // --ink/--ink-2/--ink-3/--accent/--accent-soft/--ok/--warn/--err 与四级阴影），无任何硬编码色值；
-  // 全部动效仅使用 transform/opacity 纯 GPU 合成层，无 backdrop-filter 毛玻璃。
+  // 全部动效仅使用 transform/opacity 纯 GPU 合成层，无毛玻璃效果。
   function ensureStyles() {
     if (typeof document.getElementById !== 'function' || typeof document.createElement !== 'function') return;
     if (document.getElementById(STYLE_ID)) return;
@@ -278,8 +278,49 @@ function initWaitRelay() {
 .wr-modal-error[hidden]{display:none!important}
 .wr-modal-foot{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:9px;flex:none;padding:12px 16px;border-top:1px solid var(--line)}
 .wr-modal button:focus-visible,.wr-filter:focus-visible,.wr-prompt:focus-visible,.wr-num:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/* ===== 执行模型：紧凑摘要 + 纯自定义展开面板（仅 transform/opacity 过渡） ===== */
+.wr-model-trigger{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:40px;padding:8px 11px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;line-height:1.4;text-align:left;cursor:pointer;transition:transform .12s ease}
+.wr-model-trigger:hover:not(:disabled){border-color:var(--line-strong)}
+.wr-model-trigger:active:not(:disabled){transform:scale(.985)}
+.wr-model-trigger-main{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wr-model-trigger-state{flex:none;color:var(--ink-3);font-size:10.5px;font-weight:500}
+.wr-model-account-badge{flex:none;max-width:34%;padding:2px 7px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-3);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wr-model-arrow{flex:none;display:inline-block;color:var(--ink-3);font-size:11px;transform:rotate(0deg);transition:transform .18s ease,opacity .18s ease}
+.wr-model-trigger[aria-expanded="true"] .wr-model-arrow{transform:rotate(180deg)}
+.wr-model-panel{display:none;transform-origin:top center}
+.wr-model-panel.is-open{display:block;pointer-events:auto;animation:wrModelIn .18s ease both}
+/* 作者样式可能给容器设置 display，隐藏态必须用 important 彻底退出布局。 */
+.wr-model-accounts[hidden],.wr-model-efforts[hidden],.wr-model-levels[hidden],.wr-model-account-row[hidden],.wr-model-account-badge[hidden]{display:none!important}
+.wr-model-inner{margin-top:8px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--surface-soft)}
+.wr-model-sub-label{display:block;margin:8px 0 6px;color:var(--ink-3);font-size:10.5px;font-weight:600;line-height:1.4}
+.wr-model-sub-label:first-child{margin-top:0}
+.wr-model-engines,.wr-model-efforts,.wr-model-accounts{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+.wr-model-pill{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:40px;max-width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:11.5px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer;transition:transform .12s ease}
+.wr-model-pill:hover:not(:disabled){border-color:var(--line-strong)}
+.wr-model-pill:active:not(:disabled){transform:scale(.97)}
+.wr-model-pill.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.wr-model-pill.is-unlogged{opacity:.62}
+.wr-model-pill:disabled{cursor:not-allowed;opacity:.55}
+.wr-model-list{display:flex;flex-direction:column;gap:5px;max-height:238px;overflow-y:auto;overflow-x:hidden;padding:1px}
+.wr-model-option{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:40px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12px;line-height:1.4;text-align:left;cursor:pointer;transition:transform .12s ease}
+.wr-model-option:hover:not(:disabled){border-color:var(--line-strong)}
+.wr-model-option:active:not(:disabled){transform:scale(.99)}
+.wr-model-option.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.wr-model-option-name{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+.wr-model-rate{flex:none;color:var(--ink-3);font-size:10px;font-variant-numeric:tabular-nums}
+.wr-model-levels{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
+.wr-model-account-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:10px;padding-top:9px;border-top:1px solid var(--line)}
+.wr-model-account-text{flex:1 1 120px;min-width:0;color:var(--ink-2);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+.wr-model-account-action{min-height:40px;padding:6px 10px}
+.wr-model-search-clear{width:40px;height:40px}
+.wr-model-empty{color:var(--ink-3);font-size:11.5px;line-height:1.5}
+.wr-wait-model{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;margin-left:auto;padding:3px 8px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-3);font-size:10.5px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wr-wait-model-compact{display:none}
+.wr-wait-banner.is-collapsed .wr-wait-model-full{display:none}
+.wr-wait-banner.is-collapsed .wr-wait-model-compact{display:inline}
 /* ===== 纯 GPU 关键帧：仅 opacity/transform，可独立合成，无重排重绘 ===== */
 @keyframes wr-fade-in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+@keyframes wrModelIn{from{opacity:0;transform:translateY(-4px) scale(.99)}to{opacity:1;transform:none}}
 @keyframes wr-mask-in{from{opacity:0}to{opacity:1}}
 @keyframes wr-modal-in{from{opacity:0;transform:translateY(16px) scale(.985)}to{opacity:1;transform:none}}
 @keyframes wr-sheet-in{from{opacity:.7;transform:translateY(100%)}to{opacity:1;transform:none}}
@@ -293,15 +334,15 @@ function initWaitRelay() {
   .wr-modal-foot{padding:10px 14px;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
   .wr-modal-foot .wr-btn{flex:1 1 auto;min-width:0}
   .wr-filter,.wr-prompt,.wr-num{font-size:16px}
-  .wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-search-clear{min-height:42px}
+  .wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:42px}
   .wr-wait-actions .wr-btn{flex:1 1 auto;min-width:0}
   .wr-wait-title{font-size:12px}
   .wr-cand-name{max-width:60%}
 }
-@media (pointer:coarse){.wr-btn,.wr-seg-btn,.wr-pill-btn{min-height:44px}}
+@media (pointer:coarse){.wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:44px}}
 /* 减少动态效果：关闭全部过渡与动画，状态变化仍以文字与颜色明确表达。 */
 @media (prefers-reduced-motion:reduce){
-  .wr-wait-banner,.wr-wait-body,.wr-wait-dot,.wr-modal-mask,.wr-modal,.wr-btn,.wr-seg-btn,.wr-cand,.wr-cand-check span,.wr-switch,.wr-switch::after,.wr-pill-btn,.wr-wait-toggle,.wr-modal-close,.wr-search-clear{transition:none!important;animation:none!important}
+  .wr-wait-banner,.wr-wait-body,.wr-wait-dot,.wr-modal-mask,.wr-modal,.wr-btn,.wr-seg-btn,.wr-cand,.wr-cand-check span,.wr-switch,.wr-switch::after,.wr-pill-btn,.wr-wait-toggle,.wr-modal-close,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-arrow,.wr-model-panel{transition:none!important;animation:none!important}
 }
 `;
     const host = document.head || document.documentElement;
@@ -338,6 +379,7 @@ function initWaitRelay() {
       failed: new Set(cleanIdList(raw.failed_ids)),
       triggerOn: String(raw.trigger_on || 'done'),
       autoAccept: raw.auto_accept_recommended === true,
+      handoffMode: raw.handoff_mode == null ? '' : String(raw.handoff_mode),
       promptPreview: String(raw.prompt_preview || raw.prompt || ''),
     };
   }
@@ -384,6 +426,7 @@ function initWaitRelay() {
       failed_ids: cleanIdList(relay.failed_ids),
       trigger_on: String(relay.trigger_on || 'done'),
       auto_accept_recommended: relay.auto_accept_recommended === true,
+      handoff_mode: relay.handoff_mode == null ? '' : String(relay.handoff_mode),
       status: status === 'blocked' ? 'blocked' : 'waiting',
       prompt_preview: String(relay.prompt_preview || relay.prompt || ''),
     };
@@ -404,7 +447,7 @@ function initWaitRelay() {
     if (!stateObj || typeof stateObj !== 'object') return { targetId: '', summary: null, thread: null };
     if (!Array.isArray(stateObj.threads)) stateObj.threads = [];
 
-    // newThread 切入场景：不存在则插到 threads 头部，存在则合并更新，并切换活跃会话。
+    // newThread 同步写入 threads，并按既有契约切入该会话；宿主随后仅刷新底栏。
     if (newThread && typeof newThread === 'object' && newThread.id != null) {
       const nid = String(newThread.id);
       const idx = stateObj.threads.findIndex((item) => item && String(item.id) === nid);
@@ -416,6 +459,24 @@ function initWaitRelay() {
 
     const activeId = String(stateObj.activeThreadId
       ?? (stateObj.activeThread && stateObj.activeThread.id != null ? stateObj.activeThread.id : '') ?? '');
+
+    // 回包目标会话的偏好内联合并到既有条目与活跃对象；null 清除路径同样安全。
+    const returnedTarget = newThread && typeof newThread === 'object' && newThread.id != null
+      ? newThread
+      : (savedRelay && typeof savedRelay.target_thread === 'object' && savedRelay.target_thread.id != null
+        ? savedRelay.target_thread : null);
+    if (returnedTarget && returnedTarget.id != null && String(returnedTarget.id) !== '') {
+      const returnedId = String(returnedTarget.id);
+      const prefEntry = findThreadById(stateObj, returnedId);
+      const prefActive = stateObj.activeThread;
+      const prefTargets = [prefEntry, prefActive && String(prefActive.id) === returnedId ? prefActive : null].filter(Boolean);
+      ['preferred_engine', 'preferred_model', 'preferred_effort', 'preferred_account_mode', 'preferred_account']
+        .forEach((key) => {
+          if (returnedTarget[key] != null && String(returnedTarget[key]) !== '') {
+            prefTargets.forEach((target) => { target[key] = returnedTarget[key]; });
+          }
+        });
+    }
 
     if (!savedRelay) {
       // 清除路径：从目标会话条目与活跃会话对象上移除 waiting_relay。
@@ -519,9 +580,49 @@ function initWaitRelay() {
     return { label: '等待中', cls: 'is-wait' };
   }
 
+  // 从线程读取统一模型偏好；新旧字段命名均可识别，绝不读取全局 state。
+  function readThreadModelChoice(thread) {
+    const source = thread && typeof thread === 'object' ? thread : {};
+    return {
+      engine: String(source.preferred_engine ?? source.engine ?? ''),
+      model: String(source.preferred_model ?? source.model ?? ''),
+      reasoning_effort: String(source.preferred_effort ?? source.reasoning_effort ?? ''),
+      preferred_account_mode: String(source.preferred_account_mode ?? ''),
+      preferred_account: String(source.preferred_account ?? ''),
+    };
+  }
+
+  // 等待横条模型文案：宿主格式 hook 优先，缺失时以主题无关的简洁文本兜底。
+  function formatModelSummary(thread, hk) {
+    const choice = readThreadModelChoice(thread);
+    if (!choice.engine && !choice.model && !choice.reasoning_effort) return null;
+    if (typeof hk.formatModelChoice === 'function') {
+      try {
+        const formatted = hk.formatModelChoice(choice) || {};
+        const full = String([formatted.summary || formatted.compact, formatted.accountBadge]
+          .filter(Boolean).join(' · ')).trim();
+        const compact = String(formatted.compact || formatted.summary || '').trim();
+        if (full || compact) return {
+          full: full || compact,
+          compact: compact || full,
+        };
+      } catch (_) { /* 格式 hook 异常时使用内置兜底 */ }
+    }
+    const engine = choice.engine || '默认';
+    const model = choice.model || '默认模型';
+    const effort = choice.reasoning_effort ? ' · ' + choice.reasoning_effort : '';
+    const account = choice.preferred_account_mode === 'fixed' && choice.preferred_account
+      ? ' · 账号 ' + choice.preferred_account : '';
+    return { full: engine + ' · ' + model + effort + account, compact: engine + ' · ' + model };
+  }
+
   // ===== 2. 等待横条：停靠宿主（#waitRelayTray）常驻渲染，支持折叠/展开与三类操作 =====
-  function renderWaitingBanner(containerEl, thread, hooks) {
-    const hk = hooks && typeof hooks === 'object' ? hooks : {};
+  function renderWaitingBanner(containerEl, thread, options) {
+    // 兼容旧的第三参数 hooks，也支持契约中的 { hooks } 包装。
+    // 包装调用时合并两层选项，内层 hooks 明确优先，避免顶层刷新/同步回调被静默丢弃。
+    const opts = options && typeof options === 'object' ? options : {};
+    const hk = opts.hooks && typeof opts.hooks === 'object'
+      ? Object.assign({}, opts, opts.hooks) : opts;
     if (!containerEl || typeof containerEl.appendChild !== 'function') return false;
     // 停靠宿主识别：横条固定停靠在输入框正上方；普通容器保持旧的「顶部插入」兼容行为。
     const isDock = containerEl.id === DOCK_HOST_ID
@@ -564,9 +665,11 @@ function initWaitRelay() {
     const doneCount = statusList.filter((item) => item.cls === 'is-done').length;
     const collapsed = readCollapsed(relayId);
     // 内容签名：数据与折叠态均无变化时跳过重建，避免心跳刷新打断按钮交互。
+    // 纳入归一化后的完整模型选择，preferred_* 与 engine/model/reasoning_effort 别名变更都能立即刷新。
     const signature = JSON.stringify([
       relayId, info.status, info.ids, info.promptPreview, collapsed,
       Array.from(info.completed), Array.from(info.failed), statusList,
+      readThreadModelChoice(thread),
     ]);
     if (banner.__wrSignature === signature) return true;
     banner.__wrSignature = signature;
@@ -601,6 +704,16 @@ function initWaitRelay() {
 
     const countEl = makeElement('span', 'wr-wait-count', '已完成 ' + doneCount + ' / ' + info.ids.length);
     head.appendChild(countEl);
+    const modelText = formatModelSummary(thread, hk);
+    if (modelText) {
+      const modelPill = makeElement('span', 'wr-wait-model');
+      const full = makeElement('span', 'wr-wait-model-full', modelText.full);
+      const compact = makeElement('span', 'wr-wait-model-compact', modelText.compact);
+      modelPill.title = modelText.full;
+      modelPill.appendChild(full);
+      modelPill.appendChild(compact);
+      head.appendChild(modelPill);
+    }
     const toggleBtn = makeElement('button', 'wr-wait-toggle', collapsed ? '展开' : '折叠');
     toggleBtn.type = 'button';
     toggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
@@ -698,6 +811,7 @@ function initWaitRelay() {
         trigger_on: info.triggerOn,
         auto_accept_recommended: info.autoAccept,
       };
+      if (info.handoffMode) relayPayload.handoff_mode = info.handoffMode;
       if (typeof hk.onEditRelay === 'function') {
         try { hk.onEditRelay(relayPayload, thread); } catch (_) { /* 回调异常不影响横条 */ }
         return;
@@ -710,8 +824,10 @@ function initWaitRelay() {
         targetThread: thread,
         threads,
         hooks: hk,
-        onSaved: (savedRelay) => {
-          notifyMutated(savedRelay, 'relay_edited');
+        onSaved: (savedRelay, newThread) => {
+          const payload = savedRelay && typeof savedRelay === 'object' && !savedRelay.target_thread && newThread
+            ? Object.assign({}, savedRelay, { target_thread: newThread }) : savedRelay;
+          notifyMutated(payload, 'relay_edited');
         },
       });
     });
@@ -788,6 +904,426 @@ function initWaitRelay() {
     return { get: () => current };
   }
 
+  // 弹窗内隔离的模型草稿：所有查询/选择只改闭包变量，不触碰全局模型或活动账号。
+  function buildExecutionModelPicker(host, opts) {
+    const hooks = opts.hooks || {};
+    const catalog = opts.catalog && typeof opts.catalog === 'object' ? opts.catalog : {};
+    const engines = Array.isArray(catalog.engines) ? catalog.engines.slice() : [];
+    const current = opts.choice || {};
+    const draft = {
+      engine: String(current.engine || ''),
+      model: String(current.model || ''),
+      reasoning_effort: String(current.reasoning_effort || ''),
+      preferred_account_mode: current.preferred_account_mode === 'fixed' ? 'fixed' : 'auto',
+      preferred_account: current.preferred_account_mode === 'fixed' ? String(current.preferred_account || '') : '',
+    };
+    // 是否有模型上下文独立于“面板是否展开”，避免旧的无 hook 调用仅因展开面板而多交空字段。
+    const hasModelContext = opts.active === true || engines.length > 0
+      || typeof hooks.getModelCatalog === 'function' || typeof hooks.getEngineModels === 'function';
+    let active = hasModelContext;
+    let modified = false;
+    let expanded = false;
+    let engineData = { groups: [], efforts: [], accounts: [] };
+    let selectedGroup = null;
+    let loadSeq = 0;
+    let loaded = false;
+
+    host.appendChild(makeElement('span', 'wr-field-label', '执行模型'));
+    const trigger = makeElement('button', 'wr-model-trigger');
+    trigger.type = 'button';
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', 'wr-model-panel-' + opts.uid);
+    const main = makeElement('span', 'wr-model-trigger-main');
+    const state = makeElement('span', 'wr-model-trigger-state');
+    const accountBadge = makeElement('span', 'wr-model-account-badge');
+    const arrow = makeElement('span', 'wr-model-arrow', '▾');
+    arrow.setAttribute('aria-hidden', 'true');
+    trigger.appendChild(main);
+    trigger.appendChild(accountBadge);
+    trigger.appendChild(state);
+    trigger.appendChild(arrow);
+    host.appendChild(trigger);
+
+    const panel = makeElement('div', 'wr-model-panel');
+    panel.id = 'wr-model-panel-' + opts.uid;
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', '执行模型自定义面板');
+    const inner = makeElement('div', 'wr-model-inner');
+    panel.appendChild(inner);
+    host.appendChild(panel);
+
+    function engineMeta(id) {
+      return engines.find((item) => String(item.id) === String(id)) || null;
+    }
+    function accounts() {
+      return Array.isArray(engineData.accounts) ? engineData.accounts : [];
+    }
+    function accountLabel(id) {
+      const found = accounts().find((item) => String(item.id) === String(id));
+      return found ? String(found.label || found.id) : String(id || '');
+    }
+    function currentAccount() {
+      const active = engineData.active_account;
+      return accounts().find((item) => item.active === true)
+        || accounts().find((item) => String(item.id) === String(active))
+        || (active && typeof active === 'object' ? active : null);
+    }
+    function showAccountControls() {
+      return accounts().length >= 2 || accounts().some((item) => item.gateway_bound === true);
+    }
+    function allGroups() {
+      return (Array.isArray(engineData.groups) ? engineData.groups : []).map((group) => ({
+        ...group, single: Boolean(group.singleModelId), levels: Array.isArray(group.levels) ? group.levels : [],
+      }));
+    }
+    function modelInCatalog(model) {
+      return allGroups().some((group) => group.single
+        ? String(group.singleModelId) === String(model)
+        : group.levels.some((level) => String(level.id) === String(model)));
+    }
+    function defaultModel() {
+      const preferred = String(engineData.default_model || '');
+      if (preferred && modelInCatalog(preferred)) return preferred;
+      const groups = allGroups();
+      const first = groups[0];
+      return first ? (first.single ? first.singleModelId : (first.levels[0] && first.levels[0].id)) : preferred;
+    }
+    function defaultEffort(model) {
+      const groups = allGroups();
+      const group = groups.find((item) => !item.single && item.levels.some((level) => String(level.id) === String(model)));
+      if (group) return '';
+      const meta = engineMeta(draft.engine);
+      const levels = Array.isArray(engineData.efforts) && engineData.efforts.length
+        ? engineData.efforts : (meta && Array.isArray(meta.efforts) ? meta.efforts : []);
+      const explicit = String(engineData.default_effort || '');
+      const same = levels.find((level) => String(level.value) === explicit);
+      return String((same || levels[0] || {}).value || '');
+    }
+    function effortLevels() {
+      const group = allGroups().find((item) => !item.single
+        && item.levels.some((level) => String(level.id) === String(draft.model)));
+      if (group) return [];
+      const meta = engineMeta(draft.engine);
+      if (!meta || meta.supports_effort !== true) return [];
+      return Array.isArray(engineData.efforts) && engineData.efforts.length
+        ? engineData.efforts : (Array.isArray(meta.efforts) ? meta.efforts : []);
+    }
+    function normalizeDraft() {
+      if (!draft.preferred_account) draft.preferred_account_mode = 'auto';
+      if (draft.preferred_account_mode !== 'fixed') {
+        draft.preferred_account_mode = 'auto';
+        draft.preferred_account = '';
+      }
+      const levels = effortLevels();
+      if (loaded && !levels.length) draft.reasoning_effort = '';
+      else if (levels.length && !levels.some((level) => String(level.value ?? level.effort ?? '') === draft.reasoning_effort)) {
+        draft.reasoning_effort = defaultEffort(draft.model);
+      }
+    }
+    function pickerError(text) {
+      if (typeof opts.onError === 'function') {
+        try { opts.onError(String(text || '')); } catch (_) { /* 错误展示失败不影响草稿 */ }
+      }
+    }
+    function markChanged() {
+      modified = true;
+      active = true;
+      pickerError('');
+      paintTrigger();
+    }
+    function paintTrigger() {
+      let formatted = null;
+      if (typeof hooks.formatModelChoice === 'function') {
+        try { formatted = hooks.formatModelChoice({ ...draft }); } catch (_) { /* 使用内置摘要 */ }
+      }
+      const meta = engineMeta(draft.engine);
+      const summary = formatted && (formatted.summary || formatted.compact)
+        ? String(formatted.summary || formatted.compact)
+        : [draft.engine || meta && meta.label || '默认引擎', draft.model || '默认模型', draft.reasoning_effort]
+          .filter(Boolean).join(' · ');
+      main.textContent = summary;
+      main.title = summary;
+      state.textContent = modified ? '已自定义' : '默认继承';
+      const locked = draft.preferred_account_mode === 'fixed' && draft.preferred_account;
+      accountBadge.hidden = !locked;
+      accountBadge.textContent = locked
+        ? String((formatted && formatted.accountBadge) || ('账号 ' + accountLabel(draft.preferred_account))) : '';
+      trigger.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      panel.classList.toggle('is-open', expanded);
+      panel.setAttribute('aria-hidden', expanded ? 'false' : 'true');
+    }
+    function pill(label, attr, value, isSelected, extraClass, onClick) {
+      const btn = makeElement('button', 'wr-model-pill' + (extraClass ? ' ' + extraClass : ''), label);
+      btn.type = 'button';
+      btn.setAttribute(attr, String(value == null ? '' : value));
+      btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      btn.classList.toggle('is-selected', Boolean(isSelected));
+      btn.addEventListener('click', onClick);
+      return btn;
+    }
+    function paintPanel() {
+      inner.replaceChildren();
+      const ordered = engines.slice().sort((a, b) => Number(b.logged_in === true) - Number(a.logged_in === true));
+      // 当前引擎即便未登录也必须保底可见。
+      if (draft.engine && !ordered.some((item) => String(item.id) === draft.engine)
+        && engineMeta(draft.engine)) ordered.push(engineMeta(draft.engine));
+      inner.appendChild(makeElement('span', 'wr-model-sub-label', '引擎'));
+      const engineBar = makeElement('div', 'wr-model-engines');
+      engineBar.setAttribute('role', 'group');
+      ordered.forEach((item) => {
+        const id = String(item.id);
+        engineBar.appendChild(pill(String(item.label || id), 'data-wr-engine', id, id === draft.engine,
+          item.logged_in === true ? '' : 'is-unlogged', () => {
+            if (id === draft.engine) return;
+            // 切引擎先复位账号锁，再以新目录校验/重置模型与深度。
+            draft.engine = id;
+            draft.model = '';
+            draft.reasoning_effort = '';
+            opts.modelKeyword = '';
+            draft.preferred_account_mode = 'auto';
+            draft.preferred_account = '';
+            selectedGroup = null;
+            markChanged();
+            loadEngineModels(true);
+          }));
+      });
+      inner.appendChild(engineBar);
+
+      const groups = allGroups();
+      // 按实际模型条目计数：单模型组计 1，AGY 多档位组计 levels 数。
+      const modelCount = groups.reduce((count, group) => count + (group.single ? 1 : group.levels.length), 0);
+      if (modelCount >= 6) {
+        const searchRow = makeElement('div', 'wr-search');
+        const input = makeElement('input', 'wr-filter wr-model-search');
+        input.type = 'text';
+        input.value = opts.modelKeyword || '';
+        input.placeholder = '搜索模型…';
+        input.setAttribute('aria-label', '搜索执行模型');
+        const clear = makeElement('button', 'wr-search-clear wr-model-search-clear', '×');
+        clear.type = 'button';
+        clear.setAttribute('aria-label', '清空模型搜索');
+        const renderList = () => { opts.onKeyword(input.value); paintModelList(input.value); };
+        input.addEventListener('input', renderList);
+        clear.addEventListener('click', () => {
+          input.value = '';
+          opts.onKeyword('');
+          paintModelList('');
+          try { input.focus(); } catch (_) { /* 忽略焦点异常 */ }
+        });
+        searchRow.appendChild(input);
+        searchRow.appendChild(clear);
+        inner.appendChild(searchRow);
+      }
+      const listSlot = makeElement('div');
+      listSlot.setAttribute('data-model-list-slot', '1');
+      inner.appendChild(listSlot);
+      paintModelList(opts.modelKeyword || '');
+
+      const levels = effortLevels();
+      if (levels.length) {
+        inner.appendChild(makeElement('span', 'wr-model-sub-label', '思考深度'));
+        const effortBar = makeElement('div', 'wr-model-efforts');
+        effortBar.setAttribute('role', 'group');
+        levels.forEach((level) => {
+          const value = String(level.value ?? level.effort ?? '');
+          const label = String(level.label || value);
+          effortBar.appendChild(pill(label, 'data-wr-effort', value, value === draft.reasoning_effort, '', () => {
+            if (value === draft.reasoning_effort) return;
+            draft.reasoning_effort = value;
+            markChanged();
+            paintPanel();
+          }));
+        });
+        inner.appendChild(effortBar);
+      }
+
+      if (showAccountControls()) {
+        const row = makeElement('div', 'wr-model-account-row');
+        const isFixed = draft.preferred_account_mode === 'fixed';
+        const activeAccount = currentAccount();
+        const text = makeElement('span', 'wr-model-account-text',
+          isFixed ? '账号：已锁定（' + accountLabel(draft.preferred_account) + '）'
+            : '账号：自动（当前 ' + (activeAccount ? accountLabel(activeAccount.id) : '默认账号') + '）');
+        row.appendChild(text);
+        const accountBar = makeElement('div', 'wr-model-accounts');
+        accountBar.hidden = !isFixed;
+        accounts().forEach((account) => {
+          const id = String(account.id);
+          accountBar.appendChild(pill(String(account.label || id), 'data-wr-account', id,
+            draft.preferred_account === id, '', () => {
+              if (draft.preferred_account_mode === 'fixed' && draft.preferred_account === id) return;
+              draft.preferred_account_mode = 'fixed';
+              draft.preferred_account = id;
+              markChanged();
+              loadEngineModels();
+            }));
+        });
+        const action = pill(isFixed ? '恢复自动' : '锁定', 'data-wr-account-action', isFixed ? 'auto' : 'lock',
+          false, 'wr-model-account-action', () => {
+            const nextFixed = !isFixed;
+            draft.preferred_account_mode = nextFixed ? 'fixed' : 'auto';
+            draft.preferred_account = nextFixed
+              ? String((currentAccount() && currentAccount().id) || (accounts()[0] && accounts()[0].id) || '') : '';
+            if (nextFixed && !draft.preferred_account) draft.preferred_account_mode = 'auto';
+            markChanged();
+            loadEngineModels();
+          });
+        row.appendChild(action);
+        row.appendChild(accountBar);
+        inner.appendChild(row);
+      }
+      if (!engines.length) inner.appendChild(makeElement('div', 'wr-model-empty', '未提供模型目录，将继承默认执行模型。'));
+    }
+    function paintModelList(keyword) {
+      const slot = inner.querySelector('[data-model-list-slot]');
+      if (!slot) return;
+      slot.replaceChildren();
+      const list = makeElement('div', 'wr-model-list');
+      list.setAttribute('role', 'group');
+      list.setAttribute('aria-label', '执行模型列表');
+      const needle = String(keyword || '').trim().toLowerCase();
+      const groups = allGroups().filter((group) => !needle
+        || String(group.label || '').toLowerCase().includes(needle)
+        || String(group.singleModelId || '').toLowerCase().includes(needle)
+        || group.levels.some((level) => String(level.label || level.id).toLowerCase().includes(needle)));
+      if (!groups.length) list.appendChild(makeElement('div', 'wr-model-empty', '没有匹配的模型'));
+      groups.forEach((group) => {
+        if (group.single) {
+          const id = String(group.singleModelId || '');
+          const btn = makeElement('button', 'wr-model-option', '');
+          btn.type = 'button';
+          btn.setAttribute('data-wr-model', id);
+          btn.classList.toggle('is-selected', draft.model === id);
+          btn.setAttribute('aria-pressed', draft.model === id ? 'true' : 'false');
+          btn.appendChild(makeElement('span', 'wr-model-option-name', String(group.label || id)));
+          if (group.rateSuffix) btn.appendChild(makeElement('span', 'wr-model-rate', String(group.rateSuffix)));
+          btn.addEventListener('click', () => {
+            if (draft.model === id) return;
+            draft.model = id;
+            selectedGroup = null;
+            markChanged();
+            normalizeDraft();
+            paintPanel();
+          });
+          list.appendChild(btn);
+          return;
+        }
+        const groupOn = group.levels.some((level) => String(level.id) === draft.model);
+        const groupBtn = makeElement('button', 'wr-model-option wr-model-group', '');
+        groupBtn.type = 'button';
+        groupBtn.setAttribute('data-wr-model-group', String(group.id));
+        groupBtn.setAttribute('aria-expanded', selectedGroup === String(group.id) ? 'true' : 'false');
+        groupBtn.classList.toggle('is-selected', groupOn);
+        groupBtn.appendChild(makeElement('span', 'wr-model-option-name', String(group.label || group.id)));
+        if (group.rateSuffix) groupBtn.appendChild(makeElement('span', 'wr-model-rate', String(group.rateSuffix)));
+        groupBtn.addEventListener('click', () => {
+          const sameGroup = selectedGroup === String(group.id);
+          if (!sameGroup) {
+            const first = group.levels[0];
+            if (first && !groupOn) {
+              draft.model = String(first.id);
+              draft.reasoning_effort = '';
+            }
+          }
+          selectedGroup = sameGroup ? null : String(group.id);
+          markChanged();
+          paintPanel();
+        });
+        list.appendChild(groupBtn);
+        if (selectedGroup === String(group.id)) {
+          const levels = makeElement('div', 'wr-model-levels');
+          levels.setAttribute('role', 'group');
+          levels.setAttribute('aria-label', String(group.label || group.id) + ' 档位');
+          const visibleLevels = group.levels.filter((level) => !needle
+            || String(group.label || group.id).toLowerCase().includes(needle)
+            || String(level.label || level.id).toLowerCase().includes(needle));
+          visibleLevels.forEach((level) => {
+            const id = String(level.id);
+            const btn = pill(String(level.label || id), 'data-wr-model', id, draft.model === id, '', () => {
+              draft.model = id;
+              draft.reasoning_effort = '';
+              markChanged();
+              paintPanel();
+            });
+            btn.setAttribute('data-wr-level', String(level.effort || ''));
+            levels.appendChild(btn);
+          });
+          list.appendChild(levels);
+        }
+      });
+      slot.appendChild(list);
+    }
+    async function loadEngineModels(resetDefaults) {
+      const seq = ++loadSeq;
+      if (!resetDefaults) normalizeDraft();
+      paintTrigger();
+      if (typeof hooks.getEngineModels !== 'function') {
+        // 仅提供 catalog 的宿主也能展示默认模型，保持无 hook 旧调用兼容。
+        const meta = engineMeta(draft.engine);
+        engineData = {
+          groups: meta && meta.default_model
+            ? [{ id: 'default', label: String(meta.default_model), singleModelId: String(meta.default_model) }] : [],
+          efforts: meta && Array.isArray(meta.efforts) ? meta.efforts : [],
+          default_model: meta && meta.default_model || '', default_effort: '',
+          accounts: meta && Array.isArray(meta.accounts) ? meta.accounts : [], active_account: meta && meta.active_account,
+        };
+        if (!draft.model && engineData.default_model) draft.model = engineData.default_model;
+        normalizeDraft();
+        const activeGroup = allGroups().find((group) => !group.single
+          && group.levels.some((level) => String(level.id) === draft.model));
+        selectedGroup = activeGroup ? String(activeGroup.id) : null;
+        loaded = true;
+        paintPanel();
+        paintTrigger();
+        return;
+      }
+      paintPanel();
+      try {
+        const result = await hooks.getEngineModels({
+          engine: draft.engine, account_mode: draft.preferred_account_mode, account: draft.preferred_account,
+        });
+        if (seq !== loadSeq) return; // 丢弃过期请求，防止快速切换时旧目录覆盖新引擎。
+        engineData = result && typeof result === 'object' ? result : { groups: [], efforts: [], accounts: [] };
+        if (resetDefaults || !modelInCatalog(draft.model)) draft.model = defaultModel();
+        if (resetDefaults) draft.reasoning_effort = defaultEffort(draft.model);
+        normalizeDraft();
+        const activeGroup = allGroups().find((group) => !group.single
+          && group.levels.some((level) => String(level.id) === draft.model));
+        selectedGroup = activeGroup ? String(activeGroup.id) : null;
+        loaded = true;
+        paintPanel();
+        paintTrigger();
+      } catch (error) {
+        if (seq !== loadSeq) return;
+        engineData = { groups: [], efforts: [], accounts: [] };
+        loaded = true;
+        paintPanel();
+        paintTrigger();
+        pickerError('模型目录读取失败：' + String(error && error.message || error));
+      }
+    }
+    trigger.addEventListener('click', () => {
+      expanded = !expanded;
+      active = true;
+      paintTrigger();
+      if (expanded && !loaded) loadEngineModels();
+    });
+    opts.onKeyword = (value) => { opts.modelKeyword = String(value || ''); };
+    if (active && typeof hooks.getEngineModels === 'function') loadEngineModels();
+    else { normalizeDraft(); paintTrigger(); paintPanel(); }
+
+    return {
+      isActive: () => hasModelContext,
+      isModified: () => modified,
+      ready: () => loaded,
+      payload: () => {
+        const choice = { ...draft };
+        Object.keys(choice).forEach((key) => { choice[key] = String(choice[key] || ''); });
+        return choice;
+      },
+    };
+  }
+
   // ===== 3. 接力配置弹窗：单路快捷接力 / 多路 Fan-in / 编辑 / 空白新对话，≤768px 切底部抽屉 =====
   function openRelayModal(opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
@@ -812,6 +1348,32 @@ function initWaitRelay() {
     }
     // 空白新对话（mode !== 'edit' 且无 targetId）：改走全局 POST /api/relays，由后端新建下游并切入。
     const blankTarget = mode !== 'edit' && !targetId;
+
+    // 四种模式只从各自约定来源初始化模型草稿，编辑态绝不混入上游模型。
+    let catalog = {};
+    if (typeof hooks.getModelCatalog === 'function') {
+      try { catalog = hooks.getModelCatalog() || {}; } catch (_) { catalog = {}; }
+    }
+    const catalogChoice = catalog.currentChoice && typeof catalog.currentChoice === 'object' ? catalog.currentChoice : {};
+    const modelSource = mode === 'edit' ? targetThread
+      : (blankTarget ? (draftConfig || targetThread || catalogChoice)
+        : (mode === 'from_upstream' ? upstreamThread : targetThread));
+    const modelChoice = { ...catalogChoice };
+    if (modelSource && typeof modelSource === 'object') {
+      const normalized = readThreadModelChoice(modelSource);
+      ['engine', 'model', 'reasoning_effort', 'preferred_account_mode', 'preferred_account'].forEach((key) => {
+        const value = modelSource[key] != null && String(modelSource[key]) !== ''
+          ? modelSource[key] : normalized[key];
+        if (value != null && String(value) !== '') modelChoice[key] = value;
+      });
+    }
+    const modelPickerOpts = {
+      hooks, catalog, choice: modelChoice, uid: String(Date.now()) + '-' + Math.random().toString(36).slice(2),
+      active: typeof hooks.getModelCatalog === 'function' || typeof hooks.getEngineModels === 'function'
+        || ['engine', 'model', 'reasoning_effort', 'preferred_account_mode', 'preferred_account']
+          .some((key) => modelChoice[key] != null && String(modelChoice[key]) !== ''),
+      modelKeyword: '',
+    };
 
     // 候选前置会话：优先外部传入，其次 hooks.getThreads()；运行中的排前面。
     // 快捷模式（from_upstream）的目标是后端新建的下游会话，当前上游必须保留在候选里。
@@ -838,17 +1400,20 @@ function initWaitRelay() {
     }
 
     let triggerOn = relay && relay.trigger_on === 'any_end' ? 'any_end' : 'done';
-    let handoffMode = relay && ['diff_only', 'minimal'].includes(String(relay.handoff_mode))
-      ? String(relay.handoff_mode) : 'summary';
+    // 新建默认只发指令；编辑时保留 none/links，旧摘要档统一映射为 links，缺省或未知值回退 none。
+    const savedHandoffMode = mode === 'edit' && relay ? String(relay.handoff_mode) : '';
+    let handoffMode = savedHandoffMode === 'none'
+      ? 'none'
+      : (['links', 'summary', 'diff_only', 'minimal'].includes(savedHandoffMode) ? 'links' : 'none');
     let autoAccept = Boolean(relay && relay.auto_accept_recommended === true);
 
     const meta = mode === 'from_upstream'
-      ? { title: '接力到新会话（Wait-Then-Run）', sub: '上游结束后自动新建下游会话并注入指令；等待期间不消耗额度。', submit: '创建并开始等待' }
+      ? { title: '接力到新会话（Wait-Then-Run）', sub: '上游结束后自动新建下游会话并发送指令；等待期间不消耗额度。', submit: '创建并开始等待' }
       : mode === 'edit'
         ? { title: '编辑等待接力', sub: '仅等待中的接力可编辑，保存后立即生效。', submit: '保存修改' }
         : (blankTarget
           ? { title: '接力到新会话（Wait-Then-Run）', sub: '保存后将自动新建会话并切入，待所选前置结束后自动接力。', submit: '创建并开始等待' }
-          : { title: '配置等待接力（多路汇合）', sub: '该会话将零耗等待所选前置会话结束后自动继续。', submit: '创建接力' });
+          : { title: '配置等待接力（多路汇合）', sub: '该会话将零耗等待所选前置会话结束后自动发送你的指令。', submit: '创建接力' });
 
     const mask = makeElement('div', 'wr-mask wr-modal-mask');
     mask.id = RELAY_MODAL_ID;
@@ -1021,13 +1586,19 @@ function initWaitRelay() {
     const fieldPrompt = makeElement('div', 'wr-field');
     fieldPrompt.appendChild(makeElement('span', 'wr-field-label', '接力指令'));
     const prompt = makeElement('textarea', 'wr-prompt');
-    prompt.placeholder = '接力后要执行的指令，例如：汇总上方所有会话的结论，继续完成剩余工作并输出报告…';
+    prompt.placeholder = '前置结束后要发送的指令，例如：继续完成下一步，或检查是否有遗漏更新…';
     prompt.setAttribute('aria-label', '接力指令');
     prompt.spellcheck = false;
     // 编辑模式预填规则里的既有指令，避免用户从零重写。
     prompt.value = mode === 'edit' && relay ? String(relay.prompt || '') : '';
     fieldPrompt.appendChild(prompt);
     body.appendChild(fieldPrompt);
+
+    // —— 执行模型：默认单行摘要，展开后引擎/模型/深度/账号均为自定义胶囊 ——
+    const fieldModel = makeElement('div', 'wr-field');
+    modelPickerOpts.onError = showError;
+    const modelPicker = buildExecutionModelPicker(fieldModel, modelPickerOpts);
+    body.appendChild(fieldModel);
 
     // —— 触发时机分段按钮 ——
     const fieldTrig = makeElement('div', 'wr-field');
@@ -1039,7 +1610,7 @@ function initWaitRelay() {
     body.appendChild(fieldTrig);
     const TRIGGERS = [
       { value: 'done', label: '全部成功触发', hint: '全部前置会话成功完成后才触发；任一失败会转为受阻，等待你处理。' },
-      { value: 'any_end', label: '结束即触发(含接管排错)', hint: '任一前置会话结束即触发，失败上游会携带排错说明交由下游接管。' },
+      { value: 'any_end', label: '结束即触发(含接管排错)', hint: '全部前置会话结束即触发（包含失败或中断）；若选「附前置会话链接」，失败项会标注（失败）。' },
     ];
     buildSeg(segTrig, trigHint, TRIGGERS, 'wr-trigger', triggerOn,
       (value) => { triggerOn = value; }, showError);
@@ -1068,18 +1639,17 @@ function initWaitRelay() {
       '开启后上游会话遇提问无需人工确认，自动选择推荐项继续，避免接力卡住。'));
     body.appendChild(fieldAuto);
 
-    // —— 交接内容分段按钮 ——
+    // —— 发送内容分段按钮：只发指令 / 附前置会话链接，不再拼装摘要 ——
     const fieldHand = makeElement('div', 'wr-field');
-    fieldHand.appendChild(makeElement('span', 'wr-field-label', '交接内容'));
+    fieldHand.appendChild(makeElement('span', 'wr-field-label', '发送内容'));
     const segHand = makeElement('div', 'wr-seg');
     const handHint = makeElement('p', 'wr-field-hint');
     fieldHand.appendChild(segHand);
     fieldHand.appendChild(handHint);
     body.appendChild(fieldHand);
     const HANDOFFS = [
-      { value: 'summary', label: '完整摘要', hint: '携带上游完整摘要与变更文件清单。' },
-      { value: 'diff_only', label: '仅变更文件', hint: '仅携带状态与变更文件清单，正文从简。' },
-      { value: 'minimal', label: '最简', hint: '仅携带标题与状态，最省上下文。' },
+      { value: 'none', label: '仅发指令', hint: '上游结束后原样发送你的指令，不附加任何交接前缀。' },
+      { value: 'links', label: '附前置会话链接', hint: '仅在指令前附一行前置会话链接，需要看结果时可自行查阅，不拼摘要和文件清单。' },
     ];
     buildSeg(segHand, handHint, HANDOFFS, 'wr-handoff', handoffMode,
       (value) => { handoffMode = value; }, showError);
@@ -1127,7 +1697,7 @@ function initWaitRelay() {
     function draftExtras() {
       const out = {};
       if (!draftConfig || !blankTarget) return out;
-      ['workspace_dir', 'engine', 'model', 'reasoning_effort', 'permission_mode', 'exit_mode'].forEach((key) => {
+      ['workspace_dir', 'permission_mode', 'exit_mode'].forEach((key) => {
         const value = draftConfig[key];
         if (value != null && String(value).trim() !== '') out[key] = String(value).trim();
       });
@@ -1163,6 +1733,9 @@ function initWaitRelay() {
       let path = '';
       let method = 'POST';
       let bodyPayload = payload;
+      // 四种模式统一：模型 hooks 可用或初始草稿已加载时均提交归一化五字段，即使用户未改模型。
+      // 仅完全无模型 hooks、无模型草稿的旧调用保持原有精确载荷。
+      if (modelPicker.isActive() || modelPicker.isModified()) Object.assign(payload, modelPicker.payload());
       if (mode === 'edit') {
         const relayId = String((relay && (relay.id || relay.relay_id)) || '');
         path = '/api/threads/' + encodeURIComponent(targetId) + '/relays/' + encodeURIComponent(relayId);
@@ -1188,6 +1761,9 @@ function initWaitRelay() {
         close();
         const savedRelay = result && result.relay ? result.relay : result;
         const newThread = result && result.target_thread ? result.target_thread : null;
+        if (mode === 'edit' && newThread && typeof hooks.onTargetThreadUpdated === 'function') {
+          try { hooks.onTargetThreadUpdated(newThread); } catch (_) { /* 宿主同步失败不影响保存结果 */ }
+        }
         toast(blankTarget || mode === 'from_upstream'
           ? '接力已创建，已新建下游会话并开始等待'
           : (mode === 'edit' ? '接力配置已保存' : '接力已创建，开始零耗等待'), 'ok', hooks);

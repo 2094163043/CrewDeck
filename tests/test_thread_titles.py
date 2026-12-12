@@ -66,12 +66,12 @@ def channels(db, protocol='openai'):
                     models=models or [], default_exit='direct')
     db.set_setting(cp.CUSTOM_PROVIDERS_KEY, [
         provider('custom_other', '其他', 'https://other.invalid', models=['gpt-5.4-mini']),
-        provider('custom_disabled', 'ExampleGateway', 'https://disabled.invalid', key=''),
+        provider('custom_disabled', '私有渠道', 'https://disabled.invalid', key=''),
         provider('custom_main', '内网渠道', 'https://api.example.com/v1/responses'),
     ])
     db.set_setting(cp.OFFICIAL_SETTING, dict(api_key='fixture', models=['gpt-6-luna', 'custom-model'],
                    default_model='custom-model', default_exit='direct', updated_at=0))
-    db.set_setting('ui_prefs', {'auto_title_priority': ['custom_main']})
+    db.set_setting('ui_prefs', {'auto_title_priority': ['custom_main', cp.OFFICIAL_ID, 'custom_other']})
 
 
 @pytest.fixture
@@ -137,13 +137,14 @@ def test_excerpt_selects_visible_first_and_last_turn(db):
 def test_resolve_title_targets(db, monkeypatch):
     assert titles.resolve_title_targets(db) == []
     channels(db)
-    db.set_setting('ui_prefs', {'auto_title_model': 'custom-model', 'auto_title_priority': ['custom_main']})
+    db.set_setting('ui_prefs', {'auto_title_model': 'custom-model',
+                 'auto_title_priority': ['custom_main', cp.OFFICIAL_ID, 'custom_other']})
     resolved = titles.resolve_title_targets(db)
     assert [(r['id'], r['model']) for r in resolved] == [
         ('custom_main', 'custom-model'), (cp.OFFICIAL_ID, 'gpt-6-luna'), ('custom_other', 'gpt-5.4-mini')]
     assert all(set(target) == {'id', 'name', 'model'} for target in resolved)
     rows = db.get_setting(cp.CUSTOM_PROVIDERS_KEY)
-    rows[-1].update(name='ExampleGateway', base_url='https://alternate.invalid', models=['gpt-4o-mini', 'gpt-5.6-luna'])
+    rows[-1].update(name='私有渠道', base_url='https://alternate.invalid', models=['gpt-4o-mini', 'gpt-5.6-luna'])
     db.set_setting(cp.CUSTOM_PROVIDERS_KEY, rows)
     assert titles.resolve_title_targets(db)[0]['model'] == 'gpt-5.6-luna'
     rows[-1]['api_key'] = ''
@@ -751,3 +752,78 @@ async def test_batch_rechecks_source_and_running_before_write(db, router, runner
     assert result['skipped'] == 2 and result['failed'] == result['updated'] == 0
     assert db.get_thread(renamed)['title'] == '刚编辑的标题'
     assert db.get_thread(running)['title'] == '原来的标题'
+
+
+@pytest.mark.parametrize('raw,prompt,polluted', [
+    ('', '', True), ('   ', '', True), ('新对话', '', True), ('New Chat', '', True),
+    ('当前工作区补充规则：修复', '修复', True), ('主审子做四步硬契约', '派单', True),
+    ('第一行\n第二行', '', True), ('长' * 81, '', True), ('长' * 63 + '…', '', True),
+    ('通用发布规则', '修复附件', True), ('四步硬契约', '怎么派单', True),
+    ('通用发布方案', '请设计发布方案', False), ('原生 CLI 标题', '', False),
+    ('通用发布方案', '', False), ('发布规则', '请先排空旧槽', True), ('发布规则', '修复附件', True),
+])
+def test_native_title_pollution_filter(raw, prompt, polluted):
+    assert titles.is_polluted_native_title(raw, prompt) is polluted
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('source', ['', 'heuristic', 'ai', 'cli', 'manual'])
+async def test_apply_native_cli_title_cas_and_broadcast(db, runner, source):
+    tid = conversation(db, source)
+    events = runner.subscribe_global()
+    result = titles.apply_native_cli_title(db, runner, tid, '  原生标题  ', engine='agy', user_prompt='首问')
+    thread = db.get_thread(tid)
+    if source == 'manual':
+        assert result == '' and thread['title'] == '原来的标题' and events.empty()
+    else:
+        assert result == '原生标题' and thread['title_source'] == 'cli'
+        event = events.get_nowait()
+        assert event['type'] == 'thread_state' and event['title_updated'] is True
+        assert event['thread']['id'] == tid and event['thread']['title'] == '原生标题'
+        # 同值不重复写库或广播，且不刷新排序时间。
+        assert titles.apply_native_cli_title(db, runner, tid, '原生标题') == ''
+        assert events.empty() and db.get_thread(tid)['updated_at'] == thread['updated_at']
+
+
+def test_markdown_title_rendering_does_not_mutate_storage(db):
+    raw = '修复 [A](B)\\路径\n第二行'
+    tid = db.create_thread()['id']
+    db.update_thread(tid, title=raw)
+    assert titles.format_markdown_link_title(raw) == r'修复 \[A\]\(B\)\\路径 第二行'
+    assert titles.sanitize_quote_title('> # 标题\n- 下一行') == '标题 - 下一行'
+    assert db.get_thread(tid)['title'] == raw
+
+
+@pytest.mark.anyio
+async def test_auto_title_skips_native_and_logs_warning(db, router, runner, monkeypatch, caplog):
+    native = conversation(db, 'cli')
+    generate = AsyncMock(side_effect=AssertionError('原生标题不应调用 AI'))
+    monkeypatch.setattr(titles, '_regenerate', generate)
+    assert titles.schedule_auto_title(db, router, runner, native) is None
+    generate.assert_not_awaited()
+    failing = conversation(db, 'heuristic')
+    async def fail(*args, **kwargs):
+        raise titles._TitleFailure('渠道返回 HTTP 503')
+    monkeypatch.setattr(titles, '_regenerate', fail)
+    with caplog.at_level('WARNING', logger='modules.thread_titles'):
+        await titles.schedule_auto_title(db, router, runner, failing)
+    assert failing in caplog.text and 'WARNING' in caplog.text and '渠道返回 HTTP 503' in caplog.text
+
+
+def test_read_agy_native_title_is_account_scoped_and_read_only(tmp_path):
+    import sqlite3
+    account = 'a' * 32
+    home = tmp_path / account
+    path = home / '.gemini' / 'antigravity-cli' / 'conversation_summaries.db'
+    path.parent.mkdir(parents=True)
+    conn = sqlite3.connect(path)
+    conn.execute('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)')
+    conn.executemany('INSERT INTO conversation_summaries VALUES (?, ?)', [('sid', '原生 AGY 标题'), ('other', '其它标题')])
+    conn.commit()
+    conn.close()
+    before = path.read_bytes()
+    assert titles.read_agy_native_title_from_db(account, 'sid', home) == '原生 AGY 标题'
+    assert titles.read_agy_native_title_from_db(account, 'missing', home) == ''
+    assert titles.read_agy_native_title_from_db('', 'sid', home) == ''
+    assert titles.read_agy_native_title_from_db(account, 'sid', tmp_path / 'other-account') == ''
+    assert path.read_bytes() == before

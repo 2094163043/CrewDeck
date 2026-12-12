@@ -236,7 +236,7 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
 
 async def run_pi_rpc_server(*, binary, env, preexec, workspace, prompt, model, effort, permission,
                             resume, attachments, control, acc, progress, register, reuse_pool=False,
-                            stop_event=None):
+                            stop_event=None, on_title=None):
     """执行一轮 Pi RPC 会话，支持原生追加、会话切换和进程复用。"""
     mode = 'plan' if permission == 'plan' else 'auto'
     if mode == 'plan':
@@ -248,9 +248,19 @@ async def run_pi_rpc_server(*, binary, env, preexec, workspace, prompt, model, e
             argv.extend(('--tools', PI_READONLY_TOOLS, '--no-mcp'))
         return await _PiConnection.spawn(argv, env, preexec, workspace)
 
+    def apply_title(state):
+        from .thread_titles import is_polluted_native_title
+        raw = state.get('sessionName') if isinstance(state, dict) else None
+        if isinstance(raw, str) and raw.strip() and not is_polluted_native_title(raw):
+            acc.native_title = raw.strip()
+            acc.native_title_received = True
+            if callable(on_title):
+                on_title(raw)
+
     async def run(conn, borrowed):
         try:
             state = await conn.bind(resume, borrowed)
+            apply_title(state)
             selected, actual_thinking = await conn.configure(state, model, effort)
         except _IO_ERRORS as exc:
             raise _SetupFailed(_error_text(exc)) from exc
@@ -259,7 +269,13 @@ async def run_pi_rpc_server(*, binary, env, preexec, workspace, prompt, model, e
         if effort and actual_thinking and hasattr(acc, 'record_effective_effort'):
             if acc.record_effective_effort(actual_thinking, requested=effort, source='pi'):
                 progress()
-        return await _run_prompt(conn, workspace, prompt, attachments, control, acc, progress)
+        result = await _run_prompt(conn, workspace, prompt, attachments, control, acc, progress)
+        try:
+            # 原生 set_session_name 可能在本回合内更新名称，结束后再读一次。
+            apply_title(await conn.call('get_state'))
+        except (_IO_ERRORS, _ProtocolError):
+            pass
+        return result
 
     return await _run_pooled(pool=_POOL, key=_pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS),
                              open_connection=open_connection, run=run, acc=acc, control=control,

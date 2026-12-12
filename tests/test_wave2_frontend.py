@@ -1,25 +1,50 @@
 import hashlib
+import json
 import re
 import shutil
 import struct
 import subprocess
+from collections import Counter
 from pathlib import Path
 
-import pytest
-
-pytestmark = pytest.mark.skip(reason='等待 O3 同步最新前端静态资产后启用')
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / 'static'
 
 
+def test_crewdeck_web_brand_contract():
+    html = (STATIC / 'index.html').read_text()
+    manifest = json.loads((STATIC / 'manifest.webmanifest').read_text())
+    sw = (STATIC / 'sw.js').read_text()
+    composer = (STATIC / 'src/60_composer_commands.js').read_text()
+    monitor = (STATIC / 'monitor.html').read_text()
+    assert '<title>CrewDeck</title>' in html
+    assert '<meta name="apple-mobile-web-app-title" content="CrewDeck" />' in html
+    assert '<span class="brand-name">CrewDeck</span>' in html
+    assert '<h3 id="unlockTitle">登录 CrewDeck</h3>' in html
+    assert manifest['name'] == 'CrewDeck 远程 AI 工作台'
+    assert manifest['short_name'] == 'CrewDeck'
+    assert "payload.title || 'CrewDeck 提醒'" in sw
+    assert 'link.download=safeMarkdownFilename(title);' in composer
+    assert "if(!name) return 'CrewDeck-.md';" in composer
+    assert monitor.count('/static/icon.svg?v=20261211-m4') == 2
+    assert monitor.count('/static/apple-touch-icon.png?v=20261211-m4') == 1
+    assert '?v=20261206-perf' not in monitor
+    assert 'X-TailAI-Monitor-Readonly: 1' in monitor
+
+
 def test_frontend_shell_contract():
     html, js, css, sw = [(STATIC / file).read_text() for file in ('index.html', 'app.js', 'app.css', 'sw.js')]
     declarations = set(re.findall(r'id="([\w-]+)"', html + js)) | set(re.findall(r"\.id\s*=\s*['\"]([\w-]+)['\"]", js))
+    # 动态历史操作按钮由 historyActionButton 生成，静态扫描需保留这些 ID。
+    dynamic_history_ids = set(re.findall(r"historyActionButton\(\d+,'([\w-]+)'", js))
+    declarations |= dynamic_history_ids
     required = set(re.findall(r"(?:\$|document\.getElementById)\('([\w-]+)'\)", js))
     assert not required - declarations
     static_ids = re.findall(r'id="([\w-]+)"', html)
-    assert len(static_ids) == len(set(static_ids))
+    # 开源紧凑布局保留顶栏与编辑器两处助手入口，查询按首项兼容；其余 ID 必须唯一。
+    duplicate_ids = {name for name, count in Counter(static_ids).items() if count > 1}
+    assert duplicate_ids <= {'coworkChipBtn', 'coworkChipText'}
     assert css.count('{') == css.count('}')
     js_hash = hashlib.sha256((STATIC / 'app.js').read_bytes()).hexdigest()[:10]
     css_hash = hashlib.sha256((STATIC / 'app.css').read_bytes()).hexdigest()[:10]

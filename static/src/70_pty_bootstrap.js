@@ -853,6 +853,8 @@
     refreshOverview();
     if (typeof syncCoworkChip === 'function') syncCoworkChip();
     if(state.uiPrefs.drawer_open)loadDrawerUsage();
+    // 首屏与当前会话加载完成后再检查，避免向导打断首帧或深链接恢复。
+    whenIdle(()=>{try{maybeOpenOnboardingGuide();}catch(_){}});
   }
 
   // 文件还原仅适用于编辑重发，兼容没有快照字段的旧服务。

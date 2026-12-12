@@ -99,7 +99,7 @@ def test_empty_release_query_has_six_platforms(client):
     empty_update = client.get("/api/client/releases?platform=windows&current_version=1.0.0").json()["update"]
     assert empty_update == {"has_update": False, "force_update": False, "latest_version": "",
                             "artifact": None, "download_url": "", "pub_date": "",
-                            "store_url": "", "notes": ""}
+                            "store_url": "", "notes": "", "notes_lines": []}
     empty_latest = client.get("/api/client/tauri-updater/latest.json")
     assert empty_latest.status_code == 200 and empty_latest.json()["platforms"] == {}
 
@@ -268,7 +268,9 @@ def test_tauri_v2_200_204_and_signature(client, service):
     response = client.get("/api/client/tauri-updater/windows/x86_64/1.0.0")
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"version", "notes", "pub_date", "url", "signature"}
+    assert set(body) == {"version", "notes", "notes_lines", "pub_date", "url", "signature",
+                         "channel", "auto_notify", "force_update", "min_supported_version",
+                         "min_supported_shell_version"}
     assert body["version"] == "1.2.3" and body["signature"] == "签名内容"
     assert body["url"] == "https://github.com/o/r/releases/download/v1.2.3/TailAI-setup.exe"
     assert client.get("/api/client/tauri-updater/windows/x86_64/1.2.3").status_code == 204
