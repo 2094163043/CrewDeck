@@ -47,9 +47,12 @@ fn split_server_channel(server: &str) -> Result<(String, &'static str), String> 
         .filter(|(key, _)| key != "channel")
         .map(|(key, value)| format!("{}={}", key, value))
         .collect();
-    let channel = update_channel(url.query_pairs().
-        .find(|(key, _)| key == "channel").map(|(_, value)| value.as_ref()))?;
-    url.set_query(if pairs.is_empty() { None } else { Some(&pairs.join("&")) });
+    let raw_channel = url.query_pairs()
+        .find(|(key, _)| key == "channel")
+        .map(|(_, value)| value.into_owned());
+    let channel = update_channel(raw_channel.as_deref())?;
+    let joined = pairs.join("&");
+    url.set_query(if joined.is_empty() { None } else { Some(joined.as_str()) });
     Ok((url.to_string().trim_end_matches('/').to_string(), channel))
 }
 
@@ -262,7 +265,7 @@ mod channel_tests {
     #[test]
     fn bridge_beta_target_is_extracted_before_strict_url_validation() {
         let (server, channel) = resolve_update_target("https://hub.example.com?channel=beta").unwrap();
-        assert_eq!(server, "https://hub.example.com/");
+        assert_eq!(server, "https://hub.example.com");
         assert_eq!(channel, "beta");
         assert!(resolve_update_target("https://hub.example.com?channel=beta&unexpected=1").is_err());
         assert!(resolve_update_target("https://hub.example.com?channel=nightly").is_err());

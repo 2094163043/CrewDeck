@@ -10,9 +10,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -25,7 +27,6 @@ import android.webkit.WebResourceError
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.Gravity
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -305,7 +306,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun retryPage() {
-        clearPageError()
         offlinePage.visibility = View.GONE
         webView.visibility = View.VISIBLE
         val url = currentPageUrl.takeIf { it.isNotBlank() } ?: ServerStore.CONNECT_URL

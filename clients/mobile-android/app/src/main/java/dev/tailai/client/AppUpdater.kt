@@ -82,7 +82,7 @@ class AppUpdater(private val activity: Activity) {
                 }
                 val download = resolveDownloadUrl(server, rawDownload)
                 val notes = text(listOfNotNull(artifact, platform, update, release, data, root), "notes")
-                val notesLines = notesLines(artifact, platform, update, release, data, root, notes)
+                val notesLines = notesLines(artifact, platform, update, release, data, root, fallback = notes)
                 val size = sizeOf(artifact)
                 val metadataChannel = releaseChannel(artifact, nodes, normalizedChannel)
                 val autoNotify = boolValue(artifact, nodes, "auto_notify", metadataChannel == "stable")
