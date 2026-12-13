@@ -357,16 +357,19 @@
     return pct == null ? '—' : `${pct.toFixed(1)}%`;
   }
   // 按缓存率分档展示标签，并提供缓存 Token 与输入 Token 的悬浮提示。
+  function cacheHitTone(pct) {
+    return pct == null ? 'is-na' : pct >= 85 ? 'is-high' : pct >= 60 ? 'is-mid' : 'is-low';
+  }
   function renderModelCachePill(row) {
     const pct = modelCacheHitPct(row), input = positive(row?.input_tokens), cached = Math.min(input, positive(row?.cached_tokens));
-    const tone = pct == null ? 'is-na' : pct >= 85 ? 'is-high' : pct >= 60 ? 'is-mid' : 'is-low';
+    const tone = cacheHitTone(pct);
     const title = pct == null ? '暂无输入 Token 记录' : `缓存命中 ${fmtTokens(cached)} / 输入 ${fmtTokens(input)}`;
     return `<span class="model-cache-pill ${tone}" title="${escapeHtml(title)}">缓存 ${fmtCacheHitPct(pct)}</span>`;
   }
   function modelRanking(rows, scopeLabel = '') {
     const field=rows.some(row=>positive(row.cost_usd))?'cost_usd':'tokens';
     const top=[...rows].sort((first,second)=>positive(second[field])-positive(first[field])).slice(0,8);
-    return `<section class="chart-card model-rank"><h4>模型费用 Top 8${scopeLabel ? ` <span class="usage-badge">${escapeHtml(scopeLabel)}</span>` : ''}${field==='tokens'&&rows.length?' · 暂无费用，按 Tokens 排序':''}</h4>${top.map((row,index)=>`<div class="rank-row"><div class="rank-top"><span class="rank-name"><strong>${index+1}. ${escapeHtml(row.model||'默认')}</strong> <small>${escapeHtml(cleanEngineTitle(row.engine))}</small></span><span class="rank-meta"><span>${fmtUsd(positive(row.cost_usd))} · ${fmtTokens(row.tokens)} Tokens · ${positive(row.turns??row.turn_count)} 轮</span>${renderModelCachePill(row)}</span></div><div class="rank-bar-track" aria-hidden="true"><div class="rank-bar-fill" style="width:${Math.max(2, Math.min(100, positive(row[field])/(positive(top[0][field])||1)*100)).toFixed(1)}%"></div></div></div>`).join('')||'<p class="quota-note">暂无模型用量</p>'}</section>`;
+    return `<section class="chart-card model-rank"><h4>模型费用 Top 8${scopeLabel ? ` <span class="usage-badge">${escapeHtml(scopeLabel)}</span>` : ''}${field==='tokens'&&rows.length?' · 暂无费用，按 Tokens 排序':''}</h4>${top.map((row,index)=>`<div class="rank-row"><div class="rank-top"><span class="rank-name"><strong>${index+1}. ${escapeHtml(row.model||'默认')}</strong> <small>${escapeHtml(cleanEngineTitle(row.engine))}</small></span><span class="rank-meta"><span class="rank-figures">${field==='cost_usd'?`<b class="rank-lead">${fmtUsd(positive(row.cost_usd))}</b><span class="rank-sub">${fmtTokens(row.tokens)} Tokens · ${positive(row.turns??row.turn_count)} 轮</span>`:`<b class="rank-lead">${fmtTokens(row.tokens)} Tokens</b><span class="rank-sub">${positive(row.turns??row.turn_count)} 轮</span>`}</span>${renderModelCachePill(row)}</span></div><div class="rank-bar-track" aria-hidden="true"><div class="rank-bar-fill" style="width:${Math.max(2, Math.min(100, positive(row[field])/(positive(top[0][field])||1)*100)).toFixed(1)}%"></div></div></div>`).join('')||'<p class="quota-note">暂无模型用量</p>'}</section>`;
   }
   // 底部明细整体跟随当前范围（单日或周期汇总），并保留引擎筛选。
   function renderUsageScopeDetails(an, fallbackModels = []) {
@@ -375,22 +378,25 @@
     const models = scope.byModel.filter(row => !filter || row.engine === filter);
     const emptyHint = scope.isDay ? `${escapeHtml(scope.label)} 暂无已完成对话记录。` : '所选时间范围内暂无已完成对话记录。';
     const engineRows = scope.byEngine.length
-      ? scope.byEngine.map((eb) => `
-          <button type="button" class="share-row engine-filter" data-usage-engine-filter="${escapeHtml(eb.engine)}" aria-pressed="${eb.engine===filter}">
-            <div class="share-top">
-              <span class="share-label" style="font-weight:560;">${escapeHtml(cleanEngineTitle(eb.engine))} <span style="color:var(--ink-3);font-weight:400;">(${eb.turns} 轮 / 均耗时 ${(eb.avg_ms / 1000).toFixed(1)}s)</span></span>
-              <span class="share-val">${fmtTokens(eb.tokens)} (${eb.share_pct}%) / ${fmtUsd(eb.cost_usd)}</span>
-            </div>
-            <div class="quota-bar-track"><div class="quota-bar-fill" style="width:${Math.max(2, eb.share_pct)}%;background:var(--accent);"></div></div>
-          </button>
-        `).join('')
-      : `<div class="quota-note" style="padding:8px 4px;">${emptyHint}</div>`;
+      ? scope.byEngine.map((eb) => {
+          const share = Math.min(100, positive(eb.share_pct));
+          const title = cleanEngineTitle(eb.engine);
+          return `
+          <button type="button" class="engine-filter engine-share-row" data-usage-engine-filter="${escapeHtml(eb.engine)}" aria-pressed="${eb.engine===filter}" title="${escapeHtml(eb.engine===filter ? '取消筛选' : `只看 ${title} 的模型`)}">
+            <span class="es-name"><strong>${escapeHtml(title)}</strong><small>${positive(eb.turns)} 轮 · 均耗时 ${(positive(eb.avg_ms) / 1000).toFixed(1)}s</small></span>
+            <span class="es-val"><b>${fmtUsd(eb.cost_usd)}</b><small>${fmtTokens(eb.tokens)} · ${share}%</small></span>
+            <span class="es-bar" aria-hidden="true"><i style="width:${share > 0 ? Math.max(1.5, share) : 0}%"></i></span>
+          </button>`;
+        }).join('')
+      : `<div class="quota-note es-empty">${emptyHint}</div>`;
     return `
-      <div class="breakdown-sec-title"><span>模型服务消耗分布</span><span class="usage-badge usage-scope-badge">${escapeHtml(scope.label)}</span></div>
-      ${engineRows}
-      ${filter?`<div class="filter-summary">${escapeHtml(cleanEngineTitle(filter))} · ${fmtTokens(selectedEng?.tokens||0)} Tokens · ${fmtUsd(selectedEng?.cost_usd||0)} · ${positive(selectedEng?.turns)} 轮 <button class="soft-btn" data-usage-engine-filter="">清除筛选</button></div>`:''}
+      <section class="chart-card usage-engine-share">
+        <div class="breakdown-sec-title"><span>模型服务消耗分布</span><span class="usage-badge usage-scope-badge">${escapeHtml(scope.label)}</span></div>
+        <div class="es-list">${engineRows}</div>
+        ${filter?`<div class="filter-summary"><span>${escapeHtml(cleanEngineTitle(filter))} · ${fmtTokens(selectedEng?.tokens||0)} Tokens · ${fmtUsd(selectedEng?.cost_usd||0)} · ${positive(selectedEng?.turns)} 轮</span><button type="button" class="soft-btn is-sm" data-usage-engine-filter="">清除筛选</button></div>`:''}
+      </section>
       ${modelRanking(models, scope.label)}
-      <details class="chart-card usage-bill-details"><summary class="usage-bill-sum"><h4>按具体模型计费排行</h4><span class="usage-bill-hint">${escapeHtml(scope.label)} · 共 ${models.length} 个模型 · 展开缓存与费率明细 ▾</span></summary>${modelBill(models)}</details>
+      <details class="chart-card usage-bill-details"><summary class="usage-bill-sum"><h4>按具体模型计费排行</h4><span class="usage-bill-hint"><span>${escapeHtml(scope.label)} · ${models.length} 个模型</span><span class="usage-bill-act" aria-hidden="true"></span></span></summary>${modelBill(models)}</details>
     `;
   }
 
@@ -2793,8 +2799,7 @@
     return `
       ${tabNav}
       <div id="usageAnalyticsPane">${renderUsageAnalyticsPane(data)}</div>
-      <div class="breakdown-sec-title">本地防漏出口网关累计流量</div>
-      ${exitRows}
+      ${exitRows ? `<section class="chart-card usage-exit-card"><div class="breakdown-sec-title"><span>本地防漏出口网关累计流量</span></div>${exitRows}</section>` : ''}
     `;
   }
 
@@ -2991,8 +2996,19 @@
     );
   }
 
-  function billingTable(headers,rows) {
-    return `<div class="bill-scroll"><table><thead><tr>${headers.map(label=>`<th>${escapeHtml(label)}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(cell=>`<td>${escapeHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  function turnBill(turns) {
+    if (!turns.length) return '<p class="quota-note bill-empty">暂无逐轮记录</p>';
+    const head = ['轮次', '模型', ...phaseLabels.map(label => label.replace(/与.*$/, '')), '费用'];
+    const body = turns.map(turn => {
+      const meta = [turn.time, turn.duration, turn.source].filter(Boolean).join(' · ');
+      const phases = phaseKeys.map((key, index) => {
+        const tokens = positive(turn.phases[key]?.tokens);
+        return `<td class="bill-phase${tokens ? '' : ' is-zero'}" data-label="${escapeHtml(head[index + 2])}"><span class="bill-dot stage-${key}" aria-hidden="true"></span>${fmtTokens(tokens)}</td>`;
+      }).join('');
+      const empty = phaseKeys.every(key => !positive(turn.phases[key]?.tokens));
+      return `<tr${empty ? ' class="is-empty"' : ''}><td class="bill-no">#${turn.no}</td><td class="bill-model"><strong data-no="#${turn.no}">${escapeHtml(turn.model)}</strong>${meta ? `<small>${escapeHtml(meta)}</small>` : ''}</td>${phases}<td class="bill-cost${turn.known ? '' : ' is-unknown'}">${escapeHtml(costLabel(turn.cost, turn.known))}</td></tr>`;
+    }).join('');
+    return `<div class="bill-scroll is-model-bill is-turn-bill"><table class="bill-table"><thead><tr>${head.map(label => `<th>${escapeHtml(label)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
   }
   function modelBill(rows) {
     const normalized = [...rows].map(row => {
@@ -3007,12 +3023,27 @@
       const known = calc.pricing.pricing_known || (row.cost_known ?? calc.known ?? price.pricing_known);
       return { row, price, cost, known };
     }).sort((a, b) => b.cost - a.cost);
-    return billingTable(['引擎 / 模型','轮次','缓存率','新增输入 / 缓存 / 输出','新增输入 / 缓存 / 输出（$/M）','小计'], normalized.map(({ row, price, cost, known }) => {
-      const input=positive(row.input_tokens), cached=Math.min(input,positive(row.cached_tokens));
-      const counts=[input-cached,cached,positive(row.output_tokens)].map(n=>n.toLocaleString('en-US')).join(' / ');
-      const rates=price.pricing_known?[price.in_per_1m,price.cache_per_1m,price.out_per_1m].join(' / '):'—';
-      return [[cleanEngineTitle(row.engine),row.model||'默认'].filter(Boolean).join(' / '),row.turns??row.turn_count??0,fmtCacheHitPct(modelCacheHitPct(row)),counts,rates,costLabel(cost,known)];
-    }));
+    if (!normalized.length) return '<p class="quota-note bill-empty">暂无模型计费记录</p>';
+    const total = {turns:0, fresh:0, cached:0, output:0, cost:0, known:true};
+    const exact = ([fresh, cached, output]) => `新增输入 ${fresh.toLocaleString('en-US')} · 缓存 ${cached.toLocaleString('en-US')} · 输出 ${output.toLocaleString('en-US')}`;
+    const tokenCell = parts => `<td class="bill-tokens" data-label="新增 / 缓存 / 输出" title="${escapeHtml(exact(parts))}"><span class="bill-tri">${parts.map(fmtTokens).join('<span class="bill-sep"> / </span>')}</span></td>`;
+    const cacheCell = row => {
+      const pct = modelCacheHitPct(row);
+      return `<td class="bill-cache ${cacheHitTone(pct)}" data-label="缓存"><span class="bill-dot" aria-hidden="true"></span>${fmtCacheHitPct(pct)}</td>`;
+    };
+    const modelCell = (name, sub) => `<td class="bill-model"><strong>${escapeHtml(name)}</strong>${sub ? `<small>${escapeHtml(sub)}</small>` : ''}</td>`;
+    const body = normalized.map(({ row, price, cost, known }) => {
+      const input = positive(row.input_tokens), cached = Math.min(input, positive(row.cached_tokens)), output = positive(row.output_tokens);
+      const parts = [input - cached, cached, output], turns = positive(row.turns ?? row.turn_count);
+      total.turns += turns; total.fresh += parts[0]; total.cached += cached; total.output += output;
+      total.cost += positive(cost); total.known &&= Boolean(known);
+      const rates = price.pricing_known ? [price.in_per_1m, price.cache_per_1m, price.out_per_1m].join(' / ') : '—';
+      return `<tr${input || output ? '' : ' class="is-empty"'}>${modelCell(row.model || '默认', cleanEngineTitle(row.engine))}<td class="bill-turns" data-label="轮次">${turns}</td>${cacheCell(row)}${tokenCell(parts)}<td class="bill-rate" data-label="$/M">${escapeHtml(rates)}</td><td class="bill-cost${known ? '' : ' is-unknown'}">${escapeHtml(costLabel(cost, known))}</td></tr>`;
+    }).join('');
+    const foot = normalized.length > 1
+      ? `<tfoot><tr>${modelCell('合计', `${normalized.length} 个模型`)}<td class="bill-turns" data-label="轮次">${total.turns}</td>${cacheCell({input_tokens: total.fresh + total.cached, cached_tokens: total.cached})}${tokenCell([total.fresh, total.cached, total.output])}<td class="bill-rate"></td><td class="bill-cost">${escapeHtml(costLabel(total.cost, true))}${total.known ? '' : '<small>含未定价模型</small>'}</td></tr></tfoot>`
+      : '';
+    return `<div class="bill-scroll is-model-bill"><table class="bill-table"><thead><tr><th>模型</th><th>轮次</th><th>缓存率</th><th>Tokens<small>新增 / 缓存 / 输出</small></th><th>单价 $/M<small>新增 / 缓存 / 输出</small></th><th>小计</th></tr></thead><tbody>${body}</tbody>${foot}</table></div>`;
   }
   async function openContextBreakdownSheet() {
     let messages=state.messages;
@@ -3029,10 +3060,10 @@
       if(!groups.has(key))groups.set(key,{engine:m.engine,model:m.model,pricing:sm.pricing,cost_known:true,turns:0,input_tokens:0,cached_tokens:0,output_tokens:0,cost_usd:0});
       const group=groups.get(key); group.turns++;group.cost_known &&= sm.cost_known;
       for(const field of ['input_tokens','cached_tokens','output_tokens','cost_usd'])group[field]+=sm[field];
-      return [index+1,fmtMsgTime(m.created_at),m.model||m.engine,fmtDuration(m.duration_ms),usageLabel(sm),...phaseKeys.map(phase=>fmtTokens(sm.phases[phase].tokens)),costLabel(sm.cost_usd,sm.cost_known)];
+      return {no:index+1,time:fmtMsgTime(m.created_at),model:m.model||cleanEngineTitle(m.engine)||'默认',duration:m.duration_ms?fmtDuration(m.duration_ms):'',source:usageLabel(sm),phases:sm.phases,cost:sm.cost_usd,known:sm.cost_known};
     });
     const panel=(title,html)=>`<section class="chart-card"><h4>${title}</h4>${html}</section>`;
-    openSheet('当前会话上下文与账单',`<div class="kpi-grid-3">${[['当前上下文',ctx.activeUsed==null?'占用未知':fmtTokens(ctx.activeUsed)+(ctx.win.known?' / '+fmtWindowTokens(ctx.ctxLimit):'')+' · '+ctx.win.label],['窗口占用比',ctx.pct==null?'未知':ctx.pct.toFixed(1)+'%'],['本会话费用（参考费率估算）',costLabel(ctx.totalCost,ctx.costKnown)]].map(([label,value])=>`<div class="kpi-box"><div class="kpi-label">${label}</div><div class="kpi-val is-compact mono">${value}</div></div>`).join('')}</div><p class="quota-note">当前上下文优先按末步请求计算；下方为全会话累计消耗。</p>${panel('四阶段累计用量与费用',stageGrid(phases,ctx.costKnown))}${panel('按模型分类计费账单',modelBill(groups.values()))}${panel('逐轮阶段明细',billingTable(['轮次','时间','模型','耗时','用量来源','输入','思考','工具','正文','费用'],turns))}`,true);
+    openSheet('当前会话上下文与账单',`<div class="kpi-grid-3">${[['当前上下文',ctx.activeUsed==null?'占用未知':fmtTokens(ctx.activeUsed)+(ctx.win.known?' / '+fmtWindowTokens(ctx.ctxLimit):'')+' · '+ctx.win.label],['窗口占用比',ctx.pct==null?'未知':ctx.pct.toFixed(1)+'%'],['本会话费用（参考费率估算）',costLabel(ctx.totalCost,ctx.costKnown)]].map(([label,value])=>`<div class="kpi-box"><div class="kpi-label">${label}</div><div class="kpi-val is-compact mono">${value}</div></div>`).join('')}</div><p class="quota-note">当前上下文优先按末步请求计算；下方为全会话累计消耗。</p>${panel('四阶段累计用量与费用',stageGrid(phases,ctx.costKnown))}${panel('按模型分类计费账单',modelBill(groups.values()))}${panel('逐轮阶段明细',turnBill(turns))}`,true);
   }
 
   // Factory 官方目录快照，仅用于选模展示；普通版与快速版按完整 ID 分开。

@@ -2,6 +2,18 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## v1.2.1 (2026-12-13)
+
+### Usage analytics polish
+
+- **Per-model bill**: model and engine on two lines, compact token counts with exact values on hover, cache-hit colour dots, bold subtotals, dimmed unpriced or empty rows, a multi-model total row, and a card layout in narrow containers instead of horizontal scrolling.
+- **Per-turn ledger**: the session bill's 10-column turn table is now a 7-column ledger (time, duration, and usage source sit under the model name; phase columns use the stage colours), turning into one card per turn on phones.
+- **Breakdown cards**: service share rows, the Top 8 cost ranking, and exit-gateway traffic now sit in consistent cards; the gateway card hides when it has no data, and the collapsible bill header reads "展开明细 / 收起".
+
+### Maintenance
+
+- **Privacy regression test**: no longer lists concrete instance addresses; any restorable `100.64.0.0/10` address outside the synthetic test samples now fails the check.
+
 ## v1.2.0 (2026-12-12)
 
 ### Recommended settings & client updates
