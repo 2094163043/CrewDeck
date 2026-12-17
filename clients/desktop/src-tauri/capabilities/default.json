@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "TailAI 桌面端最小权限：仅远端网页、回环地址与自动更新",
+  "description": "CrewDeck 桌面端最小权限：仅远端网页、回环地址与自动更新",
   "windows": ["main"],
   "permissions": ["core:default", "opener:default", "notification:default", "updater:default", "allow-tailai-workbench-bridge"],
   "remote": {

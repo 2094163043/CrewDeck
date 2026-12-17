@@ -1,13 +1,13 @@
-"""Offline contract tests for modules.im_protocols.
+"""modules.im_protocols 的离线契约测试。
 
-Every adapter test uses httpx.MockTransport; the WebSocket test replaces the
-lark_oapi client with an in-process fake.  No test can make a network request.
+适配器测试均使用 httpx.MockTransport，WebSocket 测试使用进程内替身，不访问网络。
 """
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
+import re
 import threading
 import time
 from urllib.parse import urlsplit
@@ -24,8 +24,10 @@ from modules.im_protocols import (
     TelegramAdapter,
     WeChatILinkAdapter,
     chunk_text,
+    format_markdown_for_im,
     make_qr_svg_data_uri,
     mask_secret,
+    parse_im_command,
     validate_http_url,
 )
 
@@ -47,7 +49,7 @@ class MockHTTP:
         return httpx.Response(status, json=body)
 
     def factory(self, **kwargs):
-        # Deliberately ignore proxy/timeout options: MockTransport is the only peer.
+        # 故意忽略代理和超时参数：MockTransport 是唯一连接对象。
         return httpx.AsyncClient(transport=httpx.MockTransport(self.handler), **kwargs)
 
     @property
@@ -92,6 +94,69 @@ def test_chunk_text_empty_or_whitespace_returns_empty_list(text):
 def test_chunk_text_rejects_non_positive_limit(limit):
     with pytest.raises(ValueError, match="正整数"):
         chunk_text("hello", limit=limit)
+
+
+def test_inbound_message_new_fields_have_independent_defaults_and_keep_old_positionals():
+    first = InboundIMMessage("wechat", "m", "u", "c", "t", "r", "ctx", "group", {"x": 1})
+    second = InboundIMMessage("wechat", "m2", "u", "c", "t")
+    assert first.reply_to_id == "r" and first.context_token == "ctx"
+    assert first.raw == {"x": 1} and first.chat_type == "group"
+    assert first.instance_id == "" and first.attachments == [] and first.quoted_text == ""
+    first.attachments.append({"kind": "image"})
+    assert second.attachments == []
+    assert second.instance_id == "" and second.quoted_text == ""
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("/new 名称", ("new", "名称")),
+    ("/stopwatch", ("stopwatch", "")),
+    ("/newbie@helper", ("newbie", "")),
+    ("  /new@my_bot  项目名  ", ("new", "项目名")),
+    ("/stop@bot now please", ("stop", "now please")),
+    ("/new@", ("", "")),
+    ("hello /new", ("", "")),
+    ("/", ("", "")),
+    ("/new\n第二行", ("new", "第二行")),
+])
+def test_parse_im_command_respects_boundaries_and_telegram_bot_suffix(text, expected):
+    assert parse_im_command(text) == expected
+
+
+def test_format_markdown_for_im_preserves_code_numbering_and_clickable_urls():
+    source = (
+        "### 选择模型\n1. **推荐模型**\n2. `fast` 与 [文档](https://example.invalid/doc)\n"
+        "```python\n    print('**原样** [x](y)')\n```\n*说明* 和 __完成__"
+    )
+    formatted = format_markdown_for_im(source, channel="telegram")
+    assert formatted.startswith("选择模型\n1. 推荐模型\n2. fast")
+    assert "### 选择模型" not in formatted and "**推荐模型**" not in formatted
+    assert "1. 推荐模型\n2. fast 与 文档 (https://example.invalid/doc)" in formatted
+    assert "```python\n    print('**原样** [x](y)')\n```" in formatted
+    assert formatted.endswith("说明 和 完成")
+
+
+def test_chunk_text_preserves_paragraph_and_edge_newlines():
+    text = "\n第一段\n\n\n第二段\n"
+    chunks = chunk_text(text, limit=8)
+    assert chunks == ["\n第一段", "\n第二段\n"]
+    assert any(chunk.startswith("\n") for chunk in chunks)
+    assert chunks[-1].endswith("\n")
+
+
+def test_chunk_text_closes_and_reopens_fenced_code_with_language():
+    text = "前言\n```python\n    print('一')\n    print('二')\n```\n结尾"
+    chunks = chunk_text(text, limit=22)
+    assert len(chunks) > 2
+    assert all(len(chunk) <= 22 for chunk in chunks)
+    assert chunks[0].startswith("前言\n```python")
+    assert chunks[0].endswith("```")
+    assert chunks[1].startswith("```python\n")
+    assert chunks[1].endswith("```")
+    assert chunks[-1] == "```python\n```\n结尾"
+    assert "结尾```" not in chunks[-1]
+    without_fences = re.sub(r"```(?:python)?\n?", "", "".join(chunks))
+    original_without_fences = re.sub(r"```(?:python)?\n?", "", text)
+    assert re.sub(r"\s+", "", without_fences) == re.sub(r"\s+", "", original_without_fences)
 
 
 def test_mask_secret_handles_empty_short_and_long_values():
@@ -202,6 +267,45 @@ def test_telegram_get_updates_skips_bots_extracts_text_caption_and_advances_offs
     assert json.loads(request.url.params["allowed_updates"]) == ["message", "edited_message"]
 
 
+def test_telegram_extracts_all_media_and_reply_summary_without_text():
+    media = {
+        "message_id": 60, "from": {"id": 7}, "chat": {"id": 700, "type": "group"},
+        "caption": "   ",
+        "reply_to_message": {"message_id": 59, "caption": "原问题"},
+        "photo": [{"file_unique_id": "small", "width": 10, "height": 10, "file_size": 100},
+                  {"file_unique_id": "large", "width": 100, "height": 100, "file_size": 1000}],
+        "document": {"file_name": "报告.pdf", "mime_type": "application/pdf", "file_size": 2048},
+        "voice": {"mime_type": "audio/ogg", "duration": 3, "file_size": 300},
+        "audio": {"title": "歌曲", "mime_type": "audio/mpeg", "duration": 30},
+        "video": {"mime_type": "video/mp4", "width": 640, "height": 480, "file_size": 5000},
+        "sticker": {"emoji": "😀", "set_name": "常用表情", "file_size": 200},
+    }
+    blank = {"message_id": 61, "from": {"id": 7}, "chat": {"id": 700}, "text": " \n\t "}
+    quote_only = {"message_id": 62, "from": {"id": 7}, "chat": {"id": 700},
+                  "reply_to_message": {"message_id": 58, "text": "只引用"}}
+    http = MockHTTP(response(ok([{"update_id": 70, "message": msg} for msg in (media, blank, quote_only)])))
+    adapter = TelegramAdapter(http_client_factory=http.factory)
+
+    async def scenario():
+        try:
+            return await adapter.get_updates("token")
+        finally:
+            await adapter.close()
+
+    messages, offset = run(scenario())
+    assert offset == 71 and len(messages) == 2
+    assert messages[0].text == "" and messages[0].quoted_text == "原问题"
+    assert messages[0].reply_to_id == "59"
+    assert [item["kind"] for item in messages[0].attachments] == [
+        "image", "file", "voice", "audio", "video", "sticker"]
+    assert messages[0].attachments[0]["size"] == 1000
+    assert messages[0].attachments[1]["name"] == "报告.pdf"
+    assert messages[0].attachments[1]["mime"] == "application/pdf"
+    assert all("file_unique_id" not in item for item in messages[0].attachments)
+    assert messages[1].text == "" and messages[1].attachments == []
+    assert messages[1].quoted_text == "只引用"
+
+
 @pytest.mark.parametrize("status,code", [(401, "auth_error"), (409, "conflict")])
 def test_telegram_get_updates_maps_auth_and_conflict(status, code):
     http = MockHTTP(response({"ok": False, "description": "offline"}, status=status))
@@ -233,7 +337,7 @@ def test_telegram_send_message_posts_chunks_and_only_first_has_integer_reply():
             await adapter.close()
 
     result = run(scenario())
-    assert result == {"message_id": 3}
+    assert result == {"message_id": 3, "sent_chunks": 3, "total_chunks": 3}
     assert http.sent == 3
     payloads = [json.loads(request.content) for request in http.requests]
     assert all(request.method == "POST" for request in http.requests)
@@ -271,8 +375,45 @@ def test_telegram_send_chat_action_failure_is_silent():
     assert http.sent == 1
 
 
+@pytest.mark.parametrize("channel", ["telegram", "wechat", "feishu"])
+def test_send_message_reports_sent_chunk_count_when_later_chunk_fails(channel):
+    if channel == "telegram":
+        http = MockHTTP(response(ok({"message_id": 1})), response({"ok": False}, status=500))
+        adapter = TelegramAdapter(http_client_factory=http.factory)
+        args = ("token", "chat", "a" * 4000 + "b")
+        kwargs = {}
+        expected_code = "http_error"
+    elif channel == "wechat":
+        http = MockHTTP(response({"ret": 0}), response({"ret": -2}))
+        adapter = WeChatILinkAdapter(http_client_factory=http.factory)
+        args = ("token", "user", "a" * 1800 + "b")
+        kwargs = {"context_token": "ctx"}
+        expected_code = "context_token_expired"
+    else:
+        http = MockHTTP(
+            response({"code": 0, "tenant_access_token": "tenant-token", "expire": 7200}),
+            response({"code": 0, "data": {"message_id": "one"}}),
+            response({"code": 1, "msg": "离线失败"}),
+        )
+        adapter = FeishuAdapter(http_client_factory=http.factory)
+        args = ("app", "secret", "user", "a" * 3500 + "b")
+        kwargs = {}
+        expected_code = "api_error"
+
+    async def scenario():
+        try:
+            with pytest.raises(IMProtocolError) as exc:
+                await adapter.send_message(*args, **kwargs)
+            assert exc.value.code == expected_code
+            assert "已发送 1/2 片" in str(exc.value)
+        finally:
+            await adapter.close()
+
+    run(scenario())
+
+
 # ---------------------------------------------------------------------------
-# WeChat iLink
+# 微信 iLink
 # ---------------------------------------------------------------------------
 
 def test_wechat_build_headers_encodes_uint_and_bearer_token():
@@ -286,7 +427,7 @@ def test_wechat_build_headers_encodes_uint_and_bearer_token():
     assert headers["Content-Type"] == "application/json"
 
 
-def test_wechat_start_qr_login_encodes_image_content_not_raw_qrcode():
+def test_wechat_start_qr_login_preserves_svg_image_without_second_encoding():
     raw = "https://example.invalid/raw-qrcode"
     image = "<svg>offline qr image content</svg>"
     http = MockHTTP(response({"ret": 0, "data": {"qrcode": raw, "qrcode_img_content": image}}))
@@ -300,10 +441,47 @@ def test_wechat_start_qr_login_encodes_image_content_not_raw_qrcode():
 
     result = run(scenario())
     assert result["qrcode"] == raw
-    assert result["qrcode_svg"] == make_qr_svg_data_uri(image)
+    expected_svg = "data:image/svg+xml;base64," + base64.b64encode(image.encode()).decode()
+    assert result["qrcode_svg"] == expected_svg
+    assert result["qrcode_svg"] != make_qr_svg_data_uri(image)
     assert result["qrcode_svg"] != make_qr_svg_data_uri(raw)
     assert http.requests[0].method == "GET"
     assert urlsplit(str(http.requests[0].url)).path == "/ilink/bot/get_bot_qrcode"
+
+
+@pytest.mark.parametrize("image,expected_prefix", [
+    ("data:image/png;base64,iVBORw0KGgo=", "data:image/png;base64,iVBORw0KGgo="),
+    ("https://example.invalid/qr.png", "https://example.invalid/qr.png"),
+    (base64.b64encode(b"\x89PNG\r\n\x1a\nrest").decode(), "data:image/png;base64,"),
+    (base64.b64encode(b"\xff\xd8\xffrest").decode(), "data:image/jpeg;base64,"),
+    (base64.b64encode(b"<svg><rect/></svg>").decode(), "data:image/svg+xml;base64,"),
+])
+def test_wechat_qr_login_accepts_existing_image_sources(image, expected_prefix):
+    http = MockHTTP(response({"ret": 0, "data": {
+        "qrcode": "https://example.invalid/login", "qrcode_img_content": image}}))
+    adapter = WeChatILinkAdapter(http_client_factory=http.factory)
+
+    async def scenario():
+        try:
+            return await adapter.start_qr_login()
+        finally:
+            await adapter.close()
+
+    assert run(scenario())["qrcode_svg"].startswith(expected_prefix)
+
+
+def test_wechat_qr_login_still_encodes_plain_login_payload():
+    http = MockHTTP(response({"ret": 0, "data": {"qrcode": "https://example.invalid/login"}}))
+    adapter = WeChatILinkAdapter(http_client_factory=http.factory)
+
+    async def scenario():
+        try:
+            return await adapter.start_qr_login()
+        finally:
+            await adapter.close()
+
+    result = run(scenario())
+    assert result["qrcode_svg"] == make_qr_svg_data_uri(result["qrcode"])
 
 
 @pytest.mark.parametrize(
@@ -380,6 +558,49 @@ def test_wechat_get_updates_parses_messages_skips_echo_and_keeps_context():
     assert request.headers["Authorization"] == "Bearer token"
 
 
+def test_wechat_extracts_nontext_items_quotes_and_real_group_chat_id():
+    group = {
+        "from_user_id": "user-1", "message_id": "group-msg", "message_type": 1,
+        "group_id": "room-9", "chat_type": "private", "context_token": "ctx-group",
+        "item_list": [
+            {"type": 2, "image_item": {"file_name": "照片.jpg", "mime_type": "image/jpeg", "size": 123}},
+            {"type": 3, "voice_item": {"duration": 5}},
+            {"type": 4, "file_item": {"filename": "文档.pdf", "size": 456}},
+            {"type": 5, "video_item": {"mime_type": "video/mp4"}},
+            {"type": 6, "sticker_item": {"summary": "微笑"}},
+            {"type": 99, "other_item": {"name": "位置", "summary": "位置附件"}},
+            {"type": 100, "quote_item": {"text": "被引用的问题"}},
+        ],
+    }
+    media_only = {"from_user_id": "user-2", "message_id": "media", "message_type": 1,
+                  "item_list": [{"type": 2, "image_item": {"md5": "secret-hash"}}]}
+    blank = {"from_user_id": "user-3", "message_id": "blank", "message_type": 1,
+             "item_list": [{"type": 1, "text_item": {"text": " \n "}}]}
+    private = {"from_user_id": "user-4", "message_id": "private", "message_type": 1,
+               "chat_id": "user-4", "message_type_name": "group",
+               "item_list": [{"type": 1, "text_item": {"text": "私聊"}}]}
+    http = MockHTTP(response({"ret": 0, "data": {"msgs": [group, media_only, blank, private]}}))
+    adapter = WeChatILinkAdapter(http_client_factory=http.factory)
+
+    async def scenario():
+        try:
+            return await adapter.get_updates("token")
+        finally:
+            await adapter.close()
+
+    messages, _ = run(scenario())
+    assert len(messages) == 3
+    assert messages[0].chat_id == "room-9" and messages[0].chat_type == "group"
+    assert messages[0].text == "" and messages[0].quoted_text == "被引用的问题"
+    assert [item["kind"] for item in messages[0].attachments] == [
+        "image", "voice", "file", "video", "sticker", "other"]
+    assert messages[0].attachments[0] == {
+        "kind": "image", "name": "照片.jpg", "mime": "image/jpeg", "size": 123, "summary": "[图片]"}
+    assert messages[1].text == "" and messages[1].attachments[0]["kind"] == "image"
+    assert messages[1].attachments[0]["summary"] == "[图片]"
+    assert messages[2].chat_id == "user-4" and messages[2].chat_type == "private"
+
+
 def test_wechat_get_updates_ret_minus_14_raises_session_expired():
     http = MockHTTP(response({"ret": -14, "errmsg": "expired"}))
     adapter = WeChatILinkAdapter(http_client_factory=http.factory)
@@ -441,7 +662,7 @@ def test_wechat_send_message_splits_at_1800_and_preserves_context():
             await adapter.close()
 
     result = run(scenario())
-    assert result == {"ret": 0, "data": {"last": True}}
+    assert result == {"ret": 0, "data": {"last": True}, "sent_chunks": 2, "total_chunks": 2}
     assert http.sent == 2
     lengths = []
     for request in http.requests:
@@ -535,7 +756,7 @@ def test_feishu_send_message_reply_mode_splits_at_3500():
         finally:
             await adapter.close()
 
-    assert run(scenario()) == {"message_id": "reply-2"}
+    assert run(scenario()) == {"message_id": "reply-2", "sent_chunks": 2, "total_chunks": 2}
     message_requests = [request for request in http.requests if "/im/v1/messages" in str(request.url)]
     assert len(message_requests) == 2
     for request, expected_length in zip(message_requests, [3500, 1]):
@@ -563,7 +784,7 @@ def test_feishu_send_message_active_mode_splits_at_3500():
         finally:
             await adapter.close()
 
-    assert run(scenario()) == {"message_id": "active-2"}
+    assert run(scenario()) == {"message_id": "active-2", "sent_chunks": 2, "total_chunks": 2}
     message_requests = [request for request in http.requests if "/im/v1/messages" in str(request.url)]
     assert len(message_requests) == 2
     for request, expected_length in zip(message_requests, [3500, 1]):
@@ -592,6 +813,77 @@ def test_feishu_parse_message_event_extracts_text_and_removes_mentions():
     assert message.message_id == "om_message"
     assert message.reply_to_id == "om_root"
     assert message.raw == payload
+
+
+@pytest.mark.parametrize("message_type,content,kind", [
+    ("image", {"image_key": "secret-key"}, "image"),
+    ("file", {"file_name": "合同.pdf", "mime_type": "application/pdf", "size": 2048}, "file"),
+    ("audio", {"file_key": "secret-key", "duration": 5}, "audio"),
+    ("media", {"file_key": "secret-key", "image_key": "secret-key"}, "media"),
+    ("sticker", {"file_key": "secret-key"}, "sticker"),
+    ("unknown", {"custom": "secret-value"}, "other"),
+])
+def test_feishu_parse_event_message_extracts_nontext_attachments(message_type, content, kind):
+    payload = {"event": {
+        "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_sender"}},
+        "message": {"message_id": "om_media", "chat_id": "oc_chat",
+                    "message_type": message_type, "content": json.dumps(content)},
+    }}
+    message = FeishuAdapter.parse_event_message(payload)
+    assert message is not None and message.text == ""
+    assert len(message.attachments) == 1 and message.attachments[0]["kind"] == kind
+    assert "secret" not in json.dumps(message.attachments, ensure_ascii=False)
+    if message_type == "file":
+        assert message.attachments[0]["name"] == "合同.pdf"
+        assert message.attachments[0]["mime"] == "application/pdf"
+        assert message.attachments[0]["size"] == 2048
+
+
+def test_feishu_parse_event_message_prefers_parent_and_falls_back_to_root():
+    base = {"event": {
+        "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_sender"}},
+        "message": {"message_id": "om_reply", "root_id": "om_root", "parent_id": "om_parent",
+                    "content": json.dumps({"text": "回复"})},
+    }}
+    assert FeishuAdapter.parse_event_message(base).reply_to_id == "om_parent"
+    base["event"]["message"].pop("parent_id")
+    assert FeishuAdapter.parse_event_message(base).reply_to_id == "om_root"
+    assert FeishuAdapter.parse_message_event(base).reply_to_id == "om_root"
+
+
+def test_feishu_parse_event_message_flattens_post_rich_text_and_keeps_summary():
+    content = {"title": "结构化提问", "content": [[
+        {"tag": "text", "text": "请选择"},
+        {"tag": "a", "text": "模型", "href": "https://example.invalid"},
+        {"tag": "text", "text": "：\n1. 快速\n2. 高质量"},
+    ]]}
+    payload = {"event": {
+        "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_sender"}},
+        "message": {"message_id": "om_post", "message_type": "post",
+                    "content": json.dumps(content)},
+    }}
+    message = FeishuAdapter.parse_event_message(payload)
+    assert message.text == "结构化提问\n请选择模型：\n1. 快速\n2. 高质量"
+    assert message.attachments[0]["kind"] == "post"
+    assert message.attachments[0]["summary"] == "结构化提问\n请选择模型：\n1. 快速\n2. 高质量"
+
+
+def test_feishu_post_attachment_summary_is_truncated_to_200_characters():
+    content = {"title": "标题", "content": [[{"tag": "text", "text": "长" * 300}]]}
+    payload = {"event": {"sender": {"sender_id": {"open_id": "ou_sender"}},
+                         "message": {"message_type": "post", "content": json.dumps(content)}}}
+    message = FeishuAdapter.parse_event_message(payload)
+    assert message.attachments[0]["summary"] == ("标题\n" + "长" * 300)[:200]
+
+
+def test_feishu_text_event_can_decode_post_shaped_rich_text():
+    content = {"content": [[{"tag": "text", "text": "你好"},
+                            {"tag": "at", "user_id": "ou_other"},
+                            {"tag": "text", "text": "，请选择"}]]}
+    payload = {"event": {"sender": {"sender_id": {"open_id": "ou_sender"}},
+                         "message": {"message_type": "text", "content": json.dumps(content)}}}
+    message = FeishuAdapter.parse_event_message(payload)
+    assert message.text == "你好，请选择" and message.attachments == []
 
 
 @pytest.mark.parametrize("sender_type,text", [("app", "app self message"), ("user", "@_user_1   ")])
@@ -662,9 +954,10 @@ def test_feishu_ws_runner_isolates_thread_loop_delivers_event_and_stops(monkeypa
             assert observed["client_loop"] is worker_loop
             assert observed["domain"] == "https://open.feishu.cn"
             assert observed["auto_reconnect"] is True
-            assert im_protocols.lark_ws.loop is worker_loop
+            # 全局 loop 必须保持原样，真实 SDK 调度不依赖它。
+            assert im_protocols.lark_ws.loop is old_loop
 
-            # Exercise the real event dispatcher registration, replacing only Client.
+            # 走真实事件分发注册，仅替换客户端连接对象。
             event_payload = {
                 "schema": "2.0",
                 "header": {"event_type": "im.message.receive_v1", "token": ""},
@@ -696,3 +989,85 @@ def test_feishu_ws_runner_isolates_thread_loop_delivers_event_and_stops(monkeypa
     finally:
         im_protocols.lark_ws.loop = old_loop
     assert disconnected.is_set()
+
+
+def test_feishu_ws_runner_multiple_instances_do_not_share_or_replace_global_loop(monkeypatch):
+    ready = {name: threading.Event() for name in ("one", "two")}
+    clients = {}
+    old_loop = im_protocols.lark_ws.loop
+
+    class FakeWSClient:
+        def __init__(self, app_id, app_secret, *, event_handler, domain, auto_reconnect):
+            self.app_id = app_id
+            self._conn = None
+            self._ping_interval = 10
+            self._auto_reconnect = auto_reconnect
+            self._service_id = 1
+
+        async def _connect(self):
+            clients[self.app_id]["loop"] = asyncio.get_running_loop()
+            ready[self.app_id].set()
+
+        async def _disconnect(self):
+            clients[self.app_id]["disconnected"] = True
+
+    monkeypatch.setattr(im_protocols.lark_ws, "Client", FakeWSClient)
+
+    async def scenario():
+        main_loop = asyncio.get_running_loop()
+        runners = [FeishuWSRunner(name, "secret", lambda message: None, main_loop=main_loop)
+                   for name in ready]
+        clients.update({name: {} for name in ready})
+        try:
+            for runner in runners:
+                runner.start()
+            for name, event in ready.items():
+                assert await asyncio.to_thread(event.wait, 2)
+            assert clients["one"]["loop"] is not clients["two"]["loop"]
+            assert all(clients[name]["loop"] is not main_loop for name in ready)
+            assert im_protocols.lark_ws.loop is old_loop
+            await asyncio.gather(*(runner.stop() for runner in runners))
+            assert all(clients[name]["disconnected"] for name in ready)
+            assert all(not runner._thread.is_alive() and runner._loop.is_closed() for runner in runners)
+            assert im_protocols.lark_ws.loop is old_loop
+        finally:
+            await asyncio.gather(*(runner.stop() for runner in runners))
+
+    try:
+        run(scenario())
+    finally:
+        im_protocols.lark_ws.loop = old_loop
+
+
+def test_real_feishu_client_connect_schedules_on_current_loop_not_global(monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(im_protocols.lark_ws, "loop", sentinel)
+    received = asyncio.Event()
+
+    class FakeConnection:
+        async def close(self):
+            pass
+
+    async def fake_connect(*args, **kwargs):
+        return FakeConnection()
+
+    async def scenario():
+        client = im_protocols._LoopIsolatedFeishuClient("app", "secret", auto_reconnect=False)
+        client._connection_host = None
+        client._connection_headers = {}
+        client._get_conn_url = lambda: "wss://example.invalid/?device_id=dev&service_id=1"
+
+        async def receive_loop():
+            received.set()
+            await asyncio.Event().wait()
+
+        client._receive_message_loop = receive_loop
+        monkeypatch.setattr(im_protocols.lark_ws.websockets, "connect", fake_connect)
+        await client._connect()
+        await asyncio.wait_for(received.wait(), 1)
+        assert client._conn is not None and client._service_id == "1"
+        assert im_protocols.lark_ws.loop is sentinel
+        await client._disconnect()
+        assert client._conn is None
+
+    run(scenario())

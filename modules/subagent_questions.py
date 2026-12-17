@@ -16,8 +16,11 @@ import os
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
+
+import fcntl
 
 from . import config
 
@@ -73,6 +76,45 @@ def _record_path(qid: str, base_dir: str | Path | None) -> Path | None:
     return _resolve_base_dir(base_dir) / f"{qid}.json"
 
 
+def _storage_guard_path(root: Path) -> Path:
+    """锁文件清理协调器；独立文件名确保不会被 *.json / *.lock 扫描误删。"""
+    return root / ".subagent_questions.guard"
+
+
+@contextmanager
+def _storage_guard(root: Path, *, exclusive: bool = False):
+    """协调锁文件生命周期，避免删除 lock inode 时造成新旧两把锁。
+
+    普通按 qid 操作只持有共享 guard，因此不同 qid 仍可完全并发；清理孤儿锁
+    时才持有独占 guard，确保此时没有进程正在打开或等待某个 qid 锁。
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    with open(_storage_guard_path(root), "a+b") as guard_fh:
+        fcntl.flock(guard_fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(guard_fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _question_lock(path: Path):
+    """对单条记录执行跨进程互斥 read-modify-write。
+
+    锁文件与 JSON 同目录但使用 .lock 后缀，list/cleanup 的 *.json 扫描不会读取
+    它。锁文件必须保留到对应 JSON 删除后，由 cleanup 在独占 guard 下清理，
+    否则 os.replace 期间等待者可能锁到旧 inode，破坏互斥性。
+    """
+    lock_path = path.with_suffix(".lock")
+    with _storage_guard(path.parent):
+        with open(lock_path, "a+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def _read_record(path: Path) -> dict | None:
     """读取单条提问记录；文件缺失或内容损坏时返回 None。"""
     try:
@@ -83,14 +125,6 @@ def _read_record(path: Path) -> dict | None:
         return None
 
 
-def _write_updated_record(record: dict, base_dir: str | Path | None) -> dict:
-    """把更新后的记录原子写回其原始文件。"""
-    path = _record_path(str(record.get("id") or ""), base_dir)
-    if path is not None:
-        _atomic_write_json(path, record)
-    return record
-
-
 def _is_expired(record: dict, now: float | None = None) -> bool:
     """判断记录是否已超过 expires_at（0 表示永不过期）。"""
     moment = time.time() if now is None else float(now)
@@ -98,12 +132,40 @@ def _is_expired(record: dict, now: float | None = None) -> bool:
     return expires_at > 0 and moment >= expires_at
 
 
+def _expire_locked_record(path: Path, record: dict, *, now: float | None = None, force: bool = False) -> dict:
+    """调用方已持有 qid 锁；仅把最新 pending 记录迁移为 expired。"""
+    if record.get("status") != STATUS_PENDING:
+        return record
+    if not force and not _is_expired(record, now):
+        return record
+    expired = dict(record, status=STATUS_EXPIRED)
+    _atomic_write_json(path, expired)
+    return expired
+
+
+def _expire_pending_record(
+    record: dict,
+    base_dir: str | Path | None,
+    *,
+    now: float | None = None,
+    force: bool = False,
+) -> dict:
+    """持锁重读后尝试过期；若等待锁期间已被回答/取消，返回最新终态。"""
+    path = _record_path(str(record.get("id") or ""), base_dir)
+    if path is None:
+        return record
+    with _question_lock(path):
+        latest = _read_record(path)
+        if latest is None:
+            return record
+        return _expire_locked_record(path, latest, now=now, force=force)
+
+
 def _mark_expired_if_due(record: dict, base_dir: str | Path | None) -> dict:
     """pending 且已到期的记录落盘标记为 expired，保证跨进程状态一致。"""
-    if record.get("status") == STATUS_PENDING and _is_expired(record):
-        record = dict(record, status=STATUS_EXPIRED)
-        _write_updated_record(record, base_dir)
-    return record
+    if record.get("status") != STATUS_PENDING or not _is_expired(record):
+        return record
+    return _expire_pending_record(record, base_dir)
 
 
 def create_subagent_question(
@@ -174,8 +236,9 @@ def list_pending_subagent_questions(
             continue
         expires_at = float(record.get("expires_at") or 0.0)
         if expires_at > 0 and moment >= expires_at:
-            # 过期项即时落盘标记，避免其他进程重复判定
-            _atomic_write_json(path, dict(record, status=STATUS_EXPIRED))
+            # 过期项即时落盘标记，避免其他进程重复判定；内部会持锁重读，
+            # 不会用扫描开始时的 pending 快照覆盖并发写入的 answered。
+            _expire_pending_record(record, base_dir, now=moment)
             continue
         records.append(record)
     records.sort(key=lambda item: float(item.get("created_at") or 0.0))
@@ -197,22 +260,24 @@ def answer_subagent_question(
     path = _record_path(qid, base_dir)
     if path is None:
         raise ValueError("未找到对应的子代理提问")
-    record = _read_record(path)
-    if record is None:
-        raise ValueError("未找到对应的子代理提问")
-    record = _mark_expired_if_due(record, base_dir)
-    if record.get("status") != STATUS_PENDING:
-        raise ValueError("该子代理提问已过期或已处理")
-    now = time.time()
-    record["status"] = STATUS_ANSWERED
-    record["answer_payload"] = {
-        "action": action,
-        "answers": dict(answers) if isinstance(answers, dict) else {},
-        "note": str(note or ""),
-    }
-    record["answered_at"] = now
-    _atomic_write_json(path, record)
-    return record
+    with _question_lock(path):
+        record = _read_record(path)
+        if record is None:
+            raise ValueError("未找到对应的子代理提问")
+        if record.get("status") == STATUS_PENDING and _is_expired(record):
+            record = _expire_locked_record(path, record)
+        if record.get("status") != STATUS_PENDING:
+            raise ValueError("该子代理提问已过期或已处理")
+        now = time.time()
+        record["status"] = STATUS_ANSWERED
+        record["answer_payload"] = {
+            "action": action,
+            "answers": dict(answers) if isinstance(answers, dict) else {},
+            "note": str(note or ""),
+        }
+        record["answered_at"] = now
+        _atomic_write_json(path, record)
+        return record
 
 
 def cancel_subagent_question(
@@ -225,20 +290,22 @@ def cancel_subagent_question(
     path = _record_path(qid, base_dir)
     if path is None:
         return None
-    record = _read_record(path)
-    if record is None:
-        return None
-    record = _mark_expired_if_due(record, base_dir)
-    if record.get("status") == STATUS_PENDING:
-        record["status"] = STATUS_CANCELLED
-        record["answer_payload"] = {
-            "action": "cancel",
-            "answers": {},
-            "note": str(reason or "cancelled"),
-        }
-        record["answered_at"] = time.time()
-        _atomic_write_json(path, record)
-    return record
+    with _question_lock(path):
+        record = _read_record(path)
+        if record is None:
+            return None
+        if record.get("status") == STATUS_PENDING:
+            if _is_expired(record):
+                return _expire_locked_record(path, record)
+            record["status"] = STATUS_CANCELLED
+            record["answer_payload"] = {
+                "action": "cancel",
+                "answers": {},
+                "note": str(reason or "cancelled"),
+            }
+            record["answered_at"] = time.time()
+            _atomic_write_json(path, record)
+        return record
 
 
 def _wait_result_from_record(record: dict) -> dict | None:
@@ -295,13 +362,20 @@ def wait_for_subagent_answer(
             if result is not None:
                 return result
         if _check_should_cancel(cancel_check):
-            cancel_subagent_question(qid, reason="cancelled_by_waiter", base_dir=base_dir)
+            cancelled = cancel_subagent_question(qid, reason="cancelled_by_waiter", base_dir=base_dir)
+            if cancelled is not None:
+                result = _wait_result_from_record(cancelled)
+                if result is not None:
+                    return result
             return {"action": "cancelled", "answers": {}}
         if time.monotonic() >= deadline:
-            # 等待超时：把仍处 pending 的提问落盘标记为过期
+            # 等待超时：持锁重读，仅把仍处 pending 的提问落盘标记为过期。
             record = get_subagent_question(qid, base_dir=base_dir)
-            if record is not None and record.get("status") == STATUS_PENDING:
-                _write_updated_record(dict(record, status=STATUS_EXPIRED), base_dir)
+            if record is not None:
+                record = _expire_pending_record(record, base_dir, force=True)
+                result = _wait_result_from_record(record)
+                if result is not None:
+                    return result
             return {"action": "timeout", "answers": {}}
         time.sleep(interval)
 
@@ -335,12 +409,19 @@ async def async_wait_for_subagent_answer(
             except Exception:
                 should_cancel = False
             if should_cancel:
-                cancel_subagent_question(qid, reason="cancelled_by_waiter", base_dir=base_dir)
+                cancelled = cancel_subagent_question(qid, reason="cancelled_by_waiter", base_dir=base_dir)
+                if cancelled is not None:
+                    result = _wait_result_from_record(cancelled)
+                    if result is not None:
+                        return result
                 return {"action": "cancelled", "answers": {}}
         if loop.time() >= deadline:
             record = get_subagent_question(qid, base_dir=base_dir)
-            if record is not None and record.get("status") == STATUS_PENDING:
-                _write_updated_record(dict(record, status=STATUS_EXPIRED), base_dir)
+            if record is not None:
+                record = _expire_pending_record(record, base_dir, force=True)
+                result = _wait_result_from_record(record)
+                if result is not None:
+                    return result
             return {"action": "timeout", "answers": {}}
         await asyncio.sleep(interval)
 
@@ -352,23 +433,47 @@ def cleanup_expired_questions(max_age_sec: float = 3600, *, base_dir: str | Path
     root = _resolve_base_dir(base_dir)
     removed = 0
     for path in root.glob("*.json"):
-        record = _read_record(path)
-        if record is None:
-            continue
-        # pending 且已到期项先统一标记为 expired
-        record = _mark_expired_if_due(record, base_dir)
-        if record.get("status") == STATUS_PENDING:
-            continue
-        terminal_ts = float(
-            record.get("answered_at") or record.get("expires_at") or record.get("created_at") or 0.0
-        )
-        if terminal_ts > 0 and terminal_ts <= cutoff:
+        # 删除同样属于 read-modify-write，必须与 answer/cancel/expire 串行。
+        with _question_lock(path):
+            record = _read_record(path)
+            if record is None:
+                continue
+            record = _expire_locked_record(path, record, now=now)
+            if record.get("status") == STATUS_PENDING:
+                continue
+            terminal_ts = float(
+                record.get("answered_at") or record.get("expires_at") or record.get("created_at") or 0.0
+            )
+            if terminal_ts > 0 and terminal_ts <= cutoff:
+                try:
+                    os.remove(path)
+                    removed += 1
+                except OSError:
+                    continue
+    _cleanup_orphan_locks(root)
+    return removed
+
+
+def _cleanup_orphan_locks(root: Path) -> None:
+    """在独占 guard 下删除 JSON 已不存在的锁文件，避免锁 inode 分裂。"""
+    with _storage_guard(root, exclusive=True):
+        for lock_path in root.glob("*.lock"):
+            if lock_path.with_suffix(".json").exists():
+                continue
             try:
-                os.remove(path)
-                removed += 1
+                with open(lock_path, "a+b") as lock_fh:
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    try:
+                        lock_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    finally:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 continue
-    return removed
 
 
 def format_question_for_thread_ui(record: dict) -> dict:

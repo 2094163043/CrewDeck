@@ -28,8 +28,7 @@ _EVENT_TYPES = ('done', 'needs_confirm', 'error', 'dots', 'pc_done', 'remind', '
                 'action_approval', 'event_trigger')
 _LEVELS = ('timeSensitive', 'active', 'passive')
 _FORMATS = ('generic', 'ntfy', 'feishu')
-_DEFAULT_BASE = os.environ.get('HUB_PUBLIC_BASE_URL', 'https://example.com').rstrip('/')
-_DEFAULT_VAPID_SUBJECT = os.environ.get('HUB_VAPID_SUBJECT', 'mailto:notify@example.com')
+_DEFAULT_BASE = (os.environ.get('HUB_PUBLIC_BASE_URL') or 'http://127.0.0.1:18880').rstrip('/')
 _DEDUP_TTL = 60.0
 _DEDUP_CAPACITY = 512
 _KEYS_SETTING = 'push_vapid_keys'
@@ -41,6 +40,25 @@ _LONG_TASK_THRESHOLD_RANGE = (5, 240)
 # 待回答催办默认超时：10 分钟，0 表示关闭；写入时夹紧到 0..120。
 _QUESTION_TIMEOUT_DEFAULT = 10
 _QUESTION_TIMEOUT_RANGE = (0, 120)
+# 待回答重复催办间隔：0 保持历史单次提醒，> 0 时最多再提醒 3 次。
+_QUESTION_REPEAT_DEFAULT = 0
+_QUESTION_REPEAT_RANGE = (0, 1440)
+_QUESTION_REPEAT_MAX = 3
+
+
+def get_public_base_url(config: dict | None = None) -> str:
+    """统一读取公网地址；配置缺失、空白或非法时回退默认域名。
+
+    PushHubManager 与 IM 通道均应复用此函数，避免各自维护硬编码地址。
+    """
+    value = config.get('public_base_url') if isinstance(config, dict) else None
+    value = value.strip() if isinstance(value, str) else ''
+    if value:
+        try:
+            return _validate_url(value).rstrip('/')
+        except ValueError:
+            pass
+    return _DEFAULT_BASE
 
 
 def _b64u(data: bytes) -> str:
@@ -74,7 +92,7 @@ def generate_vapid_keypair() -> dict[str, str]:
                                 serialization.PrivateFormat.PKCS8,
                                 serialization.NoEncryption()).decode('ascii')
     return {'public_key': _b64u(public), 'private_pem': private,
-            'subject': _DEFAULT_VAPID_SUBJECT}
+            'subject': 'mailto:notify@example.com'}
 
 
 def build_vapid_headers(endpoint: str, vapid_private_pem: str,
@@ -207,7 +225,8 @@ def _default_config() -> dict:
             'events': {event: True for event in _EVENT_TYPES},
             'long_task_threshold_min': _LONG_TASK_THRESHOLD_DEFAULT,
             'question_timeout_min': _QUESTION_TIMEOUT_DEFAULT,
-            'bark': {'enabled': False, 'url': '', 'group': 'TailAI', 'sound': '', 'level': 'timeSensitive'},
+            'question_repeat_min': _QUESTION_REPEAT_DEFAULT,
+            'bark': {'enabled': False, 'url': '', 'group': 'CrewDeck', 'sound': '', 'level': 'timeSensitive'},
             'webhook': {'enabled': False, 'url': '', 'secret': '', 'format': 'generic'}}
 
 
@@ -232,6 +251,11 @@ class PushHubManager:
         for key in ('web_push_enabled', 'public_base_url'):
             if key in saved:
                 config[key] = saved[key]
+        config['public_base_url'] = get_public_base_url(config)
+        # 重复催办为新增配置，旧配置缺省时保持单次提醒兼容。
+        config['question_repeat_min'] = self._clamp_int_setting(
+            saved.get('question_repeat_min'),
+            _QUESTION_REPEAT_DEFAULT, *_QUESTION_REPEAT_RANGE)
         # 长任务提醒阈值：读取路径安全钳位，存量脏数据回退默认值而非报错。
         config['long_task_threshold_min'] = self._clamp_int_setting(
             saved.get('long_task_threshold_min'),
@@ -271,14 +295,18 @@ class PushHubManager:
     def ensure_vapid_keys(self) -> dict:
         saved = self.db.get_setting(_KEYS_SETTING)
         if isinstance(saved, dict) and saved.get('public_key') and saved.get('private_pem'):
-            # 保存时验证完整性，但任何情况下都不回传私钥。
-            build_vapid_headers(_DEFAULT_BASE, saved['private_pem'], saved['public_key'],
-                                saved.get('subject') or _DEFAULT_VAPID_SUBJECT, now=0)
+            # 保存时验证完整性，但任何情况下都不回传私钥；校验受众使用固定 HTTPS 占位地址。
+            build_vapid_headers('https://push.example.invalid', saved['private_pem'], saved['public_key'],
+                                saved.get('subject') or 'mailto:notify@example.com', now=0)
             return {'public_key': saved['public_key'],
-                    'subject': saved.get('subject') or _DEFAULT_VAPID_SUBJECT}
+                    'subject': saved.get('subject') or 'mailto:notify@example.com'}
         keys = generate_vapid_keypair()
         self.db.set_setting(_KEYS_SETTING, keys)
         return {'public_key': keys['public_key'], 'subject': keys['subject']}
+
+    def get_public_base_url(self) -> str:
+        """返回持久化配置的公网地址，供推送与 IM 通道共同复用。"""
+        return get_public_base_url(self._config())
 
     def get_public_config(self) -> dict:
         config = self._config()
@@ -289,9 +317,10 @@ class PushHubManager:
         webhook = config['webhook']
         return {'ok': True, 'web_push_ready': bool(keys.get('public_key')),
                 'vapid_public_key': keys['public_key'], 'web_push_enabled': enabled,
-                'public_base_url': config['public_base_url'], 'events': dict(config['events']),
+                'public_base_url': self.get_public_base_url(), 'events': dict(config['events']),
                 'long_task_threshold_min': int(config['long_task_threshold_min']),
                 'question_timeout_min': int(config['question_timeout_min']),
+                'question_repeat_min': int(config['question_repeat_min']),
                 'bark': {'enabled': bool(bark['enabled']), 'configured': bool(bark['url']),
                          'url_masked': _mask_url(bark['url']) if bark['url'] else '',
                          'group': str(bark['group'] or ''), 'sound': str(bark['sound'] or ''),
@@ -335,14 +364,16 @@ class PushHubManager:
         """返回长任务提醒与待回答催办的全局默认阈值（分钟）。"""
         config = self._config()
         return {'long_task_threshold_min': int(config['long_task_threshold_min']),
-                'question_timeout_min': int(config['question_timeout_min'])}
+                'question_timeout_min': int(config['question_timeout_min']),
+                'question_repeat_min': int(config['question_repeat_min'])}
 
     def update_reminder_settings(self, payload: dict) -> dict:
         """更新长任务提醒全局阈值；复用 update_config 的校验、钳位与持久化。"""
         if not isinstance(payload, dict):
             raise ValueError('配置必须是对象')
         self.update_config({key: payload[key]
-                            for key in ('long_task_threshold_min', 'question_timeout_min')
+                            for key in ('long_task_threshold_min', 'question_timeout_min',
+                                        'question_repeat_min')
                             if key in payload})
         return self.get_reminder_settings()
 
@@ -371,6 +402,10 @@ class PushHubManager:
         if 'question_timeout_min' in payload:
             config['question_timeout_min'] = self._validated_int_setting(
                 payload['question_timeout_min'], '待回答催办超时（分钟）', *_QUESTION_TIMEOUT_RANGE)
+        if 'question_repeat_min' in payload:
+            config['question_repeat_min'] = self._validated_int_setting(
+                payload['question_repeat_min'], '待回答重复催办间隔（分钟）',
+                *_QUESTION_REPEAT_RANGE)
         for channel in ('bark', 'webhook'):
             if channel not in payload:
                 continue
@@ -473,7 +508,8 @@ class PushHubManager:
         return False
 
     @staticmethod
-    def _event_fields(event_type, scope, target_id, title, body, status, duration_ms, dedup_token):
+    def _event_fields(event_type, scope, target_id, title, body, status, duration_ms, dedup_token,
+                      structured_fields: dict | None = None):
         if event_type not in _EVENT_TYPES:
             raise ValueError('不支持的事件类型')
         for value, name in ((scope, 'scope'), (title, '标题'), (body, '内容')):
@@ -487,14 +523,22 @@ class PushHubManager:
             raise ValueError('耗时必须是整数') from exc
         if duration_ms < 0:
             raise ValueError('耗时不能为负数')
-        return {'event_type': event_type, 'scope': str(scope), 'id': str(target_id),
-                'target_id': str(target_id), 'title': title, 'body': body,
-                'status': str(status or ''), 'duration_ms': duration_ms,
-                'dedup_token': str(dedup_token or '')}
+        event = {'event_type': event_type, 'scope': str(scope), 'id': str(target_id),
+                 'target_id': str(target_id), 'title': title, 'body': body,
+                 'status': str(status or ''), 'duration_ms': duration_ms,
+                 'dedup_token': str(dedup_token or '')}
+        # 结构化字段原样透传；仅省略 None，False/0/空列表等均有语义。
+        if isinstance(structured_fields, dict):
+            event.update({key: copy.deepcopy(value) for key, value in structured_fields.items()
+                          if key not in ('id', 'event_type', 'scope', 'target_id', 'title', 'body',
+                                         'status', 'duration_ms', 'dedup_token') and value is not None})
+        return event
 
     def notify_task_event(self, *, event_type, scope, target_id, title, body,
-                          status='', duration_ms=0, dedup_token='') -> bool:
-        event = self._event_fields(event_type, scope, target_id, title, body, status, duration_ms, dedup_token)
+                          status='', duration_ms=0, dedup_token='',
+                          _on_delivered=None, **structured_fields) -> bool:
+        event = self._event_fields(event_type, scope, target_id, title, body, status,
+                                   duration_ms, dedup_token, structured_fields)
         config = self._config()
         if not config['events'].get(event_type) or not self._has_channel(config):
             return False
@@ -510,12 +554,22 @@ class PushHubManager:
         task = loop.create_task(self.dispatch_task_event(**{k: v for k, v in event.items() if k != 'id'}),
                                 name='push-hub-dispatch')
         self._pending_tasks.add(task)
-        task.add_done_callback(self._pending_tasks.discard)
+        def _delivered(task):
+            self._pending_tasks.discard(task)
+            if callable(_on_delivered) and not task.cancelled() and task.exception() is None:
+                try:
+                    _on_delivered(bool(task.result()))
+                except Exception:
+                    logging.exception('任务事件投递完成回调异常')
+
+        task.add_done_callback(_delivered)
         return True
 
     async def dispatch_task_event(self, *, event_type, scope, target_id, title, body,
-                                  status='', duration_ms=0, dedup_token='') -> bool:
-        event = self._event_fields(event_type, scope, target_id, title, body, status, duration_ms, dedup_token)
+                                  status='', duration_ms=0, dedup_token='',
+                                  **structured_fields) -> bool:
+        event = self._event_fields(event_type, scope, target_id, title, body, status,
+                                   duration_ms, dedup_token, structured_fields)
         config = self._config()
         if not config['events'].get(event_type) or not self._has_channel(config):
             return False
@@ -528,7 +582,8 @@ class PushHubManager:
             results.append(await self._deliver_webhook(event, config))
         if self.im_hub is not None and self.im_hub.has_enabled_push_channel():
             try:
-                results.extend(await self.im_hub.deliver_push_event(event, config['public_base_url']))
+                results.extend(await self.im_hub.deliver_push_event(
+                    event, self.get_public_base_url()))
             except Exception:
                 # IM 通道故障不得回滚或掩盖其它通道的投递结果。
                 logging.exception('IM 通道任务事件投递异常')
@@ -649,7 +704,7 @@ class PushHubManager:
             elif fmt == 'ntfy':
                 title = event['title'] if event['title'].isascii() else Header(event['title'], 'utf-8').encode()
                 headers.update({'Title': title, 'Click': self._jump_url(config, event['scope'], event['target_id']),
-                                'Tags': ','.join(t for t in ('tailai', event['event_type']) if t)})
+                                'Tags': ','.join(t for t in ('crewdeck', event['event_type']) if t)})
                 if settings['secret']:
                     headers['Authorization'] = 'Bearer ' + settings['secret']
                 await self._post(settings['url'], content=event['body'].encode('utf-8'),
@@ -674,7 +729,7 @@ class PushHubManager:
                                                   'error': 'IM 通道服务尚未配置'}]}
             return await self.im_hub.send_test('all' if channel == 'im' else channel)
         config = self._config()
-        event = self._event_fields('done', 'test', '', '推送测试', '这是一条 TailAI 推送测试消息。', '', 0, '')
+        event = self._event_fields('done', 'test', '', '推送测试', '这是一条 CrewDeck 推送测试消息。', '', 0, '')
         results = []
         if channel in ('all', 'web_push'):
             subscriptions = self._subscriptions()
@@ -697,7 +752,8 @@ class PushHubManager:
             elif channel == 'webhook':
                 results.append({'channel': 'webhook', 'ok': False, 'error': 'Webhook 尚未配置'})
         if channel == 'all' and self.im_hub is not None and self.im_hub.has_enabled_push_channel():
-            results.extend(await self.im_hub.deliver_push_event(event, config['public_base_url']))
+            results.extend(await self.im_hub.deliver_push_event(
+                event, self.get_public_base_url()))
         return {'ok': bool(results) and all(r['ok'] for r in results), 'results': results}
 
     async def stop(self) -> None:

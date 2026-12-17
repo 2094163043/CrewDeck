@@ -1,18 +1,18 @@
 [Unit]
-Description=TailAI Hub (%i)
+Description=CrewDeck Hub (%i)
 After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=your-user
-Group=your-user
+User=crewdeck
+Group=crewdeck
 WorkingDirectory=/opt/crewdeck
 Environment="HOME=/opt/crewdeck/home"
 Environment="PATH=/usr/local/bin:/usr/bin:/bin"
 Environment="PYTHONUNBUFFERED=1"
 Environment="HUB_HTTP_HOST=127.0.0.1"
-EnvironmentFile=-/opt/crewdeck/deploy/env/%i.env
+EnvironmentFile=/opt/crewdeck/deploy/env/%i.env
 ExecStart=/opt/crewdeck/.venv/bin/python /opt/crewdeck/app.py
 Restart=on-failure
 RestartSec=3

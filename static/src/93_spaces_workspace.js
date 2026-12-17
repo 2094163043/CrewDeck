@@ -213,6 +213,8 @@
     'opacity:0;transform:translateY(14px) scale(.992);transition:opacity .26s ease,transform .26s ease;',
     'will-change:opacity,transform;pointer-events:none;display:flex;flex-direction:column;overflow:hidden}',
     '#' + VIEW_ID + '.is-open{opacity:1;transform:none;pointer-events:auto}',
+    /* 空间打开时隐藏对话区悬浮停靠条，避免其 fixed/z-index:70 压住头部右上角返回按钮；关闭即恢复 */
+    'body:has(#' + VIEW_ID + '.is-open) #rightDockTabs{display:none!important}',
     '#' + VIEW_ID + '[hidden]{display:none!important}',
     '.spws-shell{flex:1;min-height:0;display:flex;overflow:hidden}',
     '.spws-side{width:240px;flex:none;border-right:1px solid var(--line,rgba(15,23,42,.08));display:flex;flex-direction:column;min-height:0;background:var(--surface-soft,#f3f5f9)}',
@@ -301,6 +303,18 @@
     /* 报错态：醒目红字 + 可恢复的重试按钮 */
     '.spws-empty.is-error{color:var(--err,#d94862)}',
     '.spws-empty.is-error .spws-btn{color:var(--ink,#141824)}',
+    '.spws-onboarding{width:min(100%,460px);display:flex;flex-direction:column;align-items:center;gap:12px;padding:32px 28px;border:1px solid var(--line,rgba(15,23,42,.08));border-radius:18px;background:var(--surface,#fff);box-shadow:var(--card-shadow,none);text-align:center;box-sizing:border-box}',
+    '.spws-onboarding-ic{display:grid;place-items:center;width:52px;height:52px;border-radius:15px;color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.1))}',
+    '.spws-onboarding h3{margin:2px 0 0;font-size:18px;line-height:1.4;color:var(--ink,#141824)}',
+    '.spws-onboarding p{margin:0;max-width:34em;font-size:13px;line-height:1.7;color:var(--ink-3,#667085)}',
+    '.spws-onboarding-acts{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:6px}',
+    '.spws-onboarding-acts .spws-btn{justify-content:center;min-height:36px;padding:7px 14px}',
+    '#' + VIEW_ID + '.is-empty .spws-side{display:none}',
+    '.spws-side-head{display:none}',
+    '#' + VIEW_ID + '.has-spaces .spws-side-head{display:flex}',
+    '#spwsHead{position:relative;z-index:2}',
+    '#spwsHead[hidden]{display:none!important}',
+    '#' + VIEW_ID + '.is-empty .spws-body{display:grid;place-items:center;padding:24px 16px 84px}',
     /* iPad / 手机：侧栏折叠为顶部水平可滚动胶囊条 */
     '@media(max-width:1180px){',
     '.spws-shell{flex-direction:column}',
@@ -323,6 +337,8 @@
     '.spws-head-goal{max-width:none;width:100%;order:5}',
     '.spws-head-acts{margin-left:0;width:100%;order:6;flex-wrap:wrap;gap:5px}',
     '.spws-body{padding:10px 10px 84px}',
+    '#' + VIEW_ID + '.is-empty .spws-body{padding:16px 12px 72px}',
+    '.spws-onboarding{padding:26px 18px;border-radius:16px}',
     '.spws-grid{grid-template-columns:1fr}',
     '.spws-btn{padding:4px 8px;font-size:11.5px}',
     '}',
@@ -333,19 +349,20 @@
     /* 弹窗：居中卡片，手机端贴底 */
     '.spws-mask{position:fixed;inset:0;z-index:80;background:rgba(9,12,20,.44);display:flex;align-items:center;justify-content:center;padding:18px;opacity:0;transition:opacity .18s ease;pointer-events:none}',
     '.spws-mask.is-open{opacity:1;pointer-events:auto}',
-    '.spws-modal{width:440px;max-width:100%;max-height:88dvh;overflow-y:auto;background:var(--surface,#fff);border:1px solid var(--line,rgba(15,23,42,.08));border-radius:16px;box-shadow:var(--sheet-shadow,none);padding:16px 18px;transform:translateY(10px);transition:transform .18s ease;display:flex;flex-direction:column;gap:10px}',
+    '.spws-modal{width:440px;max-width:100%;max-height:calc(88dvh - 36px - env(safe-area-inset-bottom,0px));box-sizing:border-box;overflow-y:auto;overscroll-behavior:contain;background:var(--surface,#fff);border:1px solid var(--line,rgba(15,23,42,.08));border-radius:16px;box-shadow:var(--sheet-shadow,none);padding:16px 18px calc(16px + env(safe-area-inset-bottom,0px));transform:translateY(10px);transition:transform .18s ease;display:flex;flex-direction:column;gap:10px}',
     '.spws-mask.is-open .spws-modal{transform:none}',
-    '@media(max-width:640px){.spws-mask{align-items:flex-end;padding:0}.spws-modal{width:100%;border-radius:16px 16px 0 0;max-height:86dvh}}',
+    '@media(max-width:640px){.spws-mask{align-items:flex-end;padding:0}.spws-modal{width:100%;border-radius:16px 16px 0 0;max-height:calc(86dvh - env(safe-area-inset-bottom,0px))}}',
     '.spws-modal h3{margin:0;font-size:15px;color:var(--ink,#141824);display:flex;align-items:center;gap:8px}',
     '.spws-modal label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--ink-3,#667085)}',
     '.spws-modal input[type=text],.spws-modal textarea,.spws-modal select{font:inherit;font-size:16px;color:var(--ink,#141824);background:var(--surface-soft,#f3f5f9);border:1px solid var(--line,rgba(15,23,42,.08));border-radius:9px;padding:8px 10px;min-width:0;width:100%}',
     '.spws-modal textarea{font-size:13px;resize:vertical;min-height:56px}',
-    '.spws-modal .spws-check-inline{flex-direction:row;align-items:center;gap:8px;cursor:pointer;color:var(--ink-2,#475467);font-size:12.5px}',
-    '.spws-modal .spws-check-inline input{width:15px;height:15px;accent-color:var(--accent,#4f63eb)}',
+    '.spws-modal .spws-check-inline{flex-direction:row;align-items:center;gap:8px;min-height:36px;padding:4px 0;cursor:pointer;color:var(--ink-2,#475467);font-size:12.5px}',
+    '.spws-modal .spws-check-inline input{flex:none;width:18px;height:18px;accent-color:var(--accent,#4f63eb)}',
     '.spws-type-pick{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}',
     '.spws-type-opt{padding:7px 4px;border-radius:9px;border:1px solid var(--line,rgba(15,23,42,.08));background:none;font-size:12px;color:var(--ink-2,#475467);cursor:pointer;text-align:center}',
     '.spws-type-opt.is-active{border-color:var(--accent,#4f63eb);color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.1));font-weight:600}',
-    '.spws-modal-acts{display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:2px}',
+    '.spws-modal-acts{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;align-items:center;margin-top:2px}',
+    '.spws-modal-acts .spws-btn{min-height:36px}',
     '.spws-modal-acts .spws-danger{margin-right:auto;color:var(--err,#d94862);border-color:rgba(217,72,98,.4)}',
     '.spws-bind-list{display:flex;flex-direction:column;gap:4px;max-height:280px;overflow-y:auto}',
     '.spws-bind-row{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:9px;border:1px solid var(--line,rgba(15,23,42,.08));background:none;font-size:12.5px;color:var(--ink,#141824);cursor:pointer;text-align:left;min-width:0}',
@@ -740,13 +757,23 @@
 
   // 头部任何状态（加载中 / 空列表 / 报错 / 已选中）都立即渲染，
   // 且始终包含醒目可点的「返回对话」关闭按钮。
+  function syncEmptyState() {
+    const empty = !box.spaceId && !box.spaces.length && !box.listLoading && !box.listError;
+    box.el?.classList.toggle('is-empty', empty);
+    box.el?.classList.toggle('has-spaces', box.spaces.length > 0);
+    return empty;
+  }
+
   function renderHead() {
     const head = box.el && box.el.querySelector('#spwsHead');
     if (!head) return;
     const d = box.detail;
     const sp = d && d.space;
-    if (!sp) {
-      head.innerHTML = '<span class="spws-head-name">' + svgIcon('spaces', 16) + '<span>项目空间</span></span>' +
+    const empty = syncEmptyState();
+    head.hidden = false;
+    if (empty || !sp) {
+      const heading = empty ? '' : '<span class="spws-head-name">' + svgIcon('spaces', 16) + '<span>项目空间</span></span>';
+      head.innerHTML = heading +
         '<div class="spws-head-acts"><button type="button" class="spws-btn is-back" data-spws-act="back">' +
         svgIcon('back', 13) + '<span>返回对话</span></button></div>';
       return;
@@ -915,6 +942,7 @@
   function renderBody() {
     const body = box.el && box.el.querySelector('#spwsBody');
     if (!body) return;
+    const empty = syncEmptyState();
     if (box.spaceLoading && !box.detail) {
       body.innerHTML = '<div class="spws-empty"><span>加载中…</span></div>';
       return;
@@ -932,8 +960,18 @@
           '<span>重试</span></button></div>';
         return;
       }
+      if (empty) {
+        body.innerHTML = '<section class="spws-onboarding" aria-labelledby="spwsEmptyTitle">' +
+          '<span class="spws-onboarding-ic">' + svgIcon('spaces', 26) + '</span>' +
+          '<h3 id="spwsEmptyTitle">项目空间</h3>' +
+          '<p>把目标、任务卡片、会话与自动化收拢到一个独立工作区，持续跟踪进展。</p>' +
+          '<div class="spws-onboarding-acts">' +
+          '<button type="button" class="spws-btn is-primary" data-spws-act="new-space">' + svgIcon('plus', 13) + '<span>新建空间</span></button>' +
+          '</div></section>';
+        return;
+      }
       body.innerHTML = '<div class="spws-empty"><span class="spws-empty-ic">' + svgIcon('spaces', 30) + '</span>' +
-        '<span>选择左侧空间，或新建一个项目空间</span></div>';
+        '<span>选择一个项目空间，或新建项目空间</span></div>';
       return;
     }
     body.innerHTML = '<div class="spws-grid" id="spwsGrid"></div><div class="spws-strip" id="spwsStrip"></div>';
@@ -1340,7 +1378,9 @@
   window.TailAISpacesWorkspace = api;
 
   // 脚本加载完成即完成注入（样式 + 顶栏按钮 + 浮层骨架），视图保持隐藏
-  if (document.readyState === 'loading') {
+  if (typeof document.createElement !== 'function') {
+    // 非完整 DOM 环境（如单测 VM 沙箱）跳过自动挂载，由宿主按需显式调用 init。
+  } else if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
   } else {
     init();

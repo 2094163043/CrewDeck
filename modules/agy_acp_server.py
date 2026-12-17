@@ -1,23 +1,21 @@
-"""AGY ACP 标准输入输出适配器。"""
+"""AGY ACP 薄适配器：公共协议运行时只负责收发，本模块保留 AGY 专属策略。"""
 import asyncio
-import base64
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import time
-from collections import deque
 from pathlib import Path
 
-from fastapi import HTTPException
-
 from . import account_failover as af, slash_commands
-from . import cli_platform
-from .attachments import image_paths
-from .interactive_questions import (
-    build_agy_elicitation_result, normalize_agy_elicitation,
+from .acp_runtime import (
+    AcpSessionOptions, AcpSessionRunner, AcpTurnHooks, IdlePool, ProtocolError,
+    SetupFailed, StdioConnection, TitleConnectionRegistry, _IdlePool, _IO_ERRORS,
+    _ProtocolError, _StdioConnection as _RuntimeStdioConnection, _run_pooled, _run_with_stop,
+    _SetupFailed, register_title_connection, terminate_process_group, unregister_title_connection,
 )
-from .turn_control import TURN_CTX_FILE_ENV, TurnContextFile
+from .interactive_questions import build_agy_elicitation_result, normalize_agy_elicitation
 
 _POOL_MAX_IDLE = 8
 _POOL_IDLE_SECONDS = 300.0
@@ -27,34 +25,28 @@ _POOL_ENV_KEYS = (
     'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
     'AGY_CLI_AUTO_COMPACT_OVERRIDE',
 )
-
-
-class _SetupFailed(Exception):
-    """会话绑定失败时，借用方可以换一条新连接重试。"""
-
-
-class _ProtocolError(RuntimeError):
-    def __init__(self, message, code=None):
-        super().__init__(message)
-        self.code = code
-
-
-_IO_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, HTTPException)
-# 上游重试耗尽时 AGY 会把告警当普通正文下发，只认行首标记，避免误伤正文里的同名引用。
 _PROVIDER_STOP_MARK = re.compile(r'^⚠ agent executor error:', re.M)
 _VERIFICATION_STOP_MARK = re.compile(r"(?:^|\n)⚠ Verification Required[ \t]*(?::[^\n]*)?\s*\Z")
 _VERIFY_RETRY_DELAYS = (2.5, 5.0)
-_VERIFY_CONTINUE_PROMPT = "请紧接上一步中断处继续完成当前任务，不要重复已输出的内容。"
+_VERIFY_CONTINUE_PROMPT = '请紧接上一步中断处继续完成当前任务，不要重复已输出的内容。'
 _VALIDATION_URL_RE = re.compile(r"https://accounts\.google\.com/[^\s\"\\<>]+")
 _AGY_THOUGHT_LEVELS = frozenset({'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'})
 _AGY_FIXED_MODEL_RE = re.compile(r'-(?:minimal|low|medium|high|xhigh|max|ultra)$|orchestrator', re.I)
-# 上游 ACP 最近一次回传的思考档位可选值，仅进程内轻量缓存；
-# cli_runners 刷新引擎时优先用它构造 AGY efforts，未捕获时回退静态配置。
 _UPSTREAM_THOUGHT_LEVELS: list[str] = []
+_SCHEDULE_TOOL_RE = re.compile(r'schedule|cron|timer', re.I)
+_ASK_QUESTION_TOOL_RE = re.compile(r'ask_question', re.I)
+_ELICITATION_ORPHAN_SEC = 25.0
+_EMPTY_BODY_TIMEOUT_SEC = 900.0
+_SILENCE_DRAIN_CANCEL_SEC = 900.0
+_AUTO_ENDED = 'agy-silence-auto-ended'
+_AGY_TOOL_METADATA_KEYS = (
+    'toolSummary', 'description', 'StartLine', 'EndLine', 'offset', 'limit',
+    'Edits', 'Target', 'Replacement', 'old_string', 'new_string', 'pattern',
+)
 
 
 def agy_upstream_efforts():
-    """返回上游实报的思考档位列表（不含空档），尚未捕获时为空列表。"""
+    """返回上游实报的思考档位；尚未捕获时为空列表。"""
     return list(_UPSTREAM_THOUGHT_LEVELS)
 
 
@@ -62,8 +54,31 @@ def _error_text(error):
     return str(getattr(error, 'detail', '') or error or '原生协议连接异常')
 
 
+def _pool_key(binary, workspace, permission, env, keys):
+    """连接池只保存环境指纹，不保留可能含凭据的代理地址。"""
+    data = json.dumps([env.get(key) for key in keys], ensure_ascii=False)
+    return str(binary), str(workspace), permission, hashlib.sha256(data.encode()).digest()
+
+
+def _attachment_text(text, attachments, include_images=False):
+    for item in attachments or ():
+        if include_images or not item.get('is_image'):
+            path = '.tailai_uploads/' + item['rel_path']
+            if path not in text:
+                text += '\n' + path
+    return text
+
+
+def _image_blocks(workspace, attachments):
+    # 图片由公共 prompt 钩子编码，此处仅保留旧辅助函数导出。
+    from .attachments import image_paths
+    import base64
+    for path, mime in image_paths(workspace, attachments):
+        yield dict(type='image', mimeType=mime, data=base64.b64encode(path.read_bytes()).decode('ascii'))
+
+
 def _extract_validation_url(home_dir, session_id) -> str:
-    """从 AGY 会话数据库中只读提取最新 Google 二次核验链接。"""
+    """从 AGY 会话数据库只读提取最新 Google 二次核验链接。"""
     if not home_dir or not session_id:
         return ''
     conn = None
@@ -88,464 +103,8 @@ def _extract_validation_url(home_dir, session_id) -> str:
         return ''
     finally:
         if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            conn.close()
     return ''
-
-
-def _pool_key(binary, workspace, permission, env, keys):
-    # 代理地址可能含凭据，池中只保存指纹。
-    data = json.dumps([env.get(key) for key in keys], ensure_ascii=False)
-    return str(binary), str(workspace), permission, hashlib.sha256(data.encode()).digest()
-
-
-def _attachment_text(text, attachments, include_images=False):
-    for item in attachments or ():
-        if include_images or not item.get('is_image'):
-            path = '.tailai_uploads/' + item['rel_path']
-            if path not in text:
-                text += '\n' + path
-    return text
-
-
-def _image_blocks(workspace, attachments):
-    for path, mime in image_paths(workspace, attachments):
-        yield dict(type='image', mimeType=mime, data=base64.b64encode(path.read_bytes()).decode('ascii'))
-
-
-# ACP 与 RPC 共用行传输、取消竞态和空闲回收。协议请求和会话状态由各自的连接处理。
-class _StdioConnection:
-    def __init__(self, proc):
-        self.turn_ctx: TurnContextFile | None = None
-        self.proc = proc
-        self.serial = 0
-        self._closed = False
-        # 看门狗等收尾路径可显式禁止归还连接池；None 表示按底层状态判定。
-        self._reusable_override: bool | None = None
-        self._flush_task = None
-        self._write_error = None
-        self._stderr = asyncio.create_task(self._drain(proc.stderr))
-
-    @staticmethod
-    async def _drain(stream):
-        while await stream.read(65536):
-            pass
-
-    @classmethod
-    async def spawn(cls, argv, env, preexec, workspace, *args):
-        turn_ctx = TurnContextFile()
-        try:
-            turn_ctx.write_from_env(env)
-            spawn_env = {**env, TURN_CTX_FILE_ENV: str(turn_ctx.path)}
-            proc = await asyncio.create_subprocess_exec(
-                *cli_platform.prepare_subprocess_command(argv, env=spawn_env), cwd=workspace, env=spawn_env,
-                **({} if cli_platform.is_windows_platform() else {'preexec_fn': preexec}),
-                limit=16 * 1024 * 1024, **cli_platform.subprocess_kwargs(),
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            conn = cls(proc, *args)
-            conn.turn_ctx = turn_ctx
-            return conn
-        except BaseException:
-            turn_ctx.close()
-            raise
-
-    def refresh_turn_context(self, env):
-        if self.turn_ctx is not None:
-            self.turn_ctx.write_from_env(env)
-
-    @property
-    def reusable(self):
-        if self._reusable_override is not None:
-            return self._reusable_override
-        return not self._closed and self._write_error is None and self.proc.returncode is None
-
-    @reusable.setter
-    def reusable(self, value):
-        # 只允许收紧复用资格（标记失联/残留连接），不允许把坏连接放宽为可复用。
-        if not value:
-            self._reusable_override = False
-
-    def write(self, frame):
-        if not self.reusable or self.proc.stdin.is_closing():
-            raise _ProtocolError('原生协议连接已关闭')
-        self.proc.stdin.write(json.dumps(frame, ensure_ascii=False).encode() + b'\n')
-        if self._flush_task is None:
-            self._flush_task = asyncio.create_task(self._flush())
-
-    async def _flush(self):
-        # 追加可以在等待下一条通知时送达。所有写入共用一个背压等待任务。
-        try:
-            await self.proc.stdin.drain()
-        except (OSError, RuntimeError) as exc:
-            self._write_error = exc
-            if not self.proc.stdin.is_closing():
-                self.proc.stdin.close()
-        finally:
-            self._flush_task = None
-
-    async def read(self):
-        line = await self.proc.stdout.readline()
-        if not line:
-            raise _ProtocolError('原生协议连接已关闭')
-        frame = json.loads(line)
-        if not isinstance(frame, dict):
-            raise _ProtocolError('原生协议返回了非对象数据')
-        return frame
-
-    async def call(self, method, **params):
-        key = self.request(method, **params)
-        async with asyncio.timeout(40):
-            while True:
-                frame = await self.read()
-                if self.is_response(frame) and frame.get('id') == key:
-                    return self.result(frame)
-
-    async def aclose(self):
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            await self._close_process()
-        finally:
-            if self.turn_ctx is not None:
-                self.turn_ctx.close()
-
-    async def _close_process(self):
-        if not self.proc.stdin.is_closing():
-            self.proc.stdin.close()
-        stdout = asyncio.create_task(self._drain(self.proc.stdout))
-        try:
-            await asyncio.wait_for(self.proc.wait(), 2)
-        except TimeoutError:
-            try:
-                self.proc.kill()
-            except ProcessLookupError:
-                pass
-            await asyncio.wait_for(self.proc.wait(), 2)
-        finally:
-            tasks = [stdout, self._stderr]
-            if self._flush_task is not None:
-                tasks.append(self._flush_task)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-
-class _IdlePool:
-    def __init__(self, max_idle, idle_seconds):
-        self.max_idle = max_idle
-        self.idle_seconds = idle_seconds
-        self.entries = {}
-
-    async def take(self, key):
-        loop = asyncio.get_running_loop()
-        for conn, (entry_key, entry_loop, _) in reversed(list(self.entries.items())):
-            if entry_key != key or entry_loop is not loop:
-                continue
-            entry = self.entries.pop(conn, None)
-            if entry is None:
-                continue
-            _, _, timer = entry
-            timer.cancel()
-            if conn.reusable:
-                return conn
-            await conn.aclose()
-        return None
-
-    async def put(self, key, conn):
-        if not conn.reusable:
-            await conn.aclose()
-            return
-        loop = asyncio.get_running_loop()
-        self.entries[conn] = key, loop, loop.call_later(self.idle_seconds, self.expire, conn)
-        matching = [item for item, (entry_key, entry_loop, _) in self.entries.items()
-                    if entry_key == key and entry_loop is loop]
-        if len(matching) > self.max_idle:
-            await self.discard(matching[0])
-
-    def expire(self, conn):
-        if self.entries.pop(conn, None) is not None:
-            asyncio.create_task(conn.aclose())
-
-    async def discard(self, conn):
-        entry = self.entries.pop(conn, None)
-        if entry is None:
-            return
-        _, _, timer = entry
-        timer.cancel()
-        await conn.aclose()
-
-    async def close(self):
-        loop = asyncio.get_running_loop()
-        connections = [conn for conn, (_, entry_loop, _) in self.entries.items() if entry_loop is loop]
-        await asyncio.gather(*(self.discard(conn) for conn in connections))
-
-
-async def _run_with_stop(conn, run, stop_event):
-    if stop_event is None:
-        return await run()
-    active = asyncio.create_task(run())
-    stop = asyncio.create_task(stop_event.wait())
-    try:
-        await asyncio.wait((active, stop), return_when=asyncio.FIRST_COMPLETED)
-        if not stop_event.is_set():
-            return active.result()
-        try:
-            conn.cancel()
-        except _IO_ERRORS:
-            pass
-        return 130, '本轮已取消'
-    finally:
-        for task in (active, stop):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(active, stop, return_exceptions=True)
-
-
-async def _run_pooled(*, pool, key, open_connection, run, acc, control, register, reuse_pool, stop_event, env=None):
-    try:
-        if stop_event is not None and stop_event.is_set():
-            return acc, 130, '本轮已取消'
-        conn = await pool.take(key) if reuse_pool else None
-        borrowed = conn is not None
-        while True:
-            healthy = False
-            try:
-                if conn is None:
-                    conn = await open_connection()
-                elif env is not None:
-                    conn.refresh_turn_context(env)
-                register(conn.proc)
-                rc, error = await _run_with_stop(conn, lambda: run(conn, borrowed), stop_event)
-                healthy = rc == 0
-                return acc, rc, error
-            except _SetupFailed as exc:
-                if not borrowed:
-                    return acc, 1, _error_text(exc)
-            except _IO_ERRORS as exc:
-                return acc, 1, _error_text(exc)
-            finally:
-                control.send_native = None
-                if conn is not None:
-                    if (healthy and getattr(conn, 'reusable', True) and reuse_pool
-                            and (stop_event is None or not stop_event.is_set())):
-                        # 归还温热连接前封口本轮上下文，标记失败不得影响连接复用。
-                        turn_ctx = getattr(conn, 'turn_ctx', None)
-                        if turn_ctx is not None:
-                            try:
-                                turn_ctx.mark_ended()
-                            except Exception:
-                                pass
-                        await pool.put(key, conn)
-                    else:
-                        await conn.aclose()
-            borrowed, conn = False, None
-    finally:
-        control.close()
-
-
-class _AgyConnection(_StdioConnection):
-    # 类级默认值兼容测试或旧调用方绕过 __init__ 构造的连接对象。
-    permission = 'auto'
-    allow_elicitation = False
-    capabilities = {}
-    session_id = None
-    session_title = ''
-    system_rules_native = False
-    system_prompt_append_supported = False
-    applied_system_rules = ''
-    _pending_system_rules = ''
-    available_commands = ()
-    slash_key = None
-    config_options = {}
-    _applied_mode = None
-    _applied_model = None
-    _applied_effort = None
-
-    def __init__(self, proc, permission):
-        super().__init__(proc)
-        self.permission = permission
-        self.allow_elicitation = False
-        self.capabilities = {}
-        self.session_id = None
-        self.session_title = ''
-        self.system_rules_native = False
-        self.applied_system_rules = ''
-        self._pending_system_rules = ''
-        self.available_commands: list[dict] = []
-        self.slash_key = None
-        self.config_options = {}
-        # 已成功应用的服务端状态用于跳过同配置续聊的重复 RPC。
-        self._applied_mode: str | None = None
-        self._applied_model: str | None = None
-        self._applied_effort: tuple[str, str] | None = None
-
-    def request(self, method, **params):
-        self.serial += 1
-        self.write(dict(jsonrpc='2.0', id=self.serial, method=method, params=params))
-        return self.serial
-
-    @staticmethod
-    def is_response(frame):
-        return 'id' in frame and 'method' not in frame
-
-    @staticmethod
-    def result(frame):
-        if error := frame.get('error'):
-            raise _ProtocolError(error.get('message') or 'AGY 请求失败', error.get('code'))
-        return frame['result'] or {}
-
-    async def read(self):
-        frame = await super().read()
-        if 'id' in frame and 'method' in frame:
-            if frame['method'] == 'elicitation/create' and self.allow_elicitation:
-                # 实时提问交给主循环挂起，不能提前按未知方法拒绝。
-                return frame
-            if frame['method'] == 'session/request_permission':
-                params = frame.get('params') or {}
-                kinds = ('reject_once', 'reject_always') if self.permission == 'plan' else ('allow_once', 'allow_always')
-                options = {item['kind']: item['optionId'] for item in params.get('options') or ()}
-                selected = next((options[kind] for kind in kinds if kind in options), None)
-                outcome = dict(outcome='selected', optionId=selected) if selected else dict(outcome='cancelled')
-                self.write(dict(jsonrpc='2.0', id=frame['id'], result=dict(outcome=outcome)))
-            else:
-                self.write(dict(jsonrpc='2.0', id=frame['id'],
-                                error=dict(code=-32601, message='工作台不支持此交互请求')))
-        if frame.get('method') == 'session/update':
-            params = frame.get('params')
-            if not isinstance(params, dict):
-                return frame
-            update = params.get('update') or {}
-            # 命令更新可能早于 session/new 回执，不能依赖当前 session_id。
-            if isinstance(update, dict) and update.get('sessionUpdate') == 'available_commands_update':
-                commands = update.get('availableCommands')
-                self.available_commands = commands if isinstance(commands, list) else []
-                if getattr(self, 'slash_key', None) is not None:
-                    slash_commands.record_upstream(self.slash_key, getattr(self, 'available_commands', ()))
-            elif (params.get('sessionId') == self.session_id and isinstance(update, dict)
-                    and update.get('sessionUpdate') == 'config_option_update'):
-                self.update_options(update)
-        return frame
-
-    def cancel(self):
-        if self.session_id:
-            self.write(dict(jsonrpc='2.0', method='session/cancel', params=dict(sessionId=self.session_id)))
-
-    def update_options(self, state):
-        self.config_options.update(_config_entries(state))
-        # session/new、set_config_option 与 config_option_update 都会汇聚到这里，
-        # 顺带记录上游实报的思考档位，不改变原有 ACP 调用链路。
-        _remember_thought_levels(self.config_options)
-
-    async def bind(self, workspace, resume, model, effort, system_rules=''):
-        # 同一进程已绑定会话时直接沿用，避免重复加载历史及重设服务端状态。
-        if not resume or self.session_id != resume:
-            caps = self.capabilities.get('sessionCapabilities') or {}
-            if self.session_id and 'close' in caps:
-                await self.call('session/close', sessionId=self.session_id)
-            params = dict(cwd=workspace, mcpServers=[])
-            native_append = bool(system_rules and (getattr(self, 'system_prompt_append_supported', False)
-                or (self.capabilities.get('_meta') or {}).get('antigravity', {}).get('systemPrompt', {}).get('append')))
-            if native_append:
-                params['_meta'] = {'antigravity': {'systemPrompt': {'append': system_rules}}}
-
-            async def bind_call(method, **values):
-                nonlocal native_append
-                try:
-                    return await self.call(method, **values)
-                except _ProtocolError:
-                    if not native_append:
-                        raise
-                    # 能力声明可能来自不同版本；失败时安全退回用户消息前的独立规则段。
-                    native_append = False
-                    self.system_rules_native = False
-                    values.pop('_meta', None)
-                    return await self.call(method, **values)
-
-            if resume:
-                try:
-                    state = await bind_call('session/resume', sessionId=resume, **params)
-                except _ProtocolError as exc:
-                    if exc.code is None or not (self.capabilities.get('loadSession') or 'load' in caps):
-                        raise
-                    state = await bind_call('session/load', sessionId=resume, **params)
-            else:
-                state = await bind_call('session/new', **params)
-            self.system_rules_native = native_append
-            self.applied_system_rules = system_rules if native_append else ''
-            self.session_id = state.get('sessionId') or resume
-            if not self.session_id or (resume and self.session_id != resume):
-                raise _ProtocolError('AGY 返回的会话与本轮不一致')
-            self.config_options.clear()
-            self.update_options(state)
-            # 新会话不继承上一会话的已应用状态缓存。
-            self._applied_mode = None
-            self._applied_model = None
-            self._applied_effort = None
-        if self.session_id == resume and resume and system_rules:
-            native_append = bool(getattr(self, 'system_prompt_append_supported', False)
-                or (self.capabilities.get('_meta') or {}).get('antigravity', {}).get('systemPrompt', {}).get('append'))
-            self.system_rules_native = native_append
-            if native_append:
-                # 同会话规则变化按协议在 prompt 上追加，避免重新加载历史。
-                self.applied_system_rules = ''
-        if getattr(self, 'slash_key', None) is not None:
-            slash_commands.record_upstream(self.slash_key, getattr(self, 'available_commands', ()))
-        # 既有契约要求每轮绑定都显式同步权限模式，不能按缓存跳过。
-        await self.call('session/set_mode', sessionId=self.session_id, modeId=self.permission)
-        self._applied_mode = self.permission
-        options = self.config_options
-        choices = options.get('model', {}).get('options')
-        model_options = {item['value'] for item in choices
-                         if isinstance(item, dict) and isinstance(item.get('value'), str)} if isinstance(choices, list) else set()
-        if model and self._applied_model != model:
-            if model in model_options:
-                switched = await self.call('session/set_config_option', sessionId=self.session_id, configId='model', value=model)
-                self.update_options(switched)
-            else:
-                await self.call('session/set_model', sessionId=self.session_id, modelId=model)
-            self._applied_model = model
-            # 切换模型后思考档位需重新对齐，不能沿用旧模型的档位缓存。
-            self._applied_effort = None
-        # 显式档位模型和编排器沿用其固定深度，与一次性 CLI 的选择规则一致。
-        if model and _AGY_FIXED_MODEL_RE.search(model):
-            effort = ''
-        thinking = _thought_level_option(options)
-        if effort and thinking and self._applied_effort != (thinking['id'], effort):
-            self.update_options(await self.call('session/set_config_option', sessionId=self.session_id,
-                                                configId=thinking['id'], value=effort))
-            self._applied_effort = (thinking['id'], effort)
-
-    def prompt(self, text, workspace, attachments):
-        image = self.capabilities.get('promptCapabilities', {}).get('image', False)
-        blocks = [dict(type='text', text=_attachment_text(text, attachments, include_images=not image))]
-        if image:
-            blocks.extend(_image_blocks(workspace, attachments))
-        values = dict(sessionId=self.session_id, prompt=blocks)
-        if (self.system_rules_native and self.applied_system_rules != self._pending_system_rules
-                and self._pending_system_rules):
-            values['_meta'] = {'antigravity': {'systemPrompt': {
-                'append': self._pending_system_rules}}}
-        return self.request('session/prompt', **values)
-
-
-_POOL = _IdlePool(_POOL_MAX_IDLE, _POOL_IDLE_SECONDS)
-
-
-async def close_agy_pool():
-    """关闭当前事件循环中的空闲 ACP 连接。"""
-    await _POOL.close()
-
-
-def _usage(acc, usage, prompt_id):
-    if not isinstance(usage, dict):
-        return
-    fields = dict(inputTokens='input_tokens', outputTokens='output_tokens', cachedReadTokens='cache_read_tokens',
-                  thoughtTokens='thinking_tokens', totalTokens='total_tokens')
-    acc._agy_usage({dest: usage[src] for src, dest in fields.items() if src in usage}, prompt_id)
 
 
 def _config_entries(state):
@@ -557,14 +116,13 @@ def _config_entries(state):
 
 
 def _thought_level_option(options):
-    """从 ACP 配置项中查找思考档位，兼容两种 category 命名。"""
     return next((item for item in options.values()
                  if item.get('category') in ('thought_level', 'thoughtLevel')
                  or item.get('id') == 'thought_level'), None)
 
 
 def _remember_thought_levels(options):
-    """记录 configOptions 中 thought_level 的上游可选值，供引擎刷新对齐。"""
+    """缓存上游实报档位，供引擎刷新 efforts 使用。"""
     global _UPSTREAM_THOUGHT_LEVELS
     item = _thought_level_option(options or {})
     choices = item.get('options') if isinstance(item, dict) else None
@@ -575,17 +133,20 @@ def _remember_thought_levels(options):
         _UPSTREAM_THOUGHT_LEVELS = values
 
 
+def _usage(acc, usage, prompt_id):
+    if not isinstance(usage, dict):
+        return
+    fields = dict(inputTokens='input_tokens', outputTokens='output_tokens', cachedReadTokens='cache_read_tokens',
+                  thoughtTokens='thinking_tokens', totalTokens='total_tokens')
+    acc._agy_usage({dest: usage[src] for src, dest in fields.items() if src in usage}, prompt_id)
+
+
 def _text(value):
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False) if value else ''
 
 
-_AGY_TOOL_METADATA_KEYS = (
-    'toolSummary', 'description', 'StartLine', 'EndLine', 'offset', 'limit',
-    'Edits', 'Target', 'Replacement', 'old_string', 'new_string', 'pattern',
-)
-
-
 def _feed_update(acc, update, on_title=None):
+    """把 AGY 通知映射为累加器事件，保留结构化工具 Diff 与上下文统计。"""
     kind = update.get('sessionUpdate')
     if kind == 'session_info_update':
         from .thread_titles import is_polluted_native_title
@@ -613,29 +174,21 @@ def _feed_update(acc, update, on_title=None):
         if key not in acc._tool_index:
             acc.archive_content()
         args = update.get('rawInput') or update.get('args')
-        payload = args
-        title_added = False
+        payload, title_added = args, False
         if isinstance(args, dict):
-            name = update.get('name')
-            title = update.get('title')
+            name, title = update.get('name'), update.get('title')
             if name and title and title != name:
-                # 附加标题参与完整 JSON 透传，原有工具参数键保持不变。
-                payload = {**args, '_title': title}
-                title_added = True
+                payload, title_added = {**args, '_title': title}, True
         structured = (isinstance(payload, dict) and
-                      (len(payload) > 1 or title_added or
-                       any(key in payload for key in _AGY_TOOL_METADATA_KEYS)))
-        if structured:
-            detail = payload
-        elif isinstance(payload, dict):
-            detail = next((payload[k] for k in ('CommandLine', 'command', 'Path', 'AbsolutePath', 'TargetFile',
-                                               'DirectoryPath', 'Query', 'query', 'Url') if payload.get(k)), payload)
-        else:
-            detail = payload
+                      (len(payload) > 1 or title_added or any(k in payload for k in _AGY_TOOL_METADATA_KEYS)))
+        detail = payload if structured or not isinstance(payload, dict) else next(
+            (payload[k] for k in ('CommandLine', 'command', 'Path', 'AbsolutePath', 'TargetFile',
+                                  'DirectoryPath', 'Query', 'query', 'Url') if payload.get(k)), payload)
         status = {'pending': 'running', 'in_progress': 'running', 'completed': 'done', 'failed': 'error',
                   'cancelled': 'cancelled'}.get(update.get('status'), '')
         name = update.get('name') or update.get('title')
-        acc.upsert_tool(key, f'Tool: {name}' if name else '', _text(detail), status or ('running' if kind == 'tool_call' else ''),
+        acc.upsert_tool(key, f'Tool: {name}' if name else '', _text(detail),
+                        status or ('running' if kind == 'tool_call' else ''),
                         _text(update.get('rawOutput') or update.get('content')))
         return True
     elif kind == 'plan':
@@ -646,404 +199,847 @@ def _feed_update(acc, update, on_title=None):
     return False
 
 
-_SCHEDULE_TOOL_RE = re.compile(r'schedule|cron|timer', re.IGNORECASE)
-# 看门狗自动收尾时追加在正文末尾的中文尾注，明确说明正文完整保留。
-_SILENCE_TAIL_NOTE = ('\n\n> [系统提示] 正文已完整保留；因静默超时（疑似残留后台进程）'
-                      '已自动结束本轮挂起。')
+def _silence_tail_note(idle, draining):
+    scope = '蓝绿排空期间' if draining else '本轮'
+    return (f'\n\n> [系统提示] 正文已完整保留；{scope}已连续 {max(1, int(idle))} 秒未收到上游进展，'
+            '因静默超时且未收到正常的 end_turn 回执，已自动结束本轮挂起。'
+            '这不是正常完成，请直接回复继续。')
+
+
+def _has_running_tool(acc):
+    return any(tool.get('status') == 'running' for tool in acc.tool_events)
 
 
 def _has_running_schedule_tool(acc):
-    """检查是否存在仍处于运行状态的 schedule/cron/timer 等待类工具，看门狗须豁免。"""
-    for tool in acc.tool_events:
-        if tool.get('status') != 'running':
-            continue
-        text = f"{tool.get('title', '')} {tool.get('detail', '')}"
-        if _SCHEDULE_TOOL_RE.search(text):
-            return True
-    return False
+    return any(tool.get('status') == 'running' and _SCHEDULE_TOOL_RE.search(
+        f"{tool.get('title', '')} {tool.get('detail', '')}") for tool in acc.tool_events)
 
 
 def _callable_flag(callback):
-    """安全调用注入的布尔回调；缺失或抛异常一律按 False 处理，不影响主流程。"""
-    if not callable(callback):
-        return False
     try:
-        return bool(callback())
+        return bool(callback()) if callable(callback) else False
     except Exception:
         return False
 
 
-async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress, *, stop_event=None, home_dir=None, on_title=None,
-                      silence_warn_sec=300.0, silence_cancel_sec=900.0, silence_drain_cancel_sec=300.0,
-                      silence_poll_sec=5.0, has_active_subagents=None, is_draining=None):
-    # 只有显式提供提问回调且控制对象支持挂起时，才启用原生表单交互。
-    interactive = callable(getattr(control, 'on_question', None)) and hasattr(control, 'open_question')
-    pending_questions: set[asyncio.Task] = set()
+def _native_append(capabilities):
+    return bool((capabilities.get('_meta') or {}).get('antigravity', {}).get('systemPrompt', {}).get('append'))
 
-    async def handle_elicitation(frame):
-        payload, wire_meta = normalize_agy_elicitation(
-            frame.get('params') or {}, turn_id=control.id, message_id=control.id,
-        )
-        answer_event = await control.open_question(payload)
-        result = build_agy_elicitation_result(
-            wire_meta, action=answer_event.get('action', 'cancel'),
-            answers=answer_event.get('answers'), note=answer_event.get('note', ''),
-        )
-        if conn.reusable:
+
+class _StdioConnection(_RuntimeStdioConnection):
+    """公共传输的旧私有字段兼容层，不重复实现任何收发逻辑。"""
+
+    def __init__(self, proc, *args, **kwargs):
+        super().__init__(proc, *args, **kwargs)
+        # 旧测试把 _stderr 当后台任务；公共排空逻辑改用独立的有界缓冲。
+        self._stderr_buffer = self._stderr
+        self._stderr = self._stderr_task
+
+    async def _drain(self, stream):
+        while True:
+            chunk = await stream.read(4096)
+            if not chunk:
+                return
+            if isinstance(chunk, str):
+                chunk = chunk.encode('utf-8', errors='replace')
+            self._stderr_buffer.extend(chunk)
+            if len(self._stderr_buffer) > self.stderr_limit:
+                del self._stderr_buffer[:len(self._stderr_buffer) - self.stderr_limit]
+
+    @property
+    def stderr(self):
+        return self._stderr_buffer
+
+    def stderr_tail(self, limit=800):
+        return bytes(self._stderr_buffer).decode('utf-8', errors='replace').strip()[-limit:]
+
+
+class _AgyConnection(_StdioConnection):
+    """仅保留 AGY 会话配置、规则通道与通知差异。"""
+
+    serial = 0
+    slash_key = None
+    config_options = {}
+    available_commands = ()
+    session_id = None
+    session_title = ''
+    capabilities = {}
+    system_rules_native = False
+    applied_system_rules = ''
+    _pending_system_rules = ''
+    permission = 'auto'
+    _applied_mode = _applied_model = _applied_effort = None
+    on_activity = None
+
+    def __init__(self, proc, permission='auto'):
+        super().__init__(proc)
+        self.permission = permission
+        self.allow_elicitation = False
+        self.capabilities = {}
+        self.session_id = None
+        self.session_title = ''
+        self.system_rules_native = False
+        self.system_prompt_append_supported = False
+        self.applied_system_rules = ''
+        self._pending_system_rules = ''
+        self.available_commands = []
+        self.slash_key = None
+        self.config_options = {}
+        self._applied_mode = self._applied_model = self._applied_effort = None
+        register_title_connection(self)
+
+    async def aclose(self):
+        unregister_title_connection(self)
+        await super().aclose()
+
+    async def read(self):
+        try:
+            frame = await super().read()
+        except ProtocolError as exc:
+            if str(exc) != 'ACP 连接已关闭':
+                raise
+            rc = getattr(self.proc, 'returncode', None)
+            stderr_tail = self.stderr_tail(300)
+            thread_id = getattr(self, 'agy_thread_id', '') or getattr(self, 'thread_id', '') or self.session_id or 'unknown'
+            detail = (f'AGY ACP 标准输出提前关闭（stdout EOF，thread_id={thread_id}，'
+                      f'session_id={self.session_id or "unknown"}，rc={rc if rc is not None else "unknown"}）')
+            if stderr_tail:
+                detail += f'；stderr: {stderr_tail}'
+            logging.warning('AGY ACP abnormal EOF thread_id=%s session_id=%s rc=%s stderr=%s',
+                            thread_id, self.session_id or 'unknown', rc, stderr_tail)
+            raise ProtocolError(detail) from exc
+        if callable(self.on_activity):
+            self.on_activity()
+        if 'id' in frame and 'method' in frame:
+            # runner 已显式接管时只交帧，由 _serve_request 统一钩子分发并回执。
+            if self.request_dispatcher is not None:
+                return frame
+            method = frame['method']
+            if method == 'elicitation/create' and self.allow_elicitation:
+                # 兼容不经 runner 的旧调用：保留提问帧，由调用方现有回调处理。
+                return frame
+            if method == 'session/request_permission':
+                params = frame.get('params') or {}
+                kinds = ('reject_once', 'reject_always') if self.permission == 'plan' else ('allow_once', 'allow_always')
+                options = {item['kind']: item['optionId'] for item in params.get('options') or ()}
+                selected = next((options[kind] for kind in kinds if kind in options), None)
+                outcome = dict(outcome='selected', optionId=selected) if selected else dict(outcome='cancelled')
+                self.write(dict(jsonrpc='2.0', id=frame['id'], result=dict(outcome=outcome)))
+            else:
+                self.write(dict(jsonrpc='2.0', id=frame['id'],
+                                error=dict(code=-32601, message='工作台不支持此交互请求')))
+        if frame.get('method') == 'session/update':
+            params = frame.get('params')
+            update = params.get('update') if isinstance(params, dict) else None
+            if isinstance(update, dict) and update.get('sessionUpdate') == 'available_commands_update':
+                commands = update.get('availableCommands')
+                self.available_commands = commands if isinstance(commands, list) else []
+                if self.slash_key is not None:
+                    slash_commands.record_upstream(self.slash_key, self.available_commands)
+            elif (isinstance(update, dict) and params.get('sessionId') == self.session_id
+                  and update.get('sessionUpdate') == 'config_option_update'):
+                self.update_options(update)
+        return frame
+
+    def update_options(self, state):
+        self.config_options.update(_config_entries(state))
+        _remember_thought_levels(self.config_options)
+
+    async def _open_session(self, workspace, resume, system_rules='', call=None):
+        """执行 ACP 恢复策略；原生规则不被支持时安全退回普通会话。"""
+        call = call or self.call
+        if self.session_id and 'close' in (self.capabilities.get('sessionCapabilities') or {}):
+            await call('session/close', sessionId=self.session_id)
+        params = dict(cwd=str(workspace), mcpServers=[])
+        native = bool(system_rules and _native_append(self.capabilities))
+        if native:
+            params['_meta'] = {'antigravity': {'systemPrompt': {'append': system_rules}}}
+
+        async def bind_call(method, **values):
+            nonlocal native
             try:
-                conn.write(dict(jsonrpc='2.0', id=frame['id'], result=result))
-            except _IO_ERRORS:
-                # 用户作答时连接可能已中断，交由主循环统一处理错误。
-                pass
+                return await call(method, **values)
+            except _ProtocolError:
+                if not native:
+                    raise
+                native = False
+                values.pop('_meta', None)
+                return await call(method, **values)
+
+        caps = self.capabilities.get('sessionCapabilities') or {}
+        if resume:
+            try:
+                state = await bind_call('session/resume', sessionId=resume, **params)
+            except _ProtocolError as exc:
+                if exc.code is None or not (self.capabilities.get('loadSession') or 'load' in caps):
+                    raise
+                state = await bind_call('session/load', sessionId=resume, **params)
+        else:
+            state = await bind_call('session/new', **params)
+        self.system_rules_native = native
+        self.applied_system_rules = system_rules if native else ''
+        self.session_id = state.get('sessionId') or resume
+        if not self.session_id or (resume and self.session_id != resume):
+            raise _ProtocolError('AGY 返回的会话与本轮不一致')
+        self.config_options.clear()
+        self.update_options(state)
+        self._applied_mode = self._applied_model = self._applied_effort = None
+        register_title_connection(self, self.session_id)
+        return state
+
+    async def _configure(self, resume, model, effort, system_rules='', call=None):
+        call = call or self.call
+        if self.session_id == resume and resume and system_rules:
+            self.system_rules_native = _native_append(self.capabilities)
+            if self.system_rules_native:
+                self.applied_system_rules = ''
+        if self.slash_key is not None:
+            slash_commands.record_upstream(self.slash_key, self.available_commands)
+        await call('session/set_mode', sessionId=self.session_id, modeId=self.permission)
+        self._applied_mode = self.permission
+        choices = self.config_options.get('model', {}).get('options')
+        model_options = {item['value'] for item in choices
+                         if isinstance(item, dict) and isinstance(item.get('value'), str)} if isinstance(choices, list) else set()
+        if model and self._applied_model != model:
+            if model in model_options:
+                self.update_options(await call('session/set_config_option', sessionId=self.session_id,
+                                                 configId='model', value=model))
+            else:
+                await call('session/set_model', sessionId=self.session_id, modelId=model)
+            self._applied_model, self._applied_effort = model, None
+        if model and _AGY_FIXED_MODEL_RE.search(model):
+            effort = ''
+        thinking = _thought_level_option(self.config_options)
+        if effort and thinking and self._applied_effort != (thinking['id'], effort):
+            self.update_options(await call('session/set_config_option', sessionId=self.session_id,
+                                            configId=thinking['id'], value=effort))
+            self._applied_effort = (thinking['id'], effort)
+
+    async def bind(self, workspace, resume, model, effort, system_rules=''):
+        """兼容旧调用与探测入口；生产回合由公共 runner 调用同一组策略。"""
+        if not resume or self.session_id != resume:
+            await self._open_session(workspace, resume, system_rules)
+        await self._configure(resume, model, effort, system_rules)
+        return self.session_id
+
+    def prompt(self, text, workspace, attachments):
+        image = self.capabilities.get('promptCapabilities', {}).get('image', False)
+        blocks = [dict(type='text', text=_attachment_text(text, attachments, include_images=not image))]
+        if image:
+            blocks.extend(_image_blocks(workspace, attachments))
+        values = dict(sessionId=self.session_id, prompt=blocks)
+        if (self.system_rules_native and self.applied_system_rules != self._pending_system_rules
+                and self._pending_system_rules):
+            values['_meta'] = {'antigravity': {'systemPrompt': {'append': self._pending_system_rules}}}
+        return self.request('session/prompt', **values)
+
+
+_POOL = _IdlePool(_POOL_MAX_IDLE, _POOL_IDLE_SECONDS)
+
+
+async def close_agy_pool():
+    """关闭当前事件循环中的空闲 ACP 连接。"""
+    await _POOL.close()
+
+
+class _AgySessionRunner(AcpSessionRunner):
+    """把 AGY 追加移交、Google 核验续跑与静默豁免挂到公共回合循环。"""
+
+    def __init__(self, conn, options, context):
+        super().__init__(conn, options)
+        self.context = context
+        self.pending_steers = []
+        self.warned_at_idle = None
+        self.verify_retries = 0
+        self.terminal = None
+        self.auto_ended = False
+        self.finished = False
+        self.verify_pending = False
+        self._warning_suppressed_until = 0.0
+        self._elicitation_orphan_since = None
+        self._elicitation_orphan_warned = False
+        self._silence_was_exempt = False
+
+    async def run_turn(self, *args, **kwargs):
+        self.conn.on_activity = self._mark_activity
+        try:
+            try:
+                result = await super().run_turn(*args, **kwargs)
+            except _ProtocolError as exc:
+                self.conn.reusable = False
+                self.context['acc'].agy_cli_error = True
+                self.context['acc'].stage_metrics['acp_transport_error'] = dict(
+                    state='failed', thread_id=self._thread_id(), session_id=self.session_id,
+                    error=str(exc))
+                self.context['progress']()
+                logging.error('AGY ACP turn transport failure thread_id=%s session_id=%s error=%s',
+                              self._thread_id(), self.session_id, exc)
+                raise
+            # 公共运行时把缺失 stopReason 也视作成功；AGY 必须收到明确 end_turn，
+            # 否则 stdout EOF / 队列异常排空会被误报为 rc=0。
+            if result == (0, '') and not self.finished and not self.auto_ended:
+                self.conn.reusable = False
+                self.context['acc'].agy_cli_error = True
+                detail = 'AGY ACP 未收到明确的 end_turn 回执（stdout 提前关闭或队列异常排空），不能按正常结束处理'
+                self.context['acc'].stage_metrics['acp_transport_error'] = dict(
+                    state='failed', thread_id=self._thread_id(), session_id=self.session_id, error=detail)
+                self.context['progress']()
+                logging.error('AGY ACP turn ended without end_turn thread_id=%s session_id=%s',
+                              self._thread_id(), self.session_id)
+                return 1, detail
+            return result
+        finally:
+            if getattr(self.conn, 'on_activity', None) == self._mark_activity:
+                self.conn.on_activity = None
+
+    def _mark_activity(self):
+        # 任一上游帧都属于新进展：撤销旧预警并从当前帧重新计算静默时长。
+        self._last_activity = time.monotonic()
+        self.warned_at_idle = None
+        self._clear_warning()
+        self._clear_elicitation_orphan()
+
+    def _clear_elicitation_orphan(self):
+        # 新进展或提问打开后重新观察，不把历史孤儿诊断残留到后续回合。
+        self._elicitation_orphan_since = None
+        self._elicitation_orphan_warned = False
+        if self.context['acc'].stage_metrics.pop('elicitation_orphan', None) is not None:
+            self.context['progress']()
+
+    def _has_pending_questions(self):
+        """只把真实未完成的提问任务视为无限期等待。"""
+        for question in self.context.get('pending_questions', ()):
+            if not isinstance(question, asyncio.Future) or not question.done():
+                return True
+        return False
+
+    def _has_pending_interaction(self):
+        control = self._control
+        return bool(self._has_pending_questions()
+                    or getattr(control, 'awaiting_input', False)
+                    or getattr(control, 'awaiting_permission', False)
+                    or getattr(control, 'has_pending_requests', False))
+
+    def _has_content(self):
+        acc = self.context['acc']
+        return bool((acc.content or '').strip() or any(
+            str(part or '').strip() for part in getattr(acc, '_archived_parts', ())))
+
+    async def _check_elicitation_orphan(self):
+        ctx = self.context
+        running = [tool for tool in ctx['acc'].tool_events
+                   if tool.get('status') == 'running' and _ASK_QUESTION_TOOL_RE.search(
+                       f"{tool.get('name', '')} {tool.get('title', '')}")]
+        if not running or self._has_pending_questions():
+            self._clear_elicitation_orphan()
+            return
+        now = time.monotonic()
+        if self._elicitation_orphan_since is None:
+            self._elicitation_orphan_since = now
+        running_sec = now - self._elicitation_orphan_since
+        if running_sec <= _ELICITATION_ORPHAN_SEC or self._elicitation_orphan_warned:
+            return
+        self._elicitation_orphan_warned = True
+        detail = dict(state='auto_ended', running_sec=round(running_sec, 3),
+                      tool_ids=[tool.get('id') for tool in running],
+                      message=f'ask_question 持续运行超过 {_ELICITATION_ORPHAN_SEC:g} 秒，'
+                              '但未收到 elicitation/create 反向请求')
+        ctx['acc'].stage_metrics['elicitation_orphan'] = detail
+        logging.warning('AGY ACP %s（running_sec=%.1f, tool_ids=%s）',
+                        detail['message'], running_sec, detail['tool_ids'])
+        self.auto_ended = True
+        self.conn.reusable = False
+        ctx['acc'].agy_cli_error = True
+        await self.cancel()
+        ctx['progress']()
+        raise _ProtocolError('底层交互选择栏未送达，已自动结束卡死等待，请直接回复或重试')
+
+    async def call(self, method, params=None, *, timeout=40.0):
+        result = await super().call(method, params, timeout=timeout)
+        if method == 'initialize' and result.get('protocolVersion') != 1:
+            raise _ProtocolError('AGY ACP 协议版本不兼容')
+        return result
+
+    async def on_initialize_result(self, result):
+        if result.get('protocolVersion') != 1:
+            raise _ProtocolError('AGY ACP 协议版本不兼容')
+        self.conn.capabilities = {**(result.get('agentCapabilities') or {}), '_meta': result.get('_meta') or {}}
+
+    async def _restore(self):
+        if self.options.resume and self.conn.session_id == self.options.resume:
+            # 同一温热连接已绑定目标会话，不重复加载历史。
+            return {'sessionId': self.conn.session_id,
+                    'configOptions': list(self.conn.config_options.values())}
+        async def call(method, **params):
+            return await self.call(method, params)
+        return await self.conn._open_session(self.options.workspace, self.options.resume,
+                                             self.context['system_rules'], call=call)
+
+    async def apply_session_config(self, state):
+        async def call(method, **params):
+            return await self.call(method, params)
+        await self.conn._configure(self.options.resume, self.options.model, self.options.effort,
+                                   self.context['system_rules'], call=call)
+
+    def steer(self, item):
+        old = self._ensure_steer_available()
+        if self._has_pending_questions():
+            raise RuntimeError('当前正在等待问题回答，请先提交选项或按 Tab 排队发送')
+        self.context['acc'].record_steer(item)
+        # AGY 连接支持同步投递；Future 先登记，reader 在下一拍分发回执。
+        key = self.conn.prompt(item['text'], self.options.workspace, item.get('attachments') or [])
+        future = asyncio.get_running_loop().create_future()
+        self.pending[key] = future
+        self._prompt_futures[key] = future
+        self._register_steer(old, key, item)
+        return key
+
+    async def on_steer_handoff(self, item, old, new, previous_result):
+        if previous_result.get('stopReason') != 'end_turn':
+            raise _ProtocolError(f"AGY 未完成追加移交（{previous_result.get('stopReason') or '未知状态'}）")
+        _usage(self.context['acc'], previous_result.get('usage'), old)
+        self.context['acc'].archive_content()
+
+    async def handle_elicitation(self, params, frame):
+        if not self.context.get('interactive', True):
+            # 无头控制对象没有提问界面，保持旧契约：明确返回方法不存在，不能挂起。
+            return None
+        self._clear_elicitation_orphan()
+        task = asyncio.current_task()
+        self.context['pending_questions'].add(task)
+        try:
+            return await self.context['answer'](frame)
+        finally:
+            self.context['pending_questions'].discard(task)
+
+    async def handle_session_update(self, update, params):
+        # 传输层已在 read 时刷新；分发层再兜底，确保思考/状态/进度/工具更新都不会漏刷。
+        self._mark_activity()
+        ctx = self.context
+        kind = update.get('sessionUpdate')
+        if kind == 'session_info_update':
+            self.session_title = update.get('title') if isinstance(update.get('title'), str) else ''
+            if self.session_title.strip():
+                self.conn.session_title = self.session_title.strip()
+            if _feed_update(ctx['acc'], update, ctx['on_title']):
+                ctx['progress']()
+        elif kind == 'config_option_update':
+            entries = _config_entries(update)
+            thinking = _thought_level_option(entries)
+            if ctx['acc'].set_agy_acp_model(entries.get('model', {}).get('currentValue'),
+                                            thought_level=thinking.get('currentValue') if thinking else ''):
+                ctx['progress']()
+        elif _feed_update(ctx['acc'], update):
+            ctx['progress']()
+
+    async def on_usage_update(self, usage, update):
+        _usage(self.context['acc'], usage, self._active_prompt)
+
+    def _thread_id(self):
+        return str(self.context.get('thread_id') or getattr(self.context['acc'], 'scope_key', '')
+                   or getattr(self.conn, 'thread_id', '') or 'unknown')
+
+    def _running_tools(self):
+        return [tool for tool in self.context['acc'].tool_events if tool.get('status') == 'running']
+
+    def _watchdog_fields(self, idle, draining):
+        running = self._running_tools()
+        return dict(
+            thread_id=self._thread_id(), session_id=self.session_id or getattr(self.conn, 'session_id', ''),
+            turn_id=getattr(self._control, 'id', ''), idle_sec=round(idle, 3), draining=bool(draining),
+            running_tools=len(running), running_tool_ids=[tool.get('id') for tool in running],
+            pending_questions=self._has_pending_questions(),
+            pending_interactions=self._has_pending_interaction(),
+            active_subagents=_callable_flag(self.context.get('has_active_subagents')))
+
+    def _silence_exempt(self):
+        ctx = self.context
+        # 未结束工具（含长耗时命令）、活跃子代理和定时任务都可能长时间没有正文输出；
+        # 它们不是静默残留，不能套用普通正文的静默取消阈值。
+        return bool(_has_running_tool(ctx['acc']) or _callable_flag(ctx.get('has_active_subagents')))
+
+    def _clear_warning(self):
+        if self.context['acc'].stage_metrics.pop('silence_watchdog', None) is not None:
+            self.context['progress']()
+
+    async def on_idle_tick(self, idle, draining=False):
+        await self._check_elicitation_orphan()
+        now = time.monotonic()
+        pending_questions = self._has_pending_interaction()
+        has_content = self._has_content()
+        active_exempt = pending_questions or self._silence_exempt()
+        if active_exempt:
+            # 提问、工具执行或子代理运行期间持续刷新，旧静默时长不得累计。
+            self._last_activity = now
+            self.warned_at_idle = None
+            self._clear_warning()
+            self._warning_suppressed_until = now + max(0.3, self.options.idle_poll_seconds * 2)
+            self._silence_was_exempt = True
+            return False
+        if not has_content:
+            # 空正文只重置一次起点，保留硬超时能力，不能每轮刷新成永久等待。
+            if not self._silence_was_exempt:
+                self._last_activity = now
+                self.warned_at_idle = None
+                self._clear_warning()
+            self._silence_was_exempt = True
+            return False
+        if self._silence_was_exempt:
+            # 豁免解除时重新计时，避免结束帧与预警竞态。
+            self._last_activity = now
+            self._warning_suppressed_until = now + max(0.3, self.options.idle_poll_seconds * 2)
+            self._silence_was_exempt = False
+        return False
+
+    async def _cancel_safely(self):
+        if not self.auto_ended:
+            await super()._cancel_safely()
+
+    async def _auto_end(self, idle, draining, *, empty=False, limit=None):
+        """取消卡死回合并保留诊断；空正文超时不得伪装成功。"""
+        ctx = self.context
+        running = self._running_tools()
+        reason = 'empty_body_timeout' if empty else 'silence_timeout'
+        fields = self._watchdog_fields(idle, draining)
+        # 必须在 cancel 前留下可追踪告警，避免前端只看到回合突然消失。
+        logging.warning(
+            'AGY silence watchdog auto_end thread_id=%s session_id=%s turn_id=%s '
+            'idle_sec=%.1f draining=%s running_tools=%s running_tool_ids=%s reason=%s limit_sec=%s',
+            fields['thread_id'], fields['session_id'], fields['turn_id'], idle, draining,
+            fields['running_tools'], fields['running_tool_ids'], reason, limit)
+        self.auto_ended = True
+        await self.cancel()
+        # 公共 reader 仍在排空终止通知；最多等待三秒，绝不无限挂起。
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                frame = await asyncio.wait_for(self.notifications.get(), min(0.5, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                break
+            if frame is None:
+                break
+            await self._dispatch(frame)
+        self.conn.reusable = False
+        ctx['acc'].stage_metrics['silence_watchdog'] = dict(
+            state='auto_ended', idle_sec=int(idle), draining=draining, unfinished_tools=bool(running),
+            running_tools=len(running), running_tool_ids=[tool.get('id') for tool in running],
+            thread_id=fields['thread_id'], session_id=fields['session_id'], turn_id=fields['turn_id'],
+            cancel_limit_sec=limit, reason=reason,
+            message=f'已静默 {max(1, int(idle // 60))} 分钟，未收到 end_turn，已自动结束本轮挂起')
+        if running:
+            ctx['acc'].agy_cli_error = True
+            ctx['progress']()
+            return f'因静默超时（仍有未结束的工具调用，已静默 {max(1, int(idle // 60))} 分钟）已自动中断本轮，请检查后继续'
+        if empty:
+            ctx['acc'].agy_cli_error = True
+            ctx['progress']()
+            return 'ACP 空正文长时间无进展，已自动中断本轮，请重试'
+        ctx['acc'].content = (ctx['acc'].content or '').rstrip() + _silence_tail_note(idle, draining)
+        ctx['progress']()
+        return _AUTO_ENDED
+
+    async def on_watchdog(self, idle):
+        ctx = self.context
+        # 显式回执到达前，活跃工作始终豁免；即使探活回调抖动或直接调用本钩子也不能误杀。
+        if self._has_pending_interaction() or self._silence_exempt():
+            return None
+        has_content = self._has_content()
+        if not has_content:
+            if idle < _EMPTY_BODY_TIMEOUT_SEC:
+                return None
+            return await self._auto_end(idle, _callable_flag(ctx.get('is_draining')),
+                                        empty=True, limit=_EMPTY_BODY_TIMEOUT_SEC)
+        draining = _callable_flag(ctx.get('is_draining'))
+        limit = min(ctx['silence_cancel_sec'], ctx['silence_drain_cancel_sec']) if draining else ctx['silence_cancel_sec']
+        if idle < limit:
+            if (time.monotonic() >= self._warning_suppressed_until and idle >= ctx['silence_warn_sec']
+                    and (self.warned_at_idle is None or idle - self.warned_at_idle >= 30)):
+                self.warned_at_idle = idle
+                fields = self._watchdog_fields(idle, draining)
+                message = (f'正文已输出，已静默 {max(1, int(idle // 60))} 分钟，'
+                           f'未收到 end_turn；达到 {limit:g} 秒阈值将自动结束本轮')
+                ctx['acc'].stage_metrics['silence_watchdog'] = dict(
+                    state='warning', idle_sec=int(idle), draining=draining, warned_at=time.time(),
+                    running_tools=fields['running_tools'], running_tool_ids=fields['running_tool_ids'],
+                    thread_id=fields['thread_id'], session_id=fields['session_id'], turn_id=fields['turn_id'],
+                    cancel_limit_sec=limit, message=message)
+                logging.warning(
+                    'AGY silence watchdog warning thread_id=%s session_id=%s turn_id=%s '
+                    'idle_sec=%.1f draining=%s running_tools=%s running_tool_ids=%s limit_sec=%s',
+                    fields['thread_id'], fields['session_id'], fields['turn_id'], idle, draining,
+                    fields['running_tools'], fields['running_tool_ids'], limit)
+                ctx['progress']()
+            return None
+        return await self._auto_end(idle, draining, limit=limit)
+
+    async def on_turn_end(self, result, rc, error):
+        ctx = self.context
+        self.finished = bool(result and result.get('stopReason') == 'end_turn')
+        self.terminal = None
+        self.verify_pending = False
+        if not self.finished or self.auto_ended:
+            return
+        content = ctx['acc'].content
+        verified = _VERIFICATION_STOP_MARK.search(content)
+        if verified:
+            ctx['acc'].content = content[:verified.start()].rstrip()
+            ctx['progress']()
+            if self.verify_retries < len(_VERIFY_RETRY_DELAYS) and getattr(self.conn, 'reusable', True):
+                self.verify_pending = True
+                return
+            ctx['acc'].agy_verification_required = True
+            url = _extract_validation_url(ctx['home_dir'], self.conn.session_id)
+            detail = (f'请在已登录对应 Google 账号的浏览器中打开以下最新核验链接完成验证后重试：\n{url}'
+                      if url else '请在浏览器完成对应 Google 账号的安全活动确认，或切换非数据中心出口 / 备用 AGY 账号后重试。')
+            self.terminal = (1, 'AGY 上游触发 Google 账号二次核验拦截（HTTP 403: Verification Required，'
+                              '已自动退避重试仍被拦截），已保留本轮进度。\n' + detail)
+            return
+        stopped = _PROVIDER_STOP_MARK.search(content)
+        if stopped:
+            detail = content[stopped.end():].strip()
+            ctx['acc'].content = content[:stopped.start()].rstrip()
+            ctx['acc'].agy_provider_stop = True
+            self.terminal = (1, '上游模型流式输出中断（AGY 内置重试已耗尽），已保留本轮进度：'
+                              f'{detail[:300] or "（未提供错误详情）"}')
+            return
+        cleaned, kind, detail = af.strip_agy_terminal_error(content)
+        if kind:
+            ctx['acc'].content = cleaned
+            ctx['progress']()
+            ctx['acc'].agy_cli_error = True
+            self.terminal = (1, f'AGY 上游请求异常，已保留本轮进度：{detail[:400] or "（未提供错误详情）"}')
+
+
+class _LegacyTurnConnection:
+    """让脚本化旧测试连接接入 runner，生产连接始终直接使用公共传输。"""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self.session_id = conn.session_id
+        self.serial = 0
+        self._keys = {}
+        self._pause_after_response = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    async def send(self, frame):
+        # 旧替身的 prompt() 已自行投递；这里只把私有请求号映射到替身回执。
+        if frame.get('method') == 'session/prompt':
+            self._pause_after_response = False
+            blocks = (frame.get('params') or {}).get('prompt') or []
+            text = blocks[0].get('text', '') if blocks and blocks[0].get('type') == 'text' else ''
+            actual = self._conn.prompt(text, '/tmp', [])
+            self._keys[actual] = frame['id']
+
+    @property
+    def reusable(self):
+        return self._conn.reusable
+
+    @reusable.setter
+    def reusable(self, value):
+        self._conn.reusable = value
+
+    async def read(self, timeout=None):
+        while self._pause_after_response:
+            # 上一轮回执后不得预读下一轮续跑内容，避免串轮。
+            await asyncio.sleep(0.01)
+        while True:
+            try:
+                frame = await self._conn.read()
+                break
+            except IndexError:
+                # 有限脚本回放完后等待下一轮续跑帧，不能误判为连接失败。
+                await asyncio.sleep(0.01)
+        if 'id' in frame and 'method' not in frame:
+            key = self._keys.pop(frame['id'], frame['id'])
+            frame = {**frame, 'id': key}
+            self._pause_after_response = True
+        callback = getattr(self, 'on_activity', None)
+        if callable(callback):
+            callback()
+        return frame
+
+
+async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress, *, stop_event=None, home_dir=None,
+                      on_title=None, silence_warn_sec=300.0, silence_cancel_sec=900.0,
+                      silence_drain_cancel_sec=_SILENCE_DRAIN_CANCEL_SEC, silence_poll_sec=5.0,
+                      has_active_subagents=None, is_draining=None, _pending_questions=None, thread_id=None):
+    interactive = callable(getattr(control, 'on_question', None)) and hasattr(control, 'open_question')
+    pending_questions = set()
+
+    async def answer(frame):
+        payload, wire_meta = normalize_agy_elicitation(
+            frame.get('params') or {}, turn_id=control.id, message_id=control.id)
+        event = await control.open_question(payload)
+        result = build_agy_elicitation_result(wire_meta, action=event.get('action', 'cancel'),
+                                              answers=event.get('answers'), note=event.get('note', ''))
+        return result
 
     def start_question(frame):
-        if not interactive or frame.get('method') != 'elicitation/create' or 'id' not in frame:
-            return
-        task = asyncio.create_task(handle_elicitation(frame))
-        pending_questions.add(task)
-        task.add_done_callback(pending_questions.discard)
+        if interactive and frame.get('method') == 'elicitation/create' and 'id' in frame:
+            task = asyncio.create_task(answer(frame))
+            pending_questions.add(task)
+            task.add_done_callback(pending_questions.discard)
 
     conn.allow_elicitation = interactive
+    ctx = dict(acc=acc, progress=progress, on_title=on_title, home_dir=home_dir,
+               pending_questions=pending_questions if _pending_questions is None else _pending_questions,
+               has_active_subagents=has_active_subagents,
+               is_draining=is_draining, silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
+               silence_drain_cancel_sec=silence_drain_cancel_sec, silence_poll_sec=silence_poll_sec, system_rules='',
+               interactive=interactive, answer=answer, thread_id=thread_id)
+    runner = _AgySessionRunner(conn if isinstance(conn, _StdioConnection) else _LegacyTurnConnection(conn),
+                               AcpSessionOptions(workspace=str(workspace), resume=conn.session_id or '',
+                                                 permission=getattr(conn, 'permission', 'auto'),
+                                                 idle_poll_seconds=max(0.05, silence_poll_sec),
+                                                 cancel_grace_seconds=0.2, tail_drain_seconds=0.05), ctx)
+    # 回池校验必须看到真实连接上的 runner，旧测试替身也保留同一引用。
+    conn._turn_runner = runner
+    runner.session_id = conn.session_id or ''
+    runner.hooks = AcpTurnHooks()
     try:
-        return await _run_prompt_loop(
-            conn, workspace, prompt, attachments, control, acc, progress,
-            stop_event=stop_event, home_dir=home_dir, start_question=start_question, on_title=on_title,
-            pending_questions=pending_questions,
-            silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
-            silence_drain_cancel_sec=silence_drain_cancel_sec, silence_poll_sec=silence_poll_sec,
-            has_active_subagents=has_active_subagents, is_draining=is_draining,
-        )
+        while True:
+            result = await runner.run_turn(prompt, attachments, stop_event=stop_event, control=control,
+                                           on_frame=start_question)
+            if result == (1, _AUTO_ENDED):
+                return 0, ''
+            if runner.terminal is not None:
+                return runner.terminal
+            if not (runner.verify_pending and runner.verify_retries < len(_VERIFY_RETRY_DELAYS)
+                    and getattr(conn, 'reusable', True)):
+                return result
+            delay = _VERIFY_RETRY_DELAYS[runner.verify_retries]
+            runner.verify_retries += 1
+            if acc.content:
+                acc.content = acc.content.rstrip() + '\n\n'
+            prompt = _VERIFY_CONTINUE_PROMPT
+            try:
+                if stop_event is not None:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        conn.cancel()
+                        return 130, '本轮已取消'
+                else:
+                    await asyncio.sleep(delay)
+                if not getattr(conn, 'reusable', True):
+                    break
+            except _IO_ERRORS:
+                break
+        return result
     finally:
         try:
-            # 先解除用户等待，再取消任务，确保停止或异常时不会留下悬挂提问。
             control.cancel_pending_question('本轮已结束')
         finally:
             conn.allow_elicitation = False
             tasks = list(pending_questions)
             for task in tasks:
-                if not task.done():
-                    task.cancel()
+                task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if runner._reader_task is not None:
+                runner._reader_task.cancel()
+                await asyncio.gather(runner._reader_task, return_exceptions=True)
+                # 回合 reader 结束后显式释放分发归属，连接回池后不再引用本 runner。
+                if getattr(conn, 'request_dispatcher', None) is runner:
+                    conn.request_dispatcher = None
 
 
-async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, progress, *,
-                           stop_event, home_dir, start_question, pending_questions=(),
-                           silence_warn_sec=300.0, silence_cancel_sec=900.0, silence_drain_cancel_sec=300.0,
-                           silence_poll_sec=5.0, has_active_subagents=None, is_draining=None, on_title=None):
-    loop = asyncio.get_running_loop()
-    active_prompt_id = conn.prompt(prompt, workspace, attachments)
-    superseded_ids, steer_items = {}, {}
-    pending_steers = deque()
-    completed = None
-    verify_retries = 0
-    # 分层静默看门狗状态：最近一次收到上游帧的时刻与已预警时的静默时长。
-    last_activity = loop.time()
-    warned_at_idle: float | None = None
+async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, progress, *, stop_event,
+                           home_dir, start_question, pending_questions=(), silence_warn_sec=300.0,
+                           silence_cancel_sec=900.0, silence_drain_cancel_sec=_SILENCE_DRAIN_CANCEL_SEC,
+                           silence_poll_sec=5.0, has_active_subagents=None, is_draining=None, on_title=None,
+                           thread_id=None):
+    """保留旧测试入口；通知、反向请求、steer 与取消均由公共会话循环处理。"""
+    # 旧入口把提问任务集合交给循环，生产入口仍在 _run_prompt 内统一创建。
+    original = start_question
 
-    def _silence_exempt() -> bool:
-        # 豁免条件：尚无实质正文、有待回答提问、子代理仍在跑、或存在等待类定时任务工具。
-        # 正文可能已被工具事件归档（acc.content 被清空），需连同归档段一起判定。
-        if (acc.content or '').strip() or any(str(part or '').strip() for part in getattr(acc, '_archived_parts', ())):
-            pass
-        else:
-            return True
-        if pending_questions:
-            return True
-        if _callable_flag(has_active_subagents):
-            return True
-        return _has_running_schedule_tool(acc)
+    def start(frame):
+        original(frame)
 
-    def _clear_silence_warning():
-        # 收到新进展即撤销预警，避免前端残留过期的静默提示。
-        if acc.stage_metrics.pop('silence_watchdog', None) is not None:
-            progress()
-
-    def mark_activity():
-        nonlocal warned_at_idle, last_activity
-        last_activity = loop.time()
-        if warned_at_idle is not None:
-            warned_at_idle = None
-            _clear_silence_warning()
-
-    def apply_title(update):
-        from .thread_titles import is_polluted_native_title
-        raw = update.get('title')
-        if isinstance(raw, str) and raw.strip() and not is_polluted_native_title(raw):
-            conn.session_title = raw.strip()
-            acc.native_title = raw.strip()
-            acc.native_title_received = True
-            if callable(on_title):
-                on_title(raw)
-
-    async def _drain_terminal_frames(deadline):
-        # 自动收尾前短暂排空结束帧：读到本 prompt 的响应或到时即停，绝不死等。
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return
-            try:
-                frame = await asyncio.wait_for(conn.read(), timeout=min(remaining, 0.5))
-            except (TimeoutError, *_IO_ERRORS):
-                return
-            if conn.is_response(frame) and frame.get('id') in ({active_prompt_id, *superseded_ids}):
-                return
-            if frame.get('method') == 'session/update':
-                params = frame.get('params')
-                update = params.get('update') if isinstance(params, dict) else None
-                if isinstance(update, dict):
-                    if update.get('sessionUpdate') == 'session_info_update':
-                        apply_title(update)
-                    _feed_update(acc, update)
-
-    def dispatch():
-        nonlocal active_prompt_id
-        # 上一个移交确认后才发送下一条，服务端的通知不带 prompt ID。
-        while pending_steers and not superseded_ids and completed is None:
-            item = pending_steers.popleft()
-            try:
-                next_id = conn.prompt(item['text'], workspace, item['attachments'])
-            except _IO_ERRORS as exc:
-                control.resolve(item, _error_text(exc))
-                continue
-            superseded_ids[active_prompt_id] = next_id
-            steer_items[next_id] = item
-            active_prompt_id = next_id
-
-    def steer(item):
-        if len(pending_steers) >= 32:
-            raise _ProtocolError('等待移交的追加过多')
-        # 必须在移交旧 prompt 前记录，确保锚点位于旧工具/思考与新文本之间。
-        acc.record_steer(item)
-        pending_steers.append(item)
-        dispatch()
-
-    def fail_steer(item, error):
-        if item['status'] == 'accepted':
-            # 旧请求可能已经结束，随后到达的新请求拒绝仍应更新回执。
-            item.update(status='failed', error=error)
-            control.changed()
-        else:
-            control.resolve(item, error)
-
-    control.send_native = steer
-    control.flush_native()
-    while True:
-        try:
-            frame = await asyncio.wait_for(conn.read(), timeout=max(silence_poll_sec, 0.05))
-        except TimeoutError:
-            # 豁免期间每轮都刷新静默起点并清除旧预警，避免长耗时任务刚结束时被瞬间误杀。
-            if _silence_exempt():
-                mark_activity()
-                continue
-            # 分层静默看门狗：正文已产出且无豁免条件时，先预警再自动收尾，防止孤儿进程拖死整轮。
-            idle = loop.time() - last_activity
-            draining = _callable_flag(is_draining)
-            cancel_limit = (min(silence_cancel_sec, silence_drain_cancel_sec) if draining
-                            else silence_cancel_sec)
-            if idle >= cancel_limit:
-                # 仍有工具在运行时属于强行中断，不能沿用正文完整保留的自动收尾语义。
-                has_running_tool = any(t.get('status') == 'running' for t in acc.tool_events)
-                try:
-                    conn.cancel()
-                except _IO_ERRORS:
-                    pass
-                # 收尾后禁止归还连接池：疑似残留后台进程的连接不可复用。
-                conn.reusable = False
-                await _drain_terminal_frames(loop.time() + 3.0)
-                acc.stage_metrics['silence_watchdog'] = dict(
-                    state='auto_ended', idle_sec=int(idle), draining=draining,
-                    unfinished_tools=has_running_tool)
-                if has_running_tool:
-                    acc.agy_cli_error = True
-                    progress()
-                    return 1, f'因静默超时（仍有未结束的工具调用，已静默 {max(1, int(idle // 60))} 分钟）已自动中断本轮，请检查后继续'
-                acc.content = (acc.content or '').rstrip() + _SILENCE_TAIL_NOTE
-                progress()
-                return 0, ''
-            if idle >= silence_warn_sec and (warned_at_idle is None or idle - warned_at_idle >= 30):
-                warned_at_idle = idle
-                acc.stage_metrics['silence_watchdog'] = dict(
-                    state='warning', idle_sec=int(idle), draining=draining, warned_at=time.time(),
-                    message=f'正文已输出，已静默 {max(1, int(idle // 60))} 分钟，疑似遗留后台进程')
-                progress()
-            continue
-        mark_activity()
-        start_question(frame)
-        if frame.get('method') == 'session/update':
-            params = frame.get('params')
-            if not isinstance(params, dict):
-                continue
-            update = params.get('update')
-            if params.get('sessionId') == conn.session_id and isinstance(update, dict):
-                if update.get('sessionUpdate') == 'session_info_update':
-                    apply_title(update)
-                if update.get('sessionUpdate') == 'config_option_update':
-                    entries = _config_entries(update)
-                    thinking = _thought_level_option(entries)
-                    thought_value = thinking.get('currentValue') if thinking else ''
-                    if acc.set_agy_acp_model(entries.get('model', {}).get('currentValue'),
-                                             thought_level=thought_value):
-                        progress()
-                elif _feed_update(acc, update):
-                    progress()
-            continue
-        key = frame.get('id')
-        if not conn.is_response(frame) or (key != active_prompt_id and key not in superseded_ids):
-            continue
-        try:
-            result = conn.result(frame)
-        except _ProtocolError as exc:
-            if key == active_prompt_id and key in steer_items:
-                fail_steer(steer_items.pop(key), str(exc))
-                if superseded_ids:
-                    active_prompt_id, _ = superseded_ids.popitem()
-                    dispatch()
-                    continue
-            raise
-        _usage(acc, result.get('usage'), key)
-        reason = result.get('stopReason')
-        if key in superseded_ids:
-            next_id = superseded_ids.pop(key)
-            steer_items.pop(key, None)
-            if reason != 'end_turn':
-                raise _ProtocolError(f'AGY 未完成追加移交（{reason or "未知状态"}）')
-            acc.archive_content()
-            control.resolve(steer_items[next_id])
-            progress()
-            dispatch()
-        else:
-            completed = reason or '未知状态'
-        if completed is not None and not superseded_ids:
-            if completed == 'end_turn':
-                verified_stop = _VERIFICATION_STOP_MARK.search(acc.content)
-                if verified_stop:
-                    acc.content = acc.content[:verified_stop.start()].rstrip()
-                    progress()
-                    if verify_retries < len(_VERIFY_RETRY_DELAYS) and getattr(conn, 'reusable', True):
-                        delay = _VERIFY_RETRY_DELAYS[verify_retries]
-                        if stop_event is not None:
-                            if stop_event.is_set():
-                                try:
-                                    conn.cancel()
-                                except _IO_ERRORS:
-                                    pass
-                                return 130, '本轮已取消'
-                            try:
-                                await asyncio.wait_for(stop_event.wait(), timeout=delay)
-                            except TimeoutError:
-                                pass
-                            else:
-                                try:
-                                    conn.cancel()
-                                except _IO_ERRORS:
-                                    pass
-                                return 130, '本轮已取消'
-                        elif delay > 0:
-                            await asyncio.sleep(delay)
-                        if getattr(conn, 'reusable', True):
-                            if acc.content:
-                                acc.content = acc.content.rstrip() + '\n\n'
-                            try:
-                                active_prompt_id = conn.prompt(_VERIFY_CONTINUE_PROMPT, workspace, ())
-                            except _IO_ERRORS:
-                                pass
-                            else:
-                                verify_retries += 1
-                                completed = None
-                                dispatch()
-                                continue
-                    acc.agy_verification_required = True
-                    url = _extract_validation_url(home_dir, getattr(conn, 'session_id', None))
-                    if url:
-                        return 1, ('AGY 上游触发 Google 账号二次核验拦截（HTTP 403: Verification Required，'
-                                   '已自动退避重试仍被拦截），已保留本轮进度。\n'
-                                   '请在已登录对应 Google 账号的浏览器中打开以下最新核验链接完成验证后重试：\n'
-                                   f'{url}')
-                    return 1, ('AGY 上游触发 Google 账号二次核验拦截（HTTP 403: Verification Required，'
-                               '已自动退避重试仍被拦截），已保留本轮进度。\n'
-                               '请在浏览器完成对应 Google 账号的安全活动确认，或切换非数据中心出口 / 备用 AGY 账号后重试。')
-                stopped = _PROVIDER_STOP_MARK.search(acc.content)
-                if stopped:
-                    detail = acc.content[stopped.end():].strip()
-                    acc.content = acc.content[:stopped.start()].rstrip()
-                    acc.agy_provider_stop = True
-                    return 1, ('上游模型流式输出中断（AGY 内置重试已耗尽），已保留本轮进度：'
-                               f'{detail[:300] or "（未提供错误详情）"}')
-                cleaned, err_kind, err_detail = af.strip_agy_terminal_error(acc.content)
-                if err_kind:
-                    acc.content = cleaned
-                    progress()
-                    acc.agy_cli_error = True
-                    return 1, f'AGY 上游请求异常，已保留本轮进度：{err_detail[:400] or "（未提供错误详情）"}'
-                return 0, ''
-            return (130, '本轮已取消') if completed == 'cancelled' else (1, f'AGY 停止原因：{completed}')
+    result = await _run_prompt(
+        conn, workspace, prompt, attachments, control, acc, progress, stop_event=stop_event, home_dir=home_dir,
+        on_title=on_title, silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
+        silence_drain_cancel_sec=silence_drain_cancel_sec, silence_poll_sec=silence_poll_sec,
+        has_active_subagents=has_active_subagents, is_draining=is_draining,
+        _pending_questions=pending_questions, thread_id=thread_id)
+    return result
 
 
 async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, effort, permission,
                              resume, attachments, control, acc, progress, register, reuse_pool=False,
                              stop_event=None, silence_warn_sec=300.0, silence_cancel_sec=900.0,
-                             silence_drain_cancel_sec=300.0, silence_poll_sec=5.0,
+                             silence_drain_cancel_sec=_SILENCE_DRAIN_CANCEL_SEC, silence_poll_sec=5.0,
                              has_active_subagents=None, is_draining=None, system_rules='', on_title=None):
-    """执行一轮 AGY ACP 会话，支持原生移交、恢复和进程复用。"""
+    """执行一轮 AGY ACP 会话，公共运行时负责握手、读取循环、连接复用与取消竞态。"""
     mode = 'plan' if permission == 'plan' else 'auto'
 
     async def open_connection():
         argv = [binary, 'acp'] + ([] if mode == 'plan' else ['--dangerously-skip-permissions'])
         conn = await _AgyConnection.spawn(argv, env, preexec, workspace, mode)
+        conn.agy_thread_id = str(env.get('TAILAI_THREAD_ID') or '')
         conn.slash_key = ('agy', 'agy', str(env.get('HOME') or ''), str(workspace))
         return conn
 
     async def run(conn, borrowed):
         nonlocal prompt
-        try:
+        conn._pending_system_rules = system_rules
+        if not hasattr(conn, '_loop'):
+            # 绕过真实传输构造的旧测试替身仍走兼容 bind，生产连接使用公共握手。
             if not borrowed:
                 reply = await conn.call('initialize', protocolVersion=1,
                                         clientCapabilities={'elicitation': {'form': {}}},
-                                        clientInfo=dict(name='tailai', title='TailAI', version='1.0'))
-                if reply.get('protocolVersion') != 1:
-                    raise _ProtocolError('AGY ACP 协议版本不兼容')
-                conn.capabilities = reply.get('agentCapabilities') or {}
-                # 兼容 append 能力放在 initialize 顶层 _meta 的 CLI 版本。
-                if isinstance(reply.get('_meta'), dict):
-                    conn.system_prompt_append_supported = bool((reply.get('_meta') or {}).get(
-                        'antigravity', {}).get('systemPrompt', {}).get('append'))
-                    conn.capabilities = {**conn.capabilities, '_meta': reply['_meta']}
-            conn._pending_system_rules = system_rules
-            if system_rules:
-                await conn.bind(str(workspace), resume, model, effort, system_rules=system_rules)
-            else:
-                await conn.bind(str(workspace), resume, model, effort)
-            conn.applied_system_rules = system_rules if conn.system_rules_native else ''
-        except _IO_ERRORS as exc:
-            raise _SetupFailed(_error_text(exc)) from exc
+                                        clientInfo=dict(name='tailai', title='CrewDeck', version='1.0'))
+                conn.capabilities = {**(reply.get('agentCapabilities') or {}), '_meta': reply.get('_meta') or {}}
+            await conn.bind(str(workspace), resume, model, effort, system_rules=system_rules)
+        else:
+            runner = _AgySessionRunner(conn, AcpSessionOptions(
+                workspace=str(workspace), resume=resume or '', model=model, effort=effort, permission=mode,
+                initialize_params={'clientCapabilities': {'elicitation': {'form': {}}},
+                                   'clientInfo': {'name': 'tailai', 'title': 'CrewDeck', 'version': '1.0'}},
+            ), {'system_rules': system_rules})
+            try:
+                if not borrowed:
+                    await runner.initialize()
+                else:
+                    # 温热连接跳过 initialize，但仍需公共 reader 与恢复/配置策略。
+                    await runner._start_reader()
+                await runner.open_session()
+            except _IO_ERRORS as exc:
+                raise _SetupFailed(_error_text(exc)) from exc
         acc.session_id = conn.session_id
         if conn.session_title:
-            acc.native_title = conn.session_title
-            acc.native_title_received = True
+            acc.native_title, acc.native_title_received = conn.session_title, True
             if callable(on_title):
                 on_title(conn.session_title)
-        if system_rules and not conn.system_rules_native:
-            # 未声明 append 能力或上游拒绝时，规则仍以独立段包裹，不散落在用户首句各处。
-            prompt = f'<workspace-rules>\n{system_rules}\n</workspace-rules>\n\n' + prompt
         active_model = model or conn.config_options.get('model', {}).get('currentValue')
         if not model:
             thinking = _thought_level_option(conn.config_options)
-            thought_value = thinking.get('currentValue') if thinking else ''
-            # 未显式传模型时，用服务端当前模型与合法档位还原完整模型名。
-            if (isinstance(active_model, str) and active_model and isinstance(thought_value, str)
-                    and thought_value.casefold() in _AGY_THOUGHT_LEVELS
-                    and not _AGY_FIXED_MODEL_RE.search(active_model)):
-                active_model = f'{active_model}-{thought_value.casefold()}'
+            thought = thinking.get('currentValue') if thinking else ''
+            if (isinstance(active_model, str) and active_model and isinstance(thought, str)
+                    and thought.casefold() in _AGY_THOUGHT_LEVELS and not _AGY_FIXED_MODEL_RE.search(active_model)):
+                active_model = f'{active_model}-{thought.casefold()}'
         acc.begin_agy_acp(active_model, env.get('HOME'))
         if hasattr(acc, 'mark_prompt_dispatched'):
             acc.mark_prompt_dispatched()
         progress()
-        return await _run_prompt(conn, workspace, prompt, attachments, control, acc, progress,
-                                 stop_event=stop_event, home_dir=env.get('HOME'), on_title=on_title,
-                                 silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
-                                 silence_drain_cancel_sec=silence_drain_cancel_sec,
-                                 silence_poll_sec=silence_poll_sec,
-                                 has_active_subagents=has_active_subagents, is_draining=is_draining)
+        if system_rules and not conn.system_rules_native:
+            prompt = f'<workspace-rules>\n{system_rules}\n</workspace-rules>\n\n' + prompt
+        # 绑定用的 reader 交还回合循环，避免双读。
+        if hasattr(conn, '_loop'):
+            runner._reader_task.cancel()
+            await asyncio.gather(runner._reader_task, return_exceptions=True)
+            # 握手 reader 已结束，归还归属后再交给回合 reader，避免空闲池残留悬空引用。
+            if getattr(conn, 'request_dispatcher', None) is runner:
+                conn.request_dispatcher = None
+        return await _run_prompt(
+            conn, workspace, prompt, attachments, control, acc, progress, stop_event=stop_event,
+            home_dir=env.get('HOME'), on_title=on_title, silence_warn_sec=silence_warn_sec,
+            silence_cancel_sec=silence_cancel_sec, silence_drain_cancel_sec=silence_drain_cancel_sec,
+            silence_poll_sec=silence_poll_sec, has_active_subagents=has_active_subagents, is_draining=is_draining,
+            thread_id=env.get('TAILAI_THREAD_ID'))
 
     return await _run_pooled(pool=_POOL, key=_pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS),
                              open_connection=open_connection, run=run, acc=acc, control=control,

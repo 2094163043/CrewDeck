@@ -30,7 +30,7 @@ final class ServerStore: ObservableObject {
             profiles = []
         }
         if profiles.isEmpty {
-            profiles = [ServerProfile(id: UUID(), name: "TailAI", url: Self.defaultURL)]
+            profiles = [ServerProfile(id: UUID(), name: "CrewDeck", url: Self.defaultURL)]
         }
         if let selected = defaults.string(forKey: selectedKey),
            let id = UUID(uuidString: selected),
@@ -62,7 +62,7 @@ final class ServerStore: ObservableObject {
         guard let normalized = Self.normalizeURL(url) else { return nil }
         let profile = ServerProfile(
             id: UUID(),
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "TailAI" : name.trimmingCharacters(in: .whitespacesAndNewlines),
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "CrewDeck" : name.trimmingCharacters(in: .whitespacesAndNewlines),
             url: normalized
         )
         profiles.removeAll(where: { $0.url == normalized })
@@ -75,7 +75,7 @@ final class ServerStore: ObservableObject {
     func remove(_ profile: ServerProfile) {
         profiles.removeAll(where: { $0.id == profile.id })
         if profiles.isEmpty {
-            profiles = [ServerProfile(id: UUID(), name: "TailAI", url: Self.defaultURL)]
+            profiles = [ServerProfile(id: UUID(), name: "CrewDeck", url: Self.defaultURL)]
         }
         if profile.id == selectedID {
             selectedID = profiles[0].id

@@ -23,6 +23,7 @@ from typing import Any, Callable
 if __name__ == '__main__' and __package__:
     sys.modules.setdefault(f'{__package__}.subagent_harness', sys.modules[__name__])
 
+from . import account_concurrency as ac
 from . import account_failover as af
 from . import config as hub_config
 from . import engine_accounts as ea
@@ -35,7 +36,14 @@ from . import pi_model_catalog as pmc
 from . import subagent_questions
 from . import usage_core
 from . import workbuddy_models as wb
-from .config import DB_PATH, ENGINE_SPECS, HOME_DIR, resolve_effective_exit_id
+from .config import (
+    DB_PATH,
+    ENGINE_SPECS,
+    HOME_DIR,
+    is_workbuddy_engine,
+    resolve_effective_exit_id,
+    workbuddy_engine_site,
+)
 from .db import HubDatabase
 from .exit_proxy import LocalExitProxyRouter
 from .turn_control import TURN_CTX_FILE_ENV, apply_turn_context_to_env, channel_cli_preference, get_turn_env
@@ -44,7 +52,10 @@ ALIASES = {
     'codex': ('codex', 'openai', '6.2astra', '62astra', 'gpt-6.2-astra', 'astra'),
     'claude': ('claude', 'claude-code', 'anthropic', 'opus', 'sonnet', 'haiku'),
     'agy': ('agy', 'antigravity', 'gemini'), 'droid': ('droid', 'factory'),
-    'kimi': ('kimi',), 'glm': ('glm',), 'workbuddy': ('workbuddy', 'wb'), 'muse': ('muse',),
+    'kimi': ('kimi',), 'glm': ('glm',),
+    'workbuddy': ('workbuddy', 'wb', 'workbuddy-cn', 'workbuddy_cn', 'wb-cn'),
+    'workbuddy_intl': ('workbuddy_intl', 'workbuddy-intl', 'wb-intl', 'wb_intl', 'workbuddy-international'),
+    'muse': ('muse',),
     'pi': ('pi',), 'openclaw': ('openclaw', 'open-claw', 'claw'),
     'deepseek': ('deepseek', 'dsh', 'deepseek-harness'),
 }
@@ -130,6 +141,19 @@ _IS_STANDALONE_CLI = False
 # CLI 剥离环境变量后，当前调用仍通过该快照监控原回合上下文文件。
 _CLI_TURN_CTX_FILE = ''
 _RUNNER_IDENTITY_EXTRA_FIELDS = frozenset({'runner_mode', 'runner_pgid', 'turn_token'})
+_TURN_CONTEXT_ENV_KEYS = (
+    TURN_CTX_FILE_ENV,
+    hub_config.alt_brand_env_key(TURN_CTX_FILE_ENV),
+    'TAILAI_TURN_TOKEN',
+    hub_config.alt_brand_env_key('TAILAI_TURN_TOKEN'),
+)
+
+
+def _strip_turn_context_env(env: dict[str, Any]) -> dict[str, Any]:
+    """剥离父回合上下文路径与令牌，避免非受控子进程继承后误认作当前回合。"""
+    for key in _TURN_CONTEXT_ENV_KEYS:
+        env.pop(key, None)
+    return env
 
 
 class _RunnerIdentity(dict):
@@ -146,7 +170,7 @@ class _RunnerIdentity(dict):
 
 def _read_turn_context_payload(path: str | Path | None = None) -> dict[str, Any] | None:
     """读取原始回合上下文；文件缺失或短时写入竞态由调用方决定是否宽容。"""
-    raw_path = str(path or os.environ.get(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or '').strip()
+    raw_path = str(path or hub_config.get_env(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or '').strip()
     if not raw_path:
         return None
     try:
@@ -159,8 +183,8 @@ def _read_turn_context_payload(path: str | Path | None = None) -> dict[str, Any]
 def _current_turn_token() -> str:
     """每次合并读取当前回合令牌，避免把某一回合的令牌缓存到后续回合。"""
     payload = _read_turn_context_payload()
-    context_token = str((payload or {}).get('TAILAI_TURN_TOKEN') or '').strip()
-    env_token = str(os.environ.get('TAILAI_TURN_TOKEN') or '').strip()
+    context_token = str((payload or {}).get('CREWDECK_TURN_TOKEN') or (payload or {}).get('TAILAI_TURN_TOKEN') or '').strip()
+    env_token = str(hub_config.get_env('TAILAI_TURN_TOKEN') or '').strip()
     return context_token or env_token
 
 
@@ -350,7 +374,13 @@ def clamp_delegate_max_parallel(value) -> int:
         return 4
     if level <= 1:
         return 1
-    return 2 if level == 2 else 4
+    if level == 2:
+        return 2
+    if level <= 4:
+        return 4
+    if level <= 6:
+        return 6
+    return 8
 
 
 def clamp_lock_wait_sec(value) -> int:
@@ -388,6 +418,9 @@ ADVISOR_RUNTIME_LIMITS = {'advisor_gate_limit': (1, 10), 'advisor_breaker_pct': 
 # max(SUBAGENT_NUDGE_MIN_SEC, 单步超时×SUBAGENT_NUDGE_RATIO) 推导，最多提醒 SUBAGENT_MAX_STALL_NUDGES 次。
 SUBAGENT_NUDGE_MIN_SEC = 240.0
 SUBAGENT_NUDGE_RATIO = 1.5
+# 瞬时 429 频率/并发限流的短退避重试：单号场景最多重试 2 次，最大退避 25 秒（单测可 monkeypatch）。
+RATE_LIMIT_MAX_WAIT_RETRIES = 2
+RATE_LIMIT_MAX_BACKOFF_SEC = 25.0
 SUBAGENT_MAX_STALL_NUDGES = 2
 
 
@@ -617,6 +650,17 @@ def resolve_lock_wait_sec(db=None, lock_wait_sec=None) -> int:
     return clamp_lock_wait_sec(lock_wait_sec)
 
 
+def resolve_account_max_concurrency(db=None, max_concurrency=None) -> int:
+    """按 显式参数 > 数据库实时 ui_prefs > 环境变量 > 出厂默认 2 解析单号并发上限。"""
+    if max_concurrency is None:
+        with _settings_db(db) as settings:
+            prefs = (settings.get_setting('ui_prefs') or {}) if settings else {}
+            max_concurrency = _resolve_pref_then_env(
+                prefs.get('subagent_account_max_concurrency'),
+                'TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY')
+    return ac.clamp_account_max_concurrency(max_concurrency)
+
+
 def delegate_parallel_strategy(max_parallel, paths_option='--allowed-paths') -> str:
     level = clamp_delegate_max_parallel(max_parallel)
     if level == 1:
@@ -625,7 +669,7 @@ def delegate_parallel_strategy(max_parallel, paths_option='--allowed-paths') -> 
         return ('并行策略：适度并行（任务可拆为独立子模块时，优先拆成最多 2 个子代理并行执行；'
                 f'只读排查与互不重叠的修改可并发派单，写任务必须通过 {paths_option} 精确指定互不重叠的文件/目录，'
                 '公共构建产物或 README 等汇总文件留到最后单步收口）。')
-    return ('并行策略：积极并行（能拆成独立子任务就尽量拆开并行，最多同时派 4 个子代理；'
+    return (f'并行策略：{level} 路并行（能拆成独立子任务就尽量拆开并行，最多同时派 {level} 个子代理；'
             f'只读排查与互不重叠的修改优先并发派单，每个写任务必须通过 {paths_option} 精确指定互不重叠的文件/目录，'
             '公共构建产物或 README 等汇总文件留到最后单步收口，避免撞锁）。')
 
@@ -642,6 +686,52 @@ def resolve_account(db, engine, account, *, allow_initial_default=False):
     if matches:
         raise ValueError('该引擎存在同名账号，请指定账号 ID')
     raise ValueError('该引擎下找不到指定的子代理账号')
+
+
+def _workbuddy_account_site(db, account: str) -> str:
+    """解析 WorkBuddy 账号所属站点：优先槽位记录，其次本地授权识别。"""
+    if not account:
+        return ''
+    try:
+        site = ea.account_site(db, 'workbuddy', account)
+        if site in ea.SITES:
+            return str(site)
+    except Exception:
+        pass
+    try:
+        target_home = ea.home('workbuddy', account, ea._default_home('workbuddy'))
+        auth = usage_core.inspect_workbuddy_local_auth(target_home)
+        if auth.get('logged_in') is True and auth.get('site') in ea.SITES:
+            return str(auth['site'])
+    except Exception:
+        pass
+    return ''
+
+
+def _resolve_workbuddy_site_account(db, account: str, model: str, *, explicit: bool = False,
+                                    locked: bool = False, engine: str = 'workbuddy') -> str:
+    """按模型站点归属校验或选择同站 WorkBuddy 账号，禁止跨站模型与账号配对。"""
+    model_site = ea.workbuddy_model_site(db, model) if db is not None else ''
+    expected_site = workbuddy_engine_site(engine)
+    if engine == 'workbuddy_intl' and model_site == 'China':
+        raise ValueError(f'模型 {model} 仅限 WorkBuddy 国内版使用，不能在 WorkBuddy 国际版中调用')
+    if model_site not in ea.SITES:
+        return account
+    current_site = _workbuddy_account_site(db, account) if account else ''
+    if not account:
+        if expected_site and model_site != expected_site and engine == 'workbuddy_intl':
+            raise ValueError(f'模型 {model} 属于{model_site}，与引擎 {engine} 不匹配')
+        same = ea.active_for_site(db, engine, model_site) if db is not None else ''
+        return same or account
+    if current_site == model_site:
+        return account
+    if not explicit and not locked and engine == 'workbuddy':
+        same = ea.active_for_site(db, 'workbuddy', model_site) if db is not None else ''
+        if same:
+            return same
+    if current_site in ea.SITES:
+        raise ValueError(f'模型 {model} 属于{model_site}，与 WorkBuddy 账号站点 {current_site} 不匹配')
+    return account
 
 
 def _is_other_engine_account_id(db, target_engine: str, account: str) -> bool:
@@ -694,7 +784,7 @@ def _channel_binding(db, provider_id, model, account):
             raise ValueError('该渠道存在同名账号，请指定账号 ID')
         raise ValueError('该渠道下找不到指定的子代理账号')
     preferred = channel_cli_preference(provider['protocol'], model or provider['default_model'])
-    if model.startswith('custom:TailAI-Gateway-'):
+    if model.startswith(('custom:TailAI-Gateway-', 'custom:CrewDeck-Gateway-')):
         preferred = 'droid'
     elif model.startswith('tailai_gateway/'):
         preferred = 'pi'
@@ -815,6 +905,14 @@ def resolve_default_subagent_config(db: HubDatabase | None = None, *, harness: s
             resolved_account = _resolve_gateway_model_account(settings, engine, config['model'], current_account)
             if resolved_account:
                 config['account'] = resolved_account
+        if is_workbuddy_engine(engine):
+            chosen_account = _resolve_workbuddy_site_account(
+                settings, chosen_account, config.get('model', ''),
+                explicit=bool(account), locked=bool(locked_account), engine=engine)
+            # 若用户在旧 workbuddy 入口下传了国际站专属模型并解析到国际账号，同步切到 workbuddy_intl 视图校验。
+            if engine == 'workbuddy' and chosen_account and _workbuddy_account_site(settings, chosen_account) == 'International':
+                config['harness'] = 'workbuddy_intl'
+                engine = 'workbuddy_intl'
         if chosen_account:
             if not account and chosen_account == ea.DEFAULT:
                 chosen_account = gb.canonical_account(settings, engine, chosen_account)
@@ -850,13 +948,53 @@ def _schedule_snapshot_prune(snap_root) -> None:
 
 
 _TASK_KINDS = ('implement', 'review', 'debug')
-# 直连出口默认值：配置模块可定义 DEFAULT_DIRECT_EXIT_ID 覆盖，未定义时使用通用直连标识。
+# 直连出口默认值：配置模块可定义 DEFAULT_DIRECT_EXIT_ID 覆盖，未定义时保持历史 direct。
 _DIRECT_EXIT_FALLBACK = 'direct'
 
 
 def _default_direct_exit() -> str:
     """读取配置模块的直连出口常量，缺省回落到 direct。"""
     return str(getattr(hub_config, 'DEFAULT_DIRECT_EXIT_ID', _DIRECT_EXIT_FALLBACK) or _DIRECT_EXIT_FALLBACK)
+
+
+def _parent_explicit_exit(db_obj, thread_id: str, engine: str) -> str:
+    """读取父会话显式选择的非 auto 出口；仅同工具子代理继承。"""
+    if db_obj is None or not str(thread_id or '').strip():
+        return ''
+    try:
+        thread = db_obj.get_thread(str(thread_id))
+    except Exception:
+        return ''
+    if not isinstance(thread, dict):
+        return ''
+    parent_engine = str(thread.get('preferred_engine') or '').strip()
+    if not parent_engine or parent_engine != engine:
+        return ''
+    choice = str(thread.get('preferred_exit') or '').strip()
+    if not choice or choice == 'auto':
+        return ''
+    resolved = resolve_effective_exit_id(choice, parent_engine)
+    return resolved if resolved and resolved != 'auto' else ''
+
+
+def _resolve_subagent_exit(db_obj, engine: str, gateway, local_provider, thread_id: str) -> str:
+    """严格按本机直连、渠道出口、账号固定出口、临时出口、引擎默认顺序解析。"""
+    provider = gateway or local_provider
+    if provider:
+        # 本机网关直连必须高于渠道配置出口；远程渠道再优先于账号固定出口与临时出口。
+        if gb.local_gateway(db_obj, engine, provider):
+            return _default_direct_exit()
+        return gb.resolve_exit_detail(db_obj, engine, 'auto', provider=provider)['exit_id']
+    if db_obj is not None and gb.local_gateway(db_obj, engine, None):
+        return _default_direct_exit()
+    # 所有原生引擎统一优先消费账号固定出口，再继承父会话临时出口。
+    fixed_exit = gb.resolve_account_fixed_exit(db_obj, engine)
+    if fixed_exit:
+        return fixed_exit
+    inherited = _parent_explicit_exit(db_obj, thread_id, engine)
+    if inherited:
+        return inherited
+    return resolve_effective_exit_id('auto', engine)
 
 
 _ESCALATE_ORDER = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
@@ -882,12 +1020,12 @@ def resolve_model_efforts(engine: str, model: str = '', *, db=None, account: str
             return gb.gateway_model_efforts(eng, raw_mod, row.get('protocol') or 'openai')
     if eng == 'pi' and mod:
         return pmc.pi_model_efforts(mod)
-    if eng == 'workbuddy' and mod:
-        spec = ENGINE_SPECS.get('workbuddy') or {}
+    if is_workbuddy_engine(eng) and mod:
+        spec = ENGINE_SPECS.get(eng) or ENGINE_SPECS.get('workbuddy') or {}
         binary = spec.get('binary') or ''
         try:
-            acct = str(account or '').strip() or (ea.active(db, 'workbuddy') if db is not None else ea.DEFAULT)
-            home = ea.home('workbuddy', acct, ea._default_home('workbuddy'))
+            acct = str(account or '').strip() or (ea.active(db, eng) if db is not None else ea.DEFAULT)
+            home = ea.home(eng, acct, ea._default_home(eng))
             wb_efforts = wb.model_efforts(home, binary, mod)
             if wb_efforts is not None:
                 return list(wb_efforts)
@@ -976,7 +1114,7 @@ def resolve_agy_native_orchestrator(main_engine: str, main_model: str, sub_engin
             or str(main_engine or '').strip().lower() != engine
             or str(sub_engine or '').strip().lower() != engine):
         return ''
-    if re.search(r'(?:^|\s)@sub:\S+|\btailai-subagent\b', str(prompt_text or ''), re.IGNORECASE):
+    if re.search(r'(?:^|\s)@sub:\S+|\b(?:crewdeck|tailai)-subagent\b', str(prompt_text or ''), re.IGNORECASE):
         return ''
     main_account = str(main_account or '').strip()
     sub_account = str(sub_account or '').strip()
@@ -1136,8 +1274,120 @@ def inspect_run_diff(db, run_id, path='', workspace_dir=None):
     return run.get('diff_excerpt') or '本轮没有可查看的差异'
 
 
+def resolve_subagent_display_info(run_id: str, thread_id: str = '', *, db=None) -> dict:
+    """安全解析子代理所属对话标题与前端同款兄弟编号。"""
+    result = dict(thread_id=str(thread_id or ''), thread_title='', subagent_index=None)
+    run_id = str(run_id or '').strip()
+    if not run_id:
+        return result
+    try:
+        with _settings_db(db) as settings:
+            if settings is None:
+                return result
+            try:
+                run = settings.get_subagent_run(run_id)
+            except Exception:
+                run = None
+            if isinstance(run, dict):
+                result['thread_id'] = str(run.get('thread_id') or result['thread_id'])
+            tid = result['thread_id']
+            if tid:
+                try:
+                    thread = settings.get_thread(tid)
+                except Exception:
+                    thread = None
+                if isinstance(thread, dict):
+                    result['thread_title'] = str(thread.get('title') or '').strip()
+            if isinstance(run, dict) and tid and run.get('message_id'):
+                try:
+                    runs = settings.list_subagent_runs_for_message(tid, int(run['message_id']))
+                except Exception:
+                    runs = []
+                parent_id = str(run.get('parent_run_id') or '')
+                siblings = [item for item in runs if isinstance(item, dict)
+                            and str(item.get('parent_run_id') or '') == parent_id]
+                for index, item in enumerate(siblings, 1):
+                    if str(item.get('id') or '') == run_id:
+                        result['subagent_index'] = index
+                        break
+    except Exception:
+        # 归属解析失败只能降级展示，绝不能阻断持锁/排队主链路。
+        pass
+    return result
+
+
+def enrich_lock_conflicts(conflicts: list[dict], *, db=None) -> list[dict]:
+    """为旧锁或缺少归属的冲突记录实时补齐对话标题、子代理编号与标签。"""
+    enriched = []
+    try:
+        with _settings_db(db) as settings:
+            for original in conflicts:
+                lock = dict(original)
+                thread_title_missing = not str(lock.get('thread_title') or '').strip()
+                index = lock.get('subagent_index')
+                index_missing = (lock.get('holder_kind') != 'main_turn'
+                                 and not (type(index) is int and index > 0))
+                info = dict(thread_id='', thread_title='', subagent_index=None)
+                if settings is not None and (thread_title_missing or index_missing):
+                    info = resolve_subagent_display_info(
+                        str(lock.get('run_id') or ''), str(lock.get('thread_id') or ''), db=settings)
+                if info.get('thread_id') and not lock.get('thread_id'):
+                    lock['thread_id'] = info['thread_id']
+                if thread_title_missing:
+                    if info.get('thread_title'):
+                        lock['thread_title'] = info['thread_title']
+                    elif lock.get('title'):
+                        lock['thread_title'] = lock['title']
+                if index_missing and info.get('subagent_index') is not None:
+                    lock['subagent_index'] = info['subagent_index']
+                if (thread_title_missing and lock.get('thread_title')) or (
+                        index_missing and info.get('subagent_index') is not None) or not lock.get('holder_label'):
+                    lock['holder_label'] = snap_mod.format_lock_holder_label(lock)
+                enriched.append(lock)
+    except Exception:
+        return [dict(lock) for lock in conflicts]
+    return enriched
+
+
 def _storage_root(kind, db, workspace_dir):
     return snap_mod.default_storage_root(kind, db, workspace_dir)
+
+
+def collect_workspace_lock_ignore_run_ids(workspace_dir: str, lock_root=None, *, run_id: str = '',
+                                               thread_id: str = '', parent_run_id: str = '', depth: int = 0,
+                                               locks: list[dict] | None = None, child_pid: int | None = None,
+                                               trust_parent_lock: bool = False) -> set[str]:
+    """复用子代理排队时的祖先锁排除规则，供实时冲突查询保持同一口径。"""
+    ignored = {str(run_id)} if run_id else set()
+    if snap_mod is None:
+        return ignored
+    if locks is None:
+        try:
+            locks = snap_mod.inspect_workspace_lock_conflicts(workspace_dir, lock_root)
+        except Exception:
+            locks = []
+
+    def is_ancestor(pid) -> bool:
+        if child_pid is None:
+            return snap_mod._is_ancestor_pid(pid)
+        return snap_mod._is_ancestor_pid(pid, child_pid=child_pid)
+
+    parent_id = str(parent_run_id or '')
+    if depth == 1 and parent_id:
+        for lock in locks:
+            if (str(lock.get('run_id') or '') == parent_id
+                    and (trust_parent_lock or is_ancestor(lock.get('pid')))):
+                ignored.add(parent_id)
+                break
+    tid = str(thread_id or '')
+    if tid:
+        for lock in locks:
+            lock_run_id = str(lock.get('run_id') or '')
+            if (lock_run_id and lock.get('holder_kind') == 'main_turn'
+                    and str(lock.get('thread_id') or '') == tid
+                    and is_ancestor(lock.get('pid'))):
+                ignored.add(lock_run_id)
+    return ignored
 
 
 def _is_conflict_holder_actively_running(lock: dict, db, *, current_run_id: str = '') -> bool:
@@ -1160,10 +1410,27 @@ def _is_conflict_holder_actively_running(lock: dict, db, *, current_run_id: str 
     return False
 
 
+def _notify_queue_wait(callback, holders, overlaps, lock_wait):
+    if callback is None:
+        return
+    try:
+        signature = inspect.signature(callback)
+    except (TypeError, ValueError):
+        callback(holders, overlaps, lock_wait)
+        return
+    try:
+        signature.bind(holders, overlaps, lock_wait)
+    except TypeError:
+        callback(holders, overlaps)
+    else:
+        callback(holders, overlaps, lock_wait)
+
+
 async def _queue_workspace_write_lock(stack, workspace_dir, run_id, lock_root, allowed_paths,
                                       timeout_sec, is_cancelled, on_queue, *, ignore_run_ids=None,
                                       lock_wait_sec: float | None = None, db=None, thread_id: str = '',
                                       holder_kind: str = 'subagent', title: str = '',
+                                      thread_title: str = '', subagent_index: int | None = None,
                                       bypass_event: asyncio.Event | None = None):
     # 仅当调用方未解析出锁等待预算时才读环境变量兜底；显式参数与数据库偏好不得被陈旧环境变量覆盖。
     # 环境变量兜底保留 0.95 等合法非负浮点短秒数（供单测注入）；非法、非有限或负值文本回落整数夹取（30~300）。
@@ -1181,6 +1448,13 @@ async def _queue_workspace_write_lock(stack, workspace_dir, run_id, lock_root, a
         raise ValueError('工作区写锁等待上限必须为非负有限秒数') from exc
     if not math.isfinite(queue_budget) or queue_budget < 0:
         raise ValueError('工作区写锁等待上限必须为非负有限秒数')
+    if not thread_title or (holder_kind != 'main_turn' and subagent_index is None):
+        display_info = resolve_subagent_display_info(run_id, thread_id, db=db)
+        thread_id = str(display_info.get('thread_id') or thread_id or '')
+        thread_title = str(display_info.get('thread_title') or thread_title or '')
+        if subagent_index is None:
+            subagent_index = display_info.get('subagent_index')
+        title = str(title or thread_title or '')
     queued_at = None
     effective_budget = queue_budget
     # 活跃持锁者最多续等到 30 分钟，避免永久等待，也避免原预算到时炸醒主审。
@@ -1197,22 +1471,25 @@ async def _queue_workspace_write_lock(stack, workspace_dir, run_id, lock_root, a
             conflicts = snap_mod.inspect_workspace_lock_conflicts(workspace_dir, lock_root,
                 target_paths=allowed_paths, ignore_run_ids=ignore_run_ids)
             if conflicts:
+                conflicts = enrich_lock_conflicts(conflicts, db=db)
                 holders, overlaps = snap_mod.format_lock_conflict_summary(conflicts)
+                lock_wait = snap_mod.build_lock_wait_payload(conflicts)
                 if (queue_budget > 0 and waited < max_alive_budget
                         and all(_is_conflict_holder_actively_running(lock, db, current_run_id=run_id)
                                 for lock in conflicts)):
                     effective_budget = min(max_alive_budget, waited + max(queue_budget, 30.0))
-                    on_queue(holders, overlaps)
+                    _notify_queue_wait(on_queue, holders, overlaps, lock_wait)
                     skip_queue_notice = True
                 else:
-                    raise ValueError(f'等待工作区写锁超时（已等 {int(waited)}s，持锁任务：{holders}，重叠路径：{overlaps}）；建议用 --allowed-paths 精确到具体文件')
+                    raise ValueError(f'等待工作区写锁超时（已等 {int(waited)}s，持锁任务：{holders}）；建议用 --allowed-paths 精确到具体文件')
             else:
                 # 前序锁刚好释放：直接向下获锁，不能 continue，否则静止时钟会形成忙循环。
                 effective_budget = max(effective_budget, waited + 0.2)
         try:
             stack.enter_context(snap_mod.acquire_workspace_write_lock(
                 workspace_dir, run_id, lock_root, allowed_paths=allowed_paths, ignore_run_ids=ignore_run_ids,
-                thread_id=str(thread_id or ''), holder_kind=holder_kind, title=title))
+                thread_id=str(thread_id or ''), holder_kind=holder_kind, title=title,
+                thread_title=thread_title, subagent_index=subagent_index))
         except ValueError as exc:
             if snap_mod._BUSY not in str(exc):
                 raise
@@ -1225,8 +1502,10 @@ async def _queue_workspace_write_lock(stack, workspace_dir, run_id, lock_root, a
         if not skip_queue_notice:
             conflicts = snap_mod.inspect_workspace_lock_conflicts(workspace_dir, lock_root,
                 target_paths=allowed_paths, ignore_run_ids=ignore_run_ids)
+            conflicts = enrich_lock_conflicts(conflicts, db=db)
             holders, overlaps = snap_mod.format_lock_conflict_summary(conflicts)
-            on_queue(holders, overlaps)
+            lock_wait = snap_mod.build_lock_wait_payload(conflicts)
+            _notify_queue_wait(on_queue, holders, overlaps, lock_wait)
         else:
             skip_queue_notice = False
         retry_at = min(queued_at + effective_budget, time.monotonic() + .5)
@@ -1480,7 +1759,7 @@ class _UpstreamGuard:
     def __init__(self, thread_id: str = '', message_id: int | None = None, run_id: str = '', *,
                  origin_turn_ctx_file: str = '', expected_turn_token: str = '', db=None):
         self.origin_turn_ctx_file = str(
-            origin_turn_ctx_file or os.environ.get(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or ''
+            origin_turn_ctx_file or hub_config.get_env(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or ''
         ).strip()
         payload = _read_turn_context_payload(self.origin_turn_ctx_file) if self.origin_turn_ctx_file else None
         payload = payload or {}
@@ -1499,7 +1778,7 @@ class _UpstreamGuard:
         # 建记录前只检查消息；成功落库后才允许数据库检查真实 run 的存在与终态。
         self.record_persisted = False
         self.expected_turn_token = str(
-            expected_turn_token or payload.get('TAILAI_TURN_TOKEN') or os.environ.get('TAILAI_TURN_TOKEN') or ''
+            expected_turn_token or payload.get('CREWDECK_TURN_TOKEN') or payload.get('TAILAI_TURN_TOKEN') or hub_config.get_env('TAILAI_TURN_TOKEN') or ''
         ).strip()
         self.db = db
 
@@ -1865,14 +2144,10 @@ def list_available_harnesses(db: HubDatabase | None = None) -> list[dict[str, An
                     logged = False
             binary = spec['binary']
             if engine == 'glm' and db:
-                logged = cli.get_glm_config(db)['has_key']
+                logged = bool(gb.binding(db, engine)) or cli.get_glm_config(db)['has_key']
             elif engine == 'kimi':
                 info = cli.inspect_kimi_local_auth(home, db)
-                logged = info['logged_in']
-            elif engine == 'workbuddy':
-                logged = cli.inspect_workbuddy_local_auth(home)['logged_in']
-            elif engine == 'muse':
-                logged = any((home / name).is_file() for name in ('.muse/auth.json', '.config/muse/auth.json'))
+                logged = bool(gb.binding(db, engine)) or info['logged_in']
             group = ea.accounts(db, engine)
             bound = gb.bindings(db).get(engine, {})
             active = ea.active(db, engine)
@@ -2034,6 +2309,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         resume_run_id: str = '', task_kind: str = 'implement', allowed_paths: list[str] | str | None = None,
         read_only: bool = False, routing_reason: str = '', account: str = '',
         lock_wait_sec: float | None = None, delegate_max_parallel: int | None = None,
+        account_max_concurrency: int | None = None,
         # 显式账号标记：None 表示由本函数按 account 是否为空自行推断，_main() 可显式覆盖
         explicit_account: bool | None = None, handoff: str = '',
         # continuation 保留兼容；verify_rework 表示子代理侧验收未通过后的原地整改，不占主审打回轮次但允许升档
@@ -2232,6 +2508,10 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     account_switches: list[dict[str, Any]] = []
     # 全渠道账号耗尽强停机信号：置位后由 persist() 落库并在最终报告回显，交由用户决定是否切换渠道。
     all_accounts_exhausted = False
+    # 跨进程账号并发槽位租约与瞬时 429 短退避计数：主 try/finally 保证任何退出路径都释放租约。
+    slot_lease = None
+    rate_limit_wait_retries = 0
+    account_slot_metrics: dict[str, Any] = {}
     tried_accounts: set[str] = set()
     requested_model = model
     stderr_text = ''
@@ -2343,6 +2623,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     fields['model'] = effective_model
                 fields.update(thinking=acc.thinking, tool_events=acc.tool_events, content=acc.content,
                               tool_count=len(acc.tool_events), duration_ms=int((time.monotonic()-start)*1000))
+                # 记录始终以当前真实生效出口落库，切号/继承父会话后避免保留初始默认值。
+                fields.setdefault('exit_id', exit_id)
                 used = bool(acc.api_steps or acc.input_tokens or acc.output_tokens or acc.cost_usd
                             or acc.content or acc.thinking or acc.tool_events)
                 if used or gateway or local_provider:
@@ -2355,6 +2637,9 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         ('input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd')})
                 # 遥测会重建 stage_metrics，随后补回运行标识，确保多次 persist 不会丢失。
                 fields.setdefault('stage_metrics', {}).update(_current_runner_identity())
+                if account_slot_metrics:
+                    # 账号均衡/排队指标同样在遥测重建后补回，供前端与日志展示。
+                    fields.setdefault('stage_metrics', {}).update(account_slot_metrics)
                 # 每次落库都刷新当前生效账号，切号后自动覆盖为新账号；不改动网关/本地渠道的计费字段。
                 acct_id, acct_label = _resolve_run_account_meta(store or db, engine, account, gateway)
                 if acct_id or acct_label:
@@ -2425,13 +2710,127 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             if on_progress:
                 on_progress(dict(harness_name=name, tool_count=count, run_id=run_id))
 
-    def queued(holders, overlaps):
+    def queued(holders, overlaps, lock_wait=None):
         nonlocal routing_reason
-        routing_reason = f'{base_routing_reason}｜排队等锁：等待 {holders} 释放（{overlaps}）'.lstrip('｜')
+        routing_reason = f'{base_routing_reason}｜排队等锁：等待 {holders} 释放'.lstrip('｜')
         persist(routing_reason=routing_reason)
         if on_progress:
-            on_progress(dict(harness_name=name, tool_count=len(acc.tool_events), run_id=run_id,
-                             status='queued', routing_reason=routing_reason))
+            on_progress(dict(type='subagent_queue_waiting', harness_name=name,
+                             tool_count=len(acc.tool_events), run_id=run_id,
+                             status='queued', routing_reason=routing_reason,
+                             lock_wait=lock_wait or snap_mod.build_lock_wait_payload([])))
+
+    def _release_account_slot():
+        """幂等释放当前账号并发槽位，任何异常都不影响主流程收尾。"""
+        nonlocal slot_lease
+        lease = slot_lease
+        slot_lease = None
+        if lease is not None:
+            try:
+                lease.release()
+            except Exception:
+                pass
+
+    async def _ensure_account_slot():
+        """获取账号并发槽位；允许自动切号时按在跑数均衡打散，否则固定当前账号排队削峰。"""
+        nonlocal slot_lease, account, gateway, local_provider, raw_model, model
+        nonlocal executor, name, exit_id, billing_provider, local
+        if slot_lease is not None:
+            return True
+        if engine not in af.ENGINE_SPECS or not account:
+            return True
+        db_handle = store or db
+        max_per_account = resolve_account_max_concurrency(db_handle, account_max_concurrency)
+        balance_allowed = bool(
+            allow_auto_switch and not explicit_account
+            and not account_locked and not resume_account_locked
+        )
+        prefer = account
+
+        def candidate_accounts():
+            if balance_allowed:
+                try:
+                    rows = af.list_eligible_accounts(
+                        db_handle, engine, prefer, requested_model,
+                        exclude_accounts={aid for aid in tried_accounts if aid != prefer},
+                        include_current=True)
+                except Exception:
+                    rows = []
+                ids = [str(row.get('account_id') or '') for row in rows
+                       if isinstance(row, dict) and row.get('account_id')]
+                if ids:
+                    return ids
+            return [prefer]
+
+        def on_wait(waited_sec, inflight_map, limit):
+            candidates_now = candidate_accounts()
+            current = max((int((inflight_map or {}).get(aid, 0) or 0) for aid in candidates_now), default=0)
+            cap = int(limit) if limit and int(limit) > 0 else current
+            hint = f'账号并发已达上限（{current}/{cap}），正在排队等待空闲槽位…'
+            account_slot_metrics['account_queue_waiting'] = True
+            account_slot_metrics['account_queue_hint'] = hint
+            persist()
+            if on_progress:
+                with contextlib.suppress(Exception):
+                    on_progress(dict(harness_name=name, tool_count=len(acc.tool_events),
+                                     run_id=run_id, status='queued', account_queue_hint=hint))
+
+        effective_wait = (float(lock_wait_sec) if lock_wait_sec is not None
+                          else float(resolve_lock_wait_sec(db_handle)))
+        lease = await ac.async_acquire_account_slot_with_queue(
+            engine,
+            candidate_accounts,
+            max_per_account=max_per_account,
+            prefer_account=prefer,
+            run_id=run_id,
+            model=requested_model,
+            wait_timeout_sec=effective_wait,
+            db=db_handle,
+            is_cancelled=execution_cancelled,
+            on_wait=on_wait,
+        )
+        if lease is None:
+            return False
+        slot_lease = lease
+        account_slot_metrics.pop('account_queue_waiting', None)
+        account_slot_metrics.pop('account_queue_hint', None)
+        if lease.account_id and lease.account_id != account:
+            # 仅在本次运行内临时切换账号，严禁修改全局 active 账号。
+            account = lease.account_id
+            tried_accounts.add(account)
+            with ea.bound(db, engine, account):
+                gateway = gb.provider_for_engine(db, engine)
+                local_provider = None
+                raw_model = ''
+                name = ENGINE_SPECS.get(engine, {}).get('name', engine)
+                executor = 'native-cli'
+                if gateway:
+                    raw_model = gb.resolve_raw_model(db, engine, requested_model)
+                    model = gb.cli_model(engine, gb.binding(db, engine), raw_model)
+                    executor = f'{engine}-cli'
+                    acc.gateway_billing = gb.billing_fields(db, engine, gateway, raw_model)
+                    acc.gateway_multiplier = gateway['cost_multiplier']
+                    name = f"{name}（{gb.binding(db, engine)['name']}）"
+                else:
+                    local_provider = gb.local_provider_for_default(db, engine)
+                    if local_provider:
+                        raw_model = requested_model or local_provider['local_model']
+                        acc.gateway_billing = gb.local_billing_fields(db, engine, local_provider, raw_model)
+                        acc.gateway_multiplier = local_provider['cost_multiplier']
+                exit_id = _resolve_subagent_exit(db, engine, gateway, local_provider, thread_id)
+                billing_provider = gateway or local_provider
+                local = gb.local_gateway(db, engine, billing_provider)
+                if local:
+                    exit_id = direct_exit
+        acct_id, acct_label = _resolve_run_account_meta(db_handle, engine, account, gateway)
+        account_slot_metrics.update(
+            account_id=acct_id or account,
+            account_label=acct_label or '',
+            account_balance_mode=str(lease.mode or 'primary'),
+            account_queue_wait_ms=int(lease.waited_sec * 1000),
+        )
+        persist()
+        return True
 
     def execution_remaining():
         remaining = exec_started + exec_budget - time.monotonic()
@@ -2466,6 +2865,9 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 return upstream_cancelled_result()
             if engine in ALIASES:
                 account = account or ea.active(db, engine)
+                if is_workbuddy_engine(engine):
+                    account = _resolve_workbuddy_site_account(
+                        db, account, model, explicit=explicit_account, locked=account_locked, engine=engine)
                 if not explicit_account and not resume_account_locked and account == ea.DEFAULT:
                     account = gb.canonical_account(db, engine, account)
                 if not explicit_account and not resume_account_locked and not account_locked:
@@ -2490,32 +2892,25 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         acc.gateway_multiplier = local_provider['cost_multiplier']
             if snap_mod and mode == 'auto':
                 lock_root = _storage_root('subagent_locks', db, workspace_dir)
-                ignore_run_ids = set()
+                locks = snap_mod.inspect_workspace_lock_conflicts(workspace_dir, lock_root)
+                ignore_run_ids = collect_workspace_lock_ignore_run_ids(
+                    workspace_dir, lock_root, thread_id=thread_id,
+                    parent_run_id=parent_run_id, depth=depth, locks=locks)
                 if depth == 1 and parent_run_id:
                     # 即使白名单不重叠也要校验父锁；只跳过祖先锁，子任务仍单独持锁。
-                    for lock in snap_mod.inspect_workspace_lock_conflicts(workspace_dir, lock_root):
-                        if lock['run_id'] != parent_run_id:
-                            continue
-                        if not snap_mod._is_ancestor_pid(lock['pid']):
+                    parent_lock = next((lock for lock in locks
+                                        if str(lock.get('run_id') or '') == str(parent_run_id)), None)
+                    if parent_lock is not None:
+                        if not snap_mod._is_ancestor_pid(parent_lock.get('pid')):
                             raise ValueError('父任务写锁不属于存活的祖先进程，已拒绝等待')
-                        parent_paths = lock['allowed_paths']
+                        parent_paths = parent_lock['allowed_paths']
                         if not allowed_list:
                             allowed_list = list(parent_paths)
                         elif not all(snap_mod.is_path_allowed(path, parent_paths) for path in allowed_list):
                             error = '子任务白名单超出父任务的允许修改路径'
                             return {'ok': False, 'error': error}
-                        ignore_run_ids = {parent_run_id}
-                if str(thread_id or '').strip():
-                    # 同会话父主对话锁属于当前子进程的祖先进程时，不阻塞其派生的子代理。
-                    for lock in snap_mod.inspect_workspace_lock_conflicts(workspace_dir, lock_root):
-                        if (lock.get('holder_kind') == 'main_turn'
-                                and lock.get('thread_id') == str(thread_id)
-                                and lock.get('run_id')
-                                and snap_mod._is_ancestor_pid(lock.get('pid'))):
-                            ignore_run_ids.add(lock['run_id'])
-            if gateway:
-                exit_id = gb.effective_exit(db, engine, provider=gateway)
-            local = gb.local_gateway(db, engine, gateway)
+            exit_id = _resolve_subagent_exit(db, engine, gateway, local_provider, thread_id)
+            local = gb.local_gateway(db, engine, gateway or local_provider)
             if local:
                 exit_id = direct_exit
         finally:
@@ -2572,20 +2967,25 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         acc.gateway_billing = gb.billing_fields(db, engine, gateway, raw_model)
                         acc.gateway_multiplier = gateway['cost_multiplier']
                         name = f"{name}（{gb.binding(db, engine)['name']}）"
-                        exit_id = gb.effective_exit(db, engine, provider=gateway)
                     else:
                         local_provider = gb.local_provider_for_default(db, engine)
                         if local_provider:
                             raw_model = requested_model or local_provider['local_model']
                             acc.gateway_billing = gb.local_billing_fields(db, engine, local_provider, raw_model)
                             acc.gateway_multiplier = local_provider['cost_multiplier']
-                        exit_id = resolve_effective_exit_id('auto', engine)
-                    local = gb.local_gateway(db, engine, gateway)
+                    exit_id = _resolve_subagent_exit(db, engine, gateway, local_provider, thread_id)
+                    local = gb.local_gateway(db, engine, gateway or local_provider)
                     if local:
                         exit_id = direct_exit
                     billing_provider = gateway or local_provider
                 tried_accounts.add(account)
-                persist(routing_reason=routing_reason)
+                persist(routing_reason=routing_reason, exit_id=exit_id)
+
+        if engine in af.ENGINE_SPECS and account:
+            # 预检之后、拉起 CLI 子进程之前占用账号并发槽位；允许自动切号时按在跑数均衡打散。
+            if not await _ensure_account_slot():
+                error = '子任务已取消'
+                return upstream_cancelled_result()
 
         def check_budget(*, live=False):
             if billing_provider:
@@ -2613,12 +3013,15 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 payload = _read_turn_context_payload(origin_turn_ctx_file) or {}
                 upstream_guard.expected_turn_token = str(payload.get('TAILAI_TURN_TOKEN') or '').strip()
         apply_turn_context_to_env(base_env)
-        base_env.pop(TURN_CTX_FILE_ENV, None)
+        _strip_turn_context_env(base_env)
         base_env['TAILAI_DELEGATE_MAX_PARALLEL'] = str(delegate_max_parallel)
+        base_env['TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY'] = str(
+            resolve_account_max_concurrency(store or db, account_max_concurrency))
         if not base_env.get('TAILAI_SUBAGENT_LOCK_WAIT_SEC', '').strip():
             # lock_wait_sec 为 None（未显式传参且库偏好未设置）时按「库偏好 > 环境变量 > 默认 180」补齐子进程兜底值。
             base_env['TAILAI_SUBAGENT_LOCK_WAIT_SEC'] = str(lock_wait_sec) if lock_wait_sec is not None \
                 else str(resolve_lock_wait_sec(store or db))
+        hub_config.ensure_dual_env(base_env)
         exec_budget = max(15.0, min(float(timeout_sec), 1800.0))
         if snap_mod:
             if mode == 'auto':
@@ -2677,6 +3080,10 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         # 同渠道内最多切 8 次号，实际次数受候选账号数限制。
         last_upstream_check_at = time.monotonic()
         while True:
+            if engine in af.ENGINE_SPECS and account and slot_lease is None:
+                if not await _ensure_account_slot():
+                    error = '子任务已取消'
+                    return upstream_cancelled_result()
             # 每轮尝试开始时快照进度规模，用于判定 nudge 原会话续跑是否产生了新进展。
             nudge_resume_tools, nudge_resume_len = len(acc.tool_events), len(acc.content)
             with ea.bound(db, engine, account):
@@ -2695,16 +3102,15 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     acc.gateway_billing = gb.billing_fields(db, engine, gateway, raw_model)
                     acc.gateway_multiplier = gateway['cost_multiplier']
                     name = f"{name}（{gb.binding(db, engine)['name']}）"
-                    exit_id = gb.effective_exit(db, engine, provider=gateway)
                 else:
                     local_provider = gb.local_provider_for_default(db, engine)
                     if local_provider:
                         raw_model = model or local_provider['local_model']
                         acc.gateway_billing = gb.local_billing_fields(db, engine, local_provider, raw_model)
                         acc.gateway_multiplier = local_provider['cost_multiplier']
-                    exit_id = resolve_effective_exit_id('auto', engine)
+                exit_id = _resolve_subagent_exit(db, engine, gateway, local_provider, thread_id)
                 billing_provider = gateway or local_provider
-                local = gb.local_gateway(db, engine, gateway)
+                local = gb.local_gateway(db, engine, billing_provider)
                 if local:
                     exit_id = direct_exit
                 env = dict(base_env)
@@ -2720,6 +3126,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if not str(env.get('TAILAI_PARENT_THREAD_ID') or '').strip():
                     # 自动透传父线程 ID（若尚未透传），供子代理 --ask-question 冒泡提问定位展示会话。
                     env['TAILAI_PARENT_THREAD_ID'] = str(thread_id or '')
+                hub_config.ensure_dual_env(env)
                 if local:
                     gb.direct_env(env)
                 # 仅网关 HTTPS 上游走本机连接池；普通单测和非 HTTPS 地址保持原样。
@@ -2894,7 +3301,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
 
                     # 官方 WorkBuddy 子代理实际拉起进程后，异步写入独立使用键，
                     # 交由主服务在使用过程中触发签到；此处覆盖事前预检与运行期自动切号后的实际执行账号。
-                    if engine == 'workbuddy' and not gateway and not local_provider and not local:
+                    if is_workbuddy_engine(engine) and not gateway and not local_provider and not local:
                         target_db = (store if (store is not None and not getattr(store, 'read_only', False))
                                      else (db if (db is not None and not getattr(db, 'read_only', False)) else None))
                         if target_db is not None:
@@ -2902,7 +3309,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                 from . import workbuddy_checkin
                                 fn = getattr(workbuddy_checkin, 'record_workbuddy_account_usage', None)
                                 if callable(fn):
-                                    fn(target_db, account)
+                                    fn(target_db, account, engine=engine)
 
                     remaining = execution_remaining()
                     last_progress_at = time.monotonic()
@@ -3206,6 +3613,95 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         routing_reason = f'{routing_reason}｜上游路由异常已自动重试'.lstrip('｜')
                         persist(routing_reason=routing_reason)
                         continue
+                # 瞬时 429/频率/并发限流：短冷却后优先临时换空闲备用号，单号场景短退避重试；
+                # 带长周期 reset_at 或硬性耗尽仍由下方原全局故障转移逻辑处理。
+                err_kind = af.classify_account_error(err_blob, acc.content)
+                if err_kind == 'rate_limit':
+                    _release_account_slot()
+                    if proc:
+                        await _stop_group(proc)
+                        proc = None
+                    try:
+                        af.mark_account_rate_limited(
+                            store or db, engine, account, requested_model,
+                            reason=err_blob[:240])
+                    except Exception:
+                        pass
+                    can_temp_switch = bool(
+                        allow_auto_switch and not explicit_account
+                        and not account_locked and not resume_account_locked
+                        and time_left > 1)
+                    alt_rows: list[dict[str, Any]] = []
+                    if can_temp_switch:
+                        try:
+                            alt_rows = af.list_eligible_accounts(
+                                store or db, engine, account, requested_model,
+                                exclude_accounts=tried_accounts,
+                                include_current=False)
+                        except Exception:
+                            alt_rows = []
+                    alt_id, alt_label = '', ''
+                    if alt_rows:
+                        try:
+                            inflight = ac.get_engine_inflight_counts(engine, db=store or db)
+                        except Exception:
+                            inflight = {}
+                        _, best_row = min(
+                            enumerate(alt_rows),
+                            key=lambda item: (
+                                inflight.get(str(item[1].get('account_id') or ''), 0),
+                                item[0],
+                            ))
+                        alt_id = str(best_row.get('account_id') or '')
+                        alt_label = str(best_row.get('account_label') or alt_id)
+                    if alt_id:
+                        prev_account, prev_label = account, af.account_label(store or db, engine, account)
+                        account = alt_id
+                        tried_accounts.add(account)
+                        # 新账号不续用旧账号的原生会话。
+                        prev_session_id = ''
+                        account_switches.append(dict(
+                            from_account=prev_account, from_label=prev_label,
+                            to_account=account, to_label=alt_label,
+                            trigger='rate_limit', reason=err_blob[:240]))
+                        switch_note = (f'原账号「{prev_label}」触发瞬时 429 频率/并发限流，'
+                                       f'已临时切至「{alt_label}」')
+                        routing_reason = f'{routing_reason}｜{switch_note}'.lstrip('｜')
+                        persist(routing_reason=routing_reason)
+                        useful_content = '' if soft_quota_detected else acc.content
+                        if useful_content.strip() or acc.tool_events:
+                            attempt_prompt = af.build_midturn_continuation_prompt(
+                                base_prompt, useful_content, acc.tool_events,
+                                from_label=prev_label, to_label=alt_label)
+                        else:
+                            attempt_prompt = ''
+                        acc = cli.StreamTurnAccumulator(engine, model=model)
+                        acc.requested_effort = (effort or '').strip()
+                        error = ''
+                        continue
+                    if rate_limit_wait_retries < RATE_LIMIT_MAX_WAIT_RETRIES and time_left > 1:
+                        rate_limit_wait_retries += 1
+                        backoff = min(float(RATE_LIMIT_MAX_BACKOFF_SEC),
+                                      float(rate_limit_wait_retries) * 5.0)
+                        backoff = min(backoff, max(0.0, time_left - 1))
+                        if backoff > 0:
+                            await asyncio.sleep(backoff)
+                        if soft_quota_detected:
+                            acc.content = ''
+                        acc.errors.clear()
+                        error = ''
+                        routing_reason = (
+                            f'{routing_reason}｜账号瞬时 429 限流，已短退避重试'
+                            f'（{rate_limit_wait_retries}/{RATE_LIMIT_MAX_WAIT_RETRIES}）').lstrip('｜')
+                        persist(routing_reason=routing_reason)
+                        continue
+                    # 短退避后仍持续 429：返回明确的频率/并发限流错误，不误报渠道额度耗尽。
+                    base_err = err_blob[:400] or error or 'HTTP 429 Too Many Requests'
+                    error = (f'账号「{af.account_label(store or db, engine, account)}」持续触发 429 '
+                             f'频率/并发限流，短退避重试 {rate_limit_wait_retries} 次后仍未恢复：{base_err}')
+                    if soft_quota_detected:
+                        acc.content = ''
+                    break
                 # 额度耗尽或 AGY 核验拦截且剩余时间足够时，只在同渠道内切换备用账号。
                 if not (allow_auto_switch and (quota_exhausted or agy_verify_err) and time_left > 15):
                     # 剩余时间不足无法切号：软额度耗尽也不能把 429 伪装成成功返回。
@@ -3224,6 +3720,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                 '本轮已显式指定账号，未自动切换备用账号；如需自动切号请取消显式账号')
                         error = (error + '\n' + hint).strip()
                     break
+                # 决定切换账号或全局故障转移前，先释放旧账号槽位，避免新账号占用前旧槽位未回收。
+                _release_account_slot()
                 # 先停掉旧子进程，避免两个账号的进程同时写同一工作区。
                 if proc:
                     await _stop_group(proc)
@@ -3370,6 +3868,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             await finishing
             raise
         finally:
+            # 任意成功/报错/取消/超时路径都必须释放账号并发槽位，确保零泄漏。
+            _release_account_slot()
             # 先清理信号文件，避免下一次续跑误读上一轮的收口/追加指令。
             clear_subagent_signal(run_id, db=store or db)
             lock_stack.close()
@@ -3531,7 +4031,7 @@ async def _run_verify_commands(cmds: list[str], workspace_dir: str, *, timeout_s
                 payload = _read_turn_context_payload(origin) or {}
                 upstream_guard.expected_turn_token = str(payload.get('TAILAI_TURN_TOKEN') or '').strip()
     apply_turn_context_to_env(base_env)
-    base_env.pop(TURN_CTX_FILE_ENV, None)
+    _strip_turn_context_env(base_env)
     results: list[dict[str, Any]] = []
     for cmd in cmds:
         item = await _run_single_verify_cmd(cmd, workspace_dir, base_env, preexec,
@@ -4102,8 +4602,8 @@ def _handle_ask_question_cli(args) -> int:
     防止主对话侧栏残留僵尸待回答项。
     """
     payload = _parse_ask_question_payload(getattr(args, 'ask_question', ''))
-    parent_thread = str(getattr(args, 'parent_thread', '') or os.environ.get('TAILAI_PARENT_THREAD_ID') or '').strip()
-    run_id = str(getattr(args, 'run_id', '') or os.environ.get('TAILAI_SUBAGENT_RUN_ID') or '').strip()
+    parent_thread = str(getattr(args, 'parent_thread', '') or hub_config.get_env('TAILAI_PARENT_THREAD_ID') or '').strip()
+    run_id = str(getattr(args, 'run_id', '') or hub_config.get_env('TAILAI_SUBAGENT_RUN_ID') or '').strip()
     raw_timeout = getattr(args, 'timeout', None)
     try:
         wait_sec = float(raw_timeout) if raw_timeout else 300.0
@@ -4207,11 +4707,11 @@ def main():
     _IS_STANDALONE_CLI = True
     _RUNNER_IDENTITY_CACHE = None
     # 先捕获原始上下文路径，再展开字段并剥离变量，避免路径泄漏给非受控子进程。
-    origin_turn_ctx_file = str(os.environ.get(TURN_CTX_FILE_ENV) or '').strip()
+    origin_turn_ctx_file = str(hub_config.get_env(TURN_CTX_FILE_ENV) or '').strip()
     _CLI_TURN_CTX_FILE = origin_turn_ctx_file
     try:
         apply_turn_context_to_env(os.environ)
-        os.environ.pop(TURN_CTX_FILE_ENV, None)
+        _strip_turn_context_env(os.environ)
         return _main_with_cli_identity(origin_turn_ctx_file)
     finally:
         _IS_STANDALONE_CLI = previous_cli_mode
@@ -4220,7 +4720,7 @@ def main():
 
 
 def _main_with_cli_identity(origin_turn_ctx_file: str):
-    parser = argparse.ArgumentParser(description='TailAI 原生子代理')
+    parser = argparse.ArgumentParser(description='CrewDeck 原生子代理')
     parser.add_argument('--harness', '-H', default='', help='原生引擎：' + ', '.join(ALIASES))
     parser.add_argument('--cwd', '-C', default=os.getcwd())
     parser.add_argument('--mode', choices=('auto', 'plan', 'delegate'), default='plan' if (get_turn_env('TAILAI_PARENT_PERMISSION_MODE') or '').strip().lower() == 'plan' else 'auto')

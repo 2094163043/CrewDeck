@@ -148,30 +148,32 @@ def test_enabled_precedence_and_environment_values(db, monkeypatch):
     assert harness.resolve_agy_native_orchestrator_enabled(db, None) is False
 
 
-def compose(manager, *, native='', resume=None, supplement='工作区规则'):
+def compose(manager, *, native='', resume=None, supplement='工作区规则', return_system_rules=True):
     return manager._compose_prompt_with_rules(
         engine='agy', resume_session_id=resume, permission_mode='delegate', prompt_to_send='执行任务',
         supplement=supplement, default_subagent='agy', default_subagent_model='gemini-4-hydrogen',
         default_subagent_effort='high', default_subagent_timeout=360, delegate_review_rounds=2,
-        native_orchestrator=native)
+        native_orchestrator=native, return_system_rules=return_system_rules)
 
 
 def test_compose_native_rules_resume_and_switch_back(db):
     manager = cli.ThreadRunManager(db, LocalExitProxyRouter())
     native = 'gemini-pro-orchestrator-neon'
-    first, fingerprint = compose(manager, native=native, supplement='我的规则')
-    assert first.startswith('当前工作区补充规则：\n我的规则\n\n当前会话已直通 AGY 原生 Orchestrator')
-    assert f'（{native}）' in first
-    assert '无需调用 tailai-subagent。\n执行任务' in first
-    assert '主审子做四步硬契约：' not in first
+    first, fingerprint, rules = compose(manager, native=native, supplement='我的规则')
+    assert first == '执行任务'
+    assert rules.startswith('当前工作区补充规则：\n我的规则\n\n当前会话已直通 AGY 原生 Orchestrator')
+    assert f'（{native}）' in rules
+    assert '无需调用 tailai-subagent。' in rules
+    assert '主审子做四步硬契约：' not in rules
     manager._session_rule_fingerprints[('agy', 'session-native')] = fingerprint
-    assert compose(manager, native=native, resume='session-native', supplement='我的规则') == ('执行任务', None)
+    assert compose(manager, native=native, resume='session-native', supplement='我的规则') == ('执行任务', None, '')
     # 指纹切回普通模式后，重新注入完整四步硬契约。
-    back, back_fingerprint = compose(manager, resume='session-native')
+    back, back_fingerprint, back_rules = compose(manager, resume='session-native')
+    assert back == '执行任务'
     assert back_fingerprint and back_fingerprint != fingerprint
-    assert '主审子做四步硬契约：' in back
+    assert '主审子做四步硬契约：' in back_rules
     manager._session_rule_fingerprints[('agy', 'session-native')] = back_fingerprint
-    assert compose(manager, resume='session-native') == (manager._RESUME_RULE_REMINDER + '执行任务', None)
+    assert compose(manager, resume='session-native') == ('执行任务', None, manager._RESUME_RULE_REMINDER)
 
 
 def test_fingerprint_legacy_compatibility_and_native_difference(db):
@@ -217,7 +219,7 @@ def test_execute_cli_once_native_model_effort_prompt_and_env(db, tmp_path, monke
         acc, rc, error = await manager._execute_cli_once(
             thread_id=thread['id'], assistant_msg_id=None, engine='agy', prompt_to_send='实现并复核',
             workspace_dir=str(tmp_path), model='gemini-4-neon', effort='high', permission_mode='delegate',
-            effective_exit='direct', resume_session_id=None, exit_ip='', progress=lambda: None,
+            effective_exit='cloud_sg', resume_session_id=None, exit_ip='', progress=lambda: None,
             default_subagent='agy', default_subagent_model='gemini-4-hydrogen',
             default_subagent_effort='high', default_subagent_account=main_account if sub_account == 'same' else other_account,
             agy_native_orchestrator=enabled)
@@ -231,12 +233,14 @@ def test_execute_cli_once_native_model_effort_prompt_and_env(db, tmp_path, monke
     if expected_model.startswith('gemini-pro-orchestrator'):
         assert call['effort'] == ''
         assert call['env']['TAILAI_AGY_NATIVE_ORCHESTRATOR'] == expected_model
-        assert 'AGY 原生 Orchestrator' in call['prompt']
-        assert '主审子做四步硬契约：' not in call['prompt']
+        assert 'AGY 原生 Orchestrator' in call['system_rules']
+        assert '主审子做四步硬契约：' not in call['system_rules']
+        assert call['prompt'] == '实现并复核'
     else:
         assert call['effort'] == 'high'
         assert 'TAILAI_AGY_NATIVE_ORCHESTRATOR' not in call['env']
-        assert '主审子做四步硬契约：' in call['prompt']
+        assert '主审子做四步硬契约：' in call['system_rules']
+        assert call['prompt'] == '实现并复核'
 
 
 def test_run_turn_task_passes_switch_to_resume_fallback(db, tmp_path, monkeypatch):
@@ -265,7 +269,7 @@ def test_run_turn_task_passes_switch_to_resume_fallback(db, tmp_path, monkeypatc
     asyncio.run(manager._run_turn_task(
         thread_id=thread['id'], assistant_msg_id=int(assistant['id']), user_text='执行任务',
         prior_messages=[], plan=plan, engine='agy', model='gemini-4-neon', effort='high',
-        effective_exit='direct', permission_mode='delegate', workspace_dir=str(tmp_path),
+        effective_exit='cloud_sg', permission_mode='delegate', workspace_dir=str(tmp_path),
         default_subagent='agy', default_subagent_model='gemini-4-hydrogen',
         agy_native_orchestrator=False))
     assert len(calls) == 2
@@ -295,7 +299,7 @@ def test_bootstrap_exposes_native_orchestrator_and_timezone(db, monkeypatch):
     monkeypatch.setattr(router, 'list_exits_with_status', AsyncMock(return_value=[]))
     app = build_api_app(db, router, runner)
     with TestClient(app, client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}) as client:
+                    headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}) as client:
         data = client.get('/api/bootstrap').json()
         assert data['native_orchestrator'] == custom
         assert data['timezone'] == timezone_info
@@ -306,7 +310,7 @@ def test_bootstrap_exposes_native_orchestrator_and_timezone(db, monkeypatch):
 
 def test_ui_prefs_read_write_agy_native_orchestrator(db):
     with TestClient(make_app(db), client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
+                    headers={'X-Real-IP': '100.64.0.0'}) as client:
         assert client.get('/api/ui-prefs').json()['ui_prefs'].get('agy_native_orchestrator', True) is True
         for value in (False, True):
             response = client.post('/api/ui-prefs', json={'agy_native_orchestrator': value})
@@ -327,7 +331,7 @@ def test_subagent_options_passes_agy_native_orchestrator(db, tmp_path, monkeypat
     monkeypatch.setattr(runner, 'enqueue_turn', enqueue)
     app = build_api_app(db, runner.exit_router, runner)
     with TestClient(app, client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
+                    headers={'X-Real-IP': '100.64.0.0'}) as client:
         response = client.post(f'/api/threads/{thread["id"]}/send', json={
             'text': '测试开关透传', 'engine': 'agy', 'permission_mode': 'delegate',
             'agy_native_orchestrator': False, 'mode': 'queue'})

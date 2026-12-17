@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -32,11 +33,12 @@ from . import local_media
 from . import gateway_bridge as gb
 from . import compaction_reader, host_metrics, inbox_core, interactive_questions, memory_core, slash_commands, subagent_questions
 from .agy_acp_server import agy_upstream_efforts, run_agy_acp_server
-from .config import ENGINE_SPECS, HOME_DIR, ensure_workspace
+from .config import ENGINE_SPECS, HOME_DIR, ensure_workspace, is_workbuddy_engine, workbuddy_engine_site
 from .context_bridge import TurnContextPlan, prepare_turn_context, apply_checkpoint
+from .attachments import acquire_upload_dirs, release_upload_dirs
 from . import workbuddy_models as wb
 from . import pi_model_catalog as pmc
-from .turn_control import TURN_CTX_FILE_ENV, TurnControl, adapter_for
+from .turn_control import TURN_CTX_FILE_ENV, TurnControl
 from .codex_server import compact_codex_thread, compact_text, discover_codex_models, run_codex_server
 from .pi_rpc_server import run_pi_rpc_server
 from .config import DEFAULT_WORKSPACES
@@ -45,6 +47,7 @@ from .swr import Snapshot
 from .spaces_core import SpacesManager
 from .telemetry_core import build_stage_metrics
 from .streaming_slim import compact_streaming_stage_metrics, compact_streaming_tools
+from .subagent_activity import attach_subagent_lock_wait
 from .usage_core import has_local_auth
 from .custom_providers import (
     LiveBudgetGuard,
@@ -56,7 +59,7 @@ from .custom_providers import (
     run_openai_chat_agent_turn,
 )
 from .db import HubDatabase
-from .thread_titles import first_turn_title, schedule_auto_title
+from .thread_titles import first_turn_title, schedule_auto_title, remember_thread_workbuddy_context
 from .exit_proxy import LocalExitProxyRouter
 from .usage_core import (
     context_catalog, window_tokens,
@@ -167,12 +170,10 @@ async def _terminate_pids_and_pgid(pgid: int | None, extra_pids: Iterable[int], 
 
 
 def _cli_adapter(engine, *, native_slash=False, compact_only=False):
-    adapter = adapter_for(engine)
-    # Kimi 原生 ACP 负责 plan/auto 权限、thinking、usage 与会话续聊。
-    if engine == 'kimi' and not (native_slash or compact_only):
-        return 'kimi-acp'
-    # ACP 常驻适配器不支持原生斜杠与压缩分流时回退一次性通道。
-    if adapter in ('agy-acp', 'pi-rpc', 'dsh-acp', 'kimi-acp') and (native_slash or compact_only):
+    spec = ENGINE_SPECS.get(engine, {})
+    adapter = spec.get('turn_adapter', spec.get('runtime_adapter', 'one-shot'))
+    # 原生斜杠与压缩只对声明不支持的一次性回退引擎生效。
+    if spec.get('slash_fallback_one_shot', False) and (native_slash or compact_only):
         return 'one-shot'
     return adapter
 
@@ -259,8 +260,23 @@ def _enrich_pi_models(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return enriched
 
 
+_ROOT_RUNNER_WARNED = False
+
+
+def _warn_root_without_runner_user() -> None:
+    """以 root 运行却找不到运行用户时只告警一次，避免引擎 CLI 悄悄以 root 身份执行。"""
+    global _ROOT_RUNNER_WARNED
+    if _ROOT_RUNNER_WARNED or not hasattr(os, 'geteuid') or os.geteuid() != 0:
+        return
+    _ROOT_RUNNER_WARNED = True
+    logging.getLogger(__name__).warning(
+        '后台以 root 运行且系统中没有运行用户 %r，引擎 CLI 将以 root 身份执行；可用 HUB_RUN_AS_USER 指定普通用户',
+        hub_config.get_runner_user_name())
+
+
 def get_runner_user_env() -> tuple[dict[str, str], Callable[[], None] | None]:
-    """Run CLIs under dedicated 'tailai' user when root, so claude --dangerously-skip-permissions never blocks."""
+    """以 root 运行时切换到 HUB_RUN_AS_USER 指定的运行用户（默认 tailai）执行 CLI，
+    避免 claude --dangerously-skip-permissions 等在 root 下拒绝运行。"""
     env = os.environ.copy()
     env["LANG"] = "en_US.UTF-8"
     env["LC_ALL"] = "en_US.UTF-8"
@@ -272,7 +288,9 @@ def get_runner_user_env() -> tuple[dict[str, str], Callable[[], None] | None]:
     default_home = hub_config.get_default_cli_home() if hub_config.is_desktop_local_mode() else HOME_DIR
     if not cli_platform.is_windows_platform() and pwd is not None and not hub_config.is_desktop_local_mode():
         try:
-            pw = pwd.getpwnam("tailai")
+            pw = hub_config.get_runner_pw()
+            if pw is None:
+                raise KeyError
             default_home = Path(pw.pw_dir)
             env["USER"] = pw.pw_name
             env["LOGNAME"] = pw.pw_name
@@ -289,8 +307,9 @@ def get_runner_user_env() -> tuple[dict[str, str], Callable[[], None] | None]:
                 preexec = os.setsid
         except KeyError:
             preexec = os.setsid
+            _warn_root_without_runner_user()
     env = cli_platform.ensure_runner_env(env, default_home=default_home)
-    return env, preexec
+    return hub_config.ensure_dual_env(env), preexec
 
 
 def _resolve_default_subagent(db, explicit: str = '') -> str:
@@ -610,8 +629,8 @@ def build_cli_command(
         cmd.extend(["--", prompt])
         return cmd, None
 
-    if engine == "workbuddy":
-        bin_path = ENGINE_SPECS["workbuddy"]["binary"]
+    if is_workbuddy_engine(engine):
+        bin_path = ENGINE_SPECS[engine]["binary"]
         cmd = [
             bin_path,
             "-p",
@@ -727,6 +746,114 @@ def _is_plan_tool_title(title: str) -> bool:
     return bool(re.match(r'^(?:Tool:\s*)?(?:update_plan|update_steps|TodoWrite)$', str(title or ''), re.IGNORECASE))
 
 
+# 交互式提问工具名识别正则：与 modules/interactive_questions.py 的 _QUESTION_TOOL_NAMES
+# 及前端 static/app.js 的 isQuestionToolEvent 保持同一匹配口径（忽略大小写、兼容常见变体）。
+_QUESTION_TOOL_NAME_RE = re.compile(
+    r'ask_?question|askuserquestion|request_?user_?input|requestuserinput|elicitation',
+    re.IGNORECASE,
+)
+# 规划类工具名识别正则：兼容模型把 update_steps/TodoWrite/update_focus 与 ask_question 并行调用的场景。
+_PLAN_TOOL_NAME_RE = re.compile(r'update_steps|TodoWrite|update_focus', re.IGNORECASE)
+# 规划类工具 detail 中的 steps/todos 数组特征（JSON 参数形如 "steps": [...]）。
+_PLAN_DETAIL_ARRAY_RE = re.compile(r'["\'](?:steps|todos)["\']\s*:', re.IGNORECASE)
+
+
+def _tool_event_name_text(tool: dict) -> str:
+    """汇总工具事件中可能承载工具名的字段（与前端 name/tool/title/kind 口径一致）。"""
+    if not isinstance(tool, dict):
+        return ''
+    return ' '.join(str(tool.get(field) or '') for field in ('name', 'tool', 'title', 'kind'))
+
+
+def _is_question_tool_event(tool: dict) -> bool:
+    """判断工具事件是否为交互式提问类工具（ask_question/AskUserQuestion/elicitation 等）。"""
+    return bool(_QUESTION_TOOL_NAME_RE.search(_tool_event_name_text(tool)))
+
+
+def _is_plan_tool_event(tool: dict) -> bool:
+    """判断工具事件是否为规划类工具（工具名匹配，或 detail 携带 steps/todos 数组参数）。"""
+    if not isinstance(tool, dict):
+        return False
+    if _PLAN_TOOL_NAME_RE.search(_tool_event_name_text(tool)):
+        return True
+    detail = tool.get('detail')
+    return isinstance(detail, str) and bool(_PLAN_DETAIL_ARRAY_RE.search(detail))
+
+
+def _consume_brief_prefix(text: str, pos: int, norm_brief: str) -> int | None:
+    """从 text[pos:] 开头按归一化空白规则匹配 brief 前缀。
+
+    匹配成功返回消费后的新偏移（还原到原文本位置，保证 tail 原文含换行结构不被破坏），
+    失败返回 None。归一化空格要求原文对应位置至少存在一个空白字符；
+    每条 brief 匹配起点允许跳过一段被归一化折叠的空白（如两条 brief 之间的空行）。
+    """
+    index = pos
+    length = len(text)
+    need_space = False
+    for offset, ch in enumerate(norm_brief):
+        if ch == ' ':
+            need_space = True
+            continue
+        if need_space:
+            # brief 内部的归一化空格要求原文必须出现空白
+            if index >= length or not text[index].isspace():
+                return None
+            while index < length and text[index].isspace():
+                index += 1
+            need_space = False
+        elif offset == 0 and index < length and text[index].isspace():
+            # 每条 brief 匹配起点允许跳过一段空白（如两条 brief 之间的空行）
+            while index < length and text[index].isspace():
+                index += 1
+        if index >= length or text[index] != ch:
+            return None
+        index += 1
+    return index
+
+
+def strip_prepended_question_briefs(content: str, trace_stream: list[dict] | None) -> str:
+    """剥离正文头部被旧版终态收口前置拼接的提问前说明（question_brief）。
+
+    按轨迹时间序提取全部已打标的 question_brief 文本并去重，使用空白归一化
+    前缀匹配依次推进消费游标；仅返回余下的最终结论，若正文只有说明则返回空串。
+    """
+    text = content if isinstance(content, str) else ''
+    if not text or not isinstance(trace_stream, list):
+        return text
+    briefs: list[str] = []
+    seen_ids: set[str] = set()
+    seen_texts: set[str] = set()
+    for item in trace_stream:
+        if not isinstance(item, dict):
+            continue
+        if item.get('kind') != 'commentary' or not item.get('question_brief'):
+            continue
+        brief = str(item.get('text') or '').strip()
+        if not brief:
+            continue
+        entry_id = str(item.get('id') or '')
+        if entry_id and entry_id in seen_ids:
+            continue
+        if brief in seen_texts:
+            continue
+        if entry_id:
+            seen_ids.add(entry_id)
+        seen_texts.add(brief)
+        briefs.append(brief)
+    if not briefs:
+        return text
+    cursor = 0
+    for brief in briefs:
+        norm_brief = re.sub(r'\s+', ' ', brief).strip()
+        consumed = _consume_brief_prefix(text, cursor, norm_brief)
+        if consumed is not None:
+            cursor = consumed
+    if cursor <= 0:
+        return text
+    remainder = text[cursor:].lstrip()
+    return remainder if remainder.strip() else ''
+
+
 class StreamTurnAccumulator:
     """Unified state accumulator normalizing NDJSON events across all supported engines."""
 
@@ -751,6 +878,9 @@ class StreamTurnAccumulator:
         self.thinking_duration_ms = 0
         self._tool_start_monos: dict[str, float] = {}
         self.workbuddy_credits = None
+        self.workbuddy_site = ''
+        self.workbuddy_model_rate = None
+        self.workbuddy_rate_tag = ''
         self.saw_exact_usage = False
         self.api_steps: list[dict[str, Any]] = []
         self._cli_step_usage_seen: list[tuple[int, int]] = []
@@ -773,6 +903,8 @@ class StreamTurnAccumulator:
         self._archived_parts = []
         self.tool_events: list[dict[str, Any]] = []
         self._tool_index: dict[str, int] = {}
+        # 紧邻交互式提问之前的说明条目（question_brief=True），终态收口时按时间序前置合成。
+        self._question_brief_entries: list[dict[str, Any]] = []
         self._claude_saw_partial_text: bool = False
         self._claude_saw_partial_thinking: bool = False
         self._muse_saw_delta: bool = False
@@ -791,6 +923,8 @@ class StreamTurnAccumulator:
         self.native_title = ''
         self.native_title_received = False
         self.errors: list[str] = []
+        # Pi 提供方错误先暂存，重试成功或后续正常 assistant 终态会清除；finish 时仍未恢复才落为最终错误。
+        self._pi_pending_error = ''
         self.input_tokens: int = 0
         self.cached_tokens: int = 0
         self.output_tokens: int = 0
@@ -1045,6 +1179,31 @@ class StreamTurnAccumulator:
             return 'answer'
         return 'thinking' if self._think_start_mono is not None or self.thinking else 'connecting'
 
+    def build_trace_metrics(self) -> dict[str, Any]:
+        """只构建轨迹及其摘要，供 250ms 全量遥测之间的流式帧增量刷新。"""
+        metrics: dict[str, Any] = {}
+        headline = _extract_thinking_headline(self.thinking)
+        if headline:
+            metrics['thinking_headline'] = headline
+        if self.trace_stream:
+            safe_trace = []
+            # 超长轮次滑窗（保留最近 120 步）可能切掉已打标的提问前说明条目，
+            # 将滑窗外的 question_brief 条目按原序前置保留，避免终态合成丢失原文。
+            window = self.trace_stream[-120:]
+            preserved_briefs = [item for item in self.trace_stream[:-120] if item.get('question_brief')]
+            for item in [*preserved_briefs, *window]:
+                safe_item = dict(item)
+                if isinstance(safe_item.get('text'), str):
+                    # 提问前说明条目保留完整原文（不参与 16000 字截断），
+                    # 确保随遥测实时广播与终态落盘的文本可完整用于顶部合成。
+                    if not safe_item.get('question_brief'):
+                        safe_item['text'] = safe_item['text'][:16000]
+                safe_trace.append(safe_item)
+            metrics['trace_stream'] = safe_trace
+            metrics['thinking_segments'] = sum(item.get('kind') == 'thinking' for item in self.trace_stream)
+            metrics['commentary_count'] = sum(item.get('kind') == 'commentary' for item in self.trace_stream)
+        return metrics
+
     def build_telemetry(self, *, model, user_prompt, final_prompt, duration_ms, multiplier=1.0, finished=False,
                         terminal_phase='done'):
         if finished:
@@ -1073,19 +1232,7 @@ class StreamTurnAccumulator:
         # 看门狗预警/自动收尾状态随遥测透传，实时广播与落盘共用同一字段。
         if self.stage_metrics:
             metrics.update(self.stage_metrics)
-        headline = _extract_thinking_headline(self.thinking)
-        if headline:
-            metrics['thinking_headline'] = headline
-        if self.trace_stream:
-            safe_trace = []
-            for item in self.trace_stream[-120:]:
-                safe_item = dict(item)
-                if isinstance(safe_item.get('text'), str):
-                    safe_item['text'] = safe_item['text'][:16000]
-                safe_trace.append(safe_item)
-            metrics['trace_stream'] = safe_trace
-            metrics['thinking_segments'] = sum(item.get('kind') == 'thinking' for item in self.trace_stream)
-            metrics['commentary_count'] = sum(item.get('kind') == 'commentary' for item in self.trace_stream)
+        metrics.update(self.build_trace_metrics())
         if self._first_body_ms is not None:
             metrics['ttft_ms'] = metrics['first_body_ms'] = self._first_body_ms
         if self.engine == 'agy':
@@ -1099,8 +1246,23 @@ class StreamTurnAccumulator:
                 metrics['context_snapshot'] = self.agy_context_snapshot
         if self._body_seconds >= 0.05:
             metrics['estimated_body_tps'] = round(self._body_weight/self._body_seconds, 1)
-        if self.engine == 'workbuddy' and finished:
-            metrics['workbuddy_credits'] = self.workbuddy_credits
+        if is_workbuddy_engine(self.engine) and finished:
+            effective_site = self.workbuddy_site or ('International' if self.engine == 'workbuddy_intl' else '')
+            if effective_site:
+                metrics['workbuddy_site'] = effective_site
+            if self.workbuddy_model_rate is not None:
+                metrics['workbuddy_model_rate'] = self.workbuddy_model_rate
+                metrics['workbuddy_limited_free'] = bool(abs(float(self.workbuddy_model_rate)) < 1e-9)
+                metrics['workbuddy_rate_tag'] = self.workbuddy_rate_tag or wb.format_rate_tag(self.workbuddy_model_rate)
+            elif self.workbuddy_rate_tag:
+                metrics['workbuddy_rate_tag'] = self.workbuddy_rate_tag
+            if effective_site == 'International' or self.engine == 'workbuddy_intl':
+                # 国际站按周期额度计费；不把整站误标为免费，仅透传模型实际倍率与 0× 限免标记。
+                metrics.pop('workbuddy_credits', None)
+                metrics['cost_usd'] = 0.0
+                metrics['cost_known'] = False
+            elif self.workbuddy_credits is not None:
+                metrics['workbuddy_credits'] = self.workbuddy_credits
         if self.effort_adjustment:
             metrics['effort_adjustment'] = dict(self.effort_adjustment)
         return metrics
@@ -1175,9 +1337,133 @@ class StreamTurnAccumulator:
         self._codex_body.clear()
         self._codex_partial_answers.clear()
 
+    def mark_question_brief(self) -> dict[str, Any] | None:
+        """幂等打标：把紧邻交互式提问之前的说明条目标记为 question_brief。
+
+        触发时机包括提问类工具 upsert_tool 注册时、提问事件 opened 广播前；
+        打标后的条目在遥测滑窗裁剪与流式瘦身中均保留原文，前端折叠区按轨迹
+        展示提问前说明，终态正文不再主动拼接这些说明。
+        """
+        # 提问直接打开（elicitation / requestUserInput / extension_ui_request 未先
+        # 触发 tool_use 归档）时，先把当前说明正文立即归档为 commentary，
+        # 防止用户确认后模型调用普通工具时才被当作普通阶段汇报折叠而漏标。
+        if self.content.strip():
+            self.archive_content()
+        # 从轨迹末尾逆序找最后一条有正文的 commentary 条目作为提问前说明。
+        idx = next((index for index in range(len(self.trace_stream) - 1, -1, -1)
+                    if self.trace_stream[index].get('kind') == 'commentary'
+                    and str(self.trace_stream[index].get('text') or '').strip()), None)
+        if idx is None:
+            return None
+        # 校验该说明与提问之间的轨迹：允许 thinking；出现 steer/subagent 视为被插话打断；
+        # 出现普通工具（既非提问类也非规划类）说明该汇报已被后续阶段消费，不打标。
+        for item in self.trace_stream[idx + 1:]:
+            kind = item.get('kind')
+            if kind == 'thinking':
+                continue
+            if kind in ('steer', 'subagent'):
+                return None
+            if kind == 'tool':
+                pos = self._tool_index.get(item.get('tool_id'))
+                tool = self.tool_events[pos] if pos is not None else None
+                if tool is None or not (_is_question_tool_event(tool) or _is_plan_tool_event(tool)):
+                    return None
+        entry = self.trace_stream[idx]
+        entry['question_brief'] = True
+        # 按对象引用或 id 判重，保证多次触发（upsert_tool 与 on_question 双路径）幂等。
+        if not any(existing is entry or (entry.get('id') and existing.get('id') == entry.get('id'))
+                   for existing in self._question_brief_entries):
+            self._question_brief_entries.append(entry)
+        return entry
+
+    def compose_final_content(self, tail_content: str = "") -> str:
+        """终态收口：仅返回剥离历史前置 question_brief 后的最终结论。
+
+        不再把 _question_brief_entries 或 trace_stream 中的 question_brief 前置
+        拼入最终正文；若 tail_content 本身携带旧版拼接前缀，则按轨迹顺序剥离。
+        """
+        if not tail_content or not str(tail_content).strip():
+            return ''
+        return strip_prepended_question_briefs(tail_content, self.trace_stream)
+
+    def enrich_pending_question(self, pending_payload: dict[str, Any]) -> dict[str, Any]:
+        """为待回答问题注入稳定的轨迹定位锚点与关联提问工具标识。"""
+        if not isinstance(pending_payload, dict):
+            return pending_payload
+        brief_entry = self.mark_question_brief()
+        question_id = str(pending_payload.get('id') or '')
+        raw_ts = pending_payload.get('ts_ms')
+        ts_ms = int(raw_ts) if type(raw_ts) is int and raw_ts >= 0 else self._trace_elapsed_ms()
+        pending_payload['ts_ms'] = ts_ms
+        if isinstance(brief_entry, dict) and brief_entry.get('id'):
+            pending_payload['anchor_trace_id'] = brief_entry.get('id')
+        else:
+            pending_payload.setdefault('anchor_trace_id', None)
+        # 只关联仍活跃且尚未归属其他问题的提问工具；已结束或已有其他决议的旧工具不可复用。
+        question_tools = [tool for tool in self.tool_events
+                          if isinstance(tool, dict) and _is_question_tool_event(tool)]
+        active_tool = next((tool for tool in reversed(question_tools)
+                            if tool.get('status') not in ('done', 'error', 'cancelled')
+                            and (not tool.get('question_resolution')
+                                 or (isinstance(tool.get('question_resolution'), dict)
+                                     and str(tool['question_resolution'].get('question_id') or '').strip() == question_id))
+                            and (not str(tool.get('question_id') or '').strip()
+                                 or str(tool.get('question_id') or '').strip() == question_id)), None)
+        chosen_tool = active_tool
+        tool_id = str(chosen_tool.get('id') or '').strip() if chosen_tool is not None else ''
+        pending_payload['tool_id'] = tool_id or None
+        if not tool_id and question_id:
+            # 无关联提问工具事件（纯原生 elicitation 等）时追加 kind='question' 轨迹锚点。
+            entry_id = f'q_{question_id}'
+            entry = next((item for item in self.trace_stream
+                          if isinstance(item, dict) and item.get('kind') == 'question'
+                          and (item.get('id') == entry_id
+                               or str(item.get('question_id') or '') == question_id)), None)
+            if entry is None:
+                entry = {
+                    'kind': 'question', 'id': entry_id, 'question_id': question_id,
+                    'ts_ms': ts_ms, 'title': str(pending_payload.get('title') or ''),
+                    'message': str(pending_payload.get('message') or ''),
+                    'questions': deepcopy(pending_payload.get('questions') or []),
+                    'status': 'pending',
+                    'anchor_trace_id': pending_payload.get('anchor_trace_id'),
+                }
+                self.trace_stream.append(entry)
+            else:
+                entry.update(question_id=question_id, ts_ms=ts_ms,
+                             title=str(pending_payload.get('title') or ''),
+                             message=str(pending_payload.get('message') or ''),
+                             questions=deepcopy(pending_payload.get('questions') or []),
+                             status='pending')
+                if pending_payload.get('anchor_trace_id') is not None:
+                    entry['anchor_trace_id'] = pending_payload.get('anchor_trace_id')
+                entry.pop('question_resolution', None)
+            pending_payload['trace_item_id'] = entry.get('id')
+            if not pending_payload.get('anchor_trace_id'):
+                pending_payload['anchor_trace_id'] = entry.get('id')
+        else:
+            pending_payload.setdefault('trace_item_id', None)
+            if active_tool is not None and pending_payload.get('anchor_trace_id'):
+                # 仅补充空锚点或更新本轮问题自己的锚点，避免后到的提问覆盖旧工具定位。
+                if (not active_tool.get('anchor_trace_id')
+                        or str(active_tool.get('question_id') or '').strip() == question_id):
+                    active_tool['anchor_trace_id'] = pending_payload['anchor_trace_id']
+            if active_tool is not None and question_id:
+                active_tool['question_id'] = question_id
+        return pending_payload
+
+    def finalize_pi_errors(self) -> bool:
+        """将尚未恢复的 Pi 暂态提供方错误收敛为最终错误，返回是否有新增错误。"""
+        if self.engine != 'pi' or not self._pi_pending_error:
+            return False
+        self.errors.append(self._pi_pending_error)
+        self._pi_pending_error = ''
+        return True
+
     def finish(self, rc):
         if self._embedded_json:
             self.errors.append('OpenClaw 返回了不完整的 JSON')
+        self.finalize_pi_errors()
         if rc or self.errors:
             return 'error'
         if self.engine == 'agy':
@@ -1241,6 +1527,12 @@ class StreamTurnAccumulator:
                 item["status"] = status
             if output:
                 item["output"] = output[:2400]
+            # 提问类工具更新（如结果回填）时同样幂等触发打标，保证双路径不漏标。
+            if _is_question_tool_event(item):
+                brief_entry = self.mark_question_brief()
+                # 结果回填只补空锚点，不能用更晚的说明覆盖提问工具原有的位置。
+                if isinstance(brief_entry, dict) and brief_entry.get('id') and not item.get('anchor_trace_id'):
+                    item['anchor_trace_id'] = brief_entry.get('id')
             return item
         item = {
             "id": key, "duration_ms": 0,
@@ -1251,10 +1543,60 @@ class StreamTurnAccumulator:
         }
         self._tool_index[key] = len(self.tool_events)
         self.tool_events.append(item)
+        if is_new and _is_question_tool_event(item):
+            # elicitation 可能早于 tool_call 到达：只关联最近一个未配对问题，且不得跨过普通工具轨迹。
+            unpaired_questions = []
+            for entry in reversed(self.trace_stream):
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get('kind') == 'tool':
+                    break
+                if entry.get('kind') != 'question' or str(entry.get('tool_id') or '').strip():
+                    continue
+                entry_question_id = str(entry.get('question_id') or '').strip()
+                entry_resolution = entry.get('question_resolution')
+                if not entry_question_id and isinstance(entry_resolution, dict):
+                    entry_question_id = str(entry_resolution.get('question_id') or '').strip()
+                if entry_question_id:
+                    bound_elsewhere = False
+                    for tool in self.tool_events:
+                        if not isinstance(tool, dict) or tool.get('id') == key:
+                            continue
+                        tool_question_id = str(tool.get('question_id') or '').strip()
+                        tool_resolution = tool.get('question_resolution')
+                        if not tool_question_id and isinstance(tool_resolution, dict):
+                            tool_question_id = str(tool_resolution.get('question_id') or '').strip()
+                        if tool_question_id == entry_question_id:
+                            bound_elsewhere = True
+                            break
+                    if bound_elsewhere:
+                        continue
+                unpaired_questions.append(entry)
+            linked_entry = next((entry for entry in unpaired_questions
+                                 if entry.get('status') == 'pending'), None)
+            if (linked_entry is None and unpaired_questions and self.trace_stream
+                    and self.trace_stream[-1] is unpaired_questions[0]):
+                linked_entry = unpaired_questions[0]
+            if linked_entry is not None:
+                linked_entry['tool_id'] = key
+                linked_question_id = str(linked_entry.get('question_id') or '').strip()
+                linked_resolution = linked_entry.get('question_resolution')
+                if not linked_question_id and isinstance(linked_resolution, dict):
+                    linked_question_id = str(linked_resolution.get('question_id') or '').strip()
+                if linked_question_id:
+                    item['question_id'] = linked_question_id
+                    if not str(linked_entry.get('question_id') or '').strip():
+                        linked_entry['question_id'] = linked_question_id
         if not _is_plan_tool_title(title) and not any(entry.get('kind') == 'tool' and entry.get('tool_id') == key
                                              for entry in self.trace_stream):
             self.trace_stream.append({'kind': 'tool', 'tool_id': key,
                                       'ts_ms': max(0, int((now - self._turn_start_mono) * 1000))})
+        # 提问类工具注册时立即给紧邻其前的说明打标（含与规划工具并行调用的场景），
+        # 防止用户确认后模型继续调用普通工具时该说明被当作普通阶段汇报归档折叠。
+        if _is_question_tool_event(item):
+            brief_entry = self.mark_question_brief()
+            if isinstance(brief_entry, dict) and brief_entry.get('id'):
+                item['anchor_trace_id'] = brief_entry.get('id')
         return item
 
     def feed_line(self, raw_line: str) -> set[str]:
@@ -1302,7 +1644,7 @@ class StreamTurnAccumulator:
                 usage, step_id = message.get('usage'), message.get('id')
             elif inner.get('type') == 'message_delta':
                 usage, step_id = inner.get('usage'), getattr(self, '_claude_msg_id', None)
-        if self.engine == 'workbuddy' and (ev.get('type') in ('result', 'summary', 'turn.completed') or not step_id):
+        if is_workbuddy_engine(self.engine) and (ev.get('type') in ('result', 'summary', 'turn.completed') or not step_id):
             usage = None
         if isinstance(usage, dict):
             def count(*keys):
@@ -1310,7 +1652,7 @@ class StreamTurnAccumulator:
             cached = count('cached_input_tokens', 'cache_read_input_tokens', 'cachedContentTokenCount', 'cachedTokens')
             inputs = count('input_tokens', 'prompt_tokens', 'promptTokenCount', 'inputTokens')
             # WorkBuddy 的 input_tokens 已含缓存；Claude 等驱动则需合并分项。
-            if self.engine != 'workbuddy' and ('cache_read_input_tokens' in usage or 'cache_creation_input_tokens' in usage):
+            if not is_workbuddy_engine(self.engine) and ('cache_read_input_tokens' in usage or 'cache_creation_input_tokens' in usage):
                 inputs += cached + count('cache_creation_input_tokens')
             outputs = count('output_tokens', 'completion_tokens', 'candidatesTokenCount', 'outputTokens')
             counts = (inputs, outputs, cached, count('reasoning_output_tokens', 'reasoning_tokens', 'thoughtsTokenCount'))
@@ -1394,7 +1736,7 @@ class StreamTurnAccumulator:
             if not res:
                 res = self._feed_claude(ev) or self._feed_agy(ev)
             return changed | res
-        if self.engine == 'workbuddy':
+        if is_workbuddy_engine(self.engine):
             return changed | self._feed_claude(ev)
         if self.engine in ("claude", "glm") or self.engine.startswith("custom_"):
             res = self._feed_claude(ev)
@@ -2088,6 +2430,18 @@ def _tools_signature(tools: list[dict[str, Any]]) -> tuple[Any, ...]:
     return tuple(sig)
 
 
+def _stream_trace_signature(trace_stream: list[dict[str, Any]]) -> tuple[Any, ...]:
+    """用条数与尾项身份生成 O(1) 签名，识别追加、前插及同长度文本替换。"""
+    if not trace_stream:
+        return (0,)
+    tail = trace_stream[-1]
+    if not isinstance(tail, dict):
+        return (len(trace_stream), id(tail))
+    text = tail.get('text')
+    return (len(trace_stream), id(tail), tail.get('id'), tail.get('kind'),
+            len(text) if isinstance(text, str) else None, id(text))
+
+
 CUSTOM_MAIN_ENGINE_ERROR = ('独立 API 渠道不可直接作为主引擎运行，请先在「设置 → 模型与账号」中'
                             '将其挂载到具体 CLI（Codex / Claude Code / Factory Droid / Pi）后再选该 CLI 发起对话')
 
@@ -2181,6 +2535,110 @@ def _invalidate_saq_list_cache(thread_id: str = '') -> None:
         _SAQ_LIST_CACHE.clear()
 
 
+def _attachment_folders_for_turn(
+    attachments: list | None,
+    workspace_dir: str | None,
+    attachment_folders: list | None = None,
+) -> list[str]:
+    """从附件清单与工作区推导本轮需要保护的上传目录绝对路径。"""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(path_value) -> None:
+        if not path_value:
+            return
+        try:
+            raw = str(path_value).strip()
+            if not raw:
+                return
+            key = str(Path(raw).expanduser().resolve(strict=False))
+        except OSError:
+            key = str(path_value)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+
+    for folder in attachment_folders or []:
+        add(folder)
+    root = None
+    if workspace_dir:
+        try:
+            root = Path(workspace_dir).expanduser().resolve(strict=False) / '.tailai_uploads'
+        except OSError:
+            root = None
+    for item in attachments or []:
+        if not isinstance(item, dict):
+            continue
+        rel_path = item.get('rel_path')
+        if not isinstance(rel_path, str) or not rel_path.strip():
+            continue
+        parts = rel_path.replace('\\', '/').split('/')
+        if len(parts) < 2 or not parts[0].startswith('tailai-files-'):
+            continue
+        add((root / parts[0]) if root is not None else parts[0])
+    return out
+
+
+def _workbuddy_site_catalog(db, spec: dict[str, Any], site: str, help_text: str = '') -> list[dict[str, Any]]:
+    """按站点读取 WorkBuddy 模型目录，双站缓存与目录严格隔离。"""
+    legacy = ea._default_home('workbuddy')
+    acct = ea.active_for_site(db, 'workbuddy', site)
+    if not acct and site == 'International':
+        cand = ea.active(db, 'workbuddy_intl')
+        if cand and cand != ea.DEFAULT:
+            acct = cand
+    if acct:
+        try:
+            home = ea.home('workbuddy', acct, legacy)
+        except ValueError:
+            home = legacy
+    else:
+        home = legacy
+    binary = str(spec.get('binary') or '')
+    try:
+        return list(wb.catalog(home, binary, help_text, site=site))
+    except TypeError:
+        return list(wb.catalog(home, binary, help_text))
+
+
+def _workbuddy_site_models_map(
+    db,
+    spec: dict[str, Any],
+    help_text: str = '',
+    *,
+    help_by_site: dict[str, str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """返回 WorkBuddy 中国站与国际站各自的可用模型目录。
+
+    help_by_site 显式按站点提供帮助文本；各站点只消费自己的 help_text，
+    绝不跨站复用。旧调用仅传 help_text 时仅用于 China 站。
+    """
+    if help_by_site is not None:
+        per_site = {str(k): str(v or '') for k, v in help_by_site.items()}
+    elif help_text:
+        per_site = {'China': help_text}
+    else:
+        per_site = {}
+    return {
+        site: _workbuddy_site_catalog(db, spec, site, per_site.get(site, ''))
+        for site in ea.SITES
+    }
+
+
+def _workbuddy_active_site(db, auth: dict[str, Any] | None = None) -> str:
+    """解析当前 WorkBuddy 激活站点：优先槽位显式站点，其次本地授权站点。"""
+    active_id = ea.active(db, 'workbuddy')
+    try:
+        site = ea.account_site(db, 'workbuddy', active_id)
+    except Exception:
+        site = ''
+    if site in ea.SITES:
+        return site
+    if isinstance(auth, dict) and auth.get('logged_in') is True and auth.get('site') in ea.SITES:
+        return str(auth['site'])
+    return ''
+
+
 class ThreadRunManager:
     """Manages active CLI runs, WebSocket pub/sub, cancellation, and auth status."""
 
@@ -2204,6 +2662,8 @@ class ThreadRunManager:
         self._compacting_meta: dict[str, dict] = {}
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._auto_compact_tasks: dict[str, asyncio.Task[None]] = {}
+        # 当前回合主+子代理合并进度；供本槽侧栏与 /internal/runtime-status 只读读取。
+        self._live_progress: dict[str, dict[str, Any]] = {}
         self.agy_live_metrics: dict[str, tuple[int, dict[str, Any]]] = {}
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
         self._active_proc_meta: dict[str, dict[str, Any]] = {}
@@ -2215,6 +2675,11 @@ class ThreadRunManager:
         self._soft_cancelled_threads: set[str] = set()
         self._interrupt_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._queued_turns: dict[str, list[dict[str, Any]]] = {}
+        # 回调不可序列化，也不进入公开队列快照；按队列项 id 生命周期单独保存。
+        self._queued_turn_callbacks: dict[str, dict[str, Any]] = {}
+        self._question_watchers: set[asyncio.Task[None]] = set()
+        # 队列项持有上传目录引用计数，出队后转交运行轮次保护，避免附件被后台回收。
+        self._queued_folder_refs: dict[str, list[str]] = {}
         self._queue_paused: dict[str, bool] = {}
         self._suppress_auto_dequeue: set[str] = set()
         self._global_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -2238,6 +2703,11 @@ class ThreadRunManager:
 
     async def close(self) -> None:
         """关闭运行器持有的常驻引擎连接；当前显式回收 Kimi ACP 空闲进程。"""
+        for task in list(self._question_watchers):
+            task.cancel()
+        if self._question_watchers:
+            await asyncio.gather(*list(self._question_watchers), return_exceptions=True)
+        self._question_watchers.clear()
         from .kimi_acp_server import close_kimi_pool
         await close_kimi_pool()
 
@@ -2273,12 +2743,12 @@ class ThreadRunManager:
             if callable(self.on_engine_used_hook):
                 self.on_engine_used_hook(engine, account_id)
                 return
-            if engine == 'workbuddy':
+            if is_workbuddy_engine(engine):
                 # 延迟导入避免模块循环依赖，仅在使用时才加载签到实现。
                 from . import workbuddy_checkin
                 fn = getattr(workbuddy_checkin, 'record_workbuddy_account_usage', None)
                 if callable(fn):
-                    fn(self.db, account_id)
+                    fn(self.db, account_id, engine=engine)
         except Exception:
             # 签到仅为旁路统计：任何异常都静默忽略，绝不打断对话执行。
             pass
@@ -2300,6 +2770,11 @@ class ThreadRunManager:
 
     def broadcast_global(self, event):
         etype = event.get('type')
+        if etype == 'thread_state' and isinstance(event.get('thread'), dict) and 'pending_question' in event['thread']:
+            # 全局线程状态只带待回答标量，完整选项统一由会话详情接口按需返回。
+            event = dict(event)
+            event['thread'] = dict(event['thread'])
+            event['thread'].pop('pending_question', None)
         if etype != 'thread_progress':
             self.state_revision += 1
             tid = event.get('thread_id') or (event.get('thread') or {}).get('id')
@@ -2309,6 +2784,108 @@ class ThreadRunManager:
             wire = WireEvent(event)
             for queue in list(self._global_subscribers):
                 enqueue_ws_event(queue, wire, droppable=(etype == 'thread_progress'))
+
+    def get_live_progress_map(self) -> dict[str, dict]:
+        """返回当前实例活跃回合的合并进度浅拷贝，并同步待回答标量。"""
+        progress_map = {thread_id: dict(progress) for thread_id, progress in self._live_progress.items()}
+        for thread_id in self.active_thread_ids():
+            progress_map.setdefault(thread_id, {})
+        for thread_id, progress in progress_map.items():
+            pending = self._pending_question_for_thread(thread_id)
+            progress.update(awaiting_input=bool(pending),
+                            pending_question_count=len(pending.get('questions') or []) if pending else 0,
+                            pending_question_mode=pending.get('mode') if pending else None)
+        return progress_map
+
+    def get_pending_questions_map(self) -> dict[str, dict]:
+        """返回待回答载荷，并完整保留同线程的所有子代理冒泡提问。"""
+        pending_map = {}
+        for thread_id in set(self._live_progress) | self.active_thread_ids():
+            pending = self.get_pending_question(thread_id)
+            if not pending:
+                continue
+            item = deepcopy(pending)
+            saq = _list_pending_subagent_questions_cached(thread_id)
+            if saq:
+                item['subagent_questions'] = [
+                    subagent_questions.format_question_for_thread_ui(record) for record in saq]
+            pending_map[thread_id] = item
+        return pending_map
+
+    def _pending_question_for_thread(self, thread_id: str) -> dict | None:
+        """统一读取主线程实时提问与冒泡子代理提问，避免运行状态口径分叉。"""
+        control = self._controls.get(thread_id)
+        live_q = control.pending_question if control else None
+        if live_q is None:
+            pending_saq = _list_pending_subagent_questions_cached(thread_id)
+            if pending_saq:
+                try:
+                    live_q = subagent_questions.format_question_for_thread_ui(pending_saq[0])
+                except Exception:
+                    live_q = None
+        return live_q
+
+    def _structured_question_payload(self, thread_id: str, pending: dict[str, Any]) -> dict[str, Any]:
+        """补齐 IM 回调与推送需要的稳定字段，不修改引擎持有的原始载荷。"""
+        payload = deepcopy(pending) if isinstance(pending, dict) else {}
+        questions = payload.get('questions') if isinstance(payload.get('questions'), list) else []
+        first = questions[0] if questions and isinstance(questions[0], dict) else {}
+        thread = self.db.get_thread(thread_id) or {}
+        payload.update(
+            id=str(payload.get('id') or payload.get('question_id') or ''),
+            question_id=str(payload.get('id') or payload.get('question_id') or ''),
+            thread_id=str(thread_id),
+            thread_title=str(payload.get('thread_title') or thread.get('title') or '云端会话'),
+            input_kind=str(payload.get('input_kind') or first.get('input_kind') or
+                           ('choice' if first.get('options') else 'text')),
+            multi_select=bool(payload.get('multi_select', first.get('multi_select', False))),
+            subagent_run_id=str(payload.get('subagent_run_id') or payload.get('source_run_id') or ''),
+        )
+        return payload
+
+    async def _invoke_question_opened(self, callback: Callable[[dict[str, Any]], Any],
+                                       thread_id: str, pending: dict[str, Any]) -> None:
+        """异步调用提问打开回调；同步/协程回调均支持，异常只记旁路日志。"""
+        try:
+            result = callback(self._structured_question_payload(thread_id, pending))
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logging.exception('提问打开回调异常 (thread_id=%s)', thread_id)
+
+    async def _watch_subagent_question_openings(self, thread_id: str, turn_task: asyncio.Task[None],
+                                                callback: Callable[[dict[str, Any]], Any],
+                                                seen_ids: set[str]) -> None:
+        """轮次运行期间补捕子代理冒泡提问打开事件，避免只轮询详情时丢 IM 回调。"""
+        while True:
+            try:
+                records = subagent_questions.list_pending_subagent_questions(thread_id)
+            except Exception:
+                records = []
+            for record in records:
+                qid = str(record.get('id') or '')
+                if not qid or qid in seen_ids:
+                    continue
+                seen_ids.add(qid)
+                _invalidate_saq_list_cache(thread_id)
+                await self._invoke_question_opened(callback, thread_id,
+                    subagent_questions.format_question_for_thread_ui(record))
+            if turn_task.done():
+                break
+            await asyncio.sleep(0.25)
+
+    def get_pending_question(self, thread_id: str) -> dict | None:
+        """按主线程实时、子代理冒泡、历史 followup 的顺序返回完整待回答问题。"""
+        pending = self._pending_question_for_thread(thread_id)
+        if pending:
+            return self._structured_question_payload(thread_id, pending)
+        thread = self.db.get_thread(thread_id)
+        if not thread:
+            return None
+        followup = self.followup_question_for_thread(thread)
+        if followup:
+            return self._structured_question_payload(thread_id, followup)
+        return None
 
     def invalidate_auth_cache(self) -> None:
         ea.invalidate_snapshots(self, 'snapshot')
@@ -2375,6 +2952,10 @@ class ThreadRunManager:
     def list_queued_turns(self, thread_id: str) -> list[dict[str, Any]]:
         return [self._public_item(item) for item in self._queued_turns.get(thread_id, [])]
 
+    def get_queue_items(self, thread_id: str) -> list[dict[str, Any]]:
+        """公开队列查询别名；返回值与 list_queued_turns 一致且不含回调。"""
+        return self.list_queued_turns(thread_id)
+
     def report_compact_progress(self, tid, phase):
         meta = self._compacting_meta.get(tid)
         if meta is not None and phase != meta['phase']:
@@ -2396,15 +2977,7 @@ class ThreadRunManager:
                       running_input_mode=control.running_input_mode if control else None)
         thread.update(running=self.is_running(tid), queued_turns=items, queued_count=len(items),
                       queue_paused=self.is_queue_paused(tid))
-        live_q = control.pending_question if control else None
-        if live_q is None:
-            # 主线程自身没有实时提问时，冒泡未决的子代理提问，让用户能在会话侧直接回答。
-            pending_saq = _list_pending_subagent_questions_cached(tid)
-            if pending_saq:
-                try:
-                    live_q = subagent_questions.format_question_for_thread_ui(pending_saq[0])
-                except Exception:
-                    live_q = None
+        live_q = self._pending_question_for_thread(tid)
         thread.update(awaiting_input=bool(live_q), pending_question=live_q,
                       pending_question_count=len(live_q.get('questions') or []) if live_q else 0,
                       pending_question_mode=live_q.get('mode') if live_q else None)
@@ -2493,10 +3066,151 @@ class ThreadRunManager:
             raise LookupError('该提问已过期或已处理')
         cleaned_answers, cleaned_note = interactive_questions.validate_question_submission(
             pending, action, answers, note)
+        acc = self._turn_accs.get(thread_id)
+        if acc is not None:
+            # 回答或跳过前把结构化决议快照写回关联工具事件与提问轨迹条目。
+            interactive_questions.apply_question_resolution(
+                pending, action, cleaned_answers, cleaned_note,
+                tool_events=acc.tool_events, trace_stream=acc.trace_stream)
         control.answer_question(question_id, action, cleaned_answers, cleaned_note)
         return dict(ok=True, mode='live', action=action, question_id=question_id,
                     summary=interactive_questions.summarize_question_answers(
                         pending, action, cleaned_answers, cleaned_note))
+
+    @staticmethod
+    def _normalize_question_answers(pending: dict[str, Any], answers: dict[str, Any]) -> dict[str, Any]:
+        """兼容 IM 的标量/列表答案与网页的 selected 结构。"""
+        questions = pending.get('questions') if isinstance(pending.get('questions'), list) else []
+        by_id = {str(item.get('id')): item for item in questions if isinstance(item, dict)}
+        normalized = {}
+        for key, value in answers.items():
+            question = by_id.get(str(key), {})
+            if isinstance(value, dict):
+                normalized[str(key)] = value
+            elif isinstance(value, list):
+                normalized[str(key)] = {'selected': value}
+            elif question.get('input_kind') == 'text':
+                normalized[str(key)] = {'other_text': str(value)}
+            else:
+                normalized[str(key)] = {'selected': [str(value)]}
+        return normalized
+
+    @staticmethod
+    def _question_answers_from_raw(pending: dict[str, Any], answers: dict | None, raw_text: str) -> tuple[dict | None, str]:
+        """将 IM 的纯文本回答兼容地转换为结构化 answers；多题时保留为备注。"""
+        if isinstance(answers, dict):
+            return ThreadRunManager._normalize_question_answers(pending, answers), str(raw_text or '')
+        raw = str(raw_text or '').strip()
+        if not raw:
+            return None, ''
+        if raw.startswith('{'):
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                return ThreadRunManager._normalize_question_answers(pending, parsed), ''
+        questions = pending.get('questions') if isinstance(pending.get('questions'), list) else []
+        if len(questions) == 1 and isinstance(questions[0], dict):
+            qid = str(questions[0].get('id') or 'q1')
+            if questions[0].get('input_kind') == 'text':
+                return {qid: {'other_text': raw}}, ''
+            return {qid: {'selected': [raw]}}, ''
+        return None, raw
+
+    def _record_followup_question_resolution(self, thread_id: str, followup: dict,
+                                             action: str, answers: dict | None = None, note: str = '') -> None:
+        """同步历史提问的决议与 dismiss 状态，避免网页继续展示旧卡片。"""
+        message_id = followup.get('message_id') if isinstance(followup, dict) else None
+        if message_id is None:
+            return
+        try:
+            trace = self.db.message_trace(thread_id, int(message_id))
+        except (TypeError, ValueError):
+            trace = None
+        if isinstance(trace, dict):
+            tool_events = trace.get('tool_events') if isinstance(trace.get('tool_events'), list) else []
+            stage_metrics = trace.get('stage_metrics') if isinstance(trace.get('stage_metrics'), dict) else {}
+            trace_stream = stage_metrics.get('trace_stream') if isinstance(stage_metrics.get('trace_stream'), list) else []
+            interactive_questions.apply_question_resolution(
+                followup, action, answers or {}, note,
+                tool_events=tool_events, trace_stream=trace_stream)
+            fields: dict[str, Any] = {'tool_events': tool_events}
+            if trace_stream:
+                fields['stage_metrics'] = dict(stage_metrics, trace_stream=trace_stream)
+            self.db.update_message(int(message_id), **fields)
+        self.dismiss_followup_question(thread_id, message_id)
+        self._followup_badges.pop(thread_id, None)
+
+    async def respond_question_unified(self, thread_id: str, answers: dict | None = None,
+                                       raw_text: str = '', question_id: str = '', action: str = 'submit') -> dict[str, Any]:
+        """统一回答 live 主线程、子代理冒泡与历史 followup 提问。"""
+        action = str(action or 'submit').strip()
+        pending = self.get_pending_question(thread_id)
+        selected_id = str(question_id or (pending or {}).get('id') or '').strip()
+        if not selected_id:
+            raise KeyError('当前没有等待回答的提问')
+        if selected_id.startswith(subagent_questions.QID_PREFIX):
+            record = subagent_questions.get_subagent_question(selected_id)
+            if record is None:
+                raise LookupError('该子代理提问已过期或已处理')
+            formatted = subagent_questions.format_question_for_thread_ui(record)
+            parsed_answers, note = self._question_answers_from_raw(formatted, answers, raw_text)
+            return self.respond_pending_question(thread_id, selected_id, action, parsed_answers, note)
+        control = self._controls.get(thread_id)
+        live = control.pending_question if control else None
+        if live is not None:
+            if str(live.get('id')) != selected_id:
+                raise LookupError('该提问已过期或已处理')
+            parsed_answers, note = self._question_answers_from_raw(live, answers, raw_text)
+            return self.respond_pending_question(thread_id, selected_id, action, parsed_answers, note)
+        thread = self.db.get_thread(thread_id)
+        followup = self.followup_question_for_thread(thread) if thread else None
+        if not followup or str(followup.get('id')) != selected_id:
+            raise LookupError('该提问已过期或已处理')
+        parsed_answers, note = self._question_answers_from_raw(followup, answers, raw_text)
+        cleaned_answers, cleaned_note = interactive_questions.validate_question_submission(
+            followup, action, parsed_answers, note)
+        if action in ('skip', 'decline', 'cancel'):
+            self._record_followup_question_resolution(
+                thread_id, followup, action, cleaned_answers, cleaned_note)
+            self.state_revision += 1
+            self.bump_thread_state(thread_id)
+            self._broadcast(thread_id, dict(type='turn_question', thread_id=thread_id,
+                message_id=followup.get('message_id'), awaiting_input=False,
+                pending_question=None, event=action))
+            fresh = self.enrich_thread_state(self.db.get_thread(thread_id) or {'id': thread_id})
+            fresh.pop('pending_question', None)
+            self.broadcast_global(dict(type='thread_state', thread_id=thread_id, thread=fresh))
+            return dict(ok=True, mode='followup', source='followup', action=action,
+                        question_id=selected_id, summary='已跳过提问')
+        answer_text = interactive_questions.format_followup_answer_text(
+            followup, cleaned_answers, cleaned_note)
+        override = thread.get('subagent_override') if isinstance(thread.get('subagent_override'), dict) else {}
+        await self.start_turn(
+            thread_id=thread_id, user_text=answer_text,
+            engine=str(thread.get('preferred_engine') or 'agy'),
+            model=str(thread.get('preferred_model') or ''),
+            effort=str(thread.get('preferred_effort') or ''),
+            exit_choice=str(thread.get('preferred_exit') or 'auto'),
+            permission_mode=str(thread.get('permission_mode') or 'auto'),
+            workspace_dir=thread.get('workspace_dir'),
+            account_mode=str(thread.get('preferred_account_mode') or ''),
+            account=str(thread.get('preferred_account') or ''),
+            default_subagent=str(override.get('harness') or ''),
+            default_subagent_model=str(override.get('model') or ''),
+            default_subagent_effort=str(override.get('effort') or ''),
+            default_subagent_account=str(override.get('account') or ''),
+            default_subagent_account_locked=override.get('account_locked'),
+            preserve_thread_prefs=True,
+        )
+        self._record_followup_question_resolution(
+            thread_id, followup, action, cleaned_answers, cleaned_note)
+        return dict(ok=True, mode='followup', source='followup', action='submit',
+                    question_id=selected_id,
+                    summary=interactive_questions.summarize_question_answers(
+                        followup, 'submit', cleaned_answers, cleaned_note),
+                    answer_text=answer_text, started=True)
 
     def _broadcast_queue(self, thread_id: str, *, release_lease: bool = True) -> None:
         if release_lease:
@@ -2524,8 +3238,12 @@ class ThreadRunManager:
                            subagent_lock_wait_sec: int | None = None, agy_native_orchestrator: bool | None = None,
                            default_subagent_account_locked: bool | None = None,
                            subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
+                           subagent_account_max_concurrency: int | None = None,
                            advisor_enabled: bool = False,
                            advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
+                           on_turn_finished: Callable[[dict[str, Any]], Any] | None = None,
+                           on_question_opened: Callable[[dict[str, Any]], Any] | None = None,
+                           suppress_push: bool = False, preserve_thread_prefs: bool = False,
                            **run_options) -> dict[str, Any]:
         if engine.startswith('custom_'):
             raise ValueError(CUSTOM_MAIN_ENGINE_ERROR)
@@ -2548,24 +3266,43 @@ class ThreadRunManager:
                        default_subagent_account=default_subagent_account,
                        default_subagent_account_locked=default_subagent_account_locked,
                        delegate_max_parallel=delegate_max_parallel, subagent_lock_wait_sec=subagent_lock_wait_sec,
+                       subagent_account_max_concurrency=subagent_account_max_concurrency,
                        subagent_step_timeout=subagent_step_timeout, subagent_verify_rounds=subagent_verify_rounds,
                        agy_native_orchestrator=agy_native_orchestrator,
                        advisor_enabled=advisor_enabled,
                        advisor_harness=advisor_harness, advisor_gate_limit=advisor_gate_limit,
                        advisor_breaker_pct=advisor_breaker_pct,
-                       workspace_dir=workspace_dir or thread['workspace_dir'], attachments=list(attachments or []))
+                       workspace_dir=workspace_dir or thread['workspace_dir'], attachments=list(attachments or []),
+                       suppress_push=suppress_push, preserve_thread_prefs=preserve_thread_prefs)
+        callbacks = dict(on_turn_finished=on_turn_finished, on_question_opened=on_question_opened)
+        protected_folders = _attachment_folders_for_turn(
+            options.get('attachments'), options.get('workspace_dir'), attachment_folders)
         if not self.is_running(thread_id) and not self._queued_turns.get(thread_id):
-            started = await self.start_turn(thread_id, user_text, **options)
+            if protected_folders:
+                acquire_upload_dirs(protected_folders)
+            try:
+                started = await self.start_turn(thread_id, user_text, on_turn_finished=on_turn_finished,
+                                                 on_question_opened=on_question_opened, **options)
+            finally:
+                # start_turn 已为运行中的任务单独持有目录引用，这里释放入队临时保护。
+                if protected_folders:
+                    release_upload_dirs(protected_folders)
             self.enrich_thread_state(started['thread'])
-            return dict(queued=False, steered=False, **started, queued_turns=self.list_queued_turns(thread_id))
+            return dict(queued=False, steered=False, started_immediately=True, **started,
+                        queued_turns=self.list_queued_turns(thread_id))
         items = self._queued_turns.setdefault(thread_id, [])
         if len(items) >= MAX_QUEUED_TURNS_PER_THREAD:
             raise ValueError('待发队列已满（最多 10 条）')
         item = dict(id=f'q_{uuid.uuid4().hex[:10]}', text=user_text.strip(), attachment_folders=list(attachment_folders or []),
                     created_at=time.time(), **options)
+        if protected_folders:
+            acquire_upload_dirs(protected_folders)
+            self._queued_folder_refs[item['id']] = protected_folders
         items.append(item)
+        self._queued_turn_callbacks[item['id']] = callbacks
         self._broadcast_queue(thread_id)
-        return dict(queued=True, steered=False, queued_item=self._public_item(item), queued_turns=self.list_queued_turns(thread_id),
+        return dict(queued=True, steered=False, position=len(items), queue_size=len(items),
+                    queued_item=self._public_item(item), queued_turns=self.list_queued_turns(thread_id),
                     thread=self.enrich_thread_state(thread))
 
     def remove_queued_turn(self, thread_id: str, queue_id: str, cleanup_files: bool = True, *,
@@ -2578,6 +3315,10 @@ class ThreadRunManager:
                     self._queued_turns.pop(thread_id, None)
                     self._queue_paused.pop(thread_id, None)
                 if cleanup_files:
+                    self._queued_turn_callbacks.pop(item['id'], None)
+                    refs = self._queued_folder_refs.pop(item['id'], [])
+                    if refs:
+                        release_upload_dirs(refs)
                     self._cleanup_attachment_folders(item['attachment_folders'], item['workspace_dir'])
                 self._broadcast_queue(thread_id, release_lease=release_lease)
                 return self._public_item(item) if cleanup_files else item
@@ -2586,16 +3327,41 @@ class ThreadRunManager:
     def clear_queued_turns(self, thread_id: str, cleanup_files: bool = True) -> int:
         items = self._queued_turns.pop(thread_id, [])
         self._queue_paused.pop(thread_id, None)
+        for item in items:
+            self._queued_turn_callbacks.pop(item['id'], None)
         if cleanup_files:
             for item in items:
+                refs = self._queued_folder_refs.pop(item['id'], [])
+                if refs:
+                    release_upload_dirs(refs)
                 self._cleanup_attachment_folders(item['attachment_folders'], item['workspace_dir'])
         self._broadcast_queue(thread_id)
         return len(items)
+
+    def clear_queue(self, thread_id: str) -> int:
+        """清空公开队列并释放其回调引用。"""
+        return self.clear_queued_turns(thread_id)
+
+    async def resume_queue(self, thread_id: str) -> bool:
+        """解除暂停并启动队头；无队列、已有轮次运行或启动失败时返回 False。"""
+        if self.is_running(thread_id) or not self._queued_turns.get(thread_id):
+            return False
+        self._queue_paused.pop(thread_id, None)
+        return (await self._start_next_queued(thread_id)) is True
+
+    def _release_queued_folder_refs(self, item_id: str) -> None:
+        """轮次成功启动后释放队列项持有的上传目录保护。"""
+        refs = self._queued_folder_refs.pop(item_id, [])
+        if refs:
+            release_upload_dirs(refs)
 
     def steer_turn(self, thread_id, expected_turn_id, request_id, user_text, attachments):
         control = self._controls.get(thread_id)
         if not control or control.id != expected_turn_id or thread_id in self._cancelled_threads:
             raise RuntimeError('目标轮次已结束或正在停止；消息未发送')
+        if (getattr(control, 'awaiting_input', False) or getattr(control, 'awaiting_permission', False)
+                or getattr(control, 'has_pending_requests', False) or self._pending_question_for_thread(thread_id)):
+            raise RuntimeError('当前正在等待问题回答或权限审批，请先提交选项或按 Tab 排队发送')
         if not isinstance(request_id, str) or not (1 <= len(request_id) <= 100):
             raise ValueError('缺少有效的追加请求标识')
         item = control.submit(request_id, user_text, attachments)
@@ -2627,7 +3393,16 @@ class ThreadRunManager:
         # 启动失败必须先恢复队列项，再允许释放本实例持有的租约。
         self._dequeueing.add(thread_id)
         try:
-            return await self.start_turn(thread_id, item['text'], _from_queue=True, **self._turn_options(item))
+            callbacks = self._queued_turn_callbacks.get(item['id'], {})
+            started = await self.start_turn(
+                thread_id, item['text'], _from_queue=True,
+                on_turn_finished=callbacks.get('on_turn_finished'),
+                on_question_opened=callbacks.get('on_question_opened'),
+                **self._turn_options(item))
+            self._queued_turn_callbacks.pop(item['id'], None)
+            # 新轮次已持有自己的上传目录引用，再释放队列侧保护，避免中间空窗。
+            self._release_queued_folder_refs(item['id'])
+            return started
         except BaseException:
             self._queued_turns.setdefault(thread_id, []).insert(0, item)
             if not self.is_running(thread_id):
@@ -2703,9 +3478,12 @@ class ThreadRunManager:
                 add_thread_holder(other_tid, str(other_row.get('title') or ''))
 
         from . import subagent_snapshot as _ss
+        from . import subagent_harness as _sh
         lock_root = _ss.default_storage_root('subagent_locks', self.db, workspace_dir)
+        other_locks = _sh.enrich_lock_conflicts(
+            _ss.inspect_workspace_lock_conflicts(workspace_dir, lock_root), db=self.db)
         other_locks = [
-            c for c in _ss.inspect_workspace_lock_conflicts(workspace_dir, lock_root)
+            c for c in other_locks
             if c.get('thread_id') != str(thread_id)
             and (c.get('pid') is None or _ss.is_pid_alive(c.get('pid')))
         ]
@@ -2875,10 +3653,12 @@ class ThreadRunManager:
         native_slash: bool = False,
         default_subagent: str = '', default_subagent_model: str = '', default_subagent_effort: str = '', default_subagent_timeout: int | None = None, delegate_review_rounds: int | None = None,
         account: str = "",
+        workbuddy_site: str = "",
         on_turn_finished: Callable[[dict[str, Any]], Any] | None = None,
         default_subagent_account: str = '',
         default_subagent_account_locked: bool | None = None,
         delegate_max_parallel: int | None = None, subagent_lock_wait_sec: int | None = None,
+        subagent_account_max_concurrency: int | None = None,
         subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
         agy_native_orchestrator: bool | None = None,
         suppress_push: bool = False,
@@ -2888,9 +3668,32 @@ class ThreadRunManager:
         _from_queue: bool = False,
         advisor_enabled: bool = False,
         advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
+        on_question_opened: Callable[[dict[str, Any]], Any] | None = None,
+        preserve_thread_prefs: bool = False,
+        im_direct_callback: bool = False,
     ) -> dict[str, Any]:
         if engine.startswith('custom_'):
             raise ValueError(CUSTOM_MAIN_ENGINE_ERROR)
+        # IM 默认值只用于补齐空白；网页端已保存的主审、模型、工作区与子代理策略优先。
+        if preserve_thread_prefs:
+            preserved = dict(preloaded_thread) if preloaded_thread is not None else (self.db.get_thread(thread_id) or {})
+            engine = str(preserved.get('preferred_engine') or engine)
+            model = str(preserved.get('preferred_model') or model)
+            effort = str(preserved.get('preferred_effort') or effort)
+            exit_choice = str(preserved.get('preferred_exit') or exit_choice)
+            permission_mode = str(preserved.get('permission_mode') or permission_mode)
+            workspace_dir = str(preserved.get('workspace_dir') or workspace_dir or '')
+            account_mode = str(preserved.get('preferred_account_mode') or account_mode)
+            account = str(preserved.get('preferred_account') or account)
+            override = preserved.get('subagent_override')
+            if isinstance(override, dict) and override.get('harness'):
+                default_subagent = str(override.get('harness') or default_subagent)
+                default_subagent_model = str(override.get('model') or default_subagent_model)
+                default_subagent_effort = str(override.get('effort') or default_subagent_effort)
+                default_subagent_account = str(override.get('account') or default_subagent_account)
+                if 'account_locked' in override:
+                    default_subagent_account_locked = bool(override.get('account_locked'))
+        im_callback_handled = bool(im_direct_callback or (on_turn_finished is not None and suppress_push))
         discovered_spec = await asyncio.to_thread(_discovered_main_engine, self.db, engine)
         if not discovered_spec and engine != cd.BUILTIN_AGENT_ID and engine not in ENGINE_SPECS:
             raise ValueError(f'不支持的引擎: {engine}')
@@ -2932,7 +3735,7 @@ class ThreadRunManager:
             except Exception:
                 pass
             # 待发项按入队快照执行；期间用户为后续轮次保存的模型、账号和工作区应保留。
-            if not _from_queue:
+            if not _from_queue and not preserve_thread_prefs:
                 title_fields.update(account_prefs, workspace_dir=ws_dir, preferred_engine=engine,
                                     preferred_model=model, preferred_effort=effort,
                                     preferred_exit=exit_choice, permission_mode=permission_mode)
@@ -2960,6 +3763,10 @@ class ThreadRunManager:
                                            'count': len(captured_memories)})
                 except Exception:
                     pass
+        protected_folders = _attachment_folders_for_turn(attachments, ws_dir)
+        if protected_folders:
+            acquire_upload_dirs(protected_folders)
+        task_created = False
         try:
             # 普通文本不读取斜杠配置；只有显式原生命令或以斜杠开头的文本才进入检测。
             is_native_slash = bool(native_slash)
@@ -2976,6 +3783,24 @@ class ThreadRunManager:
                             locked_main = configured_lock
                     except Exception:
                         locked_main = ''
+            if (engine == 'workbuddy' and mode != 'fixed' and not chosen_account and not locked_main):
+                # 未显式锁号时，按请求携带的站点或站点专属模型解析同站默认账号。
+                target_site = ''
+                if str(workbuddy_site or '').strip():
+                    try:
+                        target_site = ea.normalize_site(workbuddy_site)
+                    except ValueError:
+                        target_site = ''
+                if not target_site:
+                    target_site = ea.workbuddy_model_site(self.db, model)
+                if target_site in ea.SITES:
+                    active_id = ea.active(self.db, 'workbuddy')
+                    active_site = ea.account_site(self.db, 'workbuddy', active_id)
+                    if target_site != active_site:
+                        same_site_account = ea.active_for_site(self.db, 'workbuddy', target_site)
+                        if not same_site_account:
+                            raise ValueError(f'没有可用的 WorkBuddy {target_site} 站点账号')
+                        chosen_account = same_site_account
             allow_auto_switch = (mode != 'fixed') and (not is_native_slash) and (engine in ENGINE_SPECS) and af.is_auto_switch_enabled(self.db)
             if locked_main:
                 allow_auto_switch = False
@@ -3005,6 +3830,24 @@ class ThreadRunManager:
                 scoped_account = chosen_account or locked_main or _main_account(self.db, engine)
                 initial_switches = []
 
+            if is_workbuddy_engine(engine) and self.db is not None:
+                # 持久化本轮站点解析出的实际账号，供标题重生成/续跑恢复并防止跨站配对。
+                try:
+                    ctx_site = ea.account_site(self.db, engine, scoped_account)
+                    if ctx_site not in ea.SITES and str(workbuddy_site or '').strip():
+                        try:
+                            ctx_site = ea.normalize_site(workbuddy_site)
+                        except ValueError:
+                            ctx_site = ''
+                    if ctx_site not in ea.SITES and engine == 'workbuddy_intl':
+                        ctx_site = 'International'
+                    if ctx_site not in ea.SITES:
+                        ctx_site = ea.workbuddy_model_site(self.db, model)
+                    remember_thread_workbuddy_context(
+                        self.db, thread_id, account=scoped_account, site=ctx_site)
+                except Exception:
+                    pass
+
             # 在准备本轮上下文及创建后台任务时绑定预检后的账号
             with ea.bound(self.db, engine, scoped_account):
                 effective_exit = gb.effective_exit(self.db, engine, exit_choice,
@@ -3017,8 +3860,15 @@ class ThreadRunManager:
                     load_notice = ''
                 if load_notice:
                     prompt = load_notice + '\n\n' + prompt
-                missing_paths = ['.tailai_uploads/' + item['rel_path'] for item in attachments or []
-                                 if '.tailai_uploads/' + item['rel_path'] not in prompt]
+                missing_paths = []
+                for item in attachments or []:
+                    # 历史消息或异常请求可能携带损坏条目，仅拼接合法的非空路径。
+                    rel_path = item.get('rel_path') if isinstance(item, dict) else ''
+                    if not isinstance(rel_path, str) or not rel_path.strip():
+                        continue
+                    attachment_path = '.tailai_uploads/' + rel_path
+                    if attachment_path not in prompt:
+                        missing_paths.append(attachment_path)
                 if missing_paths:
                     prompt += '\n\n本轮附件：\n' + '\n'.join(missing_paths)
                 if prior_messages:
@@ -3030,11 +3880,24 @@ class ThreadRunManager:
                     target_engine=engine,
                     user_prompt=prompt,
                     workspace_dir=ws_dir,
+                    db=self.db,
+                    thread_id=thread_id,
                 )
 
                 def persist_turn_messages():
                     # 与 start_turn 使用同一账号作用域，但不跨线程触碰内存字典或 asyncio 原语。
                     with ea.bound(self.db, engine, scoped_account):
+                        started_at = time.time()
+                        atomic = getattr(self.db, 'create_turn_messages_atomic', None)
+                        if callable(atomic):
+                            return atomic(
+                                thread_id=thread_id, user_text=user_text or '', attachments=attachments,
+                                reuse_user=reuse_user, engine=engine, model=model, effort=effort,
+                                exit_id=effective_exit,
+                                handoff_from='' if is_native_slash else plan.handoff_from,
+                                started_at=started_at,
+                            )
+                        # 兼容旧版数据库或未实现原子接口的测试替身。
                         user_msg = reuse_user or self.db.add_message(
                             thread_id=thread_id,
                             role="user",
@@ -3046,8 +3909,6 @@ class ThreadRunManager:
                             exit_id=effective_exit,
                             status="done",
                         )
-                        if not reuse_user:
-                            user_msg['can_restore_workspace'] = self.db.capture_workspace(user_msg['id'], ws_dir)
                         assistant_msg = self.db.add_message(
                             thread_id=thread_id,
                             role="assistant",
@@ -3060,12 +3921,22 @@ class ThreadRunManager:
                             status="streaming",
                         )
                         fresh = self.db.set_thread_run_state(
-                            thread_id, last_status="running", last_started_at=time.time(), unread_done=0)
-                    return user_msg, assistant_msg, fresh
+                            thread_id, last_status="running", last_started_at=started_at, unread_done=0)
+                        return user_msg, assistant_msg, fresh
 
                 if thread_id in self._cancelled_threads:
                     raise RuntimeError("轮次已在启动过程中停止")
                 user_msg, assistant_msg, fresh = await asyncio.to_thread(persist_turn_messages)
+                if not reuse_user:
+                    def capture_workspace():
+                        with ea.bound(self.db, engine, scoped_account):
+                            return self.db.capture_workspace(user_msg['id'], ws_dir)
+                    try:
+                        user_msg['can_restore_workspace'] = await asyncio.to_thread(capture_workspace)
+                    except Exception:
+                        # 快照是恢复便利信息，失败不得回滚或阻断已原子落盘的轮次。
+                        logging.exception("轮次工作区快照失败 (thread_id=%s, message_id=%s)",
+                                          thread_id, user_msg['id'])
                 if thread_id in self._cancelled_threads:
                     self.db.update_message(assistant_msg['id'], status='interrupted', error_text='启动过程中已停止')
                     self.db.set_thread_run_state(thread_id, last_status='interrupted')
@@ -3096,7 +3967,37 @@ class ThreadRunManager:
                     if acc is not None:
                         acc.record_steer(item)
 
+                pending_state: dict[str, Any] = {'payload': None}
+
+                async def notify_question_opened(payload_to_send):
+                    if on_question_opened is not None:
+                        await self._invoke_question_opened(on_question_opened, thread_id, payload_to_send)
+
                 def on_question(pending_payload, event_kind):
+                    # 提问刚打开且确有挂起题目时，先幂等打标紧邻其前的说明正文，
+                    # 防止用户确认后模型调用普通工具时把说明当作普通阶段汇报折叠丢失。
+                    acc = self._turn_accs.get(thread_id)
+                    if event_kind == 'opened' and pending_payload:
+                        if acc is not None:
+                            acc.enrich_pending_question(pending_payload)
+                            control_obj = self._controls.get(thread_id)
+                            raw_pending = getattr(control_obj, '_pending_question', None) if control_obj else None
+                            if isinstance(raw_pending, dict) and raw_pending is not pending_payload:
+                                # 同步定位字段到 TurnControl 内部待回答载荷，保证详情与广播一致。
+                                for key in ('tool_id', 'anchor_trace_id', 'ts_ms', 'trace_item_id'):
+                                    raw_pending[key] = pending_payload.get(key)
+                        pending_state['payload'] = deepcopy(pending_payload)
+                        # IM 直接回调与 push 抑制相互独立：suppress_push 只关闭推送，不关闭提问回传。
+                        asyncio.create_task(notify_question_opened(pending_payload))
+                    elif event_kind in ('answer', 'answered', 'submit', 'skip', 'skipped',
+                                        'decline', 'cancel', 'resolved'):
+                        last_pending = pending_state.get('payload')
+                        if isinstance(last_pending, dict):
+                            if acc is not None:
+                                interactive_questions.apply_question_resolution(
+                                    last_pending, event_kind, {}, '',
+                                    tool_events=acc.tool_events, trace_stream=acc.trace_stream)
+                            pending_state['payload'] = None
                     self.state_revision += 1
                     self.bump_thread_state(thread_id)
                     self._broadcast(thread_id, dict(
@@ -3124,11 +4025,28 @@ class ThreadRunManager:
                                 title=str(pending_payload.get('title') or '等待你的回答'),
                                 body=str(pending_payload.get('message') or pending_payload.get('title') or '请回答当前提问'),
                                 status='awaiting_input', duration_ms=0,
+                                questions=deepcopy(pending_payload.get('questions') or []),
+                                question_id=str(pending_payload.get('id') or pending_payload.get('question_id') or ''),
+                                input_kind=str(pending_payload.get('input_kind') or
+                                    ((pending_payload.get('questions') or [{}])[0] or {}).get('input_kind') or
+                                    ('choice' if ((pending_payload.get('questions') or [{}])[0] or {}).get('options') else 'text')),
+                                multi_select=bool(pending_payload.get('multi_select') or
+                                    ((pending_payload.get('questions') or [{}])[0] or {}).get('multi_select') or False),
+                                thread_id=thread_id,
+                                thread_title=str((self.db.get_thread(thread_id) or {}).get('title') or '云端会话'),
+                                subagent_run_id=str(pending_payload.get('source_run_id') or pending_payload.get('subagent_run_id') or ''),
                                 dedup_token=f"question:{pending_payload['id']}")
                         except Exception:
                             # 推送旁路失败只记日志，不得影响提问与主轮次。
                             logging.exception("实时提问推送异常 (thread_id=%s)", thread_id)
 
+                initial_saq_ids = set()
+                if on_question_opened is not None:
+                    try:
+                        initial_saq_ids = {str(record.get('id') or '') for record in
+                            subagent_questions.list_pending_subagent_questions(thread_id)}
+                    except Exception:
+                        pass
                 self._controls[thread_id] = TurnControl(
                     assistant_msg['id'], adapter, publish, on_steer=on_steer, on_question=on_question)
                 self._queue_paused.pop(thread_id, None)
@@ -3142,6 +4060,7 @@ class ThreadRunManager:
                         default_subagent_account=default_subagent_account,
                         default_subagent_account_locked=default_subagent_account_locked,
                         delegate_max_parallel=delegate_max_parallel, subagent_lock_wait_sec=subagent_lock_wait_sec,
+                        subagent_account_max_concurrency=subagent_account_max_concurrency,
                         subagent_step_timeout=subagent_step_timeout, subagent_verify_rounds=subagent_verify_rounds,
                         agy_native_orchestrator=agy_native_orchestrator,
                         suppress_push=suppress_push,
@@ -3165,13 +4084,28 @@ class ThreadRunManager:
                         advisor_harness=advisor_harness,
                         advisor_gate_limit=advisor_gate_limit,
                         advisor_breaker_pct=advisor_breaker_pct,
+                        im_direct_callback=im_callback_handled,
                     )
                 )
                 self._active_tasks[thread_id] = task
+                if on_question_opened is not None:
+                    watcher = asyncio.create_task(self._watch_subagent_question_openings(
+                        thread_id, task, on_question_opened, initial_saq_ids),
+                        name=f'im-subagent-questions:{thread_id}')
+                    self._question_watchers.add(watcher)
+                    watcher.add_done_callback(self._question_watchers.discard)
+                task_created = True
         except BaseException:
+            if protected_folders and not task_created:
+                release_upload_dirs(protected_folders)
             self._release_idle_lease(thread_id)
             raise
-        task.add_done_callback(lambda _: self._release_idle_lease(thread_id))
+
+        def _release_turn_folder_protection(_task=None) -> None:
+            if protected_folders:
+                release_upload_dirs(protected_folders)
+
+        task.add_done_callback(_release_turn_folder_protection)
         self.bump_thread_state(thread_id)
         self.enrich_thread_state(fresh)
         self.broadcast_global({"type": "thread_state", "thread": fresh})
@@ -3204,8 +4138,8 @@ class ThreadRunManager:
             except Exception:
                 pass
         try:
-            pw = pwd.getpwnam("tailai")
-            if os.geteuid() == 0:
+            pw = hub_config.get_runner_pw()
+            if pw is not None and os.geteuid() == 0:
                 os.chown(cdir, pw.pw_uid, pw.pw_gid)
                 os.chown(cfg_json, pw.pw_uid, pw.pw_gid)
                 if claude_md.is_symlink():
@@ -3443,6 +4377,7 @@ class ThreadRunManager:
         default_subagent_account: str = '',
         default_subagent_account_locked: bool | None = None,
         delegate_max_parallel: int | None = None, subagent_lock_wait_sec: int | None = None,
+        subagent_account_max_concurrency: int | None = None,
         subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
         prior_messages: list[dict[str, Any]] | None = None,
         agy_native_orchestrator: bool | None = None,
@@ -3504,9 +4439,15 @@ class ThreadRunManager:
         acc._resumed = bool(resume_session_id)
         acc.scope_key = _main_slash_scope(self.db, engine, workspace_dir)
         base_env, preexec = get_runner_user_env()
-        from .subagent_harness import resolve_delegate_max_parallel, resolve_lock_wait_sec, resolve_subagent_runtime
+        from .subagent_harness import (
+            resolve_account_max_concurrency,
+            resolve_delegate_max_parallel,
+            resolve_lock_wait_sec,
+            resolve_subagent_runtime,
+        )
         delegate_max_parallel = resolve_delegate_max_parallel(self.db, delegate_max_parallel)
         subagent_lock_wait_sec = resolve_lock_wait_sec(self.db, subagent_lock_wait_sec)
+        resolved_account_max_concurrency = resolve_account_max_concurrency(self.db, subagent_account_max_concurrency)
         subagent_runtime = resolve_subagent_runtime(
             self.db,
             dict(subagent_step_timeout=subagent_step_timeout, subagent_verify_rounds=subagent_verify_rounds),
@@ -3547,6 +4488,7 @@ class ThreadRunManager:
                         TAILAI_DEFAULT_SUBAGENT_ACCOUNT=default_subagent_account,
                         TAILAI_DELEGATE_MAX_PARALLEL=str(delegate_max_parallel),
                         TAILAI_SUBAGENT_LOCK_WAIT_SEC=str(subagent_lock_wait_sec),
+                        TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY=str(resolved_account_max_concurrency),
                         TAILAI_SUBAGENT_STEP_TIMEOUT=str(subagent_runtime['subagent_step_timeout']),
                         TAILAI_SUBAGENT_VERIFY_ROUNDS=str(subagent_runtime['subagent_verify_rounds']),
                         TAILAI_DEFAULT_SUBAGENT_TIMEOUT=str(default_subagent_timeout), TAILAI_DELEGATE_REVIEW_ROUNDS=str(delegate_review_rounds))
@@ -3704,6 +4646,14 @@ class ThreadRunManager:
                 _apply_kimi_api_key_env(base_env, kimi_auth, effective_model, effective_effort)
 
         adapter = _cli_adapter(engine, native_slash=native_slash, compact_only=compact_only)
+        has_native_system_channel = (
+            engine == cd.BUILTIN_AGENT_ID
+            or adapter in ('app-server', 'agy-acp')
+            or (adapter == 'one-shot' and engine in ('claude', 'glm'))
+        )
+        if system_rules and not has_native_system_channel:
+            # 无独立系统通道的引擎在构造命令或启动适配器前拼入独立规则段。
+            prompt_to_send = f'<workspace-rules>\n{system_rules}\n</workspace-rules>\n\n' + prompt_to_send
         if engine.startswith('ext:') or engine == cd.BUILTIN_AGENT_ID:
             # 无原生进程时也登记停止事件，确保停止按钮能传到扩展进程或工具循环。
             self._active_proc_meta[thread_id] = meta
@@ -3769,6 +4719,7 @@ class ThreadRunManager:
                     thread_id=thread_id, message_id=assistant_msg_id,
                     default_subagent_account=default_subagent_account,
                     delegate_max_parallel=delegate_max_parallel, subagent_lock_wait_sec=subagent_lock_wait_sec,
+                    subagent_account_max_concurrency=subagent_account_max_concurrency,
                     subagent_step_timeout=subagent_runtime['subagent_step_timeout'],
                     subagent_verify_rounds=subagent_runtime['subagent_verify_rounds'],
                     advisor_enabled=advisor_enabled, advisor_harness=advisor_harness,
@@ -3780,6 +4731,7 @@ class ThreadRunManager:
                 await unregister()
 
         if adapter != 'one-shot':
+            hub_config.ensure_dual_env(base_env)
             env = gb.direct_env(base_env) if local else self.exit_router.build_cli_env(base_env, effective_exit, pty_mode=False)
             try:
                 if compact_only:
@@ -3797,6 +4749,7 @@ class ThreadRunManager:
                     prompt=prompt_to_send, model=effective_model, effort=effective_effort, permission=permission_mode, resume=resume_session_id,
                     attachments=attachments, control=self._controls[thread_id], acc=acc, progress=_on_progress,
                     register=register_native, reuse_pool=True)
+                acp_args = dict(args, stop_event=stop_event)
                 if adapter == 'app-server':
                     return await run_codex_server(**args, system_rules=system_rules, on_title=apply_native_title,
                         native_slash=native_slash and prompt_to_send.split(None, 1)[:1] == ['/review'])
@@ -3804,19 +4757,19 @@ class ThreadRunManager:
                     # 分层静默看门狗：注入排空态与子代理在跑探测回调，
                     # 防止孤儿后台进程把单轮对话或旧槽排空无限期拖死。
                     return await run_agy_acp_server(
-                        **args, stop_event=stop_event, system_rules=system_rules, on_title=apply_native_title,
+                        **acp_args, system_rules=system_rules, on_title=apply_native_title,
                         is_draining=self._build_agy_drain_probe(),
                         has_active_subagents=self._build_agy_subagent_probe(thread_id, assistant_msg_id))
                 if adapter == 'dsh-acp':
                     # 延迟导入：dsh_acp_server 与主流程并行落盘，按需加载避免启动期耦合。
                     from . import dsh_acp_server
-                    return await dsh_acp_server.run_dsh_acp_server(**args, stop_event=stop_event)
+                    return await dsh_acp_server.run_dsh_acp_server(**acp_args)
                 if adapter == 'kimi-acp':
                     from .kimi_acp_server import run_kimi_acp_turn
                     return await run_kimi_acp_turn(
-                        **{**args, 'permission': 'plan' if permission_mode == 'plan' else 'auto'},
-                        stop_event=stop_event, account_key=main_account, on_title=apply_native_title)
-                return await run_pi_rpc_server(**args, stop_event=stop_event, on_title=apply_native_title)
+                        **{**acp_args, 'permission': 'plan' if permission_mode == 'plan' else 'auto'},
+                        account_key=main_account, on_title=apply_native_title)
+                return await run_pi_rpc_server(**acp_args, on_title=apply_native_title)
             except ProviderBudgetStopped as exc:
                 return acc, 1, str(exc)
             finally:
@@ -3870,17 +4823,14 @@ class ThreadRunManager:
             if engine == "codex" and resume_session_id:
                 acc._codex_usage_baseline = codex_usage_baseline(
                     base_env.get("CODEX_HOME") or str(Path(base_env["HOME"]) / ".codex"), resume_session_id)
-            if engine == "workbuddy" and permission_mode != "plan":
+            if is_workbuddy_engine(engine) and permission_mode != "plan":
                 base_env["CODEBUDDY_IS_SANDBOX"] = "1"
 
-        # 无独立系统通道的引擎保留清晰包裹的独立规则段。
-        if system_rules and engine not in ('agy', 'codex', 'claude', 'glm'):
-            prompt_to_send = f'<workspace-rules>\n{system_rules}\n</workspace-rules>\n\n' + prompt_to_send
-
+        hub_config.ensure_dual_env(base_env)
         env = gb.direct_env(base_env) if local else self.exit_router.build_cli_env(base_env, effective_exit, pty_mode=False)
         stderr_chunks: list[str] = []
 
-        if engine == 'workbuddy':
+        if is_workbuddy_engine(engine):
             wb_start = time.time_ns() // 1_000_000
             wb_mark = wb.checkpoint(wb.transcript(home_path, workspace_dir, resume_session_id))
         proc = await asyncio.create_subprocess_exec(
@@ -3898,7 +4848,7 @@ class ThreadRunManager:
         # 一次性 CLI 子进程成功拉起后，后续首个进度事件即可携带提交状态。
         acc.mark_prompt_dispatched()
         # 官方 CLI 进程已拉起：非网关/本地直连场景记录一次账号使用签到。
-        if engine == 'workbuddy' and not (gateway or local_provider or local):
+        if is_workbuddy_engine(engine) and not (gateway or local_provider or local):
             self._notify_engine_used(engine, _main_account(self.db, engine))
 
         async def write_stdin():
@@ -3958,6 +4908,12 @@ class ThreadRunManager:
         stop_task = asyncio.create_task(stop_event.wait())
         tasks = readers | {wait_task, stop_task, asyncio.create_task(write_stdin())}
         pending = readers.copy()
+
+        async def terminate_proc_tree(*, grace_seconds=1.5):
+            # 预算中止与异常退出共用同一进程树清理入口，保留原有宽限与令牌补扫。
+            await _terminate_pids_and_pgid(proc.pid, _find_pids_by_turn_token(turn_token),
+                grace_seconds=grace_seconds, turn_token=turn_token)
+
         try:
             # 已注册的 wait() 可能在收割主进程后仍等管道关闭，另查 returncode。
             while proc.returncode is None and not stop_event.is_set():
@@ -3984,10 +4940,10 @@ class ThreadRunManager:
                     break
             rc = proc.returncode if proc.returncode is not None else -9
         except ProviderBudgetStopped as exc:
-            await _terminate_pids_and_pgid(proc.pid, _find_pids_by_turn_token(turn_token), grace_seconds=0, turn_token=turn_token)
+            await terminate_proc_tree(grace_seconds=0)
             rc, stderr_chunks = 1, [str(exc)]
         except BaseException:
-            await _terminate_pids_and_pgid(proc.pid, _find_pids_by_turn_token(turn_token), turn_token=turn_token)
+            await terminate_proc_tree()
             raise
         finally:
             _close_proc_pipes(proc)
@@ -3996,7 +4952,46 @@ class ThreadRunManager:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await unregister()
-        if engine == 'workbuddy' and rc == 0:
+        if is_workbuddy_engine(engine):
+            # 仅信任已登录授权文件中的站点，同时结合本轮绑定账号与模型站点；国际引擎或任一为国际站则强制按国际站处理。
+            account_site = ''
+            try:
+                bound_account = ea.active(self.db, engine) if self.db is not None else ''
+                if bound_account:
+                    account_site = ea.account_site(self.db, engine, bound_account)
+            except Exception:
+                account_site = ''
+            auth_site = ''
+            try:
+                auth_state = inspect_workbuddy_local_auth(home_path)
+                if (isinstance(auth_state, dict) and auth_state.get('logged_in') is True
+                        and auth_state.get('site') in ('China', 'International')):
+                    auth_site = str(auth_state['site'])
+            except Exception:
+                auth_site = ''
+            model_site = ''
+            try:
+                model_site = ea.workbuddy_model_site(self.db, model)
+            except Exception:
+                model_site = ''
+            site_signals = (account_site, auth_site, model_site, 'International' if engine == 'workbuddy_intl' else '')
+            if 'International' in site_signals:
+                acc.workbuddy_site = 'International'
+            elif 'China' in site_signals:
+                acc.workbuddy_site = 'China'
+            else:
+                acc.workbuddy_site = ''
+        if is_workbuddy_engine(engine):
+            # 透传模型实际倍率，0× 模型由遥测标记限时免费，避免把国际站整站误标为免费。
+            try:
+                wb_binary = str(ENGINE_SPECS.get(engine, {}).get('binary') or '')
+                rate = wb.model_rate(home_path, wb_binary, effective_model or model, site=acc.workbuddy_site or None)
+                acc.workbuddy_model_rate = rate
+                acc.workbuddy_rate_tag = wb.format_rate_tag(rate) if rate is not None else ''
+            except Exception:
+                pass
+        # 仅明确为中国站时统计单轮积分；国际站与未知站点均不解析积分消耗。
+        if engine == 'workbuddy' and rc == 0 and acc.workbuddy_site == 'China':
             path = wb.transcript(home_path, workspace_dir, acc.session_id)
             acc.workbuddy_credits = await asyncio.to_thread(wb.turn_credits, path,
                 wb_mark if acc.session_id == resume_session_id else None, wb_start)
@@ -4022,6 +5017,7 @@ class ThreadRunManager:
         default_subagent_account: str = '',
         default_subagent_account_locked: bool | None = None,
         delegate_max_parallel: int | None = None, subagent_lock_wait_sec: int | None = None,
+        subagent_account_max_concurrency: int | None = None,
         subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
         allow_auto_switch: bool = False,
         initial_account: str = '',
@@ -4034,15 +5030,21 @@ class ThreadRunManager:
         user_msg_id: int | None = None,
         advisor_enabled: bool = False,
         advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
+        im_direct_callback: bool = False,
     ) -> None:
         t0 = time.perf_counter()
+        turn_started_at = time.time()
         acc = StreamTurnAccumulator(engine, model=model, turn_start=t0)
+        # 轮次累加器在任务启动时即登记，保证提问打开回调即使前置于适配器握手也能拿到轨迹锚点。
+        self._turn_accs[thread_id] = acc
         status, combined_err, exit_ip = 'error', '', ''
         if native_slash:
             plan.final_prompt, plan.handoff_from = user_text, ''
         final_prompt = plan.final_prompt
         last_metrics = last_global = float('-inf')
         live = {}
+        subagent_progress = dict(subagent_tokens=0, subagent_cost_usd=0.0,
+                                 subagent_count=0, subagent_running=0)
 
         # 自动切号状态：仅在额度耗尽时换号，已试过的账号不重复尝试。
         current_account = initial_account or _main_account(self.db, engine)
@@ -4065,16 +5067,18 @@ class ThreadRunManager:
         last_exit_ip: str | None = None
         # 纯用量变化也要推送，保证工具执行/长思考期间上下文与阶段实时跳动。
         last_usage_sig: tuple[Any, ...] | None = None
+        last_trace_sig: tuple[Any, ...] | None = None
         last_hb_sent = float('-inf')
 
         def progress(heartbeat_only=False):
-            nonlocal live, last_metrics, last_global, sent_initial, last_content, last_thinking, last_tools_sig, last_exit_ip, last_usage_sig, last_hb_sent
+            nonlocal live, last_metrics, last_global, sent_initial, last_content, last_thinking, last_tools_sig, last_exit_ip, last_usage_sig, last_trace_sig, last_hb_sent
             now = time.perf_counter()
             elapsed = int((now-t0)*1000)
             cur_usage_sig = (acc.input_tokens, acc.cached_tokens, acc.output_tokens, acc.reasoning_tokens,
                              len(acc.api_steps), len(acc.agy_prompt_usage), acc.current_phase(), acc.agy_usage_scope,
                              acc.context_window, acc.agy_context_updated_at)
             usage_changed = cur_usage_sig != last_usage_sig
+            rebuilt_live = False
             # 先判定用量是否变化，再决定是否重建 live；否则 0.25s 内到达的
             # 纯 usage 事件会广播旧 telemetry，并提前覆盖 last_usage_sig。
             if usage_changed or now-last_metrics >= .25:
@@ -4109,6 +5113,8 @@ class ThreadRunManager:
                     }
                 if acc.agy_usage_scope == 'prompt':
                     self.agy_live_metrics[thread_id] = assistant_msg_id, live['stage_metrics']
+                last_trace_sig = _stream_trace_signature(acc.trace_stream)
+                rebuilt_live = True
             if not heartbeat_only or not sent_initial:
                 delta: dict[str, Any] = {}
                 cur_content = acc.content
@@ -4117,7 +5123,8 @@ class ThreadRunManager:
                 if not sent_initial or cur_content != last_content:
                     delta['content'] = cur_content
                     last_content = cur_content
-                if not sent_initial or cur_thinking != last_thinking:
+                thinking_changed = not sent_initial or cur_thinking != last_thinking
+                if thinking_changed:
                     delta['thinking'] = cur_thinking
                     last_thinking = cur_thinking
                 if not sent_initial or cur_tools_sig != last_tools_sig:
@@ -4125,6 +5132,22 @@ class ThreadRunManager:
                     last_tools_sig = cur_tools_sig
                 exit_changed = exit_ip != last_exit_ip
                 if not sent_initial or delta or exit_changed or usage_changed:
+                    cur_trace_sig = _stream_trace_signature(acc.trace_stream)
+                    if not rebuilt_live and (thinking_changed or cur_trace_sig != last_trace_sig):
+                        # thinking/轨迹已更新但尚未到 250ms 全量重建窗口：只替换轨迹字段，
+                        # 复制字典保留历史帧与锁队列、切号、AGY 实时指标等全部既有字段。
+                        trace_metrics = acc.build_trace_metrics()
+                        live = dict(live)
+                        stage_metrics = dict(live.get('stage_metrics') or {})
+                        for key in ('trace_stream', 'thinking_segments', 'commentary_count', 'thinking_headline'):
+                            live.pop(key, None)
+                            stage_metrics.pop(key, None)
+                        live.update(trace_metrics)
+                        stage_metrics.update(trace_metrics)
+                        live['stage_metrics'] = compact_streaming_stage_metrics(stage_metrics)
+                        if acc.agy_usage_scope == 'prompt':
+                            self.agy_live_metrics[thread_id] = assistant_msg_id, live['stage_metrics']
+                    last_trace_sig = cur_trace_sig
                     sent_initial = True
                     last_exit_ip = exit_ip
                     last_usage_sig = cur_usage_sig
@@ -4137,14 +5160,38 @@ class ThreadRunManager:
                                 message_id=assistant_msg_id, exit_ip=exit_ip, telemetry=live))
             if now-last_global >= .8:
                 last_global = now
-                self.broadcast_global(dict(type='thread_progress', thread_id=thread_id, running=True, elapsed_ms=elapsed,
-                                           phase=acc.current_phase(), tokens=live['total_tokens'], cost_usd=live['cost_usd']))
+                main_tokens = int(live.get('total_tokens') or 0)
+                main_cost_usd = round(float(live.get('cost_usd') or 0.0), 6)
+                subagent_tokens = int(subagent_progress.get('subagent_tokens') or 0)
+                subagent_cost_usd = round(float(subagent_progress.get('subagent_cost_usd') or 0.0), 6)
+                subagent_count = int(subagent_progress.get('subagent_count') or 0)
+                subagent_running = int(subagent_progress.get('subagent_running') or 0)
+                payload = dict(
+                    type='thread_progress', thread_id=thread_id, running=True,
+                    message_id=assistant_msg_id, elapsed_ms=elapsed,
+                    phase='tools' if subagent_running else acc.current_phase(),
+                    tokens=main_tokens + subagent_tokens,
+                    cost_usd=round(main_cost_usd + subagent_cost_usd, 6),
+                    main_tokens=main_tokens, subagent_tokens=subagent_tokens,
+                    subagent_count=subagent_count, subagent_running=subagent_running,
+                    main_cost_usd=main_cost_usd,
+                    subagent_cost_usd=subagent_cost_usd,
+                    started_at_ms=int(turn_started_at * 1000),
+                )
+                self._live_progress[thread_id] = {key: value for key, value in payload.items() if key != 'type'}
+                self.broadcast_global(payload)
 
         async def heartbeat():
+            nonlocal subagent_progress
             last_runs, checked = [], float('-inf')
+
+            def load_subagent_runs():
+                # 与 WS 心跳共用锁等待序列化，并在线程池中完成文件锁检查，避免阻塞事件循环。
+                return [attach_subagent_lock_wait(run, self.db)
+                        for run in self.db.list_subagent_runs_for_message(thread_id, assistant_msg_id)]
+
             while True:
                 checkpoint_changed = await acc.refresh_agy_checkpoint()
-                progress(heartbeat_only=not checkpoint_changed)
                 now = time.monotonic()
                 if now - checked >= 1.5:
                     checked = now
@@ -4152,39 +5199,56 @@ class ThreadRunManager:
                     reap_dead = getattr(self.db, 'reap_dead_subagent_runs', None)
                     if callable(reap_dead):
                         try:
-                            reap_dead(thread_id, assistant_msg_id)
+                            await asyncio.to_thread(reap_dead, thread_id, assistant_msg_id)
                         except Exception:
                             # 旧版数据库没有该方法或回收失败时，不得打断主回合心跳。
                             pass
+                    # 复用 1.5 秒子代理刷新节流，且只读轻量聚合；实时统计不依赖前端是否订阅。
+                    summary_fn = getattr(self.db, 'get_subagent_progress_summary', None)
+                    if callable(summary_fn):
+                        try:
+                            subagent_progress = await asyncio.to_thread(summary_fn, thread_id, assistant_msg_id)
+                        except Exception:
+                            # 瞬时读库失败保留上一次汇总，绝不打断主代理执行。
+                            pass
                     if self._subscribers.get(thread_id):
-                        runs = self.db.list_subagent_runs_for_message(thread_id, assistant_msg_id)
+                        try:
+                            runs = await asyncio.to_thread(load_subagent_runs)
+                        except Exception:
+                            runs = last_runs
                         if runs != last_runs:
                             self._broadcast(thread_id, dict(type='turn_update', thread_id=thread_id,
                                             message_id=assistant_msg_id, subagent_runs=runs))
                             last_runs = runs
+                progress(heartbeat_only=not checkpoint_changed)
                 await asyncio.sleep(.25)
 
         # 轮始轻量采集工作区文件基线（仅当工作区是合法目录；失败不阻塞轮次）。
         turn_baseline: dict[str, Any] | None = None
-        if workspace_dir and Path(workspace_dir).is_dir():
-            try:
-                from . import subagent_snapshot as _ss
-                # run_id 附带随机后缀：快照根目录可能被同进程多会话共享，避免历史目录残留导致 mkdir 冲突。
-                turn_baseline = await asyncio.to_thread(
-                    _ss.capture_run_baseline, workspace_dir,
-                    f'main-turn-{assistant_msg_id}-{uuid.uuid4().hex[:8]}')
-            except Exception:
-                turn_baseline = None
-
-        ticker = asyncio.create_task(heartbeat())
+        ticker = None
+        turn_acc = acc
+        turn_control = self._controls.get(thread_id)
+        active_auto_turn = None
         try:
+            # 基线采集也必须位于主 try 内，确保启动窗口取消时 finally 能清理控制态。
+            if workspace_dir and Path(workspace_dir).is_dir():
+                try:
+                    from . import subagent_snapshot as _ss
+                    # run_id 附带随机后缀：快照根目录可能被同进程多会话共享，避免历史目录残留导致 mkdir 冲突。
+                    turn_baseline = await asyncio.to_thread(
+                        _ss.capture_run_baseline, workspace_dir,
+                        f'main-turn-{assistant_msg_id}-{uuid.uuid4().hex[:8]}')
+                except Exception:
+                    turn_baseline = None
+
+            ticker = asyncio.create_task(heartbeat())
             # 主对话默认不加锁阻塞；公共默认空间静默放行，专属项目目录在存在并行可写任务时仅发非阻塞轻提示。
             if (permission_mode == 'auto' and not native_slash and workspace_dir
                     and Path(workspace_dir).is_dir() and not _is_shared_default_workspace(workspace_dir)):
                 thread_row = self.db.get_thread(thread_id) or {}
                 thread_title = str(thread_row.get('title') or '').strip()
                 concurrent_notice = self._detect_concurrent_auto_writers(thread_id, workspace_dir)
-                self._active_auto_turns[thread_id] = {
+                self._active_auto_turns[thread_id] = active_auto_turn = {
                     'workspace': str(Path(workspace_dir).resolve()),
                     'title': thread_title,
                 }
@@ -4264,6 +5328,7 @@ class ThreadRunManager:
                         default_subagent_account=default_subagent_account,
                         default_subagent_account_locked=default_subagent_account_locked,
                         delegate_max_parallel=delegate_max_parallel, subagent_lock_wait_sec=subagent_lock_wait_sec,
+                        subagent_account_max_concurrency=subagent_account_max_concurrency,
                         subagent_step_timeout=subagent_step_timeout, subagent_verify_rounds=subagent_verify_rounds,
                         agy_native_orchestrator=agy_native_orchestrator,
                         account_switches=account_switches,
@@ -4422,6 +5487,8 @@ class ThreadRunManager:
                             user_prompt=user_text,
                             workspace_dir=workspace_dir,
                             force_full_handoff=True,
+                            db=self.db,
+                            thread_id=thread_id,
                         )
                         base_plan.final_prompt = af.build_midturn_continuation_prompt(
                             base_plan.final_prompt, useful_content, list(acc.tool_events),
@@ -4437,6 +5504,8 @@ class ThreadRunManager:
                             target_engine=engine,
                             user_prompt=user_text,
                             workspace_dir=workspace_dir,
+                            db=self.db,
+                            thread_id=thread_id,
                         )
                     final_prompt = current_plan.final_prompt
                     acc = StreamTurnAccumulator(engine, model=model, turn_start=t0)
@@ -4464,6 +5533,8 @@ class ThreadRunManager:
                         user_prompt=user_text,
                         workspace_dir=workspace_dir,
                         force_full_handoff=True,
+                        db=self.db,
+                        thread_id=thread_id,
                     )
                     final_prompt = fallback_plan.final_prompt
                     acc = StreamTurnAccumulator(engine, model=model, turn_start=t0)
@@ -4483,6 +5554,7 @@ class ThreadRunManager:
                             default_subagent_account=default_subagent_account,
                             default_subagent_account_locked=default_subagent_account_locked,
                             delegate_max_parallel=delegate_max_parallel, subagent_lock_wait_sec=subagent_lock_wait_sec,
+                            subagent_account_max_concurrency=subagent_account_max_concurrency,
                             subagent_step_timeout=subagent_step_timeout, subagent_verify_rounds=subagent_verify_rounds,
                             agy_native_orchestrator=agy_native_orchestrator,
                             account_switches=account_switches,
@@ -4538,6 +5610,11 @@ class ThreadRunManager:
                 combined_err = (combined_err + '\n' + verify_no_backup_hint).strip()
 
             status = acc.finish(rc)
+            if status == 'error':
+                combined_err = "\n".join(acc.errors).strip() or combined_err
+                # 失败收口会改用累积错误列表，需保留此前生成的锁定/显式账号提示。
+                if quota_lock_hint and quota_lock_hint not in combined_err:
+                    combined_err = (combined_err + '\n' + quota_lock_hint).strip()
             if (rc and not getattr(acc, 'agy_cli_error', False)
                     and not getattr(acc, 'agy_provider_stop', False)
                     and not getattr(acc, 'agy_verification_required', False)
@@ -4560,11 +5637,20 @@ class ThreadRunManager:
         except Exception as exc:
             status, combined_err = 'error', f'执行异常: {exc}'
         finally:
-            self._active_auto_turns.pop(thread_id, None)
+            if active_auto_turn is not None and self._active_auto_turns.get(thread_id) is active_auto_turn:
+                self._active_auto_turns.pop(thread_id, None)
             self._waiting_lock_threads.pop(thread_id, None)
-            self._controls.pop(thread_id).close()
-            self._turn_accs.pop(thread_id, None)
-            ticker.cancel()
+            if self._controls.get(thread_id) is turn_control:
+                self._controls.pop(thread_id, None)
+                if turn_control is not None:
+                    turn_control.close()
+            if self._turn_accs.get(thread_id) is turn_acc:
+                self._turn_accs.pop(thread_id, None)
+            live_state = self._live_progress.get(thread_id)
+            if isinstance(live_state, dict) and live_state.get('message_id') == assistant_msg_id:
+                self._live_progress.pop(thread_id, None)
+            if ticker is not None:
+                ticker.cancel()
             await acc.refresh_agy_checkpoint(force=True)
             if engine == 'agy' and acc.session_id and not acc.native_title_received:
                 try:
@@ -4598,10 +5684,30 @@ class ThreadRunManager:
             counts = {key: metrics[key] for key in ('input_tokens','output_tokens','cached_tokens','reasoning_tokens','cost_usd')}
             final_status = status
             final_content = acc.content or ('（已手动停止生成）' if final_status == 'cancelled' else '')
+            # 终态收口：把已打标的提问前说明按时间序前置合成到正文顶部（含归一化去重），
+            # 并写回 acc.content，保证 DB 落库与 turn_done WebSocket 广播内容 100% 一致。
+            # 打标在轮次进行中（提问工具注册/提问事件打开）即已完成，先于本次 build_telemetry。
+            final_content = acc.compose_final_content(final_content)
+            acc._content = final_content
             if final_content:
                 # 全路径固化本轮对话图片，工作区相对路径以实际执行目录为基站
                 local_media.snapshot_ephemeral_images(final_content, thread_workspace=workspace_dir)
             final_error = combined_err[:2000] if final_status == 'error' else ''
+            terminal_message = {
+                'id': assistant_msg_id,
+                'role': 'assistant',
+                'status': final_status,
+                'error_text': final_error,
+                'content_head': final_content,
+                'content_tail': final_content,
+                'stored_plans': acc.tool_events,
+                'stage_metrics': metrics,
+            }
+            terminal_thread = dict(self.db.get_thread(thread_id) or {'id': thread_id})
+            # 当前轮刚刚落库，派生判定按本轮新鲜终态处理，不受历史更新时间影响。
+            terminal_thread['updated_at'] = time.time()
+            turn_outcome = inbox_core.effective_turn_outcome(
+                terminal_thread, terminal_message, now=terminal_thread['updated_at'])
             try:
                 upd_kwargs = dict(
                     content=final_content,
@@ -4658,9 +5764,11 @@ class ThreadRunManager:
                     self.db.save_reported_window(engine, effective_model, acc.context_window)
                     self.broadcast_global(dict(type='context_windows', context_windows=context_catalog(self.db)))
                 run_state = dict(last_status=final_status, last_duration_ms=duration_ms,
-                                 unread_done={'done': 1, 'error': 2, 'interrupted': 2, 'failed': 2}.get(final_status, 0))
-                # 只有真正完成的轮次才能刷新完成时间，报错不得覆盖上一条成功记录。
-                if final_status == 'done':
+                                 unread_done=(2 if turn_outcome['outcome'] in {'failed', 'interrupted'}
+                                              and turn_outcome['inbox_kind'] != 'needs_confirm'
+                                             else 1 if final_status == 'done' else 0))
+                # 只有有效完成的轮次才能刷新完成时间；派生中断或待输入不得覆盖上一条成功记录。
+                if turn_outcome['is_effective_done']:
                     run_state['last_done_at'] = time.time()
                 self.db.set_thread_run_state(thread_id, **run_state)
             finally:
@@ -4708,8 +5816,19 @@ class ThreadRunManager:
                         self._followup_badges[thread_id] = (followup['message_id'], len(followup['questions']))
                     else:
                         self._followup_badges.pop(thread_id, None)
+                final_outcome = inbox_core.effective_turn_outcome(fresh, terminal_message, now=time.time())
+                # 结构化兜底提问在运行态收尾后才可提取；若此时才进入待输入，
+                # 撤回本轮刚写入的完成时间，保持 last_done_at 只代表有效完成。
+                if (final_status == 'done' and turn_outcome['is_effective_done']
+                        and not final_outcome['is_effective_done']):
+                    previous_done_at = terminal_thread.get('last_done_at') or 0
+                    self.db.set_thread_run_state(thread_id, last_done_at=previous_done_at,
+                                                 touch_updated_at=False)
+                    fresh['last_done_at'] = previous_done_at
+                # turn_done 广播携带前置合成后的完整终态正文：后台标签页或待发队列连跑
+                # 跳过 selectThread 重拉时，前端也能立即拿到与 DB 落库一致的完整正文。
                 self._broadcast(thread_id, dict(type='turn_done', thread_id=thread_id, message_id=assistant_msg_id,
-                                                status=final_status, error_text=final_error, thread=fresh))
+                                                status=final_status, error_text=final_error, content=final_content, thread=fresh))
                 global_state = dict(fresh)
                 global_state.pop('pending_question', None)
                 self.broadcast_global(dict(type='thread_state', thread=global_state, finished_status=final_status))
@@ -4717,10 +5836,10 @@ class ThreadRunManager:
                 if (not suppress_push and self.push_hub is not None
                         and final_status in ('done', 'error', 'interrupted', 'failed')):
                     try:
-                        if final_status in ('error', 'interrupted', 'failed'):
-                            event_type = 'error'
-                        elif fresh.get('inbox_kind') == 'needs_confirm':
+                        if final_outcome['inbox_kind'] == 'needs_confirm':
                             event_type = 'needs_confirm'
+                        elif final_outcome['outcome'] in {'failed', 'interrupted'}:
+                            event_type = 'error'
                         else:
                             event_type = 'done'
                         title = str(fresh.get('title') or '云端会话')
@@ -4750,10 +5869,12 @@ class ThreadRunManager:
                         # 配额预刷只做后台优化，不能打断本轮收尾或队列续跑。
                         pass
             # 长任务提醒引擎终态回调：『跑完推我』与长任务完工摘要走独立 remind: 命名空间。
+            # IM 已直接回传正文时消费提醒标记但不发送第二条完工摘要。
+            im_callback_handled = bool(im_direct_callback or (on_turn_finished is not None and suppress_push))
             # 任何异常都只记日志，绝不影响结束回调、队列续跑或本轮收尾清理。
             if self.reminder_service is not None:
                 try:
-                    self.reminder_service.on_turn_finished({
+                    reminder_payload = {
                         'thread_id': thread_id,
                         'message_id': assistant_msg_id,
                         'status': final_status,
@@ -4761,7 +5882,20 @@ class ThreadRunManager:
                         'content': final_content,
                         'error_text': final_error,
                         'changed_files': list(changed_files),
-                    })
+                    }
+                    reminder_fn = self.reminder_service.on_turn_finished
+                    reminder_kwargs = {}
+                    if im_callback_handled:
+                        try:
+                            parameters = inspect.signature(reminder_fn).parameters
+                            supports_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD
+                                                  for param in parameters.values())
+                            supports_flag = 'already_notified_im' in parameters or supports_kwargs
+                        except (TypeError, ValueError):
+                            supports_flag = False
+                        if supports_flag:
+                            reminder_kwargs['already_notified_im'] = True
+                    reminder_fn(reminder_payload, **reminder_kwargs)
                 except Exception:
                     logging.exception("长任务提醒终态回调异常 (thread_id=%s, message_id=%s)", thread_id, assistant_msg_id)
             # 跨会话接力引擎上游结束回调：登记终态并原子推进盯守本会话的接力规则。
@@ -4777,13 +5911,10 @@ class ThreadRunManager:
                 except Exception:
                     logging.exception("接力前释放空闲运行租约异常 (thread_id=%s)", thread_id)
                 try:
-                    # 静默看门狗自动收尾虽保持 rc=0，但并非任务真正完成；仅降级接力结果，
-                    # 不改变普通会话的 last_status、消息状态或前端展示。
-                    relay_status = final_status
-                    watchdog = metrics.get('silence_watchdog') if isinstance(metrics, dict) else None
-                    if (final_status == 'done' and isinstance(watchdog, dict)
-                            and watchdog.get('state') == 'auto_ended'):
-                        relay_status = 'interrupted'
+                    # 看门狗、失败/未完成计划等派生中断统一接力为 interrupted；
+                    # 普通会话的持久化 last_status 与消息状态仍保持 final_status。
+                    relay_status = ('interrupted' if turn_outcome['outcome'] == 'interrupted'
+                                    else final_status)
                     await self.relay_service.handle_upstream_finished(thread_id, relay_status)
                 except Exception:
                     logging.exception("接力上游结束回调异常 (thread_id=%s, status=%s)", thread_id, final_status)
@@ -4859,19 +5990,23 @@ class ThreadRunManager:
         if fresh:
             self.broadcast_global(dict(type='thread_state', thread=self.enrich_thread_state(fresh)))
 
-    async def _start_next_queued(self, thread_id: str) -> None:
-        item = self._queued_turns[thread_id].pop(0)
-        if not self._queued_turns[thread_id]:
-            del self._queued_turns[thread_id]
+    async def _start_next_queued(self, thread_id: str) -> bool:
+        items = self._queued_turns.get(thread_id)
+        if not items:
+            return False
+        item = items.pop(0)
+        if not items:
+            self._queued_turns.pop(thread_id, None)
         self._broadcast_queue(thread_id, release_lease=False)
         try:
             result = await self._launch_queued_turn(thread_id, item)
         except Exception as exc:
             self._broadcast(thread_id, dict(type='error', thread_id=thread_id, message=f'队列启动失败：{exc}'))
-            return
+            return False
         self._broadcast(thread_id, dict(type='queued_turn_started', thread_id=thread_id, thread=result['thread'],
                                         user_message=result['user_message'], assistant_message=result['assistant_message'],
                                         queued_turns=self.list_queued_turns(thread_id)))
+        return True
 
     @ea.pinned
     async def inspect_engines_status(self, force: bool = False) -> list[dict[str, Any]]:
@@ -4883,8 +6018,11 @@ class ThreadRunManager:
             for key, spec in ENGINE_SPECS.items():
                 home = ea.home(key, ea.active(self.db, key), ea._default_home(key))
                 installed = Path(spec['binary']).is_file()
-                if key == 'workbuddy':
-                    initial_models = wb.catalog(home, spec['binary'])
+                wb_site_models: dict[str, list[dict[str, Any]]] | None = None
+                if is_workbuddy_engine(key):
+                    wb_site = workbuddy_engine_site(key) or 'China'
+                    wb_site_models = _workbuddy_site_models_map(self.db, spec)
+                    initial_models = wb_site_models.get(wb_site) or wb.catalog(home, spec['binary'], '', site=wb_site)
                 elif key == 'droid':
                     initial_models = list(self.db.get_setting('droid_last_discovered_models') or spec['preset_models'])
                 elif key == 'pi':
@@ -4902,9 +6040,11 @@ class ThreadRunManager:
                     logged_in=has_local_auth(home, key) if installed else False,
                     auth_detail='等待后台刷新' if installed else '本机未安装',
                 )
-                if key == 'workbuddy' and installed:
-                    wb_auth = inspect_workbuddy_local_auth(home)
-                    item['site'] = wb_auth['site'] if wb_auth['logged_in'] else ''
+                if is_workbuddy_engine(key):
+                    wb_site = workbuddy_engine_site(key) or 'China'
+                    item['site'] = wb_site
+                    item['active_site'] = wb_site
+                    item['site_models'] = wb_site_models or _workbuddy_site_models_map(self.db, spec)
                 engines.append(item)
             return engines
         engines = await ea.snapshot(self, 'snapshot', 'engines', 15).get(initial, self._refresh_engines, force)
@@ -4916,6 +6056,13 @@ class ThreadRunManager:
         accounts = {e: ea.active(self.db, e) for e in ENGINE_SPECS}
         homes = {e: ea.home(e, accounts[e], ea._default_home(e) if e == 'droid' else base_env['HOME']) for e in ENGINE_SPECS}
 
+        def _probe_exit_id(engine_id: str) -> str:
+            """渠道出口优先；所有原生引擎均复用当前账号固定出口。"""
+            if gb.binding(self.db, engine_id):
+                return gb.effective_exit(self.db, engine_id)
+            acct_exit = ea.account_exit_id(self.db, engine_id, accounts.get(engine_id, ''))
+            return acct_exit or ENGINE_SPECS[engine_id]['default_exit']
+
         async def _run_short(cmd: list[str], exit_id: str, timeout: float = 4.5, engine: str = '') -> tuple[int, str]:
             engine = engine or next(e for e, spec in ENGINE_SPECS.items() if spec['binary'] == cmd[0])
             if gb.binding(self.db, engine):
@@ -4924,7 +6071,7 @@ class ThreadRunManager:
                 return 127, ''
             probe_env = ea.environment(dict(base_env), engine, accounts[engine])
             probe_env['HOME'] = str(homes[engine])
-            env = self.exit_router.build_cli_env(probe_env, exit_id, pty_mode=False)
+            env = self.exit_router.build_cli_env(probe_env, _probe_exit_id(engine), pty_mode=False)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cli_platform.prepare_subprocess_command(cmd, env=env),
@@ -4955,13 +6102,14 @@ class ThreadRunManager:
             except Exception as exc:
                 return 1, str(exc)
 
-        (codex_rc, codex_out), (claude_rc, claude_out), (muse_rc, muse_out), (agy_rc, agy_models_out), (wb_rc, wb_help), (droid_rc, droid_help) = await asyncio.gather(
-            _run_short([ENGINE_SPECS["codex"]["binary"], "login", "status"], ENGINE_SPECS["codex"]["default_exit"], engine='codex'),
-            _run_short([ENGINE_SPECS["claude"]["binary"], "auth", "status"], ENGINE_SPECS["claude"]["default_exit"], engine='claude'),
-            _run_short([ENGINE_SPECS["muse"]["binary"], "usage", "--json"], ENGINE_SPECS["muse"]["default_exit"], engine='muse'),
-            _run_short([ENGINE_SPECS["agy"]["binary"], "models"], ENGINE_SPECS["agy"]["default_exit"], timeout=20.0, engine='agy'),
-            _run_short([ENGINE_SPECS["workbuddy"]["binary"], "--help"], ENGINE_SPECS["workbuddy"]["default_exit"], timeout=8.0, engine='workbuddy'),
-            _run_short([ENGINE_SPECS["droid"]["binary"], "exec", "--help"], ENGINE_SPECS["droid"]["default_exit"], timeout=8.0, engine='droid'),
+        (codex_rc, codex_out), (claude_rc, claude_out), (muse_rc, muse_out), (agy_rc, agy_models_out), (wb_rc, wb_help), (wb_intl_rc, wb_intl_help), (droid_rc, droid_help) = await asyncio.gather(
+            _run_short([ENGINE_SPECS["codex"]["binary"], "login", "status"], _probe_exit_id('codex'), engine='codex'),
+            _run_short([ENGINE_SPECS["claude"]["binary"], "auth", "status"], _probe_exit_id('claude'), engine='claude'),
+            _run_short([ENGINE_SPECS["muse"]["binary"], "usage", "--json"], _probe_exit_id('muse'), engine='muse'),
+            _run_short([ENGINE_SPECS["agy"]["binary"], "models"], _probe_exit_id('agy'), timeout=20.0, engine='agy'),
+            _run_short([ENGINE_SPECS["workbuddy"]["binary"], "--help"], _probe_exit_id('workbuddy'), timeout=8.0, engine='workbuddy'),
+            _run_short([ENGINE_SPECS["workbuddy_intl"]["binary"], "--help"], _probe_exit_id('workbuddy_intl'), timeout=8.0, engine='workbuddy_intl'),
+            _run_short([ENGINE_SPECS["droid"]["binary"], "exec", "--help"], _probe_exit_id('droid'), timeout=8.0, engine='droid'),
         )
 
         codex_auth_file = homes["codex"] / ".codex" / "auth.json"
@@ -5016,9 +6164,28 @@ class ThreadRunManager:
         kimi_auth = inspect_kimi_local_auth(homes["kimi"], self.db)
         glm_cfg = get_glm_config(self.db, include_secret=False)
         wb_auth = inspect_workbuddy_local_auth(homes["workbuddy"])
+        wb_intl_auth = inspect_workbuddy_local_auth(homes["workbuddy_intl"])
+        # 双站帮助文本严格隔离：按站点归属分别采纳，绝不跨站回退。
+        wb_cn_help = (
+            wb_help
+            if (wb_rc == 0 and str(wb_auth.get("site") or "China") != "International")
+            else ""
+        )
+        wb_intl_help_text = (
+            wb_intl_help
+            if (
+                wb_intl_rc == 0
+                and bool(wb_intl_auth.get("logged_in"))
+                and str(wb_intl_auth.get("site") or "") == "International"
+            )
+            else ""
+        )
+        wb_help_by_site = {"China": wb_cn_help, "International": wb_intl_help_text}
 
         results: list[dict[str, Any]] = []
         for eid, spec in ENGINE_SPECS.items():
+            wb_active_site = ""
+            wb_site_models: dict[str, list[dict[str, Any]]] = {}
             models = list(spec["preset_models"])
             efforts = spec.get("efforts")
             if eid == "agy":
@@ -5051,7 +6218,7 @@ class ThreadRunManager:
                 if logged:
                     probe_env = ea.environment(dict(base_env), 'codex', accounts['codex'])
                     probe_env['HOME'] = str(homes['codex'])
-                    env_codex = self.exit_router.build_cli_env(probe_env, spec['default_exit'], pty_mode=False)
+                    env_codex = self.exit_router.build_cli_env(probe_env, _probe_exit_id('codex'), pty_mode=False)
                     discovered = await discover_codex_models(
                         spec['binary'], env_codex, preexec, str(homes['codex']), timeout=5.0,
                     )
@@ -5092,7 +6259,7 @@ class ThreadRunManager:
                 if logged and state['installed']:
                     args, limit, parse = ((['--list-models'], 8.0, embedded_engines.parse_pi_models) if eid == 'pi' else
                                           (['models', 'list', '--json'], 12.0, embedded_engines.parse_openclaw_models))
-                    rc, output = await _run_short([spec['binary'], *args], spec['default_exit'], limit)
+                    rc, output = await _run_short([spec['binary'], *args], _probe_exit_id(eid), limit)
                     if rc == 0:
                         discovered = parse(output)
                     if discovered and discovered != cached:
@@ -5118,9 +6285,23 @@ class ThreadRunManager:
                     # 状态模块异常不应拖垮其它引擎刷新，退回本地凭据文件探测。
                     logged = has_local_auth(homes[eid], eid)
                     detail = "DeepSeek API Key 已配置" if logged else "尚未配置 DeepSeek API Key"
-            elif eid == "workbuddy":
-                models = wb.catalog(homes[eid], spec["binary"], wb_help if wb_rc == 0 else "")
-                logged, detail = bool(wb_auth["logged_in"]), str(wb_auth["detail"])
+            elif is_workbuddy_engine(eid):
+                wb_site = workbuddy_engine_site(eid) or "China"
+                wb_site_models = _workbuddy_site_models_map(
+                    self.db, spec, help_by_site=wb_help_by_site)
+                wb_active_site = wb_site
+                models = (wb_site_models.get(wb_site)
+                          or wb.catalog(homes[eid], spec["binary"], wb_help_by_site.get(wb_site, ""), site=wb_site))
+                cur_auth = wb_intl_auth if eid == "workbuddy_intl" else wb_auth
+                auth_site_matches = (
+                    (str(cur_auth.get("site") or "") == "International")
+                    if eid == "workbuddy_intl"
+                    else (str(cur_auth.get("site") or "China") != "International")
+                )
+                logged = bool(cur_auth.get("logged_in")) and auth_site_matches
+                detail = str(cur_auth.get("detail") or "") if logged else (
+                    "尚未登录 WorkBuddy 国际站" if eid == "workbuddy_intl" else "尚未登录 WorkBuddy 中国站"
+                )
             else:
                 logged, detail = agy_logged_in, agy_detail
 
@@ -5134,8 +6315,10 @@ class ThreadRunManager:
                     "logged_in": logged,
                     "auth_detail": detail,
                     **(
-                        {"site": wb_auth["site"] if wb_auth["logged_in"] else ""}
-                        if eid == "workbuddy" else {}
+                        {"site": wb_active_site,
+                         "active_site": wb_active_site,
+                         "site_models": wb_site_models}
+                        if is_workbuddy_engine(eid) else {}
                     ),
                 }
             )

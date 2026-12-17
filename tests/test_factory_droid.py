@@ -231,3 +231,123 @@ def test_quota_request_reconnects_once(monkeypatch, error_type, retry_ok):
     asyncio.run(exercise())
     assert len(clients) == 2 and all(client.is_closed for client in clients)
     assert calls == [('POST', url, b'{}')] * 2
+
+
+def test_execute_cli_once_injects_delegate_rules_into_non_native_channels(tmp_path, monkeypatch):
+    from modules import cli_runners as cli, kimi_acp_server
+    from modules.db import HubDatabase
+    from modules.exit_proxy import LocalExitProxyRouter
+    from modules.turn_control import TurnControl
+
+    db = HubDatabase(tmp_path / 'hub.db')
+    manager = cli.ThreadRunManager(db, LocalExitProxyRouter())
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    thread = db.create_thread(workspace_dir=str(ws))
+    monkeypatch.setattr(cli, '_main_account', lambda *_: 'default')
+    monkeypatch.setattr(cli, '_resolve_default_subagent_config', lambda *a, **kw: dict(
+        harness='codex', model='gpt-6.2-astra', effort='high', account='', timeout=600, review_rounds=2))
+    monkeypatch.setattr(cli.gb, 'provider_for_engine', lambda *_: None)
+    monkeypatch.setattr(cli.gb, 'local_provider_for_default', lambda *_: None)
+    monkeypatch.setattr(cli.gb, 'local_gateway', lambda *_: False)
+    monkeypatch.setattr(cli.gb, 'configure_env', lambda db_, eng, env, m: m)
+    monkeypatch.setattr(cli.gb, 'canonical_account', lambda db_, eng, acct: acct)
+    monkeypatch.setattr(manager.exit_router, 'build_cli_env', lambda env, *a, **kw: env)
+    monkeypatch.setattr(cli.cli_platform, 'prepare_subprocess_command', lambda cmd, env=None: list(cmd))
+
+    spawned = []
+
+    class _FakeStream:
+        def __init__(self, lines=()):
+            self._lines = list(lines)
+
+        async def readline(self):
+            return self._lines.pop(0) if self._lines else b''
+
+    class _FakeStdin:
+        def __init__(self):
+            self.buf = b''
+
+        def write(self, data):
+            self.buf += data
+
+        async def drain(self):
+            return None
+
+        def close(self):
+            return None
+
+        def is_closing(self):
+            return False
+
+    async def fake_spawn(*cmd, **kwargs):
+        stdin = _FakeStdin()
+        spawned.append((list(cmd), stdin))
+        out_line = json.dumps({'type': 'system', 'session_id': 'sess-droid-1'}).encode() + b'\n'
+        proc = SimpleNamespace(
+            pid=43210,
+            returncode=0,
+            stdin=stdin,
+            stdout=_FakeStream([out_line]),
+            stderr=_FakeStream(),
+            wait=lambda: asyncio.sleep(0, result=0),
+            kill=lambda: None,
+            terminate=lambda: None,
+        )
+        return proc
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', fake_spawn)
+
+    # 1) Droid 首轮与续聊均须将 <workspace-rules> 拼入实际传入子进程的 prompt 参数
+    manager._controls[thread['id']] = TurnControl(1, 'droid', lambda _: None)
+    acc1, rc1, err1 = asyncio.run(manager._execute_cli_once(
+        thread_id=thread['id'], assistant_msg_id=None, engine='droid', prompt_to_send='查一下什么原因',
+        workspace_dir=str(ws), model='claude-opus-5-5', effort='high', permission_mode='delegate',
+        effective_exit='cloud_us', resume_session_id=None, exit_ip='', progress=lambda: None))
+    assert (rc1, err1) == (0, '')
+    droid_prompt_1 = spawned[-1][0][-1]
+    assert '<workspace-rules>' in droid_prompt_1
+    assert '主审子做四步硬契约：' in droid_prompt_1
+    assert droid_prompt_1.endswith('查一下什么原因')
+    manager._remember_rule_fingerprint(acc1, 'droid')
+
+    _, rc2, err2 = asyncio.run(manager._execute_cli_once(
+        thread_id=thread['id'], assistant_msg_id=None, engine='droid', prompt_to_send='可以，改一下',
+        workspace_dir=str(ws), model='claude-opus-5-5', effort='high', permission_mode='delegate',
+        effective_exit='cloud_us', resume_session_id='sess-droid-1', exit_ip='', progress=lambda: None))
+    assert (rc2, err2) == (0, '')
+    droid_prompt_2 = spawned[-1][0][-1]
+    assert '<workspace-rules>' in droid_prompt_2
+    assert '【续聊提醒】继续遵守主审子做四步硬契约' in droid_prompt_2
+    assert droid_prompt_2.endswith('可以，改一下')
+
+    # 2) Claude 走独立 --append-system-prompt 通道，stdin 不重复包裹 <workspace-rules>
+    manager._controls[thread['id']] = TurnControl(2, 'claude', lambda _: None)
+    _, rc3, err3 = asyncio.run(manager._execute_cli_once(
+        thread_id=thread['id'], assistant_msg_id=None, engine='claude', prompt_to_send='查一下什么原因',
+        workspace_dir=str(ws), model='claude-opus-4-6', effort='high', permission_mode='delegate',
+        effective_exit='cloud_us', resume_session_id=None, exit_ip='', progress=lambda: None))
+    assert (rc3, err3) == (0, '')
+    claude_cmd, claude_stdin = spawned[-1]
+    idx = claude_cmd.index('--append-system-prompt')
+    assert '主审子做四步硬契约：' in claude_cmd[idx + 1]
+    assert claude_stdin.buf.decode('utf-8') == '查一下什么原因'
+
+    # 3) Kimi ACP 无独立 system_rules 参数，应在进入适配器前拼入 <workspace-rules>
+    kimi_calls = []
+
+    async def fake_kimi_turn(**kwargs):
+        kimi_calls.append(kwargs)
+        return kwargs['acc'], 0, ''
+
+    monkeypatch.setattr(cli, 'inspect_kimi_local_auth', lambda *a, **kw: {'logged_in': True, 'mode': 'oauth'})
+    monkeypatch.setattr(kimi_acp_server, 'run_kimi_acp_turn', fake_kimi_turn)
+    manager._controls[thread['id']] = TurnControl(3, 'kimi', lambda _: None)
+    _, rc4, err4 = asyncio.run(manager._execute_cli_once(
+        thread_id=thread['id'], assistant_msg_id=None, engine='kimi', prompt_to_send='查一下什么原因',
+        workspace_dir=str(ws), model='kimi-k2.5', effort='medium', permission_mode='delegate',
+        effective_exit='cloud_us', resume_session_id=None, exit_ip='', progress=lambda: None))
+    assert (rc4, err4) == (0, '')
+    assert '<workspace-rules>' in kimi_calls[-1]['prompt']
+    assert '主审子做四步硬契约：' in kimi_calls[-1]['prompt']
+

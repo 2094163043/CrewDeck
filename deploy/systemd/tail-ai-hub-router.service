@@ -1,15 +1,16 @@
 [Unit]
-Description=TailAI Hub blue-green router
+Description=CrewDeck Hub blue-green router
 After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=your-user
-Group=your-user
+User=crewdeck
+Group=crewdeck
 WorkingDirectory=/opt/crewdeck
 Environment="HOME=/opt/crewdeck/home"
 Environment="PYTHONUNBUFFERED=1"
+Environment="HUB_ACCESS_MODE=password"
 ExecStart=/opt/crewdeck/.venv/bin/python /opt/crewdeck/router.py
 Restart=always
 RestartSec=3

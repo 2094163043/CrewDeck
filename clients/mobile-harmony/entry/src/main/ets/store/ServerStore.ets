@@ -65,7 +65,7 @@ export class ServerStore {
     if (current) {
       return current;
     }
-    return values.length > 0 ? values[0] : { id: 'default', name: 'TailAI', url: 'https://hub.example.com' };
+    return values.length > 0 ? values[0] : { id: 'default', name: 'CrewDeck', url: 'https://hub.example.com' };
   }
 
   add(name: string, url: string): ServerProfile {
@@ -113,9 +113,9 @@ export class ServerStore {
 
   static defaultName(url: string): string {
     try {
-      return new URL(url).hostname || 'TailAI';
+      return new URL(url).hostname || 'CrewDeck';
     } catch (_) {
-      return 'TailAI';
+      return 'CrewDeck';
     }
   }
 

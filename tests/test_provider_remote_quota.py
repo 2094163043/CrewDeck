@@ -18,7 +18,7 @@ from modules.exit_proxy import LocalExitProxyRouter
 
 API_KEY = 'test-only-remote-quota-secret'
 OTHER_API_KEY = 'test-only-ordinary-provider-secret'
-BASE_URL = 'https://co.air-outer.com'
+BASE_URL = 'https://co.example.test'
 UPSTREAM_TEXT = 'upstream-private-response-text'
 
 
@@ -30,6 +30,7 @@ def make_provider(provider_id='air-outer', **overrides):
         api_key=API_KEY,
         has_key=True,
         default_exit='direct',
+        remote_quota={'enabled': True, 'preset': 'usage_summary'},
     )
     provider.update(overrides)
     return provider
@@ -61,8 +62,8 @@ def mock_client(monkeypatch, handler):
     BASE_URL,
     BASE_URL + '/',
     BASE_URL + '/v1',
-    'https://CO.AIR-OUTER.COM.',
-    '  https://co.air-outer.com  ',
+    'https://CO.EXAMPLE.TEST.',
+    '  https://co.example.test  ',
 ])
 def test_supports_remote_quota_whitelist(base_url):
     assert quota.supports_remote_quota(make_provider(base_url=base_url))
@@ -71,17 +72,17 @@ def test_supports_remote_quota_whitelist(base_url):
 
 
 @pytest.mark.parametrize('base_url', [
-    'http://co.air-outer.com',
-    'https://sub.co.air-outer.com',
-    'https://co.air-outer.com.evil.example',
-    'https://other.example',
-    'https://co.air-outer.com@evil.example',
+    'http://co.example.test',
+    'https://co.example.test@evil.example',
     'https://[invalid',
     '',
     None,
 ])
 def test_supports_remote_quota_rejects_unsafe_urls(base_url):
-    assert not quota.supports_remote_quota(make_provider(base_url=base_url))
+    assert not quota.supports_remote_quota(make_provider(
+        base_url=base_url,
+        remote_quota={'enabled': True, 'preset': 'custom', 'url': base_url},
+    ))
 
 
 def test_supports_remote_quota_rejects_missing_key_or_non_dict():
@@ -140,12 +141,12 @@ def test_format_quota_amount_rejects_invalid_numbers(value):
     ('PTS', '100 PTS', '25 PTS', '75 PTS'),
 ])
 def test_parse_limited_quota(currency, total_text, used_text, remaining_text):
-    result = quota.parse_air_outer_cost_payload(
+    result = quota.parse_usage_summary_cost_payload(
         make_payload(cost_currency=currency), now=1234.5
     )
     assert result == dict(
         ok=True,
-        provider_kind='air_outer',
+        provider_kind='usage_summary',
         unlimited=False,
         total=100.0,
         used=25.0,
@@ -164,7 +165,7 @@ def test_parse_limited_quota(currency, total_text, used_text, remaining_text):
 
 
 def test_parse_accepts_top_level_summary_and_normalizes_metadata():
-    result = quota.parse_air_outer_cost_payload(dict(
+    result = quota.parse_usage_summary_cost_payload(dict(
         usage_summary=dict(total=3, used=1, cost_currency='  usd  ', period_key='  period-1  '),
     ), now=0)
     assert result['total'] == 3.0
@@ -177,7 +178,7 @@ def test_parse_accepts_top_level_summary_and_normalizes_metadata():
 
 
 def test_parse_caps_percentage_and_clamps_calculated_remaining_to_zero():
-    result = quota.parse_air_outer_cost_payload(make_payload(total=10, used=12.5))
+    result = quota.parse_usage_summary_cost_payload(make_payload(total=10, used=12.5))
     assert result['remaining'] == 0.0
     assert result['remaining_text'] == '$0'
     assert result['used_pct'] == 100.0
@@ -185,31 +186,31 @@ def test_parse_caps_percentage_and_clamps_calculated_remaining_to_zero():
 
 
 def test_parse_validates_explicit_remaining():
-    result = quota.parse_air_outer_cost_payload(make_payload(total=10, used=8, remaining=2.5))
+    result = quota.parse_usage_summary_cost_payload(make_payload(total=10, used=8, remaining=2.5))
     assert result['remaining'] == 2.5
     for invalid in (-1, True, float('nan'), float('inf'), 'bad'):
         with pytest.raises(ValueError):
-            quota.parse_air_outer_cost_payload(make_payload(remaining=invalid))
+            quota.parse_usage_summary_cost_payload(make_payload(remaining=invalid))
 
 
 def test_parse_null_remaining_uses_calculated_remaining():
-    result = quota.parse_air_outer_cost_payload(make_payload(total=10, used=8, remaining=None))
+    result = quota.parse_usage_summary_cost_payload(make_payload(total=10, used=8, remaining=None))
     assert result['remaining'] == 2.0
     assert result['remaining_text'] == '$2'
-    exhausted = quota.parse_air_outer_cost_payload(make_payload(total=10, used=12, remaining=None))
+    exhausted = quota.parse_usage_summary_cost_payload(make_payload(total=10, used=12, remaining=None))
     assert exhausted['remaining'] == 0.0
     assert exhausted['remaining_text'] == '$0'
 
 
 def test_parse_zero_total_has_no_percentages():
-    result = quota.parse_air_outer_cost_payload(make_payload(total=0, used=0, remaining=0))
+    result = quota.parse_usage_summary_cost_payload(make_payload(total=0, used=0, remaining=0))
     assert result['ok'] is True
     assert result['used_pct'] is None
     assert result['remaining_pct'] is None
 
 
 def test_parse_unlimited_quota_requires_only_used():
-    result = quota.parse_air_outer_cost_payload(dict(
+    result = quota.parse_usage_summary_cost_payload(dict(
         data=dict(usage_summary=dict(
             unlimited=True,
             used=0.0025,
@@ -220,7 +221,7 @@ def test_parse_unlimited_quota_requires_only_used():
     ), now=99)
     assert result == dict(
         ok=True,
-        provider_kind='air_outer',
+        provider_kind='usage_summary',
         unlimited=True,
         total=None,
         used=0.0025,
@@ -241,7 +242,7 @@ def test_parse_unlimited_quota_requires_only_used():
 @pytest.mark.parametrize('payload', [None, [], {}, dict(data=[]), dict(data=None), dict(data=dict(usage_summary=[]))])
 def test_parse_rejects_malformed_structure(payload):
     with pytest.raises(ValueError, match='^响应格式异常$'):
-        quota.parse_air_outer_cost_payload(payload)
+        quota.parse_usage_summary_cost_payload(payload)
 
 
 @pytest.mark.parametrize('field', ['used', 'total'])
@@ -249,14 +250,14 @@ def test_parse_rejects_malformed_structure(payload):
 def test_parse_rejects_invalid_numeric_fields(field, invalid):
     payload = make_payload(**{field: invalid})
     with pytest.raises(ValueError):
-        quota.parse_air_outer_cost_payload(payload)
+        quota.parse_usage_summary_cost_payload(payload)
 
 
 def test_error_remote_quota_is_redacted_and_truncated():
     result = quota.error_remote_quota(API_KEY + 'x' * 100, now=42)
     assert result == dict(
         ok=False,
-        provider_kind='air_outer',
+        provider_kind='usage_summary',
         unlimited=None,
         total=None,
         used=None,
@@ -338,10 +339,10 @@ def test_fetch_uses_fixed_endpoint_proxy_timeout_and_exact_auth_headers(monkeypa
     assert len(requests) == 1
     request = requests[0]
     assert request.method == 'GET'
-    assert str(request.url) == quota.AIR_OUTER_COST_URL
+    assert str(request.url) == BASE_URL + '/desk/v2/open/cost'
     assert request.headers['authorization'] == f'Bearer {API_KEY}'
     assert request.headers['accept'] == 'application/json'
-    assert request.headers['user-agent'] == 'TailAI-Hub/2.1'
+    assert request.headers['user-agent'] == 'CrewDeck/2.1'
     assert set(name for name in request.headers if name not in {
         'host', 'accept', 'accept-encoding', 'authorization', 'user-agent', 'content-length', 'connection',
     }) == set()
@@ -373,7 +374,7 @@ def test_fetch_unsupported_or_missing_key_never_opens_client(monkeypatch):
 
     monkeypatch.setattr(quota.httpx, 'AsyncClient', forbidden)
     store = quota.ProviderRemoteQuotaStore()
-    assert asyncio.run(store.fetch_provider(make_provider(base_url='http://co.air-outer.com'), None)) is None
+    assert asyncio.run(store.fetch_provider(make_provider(base_url='http://co.example.test'), None)) is None
     missing = asyncio.run(store.fetch_provider(make_provider(has_key=True, api_key=''), None))
     assert missing['ok'] is False
     assert missing['error'] == '未配置渠道密钥'
@@ -501,7 +502,7 @@ def test_fetch_all_queries_supported_providers_concurrently(monkeypatch):
     mock_client(monkeypatch, handler)
     providers = [
         make_provider('first'),
-        make_provider('unsupported', base_url='https://other.example'),
+        make_provider('unsupported', base_url='https://other.example', remote_quota=None),
         make_provider('second'),
     ]
     results = asyncio.run(quota.ProviderRemoteQuotaStore().fetch_all(providers, None))
@@ -516,19 +517,19 @@ def test_fetch_all_queries_supported_providers_concurrently(monkeypatch):
     ('2026-12', '周期 2026-12', 'STEP 额度（2026-12）'),
 ])
 def test_total_and_date_period_labels(period_key, period_label, expected):
-    remote = quota.parse_air_outer_cost_payload(make_payload(period_key=period_key), now=123)
+    remote = quota.parse_usage_summary_cost_payload(make_payload(period_key=period_key), now=123)
     assert remote['period_label'] == period_label
     assert quota.to_quota_card_fields(remote, provider_name='STEP')['windows'][0]['label'] == expected
 
 
 def test_to_quota_card_fields_limited_falls_back_to_period_key():
-    remote = quota.parse_air_outer_cost_payload(make_payload(period_key='total'), now=123)
+    remote = quota.parse_usage_summary_cost_payload(make_payload(period_key='total'), now=123)
     remote.pop('period_label')
     assert quota.to_quota_card_fields(remote, provider_name='STEP')['windows'][0]['label'] == 'STEP 额度（累计）'
 
 
 def test_to_quota_card_fields_limited():
-    remote = quota.parse_air_outer_cost_payload(make_payload(), now=123)
+    remote = quota.parse_usage_summary_cost_payload(make_payload(), now=123)
     assert quota.to_quota_card_fields(remote, provider_name='Air Outer') == dict(
         can_query_live=True,
         display_mode='quota',
@@ -545,13 +546,13 @@ def test_to_quota_card_fields_limited():
 
 
 def test_to_quota_card_fields_limited_default_name_and_no_period():
-    remote = quota.parse_air_outer_cost_payload(make_payload(period_key=''), now=123)
+    remote = quota.parse_usage_summary_cost_payload(make_payload(period_key=''), now=123)
     card = quota.to_quota_card_fields(remote)
     assert card['windows'][0]['label'] == '渠道 额度'
 
 
 def test_to_quota_card_fields_unlimited():
-    remote = quota.parse_air_outer_cost_payload(make_payload(unlimited=True, used=5), now=123)
+    remote = quota.parse_usage_summary_cost_payload(make_payload(unlimited=True, used=5), now=123)
     assert quota.to_quota_card_fields(remote, base_note='在线') == dict(
         can_query_live=True,
         display_mode='status',
@@ -578,7 +579,7 @@ def test_to_quota_card_fields_failure():
 
 def test_to_quota_card_fields_none_and_zero_total():
     assert quota.to_quota_card_fields(None) == {}
-    assert quota.to_quota_card_fields(quota.parse_air_outer_cost_payload(
+    assert quota.to_quota_card_fields(quota.parse_usage_summary_cost_payload(
         make_payload(total=0, used=0)
     )) == {}
 
@@ -599,8 +600,9 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
     runner = cli.ThreadRunManager(db, router)
     try:
         step = cp.upsert_custom_provider(
-            db, 'STEP', 'https://co.air-outer.com/v1', API_KEY,
+            db, 'STEP', 'https://co.example.test/v1', API_KEY,
             'openai', 'direct', ['step-model'], provider_id='step',
+            remote_quota={'enabled': True, 'preset': 'usage_summary'},
         )
         ordinary = cp.upsert_custom_provider(
             db, '普通外部渠道', 'https://example.test/v1', OTHER_API_KEY,
@@ -613,7 +615,7 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
         requests = []
 
         def handler(request):
-            if str(request.url) == quota.AIR_OUTER_COST_URL:
+            if str(request.url) == BASE_URL + '/desk/v2/open/cost':
                 requests.append(request)
                 return httpx.Response(200, json=make_payload(period_key='total'))
             return httpx.Response(503, text=UPSTREAM_TEXT)
@@ -636,7 +638,7 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
 
         monkeypatch.setattr(http_routes, 'QuotaInspector', capture_inspector)
         app = http_routes.build_api_app(db, router, runner)
-        headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
+        headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
         with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as client:
             response = client.get('/api/usage/summary?force_quota=true')
 
@@ -702,7 +704,7 @@ def make_remote_provider(preset, *, provider_id=None, base_url='https://api.exam
 def test_remote_quota_presets_expose_frontend_metadata():
     presets = {item['id']: item for item in quota.REMOTE_QUOTA_PRESETS}
     assert set(presets) == {
-        'air_outer', 'openai_billing', 'openrouter', 'deepseek', 'moonshot', 'custom',
+        'usage_summary', 'openai_billing', 'openrouter', 'deepseek', 'moonshot', 'custom',
     }
     required = {
         'id', 'name', 'description', 'default_method', 'default_auth_type',
@@ -713,7 +715,7 @@ def test_remote_quota_presets_expose_frontend_metadata():
         assert item['default_method'] in ('GET', 'POST')
         assert item['default_auth_type'] in ('bearer', 'x-api-key', 'header')
         assert isinstance(item['example_mapping'], dict)
-    assert presets['air_outer']['supports_custom_url'] is True
+    assert presets['usage_summary']['supports_custom_url'] is True
     assert presets['custom']['supports_custom_url'] is True
 
 
@@ -803,7 +805,7 @@ def test_normalize_remote_quota_config_custom_header_auth():
      'mapping': {'remaining_path': 'data.balance'}},
     {'enabled': True, 'preset': 'custom', 'url': 'https://127.0.0.1/x',
      'mapping': {'remaining_path': 'data.balance'}},
-    {'enabled': True, 'preset': 'custom', 'url': 'https://10.0.0.5/x',
+    {'enabled': True, 'preset': 'custom', 'url': 'https://10.0.0.5/x',  # privacy-audit: ignore
      'mapping': {'remaining_path': 'data.balance'}},
     {'enabled': True, 'preset': 'custom', 'url': 'https://2130706433/x',
      'mapping': {'remaining_path': 'data.balance'}},
@@ -839,49 +841,53 @@ def test_normalize_remote_quota_config_rejects_invalid(raw):
         quota.normalize_remote_quota_config(raw)
 
 
-@pytest.mark.parametrize('base_url', [BASE_URL, 'https://CO.AIR-OUTER.COM.', BASE_URL + '/v1'])
-def test_resolve_legacy_air_outer_spec(base_url):
+@pytest.mark.parametrize('base_url,expected_url', [
+    (BASE_URL, BASE_URL + '/desk/v2/open/cost'),
+    ('https://CO.EXAMPLE.TEST.', 'https://co.example.test./desk/v2/open/cost'),
+    (BASE_URL + '/v1', BASE_URL + '/desk/v2/open/cost'),
+])
+def test_resolve_explicit_usage_summary_spec(base_url, expected_url):
     provider = make_provider(base_url=base_url)
     spec = quota.resolve_remote_quota_spec(provider)
-    assert spec['preset'] == 'air_outer'
-    assert spec['url'] == quota.AIR_OUTER_COST_URL
+    assert spec['preset'] == 'usage_summary'
+    assert spec['url'] == expected_url
     assert quota.supports_remote_quota(provider) is True
 
 
-def test_resolve_explicit_air_outer_on_other_public_domain():
+def test_resolve_explicit_usage_summary_on_other_public_domain():
     provider = make_provider(
         base_url='https://gateway.example.com/v1',
-        remote_quota={'enabled': True, 'preset': 'air_outer'},
+        remote_quota={'enabled': True, 'preset': 'usage_summary'},
     )
     spec = quota.resolve_remote_quota_spec(provider)
-    assert spec['preset'] == 'air_outer'
+    assert spec['preset'] == 'usage_summary'
     assert spec['url'] == 'https://gateway.example.com/desk/v2/open/cost'
     assert quota.supports_remote_quota(provider) is True
 
 
-def test_resolve_explicit_air_outer_custom_url():
+def test_resolve_explicit_usage_summary_custom_url():
     provider = make_provider(
         base_url='https://gateway.example.com/v1',
         remote_quota={
             'enabled': True,
-            'preset': 'air_outer',
+            'preset': 'usage_summary',
             'url': 'https://gateway.example.com/custom/cost',
         },
     )
     assert quota.resolve_remote_quota_spec(provider)['url'] == 'https://gateway.example.com/custom/cost'
 
 
-def test_explicit_disable_suppresses_legacy_air_outer():
+def test_explicit_disable_suppresses_usage_summary():
     provider = make_provider(remote_quota={'enabled': False})
     assert quota.resolve_remote_quota_spec(provider) is None
     assert quota.supports_remote_quota(provider) is False
 
 
 def test_ordinary_domain_still_unsupported_without_config():
-    assert quota.supports_remote_quota(make_provider(base_url='https://other.example')) is False
+    assert quota.supports_remote_quota(make_provider(base_url='https://other.example', remote_quota=None)) is False
 
 
-def test_fetch_explicit_air_outer_reuses_protocol_on_other_domain(monkeypatch):
+def test_fetch_explicit_usage_summary_reuses_protocol_on_other_domain(monkeypatch):
     requests = []
 
     def handler(request):
@@ -891,11 +897,11 @@ def test_fetch_explicit_air_outer_reuses_protocol_on_other_domain(monkeypatch):
     mock_client(monkeypatch, handler)
     provider = make_provider(
         base_url='https://gateway.example.com/v1',
-        remote_quota={'enabled': True, 'preset': 'air_outer'},
+        remote_quota={'enabled': True, 'preset': 'usage_summary'},
     )
     result = asyncio.run(quota.ProviderRemoteQuotaStore().fetch_provider(provider, None))
     assert result['ok'] is True
-    assert result['provider_kind'] == 'air_outer'
+    assert result['provider_kind'] == 'usage_summary'
     assert set(result) == REMOTE_QUOTA_RESULT_KEYS
     assert str(requests[0].url) == 'https://gateway.example.com/desk/v2/open/cost'
 

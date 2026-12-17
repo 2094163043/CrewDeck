@@ -62,6 +62,9 @@
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const selSafe = (selector, root) => {
+    try { return root.querySelector(selector); } catch (_) { return null; }
+  };
 
   // 统一东八区（UTC+8）简洁时间：MM-DD HH:mm，例如 12-11 12:36。
   // 时间戳兼容秒与毫秒两种形态；无效输入返回空串。
@@ -136,9 +139,9 @@
 .tma-risk.r-expired{background:var(--hover,rgba(120,127,140,.14));color:var(--ink-3,#7a828f)}
 
 /* 自带回退弹窗（宿主 openSheet 可用时优先复用宿主）。 */
-.tma-mask{position:fixed;inset:0;z-index:9980;background:rgba(10,12,18,.44);display:flex;align-items:flex-start;justify-content:center;padding:9vh 12px 12px;transition:opacity .2s ease}
+.tma-mask{box-sizing:border-box;position:fixed;inset:var(--visual-top,0px) 0 auto;z-index:9980;height:var(--visual-height,100dvh);background:rgba(10,12,18,.44);display:flex;align-items:flex-start;justify-content:center;padding:min(9vh,calc(var(--visual-height,100dvh) * .09)) 12px calc(12px + env(safe-area-inset-bottom));transition:opacity .2s ease}
 .tma-mask[hidden]{display:none}
-.tma-sheet{width:min(560px,94vw);max-height:82vh;display:flex;flex-direction:column;position:relative;isolation:isolate;background:#fff;color:var(--ink,#1a2030);border:1px solid var(--line,#e2e6ee);border-radius:18px;box-shadow:var(--sheet-shadow,0 24px 60px rgba(0,0,0,.24));overflow:hidden;animation:tmaSheetIn .26s cubic-bezier(.22,1,.36,1) both}
+.tma-sheet{box-sizing:border-box;width:min(560px,94vw);max-height:min(82vh,calc(var(--visual-height,100dvh) - min(9vh,calc(var(--visual-height,100dvh) * .09)) - 12px - env(safe-area-inset-bottom)));min-height:0;display:flex;flex-direction:column;position:relative;isolation:isolate;background:#fff;color:var(--ink,#1a2030);border:1px solid var(--line,#e2e6ee);border-radius:18px;box-shadow:var(--sheet-shadow,0 24px 60px rgba(0,0,0,.24));overflow:hidden;animation:tmaSheetIn .26s cubic-bezier(.22,1,.36,1) both}
 /* 面板底色强制实心不透明：浅/深色各用实色垫底，杜绝宿主页面穿透。 */
 :root[data-theme='dark'] .tma-sheet{background:#131722}
 @keyframes tmaSheetIn{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:translateY(0) scale(1)}}
@@ -147,7 +150,7 @@
 .tma-close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:8px;background:transparent;color:var(--ink-3,#7a828f);cursor:pointer;transition:background .16s ease}
 .tma-close:hover{background:var(--hover,rgba(120,127,140,.12))}
 .tma-close svg{width:15px;height:15px}
-.tma-sheet-body{overflow:auto;padding:0 16px 16px;font-size:13.5px}
+.tma-sheet-body{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 16px calc(16px + env(safe-area-inset-bottom));font-size:13.5px}
 /* 面板顶部标题栏已由弹窗壳渲染，正文区不再重复渲染标题行。 */
 
 /* 分段槽（待审批 / 历史审计）：滑块纯 GPU translateX 切换。 */
@@ -419,8 +422,8 @@
   // ============================================================
   let currentSheetKind = ''; // 'approvals' | 'memory' | ''
 
-  // 尝试经宿主 openSheet 打开：约定签名 openSheet(title, bodyHtml, onMounted)。
-  // 宿主缺失、签名不符抛错或未同步挂载时返回 false，由调用方回退自带弹窗。
+  // 当前宿主合约为 openSheet(title, html, wide=false)，不提供第三参回调。
+  // 保持三参调用兼容未来宿主；同步查找挂载点，未挂载则回退自带弹窗。
   function openViaHostSheet(title, buildBody) {
     if (typeof window.openSheet !== 'function') return false;
     try {
@@ -429,6 +432,11 @@
         slot = body || null;
         if (body) buildBody(body);
       });
+      if (!slot) {
+        const overlay = $id('sheetOverlay');
+        slot = overlay && !overlay.hidden ? selSafe('.tma-host-slot', overlay) : null;
+        if (slot) buildBody(slot);
+      }
       return Boolean(slot && slot.isConnected && slot.firstElementChild);
     } catch (_) {
       return false;

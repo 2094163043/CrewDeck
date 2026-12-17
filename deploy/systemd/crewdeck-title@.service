@@ -1,0 +1,24 @@
+[Unit]
+Description=CrewDeck Local Title (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crewdeck
+Group=crewdeck
+WorkingDirectory=/opt/crewdeck/local-title
+Environment="HOME=/opt/crewdeck/home"
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=/opt/crewdeck/deploy/env/title-%i.env
+ExecStart=/opt/crewdeck/local-title/run_server.sh
+Restart=on-failure
+RestartSec=5
+Nice=10
+CPUQuota=350%
+MemoryMax=3G
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

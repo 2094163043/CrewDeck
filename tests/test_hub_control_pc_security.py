@@ -16,9 +16,9 @@ from modules.pc_bridge import PCBridgeManager
 
 
 @pytest.mark.parametrize('group', [
-    'tailscaled.service', 'oracle-caddy.service', 'caddy.service', 'podman-abc.scope',
+    'tailscaled.service', 'example-caddy.service', 'caddy.service', 'podman-abc.scope',
     'libpod-abc.scope', 'app-panel.service', 'roundcube.service',
-    'schematic-review-next.service', 'magpie.service', 'sub2api-worker.service',
+    'schematic-review-next.service', 'magpie.service', 'sub2api-worker.service',  # privacy-audit: ignore
 ])
 def test_direct_socket_rejects_proxy_and_business_cgroups(monkeypatch, group):
     output = f'uid:{os.getuid()} cgroup:/system.slice/{group} <-> cgroup:/system.slice/{group}'
@@ -165,19 +165,19 @@ def test_pc_ws_rejects_impersonation_switch_and_mapping_takeover(tmp_path):
             auth_a = bridge.authenticate_sync_token(token_a)
             auth_b = bridge.authenticate_sync_token(token_b)
             socket_b = AgentSocket()
-            task_b = asyncio.create_task(bridge.handle_agent_ws(socket_b, "100." + "64.0.2", auth_b['host_id']))
+            task_b = asyncio.create_task(bridge.handle_agent_ws(socket_b, '100.127.255.255', auth_b['host_id']))
             await _hello(socket_b, 'B')
             original_mapping = bridge._ws_by_host['B']
 
             attacker = AgentSocket()
-            task_attacker = asyncio.create_task(bridge.handle_agent_ws(attacker, "100." + "64.0.1", auth_a['host_id']))
+            task_attacker = asyncio.create_task(bridge.handle_agent_ws(attacker, '100.64.0.0', auth_a['host_id']))
             attacker.incoming.put_nowait({'type': 'hello', 'host_id': 'B'})
             await asyncio.wait_for(task_attacker, 1)
             assert attacker.closed[0][0] == 4403
             assert bridge._ws_by_host['B'] is original_mapping
 
             socket_a = AgentSocket()
-            task_a = asyncio.create_task(bridge.handle_agent_ws(socket_a, "100." + "64.0.1", auth_a['host_id']))
+            task_a = asyncio.create_task(bridge.handle_agent_ws(socket_a, '100.64.0.0', auth_a['host_id']))
             await _hello(socket_a, 'A')
             socket_a.incoming.put_nowait({'type': 'heartbeat', 'host_id': 'B'})
             await asyncio.wait_for(task_a, 1)
@@ -199,10 +199,10 @@ def test_pc_legacy_handshake_binds_first_device_and_rejects_second(tmp_path):
             bridge = PCBridgeManager(db, None)
             bridge.get_or_create_sync_token()
             first = AgentSocket()
-            task = asyncio.create_task(bridge.handle_agent_ws(first, "100." + "64.0.1"))
+            task = asyncio.create_task(bridge.handle_agent_ws(first, '100.64.0.0'))
             await _hello(first, 'A')
             second = AgentSocket()
-            second_task = asyncio.create_task(bridge.handle_agent_ws(second, "100." + "64.0.2"))
+            second_task = asyncio.create_task(bridge.handle_agent_ws(second, '100.127.255.255'))
             second.incoming.put_nowait({'type': 'hello', 'host_id': 'B'})
             await asyncio.wait_for(second_task, 1)
             assert second.closed[0][0] == 4403

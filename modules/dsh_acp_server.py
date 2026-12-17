@@ -1,5 +1,4 @@
-"""DeepSeek Harness（dsh）ACP v1 标准输入输出适配器。"""
-import asyncio
+"""DeepSeek Harness（dsh）ACP 适配器与凭据探测薄壳。"""
 import base64
 import hashlib
 import json
@@ -9,9 +8,21 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import slash_commands
-from . import cli_platform
+from .acp_runtime import (
+    AcpSessionOptions,
+    AcpSessionRunner,
+    AcpTurnHooks,
+    IdlePool as _IdlePool,
+    ProtocolError as _ProtocolError,
+    SetupFailed as _SetupFailed,
+    StdioConnection,
+    StdioConnection as _StdioConnection,
+    _IO_ERRORS,
+    _error_text,
+    _run_pooled,
+    _run_with_stop,
+)
 from .attachments import image_paths
-from .turn_control import TURN_CTX_FILE_ENV, TurnContextFile
 
 _POOL_MAX_IDLE = 3
 _POOL_IDLE_SECONDS = 180.0
@@ -30,23 +41,6 @@ _TOOL_ARG_KEYS = (
     'CommandLine', 'command', 'Path', 'AbsolutePath', 'TargetFile',
     'DirectoryPath', 'Query', 'query', 'Url',
 )
-
-
-class _SetupFailed(Exception):
-    """会话绑定失败时，借用方可以换一条新连接重试。"""
-
-
-class _ProtocolError(RuntimeError):
-    def __init__(self, message, code=None):
-        super().__init__(message)
-        self.code = code
-
-
-_IO_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError)
-
-
-def _error_text(error):
-    return str(getattr(error, 'detail', '') or error or '原生协议连接异常')
 
 
 def _pool_key(binary, workspace, permission, env, keys):
@@ -159,7 +153,7 @@ def has_dsh_auth(home, env=None):
 
 
 def dsh_status(home, binary='dsh', name='DeepSeek Harness'):
-    """返回与 TailAI 引擎状态卡一致的 DeepSeek Harness 状态。"""
+    """返回与 CrewDeck 引擎状态卡一致的 DeepSeek Harness 状态。"""
     logged, note = has_dsh_auth(home)
     return dict(engine='deepseek', name=name, installed=os.access(binary, os.X_OK),
                 logged_in=logged, windows=[], can_query_live=False, display_mode='status', note=note)
@@ -312,166 +306,9 @@ def _match_model_value(value, model):
     return isinstance(parsed, list) and len(parsed) >= 2 and parsed[-1] == model
 
 
-# ACP 与 RPC 共用行传输、取消竞态和空闲回收。协议请求和会话状态由各自的连接处理。
-class _StdioConnection:
-    def __init__(self, proc):
-        self.turn_ctx = None
-        self.proc = proc
-        self.serial = 0
-        self._closed = False
-        self._flush_task = None
-        self._write_error = None
-        self._stderr = asyncio.create_task(self._drain(proc.stderr))
+class _DshConnection(StdioConnection):
+    """仅保留 DSH 连接状态；传输、JSON-RPC 与进程回收均由公共运行时负责。"""
 
-    @staticmethod
-    async def _drain(stream):
-        while await stream.read(65536):
-            pass
-
-    @classmethod
-    async def spawn(cls, argv, env, preexec, workspace, *args):
-        turn_ctx = TurnContextFile()
-        try:
-            turn_ctx.write_from_env(env)
-            spawn_env = {**env, TURN_CTX_FILE_ENV: str(turn_ctx.path)}
-            proc = await asyncio.create_subprocess_exec(
-                *cli_platform.prepare_subprocess_command(argv, env=spawn_env), cwd=workspace, env=spawn_env,
-                **({} if cli_platform.is_windows_platform() else {'preexec_fn': preexec}),
-                limit=16 * 1024 * 1024, **cli_platform.subprocess_kwargs(),
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            conn = cls(proc, *args)
-            conn.turn_ctx = turn_ctx
-            return conn
-        except BaseException:
-            turn_ctx.close()
-            raise
-
-    def refresh_turn_context(self, env):
-        if self.turn_ctx is not None:
-            self.turn_ctx.write_from_env(env)
-
-    @property
-    def reusable(self):
-        return not self._closed and self._write_error is None and self.proc.returncode is None
-
-    def write(self, frame):
-        if not self.reusable or self.proc.stdin.is_closing():
-            raise _ProtocolError('原生协议连接已关闭')
-        self.proc.stdin.write(json.dumps(frame, ensure_ascii=False).encode() + b'\n')
-        if self._flush_task is None:
-            self._flush_task = asyncio.create_task(self._flush())
-
-    async def _flush(self):
-        # 追加可以在等待下一条通知时送达。所有写入共用一个背压等待任务。
-        try:
-            await self.proc.stdin.drain()
-        except (OSError, RuntimeError) as exc:
-            self._write_error = exc
-            if not self.proc.stdin.is_closing():
-                self.proc.stdin.close()
-        finally:
-            self._flush_task = None
-
-    async def read(self):
-        line = await self.proc.stdout.readline()
-        if not line:
-            raise _ProtocolError('原生协议连接已关闭')
-        frame = json.loads(line)
-        if not isinstance(frame, dict):
-            raise _ProtocolError('原生协议返回了非对象数据')
-        return frame
-
-    async def call(self, method, **params):
-        key = self.request(method, **params)
-        async with asyncio.timeout(40):
-            while True:
-                frame = await self.read()
-                if self.is_response(frame) and frame.get('id') == key:
-                    return self.result(frame)
-
-    async def aclose(self):
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            await self._close_process()
-        finally:
-            if self.turn_ctx is not None:
-                self.turn_ctx.close()
-
-    async def _close_process(self):
-        if not self.proc.stdin.is_closing():
-            self.proc.stdin.close()
-        stdout = asyncio.create_task(self._drain(self.proc.stdout))
-        try:
-            await asyncio.wait_for(self.proc.wait(), 2)
-        except TimeoutError:
-            try:
-                self.proc.kill()
-            except ProcessLookupError:
-                pass
-            await asyncio.wait_for(self.proc.wait(), 2)
-        finally:
-            tasks = [stdout, self._stderr]
-            if self._flush_task is not None:
-                tasks.append(self._flush_task)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-
-class _IdlePool:
-    def __init__(self, max_idle, idle_seconds):
-        self.max_idle = max_idle
-        self.idle_seconds = idle_seconds
-        self.entries = {}
-
-    async def take(self, key):
-        loop = asyncio.get_running_loop()
-        for conn, (entry_key, entry_loop, _) in reversed(list(self.entries.items())):
-            if entry_key != key or entry_loop is not loop:
-                continue
-            entry = self.entries.pop(conn, None)
-            if entry is None:
-                continue
-            _, _, timer = entry
-            timer.cancel()
-            if conn.reusable:
-                return conn
-            await conn.aclose()
-        return None
-
-    async def put(self, key, conn):
-        if not conn.reusable:
-            await conn.aclose()
-            return
-        loop = asyncio.get_running_loop()
-        self.entries[conn] = key, loop, loop.call_later(self.idle_seconds, self.expire, conn)
-        matching = [item for item, (entry_key, entry_loop, _) in self.entries.items()
-                    if entry_key == key and entry_loop is loop]
-        if len(matching) > self.max_idle:
-            await self.discard(matching[0])
-
-    def expire(self, conn):
-        if self.entries.pop(conn, None) is not None:
-            asyncio.create_task(conn.aclose())
-
-    async def discard(self, conn):
-        entry = self.entries.pop(conn, None)
-        if entry is None:
-            return
-        _, _, timer = entry
-        timer.cancel()
-        await conn.aclose()
-
-    async def close(self):
-        loop = asyncio.get_running_loop()
-        connections = [conn for conn, (_, entry_loop, _) in self.entries.items() if entry_loop is loop]
-        await asyncio.gather(*(self.discard(conn) for conn in connections))
-
-
-class _DshConnection(_StdioConnection):
     def __init__(self, proc, permission):
         super().__init__(proc)
         self.permission = permission
@@ -480,55 +317,7 @@ class _DshConnection(_StdioConnection):
         self.available_commands: list[dict] = []
         self.slash_key = None
         self.config_options = {}
-
-    def request(self, method, **params):
-        self.serial += 1
-        self.write(dict(jsonrpc='2.0', id=self.serial, method=method, params=params))
-        return self.serial
-
-    @staticmethod
-    def is_response(frame):
-        return 'id' in frame and 'method' not in frame
-
-    @staticmethod
-    def result(frame):
-        if error := frame.get('error'):
-            raise _ProtocolError(error.get('message') or 'DeepSeek Harness 请求失败', error.get('code'))
-        return frame['result'] or {}
-
-    async def read(self):
-        frame = await super().read()
-        if 'id' in frame and 'method' in frame:
-            if frame['method'] == 'session/request_permission':
-                params = frame.get('params') or {}
-                kinds = ('reject_once', 'reject_always') if self.permission == 'plan' else ('allow_once', 'allow_always')
-                options = {item['kind']: item['optionId'] for item in params.get('options') or ()
-                           if isinstance(item, dict) and item.get('kind') in kinds and item.get('optionId')}
-                selected = next((options[kind] for kind in kinds if kind in options), None)
-                outcome = dict(outcome='selected', optionId=selected) if selected else dict(outcome='cancelled')
-                self.write(dict(jsonrpc='2.0', id=frame['id'], result=dict(outcome=outcome)))
-            else:
-                self.write(dict(jsonrpc='2.0', id=frame['id'],
-                                error=dict(code=-32601, message='工作台不支持此交互请求')))
-        if frame.get('method') == 'session/update':
-            params = frame.get('params')
-            if not isinstance(params, dict):
-                return frame
-            update = params.get('update') or {}
-            # 命令更新可能早于 session/new 回执，不能依赖当前 session_id。
-            if isinstance(update, dict) and update.get('sessionUpdate') == 'available_commands_update':
-                commands = update.get('availableCommands')
-                self.available_commands = commands if isinstance(commands, list) else []
-                if self.slash_key is not None:
-                    slash_commands.record_upstream(self.slash_key, self.available_commands)
-            elif (params.get('sessionId') == self.session_id and isinstance(update, dict)
-                    and update.get('sessionUpdate') == 'config_option_update'):
-                self.update_options(update)
-        return frame
-
-    def cancel(self):
-        if self.session_id:
-            self.write(dict(jsonrpc='2.0', method='session/cancel', params=dict(sessionId=self.session_id)))
+        self.runner = None
 
     def update_options(self, state):
         self.config_options.update(_config_entries(state))
@@ -540,51 +329,6 @@ class _DshConnection(_StdioConnection):
             return ''
         return next((value for value in _option_values(option) if _match_model_value(value, model)), '')
 
-    async def bind(self, workspace, resume, model, effort):
-        caps = self.capabilities.get('sessionCapabilities') or {}
-        # 同一进程已绑定目标会话时直接沿用，避免重复恢复及服务端拒绝重复激活。
-        if not resume or self.session_id != resume:
-            if self.session_id and 'close' in caps:
-                try:
-                    await self.call('session/close', sessionId=self.session_id)
-                except _ProtocolError:
-                    pass
-                self.session_id = None
-            params = dict(cwd=workspace, mcpServers=[])
-            if resume:
-                try:
-                    state = await self.call('session/resume', sessionId=resume, **params)
-                    self.session_id = state.get('sessionId') or resume
-                except _ProtocolError:
-                    state = await self.call('session/new', **params)
-                    self.session_id = state.get('sessionId')
-            else:
-                state = await self.call('session/new', **params)
-                self.session_id = state.get('sessionId')
-            if not isinstance(state, dict) or not self.session_id:
-                raise _ProtocolError('DeepSeek Harness 未返回会话标识')
-            self.config_options.clear()
-            self.update_options(state)
-        if self.slash_key is not None:
-            slash_commands.record_upstream(self.slash_key, self.available_commands)
-        if model:
-            value = self.select_model(model)
-            if value:
-                state = await self.call('session/set_config_option', sessionId=self.session_id,
-                                        configId='model', value=value)
-                self.update_options(state)
-        if effort and 'reasoning_effort' in self.config_options:
-            state = await self.call('session/set_config_option', sessionId=self.session_id,
-                                    configId='reasoning_effort', value=effort)
-            self.update_options(state)
-
-    def prompt(self, text, workspace, attachments):
-        image = self.capabilities.get('promptCapabilities', {}).get('image', False)
-        blocks = [dict(type='text', text=_attachment_text(text, attachments, include_images=not image))]
-        if image:
-            blocks.extend(_image_blocks(workspace, attachments))
-        return self.request('session/prompt', sessionId=self.session_id, prompt=blocks)
-
 
 _POOL = _IdlePool(_POOL_MAX_IDLE, _POOL_IDLE_SECONDS)
 
@@ -594,95 +338,111 @@ async def close_dsh_pool():
     await _POOL.close()
 
 
-async def _run_with_stop(conn, run, stop_event):
-    if stop_event is None:
-        return await run()
-    active = asyncio.create_task(run())
-    stop = asyncio.create_task(stop_event.wait())
-    try:
-        await asyncio.wait((active, stop), return_when=asyncio.FIRST_COMPLETED)
-        if not stop_event.is_set():
-            return active.result()
+async def _apply_dsh_config(runner, state=None):
+    """同步 DSH 的分组模型候选与 reasoning_effort 配置。"""
+    conn = runner.conn
+    model = runner.options.model
+    if model:
+        value = conn.select_model(model)
+        if value:
+            state = await runner.set_config_option('model', value)
+            conn.update_options(state)
+    effort = runner.options.effort
+    if effort and 'reasoning_effort' in conn.config_options:
+        state = await runner.set_config_option('reasoning_effort', effort)
+        conn.update_options(state)
+
+
+def _sync_available_commands(runner):
+    """把连接当前持有的上游命令同步到斜杠命令缓存。"""
+    conn = runner.conn
+    if conn.slash_key is not None:
+        slash_commands.record_upstream(conn.slash_key, conn.available_commands)
+
+
+def _dsh_hooks(acc, progress, slash_key):
+    """把 DSH 专属投影、命令同步和配置策略交给公共会话运行时。"""
+    async def initialize_result(runner, result):
+        runner.conn.capabilities = runner.capabilities
+
+    async def apply_session_config(runner, state):
+        await _apply_dsh_config(runner, state)
+
+    async def build_prompt_blocks(runner, text, workspace, attachments):
+        image = bool((runner.capabilities.get('promptCapabilities') or {}).get('image'))
+        blocks = [dict(type='text', text=_attachment_text(text, attachments, include_images=not image))]
+        if image:
+            blocks.extend(_image_blocks(workspace, attachments))
+        return blocks
+
+    async def handle_elicitation(runner, params, frame):
+        # DSH 未声明 elicitation 能力，保持原先“不支持此交互请求”的应答。
+        return None
+
+    async def handle_session_update(runner, update, params):
+        kind = update.get('sessionUpdate')
+        if kind == 'config_option_update':
+            runner.conn.update_options(update)
+        elif kind == 'available_commands_update':
+            # 自定义投影不能吞掉命令更新；委托公共处理器以触发同步钩子。
+            await AcpSessionRunner.handle_session_update(runner, update, params)
+        elif _feed_update(acc, update):
+            progress()
+
+    async def on_available_commands(runner, values, update):
+        runner.conn.available_commands = list(values)
+        _sync_available_commands(runner)
+
+    async def on_usage_update(runner, usage, update):
+        _apply_usage(acc, usage)
+
+    return AcpTurnHooks(
+        on_initialize_result=initialize_result,
+        apply_session_config=apply_session_config,
+        build_prompt_blocks=build_prompt_blocks,
+        handle_elicitation=handle_elicitation,
+        handle_session_update=handle_session_update,
+        on_available_commands=on_available_commands,
+        on_usage_update=on_usage_update,
+    )
+
+
+def _session_options(workspace, resume, model, effort, permission):
+    # DSH 通过环境变量表达权限，不发送 session/set_mode，也不发送 initialized 通知。
+    return AcpSessionOptions(
+        workspace=workspace, resume=resume, model=model, effort=effort,
+        permission=permission, restore_strategy='resume_new', set_mode=False,
+        initialized_notification=False,
+    )
+
+
+async def _bind_runner(runner):
+    """恢复或新建会话；同一目标已激活时沿用，旧会话按能力主动关闭。"""
+    conn = runner.conn
+    resume = runner.options.resume
+    if resume and runner.session_id == resume:
+        await _apply_dsh_config(runner, {'sessionId': resume})
+        _sync_available_commands(runner)
+        return
+    caps = conn.capabilities.get('sessionCapabilities') or {}
+    if conn.session_id and 'close' in caps:
         try:
-            conn.cancel()
-        except _IO_ERRORS:
+            await runner.call('session/close', {'sessionId': conn.session_id})
+        except _ProtocolError:
             pass
-        return 130, '本轮已取消'
-    finally:
-        for task in (active, stop):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(active, stop, return_exceptions=True)
-
-
-async def _run_pooled(*, pool, key, open_connection, run, acc, control, register, reuse_pool, stop_event, env=None):
-    try:
-        if stop_event is not None and stop_event.is_set():
-            return acc, 130, '本轮已取消'
-        conn = await pool.take(key) if reuse_pool else None
-        borrowed = conn is not None
-        while True:
-            healthy = False
-            try:
-                if conn is None:
-                    conn = await open_connection()
-                elif env is not None:
-                    conn.refresh_turn_context(env)
-                register(conn.proc)
-                rc, error = await _run_with_stop(conn, lambda: run(conn, borrowed), stop_event)
-                healthy = rc == 0
-                return acc, rc, error
-            except _SetupFailed as exc:
-                if not borrowed:
-                    return acc, 1, _error_text(exc)
-            except _IO_ERRORS as exc:
-                return acc, 1, _error_text(exc)
-            finally:
-                if control is not None:
-                    control.send_native = None
-                if conn is not None:
-                    if healthy and reuse_pool and (stop_event is None or not stop_event.is_set()):
-                        # 归还温热连接前封口本轮上下文，标记失败不得影响连接复用。
-                        turn_ctx = getattr(conn, 'turn_ctx', None)
-                        if turn_ctx is not None:
-                            try:
-                                turn_ctx.mark_ended()
-                            except Exception:
-                                pass
-                        await pool.put(key, conn)
-                    else:
-                        await conn.aclose()
-            borrowed, conn = False, None
-    finally:
-        if control is not None:
-            control.close()
+    conn.session_id = None
+    # 绑定新会话时清掉旧会话标识，允许先于回执到达的命令更新通过公共运行时过滤。
+    runner.session_id = ''
+    conn.config_options.clear()
+    await runner.open_session()
+    _sync_available_commands(runner)
 
 
 async def _run_prompt(conn, workspace, prompt, attachments, acc, progress):
-    active = conn.prompt(prompt, workspace, attachments)
-    while True:
-        frame = await conn.read()
-        if frame.get('method') == 'session/update':
-            params = frame.get('params')
-            if not isinstance(params, dict):
-                continue
-            update = params.get('update')
-            if params.get('sessionId') == conn.session_id and isinstance(update, dict):
-                if update.get('sessionUpdate') == 'config_option_update':
-                    conn.update_options(update)
-                elif _feed_update(acc, update):
-                    progress()
-            continue
-        if not conn.is_response(frame) or frame.get('id') != active:
-            continue
-        result = conn.result(frame)
-        _apply_usage(acc, result.get('usage'))
-        reason = result.get('stopReason')
-        if reason in (None, 'end_turn'):
-            return 0, ''
-        if reason == 'cancelled':
-            return 130, '本轮已取消'
-        return 1, f'DeepSeek Harness 停止原因：{reason}'
+    """保留旧内部入口，实际回合调度复用公共 ACP 运行时。"""
+    options = _session_options(workspace, '', '', '', conn.permission)
+    runner = AcpSessionRunner(conn, options, _dsh_hooks(acc, progress, conn.slash_key))
+    return await runner.run_turn(prompt, attachments)
 
 
 async def run_dsh_acp_server(*, binary, env, preexec, workspace, prompt, model='', effort='', permission='auto',
@@ -709,20 +469,21 @@ async def run_dsh_acp_server(*, binary, env, preexec, workspace, prompt, model='
         return conn
 
     async def run(conn, borrowed):
-        conn.permission = mode
-        try:
-            if not borrowed:
-                reply = await conn.call('initialize', protocolVersion=1, clientCapabilities={},
-                                        clientInfo=dict(name='tailai', version='1.0'))
-                if reply.get('protocolVersion') != 1:
-                    raise _ProtocolError('DeepSeek Harness ACP 协议版本不兼容')
-                conn.capabilities = reply.get('agentCapabilities') or {}
-            await conn.bind(workspace, resume, model, effort)
-        except _IO_ERRORS as exc:
-            raise _SetupFailed(_error_text(exc)) from exc
-        acc.session_id = conn.session_id or ''
+        runner = conn.runner
+        if runner is None:
+            runner = AcpSessionRunner(
+                conn, _session_options(workspace, resume, model, effort, mode),
+                _dsh_hooks(acc, progress, conn.slash_key))
+            conn.runner = runner
+        else:
+            runner.options = _session_options(workspace, resume, model, effort, mode)
+            runner.hooks = _dsh_hooks(acc, progress, conn.slash_key)
+        if not borrowed:
+            await runner.initialize()
+        await _bind_runner(runner)
+        acc.session_id = runner.session_id or ''
         progress()
-        return await _run_prompt(conn, workspace, prompt, attachments, acc, progress)
+        return await runner.run_turn(prompt, attachments, control=control)
 
     # mode 已隔离只读与写模式连接，沙箱变量无需参与池 key，同模式连接仍可复用。
     return await _run_pooled(pool=_POOL, key=_pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS),

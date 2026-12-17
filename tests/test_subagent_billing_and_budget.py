@@ -33,7 +33,7 @@ def db(tmp_path):
 
 
 def setup_provider(db, provider_id, *, protocol='openai', model='gpt-6.2-sol', multiplier=1.0):
-    common = dict(api_key='fixture-not-a-real-key', default_exit='direct', models=[model], default_model=model)
+    common = dict(api_key='fixture-not-a-real-key', default_exit='cloud_sg', models=[model], default_model=model)
     if provider_id == cp.OFFICIAL_ID:
         db.set_setting(cp.OFFICIAL_SETTING, dict(common, updated_at=0))
     else:
@@ -373,9 +373,12 @@ def test_tool_loop_fuses_and_keeps_partial_reported_usage(db, tmp_path, monkeypa
     assert (row['input_tokens'], row['output_tokens'], row['reasoning_tokens']) == (20000, 200, 60)
     assert row['stage_metrics']['usage_source'] == 'reported' and len(row['stage_metrics']['api_steps']) == 2
     assert row['cost_usd'] == pytest.approx(.042)
-    assert cp.get_provider_budget_status(db, provider_id)['today_cost_usd'] == pytest.approx(.042)
+    # 失败轮次仍保留局部用量供排障，但渠道预算与全局统计统一排除 error/failed。
+    budget = cp.get_provider_budget_status(db, provider_id)
+    assert budget['today_cost_usd'] == 0
+    assert budget['today_tokens'] == 0
     totals = db.query_usage_analytics(7)['totals']
-    assert totals['total_tokens'] == 20200 and totals['cost_usd'] == pytest.approx(.042)
+    assert totals['total_tokens'] == 0 and totals['cost_usd'] == 0
 
 
 @pytest.mark.parametrize('as_child', [False, True])

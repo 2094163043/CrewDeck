@@ -115,16 +115,16 @@ class TestValidateSafePublicUrl:
         'http://localhost/x',                     # localhost 主机名
         'http://sub.localhost/x',                 # localhost 子域
         'http://0.0.0.0/x',                       # 未指定地址
-        'http://10.0.0.5/api',                    # 私网
-        'http://172.16.1.9/api',                  # 私网
-        'http://192.168.1.1/router',              # 私网
+        'http://10.0.0.5/api',                    # 私网  # privacy-audit: ignore
+        'http://172.16.1.9/api',                  # 私网  # privacy-audit: ignore
+        'http://192.168.1.1/router',              # 私网  # privacy-audit: ignore
         'http://169.254.169.254/latest/meta-data',  # 云元数据（链路本地）
         'http://169.254.1.2/x',                   # 链路本地
         'http://' + '100.' + '64.1.1/x',                    # Tailscale CGNAT
         'http://[::1]/x',                         # IPv6 回环
         'http://[fe80::1]/x',                     # IPv6 链路本地
         'http://[fd7a:115c:a1e0::1]/x',           # Tailscale ULA
-        'http://[::ffff:10.0.0.8]/x',             # IPv4 映射私网
+        'http://[::ffff:10.0.0.8]/x',             # IPv4 映射私网  # privacy-audit: ignore
         'ftp://example.com/file',                 # 非 http/https 协议
         'file:///etc/passwd',                     # 本地文件协议
         '',                                       # 空 URL
@@ -146,7 +146,7 @@ class TestValidateSafePublicUrl:
     def test_rejects_dns_resolving_to_private_ip(self):
         # DNS rebinding 防护：域名解析到私网地址必须整条拒绝。
         ok, reason = validate_safe_public_url('https://evil.example.com/x',
-                                              resolver=lambda h: ['192.168.0.10'])
+                                              resolver=lambda h: ['192.168.0.10'])  # privacy-audit: ignore
         assert ok is False
         assert '192.168' in reason
 

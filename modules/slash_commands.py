@@ -106,7 +106,7 @@ UPSTREAM_ZH_DESCRIPTIONS = {
 }
 # 兼容旧调用方；目录与直通判断只使用 UPSTREAM_COMMANDS。
 NATIVE = {driver: ' '.join(name for name, _ in rows) for driver, rows in UPSTREAM_COMMANDS.items()}
-TERMINAL = dict(codex='logout keymap', claude='login logout terminal-setup tui', kimi='editor',
+TERMINAL = dict(codex='logout keymap', claude='login logout terminal-setup tui', kimi='editor logout',
                 agy='keybindings logout', workbuddy='login logout terminal-setup', droid='vim tui login logout terminal-setup', muse='login logout')
 LAYOUT = dict(codex=('.codex/skills .codex/prompts .agents/skills', '.codex/skills .agents/skills'),
               claude=('.claude/commands .claude/skills .agents/skills', '.claude/commands .claude/skills'),
@@ -131,7 +131,7 @@ CLI_DIRECT_COMMANDS = {
     'codex': frozenset('model approval logout mcp status'.split()),
     'claude': frozenset('model permissions mcp login logout terminal-setup vim help cost status'.split()),
     'workbuddy': frozenset('model permissions login logout terminal-setup help status'.split()),
-    'kimi': frozenset('yes config providers thinking task experiments experimental rename disconnect export install-desktop rc quit q h ?'.split()),
+    'kimi': frozenset('yes config providers thinking task experiments experimental rename disconnect export install-desktop logout rc quit q h ?'.split()),
     'droid': frozenset('model vim tui login logout terminal-setup help status'.split()),
     'pi': frozenset('model settings login logout help status'.split()),
     'deepseek': frozenset('model login logout help status'.split()),
@@ -577,7 +577,12 @@ async def _reap_probe(conn):
                 pass
             await proc.wait()
     finally:
-        tasks = [task for task in (conn._stderr, conn._flush_task) if task is not None]
+        # 公共运行时的 _stderr 是字节缓冲区，后台任务优先取 _stderr_task，仅回收可取消任务。
+        stderr_task = getattr(conn, '_stderr_task', None)
+        if stderr_task is None:
+            stderr_task = getattr(conn, '_stderr', None)
+        tasks = [task for task in (stderr_task, getattr(conn, '_flush_task', None))
+                 if callable(getattr(task, 'cancel', None))]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

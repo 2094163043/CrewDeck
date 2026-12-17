@@ -191,6 +191,68 @@ def test_late_partial_phase_restores_original_position(replay):
     assert acc._archived_parts == []
 
 
+@pytest.mark.parametrize('kind', ['reasoning', 'commentary'])
+@pytest.mark.parametrize(('full_text', 'short_text'), [
+    ('已经完整展示的思考内容', '短'),
+    ('abcdefghij', 'Xbcdefghi'),
+    ('abcdefghij', 'Xbcdefgh'),
+])
+def test_short_incompatible_completion_does_not_shrink_streamed_thought(replay, kind, full_text, short_text):
+    if kind == 'reasoning':
+        events = [
+            item('started', 'r', 'reasoning', summary=[]),
+            delta('r', full_text, 'reasoning/textDelta'),
+            item('completed', 'r', 'reasoning', content=[short_text]),
+        ]
+    else:
+        events = [
+            item('started', 'c', phase='commentary', text=''),
+            delta('c', full_text),
+            item('completed', 'c', phase='commentary', text=short_text),
+        ]
+    acc, states, _ = replay(*events)
+    assert states[1].thinking == full_text
+    assert states[2].thinking == acc.thinking == full_text
+    assert acc.trace_stream[0]['text'] == full_text
+
+
+def test_shorter_prefix_completion_remains_compatible(replay):
+    acc, states, _ = replay(
+        item('started', 'r', 'reasoning', summary=[]),
+        delta('r', 'abcdefghij', 'reasoning/textDelta'),
+        item('completed', 'r', 'reasoning', content=['abc']),
+    )
+    assert states[2].thinking == acc.thinking == 'abc'
+    assert acc.trace_stream[0]['text'] == 'abc'
+
+
+def test_late_phase_keeps_stable_first_ts_ms(monkeypatch):
+    acc = StreamTurnAccumulator('codex')
+    clock = [0.0]
+    monkeypatch.setattr(acc, '_trace_elapsed_ms', lambda: int(clock[0] * 1000))
+    turn = codex_server._TurnText(acc)
+
+    clock[0] = 0.2
+    turn.update('legacy', None, '准备', append=True)
+    clock[0] = 0.3
+    acc.upsert_tool('tool', '读取', status='running')
+    clock[0] = 0.5
+    turn.update('legacy', 'commentary', '准备完成')
+
+    entry = acc.trace_stream[0]
+    entry_id = entry['id']
+    assert entry['item_id'] == 'legacy'
+    assert entry['ts_ms'] == entry['first_ts_ms'] == 200
+    assert acc.trace_stream[1]['kind'] == 'tool'
+
+    clock[0] = 0.7
+    turn.update('legacy', 'reasoning', '准备完成')
+    assert acc.trace_stream[0] is entry
+    assert entry['id'] == entry_id
+    assert entry['kind'] == 'thinking'
+    assert entry['ts_ms'] == entry['first_ts_ms'] == 200
+
+
 def test_real_codex_commentary_and_final_answer(tmp_path):
     binary = shutil.which('codex')
     if not binary:

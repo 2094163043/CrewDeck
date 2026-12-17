@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 python=.venv/bin/python
 router=http://127.0.0.1:18880
-router_unit=tail-ai-hub-router.service
-single=tail-ai-hub.service
+router_unit=crewdeck-hub-router.service
+single=crewdeck-hub.service
 wait_old=0
 runtime=${HUB_RUNTIME_DIR:-data/runtime}
 CONTROL_TOKEN=
@@ -43,7 +43,7 @@ control_curl() {
     shift
     if [[ $url == "$router"/__router__/* || $url == http://127.0.0.1:18881/internal/* || $url == http://127.0.0.1:18882/internal/* ]]; then
         ensure_control_token
-        printf -v config 'header = "X-TailAI-Control-Token: %s"\n' "$CONTROL_TOKEN"
+        printf -v config 'header = "X-CrewDeck-Control-Token: %s"\nheader = "X-TailAI-Control-Token: %s"\n' "$CONTROL_TOKEN" "$CONTROL_TOKEN"
         curl --noproxy '*' -fsS --connect-timeout 2 --max-time 12 -K - "$@" "$url" <<<"$config"
     else
         curl --noproxy '*' -fsS --connect-timeout 2 --max-time 12 "$@" "$url"
@@ -52,7 +52,7 @@ control_curl() {
 get() { control_curl "$1" --max-time 6; }
 post() { control_curl "$1" -H 'Content-Type: application/json' -d "$2"; }
 field() { "$python" -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]] or "")' "$1"; }
-unit() { echo "tail-ai-hub@$1.service"; }
+unit() { echo "crewdeck-hub@$1.service"; }
 url() {
     case "$1" in
         blue) echo http://127.0.0.1:18881 ;;
@@ -104,12 +104,12 @@ rollback_guide() {
     cat <<'EOF'
 两槽从同一源码目录启动。版本回退时，先按备份差异恢复目标版本，再运行日常发布命令。
 如需退回单实例，请从独立 SSH 终端操作，在维护窗口暂停新请求并用 --status 确认两槽任务和队列都为空。
-  sudo systemctl stop tail-ai-hub-router.service
-  sudo systemctl stop tail-ai-hub@blue.service tail-ai-hub@green.service
-  sudo systemctl disable tail-ai-hub-router.service tail-ai-hub@blue.service tail-ai-hub@green.service
-  sudo systemctl enable --now tail-ai-hub.service
+  sudo systemctl stop crewdeck-hub-router.service
+  sudo systemctl stop crewdeck-hub@blue.service crewdeck-hub@green.service
+  sudo systemctl disable crewdeck-hub-router.service crewdeck-hub@blue.service crewdeck-hub@green.service
+  sudo systemctl enable --now crewdeck-hub.service
   curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:18880/api/health
-按需对照 backups/bluegreen-drain-20261202/ 回退蓝绿差异。保留共享库、原单元及同期源码改动。
+按需对照 backups/bluegreen-drain-<timestamp>/ 回退蓝绿差异。保留共享库、原单元及同期源码改动。
 EOF
 }
 compile() { "$python" -W error -m compileall -q -j 0 app.py router.py modules/; }
@@ -118,7 +118,7 @@ bootstrap() {
     for u in "$router_unit" "$(unit blue)" "$(unit green)"; do
         [[ $(unit_state "$u") == inactive ]] || fail "$u 尚未停止，请先检查 --status"
     done
-    if grep -Eq 'tail-ai-hub(@[^/]+)?\.service' /proc/self/cgroup; then
+    if grep -Eq '(crewdeck-hub|tail-ai-hub)(@[^/]+)?\.service' /proc/self/cgroup; then
         fail '首次迁移请在独立 SSH 终端执行，避免旧服务退出时中断脚本'
     fi
     local health

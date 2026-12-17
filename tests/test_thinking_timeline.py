@@ -1,4 +1,5 @@
 """验证思考、阶段汇报与工具步骤的真实时间线及瘦身契约。"""
+import asyncio
 from copy import deepcopy
 
 import pytest
@@ -7,6 +8,7 @@ from fastapi.testclient import TestClient
 from modules import agy_acp_server, cli_runners as cli
 from modules.cli_runners import StreamTurnAccumulator, ThreadRunManager
 from modules.codex_server import _TurnText
+from modules.context_bridge import TurnContextPlan
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import _slim_message, _slim_subagent_run, build_api_app
@@ -78,6 +80,57 @@ def test_append_thinking_preserves_text_and_merges_only_active_segment(clock):
     before = deepcopy(acc.trace_stream)
     acc.append_thinking('')
     assert acc.trace_stream == before
+
+
+def test_streaming_thinking_updates_keep_trace_in_same_generation(tmp_path, clock, monkeypatch):
+    """50ms 连续思考不能等待 250ms 用量窗口，轨迹必须随每帧 thinking 同步。"""
+    db = HubDatabase(tmp_path / 'thinking-stream.db')
+    try:
+        runner = ThreadRunManager(db, LocalExitProxyRouter())
+        thread = db.create_thread(preferred_engine='codex')
+        message = db.add_message(thread['id'], 'assistant', '', engine='codex', status='streaming')
+        queue = runner.subscribe(thread['id'])
+        runner._controls[thread['id']] = TurnControl(thread['id'], 'one-shot', lambda payload: None)
+
+        async def probe(exit_id):
+            return {'ok': True, 'ip': '1.2.3.4'}
+
+        monkeypatch.setattr(runner.exit_router, 'before_turn', probe)
+        chunks = ['先分析', '当前约束', '再核对', '遥测契约', '最后', '汇总']
+
+        async def fake_execute(**kwargs):
+            acc, progress = kwargs['acc'], kwargs['progress']
+            for chunk in chunks:
+                clock[0] += 0.05
+                acc.append_thinking(chunk)
+                progress()
+            return acc, 0, ''
+
+        monkeypatch.setattr(runner, '_execute_cli_once', fake_execute)
+        plan = TurnContextPlan(resume_session_id=None, final_prompt='做任务', handoff_from='', synced_msg_count=0)
+        asyncio.run(runner._run_turn_task(
+            thread_id=thread['id'], assistant_msg_id=message['id'], user_text='做任务', prior_messages=[],
+            plan=plan, engine='codex', model='gpt-5.4', effort='', effective_exit='auto',
+            permission_mode='auto', workspace_dir='',
+        ))
+
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        updates = [event for event in events if event.get('type') == 'turn_update' and event.get('thinking')]
+        assert len(updates) == len(chunks)
+        expected = ''
+        for event, chunk in zip(updates, chunks):
+            expected += chunk
+            assert event['thinking'] == expected
+            telemetry = event['telemetry']
+            trace = telemetry['stage_metrics']['trace_stream']
+            assert telemetry['trace_stream'] == trace
+            assert trace[-1]['kind'] == 'thinking'
+            assert trace[-1]['text'] == expected
+            assert telemetry['stage_metrics']['thinking_segments'] == 1
+    finally:
+        db.close()
 
 
 def test_commentary_updates_in_place_and_ignores_empty_text(clock):
@@ -404,6 +457,16 @@ def test_agy_multistep_thinking_commentary_tool_interleaving(clock):
     assert acc.current_phase() == 'answer'
 
 
+def test_compose_final_content_does_not_prepend_question_brief(clock):
+    acc = StreamTurnAccumulator('agy')
+    acc.content = '提问前说明。'
+    acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+    assert acc.compose_final_content('最终结论。') == '最终结论。'
+    # 旧版拼接正文头部含说明前缀时自动剥离，trace_stream 原文保持不变
+    assert acc.compose_final_content('提问前说明。\n\n最终结论。') == '最终结论。'
+    assert [item['text'] for item in acc.trace_stream if item.get('question_brief')] == ['提问前说明。']
+
+
 def test_streaming_trace_trim_keeps_short_metrics_identity():
     trace = [dict(kind='thinking', text='思' * 1000)] * 24
     metrics = dict(trace_stream=trace)
@@ -532,13 +595,13 @@ def hub(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client
     db.close()
 
 
-def test_thread_trace_returns_full_thinking_tools_and_stage_metrics(hub, monkeypatch):
+def test_thread_trace_returns_full_thinking_tools_stage_metrics_and_subagent_runs(hub, monkeypatch):
     trace = dict(
         thinking='完整思考',
         tool_events=[dict(tool_id='tool-1', status='done')],
@@ -559,7 +622,7 @@ def test_thread_trace_returns_full_thinking_tools_and_stage_metrics(hub, monkeyp
     assert 'subagent_runs' not in response.json()
 
 
-def test_thread_trace_slims_heavy_subagent_runs(hub, monkeypatch):
+def test_thread_trace_preserves_heavy_subagent_runs(hub, monkeypatch):
     long_task = '超长子任务' * 200
     run = dict(
         id='run-1',

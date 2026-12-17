@@ -26,7 +26,7 @@ from . import engine_accounts as ea
 from . import gateway_bridge as gb
 from . import cli_platform
 from . import config as hub_config
-from .config import ENGINE_SPECS, HOME_DIR, MODEL_CONTEXT_WINDOWS
+from .config import ENGINE_SPECS, HOME_DIR, is_workbuddy_engine, workbuddy_engine_site, MODEL_CONTEXT_WINDOWS
 from .custom_providers import CUSTOM_PROVIDERS_KEY, get_glm_config, get_kimi_config, list_custom_providers
 from .db import HubDatabase
 from .exit_proxy import LocalExitProxyRouter
@@ -40,6 +40,9 @@ from .telemetry_core import (MODEL_PRICING_PER_1M, estimate_text_tokens,
 AGY_DEFAULT_AUTO_COMPACT_TOKENS = 512_000
 AGY_MIN_AUTO_COMPACT_TOKENS = 64_000
 AGY_THEORETICAL_MAX_TOKENS = 1_048_576
+# 单账号 AGY 实时查额的整体超时与失败后的自动预刷冷却时间。
+AGY_QUOTA_QUERY_TIMEOUT_SECONDS = 20.0
+AGY_QUERY_FAILURE_COOLDOWN_SECONDS = 30.0
 
 DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
     'pi': 200_000,
@@ -51,9 +54,29 @@ DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
     "glm": 200_000,
     "muse": 256_000,
     "workbuddy": 200_000,
+    "workbuddy_intl": 200_000,
     # DeepSeek 官方模型统一 128K 上下文窗口。
     "deepseek": 128_000,
 }
+
+# 具备官方实时查额接口的引擎集合：仅这些引擎允许单账号按需即时探测。
+LIVE_QUOTA_ENGINES = frozenset({
+    "agy", "codex", "claude", "kimi", "glm", "droid",
+    "workbuddy", "workbuddy_intl", "muse",
+})
+
+
+def supports_live_quota_query(engine: Any) -> bool:
+    """判断引擎是否具备官方查额接口，支持单账号按需实时探测。"""
+    return str(engine or "").strip().lower() in LIVE_QUOTA_ENGINES
+
+
+def _mark_live_query_support(card: dict[str, Any], engine: str) -> dict[str, Any]:
+    """统一补充 live_query_supported 能力标记，不改变既有 can_query_live 字段。"""
+    if isinstance(card, dict):
+        card["live_query_supported"] = supports_live_quota_query(engine)
+    return card
+
 
 def _clamp_agy_auto_compact_tokens(value: float | int) -> int:
     """把合法 AGY 压缩窗口夹紧到最小档位与理论上限之间。"""
@@ -201,9 +224,12 @@ def context_catalog(db: HubDatabase):
         for model, size in entries.items():
             if model and (tokens := window_tokens(size)):
                 models.setdefault(engine, {})[model] = dict(tokens=tokens, source='configured')
-    # 2. 原生磁盘目录（WorkBuddy 产品清单与 Pi 网关目录）覆盖静态值。
-    for model, size in catalog_windows(ea.home('workbuddy', ea.active(db, 'workbuddy'), HOME_DIR), ENGINE_SPECS['workbuddy']['binary']).items():
-        models.setdefault('workbuddy', {})[model] = dict(tokens=size, source='catalog')
+    # 2. 原生磁盘目录（WorkBuddy 国内/国际产品清单与 Pi 网关目录）覆盖静态值。
+    for wb_eid in ('workbuddy', 'workbuddy_intl'):
+        wb_acct = ea.active(db, wb_eid) if db is not None else ea.DEFAULT
+        wb_home = ea.home(wb_eid, wb_acct, HOME_DIR)
+        for model, size in catalog_windows(wb_home, ENGINE_SPECS[wb_eid]['binary']).items():
+            models.setdefault(wb_eid, {})[model] = dict(tokens=size, source='catalog')
     for model, size in gb.pi_catalog_windows(db).items():
         models.setdefault('pi', {})[model] = dict(tokens=size, source='catalog')
     # 3. 自定义渠道探测到的模型元数据。
@@ -232,10 +258,8 @@ AGY_QUOTA_SETTING_KEY = "agy_quota_snapshot"
 def _get_tailai_home() -> Path:
     if hub_config.is_desktop_local_mode() or pwd is None:
         return hub_config.get_default_cli_home()
-    try:
-        return Path(pwd.getpwnam("tailai").pw_dir)
-    except KeyError:
-        return HOME_DIR
+    pw = hub_config.get_runner_pw()
+    return Path(pw.pw_dir) if pw is not None else HOME_DIR
 
 
 def _decode_jwt_payload(jwt_str: str) -> dict[str, Any]:
@@ -340,6 +364,28 @@ def _credit_expiry(item: dict[str, Any], now: float) -> str:
     return ""
 
 
+# WorkBuddy 国际站英文积分分组 Kind 对应的友好中文名称；国内中文 Name 保持原样。
+_WORKBUDDY_GROUP_KIND_LABELS = {
+    "plan_base": "套餐基础积分",
+    "plan_bonus": "套餐赠送积分",
+    "addon": "加量包积分",
+    "benefit": "平台奖励积分",
+    "model_exclusive": "模型专属积分",
+}
+
+# WorkBuddy 国际站英文积分包名称的友好展示名；未收录的保留原包名。
+_WORKBUDDY_PACKAGE_LABELS = {
+    "Bonus Pack": "奖励积分包",
+    "Free Plan Subscription": "免费套餐订阅",
+    "Plan Base Credits": "套餐基础积分",
+    "Platform Reward Credits": "平台奖励积分",
+}
+
+
+def _friendly_workbuddy_package_name(name: str) -> str:
+    return _WORKBUDDY_PACKAGE_LABELS.get(name, name)
+
+
 def merge_workbuddy_expiries(summary, rows, *, now=None):
     now = time.time() if now is None else now
     groups = summary["credit_groups"]
@@ -358,6 +404,7 @@ def merge_workbuddy_expiries(summary, rows, *, now=None):
         if remain <= 0 or not expiry:
             continue
         package = str(row.get("PackageName") or row.get("Name") or row.get("GroupName") or "")
+        package = _friendly_workbuddy_package_name(package)
         kind = row.get("Kind")
         # 国内站实测的奖励包与基础包；未知产品保留原包名。
         if not kind:
@@ -389,6 +436,308 @@ def _workbuddy_package_rows(detail):
     data = response.get("Data") if isinstance(response, dict) else None
     rows = data.get("Accounts") if isinstance(data, dict) else None
     return rows if isinstance(rows, list) else None
+
+
+def _intl_pick_number(obj: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    """从字典中按候选键顺序读取首个有效数字，兼容带逗号字符串。"""
+    for key in keys:
+        if key not in obj:
+            continue
+        value = obj.get(key)
+        if value is None or value == '' or isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            num = float(value)
+        else:
+            text = str(value).strip().replace(',', '')
+            try:
+                num = float(text)
+            except ValueError:
+                continue
+        if math.isfinite(num):
+            return num
+    return None
+
+
+def _intl_reset_iso(obj: dict[str, Any]) -> tuple[str, int | None]:
+    """解析上游重置时间字段为 ISO 字符串与秒级时间戳。"""
+    for key in (
+        'ResetTime', 'ResetAt', 'NextResetTime', 'ResetTimestamp', 'CycleResetTime',
+        'reset_at', 'resetAt', 'reset_time', 'resets_at', 'resetsAt', 'Reset',
+        'CycleEndTime', 'period_end',
+    ):
+        value = obj.get(key)
+        if value is None or value == '' or isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            stamp = float(value)
+            if abs(stamp) >= 1e11:
+                stamp /= 1000.0
+            if stamp > 0:
+                try:
+                    dt = datetime.fromtimestamp(stamp, timezone.utc)
+                    return dt.isoformat().replace('+00:00', 'Z'), int(stamp)
+                except (ValueError, OverflowError, OSError):
+                    continue
+        text = str(value).strip()
+        if not text:
+            continue
+        numeric = text.replace('.', '', 1)
+        if numeric.isdigit() and len(numeric) >= 9:
+            stamp = float(text)
+            if abs(stamp) >= 1e11:
+                stamp /= 1000.0
+            try:
+                dt = datetime.fromtimestamp(stamp, timezone.utc)
+                return dt.isoformat().replace('+00:00', 'Z'), int(stamp)
+            except (ValueError, OverflowError, OSError):
+                continue
+        try:
+            dt = datetime.fromisoformat(text.replace('Z', '+00:00').replace('z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.astimezone(timezone.utc)
+            return dt.isoformat().replace('+00:00', 'Z'), int(dt.timestamp())
+        except ValueError:
+            return text, None
+    return '', None
+
+
+def parse_workbuddy_international_quota(payload: Any) -> dict[str, Any]:
+    """解析 WorkBuddy 国际站周期额度：已用/总量/剩余/重置时间，无积分与费用语义。"""
+    out: dict[str, Any] = {
+        'plan': '',
+        'quota_known': False,
+        'limit_total': None,
+        'limit_used': None,
+        'limit_remaining': None,
+        'limit_used_pct': None,
+        'limit_reset_at_iso': '',
+        'reset_at_iso': '',
+        'reset_at': None,
+        'free_quota': None,
+        'windows': [],
+        'note': '限额未知 / 待刷新',
+    }
+    if not isinstance(payload, dict):
+        return out
+    body = payload.get('data') if isinstance(payload.get('data'), dict) else (
+        payload.get('Data') if isinstance(payload.get('Data'), dict) else payload)
+    if not isinstance(body, dict):
+        return out
+    total_keys = ('CycleTotalCapacity', 'TotalQuota', 'QuotaTotal', 'TotalLimit', 'Limit',
+                  'limit', 'TotalCredits', 'TotalAmount', 'Total', 'total', 'Capacity', 'capacity', 'Max', 'max')
+    used_keys = ('CycleUsedCapacity', 'UsedQuota', 'UsedLimit', 'UsedCredits', 'UsedAmount',
+                 'Used', 'used', 'Usage', 'usage')
+    remain_keys = ('CycleRemainCapacity', 'RemainQuota', 'RemainLimit', 'Remaining',
+                   'RemainCredits', 'RemainAmount', 'Remain', 'remain', 'remaining')
+    frozen_keys = ('CycleFrozenCapacity', 'Frozen', 'frozen')
+
+    def _total_only(obj: Any) -> bool:
+        if not isinstance(obj, dict):
+            return False
+        return (_intl_pick_number(obj, total_keys) is not None
+                and _intl_pick_number(obj, used_keys) is None
+                and _intl_pick_number(obj, remain_keys) is None)
+
+    # 顶层只有 TotalCredits 汇总占位、没有已用/剩余时，优先按 Packages 明细汇总；
+    # 没有 Packages 才退回 CreditGroups，绝不把两个列表同时累加导致翻倍。
+    selected_rows: Any = None
+    if _total_only(body) or (payload is not body and _total_only(payload)):
+        for key_names in (('Packages', 'packages'), ('CreditGroups', 'creditGroups')):
+            for key_name in key_names:
+                candidate = body.get(key_name)
+                if isinstance(candidate, dict):
+                    candidate = [candidate]
+                if isinstance(candidate, (list, tuple)) and any(isinstance(item, dict) for item in candidate):
+                    selected_rows = list(candidate)
+                    break
+            if selected_rows is not None:
+                break
+    for obj in (payload, body):
+        if not isinstance(obj, dict):
+            continue
+        plan = ''
+        for key in ('SubscriptionPackageName', 'subscriptionPackageName', 'SubscriptionPackageCode',
+                    'PlanName', 'planName', 'plan', 'PackageName', 'packageName', 'packageCode', 'plan_code'):
+            value = obj.get(key)
+            if isinstance(value, str) and value.strip():
+                plan = value.strip()
+                break
+        if plan:
+            out['plan'] = plan
+            break
+
+    # 记录每个候选字典的祖先链，父级汇总对象已提取到周期容量时跳过其子明细，避免重复累加。
+    nodes: list[tuple[dict[str, Any], tuple[int, ...]]] = []
+    seen: set[int] = set()
+
+    def collect(obj: Any, ancestors: tuple[int, ...] = (), depth: int = 0) -> None:
+        if depth > 4:
+            return
+        if isinstance(obj, dict):
+            if id(obj) in seen:
+                return
+            seen.add(id(obj))
+            nodes.append((obj, ancestors))
+            next_ancestors = ancestors + (id(obj),)
+            for value in obj.values():
+                if isinstance(value, dict):
+                    collect(value, next_ancestors, depth + 1)
+                elif isinstance(value, list):
+                    for item in value[:32]:
+                        if isinstance(item, dict):
+                            collect(item, next_ancestors, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:32]:
+                if isinstance(item, dict):
+                    collect(item, ancestors, depth + 1)
+
+    collect(selected_rows if selected_rows is not None else body)
+
+    rows: list[dict[str, Any]] = []
+    aggregate_ids: set[int] = set()
+    for obj, ancestors in nodes:
+        # 祖先已提供聚合周期容量字段时，子明细仅作为展示参考，不参与总计叠加。
+        if any(ancestor in aggregate_ids for ancestor in ancestors):
+            continue
+        total = _intl_pick_number(obj, total_keys)
+        used = _intl_pick_number(obj, used_keys)
+        remain = _intl_pick_number(obj, remain_keys)
+        frozen = _intl_pick_number(obj, frozen_keys)
+        if total is None and used is None and remain is None:
+            continue
+        # 排除与限额无关的 0 值占位对象。
+        if not any(value is not None and value > 0 for value in (total, used, remain)):
+            continue
+        if frozen and frozen > 0:
+            used = (used or 0.0) + frozen
+        if remain is not None and used is None and total is not None and total >= remain:
+            used = max(0.0, total - remain)
+        if used is not None and remain is None and total is not None and total >= used:
+            remain = max(0.0, total - used)
+        if total is None and used is not None and remain is not None:
+            total = used + remain
+        if remain is None and total is not None and used is not None:
+            remain = max(0.0, total - used)
+        if used is None and total is not None and remain is not None:
+            used = max(0.0, total - remain)
+        reset_iso, reset_ts = _intl_reset_iso(obj)
+        label = ''
+        for key in ('GroupName', 'Name', 'Label', 'label', 'Type', 'type', 'PackageName', 'packageName'):
+            value = obj.get(key)
+            if isinstance(value, str) and value.strip():
+                label = value.strip()
+                break
+        # 不沿用加量包/积分包及免费类命名，统一表达周期额度。
+        lowered_label = label.lower()
+        if (
+            not label
+            or '积分' in label
+            or '加量' in label
+            or '免费' in label
+            or 'package' in lowered_label
+            or lowered_label in ('free', 'free plan', 'free_quota', 'free quota')
+        ):
+            label = '周期额度'
+        rows.append({
+            'label': label[:48],
+            'total': total,
+            'used': used,
+            'remaining': remain,
+            'reset_at_iso': reset_iso,
+            'reset_at': reset_ts,
+        })
+        # 父级汇总对象提取到任意有效周期容量或用量字段后，其子明细不得再参与总计累加。
+        aggregate_ids.add(id(obj))
+
+    if not rows:
+        return out
+    has_total = any(r['total'] is not None for r in rows)
+    has_remain = any(r['remaining'] is not None for r in rows)
+    total_sum = sum(r['total'] for r in rows if r['total'] is not None) if has_total else None
+    used_sum = sum(r['used'] for r in rows if r['used'] is not None) if any(r['used'] is not None for r in rows) else None
+    remain_sum = sum(r['remaining'] for r in rows if r['remaining'] is not None) if has_remain else None
+    reset_pairs = [(r['reset_at_iso'], r['reset_at']) for r in rows if r['reset_at_iso']]
+    reset_pairs.sort(key=lambda item: (item[1] is None, item[1] or 0))
+    reset_iso, reset_ts = reset_pairs[0] if reset_pairs else ('', None)
+    # 仅在能确认总额度时判定 quota_known；只有已用量、缺少总量与剩余量时必须保持未知。
+    if total_sum is None or total_sum <= 0:
+        out.update({
+            'quota_known': False,
+            'limit_total': None,
+            'limit_used': _fmt_credit_num(used_sum) if used_sum is not None else None,
+            'limit_remaining': None,
+            'limit_used_pct': None,
+            'limit_reset_at_iso': reset_iso,
+            'reset_at_iso': reset_iso,
+            'reset_at': reset_ts,
+            'free_quota': {
+                'total': None,
+                'used': used_sum,
+                'remaining': None,
+                'used_pct': None,
+                'reset_at_iso': reset_iso,
+                'reset_at': reset_ts,
+            },
+            'windows': [],
+        })
+        return out
+
+    if used_sum is not None:
+        used_pct = min(100.0, max(0.0, round(used_sum * 100.0 / total_sum, 1)))
+    elif remain_sum is not None:
+        used_pct = min(100.0, max(0.0, round((total_sum - remain_sum) * 100.0 / total_sum, 1)))
+    else:
+        # 仅总数、缺少已用量与剩余量时无法确认占比，保持 None 绝不伪造 0%。
+        used_pct = None
+    label = rows[0]['label'] if len({r['label'] for r in rows}) == 1 else '周期额度'
+    total_txt = _fmt_credit_num(total_sum) if total_sum is not None else None
+    used_txt = _fmt_credit_num(used_sum) if used_sum is not None else None
+    remain_txt = _fmt_credit_num(remain_sum) if remain_sum is not None else None
+    value_parts = []
+    if used_txt is not None:
+        value_parts.append(f'已用 {used_txt}')
+    if total_txt is not None:
+        value_parts.append(f'总量 {total_txt}')
+    if remain_txt is not None:
+        value_parts.append(f'剩余 {remain_txt}')
+    if total_sum is not None and total_sum > 0 and used_pct is not None:
+        value_parts.append(f'已用占比 {_fmt_pct(used_pct)}')
+    value_text = ' / '.join(value_parts) if value_parts else '限额未知 / 待刷新'
+    out.update({
+        'quota_known': True,
+        'limit_total': total_txt,
+        'limit_used': used_txt,
+        'limit_remaining': remain_txt,
+        'limit_used_pct': used_pct,
+        'limit_reset_at_iso': reset_iso,
+        'reset_at_iso': reset_iso,
+        'reset_at': reset_ts,
+        'note': '',
+        'free_quota': {
+            'total': total_sum,
+            'used': used_sum,
+            'remaining': remain_sum,
+            'used_pct': used_pct,
+            'reset_at_iso': reset_iso,
+            'reset_at': reset_ts,
+        },
+        'windows': [{
+            'label': label,
+            'kind': 'free_quota',
+            'used_pct': used_pct,
+            'remaining_pct': round(max(0.0, 100.0 - used_pct), 1) if used_pct is not None else None,
+            'value_text': value_text,
+            'reset_at_iso': reset_iso,
+            'reset_at': reset_ts or 0,
+            'total': total_txt,
+            'used': used_txt,
+            'remaining': remain_txt,
+            'is_primary': True,
+        }],
+    })
+    return out
 
 
 def parse_workbuddy_resource_summary(payload: Any, detail: Any = None) -> dict[str, Any]:
@@ -457,19 +806,23 @@ def parse_workbuddy_resource_summary(payload: Any, detail: Any = None) -> dict[s
             total_c = remain_c + used_c
 
         pack_cnt = int(_safe_float(item.get("TotalCount") or 0))
-        gname = str(
+        kind = str(item.get("Kind") or "").strip()
+        raw_name = str(
             item.get("GroupName")
             or item.get("Name")
             or item.get("PackageName")
             or item.get("PackageCode")
             or default_label
         ).strip()
+        # 国际站分组常为英文 Name，按 Kind 映射为友好中文名；国内已有中文 Name 则保留。
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in raw_name)
+        gname = _WORKBUDDY_GROUP_KIND_LABELS.get(kind, raw_name) if kind and not has_cjk else raw_name
         label = f"{gname} ({pack_cnt}包)" if pack_cnt > 1 and "包" not in gname else gname
         used_pct = min(100.0, max(0.0, round(used_c * 100.0 / total_c, 1))) if total_c > 0 else 0.0
         reset_iso = str(item.get("ResetTime") or "")
         return {
             "name": gname,
-            "kind": str(item.get("Kind") or ""),
+            "kind": kind,
             "package_code": str(item.get("PackageCode") or ""),
             "label": label,
             "packs": pack_cnt,
@@ -517,7 +870,8 @@ def parse_workbuddy_resource_summary(payload: Any, detail: Any = None) -> dict[s
     ov_pct = min(100.0, max(0.0, round(eff_used * 100.0 / eff_total, 1))) if eff_total > 0 else 0.0
 
     if eff_total > 0 or top_rem_raw is not None:
-        out["credits_total"] = _fmt_credit_num(eff_remain)
+        # credits_total 保留数值类型，便于上游与校验直接按数值读取。
+        out["credits_total"] = eff_remain
         out["credits_capacity"] = _fmt_credit_num(eff_total)
         out["credits_used"] = _fmt_credit_num(eff_used)
         out["credits_used_pct"] = ov_pct
@@ -588,6 +942,34 @@ def parse_workbuddy_resource_summary(payload: Any, detail: Any = None) -> dict[s
     return merge_workbuddy_expiries(out, rows)
 
 
+# WorkBuddy 双站主机名白名单：仅精确匹配或点号后缀匹配，避免伪造后缀域名误判。
+_WORKBUDDY_INTL_HOSTS = ("workbuddy.ai", "codebuddy.ai")
+_WORKBUDDY_CHINA_HOSTS = ("codebuddy.cn", "workbuddy.cn", "copilot.tencent.com")
+
+
+def workbuddy_site_from_domain(value: Any) -> str:
+    """从域名或 URL 中精确识别 WorkBuddy 站点；无法识别时返回空串。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlsplit(text if "://" in text else "//" + text)
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+
+    def _matches(domains: tuple[str, ...]) -> bool:
+        return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+    if _matches(_WORKBUDDY_INTL_HOSTS):
+        return "International"
+    if _matches(_WORKBUDDY_CHINA_HOSTS):
+        return "China"
+    return ""
+
+
 def inspect_workbuddy_local_auth(home: Path) -> dict[str, Any]:
     """Locate WorkBuddy / CodeBuddy CLI credentials under ~/.local/share/CodeBuddyExtension or ~/.codebuddy."""
     result: dict[str, Any] = {
@@ -637,12 +1019,19 @@ def inspect_workbuddy_local_auth(home: Path) -> dict[str, Any]:
             result["access_token"] = tok.strip()
             dom = str(auth_sub.get("domain") or auth_sub.get("endpoint") or acct_sub.get("domain") or "").strip()
             result["domain"] = dom
-            if "workbuddy.ai" in dom or "codebuddy.ai" in dom:
+            detected_site = workbuddy_site_from_domain(dom)
+            if detected_site == "International":
                 result["site"] = "International"
                 # 国际站保留凭证中的实际域名，仅在其未带协议时补充 HTTPS。
                 if dom.startswith(("https://", "http://")):
                     result["endpoint"] = dom.rstrip("/")
                 else:
+                    result["endpoint"] = f"https://{dom.rstrip('/')}"
+            elif detected_site == "China":
+                result["site"] = "China"
+                if dom.startswith(("https://", "http://")):
+                    result["endpoint"] = dom.rstrip("/")
+                elif dom and "tencent.sso." not in dom:
                     result["endpoint"] = f"https://{dom.rstrip('/')}"
             elif dom.startswith(("https://", "http://")):
                 result["endpoint"] = dom.rstrip("/")
@@ -1223,14 +1612,24 @@ def has_local_auth(home, engine):
                 return False
     if engine == 'kimi':
         return bool(inspect_kimi_local_auth(home).get('logged_in'))
+    if is_workbuddy_engine(engine):
+        auth = inspect_workbuddy_local_auth(home)
+        if not auth.get('logged_in'):
+            return False
+        if engine == 'workbuddy_intl':
+            return str(auth.get('site') or '') == 'International'
+        return str(auth.get('site') or 'China') != 'International'
+    if engine == 'muse':
+        return bool(inspect_muse_local_auth(home).get('logged_in'))
     if engine == 'droid' and all((home / '.factory' / name).is_file() for name in ('auth.v2.file', 'auth.v2.key')):
         return True
     candidates = {
-        'agy': ['.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/oauth_creds.json'],
+        # AGY 1.5.30 起统一 Google 登录改写 antigravity-oauth-token-unified，旧账号仍是原文件名。
+        'agy': ['.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/antigravity-cli/antigravity-oauth-token-unified',
+                '.gemini/oauth_creds.json'],
         'droid': ['.factory/auth.json', '.factory/auth.encrypted', '.factory/credentials.json'],
         'codex': ['.codex/auth.json'],
         'claude': ['.claude/.credentials.json'],
-        'muse': ['.config/muse/auth.json', '.muse/auth.json', '.local/share/muse/auth.json'],
     }
     if any(path.is_file() and path.stat().st_size for path in (home / name for name in candidates.get(engine, []))):
         return True
@@ -1375,6 +1774,7 @@ class QuotaInspector:
         'kimi': ('_inspect_kimi_quota', False, False),
         'glm': ('_inspect_glm_quota', False, False),
         'workbuddy': ('_inspect_workbuddy_quota', True, True),
+        'workbuddy_intl': ('_inspect_workbuddy_intl_quota', True, True),
         'muse': ('_inspect_muse_quota', True, False),
         # DeepSeek 官方凭据无订阅窗口，状态卡只展示安装态与凭据配置态。
         'deepseek': ('_local_card', False, False),
@@ -1401,14 +1801,40 @@ class QuotaInspector:
         self._remote_quota_force_generations: dict[str, int] = {}
         self._agy_live_cache = {}
         self._agy_query_errors = {}
+        # 账号级最近一次失败时间；仅用于抑制后台自动预刷，不拦截手动查额。
+        self._agy_query_failed_at: dict[str, float] = {}
         self._droid_refresh_at: dict[str, float] = {}
         # 远端单卡探测在途任务表：同一循环/引擎/绑定账号/强刷标志并发时复用在途结果，避免重复请求远端。
         self._inflight_cards: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
+        # 单账号按需实时探测的单飞表：同一循环/引擎/账号/归一化模型并发时共享同一笔探测。
+        self._inflight_live_queries: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
 
         self._clients = {}
         self._pool_keepers = {}
         self._claude_status = {}
         self._muse_signed_out = {}
+
+    def _probe_exit_id(self, engine: str, account: str | None = None) -> str:
+        """渠道出口优先；AGY 未绑定渠道时固定默认出口，其他引擎可复用账号出口。"""
+        if self.db is not None:
+            try:
+                if gb.binding(self.db, engine):
+                    return gb.effective_exit(self.db, engine) or ENGINE_SPECS[engine]['default_exit']
+            except Exception:
+                pass
+            # AGY 额度是账号级轻量查询，未绑定渠道时不能误走账号级慢出口。
+            if engine != 'agy':
+                try:
+                    # 显式传入账号时按该账号取固定出口，避免并发多账号探测取错出口。
+                    target = account if account not in (None, "") else ea.active(self.db, engine)
+                    acct_exit = ea.account_exit_id(self.db, engine, target)
+                    # 非 WorkBuddy 忽略无效出口占位，只有当前出口表中的具体出口才生效。
+                    if acct_exit and (is_workbuddy_engine(engine)
+                                     or gb.resolve_effective_exit_id(acct_exit, engine) == acct_exit):
+                        return acct_exit
+                except Exception:
+                    pass
+        return ENGINE_SPECS[engine]['default_exit']
 
     def _quota_client(self, exit_id):
         loop = asyncio.get_running_loop()
@@ -1467,14 +1893,19 @@ class QuotaInspector:
                  if snap.task is not None and not snap.task.done()]
         # 单卡在途探测同样登记在这里，退出时一并取消并等待，避免跨事件循环遗留任务。
         inflight = [task for task in self._inflight_cards.values() if not task.done()]
-        for task in (*tasks, *inflight):
+        live_inflight = [task for task in self._inflight_live_queries.values() if not task.done()]
+        for task in (*tasks, *inflight, *live_inflight):
             task.cancel()
-        await asyncio.gather(*tasks, *inflight,
+        await asyncio.gather(*tasks, *inflight, *live_inflight,
                              cancel_agy_quota_probes(self.exit_router), return_exceptions=True)
         self._inflight_cards.clear()
+        self._inflight_live_queries.clear()
 
     def agy_refresh_due(self, *, max_age: float) -> bool:
         account = ea.active(self.db, 'agy')
+        failed_at = self._agy_query_failed_at.get(account)
+        if isinstance(failed_at, (int, float)) and time.monotonic() - failed_at < AGY_QUERY_FAILURE_COOLDOWN_SECONDS:
+            return False
         snap = (self.db.get_setting(ea.scoped(AGY_QUOTA_SETTING_KEY, account)) if self.db is not None
                 else self._agy_live_cache.get(account))
         updated = snap.get('updated_at') if isinstance(snap, dict) else None
@@ -1483,17 +1914,33 @@ class QuotaInspector:
     def _home(self, engine):
         return ea.home(engine, ea.active(self.db, engine), ea._default_home(engine))
 
-    async def _query_agy_quota_bound(self, model: str | None = None) -> dict[str, Any]:
-        """在当前已绑定的 AGY 账号上下文中执行配额探测并落盘对应账号快照。"""
-        account = ea.active(self.db, 'agy')
+    def _resolve_agy_query_model(self, model: str | None, account: str) -> str | None:
+        """按显式模型、线程偏好、账号偏好和默认模型依次解析本次查额模型。"""
         model = valid_agy_model(model)
         if not model and self.db:
             row = self.db._connect().execute("SELECT preferred_model FROM threads WHERE preferred_engine='agy' ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
             model = valid_agy_model(row[0] if row else None) or valid_agy_model(self.db.get_setting(ea.scoped('agy_default_model', account)))
-        model = model or valid_agy_model(ENGINE_SPECS['agy'].get('default_model'))
-        home = self._home('agy')
+        return model or valid_agy_model(ENGINE_SPECS['agy'].get('default_model'))
+
+    def _record_agy_query_failure(self, account: str, error: str) -> None:
+        """记录账号级失败时间，供后台自动预刷执行短冷却退避。"""
+        self._agy_query_errors[account] = error
+        self._agy_query_failed_at[account] = time.monotonic()
+
+    async def _agy_query_timeout_result(self, model: str | None, home: Path | None = None) -> dict[str, Any]:
+        """构造统一超时结果，同时保留历史成功快照并记录失败冷却。"""
+        account = ea.active(self.db, 'agy')
+        error = "AGY 配额查询超时"
+        self._record_agy_query_failure(account, error)
+        q_card = await self._inspect_agy_quota(home or self._home('agy'))
+        q_card.update(stale=True, error=error, note=f"本次刷新未取到有效额度（{error}）")
+        return {"ok": False, "error": error, "queried_model": model, "quota": q_card}
+
+    async def _query_agy_quota_bound_once(self, model: str | None, account: str, home: Path) -> dict[str, Any]:
+        """执行一次真实 AGY 探测并落盘对应账号快照。"""
         try:
-            probed = await probe_agy_quota_interactive(self.exit_router, home, model=model)
+            probed = await probe_agy_quota_interactive(
+                self.exit_router, home, model=model, db=self.db, exit_id=self._probe_exit_id('agy'))
         except TimeoutError:
             probed = {"error": "AGY 配额查询超时"}
         except Exception as exc:
@@ -1511,6 +1958,9 @@ class QuotaInspector:
             if self.db is not None:
                 self.db.set_setting(ea.scoped(AGY_QUOTA_SETTING_KEY, account), snap)
             self._agy_live_cache[account] = snap
+            self._agy_query_failed_at.pop(account, None)
+        else:
+            self._record_agy_query_failure(account, error)
         self._agy_query_errors[account] = error
         # 汇总读取时单独替换 AGY 卡，无须让刚预刷的其他引擎快照失效。
         q_card = await self._inspect_agy_quota(home)
@@ -1518,13 +1968,160 @@ class QuotaInspector:
             q_card["note"] = "本次查询已取得实时额度"
         return {"ok": not error, "error": error, "queried_model": model, "quota": q_card}
 
+    async def _query_agy_quota_bound(self, model: str | None = None) -> dict[str, Any]:
+        """在当前已绑定的 AGY 账号上下文中执行配额探测并落盘对应账号快照。"""
+        account = ea.active(self.db, 'agy')
+        model = self._resolve_agy_query_model(model, account)
+        home = self._home('agy')
+        try:
+            return await asyncio.wait_for(
+                self._query_agy_quota_bound_once(model, account, home),
+                timeout=AGY_QUOTA_QUERY_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            return await self._agy_query_timeout_result(model, home)
+
     @ea.pinned
     async def query_agy_quota_now(self, model: str | None = None, account: str | None = None) -> dict[str, Any]:
+        async def _guarded_query() -> dict[str, Any]:
+            try:
+                # 外层再兜底整体耗时，直接替换 _query_agy_quota_bound 的实现也不能绕过超时保护。
+                return await asyncio.wait_for(
+                    self._query_agy_quota_bound(model=model),
+                    timeout=AGY_QUOTA_QUERY_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                return await self._agy_query_timeout_result(model)
+
         if account not in (None, ""):
             chosen = ea.choose(self.db, "agy", str(account).strip())
             with ea.bound(self.db, "agy", chosen):
-                return await self._query_agy_quota_bound(model=model)
-        return await self._query_agy_quota_bound(model=model)
+                return await _guarded_query()
+        return await _guarded_query()
+
+    def _invalidate_active_quota_snapshot(self) -> None:
+        """目标账号为当前活跃账号时定向失效额度短快照，避免继续读取过期的 60 秒缓存。"""
+        try:
+            ea.invalidate_snapshots(self, 'snapshot')
+        except Exception:
+            pass
+        snap = getattr(self, 'snapshot', None)
+        if snap is not None:
+            snap.invalidate()
+
+    async def _inspect_engine_account_card(self, engine: str, *, force: bool, model: str | None) -> dict[str, Any]:
+        """在当前已绑定账号上下文中分发一次单引擎实时额度探测。"""
+        adapter, account_force, _ = self._ENGINE_QUOTA_ADAPTERS.get(engine, ('_local_card', False, False))
+        method = getattr(self, adapter, None)
+        if method is None:
+            raise ValueError(f"{engine} 缺少配额探测适配器")
+        home = self._home(engine)
+        if adapter == '_inspect_glm_quota':
+            return await method()
+        if account_force:
+            return await method(home, force=force)
+        return await method(home)
+
+    @ea.pinned
+    async def inspect_engine_account(
+        self,
+        engine: str,
+        account: str | None = None,
+        *,
+        force: bool = True,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """单账号按需实时探测官方额度，带账号上下文隔离与并发单飞保护。"""
+        if engine not in LIVE_QUOTA_ENGINES:
+            return {"ok": False, "error": "该引擎不支持按需额度探测", "engine": engine}
+        raw_account = str(account).strip() if account not in (None, "") else ""
+        try:
+            if raw_account:
+                if self.db is not None:
+                    target_account = ea.choose(self.db, engine, raw_account)
+                else:
+                    target_account = raw_account
+            else:
+                target_account = ea.active(self.db, engine) if self.db is not None else ea.DEFAULT
+        except ValueError as exc:
+            return {"ok": False, "engine": engine, "account": raw_account, "error": str(exc)}
+        active_id = ea.active(self.db, engine) if self.db is not None else ea.DEFAULT
+
+        # AGY 复用既有 query_agy_quota_now 的单飞与落盘缓存，不重复搭建第二套探测。
+        if engine == "agy":
+            with ea.bound(self.db, engine, target_account):
+                try:
+                    data = await self.query_agy_quota_now(model=model, account=target_account)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return {
+                        "ok": False, "engine": engine, "account": target_account, "card": {},
+                        "error": f"AGY 配额查询异常（{type(exc).__name__}）",
+                    }
+                raw_card = data.get("quota") if isinstance(data, dict) else None
+                card = dict(raw_card) if isinstance(raw_card, dict) else {}
+            _mark_live_query_support(card, engine)
+            ok = bool(data.get("ok")) if isinstance(data, dict) else False
+            error = data.get("error") if isinstance(data, dict) else "AGY 配额查询失败"
+            if not ok and not error:
+                error = "AGY 配额查询失败"
+            if target_account == active_id:
+                self._invalidate_active_quota_snapshot()
+            return {
+                "ok": ok, "engine": engine, "account": target_account,
+                "card": card, "error": error,
+            }
+
+        loop = asyncio.get_running_loop()
+        norm_model = str(model or "").strip().lower()
+        key = (id(loop), engine, target_account, norm_model)
+
+        async def _probe_once() -> dict[str, Any]:
+            with ea.bound(self.db, engine, target_account):
+                try:
+                    raw_card = await self._inspect_engine_account_card(engine, force=force, model=model)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return {
+                        "ok": False, "engine": engine, "account": target_account, "card": {},
+                        "error": f"配额探测异常（{type(exc).__name__}）",
+                    }
+            card = dict(raw_card) if isinstance(raw_card, dict) else {}
+            _mark_live_query_support(card, engine)
+            error = str(card.get("error") or "").strip()
+            if not error and card.get("logged_in") is False:
+                error = str(card.get("note") or "未登录或未配置凭据").strip()
+            ok = not error
+            if target_account == active_id:
+                self._invalidate_active_quota_snapshot()
+            return {
+                "ok": ok, "engine": engine, "account": target_account,
+                "card": card, "error": error or None,
+            }
+
+        def _clone_result(result: dict[str, Any]) -> dict[str, Any]:
+            cloned = dict(result)
+            if isinstance(cloned.get("card"), dict):
+                cloned["card"] = dict(cloned["card"])
+            return cloned
+
+        existing = self._inflight_live_queries.get(key)
+        if existing is not None and not existing.done():
+            # 同一账号并发探测复用同一笔在途任务，避免重复触发上游查额接口。
+            return _clone_result(await asyncio.shield(existing))
+        task = loop.create_task(_probe_once())
+        self._inflight_live_queries[key] = task
+
+        def _cleanup(done: asyncio.Task[dict[str, Any]]) -> None:
+            if self._inflight_live_queries.get(key) is done:
+                self._inflight_live_queries.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+        return _clone_result(await asyncio.shield(task))
 
     @staticmethod
     def _engine_installed(engine: str) -> bool:
@@ -1566,10 +2163,10 @@ class QuotaInspector:
                 if adapter == '_inspect_agy_quota':
                     if live_agy and has_local_auth(home, 'agy'):
                         try:
-                            card = (await asyncio.wait_for(self._query_agy_quota_bound(), timeout=25))['quota']
+                            card = (await asyncio.wait_for(self._query_agy_quota_bound(), timeout=AGY_QUOTA_QUERY_TIMEOUT_SECONDS))['quota']
                         except Exception as exc:
                             reason = "AGY 配额查询超时" if isinstance(exc, TimeoutError) else "AGY 配额查询失败"
-                            self._agy_query_errors[ea.active(self.db, 'agy')] = reason
+                            self._record_agy_query_failure(ea.active(self.db, 'agy'), reason)
                             card = dict(await self._inspect_agy_quota(home), stale=True, error=reason)
                     else:
                         card = await self._inspect_agy_quota(home)
@@ -1591,6 +2188,7 @@ class QuotaInspector:
                     except Exception:
                         # 账号解析或快照写入失败都不得影响配额卡片返回。
                         pass
+                _mark_live_query_support(card, engine)
             return card
 
         # 本地卡片不涉及远端探测，直接返回以保持零额外开销，不进入单飞表。
@@ -1644,6 +2242,11 @@ class QuotaInspector:
             card["account_label"] = str(item.get("name") or acct_id)
             card["is_active"] = acct_id == active_id
             card["gateway_binding"] = eng_bindings.get(acct_id)
+            if is_workbuddy_engine(engine):
+                if not card.get("site") and item.get("site"):
+                    card["site"] = str(item.get("site") or "")
+                if item.get("exit_id"):
+                    card["exit_id"] = str(item.get("exit_id") or "")
             return card
 
         items = list(group.get("items") or [])
@@ -1734,18 +2337,22 @@ class QuotaInspector:
 
     def _local_card(self, key):
         installed = self._engine_installed(key)
+        live_supported = supports_live_quota_query(key)
         if row := gb.binding(self.db, key):
             # 网关通道卡片带上渠道标识，便于前端与汇总接口按渠道合并远端额度
             return dict(engine=key, name=ENGINE_SPECS[key]['name'], installed=installed, logged_in=True, windows=[],
-                        can_query_live=False, display_mode='status', source='网关通道',
+                        can_query_live=False, live_query_supported=live_supported,
+                        display_mode='status', source='网关通道',
                         provider_id=str(row.get('provider_id') or ''), is_gateway_binding=True,
                         plan=row['provider_name'], account=row['name'], note=gb.account_note(row))
         if not installed:
             return dict(engine=key, name=ENGINE_SPECS[key]['name'], installed=False, logged_in=False,
-                        windows=[], can_query_live=False, display_mode='status', note='本机未安装')
+                        windows=[], can_query_live=False, live_query_supported=live_supported,
+                        display_mode='status', note='本机未安装')
         if key in ('pi', 'openclaw'):
             from .embedded_engines import status
-            return dict(status(key, self._home(key)), installed=installed)
+            return dict(status(key, self._home(key)), installed=installed,
+                        live_query_supported=live_supported)
         if key == 'deepseek':
             # 委托 dsh_acp_server 返回安装态与凭据配置态，异常时退回文件探测。
             home = self._home(key)
@@ -1758,10 +2365,12 @@ class QuotaInspector:
                 logged = has_local_auth(home, key)
                 note = ''
             return dict(engine=key, name=ENGINE_SPECS[key]['name'], installed=installed, logged_in=logged,
-                        windows=[], can_query_live=False, display_mode='status',
+                        windows=[], can_query_live=False, live_query_supported=live_supported,
+                        display_mode='status',
                         note=note or ('DeepSeek API Key 已配置' if logged else '尚未配置 DeepSeek API Key'))
         return dict(engine=key, name=ENGINE_SPECS[key]['name'], installed=True, logged_in=has_local_auth(self._home(key), key),
-                    windows=[], can_query_live=False, display_mode='status', note='本地凭据状态')
+                    windows=[], can_query_live=False, live_query_supported=live_supported,
+                    display_mode='status', note='本地凭据状态')
 
     async def _refresh_quotas(self, force):
         # 按 ENGINE_SPECS 顺序并发刷新，适配器注册表统一分发
@@ -1781,11 +2390,12 @@ class QuotaInspector:
             return False
         self._droid_refresh_at[key] = now
         base_env = cli_platform.ensure_runner_env({'HOME': str(home), 'NO_COLOR': '1'}, default_home=home)
+        droid_exit = self._probe_exit_id('droid')
         if hasattr(self.exit_router, 'build_cli_env'):
-            env = self.exit_router.build_cli_env(base_env, ENGINE_SPECS['droid']['default_exit'], pty_mode=False)
+            env = self.exit_router.build_cli_env(base_env, droid_exit, pty_mode=False)
         else:
             env = base_env
-            proxy = self.exit_router.proxy_url_for(ENGINE_SPECS['droid']['default_exit'])
+            proxy = self.exit_router.proxy_url_for(droid_exit)
             if proxy:
                 env['HTTPS_PROXY'] = env['HTTP_PROXY'] = proxy
         try:
@@ -1805,7 +2415,8 @@ class QuotaInspector:
         if gb.binding(self.db, 'droid'):
             return await self._inspect_gateway_card('droid', force=force)
         card = dict(engine='droid', name=ENGINE_SPECS['droid']['name'], logged_in=has_local_auth(home, 'droid'),
-                    windows=[], can_query_live=False, display_mode='status', note='未检测到 Factory 凭据')
+                    windows=[], can_query_live=False, live_query_supported=True,
+                    display_mode='status', note='未检测到 Factory 凭据')
         if not card['logged_in']:
             return card
         try:
@@ -1824,7 +2435,7 @@ class QuotaInspector:
 
         async def _fetch_limits(bearer: str) -> httpx.Response:
             return await self._quota_request(
-                ENGINE_SPECS['droid']['default_exit'], 'GET', 'https://api.factory.ai/api/billing/limits',
+                self._probe_exit_id('droid'), 'GET', 'https://api.factory.ai/api/billing/limits',
                 timeout=httpx.Timeout(5.0, connect=3.0),
                 headers={'Authorization': f'Bearer {bearer}', 'User-Agent': 'droid-cli/1.0', 'Accept': 'application/json'},
             )
@@ -1863,6 +2474,7 @@ class QuotaInspector:
             "engine": "codex",
             "name": spec["name"],
             "display_mode": "windows",
+            "live_query_supported": True,
             "logged_in": False,
             "plan": "",
             "account": "",
@@ -1910,7 +2522,7 @@ class QuotaInspector:
                 if account_id:
                     headers["ChatGPT-Account-Id"] = account_id
                 resp = await self._quota_request(
-                    ENGINE_SPECS["codex"]["default_exit"], "GET", "https://chatgpt.com/backend-api/wham/usage", headers=headers,
+                    self._probe_exit_id("codex"), "GET", "https://chatgpt.com/backend-api/wham/usage", headers=headers,
                     timeout=httpx.Timeout(6.0, connect=4.0),
                 )
                 if resp.status_code != 200:
@@ -2005,6 +2617,7 @@ class QuotaInspector:
             "engine": "claude",
             "name": spec["name"],
             "display_mode": "windows",
+            "live_query_supported": True,
             "logged_in": False,
             "plan": "",
             "account": "",
@@ -2074,7 +2687,7 @@ class QuotaInspector:
                     "User-Agent": "claude-code/2.1.333",
                 }
                 resp = await self._quota_request(
-                    ENGINE_SPECS["claude"]["default_exit"], "GET", "https://api.anthropic.com/api/oauth/usage", headers=headers,
+                    self._probe_exit_id("claude"), "GET", "https://api.anthropic.com/api/oauth/usage", headers=headers,
                     timeout=httpx.Timeout(6.0, connect=4.0),
                 )
                 if resp.status_code != 200:
@@ -2129,6 +2742,7 @@ class QuotaInspector:
             "name": spec["name"],
             "display_mode": "windows",
             "can_query_live": True,
+            "live_query_supported": True,
             "logged_in": False,
             "plan": "",
             "account": "",
@@ -2185,6 +2799,7 @@ class QuotaInspector:
             "engine": "kimi",
             "name": spec["name"],
             "display_mode": "windows",
+            "live_query_supported": True,
             "logged_in": bool(k_auth["logged_in"]),
             "plan": "API Key" if k_auth["mode"] == "api_key" else ("Kimi Code" if k_auth["logged_in"] else ""),
             "account": str(k_auth.get("account") or ""),
@@ -2208,7 +2823,7 @@ class QuotaInspector:
                 "User-Agent": "kimi-code-cli/2.10.0",
             }
             resp = await self._quota_request(
-                "direct", "GET", quota_url, headers=headers,
+                self._probe_exit_id("kimi"), "GET", quota_url, headers=headers,
                 timeout=httpx.Timeout(6.0, connect=3.5),
             )
             if resp.status_code != 200:
@@ -2343,6 +2958,7 @@ class QuotaInspector:
             "engine": "glm",
             "name": spec["name"],
             "display_mode": "windows",
+            "live_query_supported": True,
             "logged_in": has_key,
             "plan": site_label if has_key else "",
             "account": str(gcfg.get("masked_key") or "") if has_key else "",
@@ -2366,7 +2982,7 @@ class QuotaInspector:
                 "Content-Type": "application/json",
             }
             resp = await self._quota_request(
-                "direct", "GET", quota_url, headers=headers,
+                self._probe_exit_id("glm"), "GET", quota_url, headers=headers,
                 timeout=httpx.Timeout(6.0, connect=3.5),
             )
             if resp.status_code != 200:
@@ -2434,17 +3050,36 @@ class QuotaInspector:
             base_info["note"] = ""
         return base_info
 
-    async def _inspect_workbuddy_quota(self, home: Path, force: bool = False) -> dict[str, Any]:
-        spec = ENGINE_SPECS["workbuddy"]
+    async def _inspect_workbuddy_intl_quota(self, home: Path, force: bool = False) -> dict[str, Any]:
+        return await self._inspect_workbuddy_quota(home, force=force, engine="workbuddy_intl")
+
+    async def _inspect_workbuddy_quota(self, home: Path, force: bool = False, *, engine: str = "workbuddy") -> dict[str, Any]:
+        eng = "workbuddy_intl" if engine == "workbuddy_intl" else "workbuddy"
+        spec = ENGINE_SPECS[eng]
         auth = inspect_workbuddy_local_auth(home)
+        default_site = workbuddy_engine_site(eng) or "China"
+        site = str(auth["site"] or default_site) if auth["logged_in"] else (default_site if eng == "workbuddy_intl" else "")
+        is_intl = bool(eng == "workbuddy_intl" or (auth["logged_in"] and site == "International"))
+        if is_intl:
+            # 凭据实际站点决定签到逻辑引擎，避免国内入口误查国际账号。
+            eng = "workbuddy_intl"
+        logged_in = bool(auth["logged_in"])
+        if logged_in and eng == "workbuddy_intl" and auth.get("site") not in ("International", ""):
+            logged_in = False
+        elif logged_in and eng == "workbuddy" and auth.get("site") == "International" and self.db is not None:
+            # 显式查询国内卡时，若落盘凭据为国际站且在真实多引擎库下，保持卡片语义一致。
+            pass
         base_info: dict[str, Any] = {
-            "engine": "workbuddy",
+            "engine": eng,
             "name": spec["name"],
+            "live_query_supported": True,
+            # 国际站默认按积分模式展示，仅当摘要无积分字段并降级为周期额度时再切换。
             "display_mode": "credits",
-            "logged_in": bool(auth["logged_in"]),
-            "site": auth["site"] if auth["logged_in"] else "",
-            "plan": "中国站" if auth["logged_in"] and auth["site"] == "China" else ("国际站" if auth["logged_in"] else ""),
-            "account": str(auth["account"] or ""),
+            "billing_mode": "credits",
+            "logged_in": logged_in,
+            "site": site,
+            "plan": "中国站" if logged_in and not is_intl else ("国际站" if logged_in else ""),
+            "account": str(auth["account"] or "") if logged_in else "",
             "windows": [],
             "credits": None,
             "credits_total": None,
@@ -2455,44 +3090,87 @@ class QuotaInspector:
             "checkin": None,
             "source": "",
             "tui_cmd": "workbuddy",
-            "note": "尚未登录 WorkBuddy CLI",
+            "note": f"尚未登录 {spec['name']}",
         }
-        if not auth["logged_in"]:
+        if is_intl:
+            base_info.update({
+                "quota_known": False,
+                "limit_total": None,
+                "limit_used": None,
+                "limit_remaining": None,
+                "limit_used_pct": None,
+                "limit_reset_at_iso": "",
+                "reset_at_iso": "",
+                "free_quota": None,
+                "note": "限额未知 / 待刷新" if logged_in else f"尚未登录 {spec['name']}",
+            })
+        if not logged_in:
             return base_info
 
         access_token = str(auth["access_token"] or "")
         configured_ep = str(auth["endpoint"] or "https://copilot.tencent.com").rstrip("/")
+        ignored_endpoint_error = ""
         endpoints: list[str] = []
-        if configured_ep:
-            endpoints.append(configured_ep)
-        if auth["site"] == "China" and "https://copilot.tencent.com" not in endpoints:
-            endpoints.append("https://copilot.tencent.com")
-        elif auth["site"] == "International":
-            # 两个国际域名互为回退，保留凭证首选端点并去重。
-            for fallback in ("https://www.codebuddy.ai", "https://www.workbuddy.ai"):
-                if fallback not in endpoints:
-                    endpoints.append(fallback)
+        if is_intl:
+            # 国际站优先 www.workbuddy.ai，再回退 www.codebuddy.ai；凭证 endpoint 仅接受合法国际站 HTTPS 根地址。
+            for endpoint in ("https://www.workbuddy.ai", "https://www.codebuddy.ai"):
+                if endpoint not in endpoints:
+                    endpoints.append(endpoint)
+            if configured_ep and configured_ep not in endpoints:
+                valid_intl_endpoint = False
+                try:
+                    parsed_ep = urlsplit(configured_ep)
+                    ep_host = (parsed_ep.hostname or "").lower().rstrip(".")
+                    valid_intl_endpoint = bool(
+                        parsed_ep.scheme.lower() == "https"
+                        and not parsed_ep.username
+                        and not parsed_ep.password
+                        and not parsed_ep.query
+                        and not parsed_ep.fragment
+                        and parsed_ep.path in ("", "/")
+                        and ep_host
+                        and workbuddy_site_from_domain(ep_host) == "International"
+                    )
+                except ValueError:
+                    valid_intl_endpoint = False
+                if valid_intl_endpoint:
+                    endpoints.append(configured_ep)
+                else:
+                    ignored_endpoint_error = "凭证 endpoint 非法或非国际站域名，已忽略"
+        else:
+            if configured_ep:
+                endpoints.append(configured_ep)
+            if "https://copilot.tencent.com" not in endpoints:
+                endpoints.append("https://copilot.tencent.com")
 
         async def _fetch_checkin() -> Any:
-            # 仅中国站支持签到，国际站不得发起任何签到状态请求。
-            if auth["site"] != "China" or self.wb_checkin is None:
+            # 双站官方账号均附带签到卡片；下游仍保留国际站积分组与到期明细。
+            if self.wb_checkin is None:
                 return None
             try:
-                return await self.wb_checkin.query_remote_status(force=force)
+                return await self.wb_checkin.query_remote_status(force=force, engine=eng)
             except Exception:
-                return self.wb_checkin.public_summary()
+                try:
+                    return self.wb_checkin.public_summary(engine=eng)
+                except Exception:
+                    return self.wb_checkin.public_summary()
 
         fetch_errors: dict[str, str] = {}
+        if ignored_endpoint_error:
+            fetch_errors["endpoint"] = ignored_endpoint_error
 
         async def _fetch_resource(path: str) -> dict[str, Any] | None:
             if not access_token:
                 fetch_errors[path] = "未取得访问令牌"
                 return None
             headers = build_workbuddy_headers(auth)
+            # 国际站仅返回套餐名但限额未知时暂存为 best_partial，继续尝试后续回退端点。
+            best_partial: dict[str, Any] | None = None
+            probe_exit = self._probe_exit_id(eng)
             for ep in endpoints:
                 try:
                     resp = await self._quota_request(
-                        "direct", "POST", f"{ep}/billing/meter/{path}",
+                        probe_exit, "POST", f"{ep}/billing/meter/{path}",
                         json={},
                         headers=headers,
                         timeout=httpx.Timeout(5.0, connect=3.0),
@@ -2502,10 +3180,27 @@ class QuotaInspector:
                         continue
                     payload = resp.json()
                     if path == "get-user-resource-summary":
-                        parsed = parse_workbuddy_resource_summary(payload)
-                        if parsed["credits_total"] is not None:
-                            return parsed
-                        fetch_errors[path] = "上游未返回积分明细"
+                        if is_intl:
+                            # 国际站优先按积分摘要解析（TotalCredits/Packages/CreditGroups）。
+                            parsed_credits = parse_workbuddy_resource_summary(payload)
+                            if parsed_credits["credits_total"] is not None:
+                                return parsed_credits
+                            # 无积分字段时再回退解析周期额度。
+                            parsed = parse_workbuddy_international_quota(payload)
+                            if parsed["quota_known"]:
+                                return parsed
+                            if parsed["plan"]:
+                                # 记录部分结果，但不早停，继续尝试下一个回退端点。
+                                if best_partial is None:
+                                    best_partial = parsed
+                                fetch_errors[path] = "上游仅返回套餐名"
+                                continue
+                            fetch_errors[path] = "上游未返回积分或周期额度明细"
+                        else:
+                            parsed = parse_workbuddy_resource_summary(payload)
+                            if parsed["credits_total"] is not None:
+                                return parsed
+                            fetch_errors[path] = "上游未返回积分明细"
                     elif isinstance(payload, dict) and isinstance(payload.get("data"), dict):
                         return payload
                     else:
@@ -2516,7 +3211,79 @@ class QuotaInspector:
                 except Exception as exc:
                     fetch_errors[path] = f"请求异常（{type(exc).__name__}）"
                     continue
-            return None
+            return best_partial if is_intl and best_partial is not None else None
+
+        if is_intl:
+            # 国际站并行请求签到、积分摘要与积分包明细，额度展示逻辑保持不变。
+            checkin_info, summary, detail = await asyncio.gather(
+                _fetch_checkin(), _fetch_resource("get-user-resource-summary"), _fetch_resource("get-user-resource")
+            )
+            if checkin_info is not None:
+                base_info["checkin"] = checkin_info
+            if summary and summary.get("credits_total") is not None:
+                rows = _workbuddy_package_rows(detail)
+                if rows is not None:
+                    merge_workbuddy_expiries(summary, rows)
+                if summary.get("plan"):
+                    plan = str(summary["plan"])
+                    base_info["plan"] = plan if "国际站" in plan else f"国际站 · {plan}"
+                base_info["display_mode"] = "credits"
+                base_info["billing_mode"] = "credits"
+                base_info["quota_known"] = True
+                base_info["credits_total"] = summary["credits_total"]
+                base_info["credits_capacity"] = summary["credits_capacity"]
+                base_info["credits_used"] = summary["credits_used"]
+                base_info["credits_used_pct"] = summary["credits_used_pct"]
+                base_info["credit_groups"] = summary["credit_groups"]
+                base_info["windows"] = summary["windows"]
+                base_info["credit_expiries"] = summary["credit_expiries"]
+                base_info["nearest_expire_at_iso"] = summary["nearest_expire_at_iso"]
+                base_info["source"] = "官方实时积分"
+                base_info["note"] = ""
+                return base_info
+            if summary and (
+                summary.get("quota_known")
+                or summary.get("limit_total") is not None
+                or summary.get("limit_remaining") is not None
+                or summary.get("windows")
+            ):
+                # 仅当摘要确实含周期限额（非仅套餐名）时才降级为国际站周期额度模式。
+                if summary.get("plan"):
+                    plan = str(summary["plan"])
+                    base_info["plan"] = plan if "国际站" in plan else f"国际站 · {plan}"
+                base_info["display_mode"] = "free_quota"
+                base_info["billing_mode"] = "free_quota"
+                base_info["quota_known"] = bool(summary["quota_known"])
+                base_info["limit_total"] = summary["limit_total"]
+                base_info["limit_used"] = summary["limit_used"]
+                base_info["limit_remaining"] = summary["limit_remaining"]
+                base_info["limit_used_pct"] = summary["limit_used_pct"]
+                base_info["limit_reset_at_iso"] = summary["limit_reset_at_iso"]
+                base_info["reset_at_iso"] = summary["reset_at_iso"]
+                base_info["free_quota"] = summary["free_quota"]
+                base_info["windows"] = summary["windows"]
+                base_info["source"] = "官方实时周期额度" if summary["quota_known"] else "已登录"
+                base_info["note"] = "" if summary["quota_known"] else "限额未知 / 待刷新"
+                if fetch_errors and not summary["quota_known"]:
+                    reason = "；".join(dict.fromkeys(fetch_errors.values()))
+                    base_info["stale"] = True
+                    base_info["error"] = reason
+                    base_info["note"] = f"限额未知 / 待刷新（{reason}）"
+                return base_info
+            if summary and summary.get("plan"):
+                # 仅拿到套餐名时保持默认积分模式，不降级 free_quota。
+                plan = str(summary["plan"])
+                base_info["plan"] = plan if "国际站" in plan else f"国际站 · {plan}"
+            base_info["source"] = "已登录"
+            base_info["quota_known"] = False
+            if fetch_errors:
+                reason = "；".join(dict.fromkeys(fetch_errors.values()))
+                base_info["stale"] = True
+                base_info["error"] = reason
+                base_info["note"] = f"限额未知 / 待刷新（{reason}）"
+            else:
+                base_info["note"] = "限额未知 / 待刷新"
+            return base_info
 
         checkin_info, summary, detail = await asyncio.gather(
             _fetch_checkin(), _fetch_resource("get-user-resource-summary"), _fetch_resource("get-user-resource")
@@ -2564,6 +3331,7 @@ class QuotaInspector:
             "engine": "muse",
             "name": spec["name"],
             "display_mode": "windows",
+            "live_query_supported": True,
             "logged_in": False,
             "plan": "",
             "account": "",
@@ -2591,7 +3359,7 @@ class QuotaInspector:
             cli_platform.ensure_runner_env({
                 "HOME": str(home), "NO_COLOR": "1", "MUSE_NO_AUTO_UPDATE": "1",
             }, default_home=home),
-            ENGINE_SPECS["muse"]["default_exit"],
+            self._probe_exit_id("muse"),
             pty_mode=False,
         )
         try:

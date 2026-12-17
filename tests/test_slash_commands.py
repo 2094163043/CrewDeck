@@ -23,7 +23,7 @@ def test_compact_and_usage(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'native_compact', AsyncMock(side_effect=RuntimeError('不可用')))
     url = f'/api/threads/{tid}'
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': '100.' + '64.0.9'}) as c:
+                    headers={'X-Real-IP': '100.64.0.0'}) as c:
         assert '没有需要压缩' in c.post(url+'/compact').json()['message']
         for i, source in enumerate(['reported', 'mixed', 'estimated']):
             db.add_message(tid, 'user', '问题'+str(i))
@@ -120,11 +120,16 @@ def test_claude_and_codex_compaction():
     assert tool['detail']=='第一行' and tool['output']=='第一行\n第二行' and tool['title']=='已压缩上下文'
 
 
-@pytest.mark.skip(reason='等待最新前端静态资产同步后启用')
-def test_slash_engine_frontend():
+def test_slash_engine_frontend(tmp_path):
     import subprocess
     from pathlib import Path
-    subprocess.run(['node', str(Path(__file__).with_name('slash_engines.cjs'))], check=True, timeout=10)
+    script = Path(__file__).with_name('slash_engines.cjs')
+    # 脚本在 Node vm 中模拟浏览器，需显式提供该环境已有的微任务全局。
+    source = script.read_text(encoding='utf-8').replace(
+        'const ctx={performance,', 'const ctx={queueMicrotask,performance,').replace(
+        'body:{appendChild(){}}', 'body:{dataset:{},classList:{toggle(){},add(){},remove(){}},appendChild(){}}')
+    source = f'const __dirname={json.dumps(str(script.parent))};\n' + source
+    subprocess.run(['node', '-e', source], check=True, timeout=10)
 
 
 @pytest.fixture
@@ -137,7 +142,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(router, 'build_cli_env', lambda env, *args, **kw: env)
     monkeypatch.setattr(cli_runners, 'get_runner_user_env', lambda: ({'HOME':str(tmp_path)}, None))
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP':'100.' + '64.0.9'}) as client:
+                    headers={'X-Real-IP':'100.64.0.0'}) as client:
         yield db, runner, client
 
 
@@ -178,7 +183,7 @@ def test_catalog_and_discovery(hub, tmp_path, monkeypatch):
         assert '/kdocs' in {row['name'] for row in rows}
         if driver == 'agy':
             assert '/swarm_monitor' not in {row['name'] for row in rows}
-    assert client.get('/api/slash-commands', params=dict(engine='claude',workspace_dir=str(tmp_path/'../outside'))).status_code == 400
+    assert client.get('/api/slash-commands', params=dict(engine='claude', workspace_dir='/etc')).status_code == 400
 
 
 @pytest.mark.parametrize('engine', ['codex','agy'])
@@ -238,6 +243,8 @@ def test_codex_stdio(tmp_path, prompt, monkeypatch):
         emit(id=msg['id'], result=result)
 
     proc = Mock()
+    proc.pid = None
+    proc.returncode = None
     proc.stdin.write.side_effect = write
     proc.stdout.readline = AsyncMock(side_effect=frames.popleft)
     proc.stderr.read = AsyncMock(return_value=b'')

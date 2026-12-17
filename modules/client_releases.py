@@ -33,7 +33,7 @@ GITHUB_API_TAG = "https://api.github.com/repos/{repo}/releases/tags/{tag}"
 GITHUB_ASSET_HOSTS = {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
                       "github-releases.githubusercontent.com"}
 DEFAULT_CONFIG: dict[str, Any] = {
-    "github_repo": "2094163043/CrewDeck",
+    "github_repo": "",
     "mirror_mode": "github_mirror",
     "auto_sync_assets": True,
     "ios_testflight_url": "",
@@ -108,7 +108,7 @@ class AssetTooLarge(ValueError):
 
 def default_releases_dir() -> Path:
     """按环境变量或共享数据目录确定镜像位置。"""
-    override = os.environ.get("TAILAI_CLIENT_RELEASES_DIR")
+    override = os.environ.get("CREWDECK_CLIENT_RELEASES_DIR") or os.environ.get("TAILAI_CLIENT_RELEASES_DIR")
     return Path(override).expanduser() if override else Path(DATA_DIR) / "client-releases"
 
 
@@ -188,19 +188,54 @@ def _normalize_notes(value: Any) -> str:
     return str(value or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _clean_note_line(line: Any) -> str:
+    """清洗单行更新说明中的列表符号与常见 Markdown 标记，保留可读正文。"""
+    text = _normalize_notes(line).strip()
+    # 先移除列表前缀，但保护行首粗体 **，避免只吃掉一个星号。
+    text = re.sub(r"^\s*(?:[-•·]|\*(?!\*)|\d+[.、)）])\s*", "", text).strip()
+    # Markdown 标题井号转为醒目标题，绝不保留裸 ###。
+    heading = re.fullmatch(r"#{1,6}\s*(.+?)\s*#*", text)
+    if heading and heading.group(1).strip():
+        text = f"【{heading.group(1).strip()}】"
+    # 去除成对粗体星号与行内反引号包裹，并清理残留标记。
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
+    text = re.sub(r"`+([^`\n]+?)`+", r"\1", text)
+    text = text.replace("**", "").replace("`", "").strip()
+    return text
+
+
+def _parse_notes_items(text: str, separator: str) -> list[str]:
+    """按指定分隔符解析更新说明，并清洗每个条目。"""
+    items: list[str] = []
+    for raw_line in text.split("\n"):
+        line = _clean_note_line(raw_line)
+        if not line:
+            continue
+        items.extend(part.strip() for part in re.split(separator, line) if part.strip())
+    return items
+
+
 def _notes_lines(notes: Any, supplied: Any = None) -> list[str]:
     """兼容换行、Markdown 项目符号、中文分号与序号，生成结构化条目。"""
     text = _normalize_notes(notes)
-    items: list[str] = []
-    for line in text.split("\n"):
-        line = re.sub(r"^\s*(?:[-*•·]|\d+[.、)）])\s*", "", line).strip()
-        if not line:
-            continue
-        # 中文分号通常用于同一行并列条目；英文分号保留在普通说明中。
-        items.extend(part.strip() for part in re.split(r"[；;]", line) if part.strip())
+    # 中文分号通常用于同一行并列条目；英文分号保留在普通说明中。
+    items = _parse_notes_items(text, "；")
     if isinstance(supplied, list):
-        clean = [_normalize_notes(item).strip() for item in supplied]
-        items = [item for item in clean if item]
+        raw_items = [_normalize_notes(item).strip() for item in supplied]
+        raw_items = [item for item in raw_items if item]
+        clean = [_clean_note_line(item) for item in raw_items]
+        clean = [item for item in clean if item]
+        # 旧版缓存可能残留裸 ### / **，或曾被旧逻辑按英文分号误拆成残句；
+        # notes 原文非空时优先从原文重新生成干净条目。
+        has_raw_markdown = any(
+            re.search(r"(^#{1,6}\s)|(\*\*)", item) for item in raw_items
+        )
+        legacy_items = _parse_notes_items(text, r"[；;]")
+        looks_legacy_split = bool(raw_items) and raw_items == legacy_items and legacy_items != items
+        if text.strip() and (has_raw_markdown or looks_legacy_split):
+            # 从 notes 原文重新解析，避免沿用旧缓存中的脏标记或误拆残句。
+            return items
+        return clean
     return items
 
 
@@ -453,7 +488,7 @@ class ClientReleaseService:
     @staticmethod
     def _open_github_stream(url: str):
         """返回 (client, response)，重定向逐跳验证，调用方负责关闭上下文。"""
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "TailAI-Hub-Client-Releases"}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "CrewDeck-Client-Releases"}
         client = httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=False)
         current = url
         for _ in range(6):
@@ -1210,12 +1245,12 @@ def register_client_release_routes(app: FastAPI, db: Any, releases_dir: Path | s
     @app.post("/api/events/webhook/client-releases")
     async def client_release_webhook(request: Request):
         """GitHub release.published：原始字节 HMAC 验签后立即返回，后台幂等同步。"""
-        secret = (os.environ.get("TAILAI_CLIENT_RELEASE_WEBHOOK_SECRET")
+        secret = (os.environ.get("CREWDECK_CLIENT_RELEASE_WEBHOOK_SECRET") or os.environ.get("TAILAI_CLIENT_RELEASE_WEBHOOK_SECRET")
                   or os.environ.get("GITHUB_WEBHOOK_SECRET") or "")
         if not secret:
             raise HTTPException(status_code=503, detail="Webhook 密钥未配置")
         raw = await request.body()
-        supplied = request.headers.get("x-tailai-signature") or request.headers.get("x-hub-signature-256", "")
+        supplied = request.headers.get("x-crewdeck-signature") or request.headers.get("x-tailai-signature") or request.headers.get("x-hub-signature-256", "")
         supplied = supplied.strip()
         if supplied.startswith("sha256="):
             supplied = supplied[7:]

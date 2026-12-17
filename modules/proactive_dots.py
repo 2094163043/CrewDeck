@@ -1,4 +1,4 @@
-"""TailAI 常驻主动任务（Proactive Dots）纯标准库调度解析器与后台生命周期管理器。"""
+"""CrewDeck 常驻主动任务（Proactive Dots）纯标准库调度解析器与后台生命周期管理器。"""
 
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ VALID_THREAD_MODES = ("reuse", "new_each")
 WARM_CACHE_TTL_BY_ENGINE: dict[str, float] = {
     "claude": 300.0,
     "workbuddy": 300.0,
+    "workbuddy_intl": 300.0,
     "glm": 300.0,
     "kimi": 300.0,
     "agy": 3600.0,
@@ -639,7 +640,7 @@ class ProactiveDotsManager:
         trigger_label = "手动立即触发" if trigger_kind == "manual" else "后台定时调度"
 
         lines = [
-            f"【TailAI 常驻主动任务（类 OpenAI Dots / Meta Muse 后台调度模式）· {trigger_label}】",
+            f"【CrewDeck 常驻主动任务（类 OpenAI Dots / Meta Muse 后台调度模式）· {trigger_label}】",
             f"任务标题：{title}",
             f"当前权限模式：{perm}（请严格按照 {perm} 模式进行巡检、规划或转发委派给合适的子代理执行）。",
             "",

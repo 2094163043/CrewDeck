@@ -1,17 +1,22 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { availableParallelism } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { Script } from 'node:vm';
 import * as zlib from 'node:zlib';
 
 const base = new URL('../static/', import.meta.url);
 const modules = [
-  '00_state_markdown', '10_shell_threads', '20_messages_modes', '30_usage_analytics',
+  '00_state_markdown', '10_shell_threads', '15_pc_local_files', '20_messages_modes', '30_usage_analytics',
   '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',
   '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '88_motion_craft', '89_composer_enhancements', '89_extensions_hub', '89_interactive_questions',   '90_events_init', '91_wait_relay', '92_memory_approvals', '93_spaces_workspace', '94_events_connectors',
 ].map(name => `${name}.js`);
+
+// 前端模块顺序的单一真源：构建脚本与浏览器测试夹具共用，避免两份清单漂移。
+export const FRONTEND_MODULES = modules;
 
 const precompressTargets = [
   'app.js',
@@ -211,7 +216,13 @@ function slimCss(css) {
 async function main() {
   const args = process.argv.slice(2);
   const checkOnly = args.length === 1 && args[0] === '--check';
-  if (args.length && !checkOnly) throw Error('仅支持 --check 参数');
+  const printModules = args.length === 1 && args[0] === '--print-modules';
+  if (args.length && !checkOnly && !printModules) throw Error('仅支持 --check 或 --print-modules 参数');
+  // 只读查询必须早于源码/产物读取与任何发布逻辑，且不得改写文件。
+  if (printModules) {
+    console.log(JSON.stringify(modules));
+    return;
+  }
 
   const actual = readdirSync(asset('src/')).filter(name => name.endsWith('.js')).sort();
   if (actual.join() !== modules.join()) throw Error('static/src 与固定模块清单不一致');
@@ -342,7 +353,10 @@ async function main() {
   }
 }
 
-main().catch(error => {
-  console.error(`${error.message}；请核对源码并重新运行 node scripts/build_app_js.mjs`);
-  process.exitCode = 1;
-});
+// 作为 ESM 模块导入时仅导出真源；只有直接执行才运行构建。
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main().catch(error => {
+    console.error(`${error.message}；请核对源码并重新运行 node scripts/build_app_js.mjs`);
+    process.exitCode = 1;
+  });
+}

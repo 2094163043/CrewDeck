@@ -56,7 +56,8 @@ class FakeAdapter:
 
 
 @pytest.fixture()
-def runtime(tmp_path):
+def runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'password')
     db = HubDatabase(tmp_path / 'integration.db')
     exit_router = LocalExitProxyRouter(port=0)
     runner = ThreadRunManager(db, exit_router)
@@ -76,7 +77,7 @@ def _enable_im(im_hub):
     })
 
 
-def test_build_api_app_mounts_all_eight_im_routes(runtime):
+def test_build_api_app_mounts_legacy_and_instance_im_routes(runtime):
     db, runner, im_hub, _, adapters = runtime
     api = build_api_app(db, LocalExitProxyRouter(port=0), runner,
                         push_hub=PushHubManager(db, im_hub=im_hub), im_hub=im_hub)
@@ -87,10 +88,21 @@ def test_build_api_app_mounts_all_eight_im_routes(runtime):
         ('/api/im/pair-code', 'POST'), ('/api/im/verify', 'POST'), ('/api/im/test', 'POST'),
         ('/api/im/wechat/qr/start', 'POST'), ('/api/im/wechat/qr/status', 'GET'),
         ('/api/im/wechat/logout', 'POST'),
+        ('/api/im/instances', 'POST'), ('/api/im/instances/{instance_id}', 'PATCH'),
+        ('/api/im/instances/{instance_id}', 'POST'), ('/api/im/instances/{instance_id}', 'DELETE'),
+        ('/api/im/instances/{instance_id}/verify', 'POST'), ('/api/im/instances/{instance_id}/test', 'POST'),
+        ('/api/im/instances/{instance_id}/pair-code', 'POST'),
+        ('/api/im/instances/{instance_id}/wechat/qr/start', 'POST'),
+        ('/api/im/instances/{instance_id}/wechat/qr/status', 'GET'),
+        ('/api/im/instances/{instance_id}/wechat/logout', 'POST'),
     }
-    client_options = {'client': ('127.0.0.1', 50000),
-                      'headers': {'X-Real-IP': "100." + "64.0.9"}}
+    client_options = {'client': ('127.0.0.1', 50000), 'base_url': 'http://127.0.0.1',
+                      'headers': {'X-Real-IP': '100.64.0.0', 'Origin': 'http://127.0.0.1'}}
     with TestClient(api, **client_options) as client:
+        # 全局 API 登录守卫先于 IM 路由执行，使用一次性初始管理员凭据认证。
+        password = (db.db_path.parent / 'initial_admin_password.txt').read_text(encoding='utf-8').strip()
+        assert client.post('/api/auth/login', json={'username': 'admin', 'password': password}).status_code == 200
+
         response = client.get('/api/im/config')
         assert response.status_code == 200 and response.json()['ok'] is True
         assert all(not channel['enabled'] for channel in response.json()['channels'].values())
@@ -105,6 +117,19 @@ def test_build_api_app_mounts_all_eight_im_routes(runtime):
         assert response.json()['defaults']['model'] == 'test-model'
         assert response.json()['channels']['feishu']['configured'] is True
         assert '"secret"' not in response.text and '123:test' not in response.text
+
+        response = client.post('/api/im/instances', json={
+            'id': 'telegram-second', 'type': 'telegram', 'name': 'Second Bot',
+            'enabled': True, 'push_enabled': True, 'chat_enabled': True,
+            'bot_token': '456:test', 'allow_users': ['user-1'], 'push_target': 'chat-second',
+        })
+        assert response.status_code == 200
+        assert any(item['id'] == 'telegram-second' for item in response.json()['instances'])
+        response = client.patch('/api/im/instances/telegram-second', json={'name': 'Renamed Bot'})
+        assert response.status_code == 200
+        assert next(item for item in response.json()['instances']
+                    if item['id'] == 'telegram-second')['name'] == 'Renamed Bot'
+        assert client.delete('/api/im/instances/telegram-second').status_code == 200
 
         response = client.post('/api/im/pair-code', json={'channel': 'telegram', 'ttl_sec': 60})
         assert response.status_code == 200
@@ -149,18 +174,26 @@ def _load_app_module(monkeypatch, tmp_path):
 
 
 def test_create_app_wires_im_hub_push_hub_and_extensions(tmp_path, monkeypatch):
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'password')
     app_module = _load_app_module(monkeypatch, tmp_path)
     api = app_module.create_app()
     try:
         assert isinstance(api.state.im_hub, IMChannelManager)
         assert api.state.push_hub.im_hub is api.state.im_hub
         assert api.state.extensions.get('im_channels') is api.state.im_hub
+        assert api.state.im_hub.push_hub is api.state.push_hub
+        assert api.state.im_hub.action_gate is api.state.action_gate
+        assert api.state.reminder_service.question_lookup == api.state.im_hub.pending_question_items
         assert api.state.drain.extensions is api.state.extensions
-        # 证明 build_api_app 的 inspect.signature 分支确实收到了 IM 实例。
-        # 不进入 lifespan：本用例只验证装配，避免启动真实出口代理监听。
+        # 不进入 lifespan：仅验证装配，避免启动真实出口代理监听。
         client = TestClient(api, client=('127.0.0.1', 50000),
-                            headers={'X-Real-IP': "100." + "64.0.9"})
-        assert client.get('/api/im/config').json()['ok'] is True
+                            headers={'X-Real-IP': '192.0.2.77'})
+        password = (api.state.db.db_path.parent / 'initial_admin_password.txt').read_text(
+            encoding='utf-8').strip()
+        assert client.post('/api/auth/login', json={
+            'username': 'admin', 'password': password}).status_code == 200
+        response = client.get('/api/im/config')
+        assert response.status_code == 200 and response.json()['ok'] is True
     finally:
         api.state.db.close()
 

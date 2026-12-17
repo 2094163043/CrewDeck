@@ -1,21 +1,29 @@
-"""Kimi Code CLI 2.10.0 ACP v1 标准输入输出适配器。
+"""Kimi Code CLI 2.10.0 的 ACP 策略适配层。
 
-协议核对基于 @moonshot-ai/kimi-code@2.10.0 dist/main.mjs：
-resume/load 回执没有 sessionId（沿用请求 ID），set_mode 参数为 modeId，
-set_config_option 支持 model/mode/thinking，set_model 参数为 modelId。
+传输、连接池、握手和回合循环统一复用 acp_runtime；本模块只保留 Kimi
+协议差异与流式累加逻辑。resume/load 回执没有 sessionId 时沿用请求 ID。
 """
+from __future__ import annotations
+
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
-import os
-import signal
-from pathlib import Path
 from types import SimpleNamespace
 
-from . import cli_platform
+from .acp_runtime import (
+    AcpSessionOptions,
+    AcpSessionRunner,
+    AcpTurnHooks,
+    IdlePool,
+    ProtocolError as _ProtocolError,
+    SetupFailed as _SetupFailed,
+    StdioConnection as _StdioConnection,
+    _IO_ERRORS,
+    run_pooled as _run_pooled,
+)
 from .attachments import image_paths
-from .turn_control import TURN_CTX_FILE_ENV, TurnContextFile
 
 _POOL_MAX_IDLE = 3
 _POOL_IDLE_SECONDS = 180.0
@@ -30,21 +38,10 @@ _POOL_ENV_KEYS = (
     'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
 )
 _MISSING_AUTH_NOTE = '尚未配置 Kimi 登录凭据或 KIMI_MODEL_API_KEY'
-_IO_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError)
 _TOOL_ARG_KEYS = (
     'CommandLine', 'command', 'file_path', 'path', 'Path', 'AbsolutePath',
     'TargetFile', 'DirectoryPath', 'Query', 'query', 'Url',
 )
-
-
-class _SetupFailed(Exception):
-    """会话绑定失败时，借用方可以换一条新连接重试。"""
-
-
-class _ProtocolError(RuntimeError):
-    def __init__(self, message, code=None):
-        super().__init__(message)
-        self.code = code
 
 
 def _error_text(error):
@@ -268,281 +265,22 @@ def _image_blocks(workspace, attachments):
         yield dict(type='image', mimeType=mime, data=base64.b64encode(path.read_bytes()).decode('ascii'))
 
 
-# 与 dsh_acp_server 一致：行传输、取消竞态和空闲回收共用，协议状态由连接持有。
-class _StdioConnection:
-    def __init__(self, proc):
-        self.turn_ctx = None
-        self.proc = proc
-        self.serial = 0
-        self._closed = False
-        self._flush_task = None
-        self._write_error = None
-        self._stderr = asyncio.create_task(self._drain(proc.stderr))
-
-    @staticmethod
-    async def _drain(stream):
-        while await stream.read(65536):
-            pass
-
-    @classmethod
-    async def spawn(cls, argv, env, preexec, workspace, *args):
-        turn_ctx = TurnContextFile()
-        try:
-            turn_ctx.write_from_env(env)
-            spawn_env = {**env, TURN_CTX_FILE_ENV: str(turn_ctx.path)}
-            if cli_platform.is_windows_platform():
-                process_options = {}
-            elif preexec is None or preexec is getattr(os, 'setsid', None):
-                # 独立会话确保崩溃/取消时按进程组回收，且避免与 get_runner_user_env() 的 os.setsid 重复调用触发 EPERM。
-                process_options = dict(start_new_session=True)
-            else:
-                def process_session():
-                    # 先执行调用方 preexec（如 root 降权钩子内部自带 os.setsid）；若仍未独立成组再补建会话。
-                    preexec()
-                    if os.getpgrp() != os.getpid():
-                        os.setsid()
-                process_options = dict(preexec_fn=process_session)
-            proc = await asyncio.create_subprocess_exec(
-                *cli_platform.prepare_subprocess_command(argv, env=spawn_env), cwd=workspace, env=spawn_env,
-                limit=16 * 1024 * 1024, **cli_platform.subprocess_kwargs(), **process_options,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            conn = cls(proc, *args)
-            conn.turn_ctx = turn_ctx
-            return conn
-        except BaseException:
-            turn_ctx.close()
-            raise
-
-    def refresh_turn_context(self, env):
-        if self.turn_ctx is not None:
-            self.turn_ctx.write_from_env(env)
-
-    def mark_ended(self):
-        if self.turn_ctx is not None:
-            self.turn_ctx.mark_ended()
-
-    @property
-    def reusable(self):
-        return not self._closed and self._write_error is None and self.proc.returncode is None
-
-    def write(self, frame):
-        if not self.reusable or self.proc.stdin.is_closing():
-            raise _ProtocolError('Kimi ACP 连接已关闭')
-        self.proc.stdin.write(json.dumps(frame, ensure_ascii=False).encode() + b'\n')
-        if self._flush_task is None:
-            self._flush_task = asyncio.create_task(self._flush())
-
-    async def _flush(self):
-        try:
-            await self.proc.stdin.drain()
-        except (OSError, RuntimeError) as exc:
-            self._write_error = exc
-            if not self.proc.stdin.is_closing():
-                self.proc.stdin.close()
-        finally:
-            self._flush_task = None
-
-    async def read(self):
-        line = await self.proc.stdout.readline()
-        if not line:
-            raise _ProtocolError('Kimi ACP 连接已关闭')
-        try:
-            frame = json.loads(line)
-        except (ValueError, UnicodeError) as exc:
-            raise _ProtocolError('Kimi ACP 返回了无效 NDJSON') from exc
-        if not isinstance(frame, dict):
-            raise _ProtocolError('Kimi ACP 返回了非对象数据')
-        return frame
-
-    async def call(self, method, **params):
-        key = self.request(method, **params)
-        async with asyncio.timeout(40):
-            while True:
-                frame = await self.read()
-                if self.is_response(frame) and frame.get('id') == key:
-                    return self.result(frame)
-
-    async def aclose(self):
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self.mark_ended()
-            await self._close_process()
-        finally:
-            if self.turn_ctx is not None:
-                self.turn_ctx.close()
-
-    async def _close_process(self):
-        if not self.proc.stdin.is_closing():
-            self.proc.stdin.close()
-        stdout = asyncio.create_task(self._drain(self.proc.stdout))
-        tasks = [stdout, self._stderr]
-        try:
-            try:
-                await asyncio.wait_for(self.proc.wait(), 1)
-                return
-            except TimeoutError:
-                pass
-            if cli_platform.is_windows_platform():
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-            else:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            try:
-                await asyncio.wait_for(self.proc.wait(), 1)
-                return
-            except TimeoutError:
-                pass
-            if not cli_platform.is_windows_platform():
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-            await asyncio.wait_for(self.proc.wait(), 2)
-        finally:
-            # 直接子进程退出不等于进程组空：补杀仍存活的工具/终端后代，防孤儿。
-            if not cli_platform.is_windows_platform():
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            if self._flush_task is not None:
-                tasks.append(self._flush_task)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-
-class KimiAcpPool:
-    """按进程隔离的常驻连接池；跨事件循环的旧连接也会被丢弃。"""
-
-    def __init__(self, max_idle=_POOL_MAX_IDLE, idle_seconds=_POOL_IDLE_SECONDS):
-        self.max_idle = max_idle
-        self.idle_seconds = idle_seconds
-        self.entries = {}
-
-    async def take(self, key):
-        loop = asyncio.get_running_loop()
-        for conn, (entry_key, entry_loop, _) in reversed(list(self.entries.items())):
-            if entry_key != key or entry_loop is not loop:
-                continue
-            entry = self.entries.pop(conn)
-            _, _, timer = entry
-            timer.cancel()
-            if conn.reusable:
-                return conn
-            await conn.aclose()
-        return None
-
-    async def put(self, key, conn):
-        if not conn.reusable:
-            await conn.aclose()
-            return
-        loop = asyncio.get_running_loop()
-        self.entries[conn] = key, loop, loop.call_later(self.idle_seconds, self.expire, conn)
-        matching = [item for item, (entry_key, entry_loop, _) in self.entries.items()
-                    if entry_key == key and entry_loop is loop]
-        if len(matching) > self.max_idle:
-            await self.discard(matching[0])
-
-    def expire(self, conn):
-        if self.entries.pop(conn, None) is not None:
-            asyncio.create_task(conn.aclose())
-
-    async def discard(self, conn):
-        entry = self.entries.pop(conn, None)
-        if entry is not None:
-            entry[2].cancel()
-        await conn.aclose()
-
-    async def stop(self):
-        connections = list(self.entries)
-        await asyncio.gather(*(self.discard(conn) for conn in connections), return_exceptions=True)
-
-    async def shutdown_all(self):
-        await self.stop()
-
-    async def close(self):
-        await self.stop()
+class KimiAcpPool(IdlePool):
+    """Kimi 常驻连接池；跨循环隔离、TTL、显式结束与关闭均复用公共实现。"""
 
 
 class _KimiConnection(_StdioConnection):
+    """保留旧连接类型导出，仅补充 Kimi 模型配置值匹配。"""
+
     def __init__(self, proc, permission):
         super().__init__(proc)
         self.permission = permission
         self.capabilities = {}
         self.session_id = None
+        self.session_title = ''
         self.config_options = {}
         self.available_commands = []
-
-    def request(self, method, **params):
-        self.serial += 1
-        self.write(dict(jsonrpc='2.0', id=self.serial, method=method, params=params))
-        return self.serial
-
-    @staticmethod
-    def is_response(frame):
-        return 'id' in frame and 'method' not in frame
-
-    @staticmethod
-    def result(frame):
-        if error := frame.get('error'):
-            raise _ProtocolError(error.get('message') or 'Kimi ACP 请求失败', error.get('code'))
-        return frame['result'] or {}
-
-    def _permission_outcome(self, params):
-        options = params.get('options') or ()
-        kinds = ('reject_once',) if self.permission == 'plan' else ('allow_once', 'allow_always')
-        # plan_review 在只读模式优先选择“修改计划”，绝不批准写操作。
-        if self.permission == 'plan':
-            kinds = ('reject_once',)
-        choices = {item.get('kind'): item.get('optionId') for item in options
-                   if isinstance(item, dict) and item.get('kind') in kinds and item.get('optionId')}
-        selected = next((choices[kind] for kind in kinds if kind in choices), None)
-        if self.permission == 'plan' and selected and 'revise' in str(selected).lower():
-            return dict(outcome='selected', optionId=selected)
-        return dict(outcome='selected', optionId=selected) if selected else dict(outcome='cancelled')
-
-    def _client_request(self, frame):
-        """所有 client 请求都必须立即应答，避免会话永久挂起。"""
-        method = frame.get('method')
-        params = frame.get('params') or {}
-        if method == 'session/request_permission':
-            result = dict(outcome=self._permission_outcome(params))
-        elif method == 'elicitation/create':
-            result = dict(action='cancel', content=None)
-        elif method == 'fs/write_text_file':
-            # 当前不声明 fs 能力；不伪造成功，也不在 auto 模式下越权写文件。
-            self.write(dict(jsonrpc='2.0', id=frame['id'],
-                            error=dict(code=-32601, message='工作台不支持写文件请求')))
-            return
-        else:
-            self.write(dict(jsonrpc='2.0', id=frame['id'],
-                            error=dict(code=-32601, message='工作台不支持此交互请求')))
-            return
-        self.write(dict(jsonrpc='2.0', id=frame['id'], result=result))
-
-    async def read(self):
-        frame = await super().read()
-        if 'id' in frame and 'method' in frame:
-            self._client_request(frame)
-        return frame
-
-    def cancel(self):
-        if self.session_id:
-            self.write(dict(jsonrpc='2.0', method='session/cancel', params=dict(sessionId=self.session_id)))
+        self.config_warnings = []
 
     def update_options(self, state):
         self.config_options.update(_config_entries(state))
@@ -553,101 +291,86 @@ class _KimiConnection(_StdioConnection):
             return ''
         return next((value for value in _option_values(option) if _match_model_value(value, model)), '')
 
-    async def bind(self, workspace, resume, model, effort):
-        caps = self.capabilities.get('sessionCapabilities') or {}
-        # 同进程重复恢复会遭服务端拒绝；目标会话已激活时直接沿用。
-        if not resume or self.session_id != resume:
-            if self.session_id and 'close' in caps:
+
+class _KimiNotifications(asyncio.Queue):
+    """记录本轮全部通知，用于补齐公共排空循环与通知任务的消费竞争。"""
+
+    def __init__(self):
+        super().__init__()
+        self.frames = []
+        self.usage_arrived = asyncio.Event()
+
+    def put_nowait(self, frame):
+        if frame is not None:
+            self.frames.append(frame)
+            update = (frame.get('params') or {}).get('update') or {}
+            if update.get('sessionUpdate') in ('usage_update', 'usage'):
+                self.usage_arrived.set()
+        return super().put_nowait(frame)
+
+
+class _KimiSessionRunner(AcpSessionRunner):
+    async def run_turn(self, *args, on_frame=None, **kwargs):
+        notifications = _KimiNotifications()
+        self.notifications = notifications
+        processed = set()
+        self._kimi_processed = processed
+
+        async def record_frame(frame):
+            processed.add(id(frame))
+            if on_frame is not None:
+                value = on_frame(frame)
+                if inspect.isawaitable(value):
+                    await value
+
+        result = await super().run_turn(*args, on_frame=record_frame, **kwargs)
+        # 尾帧可能唤醒旧通知任务后被其取走；补处理未分发的帧。
+        for frame in notifications.frames:
+            if id(frame) not in processed:
+                processed.add(id(frame))
+                if on_frame is not None:
+                    value = on_frame(frame)
+                    if inspect.isawaitable(value):
+                        await value
+                await self._dispatch(frame)
+        return result
+
+    async def on_turn_end_drain(self, drained, result):
+        # 公共循环只等 30ms 空闲，且预备通知任务可能取走尾帧；响应未带
+        # 完整用量时继续有界等待，避免高负载下漏掉 Kimi 迟到的用量更新。
+        if isinstance(result.get('usage'), dict) or isinstance(result.get('tokenUsage'), dict):
+            return
+        if any(((frame.get('params') or {}).get('update') or {}).get('sessionUpdate')
+               in ('usage_update', 'usage') for frame in drained):
+            return
+        # 早先用量也会置位事件；先清除，再检查是否已有帧被通知任务取走。
+        self.notifications.usage_arrived.clear()
+        if any(((frame.get('params') or {}).get('update') or {}).get('sessionUpdate')
+               in ('usage_update', 'usage') and id(frame) not in self._kimi_processed
+               for frame in self.notifications.frames):
+            return  # 已被取走的帧交由 run_turn 统一补分发。
+        try:
+            await asyncio.wait_for(self.notifications.usage_arrived.wait(), _TAIL_DRAIN_SECONDS)
+        except TimeoutError:
+            pass  # 上游确实没有尾帧时按上限放行，不拖慢后续回合。
+
+    async def open_session(self, state=None):
+        # 同一进程重复恢复会被 Kimi 拒绝；绑定新会话前先关闭旧会话。
+        previous = self.conn.session_id
+        if state is None and previous and previous != self.options.resume:
+            caps = self._caps()
+            if 'close' in caps:
                 try:
-                    await self.call('session/close', sessionId=self.session_id)
+                    await self.call('session/close', {'sessionId': previous})
                 except _ProtocolError:
                     pass
-                self.session_id = None
-            params = dict(cwd=workspace, mcpServers=[])
-            if resume:
-                try:
-                    state = await self.call('session/resume', sessionId=resume, **params)
-                except _ProtocolError:
-                    # 旧版/兼容实现可能只暴露 load；load 也失败才创建新会话。
-                    try:
-                        state = await self.call('session/load', sessionId=resume, **params)
-                    except _ProtocolError:
-                        state = await self.call('session/new', **params)
-                        resume = ''
-            else:
-                state = await self.call('session/new', **params)
-            # 2.10.0 的 resume/load 回执不含 sessionId，必须沿用请求 ID。
-            self.session_id = state.get('sessionId') or resume
-            if not self.session_id:
-                raise _ProtocolError('Kimi ACP 未返回会话标识')
-            self.config_options.clear()
-            self.update_options(state)
-        # 每轮显式同步模式，plan 失败时 fail closed，绝不带着未知权限继续执行。
-        await self.call('session/set_mode', sessionId=self.session_id, modeId=self.permission)
-        if model:
-            value = self.select_model(model)
-            try:
-                if value:
-                    state = await self.call('session/set_config_option', sessionId=self.session_id,
-                                            configId='model', value=value)
-                    self.update_options(state)
-                else:
-                    await self.call('session/set_model', sessionId=self.session_id, modelId=model)
-            except _ProtocolError as exc:
-                if value:
-                    try:
-                        await self.call('session/set_model', sessionId=self.session_id, modelId=model)
-                    except _ProtocolError as fallback_exc:
-                        self._record_config_warning(model, fallback_exc)
-                else:
-                    self._record_config_warning(model, exc)
-        if effort:
-            await self._set_thinking(effort)
-
-    def _record_config_warning(self, requested, error):
-        warning = f'Kimi 配置 {requested!r} 未生效，已安全降级：{_error_text(error)}'
-        if not hasattr(self, 'config_warnings'):
-            self.config_warnings = []
-        self.config_warnings.append(warning)
-
-    async def _set_thinking(self, effort):
-        option = self.config_options.get('thinking')
-        if not isinstance(option, dict):
-            return  # 当前模型不支持 thinking 是正常情况。
-        values = _option_values(option)
-        requested = str(effort).strip().lower()
-        value = requested if requested in values else ''
-        if not value and requested in ('off', 'none', 'disabled') and 'off' in values:
-            value = 'off'
-        elif not value and 'on' in values:
-            # 2.10.0 会把 on 映射到模型默认 effort，从而兼容 low/medium/high。
-            value = 'on'
-        if not value:
-            self._record_config_warning(effort, '模型没有匹配的思考档位')
-            return
-        try:
-            state = await self.call('session/set_config_option', sessionId=self.session_id,
-                                    configId='thinking', value=value)
-            self.update_options(state)
-            if value != requested:
-                acc = getattr(self, 'acc', None)
-                if acc is not None and hasattr(acc, 'record_effective_effort'):
-                    effective = state.get('configOptions') or []
-                    current = next((item.get('currentValue') for item in effective
-                                    if isinstance(item, dict) and item.get('id') == 'thinking'), value)
-                    acc.record_effective_effort(current, requested=requested, source='kimi-acp')
-        except _ProtocolError as exc:
-            self._record_config_warning(effort, exc)
-
-    def prompt(self, text, workspace, attachments):
-        image = self.capabilities.get('promptCapabilities', {}).get('image', False)
-        blocks = [dict(type='text', text=_attachment_text(text, attachments, include_images=not image))]
-        if image:
-            blocks.extend(_image_blocks(workspace, attachments))
-        return self.request('session/prompt', sessionId=self.session_id, prompt=blocks)
+            self.conn.session_id = None
+        if state is None:
+            self.conn.config_options.clear()
+        return await super().open_session(state)
 
 
-_POOL = KimiAcpPool()
+_POOL = KimiAcpPool(_POOL_MAX_IDLE, _POOL_IDLE_SECONDS)
 
 
 def _pool_key(binary, workspace, permission, account_key, env, env_sig):
@@ -667,110 +390,97 @@ async def shutdown_kimi_acp_pool():
     await close_kimi_pool()
 
 
-async def _run_with_stop(conn, run, stop_event):
-    if stop_event is None:
-        return await run()
-    active = asyncio.create_task(run())
-    stop = asyncio.create_task(stop_event.wait())
+def _record_config_warning(runner, requested, error):
+    warning = f'Kimi 配置 {requested!r} 未生效，已安全降级：{_error_text(error)}'
+    runner.conn.config_warnings.append(warning)
+    _callback(runner._kimi_callbacks, 'on_warning', warning)
+
+
+async def _set_thinking(runner, effort):
+    option = runner.conn.config_options.get('thinking')
+    if not isinstance(option, dict):
+        return  # 当前模型不支持 thinking 是正常情况。
+    values = _option_values(option)
+    requested = str(effort).strip().lower()
+    value = requested if requested in values else ''
+    if not value and requested in ('off', 'none', 'disabled') and 'off' in values:
+        value = 'off'
+    elif not value and 'on' in values:
+        # 2.10.0 会把 on 映射到模型默认 effort，从而兼容 low/medium/high。
+        value = 'on'
+    if not value:
+        _record_config_warning(runner, effort, '模型没有匹配的思考档位')
+        return
     try:
-        await asyncio.wait((active, stop), return_when=asyncio.FIRST_COMPLETED)
-        if not stop_event.is_set():
-            return active.result()
+        state = await runner.set_config_option('thinking', value)
+        if value != requested:
+            acc = getattr(runner.conn, 'acc', None)
+            if acc is not None and hasattr(acc, 'record_effective_effort'):
+                current = next((item.get('currentValue') for item in state.get('configOptions') or []
+                                if isinstance(item, dict) and item.get('id') == 'thinking'), value)
+                acc.record_effective_effort(current, requested=requested, source='kimi-acp')
+    except _ProtocolError as exc:
+        _record_config_warning(runner, effort, exc)
+
+
+async def _apply_session_config(runner, state):
+    # 每轮显式同步模式；plan 设置失败必须中止，绝不带未知权限继续执行。
+    await runner.set_mode(runner.options.permission)
+    model = runner.options.model
+    if model:
+        value = runner.conn.select_model(model)
         try:
-            conn.cancel()
-        except _IO_ERRORS:
-            pass
-        return 130, '本轮已取消'
-    finally:
-        for task in (active, stop):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(active, stop, return_exceptions=True)
+            if value:
+                await runner.set_config_option('model', value)
+            else:
+                await runner.set_model(model)
+        except _ProtocolError as exc:
+            if value:
+                try:
+                    await runner.set_model(model)
+                except _ProtocolError as fallback_exc:
+                    _record_config_warning(runner, model, fallback_exc)
+            else:
+                _record_config_warning(runner, model, exc)
+    if runner.options.effort:
+        await _set_thinking(runner, runner.options.effort)
 
 
-async def _run_pooled(*, pool, key, open_connection, run, acc, control, register, reuse_pool, stop_event, env=None):
-    try:
-        if stop_event is not None and stop_event.is_set():
-            return acc, 130, '本轮已取消'
-        conn = await pool.take(key) if reuse_pool else None
-        borrowed = conn is not None
-        while True:
-            healthy = False
-            try:
-                if conn is None:
-                    conn = await open_connection()
-                elif env is not None:
-                    conn.refresh_turn_context(env)
-                register(conn.proc)
-                rc, error = await _run_with_stop(conn, lambda: run(conn, borrowed), stop_event)
-                healthy = rc == 0
-                return acc, rc, error
-            except _SetupFailed as exc:
-                if not borrowed:
-                    return acc, 1, _error_text(exc)
-            except _IO_ERRORS as exc:
-                return acc, 1, _error_text(exc)
-            finally:
-                if control is not None:
-                    control.send_native = None
-                if conn is not None:
-                    if healthy and reuse_pool and (stop_event is None or not stop_event.is_set()):
-                        # 归还温热连接前必须封口本轮上下文。
-                        conn.mark_ended()
-                        await pool.put(key, conn)
-                    else:
-                        await conn.aclose()
-            borrowed, conn = False, None
-    finally:
-        if control is not None:
-            control.close()
+async def _build_prompt_blocks(runner, text, workspace, attachments):
+    image = runner.capabilities.get('promptCapabilities', {}).get('image', False)
+    blocks = [dict(type='text', text=_attachment_text(text, attachments, include_images=not image))]
+    if image:
+        blocks.extend(_image_blocks(workspace, attachments))
+    return blocks
 
 
-async def _dispatch_update(conn, frame, acc, progress, callbacks):
-    """分发当前会话的通知；非本会话或非更新帧直接忽略。"""
-    if frame.get('method') != 'session/update':
-        return
-    params = frame.get('params')
-    if not isinstance(params, dict) or params.get('sessionId') != conn.session_id:
-        return
-    update = params.get('update')
-    if not isinstance(update, dict):
-        return
+async def _handle_permission(runner, params, frame):
+    options = params.get('options') or ()
+    kinds = ('reject_once',) if runner.options.permission == 'plan' else ('allow_once', 'allow_always')
+    # plan_review 在只读模式优先选择“修改计划”，绝不批准写操作。
+    choices = {item.get('kind'): item.get('optionId') for item in options
+               if isinstance(item, dict) and item.get('kind') in kinds and item.get('optionId')}
+    selected = next((choices[kind] for kind in kinds if kind in choices), None)
+    if runner.options.permission == 'plan' and selected and 'revise' in str(selected).lower():
+        return dict(outcome=dict(outcome='selected', optionId=selected))
+    return dict(outcome=dict(outcome='selected', optionId=selected)) if selected else dict(outcome=dict(outcome='cancelled'))
+
+
+async def _handle_session_update(runner, update, params):
     if update.get('sessionUpdate') == 'config_option_update':
-        conn.update_options(update)
-    elif _feed_update(acc, update, callbacks):
-        progress()
+        runner.conn.update_options(update)
+        return
+    if _feed_update(runner.conn.acc, update, runner._kimi_callbacks):
+        runner._kimi_progress()
 
 
-async def _drain_prompt_tail(conn, acc, progress, callbacks):
-    """有界排空响应后的异步通知，避免用量/通知在下一会话绑定后串会话。"""
-    try:
-        async with asyncio.timeout(_TAIL_DRAIN_SECONDS):
-            while True:
-                await _dispatch_update(conn, await conn.read(), acc, progress, callbacks)
-    except TimeoutError:
-        pass
+async def _on_usage_update(runner, usage, update):
+    _apply_usage(runner.conn.acc, usage, runner._kimi_callbacks)
 
 
-async def _run_prompt(conn, workspace, prompt, attachments, acc, progress, callbacks):
-    active = conn.prompt(prompt, workspace, attachments)
-    while True:
-        frame = await conn.read()
-        if frame.get('method') == 'session/update':
-            await _dispatch_update(conn, frame, acc, progress, callbacks)
-            continue
-        if not conn.is_response(frame) or frame.get('id') != active:
-            continue
-        result = conn.result(frame)
-        _apply_usage(acc, result.get('usage'), callbacks)
-        await _drain_prompt_tail(conn, acc, progress, callbacks)
-        _callback(callbacks, 'on_session', conn.session_id or '')
-        reason = result.get('stopReason')
-        if reason in (None, 'end_turn'):
-            return 0, ''
-        if reason == 'cancelled':
-            return 130, '本轮已取消'
-        return 1, f'Kimi ACP 停止原因：{reason}'
+async def _on_session_info_update(runner, update):
+    # 公共运行时已同步连接标题，这里保留累加器的原生标题回写语义。
+    return None
 
 
 async def run_kimi_acp_turn(
@@ -779,11 +489,7 @@ async def run_kimi_acp_turn(
         reuse_pool=True, stop_event=None, account_key='', env_sig=None, callbacks=None,
         on_delta=None, on_thinking=None, on_tool=None, on_usage=None, on_session=None,
         on_plan=None, on_notice=None, on_warning=None, on_title=None):
-    """执行一轮 Kimi ACP 会话；调用签名与 run_dsh_acp_server 兼容。
-
-    account_key/env_sig 可显式细分连接池；默认环境指纹已覆盖 Kimi 凭据、
-    模型出口与代理。所有会话创建/恢复失败均可安全回退，不影响主对话。
-    """
+    """执行一轮 Kimi ACP 会话；调用签名与旧适配器保持一致。"""
     mode = 'plan' if permission == 'plan' else 'auto'
     env = env or {}
     workspace = str(workspace)
@@ -796,6 +502,13 @@ async def run_kimi_acp_turn(
         on_delta=on_delta, on_thinking=on_thinking, on_tool=on_tool, on_usage=on_usage,
         on_session=on_session, on_plan=on_plan, on_notice=on_notice, on_warning=on_warning, on_title=on_title,
     ).items() if value is not None})
+    options = AcpSessionOptions(
+        workspace=workspace, resume=resume, model=model, effort=effort, permission=mode,
+        initialize_params={'clientCapabilities': {'session': {'notices': {}}}},
+        restore_strategy='resume_load_new', fallback_to_request_id=True, set_mode=False,
+        config_failure='raise', image_prompt=True, tail_drain_seconds=_TAIL_DRAIN_SECONDS,
+        initialized_notification=False,
+    )
 
     async def open_connection():
         return await _KimiConnection.spawn([binary, 'acp'], env, preexec, workspace, mode)
@@ -804,30 +517,41 @@ async def run_kimi_acp_turn(
         conn.permission = mode
         conn.acc = acc
         conn.config_warnings = []
-        try:
-            if not borrowed:
-                reply = await conn.call('initialize', protocolVersion=1,
-                                        clientCapabilities=dict(session=dict(notices={})),
-                                        clientInfo=dict(name='tailai', version='1.0'))
-                if reply.get('protocolVersion') != 1:
-                    raise _ProtocolError('Kimi ACP 协议版本不兼容')
-                conn.capabilities = reply.get('agentCapabilities') or {}
-            await conn.bind(workspace, resume, model, effort)
-        except _IO_ERRORS as exc:
-            raise _SetupFailed(_error_text(exc)) from exc
-        acc.session_id = conn.session_id or ''
+        runner = getattr(conn, '_kimi_runner', None)
+        if runner is None:
+            hooks = AcpTurnHooks(
+                apply_session_config=_apply_session_config,
+                build_prompt_blocks=_build_prompt_blocks,
+                handle_permission=_handle_permission,
+                handle_session_update=_handle_session_update,
+                on_session_info_update=_on_session_info_update,
+                on_usage_update=_on_usage_update,
+            )
+            runner = _KimiSessionRunner(conn, options, hooks)
+            conn._kimi_runner = runner
+        else:
+            # 一条连接只保留一个后台读取循环，后续回合复用会话运行时。
+            runner.options = options
+        runner._kimi_callbacks = callbacks
+        runner._kimi_progress = progress
+        if not borrowed:
+            await runner.initialize()
+        await runner.open_session()
+        acc.session_id = runner.session_id
         for warning in conn.config_warnings:
             if not hasattr(acc, 'config_warnings'):
                 acc.config_warnings = []
             acc.config_warnings.append(warning)
-            _callback(callbacks, 'on_warning', warning)
         _callback(callbacks, 'on_session', acc.session_id)
         if getattr(acc, 'session_title', ''):
             acc.native_title = acc.session_title
             acc.native_title_received = True
             _callback(callbacks, 'on_title', acc.session_title)
         progress()
-        return await _run_prompt(conn, workspace, prompt, attachments, acc, progress, callbacks)
+        rc, error = await runner.run_turn(prompt, attachments, stop_event=stop_event, control=control)
+        if error.startswith('ACP 停止原因：'):
+            error = 'Kimi ' + error
+        return rc, error
 
     return await _run_pooled(
         pool=_POOL, key=_pool_key(binary, workspace, mode, account_key, env, env_sig),

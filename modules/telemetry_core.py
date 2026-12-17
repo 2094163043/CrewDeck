@@ -411,7 +411,7 @@ def estimate_model_usage_cost_usd(
         cache = int(stat.get('cacheReadInputTokens') or stat.get('cachedInputTokens') or stat.get('cached_tokens') or 0)
         create_cache = int(stat.get('cacheCreationInputTokens') or stat.get('cache_creation_input_tokens') or 0)
         # 若上报字段含独立缓存项，补齐到总输入口径以便按非缓存输入/缓存命中区分计费。
-        if engine != 'workbuddy' and ('cacheReadInputTokens' in stat or 'cacheCreationInputTokens' in stat):
+        if engine not in ('workbuddy', 'workbuddy_intl') and ('cacheReadInputTokens' in stat or 'cacheCreationInputTokens' in stat):
             inp += cache + create_cache
         out = int(stat.get('outputTokens') or stat.get('output_tokens') or stat.get('completionTokens') or 0)
         if inp <= 0 and out <= 0 and cache <= 0:

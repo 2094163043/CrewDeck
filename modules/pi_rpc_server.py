@@ -1,21 +1,55 @@
 """Pi RPC 标准输入输出适配器。"""
 import asyncio
+import base64
+import hashlib
+import json
 import re
 from pathlib import Path
 from uuid import uuid4
 
 from . import embedded_engines
+from .acp_runtime import (
+    _IO_ERRORS, _IdlePool, _ProtocolError, _SetupFailed, _StdioConnection, _run_pooled,
+    terminate_process_group,
+)
 from .embedded_engines import PI_READONLY_TOOLS
 from .interactive_questions import build_pi_ui_response, normalize_pi_ui_request
-from .agy_acp_server import (
-    _IO_ERRORS, _POOL_ENV_KEYS as _STDIO_ENV_KEYS, _IdlePool, _ProtocolError, _SetupFailed,
-    _StdioConnection, _attachment_text, _error_text, _image_blocks, _pool_key, _run_pooled,
-)
 
 _POOL_MAX_IDLE = 3
 _POOL_IDLE_SECONDS = 180.0
-_POOL_ENV_KEYS = (*_STDIO_ENV_KEYS, 'TAILAI_GATEWAY_REV', 'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR')
+_POOL_ENV_KEYS = (
+    'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'TAILAI_ENGINE_ACCOUNTS',
+    'TAILAI_DEFAULT_SUBAGENT_ACCOUNT', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+    'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+    'AGY_CLI_AUTO_COMPACT_OVERRIDE', 'TAILAI_GATEWAY_REV',
+    'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR',
+)
 _POOL = _IdlePool(_POOL_MAX_IDLE, _POOL_IDLE_SECONDS)
+
+
+def _error_text(error):
+    return str(getattr(error, 'detail', '') or error or '原生协议连接异常')
+
+
+def _pool_key(binary, workspace, permission, env, keys):
+    """连接池只保存环境指纹，不保留可能含凭据的代理地址。"""
+    data = json.dumps([env.get(key) for key in keys], ensure_ascii=False)
+    return str(binary), str(workspace), permission, hashlib.sha256(data.encode()).digest()
+
+
+def _attachment_text(text, attachments):
+    for item in attachments or ():
+        if not item.get('is_image'):
+            path = '.tailai_uploads/' + item['rel_path']
+            if path not in text:
+                text += '\n' + path
+    return text
+
+
+def _image_blocks(workspace, attachments):
+    from .attachments import image_paths
+    for path, mime in image_paths(workspace, attachments):
+        yield dict(type='image', mimeType=mime, data=base64.b64encode(path.read_bytes()).decode('ascii'))
 
 
 class _PiConnection(_StdioConnection):
@@ -171,7 +205,6 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
     acknowledged = False
     settled = None
     late_steer = False
-    provider_error = ''
 
     def steer(item):
         if len(pending) >= 32:
@@ -214,23 +247,16 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
             control.send_native = steer
             control.flush_native()
         elif kind != 'extension_ui_request':
-            message = frame.get('message') or {}
-            before = len(acc.errors)
             if embedded_engines.event(acc, frame):
                 progress()
-            if kind == 'message_end' and isinstance(message, dict) and message.get('role') == 'assistant':
-                # 提供方错误可能触发重试，只有最终失败才保留到本轮错误中。
-                provider_error = acc.errors[-1] if len(acc.errors) > before else ''
-                del acc.errors[before:]
-            if kind == 'auto_retry_end' and frame.get('success') is False:
-                provider_error = frame.get('finalError') or provider_error
         if settled is not None and acknowledged and not pending:
             if late_steer:
                 await conn.call('clear_queue')
             if settled['aborted']:
                 return 130, '本轮已取消'
-            if provider_error:
-                acc.errors.append(provider_error)
+            # 与 JSONL/子代理路径共用同一收敛点：未恢复的暂态错误在此落为最终错误。
+            if getattr(acc, 'engine', '') == 'pi':
+                acc.finalize_pi_errors()
             return (1, acc.errors[-1]) if acc.errors else (0, '')
 
 

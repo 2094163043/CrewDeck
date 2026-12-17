@@ -299,7 +299,7 @@ def _request_bytes(
     request = urllib.request.Request(
         validated,
         headers={
-            "User-Agent": "TailAI-Marketplace/1.0",
+            "User-Agent": "CrewDeck-Marketplace/1.0",
             "Accept": "*/*",
             **(headers or {}),
         },

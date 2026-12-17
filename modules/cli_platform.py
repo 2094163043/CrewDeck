@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping
 ENGINE_BINARY_NAMES = {
     "glm": "claude",
     "deepseek": "dsh",
+    "workbuddy_intl": "workbuddy",
 }
 _AUTO_RESOLVED_BINARIES: dict[str, str] = {}
 _WINDOWS_ENV_DEFAULTS = {
@@ -112,8 +113,6 @@ def build_cli_search_path(
         if macos:
             extras.extend((r"/opt/homebrew/bin", r"/opt/homebrew/sbin"))
         extras.append(r"/usr/local/bin")
-        if not macos and not getattr(sys, "frozen", False):
-            extras.append(r"/root/.local/bin")
         extras.extend((r"/usr/bin", r"/bin"))
     separator = ";" if windows else os.pathsep
     return separator.join(_dedupe_paths((*original.split(separator), *extras)))
@@ -248,7 +247,19 @@ def ensure_runner_env(
     result["PATH"] = build_cli_search_path(
         result.get("PATH", ""), env=result, home=result["HOME"], is_windows=windows,
     )
+    app_bin = "" if windows else _app_bin_dir()
+    if app_bin:
+        # 主审提示词按裸命令名调用 tailai-subagent，源码部署时它只在仓库 bin/ 下；
+        # 追加在末尾，避免遮蔽系统里已安装的同名命令。
+        result["PATH"] = os.pathsep.join(_dedupe_paths((*result["PATH"].split(os.pathsep), app_bin)))
     return result
+
+
+def _app_bin_dir() -> str:
+    """返回应用自带命令目录；打包环境未携带该目录时返回空串。"""
+    from . import config
+    path = config.APP_ROOT / "bin"
+    return str(path) if path.is_dir() else ""
 
 
 def _shim_entry_path(cmd_path: Path, relative: str, windows: bool) -> Path:

@@ -25,7 +25,7 @@ ACC1 = '1' * 32
 ACC2 = '2' * 32
 ACC3 = '3' * 32
 MODEL = 'deepseek-v4.1-flash'
-HEADERS = {'X-Real-IP': "100." + "64.0.9"}
+HEADERS = {'X-Real-IP': '100.64.0.0'}
 
 
 @pytest.fixture
@@ -104,7 +104,7 @@ async def _run_turn(runner, ws, tid, engine='workbuddy'):
     """启动一轮并等待后台任务收尾。"""
     await runner.start_turn(
         tid, '你好', engine, model=MODEL, effort='xhigh',
-        exit_choice='direct', permission_mode='auto', workspace_dir=str(ws))
+        exit_choice='cloud_sg', permission_mode='auto', workspace_dir=str(ws))
     await runner._active_tasks[tid]
 
 
@@ -137,8 +137,10 @@ def test_lock_read_validate_and_subagent_fallback(hub):
     assert af.is_account_locked(db, engine) is False
     assert af.is_account_locked(db, engine, scope='subagent') is False
     before = ea.accounts(db, engine)
-    assert set(before) == {'active', 'items'}
+    assert {'active', 'items'} <= before.keys()
     assert before['active'] == ACC2
+    assert before['site'] == 'China'
+    assert before['workbuddy_exit_limit'] == ea.WORKBUDDY_MAX_ACCOUNTS_PER_IP
 
     # 主审锁：子代理无独立锁时回退到主审锁。
     db.set_setting('ui_prefs', {'account_locks': {engine: ACC1}})
@@ -147,7 +149,7 @@ def test_lock_read_validate_and_subagent_fallback(hub):
     assert af.is_account_locked(db, engine) is True
     # 读锁不得改变账号组结构。
     after = ea.accounts(db, engine)
-    assert set(after) == {'active', 'items'} and after == before
+    assert {'active', 'items'} <= after.keys() and after == before
 
     # 子代理独立锁优先于主审锁；子代理锁不反向影响主审域。
     db.set_setting('ui_prefs', {
@@ -176,7 +178,7 @@ def test_lock_read_validate_and_subagent_fallback(hub):
     assert af.get_locked_account(db, engine) == ''
     assert af.is_account_locked(db, engine) is False
     group = ea.accounts(db, engine)
-    assert set(group) == {'active', 'items'}
+    assert {'active', 'items'} <= group.keys()
     assert group['active'] == 'default'
     assert [row['id'] for row in group['items']] == ['default', ACC1]
 

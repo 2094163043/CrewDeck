@@ -1,4 +1,4 @@
-"""自定义渠道远端余额/额度查询引擎（兼容 Air Outer）。"""
+"""自定义渠道远端余额/额度查询引擎。"""
 
 import asyncio
 import datetime as dt
@@ -15,16 +15,12 @@ import httpx
 from .custom_providers import is_trusted_local_gateway_url
 
 
-AIR_OUTER_HOST = 'co.air-outer.com'
-AIR_OUTER_COST_URL = 'https://co.air-outer.com/desk/v2/open/cost'
-
-
 # 供前端展示的预设清单；example_mapping 仅作示例，不参与实际解析。
 REMOTE_QUOTA_PRESETS = (
     {
-        'id': 'air_outer',
-        'name': 'Air Outer',
-        'description': '读取 Air Outer 桌面端用量汇总，支持限额与不限额两种模式。',
+        'id': 'usage_summary',
+        'name': '自定义用量汇总',
+        'description': '通过自定义 URL 与 JSON 字段映射读取用量汇总，支持限额与不限额两种模式。',
         'default_method': 'GET',
         'default_auth_type': 'bearer',
         'default_path': '/desk/v2/open/cost',
@@ -85,7 +81,7 @@ REMOTE_QUOTA_PRESETS = (
         'description': '读取 Moonshot 开放平台可用余额，币种默认人民币。',
         'default_method': 'GET',
         'default_auth_type': 'bearer',
-        'default_path': '/v1/users/' 'me/balance',
+        'default_path': '/v1/users/me/balance',
         'supports_custom_url': True,
         'example_mapping': {
             'remaining_path': 'data.available_balance',
@@ -185,8 +181,8 @@ def format_quota_amount(value: float, currency: str = '') -> str:
     return text
 
 
-def parse_air_outer_cost_payload(payload: Any, *, now: float | None = None) -> dict:
-    """解析 Air Outer 额度响应，统一输出限额与不限额结构。"""
+def parse_usage_summary_cost_payload(payload: Any, *, now: float | None = None) -> dict:
+    """解析自定义用量汇总响应，统一输出限额与不限额结构。"""
     summary = None
     if isinstance(payload, dict):
         data = payload.get('data')
@@ -206,7 +202,7 @@ def parse_air_outer_cost_payload(payload: Any, *, now: float | None = None) -> d
         used = _nonnegative_number(summary.get('used'))
         return dict(
             ok=True,
-            provider_kind='air_outer',
+            provider_kind='usage_summary',
             unlimited=True,
             total=None,
             used=used,
@@ -239,7 +235,7 @@ def parse_air_outer_cost_payload(payload: Any, *, now: float | None = None) -> d
 
     return dict(
         ok=True,
-        provider_kind='air_outer',
+        provider_kind='usage_summary',
         unlimited=False,
         total=total,
         used=used,
@@ -278,7 +274,7 @@ def _limited_result(
     *,
     now: float | None = None,
 ) -> dict:
-    """构造限额模式结果，字段口径与 Air Outer 保持一致。"""
+    """构造限额模式结果，字段口径与自定义用量汇总保持一致。"""
     if total > 0:
         used_pct = min(100.0, max(0.0, round(used / total * 100.0, 1)))
         remaining_pct = round(max(0.0, 100.0 - used_pct), 1)
@@ -504,7 +500,7 @@ def normalize_remote_quota_config(raw: Any) -> dict | None:
 
     enabled = raw.get('enabled')
     if enabled is False:
-        # 显式关闭必须保留，用于压过 Air Outer 的默认自动识别。
+        # 显式关闭必须保留，用于压过默认自动识别。
         return {'enabled': False}
     if enabled is not True:
         return None
@@ -590,28 +586,9 @@ def _provider_has_key(provider: dict) -> bool:
     return bool(provider.get('has_key') or str(provider.get('api_key') or '').strip())
 
 
-def _legacy_air_outer_spec(base_url: str) -> dict | None:
-    """按历史规则从 base_url 自动识别 Air Outer。"""
-    try:
-        parsed = urlsplit(base_url.strip())
-        hostname = (parsed.hostname or '').lower().rstrip('.')
-    except ValueError:
-        return None
-    if parsed.scheme != 'https' or hostname != AIR_OUTER_HOST:
-        return None
-    return {
-        'enabled': True,
-        'preset': 'air_outer',
-        'url': AIR_OUTER_COST_URL,
-        'method': 'GET',
-        'auth_type': 'bearer',
-        'auth_header': 'Authorization',
-        'auth_prefix': 'Bearer ',
-        'currency': '',
-        'period_key': '',
-        'mapping': {'scale': 1.0},
-        'scale': 1.0,
-    }
+def _legacy_usage_summary_spec(base_url: str) -> dict | None:
+    """不再按域名自动识别额度服务；用户需显式选择预设并填写 URL。"""
+    return None
 
 
 def _configured_remote_quota(provider: dict) -> Any:
@@ -663,13 +640,13 @@ def describe_remote_quota(provider: dict) -> dict:
 
     base_url = provider.get('base_url')
     if isinstance(base_url, str) and base_url.strip():
-        spec = _legacy_air_outer_spec(base_url)
+        spec = _legacy_usage_summary_spec(base_url)
         if spec is not None:
-            preset = _PRESET_BY_ID['air_outer']
+            preset = _PRESET_BY_ID['usage_summary']
             return {
                 'enabled': True,
                 'auto': True,
-                'preset': 'air_outer',
+                'preset': 'usage_summary',
                 'label': preset['name'],
             }
     return disabled
@@ -712,7 +689,7 @@ def _spec_from_config(config: dict, provider: dict) -> dict | None:
 
 
 def resolve_remote_quota_spec(provider: dict | None) -> dict | None:
-    """整合显式额度配置与 Air Outer 历史自动识别，实时快照不参与解析。"""
+    """整合显式额度配置与历史自动识别，实时快照不参与解析。"""
     if not isinstance(provider, dict):
         return None
     if not _provider_has_key(provider):
@@ -729,7 +706,7 @@ def resolve_remote_quota_spec(provider: dict | None) -> dict | None:
     base_url = provider.get('base_url')
     if not isinstance(base_url, str) or not base_url.strip():
         return None
-    return _legacy_air_outer_spec(base_url)
+    return _legacy_usage_summary_spec(base_url)
 
 
 def supports_remote_quota(provider: dict | None) -> bool:
@@ -741,7 +718,7 @@ def error_remote_quota(message: str, *, now: float | None = None) -> dict:
     """生成不包含密钥、响应体等敏感信息的失败对象。"""
     return dict(
         ok=False,
-        provider_kind='air_outer',
+        provider_kind='usage_summary',
         unlimited=None,
         total=None,
         used=None,
@@ -762,7 +739,7 @@ def error_remote_quota(message: str, *, now: float | None = None) -> dict:
 def _error_remote_quota(provider_kind: str, message: str, *, now: float | None = None) -> dict:
     """生成带预设标识的脱敏失败对象，键集合与历史结构一致。"""
     result = error_remote_quota(message, now=now)
-    if provider_kind and provider_kind != 'air_outer':
+    if provider_kind and provider_kind != 'usage_summary':
         result['provider_kind'] = provider_kind
     return result
 
@@ -824,7 +801,7 @@ def _build_request_headers(api_key: str, spec: dict) -> dict[str, str]:
     """按渠道配置生成鉴权与通用请求头。"""
     headers = {
         'Accept': 'application/json',
-        'User-Agent': 'TailAI-Hub/2.1',
+        'User-Agent': 'CrewDeck/2.1',
     }
     header = spec.get('auth_header') or ''
     if header:
@@ -898,7 +875,7 @@ def _parse_deepseek_payload(payload: Any, spec: dict, *, now: float | None = Non
 
 
 def _parse_moonshot_payload(payload: Any, spec: dict, *, now: float | None = None) -> dict:
-    """解析 Moonshot 用户余额响应，币种默认 CNY。"""
+    """解析 Moonshot /v1/users/me/balance 响应，币种默认 CNY。"""
     if not isinstance(payload, dict):
         raise ValueError('响应格式异常')
     data = payload.get('data')
@@ -1024,12 +1001,146 @@ def _parse_preset_payload(provider_kind: str, payload: Any, spec: dict) -> dict:
 
 
 class ProviderRemoteQuotaStore:
-    """按渠道缓存远端额度，并用锁合并同一轮并发刷新。"""
+    """按渠道缓存远端额度，并用锁合并同一轮并发刷新；可选真 SWR 模式。"""
 
-    def __init__(self, ttl_seconds: float = 60.0):
+    _PUBLIC_RESULT_KEYS = (
+        'ok', 'provider_kind', 'unlimited', 'total', 'used', 'remaining',
+        'used_pct', 'remaining_pct', 'currency', 'period_key', 'period_label',
+        'total_text', 'used_text', 'remaining_text', 'updated_at', 'error',
+        'balance_only',
+    )
+
+    def __init__(
+        self,
+        ttl_seconds: float = 60.0,
+        *,
+        swr: bool = False,
+        on_refresh=None,
+        snapshot_loader=None,
+        snapshot_saver=None,
+    ):
         self.ttl_seconds = ttl_seconds
+        self.swr = bool(swr)
+        self.on_refresh = on_refresh
+        self.snapshot_loader = snapshot_loader
+        self.snapshot_saver = snapshot_saver
         self._cache: dict[str, tuple[float, dict]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._refresh_tasks: dict[tuple[Any, str], asyncio.Task[None]] = {}
+        self._snapshot_loaded = False
+        self._snapshot_map: dict[str, tuple[float, dict]] = {}
+
+    def enable_swr(self, *, on_refresh=None, snapshot_loader=None, snapshot_saver=None) -> None:
+        """启用真 SWR：过期仍立即返回旧缓存，冷启动后台单飞刷新不阻塞主请求。"""
+        self.swr = True
+        if on_refresh is not None:
+            self.on_refresh = on_refresh
+        if snapshot_loader is not None:
+            self.snapshot_loader = snapshot_loader
+        if snapshot_saver is not None:
+            self.snapshot_saver = snapshot_saver
+        self._snapshot_loaded = False
+
+    def _public_result(self, result: dict) -> dict:
+        if not isinstance(result, dict):
+            return {}
+        return {key: result[key] for key in self._PUBLIC_RESULT_KEYS if key in result}
+
+    def _load_snapshot(self) -> None:
+        if self._snapshot_loaded:
+            return
+        self._snapshot_loaded = True
+        loader = self.snapshot_loader
+        if not callable(loader):
+            return
+        try:
+            raw = loader()
+        except Exception:
+            raw = None
+        if not isinstance(raw, dict):
+            return
+        entries = raw.get('entries')
+        if not isinstance(entries, dict):
+            return
+        for raw_pid, record in entries.items():
+            if not isinstance(record, dict):
+                continue
+            if isinstance(record.get('result'), dict):
+                result = record['result']
+                try:
+                    ts = float(record.get('ts') or 0.0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+            elif 'ok' in record:
+                result = record
+                try:
+                    ts = float(record.get('updated_at') or 0.0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+            else:
+                continue
+            self._snapshot_map[str(raw_pid)] = (ts, self._public_result(result))
+
+    def _hydrate_snapshot(self, provider_id: str) -> None:
+        if provider_id in self._cache:
+            return
+        self._load_snapshot()
+        saved = self._snapshot_map.get(provider_id)
+        if saved is None:
+            return
+        wall_ts, result = saved
+        age = max(0.0, time.time() - float(wall_ts or 0.0))
+        self._cache[provider_id] = (time.monotonic() - age, result.copy())
+
+    def _save_snapshot(self, provider_id: str, result: dict) -> None:
+        saver = self.snapshot_saver
+        if not callable(saver):
+            return
+        self._load_snapshot()
+        self._snapshot_map[provider_id] = (time.time(), self._public_result(result))
+        entries = {
+            pid: {'ts': ts, 'result': self._public_result(saved)}
+            for pid, (ts, saved) in self._snapshot_map.items()
+        }
+        try:
+            saver({'version': 1, 'entries': entries})
+        except Exception:
+            pass
+
+    def _schedule_refresh(self, provider_id: str, provider: dict, exit_router) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task_key = (loop, provider_id)
+        existing = self._refresh_tasks.get(task_key)
+        if existing is not None and not existing.done():
+            return
+
+        async def _job() -> None:
+            api_key = str(provider.get('api_key') or '').strip()
+            lock = self._locks.setdefault(provider_id, asyncio.Lock())
+            async with lock:
+                result = await self._request(provider, api_key, exit_router)
+                self._cache[provider_id] = (time.monotonic(), result.copy())
+                self._save_snapshot(provider_id, result)
+            callback = self.on_refresh
+            if callable(callback):
+                try:
+                    callback(provider_id, result.copy())
+                except Exception:
+                    pass
+
+        task = loop.create_task(_job())
+        self._refresh_tasks[task_key] = task
+
+        def _finished(done: asyncio.Task[None]) -> None:
+            if self._refresh_tasks.get(task_key) is done:
+                self._refresh_tasks.pop(task_key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_finished)
 
     async def fetch_provider(self, provider: dict, exit_router, *, force: bool = False) -> dict | None:
         """查询单个支持远端额度的渠道，失败时返回脱敏对象。"""
@@ -1042,6 +1153,18 @@ class ProviderRemoteQuotaStore:
             return _error_remote_quota(provider_kind, '未配置渠道密钥')
 
         provider_id = str(provider.get('id') or '')
+        if not force and self.swr:
+            self._hydrate_snapshot(provider_id)
+            cached = self._cache.get(provider_id)
+            if cached is not None:
+                # 过期仍立即返回旧缓存，只调度后台单飞刷新，绝不阻塞主请求。
+                if time.monotonic() - cached[0] >= self._cache_ttl(cached[1]):
+                    self._schedule_refresh(provider_id, provider, exit_router)
+                return cached[1].copy()
+            # 纯冷启动无任何缓存：后台单飞刷新，当前请求返回 None 不阻塞。
+            self._schedule_refresh(provider_id, provider, exit_router)
+            return None
+
         lock = self._locks.setdefault(provider_id, asyncio.Lock())
         async with lock:
             if not force:
@@ -1051,6 +1174,8 @@ class ProviderRemoteQuotaStore:
 
             result = await self._request(provider, api_key, exit_router)
             self._cache[provider_id] = (time.monotonic(), result.copy())
+            if self.swr or self.snapshot_saver is not None:
+                self._save_snapshot(provider_id, result)
             return result
 
     def _cache_ttl(self, result: dict) -> float:
@@ -1092,9 +1217,9 @@ class ProviderRemoteQuotaStore:
                 except (ValueError, TypeError):
                     return _error_remote_quota(provider_kind, '响应格式异常')
 
-                if provider_kind == 'air_outer':
+                if provider_kind == 'usage_summary':
                     try:
-                        return parse_air_outer_cost_payload(payload)
+                        return parse_usage_summary_cost_payload(payload)
                     except (ValueError, TypeError):
                         return _error_remote_quota(provider_kind, '响应格式异常')
                 if provider_kind == 'openai_billing':
@@ -1142,11 +1267,52 @@ class ProviderRemoteQuotaStore:
         }
 
     def invalidate(self, provider_id: str | None = None) -> None:
-        """清理单个或全部额度缓存。"""
+        """清理单个或全部额度缓存与在途刷新。"""
+        self._load_snapshot()
         if provider_id is None:
             self._cache.clear()
+            self._snapshot_map.clear()
+            targets = [task for task in self._refresh_tasks.values() if not task.done()]
+            for task in targets:
+                task.cancel()
+            self._refresh_tasks.clear()
         else:
-            self._cache.pop(str(provider_id), None)
+            pid = str(provider_id)
+            self._cache.pop(pid, None)
+            self._snapshot_map.pop(pid, None)
+            for task_key, task in list(self._refresh_tasks.items()):
+                if task_key[1] == pid and not task.done():
+                    task.cancel()
+                if task_key[1] == pid:
+                    self._refresh_tasks.pop(task_key, None)
+        saver = self.snapshot_saver
+        if callable(saver):
+            try:
+                saver({'version': 1, 'entries': {
+                    pid: {'ts': ts, 'result': self._public_result(saved)}
+                    for pid, (ts, saved) in self._snapshot_map.items()
+                }})
+            except Exception:
+                pass
+
+    async def cancel_pending(self) -> None:
+        """取消当前事件循环内所有在途后台刷新任务。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        tasks = [
+            task for (task_loop, _pid), task in list(self._refresh_tasks.items())
+            if task_loop is loop and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for task_key in list(self._refresh_tasks):
+            task = self._refresh_tasks.get(task_key)
+            if task_key[0] is loop and (task is None or task.done()):
+                self._refresh_tasks.pop(task_key, None)
 
 
 async def test_remote_quota(provider: dict, exit_router) -> dict:

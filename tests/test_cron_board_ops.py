@@ -270,7 +270,8 @@ def test_parse_natural_schedule_zh_rejects_invalid_text(text: str, fragment: str
 def _create_board_fixture(db: HubDatabase) -> str:
     """写入一份覆盖主任务、并行任务、早停回交与孙任务的看板数据。"""
     thread_id = db.create_thread()["id"]
-    common = dict(thread_id=thread_id, message_id=1, harness="codex", model="deepseek", effort="high")
+    message = db.add_message(thread_id, role="user", content="查看子代理任务看板")
+    common = dict(thread_id=thread_id, message_id=message["id"], harness="codex", model="deepseek", effort="high")
 
     root = db.create_subagent_run("sa_a_main", task="主任务：梳理整体改造", **common)
     child = db.create_subagent_run(
@@ -322,8 +323,8 @@ def test_build_subagent_board_summary_lanes_and_children(tmp_path) -> None:
             "failed": 2,
             "handed_back": 1,
             "total_changed_files": 3,
-            "total_duration_ms": 2250,
-            "total_cost_usd": 0.033,
+            "total_duration_ms": 2750,
+            "total_cost_usd": 0.040,
         }
 
         assert list(board["lanes"]) == ["running", "needs_review", "completed", "failed"]
@@ -334,6 +335,9 @@ def test_build_subagent_board_summary_lanes_and_children(tmp_path) -> None:
         assert lane_ids["needs_review"] == ["sa_b_child"]
         assert lane_ids["completed"] == ["sa_a_main"]
         assert lane_ids["failed"] == ["sa_e_error", "sa_f_cancel"]
+        failed_cards = board["lanes"]["failed"]
+        assert [card["status"] for card in failed_cards] == ["error", "cancelled"]
+        assert [card["cost_usd"] for card in failed_cards] == [0.002, 0.001]
 
         all_cards = [card for cards in board["lanes"].values() for card in cards]
         assert sorted(card["seq_no"] for card in all_cards) == list(range(1, 7))

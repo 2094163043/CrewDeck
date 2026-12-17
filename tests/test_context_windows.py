@@ -47,7 +47,7 @@ def test_workbuddy_window_sources(tmp_path, monkeypatch):
     (tmp_path / 'product.json').write_text(json.dumps(rows(A=100, B=200, C=300, D=400)))
     account = {'data': rows(A=101, B=True, E=0, F=2.5, G='123')}
     cache.write_text(json.dumps([account, account]))
-    assert workbuddy_models.catalog_windows(tmp_path, binary)['A'] == 100
+    assert workbuddy_models.catalog_windows(tmp_path, binary)['A'] == 101
     cache.write_text(json.dumps([account]))
     monkeypatch.setattr(usage_core, 'HOME_DIR', tmp_path)
     monkeypatch.setitem(usage_core.ENGINE_SPECS, 'workbuddy', {'binary': str(binary)})

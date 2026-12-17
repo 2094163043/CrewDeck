@@ -729,13 +729,28 @@
 
   function renderAll() {
     const s = state.snapshot;
-    renderKpis(s);
-    renderJobs(s);
-    renderRelays(s);
-    renderEvents(s);
-    renderAlerts(s);
-    renderQuotas(s);
-    renderHud(s);
+    // 轮询与 WS 都走这里：仅保存当前视图的独立滚动区，切视图时不串用旧位置。
+    const view = state.view;
+    const scrollPositions = [
+      { view: 'board', elements: [$('#eventsWrap'), $('#quotaWrap')] },
+      { view: 'orbit', elements: [$('#orbitHud'), $('#orbitTooltip')] },
+    ].filter((group) => group.view === view)
+      .reduce((all, group) => all.concat(group.elements), [])
+      .filter((el) => el)
+      .map((el) => ({ el, scrollTop: el.scrollTop }));
+    try {
+      renderKpis(s);
+      renderJobs(s);
+      renderRelays(s);
+      renderEvents(s);
+      renderAlerts(s);
+      renderQuotas(s);
+      renderHud(s);
+    } finally {
+      if (state.view === view) {
+        scrollPositions.forEach(({ el, scrollTop }) => { el.scrollTop = scrollTop; });
+      }
+    }
   }
 
   /* ───────── 星盘实况条 ───────── */

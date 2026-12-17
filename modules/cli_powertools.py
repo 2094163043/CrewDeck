@@ -729,9 +729,16 @@ def _anomalies_summary(steps: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
     return summary
 
 
+def _is_failed_usage_status(status: Any) -> bool:
+    """发送失败的步骤仍保留诊断信息，但不计入用量。"""
+    return str(status or '').strip().lower() in ('error', 'failed')
+
+
 def _model_summaries(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     for step in steps:
+        if _is_failed_usage_status(step.get('status')):
+            continue
         key = (step.get('engine') or '', step.get('model') or 'unknown')
         group = groups.setdefault(key, dict(
             engine=key[0], model=key[1], calls=0, input_tokens=0, cached_tokens=0, output_tokens=0,
@@ -799,15 +806,20 @@ def _build_report(*, engine: str = '', source: str = '', thread_id: str = '', pc
                   session_id: str = '', steps: list[dict[str, Any]] | None = None,
                   raw_steps: list[dict[str, Any]] | None = None, catalog: dict | None = None) -> dict[str, Any]:
     steps = steps or []
+    usage_steps = [step for step in steps if not _is_failed_usage_status(step.get('status'))]
     return dict(
         ok=True, engine=engine, source=source, thread_id=thread_id, pc_session_id=pc_session_id,
         session_id=session_id, steps=steps, anomalies_summary=_anomalies_summary(steps),
         model_summaries=_model_summaries(steps), latest_window=_latest_window(steps, raw_steps=raw_steps, catalog=catalog),
         totals=dict(
             steps=len(steps),
-            input_tokens=sum(_int(step.get('input_tokens')) for step in steps),
-            cached_tokens=sum(_int(step.get('cached_tokens')) for step in steps),
-            output_tokens=sum(_int(step.get('output_tokens')) for step in steps),
+            input_tokens=sum(_int(step.get('input_tokens')) for step in usage_steps),
+            cached_tokens=sum(_int(step.get('cached_tokens')) for step in usage_steps),
+            output_tokens=sum(_int(step.get('output_tokens')) for step in usage_steps),
+            cost_usd=round(sum(estimate_turn_cost_usd(
+                step.get('engine') or '', step.get('model') or '',
+                _int(step.get('input_tokens')), _int(step.get('cached_tokens')), _int(step.get('output_tokens')),
+            ) for step in usage_steps), 6),
             anomalies=sum(len(step.get('anomalies') or []) for step in steps),
         ),
     )
@@ -1091,22 +1103,17 @@ def _reply_text(payload: Any) -> str:
 
 
 def _pick_translate_exit(exit_router, configured: str = '') -> str:
-    """解析翻译出口：配置优先，其次可用代理出口，最后回退默认直连出口。"""
+    """解析翻译出口：显式配置的具体出口优先，未配置或 auto 时固定走默认直连出口。"""
     exits = getattr(exit_router, 'exits', None)
     if not isinstance(exits, dict) or not exits:
         return ''
-    spec = exits.get(configured) if configured else None
-    if isinstance(spec, dict) and spec.get('mode') != 'auto':
-        return configured
-    if configured == 'direct':
-        return get_default_direct_exit_id(exits)
-    probes = getattr(exit_router, '_probe_cache', None) or {}
-    proxies = [eid for eid, item in exits.items()
-               if isinstance(item, dict) and item.get('mode') in ('socks5', 'http')]
-    healthy = [eid for eid in proxies if isinstance(probes.get(eid), dict) and probes[eid].get('ok')]
-    if healthy:
-        return healthy[0]
-    return proxies[0] if proxies else get_default_direct_exit_id(exits)
+    direct_exit = get_default_direct_exit_id(exits)
+    chosen = str(configured or '').strip()
+    if chosen and chosen not in ('auto', 'direct'):
+        spec = exits.get(chosen)
+        if isinstance(spec, dict) and spec.get('mode') != 'auto':
+            return chosen
+    return direct_exit
 
 
 def _loopback_base(url: str) -> str:

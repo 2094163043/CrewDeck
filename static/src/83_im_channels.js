@@ -1,16 +1,14 @@
 /**
  * 83_im_channels.js
- * IM 聊天通道设置模块。由构建脚本并入顶层 IIFE，不向 window 暴露业务入口。
+ * IM 多实例聊天通道设置；并入顶层 IIFE，不向 window 暴露业务对象。
  */
-
   const imChannelOrder = ['wechat', 'feishu', 'telegram'];
   const imChannelNames = { wechat: '个人微信', feishu: '飞书', telegram: 'Telegram', all: '已启用通道' };
   const imChannelMeta = {
-    wechat: { title: '个人微信', subtitle: 'iLink 扫码登录' },
-    feishu: { title: '飞书', subtitle: 'WebSocket 长连接' },
-    telegram: { title: 'Telegram', subtitle: 'Bot API 长轮询' }
+    wechat: { title: '个人微信', subtitle: '独立扫码登录与上下文令牌' },
+    feishu: { title: '飞书', subtitle: '独立机器人凭据与配对' },
+    telegram: { title: 'Telegram', subtitle: '独立机器人令牌与配对' }
   };
-  // 三通道图标保持内联，避免额外资源请求。
   const imChannelIcons = {
     wechat: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4.5C5.9 4.5 3 7 3 10.1c0 1.8 1 3.4 2.5 4.4L4.8 17l2.6-1.3c.7.2 1.4.3 2.1.3"/><path d="M15.2 9.5c-3.2 0-5.8 2.2-5.8 4.9 0 2.7 2.6 4.9 5.8 4.9.7 0 1.4-.1 2-.3l2.3 1.1-.6-2.1c1.3-.9 2.1-2.2 2.1-3.6 0-2.7-2.6-4.9-5.8-4.9Z"/></svg>',
     feishu: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5 19.5 11 11 14.2 4 5.5Z"/><path d="M11 14.2 19.5 11 13.8 19.5 11 14.2Z"/><path d="M4 13.5 9.2 15.8 7 19.5 4 13.5Z"/></svg>',
@@ -18,1044 +16,813 @@
   };
   const imQrIntervalMs = 2500;
   const imQrMaxWaitMs = 10 * 60 * 1000;
+  const imStatusRefreshMs = 15000;
+  const imRouteFields = ['route_engine', 'route_model', 'route_effort', 'route_permission_mode', 'route_workspace_dir', 'route_account_mode', 'route_account'];
+  const imInstanceFields = {
+    wechat: ['name', 'allow_users', 'push_target', 'base_url', 'push_scope', ...imRouteFields],
+    feishu: ['name', 'domain', 'app_id', 'app_secret', 'allow_users', 'push_target', 'push_target_type', 'push_scope', ...imRouteFields],
+    telegram: ['name', 'bot_token', 'allow_users', 'push_target', 'proxy_url', 'push_scope', ...imRouteFields],
+    defaults: ['engine', 'model', 'effort', 'workspace_dir', 'permission_mode', 'account_mode', 'account']
+  };
   let imChannelsData = null;
   let imChannelsRequest = null;
   let imChannelsLoading = false;
   let imChannelsLoaded = false;
   let imActionNotice = { text: '', isError: false };
   let imBusyKey = '';
+  let imActiveInstance = '';
   let imQrState = null;
   let imQrTimer = null;
   let imQrGeneration = 0;
   let imQrInFlight = false;
   let imPairTimer = null;
+  let imStatusTimer = null;
+  let imStatusInFlight = false;
   let imLifecycleBound = false;
-  // 通道页签、草稿与折叠态在重绘间保持，避免切换时丢失输入。
-  let imActiveChannel = 'wechat';
   const imDraftStore = new Map();
-  const imClearFlags = { feishuSecret: false, telegramToken: false };
-  const imOpenFolds = new Set();
+  const imClearFlags = new Map();
   const imDirtyFields = new Set();
-  // 各表单参与脏状态比对的字段，顺序与保存请求体保持一致。
-  const imFormFields = {
-    wechat: ['allow_users', 'push_target', 'base_url'],
-    feishu: ['domain', 'app_id', 'app_secret', 'allow_users', 'push_target', 'push_target_type'],
-    telegram: ['bot_token', 'allow_users', 'push_target', 'proxy_url'],
-    defaults: ['engine', 'workspace_dir', 'permission_mode']
-  };
-  const imFormKinds = ['wechat', 'feishu', 'telegram', 'defaults'];
-  // 未保存拦截与批量保存展示用的表单名称。
-  const imFormLabels = { wechat: '个人微信通道', feishu: '飞书通道', telegram: 'Telegram 通道', defaults: 'IM 默认对话路由' };
+  const imFormLabels = { wechat: '个人微信', feishu: '飞书', telegram: 'Telegram', defaults: 'IM 默认对话路由' };
 
   function imEscape(value) {
     const text = String(value == null ? '' : value);
     if (typeof escapeHtml === 'function') return escapeHtml(text);
     return text.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
   }
-
   function imQuery(selector, root) {
     if (typeof document === 'undefined' || !document) return null;
     return (root || document).querySelector(selector);
   }
-
-  function imToast(message) {
-    if (typeof showToast === 'function') showToast(message);
+  function imFocusWithoutScroll(node) {
+    if (!node || typeof node.focus !== 'function') return;
+    try { node.focus({ preventScroll: true }); } catch (_) { try { node.focus(); } catch (_) {} }
   }
-
-  function imErrorMessage(error, fallback) {
-    return String(error && error.message ? error.message : error || fallback || '操作失败，请重试');
-  }
-
+  function imToast(message) { if (typeof showToast === 'function') showToast(message); }
+  function imErrorMessage(error, fallback) { return String(error && error.message ? error.message : error || fallback || '操作失败，请重试'); }
   async function imFetch(url, options) {
     if (typeof apiFetch !== 'function') throw new Error('接口请求功能尚未就绪');
-    // apiFetch 已返回解析后的 JSON，失败会直接抛出 Error。
     return apiFetch(url, options || {});
   }
+  function imPost(url, payload) { return imFetch(url, { method: 'POST', body: JSON.stringify(payload || {}) }); }
+  function imPatch(url, payload) { return imFetch(url, { method: 'PATCH', body: JSON.stringify(payload || {}) }); }
+  function imDelete(url) { return imFetch(url, { method: 'DELETE' }); }
 
-  function imPost(url, payload) {
-    return imFetch(url, { method: 'POST', body: JSON.stringify(payload || {}) });
+  // 旧版 channels 响应映射为三个虚拟实例；蓝绿切换期间界面和动作均保持可用。
+  function imNormalizeData(raw) {
+    const data = raw && typeof raw === 'object' ? raw : {};
+    const defaults = data.defaults && typeof data.defaults === 'object' ? data.defaults : {};
+    const legacyChannels = data.channels && typeof data.channels === 'object' ? data.channels : {};
+    const hasInstances = data.multi_instance === false ? false : Array.isArray(data.instances);
+    const instances = hasInstances ? data.instances.filter(item => item && item.id && imChannelOrder.includes(item.type)).map(item => {
+      const old = legacyChannels[item.type] && typeof legacyChannels[item.type] === 'object' ? legacyChannels[item.type] : {};
+      const route = item.route_defaults && typeof item.route_defaults === 'object' ? item.route_defaults : {};
+      return {
+        push_enabled: true, chat_enabled: true, push_scope: 'bound_only', configured: false, allow_users: [], runtime: {},
+        ...old, ...item, route_defaults: { ...defaults, ...route },
+        runtime: item.runtime && typeof item.runtime === 'object' ? item.runtime : (old.runtime || {}),
+        pairing: item.pairing && typeof item.pairing === 'object' ? item.pairing : {}
+      };
+    }) : imChannelOrder.map(type => {
+      const old = legacyChannels[type] && typeof legacyChannels[type] === 'object' ? legacyChannels[type] : {};
+      return {
+        id: type, type, name: imChannelNames[type], enabled: false, push_enabled: true, chat_enabled: true,
+        push_scope: 'bound_only', configured: false, allow_users: [], runtime: {}, ...old,
+        route_defaults: { ...defaults, ...(old.route_defaults || {}) },
+        pairing: old.pairing && typeof old.pairing === 'object' ? old.pairing : {}
+      };
+    });
+    return { ...data, ok: data.ok !== false, defaults, channels: legacyChannels, instances, multi_instance: hasInstances };
   }
-
-  function imConfig() {
-    const value = imChannelsData && typeof imChannelsData === 'object' ? imChannelsData : {};
-    return {
-      ...value,
-      defaults: value.defaults && typeof value.defaults === 'object' ? value.defaults : {},
-      pairing: value.pairing && typeof value.pairing === 'object' ? value.pairing : {},
-      channels: value.channels && typeof value.channels === 'object' ? value.channels : {}
-    };
-  }
-
+  function imConfig() { return imNormalizeData(imChannelsData); }
+  function imInstances() { return imConfig().instances; }
+  function imFindInstance(id) { return imInstances().find(item => String(item.id) === String(id || '')) || null; }
+  function imActive() { return imFindInstance(imActiveInstance) || imInstances()[0] || null; }
   function imChannel(channel) {
-    const value = imConfig().channels[channel];
-    return {
-      enabled: false, push_enabled: true, chat_enabled: true, configured: false,
-      allow_users: [], runtime: {}, ...(value && typeof value === 'object' ? value : {})
-    };
+    const instance = imInstances().find(item => item.type === channel) || null;
+    return instance || imNormalizeData({}).instances.find(item => item.type === channel);
   }
-
-  function imRuntime(channel) {
-    const value = imChannel(channel).runtime;
-    return value && typeof value === 'object' ? value : {};
-  }
-
-  function imAllowUsers(channel) {
-    const users = imChannel(channel).allow_users;
+  function imRuntime(channel) { return imChannel(channel)?.runtime || {}; }
+  function imAllowUsers(instance) {
+    const users = (typeof instance === 'string' ? imFindInstance(instance) : instance)?.allow_users;
     return (Array.isArray(users) ? users : []).join('\n');
   }
-
-  function imParseUsers(value) {
-    return [...new Set(String(value || '').split(/[\s,，]+/).map(item => item.trim()).filter(Boolean))];
-  }
-
-  function imFormValue(form, name) {
-    return String(form.elements[name]?.value ?? '').trim();
-  }
-
-  function imCurrentForm(channel) {
-    return imQuery(`#imChannelsBlock form[data-im-form="${channel}"]`);
-  }
-
-  function imTitleId(channel) {
-    return `im${channel[0].toUpperCase() + channel.slice(1)}Title`;
-  }
-
+  function imParseUsers(value) { return [...new Set(String(value || '').split(/[\s,，]+/).map(item => item.trim()).filter(Boolean))]; }
+  function imFormValue(form, name) { return String(form.elements[name]?.value ?? '').trim(); }
+  function imCurrentForm(id) { return imQuery(`#imChannelsBlock form[data-im-form="${imEscape(id)}"]`); }
+  function imTitleId(id) { return `imTitle${imEscape(id)}`; }
+  function imSelectorValue(value) { return String(value == null ? '' : value).replace(/\\/g, '\\\\').replace(/"/g, '\\"'); }
   function imFormatTime(value) {
     const number = Number(value);
     if (!Number.isFinite(number) || number <= 0) return '暂无';
     const date = new Date(number * 1000);
     if (Number.isNaN(date.getTime())) return '暂无';
-    const now = new Date();
-    const pad = item => String(item).padStart(2, '0');
+    const now = new Date(), pad = item => String(item).padStart(2, '0');
     const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-    if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()) {
-      return `今天 ${clock}`;
-    }
+    if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()) return `今天 ${clock}`;
     return `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`;
   }
-
-  function imStatus(channel) {
-    const config = imChannel(channel), runtime = imRuntime(channel);
-    const status = String(runtime.status || '').toLowerCase();
-    let label = '未连接', className = '';
-    if (channel === 'wechat') {
-      if (!config.configured) { label = '未登录'; className = ''; }
-      else if (config.context_token_expired) { label = '上下文令牌已过期'; className = 'is-warn'; }
-      else if (!config.enabled) { label = '已登录 · 未启用'; className = ''; }
-      else if (runtime.connected) { label = '已连接'; className = 'is-ok'; }
-      else if (status === 'error' || runtime.last_error) { label = '运行异常'; className = 'is-warn'; }
-      else { label = '待连接'; className = 'is-warn'; }
-    } else {
-      if (runtime.connected) { label = '已连接'; className = 'is-ok'; }
-      else if (status === 'error' || runtime.last_error) { label = '运行异常'; className = 'is-warn'; }
-    }
-    return `<span class="push-status-pill ${className}" data-im-status="${channel}">${label}</span>`;
-  }
-
-  function imTabState(channel) {
-    const config = imChannel(channel), runtime = imRuntime(channel);
-    const status = String(runtime.status || '').toLowerCase();
+  function imRuntimeState(instance) {
+    const runtime = instance.runtime || {}, status = String(runtime.status || '').toLowerCase();
     if (status === 'error' || runtime.last_error) return { label: '运行异常', dot: 'is-warn' };
-    if (channel === 'wechat') {
-      if (!config.configured) return { label: '未登录', dot: '' };
-      if (config.context_token_expired) return { label: '令牌过期', dot: 'is-warn' };
-      if (runtime.connected) return { label: config.enabled ? '已连接' : '已登录', dot: config.enabled ? 'is-ok' : '' };
-      if (!config.enabled) return { label: '已停用', dot: '' };
-      return { label: '待连接', dot: 'is-warn' };
+    if (instance.type === 'wechat') {
+      if (!instance.configured) return { label: '未登录', dot: '' };
+      if (instance.context_token_expired) return { label: '令牌过期', dot: 'is-warn' };
+      if (runtime.connected) return { label: instance.enabled ? '已连接' : '已登录', dot: instance.enabled ? 'is-ok' : '' };
+      return { label: instance.enabled ? '待连接' : '已停用', dot: instance.enabled ? 'is-warn' : '' };
     }
-    const configured = channel === 'feishu'
-      ? Boolean(config.app_id && config.app_secret_configured)
-      : Boolean(config.bot_token_configured);
     if (runtime.connected) return { label: '已连接', dot: 'is-ok' };
-    if (!config.enabled) return { label: '未启用', dot: '' };
-    return { label: configured ? '待连接' : '未配置', dot: configured ? 'is-warn' : '' };
+    if (!instance.enabled) return { label: '未启用', dot: '' };
+    return { label: instance.configured ? '待连接' : '未配置', dot: instance.configured ? 'is-warn' : '' };
   }
-
-  function imRuntimeNote(channel) {
-    const runtime = imRuntime(channel);
+  function imRuntimeNote(instance) {
+    const runtime = instance.runtime || {};
     if (runtime.last_error) {
-      const at = imFormatTime(runtime.last_error_at);
-      const suffix = at === '暂无' ? '' : `（${at}）`;
-      return `<p class="im-channel-note is-error" data-im-runtime-note="${channel}">最近错误：${imEscape(runtime.last_error)}${suffix}</p>`;
+      const at = imFormatTime(runtime.last_error_at), suffix = at === '暂无' ? '' : `（${at}）`;
+      return `<p class="im-channel-note is-error" data-im-runtime-note>最近错误：${imEscape(runtime.last_error)}${suffix}</p>`;
     }
     if (!runtime.last_ok_at) return '';
-    return `<p class="im-channel-note" data-im-runtime-note="${channel}">最近成功：${imFormatTime(runtime.last_ok_at)}</p>`;
+    return `<p class="im-channel-note" data-im-runtime-note>最近成功：${imFormatTime(runtime.last_ok_at)}</p>`;
   }
-
-  function imTabButton(channel) {
-    const active = channel === imActiveChannel;
-    const state = imTabState(channel);
-    return `<button type="button" role="tab" class="im-channel-tab${active ? ' is-active' : ''}" data-im-tab="${channel}" aria-selected="${active ? 'true' : 'false'}"><span class="im-tab-icon is-${channel}">${imChannelIcons[channel]}</span><span class="im-tab-copy"><span class="im-tab-name">${imEscape(imChannelNames[channel])}</span><span class="im-tab-state"><i class="im-dot ${state.dot}"></i>${imEscape(state.label)}</span></span></button>`;
+  function imScopeLabel(instance) {
+    const scope = instance.push_scope === 'all' ? 'all' : instance.push_scope === 'off' ? 'off' : 'bound_only';
+    return ({ bound_only: '仅本通道对话', all: '全站网页通知', off: '关闭主动推送' })[scope];
   }
-
-  function imPanelHead(channel) {
-    const config = imChannel(channel), meta = imChannelMeta[channel];
-    return `<div class="im-panel-head">
-      <div class="im-panel-brand"><span class="im-channel-icon is-${channel}">${imChannelIcons[channel]}</span><div class="im-panel-copy"><h5 id="${imTitleId(channel)}">${imEscape(meta.title)}</h5><p>${imEscape(meta.subtitle)}</p></div></div>
-      <div class="im-panel-head-actions">${imStatus(channel)}<button type="button" class="setting-switch" role="switch" aria-checked="${config.enabled ? 'true' : 'false'}" aria-label="启用${imEscape(meta.title)}" data-im-toggle="${channel}" data-im-field="enabled" data-im-value="${!config.enabled}"><span class="switch-thumb"></span></button></div>
-    </div>`;
+  function imRouteSummary(instance) {
+    const route = instance.route_defaults || {};
+    return `${route.engine || 'auto'} · ${route.model || '默认模型'} · ${route.permission_mode || 'auto'}`;
   }
-
-  function imCapItem(channel, field, label, checked) {
-    return `<div class="im-cap-item"><span class="im-cap-label">${imEscape(label)}</span><button type="button" class="setting-switch" role="switch" aria-checked="${checked ? 'true' : 'false'}" aria-label="${imEscape(label)}" data-im-toggle="${channel}" data-im-field="${field}" data-im-value="${!checked}"><span class="switch-thumb"></span></button></div>`;
+  function renderImInstanceBar() {
+    return `<div class="im-instance-bar" role="tablist" aria-label="IM 实例">${imInstances().map(instance => {
+      const state = imRuntimeState(instance), active = instance.id === imActive()?.id;
+      return `<button type="button" role="tab" class="im-instance-tab${active ? ' is-active' : ''}" data-im-tab="${imEscape(instance.id)}" aria-selected="${active}"><span class="im-tab-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><span class="im-tab-copy"><span class="im-tab-name">${imEscape(instance.name || imChannelNames[instance.type])}</span><span class="im-tab-state"><i class="im-dot ${state.dot}"></i>${imEscape(state.label)}</span><span class="im-route-tag">${imEscape(imRouteSummary(instance))}</span></span></button>`;
+    }).join('')}</div><div class="im-add-row">${imChannelOrder.map(type => `<button type="button" class="soft-btn is-sm" data-im-action="add" data-im-channel="${type}">+ 新增${imChannelNames[type]}</button>`).join('')}</div>`;
   }
-
-  function imCapRow(channel) {
-    const config = imChannel(channel);
-    return `<div class="im-cap-row">${imCapItem(channel, 'push_enabled', '接收任务推送', config.push_enabled !== false)}${imCapItem(channel, 'chat_enabled', '允许双向对话', config.chat_enabled !== false)}</div>`;
+  function imSwitch(instance, field, label) {
+    const checked = field === 'enabled' ? Boolean(instance.enabled) : instance[field] !== false;
+    return `<div class="im-cap-item"><span class="im-cap-label">${imEscape(label)}</span><button type="button" class="setting-switch" role="switch" aria-checked="${checked}" aria-label="${imEscape(label)}" data-im-toggle="${imEscape(instance.id)}" data-im-field="${field}" data-im-value="${!checked}"><span class="switch-thumb"></span></button></div>`;
   }
-
-  function imQrImage() {
+  function renderImScope(instance) {
+    const scope = instance.push_scope === 'all' ? 'all' : instance.push_scope === 'off' ? 'off' : 'bound_only';
+    return `<div class="im-field im-field-wide"><span class="im-field-label">推送范围</span><input type="hidden" name="push_scope" value="${scope}" data-im-input="push_scope" /><div class="setting-seg im-scope-seg" role="group" aria-label="推送范围">${[['bound_only', '仅本通道对话'], ['all', '接收全站网页通知'], ['off', '关闭主动推送']].map(([value, label]) => `<button type="button" data-im-action="scope" data-im-scope="${value}" aria-pressed="${scope === value}">${label}</button>`).join('')}</div><p class="im-field-tip">仅本通道对话：只推送该实例已绑定会话；全站通知会转发网页端任务提醒。</p></div>`;
+  }
+  function imEngineSpec(id) {
+    try {
+      if (typeof getEngineSpec === 'function') return getEngineSpec(id) || {};
+    } catch (_) {}
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    return (Array.isArray(store.engines) ? store.engines : []).find(item => item.id === id) || {};
+  }
+  function imEngineOptions() {
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const engines = Array.isArray(store.engines) ? store.engines : [];
+    return [['auto', '自动跟随主力引擎'], ...engines.filter(item => item && item.id).map(item => [String(item.id), item.name || item.title || String(item.id)])];
+  }
+  function imModelOptions(engine) {
+    const spec = imEngineSpec(engine === 'auto' ? '' : engine), values = [];
+    const append = row => {
+      const id = String(typeof row === 'string' ? row : row?.id || row?.model || '').trim();
+      if (!id || values.some(item => item[0] === id)) return;
+      values.push([id, String(typeof row === 'string' ? row : row.label || row.name || id)]);
+    };
+    for (const row of spec.preset_models || spec.models || []) append(row);
+    for (const row of spec.available_models || []) append(row);
+    return values;
+  }
+  function imAccountOptions(engine) {
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const spec = imEngineSpec(engine === 'auto' ? '' : engine), values = [];
+    const append = row => {
+      const id = String(row?.id || row?.account_id || row?.account || '').trim();
+      if (!id || values.some(item => item[0] === id)) return;
+      values.push([id, String(row.label || row.name || row.account_label || id)]);
+    };
+    for (const row of spec.accounts || []) append(row);
+    const group = store.engineAccounts?.[engine];
+    for (const row of group?.items || group?.accounts || []) append(row);
+    return values;
+  }
+  function imOptions(options, value, emptyLabel) {
+    const selected = String(value || '');
+    const has = options.some(([id]) => id === selected);
+    return (emptyLabel ? `<option value=""${!selected ? ' selected' : ''}>${imEscape(emptyLabel)}</option>` : '')
+      + options.map(([id, label]) => `<option value="${imEscape(id)}"${id === selected ? ' selected' : ''}>${imEscape(label)}</option>`).join('')
+      + (selected && !has ? `<option value="${imEscape(selected)}" selected>${imEscape(selected)}（当前值）</option>` : '');
+  }
+  function renderImRoute(instance) {
+    const route = instance.route_defaults || {}, engine = String(route.engine || 'auto');
+    const models = imModelOptions(engine), accounts = imAccountOptions(engine);
+    const engineOptions = imEngineOptions();
+    if (engine !== 'auto' && !engineOptions.some(([id]) => id === engine)) engineOptions.push([engine, `${engine}（当前不可用）`]);
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const workspaces = (Array.isArray(store.workspaces) ? store.workspaces : []).filter(item => item && (item.path || item.dir)).map(item => [String(item.path || item.dir), String(item.name || item.title || item.path || item.dir)]);
+    const workspace = String(route.workspace_dir || '');
+    if (workspace && !workspaces.some(([id]) => id === workspace)) workspaces.push([workspace, workspace]);
+    const permission = ['auto', 'plan', 'delegate'].includes(route.permission_mode) ? route.permission_mode : 'auto';
+    const accountMode = route.account_mode === 'fixed' ? 'fixed' : 'auto';
+    return `<section class="im-route-section" aria-labelledby="${imTitleId(instance.id)}Route"><div class="im-section-head"><h6 id="${imTitleId(instance.id)}Route">模型与干活方式</h6><span class="im-route-summary">${imEscape(imRouteSummary(instance))}</span></div><div class="im-route-grid">
+      <label class="im-field"><span class="im-field-label">对话引擎</span><select class="clean-input" name="route_engine" data-im-input="route_engine">${imOptions(engineOptions, engine)}</select></label>
+      <label class="im-field"><span class="im-field-label">模型</span><select class="clean-input" name="route_model" data-im-input="route_model" data-im-model-select>${imOptions(models, route.model, '跟随引擎默认模型')}</select><input class="clean-input im-custom-model" name="route_model_custom" value="" placeholder="或手工输入模型 ID" autocomplete="off" data-im-input="route_model_custom" /></label>
+      <label class="im-field"><span class="im-field-label">思考深度</span><select class="clean-input" name="route_effort" data-im-input="route_effort">${imOptions(['', 'low', 'medium', 'high', 'xhigh'].map(id => [id, id ? id : '默认']), route.effort)}</select></label>
+      <label class="im-field"><span class="im-field-label">干活方式</span><select class="clean-input" name="route_permission_mode" data-im-input="route_permission_mode">${imOptions([['delegate', 'delegate · 主审子做'], ['auto', 'auto · 读写执行'], ['plan', 'plan · 只读规划']], permission)}</select></label>
+      <label class="im-field im-field-wide"><span class="im-field-label">工作区</span><select class="clean-input" name="route_workspace_dir" data-im-input="route_workspace_dir">${imOptions(workspaces, workspace, workspaces.length ? '跟随全局默认工作区' : '暂无可用工作区')}</select></label>
+      <label class="im-field"><span class="im-field-label">账号策略</span><select class="clean-input" name="route_account_mode" data-im-input="route_account_mode">${imOptions([['auto', '自动选号'], ['fixed', '固定账号']], accountMode)}</select></label>
+      <label class="im-field"><span class="im-field-label">固定账号</span><select class="clean-input" name="route_account" data-im-input="route_account" data-im-account-select${accountMode === 'fixed' ? '' : ' disabled'}>${imOptions(accounts, route.account, '自动选择')}</select></label>
+    </div><p class="im-danger-tip" data-im-permission-tip${permission === 'auto' ? '' : ' hidden'}>高权限提示：auto 会读写文件并执行命令；请只允许可信会话，不确定时选 plan 或 delegate。</p></section>`;
+  }
+  function renderImWechatLogin(instance) {
+    if (imQrState && imQrState.instanceId === instance.id) return `<div class="im-login-card" data-im-qr-panel>${renderImQrImage()}</div>`;
+    if (!instance.configured) return `<div class="im-login-card im-login-empty"><p>此实例尚未绑定微信。扫码后即可独立接收提醒和对话。</p><button type="button" class="soft-btn is-sm is-accent" data-im-action="qr-start">扫码登录</button></div>`;
+    const expired = Boolean(instance.context_token_expired), ready = Boolean(instance.context_token_ready);
+    let note = '上下文令牌尚未就绪，向此微信机器人发任意消息可刷新';
+    if (!instance.enabled && expired) note = '实例未启用且令牌已过期：请先开启，再向此微信机器人发消息刷新';
+    else if (!instance.enabled && !ready) note = '实例未启用：请先开启，再向此微信机器人发消息刷新令牌';
+    else if (expired) note = '上下文令牌已过期，请在微信向此机器人发任意消息刷新';
+    else if (ready) note = '上下文令牌正常';
+    return `<div class="im-login-card im-account-card"><div class="im-kv-list"><div class="im-kv-row"><span>备注名</span><strong>${imEscape(instance.name || '未命名')}</strong></div><div class="im-kv-row"><span>绑定账号</span><code class="mono">${imEscape(instance.ilink_user_id || instance.account || '未提供')}</code></div><div class="im-kv-row"><span>Bot ID</span><code class="mono">${imEscape(instance.ilink_bot_id || '未提供')}</code></div></div><p class="im-token-note${expired ? ' is-error' : ready ? ' is-ok' : ''}" data-im-token-warning>${imEscape(note)}</p><div class="im-form-actions"><button type="button" class="soft-btn is-sm is-accent" data-im-action="qr-start">${expired ? '重新扫码' : '重新扫码登录'}</button><button type="button" class="soft-btn is-sm" data-im-action="test">发送测试</button><button type="button" class="soft-btn is-sm is-danger" data-im-action="logout">退出登录</button></div></div>`;
+  }
+  function renderImQrImage() {
     if (!imQrState) return '';
-    // 仅接受内联 SVG 数据，避免后端返回外部地址时产生外链请求。
-    if (!/^data:image\/svg\+xml;base64,[A-Za-z0-9+\/=\r\n]+$/.test(String(imQrState.svg || ''))) {
-      return `<div class="im-qr-box"><p class="im-channel-note is-error">二维码内容无效，请重新扫码。</p><button type="button" class="soft-btn is-sm" data-im-action="qr-cancel">取消扫码</button></div>`;
-    }
+    if (!/^data:image\/svg\+xml;base64,[A-Za-z0-9+\/=\r\n]+$/.test(String(imQrState.svg || ''))) return `<div class="im-qr-box"><p class="im-channel-note is-error">二维码内容无效，请重新扫码。</p><button type="button" class="soft-btn is-sm" data-im-action="qr-cancel">取消扫码</button></div>`;
     return `<div class="im-qr-box"><img class="im-qr-image" src="${imEscape(imQrState.svg)}" alt="个人微信登录二维码" width="220" height="220" /><p class="im-channel-note" data-im-qr-hint>${imEscape(imQrState.message || '请使用个人微信扫码，并在手机上确认登录。')}</p><button type="button" class="soft-btn is-sm" data-im-action="qr-cancel">取消扫码</button></div>`;
   }
-
-  function renderImWechatLogin() {
-    const config = imChannel('wechat');
-    if (imQrState) {
-      return `<div class="im-login-card" data-im-qr-panel>${imQrImage()}</div>`;
-    }
-    if (config.configured) {
-      const expired = Boolean(config.context_token_expired);
-      const ready = Boolean(config.context_token_ready);
-      const noteText = expired
-        ? '上下文令牌已过期，请在微信向机器人发任意消息刷新'
-        : ready ? '上下文令牌正常' : '上下文令牌尚未就绪，向微信机器人发任意消息可刷新';
-      const noteClass = expired ? ' is-error' : ready ? ' is-ok' : '';
-      return `<div class="im-login-card im-account-card" data-im-login-info>
-        <div class="im-kv-list">
-          <div class="im-kv-row"><span>绑定账号</span><code class="mono">${imEscape(config.ilink_user_id || '未提供')}</code></div>
-          <div class="im-kv-row"><span>Bot ID</span><code class="mono">${imEscape(config.ilink_bot_id || '未提供')}</code></div>
-        </div>
-        <p class="im-token-note${noteClass}" data-im-token-warning>${imEscape(noteText)}</p>
-        <div class="im-form-actions"><button type="button" class="soft-btn is-sm is-accent" data-im-action="qr-start">重新扫码</button><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="wechat" data-im-test-channel="wechat">发送测试</button><button type="button" class="soft-btn is-sm is-danger" data-im-action="logout">退出登录</button></div>
-      </div>`;
-    }
-    return `<div class="im-login-card im-login-empty" data-im-login-info><p>扫码绑定个人微信，即可接收任务提醒并远程发指令。</p><div class="im-form-actions"><button type="button" class="soft-btn is-sm is-accent" data-im-action="qr-start">扫码登录</button></div></div>`;
-  }
-
-  function renderImWechatForm() {
-    const channel = 'wechat', config = imChannel(channel);
-    const count = imParseUsers(imAllowUsers(channel)).length;
-    return `<form class="im-form" data-im-form="wechat"><details id="imWechatAdvancedFold" class="setting-fold im-sub-fold"><summary><span>白名单与高级设置</span><span class="im-fold-meta">${count ? `白名单 ${count} 人` : '默认配置'}</span></summary><div class="im-sub-fold-body"><div class="im-form-grid">
-      <label class="im-field im-field-wide"><span class="im-field-label">白名单账号</span><textarea class="clean-input" id="imWechatAllowUsers" name="allow_users" rows="2" placeholder="填写允许使用机器人的微信账号 ID，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(channel))}</textarea></label>
-      <label class="im-field"><span class="im-field-label">默认推送目标</span><input class="clean-input" id="imWechatPushTarget" name="push_target" value="${imEscape(config.push_target || '')}" autocomplete="off" data-im-input="push_target" /></label>
-      <label class="im-field"><span class="im-field-label">iLink 服务地址</span><input class="clean-input" id="imWechatBase_url" name="base_url" type="url" inputmode="url" autocomplete="off" value="${imEscape(config.base_url || 'https://ilinkai.weixin.qq.com')}" placeholder="https://ilinkai.weixin.qq.com" data-im-input="base_url" /></label>
-    </div><div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="wechat">保存配置</button></div></div></details></form>`;
-  }
-
-  function renderImFeishuBody() {
-    const channel = 'feishu', config = imChannel(channel);
-    const domain = config.domain === 'lark' ? 'lark' : 'feishu';
-    const targetType = config.push_target_type === 'chat_id' ? 'chat_id' : 'open_id';
-    const secretConfigured = Boolean(config.app_secret_configured);
-    const secretPlaceholder = imClearFlags.feishuSecret
-      ? '保存后清除已配置密钥'
-      : secretConfigured ? (config.app_secret_masked || '已配置，留空保持不变') : '填写飞书应用密钥';
-    const count = imParseUsers(imAllowUsers(channel)).length;
-    return `<form class="im-form" data-im-form="feishu">
-      <div class="im-form-grid">
-        <div class="im-field"><span class="im-field-label">服务区域</span><input type="hidden" id="imFeishuDomain" name="domain" value="${domain}" data-im-input="domain" /><div class="setting-seg im-domain-seg" role="group" aria-label="飞书服务区域"><button type="button" data-im-domain="feishu" aria-pressed="${domain === 'feishu'}">飞书中国版</button><button type="button" data-im-domain="lark" aria-pressed="${domain === 'lark'}">Lark 国际版</button></div></div>
-        <label class="im-field"><span class="im-field-label">App ID</span><input class="clean-input" id="imFeishuAppId" name="app_id" autocomplete="off" value="${imEscape(config.app_id || '')}" data-im-input="app_id" /></label>
-        <div class="im-field im-field-wide"><span class="im-field-label">App Secret</span><div class="im-secret-wrap"><input class="clean-input" id="imFeishuAppSecret" name="app_secret" type="password" autocomplete="new-password" value="" placeholder="${imEscape(secretPlaceholder)}" data-im-input="app_secret" /><button type="button" class="im-clear-btn" data-im-action="clear-secret" data-im-channel="feishu"${secretConfigured && !imClearFlags.feishuSecret ? '' : ' disabled'}>清除</button></div></div>
-      </div>
-      <div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="feishu">保存配置</button><button type="button" class="soft-btn is-sm" data-im-action="verify" data-im-channel="feishu">验证凭据</button><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="feishu" data-im-test-channel="feishu">发送测试</button></div>
-      <details id="imFeishuAdvancedFold" class="setting-fold im-sub-fold"><summary><span>白名单与推送目标</span><span class="im-fold-meta">${count ? `白名单 ${count} 人` : '配对后自动写入'}</span></summary><div class="im-sub-fold-body"><div class="im-form-grid">
-        <label class="im-field im-field-wide"><span class="im-field-label">白名单</span><textarea class="clean-input" id="imFeishuAllowUsers" name="allow_users" rows="2" placeholder="填写允许与机器人对话的 open_id 或 chat_id，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(channel))}</textarea></label>
-        <label class="im-field"><span class="im-field-label">默认推送目标 ID</span><input class="clean-input" id="imFeishuPushTarget" name="push_target" value="${imEscape(config.push_target || '')}" autocomplete="off" data-im-input="push_target" /></label>
-        <label class="im-field"><span class="im-field-label">目标类型</span><select class="clean-input" id="imFeishuPushTargetType" name="push_target_type" data-im-input="push_target_type"><option value="open_id"${targetType === 'open_id' ? ' selected' : ''}>open_id（用户）</option><option value="chat_id"${targetType === 'chat_id' ? ' selected' : ''}>chat_id（群组）</option></select></label>
-      </div><p class="im-field-tip">使用下方配对码向机器人发送 /pair 可自动写入白名单与默认推送目标。</p></div></details>
-    </form>`;
-  }
-
-  function renderImTelegramBody() {
-    const channel = 'telegram', config = imChannel(channel);
-    const tokenConfigured = Boolean(config.bot_token_configured);
-    const tokenPlaceholder = imClearFlags.telegramToken
-      ? '保存后清除已配置 Token'
-      : tokenConfigured ? (config.bot_token_masked || '已配置，留空保持不变') : '填写 Telegram Bot Token';
-    const count = imParseUsers(imAllowUsers(channel)).length;
-    return `<form class="im-form" data-im-form="telegram">
-      <div class="im-form-grid">
-        <div class="im-field im-field-wide"><span class="im-field-label">Bot Token</span><div class="im-secret-wrap"><input class="clean-input" id="imTelegramBotToken" name="bot_token" type="password" autocomplete="new-password" value="" placeholder="${imEscape(tokenPlaceholder)}" data-im-input="bot_token" /><button type="button" class="im-clear-btn" data-im-action="clear-secret" data-im-channel="telegram"${tokenConfigured && !imClearFlags.telegramToken ? '' : ' disabled'}>清除</button></div></div>
-      </div>
-      <div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="telegram">保存配置</button><button type="button" class="soft-btn is-sm" data-im-action="verify" data-im-channel="telegram">验证 Token</button><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="telegram" data-im-test-channel="telegram">发送测试</button></div>
-      <details id="imTelegramAdvancedFold" class="setting-fold im-sub-fold"><summary><span>白名单、推送目标与代理</span><span class="im-fold-meta">${count ? `白名单 ${count} 人` : '配对后自动写入'}</span></summary><div class="im-sub-fold-body"><div class="im-form-grid">
-        <label class="im-field im-field-wide"><span class="im-field-label">白名单</span><textarea class="clean-input" id="imTelegramAllowUsers" name="allow_users" rows="2" placeholder="填写允许与机器人对话的 chat_id 或 user_id，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(channel))}</textarea></label>
-        <label class="im-field"><span class="im-field-label">默认推送 chat_id</span><input class="clean-input" id="imTelegramPushTarget" name="push_target" value="${imEscape(config.push_target || '')}" autocomplete="off" data-im-input="push_target" /></label>
-        <label class="im-field"><span class="im-field-label">代理地址</span><input class="clean-input" id="imTelegramProxyUrl" name="proxy_url" type="url" inputmode="url" autocomplete="off" value="${imEscape(config.proxy_url || '')}" placeholder="例如 http://127.0.0.1:7890" data-im-input="proxy_url" /></label>
-      </div><p class="im-field-tip">使用下方配对码向机器人发送 /pair 可自动写入白名单与默认推送目标。</p></div></details>
-    </form>`;
-  }
-
-  function renderImChannelPanel() {
-    const channel = imActiveChannel;
-    const body = channel === 'wechat'
-      ? `${renderImWechatLogin()}${renderImWechatForm()}`
-      : channel === 'feishu' ? renderImFeishuBody() : renderImTelegramBody();
-    return `<div class="im-channel-panel" role="tabpanel" data-im-panel="${channel}" aria-labelledby="${imTitleId(channel)}">${imPanelHead(channel)}${imCapRow(channel)}${body}${imRuntimeNote(channel)}</div>`;
-  }
-
-  function imLoggedInEngines() {
-    try {
-      const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : null;
-      const engines = store && Array.isArray(store.engines) ? store.engines : [];
-      const seen = new Set();
-      return engines.filter(engine => {
-        const id = String(engine?.id || '').trim();
-        if (!id || engine?.logged_in !== true || seen.has(id)) return false;
-        seen.add(id);
-        return true;
-      }).map(engine => {
-        const id = String(engine.id);
-        const label = typeof shortTabTitle === 'function' ? shortTabTitle(id) : id;
-        return [id, label];
-      });
-    } catch (_) {
-      return [];
-    }
-  }
-
-  function imDefaultsData() {
-    const defaults = imConfig().defaults;
-    const engine = String(defaults.engine || 'auto');
-    const engines = imLoggedInEngines();
-    const engineOptions = [['auto', '自动选择'], ...engines];
-    if (engine !== 'auto' && !engines.some(([id]) => id === engine)) engineOptions.push([engine, `${engine}（当前不可用）`]);
-    const workspaces = (() => {
-      try {
-        const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : null;
-        return store && Array.isArray(store.workspaces) ? store.workspaces.filter(item => item && item.path).map(item => ({ path: String(item.path), name: String(item.name || item.title || '') })) : [];
-      } catch (_) { return []; }
-    })();
-    const workspace = String(defaults.workspace_dir || '');
-    if (workspace && !workspaces.some(item => item.path === workspace)) workspaces.push({ path: workspace, name: workspace });
-    const permission = defaults.permission_mode === 'plan' ? 'plan' : 'auto';
-    const engineLabel = (engineOptions.find(([id]) => id === engine) || [engine, engine])[1];
-    return {
-      engine, engineOptions, workspaces, workspace, permission, engineLabel,
-      permissionLabel: permission === 'plan' ? '计划模式' : '自动确认权限'
-    };
-  }
-
-  function renderImDefaultsForm(data) {
-    const engineHtml = data.engineOptions.map(([id, label]) => `<option value="${imEscape(id)}"${data.engine === id ? ' selected' : ''}>${imEscape(label)}</option>`).join('');
-    const workspaceHtml = data.workspaces.length
-      ? data.workspaces.map(item => `<option value="${imEscape(item.path)}"${data.workspace === item.path ? ' selected' : ''}>${imEscape(item.name || item.path)} · ${imEscape(item.path)}</option>`).join('')
-      : '<option value="">暂无可用工作区</option>';
-    return `<form class="im-form im-defaults-form" data-im-form="defaults"><div class="im-defaults-grid">
-      <label class="im-field"><span class="im-field-label">默认对话引擎</span><select class="clean-input" id="imDefaultEngine" name="engine" data-im-input="engine">${engineHtml}</select></label>
-      <label class="im-field"><span class="im-field-label">默认工作区</span><select class="clean-input" id="imDefaultWorkspace" name="workspace_dir" data-im-input="workspace_dir">${workspaceHtml}</select></label>
-      <label class="im-field"><span class="im-field-label">默认权限模式</span><select class="clean-input" id="imDefaultPermissionMode" name="permission_mode" data-im-input="permission_mode"><option value="auto"${data.permission === 'auto' ? ' selected' : ''}>自动确认权限</option><option value="plan"${data.permission === 'plan' ? ' selected' : ''}>计划模式</option></select></label>
-    </div><div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="defaults">保存默认路由</button></div></form>`;
-  }
-
-  function renderImDefaultsFold() {
-    const data = imDefaultsData();
-    return `<details id="imDefaultsFold" class="setting-fold im-sub-fold im-defaults-fold"><summary><span>默认对话路由</span><span class="im-fold-meta">${imEscape(`${data.engineLabel} · ${data.permissionLabel}`)}</span></summary><div class="im-sub-fold-body">${renderImDefaultsForm(data)}</div></details>`;
-  }
-
-  function imPairRemaining() {
-    const pairing = imConfig().pairing;
-    if (!pairing.active || !pairing.code || !Number(pairing.expires_at)) return '';
-    const seconds = Math.max(0, Math.ceil(Number(pairing.expires_at) - Date.now() / 1000));
-    return seconds > 0 ? `剩余 ${Math.floor(seconds / 60)} 分 ${String(seconds % 60).padStart(2, '0')} 秒` : '配对码已过期';
-  }
-
-  function renderImPairing() {
-    const pairing = imConfig().pairing;
+  function renderImPairing(instance) {
+    const pairing = instance.pairing || {};
     const active = Boolean(pairing.active && pairing.code && Number(pairing.expires_at) * 1000 > Date.now());
-    const result = active
-      ? `<div class="im-pair-result" data-im-pair-result><strong class="im-pair-code mono">${imEscape(pairing.code)}</strong><button type="button" class="soft-btn is-sm" data-im-action="copy-pair" data-im-code="${imEscape(pairing.code)}">复制命令</button><small data-im-pair-remaining>${imEscape(imPairRemaining())}</small></div>`
-      : '';
-    return `<div class="im-pairing-bar" aria-labelledby="imPairingTitle"><div class="im-pairing-head"><div class="im-pairing-copy"><h5 id="imPairingTitle">安全配对</h5><p>向机器人发 <code class="mono">/pair &lt;配对码&gt;</code> 自动加入白名单</p></div><button type="button" class="soft-btn is-sm is-accent" data-im-action="generate-pair">生成配对码</button></div>${result}</div>`;
+    const result = active ? `<div class="im-pair-result" data-im-pair-result><strong class="im-pair-code mono">${imEscape(pairing.code)}</strong><button type="button" class="soft-btn is-sm" data-im-action="copy-pair" data-im-code="${imEscape(pairing.code)}">复制命令</button><small data-im-pair-remaining>${imEscape(imPairRemaining(instance))}</small></div>` : '';
+    const empty = instance.type !== 'wechat' && !imParseUsers(imAllowUsers(instance)).length;
+    return `<div class="im-pairing-bar${empty ? ' is-unpaired' : ''}"><div class="im-pairing-copy"><h6>${empty ? '白名单为空 · 尚未配对' : '本实例安全配对'}</h6><p>${empty ? '目前没有允许对话的账号，请生成此实例专属配对码，在聊天中发送 /pair + 配对码。' : '在对应聊天中发送 /pair + 配对码，仅加入此实例白名单。'}</p></div><div class="im-form-actions"><button type="button" class="soft-btn is-sm is-accent" data-im-action="generate-pair">${empty ? '一键生成本实例配对码' : '生成配对码'}</button>${result}</div></div>`;
   }
-
+  function renderImCredentials(instance) {
+    const id = instance.id;
+    if (instance.type === 'wechat') return renderImWechatLogin(instance) + `<div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">白名单账号</span><textarea class="clean-input" name="allow_users" rows="2" placeholder="微信账号 ID，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(instance))}</textarea></label><label class="im-field"><span class="im-field-label">默认推送目标</span><input class="clean-input" name="push_target" value="${imEscape(instance.push_target || '')}" data-im-input="push_target" /></label><label class="im-field"><span class="im-field-label">iLink 服务地址</span><input class="clean-input" name="base_url" type="url" inputmode="url" value="${imEscape(instance.base_url || 'https://ilinkai.weixin.qq.com')}" data-im-input="base_url" /></label></div>`;
+    const clearKey = `${id}:${instance.type === 'feishu' ? 'app_secret' : 'bot_token'}`;
+    const flagged = imClearFlags.get(clearKey);
+    if (instance.type === 'feishu') {
+      const domain = instance.domain === 'lark' ? 'lark' : 'feishu', secret = Boolean(instance.app_secret_configured);
+      return `<div class="im-form-grid"><div class="im-field"><span class="im-field-label">服务区域</span><input type="hidden" name="domain" value="${domain}" data-im-input="domain" /><div class="setting-seg im-domain-seg">${[['feishu', '飞书中国版'], ['lark', 'Lark 国际版']].map(([value, label]) => `<button type="button" data-im-domain="${value}" aria-pressed="${domain === value}">${label}</button>`).join('')}</div></div><label class="im-field"><span class="im-field-label">App ID</span><input class="clean-input" name="app_id"${!imConfig().multi_instance && instance.type === 'feishu' ? ' id="imFeishuAppId"' : ''} value="${imEscape(instance.app_id || '')}" autocomplete="off" data-im-input="app_id" /></label><label class="im-field im-field-wide"><span class="im-field-label">App Secret</span><input class="clean-input" name="app_secret" type="password" autocomplete="new-password" placeholder="${imEscape(flagged ? '保存后清除' : secret ? '已配置，留空保持不变' : '填写应用密钥')}" data-im-input="app_secret" /></label><label class="im-field im-field-wide"><span class="im-field-label">白名单</span><textarea class="clean-input" name="allow_users" rows="2" placeholder="open_id 或 chat_id，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(instance))}</textarea></label><label class="im-field"><span class="im-field-label">推送目标 ID</span><input class="clean-input" name="push_target" value="${imEscape(instance.push_target || '')}" data-im-input="push_target" /></label><label class="im-field"><span class="im-field-label">目标类型</span><select class="clean-input" name="push_target_type" data-im-input="push_target_type">${imOptions([['open_id', 'open_id（用户）'], ['chat_id', 'chat_id（群组）']], instance.push_target_type)}</select></label></div><div class="im-form-actions"><button type="button" class="soft-btn is-sm" data-im-action="verify">验证凭据</button>${secret ? `<button type="button" class="soft-btn is-sm" data-im-action="clear-secret">清除密钥</button>` : ''}</div>`;
+    }
+    const token = Boolean(instance.bot_token_configured);
+    return `<div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">Bot Token</span><input class="clean-input" name="bot_token" type="password" autocomplete="new-password" placeholder="${imEscape(flagged ? '保存后清除' : token ? '已配置，留空保持不变' : '填写 Bot Token')}" data-im-input="bot_token" /></label><label class="im-field im-field-wide"><span class="im-field-label">白名单</span><textarea class="clean-input" name="allow_users" rows="2" placeholder="chat_id 或 user_id，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(instance))}</textarea></label><label class="im-field"><span class="im-field-label">默认推送 chat_id</span><input class="clean-input" name="push_target" value="${imEscape(instance.push_target || '')}" data-im-input="push_target" /></label><label class="im-field"><span class="im-field-label">代理地址</span><input class="clean-input" name="proxy_url" type="url" inputmode="url" value="${imEscape(instance.proxy_url || '')}" placeholder="http://127.0.0.1:7890" data-im-input="proxy_url" /></label></div><div class="im-form-actions"><button type="button" class="soft-btn is-sm" data-im-action="verify">验证 Token</button>${token ? `<button type="button" class="soft-btn is-sm" data-im-action="clear-secret">清除 Token</button>` : ''}</div>`;
+  }
+  function renderImInstancePanel(instance) {
+    return `<div class="im-channel-panel" role="tabpanel" data-im-panel="${imEscape(instance.id)}" aria-labelledby="${imTitleId(instance.id)}"><div class="im-panel-head"><div class="im-panel-brand"><span class="im-channel-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><div><h5 id="${imTitleId(instance.id)}">${imEscape(instance.name || imChannelNames[instance.type])}</h5><p>${imEscape(imChannelMeta[instance.type].subtitle)}</p></div></div><div class="im-panel-head-actions">${imSwitch(instance, 'enabled', '启用此实例')}</div></div><form class="im-form" data-im-form="${imEscape(instance.id)}"><div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">实例备注名</span><input class="clean-input" name="name" value="${imEscape(instance.name || '')}" placeholder="例如：工作微信" autocomplete="off" data-im-input="name" /></label></div><div class="im-cap-row">${imSwitch(instance, 'chat_enabled', '允许双向对话')}</div>${renderImScope(instance)}${renderImCredentials(instance)}${renderImRoute(instance)}<div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="${imEscape(instance.id)}">保存此实例</button><button type="button" class="soft-btn is-sm" data-im-action="test">发送测试</button>${instance.type !== 'wechat' ? '<button type="button" class="soft-btn is-sm" data-im-action="verify">验证</button>' : ''}<button type="button" class="soft-btn is-sm is-danger" data-im-action="delete">删除实例</button></div></form>${renderImPairing(instance)}${imRuntimeNote(instance)}</div>`;
+  }
+  function renderImDefaultsForm() {
+    const defaults = imConfig().defaults, engine = String(defaults.engine || 'auto');
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const workspaces = (Array.isArray(store.workspaces) ? store.workspaces : []).filter(item => item && (item.path || item.dir)).map(item => [String(item.path || item.dir), String(item.name || item.path || item.dir)]);
+    return `<form class="im-form im-defaults-form" data-im-form="defaults"><div class="im-route-grid"><label class="im-field"><span class="im-field-label">全局默认引擎</span><select class="clean-input" name="engine" data-im-input="engine">${imOptions(imEngineOptions(), engine)}</select></label><label class="im-field"><span class="im-field-label">全局默认模型</span><select class="clean-input" name="model" data-im-input="model">${imOptions(imModelOptions(engine), defaults.model, '跟随引擎默认模型')}</select></label><label class="im-field"><span class="im-field-label">全局默认思考深度</span><select class="clean-input" name="effort" data-im-input="effort">${imOptions(['', 'low', 'medium', 'high', 'xhigh'].map(id => [id, id || '默认']), defaults.effort)}</select></label><label class="im-field"><span class="im-field-label">全局默认干活方式</span><select class="clean-input" name="permission_mode" data-im-input="permission_mode">${imOptions([['delegate', 'delegate · 主审子做'], ['auto', 'auto · 读写执行'], ['plan', 'plan · 只读规划']], defaults.permission_mode)}</select></label><label class="im-field im-field-wide"><span class="im-field-label">全局默认工作区</span><select class="clean-input" name="workspace_dir" data-im-input="workspace_dir">${imOptions(workspaces, defaults.workspace_dir, '跟随系统默认')}</select></label></div><div class="im-form-actions"><button type="submit" class="soft-btn is-sm" data-im-submit="defaults">保存全局默认</button></div></form>`;
+  }
   function renderImChannelsBlock() {
-    const config = imConfig();
-    const enabledCount = imChannelOrder.filter(channel => imChannel(channel).enabled).length;
-    const badge = enabledCount ? `已启用 ${enabledCount}/3` : '未启用';
-    const leaderNote = config.leader === false ? '<p class="im-leader-banner" role="alert">当前实例处于备槽排空阶段，配置变更将在切回主服务后生效。</p>' : '';
+    const config = imConfig(), instances = config.instances;
+    const enabledCount = instances.filter(item => item.enabled).length;
     const statusText = imActionNotice.text || (imChannelsLoading ? '正在读取通道配置…' : '');
-    return `<section class="setting-card im-channels-card" aria-labelledby="imChannelsHeading">
-      <div class="im-card-head">
-        <div class="im-card-title-wrap">
-          <div class="im-card-title-row"><h4 id="imChannelsHeading">IM 聊天通道</h4><span class="push-status-pill${enabledCount ? ' is-ok' : ''}" data-im-enabled-count>${badge}</span></div>
-          <p class="im-card-sub">扫码或配置机器人后，可接收任务提醒并远程发指令</p>
-        </div>
-        <div class="im-card-head-actions"><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="all" data-im-test-channel="all">测试已启用</button><button type="button" class="soft-btn is-sm" data-im-action="refresh">刷新</button></div>
-      </div>
-      ${leaderNote}
-      <p id="imActionStatus" class="push-action-status${imActionNotice.isError ? ' is-error' : ''}" role="status" aria-live="polite" data-im-status-text>${imEscape(statusText)}</p>
-      <div class="im-channel-tabs" role="tablist" aria-label="选择聊天通道">${imChannelOrder.map(imTabButton).join('')}</div>
-      ${renderImChannelPanel()}
-      <div class="im-footer-tools">${renderImPairing()}${renderImDefaultsFold()}</div>
-    </section>`;
+    return `<section class="setting-card im-channels-card" aria-labelledby="imChannelsHeading"><div class="im-card-head"><div class="im-card-title-wrap"><div class="im-card-title-row"><h4 id="imChannelsHeading">IM 聊天通道</h4><span class="push-status-pill${enabledCount ? ' is-ok' : ''}" data-im-enabled-count>${enabledCount ? `已启用 ${enabledCount} 个实例` : '未启用'}</span></div><p class="im-card-sub">每个实例独立登录、配对并选择模型与干活方式</p></div><div class="im-card-head-actions"><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="all">测试已启用</button><button type="button" class="soft-btn is-sm" data-im-action="refresh">刷新</button></div></div>${config.leader === false ? '<p class="im-leader-banner" role="alert">正在平滑更新服务，通道配置将在主服务就绪后生效。</p>' : ''}<p id="imActionStatus" class="push-action-status${imActionNotice.isError ? ' is-error' : ''}" role="status" aria-live="polite" data-im-status-text>${imEscape(statusText)}</p>${renderImInstanceBar()}${imActive() ? renderImInstancePanel(imActive()) : '<p class="im-channel-note">暂无实例，请先新增一个聊天通道。</p>'}<details class="setting-fold im-sub-fold"><summary>全局默认对话路由</summary><div class="im-sub-fold-body">${renderImDefaultsForm()}</div></details></section>`;
   }
 
-  // 重绘前记录展开的折叠区与脏字段草稿，重绘后按原样恢复。
   function imCaptureTransientState() {
     const root = imQuery('#imChannelsBlock');
     if (!root) return;
-    for (const fold of root.querySelectorAll('details[id]')) {
-      if (fold.open) imOpenFolds.add(fold.id);
-      else imOpenFolds.delete(fold.id);
-    }
     for (const form of root.querySelectorAll('form[data-im-form]')) {
-      const name = form.dataset.imForm;
-      const stored = imDraftStore.get(name) || new Map();
+      const key = form.dataset.imForm, stored = imDraftStore.get(key) || new Map();
       for (const field of form.querySelectorAll('[data-im-input]')) {
-        if (imDirtyFields.has(`${name}:${field.name}`)) stored.set(field.name, field.value);
+        if (imDirtyFields.has(`${key}:${field.name}`)) stored.set(field.name, field.value);
         else stored.delete(field.name);
       }
-      if (stored.size) imDraftStore.set(name, stored);
-      else imDraftStore.delete(name);
+      if (stored.size) imDraftStore.set(key, stored); else imDraftStore.delete(key);
     }
   }
-
-  function imSyncDomainSeg(form) {
-    const domain = form.elements.domain?.value === 'lark' ? 'lark' : 'feishu';
-    for (const button of form.querySelectorAll('[data-im-domain]')) {
-      button.setAttribute('aria-pressed', String(button.dataset.imDomain === domain));
-    }
-  }
-
-  // 清除态：密钥输入框占位提示与清除按钮禁用状态由 imClearFlags 决定。
-  function imApplyClearState(form) {
-    if (!form) return;
-    const kind = form.dataset.imForm;
-    const isFeishu = kind === 'feishu', isTelegram = kind === 'telegram';
-    if (!isFeishu && !isTelegram) return;
-    const field = form.elements[isFeishu ? 'app_secret' : 'bot_token'];
-    const button = form.querySelector('[data-im-action="clear-secret"]');
-    if (!field || !button) return;
-    const flagged = isFeishu ? imClearFlags.feishuSecret : imClearFlags.telegramToken;
-    const config = imChannel(kind);
-    if (flagged) {
-      field.placeholder = isFeishu ? '保存后清除已配置密钥' : '保存后清除已配置 Token';
-      button.disabled = true;
-      return;
-    }
-    const masked = isFeishu ? config.app_secret_masked : config.bot_token_masked;
-    const hasSecret = isFeishu ? Boolean(config.app_secret_configured) : Boolean(config.bot_token_configured);
-    if (!String(field.value || '').trim()) field.placeholder = masked || (isFeishu ? '填写飞书应用密钥' : '填写 Telegram Bot Token');
-    button.disabled = !hasSecret;
-  }
-
   function imRestoreTransientState(root) {
     if (!root) return;
-    for (const fold of root.querySelectorAll('details[id]')) {
-      if (imOpenFolds.has(fold.id)) fold.open = true;
-    }
     for (const form of root.querySelectorAll('form[data-im-form]')) {
       const draft = imDraftStore.get(form.dataset.imForm);
-      if (draft) {
-        for (const [name, value] of draft) {
-          const field = form.elements[name];
-          if (field) field.value = value;
-        }
+      if (draft) for (const [name, value] of draft) { const field = form.elements[name]; if (field) field.value = value; }
+      const instance = imFindInstance(form.dataset.imForm);
+      if (instance) {
+        imSyncRouteControls(form, instance);
+        const scope = form.elements.push_scope?.value;
+        for (const button of form.querySelectorAll('[data-im-scope]')) button.setAttribute('aria-pressed', String(button.dataset.imScope === scope));
+        const domain = form.elements.domain?.value;
+        for (const button of form.querySelectorAll('[data-im-domain]')) button.setAttribute('aria-pressed', String(button.dataset.imDomain === domain));
       }
-      if (form.dataset.imForm === 'feishu') imSyncDomainSeg(form);
-      imApplyClearState(form);
     }
   }
-
-  // 保存成功或强制刷新后丢弃该表单的脏字段、草稿与清除标记。
-  function imResetTransient(formName) {
-    const names = formName ? [formName] : ['defaults', ...imChannelOrder];
+  function imResetTransient(key) {
+    const names = key ? [key] : [...imInstances().map(item => String(item.id)), 'defaults'];
     for (const name of names) {
-      const prefix = `${name}:`;
-      for (const key of imDirtyFields) if (key.startsWith(prefix)) imDirtyFields.delete(key);
+      for (const field of imDirtyFields) if (field.startsWith(`${name}:`)) imDirtyFields.delete(field);
       imDraftStore.delete(name);
+      for (const flag of imClearFlags.keys()) if (flag.startsWith(`${name}:`)) imClearFlags.delete(flag);
     }
-    if (!formName || formName === 'feishu') imClearFlags.feishuSecret = false;
-    if (!formName || formName === 'telegram') imClearFlags.telegramToken = false;
   }
-
   function refreshImChannelsBlock() {
     const block = imQuery('#imChannelsBlock');
     if (!block) return false;
+    const scroller = block.closest('#settingsPane') || block.closest('#sheetBody');
+    const scrollTop = scroller ? scroller.scrollTop : 0;
     imCaptureTransientState();
     block.innerHTML = renderImChannelsBlock();
     imRestoreTransientState(block);
     imSyncPairTimer();
+    imSyncStatusTimer();
     if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
+    if (scroller) scroller.scrollTop = scrollTop;
     return true;
   }
-
   function setImActionNotice(text, isError = false) {
     imActionNotice = { text: String(text || ''), isError: Boolean(isError) };
     const status = imQuery('#imActionStatus');
-    if (status) {
-      status.textContent = imActionNotice.text;
-      status.classList.toggle('is-error', imActionNotice.isError);
-    }
+    if (status) { status.textContent = imActionNotice.text; status.classList.toggle('is-error', imActionNotice.isError); }
   }
-
+  function imPairRemaining(instance) {
+    const pairing = instance?.pairing || imConfig().pairing || {};
+    if (!pairing.active || !pairing.code || !Number(pairing.expires_at)) return '';
+    const seconds = Math.max(0, Math.ceil(Number(pairing.expires_at) - Date.now() / 1000));
+    return seconds > 0 ? `剩余 ${Math.floor(seconds / 60)} 分 ${String(seconds % 60).padStart(2, '0')} 秒` : '配对码已过期';
+  }
   function imSyncPairTimer() {
-    const active = imConfig().pairing.active && imConfig().pairing.code;
-    if (!active || typeof setInterval !== 'function') {
-      stopImPairTimer();
-      return;
-    }
+    const active = imInstances().some(item => item.pairing?.active && item.pairing?.code);
+    if (!active || imPageHidden() || typeof setInterval !== 'function') { stopImPairTimer(); return; }
     if (imPairTimer !== null) return;
     imPairTimer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) { stopImQrPolling(); return; }
+      if (imPageHidden()) { stopImPairTimer(); return; }
+      const instance = imActive();
       const remaining = imQuery('[data-im-pair-remaining]');
-      if (remaining) remaining.textContent = imPairRemaining();
-      if (imPairRemaining() === '配对码已过期') {
-        stopImPairTimer();
-        const result = imQuery('[data-im-pair-result]');
-        if (result) result.hidden = true;
-      }
+      if (remaining && instance) remaining.textContent = imPairRemaining(instance);
     }, 1000);
   }
-
-  async function loadImChannelsData(force = false) {
+  function stopImPairTimer() { if (imPairTimer !== null) clearInterval(imPairTimer); imPairTimer = null; }
+  function imPageHidden() {
+    if (typeof document !== 'undefined' && document.hidden) return true;
+    const overlay = imQuery('#sheetOverlay');
+    return Boolean(overlay && overlay.hidden);
+  }
+  function imSettingsVisible() {
+    const block = imQuery('#imChannelsBlock'), overlay = imQuery('#sheetOverlay');
+    return Boolean(block && (!overlay || !overlay.hidden) && !imPageHidden());
+  }
+  function stopImStatusTimer() { if (imStatusTimer !== null) clearInterval(imStatusTimer); imStatusTimer = null; }
+  // 宿主设置页通过这些顶层入口切换通道状态轮询，保持原有调用契约。
+  function startImStatusPolling() { imSyncStatusTimer(); }
+  function stopImStatusPolling() { stopImStatusTimer(); }
+  function imSyncStatusTimer() {
+    if (!imSettingsVisible() || typeof setInterval !== 'function') { stopImStatusTimer(); return; }
+    if (imStatusTimer !== null) return;
+    imStatusTimer = setInterval(() => {
+      if (!imSettingsVisible()) { stopImStatusTimer(); return; }
+      void refreshImRuntimeSilently();
+    }, imStatusRefreshMs);
+  }
+  // 合并服务端配置与本地未过期配对码；兼容实例无 pairing、仅顶层返回的真实响应。
+  function imMergeServerConfig(raw) {
+    const data = imNormalizeData(raw);
+    const previous = imChannelsData ? imConfig() : null;
+    const rawInstances = new Map((Array.isArray(raw?.instances) ? raw.instances : []).map(item => [String(item?.id || ''), item]));
+    const now = Date.now() / 1000;
+    for (const instance of data.instances) {
+      const own = rawInstances.get(String(instance.id))?.pairing;
+      if (own && typeof own === 'object') { instance.pairing = own; continue; }
+      const top = data.pairing;
+      if (top?.active && top.code && String(top.instance_id || '') === String(instance.id)) { instance.pairing = top; continue; }
+      if (!data.multi_instance && top?.active && top.code && !top.instance_id) { instance.pairing = top; continue; }
+      const old = previous?.instances.find(item => String(item.id) === String(instance.id))?.pairing;
+      instance.pairing = old?.active && old.code && Number(old.expires_at) > now ? old : { active: false, code: '', expires_at: 0 };
+    }
+    return data;
+  }
+  async function refreshImRuntimeSilently() {
+    if (imStatusInFlight || imPageHidden() || !imSettingsVisible()) return;
+    imStatusInFlight = true;
+    try {
+      const data = imMergeServerConfig(await imFetch('/api/im/config', { silent: true }));
+      imChannelsData = data; imChannelsLoaded = true;
+      refreshImChannelsBlock();
+    } catch (_) { /* 静默刷新失败不打扰草稿，也不覆盖最近一次运行状态。 */ }
+    finally { imStatusInFlight = false; }
+  }
+  function imApplyConfig(config) {
+    if (!config || typeof config !== 'object') return;
+    imChannelsData = imMergeServerConfig(config);
+    imChannelsLoaded = true;
+    refreshImChannelsBlock();
+  }
+  function imIsConflict(error) {
+    const status = Number(error?.status || error?.statusCode || error?.response?.status);
+    return status === 409 || /409|version|版本|冲突/i.test(String(error?.message || error));
+  }
+  async function imConflictRefresh(error) {
+    const message = imIsConflict(error) ? '配置已在其他页面更新，已刷新最新状态，请核对后重试。' : imErrorMessage(error);
+    setImActionNotice(message, true); imToast(message);
+    try { await loadImChannelsData(true, { preserveDrafts: true, silent: true }); } catch (_) {}
+  }
+  async function loadImChannelsData(force = false, options = {}) {
     if (imChannelsRequest) return imChannelsRequest;
     if (!force && imChannelsLoaded && imChannelsData) return imConfig();
-    imChannelsLoading = true;
-    refreshImChannelsBlock();
+    const preserve = Boolean(options.preserveDrafts);
+    const silent = Boolean(options.silent);
+    imChannelsLoading = !silent;
+    if (!silent) refreshImChannelsBlock();
     imChannelsRequest = (async () => {
       try {
-        const data = await imFetch('/api/im/config', { silent: true });
-        if (!data || typeof data !== 'object') throw new Error('通道配置格式不正确');
-        imChannelsData = data;
-        imChannelsLoaded = true;
-        if (force) imResetTransient();
-        setImActionNotice('');
+        const data = imMergeServerConfig(await imFetch('/api/im/config', { silent: true }));
+        if (force && !preserve) imResetTransient();
+        imChannelsData = data; imChannelsLoaded = true;
+        if (!imFindInstance(imActiveInstance)) imActiveInstance = imInstances()[0]?.id || '';
+        if (!silent) setImActionNotice('');
         return imConfig();
       } catch (error) {
-        setImActionNotice(imErrorMessage(error), true);
+        if (!silent) setImActionNotice(imErrorMessage(error), true);
         throw error;
       } finally {
-        imChannelsLoading = false;
-        imChannelsRequest = null;
-        refreshImChannelsBlock();
+        imChannelsLoading = false; imChannelsRequest = null;
+        if (!silent || imSettingsVisible()) refreshImChannelsBlock();
       }
     })();
     return imChannelsRequest;
   }
-
   async function runImChannelAction(button, pendingText, action, successText) {
     if (!button || button.disabled) return;
-    const original = button.textContent;
-    const originalDisabled = button.disabled;
-    button.disabled = true;
-    button.textContent = pendingText;
-    button.setAttribute('aria-busy', 'true');
+    const original = button.textContent, originalDisabled = button.disabled;
+    button.disabled = true; button.textContent = pendingText; button.setAttribute('aria-busy', 'true');
     setImActionNotice(pendingText);
     try {
       const result = await action();
       if (result && result.ok === false) throw new Error(result.error || result.message || '操作失败');
       const message = typeof successText === 'function' ? successText(result) : successText;
-      if (message !== false) {
-        setImActionNotice(message || '操作完成');
-        imToast(message || '操作完成');
-      }
+      if (message !== false) { setImActionNotice(message || '操作完成'); imToast(message || '操作完成'); }
       return result;
     } catch (error) {
-      const message = imErrorMessage(error);
-      setImActionNotice(message, true);
-      imToast(message);
-      return null;
+      const message = imErrorMessage(error); setImActionNotice(message, true); imToast(message); return null;
     } finally {
-      if (button.isConnected) {
-        button.disabled = originalDisabled;
-        button.textContent = original;
-        button.removeAttribute('aria-busy');
-      }
+      if (button.isConnected) { button.disabled = originalDisabled; button.textContent = original; button.removeAttribute('aria-busy'); }
     }
   }
-
   function imCheckResponse(result, fallback) {
     if (!result || result.ok === false) throw new Error(result?.error || result?.message || fallback || '操作失败');
     return result;
   }
-
-  function imApplyConfig(config) {
-    if (!config || typeof config !== 'object') return;
-    imChannelsData = config;
-    imChannelsLoaded = true;
-    refreshImChannelsBlock();
-  }
-
+  function imInstancePath(id, suffix = '') { return `/api/im/instances/${encodeURIComponent(id)}${suffix}`; }
+  function imVersioned(payload) { return { expected_version: imConfig().config_version, ...payload }; }
   async function handleImChannelsToggle(button) {
-    const channel = button.dataset.imToggle;
-    const field = button.dataset.imField;
-    if (!imChannelOrder.includes(channel) || !['enabled', 'push_enabled', 'chat_enabled'].includes(field)) return;
-    const enabled = button.dataset.imValue === 'true';
-    button.setAttribute('aria-checked', String(enabled));
-    button.disabled = true;
+    const instance = imFindInstance(button.dataset.imToggle), field = button.dataset.imField;
+    if (!instance || !['enabled', 'chat_enabled'].includes(field)) return;
+    const value = button.dataset.imValue === 'true';
+    button.setAttribute('aria-checked', String(value)); button.disabled = true;
     try {
-      const config = imCheckResponse(await imPost('/api/im/config', { [channel]: { [field]: enabled } }), '开关保存失败');
-      imApplyConfig(config);
-      setImActionNotice(`${imChannelNames[channel]}${field === 'enabled' ? (enabled ? '已启用' : '已停用') : field === 'push_enabled' ? (enabled ? '将接收任务推送' : '不再接收任务推送') : (enabled ? '允许双向对话' : '已关闭双向对话')}`);
+      const payload = { [field]: value };
+      const result = imCheckResponse(imConfig().multi_instance ? await imPatch(imInstancePath(instance.id), imVersioned(payload)) : await imPost('/api/im/config', { [instance.type]: payload }), '开关保存失败');
+      imApplyConfig(result.config || result);
+      setImActionNotice(`${instance.name || imChannelNames[instance.type]}${field === 'enabled' ? (value ? '已启用' : '已停用') : (value ? '允许双向对话' : '已关闭双向对话')}`);
       if (typeof markSettingsSavedFlash === 'function') markSettingsSavedFlash('已即时保存');
-    } catch (error) {
-      if (button.isConnected) button.setAttribute('aria-checked', String(!enabled));
-      const message = imErrorMessage(error);
-      setImActionNotice(message, true);
-      imToast(message);
-    } finally {
-      if (button.isConnected) button.disabled = false;
-    }
+    } catch (error) { await imConflictRefresh(error); }
+    finally { if (button.isConnected) button.disabled = false; }
   }
-
   async function handleImPairCode(button) {
+    const instance = imActive(); if (!instance) return;
     return runImChannelAction(button, '生成中…', async () => {
-      const result = imCheckResponse(await imPost('/api/im/pair-code', { channel: 'any' }), '配对码生成失败');
-      imChannelsData = imConfig();
-      imChannelsData.pairing = { active: true, code: result.code || '', channel: result.channel || 'any', expires_at: result.expires_at || 0 };
+      const result = imCheckResponse(imConfig().multi_instance ? await imPost(imInstancePath(instance.id, '/pair-code'), { ttl_sec: 600 }) : await imPost('/api/im/pair-code', { channel: instance.type, ttl_sec: 600 }), '配对码生成失败');
+      if (result.config) imChannelsData = imMergeServerConfig(result.config);
+      const next = imFindInstance(instance.id) || imActive();
+      next.pairing = { active: true, code: result.code || '', expires_at: result.expires_at || 0 };
+      imChannelsData.instances = imInstances().map(item => item.id === next.id ? next : item);
       refreshImChannelsBlock();
       return result;
-    }, '一次性配对码已生成，请在有效期内使用。');
+    }, '本实例配对码已生成，请在有效期内使用。');
   }
-
   async function copyImPairCode(button) {
-    const code = String(button.dataset.imCode || '').trim();
-    if (!code) return;
-    const text = `/pair ${code}`;
-    let copied = false;
-    try {
-      if (typeof copyTextSafe === 'function') copied = await copyTextSafe(text);
-    } catch (_) {}
-    if (!copied) {
-      try {
-        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text);
-          copied = true;
-        }
-      } catch (_) {}
-    }
-    setImActionNotice(copied ? '配对命令已复制。' : '复制失败，请选中配对码手动复制。', !copied);
-    if (!copied) imToast('复制失败，请检查剪贴板权限');
+    const text = `/pair ${String(button.dataset.imCode || '').trim()}`; let copied = false;
+    try { if (typeof copyTextSafe === 'function') copied = await copyTextSafe(text); } catch (_) {}
+    if (!copied) try { if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); copied = true; } } catch (_) {}
+    setImActionNotice(copied ? '配对命令已复制。' : '复制失败，请手动复制配对码。', !copied);
   }
-
   async function handleImTest(button) {
-    const channel = String(button.dataset.imTestChannel || button.dataset.imChannel || 'all');
-    if (!['all', ...imChannelOrder].includes(channel)) return;
+    const instance = imFindInstance(button.dataset.imChannel) || imActive();
+    const channel = button.dataset.imChannel === 'all' ? 'all' : instance?.type;
+    if (!channel) return;
     return runImChannelAction(button, '测试中…', async () => {
-      const result = imCheckResponse(await imPost('/api/im/test', { channel }), '测试发送失败');
-      const results = Array.isArray(result.results) ? result.results : [];
-      const failed = results.filter(item => item && item.ok !== true);
-      if (result.ok === false || failed.length) {
-        const detail = failed.map(item => `${imChannelNames[item.channel] || item.channel || '通道'}：${item.error || item.detail || item.message || '发送失败'}`).join('；');
-        throw new Error(detail || '测试发送失败');
-      }
+      const payload = channel === 'all' ? { channel: 'all' } : imConfig().multi_instance ? { channel, instance_id: instance.id } : { channel };
+      const result = imCheckResponse(imConfig().multi_instance && channel !== 'all' ? await imPost(imInstancePath(instance.id, '/test'), {}) : await imPost('/api/im/test', payload), '测试发送失败');
+      const failed = (Array.isArray(result.results) ? result.results : []).filter(item => item && item.ok === false);
+      if (failed.length) throw new Error(failed.map(item => item.error || item.message || '发送失败').join('；'));
       return result;
-    }, result => {
-      const list = Array.isArray(result?.results) ? result.results : [];
-      return list.length ? `测试已发送：${list.map(item => imChannelNames[item.channel] || item.channel).filter(Boolean).join('、')}。` : '测试已发送。';
-    });
+    }, '测试已发送。');
   }
-
   async function handleImVerify(button) {
-    const channel = button.dataset.imChannel;
-    if (!['feishu', 'telegram'].includes(channel)) return;
-    const form = imCurrentForm(channel);
-    if (!form) return;
-    const payload = { channel };
-    if (channel === 'feishu') {
-      payload.domain = imFormValue(form, 'domain');
-      payload.app_id = imFormValue(form, 'app_id');
-      const secret = imFormValue(form, 'app_secret');
-      if (secret) payload.app_secret = secret;
+    const instance = imActive(); if (!instance || instance.type === 'wechat') return;
+    const form = imCurrentForm(instance.id), payload = {};
+    if (instance.type === 'feishu') {
+      payload.domain = imFormValue(form, 'domain'); payload.app_id = imFormValue(form, 'app_id');
+      const secret = imFormValue(form, 'app_secret'); if (secret) payload.app_secret = secret;
     } else {
-      const token = imFormValue(form, 'bot_token');
-      if (token) payload.bot_token = token;
+      const token = imFormValue(form, 'bot_token'); if (token) payload.bot_token = token;
       payload.proxy_url = imFormValue(form, 'proxy_url');
     }
-    return runImChannelAction(button, '验证中…', async () => {
-      const result = imCheckResponse(await imPost('/api/im/verify', payload), '凭据验证失败');
-      return result;
-    }, result => result.message || '凭据验证通过。');
+    return runImChannelAction(button, '验证中…', async () => imCheckResponse(imConfig().multi_instance ? await imPost(imInstancePath(instance.id, '/verify'), payload) : await imPost('/api/im/verify', { channel: instance.type, ...payload }), '凭据验证失败'), result => result.message || '凭据验证通过。');
   }
-
   async function handleImClearSecret(button) {
-    const channel = button.dataset.imChannel;
-    const form = imCurrentForm(channel);
-    if (!form) return;
-    if (channel === 'feishu') {
-      imClearFlags.feishuSecret = true;
-      if (form.elements.app_secret) form.elements.app_secret.value = '';
-    } else if (channel === 'telegram') {
-      imClearFlags.telegramToken = true;
-      if (form.elements.bot_token) form.elements.bot_token.value = '';
-    } else return;
-    imApplyClearState(form);
-    setImActionNotice('保存后将清除已配置密钥，留空不会立即清除。');
-    if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
+    const instance = imActive(); if (!instance) return;
+    const key = `${instance.id}:${instance.type === 'feishu' ? 'app_secret' : 'bot_token'}`;
+    imClearFlags.set(key, true); imDirtyFields.add(`${instance.id}:${key.split(':').pop()}`);
+    refreshImChannelsBlock(); setImActionNotice('保存此实例后将清除已配置密钥。');
   }
 
-  function imDefaultPatch(form) {
-    return { defaults: {
-      engine: imFormValue(form, 'engine'),
-      workspace_dir: imFormValue(form, 'workspace_dir'),
-      permission_mode: imFormValue(form, 'permission_mode')
-    } };
-  }
-
-  // 读取已保存配置中某字段的规范值，作为脏状态比对基线。
-  function imSavedFieldValue(kind, fieldName) {
-    if (kind === 'defaults') {
+  function imSavedFieldValue(key, fieldName) {
+    if (key === 'defaults') {
       const defaults = imConfig().defaults;
-      if (fieldName === 'engine') return String(defaults.engine || 'auto').trim();
-      if (fieldName === 'permission_mode') return defaults.permission_mode === 'plan' ? 'plan' : 'auto';
-      const savedWorkspace = String(defaults.workspace_dir || '').trim();
-      if (savedWorkspace) return savedWorkspace;
-      // 尚未显式保存默认工作区时，基线与下拉框首项保持一致，避免打开通道页即误判脏。
-      const firstWorkspace = imDefaultsData().workspaces[0]?.path || '';
-      return String(firstWorkspace).trim();
+      if (fieldName === 'engine') return String(defaults.engine || 'auto');
+      if (fieldName === 'permission_mode') return ['auto', 'plan', 'delegate'].includes(defaults.permission_mode) ? defaults.permission_mode : 'auto';
+      if (fieldName === 'account_mode') return defaults.account_mode === 'fixed' ? 'fixed' : 'auto';
+      return String(defaults[fieldName] == null ? '' : defaults[fieldName]).trim();
     }
-    const channel = imChannel(kind);
-    // 密钥只通过“新填写”或“清除标记”体现差异，基线固定为空串。
+    const instance = imFindInstance(key); if (!instance) return '';
+    if (fieldName.startsWith('route_')) {
+      const routeField = fieldName.slice(6), route = instance.route_defaults || {};
+      if (routeField === 'engine') return String(route.engine || 'auto');
+      if (routeField === 'permission_mode') return ['auto', 'plan', 'delegate'].includes(route.permission_mode) ? route.permission_mode : 'auto';
+      if (routeField === 'account_mode') return route.account_mode === 'fixed' ? 'fixed' : 'auto';
+      return String(route[routeField] == null ? '' : route[routeField]).trim();
+    }
     if (fieldName === 'app_secret' || fieldName === 'bot_token') return '';
-    if (fieldName === 'allow_users') return imAllowUsers(kind).trim();
-    if (fieldName === 'domain') return channel.domain === 'lark' ? 'lark' : 'feishu';
-    if (fieldName === 'push_target_type') return channel.push_target_type === 'chat_id' ? 'chat_id' : 'open_id';
-    if (fieldName === 'base_url') return String(channel.base_url || 'https://ilinkai.weixin.qq.com').trim();
-    return String(channel[fieldName] == null ? '' : channel[fieldName]).trim();
+    if (fieldName === 'allow_users') return imAllowUsers(instance).trim();
+    if (fieldName === 'name') return String(instance.name || '').trim();
+    if (fieldName === 'push_scope') return ['all', 'off'].includes(instance.push_scope) ? instance.push_scope : 'bound_only';
+    if (fieldName === 'domain') return instance.domain === 'lark' ? 'lark' : 'feishu';
+    if (fieldName === 'push_target_type') return instance.push_target_type === 'chat_id' ? 'chat_id' : 'open_id';
+    if (fieldName === 'base_url') return String(instance.base_url || 'https://ilinkai.weixin.qq.com').trim();
+    return String(instance[fieldName] == null ? '' : instance[fieldName]).trim();
   }
-
-  // 读取表单当前值；面板未渲染时以已保存配置叠加草稿值兜底。
-  function imCollectValues(kind) {
-    const fields = imFormFields[kind] || [];
-    const values = {};
-    const form = imQuery(`form[data-im-form="${kind}"]`);
-    if (form) {
-      for (const fieldName of fields) values[fieldName] = imFormValue(form, fieldName);
-      return values;
-    }
-    for (const fieldName of fields) values[fieldName] = imSavedFieldValue(kind, fieldName);
-    const draft = imDraftStore.get(kind);
-    if (draft) {
-      for (const [fieldName, value] of draft) {
-        if (fieldName in values) values[fieldName] = String(value == null ? '' : value).trim();
-      }
-    }
+  function imCollectValues(key) {
+    const values = {}, form = key === 'defaults' ? imQuery('form[data-im-form="defaults"]') : imCurrentForm(key);
+    for (const fieldName of imInstanceFields[imFindInstance(key)?.type] || imInstanceFields.defaults) values[fieldName] = form ? imFormValue(form, fieldName) : imSavedFieldValue(key, fieldName);
+    if (!form && imDraftStore.has(key)) for (const [name, value] of imDraftStore.get(key)) values[name] = String(value == null ? '' : value).trim();
+    const custom = key === 'defaults' ? null : form ? form.elements.route_model_custom : null;
+    const customValue = String(custom?.value || (form ? '' : imDraftStore.get(key)?.get('route_model_custom')) || '').trim();
+    if (key !== 'defaults' && customValue) values.route_model = customValue;
     return values;
   }
-
-  // 判断单个表单是否存在未保存改动，并顺手清理已回到基线的脏字段残留。
-  function imIsFormDirty(kind) {
-    if (kind === 'feishu' && imClearFlags.feishuSecret) return true;
-    if (kind === 'telegram' && imClearFlags.telegramToken) return true;
-    const values = imCollectValues(kind);
-    let dirty = false;
-    for (const fieldName of imFormFields[kind] || []) {
-      const current = String(values[fieldName] == null ? '' : values[fieldName]).trim();
-      // 仅比对用户实际触碰过的字段（或已填写的新密钥），避免后端空默认值被表单默认项顶替后误报脏。
-      const touched = imDirtyFields.has(`${kind}:${fieldName}`)
-        || ((fieldName === 'app_secret' || fieldName === 'bot_token') && Boolean(current));
-      if (!touched) continue;
-      if (current !== imSavedFieldValue(kind, fieldName)) dirty = true;
-      else imDirtyFields.delete(`${kind}:${fieldName}`);
+  function imIsFormDirty(key) {
+    const values = imCollectValues(key);
+    const fields = imInstanceFields[imFindInstance(key)?.type] || imInstanceFields.defaults;
+    for (const fieldName of fields) {
+      if (!imDirtyFields.has(`${key}:${fieldName}`) && !(fieldName === 'app_secret' || fieldName === 'bot_token') && !(fieldName === 'route_model_custom')) continue;
+      const current = fieldName === 'route_model_custom' ? '' : String(values[fieldName] == null ? '' : values[fieldName]).trim();
+      const saved = fieldName === 'route_model_custom' ? '' : imSavedFieldValue(key, fieldName);
+      if (current !== saved) return true;
     }
-    return dirty;
+    return [...imClearFlags.keys()].some(flag => flag.startsWith(`${key}:`));
   }
-
-  // 收集所有存在未保存改动的表单，供保存栏与批量保存使用。
   function getImDirtyItems() {
-    const items = [];
-    for (const kind of imFormKinds) {
-      if (!imIsFormDirty(kind)) continue;
-      items.push({ kind, label: imFormLabels[kind], form: imQuery(`form[data-im-form="${kind}"]`) });
-    }
-    return items;
+    const keys = [...imInstances().map(item => String(item.id)), 'defaults'];
+    return keys.filter(key => imIsFormDirty(key)).map(key => ({ kind: key, key, label: key === 'defaults' ? imFormLabels.defaults : `${imFindInstance(key)?.name || imChannelNames[imFindInstance(key)?.type]} · ${imFindInstance(key)?.type === 'wechat' ? '微信' : imChannelNames[imFindInstance(key)?.type]}`, form: key === 'defaults' ? imQuery('form[data-im-form="defaults"]') : imCurrentForm(key) }));
   }
-
-  // 由字段值拼装保存请求体，单表单保存与批量保存共用同一套口径。
-  function imPayloadFromValues(kind, values) {
-    if (kind === 'defaults') {
-      return { defaults: {
-        engine: values.engine || '',
-        workspace_dir: values.workspace_dir || '',
-        permission_mode: values.permission_mode || ''
-      } };
+  function imBuildPatch(key, values) {
+    const patch = {};
+    if (key === 'defaults') {
+      for (const field of imInstanceFields.defaults) if (imDirtyFields.has(`defaults:${field}`) && values[field] !== imSavedFieldValue(key, field)) patch[field] = values[field];
+      return patch;
     }
-    const channel = imChannel(kind);
-    const patch = {
-      push_enabled: channel.push_enabled !== false,
-      chat_enabled: channel.chat_enabled !== false,
-      allow_users: imParseUsers(values.allow_users),
-      push_target: values.push_target || ''
-    };
-    if (kind === 'wechat') {
-      patch.base_url = values.base_url || '';
-    } else if (kind === 'feishu') {
-      patch.domain = values.domain === 'lark' ? 'lark' : 'feishu';
-      patch.app_id = values.app_id || '';
-      patch.push_target_type = values.push_target_type === 'chat_id' ? 'chat_id' : 'open_id';
-      const secret = values.app_secret || '';
-      if (secret) patch.app_secret = secret;
-      else if (imClearFlags.feishuSecret) patch.clear_secret = true;
-    } else if (kind === 'telegram') {
-      patch.proxy_url = values.proxy_url || '';
-      const token = values.bot_token || '';
-      if (token) patch.bot_token = token;
-      else if (imClearFlags.telegramToken) patch.clear_token = true;
+    const instance = imFindInstance(key), route = {};
+    for (const field of imInstanceFields[instance.type]) {
+      if (field === 'app_secret' || field === 'bot_token') {
+        if (values[field]) patch[field] = values[field];
+        else if (imClearFlags.has(`${key}:${field}`)) patch[instance.type === 'feishu' ? 'clear_secret' : 'clear_token'] = true;
+        continue;
+      }
+      if (!imDirtyFields.has(`${key}:${field}`) || values[field] === imSavedFieldValue(key, field)) continue;
+      if (field.startsWith('route_')) route[field.slice(6)] = values[field];
+      else patch[field] = field === 'allow_users' ? imParseUsers(values[field]) : values[field];
     }
-    return { [kind]: patch };
+    if (imDirtyFields.has(`${key}:route_model_custom`) && !imDirtyFields.has(`${key}:route_model`)) route.model = String(values.route_model || '').trim();
+    if (Object.keys(route).length) patch.route_defaults = route;
+    return patch;
   }
-
-  function imChannelPatch(form, channel) {
-    const values = {};
-    for (const fieldName of imFormFields[channel] || []) values[fieldName] = imFormValue(form, fieldName);
-    // 只取内层对象，提交处统一包装为 { [channel]: patch }，避免双层嵌套。
-    return imPayloadFromValues(channel, values)[channel];
-  }
-
-  // 批量保存全部脏表单；任一失败立即停止并保留其余草稿。
-  async function saveAllDirtyImForms({ skipRefresh = false } = {}) {
-    // 先落盘当前输入，保证非活动通道也能读到最新草稿。
-    imCaptureTransientState();
-    const items = getImDirtyItems();
-    if (!items.length) {
-      if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
+  async function imSaveInstance(key, values) {
+    const patch = imBuildPatch(key, values);
+    if (!Object.keys(patch).length) return true;
+    // 全局默认路由始终走配置接口，与实例更新接口严格分离。
+    if (key === 'defaults') {
+      const result = imCheckResponse(await imPost('/api/im/config', { defaults: patch }), '保存失败');
+      imApplyConfig(result.config || result);
+      imResetTransient(key);
       return true;
     }
-    for (const item of items) {
-      try {
-        const patch = imPayloadFromValues(item.kind, imCollectValues(item.kind));
-        const config = imCheckResponse(await imPost('/api/im/config', patch), '保存失败');
-        imResetTransient(item.kind);
-        imChannelsData = config;
-        imChannelsLoaded = true;
-      } catch (error) {
-        const message = imErrorMessage(error);
-        setImActionNotice(message, true);
-        imToast(message);
-        return false;
-      }
+    const instance = imFindInstance(key);
+    if (!imConfig().multi_instance) {
+      const legacy = { ...patch }; delete legacy.route_defaults;
+      const result = imCheckResponse(await imPost('/api/im/config', { [instance.type]: legacy, ...(patch.route_defaults ? { defaults: patch.route_defaults } : {}) }), '保存失败');
+      imChannelsData = imMergeServerConfig(result.config || result);
+    } else {
+      const result = imCheckResponse(await imPatch(imInstancePath(key), imVersioned(patch)), '保存失败');
+      imApplyConfig(result.config || result);
     }
-    setImActionNotice(`已保存 ${items.length} 项改动。`);
+    imResetTransient(key);
+    return true;
+  }
+  async function saveAllDirtyImForms({ skipRefresh = false } = {}) {
+    imCaptureTransientState();
+    const items = getImDirtyItems();
+    for (const item of items) {
+      try { await imSaveInstance(item.kind, imCollectValues(item.kind)); }
+      catch (error) { await imConflictRefresh(error); return false; }
+    }
+    if (items.length) setImActionNotice(`已保存 ${items.length} 项改动。`);
     if (!skipRefresh) refreshImChannelsBlock();
     else if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
     return true;
   }
-
-  // 放弃全部未保存改动，按已保存配置重新渲染并同步保存栏。
-  function discardImChanges() {
-    imResetTransient();
-    refreshImChannelsBlock();
-    if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
-  }
-
+  function discardImChanges() { imResetTransient(); refreshImChannelsBlock(); if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar(); }
+  // 保留调用方按布尔语义查询未保存状态的兼容入口。
+  function hasUnsavedImChanges() { return getImDirtyItems().length > 0; }
   async function handleImChannelsSubmit(form) {
     if (!form || !form.matches?.('form[data-im-form]')) return false;
-    const kind = form.dataset.imForm;
-    if (!['defaults', ...imChannelOrder].includes(kind)) return false;
-    const button = form.querySelector('[data-im-submit]') || form.querySelector('[type="submit"]');
-    const patch = kind === 'defaults' ? imDefaultPatch(form) : { [kind]: imChannelPatch(form, kind) };
-    const result = await runImChannelAction(button, '保存中…', async () => {
-      const config = imCheckResponse(await imPost('/api/im/config', patch), '保存失败');
-      imResetTransient(kind);
-      imApplyConfig(config);
-      return config;
-    }, kind === 'defaults' ? '默认路由已保存。' : `${imChannelNames[kind]}配置已保存。`);
+    const key = form.dataset.imForm, button = form.querySelector('[data-im-submit]') || form.querySelector('[type="submit"]');
+    const result = await runImChannelAction(button, '保存中…', async () => { await imSaveInstance(key, imCollectValues(key)); return { ok: true }; }, key === 'defaults' ? '全局默认已保存。' : '此实例配置已保存。');
     if (!result) return false;
     if (typeof markSettingsSavedFlash === 'function') markSettingsSavedFlash('已保存');
     if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
     return true;
   }
 
+  function imSyncRouteControls(form, instance) {
+    if (!form) return;
+    const engine = form.elements.route_engine?.value || 'auto';
+    const model = form.elements.route_model, custom = form.elements.route_model_custom;
+    const models = imModelOptions(engine), route = instance?.route_defaults || {};
+    if (model) {
+      const current = custom && String(custom.value || '').trim() ? String(custom.value).trim() : String(model.value || route.model || '');
+      model.innerHTML = imOptions(models, current, '跟随引擎默认模型');
+    }
+    const account = form.elements.route_account;
+    if (account) {
+      account.innerHTML = imOptions(imAccountOptions(engine), account.value || route.account, '自动选择');
+      account.disabled = form.elements.route_account_mode?.value !== 'fixed';
+    }
+    const permission = form.elements.route_permission_mode?.value, tip = form.querySelector('[data-im-permission-tip]');
+    if (tip) tip.hidden = permission !== 'auto';
+  }
   async function handleImQrStart(button) {
     if (imBusyKey === 'qr-start') return;
-    stopImQrTimer();
-    imBusyKey = 'qr-start';
-    const form = imCurrentForm('wechat');
-    const baseUrl = form ? imFormValue(form, 'base_url') : imChannel('wechat').base_url;
+    const instance = imActive(); if (!instance || instance.type !== 'wechat') return;
+    imBusyKey = 'qr-start'; stopImQrTimer();
     return runImChannelAction(button, '正在获取二维码…', async () => {
-      const result = imCheckResponse(await imPost('/api/im/wechat/qr/start', baseUrl ? { base_url: baseUrl } : {}), '二维码获取失败');
+      const form = imCurrentForm(instance.id), baseUrl = form ? imFormValue(form, 'base_url') : instance.base_url;
+      const result = imCheckResponse(imConfig().multi_instance ? await imPost(imInstancePath(instance.id, '/wechat/qr/start'), baseUrl ? { base_url: baseUrl } : {}) : await imPost('/api/im/wechat/qr/start', baseUrl ? { base_url: baseUrl } : {}), '二维码获取失败');
       const generation = ++imQrGeneration;
-      imQrState = { id: String(result.qr_id || ''), svg: String(result.qrcode_svg || ''), status: result.status || 'wait', message: result.message || '', startedAt: Date.now() };
+      imQrState = { id: String(result.qr_id || ''), instanceId: instance.id, svg: String(result.qrcode_svg || ''), status: result.status || 'wait', message: result.message || '', startedAt: Date.now() };
       if (!imQrState.id) throw new Error('二维码标识缺失，请重试');
       refreshImChannelsBlock();
-      setImActionNotice('请使用个人微信扫码，并在手机上确认登录。');
-      if (imQrState.status === 'confirmed') handleImQrConfirmed(null);
-      else scheduleImQrPoll(generation);
+      if (imQrState.status === 'confirmed') handleImQrConfirmed(result.config); else scheduleImQrPoll(generation);
       return result;
     }, false).finally(() => { imBusyKey = ''; });
   }
-
-  function stopImPairTimer() {
-    if (imPairTimer !== null) clearInterval(imPairTimer);
-    imPairTimer = null;
-  }
-
-  function stopImQrTimer() {
-    imQrGeneration++;
-    if (imQrTimer !== null) clearTimeout(imQrTimer);
-    imQrTimer = null;
-  }
-
-  function stopImQrPolling() {
-    stopImQrTimer();
-    stopImPairTimer();
-    imQrState = null;
-  }
-
+  function stopImQrTimer() { imQrGeneration++; if (imQrTimer !== null) clearTimeout(imQrTimer); imQrTimer = null; }
+  // 主动取消、退出或超时才销毁二维码；切后台只暂停定时器并保留 qr_id。
+  function stopImQrPolling() { stopImQrTimer(); stopImPairTimer(); imQrState = null; imQrInFlight = false; }
+  function pauseImQrPolling() { stopImQrTimer(); stopImPairTimer(); stopImStatusTimer(); }
   function scheduleImQrPoll(generation) {
-    if (generation !== imQrGeneration || !imQrState) return;
+    if (generation !== imQrGeneration || !imQrState || imPageHidden()) return;
     if (imQrTimer !== null) clearTimeout(imQrTimer);
     imQrTimer = setTimeout(() => { void pollImQrStatus(generation); }, imQrIntervalMs);
   }
-
   function handleImQrConfirmed(config) {
-    const message = imQrState?.message || '微信登录已确认。';
-    imQrState = null;
-    stopImQrTimer();
-    if (config && config.channels) {
-      imResetTransient('wechat');
-      imApplyConfig(config);
-    }
+    const message = imQrState?.message || '微信登录已确认。', instanceId = imQrState?.instanceId;
+    imQrState = null; stopImQrTimer();
+    if (config) { imResetTransient(instanceId); imApplyConfig(config); }
     else refreshImChannelsBlock();
-    setImActionNotice(message || '微信登录已确认。');
-    imToast(message || '微信登录已确认。');
+    setImActionNotice(message || '微信登录已确认。'); imToast(message || '微信登录已确认。');
   }
-
   async function pollImQrStatus(generation) {
     if (generation !== imQrGeneration || !imQrState || imQrInFlight) return;
-    if (typeof document !== 'undefined' && document.hidden) { stopImQrPolling(); return; }
-    const block = imQuery('#imChannelsBlock');
-    if (!block) { stopImQrPolling(); return; }
-    const overlay = imQuery('#sheetOverlay');
-    if (overlay && overlay.hidden) { stopImQrPolling(); return; }
+    if (imPageHidden() || !imSettingsVisible()) { pauseImQrPolling(); return; }
     if (Date.now() - imQrState.startedAt > imQrMaxWaitMs) {
-      imQrState.message = '二维码已超时，请重新扫码。';
-      imQrState = null;
-      stopImQrTimer();
-      refreshImChannelsBlock();
-      setImActionNotice('二维码已超时，请重新扫码。', true);
-      return;
+      const message = '二维码已超时，请重新扫码。'; imQrState = null; stopImQrTimer(); refreshImChannelsBlock(); setImActionNotice(message, true); return;
     }
-    const qrId = imQrState.id;
-    imQrInFlight = true;
+    const qrId = imQrState.id, instanceId = imQrState.instanceId; imQrInFlight = true;
     try {
-      const result = imCheckResponse(await imFetch(`/api/im/wechat/qr/status?qr_id=${encodeURIComponent(qrId)}`, { silent: true }), '登录状态读取失败');
+      const result = imCheckResponse(await imFetch(imConfig().multi_instance ? `${imInstancePath(instanceId, '/wechat/qr/status')}?qr_id=${encodeURIComponent(qrId)}` : `/api/im/wechat/qr/status?qr_id=${encodeURIComponent(qrId)}`, { silent: true }), '登录状态读取失败');
       if (generation !== imQrGeneration || !imQrState || imQrState.id !== qrId) return;
       if (result.qr_id && String(result.qr_id) !== qrId) return;
-      imQrState.status = String(result.status || 'wait');
-      imQrState.message = String(result.message || '');
-      if (result.config && result.config.channels) imChannelsData = result.config;
-      if (imQrState.status === 'confirmed') {
-        handleImQrConfirmed(result.config);
-        return;
-      }
-      if (imQrState.status === 'expired') {
-        imQrState = null;
-        stopImQrTimer();
-        refreshImChannelsBlock();
-        setImActionNotice(result.message || '二维码已过期，请重新扫码。', true);
-        return;
-      }
-      const hint = imQuery('[data-im-qr-hint]');
-      if (hint) hint.textContent = result.message || (imQrState.status === 'scaned' ? '已扫码，请在手机上确认登录。' : '请使用个人微信扫码，并在手机上确认登录。');
+      imQrState.status = String(result.status || 'wait'); imQrState.message = String(result.message || '');
+      if (result.config) imChannelsData = imMergeServerConfig(result.config);
+      if (imQrState.status === 'confirmed') { handleImQrConfirmed(result.config); return; }
+      if (imQrState.status === 'expired') { imQrState = null; stopImQrTimer(); refreshImChannelsBlock(); setImActionNotice(result.message || '二维码已过期，请重新扫码。', true); return; }
+      const hint = imQuery('[data-im-qr-hint]'); if (hint) hint.textContent = result.message || '请使用个人微信扫码，并在手机上确认登录。';
       scheduleImQrPoll(generation);
     } catch (error) {
       if (generation !== imQrGeneration || !imQrState) return;
-      setImActionNotice(imErrorMessage(error), true);
-      scheduleImQrPoll(generation);
-    } finally {
-      imQrInFlight = false;
-    }
+      setImActionNotice(imErrorMessage(error), true); scheduleImQrPoll(generation);
+    } finally { imQrInFlight = false; }
   }
-
   async function handleImLogout(button) {
-    stopImQrTimer();
-    imQrState = null;
+    const instance = imActive(); if (!instance || instance.type !== 'wechat') return;
+    stopImQrTimer(); imQrState = null;
     return runImChannelAction(button, '退出中…', async () => {
-      const config = imCheckResponse(await imPost('/api/im/wechat/logout', {}), '退出登录失败');
-      imResetTransient('wechat');
-      imApplyConfig(config);
-      return config;
-    }, '个人微信已退出登录。');
+      const result = imCheckResponse(imConfig().multi_instance ? await imPost(imInstancePath(instance.id, '/wechat/logout'), { clear_bindings: true }) : await imPost('/api/im/wechat/logout', {}), '退出登录失败');
+      imResetTransient(instance.id); imApplyConfig(result.config || result); return result;
+    }, '此微信实例已退出登录。');
   }
-
+  async function handleImAddInstance(button) {
+    const type = button.dataset.imChannel; if (!imChannelOrder.includes(type) || imBusyKey === 'add') return;
+    imBusyKey = 'add';
+    return runImChannelAction(button, '新增中…', async () => {
+      const defaults = imConfig().defaults;
+      const result = imCheckResponse(await imPost('/api/im/instances', { type, name: `${imChannelNames[type]} ${imInstances().filter(item => item.type === type).length + 1}`, push_scope: 'bound_only', route_defaults: { ...defaults } }), '新增实例失败');
+      imApplyConfig(result.config || { ...imConfig(), instances: [...imInstances(), result.instance] });
+      imActiveInstance = String(result.instance?.id || imInstances().at(-1)?.id || '');
+      refreshImChannelsBlock(); return result;
+    }, '实例已新增，请完成独立配置。').finally(() => { imBusyKey = ''; });
+  }
+  async function handleImDeleteInstance(button) {
+    const instance = imActive(); if (!instance) return;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(`确定删除“${instance.name || imChannelNames[instance.type]}”？此操作不可撤销。`)) return;
+    return runImChannelAction(button, '删除中…', async () => {
+      const result = imCheckResponse(imConfig().multi_instance ? await imDelete(imInstancePath(instance.id)) : await imPost('/api/im/config', { [instance.type]: { enabled: false } }), '删除实例失败');
+      imResetTransient(instance.id); imApplyConfig(result.config || result); imActiveInstance = imInstances()[0]?.id || ''; refreshImChannelsBlock(); return result;
+    }, '实例已删除。');
+  }
   function handleImChannelTab(button) {
-    const channel = String(button.dataset.imTab || '');
-    if (!imChannelOrder.includes(channel) || channel === imActiveChannel) return;
-    // 切换前先落盘当前草稿与折叠态，再重绘目标通道。
-    imCaptureTransientState();
-    imActiveChannel = channel;
-    refreshImChannelsBlock();
+    const id = String(button.dataset.imTab || '');
+    if (!imFindInstance(id) || id === imActive()?.id) return;
+    imCaptureTransientState(); imActiveInstance = id; refreshImChannelsBlock();
     if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
   }
-
   function handleImDomainPick(button) {
-    const form = button.closest?.('form[data-im-form="feishu"]');
-    if (!form) return;
+    const form = button.closest?.('form[data-im-form]'), instance = imFindInstance(form?.dataset.imForm);
+    if (!instance || instance.type !== 'feishu') return;
     const domain = button.dataset.imDomain === 'lark' ? 'lark' : 'feishu';
-    const field = form.elements.domain;
-    if (field) field.value = domain;
-    imDirtyFields.add('feishu:domain');
-    const draft = imDraftStore.get('feishu') || new Map();
-    draft.set('domain', domain);
-    imDraftStore.set('feishu', draft);
-    imSyncDomainSeg(form);
+    if (form.elements.domain) form.elements.domain.value = domain;
+    imDirtyFields.add(`${instance.id}:domain`);
+    for (const node of form.querySelectorAll('[data-im-domain]')) node.setAttribute('aria-pressed', String(node.dataset.imDomain === domain));
     if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
   }
-
+  function handleImScopePick(button) {
+    const form = button.closest?.('form[data-im-form]'), instance = imFindInstance(form?.dataset.imForm);
+    if (!instance || !['bound_only', 'all', 'off'].includes(button.dataset.imScope)) return;
+    if (form.elements.push_scope) form.elements.push_scope.value = button.dataset.imScope;
+    imDirtyFields.add(`${instance.id}:push_scope`);
+    for (const node of form.querySelectorAll('[data-im-scope]')) node.setAttribute('aria-pressed', String(node.dataset.imScope === button.dataset.imScope));
+    if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
+  }
   async function handleImChannelsClick(button) {
     if (!button || button.disabled || !button.closest?.('#imChannelsBlock')) return;
     if (button.dataset.imTab !== undefined) return handleImChannelTab(button);
     if (button.dataset.imDomain !== undefined) return handleImDomainPick(button);
+    if (button.dataset.imScope !== undefined) return handleImScopePick(button);
     if (button.dataset.imToggle) return handleImChannelsToggle(button);
-    const action = button.dataset.imAction;
-    if (!action) return;
+    const action = button.dataset.imAction; if (!action) return;
+    if (action === 'add') return handleImAddInstance(button);
+    if (action === 'scope') return handleImScopePick(button);
+    if (action === 'delete') return handleImDeleteInstance(button);
     if (action === 'generate-pair') return handleImPairCode(button);
     if (action === 'copy-pair') return copyImPairCode(button);
     if (action === 'test') return handleImTest(button);
     if (action === 'verify') return handleImVerify(button);
     if (action === 'clear-secret') return handleImClearSecret(button);
     if (action === 'qr-start') return handleImQrStart(button);
-    if (action === 'qr-cancel') {
-      stopImQrTimer();
-      imQrState = null;
-      refreshImChannelsBlock();
-      setImActionNotice('已取消扫码。');
-      return;
-    }
+    if (action === 'qr-cancel') { stopImQrPolling(); refreshImChannelsBlock(); setImActionNotice('已取消扫码。'); return; }
     if (action === 'logout') return handleImLogout(button);
     if (action === 'refresh') {
-      return runImChannelAction(button, '刷新中…', async () => {
-        const config = await loadImChannelsData(true);
-        return config;
-      }, '通道状态已刷新。');
+      if (getImDirtyItems().length && typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm('刷新会丢弃未保存草稿，确定继续吗？')) { setImActionNotice('已取消刷新，未保存草稿已保留。'); return; }
+      return runImChannelAction(button, '刷新中…', async () => loadImChannelsData(true), '通道状态已刷新。');
     }
   }
-
-  // 记录脏字段；输入新密钥后取消“保存即清除”标记。事件层可委托调用此函数。
   function handleImChannelsChange(field) {
-    const form = field?.form;
-    const name = field?.name;
-    if (!form || !form.dataset?.imForm || !name) return;
-    const kind = form.dataset.imForm;
-    imDirtyFields.add(`${kind}:${name}`);
-    if (name === 'app_secret' || name === 'bot_token') {
-      const hasValue = Boolean(String(field.value || '').trim());
-      if (hasValue) {
-        if (kind === 'feishu') imClearFlags.feishuSecret = false;
-        else if (kind === 'telegram') imClearFlags.telegramToken = false;
-      }
-      imApplyClearState(form);
-      if (hasValue) field.placeholder = '';
+    const form = field?.form, name = field?.name, key = form?.dataset?.imForm;
+    if (!key || !name) return;
+    imDirtyFields.add(`${key}:${name}`);
+    const instance = imFindInstance(key);
+    if (name === 'route_model_custom' && String(field.value || '').trim()) {
+      const select = form.elements.route_model; if (select) select.value = '';
+      imDirtyFields.add(`${key}:route_model`);
     }
+    if (name === 'route_model') {
+      const custom = form.elements.route_model_custom;
+      if (custom) custom.value = '';
+      imDirtyFields.delete(`${key}:route_model_custom`);
+      const stored = imDraftStore.get(key);
+      if (stored) {
+        stored.delete('route_model_custom');
+        if (!stored.size) imDraftStore.delete(key);
+      }
+    }
+    if (name === 'app_secret' || name === 'bot_token') imClearFlags.delete(`${key}:${name}`);
+    if (instance && ['route_engine', 'route_model', 'route_account_mode', 'route_permission_mode'].includes(name)) imSyncRouteControls(form, instance);
     if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
   }
-
-  // 只监听一次可见性变化；切到后台即停轮询，回前台由用户手动重新扫码。
+  // 兼容事件层旧入口名，输入与变更共用同一套草稿记录逻辑。
+  function handleImChannelsInput(field) { handleImChannelsChange(field); }
+  function resumeImPolling() {
+    if (imPageHidden()) return;
+    imSyncPairTimer(); imSyncStatusTimer();
+    if (imQrState) scheduleImQrPoll(imQrGeneration);
+  }
+  // 页面可见性统一驱动状态轮询与二维码暂停/恢复，不销毁 qr_id。
   function bindImChannelsLifecycle() {
     if (imLifecycleBound || typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return;
     imLifecycleBound = true;
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) stopImQrPolling();
-    });
+    document.addEventListener('visibilitychange', () => { if (imPageHidden()) pauseImQrPolling(); else resumeImPolling(); });
+    // 关闭设置不会触发 visibilitychange，补一次轻量检查以立即停止空闲定时器。
+    document.addEventListener('click', () => { setTimeout(() => { if (imPageHidden()) pauseImQrPolling(); }, 0); }, true);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('focus', resumeImPolling);
   }
-
   bindImChannelsLifecycle();

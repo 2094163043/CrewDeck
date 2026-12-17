@@ -35,11 +35,11 @@ function initUxEnhancements() {
     const style = document.createElement('style');
     style.id = STYLE_ID;
     style.textContent = `
-.ux-palette-mask{position:fixed;inset:0;z-index:9998;background:rgba(10,12,18,.48);display:flex;align-items:flex-start;justify-content:center;padding-top:12vh}
-.ux-palette{width:min(620px,92vw);max-height:66vh;display:flex;flex-direction:column;background:var(--bg,#fff);color:var(--ink,#111);border:1px solid var(--line,#e5e7eb);border-radius:18px;box-shadow:0 24px 60px rgba(0,0,0,.28);overflow:hidden;transform-origin:50% 0;animation:uxPaletteIn .28s cubic-bezier(.22,1,.36,1) both}
+.ux-palette-mask{box-sizing:border-box;position:fixed;inset:var(--visual-top,0px) 0 auto;z-index:9998;height:var(--visual-height,100dvh);background:rgba(10,12,18,.48);display:flex;align-items:flex-start;justify-content:center;padding-top:min(12vh,calc(var(--visual-height,100dvh) * .12));padding-bottom:env(safe-area-inset-bottom)}
+.ux-palette{box-sizing:border-box;width:min(620px,92vw);max-height:min(66vh,calc(var(--visual-height,100dvh) - min(12vh,calc(var(--visual-height,100dvh) * .12)) - 12px - env(safe-area-inset-bottom)));display:flex;flex-direction:column;min-height:0;background:var(--bg,#fff);color:var(--ink,#111);border:1px solid var(--line,#e5e7eb);border-radius:18px;box-shadow:0 24px 60px rgba(0,0,0,.28);overflow:hidden;transform-origin:50% 0;animation:uxPaletteIn .28s cubic-bezier(.22,1,.36,1) both}
 @keyframes uxPaletteIn{from{opacity:0;transform:scale(.97) translateY(-8px)}to{opacity:1;transform:scale(1) translateY(0)}}
 .ux-palette-inp{width:100%;border:0;outline:0;background:transparent;color:inherit;font-size:16px;padding:15px 16px;border-bottom:1px solid var(--line,#eee)}
-.ux-palette-list{overflow:auto;padding:6px}
+.ux-palette-list{flex:1 1 auto;min-height:0;overflow:auto;padding:6px}
 .ux-palette-group{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3,#8b8f96);padding:8px 10px 4px}
 /* 基础 transition 不含 transform：触屏下完全不依赖缩放动画。 */
 .ux-palette-item{display:flex;gap:10px;align-items:center;padding:9px 10px;border-radius:10px;cursor:pointer;font-size:13.5px;transition:background .18s ease,color .18s ease}
@@ -54,7 +54,8 @@ function initUxEnhancements() {
   :where(:root:not(.is-apple-touch)) .ux-palette-item:active{transform:scale(.985)}
 }
 .ux-palette-item.is-on{background:rgba(80,120,255,.14);color:var(--accent,#4169e1)}
-.ux-palette-item .ux-palette-hint{margin-left:auto;font-size:11px;color:var(--ink-3,#8b8f96);max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ux-palette-item .ux-palette-label{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+.ux-palette-item .ux-palette-hint{flex:0 1 auto;min-width:0;margin-left:auto;font-size:11px;color:var(--ink-3,#8b8f96);max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ux-palette-empty{padding:18px 12px;font-size:13px;color:var(--ink-3,#8b8f96)}
 .ux-undo-toast{position:fixed;left:50%;bottom:max(26px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:9999;display:flex;align-items:center;gap:14px;padding:12px 12px 12px 18px;border:1px solid rgba(255,255,255,.14);border-radius:999px;background:#171a21;color:#f8fafc;font-size:13px;line-height:1.2;box-shadow:0 12px 36px rgba(0,0,0,.34);overflow:hidden;animation:uxToastIn .38s cubic-bezier(.34,1.45,.64,1) both}
 .ux-undo-toast>span{white-space:nowrap}
@@ -169,6 +170,7 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
         row.className = 'ux-palette-item';
         row.setAttribute('role', 'option');
         const label = document.createElement('span');
+        label.className = 'ux-palette-label';
         label.textContent = item.label;
         const hint = document.createElement('span');
         hint.className = 'ux-palette-hint';
@@ -521,6 +523,8 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
     let veil = null;
 
     const hasFiles = (e) => {
+      // 接力弹窗自行接管文件交互，全局落区不得把文件排进主输入框。
+      if (document.querySelector('.wr-modal-mask')) return false;
       const dt = e && e.dataTransfer;
       if (!dt) return false;
       const types = dt.types ? Array.from(dt.types) : [];
@@ -548,7 +552,8 @@ html.mc-paused .ux-palette,html.mc-paused .ux-undo-toast{animation:none}
 
     window.addEventListener('dragover', (e) => {
       if (!hasFiles(e)) return;
-      // 阻止浏览器默认的“打开文件”行为，drop 才能落在对话区。
+      // 弹窗打开时让出事件与默认行为，弹窗自己的 drop 处理器负责接收。
+      if (document.querySelector('.wr-modal-mask')) return false;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
       showVeil();

@@ -168,7 +168,8 @@ def test_push_hub_reminder_settings_validation_and_clamp(db):
     hub = PushHubManager(db)
     # 越界值夹紧：长任务 5..240，待回答催办 0..120。
     settings = hub.update_reminder_settings({'long_task_threshold_min': 999, 'question_timeout_min': -5})
-    assert settings == {'long_task_threshold_min': 240, 'question_timeout_min': 0}
+    assert settings == {'long_task_threshold_min': 240, 'question_timeout_min': 0,
+                        'question_repeat_min': 0}
     assert hub.update_reminder_settings({'long_task_threshold_min': 2})['long_task_threshold_min'] == 5
     with pytest.raises(ValueError):
         hub.update_reminder_settings({'long_task_threshold_min': 'many'})
@@ -177,7 +178,8 @@ def test_push_hub_reminder_settings_validation_and_clamp(db):
     with pytest.raises(ValueError):
         hub.update_reminder_settings('bad')
     # 持久化后读取仍保持钳位结果。
-    assert hub.get_reminder_settings() == {'long_task_threshold_min': 5, 'question_timeout_min': 0}
+    assert hub.get_reminder_settings() == {'long_task_threshold_min': 5, 'question_timeout_min': 0,
+                                           'question_repeat_min': 0}
 
 
 # ===================== 巡检：运行中长任务 =====================
@@ -201,6 +203,7 @@ def test_running_over_30min_pushes_once_not_repeated(db, runner, requests):
     assert len(requests) == 1
     payload = json.loads(requests[0].content)
     assert payload['event_type'] == 'remind' and payload['status'] == 'running'
+    assert payload['thread_id'] == tid and payload['scope'] == 'cloud'
     assert payload['title'].startswith('长任务已运行 31 分钟：重构推送引擎')
     assert payload['dedup_token'] == f'remind:long:{tid}:{mid}'
     # 落库水位指向当前流式消息。
@@ -263,6 +266,8 @@ def test_turn_finished_over_threshold_pushes_summary(db, runner, requests):
     assert len(requests) == 1
     body = json.loads(requests[0].content)
     assert body['event_type'] == 'remind' and body['status'] == 'done'
+    assert body['thread_id'] == tid and body['scope'] == 'cloud'
+    assert body['thread_title'] == '重构推送引擎'
     assert body['title'] == f'任务已完成：重构推送引擎'
     assert body['dedup_token'] == f'remind:done:{tid}:{mid}:done'
     assert '耗时约 40 分钟' in body['body']
@@ -321,6 +326,9 @@ def test_pending_question_timeout_notifies_once(db, runner, requests):
     assert len(requests) == 1
     payload = json.loads(requests[0].content)
     assert payload['event_type'] == 'remind' and payload['status'] == 'awaiting_input'
+    assert payload['thread_id'] == tid and payload['scope'] == 'cloud'
+    assert payload['question_id'] == 'qreq_1'
+    assert payload['questions'] == item['question']['questions']
     assert payload['dedup_token'] == f'remind:q:{tid}:qreq_1'
     assert '灰度发布' in payload['body'] and '全量发布' in payload['body']
     assert db.get_thread_reminder(tid)['last_question_notified_key'] == 'qreq_1'
@@ -456,7 +464,8 @@ def test_thread_reminder_routes_crud_and_404(db, requests):
         assert data['ok'] is True and data['thread_id'] == tid
         assert data['reminder'] == {'push_when_done': False, 'long_task_threshold_min': 0,
                                     'question_timeout_min': 0}
-        assert data['global'] == {'long_task_threshold_min': 30, 'question_timeout_min': 10}
+        assert data['global'] == {'long_task_threshold_min': 30, 'question_timeout_min': 10,
+                                  'question_repeat_min': 0}
         # POST 更新三项配置并返回最新状态。
         response = client.post(f'/api/threads/{tid}/reminder', json={
             'push_when_done': True, 'long_task_threshold_min': 45, 'question_timeout_min': 15})
@@ -484,7 +493,8 @@ def test_global_settings_routes_crud(db):
     app = make_app(db, hub)
     with TestClient(app) as client:
         assert client.get('/api/reminders/settings').json() == {
-            'ok': True, 'long_task_threshold_min': 30, 'question_timeout_min': 10}
+            'ok': True, 'long_task_threshold_min': 30, 'question_timeout_min': 10,
+            'question_repeat_min': 0}
         data = client.post('/api/reminders/settings',
                            json={'long_task_threshold_min': 60, 'question_timeout_min': 5}).json()
         assert data['long_task_threshold_min'] == 60 and data['question_timeout_min'] == 5
@@ -502,3 +512,145 @@ def test_settings_routes_503_without_hub(db):
     with TestClient(app) as client:
         assert client.get('/api/reminders/settings').status_code == 503
         assert client.post('/api/reminders/settings', json={}).status_code == 503
+
+
+def test_zombie_running_thread_without_live_lease_is_skipped(db, runner, requests):
+    hub = webhook_hub(db, requests)
+    service = LongTaskReminderService(db, runner, hub, slot='single')
+    tid, _ = make_running_thread(db, started_min_ago=90)
+    # 数据库残留 running，但 runner 不活跃且没有租约。
+    assert asyncio.run(_tick(service, hub)) == 0
+    assert requests == []
+    # 过期租约同样不算活跃。
+    db.upsert_run_lease(tid, updated_at=time.time() - 3600)
+    assert asyncio.run(_tick(service, hub)) == 0
+    assert requests == []
+
+
+def test_running_thread_with_live_lease_is_reminded(db, runner, requests):
+    hub = webhook_hub(db, requests)
+    service = LongTaskReminderService(db, runner, hub, slot='single')
+    tid, _ = make_running_thread(db, started_min_ago=45)
+    db.upsert_run_lease(tid)
+    assert asyncio.run(_tick(service, hub)) == 1
+    payload = json.loads(requests[0].content)
+    assert payload['thread_id'] == tid and payload['scope'] == 'cloud'
+
+
+def test_pending_questions_merge_runner_subagent_and_control_sources(db, runner, requests):
+    hub = webhook_hub(db, requests)
+    service = LongTaskReminderService(db, runner, hub, slot='single')
+    child = _pending_question(15, 'q-child')
+    parent = _pending_question(15, 'q-parent')
+    child_tid, _ = make_running_thread(db, with_streaming=False)
+    parent_tid, _ = make_running_thread(db, with_streaming=False)
+    child['thread_id'] = child_tid
+    parent['thread_id'] = parent_tid
+    runner._controls = {parent_tid: FakeControl(parent['question'])}
+    runner.get_pending_questions_map = lambda: {child_tid: child['question']}
+    assert asyncio.run(_tick(service, hub)) == 2
+    payloads = [json.loads(request.content) for request in requests]
+    assert {payload['question_id'] for payload in payloads} == {'q-child', 'q-parent'}
+    assert all(payload['scope'] == 'cloud' and payload['thread_id'] for payload in payloads)
+
+
+def test_question_lookup_tid_overrides_fallback_without_duplicates(db, runner, requests):
+    hub = webhook_hub(db, requests)
+    tid, _ = make_running_thread(db, with_streaming=False)
+    item = _pending_question(15, 'q-live')
+    item['thread_id'] = tid
+    item['question']['im_instance_id'] = 'wechat-main'
+    item['question']['im_target'] = 'chat-1'
+    runner._controls = {tid: FakeControl(_pending_question(15, 'q-old')['question'])}
+    service = LongTaskReminderService(db, runner, hub, slot='single',
+                                      question_lookup=lambda thread_id: [item])
+    assert asyncio.run(_tick(service, hub)) == 1
+    payload = json.loads(requests[0].content)
+    assert payload['question_id'] == 'q-live'
+    assert payload['im_instance_id'] == 'wechat-main' and payload['im_target'] == 'chat-1'
+
+
+def test_pending_question_repeats_at_interval_at_most_three_times(db, runner, requests):
+    hub = webhook_hub(db, requests)
+    hub.update_reminder_settings({'question_repeat_min': 2})
+    tid, _ = make_running_thread(db, with_streaming=False)
+    item = _pending_question(15, 'q-repeat')
+    item['thread_id'] = tid
+    service = LongTaskReminderService(db, runner, hub, slot='single',
+                                      question_lookup=lambda: [item])
+    opened = time.time()
+    assert asyncio.run(_tick(service, hub, now_ts=opened)) == 1
+    assert asyncio.run(_tick(service, hub, now_ts=opened + 119)) == 0
+    for offset in (120, 240, 360):
+        assert asyncio.run(_tick(service, hub, now_ts=opened + offset)) == 1
+    assert len(requests) == 4  # 首次 + 最多三次温和催办。
+    state = json.loads(db.get_thread_reminder(tid)['last_question_notified_key'])
+    assert state == {'question_id': 'q-repeat', 'count': 4, 'notified_at': opened + 360}
+
+
+def test_watch_flag_consumed_only_after_actual_delivery_success(db, runner, requests):
+    hub = webhook_hub(db, requests)
+    service = LongTaskReminderService(db, runner, hub, slot='single')
+    tid, _ = make_running_thread(db, started_min_ago=1, with_streaming=False)
+    db.set_thread_reminder(tid, push_when_done=True)
+    payload = {'thread_id': tid, 'message_id': 9, 'status': 'done',
+               'content': '完成', 'duration_ms': 60_000}
+
+    async def scenario():
+        assert service.on_turn_finished(payload) is True
+        assert db.get_thread_reminder(tid)['push_when_done'] is True
+        await _flush(hub)
+        assert db.get_thread_reminder(tid)['push_when_done'] is False
+
+    asyncio.run(scenario())
+    assert len(requests) == 1
+
+
+def test_failed_delivery_preserves_watch_flag_for_retry(db, runner, requests):
+    hub = PushHubManager(db, http_client_factory=_client_factory(requests, status=500))
+    hub.update_config({'webhook': {'enabled': True, 'url': WEBHOOK_URL}})
+    service = LongTaskReminderService(db, runner, hub, slot='single')
+    tid, _ = make_running_thread(db, started_min_ago=1, with_streaming=False)
+    db.set_thread_reminder(tid, push_when_done=True)
+    payload = {'thread_id': tid, 'message_id': 9, 'status': 'done',
+               'content': '完成', 'duration_ms': 60_000}
+    assert asyncio.run(_finish(service, hub, payload)) is True
+    assert db.get_thread_reminder(tid)['push_when_done'] is True
+    # 新消息重试且通道恢复后，才消费标记。
+    retry_hub = webhook_hub(db, requests)
+    retry_service = LongTaskReminderService(db, runner, retry_hub, slot='single')
+    payload['message_id'] = 10
+    assert asyncio.run(_finish(retry_service, retry_hub, payload)) is True
+    assert db.get_thread_reminder(tid)['push_when_done'] is False
+
+
+def test_turn_finished_duplicate_suppression_metadata(db, runner, requests):
+    hub = webhook_hub(db, requests)
+    service = LongTaskReminderService(db, runner, hub, slot='single')
+    tid, _ = make_running_thread(db, started_min_ago=40, with_streaming=False)
+    db.set_thread_reminder(tid, push_when_done=True)
+    payload = {'thread_id': tid, 'message_id': 11, 'status': 'done',
+               'duration_ms': 40 * 60_000, 'already_notified_im': True}
+    assert asyncio.run(_finish(service, hub, payload)) is False
+    assert requests == []
+    assert db.get_thread_reminder(tid)['push_when_done'] is False
+    payload['already_notified_im'] = False
+    payload['suppress_im_duplicate'] = True
+    assert asyncio.run(_finish(service, hub, payload)) is False
+    assert requests == []
+
+
+def test_relay_event_has_cloud_direct_link_fields(db, requests):
+    hub = webhook_hub(db, requests)
+    service = LongTaskReminderService(db, None, hub, slot='single')
+    relay = {'id': 'relay-link', 'target_thread_id': 't-target', 'prompt': '继续'}
+
+    async def scenario():
+        assert service.notify_relay_event(relay, phase='triggered', target_title='目标')
+        await _flush(hub)
+
+    asyncio.run(scenario())
+    payload = json.loads(requests[0].content)
+    assert payload['thread_id'] == 't-target' and payload['thread_title'] == '目标'
+    assert payload['scope'] == 'cloud'
+    assert payload['jump_url'].endswith('/#thread=t-target')

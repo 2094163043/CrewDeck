@@ -1,239 +1,267 @@
 <div align="center">
 
-<img src="static/icon-512.png" alt="CrewDeck M4 图标" width="88">
+<img src="static/icon-512.png" alt="CrewDeck 图标" width="88">
 
 # CrewDeck
 
-**v1.2.0 · 主动式多 CLI 编排与跨会话接力工作台**
-
-把原生 AI CLI 组成一支能交付、能验真的班组：中枢主审负责拆单与验收，执行小队并行施工，顾问位处理高门槛分叉，Dot / Muse 主动推进长任务。
+**v1.3.0 · 本地优先的 AI 班组工作台：原生编程 CLI、并行子代理与跨设备控制**
 
 [English](README.md) · **简体中文**
 
+[![版本](https://img.shields.io/badge/version-v1.3.0-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.3.0)
 [![Release](https://img.shields.io/github/v/release/2094163043/CrewDeck?style=flat-square&label=release)](https://github.com/2094163043/CrewDeck/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/2094163043/CrewDeck/total?style=flat-square&logo=github)](https://github.com/2094163043/CrewDeck/releases)
-[![License](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#从源码运行)
+[![下载量](https://img.shields.io/github/downloads/2094163043/CrewDeck/total?style=flat-square&logo=github)](https://github.com/2094163043/CrewDeck/releases)
+[![许可证](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#6-从源码docker-与-systemd-运行)
 
-[下载](#下载六端原生客户端与-webpwa) · [v1.2.0 能力矩阵](#v120-核心能力矩阵) · [Agent 自动配置](#一句话交给-ai-agent-自动配置) · [完整文档](docs/GUIDE_zh_CN.md) · [更新日志](CHANGELOG.md)
+[AI 安装](#ai-setup) · [运行条件](#requirements) · [架构与预览](#architecture) · [v1.3.0](#v130) · [下载](#downloads) · [运行](#run) · [文档](#docs)
 
 </div>
 
+<a id="ai-setup"></a>
+
+## 1. 先交给你的 AI：让 AI 帮用户一键安装与配置
+
+**直接复制发给你的 AI 助手（Claude Code / Codex / Cursor / Antigravity / Pi 等）：**
+
+```text
+请帮我在这台电脑上安装并配置 CrewDeck v1.3.0。
+
+先阅读 CrewDeck 仓库中的 docs/AGENT_START.md 和 docs/WORKFLOW_INTERVIEW.md。
+安装前检查我的操作系统、CPU 架构、核心数、可用内存（运存 RAM）、
+剩余硬盘、Python 3.11+、Git，以及 TCP 端口 18880 是否空闲。
+告诉我哪种安装方案适合这台机器，以及需要多少内存和硬盘。
+
+询问我希望作为个人电脑本机使用，还是部署成 7×24 常在线 Linux 服务器，
+然后推荐一条路线：桌面安装包、源码一键启动脚本、仅 API 渠道的 Docker Compose，
+或 systemd 蓝绿双槽部署。修改配置或执行高风险动作前，先等我明确确认。
+
+完成安装并启动后，验活：
+  curl -fsS http://127.0.0.1:18880/api/health
+  ./bin/crewdeck-subagent --list
+然后引导我登录至少 1 个原生 CLI，或配置 1 个自定义 API 渠道。
+帮助我为 API 渠道设置每日或累计费用限额，并说明仍需我手动完成的
+CLI 登录、HTTPS 或服务器配置步骤。
+```
+
+### 面向 AI 代理的机器可读执行摘要
+
+1. **环境与硬件预检。** 检查操作系统、架构、CPU 核心、内存（运存 RAM）、硬盘余量、Python 3.11+、Git 与端口 `18880`。按[第 2 节](#requirements)的表格判断，不要假设 2 GB 机器可以同时运行本地标题模型和 Playwright。
+2. **安装路径决策树。** 个人桌面优先 `.exe` / `.dmg` / `.AppImage`；需要调用宿主机 CLI 时用 `start.sh` / `start.bat` / `start.command`；仅 API 渠道或容器化工作区可用 Docker Compose；7×24 且需要无感发布时用 systemd 蓝绿双槽。替用户选择前先询问偏好。
+3. **启动与健康检查。** 运行所选安装包或启动脚本，确认 `curl -fsS http://127.0.0.1:18880/api/health` 与 `./bin/crewdeck-subagent --list` 均成功，并按实际输出汇报 PASS/FAIL。
+4. **配置至少 1 个引擎并设费用边界。** 引导用户完成原生 CLI 登录，或添加自定义 OpenAI / Responses / Anthropic API 渠道；为 API 渠道设置每日或累计费用限额。不得臆测订阅、把密钥写进文档，或把配额预测当成账单事实。
+5. **关键避坑。** Docker 镜像默认不含宿主机 CLI、Node.js 或 Chromium；小内存机器默认不启用双本地标题模型与 Playwright；公网部署务必使用 HTTPS 反代并开启密码模式，严禁经 Tailscale Serve、Caddy 或其他代理暴露 `/internal/*` 与 `/__router__/*`。
+
+完整协议见 [`docs/AGENT_START.md`](docs/AGENT_START.md)，内置配置技能见 [`skills/builtin/crewdeck-setup/SKILL.md`](skills/builtin/crewdeck-setup/SKILL.md)。
+
+<a id="requirements"></a>
+
+## 2. 系统运行条件（核心 / 内存运存 / 硬盘 / 环境）
+
+CrewDeck 本身很轻，真正决定资源占用的是同时运行多少引擎、是否启用 Chromium 或本地标题模型，以及仓库规模。下面三档是实用起点，不是人为拔高的最低门槛。
+
+| 档位 | CPU 核心 | 内存（运存 RAM） | 硬盘 | Swap | 适合负载 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **轻量单人 / 最低可运行** | 1–2 核 | **最低 2 GB，推荐 3–4 GB** | **30 GB SSD** | 2 GB | 1 个自定义 API 或 1 个原生 CLI；中小仓库；不开本地标题模型与 Playwright |
+| **推荐日常多引擎并行（主力推荐）** | **4 核** | **8 GB** | **60–80 GB SSD** | 4–8 GB | 2–4 路引擎或子代理并行；可选 1 个轻量本地标题模型；多仓库日常开发 |
+| **高并发多子代理 / 浏览器验收 + 本地模型** | **8–16 核** | **16–32 GB** | **150–250 GB NVMe/SSD** | 8–16 GB | 4–8 路子代理并发；多个 Node/MCP 工具；Playwright/Chromium；双本地标题模型；蓝绿发布；大型仓库 |
+
+四点实用说明：
+
+- **无需 GPU，也无需外置数据库。** CrewDeck 使用本地 SQLite 保存会话、租约、设置、附件元数据与用量账本。
+- **内存（运存）是主要运行开销。** 需要为 Hub 主进程、并发的 Node/CLI/MCP 进程、可选 Chromium、可选本地标题模型，以及蓝绿发布期双槽短暂并存留出余量。
+- **硬盘主要消耗在仓库与工具链。** 工作区与 `node_modules`、已安装 CLI、Chromium、本地模型权重、SQLite/WAL 和有自动上限的附件缓存是大头；备份应放在仓库之外。
+- **软件与网络依赖。** 源码安装必需 Python 3.11+，强烈建议安装 Git；只有从 `static/src/` 重建前端时才需要 Node.js 22+。原生引擎需要可用的 HTTPS 出站或代理；浏览器验收还需要兼容的 Chromium。
+
+<a id="architecture"></a>
+
+## 3. 系统架构与新版界面预览
+
+CrewDeck 由固定 HTTP 入口、本地控制面、原生 CLI 执行层与显式网络出口组成。蓝绿模式下，路由持有 `127.0.0.1:18880`，把新任务切到主槽，同时让已有会话继续留在旧槽直到排空结束。
+
+<img alt="CrewDeck v1.3.0 架构：多端接入、控制面、原生引擎、安全出口与蓝绿路由" src="docs/images/architecture.svg" width="100%">
+
+### 3.1 亮色主工作台
+
+工作区分组、主对话流、并行子代理卡片，以及底栏上下文与出口状态集中在同一视图。
+
+<img alt="CrewDeck 亮色工作台：工作区分组、主对话流与并行子代理卡片" src="docs/images/01-workbench-light.png" width="100%">
+
+### 3.2 暗色模式与子代理详情
+
+暗色模式展示主审子做、子代理详情抽屉的步级轨迹，以及统一 Diff。
+
+<img alt="CrewDeck 暗色模式：子代理详情抽屉与统一 Diff" src="docs/images/02-subagent-drilldown-dark.png" width="100%">
+
+### 3.3 用量账本与配额看板
+
+轻量化本地账本展示 7/30 天趋势、缓存命中率，以及按服务、模型、账号排行。
+
+<img alt="CrewDeck 用量分析：趋势、缓存命中率与服务模型账号排行" src="docs/images/03-usage-analytics.png" width="100%">
+
+### 3.4 设置与安全出口
+
+设置侧栏集中管理多引擎账号池、单账号并发控制与 Fail-Closed 安全出口路由。
+
+<img alt="CrewDeck 设置侧栏：账号池、并发控制与安全出口" src="docs/images/04-settings-exits.png" width="100%">
+
+### 3.5 IM 聊天通道
+
+微信 / 飞书 / Telegram 多实例配置，交互提问可直接推送到聊天中回答。
+
+<img alt="CrewDeck IM 通道：微信、飞书与 Telegram 多实例配置" src="docs/images/05-im-channels.png" width="100%">
+
+### 3.6 手机 PWA
+
+手机端对话与输入区适配，支持安装为 PWA。
+
+<img alt="CrewDeck 手机 PWA 对话与输入区" src="docs/images/06-mobile-pwa.png" width="100%">
+
+### 3.7 六端统一连接页
+
+Windows、macOS、Linux、Android、iOS 与 HarmonyOS 共用的原生客户端连接页。
+
+<img alt="CrewDeck 六端原生客户端统一连接页" src="docs/images/07-client-connect.png" width="100%">
+
+<a id="v130"></a>
+
+## 4. v1.3.0 核心能力与近期更新亮点
+
+v1.3.0 重点提升并行执行可靠性、账号与费用可控性、远程交互体验，并让发布过程不中断正在运行的对话。
+
+| 能力域 | v1.3.0 新增或改进 |
+| :--- | :--- |
+| **多引擎集成 + 公共 ACP 运行时** | 原生 CLI 驱动与通用 ACP 运行时共用流式事件、权限审批、续聊、取消与进程回收；官方 ACP 目录可离线发现并在线刷新。 |
+| **Qoder + WorkBuddy 双站** | Qoder 加入可发现引擎；WorkBuddy 以中国站 / 国际站逻辑引擎接入，共享原生账号存储并支持站点感知路由。 |
+| **主审子做并行 + 单账号并发均衡** | 支持 1/2/4/6/8 路并行执行，配合限定范围写锁与客观验收；账号并发槽位在显式锁号与出口容量约束内均衡分配任务。 |
+| **通用账号 API Key 生命周期 + 429 冷却** | 支持的引擎统一完成账号级 Key 的设置、查看、脱敏与清除；触发限流后进入可见冷却，避免反复冲击同一账号。 |
+| **本机按需单文件取件** | PC 伴随代理可在需要时读取单个白名单文件，不必同步整个磁盘；传输分块，并受工作区与路径规则约束。 |
+| **轻量 SWR 用量账本** | Stale-While-Revalidate（过期数据先返回、后台刷新）提升账本响应速度；失败轮次不计入已完成轮次汇总，跨槽写入会刷新事件流。 |
+| **IM 多实例 + 交互提问直达** | 微信、飞书、Telegram 支持多实例，各自独立配对、路由与运行状态；主线程和子代理提问可直接在聊天中回答。 |
+| **四端 UI + 流式防抖** | 桌面明暗、iPad 与手机布局保持控件可见；流式更新合批渲染，减少重复重绘且不丢失工具或提问状态。 |
+| **蓝绿双槽排空 + 租约恢复** | 路由切槽时不搬迁在跑会话；心跳租约保护运行中任务，启动恢复只回收孤儿或已过期任务。 |
+
+v1.3.0 也保留 v1.x 基础能力：中枢 / 执行 / 顾问分工、`/relay`、`/monitor`、Meta Muse Spaces、长期记忆、动作审批、事件连接器、Dot / Muse 主动管家、六端客户端、本地用量账本与隐私审计门禁。
+
+<a id="downloads"></a>
+
+## 5. 下载六端原生客户端与桌面安装包
+
 <p align="center">
-  <img alt="CrewDeck v1.2.0 架构：六端原生客户端、Agent OS、原生 CLI 与安全出口" src="docs/images/architecture.svg" width="92%">
+  <a href="https://github.com/2094163043/CrewDeck/releases/latest">
+    <img alt="在 GitHub 获取 CrewDeck" src="docs/images/get-it-on-github.svg" width="260">
+  </a>
 </p>
 
-## 为什么是 CrewDeck
+v1.3.0 官方构建位于 [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest)，标签页为 [v1.3.0](https://github.com/2094163043/CrewDeck/releases/tag/v1.3.0)。
 
-CrewDeck 不是又一堆终端窗口，也不是把能力裁到最低公分母的 API 套壳。它直接启动本机已有的官方 CLI，保留各自的 OAuth 登录、订阅套餐、工具链、MCP、Skills、插件与斜杠命令；在此之上补齐单个 CLI 缺少的协同层：限定范围的并行执行、客观验收、跨会话交接、主动协助，以及跨设备的一致体验。
-
-核心是**三体协同**：
-
-| 角色 | 职责 | 边界 |
+| 平台 | 客户端 | 安装包 |
 | :--- | :--- | :--- |
-| **中枢主审（Hub）** | 只读拆单、派工、客观验收与终审 | 不亲手执行自己制定的方案 |
-| **并行执行小队（Executor）** | 多原生引擎限定范围施工、测试与同侧盲审 | 只写 `--allowed-paths` 内路径，不能给自己打分 |
-| **高门槛顾问位（Advisor）** | 视觉定调、重大方案分叉、返工仲裁 | 纯文本 ≤ 3KB、零工具、5 小时滚动窗口最多 3 次 |
-
-**费用与账号边界。** CrewDeck 在本机记录用量、展示可获取的 5h/7d 配额并预测余量；同渠道账号存在**显式选择与锁定边界**，自定义 API 渠道支持**每日 / 累计费用限额**，达到已配置限额后停止请求。CrewDeck **不承诺**按配额自动派单、自动轮换切号或跨渠道故障转移。各服务商的配额与账单页面仍是最终依据。
-
-## v1.2.0 核心能力矩阵
-
-| 能力域 | v1.2.0 可以做什么 |
-| :--- | :--- |
-| **主审子做 + 原生多引擎调度** | 只读规划与限定范围写入可委派给 11 款原生 CLI 驱动及自定义 API 渠道；文件级写锁、零词元锁排队、`--verify-cmd` 客观验收、同侧只读盲审。 |
-| **官方 ACP Registry 1.0.0 + 通用 ACP 运行时** | 内置 **47 项 Apache-2.0 官方快照**，支持在线同步与 **36 项去重 `ext:*` ACP 扩展**；含宿主 / ARM64 架构检测、手动安装命令复制、plan/auto 权限审批、多轮续聊与四端防裁切目录。 |
-| **Kimi Code CLI 2.10.0 常驻 ACP** | 通过原生 ACP 适配器驱动 Kimi，支持 **256K 上下文**、`.kimi-code` / 旧版 `.kimi` 兼容、中国站 / 国际站 OAuth 与 **5h/7d 配额快照**、原生 `KIMI_MODEL_*` API Key 模式、连接池隔离，以及 plan 真只读 / auto 读写。 |
-| **顾问位闸门** | `--advisor-gate` 只接受 `visual_or_tone`、`major_plan_fork`、`rework_arbitration` 三种枚举；`--advisor-dry-run` 不消耗顾问名额，`--advisor-override --advisor-reason "..."` 可留痕破格。 |
-| **Dot / Muse 主动管家** | 定时巡检、定时汇报、主动进度推送；常驻任务按计划唤醒会话，轮末热缓存预压缩让长任务持续轻量运行。 |
-| **Agent OS + Meta Muse Spaces** | 从目标生成动态项目空间，用状态、指标、清单、进展流、摘要与网页盯守卡片组织工作；会话可绑定空间，相关轮次携带精简空间上下文。 |
-| **长期记忆 + 敏感护栏** | 跨会话保存显式偏好与既定规则，作用域覆盖全局、工作区与空间；疑似凭据在写入时拒绝、使用时过滤。 |
-| **Muse Sentinel 动作审批** | 发邮件、外部 Webhook 写入、外部 IM、高危 Shell 命令、浏览器表单提交等敏感动作先审批后执行；审批单覆盖待处理、批准、拒绝、已执行与过期状态。 |
-| **事件连接器** | Webhook、IMAP 邮件只读增量、公开网页盯守、接力钩子可触发目标会话；连接器密钥隔离保存，读取时仅返回脱敏信息。 |
-| **新版 `/relay`** | 可从空白新对话或已有目标会话起步；支持单上游与多路汇合；通过 `resolve_safe_model_choice` 清洗继承模型；自动交接包头限制在 **1200 字**内。零词元等待状态可跨快照与详情缓存保留，上游开始新轮次时会清理旧完成状态。 |
-| **`/monitor` 只读副屏监工** | 打开 `/monitor`，以明暗双主题只读查看运行工作与已登录多账号配额全池；来自监工页的写请求会被拦截，`GET /api/monitor/snapshot` 返回禁止缓存的聚合快照。 |
-| **移动端 / iPad 极速微交互** | 自适应流式正文、稳定底部导航、触控友好的底部抽屉、不重叠的点击区，输入框至少 `16px`，避免 iOS 聚焦自动放大。 |
-| **蓝绿双槽排空发布** | 先起备用槽，再由固定路由切流，旧槽排空在跑任务；用 `scripts/bluegreen_deploy.sh` 查状态或获取回滚指引。 |
-| **隐私审计** | 发布前用 `scripts/privacy_audit.py` 检查私人账号、私密域名、本机路径与内网网段，作为发布门禁。 |
-
-### 引擎生态：官方 ACP Registry 与 Kimi Code
-
-**官方 ACP Registry 1.0.0 通用 ACP 运行时。** CrewDeck 内置 **47 项 Apache-2.0 官方精简快照**，与现有驱动目录融合去重后提供 **36 项 `ext:*` ACP 扩展**。在「设置 → 扩展与自动化 → CLI / ACP 自动发现」点击「同步官方 ACP 目录」（`POST /api/cli-discovery/sync-registry`）即可在线刷新；同步失败会保留上次缓存或内置快照。目录逐项展示 ACP 协议、本机 / 最新版本、宿主架构与 ARM64 兼容性；未安装工具只提供**可复制的终端手动安装命令**，不会自动安装。已安装扩展启用后以 `ext:<id>` 参与调度，停用则回退到内置驱动。
-
-通用 ACP 运行时覆盖正文、思考、计划、工具调用与用量流式事件；执行 **plan 只读**与 **auto 读写**权限策略；支持多轮会话 load/resume 续聊，并在取消或结束后回收进程。目录行、操作按钮、安装提示与 UTC+8 同步时间在桌面明暗、iPad 与手机四端均完整显示、不横向裁切。
-
-**Kimi Code CLI 2.10.0 常驻 ACP 适配。** `kimi` 驱动通过 `kimi acp` 与常驻连接池运行，按账号、模型、代理和 CLI 主目录隔离连接。优先读取新版 `.kimi-code`，兼容旧版 `.kimi`；支持 **kimi.com 中国站 / kimi.ai 国际站 OAuth** 与 **5h/7d 配额快照**，也可使用原生 `KIMI_MODEL_*` API Key 配置。编程模型上下文为 **256K（262,144 Token）**。plan 模式设置 Kimi 原生只读模式并拒绝写入 / 执行审批，auto 模式允许限定范围读写；原生斜杠命令与仅压缩请求会安全回退到一次性 CLI 通道。
-
-## 下载：六端原生客户端与 Web/PWA
-
-所有官方构建均发布在 [**GitHub Releases**](https://github.com/2094163043/CrewDeck/releases/latest)。v1.2.0 的网页与六端原生客户端统一使用 **M4 图标体系**。
-
-| 平台 | 原生客户端 | Release 产物 |
-| :--- | :--- | :--- |
-| **Windows** | Tauri v2 桌面端 | `.exe`（x64），内嵌后端 |
-| **macOS** | Tauri v2 桌面端 | `.dmg`（arm64 / x64），内嵌后端 |
-| **Linux** | Tauri v2 桌面端 | `.AppImage` / `.deb`（x64 / ARM64），内嵌后端 |
+| **Windows** | Tauri v2 桌面端 | `.exe`（x64） |
+| **macOS** | Tauri v2 桌面端 | `.dmg`（arm64 / x64） |
+| **Linux** | Tauri v2 桌面端 | `.AppImage` / `.deb`（x64 / ARM64） |
 | **Android** | 原生应用 | 签名 `.apk` |
-| **iOS** | 原生应用 | 启用可选 iOS 构建时提供 `.ipa` / TestFlight |
-| **HarmonyOS** | 原生 ArkWeb 应用 | 启用可选鸿蒙构建时提供 `.hap` |
-| **Web / PWA** | 浏览器 / 可安装网页应用 | 自建工作台，支持添加到主屏幕或安装应用 |
+| **iOS** | 原生应用 | 启用可选构建时提供 `.ipa` / TestFlight |
+| **HarmonyOS** | 原生 ArkWeb 应用 | 启用可选构建时提供 `.hap` |
+| **Web / PWA** | 浏览器或可安装网页应用 | 自建工作台 |
 
-桌面安装包包含本机引擎：首次启动选择本机工作台或远程服务器，之后直接复用档案。Android、iOS 与 HarmonyOS 通过统一多服务器连接页接入；所有平台也都能使用 PWA。
+桌面安装包已内嵌后端引擎与 PC 本机取件插件。首次启动选择本机工作台或远程服务器，之后沿用该档案；移动端共用统一多服务器连接页，所有平台也都能使用 PWA。
 
-**产物与回滚**
+桌面端与 Android 是必需发布任务，iOS 与鸿蒙为可选任务，请以 Release 实际附件为准。升级前保留下一个版本安装包与兼容数据备份。Windows 构建暂未商业签名，macOS 构建未做 Apple 公证，详见[完整指南](docs/GUIDE_zh_CN.md#首次启动说明)与[代码签名政策](docs/code-signing-policy.md)。
 
-- 桌面端与 Android 是必需发布任务；iOS 与鸿蒙为可选任务，未启用时可能跳过。请以 v1.2.0 Release 实际附件为准，不要默认所有可选包都存在。
-- 手动安装使用对应平台包；`.sig`、`.app.tar.gz`、`latest.json`、`releases-manifest.json` 用于签名应用内更新与完整性校验，`SHA256SUMS.txt` 用于校验下载文件。
-- 升级前保留下一个版本的安装包与应用数据备份。原生客户端回滚时安装旧平台包并恢复兼容数据备份；自建蓝绿部署先用 `./scripts/bluegreen_deploy.sh --status` 查状态，再用 `--rollback` 获取非破坏性指引，脚本不会直接删除数据。
-- Windows 构建暂未商业签名，macOS 构建未做 Apple 公证，详见[首次启动说明](docs/GUIDE_zh_CN.md#首次启动说明)与[代码签名政策](docs/code-signing-policy.md)。
+<a id="run"></a>
 
-**图标来源。** `clients/scripts/build_icons.py` 从 M4 矢量母版生成平台尺寸，包括 Windows ICO、macOS ICNS、Android、iOS、HarmonyOS 与 Web/PWA。修改母版后运行 `python3 clients/scripts/build_icons.py`。`clients/scripts/sync_connect_assets.mjs` 将共享连接界面同步到 Android、iOS 与 HarmonyOS，CI 用 `node clients/scripts/sync_connect_assets.mjs --check` 检查一致性。详见 [`clients/README.txt`](clients/README.txt)。
+## 6. 从源码、Docker 与 systemd 运行
 
-**品牌升级兼容。** 原 `tail-ai-hub` 项目已升级为 **CrewDeck**。老客户端继续通过 `dev.tailai.client`、Tauri 更新公钥、`window.TailAINative` 与 `tailai.servers.v1` 档案存储保持热更新兼容；`bin/tailai-subagent` 与 `tailai.servers.v1` 也保留原名。仓库与发布地址统一为 `2094163043/CrewDeck`。
+### 源码快速开始
 
-## 一句话交给 AI Agent 自动配置
-
-克隆仓库后，把下面这段交给编程 Agent：
-
-```text
-请阅读 https://github.com/2094163043/CrewDeck 的 docs/AGENT_START.md，
-按 docs/WORKFLOW_INTERVIEW.md 完成一轮访谈，确认分工后执行
-skills/builtin/crewdeck-setup/SKILL.md，完成 CrewDeck 安装与验活。
-```
-
-可执行协议固定为**访谈摸底 → 确认分工表 → 安装验活**。未获确认前，Agent 不得假设订阅或修改配置。
+源码安装要求 Python 3.11+；只有重建前端时才需要 Node.js 22+。
 
 ```bash
 git clone https://github.com/2094163043/CrewDeck.git
 cd CrewDeck
-./start.sh                 # Linux / WSL；Windows 用 start.bat，macOS 用 start.command
+./start.sh                 # Linux / WSL
+# Windows 使用 start.bat
+# macOS 使用 ./start.command
 ```
 
-启动后打开 `http://127.0.0.1:18880`。内置技能位于 [`skills/builtin/crewdeck-setup/SKILL.md`](skills/builtin/crewdeck-setup/SKILL.md)，完整协议见 [`docs/AGENT_START.md`](docs/AGENT_START.md)。验活覆盖 CLI 发现、写锁与测试、顾问预检、`/relay`、`/monitor`、Spaces、记忆护栏、动作审批、事件连接器与主动提醒。
-
-## 推荐设置（可选，效果更好）
-
-**首次使用必选：**先选择本机工作台或远程服务器，并确保至少登录 1 个 CLI 引擎，或配置 1 个自定义 API 渠道。
-
-推荐设置向导可以一键应用下列建议，也可以点「跳过，以后再说」，之后随时在设置页重新打开：
-
-1. **对话标题：**AGY / Kimi 原生 CLI 标题自动优先同步，零额外模型开销。Codex / Claude / Pi / Droid 等引擎建议在「设置 → 对话标题」选用轻量模型，如 `gemini-2.5-flash`、`gpt-5.4-nano` 或本机离线小模型；避免使用高思考重模型导致 25 秒超时。Codex 还支持自动回写标题，保持终端与工作台两边一致。
-2. **默认主模型与子代理分工：**在设置页按习惯固定默认引擎与子代理，减少每次任务重复选择。
-3. **工作区规则与完成提醒：**用 `AGENTS.local.md` 维护项目专属规则，并为长任务开启桌面完成提醒。
-4. **网络代理出口：**按需配置；直连已经可用时无需修改。
-
-### 桌面版 EXE 首次启动与推荐向导
-
-Windows 安装版首次启动分为真实的两步：
-
-1. **连接选择页（必选）：**选择「使用本机工作台」或「连接远程 VPS」。
-2. **工作台内推荐设置向导（可跳过）：**进入工作台后自动弹出「推荐设置向导」，可点「应用推荐设置」一键生效，也可点「跳过，以后再说」直接开始对话；之后随时能在设置里再次打开，后续启动会沿用已选连接档案。
-
-## 使用
-
-### 跨引擎子代理派单
-
-`bin/tailai-subagent` 保持原名，老脚本与 CI 无需改名。
+也可以手动创建虚拟环境：
 
 ```bash
-./bin/tailai-subagent --list
-./bin/tailai-subagent --harness codex --cwd ./repo --mode plan "审查缓存并发风险"
-./bin/tailai-subagent --harness claude --cwd ./repo --mode auto "实现修复并补齐单测" \
-  --allowed-paths src/cache,tests/test_cache.py --verify-cmd "pytest -q" --json
-./bin/tailai-subagent --inspect <run_id>
-```
-
-### 顾问位闸门：三种真实枚举
-
-`--advisor-gate` 传入关口枚举后走独立顾问入口，不再执行普通子代理任务；简报用位置参数或标准输入传递，不是 `--advisor-gate` 的值。
-
-```bash
-# 视觉定调
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate visual_or_tone "在两版仪表盘视觉中选出更克制的一版" \
-  --advisor-reason "视觉方向需要旗舰判断" --json
-
-# 重大方案分叉
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate major_plan_fork "保留两套缓存后端，还是收敛为一套？" --json
-
-# 返工仲裁
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate rework_arbitration "两轮返工卡住，判断这份补丁是否继续" --json
-
-# 仅预检，不消耗顾问名额
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate major_plan_fork "检查这次方案分叉" --advisor-dry-run --json
-
-# 留痕破格
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate rework_arbitration "生产故障需要立即裁决" \
-  --advisor-override --advisor-reason "故障负责人已批准" --json
-```
-
-### `/relay`、`/monitor` 与 `/remind`
-
-```text
-/relay     配置单上游或多上游交接，可自动新建空白下游会话，并清洗继承模型
-/monitor   打开只读监工副屏，也可直接访问 /monitor
-/remind    配置单会话提醒与「跑完推我」
-```
-
-等待本身不运行模型轮次。接力等待状态可跨快照刷新与详情缓存重载保留，上游开始新轮次时会清理旧完成状态。自动交接包头上限 1200 字；可按需选择 `summary`、`diff_only` 或 `minimal` 交接模式控制上下文携带量。
-
-### 隐私审计与蓝绿状态
-
-```bash
-python scripts/privacy_audit.py --root . \
-  --forbid '你的旧账号' --forbid '你的私密域名正则' --forbid '内网网段正则'
-./scripts/bluegreen_deploy.sh --status
-./scripts/bluegreen_deploy.sh --rollback
-```
-
-## 从源码运行
-
-要求 Python 3.11+；仅修改 `static/src/` 时需要 Node.js 22+ 执行 `node scripts/build_app_js.mjs` 重建前端。
-
-```bash
-git clone https://github.com/2094163043/CrewDeck.git
-cd CrewDeck
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python app.py
 ```
 
-| 平台 | 一键启动 |
-| :--- | :--- |
-| Windows | 双击 `start.bat` |
-| macOS | 双击 `start.command` |
-| Linux / WSL | `./start.sh` |
+打开 `http://127.0.0.1:18880` 并验活：
 
-启动后打开 `http://127.0.0.1:18880`。需要 7×24 跨端工作台时，可部署在常在线 Linux 主机上，通过 Tailscale Serve 或 HTTPS 反向代理开放，并设置 `HUB_ACCESS_MODE=password`。详见[部署说明](docs/GUIDE_zh_CN.md#两种打开方式--一套工作台)。
+```bash
+curl -fsS http://127.0.0.1:18880/api/health
+./bin/crewdeck-subagent --list
+```
 
-## 能力与验证边界
+### Docker Compose
 
-| 能力 | 已实现 | 依赖环境 |
-| :--- | :--- | :--- |
-| 原生 CLI 直驱 | 发现并启动 `PATH` 上的 CLI，`--list` 查看驱动 | 官方 CLI 须已安装并登录 |
-| ACP 目录与运行时 | 47 项官方快照、在线同步、36 项 `ext:*` ACP 扩展、权限审批、会话续聊、架构检测 | 扩展 CLI 仍需手动安装并自行登录；同步失败保留上次可用目录 |
-| Kimi Code 2.10.0 | 常驻 ACP 连接池、256K 上下文、双配置目录、中国站 / 国际站 OAuth 配额快照、`KIMI_MODEL_*` API Key 模式 | 需有效 Kimi 凭据与网络；服务商配额页面仍为最终依据 |
-| 配额治理 | 本机用量账本、可获取的配额卡、预测、显式选号与锁号、API 渠道费用限额 | 服务商配额与账单页面为准，不含跨渠道自动派单 |
-| 写锁与验证 | 限定范围写锁、锁排队、`--verify-cmd`、同侧盲审 | 测试退出码不能证明语义正确 |
-| 顾问位闸门 | 三种枚举、≤ 3KB 纯文本、5 小时 / 3 次熔断、预检与留痕破格 | 底层 CLI 与账号须可用 |
-| `/relay` | 零词元等待、多路汇合、空白目标创建、安全 AGY 模型兜底、1200 字交接包头、快照与缓存保活、上游重跑状态复位 | 接力状态属于单个 Hub 数据存储，不是分布式队列 |
-| `/monitor` | 明暗双主题只读监工、已登录多账号配额全池汇总、禁缓存快照接口，拦截监工来源写请求 | Hub 可达且视图权限合适 |
-| Agent OS | 空间、卡片、记忆护栏、审批、事件连接器、脱敏连接器密钥 | IMAP、Webhook、网页盯守、Chromium 与外部服务需分别配置 |
-| 原生客户端 | 六端源码与 CI 发布任务 | iOS / 鸿蒙可选构建可能跳过，原生 CLI 仍需兼容宿主机 |
-| 蓝绿发布 | 切槽、在跑任务排空、状态与回滚指引 | 需 systemd，首次引导需维护窗口 |
+Docker Compose 适合自定义 API 渠道或容器化工作区：
 
-## 文档
+```bash
+git clone https://github.com/2094163043/CrewDeck.git
+cd CrewDeck
+docker compose up -d
+```
+
+镜像默认不含宿主机原生 CLI、Node.js 或 Chromium。若需要调用宿主机 CLI 或做浏览器验收，请使用源码或 systemd 路线，并显式安装这些依赖。
+
+### systemd 蓝绿双槽部署
+
+常在线 Linux 主机可安装 `deploy/systemd/` 中的单元，并通过部署脚本发布，不要直接重启服务：
+
+```bash
+cd /opt/crewdeck
+./scripts/bluegreen_deploy.sh --bootstrap  # 仅首次迁移，且必须在空闲维护窗口
+./scripts/bluegreen_deploy.sh              # 日常发布
+./scripts/bluegreen_deploy.sh --wait       # 发布并等待旧槽排空退出
+./scripts/bluegreen_deploy.sh --status     # 主槽、排空进度与队列
+./scripts/bluegreen_deploy.sh --rollback   # 打印非破坏性回滚指引
+```
+
+反向代理始终指向固定路由 `127.0.0.1:18880`，不要代理内部控制面。详见[部署说明](docs/GUIDE_zh_CN.md#两种打开方式--一套工作台)。
+
+### 常用 CLI 命令
+
+当前入口为 `crewdeck-subagent`，`tailai-subagent` 保留为兼容别名。
+
+```bash
+./bin/crewdeck-subagent --list
+./bin/crewdeck-subagent --harness codex --cwd ./repo --mode plan "审查缓存并发风险"
+./bin/crewdeck-subagent --harness claude --cwd ./repo --mode auto "实现修复并补齐测试" \
+  --allowed-paths src/cache,tests/test_cache.py --verify-cmd "pytest -q" --json
+./bin/crewdeck-subagent --inspect <run_id>
+./bin/crewdeck-subagent --resume <run_id> --mode auto "补齐缺失的边界测试"
+
+# 兼容别名
+./bin/tailai-subagent --list
+
+# 步级运行监控
+./bin/crewdeck-cli-monitor --list --limit 15
+./bin/crewdeck-cli-monitor --thread <thread_id>
+
+# 隐私门禁
+python scripts/privacy_audit.py --root .
+```
+
+公网访问务必使用 HTTPS 反代并设置 `HUB_ACCESS_MODE=password`；`/internal/*` 与 `/__router__/*` 仅允许本机回环直连。
+
+<a id="docs"></a>
+
+## 7. 文档导航、能力边界与开源协议
 
 - [完整使用文档](docs/GUIDE_zh_CN.md) · [English Guide](docs/GUIDE.md)
 - [Agent 启动协议](docs/AGENT_START.md) · [访谈清单](docs/WORKFLOW_INTERVIEW.md)
 - [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全政策](SECURITY.md)
 - [客户端源码与构建说明](clients/README.txt) · [代码签名政策](docs/code-signing-policy.md)
 
-## 支持与许可证
+**能力边界。** 原生 CLI 必须由用户安装并授权，ACP 扩展仍需手动安装；服务商配额与账单页面仍是最终依据。CrewDeck 不承诺跨渠道故障转移，也不会把配额预测当成账单保证。测试退出码和同侧盲审是证据，不是语义正确性的证明。蓝绿部署需要 systemd，首次引导必须在会话与队列为空的维护窗口进行。
 
-问题反馈与功能建议请提交至 [GitHub Issues](https://github.com/2094163043/CrewDeck/issues)。CrewDeck 以 [MIT 协议](LICENSE)开源。
+CrewDeck 以 [MIT 协议](LICENSE)开源。问题反馈与功能建议请提交至 [GitHub Issues](https://github.com/2094163043/CrewDeck/issues)。

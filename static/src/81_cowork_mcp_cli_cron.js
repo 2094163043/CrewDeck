@@ -10,6 +10,44 @@
   const qs = (sel, root) => (root || document).querySelector(sel);
   const qsa = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
+  // 聚焦兼容旧内核，并始终优先阻止浏览器自动滚动。
+  function focusWithoutScroll(node) {
+    if (!node || typeof node.focus !== 'function') return;
+    try { node.focus({ preventScroll: true }); } catch (_) {
+      try { node.focus(); } catch (_) {}
+    }
+  }
+
+  // 同页重绘专用：使用 id、name、data 属性与最近卡片标识还原焦点。
+  function renderFocusKey(node) {
+    const data = Object.keys(node.dataset || {}).sort().map(key => [key, node.dataset[key]]);
+    const context = node.closest('[data-cli-id], [data-mcp-id]');
+    return JSON.stringify([
+      node.tagName, node.id || '', node.name || '', node.type || '', node.placeholder || '', node.getAttribute('aria-label') || '', data,
+      context ? [context.dataset.cliId || '', context.dataset.mcpId || ''] : [],
+      data.length || context ? '' : node.textContent.trim()
+    ]);
+  }
+
+  function captureSheetView(body, samePage) {
+    if (!body || !samePage || typeof document === 'undefined') return null;
+    const active = document.activeElement;
+    const focus = active && body.contains(active) ? renderFocusKey(active) : null;
+    return { scrollTop: body.scrollTop, focus };
+  }
+
+  function restoreSheetView(body, view) {
+    if (!body || !view) return;
+    // 首次打开没有快照，保持浏览器默认的顶部位置；显式定位表单仍可随后滚动。
+    body.scrollTop = view.scrollTop;
+    if (view.focus) {
+      const candidates = qsa('button, input, select, textarea, summary, a[href], [tabindex]', body);
+      const matches = candidates.filter(node => renderFocusKey(node) === view.focus);
+      focusWithoutScroll(matches[0]);
+    }
+    body.scrollTop = view.scrollTop;
+  }
+
   function el(tag, cls, text) {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -272,10 +310,6 @@
 
     function renderSubtabs() {
       const tabs = el('div', 'mcp-subtabs');
-      tabs.style.display = 'flex';
-      tabs.style.flexWrap = 'wrap';
-      tabs.style.gap = '7px';
-      tabs.style.margin = '4px 0 10px';
       const definitions = [['local', '已配置与发现'], ['market', 'MCP 市场']];
       definitions.forEach(([id, label]) => {
         const active = ui.subTab === id;
@@ -365,12 +399,18 @@
             await apiFetch(`/api/mcp/servers/${encodeURIComponent(sv.id)}/toggle`, { method: 'POST' });
             await refresh();
           });
+          toggle.dataset.mcpAction = 'toggle';
+          toggle.dataset.mcpId = String(sv.id);
           const edit = btn('编辑', 'soft-btn is-sm small', () => showEditForm(sv));
+          edit.dataset.mcpAction = 'edit';
+          edit.dataset.mcpId = String(sv.id);
           const del = btn('删除', 'soft-btn is-sm small is-danger danger', async () => {
             if (!confirm(`确认删除「${sv.name || sv.id}」？`)) return;
             await apiFetch(`/api/mcp/servers/${encodeURIComponent(sv.id)}`, { method: 'DELETE' });
             await refresh();
           });
+          del.dataset.mcpAction = 'delete';
+          del.dataset.mcpId = String(sv.id);
           actions.append(toggle, edit, del);
           card.appendChild(actions);
           list.appendChild(card);
@@ -401,7 +441,7 @@
           if (item.source_path) card.appendChild(el('div', 'card-sub mono', item.source_path));
           if (!imported) {
             const actions = el('div', 'card-actions');
-            actions.appendChild(btn('导入托管', 'soft-btn is-sm', async () => {
+            const importButton = btn('导入托管', 'soft-btn is-sm', async () => {
               const validIds = new Set((ui.targets.length ? ui.targets.map(target => target.id) : MCP_ALL_TARGET_IDS));
               const payload = { ...item, enabled: item.enabled !== false,
                 targets: item.sources.filter(source => validIds.has(String(source).toLowerCase())) };
@@ -409,7 +449,10 @@
               await apiFetch('/api/mcp/servers', { method: 'POST', body: JSON.stringify(payload) });
               showToast('已导入「' + (item.name || item.id) + '」');
               await refresh();
-            }));
+            });
+            importButton.dataset.mcpAction = 'import';
+            importButton.dataset.mcpId = String(item.id);
+            actions.appendChild(importButton);
             card.appendChild(actions);
           }
           detectedCards.appendChild(card);
@@ -575,15 +618,27 @@
     }
 
     function render() {
+      // 仅本页已有内容时保存视图；首次打开或从其他设置页进入仍从顶部开始。
+      const view = captureSheetView(body, Boolean(qs('.mcp-subtabs', body)));
       body.innerHTML = '';
       if (typeof window.renderExtensionsHubNav === 'function') {
         body.appendChild(window.renderExtensionsHubNav('mcp', '统一维护 MCP 服务、在线市场模板与多端 CLI 同步'));
       } else {
         body.appendChild(makeBackBar('集中维护传输方式、环境变量与目标 CLI'));
       }
-      body.appendChild(renderSubtabs());
+      const subtabs = renderSubtabs();
+      body.appendChild(subtabs);
       if (ui.subTab === 'market') renderMarket();
-      else renderLocal();
+      else {
+        renderLocal();
+        const actions = Array.from(body.children).find(node => node.classList.contains('section-toolbar'));
+        if (actions) {
+          const toolbar = el('div', 'mcp-toolbar');
+          body.insertBefore(toolbar, subtabs);
+          toolbar.append(subtabs, actions);
+        }
+      }
+      restoreSheetView(body, view);
     }
 
     await refresh();
@@ -676,6 +731,8 @@
     };
 
     const render = (builtin, discovery) => {
+      // 页面根卡片存在才视为同页刷新；首次从外部打开保持 scrollTop = 0。
+      const view = captureSheetView(body, Boolean(qs('#cliDiscoveryCard', body)));
       body.innerHTML = '';
       body.appendChild(makeBackBar('管理零配置内置 Agent 与本机已安装 CLI'));
 
@@ -738,14 +795,14 @@
       });
 
       const builtinGrid = makeFormGrid('cli-builtin-grid');
+      const baseRow = el('div', 'cli-builtin-inline');
+      baseRow.append(makeField('Base URL', baseI), saveBuiltin);
       builtinGrid.append(
         makeField('API Key', keyI),
         makeField('模型', modelI),
-        makeField('Base URL', baseI)
+        baseRow
       );
-      const builtinActions = el('div', 'cli-builtin-actions');
-      builtinActions.appendChild(saveBuiltin);
-      builtinCard.append(builtinGrid, builtinActions);
+      builtinCard.appendChild(builtinGrid);
       body.appendChild(builtinCard);
 
       // 两层 CLI / ACP 自动发现：默认只展开已安装项，未安装目录仍沿用原折叠契约。
@@ -866,17 +923,22 @@
             } catch (error) { showToast('切换失败：' + (error?.message || '未知错误')); }
             finally { toggle.disabled = false; }
           });
+          toggle.dataset.cliAction = 'toggle';
+          toggle.dataset.cliId = String(c.id || c.name || '');
           actions.appendChild(toggle);
         }
         if (isCustom) {
-          actions.appendChild(btn('删除', 'soft-btn is-sm small is-danger danger', async () => {
+          const remove = btn('删除', 'soft-btn is-sm small is-danger danger', async () => {
             if (!confirm('确认删除自定义项？')) return;
             try {
               await apiFetch(`/api/cli-discovery/custom/${encodeURIComponent(c.id || c.name)}`, { method: 'DELETE' });
               await refresh();
               await refreshExtensionState();
             } catch (error) { showToast('删除失败：' + (error?.message || '未知错误')); }
-          }));
+          });
+          remove.dataset.cliAction = 'delete';
+          remove.dataset.cliId = String(c.id || c.name || '');
+          actions.appendChild(remove);
         }
         // 可执行路径作为名称下方的副行，让右侧操作标签始终水平右对齐。
         if (c.binary_path) info.appendChild(el('div', 'cli-path mono', c.binary_path));
@@ -955,6 +1017,7 @@
       search.addEventListener('input', renderFiltered);
       renderFiltered();
       body.appendChild(discCard);
+      restoreSheetView(body, view);
 
       const showCustomForm = () => {
         // 重复点击时先移除旧表单，避免叠出多份
@@ -1101,15 +1164,11 @@
       const res = (await apiFetch('/api/dots', { method: 'POST', body: JSON.stringify(payload) })) || {};
       if (res.id) {
         showToast('创建成功');
-        footer.appendChild(btn('管理全部定时任务', 'soft-btn', () => openDotsSheet()));
+        createBtn.insertAdjacentElement('afterend', btn('管理全部定时任务', 'soft-btn', () => openDotsSheet()));
       } else {
         showToast('创建失败：' + (res.error || '未知'));
       }
     });
-
-    // 卡三的底部动作区，创建成功后追加跳转入口
-    const footer = el('div', 'cron-footer');
-    footer.appendChild(createBtn);
 
     const makeCard = () => el('div', 'cron-card');
 
@@ -1148,8 +1207,8 @@
     // 卡三：任务目标 + 创建
     const goalCard = makeCard();
     const goalBlock = el('div', 'cron-field-block');
-    goalBlock.append(el('label', 'field-label', '任务目标'), goalInput);
-    goalCard.append(goalBlock, footer);
+    goalBlock.append(el('label', 'field-label', '任务目标'), makeInlineRow(goalInput, createBtn));
+    goalCard.appendChild(goalBlock);
 
     panel.append(presetCard, scheduleCard, goalCard);
     body.appendChild(panel);

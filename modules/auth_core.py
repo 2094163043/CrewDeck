@@ -1,4 +1,4 @@
-"""TailAI Hub 管理员账号密码认证、初始密码引导与防爆破限速核心模块。"""
+"""CrewDeck Hub 管理员账号密码认证、初始密码引导与防爆破限速核心模块。"""
 
 from __future__ import annotations
 
@@ -210,7 +210,7 @@ def format_initial_password_banner(
     line = "=" * 62
     return (
         f"\n{line}\n"
-        f"[TailAI Hub] 管理员登录凭据\n"
+        f"[CrewDeck] 管理员登录凭据\n"
         f"{reason}\n"
         f"  用户名:   {username}\n"
         f"  初始密码: {password}\n"
@@ -225,7 +225,7 @@ def format_initial_password_file_banner(password_file: Path) -> str:
     line = "=" * 62
     return (
         f"\n{line}\n"
-        "[TailAI Hub] 已生成初始管理员凭据\n"
+        "[CrewDeck] 已生成初始管理员凭据\n"
         f"  密码文件: {password_file}\n"
         "提示: 请立即从该文件读取初始密码并登录修改；文件权限为 0600，首次成功认证后自动销毁。\n"
         f"{line}\n"
@@ -679,7 +679,7 @@ class AuthManager:
         self._invalidate_cache()
         return target_user, raw_pass
 
-    def status_payload(self, *, unlocked: bool, client_ip: str = "") -> dict[str, Any]:
+    def status_payload(self, *, unlocked: bool, client_ip: str = "", admin_node_bypass: bool = False) -> dict[str, Any]:
         """构造给前端与状态查询接口的脱敏认证状态。"""
         cur = self._load_state()
         mode = self.access_mode()
@@ -692,6 +692,7 @@ class AuthManager:
             "has_password": has_password,
             "has_passcode": has_password,
             "unlocked": bool(unlocked),
+            "admin_node_bypass": bool(admin_node_bypass),
             # 未登录时不泄露自定义用户名，避免暴露管理账号名。
             "username": cur["username"] if unlocked else "",
             "can_disable_password": mode != "password",

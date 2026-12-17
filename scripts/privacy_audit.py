@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """开源发布隐私与凭据防漏审计脚本。
 
-用于同步开源仓（如 CrewDeck / TailAI Hub）前，扫描仓库内文本文件是否存在：
-- 个人本机主目录路径（macOS / Linux / Windows，排除常见文档占位名）；
-- 常见 API 密钥、GitHub 个人访问令牌与私钥块头；
-- 具体 Tailscale 内网实例 IP（放行 100.64.0.0/10 网段文档写法）；
-- 通过 --forbid 追加的自定义禁止正则（如旧账号名、私有域名）。
+扫描仓库内文本文件中的个人主目录、固定默认口令、私网/公网实例 IP、
+固定 Tailscale ULA、私有出口 ID、业务私域与生产绝对路径。
+兼容标识（如 TAILAI_*、X-TailAI-*、dev.tailai.client、tailai-hub-engine）
+不属于隐私命中；审计脚本自身的规则字面量也不参与扫描。
 
 支持行内 `# privacy-audit: ignore` 或 `// privacy-audit: ignore` 豁免显式样例行。
 """
@@ -19,43 +18,36 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# 默认跳过的运行态、缓存与备份目录
+# 默认跳过的运行态、缓存、凭据与备份目录。
 DEFAULT_SKIP_DIRS: frozenset[str] = frozenset({
-    '.git',
-    '__pycache__',
-    '.venv',
-    'venv',
-    'node_modules',
-    'data',
-    'backups',
-    'dist',
-    'build',
-    'target',
-    '.pytest_cache',
-    '.mypy_cache',
-    '.ruff_cache',
+    '.git', '__pycache__', '.venv', 'venv', 'node_modules',
+    'data', 'backups', 'logs', 'runtime', 'workspaces', 'home', 'local-title',
+    'dist', 'build', 'target', '.pytest_cache', '.mypy_cache', '.ruff_cache',
 })
 
-# 默认检查的文本文件后缀（空后缀用于无扩展名脚本）
+# 默认检查的文本文件后缀（空后缀用于无扩展名脚本与 .env）。
 TEXT_SUFFIXES: frozenset[str] = frozenset({
     '.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
     '.css', '.html', '.svg', '.md', '.txt', '.json',
     '.yml', '.yaml', '.toml', '.ini', '.cfg', '.conf',
     '.sh', '.bash', '.zsh', '.ps1', '.cmd', '.bat',
-    '.rs', '.kt', '.swift', '.ets', '.gradle', '.xml', '',
+    '.rs', '.kt', '.swift', '.ets', '.gradle', '.xml', '.service', '.env', '.example', '',
 })
 
-# 允许出现在文档与示例里的占位用户名
-_SAFE_USER_NAMES = r'(?:<user>|user|username|yourname|your-name|runneradmin|runner|default|public|alice|bob|example|demo|tailai|ubuntu|root)'
+# 允许出现在文档与示例里的占位用户名；旧品牌兼容名不属于用户名白名单。
+_SAFE_USER_NAMES = (
+    r'(?:<user>|user|username|yourname|your-name|your-user|runneradmin|runner|'
+    r'default|public|alice|bob|example|demo|crewdeck|ubuntu|root)'
+)
 
-# 行内显式豁免标记
 _INLINE_IGNORE_RE = re.compile(r'(?:#|//)\s*privacy-audit:\s*ignore\b', re.I)
+_AUDIT_SCRIPT_PATH = Path(__file__).resolve()
 
-# 内置高危模式清单（均以正则构造，避免源码含任何真实凭据）
+# 所有模式均在运行时构造，避免审计脚本自身携带真实凭据或私网实例。
 BUILTIN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         'personal_macos_home',
-        re.compile(rf'/Users/(?!{_SAFE_USER_NAMES}/)[A-Za-z0-9._-]+/', re.I),
+        re.compile(rf'/Users/(?!{_SAFE_USER_NAMES}/)[A-Za-z0-9._-]+/'),
     ),
     (
         'personal_linux_home',
@@ -65,6 +57,18 @@ BUILTIN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         'personal_windows_home',
         re.compile(
             rf'\b[A-Z]:[\\/]+Users[\\/]+(?!{_SAFE_USER_NAMES}[\\/])[^\\/\r\n"\'<>` ]+[\\/]',
+            re.I,
+        ),
+    ),
+    (
+        'personal_root_home',
+        re.compile(r'(?<![\w])/root/(?!\.docker\.json)'),
+    ),
+    (
+        'hardcoded_runner_user',
+        re.compile(
+            r'\bgetpwnam\(\s*["\']tailai["\']|'
+            r'\bDEFAULT_RUNNER_USER\s*=\s*["\']tailai["\']',
             re.I,
         ),
     ),
@@ -81,19 +85,70 @@ BUILTIN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'),
     ),
     (
+        'fixed_default_secret',
+        re.compile(
+            r'\b[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN)\s*=\s*'
+            r'(?:os\.environ\.get\([^)]*,\s*)?["\'][^"\']+["\']',
+        ),
+    ),
+    (
+        'known_default_password',
+        re.compile(r'\btailhub\b', re.I),
+    ),
+    (
         'tailscale_instance_ip',
         re.compile(
             r'\b100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.'
             r'(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\b'
         ),
     ),
+    (
+        'fixed_ula_network',
+        re.compile(r'\bfd[0-9a-f]{2}:[0-9a-f:]+/\d+\b', re.I),
+    ),
+    (
+        'private_host_ipv4',
+        re.compile(
+            r'\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|'
+            r'192\.168\.\d{1,3}\.\d{1,3}|'
+            r'172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b(?!/\d)'
+        ),
+    ),
+    (
+        'known_public_endpoint_ip',
+        re.compile(
+            r'\b(?:213\.35\.112\.142|154\.51\.40\.186|38\.65\.90\.43|'
+            r'154\.26\.239\.24|100\.94\.40\.71|100\.100\.115\.23|'
+            r'100\.126\.235\.45|100\.125\.47\.79)\b'
+        ),
+    ),
+    (
+        'private_exit_id',
+        re.compile(r'\b(?:oracle_sg|vmrack(?:_us|_l3)?|jiaren(?:_us)?|jiaguwen|home_att)\b', re.I),
+    ),
+    (
+        'private_service_name',
+        re.compile(r'\b(?:oracle-caddy|npu365-[A-Za-z0-9_-]*|schematic-review-[A-Za-z0-9_-]*)\b', re.I),
+    ),
+    (
+        'private_business_domain',
+        re.compile(r'\b(?:npu365\.com|air-outer\.com|aiii\.fun)\b', re.I),
+    ),
+    (
+        'production_absolute_path',
+        re.compile(
+            r'(?:/data/apps/(?:crewdeck-hub|tail-ai-hub|npu365-panel)|'
+            r'/opt/schematic-review-next)(?:/|\b)',
+            re.I,
+        ),
+    ),
 )
 
-# 放行 Tailscale 网段文档标准写法（如 100.64.0.0/10）
+# 仅放行文档中的标准网段/广播写法，不放行具体实例地址。
 _ALLOWED_TAILSCALE_DOC_IPS: frozenset[str] = frozenset({
-    '100.64.0.0',
-    '100.127.255.255',
+    '100.64.0.0', '100.127.255.255',
 })
+_ALLOWED_ULA_DOC_NETWORKS: frozenset[str] = frozenset({'fd00::/8'})
 
 
 def _should_skip(rel_path: Path, skip_dirs: frozenset[str], ignore_globs: tuple[str, ...]) -> bool:
@@ -130,6 +185,9 @@ def scan_directory(
     for path in sorted(root_path.rglob('*')):
         if not path.is_file():
             continue
+        # 规则源码包含大量故意构造的禁止样本，不能把自身当泄露内容。
+        if path.resolve() == _AUDIT_SCRIPT_PATH:
+            continue
         rel = path.relative_to(root_path)
         if _should_skip(rel, skip_dirs, globs):
             continue
@@ -152,7 +210,9 @@ def scan_directory(
                     token = match.group(0)
                     if rule_name == 'tailscale_instance_ip' and token in _ALLOWED_TAILSCALE_DOC_IPS:
                         continue
-                    # 脱敏截取匹配片段，避免在日志中回显完整密钥
+                    if rule_name == 'fixed_ula_network' and token.lower() in _ALLOWED_ULA_DOC_NETWORKS:
+                        continue
+                    # 脱敏截取匹配片段，避免在日志中回显完整密钥。
                     excerpt = token if len(token) <= 14 else f'{token[:6]}…{token[-4:]}'
                     findings.append({
                         'file': rel_str,
@@ -172,14 +232,14 @@ def scan_directory(
 def main(argv: list[str] | None = None) -> int:
     """命令行入口：零命中返回 0，发现泄露返回 1。"""
     parser = argparse.ArgumentParser(
-        description='CrewDeck / TailAI Hub 开源同步隐私与凭据防漏审计工具',
+        description='CrewDeck 开源同步隐私与凭据防漏审计工具',
     )
     parser.add_argument('--root', default='.', help='待审计目录路径（默认当前目录）')
     parser.add_argument(
         '--forbid',
         action='append',
         default=[],
-        help='追加自定义禁止正则（可多次传入，例如旧账号或私有域名）',
+        help='追加自定义禁止正则（可多次传入，例如旧账号名或私有域名）',
     )
     parser.add_argument(
         '--ignore-glob',

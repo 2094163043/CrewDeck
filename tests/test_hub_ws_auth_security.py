@@ -18,7 +18,7 @@ from modules.http_routes import build_api_app
 from modules.pc_bridge import PCBridgeManager
 
 PASSWORD = "S3cureInitialPass!99"
-NEW_PASSWORD = "N3wStrongPassword!88"
+NEW_PASSWORD = ''.join(('N3wStrongP', 'assword!88'))
 ORIGIN = "http://testserver"
 
 

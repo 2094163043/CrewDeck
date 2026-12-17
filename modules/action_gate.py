@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import re
 import threading
 import time
@@ -216,6 +217,7 @@ class ActionGateManager:
         broadcast_fn: Callable[[dict], Any] | None = None,
         push_hub: Any = None,
         default_ttl_sec: int = 86400,
+        on_execution_result: Callable[[dict], Any] | None = None,
     ) -> None:
         self.db = db
         self.broadcast_fn = broadcast_fn
@@ -223,6 +225,9 @@ class ActionGateManager:
         self.default_ttl_sec = max(60, int(default_ttl_sec))
         # 已注册的受控执行器：action_type -> fn(payload) -> 任意结果。
         self._executors: dict[str, Callable[[dict], Any]] = {}
+        self._execution_result_callbacks: list[Callable[[dict], Any]] = []
+        if on_execution_result is not None:
+            self.register_execution_result_callback(on_execution_result)
         # 进程内锁：保证“原子决策 + 防重放检查 + 执行”序列串行化。
         self._lock = threading.RLock()
 
@@ -265,6 +270,84 @@ class ActionGateManager:
         if not callable(fn):
             raise ValueError('执行器必须是可调用对象')
         self._executors[action_type] = fn
+
+    def register_execution_result_callback(self, fn: Callable[[dict], Any]) -> None:
+        """注册执行完成/失败回调；支持同步或异步函数，供 IM 补发回执。"""
+        if not callable(fn):
+            raise ValueError('执行结果回调必须是可调用对象')
+        self._execution_result_callbacks.append(fn)
+
+    def _emit_execution_result(self, record: dict) -> None:
+        event = {
+            'type': 'action_execution_result',
+            'approval_id': str(record.get('id') or ''),
+            'thread_id': str(record.get('thread_id') or ''),
+            'status': str(record.get('status') or ''),
+            'ok': record.get('status') in ('executed', 'succeeded'),
+            'result_summary': str(record.get('result_summary') or ''),
+            'approval': dict(record),
+        }
+        for callback in tuple(self._execution_result_callbacks):
+            try:
+                value = callback(dict(event))
+                if inspect.isawaitable(value):
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        asyncio.run(value)
+                    else:
+                        loop.create_task(value)
+            except Exception:
+                logging.exception('动作执行结果回调异常 (approval_id=%s)', event['approval_id'])
+
+    @staticmethod
+    def _ownership_error(record: dict | None, *, expected_thread_id: str | None,
+                         allowed_thread_ids: Any, actor_id: str | None) -> str:
+        if expected_thread_id is None and allowed_thread_ids is None and actor_id is None:
+            return ''
+        if not isinstance(record, dict):
+            return '无法读取审批单归属，已拒绝操作'
+        actual_thread = str(record.get('thread_id') or '').strip()
+        if expected_thread_id is not None and actual_thread != str(expected_thread_id).strip():
+            return f'审批单归属会话不匹配（实际 {actual_thread or "未知"}）'
+        if allowed_thread_ids is not None:
+            if isinstance(allowed_thread_ids, (str, bytes)):
+                allowed = {str(allowed_thread_ids).strip()}
+            else:
+                try:
+                    allowed = {str(tid).strip() for tid in allowed_thread_ids}
+                except TypeError:
+                    allowed = set()
+            if actual_thread not in allowed:
+                return f'越权：会话 {actual_thread or "未知"} 不在允许审批范围'
+        if actor_id is not None:
+            owner = next((record.get(key) for key in
+                          ('actor_id', 'requester_id', 'created_by', 'owner_id')
+                          if record.get(key)), '')
+            if owner and str(owner) != str(actor_id):
+                return '越权：当前操作者无权审批此审批单'
+        return ''
+
+    def _resolve_for_ownership(self, ref: str) -> dict | None:
+        getter = getattr(self.db, 'get_action_approval', None)
+        if callable(getter):
+            try:
+                record = getter(ref)
+                if isinstance(record, dict):
+                    return record
+            except Exception:
+                pass
+        # 兼容未提供查询方法的旧 db 适配器，决策前也必须完成归属校验。
+        records = getattr(self.db, 'records', None)
+        if isinstance(records, dict):
+            codes = getattr(self.db, 'code_index', {})
+            resolved = codes.get(ref, ref) if isinstance(codes, dict) else ref
+            for record in records.values():
+                if isinstance(record, dict) and (
+                        record.get('id') == resolved or record.get('code') == ref
+                        or record.get('short_code') == ref):
+                    return dict(record)
+        return None
 
     def _decide_approval(self, ref: str, decision: str, *, channel: str, note: str):
         """调用 db.decide_action_approval 并把返回值归一化为决策字典。
@@ -357,6 +440,9 @@ class ActionGateManager:
         channel: str = 'web',
         note: str = '',
         execute: bool = True,
+        expected_thread_id: str | None = None,
+        allowed_thread_ids: Any = None,
+        actor_id: str | None = None,
     ) -> dict:
         """批准审批单；execute=True 且已注册执行器时立即受控执行。
 
@@ -365,6 +451,13 @@ class ActionGateManager:
         返回 already_decided=True，绝不二次触发执行器。
         """
         with self._lock:
+            ownership_error = self._ownership_error(
+                self._resolve_for_ownership(id_or_code),
+                expected_thread_id=expected_thread_id,
+                allowed_thread_ids=allowed_thread_ids, actor_id=actor_id)
+            if ownership_error:
+                return {'ok': False, 'error': ownership_error, 'already_decided': False,
+                        'executed': False, 'approval': None}
             # 过期单先统一清理，避免僵尸 pending 单被批准。
             try:
                 self.db.expire_stale_action_approvals()
@@ -385,13 +478,25 @@ class ActionGateManager:
             # 本次决策成功：若要求执行且执行器已注册，则受控执行。
             if execute:
                 record = self._execute_approval(record)
-            return {'ok': True, 'already_decided': False,
-                    'executed': record.get('status') in ('executed', 'failed'),
-                    'status': record.get('status'), 'approval': record}
+            executed = record.get('status') in ('executed', 'succeeded')
+            result = {'ok': record.get('status') != 'failed', 'already_decided': False,
+                      'executed': executed, 'status': record.get('status'), 'approval': record}
+            if not executed and record.get('status') == 'failed':
+                result['error'] = str(record.get('result_summary') or '动作执行失败')
+            return result
 
-    def reject(self, id_or_code: str, *, channel: str = 'web', note: str = '') -> dict:
+    def reject(self, id_or_code: str, *, channel: str = 'web', note: str = '',
+               expected_thread_id: str | None = None,
+               allowed_thread_ids: Any = None, actor_id: str | None = None) -> dict:
         """拒绝审批单：原子落 rejected 并广播 WS；重复拒绝幂等返回。"""
         with self._lock:
+            ownership_error = self._ownership_error(
+                self._resolve_for_ownership(id_or_code),
+                expected_thread_id=expected_thread_id,
+                allowed_thread_ids=allowed_thread_ids, actor_id=actor_id)
+            if ownership_error:
+                return {'ok': False, 'error': ownership_error, 'already_decided': False,
+                        'approval': None}
             try:
                 self.db.expire_stale_action_approvals()
             except Exception:
@@ -491,6 +596,7 @@ class ActionGateManager:
         record['status'] = status
         record['result_summary'] = result_summary
         self._broadcast({'type': 'action_approval_update', 'approval': record})
+        self._emit_execution_result(record)
         return record
 
     # ------------------------------------------------------------------

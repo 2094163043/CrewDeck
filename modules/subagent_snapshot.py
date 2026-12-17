@@ -1,14 +1,7 @@
 from __future__ import annotations
 
 import errno
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-    try:
-        import msvcrt
-    except ImportError:
-        msvcrt = None
+import fcntl
 import hashlib
 import json
 import math
@@ -22,7 +15,6 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from threading import RLock
 
 from .config import DATA_DIR
 
@@ -54,20 +46,6 @@ _LIMIT = 2000
 _MIB = 1024 * 1024
 _BUSY = '当前工作区已有写模式子代理正在执行，请等待完成或改用只读模式'
 _CONFLICT = '文件在本轮结束后已被修改，已拒绝覆盖以保护新改动'
-# Windows 缺少 O_NOFOLLOW；同进程锁操作串行化，避免线程同时操作文件锁。
-_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
-_PROCESS_FILE_LOCK = RLock()
-_PROCESS_HELD_LOCKS: set[tuple[int, int]] = set()
-
-
-def _file_identity(fd):
-    info = os.fstat(fd)
-    return info.st_dev, info.st_ino
-
-
-def _release_process_lock(fd):
-    with _PROCESS_FILE_LOCK:
-        _PROCESS_HELD_LOCKS.discard(_file_identity(fd))
 
 
 def _relative(root, value, *, absolute=False, no_links=False):
@@ -144,26 +122,12 @@ def _lock_dir(workspace_dir, lock_root):
 
 
 def _try_lock(fd):
-    with _PROCESS_FILE_LOCK:
-        identity = _file_identity(fd)
-        if fcntl is None and identity in _PROCESS_HELD_LOCKS:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
             return False
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                # 非 Windows 且没有 fcntl 的极端环境仅协调本进程线程。
-                _PROCESS_HELD_LOCKS.add(identity)
-                return True
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                return False
-            raise
-        if fcntl is None:
-            _PROCESS_HELD_LOCKS.add(identity)
+        raise
     return True
 
 
@@ -175,15 +139,10 @@ def paths_overlap(paths_a: list[str] | None, paths_b: list[str] | None) -> bool:
 @contextmanager
 def _coordinated(directory):
     # 协调锁文件不删除，避免并发调用锁住不同的索引节点。
-    fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+    fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        with _PROCESS_FILE_LOCK:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            yield
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
     finally:
         os.close(fd)
 
@@ -192,9 +151,8 @@ def _held_workspace_locks(directory):
     for path in directory.glob('*.lock'):
         if path.name == '.coord.lock':
             continue
-        with os.fdopen(os.open(path, os.O_RDONLY | _NOFOLLOW), 'r', encoding='utf-8') as stream:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'r', encoding='utf-8') as stream:
             if _try_lock(stream.fileno()):
-                _release_process_lock(stream.fileno())
                 path.unlink()
                 continue
             try:
@@ -215,9 +173,13 @@ def _held_workspace_locks(directory):
         if metadata_valid:
             holder_kind = meta.get('holder_kind')
             workspace_dir = meta.get('workspace_dir')
+            subagent_index = meta.get('subagent_index')
             lock.update(thread_id=meta.get('thread_id') if isinstance(meta.get('thread_id'), str) else '',
                         holder_kind=holder_kind if isinstance(holder_kind, str) and holder_kind else 'subagent',
                         title=meta.get('title') if isinstance(meta.get('title'), str) else '',
+                        thread_title=meta.get('thread_title') if isinstance(meta.get('thread_title'), str) else '',
+                        subagent_index=(subagent_index if type(subagent_index) is int and subagent_index > 0 else None),
+                        holder_label=meta.get('holder_label') if isinstance(meta.get('holder_label'), str) else '',
                         workspace_dir=workspace_dir if isinstance(workspace_dir, str) else '')
         # 损坏元数据没有可扩展字段，保留旧形状以兼容既有精确断言。
         yield lock
@@ -230,16 +192,7 @@ def is_pid_alive(pid: int | None) -> bool:
     try:
         status = Path(f'/proc/{pid}/status').read_text(encoding='utf-8', errors='replace')
     except OSError:
-        # Windows 没有 /proc，改用系统信号 0 探测进程是否存在。
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-        return True
+        return False
     for line in status.splitlines():
         if line.startswith('State:'):
             fields = line.split(':', 1)[1].split()
@@ -299,15 +252,41 @@ def inspect_workspace_lock_conflicts(workspace_dir: str, lock_root: Path | str |
     return sorted(conflicts, key=lambda lock: lock['ts'])
 
 
+def _lock_thread_title(lock: dict) -> str:
+    return str(lock.get('thread_title') or lock.get('title') or '').strip()
+
+
+def _lock_subagent_index(lock: dict) -> int | None:
+    value = lock.get('subagent_index')
+    return value if type(value) is int and value > 0 else None
+
+
+def format_lock_holder_label(lock: dict) -> str:
+    """返回持锁方的可读归属；优先使用锁内已解析好的标签。"""
+    saved = str(lock.get('holder_label') or '').strip()
+    if saved:
+        return saved
+    title = _lock_thread_title(lock)
+    short_title = title[:24]
+    if lock.get('holder_kind') == 'main_turn':
+        return f'会话「{short_title}」' if title else (
+            lock.get('run_id') or (f"PID {lock['pid']}" if lock.get('pid') else '未知任务'))
+    subagent_index = _lock_subagent_index(lock)
+    if lock.get('holder_kind') == 'subagent' or subagent_index is not None:
+        if title and subagent_index is not None:
+            return f'「{short_title}」子代理{subagent_index}'
+        if title:
+            return f'「{short_title}」子代理'
+        if subagent_index is not None:
+            return f'子代理{subagent_index}'
+    return lock.get('run_id') or (f"PID {lock['pid']}" if lock.get('pid') else '未知任务')
+
+
 def format_lock_conflict_summary(conflicts: list[dict]) -> tuple[str, str]:
     """将锁冲突列表格式化为持锁任务与重叠路径摘要。"""
     holder_names = []
     for lock in conflicts:
-        title = str(lock.get('title') or '').strip()
-        if lock.get('holder_kind') == 'main_turn' and title:
-            name = f'会话「{title[:24]}」'
-        else:
-            name = lock.get('run_id') or (f"PID {lock['pid']}" if lock.get('pid') else '未知任务')
+        name = format_lock_holder_label(lock)
         if name not in holder_names:
             holder_names.append(name)
     holders = '、'.join(holder_names[:4]) + (' 等' if len(holder_names) > 4 else '') if holder_names else '未知任务'
@@ -318,6 +297,24 @@ def format_lock_conflict_summary(conflicts: list[dict]) -> tuple[str, str]:
                 overlap_paths.append(path)
     overlaps = '、'.join(overlap_paths[:4]) if overlap_paths else '待确认'
     return holders, overlaps
+
+
+def build_lock_wait_payload(conflicts: list[dict]) -> dict:
+    """构建排队等锁的结构化归属，重叠路径仅保留在 payload 中。"""
+    holders = []
+    for lock in conflicts:
+        overlap_paths = lock.get('overlap_paths') or []
+        holders.append(dict(
+            run_id=str(lock.get('run_id') or ''),
+            holder_kind=str(lock.get('holder_kind') or 'subagent'),
+            thread_id=str(lock.get('thread_id') or ''),
+            thread_title=_lock_thread_title(lock),
+            subagent_index=_lock_subagent_index(lock),
+            label=format_lock_holder_label(lock),
+            overlap_paths=[str(path) for path in overlap_paths if str(path)],
+        ))
+    summary, _ = format_lock_conflict_summary(conflicts)
+    return dict(holders=holders, summary=summary)
 
 
 def is_workspace_write_locked(workspace_dir: str, lock_root: Path | str | None = None, *,
@@ -476,7 +473,8 @@ def collect_concurrent_locked_paths(workspace_dir: str, lock_root=None, *, run_i
 def acquire_workspace_write_lock(workspace_dir: str, run_id: str = '', lock_root: Path | str | None = None, *,
                                  allowed_paths: list[str] | str | None = None,
                                  ignore_run_ids: set[str] | frozenset[str] | None = None,
-                                 thread_id: str = '', holder_kind: str = 'subagent', title: str = ''):
+                                 thread_id: str = '', holder_kind: str = 'subagent', title: str = '',
+                                 thread_title: str = '', subagent_index: int | None = None):
     root = Path(workspace_dir).resolve()
     paths = normalize_allowed_paths(str(root), allowed_paths)
     started_ts = time.time()
@@ -487,14 +485,16 @@ def acquire_workspace_write_lock(workspace_dir: str, run_id: str = '', lock_root
         with _coordinated(directory):
             if _has_conflict(directory, paths, ignore_run_ids=ignore_run_ids):
                 raise ValueError(_BUSY)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             stream = stack.enter_context(os.fdopen(fd, 'w'))
             try:
                 if not _try_lock(fd):
                     raise ValueError(_BUSY)
                 json.dump(dict(run_id=run_id, pid=os.getpid(), ts=time.time(), allowed_paths=paths,
                                 workspace_dir=str(root), thread_id=str(thread_id or ''),
-                                holder_kind=str(holder_kind or 'subagent'), title=str(title or '')), stream)
+                                holder_kind=str(holder_kind or 'subagent'), title=str(title or ''),
+                                thread_title=str(thread_title or title or ''),
+                                subagent_index=(subagent_index if type(subagent_index) is int and subagent_index > 0 else None)), stream)
                 stream.flush()
             except BaseException:
                 path.unlink()
@@ -504,8 +504,7 @@ def acquire_workspace_write_lock(workspace_dir: str, run_id: str = '', lock_root
         finally:
             with _coordinated(directory):
                 _record_recent_workspace_lock(directory, run_id, started_ts, time.time(), paths, str(root))
-                path.unlink(missing_ok=True)
-                _release_process_lock(fd)
+                path.unlink()
 
 
 def _git(root, *args):

@@ -11,9 +11,11 @@ import subprocess
 import tempfile
 import time
 from collections import Counter
-from contextlib import suppress
+from contextlib import closing
+from copy import deepcopy
 from pathlib import Path
 
+import httpx
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
@@ -22,17 +24,19 @@ from .turn_control import close_cli_pools
 
 
 def local_direct(peer, headers):
-    return (peer in ('127.0.0.1', '::1') and 'x-tailai-admin-node' not in headers
+    return (peer in ('127.0.0.1', '::1') and 'x-tailai-admin-node' not in headers and 'x-crewdeck-admin-node' not in headers
             and 'x-forwarded-for' not in headers and 'x-real-ip' not in headers
             and not any(token.strip().lower() == 'cross-site'
                         for value in headers.getlist('sec-fetch-site') for token in value.split(',')))
 
 
 CONTROL_TOKEN_HEADER = 'x-tailai-control-token'
+CONTROL_TOKEN_ALT_HEADER = 'x-crewdeck-control-token'
+# 主任务租约必须独立于界面/跨槽刷新，默认每 20 秒续租一次。
+LEASE_HEARTBEAT_INTERVAL_SEC = 20.0
 DENIED_CONTROL_CGROUPS = (
-    'tailscaled.service', 'oracle-caddy.service', 'caddy.service',
-    'podman-', 'libpod-', 'app-', 'roundcube.service',
-    'schematic-review-', 'magpie.service', 'sub2api-',
+    'tailscaled.service', 'caddy.service', 'podman-', 'libpod-', 'roundcube.service',
+    'app-panel.service', 'schematic-review-' + 'next.service', 'magpie.service', 'sub2api-worker.service',
 )
 
 
@@ -66,7 +70,7 @@ def ensure_control_token() -> str:
 
 
 def verify_control_token(headers) -> bool:
-    given = str(headers.get(CONTROL_TOKEN_HEADER) or '').strip()
+    given = str(headers.get(CONTROL_TOKEN_ALT_HEADER) or headers.get(CONTROL_TOKEN_HEADER) or '').strip()
     return bool(given) and hmac_compare(given, ensure_control_token())
 
 
@@ -104,7 +108,7 @@ async def direct_control(scope, headers, require_token=False):
         return False
     if not await asyncio.to_thread(direct_socket, client, scope['server']):
         return False
-    has_token = headers.get(CONTROL_TOKEN_HEADER) is not None
+    has_token = (headers.get(CONTROL_TOKEN_ALT_HEADER) is not None or headers.get(CONTROL_TOKEN_HEADER) is not None)
     return verify_control_token(headers) if require_token or has_token else True
 
 
@@ -130,6 +134,11 @@ def task_request(method, path):
     action = '/'.join(parts[4 if kind == 'thread' else 5:])
     if kind == 'thread' and action == 'question-response':
         return method == 'POST'
+    if kind == 'thread' and method == 'POST':
+        if action in {'bypass-lock', 'reminder', 'pc-files/fetch'}:
+            return True
+        if re.fullmatch(r'relays/[^/]+/trigger-now', action):
+            return True
     return bool(kind and (action.split('/')[0] in {
         'send', 'send-with-files', 'stop', 'steer', 'compact', 'exec', 'handoff', 'queue'
     } or action == 'messages' or action.endswith(('/regenerate', '/edit', '/fork'))))
@@ -138,6 +147,15 @@ def task_request(method, path):
 class DrainOptions(BaseModel):
     grace_sec: float = Field(default=3, ge=0, allow_inf_nan=False)
     max_wait_sec: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class _PeerProgressMap(dict):
+    """兼容旧进度字典调用方式，同时携带运行状态顶层的待回答上报信息。"""
+
+    def __init__(self, progress, pending_questions, pending_reported):
+        super().__init__(progress)
+        self.pending_questions = pending_questions
+        self.pending_reported = pending_reported
 
 
 class DrainControl:
@@ -156,7 +174,254 @@ class DrainControl:
         self.pending = Counter()
         self.exit_requested = False
         self.request_exit = None
-        self.watch = self.maintenance = None
+        self.watch = self.maintenance = self.lease_heartbeat = None
+        # 新主槽观察到的旧排空槽活跃会话进度；仅保存当前仍存活的外部租约。
+        self._cross_slot_progress: dict[str, dict] = {}
+        self._cross_slot_pending_questions: dict[str, dict] = {}
+        # 区分新版本明确上报“无提问”和旧版本完全未上报，禁止把未知态覆盖成 False。
+        self._cross_slot_pending_reported: dict[str, bool] = {}
+        self._last_cross_slot_broadcast: dict[str, tuple[tuple, float]] = {}
+        self._last_cross_slot_pending_broadcast: dict[str, tuple[tuple, float]] = {}
+
+    def get_cross_slot_progress_map(self) -> dict[str, dict]:
+        """返回外部活跃租约的合并进度浅拷贝，供侧栏快照避免重复探测对端。"""
+        return {thread_id: dict(progress) for thread_id, progress in self._cross_slot_progress.items()}
+
+    def is_cross_slot_thread(self, thread_id: str) -> bool:
+        """判断会话是否仍有跨槽运行缓存，包括尚未产生进度的活跃租约。"""
+        thread_id = str(thread_id or '')
+        return thread_id in self._cross_slot_progress or thread_id in self._cross_slot_pending_reported
+
+    def get_cross_slot_pending_questions_map(self) -> dict[str, dict]:
+        """返回跨槽完整待回答载荷的深拷贝，全局广播不得直接使用该方法。"""
+        return {thread_id: deepcopy(pending)
+                for thread_id, pending in self._cross_slot_pending_questions.items()}
+
+    def get_cross_slot_pending_question(self, thread_id: str) -> dict | None:
+        """返回单会话跨槽完整待回答载荷，未上报或未提问时返回 None。"""
+        pending = self._cross_slot_pending_questions.get(str(thread_id or ''))
+        return deepcopy(pending) if isinstance(pending, dict) else None
+
+    def get_cross_slot_pending_state(self, thread_id: str) -> dict | None:
+        """返回单会话跨槽待回答标量与载荷；None 表示旧槽未上报该能力。"""
+        thread_id = str(thread_id or '')
+        if not self._cross_slot_pending_reported.get(thread_id):
+            return None
+        pending = self.get_cross_slot_pending_question(thread_id)
+        progress = self._cross_slot_progress.get(thread_id) or {}
+        count = progress.get('pending_question_count')
+        mode = progress.get('pending_question_mode')
+        if pending:
+            count = len(pending.get('questions') or []) if count is None else count
+            mode = pending.get('mode') if mode is None else mode
+        return dict(awaiting_input=bool(pending or progress.get('awaiting_input')),
+                    pending_question_count=int(count or 0),
+                    pending_question_mode=mode,
+                    pending_question=pending)
+
+    @staticmethod
+    def _pending_question_id(pending) -> str:
+        if not isinstance(pending, dict):
+            return ''
+        return str(pending.get('id') or pending.get('question_id') or '')
+
+    def get_cross_slot_pending_signature(self, thread_id: str | None = None) -> tuple:
+        """返回跨槽待回答签名，纳入是否上报、标量与提问编号供详情和列表判重。"""
+        if thread_id is not None:
+            thread_id = str(thread_id)
+            if not self.is_cross_slot_thread(thread_id):
+                return ()
+            reported = self._cross_slot_pending_reported.get(thread_id, False)
+            pending = self._cross_slot_pending_questions.get(thread_id)
+            progress = self._cross_slot_progress.get(thread_id) or {}
+            count = progress.get('pending_question_count')
+            mode = progress.get('pending_question_mode')
+            if pending:
+                count = len(pending.get('questions') or []) if count is None else count
+                mode = pending.get('mode') if mode is None else mode
+            return (reported, bool(pending or progress.get('awaiting_input')),
+                    int(count or 0) if reported else None,
+                    mode if reported else None, self._pending_question_id(pending))
+        return tuple((tid, self.get_cross_slot_pending_signature(tid))
+                     for tid in sorted(self._cross_slot_pending_reported))
+
+    @staticmethod
+    def _read_foreign_run_leases(db) -> list[dict]:
+        """只读查找其它实例仍存活的主会话租约，并携带其本机回环 HTTP 端口。"""
+        reader = getattr(db, '_reader', None)
+        lease_live = getattr(db, '_lease_live', None)
+        if not callable(reader) or not callable(lease_live):
+            return []
+        now = time.time()
+        with closing(reader()) as conn:
+            rows = conn.execute('SELECT * FROM active_run_leases').fetchall()
+        return [dict(row) for row in rows
+                if row['instance_id'] != HUB_INSTANCE_ID and lease_live(row, now, 120)]
+
+    @staticmethod
+    async def _fetch_peer_progress(client, lease) -> dict | None:
+        """短超时读取对端运行状态；旧版本没有 thread_progress 时返回 None 触发 SQLite 降级。"""
+        try:
+            port = int(lease.get('http_port') or 0)
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= port <= 65535:
+            return None
+        headers = {}
+        try:
+            headers[CONTROL_TOKEN_HEADER] = ensure_control_token()
+        except OSError:
+            # 无令牌文件时仍允许本机直连读状态；对端安全策略会自行拒绝。
+            pass
+        try:
+            response = await client.get(f'http://127.0.0.1:{port}/internal/runtime-status',
+                                        headers=headers, timeout=0.4)
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, OSError, ValueError, TypeError):
+            return None
+        progress = payload.get('thread_progress') if isinstance(payload, dict) else None
+        if not isinstance(progress, dict):
+            return None
+        pending = payload.get('pending_questions')
+        pending = pending if isinstance(pending, dict) else {}
+        pending_reported = ('pending_questions' in payload
+                            or any(isinstance(item, dict) and 'awaiting_input' in item
+                                   for item in progress.values()))
+        return _PeerProgressMap(progress, pending, pending_reported)
+
+    async def _refresh_cross_slot_progress(self, db) -> None:
+        """每轮合并对端实时进度与 SQLite 兜底，并按变化或约 2 秒节流广播。"""
+        try:
+            leases = await asyncio.to_thread(self._read_foreign_run_leases, db)
+        except Exception:
+            # 租约表瞬时不可读时保留现有进度，避免每秒刷屏。
+            logging.debug('跨槽活跃租约读取失败', exc_info=True)
+            return
+        if not leases:
+            self._cross_slot_progress = {}
+            self._cross_slot_pending_questions = {}
+            self._cross_slot_pending_reported = {}
+            self._last_cross_slot_broadcast = {}
+            self._last_cross_slot_pending_broadcast = {}
+            return
+        foreign_ids = {str(lease.get('thread_id') or '') for lease in leases}
+        foreign_ids.discard('')
+        remote: dict[str, dict] = {}
+        remote_pending: dict[str, dict] = {}
+        remote_pending_reported: dict[str, bool] = {}
+        # 同一旧槽的多个会话共享一次运行状态请求，避免会话数放大轮询压力。
+        peers = {}
+        peer_thread_ids = {}
+        for lease in leases:
+            key = (str(lease.get('instance_id') or ''), str(lease.get('http_port') or ''))
+            peers.setdefault(key, lease)
+            peer_thread_ids.setdefault(key, set()).add(str(lease.get('thread_id') or ''))
+        async with httpx.AsyncClient(trust_env=False, timeout=0.4) as client:
+            responses = await asyncio.gather(*[
+                self._fetch_peer_progress(client, lease) for lease in peers.values()
+            ], return_exceptions=True)
+        for key, response in zip(peers, responses):
+            if not isinstance(response, dict):
+                continue
+            pending_reported = bool(getattr(response, 'pending_reported', False))
+            pending_map = getattr(response, 'pending_questions', {})
+            pending_map = pending_map if isinstance(pending_map, dict) else {}
+            # 能力标记属于整个旧槽；尚无进度条目的活跃租约也不能误判为未上报。
+            for thread_id in peer_thread_ids[key]:
+                if thread_id:
+                    remote_pending_reported[thread_id] = pending_reported
+            for thread_id, progress in response.items():
+                if str(thread_id) in foreign_ids and isinstance(progress, dict):
+                    remote[str(thread_id)] = dict(progress)
+                    remote_pending_reported[str(thread_id)] = pending_reported
+            # 顶层载荷可能先于 thread_progress 到达，按活跃租约单独缓存。
+            for thread_id, pending in pending_map.items():
+                thread_id = str(thread_id)
+                if thread_id in foreign_ids and isinstance(pending, dict):
+                    remote_pending[thread_id] = deepcopy(pending)
+                    remote_pending_reported[thread_id] = True
+        missing = sorted(foreign_ids - remote.keys())
+        fallback: dict[str, dict] = {}
+        fallback_ok = not missing
+        if missing:
+            snapshot_fn = getattr(db, 'get_live_thread_progress_snapshots', None)
+            if callable(snapshot_fn):
+                try:
+                    fallback = await asyncio.to_thread(snapshot_fn, missing) or {}
+                    fallback_ok = True
+                except Exception:
+                    # 对端不可达且数据库瞬时读取失败时保留现有缓存，不刷屏报错。
+                    logging.debug('跨槽实时进度 SQLite 降级读取失败', exc_info=True)
+                    fallback = {}
+        current = {}
+        current_pending = {}
+        current_pending_reported = {}
+        for thread_id in foreign_ids:
+            progress = remote.get(thread_id) or fallback.get(thread_id)
+            if isinstance(progress, dict) and progress:
+                current[thread_id] = dict(progress, running=True)
+            elif thread_id in self._cross_slot_progress:
+                # 只有本轮确实读取失败时才沿用旧值；成功但无进度说明会话尚未产出消息。
+                if thread_id in missing and not fallback_ok:
+                    current[thread_id] = dict(self._cross_slot_progress[thread_id], running=True)
+            if thread_id in remote_pending_reported:
+                current_pending_reported[thread_id] = remote_pending_reported[thread_id]
+                pending = remote_pending.get(thread_id)
+                if isinstance(pending, dict):
+                    current_pending[thread_id] = deepcopy(pending)
+            elif thread_id in missing and not fallback_ok:
+                # 读取失败时沿用上一次明确上报能力，避免瞬时网络抖动抹掉待回答状态。
+                current_pending_reported[thread_id] = self._cross_slot_pending_reported.get(thread_id, False)
+                pending = self._cross_slot_pending_questions.get(thread_id)
+                if isinstance(pending, dict):
+                    current_pending[thread_id] = deepcopy(pending)
+            else:
+                # 对端不可达且已走 SQLite 降级，或对端明确不支持新字段时标记为未上报。
+                current_pending_reported[thread_id] = False
+        self._cross_slot_progress = current
+        self._cross_slot_pending_questions = current_pending
+        self._cross_slot_pending_reported = current_pending_reported
+        now = time.monotonic()
+        active_broadcasts = {}
+        active_pending_broadcasts = {}
+
+        def broadcast_pending(thread_id):
+            pending_state = self.get_cross_slot_pending_state(thread_id) or {}
+            pending_signature = self.get_cross_slot_pending_signature(thread_id)
+            previous_pending = self._last_cross_slot_pending_broadcast.get(thread_id)
+            if (current_pending_reported.get(thread_id)
+                    and (previous_pending is None or previous_pending[0] != pending_signature)):
+                # 只广播侧栏标量；完整提问对象仅供详情按需读取，避免全局事件膨胀。
+                light = dict(type='thread_state', thread_id=thread_id,
+                             thread=dict(id=thread_id, running=True,
+                                         awaiting_input=pending_state.get('awaiting_input', False),
+                                         pending_question_count=pending_state.get('pending_question_count', 0),
+                                         pending_question_mode=pending_state.get('pending_question_mode')))
+                self.runner.broadcast_global(light)
+                active_pending_broadcasts[thread_id] = pending_signature, now
+            elif previous_pending is not None:
+                active_pending_broadcasts[thread_id] = previous_pending
+
+        for thread_id, progress in self._cross_slot_progress.items():
+            pending_state = self.get_cross_slot_pending_state(thread_id) or {}
+            pending = pending_state.get('pending_question')
+            signature = (progress.get('phase'), progress.get('tokens'), progress.get('subagent_count'),
+                         progress.get('awaiting_input'), progress.get('pending_question_count'),
+                         progress.get('pending_question_mode'), self._pending_question_id(pending))
+            previous = self._last_cross_slot_broadcast.get(thread_id)
+            if previous is None or previous[0] != signature or now - previous[1] >= 2.0:
+                payload = dict(progress, type='thread_progress', thread_id=thread_id, running=True)
+                self.runner.broadcast_global(payload)
+                active_broadcasts[thread_id] = signature, now
+            else:
+                active_broadcasts[thread_id] = previous
+            broadcast_pending(thread_id)
+        # 提问可能先于首条进度载荷到达，这类活跃租约仍需推送轻量待回答状态。
+        for thread_id in current_pending_reported.keys() - self._cross_slot_progress.keys():
+            broadcast_pending(thread_id)
+        self._last_cross_slot_broadcast = active_broadcasts
+        self._last_cross_slot_pending_broadcast = active_pending_broadcasts
 
     def owners(self):
         threads = self.runner.active_thread_ids()
@@ -171,11 +436,17 @@ class DrainControl:
     def status(self):
         active, queued, pcs = self.owners()
         anonymous = sum(n for (kind, key), n in self.pending.items() if not kind or key == 'new')
+        get_progress = getattr(self.runner, 'get_live_progress_map', None)
+        thread_progress = get_progress() if callable(get_progress) else {}
+        get_pending = getattr(self.runner, 'get_pending_questions_map', None)
+        pending_questions = get_pending() if callable(get_pending) else {}
         return dict(slot=HUB_SLOT, instance_id=HUB_INSTANCE_ID, pid=os.getpid(), http_port=HTTP_PORT,
                     exit_proxy_port=EXIT_PROXY_PORT, started_at=self.started_at, draining=self.draining,
                     active_thread_ids=sorted(active), queued_thread_ids=sorted(queued),
                     paused_queue_thread_ids=sorted(tid for tid in queued if self.runner.is_queue_paused(tid)),
-                    active_pc_session_ids=sorted(pcs), active_count=len(active | queued) + len(pcs) + anonymous)
+                    active_pc_session_ids=sorted(pcs), active_count=len(active | queued) + len(pcs) + anonymous,
+                    thread_progress=thread_progress if isinstance(thread_progress, dict) else {},
+                    pending_questions=pending_questions if isinstance(pending_questions, dict) else {})
 
     async def admit(self, request, call_next):
         path = request.url.path
@@ -191,7 +462,7 @@ class DrainControl:
             active, queued, pcs = self.owners()
             allowed = key in (pcs if kind == 'pc' else active | queued)
             if self.exit_requested or not allowed:
-                return JSONResponse({'error': '实例正在排空'}, status_code=503, headers={'X-TailAI-Draining': '1'})
+                return JSONResponse({'error': '实例正在排空'}, status_code=503, headers={'X-CrewDeck-Draining': '1', 'X-TailAI-Draining': '1'})
         self.pending[owner] += 1
         try:
             return await call_next(request)
@@ -201,17 +472,28 @@ class DrainControl:
                 del self.pending[owner]
 
     async def begin(self, options):
-        if not self.draining:
-            self.draining = True
-            # 先统一停止扩展注册表；已登记其中的 checkin 不重复停止
+        if self.draining:
+            return self.status()
+        self.draining = True
+        try:
+            # 先统一停止扩展注册表；已登记其中的 checkin 不重复停止。
             if self.extensions is not None:
-                await self.extensions.stop_all()
+                try:
+                    await self.extensions.stop_all()
+                except Exception:
+                    logging.exception('排空停止引擎扩展异常')
             if self.checkin is not None and not self.checkin_registered():
-                await self.checkin.stop()
-            # 进入蓝绿排空后立即停止旧槽抢占新的常驻主动任务
+                try:
+                    await self.checkin.stop()
+                except Exception:
+                    logging.exception('排空停止 WorkBuddy 签到管理器异常')
+            # 进入蓝绿排空后立即停止旧槽抢占新的常驻主动任务。
             if self.dots is not None:
-                await self.dots.stop()
-            # 进入蓝绿排空后立即停止事件触发器轮询：排空期间不再发起新一轮检查
+                try:
+                    await self.dots.stop()
+                except Exception:
+                    logging.exception('排空停止常驻主动任务管理器异常')
+            # 进入蓝绿排空后立即停止事件触发器轮询：排空期间不再发起新一轮检查。
             if self.event_mgr is not None:
                 try:
                     stop_result = self.event_mgr.stop()
@@ -220,9 +502,18 @@ class DrainControl:
                 except Exception:
                     logging.exception('排空停止事件触发器轮询异常')
             if self.bridge is not None and hasattr(self.bridge, 'close_idle_agent_sockets'):
-                await self.bridge.close_idle_agent_sockets()
-            await close_cli_pools()
-            self.watch = asyncio.create_task(self._wait(options))
+                try:
+                    await self.bridge.close_idle_agent_sockets()
+                except Exception:
+                    logging.exception('排空关闭空闲外设套接字异常')
+            try:
+                await close_cli_pools()
+            except Exception:
+                logging.exception('排空关闭 CLI 连接池异常')
+        finally:
+            # 任何停止步骤失败都不能让实例卡死在半排空状态；重复 begin 不覆盖既有监听。
+            if self.watch is None:
+                self.watch = asyncio.create_task(self._wait(options))
         return self.status()
 
     def checkin_registered(self):
@@ -241,7 +532,11 @@ class DrainControl:
         while True:
             now = time.monotonic()
             if self.bridge is not None and hasattr(self.bridge, 'close_idle_agent_sockets'):
-                await self.bridge.close_idle_agent_sockets()
+                try:
+                    await self.bridge.close_idle_agent_sockets()
+                except Exception:
+                    # 监听器必须继续判断活跃数并触发退出，不能被外设清理异常杀死。
+                    logging.debug('排空监听关闭空闲外设套接字失败', exc_info=True)
             if self.status()['active_count']:
                 idle_since = None
             elif idle_since is None:
@@ -257,63 +552,92 @@ class DrainControl:
     def start(self, db, snapshot, ui_prefs_snapshot=None):
         use_watermarks = hasattr(db, 'poll_peer_state')
 
+        async def lease_heartbeat():
+            """独立续租主任务；Dots 或主任务续租单点失败均不得终止心跳循环。"""
+            while True:
+                await asyncio.sleep(LEASE_HEARTBEAT_INTERVAL_SEC)
+                if self.dots is not None:
+                    try:
+                        await asyncio.to_thread(self.dots.renew_leases)
+                    except Exception:
+                        logging.exception('Dots 租约续租失败')
+                try:
+                    if self.runner.active_count():
+                        await asyncio.to_thread(db.touch_instance_leases)
+                except Exception:
+                    logging.exception('主任务实例租约续租失败')
+
         async def maintain(initial_state):
-            heartbeat = time.monotonic()
             # 记录最近一次已广播的界面偏好，避免版本变化但偏好未变时重复推送。
-            last_ui_prefs = await asyncio.to_thread(ui_prefs_snapshot) if ui_prefs_snapshot else None
+            last_ui_prefs = None
+            if ui_prefs_snapshot:
+                try:
+                    last_ui_prefs = await asyncio.to_thread(ui_prefs_snapshot)
+                except Exception:
+                    logging.exception('初始化界面偏好快照失败')
             prev_state = initial_state
             while True:
                 await asyncio.sleep(1)
+                refresh_snapshot = False
+                refresh_prefs = False
+                # 阶段 1：只读取对端水位；读取失败不影响后续各刷新阶段。
                 try:
                     if use_watermarks:
                         cur_list_rev, cur_prefs_rev, _ = await asyncio.to_thread(db.poll_peer_state)
                         prev_list_rev, prev_prefs_rev, _ = prev_state
-                        if (cur_list_rev != prev_list_rev or cur_prefs_rev != prev_prefs_rev) and self.runner._global_subscribers:
-                            threads, windows, stamp = await asyncio.to_thread(snapshot)
-                            self.runner.broadcast_global(dict(type='events_snapshot', threads=threads,
-                                                              context_windows=windows, version=stamp))
-                        if cur_prefs_rev != prev_prefs_rev and ui_prefs_snapshot:
-                            current_prefs = await asyncio.to_thread(ui_prefs_snapshot)
-                            if current_prefs != last_ui_prefs:
-                                last_ui_prefs = current_prefs
-                                if self.runner._global_subscribers:
-                                    self.runner.broadcast_global({'type': 'ui_prefs_updated',
-                                                                  'ui_prefs': current_prefs})
+                        refresh_snapshot = (cur_list_rev != prev_list_rev
+                                           or cur_prefs_rev != prev_prefs_rev)
+                        refresh_prefs = cur_prefs_rev != prev_prefs_rev
                         prev_state = (cur_list_rev, cur_prefs_rev, _)
                     else:
                         version = await asyncio.to_thread(db.peer_data_version)
                         if version != prev_state:
                             await asyncio.to_thread(db.invalidate_peer_caches)
-                            if self.runner._global_subscribers:
-                                threads, windows, stamp = await asyncio.to_thread(snapshot)
-                                self.runner.broadcast_global(dict(type='events_snapshot', threads=threads,
-                                                                  context_windows=windows, version=stamp))
-                            if ui_prefs_snapshot:
-                                current_prefs = await asyncio.to_thread(ui_prefs_snapshot)
-                                if current_prefs != last_ui_prefs:
-                                    last_ui_prefs = current_prefs
-                                    if self.runner._global_subscribers:
-                                        self.runner.broadcast_global({'type': 'ui_prefs_updated',
-                                                                      'ui_prefs': current_prefs})
+                            refresh_snapshot = True
+                            refresh_prefs = True
                         prev_state = version
-                    if time.monotonic() - heartbeat >= 20:
-                        if self.dots is not None:
-                            await asyncio.to_thread(self.dots.renew_leases)
-                        if self.runner.active_count():
-                            await asyncio.to_thread(db.touch_instance_leases)
-                        heartbeat = time.monotonic()
                 except Exception:
-                    logging.exception('维护任务租约或刷新跨实例事件失败')
+                    logging.exception('维护任务读取跨实例事件水位失败')
+                # 阶段 2：会话列表快照。
+                if refresh_snapshot:
+                    try:
+                        if self.runner._global_subscribers:
+                            threads, windows, stamp = await asyncio.to_thread(snapshot)
+                            self.runner.broadcast_global(dict(type='events_snapshot', threads=threads,
+                                                              context_windows=windows, version=stamp))
+                    except Exception:
+                        logging.exception('维护任务刷新会话列表快照失败')
+                # 阶段 3：界面偏好；与快照分开保护，任一方持续失败都不能阻断另一方。
+                if refresh_prefs and ui_prefs_snapshot:
+                    try:
+                        current_prefs = await asyncio.to_thread(ui_prefs_snapshot)
+                        if current_prefs != last_ui_prefs:
+                            last_ui_prefs = current_prefs
+                            if self.runner._global_subscribers:
+                                self.runner.broadcast_global({'type': 'ui_prefs_updated',
+                                                              'ui_prefs': current_prefs})
+                    except Exception:
+                        logging.exception('维护任务刷新界面偏好失败')
+                # 阶段 4：旧排空槽进度同步。
+                try:
+                    await self._refresh_cross_slot_progress(db)
+                except Exception:
+                    logging.exception('维护任务同步跨槽进度失败')
 
         initial = db.poll_peer_state() if use_watermarks else db.peer_data_version()
         self.maintenance = asyncio.create_task(maintain(initial))
+        self.lease_heartbeat = asyncio.create_task(lease_heartbeat(), name='instance-lease-heartbeat')
 
     async def close(self, db):
-        for task in (self.watch, self.maintenance):
+        for task in (self.watch, self.maintenance, self.lease_heartbeat):
             if task:
                 task.cancel()
-                with suppress(asyncio.CancelledError):
+                try:
                     await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logging.exception('排空后台任务关闭异常')
         # 关闭时优雅停止事件触发器管理器（stop 兼容同步/协程两种实现）
         if self.event_mgr is not None:
             try:

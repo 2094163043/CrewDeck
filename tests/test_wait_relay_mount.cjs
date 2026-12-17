@@ -246,7 +246,7 @@ function functionSource(source,startMarker,endMarker){
   assert.ok(start>=0 && end>start,'应能定位源码片段：'+startMarker);
   return source.slice(start,end);
 }
-const mergeControl=functionSource(shell,'  function mergeThreadKeepingTurnControl(','  // 统一唤起管理员登录弹窗');
+const mergeControl=functionSource(shell,'  function mergeThreadKeepingTurnControl(','  let authRetryTimer = null, authRetryUntil = 0;');
 const applyQueueSource=functionSource(composer,'  function applyQueueThread(','  function settlePreviousTurn(');
 const connectWsSource=functionSource(live,'  function connectThreadWs(','  function closePcSessionWs(');
 const loadThreadSource=functionSource(live,'  async function loadThread(','  async function startFreshCanvas(');

@@ -123,7 +123,7 @@ def parse_openclaw_models(output: str) -> list[dict[str, str]]:
 
 
 def check_workspace(binary, env, workspace):
-    hint = f'OpenClaw 未执行：请在当前账号的原生配置中显式设置工作区并与 TailAI 对齐：{workspace}'
+    hint = f'OpenClaw 未执行：请在当前账号的原生配置中显式设置工作区并与 CrewDeck 对齐：{workspace}'
     def query(*args):
         spawn_env = cli_platform.ensure_runner_env(env, default_home=env.get('HOME'))
         result = subprocess.run(cli_platform.prepare_subprocess_command([binary, *args, '--json'], env=spawn_env),
@@ -186,7 +186,20 @@ def event(acc, frame):
         changed.add('usage')
 
     kind = frame.get('type')
-    if frame.get('error') or kind == 'error':
+    if acc.engine == 'pi' and kind == 'auto_retry_end':
+        # Pi 的提供方错误只有在重试耗尽后才成为本轮错误；成功重试不得污染终态。
+        if frame.get('success') is True:
+            if getattr(acc, '_pi_pending_error', ''):
+                acc._pi_pending_error = ''
+                changed.add('errors')
+        else:
+            value = frame.get('finalError') or getattr(acc, '_pi_pending_error', '')
+            if isinstance(value, dict):
+                value = value.get('message') or value.get('type')
+            acc._pi_pending_error = ''
+            acc.errors.append(str(value or 'Pi 提供方重试失败')[:2000])
+            changed.add('errors')
+    elif frame.get('error') or kind == 'error':
         fail(frame.get('error') or frame.get('message'))
     if kind == 'session' and frame.get('id'):
         acc.session_id = frame['id']
@@ -211,8 +224,20 @@ def event(acc, frame):
                     setattr(acc, field, getattr(acc, field) + (block.get(block['type']) or ''))
                     changed.add(field)
             usage(message.get('usage'))
-            if message.get('stopReason') in ('error', 'aborted'):
+            stop_reason = message.get('stopReason')
+            if acc.engine == 'pi' and stop_reason in ('error', 'aborted'):
+                value = message.get('errorMessage') or (
+                    'Pi 请求已中止' if stop_reason == 'aborted' else 'Pi 提供方请求失败')
+                if isinstance(value, dict):
+                    value = value.get('message') or value.get('type')
+                acc._pi_pending_error = str(value or 'Pi 提供方请求失败')[:2000]
+                changed.add('errors')
+            elif stop_reason in ('error', 'aborted'):
                 fail(message.get('errorMessage'))
+            elif acc.engine == 'pi' and getattr(acc, '_pi_pending_error', ''):
+                # 即使没有 auto_retry_end，后续正常 assistant 终态也证明重试已恢复。
+                acc._pi_pending_error = ''
+                changed.add('errors')
         acc._embedded_seen.clear()
     if kind in ('tool_execution_start', 'tool_execution_update', 'tool_execution_end'):
         output = frame.get('result', frame.get('partialResult', ''))

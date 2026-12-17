@@ -976,41 +976,70 @@
       if (entry.pane.firstChild) entry.pane.insertBefore(summary, entry.pane.firstChild);
       else entry.pane.appendChild(summary);
     }
-    summary.classList.toggle('is-active', count > 0);
+    const active = count > 0;
+    if (summary.classList.contains('is-active') !== active) summary.classList.toggle('is-active', active);
     const countNode = summary.querySelector ? summary.querySelector('.da-summary-count') : null;
     if (countNode) {
-      countNode.textContent = count > 0
+      const countText = active
         ? '已添 ' + count + ' 条代码批注'
         : '点击代码行或行首「+」添加行内批注';
-      if (count > 0 && !countNode.querySelector('small')) {
-        const small = create('small');
-        small.textContent = '批注只暂存在当前审查作用域，发送后自动清空。';
-        countNode.appendChild(small);
-      } else if (count === 0) {
-        const small = countNode.querySelector ? countNode.querySelector('small') : null;
-        if (small) removeNode(small);
+      // 只更新文本节点，避免反复 textContent= 整块重写时销毁并重建下方 small。
+      let textNode = countNode.firstChild;
+      if (!textNode || textNode.nodeType !== 3) {
+        textNode = doc.createTextNode(countText);
+        countNode.insertBefore(textNode, countNode.firstChild);
+      } else if (textNode.data !== countText) {
+        textNode.data = countText;
+      }
+      const small = countNode.querySelector ? countNode.querySelector('small') : null;
+      if (active && !small) {
+        const note = create('small');
+        note.textContent = '批注只暂存在当前审查作用域，发送后自动清空。';
+        countNode.appendChild(note);
+      } else if (!active && small) {
+        removeNode(small);
       }
     }
     within(summary, '.da-action').forEach(function (button) {
-      if (['attach', 'send', 'clear'].includes(button.dataset.daAct)) button.disabled = count === 0;
+      if (!['attach', 'send', 'clear'].includes(button.dataset.daAct)) return;
+      if (button.disabled !== !active) button.disabled = !active;
     });
 
-    // 重新插入气泡，保证重绘 diff 后仍能按文件与行号找回批注。
-    within(entry.pane, '.da-bubble').forEach(removeNode);
-    within(entry.pane, '.da-row').forEach(function (row) { row.classList.remove('has-annotation'); });
-
+    // 轮询刷新时按 key 复用气泡；只有批注内容变化或 diff 节点确实重绘时才增删节点。
     const rows = new Map();
     within(entry.pane, '.da-row').forEach(function (row) {
       if (row.dataset && row.dataset.daKey) rows.set(row.dataset.daKey, row);
     });
+    const bubbles = new Map();
+    within(entry.pane, '.da-bubble').forEach(function (bubble) {
+      if (bubble.dataset && bubble.dataset.daBubble) bubbles.set(bubble.dataset.daBubble, bubble);
+    });
+    const annotatedRows = new Set();
     box.items.forEach(function (item) {
       // 范围批注的气泡挂在起点行（anchorKey）下方；单行批注 key 即行 key。
       const row = rows.get(item.anchorKey || item.key);
       if (!row) return;
-      row.classList.add('has-annotation');
-      const bubble = makeBubble(item);
-      if (row.nextSibling) row.parentNode.insertBefore(bubble, row.nextSibling);
-      else row.parentNode.appendChild(bubble);
+      annotatedRows.add(row);
+      const signature = JSON.stringify(item);
+      let bubble = bubbles.get(item.key);
+      if (!bubble || bubble.dataset.daSig !== signature) {
+        const replacement = makeBubble(item);
+        replacement.dataset.daSig = signature;
+        if (bubble) bubble.replaceWith(replacement);
+        else if (row.nextSibling) row.parentNode.insertBefore(replacement, row.nextSibling);
+        else row.parentNode.appendChild(replacement);
+        bubble = replacement;
+        bubbles.set(item.key, bubble);
+      } else if (bubble.previousSibling !== row) {
+        row.after(bubble);
+      }
+    });
+    bubbles.forEach(function (bubble, key) {
+      if (!box.items.some(item => item.key === key)) removeNode(bubble);
+    });
+    within(entry.pane, '.da-row').forEach(function (row) {
+      const annotated = annotatedRows.has(row);
+      if (row.classList.contains('has-annotation') !== annotated) row.classList.toggle('has-annotation', annotated);
     });
   }
 

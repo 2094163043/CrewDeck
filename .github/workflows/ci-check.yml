@@ -31,9 +31,13 @@ jobs:
           node --test clients/scripts/tests/*.test.js
       - name: Python 语法与单测
         run: |
-          python3 -m py_compile clients/shared/pc-bridge-agent/tailai_pc_agent.py clients/scripts/generate_manifest.py clients/scripts/generate_release_notes.py
-          python3 -m unittest discover -s clients/shared/pc-bridge-agent/tests -v
-          python3 -m unittest discover -s clients/scripts/tests -v
+          python3 -m compileall -q clients/scripts clients/shared/pc-bridge-agent
+          python3 -m py_compile \
+            clients/shared/pc-bridge-agent/pc_agent_file_addon.py \
+            modules/account_concurrency.py modules/account_keys.py \
+            modules/acp_runtime.py modules/pc_file_routes.py
+          python3 -m pip install -q pytest
+          python3 -m pytest -q clients/scripts/tests clients/shared/pc-bridge-agent/tests
       - name: 桌面配置与资源一致性
         run: |
           # clients/desktop/dist/ 被 .gitignore 忽略，首次检出需先同步生成再字节级校验。
@@ -45,7 +49,10 @@ jobs:
       - name: Hub 后端与前端基础静态检查
         run: |
           python3 -W error -m compileall -q app.py router.py modules/
-          node --check static/app.js
+          test -f static/src/15_pc_local_files.js && node --check static/src/15_pc_local_files.js
+          for file in static/*.js static/src/*.js; do
+            node --check "$file"
+          done
           # .gitignore 忽略 .gz/.zst，首次检出需先生成预压缩产物再执行完整一致性校验。
           node scripts/build_app_js.mjs
           git diff --exit-code -- static/app.js static/app.css static/index.html static/monitor.html static/sw.js

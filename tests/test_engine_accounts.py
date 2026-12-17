@@ -56,7 +56,7 @@ def test_devices_keys_and_terminal_target(hub, monkeypatch, tmp_path):
     app = build_api_app(db, runner.exit_router, runner)
     monkeypatch.setattr(runner, 'inspect_engines_status', AsyncMock(return_value=[]))
     set_glm_config(db, 'test-default')
-    headers = {'X-Real-IP': '100.' + '64.0.9'}
+    headers = {'X-Real-IP': '100.127.255.255'}
     with TestClient(app, headers=headers, client=('127.0.0.1',50001)) as phone, TestClient(app, headers=headers, client=('127.0.0.1',50001)) as pc:
         path = '/api/engine-accounts/glm'
         response = phone.post(path+'/add', json={'name':'工作'})
@@ -64,7 +64,12 @@ def test_devices_keys_and_terminal_target(hub, monkeypatch, tmp_path):
         g = response.json()
         key = g['items'][-1]['id']
         assert g['active'] == 'default'
-        assert pc.get(path).json() == g
+        listed = pc.get(path).json()
+        for item in listed['items']:
+            item.pop('token_usage', None)
+            item.pop('cooldowns', None)
+            item.pop('rate_limited', None)
+        assert listed == g
         resp = phone.post('/api/providers/glm-key', json={'account':key,'api_key':'test-alternate'})
         assert resp.status_code == 200 and 'test-alternate' not in resp.text
         assert not pc.get(path+'/'+key+'/key-config').json().get('api_key')
@@ -211,12 +216,12 @@ def test_web_account_rename_and_remove_preserve_archive(hub, monkeypatch, tmp_pa
     db.set_setting(gb.BINDINGS, {'codex': {key: {'name': '第二个账号', 'provider_id': 'custom_mock'}}})
     ea.change(db, 'codex', activate=key)
     client = TestClient(build_api_app(db, runner.exit_router, runner),
-                        headers={'X-Real-IP': '100.' + '64.0.9'}, client=('127.0.0.1', 50001))
+                        headers={'X-Real-IP': '100.127.255.255'}, client=('127.0.0.1', 50001))
     path = '/api/engine-accounts/codex/'
     agy_path = '/api/engine-accounts/agy/'
     # 尚未写入索引的引擎（如 agy）可直接改默认账号备注名并持久化
     solo = client.post(agy_path + 'rename', json={'account': 'default', 'name': '主力默认号'}).raise_for_status().json()
-    assert solo['active'] == 'default' and solo['items'] == [{'id': 'default', 'name': '主力默认号'}]
+    assert solo['active'] == 'default' and [{k: item[k] for k in ('id', 'name')} for item in solo['items']] == [{'id': 'default', 'name': '主力默认号'}]
     assert ea.accounts(db, 'agy')['items'] == [{'id': 'default', 'name': '主力默认号'}]
     # 空名、超长名与非字符串仍返回 400
     for bad in ('', '   ', 'x' * 49, 123):
@@ -227,14 +232,17 @@ def test_web_account_rename_and_remove_preserve_archive(hub, monkeypatch, tmp_pa
     # codex 下默认账号同样可改名，且 home 仍指向默认目录
     renamed = client.post(path + 'rename', json={'account': 'default', 'name': '主力默认号'}).raise_for_status().json()
     assert renamed['active'] == key
-    assert {'id': 'default', 'name': '主力默认号'} in renamed['items']
+    assert {'id': 'default', 'name': '主力默认号'} in [
+        {k: item[k] for k in ('id', 'name')} for item in renamed['items']
+    ]
     assert ea.home('codex', 'default', Path('/legacy-home')) == Path('/legacy-home')
     assert not (ea.ROOT / 'codex' / 'default').exists()
-    assert client.post(path + 'rename', json={'account': key, 'name': '新备注'}).raise_for_status().json()['items'][-1] == {'name': '新备注', 'id': key}
+    renamed_item = client.post(path + 'rename', json={'account': key, 'name': '新备注'}).raise_for_status().json()['items'][-1]
+    assert {k: renamed_item[k] for k in ('id', 'name')} == {'name': '新备注', 'id': key}
     removed = client.post(path + 'remove', json={'account': key}).raise_for_status().json()
     # 移除活跃扩展账号后回退默认，且保留默认账号已改的备注名
     assert removed['active'] == 'default' and len(removed['items']) == 1
-    assert removed['items'] == [{'id': 'default', 'name': '主力默认号'}]
+    assert [{k: item[k] for k in ('id', 'name')} for item in removed['items']] == [{'id': 'default', 'name': '主力默认号'}]
     assert key not in removed['gateway_bindings']['codex'] and not home.exists()
     archived, = ea._trash_root().glob(f'codex-{key}-*')
     assert (archived / '模拟配置').read_text() == '需要归档'
@@ -440,7 +448,7 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         # 3. 未登录引擎首次挂载网关（即使未勾选 activate）也直接成为唯一并激活的首个账号
         db.set_setting(ea.INDEX, {})
         provider = cp.upsert_custom_provider(
-            db, 'STEP', 'https://co.air-outer.com/v1', 'fake-step-key',
+            db, 'STEP', 'https://co.example.test/v1', 'fake-step-key',
             'openai', 'direct', ['step-5'], 'step-5',
         )
         bound_id = gb.bind_cli(db, {'engine': 'pi', 'provider_id': provider['id'], 'name': 'STEP', 'model': 'step-5'})
@@ -475,7 +483,7 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         codex_cfg = clean_home / '.codex' / 'config.toml'
         codex_cfg.parent.mkdir(parents=True, exist_ok=True)
         codex_cfg.write_text(
-            'model = "gpt-6.2-astra"\nmodel_provider = "npu"\n[model_providers.npu]\nname = "ExampleGateway"\nbase_url = "https://api.example.com/v1"\n',
+            'model = "gpt-6.2-astra"\nmodel_provider = "npu"\n[model_providers.npu]\nname = "NPU365"\nbase_url = "https://api.example.com/v1"\n',
             encoding='utf-8',
         )
         assert not (codex_cfg.with_name('auth.json')).exists()
@@ -502,12 +510,12 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         app = build_api_app(db, runner.exit_router, runner)
         monkeypatch.setattr(runner, 'inspect_engines_status', AsyncMock(return_value=[]))
 
-        headers = {'X-Real-IP': '100.' + '64.0.9'}
+        headers = {'X-Real-IP': '100.127.255.255'}
         with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as client:
             listed = client.get('/api/engine-accounts/codex').raise_for_status().json()
-            assert listed['active'] == codex_account and listed['items'] == expected_codex['items']
+            assert listed['active'] == codex_account and [{k: item[k] for k in ('id', 'name')} for item in listed['items']] == [{'id': codex_account, 'name': 'OpenAI 官方 API'}]
             quotas = client.get('/api/engine-accounts/codex/quotas').raise_for_status().json()
-            assert quotas['active'] == codex_account and quotas['items'] == expected_codex['items']
+            assert quotas['active'] == codex_account and [{k: item[k] for k in ('id', 'name')} for item in quotas['items']] == [{'id': codex_account, 'name': 'OpenAI 官方 API'}]
             assert len(quotas['accounts']) == 1
             assert quotas['accounts'][0]['account_id'] == codex_account
             assert quotas['accounts'][0]['logged_in'] is True
@@ -523,7 +531,7 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
                 {'id': ea.DEFAULT, 'name': '默认账号'}, expected_codex['items'][0],
             ]}
             listed = client.get('/api/engine-accounts/codex').raise_for_status().json()
-            assert listed['active'] == codex_account and listed['items'] == logged_codex['items']
+            assert listed['active'] == codex_account and [{k: item[k] for k in ('id', 'name')} for item in listed['items']] == logged_codex['items']
             with pytest.raises(ValueError, match='已登录'):
                 ea.change(db, 'codex', remove=ea.DEFAULT)
             assert client.post('/api/engine-accounts/codex/remove', json={'account': ea.DEFAULT}).status_code == 400
@@ -621,7 +629,11 @@ def test_inherited_removed_account_falls_back_to_active(hub):
             assert ea.active(db, 'claude') == key
             exported = {}
             ea.export_selection(exported)
-            assert exported == {'TAILAI_ENGINE_ACCOUNTS': '{"claude": "' + key + '"}'}
+            selection = '{"claude": "' + key + '"}'
+            assert exported == {
+                'TAILAI_ENGINE_ACCOUNTS': selection,
+                'CREWDECK_ENGINE_ACCOUNTS': selection,
+            }
 
 
 def test_inherited_removed_last_account_falls_back_to_default(hub):
@@ -639,3 +651,37 @@ def test_inherited_rejects_invalid_selection(hub, raw):
     with pytest.raises(ValueError, match='^子任务账号选择无效$'):
         with ea.inherited(db, {'TAILAI_ENGINE_ACCOUNTS': raw}):
             pass
+
+
+def test_agy_unified_oauth_token_counts_as_logged_in(tmp_path):
+    # AGY 1.5.30 起的统一 Google 登录只写 antigravity-oauth-token-unified，不再写旧文件名。
+    cli_dir = tmp_path / '.gemini' / 'antigravity-cli'
+    cli_dir.mkdir(parents=True)
+    assert usage_core.has_local_auth(tmp_path, 'agy') is False
+    (cli_dir / 'antigravity-oauth-token-unified-session').write_text('', encoding='utf-8')
+    assert usage_core.has_local_auth(tmp_path, 'agy') is False
+    unified = cli_dir / 'antigravity-oauth-token-unified'
+    unified.write_text('', encoding='utf-8')
+    assert usage_core.has_local_auth(tmp_path, 'agy') is False
+    unified.write_text('{"token":"fake-unified"}', encoding='utf-8')
+    assert usage_core.has_local_auth(tmp_path, 'agy') is True
+
+
+def test_has_local_auth_unifies_workbuddy_and_muse(tmp_path):
+    # WorkBuddy 与 Muse 在 has_local_auth 中统一复用 inspect_*_local_auth 校验有效凭据。
+    wb_home = tmp_path / 'wb'
+    wb_home.mkdir()
+    assert usage_core.has_local_auth(wb_home, 'workbuddy') is False
+    (wb_home / '.codebuddy.json').write_text('{}', encoding='utf-8')
+    assert usage_core.has_local_auth(wb_home, 'workbuddy') is False
+    (wb_home / '.codebuddy.json').write_text('{"accessToken":"wb-token-12345678"}', encoding='utf-8')
+    assert usage_core.has_local_auth(wb_home, 'workbuddy') is True
+
+    muse_home = tmp_path / 'muse'
+    muse_cfg = muse_home / '.config' / 'muse'
+    muse_cfg.mkdir(parents=True)
+    assert usage_core.has_local_auth(muse_home, 'muse') is False
+    (muse_cfg / 'auth.json').write_text('{}', encoding='utf-8')
+    assert usage_core.has_local_auth(muse_home, 'muse') is False
+    (muse_cfg / 'auth.json').write_text('{"mechanism":"api_key","api_key":"sk-muse-fake"}', encoding='utf-8')
+    assert usage_core.has_local_auth(muse_home, 'muse') is True

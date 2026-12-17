@@ -175,6 +175,10 @@ def compact_streaming_stage_metrics(
         for index, entry in enumerate(slim_trace[:keep_from]):
             if not isinstance(entry, dict) or entry.get('kind') not in ('thinking', 'commentary'):
                 continue
+            # 提问前说明条目（question_brief=True）跳过 300 字截断，完整保留原文与标记，
+            # 避免确认后执行超过 8 步工具时前端流式收到的顶部说明被截短。
+            if entry.get('question_brief'):
+                continue
             text = entry.get('text')
             if not isinstance(text, str) or len(text) <= 300:
                 continue

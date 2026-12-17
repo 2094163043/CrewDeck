@@ -20,7 +20,7 @@ class ServerStore(context: Context) {
             val url = normalizeUrl(item.optString("url")) ?: continue
             result += ServerProfile(
                 item.optString("id").ifBlank { UUID.randomUUID().toString() },
-                item.optString("name").ifBlank { Uri.parse(url).host ?: "TailAI" },
+                item.optString("name").ifBlank { Uri.parse(url).host ?: "CrewDeck" },
                 url
             )
         }
@@ -29,7 +29,7 @@ class ServerStore(context: Context) {
 
     fun current(): ServerProfile {
         val currentUrl = normalizeUrl(prefs.getString("current_url", null)) ?: DEFAULT_URL
-        return profiles().firstOrNull { it.url == currentUrl } ?: ServerProfile("default", "TailAI", currentUrl)
+        return profiles().firstOrNull { it.url == currentUrl } ?: ServerProfile("default", "CrewDeck", currentUrl)
     }
 
     /** 只有用户实际保存过有效服务器或非空档案后，冷启动才跳过连接页。 */
@@ -44,7 +44,7 @@ class ServerStore(context: Context) {
     }
 
     fun add(name: String, url: String): ServerProfile {
-        val profile = ServerProfile(UUID.randomUUID().toString(), name.trim().ifBlank { "TailAI" }, normalizeUrl(url) ?: DEFAULT_URL)
+        val profile = ServerProfile(UUID.randomUUID().toString(), name.trim().ifBlank { "CrewDeck" }, normalizeUrl(url) ?: DEFAULT_URL)
         val values = profiles().toMutableList()
         values.removeAll { it.url == profile.url }
         values += profile

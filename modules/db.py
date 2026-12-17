@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import datetime
+from collections import deque
 from contextlib import closing
 import json
+import copy
+import logging
 import math
 import os
 import re
@@ -387,6 +390,10 @@ def _estimate_legacy_subagent_usage(row) -> tuple[int, int, int, int]:
     return result
 
 
+def _is_failed_usage_status(status: Any) -> bool:
+    return str(status or '').strip().lower() in _FAILED_USAGE_STATUSES
+
+
 def _id_batches(ids, size=400):
     """按主键去重后分批，单批最多 400 个参数，避免触碰 SQLite 变量上限。"""
     seen = set()
@@ -399,37 +406,37 @@ def _id_batches(ids, size=400):
         yield unique[start:start + size]
 
 
-def _usage_rows(conn, clauses=(), params=(), *, exclude_run_id='', exclude_message_id=None):
-    """对两张表使用同一组窗口条件，主查询只取轻量列，按需批量补查阶段指标与大文本。"""
-    predicate = ''.join(' AND ' + clause for clause in clauses)
-    no_report = 'input_tokens = 0 AND output_tokens = 0'
-    rows = [dict(row) for row in conn.execute(f"""
-        SELECT engine, model, duration_ms, input_tokens, cached_tokens, output_tokens,
+_USAGE_MESSAGE_COLUMNS = """engine, model, duration_ms, input_tokens, cached_tokens, output_tokens,
                reasoning_tokens, cost_usd, created_at, id AS msg_id, status AS msg_status,
                LENGTH(CAST(COALESCE(stage_metrics_json, '') AS BLOB)) AS sm_len, 0 AS is_subagent,
                NULL AS task, NULL AS thinking, NULL AS content, NULL AS tool_events_json, 0 AS tool_count,
                NULL AS run_id, 0.0 AS run_updated_at, NULL AS billing_provider_id,
-               NULL AS billing_model, NULL AS sm_json, 0 AS needs_legacy
-        FROM messages WHERE inherited=0 AND role='assistant' AND exit_id!='pc_imported'{predicate.format(engine='engine')}
-               {'AND id != ?' if exclude_message_id is not None else ''}
-        UNION ALL
-        SELECT harness AS engine, model, duration_ms, input_tokens, cached_tokens, output_tokens,
+               NULL AS billing_model, NULL AS sm_json, 0 AS needs_legacy"""
+
+_USAGE_RUN_COLUMNS = """harness AS engine, model, duration_ms, input_tokens, cached_tokens, output_tokens,
                reasoning_tokens, cost_usd, created_at, NULL AS msg_id, NULL AS msg_status,
                LENGTH(CAST(COALESCE(stage_metrics_json, '') AS BLOB)) AS sm_len, 1 AS is_subagent,
                NULL AS task, NULL AS thinking, NULL AS content, NULL AS tool_events_json, tool_count,
                id AS run_id, updated_at AS run_updated_at, NULL AS billing_provider_id,
                NULL AS billing_model, NULL AS sm_json,
-               CASE WHEN {no_report} THEN 1 ELSE 0 END AS needs_legacy
-        FROM subagent_runs WHERE (NOT ({no_report}) OR cost_usd > 0 OR tool_count > 0 OR
+               CASE WHEN input_tokens = 0 AND output_tokens = 0 THEN 1 ELSE 0 END AS needs_legacy"""
+
+_FAILED_USAGE_STATUSES = ('error', 'failed')
+_FAILED_USAGE_SQL = "LOWER(COALESCE(status, '')) NOT IN ('error', 'failed')"
+
+_USAGE_MESSAGE_WHERE = f"inherited=0 AND role='assistant' AND exit_id!='pc_imported' AND {_FAILED_USAGE_SQL}"
+
+_USAGE_RUN_WHERE = f"""({_FAILED_USAGE_SQL}) AND ((NOT (input_tokens = 0 AND output_tokens = 0) OR cost_usd > 0 OR tool_count > 0 OR
                  thinking != '' OR content != '' OR tool_events_json NOT IN ('[]','') OR
                  thinking_len > 0 OR last_tool_summary_json != '' OR
                  EXISTS (SELECT 1 FROM subagent_run_blobs b WHERE b.run_id=subagent_runs.id AND
-                         (b.thinking != '' OR b.tool_events_json NOT IN ('[]', '')))){predicate.format(engine='harness')}
-                 {'AND id != ?' if exclude_run_id else ''}
-        """, (*params, *((exclude_message_id,) if exclude_message_id is not None else ()),
-               *params, *((exclude_run_id,) if exclude_run_id else ())))]
+                         (b.thinking != '' OR b.tool_events_json NOT IN ('[]', '')))))"""
+
+
+def _hydrate_usage_rows(conn, rows):
+    """补齐阶段指标计费字段与旧子代理估算文本，供所有轻量计费查询共用。"""
     if not rows:
-        return
+        return []
     # 附上库命名空间，避免不同测试库或迁移库的自增主键在进程内缓存中互相串用。
     db_ns = _connection_db_ns(conn)
     for row in rows:
@@ -521,8 +528,48 @@ def _usage_rows(conn, clauses=(), params=(), *, exclude_run_id='', exclude_messa
             values = legacy_by_id.get(str(row['run_id'])) if row['run_id'] is not None else None
             if values is not None:
                 row['task'], row['thinking'], row['content'], row['tool_events_json'] = values
+    return rows
 
-    yield from rows
+
+def _usage_rows(conn, clauses=(), params=(), *, exclude_run_id='', exclude_message_id=None):
+    """对两张表使用同一组窗口条件，主查询只取轻量列，按需批量补查阶段指标与大文本。"""
+    predicate = ''.join(' AND ' + clause for clause in clauses)
+    rows = [dict(row) for row in conn.execute(f"""
+        SELECT {_USAGE_MESSAGE_COLUMNS}
+        FROM messages WHERE {_USAGE_MESSAGE_WHERE}{predicate.format(engine='engine')}
+               {'AND id != ?' if exclude_message_id is not None else ''}
+        UNION ALL
+        SELECT {_USAGE_RUN_COLUMNS}
+        FROM subagent_runs WHERE {_USAGE_RUN_WHERE}{predicate.format(engine='harness')}
+                 {'AND id != ?' if exclude_run_id else ''}
+        """, (*params, *((exclude_message_id,) if exclude_message_id is not None else ()),
+               *params, *((exclude_run_id,) if exclude_run_id else ())))]
+    yield from _hydrate_usage_rows(conn, rows)
+
+
+def _usage_rows_by_keys(conn, msg_ids=(), run_ids=()):
+    """按主键只补查发生变更的消息/子代理轻量行，供增量缓存刷新使用。"""
+    rows: list[dict] = []
+    for batch in _id_batches(msg_ids):
+        marks = ','.join('?' * len(batch))
+        rows.extend(dict(row) for row in conn.execute(
+            f"SELECT {_USAGE_MESSAGE_COLUMNS} FROM messages "
+            f"WHERE {_USAGE_MESSAGE_WHERE} AND id IN ({marks}) ORDER BY id", batch))
+    for batch in _id_batches(run_ids):
+        marks = ','.join('?' * len(batch))
+        rows.extend(dict(row) for row in conn.execute(
+            f"SELECT {_USAGE_RUN_COLUMNS} FROM subagent_runs "
+            f"WHERE {_USAGE_RUN_WHERE} AND id IN ({marks}) ORDER BY rowid", batch))
+    return _hydrate_usage_rows(conn, rows)
+
+
+def _usage_rows_all(conn):
+    """全量冷启动读取：按消息主键与子代理 rowid 顺序返回，确保增量合并顺序稳定。"""
+    rows = [dict(row) for row in conn.execute(
+        f"SELECT {_USAGE_MESSAGE_COLUMNS} FROM messages WHERE {_USAGE_MESSAGE_WHERE} ORDER BY id")]
+    rows.extend(dict(row) for row in conn.execute(
+        f"SELECT {_USAGE_RUN_COLUMNS} FROM subagent_runs WHERE {_USAGE_RUN_WHERE} ORDER BY rowid"))
+    return _hydrate_usage_rows(conn, rows)
 
 
 def _usage_entries(rows, multipliers):
@@ -537,6 +584,51 @@ def _usage_entries(rows, multipliers):
         billing_model = row['billing_model'] or model
         cost, known, rates = _effective_row_cost(payer, billing_model, *counts[:3], row['cost_usd'], multipliers.get(payer, 1.0))
         yield row, engine, model, counts, cost, known, rates
+
+
+def _usage_record(row, multipliers):
+    """将已补全的轻量行归一化为进程内可增量合并的计费记录；跳过无任何计费贡献的旧子代理行。"""
+    engine, model = str(row['engine'] or 'agy'), str(row['model'] or '')
+    counts = _usage_token_counts(row)
+    if row['is_subagent'] and not (counts[0] or counts[2]):
+        counts = _estimate_legacy_subagent_usage(row)
+        if not any(counts) and not row['cost_usd']:
+            return None
+    payer = row['billing_provider_id'] or engine
+    billing_model = row['billing_model'] or model
+    cost, known, rates = _effective_row_cost(
+        payer, billing_model, *counts[:3], row['cost_usd'], multipliers.get(payer, 1.0))
+    raw_ct = row['created_at']
+    cts = float(raw_ct or 0.0)
+    try:
+        valid_ts = float(raw_ct)
+        if not math.isfinite(valid_ts):
+            valid_ts = None
+    except (TypeError, ValueError):
+        valid_ts = None
+    is_subagent = bool(row['is_subagent'])
+    key = ('r', str(row['run_id'])) if is_subagent else ('m', int(row['msg_id']))
+    duration_ms = int(row['duration_ms'] or 0)
+    engine_raw = str(row['engine'] or '')
+    return {
+        'key': key,
+        'is_subagent': is_subagent,
+        'msg_id': row['msg_id'],
+        'run_id': row['run_id'],
+        'created_at': raw_ct,
+        'cts': cts,
+        'valid_ts': valid_ts,
+        'engine_raw': engine_raw,
+        'engine': engine,
+        'model': model,
+        'duration_ms': duration_ms,
+        'billing_provider_id': row['billing_provider_id'],
+        'counts': counts,
+        'cost': cost,
+        'cost_known': known,
+        'rates': rates,
+        'entry': (cts, valid_ts, engine_raw, engine, model, duration_ms, counts, cost, known, rates),
+    }
 
 
 def _usage_multipliers(conn):
@@ -662,6 +754,12 @@ class HubDatabase:
         # 近期统一计费条目：(版本, 单调过期时间, 覆盖起点, 轻量条目, 全时段引擎累计, 本地日期起点)。
         self._recent_usage_snapshot: tuple[tuple[int, int], float, float, list[tuple], dict[str, dict[str, Any]], float] | None = None
         self._provider_spend_cache: dict[tuple[str, str, int | None, float | None, datetime.date], tuple[tuple[int, int], dict[str, Any]]] = {}
+        self._usage_cache_lock = threading.RLock()
+        self._usage_rows_state: dict[str, Any] | None = None
+        self._account_usage_state: dict[str, Any] | None = None
+        self._account_usage_result_cache: dict[tuple[int, datetime.date, tuple[int, int]], tuple[tuple, list[dict[str, Any]]]] = {}
+        self._usage_mutation_seq = 0
+        self._usage_mutations: deque = deque(maxlen=4096)
         self._known_data_version: int | None = None
         self._list_watermark: tuple | None = None
         self._ui_prefs_watermark: float | None = None
@@ -702,6 +800,12 @@ class HubDatabase:
             self._all_time_usage_cache = None
             self._recent_usage_snapshot = None
             self._provider_spend_cache.clear()
+            self._usage_mutation_seq = 0
+            self._usage_mutations.clear()
+        with self._usage_cache_lock:
+            self._usage_rows_state = None
+            self._account_usage_state = None
+            self._account_usage_result_cache.clear()
         with self._ro_lock:
             for ro_conn in list(self._ro_conns):
                 try:
@@ -828,6 +932,11 @@ class HubDatabase:
             ).fetchone()
             m_row = obs.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM messages").fetchone()
             l_row = obs.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),0) FROM active_run_leases").fetchone()
+            # 子代理心跳也会推进 data_version；把其轻量聚合纳入列表水位，确保新槽能观察到旧槽 token 增长。
+            sr_row = obs.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at),0), "
+                "COALESCE(SUM(input_tokens + output_tokens),0) FROM subagent_runs"
+            ).fetchone()
             w_row = obs.execute("SELECT COUNT(*), COALESCE(SUM(tokens),0) FROM reported_context_windows").fetchone()
             s_rows = obs.execute(
                 "SELECT key, updated_at FROM settings WHERE key IN ('inbox_acks', 'inbox_manual_confirms', 'ui_prefs')"
@@ -837,6 +946,7 @@ class HubDatabase:
                 tuple(t_row) if t_row else (),
                 tuple(m_row) if m_row else (),
                 tuple(l_row) if l_row else (),
+                tuple(sr_row) if sr_row else (),
                 tuple(w_row) if w_row else (),
                 tuple(obs.execute("SELECT count(*), max(updated_at) FROM settings "
                                   "WHERE key GLOB 'thread_model_choice:*'").fetchone()),
@@ -864,13 +974,13 @@ class HubDatabase:
                 "COALESCE(SUM(cached_tokens),0), COALESCE(SUM(output_tokens),0), "
                 "COALESCE(SUM(reasoning_tokens),0), COALESCE(ROUND(SUM(cost_usd), 6), 0) "
                 "FROM messages WHERE inherited=0 AND role='assistant' AND exit_id!='pc_imported' "
-                "AND status != 'streaming'"
+                f"AND {_FAILED_USAGE_SQL} AND status != 'streaming'"
             ).fetchone()
             r_row = obs.execute(
                 "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cached_tokens),0), "
                 "COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0), "
                 "COALESCE(ROUND(SUM(cost_usd), 6), 0), COALESCE(MAX(finished_at), 0) "
-                "FROM subagent_runs WHERE status != 'running'"
+                f"FROM subagent_runs WHERE {_FAILED_USAGE_SQL} AND status != 'running'"
             ).fetchone()
             s_rows = obs.execute(
                 "SELECT key, updated_at FROM settings WHERE key IN ('custom_providers', 'openai_official_config')"
@@ -921,6 +1031,7 @@ class HubDatabase:
         affects_usage: bool = False,
         all_threads: bool = False,
         affects_ui_prefs: bool = False,
+        usage_mutation=None,
     ) -> None:
         # 仅在事务真正提交后刷新内部已观测的 data_version，确保流式中间刷新不会误伤其他会话缓存。
         conn = getattr(self._local, 'conn', None)
@@ -947,6 +1058,9 @@ class HubDatabase:
                 self._usage_rev += 1
             if thread_id:
                 self._thread_revs[thread_id] = self._thread_revs.get(thread_id, 0) + 1
+            if usage_mutation is not None or affects_usage or all_threads:
+                self._usage_mutation_seq += 1
+                self._usage_mutations.append((self._usage_mutation_seq, usage_mutation or ('ambiguous',)))
 
     def _remember_msg_thread(self, msg_id: int | None, thread_id: str | None) -> None:
         if msg_id is None or not thread_id:
@@ -1209,6 +1323,7 @@ class HubDatabase:
                     trigger_on TEXT NOT NULL DEFAULT 'done',
                     auto_accept_recommended INTEGER NOT NULL DEFAULT 0,
                     prompt TEXT NOT NULL DEFAULT '',
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
                     handoff_mode TEXT NOT NULL DEFAULT 'none',
                     status TEXT NOT NULL DEFAULT 'waiting',
                     last_error TEXT NOT NULL DEFAULT '',
@@ -1377,6 +1492,9 @@ class HubDatabase:
             )
             # 两个槽同时启动时串行检查与补列，防止重复迁移。
             conn.execute('BEGIN IMMEDIATE')
+            relay_cols = {row['name'] for row in conn.execute('PRAGMA table_info(thread_relays)')}
+            if 'attachments_json' not in relay_cols:
+                conn.execute("ALTER TABLE thread_relays ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
             run_cols = {row['name'] for row in conn.execute('PRAGMA table_info(subagent_runs)')}
             for name, definition in {
                 "root_run_id": "TEXT NOT NULL DEFAULT ''",
@@ -1408,7 +1526,9 @@ class HubDatabase:
                     # 最近引擎历史（保序去重，最多 4 个）与最近一轮变更文件（相对路径 JSON 数组）。
                     'snooze_until': 'REAL NOT NULL DEFAULT 0',
                     'engine_history_json': "TEXT NOT NULL DEFAULT '[]'",
-                    'last_turn_changed_files_json': "TEXT NOT NULL DEFAULT '[]'"}.items():
+                    'last_turn_changed_files_json': "TEXT NOT NULL DEFAULT '[]'",
+                    # 网页会话的 IM 来源元数据；空串兼容蓝绿双槽与存量会话。
+                    'im_source_json': "TEXT NOT NULL DEFAULT ''"}.items():
                 if name not in thread_cols:
                     conn.execute(f'ALTER TABLE threads ADD COLUMN {name} {definition}')
             existing_cols = {
@@ -1553,13 +1673,28 @@ class HubDatabase:
                     if not self._lease_live(lease, now, 120):
                         conn.execute('DELETE FROM active_run_leases WHERE thread_id=?', (lease['thread_id'],))
                 free = " NOT IN (SELECT thread_id FROM active_run_leases)"
-                for row in conn.execute("SELECT id,instructions_json FROM messages WHERE status='streaming' "
-                                        "AND instructions_json!='[]' AND thread_id" + free):
-                    items = json.loads(row['instructions_json'])
+                rows = conn.execute("SELECT id,instructions_json FROM messages WHERE status='streaming' "
+                                    "AND instructions_json!='[]' AND thread_id" + free).fetchall()
+                for row in rows:
+                    try:
+                        items = json.loads(row['instructions_json'])
+                        if not isinstance(items, list):
+                            raise TypeError('instructions_json 不是列表')
+                    except (ValueError, TypeError, KeyError) as exc:
+                        logging.warning('恢复中断运行时跳过损坏的 instructions_json (message_id=%s): %s',
+                                        row['id'], exc)
+                        continue
+                    changed = False
                     for item in items:
-                        if item['status'] == 'waiting':
+                        if not isinstance(item, dict):
+                            logging.warning('恢复中断运行时跳过非对象指令 (message_id=%s)', row['id'])
+                            continue
+                        if item.get('status') == 'waiting':
                             item.update(status='failed', error='服务重启，未收到引擎确认')
-                    conn.execute('UPDATE messages SET instructions_json=? WHERE id=?', (json.dumps(items, ensure_ascii=False), row['id']))
+                            changed = True
+                    if changed:
+                        conn.execute('UPDATE messages SET instructions_json=? WHERE id=?',
+                                     (json.dumps(items, ensure_ascii=False), row['id']))
                 now = time.time()
                 conn.execute("UPDATE subagent_runs SET status='interrupted', updated_at=?, finished_at=? "
                              "WHERE status='running' AND (thread_id" + free +
@@ -1658,7 +1793,7 @@ class HubDatabase:
                         )
                         counts['subagent_runs'] += 1
             if any(counts.values()):
-                self._after_write(affects_list=True, affects_usage=False, all_threads=True)
+                self._after_write(affects_list=True, affects_usage=bool(counts['messages'] or counts['subagent_runs']), all_threads=True)
         return counts
 
     @staticmethod
@@ -1714,6 +1849,11 @@ class HubDatabase:
             engine_history = [preferred] if preferred else []
         d['engine_history'] = engine_history
         d['last_turn_changed_files'] = HubDatabase._parse_rel_path_list(d.pop('last_turn_changed_files_json', None))
+        try:
+            im_source = json.loads(d.pop('im_source_json', ''))
+        except (TypeError, ValueError, RecursionError):
+            im_source = None
+        d['im_source'] = im_source if isinstance(im_source, dict) else None
         return d
 
     @staticmethod
@@ -1760,6 +1900,8 @@ class HubDatabase:
         preferred_account_mode: str = '',
         preferred_account: str = '',
         subagent_override: dict | None = None,
+        title_source: str = '',
+        im_source: dict | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         tid = uuid.uuid4().hex[:12]
@@ -1774,14 +1916,15 @@ class HubDatabase:
                 conn.execute(
                     """
                     INSERT INTO threads (
-                        id, title, workspace_dir, preferred_engine, preferred_model,
+                        id, title, title_source, workspace_dir, preferred_engine, preferred_model,
                         preferred_effort, preferred_exit, permission_mode,
-                        engine_sessions_json, pinned, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, ?, ?)
+                        engine_sessions_json, pinned, created_at, updated_at, im_source_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, ?, ?, ?)
                     """,
                     (
                         tid,
                         title.strip() or "新对话",
+                        str(title_source or '').strip(),
                         ws,
                         preferred_engine,
                         preferred_model,
@@ -1790,6 +1933,7 @@ class HubDatabase:
                         permission_mode,
                         now,
                         now,
+                        self._serialize_im_source(im_source),
                     ),
                 )
                 if preferred_account_mode or preferred_account or subagent_override:
@@ -1829,15 +1973,15 @@ class HubDatabase:
                     SELECT ?,1,CASE WHEN status='streaming' THEN 'interrupted' ELSE status END,{fields}
                     FROM messages WHERE thread_id=? AND id<=? ORDER BY id""", (child, parent_id, anchor))
                 forked = self.get_thread(child)
-            self._after_write(thread_id=child, affects_list=True)
+            self._after_write(thread_id=child, affects_list=True, usage_mutation=('ambiguous',))
             return forked
 
     _thread_query = """SELECT t.*, c.value_json AS _model_choice,
                        (SELECT content FROM messages m WHERE m.thread_id = t.id ORDER BY m.id DESC LIMIT 1) AS last_preview,
                        (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id) AS message_count,
-                (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant') AS turn_count,
-                (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant') AS total_tokens,
-                (SELECT ROUND(COALESCE(SUM(cost_usd),0),6) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant') AS total_cost_usd,
+                (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS turn_count,
+                (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS total_tokens,
+                (SELECT ROUND(COALESCE(SUM(cost_usd),0),6) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS total_cost_usd,
                 (SELECT model FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' ORDER BY id DESC LIMIT 1) AS last_model
                 FROM threads t LEFT JOIN settings c ON c.key='thread_model_choice:'||t.id"""
 
@@ -1848,7 +1992,11 @@ class HubDatabase:
     def list_threads_last_messages(self, thread_ids):
         with self._lock, self._connect() as conn:
             rows = conn.execute('''SELECT id,thread_id,role,status,error_text,substr(content,1,200) AS content_head,
-                substr(content,-500) AS content_tail FROM messages WHERE id IN
+                substr(content,-500) AS content_tail, COALESCE(stored_plans, '') AS stored_plans,
+                CASE WHEN json_valid(stage_metrics_json)
+                     THEN COALESCE(json_extract(stage_metrics_json, '$.silence_watchdog.state'), '')
+                     ELSE '' END AS silence_watchdog_state
+                FROM messages WHERE id IN
                 (SELECT (SELECT MAX(id) FROM messages WHERE thread_id=requested.value) FROM json_each(?) requested)''',
                 (json.dumps(thread_ids),))
             return {row['thread_id']: dict(row) for row in rows}
@@ -1929,7 +2077,7 @@ class HubDatabase:
                    t.preferred_model, t.preferred_effort, t.preferred_exit, t.permission_mode,
                    t.pinned, t.created_at, t.updated_at, t.parent_thread_id, t.fork_message_id,
                    t.last_status, t.last_started_at, t.last_done_at, t.last_duration_ms, t.unread_done,
-                   t.snooze_until, t.engine_history_json, t.last_turn_changed_files_json
+                   t.snooze_until, t.engine_history_json, t.last_turn_changed_files_json, t.im_source_json
             FROM threads t
             ORDER BY t.pinned DESC, t.updated_at DESC
             LIMIT ?
@@ -1937,7 +2085,7 @@ class HubDatabase:
         msg_stats AS (
             SELECT m.thread_id,
                    COUNT(*) AS message_count,
-                   COALESCE(SUM(CASE WHEN m.inherited=0 AND m.role='assistant' THEN m.input_tokens + m.output_tokens ELSE 0 END), 0) AS total_tokens,
+                   COALESCE(SUM(CASE WHEN m.inherited=0 AND m.role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed') THEN m.input_tokens + m.output_tokens ELSE 0 END), 0) AS total_tokens,
                    MAX(m.id) AS last_msg_id
             FROM messages m
             INNER JOIN top_threads tt ON tt.id = m.thread_id
@@ -1961,6 +2109,10 @@ class HubDatabase:
                lm.error_text AS _lm_error_text,
                substr(lm.content, 1, 200) AS _lm_head,
                substr(lm.content, -500) AS _lm_tail,
+               COALESCE(lm.stored_plans, '') AS _lm_stored_plans,
+               CASE WHEN json_valid(lm.stage_metrics_json)
+                    THEN COALESCE(json_extract(lm.stage_metrics_json, '$.silence_watchdog.state'), '')
+                    ELSE '' END AS _lm_silence_watchdog_state,
                substr(fum.content, 1, 240) AS _fu_head
         FROM top_threads tt
         LEFT JOIN settings c ON c.key='thread_model_choice:'||tt.id
@@ -2003,6 +2155,8 @@ class HubDatabase:
             lm_error = item.pop('_lm_error_text', None)
             lm_head = item.pop('_lm_head', None)
             lm_tail = item.pop('_lm_tail', None)
+            lm_stored_plans = item.pop('_lm_stored_plans', None)
+            lm_silence_watchdog_state = item.pop('_lm_silence_watchdog_state', None)
             fu_head = item.pop('_fu_head', None)
             item['pinned'] = bool(item.get('pinned'))
             item.setdefault('title_source', '')
@@ -2018,6 +2172,8 @@ class HubDatabase:
                     'error_text': lm_error,
                     'content_head': lm_head,
                     'content_tail': lm_tail,
+                    'stored_plans': lm_stored_plans or '',
+                    'silence_watchdog_state': lm_silence_watchdog_state or '',
                 }
             out.append(item)
         return out, last_messages
@@ -2030,6 +2186,41 @@ class HubDatabase:
         with self._lock, self._connect() as conn:
             row = conn.execute(self._thread_query + " WHERE t.id = ?", (thread_id,)).fetchone()
             return self._row_to_thread(row) if row else None
+
+    @staticmethod
+    def _serialize_im_source(im_source: dict | None) -> str:
+        if im_source is None:
+            return ''
+        return json.dumps(im_source, ensure_ascii=False)
+
+    def set_thread_im_source(self, thread_id: str, im_source: dict | None) -> bool:
+        """写入或清除会话的 IM 来源元数据，返回会话是否存在。"""
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                changed = conn.execute(
+                    'UPDATE threads SET im_source_json=? WHERE id=?',
+                    (self._serialize_im_source(im_source), thread_id),
+                )
+                found = changed.rowcount > 0
+            if found:
+                self._after_write(thread_id=thread_id, affects_list=True)
+            return found
+
+    def clear_thread_im_source(self, thread_id: str) -> bool:
+        return self.set_thread_im_source(thread_id, None)
+
+    def list_threads_by_im_peer(self, instance_id: str, peer: str, limit: int = 20) -> list[dict]:
+        """按 IM 通道实例与用户标识过滤会话，最近更新优先。"""
+        where = """ WHERE json_valid(t.im_source_json)
+            AND json_extract(t.im_source_json, '$.instance_id') = ?
+            AND json_extract(t.im_source_json, '$.peer') = ?"""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                self._thread_query + where + ' ORDER BY t.updated_at DESC LIMIT ?',
+                (instance_id, peer, max(1, int(limit))),
+            ).fetchall()
+            return [self._row_to_thread(row) for row in rows]
 
     def mark_thread_read(self, thread_id: str) -> dict[str, Any] | None:
         return self.set_thread_run_state(thread_id, touch_updated_at=False, unread_done=0)
@@ -2454,7 +2645,7 @@ class HubDatabase:
                              exit_id, str(workspace_dir), task, now, now, root_run_id or run_id, resumed_from_run_id,
                              round_index, max_rounds, task_kind, json.dumps(allowed_paths or [], ensure_ascii=False), routing_reason,
                              stage_json))
-            self._after_write(thread_id=thread_id)
+            self._after_write(thread_id=thread_id, usage_mutation=('run_add', str(run_id)))
             return self.get_subagent_run(run_id)
 
     def update_subagent_run(self, run_id: str, **fields) -> dict | None:
@@ -2552,7 +2743,11 @@ class HubDatabase:
             affects_usage = ((row['status'] != 'running' or 'status' in values)
                              and (bool(blob_values) or any(key in values for key in (
                                  *_SUBAGENT_USAGE_FIELDS, 'stage_metrics_json', 'content', 'tool_count', 'model'))))
-            self._after_write(thread_id=row['thread_id'], affects_usage=affects_usage)
+            if 'status' in values:
+                affects_usage = affects_usage or (
+                    _is_failed_usage_status(current_status) != _is_failed_usage_status(values['status']))
+            self._after_write(thread_id=row['thread_id'], affects_usage=affects_usage,
+                              usage_mutation=('run_update', str(run_id)))
             return self._run_record(row)
 
     def interrupt_message_subagent_runs(self, thread_id: str, message_id: int, *, error_text: str = "") -> int:
@@ -2739,6 +2934,122 @@ class HubDatabase:
         return [self._run_usage_record(row) for row in conn.execute(self._run_summary_sql + ' WHERE ' + condition +
                                                                     ' ORDER BY r.created_at ASC, r.id', args)]
 
+    def get_subagent_progress_summary(self, thread_id: str, message_id: int) -> dict[str, Any]:
+        """只读汇总单条主消息关联的子代理用量，供实时进度高频复用。"""
+        normalized_thread_id = str(thread_id or '').strip()
+        normalized_message_id = int(message_id or 0)
+        if not normalized_thread_id or normalized_message_id <= 0:
+            return dict(subagent_tokens=0, subagent_cost_usd=0.0, subagent_count=0, subagent_running=0)
+        with closing(self._reader()) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, '')) NOT IN ('error', 'failed') THEN input_tokens + output_tokens ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, '')) NOT IN ('error', 'failed') THEN cost_usd ELSE 0 END),0.0), "
+                "COUNT(*), COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0) "
+                "FROM subagent_runs WHERE thread_id=? AND message_id=?",
+                (normalized_thread_id, normalized_message_id),
+            ).fetchone()
+        return dict(
+            subagent_tokens=int(row[0] or 0),
+            subagent_cost_usd=float(row[1] or 0.0),
+            subagent_count=int(row[2] or 0),
+            subagent_running=int(row[3] or 0),
+        )
+
+    def get_live_thread_progress_snapshots(self, thread_ids) -> dict[str, dict]:
+        """批量读取活跃会话最新主回复及关联子代理，返回主+子合并的只读实时进度。
+
+        这里只做展示聚合，绝不把子代理用量写回 messages，避免全局计费 UNION ALL 双计。
+        """
+        try:
+            raw_ids = [thread_ids] if isinstance(thread_ids, str) else (thread_ids or [])
+            normalized_ids = list(dict.fromkeys(str(tid).strip() for tid in raw_ids if str(tid or '').strip()))
+        except TypeError:
+            return {}
+        if not normalized_ids:
+            return {}
+        marks = ','.join('?' for _ in normalized_ids)
+        # 每个会话只取最新 assistant 消息；子代理汇总限定在这批消息内，避免扫描无关历史。
+        sql = f"""
+            WITH latest AS (
+                SELECT m.* FROM messages m
+                WHERE m.thread_id IN ({marks}) AND m.role='assistant'
+                  AND m.id=(SELECT MAX(m2.id) FROM messages m2
+                           WHERE m2.thread_id=m.thread_id AND m2.role='assistant')
+            ), rollup AS (
+                SELECT r.thread_id, r.message_id,
+                       COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') THEN r.input_tokens + r.output_tokens ELSE 0 END),0) AS subagent_tokens,
+                       COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') THEN r.cost_usd ELSE 0 END),0.0) AS subagent_cost_usd,
+                       COUNT(*) AS subagent_count,
+                       COALESCE(SUM(CASE WHEN r.status='running' THEN 1 ELSE 0 END),0) AS subagent_running
+                FROM subagent_runs r JOIN latest l
+                  ON l.id=r.message_id AND l.thread_id=r.thread_id
+                GROUP BY r.thread_id, r.message_id
+            )
+            SELECT l.thread_id, l.id AS message_id, l.created_at, l.status,
+                   l.input_tokens, l.output_tokens, l.cost_usd,
+                   length(trim(l.content)) > 0 AS has_content,
+                   length(trim(l.thinking)) > 0 AS has_thinking,
+                   l.stage_metrics_json, l.tool_events_json,
+                   COALESCE(r.subagent_tokens,0) AS subagent_tokens,
+                   COALESCE(r.subagent_cost_usd,0.0) AS subagent_cost_usd,
+                   COALESCE(r.subagent_count,0) AS subagent_count,
+                   COALESCE(r.subagent_running,0) AS subagent_running
+            FROM latest l LEFT JOIN rollup r
+              ON r.thread_id=l.thread_id AND r.message_id=l.id
+        """
+        with closing(self._reader()) as conn:
+            rows = conn.execute(sql, normalized_ids).fetchall()
+        now = time.time()
+        result: dict[str, dict] = {}
+        for row in rows:
+            try:
+                metrics = json.loads(row['stage_metrics_json'] or '{}')
+            except (TypeError, ValueError, RecursionError):
+                metrics = {}
+            if not isinstance(metrics, dict):
+                metrics = {}
+            try:
+                tools = json.loads(row['tool_events_json'] or '[]')
+            except (TypeError, ValueError, RecursionError):
+                tools = []
+            if not isinstance(tools, list):
+                tools = []
+            main_tokens = 0 if _is_failed_usage_status(row['status']) else (
+                int(row['input_tokens'] or 0) + int(row['output_tokens'] or 0))
+            subagent_tokens = int(row['subagent_tokens'] or 0)
+            main_cost_usd = 0.0 if _is_failed_usage_status(row['status']) else round(float(row['cost_usd'] or 0.0), 6)
+            subagent_cost_usd = round(float(row['subagent_cost_usd'] or 0.0), 6)
+            subagent_running = int(row['subagent_running'] or 0)
+            running_tool = any(isinstance(tool, dict) and tool.get('status') == 'running' for tool in tools)
+            # 与主代理 current_phase 保持一致：工具/子代理优先，其次正文、思考、连接中。
+            if subagent_running or running_tool:
+                phase = 'tools'
+            elif row['has_content']:
+                phase = 'answer'
+            elif (row['has_thinking'] or metrics.get('thinking_ms')
+                  or metrics.get('thinking_headline') or metrics.get('phase') == 'thinking'
+                  or metrics.get('current_phase') == 'thinking'):
+                phase = 'thinking'
+            else:
+                phase = 'connecting'
+            created_at = float(row['created_at'] or now)
+            result[str(row['thread_id'])] = dict(
+                running=True,
+                message_id=int(row['message_id']),
+                phase=phase,
+                tokens=main_tokens + subagent_tokens,
+                cost_usd=round(main_cost_usd + subagent_cost_usd, 6),
+                main_tokens=main_tokens,
+                subagent_tokens=subagent_tokens,
+                subagent_count=int(row['subagent_count'] or 0),
+                subagent_running=subagent_running,
+                main_cost_usd=main_cost_usd,
+                subagent_cost_usd=subagent_cost_usd,
+                started_at_ms=int(created_at * 1000),
+                elapsed_ms=max(0, int((now - created_at) * 1000)),
+            )
+        return result
+
     def list_subagent_runs_for_message(self, thread_id: str, message_id: int) -> list[dict]:
         with self._lock, self._connect() as conn:
             return self._run_summaries(conn, 'r.thread_id=? AND r.message_id=?', (thread_id, message_id))
@@ -2819,6 +3130,23 @@ class HubDatabase:
 
     def _messages_with_runs(self, thread_id, rows):
         messages = [self._row_to_message(row) for row in rows]
+        # 历史消息读取兼容：剥离旧版终态收口前置拼入正文顶部的 question_brief，
+        # message_page(slim=True/False) 与 list_messages 共用此路径；trace_stream 原文保持不变。
+        strip_briefs = None
+        for msg in messages:
+            content = msg.get('content')
+            if not isinstance(content, str) or not content:
+                continue
+            metrics = msg.get('stage_metrics')
+            trace_stream = metrics.get('trace_stream') if isinstance(metrics, dict) else None
+            if not isinstance(trace_stream, list) or not trace_stream:
+                continue
+            if strip_briefs is None:
+                from .cli_runners import strip_prepended_question_briefs
+                strip_briefs = strip_prepended_question_briefs
+            stripped = strip_briefs(content, trace_stream)
+            if stripped != content:
+                msg['content'] = stripped
         assistants = [msg for msg in messages if msg['role'] == 'assistant']
         if assistants:
             grouped = {}
@@ -2935,8 +3263,88 @@ class HubDatabase:
             if role == 'user':
                 self.clear_manual_confirm(thread_id)
             self._after_write(thread_id=thread_id, affects_list=True,
-                              affects_usage=(role == 'assistant' and status != 'streaming'))
+                              affects_usage=(role == 'assistant' and status != 'streaming'),
+                              usage_mutation=('msg_add', int(msg_id)))
             return created
+
+    def create_turn_messages_atomic(
+        self,
+        *,
+        thread_id: str,
+        user_text: str = '',
+        attachments: list | None = None,
+        reuse_user: dict | None = None,
+        engine: str = '',
+        model: str = '',
+        effort: str = '',
+        exit_id: str = '',
+        handoff_from: str = '',
+        started_at: float | None = None,
+    ) -> tuple[dict, dict, dict]:
+        """在单个写事务内创建一轮 user/assistant 消息并置会话为 running。
+
+        返回 (user_msg, assistant_msg, fresh_thread)。reuse_user 非空时复用该消息，
+        不重复插入 user。工作区快照由调用方在事务外单独执行。
+        """
+        now = time.time()
+        started = now if started_at is None else float(started_at)
+        user_id: int | None = None
+        assistant_id: int | None = None
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+
+                def insert_message(role: str, status: str, content: str,
+                                   message_attachments: list | None,
+                                   message_handoff_from: str) -> dict:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO messages (
+                            thread_id, role, engine, model, effort, exit_id, exit_ip,
+                            handoff_from, content, thinking, tool_events_json, status,
+                            error_text, duration_ms, created_at, attachments_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, '', '[]', ?, '', 0, ?, ?)
+                        """,
+                        (thread_id, role, engine, model, effort, exit_id,
+                         message_handoff_from, content, status, now,
+                         json.dumps(message_attachments or [], ensure_ascii=False)),
+                    )
+                    row = conn.execute('SELECT * FROM messages WHERE id = ?', (cur.lastrowid,)).fetchone()
+                    return self._row_to_message(row)
+
+                if reuse_user is None:
+                    user_msg = insert_message('user', 'done', user_text or '', attachments, '')
+                    user_id = int(user_msg['id'])
+                    # 与 add_message(role='user') 一致：同事务清除手动待确认标记。
+                    confirms = self.get_manual_confirms()
+                    if thread_id in confirms:
+                        confirms.pop(thread_id, None)
+                        conn.execute(
+                            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) '
+                            'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, '
+                            'updated_at=excluded.updated_at',
+                            ('inbox_manual_confirms', json.dumps(confirms, ensure_ascii=False), now),
+                        )
+                else:
+                    user_msg = reuse_user
+                    user_id = int(user_msg['id']) if user_msg.get('id') is not None else None
+                assistant_msg = insert_message(
+                    'assistant', 'streaming', '', None, handoff_from)
+                assistant_id = int(assistant_msg['id'])
+                conn.execute(
+                    "UPDATE threads SET updated_at=?, last_status='running', "
+                    "last_started_at=?, unread_done=0 WHERE id=?",
+                    (now, started, thread_id),
+                )
+                row = conn.execute(self._thread_query + ' WHERE t.id = ?', (thread_id,)).fetchone()
+                if row is None:
+                    raise LookupError('对话不存在')
+                fresh = self._row_to_thread(row)
+            self._remember_msg_thread(user_id, thread_id)
+            self._remember_msg_thread(assistant_id, thread_id)
+            self._after_write(thread_id=thread_id, affects_list=True)
+            return user_msg, assistant_msg, fresh
 
     def thread_reported_usage(self, thread_id: str) -> dict:
         with self._lock, self._connect() as conn:
@@ -2944,13 +3352,13 @@ class HubDatabase:
                     coalesce(sum(CASE WHEN reported THEN input_tokens + output_tokens END), 0) AS reported_tokens
                 FROM (SELECT input_tokens, output_tokens,
                       json_extract(stage_metrics_json, '$.usage_source') = 'reported' AS reported
-                      FROM messages WHERE thread_id=? AND inherited=0 AND role='assistant' AND status!='streaming')""", (thread_id,)).fetchone()
+                      FROM messages WHERE thread_id=? AND inherited=0 AND role='assistant' AND status!='streaming' AND LOWER(COALESCE(status, '')) NOT IN ('error', 'failed'))""", (thread_id,)).fetchone()
             return dict(row)
 
     def compact_turn_counts(self, thread_id: str, cutoff: int) -> tuple[int, int]:
         with self._lock, self._connect() as conn:
             row = conn.execute("""SELECT count(CASE WHEN id<=? THEN 1 END), count(CASE WHEN id>? THEN 1 END)
-                FROM messages WHERE thread_id=? AND role='assistant' AND status!='streaming'""",
+                FROM messages WHERE thread_id=? AND role='assistant' AND status!='streaming' AND LOWER(COALESCE(status, '')) NOT IN ('error', 'failed')""",
                                (cutoff, cutoff, thread_id)).fetchone()
             return row[0], row[1]
 
@@ -3049,6 +3457,12 @@ class HubDatabase:
         with self._lock:
             self._before_write()
             with self._connect() as conn:
+                status_usage_changed = False
+                if 'status' in fields:
+                    previous = conn.execute('SELECT status FROM messages WHERE id=?', (msg_id,)).fetchone()
+                    status_usage_changed = (
+                        _is_failed_usage_status(previous['status'] if previous else None)
+                        != _is_failed_usage_status(fields.get('status')))
                 conn.execute(f"UPDATE messages SET {', '.join(sets)} WHERE id = ?", vals)
                 if not read_back:
                     result = None
@@ -3066,15 +3480,475 @@ class HubDatabase:
                 self._remember_msg_thread(msg_id, tid)
             if not read_back:
                 self._after_write(thread_id=tid, all_threads=tid is None,
-                                  affects_usage=any(key in fields for key in _SUBAGENT_USAGE_FIELDS))
+                                  affects_usage=(status_usage_changed or any(key in fields for key in _SUBAGENT_USAGE_FIELDS)),
+                                  usage_mutation=('msg_update', int(msg_id)))
             elif result is not None:
                 usage_fields = (*_SUBAGENT_USAGE_FIELDS, "stage_metrics", "stage_metrics_json", "status", "engine", "model", "inherited", "exit_id", "role", "created_at")
                 # 流式正文、思考与工具事件刷新不属于新计费，避免持续击穿用量缓存。
                 msg_affects_usage = (result.get("role") == "assistant" and (result.get("status") != "streaming" or any(k in fields for k in usage_fields)))
-                self._after_write(thread_id=tid, affects_list=True, affects_usage=msg_affects_usage)
+                self._after_write(thread_id=tid, affects_list=True, affects_usage=msg_affects_usage,
+                                  usage_mutation=('msg_update', int(msg_id)))
             else:
-                self._after_write(thread_id=tid)
+                self._after_write(thread_id=tid, usage_mutation=('msg_update', int(msg_id)))
             return result
+
+    def _pending_usage_mutations(self, last_seq):
+        """返回 (当前序号, 未消费变更提示)；日志被截断无法判定时返回 None 触发全量重建。"""
+        with self._revision_lock:
+            current = self._usage_mutation_seq
+            if last_seq >= current:
+                return current, []
+            if not self._usage_mutations:
+                return None
+            first_seq = self._usage_mutations[0][0]
+            if first_seq > last_seq + 1:
+                return None
+            return current, [item for item in self._usage_mutations if item[0] > last_seq]
+
+    @staticmethod
+    def _split_usage_hints(hints):
+        """把变更提示归类为受控行级刷新；出现删除或不可判写入返回 None。"""
+        msg_ids: set[int] = set()
+        run_ids: set[str] = set()
+        for _seq, hint in hints:
+            if not isinstance(hint, tuple) or len(hint) < 2:
+                return None
+            kind, key = hint[0], hint[1]
+            if kind in ('msg_add', 'msg_update', 'msg_delete'):
+                msg_ids.add(int(key))
+            elif kind in ('run_add', 'run_update', 'run_delete'):
+                run_ids.add(str(key))
+            else:
+                return None
+        return msg_ids, run_ids
+
+    def _refresh_usage_rows_state_locked(self, conn, rev):
+        """在持有 _usage_cache_lock 时维护全历史归一化计费行缓存，仅增量读取变更行。"""
+        multipliers = _usage_multipliers(conn)
+        state = self._usage_rows_state
+        with self._revision_lock:
+            current_seq = self._usage_mutation_seq
+        full = state is None or state['rev'][0] != rev[0] or state['multipliers'] != multipliers
+        hints = None
+        if not full:
+            pending = self._pending_usage_mutations(state['mutation_seq'])
+            if pending is None:
+                full = True
+            else:
+                current_seq, hints = pending
+                if rev != state['rev'] and not hints:
+                    full = True
+                elif hints:
+                    parsed = self._split_usage_hints(hints)
+                    if parsed is None:
+                        full = True
+                    else:
+                        msg_ids, run_ids = parsed
+                        msg_records = state['msg_records']
+                        run_records = state['run_records']
+                        fetched = _usage_rows_by_keys(conn, sorted(msg_ids), sorted(run_ids))
+                        all_time = state['all_time']
+
+                        def drop(records, key):
+                            old_rec = records.pop(key, None)
+                            if old_rec is not None:
+                                self._adjust_all_time(all_time, old_rec, -1)
+
+                        def upsert(records, key, new_rec):
+                            old_rec = records.get(key)
+                            if old_rec is not None:
+                                self._adjust_all_time(all_time, old_rec, -1)
+                            records[key] = new_rec
+                            self._adjust_all_time(all_time, new_rec, 1)
+
+                        seen_msg: set[int] = set()
+                        seen_run: set[str] = set()
+                        for row in fetched:
+                            if row['is_subagent']:
+                                rid = str(row['run_id'])
+                                seen_run.add(rid)
+                                rec = _usage_record(row, multipliers)
+                                if rec is None:
+                                    drop(run_records, rid)
+                                else:
+                                    upsert(run_records, rid, rec)
+                            else:
+                                mid = int(row['msg_id'])
+                                seen_msg.add(mid)
+                                rec = _usage_record(row, multipliers)
+                                if rec is None:
+                                    drop(msg_records, mid)
+                                else:
+                                    upsert(msg_records, mid, rec)
+                        for mid in msg_ids:
+                            if mid not in seen_msg:
+                                drop(msg_records, mid)
+                        for rid in run_ids:
+                            if rid not in seen_run:
+                                drop(run_records, rid)
+                        state['rev'] = rev
+                        state['mutation_seq'] = current_seq
+                        state['multipliers'] = dict(multipliers)
+                        return
+                else:
+                    state['rev'] = rev
+                    state['mutation_seq'] = current_seq
+                    state['multipliers'] = dict(multipliers)
+                    return
+        if not full and state is not None:
+            state['rev'] = rev
+            state['mutation_seq'] = current_seq
+            state['multipliers'] = dict(multipliers)
+            return
+        msg_records: dict[int, dict[str, Any]] = {}
+        run_records: dict[str, dict[str, Any]] = {}
+        all_time: dict[str, dict[str, Any]] = {}
+        for row in _usage_rows_all(conn):
+            rec = _usage_record(row, multipliers)
+            if rec is None:
+                continue
+            if rec['is_subagent']:
+                run_records[str(rec['run_id'])] = rec
+            else:
+                msg_records[int(rec['msg_id'])] = rec
+            self._adjust_all_time(all_time, rec, 1)
+        self._usage_rows_state = {
+            'rev': rev,
+            'mutation_seq': current_seq,
+            'multipliers': dict(multipliers),
+            'msg_records': msg_records,
+            'run_records': run_records,
+            'all_time': all_time,
+        }
+
+    @staticmethod
+    def _adjust_all_time(all_time: dict[str, dict[str, Any]], rec, sign: int) -> None:
+        eng = rec['engine']
+        slot = all_time.get(eng)
+        if slot is None:
+            if sign < 0:
+                return
+            slot = {'turns': 0, 'tokens': 0, 'cost_usd': 0.0}
+            all_time[eng] = slot
+        counts = rec['counts']
+        slot['turns'] += sign
+        slot['tokens'] += sign * (counts[0] + counts[2])
+        slot['cost_usd'] += sign * rec['cost']
+        if slot['turns'] <= 0:
+            all_time.pop(eng, None)
+
+    def _get_usage_snapshot_data(self, covered_since: float, rev: tuple[int, int]):
+        """从增量行缓存生成近期轻量条目与全时段分引擎累计，结果与冷启动全量计算一致。"""
+        covered_since = float(covered_since)
+        with self._usage_cache_lock:
+            state = self._usage_rows_state
+            with self._revision_lock:
+                current_seq = self._usage_mutation_seq
+            if (state is None or state['rev'] != rev
+                    or state['mutation_seq'] != current_seq):
+                with closing(self._reader()) as conn:
+                    conn.execute('BEGIN')
+                    self._refresh_usage_rows_state_locked(conn, rev)
+            state = self._usage_rows_state
+            entries: list[tuple] = []
+            for records in (state['msg_records'], state['run_records']):
+                for rec in records.values():
+                    if rec['cts'] >= covered_since:
+                        entries.append(rec['entry'])
+            all_time_by_engine = {
+                eng: {
+                    'turns': slot['turns'],
+                    'tokens': slot['tokens'],
+                    'cost_usd': round(slot['cost_usd'], 4),
+                }
+                for eng, slot in state['all_time'].items()
+            }
+            return entries, all_time_by_engine
+
+    _ACCOUNT_ID_SQL = """COALESCE(NULLIF(TRIM(CAST(
+                    CASE WHEN json_valid(stage_metrics_json)
+                         THEN json_extract(stage_metrics_json, '$.account_id') END
+                    AS TEXT)), ''), '__untracked__')"""
+    _ACCOUNT_LABEL_SQL = """CASE WHEN json_valid(stage_metrics_json)
+                    THEN NULLIF(TRIM(json_extract(stage_metrics_json, '$.account_label')), '') END"""
+    _ACCOUNT_NAME_SQL = """CASE WHEN json_valid(stage_metrics_json)
+                    THEN NULLIF(TRIM(json_extract(stage_metrics_json, '$.account_name')), '') END"""
+    _ACCOUNT_BILLING_NAME_SQL = """CASE WHEN json_valid(stage_metrics_json)
+                    THEN NULLIF(TRIM(json_extract(stage_metrics_json, '$.billing_provider_name')), '') END"""
+    _ACCOUNT_MESSAGE_COLUMNS = f"""id, {_ACCOUNT_ID_SQL} AS account_id,
+                {_ACCOUNT_LABEL_SQL} AS account_label,
+                {_ACCOUNT_NAME_SQL} AS account_name,
+                {_ACCOUNT_BILLING_NAME_SQL} AS billing_provider_name,
+                COALESCE(engine, '') AS engine, COALESCE(model, '') AS model,
+                COALESCE(input_tokens, 0) AS input_tokens, COALESCE(cached_tokens, 0) AS cached_tokens,
+                COALESCE(output_tokens, 0) AS output_tokens, COALESCE(reasoning_tokens, 0) AS reasoning_tokens,
+                COALESCE(cost_usd, 0.0) AS cost_usd, created_at"""
+    _ACCOUNT_RUN_COLUMNS = f"""id, {_ACCOUNT_ID_SQL} AS account_id,
+                {_ACCOUNT_LABEL_SQL} AS account_label,
+                {_ACCOUNT_NAME_SQL} AS account_name,
+                {_ACCOUNT_BILLING_NAME_SQL} AS billing_provider_name,
+                COALESCE(harness, '') AS engine, COALESCE(model, '') AS model,
+                COALESCE(input_tokens, 0) AS input_tokens, COALESCE(cached_tokens, 0) AS cached_tokens,
+                COALESCE(output_tokens, 0) AS output_tokens, COALESCE(reasoning_tokens, 0) AS reasoning_tokens,
+                COALESCE(cost_usd, 0.0) AS cost_usd, created_at"""
+
+    @staticmethod
+    def _account_record(row):
+        account_id = str(row['account_id'] or '') or '__untracked__'
+        historical_name = ''
+        for field in ('account_label', 'account_name', 'billing_provider_name'):
+            candidate = str(row[field] or '').strip()
+            if (candidate and candidate != '__untracked__' and candidate != account_id
+                    and not re.fullmatch(r'[0-9a-fA-F]{32}', candidate)):
+                historical_name = candidate
+                break
+        return {
+            'account_id': account_id,
+            'historical_account_name': historical_name,
+            'engine': str(row['engine'] or ''),
+            'model': str(row['model'] or ''),
+            'input_tokens': int(row['input_tokens'] or 0),
+            'cached_tokens': int(row['cached_tokens'] or 0),
+            'output_tokens': int(row['output_tokens'] or 0),
+            'reasoning_tokens': int(row['reasoning_tokens'] or 0),
+            'cost_usd': float(row['cost_usd'] or 0.0),
+            'created_at': row['created_at'],
+        }
+
+    def _read_account_usage_signature(self) -> tuple:
+        with closing(self._reader()) as conn:
+            m_row = conn.execute('SELECT COUNT(*), COALESCE(MAX(id), 0) FROM messages').fetchone()
+            r_row = conn.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM subagent_runs').fetchone()
+        return (int(m_row[0]), int(m_row[1]), int(r_row[0]), int(r_row[1]))
+
+    def _refresh_account_usage_state_locked(self, conn, rev, current_seq, signature):
+        """维护按账号聚合的逐行缓存，仅对新增/变更主键执行一次 json_extract。"""
+        state = self._account_usage_state
+        full = state is None or state['rev'][0] != rev[0]
+        hints = None
+        if not full:
+            pending = self._pending_usage_mutations(state['mutation_seq'])
+            if pending is None:
+                full = True
+            else:
+                seq_now, hints = pending
+                current_seq = seq_now
+                if state['signature'] != signature and not hints:
+                    full = True
+                elif rev != state['rev'] and not hints:
+                    full = True
+                elif hints:
+                    parsed = self._split_usage_hints(hints)
+                    if parsed is None:
+                        full = True
+                    else:
+                        msg_ids, run_ids = parsed
+                        msg_records = state['msg_records']
+                        run_records = state['run_records']
+                        seen_msg: set[int] = set()
+                        seen_run: set[str] = set()
+                        for batch in _id_batches(sorted(msg_ids)):
+                            marks = ','.join('?' * len(batch))
+                            for row in conn.execute(
+                                f"SELECT {self._ACCOUNT_MESSAGE_COLUMNS} FROM messages "
+                                f"WHERE role='assistant' AND LOWER(COALESCE(status, '')) NOT IN ('error', 'failed') AND id IN ({marks}) ORDER BY id", batch
+                            ):
+                                mid = int(row['id'])
+                                seen_msg.add(mid)
+                                msg_records[mid] = self._account_record(row)
+                        for batch in _id_batches(sorted(run_ids)):
+                            marks = ','.join('?' * len(batch))
+                            for row in conn.execute(
+                                f"SELECT {self._ACCOUNT_RUN_COLUMNS} FROM subagent_runs "
+                                f"WHERE {_FAILED_USAGE_SQL} AND id IN ({marks}) ORDER BY rowid", batch
+                            ):
+                                rid = str(row['id'])
+                                seen_run.add(rid)
+                                run_records[rid] = self._account_record(row)
+                        for mid in msg_ids:
+                            if mid not in seen_msg:
+                                msg_records.pop(mid, None)
+                        for rid in run_ids:
+                            if rid not in seen_run:
+                                run_records.pop(rid, None)
+                        changed = bool(msg_ids or run_ids)
+                        state['rev'] = rev
+                        state['mutation_seq'] = current_seq
+                        state['signature'] = signature
+                        if changed:
+                            self._account_usage_result_cache.clear()
+                        return
+                else:
+                    state['rev'] = rev
+                    state['mutation_seq'] = current_seq
+                    state['signature'] = signature
+                    return
+        if not full and state is not None:
+            state['rev'] = rev
+            state['mutation_seq'] = current_seq
+            state['signature'] = signature
+            return
+        msg_records: dict[int, dict[str, Any]] = {}
+        run_records: dict[str, dict[str, Any]] = {}
+        for row in conn.execute(
+            f"SELECT {self._ACCOUNT_MESSAGE_COLUMNS} FROM messages "
+            "WHERE role='assistant' AND LOWER(COALESCE(status, '')) NOT IN ('error', 'failed') ORDER BY id"
+        ):
+            msg_records[int(row['id'])] = self._account_record(row)
+        for row in conn.execute(
+            f"SELECT {self._ACCOUNT_RUN_COLUMNS} FROM subagent_runs WHERE {_FAILED_USAGE_SQL} ORDER BY rowid"
+        ):
+            run_records[str(row['id'])] = self._account_record(row)
+        self._account_usage_state = {
+            'rev': rev,
+            'mutation_seq': current_seq,
+            'signature': signature,
+            'msg_records': msg_records,
+            'run_records': run_records,
+        }
+        self._account_usage_result_cache.clear()
+
+    @staticmethod
+    def _clone_account_usage_rows(rows):
+        return [dict(row, models=[dict(model) for model in row['models']]) for row in rows]
+
+    def _aggregate_account_usage(self, state, cutoff):
+        groups: dict[tuple[str, str, str], list] = {}
+        for records in (state['msg_records'], state['run_records']):
+            for rec in records.values():
+                created = rec['created_at']
+                if cutoff is not None:
+                    try:
+                        if not (float(created) >= cutoff):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                key = (rec['account_id'], rec['engine'], rec['model'])
+                slot = groups.get(key)
+                if slot is None:
+                    try:
+                        historical_ts = float(created)
+                    except (TypeError, ValueError):
+                        historical_ts = float('-inf')
+                    groups[key] = [
+                        rec['input_tokens'], rec['cached_tokens'], rec['output_tokens'],
+                        rec['reasoning_tokens'], 1, rec['cost_usd'], created,
+                        rec.get('historical_account_name', ''), historical_ts,
+                    ]
+                else:
+                    slot[0] += rec['input_tokens']
+                    slot[1] += rec['cached_tokens']
+                    slot[2] += rec['output_tokens']
+                    slot[3] += rec['reasoning_tokens']
+                    slot[4] += 1
+                    slot[5] += rec['cost_usd']
+                    if created is not None and (slot[6] is None or created > slot[6]):
+                        slot[6] = created
+                    # 较新的无标签记录不能清空该账号模型组已提取的历史名。
+                    historical_name = rec.get('historical_account_name', '')
+                    if historical_name:
+                        try:
+                            historical_ts = float(created)
+                        except (TypeError, ValueError):
+                            historical_ts = float('-inf')
+                        if historical_ts >= slot[8]:
+                            slot[7] = historical_name
+                            slot[8] = historical_ts
+        accounts: dict[tuple[str, str], dict[str, Any]] = {}
+        for key in sorted(groups):
+            account_id, engine, model = key
+            in_t, ca_t, out_t, rea_t, calls, cost, last_ts, historical_name, historical_ts = groups[key]
+            acc_key = (engine, account_id)
+            slot = accounts.get(acc_key)
+            if slot is None:
+                slot = {
+                    'engine': engine,
+                    'account_id': account_id,
+                    'account_name': account_id,
+                    'historical_account_name': '',
+                    'historical_account_name_ts': float('-inf'),
+                    'input_tokens': 0,
+                    'cached_tokens': 0,
+                    'output_tokens': 0,
+                    'reasoning_tokens': 0,
+                    'calls': 0,
+                    'cost_usd': 0.0,
+                    'last_used_at': 0.0,
+                    'models': {},
+                }
+                accounts[acc_key] = slot
+            last_ts = float(last_ts or 0.0)
+            slot['input_tokens'] += in_t
+            slot['cached_tokens'] += ca_t
+            slot['output_tokens'] += out_t
+            slot['reasoning_tokens'] += rea_t
+            slot['calls'] += calls
+            slot['cost_usd'] += cost
+            if last_ts > slot['last_used_at']:
+                slot['last_used_at'] = last_ts
+            # 跨模型汇总同样只采用最新非空历史名，空名不清空已有回退。
+            if historical_name and historical_ts >= slot['historical_account_name_ts']:
+                slot['historical_account_name_ts'] = historical_ts
+                slot['historical_account_name'] = historical_name
+            mslot = slot['models'].get(model)
+            if mslot is None:
+                mslot = {
+                    'model': model,
+                    'input_tokens': 0,
+                    'cached_tokens': 0,
+                    'output_tokens': 0,
+                    'reasoning_tokens': 0,
+                    'calls': 0,
+                    'cost_usd': 0.0,
+                    'last_used_at': 0.0,
+                }
+                slot['models'][model] = mslot
+            mslot['input_tokens'] += in_t
+            mslot['cached_tokens'] += ca_t
+            mslot['output_tokens'] += out_t
+            mslot['reasoning_tokens'] += rea_t
+            mslot['calls'] += calls
+            mslot['cost_usd'] += cost
+            if last_ts > mslot['last_used_at']:
+                mslot['last_used_at'] = last_ts
+        result_rows: list[dict[str, Any]] = []
+        for slot in accounts.values():
+            models = []
+            for mslot in slot['models'].values():
+                models.append({
+                    'model': mslot['model'],
+                    'input_tokens': mslot['input_tokens'],
+                    'cached_tokens': mslot['cached_tokens'],
+                    'output_tokens': mslot['output_tokens'],
+                    'reasoning_tokens': mslot['reasoning_tokens'],
+                    'total_tokens': mslot['input_tokens'] + mslot['output_tokens'],
+                    'calls': mslot['calls'],
+                    'cost_usd': round(mslot['cost_usd'], 6),
+                    'last_used_at': mslot['last_used_at'],
+                })
+            models.sort(key=lambda item: (-item['total_tokens'], item['model']))
+            result_rows.append({
+                'engine': slot['engine'],
+                'account_id': slot['account_id'],
+                'account_name': slot['account_name'],
+                'historical_account_name': slot['historical_account_name'],
+                'input_tokens': slot['input_tokens'],
+                'cached_tokens': slot['cached_tokens'],
+                'output_tokens': slot['output_tokens'],
+                'reasoning_tokens': slot['reasoning_tokens'],
+                'total_tokens': slot['input_tokens'] + slot['output_tokens'],
+                'calls': slot['calls'],
+                'cost_usd': round(slot['cost_usd'], 6),
+                'last_used_at': slot['last_used_at'],
+                'models': models,
+            })
+        result_rows.sort(key=lambda item: (
+            item['account_id'] == '__untracked__',
+            -item['total_tokens'],
+            item['engine'],
+            item['account_id'],
+        ))
+        return result_rows
 
     def query_usage_analytics(self, days: int = 7) -> dict[str, Any]:
         days = max(1, min(int(days), 90))
@@ -3086,10 +3960,68 @@ class HubDatabase:
             if cached and cached[0] == rev and cached[1] > now:
                 return cached[2]
         result = self._read_usage(days, rev)
+        result["by_account"] = self.query_account_model_usage(days)
+        start_dt = (datetime.datetime(day.year, day.month, day.day, tzinfo=_app_tz())
+                    - datetime.timedelta(days=days - 1))
+        with self._usage_cache_lock:
+            # 与账号总量共用逐行缓存；每行只扫描一次，再按东八区日期聚合。
+            state = self._account_usage_state
+            records_by_date = {
+                (start_dt + datetime.timedelta(days=i)).strftime('%Y-%m-%d'):
+                {'msg_records': {}, 'run_records': {}}
+                for i in range(days)
+            }
+            for record_kind in ('msg_records', 'run_records'):
+                for row_id, rec in state[record_kind].items():
+                    try:
+                        date_key = datetime.datetime.fromtimestamp(
+                            float(rec['created_at']), _app_tz()).strftime('%Y-%m-%d')
+                    except (TypeError, ValueError, OSError, OverflowError):
+                        continue
+                    records = records_by_date.get(date_key)
+                    if records is not None:
+                        records[record_kind][row_id] = rec
+            for day_offset, daily in enumerate(result['daily']):
+                date_key = (start_dt + datetime.timedelta(days=day_offset)).strftime('%Y-%m-%d')
+                daily['by_account'] = self._aggregate_account_usage(
+                    records_by_date[date_key], cutoff=None)
         with self._revision_lock:
             self._usage_cache = {key: val for key, val in self._usage_cache.items() if key[1] == day}
             self._usage_cache[days, day] = (rev, time.monotonic() + 3600.0, result)
         return result
+
+    def query_account_model_usage(self, days: int = 0) -> list[dict[str, Any]]:
+        """按账号 × 模型聚合 messages 与 subagent_runs 的 token 用量；days<=0 统计全部历史。"""
+        try:
+            days = int(days or 0)
+        except (TypeError, ValueError):
+            days = 0
+        rev = self.usage_revision()
+        day = datetime.datetime.now(_app_tz()).date()
+        signature = self._read_account_usage_signature()
+        with self._usage_cache_lock:
+            state = self._account_usage_state
+            with self._revision_lock:
+                current_seq = self._usage_mutation_seq
+            need = (state is None or state['rev'] != rev
+                    or state['mutation_seq'] != current_seq
+                    or state['signature'] != signature)
+            if need:
+                with closing(self._reader()) as conn:
+                    conn.execute('BEGIN')
+                    self._refresh_account_usage_state_locked(conn, rev, current_seq, signature)
+                state = self._account_usage_state
+            cache_key = (days, day, rev)
+            cached = self._account_usage_result_cache.get(cache_key)
+            if cached is not None and cached[0] == signature:
+                return self._clone_account_usage_rows(cached[1])
+            cutoff = time.time() - days * 86400.0 if days > 0 else None
+            result = self._aggregate_account_usage(state, cutoff)
+            self._account_usage_result_cache = {
+                key: val for key, val in self._account_usage_result_cache.items() if key[1] == day
+            }
+            self._account_usage_result_cache[cache_key] = (signature, result)
+            return self._clone_account_usage_rows(result)
 
     @staticmethod
     def _read_usage_before(conn, start_ts, multipliers):
@@ -3102,54 +4034,107 @@ class HubDatabase:
             slot["cost_usd"] += cost
         return by_engine
 
-    def query_provider_spend(self, provider_id: str, *, exclude_run_id: str = '', exclude_message_id=None,
-                             total_since=None) -> dict[str, Any]:
-        """直接读取一致快照，按 usage_revision 内存缓存并分别统计历史与指定起算时间的预算总额。"""
+    def _ensure_usage_rows_state_locked(self, rev):
+        state = self._usage_rows_state
+        with self._revision_lock:
+            current_seq = self._usage_mutation_seq
+        if (state is None or state['rev'] != rev
+                or state['mutation_seq'] != current_seq):
+            with closing(self._reader()) as conn:
+                conn.execute('BEGIN')
+                self._refresh_usage_rows_state_locked(conn, rev)
+        return self._usage_rows_state
+
+    def query_provider_spends_batch(self, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """批量读取供应商消费，复用同一份增量计费行缓存避免每个渠道重扫全表。"""
         now_dt = datetime.datetime.now(_app_tz())
         day = now_dt.date()
         today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        since = float(total_since) if total_since is not None else None
         rev = self.usage_revision()
-        cache_key = (str(provider_id), str(exclude_run_id or ''), exclude_message_id, since, day)
+        prepared = []
+        for spec in specs:
+            provider_id = str(spec.get('provider_id') or '')
+            exclude_run_id = str(spec.get('exclude_run_id') or '')
+            exclude_message_id = spec.get('exclude_message_id')
+            total_since = spec.get('total_since')
+            since = float(total_since) if total_since is not None else None
+            cache_key = (provider_id, exclude_run_id, exclude_message_id, since, day)
+            prepared.append({
+                'provider_id': provider_id,
+                'exclude_run_id': exclude_run_id,
+                'exclude_message_id': exclude_message_id,
+                'since': since,
+                'cache_key': cache_key,
+            })
+        results: list[dict[str, Any] | None] = [None] * len(prepared)
+        missing: list[int] = []
         with self._revision_lock:
-            cached = self._provider_spend_cache.get(cache_key)
-            if cached is not None and cached[0] == rev:
-                return dict(cached[1])
-        out = dict(today_cost_usd=0.0, total_cost_usd=0.0, today_tokens=0, total_tokens=0,
-                   total_budget_cost_usd=0.0, total_budget_tokens=0)
-        # 仅在 stage_metrics_json 含 billing_provider_id 子串时解析 JSON，避免无谓全表 JSON 解析。
-        clause = (
-            "({engine} = ? OR ("
-            "stage_metrics_json LIKE '%billing_provider_id%' AND json_valid(stage_metrics_json) "
-            "AND json_type(stage_metrics_json, '$.billing_provider_id') = 'text' "
-            "AND json_extract(stage_metrics_json, '$.billing_provider_id') = ?))"
-        )
-        with closing(self._reader()) as conn:
-            conn.execute('BEGIN')
-            multipliers = _usage_multipliers(conn)
-            rows = _usage_rows(conn, (clause,), (provider_id, provider_id),
-                               exclude_run_id=exclude_run_id, exclude_message_id=exclude_message_id)
-            for row, _, _, (in_t, _, out_t, _), cost, _, _ in _usage_entries(rows, multipliers):
-                out['total_cost_usd'] += cost
-                out['total_tokens'] += in_t + out_t
-                if row['created_at'] >= today:
-                    out['today_cost_usd'] += cost
-                    out['today_tokens'] += in_t + out_t
-                if since is None or (row['created_at'] or 0) >= since:
-                    out['total_budget_cost_usd'] += cost
-                    out['total_budget_tokens'] += in_t + out_t
-        if since is None:
-            out['total_budget_cost_usd'] = out['total_cost_usd']
-            out['total_budget_tokens'] = out['total_tokens']
-        with self._revision_lock:
-            self._sync_external_locked()
-            if rev == (self._external_usage_rev, self._usage_rev):
-                if len(self._provider_spend_cache) >= 512:
-                    self._provider_spend_cache = {k: v for k, v in self._provider_spend_cache.items() if k[4] == day}
-                    if len(self._provider_spend_cache) >= 512:
-                        self._provider_spend_cache.pop(next(iter(self._provider_spend_cache)))
-                self._provider_spend_cache[cache_key] = (rev, dict(out))
-        return out
+            for idx, item in enumerate(prepared):
+                cached = self._provider_spend_cache.get(item['cache_key'])
+                if cached is not None and cached[0] == rev:
+                    results[idx] = dict(cached[1])
+                else:
+                    missing.append(idx)
+        if missing:
+            with self._usage_cache_lock:
+                state = self._ensure_usage_rows_state_locked(rev)
+                computed: list[dict[str, Any]] = []
+                for idx in missing:
+                    out = dict(today_cost_usd=0.0, total_cost_usd=0.0, today_tokens=0, total_tokens=0,
+                               total_budget_cost_usd=0.0, total_budget_tokens=0)
+                    computed.append(out)
+                    results[idx] = out
+                targets = [prepared[idx] for idx in missing]
+                for records in (state['msg_records'], state['run_records']):
+                    for rec in records.values():
+                        cts = rec['cts']
+                        tokens = rec['counts'][0] + rec['counts'][2]
+                        for target, out in zip(targets, computed):
+                            provider_id = target['provider_id']
+                            if (rec['engine_raw'] != provider_id
+                                    and rec['billing_provider_id'] != provider_id):
+                                continue
+                            if rec['is_subagent']:
+                                if target['exclude_run_id'] and str(rec['run_id']) == target['exclude_run_id']:
+                                    continue
+                            elif target['exclude_message_id'] is not None:
+                                if rec['msg_id'] == target['exclude_message_id'] or str(rec['msg_id']) == str(target['exclude_message_id']):
+                                    continue
+                            out['total_cost_usd'] += rec['cost']
+                            out['total_tokens'] += tokens
+                            if cts >= today:
+                                out['today_cost_usd'] += rec['cost']
+                                out['today_tokens'] += tokens
+                            since = target['since']
+                            if since is None or cts >= since:
+                                out['total_budget_cost_usd'] += rec['cost']
+                                out['total_budget_tokens'] += tokens
+                for target, out in zip(targets, computed):
+                    if target['since'] is None:
+                        out['total_budget_cost_usd'] = out['total_cost_usd']
+                        out['total_budget_tokens'] = out['total_tokens']
+            with self._revision_lock:
+                self._sync_external_locked()
+                if rev == (self._external_usage_rev, self._usage_rev):
+                    for idx in missing:
+                        key = prepared[idx]['cache_key']
+                        if len(self._provider_spend_cache) >= 512 and key not in self._provider_spend_cache:
+                            self._provider_spend_cache = {
+                                k: v for k, v in self._provider_spend_cache.items() if k[4] == day}
+                            if len(self._provider_spend_cache) >= 512:
+                                self._provider_spend_cache.pop(next(iter(self._provider_spend_cache)))
+                        self._provider_spend_cache[key] = (rev, dict(results[idx]))
+        return [dict(item) for item in results]
+
+    def query_provider_spend(self, provider_id: str, *, exclude_run_id: str = '', exclude_message_id=None,
+                             total_since=None) -> dict[str, Any]:
+        """直接读取一致快照，按 usage_revision 内存缓存并分别统计历史与指定起算时间的预算总额。"""
+        return self.query_provider_spends_batch([{
+            'provider_id': provider_id,
+            'exclude_run_id': exclude_run_id,
+            'exclude_message_id': exclude_message_id,
+            'total_since': total_since,
+        }])[0]
 
     def _get_recent_usage_snapshot(self, start_ts: float, rev: tuple[int, int]) -> tuple[list[tuple], dict[str, dict[str, Any]]]:
         """一次性加载近 35 天归一化计费条目，并共享同一版本的全时段累计。"""
@@ -3164,46 +4149,11 @@ class HubDatabase:
                 return snap[3], {k: dict(v) for k, v in snap[4].items()}
 
         covered_since_ts = min(start_ts, today_ts - 34 * 86400.0)
-        with closing(self._reader()) as conn:
-            conn.execute("BEGIN")
-            multipliers = _usage_multipliers(conn)
-            entries = []
-            for r, eng, mdl, counts, cost, cost_known, rates in _usage_entries(
-                _usage_rows(conn, ("created_at >= ?",), (covered_since_ts,)), multipliers
-            ):
-                raw_ct = r["created_at"]
-                cts = float(raw_ct or 0.0)
-                try:
-                    valid_ts = float(raw_ct)
-                    if not math.isfinite(valid_ts):
-                        valid_ts = None
-                except (TypeError, ValueError):
-                    valid_ts = None
-                entries.append((
-                    cts, valid_ts, str(r["engine"] or ""), eng, mdl,
-                    int(r["duration_ms"] or 0), counts, cost, cost_known, rates,
-                ))
-
-            with self._revision_lock:
-                history = self._all_time_usage_cache
-            if (history and history[0] == rev and history[1] > time.monotonic()
-                    and history[3] == today_ts
-                    and current_rev == rev and self.usage_revision() == rev):
-                all_time_by_engine = history[2]
-            else:
-                # 历史与近期行必须处于同一 SQLite 读事务，避免版本相同但内容错位。
-                all_time_by_engine = self._read_usage_before(conn, covered_since_ts, multipliers)
-                for _, _, _, eng, _, _, (in_t, _, out_t, _), cost, _, _ in entries:
-                    slot = all_time_by_engine.setdefault(eng, {"turns": 0, "tokens": 0, "cost_usd": 0.0})
-                    slot["turns"] += 1
-                    slot["tokens"] += in_t + out_t
-                    slot["cost_usd"] += cost
-                for slot in all_time_by_engine.values():
-                    slot["cost_usd"] = round(slot["cost_usd"], 4)
+        entries, all_time_by_engine = self._get_usage_snapshot_data(covered_since_ts, rev)
 
         with self._revision_lock:
             self._sync_external_locked()
-            if rev == (self._external_usage_rev, self._usage_rev):
+            if rev == (self._external_usage_rev, self._usage_rev) and current_rev == rev:
                 exp = time.monotonic() + 3600.0
                 all_copy = {k: dict(v) for k, v in all_time_by_engine.items()}
                 self._all_time_usage_cache = (rev, exp, all_copy, today_ts)
@@ -3558,6 +4508,110 @@ class HubDatabase:
             except Exception:
                 return default
 
+    def get_setting_with_meta(self, key: str, default: Any = None) -> tuple[Any, float]:
+        """返回设置值及更新时间；缺失或损坏时回退 default 与 0。"""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value_json, updated_at FROM settings WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return default, 0.0
+            try:
+                value = json.loads(row['value_json'])
+            except (TypeError, ValueError, RecursionError):
+                value = default
+            return value, float(row['updated_at'] or 0.0)
+
+    def update_setting_atomic(
+        self, key: str, mutator: Callable[[Any], Any], default: Any = None,
+    ) -> tuple[Any, float]:
+        """在 BEGIN IMMEDIATE 内读改写，避免多进程基于旧快照互相覆盖。"""
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute('SELECT value_json FROM settings WHERE key=?', (key,)).fetchone()
+                value = default
+                if row:
+                    try:
+                        value = json.loads(row['value_json'])
+                    except (TypeError, ValueError, RecursionError):
+                        value = default
+                value = mutator(value)
+                now = time.time()
+                conn.execute(
+                    'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) '
+                    'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at',
+                    (key, json.dumps(value, ensure_ascii=False), now),
+                )
+            self._after_write(affects_ui_prefs=key == 'ui_prefs')
+            return value, now
+
+    def acquire_setting_lease_atomic(
+        self, key: str, instance_id: str, slot: str, pid: int, ttl_sec: float,
+    ) -> tuple[bool, dict]:
+        """原子抢占/续约设置租约；兼容现有 expires_at/acquired_at 租约格式。"""
+        now = time.time()
+        ttl = max(0.001, float(ttl_sec))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute('SELECT value_json FROM settings WHERE key=?', (key,)).fetchone()
+                lease = {}
+                if row:
+                    try:
+                        decoded = json.loads(row['value_json'])
+                        if isinstance(decoded, dict):
+                            lease = decoded
+                    except (TypeError, ValueError, RecursionError):
+                        pass
+                mine = lease.get('instance_id') == instance_id
+                try:
+                    expires_at = float(lease.get('expires_at') or 0.0)
+                except (TypeError, ValueError, OverflowError):
+                    expires_at = 0.0
+                acquired = mine or expires_at <= now
+                if acquired:
+                    acquired_at = lease.get('acquired_at') if mine else now
+                    lease = {
+                        'instance_id': instance_id,
+                        'slot': slot,
+                        'pid': pid,
+                        'acquired_at': acquired_at,
+                        'expires_at': now + ttl,
+                    }
+                    conn.execute(
+                        'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) '
+                        'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at',
+                        (key, json.dumps(lease, ensure_ascii=False), now),
+                    )
+            self._after_write()
+            return acquired, lease
+
+    def release_setting_lease_atomic(self, key: str, instance_id: str) -> bool:
+        """仅释放属于指定实例的租约，避免旧 leader 清掉新 leader。"""
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute('SELECT value_json FROM settings WHERE key=?', (key,)).fetchone()
+                lease = None
+                if row:
+                    try:
+                        lease = json.loads(row['value_json'])
+                    except (TypeError, ValueError, RecursionError):
+                        pass
+                released = isinstance(lease, dict) and lease.get('instance_id') == instance_id
+                if released:
+                    now = time.time()
+                    conn.execute(
+                        'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) '
+                        'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at',
+                        (key, '{}', now),
+                    )
+            if released:
+                self._after_write()
+            return released
+
     def set_setting(self, key: str, value: Any) -> None:
         with self._lock:
             self._before_write()
@@ -3577,6 +4631,42 @@ class HubDatabase:
                 affects_usage=key in ('custom_providers', 'openai_official_config'),
                 affects_ui_prefs=key == 'ui_prefs',
             )
+
+    def mutate_settings_json(self, keys, mutator):
+        """在 BEGIN IMMEDIATE 事务中读取、修改并写回指定 settings JSON 键。
+
+        mutator 接收键到已解码值的映射；仅发生实际变化的键会写回，避免蓝绿双槽
+        各自基于旧快照覆盖对方刚清理的冷却记录。
+        """
+        key_list = list(dict.fromkeys(keys))
+        key_set = set(key_list)
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                values = {}
+                for key in key_list:
+                    row = conn.execute('SELECT value_json FROM settings WHERE key=?', (key,)).fetchone()
+                    value = None
+                    if row:
+                        try:
+                            value = json.loads(row['value_json'])
+                        except (TypeError, ValueError):
+                            value = None
+                    values[key] = value
+                before = copy.deepcopy(values)
+                result = mutator(values)
+                now = time.time()
+                for key in key_list:
+                    if values.get(key) == before.get(key):
+                        continue
+                    conn.execute(
+                        'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) '
+                        'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at',
+                        (key, json.dumps(values.get(key), ensure_ascii=False), now),
+                    )
+            self._after_write(affects_ui_prefs='ui_prefs' in key_set)
+        return result
 
     def set_auth_if_absent(self, username: str, pass_hash: str) -> bool:
         """在单事务内原子初始化管理员凭据，防止双槽并发冷启重复覆盖初始密码。"""
@@ -4068,12 +5158,27 @@ class HubDatabase:
         return HubDatabase._clean_relay_watch_ids(data)
 
     @staticmethod
+    def _decode_relay_attachments(raw: Any) -> list[dict[str, Any]]:
+        """安全解码接力附件；空值、脏 JSON 或非列表统一回落为空列表。"""
+        if raw is None or raw == '':
+            return []
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError, RecursionError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [dict(item) for item in data if isinstance(item, dict)]
+
+    @staticmethod
     def _row_to_thread_relay(row: sqlite3.Row) -> dict[str, Any]:
         """将接力规则行转换为标准字典：JSON 列解码为列表、布尔列转 bool。"""
         d = dict(row)
         d['watch_thread_ids'] = HubDatabase._decode_relay_id_list(d.pop('watch_thread_ids_json', '[]'))
         d['completed_ids'] = HubDatabase._decode_relay_id_list(d.pop('completed_ids_json', '[]'))
         d['failed_ids'] = HubDatabase._decode_relay_id_list(d.pop('failed_ids_json', '[]'))
+        d['attachments'] = HubDatabase._decode_relay_attachments(d.pop('attachments_json', '[]'))
+        d['attachment_count'] = len(d['attachments'])
         d['auto_accept_recommended'] = bool(d.get('auto_accept_recommended'))
         return d
 
@@ -4141,6 +5246,7 @@ class HubDatabase:
         auto_accept_recommended: bool = False,
         handoff_mode: str = 'none',
         relay_id: str | None = None,
+        attachments: list[dict] | None = None,
     ) -> dict[str, Any]:
         """新建跨会话零耗接力规则并返回解码后的完整字典。"""
         target = str(target_thread_id or '').strip()
@@ -4171,13 +5277,14 @@ class HubDatabase:
                     INSERT INTO thread_relays (
                         id, target_thread_id, watch_thread_ids_json, completed_ids_json,
                         failed_ids_json, trigger_on, auto_accept_recommended, prompt,
-                        handoff_mode, status, last_error, lease_instance_id, lease_until,
+                        attachments_json, handoff_mode, status, last_error, lease_instance_id, lease_until,
                         created_at, updated_at, triggered_at
-                    ) VALUES (?, ?, ?, '[]', '[]', ?, ?, ?, ?, 'waiting', '', '', 0, ?, ?, 0)
+                    ) VALUES (?, ?, ?, '[]', '[]', ?, ?, ?, ?, ?, 'waiting', '', '', 0, ?, ?, 0)
                     """,
                     (
                         rid, target, json.dumps(watch, ensure_ascii=False), trig,
-                        1 if auto_accept_recommended else 0, str(prompt or ''), mode, now, now,
+                        1 if auto_accept_recommended else 0, str(prompt or ''),
+                        json.dumps(attachments or [], ensure_ascii=False), mode, now, now,
                     ),
                 )
                 row = conn.execute('SELECT * FROM thread_relays WHERE id = ?', (rid,)).fetchone()
@@ -4236,10 +5343,11 @@ class HubDatabase:
         rid = str(relay_id or '').strip()
         allowed = {
             'prompt', 'trigger_on', 'auto_accept_recommended', 'handoff_mode',
-            'status', 'last_error', 'triggered_at', 'watch_thread_ids',
+            'status', 'last_error', 'triggered_at', 'watch_thread_ids', 'attachments',
         }
         sets: list[str] = []
         vals: list[Any] = []
+        attachment_value: str | None = None
         new_watch: list[str] | None = None
         for key, value in fields.items():
             if key not in allowed or value is None:
@@ -4267,7 +5375,19 @@ class HubDatabase:
                 if not cleaned:
                     raise ValueError('watch_thread_ids 去重清洗后不能为空')
                 new_watch = cleaned
-            else:  # prompt / status / last_error
+            elif key == 'attachments':
+                if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+                    raise ValueError('attachments 必须是对象列表')
+                attachment_value = json.dumps(value, ensure_ascii=False)
+            elif key == 'status':
+                status = str(value)
+                sets.append('status = ?')
+                vals.append(status)
+                if status in ('failed', 'cancelled'):
+                    # 终态失败/取消后无需继续占用接力租约，避免人工复位后长时间无法领取。
+                    sets.extend(('lease_instance_id = ?', 'lease_until = ?'))
+                    vals.extend(('', 0))
+            else:  # prompt / last_error
                 sets.append(f'{key} = ?')
                 vals.append(str(value))
         with self._lock:
@@ -4285,6 +5405,9 @@ class HubDatabase:
                         raise ValueError('接力等待关系将形成有向环，已拒绝更新')
                     sets.append('watch_thread_ids_json = ?')
                     vals.append(json.dumps(new_watch, ensure_ascii=False))
+                if attachment_value is not None:
+                    sets.append('attachments_json = ?')
+                    vals.append(attachment_value)
                 if not sets:
                     return self._row_to_thread_relay(row)
                 sets.append('updated_at = ?')
@@ -4513,9 +5636,9 @@ class HubDatabase:
                     UPDATE thread_relays
                     SET lease_instance_id = ?, lease_until = ?, updated_at = ?
                     WHERE id = ? AND status = 'waiting'
-                      AND (lease_until <= ? OR lease_instance_id = ?)
+                      AND lease_until <= ?
                     """,
-                    (inst, lease_until, now, rid, now, inst),
+                    (inst, lease_until, now, rid, now),
                 )
                 if not cur.rowcount:
                     return None
@@ -4542,6 +5665,7 @@ class HubDatabase:
                 # 仅保留每个目标会话最新的一条规则。
                 continue
             prompt = str(row['prompt'] or '')
+            attachments = self._decode_relay_attachments(row['attachments_json'])
             summary[target] = {
                 'relay_id': str(row['id']),
                 'watch_thread_ids': self._decode_relay_id_list(row['watch_thread_ids_json']),
@@ -4551,6 +5675,8 @@ class HubDatabase:
                 'auto_accept_recommended': bool(row['auto_accept_recommended']),
                 'status': str(row['status']),
                 'prompt_preview': prompt[:80],
+                'attachments': attachments,
+                'attachment_count': len(attachments),
             }
         return summary
 

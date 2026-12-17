@@ -16,8 +16,9 @@ from weakref import WeakKeyDictionary
 import httpx
 
 from . import custom_providers, engine_accounts, gateway_bridge, inbox_core, usage_core
+from . import workbuddy_models as wb
 from . import cli_platform
-from .config import ENGINE_SPECS, HOME_DIR
+from .config import ENGINE_SPECS, HOME_DIR, get_env, is_workbuddy_engine, workbuddy_engine_site
 from .thread_history import visible_body
 
 _LEAD = re.compile(r'^(?:你好[呀啊]?|您好|麻烦你?|能不能|可不可以|可以帮我|请问|请你?|帮我|我想要?|我希望|我需要|最好(?:能)?|(?:现在)?你(?:先)?(?:仔细)?看一下|(?:然后|还有|以及|另外)|(?:could you|can you|please|i would like to)\b)[ ，,：:]*', re.I)
@@ -61,7 +62,7 @@ def first_turn_title(text: str, attachments=None) -> str:
 
 TITLE_PREF_DEFAULTS = {'auto_title_enabled': True, 'auto_title_engine': '', 'auto_title_model': 'gpt-6-luna'}
 _CHEAP_MODELS = ('gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.4-nano', 'gpt-4.1-nano', 'gpt-4o-mini', 'gpt-5.4-mini')
-_CLI_MODELS = {'workbuddy': 'hy4flash-free', 'agy': 'gemini-2.5-flash'}
+_CLI_MODELS = {'workbuddy': 'hy4flash-free', 'workbuddy_intl': 'deepseek-v4.1-flash', 'agy': 'gemini-2.5-flash'}
 LOCAL_TITLE_ENGINE = 'local'
 _LOCAL_DEFAULT_MODEL = 'lfm25-q8_0'
 _LOCAL_SYSTEM_PROMPT = ('为给定的对话摘录拟一个准确、简洁的中文标题，保留必要的技术名词，控制在8到22字以内，不要截断句子。'
@@ -94,24 +95,9 @@ _EMPTY = '该对话暂无可总结的消息内容'
 _TITLE_PLACEHOLDERS = {'新对话', '新的对话', '新会话', 'new chat', 'new conversation', 'untitled', '无标题'}
 _NATIVE_TITLE_RULE_NOISE = re.compile(
     r'当前工作区补充规则|主审子做|四步硬契约|<workspace-rules>|</workspace-rules>|'
-    r'AGENTS\.local\.md|续聊提醒|tailai-subagent|蓝绿发布规则|发布规则')
-_NATIVE_TITLE_DRIFT = re.compile(r'双槽蓝绿|蓝绿发布|发布规则|切槽|排空')
-_NATIVE_TITLE_DRIFT_PROMPT = re.compile(r'蓝绿|发布|排空|切槽')
-
-
-def _workspace_rule_titles() -> tuple[str, ...]:
-    """从当前工作区规则标题提取污染词，不绑定任何特定部署或运维命名。"""
-    titles = []
-    for name in ('AGENTS.local.md', 'AGENTS.md'):
-        try:
-            lines = (Path.cwd() / name).read_text(encoding='utf-8').splitlines()[:80]
-        except (OSError, UnicodeError):
-            continue
-        for line in lines:
-            match = re.match(r'^#{1,3}\s+(.+?)\s*#*$', line)
-            if match and 4 <= len(match.group(1)) <= 80:
-                titles.append(match.group(1))
-    return tuple(dict.fromkeys(titles))
+    r'AGENTS\.local\.md|续聊提醒|(?:crewdeck|tailai)-subagent|蓝绿发布规则')
+_NATIVE_TITLE_DRIFT = re.compile(r'双槽蓝绿|蓝绿发布|发布规则|切槽')
+_NATIVE_TITLE_DRIFT_PROMPT = re.compile(r'蓝绿|排空|切槽')
 
 
 def is_polluted_native_title(title, user_prompt='') -> bool:
@@ -124,8 +110,6 @@ def is_polluted_native_title(title, user_prompt='') -> bool:
     if text.endswith('…') and len(text) >= 64:
         return True
     if _NATIVE_TITLE_RULE_NOISE.search(text):
-        return True
-    if any(rule_title in text for rule_title in _workspace_rule_titles()):
         return True
     prompt = user_prompt if isinstance(user_prompt, str) else ''
     if _NATIVE_TITLE_DRIFT.search(text) and not _NATIVE_TITLE_DRIFT_PROMPT.search(prompt):
@@ -152,7 +136,7 @@ def apply_native_cli_title(db, runner, thread_id, raw_title, *, engine='', user_
         return ''
     title = raw_title.strip()
     thread = db.get_thread(thread_id)
-    if thread is None or thread.get('title_source') == 'manual' or thread.get('title') == title:
+    if thread is None or thread.get('title_source') in ('manual', 'imported') or thread.get('title') == title:
         return ''
     # 数据库接口只接受单值 CAS；逐个允许的来源重试，手动来源始终不在白名单内。
     fresh = None
@@ -311,11 +295,11 @@ def get_local_title_models_map(db=None) -> dict[str, dict]:
     """返回按标识索引的本机标题模型；环境变量与数据库设置可扩展或覆盖默认值。"""
     models = {}
     for model_id, spec in _LOCAL_MODELS.items():
-        base = (os.environ.get(spec['env']) or '').strip() or spec['default_url']
+        base = (get_env(spec['env']) or '').strip() or spec['default_url']
         models[model_id] = dict(id=model_id, name=spec['name'], base_url=base,
                                 max_chars=_clamp_local_max_chars(spec['max_chars'], _LOCAL_DEFAULT_MAX_CHARS),
                                 disable_thinking=bool(spec['disable_thinking']))
-    raw_env = (os.environ.get(_LOCAL_MODELS_ENV) or '').strip()
+    raw_env = (get_env(_LOCAL_MODELS_ENV) or '').strip()
     if raw_env:
         try:
             _merge_local_models(models, json.loads(raw_env))
@@ -341,24 +325,179 @@ def _title_priority(db) -> list[str]:
     rows = _title_prefs(db).get('auto_title_priority')
     items = [row.strip() for row in rows if isinstance(row, str) and row.strip()] if isinstance(rows, list) else []
     if not items:
-        env_value = os.environ.get('TAILAI_TITLE_PRIORITY_PROVIDERS') or ''
+        env_value = get_env('TAILAI_TITLE_PRIORITY_PROVIDERS') or ''
         items = [row.strip() for row in env_value.split(',') if row.strip()]
     return items
 
 
-def _default_cli_title_model(db, engine: str) -> str:
-    """按当前激活账号站点选择命令行标题默认模型。"""
-    if engine != 'workbuddy':
+_TITLE_WORKBUDDY_CONTEXT_KEY = 'thread_workbuddy_context_v1'
+
+
+def _workbuddy_account_site_value(db, account: str) -> str:
+    """解析指定 WorkBuddy 账号站点：优先槽位记录，其次已登录授权文件。"""
+    acct = str(account or '').strip()
+    if not acct:
+        return ''
+    try:
+        site = engine_accounts.account_site(db, 'workbuddy', acct)
+        if site in engine_accounts.SITES:
+            return str(site)
+    except Exception:
+        pass
+    try:
+        home = engine_accounts.home('workbuddy', acct, HOME_DIR)
+        auth = usage_core.inspect_workbuddy_local_auth(home)
+        if auth.get('logged_in') is True and auth.get('site') in engine_accounts.SITES:
+            return str(auth['site'])
+    except Exception:
+        pass
+    return ''
+
+
+def _resolve_workbuddy_title_context(
+    db, account: str | None = None, site: str | None = None,
+) -> tuple[str, str]:
+    """解析标题生成实际执行账号与站点，禁止跨站账号与站点配对。"""
+    req_account = str(account or '').strip()
+    req_site = ''
+    if str(site or '').strip():
+        try:
+            req_site = engine_accounts.normalize_site(site)
+        except ValueError:
+            req_site = ''
+    if req_account:
+        acct_site = _workbuddy_account_site_value(db, req_account)
+        if req_site in engine_accounts.SITES and acct_site in engine_accounts.SITES and acct_site != req_site:
+            raise ValueError('WorkBuddy 标题账号站点与请求站点不一致')
+        return req_account, acct_site or req_site
+    if req_site in engine_accounts.SITES:
+        same_site_account = engine_accounts.active_for_site(db, 'workbuddy', req_site)
+        if not same_site_account:
+            raise ValueError('没有可用的 WorkBuddy 标题站点账号')
+        return same_site_account, req_site
+    active = engine_accounts.active(db, 'workbuddy')
+    return active, _workbuddy_account_site_value(db, active) if active else ''
+
+
+def _thread_workbuddy_context(db, thread_id: str) -> dict:
+    """读取会话持久化的 WorkBuddy 标题执行账号与站点上下文。"""
+    try:
+        data = db.get_setting(_TITLE_WORKBUDDY_CONTEXT_KEY) if callable(getattr(db, 'get_setting', None)) else None
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        return {}
+    entry = data.get(str(thread_id or ''))
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def remember_thread_workbuddy_context(db, thread_id: str, *, account: str = '', site: str = '') -> None:
+    """持久化会话的 WorkBuddy 标题执行账号与站点，供重生成或续跑恢复。"""
+    if db is None or not str(thread_id or '').strip():
+        return
+    if not callable(getattr(db, 'get_setting', None)) or not callable(getattr(db, 'set_setting', None)):
+        return
+    clean_account = str(account or '').strip()
+    clean_site = ''
+    if str(site or '').strip():
+        try:
+            clean_site = engine_accounts.normalize_site(site)
+        except ValueError:
+            clean_site = ''
+    if not clean_account and clean_site not in engine_accounts.SITES:
+        return
+    try:
+        raw = db.get_setting(_TITLE_WORKBUDDY_CONTEXT_KEY)
+        data = dict(raw) if isinstance(raw, dict) else {}
+        previous = data.get(str(thread_id)) if isinstance(data.get(str(thread_id)), dict) else {}
+        entry = dict(previous)
+        if clean_account:
+            entry['account'] = clean_account
+        if clean_site in engine_accounts.SITES:
+            entry['site'] = clean_site
+        if entry == previous:
+            return
+        data[str(thread_id)] = entry
+        if len(data) > 1000:
+            for old_key in list(data.keys())[:-1000]:
+                data.pop(old_key, None)
+        db.set_setting(_TITLE_WORKBUDDY_CONTEXT_KEY, data)
+    except Exception:
+        pass
+
+
+def _pick_workbuddy_site_title_model(db, site: str, *, account: str = '', preferred: str = '') -> str:
+    """从指定站点账号目录挑选标题轻量模型，目录不可用时回退站点默认值。"""
+    acct = account or engine_accounts.active_for_site(db, 'workbuddy', site) or engine_accounts.active(db, 'workbuddy')
+    try:
+        home = engine_accounts.home('workbuddy', acct, HOME_DIR)
+    except ValueError:
+        home = HOME_DIR
+    binary = str((ENGINE_SPECS.get('workbuddy') or {}).get('binary') or '')
+    ids: set[str] = set()
+    try:
+        try:
+            rows = wb.catalog(home, binary, '', site=site)
+        except TypeError:
+            rows = wb.catalog(home, binary)
+        ids = {
+            str(row.get('id') or '') for row in rows or []
+            if isinstance(row, dict) and str(row.get('id') or '') not in ('', 'default', 'default-model')
+        }
+    except Exception:
+        ids = set()
+    if not ids:
+        try:
+            try:
+                ids = {str(item) for item in wb.catalog_model_ids(home, binary, site=site)}
+            except TypeError:
+                ids = {str(item) for item in wb.catalog_model_ids(home, binary)}
+        except Exception:
+            ids = set()
+    ids.discard('')
+    ids.discard('default')
+    ids.discard('default-model')
+    if preferred in ids or not ids:
+        return preferred
+    return sorted(ids)[0]
+
+
+def _default_cli_title_model(
+    db, engine: str, account: str | None = None, site: str | None = None,
+) -> str:
+    """按传入或当前激活的 WorkBuddy 账号/站点选择命令行标题默认模型。"""
+    if not is_workbuddy_engine(engine):
         return _CLI_MODELS[engine]
-    home = engine_accounts.home(engine, engine_accounts.active(db, engine), HOME_DIR)
+    explicit_context = bool((account or '').strip() or (site or '').strip()) or engine == 'workbuddy_intl'
+    resolved_account = str(account or '').strip() or engine_accounts.active(db, engine)
+    resolved_site = ''
+    if str(site or '').strip():
+        try:
+            resolved_site = engine_accounts.normalize_site(site)
+        except ValueError:
+            resolved_site = ''
+    if not resolved_site and engine == 'workbuddy_intl':
+        resolved_site = 'International'
+    if not resolved_site and str(account or '').strip():
+        resolved_site = engine_accounts.account_site(db, engine, resolved_account)
+    home = engine_accounts.home(engine, resolved_account, HOME_DIR)
     auth = usage_core.inspect_workbuddy_local_auth(home)
-    # 国际站使用低消耗可用模型，中国站或未登录保持原有默认值。
-    if auth.get('logged_in') is True and auth.get('site') == 'International':
-        return 'deepseek-v4.1-flash'
-    return 'hy4flash-free'
+    if not resolved_site and auth.get('logged_in') is True and auth.get('site') in engine_accounts.SITES:
+        resolved_site = str(auth.get('site'))
+    if resolved_site == 'International':
+        preferred = 'deepseek-v4.1-flash'
+    else:
+        preferred = 'hy4flash-free'
+    if explicit_context and resolved_site in engine_accounts.SITES:
+        return _pick_workbuddy_site_title_model(
+            db, resolved_site, account=str(account or '').strip(), preferred=preferred)
+    return preferred
 
 
-def resolve_title_targets(db, *, engine: str | None = None, model: str | None = None) -> list[dict]:
+def resolve_title_targets(
+    db, *, engine: str | None = None, model: str | None = None,
+    account: str | None = None, site: str | None = None,
+) -> list[dict]:
     prefs = _title_prefs(db)
     selected = str(prefs['auto_title_engine'] if engine is None else engine).strip()
     preferred = str(prefs['auto_title_model'] or '') if model is None else model.strip()
@@ -371,9 +510,28 @@ def resolve_title_targets(db, *, engine: str | None = None, model: str | None = 
     if selected in _CLI_MODELS:
         if model is None and (selected != prefs['auto_title_engine'] or preferred == TITLE_PREF_DEFAULTS['auto_title_model']):
             preferred = ''
-        # 仅在未指定模型时读取激活账号站点，避免显式模型产生无谓的本地授权 I/O。
-        default_model = preferred if preferred else _default_cli_title_model(db, selected)
-        return [dict(id=selected, name=ENGINE_SPECS[selected]['name'], model=default_model)]
+        target_account = ''
+        target_site = ''
+        explicit_wb_context = is_workbuddy_engine(selected) and bool(
+            str(account or '').strip() or str(site or '').strip() or selected == 'workbuddy_intl'
+        )
+        if explicit_wb_context:
+            eff_site = site or (workbuddy_engine_site(selected) if selected == 'workbuddy_intl' else None)
+            target_account, target_site = _resolve_workbuddy_title_context(db, account, eff_site)
+        if preferred:
+            default_model = preferred
+        elif explicit_wb_context:
+            default_model = _default_cli_title_model(
+                db, selected, account=target_account, site=target_site)
+        else:
+            # 仅在未指定模型时读取激活账号站点，避免显式模型产生无谓的本地授权 I/O。
+            default_model = _default_cli_title_model(db, selected, account=account, site=site)
+        target = dict(id=selected, name=ENGINE_SPECS[selected]['name'], model=default_model)
+        if explicit_wb_context:
+            target['account'] = target_account
+            if target_site in engine_accounts.SITES:
+                target['site'] = target_site
+        return [target]
     if selected.startswith('custom_'):
         provider = custom_providers.get_custom_provider(db, selected, include_secret=True)
         providers = [provider] if provider else []
@@ -387,7 +545,8 @@ def resolve_title_targets(db, *, engine: str | None = None, model: str | None = 
                     if key.casefold() in (row['id'].casefold(), row['name'].strip().casefold()):
                         return index
                 return len(prioritized)
-            # 不再为特定部署站点设置隐藏优先级，统一按用户渠道顺序排序。
+            if gateway_bridge.is_self_hosted_provider_url(str(row.get('base_url') or '')):
+                return 0
             return 1 if row['id'] == custom_providers.OFFICIAL_ID else 2
         providers = sorted(custom_providers.list_custom_providers(db), key=priority)
     else:
@@ -561,17 +720,28 @@ async def _cli_title(db, exit_router, target, excerpt):
     engine = target['id']
     env, preexec = get_runner_user_env()
     for key in tuple(env):
-        if key.startswith('TAILAI_'):
+        if key.startswith(('TAILAI_', 'CREWDECK_')):
             env.pop(key)
-    with engine_accounts.bound(db, fresh=True):
+    chosen_account = str(target.get('account') or '').strip() or engine_accounts.active(db, engine)
+    with engine_accounts.bound(db, engine, chosen_account, fresh=True):
         engine_accounts.environment(env, engine, engine_accounts.active(db, engine))
         cmd = [ENGINE_SPECS[engine]['binary'], '-p', '--output-format', 'text']
-        if engine == 'workbuddy':
+        # 标题生成与主对话共用账号固定出口；渠道绑定仍优先于账号与临时出口。
+        if gateway_bridge.binding(db, engine):
+            account_exit = gateway_bridge.effective_exit(db, engine)
+        else:
+            account_exit = (gateway_bridge.resolve_account_fixed_exit(db, engine, chosen_account)
+                            or gateway_bridge.effective_exit(db, engine))
+        if account_exit:
+            env = exit_router.build_cli_env(env, account_exit, pty_mode=False)
+        elif is_workbuddy_engine(engine):
             env = gateway_bridge.direct_env(env)
+        else:
+            env = exit_router.build_cli_env(env, gateway_bridge.effective_exit(db, engine), pty_mode=False)
+        if is_workbuddy_engine(engine):
             cmd += ['--tools', '', '--no-session-persistence', '--effort', 'minimal', '--system-prompt', _SYSTEM_PROMPT]
             prompt = excerpt
         else:
-            env = exit_router.build_cli_env(env, gateway_bridge.effective_exit(db, 'agy'), pty_mode=False)
             cmd += ['--disable-slash-commands']
             prompt = _SYSTEM_PROMPT + '\n\n' + excerpt
     with tempfile.TemporaryDirectory(prefix='tailai-title-') as cwd:
@@ -606,8 +776,18 @@ async def _cli_title(db, exit_router, target, excerpt):
     return title
 
 
-async def generate_thread_title(db, exit_router, messages, *, engine=None, model=None) -> dict:
-    targets = resolve_title_targets(db, engine=engine, model=model)
+async def generate_thread_title(
+    db, exit_router, messages, *, engine=None, model=None,
+    account: str | None = None, site: str | None = None,
+    _context_out: dict | None = None,
+) -> dict:
+    targets = resolve_title_targets(db, engine=engine, model=model, account=account, site=site)
+    if isinstance(_context_out, dict):
+        _context_out.clear()
+        first_target = targets[0] if targets and isinstance(targets[0], dict) else {}
+        if is_workbuddy_engine(first_target.get('id')) and (first_target.get('account') or first_target.get('site')):
+            _context_out['account'] = str(first_target.get('account') or '')
+            _context_out['site'] = str(first_target.get('site') or '')
     local = bool(targets) and targets[0]['id'] == LOCAL_TITLE_ENGINE
     # 本机模型按档位使用较短摘录，其余渠道保持原有 2400 字预算。
     spec = get_local_title_models_map(db).get(targets[0]['model']) if local else None
@@ -641,6 +821,9 @@ async def generate_thread_title(db, exit_router, messages, *, engine=None, model
 
 def _in_scope(thread, scope):
     source = thread.get('title_source', '')
+    # 本机导入会话的标题由接力导入固定，任何自动或批量重生成都不得覆盖。
+    if source == 'imported':
+        return False
     if scope == 'heuristic':
         return source in ('', 'heuristic')
     # heuristic 批量范围不得覆盖原生 CLI 标题，即使历史数据里混有其它来源。
@@ -652,7 +835,8 @@ def _skipped(thread):
 
 
 async def _regenerate(db, exit_router, runner, thread_id, *, engine=None, model=None,
-                      scope, skip_running=False, first_turn_only=False):
+                      scope, skip_running=False, first_turn_only=False,
+                      account=None, site=None):
     def eligible(thread):
         return (_in_scope(thread, scope)
                 and not (skip_running and runner.is_running(thread_id))
@@ -663,8 +847,29 @@ async def _regenerate(db, exit_router, runner, thread_id, *, engine=None, model=
         raise ValueError('对话不存在')
     if not eligible(thread):
         return _skipped(thread)
+    if account is None and site is None:
+        ctx = _thread_workbuddy_context(db, thread_id)
+        if thread.get('preferred_account_mode') == 'fixed':
+            account = str(thread.get('preferred_account') or '').strip() or None
+        elif ctx.get('account'):
+            account = str(ctx.get('account') or '').strip() or None
+        if site is None and ctx.get('site') in engine_accounts.SITES:
+            ctx_account = str(ctx.get('account') or '').strip()
+            if account is None or not ctx_account or account == ctx_account:
+                site = str(ctx.get('site'))
+        if account is None and site is None:
+            title_engine = str(engine if engine is not None else _title_prefs(db).get('auto_title_engine') or '').strip()
+            if is_workbuddy_engine(title_engine) and is_workbuddy_engine(str(thread.get('preferred_engine') or '').strip()):
+                model_site = engine_accounts.workbuddy_model_site(db, str(thread.get('preferred_model') or ''))
+                if model_site in engine_accounts.SITES:
+                    site = model_site
+    context_out: dict[str, str] = {}
     generated = await generate_thread_title(db, exit_router, db.list_title_messages(thread_id),
-                                            engine=engine, model=model)
+                                            engine=engine, model=model, account=account, site=site,
+                                            _context_out=context_out)
+    if context_out.get('account') or context_out.get('site'):
+        remember_thread_workbuddy_context(
+            db, thread_id, account=context_out.get('account', ''), site=context_out.get('site', ''))
     current = db.get_thread(thread_id)
     if current is None:
         raise ValueError('对话不存在')
@@ -711,7 +916,7 @@ def schedule_auto_title(db, exit_router, runner, thread_id: str) -> asyncio.Task
                 async with slots:
                     # 原生标题在等待额度期间也可能到达，进入槽位后再检查一次。
                     current = db.get_thread(thread_id) or {}
-                    if (current.get('title_source') not in ('cli', 'manual')
+                    if (current.get('title_source') not in ('cli', 'manual', 'imported')
                             and _title_prefs(db)['auto_title_enabled']):
                         await _regenerate(db, exit_router, runner, thread_id, scope='heuristic', first_turn_only=True)
             except Exception as exc:
@@ -741,9 +946,10 @@ def schedule_auto_title(db, exit_router, runner, thread_id: str) -> asyncio.Task
 
 
 async def regenerate_thread_title(db, exit_router, runner, thread_id: str, *, engine: str | None = None,
-                                  model: str | None = None, force: bool = True) -> dict:
+                                  model: str | None = None, force: bool = True,
+                                  account: str | None = None, site: str | None = None) -> dict:
     return await _regenerate(db, exit_router, runner, thread_id, engine=engine, model=model,
-                             scope='all' if force else 'non_manual')
+                             scope='all' if force else 'non_manual', account=account, site=site)
 
 
 async def regenerate_titles_batch(db, exit_router, runner, *, thread_ids: list[str] | None = None,

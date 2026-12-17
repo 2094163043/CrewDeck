@@ -29,11 +29,27 @@
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   };
-  const hostRenderMd = (text, threadId) => {
+  const hostRenderMd = (text, threadId, cacheKey) => {
     if (typeof renderMarkdown === 'function') {
-      try { return threadId ? renderMarkdown(text, "mcb_" + threadId, { threadId: String(threadId) }) : renderMarkdown(text); } catch (err) { return hostEscape(text); }
+      try {
+        const key = cacheKey || (threadId ? "mcb_" + threadId : undefined);
+        return threadId ? renderMarkdown(text, key, { threadId: String(threadId) }) : renderMarkdown(text);
+      } catch (err) { return hostEscape(text); }
     }
     return hostEscape(text);
+  };
+  const hostStreamProjection = () => {
+    if (typeof window !== 'undefined' && window.TailAIStreamProjection) return window.TailAIStreamProjection;
+    if (typeof TailAIStreamProjection !== 'undefined' && TailAIStreamProjection) return TailAIStreamProjection;
+    return null;
+  };
+  // streamParts 与宿主同作用域时可直接复用；独立脚本加载时函数声明也会成为全局。
+  const hostStreamParts = (body, cacheKey, previous) => {
+    if (typeof streamParts !== 'function') return null;
+    try {
+      const parts = streamParts(body, cacheKey, previous);
+      return parts && typeof parts.stable === 'string' && typeof parts.added === 'string' && typeof parts.tail === 'string' ? parts : null;
+    } catch (err) { return null; }
   };
   const hostToast = (msg) => { if (typeof showToast === 'function') { try { showToast(msg); } catch (err) {} } };
   const hostJump = (id) => { if (typeof selectThread === 'function') { try { selectThread(id); } catch (err) {} } };
@@ -368,7 +384,7 @@
     card.innerHTML = cardMarkup(id);
     board.grid.appendChild(card);
 
-    const panel = { id, card, thread: threadOf(id), messages: [], failedDrafts: [], loading: false, sending: false, error: '', painted: false };
+    const panel = { id, card, thread: threadOf(id), messages: [], failedDrafts: [], loading: false, sending: false, error: '', painted: false, messageStates: new Map() };
     board.panels.set(id, panel);
 
     const input = card.querySelector('.mcb-input');
@@ -497,11 +513,28 @@
     return Boolean(th.running) || th.status === 'running' || th.status === 'streaming';
   }
 
-  function syncHead(id) {
+  function threadOutcome(panel, th) {
+    const outcome = hostTurnOutcome(null, th);
+    if (outcome.isInterrupted || outcome.isFailed || outcome.isAwaitingInput) return outcome;
+    // 精简 thread 摘要可能没有 watchdog / 计划字段，再由最后一条助手消息补判。
+    const latest = (panel.messages || []).findLast((msg) => msg && msg.role === 'assistant');
+    if (!latest) return outcome;
+    const messageOutcome = hostTurnOutcome(latest, th);
+    return messageOutcome.isInterrupted || messageOutcome.isFailed || messageOutcome.isAwaitingInput ? messageOutcome : outcome;
+  }
+
+  function panelIsRunning(panel, th) {
+    const outcome = threadOutcome(panel, th);
+    return (isThreadRunning(th) || panel.sending) && !outcome.isInterrupted && !outcome.isFailed && !outcome.isAwaitingInput;
+  }
+
+  function syncHead(id, forceBottom = false) {
     const panel = board.panels.get(id);
     if (!panel) return;
     const th = threadOf(id);
     panel.thread = th;
+    const outcome = threadOutcome(panel, th);
+    const abnormal = outcome.isInterrupted || outcome.isFailed || outcome.isAwaitingInput;
     const card = panel.card;
     const title = String(th.title || '').trim() || '未命名会话';
     const titleEl = card.querySelector('.mcb-title');
@@ -511,18 +544,128 @@
     }
     const icEl = card.querySelector('.mcb-engine');
     if (icEl) icEl.innerHTML = hostIcon(th.engine);
-    const running = isThreadRunning(th) || panel.sending;
-    if (card.classList) card.classList.toggle('is-running', running);
+    const running = (isThreadRunning(th) || panel.sending) && !abnormal;
+    if (card.classList) {
+      card.classList.toggle('is-running', running);
+      card.classList.toggle('is-interrupted', outcome.isInterrupted || outcome.isFailed);
+    }
     // 运行态行首单槽位：转圈与引擎图标互斥展示，空闲时转圈隐藏、仅保留清晰引擎图标。
     const runSlot = card.querySelector('.mcb-run-slot');
     if (runSlot) runSlot.hidden = !running;
     const pill = card.querySelector('.mcb-live-pill');
-    if (pill) pill.hidden = !running;
+    if (pill) {
+      pill.hidden = !running && !abnormal;
+      pill.textContent = running ? '运行中' : outcome.isFailed ? '执行异常' : outcome.isAwaitingInput ? '等待输入' : abnormal ? '已中断' : '';
+      pill.className = 'mcb-live-pill' + (abnormal && !outcome.isAwaitingInput ? ' mcb-err' : '');
+      pill.dataset.mcbOutcome = outcome.outcome;
+      pill.dataset.mcbOutcomeReason = outcome.reason;
+    }
     const stopBtn = card.querySelector('.mcb-stop');
     if (stopBtn) stopBtn.hidden = !running;
     const sendBtn = card.querySelector('.mcb-send');
     if (sendBtn) sendBtn.disabled = Boolean(panel.sending);
-    renderMessages(id);
+    renderMessages(id, forceBottom);
+  }
+
+  // 无共享投影时的防御回退：保持旧消息解析行为，并覆盖看板必须区分的异常终态。
+  function fallbackTurnOutcome(msg, thread) {
+    const source = msg && typeof msg === 'object' ? msg : {};
+    const ctx = thread && typeof thread === 'object' ? thread : {};
+    const text = (value) => String(value == null ? '' : value).trim().toLowerCase();
+    const flag = (value) => typeof value === 'string' ? ['1', 'true', 'yes', 'on'].includes(text(value)) : Boolean(value);
+    const decode = (value) => {
+      if (typeof value !== 'string') return value;
+      try { return JSON.parse(value); } catch (err) { return null; }
+    };
+    const result = (outcome, reason) => ({ outcome, reason, isEffectiveDone: outcome === 'completed', isInterrupted: outcome === 'interrupted', isFailed: outcome === 'failed', isAwaitingInput: outcome === 'awaiting_input' });
+    const statuses = [source.status, ctx.status, source.last_status, ctx.last_status].map(text).filter(Boolean);
+    const status = statuses[0] || '';
+    if (statuses.some((value) => ['interrupted', 'stopped', 'cancelled', 'canceled'].includes(value))) return result('interrupted', 'status_interrupted');
+    if (statuses.some((value) => ['error', 'failed'].includes(value))) return result('failed', 'status_failed');
+    if ([text(source.inbox_kind), text(ctx.inbox_kind)].includes('interrupted')) return result('interrupted', 'inbox_kind');
+    const error = String(source.error_text || ctx.error_text || '').trim();
+    if (error || Number(source.unread_done) === 2 || Number(ctx.unread_done) === 2) {
+      return result('interrupted', /中断|停止|取消|终止|中止|abort|cancel|interrupt|terminat|stopped/i.test(error) ? 'interruption_error' : error ? 'error_text' : 'unread_interrupted');
+    }
+    const pending = source.pending_question || ctx.pending_question;
+    const resolved = new Set(['answered', 'resolved', 'closed', 'skipped', 'cancelled', 'canceled']);
+    const unanswered = Array.isArray(pending) ? pending.some((item) => item && typeof item === 'object' ? !resolved.has(text(item.status)) && !flag(item.answered) && !flag(item.resolved) : Boolean(item))
+      : Boolean(pending && typeof pending === 'object' && !resolved.has(text(pending.status)) && !flag(pending.answered) && !flag(pending.resolved));
+    const awaiting = flag(source.awaiting_input) || flag(ctx.awaiting_input) || status === 'awaiting_input' || text(ctx.inbox_kind) === 'needs_confirm';
+    if (status === 'done') {
+      const watchdog = text(source.silence_watchdog_state) || text(decode(source.stage_metrics)?.silence_watchdog?.state)
+        || text(ctx.silence_watchdog_state) || text(decode(ctx.stage_metrics)?.silence_watchdog?.state);
+      if (watchdog === 'auto_ended') return result('interrupted', 'watchdog_auto_ended');
+      const planState = (raw) => {
+        const tools = decode(raw);
+        if (!Array.isArray(tools)) return null;
+        let steps = null;
+        for (const tool of tools) {
+          if (!tool || typeof tool !== 'object') continue;
+          for (const key of ['detail', 'output']) {
+            const payload = decode(tool[key]);
+            const list = payload && typeof payload === 'object' ? payload.steps ?? payload.todos : null;
+            if (Array.isArray(list)) { steps = list; break; }
+          }
+          if (steps) break;
+        }
+        if (!steps) return null;
+        const states = new Set(steps.map((step) => text(step && typeof step === 'object' ? step.status : step)).filter(Boolean));
+        if (states.has('failed')) return 'failed';
+        if ([...states].some((value) => ['pending', 'in_progress'].includes(value))) return 'unfinished';
+        return null;
+      };
+      const plan = planState(source.stored_plans) || planState(source.tool_events) || planState(ctx.stored_plans) || planState(ctx.tool_events);
+      if (plan === 'failed') return result('interrupted', 'plan_failed');
+      if (plan === 'unfinished') return result('interrupted', 'plan_unfinished');
+    }
+    if (unanswered || awaiting || Number(source.pending_question_count) > 0 || Number(ctx.pending_question_count) > 0) return result('awaiting_input', 'awaiting_input');
+    return result(status === 'done' ? 'completed' : 'pending', status === 'done' ? 'completed' : 'not_terminal');
+  }
+
+  function hostTurnOutcome(msg, thread) {
+    if (typeof effectiveTurnOutcome === 'function') {
+      try { return effectiveTurnOutcome(msg, thread); } catch (err) { /* 继续尝试共享投影 */ }
+    }
+    const projection = hostStreamProjection();
+    if (projection && typeof projection.effectiveTurnOutcome === 'function') {
+      try { return projection.effectiveTurnOutcome(msg, thread); } catch (err) { /* 继续尝试投影 */ }
+    }
+    if (projection && typeof projection.projectStreamMessage === 'function') {
+      try { return projection.projectStreamMessage(msg || {}, { index: 0, thread }).outcome; } catch (err) { /* 使用本地防御回退 */ }
+    }
+    return fallbackTurnOutcome(msg, thread);
+  }
+
+  function hostProjectMessage(msg, options) {
+    const projection = hostStreamProjection();
+    if (projection && typeof projection.projectStreamMessage === 'function') {
+      try {
+        const projected = projection.projectStreamMessage(msg, options);
+        if (projected && projected.parsed && projected.outcome) return projected;
+      } catch (err) { /* 未加载 / 旧版共享模块时保留原看板解析 */ }
+    }
+    const parsed = parseMessage(msg);
+    return {
+      parsed: { content: parsed.text, thinking: parsed.thinking },
+      sm: {}, bodyState: { body: parsed.text, provisionalBody: '', promoted: true },
+      body: parsed.text, provisionalBody: '', isPromoted: true, thinking: parsed.thinking,
+      outcome: hostTurnOutcome(msg, options.thread), isStreaming: msg && msg.status === 'streaming',
+      hasThinking: Boolean(parsed.thinking)
+    };
+  }
+
+  function outcomeStatusPart(outcome) {
+    if (outcome.isFailed) return { kind: 'status', tone: 'error', text: '执行失败', outcome: outcome.outcome, reason: outcome.reason };
+    if (outcome.isAwaitingInput) return { kind: 'status', tone: 'wait', text: '等待输入', outcome: outcome.outcome, reason: outcome.reason };
+    const labels = {
+      watchdog_auto_ended: '已中断：看门狗自动结束',
+      plan_failed: '已中断：执行计划失败',
+      plan_unfinished: '已中断：执行计划未完成',
+      inbox_kind: '已中断',
+      interruption_error: '已中断'
+    };
+    return { kind: 'status', tone: 'error', text: labels[outcome.reason] || '已中断', outcome: outcome.outcome, reason: outcome.reason };
   }
 
   // 解析消息正文与思考内容：优先宿主 extractInlineThink，再兼容 reasoning / thought / thinking
@@ -553,7 +696,7 @@
     const label = active
       ? '正在运行 ' + (active.title || active.name || '工具') + '…'
       : '已执行 ' + events.length + ' 步工具';
-    return '<div class="mcb-tool-chip">' + svgIcon('activity', 13) + '<span>' + hostEscape(label) + '</span></div>';
+    return svgIcon('activity', 13) + '<span>' + hostEscape(label) + '</span>';
   }
 
   function typingMarkup() {
@@ -568,64 +711,338 @@
     return sh - st - ch < 48;
   }
 
-  // 正文优先用宿主的 Markdown 渲染，思考过程折叠展示
-  function renderMessages(id) {
+  // 生成稳定的消息节点标识：优先用服务端 / 客户端消息 ID，同角色同索引仅作兜底。
+  function messageModels(id, messages, running) {
+    const models = [];
+    const seen = new Map();
+    const thread = threadOf(id);
+    let lastRole = '';
+    let lastText = '';
+    messages.forEach((msg, index) => {
+      const item = msg || {};
+      const role = item.role || item.sender || 'assistant';
+      const baseKey = String(item.id != null ? item.id : (item.message_id != null ? item.message_id :
+        (item.client_id != null ? item.client_id : role + ':' + index)));
+      const seenCount = seen.get(baseKey) || 0;
+      seen.set(baseKey, seenCount + 1);
+      const key = baseKey + ':' + seenCount;
+      const projected = role === 'user' ? null : hostProjectMessage(item, { index, thread });
+      const parsed = projected ? projected.parsed : parseMessage(item);
+      const parsedText = projected ? parsed.content : parsed.text;
+      const text = String(parsedText == null ? '' : parsedText);
+      const thinking = String(parsed.thinking || '');
+      const body = projected ? String(projected.body || '') : text;
+      const provisionalBody = projected ? String(projected.provisionalBody || '') : '';
+      lastRole = role;
+      lastText = role === 'assistant' ? body : '';
+      const parts = [];
+      if (role === 'user') {
+        if (text) parts.push({ kind: 'user', html: hostRenderMd(text, id, 'mcb_' + key) });
+      } else {
+        if (thinking) parts.push({ kind: 'thought', html: hostRenderMd(thinking, id, 'mcb_' + key) });
+        const chip = toolChipMarkup(item);
+        if (chip) parts.push({ kind: 'chip', html: chip });
+        // 未晋升的过程文本只进入过程区，绝不占用正式 .mcb-md 正文节点。
+        if (provisionalBody) parts.push({ kind: 'provisional', html: hostRenderMd(provisionalBody, id, 'mcb_' + key), body: provisionalBody, cacheKey: 'mcb_' + key, stream: true });
+        if (body) parts.push({ kind: 'md', html: hostRenderMd(body, id, 'mcb_' + key), body, cacheKey: 'mcb_' + key, stream: Boolean(projected && projected.isStreaming) });
+        if (projected && (projected.outcome.isInterrupted || projected.outcome.isFailed || projected.outcome.isAwaitingInput)) {
+          parts.push(outcomeStatusPart(projected.outcome));
+        }
+        if (item.error_text) parts.push({ kind: 'error', text: String(item.error_text) });
+      }
+      if (!parts.length) return;
+      const defaultThoughtOpen = role !== 'user' && item.status === 'streaming' && !body;
+      models.push({
+        key,
+        role,
+        signature: JSON.stringify([role, item.status || '', defaultThoughtOpen, parts]),
+        parts,
+        defaultThoughtOpen
+      });
+    });
+    return { models, showTyping: running && (lastRole === 'user' || !(lastRole === 'assistant' && lastText)) };
+  }
+
+  // 仅用 DOM 桩已有的基础接口组装消息节点，思考 details 由工厂单独创建以便跨刷新复用。
+  function createMessagePart(part, rememberToggle) {
+    const node = document.createElement(part.kind === 'thought' ? 'details' : 'div');
+    let content = null;
+    if (part.kind === 'user') {
+      node.className = 'mcb-bubble-user';
+      content = document.createElement('div');
+      content.className = 'mcb-md';
+      content.innerHTML = part.html;
+      node.appendChild(content);
+    } else if (part.kind === 'thought') {
+      node.className = 'mcb-thought';
+      const summary = document.createElement('summary');
+      summary.className = 'mcb-thought-sum';
+      summary.textContent = '思考过程';
+      content = document.createElement('div');
+      content.className = 'mcb-thought-body mcb-md';
+      content.innerHTML = part.html;
+      node.appendChild(summary);
+      node.appendChild(content);
+      // toggle 也会由程序设置 open 异步触发，只有摘要点击意图才代表用户手动操作。
+      summary.addEventListener('click', () => { rememberToggle.userTogglePending = true; });
+      node.addEventListener('toggle', () => {
+        if (!rememberToggle.userTogglePending) return;
+        rememberToggle.userTogglePending = false;
+        rememberToggle.open = Boolean(node.open);
+        rememberToggle.touched = true;
+      });
+    } else if (part.kind === 'provisional') {
+      node.className = 'mcb-thought mcb-provisional';
+      node.dataset.mcbProvisionalBody = '1';
+      const label = document.createElement('div');
+      label.className = 'mcb-thought-sum';
+      label.textContent = '过程';
+      content = document.createElement('div');
+      content.className = 'mcb-thought-body mcb-md';
+      content.innerHTML = part.html;
+      node.appendChild(label);
+      node.appendChild(content);
+    } else if (part.kind === 'status') {
+      node.className = part.tone === 'wait' ? 'mcb-wait' : 'mcb-err';
+      node.dataset.mcbOutcome = part.outcome;
+      node.dataset.mcbOutcomeReason = part.reason;
+      node.textContent = part.text;
+    } else {
+      if (part.kind === 'md') {
+        node.className = 'mcb-md';
+        content = node;
+      }
+      if (part.kind === 'chip') {
+        node.className = 'mcb-tool-chip';
+        node.innerHTML = part.html;
+      }
+      if (part.kind === 'error') {
+        node.className = 'mcb-err';
+        node.textContent = part.text;
+      }
+    }
+    const rendered = { node, content, kind: part.kind };
+    if (part.kind === 'md') updateMarkdownContent(rendered, part);
+    return rendered;
+  }
+
+  function htmlFragment(html) {
+    if (typeof document === 'undefined' || !document.createElement) return null;
+    try {
+      const template = document.createElement('template');
+      template.innerHTML = html;
+      return template.content ? Array.from(template.content.childNodes) : null;
+    } catch (err) { return null; }
+  }
+
+  function replaceContentHtml(node, html) {
+    const nodes = htmlFragment(html);
+    if (nodes) {
+      for (const child of Array.from(node.childNodes)) child.remove();
+      for (const child of nodes) node.appendChild(child);
+    } else {
+      node.innerHTML = html;
+    }
+    node.__mcbHtml = html;
+  }
+
+  // 无宿主 morph 时按相同标签原位差量；段落与行内 code/strong 节点不会因增字被销毁。
+  function reconcileContentNodes(node, nextNodes) {
+    while (node.childNodes.length > nextNodes.length) node.lastChild.remove();
+    nextNodes.forEach((next, index) => {
+      const current = node.childNodes[index];
+      if (!current) { node.appendChild(next); return; }
+      const sameType = current.nodeType === next.nodeType;
+      const sameTag = (current.tagName || current.nodeName) === (next.tagName || next.nodeName);
+      if (!sameType || !sameTag) {
+        if (current.replaceWith) current.replaceWith(next);
+        else { current.remove(); node.appendChild(next); }
+        return;
+      }
+      if (current.nodeType === 3) {
+        if (current.textContent !== next.textContent) current.textContent = next.textContent;
+        return;
+      }
+      if (current.attributes && next.attributes) {
+        for (const attr of Array.from(current.attributes)) {
+          if (!next.hasAttribute(attr.name)) current.removeAttribute(attr.name);
+        }
+        for (const attr of Array.from(next.attributes)) {
+          if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
+        }
+      }
+      reconcileContentNodes(current, Array.from(next.childNodes));
+    });
+  }
+
+  function updateThoughtContent(rendered, part) {
+    const content = rendered.content;
+    if (!content || content.__mcbHtml === part.html) return;
+    const nodes = htmlFragment(part.html);
+    if (nodes) {
+      if (typeof morph === 'function') {
+        const next = content.cloneNode ? content.cloneNode(false) : document.createElement(content.tagName.toLowerCase());
+        for (const child of nodes) next.appendChild(child);
+        try { morph(content, next); } catch (err) { reconcileContentNodes(content, nodes); }
+      } else {
+        reconcileContentNodes(content, nodes);
+      }
+    } else {
+      // 极端宿主无法解析 HTML 时保留旧降级行为，正常 Markdown 输出不会走到这里。
+      content.innerHTML = part.html;
+    }
+    content.__mcbHtml = part.html;
+  }
+
+  // 仅在正文追加时推进 streamParts 的稳定前缀；旧稳定节点原样保留，只重建尾部。
+  function updateMarkdownContent(rendered, part) {
+    const content = rendered.content;
+    const previous = content.__mcbProse;
+    if (content.__mcbHtml === part.html && Boolean(previous) === Boolean(part.stream)) return;
+    const reusable = part.stream && previous && part.body.startsWith(previous.body);
+    const parts = part.stream ? hostStreamParts(part.body, part.cacheKey, reusable ? previous.parts : null) : null;
+    if (parts && reusable && content.childNodes.length >= previous.stableNodes) {
+      const added = htmlFragment(parts.added);
+      const tail = htmlFragment(parts.tail);
+      if (added && tail) {
+        let offset = previous.stableNodes;
+        while (content.childNodes.length > offset) content.lastChild.remove();
+        for (const child of added) content.appendChild(child);
+        for (const child of tail) content.appendChild(child);
+        content.__mcbHtml = parts.stable + parts.tail;
+        content.__mcbProse = { body: part.body, parts, stableNodes: offset + added.length };
+        return;
+      }
+    }
+    const html = parts ? parts.stable + parts.tail : part.html;
+    replaceContentHtml(content, html);
+    const stable = parts ? htmlFragment(parts.stable) : null;
+    content.__mcbProse = parts ? { body: part.body, parts, stableNodes: stable ? stable.length : 0 } : null;
+  }
+
+  function updateMessagePart(rendered, part) {
+    if (rendered.kind === 'md') {
+      updateMarkdownContent(rendered, part);
+    } else if (rendered.kind === 'user') {
+      if (rendered.content && rendered.content.__mcbHtml !== part.html) {
+        rendered.content.innerHTML = part.html;
+        rendered.content.__mcbHtml = part.html;
+      }
+    } else if (rendered.kind === 'thought' || rendered.kind === 'provisional') {
+      updateThoughtContent(rendered, part);
+    } else if (rendered.kind === 'chip' && rendered.node.__mcbHtml !== part.html) {
+      rendered.node.__mcbHtml = part.html;
+      rendered.node.innerHTML = part.html;
+    } else if ((rendered.kind === 'error' || rendered.kind === 'status') && rendered.node.textContent !== part.text) {
+      rendered.node.textContent = part.text;
+      if (rendered.kind === 'status') {
+        rendered.node.dataset.mcbOutcome = part.outcome;
+        rendered.node.dataset.mcbOutcomeReason = part.reason;
+      }
+    }
+  }
+
+  // 按顺序移动 / 新增节点，再移除多余节点；appendChild 移动已有节点不会销毁它。
+  function reconcileChildren(parent, nodes) {
+    const wanted = new Set(nodes);
+    nodes.forEach((node, index) => {
+      if (parent.children[index] !== node) parent.appendChild(node);
+    });
+    for (const child of Array.from(parent.children)) {
+      if (!wanted.has(child) && child.remove) child.remove();
+    }
+  }
+
+  function reconcileMessage(panel, model) {
+    let state = panel.messageStates.get(model.key);
+    if (!state) {
+      const preference = {};
+      state = { node: document.createElement('div'), preference, parts: [], signature: '' };
+      state.node.className = 'mcb-msg ' + (model.role === 'user' ? 'is-user' : 'is-assistant');
+      state.node.dataset.mcbMsgId = model.key;
+      panel.messageStates.set(model.key, state);
+    }
+    if (state.signature !== model.signature) {
+      const parts = [];
+      model.parts.forEach((part) => {
+        let rendered = state.parts[parts.length];
+        if (!rendered || rendered.kind !== part.kind) {
+          rendered = createMessagePart(part, state.preference);
+          parts.push(rendered);
+        } else {
+          updateMessagePart(rendered, part);
+          parts.push(rendered);
+        }
+      });
+      for (const removed of state.parts.slice(parts.length)) {
+        if (removed.node.remove) removed.node.remove();
+      }
+      state.parts = parts;
+      reconcileChildren(state.node, parts.map((part) => part.node));
+      const thought = parts.find((part) => part.kind === 'thought');
+      if (thought) {
+        thought.node.open = state.preference.touched ? state.preference.open : model.defaultThoughtOpen;
+      }
+      state.signature = model.signature;
+    }
+    return state.node;
+  }
+
+  function createMessageExtra(part) {
+    const node = document.createElement(part.kind === 'failed' ? 'details' : 'div');
+    if (part.kind === 'error') {
+      node.className = 'mcb-err';
+      node.textContent = part.text;
+    } else if (part.kind === 'wait') {
+      node.className = 'mcb-wait';
+      node.textContent = part.text;
+    } else if (part.kind === 'typing') {
+      node.innerHTML = typingMarkup();
+    } else {
+      node.className = 'mcb-failed-draft';
+      node.innerHTML = '<summary>发送失败原文（未覆盖当前输入）</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">' +
+        hostEscape(part.text) + '</pre><div class="mcb-err">' + hostEscape(part.reason || '') + '</div>';
+    }
+    return node;
+  }
+
+  // 正文优先用宿主的 Markdown 渲染，思考过程折叠展示；消息按稳定标识局部复用。
+  function renderMessages(id, forceBottom = false) {
     const panel = board.panels.get(id);
     if (!panel) return;
     const body = panel.card.querySelector('.mcb-body');
     if (!body) return;
-    const th = panel.thread || threadOf(id);
-    const running = isThreadRunning(th) || panel.sending;
-    // 更新前记录是否贴底：首次渲染或贴底时更新后自动滚到最新
-    const stick = panel.painted !== true || nearBottom(body);
-    const parts = [];
-    let lastRole = '';
-    let lastText = '';
+    const running = panelIsRunning(panel, panel.thread || threadOf(id));
+    // 更新前记录滚动位置与是否贴底：首次渲染、主动发送或贴底时跟随最新，翻阅历史时保持原位。
+    const prevScrollTop = body.scrollTop;
+    const stick = forceBottom || panel.painted !== true || nearBottom(body);
+    const { models, showTyping } = messageModels(id, panel.messages, running);
+    const nodes = models.map((model) => reconcileMessage(panel, model));
+    reconcileChildren(body, nodes);
 
-    for (const msg of panel.messages) {
-      const item = msg || {};
-      const role = item.role || item.sender || 'assistant';
-      const parsed = parseMessage(item);
-      lastRole = role;
-      lastText = role === 'assistant' ? parsed.text : '';
-
-      if (role === 'user') {
-        if (!parsed.text) continue;
-        parts.push('<div class="mcb-msg is-user"><div class="mcb-bubble-user"><div class="mcb-md">' +
-          hostRenderMd(parsed.text, id) + '</div></div></div>');
-        continue;
-      }
-
-      const block = [];
-      if (parsed.thinking) {
-        // 流式阶段正文还没出现时自动展开，正文一到就折叠
-        const open = item.status === 'streaming' && !parsed.text;
-        block.push('<details class="mcb-thought"' + (open ? ' open' : '') + '>' +
-          '<summary class="mcb-thought-sum">思考过程</summary>' +
-          '<div class="mcb-thought-body mcb-md">' + hostRenderMd(parsed.thinking, id) + '</div></details>');
-      }
-      const chip = toolChipMarkup(item);
-      if (chip) block.push(chip);
-      if (parsed.text) block.push('<div class="mcb-md">' + hostRenderMd(parsed.text, id) + '</div>');
-      if (item.error_text) block.push('<div class="mcb-err">' + hostEscape(item.error_text) + '</div>');
-      if (block.length) parts.push('<div class="mcb-msg is-assistant">' + block.join('') + '</div>');
+    // 消息列表收缩时同步丢弃旧节点状态，避免下次同 ID 误用旧偏好。
+    const liveKeys = new Set(models.map((model) => model.key));
+    for (const key of Array.from(panel.messageStates.keys())) {
+      if (!liveKeys.has(key)) panel.messageStates.delete(key);
     }
 
-    if (panel.error) parts.push('<div class="mcb-err">' + hostEscape(panel.error) + '</div>');
+    const extras = [];
+    if (panel.error) extras.push({ kind: 'error', text: panel.error });
     // 失败原文独立留存：即使用户已开始写新内容，也不会随乐观消息回滚而丢失。
     for (const failed of panel.failedDrafts || []) {
-      parts.push('<details class="mcb-failed-draft"><summary>发送失败原文（未覆盖当前输入）</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">' +
-        hostEscape(failed.text) + '</pre><div class="mcb-err">' + hostEscape(failed.reason || '') + '</div></details>');
+      extras.push({ kind: 'failed', text: failed.text, reason: failed.reason });
     }
 
-    const showTyping = running && (lastRole === 'user' || !(lastRole === 'assistant' && lastText));
-    if (showTyping) parts.push(typingMarkup());
-    if (!parts.length) parts.push('<div class="mcb-wait">' + (panel.loading ? '加载中…' : '暂无消息') + '</div>');
+    if (showTyping) extras.push({ kind: 'typing' });
+    if (!models.length && !extras.length) extras.push({ kind: 'wait', text: panel.loading ? '加载中…' : '暂无消息' });
+    for (const extra of extras) body.appendChild(createMessageExtra(extra));
 
-    body.innerHTML = parts.join('');
     if (stick) {
       const bottom = Number(body.scrollHeight) || 0;
       if (bottom) body.scrollTop = bottom;
+    } else {
+      // 非贴底重绘（刷新 / WS 增量等）不改变用户当前阅读位置。
+      body.scrollTop = prevScrollTop;
     }
     panel.painted = true;
   }
@@ -723,7 +1140,8 @@
     // 乐观插入用户消息，让并排面板即时可见
     const optimistic = { role: 'user', content: rawText };
     panel.messages.push(optimistic);
-    syncHead(id);
+    // 用户主动发送后期望看到新消息，显式跟随底部；后续非贴底重绘仍会恢复阅读位置。
+    syncHead(id, true);
     if (payload.mode === 'queue') hostToast('已加入队列，当前轮结束后自动执行');
     try {
       if (typeof apiFetch !== 'function') throw new Error('apiFetch 不可用');
@@ -878,6 +1296,8 @@
   function renderAddMenu(keyword) {
     const listEl = board.el && board.el.querySelector('#mcbSearchList');
     if (!listEl) return;
+    // 添加会话列表也可滚动，重建前保存位置，避免空结果与列表切换导致跳顶。
+    const prevScrollTop = listEl.scrollTop;
     const kw = String(keyword || '').trim().toLowerCase();
     const rows = getHostThreads().filter((th) => {
       if (!th || !th.id) return false;
@@ -887,6 +1307,7 @@
     });
     if (!rows.length) {
       listEl.innerHTML = '<div class="mcb-wait">没有可添加的会话</div>';
+      listEl.scrollTop = prevScrollTop;
       return;
     }
     listEl.innerHTML = rows.map((th) => {
@@ -898,6 +1319,7 @@
         (running ? '<span class="mcb-row-tag">运行中</span>' : '') +
         '</button>';
     }).join('');
+    listEl.scrollTop = prevScrollTop;
   }
 
   /* ==================== 对外 API ==================== */

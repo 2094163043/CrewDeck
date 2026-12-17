@@ -73,17 +73,14 @@ def test_recent_snapshot_shared_by_analytics_and_quota_windows(tmp_path, monkeyp
         # 超出 35 天覆盖范围的行仍须通过历史聚合进入全时段累计。
         _insert_usage(db, tid, engine="codex", model="gpt-5", created_at=now - 60 * 86400)
 
-        original = db_module._usage_rows
-        recent_scans = []
-        total_calls = []
+        original = db_module._usage_rows_all
+        snapshot_scans = []
 
-        def counted(conn, clauses=(), params=(), **kwargs):
-            total_calls.append(tuple(clauses))
-            if tuple(clauses) == ("created_at >= ?",):
-                recent_scans.append(tuple(params))
-            yield from original(conn, clauses, params, **kwargs)
+        def counted_snapshot_scan(conn):
+            snapshot_scans.append(1)
+            return original(conn)
 
-        monkeypatch.setattr(db_module, "_usage_rows", counted)
+        monkeypatch.setattr(db_module, "_usage_rows_all", counted_snapshot_scan)
         windows = [
             ("agy", now - 30 * 86400, now, {"model_group": "gemini"}),
             ("agy", now - 5 * 3600, now, {}),
@@ -94,21 +91,19 @@ def test_recent_snapshot_shared_by_analytics_and_quota_windows(tmp_path, monkeyp
         ]
         warm = [db.query_usage_analytics(days) for days in (7, 30)]
         warm += [db.query_window_usage(*args, **kwargs) for *args, kwargs in windows]
-        # 冷查另一次近期行与一次更早历史行；全部后续窗口共享该近期快照。
-        assert len(recent_scans) == 1, "7天、30天及配额窗口只能扫描一次近期计费行"
-        assert len(total_calls) == 2
-        calls_after_warm = len(total_calls)
+        # 当前实现由 _usage_rows_all 一次性建立增量行缓存；7/30 天与全部配额窗口共享该快照。
+        assert len(snapshot_scans) == 1, "7天、30天及配额窗口只能扫描一次近期计费行"
 
-        cold = []
-        for days in (7, 30):
-            db._usage_cache.clear()
-            db._recent_usage_snapshot = None
-            cold.append(db.query_usage_analytics(days))
-        for *args, kwargs in windows:
-            db._recent_usage_snapshot = None
-            cold.append(db.query_window_usage(*args, **kwargs))
-        assert len(total_calls) > calls_after_warm
-        assert warm == cold
+        # 独立只读连接模拟冷启动，同样只扫描一次，且逐字段结果与热缓存一致。
+        cold_db = HubDatabase(db.db_path, read_only=True, initialize=False)
+        try:
+            snapshot_scans.clear()
+            cold = [cold_db.query_usage_analytics(days) for days in (7, 30)]
+            cold += [cold_db.query_window_usage(*args, **kwargs) for *args, kwargs in windows]
+            assert len(snapshot_scans) == 1, "冷启动也应只建立一次共享快照"
+            assert warm == cold
+        finally:
+            cold_db.close()
 
         # 返回的费率字典与全时段累计副本均不得反向污染共享快照。
         warm[0]["by_engine"][0]["turns"] = -1
@@ -116,6 +111,7 @@ def test_recent_snapshot_shared_by_analytics_and_quota_windows(tmp_path, monkeyp
         if warm[0]["by_model"]:
             warm[0]["by_model"][0]["pricing"]["in_per_1m"] = -1
         db._usage_cache.clear()
+        db._recent_usage_snapshot = None
         assert db.query_usage_analytics(7) == cold[0]
 
         # 更早的历史窗口仍可走 SQL 兜底，并得到一致结果。

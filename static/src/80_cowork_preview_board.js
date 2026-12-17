@@ -204,6 +204,9 @@
     }
 
     function render() {
+      // 列表重绘前记住弹窗滚动位置，重建后同步恢复，避免搜索/切层/详情时跳顶。
+      const scrollContainer = host.closest('#sheetBody') || host.parentElement;
+      const prevScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
       const rows = visible().map(s => {
         const id = skillId(s);
         const on = coworkState.enabledSkills.includes(id) && !coworkState.disabledSkills.includes(id);
@@ -238,6 +241,7 @@
           '<input type="search" class="skill-kw" placeholder="搜索技能…" value="' + esc(ui.keyword) + '" style="font-size:16px"></span>' +
           '<button type="button" id="skillNewBtn" class="soft-btn is-sm is-accent">新建自定义</button></div>' +
         editorHtml() + '<div class="skill-list">' + (rows || '<div class="empty">暂无匹配技能</div>') + '</div>';
+      if (scrollContainer) scrollContainer.scrollTop = prevScrollTop;
 
       host.querySelectorAll('[data-asst]').forEach(b => b.onclick = () => {
         ui.assistantId = coworkState.assistantId = b.dataset.asst;
@@ -246,7 +250,8 @@
       host.querySelectorAll('[data-layer]').forEach(b => b.onclick = () => { ui.layer = b.dataset.layer; render(); });
       const kw = host.querySelector('.skill-kw');
       if (typeof ui.caret === 'number' && kw) {
-        kw.focus();
+        // 搜索框重聚焦不拉动弹窗滚动，并保留用户原来的光标位置。
+        kw.focus({ preventScroll: true });
         kw.setSelectionRange(ui.caret, ui.caret);
         ui.caret = null;
       }
@@ -359,7 +364,18 @@
       ui.syncId = null;
       render();
       const nameInput = document.getElementById('skillEdName');
-      if (nameInput) nameInput.focus();
+      if (nameInput) {
+        nameInput.focus({ preventScroll: true });
+        // 编辑器位于列表下方时才温和定位到可见区域，不裸 focus 把弹窗拉回顶部。
+        const form = document.getElementById('skillEditorForm') || nameInput;
+        const body = document.getElementById('sheetBody');
+        if (body) {
+          const editorRect = form.getBoundingClientRect();
+          const bodyRect = body.getBoundingClientRect();
+          if (editorRect.top < bodyRect.top || editorRect.bottom > bodyRect.bottom)
+            form.scrollIntoView({ block: 'nearest' });
+        }
+      }
     }
 
     async function saveEditor() {
@@ -449,6 +465,7 @@
 
   // 打开实时预览弹窗：workspaceDir 为外部（消息胶囊/预览桥）解析出的允许工作区目录
   async function openPreviewSheet(initialRelPath, workspaceDir) {
+    if(typeof activateRightDockMode==='function')activateRightDockMode('files');
     preview.tabs = []; preview.active = 0; preview.autoSync = false; preview.treeFilter = '';
     // 仅当传入有效 workspace_dir 时记录，保证后续预览请求锚定同一工作区
     preview.workspace = typeof workspaceDir === 'string' && workspaceDir ? workspaceDir : '';
@@ -693,6 +710,20 @@
 
   function renderPreviewShell() {
     const tab = activeTab();
+    // 已打开的同页重绘不再调用 openSheet（它会无条件归零），改为原地更新正文。
+    const sheet = document.getElementById('sheetOverlay');
+    const body = document.getElementById('sheetBody');
+    const previousRoot = sheet && !sheet.hidden && body ? body.querySelector('.preview-board') : null;
+    const samePage = !!previousRoot;
+    const prevScrollTop = samePage && body ? body.scrollTop : 0;
+    // 切换不同文件标签也会重建左侧树，须一并保留文件树的阅读位置。
+    const previousTree = samePage ? previousRoot.querySelector('.ptree') : null;
+    const prevTreeScrollTop = previousTree ? previousTree.scrollTop : 0;
+    const sameFile = samePage && previousRoot.dataset.previewRel === (tab ? tab.rel : '');
+    // 同一文件的刷新、自动同步、编辑切换与版本切换保留内部滚动位置。
+    const scrollSelectors = ['.pbody', '.preview-code', '.preview-md', '.preview-csv-wrap', '.preview-editor', '.prev-list', '.prev-diff'];
+    const innerScrollTops = sameFile ? scrollSelectors.map(selector =>
+      Array.from(previousRoot.querySelectorAll(selector), el => el.scrollTop)) : [];
     // 页签：图标 + 名称（title 完整相对路径）+ 独立关闭符，长文件名省略时 × 不被裁切
     const tabBar = preview.tabs.map((t, i) =>
       '<button type="button" class="ptab' + (i === preview.active ? ' is-active' : '') + '" data-tab="' + i + '">' +
@@ -706,7 +737,7 @@
     const toolsBadge = '<span class="tool-badge' + (officeCliOk ? ' ok' : '') + '"><span class="tool-dot" aria-hidden="true"></span>OfficeCLI</span>' +
       '<span class="tool-badge' + (libreOfficeOk ? ' ok' : '') + '"><span class="tool-dot" aria-hidden="true"></span>LibreOffice</span>';
     // 左栏：预览引擎条 + 带放大镜图标的树搜索框（soft-input 化，消灭浏览器原生黑边方框）。
-    const html = '<div class="preview-board"><div class="preview-left">' +
+    const html = '<div class="preview-board" data-preview-rel="' + esc(tab ? tab.rel : '') + '"><div class="preview-left">' +
       '<div class="preview-tools preview-tools-bar"><span class="preview-tools-label">预览引擎</span>' + toolsBadge + '</div>' +
       '<div class="pv-search-wrap"><span class="pv-search-icon" aria-hidden="true">' +
       '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="4"/><path d="m9.2 9.2 3.3 3.3"/></svg></span>' +
@@ -719,7 +750,23 @@
       '<div class="pops"' + (tab ? '' : ' hidden') + '>' + (tab ? renderOpBar(tab) : '') + '</div>' +
       '<div class="pbody">' + renderPreviewBody(tab) + '</div>' +
       (tab && tab.history ? renderHistory(tab) : '') + '</div></div>';
-    openSheet('工作区实时预览', html, true);
+    if (samePage) {
+      body.innerHTML = html;
+      body.scrollTop = prevScrollTop;
+      const nextTree = body.querySelector('.ptree');
+      if (nextTree) nextTree.scrollTop = prevTreeScrollTop;
+      if (sameFile) {
+        const root = body.querySelector('.preview-board');
+        scrollSelectors.forEach((selector, index) => {
+          root.querySelectorAll(selector).forEach((el, i) => {
+            if (innerScrollTops[index][i] != null) el.scrollTop = innerScrollTops[index][i];
+          });
+        });
+      }
+    } else {
+      // 首次打开仍走 openSheet，从顶部开始。
+      openSheet('工作区实时预览', html, true);
+    }
     bindTreeEvents();
     // 搜索仅局部刷新 .ptree 并重绑 [data-open]，绝不整面板重绘导致输入框丢焦点
     const search = document.getElementById('pvTreeSearch');
@@ -837,6 +884,7 @@
     }
     if (!data || data.ok === false || !data.rel_path) return { ok: false, reason: '路径不在允许工作区内' };
     if (data.is_dir) return { ok: false, reason: '目标是目录，无法预览' };
+    if(typeof activateRightDockMode==='function')activateRightDockMode('files');
     // 预览面板已打开时单标签复用直接定位；否则整体打开预览抽屉并加载该文件
     const sheet = document.getElementById('sheetOverlay');
     if (sheet && !sheet.hidden && document.querySelector('.preview-board')) openPreviewTab(data.rel_path);
@@ -888,6 +936,11 @@
   }
 
   /* ==================== 导出 ==================== */
+
+  // Dock 与页面事件绑定统一由主初始化完成后的微任务挂载；VM / SSR 环境没有 document 时不创建定时器。
+  if (typeof document !== 'undefined' && typeof initRightDockController === 'function') {
+    queueMicrotask(() => initRightDockController());
+  }
 
   window.syncCoworkChip = syncCoworkChip;
   window.openCoworkSkillsSheet = openCoworkSkillsSheet;

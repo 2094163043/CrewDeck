@@ -13,6 +13,10 @@ from typing import Any
 from . import engine_accounts as ea
 
 SAMPLE_SETTING_KEY = "quota_forecast_samples_v1"
+# v2 样本只包含非失败状态记录。首次升级时丢弃旧版无版本样本，避免历史
+# error/failed Token/费用污染预测；迁移标记保证该丢弃只发生一次。
+SAMPLE_SCHEMA_VERSION = 2
+SAMPLE_SCHEMA_SETTING_KEY = "quota_forecast_samples_schema_v2"
 WINDOW_DURATIONS = {
     "5h": 5 * 3600,
     "weekly": 7 * 86400,
@@ -169,6 +173,22 @@ def _active_account_info(db: Any, engine: str, quota: dict[str, Any]) -> tuple[s
         except Exception:
             pass
     return (acct_id or ea.DEFAULT), acct_label
+
+
+def _load_sample_store(db: Any) -> tuple[dict[str, list[dict[str, Any]]], bool]:
+    """读取 v2 样本；首次升级时清除旧版无版本样本并返回是否需要迁移写回。"""
+    saved = db.get_setting(SAMPLE_SETTING_KEY, {}) if hasattr(db, "get_setting") else {}
+    migrated = bool(db.get_setting(SAMPLE_SCHEMA_SETTING_KEY, False)) if hasattr(db, "get_setting") else False
+    if not migrated:
+        # 旧版样本可能含已排除的 error/failed 消耗，升级后整体作废重算。
+        return {}, True
+    if isinstance(saved, dict) and saved.get("version") == SAMPLE_SCHEMA_VERSION:
+        rows = saved.get("samples")
+        return (dict(rows) if isinstance(rows, dict) else {}), False
+    if isinstance(saved, dict) and "version" not in saved:
+        # 兼容迁移完成后由旧槽/测试夹具写入的无版本字典；新写入仍会升级为带版本信封。
+        return dict(saved), False
+    return {}, True
 
 
 def _update_sample_store(
@@ -588,6 +608,83 @@ def _forecast_cache_store(key: Any, rows: list[dict[str, Any]]) -> None:
             _FORECAST_CACHE.pop(next(iter(_FORECAST_CACHE)), None)
 
 
+def _build_workbuddy_free_quota_forecast(
+    quota: dict[str, Any],
+    now_ts: float,
+    acct_id: str,
+    acct_label: str,
+) -> list[dict[str, Any]]:
+    """构建国际站周期额度预测条目；不含任何积分或美元费用字段。"""
+    windows = quota.get("windows")
+    free_win = None
+    if isinstance(windows, list):
+        for win in windows:
+            if isinstance(win, dict) and (win.get("kind") == "free_quota" or "周期额度" in str(win.get("label") or "")):
+                free_win = win
+                break
+        if free_win is None and windows and isinstance(windows[0], dict):
+            free_win = windows[0]
+    used_pct = _safe_float(quota.get("limit_used_pct"))
+    if used_pct is None:
+        used_pct = _safe_float(quota.get("used_pct"))
+    if used_pct is None and free_win is not None:
+        used_pct = _safe_float(free_win.get("used_pct"))
+    reset_iso = str(quota.get("reset_at_iso") or quota.get("limit_reset_at_iso") or "")
+    reset_at = quota.get("reset_at")
+    if free_win is not None:
+        if not reset_iso:
+            reset_iso = str(free_win.get("reset_at_iso") or "")
+        if reset_at in (None, "", 0):
+            reset_at = free_win.get("reset_at")
+    reset_ts = _parse_reset_ts({"reset_at": reset_at, "reset_at_iso": reset_iso})
+    label = str((free_win or {}).get("label") or quota.get("label") or "周期额度")
+    lowered_label = label.lower()
+    if (
+        any(token in label for token in ("积分", "费用", "$", "USD", "usd", "免费"))
+        or lowered_label in ("free", "free plan", "free_quota", "free quota")
+    ):
+        label = "周期额度"
+    base: dict[str, Any] = {
+        "engine": str(quota.get("engine") or "workbuddy_intl"),
+        "engine_name": str(quota.get("name") or "WorkBuddy 国际"),
+        "account_id": acct_id,
+        "account": acct_label,
+        "site": "International",
+        "display_mode": "free_quota",
+        "window": "free_quota",
+        "kind": "free_quota",
+        "label": label,
+        "raw_label": label,
+        "group": "",
+        "model_group": "",
+        "observed_at": round(float(now_ts), 1),
+        "reset_at": int(reset_ts) if reset_ts else 0,
+        "reset_at_iso": reset_iso,
+    }
+    if quota.get("quota_known") is True and used_pct is not None:
+        clamped = min(100.0, max(0.0, round(float(used_pct), 2)))
+        return [{
+            **base,
+            "quota_known": True,
+            "used_pct": clamped,
+            "remaining_pct": round(max(0.0, 100.0 - clamped), 2),
+            "status": "exhausted" if clamped >= 100.0 else "available",
+            "method": "free_quota",
+            "confidence": "high",
+            "note": "国际站周期额度预测：按当前用量与重置时间跟踪周期耗尽与恢复",
+        }]
+    return [{
+        **base,
+        "quota_known": False,
+        "used_pct": None,
+        "remaining_pct": None,
+        "status": "unknown",
+        "method": "unknown",
+        "confidence": "none",
+        "note": "限额未知 / 待刷新",
+    }]
+
+
 def attach_quota_forecasts(
     db: Any,
     quotas: list[dict[str, Any]],
@@ -601,9 +698,8 @@ def attach_quota_forecasts(
         return [dict(q) if isinstance(q, dict) else q for q in quotas], []
 
     now = float(now_ts) if now_ts is not None else time.time()
-    saved = db.get_setting(SAMPLE_SETTING_KEY, {}) if hasattr(db, "get_setting") else {}
-    samples: dict[str, list[dict[str, Any]]] = dict(saved) if isinstance(saved, dict) else {}
-    store_dirty = False
+    samples, store_dirty = _load_sample_store(db)
+    migration_dirty = store_dirty
     # 仅真实库启用缓存；裸 mock db 无版本号接口时保持原有实时计算行为
     cache_on = _forecast_cache_enabled(db)
 
@@ -617,10 +713,28 @@ def attach_quota_forecasts(
         q_copy = dict(quota)
         engine = str(q_copy.get("engine") or "")
         windows = q_copy.get("windows")
+        display_mode = str(q_copy.get("display_mode") or "")
+        site = str(q_copy.get("site") or "")
+        if engine in ("workbuddy", "workbuddy_intl"):
+            if q_copy.get("logged_in") is False:
+                q_copy["forecasts"] = []
+                enriched.append(q_copy)
+                continue
+            # 仅 display_mode 为周期额度时纳入预测；积分模式（含国际站）跳过。
+            is_intl_free = display_mode == "free_quota"
+            if site == "China" or not is_intl_free:
+                q_copy["forecasts"] = []
+                enriched.append(q_copy)
+                continue
+            acct_id, acct_label = _active_account_info(db, engine, q_copy)
+            free_rows = _build_workbuddy_free_quota_forecast(q_copy, now, acct_id, acct_label)
+            q_copy["forecasts"] = free_rows
+            enriched.append(q_copy)
+            summary_rows.extend(free_rows)
+            continue
         if (
             not q_copy.get("logged_in")
-            or q_copy.get("display_mode") == "credits"
-            or engine == "workbuddy"
+            or display_mode == "credits"
             or not isinstance(windows, list)
             or not windows
         ):
@@ -655,9 +769,9 @@ def attach_quota_forecasts(
             hit_rows = [_clone_forecast_row(r) for r in cached_rows]
             q_copy["forecasts"] = hit_rows
             enriched.append(q_copy)
-            has_active = any(r["used_pct"] > 0 or r["window_tokens"] > 0 for r in hit_rows)
+            has_active = any((r.get("used_pct") or 0) > 0 or (r.get("window_tokens") or 0) > 0 for r in hit_rows)
             for row in hit_rows:
-                if has_active and row["used_pct"] <= 0 and row["window_tokens"] <= 0:
+                if has_active and (row.get("used_pct") or 0) <= 0 and (row.get("window_tokens") or 0) <= 0:
                     continue
                 summary_rows.append(row)
             continue
@@ -717,15 +831,21 @@ def attach_quota_forecasts(
                 # 写入副本，避免调用方后续修改本次返回结果污染缓存
                 _forecast_cache_store(fresh_key, [_clone_forecast_row(r) for r in eng_rows])
 
-        has_active = any(r["used_pct"] > 0 or r["window_tokens"] > 0 for r in eng_rows)
+        has_active = any((r.get("used_pct") or 0) > 0 or (r.get("window_tokens") or 0) > 0 for r in eng_rows)
         for row in eng_rows:
-            if has_active and row["used_pct"] <= 0 and row["window_tokens"] <= 0:
+            if has_active and (row.get("used_pct") or 0) <= 0 and (row.get("window_tokens") or 0) <= 0:
                 continue
             summary_rows.append(row)
 
-    if store_dirty and hasattr(db, "set_setting") and not getattr(db, "read_only", False):
+    if (store_dirty or migration_dirty) and hasattr(db, "set_setting") and not getattr(db, "read_only", False):
         try:
-            db.set_setting(SAMPLE_SETTING_KEY, samples)
+            # 先写版本化样本，再写迁移标记；即使中途失败，下次升级也会安全作废旧样本。
+            db.set_setting(SAMPLE_SETTING_KEY, {
+                "version": SAMPLE_SCHEMA_VERSION,
+                "samples": samples,
+            })
+            if migration_dirty:
+                db.set_setting(SAMPLE_SCHEMA_SETTING_KEY, True)
         except Exception:
             pass
 

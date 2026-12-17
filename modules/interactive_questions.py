@@ -89,9 +89,26 @@ def _new_question(question_id: str, header: str, question: str, *, input_kind: s
     }
 
 
+def _optional_text(value: Any) -> str | None:
+    """把可选定位标识归一化为去空白字符串或 None。"""
+    text = _text(value).strip()
+    return text or None
+
+
+def _optional_ts_ms(value: Any) -> int | None:
+    """把可选毫秒偏移归一化为非负整数或 None。"""
+    if type(value) is int:
+        return max(0, value)
+    if isinstance(value, float) and math.isfinite(value):
+        return max(0, int(value))
+    return None
+
+
 def _new_pending(*, mode: str, engine: str, source_method: str, turn_id: Any,
                  message_id: Any, title: str, message: str, questions: list[dict],
-                 question_id: str | None = None) -> dict:
+                 question_id: str | None = None, tool_id: Any = None,
+                 anchor_trace_id: Any = None, ts_ms: Any = None,
+                 trace_item_id: Any = None) -> dict:
     return {
         'id': question_id or f"qreq_{uuid.uuid4().hex}",
         'mode': mode,
@@ -104,6 +121,10 @@ def _new_pending(*, mode: str, engine: str, source_method: str, turn_id: Any,
         'created_at': time.time(),
         'allow_skip': True,
         'questions': questions,
+        'tool_id': _optional_text(tool_id),
+        'anchor_trace_id': _optional_text(anchor_trace_id),
+        'ts_ms': _optional_ts_ms(ts_ms),
+        'trace_item_id': _optional_text(trace_item_id),
     }
 
 
@@ -598,6 +619,122 @@ def _json_object(value: Any) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+_QUESTION_EVENT_RE = re.compile(
+    r'ask_?question|askuserquestion|request_?user_?input|requestuserinput|elicitation',
+    re.IGNORECASE,
+)
+
+
+def is_question_tool_event(tool: dict) -> bool:
+    """判断工具事件是否为交互式提问类工具（含 elicitation 等变体）。"""
+    if not isinstance(tool, dict):
+        return False
+    text = ' '.join(str(tool.get(field) or '') for field in
+                    ('name', 'tool', 'tool_name', 'toolName', 'title', 'kind'))
+    return bool(_QUESTION_EVENT_RE.search(text))
+
+
+def question_resolution_status(action: str) -> str:
+    """把应答动作映射为终态展示状态：提交回答记为 answered，其余记为 skipped。"""
+    return 'answered' if _text(action).strip().lower() in (
+        'answer', 'answered', 'submit', 'accept',
+    ) else 'skipped'
+
+
+def build_question_resolution(pending: dict, action: str, answers: dict | None = None,
+                              note: str = '') -> dict:
+    """构造回答或跳过提问后的结构化决议快照。"""
+    pending = pending if isinstance(pending, dict) else {}
+    return {
+        'question_id': _text(pending.get('id')),
+        'action': _text(action),
+        'answers': deepcopy(answers) if isinstance(answers, dict) and answers else {},
+        'note': _text(note).strip(),
+        'questions': deepcopy(pending.get('questions') or []),
+        'title': _text(pending.get('title')),
+        'answered_at': time.time(),
+    }
+
+
+def apply_question_resolution(pending: dict, action: str, answers: dict | None = None,
+                              note: str = '', *, tool_events: list | None = None,
+                              trace_stream: list | None = None) -> dict:
+    """把结构化决议快照写回关联提问工具事件与 kind='question' 轨迹条目。"""
+    pending = pending if isinstance(pending, dict) else {}
+    question_id = _text(pending.get('id'))
+    resolution = build_question_resolution(pending, action, answers, note)
+    tool_id = _text(pending.get('tool_id')).strip()
+    trace = trace_stream if isinstance(trace_stream, list) else None
+    target_entry = None
+    if trace is not None:
+        # 先定位本轮问题的轨迹条目，便于从条目的 tool_id 精准找回工具事件。
+        trace_item_id = _text(pending.get('trace_item_id')).strip()
+        if trace_item_id:
+            target_entry = next((item for item in reversed(trace)
+                                 if isinstance(item, dict) and item.get('kind') == 'question'
+                                 and _text(item.get('id')) == trace_item_id), None)
+        if target_entry is None and question_id:
+            target_entry = next((item for item in reversed(trace)
+                                 if isinstance(item, dict) and item.get('kind') == 'question'
+                                 and _text(item.get('question_id')) == question_id), None)
+        if target_entry is None and tool_id:
+            target_entry = next((item for item in reversed(trace)
+                                 if isinstance(item, dict) and item.get('kind') == 'question'
+                                 and _text(item.get('tool_id')) == tool_id), None)
+    if not tool_id and target_entry is not None:
+        tool_id = _text(target_entry.get('tool_id')).strip()
+
+    events = tool_events if isinstance(tool_events, list) else None
+    target = None
+    if events is not None:
+        explicit_tool_conflict = False
+        if tool_id:
+            target = next((tool for tool in reversed(events)
+                           if isinstance(tool, dict) and _text(tool.get('id')) == tool_id), None)
+            if target is not None:
+                existing = target.get('question_resolution')
+                existing_question_id = _text(existing.get('question_id')) if isinstance(existing, dict) else ''
+                bound_question_id = _text(target.get('question_id')).strip()
+                # 显式 tool_id 若已归属其他问题，拒绝覆盖且不再盲选其他工具。
+                explicit_tool_conflict = bool(
+                    (existing_question_id and existing_question_id != question_id)
+                    or (bound_question_id and bound_question_id != question_id))
+                if explicit_tool_conflict:
+                    target = None
+        if target is None and not explicit_tool_conflict:
+            for tool in reversed(events):
+                if not isinstance(tool, dict) or not is_question_tool_event(tool):
+                    continue
+                existing = tool.get('question_resolution')
+                existing_question_id = _text(existing.get('question_id')) if isinstance(existing, dict) else ''
+                bound_question_id = _text(tool.get('question_id')).strip()
+                if existing_question_id and existing_question_id != question_id:
+                    continue
+                if bound_question_id and bound_question_id != question_id:
+                    continue
+                # 兜底只允许仍活跃或明确属于本轮的提问工具，不能回写已结束的旧题。
+                if (tool.get('status') in ('done', 'error', 'cancelled')
+                        and bound_question_id != question_id):
+                    continue
+                target = tool
+                break
+
+    # 工具与轨迹任一位置已有同一问题的决议时复用快照，保证重复回答幂等。
+    for existing_target in (target_entry, target):
+        if existing_target is None:
+            continue
+        existing = existing_target.get('question_resolution')
+        if isinstance(existing, dict) and _text(existing.get('question_id')) == question_id:
+            resolution = existing
+            break
+    if target is not None:
+        target['question_resolution'] = resolution
+    if target_entry is not None:
+        target_entry['status'] = question_resolution_status(resolution.get('action') or action)
+        target_entry['question_resolution'] = resolution
+    return resolution
+
+
 def _tool_name(event: dict) -> str:
     value = (event.get('name') or event.get('tool_name') or event.get('toolName')
              or event.get('tool') or event.get('title') or '')
@@ -735,6 +872,8 @@ def extract_followup_question(thread: dict, last_message: dict | None,
     event = substantive[-1]
     if _tool_name(event) not in _QUESTION_TOOL_NAMES:
         return None
+    if isinstance(event.get('question_resolution'), dict):
+        return None
     if _output_state(event.get('output')) != 'pending':
         return None
     detail = _json_object(event.get('detail'))
@@ -757,10 +896,49 @@ def extract_followup_question(thread: dict, last_message: dict | None,
     )
     title = _text(detail.get('title') or '补充提问')
     message = _text(detail.get('message') or last_message.get('content') or '请回答以下问题')
+    tool_id = _optional_text(event.get('id') or event.get('tool_id'))
+    anchor_trace_id = None
+    ts_ms = None
+    trace_item_id = None
+    metrics = last_message.get('stage_metrics')
+    trace_stream = metrics.get('trace_stream') if isinstance(metrics, dict) else None
+    if isinstance(trace_stream, list):
+        tool_trace_index = None
+        if tool_id:
+            for index in range(len(trace_stream) - 1, -1, -1):
+                item = trace_stream[index]
+                if (isinstance(item, dict) and item.get('kind') == 'tool'
+                        and _text(item.get('tool_id')) == tool_id):
+                    tool_trace_index = index
+                    break
+        search_end = tool_trace_index if tool_trace_index is not None else len(trace_stream)
+        if tool_trace_index is not None and not trace_item_id:
+            tool_trace = trace_stream[tool_trace_index]
+            if isinstance(tool_trace, dict):
+                ts_ms = _optional_ts_ms(tool_trace.get('ts_ms'))
+        for item in reversed(trace_stream[:search_end]):
+            if (isinstance(item, dict) and item.get('kind') == 'commentary'
+                    and item.get('question_brief') and str(item.get('text') or '').strip()):
+                anchor_trace_id = _optional_text(item.get('id'))
+                if ts_ms is None:
+                    ts_ms = _optional_ts_ms(item.get('ts_ms'))
+                break
+        for item in reversed(trace_stream):
+            if not isinstance(item, dict) or item.get('kind') != 'question':
+                continue
+            if tool_id and _text(item.get('tool_id')) == tool_id:
+                trace_item_id = _optional_text(item.get('id'))
+                if anchor_trace_id is None:
+                    anchor_trace_id = _optional_text(item.get('anchor_trace_id'))
+                if ts_ms is None:
+                    ts_ms = _optional_ts_ms(item.get('ts_ms'))
+                break
+    ts_ms = _optional_ts_ms(ts_ms)
     return _new_pending(
         mode='followup', engine=engine, source_method='tool_fallback', turn_id=message_id,
         message_id=message_id, title=title, message=message, questions=questions,
-        question_id=f'followup_{thread_id}_{message_id}',
+        question_id=f'followup_{thread_id}_{message_id}', tool_id=tool_id,
+        anchor_trace_id=anchor_trace_id, ts_ms=ts_ms, trace_item_id=trace_item_id,
     )
 
 

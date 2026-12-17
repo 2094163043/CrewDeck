@@ -25,6 +25,7 @@ from modules.cli_discovery import (
     register_custom_cli,
     delete_custom_cli,
     get_enabled_discovered_engines,
+    get_installed_discovered_clis,
     run_discovered_cli_turn,
     sync_acp_registry,
     configure_builtin_agent,
@@ -53,12 +54,12 @@ def _make_exec(path: Path, content: str) -> str:
 
 # ---------- CLI_CATALOG 结构 ----------
 
-def test_catalog_has_25_items_and_tiers():
-    assert len(CLI_CATALOG) == 25
+def test_catalog_has_26_items_and_tiers():
+    assert len(CLI_CATALOG) == 26
     tiers = {"core": 0, "discovered": 0}
     for item in CLI_CATALOG:
         tiers[item["tier"]] += 1
-    assert tiers["core"] == 11
+    assert tiers["core"] == 12
     assert tiers["discovered"] == 14
     assert "deepseek" in {item["id"] for item in CLI_CATALOG if item["tier"] == "core"}
 
@@ -75,7 +76,7 @@ def test_scan_with_fake_headless_and_acp(db, fake_bin_dir):
     _make_exec(fake_bin_dir / "qwen", acp_script)
 
     result = scan_discovered_clis(db, extra_search_dirs=[str(fake_bin_dir)])
-    assert result["core_count"] == 11
+    assert result["core_count"] == 12
     assert result["discovered_count"] == 38
 
     gemini = next(i for i in result["items"] if i["id"] == "gemini")
@@ -90,6 +91,81 @@ def test_scan_with_fake_headless_and_acp(db, fake_bin_dir):
     assert qwen["installed"] is True
     assert "2.0.0" in qwen["version"]
     assert qwen["acp"] is True
+
+
+def test_installed_external_cli_auto_enables_and_scans_without_writing(db, fake_bin_dir):
+    _make_exec(fake_bin_dir / "gemini", "#!/bin/sh\necho 1.0.0")
+    assert db.get_setting(cd_module.DISCOVERY_SETTING_KEY) is None
+
+    result = scan_discovered_clis(db, extra_search_dirs=[str(fake_bin_dir)])
+    gemini = next(i for i in result["items"] if i["id"] == "gemini")
+    assert gemini["installed"] is True
+    assert gemini["enabled"] is True
+    # 自动启用仅由扫描推导，不写库。
+    assert db.get_setting(cd_module.DISCOVERY_SETTING_KEY) is None
+
+    engines = get_enabled_discovered_engines(db, extra_search_dirs=[str(fake_bin_dir)])
+    gemini_engine = next(e for e in engines if e["id"] == "gemini")
+    assert gemini_engine["engine_id"] == "ext:gemini"
+    assert gemini_engine["binary"] == str(fake_bin_dir / "gemini")
+
+
+def test_uninstalled_external_cli_remains_disabled(db, fake_bin_dir):
+    result = scan_discovered_clis(db, extra_search_dirs=[str(fake_bin_dir)])
+    qwen = next(i for i in result["items"] if i["id"] == "qwen")
+    assert qwen["installed"] is False
+    assert qwen["enabled"] is False
+    assert "ext:qwen" not in {e["engine_id"] for e in get_enabled_discovered_engines(db, [str(fake_bin_dir)])}
+    assert "qwen" not in {c["id"] for c in get_installed_discovered_clis(db, [str(fake_bin_dir)])}
+
+
+def test_explicit_disable_persists_and_installed_summary_includes_disabled_cli(db, fake_bin_dir):
+    _make_exec(fake_bin_dir / "gemini", "#!/bin/sh\necho 1.0.0")
+    dirs = [str(fake_bin_dir)]
+
+    toggle_discovered_cli(db, "gemini", False)
+    assert db.get_setting(cd_module.DISCOVERY_SETTING_KEY)["enabled"]["gemini"] is False
+    result = scan_discovered_clis(db, dirs)
+    gemini = next(i for i in result["items"] if i["id"] == "gemini")
+    assert gemini["installed"] is True
+    assert gemini["enabled"] is False
+    assert "ext:gemini" not in {e["engine_id"] for e in get_enabled_discovered_engines(db, dirs)}
+
+    installed = get_installed_discovered_clis(db, dirs)
+    summary = next(c for c in installed if c["id"] == "gemini")
+    assert summary == {
+        "id": "gemini", "engine_id": "ext:gemini", "name": gemini["name"],
+        "vendor": gemini["vendor"], "installed": True, "enabled": False,
+        "version": "1.0.0", "protocol": "acp", "acp": False,
+        "binary_path": str(fake_bin_dir / "gemini"),
+        "default_exit": gemini["default_exit"], "custom": False,
+    }
+
+    toggle_discovered_cli(db, "gemini", True)
+    result = scan_discovered_clis(db, dirs)
+    gemini = next(i for i in result["items"] if i["id"] == "gemini")
+    assert gemini["installed"] is True
+    assert gemini["enabled"] is True
+    assert "ext:gemini" in {e["engine_id"] for e in get_enabled_discovered_engines(db, dirs)}
+    assert next(c for c in get_installed_discovered_clis(db, dirs) if c["id"] == "gemini")["enabled"] is True
+
+
+def test_installed_summary_includes_custom_cli_and_excludes_core(db, fake_bin_dir):
+    _make_exec(fake_bin_dir / "gemini", "#!/bin/sh\necho 1.0.0")
+    register_custom_cli(db, {
+        "id": "mytool", "binary": str(fake_bin_dir / "gemini"), "protocol": "headless",
+    })
+
+    summaries = get_installed_discovered_clis(db, [str(fake_bin_dir)])
+    by_id = {row["id"]: row for row in summaries}
+    assert by_id["gemini"]["custom"] is False
+    assert by_id["mytool"]["custom"] is True
+    assert by_id["mytool"]["engine_id"] == "ext:mytool"
+    assert all(set(row) == {"id", "engine_id", "name", "vendor", "installed", "enabled",
+                            "version", "protocol", "acp", "binary_path", "default_exit", "custom"}
+               for row in summaries)
+    assert not any(cli_id in {item["id"] for item in CLI_CATALOG if item["tier"] == "core"}
+                   for cli_id in by_id)
 
 
 def test_toggle_discovered_cli(db):

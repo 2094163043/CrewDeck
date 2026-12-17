@@ -1,8 +1,60 @@
 'use strict';
+class EventStub {
+  constructor(type, options = {}) {
+    this.type = type;
+    this.bubbles = Boolean(options.bubbles);
+    this.cancelable = Boolean(options.cancelable);
+    this.defaultPrevented = false;
+  }
+  preventDefault() { this.defaultPrevented = true; }
+  stopPropagation() {}
+}
+class CustomEventStub extends EventStub {
+  constructor(type, options = {}) {
+    super(type, options);
+    this.detail = options.detail;
+  }
+}
+const domGlobals = { Event: EventStub, CustomEvent: CustomEventStub };
+function createElementStub() {
+  const classes = new Set();
+  return {
+    classList: {
+      add(...names) { names.forEach(name => classes.add(name)); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
+      toggle(name, force) {
+        const enabled = force === undefined ? !classes.has(name) : Boolean(force);
+        if (enabled) classes.add(name); else classes.delete(name);
+        return enabled;
+      },
+      contains(name) { return classes.has(name); }
+    },
+    dataset: {}, style: {}, children: [], childNodes: [],
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {}, hasAttribute() { return false; },
+    appendChild(node) { return node; }, insertBefore(node) { return node; }, removeChild(node) { return node; },
+    replaceChildren() {}, remove() {},
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+    focus() {}, blur() {}, click() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    closest() { return null; }, matches() { return false; }, contains() { return false; },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
+  };
+}
+function createDocumentStub(getElementById = () => null) {
+  return {
+    readyState: 'loading',
+    body: createElementStub(),
+    createElement: createElementStub,
+    head: createElementStub(),
+    addEventListener() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    getElementById
+  };
+}
 async function testWorkbench(){
   const input={value:'',setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}},menu={},popup={};
   const timers=new Map(),requests=[],pending=[];let timerId=0;
-  const sandbox={navigator:{},window:{},localStorage:{getItem:()=>null},document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},getElementById:id=>({promptInput:input,slashMenu:menu,composerSuggest:popup})[id]||null},
+  const sandbox={...domGlobals,navigator:{},window:{addEventListener(){}},localStorage:{getItem:()=>null},queueMicrotask,document:createDocumentStub(id=>({promptInput:input,slashMenu:menu,composerSuggest:popup})[id]||null),
     setTimeout(fn,delay){assert.ok([0,120,250].includes(delay),`未预期的延时 ${delay}ms`);timers.set(++timerId,fn);return timerId;},clearTimeout(id){timers.delete(id);},
     fetchStub(url){requests.push(url);return url.includes('/harnesses')?Promise.resolve({harnesses:[{id:'codex',name:'Codex',installed:true,logged_in:true}]}):new Promise(resolve=>pending.push(resolve));}};
   vm.runInNewContext(source.replace('  init();',`apiFetch=fetchStub;storeDraft=syncComposerActions=()=>{};Object.assign(globalThis,{state,effortsForSelection,normalizeEffort,renderCard,renderUnifiedDiff,showSlashMenu,slashKeys,mentionAt});`),sandbox);
@@ -26,12 +78,12 @@ const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8');
 testWorkbench().catch(error=>{console.error(error);process.exitCode=1;});
-const context = {navigator:{},window:{},localStorage:{getItem:()=>null}};
+const context = {...domGlobals,navigator:{},window:{addEventListener(){}},localStorage:{getItem:()=>null},queueMicrotask};
 
 async function testModePopover(gatewayAtStartup=false){
   const handlers={},label={},chip={classList:{toggle(){}},addEventListener(_,fn){this.click=fn;},focus(){},setAttribute(k,v){this[k]=v;},getBoundingClientRect:()=>({top:600,bottom:632,left:12})};
   const pop={style:{},dataset:{},hidden:true,setAttribute(k,v){this[k]=v;},querySelector:()=>null,addEventListener(k,fn){handlers[k]=fn;}};
-  const env={...context,closed:0,testPop:pop,testChip:chip,window:{addEventListener(){}},innerWidth:400,innerHeight:800,document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},querySelector:()=>null,addEventListener(){},getElementById:id=>({modeChipBtn:chip,modeChipText:label,modelPopover:pop})[id]}};
+  const env={...context,closed:0,testPop:pop,testChip:chip,window:{addEventListener(){}},innerWidth:400,innerHeight:800,document:createDocumentStub(id=>({modeChipBtn:chip,modeChipText:label,modelPopover:pop})[id])};
   vm.runInNewContext(source.replace('  init();',`closeModelMenu=()=>{closed++;testPop.hidden=true;testChip.setAttribute('aria-expanded','false');};closeSheet=()=>{};openModelSheet=()=>{};rememberModelChoice=renderStream=()=>{};
     toggleModePopover=()=>{if(testPop.hidden){closed++;state.permissionMode='delegate';modeMenu={scope:'global'};renderModePopover();testPop.hidden=false;testChip.setAttribute('aria-expanded','true');}else closeModelMenu(true);};
     positionModelMenu=()=>{testPop.style.maxHeight='624px';};syncModelPopoverScroll=()=>{};
@@ -179,11 +231,14 @@ assert.match(code,/data-wrap-code="cb_123_0"/);
 const message={id:20,role:'assistant',engine:'droid',status:'streaming',thinking:'analysis',content:''};
 assert.match(renderCard(message,1),/data-trace-key="thread_20:think" open/);
 const dualMessage={...message,thinking:'**重点**\n- 列表\n```js\n<script>\n```',content:'```js\nbody\n```'};
-assert.doesNotMatch(renderCard(dualMessage,1),/cb_think_20_0|<strong>重点<\/strong>|<ul><li>列表/);
+const streamingDual=renderCard(dualMessage,1);
+assert.match(streamingDual,/data-trace-key="thread_20:think" open/);
+for(const fragment of ['<strong>重点</strong>','<ul><li>列表','&lt;script&gt;', 'id="cb_think_20_0"','id="cb_comm_20_0_0_0"'])assert.ok(streamingDual.includes(fragment));
+assert.ok(!streamingDual.includes('<script>'));
 state.traceOpenOverrides.set('thread_20:think',true);
 const dual=renderCard(dualMessage,1);
 state.traceOpenOverrides.delete('thread_20:think');
-for(const fragment of ['<strong>重点</strong>','<ul><li>列表','&lt;script&gt;', 'id="cb_think_20_0"','id="cb_20_0"'])assert.ok(dual.includes(fragment));
+for(const fragment of ['<strong>重点</strong>','<ul><li>列表','&lt;script&gt;', 'id="cb_think_20_0"','id="cb_comm_20_0_0_0"'])assert.ok(dual.includes(fragment));
 assert.ok(!dual.includes('<script>'));
 message.content='partial';message.status='error';message.error_text='network error';
 const error=renderCard(message,1);
@@ -204,11 +259,11 @@ assert.equal(tries,6);state.threadWs=null;state.activeThreadId=null;
 console.log('Wave 2 Markdown, message, attachment and reconnect contracts passed');
 
 async function testOptimisticSend(fail) {
-  const promptInput={value:'原始草稿',style:{}}, calls=[], cardsSeen=[], sockets=[];
+  const promptInput={value:'原始草稿',style:{},classList:{add(){},remove(){},toggle(){},contains(){return false;}},appendChild(){},insertBefore(){},removeChild(){}}, calls=[], cardsSeen=[], sockets=[];
   let resolveSend, rejectSend;
   const response=new Promise((resolve,reject)=>{resolveSend=resolve;rejectSend=reject;});
   const harness={...context,crypto:require('node:crypto'),navigator:{},performance:{now:()=>52},promptInput,calls,cardsSeen,sockets,response,
-    document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},getElementById:()=>promptInput},sessionStorage:{setItem(){}},renderFiles:null};
+    document:createDocumentStub(id=>id==='promptInput'?promptInput:null),sessionStorage:{setItem(){}},renderFiles:null};
   const setup=`
     rememberModelChoice=()=>{}; renderFiles=renderThreads=renderQuoteTray=syncControlsUI=scrollBottom=showToast=()=>{};
     renderStream=()=>cardsSeen.push(state.messages.map(message=>({...message})));
@@ -239,12 +294,12 @@ async function testRunningComposer(mode,outcome){
   const nodes=new Map(), calls=[], notices=[], sockets=[], released=[];
   const attachment={name:'续聊.png',type:'image/png',size:1};
   const element=id=>{
-    if(!nodes.has(id)) nodes.set(id,{value:'',style:{},classList:{toggle(){},remove(){}}});
+    if(!nodes.has(id)) nodes.set(id,{...createElementStub(),value:''});
     return nodes.get(id);
   };
   let resolve,reject;
   const response=new Promise((yes,no)=>{resolve=yes;reject=no;});
-  const harness={...context,crypto:require('node:crypto'),document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},getElementById:element},matchMedia:()=>({matches:false}),calls,sockets,notices,response,released};
+  const harness={...context,crypto:require('node:crypto'),document:createDocumentStub(element),matchMedia:()=>({matches:false}),calls,sockets,notices,response,released};
   vm.runInNewContext(source.replace('  init();',`
     rememberModelChoice=renderThreads=renderStream=renderFiles=scrollBottom=()=>{};
     showToast=text=>notices.push(text);connectThreadWs=id=>sockets.push(id);
@@ -293,7 +348,7 @@ async function testRunningComposer(mode,outcome){
   await enter();assert.equal(calls.length,1);
   const queued=outcome==='queued', thread={id:'t',running:true,queued_count:+queued,queued_turns:queued?[{id:'q',text:'追加任务'}]:[]};
   if(outcome==='failure'){input.value='后来输入';reject(new Error('离线'));}
-  else if(mode==='steer')resolve({turn_id:1,instruction:{id:'a',text:'追加任务',status:'waiting'}});
+  else if(mode==='steer')resolve({turn_id:1,instruction:{id:calls[0][1].request_id,text:'追加任务',status:'waiting'}});
   else resolve({queued,thread,...(queued?{}:{user_message:{id:2},assistant_message:{id:3,status:'streaming'}}),
     ...(mode==='interrupt'?{interrupted:true,interrupted_turn_id:1}:{})});
   await pending;
@@ -317,7 +372,7 @@ async function testRunningComposer(mode,outcome){
 }
 async function testQueueEvents(){
   const tray={classList:{}}, harness={...context,WebSocket:class {},location:{protocol:'https:',host:'localhost'},
-    document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},getElementById:id=>id==='queueTray'?tray:null}};
+    document:createDocumentStub(id=>id==='queueTray'?tray:null)};
   vm.runInNewContext(source.replace('  init();',`
     renderStream=renderThreads=scrollBottom=()=>{};
     Object.assign(globalThis,{connectThreadWs,state});`),harness);
@@ -334,7 +389,7 @@ async function testQueueEvents(){
 }
 async function testLiveModelChoice(){
   const calls=[], replies=[];
-  const h={...context,calls,replies,clearTimeout,document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},hidden:true,visibilityState:"hidden",getElementById:()=>null}};
+  const h={...context,calls,replies,clearTimeout,document:{...createDocumentStub(),hidden:true,visibilityState:"hidden"}};
   vm.runInNewContext(source.replace('  init();',`
     saveUiPrefs=syncControlsUI=renderThreads=renderStream=scrollBottom=()=>{};
     conversationData=async()=>({thread:{id:'t',preferred_engine:'old',preferred_model:'stale'}});

@@ -1,4 +1,5 @@
 """云端待办按末条消息归类，已读与已处理互不替代。"""
+import json
 import re
 import time
 
@@ -7,6 +8,238 @@ BROKEN = {'interrupted', 'error', 'failed'}
 DEFAULT_MAX_AGE_SECONDS = 24 * 3600
 SIGNAL = re.compile(r'^(?:请(?:你|您)?确认|确认后(?:继续|执行)|请回复.{0,6}确认)|[?？]$')
 REPORTED = re.compile(r'不(?:该|必|用|再|需要).{0,8}(?:问|确认)|(?:之前|此前|刚才|曾经).{0,6}(?:问|提到)|^(?:示例|例如|原话)[：:]')
+
+_SUCCESS_STATUSES = frozenset({'done', 'completed', 'success', 'succeeded'})
+_FAILED_STATUSES = frozenset({'error', 'failed'})
+_INTERRUPTED_STATUSES = frozenset({'interrupted', 'stopped', 'cancelled', 'canceled'})
+_NON_TERMINAL_STATUSES = frozenset({'running', 'streaming', 'pending', 'queued', 'starting'})
+_INTERRUPTION_ERROR_RE = re.compile(
+    r'中断|停止|取消|终止|中止|abort(?:ed)?|cancel(?:led|ed)|interrupt(?:ed)?|terminat(?:ed|ion)|stopped',
+    re.IGNORECASE,
+)
+
+_PLAN_TOOL_NAMES = frozenset({'plan', 'update_plan', 'update_steps', 'update_focus', 'todowrite'})
+_CLOSED_PLAN_STATUSES = frozenset({'done', 'completed', 'skipped'})
+
+
+def _json_value(value):
+    """轻量 JSON 解码；调用方只接受预期的 dict/list，损坏值安全降级。"""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError, RecursionError):
+            return None
+    return value
+
+
+def _plan_steps(tool):
+    if not isinstance(tool, dict):
+        return None
+    for key in ('detail', 'output'):
+        payload = _json_value(tool.get(key))
+        if not isinstance(payload, dict):
+            continue
+        for field in ('steps', 'todos'):
+            steps = payload.get(field)
+            if isinstance(steps, list):
+                return steps
+    return None
+
+
+def _is_plan_tool(tool):
+    if not isinstance(tool, dict):
+        return False
+    names = {
+        str(tool.get(key) or '').lower().removeprefix('tool:').strip()
+        for key in ('name', 'tool_name', 'tool', 'title', 'kind')
+    }
+    return bool(names & _PLAN_TOOL_NAMES) or _plan_steps(tool) is not None
+
+
+def stored_plan_state(raw):
+    """返回最后一个规划事件的末态：failed / unfinished / complete / None。
+
+    只读取已投影的 stored_plans，不回表；旧规划事件未完但最新规划已收束时，
+    以最新事件为准。非法 JSON、非数组或损坏 detail 均不触发降级。
+    """
+    tools = _json_value(raw)
+    if not isinstance(tools, list):
+        return None
+    latest_steps = None
+    found = False
+    for tool in tools:
+        if _is_plan_tool(tool):
+            found = True
+            latest_steps = _plan_steps(tool)
+    if not found or latest_steps is None:
+        return None
+    statuses = set()
+    for step in latest_steps:
+        status = step.get('status') if isinstance(step, dict) else step
+        text = str(status or '').strip().lower()
+        if text:
+            statuses.add(text)
+    if 'failed' in statuses:
+        return 'failed'
+    if statuses & {'pending', 'in_progress'}:
+        return 'unfinished'
+    if statuses and statuses <= _CLOSED_PLAN_STATUSES:
+        return 'complete'
+    return None
+
+
+def _silence_watchdog_state(message):
+    state = str(message.get('silence_watchdog_state') or '').strip().lower()
+    if state:
+        return state
+    metrics = _json_value(message.get('stage_metrics'))
+    watchdog = metrics.get('silence_watchdog') if isinstance(metrics, dict) else None
+    return str(watchdog.get('state') or '').strip().lower() if isinstance(watchdog, dict) else ''
+
+
+def _content_excerpt(message):
+    for key in ('content_head', 'content_tail'):
+        cleaned = re.sub(r'\*\*|__|`+', '', (message.get(key) or '')).strip()
+        excerpt = re.split(r'[\n。]+', cleaned, maxsplit=1)[0].strip()
+        if excerpt:
+            return excerpt[:120]
+    return ''
+
+
+def _status_text(value):
+    return str(value or '').strip().lower()
+
+
+def _as_bool(value):
+    if isinstance(value, str):
+        return value.strip().lower() in {'1', 'true', 'yes', 'on'}
+    return bool(value)
+
+
+def _has_unanswered_question(thread):
+    """识别尚未回答的结构化交互提问；已解决提问不再阻断有效完成。"""
+    pending = thread.get('pending_question')
+    if isinstance(pending, dict):
+        state = _status_text(pending.get('status'))
+        if state in {'answered', 'resolved', 'closed', 'skipped', 'cancelled', 'canceled'}:
+            pending = None
+        elif _as_bool(pending.get('answered')) or _as_bool(pending.get('resolved')):
+            pending = None
+    elif isinstance(pending, (list, tuple)):
+        pending = [item for item in pending if not (
+            isinstance(item, dict) and (
+                _status_text(item.get('status')) in {'answered', 'resolved', 'closed', 'skipped', 'cancelled', 'canceled'}
+                or _as_bool(item.get('answered')) or _as_bool(item.get('resolved'))
+            )
+        )]
+    try:
+        pending_count = int(thread.get('pending_question_count') or 0)
+    except (TypeError, ValueError):
+        pending_count = 0
+    return bool(pending) or pending_count > 0
+
+
+def _confirmation_question(message):
+    """从末条助手消息提取仍需用户确认的问句，复用既有收件箱启发式。"""
+    tail = re.sub(r'\*\*|__|`+', '', (message.get('content_tail') or '')[-480:]).strip()
+    sentences = re.findall(r'[^。！？?!\n]+[。！？?!]?', tail[-260:])
+    final = sentences[-1].strip() if sentences else ''
+    ask = next((line.strip() for line in reversed(sentences[-2:])
+                if SIGNAL.search(line.strip()) and not REPORTED.search(line)), '')
+    if re.search(r'审查结论[：:]\s*通过', tail) and not final.endswith(('?', '？')):
+        ask = ''
+    return ask
+
+
+def effective_turn_outcome(thread=None, message=None, *, now=None):
+    """计算一轮对话的有效终态，作为收件箱、监工与收尾通知的唯一判定源。
+
+    参数均为普通字典且函数不会修改入参；``now`` 仅用于复现 24 小时新鲜度门控，
+    未传入时不应用历史新鲜度衰减，函数本身不读取时钟或外部状态。
+    返回契约固定为：
+    - outcome: completed / interrupted / failed / awaiting_input / pending；
+    - is_effective_done: 仅 outcome=completed 时为 True；
+    - reason: 稳定机器可读原因码，供日志与后续前端对齐；
+    - inbox_kind: unread_done / needs_confirm / interrupted / None。
+
+    outcome 优先级：显式异常 > watchdog > plan failed > plan unfinished > 待输入/确认
+    > 正常完成。为兼容既有收件箱，plan unfinished 同时带确认问句时，outcome 仍为
+    interrupted，但 inbox_kind 继续返回 needs_confirm，避免破坏原有待确认入口。
+    """
+    thread = thread if isinstance(thread, dict) else {}
+    source = message if isinstance(message, dict) else thread
+    current_time = None if now is None else float(now)
+    try:
+        updated_at = float(thread.get('updated_at') or 0)
+    except (TypeError, ValueError):
+        updated_at = 0
+    fresh = (current_time is None or not updated_at
+             or updated_at >= current_time - DEFAULT_MAX_AGE_SECONDS)
+
+    status = (_status_text(source.get('status')) or _status_text(thread.get('status'))
+              or _status_text(thread.get('last_status')))
+    statuses = {
+        _status_text(source.get('status')),
+        _status_text(thread.get('status')),
+        _status_text(thread.get('last_status')),
+    } - {''}
+    role = _status_text(source.get('role'))
+    derivation_allowed = fresh and status in _SUCCESS_STATUSES and role in {'', 'assistant'}
+    watchdog_state = _silence_watchdog_state(source) or _silence_watchdog_state(thread)
+    plan_state = stored_plan_state(source.get('stored_plans')) if derivation_allowed else None
+    if plan_state is None and source is not thread:
+        plan_state = stored_plan_state(thread.get('stored_plans')) if derivation_allowed else None
+    ask = _confirmation_question(source) if derivation_allowed else ''
+    error = str(source.get('error_text') or thread.get('error_text') or '').strip()
+    pending_question = _has_unanswered_question(thread) or _has_unanswered_question(source)
+    awaiting_input = (_as_bool(thread.get('awaiting_input')) or _as_bool(source.get('awaiting_input'))
+                      or status == 'awaiting_input')
+    precomputed_kind = _status_text(thread.get('inbox_kind'))
+    unread_interrupted = fresh and str(thread.get('unread_done')) == '2'
+
+    outcome = 'pending'
+    reason = 'not_terminal'
+    inbox_kind = None
+    if status in _INTERRUPTED_STATUSES:
+        outcome, reason, inbox_kind = 'interrupted', 'status_interrupted', 'interrupted'
+    elif status in _FAILED_STATUSES:
+        outcome, reason, inbox_kind = 'failed', 'status_failed', 'interrupted'
+    elif statuses & _INTERRUPTED_STATUSES:
+        outcome, reason, inbox_kind = 'interrupted', 'status_interrupted', 'interrupted'
+    elif precomputed_kind == 'interrupted':
+        outcome, reason, inbox_kind = 'interrupted', 'inbox_kind', 'interrupted'
+    elif fresh and (unread_interrupted or error or statuses & _FAILED_STATUSES):
+        outcome, inbox_kind = 'interrupted', 'interrupted'
+        if error and _INTERRUPTION_ERROR_RE.search(error):
+            reason = 'interruption_error'
+        elif error:
+            reason = 'error_text'
+        elif unread_interrupted:
+            reason = 'unread_interrupted'
+        else:
+            reason = 'previous_status_failed'
+    elif derivation_allowed and watchdog_state == 'auto_ended':
+        outcome, reason, inbox_kind = 'interrupted', 'watchdog_auto_ended', 'interrupted'
+    elif plan_state == 'failed':
+        outcome, reason, inbox_kind = 'interrupted', 'plan_failed', 'interrupted'
+    elif plan_state == 'unfinished':
+        outcome, reason = 'interrupted', 'plan_unfinished'
+        inbox_kind = 'needs_confirm' if ask or pending_question or awaiting_input else 'interrupted'
+    elif pending_question or awaiting_input or precomputed_kind == 'needs_confirm':
+        outcome, reason, inbox_kind = 'awaiting_input', 'awaiting_input', 'needs_confirm'
+    elif ask:
+        outcome, reason, inbox_kind = 'awaiting_input', 'confirmation_question', 'needs_confirm'
+    elif status in _SUCCESS_STATUSES:
+        outcome, reason, inbox_kind = 'completed', 'completed', 'unread_done'
+    elif status in _NON_TERMINAL_STATUSES or _as_bool(thread.get('running')):
+        outcome, reason = 'pending', 'running'
+
+    return {
+        'outcome': outcome,
+        'is_effective_done': outcome == 'completed',
+        'reason': reason,
+        'inbox_kind': inbox_kind,
+    }
 
 
 def classify_inbox_item(thread, last_msg, ack_map, manual_map=None):
@@ -30,24 +263,34 @@ def classify_inbox_item(thread, last_msg, ack_map, manual_map=None):
     status = last_msg.get('status')
     error = (last_msg.get('error_text') or '').strip()
     head = (last_msg.get('content_head') or '').strip()
-    tail = re.sub(r'\*\*|__|`+', '', (last_msg.get('content_tail') or '')[-480:]).strip()
     unread = thread.get('unread_done')
     if 'cancelled' in (status, thread.get('last_status')):
         return None
     updated = thread.get('updated_at') or 0
-    fresh = not updated or updated >= time.time() - DEFAULT_MAX_AGE_SECONDS
-    sentences = re.findall(r'[^。！？?!\n]+[。！？?!]?', tail[-260:])
-    final = sentences[-1].strip() if sentences else ''
-    ask = next((line.strip() for line in reversed(sentences[-2:])
-                if SIGNAL.search(line.strip()) and not REPORTED.search(line)), '')
-    if re.search(r'审查结论[：:]\s*通过', tail) and not final.endswith(('?', '？')):
-        ask = ''
-    if fresh and (status in BROKEN or thread.get('last_status') in BROKEN or unread == 2 or error):
-        kind, excerpt = 'interrupted', error.splitlines()[0] if error else '此轮运行中断，可一键继续推进'
-    elif fresh and status == 'done' and last_msg.get('role') == 'assistant' and ask:
-        kind, excerpt = 'needs_confirm', ask[-120:]
-    elif unread == 1:
-        kind, excerpt = 'unread_done', re.split(r'[\n。]', head, 1)[0] or '此轮已完成'
+    now = time.time()
+    fresh = not updated or updated >= now - DEFAULT_MAX_AGE_SECONDS
+    effective = effective_turn_outcome(thread, last_msg, now=now)
+    # 历史陈旧异常不重新生成待办；未读完成仍按原有规则展示。
+    if not fresh and effective['outcome'] in {'failed', 'interrupted', 'awaiting_input'}:
+        return None
+    kind = effective['inbox_kind']
+    if kind == 'interrupted':
+        reason = effective['reason']
+        if reason in {'status_interrupted', 'status_failed', 'inbox_kind', 'interruption_error',
+                      'error_text', 'unread_interrupted', 'previous_status_failed'} and error:
+            excerpt = error.splitlines()[0]
+        elif reason == 'watchdog_auto_ended':
+            excerpt = _content_excerpt(last_msg) or '静默看门狗已自动结束本轮，可回复继续推进'
+        elif reason == 'plan_failed':
+            excerpt = '规划末态仍有失败步骤，本轮未正常完成'
+        elif reason == 'plan_unfinished':
+            excerpt = '规划仍有未完成步骤，本轮未正常完成'
+        else:
+            excerpt = '此轮运行中断，可一键继续推进'
+    elif kind == 'needs_confirm':
+        excerpt = _confirmation_question(last_msg)[-120:] or '等待人工输入'
+    elif kind == 'unread_done' and unread == 1:
+        excerpt = re.split(r'[\n。]', head, 1)[0] or '此轮已完成'
     else:
         return None
     return dict(kind=kind, excerpt=excerpt[:120], thread_id=thread['id'], last_msg_id=last_msg['id'],

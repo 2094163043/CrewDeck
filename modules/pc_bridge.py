@@ -1,31 +1,514 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import logging
+import math
+import os
 import re
 import secrets
+import shutil
+import stat
 import time
 import uuid
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import WebSocket
 
+from .attachments import (
+    MAX_PC_FETCH_FILE_BYTES,
+    PCFetchWriter,
+    all_configured_workspace_paths,
+    cleanup_uploads,
+    release_upload_dirs,
+    touch_attachment_path,
+)
 from .cli_runners import ThreadRunManager, WireEvent, enqueue_ws_event
 from .config import DEFAULT_WORKSPACES
 from .db import HubDatabase
 from .thread_titles import first_turn_title
+from .workbench_ops import authorize_remote_workspace
 
 ONLINE_WINDOW_SEC = 40.0
 PC_STREAM_FLUSH_INTERVAL_SEC = 0.85
 SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._:-]+")
+# 本机纯文本产物胶囊与未上云引用清单的严格服务端限制。
+MAX_ARTIFACTS = 12
+MAX_ARTIFACT_BYTES = 128 * 1024
+MAX_ARTIFACT_NAME_CHARS = 120
+MAX_REFERENCED_FILES = 24
+DEFAULT_HANDOFF_ATTACHMENT_TEXT = "已附带本机补充文件，请结合前述会话上下文与本次上传的附件继续处理。"
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_FILE_URI_RE = re.compile(r"file:///[^\s\"'<>()\[\]{}，。；：、]+", re.IGNORECASE)
+_WIN_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|()\[\]{}，。；：、]+")
+_UNIX_ABS_RE = re.compile(r"(?<![\w:/])/(?:[^\s\"'<>|()\[\]{}，。；：、]+)")
+_REL_PATH_RE = re.compile(r"(?<![\w/.\-\\])((?:\.{1,2}[\\/])?[\w.\-]+(?:[\\/][\w.\-]+)+)")
+_BARE_MD_RE = re.compile(r"(?<![\w/.\-\\])([\w.\-]{1,120}\.md)(?![\w/.\-\\])", re.IGNORECASE)
+_BARE_FILE_RE = re.compile(
+    r"(?<![\w/.\-\\%（(])([\w.\-%()+]{1,160}\."
+    r"(?:pdf|docx?|pptx?|xlsx?|md|txt|csv|json|ya?ml|py|jsx?|tsx?|c|cpp|cc|h|hpp"
+    r"|java|go|rs|sh|zip|rar|7z|tar|gz|log|xml|html?|css|sql|ini|conf|toml|cfg"
+    r"|bat|ps1|svg|png|jpe?g|gif|bmp|webp))"
+    r"(?![\w/.\-\\%])",
+    re.IGNORECASE,
+)
+_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,9}$")
+_EXTENSIONLESS_FILE_NAMES = {"makefile", "dockerfile", "cmakelists.txt", "procfile"}
+_ENGINE_STATE_DIRS = {".gemini"}
+_TEMP_SEGMENTS = {"scratch", ".system_generated"}
+
+
+def _normalize_ref_candidate(path: str) -> str:
+    """仅对含百分号编码的候选路径做一次 URL 解码。"""
+    if _PERCENT_ESCAPE_RE.search(path):
+        return unquote(path)
+    return path
+
+
+def _is_allowed_ref_path(clean: str) -> bool:
+    """过滤引擎内部状态目录与非文件样式的斜杠词组。"""
+    parts = clean.split("/")
+    if any(part.lower() in _ENGINE_STATE_DIRS for part in parts):
+        return False
+    base = parts[-1]
+    if base.lower() in _EXTENSIONLESS_FILE_NAMES:
+        return True
+    return bool(_FILE_EXT_RE.search(base))
+
+
+def _is_truncated_ref_fragment(path: str, others: list[str]) -> bool:
+    """丢弃从更长完整文件名中截断出来的后缀片段（如前接全角括号或空格）。"""
+    for other in others:
+        if len(other) <= len(path) or not other.endswith(path):
+            continue
+        prefix = other[-len(path) - 1]
+        if prefix in "/\\（(（ \t":
+            return True
+    return False
+# 按需只读取件 RPC 协议常量：512 KiB 分块、单块 15 秒超时。
+PC_FETCH_CHUNK_BYTES = 512 * 1024
+PC_FETCH_CHUNK_TIMEOUT = 15.0
+_UPLOAD_FOLDER_NAME_RE = re.compile(r"^tailai-files-[A-Za-z0-9_-]+$")
+_SENSITIVE_CREDENTIAL_EXTS = (".pem", ".key", ".pfx", ".p12")
 
 
 def _clean_id_part(val: str, max_len: int = 140) -> str:
     cleaned = SAFE_ID_RE.sub("_", (val or "").strip())
     return cleaned[:max_len]
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _parse_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def sanitize_artifacts(raw_artifacts: Any) -> tuple[list[dict[str, Any]], int]:
+    """严格净化本机纯文本 .md 产物胶囊；非法项丢弃并计入 artifacts_omitted。"""
+    if raw_artifacts is None:
+        return [], 0
+    if not isinstance(raw_artifacts, list):
+        return [], 1
+    kept: list[dict[str, Any]] = []
+    omitted = 0
+    total_bytes = 0
+    for item in raw_artifacts:
+        if not isinstance(item, dict):
+            omitted += 1
+            continue
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str):
+            omitted += 1
+            continue
+        # 仅保留纯文件名：剥离路径分隔符与控制字符。
+        name = raw_name.replace("\\", "/").split("/")[-1]
+        name = _CONTROL_CHARS_RE.sub("", name).strip()
+        if not name or len(name) > MAX_ARTIFACT_NAME_CHARS or not name.lower().endswith(".md"):
+            omitted += 1
+            continue
+        text = item.get("text")
+        if not isinstance(text, str):
+            omitted += 1
+            continue
+        try:
+            encoded = text.encode("utf-8")
+        except UnicodeError:
+            omitted += 1
+            continue
+        size = len(encoded)
+        if len(kept) >= MAX_ARTIFACTS or size > MAX_ARTIFACT_BYTES or total_bytes + size > MAX_ARTIFACT_BYTES:
+            omitted += 1
+            continue
+        total_bytes += size
+        kept.append({
+            "name": name,
+            "bytes": size,
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+            "mtime": _safe_float(item.get("mtime"), 0.0),
+            "text": text,
+        })
+    return kept, omitted
+
+
+def _strip_private_path(path: str, workspace_dir: str = "") -> str:
+    """将引用路径规范为相对路径或脱敏路径，绝不暴露完整私人用户名路径。"""
+    raw = str(path or "").strip().strip("\"'`")
+    if raw.lower().startswith("file://"):
+        raw = unquote(raw[7:])
+    raw = _CONTROL_CHARS_RE.sub("", raw).replace("\\", "/")
+    raw = re.sub(r"/{2,}", "/", raw)
+    if re.match(r"^/[A-Za-z]:/", raw):
+        raw = raw[1:]
+    ws = _CONTROL_CHARS_RE.sub("", str(workspace_dir or "")).replace("\\", "/").strip()
+    ws = re.sub(r"/{2,}", "/", ws).rstrip("/")
+    if re.match(r"^/[A-Za-z]:/", ws):
+        ws = ws[1:]
+
+    is_abs = raw.startswith("/") or bool(re.match(r"^[A-Za-z]:/", raw)) or raw.startswith("~/")
+    # 先去掉非法提取残留的 home/Users/root 前缀，避免泄露完整用户名路径。
+    rel_home = re.match(r"^(?:home|Users|root)/([^/]+)/(.*)$", raw)
+    if rel_home and not is_abs:
+        raw = rel_home.group(2)
+    if ws and is_abs:
+        raw_low = raw.lower()
+        ws_low = ws.lower()
+        if raw_low == ws_low:
+            raw = ""
+        elif raw_low.startswith(ws_low + "/"):
+            raw = raw[len(ws) + 1:]
+
+    if raw.startswith("~/"):
+        raw = raw[2:]
+    else:
+        home_match = re.match(r"^(?:[A-Za-z]:)?/(?:home|Users|root)/([^/]+)/(.*)$", raw)
+        if home_match:
+            raw = home_match.group(2)
+        elif re.match(r"^(?:[A-Za-z]:)?/(?:home|Users|root)/?$", raw):
+            raw = ""
+        elif raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw):
+            # 其他绝对路径仅保留父目录名/文件名，丢弃盘符与更上层目录。
+            cleaned_abs = raw[3:] if re.match(r"^[A-Za-z]:/", raw) else raw.lstrip("/")
+            parts = [p for p in cleaned_abs.split("/") if p not in ("", ".")]
+            raw = "/".join(parts[-2:]) if len(parts) > 2 else "/".join(parts)
+
+    raw = re.sub(r"/{2,}", "/", raw).strip().strip("/")
+    parts: list[str] = []
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    if not parts:
+        return ""
+    if any(part.lower() in _TEMP_SEGMENTS for part in parts):
+        return ""
+    cleaned = "/".join(parts)
+    return cleaned[:240]
+
+
+def sanitize_referenced_files(raw_refs: Any, workspace_dir: str = "") -> list[dict[str, str]]:
+    """净化未上云引用文件清单，最多保留 24 条并过滤临时目录。"""
+    if not isinstance(raw_refs, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw_refs:
+        if isinstance(item, str):
+            raw_path = item
+            kind = "file"
+            reason = ""
+        elif isinstance(item, dict):
+            raw_path = item.get("path") or item.get("file") or item.get("name") or ""
+            kind = str(item.get("kind") or "file")
+            reason = str(item.get("reason") or "")
+        else:
+            continue
+        clean = _strip_private_path(str(raw_path), workspace_dir)
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        kind = _CONTROL_CHARS_RE.sub("", kind).strip()[:32] or "file"
+        reason = _CONTROL_CHARS_RE.sub("", reason).strip()[:160]
+        out.append({"path": clean, "kind": kind, "reason": reason})
+        if len(out) >= MAX_REFERENCED_FILES:
+            break
+    return out
+
+
+def extract_referenced_files(
+    messages: Any,
+    workspace_dir: str = "",
+    exclude_names: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """老客户端未上报引用清单时，从消息正文 file:/// 链接与工具标题回退提取。"""
+    if not isinstance(messages, list):
+        return []
+    excluded = {str(name).lower() for name in (exclude_names or set())}
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add(raw: str, source: str, kind_hint: str = "") -> None:
+        path = raw.strip().rstrip(".,;:!?，。；：！？)]}")
+        if not path:
+            return
+        path = _normalize_ref_candidate(path)
+        clean = _strip_private_path(path, workspace_dir)
+        if not clean or clean in seen:
+            return
+        if not _is_allowed_ref_path(clean):
+            return
+        base = clean.rsplit("/", 1)[-1].lower()
+        if base in excluded:
+            return
+        if kind_hint == "md" or base.endswith(".md"):
+            kind = "md"
+        else:
+            kind = "file"
+        if any(part.lower() in _TEMP_SEGMENTS for part in clean.split("/")):
+            return
+        seen.add(clean)
+        out.append({"path": clean, "kind": kind, "reason": source})
+        if len(out) >= MAX_REFERENCED_FILES:
+            raise StopIteration
+
+    try:
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = str(msg.get("content") or "")
+            if content:
+                for match in _FILE_URI_RE.findall(content):
+                    add(match, "message_file_link")
+                for match in _WIN_ABS_RE.findall(content):
+                    add(match, "message_path")
+                for match in _UNIX_ABS_RE.findall(content):
+                    add(match, "message_path")
+                for match in _REL_PATH_RE.findall(content):
+                    add(match, "message_relative_path")
+                for match in _BARE_MD_RE.findall(content):
+                    add(match, "message_md_filename", "md")
+                for match in _BARE_FILE_RE.findall(content):
+                    add(match, "message_filename")
+            tool_events = msg.get("tool_events")
+            if not isinstance(tool_events, list):
+                continue
+            for ev in tool_events[:40]:
+                if not isinstance(ev, dict):
+                    continue
+                for key in ("title", "path", "file"):
+                    text = str(ev.get(key) or "")
+                    if not text:
+                        continue
+                    for match in _FILE_URI_RE.findall(text):
+                        add(match, "tool_event_title")
+                    for match in _WIN_ABS_RE.findall(text):
+                        add(match, "tool_event_title")
+                    for match in _UNIX_ABS_RE.findall(text):
+                        add(match, "tool_event_title")
+                    for match in _REL_PATH_RE.findall(text):
+                        add(match, "tool_event_title")
+                    for match in _BARE_MD_RE.findall(text):
+                        add(match, "tool_event_title", "md")
+                    for match in _BARE_FILE_RE.findall(text):
+                        add(match, "tool_event_title")
+    except StopIteration:
+        pass
+    paths = [item["path"] for item in out]
+    out = [item for item in out if not _is_truncated_ref_fragment(item["path"], paths)]
+    return out[:MAX_REFERENCED_FILES]
+
+
+def _safe_remote_rel_path(value: Any, *, allow_empty: bool = True) -> str:
+    """校验远端相对路径，拒绝 NUL、盘符、前导斜杠与上级目录跳转。"""
+    if value is None:
+        raw = ""
+    elif isinstance(value, str):
+        raw = value.strip()
+    else:
+        raise ValueError("路径必须是字符串")
+    if "\x00" in raw or any(ord(ch) < 32 for ch in raw):
+        raise ValueError("路径包含非法字符")
+    normalized = raw.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        raise ValueError("只能使用工作区内的相对路径")
+    parts = normalized.split("/")
+    if any(part == ".." for part in parts):
+        raise ValueError("路径不允许包含上级目录")
+    clean = "/".join(part for part in parts if part not in ("", "."))
+    if not allow_empty and not clean:
+        raise ValueError("文件路径不能为空")
+    if len(clean) > 500:
+        raise ValueError("路径过长")
+    return clean
+
+
+def _sensitive_credential_reason(rel_path: str) -> str:
+    """命中本机凭据文件名时返回固定中文原因，未命中返回空串。"""
+    base = rel_path.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    if not base:
+        return "文件名为空"
+    if base == ".env" or base.startswith(".env."):
+        return "不允许读取环境变量凭据文件"
+    if base in ("id_rsa", "id_ed25519"):
+        return "不允许读取 SSH 私钥文件"
+    if base.endswith(_SENSITIVE_CREDENTIAL_EXTS):
+        return "不允许读取证书或密钥文件"
+    return ""
+
+
+def _agent_upgrade_result() -> dict[str, Any]:
+    """返回旧版 PC Agent 不支持只读取件时的统一升级提示。"""
+    return {
+        "ok": False,
+        "code": "agent_upgrade_required",
+        "error": "本机 PC Agent 版本过旧，请升级本机 Agent 后重试按需读取文件",
+        "upgrade_required": True,
+    }
+
+
+def _rpc_reply_failed(reply: Any) -> bool:
+    """判断 RPC 响应是否失败；兼容省略 ok 字段但携带正常数据的旧版回包。"""
+    if not isinstance(reply, dict):
+        return True
+    if reply.get("ok") is False:
+        return True
+    if reply.get("ok") is None and (reply.get("error") or reply.get("code")):
+        return True
+    return False
+
+
+def _is_agent_upgrade_reply(reply: Any) -> bool:
+    """识别旧版 Agent 返回的未知 RPC 方法错误。"""
+    if not isinstance(reply, dict) or not _rpc_reply_failed(reply):
+        return False
+    code = str(reply.get("code") or "").strip().lower()
+    if code in ("agent_upgrade_required", "unknown_method", "method_not_found",
+                "unsupported", "unknown_rpc"):
+        return True
+    text = " ".join(str(reply.get(key) or "") for key in ("error", "message", "detail")).lower()
+    return any(token in text for token in (
+        "unknown", "unsupported", "not supported", "unrecognized",
+        "未知", "不支持", "未实现", "升级",
+    ))
+
+
+def _decode_rpc_chunk(reply: dict[str, Any]) -> bytes:
+    """兼容多种分块响应字段并解码二进制内容。"""
+    raw: Any = None
+    for key in ("data", "chunk", "content", "data_b64", "chunk_b64", "base64"):
+        if key in reply and reply.get(key) is not None:
+            raw = reply.get(key)
+            break
+    if raw is None:
+        return b""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw)
+    if not isinstance(raw, str):
+        raise ValueError("文件分块响应格式无效")
+    if raw == "":
+        return b""
+    encoding = str(reply.get("encoding") or "base64").strip().lower()
+    if encoding in ("utf-8", "utf8", "text"):
+        return raw.encode("utf-8")
+    padded = raw + "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        return base64.b64decode(padded, validate=True)
+    except Exception:
+        try:
+            return base64.urlsafe_b64decode(padded)
+        except Exception:
+            return raw.encode("utf-8")
+
+
+def _cloud_file_is_regular(workspace: str | Path | None, upload_rel_path: str) -> bool:
+    """检查线程工作区 .tailai_uploads 下相对路径是否仍为真实普通文件。"""
+    if workspace is None or not upload_rel_path:
+        return False
+    rel = str(upload_rel_path).replace("\\", "/").strip()
+    if not rel or rel.startswith("/") or "\x00" in rel:
+        return False
+    parts = [part for part in rel.split("/") if part not in ("", ".")]
+    if len(parts) < 2 or any(part == ".." for part in parts):
+        return False
+    if not _UPLOAD_FOLDER_NAME_RE.match(parts[0]):
+        return False
+    try:
+        root = Path(workspace).expanduser().resolve() / ".tailai_uploads"
+        if root.is_symlink() or not root.is_dir():
+            return False
+        current = root
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        resolved = current.resolve(strict=True)
+        if not resolved.is_relative_to(root):
+            return False
+        return stat.S_ISREG(resolved.lstat().st_mode)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _remove_cached_upload_folder(workspace: str | Path, upload_rel_path: str) -> bool:
+    """安全清理被新拉取记录覆盖的旧本地缓存子目录。"""
+    if not upload_rel_path:
+        return False
+    rel = str(upload_rel_path).replace("\\", "/").strip()
+    if not rel or rel.startswith("/") or "\x00" in rel:
+        return False
+    parts = [part for part in rel.split("/") if part not in ("", ".")]
+    if len(parts) < 2 or any(part == ".." for part in parts):
+        return False
+    folder_name = parts[0]
+    if not _UPLOAD_FOLDER_NAME_RE.match(folder_name):
+        return False
+    try:
+        root = Path(workspace).expanduser().resolve() / ".tailai_uploads"
+        if root.is_symlink() or not root.is_dir():
+            return False
+        folder = root / folder_name
+        if folder.is_symlink() or not folder.is_dir():
+            return False
+        if folder.resolve().parent != root:
+            return False
+        shutil.rmtree(folder)
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+class _AgentUpgradeNeeded(Exception):
+    """内部控制信号：旧版 Agent 不支持只读取件 RPC，用于安全中止落盘上下文。"""
 
 
 class PCBridgeManager:
@@ -42,6 +525,8 @@ class PCBridgeManager:
         self._init_tables()
         self._ws_by_host: dict[str, WebSocket] = {}
         self._pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        # 记录每个在途 RPC 的目标 host_id，防止跨主机伪造 rpc_reply 窜包。
+        self._pending_rpc_hosts: dict[str, str] = {}
         self._session_subs: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._queues = {}
         self._dispatch = {}
@@ -107,13 +592,61 @@ class PCBridgeManager:
                     messages_json TEXT NOT NULL DEFAULT '[]',
                     imported_thread_id TEXT NOT NULL DEFAULT '',
                     source_updated_at REAL NOT NULL,
-                    synced_at REAL NOT NULL
+                    synced_at REAL NOT NULL,
+                    artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    referenced_files_json TEXT NOT NULL DEFAULT '[]',
+                    artifacts_omitted INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS pc_imported_capsules (
+                    thread_id TEXT PRIMARY KEY,
+                    pc_session_id TEXT,
+                    host_id TEXT NOT NULL DEFAULT '',
+                    host_label TEXT,
+                    source_workspace_dir TEXT,
+                    artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    referenced_files_json TEXT NOT NULL DEFAULT '[]',
+                    artifacts_omitted INTEGER NOT NULL DEFAULT 0,
+                    pulled_files_json TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_pc_sessions_updated
                 ON pc_sessions(source_updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_pc_sessions_host_eng
                 ON pc_sessions(host_id, engine, source_updated_at DESC);
+                """
+            )
+            # 旧库在同一个写锁内增量补齐胶囊列，重复调用保持幂等。
+            existing_cols = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(pc_sessions)").fetchall()
+            }
+            for col_name, ddl in (
+                ("artifacts_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("referenced_files_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("artifacts_omitted", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE pc_sessions ADD COLUMN {col_name} {ddl}")
+            # 胶囊表同样幂等补齐 host_id 与已拉取文件清单列。
+            capsule_cols = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(pc_imported_capsules)").fetchall()
+            }
+            for col_name, ddl in (
+                ("host_id", "TEXT NOT NULL DEFAULT ''"),
+                ("pulled_files_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if col_name not in capsule_cols:
+                    conn.execute(f"ALTER TABLE pc_imported_capsules ADD COLUMN {col_name} {ddl}")
+            # 旧库已有胶囊行从关联 pc_sessions 行回填 host_id。
+            conn.execute(
+                """
+                UPDATE pc_imported_capsules
+                SET host_id = COALESCE(
+                    (SELECT s.host_id FROM pc_sessions s WHERE s.id = pc_imported_capsules.pc_session_id),
+                    ''
+                )
+                WHERE host_id IS NULL OR host_id = ''
                 """
             )
 
@@ -374,7 +907,9 @@ class PCBridgeManager:
                         last_prev = norm_msgs[-1]["content"].strip().replace("\n", " ")[:90]
 
                     prev_row = conn.execute(
-                        "SELECT imported_thread_id, messages_json, message_count FROM pc_sessions WHERE id = ?",
+                        "SELECT imported_thread_id, messages_json, message_count, "
+                        "artifacts_json, referenced_files_json, artifacts_omitted "
+                        "FROM pc_sessions WHERE id = ?",
                         (sid,),
                     ).fetchone()
                     imported_tid = prev_row["imported_thread_id"] if prev_row else ""
@@ -385,13 +920,39 @@ class PCBridgeManager:
                         msgs_json = json.dumps(norm_msgs, ensure_ascii=False)
                         msg_count = len(norm_msgs)
 
+                    # 纯文本 .md 产物胶囊：客户端显式上报时严格净化，未上报则沿用旧行快照。
+                    if "artifacts" in raw:
+                        artifacts, artifacts_omitted = sanitize_artifacts(raw.get("artifacts"))
+                    elif prev_row and prev_row["artifacts_json"]:
+                        prev_arts = _parse_json_list(prev_row["artifacts_json"])
+                        artifacts = prev_arts
+                        artifacts_omitted = int(prev_row["artifacts_omitted"] or 0)
+                    else:
+                        artifacts, artifacts_omitted = [], 0
+                    artifacts_json = json.dumps(artifacts, ensure_ascii=False)
+
+                    # 老客户端未传 referenced_files 时，从已同步消息与工具事件自动回退提取。
+                    raw_refs = raw.get("referenced_files")
+                    exclude_names = {
+                        str(a.get("name") or "").lower() for a in artifacts if isinstance(a, dict)
+                    }
+                    if raw_refs:
+                        referenced_files = sanitize_referenced_files(raw_refs, ws_dir)
+                    else:
+                        referenced_files = extract_referenced_files(norm_msgs, ws_dir, exclude_names)
+                        if not referenced_files and prev_row and prev_row["referenced_files_json"]:
+                            referenced_files = _parse_json_list(prev_row["referenced_files_json"])
+                            referenced_files = sanitize_referenced_files(referenced_files, ws_dir)
+                    referenced_files_json = json.dumps(referenced_files, ensure_ascii=False)
+
                     conn.execute(
                         """
                         INSERT INTO pc_sessions (
                             id, host_id, host_label, engine, native_session_id, title,
                             workspace_dir, model, message_count, last_preview,
-                            messages_json, imported_thread_id, source_updated_at, synced_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            messages_json, imported_thread_id, source_updated_at, synced_at,
+                            artifacts_json, referenced_files_json, artifacts_omitted
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             host_label = excluded.host_label,
                             title = excluded.title,
@@ -400,6 +961,9 @@ class PCBridgeManager:
                             message_count = excluded.message_count,
                             last_preview = CASE WHEN excluded.last_preview != '' THEN excluded.last_preview ELSE pc_sessions.last_preview END,
                             messages_json = excluded.messages_json,
+                            artifacts_json = excluded.artifacts_json,
+                            referenced_files_json = excluded.referenced_files_json,
+                            artifacts_omitted = excluded.artifacts_omitted,
                             source_updated_at = excluded.source_updated_at,
                             synced_at = excluded.synced_at
                         """,
@@ -418,8 +982,42 @@ class PCBridgeManager:
                             imported_tid,
                             src_ts,
                             now,
+                            artifacts_json,
+                            referenced_files_json,
+                            int(artifacts_omitted),
                         ),
                     )
+                    # 已导入的云端会话在本机重新同步携带新产物时同步补入胶囊。
+                    if imported_tid and artifacts and "artifacts" in raw:
+                        cur = conn.execute(
+                            """
+                            UPDATE pc_imported_capsules
+                            SET artifacts_json = ?, artifacts_omitted = ?, host_id = ?, host_label = ?
+                            WHERE thread_id = ?
+                            """,
+                            (artifacts_json, int(artifacts_omitted), hid, hlabel, imported_tid),
+                        )
+                        if cur.rowcount == 0:
+                            conn.execute(
+                                """
+                                INSERT INTO pc_imported_capsules (
+                                    thread_id, pc_session_id, host_id, host_label, source_workspace_dir,
+                                    artifacts_json, referenced_files_json, artifacts_omitted,
+                                    pulled_files_json, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)
+                                ON CONFLICT(thread_id) DO UPDATE SET
+                                    host_id = excluded.host_id,
+                                    host_label = excluded.host_label,
+                                    source_workspace_dir = excluded.source_workspace_dir,
+                                    artifacts_json = excluded.artifacts_json,
+                                    artifacts_omitted = excluded.artifacts_omitted
+                                """,
+                                (
+                                    imported_tid, sid, hid, hlabel, ws_dir,
+                                    artifacts_json, referenced_files_json,
+                                    int(artifacts_omitted), src_ts,
+                                ),
+                            )
                     synced_sids.append(sid)
                     upserted += 1
 
@@ -482,7 +1080,8 @@ class PCBridgeManager:
                 f"""
                 SELECT id, host_id, host_label, engine, native_session_id, title,
                        workspace_dir, model, message_count, last_preview,
-                       imported_thread_id, source_updated_at, synced_at
+                       imported_thread_id, source_updated_at, synced_at,
+                       artifacts_json, referenced_files_json, artifacts_omitted, messages_json
                 FROM pc_sessions
                 {where_sql}
                 ORDER BY source_updated_at DESC
@@ -493,9 +1092,77 @@ class PCBridgeManager:
         out = []
         for r in rows:
             d = dict(r)
+            raw_messages = d.pop("messages_json", "[]")
+            artifacts = _parse_json_list(d.pop("artifacts_json", "[]"))
+            artifact_meta = []
+            total_bytes = 0
+            for art in artifacts:
+                if not isinstance(art, dict):
+                    continue
+                size = art.get("bytes")
+                if not isinstance(size, (int, float)):
+                    text = art.get("text")
+                    size = len(text.encode("utf-8")) if isinstance(text, str) else 0
+                size = _safe_int(size, 0)
+                total_bytes += size
+                artifact_meta.append({
+                    "name": str(art.get("name") or ""),
+                    "bytes": size,
+                    "mtime": _safe_float(art.get("mtime"), 0.0),
+                })
+            referenced = _parse_json_list(d.pop("referenced_files_json", "[]"))
+            referenced = [item for item in referenced if isinstance(item, dict)]
+            if not referenced:
+                try:
+                    parsed_msgs = json.loads(raw_messages or "[]")
+                except Exception:
+                    parsed_msgs = []
+                if isinstance(parsed_msgs, list):
+                    exclude = {item["name"].lower() for item in artifact_meta if item.get("name")}
+                    referenced = extract_referenced_files(
+                        parsed_msgs, str(d.get("workspace_dir") or ""), exclude
+                    )
+            d["artifact_count"] = len(artifact_meta)
+            d["artifacts_total_bytes"] = total_bytes
+            d["artifacts_omitted"] = _safe_int(d.pop("artifacts_omitted", 0), 0)
+            d["referenced_file_count"] = len(referenced)
+            d["referenced_files"] = referenced
             d["running"] = d["id"] in self._active_runs
             out.append(d)
         return out
+
+    @staticmethod
+    def _decorate_session_capsule(d: dict[str, Any], msgs: list[dict[str, Any]] | None = None,
+                                   workspace_dir: str = "") -> dict[str, Any]:
+        """为会话详情补充轻量胶囊元数据与引用清单，永不返回胶囊正文。"""
+        raw_arts = d.pop("artifacts_json", "[]")
+        artifacts = _parse_json_list(raw_arts)
+        artifacts_meta = []
+        for art in artifacts:
+            if not isinstance(art, dict):
+                continue
+            size = art.get("bytes")
+            if not isinstance(size, (int, float)):
+                text = art.get("text")
+                size = len(text.encode("utf-8")) if isinstance(text, str) else 0
+            artifacts_meta.append({
+                "name": str(art.get("name") or ""),
+                "bytes": int(size or 0),
+                "mtime": _safe_float(art.get("mtime"), 0.0),
+            })
+        arts_omitted = d.pop("artifacts_omitted", 0)
+        referenced = _parse_json_list(d.pop("referenced_files_json", "[]"))
+        referenced = [item for item in referenced if isinstance(item, dict)]
+        if not referenced and msgs:
+            exclude = {item["name"].lower() for item in artifacts_meta if item.get("name")}
+            referenced = extract_referenced_files(
+                msgs, workspace_dir or str(d.get("workspace_dir") or ""), exclude
+            )
+        d["artifacts_meta"] = artifacts_meta
+        d["artifact_count"] = len(artifacts_meta)
+        d["artifacts_omitted"] = _safe_int(arts_omitted, 0)
+        d["referenced_files"] = referenced
+        return d
 
     def get_session_detail(self, session_id: str) -> dict[str, Any] | None:
         buf = self._active_buffers.get(session_id)
@@ -504,7 +1171,8 @@ class PCBridgeManager:
                 row = conn.execute(
                     """
                     SELECT id, host_id, host_label, engine, native_session_id, title, workspace_dir,
-                           model, message_count, last_preview, imported_thread_id, source_updated_at, synced_at
+                           model, message_count, last_preview, imported_thread_id, source_updated_at, synced_at,
+                           artifacts_json, referenced_files_json, artifacts_omitted
                     FROM pc_sessions WHERE id = ?
                     """,
                     (session_id,),
@@ -524,6 +1192,7 @@ class PCBridgeManager:
                 msgs = json.loads(d.pop("messages_json") or "[]")
             except Exception:
                 msgs = []
+        self._decorate_session_capsule(d, msgs, str(d.get("workspace_dir") or ""))
         d.update(self.queue_state(session_id))
         d["running"] = session_id in self._active_runs
         host = self.get_host(d["host_id"])
@@ -536,7 +1205,8 @@ class PCBridgeManager:
                 row = conn.execute(
                     """
                     SELECT id, host_id, host_label, engine, native_session_id, title, workspace_dir,
-                           model, message_count, last_preview, imported_thread_id, source_updated_at, synced_at
+                           model, message_count, last_preview, imported_thread_id, source_updated_at, synced_at,
+                           artifacts_json, referenced_files_json, artifacts_omitted
                     FROM pc_sessions WHERE id = ?
                     """,
                     (session_id,),
@@ -545,6 +1215,7 @@ class PCBridgeManager:
                 return None
             session = dict(row)
             all_msgs = buf["messages"]
+            self._decorate_session_capsule(session, [dict(m) for m in all_msgs], str(session.get("workspace_dir") or ""))
             session["message_count"] = len(all_msgs)
             if all_msgs:
                 session["last_preview"] = str(all_msgs[-1].get("content") or "").strip().replace("\n", " ")[:90]
@@ -560,6 +1231,7 @@ class PCBridgeManager:
             row = conn.execute("""
                 SELECT id, host_id, host_label, engine, native_session_id, title, workspace_dir,
                        model, message_count, last_preview, imported_thread_id, source_updated_at, synced_at,
+                       artifacts_json, referenced_files_json, artifacts_omitted, messages_json,
                        (SELECT json_group_array(json(value)) FROM json_each(s.messages_json)
                          WHERE key >= max(0,min(s.message_count,coalesce(?,s.message_count))-16)
                            AND key < coalesce(?,s.message_count)) AS chunk
@@ -569,11 +1241,425 @@ class PCBridgeManager:
             return None
         session = dict(row)
         messages = json.loads(session.pop('chunk'))
+        full_messages_raw = session.pop('messages_json', '[]')
+        self._decorate_session_capsule(session, messages, str(session.get('workspace_dir') or ''))
+        if not session.get('referenced_files'):
+            try:
+                full_messages = json.loads(full_messages_raw or '[]')
+            except Exception:
+                full_messages = []
+            if isinstance(full_messages, list):
+                exclude = {
+                    item['name'].lower() for item in session.get('artifacts_meta', [])
+                    if isinstance(item, dict) and item.get('name')
+                }
+                session['referenced_files'] = extract_referenced_files(
+                    full_messages, str(session.get('workspace_dir') or ''), exclude
+                )
         session.update(self.queue_state(session_id))
         session['running'] = session_id in self._active_runs
         end = min(before, session['message_count']) if before is not None else session['message_count']
         return dict(session=session, messages=messages, host=self.get_host(session['host_id']),
                     before=max(0, end-16) or None)
+
+    def get_imported_capsule(
+        self,
+        thread_id: str,
+        thread_workspace: str | Path | None = None,
+    ) -> dict[str, Any] | None:
+        """读取云端导入会话胶囊，缺失时从已导入 pc_sessions 行懒回填并附加主机/缓存状态。"""
+        row: Any = None
+        with self.db._lock:
+            with self.db._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM pc_imported_capsules WHERE thread_id = ?", (thread_id,)
+                ).fetchone()
+                if row is None:
+                    session_row = conn.execute(
+                        "SELECT * FROM pc_sessions WHERE imported_thread_id = ? "
+                        "ORDER BY synced_at DESC LIMIT 1",
+                        (thread_id,),
+                    ).fetchone()
+                    if session_row is not None:
+                        source = dict(session_row)
+                        stored_arts = _parse_json_list(source.get("artifacts_json"))
+                        artifacts, extra_omitted = sanitize_artifacts(stored_arts)
+                        omitted = _safe_int(source.get("artifacts_omitted"), 0) + int(extra_omitted)
+                        src_ws = str(source.get("workspace_dir") or "")
+                        stored_refs = _parse_json_list(source.get("referenced_files_json"))
+                        refs = sanitize_referenced_files(stored_refs, src_ws) if stored_refs else []
+                        if not refs:
+                            exclude_names = {
+                                str(item.get("name") or "").lower()
+                                for item in artifacts if isinstance(item, dict)
+                            }
+                            refs = extract_referenced_files(
+                                _parse_json_list(source.get("messages_json")), src_ws, exclude_names
+                            )
+                        created_at = _safe_float(source.get("synced_at"), time.time())
+                        conn.execute(
+                            """
+                            INSERT INTO pc_imported_capsules (
+                                thread_id, pc_session_id, host_id, host_label, source_workspace_dir,
+                                artifacts_json, referenced_files_json, artifacts_omitted,
+                                pulled_files_json, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)
+                            ON CONFLICT(thread_id) DO NOTHING
+                            """,
+                            (
+                                thread_id,
+                                str(source.get("id") or ""),
+                                str(source.get("host_id") or ""),
+                                str(source.get("host_label") or ""),
+                                src_ws,
+                                json.dumps(artifacts, ensure_ascii=False),
+                                json.dumps(refs, ensure_ascii=False),
+                                int(omitted),
+                                created_at,
+                            ),
+                        )
+                        row = conn.execute(
+                            "SELECT * FROM pc_imported_capsules WHERE thread_id = ?", (thread_id,)
+                        ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        artifacts = _parse_json_list(d.get("artifacts_json"))
+        referenced = _parse_json_list(d.get("referenced_files_json"))
+        pulled: list[dict[str, Any]] = []
+        for item in _parse_json_list(d.get("pulled_files_json")):
+            if not isinstance(item, dict):
+                continue
+            record: dict[str, Any] = {
+                "name": str(item.get("name") or ""),
+                "source_rel_path": str(item.get("source_rel_path") or ""),
+                "upload_rel_path": str(item.get("upload_rel_path") or ""),
+                "size": _safe_int(item.get("size"), 0),
+                "mtime": _safe_float(item.get("mtime"), 0.0),
+                "fetched_at": _safe_float(item.get("fetched_at"), 0.0),
+            }
+            if thread_workspace is not None:
+                record["cached_on_cloud"] = _cloud_file_is_regular(
+                    thread_workspace, record["upload_rel_path"]
+                )
+            pulled.append(record)
+        host_id = str(d.get("host_id") or "")
+        if not host_id and d.get("pc_session_id"):
+            # 兼容升级前未回填成功的历史胶囊行，读取时再按关联会话兜底查询一次。
+            with self.db._lock, self.db._connect() as conn:
+                sess_row = conn.execute(
+                    "SELECT host_id FROM pc_sessions WHERE id = ?",
+                    (str(d.get("pc_session_id") or ""),),
+                ).fetchone()
+            if sess_row is not None:
+                host_id = str(sess_row["host_id"] or "")
+                if host_id:
+                    try:
+                        with self.db._lock, self.db._connect() as conn:
+                            conn.execute(
+                                "UPDATE pc_imported_capsules SET host_id = ? WHERE thread_id = ? AND host_id = ''",
+                                (host_id, thread_id),
+                            )
+                    except Exception:
+                        pass
+        host = self.get_host(host_id) if host_id else None
+        ws_connected = bool(host and host.get("ws_connected"))
+        host_online = bool(host and host.get("online"))
+        caps = (host or {}).get("capabilities") if isinstance((host or {}).get("capabilities"), dict) else {}
+        can_fetch_files = bool(ws_connected and caps.get("read_local_file"))
+        agent_upgrade_needed = bool(ws_connected and not caps.get("read_local_file"))
+        return {
+            "thread_id": str(d.get("thread_id") or ""),
+            "pc_session_id": str(d.get("pc_session_id") or ""),
+            "host_id": host_id,
+            "host_label": str(d.get("host_label") or ""),
+            "source_workspace_dir": str(d.get("source_workspace_dir") or ""),
+            "artifacts": artifacts,
+            "referenced_files": [item for item in referenced if isinstance(item, dict)],
+            "artifacts_omitted": _safe_int(d.get("artifacts_omitted"), 0),
+            "created_at": _safe_float(d.get("created_at"), 0.0),
+            "pulled_files": pulled,
+            "host_online": host_online,
+            "ws_connected": ws_connected,
+            "can_fetch_files": can_fetch_files,
+            "agent_upgrade_needed": agent_upgrade_needed,
+        }
+
+    def _resolve_capsule_remote_target(
+        self, thread_id: str
+    ) -> tuple[dict[str, Any], str, dict[str, Any] | None, str]:
+        """校验胶囊绑定的设备与源工作区，返回 (胶囊, host_id, host, 授权后的工作区)。"""
+        capsule = self.get_imported_capsule(thread_id)
+        if not capsule:
+            raise ValueError("该会话不存在本机导入胶囊")
+        hid = str(capsule.get("host_id") or "").strip()
+        if not hid:
+            raise ValueError("该本机导入胶囊未绑定设备")
+        source_ws = str(capsule.get("source_workspace_dir") or "")
+        clean_ws = authorize_remote_workspace(source_ws)
+        if not clean_ws:
+            raise ValueError("本机胶囊缺少可用的源工作区路径")
+        host = self.get_host(hid)
+        return capsule, hid, host, clean_ws
+
+    def _host_file_rpc_state(self, hid: str, host: dict[str, Any] | None) -> tuple[bool, bool]:
+        """返回 (ws_connected, read_local_file 能力) 供只读取件 RPC 判断。"""
+        ws_connected = bool(hid in self._ws_by_host or (host and host.get("ws_connected")))
+        caps = (host or {}).get("capabilities") if isinstance((host or {}).get("capabilities"), dict) else {}
+        return ws_connected, bool(caps.get("read_local_file"))
+
+    async def list_imported_thread_remote_files(
+        self,
+        thread_id: str,
+        subpath: str = "",
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """通过胶囊绑定的本机 host 只读列出源工作区目录（无需 Mode B）。"""
+        capsule, hid, host, clean_ws = self._resolve_capsule_remote_target(thread_id)
+        clean_subpath = _safe_remote_rel_path(subpath, allow_empty=True)
+        try:
+            lim = int(limit)
+        except (TypeError, ValueError, OverflowError):
+            lim = 200
+        lim = max(1, min(lim, 1000))
+        ws_connected, can_read = self._host_file_rpc_state(hid, host)
+        if not ws_connected:
+            raise RuntimeError("本机电脑当前未连接（可能休眠或离线），请确认本机守护在线后重试")
+        if not can_read:
+            result = _agent_upgrade_result()
+            result.update(thread_id=thread_id, host_id=hid)
+            return result
+        reply = await self.send_agent_rpc(
+            hid,
+            {
+                "type": "rpc_list_files",
+                "workspace_dir": clean_ws,
+                "subpath": clean_subpath,
+                "limit": lim,
+            },
+            timeout=PC_FETCH_CHUNK_TIMEOUT,
+        )
+        if not isinstance(reply, dict):
+            raise RuntimeError("本机目录列表响应无效")
+        if _rpc_reply_failed(reply):
+            if _is_agent_upgrade_reply(reply):
+                result = _agent_upgrade_result()
+                result.update(thread_id=thread_id, host_id=hid)
+                return result
+            raise RuntimeError(str(reply.get("error") or reply.get("message") or "本机读取目录失败"))
+        raw_entries = reply.get("entries")
+        if raw_entries is None and isinstance(reply.get("files"), list):
+            raw_entries = reply.get("files")
+        if not isinstance(raw_entries, list):
+            raw_entries = []
+        entries: list[dict[str, Any]] = []
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            rel_raw = item.get("rel_path") or item.get("path") or item.get("name") or ""
+            try:
+                rel = _safe_remote_rel_path(str(rel_raw), allow_empty=False)
+            except ValueError:
+                continue
+            name = _CONTROL_CHARS_RE.sub("", str(item.get("name") or "")).strip()
+            if not name:
+                name = rel.rsplit("/", 1)[-1]
+            is_dir = item.get("is_dir")
+            if is_dir is None:
+                typ = str(item.get("type") or "").strip().lower()
+                is_dir = typ in ("dir", "directory", "folder") or bool(item.get("directory"))
+            size = max(0, _safe_int(item.get("size"), 0))
+            raw_mtime = item.get("mtime") if item.get("mtime") is not None else item.get("modified")
+            mtime = _safe_float(raw_mtime, 0.0)
+            entries.append({
+                "name": name[:255],
+                "path": rel,
+                "rel_path": rel,
+                "is_dir": bool(is_dir),
+                "type": "dir" if bool(is_dir) else "file",
+                "size": size,
+                "mtime": mtime,
+            })
+            if len(entries) >= lim:
+                break
+        return {
+            "ok": True,
+            "thread_id": thread_id,
+            "host_id": hid,
+            "subpath": clean_subpath,
+            "entries": entries,
+        }
+
+    async def fetch_imported_thread_remote_file(
+        self,
+        thread_id: str,
+        rel_path: str,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """按需只读拉取本机单文件到云端线程临时区，支持缓存复用与覆盖刷新。"""
+        capsule, hid, host, clean_ws = self._resolve_capsule_remote_target(thread_id)
+        clean_rel = _safe_remote_rel_path(rel_path, allow_empty=False)
+        sensitive = _sensitive_credential_reason(clean_rel)
+        if sensitive:
+            raise ValueError(sensitive)
+        thread = self.db.get_thread(thread_id)
+        if not thread:
+            raise ValueError("云端会话不存在")
+        thread_ws = str(thread.get("workspace_dir") or "").strip()
+        if not thread_ws:
+            raise ValueError("云端会话工作区未配置")
+
+        # 已有同源路径且云端文件仍在时直接复用并刷新 LRU。
+        for item in capsule.get("pulled_files") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("source_rel_path") or "") != clean_rel:
+                continue
+            upload_rel = str(item.get("upload_rel_path") or "")
+            if not force and _cloud_file_is_regular(thread_ws, upload_rel):
+                try:
+                    touch_attachment_path(thread_ws, upload_rel)
+                except Exception:
+                    pass
+                record = {
+                    "name": str(item.get("name") or clean_rel.rsplit("/", 1)[-1]),
+                    "source_rel_path": clean_rel,
+                    "upload_rel_path": upload_rel,
+                    "size": _safe_int(item.get("size"), 0),
+                    "mtime": _safe_float(item.get("mtime"), 0.0),
+                    "fetched_at": _safe_float(item.get("fetched_at"), 0.0),
+                }
+                return {
+                    "ok": True,
+                    "reused": True,
+                    "cached_on_cloud": True,
+                    "thread_id": thread_id,
+                    **record,
+                    "file": record,
+                }
+
+        ws_connected, can_read = self._host_file_rpc_state(hid, host)
+        if not ws_connected:
+            raise RuntimeError("本机电脑当前未连接（可能休眠或离线），请确认本机守护在线后重试")
+        if not can_read:
+            result = _agent_upgrade_result()
+            result.update(thread_id=thread_id, host_id=hid)
+            return result
+
+        source_mtime: float | None = None
+        try:
+            with PCFetchWriter(thread_ws, clean_rel, db=self.db) as writer:
+                offset = 0
+                while True:
+                    if offset > MAX_PC_FETCH_FILE_BYTES:
+                        raise ValueError("单文件超过 20 MiB 上限")
+                    reply = await self.send_agent_rpc(
+                        hid,
+                        {
+                            "type": "rpc_read_file_chunk",
+                            "workspace_dir": clean_ws,
+                            "rel_path": clean_rel,
+                            "offset": offset,
+                            "length": PC_FETCH_CHUNK_BYTES,
+                            "max_bytes": MAX_PC_FETCH_FILE_BYTES,
+                        },
+                        timeout=PC_FETCH_CHUNK_TIMEOUT,
+                    )
+                    if not isinstance(reply, dict):
+                        raise RuntimeError("本机文件读取响应无效")
+                    if _rpc_reply_failed(reply):
+                        if _is_agent_upgrade_reply(reply):
+                            raise _AgentUpgradeNeeded()
+                        raise RuntimeError(str(reply.get("error") or reply.get("message") or "本机读取文件失败"))
+                    total_size = reply.get("total_size")
+                    if total_size is not None and _safe_int(total_size, 0) > MAX_PC_FETCH_FILE_BYTES:
+                        raise ValueError("单文件超过 20 MiB 上限")
+                    if source_mtime is None and reply.get("mtime") is not None:
+                        source_mtime = _safe_float(reply.get("mtime"), 0.0)
+                    chunk = _decode_rpc_chunk(reply)
+                    if chunk:
+                        writer.write_chunk(chunk)
+                    chunk_len = len(chunk)
+                    explicit_eof = reply.get("eof")
+                    if explicit_eof is None and "done" in reply:
+                        explicit_eof = reply.get("done")
+                    if explicit_eof is not None:
+                        is_eof = bool(explicit_eof)
+                    else:
+                        is_eof = chunk_len == 0 or chunk_len < PC_FETCH_CHUNK_BYTES
+                    next_offset = reply.get("next_offset")
+                    if next_offset is not None:
+                        new_offset = _safe_int(next_offset, offset + chunk_len)
+                    else:
+                        new_offset = offset + chunk_len
+                    if new_offset < offset:
+                        raise RuntimeError("本机文件分块偏移异常")
+                    if new_offset == offset and chunk_len == 0:
+                        is_eof = True
+                    offset = new_offset
+                    if is_eof or chunk_len == 0:
+                        break
+                    if offset > MAX_PC_FETCH_FILE_BYTES:
+                        raise ValueError("单文件超过 20 MiB 上限")
+        except _AgentUpgradeNeeded:
+            result = _agent_upgrade_result()
+            result.update(thread_id=thread_id, host_id=hid)
+            return result
+
+        info = writer.result or {}
+        record = {
+            "name": str(info.get("name") or clean_rel.rsplit("/", 1)[-1]),
+            "source_rel_path": clean_rel,
+            "upload_rel_path": str(info.get("rel_path") or ""),
+            "size": _safe_int(info.get("size"), 0),
+            "mtime": float(source_mtime if source_mtime is not None else _safe_float(info.get("mtime"), 0.0)),
+            "fetched_at": _safe_float(info.get("fetched_at"), time.time()),
+        }
+
+        # 合并更新胶囊拉取清单；覆盖同名旧记录时清理旧缓存子目录。
+        with self.db._lock, self.db._connect() as conn:
+            cap_row = conn.execute(
+                "SELECT pulled_files_json FROM pc_imported_capsules WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+        old_pulled = _parse_json_list(cap_row["pulled_files_json"]) if cap_row else []
+        kept: list[dict[str, Any]] = []
+        old_folders: list[str] = []
+        for item in old_pulled:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("source_rel_path") or "") == clean_rel:
+                old_path = str(item.get("upload_rel_path") or "")
+                if old_path and old_path != record["upload_rel_path"]:
+                    old_folders.append(old_path)
+                continue
+            kept.append(item)
+        kept.append(record)
+        with self.db._lock:
+            self._db_before_write()
+            with self.db._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE pc_imported_capsules
+                    SET pulled_files_json = ?,
+                        host_id = CASE WHEN ? != '' THEN ? ELSE host_id END
+                    WHERE thread_id = ?
+                    """,
+                    (json.dumps(kept, ensure_ascii=False), hid, hid, thread_id),
+                )
+            self._db_after_write()
+        for old_path in dict.fromkeys(old_folders):
+            if old_path != record["upload_rel_path"]:
+                _remove_cached_upload_folder(thread_ws, old_path)
+
+        return {
+            "ok": True,
+            "reused": False,
+            "cached_on_cloud": True,
+            "thread_id": thread_id,
+            **record,
+            "file": record,
+        }
 
     def delete_session(self, session_id: str) -> bool:
         self._active_buffers.pop(session_id, None)
@@ -692,6 +1778,7 @@ class PCBridgeManager:
         resume_pending: bool = False,
         takeover_info: dict[str, Any] | None = None,
         start_turn: bool = True,
+        attachments: list | None = None,
     ) -> dict[str, Any]:
         detail = self.get_session_detail(session_id)
         if not detail:
@@ -718,8 +1805,32 @@ class PCBridgeManager:
             preferred_effort=effort,
             preferred_exit=exit_id,
             permission_mode=permission_mode,
+            title_source='imported',
         )
         tid = thread["id"]
+
+        # 读取源会话胶囊快照并做二次净化；老客户端引用清单为空时回退从消息中提取。
+        with self.db._lock, self.db._connect() as conn:
+            cap_row = conn.execute(
+                "SELECT host_label, workspace_dir, artifacts_json, referenced_files_json, "
+                "artifacts_omitted FROM pc_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        src_ws = str((cap_row["workspace_dir"] if cap_row else "") or sess.get("workspace_dir") or "")
+        stored_arts = _parse_json_list(cap_row["artifacts_json"]) if cap_row else []
+        capsule_artifacts, extra_omitted = sanitize_artifacts(stored_arts)
+        capsule_omitted = (_safe_int(cap_row["artifacts_omitted"], 0) if cap_row else 0) + extra_omitted
+        stored_refs = _parse_json_list(cap_row["referenced_files_json"]) if cap_row else []
+        capsule_refs = sanitize_referenced_files(stored_refs, src_ws) if stored_refs else []
+        if not capsule_refs:
+            exclude_names = {
+                str(item.get("name") or "").lower()
+                for item in capsule_artifacts if isinstance(item, dict)
+            }
+            capsule_refs = extract_referenced_files(msgs, src_ws, exclude_names)
+        capsule_host_label = str((cap_row["host_label"] if cap_row else "") or sess.get("host_label") or "")
+        capsule_artifacts_json = json.dumps(capsule_artifacts, ensure_ascii=False)
+        capsule_refs_json = json.dumps(capsule_refs, ensure_ascii=False)
 
         # 剥离末尾纯空占位助手消息（无正文、无工具轨迹、无报错），避免在云端留下空白卡片
         raw_slice = [dict(m) for m in msgs[-40:]]
@@ -783,6 +1894,35 @@ class PCBridgeManager:
                     "UPDATE pc_sessions SET imported_thread_id = ? WHERE id = ?",
                     (tid, session_id),
                 )
+                conn.execute(
+                    """
+                    INSERT INTO pc_imported_capsules (
+                        thread_id, pc_session_id, host_id, host_label, source_workspace_dir,
+                        artifacts_json, referenced_files_json, artifacts_omitted,
+                        pulled_files_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)
+                    ON CONFLICT(thread_id) DO UPDATE SET
+                        pc_session_id = excluded.pc_session_id,
+                        host_id = excluded.host_id,
+                        host_label = excluded.host_label,
+                        source_workspace_dir = excluded.source_workspace_dir,
+                        artifacts_json = excluded.artifacts_json,
+                        referenced_files_json = excluded.referenced_files_json,
+                        artifacts_omitted = excluded.artifacts_omitted,
+                        created_at = excluded.created_at
+                    """,
+                    (
+                        tid,
+                        session_id,
+                        str(sess.get("host_id") or ""),
+                        capsule_host_label,
+                        src_ws,
+                        capsule_artifacts_json,
+                        capsule_refs_json,
+                        int(capsule_omitted),
+                        time.time(),
+                    ),
+                )
             self._db_after_write()
         self._bump_session(session_id)
 
@@ -814,6 +1954,10 @@ class PCBridgeManager:
 
         started = None
         if start_turn and self.runner is not None:
+            if not clean_text and attachments and not resume_plan:
+                # 无文本但带手动选择附件时补默认提示词，以承载附件并启动云端轮次。
+                clean_text = DEFAULT_HANDOFF_ATTACHMENT_TEXT
+                handoff_action = "sent"
             if clean_text:
                 started = await self.runner.start_turn(
                     thread_id=tid,
@@ -824,6 +1968,7 @@ class PCBridgeManager:
                     exit_choice=exit_id,
                     permission_mode=permission_mode,
                     workspace_dir=target_ws,
+                    attachments=attachments,
                 )
             elif resume_plan:
                 started = await self.runner.start_turn(
@@ -836,6 +1981,7 @@ class PCBridgeManager:
                     permission_mode=permission_mode,
                     workspace_dir=target_ws,
                     reuse_user=resume_plan.get("user_msg") if resume_plan["mode"] == "reuse_user" else None,
+                    attachments=attachments,
                 )
 
         return {
@@ -888,6 +2034,7 @@ class PCBridgeManager:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending_rpcs[req_id] = fut
+        self._pending_rpc_hosts[req_id] = str(host_id)
         try:
             await ws.send_json({**payload, "req_id": req_id})
             return await asyncio.wait_for(fut, timeout=timeout)
@@ -895,6 +2042,7 @@ class PCBridgeManager:
             raise RuntimeError("等待本机守护响应超时") from te
         finally:
             self._pending_rpcs.pop(req_id, None)
+            self._pending_rpc_hosts.pop(req_id, None)
 
     async def unlock_mode_b(self, host_id: str, pin: str, ttl_minutes: int = 60) -> dict[str, Any]:
         ttl = max(5, min(int(ttl_minutes or 60), 480))
@@ -1291,6 +2439,10 @@ class PCBridgeManager:
 
                 elif mtype == "rpc_reply":
                     req_id = str(msg.get("req_id") or "")
+                    target_host = self._pending_rpc_hosts.get(req_id) or ""
+                    # 只接受当前连接主机与目标 host_id 一致的响应，防止跨主机窜包。
+                    if not target_host or not bound_host_id or target_host != bound_host_id:
+                        continue
                     fut = self._pending_rpcs.get(req_id)
                     if fut and not fut.done():
                         fut.set_result(msg)

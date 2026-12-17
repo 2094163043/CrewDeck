@@ -30,7 +30,7 @@ def hub(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client, db, runner, pc
     db.close()
@@ -76,7 +76,7 @@ def test_slim_subagent_run_and_message_immutability():
         'model': 'gpt-5',
         'effort': 'high',
         'permission_mode': 'auto',
-        'exit_id': 'direct',
+        'exit_id': 'cloud_sg',
         'status': 'done',
         'round_index': 2,
         'max_rounds': 3,
@@ -245,16 +245,15 @@ def test_slim_trims_subagent_runs_while_drilldown_endpoints_stay_full(hub):
     subagents_run = next(r for r in client.get(f'/api/threads/{tid}/messages/{mid}/subagents').json()['runs'] if r['id'] == run['id'])
     trace_run = next(r for r in client.get(f'/api/threads/{tid}/messages/{mid}/trace').json()['subagent_runs'] if r['id'] == run['id'])
     detail_run = client.get(f'/api/subagents/runs/{run["id"]}').json()['run']
-    assert subagents_run['task'] == long_task
-    assert trace_run['task'] == long_task[:160]
-    assert detail_run['task'] == long_task
-    full_sm = detail_run['stage_metrics']
-    assert len(full_sm['api_steps']) == 40
-    assert len(full_sm['phases']['tools']['steps']) == 30
-    assert len(full_sm['steps']) == 25
-    assert len(full_sm['tool_calls']) == 20
-    assert full_sm['pricing']['source'] == 'catalog'
-    assert len(full_sm['events']) == 20
+    for full_item in (subagents_run, trace_run, detail_run):
+        assert full_item['task'] == long_task
+        full_sm = full_item['stage_metrics']
+        assert len(full_sm['api_steps']) == 40
+        assert len(full_sm['phases']['tools']['steps']) == 30
+        assert len(full_sm['steps']) == 25
+        assert len(full_sm['tool_calls']) == 20
+        assert full_sm['pricing']['source'] == 'catalog'
+        assert len(full_sm['events']) == 20
 
 
 def test_detail_payload_cache_hit_and_invalidation(hub, monkeypatch):
@@ -278,18 +277,18 @@ def test_detail_payload_cache_hit_and_invalidation(hub, monkeypatch):
     # 首次冷请求：查库并填充缓存
     first = client.get(url).json()
     ver1 = first['version']
-    assert ver1 and page_calls == 2
+    assert ver1 and page_calls == 1
     assert first['messages'][-1]['content'] == '首版回复'
 
     # 无 known_version 的二次冷请求：直接命中 detail_payloads，不重复查 db.message_page
     second = client.get(url).json()
-    assert page_calls == 2
+    assert page_calls == 1
     assert second['version'] == ver1
     assert second['messages'][-1]['content'] == '首版回复'
 
     # 携带过期/不同 known_version 同样命中 detail_payloads
     stale_known = client.get(f'{url}&known_version=stale-ver').json()
-    assert page_calls == 2
+    assert page_calls == 1
     assert stale_known['version'] == ver1
     assert not stale_known.get('unchanged')
 
@@ -298,23 +297,23 @@ def test_detail_payload_cache_hit_and_invalidation(hub, monkeypatch):
         snap = ws.receive_json()
         assert snap['type'] == 'snapshot' and snap['version'] == ver1
         assert snap['messages'][-1]['content'] == '首版回复'
-    assert page_calls == 2
+    assert page_calls == 1
 
     # 携带相同 known_version 仍返回轻量 unchanged
     unchanged = client.get(f'{url}&known_version={ver1}').json()
     assert unchanged == {'unchanged': True, 'version': ver1}
-    assert page_calls == 2
+    assert page_calls == 1
 
     # 同进程消息更新后立即失效，重建缓存并返回最新正文
     db.update_message(mid, content='同进程更新回复')
     updated = client.get(url).json()
-    assert page_calls == 4
+    assert page_calls == 2
     assert updated['version'] != ver1
     assert updated['messages'][-1]['content'] == '同进程更新回复'
 
     # 再次冷请求命中更新后的缓存
     updated_hit = client.get(url).json()
-    assert page_calls == 4
+    assert page_calls == 2
     assert updated_hit['version'] == updated['version']
 
     # 外部独立连接直接写 SQLite（模拟跨进程写入）后立即失效
@@ -325,16 +324,16 @@ def test_detail_payload_cache_hit_and_invalidation(hub, monkeypatch):
     finally:
         ext.close()
     cross = client.get(url).json()
-    assert page_calls == 6
+    assert page_calls == 3
     assert cross['version'] != updated['version']
     assert cross['messages'][-1]['content'] == '跨进程写入回复'
 
     # 存在 streaming 消息时不得缓存，避免后续读到过期流式态
     stream_id = db.add_message(tid, 'assistant', '流式输出-1', status='streaming')['id']
     s1 = client.get(url).json()
-    assert 'version' not in s1 and page_calls == 7
+    assert 'version' not in s1 and page_calls == 4
     s2 = client.get(url).json()
-    assert 'version' not in s2 and page_calls == 8
+    assert 'version' not in s2 and page_calls == 5
     db.update_message(stream_id, content='流式结束', status='done')
 
 
@@ -357,28 +356,28 @@ def test_unread_done_peek_cache_and_mark_read_invalidation(hub, monkeypatch):
 
     # peek=1 首次读取保持 unread_done=1 并写入缓存
     p1 = client.get(f'/api/threads/{tid}?page=1&slim=1&peek=1').json()
-    assert page_calls == 2
+    assert page_calls == 1
     assert p1['thread']['unread_done'] == 1
     ver_unread = p1['version']
     assert ver_unread
 
     # peek=1 再次无 known_version 读取命中 detail_payloads，不重复查库，仍为未读
     p2 = client.get(f'/api/threads/{tid}?page=1&slim=1&peek=1').json()
-    assert page_calls == 2
+    assert page_calls == 1
     assert p2['version'] == ver_unread
     assert p2['thread']['unread_done'] == 1
     assert db.get_thread(tid)['unread_done'] == 1
 
     # peek=0（用户实际打开会话）必须穿透缓存、标记已读并返回已读态
     opened = client.get(f'/api/threads/{tid}?page=1&slim=1&peek=0').json()
-    assert page_calls == 4
+    assert page_calls == 2
     assert opened['thread']['unread_done'] == 0
     assert opened['version'] != ver_unread
     assert db.get_thread(tid)['unread_done'] == 0
 
     # 已读后的无 known_version 再次 peek=0 读取可安全命中最新已读缓存
     opened_again = client.get(f'/api/threads/{tid}?page=1&slim=1&peek=0').json()
-    assert page_calls == 4
+    assert page_calls == 2
     assert opened_again['thread']['unread_done'] == 0
     assert opened_again['version'] == opened['version']
 
@@ -404,18 +403,18 @@ def test_detail_payload_cache_lru_eviction_bound(hub, monkeypatch):
     # 先访问 0..63 填满 64 条缓存
     for tid in tids[:64]:
         assert client.get(f'/api/threads/{tid}?page=1&slim=1').status_code == 200
-    assert page_calls[tids[0]] == 2 and page_calls[tids[1]] == 2
+    assert page_calls[tids[0]] == 1 and page_calls[tids[1]] == 1
 
     # 重新访问 tid[0] 使其移至 LRU 末尾（变热），随后写入 tid[64] 应淘汰 tid[1] 而保留 tid[0]
     assert client.get(f'/api/threads/{tids[0]}?page=1&slim=1').status_code == 200
-    assert page_calls[tids[0]] == 2
+    assert page_calls[tids[0]] == 1
 
     assert client.get(f'/api/threads/{tids[64]}?page=1&slim=1').status_code == 200
     assert client.get(f'/api/threads/{tids[65]}?page=1&slim=1').status_code == 200
 
     # tid[0] 仍在缓存内，tid[1] 已被 LRU 淘汰需重新查库
     assert client.get(f'/api/threads/{tids[0]}?page=1&slim=1').status_code == 200
-    assert page_calls[tids[0]] == 2
+    assert page_calls[tids[0]] == 1
 
     assert client.get(f'/api/threads/{tids[1]}?page=1&slim=1').status_code == 200
-    assert page_calls[tids[1]] == 4
+    assert page_calls[tids[1]] == 2

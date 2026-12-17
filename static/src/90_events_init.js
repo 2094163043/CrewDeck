@@ -142,7 +142,7 @@
       }
       replaceEngines(res.engines);
     }
-    if(clearUsage)clearUsageSnapshot();
+    if(clearUsage)invalidateUsageSnapshot();
     syncControlsUI();
     // 后台刷新时保留用户当前查看的角色页签，避免子代理操作被跳回主模型。
     if(modelMenu && modelMenu.snapshot!==modelMenuSnapshot(modelMenu.engId))openModelSheet(modelMenu.engId, false, modelMenu.tab || "main");
@@ -338,7 +338,23 @@
     }
   }
 
+  let usageQuotasRefreshedTimer = null;
   function handleUsageEvent(msg) {
+    // 后端 SWR 冷启动/单飞刷新完成后推送的最新配额事件：弹窗打开时节流静默补齐。
+    if (msg.type === 'usage_quotas_refreshed') {
+      state.usageStale = true;
+      const manualRefreshing = usageFeedback?.phase === 'busy' || Boolean(usageLoad?.force);
+      if (usageVisible() && !manualRefreshing) {
+        if (usageQuotasRefreshedTimer && typeof clearTimeout === 'function') clearTimeout(usageQuotasRefreshedTimer);
+        usageQuotasRefreshedTimer = setTimeout(() => {
+          usageQuotasRefreshedTimer = null;
+          if (!usageVisible()) return;
+          if (usageFeedback?.phase === 'busy' || usageLoad?.force) return;
+          void refreshUsageView(false, false, false);
+        }, 600);
+      }
+      return true;
+    }
     if (msg.type !== 'usage_updated') return false;
     state.usageStale = true;
     if (usageVisible() || state.uiPrefs.drawer_open) void refreshUsageView(false);
@@ -776,7 +792,7 @@
       const errBox = $('authFormErr');
       const saveBtn = $('authSaveBtn');
       if (errBox) errBox.hidden = true;
-      const username = $('authUserInp') ? $('authUserInp').value.trim() : (state.authInfo?.username || 'admin');
+      const username = $('authUserInp') ? $('authUserInp').value.trim() : (state.authInfo?.username || '');
       const currentPassword = $('curPassInp') ? $('curPassInp').value : '';
       const newPassword = $('passInp') ? $('passInp').value : '';
       // 已设密码时必须校验当前密码，缺失则拦截并返回 false。
@@ -838,7 +854,7 @@
       state.glmConfig = res.glm_config;
       if (res.engine_accounts) state.engineAccounts = res.engine_accounts;
       replaceEngines(res.engines || state.engines);
-      clearUsageSnapshot();
+      invalidateUsageSnapshot();
       syncControlsUI();
       openSettingsSheet('auth');
       refreshOverview();
@@ -853,7 +869,7 @@
       state.kimiConfig = res.kimi_config;
       if (res.engine_accounts) state.engineAccounts = res.engine_accounts;
       replaceEngines(res.engines || state.engines);
-      clearUsageSnapshot();
+      invalidateUsageSnapshot();
       syncControlsUI();
       openSettingsSheet('auth');
       refreshOverview();
@@ -904,6 +920,72 @@
     return Boolean(list && Array.from(list.children).some(node => node.tagName === 'BUTTON'));
   }
 
+  // 操作按钮的即时态与完成态：保存原内容，完成态短暂展示后淡回，失败态保留到下次重试。
+  const operationButtonOriginals = new WeakMap();
+  const operationButtonTimers = new WeakMap();
+  const feedbackSpinner = '<span class="mc-feedback-spin" aria-hidden="true"></span>';
+
+  function rememberOperationButton(button, idleHtml) {
+    if (!button || operationButtonOriginals.has(button)) return;
+    operationButtonOriginals.set(button, {
+      html: idleHtml === undefined ? button.innerHTML : idleHtml,
+      title: button.getAttribute('title'), ariaLabel: button.getAttribute('aria-label'),
+    });
+  }
+
+  function resetOperationButton(button) {
+    if (!button) return;
+    const timer = operationButtonTimers.get(button);
+    if (timer) clearTimeout(timer);
+    operationButtonTimers.delete(button);
+    const original = operationButtonOriginals.get(button);
+    if (original) {
+      button.innerHTML = original.html;
+      if (original.title == null) button.removeAttribute('title'); else button.setAttribute('title', original.title);
+      if (original.ariaLabel == null) button.removeAttribute('aria-label'); else button.setAttribute('aria-label', original.ariaLabel);
+      operationButtonOriginals.delete(button);
+    }
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    button.classList.remove('is-feedback-ok', 'is-feedback-error', 'mc-feedback-swap');
+  }
+
+  function setOperationBusy(button, text, idleHtml) {
+    if (!button) return;
+    rememberOperationButton(button, idleHtml);
+    const timer = operationButtonTimers.get(button);
+    if (timer) clearTimeout(timer);
+    operationButtonTimers.delete(button);
+    button.classList.remove('is-feedback-ok', 'is-feedback-error', 'mc-feedback-swap');
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    button.innerHTML = feedbackSpinner + escapeHtml(text);
+  }
+
+  function setOperationResult(button, text, ok, restoreMs = 1200) {
+    if (!button) return;
+    rememberOperationButton(button);
+    const timer = operationButtonTimers.get(button);
+    if (timer) clearTimeout(timer);
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    button.classList.remove('is-feedback-ok', 'is-feedback-error', 'mc-feedback-swap');
+    button.classList.add(ok ? 'is-feedback-ok' : 'is-feedback-error');
+    button.innerHTML = escapeHtml(text);
+    button.title = text;
+    button.setAttribute('aria-label', text);
+    if (!ok || !button.isConnected) return;
+    const swap = window.setTimeout(() => button.classList.add('mc-feedback-swap'), Math.max(0, restoreMs - 110));
+    operationButtonTimers.set(button, swap);
+    window.setTimeout(() => {
+      if (operationButtonTimers.get(button) !== swap) return;
+      resetOperationButton(button);
+      // 文案已淡出，恢复时再用一次独立透明度动画淡入，避免原生按钮没有 opacity 过渡而硬跳。
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+      if (!reduced) button.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 110, easing: 'ease-out' });
+    }, restoreMs);
+  }
+
   // 统一刷新入口：保留输入草稿，限时检查更新，再交给浏览器或测试钩子重载。
   function reloadWorkbenchApp() {
     if (window.__tailaiReloading === true) return;
@@ -912,19 +994,51 @@
       window.__tailaiReloading = true;
       const refreshButtons = [$('topRefreshBtn'), $('sideRefreshBtn')].filter(Boolean);
       for (const button of refreshButtons) {
+        rememberOperationButton(button);
         button.classList.add('is-spinning');
         button.setAttribute('aria-busy', 'true');
+        button.setAttribute('aria-label', '刷新中…');
+        button.title = '刷新中…';
         button.disabled = true;
       }
       flushReloadDraft();
-      // 更新检查最多等待 1.2 秒，网络异常或浏览器不支持时也继续重载。
+      try {
+        if (typeof sessionStorage !== 'undefined') {
+          const cd = Number(window.__tailaiSwCooldownMs);
+          const ms = Number.isFinite(cd) && cd >= 0 ? cd : 600000;
+          sessionStorage.setItem('tailai_sw_cooldown_until_v1', String(Date.now() + ms));
+        }
+      } catch (_) {}
+      // 更新检查与激活最多等待 1.5 秒，网络异常或浏览器不支持时也继续重载。
       const checkServiceWorkerUpdate = async () => {
         try {
           const registration = await navigator.serviceWorker?.getRegistration?.();
-          await registration?.update?.();
+          const activateWaiting = async (worker) => {
+            if (worker?.state !== 'installed') return;
+            const controllerChanged = new Promise(resolve => {
+              const onChange = () => {
+                clearTimeout(timer);
+                navigator.serviceWorker.removeEventListener?.('controllerchange', onChange);
+                resolve();
+              };
+              const timer = setTimeout(() => {
+                navigator.serviceWorker.removeEventListener?.('controllerchange', onChange);
+                resolve();
+              }, 1500);
+              navigator.serviceWorker.addEventListener?.('controllerchange', onChange);
+            });
+            worker.postMessage({type: 'SKIP_WAITING'});
+            await controllerChanged;
+          };
+          if (registration?.waiting?.state === 'installed') await activateWaiting(registration.waiting);
+          else {
+            await registration?.update?.();
+            if (registration?.waiting?.state === 'installed') await activateWaiting(registration.waiting);
+            else if (registration?.installing?.state === 'installed') await activateWaiting(registration.installing);
+          }
         } catch (_) {}
       };
-      await Promise.race([checkServiceWorkerUpdate(), new Promise(resolve => setTimeout(resolve, 1200))]);
+      await Promise.race([checkServiceWorkerUpdate(), new Promise(resolve => setTimeout(resolve, 1500))]);
       const resetRefreshButtons = () => {
         window.__tailaiReloading = false;
         for (const button of refreshButtons) {
@@ -936,9 +1050,18 @@
       // 自动化测试可拦截重载，核验草稿、按钮反馈与更新检查流程。
       if (typeof window.__tailaiReloadHook === 'function') {
         resetRefreshButtons();
+        for (const button of refreshButtons) setOperationResult(button, '已刷新 ✓', true, 1200);
         window.__tailaiReloadHook();
         return;
       }
+      // 实际用户路径也先展示完成态再重载；保持重载锁，避免等待反馈期间重复触发。
+      for (const button of refreshButtons) {
+        button.classList.remove('is-spinning');
+        button.removeAttribute('aria-busy');
+      }
+      for (const button of refreshButtons) setOperationResult(button, '已刷新 ✓', true, 1200);
+      await new Promise(resolve => window.setTimeout(resolve, 700));
+      window.__tailaiReloading = false;
       window.location.reload();
     };
     const settingsOpen = !$('sheetOverlay')?.hidden && document.querySelector('.sheet-panel.is-settings');
@@ -979,18 +1102,113 @@
     }
   }
 
-  // 安全 Web 更新协调器：只提示，流式/输入法/编辑中不刷新；刷新前再次 flush。
+  // 安全 Web 更新协调器：同版资源静默接管，高频构建期按冷却窗口合并提示，刷新前再次 flush。
   function installSafeWebUpdater(initialRegistration) {
-    if (!('serviceWorker' in navigator) || window.__tailaiSafeWebUpdaterReady) return;
+    if (!('serviceWorker' in navigator)) return;
+    // register() 与 init 兜底可能先后调用：全局监听只绑定一次，但新 registration 仍须 watch。
+    if (window.__tailaiSafeWebUpdaterReady) {
+      if (initialRegistration) window.__tailaiWatchSafeWebUpdater?.(initialRegistration);
+      return;
+    }
     window.__tailaiSafeWebUpdaterReady = true;
-    let registration = null, waiting = null, bar = null, disposed = false, uncontrolledFallbackTimer = 0;
-    const composing = () => Boolean(window.__tailaiComposerComposing)
-      || Array.from(document.querySelectorAll('input,textarea,[contenteditable="true"]')).some(el => el === document.activeElement);
-    const streaming = () => Boolean(typeof state !== 'undefined' && state && (
-      state.messages?.some(m => m.status === 'streaming')
-      || state.activeThread?.running || state.activePcSession?.running
-      || state.pendingNewThreads?.size));
-    const busy = () => composing() || streaming();
+    const COOLDOWN_KEY = 'tailai_sw_cooldown_until_v1';
+    const MAX_COOLDOWN_CAP_MS = 3600000;
+    const nowMs = () => (typeof window.__tailaiSwNow === 'function' ? Number(window.__tailaiSwNow()) : Date.now());
+    const reloadCooldownMs = () => {
+      const v = Number(window.__tailaiSwCooldownMs);
+      return Number.isFinite(v) && v >= 0 ? v : 600000;
+    };
+    const snoozeCooldownMs = () => {
+      const v = Number(window.__tailaiSwSnoozeMs);
+      return Number.isFinite(v) && v >= 0 ? v : 900000;
+    };
+    const pollIntervalMs = Math.max(15000, Number(window.__tailaiSwPollMs) || 300000);
+    let registration = null, waiting = null, dismissedWorker = null, bar = null, disposed = false;
+    let cooldownUntil = 0, cooldownTimer = null, lastUpdateCheckAt = nowMs();
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const saved = Number(sessionStorage.getItem(COOLDOWN_KEY));
+        const now = nowMs();
+        if (Number.isFinite(saved) && saved > now && saved - now <= MAX_COOLDOWN_CAP_MS) cooldownUntil = saved;
+        else if (saved) sessionStorage.removeItem(COOLDOWN_KEY);
+      }
+    } catch (_) {}
+    const clearCooldownTimer = () => {
+      if (cooldownTimer !== null && typeof clearTimeout === 'function') clearTimeout(cooldownTimer);
+      cooldownTimer = null;
+    };
+    const setCooldown = (durationMs) => {
+      if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+      const targetUntil = Math.min(nowMs() + durationMs, nowMs() + MAX_COOLDOWN_CAP_MS);
+      if (targetUntil > cooldownUntil) cooldownUntil = targetUntil;
+      try {
+        if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(COOLDOWN_KEY, String(cooldownUntil));
+      } catch (_) {}
+    };
+    const cooldownRemainingMs = () => Math.max(0, cooldownUntil - nowMs());
+    const observedWorkers = new WeakSet();
+    const autoActivatedWorkers = new WeakSet();
+    const workerShellCache = new WeakMap();
+    let pageShellPromise = null;
+    const readAssetHash = (selector, attr) => {
+      if (typeof document?.querySelector !== 'function') return '';
+      const raw = String(document.querySelector(selector)?.getAttribute?.(attr) || '');
+      return /[?&]v=([0-9a-f]{8,})/i.exec(raw)?.[1] || '';
+    };
+    const canCompareShell = () => Boolean(
+      (typeof window.__tailaiPageShellKey === 'string' && window.__tailaiPageShellKey)
+      || readAssetHash('script[src*="/static/app.js?v="]', 'src')
+    );
+    // 计算当前页面已加载的 JS/CSS 组合哈希（与 build_app_js.mjs 生成的 tailai-shell-<hash> 口径一致）。
+    const getPageShellKey = () => {
+      if (typeof window.__tailaiPageShellKey === 'string' && window.__tailaiPageShellKey) {
+        return Promise.resolve(window.__tailaiPageShellKey);
+      }
+      const jsHash = readAssetHash('script[src*="/static/app.js?v="]', 'src');
+      const cssHash = readAssetHash('link[href*="/static/app.css?v="]', 'href');
+      if (!jsHash || !cssHash || typeof crypto?.subtle?.digest !== 'function' || typeof TextEncoder !== 'function') {
+        return Promise.resolve('');
+      }
+      if (!pageShellPromise) {
+        pageShellPromise = crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${jsHash}:${cssHash}`))
+          .then(buf => 'tailai-shell-' + Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 10))
+          .catch(() => '');
+      }
+      return pageShellPromise;
+    };
+    const getWorkerShellKey = (worker) => {
+      if (!worker || typeof worker.postMessage !== 'function') return Promise.resolve('');
+      if (typeof worker.shellKey === 'string' && worker.shellKey) return Promise.resolve(worker.shellKey);
+      if (workerShellCache.has(worker)) return workerShellCache.get(worker);
+      if (typeof MessageChannel !== 'function') return Promise.resolve('');
+      const job = new Promise(resolve => {
+        let settled = false;
+        const channel = new MessageChannel();
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          if (typeof clearTimeout === 'function') clearTimeout(timer);
+          try { channel.port1.onmessage = null; channel.port1.close?.(); } catch (_) {}
+          resolve(typeof val === 'string' ? val : '');
+        };
+        const timer = setTimeout(() => finish(''), 150);
+        channel.port1.onmessage = (ev) => finish(ev?.data?.shell || '');
+        try {
+          worker.postMessage({type: 'GET_SW_META'}, [channel.port2]);
+        } catch (_) {
+          finish('');
+        }
+      });
+      workerShellCache.set(worker, job);
+      return job;
+    };
+    const composing = () => Boolean(window.__tailaiComposerComposing);
+    const busy = () => composing() || Boolean(typeof state !== 'undefined' && state?.pendingNewThreads?.size);
+    const hideBar = () => {
+      bar?.remove();
+      bar = null;
+      waiting = null;
+    };
     const ensureBar = () => {
       if (bar?.isConnected) return bar;
       bar = document.createElement('div');
@@ -999,61 +1217,129 @@
       bar.style.cssText = 'position:fixed;right:16px;bottom:max(16px,env(safe-area-inset-bottom));z-index:9990;display:flex;align-items:center;gap:12px;padding:10px 14px;border:1px solid var(--line,#dbe2ea);border-radius:12px;background:var(--bg,#fff);color:var(--ink,#172033);box-shadow:0 8px 28px rgba(0,0,0,.16);font-size:13px';
       const text = document.createElement('span'); text.textContent = '发现新版本，点击无损刷新';
       const apply = document.createElement('button'); apply.type = 'button'; apply.textContent = '无损刷新';
+      apply.style.cssText = 'padding:5px 10px;border:1px solid var(--line,#dbe2ea);border-radius:7px;background:var(--accent,#2563eb);color:var(--accent-ink,#fff);font:inherit;cursor:pointer';
       const later = document.createElement('button'); later.type = 'button'; later.textContent = '稍后';
+      later.style.cssText = 'padding:5px 10px;border:1px solid var(--line,#dbe2ea);border-radius:7px;background:transparent;color:var(--ink,#172033);font:inherit;cursor:pointer';
       apply.addEventListener('click', () => {
-        if (busy()) { text.textContent = '正在输出或编辑，请空闲后再刷新'; return; }
+        if (busy()) { text.textContent = '正在输入法组合或提交新会话，请稍候再刷新'; return; }
         if (hasUnsentAttachments() && !window.confirm('还有未发送的内存附件，刷新后会丢失。请先发送、移除或暂存；仍要刷新吗？')) return;
+        if (apply.disabled) return;
+        apply.disabled = true; later.disabled = true; text.textContent = '刷新中…';
         flushReloadDraft();
-        const reload = () => { if (!disposed) window.location.reload(); };
-        let changed = false;
-        navigator.serviceWorker.addEventListener('controllerchange', () => { changed = true; reload(); }, {once: true});
-        if (waiting) waiting.postMessage({type: 'SKIP_WAITING'});
-        else registration?.active?.postMessage?.({type: 'SKIP_WAITING'});
-        setTimeout(() => { if (!changed) reload(); }, 1500);
+        setCooldown(reloadCooldownMs());
+        let reloaded = false;
+        const reload = () => {
+          if (reloaded || disposed) return;
+          reloaded = true;
+          window.location.reload();
+        };
+        // 始终优先使用最新 registration.waiting，避免 watch 缓存的旧 worker 已失效。
+        const target = (registration?.waiting?.state === 'installed' ? registration.waiting : null)
+          || (waiting?.state === 'installed' ? waiting : null);
+        if (!target) { reload(); return; }
+        navigator.serviceWorker.addEventListener('controllerchange', reload, {once: true});
+        try { target.postMessage({type: 'SKIP_WAITING'}); } catch (_) {}
+        setTimeout(reload, 1500);
       });
-      later.addEventListener('click', () => bar.remove());
+      later.addEventListener('click', () => {
+        if (apply.disabled) return;
+        dismissedWorker = waiting;
+        setCooldown(snoozeCooldownMs());
+        hideBar();
+        scheduleCooldownWake();
+      });
       bar.append(text, apply, later);
       document.body.appendChild(bar);
       return bar;
     };
-    const watch = (reg) => {
-      if (registration === reg) return;
-      registration = reg;
-      const showWhenWaiting = (worker) => {
-        if (worker.state !== 'installed') return;
-        waiting = worker;
-        ensureBar();
-        // 无主控页面没有旧 SW 可协调：仅在此场景设置一次 90 秒兜底。
-        if (!navigator.serviceWorker.controller && !uncontrolledFallbackTimer) {
-          uncontrolledFallbackTimer = setTimeout(() => {
-            uncontrolledFallbackTimer = 0;
-            const current = reg.waiting || worker;
-            if (!disposed && current?.state === 'installed') current.postMessage({type: 'SKIP_WAITING'});
-          }, 90000);
-        }
-      };
-      // 即使当前没有 installing/waiting，也必须持续监听后续 updatefound。
-      reg.addEventListener('updatefound', () => {
-        const worker = reg.installing;
-        if (worker) worker.addEventListener('statechange', () => showWhenWaiting(worker));
-      });
-      const candidate = reg.installing || reg.waiting;
-      if (!candidate) return;
-      if (candidate.state === 'installed') showWhenWaiting(candidate);
-      else candidate.addEventListener('statechange', () => showWhenWaiting(candidate));
+    const scheduleCooldownWake = () => {
+      const rem = cooldownRemainingMs();
+      if (rem <= 0 || cooldownTimer !== null || disposed) return;
+      cooldownTimer = setTimeout(() => {
+        cooldownTimer = null;
+        if (disposed || document.hidden) return;
+        const candidate = registration?.waiting;
+        if (candidate?.state === 'installed') showWhenWaiting(candidate);
+      }, rem);
     };
+    const presentOrDeferWaiting = (worker) => {
+      if (disposed || worker.state !== 'installed' || !navigator.serviceWorker.controller || worker === dismissedWorker) return;
+      if (cooldownRemainingMs() > 0) {
+        scheduleCooldownWake();
+        return;
+      }
+      clearCooldownTimer();
+      waiting = worker;
+      ensureBar();
+    };
+    const showWhenWaiting = (worker) => {
+      // 首次安装没有旧 controller，会自动 activating/activated，不能弹“更新”提示。
+      if (disposed || !worker || worker.state !== 'installed' || !navigator.serviceWorker.controller || worker === dismissedWorker) return;
+      if (!canCompareShell()) {
+        presentOrDeferWaiting(worker);
+        return;
+      }
+      Promise.all([getPageShellKey(), getWorkerShellKey(worker)]).then(([pageShell, workerShell]) => {
+        if (disposed || worker.state !== 'installed' || !navigator.serviceWorker.controller || worker === dismissedWorker) return;
+        // 原生 F5 或下拉刷新后页面已加载最新静态资源：直接静默激活同版 SW，避免重复弹提示。
+        if (pageShell && workerShell && pageShell === workerShell) {
+          hideBar();
+          if (!autoActivatedWorkers.has(worker)) {
+            autoActivatedWorkers.add(worker);
+            try { worker.postMessage({type: 'SKIP_WAITING'}); } catch (_) {}
+          }
+          return;
+        }
+        presentOrDeferWaiting(worker);
+      }).catch(() => presentOrDeferWaiting(worker));
+    };
+    const watchWorker = (worker) => {
+      if (!worker || observedWorkers.has(worker)) return;
+      observedWorkers.add(worker);
+      worker.addEventListener('statechange', () => {
+        if (['activating', 'activated', 'redundant'].includes(worker.state)) {
+          if (waiting === worker) hideBar();
+        } else showWhenWaiting(worker);
+      });
+      showWhenWaiting(worker);
+    };
+    const watch = (reg) => {
+      if (!reg) return;
+      if (registration !== reg) {
+        registration = reg;
+        reg.addEventListener('updatefound', () => watchWorker(reg.installing));
+      }
+      // 即使当前没有 installing/waiting，也必须持续监听后续 updatefound。
+      watchWorker(reg.waiting || reg.installing);
+    };
+    const checkRegistration = (allowNetworkUpdate) => {
+      navigator.serviceWorker.getRegistration?.().then(reg => {
+        if (reg?.waiting) { watch(reg); showWhenWaiting(reg.waiting); }
+        else {
+          hideBar();
+          if (allowNetworkUpdate) {
+            lastUpdateCheckAt = nowMs();
+            return reg?.update?.();
+          }
+        }
+      }).catch(() => {});
+    };
+    window.__tailaiWatchSafeWebUpdater = watch;
     if (initialRegistration) watch(initialRegistration);
-    navigator.serviceWorker.getRegistration?.().then(reg => { if (reg) watch(reg); }).catch(() => {});
+    navigator.serviceWorker.getRegistration?.().then(reg => watch(reg)).catch(() => {});
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      // 非用户主动刷新（如另一标签页激活）不强制重载，避免打断当前流式输出。
+      // 另一标签页激活时不强制重载，避免打断当前流式输出；只收起已失效提示。
+      hideBar();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      const due = nowMs() - lastUpdateCheckAt >= pollIntervalMs;
+      checkRegistration(due);
     });
     setInterval(() => {
       if (document.hidden) return;
-      navigator.serviceWorker.getRegistration?.().then(reg => {
-        if (reg?.waiting) watch(reg);
-        else reg?.update?.().catch(() => {});
-      }).catch(() => {});
-    }, 60000);
+      checkRegistration(true);
+    }, pollIntervalMs);
     window.__tailaiFlushReloadDraft = flushReloadDraft;
   }
 
@@ -1150,6 +1436,11 @@
         if (typeof handleImChannelsClick === 'function') void handleImChannelsClick(imBtn);
         return;
       }
+      const unbindImBtn = event.target.closest?.('[data-action="unbind-thread-im"]');
+      if (unbindImBtn && typeof unbindThreadImSource === 'function') {
+        void unbindThreadImSource(unbindImBtn.dataset.threadId);
+        return;
+      }
     });
     document.addEventListener('submit', event => {
       if (event.target?.matches?.('form[data-im-form]')) {
@@ -1160,8 +1451,10 @@
     document.addEventListener('keydown', event => {
       // 设置页存在未保存修改时由离开确认接管关闭流程，这里不停 IM 二维码轮询。
       if (event.key === 'Escape' && !$('sheetOverlay').hidden
-        && !(typeof hasSettingsDirtyChanges === 'function' && hasSettingsDirtyChanges())
-        && typeof stopImQrPolling === 'function') stopImQrPolling();
+        && !(typeof hasSettingsDirtyChanges === 'function' && hasSettingsDirtyChanges())) {
+        if (typeof stopImStatusPolling === 'function') stopImStatusPolling();
+        if (typeof stopImQrPolling === 'function') stopImQrPolling();
+      }
     }, true);
     document.addEventListener('click', event => {
       const button = event.target.closest?.('[data-drawer-tool], [data-cowork-open], [data-open-ext-hub]');
@@ -1316,6 +1609,7 @@
       // 统一清理预览计时器与 IM 轮询，交由关闭守卫决定是否真正关闭。
       const cleanup = () => {
         window.CoworkPreviewBoard?.stopPreviewTimer?.();
+        if (typeof stopImStatusPolling === 'function') stopImStatusPolling();
         if (typeof stopImQrPolling === 'function') stopImQrPolling();
       };
       if (typeof requestCloseSheet === 'function') requestCloseSheet(cleanup);
@@ -1325,6 +1619,7 @@
       if (e.target === $('sheetOverlay')) {
         const cleanup = () => {
           window.CoworkPreviewBoard?.stopPreviewTimer?.();
+          if (typeof stopImStatusPolling === 'function') stopImStatusPolling();
           if (typeof stopImQrPolling === 'function') stopImQrPolling();
         };
         if (typeof requestCloseSheet === 'function') requestCloseSheet(cleanup);
@@ -1833,23 +2128,32 @@
         return;
       }
 
-      // WorkBuddy 手动领取 100 积分（主卡与分账号子卡共用，可选 account 参数）
+      // 领取或切换后按逻辑引擎刷新主卡与各号配额，双站状态互不串用。
+      const refreshWbCheckin = async (engine, acct, res) => {
+        if (!acct && state.usageCache && Array.isArray(state.usageCache.quotas)) {
+          const wbCard = state.usageCache.quotas.find((x) => x.engine === engine);
+          if (wbCard && res.checkin) wbCard.checkin = res.checkin;
+        }
+        await refreshUsageView(true);
+        if (typeof loadEngineAccountQuotas === 'function' && state.accountQuotas?.[engine]) {
+          await loadEngineAccountQuotas(engine, true);
+        }
+      };
+
+      // WorkBuddy 双站手动领取积分（主卡与分账号子卡共用，可选 account 参数）
       const wbClaim = e.target.closest('#wbClaimNowBtn,[data-wb-claim-acct]');
       if (wbClaim) {
         const btn = wbClaim;
+        const engine = btn.dataset.wbEngine || btn.closest('[data-engine]')?.dataset.engine || 'workbuddy';
         const acct = btn.getAttribute('data-wb-claim-acct') || '';
         btn.disabled = true;
         btn.textContent = '领取中…';
         try {
           const res = await apiFetch('/api/workbuddy/checkin/claim', {
             method: 'POST',
-            body: JSON.stringify(acct ? { account: acct } : {})
+            body: JSON.stringify(acct ? { account: acct, engine } : { engine })
           });
-          await refreshUsageView(true);
-          // 子账号列表已展开时同步刷新各号配额与签到状态
-          if (typeof loadEngineAccountQuotas === 'function' && state.accountQuotas?.workbuddy) {
-            await loadEngineAccountQuotas('workbuddy', true);
-          }
+          await refreshWbCheckin(engine, acct, res);
           if (!res.ok && res.message) showToast(res.message);
         } catch (err) {
           btn.disabled = false;
@@ -1859,9 +2163,10 @@
         return;
       }
 
-      // WorkBuddy 随机自动领取开关（主卡与分账号子卡共用，可选 account 参数）
+      // WorkBuddy 双站随机自动领取开关（主卡与分账号子卡共用，可选 account 参数）
       const wbTog = e.target.closest('[data-wb-toggle]');
       if (wbTog) {
+        const engine = wbTog.dataset.wbEngine || wbTog.closest('[data-engine]')?.dataset.engine || 'workbuddy';
         const nextEnabled = wbTog.getAttribute('data-wb-toggle') === '1';
         const acct = wbTog.getAttribute('data-wb-acct') || '';
         wbTog.disabled = true;
@@ -1869,16 +2174,9 @@
         try {
           const res = await apiFetch('/api/workbuddy/checkin/toggle', {
             method: 'POST',
-            body: JSON.stringify(acct ? { enabled: nextEnabled, account: acct } : { enabled: nextEnabled })
+            body: JSON.stringify(acct ? { enabled: nextEnabled, account: acct, engine } : { enabled: nextEnabled, engine })
           });
-          if (!acct && state.usageCache && Array.isArray(state.usageCache.quotas)) {
-            const wbCard = state.usageCache.quotas.find((x) => x.engine === 'workbuddy');
-            if (wbCard && res.checkin) wbCard.checkin = res.checkin;
-          }
-          await refreshUsageView(true);
-          if (typeof loadEngineAccountQuotas === 'function' && state.accountQuotas?.workbuddy) {
-            await loadEngineAccountQuotas('workbuddy', true);
-          }
+          await refreshWbCheckin(engine, acct, res);
           if (!res.ok && res.message) showToast(res.message);
         } catch (err) {
           showToast(err.message || '签到开关保存失败');
@@ -1918,7 +2216,7 @@
         state.glmConfig = res.glm_config;
         if (res.engine_accounts) state.engineAccounts = res.engine_accounts;
         replaceEngines(res.engines || state.engines);
-        clearUsageSnapshot();
+        invalidateUsageSnapshot();
         syncControlsUI();
         openSettingsSheet('auth');
         refreshOverview();
@@ -1937,7 +2235,7 @@
         state.kimiConfig = res.kimi_config;
         if (res.engine_accounts) state.engineAccounts = res.engine_accounts;
         replaceEngines(res.engines || state.engines);
-        clearUsageSnapshot();
+        invalidateUsageSnapshot();
         syncControlsUI();
         openSettingsSheet('auth');
         refreshOverview();
@@ -2049,14 +2347,18 @@
         const allSessions = e.target.id === 'authLogoutAllBtn';
         btn.disabled = true;
         try {
-          await apiFetch('/api/auth/logout', {
+          const res = await apiFetch('/api/auth/logout', {
             method: 'POST',
             body: JSON.stringify({ all_sessions: allSessions })
           });
           closeSheet();
-          if (state.eventsWs) { try { state.eventsWs.close(); } catch (_) {} state.eventsWs = null; }
-          openLockScreen(allSessions ? '已注销全部设备会话，请重新登录' : '已安全退出登录，请重新登录');
-          showToast(allSessions ? '已注销全部设备' : '已退出登录');
+          if (res.auth?.admin_node_bypass === true && res.auth?.unlocked === true) {
+            applyAuthStatus(res.auth);
+            showToast('已注销全部公网设备');
+            return;
+          }
+          openLockScreen(allSessions ? '已注销全部公网设备，请重新登录' : '已退出当前设备，请重新登录', res.auth);
+          showToast(allSessions ? '已注销全部公网设备' : '已退出当前设备');
         } catch (err) {
           showToast(err.message || '退出失败');
         } finally {
@@ -2089,7 +2391,7 @@
           if (res.auth) state.authInfo = Object.assign({}, state.authInfo, res.auth);
           const bodyBox = $('securityPaneBody');
           if (bodyBox && typeof securityContent === 'function') bodyBox.innerHTML = securityContent();
-          showToast('已关闭密码保护，恢复内网免登');
+          showToast('已关闭密码保护');
         } catch (err) {
           if (errBox) {
             errBox.textContent = err.message || '关闭失败';
@@ -2429,7 +2731,7 @@
         syncControlsUI();
         if ($('settingsPane')?.dataset.tab === 'network') {
           openSettingsSheet('network');
-          showToast('已切换 AI 出口');
+          showToast('已切换当前对话出口');
         } else {
           closeSheet();
         }
@@ -2443,9 +2745,10 @@
         state.ptyExitId = res.pty_exit_id;
         syncControlsUI();
         closeSheet();
+        showToast('终端出口已切换，对新建终端连接生效');
         if (state.ptyWs && state.ptyWs.readyState === WebSocket.OPEN && state.xterm) {
           const ip = res.probe && res.probe.ip ? res.probe.ip : eid;
-          state.xterm.writeln(`\r\n\x1b[32m[终端出口已实时切换至: ${eid} (${ip})]\x1b[0m`);
+          state.xterm.writeln(`\r\n\x1b[32m[终端默认出口已切换至: ${eid} (${ip})，对新建终端连接生效]\x1b[0m`);
         }
         return;
       }
@@ -2643,7 +2946,8 @@
     }, true);
     document.body.addEventListener('input', e => {
       if (e.target.closest?.('#imChannelsBlock') && e.target.form?.matches?.('form[data-im-form]')) {
-        if (typeof handleImChannelsChange === 'function') handleImChannelsChange(e.target);
+        const handle = typeof handleImChannelsChange === 'function' ? handleImChannelsChange : handleImChannelsInput;
+        if (typeof handle === 'function') handle(e.target);
         return;
       }
       if (e.target.form?.dataset.gwForm) updateGatewayDraft(e.target);
@@ -2677,7 +2981,8 @@
     document.body.addEventListener('change', e => {
       const field=e.target;
       if (field.closest?.('#imChannelsBlock') && field.form?.matches?.('form[data-im-form]')) {
-        if (typeof handleImChannelsChange === 'function') handleImChannelsChange(field);
+        const handle = typeof handleImChannelsChange === 'function' ? handleImChannelsChange : handleImChannelsInput;
+        if (typeof handle === 'function') handle(field);
         return;
       }
       if (field.matches('.budget-amount, .budget-since-input') && field.form) syncBudgetSinceUi(field.form);
@@ -2737,37 +3042,67 @@
       const submitBtn = $('unlockSubmitBtn');
       const userInp = $('unlockUser');
       const pwdInp = $('unlockInput');
+      if (submitBtn?.disabled || authRetryUntil > Date.now()) return;
       errBox.hidden = true;
-      const username = userInp ? userInp.value.trim() : 'admin';
+      const username = userInp ? userInp.value.trim() : '';
       const password = pwdInp ? pwdInp.value : '';
       if (!username || !password) {
-        errBox.textContent = '请输入用户名和密码';
+        errBox.textContent = '请输入管理员用户名和密码';
         errBox.hidden = false;
         (!username ? userInp : pwdInp)?.focus();
         return;
       }
-      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '登录中…'; }
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = '登录中…';
+        submitBtn.setAttribute('aria-busy', 'true');
+      }
+      let res;
       try {
-        const res = await apiFetch('/api/auth/login', {
+        res = await apiFetch('/api/auth/login', {
           method: 'POST',
           body: JSON.stringify({ username, password })
         });
-        if (res && res.auth) {
-          state.authInfo = Object.assign({}, state.authInfo, res.auth);
-          state.hasPasscode = Boolean(res.auth.has_password || res.auth.has_passcode);
-        }
-        if (pwdInp) { pwdInp.value = ''; pwdInp.type = 'password'; }
-        if ($('unlockTogglePwd')) {
-          $('unlockTogglePwd').textContent = '显示';
-          $('unlockTogglePwd').setAttribute('aria-pressed', 'false');
-        }
-        $('lockOverlay').hidden = true;
-        await loadBootstrap();
       } catch (err) {
-        errBox.textContent = err.message || '用户名或密码不正确';
-        errBox.hidden = false;
+        if (err?.authLocked || err?.status === 401) return;
+        const retryAfter = Number(err?.retryAfter || /(\d+)\s*秒/.exec(err?.message || '')?.[1] || 0);
+        if (err?.status === 429 || retryAfter > 0) showAuthRetry(retryAfter);
+        else {
+          errBox.textContent = err?.status === 403 ? '用户名或密码不正确' : (err?.message || '登录失败，请稍后重试');
+          errBox.hidden = false;
+        }
+        return;
       } finally {
-        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = '登录工作台'; }
+        if (submitBtn && Date.now() >= authRetryUntil) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = '登录';
+          submitBtn.removeAttribute('aria-busy');
+        }
+      }
+
+      if (res && res.auth) applyAuthStatus(res.auth);
+      setAuthLockedAttribute(false);
+      clearAuthRetry();
+      if (pwdInp) { pwdInp.value = ''; pwdInp.type = 'password'; }
+      if ($('unlockTogglePwd')) {
+        $('unlockTogglePwd').textContent = '显示';
+        $('unlockTogglePwd').setAttribute('aria-pressed', 'false');
+      }
+      $('lockOverlay').hidden = true;
+      $('lockOverlay').setAttribute('aria-hidden', 'true');
+      initUnlockedExtensions();
+      try {
+        await loadBootstrap();
+        if (pendingStartupCompletion) {
+          restoreDraft('new');
+          if (typeof initNativeClientBridge === 'function') void initNativeClientBridge();
+          const complete = pendingStartupCompletion;
+          pendingStartupCompletion = null;
+          complete();
+        }
+      } catch (err) {
+        if (err?.authLocked || err?.status === 401 || err?.message === '需要登录验证') return;
+        showToast(err?.message || '登录成功，但工作台加载失败，请刷新重试');
       }
     });
 
@@ -2969,16 +3304,23 @@
   }
 
   let subagentView=null;
+  const subagentBodyPaintCache=new WeakMap();
+  function resetSubagentRefreshFeedback(){
+    resetOperationButton($('subagentRefresh'));
+    $('subagentBody')?.classList.remove('mc-subagent-loading');
+  }
   function closeSubagent(){
     const view=subagentView;
     if(!view)return;
     subagentView=null;clearTimeout(view.timer);view.request?.abort();
+    resetSubagentRefreshFeedback();
     $('subagentPane').hidden=$('subagentShade').hidden=true;
     $('subagentBody').replaceChildren();view.opener?.focus({preventScroll:true});
   }
   function openSubagent(id,opener){
     const previous=subagentView;
     if(previous){clearTimeout(previous.timer);previous.request?.abort();}
+    resetSubagentRefreshFeedback();
     if(side)closeBranch();
     if(state.uiPrefs.drawer_open)setOverview(false);
     const view=subagentView={id,opener:previous?.opener||opener,indexes:previous?.indexes||new Map()};
@@ -2996,40 +3338,62 @@
       const path=escapeHtml(fc.path),kind=({added:'新增',modified:'修改',deleted:'删除'})[fc.change_type]||'变更';
       const badges=[[fc.out_of_scope,'越界'],[fc.secret_warning,'疑似密钥'],[fc.reverted,'已回滚']].filter(([on])=>on).map(([,label])=>`<small class="run-tag" data-warning="${label!=='已回滚'}">${label}</small>`).join('');
       const revert=run.status!=='running' && fc.can_revert && !fc.reverted?`<span class="subagent-file-actions"><button type="button" class="soft-btn subagent-revert-btn" data-revert-ask="${path}">回滚此文件</button><span hidden>确认回滚？ <button type="button" class="solid-btn is-danger" data-revert-confirm="${path}">确认</button> <button type="button" class="soft-btn" data-revert-cancel>取消</button></span></span>`:'';
-      return `<details data-run-section="fc_${path}" class="run-section subagent-file-card"><summary><small class="run-tag" data-kind="${escapeHtml(fc.change_type)}">${kind}</small> <code>${path}</code> ${badges}<span class="subagent-line-count"><b>+${positive(fc.added_lines)}</b> <b>-${positive(fc.removed_lines)}</b></span> ${revert}</summary>
-        ${fc.diff_text?diffPreview(fc.diff_text.split('\n'),false,fc.fullDiffLoaded?Infinity:160):'<p>暂无行级差异</p>'}<button type="button" class="soft-btn" data-load-full-diff="${path}">查看完整净差异</button></details>`;
+      return `<details data-run-section="fc_${path}" class="run-section subagent-file-card"><summary><span class="subagent-file-name"><small class="run-tag" data-kind="${escapeHtml(fc.change_type)}">${kind}</small><code>${path}</code></span>${badges?`<span class="subagent-file-flags">${badges}</span>`:''}<span class="subagent-line-count"><b>+${positive(fc.added_lines)}</b> <b>-${positive(fc.removed_lines)}</b></span>${revert}</summary>
+        ${fc.diff_text?diffPreview(fc.diff_text.split('\n'),false,fc.fullDiffLoaded?Infinity:160):''}<div class="subagent-diff-foot"><button type="button" class="soft-btn" data-load-full-diff="${path}">查看完整净差异</button></div></details>`;
     }).join('');
   }
   function renderSubagentDetail(run){
-    const list=run.children||[];
+    const list=Array.isArray(run.children)?run.children:[];
     const failure = typeof subagentFailureInfo === 'function' ? subagentFailureInfo(run) : null;
     const activity = typeof subagentActivityInfo === 'function' ? subagentActivityInfo(run, run.status) : null;
     const details=(key,cls,title,inside,open=false)=>`<details data-run-section="${escapeHtml(key)}" class="${cls}" ${open?'open':''}><summary>${title}</summary>${typeof inside==='function'?inside():inside}</details>`;
-    const meta=[['编号',subagentLabel(subagentIndex(run.id,subagentView?.indexes||new Map()))],['状态',runStatus(run.status, run),'',` class="subagent-meta-status" data-status="${escapeHtml(run.status)}"`]];
+    const hasText=value=>typeof value==='string'?Boolean(value.trim()):value!=null&&Boolean(String(value).trim());
+    const placeholder=value=>!hasText(value)||['—','-','默认','default','未记录变更','执行结束后汇总'].includes(String(value).trim());
+    const preview=(value,limit=72)=>{
+      const text=String(value||'').replace(/^#{1,6}[ \t]+/gm,'').replace(/\*\*(.+?)\*\*/g,'$1').replace(/`+([^`]+)`+/g,'$1').replace(/\s+/g,' ').trim();
+      return text.length>limit?text.slice(0,limit).trimEnd()+'…':text;
+    };
+    const toolPreview=tool=>{
+      if(typeof describeToolAction==='function')return describeToolAction(tool,{}, {running:tool?.status==='running'}).label;
+      return preview(tool?.title||tool?.name||'工具调用',80);
+    };
+    const effAdj = run.stage_metrics?.effort_adjustment;
+    const effClamped = Boolean(effAdj && effAdj.requested && effAdj.effective && effAdj.requested !== effAdj.effective);
+    const meta=[];
+    const addMeta=(label,value,span='',attrs='')=>{if(!placeholder(value))meta.push([label,value,span,attrs]);};
+    // 核心指标先补齐；默认深度、空出口等无信息量字段不占格，明确默认账户语义单独保留。
+    addMeta('编号',subagentLabel(subagentIndex(run.id,subagentView?.indexes||new Map())),'is-summary-meta');
+    addMeta('状态',runStatus(run.status, run),'is-summary-meta',` class="subagent-meta-status" data-status="${escapeHtml(run.status)}"`);
+    addMeta('引擎',run.harness_name||run.harness,'is-identity-meta');
+    // “默认”是账户解析器给出的明确语义，不能按空占位过滤；仅账户解析结果缺失时隐藏。
+    const accountInfo=typeof subagentAccountInfo==='function'?subagentAccountInfo(run):null;
+    const accountLabel=accountInfo?(typeof subagentDetailAccountLabel==='function'?subagentDetailAccountLabel(run):accountInfo.label):'';
+    if(hasText(accountLabel))meta.push(['账户',accountLabel,'is-identity-meta']);
+    addMeta('模型',run.model,'is-identity-meta mono');
+    addMeta('思考深度',effClamped
+      ? `${effortLabelText(effAdj.requested)} → 实效 ${effortLabelText(effAdj.effective)}`
+      : (run.effort || ''),effClamped?'is-identity-meta is-warn-meta':'is-identity-meta');
+    addMeta('耗时',timelineTime(positive(run.duration_ms)),'is-core-metric mono');
+    addMeta('工具步数',positive(run.tool_count),'is-core-metric mono');
+    addMeta('轮次',`第 ${positive(run.round_index)||1}/${positive(run.max_rounds)||3} 轮${run.resumed_from_run_id?'（续跑）':''}`,'is-core-metric');
+    addMeta('模式',modeLabels[run.permission_mode]||run.permission_mode,'is-core-metric');
+    // 工作目录与长文本状态统一整行展示，避免路径、动作和错误挤进指标格。
+    const workspace=run.workspace_dir||run.working_dir||run.cwd;
+    if(hasText(workspace))meta.push(['工作目录',workspace,'is-full mono']);
     // 抽屉状态后紧跟活动摘要，展示实时进展、完成结果或中断前最后步骤。
     if(activity?.text)meta.push([run.status === 'running' ? '当前进展' : (run.status === 'done' ? '执行结果' : '最后停留'), activity.text, 'is-full is-activity-meta', ` data-activity-kind="${escapeHtml(activity.kind)}"${activity.live ? ' data-live="1"' : ''}`]);
     if(failure?.detail)meta.push(['失败原因', failure.detail, 'is-full is-error-meta']);
     // 早停回交：子代理主动请求主审重规划时，紧跟失败原因展示其给出的理由。
-    if(run.stage_metrics?.replan?.needed)meta.push(['早停回交', run.stage_metrics.replan.reason || '子代理主动请求主审重规划', 'is-full is-warn-meta']);
+    if(run.stage_metrics?.replan?.needed)addMeta('早停回交',run.stage_metrics.replan.reason || '子代理主动请求主审重规划','is-full is-warn-meta');
     // 阶段检查点：仅在有真实步数、追加建议或告警时展示，避免空壳信息挤占抽屉。
     const cp=run.stage_metrics?.checkpoint;
-    if(cp && (positive(cp.step_count)>0 || cp.steer_note || cp.warning)){
-      const cpText=`已执行 ${positive(cp.step_count)} 步 · 耗时 ${fmtZhDuration(positive(cp.elapsed_sec)*1000,{integerUnderMin:true})}` + (cp.warning ? ` · ${cp.warning}` : '');
+    if(cp && (positive(cp.step_count)>0 || hasText(cp.steer_note) || hasText(cp.warning))){
+      const cpText=`已执行 ${positive(cp.step_count)} 步 · 耗时 ${fmtZhDuration(positive(cp.elapsed_sec)*1000,{integerUnderMin:true})}` + (hasText(cp.warning) ? ` · ${cp.warning}` : '');
       meta.push(['阶段检查点', cpText, 'is-full']);
       // 运行中追加的收口建议单独成行，采用暖色强调，方便主审快速定位干预点。
-      if(cp.steer_note)meta.push(['运行中追加', cp.steer_note, 'is-full is-warn-meta']);
+      if(hasText(cp.steer_note))meta.push(['运行中追加', cp.steer_note, 'is-full is-warn-meta']);
     }
-    const effAdj = run.stage_metrics?.effort_adjustment;
-    const effClamped = Boolean(effAdj && effAdj.requested && effAdj.effective && effAdj.requested !== effAdj.effective);
-    const effortDisplay = effClamped
-      ? `${effortLabelText(effAdj.requested)} → 实效 ${effortLabelText(effAdj.effective)}`
-      : (run.effort || '默认');
-    meta.push(['引擎',run.harness_name||run.harness],
-      ['账户',typeof subagentDetailAccountLabel === 'function' ? subagentDetailAccountLabel(run) : '默认'],
-      ['模型',run.model||'默认', '', ' class="mono"'],
-      ['思考深度',effortDisplay, effClamped ? 'is-warn-meta' : ''],
-      ['模式',modeLabels[run.permission_mode]||run.permission_mode],
-      ['出口',run.exit_id||'—', '', ' class="mono"'],['耗时',timelineTime(positive(run.duration_ms)), '', ' class="mono"'],['工具步数',positive(run.tool_count), '', ' class="mono"']);
+    addMeta('出口',run.exit_id,'is-full mono');
     if(positive(run.input_tokens)||positive(run.output_tokens)||positive(run.cost_usd)){
       const source={reported:'实报',mixed:'混合',estimated:'估算'}[run.stage_metrics?.usage_source] || '已记录';
       let referenceFee;
@@ -3054,39 +3418,95 @@
         ['输出 / 推理',`${fmtTokens(run.output_tokens)} / ${fmtTokens(run.reasoning_tokens)}`],
         ['参考费用',referenceFee]);
     }
-    if(run.round_index>1||run.resumed_from_run_id)meta.push(['轮次',`第 ${run.round_index||1}/${run.max_rounds||3} 轮（续跑）`]);
-    if(run.routing_reason)meta.push(['路由策略',run.routing_reason,'is-wide']);
+    const queueInfo=subagentQueueInfo(run);
+    addMeta('路由策略',queueInfo?queueInfo.routing:run.routing_reason,'is-full');
+    if(queueInfo)meta.push(['排队等锁',queueInfo.hint,'is-full',` class="subagent-queue-meta" title="${escapeHtml(queueInfo.title)}"`]);
     if(run.allowed_paths?.length)meta.push(['允许路径',run.allowed_paths.join(', '),'is-full']);
-    const changes=Array.isArray(run.file_changes) && run.file_changes.length?run.file_changes:null;
-    const events=run.tool_events||[], ids=toolRunIds(events,list);
-    const tools=events.map((tool,index)=>renderToolStep({tool,index},details,ids[index])).join('');
+
+    const changes=Array.isArray(run.file_changes)&&run.file_changes.length?run.file_changes:null;
+    const changedFiles=Array.isArray(run.changed_files)?run.changed_files.filter(hasText):[];
+    const changeSummary=placeholder(run.change_summary)?'':String(run.change_summary).trim();
+    const hasChanges=Boolean(changes||changedFiles.length||hasText(run.diff_excerpt)||changeSummary);
+    const changeCount=changes?changes.length:changedFiles.length;
+    const added=changes?changes.reduce((sum,item)=>sum+positive(item.added_lines),0):0;
+    const removed=changes?changes.reduce((sum,item)=>sum+positive(item.removed_lines),0):0;
+    const changeStats=changeCount?`${changeCount} 个文件${changes?` · <b>+${added}</b> <b>-${removed}</b>`:''}`:'';
+    const changeSection=hasChanges?`<section><h3>工作区客观变更${changeStats?` <small>${changeStats}</small>`:''}</h3>${changes?subagentFileCards(run,changes):`${changeSummary?`<p>${escapeHtml(changeSummary)}</p>`:''}
+      ${changedFiles.length?`<ul>${changedFiles.map(path=>`<li><code>${escapeHtml(path)}</code></li>`).join('')}</ul>`:''}
+      ${run.diff_excerpt?diffPreview(run.diff_excerpt.split('\n')):''}`}</section>`:'';
+
+    const events=Array.isArray(run.tool_events)?run.tool_events:[];
+    const ids=toolRunIds(events,list);
+    const toolMs=events.reduce((sum,tool)=>sum+positive(tool?.duration_ms),0);
+    const latestTool=events[events.length-1];
+    const toolSummary=`${events.length} 步${toolMs?` · ${timelineTime(toolMs)}`:''}${latestTool?` · 最近：${preview(toolPreview(latestTool),64)}`:''}`;
+    const tools=events.map((tool,index)=>{
+      const html=renderToolStep({tool,index},details,ids[index]);
+      const ms=positive(tool?.duration_ms);
+      // 在既有步骤摘要中补耗时，不替换 data-tool-index / data-trace-key / 状态等交互契约。
+      return ms&&html.startsWith('<details')?html.replace('<span class="trace-caret"',`<small class="tool-sum-hint">${timelineTime(ms)}</small><span class="trace-caret"`):html;
+    }).join('');
+    // 没有回复与净变更时，工具轨迹就是主体：默认展开，首屏直接看到命令、文件和耗时。
+    const toolSection=tools?details('tools','run-section subagent-tools-section',`<span>工具调用明细</span>${events.length?`<small>${escapeHtml(toolSummary)}</small>`:''}`,tools,!hasText(run.content)&&!hasChanges):'';
+
+    const runningChildren=list.filter(child=>child.status==='running').length;
+    const childLatest=[...list].reverse().find(child=>Array.isArray(child.tool_events)&&child.tool_events.length)?.tool_events?.at(-1);
+    const childSummary=`${list.length} 个${runningChildren?` · ${runningChildren} 运行中`:''}${childLatest?` · 最近：${preview(toolPreview(childLatest),56)}`:''}`;
+    const childSection=list.length?`<section><h3>下属子代理</h3>${subagentCards(list,subagentView.indexes)}<p class="subagent-section-summary">${escapeHtml(childSummary)}</p></section>`:'';
+    const content=hasText(run.content)?String(run.content):'';
+    const contentSection=content?`<section><h3>${run.status==='running'?'回复正文':'最终回复'}</h3><div class="md-prose">${renderMarkdown(content,run.id)}</div></section>`:'';
+    const task=hasText(run.task)?String(run.task):'';
+    const taskSection=task?details('task','run-section',`<span>派发任务指令</span><small>${escapeHtml(preview(task,64))}</small>`,`<div class="run-task md-prose">${renderMarkdown(task, run.id + "_task")}</div>`,!content&&!hasChanges&&!tools):'';
+    const thinking=hasText(run.thinking)?String(run.thinking):'';
+    const thinkSection=thinking?details('think','run-section',`<span>思考过程</span><small>${thinking.length} 字</small>`,`<div class="md-prose">${renderMarkdown(thinking,run.id+'_think')}</div>`):'';
     // 运行中控制栏：温和收口当前试错，保留已产生的客观变更并交回主审复核。
     const liveBar=run.status==='running'?`<div class="subagent-live-bar"><button type="button" class="soft-btn subagent-checkpoint-btn" data-checkpoint-stop="${escapeHtml(run.id)}">中途收口交主审</button><span class="subagent-live-hint">温和终止当前试错并保留已产生的客观变更，交回主审复核</span></div>`:'';
-    return `<dl class="subagent-meta">${meta.map(([label,value,span,attrs=''])=>`<div${span?` class="${span}"`:''}><dt>${label}</dt><dd${attrs}>${escapeHtml(String(value))}</dd></div>`).join('')}</dl>${liveBar}
-      ${details('task','run-section','派发任务指令',`<div class="run-task md-prose">${renderMarkdown(run.task || "", run.id + "_task")}</div>`,true)}
-      ${list.length?`<section><h3>下属子代理</h3>${subagentCards(list,subagentView.indexes)}</section>`:''}
-      ${run.thinking?details('think','run-section','思考过程',`<div class="md-prose">${renderMarkdown(run.thinking,run.id+'_think')}</div>`):''}
-      ${tools?`<section><h3>工具调用明细</h3>${tools}</section>`:''}
-      <section><h3>工作区客观变更</h3>${changes?subagentFileCards(run,changes):`<p>${escapeHtml(run.change_summary||(run.status==='running'?'执行结束后汇总':'未记录变更'))}</p>
-        ${run.changed_files?.length?`<ul>${run.changed_files.map(path=>`<li><code>${escapeHtml(path)}</code></li>`).join('')}</ul>`:''}
-        ${run.diff_excerpt?diffPreview(run.diff_excerpt.split('\n')):''}`}</section>
-      ${run.content?`<section><h3>${run.status==='running'?'回复正文':'最终回复'}</h3><div class="md-prose">${renderMarkdown(run.content,run.id)}</div></section>`:''}
-      ${run.error_text?renderErrorCard({...run,engine:run.harness},false):''}`;
+    const errorCard=hasText(run.error_text)?renderErrorCard({...run,engine:run.harness},false):'';
+    // 顶部只放精简错误摘要；完整错误卡保留在末元素，兼容既有失败原因测试与错误操作入口。
+    const errorSummary=hasText(run.error_text)?`<section class="subagent-error-card" role="alert"><h3>${escapeHtml(runStatus(run.status,run))}</h3><p>${escapeHtml(preview(failure?.detail||run.error_text,96))}</p></section>`:'';
+    return `<dl class="subagent-meta is-dense">${meta.map(([label,value,span,attrs=''])=>`<div${span?` class="${span}"`:''}><dt>${label}</dt><dd${attrs}>${escapeHtml(String(value))}</dd></div>`).join('')}</dl>${liveBar}${errorSummary}
+      ${changeSection}${contentSection}${toolSection}${childSection}${taskSection}${thinkSection}${errorCard}`;
   }
   function paintSubagentBody(run,first=false){
     const body=$('subagentBody');
-    const next=body.cloneNode(false);next.innerHTML=renderSubagentDetail(run);
+    const html=renderSubagentDetail(run);
+    const cached=subagentBodyPaintCache.get(body);
+    // 1500ms 轮询常只推进耗时；模板指纹未变时完全跳过 DOM 遍历、morph 与增强。
+    if(!first&&cached?.runId===run.id&&cached.html===html)return;
+    const next=body.cloneNode(false);next.innerHTML=html;
     if(!first){
       const opened=new Map([...body.querySelectorAll('[data-run-section]')].map(el=>[el.dataset.runSection,el.open]));
       for(const el of next.querySelectorAll('[data-run-section]'))if(opened.has(el.dataset.runSection))el.open=opened.get(el.dataset.runSection);
     }
-    morph(body,next);enhanceRichContent(body);
+    const scrollTop=body.scrollTop;
+    // DiffAnnotations 会在顶部插入 .da-summary，而模板本身不含它。
+    // 必须以该节点为偏移局部对齐其余 childNodes，绝不能让它参与顶层 morph。
+    const summary=body.firstElementChild?.classList.contains('da-summary')?body.firstElementChild:null;
+    const offset=summary?[...body.childNodes].indexOf(summary)+1:0;
+    if(summary){
+      const incoming=[...next.childNodes];
+      for(let i=0;i<incoming.length;i++){
+        const current=body.childNodes[i+offset];
+        if(current)morph(current,incoming[i]);
+        else body.append(incoming[i]);
+      }
+      while(body.childNodes.length>offset+incoming.length)body.lastChild.remove();
+    }else morph(body,next);
+    enhanceRichContent(body);
     // 执行详情里可能含 .wb-diff，渲染完成后按 run 维度接入行内批注。
     window.DiffAnnotations?.enhanceDiffPane?.(body, { scopeKey: 'subagent:' + (run.id || ''), closeSheet: false });
+    if(!first)body.scrollTop=scrollTop;
+    subagentBodyPaintCache.set(body,{runId:run.id,html});
   }
-  async function refreshSubagent(view){
-    if(!view||view!==subagentView||view.reverting)return;
+  async function refreshSubagent(view,manual=false){
+    if(!view||view!==subagentView||view.reverting)return false;
     clearTimeout(view.timer);view.request?.abort();
+    // 只有手动点击才改变按钮和加载提示；1500ms 轮询始终静默，不能覆盖手动完成态。
+    if(manual){
+      setOperationBusy($('subagentRefresh'),'刷新中…','刷新');
+      $('subagentBody')?.classList.add('mc-subagent-loading');
+      $('subagentNotice').textContent='正在刷新执行详情…';$('subagentNotice').hidden=false;
+    }
     const request=view.request=new AbortController();
     try{
       const {run}=await apiFetch('/api/subagents/runs/'+encodeURIComponent(view.id),{silent:true,signal:request.signal});
@@ -3094,17 +3514,36 @@
       const first=!view.run;
       view.run=run;$('subagentNotice').hidden=true;
       const label=id=>subagentLabel(subagentIndex(id,view.indexes));
-      $('subagentTitle').textContent=label(run.id)+' 执行详情';
-      $('subagentCrumbs').innerHTML='<button type="button" data-subagent-root>主对话</button>'+run.ancestors.map(node=>
+      const title=label(run.id)+' 执行详情';
+      if($('subagentTitle').textContent!==title)$('subagentTitle').textContent=title;
+      const crumbs='<button type="button" data-subagent-root>主对话</button>'+run.ancestors.map(node=>
         ' › '+(node.id===run.id?`<span aria-current="page">${label(node.id)}</span>`:`<button type="button" data-subagent-id="${escapeHtml(node.id)}">${label(node.id)}</button>`)).join('');
+      const crumbsElement=$('subagentCrumbs');
+      if(crumbsElement.innerHTML!==crumbs){
+        // innerHTML 会规范化属性/文本序列化；用模板归一化后再判重，避免浏览器序列化差异导致每轮重建按钮。
+        const normalized=document.createElement('template');normalized.innerHTML=crumbs;
+        if(crumbsElement.innerHTML!==normalized.innerHTML)crumbsElement.innerHTML=crumbs;
+      }
       paintSubagentBody(run,first);
+      if(manual){
+        $('subagentBody')?.classList.remove('mc-subagent-loading');
+        setOperationResult($('subagentRefresh'),'已刷新 ✓',true,1200);
+        if(typeof showToast==='function')showToast('执行详情已刷新');
+      }
+      return true;
     }catch(error){
-      if(view!==subagentView||request!==view.request)return;
-      $('subagentNotice').textContent=error.message;$('subagentNotice').hidden=false;
+      if(view!==subagentView||request!==view.request)return false;
+      // 后台轮询失败不闪告警、不覆盖已展示的成功内容；首次打开与手动刷新仍需明确报错。
+      if(manual || !view.run){$('subagentNotice').textContent=error.message;$('subagentNotice').hidden=false;}
       if(error.status===404)view.run=null;
+      if(manual){
+        $('subagentBody')?.classList.remove('mc-subagent-loading');
+        setOperationResult($('subagentRefresh'),'刷新失败',false);
+      }
+      return false;
     }finally{
       if(view===subagentView && request===view.request && view.run?.status==='running')
-        view.timer=setTimeout(()=>refreshSubagent(view),1500);
+        view.timer=setTimeout(()=>refreshSubagent(view,false),1500);
     }
   }
   async function handleSubagentFile(event){
@@ -3117,13 +3556,14 @@
     // 中途收口：温和终止当前试错并请求子代理汇总变更交回主审，成功后立即刷新详情。
     if(data.checkpointStop!==undefined){
       const runId=data.checkpointStop;
-      button.disabled=true;button.textContent='正在收口…';
+      setOperationBusy(button,'正在收口…','中途收口交主审');
       try{
         await apiFetch('/api/subagents/runs/'+encodeURIComponent(runId)+'/checkpoint-stop',{method:'POST',body:JSON.stringify({})});
+        setOperationResult(button,'已收口 ✓',true,1200);
         showToast('已通知子代理收口，正在汇总变更交回主审');
         void refreshSubagent(subagentView);
       }catch(error){
-        button.disabled=false;button.textContent='中途收口交主审';
+        setOperationResult(button,'收口失败，重试',false);
         showToast(error.message || '收口请求失败');
       }
       return;
@@ -3137,7 +3577,7 @@
     const fc=run.file_changes?.find(item=>item.path===path);
     if(!fc || (reverting && (run.status==='running'||fc.reverted||!fc.can_revert)))return;
     const url='/api/subagents/runs/'+encodeURIComponent(run.id);
-    button.disabled=true;
+    setOperationBusy(button,reverting?'正在回滚…':'加载中…',reverting?'回滚此文件':'查看完整净差异');
     try{
       if(reverting){
         view.reverting=true;view.request?.abort();view.request=null;
@@ -3150,8 +3590,15 @@
         fc.diff_text=res.diff;fc.fullDiffLoaded=true;
       }
       paintSubagentBody(view.run);
-    }catch(error){if(view===subagentView)showToast(error.message);}
-    finally{button.disabled=false;if(reverting)view.reverting=false;}
+      // 重绘会替换旧节点：把完成态迁移到新按钮，完整差异加载完成后给出明确的短暂确认。
+      const replacement=reverting?null:Array.from($('subagentBody').querySelectorAll('[data-load-full-diff]')).find(el=>el.dataset.loadFullDiff===path);
+      if(replacement){rememberOperationButton(replacement,'查看完整净差异');setOperationResult(replacement,'已加载 ✓',true,1200);}
+    }catch(error){
+      if(view===subagentView){
+        setOperationResult(button,reverting?'回滚失败，重试':'加载失败，重试',false);
+        showToast(error.message);
+      }
+    }finally{if(reverting)view.reverting=false;}
   }
   function bindSubagentPane(){
     $('subagentPane').addEventListener('click',handleSubagentFile);
@@ -3159,12 +3606,26 @@
       const button=event.target.closest('[data-subagent-id],[data-subagent-root]');
       if(!button)return;
       event.preventDefault();event.stopImmediatePropagation();
-      if(button.hasAttribute('data-subagent-root'))closeSubagent();else openSubagent(button.dataset.subagentId,button);
+      if(button.hasAttribute('data-subagent-root'))closeSubagent();
+      // 聊天卡片是流式 DOM 稳定节点；抽屉本身已展示加载态，不再用按钮反馈覆盖整张卡片。
+      else{void openSubagent(button.dataset.subagentId,button);}
     }
     $('chatStream').addEventListener('click',navigate,true);$('subagentPane').addEventListener('click',navigate,true);
     $('subagentShade').onclick=$('subagentClose').onclick=closeSubagent;
-    $('subagentRefresh').onclick=()=>refreshSubagent(subagentView);
-    $('subagentBack').onclick=()=>{const parent=subagentView?.run?.parent_run_id;if(parent)openSubagent(parent);else closeSubagent();};
+    $('subagentRefresh').onclick=()=>{
+      if(subagentView?.reverting){showToast('文件正在回滚，请稍候再刷新');return;}
+      void refreshSubagent(subagentView,true);
+    };
+    $('subagentBack').onclick=async()=>{
+      const view=subagentView,parent=view?.run?.parent_run_id,button=$('subagentBack');
+      if(!parent){closeSubagent();return;}
+      setOperationBusy(button,'返回中…','← 返回上一层');
+      const ok=await openSubagent(parent,button);
+      if(subagentView?.id===parent){
+        if(ok)setOperationResult(button,'已返回 ✓',true,900);
+        else setOperationResult(button,'返回失败，重试',false);
+      }
+    };
     document.addEventListener('keydown',event=>{
       if(subagentView && event.key==='Escape' && $('lockOverlay').hidden && $('sheetOverlay').hidden && $('imageOverlay').hidden){
         event.preventDefault();event.stopImmediatePropagation();closeSubagent();
@@ -3204,17 +3665,60 @@
     if(titleChanged && $('branchTitle')) $('branchTitle').textContent=String(update.title||'').trim()||'未命名会话';
     branchControls(b);
   }
+  function branchOutcomeFallback(msg,thread){
+    const source=msg&&typeof msg==='object'?msg:{},ctx=thread&&typeof thread==='object'?thread:{};
+    const status=String(source.status||ctx.status||source.last_status||ctx.last_status||'').trim().toLowerCase();
+    const interrupted=['interrupted','stopped','cancelled','canceled'].includes(status),failed=['error','failed'].includes(status);
+    const outcome=interrupted?'interrupted':failed?'failed':status==='awaiting_input'?'awaiting_input':status==='done'?'completed':'pending';
+    return {outcome,reason:outcome==='interrupted'?'status_interrupted':outcome,isEffectiveDone:outcome==='completed',isInterrupted:interrupted,isFailed:failed,isAwaitingInput:outcome==='awaiting_input'};
+  }
+  function branchEffectiveOutcome(msg,thread){
+    try{if(typeof effectiveTurnOutcome==='function'){const outcome=effectiveTurnOutcome(msg,thread);if(outcome&&typeof outcome==='object')return outcome;}}catch{}
+    return branchOutcomeFallback(msg,thread);
+  }
+  function branchProjectMessage(msg,index,thread){
+    try{if(typeof projectStreamMessage==='function'){const projection=projectStreamMessage(msg,{index,thread});if(projection&&typeof projection==='object')return projection;}}catch{}
+    // 共享投影不可用时仍保持流式/终态可读，且绝不把短暂过程文本当正式完成正文。
+    const parsed=extractInlineThink(msg?.content,msg?.thinking),streaming=msg?.status==='streaming';
+    const provisional=streaming&&parsed.content.length<480?parsed.content:'';
+    return {parsed,body:streaming?'':parsed.content,provisionalBody:provisional,isPromoted:!streaming,thinking:parsed.thinking,outcome:branchEffectiveOutcome(msg,thread),isStreaming:streaming,hasThinking:Boolean(parsed.thinking||provisional)};
+  }
+  function branchStatusLabel(outcome,streaming){
+    const reasons={status_interrupted:'已停止',inbox_kind:'会话中断',watchdog_auto_ended:'看门狗自动结束',plan_failed:'计划执行失败',plan_unfinished:'计划未完成',interruption_error:'异常中断',unread_interrupted:'会话中断'};
+    if(outcome.isInterrupted)return `<span class="branch-turn-status is-interrupted" data-branch-outcome="interrupted">已中断 · ${escapeHtml(reasons[outcome.reason]||'运行中断')}</span>`;
+    if(outcome.isFailed)return '<span class="branch-turn-status is-failed" data-branch-outcome="failed">执行异常</span>';
+    if(outcome.isAwaitingInput)return '<span class="branch-turn-status is-awaiting-input" data-branch-outcome="awaiting_input">等待回答</span>';
+    return streaming?'<span class="branch-turn-status is-streaming" data-branch-outcome="streaming">生成中</span>':'';
+  }
+  function branchMessageHtml(m,thread,index){
+    const assistant=m.role==='assistant';
+    const projection=assistant?branchProjectMessage(m,index,thread):null;
+    const outcome=assistant?branchEffectiveOutcome(m,thread):null,streaming=Boolean(projection?.isStreaming);
+    const body=String(projection?.body||''),provisional=String(projection?.provisionalBody||''),thinking=String(projection?.thinking||'').trim();
+    const key=`br_${m.id}`;
+    let content;
+    if(!assistant){
+      const raw=m.content||m.error_text||(m.status==='streaming'?'正在回复…':'（无正文）');
+      content=`<p>${escapeHtml(raw)}</p>`;
+    }else{
+      if(body.trim())content=`<div class="branch-prose md-prose" data-branch-body="1">${renderMarkdown(body,key)}</div>`;
+      else if(streaming&&provisional.trim())content=`<div class="branch-prose" data-branch-provisional="1"><small>正在整理回复…</small>${renderMarkdown(provisional,key)}</div>`;
+      else if(streaming)content=thinking?'':`<p>正在生成回复…</p>`;
+      else content=`<p>${outcome.isInterrupted?'回复已中断':outcome.isFailed?'执行异常，未生成回复':'（无正文）'}</p>`;
+      // 思考始终折叠，既不挤占分支正文，也不把只有思考的流式帧画成空气泡。
+      if(thinking)content+=`<details class="branch-thinking" data-branch-thinking="1"><summary>${streaming?'正在思考…':'思考过程'}</summary><div class="branch-prose md-prose">${renderMarkdown(thinking,`${key}_thinking`)}</div></details>`;
+    }
+    return `<article class="branch-msg is-${assistant?'asst':'user'}" data-branch-msg="${Number(m.id)}"><small>${assistant?'助手':'你'}${assistant?' · '+branchStatusLabel(outcome,streaming):''}</small>${content}${renderReceipts(m,false)}</article>`;
+  }
   function branchHistory(b){
     const log=$('branchLog'), expanded=log.querySelector('details')?.open;
+    // 重建前保存阅读位置：贴底时继续跟随最新，向上翻阅历史时严格恢复原位。
+    const prevScrollTop=log.scrollTop;
     const atBottom=log.scrollHeight-log.scrollTop-log.clientHeight<90;
-    const row=m=>{
-      const raw=m.content||m.error_text||(m.status==='streaming'?'正在回复…':'（无正文）');
-      const body=m.role==='assistant' && m.content ? `<div class="branch-prose md-prose">${renderMarkdown(extractInlineThink(m.content,m.thinking).content||m.content,`br_${m.id}`)}</div>` : `<p>${escapeHtml(raw)}</p>`;
-      return `<article class="branch-msg is-${m.role==='user'?'user':'asst'}" data-branch-msg="${Number(m.id)}"><small>${m.role==='user'?'你':'助手'}${m.status==='cancelled'?' · 中断':''}</small>${body}${renderReceipts(m,false)}</article>`;
-    };
     const history=b.messages.filter(m=>m.inherited), own=b.messages.filter(m=>!m.inherited);
-    log.innerHTML=(history.length?`<details ${expanded?'open':''}><summary>继承的上下文 · 本页 ${history.length} 条</summary>${history.map(row).join('')}</details>`:'')+own.map(row).join('');
+    log.innerHTML=(history.length?`<details ${expanded?'open':''}><summary>继承的上下文 · 本页 ${history.length} 条</summary>${history.map(m=>branchMessageHtml(m,b.thread,b.messages.indexOf(m))).join('')}</details>`:'')+own.map(m=>branchMessageHtml(m,b.thread,b.messages.indexOf(m))).join('');
     if(atBottom)log.scrollTop=log.scrollHeight;
+    else log.scrollTop=prevScrollTop;
   }
   function connectBranch(b){
     if(side!==b)return;
@@ -3234,13 +3738,13 @@
       }else if(m.type==='turn_update'){
         const msg=b.messages.find(x=>x.id===m.message_id);if(!msg || m.content==null)return;
         const art=$('branchLog').querySelector(`[data-branch-msg="${Number(msg.id)}"]`);
-        if(art && msg.content!==m.content){const log=$('branchLog'),follow=log.scrollHeight-log.scrollTop-log.clientHeight<90;
-          msg.content=m.content;
-          const prose=art.querySelector('.branch-prose');
-          const text=extractInlineThink(m.content,m.thinking).content||m.content;
-          if(prose) prose.innerHTML=renderMarkdown(text,`br_${msg.id}`);
-          else { const p=art.querySelector('p'); if(p) p.outerHTML=`<div class="branch-prose md-prose">${renderMarkdown(text,`br_${msg.id}`)}</div>`; }
-          if(follow)log.scrollTop=log.scrollHeight;}
+        if(msg.content!==m.content || (m.thinking!=null&&msg.thinking!==m.thinking)){
+          const log=$('branchLog'),follow=log.scrollHeight-log.scrollTop-log.clientHeight<90;
+          msg.content=m.content;if(m.thinking!=null)msg.thinking=m.thinking;
+          if(typeof m.status==='string')msg.status=m.status;
+          if(art)art.outerHTML=branchMessageHtml(msg,b.thread,b.messages.indexOf(msg));
+          if(follow)log.scrollTop=log.scrollHeight;
+        }
       }else if(m.type==='queued_turn_started'){
         mergeBranchTurn(b,m);
       }else if(m.type==='turn_done'||m.type==='turn_started'){
@@ -3422,6 +3926,53 @@
     return engines;
   }
 
+  // 已安装 CLI 的冷启动缓存同样只恢复展示字段，并丢弃未安装、重复或夹带敏感数据的条目。
+  function cleanCachedInstalledDiscoveredClis(raw) {
+    if (!Array.isArray(raw)) return Array.isArray(state.installedDiscoveredClis) ? state.installedDiscoveredClis : [];
+    const text = (value, max = 500) => typeof value === 'string' ? value.slice(0, max) : '';
+    const clis = [];
+    const seenIds = new Set();
+    for (const row of raw.slice(0, 200)) {
+      if (!row || typeof row !== 'object' || Array.isArray(row) || row.installed !== true) continue;
+      const rawId = text(row.engine_id || row.id);
+      const id = rawId.replace(/^ext:/, '');
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const protocol = row.protocol === 'acp' || row.protocol === 'headless' ? row.protocol : '';
+      clis.push({
+        id, engine_id: 'ext:' + id, name: text(row.name || id), vendor: text(row.vendor),
+        installed: true, enabled: row.enabled === true, version: text(row.version, 100),
+        protocol, acp: row.acp === true, binary_path: text(row.binary_path),
+        default_exit: text(row.default_exit, 100), custom: row.custom === true
+      });
+    }
+    return clis;
+  }
+
+  // 92/93/94 的初始角标会请求业务接口，必须等启动认证或登录成功确认 unlocked 后补挂。
+  // 仅记录成功执行的模块；启动与登录恢复共享守卫，重复触发不会重复 init。
+  let unlockedExtensionsInitialized = false;
+  const initializedUnlockedExtensions = new Set();
+  function initUnlockedExtensions() {
+    if (unlockedExtensionsInitialized || state.authInfo?.unlocked !== true || isAuthLocked()) return;
+    const extensions = [
+      ['TailAIMemoryApprovals', window.TailAIMemoryApprovals],
+      ['TailAISpacesWorkspace', window.TailAISpacesWorkspace],
+      ['TailAIEventsConnectors', window.TailAIEventsConnectors],
+    ];
+    // 后置模块尚未完成全局注册时，留给登录成功后的再次调用补初始化。
+    if (extensions.some(([, extension]) => typeof extension?.init !== 'function')) return;
+    for (const [name, extension] of extensions) {
+      if (initializedUnlockedExtensions.has(name)) continue;
+      try {
+        extension.init();
+        initializedUnlockedExtensions.add(name);
+      } catch (_) { return; /* 初始化失败由后续认证恢复入口重试 */ }
+    }
+    unlockedExtensionsInitialized = true;
+  }
+
+  let pendingStartupCompletion = null;
   async function init() {
     void ensureMarkdownEngine();
     injectIcons();
@@ -3429,8 +3980,12 @@
     applyChatWidth(document.documentElement.getAttribute('data-chat-width') || localStorage.getItem('tailai_chat_width') || 'full');
     bindEvents();
     bindBranch();
-    if (typeof initNativeClientBridge === 'function') void initNativeClientBridge();
+    const initEnhancements = () => {
+      if (typeof initMotionCraft === 'function') initMotionCraft();
+      if (typeof initUxEnhancements === 'function') initUxEnhancements();
+    };
     const openThreadHash = () => {
+      if (document.documentElement.getAttribute('data-auth-locked') === '1') return;
       let id = /^#thread=([0-9a-f]{12})$/i.exec(location.hash)?.[1];
       if (!id) id = new URLSearchParams(location.search).get('thread') || '';
       if (!/^[0-9a-f]{12}$/i.test(id)) return;
@@ -3440,9 +3995,18 @@
       const opening = state.threadHistoryEnabled ? jumpHistory(id) : openInboxThread(id);
       Promise.resolve(opening).catch(err => showToast(err?.message || '打开会话失败')).finally(() => window.TailMotion?.syncSliders?.(true));
     };
+    const completeStartup = () => {
+      openThreadHash();
+      if (!$('sheetOverlay').hidden && ['general', 'channels'].includes($('settingsPane')?.dataset.tab)) openSettingsSheet($('settingsPane').dataset.tab);
+      initEnhancements();
+      restoreReloadDraft();
+      // 首屏初始化完成后延迟空闲预热用量快照，避免首次点开弹窗干等网络。
+      if (typeof scheduleUsagePrewarm === 'function') scheduleUsagePrewarm();
+    };
     window.addEventListener('hashchange', openThreadHash);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener?.('message',event=>{
+        if (document.documentElement.getAttribute('data-auth-locked') === '1') return;
         const msg=event.data;
         if(msg?.type==='tailai_open_task'&&['cloud','pc'].includes(msg.scope)&&typeof msg.id==='string'&&msg.id)Promise.resolve(openTaskTarget(msg.scope,msg.id)).finally(() => window.TailMotion?.syncSliders?.(true));
         // Service Worker 已发出系统通知时回传页面，登记互斥状态并关闭同目标网页卡片。
@@ -3452,12 +4016,36 @@
         installSafeWebUpdater(reg);
       }).catch(() => {});
     }
+
+    // 必须先确认登录状态，再读取会话、工作区与草稿缓存。
+    let authStatus = null;
+    try {
+      authStatus = await waitForStartupAuthStatus();
+    } catch (_) {
+      openLockScreen('暂时无法确认登录状态，请稍后重试', null, true);
+      pendingStartupCompletion = completeStartup;
+      initEnhancements();
+      return;
+    }
+    if (!authStatus || authStatus.unlocked !== true) {
+      openLockScreen(undefined, authStatus);
+      pendingStartupCompletion = completeStartup;
+      initEnhancements();
+      return;
+    }
+    setAuthLockedAttribute(false);
+    initUnlockedExtensions();
+    const lockOverlay = $('lockOverlay');
+    if (lockOverlay) { lockOverlay.hidden = true; lockOverlay.setAttribute('aria-hidden', 'true'); }
+    if (typeof initNativeClientBridge === 'function') void initNativeClientBridge();
+
     try {
       const cached=JSON.parse(localStorage.getItem('tailai:shell:v17')||'null');
       if(cached && typeof cached==='object'){
         const snapshotKeys=['engines','threads','workspaces','exits'];
         if(snapshotKeys.every(key=>Array.isArray(cached[key])))for(const key of snapshotKeys)state[key]=cached[key];
         if(Array.isArray(cached.discoveredEngines))state.discoveredEngines=cleanCachedDiscoveredEngines(cached.discoveredEngines);
+        if(Array.isArray(cached.installedDiscoveredClis))state.installedDiscoveredClis=cleanCachedInstalledDiscoveredClis(cached.installedDiscoveredClis);
         if(snapshotKeys.every(key=>Array.isArray(cached[key]))){applyLastUsedModelPrefs(false);state.workspaceDir=state.uiPrefs.last_workspace_dir||cached.workspaces[0]?.path||'';syncControlsUI();renderThreads();}
       }
     }catch(_){}
@@ -3469,16 +4057,16 @@
     window.TailAIComposerHooks?.syncComposerStashControls?.();
     try {
       await loadBootstrap();
-      // 两种深链统一在引导数据就绪后处理；hash 已打开的目标由当前会话去重。
-      openThreadHash();
-      if (!$('sheetOverlay').hidden && ['general', 'channels'].includes($('settingsPane')?.dataset.tab)) openSettingsSheet($('settingsPane').dataset.tab);
     } catch (err) {
+      if (err?.authLocked || err?.status === 401 || err?.message === '需要登录验证' || err?.message === '需要口令解锁') {
+        openLockScreen();
+        pendingStartupCompletion = completeStartup;
+        initEnhancements();
+        return;
+      }
       console.error(err);
     }
-    // 动效模块与 UX 增强同级初始化；并行模块未加载时保持原有功能。
-    if (typeof initMotionCraft === 'function') initMotionCraft();
-    if (typeof initUxEnhancements === 'function') initUxEnhancements();
-    restoreReloadDraft();
+    completeStartup();
   }
 
   // /ws/events 的 socket 与 onmessage 位于 10_shell_threads.js（本单白名单外，禁止改动）。
@@ -3486,6 +4074,7 @@
   // 把已解析的全局事件原样透传给多对话并排看板，达到「收到消息后转发」的等价效果。
   const applyThreadEventBeforeMultiChat = applyThreadEvent;
   applyThreadEvent = function (msg) {
+    if (typeof isAuthLocked === 'function' && isAuthLocked()) return;
     applyThreadEventBeforeMultiChat(msg);
     window.MultiChatBoard?.handleWsEvent?.(msg);
     // 等待接力转发：relay_updated 由基础 applyThreadEvent 忽略，必须先在此把最新接力规则
@@ -3567,13 +4156,5 @@
       }
     } catch (_) { /* 转发失败不影响原事件处理 */ }
   };
-
-  // 92/93/94 在本模块之后才完成全局注册：延后一拍（微任务）幂等初始化，
-  // 模块自带 ready 守卫保证重复调用无副作用；不依赖 setTimeout，兼容 VM 沙箱与非常规宿主。
-  Promise.resolve().then(() => {
-    try { window.TailAIMemoryApprovals?.init?.(); } catch (_) { /* 初始化失败不影响主界面 */ }
-    try { window.TailAISpacesWorkspace?.init?.(); } catch (_) { /* 初始化失败不影响主界面 */ }
-    try { window.TailAIEventsConnectors?.init?.(); } catch (_) { /* 初始化失败不影响主界面 */ }
-  });
 
   init();

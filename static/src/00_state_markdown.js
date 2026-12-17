@@ -35,9 +35,75 @@
     glm: '<svg viewBox="0 0 24 24"><polygon points="12 3 19.8 7.5 19.8 16.5 12 21 4.2 16.5 4.2 7.5" stroke="#2563eb" stroke-width="2"/><path d="M9 9.5h6l-6 5h6" stroke="#2563eb" stroke-width="1.9"/></svg>',
     muse: '<svg viewBox="0 0 24 24"><path d="M7.2 8.5C4.5 8.5 3 10.4 3 12.6c0 2.3 1.7 3.9 3.8 3.9 2.3 0 3.9-2.1 5.2-4.2 1.3 2.1 2.9 4.2 5.2 4.2 2.1 0 3.8-1.6 3.8-3.9 0-2.2-1.5-4.1-4.2-4.1-2.2 0-3.6 1.7-4.8 3.6-1.2-1.9-2.6-3.6-4.8-3.6Z" stroke="#8b5cf6" stroke-width="2.05"/></svg>',
     workbuddy: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4.5" stroke="#06b6d4" stroke-width="2"/><path d="M7.8 9.8 10.2 14.5 12 11.2 13.8 14.5 16.2 9.8" stroke="#06b6d4" stroke-width="1.85"/></svg>',
+    workbuddy_intl: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4.5" stroke="#6366f1" stroke-width="2"/><path d="M7.8 9.8 10.2 14.5 12 11.2 13.8 14.5 16.2 9.8" stroke="#6366f1" stroke-width="1.85"/><circle cx="17.8" cy="6.2" r="2.1" fill="#38bdf8" stroke="none"/></svg>',
     droid: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="4" stroke="#ef792f"/><path d="M7 10h3m4 0h3M9 15h6" stroke="#ef792f" stroke-width="2.5"/></svg>',
     // DeepSeek：蓝色科技棱形 + 鲸鳍纹理，呼应其品牌色。
-    deepseek: '<svg viewBox="0 0 24 24" fill="none" stroke="#4d6bfe" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.6 20 7.2v9.6L12 21.4 4 16.8V7.2z"/><path d="M8.2 9.2c2.2 1.5 5.4 1.5 7.6 0M8.2 14.2c2.2-1.5 5.4-1.5 7.6 0"/></svg>',
+    deepseek: '<svg viewBox="0 0 24 24" fill="none" stroke="#4d6bfe" stroke-width="1.9" style="stroke:#4d6bfe;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.6 20 7.2v9.6L12 21.4 4 16.8V7.2z"/><path d="M8.2 9.2c2.2 1.5 5.4 1.5 7.6 0M8.2 14.2c2.2-1.5 5.4-1.5 7.6 0"/></svg>',
+    // Pi Coding Agent：琥珀金色数学 π 符号，横梁饱满、双腿微曲，小尺寸下仍清晰居中。
+    pi: '<svg viewBox="0 0 24 24" fill="none" stroke="#d97706" stroke-width="2.15" style="stroke:#d97706;stroke-width:2.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14"/><path d="M9.3 7c-.2 3.4-.7 6.7-1.4 9.9"/><path d="M14.9 7c-.2 3.6.1 6.9.9 9.9"/></svg>',
+    // OpenClaw：玫红色三道爪痕 + 弧形掌缘，区别于其他蓝/绿/紫/青/橙引擎。
+    openclaw: '<svg viewBox="0 0 24 24" fill="none" stroke="#e11d48" stroke-width="2" style="stroke:#e11d48;stroke-width:2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 5c1.7 2.3 2.6 4.9 2.7 7.8"/><path d="M12 4c1.4 2.6 2 5.4 2.1 8.2"/><path d="M17.8 5c1.3 2.1 2 4.5 2.1 7.2"/><path d="M5.6 16.6c3.6 2.2 9.2 2.2 12.8 0"/></svg>',
+    // 新增引擎 SVG 使用根节点内联描边样式，压过 .pc-row-ic svg 的 currentColor 规则，保证侧栏配色与线宽。
+    // Qoder：翠绿色几何 Q 环配向右下延伸的箭头斜尾，小尺寸下仍有高辨识度。
+    qoder: '<svg viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2" style="stroke:#059669;stroke-width:2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m14.8 14.8 5.4 5.4"/><path d="m16.8 13.2 3.4 3.4-3.4 3.4"/></svg>',
+    // 内置 Agent：紫罗兰色四角星核与圆环节点，表达本地运行的内置智能体。
+    builtin_agent: '<svg viewBox="0 0 24 24" fill="none" stroke="#7c3aed" stroke-width="1.9" style="stroke:#7c3aed;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 2.8 2.3 6 5.9 2.2-5.9 2.3-2.3 5.9-2.3-5.9-5.9-2.3 5.9-2.2z"/><circle cx="12" cy="11" r="2.4"/><path d="M12 18.2v3"/></svg>',
+    // 通义千问 Code：紫色双折线 W，象征 Qwen 模型的多模态连接。
+    qwen: '<svg viewBox="0 0 24 24" fill="none" stroke="#7c3aed" stroke-width="2" style="stroke:#7c3aed;stroke-width:2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 7 4.3 10L12 9.5l3.7 7.5L20 7"/><path d="M8.3 17h7.4"/></svg>',
+    // OpenCode：深石板色圆角终端框与左右尖括号，突出开源编码工具属性。
+    opencode: '<svg viewBox="0 0 24 24" fill="none" stroke="#475569" stroke-width="1.9" style="stroke:#475569;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3.5"/><path d="m9.5 9-3 3 3 3m5-6 3 3-3 3"/></svg>',
+    // Goose：橙色抽象鹅头、长颈与双足，呼应 Block 的开源智能体。
+    goose: '<svg viewBox="0 0 24 24" fill="none" stroke="#c2410c" stroke-width="1.9" style="stroke:#c2410c;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 17c-1.8-4.2.2-8.2 4.2-8.2 3 0 5 2.1 5 5l3.3-1-2 4H6Z"/><path d="M15.2 9c0-3.1 4.2-3.8 4.2-.8 0 2-2 3.2-4.2 3.2"/><path d="M7.5 17v3m7-3v3"/></svg>',
+    // Gemini：蓝紫双色四芒星与核心圆点，区别于 AGY 的实心星形。
+    gemini: '<svg viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="1.8" style="stroke:#2563eb;stroke-width:1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c1 5 4 8 9 9-5 1-8 4-9 9-1-5-4-8-9-9 5-1 8-4 9-9Z"/><circle cx="12" cy="12" r="2.2" fill="#7c3aed" stroke="none"/></svg>',
+    // Cursor Agent：靛蓝色等距立方体，三条内棱构成立方光标。
+    'cursor-agent': '<svg viewBox="0 0 24 24" fill="none" stroke="#4338ca" stroke-width="1.9" style="stroke:#4338ca;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 2.8 8 4.6v9.2l-8 4.6-8-4.6V7.4z"/><path d="M12 12.5v8.7M4 7.4l8 5.1 8-5.1"/></svg>',
+    // GitHub Copilot：青色护目镜面罩与双眼，呈现终端助手的伙伴形象。
+    copilot: '<svg viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="1.9" style="stroke:#0e7490;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="5"/><rect x="6" y="10" width="4" height="4" rx="1.3"/><rect x="14" y="10" width="4" height="4" rx="1.3"/><path d="M10 12h4M8 3.5 6.5 6M16 3.5 17.5 6"/></svg>',
+    // Aider：绿色对话气泡包裹命令行提示符，表达结对编程语义。
+    aider: '<svg viewBox="0 0 24 24" fill="none" stroke="#15803d" stroke-width="1.9" style="stroke:#15803d;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11.5a7.5 7.5 0 0 1-7.5 7.5H8L3.5 22v-5.2a7.5 7.5 0 1 1 17-5.3Z"/><path d="m8.5 9.5 3 2.5-3 2.5m6 0h3"/></svg>',
+    // Hermes：玫红色翼盔与中央菱面，象征赫尔墨斯的信使与速度。
+    hermes: '<svg viewBox="0 0 24 24" fill="none" stroke="#be185d" stroke-width="1.9" style="stroke:#be185d;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.5-8 4.5 3 9 5-3 5 3 3-9-8-4.5Z"/><path d="m8.5 8.8 3.5 3.5 3.5-3.5m-3.5 3.5v4.2"/></svg>',
+    // Auggie：琥珀色嵌套菱环与加号，表现代码增强和任务聚焦。
+    auggie: '<svg viewBox="0 0 24 24" fill="none" stroke="#a16207" stroke-width="1.9" style="stroke:#a16207;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 2.8 9.2 9.2-9.2 9.2L2.8 12z"/><path d="M9 12h6m-3-3v6"/></svg>',
+    // Mistral Vibe：珊瑚色阶梯声波，表现 Mistral 模型的生成节奏。
+    vibe: '<svg viewBox="0 0 24 24" fill="none" stroke="#dc5a3d" stroke-width="2.2" style="stroke:#dc5a3d;stroke-width:2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9v6m5-9v12m5-10v8m5-6v4"/></svg>',
+    // Amp：鲜蓝色斜置闪电徽记，强调高性能智能体放大的执行力。
+    amp: '<svg viewBox="0 0 24 24" fill="none" stroke="#1d4ed8" stroke-width="1.9" style="stroke:#1d4ed8;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 2.8-8 11.1h5.2L10 21.2l8.3-11.5h-5.3z"/></svg>',
+    // Cline：绿松石色机器人脸与天线，和终端类图标形成鲜明区分。
+    cline: '<svg viewBox="0 0 24 24" fill="none" stroke="#0f766e" stroke-width="1.9" style="stroke:#0f766e;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="3.8" r="1.8"/><path d="M12 5.6V7"/><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M8.5 11.5v.2m7-.2v.2M9 16h6M2.5 11v5m19-5v5" stroke-width="2.3"/></svg>',
+    // Kiro：紫色小幽灵轮廓与双眼，对应 AWS Kiro 的友好 Agent 形象。
+    kiro: '<svg viewBox="0 0 24 24" fill="none" stroke="#7e22ce" stroke-width="1.9" style="stroke:#7e22ce;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 20.5V10a7 7 0 0 1 14 0v10.5l-3.2-2-3.8 2-3.8-2z"/><circle cx="9.2" cy="10.5" r=".8" fill="#7e22ce" stroke="none"/><circle cx="14.8" cy="10.5" r=".8" fill="#7e22ce" stroke="none"/></svg>',
+    // Devin：蓝色对话门形与前进箭头，表现自主工程 Agent 的协作入口。
+    devin: '<svg viewBox="0 0 24 24" fill="none" stroke="#1d4ed8" stroke-width="1.9" style="stroke:#1d4ed8;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h8.5a6 6 0 0 1 0 12H9l-4 4V4Z"/><path d="M9.5 8.5h5m-2.5-2.5L17 10l-5 4"/></svg>',
+    // Grok Build：琥珀棕色三道斜线，呼应 xAI 的快速斜切品牌语言。
+    grok: '<svg viewBox="0 0 24 24" fill="none" stroke="#92400e" stroke-width="2" style="stroke:#92400e;stroke-width:2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20 20 4M8 20l12-12M4 14 14 4"/></svg>',
+    // MiniMax Code：玫红色双峰 M 山形，突出 MiniMax 的模型名称。
+    minimax: '<svg viewBox="0 0 24 24" fill="none" stroke="#e11d48" stroke-width="1.9" style="stroke:#e11d48;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 19 5.5-13L12 13l3-6 5.5 12H3.5Z"/><path d="M9 6v13"/></svg>',
+    // GitLab Duo：橙色几何狐面，以菱面、耳尖与内棱呈现双心协同。
+    'gitlab-duo': '<svg viewBox="0 0 24 24" fill="none" stroke="#c2410c" stroke-width="1.9" style="stroke:#c2410c;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 2.8 8.2 7.2L12 21.2 3.8 10z"/><path d="m3.8 10 8.2 3 8.2-3M8 5.2l4 7.8 4-7.8"/></svg>',
+    // Junie：洋红色 J 字与四角星光，表达 JetBrains 编程助手。
+    junie: '<svg viewBox="0 0 24 24" fill="none" stroke="#db2777" stroke-width="1.9" style="stroke:#db2777;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 4v10a5 5 0 0 1-10 0"/><path d="m18.5 2.5 1 2.5 2.5 1-2.5 1-1 2.5-1-2.5-2.5-1 2.5-1z"/></svg>',
+    // Kilo Code：青柠绿色极简 K 字，突出 Kilo 开源编码身份。
+    kilo: '<svg viewBox="0 0 24 24" fill="none" stroke="#4d7c0f" stroke-width="2.1" style="stroke:#4d7c0f;stroke-width:2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5v17M18 3.5 9 12l9 8.5"/></svg>',
+    // Trae：青绿色山峰与 T 字，象征 Trae 的 AI 编程探索路径。
+    trae: '<svg viewBox="0 0 24 24" fill="none" stroke="#0f766e" stroke-width="1.9" style="stroke:#0f766e;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 19 5.5-10 4 6.5 3-4L21 19H3Z"/><path d="M13 3.5h7.5M16.8 3.5v6"/></svg>',
+    // Windsurf：天蓝色三道流风，表现 Codeium/Windsurf 的代码流。
+    windsurf: '<svg viewBox="0 0 24 24" fill="none" stroke="#0369a1" stroke-width="1.9" style="stroke:#0369a1;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h11a3 3 0 1 0-3-3M3 12h15a3 3 0 1 1-3 3M3 16h6"/></svg>',
+    // Roo Code：紫色圆角 R 字与折耳，区分于其他终端和机器人图标。
+    roo: '<svg viewBox="0 0 24 24" fill="none" stroke="#9333ea" stroke-width="1.9" style="stroke:#9333ea;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 20.5V3.5h6a5 5 0 0 1 0 10H8"/><path d="m17 14 4.5 6.5H16"/></svg>',
+    // Continue：绿色续接箭头包裹代码尖括号，强调连续开发工作流。
+    continue: '<svg viewBox="0 0 24 24" fill="none" stroke="#15803d" stroke-width="1.9" style="stroke:#15803d;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5"/><path d="m9 9 3 3-3 3"/></svg>',
+    // Cody：石板青色对话气泡与 C 字，体现 Sourcegraph 的上下文助手。
+    cody: '<svg viewBox="0 0 24 24" fill="none" stroke="#475569" stroke-width="1.9" style="stroke:#475569;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11.5a7.5 7.5 0 0 1-7.5 7.5H8L3.5 22v-5.2a7.5 7.5 0 1 1 17-5.3Z"/><path d="M15 9a4 4 0 1 0 0 6"/></svg>',
+    // Amazon Q：琥珀色云朵与微笑，表达 AWS 的智能问答助手。
+    amazonq: '<svg viewBox="0 0 24 24" fill="none" stroke="#b45309" stroke-width="1.9" style="stroke:#b45309;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h10a4 4 0 0 0 .5-8 6 6 0 0 0-11.4-1A4.5 4.5 0 0 0 7 18Z"/><path d="M9 14c1.5 1.5 4.5 1.5 6 0"/></svg>',
+    // Zed：朱红色干脆 Z 字，呼应 Zed 编辑器的高速极简风格。
+    zed: '<svg viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2.1" style="stroke:#dc2626;stroke-width:2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4.5h12L6 19.5h12"/></svg>',
+    // Crush：橄榄绿爱心与交叉笔触，表现富个性的终端编码体验。
+    crush: '<svg viewBox="0 0 24 24" fill="none" stroke="#4d7c0f" stroke-width="1.9" style="stroke:#4d7c0f;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20 4 12a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 12Z"/><path d="m9 8.5 6 7m0-7-6 7"/></svg>',
+    // Ollama：灰色羊驼头、立耳与五官，保留轻量本地模型的亲和感。
+    ollama: '<svg viewBox="0 0 24 24" fill="none" stroke="#6b7280" stroke-width="1.9" style="stroke:#6b7280;stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 8-2-5 4 3h4l4-3-2 5v7a5 5 0 0 1-10 0V8Z"/><path d="M10 12h.01M14 12h.01M10 16h4" stroke-width="2.3"/></svg>',
     // 两栏并排：多对话看板入口。
     columns: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7.6" height="16" rx="1.6"/><rect x="13.4" y="4" width="7.6" height="16" rx="1.6"/></svg>',
     custom: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v5m8-5v5M6 8h12v3a6 6 0 0 1-12 0V8zm6 9v4"/></svg>',
@@ -49,6 +115,7 @@
     search: '<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7.5"/><path d="m20 20-3.8-3.8"/></svg>',
     layers: '<svg aria-hidden="true" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>',
     clock: '<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+    sparkles: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z"/><path d="m19 15 .9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9Z"/></svg>',
     branch: '<svg aria-hidden="true" viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
     paperclip: '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
     zap: '<svg aria-hidden="true" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
@@ -56,6 +123,48 @@
     puzzle: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h3a2.5 2.5 0 1 1 5 0h2a2 2 0 0 1 2 2v3a2.5 2.5 0 1 0 0 5v4a2 2 0 0 1-2 2h-3a2.5 2.5 0 1 0-5 0H8a2 2 0 0 1-2-2v-3a2.5 2.5 0 1 1 0-5V5a2 2 0 0 1 2-2z"/></svg>',
     monitor: '<svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg>'
   };
+
+  // 引擎界面能力兜底表：后端未下发元数据或离线缓存下保持原有展示与判断。
+  const DEFAULT_ENGINE_UI_META = {
+    agy: {display_label: 'AGY (Gemini)', short_label: 'Gemini', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: true, quota_family_mode: 'agy_split'},
+    codex: {display_label: 'Codex', short_label: 'Codex', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
+    claude: {display_label: 'Claude', short_label: 'Claude', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: 'claude_opus'},
+    kimi: {display_label: 'Kimi Code', short_label: 'Kimi', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
+    glm: {display_label: 'GLM Coding', short_label: 'GLM', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
+    muse: {display_label: 'Meta Muse', short_label: 'Muse', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
+    workbuddy: {display_label: 'WorkBuddy 国内', short_label: 'WB国内', workbuddy_family: true, is_workbuddy_intl: false, checkin_supported: true, strip_depth_suffix: false, quota_family_mode: ''},
+    workbuddy_intl: {display_label: 'WorkBuddy 国际', short_label: 'WB国际', workbuddy_family: true, is_workbuddy_intl: true, checkin_supported: true, strip_depth_suffix: false, quota_family_mode: ''},
+    droid: {display_label: 'Factory Droid', short_label: 'Factory Droid', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
+    pi: {display_label: 'Pi Coding Agent', short_label: 'Pi Coding Agent', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
+    openclaw: {display_label: 'OpenClaw', short_label: 'OpenClaw', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
+    deepseek: {display_label: 'DeepSeek Harness', short_label: 'DeepSeek Harness', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''}
+  };
+  const ENGINE_UI_META_FIELDS = ['display_label', 'short_label', 'workbuddy_family', 'is_workbuddy_intl', 'checkin_supported', 'strip_depth_suffix', 'quota_family_mode'];
+  // 后端能力逐字段覆盖兜底值，缺字段或空值均不会破坏旧版界面。
+  function getEngineUiMeta(eid) {
+    const key = String(eid || '').trim().toLowerCase();
+    const fallback = DEFAULT_ENGINE_UI_META[key];
+    const remote = state?.bootstrap?.engine_ui_meta?.[key];
+    if (!fallback && (!remote || typeof remote !== 'object' || Array.isArray(remote))) return null;
+    const meta = {...(fallback || {})};
+    if (remote && typeof remote === 'object' && !Array.isArray(remote)) {
+      for (const field of ENGINE_UI_META_FIELDS) {
+        if (remote[field] !== undefined && remote[field] !== null && remote[field] !== '') meta[field] = remote[field];
+      }
+    }
+    return meta;
+  }
+  function engineDisplayLabel(eid, fallback) {
+    return getEngineUiMeta(eid)?.display_label || fallback || eid;
+  }
+  function engineShortLabel(eid, fallback) {
+    return getEngineUiMeta(eid)?.short_label || fallback || eid;
+  }
+  function isWorkbuddyFamily(eid) { return getEngineUiMeta(eid)?.workbuddy_family === true; }
+  function isWorkbuddyIntl(eid) { return getEngineUiMeta(eid)?.is_workbuddy_intl === true; }
+  function isEngineCheckinSupported(eid) { return getEngineUiMeta(eid)?.checkin_supported === true; }
+  function shouldStripEngineDepthSuffix(eid) { return getEngineUiMeta(eid)?.strip_depth_suffix === true; }
+  function engineQuotaFamilyMode(eid) { return getEngineUiMeta(eid)?.quota_family_mode || ''; }
 
   // AGY 自动压缩档位：默认与 CLI 的 512k 水位对齐，理论上限保留 1.05M。
   const AGY_DEFAULT_AUTO_COMPACT_TOKENS = 512000, AGY_MIN_AUTO_COMPACT_TOKENS = 64000, AGY_THEORETICAL_MAX_TOKENS = 1048576;
@@ -433,6 +542,8 @@
   }
 
   const state = {
+    // 仅缓存 bootstrap 中的界面能力，避免重复保存整份启动数据。
+    bootstrap: null,
     engines: [],
     customProviders: [],
     defaultAccountMeta: {},
@@ -497,6 +608,7 @@
       subagent_models:initPrefs.subagent_models||{},
       delegate_max_parallel:delegateMaxParallel(initPrefs.delegate_max_parallel),
       subagent_lock_wait_sec:subagentLockWait(initPrefs.subagent_lock_wait_sec),
+      subagent_account_max_concurrency:subagentAccountConcurrency(initPrefs.subagent_account_max_concurrency),
       default_subagent: initPrefs.default_subagent || 'codex',
       default_subagent_account: initPrefs.default_subagent_account || '',
       // 主模型与子代理的账号锁定表：值为空代表自动选号，落库前会清洗。
@@ -609,6 +721,8 @@
     inboxSheetTab: 'inbox',
     accountQuotas: {},
     acctQuotaLoading: {},
+    // 账号固定出口策略按引擎维护；旧后端未下发时保持空表，由账号响应逐项合并。
+    accountExitPolicies: {},
     museConfig: { logged_in: false }
   };
 
@@ -619,12 +733,201 @@
     return direct ? direct.id : 'direct';
   }
 
+  // 出口展示兜底：接口未返回线路时仍能给出可读名称，避免把内部 ID 直接暴露给用户。
+  const EXIT_FALLBACK_META = {
+    direct: { name: '默认直连', short: '默认直连' },
+    home_us: { name: '美国家宽', short: '美国家宽' },
+    cloud_us: { name: '云出口 A', short: '云出口 A' },
+    cloud_l3: { name: '云出口 B', short: '云出口 B' },
+    family_us: { name: '家宽出口', short: '家宽出口' }
+  };
+  // 出口名称统一出口：智能分流不再沿用后端旧工程名，避免界面出现内部术语。
+  function exitDisplayName(ex) {
+    if (!ex) return '';
+    if (ex.id === 'auto') return '智能分流';
+    return String(ex.name || ex.short_name || ex.id || '').trim();
+  }
+  // 出口短名：顶栏与按钮统一展示口径，通用云出口统一标注线路代号。
+  function exitDisplayShortName(ex) {
+    if (!ex) return '';
+    if (ex.id === 'auto') return '智能';
+    if (ex.id === 'cloud_us') return '云出口 A';
+    if (ex.id === 'cloud_l3') return '云出口 B';
+    return String(ex.short_name || ex.name || ex.id || '').replace(/\s*原生$/, '').trim();
+  }
+  // 探针健康态：只有明确 ok===true 才算正常，未返回探针时保持中性待测。
+  function exitProbeState(ex) {
+    const pr = ex && ex.probe;
+    if (!pr || typeof pr.ok !== 'boolean') return 'pending';
+    return pr.ok ? 'ok' : 'err';
+  }
+  function exitProbeDotClass(ex) {
+    const status = exitProbeState(ex);
+    return 'live-dot' + (status === 'ok' ? ' is-ok' : status === 'err' ? ' is-err' : '');
+  }
+  function exitProbeText(ex) {
+    const pr = (ex && ex.probe) || {};
+    const status = exitProbeState(ex);
+    if (status === 'pending') return '待检测';
+    if (status === 'err') return `探测异常（${pr.error || '不可达'}）`;
+    const parts = [];
+    if (pr.ip) parts.push(pr.ip);
+    if (pr.loc) parts.push(pr.loc);
+    if (pr.latency_ms !== undefined && pr.latency_ms !== null && Number.isFinite(Number(pr.latency_ms))) {
+      parts.push(`${pr.latency_ms} ms`);
+    }
+    return parts.join(' · ') || '在线';
+  }
+  function exitFallbackLabel(id, short = false) {
+    const meta = EXIT_FALLBACK_META[id];
+    if (meta) return short ? meta.short : meta.name;
+    return id || '';
+  }
+  // 路由到本机/内网中转的渠道路由判定：这些地址走本机直连，不再套代理链路。
+  function exitBaseHost(url) {
+    const match = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]+@)?(\[[^\]]+\]|[^:/?#]+)/i.exec(String(url || '').trim());
+    return match ? match[1].toLowerCase().replace(/^\[|\]$/g, '') : '';
+  }
+  function isDirectGatewayHost(host) {
+    return ['127.0.0.1', 'localhost', '::1'].includes(host);
+  }
+  // 合并账号固定出口策略：兼容直接策略对象与 { exit_policy: {...} } 包装，缺失字段不覆盖旧值。
+  function mergeAccountExitPolicy(engine, source) {
+    const engineId = String(engine || '').trim();
+    const raw = source && typeof source === 'object' ? source : null;
+    const policy = raw && raw.exit_policy && typeof raw.exit_policy === 'object' ? raw.exit_policy : raw;
+    if (!engineId || !policy || Array.isArray(policy)) return state.accountExitPolicies?.[engineId] || {};
+    const known = ['enabled', 'allow_bind', 'capacity', 'usage', 'group', 'site_aware', 'pool_order', 'exclude', 'candidates'];
+    const next = {...(state.accountExitPolicies?.[engineId] || {})};
+    for (const key of known) if (policy[key] !== undefined) next[key] = policy[key];
+    // 少数旧响应把占用计数放在分组外层，与 exit_policy 同级。
+    if (next.usage === undefined && raw !== policy) {
+      const usage = raw.exit_usage ?? raw.usage;
+      if (usage && typeof usage === 'object' && !Array.isArray(usage)) next.usage = {...usage};
+    }
+    (state.accountExitPolicies ||= {})[engineId] = next;
+    return next;
+  }
+  // 统一解析真实生效出口：本机直连 > 渠道/网关出口 > 账号固定出口 > 临时出口 > 引擎默认。
+  function resolveEffectiveExitInfo(engineId, exitChoice, accountOverride) {
+    const engine = String(engineId === undefined || engineId === null ? (state.selectedEngine || '') : engineId).trim();
+    const rawChoice = exitChoice === undefined || exitChoice === null ? state.selectedExit : exitChoice;
+    const choice = String(rawChoice || '').trim() || 'auto';
+    const exits = Array.isArray(state.exits) ? state.exits : [];
+    const byId = new Map(exits.filter(ex => ex && ex.id).map(ex => [ex.id, ex]));
+    const directId = typeof defaultDirectExitId === 'function' ? defaultDirectExitId() : 'direct';
+    const concrete = value => {
+      const id = String(value || '').trim();
+      if (!id || id === 'auto') return '';
+      if (id === 'direct') return directId;
+      const row = byId.get(id);
+      if (row && row.mode === 'auto') return '';
+      return id;
+    };
+    const buildInfo = (id, reason) => {
+      const exitId = id || directId;
+      const exit = byId.get(exitId) || null;
+      const name = exit ? exitDisplayName(exit) : exitFallbackLabel(exitId);
+      const shortName = exit ? exitDisplayShortName(exit) : exitFallbackLabel(exitId, true);
+      const mode = exit ? exit.mode : (exitId === directId ? 'direct' : '');
+      return {
+        id: exitId,
+        exit,
+        name,
+        shortName,
+        short_name: shortName,
+        reason,
+        mode,
+        isDirect: mode === 'direct' || exitId === directId
+      };
+    };
+    // 账号取当前显式固定账号，否则取该工具当前活跃账号。
+    let account = String(accountOverride || '').trim();
+    if (!account && engine) {
+      if (engine === state.selectedEngine && state.selectedAccountMode === 'fixed' && state.selectedAccount) {
+        account = String(state.selectedAccount).trim();
+      } else if (typeof engineGroup === 'function') {
+        account = String(engineGroup(engine)?.active || '').trim();
+      }
+    }
+    const engines = Array.isArray(state.engines) ? state.engines : [];
+    // 引擎元数据也可能携带策略；先合并，供账号固定出口的原因展示与设置面板共用。
+    mergeAccountExitPolicy(engine, engines.find(row => row.id === engine)?.account_exit_policy
+      || engines.find(row => row.id === engine)?.exit_policy);
+    const binding = engine ? (typeof gatewayAccountBinding === 'function'
+      ? gatewayAccountBinding(engine, account)
+      : (state.gatewayBindings?.[engine]?.[account] ||
+        engines.find(row => row.id === engine && row.gateway_binding?.account_id === account)?.gateway_binding)) : null;
+    const isCustomEngine = engine.startsWith('custom_');
+    const providers = Array.isArray(state.customProviders) ? state.customProviders : [];
+    const provider = binding?.provider_id
+      ? providers.find(row => row.id === binding.provider_id) || null
+      : (isCustomEngine ? providers.find(row => row.id === engine) || null : null);
+    const channel = (binding || provider) ? {
+      source: binding?.source || provider?.source || '',
+      base_url: binding?.base_url || provider?.base_url || '',
+      default_exit: provider?.default_exit || binding?.default_exit || ''
+    } : null;
+    const host = exitBaseHost(channel?.base_url || '');
+    const baseUrl = String(channel?.base_url || '').trim();
+    const configuredLocal = (Array.isArray(state.localGateways) ? state.localGateways : [])
+      .some(row => row && String(row.url || '').trim() && String(row.url || '').trim() === baseUrl);
+    const trustedLoopback = /^http:\/\/(?:127\.0\.0\.1:(?:3430|8080))(?:[/?#]|$)/i.test(baseUrl);
+    // a) 命中本机网关：固定走默认直连出口。
+    if (channel && (channel.source === 'local_gateway' || configuredLocal || trustedLoopback)) {
+      return buildInfo(directId, '本机网关直连');
+    }
+    // b) 渠道/网关绑定出口优先于账号固定出口。
+    if (channel) {
+      const channelDefault = concrete(channel.default_exit);
+      const directHost = isDirectGatewayHost(host);
+      const channelRow = channelDefault ? byId.get(channelDefault) : null;
+      const forcedProxy = Boolean(channelRow && channelRow.mode && channelRow.mode !== 'direct' && channelRow.mode !== 'auto');
+      if (directHost && !forcedProxy) return buildInfo(directId, '跟随渠道默认');
+      if (channelDefault) return buildInfo(channelDefault, '跟随渠道默认');
+      if (engine === 'custom_openai_official') {
+        const hasCloudExit = byId.has('cloud_us') || !byId.size;
+        return buildInfo(hasCloudExit ? 'cloud_us' : directId, '跟随渠道默认');
+      }
+      if (isCustomEngine) return buildInfo(directId, '跟随渠道默认');
+    }
+    // c) 未绑定渠道时，任意引擎按策略/账号行复用固定出口；渠道出口绝不被账号出口覆盖。
+    if (!channel) {
+      const grp = typeof engineGroup === 'function' ? engineGroup(engine) : state.engineAccounts?.[engine];
+      const acctRow = (grp?.items || []).find(item => item && item.id === account) || null;
+      // 任意引擎的账号行均可携带固定出口；旧 fixed_exit_id 与行内策略继续兼容。
+      const policy = mergeAccountExitPolicy(engine, acctRow?.exit_policy);
+      const pinnedExit = concrete(acctRow?.exit_id || acctRow?.fixed_exit_id);
+      if (pinnedExit) {
+        const capacity = Number(policy.capacity) > 0 ? `（单 IP ≤ ${Number(policy.capacity)} 防风控）` : '（防风控）';
+        return buildInfo(pinnedExit, `账号固定出口${capacity}`);
+      }
+    }
+    // d) 未固定出口时，才允许本对话临时出口覆盖引擎默认出口。
+    const chosen = concrete(choice);
+    if (chosen) return buildInfo(chosen, '本对话临时指定');
+    // e) OpenAI 官方 API 未指定出口时默认走通用云出口。
+    if (engine === 'custom_openai_official') {
+      const hasCloudExit = byId.has('cloud_us') || !byId.size;
+      return buildInfo(hasCloudExit ? 'cloud_us' : directId, '智能分流');
+    }
+    // f) 其余自动模式：跟随当前工具默认出口。
+    const spec = engines.find(row => row.id === engine) ||
+      (typeof coworkEngineSpecs === 'function' ? coworkEngineSpecs().find(row => row.id === engine) : null) ||
+      (typeof getEngineSpec === 'function' ? getEngineSpec(engine) : null);
+    mergeAccountExitPolicy(engine, spec?.account_exit_policy || spec?.exit_policy);
+    const defaultExit = concrete(spec?.default_exit) || directId;
+    return buildInfo(defaultExit, '智能分流');
+  }
+
   // 本地只保存用量汇总接口的公开快照；恢复后先显示，再异步核对。
   const usageStorageKey = 'tailai:usage:v1';
   try {
     const obj = JSON.parse(localStorage.getItem(usageStorageKey));
     if (obj && Array.isArray(obj.quotas) && obj.analytics && typeof obj.analytics === 'object' && !Array.isArray(obj.analytics)) {
       state.usageCache = obj;
+      const restoredDays = Number(obj.analytics?.days || obj.usage?.days);
+      if ([7, 30].includes(restoredDays)) state.usageDays = restoredDays;
       state.usageStale = true;
     }
   } catch (_) {}
@@ -758,7 +1061,7 @@
     return mode === 'auto' ? {account_mode:'auto',account:''} : {};
   }
 
-  function rememberModelChoice(syncThread=true) {
+  function rememberModelChoice(syncThread=true, syncGlobalMode=false) {
     normalizeEffort();
     const eng = state.selectedEngine || 'agy';
     const mod = state.selectedModel || '';
@@ -768,13 +1071,16 @@
       { engine: eng, model: mod, effort: eff, ...policy },
       ...(state.uiPrefs.recent_models || []).filter((r) => !(r.engine === eng && (r.model || '') === mod && (r.effort || '') === eff && (r.account_mode || '') === (policy.account_mode || '') && (r.account || '') === (policy.account || '')))
     ].slice(0, 5);
+    const inExistingSession = Boolean(state.activeThreadId || state.activePcSessionId);
     saveUiPrefs({
       last_engine: eng,
       last_account_mode: policy.account_mode || '', last_account: policy.account || '',
       last_model: mod,
       last_effort: eff,
       last_exit: state.selectedExit || 'auto',
-      last_permission_mode: state.permissionMode || 'auto',
+      // 历史会话中选模、发消息或切出口不应以该会话的局部模式覆盖全局默认执行模式；
+      // 仅在显式切换模式或处于空白新对话画布时同步 last_permission_mode。
+      ...((syncGlobalMode || !inExistingSession) ? { last_permission_mode: state.permissionMode || 'auto' } : {}),
       last_workspace_dir: state.workspaceDir || '',
       // 只提交本次改动的单个引擎，由 saveUiPrefs 在本地与远端分别按键浅合并。
       engine_models: { [eng]: { model: mod, effort: eff, ...policy } },
@@ -921,6 +1227,7 @@
   const SUBAGENT_SYNC_KEYS = [
     'default_subagent', 'default_subagent_model', 'default_subagent_effort', 'default_subagent_account',
     ...SUBAGENT_RUNTIME_KEYS, 'delegate_max_parallel', 'subagent_lock_wait_sec',
+    'subagent_account_max_concurrency',
     'subagent_models', 'subagent_escalate_effort', 'agy_native_orchestrator',
     // 账号锁表变化同样影响胶囊与浮层摘要，纳入快照以触发安全重绘。
     'account_locks', 'subagent_account_locks'
@@ -997,6 +1304,9 @@
     }
     if ('subagent_lock_wait_sec' in rp && !isLocalProtected('subagent_lock_wait_sec')) {
       state.uiPrefs.subagent_lock_wait_sec = subagentLockWait(rp.subagent_lock_wait_sec);
+    }
+    if ('subagent_account_max_concurrency' in rp && !isLocalProtected('subagent_account_max_concurrency')) {
+      state.uiPrefs.subagent_account_max_concurrency = subagentAccountConcurrency(rp.subagent_account_max_concurrency);
     }
     if ('subagent_models' in rp && rp.subagent_models && typeof rp.subagent_models === 'object') {
       // 三段式叠加：服务端基准 → 在途值 → 待发值；bootstrap 首屏不再保留服务端已删除的本地旧引擎。
@@ -1195,11 +1505,368 @@
     return { content: body, thinking: think };
   }
 
+  // 轮次有效终态：与后端 inbox_core.effective_turn_outcome 对齐，纯读取、不读时钟也不改入参。
+  // 优先级：显式异常 > 看门狗 > 计划异常 > 待输入/确认 > 完成；只有 done 且无异常才是有效完成。
+  function effectiveTurnOutcome(msg, thread) {
+    const message = msg && typeof msg === 'object' && !Array.isArray(msg) ? msg : null;
+    const threadContext = thread && typeof thread === 'object' && !Array.isArray(thread) ? thread : null;
+    // 侧栏/文件夹只有 thread 摘要时，last_status 等字段必须作为消息源读取。
+    const source = message || threadContext || {};
+    const ctx = threadContext || {};
+    const text = value => String(value ?? '').trim().toLowerCase();
+    const flag = value => typeof value === 'string' ? ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase()) : Boolean(value);
+    const decode = value => {
+      if (typeof value !== 'string') return value;
+      try { return JSON.parse(value); } catch (_) { return null; }
+    };
+    const result = (outcome, reason) => ({
+      outcome, reason,
+      isEffectiveDone: outcome === 'completed',
+      isInterrupted: outcome === 'interrupted',
+      isFailed: outcome === 'failed',
+      isAwaitingInput: outcome === 'awaiting_input',
+    });
+    const unanswered = value => {
+      const resolved = new Set(['answered', 'resolved', 'closed', 'skipped', 'cancelled', 'canceled']);
+      if (Array.isArray(value)) return value.some(item => {
+        if (!item || typeof item !== 'object') return Boolean(item);
+        return !resolved.has(text(item.status)) && !flag(item.answered) && !flag(item.resolved);
+      });
+      if (!value || typeof value !== 'object') return false;
+      return !resolved.has(text(value.status)) && !flag(value.answered) && !flag(value.resolved);
+    };
+    const hasQuestion = value => {
+      const count = Number(value?.pending_question_count);
+      return unanswered(value?.pending_question) || Number.isFinite(count) && count > 0;
+    };
+    const status = text(source.status) || text(ctx.status) || text(source.last_status) || text(ctx.last_status);
+    const statuses = new Set([text(source.status), text(ctx.status), text(source.last_status), text(ctx.last_status)].filter(Boolean));
+    const failedStatuses = new Set(['error', 'failed']);
+    const interruptedStatuses = new Set(['interrupted', 'stopped', 'cancelled', 'canceled']);
+    const pendingQuestion = hasQuestion(ctx) || hasQuestion(source);
+    const awaitingInput = flag(ctx.awaiting_input) || flag(source.awaiting_input) || status === 'awaiting_input';
+    const inboxKinds = [text(ctx.inbox_kind), text(source.inbox_kind)];
+    const inboxKind = inboxKinds.includes('interrupted') ? 'interrupted' : (inboxKinds.find(Boolean) || '');
+    const error = String(source.error_text || ctx.error_text || '').trim();
+    if (interruptedStatuses.has(status)) return result('interrupted', 'status_interrupted');
+    if (failedStatuses.has(status)) return result('failed', 'status_failed');
+    if ([...statuses].some(value => interruptedStatuses.has(value))) return result('interrupted', 'status_interrupted');
+    if (inboxKind === 'interrupted') return result('interrupted', 'inbox_kind');
+    if (error || [...statuses].some(value => failedStatuses.has(value)) || Number(ctx.unread_done) === 2 || Number(source.unread_done) === 2) {
+      return result('interrupted', /中断|停止|取消|终止|中止|abort(?:ed)?|cancel(?:led|ed)|interrupt(?:ed)?|terminat(?:ed|ion)|stopped/i.test(error)
+        ? 'interruption_error' : error ? 'error_text' : [...statuses].some(value => failedStatuses.has(value)) ? 'previous_status_failed' : 'unread_interrupted');
+    }
+    // 仅成功态允许从看门狗、存储计划与确认问句推导异常，避免运行中帧提前结束。
+    if (status === 'done') {
+      const watchdogState = text(source.silence_watchdog_state) || text(decode(source.stage_metrics)?.silence_watchdog?.state)
+        || text(ctx.silence_watchdog_state) || text(decode(ctx.stage_metrics)?.silence_watchdog?.state);
+      if (watchdogState === 'auto_ended') return result('interrupted', 'watchdog_auto_ended');
+      const planState = raw => {
+        const tools = decode(raw);
+        if (!Array.isArray(tools)) return null;
+        let steps = null;
+        for (const tool of tools) {
+          if (!tool || typeof tool !== 'object') continue;
+          const names = ['name', 'tool_name', 'tool', 'title', 'kind'].map(key => text(tool[key]).replace(/^tool:/, ''));
+          let detail = null;
+          for (const key of ['detail', 'output']) {
+            const payload = decode(tool[key]);
+            if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+              const list = payload.steps ?? payload.todos;
+              if (Array.isArray(list)) { detail = list; break; }
+            }
+          }
+          if (detail && (names.some(name => ['plan', 'update_plan', 'update_steps', 'update_focus', 'todowrite'].includes(name)) || names.some(name => name))) steps = detail;
+        }
+        if (!steps) return null;
+        const states = new Set(steps.map(step => text(step && typeof step === 'object' ? step.status : step)).filter(Boolean));
+        if (states.has('failed')) return 'failed';
+        if ([...states].some(value => ['pending', 'in_progress'].includes(value))) return 'unfinished';
+        return states.size && [...states].every(value => ['done', 'completed', 'skipped'].includes(value)) ? 'complete' : null;
+      };
+      // stored_plans 是后端契约主源；旧/精简前端消息回退 tool_events，判定规则保持一致。
+      const storedPlan = planState(source.stored_plans) || (source !== ctx ? planState(ctx.stored_plans) : null);
+      const plan = storedPlan || planState(source.tool_events) || (source !== ctx ? planState(ctx.tool_events) : null);
+      if (plan === 'failed') return result('interrupted', 'plan_failed');
+      if (plan === 'unfinished') return result('interrupted', 'plan_unfinished');
+    }
+    if (pendingQuestion || awaitingInput || inboxKind === 'needs_confirm') return result('awaiting_input', 'awaiting_input');
+    if (status === 'done') {
+      const tail = String(source.content_tail || source.content || ctx.last_preview || '').replace(/\*\*|__|`+/g, '').trim().slice(-480);
+      const sentences = tail.slice(-260).match(/[^。！？?!\n]+[。！？?!]?/g) || [];
+      const final = sentences.at(-1)?.trim() || '';
+      const ask = sentences.slice(-2).some(line => /^(?:请(?:你|您)?确认|确认后(?:继续|执行)|请回复.{0,6}确认)|[?？]$/.test(line.trim())
+        && !/不(?:该|必|用|再|需要).{0,8}(?:问|确认)|(?:之前|此前|刚才|曾经).{0,6}(?:问|提到)|^(?:示例|例如|原话)[：:]/.test(line.trim()));
+      if (ask && !(/审查结论[：:]\s*通过/.test(tail) && !/[?？]$/.test(final))) return result('awaiting_input', 'confirmation_question');
+      return result('completed', 'completed');
+    }
+    if (['running', 'streaming', 'pending', 'queued', 'starting'].includes(status) || flag(ctx.running)) return result('pending', 'running');
+    return result('pending', 'not_terminal');
+  }
+
+  // 提问生命周期公共原语：只处理普通对象，不访问 DOM、网络或全局会话状态。
+  const RESOLVED_QUESTION_STATUSES = new Set(['answered', 'resolved', 'closed', 'skipped', 'cancelled', 'canceled']);
+  function hasUnansweredQuestion(source) {
+    if (!source || typeof source !== 'object') return false;
+    const pending = source.pending_question;
+    const resolved = item => item && typeof item === 'object'
+      && (RESOLVED_QUESTION_STATUSES.has(String(item.status || '').trim().toLowerCase()) || questionStateFlag(item.answered) || questionStateFlag(item.resolved));
+    const active = Array.isArray(pending) ? pending.some(item => !resolved(item)) : Boolean(pending) && !resolved(pending);
+    return active || Number(source.pending_question_count) > 0;
+  }
+  function questionStateFlag(value) {
+    return typeof value === 'string' ? ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase()) : Boolean(value);
+  }
+  function questionIdentityKey(pending, threadId = '') {
+    const id = pending?.id ?? pending?.question_id;
+    const identity = id ?? pending?.tool_id ?? pending?.message_id;
+    return identity == null || identity === '' ? '' : `${threadId ?? ''}\0${String(identity)}`;
+  }
+  function activePendingQuestion(source) {
+    const pending = source?.pending_question;
+    if (Array.isArray(pending)) return pending.find(item => item && typeof item === 'object'
+      && !RESOLVED_QUESTION_STATUSES.has(String(item.status || '').trim().toLowerCase())
+      && !questionStateFlag(item.answered) && !questionStateFlag(item.resolved)) || null;
+    if (!pending || typeof pending !== 'object' || RESOLVED_QUESTION_STATUSES.has(String(pending.status || '').trim().toLowerCase())
+      || questionStateFlag(pending.answered) || questionStateFlag(pending.resolved)) return null;
+    return pending;
+  }
+  function questionStateFromThread(source) {
+    const pending = activePendingQuestion(source);
+    return {
+      awaiting_input: Boolean(pending || questionStateFlag(source?.awaiting_input)),
+      pending_question: pending,
+      pending_question_count: Number(source?.pending_question_count ?? pending?.questions?.length ?? (pending ? 1 : 0)) || 0,
+      pending_question_mode: source?.pending_question_mode ?? pending?.mode ?? null,
+    };
+  }
+  // 跨槽快照字段保留：缺字段不等于关闭；精简快照沿用旧载荷；显式关闭同步清空计数与模式。
+  function applyThreadQuestionState(prev, update, {preserveWhenMissing = false} = {}) {
+    if (!update || typeof update !== 'object') return {...prev};
+    const hasFields = Object.hasOwn(update, 'awaiting_input') || Object.hasOwn(update, 'pending_question');
+    if (preserveWhenMissing && !hasFields && (prev?.awaiting_input || prev?.pending_question)) return {...prev, ...update};
+    const nextPending = activePendingQuestion(update);
+    if (nextPending || questionStateFlag(update.awaiting_input)) {
+      const pending = nextPending || prev?.pending_question || null;
+      return {...prev, ...update, ...questionStateFromThread({...update, pending_question: pending})};
+    }
+    return {...prev, ...update, awaiting_input: false, pending_question: null, pending_question_count: 0, pending_question_mode: null};
+  }
+  function findQuestionOwnerMessage(messages, pending) {
+    const list = Array.isArray(messages) ? messages : [];
+    const hasMessageId = pending?.message_id != null && String(pending.message_id) !== '';
+    const hasToolId = pending?.tool_id != null && String(pending.tool_id) !== '';
+    // 新问题带显式归属时必须精确命中，不能回退到上一问的旧 assistant。
+    if (hasMessageId) return list.find(item => item?.role === 'assistant' && String(item.id) === String(pending.message_id)) || null;
+    if (hasToolId) return list.find(item => item?.role === 'assistant' && (item.tool_events || []).some(tool => String(tool?.id) === String(pending.tool_id))) || null;
+    if (list[list.length - 1]?.role === 'assistant') return list[list.length - 1];
+    return list.findLast(item => item?.role === 'assistant' && item.status === 'streaming') || null;
+  }
+  function resolveQuestionResolution(pending, {action, payload, answeredAt} = {}) {
+    const actionKind = ['skip', 'skipped', 'decline', 'cancel', 'cancelled'].includes(String(action || '').toLowerCase()) ? 'skip' : 'answer';
+    return {
+      question_id: pending.id ?? pending.question_id ?? '',
+      action: actionKind,
+      answers: payload && typeof payload.answers === 'object' ? payload.answers : {},
+      note: payload && typeof payload.note === 'string' ? payload.note : '',
+      questions: Array.isArray(payload?.questions) ? payload.questions : (pending.questions || []),
+      title: pending.title || pending.message || '',
+      answered_at: answeredAt ?? Date.now() / 1000,
+    };
+  }
+  function isQuestionToolEvent(tool) {
+    return Boolean(tool && ['name', 'tool', 'title', 'kind'].some(field => /ask_?question|askuserquestion|request_?user_?input|requestuserinput|elicitation/i.test(String(tool[field] || ''))));
+  }
+  const FINISHED_QUESTION_STATUSES = new Set(['done', 'completed', 'success', 'cancelled', 'canceled', 'skipped']);
+  function pendingQuestionIds(pending) {
+    return new Set([pending?.id, pending?.question_id].map(value => String(value ?? '').trim()).filter(Boolean));
+  }
+  function questionSourceId(source, includeItemId = false) {
+    return [source?.question_resolution?.question_id, source?.question_id, includeItemId ? source?.id : '']
+      .map(value => String(value ?? '').trim()).find(Boolean) || '';
+  }
+  function questionToolCanCarryPending(tool, pending) {
+    if (!isQuestionToolEvent(tool) || tool.question_resolution) return false;
+    if (FINISHED_QUESTION_STATUSES.has(String(tool.status || '').trim().toLowerCase())) return false;
+    const toolQuestionId = questionSourceId(tool), pendingIds = pendingQuestionIds(pending);
+    return !toolQuestionId || !pendingIds.size || pendingIds.has(toolQuestionId);
+  }
+  function findPendingQuestionTool(tools, pending) {
+    const list = Array.isArray(tools) ? tools : [], pendingToolId = String(pending?.tool_id ?? '').trim();
+    if (pendingToolId) {
+      const exact = list.find(item => String(item?.id ?? '').trim() === pendingToolId);
+      if (questionToolCanCarryPending(exact, pending)) return exact;
+    }
+    return list.findLast(item => questionToolCanCarryPending(item, pending)) || null;
+  }
+  function questionTraceItemCanCarryPending(item, pending) {
+    if (item?.kind !== 'question' || item.question_resolution) return false;
+    if (FINISHED_QUESTION_STATUSES.has(String(item.status || '').trim().toLowerCase())) return false;
+    const itemQuestionId = questionSourceId(item, true), pendingIds = pendingQuestionIds(pending);
+    return !itemQuestionId || !pendingIds.size || pendingIds.has(itemQuestionId);
+  }
+  function applyQuestionResolutionToTrace(msg, pending, resolution) {
+    const trace = msg?.stage_metrics?.trace_stream;
+    if (!Array.isArray(trace)) return false;
+    const pendingIds = pendingQuestionIds(pending), pendingToolId = String(pending?.tool_id ?? '').trim();
+    const item = trace.find(entry => {
+      if (entry?.kind !== 'question') return false;
+      const entryQuestionId = questionSourceId(entry, true);
+      if (entryQuestionId && pendingIds.size && !pendingIds.has(entryQuestionId)) return false;
+      const byQuestionId = Boolean(entryQuestionId && pendingIds.has(entryQuestionId));
+      const byToolId = Boolean(pendingToolId && String(entry.tool_id ?? '').trim() === pendingToolId);
+      return (byQuestionId || byToolId) && (byQuestionId || questionTraceItemCanCarryPending(entry, pending));
+    });
+    if (!item) return false;
+    item.status = resolution.action === 'skip' ? 'skipped' : 'answered';
+    if (!item.question_resolution) item.question_resolution = resolution;
+    return true;
+  }
+  // 工具/轨迹/兜底项共用同一回写入口，保留消息既有字段与旧题快照，避免多轮提问泄漏。
+  function applyQuestionResolutionToMessage(msg, pending, resolution) {
+    if (!msg || !pending) return false;
+    const tool = findPendingQuestionTool(msg.tool_events, pending);
+    const traceUpdated = applyQuestionResolutionToTrace(msg, pending, resolution);
+    if (tool) {
+      tool.question_resolution = resolution;
+      if (tool.status === 'running') tool.status = resolution.action === 'skip' ? 'cancelled' : 'done';
+    } else if (!traceUpdated) {
+      const answeredList = Array.isArray(msg._inlineAnsweredQuestions) ? msg._inlineAnsweredQuestions : (msg._inlineAnsweredQuestions = []);
+      const key = questionIdentityKey(resolution);
+      const duplicate = answeredList.some(item => questionIdentityKey(item?.question_resolution) === key);
+      if (!duplicate) answeredList.push({kind: 'question', tool_id: pending.tool_id ?? '', question_resolution: resolution});
+    }
+    return true;
+  }
+
   const $ = (id) => document.getElementById(id);
 
+  // 引擎图标白名单独立于 UI 图标字典，确保 plus/bell 等名称不会被误判为引擎图标。
+  const ENGINE_ICONS = Object.freeze({
+    agy: ICONS.agy, codex: ICONS.codex, claude: ICONS.claude, kimi: ICONS.kimi,
+    glm: ICONS.glm, muse: ICONS.muse, workbuddy: ICONS.workbuddy,
+    workbuddy_intl: ICONS.workbuddy_intl, droid: ICONS.droid, deepseek: ICONS.deepseek,
+    pi: ICONS.pi, openclaw: ICONS.openclaw, qoder: ICONS.qoder, builtin_agent: ICONS.builtin_agent,
+    qwen: ICONS.qwen, opencode: ICONS.opencode, goose: ICONS.goose, gemini: ICONS.gemini,
+    'cursor-agent': ICONS['cursor-agent'], copilot: ICONS.copilot, aider: ICONS.aider,
+    hermes: ICONS.hermes, auggie: ICONS.auggie, vibe: ICONS.vibe, amp: ICONS.amp,
+    cline: ICONS.cline, kiro: ICONS.kiro,
+    devin: ICONS.devin, grok: ICONS.grok, minimax: ICONS.minimax,
+    'gitlab-duo': ICONS['gitlab-duo'], junie: ICONS.junie, kilo: ICONS.kilo,
+    trae: ICONS.trae, windsurf: ICONS.windsurf, roo: ICONS.roo,
+    continue: ICONS.continue, cody: ICONS.cody, amazonq: ICONS.amazonq,
+    zed: ICONS.zed, crush: ICONS.crush, ollama: ICONS.ollama
+  });
+
+  // ACP Registry 与行业常见命名统一映射到品牌图标；键名使用连字符，匹配时兼容下划线。
+  const ENGINE_ICON_ALIASES = Object.freeze({
+    'amp-acp': 'amp',
+    'antigravity-acp': 'agy', antigravity: 'agy',
+    'claude-acp': 'claude', 'claude-code': 'claude',
+    'codex-acp': 'codex',
+    'codebuddy-code': 'workbuddy', codebuddy: 'workbuddy',
+    cursor: 'cursor-agent',
+    'factory-droid': 'droid',
+    'github-copilot-cli': 'copilot', 'github-copilot': 'copilot',
+    'glm-acp-agent': 'glm',
+    'grok-build': 'grok',
+    'kimi-code': 'kimi',
+    kilocode: 'kilo', 'kilo-code': 'kilo',
+    'minimax-code': 'minimax',
+    'mistral-vibe': 'vibe',
+    'muse-code': 'muse',
+    'opencode-v2': 'opencode',
+    'pi-acp': 'pi',
+    'q-cli': 'amazonq', 'amazon-q': 'amazonq',
+    qodercli: 'qoder', 'qoder-cli': 'qoder',
+    'qwen-code': 'qwen',
+    'roo-code': 'roo',
+    codeium: 'windsurf',
+    'zed-agent': 'zed'
+  });
+
+  function engineIconVariants(key) {
+    return [...new Set([key, key.replace(/-/g, '_'), key.replace(/_/g, '-')])];
+  }
+
+  function findHandDrawnEngineIcon(key) {
+    const lookup = candidate => {
+      if (Object.prototype.hasOwnProperty.call(ENGINE_ICONS, candidate)) return ENGINE_ICONS[candidate];
+      if (!Object.prototype.hasOwnProperty.call(ENGINE_ICON_ALIASES, candidate)) return '';
+      return ENGINE_ICONS[ENGINE_ICON_ALIASES[candidate]] || '';
+    };
+    for (const candidate of engineIconVariants(key)) {
+      const icon = lookup(candidate);
+      if (icon) return icon;
+    }
+    // 未登记的组合式 ID 可逐级剥离常见尾缀，如 kiro-cli、nova-acp-cli。
+    let stem = key;
+    while (true) {
+      const next = stem.replace(/-(?:acp|cli|agent|code)$/, '');
+      if (next === stem) break;
+      stem = next;
+    }
+    if (stem !== key) {
+      for (const candidate of engineIconVariants(stem)) {
+        const icon = lookup(candidate);
+        if (icon) return icon;
+      }
+    }
+    return '';
+  }
+
+  function normalizeEngineId(eid) {
+    if (typeof eid !== 'string') return '';
+    return eid.trim().toLowerCase().replace(/^(?:ext|acp):/, '');
+  }
+
+  // 明暗主题均保持高对比的精选色板；FNV-1a 哈希让同一引擎跨刷新获得同一配色。
+  const FALLBACK_ENGINE_COLORS = Object.freeze([
+    '#0369a1', '#7c3aed', '#c2410c', '#0f766e', '#be185d', '#4d7c0f',
+    '#a16207', '#4338ca', '#b91c1c', '#0e7490', '#6d28d9', '#047857',
+    '#a21caf', '#9f1239', '#1d4ed8', '#3f6212'
+  ]);
+  const fallbackEngineIconCache = new Map();
+
+  function buildFallbackEngineIcon(engineId) {
+    const key = normalizeEngineId(engineId);
+    if (!key) return ICONS.custom;
+    const cached = fallbackEngineIconCache.get(key);
+    if (cached) return cached;
+    // 仅截取 ASCII 字母数字作为缩写词，绝不把原始 ID 插入 SVG，避免 HTML/属性注入。
+    const words = key.split(/[^a-z0-9]+/).filter(Boolean);
+    const initials = words.length ? words.slice(0, 2).map(word => word[0].toUpperCase()).join('') : '?';
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < key.length; i++) {
+      hash ^= key.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    const color = FALLBACK_ENGINE_COLORS[hash % FALLBACK_ENGINE_COLORS.length];
+    const shape = (hash >>> 8) % 4;
+    // 不同哈希位选择外框，避免颜色与外框索引同步变化而产生固定组合。
+    const shapes = [
+      '<rect x="3.5" y="3.5" width="17" height="17" rx="4"/>',
+      '<circle cx="12" cy="12" r="9"/>',
+      '<path d="m12 2.8 8 4.6v9.2l-8 4.6-8-4.6V7.4z"/>',
+      '<polygon points="8 3 16 3 21 8 21 16 16 21 8 21 3 16 3 8"/>'
+    ];
+    // 内联描边优先于侧栏 .pc-row-ic svg 的 currentColor 规则，保证动态外框显示哈希选中的颜色和线宽。
+    const svg = '<svg viewBox="0 0 24 24" fill="none" stroke="' + color + '" stroke-width="1.9" style="stroke:' + color + ';stroke-width:1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+      + shapes[shape]
+      + '<text x="12" y="12.4" text-anchor="middle" dominant-baseline="central" fill="' + color
+      + '" stroke="none" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="'
+      + (initials.length > 1 ? '9.5' : '12') + '" font-weight="700">' + initials + '</text></svg>';
+    // 限制异常大量唯一 ID 的缓存体积，超限后整体清空，不影响任何既有图标的确定性。
+    if (fallbackEngineIconCache.size >= 512) fallbackEngineIconCache.clear();
+    fallbackEngineIconCache.set(key, svg);
+    return svg;
+  }
+
   function iconForEngine(eid) {
-    if (String(eid || '').startsWith('custom_')) return ICONS.custom;
-    return ICONS[eid] || ICONS.agy;
+    const key = normalizeEngineId(eid);
+    if (!key) return ICONS.custom;
+    // 顺序：完整品牌 ID → ACP/CLI 别名 → 常见尾缀剥离；最后才生成动态徽标。
+    return findHandDrawnEngineIcon(key) || buildFallbackEngineIcon(key);
   }
 
   // Token 数量格式化：万亿(T) / 十亿(B) / 百万(M) / 千(k)

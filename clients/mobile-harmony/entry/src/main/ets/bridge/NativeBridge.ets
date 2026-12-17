@@ -6,7 +6,7 @@ import { UpdateChecker } from '../updater/UpdateChecker';
 import { ServerStore } from '../store/ServerStore';
 
 // 与 mobile-harmony/AppScope/app.json5 的 versionName 保持一致。
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 const NOTIFICATION_CHANNEL = 'tailai_tasks';
 const METHOD_NAMES: string[] = ['dispatch', 'navigate'];
 
@@ -216,7 +216,7 @@ export class NativeBridge {
     const slot: notificationManager.NotificationSlot = {
       id: NOTIFICATION_CHANNEL,
       name: '任务提醒',
-      description: 'TailAI 任务完成与重要状态提醒',
+      description: 'CrewDeck 任务完成与重要状态提醒',
       type: notificationManager.NotificationSlotType.SOCIAL_COMMUNICATION,
       level: notificationManager.NotificationLevel.LEVEL_DEFAULT
     };

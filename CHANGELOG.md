@@ -2,6 +2,48 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## v1.3.0 (2026-12-17)
+
+### Engine ecosystem & account control
+
+- **Broader native engine coverage**: added Qoder discovery and WorkBuddy China / international logical engines, with site-aware account storage, login guidance, quota views, and routing.
+- **Public ACP runtime**: native drivers and ACP extensions share streaming text/thinking/plan/tool/usage events, plan/auto permission policies, multi-turn resume, cancellation, and process-group cleanup.
+- **Per-account concurrency balancing**: cross-process file-lock leases enforce configurable single-account concurrency, queue excess work without burning tokens, release stale slots after process exit, and respect explicit account locks and exit capacity.
+- **Unified account API Key lifecycle**: supported engines use one masked status/set/clear flow; new endpoints reject the legacy clear sentinel, validate key format, and never return plaintext keys.
+- **429 cooldown and recovery**: transient rate-limit and concurrency errors enter a short, visible cooldown; account selection skips cooling slots and reconciles stale state instead of retrying the same account blindly.
+
+### Orchestration, usage & local files
+
+- **Reviewer/worker parallelism**: 1/2/4/6/8-way parallel execution combines scoped write locks, queued waits, objective verification, same-side blind review, and step-level subagent traces.
+- **On-demand single-file fetch**: the PC companion agent can read one allowed local file through chunked RPC instead of syncing an entire disk; workspace allowlists, path-escape checks, symlink/reparse-point rejection, and size limits remain enforced.
+- **Lightweight SWR usage ledger**: stale-while-revalidate responses keep analytics responsive, cross-process `data_version` changes refresh `/ws/events`, and failed rounds are excluded from completed-turn totals.
+- **Quota and account views**: 7/30-day trends, cache-hit rate, service/model/account rankings, cooldown state, and per-account concurrency are exposed without treating provider quota pages as replaceable by local estimates.
+
+### IM, interaction & frontend
+
+- **IM multi-instance channels**: WeChat, Feishu, and Telegram support multiple independently paired instances with separate routing defaults, allowlists, runtime state, and shared cross-slot persistence.
+- **Interactive questions in chat**: main-thread and subagent questions are rendered for IM, pushed to the originating chat, and can be answered directly so the waiting run continues.
+- **Four-viewport UI polish**: desktop light/dark, iPad, and mobile layouts were checked for clipped controls, horizontal overflow, sheet truncation, and tap obstruction.
+- **Streaming debounce**: batched streaming updates reduce redundant rendering while preserving tool status, subagent cards, question state, and final content.
+- **Thinking-stream and tablet anti-jitter**: stable summary rows, reusable full-trace signatures, single-run auto-fold transitions, and clamped terminal scroll anchoring prevent horizontal jumps and bottom overshoot; iPad portrait/landscape telemetry and status-bar layouts stay fixed while tokens and elapsed time grow.
+- **Updated v1.3.0 visuals**: the architecture diagram and seven workbench/settings/analytics/IM/mobile/client previews match the released interface and M4 brand system.
+
+### Six native clients & desktop packages
+
+- **v1.3.0 client rollout**: Windows, macOS, Linux, Android, iOS, and HarmonyOS client versions and release metadata were synchronized to 1.3.0.
+- **Desktop engine and local-file plugin**: desktop packages embed the backend plus the PC companion/file addon; frozen sidecar checks verify the new account, ACP, local-file, and frontend modules are actually included.
+- **Unified connection experience**: the shared connect page and CrewDeck-visible branding are synchronized across desktop, Android, iOS, HarmonyOS, and PWA.
+- **Compatibility identifiers retained**: `dev.tailai.client`, the Tauri updater public key, `window.TailAINative`, `tailai.servers.v1`, and the `tailai-subagent` alias remain valid; `crewdeck-subagent` is the primary command.
+
+### Deployment, reliability & privacy
+
+- **Blue-green draining**: the fixed router switches new work to the active slot while existing HTTP/WebSocket conversations remain sticky to the draining slot; draining responses can be retried against the active slot.
+- **Lease-safe recovery**: heartbeat-backed `active_run_leases` protect active runs; startup recovery only reaps orphaned or expired work and never bulk-interrupts running or streaming sessions.
+- **Cross-slot state refresh**: SQLite `data_version` polling refreshes the event stream after writes from the other slot.
+- **Loopback-only control plane**: `/internal/runtime-status`, `/internal/drain`, and `/__router__/*` require direct loopback access plus `ss --cgroup` socket ownership checks and must not be exposed by Caddy or Tailscale Serve.
+- **Brand and documentation dual recognition**: public documentation consistently uses CrewDeck while preserving documented TailAI compatibility identifiers and commands.
+- **Privacy and release hardening**: documentation, skills, client metadata, and release assets were audited for private domains, instance addresses, production paths, credentials, and internal exit identifiers; public examples use `/opt/crewdeck` or `~/CrewDeck`.
+
 ## v1.2.1 (2026-12-13)
 
 ### Usage analytics polish

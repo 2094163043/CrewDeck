@@ -36,6 +36,9 @@ class InboundIMMessage:
     context_token: str = ''
     chat_type: str = 'private'
     raw: dict[str, Any] = field(default_factory=dict)
+    instance_id: str = ''
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    quoted_text: str = ''
 
 class IMProtocolError(Exception):
     def __init__(self, code: str, message: str):
@@ -47,22 +50,129 @@ class IMProtocolError(Exception):
         return self.message
 
 
+def parse_im_command(text: str) -> tuple[str, str]:
+    """按完整命令词解析 IM 命令，并剥离 Telegram 的 @机器人 后缀。"""
+    if not isinstance(text, str):
+        return '', ''
+    match = re.fullmatch(r'\s*/([A-Za-z][A-Za-z0-9_-]*)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*?))?\s*', text)
+    if not match:
+        return '', ''
+    return match.group(1), match.group(2) or ''
+
+
+def format_markdown_for_im(text: str, channel: str = 'wechat') -> str:
+    """将常见 Markdown 转为 IM 纯文本，代码块内容与缩进原样保留。"""
+    if not isinstance(text, str):
+        return ''
+    del channel  # 三个通道均发送纯文本，保留参数以兼容既有调用。
+    blocks: list[str] = []
+    in_fence = False
+    for line in text.splitlines(keepends=True):
+        if re.match(r'^\s{0,3}(`{3,}|~{3,})', line):
+            in_fence = not in_fence
+            blocks.append(line)
+            continue
+        if in_fence:
+            blocks.append(line)
+            continue
+        ending = '\n' if line.endswith('\n') else ''
+        body = line[:-1] if ending else line
+        body = re.sub(r'^\s{0,3}#{1,6}\s+', '', body)
+        body = re.sub(r'!?(\[([^\]]+)\])\((https?://[^\s)]+)\)',
+                      lambda m: f'{m.group(2)} ({m.group(3)})', body)
+        body = re.sub(r'(`+)(.+?)\1', lambda m: m.group(2), body)
+        body = re.sub(r'(\*\*|__)(.+?)\1', lambda m: m.group(2), body)
+        body = re.sub(r'(?<!\w)(\*|_)([^\n]+?)\1(?!\w)', lambda m: m.group(2), body)
+        blocks.append(body + ending)
+    return ''.join(blocks)
+
+
+def _fence_at(line: str, current: tuple[str, str] | None) -> tuple[str, str] | None:
+    """识别围栏代码块状态，返回围栏标记与语言。"""
+    match = re.match(r'^[ \t]{0,3}(`{3,})([^`\r\n]*)(?:\r?\n)?$', line)
+    if not match:
+        return current
+    marker, language = match.group(1), match.group(2).strip()
+    if current is not None:
+        if marker.startswith(current[0]) and not language:
+            return None
+        return current
+    return marker, language
+
+
+def _fence_state_after(text: str, current: tuple[str, str] | None = None) -> tuple[str, str] | None:
+    for line in text.splitlines(keepends=True):
+        current = _fence_at(line, current)
+    return current
+
+
 def chunk_text(text: str, limit: int = 3500) -> list[str]:
-    """优先按空行、段落、换行切片；单行超限时再按长度硬切。"""
+    """优先按段落和换行切片，并为跨片代码块自动闭合、重开围栏。"""
     if limit <= 0:
         raise ValueError('分片长度必须为正整数')
+    if not isinstance(text, str):
+        raise TypeError('分片文本必须为字符串')
+    if not text.strip():
+        return []
     chunks: list[str] = []
-    for paragraph in text.split('\n\n'):
-        if not paragraph.strip():
-            continue
-        while len(paragraph) > limit:
-            cut = paragraph.rfind('\n', 0, limit + 1)
-            cut = cut if cut > 0 else limit
-            chunks.append(paragraph[:cut])
-            paragraph = paragraph[cut:].lstrip('\n')
-        if paragraph:
-            chunks.append(paragraph)
-    return chunks
+    remaining = text
+    opening = ''
+    fence: tuple[str, str] | None = None
+    while remaining:
+        closing = ''
+        if fence is not None:
+            closing = ('\n' if opening and not opening.endswith('\n') else '') + fence[0]
+        if len(opening) + len(remaining) + len(closing) <= limit:
+            final_fence = _fence_state_after(remaining, fence)
+            final_close = ''
+            if final_fence is not None:
+                final_close = ('\n' if not remaining.endswith('\n') else '') + final_fence[0]
+            chunks.append(opening + remaining + final_close)
+            break
+        # 预留围栏开销；极小 limit 下也至少前进一个字符，避免死循环。
+        capacity = max(1, limit - len(opening) - len(closing))
+        window = remaining[:capacity + 1]
+        paragraph_cut = window.find('\n\n')
+        newline_cut = window.rfind('\n')
+        consume_newline = False
+        if paragraph_cut >= 0:
+            # 标准段落分隔符作为切分边界；额外空行保留到下一片。
+            cut = paragraph_cut + 2
+        elif newline_cut > 0:
+            # 普通换行仅消耗切分使用的一个字符，不用 lstrip 吞后续空行。
+            cut = newline_cut
+            consume_newline = True
+        else:
+            cut = min(capacity, len(remaining))
+        while True:
+            body = remaining[:cut]
+            next_fence = _fence_state_after(body, fence)
+            close = ''
+            if next_fence is not None:
+                close = ('\n' if not body.endswith('\n') else '') + next_fence[0]
+            total_length = len(opening) + len(body) + len(close)
+            if total_length <= limit or cut <= 1:
+                break
+            cut = max(1, cut - (total_length - limit))
+        chunks.append(opening + body + close)
+        consume_newline = consume_newline and cut == newline_cut
+        remaining = remaining[cut + 1:] if consume_newline else remaining[cut:]
+        fence = next_fence
+        opening = f'{fence[0]}{fence[1]}\n' if fence is not None else ''
+    # 即使全文未超限，也优先按段落拆分；仅移除标准分隔符，额外空行仍保留。
+    preferred: list[str] = []
+    for chunk in chunks:
+        if (len(chunk) <= limit and '\n\n' in chunk
+                and not re.search(r'^[ \t]{0,3}`{3,}', chunk, re.M)):
+            for part in re.findall(r'.*?(?:\n\n|$)', chunk, re.S):
+                if not part:
+                    continue
+                part = part[:-2] if part.endswith('\n\n') else part
+                if part:
+                    preferred.append(part)
+        elif chunk:
+            preferred.append(chunk)
+    return preferred
 
 
 def mask_secret(value: str) -> str:
@@ -99,6 +209,142 @@ def validate_http_url(url: str, *, https_only: bool = False) -> str:
 
 def _error(code: str, message: str) -> IMProtocolError:
     return IMProtocolError(code, f'{message}（协议错误码：{code}）')
+
+
+def _attachment(kind: str, summary: str, **values: Any) -> dict[str, Any]:
+    """只保留附件展示所需的脱敏元数据。"""
+    result: dict[str, Any] = {'kind': kind}
+    for key in ('name', 'mime', 'size'):
+        value = values.get(key)
+        if value is not None and value != '':
+            result[key] = value
+    if summary:
+        result['summary'] = str(summary)[:300]
+    return result
+
+
+def _telegram_attachment(message: dict[str, Any]) -> list[dict[str, Any]]:
+    attachments: list[dict[str, Any]] = []
+    photos = message.get('photo') or []
+    if isinstance(photos, list) and photos:
+        photo = max((item for item in photos if isinstance(item, dict)),
+                    key=lambda item: int(item.get('width') or 0) * int(item.get('height') or 0), default={})
+        if photo:
+            attachments.append(_attachment('image', '[图片]', mime='image/jpeg',
+                                           size=photo.get('file_size'), name=photo.get('file_name')))
+    labels = {'document': ('file', '[文件]'), 'voice': ('voice', '[语音]'),
+              'audio': ('audio', '[音频]'), 'video': ('video', '[视频]'),
+              'sticker': ('sticker', '[表情]')}
+    for key, (kind, label) in labels.items():
+        value = message.get(key)
+        if not isinstance(value, dict):
+            continue
+        summary = label
+        for field_name in ('emoji', 'set_name', 'title', 'performer'):
+            if value.get(field_name):
+                summary += ' ' + str(value[field_name])
+                break
+        if value.get('duration') is not None:
+            summary += f" {value['duration']}秒"
+        attachments.append(_attachment(
+            kind, summary, name=value.get('file_name'),
+            mime=value.get('mime_type'), size=value.get('file_size'),
+            **{'width': value.get('width'), 'height': value.get('height'),
+               'duration': value.get('duration')}))
+    return attachments
+
+
+def _wechat_items(message: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str]:
+    """提取微信文本、附件摘要和引用文本，未知非文本类型也不会丢弃。"""
+    texts: list[str] = []
+    attachments: list[dict[str, Any]] = []
+    quoted: list[str] = []
+    type_kinds = {2: 'image', 3: 'voice', 4: 'file', 5: 'video', 6: 'sticker'}
+    for item in message.get('item_list') or []:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get('type', '')).lower()
+        payload = next((value for key, value in item.items()
+                        if key.endswith('_item') and isinstance(value, dict)), {})
+        text_value = payload.get('text')
+        if item_type == '1' and isinstance(text_value, str):
+            texts.append(text_value)
+            continue
+        combined = ' '.join([item_type, *map(str, item.keys()), *map(str, payload.keys())]).lower()
+        if any(word in combined for word in ('quote', 'reply', 'refer')):
+            for key in ('text', 'content', 'title', 'summary'):
+                value = payload.get(key)
+                if isinstance(value, str) and value.strip():
+                    quoted.append(value.strip()[:500])
+                    break
+            if quoted:
+                continue
+        kind = 'other'
+        for candidate in ('image', 'voice', 'audio', 'file', 'video', 'sticker', 'emoji'):
+            if candidate in combined:
+                kind = 'sticker' if candidate == 'emoji' else candidate
+                break
+        else:
+            kind = type_kinds.get(item.get('type'), 'other')
+        summary = next((payload.get(key) for key in ('summary', 'text', 'title', 'description')
+                        if isinstance(payload.get(key), str) and payload.get(key)), '')
+        if not summary:
+            summary = {'image': '[图片]', 'voice': '[语音]', 'audio': '[音频]',
+                       'file': '[文件]', 'video': '[视频]', 'sticker': '[表情]',
+                       'other': '[附件]'}[kind]
+        if payload.get('duration') is not None:
+            summary += f" {payload['duration']}秒"
+        attachments.append(_attachment(
+            kind, summary, name=payload.get('file_name') or payload.get('name') or payload.get('filename'),
+            mime=payload.get('mime_type') or payload.get('mime') or payload.get('content_type'),
+            size=payload.get('size') or payload.get('file_size')))
+    return ''.join(texts), attachments, '\n'.join(quoted)
+
+
+def _send_failure(exc: Exception, sent: int, total: int) -> IMProtocolError:
+    """为分片发送失败补充明确的已发送片数。"""
+    message = f'消息分片发送失败，已发送 {sent}/{total} 片'
+    if isinstance(exc, IMProtocolError):
+        return IMProtocolError(exc.code, f'{message}：{exc.message}')
+    return IMProtocolError('send_failed', f'{message}：{exc}')
+
+
+def _safe_qr_image(image: str) -> str | None:
+    """识别二维码图片 URI、URL、SVG 与常见图片 base64，避免二次编码。"""
+    image = image.strip()
+    if re.match(r'^data:image/(?:png|jpe?g|svg\+xml|webp|gif);base64,[A-Za-z0-9+/=\s]+$', image, re.I):
+        encoded = image.split(',', 1)[1]
+        try:
+            base64.b64decode(''.join(encoded.split()), validate=True)
+        except ValueError:
+            return None
+        return image
+    if re.match(r'^https?://', image, re.I):
+        try:
+            validate_http_url(image)
+        except IMProtocolError:
+            return None
+        suffix = urlsplit(image).path.rsplit('.', 1)[-1].lower() if '.' in urlsplit(image).path else ''
+        return image if suffix in {'png', 'jpg', 'jpeg', 'svg', 'webp', 'gif'} else None
+    if re.search(r'<svg[\s>]', image, re.I):
+        return 'data:image/svg+xml;base64,' + base64.b64encode(image.encode('utf-8')).decode('ascii')
+    compact = ''.join(image.split())
+    if len(compact) < 8 or not re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', compact):
+        return None
+    try:
+        decoded = base64.b64decode(compact + '=' * (-len(compact) % 4), validate=True)
+    except ValueError:
+        return None
+    mime = ''
+    if decoded.startswith(b'\x89PNG\r\n\x1a\n'):
+        mime = 'png'
+    elif decoded.startswith(b'\xff\xd8\xff'):
+        mime = 'jpeg'
+    elif decoded.lstrip().lower().startswith((b'<svg', b'<?xml')) and b'<svg' in decoded.lower():
+        mime = 'svg+xml'
+    if not mime:
+        return None
+    return f'data:image/{mime};base64,{compact}'
 
 
 async def _response_json(response: httpx.Response) -> dict[str, Any]:
@@ -184,23 +430,38 @@ class TelegramAdapter(_HTTPAdapter):
                 if not isinstance(msg, dict):
                     continue
                 sender, chat = msg.get('from') or {}, msg.get('chat') or {}
-                text = msg.get('text') or msg.get('caption')
-                if sender.get('is_bot') or not text:
+                text = msg.get('text') or msg.get('caption') or ''
+                attachments = _telegram_attachment(msg)
+                reply = msg.get('reply_to_message') or {}
+                quoted_text = reply.get('text') or reply.get('caption') or ''
+                if sender.get('is_bot') or (not isinstance(text, str)):
+                    continue
+                if not text.strip():
+                    text = ''
+                if not text and not attachments and not quoted_text.strip():
                     continue
                 messages.append(InboundIMMessage(
                     'telegram', str(msg.get('message_id', '')), str(sender.get('id', '')),
-                    str(chat.get('id', '')), text, reply_to_id=str((msg.get('reply_to_message') or {}).get('message_id', '')),
-                    chat_type=chat.get('type', 'private'), raw=msg))
+                    str(chat.get('id', '')), text, reply_to_id=str(reply.get('message_id', '')),
+                    chat_type=chat.get('type', 'private'), raw=msg,
+                    attachments=attachments, quoted_text=quoted_text))
         return messages, new_offset
     async def send_message(self, bot_token: str, chat_id: str, text: str, *,
                            reply_to_message_id: str = '', proxy_url: str = '') -> dict:
         result: dict[str, Any] = {}
-        for index, part in enumerate(chunk_text(text, 4000)):
-            payload: dict[str, Any] = {'chat_id': chat_id, 'text': part}
-            if index == 0 and isinstance(reply_to_message_id, str) and reply_to_message_id.isascii() and reply_to_message_id.isdigit():
-                payload['reply_to_message_id'] = int(reply_to_message_id)
-            data = await self._call('sendMessage', bot_token, proxy_url, json=payload)
-            result = data.get('result') or {}
+        parts = chunk_text(text, 4000)
+        sent = 0
+        try:
+            for index, part in enumerate(parts):
+                payload: dict[str, Any] = {'chat_id': chat_id, 'text': part}
+                if index == 0 and isinstance(reply_to_message_id, str) and reply_to_message_id.isascii() and reply_to_message_id.isdigit():
+                    payload['reply_to_message_id'] = int(reply_to_message_id)
+                data = await self._call('sendMessage', bot_token, proxy_url, json=payload)
+                result = data.get('result') or {}
+                sent += 1
+        except Exception as exc:
+            raise _send_failure(exc, sent, len(parts)) from exc
+        result.update({'sent_chunks': sent, 'total_chunks': len(parts)})
         return result
     async def send_chat_action(self, bot_token: str, chat_id: str, *, action: str = 'typing',
                                proxy_url: str = '') -> None:
@@ -250,9 +511,12 @@ class WeChatILinkAdapter(_HTTPAdapter):
         qrcode = str(payload.get('qrcode') or '')
         if not qrcode:
             raise _error('invalid_response', '微信扫码登录响应缺少二维码内容')
-        image = payload.get('qrcode_img_content') or qrcode
+        image = str(payload.get('qrcode_img_content') or qrcode).strip()
+        image_uri = _safe_qr_image(image)
+        if image_uri is None:
+            image_uri = make_qr_svg_data_uri(image)
         return {'qrcode': qrcode, 'qrcode_img_content': image,
-                'qrcode_svg': make_qr_svg_data_uri(image), 'base_url': base_url or self.DEFAULT_BASE_URL}
+                'qrcode_svg': image_uri, 'base_url': base_url or self.DEFAULT_BASE_URL}
     async def poll_qr_status(self, qrcode: str, *, base_url: str = '') -> dict:
         url = self._url('/ilink/bot/get_qrcode_status', base_url, {'qrcode': qrcode})
         data = await self._request('GET', url, headers=self.build_headers())
@@ -283,16 +547,22 @@ class WeChatILinkAdapter(_HTTPAdapter):
             msg = wrapper.get('msg', wrapper) if isinstance(wrapper, dict) else {}
             if not isinstance(msg, dict) or not msg.get('from_user_id') or msg.get('message_type') in (2, '2'):
                 continue
-            texts = [item.get('text_item', {}).get('text', '') for item in msg.get('item_list') or []
-                     if isinstance(item, dict) and item.get('type') == 1]
-            text = ''.join(filter(None, texts))
-            if not text:
+            text, attachments, quoted_text = _wechat_items(msg)
+            if not text.strip() and not attachments and not quoted_text.strip():
                 continue
             sender = str(msg['from_user_id'])
+            chat_id = sender
+            chat_type = 'private'
+            for group_field in ('group_id', 'room_id', 'chat_id'):
+                candidate = msg.get(group_field)
+                if candidate is not None and str(candidate) and str(candidate) != sender:
+                    chat_id = str(candidate)
+                    chat_type = 'group'
+                    break
             messages.append(InboundIMMessage(
-                'wechat', str(msg.get('message_id') or msg.get('client_id') or ''), sender, sender, text,
-                context_token=msg.get('context_token', ''),
-                chat_type=msg.get('chat_type') or msg.get('message_type_name') or 'private', raw=msg))
+                'wechat', str(msg.get('message_id') or msg.get('client_id') or ''), sender, chat_id, text,
+                context_token=msg.get('context_token', ''), chat_type=chat_type, raw=msg,
+                attachments=attachments, quoted_text=quoted_text))
         return messages, str(payload.get('get_updates_buf') or data.get('get_updates_buf') or get_updates_buf)
     async def send_message(self, bot_token: str, to_user_id: str, text: str, *, context_token: str,
                            base_url: str = '') -> dict:
@@ -300,15 +570,46 @@ class WeChatILinkAdapter(_HTTPAdapter):
             raise IMProtocolError('context_token_expired', '微信上下文令牌缺失或已过期，请在微信中向机器人发送任意消息刷新')
         url = validate_http_url(base_url or self.DEFAULT_BASE_URL, https_only=True).rstrip('/') + '/ilink/bot/sendmessage'
         result: dict[str, Any] = {}
-        for part in chunk_text(text, 1800):
-            body = {'msg': {'from_user_id': '', 'to_user_id': to_user_id, 'client_id': uuid4().hex,
-                            'message_type': 2, 'message_state': 2, 'context_token': context_token,
-                            'item_list': [{'type': 1, 'text_item': {'text': part}}]},
-                    'base_info': {'channel_version': '1.0.0'}}
-            data = await self._request('POST', url, headers=self.build_headers(bot_token), json=body)
-            self._check_ret(data)
-            result = data
+        parts = chunk_text(text, 1800)
+        sent = 0
+        try:
+            for part in parts:
+                body = {'msg': {'from_user_id': '', 'to_user_id': to_user_id, 'client_id': uuid4().hex,
+                                'message_type': 2, 'message_state': 2, 'context_token': context_token,
+                                'item_list': [{'type': 1, 'text_item': {'text': part}}]},
+                        'base_info': {'channel_version': '1.0.0'}}
+                data = await self._request('POST', url, headers=self.build_headers(bot_token), json=body)
+                self._check_ret(data)
+                result = data
+                sent += 1
+        except Exception as exc:
+            raise _send_failure(exc, sent, len(parts)) from exc
+        result.update({'sent_chunks': sent, 'total_chunks': len(parts)})
         return result
+
+def _feishu_post_text(content: dict[str, Any]) -> str:
+    """按飞书富文本结构提取纯文本，并忽略 @ 占位。"""
+    parts: list[str] = []
+    title = content.get('title')
+    if isinstance(title, str) and title:
+        parts.append(title + '\n')
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            if value.get('tag') == 'at':
+                return
+            if isinstance(value.get('text'), str):
+                parts.append(value['text'])
+            else:
+                for child in value.values():
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(content.get('content'))
+    return re.sub(r'@_user_\d+', '', ''.join(parts)).strip()
+
 
 class FeishuAdapter(_HTTPAdapter):
     DOMAINS = {'feishu': 'https://open.feishu.cn', 'lark': 'https://open.larksuite.com'}
@@ -355,19 +656,27 @@ class FeishuAdapter(_HTTPAdapter):
         token = await self.get_tenant_access_token(app_id, app_secret, domain=domain)
         headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json; charset=utf-8'}
         result: dict[str, Any] = {}
-        for index, part in enumerate(chunk_text(text, 3500)):
-            content = json.dumps({'text': part}, ensure_ascii=False)
-            if reply_to_message_id and (index == 0 or not receive_id):
-                path = f'/open-apis/im/v1/messages/{quote(reply_to_message_id, safe="")}/reply'
-                body = {'msg_type': 'text', 'content': content}
-            else:
-                path = f'/open-apis/im/v1/messages?receive_id_type={quote(receive_id_type, safe="")}'
-                body = {'receive_id': receive_id, 'msg_type': 'text', 'content': content}
-            data = await self._call('POST', path, domain=domain, headers=headers, json=body)
-            result = data.get('data') or {}
+        parts = chunk_text(text, 3500)
+        sent = 0
+        try:
+            for index, part in enumerate(parts):
+                content = json.dumps({'text': part}, ensure_ascii=False)
+                if reply_to_message_id and (index == 0 or not receive_id):
+                    path = f'/open-apis/im/v1/messages/{quote(reply_to_message_id, safe="")}/reply'
+                    body = {'msg_type': 'text', 'content': content}
+                else:
+                    path = f'/open-apis/im/v1/messages?receive_id_type={quote(receive_id_type, safe="")}'
+                    body = {'receive_id': receive_id, 'msg_type': 'text', 'content': content}
+                data = await self._call('POST', path, domain=domain, headers=headers, json=body)
+                result = data.get('data') or {}
+                sent += 1
+        except Exception as exc:
+            raise _send_failure(exc, sent, len(parts)) from exc
+        result.update({'sent_chunks': sent, 'total_chunks': len(parts)})
         return result
     @staticmethod
-    def parse_message_event(payload: dict[str, Any]) -> InboundIMMessage | None:
+    def parse_event_message(payload: dict[str, Any]) -> InboundIMMessage | None:
+        """解析飞书消息事件，保留文本、附件摘要与直接父消息引用。"""
         event = payload.get('event') or payload
         sender = event.get('sender') or {}
         if sender.get('sender_type') == 'app':
@@ -380,15 +689,81 @@ class FeishuAdapter(_HTTPAdapter):
                 content = json.loads(content)
             except ValueError:
                 content = {'text': content}
-        text = re.sub(r'@_user_\d+', '', (content or {}).get('text', '')).strip()
-        if not text:
+        if not isinstance(content, dict):
+            content = {}
+        message_type = str(msg.get('message_type') or msg.get('msg_type') or 'text').lower()
+        attachments: list[dict[str, Any]] = []
+        text = content.get('text')
+        if message_type == 'post' or isinstance(content.get('content'), list):
+            post_text = _feishu_post_text(content)
+            text = '\n'.join(filter(None, [text if isinstance(text, str) else '', post_text]))
+        text = re.sub(r'@_user_\d+', '', text if isinstance(text, str) else '').strip()
+        labels = {'image': '[图片]', 'file': '[文件]', 'audio': '[语音]',
+                  'media': '[视频]', 'sticker': '[表情]', 'post': '[富文本]'}
+        if message_type != 'text':
+            kind = message_type if message_type in labels else 'other'
+            summary = str(content.get('file_name') or text or content.get('title')
+                          or labels.get(kind, '[附件]'))[:200]
+            attachments.append(_attachment(kind, summary, name=content.get('file_name'),
+                                           mime=content.get('mime_type'), size=content.get('size')))
+        if not text and not attachments:
             return None
         return InboundIMMessage(
             'feishu', str(msg.get('message_id') or event.get('message_id') or ''),
             str(sender_id.get('open_id') or event.get('open_id') or ''),
             str(msg.get('chat_id') or event.get('chat_id') or ''),
-            text, reply_to_id=str(msg.get('root_id') or msg.get('parent_id') or ''),
-            chat_type=msg.get('chat_type', event.get('chat_type', 'private')), raw=payload)
+            text, reply_to_id=str(msg.get('parent_id') or msg.get('root_id') or ''),
+            chat_type=msg.get('chat_type', event.get('chat_type', 'private')), raw=payload,
+            attachments=attachments)
+
+    @staticmethod
+    def parse_message_event(payload: dict[str, Any]) -> InboundIMMessage | None:
+        """兼容既有事件解析入口。"""
+        return FeishuAdapter.parse_event_message(payload)
+
+_LARK_WS_CLIENT_CLASS = lark_ws.Client
+
+
+class _LoopIsolatedFeishuClient(_LARK_WS_CLIENT_CLASS):
+    """替换 SDK 中模块级 loop 调度，仅使用当前协程所在事件循环。"""
+
+    async def _connect(self) -> None:
+        # SDK 的 _connect 使用全局 loop 创建接收任务，多实例下会串循环。
+        await self._lock.acquire()
+        if self._conn is not None:
+            return
+        try:
+            conn_url = lark_ws.build_connection_url(self._get_conn_url(), self._connection_host)
+            query = lark_ws.parse_qs(lark_ws.urlparse(conn_url).query)
+            conn_id = query[lark_ws.DEVICE_ID][0]
+            service_id = query[lark_ws.SERVICE_ID][0]
+            conn = await lark_ws.websockets.connect(
+                conn_url, **lark_ws._ws_connect_kwargs(self._connection_headers))
+            self._conn = conn
+            self._conn_url = conn_url
+            self._conn_id = conn_id
+            self._service_id = service_id
+            asyncio.create_task(self._receive_message_loop())
+        except lark_ws.InvalidHandshake as exc:
+            lark_ws._parse_ws_conn_exception(exc)
+        finally:
+            self._lock.release()
+
+    async def _receive_message_loop(self) -> None:
+        try:
+            while True:
+                if self._conn is None:
+                    raise lark_ws.ConnectionClosedException('连接已关闭')
+                message = await self._conn.recv()
+                asyncio.create_task(self._handle_message(message))
+        except Exception as exc:
+            logger.debug('飞书接收循环退出：%s', exc)
+            await self._disconnect()
+            if self._auto_reconnect:
+                await self._reconnect()
+            else:
+                raise
+
 
 class FeishuWSRunner:
     """在独立线程运行飞书 WebSocket，业务回调统一投递到主事件循环。"""
@@ -447,10 +822,12 @@ class FeishuWSRunner:
             if self._stop_requested.is_set():
                 self._notify(False, '运行已停止')
                 return
-            lark_ws.loop = ws_loop
+            # 真实客户端使用无全局 loop 的子类；测试或调用方替换 Client 时保持替身可用。
+            client_class = (_LoopIsolatedFeishuClient if lark_ws.Client is _LARK_WS_CLIENT_CLASS
+                            else lark_ws.Client)
             handler = EventDispatcherHandlerBuilder('', '').register_p2_im_message_receive_v1(self._on_event).build()
-            self._client = lark_ws.Client(self.app_id, self.app_secret, event_handler=handler,
-                                          domain=FeishuAdapter.DOMAINS[self.domain], auto_reconnect=True)
+            self._client = client_class(self.app_id, self.app_secret, event_handler=handler,
+                                        domain=FeishuAdapter.DOMAINS[self.domain], auto_reconnect=True)
             self._client.on_reconnecting = lambda: self._notify(False, '连接断开，正在重连')
             self._client.on_reconnected = lambda: self._notify(True)
             ws_loop.run_until_complete(self._serve())

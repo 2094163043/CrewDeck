@@ -6,7 +6,17 @@
 
 ## 支持的原生 AI CLI 与接入方式
 
-CrewDeck 不重写模型协议，也不把官方 CLI 的能力裁剪成一组聊天接口。工作台发现本机 CLI 后，直接启动对应的官方原生进程；你在终端里登录的账号、订阅配额、工具链、MCP、Skills、插件和斜杠命令继续由该 CLI 自己管理。命令行子代理也走同一条原生驱动链路。想让 AI Agent 替你自动完成三体分工配置，请把 [Agent 启动协议](AGENT_START.md)丢给它。
+CrewDeck 不重写模型协议，也不把官方 CLI 的能力裁剪成一组聊天接口。工作台发现本机 CLI 后，直接启动对应的官方原生进程；你在终端里登录的账号、订阅配额、工具链、MCP、Skills、插件和斜杠命令继续由该 CLI 自己管理。命令行子代理也走同一条原生驱动链路。想让 AI Agent 替你自动完成三体分工配置，请把 [Agent 启动协议](AGENT_START.md) 丢给它。CrewDeck v1.3.0 新增 Qoder、WorkBuddy 中国站 / 国际站、单账号并发均衡、通用账号 API Key 生命周期、429 冷却、本机按需单文件取件、IM 多实例与租约安全的蓝绿排空；Agent OS 等既有能力继续保留。
+
+### 系统运行条件
+
+| 档位 | CPU | 内存（运存 RAM） | 硬盘 | Swap | 建议负载 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 轻量单人 / 最低可运行 | 1–2 核 | 最低 2 GB，推荐 3–4 GB | 30 GB SSD | 2 GB | 1 个 CLI 或 API；不开本地标题模型与 Playwright |
+| 推荐日常多引擎 | 4 核 | 8 GB | 60–80 GB SSD | 4–8 GB | 2–4 路并行；可选 1 个轻量本地标题模型 |
+| 高并发 / 浏览器验收 + 本地模型 | 8–16 核 | 16–32 GB | 150–250 GB NVMe/SSD | 8–16 GB | 4–8 路子代理、Chromium、双本地标题模型、蓝绿发布 |
+
+无需 GPU 或外置数据库，内置 SQLite。内存主要被 Hub、并发 Node/CLI/MCP、可选 Chromium / 本地标题模型与蓝绿短暂双槽占用；硬盘主要被仓库、`node_modules`、CLI、模型权重、SQLite/WAL 与附件缓存占用。源码安装要求 Python 3.11+，强烈建议 Git；只有重建前端时才需要 Node.js 22+。
 
 ### 支持的 CLI 清单
 
@@ -20,7 +30,9 @@ CrewDeck 不重写模型协议，也不把官方 CLI 的能力裁剪成一组聊
 | `pi` | Pi Coding Agent | `command -v pi && pi --version` | 复用 Pi 原生配置、技能与插件；可在插件中心统一管理 |
 | `kimi` | Kimi Code | `command -v kimi && kimi --version` | 复用 Kimi CLI 登录状态与订阅配额 |
 | `glm` | GLM Coding | `command -v glm && glm --version` | 复用 GLM Coding 登录状态与 Coding Plan 配额 |
-| `workbuddy` | WorkBuddy | `command -v workbuddy && workbuddy --version` | 复用 WorkBuddy 登录状态；支持多站点账号与临期积分优先消耗 |
+| `workbuddy` | WorkBuddy 中国站 | `command -v workbuddy && workbuddy --version` | 复用中国站原生账号；显式选号、锁号与单账号并发上限生效 |
+| `workbuddy_intl` | WorkBuddy 国际站 | `command -v workbuddy && workbuddy --version` | 共享原生账号存储，按站点感知路由国际站账号 |
+| `qoder` | Qoder | `command -v qoder && qoder --version` | 复用 Qoder 原生 CLI 登录与工具链 |
 | `muse` | Meta Muse | `command -v muse && muse --version` | 复用 Muse 原生登录与配置 |
 | `openclaw` | OpenClaw | `command -v openclaw && openclaw --version` | 复用 OpenClaw 原生智能体配置与工具链 |
 | 自定义渠道 | OpenAI / Responses / Anthropic API | 在工作台「设置 → 模型与账号」添加 | 不依赖原生 CLI；填写 Base URL、协议类型、模型与 API Key，适合自建网关或纯 API 账户 |
@@ -28,7 +40,8 @@ CrewDeck 不重写模型协议，也不把官方 CLI 的能力裁剪成一组聊
 检测命令只用于确认可执行文件已进入 `PATH`。工作台还会识别版本、登录状态和账号目录；在终端或自动化环境里，可用下面的命令直接查看 Harness 当前能调度哪些原生引擎：
 
 ```bash
-./bin/tailai-subagent --list
+./bin/crewdeck-subagent --list
+# 兼容别名：./bin/tailai-subagent --list
 ```
 
 ### 官方 ACP Registry 1.0.0 与通用 ACP 运行时
@@ -97,7 +110,29 @@ export KIMI_MODEL_NAME='kimi-for-coding'
 
 ### 配额、费用与账号边界
 
-本机账本记录 Token、缓存命中、TTFT / TPS、上下文占用、可获取的配额窗口与等效费用。配额看板与预测用于规划，**不会自动派单**；同渠道账号显式选择与锁定，不承诺自动轮换切号或跨渠道故障转移。自定义 API 渠道可设置每日 / 累计费用限额，达到配置限额后停止请求；配置限额却无法安全计费的请求也会被阻止。各服务商的配额与账单页面仍是最终依据。
+本机账本记录 Token、缓存命中、TTFT / TPS、上下文占用、可获取的配额窗口与等效费用。配额看板与预测用于规划，**不会自动派单**；同渠道内显式锁号仍然优先，并发槽位在可用账号间均衡分配，429 冷却账号会被暂时跳过。自定义 API 渠道可设置每日 / 累计费用限额，达到配置限额后停止请求；配置限额却无法安全计费的请求也会被阻止。各服务商的配额与账单页面仍是最终依据；CrewDeck 不承诺跨渠道故障转移，也不把预测当成账单保证。
+
+## v1.3.0 账号、本机文件与 IM 控制
+
+### 单账号并发与 429 冷却
+
+每个账号可配置并发上限。跨进程文件锁租约统计活跃任务，超限请求只排队、不运行模型轮次；所属进程退出后锁自动释放。显式锁号与出口容量仍然优先。瞬时 429 / 频率限制会进入短暂的可见冷却，选号时跳过该账号，冷却到期后恢复，而不是反复冲击同一账号。这是同渠道调度，不承诺跨渠道故障转移。
+
+### 通用账号 API Key 生命周期
+
+支持的引擎统一提供账号级 Key 的设置、查看、脱敏与清除。回包只包含脱敏状态；新接口拒绝旧版清除哨兵，必须走显式清除操作，空值或非法格式不会被当成有效 Key。真实 Key 只保存在 CLI 凭据库或安全进程环境中，不得写入文档或日志。
+
+### 本机按需单文件取件
+
+桌面安装包内嵌 PC 伴随代理与文件取件插件。远程工作台需要已同步工作区中的文件时，代理可以分块读取单个白名单文件，不必同步整个磁盘。工作区白名单、路径逃逸检查、符号链接 / 重解析点拒绝、敏感文件阻断与大小限制继续生效；该能力不提供任意 Shell 执行或全盘遍历。
+
+### IM 多实例与提问直达
+
+微信、飞书、Telegram 支持多实例，每个实例独立配对、默认路由、白名单与运行状态，并共享跨槽持久化。主线程与子代理提问可渲染到来源聊天，直接回答后等待中的任务继续运行。
+
+### 轻量 SWR 用量账本
+
+用量读取采用 Stale-While-Revalidate（过期数据先返回、后台刷新），失败轮次不计入已完成轮次汇总。另一槽写入产生 SQLite `data_version` 变化时，`/ws/events` 会刷新，分析页与实时状态无需整页重载。
 
 ## 完整使用说明（5 分钟上手）
 
@@ -219,36 +254,38 @@ cd CrewDeck
 
 以下命令都在仓库根目录执行，可直接用于终端、SSH 或自动化脚本。
 
-#### `./bin/tailai-subagent`：跨引擎派单
+#### `./bin/crewdeck-subagent`：跨引擎派单
+
+当前入口为 `crewdeck-subagent`，`tailai-subagent` 保留为兼容别名。
 
 ```bash
 # 查看本机可用 CLI、账号与默认模型
-./bin/tailai-subagent --list
+./bin/crewdeck-subagent --list
 
 # 只读规划：让 Codex 先审查方案，不修改文件
-./bin/tailai-subagent --harness codex --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness codex --cwd ./repo --mode plan \
   "审查 src/cache 的并发与过期策略，列出实施风险"
 
 # 读写派单：让 Claude 按方案改代码、补测试并运行验证
-./bin/tailai-subagent --harness claude --cwd ./repo --mode auto \
+./bin/crewdeck-subagent --harness claude --cwd ./repo --mode auto \
   "实现已确认的缓存修复，补单测并跑通" \
-  --allowed-paths src/cache,tests/test_cache.py --json
+  --allowed-paths src/cache,tests/test_cache.py --verify-cmd "pytest -q" --json
 
 # 审查指定 run 的净 Diff；run_id 来自上一条 JSON 输出的 run_id 字段
-./bin/tailai-subagent --inspect <run_id>
+./bin/crewdeck-subagent --inspect <run_id>
 
 # 在原会话上打回续跑，保留已有上下文
-./bin/tailai-subagent --resume <run_id> --mode auto \
+./bin/crewdeck-subagent --resume <run_id> --mode auto \
   "审查指出缺少过期边界测试，请补齐并重新验证"
 
 # 把任务从标准输入交给子代理，便于脚本组合
 printf '%s\n' "总结当前目录的模块边界" | \
-  ./bin/tailai-subagent --harness codex --cwd ./repo --mode plan --json
+  ./bin/crewdeck-subagent --harness codex --cwd ./repo --mode plan --json
 ```
 
 常用参数：
 
-- `--harness`：原生引擎，如 `claude`、`codex`、`agy`、`dsh`、`pi`。
+- `--harness`：原生引擎，如 `claude`、`codex`、`agy`、`dsh`、`pi`、`qoder`、`workbuddy`、`workbuddy_intl`。
 - `--cwd`：子代理工作目录。
 - `--mode auto|plan`：读写执行或只读规划；工作台内部还可使用 `delegate` 主审模式。
 - `--allowed-paths`：逗号分隔的相对路径或文件，限定写入范围并参与并发锁。
@@ -261,23 +298,25 @@ printf '%s\n' "总结当前目录的模块边界" | \
 - `--inspect <run_id>`：查看该次运行的净 Diff；可加 `--file <path>` 只看单个文件。
 - `--resume <run_id>`：回到原运行会话继续整改。
 
-#### `./bin/tailai-cli-monitor`：步级运行监控
+#### `./bin/crewdeck-cli-monitor`：步级运行监控
+
+`tailai-cli-monitor` 保留为兼容别名。
 
 ```bash
 # 列出最近会话，附上下文窗口、缓存命中与异常数
-./bin/tailai-cli-monitor --list --limit 15
+./bin/crewdeck-cli-monitor --list --limit 15
 
 # 按工作台 thread_id 查看逐步 Token、TTFT、TPS 与工具调用
-./bin/tailai-cli-monitor --thread <thread_id>
+./bin/crewdeck-cli-monitor --thread <thread_id>
 
 # 按原生引擎会话 ID 查看诊断
-./bin/tailai-cli-monitor --engine codex --session <native_session_id>
+./bin/crewdeck-cli-monitor --engine codex --session <native_session_id>
 
 # 只输出 JSON，方便监控脚本采集
-./bin/tailai-cli-monitor --thread <thread_id> --json
+./bin/crewdeck-cli-monitor --thread <thread_id> --json
 
 # 切到同引擎下一个可用备用账号
-./bin/tailai-cli-monitor --switch-next workbuddy
+./bin/crewdeck-cli-monitor --switch-next workbuddy
 ```
 
 #### `./bin/dsh-auth`：终端配置 DeepSeek CLI
@@ -315,7 +354,7 @@ printf '%s\n' "总结当前目录的模块边界" | \
 | | **打开方式 A：个人电脑本机** | **打开方式 B：VPS / 实验室主机** |
 | :--- | :--- | :--- |
 | **一句话定位** | 原生 AI CLI 的统一图形工作台 | 7×24 跨端远程 AI 中枢 |
-| **前置条件** | 无需 VPS、域名、Tailscale | 一台常在线主机（1 核 2 G 起步）+ 可选域名 |
+| **前置条件** | 无需 VPS、域名、Tailscale；内存最低 2 GB，推荐 3–4 GB | 一台常在线主机；日常多引擎推荐 4 核 / 8 GB，可选域名 |
 | **启动方式** | `python app.py`，打开 `127.0.0.1:18880` | systemd 常驻，反代到固定入口 `18880` |
 | **访问入口** | 本机浏览器 | Tailscale 内网免登 / 公网密码，双模鉴权 |
 | **升级体验** | 重启进程 | 蓝绿双槽排空，无感发布 |
@@ -337,7 +376,7 @@ cd CrewDeck
 ./start.sh
 ```
 
-长期常驻可配合 `deploy/systemd/` 单元与 `./scripts/bluegreen_deploy.sh --bootstrap` 开启双槽蓝绿无感发布。
+长期常驻可配合 `deploy/systemd/` 单元开启双槽蓝绿。首次执行 `./scripts/bluegreen_deploy.sh --bootstrap` 前，必须确认会话与队列为空，并在独立 SSH 终端的空闲维护窗口进行；日常发布使用部署脚本，禁止直接 `systemctl restart`。
 
 - **方式 B（Docker 一键启动，适合隔离环境与 API 渠道）**：
 
@@ -370,13 +409,13 @@ tailscale serve --bg http://127.0.0.1:18880
 
 ## 六端原生客户端、M4 图标与 Release 回滚
 
-CrewDeck v1.2.0 提供 Windows、macOS、Linux、Android、iOS、HarmonyOS 六端原生客户端与 Web/PWA。桌面端内嵌后端，移动端共用连接页；官方产物统一发布在 [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest)。
+CrewDeck v1.3.0 提供 Windows、macOS、Linux、Android、iOS、HarmonyOS 六端原生客户端与 Web/PWA。桌面端内嵌后端与 PC 本机取件插件，移动端共用连接页；官方产物统一发布在 [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest)。
 
 - **M4 图标**：`clients/scripts/build_icons.py` 从统一矢量母版生成全端尺寸，修改后运行 `python3 clients/scripts/build_icons.py`。
 - **共享连接资源**：`clients/scripts/sync_connect_assets.mjs` 同步 Android / iOS / HarmonyOS，使用 `node clients/scripts/sync_connect_assets.mjs --check` 验活。
 - **Release 产物**：桌面与 Android 为必需任务；iOS（`.ipa` / TestFlight）与鸿蒙（`.hap`）为可选构建，可能跳过，以实际附件为准。`SHA256SUMS.txt` 校验下载，更新签名与 `releases-manifest.json` 支持应用内更新。
 - **回滚路径**：升级前保留下一个版本安装包与兼容数据备份；原生客户端装回旧包并恢复数据。自建蓝绿部署用 `./scripts/bluegreen_deploy.sh --status` 查状态，`--rollback` 只打印非破坏性指引。
-- **兼容标识**：从 `tail-ai-hub` 升级后继续保留 `dev.tailai.client`、Tauri 更新公钥、`window.TailAINative`、`tailai.servers.v1`；不得改名 `bin/tailai-subagent`。
+- **兼容标识**：从 `tail-ai-hub` 升级后继续保留 `dev.tailai.client`、Tauri 更新公钥、`window.TailAINative`、`tailai.servers.v1`；当前入口为 `bin/crewdeck-subagent`，`bin/tailai-subagent` 保留为兼容别名。
 
 ### 首次启动说明
 
@@ -384,7 +423,7 @@ Windows 开源构建暂未商业签名，遇到 SmartScreen 可选择「更多�
 
 ## 系统架构
 
-<img src="images/architecture.svg" alt="CrewDeck 三栏系统架构：多端接入层、控制面、原生 CLI 执行与安全出口层" width="100%" />
+<img src="images/architecture.svg" alt="CrewDeck v1.3.0 架构：多端接入、控制面、原生引擎、安全出口与蓝绿路由" width="100%" />
 
 | 层级 | 职责 | 关键点 |
 | :--- | :--- | :--- |
@@ -403,11 +442,11 @@ Windows 开源构建暂未商业签名，遇到 SmartScreen 可选择「更多�
                   :18891 出口代理           :18892 出口代理
 ```
 
-蓝绿两槽都只监听回环，Caddy 与 `tailscale serve` 永远只指向 `18880`。发布时新槽先起，路由切流，旧槽排空后以状态码 0 退出并保持停止；在跑的任务不会被 restart 打断。
+蓝绿两槽都只监听回环，Caddy 与 `tailscale serve` 永远只指向 `18880`。发布时新槽先起，路由切流，旧槽排空后以状态码 0 退出并保持停止；在跑的任务不会被 restart 打断。路由按 `thread_id` 或 `pc_session_id` 把在跑会话的 HTTP 控制请求与 WebSocket 继续转发到旧槽；旧槽返回带 `X-TailAI-Draining: 1` 的 HTTP 503 时，路由自动向主槽重试。新槽通过 SQLite `data_version` 感知另一槽写入并刷新 `/ws/events`。启动恢复只回收所属进程已退出或租约过期的僵尸任务，禁止批量中断全部 `running` / `streaming` 会话。
 
 ## 七大核心场景
 
-下面七个场景对应工作台中的真实功能路径，并附可以直接复制的命令或配置。本文不再嵌入升级前的旧截图，界面以当前 CrewDeck v1.2.0 实际展示为准。
+下面七个场景对应工作台中的真实功能路径，并附可以直接复制的命令或配置。v1.3.0 的架构图与七张新版界面图统一展示在 [README 第 3 节](../README_zh_CN.md#architecture)，本文聚焦实际操作路径。
 
 ### 1. 多引擎 CLI 工作台：一个窗口，上下文不断线
 
@@ -425,7 +464,7 @@ open http://127.0.0.1:18880        # macOS
 xdg-open http://127.0.0.1:18880    # Linux / WSL2
 
 # 查看当前 Harness 可调度的原生引擎
-./bin/tailai-subagent --list
+./bin/crewdeck-subagent --list
 ```
 
 ### 2. 「主审子做」：跨引擎并行派单，步级轨迹可审计
@@ -436,13 +475,13 @@ xdg-open http://127.0.0.1:18880    # Linux / WSL2
 
 ```bash
 # 主审：只读规划，先出方案和风险清单
-./bin/tailai-subagent --harness codex --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness codex --cwd ./repo --mode plan \
   "审查 src/cache 的缓存击穿修复方案，列出并发与过期策略的风险点"
 
 # 子做：限定写入范围，按审查意见落地实现
-./bin/tailai-subagent --harness claude --cwd ./repo --mode auto \
+./bin/crewdeck-subagent --harness claude --cwd ./repo --mode auto \
   "按上一步的审查意见实现修复，补单测并跑通" \
-  --allowed-paths src/cache,tests/test_cache.py --json
+  --allowed-paths src/cache,tests/test_cache.py --verify-cmd "pytest -q" --json
 ```
 
 ### 3. 用量账本：上下文、缓存命中率与成本全部透明
@@ -451,14 +490,14 @@ xdg-open http://127.0.0.1:18880    # Linux / WSL2
 
 配合 5 小时限额、周限额与重置倒计时，能提前判断今天还能不能跑完一个大任务；对话底栏显示当前会话真实占用，比如 `44.7k / 272k`，不是一个笼统的百分比。逐步耗时、TTFT（首 Token 时间）与 TPS（每秒生成 Token 数）可在运行监控中查看。
 
-账本读取按 `usage_revision` 水位缓存，后台用 WAL PASSIVE 检查点摊平写入开销，接口默认走 orjson 快速编码：跨进程写入的终态用量会立即刷新，流式中间态不会反复触发重算。
+账本采用轻量 SWR（过期数据先返回、后台刷新）与 `usage_revision` 水位缓存，后台用 WAL PASSIVE 检查点摊平写入开销，接口默认走 orjson 快速编码。失败轮次不计入已完成轮次汇总；跨槽写入的 `data_version` 变化会刷新 `/ws/events`，终态用量及时更新，流式中间态不会反复触发重算。
 
 ```bash
 # 账本就在本机数据目录里，随 data/ 一起备份即可
 sqlite3 "$(ls data/*.db | head -n1)" ".backup 'backup/usage-$(date +%F).db'"
 
 # 从终端查看最近会话的窗口与缓存情况
-./bin/tailai-cli-monitor --list --limit 15
+./bin/crewdeck-cli-monitor --list --limit 15
 ```
 
 ### 4. 多出口路由：按引擎 / 会话选线路，Fail-Closed 防裸连
@@ -487,9 +526,9 @@ export HUB_EXITS_JSON='{
 
 ### 5. 离开电脑：在微信 / 飞书 / Telegram 里双向遥控
 
-三个通道可以同时开，各自独立配对。配对码一次性有效，输入 `/pair <配对码>` 即完成绑定；之后在聊天窗口里发指令，和在工作台里输入等价：新建会话、切换线程、停止任务都能做，长任务的完成提醒也会回到同一个对话。配对码只在实际设置页生成，不要写进文档或日志。
+微信、飞书、Telegram 均支持多实例，可同时开启。每个实例独立配对，配对码一次性有效，输入 `/pair <配对码>` 即完成绑定；之后在聊天窗口里发指令，和在工作台里输入等价：新建会话、切换线程、停止任务都能做，长任务的完成提醒也会回到同一个对话。配对码只在实际设置页生成，不要写进文档或日志。
 
-通道下方可以预设默认引擎、默认工作区和权限模式，避免每次从手机发起都要重新选。
+每个实例可以单独预设默认引擎、默认工作区、白名单与权限模式。主线程和子代理的交互提问会直达来源实例，直接在聊天中回答后，等待中的任务继续运行。
 
 ```text
 /pair <配对码>              绑定当前聊天（一次性配对码，过期作废）
@@ -621,15 +660,15 @@ Agent OS 把项目目标变成可持续推进的空间，而不只是一次对�
 
 ```bash
 # 高门槛顾问关口：只接受三种枚举，纯文本、≤ 3KB、零工具，5 小时滚动窗口最多 3 次
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate major_plan_fork "保留两套缓存后端，还是收敛为一套？" --json
 
 # 仅预检，不消耗顾问名额
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate visual_or_tone "选择更克制的视觉方向" --advisor-dry-run --json
 
 # 留痕破格：实际参数是 --advisor-override，原因用 --advisor-reason
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate rework_arbitration "两轮返工卡住，判断下一步" \
   --advisor-override --advisor-reason "故障负责人已批准" --json
 ```
@@ -648,6 +687,7 @@ python scripts/privacy_audit.py --root . \
 | `HUB_HTTP_HOST` | `127.0.0.1` | 监听地址，公网部署保持回环交由反向代理 |
 | `HUB_HTTP_PORT` | `18880` | 服务端口（单实例直启或蓝绿单槽配置） |
 | `HUB_APP_ROOT` | 项目根目录 | 应用与 `data/` 存储根目录 |
+| `HUB_RUN_AS_USER` | `tailai` | 服务器模式下运行引擎 CLI 与网页终端的系统用户；后台以 root 启动时降权到该用户，系统中不存在该用户时以当前用户运行；设为空字符串表示不切换 |
 | `TAILAI_LOCAL_MEDIA_EXTRA_ROOTS` | 空 | 额外允许图片预览的本地根目录（默认已含工作区与 `/tmp`） |
 | `HUB_ACCESS_MODE` | `private` | `private` 仅放行本机回环、Tailscale 内网与白名单网段；`password` 公网访问并强制账号密码登录 |
 | `HUB_ALLOWED_CIDRS` | 空 | `private` 模式下附加放行的局域网段，逗号分隔，如 `192.168.0.0/16` |
@@ -685,8 +725,10 @@ CrewDeck/
 ├── app.py                     # 应用入口：启动、路由挂载、生命周期
 ├── router.py                  # 固定入口路由：切槽、粘性转发、排空重试
 ├── bin/
-│   ├── tailai-subagent        # 跨引擎只读规划 / 读写派单 / 审查 / 续跑
-│   ├── tailai-cli-monitor     # 原生 CLI 步级与会话诊断
+│   ├── crewdeck-subagent      # 当前入口：跨引擎只读规划 / 读写派单 / 审查 / 续跑
+│   ├── tailai-subagent        # 兼容别名
+│   ├── crewdeck-cli-monitor   # 原生 CLI 步级与会话诊断
+│   ├── tailai-cli-monitor     # 兼容别名
 │   └── dsh-auth               # DeepSeek Harness 终端 Key 配置向导
 ├── clients/                   # 六端原生客户端、共享连接页、图标工具与 PC Bridge
 ├── modules/                   # 原生 CLI、写锁、接力、监工、Agent OS、配额、出口与配对
@@ -699,7 +741,7 @@ CrewDeck/
 │   └── bluegreen_deploy.sh    # 引导、发布、状态与回滚指引
 ├── deploy/systemd/            # router 与双槽模板单元
 ├── tests/                     # 租约、鉴权、切流、用量、子代理与客户端测试
-├── images/               # README 与架构文档配图
+├── docs/images/               # README 与架构文档配图
 └── data/                      # 运行时生成：SQLite、会话、账本、控制令牌
 ```
 

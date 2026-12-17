@@ -43,10 +43,10 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(usage_core, '_get_tailai_home', lambda: home)
     monkeypatch.setattr(cli, 'get_runner_user_env', lambda: ({'HOME': str(home)}, None))
     monkeypatch.delenv('TAILAI_TURN_CTX_FILE', raising=False)
-    db.set_setting(cp.CUSTOM_PROVIDERS_KEY, [dict(id=PID, name='ExampleGateway', protocol='responses',
+    db.set_setting(cp.CUSTOM_PROVIDERS_KEY, [dict(id=PID, name='NPU365', protocol='responses',
         base_url=BASE.removesuffix('/v1'), api_key=FAKE_KEY, models=[MODEL], default_model=MODEL,
-        default_exit='direct', cost_multiplier=2)])
-    account = gb.bind_cli(db, dict(engine='codex', provider_id=PID, name='ExampleGateway · Key'))
+        default_exit='cloud_sg', cost_multiplier=2)])
+    account = gb.bind_cli(db, dict(engine='codex', provider_id=PID, name='NPU365 · Key'))
     router = LocalExitProxyRouter(port=0)
     monkeypatch.setattr(router, 'before_turn', AsyncMock(return_value={'ok': True, 'ip': '127.0.0.1'}))
     try:
@@ -60,8 +60,8 @@ def test_source_and_active_duplicate(hub, monkeypatch):
     monkeypatch.setattr(cp, 'list_custom_providers', catalog)
     meta = gb.inspect_default_account(hub.db, 'codex')
     catalog.assert_called_once_with(hub.db, include_secret=False)
-    assert meta == dict(native_logged_in=False, provider_id=PID, provider_name='ExampleGateway', base_url=BASE, local_model='',
-                        duplicate_of=hub.account, duplicate_name='ExampleGateway · Key', display_label='ExampleGateway · 本地')
+    assert meta == dict(native_logged_in=False, provider_id=PID, provider_name='NPU365', base_url=BASE, local_model='',
+                        duplicate_of=hub.account, duplicate_name='NPU365 · Key', display_label='NPU365 · 本地')
     assert FAKE_KEY not in json.dumps(meta)
     assert gb.default_account_meta(hub.db, ['pi', 'claude', 'codex']) == {'codex': meta}
     assert gb.default_account_meta(hub.db, []) == {}
@@ -76,8 +76,8 @@ def test_source_and_active_duplicate(hub, monkeypatch):
     codex = next(row for row in harness.list_available_harnesses(hub.db) if row['id'] == 'codex')
     default = next(item for item in codex['accounts'] if item['id'] == ea.DEFAULT)
     assert default == dict(id=ea.DEFAULT, name='默认账号', active=False, gateway_provider_id='',
-        gateway_provider_name='', gateway_protocol='', local_provider_id=PID, local_provider_name='ExampleGateway',
-        duplicate_of='', native_logged_in=True, display_label='ExampleGateway · 本地')
+        gateway_provider_name='', gateway_protocol='', local_provider_id=PID, local_provider_name='NPU365',
+        duplicate_of='', native_logged_in=True, display_label='NPU365 · 本地')
     with ea.bound(hub.db, 'codex', ea.DEFAULT):
         local = gb.local_provider_for_default(hub.db, 'codex')
         assert local['id'] == PID and 'api_key' not in local
@@ -163,7 +163,7 @@ def test_implicit_explicit_and_resumed_selection(hub, monkeypatch):
     calls = stub_child(monkeypatch)
     hub.db.set_setting('ui_prefs', dict(default_subagent='codex', default_subagent_account=ea.DEFAULT))
     assert ea.accounts(hub.db, 'codex') == {'active': hub.account, 'items': [
-        {'id': hub.account, 'name': 'ExampleGateway · Key'},
+        {'id': hub.account, 'name': 'NPU365 · Key'},
     ]}
     codex = next(row for row in harness.list_available_harnesses(hub.db) if row['id'] == 'codex')
     assert [item['id'] for item in codex['accounts']] == [hub.account]
@@ -242,13 +242,27 @@ def test_local_billing_live_and_prelaunch_budget(hub, monkeypatch, as_child, loc
     assert live['status'] == 'error' and '累计费用限额' in live['error_text']
     stage = live['stage_metrics']
     assert (stage['billing_provider_id'], stage['billing_provider_name'], stage['billing_model'],
-            stage['account_id'], stage['executor']) == (PID, 'ExampleGateway', billing_model, ea.DEFAULT, 'native-cli')
+            stage['account_id'], stage['executor']) == (PID, 'NPU365', billing_model, ea.DEFAULT, 'native-cli')
     assert stage['pricing']['matched_model'] == priced_model
     assert live['cost_usd'] == pytest.approx(expected_cost)
     assert live_costs and live_costs[-1] == pytest.approx(live['cost_usd'])
+    # 失败轮次保留真实用量供排障，但按正式契约不进入消费统计与后续预算基准。
+    assert (live['input_tokens'], live['cached_tokens'], live['output_tokens']) == (10000, 2000, 1000)
+    failed_spent = hub.db.query_provider_spend(PID)
+    assert failed_spent['total_tokens'] == 0
+    assert failed_spent['total_cost_usd'] == 0
+    assert cp.provider_budget_error(hub.db, PID, model=priced_model) == ''
+
+    # 成功历史用量仍参与预算：下一轮应在拉起 CLI 前被拦截。
+    history_thread = hub.db.create_thread(workspace_dir=str(hub.workspace))['id']
+    history = hub.db.add_message(history_thread, 'assistant', '历史成功用量',
+                                 engine=PID, model=priced_model, status='done')
+    hub.db.update_message_progress(history['id'], thread_id=history_thread,
+                                   input_tokens=10000, cached_tokens=2000, output_tokens=1000,
+                                   cost_usd=expected_cost)
     spent = hub.db.query_provider_spend(PID)
     assert spent['total_tokens'] == 11000
-    assert spent['total_cost_usd'] == pytest.approx(live['cost_usd'])
+    assert spent['total_cost_usd'] == pytest.approx(expected_cost)
     assert '累计费用限额' in cp.provider_budget_error(hub.db, PID, model=priced_model)
     blocked = run()
     assert len(calls) == 1
@@ -293,4 +307,5 @@ def test_delegate_prompt(hub, monkeypatch):
         assert row['status'] == 'done', row.get('error_text')
         args = server.await_args.kwargs
         assert args['env']['TAILAI_DEFAULT_SUBAGENT_ACCOUNT'] == (ea.DEFAULT if native else hub.account)
-        assert ('ExampleGateway · 本地' if native else 'ExampleGateway · Key') in args['prompt']
+        assert ('NPU365 · 本地' if native else 'NPU365 · Key') in args['system_rules']
+        assert args['prompt'] == '检查'

@@ -370,12 +370,15 @@
     function onDocDown(e) { if (!pop.contains(e.target) && !anchorEl.contains(e.target)) close(); }
     function onKey(e) { if (e.key === 'Escape') close(); }
     function renderList() {
+      // 删除条目会重建列表，保留浮层当前阅读位置，避免浏览器把滚动重置到顶部。
+      const prevScrollTop = pop.scrollTop;
       pop.innerHTML = '';
       const list = listStashes(o.scopeKey).reverse(); // 最新在上
       if (!list.length) {
         const empty = h('div', 'tailai-stash-empty', null, pop);
         empty.innerHTML = STASH_EMPTY_ICON;
         h('span', null, '暂无暂存草稿', empty);
+        pop.scrollTop = prevScrollTop;
         return;
       }
       list.forEach(function (it) {
@@ -400,6 +403,7 @@
           if (typeof o.onDelete === 'function') o.onDelete(it);
         });
       });
+      pop.scrollTop = prevScrollTop;
     }
     renderList();
     document.body.appendChild(pop);

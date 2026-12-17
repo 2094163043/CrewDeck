@@ -1,6 +1,7 @@
-"""IM 通道薄 REST 路由；错误统一转换为中文 detail。"""
+"""IM 通道薄 REST 路由；旧 8 路由保持兼容，并新增多实例 CRUD/操作。"""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,9 +11,11 @@ from .im_protocols import IMProtocolError
 
 
 async def _object_body(request: Request) -> dict[str, Any]:
-    """读取 JSON 对象，空请求体按空对象处理。"""
+    raw = await request.body()
+    if not raw.strip():
+        return {}
     try:
-        value = await request.json()
+        value = json.loads(raw)
     except Exception as exc:
         raise HTTPException(status_code=400, detail='请求体必须是有效 JSON') from exc
     if not isinstance(value, dict):
@@ -21,7 +24,6 @@ async def _object_body(request: Request) -> dict[str, Any]:
 
 
 def _http_error(exc: Exception) -> HTTPException:
-    """协议参数错误返回 400，远端服务错误返回 502。"""
     if isinstance(exc, ValueError):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, IMProtocolError):
@@ -32,12 +34,18 @@ def _http_error(exc: Exception) -> HTTPException:
 
 
 def register_im_routes(app: FastAPI, im_hub: IMChannelManager | None) -> None:
-    """注册 IM 配置、配对、验证、测试及微信扫码共 8 个路由。"""
+    """注册旧版兼容 API 与多实例 API。"""
 
     def require_hub() -> IMChannelManager:
         if im_hub is None:
             raise HTTPException(status_code=503, detail='IM 通道服务尚未配置')
         return im_hub
+
+    def expected_version(body: dict[str, Any]) -> int | None:
+        value = body.get('expected_version')
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise HTTPException(status_code=400, detail='expected_version 必须是整数')
+        return value
 
     @app.get('/api/im/config')
     async def get_im_config():
@@ -48,47 +56,44 @@ def register_im_routes(app: FastAPI, im_hub: IMChannelManager | None) -> None:
 
     @app.post('/api/im/config')
     async def update_im_config(request: Request):
-        hub = require_hub()
         body = await _object_body(request)
         try:
-            return hub.update_config(body)
+            return require_hub().update_config(body, expected_version=expected_version(body))
         except (ValueError, IMProtocolError) as exc:
             raise _http_error(exc) from exc
 
     @app.post('/api/im/pair-code')
     async def create_im_pair_code(request: Request):
-        hub = require_hub()
         body = await _object_body(request)
         try:
-            return hub.generate_pair_code(channel=body.get('channel') or 'any',
-                                          ttl_sec=body.get('ttl_sec', 600))
+            return require_hub().generate_pair_code(channel=body.get('channel') or 'any',
+                ttl_sec=body.get('ttl_sec', 600), instance_id=body.get('instance_id') or '')
         except (ValueError, IMProtocolError) as exc:
             raise _http_error(exc) from exc
 
     @app.post('/api/im/verify')
     async def verify_im_channel(request: Request):
-        hub = require_hub()
         body = await _object_body(request)
         try:
-            return await hub.verify_channel(body)
+            return await require_hub().verify_channel(body)
         except (ValueError, IMProtocolError) as exc:
             raise _http_error(exc) from exc
 
     @app.post('/api/im/test')
     async def test_im_channel(request: Request):
-        hub = require_hub()
         body = await _object_body(request)
         try:
-            return await hub.send_test(channel=body.get('channel') or 'all')
+            return await require_hub().send_test(channel=body.get('channel') or 'all',
+                instance_id=body.get('instance_id') or '', force=bool(body.get('force')))
         except (ValueError, IMProtocolError) as exc:
             raise _http_error(exc) from exc
 
     @app.post('/api/im/wechat/qr/start')
     async def start_wechat_qr(request: Request):
-        hub = require_hub()
         body = await _object_body(request)
         try:
-            return await hub.start_wechat_qr(base_url=body.get('base_url') or '')
+            return await require_hub().start_wechat_qr(base_url=body.get('base_url') or '',
+                                                       instance_id=body.get('instance_id') or '')
         except (ValueError, IMProtocolError) as exc:
             raise _http_error(exc) from exc
 
@@ -100,8 +105,90 @@ def register_im_routes(app: FastAPI, im_hub: IMChannelManager | None) -> None:
             raise _http_error(exc) from exc
 
     @app.post('/api/im/wechat/logout')
-    async def logout_wechat():
+    async def logout_wechat(request: Request):
+        body = await _object_body(request)
         try:
-            return await require_hub().logout_wechat()
+            return await require_hub().logout_wechat(instance_id=body.get('instance_id') or '',
+                                                     clear_bindings=body.get('clear_bindings', True) is not False)
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    # ---- 多实例 CRUD ----
+    @app.post('/api/im/instances')
+    async def create_im_instance(request: Request):
+        body = await _object_body(request)
+        try:
+            return require_hub().create_instance(body)
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.patch('/api/im/instances/{instance_id}')
+    @app.post('/api/im/instances/{instance_id}')
+    async def update_im_instance(instance_id: str, request: Request):
+        body = await _object_body(request)
+        try:
+            return require_hub().patch_instance(instance_id, body,
+                                                expected_version=expected_version(body))
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.delete('/api/im/instances/{instance_id}')
+    async def delete_im_instance(instance_id: str):
+        try:
+            return require_hub().delete_instance(instance_id)
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.post('/api/im/instances/{instance_id}/verify')
+    async def verify_im_instance(instance_id: str, request: Request):
+        body = await _object_body(request)
+        try:
+            return await require_hub().verify_instance(instance_id, body)
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.post('/api/im/instances/{instance_id}/test')
+    async def test_im_instance(instance_id: str, request: Request):
+        body = await _object_body(request)
+        try:
+            return await require_hub().send_test(channel='all', instance_id=instance_id,
+                                                 force=body.get('force') is True)
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.post('/api/im/instances/{instance_id}/pair-code')
+    async def create_instance_pair_code(instance_id: str, request: Request):
+        body = await _object_body(request)
+        try:
+            return require_hub().generate_pair_code(channel=body.get('channel') or 'any',
+                ttl_sec=body.get('ttl_sec', 600), instance_id=instance_id)
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.post('/api/im/instances/{instance_id}/wechat/qr/start')
+    async def start_instance_wechat_qr(instance_id: str, request: Request):
+        body = await _object_body(request)
+        try:
+            return await require_hub().start_wechat_qr(base_url=body.get('base_url') or '',
+                                                       instance_id=instance_id)
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.get('/api/im/instances/{instance_id}/wechat/qr/status')
+    async def poll_instance_wechat_qr(instance_id: str, qr_id: str):
+        try:
+            result = await require_hub().poll_wechat_qr(qr_id)
+            if result.get('instance_id') and result['instance_id'] != instance_id:
+                raise HTTPException(status_code=404, detail='二维码不属于该实例')
+            return result
+        except (ValueError, IMProtocolError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.post('/api/im/instances/{instance_id}/wechat/logout')
+    async def logout_instance_wechat(instance_id: str, request: Request):
+        body = await _object_body(request)
+        try:
+            return await require_hub().logout_wechat(instance_id=instance_id,
+                clear_bindings=body.get('clear_bindings', True) is not False)
         except (ValueError, IMProtocolError) as exc:
             raise _http_error(exc) from exc

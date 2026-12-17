@@ -1,240 +1,268 @@
 <div align="center">
 
-<img src="static/icon-512.png" alt="CrewDeck M4 icon" width="88">
+<img src="static/icon-512.png" alt="CrewDeck icon" width="88">
 
 # CrewDeck
 
-**v1.2.0 · Proactive Multi-CLI Orchestration & Relay Workbench**
-
-Drive native AI CLIs as one accountable crew: a Hub reviews, Executors build, an Advisor handles high-stakes forks, and Dot / Muse keep long-running work moving.
+**v1.3.0 · A local-first AI crew workbench for native coding CLIs, parallel subagents, and cross-device control**
 
 [English](README.md) · [简体中文](README_zh_CN.md)
 
+[![Version](https://img.shields.io/badge/version-v1.3.0-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.3.0)
 [![Release](https://img.shields.io/github/v/release/2094163043/CrewDeck?style=flat-square&label=release)](https://github.com/2094163043/CrewDeck/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/2094163043/CrewDeck/total?style=flat-square&logo=github)](https://github.com/2094163043/CrewDeck/releases)
 [![License](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#run-from-source)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#6-run-from-source-docker--systemd)
 
-[Download](#download-six-native-clients--webpwa) · [v1.2.0 capabilities](#v120-capability-matrix) · [Agent setup](#agent-one-shot-setup) · [Docs](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
+[AI setup](#ai-setup) · [Requirements](#requirements) · [Architecture & preview](#architecture) · [v1.3.0](#v130) · [Downloads](#downloads) · [Run](#run) · [Docs](#docs)
 
 </div>
 
+<a id="ai-setup"></a>
+
+## 1. For AI Agents: Install & Configure CrewDeck for the User
+
+**Copy this prompt to your AI assistant (Claude Code / Codex / Cursor / Antigravity / Pi, etc.):**
+
+```text
+Please help me install and configure CrewDeck v1.3.0 on this computer.
+
+First read docs/AGENT_START.md and docs/WORKFLOW_INTERVIEW.md in the CrewDeck repository.
+Before installing anything, inspect my operating system, CPU architecture, CPU cores,
+available RAM, free disk space, Python 3.11+, Git, and whether TCP port 18880 is free.
+Tell me which installation profile fits this machine and how much memory and disk it needs.
+
+Ask me whether I want a local personal workstation or an always-on Linux server.
+Then recommend one route: a desktop installer, the source one-click launcher,
+Docker Compose for API providers only, or systemd blue-green deployment for 24/7 use.
+Wait for my confirmation before changing configuration or performing high-risk actions.
+
+Install the chosen route, start CrewDeck, and verify:
+  curl -fsS http://127.0.0.1:18880/api/health
+  ./bin/crewdeck-subagent --list
+Then guide me through logging in to at least one native CLI or configuring one custom
+API provider. Help me set a daily or total cost limit for API providers, and explain
+any remaining manual login, HTTPS, or server steps.
+```
+
+### Machine-readable execution summary for agents
+
+1. **Preflight environment and hardware.** Check OS, architecture, CPU cores, RAM, free disk, Python 3.11+, Git, and port `18880`. Use the sizing table in [Section 2](#requirements); do not assume that a 2 GB machine can run local title models and Playwright.
+2. **Choose the installation path.** Personal desktop: `.exe` / `.dmg` / `.AppImage`. Source with host CLIs: `start.sh` / `start.bat` / `start.command`. API-only or containerized workspaces: Docker Compose. Always-on Linux with zero-downtime releases: systemd blue-green slots. Ask the user before choosing for them.
+3. **Start and verify.** Run the selected installer or launcher, then require a healthy response from `curl -fsS http://127.0.0.1:18880/api/health` and a successful `./bin/crewdeck-subagent --list`. Report PASS/FAIL with the actual evidence.
+4. **Configure at least one engine and a cost boundary.** Guide the user through native CLI login, or add a custom OpenAI / Responses / Anthropic API provider. Set a daily or total API cost limit. Do not invent subscriptions, copy secrets into documentation, or treat quota forecasts as billing truth.
+5. **Avoid common pitfalls.** Docker images do not include host-installed CLIs, Node.js, or Chromium. On small-memory machines, leave dual local title models and Playwright disabled. For public deployment, use HTTPS reverse proxying plus password mode, and never expose `/internal/*` or `/__router__/*` through Tailscale Serve, Caddy, or another proxy.
+
+The full protocol is in [`docs/AGENT_START.md`](docs/AGENT_START.md); the built-in setup skill is [`skills/builtin/crewdeck-setup/SKILL.md`](skills/builtin/crewdeck-setup/SKILL.md).
+
+<a id="requirements"></a>
+
+## 2. System Requirements (CPU / RAM / Disk / Software)
+
+CrewDeck itself is lightweight. The main variables are how many engines run at once, whether you enable Chromium or local title models, and how large your repositories are. The tiers below are practical starting points, not artificial minimums.
+
+| Profile | CPU | RAM (memory / 运存) | Disk | Swap | Expected workload |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Light single user / minimum viable** | 1–2 cores | **2 GB minimum; 3–4 GB recommended** | **30 GB SSD** | 2 GB | One custom API provider or one native CLI; small-to-medium repositories; no local title model or Playwright |
+| **Recommended daily multi-engine** | **4 cores** | **8 GB** | **60–80 GB SSD** | 4–8 GB | 2–4 engines or subagents in parallel; optional lightweight local title model; everyday multi-repository work |
+| **High concurrency / browser QA + local models** | **8–16 cores** | **16–32 GB** | **150–250 GB NVMe/SSD** | 8–16 GB | 4–8 parallel subagents; multiple Node/MCP tools; Playwright/Chromium; dual local title models; blue-green releases; large repositories |
+
+Four practical notes:
+
+- **No GPU and no external database are required.** CrewDeck uses local SQLite for conversations, leases, settings, attachments metadata, and the usage ledger.
+- **RAM is the main runtime cost.** Budget for the Hub process, concurrent Node/CLI/MCP processes, optional Chromium, optional local title models, and the short overlap between blue and green slots during a release.
+- **Disk is mainly repositories and toolchains.** Workspaces and `node_modules`, installed CLIs, Chromium, local model weights, SQLite/WAL files, and the bounded attachment cache are the large consumers. Keep backups outside the repository.
+- **Software and network.** Python 3.11+ is required for source installs. Git is strongly recommended. Node.js 22+ is needed only to rebuild the frontend from `static/src/`. Native engines need outbound HTTPS access or a working proxy; browser QA additionally needs a compatible Chromium installation.
+
+<a id="architecture"></a>
+
+## 3. Architecture & Interface Preview
+
+CrewDeck keeps a fixed HTTP entrypoint, a local control plane, native CLI execution, and explicit network exits. In blue-green mode the router owns `127.0.0.1:18880`, switches new work to the active slot, and keeps existing conversations attached to the draining slot until they finish.
+
+<img alt="CrewDeck v1.3.0 architecture: clients, control plane, native engines, safe exits, and blue-green routing" src="docs/images/architecture.svg" width="100%">
+
+### 3.1 Light workbench
+
+Workspace groups, the main conversation stream, parallel subagent cards, and the context/exit status bar in one view.
+
+<img alt="CrewDeck light workbench with workspace groups, main conversation, and parallel subagent cards" src="docs/images/01-workbench-light.png" width="100%">
+
+### 3.2 Dark subagent drill-down
+
+Dark mode with the main reviewer/executor split, a step-level subagent trace drawer, and a unified diff view.
+
+<img alt="CrewDeck dark mode with subagent detail drawer and unified diff" src="docs/images/02-subagent-drilldown-dark.png" width="100%">
+
+### 3.3 Usage analytics
+
+A lightweight local usage ledger with 7/30-day trends, cache-hit rate, and rankings by service, model, and account.
+
+<img alt="CrewDeck usage analytics with trends, cache hit rate, and service model account rankings" src="docs/images/03-usage-analytics.png" width="100%">
+
+### 3.4 Settings and exits
+
+The settings sidebar for multi-engine account pools, per-account concurrency, and Fail-Closed exit routing.
+
+<img alt="CrewDeck settings sidebar with account pools, concurrency controls, and safe exits" src="docs/images/04-settings-exits.png" width="100%">
+
+### 3.5 IM channels
+
+Multi-instance WeChat, Feishu, and Telegram configuration, with interactive questions delivered directly to chat.
+
+<img alt="CrewDeck IM channel settings for WeChat Feishu and Telegram" src="docs/images/05-im-channels.png" width="100%">
+
+### 3.6 Mobile PWA
+
+Mobile conversations and composer adaptation for the installable PWA.
+
+<img alt="CrewDeck mobile PWA conversation and composer" src="docs/images/06-mobile-pwa.png" width="100%">
+
+### 3.7 Native client connection
+
+The shared connection page used by the six native clients.
+
+<img alt="CrewDeck six-client native connection page" src="docs/images/07-client-connect.png" width="100%">
+
+<a id="v130"></a>
+
+## 4. v1.3.0 Core Capabilities & Recent Highlights
+
+v1.3.0 focuses on more reliable parallel work, clearer account and cost control, better remote interaction, and releases that do not interrupt active conversations.
+
+| Area | What v1.3.0 adds or improves |
+| :--- | :--- |
+| **Multi-engine integration + public ACP runtime** | Native CLI drivers and the universal ACP runtime share streaming, permissions, resume, cancellation, and process cleanup. The official ACP catalog remains discoverable offline and can be refreshed online. |
+| **Qoder + WorkBuddy dual-site** | Qoder joins the discoverable engine set. WorkBuddy exposes China and international sites as logical engines while sharing native account storage and site-aware routing. |
+| **Reviewer/worker parallelism + account concurrency** | Run 1/2/4/6/8 parallel workers with scoped write locks and objective verification. Per-account concurrency slots balance eligible work while respecting explicit account locks and exit capacity. |
+| **Account API Key lifecycle + 429 cooldown** | Supported engines use one account-level flow to set, inspect, mask, and clear API Keys. Rate-limit errors enter a visible cooldown instead of repeatedly hammering the same account. |
+| **On-demand local file fetch** | The PC companion agent can fetch one allowed file when needed rather than synchronizing an entire disk. Transfers are chunked and constrained by workspace and path rules. |
+| **Lightweight SWR usage ledger** | Stale-while-revalidate reads keep the usage view responsive. Failed rounds are excluded from completed-turn totals, and cross-slot writes refresh the event stream. |
+| **IM multi-instance + direct questions** | Multiple WeChat, Feishu, and Telegram instances have independent pairing, routing, and runtime state. Main-thread and subagent questions can be answered directly in chat. |
+| **Four-viewport UI + streaming debounce** | Desktop light/dark, iPad, and mobile layouts keep controls visible; streaming updates are batched to reduce redundant rendering without losing tool or question state. |
+| **Blue-green draining + lease recovery** | The router switches slots without moving active conversations. Heartbeat leases protect running work, and startup recovery reaps only orphaned or expired runs. |
+
+The release also retains the v1.x foundations: Hub/Executor/Advisor delegation, `/relay`, `/monitor`, Meta Muse Spaces, long-term memory, action approvals, event connectors, Dot / Muse proactive assistants, six native clients, local usage accounting, and the privacy audit gate.
+
+<a id="downloads"></a>
+
+## 5. Download Six Native Clients & Desktop Installers
+
 <p align="center">
-  <img alt="CrewDeck v1.2.0 architecture: six native clients, Agent OS, native CLIs, and safe exits" src="docs/images/architecture.svg" width="92%">
+  <a href="https://github.com/2094163043/CrewDeck/releases/latest">
+    <img alt="Get CrewDeck on GitHub" src="docs/images/get-it-on-github.svg" width="260">
+  </a>
 </p>
 
-## Why CrewDeck
+Official v1.3.0 builds are on [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest); the tagged release is [v1.3.0](https://github.com/2094163043/CrewDeck/releases/tag/v1.3.0).
 
-CrewDeck is not another pile of terminals, and not a lowest-common-denominator API wrapper. It launches the official CLIs already on your machine, preserving their OAuth sessions, subscription plans, toolchains, MCP servers, Skills, plugins, and slash commands. The workbench adds the coordination layer those CLIs lack: scoped parallel execution, objective verification, cross-session handoff, proactive assistance, and one consistent experience across devices.
-
-The operating model is a **three-body crew**:
-
-| Role | Owns | Boundary |
+| Platform | Client | Package |
 | :--- | :--- | :--- |
-| **Hub — Chief Reviewer** | Read-only decomposition, dispatch, objective acceptance, final review | Does not implement its own plan |
-| **Executor Squad** | Scoped implementation across native engines, tests, same-side blind review | Writes only inside `--allowed-paths`; never grades itself |
-| **Advisor** | Three high-stakes decisions: visual tone, major plan forks, rework arbitration | Plain text ≤ 3 KB, no tools, 3 consultations per rolling 5 hours |
-
-**Cost and account boundary.** CrewDeck records usage locally, visualizes available 5h/7d quotas, and forecasts remaining capacity. Accounts on the same channel have **explicit selection and lock boundaries**; custom API channels support **daily/total cost limits** and stop requests when a configured limit is reached. CrewDeck does **not** promise quota-driven automatic dispatch, automatic account rotation, or cross-channel failover. The provider's own quota and billing pages remain authoritative.
-
-## v1.2.0 Capability Matrix
-
-| Area | What you can do in v1.2.0 |
-| :--- | :--- |
-| **Hub-Worker delegation + native scheduling** | Delegate read-only planning and scoped writes across 11 native CLI drivers plus custom API providers; enforce file-level write locks, queue overlapping work without token burn, run `--verify-cmd`, and request same-side read-only blind review. |
-| **Official ACP Registry 1.0.0 + universal ACP runtime** | Start from a built-in **47-entry Apache-2.0 official snapshot**, sync the live catalog online, and enable **36 deduplicated `ext:*` ACP extensions**; includes host/ARM64 compatibility checks, copyable manual install commands, plan/auto approvals, multi-turn resume, and a four-viewport discovery UI. |
-| **Kimi Code CLI 2.10.0 resident ACP** | Drive Kimi through its native ACP adapter with a **256K context window**, `.kimi-code` / legacy `.kimi` compatibility, China/global OAuth with **5h/7d quota snapshots**, native `KIMI_MODEL_*` API-key mode, pooled connections, and plan read-only / auto read-write permissions. |
-| **Advisor gate** | Call `--advisor-gate` with exactly `visual_or_tone`, `major_plan_fork`, or `rework_arbitration`; use `--advisor-dry-run` to preflight without spending a consultation, or `--advisor-override --advisor-reason "..."` for an audited break-glass call. |
-| **Dot / Muse proactive assistants** | Schedule inspections and reports, receive proactive progress pushes, and keep resident work moving with scheduled turns and end-of-turn hot-cache pre-compaction. |
-| **Agent OS + Meta Muse Spaces** | Turn a goal into a dynamic project space with structured status, metrics, checklist, feed, digest, and web-watch cards; bind conversations to spaces and carry concise space context into relevant turns. |
-| **Long-term memory + sensitive-data guardrails** | Persist explicit user preferences and established rules across conversations at global, workspace, or space scope; suspected credentials are rejected at memory write and filtered on use. |
-| **Muse Sentinel action approval** | Review sensitive actions before execution: email, external webhook writes, external IM, high-risk shell commands, and browser form submissions. Approvals support pending / approved / rejected / executed / expired states. |
-| **Event connectors** | Trigger a target conversation from Webhook, read-only incremental IMAP email, public-web watch, or relay-hook events; keep connector secrets in an isolated vault with masked readback. |
-| **New `/relay`** | Start from a blank new conversation or an existing target; wait on one upstream or fan in several; inherit safe model settings through `resolve_safe_model_choice`; keep the generated handoff header within **1,200 characters**. Zero-token wait state survives snapshots and detail-cache reloads, and a new upstream turn clears stale completion state. |
-| **`/monitor` read-only second screen** | Open `/monitor` for a dual-theme, read-only view of running work and authenticated multi-account quota pools. Mutating requests from the monitor view are blocked; `GET /api/monitor/snapshot` returns a no-store aggregate snapshot. |
-| **Fast mobile / iPad interactions** | Responsive streaming, stable bottom navigation, touch-safe sheets, non-overlapping controls, and a composer of at least `16px` to avoid iOS focus zoom. |
-| **Blue-green releases** | Start the standby slot, switch the fixed router, drain active work from the old slot, and inspect status or rollback instructions with `scripts/bluegreen_deploy.sh`. |
-| **Privacy audit** | Run `scripts/privacy_audit.py` as the release gate for forbidden private accounts, domains, local paths, and internal network ranges. |
-
-### Engine ecosystem: official ACP Registry and Kimi Code
-
-**Official ACP Registry 1.0.0 universal ACP runtime.** CrewDeck bundles a slim **47-entry Apache-2.0 official snapshot** and merges it with the existing driver catalog into **36 deduplicated `ext:*` ACP extensions**. In **Settings → Extensions & Automation → CLI / ACP Auto-discovery**, use **Sync official ACP catalog** (`POST /api/cli-discovery/sync-registry`) to refresh the live directory. A failed sync keeps the previous cache or built-in snapshot. Each row shows ACP protocol, installed/latest versions, host architecture and ARM64 compatibility; uninstalled tools provide a **copyable terminal command for manual installation**, never an automatic installer. Enable an installed extension to schedule it as `ext:<id>`, or disable it to fall back to the built-in drivers.
-
-The universal ACP runtime streams text, thinking, plans, tool calls and usage; applies **plan** read-only and **auto** read-write permission policies; resumes multi-turn sessions with load/resume fallback; and cleans up cancelled or completed processes. Directory rows, action buttons, install hints and UTC+8 sync time remain uncut on desktop light/dark, iPad and mobile viewports.
-
-**Kimi Code CLI 2.10.0 resident ACP adaptation.** The `kimi` driver uses `kimi acp` and a connection pool isolated by account, model, proxy and CLI home. It reads the current `.kimi-code` layout with legacy `.kimi` fallback, supports OAuth for **kimi.com (China)** and **kimi.ai (international)** with **5h/7d quota snapshots**, and accepts native `KIMI_MODEL_*` API-key configuration. Coding models use a **256K (262,144-token) context window**. Plan mode sets Kimi's native read-only mode and rejects write/execute approvals; auto mode allows scoped read-write work. Native slash commands and compaction-only requests safely fall back to the one-shot CLI path.
-
-## Download: Six Native Clients + Web/PWA
-
-All official builds live in [**GitHub Releases**](https://github.com/2094163043/CrewDeck/releases/latest). v1.2.0 uses the same **M4 icon system** on the web and all six native platforms.
-
-| Platform | Native client | Release format |
-| :--- | :--- | :--- |
-| **Windows** | Tauri v2 desktop | `.exe` (x64), embedded backend |
-| **macOS** | Tauri v2 desktop | `.dmg` (arm64 / x64), embedded backend |
-| **Linux** | Tauri v2 desktop | `.AppImage` / `.deb` (x64 / ARM64), embedded backend |
+| **Windows** | Tauri v2 desktop | `.exe` (x64) |
+| **macOS** | Tauri v2 desktop | `.dmg` (arm64 / x64) |
+| **Linux** | Tauri v2 desktop | `.AppImage` / `.deb` (x64 / ARM64) |
 | **Android** | Native app | Signed `.apk` |
-| **iOS** | Native app | `.ipa` / TestFlight when the optional iOS build is enabled |
-| **HarmonyOS** | Native ArkWeb app | `.hap` when the optional HarmonyOS build is enabled |
-| **Web / PWA** | Browser / installable web app | Self-hosted workbench; Add to Home Screen or Install App |
+| **iOS** | Native app | `.ipa` / TestFlight when the optional build is enabled |
+| **HarmonyOS** | Native ArkWeb app | `.hap` when the optional build is enabled |
+| **Web / PWA** | Browser or installable web app | Self-hosted workbench |
 
-Desktop packages include the local engine: choose a local workbench or a remote server on first launch, then reuse that profile. Android, iOS, and HarmonyOS connect through the shared multi-server connect page. PWA remains available on every platform.
+Desktop packages embed the backend engine and the PC local-file companion plugin. First launch chooses a local workbench or a remote server; later launches reuse that profile. Mobile clients use the shared multi-server connection page, and PWA remains available on every platform.
 
-**Artifacts and rollback**
+Desktop and Android are required release jobs; iOS and HarmonyOS are optional. Check the assets actually attached to the release. Keep the previous installer and a compatible data backup before upgrading. Windows builds are not commercially signed and macOS builds are not notarized; see the [guide](docs/GUIDE.md#first-launch-notes) and [code signing policy](docs/code-signing-policy.md).
 
-- Desktop and Android are required release jobs; iOS and HarmonyOS are optional and may be skipped unless enabled in the workflow. Check the assets actually attached to the v1.2.0 Release rather than assuming every optional package exists.
-- Manual installs use the platform package. `.sig`, `.app.tar.gz`, `latest.json`, and `releases-manifest.json` support signed in-app updates and integrity checks; `SHA256SUMS.txt` verifies downloads.
-- Keep the previous installer and a backup of the application data before upgrading. To roll back a native client, install the previous platform package and restore its compatible data backup. For self-hosted blue-green deployments, use `./scripts/bluegreen_deploy.sh --status` and `--rollback`; the script prints non-destructive instructions rather than deleting data.
-- Windows builds are not commercially signed and macOS builds are not notarized. See [Download notes](docs/GUIDE.md#first-launch-notes) and the [Code Signing Policy](docs/code-signing-policy.md).
+<a id="run"></a>
 
-**Icon sources.** `clients/scripts/build_icons.py` generates the M4 vector master and platform-specific sizes, including Windows ICO, macOS ICNS, Android, iOS, HarmonyOS, and Web/PWA assets. After editing the icon master, run `python3 clients/scripts/build_icons.py`. `clients/scripts/sync_connect_assets.mjs` keeps the shared connection UI synchronized into Android, iOS, and HarmonyOS; CI checks it with `node clients/scripts/sync_connect_assets.mjs --check`. See [`clients/README.txt`](clients/README.txt).
+## 6. Run from Source, Docker & systemd
 
-**Brand upgrade compatibility.** The former `tail-ai-hub` project is now **CrewDeck**. Existing clients continue to work through the compatibility identifiers `dev.tailai.client`, the Tauri update public key, `window.TailAINative`, and the `tailai.servers.v1` profile store. `bin/tailai-subagent` and `tailai.servers.v1` also keep their names; the repository and releases are now `2094163043/CrewDeck`.
+### Source quick start
 
-## Agent One-Shot Setup
-
-Give this instruction to your coding agent after cloning the repository:
-
-```text
-请阅读 https://github.com/2094163043/CrewDeck 的 docs/AGENT_START.md，
-按 docs/WORKFLOW_INTERVIEW.md 完成一轮访谈，确认分工后执行
-skills/builtin/crewdeck-setup/SKILL.md，完成 CrewDeck 安装与验活。
-```
-
-The executable protocol is **interview → confirm the crew table → install and verify**. The agent must not assume subscriptions or change configuration before confirmation.
+Python 3.11+ is required. Node.js 22+ is only needed when rebuilding the frontend.
 
 ```bash
 git clone https://github.com/2094163043/CrewDeck.git
 cd CrewDeck
-./start.sh                 # Linux / WSL; Windows: start.bat, macOS: start.command
+./start.sh                 # Linux / WSL
+# Windows: start.bat
+# macOS: ./start.command
 ```
 
-Then open `http://127.0.0.1:18880`. The built-in skill is at [`skills/builtin/crewdeck-setup/SKILL.md`](skills/builtin/crewdeck-setup/SKILL.md); the full protocol is at [`docs/AGENT_START.md`](docs/AGENT_START.md). Verification covers CLI discovery, write locks and tests, advisor dry-run, `/relay`, `/monitor`, Spaces, memory guardrails, action approval, event connectors, and proactive reminders.
-
-## Recommended Settings (Optional)
-
-**Required for first use:** choose the local workbench or a remote server, then make sure at least one CLI engine is logged in or one custom API channel is configured.
-
-The optional setup wizard can apply these recommendations in one click, or you can choose **Skip for now** and reopen it from Settings at any time:
-
-1. **Conversation titles:** AGY / Kimi native CLI titles sync automatically with no extra model cost. For Codex / Claude / Pi / Droid and other engines, use **Settings → Conversation Titles** with a lightweight model such as `gemini-2.5-flash`, `gpt-5.4-nano`, or a small local offline model. Avoid heavy reasoning models, which can hit the 25-second timeout. Codex also supports title write-back to keep both sides consistent.
-2. **Default main model and subagent roles:** pin your preferred default engine and subagent in Settings to match your usual crew workflow.
-3. **Workspace rules and completion alerts:** maintain project-specific guidance in `AGENTS.local.md` and enable desktop notifications for finished long-running tasks.
-4. **Network exit:** configure a proxy only when needed; leave direct access unchanged if it already works.
-
-### Desktop EXE First Launch & Recommended Wizard
-
-The Windows installer uses a two-step first launch:
-
-1. **Connection picker (required):** choose **Use Local Workbench** or **Connect to Remote VPS**.
-2. **In-workbench recommended setup (optional):** after connecting, the **Recommended Setup Wizard** appears automatically. Choose **Apply Recommended Settings** to apply the suggestions, or **Skip for now** to start chatting. You can reopen the wizard from Settings later; subsequent launches reuse the selected connection profile.
-
-## Usage
-
-### Cross-engine subagent harness
-
-`bin/tailai-subagent` keeps its original name for backward compatibility.
+Or create the virtual environment manually:
 
 ```bash
-./bin/tailai-subagent --list
-./bin/tailai-subagent --harness codex --cwd ./repo --mode plan "Audit cache concurrency risks"
-./bin/tailai-subagent --harness claude --cwd ./repo --mode auto "Implement the fix and tests" \
-  --allowed-paths src/cache,tests/test_cache.py --verify-cmd "pytest -q" --json
-./bin/tailai-subagent --inspect <run_id>
-```
-
-### Advisor gate: three real enum values
-
-`--advisor-gate` starts an independent advisor consultation instead of a normal subagent task. The brief is positional text (or stdin), not the value of `--advisor-gate`.
-
-```bash
-# Visual tone decision
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate visual_or_tone "Choose the calmer of these two dashboard tones" \
-  --advisor-reason "Visual direction needs a flagship decision" --json
-
-# Major plan fork
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate major_plan_fork "Keep two cache backends or consolidate to one?" --json
-
-# Rework arbitration
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate rework_arbitration "Two rework rounds stalled; decide whether to keep the patch" --json
-
-# Preflight only: no consultation quota is consumed
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate major_plan_fork "Review this fork" --advisor-dry-run --json
-
-# Audited break-glass call
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
-  --advisor-gate rework_arbitration "Production incident needs an immediate decision" \
-  --advisor-override --advisor-reason "Incident commander approved" --json
-```
-
-### `/relay`, `/monitor`, and `/remind`
-
-```text
-/relay     Configure a single-upstream or multi-upstream handoff. A blank target
-           conversation can be created automatically; model inheritance is sanitized.
-/monitor   Open the read-only second screen. The same view is available at /monitor.
-/remind    Configure per-session reminders and "notify me when done".
-```
-
-Waiting itself does not run model turns. Relay wait state survives snapshot refreshes and detail-cache reloads, while a new upstream turn clears stale completion state. The generated relay handoff header is capped at 1,200 characters; choose `summary`, `diff_only`, or `minimal` handoff mode to control how much context is carried.
-
-### Privacy audit and blue-green status
-
-```bash
-python scripts/privacy_audit.py --root . \
-  --forbid 'YOUR_OLD_ACCOUNT' --forbid 'YOUR_PRIVATE\.DOMAIN' --forbid 'PRIVATE_IP_REGEX'
-./scripts/bluegreen_deploy.sh --status
-./scripts/bluegreen_deploy.sh --rollback
-```
-
-## Run from Source
-
-Requires Python 3.11+. Node.js 22+ is needed only when rebuilding `static/src/` with `node scripts/build_app_js.mjs`.
-
-```bash
-git clone https://github.com/2094163043/CrewDeck.git
-cd CrewDeck
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python app.py
 ```
 
-| Platform | One-click launcher |
-| :--- | :--- |
-| Windows | Double-click `start.bat` |
-| macOS | Double-click `start.command` |
-| Linux / WSL | `./start.sh` |
+Open `http://127.0.0.1:18880` and verify:
 
-Open `http://127.0.0.1:18880`. For a 24/7 shared workbench, run on an always-on Linux host and expose it through Tailscale Serve or an HTTPS reverse proxy with `HUB_ACCESS_MODE=password`. See [Deployment](docs/GUIDE.md#two-deployment-modes--one-workbench).
+```bash
+curl -fsS http://127.0.0.1:18880/api/health
+./bin/crewdeck-subagent --list
+```
 
-## Capability & Verification Boundary
+### Docker Compose
 
-| Capability | What is implemented | What depends on your environment |
-| :--- | :--- | :--- |
-| Native CLI driving | Discovers and launches CLIs on `PATH`; `--list` shows drivers | Official CLIs must be installed and logged in |
-| ACP Registry & runtime | 47-entry official snapshot, online sync, 36 `ext:*` ACP extensions, permission policies, session resume, architecture checks | Extension CLIs still need manual installation and their own login; failed sync retains the last usable catalog |
-| Kimi Code 2.10.0 | Resident ACP pool, 256K context, dual config directories, China/global OAuth quota snapshots, `KIMI_MODEL_*` API-key mode | Valid Kimi credentials and network access are required; provider quota pages remain authoritative |
-| Quota governance | Local usage ledger, available quota cards, forecasts, explicit account selection/locks, API provider cost limits | Provider quota and billing pages are authoritative; no automatic cross-channel dispatch |
-| Write locks & verification | Scoped write locking, queued waits, `--verify-cmd`, same-side blind review | Test exit codes do not prove semantic correctness |
-| Advisor gate | Three enum values, ≤ 3 KB plain text, 5h / 3-call circuit breaker, dry-run and audited override | Underlying CLI and account must be available |
-| `/relay` | Zero-token waiting, fan-in, blank-target creation, safe AGY model fallback, 1,200-character handoff header, snapshot/cache persistence, upstream re-run status reset | Relay state belongs to one Hub data store; it is not a distributed queue |
-| `/monitor` | Read-only dual-theme monitor, authenticated multi-account pool quota summary, no-store snapshot API; monitor-originated mutations are rejected | Reachable Hub and appropriate view permissions are required |
-| Agent OS | Spaces, cards, memory guardrails, approvals, event connectors, masked connector secrets | IMAP, webhooks, web watch, Chromium, and external services need their own configuration |
-| Native clients | Six platform sources and CI release jobs | Optional iOS / HarmonyOS builds may be skipped; native CLIs still need a compatible host |
-| Blue-green deploy | Slot switching, active-run draining, status and rollback instructions | Requires systemd; first bootstrap needs a maintenance window |
+Docker Compose is a good fit for custom API providers or containerized workspaces:
 
-## Documentation
+```bash
+git clone https://github.com/2094163043/CrewDeck.git
+cd CrewDeck
+docker compose up -d
+```
+
+The image does not include native CLIs, Node.js, or Chromium from the host. If you need host-installed CLIs or browser QA, use the source or systemd route and install those dependencies explicitly.
+
+### systemd blue-green deployment
+
+For an always-on Linux host, install the units in `deploy/systemd/` and use the deployment script instead of restarting the service directly:
+
+```bash
+cd /opt/crewdeck
+./scripts/bluegreen_deploy.sh --bootstrap  # first migration, maintenance window only
+./scripts/bluegreen_deploy.sh              # normal release
+./scripts/bluegreen_deploy.sh --wait       # release and wait for the old slot to drain
+./scripts/bluegreen_deploy.sh --status     # active slot, drain progress, and queue
+./scripts/bluegreen_deploy.sh --rollback   # print non-destructive rollback guidance
+```
+
+Keep the reverse proxy pointed at the fixed router on `127.0.0.1:18880`. Do not proxy the internal control endpoints. See the [deployment guide](docs/GUIDE.md#two-deployment-modes--one-workbench).
+
+### Common CLI commands
+
+`crewdeck-subagent` is the current command; `tailai-subagent` remains a compatibility alias.
+
+```bash
+./bin/crewdeck-subagent --list
+./bin/crewdeck-subagent --harness codex --cwd ./repo --mode plan "Review cache concurrency risks"
+./bin/crewdeck-subagent --harness claude --cwd ./repo --mode auto "Implement the fix and tests" \
+  --allowed-paths src/cache,tests/test_cache.py --verify-cmd "pytest -q" --json
+./bin/crewdeck-subagent --inspect <run_id>
+./bin/crewdeck-subagent --resume <run_id> --mode auto "Add the missing edge-case test"
+
+# Compatibility alias
+./bin/tailai-subagent --list
+
+# Step-level telemetry
+./bin/crewdeck-cli-monitor --list --limit 15
+./bin/crewdeck-cli-monitor --thread <thread_id>
+
+# Privacy gate
+python scripts/privacy_audit.py --root .
+```
+
+For public access, use HTTPS reverse proxying with `HUB_ACCESS_MODE=password`. Keep `/internal/*` and `/__router__/*` on loopback only.
+
+<a id="docs"></a>
+
+## 7. Documentation, Boundaries & License
 
 - [Full Guide](docs/GUIDE.md) · [完整使用文档](docs/GUIDE_zh_CN.md)
 - [Agent Start Protocol](docs/AGENT_START.md) · [Workflow Interview](docs/WORKFLOW_INTERVIEW.md)
 - [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 - [Client source and build guide](clients/README.txt) · [Code Signing Policy](docs/code-signing-policy.md)
 
-## Support & License
+**Capability boundaries.** Native CLIs must be installed and authorized by the user. ACP extensions still require manual installation. Provider quota and billing pages remain authoritative. CrewDeck does not promise cross-channel failover or turn quota forecasts into billing guarantees. Test exit codes and same-side reviews are evidence, not proof of semantic correctness. Blue-green deployment requires systemd, and the first bootstrap requires an empty maintenance window.
 
-Report bugs and request features in [GitHub Issues](https://github.com/2094163043/CrewDeck/issues). CrewDeck is released under the [MIT License](LICENSE).
+CrewDeck is released under the [MIT License](LICENSE). Report bugs and request features in [GitHub Issues](https://github.com/2094163043/CrewDeck/issues).

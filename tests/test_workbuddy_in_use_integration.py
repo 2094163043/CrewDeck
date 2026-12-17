@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -37,7 +38,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(gb, 'HOME_DIR', home)
     monkeypatch.setattr(harness, 'HOME_DIR', home)
     # 子代理出口统一解析为直连，避免构造期探测外部出口。
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'cloud_sg')
     work = tmp_path / 'workspace'
     work.mkdir()
     database = HubDatabase(tmp_path / 'data' / 'hub.db')
@@ -47,12 +48,12 @@ def sandbox(tmp_path, monkeypatch):
         database.close()
 
 
-def _use_extension_account(db: HubDatabase) -> None:
+def _use_extension_account(db: HubDatabase, *, site: str = 'China') -> None:
     """登记一个非 default 的 WorkBuddy 扩展账号，并创建其账号目录。"""
     db.set_setting(ea.INDEX, {
         'workbuddy': {
             'active': ACCOUNT_ID,
-            'items': [{'id': ACCOUNT_ID, 'name': '扩展账号'}],
+            'items': [{'id': ACCOUNT_ID, 'name': '扩展账号', 'site': site}],
         },
     })
     (ea.ROOT / 'workbuddy' / ACCOUNT_ID).mkdir(parents=True, exist_ok=True)
@@ -90,12 +91,12 @@ def _patch_main_runner(sandbox, monkeypatch, *, hook):
     return manager
 
 
-def _run_main_once(manager, sandbox):
+def _run_main_once(manager, sandbox, *, engine: str = 'workbuddy'):
     """执行一次主对话 CLI 调用，事件循环内完成整个流程。"""
     return asyncio.run(manager._execute_cli_once(
-        thread_id='thread-wb-in-use', assistant_msg_id=None, engine='workbuddy',
+        thread_id='thread-wb-in-use', assistant_msg_id=None, engine=engine,
         prompt_to_send='核对 WorkBuddy 使用中签到接入', workspace_dir=str(sandbox.work),
-        model='', effort='', permission_mode='auto', effective_exit='direct',
+        model='', effort='', permission_mode='auto', effective_exit='cloud_sg',
         resume_session_id=None, exit_ip='', progress=lambda: None,
     ))
 
@@ -113,6 +114,18 @@ def test_main_runner_notifies_actual_bound_account(sandbox, monkeypatch, extende
     assert rc == 0 and error == ''
     expected = ACCOUNT_ID if extended else ea.DEFAULT
     hook.assert_called_once_with('workbuddy', expected)
+
+
+def test_main_runner_international_notifies_engine_used_hook(sandbox, monkeypatch):
+    """国际站官方主对话拉起后同样按实际账号触发使用中签到钩子。"""
+    _use_extension_account(sandbox.db, site='International')
+    hook = Mock()
+    manager = _patch_main_runner(sandbox, monkeypatch, hook=hook)
+
+    acc, rc, error = _run_main_once(manager, sandbox, engine='workbuddy_intl')
+
+    assert rc == 0 and error == ''
+    hook.assert_called_once_with('workbuddy_intl', ACCOUNT_ID)
 
 
 @pytest.mark.parametrize('mode', ['gateway', 'local'], ids=['custom_gateway', 'local_gateway'])
@@ -159,7 +172,15 @@ def test_notify_engine_used_falls_back_to_local_record(sandbox, monkeypatch):
 
     manager._notify_engine_used('workbuddy', ACCOUNT_ID)
 
-    record.assert_called_once_with(sandbox.db, ACCOUNT_ID)
+    record.assert_called_once_with(sandbox.db, ACCOUNT_ID, engine='workbuddy')
+
+    record.reset_mock()
+    manager._notify_engine_used('workbuddy_intl', ACCOUNT_ID)
+    record.assert_called_once_with(sandbox.db, ACCOUNT_ID, engine='workbuddy_intl')
+
+    record.reset_mock()
+    manager._notify_engine_used('codex', ACCOUNT_ID)
+    record.assert_not_called()
 
 
 def _patch_subagent_base(sandbox, monkeypatch):
@@ -180,29 +201,27 @@ def _patch_subagent_base(sandbox, monkeypatch):
     return record
 
 
-def _run_subagent(sandbox, *, run_id: str):
+def _run_subagent(sandbox, *, run_id: str, engine: str = 'workbuddy'):
     """以只读核验模式执行一次独立子代理，避免写锁与工作区写入。"""
     return asyncio.run(harness.run_harness_subagent(
-        'workbuddy', '核对使用中签到接入', str(sandbox.work), db=sandbox.db,
+        engine, '核对使用中签到接入', str(sandbox.work), db=sandbox.db,
         timeout_sec=60, run_id=run_id, account=ACCOUNT_ID, read_only=True,
     ))
 
 
-def test_subagent_records_usage_with_writable_db_and_account(sandbox, monkeypatch):
-    """官方 WorkBuddy 子代理拉起进程后按最终生效账号登记使用信号。"""
-    _use_extension_account(sandbox.db)
+@pytest.mark.parametrize('engine', ['workbuddy', 'workbuddy_intl'])
+def test_subagent_records_usage_with_writable_db_and_account(sandbox, monkeypatch, engine):
+    """官方 WorkBuddy 双站子代理拉起进程后按最终生效账号与引擎登记使用信号。"""
+    _use_extension_account(sandbox.db, site='International' if engine == 'workbuddy_intl' else 'China')
     record = _patch_subagent_base(sandbox, monkeypatch)
 
-    result = _run_subagent(sandbox, run_id='sa_wb_in_use')
+    result = _run_subagent(sandbox, run_id=f'sa_wb_in_use_{engine}', engine=engine)
 
     assert result['ok'] is True, result
-    assert result['harness'] == 'workbuddy'
-    record.assert_called_once()
-    target_db, account = record.call_args.args
+    assert result['harness'] == engine
+    record.assert_called_once_with(sandbox.db, ACCOUNT_ID, engine=engine)
     # 传入的必须是可写主库，账号为最终生效的扩展账号。
-    assert target_db is sandbox.db
-    assert getattr(target_db, 'read_only', False) is False
-    assert account == ACCOUNT_ID
+    assert getattr(sandbox.db, 'read_only', False) is False
 
 
 @pytest.mark.parametrize('mode', ['gateway', 'local', 'local_provider'],
@@ -219,7 +238,7 @@ def test_subagent_skips_usage_record_when_gateway_bound(sandbox, monkeypatch, mo
         monkeypatch.setattr(harness.gb, 'cli_model', lambda engine, row, raw: raw)
         monkeypatch.setattr(harness.gb, 'binding', lambda *args, **kwargs: {'name': '测试网关'})
         monkeypatch.setattr(harness.gb, 'billing_fields', lambda *args, **kwargs: {'billing_provider_id': 'prov-test'})
-        monkeypatch.setattr(harness.gb, 'effective_exit', lambda *args, **kwargs: 'direct')
+        monkeypatch.setattr(harness.gb, 'effective_exit', lambda *args, **kwargs: 'cloud_sg')
     elif mode == 'local':
         monkeypatch.setattr(harness.gb, 'local_gateway', lambda *args, **kwargs: True)
     else:
@@ -269,8 +288,16 @@ def _closure_value(fn, name: str):
     raise AssertionError(f'未找到闭包变量：{name}')
 
 
-def test_checkin_claimed_wraps_chain_and_invalidates_quota_caches(sandbox, monkeypatch):
-    """签到成功回调需保留原回调链，并同时失效配额探测与多账号汇总缓存。"""
+@pytest.mark.parametrize('explicit_engine', [False, True], ids=['inferred_site', 'explicit_engine'])
+def test_checkin_claimed_wraps_chain_and_invalidates_quota_caches(sandbox, monkeypatch, explicit_engine):
+    """国际站签到成功需保留原回调链，并定向失效国际站配额缓存。"""
+    _use_extension_account(sandbox.db, site='International')
+    auth_dir = ea.home('workbuddy', ACCOUNT_ID, sandbox.home) / '.codebuddy'
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    (auth_dir / 'auth.json').write_text(json.dumps({
+        'auth': {'accessToken': 'test-token', 'domain': 'www.codebuddy.ai'},
+        'account': {'uid': 'u-intl'},
+    }), encoding='utf-8')
     runner = cli.ThreadRunManager(sandbox.db, LocalExitProxyRouter())
     checkin_mgr = WorkBuddyCheckinManager(sandbox.db, runner.exit_router)
     original = Mock()
@@ -287,11 +314,14 @@ def test_checkin_claimed_wraps_chain_and_invalidates_quota_caches(sandbox, monke
     invalidate_cache_fn = _closure_value(wrapper, 'invalidate_account_quota_cache')
     quota_cache = _closure_value(invalidate_cache_fn, 'multi_account_quotas_cache')
     quota_cache[('workbuddy', (), 'default')] = (0.0, [])
+    quota_cache[('workbuddy_intl', (), 'default')] = (0.0, [])
     quota_cache[('agy', (), 'default')] = (0.0, [])
 
-    wrapper(ACCOUNT_ID)
+    args = (ACCOUNT_ID, 'workbuddy_intl') if explicit_engine else (ACCOUNT_ID,)
+    wrapper(*args)
 
-    original.assert_called_once_with(ACCOUNT_ID)
+    original.assert_called_once_with(*args)
     invalidate.assert_called_once_with()
-    assert ('workbuddy', (), 'default') not in quota_cache
+    assert ('workbuddy_intl', (), 'default') not in quota_cache
+    assert ('workbuddy', (), 'default') in quota_cache
     assert ('agy', (), 'default') in quota_cache

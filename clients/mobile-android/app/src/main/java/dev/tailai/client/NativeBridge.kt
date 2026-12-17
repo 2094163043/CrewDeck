@@ -281,7 +281,7 @@ class NativeBridge(
         val cleaned = raw.map { char ->
             if (char.isLetterOrDigit() || char in " ._-（）()") char else '_'
         }.joinToString("").trim().trim('.').take(160)
-        return cleaned.ifBlank { "TailAI-${System.currentTimeMillis()}" }
+        return cleaned.ifBlank { "CrewDeck-${System.currentTimeMillis()}" }
     }
 
     private fun bridgeUpdated() {

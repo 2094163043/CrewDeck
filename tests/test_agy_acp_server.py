@@ -8,9 +8,10 @@ from functools import wraps
 import pytest
 
 from modules.agy_acp_server import (
-    _IdlePool, _POOL_ENV_KEYS, _StdioConnection, _feed_update, _pool_key,
-    _run_prompt_loop, close_agy_pool, run_agy_acp_server,
+    _AgyConnection, _AgySessionRunner, _IdlePool, _POOL_ENV_KEYS, _StdioConnection, _feed_update, _pool_key,
+    _run_prompt_loop, close_agy_pool, run_agy_acp_server, unregister_title_connection,
 )
+from modules.acp_runtime import AcpSessionOptions, ProtocolError
 from modules.cli_runners import StreamTurnAccumulator, _apply_agy_auto_compact_env
 from modules.db import HubDatabase
 from modules.turn_control import TurnControl
@@ -45,8 +46,11 @@ def error(key, code, message):
     emit(id=key, error=dict(code=code, message=message))
 
 def end(key, input_tokens=4):
-    reply(key, dict(stopReason='end_turn', usage=dict(inputTokens=input_tokens, cachedReadTokens=2,
-               outputTokens=3, thoughtTokens=1, totalTokens=input_tokens+5)))
+    result = dict(stopReason='end_turn', usage=dict(inputTokens=input_tokens, cachedReadTokens=2,
+                  outputTokens=3, thoughtTokens=1, totalTokens=input_tokens+5))
+    # 记录上游结束回执，用于断言反向提问回答先于 end_turn 到达。
+    trace(reply=key, result=result)
+    emit(id=key, result=result)
 
 def config():
     model = dict(id='model', category='model', options=[dict(value='gemini')])
@@ -70,6 +74,11 @@ for line in sys.stdin:
         trace(reply=key, result=frame.get('result'), error=frame.get('error'))
         if key == 9001:
             body('权限已处理')
+            end(active)
+        elif key == 9100:
+            trace(question_reply=frame.get('result'))
+            body('已回答')
+            update('tool_call_update', toolCallId='ask', status='completed', rawOutput='已选择')
             end(active)
         continue
     trace(method=method, params={k:v for k,v in p.items() if k != 'prompt'})
@@ -125,6 +134,11 @@ for line in sys.stdin:
             end(key)
         elif head == 'invalid':
             error(key, -32602, '空追加')
+        elif head == 'eof':
+            active = key
+            body('EOF 前正文')
+            print('fake fatal before end_turn', file=sys.stderr, flush=True)
+            sys.exit(7)
         elif head in ('middle', 'last'):
             end(active)
             active = key
@@ -137,6 +151,16 @@ for line in sys.stdin:
                  toolCall=dict(kind='edit'), options=[dict(optionId='allow', kind='allow_once'),
                                                     dict(optionId='deny', kind='reject_once')]))
             emit(id=9001, method='workspace/unknown', params={})
+        elif head == 'ask-question':
+            active = key
+            body('提问前正文')
+            update('tool_call', toolCallId='ask', name='ask_question', title='Ask question',
+                   status='in_progress', rawInput={'message': '请选择'})
+            emit(id=9100, method='elicitation/create', params=dict(sessionId=session,
+                 message='请选择发布方式', requestedSchema=dict(type='object', properties=dict(
+                 q1=dict(type='string', title='发布方式', oneOf=[
+                     dict(const='stable', title='稳定版'), dict(const='preview', title='预览版')])),
+                 required=['q1'])))
         else:
             body('普通正文')
             end(key)
@@ -364,6 +388,195 @@ async def test_permissions_and_unsupported_requests(agy, mode, choice):
 
 
 @async_test
+async def test_elicitation_full_handshake_and_borrowed_connection(agy, monkeypatch):
+    run, trace, procs = agy
+    opened = []
+    answered = []
+    pending_seen = []
+    active_runners = []
+    submit_tasks = []
+    submitting = False
+    control = None
+    original_handle = _AgySessionRunner.handle_elicitation
+
+    async def checked_handle(runner, params, frame):
+        active_runners.append(runner)
+        return await original_handle(runner, params, frame)
+
+    monkeypatch.setattr(_AgySessionRunner, 'handle_elicitation', checked_handle)
+
+    import modules.agy_acp_server as agy_module
+    original_start_reader = _AgySessionRunner._start_reader
+
+    async def checked_start_reader(runner):
+        if runner._reader_task is None:
+            # 每次握手 reader 取消后，新回合 reader 启动前归属必须已经显式清空。
+            assert getattr(runner.conn, 'request_dispatcher', None) is None
+        await original_start_reader(runner)
+
+    original_pool_put = agy_module._POOL.put
+
+    async def checked_pool_put(key, conn):
+        # 回合 reader 结束后连接回池，不得残留已结束 runner 的引用。
+        assert getattr(conn, 'request_dispatcher', None) is None
+        await original_pool_put(key, conn)
+
+    monkeypatch.setattr(_AgySessionRunner, '_start_reader', checked_start_reader)
+    monkeypatch.setattr(agy_module._POOL, 'put', checked_pool_put)
+
+    async def submit():
+        nonlocal submitting
+        try:
+            # 挂起时间严格超过取消阈值，验证 pending_questions 持续豁免看门狗。
+            await asyncio.sleep(0.65)
+            payload = control.pending_question
+            assert payload is not None
+            answered.append(time.monotonic() - opened[0][2])
+            control.answer_question(payload['id'], 'submit', {'q1': {'selected': ['stable']}})
+        finally:
+            submitting = False
+
+    def on_question(payload, action):
+        nonlocal submitting
+        if action == 'opened':
+            pending_seen.append(bool(active_runners[-1].context['pending_questions']))
+            assert not submitting, '同一轮提问只能调度一次回答任务'
+            submitting = True
+            # 由 opened 回调单次调度，避免 progress 重入创建多个回答任务。
+            submit_tasks.append(asyncio.create_task(submit()))
+        opened.append((payload, action, time.monotonic()))
+
+    first_session = None
+    try:
+        for index in range(2):
+            opened.clear()
+            answered.clear()
+            pending_seen.clear()
+            active_runners.clear()
+            submit_tasks.clear()
+            submitting = False
+            # run_pooled 会在每轮结束关闭 control；温热复用仅复用连接，不复用已关闭控制对象。
+            control = TurnControl('turn', 'acp', lambda _: None, on_question=on_question)
+            acc, rc, error = await run(
+                'ask-question', resume=first_session, control=control,
+                silence_warn_sec=0.1, silence_cancel_sec=0.25,
+                silence_drain_cancel_sec=0.1, silence_poll_sec=0.02)
+            # 主动等待并检索回答任务异常，杜绝未检索 Task exception。
+            await asyncio.gather(*submit_tasks)
+            assert (rc, error) == (0, '')
+            first_session = acc.session_id
+            assert len(opened) == 2
+            assert [event[1] for event in opened] == ['opened', 'submit']
+            assert pending_seen == [True], 'open_question 触发时 pending_questions 必须非空'
+            assert opened[0][0]['source_method'] == 'elicitation/create'
+            assert answered and answered[0] > 0.25
+            assert control.pending_question is None
+            assert '已回答' in acc._archived_parts
+            assert acc.tool_events[0]['status'] == 'done'
+            assert 'elicitation_orphan' not in acc.stage_metrics
+            assert 'silence_watchdog' not in acc.stage_metrics
+        assert procs[0] is procs[1], '温热复用连接不应重新启动子进程'
+        rows = trace()
+        assert len([row for row in rows if row.get('method') == 'initialize']) == 1
+        replies = [row for row in rows if 'question_reply' in row]
+        assert len(replies) == 2
+        assert all(reply['question_reply']['action'] == 'accept' for reply in replies)
+        assert all(reply['question_reply']['content']['q1'] == 'stable' for reply in replies)
+        # 上游必须在收到 JSON-RPC 回答回执后才结束 prompt。
+        receipt_positions = [pos for pos, row in enumerate(rows) if row.get('reply') == 9100]
+        assert len(receipt_positions) == 2
+        for pos in receipt_positions:
+            assert any(row.get('result', {}).get('stopReason') == 'end_turn' for row in rows[pos + 1:])
+    finally:
+        # 断言失败时也要回收尚未完成的回答任务，并显式传播其异常。
+        if submit_tasks:
+            await asyncio.gather(*submit_tasks, return_exceptions=True)
+        await close_agy_pool()
+
+
+@async_test
+async def test_direct_agy_read_keeps_permission_and_unknown_receipts():
+    class Writer:
+        def __init__(self):
+            self.frames = []
+
+        def is_closing(self):
+            return False
+
+        def write(self, data):
+            self.frames.append(json.loads(data))
+
+        async def drain(self):
+            pass
+
+    proc = type('Proc', (), {})()
+    proc.returncode = None
+    proc.stdin = Writer()
+    proc.stdout = asyncio.StreamReader()
+    proc.stderr = asyncio.StreamReader()
+    requests = [
+        dict(id=1, method='session/request_permission', params=dict(options=[
+            dict(kind='allow_once', optionId='allow'), dict(kind='reject_once', optionId='deny')])),
+        dict(id=2, method='workspace/unknown', params={}),
+    ]
+    for request in requests:
+        proc.stdout.feed_data(json.dumps(dict(jsonrpc='2.0', **request)).encode() + b'\n')
+    proc.stdout.feed_eof()
+    proc.stderr.feed_eof()
+    conn = _AgyConnection(proc)
+    try:
+        assert conn.request_handler is None
+        assert (await conn.read())['id'] == 1
+        assert (await conn.read())['id'] == 2
+        assert conn.request_handler is None, '兼容读取路径不得再安装空操作哨兵'
+        assert conn.request_dispatcher is None
+        assert proc.stdin.frames == [
+            dict(jsonrpc='2.0', id=1, result=dict(outcome=dict(outcome='selected', optionId='allow'))),
+            dict(jsonrpc='2.0', id=2, error=dict(code=-32601, message='工作台不支持此交互请求')),
+        ]
+    finally:
+        await asyncio.gather(conn._stderr_task, return_exceptions=True)
+        unregister_title_connection(conn)
+
+
+@async_test
+async def test_ask_question_orphan_auto_cancels_and_clears(caplog, monkeypatch):
+    import modules.agy_acp_server as agy_module
+
+    monkeypatch.setattr(agy_module, '_ELICITATION_ORPHAN_SEC', 0.02)
+    acc = StreamTurnAccumulator('agy')
+    assert _feed_update(acc, dict(sessionUpdate='tool_call', toolCallId='ask', name='ask_question',
+                                  title='Ask question', status='in_progress'))
+    pending = set()
+    progress_calls = []
+    conn = ScriptedConn()
+    runner = _AgySessionRunner(conn, AcpSessionOptions(workspace='/tmp'), dict(
+        acc=acc, pending_questions=pending, progress=lambda: progress_calls.append(1)))
+    await runner.on_idle_tick(0)
+    assert 'elicitation_orphan' not in acc.stage_metrics
+
+    # 真实未完成提问存在时无限豁免，并清除孤儿诊断。
+    question = asyncio.get_running_loop().create_future()
+    pending.add(question)
+    await asyncio.sleep(0.03)
+    await runner.on_idle_tick(0.03)
+    assert 'elicitation_orphan' not in acc.stage_metrics and conn.cancel_sent == 0
+    pending.clear()
+    question.cancel()
+    await runner.on_idle_tick(0.04)
+    await asyncio.sleep(0.03)
+    with pytest.raises(ProtocolError, match='底层交互选择栏未送达'):
+        await runner.on_idle_tick(0.07)
+    marker = acc.stage_metrics['elicitation_orphan']
+    assert marker['state'] == 'auto_ended' and marker['tool_ids'] == ['ask']
+    assert '超过 0.02 秒' in marker['message']
+    assert conn.cancel_sent == 1 and conn.reusable is False and acc.agy_cli_error is True
+    assert len([record for record in caplog.records if 'elicitation_orphan' in record.message or 'ask_question' in record.message]) == 1
+    assert progress_calls
+    await runner.close()
+
+
+@async_test
 async def test_cancel_discards_connection(agy):
     run, trace, procs = agy
     stop = asyncio.Event()
@@ -462,13 +675,24 @@ class ScriptedConn:
         self.session_id = 'watch-s1'
         self.serial = 0
         self.prompts = []
+        self.sent = []
         self.cancel_sent = 0
         self.reusable = True
+
+    async def send(self, frame):
+        self.sent.append(frame)
+
+    async def aclose(self):
+        self.reusable = False
 
     async def read(self):
         while not self.queue:
             await asyncio.sleep(0.02)
-        return self.queue.pop(0)
+        frame = self.queue.pop(0)
+        callback = getattr(self, 'on_activity', None)
+        if callable(callback):
+            callback()
+        return frame
 
     def prompt(self, text, workspace, attachments):
         self.serial += 1
@@ -484,6 +708,8 @@ class ScriptedConn:
 
     @staticmethod
     def result(frame):
+        if frame.get('error'):
+            raise ProtocolError(frame['error'].get('message') or 'AGY 拒绝追加')
         return frame.get('result') or {}
 
 
@@ -498,23 +724,168 @@ def _watchdog_loop(conn, acc, progress, *, pending=(), has_subagents=None, drain
         has_active_subagents=has_subagents, is_draining=draining)
 
 
+def _direct_agy_runner(conn=None, acc=None):
+    acc = acc or StreamTurnAccumulator('agy')
+    ctx = dict(acc=acc, pending_questions=set(), progress=lambda: None, on_title=None, home_dir=None,
+               has_active_subagents=None, is_draining=None, silence_warn_sec=300.0,
+               silence_cancel_sec=900.0, silence_drain_cancel_sec=300.0, silence_poll_sec=0.01,
+               system_rules='', interactive=False, answer=None)
+    runner = _AgySessionRunner(conn or ScriptedConn(), AcpSessionOptions(
+        workspace='/tmp', idle_poll_seconds=0.01, tail_drain_seconds=0.01), ctx)
+    runner.session_id = conn.session_id if conn is not None else runner.conn.session_id
+    return runner
+
+
+async def _wait_until(predicate, timeout=2.0):
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
 @async_test
-async def test_silence_watchdog_warns_then_auto_ends_and_keeps_content(agy):
+async def test_agy_steer_new_receipt_first_waits_for_all_handoffs():
+    conn = ScriptedConn()
+    runner = _direct_agy_runner(conn)
+    control = TurnControl('turn', 'agy-acp', lambda _: None)
+    handoffs = []
+    original_handoff = runner.on_steer_handoff
+
+    async def record_handoff(item, old, new, result):
+        handoffs.append((old, new))
+        await original_handoff(item, old, new, result)
+
+    runner.on_steer_handoff = record_handoff
+    task = asyncio.create_task(runner.run_turn('hold', control=control))
+    try:
+        await _wait_until(lambda: len(conn.sent) == 1)
+        control.submit('one', 'one', [])
+        control.submit('two', 'two', [])
+        assert conn.sent[0]['params']['prompt'][0]['text'] == 'hold'
+        assert conn.prompts == ['one', 'two']
+        # 最终新 prompt 先回执也不能结单，两个旧 prompt 仍必须依次移交。
+        conn.queue.append(_end_frame(3))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert [control.items[key]['status'] for key in ('one', 'two')] == ['waiting', 'waiting']
+        conn.queue.append(_end_frame(2))
+        await _wait_until(lambda: control.items['two']['status'] == 'accepted')
+        assert not task.done() and control.items['one']['status'] == 'waiting'
+        conn.queue.append(_end_frame(1))
+        assert await task == (0, '')
+        assert handoffs == [(2, 3), (1, 2)]
+        assert all(item['status'] == 'accepted' for item in control.items.values())
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await runner.close()
+
+
+@async_test
+async def test_agy_rejected_steer_falls_back_without_unretrieved_future():
+    conn = ScriptedConn()
+    runner = _direct_agy_runner(conn)
+    control = TurnControl('turn', 'agy-acp', lambda _: None)
+    loop = asyncio.get_running_loop()
+    unhandled = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    task = asyncio.create_task(runner.run_turn('hold', control=control))
+    try:
+        await _wait_until(lambda: len(conn.sent) == 1)
+        control.submit('bad', 'bad', [])
+        conn.queue.append(dict(id=2, error=dict(code=-32602, message='拒绝追加')))
+        await _wait_until(lambda: control.items['bad']['status'] == 'failed')
+        assert runner._active_prompt == 1 and not runner._steers and not runner._superseded_keys
+        assert control.items['bad']['error'] == '拒绝追加'
+        conn.queue.append(_end_frame(1))
+        assert await task == (0, '')
+        await asyncio.sleep(0.02)
+        assert not unhandled
+    finally:
+        loop.set_exception_handler(previous_handler)
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await runner.close()
+
+
+@async_test
+async def test_agy_steer_rejected_during_pending_question():
+    conn = ScriptedConn()
+    runner = _direct_agy_runner(conn)
+    active = asyncio.get_running_loop().create_future()
+    question = asyncio.get_running_loop().create_future()
+    runner._active_prompt = 1
+    runner._prompt_futures[1] = active
+    runner.context['pending_questions'].add(question)
+    try:
+        with pytest.raises(RuntimeError, match='等待问题回答'):
+            runner.steer(dict(id='blocked', text='不应发送', attachments=[]))
+        assert conn.prompts == []
+    finally:
+        question.cancel()
+        active.cancel()
+        await runner.close()
+
+
+@async_test
+async def test_ask_question_orphan_without_elicitation_auto_ends(monkeypatch):
+    import modules.agy_acp_server as agy_module
+
+    monkeypatch.setattr(agy_module, '_ELICITATION_ORPHAN_SEC', 0.02)
+    acc = StreamTurnAccumulator('agy')
+    assert _feed_update(acc, dict(sessionUpdate='tool_call', toolCallId='ask', name='ask_question',
+                                  title='Ask question', status='in_progress'))
+    conn = ScriptedConn()
+    with pytest.raises(ProtocolError, match='底层交互选择栏未送达'):
+        await _watchdog_loop(conn, acc, lambda: None, warn=0.01, cancel=5.0, poll=0.01)
+    assert conn.cancel_sent == 1 and conn.reusable is False and acc.agy_cli_error is True
+    assert acc.stage_metrics['elicitation_orphan']['state'] == 'auto_ended'
+
+
+@async_test
+async def test_empty_body_silence_has_hard_timeout(monkeypatch):
+    import modules.agy_acp_server as agy_module
+
+    monkeypatch.setattr(agy_module, '_EMPTY_BODY_TIMEOUT_SEC', 0.05)
+    acc = StreamTurnAccumulator('agy')
+    conn = ScriptedConn()
+    rc, error = await _watchdog_loop(conn, acc, lambda: None, warn=0.01, cancel=5.0, poll=0.01)
+    assert rc == 1 and '空正文长时间无进展' in error
+    assert conn.cancel_sent == 1 and conn.reusable is False and acc.agy_cli_error is True
+    assert acc.stage_metrics['silence_watchdog']['reason'] == 'empty_body_timeout'
+
+
+@async_test
+async def test_silence_watchdog_warns_then_auto_ends_and_keeps_content(agy, caplog):
     run, trace, procs = agy
     snapshots = []
     try:
         acc, rc, error = await run(
-            'hold', progress=lambda acc: snapshots.append(dict(acc.stage_metrics.get('silence_watchdog') or {})),
+            'hold', env={'TAILAI_THREAD_ID': 'watch-thread'},
+            progress=lambda acc: snapshots.append(dict(acc.stage_metrics.get('silence_watchdog') or {})),
             silence_warn_sec=0.4, silence_cancel_sec=0.9, silence_poll_sec=0.1)
         assert rc == 0, error
         # 工具事件前的正文段在累加器内被归档保存，看门狗不得破坏任何已产出内容。
         assert '工具前正文' in acc._archived_parts and '已自动结束本轮挂起' in acc.content
-        assert acc.stage_metrics['silence_watchdog']['state'] == 'auto_ended'
-        assert acc.stage_metrics['silence_watchdog']['draining'] is False
+        assert '未收到正常的 end_turn 回执' in acc.content and '这不是正常完成' in acc.content
+        watchdog = acc.stage_metrics['silence_watchdog']
+        assert watchdog['state'] == 'auto_ended'
+        assert watchdog['draining'] is False
         # 原有正文完整保留场景没有运行中工具，须继续按成功收尾。
-        assert acc.stage_metrics['silence_watchdog']['unfinished_tools'] is False
+        assert watchdog['unfinished_tools'] is False
+        assert watchdog['thread_id'] == 'watch-thread' and watchdog['running_tools'] == 0
+        assert watchdog['cancel_limit_sec'] == 0.9
         assert any(snapshot.get('state') == 'warning' for snapshot in snapshots)
         assert any(frame.get('method') == 'session/cancel' for frame in trace())
+        logs = [record.getMessage() for record in caplog.records]
+        assert any('silence watchdog warning' in message and 'thread_id=watch-thread' in message
+                   and 'idle_sec=' in message and 'draining=False' in message and 'running_tools=0' in message
+                   for message in logs)
+        assert any('silence watchdog auto_end' in message and 'thread_id=watch-thread' in message
+                   and 'idle_sec=' in message and 'draining=False' in message and 'running_tools=0' in message
+                   for message in logs)
         # 自动收尾后的连接不得归还连接池：下一轮必须新起进程，旧进程已被关闭。
         _, rc2, error2 = await run('ok')
         assert rc2 == 0, error2
@@ -524,20 +895,25 @@ async def test_silence_watchdog_warns_then_auto_ends_and_keeps_content(agy):
 
 
 @async_test
-async def test_silence_watchdog_uses_shorter_cancel_limit_while_draining(agy):
+async def test_silence_watchdog_uses_shorter_cancel_limit_while_draining(agy, caplog):
     run, _, _ = agy
     started = time.monotonic()
     try:
         acc, rc, error = await run(
-            'hold', reuse=False, is_draining=lambda: True,
+            'hold', env={'TAILAI_THREAD_ID': 'drain-thread'}, reuse=False, is_draining=lambda: True,
             silence_warn_sec=0.2, silence_cancel_sec=5.0, silence_drain_cancel_sec=0.5,
             silence_poll_sec=0.1)
         elapsed = time.monotonic() - started
         assert rc == 0, error
         # 排空态走 0.5s 缩短阈值及时收尾，远小于 5s 的常规阈值。
         assert elapsed < 3.0 and '工具前正文' in acc._archived_parts
+        assert '蓝绿排空期间' in acc.content and '未收到正常的 end_turn 回执' in acc.content
         watchdog = acc.stage_metrics['silence_watchdog']
         assert watchdog['state'] == 'auto_ended' and watchdog['draining'] is True
+        assert watchdog['thread_id'] == 'drain-thread'
+        logs = [record.getMessage() for record in caplog.records]
+        assert any('silence watchdog auto_end' in message and 'thread_id=drain-thread' in message
+                   and 'draining=True' in message and 'running_tools=0' in message for message in logs)
     finally:
         await close_agy_pool()
 
@@ -627,22 +1003,84 @@ async def test_silence_exemption_clears_stale_warning_and_restarts_timer():
 
 
 @async_test
-async def test_silence_watchdog_running_tool_returns_error_without_success_note():
+async def test_silence_watchdog_running_tool_and_heartbeats_are_not_cancelled():
     acc = StreamTurnAccumulator('agy')
     acc.content = '正文已输出'
     assert _feed_update(acc, dict(sessionUpdate='tool_call', toolCallId='bash', title='执行命令',
                                   status='in_progress', rawInput={'command': 'long-task'})) is True
     conn = ScriptedConn()
-    rc, error = await _watchdog_loop(conn, acc, lambda: None, warn=0.1, cancel=0.2, poll=0.02)
-    assert rc == 1 and acc.agy_cli_error is True
-    assert '仍有未结束的工具调用' in error
-    assert conn.cancel_sent == 1 and conn.reusable is False
-    watchdog = acc.stage_metrics['silence_watchdog']
-    assert watchdog['state'] == 'auto_ended' and watchdog['unfinished_tools'] is True
-    # 工具被强行中断时不得宣称正文完整保留，已有内容与工具事件须继续留存。
-    assert '已自动结束本轮挂起' not in acc.content and '已自动结束本轮挂起' not in acc._archived_parts
-    assert '正文已输出' in acc._archived_parts
-    assert acc.tool_events[0]['status'] == 'running'
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.08, conn.queue.append, dict(method='session/update', params=dict(
+        sessionId='watch-s1', update=dict(sessionUpdate='agent_thought_chunk',
+        content=dict(type='text', text='仍在思考')))))
+    loop.call_later(0.16, conn.queue.append, dict(method='session/update', params=dict(
+        sessionId='watch-s1', update=dict(sessionUpdate='tool_call_update', toolCallId='bash',
+        status='in_progress', rawOutput='心跳：仍在执行'))))
+    loop.call_later(0.24, conn.queue.append, dict(method='session/update', params=dict(
+        sessionId='watch-s1', update=dict(sessionUpdate='tool_call_update', toolCallId='bash',
+        status='completed', rawOutput='完成'))))
+    loop.call_later(0.27, conn.queue.append, _end_frame(1))
+    rc, error = await _watchdog_loop(
+        conn, acc, lambda: None, warn=0.02, cancel=0.1, drain_cancel=0.05, poll=0.02,
+        draining=lambda: True)
+    assert (rc, error) == (0, '')
+    assert conn.cancel_sent == 0 and conn.reusable is True
+    assert acc.tool_events[0]['status'] == 'done' and acc.tool_events[0]['output'] == '完成'
+    assert '仍在思考' in acc.thinking
+    assert '已自动结束本轮挂起' not in acc.content and 'silence_watchdog' not in acc.stage_metrics
+
+
+@async_test
+@pytest.mark.parametrize('active', ['tool', 'subagent', 'permission'])
+async def test_active_work_is_exempt_even_beyond_all_silence_limits(active):
+    acc = StreamTurnAccumulator('agy')
+    acc.content = '正文已输出'
+    if active == 'tool':
+        assert _feed_update(acc, dict(sessionUpdate='tool_call', toolCallId='long', title='长耗时调用',
+                                      status='in_progress')) is True
+    conn = ScriptedConn()
+    runner = _direct_agy_runner(conn, acc)
+    runner.context['has_active_subagents'] = (lambda: True) if active == 'subagent' else None
+    runner.context['is_draining'] = lambda: True
+    if active == 'permission':
+        control = TurnControl('permission-turn', 'agy-acp', lambda _: None)
+        runner.attach_control(control)
+        control.begin_request('session/request_permission')
+    runner._last_activity -= 10000.0
+    try:
+        assert await runner.on_watchdog(10000.0) is None
+        assert conn.cancel_sent == 0 and conn.reusable is True
+    finally:
+        if active == 'permission':
+            control.end_request('session/request_permission')
+        await runner.close()
+
+
+@async_test
+async def test_abnormal_stdout_eof_is_reported_and_keeps_partial_content(agy, caplog):
+    run, _, procs = agy
+    try:
+        acc, rc, error = await run('eof', env={'TAILAI_THREAD_ID': 'eof-thread'}, reuse=False)
+        assert rc == 1 and 'stdout EOF' in error and 'eof-thread' in error
+        assert 'EOF 前正文' in acc.content and acc.agy_cli_error is True
+        marker = acc.stage_metrics['acp_transport_error']
+        assert marker['state'] == 'failed' and marker['thread_id'] == 'eof-thread'
+        assert 'stdout EOF' in marker['error']
+        assert procs[0].returncode is not None
+        assert any('abnormal EOF' in record.getMessage() and 'thread_id=eof-thread' in record.getMessage()
+                   for record in caplog.records)
+    finally:
+        await close_agy_pool()
+
+
+@async_test
+async def test_missing_end_turn_is_not_reported_as_success():
+    acc = StreamTurnAccumulator('agy')
+    conn = ScriptedConn([dict(id=1, result={})])
+    rc, error = await _watchdog_loop(conn, acc, lambda: None, warn=0.1, cancel=5.0, poll=0.02)
+    assert rc == 1 and '未收到明确的 end_turn 回执' in error
+    assert conn.reusable is False and acc.agy_cli_error is True
+    assert acc.stage_metrics['acp_transport_error']['state'] == 'failed'
 
 
 @async_test

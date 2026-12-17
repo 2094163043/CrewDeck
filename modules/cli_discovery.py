@@ -50,7 +50,7 @@ def _c(cli_id: str, name: str, vendor: str, binaries: list[str], tier: str, prot
                 homepage=homepage, description=description)
 
 
-# 25 项内置目录：11 个核心引擎 + 14 个可发现外部 CLI。
+# 26 项内置目录：12 个核心引擎 + 14 个可发现外部 CLI。
 CLI_CATALOG: tuple[dict[str, Any], ...] = (
     _c("agy", "AGY (Gemini)", "Google Antigravity", ["agy"], "core", "headless", [], [], "https://antigravity.google", "Google Antigravity 智能体 CLI"),
     _c("codex", "Codex", "OpenAI", ["codex"], "core", "headless", [], [], "https://github.com/openai/codex", "OpenAI Codex 编程智能体"),
@@ -58,7 +58,8 @@ CLI_CATALOG: tuple[dict[str, Any], ...] = (
     _c("droid", "Factory Droid", "Factory", ["droid"], "core", "headless", [], [], "https://factory.ai", "Factory Droid 工程智能体"),
     _c("kimi", "Kimi Code", "Moonshot AI", ["kimi"], "core", "headless", [], [], "https://github.com/MoonshotAI/kimi-code", "Moonshot Kimi Code CLI 编程智能体"),
     _c("glm", "GLM Coding", "智谱 AI", ["glm"], "core", "headless", [], [], "https://z.ai", "智谱 GLM Coding Plan"),
-    _c("workbuddy", "WorkBuddy", "腾讯", ["workbuddy"], "core", "headless", [], [], "", "腾讯 WorkBuddy CLI"),
+    _c("workbuddy", "WorkBuddy 国内", "腾讯", ["workbuddy"], "core", "headless", [], [], "", "腾讯 WorkBuddy CLI（中国站）"),
+    _c("workbuddy_intl", "WorkBuddy 国际", "腾讯", ["workbuddy"], "core", "headless", [], [], "", "腾讯 WorkBuddy CLI（国际站）"),
     _c("muse", "Meta Muse", "Meta", ["muse"], "core", "headless", [], [], "", "Meta Muse Code CLI"),
     _c("pi", "Pi Coding Agent", "Pi", ["pi"], "core", "headless", [], [], "", "Pi 原生编程智能体"),
     _c("openclaw", "OpenClaw", "OpenClaw", ["openclaw"], "core", "headless", [], [], "https://openclaw.ai", "OpenClaw 嵌入式智能体"),
@@ -134,7 +135,7 @@ def sync_acp_registry(db: Any, *, proxy_url: str | None = None,
         handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
     opener = urllib.request.build_opener(*handlers) if handlers else urllib.request.build_opener()
     request = urllib.request.Request(ACP_REGISTRY_URL, headers={
-        "User-Agent": "TailAI-Hub/1.0 (+ACP registry sync)", "Accept": "application/json",
+        "User-Agent": "CrewDeck/1.0 (+ACP registry sync)", "Accept": "application/json",
     })
     try:
         with opener.open(request, timeout=max(0.1, float(timeout))) as response:
@@ -311,7 +312,9 @@ def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = N
             discovered_count += 1
             info = detected.get(spec["id"]) or {"installed": False, "binary_path": "", "version": "", "acp": False}
             row.update(info)
-            row["enabled"] = bool(state["enabled"].get(spec["id"], False))
+            # 本机已安装且未显式关闭的外部 CLI 默认自动启用；未安装保持停用；
+            # 显式关闭后持久化保留关闭态，不自动覆盖用户选择；扫描不写库。
+            row["enabled"] = bool(state["enabled"].get(spec["id"], bool(row["installed"])))
             stored = state["exits"].get(spec["id"])
             row["default_exit"] = stored if stored in exits else fallback
             row["source"] = ("acp_registry" if row.get("registry_id") else
@@ -446,6 +449,25 @@ def delete_custom_cli(db: Any, cli_id: str) -> bool:
     return True
 
 
+def get_installed_discovered_clis(db: Any, extra_search_dirs: list[str] | None = None) -> list[dict[str, Any]]:
+    """返回全部已安装的非核心外部 CLI 轻量摘要，包含已手动停用项。"""
+    result = scan_discovered_clis(db, extra_search_dirs)
+    clis: list[dict[str, Any]] = []
+    for row in result["items"] + result["custom_clis"]:
+        if row.get("tier") == "core" or not row.get("installed"):
+            continue
+        clis.append({
+            "id": row["id"], "engine_id": f"ext:{row['id']}",
+            "name": row.get("name") or row["id"], "vendor": row.get("vendor") or "自定义 CLI",
+            "installed": True, "enabled": bool(row.get("enabled")),
+            "version": row.get("version") or "", "protocol": row.get("protocol") or "headless",
+            "acp": bool(row.get("acp")), "binary_path": row.get("binary_path") or "",
+            "default_exit": row.get("default_exit") or "",
+            "custom": row.get("tier") == "custom",
+        })
+    return clis
+
+
 def get_enabled_discovered_engines(db: Any, extra_search_dirs: list[str] | None = None) -> list[dict[str, Any]]:
     """返回已启用且已安装的外部引擎，engine_id 统一为 ext:<id>。"""
     result = scan_discovered_clis(db, extra_search_dirs)
@@ -557,38 +579,6 @@ async def _read_line(stream: Any, cancel_event: asyncio.Event | None, deadline: 
     return read_task.result() or None
 
 
-async def _read_json(reader: Any, cancel_event: asyncio.Event | None,
-                     deadline: float) -> dict[str, Any] | None:
-    line = await _read_line(reader, cancel_event, deadline)
-    if line is None:
-        return None
-    try:
-        message = json.loads(line)
-    except (ValueError, UnicodeDecodeError):
-        return {}
-    return message if isinstance(message, dict) else {}
-
-
-def _acp_text(message: dict[str, Any]) -> str:
-    update = (message.get("params") or {}).get("update") or {}
-    if update.get("sessionUpdate") not in ("agent_message_chunk", "agent_message"):
-        return ""
-    content = update.get("content")
-    if isinstance(content, dict):
-        return str(content.get("text") or "") if content.get("type", "text") == "text" else ""
-    if isinstance(content, list):
-        return "".join(str(part.get("text") or "") for part in content
-                       if isinstance(part, dict) and part.get("type") == "text")
-    return ""
-
-
-def _rpc_error(message: dict[str, Any]) -> str:
-    error = message.get("error")
-    if isinstance(error, dict):
-        return str(error.get("message") or error.get("code") or "ACP 错误")[:500]
-    return str(error or "ACP 错误")[:500]
-
-
 async def _stream_headless(proc: asyncio.subprocess.Process, cancel_event: asyncio.Event | None,
                            deadline: float) -> AsyncIterator[dict[str, Any]]:
     stderr_task = asyncio.create_task(_drain(proc.stderr))
@@ -612,62 +602,6 @@ async def _stream_headless(proc: asyncio.subprocess.Process, cancel_event: async
     finally:
         stderr_task.cancel()
         await asyncio.gather(stderr_task, return_exceptions=True)
-
-
-async def _stream_acp(proc: asyncio.subprocess.Process, prompt: str,
-                      cancel_event: asyncio.Event | None, deadline: float) -> AsyncIterator[dict[str, Any]]:
-    """最小 JSON-RPC stdio ACP：initialize -> session/new -> session/prompt。"""
-    async def send(payload: dict[str, Any]) -> None:
-        proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        await proc.stdin.drain()
-
-    await send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {"protocolVersion": 1, "clientCapabilities": {},
-                           "clientInfo": {"name": "tail-ai-hub", "version": "1.0"}}})
-    phase, session_id, prompt_id = "init", "", 3
-    prompt_finished = False
-    while True:
-        try:
-            message = await _read_json(proc.stdout, cancel_event, deadline)
-        except asyncio.TimeoutError:
-            if prompt_finished:
-                return
-            raise
-        if message is None:
-            if prompt_finished:
-                return
-            raise RuntimeError("ACP 进程提前退出")
-        message_id = message.get("id")
-        if message_id == 1:
-            if "error" in message:
-                raise RuntimeError(_rpc_error(message))
-            await send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
-                        "params": {"cwd": str(APP_ROOT), "mcpServers": []}})
-            phase = "session"
-        elif message_id == 2:
-            if "error" in message:
-                raise RuntimeError(_rpc_error(message))
-            session_id = str((message.get("result") or {}).get("sessionId") or "")
-            if not session_id:
-                raise RuntimeError("ACP 未返回 sessionId")
-            await send({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
-                        "params": {"sessionId": session_id,
-                                   "prompt": [{"type": "text", "text": prompt}]}})
-            phase = "prompt"
-        elif message_id == prompt_id:
-            if "error" in message:
-                raise RuntimeError(_rpc_error(message))
-            try:
-                proc.stdin.close()
-            except (AttributeError, OSError):
-                pass
-            # 部分实现会在响应后补发最后的文本通知，关闭输入后继续读取到 EOF。
-            prompt_finished = True
-            deadline = min(deadline, time.monotonic() + 2.0)
-        elif phase == "prompt":
-            text = _acp_text(message)
-            if text:
-                yield {"type": "text", "text": text}
 
 
 async def _stop(proc: asyncio.subprocess.Process) -> None:

@@ -26,6 +26,42 @@
     return node;
   }
 
+  // 聚焦优先使用 preventScroll，旧内核不支持时安全降级。
+  function focusWithoutScroll(node) {
+    if (!node || typeof node.focus !== 'function') return;
+    try { node.focus({ preventScroll: true }); } catch (_) {
+      try { node.focus(); } catch (_) {}
+    }
+  }
+
+  // 使用控件语义与所属插件 key 定位新节点，避免依赖重建前引用。
+  function renderFocusKey(node) {
+    const data = Object.keys(node.dataset || {}).sort().map(key => [key, node.dataset[key]]);
+    const card = node.closest('[data-plugin-key]');
+    return JSON.stringify([
+      node.tagName, node.id || '', node.name || '', node.type || '', node.placeholder || '',
+      node.getAttribute('aria-label') || '', data, card ? card.dataset.pluginKey : '',
+      data.length || card ? '' : node.textContent.trim()
+    ]);
+  }
+
+  function captureSheetView(body, samePage) {
+    if (!body || !samePage || typeof document === 'undefined') return null;
+    const active = document.activeElement;
+    return { scrollTop: body.scrollTop, focus: active && body.contains(active) ? renderFocusKey(active) : null };
+  }
+
+  function restoreSheetView(body, view) {
+    if (!body || !view) return;
+    body.scrollTop = view.scrollTop;
+    if (view.focus) {
+      const candidates = qsa('button, input, select, textarea, summary, a[href], [tabindex]', body);
+      const matches = candidates.filter(node => renderFocusKey(node) === view.focus);
+      focusWithoutScroll(matches[0]);
+    }
+    body.scrollTop = view.scrollTop;
+  }
+
   // 引擎图标仅承担视觉识别，不写入任何文本，避免污染内容断言与读屏。
   function makeEngineAvatar(engine) {
     const id = stringValue(engine).toLowerCase();
@@ -765,6 +801,7 @@
 
   function renderCuratedCard(plugin) {
     const card = el('article', 'plugin-card plugin-curated-card');
+    card.dataset.pluginKey = plugin.key;
     const head = el('div', 'plugin-card-head');
     const ident = el('div', 'plugin-card-ident');
     const title = el('div', 'plugin-card-title');
@@ -805,7 +842,10 @@
     return card;
   }
 
-  function renderLists() {
+  function renderLists(options = {}) {
+    const body = qs('#sheetBody');
+    // 列表重建会改变文档高度，同页刷新时保留滚动位置与当前操作焦点。
+    const view = options.preserveView !== false ? captureSheetView(body, Boolean(qs('.plugins-center', body))) : null;
     const grid = qs('.plugin-grid');
     const empty = qs('.plugin-empty');
     const list = visiblePlugins();
@@ -838,13 +878,16 @@
     const curatedSection = qs('.plugin-curated');
     const curatedCount = curatedSection && qs('.plugin-section-count', curatedSection);
     if (curatedCount) curatedCount.textContent = `${visibleCurated.length} 项`;
+    restoreSheetView(body, view);
   }
 
   function renderAll() {
     const body = qs('#sheetBody');
     if (!body) return;
+    // 根容器存在表示已在本页；首次打开没有快照，仍从顶部开始。
+    const view = captureSheetView(body, Boolean(qs('.plugins-center', body)));
     body.innerHTML = '';
-    body.appendChild(makeBackBar('管理 AGY / Codex / Pi 原生插件，启用后技能自动同步进 / 命令'));
+    body.appendChild(makeBackBar('管理 AGY / Codex / Pi 原生插件，启用后可在对话中输入 / 直接调用'));
 
     if (loadError) {
       const error = el('div', 'plugin-load-error');
@@ -855,6 +898,7 @@
       });
       error.appendChild(retry);
       body.appendChild(error);
+      restoreSheetView(body, view);
       return;
     }
 
@@ -864,6 +908,7 @@
     tabs.setAttribute('role', 'tablist');
     tabs.setAttribute('aria-label', '插件引擎');
     const search = el('input', 'soft-input plugin-search');
+    search.id = 'pluginSearch';
     search.type = 'search';
     search.style.fontSize = '16px';
     search.placeholder = '搜索插件或组件';
@@ -916,7 +961,7 @@
     const listHead = el('div', 'plugin-section-head');
     listHead.append(el('h2', 'plugin-section-title', '已发现插件'), el('span', 'plugin-section-count', ''));
     listSection.appendChild(listHead);
-    const grid = el('div', 'plugin-grid');
+    const grid = el('div', 'plugin-grid is-top-aligned');
     const empty = el('div', 'plugin-empty');
     empty.hidden = true;
     listSection.append(grid, empty);
@@ -926,7 +971,7 @@
     const curatedHead = el('div', 'plugin-section-head');
     curatedHead.append(el('h2', 'plugin-section-title', '精选推荐'), el('span', 'plugin-section-count', ''));
     curatedSection.appendChild(curatedHead);
-    const curatedGrid = el('div', 'plugin-grid plugin-curated-grid');
+    const curatedGrid = el('div', 'plugin-grid plugin-curated-grid is-top-aligned');
     const curatedEmpty = el('div', 'plugin-curated-empty', '暂无精选推荐');
     curatedSection.append(curatedGrid, curatedEmpty);
     root.appendChild(curatedSection);
@@ -935,7 +980,9 @@
     renderTabs();
     renderSyncBar();
     updateInstallPanelState();
-    renderLists();
+    // 外层已保存完整视图，列表内部不再覆盖首次打开或完整重绘的快照。
+    renderLists({ preserveView: false });
+    restoreSheetView(body, view);
   }
 
   async function refreshPlugins(force) {

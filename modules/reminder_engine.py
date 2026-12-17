@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import inspect
 import json
 import logging
 import os
@@ -20,6 +22,8 @@ from . import config as hub_config
 # 与 push_hub 保持一致的兜底默认值：长任务 30 分钟、待回答催办 10 分钟。
 _LONG_TASK_DEFAULT_MIN = 30
 _QUESTION_TIMEOUT_DEFAULT_MIN = 10
+# 首次催办后，最多允许重复催办的次数。
+_QUESTION_REPEAT_MAX = 3
 
 # 接力阶段的中文标签，用于推送标题展示。
 _RELAY_PHASE_LABELS = {'triggered': '已触发', 'blocked': '已阻塞', 'waiting': '等待中'}
@@ -61,7 +65,8 @@ class LongTaskReminderService:
 
     def __init__(self, db, runner, push_hub, *, runtime_dir=None, poll_interval: float = 5.0,
                  instance_id: str = '', slot: str | None = None,
-                 question_lookup: Callable[[], list[dict]] | None = None):
+                 question_lookup: Callable[[], list[dict]] | None = None,
+                 question_repeat_min: int | None = None):
         self.db = db
         self.runner = runner
         self.push_hub = push_hub
@@ -73,6 +78,8 @@ class LongTaskReminderService:
         self._slot_override = slot
         # 可注入的待回答查询回调：返回 [{'thread_id': ..., 'question': {...}}]。
         self.question_lookup = question_lookup
+        # None 表示跟随全局配置；显式 0 可关闭重复催办。
+        self.question_repeat_min = question_repeat_min
         self._task: asyncio.Task | None = None
         self._stopped = False
 
@@ -154,7 +161,8 @@ class LongTaskReminderService:
             except Exception:
                 pass
         return {'long_task_threshold_min': _LONG_TASK_DEFAULT_MIN,
-                'question_timeout_min': _QUESTION_TIMEOUT_DEFAULT_MIN}
+                'question_timeout_min': _QUESTION_TIMEOUT_DEFAULT_MIN,
+                'question_repeat_min': 0}
 
     def _reminder_row(self, thread_id: str) -> dict:
         """读取单会话提醒配置行；异常时按空配置处理。"""
@@ -180,10 +188,16 @@ class LongTaskReminderService:
         return _safe_int(self._global_settings().get('question_timeout_min'),
                          _QUESTION_TIMEOUT_DEFAULT_MIN)
 
+    def _effective_question_repeat_min(self) -> int:
+        """重复催办间隔（分钟）：实例级显式配置优先，否则读取全局配置。"""
+        value = (self.question_repeat_min if self.question_repeat_min is not None
+                 else self._global_settings().get('question_repeat_min'))
+        return max(0, _safe_int(value))
+
     # ---------- (a) 运行中长任务满阈值提醒 ----------
 
     def _running_thread_ids(self) -> list[str]:
-        """收集运行中会话：优先 runner 活跃接口，兜底查 threads.last_status='running'。"""
+        """只返回真实活跃会话；数据库 running 必须有有效未过期租约才纳入。"""
         ids: set[str] = set()
         if self.runner is not None:
             getter = getattr(self.runner, 'active_thread_ids', None)
@@ -192,12 +206,21 @@ class LongTaskReminderService:
                     ids.update(str(tid) for tid in (getter() or ()))
                 except Exception:
                     pass
-        try:
-            for thread in self.db.list_threads(limit=1000):
-                if str(thread.get('last_status') or '') == 'running':
-                    ids.add(str(thread.get('id') or ''))
-        except Exception:
-            pass
+            else:
+                is_running = getattr(self.runner, 'is_running', None)
+                if callable(is_running):
+                    try:
+                        ids.update(str(tid) for tid in self.db.list_threads(limit=1000)
+                                   if tid.get('id') and is_running(str(tid['id'])))
+                    except Exception:
+                        pass
+        # list_live_leased_thread_ids 内部同时核验心跳过期与进程存活。
+        lease_getter = getattr(self.db, 'list_live_leased_thread_ids', None)
+        if callable(lease_getter):
+            try:
+                ids.update(str(tid) for tid in (lease_getter() or ()))
+            except Exception:
+                pass
         return sorted(tid for tid in ids if tid)
 
     def _active_streaming_message(self, thread_id: str) -> dict | None:
@@ -248,7 +271,8 @@ class LongTaskReminderService:
         title = str(thread.get('title') or thread_id)
         excerpt = _compact_text((message or {}).get('content')) or '任务仍在后台运行，请留意进度。'
         ok = self.push_hub.notify_task_event(
-            event_type='remind', scope='thread', target_id=thread_id,
+            event_type='remind', scope='cloud', target_id=thread_id,
+            thread_id=thread_id, thread_title=title,
             title=f'长任务已运行 {int(elapsed_min)} 分钟：{title}',
             body=excerpt, status='running', duration_ms=elapsed_ms,
             dedup_token=f'remind:long:{thread_id}:{message_id}')
@@ -260,34 +284,106 @@ class LongTaskReminderService:
     # ---------- (b) 待回答超时催办 ----------
 
     def _pending_question_items(self) -> list[dict]:
-        """收集挂起提问：优先注入回调，兼容 runner._controls 的实时提问控制表。"""
-        if callable(self.question_lookup):
+        """合并实时 runner（含子代理冒泡）、control 与注入查询的待回答问题。"""
+        pending: dict[str, dict] = {}
+
+        def _add(thread_id: Any, question: Any, extra: dict | None = None) -> None:
+            tid = str(thread_id or '').strip()
+            if not tid or not isinstance(question, dict) or not question:
+                return
+            item = {'thread_id': tid, 'question': question}
+            if isinstance(extra, dict):
+                item.update({key: value for key, value in extra.items()
+                             if key not in ('thread_id', 'question') and value is not None})
+            pending.setdefault(tid, item)
+
+        # runner 的统一查询覆盖主线程与子代理冒泡问题。
+        getter = getattr(self.runner, 'get_pending_questions_map', None)
+        if callable(getter):
             try:
-                items = self.question_lookup() or []
+                mapped = getter() or {}
+                if isinstance(mapped, dict):
+                    for tid, value in mapped.items():
+                        if isinstance(value, dict):
+                            if 'question' in value:
+                                _add(value.get('thread_id', tid), value.get('question'), value)
+                            else:
+                                _add(tid, value)
+                        else:
+                            _add(tid, value)
+                elif isinstance(mapped, list):
+                    for value in mapped:
+                        if isinstance(value, dict):
+                            _add(value.get('thread_id'), value.get('question'), value)
             except Exception:
-                return []
-            return [item for item in items
-                    if isinstance(item, dict) and item.get('thread_id') and item.get('question')]
-        items: list[dict] = []
+                logging.exception('读取 runner 待回答问题失败')
+        # 兼容未实现统一接口的旧 runner。
         controls = getattr(self.runner, '_controls', None)
         if isinstance(controls, dict):
             for thread_id, control in controls.items():
                 question = getattr(control, 'pending_question', None)
                 if isinstance(question, dict) and getattr(control, 'awaiting_input', False):
-                    items.append({'thread_id': str(thread_id), 'question': question})
-        return items
+                    _add(thread_id, question)
+
+        if callable(self.question_lookup):
+            looked_up: list[dict] = []
+            try:
+                # 同时兼容历史零参回调和按 thread_id 查询的新回调。
+                try:
+                    inspect.signature(self.question_lookup).bind()
+                except TypeError:
+                    for tid in list(pending):
+                        value = self.question_lookup(tid) or []
+                        if isinstance(value, dict):
+                            _add(tid, value.get('question', value), value)
+                        elif isinstance(value, list):
+                            looked_up.extend(value)
+                else:
+                    value = self.question_lookup() or []
+                    if isinstance(value, dict):
+                        for tid, question in value.items():
+                            if isinstance(question, dict):
+                                _add(tid, question.get('question', question), question)
+                            else:
+                                _add(tid, question)
+                        value = []
+                    looked_up.extend(value if isinstance(value, list) else [])
+                for item in looked_up:
+                    if isinstance(item, dict):
+                        # 注入查询优先，覆盖同 thread 的兜底控制表数据。
+                        tid = str(item.get('thread_id') or '')
+                        if tid and isinstance(item.get('question'), dict):
+                            pending[tid] = item
+            except Exception:
+                logging.exception('注入待回答问题查询失败')
+        return list(pending.values())
 
     def _check_pending_questions(self, now: float) -> int:
         sent = 0
         for item in self._pending_question_items():
             try:
                 sent += self._remind_if_question_pending(
-                    str(item['thread_id']), item['question'], now)
+                    str(item['thread_id']), item['question'], now, item)
             except Exception:
                 logging.exception('待回答催办检查失败 (thread_id=%s)', item.get('thread_id'))
         return sent
 
-    def _remind_if_question_pending(self, thread_id: str, question: dict, now: float) -> int:
+    @staticmethod
+    def _question_repeat_state(stored: Any, question_key: str) -> tuple[int, float]:
+        """解码重复催办水位；历史裸 question_key 视为已提醒 1 次。"""
+        if not isinstance(stored, str):
+            return 0, 0.0
+        try:
+            value = json.loads(stored)
+        except (TypeError, ValueError):
+            return (1, 0.0) if stored == question_key else (0, 0.0)
+        if (isinstance(value, dict) and value.get('question_id') == question_key
+                and isinstance(value.get('count'), int)):
+            return max(0, value['count']), _safe_float(value.get('notified_at'))
+        return 0, 0.0
+
+    def _remind_if_question_pending(self, thread_id: str, question: dict, now: float,
+                                    item: dict | None = None) -> int:
         timeout_min = self._effective_question_timeout(thread_id)
         if timeout_min <= 0:
             return 0  # 0 表示关闭催办。
@@ -299,27 +395,57 @@ class LongTaskReminderService:
             return 0
         question_key = str(question.get('id') or f"{thread_id}:{question.get('message_id') or ''}")
         row = self._reminder_row(thread_id)
-        if row.get('last_question_notified_key') == question_key:
-            return 0  # 同一问题只催办一次。
+        repeat_min = self._effective_question_repeat_min()
+        count, last_notified_at = self._question_repeat_state(
+            row.get('last_question_notified_key'), question_key)
+        if repeat_min <= 0:
+            if count >= 1:
+                return 0  # 默认保持历史单次催办兼容。
+            count = 0
+        else:
+            if count >= 1 + _QUESTION_REPEAT_MAX:
+                return 0
+            if count and now - last_notified_at < repeat_min * 60:
+                return 0
+        count += 1
+        stored_key = (json.dumps({'question_id': question_key, 'count': count,
+                                  'notified_at': now}, ensure_ascii=False, sort_keys=True)
+                      if repeat_min > 0 else question_key)
         thread_title = ''
         try:
             thread = self.db.get_thread(thread_id) or {}
             thread_title = str(thread.get('title') or '')
         except Exception:
             pass
+        structured = {
+            'thread_id': thread_id, 'thread_title': thread_title,
+            'question_id': question_key,
+            'questions': copy.deepcopy(question.get('questions') or [question]),
+            'input_kind': question.get('input_kind') or question.get('mode'),
+            'multi_select': question.get('multi_select'),
+            'im_instance_id': question.get('im_instance_id'),
+            'im_target': question.get('im_target'),
+        }
+        if isinstance(item, dict):
+            for key in ('im_instance_id', 'im_target'):
+                if item.get(key) is not None:
+                    structured[key] = item[key]
         ok = self.push_hub.notify_task_event(
-            event_type='remind', scope='thread', target_id=thread_id,
+            event_type='remind', scope='cloud', target_id=thread_id,
             title=f'提问待回答已 {int(waiting_min)} 分钟：{thread_title or thread_id}',
             body=_question_summary(question), status='awaiting_input', duration_ms=0,
-            dedup_token=f'remind:q:{thread_id}:{question_key}')
+            dedup_token=(f'remind:q:{thread_id}:{question_key}:{count}'
+                        if repeat_min > 0 else f'remind:q:{thread_id}:{question_key}'),
+            **structured)
         if ok:
-            self.db.mark_thread_reminder_notified(thread_id, question_key=question_key)
+            self.db.mark_thread_reminder_notified(thread_id, question_key=stored_key)
             return 1
         return 0
 
     # ===================== 轮次终态回调 =====================
 
-    def on_turn_finished(self, payload: dict) -> bool:
+    def on_turn_finished(self, payload: dict, *, suppress_im_duplicate: bool = False,
+                         already_notified_im: bool = False) -> bool:
         """轮次终态回调：命中『跑完推我』或长任务阈值时发送完工摘要提醒。
 
         与 runner 层的 done 推送（msg: 命名空间）互不冲突；本方法只使用
@@ -330,15 +456,27 @@ class LongTaskReminderService:
         thread_id = str(payload.get('thread_id') or '').strip()
         if not thread_id:
             return False
+        # 元数据形式同样有效，便于既有调用方无需改签名即可防重。
+        suppress_im_duplicate = bool(suppress_im_duplicate or payload.get('suppress_im_duplicate'))
+        already_notified_im = bool(already_notified_im or payload.get('already_notified_im'))
+        if suppress_im_duplicate:
+            return False
+        if already_notified_im:
+            try:
+                self.db.consume_thread_push_when_done(thread_id)
+            except Exception:
+                logging.exception('消费已投递跑完推送标志失败 (thread_id=%s)', thread_id)
+            return False
         status = str(payload.get('status') or '')
         message_id = payload.get('message_id')
         duration_ms = max(0, _safe_int(payload.get('duration_ms')))
-        # 先原子消费『跑完推我』开关：无论是否达到阈值，该标志只消费一次。
+        # 先读取而非消费：只有后台投递实际成功后才清除标记。
         watched_push = False
         try:
-            watched_push = bool(self.db.consume_thread_push_when_done(thread_id))
+            row = self.db.get_thread_reminder(thread_id) or {}
+            watched_push = bool(row.get('push_when_done'))
         except Exception:
-            logging.exception('消费跑完推送标志失败 (thread_id=%s)', thread_id)
+            logging.exception('读取跑完推送标志失败 (thread_id=%s)', thread_id)
         threshold_min = self._effective_long_threshold(thread_id)
         if not (watched_push or duration_ms >= threshold_min * 60_000):
             return False
@@ -348,7 +486,7 @@ class LongTaskReminderService:
         except Exception:
             pass
         title = str(thread.get('title') or '云端会话')
-        changed_files = thread.get('last_turn_changed_files') or []
+        changed_files = thread.get('last_turn_changed_files') or payload.get('changed_files') or []
         lines = [f'耗时约 {max(1, duration_ms // 60000)} 分钟']
         if changed_files:
             lines.append(f'变更文件 {len(changed_files)} 个')
@@ -361,11 +499,21 @@ class LongTaskReminderService:
             if excerpt:
                 lines.append(excerpt)
         head = '任务已完成' if status == 'done' else f'任务已结束（{status or "unknown"}）'
+        def _consume_after_delivery(delivered: bool) -> None:
+            if not delivered:
+                return
+            try:
+                self.db.consume_thread_push_when_done(thread_id)
+            except Exception:
+                logging.exception('投递成功后消费跑完推送标志失败 (thread_id=%s)', thread_id)
+
         ok = self.push_hub.notify_task_event(
-            event_type='remind', scope='thread', target_id=thread_id,
+            event_type='remind', scope='cloud', target_id=thread_id,
+            thread_id=thread_id, thread_title=title,
             title=f'{head}：{title}', body='\n'.join(lines), status=status,
             duration_ms=duration_ms,
-            dedup_token=f'remind:done:{thread_id}:{message_id}:{status}')
+            dedup_token=f'remind:done:{thread_id}:{message_id}:{status}',
+            _on_delivered=_consume_after_delivery)
         return bool(ok)
 
     # ===================== 接力流转通知 =====================
@@ -396,7 +544,8 @@ class LongTaskReminderService:
                         watch_ids = []
                 body = f'监听 {len(watch_ids)} 个上游会话，状态：{label}'
         return bool(self.push_hub.notify_task_event(
-            event_type='relay', scope='thread', target_id=target_id,
+            event_type='relay', scope='cloud', target_id=target_id,
+            thread_id=target_id, thread_title=str(target_title).strip() or target_id,
             title=title, body=body, status=phase, duration_ms=0,
             dedup_token=f'relay:{relay_id}:{phase}'))
 

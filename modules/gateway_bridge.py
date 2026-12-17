@@ -24,15 +24,15 @@ from fastapi import HTTPException, Request
 from . import custom_providers as cp
 from . import engine_accounts as ea
 from .turn_control import close_cli_pools
-from .config import DATA_DIR, ENGINE_SPECS, HOME_DIR, resolve_effective_exit_id
+from .config import DATA_DIR, ENGINE_SPECS, HOME_DIR, get_default_direct_exit_id, resolve_effective_exit_id, set_dual_env
 from .pi_model_catalog import build_pi_model_entry, pi_model_efforts
 
 PANEL = 'http://127.0.0.1:18788'
-PANEL_HOST = os.environ.get('HUB_PANEL_HOST', 'panel.example.com')
-MAGPIE = os.environ.get('HUB_MAGPIE_URL', 'http://127.0.0.1:3430/v1')
-SUB2API_ADMIN_USER = os.environ.get('HUB_SUB2API_ADMIN_USER', '')
-SUB_LOCAL = os.environ.get('HUB_SUB2API_LOCAL_URL', 'http://127.0.0.1:8080/v1')
-SUB_PUBLIC = os.environ.get('HUB_SUB2API_PUBLIC_URL', 'https://api.example.com/v1')
+PANEL_HOST = (os.environ.get('HUB_PANEL_HOST') or '').strip()
+MAGPIE = 'http://127.0.0.1:3430/v1'
+SUB2API_ADMIN_USER = (os.environ.get('HUB_SUB2API_ADMIN_USER') or 'admin').strip()
+SUB_LOCAL = 'http://127.0.0.1:8080/v1'
+SUB_PUBLIC = (os.environ.get('HUB_SUB2API_PUBLIC_URL') or '').strip()
 # 默认不启用任何通用本机网关，避免升级后自动探测现网机器的开放端口。
 DEFAULT_GENERIC_LOCAL_GATEWAYS = ()
 BINDINGS = 'engine_account_gateway_bindings_v1'
@@ -441,13 +441,93 @@ def local_gateway(db, engine, provider=None):
                          or row.get('source') == 'local_gateway'))
 
 
-def effective_exit(db, engine, choice='auto', provider=None):
-    row = provider or provider_for_engine(db, engine)
-    if local_gateway(db, engine, row):
-        return 'direct'
-    if row and (engine.startswith('custom_') or (choice or 'auto').strip() == 'auto'):
-        return resolve_effective_exit_id(choice, row['id'], row.get('default_exit'))
+# 自建与本机回环域名：默认自动分流时保持直连，避免绕行海外代理出口。
+SELF_HOSTED_EXIT_HOSTS = frozenset({
+    '127.0.0.1', 'localhost', '::1',
+    *(value.strip().lower() for value in (os.environ.get('HUB_SELF_HOSTED_HOSTS') or '').split(',')
+      if value.strip()),
+})
+
+
+def is_self_hosted_provider_url(base_url: str) -> bool:
+    """判断渠道地址是否指向本机回环或用户配置的自建域名。"""
+    raw = str(base_url or '').strip()
+    if not raw:
+        return False
+    try:
+        host = (urlsplit(raw).hostname or '').strip().lower().rstrip('.')
+    except (ValueError, TypeError):
+        return False
+    if not host:
+        return False
+    if host in SELF_HOSTED_EXIT_HOSTS:
+        return True
+    return cp.is_trusted_local_gateway_url(raw)
+
+
+def _resolve_provider_exit(engine: str, row: dict, choice: str, direct_exit: str) -> str:
+    """解析绑定渠道出口，并保护自建/本机回环渠道在自动模式下的默认直连。"""
+    if choice == 'auto' and is_self_hosted_provider_url(str(row.get('base_url') or '')):
+        configured = str(row.get('default_exit') or '').strip()
+        if configured and configured not in ('auto', 'direct'):
+            candidate = resolve_effective_exit_id(configured, engine)
+            if candidate and candidate != direct_exit:
+                return candidate
+        return direct_exit
+    if choice == 'auto':
+        configured = str(row.get('default_exit') or '').strip()
+        if engine.startswith('custom_') or str(row.get('id') or '').startswith('custom_'):
+            return resolve_effective_exit_id(choice, row['id'], configured)
+        if configured and configured not in ('auto', 'direct'):
+            candidate = resolve_effective_exit_id(configured, engine)
+            if candidate:
+                return candidate
+        return resolve_effective_exit_id(choice, engine)
     return resolve_effective_exit_id(choice, engine)
+
+
+def resolve_account_fixed_exit(db, engine: str, account=None) -> str:
+    """统一解析指定或活跃账号的固定出口；未绑定/非强制引擎返回空串。"""
+    if db is None:
+        return ''
+    acct = str((account.get('id') if isinstance(account, dict) else account) or '').strip()
+    try:
+        if not acct:
+            acct = ea.active(db, engine)
+        return ea.account_exit_id(db, engine, acct) or ''
+    except Exception:
+        return ''
+
+
+def resolve_exit_detail(db, engine, choice='auto', provider=None) -> dict[str, str]:
+    """解析实际生效出口及原因，供状态展示与执行链路复用（保持 effective_exit 兼容）。"""
+    row = provider or provider_for_engine(db, engine)
+    choice_norm = str(choice or '').strip() or 'auto'
+    direct_exit = get_default_direct_exit_id()
+    if local_gateway(db, engine, row):
+        return {'exit_id': direct_exit, 'reason': 'local_gateway_direct'}
+    if row:
+        # 已绑定渠道时始终优先消费渠道出口；顶栏或线程临时出口不能覆盖渠道绑定。
+        exit_id = _resolve_provider_exit(engine, row, 'auto', direct_exit)
+        reason = ('self_hosted_direct'
+                  if is_self_hosted_provider_url(str(row.get('base_url') or ''))
+                  and exit_id == direct_exit else
+                  'self_hosted_provider_exit'
+                  if is_self_hosted_provider_url(str(row.get('base_url') or '')) else
+                  'provider_default_exit')
+        return {'exit_id': exit_id, 'reason': reason}
+    # 本机直连与渠道出口优先；其余所有原生引擎均消费账号固定出口，避免顶栏出口导致 IP 漂移。
+    if db is not None:
+        acct_exit = resolve_account_fixed_exit(db, engine)
+        if acct_exit:
+            reason = 'workbuddy_account_exit' if engine in ('workbuddy', 'workbuddy_intl') else 'account_fixed_exit'
+            return {'exit_id': acct_exit, 'reason': reason}
+    return {'exit_id': resolve_effective_exit_id(choice_norm, engine),
+            'reason': 'engine_default' if choice_norm == 'auto' else 'explicit_exit'}
+
+
+def effective_exit(db, engine, choice='auto', provider=None):
+    return resolve_exit_detail(db, engine, choice, provider)['exit_id']
 
 
 def account_note(row):
@@ -473,7 +553,7 @@ def _model_catalog(row, models=None):
 def cli_model(engine, row, raw=None):
     raw = raw or row['model']
     if engine == 'droid':
-        return f"custom:TailAI-Gateway-{_model_catalog(row).index(raw)}"
+        return f"custom:CrewDeck-Gateway-{_model_catalog(row).index(raw)}"
     if engine == 'pi':
         return 'tailai_gateway/' + raw
     return raw
@@ -488,7 +568,7 @@ def raw_model_for_binding(engine, row, model):
         models = _model_catalog(row)
         if selected in models:
             return selected
-        match = re.fullmatch(r'custom:TailAI-Gateway-([0-9]{1,8})', selected)
+        match = re.fullmatch(r'custom:(?:TailAI|CrewDeck)-Gateway-([0-9]{1,8})', selected)
         if match and int(match[1]) < len(models):
             return models[int(match[1])]
         raise ValueError('所选 Droid 模型不在此账号绑定的渠道目录中')
@@ -518,7 +598,7 @@ def resolve_main_account(db, engine, model, mode=None, account=''):
         return account if mode == 'fixed' else ''
     meta = bindings(db).get(engine, {}) if engine in CONFIG else {}
     namespaced = ((engine == 'pi' and model.startswith(('tailai_gateway/', 'tailai-gateway/')))
-                  or (engine == 'droid' and model.startswith('custom:TailAI-Gateway-')))
+                  or (engine == 'droid' and model.startswith(('custom:TailAI-Gateway-', 'custom:CrewDeck-Gateway-'))))
     if not meta:
         if namespaced:
             raise ValueError('所选网关模型没有可用绑定账号')
@@ -626,15 +706,16 @@ def configure_env(db, engine, env, model):
     validate_protocol(engine, row['protocol'])
     selected = cli_model(engine, row, resolve_raw_model(db, engine, model))
     if engine == 'pi':
-        env['TAILAI_GATEWAY_REV'] = f"{row['provider_id']}:{row.get('updated_at', 0)}:{_pi_config_digest(row)}"
+        revision = f"{row['provider_id']}:{row.get('updated_at', 0)}:{_pi_config_digest(row)}"
     else:
-        env['TAILAI_GATEWAY_REV'] = f"{row['provider_id']}:{row.get('updated_at', 0)}"
+        revision = f"{row['provider_id']}:{row.get('updated_at', 0)}"
+    set_dual_env(env, 'TAILAI_GATEWAY_REV', revision)
     if engine == 'claude':
         env.update(CLAUDE_CONFIG_DIR=str(Path(env['HOME']) / '.claude'),
                    ANTHROPIC_BASE_URL=cp.normalize_anthropic_base(row['base_url']),
                    ANTHROPIC_AUTH_TOKEN=provider['api_key'], CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
     else:
-        env[KEY_ENV] = provider['api_key']
+        set_dual_env(env, KEY_ENV, provider['api_key'])
     if engine == 'codex':
         for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'CODEX_API_KEY'):
             env.pop(key, None)
@@ -665,7 +746,7 @@ def _config(engine, row, key=None):
     url = cp.normalize_anthropic_base(base) if anthropic else cp.normalize_openai_v1_base(base)
     if engine == 'codex':
         return (f'model = {json.dumps(model, ensure_ascii=False)}\nmodel_provider = "tailai_gateway"\n'
-                '\n[model_providers.tailai_gateway]\nname = "TailAI Gateway"\n'
+                '\n[model_providers.tailai_gateway]\nname = "CrewDeck Gateway"\n'
                 f'base_url = {json.dumps(cp.normalize_openai_v1_base(base), ensure_ascii=False)}\n'
                 'wire_api = "responses"\nsupports_websockets = false\nenv_key = "TAILAI_GATEWAY_API_KEY"\n')
     if engine == 'claude':
@@ -678,7 +759,7 @@ def _config(engine, row, key=None):
                                                            for raw in _model_catalog(row)]}}}
     else:
         api = 'anthropic' if anthropic else 'openai' if responses else 'generic-chat-completion-api'
-        obj = {'customModels': [{'displayName': 'TailAI Gateway', 'model': raw, 'baseUrl': url,
+        obj = {'customModels': [{'displayName': 'CrewDeck Gateway', 'model': raw, 'baseUrl': url,
                                  'apiKeyHelper': f'/usr/bin/printenv {KEY_ENV}', 'provider': api}
                                 for raw in _model_catalog(row)]}
     return json.dumps(obj, indent=2, ensure_ascii=False) + '\n'
@@ -918,6 +999,32 @@ def _sync_bound_subagent_prefs(db, engine, account, provider, before_active, mod
     return prefs
 
 
+def _gateway_identity_fp(provider) -> str:
+    """网关账号凭据指纹；只保存单向摘要，不记录 Key 明文。"""
+    payload = '\x00'.join(str(provider.get(key) or '') for key in
+                         ('protocol', 'base_url', 'api_key')).encode('utf-8')
+    return 'gateway:' + hashlib.sha256(payload).hexdigest()
+
+
+def _gateway_baseline(db, engine, account):
+    try:
+        from . import account_failover as af
+        raw = db.get_setting(af.IDENTITY_FP_SETTING_KEY) or {}
+        return af._baseline_get({af.IDENTITY_FP_SETTING_KEY: raw}, engine, account)
+    except Exception:
+        return ''
+
+
+def _set_gateway_baseline(db, engine, account, fp):
+    try:
+        from . import account_failover as af
+        def _update(values):
+            af._baseline_set(values, engine, account, fp)
+        af._mutate_settings(db, (af.IDENTITY_FP_SETTING_KEY,), _update)
+    except Exception:
+        pass
+
+
 def bind_cli(db, body, *, with_prefs=False):
     engine = body.get('engine')
     if not isinstance(engine, str) or engine not in CONFIG:
@@ -947,6 +1054,9 @@ def bind_cli(db, body, *, with_prefs=False):
     if item and meta[engine][item['id']]['provider_id'] != provider['id']:
         raise ValueError('该账号已绑定其他渠道')
     created = item is None
+    previous_identity = ea.account_identity_fp(db, engine, item['id']) if item else ''
+    if item:
+        previous_identity = _gateway_baseline(db, engine, item['id']) or previous_identity
     old_index = ea.raw_registry(db)
     if not item:
         item = ea.change(db, engine, name=name)['items'][-1]
@@ -956,6 +1066,13 @@ def bind_cli(db, body, *, with_prefs=False):
                models=list(dict.fromkeys([model, *models])), default_exit=provider['default_exit'], updated_at=time.time())
     try:
         _write_config(engine, account, row)
+        current_identity = _gateway_identity_fp(provider)
+        from . import account_failover as af
+        if created or (previous_identity and current_identity != previous_identity):
+            af.clear_account_cooldown(db, engine, account, clear_identity_baseline=True)
+        elif not previous_identity and current_identity:
+            af.reconcile_account_cooldowns(db, engine=engine, account_id=account)
+        _set_gateway_baseline(db, engine, account, current_identity)
         if engine == 'pi':
             _clear_stale_pi_reported_windows(db, row)
         meta.setdefault(engine, {})[account] = row
@@ -1016,6 +1133,11 @@ def unbind_cli(db, engine, account, *, with_prefs=False):
     del meta[engine][account]
     db.set_setting(BINDINGS, meta)
     prefs = _sync_unbound_subagent_prefs(db, engine, account, row, before_active)
+    try:
+        from . import account_failover as af
+        af.clear_account_cooldown(db, engine, account, clear_identity_baseline=True)
+    except Exception:
+        pass
     return prefs if with_prefs else None
 
 
@@ -1048,6 +1170,11 @@ def sync_accounts(db, provider):
         if models and model not in models:
             model = provider['default_model'] if provider['default_model'] in models else models[0]
         bind_cli(db, dict(engine=engine, provider_id=provider['id'], name=row['name'], model=model))
+        try:
+            from . import account_failover as af
+            af.reconcile_account_cooldowns(db, engine=engine, active_only=True)
+        except Exception:
+            pass
 
 
 class PanelError(ValueError):
@@ -1345,7 +1472,7 @@ def _model_ids(payload):
 
 async def _local_gateway_models(base, key='', timeout=4.0):
     """直连本机网关拉取模型，不经过出口代理，也不回传上游响应体。"""
-    headers = {'Accept': 'application/json', 'User-Agent': 'TailAI-Hub/2.1'}
+    headers = {'Accept': 'application/json', 'User-Agent': 'CrewDeck/2.1'}
     if key:
         headers.update({'Authorization': f'Bearer {key}', 'x-api-key': key})
     clean = base.rstrip('/')

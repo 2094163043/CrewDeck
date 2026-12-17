@@ -73,6 +73,40 @@ function initInteractiveQuestions() {
       .replace(/'/g, '&#39;');
   }
 
+  // 外链 app.css 已拥有内联卡片/定位胶囊样式时，以它为准；仅补齐缺失的基础样式。
+  function stylesheetHasSelector(selector) {
+    // 按括号深度拆分选择器列表，避免把 :is(.a, .iq-option) 内的片段误判为完整基础规则。
+    const selectorParts = (value) => {
+      const parts = [];
+      let start = 0;
+      let depth = 0;
+      for (let i = 0; i < value.length; i += 1) {
+        const ch = value[i];
+        if (ch === '(' || ch === '[') depth += 1;
+        else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+        else if (ch === ',' && depth === 0) {
+          parts.push(value.slice(start, i).trim());
+          start = i + 1;
+        }
+      }
+      parts.push(value.slice(start).trim());
+      return parts;
+    };
+    const matches = (rules) => {
+      for (const rule of Array.from(rules || [])) {
+        if (rule.selectorText && selectorParts(rule.selectorText).includes(selector)) return true;
+        if (rule.cssRules && matches(rule.cssRules)) return true;
+      }
+      return false;
+    };
+    try {
+      for (const sheet of Array.from(document.styleSheets || [])) {
+        if (matches(sheet.cssRules)) return true;
+      }
+    } catch (_) { /* 跨域样式表不可读时按缺失处理，保留独立加载降级 */ }
+    return false;
+  }
+
   // 所有颜色沿用应用主题变量，暖色仅用于待回答与推荐，不做闪烁或全屏背景模糊。
   function injectStyle() {
     if (typeof document.getElementById !== 'function' || typeof document.createElement !== 'function') return;
@@ -80,12 +114,12 @@ function initInteractiveQuestions() {
     const style = document.createElement('style');
     if (!style) return;
     style.id = STYLE_ID;
-    style.textContent = `
+    const css = `
 .iq-status-pill{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:5px 8px;border:1px solid color-mix(in srgb,var(--warn,#d48216) 26%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--warn,#d48216) 9%,var(--surface,#fff));color:var(--warn,#d48216);font-size:11px;font-weight:600;line-height:1;white-space:nowrap;vertical-align:middle}
 .iq-status-dot{width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:var(--warn,#d48216);box-shadow:0 0 0 3px color-mix(in srgb,var(--warn,#d48216) 12%,transparent)}
 /* 侧栏徽标与等锁、运行图标同尺寸，暖色静态问号不参与闪烁动画。 */
 .thread-state-ic.is-awaiting-input{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;font-size:12px;font-weight:600;line-height:1;color:var(--warn,#d48216);animation:none}
-.iq-status-pill-sm{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 6px;border:1px solid color-mix(in srgb,var(--warn,#d48216) 26%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--warn,#d48216) 9%,var(--surface,#fff));color:var(--warn,#d48216);font-size:10.5px;font-weight:600;line-height:1.2;white-space:nowrap;vertical-align:middle}
+.iq-status-pill-sm{display:inline-flex;align-items:center;gap:3px;max-width:100%;padding:1px 5px;border:1px solid color-mix(in srgb,var(--warn,#d48216) 26%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--warn,#d48216) 9%,var(--surface,#fff));color:var(--warn,#d48216);font-size:10.5px;font-weight:600;line-height:1.2;white-space:nowrap;vertical-align:middle;flex-shrink:0;font-variant-numeric:tabular-nums}
 .thread-row:not(.is-active).is-awaiting-row .thread-row-sub,.thread-row.is-awaiting-row .thread-row-sub{display:flex}
 .iq-dock{box-sizing:border-box;width:100%;max-width:100%;min-width:0;margin:0 0 8px;padding:12px;border:1px solid var(--line,#e5e7eb);border-top-color:color-mix(in srgb,var(--warn,#d48216) 48%,var(--line,#e5e7eb));border-radius:16px;background:var(--surface,#fff);background-image:linear-gradient(135deg,color-mix(in srgb,var(--warn,#d48216) 6%,transparent),transparent 42%);color:var(--ink,#172033);box-shadow:var(--island-shadow,0 12px 34px -12px rgba(15,23,42,.09));overflow:hidden;transform:translateZ(0);transition:opacity .14s ease,transform .14s ease}
 .iq-dock *{box-sizing:border-box}
@@ -114,7 +148,7 @@ function initInteractiveQuestions() {
 .iq-step-check{display:none;font-size:13px;line-height:1}
 .iq-step.is-answered .iq-step-number{display:none}
 .iq-step.is-answered .iq-step-check{display:inline}
-.iq-body{max-width:100%;max-height:clamp(150px,30vh,300px);padding:2px 2px 4px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+.iq-body{max-width:100%;max-height:clamp(150px,30vh,300px);padding:2px 2px 4px;overflow-y:auto;overscroll-behavior:auto;scrollbar-gutter:stable}
 .iq-question{min-width:0;animation:iq-question-enter 120ms ease-out}
 @keyframes iq-question-enter{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .iq-question-head{display:flex;align-items:flex-start;gap:8px;min-width:0;margin:0 0 10px}
@@ -210,10 +244,88 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 @media (pointer:coarse){.iq-dock.is-collapsed .iq-dock-head{min-height:44px}.iq-dock.is-collapsed{padding-top:4px;padding-bottom:4px}}
 /* 减少动态效果时关闭过渡与加载旋转，提交中仍有明确文字状态。 */
 @media (prefers-reduced-motion:reduce){.iq-dock,.iq-dock *{animation:none!important;transition:none!important}.iq-spinner{border-right-color:currentColor}}
+/* 思考框内联提问卡片与底部轻量定位胶囊：沿用主题变量自动适配明暗主题。 */
+.inline-question-card,.inline-question-card *{box-sizing:border-box}
+.inline-question-card [hidden]{display:none!important}
+.inline-question-card{width:100%;min-width:0;max-width:100%;margin:4px 0 6px;padding:8px 10px calc(8px + env(safe-area-inset-bottom));border:1px solid var(--line,#e5e7eb);border-radius:11px;background:var(--surface,#fff);color:var(--ink,#172033);font-size:13px;line-height:1.55;overflow-wrap:anywhere;transform:translateZ(0);transition:border-color .16s ease,background-color .16s ease,opacity .16s ease}
+.inline-question-card.is-pending{border-color:color-mix(in srgb,var(--warn,#d48216) 40%,var(--line,#e5e7eb));background:color-mix(in srgb,var(--warn,#d48216) 4%,var(--surface,#fff))}
+.inline-question-card.is-collapsed{padding:6px 10px}
+.inline-question-card .iq-inline-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:nowrap;gap:8px;min-width:0;margin-bottom:6px}
+.inline-question-card.is-collapsed .iq-inline-head{margin-bottom:0;cursor:pointer}
+.inline-question-card .iq-inline-heading{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto}
+.inline-question-card .iq-card-title{min-width:0;margin:0;color:var(--ink,#172033);font-size:13px;font-weight:650;line-height:1.45;overflow-wrap:anywhere}
+.inline-question-card .iq-inline-summary{display:none;min-width:0;color:var(--ink-2,#455166);font-size:12px;font-weight:550;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inline-question-card .iq-inline-actions{display:flex;align-items:center;gap:6px;flex:none}
+.inline-question-card .iq-inline-hint{flex:none;color:var(--ink-3,#7b8494);font-size:11px;white-space:nowrap}
+.inline-question-card .iq-inline-collapse-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:28px;padding:3px 9px;border:1px solid var(--line,#e5e7eb);border-radius:7px;background:var(--surface-soft,#f3f5f9);color:var(--ink-2,#455166);font-family:inherit;font-size:11.5px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer}
+.inline-question-card.is-collapsed .iq-card-title,.inline-question-card.is-collapsed .iq-inline-hint,.inline-question-card.is-collapsed .iq-subagent-origin,.inline-question-card.is-collapsed .iq-stepper,.inline-question-card.is-collapsed .iq-body,.inline-question-card.is-collapsed .iq-feedback,.inline-question-card.is-collapsed .iq-footer{display:none!important}
+.inline-question-card.is-collapsed .iq-inline-summary{display:block}
+.inline-question-card .iq-body{max-width:100%;max-height:none;padding:2px 2px 4px;overflow-y:visible;overscroll-behavior:auto;scrollbar-gutter:auto}
+.inline-question-card .iq-stepper{margin:0 0 6px}
+.inline-question-card .iq-step{min-width:30px;min-height:28px;padding:0 8px}
+.inline-question-card .iq-question-head{margin:0 0 6px}
+.inline-question-card .iq-question-title{font-size:13px;line-height:1.45}
+.inline-question-card .iq-options{gap:5px}
+.inline-question-card .iq-option{grid-template-columns:auto auto minmax(0,1fr);min-height:34px;padding:6px 9px;gap:8px;border-radius:9px}
+.inline-question-card .iq-option-text{font-size:13px;line-height:1.4}
+.inline-question-card .iq-option-description{font-size:11.5px;line-height:1.4;margin-top:2px}
+.inline-question-card .iq-other-row{margin-top:7px}
+.inline-question-card .iq-editor{min-height:34px;padding:6px 10px;font-size:13px}
+.inline-question-card .iq-footer{align-items:center;gap:6px;min-width:0;margin-top:8px;padding-top:7px}
+.inline-question-card .iq-footer-nav,.inline-question-card .iq-footer-actions{display:flex;align-items:center;gap:6px;min-width:0}
+.inline-question-card .iq-btn{min-height:32px;padding:5px 10px;font-size:12px}
+.inline-question-card button:focus-visible,.inline-question-card .iq-editor:focus-visible{outline:2px solid var(--accent,#4f63eb);outline-offset:2px}
+.inline-question-card .iq-answered-list{display:flex;flex-direction:column;gap:8px;min-width:0}
+.inline-question-card .iq-answered-question{min-width:0}
+.inline-question-card .iq-answered-q-title{display:flex;gap:6px;color:var(--ink,#172033);font-size:12.5px;font-weight:600;line-height:1.55;overflow-wrap:anywhere}
+.inline-question-card .iq-answered-q-text{min-width:0}
+.inline-question-card .iq-answered-answer{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;margin-top:4px;color:var(--ink-2,#455166);font-size:12px;line-height:1.55}
+.inline-question-card .iq-answered-label{flex:none;color:var(--ink-3,#7b8494);font-size:11px}
+.inline-question-card .iq-answered-values{display:inline-flex;flex-wrap:wrap;gap:4px;min-width:0}
+.inline-question-card .iq-answered-chip{display:inline-flex;max-width:100%;padding:1px 6px;border:1px solid var(--line,#e5e7eb);border-radius:6px;background:var(--surface,#fff);overflow-wrap:anywhere}
+.inline-question-card .iq-answered-options{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px;padding:0;list-style:none}
+.inline-question-card .iq-answered-option{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 7px;border:1px solid var(--line,#e5e7eb);border-radius:7px;background:var(--surface,#fff);color:var(--ink-2,#455166);font-size:11.5px;line-height:1.45;overflow-wrap:anywhere}
+.inline-question-card .iq-answered-option.is-selected{border-color:color-mix(in srgb,var(--accent,#4f63eb) 34%,var(--line,#e5e7eb));background:var(--accent-soft,rgba(79,99,235,.1));color:var(--ink,#172033)}
+.inline-question-card .iq-answered-note-wrap{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px;color:var(--ink-2,#455166);font-size:12px;line-height:1.55}
+.inline-question-card .iq-answered-note{min-width:0;padding:2px 7px;border-left:2px solid var(--line,#e5e7eb);background:var(--surface,#fff);border-radius:0 6px 6px 0;overflow-wrap:anywhere}
+.inline-question-card .iq-answered-empty{color:var(--ink-3,#7b8494);font-size:12px}
+.iq-dock.iq-locator{display:flex;align-items:center;justify-content:space-between;gap:10px;box-sizing:border-box;width:100%;max-width:100%;min-width:0;margin:0 0 8px;padding:6px 10px;border:1px solid color-mix(in srgb,var(--warn,#d48216) 30%,var(--line,#e5e7eb));border-radius:999px;background:var(--surface,#fff);background-image:none;color:var(--ink-2,#455166);font-size:12px;line-height:1.4;box-shadow:none;overflow:hidden;transform:translateZ(0);transition:opacity .16s ease,transform .16s ease}
+.iq-dock.iq-locator[hidden]{display:none!important}
+.iq-locator-text{display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;overflow:hidden;white-space:nowrap;font-weight:550}
+.iq-locator-dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--warn,#d48216)}
+.iq-locator-label{flex:none;color:var(--ink-2,#455166)}
+.iq-locator-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-3,#7b8494);font-weight:400}
+.iq-locator-btn{flex:none;display:inline-flex;align-items:center;gap:4px;min-height:30px;padding:4px 10px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 32%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--accent,#4f63eb) 8%,var(--surface,#fff));color:var(--accent,#4f63eb);font-family:inherit;font-size:11.5px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,color .15s ease,transform .15s ease}
+.iq-locator-btn:hover{background:color-mix(in srgb,var(--accent,#4f63eb) 14%,var(--surface,#fff))}
+.iq-locator-btn:focus-visible{outline:2px solid var(--accent,#4f63eb);outline-offset:2px}
+@media (max-width:760px){.inline-question-card{padding:8px 9px;border-radius:10px}.inline-question-card .iq-inline-hint{display:none}.inline-question-card .iq-inline-collapse-btn{min-height:32px}.inline-question-card .iq-step{min-width:34px;min-height:34px}.inline-question-card .iq-option{min-height:38px;padding:7px 9px}.inline-question-card .iq-editor{font-size:16px;min-height:38px;padding:7px 10px}.inline-question-card .iq-footer{flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;padding-top:7px}.inline-question-card .iq-footer-nav{flex:1 1 100%;justify-content:space-between}.inline-question-card .iq-footer-actions{flex:1 1 100%;justify-content:space-between;min-width:0}.inline-question-card .iq-btn{min-height:38px;padding:7px 10px}}
+@media (pointer:coarse){.inline-question-card .iq-inline-collapse-btn{min-height:32px}.inline-question-card .iq-step{min-width:34px;min-height:34px}.inline-question-card .iq-option{min-height:38px;padding:7px 9px}.inline-question-card .iq-btn{min-height:38px;padding:7px 10px}}
+@media (max-width:420px){.iq-dock.iq-locator{gap:6px;padding:5px 8px;font-size:11.5px}.iq-locator-btn{padding:4px 8px;font-size:11px}.inline-question-card{padding:8px 9px;border-radius:10px}.inline-question-card .iq-inline-head{flex-wrap:nowrap}.inline-question-card .iq-inline-hint{display:none}}
+@media (prefers-reduced-motion:reduce){.inline-question-card,.inline-question-card *,.iq-dock.iq-locator,.iq-dock.iq-locator *{animation:none!important;transition:none!important}.iq-spinner{border-right-color:currentColor}}
 `;
+    // app.css 当前完整提供 .inline-question-card / .iq-dock.iq-locator，
+    // 但不提供 .iq-option 等基础样式：正常只注入基础层，绝不覆盖外链内联层。
+    const inlineMarker = '/* 思考框内联提问卡片与底部轻量定位胶囊：';
+    const markerIndex = css.indexOf(inlineMarker);
+    const baseCss = markerIndex >= 0 ? css.slice(0, markerIndex) : css;
+    const inlineCss = markerIndex >= 0 ? css.slice(markerIndex) : '';
+    const chunks = [];
+    if (!stylesheetHasSelector('.iq-option')) chunks.push(baseCss);
+    if (inlineCss && !stylesheetHasSelector('.inline-question-card')) chunks.push(inlineCss);
+    if (!chunks.length) return;
+    style.textContent = chunks.join('\n');
     const host = document.head || document.documentElement;
     if (host && typeof host.appendChild === 'function') host.appendChild(style);
   }
+
+
+  const inlineControllers = new Map();
+  let activeInline = null;
+  let dockRefs = null;
+  let currentThread = null;
+  let currentThreadId = '';
+  let currentPending = null;
+  let currentQuestionId = '';
 
   function makeElement(tag, className, text) {
     const node = document.createElement(tag);
@@ -225,7 +337,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   function pendingRawId(pending) {
     if (!pending || typeof pending !== 'object') return '';
     const value = pending.id ?? pending.question_id ?? pending.question?.id;
-    return value == null ? '' : value;
+    return value == null ? '' : String(value);
   }
 
   function draftKey(questionId) {
@@ -261,7 +373,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   }
 
   function pendingTitle(pending) {
-    return String(pending.message || pending.title || pending.prompt || '需要你的选择');
+    return String(pending?.message || pending?.title || pending?.prompt || '需要你的选择');
   }
 
   function cleanOptionLabel(value) {
@@ -277,16 +389,17 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   }
 
   function normalizeQuestions(pending) {
-    const source = Array.isArray(pending.questions) ? pending.questions
-      : (pending.question ? [pending.question] : []);
+    const source = Array.isArray(pending?.questions) ? pending.questions
+      : (pending && pending.question ? [pending.question] : []);
     return source.filter((question) => question && typeof question === 'object').map((question, index) => {
       const kind = questionKind(question);
       const secret = Boolean(question.is_secret || question.isSecret || question.secret);
       const multiline = kind === 'text' && !secret && Boolean(question.multiline || question.textarea
         || ['textarea', 'editor', 'long_text', 'multiline', '多行'].includes(String(question.input_kind ?? question.type ?? question.kind ?? '').toLowerCase()));
       const optionSource = Array.isArray(question.options) ? question.options : [];
+      const rawKind = String(question.input_kind ?? question.type ?? question.kind ?? '').toLowerCase();
       // Pi confirm 与 AGY boolean 常不带选项，统一补成可直接点击的是非双选。
-      const normalizedOptions = !optionSource.length && ['confirm', 'boolean'].includes(String(question.input_kind ?? question.type ?? question.kind ?? '').toLowerCase())
+      const normalizedOptions = !optionSource.length && ['confirm', 'boolean'].includes(rawKind)
         ? [
           { value: 'true', label: '确认', description: '', recommended: false },
           { value: 'false', label: '取消', description: '', recommended: false },
@@ -388,46 +501,9 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     return Boolean(answer && (answer.selected.length || String(answer.other_text || '').trim()));
   }
 
-  function currentQuestions() {
-    return refs && Array.isArray(refs.questions) ? refs.questions : [];
-  }
-
-  function currentQuestion() {
-    const questions = currentQuestions();
-    return questions.length ? questions[Math.min(refs.currentIndex, questions.length - 1)] : null;
-  }
-
-  function clearFeedback() {
-    if (!refs || !refs.feedback) return;
-    refs.feedback.hidden = true;
-    refs.feedback.textContent = '';
-    refs.feedback.classList.remove('is-error');
-    refs.feedback.setAttribute('role', 'status');
-  }
-
-  function showFeedback(text, isError) {
-    if (!refs || !refs.feedback) return;
-    refs.feedback.textContent = String(text || '');
-    refs.feedback.classList.toggle('is-error', Boolean(isError));
-    refs.feedback.setAttribute('role', isError ? 'alert' : 'status');
-    refs.feedback.hidden = false;
-  }
-
-  function showToast(text, kind) {
-    if (typeof hooks.onToast !== 'function') return;
-    try { hooks.onToast(text, kind || 'info'); } catch (_) { /* 提示失败不影响草稿与主流程 */ }
-  }
-
-  function makeButton(action, label, className) {
-    const button = makeElement('button', className || 'iq-btn');
-    button.type = 'button';
-    button.setAttribute('data-action', action);
-    const spinner = makeElement('span', 'iq-spinner');
-    spinner.setAttribute('aria-hidden', 'true');
-    const text = makeElement('span', 'iq-btn-label', label);
-    button.appendChild(spinner);
-    button.appendChild(text);
-    return button;
+  function questionHint(pending) {
+    return pending?.mode === 'live' ? '原轮等待中 · 提交后直接继续'
+      : pending?.mode === 'followup' ? '等待回复 · 提交后自动续聊' : '选择后继续';
   }
 
   // 解析子代理详情抽屉入口：优先同 bundle 作用域的 openSubagent，其次 window 挂载的同名函数。
@@ -437,7 +513,6 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     return null;
   }
 
-  // 识别子代理冒泡提问：source === 'subagent' 或携带 source_run_id 即视为来自子代理。
   function subagentOriginInfo(pending) {
     if (!pending || typeof pending !== 'object') return null;
     const runId = String(pending.source_run_id ?? pending.run_id ?? '').trim();
@@ -445,344 +520,467 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     return { runId, label: String(pending.source_label || pending.subagent_label || '').trim() };
   }
 
-  // 按当前提问来源显隐来源条，并同步跳转按钮携带的 run_id。
-  function syncSubagentOrigin(pending) {
-    if (!refs || !refs.origin) return;
+  function showToast(text, kind) {
+    if (typeof hooks.onToast !== 'function') return;
+    try { hooks.onToast(text, kind || 'info'); } catch (_) { /* 提示失败不影响草稿与主流程 */ }
+  }
+
+  function formatDurationMs(ms) {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    if (value < 1000) return Math.round(value) + ' ms';
+    if (value < 60000) {
+      const seconds = value / 1000;
+      return (seconds < 10 ? Math.round(seconds * 10) / 10 : Math.round(seconds)) + ' 秒';
+    }
+    const minutes = Math.floor(value / 60000), seconds = Math.round((value % 60000) / 1000);
+    return minutes + ' 分' + (seconds ? ' ' + seconds + ' 秒' : '');
+  }
+
+  function parseMaybeJson(value) {
+    if (value && typeof value === 'object') return value;
+    if (typeof value !== 'string') return null;
+    const text = value.trim();
+    if (!text) return null;
+    try { return JSON.parse(text); } catch (_) {}
+    const candidates = [text.indexOf('{'), text.indexOf('[')].filter((index) => index >= 0);
+    if (!candidates.length) return null;
+    const start = Math.min(...candidates);
+    const end = Math.max(text.lastIndexOf('}'), text.lastIndexOf(']'));
+    if (end > start) {
+      try { return JSON.parse(text.slice(start, end + 1)); } catch (_) {}
+    }
+    return null;
+  }
+
+  function looksLikeQuestions(list) {
+    return Array.isArray(list) && list.some((item) => item && typeof item === 'object'
+      && (item.question || item.title || item.prompt || item.label || item.options));
+  }
+
+  // 从提问工具事件/原生提问条目/resolution 中提取问题、答案与备注，绝不把原始 JSON 当正文展示。
+  function collectQuestionFields(source) {
+    const out = { questions: [], title: '', message: '', answers: null, note: '', action: '', duration_ms: null };
+    const seen = new Set();
+    const visit = (obj, depth = 0) => {
+      if (!obj || depth > 4) return;
+      if (typeof obj === 'string') {
+        const parsed = parseMaybeJson(obj);
+        if (parsed && typeof parsed === 'object') visit(parsed, depth + 1);
+        return;
+      }
+      if (Array.isArray(obj)) {
+        if (!out.questions.length && looksLikeQuestions(obj)) out.questions = obj;
+        else for (const item of obj.slice(0, 4)) {
+          if (item && typeof item === 'object' && !looksLikeQuestions(obj)) visit(item, depth + 1);
+        }
+        return;
+      }
+      if (typeof obj !== 'object' || seen.has(obj)) return;
+      seen.add(obj);
+      if (!out.questions.length) {
+        if (looksLikeQuestions(obj.questions)) out.questions = obj.questions;
+        else if (looksLikeQuestions(obj.question)) out.questions = obj.question;
+        else if (Array.isArray(obj.question)) out.questions = obj.question;
+        else if (obj.question && typeof obj.question === 'object' && (obj.question.question || obj.question.title || obj.question.prompt || obj.question.options)) out.questions = [obj.question];
+      }
+      if (!out.title && typeof obj.title === 'string' && obj.title.trim()) out.title = obj.title.trim();
+      if (!out.title && typeof obj.question_title === 'string' && obj.question_title.trim()) out.title = obj.question_title.trim();
+      if (!out.message && typeof obj.message === 'string' && obj.message.trim()) out.message = obj.message.trim();
+      if (!out.answers && obj.answers && typeof obj.answers === 'object') out.answers = obj.answers;
+      if (!out.note && typeof obj.note === 'string' && obj.note.trim()) out.note = obj.note.trim();
+      if (!out.action && typeof obj.action === 'string' && obj.action.trim()) out.action = obj.action.trim();
+      if (out.duration_ms == null && Number.isFinite(Number(obj.duration_ms))) out.duration_ms = Number(obj.duration_ms);
+      for (const key of ['question_resolution', 'payload', 'data', 'result', 'args', 'arguments', 'input', 'tool_input', 'parameters', 'detail', 'output', 'value']) {
+        const child = obj[key];
+        if (child == null) continue;
+        if (typeof child === 'string') {
+          const parsed = parseMaybeJson(child);
+          if (parsed && typeof parsed === 'object') visit(parsed, depth + 1);
+        } else if (typeof child === 'object') visit(child, depth + 1);
+      }
+    };
+    visit(source);
+    return out;
+  }
+
+  function normalizeAnswerEntry(rawAnswer) {
+    if (rawAnswer == null) return null;
+    if (typeof rawAnswer === 'string' || typeof rawAnswer === 'number') return { selected: [rawAnswer], other_text: '' };
+    if (Array.isArray(rawAnswer)) return { selected: rawAnswer.slice(), other_text: '' };
+    if (typeof rawAnswer === 'object') {
+      let selected = rawAnswer.selected ?? rawAnswer.values ?? rawAnswer.value ?? rawAnswer.answers ?? rawAnswer.choice ?? rawAnswer.choices;
+      if (selected == null && rawAnswer.answer != null) selected = rawAnswer.answer;
+      if (!Array.isArray(selected)) selected = selected == null || selected === '' ? [] : [selected];
+      const other = rawAnswer.other_text ?? rawAnswer.otherText ?? rawAnswer.text ?? rawAnswer.custom ?? rawAnswer.other ?? rawAnswer.note ?? '';
+      return { selected, other_text: String(other || '') };
+    }
+    return null;
+  }
+
+  function answerForQuestion(answers, question, index, total) {
+    if (!answers) return null;
+    if (Array.isArray(answers)) {
+      const hit = answers.find((item) => item && typeof item === 'object'
+        && (String(item.id ?? item.question_id ?? '') === String(question.id)
+          || String(item.question ?? item.title ?? '') === question.title)) || answers[index];
+      return normalizeAnswerEntry(hit);
+    }
+    if (typeof answers === 'object') {
+      const keys = [question.id, String(question.id), question.title, String(index), String(index + 1)];
+      for (const key of keys) {
+        if (key != null && Object.prototype.hasOwnProperty.call(answers, key)) return normalizeAnswerEntry(answers[key]);
+      }
+      if (total === 1) {
+        const values = Object.values(answers);
+        if (values.length === 1) return normalizeAnswerEntry(values[0]);
+      }
+    }
+    return null;
+  }
+
+  function renderQuestionArticleHtml(question, answer, index, total) {
+    const selected = Array.isArray(answer?.selected) ? answer.selected : [];
+    const optionsHtml = question.options.map((option, optionIndex) => {
+      const isSelected = selected.some((value) => value === option.value);
+      return '<button type="button" class="iq-option' + (isSelected ? ' is-selected' : '') + '"'
+        + ' data-option-index="' + optionIndex + '" data-mode="' + escapeHtml(question.kind) + '"'
+        + ' role="' + (question.kind === 'multiple' ? 'checkbox' : 'radio') + '"'
+        + ' aria-checked="' + String(isSelected) + '">'
+        + '<span class="iq-option-index">[' + (optionIndex + 1) + ']</span>'
+        + '<span class="iq-option-indicator" aria-hidden="true"></span>'
+        + '<span class="iq-option-main"><span class="iq-option-label"><span class="iq-option-text">' + escapeHtml(option.label) + '</span>'
+        + (option.recommended ? '<span class="iq-recommend">推荐</span>' : '')
+        + '</span>' + (option.description ? '<span class="iq-option-description">' + escapeHtml(option.description) + '</span>' : '') + '</span></button>';
+    }).join('');
+    const list = question.options.length
+      ? '<div class="iq-options" role="' + (question.kind === 'multiple' ? 'group' : 'radiogroup') + '" aria-label="' + escapeHtml(question.title) + '">' + optionsHtml + '</div>'
+      : '';
+    const otherLabel = question.kind === 'text' ? '你的回复' : '自定义回复';
+    const optional = question.kind === 'text' && question.required ? '（必填）' : '（可选）';
+    const value = escapeHtml(answer?.other_text || '');
+    const editor = question.multiline
+      ? '<textarea class="iq-editor" aria-label="自定义回复" autocomplete="off" spellcheck="false" placeholder="' + escapeHtml(question.placeholder || DEFAULT_PLACEHOLDER) + '">' + value + '</textarea>'
+      : '<input class="iq-editor" type="' + (question.secret ? 'password' : 'text') + '" aria-label="自定义回复" autocomplete="off" spellcheck="false" placeholder="' + escapeHtml(question.placeholder || DEFAULT_PLACEHOLDER) + '" value="' + value + '">';
+    return '<article class="iq-question' + (question.required ? ' is-required' : '') + '">'
+      + '<div class="iq-question-head"><span class="iq-question-index">第 ' + (index + 1) + ' 题</span>'
+      + '<h3 class="iq-question-title">' + escapeHtml(question.title) + '</h3>'
+      + (question.required ? '<span class="iq-required">必答</span>' : '') + '</div>'
+      + list
+      + '<div class="iq-other-row">'
+      + (question.options.length ? '' : '<label class="iq-other-label"><span>' + otherLabel + '</span><span class="iq-optional">' + optional + '</span></label>')
+      + editor + '</div>'
+      + '</article>';
+  }
+
+  function renderStepperHtml(questions, currentIndex, draft, busy) {
+    if (questions.length <= 1) return '<div class="iq-stepper" aria-label="问题切换" hidden></div>';
+    return '<div class="iq-stepper" aria-label="问题切换">' + questions.map((question, index) => {
+      const answered = hasAnswer(question, answerFor(draft, question));
+      return '<button type="button" class="iq-step' + (answered ? ' is-answered' : '') + (index === currentIndex ? ' is-current' : '') + '"'
+        + ' data-step="' + index + '"' + (index === currentIndex ? ' aria-current="step"' : '')
+        + ' aria-label="第 ' + (index + 1) + ' 题' + (answered ? '，已答' : '，未答') + '"' + (busy ? ' disabled' : '')
+        + '><span class="iq-step-number">' + (index + 1) + '</span><span class="iq-step-check" aria-hidden="true">✓</span></button>';
+    }).join('') + '</div>';
+  }
+
+  function renderOriginHtml(pending) {
     const info = subagentOriginInfo(pending);
     if (!info) {
-      refs.origin.root.hidden = true;
-      refs.origin.jump.setAttribute('data-jump-subagent', '');
-      refs.origin.jump.disabled = true;
-      return;
+      return '<div class="iq-subagent-origin" hidden><span class="iq-subagent-origin-label"></span><button type="button" class="iq-subagent-jump" data-jump-subagent="" disabled>查看子代理</button></div>';
     }
-    refs.origin.label.textContent = info.label ? '来自子代理：' + info.label : '来自子代理';
-    refs.origin.jump.setAttribute('data-jump-subagent', info.runId);
-    refs.origin.jump.disabled = !info.runId;
-    refs.origin.root.hidden = false;
+    return '<div class="iq-subagent-origin"><span class="iq-subagent-origin-label">' + escapeHtml(info.label ? '来自子代理：' + info.label : '来自子代理') + '</span>'
+      + '<button type="button" class="iq-subagent-jump" data-jump-subagent="' + escapeHtml(info.runId) + '"' + (info.runId ? '' : ' disabled') + '>查看子代理</button></div>';
   }
 
-  function ensureDock() {
-    if (dock && refs) return dock;
-    if (typeof document.createElement !== 'function') return null;
-    const probe = makeElement('section', 'iq-dock');
-    if (!probe || typeof probe.appendChild !== 'function' || typeof probe.setAttribute !== 'function') return null;
-    dock = probe;
-    dock.id = 'questionDock';
-    dock.hidden = true;
-    dock.setAttribute('role', 'region');
-    dock.setAttribute('aria-label', '交互式提问选择栏');
+  function inlineQuestionSummaryText(questions, currentIndex, question) {
+    const title = String(question?.title || pendingTitle(currentPending || {}) || '').trim();
+    return (questions.length > 1 ? '第 ' + (currentIndex + 1) + '/' + questions.length + ' 题 · ' : '') + title;
+  }
 
-    const head = makeElement('div', 'iq-dock-head');
-    const heading = makeElement('div', 'iq-dock-heading');
-    const status = makeElement('span', 'iq-status-pill');
-    status.setAttribute('role', 'status');
-    const dot = makeElement('span', 'iq-status-dot');
-    dot.setAttribute('aria-hidden', 'true');
-    status.appendChild(dot);
-    status.appendChild(makeElement('span', '', '待回答'));
-    const title = makeElement('h2', 'iq-dock-title', '需要你的选择');
-    const summary = makeElement('p', 'iq-dock-summary', '待回答');
-    heading.appendChild(status);
-    heading.appendChild(title);
-    heading.appendChild(summary);
-    head.appendChild(heading);
-    const headActions = makeElement('div', 'iq-dock-actions');
-    headActions.appendChild(makeElement('span', 'iq-dock-hint', '选择后继续'));
-    const collapseButton = makeElement('button', 'iq-collapse-btn', '收起');
-    collapseButton.type = 'button';
-    collapseButton.setAttribute('data-action', 'toggle-collapse');
-    collapseButton.setAttribute('aria-expanded', 'true');
-    collapseButton.setAttribute('aria-controls', 'questionDock');
-    collapseButton.addEventListener('click', (event) => {
-      // 按钮自身处理切换，阻止冒泡到“整条收起栏展开”监听。
-      event.stopPropagation();
-      setDockCollapsed(!isDockCollapsed());
-    });
-    headActions.appendChild(collapseButton);
-    head.appendChild(headActions);
-    head.addEventListener('click', () => {
-      if (isDockCollapsed()) setDockCollapsed(false);
-    });
-    dock.appendChild(head);
+  function renderInlinePendingQuestionCard(pending, msg) {
+    const questions = normalizeQuestions(pending);
+    if (!questions.length) return '';
+    const questionId = pendingRawId(pending);
+    const threadId = currentThreadId || resolveThreadId(currentThread) || '';
+    const draft = drafts.get(draftKey(questionId)) || createDraft(threadId, questionId, questions);
+    const currentIndex = Math.max(0, Math.min(Number(draft.current_index) || 0, questions.length - 1));
+    const question = questions[currentIndex];
+    const answer = answerFor(draft, question);
+    const collapsed = collapsedQuestions.has(draftKey(questionId));
+    const summaryText = inlineQuestionSummaryText(questions, currentIndex, question);
+    let answered = 0;
+    questions.forEach((item) => { if (hasAnswer(item, answerFor(draft, item))) answered += 1; });
+    return '<section class="inline-question-card is-pending' + (collapsed ? ' is-collapsed' : '') + '" data-inline-question-id="' + escapeHtml(questionId) + '"'
+      + ' data-inline-question-kind="pending" data-msg-id="' + escapeHtml(String(msg?.id ?? '')) + '"'
+      + ' data-question-count="' + questions.length + '" role="group" aria-label="交互式提问">'
+      + '<div class="iq-inline-head"><div class="iq-inline-heading">'
+      + '<span class="iq-status-pill"><span class="iq-status-dot" aria-hidden="true"></span>待回答</span>'
+      + '<h3 class="iq-card-title">' + escapeHtml(pendingTitle(pending)) + '</h3>'
+      + '<span class="iq-inline-summary">' + escapeHtml(summaryText) + '</span>'
+      + '</div><div class="iq-inline-actions">'
+      + '<span class="iq-inline-hint">' + escapeHtml(questionHint(pending)) + '</span>'
+      + '<button type="button" class="iq-inline-collapse-btn" data-action="toggle-inline-collapse" aria-expanded="' + String(!collapsed) + '" aria-label="' + (collapsed ? '展开提问' : '收起提问') + '">' + (collapsed ? '展开' : '收起') + '</button>'
+      + '</div></div>'
+      + renderOriginHtml(pending)
+      + renderStepperHtml(questions, currentIndex, draft, false)
+      + '<div class="iq-body">' + renderQuestionArticleHtml(question, answer, currentIndex, questions.length) + '</div>'
+      + '<div class="iq-feedback" role="status" aria-live="polite" hidden></div>'
+      + '<div class="iq-footer"><div class="iq-footer-nav"' + (questions.length <= 1 ? ' hidden' : '') + '>'
+      + '<button type="button" class="iq-btn" data-action="prev"' + (questions.length <= 1 || currentIndex <= 0 ? ' disabled' : '') + '><span class="iq-spinner" aria-hidden="true"></span><span class="iq-btn-label">上一题</span></button>'
+      + '<span class="iq-progress"' + (questions.length > 1 ? '' : ' hidden') + '>已答 ' + answered + ' / ' + questions.length + ' 题</span>'
+      + '<button type="button" class="iq-btn" data-action="next"' + (questions.length <= 1 || currentIndex >= questions.length - 1 ? ' disabled' : '') + '><span class="iq-spinner" aria-hidden="true"></span><span class="iq-btn-label">下一题</span></button>'
+      + '</div><div class="iq-footer-actions">'
+      + '<button type="button" class="iq-btn iq-btn-skip" data-action="skip"><span class="iq-spinner" aria-hidden="true"></span><span class="iq-btn-label">跳过</span></button>'
+      + '<button type="button" class="iq-btn iq-btn-primary" data-action="submit"><span class="iq-spinner" aria-hidden="true"></span><span class="iq-btn-label">提交并继续</span></button>'
+      + '</div></div></section>';
+  }
 
-    // 子代理冒泡提问的来源条：默认隐藏，sync 时按提问来源显隐；点击按钮打开子代理详情抽屉。
-    const origin = makeElement('div', 'iq-subagent-origin');
-    origin.hidden = true;
-    const originLabel = makeElement('span', 'iq-subagent-origin-label');
-    const originJump = makeElement('button', 'iq-subagent-jump', '查看子代理');
-    originJump.type = 'button';
-    originJump.setAttribute('data-jump-subagent', '');
-    originJump.addEventListener('click', () => {
-      const runId = originJump.getAttribute('data-jump-subagent') || '';
-      const open = resolveOpenSubagent();
-      if (open && runId) {
-        try { open(runId); } catch (_) { showToast('打开子代理详情失败'); }
-      } else if (!open) {
-        showToast('当前环境暂不支持查看子代理详情');
-      }
-    });
-    origin.appendChild(originLabel);
-    origin.appendChild(originJump);
-    dock.appendChild(origin);
+  function renderInlineAnsweredQuestionCard(itemOrTool, msg) {
+    const resolution = itemOrTool?.question_resolution && typeof itemOrTool.question_resolution === 'object' ? itemOrTool.question_resolution : null;
+    const payload = collectQuestionFields(itemOrTool);
+    const rawQuestions = resolution && Array.isArray(resolution.questions) && resolution.questions.length
+      ? resolution.questions : payload.questions;
+    const questions = normalizeQuestions({ questions: rawQuestions });
+    const answers = (resolution && resolution.answers && typeof resolution.answers === 'object') ? resolution.answers : payload.answers;
+    const globalNote = String(resolution?.note ?? payload.note ?? '').trim();
+    const action = String(resolution?.action ?? payload.action ?? itemOrTool?.action ?? itemOrTool?.status ?? '').toLowerCase();
+    const skipped = ['skip', 'skipped', 'decline', 'cancel', 'cancelled', 'canceled'].includes(action);
+    const durationText = formatDurationMs(resolution?.duration_ms ?? payload.duration_ms ?? itemOrTool?.duration_ms);
+    let title = String(resolution?.title || payload.title || itemOrTool?.question_title
+      || (itemOrTool?.kind === 'question' ? (itemOrTool.title || itemOrTool.message || '') : '') || '').trim();
+    // 工具名不是提问标题，避免把内部工具名展示给用户。
+    if (/^(?:Tool:\s*)?(?:ask_?question|askuserquestion|request_?user_?input|requestuserinput|elicitation)$/i.test(title)) title = '';
+    const message = String(payload.message || (itemOrTool?.kind === 'question' ? itemOrTool.message || '' : '') || '').trim();
+    const id = resolution?.question_id ?? resolution?.id ?? itemOrTool?.question_id ?? itemOrTool?.id ?? '';
+    const statusLabel = skipped ? '已跳过' : '已回答';
+    const questionRows = questions.map((question, index) => {
+      const answer = answerForQuestion(answers, question, index, questions.length);
+      const selectedRaw = Array.isArray(answer?.selected) ? answer.selected : [];
+      const selectedLabels = selectedRaw.map((value) => {
+        const matched = question.options.find((option) => option.value === value || String(option.value) === String(value) || option.label === String(value));
+        return matched ? matched.label : String(value);
+      });
+      const otherText = String(answer?.other_text || '').trim();
+      const hasResolvedAnswer = selectedLabels.length > 0 || Boolean(otherText);
+      const optionsHtml = question.options.map((option) => {
+        const isSelected = selectedRaw.some((value) => option.value === value || String(option.value) === String(value) || option.label === String(value));
+        return '<span class="iq-answered-option' + (isSelected ? ' is-selected' : '') + '">' + escapeHtml(option.label)
+          + (option.recommended ? '<span class="iq-recommend">推荐</span>' : '') + '</span>';
+      }).join('');
+      const answerHtml = hasResolvedAnswer
+        ? '<div class="iq-answered-answer"><span class="iq-answered-label">已选</span><span class="iq-answered-values">'
+          + (selectedLabels.length ? selectedLabels.map((label) => '<span class="iq-answered-chip">' + escapeHtml(label) + '</span>').join('') : '<span class="iq-answered-chip">未选择选项</span>')
+          + '</span></div>'
+          + (otherText ? '<div class="iq-answered-note-wrap"><span class="iq-answered-label">补充说明</span><span class="iq-answered-note">' + escapeHtml(otherText) + '</span></div>' : '')
+        : '<div class="iq-answered-options">' + (optionsHtml || '<span class="iq-answered-empty">未记录选项</span>') + '</div>';
+      const noteHtml = globalNote && !otherText
+        ? '<div class="iq-answered-note-wrap"><span class="iq-answered-label">备注</span><span class="iq-answered-note">' + escapeHtml(globalNote) + '</span></div>'
+        : '';
+      return '<div class="iq-answered-question" data-question-id="' + escapeHtml(String(question.id)) + '">'
+        + '<div class="iq-answered-q-title"><span class="iq-question-index">第 ' + (index + 1) + ' 题</span>'
+        + '<span class="iq-answered-q-text">' + escapeHtml(question.title) + '</span></div>'
+        + answerHtml + noteHtml + '</div>';
+    }).join('');
+    const customTitle = title && title !== '交互提问' ? '<span class="iq-card-title">' + escapeHtml(title) + '</span>' : '';
+    const messageText = message && !/^\s*[[{]/.test(message) ? '<div class="iq-card-message">' + escapeHtml(message) + '</div>' : '';
+    return '<section class="inline-question-card is-answered" data-inline-question-id="' + escapeHtml(String(id)) + '"'
+      + ' data-inline-question-kind="answered" data-question-status="' + (skipped ? 'skipped' : 'answered') + '">'
+      + '<div class="iq-card-head"><span class="iq-card-kicker">交互提问</span>' + customTitle
+      + '<span class="iq-card-status ' + (skipped ? 'is-skipped' : 'is-answered') + '">' + statusLabel
+      + (durationText ? ' · ' + escapeHtml(durationText) : '') + '</span></div>'
+      + messageText
+      + '<div class="iq-answered-list">' + (questionRows || '<div class="iq-answered-empty">已完成该提问</div>') + '</div></section>';
+  }
 
-    const stepper = makeElement('div', 'iq-stepper');
-    stepper.setAttribute('aria-label', '问题切换');
-    dock.appendChild(stepper);
-    const body = makeElement('div', 'iq-body');
-    dock.appendChild(body);
-    const feedback = makeElement('div', 'iq-feedback');
-    feedback.setAttribute('role', 'status');
-    feedback.setAttribute('aria-live', 'polite');
-    feedback.hidden = true;
-    dock.appendChild(feedback);
+  function controllerKey(threadId, questionId) {
+    return String(threadId || '') + '\0' + draftKey(questionId);
+  }
 
-    const footer = makeElement('div', 'iq-footer');
-    const nav = makeElement('div', 'iq-footer-nav');
-    const prev = makeButton('prev', '上一题');
-    const progress = makeElement('span', 'iq-progress', '已答 0 / 0 题');
-    const next = makeButton('next', '下一题');
-    nav.appendChild(prev);
-    nav.appendChild(progress);
-    nav.appendChild(next);
-    footer.appendChild(nav);
-    const actions = makeElement('div', 'iq-footer-actions');
-    const skip = makeButton('skip', '跳过', 'iq-btn iq-btn-skip');
-    const submit = makeButton('submit', '提交并继续', 'iq-btn iq-btn-primary');
-    actions.appendChild(skip);
-    actions.appendChild(submit);
-    footer.appendChild(actions);
-    dock.appendChild(footer);
-
-    prev.addEventListener('click', () => goTo(refs.currentIndex - 1));
-    next.addEventListener('click', () => goTo(refs.currentIndex + 1));
-    skip.addEventListener('click', skipQuestion);
-    submit.addEventListener('click', submitQuestion);
-
-    refs = {
-      headTitle: title,
-      headSummary: summary,
-      collapseButton,
-      dockHint: head.querySelector('.iq-dock-hint'),
-      origin: { root: origin, label: originLabel, jump: originJump },
-      stepper,
-      body,
-      feedback,
-      nav,
-      prev,
-      next,
-      progress,
-      skip,
-      submit,
-      skipLabel: skip.querySelector('.iq-btn-label'),
-      submitLabel: submit.querySelector('.iq-btn-label'),
-      questions: [],
-      currentIndex: 0,
+  function readControllerRefs(card) {
+    const find = (selector) => (typeof card.querySelector === 'function' ? card.querySelector(selector) : null);
+    const refs = {
+      card,
+      head: find('.iq-inline-head'),
+      title: find('.iq-card-title'),
+      summary: find('.iq-inline-summary'),
+      hint: find('.iq-inline-hint'),
+      collapseBtn: find('.iq-inline-collapse-btn'),
+      footerNav: find('.iq-footer-nav'),
+      origin: find('.iq-subagent-origin'),
+      originLabel: find('.iq-subagent-origin-label'),
+      originJump: find('.iq-subagent-jump'),
+      stepper: find('.iq-stepper'),
+      body: find('.iq-body'),
+      feedback: find('.iq-feedback'),
+      prev: find('[data-action="prev"]'),
+      next: find('[data-action="next"]'),
+      progress: find('.iq-progress'),
+      skip: find('[data-action="skip"]'),
+      submit: find('[data-action="submit"]'),
+      skipLabel: find('[data-action="skip"] .iq-btn-label'),
+      submitLabel: find('[data-action="submit"] .iq-btn-label'),
       view: null,
     };
-    return dock;
+    if (refs.feedback) refs.feedback.hidden = true;
+    return refs;
   }
 
-  function mountDock(hostEl) {
-    let host = hostEl;
-    if (host && host.classList && host.classList.contains('composer-island')) host = host.parentNode;
-    if (!host) host = document.querySelector('.composer-inner');
-    if (!host || typeof host.appendChild !== 'function') return;
-    const island = host.querySelector ? host.querySelector('.composer-island') : null;
-    // 已处于正确位置时绝不移动节点，避免重复同步打断输入焦点。
-    if (dock.parentNode === host && ((island && dock.nextSibling === island) || (!island && host.lastChild === dock))) return;
-    if (island && typeof host.insertBefore === 'function') host.insertBefore(dock, island);
-    else host.appendChild(dock);
-  }
-
-  function captureEditor() {
-    const editor = refs && refs.view ? refs.view.editor : null;
-    if (!editor || document.activeElement !== editor) return null;
-    return {
-      index: refs.currentIndex,
-      start: typeof editor.selectionStart === 'number' ? editor.selectionStart : null,
-      end: typeof editor.selectionEnd === 'number' ? editor.selectionEnd : null,
+  function bindViewFromDom(controller) {
+    const body = controller.refs?.body;
+    const question = controller.questions[controller.currentIndex];
+    if (!body || !question) { controller.refs.view = null; return; }
+    const article = typeof body.querySelector === 'function' ? body.querySelector('.iq-question') : null;
+    const optionEls = typeof body.querySelectorAll === 'function' ? Array.from(body.querySelectorAll('.iq-option')) : [];
+    controller.refs.view = {
+      article,
+      question,
+      optionRefs: optionEls.map((element, index) => ({ element, option: question.options[index] })).filter((item) => item.option),
+      editor: typeof body.querySelector === 'function' ? body.querySelector('.iq-editor') : null,
     };
   }
 
-  function restoreEditor(saved) {
-    if (!saved || !refs || !refs.view || saved.index !== refs.currentIndex) return;
-    const editor = refs.view.editor;
-    if (!editor || typeof editor.focus !== 'function') return;
-    editor.focus();
-    if (saved.start != null && saved.end != null && typeof editor.setSelectionRange === 'function') {
-      try { editor.setSelectionRange(saved.start, saved.end); } catch (_) { /* 部分输入类型不支持光标范围 */ }
+  function renderControllerBody(controller, force = false) {
+    const question = controller.questions[controller.currentIndex];
+    const body = controller.refs?.body;
+    if (!question || !body) return;
+    if (force || !controller.refs.view || controller.refs.view.question !== question) {
+      const answer = answerFor(controller.draft, question);
+      body.innerHTML = renderQuestionArticleHtml(question, answer, controller.currentIndex, controller.questions.length);
+      bindViewFromDom(controller);
     }
   }
 
-  function renderStructure(preserveFocus) {
-    const saved = preserveFocus ? captureEditor() : null;
-    const pending = refs.pending;
-    const questions = refs.questions;
-    refs.headTitle.textContent = pendingTitle(pending);
-    refs.dockHint.textContent = pending.mode === 'live' ? '原轮等待中 · 提交后直接继续'
-      : pending.mode === 'followup' ? '等待回复 · 提交后自动续聊' : '选择后继续';
-    refs.stepper.replaceChildren();
-    refs.stepper.hidden = questions.length <= 1;
-    if (questions.length > 1) {
-      questions.forEach((question, index) => {
-        const step = makeElement('button', 'iq-step');
-        step.type = 'button';
-        step.setAttribute('data-step', String(index));
-        step.appendChild(makeElement('span', 'iq-step-number', String(index + 1)));
-        const check = makeElement('span', 'iq-step-check', '✓');
-        check.setAttribute('aria-hidden', 'true');
-        step.appendChild(check);
-        step.addEventListener('click', () => goTo(index));
-        refs.stepper.appendChild(step);
+  function clearControllerFeedback(controller) {
+    const feedback = controller.refs?.feedback;
+    if (!feedback) return;
+    feedback.hidden = true;
+    feedback.textContent = '';
+    feedback.classList?.remove?.('is-error');
+    feedback.setAttribute('role', 'status');
+  }
+
+  function showControllerFeedback(controller, text, isError) {
+    const feedback = controller.refs?.feedback;
+    if (!feedback) return;
+    feedback.textContent = String(text || '');
+    feedback.classList?.toggle?.('is-error', Boolean(isError));
+    feedback.setAttribute('role', isError ? 'alert' : 'status');
+    feedback.hidden = false;
+  }
+
+  function refreshController(controller) {
+    if (!controller || !controller.refs) return;
+    const refs = controller.refs;
+    const questions = controller.questions;
+    const question = questions[controller.currentIndex];
+    const draft = controller.draft;
+    if (!question) return;
+    const busy = Boolean(controller.busyAction);
+    const collapsed = collapsedQuestions.has(draftKey(controller.questionId));
+    if (refs.card) refs.card.classList?.toggle?.('is-collapsed', collapsed);
+    if (refs.collapseBtn) {
+      refs.collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+      refs.collapseBtn.setAttribute('aria-label', collapsed ? '展开提问' : '收起提问');
+      refs.collapseBtn.textContent = collapsed ? '展开' : '收起';
+    }
+    if (refs.summary) refs.summary.textContent = inlineQuestionSummaryText(questions, controller.currentIndex, question);
+    if (refs.footerNav) refs.footerNav.hidden = questions.length <= 1;
+    if (refs.title) refs.title.textContent = pendingTitle(controller.pending);
+    if (refs.hint) refs.hint.textContent = questionHint(controller.pending);
+    const info = subagentOriginInfo(controller.pending);
+    if (refs.origin) {
+      refs.origin.hidden = !info;
+      if (info) {
+        if (refs.originLabel) refs.originLabel.textContent = info.label ? '来自子代理：' + info.label : '来自子代理';
+        if (refs.originJump) { refs.originJump.setAttribute('data-jump-subagent', info.runId || ''); refs.originJump.disabled = !info.runId; }
+      } else if (refs.originJump) {
+        refs.originJump.setAttribute('data-jump-subagent', '');
+        refs.originJump.disabled = true;
+      }
+    }
+    if (refs.stepper) {
+      refs.stepper.hidden = questions.length <= 1;
+      const steps = Array.from(refs.stepper.children || []);
+      steps.forEach((step, index) => {
+        const item = questions[index];
+        if (!item) return;
+        const isAnswered = Boolean(hasAnswer(item, answerFor(draft, item)));
+        step.classList?.toggle?.('is-answered', isAnswered);
+        step.classList?.toggle?.('is-current', index === controller.currentIndex);
+        step.disabled = busy;
+        if (index === controller.currentIndex) step.setAttribute('aria-current', 'step');
+        else step.removeAttribute?.('aria-current');
+        step.setAttribute('aria-label', '第 ' + (index + 1) + ' 题' + (isAnswered ? '，已答' : '，未答'));
       });
     }
-    renderQuestionView();
-    renderedSignature = questionsSignature(questions);
-    refreshState();
-    restoreEditor(saved);
-  }
-
-  function renderQuestionView() {
-    const questions = currentQuestions();
-    if (!questions.length || !dockDraft) return;
-    refs.currentIndex = Math.max(0, Math.min(refs.currentIndex, questions.length - 1));
-    dockDraft.current_index = refs.currentIndex;
-    const question = questions[refs.currentIndex];
-    const answer = answerFor(dockDraft, question);
-    refs.body.replaceChildren();
-
-    const article = makeElement('article', 'iq-question');
-    const head = makeElement('div', 'iq-question-head');
-    head.appendChild(makeElement('span', 'iq-question-index', '第 ' + (refs.currentIndex + 1) + ' 题'));
-    head.appendChild(makeElement('h3', 'iq-question-title', question.title));
-    if (question.required) head.appendChild(makeElement('span', 'iq-required', '必答'));
-    article.appendChild(head);
-
-    const optionRefs = [];
-    if (question.options.length) {
-      const list = makeElement('div', 'iq-options');
-      list.setAttribute('role', question.kind === 'multiple' ? 'group' : 'radiogroup');
-      list.setAttribute('aria-label', question.title);
-      question.options.forEach((option, index) => {
-        const button = makeElement('button', 'iq-option');
-        button.type = 'button';
-        button.setAttribute('data-option-index', String(index));
-        button.setAttribute('data-mode', question.kind);
-        button.setAttribute('role', question.kind === 'multiple' ? 'checkbox' : 'radio');
-        button.setAttribute('aria-checked', 'false');
-        button.appendChild(makeElement('span', 'iq-option-index', '[' + (index + 1) + ']'));
-        const indicator = makeElement('span', 'iq-option-indicator');
-        indicator.setAttribute('aria-hidden', 'true');
-        button.appendChild(indicator);
-        const main = makeElement('span', 'iq-option-main');
-        const label = makeElement('span', 'iq-option-label');
-        label.appendChild(makeElement('span', 'iq-option-text', option.label));
-        if (option.recommended) label.appendChild(makeElement('span', 'iq-recommend', '推荐'));
-        main.appendChild(label);
-        if (option.description) main.appendChild(makeElement('span', 'iq-option-description', option.description));
-        button.appendChild(main);
-        button.addEventListener('click', () => toggleOption(index));
-        list.appendChild(button);
-        optionRefs.push({ element: button, option });
-      });
-      article.appendChild(list);
-    }
-
-    const other = makeElement('div', 'iq-other-row');
-    const label = makeElement('label', 'iq-other-label');
-    label.appendChild(makeElement('span', '', question.kind === 'text' ? '你的回复' : '自定义回复'));
-    const optional = makeElement('span', 'iq-optional', question.kind === 'text' && question.required ? '（必填）' : '（可选）');
-    label.appendChild(optional);
-    other.appendChild(label);
-    const editor = question.multiline ? makeElement('textarea', 'iq-editor') : makeElement('input', 'iq-editor');
-    if (!question.multiline) editor.type = question.secret ? 'password' : 'text';
-    editor.value = answer.other_text;
-    editor.placeholder = question.placeholder || DEFAULT_PLACEHOLDER;
-    editor.setAttribute('aria-label', '自定义回复');
-    editor.setAttribute('autocomplete', 'off');
-    editor.spellcheck = false;
-    other.appendChild(editor);
-    article.appendChild(other);
-    refs.body.appendChild(article);
-    refs.view = { article, question, optionRefs, editor };
-    // 用户主动编辑备注时立即接管，不能被自动切题打断。
-    editor.addEventListener('focus', cancelAutoAdvance);
-    editor.addEventListener('input', () => {
-      cancelAutoAdvance();
-      // 请求等待期间仍记录最新输入，失败重试时不会退回旧文案。
-      drafts.set(dockQuestionId, dockDraft);
-      const liveAnswer = answerFor(dockDraft, question);
-      liveAnswer.other_text = editor.value;
-      clearFeedback();
-      refreshState();
-    });
-  }
-
-  function refreshState() {
-    if (!refs || !dockDraft) return;
-    const questions = currentQuestions();
-    if (!questions.length) return;
-    refs.currentIndex = Math.max(0, Math.min(refs.currentIndex, questions.length - 1));
-    dockDraft.current_index = refs.currentIndex;
-    const question = questions[refs.currentIndex];
-    const multiple = questions.length > 1;
-    let answered = 0;
-    questions.forEach((item) => {
-      if (hasAnswer(item, answerFor(dockDraft, item))) answered += 1;
-    });
-    refs.progress.textContent = '已答 ' + answered + ' / ' + questions.length + ' 题';
-    // 收起摘要始终展示当前题与进度，长标题由 CSS 单行省略。
-    refs.headSummary.textContent = multiple
-      ? '第 ' + (refs.currentIndex + 1) + ' / ' + questions.length + ' 题 · 已答 ' + answered + ' / ' + questions.length
-      : '待回答 · ' + pendingTitle(refs.pending);
-    const collapsed = isDockCollapsed();
-    refs.collapseButton.setAttribute('aria-expanded', String(!collapsed));
-    refs.collapseButton.textContent = collapsed ? '展开' : '收起';
-    refs.progress.hidden = !multiple;
-    refs.nav.hidden = !multiple;
-    refs.prev.disabled = Boolean(busyAction) || refs.currentIndex <= 0;
-    refs.next.disabled = Boolean(busyAction) || refs.currentIndex >= questions.length - 1;
-
-    Array.from(refs.stepper.children || []).forEach((step, index) => {
-      const item = questions[index];
-      const isAnswered = Boolean(item && hasAnswer(item, answerFor(dockDraft, item)));
-      step.classList.toggle('is-answered', isAnswered);
-      step.classList.toggle('is-current', index === refs.currentIndex);
-      step.disabled = Boolean(busyAction);
-      if (index === refs.currentIndex) step.setAttribute('aria-current', 'step');
-      else step.removeAttribute('aria-current');
-      step.setAttribute('aria-label', '第 ' + (index + 1) + ' 题' + (isAnswered ? '，已答' : '，未答'));
-    });
-
-    if (refs.view) {
-      const selected = answerFor(dockDraft, question).selected;
-      refs.view.article.classList.toggle('is-required', question.required);
-      refs.view.optionRefs.forEach(({ element, option }) => {
-        const isSelected = selected.some((value) => value === option.value);
-        element.classList.toggle('is-selected', isSelected);
+    renderControllerBody(controller, false);
+    const view = refs.view;
+    if (view) {
+      const answer = answerFor(draft, question);
+      view.article?.classList?.toggle?.('is-required', question.required);
+      view.optionRefs.forEach(({ element, option }) => {
+        const isSelected = (answer.selected || []).some((value) => value === option.value);
+        element.classList?.toggle?.('is-selected', isSelected);
         element.setAttribute('aria-checked', String(isSelected));
       });
-      refs.view.editor.setAttribute('enterkeyhint', multiple && refs.currentIndex < questions.length - 1 ? 'next' : 'done');
+      const editor = view.editor;
+      if (editor) {
+        const nextValue = String(answer.other_text || '');
+        if (document.activeElement !== editor && String(editor.value || '') !== nextValue) editor.value = nextValue;
+        editor.setAttribute('enterkeyhint', questions.length > 1 && controller.currentIndex < questions.length - 1 ? 'next' : 'done');
+      }
     }
-
-    refs.submit.disabled = Boolean(busyAction);
-    refs.skip.disabled = Boolean(busyAction);
-    refs.submit.classList.toggle('is-loading', busyAction === 'submit');
-    refs.skip.classList.toggle('is-loading', busyAction === 'skip');
-    refs.submit.setAttribute('aria-busy', String(busyAction === 'submit'));
-    refs.skip.setAttribute('aria-busy', String(busyAction === 'skip'));
-    refs.submitLabel.textContent = busyAction === 'submit' ? '提交中…' : '提交并继续';
-    refs.skipLabel.textContent = busyAction === 'skip' ? '跳过中…' : '跳过';
+    let answered = 0;
+    questions.forEach((item) => { if (hasAnswer(item, answerFor(draft, item))) answered += 1; });
+    if (refs.progress) {
+      refs.progress.textContent = '已答 ' + answered + ' / ' + questions.length + ' 题';
+      refs.progress.hidden = questions.length <= 1;
+    }
+    if (refs.prev) refs.prev.disabled = busy || questions.length <= 1 || controller.currentIndex <= 0;
+    if (refs.next) refs.next.disabled = busy || questions.length <= 1 || controller.currentIndex >= questions.length - 1;
+    if (refs.submit) {
+      refs.submit.disabled = busy;
+      refs.submit.classList?.toggle?.('is-loading', controller.busyAction === 'submit');
+      refs.submit.setAttribute('aria-busy', String(controller.busyAction === 'submit'));
+    }
+    if (refs.skip) {
+      refs.skip.disabled = busy;
+      refs.skip.classList?.toggle?.('is-loading', controller.busyAction === 'skip');
+      refs.skip.setAttribute('aria-busy', String(controller.busyAction === 'skip'));
+    }
+    if (refs.submitLabel) refs.submitLabel.textContent = controller.busyAction === 'submit' ? '提交中…' : '提交并继续';
+    if (refs.skipLabel) refs.skipLabel.textContent = controller.busyAction === 'skip' ? '跳过中…' : '跳过';
   }
 
-  function toggleOption(index) {
+  function goToController(controller, index, focusEditor) {
     cancelAutoAdvance();
-    if (!dockDraft || !refs || !refs.view) return;
-    const question = refs.view.question;
-    const option = question.options[index];
+    if (!controller || controller.busyAction) return;
+    const questions = controller.questions;
+    if (!questions.length) return;
+    const nextIndex = Math.max(0, Math.min(Number(index) || 0, questions.length - 1));
+    clearControllerFeedback(controller);
+    if (nextIndex === controller.currentIndex) {
+      refreshController(controller);
+      if (focusEditor && controller.refs?.view?.editor) controller.refs.view.editor.focus?.();
+      return;
+    }
+    controller.currentIndex = nextIndex;
+    controller.draft.current_index = nextIndex;
+    drafts.set(draftKey(controller.questionId), controller.draft);
+    renderControllerBody(controller, true);
+    refreshController(controller);
+    if (focusEditor && controller.refs?.view?.editor) controller.refs.view.editor.focus?.();
+  }
+
+  function toggleOptionController(controller, index) {
+    cancelAutoAdvance();
+    if (!controller || controller.busyAction) return;
+    const question = controller.questions[controller.currentIndex];
+    const option = question?.options[index];
     if (!option) return;
-    drafts.set(dockQuestionId, dockDraft);
-    const answer = answerFor(dockDraft, question);
+    drafts.set(draftKey(controller.questionId), controller.draft);
+    const answer = answerFor(controller.draft, question);
     const exists = answer.selected.some((value) => value === option.value);
     if (question.kind === 'multiple') {
       answer.selected = exists ? answer.selected.filter((value) => value !== option.value) : answer.selected.concat([option.value]);
@@ -790,213 +988,589 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
       // 再次点击同一单选可取消，便于改为纯自定义回复。
       answer.selected = exists ? [] : [option.value];
     }
-    clearFeedback();
-    refreshState();
-
-    const questions = currentQuestions();
-    const fromIndex = refs.currentIndex;
-    // 仅新选中的非末题单选自动前进；多选、文本、取消选中与末题均留在原题。
-    if (!busyAction && dock && !dock.hidden && question.kind === 'single'
+    clearControllerFeedback(controller);
+    refreshController(controller);
+    const questions = controller.questions;
+    const fromIndex = controller.currentIndex;
+    if (!controller.busyAction && controller.cardActive !== false && question.kind === 'single'
       && !exists && answer.selected.length > 0
       && questions.length > 1 && fromIndex < questions.length - 1) {
       const targetIndex = fromIndex + 1;
-      const threadId = dockThreadId;
-      const questionId = dockQuestionId;
+      const key = controller.key;
+      const questionId = controller.questionId;
       autoAdvanceTimer = setTimeout(() => {
         autoAdvanceTimer = null;
-        const current = currentQuestion();
-        const currentAnswer = current && dockDraft ? answerFor(dockDraft, current) : null;
-        // 定时器触发前再次核验身份、页面状态与选中态，杜绝切会话或手动改题后的串题竞态。
-        if (busyAction || !dock || dock.hidden || !dockDraft
-          || dockQuestionId !== questionId || dockThreadId !== threadId
-          || refs.currentIndex !== fromIndex || !current || current.kind !== 'single'
+        const current = controller.questions[controller.currentIndex];
+        const currentAnswer = current ? answerFor(controller.draft, current) : null;
+        if (controller.busyAction || controller.cardActive === false || activeInline !== controller
+          || controller.questionId !== questionId || controller.key !== key
+          || controller.currentIndex !== fromIndex || !current || current.kind !== 'single'
           || !currentAnswer || currentAnswer.selected.length === 0) return;
-        goTo(targetIndex);
+        goToController(controller, targetIndex);
       }, autoAdvanceDelay());
     }
   }
 
-  function goTo(index, focusEditor) {
-    cancelAutoAdvance();
-    if (busyAction || !dockDraft) return;
-    const questions = currentQuestions();
-    if (!questions.length) return;
-    const nextIndex = Math.max(0, Math.min(Number(index) || 0, questions.length - 1));
-    clearFeedback();
-    if (nextIndex === refs.currentIndex) {
-      refreshState();
-      if (focusEditor && refs.view) refs.view.editor.focus();
-      return;
-    }
-    refs.currentIndex = nextIndex;
-    dockDraft.current_index = nextIndex;
-    drafts.set(dockQuestionId, dockDraft);
-    renderQuestionView();
-    refreshState();
-    if (focusEditor && refs.view) refs.view.editor.focus();
-  }
-
-  function buildSubmitPayload() {
+  function buildSubmitPayload(controller) {
     const answers = {};
-    currentQuestions().forEach((question) => {
-      const answer = answerFor(dockDraft, question);
-      // 按题目原始选项顺序输出原始值，展示标签与推荐徽标绝不进入契约。
+    controller.questions.forEach((question) => {
+      const answer = answerFor(controller.draft, question);
       const selected = question.options.filter((option) => answer.selected.some((value) => value === option.value))
         .map((option) => option.value);
       answers[question.id] = { selected, other_text: String(answer.other_text || '').trim() };
     });
-    return {
-      question_id: refs.pendingId,
-      action: 'submit',
-      answers,
-      note: '',
-    };
+    return { question_id: controller.pendingId, action: 'submit', answers, note: '' };
   }
 
-  function buildSkipPayload() {
-    return { question_id: refs.pendingId, action: 'skip', answers: {}, note: '' };
+  function buildSkipPayload(controller) {
+    return { question_id: controller.pendingId, action: 'skip', answers: {}, note: '' };
   }
 
-  function submitQuestion() {
+  async function performControllerAction(action, controller, payload) {
     cancelAutoAdvance();
-    if (busyAction || !dockDraft || dock.hidden) return;
-    const questions = currentQuestions();
-    const requiredQuestions = questions.filter((question) => question.required);
-    const validationQuestions = requiredQuestions.length ? requiredQuestions : questions;
-    const hasRequiredAnswer = validationQuestions.some((question) => hasAnswer(question, answerFor(dockDraft, question)));
-    if (!hasRequiredAnswer) {
-      const current = questions[refs.currentIndex];
-      const target = validationQuestions.includes(current) ? refs.currentIndex : questions.indexOf(validationQuestions[0]);
-      goTo(target, true);
-      showFeedback('请先选择至少一个选项或填写自定义回复', false);
-      return;
-    }
-    const payload = buildSubmitPayload();
-    const key = dockQuestionId;
-    const threadId = dockThreadId;
-    return performAction('submit', threadId, payload, key);
-  }
-
-  function skipQuestion() {
-    cancelAutoAdvance();
-    if (busyAction || !dockDraft || dock.hidden) return;
-    const payload = buildSkipPayload();
-    return performAction('skip', dockThreadId, payload, dockQuestionId);
-  }
-
-  async function performAction(action, threadId, payload, key) {
-    cancelAutoAdvance();
-    busyAction = action;
-    clearFeedback();
-    refreshState();
+    controller.busyAction = action;
+    clearControllerFeedback(controller);
+    refreshController(controller);
     try {
-      if (typeof hooks[action === 'submit' ? 'onSubmit' : 'onSkip'] !== 'function') {
-        throw new Error('回调尚未配置');
-      }
-      const result = action === 'submit' ? hooks.onSubmit(threadId, payload) : hooks.onSkip(threadId, payload);
-      await result;
+      const handler = hooks[action === 'submit' ? 'onSubmit' : 'onSkip'];
+      if (typeof handler !== 'function') throw new Error('回调尚未配置');
+      await handler(controller.threadId, payload);
     } catch (error) {
-      // 失败只回滚按钮状态，不清空、不重建草稿。
-      busyAction = '';
-      refreshState();
+      controller.busyAction = '';
+      refreshController(controller);
       const reason = error && error.message ? String(error.message) : '';
       const message = (action === 'submit' ? '提交失败，请稍后重试' : '跳过失败，请稍后重试')
         + (reason ? '：' + reason : '') + '；你的选择与输入已保留。';
-      if (dockQuestionId === key && dockThreadId === threadId && !dock.hidden) showFeedback(message, true);
+      showControllerFeedback(controller, message, true);
       showToast(message, 'err');
       return;
     }
-    busyAction = '';
+    controller.busyAction = '';
+    const key = draftKey(controller.questionId);
     drafts.delete(key);
-    // 提交或跳过成功后清理该题手动收起记忆，后续同 id 新提问仍默认展开。
     collapsedQuestions.delete(key);
-    if (dockQuestionId === key && dockThreadId === threadId) {
-      setDockCollapsed(false);
-      dockDraft = null;
-      renderedSignature = '';
-      dock.hidden = true;
+    if (activeInline === controller) activeInline = null;
+    controller.cardActive = false;
+    inlineControllers.delete(controller.key);
+    const pending = controller.pending;
+    const actionKind = action === 'skip' ? 'skip' : 'answer';
+    if (typeof finalizeAnsweredQuestionUI === 'function') {
+      try { finalizeAnsweredQuestionUI(controller.threadId, pending, actionKind, action === 'submit' ? payload : { answers: {}, note: '' }); } catch (_) {}
     } else {
-      refreshState();
+      if (currentPending && pendingRawId(currentPending) === String(controller.pendingId)) {
+        currentPending = null;
+        currentQuestionId = '';
+        updateLocatorDom(false, 0, '');
+      }
+    }
+    if (typeof syncComposerActions === 'function') {
+      try { syncComposerActions(); } catch (_) {}
+    }
+    refreshLocator();
+  }
+
+  function submitQuestionController(controller) {
+    cancelAutoAdvance();
+    if (!controller || controller.busyAction) return;
+    const questions = controller.questions;
+    const requiredQuestions = questions.filter((question) => question.required);
+    const validationQuestions = requiredQuestions.length ? requiredQuestions : questions;
+    const hasRequiredAnswer = validationQuestions.some((question) => hasAnswer(question, answerFor(controller.draft, question)));
+    if (!hasRequiredAnswer) {
+      const current = questions[controller.currentIndex];
+      const target = validationQuestions.includes(current) ? controller.currentIndex : questions.indexOf(validationQuestions[0]);
+      goToController(controller, target, true);
+      showControllerFeedback(controller, '请先选择至少一个选项或填写自定义回复', false);
+      return;
+    }
+    return performControllerAction('submit', controller, buildSubmitPayload(controller));
+  }
+
+  function skipQuestionController(controller) {
+    cancelAutoAdvance();
+    if (!controller || controller.busyAction) return;
+    return performControllerAction('skip', controller, buildSkipPayload(controller));
+  }
+
+  function openSubagentFromController(controller, button) {
+    const runId = button?.getAttribute?.('data-jump-subagent') || '';
+    const open = resolveOpenSubagent();
+    if (open && runId) {
+      try { open(runId); } catch (_) { showToast('打开子代理详情失败'); }
+    } else if (!open) {
+      showToast('当前环境暂不支持查看子代理详情');
+    }
+  }
+
+  function setInlineCollapsed(controller, collapsed) {
+    if (!controller) return;
+    const next = Boolean(collapsed);
+    if (next) cancelAutoAdvance();
+    const key = draftKey(controller.questionId);
+    if (next) collapsedQuestions.add(key);
+    else collapsedQuestions.delete(key);
+    if (controller.refs?.card) controller.refs.card.classList?.toggle?.('is-collapsed', next);
+    refreshController(controller);
+    scheduleLocatorVisibilitySync();
+  }
+
+  function expandInlineQuestion(questionId) {
+    const key = draftKey(questionId);
+    const had = collapsedQuestions.delete(key);
+    const target = String(questionId ?? '');
+    let expanded = had;
+    for (const controller of inlineControllers.values()) {
+      if (String(controller.questionId) !== target) continue;
+      controller.refs?.card?.classList?.remove?.('is-collapsed');
+      refreshController(controller);
+      expanded = true;
+    }
+    const card = findInlineCard(questionId);
+    if (card) {
+      card.classList?.remove?.('is-collapsed');
+      expanded = true;
+    }
+    return expanded;
+  }
+
+  function bindControllerCard(card, controller) {
+    if (!card || card._iqBound) return;
+    card._iqBound = true;
+    if (typeof card.addEventListener !== 'function') return;
+    card.addEventListener('click', (event) => {
+      const target = event.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const actionBtn = target.closest('[data-action]');
+      if (actionBtn && card.contains?.(actionBtn)) {
+        const action = actionBtn.getAttribute('data-action');
+        if (action === 'toggle-inline-collapse') {
+          setInlineCollapsed(controller, !collapsedQuestions.has(draftKey(controller.questionId)));
+          return;
+        }
+        if (action === 'prev') goToController(controller, controller.currentIndex - 1);
+        else if (action === 'next') goToController(controller, controller.currentIndex + 1);
+        else if (action === 'skip') skipQuestionController(controller);
+        else if (action === 'submit') submitQuestionController(controller);
+        return;
+      }
+      const headEl = target.closest('.iq-inline-head');
+      if (headEl && card.contains?.(headEl) && collapsedQuestions.has(draftKey(controller.questionId))) {
+        setInlineCollapsed(controller, false);
+        return;
+      }
+      const stepBtn = target.closest('[data-step]');
+      if (stepBtn && card.contains?.(stepBtn)) { goToController(controller, Number(stepBtn.getAttribute('data-step')) || 0); return; }
+      const optionBtn = target.closest('[data-option-index]');
+      if (optionBtn && card.contains?.(optionBtn)) { toggleOptionController(controller, Number(optionBtn.getAttribute('data-option-index')) || 0); return; }
+      const jumpBtn = target.closest('[data-jump-subagent]');
+      if (jumpBtn && card.contains?.(jumpBtn)) openSubagentFromController(controller, jumpBtn);
+    });
+    card.addEventListener('input', (event) => {
+      const target = event.target;
+      if (!target || !target.classList?.contains?.('iq-editor')) return;
+      cancelAutoAdvance();
+      const question = controller.questions[controller.currentIndex];
+      if (!question) return;
+      const answer = answerFor(controller.draft, question);
+      answer.other_text = String(target.value || '');
+      drafts.set(draftKey(controller.questionId), controller.draft);
+      clearControllerFeedback(controller);
+      refreshController(controller);
+    });
+    card.addEventListener('focusin', (event) => {
+      if (event.target?.classList?.contains?.('iq-editor')) cancelAutoAdvance();
+      activeInline = controller;
+      controller.cardActive = true;
+    });
+  }
+
+  function rebuildControllerDom(controller, pending, msg) {
+    const html = renderInlinePendingQuestionCard(pending, msg);
+    if (!html) return false;
+    const holder = document.createElement('template');
+    holder.innerHTML = html;
+    const fresh = holder.content?.firstElementChild;
+    if (!fresh) return false;
+    controller.refs.card.innerHTML = fresh.innerHTML;
+    controller.refs = readControllerRefs(controller.refs.card);
+    bindViewFromDom(controller);
+    return true;
+  }
+
+  function mountInlinePendingCard(card, pending, msg, threadId) {
+    if (!card || !pending) return null;
+    const questions = normalizeQuestions(pending);
+    if (!questions.length) return null;
+    const id = pendingRawId(pending);
+    const key = controllerKey(threadId, id);
+    const attached = card._iqController && String(card._iqController.questionId) === id ? card._iqController : null;
+    let controller = inlineControllers.get(key) || attached;
+    if (controller && controller.key !== key) {
+      inlineControllers.delete(controller.key);
+      controller.key = key;
+      controller.threadId = threadId;
+      inlineControllers.set(key, controller);
+    }
+    if (!controller) {
+      const draft = ensureDraft(threadId, id, questions);
+      controller = {
+        key,
+        questionId: id,
+        pendingId: pending.id ?? pending.question_id ?? '',
+        threadId,
+        pending,
+        questions,
+        draft,
+        currentIndex: Math.max(0, Math.min(Number(draft.current_index) || 0, questions.length - 1)),
+        signature: questionsSignature(questions),
+        busyAction: '',
+        cardActive: true,
+        refs: readControllerRefs(card),
+      };
+      controller.refs.card = card;
+      inlineControllers.set(key, controller);
+      card._iqController = controller;
+      card._iqPid = id;
+      bindViewFromDom(controller);
+      bindControllerCard(card, controller);
+    } else {
+      const previousCard = controller.refs?.card;
+      controller.threadId = threadId;
+      controller.pending = pending;
+      controller.pendingId = pending.id ?? pending.question_id ?? '';
+      controller.cardActive = true;
+      if (previousCard !== card) {
+        controller.refs = readControllerRefs(card);
+        controller.refs.card = card;
+        card._iqBound = false;
+        card._iqController = controller;
+        card._iqPid = id;
+      }
+      const nextSignature = questionsSignature(questions);
+      const draft = ensureDraft(threadId, id, questions);
+      controller.draft = draft;
+      controller.questions = questions;
+      controller.currentIndex = Math.max(0, Math.min(Number(draft.current_index ?? controller.currentIndex) || 0, questions.length - 1));
+      if (controller.signature !== nextSignature || !controller.refs.body || !controller.refs.view) {
+        controller.signature = nextSignature;
+        rebuildControllerDom(controller, pending, msg);
+      }
+      bindViewFromDom(controller);
+      bindControllerCard(card, controller);
+    }
+    activeInline = controller;
+    refreshController(controller);
+    scheduleLocatorVisibilitySync();
+    return controller;
+  }
+
+  function findInlineCard(questionId) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
+    const target = String(questionId ?? '');
+    for (const card of document.querySelectorAll('.inline-question-card.is-pending')) {
+      const value = String(card?.dataset?.inlineQuestionId ?? card?.getAttribute?.('data-inline-question-id') ?? '');
+      if (value === target) return card;
+    }
+    return null;
+  }
+
+  function mountOrSyncInlineQuestionDom(root, msg, pending) {
+    if (!root) return;
+    let targetPending = pending && typeof pending === 'object' ? pending : null;
+    if (!targetPending && typeof inlinePendingQuestionForMessage === 'function') {
+      try { targetPending = inlinePendingQuestionForMessage(msg); } catch (_) {}
+    }
+    if (!targetPending) targetPending = currentPending;
+    if (!targetPending) return;
+    const cards = [];
+    if (root.classList?.contains?.('inline-question-card')) cards.push(root);
+    if (typeof root.querySelectorAll === 'function') {
+      for (const card of root.querySelectorAll('.inline-question-card.is-pending')) if (!cards.includes(card)) cards.push(card);
+    }
+    const threadId = currentThreadId || resolveThreadId(currentThread) || '';
+    const targetId = pendingRawId(targetPending);
+    for (const card of cards) {
+      const cardId = String(card?.dataset?.inlineQuestionId ?? card?.getAttribute?.('data-inline-question-id') ?? targetId);
+      if (targetId && cardId && cardId !== targetId) continue;
+      mountInlinePendingCard(card, targetPending, msg, threadId);
+    }
+  }
+
+  function isInlineCardVisible(questionId) {
+    const card = findInlineCard(questionId);
+    if (!card) return false;
+    const rect = typeof card.getBoundingClientRect === 'function' ? card.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    if (typeof card.closest === 'function') {
+      const details = card.closest('details');
+      if (details && !details.open) return false;
+    }
+    let viewTop = 0;
+    let viewBottom = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : Infinity;
+    const scroller = (typeof document.getElementById === 'function' ? document.getElementById('chatScroll') : null)
+      || (typeof document.querySelector === 'function' ? document.querySelector('#chatScroll') : null);
+    if (scroller && typeof scroller.getBoundingClientRect === 'function') {
+      const scrollerRect = scroller.getBoundingClientRect();
+      if (scrollerRect && scrollerRect.height > 0) {
+        viewTop = Math.max(viewTop, scrollerRect.top);
+        viewBottom = Math.min(viewBottom, scrollerRect.bottom);
+      }
+    }
+    return rect.bottom > viewTop + 4 && rect.top < viewBottom - 4;
+  }
+
+  function ensureLocatorDock() {
+    if (dock && dockRefs) return dock;
+    if (typeof document.createElement !== 'function') return null;
+    const probe = makeElement('section', 'iq-dock iq-locator');
+    if (!probe || typeof probe.appendChild !== 'function' || typeof probe.setAttribute !== 'function') return null;
+    dock = probe;
+    dock.id = 'questionDock';
+    dock.hidden = true;
+    dock.setAttribute('role', 'region');
+    dock.setAttribute('aria-label', '待回答提问定位');
+    const text = makeElement('div', 'iq-locator-text');
+    const dot = makeElement('span', 'iq-locator-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    const label = makeElement('span', 'iq-locator-label', '待你回答');
+    const title = makeElement('span', 'iq-locator-title');
+    text.appendChild(dot);
+    text.appendChild(label);
+    text.appendChild(title);
+    const button = makeElement('button', 'iq-locator-btn', '定位到问题 ↑');
+    button.type = 'button';
+    button.setAttribute('data-action', 'locate-question');
+    button.addEventListener('click', () => {
+      const pending = currentPending;
+      if (!pending) return;
+      const id = pendingRawId(pending);
+      if (typeof locateInlineQuestion === 'function') {
+        try { if (locateInlineQuestion(id, { focus: true, pending })) return; } catch (_) {}
+      }
+      const card = findInlineCard(id);
+      if (!card) return;
+      if (typeof card.closest === 'function') {
+        let details = card.closest('details');
+        while (details) {
+          details.open = true;
+          details.setAttribute?.('open', '');
+          details = details.parentElement ? details.parentElement.closest?.('details') : null;
+        }
+      }
+      expandInlineQuestion(id);
+      try {
+        const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+      } catch (_) {}
+      const control = typeof card.querySelector === 'function'
+        ? card.querySelector('button.iq-option:not(:disabled), .iq-editor:not(:disabled), button[data-action="submit"]:not(:disabled), button:not(:disabled)')
+        : null;
+      try { control?.focus?.({ preventScroll: true }); } catch (_) { try { control?.focus?.(); } catch (_) {} }
+    });
+    dock.appendChild(text);
+    dock.appendChild(button);
+    dockRefs = { label, title, button };
+    return dock;
+  }
+
+  function mountDock(hostEl) {
+    if (!dock) return;
+    let host = hostEl;
+    if (host && host.classList && host.classList.contains('composer-island')) host = host.parentNode;
+    if (!host) host = typeof document.querySelector === 'function' ? document.querySelector('.composer-inner') : null;
+    if (!host || typeof host.appendChild !== 'function') return;
+    const island = typeof host.querySelector === 'function' ? host.querySelector('.composer-island') : null;
+    // 已处于正确位置时绝不移动节点，避免重复同步打断输入焦点。
+    if (dock.parentNode === host && ((island && dock.nextSibling === island) || (!island && host.lastChild === dock))) return;
+    if (island && typeof host.insertBefore === 'function') host.insertBefore(dock, island);
+    else host.appendChild(dock);
+  }
+
+  function updateLocatorDom(show, count, title) {
+    const hidden = !show;
+    if (dock && dock.hidden !== hidden) dock.hidden = hidden;
+    if (!dockRefs) return;
+    const countText = '待你回答（' + Math.max(0, Number(count) || 0) + ' 题）';
+    if (dockRefs.label && dockRefs.label.textContent !== countText) dockRefs.label.textContent = countText;
+    const titleText = String(title || '');
+    if (dockRefs.title && dockRefs.title.textContent !== titleText) dockRefs.title.textContent = titleText;
+  }
+
+  let locatorShown = false;
+  let locatorCount = 0;
+  let locatorTitle = '';
+  let viewportBound = false;
+  let visibilityFrame = 0;
+  const boundScrollers = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+  function scheduleLocatorVisibilitySync() {
+    if (typeof window === 'undefined') return;
+    bindViewportWatchers();
+    if (visibilityFrame) return;
+    const raf = typeof window.requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame.bind(window)
+      : (fn) => setTimeout(fn, 16);
+    visibilityFrame = raf(() => {
+      visibilityFrame = 0;
+      syncLocatorVisibility(false);
+    });
+  }
+
+  function bindViewportWatchers() {
+    if (viewportBound) return;
+    viewportBound = true;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const handler = () => {
+      if (!currentPending) return;
+      scheduleLocatorVisibilitySync();
+    };
+    window.addEventListener('scroll', handler, { passive: true, capture: true });
+    window.addEventListener('resize', handler, { passive: true });
+    const scroller = typeof document.getElementById === 'function' ? document.getElementById('chatScroll') : null;
+    if (scroller && typeof scroller.addEventListener === 'function' && (!boundScrollers || !boundScrollers.has(scroller))) {
+      if (boundScrollers) boundScrollers.add(scroller);
+      scroller.addEventListener('scroll', handler, { passive: true });
+    }
+  }
+
+  function syncLocatorVisibility(force = false) {
+    if (!currentPending) {
+      if (force || locatorShown) { locatorShown = false; locatorCount = 0; locatorTitle = ''; updateLocatorDom(false, 0, ''); }
+      return;
+    }
+    const questions = normalizeQuestions(currentPending);
+    if (!questions.length) {
+      if (force || locatorShown) { locatorShown = false; updateLocatorDom(false, 0, ''); }
+      return;
+    }
+    const title = pendingTitle(currentPending);
+    const visible = isInlineCardVisible(pendingRawId(currentPending));
+    const show = !visible;
+    // 仅当显隐、题数或标题真正变化时才写 DOM，避免滚动观察回调反复触发死循环。
+    if (!force && show === locatorShown && questions.length === locatorCount && title === locatorTitle) return;
+    locatorShown = show;
+    locatorCount = questions.length;
+    locatorTitle = title;
+    updateLocatorDom(show, questions.length, title);
+  }
+
+  function refreshLocator() {
+    if (typeof window !== 'undefined') bindViewportWatchers();
+    syncLocatorVisibility(true);
+  }
+
+  const locallyAutoLocated = new Set();
+  function localAutoLocateKey(threadId, pending) {
+    const firstQuestion = Array.isArray(pending?.questions) ? pending.questions[0] : null;
+    const text = String(firstQuestion?.question || firstQuestion?.title || firstQuestion?.prompt || firstQuestion?.label || pending?.question || '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    return [threadId || '', pending?.id ?? '', pending?.question_id ?? '', pending?.tool_id ?? '', pending?.message_id ?? '', text].join('\0');
+  }
+  function localAutoLocate(pending, threadId) {
+    const key = localAutoLocateKey(threadId, pending);
+    if (locallyAutoLocated.has(key)) return;
+    const attempt = () => {
+      if (!currentPending || localAutoLocateKey(currentThreadId || threadId, currentPending) !== key) return;
+      const card = findInlineCard(pending.id ?? pending.question_id ?? '');
+      if (!card) return;
+      if (typeof card.closest === 'function') {
+        let details = card.closest('details');
+        while (details) {
+          details.open = true;
+          details.setAttribute?.('open', '');
+          details = details.parentElement ? details.parentElement.closest?.('details') : null;
+        }
+      }
+      let located = false;
+      try {
+        const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (typeof card.scrollIntoView === 'function') {
+          card.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+          located = true;
+        }
+      } catch (_) {}
+      // 只有真实卡片完成滚动后才记账，未渲染时保留后续自动定位机会。
+      if (located && currentPending && localAutoLocateKey(currentThreadId || threadId, currentPending) === key) locallyAutoLocated.add(key);
+      scheduleLocatorVisibilitySync();
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => setTimeout(attempt, 0));
+    } else {
+      setTimeout(attempt, 0);
     }
   }
 
   function sync(thread, hostEl) {
     const pending = thread && typeof thread === 'object' ? thread.pending_question : null;
     const threadId = resolveThreadId(thread);
+    const previousThreadId = currentThreadId;
     const hasThreadContext = Boolean(thread && typeof thread === 'object') || Boolean(threadId);
+    currentThread = thread && typeof thread === 'object' ? thread : null;
+    currentThreadId = threadId;
     if (!pending) {
       cancelAutoAdvance();
-      // 无待回答提问时不急着建 DOM，兼容极简 DOM 桩并避免无意义节点分配。
-      if (dockQuestionId) {
-        if (hasThreadContext) drafts.delete(dockQuestionId);
-        collapsedQuestions.delete(dockQuestionId);
-        setDockCollapsed(false);
+      if (currentQuestionId) {
+        const key = draftKey(currentQuestionId);
+        if (hasThreadContext) drafts.delete(key);
+        collapsedQuestions.delete(key);
+        const controller = inlineControllers.get(controllerKey(currentThreadId, currentQuestionId));
+        if (controller) controller.cardActive = false;
       }
-      dockDraft = null;
-      renderedSignature = '';
-      if (refs && refs.origin) refs.origin.root.hidden = true;
+      currentPending = null;
+      currentQuestionId = '';
+      locatorShown = false;
+      locatorCount = 0;
+      locatorTitle = '';
       if (dock) dock.hidden = true;
       return dock;
     }
-    if (!ensureDock()) return null;
+    if (!ensureLocatorDock()) return null;
     mountDock(hostEl);
-
     const questions = normalizeQuestions(pending);
     const questionId = pendingRawId(pending);
-    const key = draftKey(questionId);
-    if (dockQuestionId && (dockQuestionId !== key || (dockThreadId && threadId && dockThreadId !== threadId))) {
-      drafts.delete(dockQuestionId);
+    const resolvedThreadId = threadId || hooks.getActiveThreadId?.() || '';
+    const questionChanged = Boolean(currentQuestionId && currentQuestionId !== questionId);
+    const threadChanged = Boolean(previousThreadId && resolvedThreadId && previousThreadId !== resolvedThreadId);
+    if (questionChanged || threadChanged) {
+      cancelAutoAdvance();
+      if (currentQuestionId) {
+        drafts.delete(draftKey(currentQuestionId));
+        collapsedQuestions.delete(draftKey(currentQuestionId));
+        if (questionChanged) {
+          const stale = inlineControllers.get(controllerKey(previousThreadId || resolvedThreadId, currentQuestionId));
+          if (stale) { stale.cardActive = false; inlineControllers.delete(stale.key); }
+        }
+      }
     }
     if (!questions.length) {
       cancelAutoAdvance();
-      collapsedQuestions.delete(dockQuestionId);
-      setDockCollapsed(false);
-      dockDraft = null;
-      renderedSignature = '';
-      if (refs.origin) refs.origin.root.hidden = true;
-      dock.hidden = true;
+      currentPending = null;
+      currentQuestionId = '';
+      locatorShown = false;
+      updateLocatorDom(false, 0, '');
       return dock;
     }
-
-    const draft = ensureDraft(threadId, questionId, questions);
-    const activeQuestionIds = new Set(questions.map((question) => String(question.id)));
-    Object.keys(draft.answers).forEach((id) => {
-      if (!activeQuestionIds.has(id)) delete draft.answers[id];
-    });
-    const identityChanged = dockQuestionId !== key || Boolean(dockThreadId && threadId && dockThreadId !== threadId);
-    if (identityChanged) {
-      cancelAutoAdvance();
-      // 新提问或切会话恢复默认展开，并清理前后身份的收起记忆。
-      collapsedQuestions.delete(dockQuestionId);
-      collapsedQuestions.delete(key);
-    }
-    const signature = questionsSignature(questions);
-    dockThreadId = threadId;
-    dockQuestionId = key;
-    if (identityChanged) setDockCollapsed(false);
-    dockDraft = draft;
-    refs.pending = pending;
-    refs.pendingId = questionId;
-    refs.questions = questions;
-    // 来源条在结构重建与轻量更新两条路径上都保持与最新提问一致。
-    syncSubagentOrigin(pending);
-    refs.currentIndex = Math.max(0, Math.min(Number(draft.current_index) || 0, questions.length - 1));
-
-    if (identityChanged || renderedSignature !== signature) {
-      // 结构变化时只重建题目区域，并尽力恢复正在输入的光标。
-      questions.forEach((question) => {
-        const answer = answerFor(draft, question);
-        answer.selected = answer.selected.filter((value) => question.options.some((option) => option.value === value));
-      });
-      renderStructure(!identityChanged);
+    currentPending = pending;
+    currentQuestionId = questionId;
+    ensureDraft(resolvedThreadId, questionId, questions);
+    // 已渲染的内联卡片同步最新提问状态，不重建活跃输入节点。
+    const existingCard = findInlineCard(questionId);
+    if (existingCard) mountInlinePendingCard(existingCard, pending, null, resolvedThreadId);
+    locatorCount = questions.length;
+    locatorTitle = pendingTitle(pending);
+    syncLocatorVisibility(true);
+    const scheduleLocatorRun = () => {
+      if (typeof scheduleAutoLocatePendingQuestion === 'function') {
+        try { scheduleAutoLocatePendingQuestion(resolvedThreadId, pending); } catch (_) { localAutoLocate(pending, resolvedThreadId); }
+      } else {
+        localAutoLocate(pending, resolvedThreadId);
+      }
+      scheduleLocatorVisibilitySync();
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => setTimeout(scheduleLocatorRun, 0));
     } else {
-      // 心跳与流式刷新走轻量更新，不替换输入节点、不重写输入值。
-      refs.headTitle.textContent = pendingTitle(pending);
-      refs.dockHint.textContent = pending.mode === 'live' ? '原轮等待中 · 提交后直接继续'
-        : pending.mode === 'followup' ? '等待回复 · 提交后自动续聊' : '选择后继续';
-      refreshState();
+      setTimeout(scheduleLocatorRun, 0);
     }
-    dock.hidden = false;
     return dock;
   }
 
@@ -1005,11 +1579,15 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     const key = draftKey(questionId);
     const existed = drafts.delete(key);
     collapsedQuestions.delete(key);
-    if (dockQuestionId === key) setDockCollapsed(false);
-    if (dockQuestionId === key && dockDraft && refs) {
-      // 当前题立即显示空白态，但草稿映射保持删除；下次用户操作再重新建立。
-      dockDraft = createDraft(dockThreadId, refs.pendingId, refs.questions);
-      renderStructure(false);
+    const controller = inlineControllers.get(controllerKey(currentThreadId, questionId));
+    if (controller) {
+      controller.draft = createDraft(controller.threadId, controller.pendingId, controller.questions);
+      controller.index = 0;
+      controller.currentIndex = 0;
+      refreshController(controller);
+    } else if (currentPending && pendingRawId(currentPending) === String(questionId)) {
+      const questions = normalizeQuestions(currentPending);
+      ensureDraft(currentThreadId, questionId, questions);
     }
     return existed;
   }
@@ -1028,6 +1606,65 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     return '<span class="iq-status-pill' + extra + '"><span class="iq-status-dot" aria-hidden="true"></span>待回答</span>';
   }
 
+  function getPendingQuestionForMessage(msg, index, thread) {
+    if (!msg) return null;
+    const sourceThread = thread && typeof thread === 'object' ? thread
+      : (typeof state !== 'undefined' && state.activeThread ? state.activeThread : currentThread);
+    const pending = sourceThread && typeof sourceThread.pending_question === 'object' ? sourceThread.pending_question : null;
+    if (!pending) return null;
+    const msgId = String(msg.id ?? '');
+    if (pending.message_id != null && String(pending.message_id) === msgId) return pending;
+    if (pending.message_id != null && typeof state !== 'undefined' && Array.isArray(state.messages)) {
+      if (state.messages.some((item) => item?.role === 'assistant' && String(item.id) === String(pending.message_id))) return null;
+    }
+    if (typeof state !== 'undefined' && Array.isArray(state.messages)) {
+      let msgIndex = Number.isInteger(index) ? index : state.messages.indexOf(msg);
+      let lastAssistant = -1;
+      state.messages.forEach((item, i) => { if (item?.role === 'assistant') lastAssistant = i; });
+      if (msgIndex < 0 && state.messages.at(-1) === msg) msgIndex = state.messages.length - 1;
+      return msgIndex >= 0 && msgIndex === lastAssistant ? pending : null;
+    }
+    return null;
+  }
+
+  function activeInlineController() {
+    if (activeInline && activeInline.refs?.card && activeInline.cardActive !== false && inlineControllers.has(activeInline.key)) return activeInline;
+    const focused = typeof document !== 'undefined' ? document.activeElement : null;
+    if (focused) {
+      for (const controller of inlineControllers.values()) {
+        if (controller.cardActive !== false && controller.refs?.card?.contains?.(focused)) return controller;
+      }
+    }
+    return activeInline && activeInline.cardActive !== false ? activeInline : null;
+  }
+
+  function handleKeydown(event) {
+    if (!event || event.defaultPrevented) return;
+    const controller = activeInlineController();
+    if (!controller || controller.busyAction || !controller.refs?.view) return;
+    const card = controller.refs.card;
+    if (!card || card.hidden) return;
+    if (isComposing(event)) return;
+    const target = event.target;
+    const editor = controller.refs.view.editor;
+    if (target === editor && event.key === 'Enter' && editor.tagName === 'INPUT' && !event.shiftKey) {
+      event.preventDefault();
+      const questions = controller.questions;
+      if (questions.length > 1 && controller.currentIndex < questions.length - 1) goToController(controller, controller.currentIndex + 1, true);
+      else submitQuestionController(controller);
+      return;
+    }
+    if (target && typeof target.closest === 'function' && target.closest('input, textarea, select, [contenteditable]')) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
+    if (/^[1-9]$/.test(String(event.key || ''))) {
+      const index = Number(event.key) - 1;
+      if (controller.refs.view.question.options[index]) {
+        event.preventDefault();
+        toggleOptionController(controller, index);
+      }
+    }
+  }
+
   function configure(nextHooks) {
     if (nextHooks && typeof nextHooks === 'object') {
       ['onSubmit', 'onSkip', 'onToast', 'getActiveThreadId'].forEach((name) => {
@@ -1037,30 +1674,6 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     return api;
   }
 
-  // 桌面数字快捷键与自定义输入框回车；所有输入法合成都先于拦截判断放行。
-  function handleKeydown(event) {
-    if (!dock || dock.hidden || busyAction || !refs || !refs.view || !event || event.defaultPrevented) return;
-    if (isComposing(event)) return;
-    const target = event.target;
-    const editor = refs.view.editor;
-    if (target === editor && event.key === 'Enter' && editor.tagName === 'INPUT' && !event.shiftKey) {
-      event.preventDefault();
-      const questions = currentQuestions();
-      if (questions.length > 1 && refs.currentIndex < questions.length - 1) goTo(refs.currentIndex + 1, true);
-      else submitQuestion();
-      return;
-    }
-    if (target && typeof target.closest === 'function' && target.closest('input, textarea, select, [contenteditable]')) return;
-    if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
-    if (/^[1-9]$/.test(String(event.key || ''))) {
-      const index = Number(event.key) - 1;
-      if (refs.view.question.options[index]) {
-        event.preventDefault();
-        toggleOption(index);
-      }
-    }
-  }
-
   const api = {
     configure,
     isAwaitingInput,
@@ -1068,6 +1681,12 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
     sync,
     clearDraft,
     getDraft,
+    getPendingQuestionForMessage,
+    renderInlinePendingQuestionCard,
+    renderInlineAnsweredQuestionCard,
+    mountOrSyncInlineQuestionDom,
+    expandInlineQuestion,
+    refreshLocator,
     __interactiveQuestionsReady: true,
   };
   injectStyle();

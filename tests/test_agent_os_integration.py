@@ -134,11 +134,11 @@ def test_explicit_memory_capture_and_secret_guard(tmp_path):
     assert len(rows) == 1 and '回复要简短' in rows[0]['content']
     # 疑似凭据（明文密码 / API Key）被硬护栏拒绝，绝不写入长期记忆。
     secret_captured = capture_explicit_memories(
-        db, '记住：我的密码=abc12345678\n记住：密钥 ' + 'sk-' + 'abcdefghijklmnop1234',
+        db, '记住：密码=' + 'demo-placeholder\n记住：密钥 sk-' + 'abcdefghijklmnop1234',
         thread_id=thread['id'], space_id=space_id, workspace_dir='')
     assert secret_captured == []
     assert len(db.list_user_memories()) == 1
-    assert not any('密码' in row['content'] or 'sk-' in row['content']
+    assert not any('密码' in row['content'] or ('sk-' + 'abcdefghijklmnop1234') in row['content']
                    for row in db.list_user_memories(enabled_only=False))
     db.close()
 
@@ -248,7 +248,7 @@ def test_im_action_gate_injection_and_fallback(tmp_path):
     db.close()
 
 
-def test_im_approve_reject_and_chinese_commands(tmp_path):
+def test_im_approve_reject_and_plain_chinese_text(tmp_path):
     db = HubDatabase(tmp_path / 'im.db')
     runner = FakeRunner()
     manager = _make_manager(db, runner)
@@ -267,15 +267,15 @@ def test_im_approve_reject_and_chinese_commands(tmp_path):
     assert '已拒绝' in _last_reply(manager) and rec2['short_code'] in _last_reply(manager)
     stored2 = db.get_action_approval(rec2['id'])
     assert stored2['status'] == 'rejected' and stored2['decision_note'] == '先不要'
-    # 中文动词式：批准 / 拒绝。
+    # 中文动词按开源 IM 契约作为普通消息处理，审批仅接受 /approve 与 /reject。
     rec3 = gate.request_approval('send_email', '中文指令', payload={'to': 'a@b.c'})
     run(manager.handle_inbound_message(_inbound(f"批准 {rec3['short_code']}", 'm3')))
-    assert '已批准' in _last_reply(manager)
-    assert db.get_action_approval(rec3['id'])['status'] == 'approved'
+    assert runner.start_calls[-1][1] == f"批准 {rec3['short_code']}"
+    assert db.get_action_approval(rec3['id'])['status'] == 'pending'
     rec4 = gate.request_approval('send_email', '中文拒绝', payload={'to': 'a@b.c'})
     run(manager.handle_inbound_message(_inbound(f"拒绝 {rec4['short_code']} 风险太高", 'm4')))
-    assert '已拒绝' in _last_reply(manager)
-    assert db.get_action_approval(rec4['id'])['status'] == 'rejected'
+    assert runner.start_calls[-1][1] == f"拒绝 {rec4['short_code']} 风险太高"
+    assert db.get_action_approval(rec4['id'])['status'] == 'pending'
     db.close()
 
 
@@ -305,7 +305,7 @@ def test_im_help_text_lists_approval_commands(tmp_path):
     run(manager.handle_inbound_message(_inbound('/help')))
     help_text = _last_reply(manager)
     assert '/approve <审批码>' in help_text and '/reject <审批码>' in help_text
-    assert '批准 <审批码>' in help_text
+    assert '/approve <审批码> 批准' in help_text
     db.close()
 
 

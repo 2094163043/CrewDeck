@@ -1,3 +1,14 @@
+  // 单分片沙箱未加载共享层时保留原判断，避免能力函数缺席导致 ReferenceError。
+  const settingsUiWorkbuddyFamily = eid => typeof isWorkbuddyFamily === 'function'
+    ? isWorkbuddyFamily(eid) : eid === 'workbuddy' || eid === 'workbuddy_intl';
+  const settingsUiWorkbuddyIntl = eid => typeof isWorkbuddyIntl === 'function'
+    ? isWorkbuddyIntl(eid) : eid === 'workbuddy_intl';
+  const settingsUiStripDepth = eid => typeof shouldStripEngineDepthSuffix === 'function'
+    ? shouldStripEngineDepthSuffix(eid) : String(eid || '').toLowerCase() === 'agy';
+  const settingsUiQuotaFamilyMode = eid => typeof engineQuotaFamilyMode === 'function'
+    ? engineQuotaFamilyMode(eid) : (eid === 'agy' ? 'agy_split' : eid === 'claude' ? 'claude_opus' : '');
+  const settingsUiEngineDisplayLabel = (eid, fallback) => typeof engineDisplayLabel === 'function' ? engineDisplayLabel(eid, fallback) : fallback;
+
   // 模型选择、设置、账户管理与会话历史。
   function modelRateSuffix(engine, model) {
     if (engine === 'droid') {
@@ -8,9 +19,184 @@
       if (upstreamRate) return ` · ${upstreamRate}×`;
       if (factoryCatalogRates.has(model?.id)) return ` · ${factoryCatalogRates.get(model.id)}×`;
     }
-    if (engine !== 'workbuddy' || !model?.id) return '';
+    if (!settingsUiWorkbuddyFamily(engine) || !model?.id) return '';
     const match = /^(目录|参考)倍率 (\S+×)$/.exec(model.tag || '');
     return match ? ` · ${match[1] === '参考' ? '参考 ' : ''}${match[2]}` : '';
+  }
+
+  // WorkBuddy 双引擎辅助：中国站专属内部模型、槽位站点解析、固定出口计数与站点模型目录归一化。
+  const isWorkbuddyEngineId = settingsUiWorkbuddyFamily;
+  const workbuddyChinaOnlyModels = new Set(['hy4flash-free', 'hy4flash']);
+  function isWorkbuddyChinaOnlyModel(modelId) {
+    const id = String(modelId || '').trim().toLowerCase();
+    if (!id) return false;
+    if (workbuddyChinaOnlyModels.has(id) || id.startsWith('hy4flash')) return true;
+    // 双站模型目录同时下发时，仅存在于中国站目录而不在国际站目录的模型视为中国站专属。
+    const spec = workbuddyEngineSpec('workbuddy');
+    const normalize = list => (Array.isArray(list) ? list : []).map(item => {
+      if (typeof item === 'string') return item.trim().toLowerCase();
+      if (!item || typeof item !== 'object') return '';
+      return String(item.id ?? item.model ?? item.name ?? '').trim().toLowerCase();
+    }).filter(Boolean);
+    const chinaIds = normalize(spec?.site_models?.China);
+    const intlIds = normalize(spec?.site_models?.International);
+    return chinaIds.includes(id) && intlIds.length > 0 && !intlIds.includes(id);
+  }
+  function workbuddySiteText(site) {
+    return site === 'International' ? '国际站' : (site === 'China' ? '中国站' : '');
+  }
+  function workbuddyEngineSpec(engineId) {
+    return (state?.engines || []).find(row => row && row.id === engineId) || {};
+  }
+  // 按目标槽位解析站点：workbuddy_intl 固定为国际站，workbuddy 优先槽位记录，其次配额缓存与当前激活站点。
+  function workbuddyAccountSite(engine, accountId) {
+    if (settingsUiWorkbuddyIntl(engine)) return 'International';
+    if (engine !== 'workbuddy' || !accountId) return '';
+    const group = typeof engineGroup === 'function' ? engineGroup(engine) : null;
+    const item = group?.items?.find(row => row && row.id === accountId);
+    if (item?.site) return item.site;
+    const quota = (state?.accountQuotas?.[engine]?.accounts || []).find(a => a && a.account_id === accountId);
+    if (quota?.site) return quota.site;
+    const spec = workbuddyEngineSpec(engine);
+    if (spec?.active_site && (!item || group?.active === accountId)) return spec.active_site;
+    return item?.site || '';
+  }
+  function workbuddyNormalizeModelEntry(item, allowEmpty = false) {
+    if (typeof item === 'string') {
+      const id = item.trim();
+      return id ? { id, label: id } : null;
+    }
+    if (!item || typeof item !== 'object') return null;
+    const id = String(item.id ?? item.model ?? item.name ?? '').trim();
+    const label = item.label || item.name || id;
+    if (!id && (!allowEmpty || !label)) return null;
+    return { ...item, id, label };
+  }
+  function workbuddySiteModelList(engineId, site) {
+    if (!isWorkbuddyEngineId(engineId) || !site) return [];
+    const raw = (workbuddyEngineSpec(engineId)?.site_models?.[site])
+      || (workbuddyEngineSpec('workbuddy')?.site_models?.[site]);
+    if (!Array.isArray(raw)) return [];
+    return raw.map(item => workbuddyNormalizeModelEntry(item)).filter(Boolean);
+  }
+  // 国际站槽位优先使用站点模型目录；旧数据缺少目录时过滤掉中国站专属模型。
+  function workbuddyInternationalModelList(engineId, accountId, spec, fallbackModels) {
+    if (!isWorkbuddyEngineId(engineId)) return null;
+    if (!settingsUiWorkbuddyIntl(engineId) && workbuddyAccountSite(engineId, accountId) !== 'International') return null;
+    const siteModels = workbuddySiteModelList(engineId, 'International');
+    if (siteModels.length) return siteModels;
+    const source = Array.isArray(fallbackModels) ? fallbackModels : (spec?.preset_models || []);
+    return source.map(item => workbuddyNormalizeModelEntry(item, true))
+      .filter(item => item && !(item.id && isWorkbuddyChinaOnlyModel(item.id)));
+  }
+  function workbuddyCompatibleDefaultModel(engineId, accountId, spec) {
+    const current = String(spec?.default_model || '').trim();
+    if (!isWorkbuddyEngineId(engineId)) return current;
+    if (!settingsUiWorkbuddyIntl(engineId) && workbuddyAccountSite(engineId, accountId) !== 'International') return current;
+    const siteModels = workbuddySiteModelList(engineId, 'International');
+    if (siteModels.length) {
+      if (current && siteModels.some(row => row.id === current) && !isWorkbuddyChinaOnlyModel(current)) return current;
+      return (siteModels.find(row => !isWorkbuddyChinaOnlyModel(row.id)) || siteModels[0])?.id || '';
+    }
+    if (current && !isWorkbuddyChinaOnlyModel(current)) return current;
+    const presets = (spec?.preset_models || []).map(item => workbuddyNormalizeModelEntry(item, true)).filter(Boolean);
+    return (presets.find(row => !isWorkbuddyChinaOnlyModel(row.id)) || {}).id || '';
+  }
+  function workbuddyAccountDisplayName(engine, accountId) {
+    const name = accountName(engine, accountId);
+    if (!name) return name;
+    return name;
+  }
+  // 账号固定出口策略：按引擎/共享组读取，旧 WorkBuddy 字段仅作为兼容回退。
+  function accountExitPolicy(engine, group) {
+    const engineId = String(engine || '').trim();
+    const rawGroup = group || state?.engineAccounts?.[engineId] || {};
+    const spec = state?.engines?.find(row => row && row.id === engineId);
+    mergeAccountExitPolicy(engineId, spec?.account_exit_policy || spec?.exit_policy);
+    const incoming = rawGroup.exit_policy && typeof rawGroup.exit_policy === 'object' ? rawGroup.exit_policy : {};
+    const policy = mergeAccountExitPolicy(engineId, incoming);
+    const usage = rawGroup.exit_usage ?? rawGroup.workbuddy_exit_usage;
+    if (usage && typeof usage === 'object' && !Array.isArray(usage)) policy.usage = {...usage};
+    if (isWorkbuddyEngineId(engineId)) {
+      // 旧后端只有 workbuddy_exit_usage / workbuddy_exit_limit，且默认强制绑定。
+      if (policy.enabled === undefined) policy.enabled = true;
+      if (policy.allow_bind === undefined) policy.allow_bind = true;
+      if (policy.group === undefined) policy.group = 'workbuddy';
+      const peerId = engineId === 'workbuddy' ? 'workbuddy_intl' : 'workbuddy';
+      const peerGroup = state?.engineAccounts?.[peerId] || {};
+      const peerPolicy = state?.accountExitPolicies?.[peerId] || {};
+      if (policy.capacity === undefined) {
+        const legacyLimit = rawGroup.workbuddy_exit_limit ?? peerGroup.workbuddy_exit_limit ?? peerPolicy.capacity;
+        if (legacyLimit !== undefined) policy.capacity = legacyLimit;
+      }
+      if (policy.usage === undefined) policy.usage = {...(peerPolicy.usage || {})};
+    }
+    return policy;
+  }
+  function accountExitBindingSupported(engine, group) {
+    const policy = accountExitPolicy(engine, group);
+    return Boolean(policy.allow_bind || policy.enabled);
+  }
+  function accountExitUsageMap(engine, excludeAccountId = '', currentExit = '') {
+    const policy = accountExitPolicy(engine);
+    const sharedGroup = String(policy.group || engine || '').trim();
+    const counts = {};
+    const exclude = String(excludeAccountId || '').trim();
+    let rowCount = 0;
+    for (const [engineId, grp] of Object.entries(state?.engineAccounts || {})) {
+      if (engineId !== engine && String(accountExitPolicy(engineId).group || engineId) !== sharedGroup) continue;
+      for (const row of grp?.items || []) {
+        const rid = String(row?.id || '').trim();
+        if (!rid || rid === exclude) continue;
+        const eid = String(row?.exit_id || row?.fixed_exit_id || '').trim();
+        if (!eid) continue;
+        rowCount++;
+        counts[eid] = (counts[eid] || 0) + 1;
+      }
+    }
+    if (!rowCount && policy.usage && typeof policy.usage === 'object') {
+      Object.assign(counts, policy.usage);
+      const current = String(currentExit || '').trim();
+      if (exclude && current && Number(counts[current]) > 0) counts[current] = Number(counts[current]) - 1;
+    }
+    return counts;
+  }
+  function accountExitLimit(policy) {
+    const limit = Number(policy?.capacity);
+    return Number.isFinite(limit) && limit > 0 ? limit : 0;
+  }
+  function accountExitLabel(exitId) {
+    const eid = String(exitId || '').trim();
+    if (!eid) return '';
+    const spec = (state?.exits || []).find(ex => ex && ex.id === eid);
+    if (spec) return typeof exitDisplayShortName === 'function' ? exitDisplayShortName(spec) : (spec.short_name || spec.name || eid);
+    return typeof exitFallbackLabel === 'function' ? exitFallbackLabel(eid, true) : eid;
+  }
+  function accountExitSelectorHtml(engine, current = '', opts = {}) {
+    const policy = accountExitPolicy(engine);
+    const allowAuto = opts.allowAuto ?? !policy.enabled;
+    const excludeAccountId = String(opts.excludeAccountId || '').trim();
+    const limit = accountExitLimit(policy);
+    const usage = accountExitUsageMap(engine, excludeAccountId, current);
+    const chosen = String(current || '').trim();
+    const excluded = new Set((policy.exclude || []).map(String));
+    const candidates = new Set((policy.candidates || []).map(String));
+    const concreteExits = (Array.isArray(state?.exits) ? state.exits : [])
+      .filter(ex => ex && ex.id && ex.id !== 'auto' && ex.mode !== 'auto' && !excluded.has(ex.id) && (!candidates.size || candidates.has(ex.id)));
+    const pills = [];
+    if (allowAuto) {
+      pills.push(`<button type="button" class="mini-seg${!chosen ? ' is-active' : ''}" data-account-exit-choice="">跟随默认出口（不固定）</button>`);
+    }
+    for (const ex of concreteExits) {
+      const used = Number(usage[ex.id] || 0);
+      const isCurrent = chosen === ex.id;
+      const shownCount = isCurrent && excludeAccountId ? used + 1 : used;
+      const full = Boolean(limit) && !isCurrent && used >= limit;
+      const label = `${accountExitLabel(ex.id)} (${shownCount}/${limit || '—'}${full ? ' 已满' : ''})`;
+      pills.push(`<button type="button" class="mini-seg${isCurrent ? ' is-active' : ''}" data-account-exit-choice="${escapeHtml(ex.id)}"${full ? ` disabled title="该出口已达单 IP 最多 ${limit} 个账号上限"` : ''}>${escapeHtml(label)}</button>`);
+    }
+    const engineTitle = typeof cleanEngineTitle === 'function' ? cleanEngineTitle(engine) : engine;
+    return `<div class="effort-pills" data-account-exit-pills role="group" aria-label="${escapeHtml(engineTitle)}固定出口 IP">${pills.join('')}</div><input type="hidden" name="exit_id" value="${escapeHtml(chosen)}">`;
   }
 
   function formatRecentModelLabel(item) {
@@ -26,7 +212,7 @@
 
   function effortsForSelection(engId, modelId, spec=getEngineSpec(engId)) {
     const model=spec.preset_models?.find(item=>item.id===modelId);
-    if(engId==='agy' && (depthSuffix.test(modelId)||/orchestrator/i.test(modelId)))return [''];
+    if(settingsUiStripDepth(engId) && (depthSuffix.test(modelId)||/orchestrator/i.test(modelId)))return [''];
     return model?.efforts || spec.efforts || ['', 'low', 'medium', 'high'];
   }
   function normalizeEffort(){
@@ -52,13 +238,13 @@
     const raw=String(found?.label||modelId||'默认模型').trim();
     let label=cleanModelName(raw)||'默认模型';
     if(label.includes('/'))label=label.split('/').filter(Boolean).pop()||label;
-    if(String(engine||'').toLowerCase()==='agy')label=label.replace(depthSuffix,'');
+    if(settingsUiStripDepth(engine))label=label.replace(depthSuffix,'');
     return label||'默认模型';
   }
   function groupEngineModels(engId, models, spec) {
     const families = new Map();
     for (const model of models) {
-      if (engId !== 'agy' || !depthSuffix.test(model.id) || /orchestrator/i.test(model.id)) continue;
+      if (!settingsUiStripDepth(engId) || !depthSuffix.test(model.id) || /orchestrator/i.test(model.id)) continue;
       const base=model.id.replace(depthSuffix,'');
       if (!families.has(base)) families.set(base,[]);
       families.get(base).push(model);
@@ -77,7 +263,7 @@
         seenLevels.add(level);return true;
       });
       const label=cleanModelName(model.label || model.id || '默认模型');
-      return [{id:model.id,label:grouped?label.replace(depthSuffix,''):label,grouped,options:uniqueOptions,tag:model.tag,rate:modelRateSuffix(engId,model).replace(/^ · /,'')}];
+      return [{id:model.id,label:grouped && settingsUiStripDepth(engId)?label.replace(depthSuffix,''):label,grouped,options:uniqueOptions,tag:model.tag,rate:modelRateSuffix(engId,model).replace(/^ · /,'')}];
     });
   }
   let modelMenu=null;
@@ -171,13 +357,15 @@
       // 原生直通开关或目标主模型变化时，让模型浮层摘要立即失效重绘。
       state.uiPrefs.agy_native_orchestrator!==false,
       typeof agyNativeOrchestratorTarget==='function'?agyNativeOrchestratorTarget()?.model || '':'',
-      nativeCliEngines().map(row=>[row.id,row.logged_in]),group.active,
+      nativeCliEngines().map(row=>[row.id,row.logged_in]),group.active,group.active_site,
+      group.site_active_ids,
       meta?.display_label,meta?.provider_name,meta?.duplicate_of,
-      group.items.map(row=>[row.id,row.name,Boolean(gatewayAccountBinding(engine,row.id))]),
-      spec?.default_model,spec?.efforts,spec?.preset_models?.map(row=>[row.id,row.label,row.tag||'',row.efforts]),
+      group.items.map(row=>[row.id,row.name,row.site||'',Boolean(gatewayAccountBinding(engine,row.id))]),
+      spec?.site,spec?.default_model,spec?.efforts,spec?.preset_models?.map(row=>[row.id,row.label,row.tag||'',row.efforts]),
+      spec?.site_models?.International?.map(row=>typeof row==='string'?row:(row?.id ?? row?.model ?? row?.name ?? '')),
       // 主模型账号锁与账号选择器展开态决定状态条渲染，变化时浮层需立即重绘。
       lockedMainAccount(engine),state.gatewayModelEfforts?.[engine],
-      Boolean(modelMenu?.accountPickerOpen && modelMenu?.engId === engine)
+      Boolean(modelMenu?.accountPickerOpen && (modelMenu?.tab==='subagent' || modelMenu?.engId === engine))
     ]);
   }
 
@@ -232,6 +420,8 @@
     const nextTab=state.permissionMode==='delegate' && tab==='subagent' ? 'subagent' : 'main';
     if(!modelMenu){openModelSheet(state.selectedEngine,false,nextTab);return;}
     if(nextTab==='subagent'){
+      // 从主模型页签切入执行子代理页签时默认直接外露账号胶囊；已在本页签内保留用户收起/展开态。
+      if(modelMenu.tab!=='subagent')modelMenu.accountPickerOpen=true;
       modelMenu.tab='subagent';modeMenu=modelMenu;
       if(!modeMenu.rows)loadModeHarnesses(modeMenu);
       renderModePopover();
@@ -253,10 +443,24 @@
     const account=lockedAccount || engineGroup(engId).active;
     // 异构渠道按当前账号目录渲染，避免全局账号已切换但引擎快照仍是另一渠道时串模型。
     const spec=hasHeterogeneousGatewayAccounts(engId)?subagentAccountSpec(engId,account):nativeSpec;
-    const models=[...(spec.preset_models||[])], binding=gatewayAccountBinding(engId,account);
-    // 同引擎重绘保留账号选择器展开态；切换引擎 Tab 时重置为收起。
-    const accountPickerOpen=Boolean(modelMenu?.tab==='main'&&modelMenu?.accountPickerOpen && modelMenu?.engId===engId);
+    let models=[...(spec.preset_models||[])], binding=gatewayAccountBinding(engId,account);
+    // WorkBuddy 国际站槽位优先取站点模型目录，并剔除中国站专属模型防止跨站错配。
+    const intlModels=workbuddyInternationalModelList(engId,account,spec,models);
+    if(intlModels)models=intlModels;
+    const nextTab=state.permissionMode==='delegate' && tab==='subagent' ? 'subagent' : 'main';
+    // 子代理页签默认展开账号选择器并保留当前展开态；主模型页签维持默认折叠与换引擎重置。
+    const accountPickerOpen=nextTab==='subagent'
+      ? (modelMenu?.engId===engId ? modelMenu?.accountPickerOpen!==false : true)
+      : Boolean(modelMenu?.tab==='main'&&modelMenu?.accountPickerOpen && modelMenu?.engId===engId);
     let selected=validAccountModel(spec,stableDroidModel(engId,account,saved.model),binding);
+    const wbIntlAccount=settingsUiWorkbuddyIntl(engId) || (engId==='workbuddy' && workbuddyAccountSite(engId,account)==='International');
+    if(wbIntlAccount && (isWorkbuddyChinaOnlyModel(selected) || (models.length && !models.some(item=>String(item.id)===String(selected))))){
+      selected=workbuddyCompatibleDefaultModel(engId,account,spec) || (models.find(item=>!isWorkbuddyChinaOnlyModel(item.id))?.id) || selected;
+      if(state.selectedEngine===engId && state.selectedModel===saved.model){
+        state.selectedModel=selected;
+        state.selectedEffort='';
+      }
+    }
     // 已失效的网关模型不能冒充当前原生账号的已选项，回落到该账号自己的默认模型。
     if(!models.some(item=>item.id===selected)&&isForeignGatewayModel(engId,account,selected))selected=spec.default_model||'';
     if(!models.some(model=>model.id===selected))models.unshift({id:selected,label:selected||'默认模型'});
@@ -279,8 +483,8 @@
     const activeIdx=Math.max(0,groups.findIndex(group=>group.id===selected || group.options.some(option=>option.id===selected)));
     const activeGroup=groups[activeIdx];
     const activeLevel=activeGroup?.current?.level || saved.effort || '';
-    const nextTab=state.permissionMode==='delegate' && tab==='subagent' ? 'subagent' : 'main';
-    modelMenu={engId,account,accountMode,groups,all,recent,activeLevel,effortOnly:Boolean(expand),accountPickerOpen,openedBy,snapshot:modelMenuSnapshot(engId)};
+    modelMenu={engId,account,accountMode,groups,all,recent,activeLevel,effortOnly:Boolean(expand),accountPickerOpen,openedBy,tab:nextTab,snapshot:''};
+    modelMenu.snapshot=modelMenuSnapshot(engId);
     const tabs=engines.map(engine=>`<button type="button" data-model-tab="${escapeHtml(engine.id)}" aria-pressed="${engine.id===engId}"><i class="live-dot ${engine.logged_in?'is-ok':'is-warn'}"></i>${escapeHtml(shortTabTitle(engine.id))}</button>`).join('');
     const accounts=renderCliAccountChoices(engId,account,'model-account',{expanded:accountPickerOpen,lockedAccount,lockSource:lockedAccount?'main':''});
     const depthBarHtml=activeGroup?.options.some(opt=>opt.level)
@@ -328,7 +532,12 @@
     if(engine===state.selectedEngine){
       state.selectedAccountMode=mode;
       state.selectedAccount=mode==='fixed'?account:'';
-      if(mode==='fixed'){
+      const targetAccount=mode==='fixed'?account:(engineGroup(engine)?.active||'');
+      if((settingsUiWorkbuddyIntl(engine) || (engine==='workbuddy' && workbuddyAccountSite(engine,targetAccount)==='International')) && isWorkbuddyChinaOnlyModel(state.selectedModel)){
+        const targetSpec=subagentAccountSpec(engine,targetAccount || account);
+        state.selectedModel=workbuddyCompatibleDefaultModel(engine,targetAccount || account,targetSpec) || state.selectedModel;
+        state.selectedEffort='';
+      }else if(mode==='fixed'){
         const spec=subagentAccountSpec(engine,account);
         if(state.selectedModel&&!spec.preset_models?.some(row=>row.id===state.selectedModel)){
           if(gatewayAccountBinding(engine,account)||isForeignGatewayModel(engine,account,state.selectedModel)){
@@ -389,6 +598,7 @@
       const group=await apiFetch(accountUrl(engine)+'/switch',{method:'POST',body:JSON.stringify({account,main_engine:state.selectedEngine || '',lock:Boolean(lock)})});
       // 后端未回传权威偏好时本地兜底写入锁定，保证浮层与设置页立即同步。
       if(!group || typeof group.ui_prefs!=='object' || Array.isArray(group.ui_prefs))saveUiPrefs({account_locks:{[engine]:account}});
+      // 仅切换活跃账号，不改变该账号真实限流状态；由 accountChanged 统一刷新引擎与用量。
       const refresh=accountChanged(engine,group,{syncSubagentFromSwitch:true});
       if(gatewayAccountCatalog(engine,account) || nativeAccountCatalogs.has(engine)){
         void refresh;
@@ -464,19 +674,37 @@
   function exitContent(forPty = false) {
     const items = forPty ? state.exits.filter((x) => x.id !== 'auto') : state.exits;
     const currentId = forPty ? state.ptyExitId : state.selectedExit;
+    const directId = typeof defaultDirectExitId === 'function' ? defaultDirectExitId() : 'direct';
+    const currentInfo = forPty
+      ? { id: currentId, exit: state.exits.find((x) => x.id === currentId) || null }
+      : (typeof resolveEffectiveExitInfo === 'function' ? resolveEffectiveExitInfo() : { id: currentId, exit: state.exits.find((x) => x.id === currentId) || null });
+    const currentExit = currentInfo?.exit || null;
+    const currentIsDirect = currentExit ? currentExit.mode === 'direct' : currentInfo?.id === directId;
+    const scopeHint = forPty
+      ? '对新建终端连接生效；已建立的终端会话不会被重路由'
+      : '仅对当前对话生效（新对话默认沿用上次选择）';
+    const protectionHint = currentIsDirect
+      ? '当前为本机直连出网（低延迟）'
+      : '代理保护已启用，线路异常时自动阻断连接以防直连泄露';
 
     const listHtml = items.map((ex) => {
-      const pr = ex.probe || {};
       const sel = currentId === ex.id;
-      const dotCls = pr.ok === false ? 'is-err' : 'is-ok';
-      const sub = ex.id === 'auto'
-        ? (ex.description || '按模型自动分流：默认走云端直连，仅 Claude 走家宽，OpenAI 官方 API 走中转出口')
-        : (pr.ok ? `${pr.ip} / ${pr.loc || 'US'} / ${pr.latency_ms}ms` : `离线 (${pr.error || '不可达'})`);
+      const dotCls = typeof exitProbeDotClass === 'function' ? exitProbeDotClass(ex) : 'live-dot';
+      const displayName = typeof exitDisplayName === 'function'
+        ? exitDisplayName(ex)
+        : (ex.id === 'auto' ? '智能分流' : (ex.name || ex.id));
+      let sub;
+      if (ex.id === 'auto') {
+        const desc = ex.description || '按模型自动分流：默认直连，仅 Claude 走家宽，OpenAI 官方 API 走云出口 A';
+        sub = String(desc).replace(/智能跟随\s*引擎/g, '智能分流').replace(/引擎/g, '服务');
+      } else {
+        sub = typeof exitProbeText === 'function' ? exitProbeText(ex) : '待检测';
+      }
       const attr = forPty ? `data-set-pty-exit="${escapeHtml(ex.id)}"` : `data-set-exit="${escapeHtml(ex.id)}"`;
       return `
         <button type="button" class="option-row ${sel ? 'is-selected' : ''}" ${attr}>
           <div class="opt-main">
-            <div class="opt-title"><span class="live-dot ${dotCls}"></span><span>${escapeHtml(ex.name)}</span></div>
+            <div class="opt-title"><span class="${dotCls}"></span><span>${escapeHtml(displayName)}</span></div>
             <div class="opt-sub mono">${escapeHtml(sub)}</div>
           </div>
           ${sel ? '<span class="opt-check">✓</span>' : ''}
@@ -484,11 +712,70 @@
       `;
     }).join('');
 
-    return `<div class="sheet-sec-bar">
-         <span class="sheet-sec-hint">代理保护已启用，线路异常时自动阻断连接以防直连泄露</span>
+    return `<div class="quota-note" data-exit-scope-hint="1">${scopeHint}</div>
+       <div class="sheet-sec-bar">
+         <span class="sheet-sec-hint">${protectionHint}</span>
          <button type="button" class="soft-btn is-sm" id="reprobeBtn"><span class="btn-ic">${ICONS.refresh}</span><span>检测连通性</span></button>
        </div>
        <div class="option-list">${listHtml}</div>`;
+  }
+
+  // 设置 -> 网络：展示物理线路实况与默认分流规则，不再重复临时出口切换列表。
+  function renderExitNetworkCard() {
+    const exits = (state.exits || []).filter((ex) => ex && ex.id && ex.id !== 'auto');
+    const fallbackLines = [
+      { id: 'direct', name: '默认直连', mode: 'direct' },
+      { id: 'cloud_us', name: '云出口 A', mode: 'socks5' },
+      { id: 'cloud_l3', name: '云出口 B', mode: 'socks5' },
+      { id: 'home_us', name: '美国家宽', mode: 'socks5' },
+      { id: 'family_us', name: '家宽出口', mode: 'socks5' }
+    ];
+    const lines = exits.length ? exits : fallbackLines;
+    const lineRows = lines.map((ex) => {
+      const dotCls = typeof exitProbeDotClass === 'function' ? exitProbeDotClass(ex) : 'live-dot';
+      const name = typeof exitDisplayName === 'function' ? exitDisplayName(ex) : (ex.name || ex.id);
+      const probeText = typeof exitProbeText === 'function' ? exitProbeText(ex) : '待检测';
+      return `<div class="gen-kv-row"><div class="gen-kv-main"><div class="gen-kv-title"><span class="${dotCls}" style="display:inline-block;vertical-align:middle;margin-right:6px"></span>${escapeHtml(name)} <span class="gen-tag mono">${escapeHtml(ex.id)}</span></div><div class="gen-kv-sub mono">${escapeHtml(probeText)}</div></div></div>`;
+    }).join('');
+    const exitById = new Map((state.exits || []).filter((ex) => ex && ex.id).map((ex) => [ex.id, ex]));
+    const ruleExitLabel = (id, fallback) => {
+      if (id === 'cloud_us') return '云出口 A';
+      if (id === 'cloud_l3') return '云出口 B';
+      const row = exitById.get(id);
+      return row ? (typeof exitDisplayName === 'function' ? exitDisplayName(row) : (row.name || fallback)) : fallback;
+    };
+    const ruleRows = [
+      `Claude 官方 → ${ruleExitLabel('home_us', '美国家宽')}`,
+      `OpenAI 官方 API → ${ruleExitLabel('cloud_us', '云出口 A')}`,
+      `AGY / WorkBuddy / 自建与国内渠道 / 思考翻译 → ${ruleExitLabel('direct', '默认直连')}`
+    ];
+    const directId = settingsDirectExitId();
+    for (const provider of (state.customProviders || [])) {
+      if (!provider || !provider.id || provider.id === 'custom_openai_official') continue;
+      const rawDefault = String(provider.default_exit || '').trim();
+      const channelRow = rawDefault ? exitById.get(rawDefault) : null;
+      const host = typeof exitBaseHost === 'function' ? exitBaseHost(provider.base_url) : '';
+      const directHost = typeof isDirectGatewayHost === 'function' ? isDirectGatewayHost(host) : false;
+      const forcedProxy = Boolean(channelRow && channelRow.mode && channelRow.mode !== 'direct' && channelRow.mode !== 'auto');
+      let defaultExit = rawDefault && rawDefault !== 'auto' ? rawDefault : (provider.id === 'custom_openai_official' ? 'cloud_us' : directId);
+      if (directHost && !forcedProxy) defaultExit = directId;
+      ruleRows.push(`${provider.name || provider.id} → ${ruleExitLabel(defaultExit, defaultExit)}`);
+    }
+    const ruleHtml = ruleRows.map((line) => `<div class="gen-kv-row"><div class="gen-kv-main"><div class="gen-kv-title" style="font-weight:520">${escapeHtml(line)}</div></div></div>`).join('');
+    return `<section class="setting-card" id="exitNetworkCard">
+      <div class="setting-card-head"><h4 hidden>AI 出口路由</h4><h4>出口线路实况与默认分流规则</h4><div class="setting-card-actions"><button type="button" class="soft-btn is-sm" id="reprobeBtn"><span class="btn-ic">${ICONS.refresh}</span><span>检测连通性</span></button></div></div>
+      <div class="network-route-grid">
+        <section class="network-route-column" aria-labelledby="networkPhysicalTitle">
+          <div class="gen-subhead" id="networkPhysicalTitle">物理线路</div>
+          <div class="gen-kv-list">${lineRows}</div>
+        </section>
+        <section class="network-route-column" aria-labelledby="networkRulesTitle">
+          <div class="gen-subhead" id="networkRulesTitle">默认分流规则</div>
+          <div class="gen-kv-list">${ruleHtml}</div>
+        </section>
+      </div>
+      <div class="quota-note">如需在某次对话临时切线，请点击对话输入框旁的出口按钮。</div>
+    </section>`;
   }
 
   function pinFolderToSidebar(wsPath) {
@@ -775,17 +1062,18 @@
 
   const settingsTabs={general:'通用与外观',channels:'推送与通道',auth:'模型与账号',cowork:'扩展与自动化',network:'网络与本机',system:'安全与管理'};
   const settingsMeta={
-    general:{icon:'sun',desc:'界面主题、对话宽度、输入方式与监控辅助'},
-    channels:{icon:'bell',desc:'页面提醒、系统桌面通知、后台推送与个人微信 / 飞书 / Telegram 通道'},
-    auth:{icon:'key',desc:'管理官方账号登录、API Key 接入与本机网关'},
-    cowork:{icon:'layers',desc:'统一进入扩展中心（助手技能、MCP 与原生插件），并管理 CLI 发现与可视化 Cron'},
-    network:{icon:'globe',desc:'切换 AI 代理出口线路与电脑端会话同步'},
-    system:{icon:'lock',desc:'访问口令保护与管理工作台'},
+    general:{icon:'sun',desc:'主题、宽度与输入方式'},
+    channels:{icon:'bell',desc:'提醒方式与聊天通道'},
+    auth:{icon:'key',desc:'账号、API Key 与本机网关'},
+    cowork:{icon:'layers',desc:'技能、MCP 与定时任务'},
+    network:{icon:'globe',desc:'线路状态与电脑同步'},
+    system:{icon:'lock',desc:'登录保护与客户端下载'},
   };
   // 已导入网关即使关闭发现入口也仍需管理，因此保留对应文案。
   const gatewaySettingsVisible = () => showLocalGatewaysEnabled() || hasImportedGatewayProvider();
   function settingChoice(title,key,current,choices,hint=''){
-    return `<div class="setting-choice"><div class="setting-copy"><strong>${title}</strong>${hint?`<small>${hint}</small>`:''}</div><div class="setting-seg" role="group" aria-label="${title}" data-mc-slider-key="setting-seg-${escapeHtml(key)}">${choices.map(([value,label,ic])=>`<button type="button" data-setting="${key}" data-value="${value}" aria-pressed="${String(current)===String(value)}">${ic?`<span class="seg-ic">${ICONS[ic]}</span>`:''}<span>${label}</span></button>`).join('')}</div></div>`;
+    // 统一行卡是 PI-Desktop 设置骨架的最小单元；原有 data-* 与事件契约全部保留。
+    return `<article class="setting-row-card" data-setting-row-card><div class="setting-choice"><div class="setting-copy"><strong>${title}</strong>${hint?`<small>${hint}</small>`:''}</div><div class="setting-seg" role="group" aria-label="${title}" data-mc-slider-key="setting-seg-${escapeHtml(key)}">${choices.map(([value,label,ic])=>`<button type="button" data-setting="${key}" data-value="${value}" aria-pressed="${String(current)===String(value)}">${ic?`<span class="seg-ic">${ICONS[ic]}</span>`:''}<span>${label}</span></button>`).join('')}</div></div></article>`;
   }
   // 待办发送后自动切换对话的偏好：仅白名单值合法，空值/非法值/读取异常一律回退默认 Enter。
   function getSendNextMode(){
@@ -796,7 +1084,7 @@
   }
   function settingToggle(title,key,checked,hint='',attr='data-setting'){
     const on=Boolean(checked);
-    return `<div class="setting-choice is-toggle"><div class="setting-copy"><strong>${title}</strong>${hint?`<small>${hint}</small>`:''}</div><button type="button" class="setting-switch" role="switch" aria-checked="${on}" aria-label="${title}" ${attr}="${key}" data-value="${!on}"><span class="switch-thumb"></span></button></div>`;
+    return `<article class="setting-row-card" data-setting-row-card><div class="setting-choice is-toggle"><div class="setting-copy"><strong>${title}</strong>${hint?`<small>${hint}</small>`:''}</div><button type="button" class="setting-switch" role="switch" aria-checked="${on}" aria-label="${title}" ${attr}="${key}" data-value="${!on}"><span class="switch-thumb"></span></button></div></article>`;
   }
   // 底栏监控胶囊多选按钮，aria-pressed 直接反映当前启用状态。
   function hudCapsuleChoices(){
@@ -808,7 +1096,7 @@
   function renderAgyAutoCompactSetting(){
     const current=getAgyAutoCompactTokens(),isPreset=AGY_AUTO_COMPACT_PRESETS.some(([value])=>value===current);
     const picks=AGY_AUTO_COMPACT_PRESETS.map(([value,label])=>{const isDef=value===AGY_DEFAULT_AUTO_COMPACT_TOKENS;return `<button type="button" class="ctx-preset-btn${isDef?' is-default':''}" data-agy-setting-preset="${value}" aria-pressed="${current===value}"><span>${label}</span>${isDef?'<em class="ctx-default-tag">默认</em>':''}</button>`;}).join('');
-    return `<div class="setting-choice is-agy-window"><div class="setting-copy"><strong>AGY 自动压缩窗口</strong><small>默认对齐 CLI 512k 自动压缩水位（理论容量 1.05M），修改后同步更新占比告警与 CLI 压缩阈值</small></div><div class="agy-window-controls"><div class="ctx-preset-seg is-settings" role="group" aria-label="AGY 自动压缩窗口档位">${picks}</div><div class="ctx-custom-field is-settings"><input type="text" class="ctx-custom-input" data-agy-setting-input="1" data-settings-ignore-dirty="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(current))}" placeholder="自定义，如 640k" aria-label="自定义 AGY 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-setting-apply="1">应用</button></div></div></div>`;
+    return `<div class="setting-choice is-agy-window"><div class="setting-copy"><strong>AGY 自动压缩窗口</strong><small>约 512K 自动压缩，模型上限约 1.05M</small></div><div class="agy-window-controls"><div class="ctx-preset-seg is-settings" role="group" aria-label="AGY 自动压缩窗口档位">${picks}</div><div class="ctx-custom-field is-settings"><input type="text" class="ctx-custom-input" data-agy-setting-input="1" data-settings-ignore-dirty="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(current))}" placeholder="自定义，如 640k" aria-label="自定义 AGY 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-setting-apply="1">应用</button></div></div></div>`;
   }
   function saveAgyAutoCompactSetting(raw){
     const res=applyAgyAutoCompactTokens(raw);
@@ -827,11 +1115,11 @@
   const settingsDirectExitId = () => typeof defaultDirectExitId === 'function'
     ? defaultDirectExitId()
     : ((state.exits || []).find((ex) => ex && ex.mode === 'direct')?.id || 'direct');
-  function settingsExitOptions(current, autoLabel = '自动选择') {
+  function settingsExitOptions(current, autoLabel = '默认直连') {
     const rows = autoLabel === null ? [] : [`<option value="">${escapeHtml(autoLabel)}</option>`];
     for (const ex of (state.exits || [])) {
       if (!ex || !ex.id || ex.id === 'auto') continue;
-      const label = ex.short_name || ex.name || ex.id;
+      const label = typeof exitDisplayShortName === 'function' ? exitDisplayShortName(ex) : (ex.short_name || ex.name || ex.id);
       rows.push(`<option value="${escapeHtml(ex.id)}"${String(current) === String(ex.id) ? ' selected' : ''}>${escapeHtml(label)}</option>`);
     }
     return rows.join('');
@@ -854,14 +1142,14 @@
   function renderTranslateConfig() {
     const wc = settingsWb();
     const mode = wc.translate_mode === 'provider' ? 'provider' : 'google';
-    return `<details class="setting-fold" id="translateConfigFold"><summary>思考翻译引擎与出口</summary>
+    return `<details class="setting-fold" id="translateConfigFold"><summary>思考翻译与出口</summary>
       <div class="setting-fold-body">
-        <p class="quota-note">Google 翻译免费且无需配置；选择自定义渠道时可复用已保存的 API Key 或本机模型，远程渠道需指定翻译出口。</p>
+        <p class="quota-note">Google 免费；自定义渠道可复用 API Key 或本机模型，默认新加坡直连。</p>
         <form class="gen-form-grid" data-wb-translate-form>
           <label class="gen-field"><span class="field-label">翻译模式</span><select class="clean-input" name="translate_mode"><option value="google"${mode === 'google' ? ' selected' : ''}>Google 翻译</option><option value="provider"${mode === 'provider' ? ' selected' : ''}>自定义 API 渠道或本机模型</option></select></label>
           <label class="gen-field"><span class="field-label">自定义渠道</span><select class="clean-input" name="translate_provider">${settingsProviderOptions(wc.translate_provider || '')}</select></label>
           <label class="gen-field"><span class="field-label">模型</span><input class="clean-input mono" name="translate_model" value="${escapeHtml(wc.translate_model || '')}" placeholder="留空使用渠道默认模型" autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">翻译出口</span><select class="clean-input" name="translate_exit">${settingsExitOptions(wc.translate_exit || '', '自动选择')}</select></label>
+          <label class="gen-field"><span class="field-label">翻译出口</span><select class="clean-input" name="translate_exit">${settingsExitOptions(wc.translate_exit || '', '默认直连')}</select></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存翻译设置</button><span class="quota-note">修改后仅影响新生成的思考译文。</span></div>
         </form>
       </div>
@@ -888,7 +1176,7 @@
           <label class="gen-field"><span class="field-label">模式</span><select class="clean-input" name="mode"><option value="socks5">socks5</option><option value="http">http</option><option value="direct">direct</option></select></label>
           <label class="gen-field"><span class="field-label">代理主机</span><input class="clean-input mono" name="upstream_host" placeholder="127.0.0.1" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">端口</span><input class="clean-input mono" name="upstream_port" type="number" min="1" max="65535" placeholder="1080" /></label>
-          <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存出口</button><span class="quota-note">同 ID 覆盖已有出口；direct 模式无需主机与端口。</span></div>
+          <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存出口</button><span class="quota-note">内置线路不可覆盖；同一标识会更新现有线路，直连无需填写主机与端口。</span></div>
         </form>
       </div>
     </details>`;
@@ -934,10 +1222,10 @@
           <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="如 本机 Ollama" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">地址</span><input class="clean-input mono" name="url" placeholder="http://127.0.0.1:11434/v1" required autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">协议</span><select class="clean-input" name="protocol"><option value="openai">openai</option><option value="openai-responses">openai-responses</option><option value="anthropic">anthropic</option></select></label>
-          <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">添加本机网关</button><span class="quota-note">仅支持 127.0.0.1 回环地址。</span></div>
+          <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">添加本机网关</button><span class="quota-note">仅支持本机地址（127.0.0.1）。</span></div>
         </form>
         <form class="gen-form-grid gen-plugin-form" data-gw-plugin-form>
-          <label class="gen-field"><span class="field-label">面板地址</span><input class="clean-input mono" name="panel_url" value="${escapeHtml(plugin.panel_url || '')}" placeholder="http://127.0.0.1:18880" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">面板地址</span><input class="clean-input mono" name="panel_url" value="${escapeHtml(plugin.panel_url || '')}" placeholder="http://127.0.0.1:18788" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">面板 Host</span><input class="clean-input mono" name="panel_host" value="${escapeHtml(plugin.panel_host || '')}" placeholder="panel.example.com" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">Sub2API 关注用户名</span><input class="clean-input mono" name="sub2api_admin_user" value="${escapeHtml(plugin.sub2api_admin_user || '')}" placeholder="留空或 * 显示全部" autocomplete="off" /></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn">保存插件配置</button></div>
@@ -959,7 +1247,7 @@
         <form class="gen-form-grid" data-wb-custom-form>
           <label class="gen-field is-wide"><span class="field-label">管理台外链 URL</span><input class="clean-input mono" name="admin_panel_url" value="${escapeHtml(state.adminPanelUrl || wc.admin_panel_url || '')}" placeholder="留空则隐藏管理工作台入口" autocomplete="off" /></label>
           <label class="gen-field is-wide"><span class="field-label">受信任外部技能目录（每行 name=rel_path）</span><textarea class="clean-input mono gen-textarea" name="extra_skill_dirs" rows="3" placeholder="kdocs=.local/share/kdocs-skill">${escapeHtml(skillLines)}</textarea></label>
-          <label class="gen-field is-wide"><span class="field-label">PTY 授权域名白名单（逗号分隔）</span><input class="clean-input mono" name="extra_auth_domains" value="${escapeHtml(domains)}" placeholder="auth.example.com, login.example.com" autocomplete="off" /></label>
+          <label class="gen-field is-wide"><span class="field-label">终端登录授权域名（逗号分隔）</span><input class="clean-input mono" name="extra_auth_domains" value="${escapeHtml(domains)}" placeholder="auth.example.com, login.example.com" autocomplete="off" /></label>
           <label class="gen-field is-wide"><span class="field-label">子代理自定义别名（每行 alias=engine[:model]）</span><textarea class="clean-input mono gen-textarea" name="subagent_aliases" rows="3" placeholder="fast=codex:gpt-6.2-astra">${escapeHtml(aliasLines)}</textarea></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存高级配置</button></div>
         </form>
@@ -979,9 +1267,9 @@
   function coworkCliReadyBadge(){
     const engines=Array.isArray(state.engines)?state.engines:[];
     const total=engines.length;
-    if(!total)return '等待引擎目录同步';
+    if(!total)return '等待服务目录同步';
     const ready=engines.filter(engine=>engine?.logged_in===true).length;
-    return `已就绪 ${ready}/${total} 个 CLI`;
+    return `${ready} / ${total} 已就绪`;
   }
   // Cron 卡片轻状态：有常驻任务摘要时展示启用数，否则回退静态能力说明。
   function cronLightBadge(){
@@ -989,40 +1277,55 @@
     if(Number.isFinite(enabled)&&enabled>0)return `已启用 ${enabled} 项 · 常驻调度`;
     return '可视化规则 · 常驻调度';
   }
+  function coworkOverviewItems() {
+    const cowork = window.CoworkPreviewBoard?.coworkState;
+    const enabledSkills = cowork?.loaded
+      ? (Array.isArray(cowork.enabledSkills) ? cowork.enabledSkills : []).filter(id => !(cowork.disabledSkills || []).includes(id)).length
+      : null;
+    const engines = Array.isArray(state.engines) ? state.engines : [];
+    const readyClis = engines.filter(engine => engine?.logged_in === true).length;
+    const enabledTasks = Number(state.dotsSummary?.enabled) || 0;
+    return [
+      ['skills', enabledSkills === null ? '技能 · 助手与市场' : `技能 · ${enabledSkills} 项已启用`],
+      ['mcp', 'MCP · 服务与市场'],
+      ['plugins', '插件 · AGY / Codex / Pi'],
+      ['cron', `常驻任务 · ${enabledTasks} 项启用`],
+      ['cli', `CLI · ${readyClis} / ${engines.length} 已就绪`]
+    ];
+  }
   function renderCoworkSettingsCards() {
     const cards = [
-      ['cli', 'terminal', 'CLI 发现与内置 Agent', '扫描本机可执行文件与 ACP 能力，配置零配置内置 Agent 和扩展执行器。', coworkCliReadyBadge()],
-      ['cron', 'clock', '可视化 Cron 速填', '用自然语言生成表达式，预览语义与执行时间，并创建常驻定时任务。', cronLightBadge()]
+      ['cli', 'terminal', 'CLI 发现与内置 Agent', '发现本机已安装的 AI 工具，管理内置助手与执行方式', coworkCliReadyBadge()],
+      ['cron', 'clock', '可视化 Cron 速填', '用一句话描述时间即可生成定时规则；对话中输入 <code>/cron</code> 可随时唤起。', cronLightBadge()]
     ];
+    const overview = coworkOverviewItems().map(([key, label]) =>
+      `<span class="cowork-overview-item" data-cowork-overview="${key}"><i class="live-dot is-ok"></i>${escapeHtml(label)}</span>`
+    ).join('');
     return `<div class="ext-hub-banner">
         <div class="ext-hub-banner-copy">
           <strong>扩展中心（Skill · 市场 · MCP · 插件）</strong>
-          <span>统一管理助手预设与三层 Skills、探索技能与 MCP 市场，以及原生插件多端同步。</span>
-          <div class="ext-hub-banner-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;">
-            <span style="font-size:11px;line-height:1;padding:4px 9px;border-radius:999px;border:1px solid var(--line);color:var(--ink-2);background:var(--surface);">多端 CLI 同步</span>
-            <span style="font-size:11px;line-height:1;padding:4px 9px;border-radius:999px;border:1px solid var(--line);color:var(--ink-2);background:var(--surface);">技能 / MCP 双市场</span>
-            <span style="font-size:11px;line-height:1;padding:4px 9px;border-radius:999px;border:1px solid var(--line);color:var(--ink-2);background:var(--surface);">原生插件中心</span>
-          </div>
+          <span>管理助手、技能、MCP 与插件，探索技能与 MCP 市场，并同步多端原生插件。</span>
         </div>
         <div class="ext-hub-banner-actions" role="group" aria-label="扩展中心快捷入口">
           <button type="button" class="solid-btn is-sm" data-open-ext-hub="skills">打开扩展中心</button>
-          <button type="button" class="soft-btn is-sm" data-open-ext-hub="skill-market">探索技能市场</button>
-          <button type="button" class="soft-btn is-sm" data-open-ext-hub="mcp-market">MCP 市场</button>
         </div>
+        <div class="cowork-overview-strip" aria-label="扩展与自动化实时状态">${overview}</div>
       </div>` + '<div class="cowork-settings-grid">' + cards.map(([key, icon, title, desc, badge]) =>
-      `<article class="cowork-entry-card"><div style="display:flex;align-items:flex-start;gap:10px;width:100%;min-width:0;"><span class="cowork-entry-icon">${ICONS[icon]}</span><div class="cowork-entry-copy"><h4>${title}</h4><p>${desc}</p><span class="cowork-entry-badge" style="display:inline-flex;align-items:center;gap:5px;margin-top:8px;font-size:11px;line-height:1.4;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--ink-2);background:var(--surface-soft);"><i class="live-dot is-ok"></i>${escapeHtml(badge)}</span></div></div><button type="button" class="soft-btn is-accent cowork-entry-cta" data-cowork-open="${key}">打开 ›</button></article>`
-    ).join('') + '</div>' + `<div class="cowork-overview-strip" style="margin-top:12px;padding:10px 14px;border:1px dashed var(--line);border-radius:12px;display:flex;flex-direction:column;gap:5px;background:var(--surface-soft);">
-        <strong style="font-size:12px;color:var(--ink-2);">自动化协同速览</strong>
-        <span style="font-size:12px;line-height:1.6;color:var(--ink-3);">· 侧栏「扩展中心」直达技能 / MCP / 插件统一管理，无需重复配置</span>
-        <span style="font-size:12px;line-height:1.6;color:var(--ink-3);">· 对话输入 <code>/cron</code> 可随时唤起可视化定时任务速填</span>
-        <span style="font-size:12px;line-height:1.6;color:var(--ink-3);">· 定时任务结果优先写入热缓存，仅超时后才降级冷查询</span>
-      </div>`;
+      `<article class="cowork-entry-card"><div class="cowork-entry-head"><span class="cowork-entry-icon">${ICONS[icon]}</span><div class="cowork-entry-copy"><h4>${title}</h4></div><button type="button" class="soft-btn is-accent cowork-entry-cta" data-cowork-open="${key}">打开 ›</button></div><p>${desc}</p><span class="cowork-entry-badge"><i class="live-dot is-ok"></i>${escapeHtml(badge)}</span></article>`
+    ).join('') + '</div>';
   }
   // 后台推送设置只依赖 B1 的桥接函数；并行模块未就绪时保留可交互的本地降级视图。
   const pushEventOptions = [
     ['done', '任务完成'], ['needs_confirm', '待确认'], ['error', '异常中断'],
     ['dots', '定时主动任务'], ['pc_done', '本机会话'],
+    ['remind', '长任务与待回答催办'], ['relay', '跨会话接力通知'],
+    ['action_approval', '高风险动作审批'], ['event_trigger', '定时与事件触发器'],
   ];
+  // 事件开关缺省开启，但后端明确返回 false 时必须保留；保存时发送完整集合，避免遗漏新增项。
+  function pushEventSettingsSnapshot(config = pushConfigSnapshot()) {
+    const events = config && typeof config === 'object' && config.events && typeof config.events === 'object' ? config.events : {};
+    return Object.fromEntries(pushEventOptions.map(([key]) => [key, events[key] !== false]));
+  }
   function pushConfigSnapshot(){
     const config=state.pushConfig;
     return config && typeof config==='object' ? config : {};
@@ -1059,6 +1362,11 @@
     const status=$('pushActionStatus');
     if(status){status.textContent=pushActionNotice.text;status.classList.toggle('is-error',pushActionNotice.isError);}
   }
+  function pushEventScopeSummary(config=pushConfigSnapshot()){
+    const events=config&&typeof config==='object'&&config.events&&typeof config.events==='object'?config.events:{};
+    const count=pushEventOptions.filter(([key])=>events[key]!==false).length;
+    return `通知事件范围（已开启 ${count}/${pushEventOptions.length}）`;
+  }
   function renderPushSettingsBlock(){
     const config=pushConfigSnapshot(), env=pushEnvSnapshot();
     const bark=config.bark || {}, webhook=config.webhook || {};
@@ -1087,10 +1395,9 @@
     const devices=subscriptions.length?`<section class="push-device-section" aria-labelledby="pushDeviceTitle"><h5 id="pushDeviceTitle">已订阅设备</h5><div class="push-device-list">${subscriptions.map(item=>{
       const id=String(item.id ?? ''), current=item===local;
       const name=item.label || env.deviceLabel || '未命名设备';
-      const host=item.endpoint_host || item.endpoint_masked || '端点未知';
+      const host=item.endpoint_host || item.endpoint_masked || '设备地址未知';
       return `<div class="push-device-row"><div class="push-device-copy"><div class="push-device-name"><strong>${escapeHtml(name)}</strong>${current?'<span class="push-tag is-current">当前设备</span>':''}<span class="push-tag">${escapeHtml(item.platform || '浏览器')}</span></div><small class="push-device-host" title="${escapeHtml(item.endpoint_masked || host)}">${escapeHtml(host)}</small>${item.last_error?`<small class="push-device-error">最近错误：${escapeHtml(item.last_error)}</small>`:''}</div><button type="button" class="soft-btn is-sm push-remove-btn" data-push-remove="${escapeHtml(id)}"${id?'':' disabled'}>移除</button></div>`;
     }).join('')}</div></section>`:'';
-    const open=Boolean(bark.enabled || webhook.enabled)?' open':'';
     const barkConfigured=Boolean(bark.configured), webhookConfigured=Boolean(webhook.configured);
     const baseUrl=config.public_base_url || (typeof location!=='undefined' && location.origin && location.origin!=='null'?location.origin:'https://hub.example.com');
     return `<section class="push-settings-card" aria-labelledby="pushDeviceHeading">
@@ -1098,16 +1405,16 @@
       ${guide}
       <div class="push-actions"><button type="button" class="soft-btn is-accent" id="pushSubscribeBtn" data-push-action="subscribe"${canSubscribe?'':' disabled'}>${local?'关闭本设备推送':'开启本设备推送'}</button><button type="button" class="soft-btn" id="pushTestBtn" data-push-action="test"${local?'':' disabled'}>发测试推送</button></div>
       <p id="pushActionStatus" class="push-action-status${pushActionNotice.isError?' is-error':''}" role="status" aria-live="polite">${escapeHtml(pushActionNotice.text)}</p>
-      <div class="push-event-section"><h5>推送事件</h5><div class="push-event-pills" id="pushEventPills" role="group" aria-label="推送事件范围">${eventButtons}</div></div>
+      <details class="settings-fold-card" id="pushEventScopeFold"><summary>${pushEventScopeSummary(config)}</summary><div class="push-event-section"><div class="push-event-pills" id="pushEventPills" role="group" aria-label="推送事件范围">${eventButtons}</div></div></details>
       ${devices}
-      <details id="pushExternalChannels" class="setting-fold push-external-fold"${open}><summary>Bark 与 Webhook</summary><div class="setting-fold-body push-external-body">
-        <form class="push-form push-base-form" data-push-form="base"><label class="push-field push-field-wide"><span>跳转基础网址</span><input class="clean-input" id="pushPublicBaseUrl" name="public_base_url" type="url" inputmode="url" value="${escapeHtml(baseUrl)}" placeholder="https://hub.example.com" autocomplete="url" /></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBaseBtn">保存基础网址</button></div></form>
-        <section class="push-channel-card" aria-labelledby="pushBarkTitle"><div class="push-channel-head"><h5 id="pushBarkTitle">Bark</h5><button type="button" class="setting-switch" role="switch" aria-checked="${Boolean(bark.enabled)}" aria-label="启用 Bark" data-push-toggle="bark" data-value="${!bark.enabled}"><span class="switch-thumb"></span></button></div>
+      <details id="pushExternalChannels" class="setting-fold push-external-fold"><summary>Bark 与 Webhook</summary><div class="setting-fold-body push-external-body">
+        <form class="push-form push-base-form" data-push-form="base"><label class="push-field push-field-wide"><span>通知点击跳转地址</span><input class="clean-input" id="pushPublicBaseUrl" name="public_base_url" type="url" inputmode="url" value="${escapeHtml(baseUrl)}" placeholder="https://hub.example.com" autocomplete="url" /><small class="push-field-hint">网页推送与 IM 聊天通道（微信/飞书/Telegram）共用此跳转地址</small></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBaseBtn">保存基础网址</button></div></form>
+        <details class="settings-fold-card push-channel-fold" id="pushBarkFold"><summary>Bark 配置</summary><section class="push-channel-card" aria-labelledby="pushBarkTitle"><div class="push-channel-head"><h5 id="pushBarkTitle">Bark</h5><button type="button" class="setting-switch" role="switch" aria-checked="${Boolean(bark.enabled)}" aria-label="启用 Bark" data-push-toggle="bark" data-value="${!bark.enabled}"><span class="switch-thumb"></span></button></div>
           <form class="push-form" data-push-form="bark"><label class="push-field push-field-wide"><span>Bark 推送地址</span><input class="clean-input" id="pushBarkUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(barkConfigured?bark.url_masked || '已配置，留空保持不变':'https://api.day.app/你的密钥')}" /><button type="button" class="push-clear-btn" data-push-clear="bark"${barkConfigured?'':' disabled'}>清空</button></label><label class="push-field"><span>分组</span><input class="clean-input" id="pushBarkGroup" name="group" value="${escapeHtml(bark.group || '')}" placeholder="CrewDeck" autocomplete="off" /></label><label class="push-field"><span>级别</span><select class="clean-input" id="pushBarkLevel" name="level"><option value="timeSensitive"${bark.level==='timeSensitive'?' selected':''}>时效性 · 可穿透专注模式</option><option value="active"${bark.level!=='timeSensitive' && bark.level!=='passive'?' selected':''}>默认</option><option value="passive"${bark.level==='passive'?' selected':''}>静默</option></select></label><label class="push-field push-field-wide"><span>铃声 <small>可选</small></span><input class="clean-input" id="pushBarkSound" name="sound" value="${escapeHtml(bark.sound || '')}" placeholder="留空使用 Bark 默认铃声" autocomplete="off" /></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBarkBtn">保存 Bark</button><button type="button" class="soft-btn is-sm" id="pushTestBarkBtn" data-push-action="test" data-channel="bark"${barkConfigured?'':' disabled'}>测试 Bark</button></div></form>
-        </section>
-        <section class="push-channel-card" aria-labelledby="pushWebhookTitle"><div class="push-channel-head"><h5 id="pushWebhookTitle">Webhook</h5><button type="button" class="setting-switch" role="switch" aria-checked="${Boolean(webhook.enabled)}" aria-label="启用 Webhook" data-push-toggle="webhook" data-value="${!webhook.enabled}"><span class="switch-thumb"></span></button></div>
+        </section></details>
+        <details class="settings-fold-card push-channel-fold" id="pushWebhookFold"><summary>Webhook 配置</summary><section class="push-channel-card" aria-labelledby="pushWebhookTitle"><div class="push-channel-head"><h5 id="pushWebhookTitle">Webhook</h5><button type="button" class="setting-switch" role="switch" aria-checked="${Boolean(webhook.enabled)}" aria-label="启用 Webhook" data-push-toggle="webhook" data-value="${!webhook.enabled}"><span class="switch-thumb"></span></button></div>
           <form class="push-form" data-push-form="webhook"><label class="push-field"><span>格式</span><select class="clean-input" id="pushWebhookFormat" name="format"><option value="generic"${webhook.format!=='ntfy' && webhook.format!=='feishu'?' selected':''}>通用 JSON</option><option value="ntfy"${webhook.format==='ntfy'?' selected':''}>ntfy</option><option value="feishu"${webhook.format==='feishu'?' selected':''}>飞书</option></select></label><label class="push-field"><span>密钥 Secret <small>可选</small></span><input class="clean-input" id="pushWebhookSecret" name="secret" type="password" autocomplete="new-password" placeholder="${webhook.secret_configured?'已配置，留空保持不变':'可选'}" /></label><label class="push-field push-field-wide"><span>Webhook 地址</span><input class="clean-input" id="pushWebhookUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(webhookConfigured?webhook.url_masked || '已配置，留空保持不变':'https://example.com/push')}" /><button type="button" class="push-clear-btn" data-push-clear="webhook"${webhookConfigured?'':' disabled'}>清空</button></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveWebhookBtn">保存 Webhook</button><button type="button" class="soft-btn is-sm" id="pushTestWebhookBtn" data-push-action="test" data-channel="webhook"${webhookConfigured?'':' disabled'}>测试 Webhook</button></div></form>
-        </section>
+        </section></details>
       </div></details>
     </section>`;
   }
@@ -1126,10 +1433,13 @@
       // 后台刷新不得冲掉用户正在编辑的推送表单，有脏表单时直接返回当前快照。
       if(!force && typeof block.querySelectorAll==='function' && Array.from(block.querySelectorAll('form')).some(form=>isSettingsFormDirty(form)))return pushConfigSnapshot();
       const open=block.querySelector('#pushExternalChannels')?.open;
+      const foldIds=['pushEventScopeFold','pushBarkFold','pushWebhookFold'];
+      const foldState=Object.fromEntries(foldIds.map(id=>[id,block.querySelector('#'+id)?.open===true]));
       const focused=block.contains(document.activeElement)?document.activeElement.id:'';
       const top=block.getBoundingClientRect().top;
       block.innerHTML=renderPushSettingsBlock();
       if(open)$('pushExternalChannels').open=true;
+      for(const id of foldIds){const fold=$(id);if(fold&&foldState[id])fold.open=true;}
       if(focused)$(focused)?.focus({preventScroll:true});
       else if(top<0)block.scrollIntoView({block:'nearest'});
       // 重绘后重建基线并同步底栏，避免新表单被误判为「未保存」。
@@ -1250,9 +1560,12 @@
       button.setAttribute('aria-pressed',String(enabled));button.classList.toggle('is-active',enabled);
       const config=pushConfigSnapshot(), events={...(config.events || {})};
       events[eventKey]=enabled;config.events=events;state.pushConfig=config;
+      const summary=button.closest('#pushEventScopeFold')?.querySelector('summary');
+      const syncEventScopeSummary=()=>{if(summary)summary.textContent=pushEventScopeSummary(config);};
+      syncEventScopeSummary();
       if(typeof savePushSettings!=='function'){showToast('推送模块尚未就绪，事件范围暂未保存');return;}
-      try{const saved=await savePushSettings({events:{[eventKey]:enabled}});if(saved && typeof saved==='object')state.pushConfig=saved;markSettingsSavedFlash('已即时保存');}
-      catch(err){button.setAttribute('aria-pressed',String(!enabled));button.classList.toggle('is-active',!enabled);events[eventKey]=!enabled;showToast(err.message || '事件范围保存失败');}
+      try{const saved=await savePushSettings({events:pushEventSettingsSnapshot(config)});if(saved && typeof saved==='object')state.pushConfig=saved;markSettingsSavedFlash('已即时保存');}
+      catch(err){button.setAttribute('aria-pressed',String(!enabled));button.classList.toggle('is-active',!enabled);events[eventKey]=!enabled;syncEventScopeSummary();showToast(err.message || '事件范围保存失败');}
       return;
     }
     const toggle=button.dataset.pushToggle;
@@ -1279,44 +1592,224 @@
       case 'cowork':return renderCoworkSettingsCards();
       // 推送与通道：站内/桌面提醒置顶，随后是本设备后台推送与 IM 聊天通道
       case 'channels':return `<div class="setting-group-label">站内与桌面提醒</div><div class="setting-group">
-        ${settingToggle('页面内完成提醒','task_popup_notify',prefs.task_popup_notify,'未触发系统通知时，在页面右上角弹出轻提示卡片')}
-        ${settingToggle('系统桌面通知','browser_notify',prefs.browser_notify,'切离当前会话或窗口处于后台时优先发系统通知，已发系统通知时不重复弹页面卡片')}</div>
+        ${settingToggle('页面内完成提醒','task_popup_notify',prefs.task_popup_notify,'在页面右上角弹出轻提示')}
+        ${settingToggle('系统桌面通知','browser_notify',prefs.browser_notify,'窗口在后台时优先发系统通知，不重复弹页面卡片')}</div>
         <div class="setting-group-label">后台推送与远程通道</div>
         <div id="pushSettingsBlock" class="push-settings-block">${renderPushSettingsBlock()}</div><div id="imChannelsBlock" class="push-settings-block im-channels-block">${typeof renderImChannelsBlock==='function'?renderImChannelsBlock():''}</div>`;
       case 'auth': {
         const gatewayAware = gatewaySettingsVisible();
-        return `<div class="setting-group">${settingToggle('在选模菜单中显示未登录项','show_unauth_engines',prefs.show_unauth_engines,'关闭后，模型选择列表仅展示已完成登录或配置密钥的服务')}${settingToggle('显示本机网关与中转发现','show_local_gateways',prefs.show_local_gateways,'关闭后，未导入的本机网关将从用量页与账号凭据池隐藏，并跳过后台探测')}</div><section id="authServices" class="setting-card">${renderAuthServices()}</section><details id="independentApiSection" class="setting-card setting-fold independent-api"><summary>${gatewayAware ? 'API Key 凭据池与本机网关' : 'API Key 凭据池'}</summary><div class="independent-api-body">${renderCustomProvidersPane()}</div></details>${renderModelMetadataPanel()}${renderLocalGatewaysPanel()}`;
+        return `<div class="setting-group-label">账号与模型服务</div><div class="setting-group">${settingToggle('在选模菜单中显示未登录项','show_unauth_engines',prefs.show_unauth_engines,'关闭后，模型选择列表仅展示已完成登录或配置密钥的服务')}${settingToggle('显示本机网关与中转发现','show_local_gateways',prefs.show_local_gateways,'关闭后，未接入的本机服务不在用量与账号列表中展示，并停止后台检测')}</div><section id="authServices" class="setting-card">${renderAuthServices()}</section><div class="setting-group-label">API 渠道与本机网关</div><details id="independentApiSection" class="setting-card setting-fold independent-api"><summary>${gatewayAware ? 'API Key 凭据池与本机网关' : 'API Key 凭据池'}</summary><div class="independent-api-body">${renderCustomProvidersPane()}</div></details><div class="setting-group-label">模型能力与线路</div>${renderModelMetadataPanel()}${renderLocalGatewaysPanel()}`;
       }
-      case 'network':return `${typeof renderNetworkWorkbenchCard==='function'?renderNetworkWorkbenchCard():''}<section class="setting-card"><div class="setting-card-head"><h4>AI 出口路由</h4></div>${exitContent(false)}</section>${renderCustomExitsPanel()}<section class="setting-card"><div class="setting-card-head"><h4>本机连接</h4></div>${pcContent()}</section>`;
+      case 'network':return `<div class="setting-group-label">网络与出口</div>${typeof renderNetworkWorkbenchCard==='function'?renderNetworkWorkbenchCard():''}${renderExitNetworkCard()}${renderCustomExitsPanel()}<div class="setting-group-label">本机连接</div><section class="setting-card"><div class="setting-card-head"><h4>本机连接</h4></div>${pcContent()}</section>`;
       case 'system':{
         const adminPanelUrl = String(state.adminPanelUrl || '').trim();
         const adminCard = adminPanelUrl
           ? `<section class="setting-card setting-link-card"><div class="setting-copy"><h4>管理工作台</h4><p>在独立页面管理账号、节点订阅与服务状态。</p></div><a class="soft-btn is-accent" href="${escapeHtml(adminPanelUrl)}" target="_blank" rel="noopener noreferrer">打开管理工作台 ↗</a></section>`
           : '';
-        return `<section class="setting-card"><div class="setting-card-head"><h4>登录与访问控制</h4></div><div id="securityPaneBody">${securityContent()}</div></section>${adminCard}${typeof renderClientAppsPanel==='function'?renderClientAppsPanel():''}${renderWorkbenchCustomPanel()}`;
+        const adminHead = adminCard ? `<div class="setting-link-inline">${adminCard}</div>` : '';
+        return `<div class="setting-group-label">登录与访问控制</div><section class="setting-card"><div class="setting-card-head"><h4>登录与访问控制</h4>${adminHead}</div><div id="securityPaneBody">${securityContent()}</div></section><div class="setting-group-label">客户端与工作区</div>${typeof renderClientAppsPanel==='function'?renderClientAppsPanel():''}${renderWorkbenchCustomPanel()}`;
       }
-      default:return `${renderOnboardingEntry()}
+      default:return `
         <div class="setting-group-label">界面显示</div><div class="setting-group">
-        ${settingChoice('界面主题','theme',document.documentElement.dataset.theme,[['light','浅色','sun'],['dark','深色','moon']],'切换明亮浅色或深色外观')}
-        ${settingChoice('对话宽度','chat_width',document.documentElement.dataset.chatWidth||'full',[['full','铺满'],['wide','宽屏'],['standard','适中']],'调整消息流与输入框宽度（宽屏 1080px，适中 880px）')}
-        ${settingChoice('思考过程','thinking_display',prefs.thinking_display||(prefs.hide_thinking?'hidden':'auto'),[['auto','自动收起'],['expanded','默认展开'],['compact','紧凑阶段'],['hidden','隐藏']],'自动模式在过程直播时展开、正文出现后收起；紧凑模式保留阶段汇报与运行工具')}
+        ${settingChoice('界面主题','theme',document.documentElement.dataset.theme,[['light','浅色','sun'],['dark','深色','moon']],'')}
+        ${settingChoice('对话宽度','chat_width',document.documentElement.dataset.chatWidth||'full',[['full','铺满'],['wide','宽屏'],['standard','适中']],'铺满更开阔；宽屏与适中会收窄阅读区')}
+        ${settingChoice('思考过程','thinking_display',prefs.thinking_display||(prefs.hide_thinking?'hidden':'auto'),[['auto','自动收起'],['expanded','默认展开'],['compact','紧凑阶段'],['hidden','隐藏']],'自动：过程展开、正文收起；紧凑：仅留阶段汇报与运行工具')}
         ${settingChoice('侧栏默认分组','sidebar_group_by',effectiveSidebarGroupBy(),sidebarGroups,'按项目目录、Git 仓库、运行环境或会话状态归类，也可平铺展示')}</div>
         <div class="setting-group-label">输入方式</div><div class="setting-group">
-        ${settingToggle('按 Enter 发送消息','enter',localStorage.getItem('tailai:enter')==='on','开启后按 Enter 发送、Shift+Enter 换行；关闭时按 Ctrl+Enter 发送')}
-        ${settingChoice('待办发送后切换对话','send_next_mode',getSendNextMode(),[['enter','Enter'],['ctrl_enter','Ctrl+Enter'],['off','关闭']],'回复待回答或待确认对话时，发完自动轻提示并切至下一条待处理对话')}</div>
+        ${settingToggle('按 Enter 发送消息','enter',localStorage.getItem('tailai:enter')==='on','Enter 发送，Shift+Enter 换行；关闭后改用 Ctrl+Enter')}
+        ${settingChoice('待办发送后切换对话','send_next_mode',getSendNextMode(),[['enter','Enter'],['ctrl_enter','Ctrl+Enter'],['off','关闭']],'回复后自动切至下一条待处理对话')}</div>
+        <details class="settings-fold-card" id="monitorPresetsFold"><summary>监控快捷入口与推荐预设</summary><div class="settings-fold-body">
+        ${renderOnboardingEntry()}
         <div class="setting-group-label">CLI 监控与辅助</div><div class="setting-group">
-        <div class="setting-choice"><div class="setting-copy"><strong>底栏监控胶囊</strong><small>选择底栏实时展示的上下文与阶段信息，至少保留一项</small></div><div class="hud-capsule-picks" role="group" aria-label="底栏监控胶囊">${hudCapsuleChoices()}</div></div>
-        ${renderAgyAutoCompactSetting()}
+        <article class="setting-row-card" data-setting-row-card><div class="setting-choice"><div class="setting-copy"><strong>底栏监控胶囊</strong><small>选择底栏实时展示的上下文与阶段信息，至少保留一项</small></div><div class="hud-capsule-picks" role="group" aria-label="底栏监控胶囊">${hudCapsuleChoices()}</div></div></article></div>
+        </div></details>
+        <details class="setting-card setting-fold" id="advancedContextFold"><summary class="setting-fold-summary"><span>高级上下文与翻译配置</span></summary><div class="setting-fold-body">
+        <div class="setting-group-label">上下文压缩</div><div class="setting-group">
+        ${renderAgyAutoCompactSetting()}</div>
+        <div class="setting-group-label">思考翻译</div><div class="setting-group">
         ${settingToggle('英文思考自动附中文译文','auto_translate_thinking',prefs.auto_translate_thinking,'展开英文为主的推理过程时，自动在下方显示中文对照翻译','data-pref-toggle')}${renderTranslateConfig()}</div>
-        <div class="setting-group-label">对话标题</div><div class="setting-group title-settings">
-        <p class="title-settings-note">AGY / Kimi 自动优先同步原 CLI 标题（零额外消耗）；Codex / Claude / Pi / Droid 等在首轮后用下方轻模型总结，并回写同步 Codex，不覆盖手动重命名。</p>
-        ${settingToggle('自动同步 / 总结对话标题','auto_title_enabled',prefs.auto_title_enabled,'优先采用原生 CLI 标题；没有原生标题时再调用轻模型，手动重命名始终保留','data-pref-toggle')}
+        <div class="setting-group-label">对话标题总结</div><div class="setting-group title-settings">
+        <p class="title-settings-note">AGY / Kimi 自动同步原 CLI 标题，不额外消耗；Codex / Claude / Pi / Droid 等首轮后用下方轻模型总结并回写同步。</p>
+        ${settingToggle('自动同步 / 总结对话标题','auto_title_enabled',prefs.auto_title_enabled,'首轮回复后后台异步提炼标题，不覆盖手动重命名','data-pref-toggle')}
         <div id="titleHeavyNotice" data-title-heavy-notice>${titleHeavyNotice()}</div>
-        <label class="setting-choice"><span class="setting-copy"><strong>总结渠道</strong></span><select class="setting-select" id="autoTitleEngineSel" data-auto-title-engine>${titleEngineSelectOptions()}</select></label>
-        <label class="setting-choice"><span class="setting-copy"><strong>总结模型</strong></span><select class="setting-select" id="autoTitleModelSel" data-auto-title-model>${titleSelectOptions(titleSummaryModelOptions(prefs.auto_title_engine), prefs.auto_title_model)}</select></label>
-        <div class="setting-choice title-history-action"><div class="setting-copy"><strong>历史对话标题</strong><small>按批次更新旧标题，默认跳过手动重命名对话</small></div><button type="button" class="soft-btn" id="openBatchRegenTitlesBtn">批量重新生成</button></div></div>`;
+        <article class="setting-row-card" data-setting-row-card><label class="setting-choice"><span class="setting-copy"><strong>总结渠道</strong></span><select class="setting-select" id="autoTitleEngineSel" data-auto-title-engine>${titleEngineSelectOptions()}</select></label></article>
+        <article class="setting-row-card" data-setting-row-card><label class="setting-choice"><span class="setting-copy"><strong>总结模型</strong></span><select class="setting-select" id="autoTitleModelSel" data-auto-title-model>${titleSelectOptions(titleSummaryModelOptions(prefs.auto_title_engine), prefs.auto_title_model)}</select></label></article>
+        <article class="setting-row-card" data-setting-row-card><div class="setting-choice title-history-action"><div class="setting-copy"><strong>历史对话标题</strong><small>按批次补全历史旧标题</small></div><button type="button" class="soft-btn" id="openBatchRegenTitlesBtn">批量重新生成</button></div></article></div>
+        </div></details>`;
     }
   }
+  // 自定义渠道双栏表单：左侧目录勾选，右侧单模型参数。
+  // 渠道保存仍走原有 /api/custom-providers 字段；模型参数复用已有 /api/settings/model-metadata 契约。
+  let providerDualSelectedModel='';
+  const providerThinkingLevels=['off','minimal','low','medium','high','xhigh','max'];
+  function providerDualModelList(draft){
+    return [...new Set((Array.isArray(draft?.models)?draft.models:[]).map(model=>String(model||'').trim()).filter(Boolean))];
+  }
+  function providerDualSavedProvider(draft){
+    return (state.customProviders||[]).find(provider=>provider.id===draft?.id)||null;
+  }
+  function providerDualMetadata(model,savedProvider){
+    const source=savedProvider?.model_metadata;
+    const providerMeta=source&&typeof source==='object'?(source[model]||Object.entries(source).find(([key])=>key.toLocaleLowerCase()===model.toLocaleLowerCase())?.[1]):null;
+    const overrides=state.modelMetadataOverrides||{};
+    const override=overrides[model]||Object.entries(overrides).find(([key])=>key.toLocaleLowerCase()===model.toLocaleLowerCase())?.[1];
+    return {...(providerMeta&&typeof providerMeta==='object'?providerMeta:{}),...(override&&typeof override==='object'?override:{})};
+  }
+  function providerDualTokenText(value){
+    const number=Number(value);
+    if(!Number.isFinite(number)||number<=0)return '未设置';
+    return number>=1000000?`${(number/1000000).toFixed(number%1000000?1:0)}M`:number>=1000?`${(number/1000).toFixed(number%1000?1:0)}K`:String(number);
+  }
+  function providerDualEffortSet(meta){return providerThinkingLevels.filter(level=>meta?.thinking_level_map?.[level]!==null&&meta?.thinking_level_map?.[level]!==undefined);}
+  function providerDualModelRowsHtml(draft){
+    const saved=providerDualSavedProvider(draft),models=providerDualModelList(draft);
+    if(!models.length)return '<div class="provider-model-empty quota-note" data-provider-model-empty>尚未获取模型。可先填写地址与 Key 获取，或在下方手动追加模型 ID。</div>';
+    return models.map(model=>{
+      const meta=providerDualMetadata(model,saved),efforts=providerDualEffortSet(meta),image=Array.isArray(meta.input)&&meta.input.includes('image');
+      const summary=[`上下文 ${providerDualTokenText(meta.context_window)}`,`输出 ${providerDualTokenText(meta.max_tokens)}`,efforts.length?`思考 ${efforts.join('/')}`:'思考未配置',image?'附件图片':'纯文本'].join(' · ');
+      return `<div class="provider-model-row${providerDualSelectedModel===model?' is-selected':''}" data-provider-model-row="${escapeHtml(model)}" style="border:1px solid var(--line);border-radius:10px;padding:9px;display:flex;gap:9px;align-items:flex-start">
+        <label style="display:flex;align-items:center;min-height:24px"><input type="checkbox" data-provider-model-toggle value="${escapeHtml(model)}" name="provider_model_selection" ${draft.models.includes(model)?'checked':''} aria-label="启用模型 ${escapeHtml(model)}" /></label>
+        <button type="button" data-provider-model-select="${escapeHtml(model)}" class="provider-model-select" style="border:0;background:transparent;color:inherit;text-align:left;padding:0;min-width:0;flex:1;cursor:pointer"><strong class="mono" style="display:block;overflow-wrap:anywhere">${escapeHtml(model)}</strong><small style="display:block;color:var(--ink-3);line-height:1.5;margin-top:3px">${escapeHtml(summary)}</small></button>
+      </div>`;
+    }).join('');
+  }
+  function providerDualGridStyle(){
+    return `display:grid;gap:14px;align-items:start;grid-template-columns:${window.matchMedia?.('(min-width:761px)')?.matches?'minmax(0,1fr) minmax(0,1fr)':'minmax(0,1fr)'}`;
+  }
+  function syncProviderDualLayout(){
+    const body=$('customProviderForm')?.querySelector('.provider-dual-body');if(body)body.setAttribute('style',providerDualGridStyle());
+  }
+  if(typeof window!=='undefined'&&typeof window.addEventListener==='function')window.addEventListener('resize',syncProviderDualLayout);
+  function providerDualParamsHtml(draft){
+    const model=providerDualSelectedModel;
+    if(!model)return '<div class="provider-model-params-empty quota-note">先从左侧选择或追加一个模型，再微调参数。</div>';
+    const meta=providerDualMetadata(model,providerDualSavedProvider(draft)),efforts=new Set(providerDualEffortSet(meta)),image=Array.isArray(meta.input)&&meta.input.includes('image');
+    return `<div class="provider-model-params-head"><strong class="mono" data-provider-param-model>${escapeHtml(model)}</strong><small>参数通过现有模型元数据接口保存，不改变渠道 JSON 必填字段。</small></div>
+      <div class="provider-model-param-grid" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
+        <label><span class="field-label">上下文窗口</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-context value="${escapeHtml(meta.context_window??'')}" placeholder="如 272000" /></label>
+        <label><span class="field-label">最大输出</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-max-output value="${escapeHtml(meta.max_tokens??'')}" placeholder="如 65536" /></label>
+      </div>
+      <div class="provider-model-effort"><span class="field-label">思考等级</span><div class="effort-pills" role="group" aria-label="模型思考等级">${providerThinkingLevels.map(level=>`<button type="button" class="mini-seg${efforts.has(level)?' is-active':''}" data-provider-effort="${level}" aria-pressed="${efforts.has(level)}">${level}</button>`).join('')}</div></div>
+      <label class="provider-model-attachment" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-provider-attachment ${image?'checked':''} /> 支持图片附件</label>
+      <div class="provider-model-param-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="soft-btn is-accent btn-mono-primary" data-provider-model-save>保存模型参数</button><span class="quota-note" data-provider-param-status role="status"></span></div>`;
+  }
+  function refreshProviderDualParams(){
+    const form=$('customProviderForm');if(!form)return;
+    const slot=form.querySelector('[data-provider-model-params]');if(slot)slot.innerHTML=providerDualParamsHtml(state.customDraft);
+    form.querySelectorAll('[data-provider-model-row]').forEach(row=>row.classList.toggle('is-selected',row.dataset.providerModelRow===providerDualSelectedModel));
+  }
+  function filterProviderDualModels(raw){
+    const form=$('customProviderForm');if(!form)return;
+    const query=String(raw||'').trim().toLocaleLowerCase();let count=0;
+    form.querySelectorAll('[data-provider-model-row]').forEach(row=>{const hit=!query||(row.textContent||'').toLocaleLowerCase().includes(query);row.hidden=!hit;if(hit)count++;});
+    const empty=form.querySelector('[data-provider-model-empty]');if(empty)empty.hidden=Boolean(query&&count);
+    const status=form.querySelector('[data-provider-model-count]');if(status)status.textContent=query?`${count} 个匹配模型`:`${form.querySelectorAll('[data-provider-model-row]').length} 个模型`;
+  }
+  async function saveProviderDualModelParams(button){
+    const form=button?.closest?.('#customProviderForm'),model=providerDualSelectedModel;
+    if(!form||!model)return;
+    const contextRaw=String(form.querySelector('[data-provider-context]')?.value||'').trim();
+    const maxRaw=String(form.querySelector('[data-provider-max-output]')?.value||'').trim();
+    const context=contextRaw?Number(contextRaw):null,maxOutput=maxRaw?Number(maxRaw):null;
+    const validPositive=value=>value===null||(Number.isInteger(value)&&value>0&&value<=2147483647);
+    if(!validPositive(context)||!validPositive(maxOutput)||(context&&maxOutput&&maxOutput>context)){
+      const status=form.querySelector('[data-provider-param-status]');if(status)status.textContent='请填写正整数，且最大输出不能超过上下文窗口。';
+      return;
+    }
+    const efforts=new Set([...form.querySelectorAll('[data-provider-effort][aria-pressed="true"]')].map(item=>item.dataset.providerEffort));
+    const thinkingMap=Object.fromEntries(providerThinkingLevels.map(level=>[level,efforts.has(level)?level:null]));
+    const payload={model_id:model,reasoning:efforts.size>0,input:form.querySelector('[data-provider-attachment]')?.checked?['text','image']:['text'],thinking_level_map:thinkingMap};
+    if(context!==null)payload.context_window=context;
+    if(maxOutput!==null)payload.max_tokens=maxOutput;
+    button.disabled=true;button.textContent='保存中…';
+    try{
+      const res=await apiFetch('/api/settings/model-metadata',{method:'POST',body:JSON.stringify(payload)});
+      state.modelMetadataOverrides=res.overrides||state.modelMetadataOverrides||{};
+      if(res.context_windows)state.contextWindows=res.context_windows;
+      if(res.model_pricing)state.modelPricing=res.model_pricing;
+      if(typeof invalidateStageCache==='function')invalidateStageCache();
+      const status=form.querySelector('[data-provider-param-status]');if(status)status.textContent='已保存';
+      showToast('模型参数已保存');
+      // 只刷新左栏摘要与右栏回显，保留搜索词和正在编辑的渠道基础字段。
+      const list=form.querySelector('[data-provider-model-list]');if(list)list.innerHTML=providerDualModelRowsHtml(state.customDraft);
+      refreshProviderDualParams();
+      filterProviderDualModels(form.querySelector('[data-provider-model-search]')?.value||'');
+    }catch(error){const status=form.querySelector('[data-provider-param-status]');if(status)status.textContent=error.message||'模型参数保存失败';}
+    finally{button.disabled=false;button.textContent='保存模型参数';}
+  }
+
+  // 覆盖 30_usage_analytics.js 的同名渲染函数；所有既有 id/data-* 与保存入口保持兼容。
+  function renderCustomProviderForm(){
+    const official=state.customProviders.find(provider=>provider.id===officialId);
+    const draft=state.customDraft,preset=draft.id===officialId;
+    const protocol=preset?'openai-responses':normalizeGatewayProtocol(draft.protocol);
+    const protoPills=gatewayProtocols.map(([id,label])=>`<button type="button" class="mini-seg ${protocol===id?'is-active':''}" data-draft-proto="${id}" aria-pressed="${protocol===id}">${escapeHtml(label)}</button>`).join('');
+    const exitPills=availableExitOptions().map(exit=>`<button type="button" class="mini-seg ${draft.default_exit===exit.id?'is-active':''}" data-draft-exit="${exit.id}">${escapeHtml(exit.label)}</button>`).join('');
+    const savedProvider=providerDualSavedProvider(draft),limits=renderBudgetInputs({...savedProvider,...draft});
+    const presetBar=renderProviderPresetBar(draft),remoteConfig=renderRemoteQuotaConfig(draft,savedProvider);
+    const models=providerDualModelList(draft);
+    if(!models.includes(providerDualSelectedModel))providerDualSelectedModel=draft.default_model&&models.includes(draft.default_model)?draft.default_model:(models[0]||'');
+    const head=`<div class="channel-form-head"><strong>${!draft.id?'新增 API 渠道':(preset?'编辑渠道：OpenAI 官方 API':'编辑渠道：'+escapeHtml(draft.name))}</strong><div class="quota-actions">${draft.id?'<button type="button" class="soft-btn is-sm" id="resetCustomDraftBtn">切换新建</button>':''}${state.customProviders.length>0?'<button type="button" class="soft-btn is-sm" id="closeCustomFormBtn">收起</button>':''}</div></div>${presetBar}`;
+    if(preset)return `<form id="customProviderForm" class="custom-form-box provider-dual-modal" data-official="true">${head}
+      <label><span class="field-label">Base URL（官方地址）</span><input class="clean-input mono" value="${openAIBase}" readonly></label>
+      <label for="cpKeyInp"><span class="field-label">${official?'OpenAI API Key（留空同步模型，输入新 Key 可替换）':'OpenAI API Key'}</span><input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="sk-…" value="${escapeHtml(draft.api_key)}" ${official?'':'required'}></label>
+      <div><span class="field-label">默认出口线路</span><div class="effort-pills">${exitPills}</div></div>${limits}${remoteConfig}${renderProviderMountFields(protocol,draft)}
+      <div class="quota-actions"><button type="submit" class="solid-btn btn-mono-primary">${draft.mount_pending?'重试挂载':'保存并同步模型'}</button></div><div class="quota-note" role="status" id="officialKeyStatus">${escapeHtml(draft.mount_status||'')}</div></form>`;
+    return `<form id="customProviderForm" class="custom-form-box provider-dual-modal" data-official="false">${head}
+      <div class="provider-dual-basics" style="display:grid;gap:10px">
+        <div class="form-grid-2"><div><label class="field-label">渠道名称</label><input id="cpNameInp" class="clean-input" placeholder="如：DeepSeek / OpenRouter / 自建中转" value="${escapeHtml(draft.name)}" required /></div><div><label class="field-label">Base URL（自动兼容末尾有无 /v1）</label><input id="cpUrlInp" class="clean-input mono" placeholder="https://api.example.com/v1" value="${escapeHtml(draft.base_url)}" required /></div></div>
+        <div><label class="field-label">API Key${draft.id?'（留空则保持原已存密钥不变）':''}</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${draft.id?'已加密保存，如需更换请输入新 Key':'sk-...'}" value="${escapeHtml(draft.api_key)}" ${draft.id?'':'required'} /><button type="button" class="soft-btn" id="fetchDraftModelsBtn">获取模型</button></div></div>
+        <div><span class="field-label">协议格式</span><div class="effort-pills">${protoPills}</div></div>
+        <div><span class="field-label">默认出口线路</span><div class="effort-pills">${exitPills}</div></div>
+        <div id="cpFetchMsg" class="quota-note" hidden></div>
+      </div>
+      <div class="provider-dual-body" style="${providerDualGridStyle()}">
+        <section class="provider-model-list" aria-label="模型目录" style="min-width:0;border:1px solid var(--line);border-radius:12px;padding:12px;display:grid;gap:9px">
+          <div class="provider-model-list-head"><strong>模型目录</strong><span class="quota-note" data-provider-model-count>${models.length} 个模型</span></div>
+          <input type="search" class="clean-input" data-provider-model-search placeholder="搜索模型 ID…" autocomplete="off" aria-label="搜索模型 ID" style="font-size:16px" />
+          <div class="provider-model-list-rows" data-provider-model-rows style="display:grid;gap:7px;max-height:330px;overflow-y:auto">${providerDualModelRowsHtml(draft)}</div>
+          <div class="provider-model-append" style="display:flex;gap:7px;flex-wrap:wrap"><input class="clean-input mono" data-provider-model-add placeholder="手动追加模型 ID" autocomplete="off" style="flex:1;min-width:140px;font-size:16px" /><button type="button" class="soft-btn is-sm" data-provider-model-add-btn>追加</button></div>
+        </section>
+        <section class="provider-model-params" data-provider-model-params aria-label="模型参数" style="min-width:0;border:1px solid var(--line);border-radius:12px;padding:12px;display:grid;gap:12px">${providerDualParamsHtml(draft)}</section>
+      </div>
+      ${limits}${remoteConfig}${renderProviderMountFields(protocol,draft)}
+      <div class="quota-actions"><button type="submit" class="solid-btn btn-mono-primary" id="saveCustomProvBtn">${draft.mount_pending?'重试挂载':draft.id?'保存修改':'保存渠道'}</button></div><div class="quota-note" role="status" id="customProviderStatus">${escapeHtml(draft.mount_status||'')}</div>
+    </form>`;
+  }
+
+  // 新双栏控件使用文档级委托，局部刷新插槽后无需重新绑定，也不干扰 90_events_init.js 的既有事件。
+  if(typeof document!=='undefined'&&document.body?.addEventListener){
+    document.body.addEventListener('click',event=>{
+      const target=event.target;
+      const select=target.closest?.('[data-provider-model-select]');
+      if(select){event.preventDefault();event.stopImmediatePropagation();providerDualSelectedModel=select.dataset.providerModelSelect;refreshProviderDualParams();return;}
+      const effort=target.closest?.('[data-provider-effort]');
+      if(effort){event.preventDefault();event.stopImmediatePropagation();const active=effort.getAttribute('aria-pressed')==='true';effort.setAttribute('aria-pressed',String(!active));effort.classList.toggle('is-active',!active);return;}
+      const add=target.closest?.('[data-provider-model-add-btn]');
+      if(add){event.preventDefault();event.stopImmediatePropagation();const form=add.closest('form'),input=form?.querySelector('[data-provider-model-add]'),model=String(input?.value||'').trim();if(!model){input?.focus();return;}state.customDraft.models=providerDualModelList({models:[...(state.customDraft.models||[]),model]});providerDualSelectedModel=model;if(!state.customDraft.default_model)state.customDraft.default_model=model;state.customDraft.mount_pending=false;refreshCustomPane();return;}
+      const save=target.closest?.('[data-provider-model-save]');
+      if(save){event.preventDefault();event.stopImmediatePropagation();void saveProviderDualModelParams(save);}
+    },true);
+    document.body.addEventListener('change',event=>{
+      const checkbox=event.target.closest?.('[data-provider-model-toggle]');if(!checkbox)return;
+      event.stopImmediatePropagation();
+      const model=checkbox.value,models=providerDualModelList(state.customDraft);
+      if(checkbox.checked&&!models.includes(model))models.push(model);
+      if(!checkbox.checked&&models.length===1){checkbox.checked=true;showToast('至少保留一个模型');return;}
+      state.customDraft.models=checkbox.checked?models:models.filter(item=>item!==model);
+      if(!state.customDraft.models.includes(state.customDraft.default_model))state.customDraft.default_model=state.customDraft.models[0]||'';
+      if(!state.customDraft.models.includes(providerDualSelectedModel))providerDualSelectedModel=state.customDraft.default_model;
+      state.customDraft.mount_pending=false;refreshProviderDualParams();
+      if(typeof syncSettingsSaveBar==='function')syncSettingsSaveBar();
+    },true);
+    document.body.addEventListener('input',event=>{
+      const search=event.target.closest?.('[data-provider-model-search]');if(search)filterProviderDualModels(search.value);
+    },true);
+    document.body.addEventListener('keydown',event=>{
+      if(event.key==='Enter'&&event.target.matches?.('[data-provider-model-add]')){event.preventDefault();event.stopImmediatePropagation();event.target.closest('form')?.querySelector('[data-provider-model-add-btn]')?.click();}
+    },true);
+  }
+
   const ONBOARDING_KEY='tailai:onboarding:v1';
   const RECOMMENDED_SNAPSHOT_KEY='tailai:recommended_snapshot:v2';
   const recommendedPresets={
@@ -1325,25 +1818,30 @@
     unattended:{name:'无人值守长跑',values:{subagent_step_timeout:300,default_subagent_timeout:1800,delegate_max_parallel:2,subagent_verify_rounds:2,delegate_review_rounds:3,delegate_direct_max_files:2,subagent_escalate_effort:true,long_task_threshold_min:60,question_timeout_min:15,auto_switch_account:true,client_update_channel:'stable'}}
   };
   const recommendedFields=[
-    {key:'subagent_step_timeout',group:'schedule',title:'单步活跃超时',unit:'秒',kind:'time',min:60,max:600,quick:[120,180,300,600],reason:'避免慢思考被过早打断，同时限制单步空转。',impact:'稳态'},
-    {key:'default_subagent_timeout',group:'schedule',title:'整单超时上限',unit:'秒',kind:'time',min:180,max:1800,quick:[600,1200,1500,1800],reason:'为多轮派单与验收保留完整执行预算。',impact:'稳态'},
-    {key:'delegate_max_parallel',group:'schedule',title:'并发上限',kind:'segment',choices:[[1,'1'],[2,'2'],[4,'4']],reason:'在吞吐与额度消耗之间取平衡。',impact:'省额'},
-    {key:'subagent_verify_rounds',group:'schedule',title:'自动整改轮次',kind:'segment',choices:[[0,'0'],[1,'1'],[2,'2'],[3,'3']],reason:'客观验收未过时，允许子代理在原会话继续整改。',impact:'稳态'},
-    {key:'delegate_review_rounds',group:'schedule',title:'主审打回轮次',kind:'segment',choices:[[1,'1'],[2,'2'],[3,'3']],reason:'限制返工次数，防止审查陷入无限循环。',impact:'省额'},
-    {key:'delegate_direct_max_files',group:'schedule',title:'小单直做上限',kind:'segment',choices:[[0,'关'],[1,'1 文件'],[2,'2 文件'],[3,'3 文件']],reason:'小改动无需派单；0 表示全部委派。',impact:'体验'},
-    {key:'subagent_escalate_effort',group:'schedule',title:'打回自动升档',kind:'switch',reason:'续跑打回任务时提升思考强度，不更换账号。',impact:'稳态'},
-    {key:'auto_title_enabled',group:'title',title:'自动生成对话标题',kind:'switch',reason:'优先同步原生标题，缺失时用轻模型总结。',impact:'体验'},
-    {key:'light_title',group:'title',title:'智能轻模型检测',kind:'switch',reason:'重模型容易触发标题任务 25 秒超时；仅推荐可用轻模型。',impact:'省额'},
-    {key:'default_relay_handoff_mode',group:'title',title:'新建接力默认交接',kind:'segment',choices:[['none','仅指令'],['links','附链接'],['summary','附摘要']],reason:'仅预填新接力弹窗，不改变已有会话。',impact:'体验'},
-    {key:'task_popup_notify',group:'remind',title:'页面完成弹窗',kind:'switch',reason:'任务完成时在页面内显示轻提示。',impact:'体验'},
-    {key:'browser_notify',group:'remind',title:'系统通知',kind:'switch',reason:'开启时复用现有权限检测；拒绝授权不会假装成功。',impact:'体验'},
-    {key:'long_task_threshold_min',group:'remind',title:'长任务提醒阈值',unit:'分钟',kind:'time',min:5,max:240,quick:[15,30,60,120],reason:'运行超过该时长后提醒，可避免频繁打扰。',impact:'体验'},
-    {key:'question_timeout_min',group:'remind',title:'待回答催办阈值',unit:'分钟',kind:'time',min:0,max:120,quick:[0,10,15,30],reason:'0 表示关闭；支持 0–120 分钟，超时后提醒处理待回答问题。',impact:'体验'},
-    {key:'auto_switch_account',group:'remind',title:'同渠道多号自动切号',kind:'switch',reason:'仅在同渠道至少 2 个已登录账号时可用。',impact:'稳态'},
-    {key:'prefer_expiring_credits',group:'remind',title:'临期积分优先',kind:'switch',reason:'积分制渠道优先使用最早到期的有余分账号。',impact:'省额'},
-    {key:'client_update_channel',group:'remind',title:'客户端更新通道',kind:'segment',choices:[['stable','正式版'],['beta','测试版']],reason:'测试版仅手动检查，不会自动弹出更新。',impact:'体验'}
+    {key:'subagent_step_timeout',group:'schedule',title:'单步活跃超时',unit:'秒',kind:'time',min:60,max:600,quick:[120,180,300,600],reason:'兼顾慢思考与空转超时。',impact:'稳态'},
+    {key:'default_subagent_timeout',group:'schedule',title:'整单超时上限',unit:'秒',kind:'time',min:180,max:1800,quick:[600,1200,1500,1800],reason:'预留多轮执行与验收时间。',impact:'稳态'},
+    {key:'delegate_max_parallel',group:'schedule',title:'并发上限',kind:'segment',choices:[[1,'1'],[2,'2'],[4,'4'],[6,'6'],[8,'8']],reason:'平衡速度与额度消耗。',impact:'省额'},
+    {key:'subagent_verify_rounds',group:'schedule',title:'自动整改轮次',kind:'segment',choices:[[0,'0'],[1,'1'],[2,'2'],[3,'3']],reason:'验收未过时，允许原会话继续整改。',impact:'稳态'},
+    {key:'delegate_review_rounds',group:'schedule',title:'主审打回轮次',kind:'segment',choices:[[1,'1'],[2,'2'],[3,'3']],reason:'限制返工，避免无限审查。',impact:'省额'},
+    {key:'delegate_direct_max_files',group:'schedule',title:'小单直做上限',kind:'segment',choices:[[0,'关'],[1,'1 文件'],[2,'2 文件'],[3,'3 文件']],reason:'小改动直接执行，0 表示全部委派。',impact:'体验'},
+    {key:'subagent_escalate_effort',group:'schedule',title:'打回自动升档',kind:'switch',reason:'打回续跑时提升思考强度。',impact:'稳态'},
+    {key:'auto_title_enabled',group:'title',title:'自动生成对话标题',kind:'switch',reason:'优先原生标题，缺失时用轻模型生成。',impact:'体验'},
+    {key:'light_title',group:'title',title:'智能轻模型检测',kind:'switch',reason:'减少标题超时与额度消耗。',impact:'省额'},
+    {key:'default_relay_handoff_mode',group:'title',title:'新建接力默认交接',kind:'segment',choices:[['none','仅指令'],['links','附链接'],['summary','附摘要']],reason:'仅用于新建接力。',impact:'体验'},
+    {key:'task_popup_notify',group:'remind',title:'页面完成弹窗',kind:'switch',reason:'任务完成时轻提示。',impact:'体验'},
+    {key:'browser_notify',group:'remind',title:'系统通知',kind:'switch',reason:'关闭页面后也可接收提醒。',impact:'体验'},
+    {key:'long_task_threshold_min',group:'remind',title:'长任务提醒阈值',unit:'分钟',kind:'time',min:5,max:240,quick:[15,30,60,120],reason:'运行超过设定时长后提醒。',impact:'体验'},
+    {key:'question_timeout_min',group:'remind',title:'待回答催办阈值',unit:'分钟',kind:'time',min:0,max:120,quick:[0,10,15,30],reason:'0 表示关闭，超时提醒待回答问题。',impact:'体验'},
+    {key:'auto_switch_account',group:'remind',title:'同渠道多号自动切号',kind:'switch',reason:'同渠道需至少 2 个已登录账号。',impact:'稳态'},
+    {key:'prefer_expiring_credits',group:'remind',title:'临期积分优先',kind:'switch',reason:'优先消耗最早到期的积分。',impact:'省额'},
+    {key:'client_update_channel',group:'remind',title:'客户端更新通道',kind:'segment',choices:[['stable','正式版'],['beta','测试版']],reason:'测试版仅手动检查。',impact:'体验'}
   ];
   let recommendedDraft=null,recommendedCurrent=null,recommendedPreset='balanced',recommendedBusy=false,recommendedOnlyChanged=false,recommendedError='',recommendedUndoTimer=null;
+  const recommendedPresetHints={
+    balanced:'2 并发 · 30m 提醒 · 自动切号',
+    speed:'4 并发 · 1 轮快审 · 15m 提醒',
+    unattended:'30m 宽超时 · 3 轮严审 · 稳态续跑'
+  };
   function onboardingRecord() {
     try {const value=JSON.parse(localStorage.getItem(ONBOARDING_KEY)||'null');return value&&['done','skipped'].includes(value.status)?value:null;} catch (_) { return null; }
   }
@@ -1358,7 +1856,10 @@
   function recommendedBaseValues(){
     const p=state.uiPrefs||{},r=state.recommendedReminderConfig||{};
     return {subagent_step_timeout:runtimePref('subagent_step_timeout')??180,default_subagent_timeout:runtimePref('default_subagent_timeout')??1500,
-      delegate_max_parallel:delegateMaxParallel(p.delegate_max_parallel),subagent_verify_rounds:runtimePref('subagent_verify_rounds')??2,delegate_review_rounds:runtimePref('delegate_review_rounds')??2,
+      delegate_max_parallel:delegateMaxParallel(p.delegate_max_parallel),
+      // 推荐预设保持既有键集合（由契约测试精确校验）；单号并发上限按当前值读取并维持默认 2 路。
+      subagent_account_max_concurrency:subagentAccountConcurrency(p.subagent_account_max_concurrency),
+      subagent_verify_rounds:runtimePref('subagent_verify_rounds')??2,delegate_review_rounds:runtimePref('delegate_review_rounds')??2,
       delegate_direct_max_files:runtimePref('delegate_direct_max_files')??2,subagent_escalate_effort:p.subagent_escalate_effort!==false,auto_title_enabled:p.auto_title_enabled!==false,light_title:false,
       default_relay_handoff_mode:p.default_relay_handoff_mode||'none',task_popup_notify:p.task_popup_notify!==false,browser_notify:p.browser_notify===true,
       long_task_threshold_min:Number.isInteger(r.long_task_threshold_min)?r.long_task_threshold_min:30,question_timeout_min:Number.isInteger(r.question_timeout_min)?r.question_timeout_min:10,
@@ -1397,9 +1898,15 @@
     if(field.key==='client_update_channel')return value==='beta'?'测试版':'正式版';
     return field.unit?`${value} ${field.unit}`:field.choices?.find(([id])=>String(id)===String(value))?.[1]||String(value);
   }
+  function renderRecommendedSummaryHtml(changed,optimal){
+    return changed
+      ?`<span class="rec-sum-pill is-active"><strong>${changed}</strong> 项待变更</span><span class="rec-sum-dot" aria-hidden="true">·</span><span class="rec-sum-pill"><strong>${optimal}</strong> 项已最优</span>`
+      :`<span class="rec-sum-pill is-ok">当前与所选预设一致（<strong>${optimal}</strong> 项最优）</span>`;
+  }
   function renderOnboardingEntry(){
     const record=onboardingRecord(),snapshot=readRecommendedSnapshot();
-    return `<div class="setting-group onboarding-entry"><div class="setting-copy"><strong>推荐设置</strong><small>三套场景预填，子代理超时、提醒与切号均由你逐项决定${record?` · 已${record.status==='done'?'完成':'跳过'}`:''}</small></div><div class="onboarding-entry-actions">${snapshot?'<button type="button" class="soft-btn is-sm" data-onboarding-restore>还原上次设置</button>':''}<button type="button" class="soft-btn is-accent" id="openOnboardingGuideBtn">打开推荐设置</button></div></div>`;
+    const pill=record?.status==='done'?'<span class="rec-entry-pill is-done">已配置</span>':'<span class="rec-entry-pill">3 套场景预设</span>';
+    return `<div class="setting-group onboarding-entry"><div class="rec-entry-lead"><span class="rec-entry-icon" aria-hidden="true"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M3 5h10M16 5h1M13 3v4M3 10h4M10 10h7M7 8v4M3 15h8M14 15h3M11 13v4"/></svg></span><div class="setting-copy"><div class="rec-entry-title"><strong>推荐设置</strong>${pill}</div><small>选择场景预设，按需微调运行偏好。</small></div></div><div class="onboarding-entry-actions">${snapshot?'<button type="button" class="soft-btn" data-onboarding-restore>还原上次</button>':''}<button type="button" class="soft-btn is-accent" id="openOnboardingGuideBtn"><span>配置推荐项</span><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5"/></svg></button></div></div>`;
   }
   function maybeOpenOnboardingGuide() {if(typeof document!=='undefined'&&$('onboardingOverlay')&&!onboardingRecord())openOnboardingGuide();}
   function closeOnboardingGuide(status) {
@@ -1412,31 +1919,35 @@
   function recommendedRow(field){
     const item=recommendedDiff().find(row=>row.key===field.key);if(!item)return '';
     const value=recommendedDraft[field.key],disabled=recommendedBusy||(field.key==='auto_switch_account'&&recommendedAccountCount()<2);
-    let control='';
-    if(field.kind==='switch')control=`<button type="button" class="setting-switch rec-switch" role="switch" aria-checked="${value}" aria-label="${field.title}" data-rec-key="${field.key}" ${disabled?'disabled':''}><span class="switch-thumb"></span></button>`;
-    else if(field.kind==='segment')control=`<div class="rec-segments" role="group" aria-label="${field.title}">${field.choices.map(([id,label])=>`<button type="button" data-rec-key="${field.key}" data-rec-value="${id}" aria-pressed="${String(value)===String(id)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div>`;
-    else control=`<div class="rec-number-control"><div class="rec-quick" role="group" aria-label="${field.title}快捷档位">${field.quick.map(n=>`<button type="button" data-rec-key="${field.key}" data-rec-value="${n}" aria-pressed="${value===n}" ${disabled?'disabled':''}>${n}</button>`).join('')}</div><label class="rec-number"><input type="number" inputmode="numeric" min="${field.min}" max="${field.max}" step="1" value="${value}" aria-label="${field.title}（${field.min}–${field.max}${field.unit}）" data-rec-number="${field.key}" ${disabled?'disabled':''}><span>${field.unit}</span></label></div>`;
     const badge=item.changed?(item.optimal?'建议优化':'将调整'):'已匹配';
-    const hint=field.key==='auto_switch_account'&&recommendedAccountCount()<2?'当前同渠道不足 2 个已登录账号，开启前请先添加备用账号。':field.reason;
-    return `<article class="rec-row${item.changed?' is-changed':''}${recommendedError?.key===field.key?' has-error':''}" data-rec-row="${field.key}"><div class="rec-row-head"><div class="rec-row-title"><strong>${field.title}</strong><span class="rec-impact">${field.impact}</span></div><span class="rec-badge ${item.changed?'is-change':''}">${badge}</span></div><p class="rec-reason">${hint}</p><div class="rec-row-control"><div class="rec-diff" aria-label="当前值 ${escapeHtml(recommendedFormatValue(field,item.current))}，目标值 ${escapeHtml(recommendedFormatValue(field,item.target))}"><span>${escapeHtml(recommendedFormatValue(field,item.current))}</span><b aria-hidden="true">→</b><span class="rec-target">${escapeHtml(recommendedFormatValue(field,item.target))}</span></div>${control}</div></article>`;
+    const hint=field.key==='auto_switch_account'&&recommendedAccountCount()<2?'同渠道需至少 2 个已登录账号。':field.reason;
+    const diffBox=`<div class="rec-diff${item.changed?'':' is-same'}" aria-label="当前值 ${escapeHtml(recommendedFormatValue(field,item.current))}，目标值 ${escapeHtml(recommendedFormatValue(field,item.target))}"><span>${escapeHtml(recommendedFormatValue(field,item.current))}</span><b aria-hidden="true">→</b><span class="rec-target">${escapeHtml(recommendedFormatValue(field,item.target))}</span></div>`;
+    if(field.kind==='switch'){
+      const sw=`<button type="button" class="setting-switch rec-switch" role="switch" aria-checked="${value}" aria-label="${field.title}" data-rec-key="${field.key}" ${disabled?'disabled':''}><span class="switch-thumb"></span></button>`;
+      return `<article class="rec-row is-switch${item.changed?' is-changed':''}${recommendedError?.key===field.key?' has-error':''}" data-rec-row="${field.key}"><div class="rec-switch-main"><div class="rec-switch-copy"><div class="rec-row-title"><strong>${field.title}</strong><span class="rec-impact">${field.impact}</span><span class="rec-badge ${item.changed?'is-change':''}">${badge}</span></div><p class="rec-reason">${hint}</p>${diffBox}</div>${sw}</div></article>`;
+    }
+    let control='';
+    if(field.kind==='segment')control=`<div class="rec-segments" role="group" aria-label="${field.title}">${field.choices.map(([id,label])=>`<button type="button" data-rec-key="${field.key}" data-rec-value="${id}" aria-pressed="${String(value)===String(id)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div>`;
+    else control=`<div class="rec-number-control"><div class="rec-quick" role="group" aria-label="${field.title}快捷档位">${field.quick.map(n=>`<button type="button" data-rec-key="${field.key}" data-rec-value="${n}" aria-pressed="${value===n}" ${disabled?'disabled':''}>${n}</button>`).join('')}</div><label class="rec-number"><input type="number" inputmode="numeric" min="${field.min}" max="${field.max}" step="1" value="${value}" aria-label="${field.title}（${field.min}–${field.max}${field.unit}）" data-rec-number="${field.key}" ${disabled?'disabled':''}><span>${field.unit}</span></label></div>`;
+    return `<article class="rec-row${item.changed?' is-changed':''}${recommendedError?.key===field.key?' has-error':''}" data-rec-row="${field.key}"><div class="rec-row-head"><div class="rec-row-title"><strong>${field.title}</strong><span class="rec-impact">${field.impact}</span></div><div class="rec-row-meta">${diffBox}<span class="rec-badge ${item.changed?'is-change':''}">${badge}</span></div></div><p class="rec-reason">${hint}</p><div class="rec-row-control">${control}</div></article>`;
   }
   function renderRecommendedBody(){
     const overlay=$('onboardingOverlay');if(!overlay||!recommendedDraft)return;
     const diff=recommendedDiff(),changed=diff.filter(i=>i.changed).length,optimal=diff.filter(i=>!i.changed&&i.optimal).length;
-    overlay.querySelector('[data-rec-summary]').innerHTML=`<span><strong>${changed}</strong> 项将变更 · <strong>${optimal}</strong> 项已最优</span><span class="rec-summary-note">仅预填，点击应用才写入</span>`;
+    overlay.querySelector('[data-rec-summary]').innerHTML=renderRecommendedSummaryHtml(changed,optimal);
     overlay.querySelector('[data-rec-filter]').setAttribute('aria-checked',String(recommendedOnlyChanged));
     overlay.querySelector('[data-rec-apply]').disabled=recommendedBusy||!changed;
     overlay.querySelector('[data-rec-apply]').innerHTML=recommendedBusy?'<span class="rec-spinner" aria-hidden="true"></span> 正在保存…':`应用所选设置（${changed} 项）`;
     overlay.querySelector('.onboarding-card').setAttribute('aria-busy',String(recommendedBusy));
     overlay.querySelector('[data-rec-error]').hidden=!recommendedError;overlay.querySelector('[data-rec-error]').textContent=recommendedError?.message||'';
-    for(const [group,number,title,desc] of [['schedule','01','子代理调度与超时','速度、质量与额度'],['title','02','对话标题与接力','轻量总结与上下文'],['remind','03','提醒、切号与更新','及时知情，不过度打扰']]){
+    for(const [group] of [['schedule'],['title'],['remind']]){
       const section=overlay.querySelector(`[data-rec-group="${group}"]`);if(!section)continue;
       section.hidden=recommendedOnlyChanged&&!diff.some(i=>i.group===group&&i.changed);
       section.querySelector('.rec-group-grid').innerHTML=diff.filter(i=>i.group===group&&(!recommendedOnlyChanged||i.changed)).map(recommendedRow).join('')||'<p class="rec-empty">这一组没有待变更项</p>';
     }
     const selection=titleSummarySelection(),heavy=recommendedDraft.auto_title_enabled&&isHeavyTitleModel(selection.engine,selection.model),light=recommendedTitleModel(selection.engine);
     overlay.querySelector('[data-rec-title-warning]').hidden=!heavy;
-    overlay.querySelector('[data-rec-title-warning]').innerHTML=heavy?(light?`当前标题模型偏重，可能超时或增加消耗。<button type="button" class="soft-btn is-sm" data-rec-light="1">一键切为可用轻模型 ${escapeHtml(light)}</button>`:'当前标题模型偏重，但此渠道没有可用轻模型。已保留原模型，不会写入半套配置。'):'';
+    overlay.querySelector('[data-rec-title-warning]').innerHTML=heavy?(light?`<div class="rec-warn-copy"><span class="rec-warn-dot" aria-hidden="true"></span><span>当前标题模型偏重，易超时或增加消耗</span></div><button type="button" class="soft-btn is-sm" data-rec-light="1">切为轻模型 ${escapeHtml(light)}</button>`:'<div class="rec-warn-copy"><span class="rec-warn-dot" aria-hidden="true"></span><span>当前标题模型偏重，此渠道暂无可用轻模型，已保留原配置</span></div>'):'';
     overlay.querySelectorAll('[data-rec-preset]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.recPreset===recommendedPreset)));
     overlay.querySelector('[data-rec-custom]').hidden=recommendedPreset!=='custom';overlay.querySelector('[data-rec-restore]').hidden=!readRecommendedSnapshot();
   }
@@ -1453,15 +1964,13 @@
     recommendedCurrent=recommendedBaseValues();recommendedOnlyChanged=false;recommendedError='';setRecommendedPreset('balanced',false);
     onboardingReturnFocus=document.activeElement;
     overlay.innerHTML=`<div class="onboarding-card" role="dialog" aria-modal="true" aria-labelledby="onboardingTitle" aria-describedby="onboardingDesc" tabindex="-1">
-      <header class="onboarding-head"><div class="rec-heading"><span class="onboarding-eyebrow">推荐设置 · 由你做主</span><h2 id="onboardingTitle">选一个起点，再逐项微调</h2><p id="onboardingDesc">预设只预填草稿；应用前不会写入。密码、API Key、代理与规则文件均不会自动改写。</p></div><div class="rec-head-actions"><button type="button" class="soft-btn is-sm" data-rec-restore hidden>还原上次设置</button><button type="button" class="onboarding-close" data-onboarding-close aria-label="关闭并跳过">×</button></div></header>
-      <div class="rec-preset-bar"><div class="rec-presets" role="group" aria-label="场景预设"><span class="rec-preset-slider" aria-hidden="true"></span>${Object.entries(recommendedPresets).map(([id,p])=>`<button type="button" data-rec-preset="${id}" aria-pressed="${id==='balanced'}">${p.name}${id==='balanced'?'<small>推荐</small>':''}</button>`).join('')}<span class="rec-custom" data-rec-custom hidden>自定义</span></div><p>点击仅预填，可随时修改任意单项。</p></div>
-      <div class="rec-summary-bar"><div data-rec-summary></div><button type="button" class="rec-filter" role="switch" aria-checked="false" data-rec-filter><span class="switch-thumb"></span>仅看有变化</button></div>
-      <div class="onboarding-body"><div class="rec-title-warning" data-rec-title-warning role="status" hidden></div><div class="rec-error" data-rec-error role="alert" hidden></div>
-        <section class="onboarding-section rec-section" data-rec-group="schedule"><div class="onboarding-section-head"><h3><span>01</span>子代理调度与超时</h3><small>速度、质量与额度</small></div><p>所有数值均先校验范围，再提交偏好；显式关闭也会如实保存。</p><div class="rec-group-grid"></div></section>
-        <section class="onboarding-section rec-section" data-rec-group="title"><div class="onboarding-section-head"><h3><span>02</span>对话标题与接力</h3><small>轻量总结与上下文</small></div><p>标题只在必要时切到可用轻模型；没有可用轻模型时保留当前配置。</p><div class="rec-group-grid"></div></section>
-        <section class="onboarding-section rec-section" data-rec-group="remind"><div class="onboarding-section-head"><h3><span>03</span>提醒、切号与更新</h3><small>及时知情，不过度打扰</small></div><p>系统通知遵循浏览器授权；提醒阈值通过现有提醒服务保存。</p><div class="rec-group-grid"></div></section>
-        <div class="rec-restore-confirm" data-rec-restore-confirm hidden><div><strong>还原上次设置？</strong><p>将恢复上次应用前的偏好和提醒阈值，不影响其他未涉及的设置。</p></div><button type="button" class="soft-btn is-sm" data-rec-restore-cancel>取消</button><button type="button" class="solid-btn is-sm" data-rec-restore-confirm-btn>确认还原</button></div>
-      </div><footer class="onboarding-foot"><span class="rec-foot-note">可随时从设置页重新打开</span><button type="button" class="soft-btn" data-onboarding-skip>${onboardingRecord()?'关闭':'跳过，以后再说'}</button><button type="button" class="solid-btn" data-rec-apply>应用所选设置</button></footer></div>`;
+      <header class="onboarding-head"><div class="rec-heading"><div class="rec-title-line"><span class="rec-head-icon" aria-hidden="true"><svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 5h10M16 5h1M13 3v4M3 10h4M10 10h7M7 8v4M3 15h8M14 15h3M11 13v4"/></svg></span><h2 id="onboardingTitle">推荐设置</h2><span class="onboarding-eyebrow">17 项运行偏好</span></div><p id="onboardingDesc">仅调整运行偏好，确认后生效。</p></div><div class="rec-head-actions"><button type="button" class="soft-btn is-sm" data-rec-restore hidden>还原上次</button><button type="button" class="onboarding-close" data-onboarding-close aria-label="关闭并跳过">✕</button></div></header>
+      <div class="rec-preset-bar"><div class="rec-presets" role="group" aria-label="场景预设"><span class="rec-preset-slider" aria-hidden="true"></span>${Object.entries(recommendedPresets).map(([id,p])=>`<button type="button" data-rec-preset="${id}" aria-pressed="${id==='balanced'}"><span class="rec-preset-top"><span class="rec-preset-name">${p.name}</span>${id==='balanced'?'<small class="rec-preset-tag">推荐</small>':''}</span><span class="rec-preset-sub">${recommendedPresetHints[id]||''}</span></button>`).join('')}</div><div class="rec-summary-bar"><div class="rec-summary-left"><div data-rec-summary></div><span class="rec-custom" data-rec-custom hidden>已手动微调</span></div><button type="button" class="rec-filter" role="switch" aria-checked="false" data-rec-filter><span class="switch-thumb"></span><span>仅看变更项</span></button></div></div>
+      <div class="onboarding-body"><div class="rec-restore-confirm" data-rec-restore-confirm hidden><div><strong>还原到上次应用前的设置？</strong><p>将恢复上次应用前的运行偏好与提醒阈值，不影响其他未涉及的配置。</p></div><div class="rec-restore-actions"><button type="button" class="soft-btn is-sm" data-rec-restore-cancel>取消</button><button type="button" class="solid-btn is-sm" data-rec-restore-confirm-btn>确认还原</button></div></div><div class="rec-title-warning" data-rec-title-warning role="status" hidden></div><div class="rec-error" data-rec-error role="alert" hidden></div>
+        <section class="onboarding-section rec-section" data-rec-group="schedule"><div class="onboarding-section-head"><h3><span>01</span>子代理调度与超时</h3><small>调度与验收</small></div><div class="rec-group-grid"></div></section>
+        <section class="onboarding-section rec-section" data-rec-group="title"><div class="onboarding-section-head"><h3><span>02</span>对话标题与接力</h3><small>总结与交接</small></div><div class="rec-group-grid"></div></section>
+        <section class="onboarding-section rec-section" data-rec-group="remind"><div class="onboarding-section-head"><h3><span>03</span>提醒、切号与更新</h3><small>提醒与更新</small></div><div class="rec-group-grid"></div></section>
+      </div><footer class="onboarding-foot"><span class="rec-foot-note">应用后 10 秒内可撤回，也可随时在设置页还原</span><div class="rec-foot-actions"><button type="button" class="soft-btn" data-onboarding-skip>${onboardingRecord()?'取消':'跳过，以后再说'}</button><button type="button" class="solid-btn" data-rec-apply>应用所选设置</button></div></footer></div>`;
     overlay.hidden=false;overlay.setAttribute('aria-hidden','false');document.body.classList.add('onboarding-open');renderRecommendedBody();overlay.querySelector('.onboarding-card')?.focus();
     void apiFetch('/api/reminders/settings',{method:'GET',silent:true}).then(data=>{
       if(!data||overlay.hidden)return;state.recommendedReminderConfig=data;
@@ -1540,7 +2049,7 @@
         recommendedDraft[key]=raw===undefined?!recommendedDraft[key]:raw==='true'?true:raw==='false'?false:/^\d+$/.test(raw)?Number(raw):raw;
         recommendedPreset=recommendedMatchedPreset();recommendedError='';renderRecommendedBody();return;
       }
-      if(button.hasAttribute('data-rec-restore')){overlay.querySelector('[data-rec-restore-confirm]').hidden=false;overlay.querySelector('[data-rec-restore-confirm]').scrollIntoView({block:'nearest'});return;}
+      if(button.hasAttribute('data-rec-restore')){const confirmBox=overlay.querySelector('[data-rec-restore-confirm]');confirmBox.hidden=false;overlay.querySelector('.onboarding-body')?.scrollTo({top:0,behavior:'smooth'});return;}
       if(button.hasAttribute('data-rec-restore-cancel')){overlay.querySelector('[data-rec-restore-confirm]').hidden=true;return;}
       if(button.hasAttribute('data-rec-restore-confirm-btn')){const snapshot=readRecommendedSnapshot();if(snapshot)void restoreRecommendedSnapshot(snapshot);return;}
       if(button.hasAttribute('data-onboarding-restore')){openOnboardingGuide();overlay.querySelector('[data-rec-restore-confirm]').hidden=false;return;}
@@ -1552,11 +2061,17 @@
       const field=recommendedFields.find(i=>i.key===input.dataset.recNumber);if(!field)return;
       const raw=input.value.trim(),value=raw===''?NaN:Number(raw),invalid=!Number.isInteger(value)||value<field.min||value>field.max;
       recommendedDraft[field.key]=value;recommendedPreset=recommendedMatchedPreset();recommendedError='';input.setAttribute('aria-invalid',String(invalid));
-      const item=recommendedDiff().find(i=>i.key===field.key),row=input.closest('[data-rec-row]');row?.classList.toggle('has-error',invalid);
+      const item=recommendedDiff().find(i=>i.key===field.key),row=input.closest('[data-rec-row]');
+      row?.classList.toggle('has-error',invalid);
+      row?.classList.toggle('is-changed',Boolean(item?.changed));
+      const diffEl=row?.querySelector('.rec-diff');if(diffEl)diffEl.classList.toggle('is-same',!item?.changed);
       const target=row?.querySelector('.rec-target');if(target&&item)target.textContent=recommendedFormatValue(field,value);
+      const badgeEl=row?.querySelector('.rec-badge');
+      if(badgeEl&&item){badgeEl.textContent=item.changed?(item.optimal?'建议优化':'将调整'):'已匹配';badgeEl.classList.toggle('is-change',item.changed);}
+      row?.querySelectorAll('.rec-quick button').forEach(btn=>btn.setAttribute('aria-pressed',String(Number(btn.dataset.recValue)===value)));
       const diff=recommendedDiff(),changed=diff.filter(i=>i.changed).length,optimal=diff.filter(i=>!i.changed&&i.optimal).length;
-      overlay.querySelector('[data-rec-summary]').innerHTML=`<span><strong>${changed}</strong> 项将变更 · <strong>${optimal}</strong> 项已最优</span><span class="rec-summary-note">仅预填，点击应用才写入</span>`;
-      overlay.querySelector('[data-rec-apply]').disabled=!changed;overlay.querySelector('[data-rec-apply]').textContent=`应用所选设置（${changed} 项）`;
+      overlay.querySelector('[data-rec-summary]').innerHTML=renderRecommendedSummaryHtml(changed,optimal);
+      overlay.querySelector('[data-rec-apply]').disabled=!changed||invalid;overlay.querySelector('[data-rec-apply]').textContent=`应用所选设置（${changed} 项）`;
       overlay.querySelectorAll('[data-rec-preset]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.recPreset===recommendedPreset)));overlay.querySelector('[data-rec-custom]').hidden=recommendedPreset!=='custom';
     });
     document.addEventListener('keydown',event=>{
@@ -1573,7 +2088,7 @@
     const {engine,model}=titleSummarySelection();
     if(!isHeavyTitleModel(engine,model)) return '';
     const recommended=recommendedTitleModel(engine);
-    return `<div class="title-heavy-notice" role="status"><div><strong>当前总结模型偏重</strong><p>高思考 / 慢速模型容易触发标题任务的 25 秒超时，也会消耗更多额度。建议改用轻模型；不会自动修改你的配置。</p>${recommended?`<small>推荐：${escapeHtml(recommended)}</small>`:''}</div>${recommended?'<button type="button" class="soft-btn" id="useRecommendedTitleModelBtn">一键切为推荐轻模型</button>':''}</div>`;
+    return `<div class="title-heavy-notice" role="status"><div><strong>当前总结模型偏重</strong><p>偏重模型易超时、耗额；建议切换轻模型。</p>${recommended?`<small>推荐：${escapeHtml(recommended)}</small>`:''}</div>${recommended?'<button type="button" class="soft-btn" id="useRecommendedTitleModelBtn">一键切为推荐轻模型</button>':''}</div>`;
   }
   function titleEngineSelectOptions() {
     const options = titleSummaryEngineOptions(), current = state.uiPrefs.auto_title_engine;
@@ -1629,8 +2144,9 @@
   }
   // 需要跟踪改动的表单：跳过显式忽略、解锁表单与待删除账号表单。
   function isSettingsFormTracked(form) {
-    if (!form || form.dataset?.settingsIgnoreDirty === '1' || form.id === 'pcUnlockBForm') return false;
-    return !(form.id === 'accountEditForm' && form.dataset?.action === 'remove');
+    // 密码启停表单自带明确语义的提交按钮，不纳入底栏脏表单追踪。
+    if (!form || form.dataset?.settingsIgnoreDirty === '1' || form.id === 'pcUnlockBForm' || form.id === 'passForm') return false;
+    return !(form.id === 'accountEditForm' && (form.dataset?.action === 'remove' || form.dataset?.action === 'logout'));
   }
   function serializeSettingsForm(form) {
     if (!form) return '';
@@ -1650,8 +2166,8 @@
   function describeSettingsForm(form) {
     if (!form) return '当前表单';
     const d = form.dataset || {};
-    if (d.wbTranslateForm !== undefined) return '思考翻译引擎与出口';
-    if (d.pushForm !== undefined) return ({ base: '跳转基础网址', bark: 'Bark 推送', webhook: 'Webhook 推送' })[d.pushForm] || '推送设置';
+    if (d.wbTranslateForm !== undefined) return '思考翻译与出口';
+    if (d.pushForm !== undefined) return ({ base: '通知点击跳转地址', bark: 'Bark 推送', webhook: 'Webhook 推送' })[d.pushForm] || '推送设置';
     if (d.imForm !== undefined) return ({ wechat: '个人微信通道', feishu: '飞书通道', telegram: 'Telegram 通道', defaults: 'IM 默认对话路由' })[d.imForm] || 'IM 通道';
     if (form.id === 'customProviderForm') return 'API Key 渠道';
     if (d.budgetSave !== undefined) return '渠道预算限额';
@@ -1732,11 +2248,16 @@
   }
   function renderSettingsSaveBar(tab) {
     if (tab === 'cowork') return '';
-    return `<footer id="settingsSaveBar" class="settings-save-bar" data-dirty="false" role="region" aria-label="设置保存状态"><div class="settings-save-status" aria-live="polite"><span class="settings-save-dot" aria-hidden="true"></span><span id="settingsSaveHint">开关即时生效 · 表单修改后点保存</span></div><div class="settings-save-actions"><button type="button" id="settingsDiscardBtn" class="soft-btn is-sm" hidden>还原</button><button type="button" id="settingsSaveBtn" class="solid-btn is-sm" disabled>保存本页</button></div></footer>`;
+    return `<footer id="settingsSaveBar" class="settings-save-bar is-clean" data-dirty="false" role="region" aria-label="设置保存状态" hidden><div class="settings-save-status" aria-live="polite"><span class="settings-save-dot" aria-hidden="true"></span><span id="settingsSaveHint">已同步最新设置</span></div><div class="settings-save-actions"><button type="button" id="settingsDiscardBtn" class="soft-btn is-sm" hidden>还原修改</button><button type="button" id="settingsSaveBtn" class="solid-btn is-sm btn-mono-primary" disabled hidden>保存本页</button></div></footer>`;
   }
   // 底栏与左侧激活页签的状态同步；测试环境可能没有完整 DOM，全部走安全判空。
   function syncSettingsSaveBar() {
     const bar = $('settingsSaveBar'), dirty = collectSettingsDirtyItems(), isDirty = dirty.length > 0;
+    if (bar) bar.hidden = !(isDirty || settingsSaving || Boolean(settingsInstantSavedText));
+    if (bar?.classList?.toggle) {
+      bar.classList.toggle('is-clean', !isDirty);
+      bar.classList.toggle('is-dirty', isDirty);
+    }
     if (bar?.dataset) {
       bar.dataset.dirty = String(isDirty);
       bar.dataset.savedFlash = (!isDirty && Boolean(settingsInstantSavedText)) ? 'true' : 'false';
@@ -1748,12 +2269,13 @@
         ? `有 1 项未保存更改 · ${dirty[0].label}`
         : `有 ${dirty.length} 项未保存更改 · ${dirty.slice(0, 2).map(x => x.label).join('、')}${dirty.length > 2 ? ' 等' : ''}`;
       else if (settingsInstantSavedText) hint.textContent = `✓ ${settingsInstantSavedText}`;
-      else hint.textContent = '开关即时生效 · 表单修改后点保存';
+      else hint.textContent = '已同步最新设置';
     }
     const discardBtn = $('settingsDiscardBtn');
-    if (discardBtn) discardBtn.hidden = !isDirty || settingsSaving;
+    if (discardBtn) { discardBtn.hidden = !isDirty || settingsSaving; discardBtn.textContent = '还原修改'; }
     const saveBtn = $('settingsSaveBtn');
     if (saveBtn) {
+      saveBtn.hidden = !isDirty || settingsSaving;
       saveBtn.disabled = !isDirty || settingsSaving;
       saveBtn.textContent = settingsSaving ? '保存中…' : '保存本页';
     }
@@ -1934,6 +2456,89 @@
     });
     return false;
   }
+  // PI-Desktop 设置骨架：主题化左轨 + 四组导航 + 可搜索的高亮行卡。
+  // 保留 settings-layout / settings-nav / #settingsPane 等旧类，既有布局与测试选择器继续有效；视觉统一交给 CSS 变量与明暗主题类。
+  const settingsRailGroups=[
+    {title:'偏好',tabs:['general']},
+    {title:'引擎与模型',tabs:['auth']},
+    {title:'协作与扩展',tabs:['channels','cowork']},
+    {title:'工作区与系统',tabs:['network','system']}
+  ];
+  function renderSettingsRail(activeTab){
+    return `<nav class="settings-nav settings-rail" aria-label="设置分组">
+      <label class="settings-rail-search"><span class="sr-only">搜索设置项</span><input type="search" class="settings-rail-search-input" data-settings-search placeholder="搜索设置项…" autocomplete="off" aria-label="搜索设置项" /></label>
+      <div class="settings-rail-nav" data-mc-slider-key="settings-nav">${settingsRailGroups.map(group=>`<section class="settings-rail-group" data-settings-rail-group="${group.title}"><div class="settings-rail-group-title">${group.title}</div><div class="settings-nav-list">${group.tabs.map(key=>{const active=key===activeTab;return `<button type="button" data-settings-tab="${key}" data-settings-scroll="top" aria-pressed="${active}"><span class="side-ic">${ICONS[settingsMeta[key]?.icon||'settings']}</span><span>${settingsTabs[key]}</span></button>`;}).join('')}</div></section>`).join('')}</div>
+      <div class="settings-rail-search-status" data-settings-search-status role="status" aria-live="polite"></div>
+    </nav>`;
+  }
+  function clearSettingsSearch(root){
+    if(!root)return;
+    root.querySelectorAll('mark.settings-search-mark').forEach(mark=>mark.replaceWith(document.createTextNode(mark.textContent||'')));
+    root.querySelectorAll('[data-setting-row-card],.option-row,.channel-card,.setting-card-head,.setting-fold > summary').forEach(row=>{row.hidden=false;delete row.dataset.settingsSearchHit;});
+    root.querySelectorAll('.setting-group').forEach(group=>{group.hidden=false;});
+  }
+  function highlightSettingsSearchText(root,query){
+    if(!query)return 0;
+    const escaped=query.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),regex=new RegExp(escaped,'gi'),probe=new RegExp(escaped,'i');
+    let count=0;
+    for(const row of root.querySelectorAll('[data-setting-search-hit="true"]')){
+      const walker=document.createTreeWalker(row,NodeFilter.SHOW_TEXT,{acceptNode(node){
+        const parent=node.parentElement;
+        if(!parent || parent.closest('mark,script,style,input,select,textarea,button'))return NodeFilter.FILTER_REJECT;
+        return node.nodeValue&&probe.test(node.nodeValue)?NodeFilter.FILTER_ACCEPT:NodeFilter.FILTER_REJECT;
+      }});
+      const nodes=[];while(walker.nextNode())nodes.push(walker.currentNode);
+      for(const node of nodes){
+        const text=node.nodeValue||'';regex.lastIndex=0;
+        const parts=text.split(regex);if(parts.length<2)continue;
+        const fragment=document.createDocumentFragment();
+        for(let i=0;i<parts.length;i++){
+          const part=parts[i];if(!part)continue;
+          if(i%2){count++;const mark=document.createElement('mark');mark.className='settings-search-mark';mark.textContent=part;fragment.appendChild(mark);}
+          else fragment.appendChild(document.createTextNode(part));
+        }
+        node.replaceWith(fragment);
+      }
+    }
+    return count;
+  }
+  function applySettingsSearch(root,raw){
+    if(!root)return;
+    clearSettingsSearch(root);
+    const query=String(raw||'').trim();
+    if(!query){const status=root.querySelector('[data-settings-search-status]');if(status)status.textContent='';return;}
+    const needle=query.toLocaleLowerCase();
+    const selectors='[data-setting-row-card],.option-row,.channel-card,.setting-card-head,.setting-fold > summary';
+    const rows=[...root.querySelectorAll(selectors)].filter(row=>!row.parentElement?.closest(selectors));
+    for(const row of rows){
+      const matched=(row.textContent||'').toLocaleLowerCase().includes(needle);
+      row.dataset.settingsSearchHit=String(matched);row.hidden=!matched;
+      if(matched)row.closest('details')?.setAttribute('open','');
+    }
+    // 一个分组内的行卡全部命中失败时收起空壳，但保留其他独立卡片与折叠区。
+    root.querySelectorAll('.setting-group').forEach(group=>{
+      const cards=[...group.querySelectorAll('[data-setting-row-card]')];
+      if(cards.length&&cards.every(card=>card.hidden))group.hidden=true;
+    });
+    const matches=rows.filter(row=>!row.hidden).length;
+    highlightSettingsSearchText(root,query);
+    const status=root.querySelector('[data-settings-search-status]');if(status)status.textContent=matches?`${matches} 个匹配设置项`:'没有匹配的设置项';
+  }
+  function enhanceSettingsPrimaryActions(root){
+    if(!root)return;
+    root.querySelectorAll('#settingsSaveBtn,#saveCustomProvBtn,button[type="submit"].solid-btn,.setting-card-actions .is-accent').forEach(button=>button.classList.add('btn-mono-primary'));
+  }
+  function bindSettingsShell(root){
+    if(!root)return;
+    const search=root.querySelector('[data-settings-search]');
+    if(search)search.addEventListener('input',()=>applySettingsSearch(root,search.value));
+    root.querySelectorAll('[data-settings-scroll="top"]').forEach(button=>button.addEventListener('click',()=>{
+      // 跨页签由既有委托处理器重绘；延后一帧滚动新面板，同页签则直接平滑定位。
+      requestAnimationFrame(()=>{const pane=$('settingsPane');pane?.scrollTo?.({top:0,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});});
+    }));
+    enhanceSettingsPrimaryActions(root);
+  }
+
   function openSettingsSheet(initialTab='general',opts={}){
     // 窄屏打开设置或用量弹窗前先收起侧栏抽屉及背景遮罩，避免遮挡设置面板。
     if (typeof toggleMobileSidebar === 'function' && $('sidebar')) toggleMobileSidebar(false);
@@ -1955,8 +2560,8 @@
     const paneChanged=Boolean(wasSheetOpen&&prevTab&&prevTab!==tab);
     const meta={...(settingsMeta[tab]||settingsMeta.general)};
     if(tab==='auth')meta.desc=gatewaySettingsVisible()
-      ? '管理官方账号登录、API Key 接入与本机网关'
-      : '管理官方账号登录与 API Key 接入';
+      ? '账号、API Key 与本机网关'
+      : '账号与 API Key';
     // 同页重绘前先快照未保存表单的值、基线与展开状态，重绘后原样恢复。
     // 注意：弹窗已关闭后重新打开同一页签时，严禁从隐藏旧 DOM 复活先前已放弃的脏表单，故必须先确认弹窗处于打开状态。
     const samePageRedraw=Boolean(wasSheetOpen && prevPane?.dataset?.tab===tab && !opts.discardDirty && !$('accountPanel'));
@@ -1977,8 +2582,9 @@
     }
     if(opts.discardDirty||prevPane?.dataset?.tab!==tab)settingsCustomDraftBaseline=null;
     closeModelMenu();
-    openSheet('设置',`<div class="settings-layout"><nav class="settings-nav" aria-label="设置分组"><div class="settings-nav-list" data-mc-slider-key="settings-nav">${Object.entries(settingsTabs).map(([key,title])=>`<button type="button" data-settings-tab="${key}" aria-pressed="${tab===key}"><span class="side-ic">${ICONS[settingsMeta[key]?.icon||'settings']}</span><span>${title}</span></button>`).join('')}</div></nav><section id="settingsPane" data-tab="${tab}"><header class="settings-pane-head"><h3>${settingsTabs[tab]}</h3><p>${meta.desc}</p></header><div class="settings-pane-body">${settingsContent(tab)}</div>${renderSettingsSaveBar(tab)}</section></div>`,true);
+    openSheet('设置',`<div class="settings-layout settings-layout-shell">${renderSettingsRail(tab)}<section id="settingsPane" class="settings-main-col" data-tab="${tab}"><header class="settings-pane-head"><h3>${settingsTabs[tab]}</h3><p>${meta.desc}</p></header><div class="settings-pane-body">${settingsContent(tab)}</div>${renderSettingsSaveBar(tab)}</section></div>`,true);
     $('sheetPanel').classList.toggle('is-settings',true);
+    bindSettingsShell($('sheetPanel'));
     const nextPane=$('settingsPane');
     observeSettingsAuthError(nextPane);
     if(nextPane&&keepScroll)nextPane.scrollTop=keepScroll;
@@ -2015,9 +2621,13 @@
     if(jumpToChannels||keepChannels)revealIndependentApi(jumpToChannels);
     // 弹窗首帧不等待网络；配置返回后仅替换推送区块。
     if(tab==='channels'){
+      if(typeof startImStatusPolling==='function')startImStatusPolling();
       void refreshPushSettingsBlock(false);
       if(typeof loadImChannelsData==='function')void loadImChannelsData(false);
-    }else if(typeof stopImQrPolling==='function')stopImQrPolling();
+    }else{
+      if(typeof stopImStatusPolling==='function')stopImStatusPolling();
+      if(typeof stopImQrPolling==='function')stopImQrPolling();
+    }
     if(tab==='system'&&typeof loadClientAppsData==='function')void loadClientAppsData(false);
   }
   function revealIndependentApi(scroll=true){
@@ -2034,24 +2644,34 @@
     // 同步刷新顶栏统计与「+ 新增 API 渠道」按钮
     const bar=$('channelPaneBar');
     if(bar&&typeof renderChannelPaneBar==='function')bar.outerHTML=renderChannelPaneBar();
-    // 表单按 state.customFormOpen 展开或收起，避免收起后又被无条件塞回
+    // 表单重绘前记录所有 details 的展开状态（包括 #remoteQuotaDetails），避免查余额后自动折叠。
     const slot=$('customProviderSlot');
+    const detailsOpen=new Map();
+    if(slot)[...slot.querySelectorAll('details')].forEach((el,index)=>detailsOpen.set(el.id||`details:${index}`,el.open));
     if(slot)slot.innerHTML=typeof renderCustomProviderSlot==='function'?renderCustomProviderSlot():renderCustomProviderForm();
+    if(slot)[...slot.querySelectorAll('details')].forEach((el,index)=>{
+      const key=el.id||`details:${index}`;
+      if(detailsOpen.has(key))el.open=detailsOpen.get(key);
+    });
+    enhanceSettingsPrimaryActions($('settingsPane'));
     // 局部重绘后同步基线与底栏，避免按钮状态停留在旧快照。
     captureSettingsBaselines($('settingsPane'));
     syncSettingsSaveBar();
   }
   function openAuthSheet(){openSettingsSheet('auth');}
   function openCustomManagerSheet(){openSettingsSheet('custom');}
-  function openExitSheet(forPty=false){openSheet(forPty?'切换终端实时出口':'选择 AI 出口路由',exitContent(forPty));}
+  function openExitSheet(forPty=false){openSheet(forPty?'切换终端默认出口（对新建终端连接生效）':'选择 AI 出口路由',exitContent(forPty));}
   function openPcControlSheet(wantUnlockB=false){openSettingsSheet('network');if(wantUnlockB)$('pcPinInp')?.focus();}
 
   function overviewProgress(message){
-    const tools=message?.tool_events||[], {plan}=splitTraceTools(tools), done=plan.filter(item=>item.status==='done').length;
+    const tools=message?.tool_events||[], {plan}=splitTraceTools(tools), closed=plan.filter(item=>item.status==='done'||item.status==='skipped').length;
     let html='';
     if(plan.length){
-      const percent=Math.round(100*done/plan.length);
-      html=`<strong>任务进度 ${done}/${plan.length}</strong><p>◉ ${done===plan.length?'已完成':message?.status==='error'?'已中断':'进行中'} <b>${percent}%</b></p><span class="drawer-bar"><i style="width:${percent}%"></i></span><ul>${plan.slice(0,5).map(item=>`<li>${({done:'✓',in_progress:'◉',pending:'○',failed:'×',skipped:'–'})[item.status]} ${escapeHtml(item.label)}</li>`).join('')}${plan.length>5?'<li>…</li>':''}</ul>`;
+      const status=String(message?.status||''), streaming=status==='streaming';
+      const outcome=effectiveTurnOutcome(message);
+      const interrupted=outcome.isInterrupted||outcome.isFailed;
+      const percent=Math.round(100*closed/plan.length);
+      html=`<strong>任务进度 ${closed}/${plan.length}</strong><p>◉ ${interrupted?'已中断':closed===plan.length?'已完成':'进行中'} <b>${percent}%</b></p><span class="drawer-bar"><i style="width:${percent}%"></i></span><ul>${plan.slice(0,5).map(item=>`<li>${({done:'✓',in_progress:'◉',pending:'○',failed:'×',skipped:'–'})[item.status]} ${escapeHtml(item.label)}</li>`).join('')}${plan.length>5?'<li>…</li>':''}</ul>`;
     }else{
       const ctx=computeActiveContextStats();
       const pct=Math.min(100,Math.max(0,Math.round(ctx.pct||0)));
@@ -2066,23 +2686,37 @@
     for(const quota of cache?.quotas||[]){
       if(quota.logged_in!==true)continue;
       const groups=new Map();
-      const engineTitle=quota.engine==='droid'?'Factory Droid':shortTabTitle(quota.engine);
+      const engineTitle=settingsUiEngineDisplayLabel(quota.engine, shortTabTitle(quota.engine));
       for(const win of quota.windows||[]){
         const label=String(win.label||''), kind=String(win.window||'');
-        const family=quota.engine==='agy'?(/gemini/i.test(label)?'Gemini':/claude|gpt/i.test(label)?'Claude/GPT':'AGY'):label.includes(' · ')?engineTitle+' '+label.split(' · ')[0]:engineTitle;
+        const family=settingsUiQuotaFamilyMode(quota.engine)==='agy_split'?(/gemini/i.test(label)?'Gemini':/claude|gpt/i.test(label)?'Claude/GPT':'AGY'):label.includes(' · ')?engineTitle+' '+label.split(' · ')[0]:engineTitle;
         if(!groups.has(family))groups.set(family,[]);
         const winLbl=kind==='5h'||/5\s*(小时|h)/i.test(label)?'5h':kind==='week'||/周|7\s*(天|d)|week/i.test(label)?'周':label.replace(/^.* · /,'');
         groups.get(family).push({label:winLbl,used:win.used_pct});
       }
-      if(quota.engine==='workbuddy'&&quota.credits_total!=null){groups.clear();groups.set('WorkBuddy',[{label:`${quota.credits_total} 积分`,used:quota.credits_used_pct}]);}
+      if(settingsUiWorkbuddyFamily(quota.engine)&&isWorkbuddyIntlFree(quota.engine,quota)){
+        const nums=freeQuotaNumbers(quota);
+        const known=isWorkbuddyFreeQuotaKnown(quota);
+        groups.clear();
+        const title=settingsUiWorkbuddyIntl(quota.engine)?settingsUiEngineDisplayLabel('workbuddy_intl', 'WorkBuddy 国际'):'WorkBuddy';
+        if(known){groups.set(title,[{label:'周期额度',used:nums.pct}]);}
+        else{groups.set(title,[{label:'限额未知 / 待刷新',used:null}]);}
+      }else if(settingsUiWorkbuddyFamily(quota.engine)&&quota.credits_total!=null){
+        groups.clear();
+        const title=settingsUiEngineDisplayLabel(quota.engine, shortTabTitle(quota.engine));
+        const nearestMs=typeof nearestCreditExpiryMs==='function'?nearestCreditExpiryMs(quota):null;
+        const expiryTxt=nearestMs!=null&&typeof fmtShortCreditExpiry==='function'?` · ${fmtShortCreditExpiry(nearestMs)}到期`:'';
+        groups.set(title,[{label:`${quota.credits_total} 积分${expiryTxt}`,used:quota.credits_used_pct}]);
+      }
       for(const [family,windows] of groups){
         const displayFamily=quota.engine==='droid'?family.replace(/^Factory (Droid (?:Standard|Core))$/,'$1'):family;
         for(let index=0;index<windows.length;index+=2){
           rows.push(`<button type="button" class="quota-mini" data-drawer-tool="usage"><strong title="${escapeHtml(family)}">${escapeHtml(displayFamily)}</strong>${windows.slice(index,index+2).map(win=>{
             const used=win.used==null?null:Math.min(100,Math.max(0,Number(win.used)||0));
-            const rem=used===null?0:Math.round(100-used);
-            const cls=used>=85?'hot':used>=60?'warm':'';
-            return `<span class="quota-mini-pill ${cls}"><span class="quota-mini-top"><em>${escapeHtml(win.label)}</em><b class="mono">${used===null?'':rem+'%'}</b></span><i class="quota-mini-bar"><i style="width:${rem}%"></i></i></span>`;
+            const rem=used===null?null:Math.round(100-used);
+            const cls=used===null?'':used>=85?'hot':used>=60?'warm':'';
+            const trackWidth=rem===null?'0':`${rem}%`;
+            return `<span class="quota-mini-pill ${cls}"><span class="quota-mini-top"><em>${escapeHtml(win.label)}</em><b class="mono">${rem===null?'':rem+'%'}</b></span><i class="quota-mini-bar"><i style="width:${trackWidth}"></i></i></span>`;
           }).join('')}</button>`);
         }
       }
@@ -2097,6 +2731,7 @@
   let overviewBound=false,overviewBusy=false,overviewError='',lastQuotaCacheRef=Symbol(),lastQuotaBusy=null,lastQuotaErr=null;
   // 秒级计时器仅原位更新时间文本，不重建概览抽屉的任务与额度区。
   function tickOverviewClock(){
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     if(!overviewBound || !state.uiPrefs.drawer_open)return;
     const clock=$('drawerProgress')?.querySelector?.('[data-overview-clock]');
     if(!clock)return;
@@ -2106,6 +2741,7 @@
     clock.textContent=`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
   }
   function refreshOverview(){
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     if(!overviewBound)return;
     const open=state.uiPrefs.drawer_open,pinned=state.uiPrefs.drawer_pinned,button=$('toggleDrawerBtn');
     const tasks=state.threads.filter(thread=>thread.running||thread.queued_count>0||thread.unread_done>0);
@@ -2278,6 +2914,7 @@
 
   // 幂等渲染宿主机负载区块：三行微进度条指标卡 + warn/critical 高亮并附首条 warnings 摘要
   function renderDrawerHostMetrics(metrics) {
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     const sec = ensureDrawerHostMetricsSection();
     if (!sec) return;
     const body = sec.querySelector('.drawer-host-body');
@@ -2301,6 +2938,7 @@
 
   // 拉取宿主机指标：15 秒前端节流缓存 + 在途去重；仅抽屉打开且页面可见时触发
   async function refreshDrawerHostMetrics(force = false) {
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     if (!overviewBound || !state.uiPrefs.drawer_open || document.visibilityState === 'hidden') return;
     if (!force && drawerHostMetricsCache && Date.now() - drawerHostMetricsAt < HOST_METRICS_TTL_MS) { renderDrawerHostMetrics(drawerHostMetricsCache); return; }
     if (drawerHostMetricsInFlight) return;
@@ -2320,6 +2958,7 @@
 
   // 抽屉打开时自续 15 秒巡检；切后台或关抽屉后链条终止，零轮询
   function scheduleDrawerHostMetricsTick() {
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     if (drawerHostMetricsTimer) clearTimeout(drawerHostMetricsTimer);
     drawerHostMetricsTimer = null;
     if (!overviewBound || !state.uiPrefs.drawer_open || document.visibilityState === 'hidden') return;
@@ -2373,6 +3012,7 @@
 
   // 渲染子代理谱系区块：无数据或 total 为 0 时直接隐藏，不留空框
   function renderDrawerSubagentTree(tree) {
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     const sec = ensureDrawerSubagentSection();
     if (!sec) return;
     const body = sec.querySelector('.drawer-sa-body');
@@ -2393,6 +3033,7 @@
 
   // 拉取子代理谱系：8 秒节流 + 在途去重；仅云端会话且抽屉打开时触发，非云端一律隐藏
   async function refreshDrawerSubagentTree() {
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     if (!overviewBound || !state.uiPrefs.drawer_open || document.visibilityState === 'hidden') return;
     const tid = drawerCloudThreadId();
     if (!tid) { renderDrawerSubagentTree(null); return; }
@@ -2414,6 +3055,7 @@
 
   // 抽屉打开时自续 8 秒巡检；切后台或关抽屉后链条终止，零轮询
   function scheduleDrawerSubagentTick() {
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     if (drawerSaTreeTimer) clearTimeout(drawerSaTreeTimer);
     drawerSaTreeTimer = null;
     if (!overviewBound || !state.uiPrefs.drawer_open || document.visibilityState === 'hidden') return;
@@ -2428,6 +3070,7 @@
     if (drawerSaTreeTimer) { clearTimeout(drawerSaTreeTimer); drawerSaTreeTimer = null; }
   }
   async function loadDrawerUsage(force=false){
+    if(typeof isAuthLocked==='function'&&isAuthLocked())return;
     if(overviewBusy || (!force && state.usageCache && !state.usageStale))return;
     overviewBusy=true;overviewError='';refreshOverview();
     try {
@@ -2446,17 +3089,25 @@
     try{
       if(form.id==='accountAddForm'){
         const prevActive=engineGroup(engine).active;
-        const data=await apiFetch(accountUrl(engine)+'/add',{method:'POST',body:JSON.stringify({name:form.elements.account_label.value.trim()})});
-        const group=accountGroupFromResponse(data);
+        const addPayload={name:form.elements.account_label.value.trim()};
+        if(isWorkbuddyEngineId(engine) && form.elements.site)addPayload.site=form.elements.site.value;
+        if(form.elements.exit_id)addPayload.exit_id=form.elements.exit_id.value;
+        const data=await apiFetch(accountUrl(engine)+'/add',{method:'POST',body:JSON.stringify(addPayload)});
+        const group=accountGroupFromResponse(data,engine);
         if(prevActive!==group.active)accountChanged(engine,data);
         else (state.engineAccounts ||= {})[engine]=group;
         if(accountPanelVisible(panel)){
-          form.reset();refreshAccountRows(panel,group);
+          form.reset();state.workbuddyNewAccountSite='';
+          refreshAccountRows(panel,group);
+          const exitSlot=panel.querySelector('[data-account-exit-slot]');
+          if(exitSlot)exitSlot.innerHTML=accountExitSelectorHtml(engine,'', {allowAuto:!accountExitPolicy(engine,group).enabled});
           if(state.accountQuotas?.[engine])void loadEngineAccountQuotas(engine,false);
           if(panel.dataset.mode==='key')await openAccountKey(panel,group.items.at(-1).id);
         }
       }else if(form.id==='accountEditForm'){
-        await mutateAccount(engine,form.dataset.action,form.dataset.account,form.elements.account_label?.value.trim());
+        const editSite=form.elements.site?form.elements.site.value:undefined;
+        const editExit=form.elements.exit_id?form.elements.exit_id.value:undefined;
+        await mutateAccount(engine,form.dataset.action,form.dataset.account,form.elements.account_label?.value.trim(),editSite,editExit);
         form.remove();
       }else if(form.id==='accountKeyForm'){
         // saveAccountKey 校验拦截时返回 false，避免把未提交的改动标记为已保存。
@@ -2483,6 +3134,13 @@
     $('mainStage').addEventListener('click',event=>{if(innerWidth>860 && state.uiPrefs.drawer_open && (!state.uiPrefs.drawer_pinned||innerWidth<=1180) && event.target.matches('#mainStage,#chatScroll,#chatStream,.ambient-glow'))setOverview(false);});
     overviewBound=true;$('toggleDrawerBtn').onclick=()=>setOverview(!state.uiPrefs.drawer_open);$('drawerClose').onclick=$('drawerShade').onclick=()=>setOverview(false);
     $('drawerPin').onclick=()=>{saveUiPrefs({drawer_pinned:!state.uiPrefs.drawer_pinned});refreshOverview();};$('drawerRefresh').onclick=()=>loadDrawerUsage(true);
+    // 账号行更多菜单：点外部关闭，点真实操作后关闭；summary 自身仍由原生 details 切换。
+    document.addEventListener('click',event=>{
+      const wrap=event.target?.closest?.('.acct-row-more-wrap');
+      const button=event.target?.closest?.('button');
+      // summary 仅保留所属菜单的原生切换，同时关闭其他菜单；按钮与外部点击均关闭。
+      document.querySelectorAll('.acct-row-more-wrap[open]').forEach(menu=>{if(!wrap||button||!menu.contains(wrap))menu.open=false;});
+    });
     // 抽屉扩展巡检：切后台立即停表（零轮询），回前台由 refreshOverview 按需恢复
     document.addEventListener('visibilitychange',()=>{
       if(document.visibilityState==='hidden'){stopDrawerHostMetricsTimer();stopDrawerSubagentTimer();}
@@ -2524,6 +3182,32 @@
     $('sheetBody').addEventListener('click',async event=>{const button=event.target.closest('button');if(!button)return;
       if(button.id==='settingsSaveBtn'){await saveAllSettingsDirtyForms();return;}
       if(button.id==='settingsDiscardBtn'){discardSettingsDirtyForms();return;}
+      const discoveredToggle=button.dataset.discoveredCliToggle;
+      if(discoveredToggle){
+        if(button.disabled)return;
+        const enabled=button.dataset.value==='true';
+        button.disabled=true;
+        button.setAttribute('aria-checked',String(enabled));
+        let saved=false;
+        try{
+          await apiFetch('/api/cli-discovery/toggle',{method:'POST',body:JSON.stringify({cli_id:discoveredToggle,enabled})});
+          saved=true;
+          await loadBootstrap();
+          if(!enabled && state.selectedEngine==='ext:'+discoveredToggle && !coworkEngineSpecs().some(row=>row.id===state.selectedEngine))
+            restoreComposerChoice(state.selectedEngine,state.selectedModel,state.selectedEffort);
+          syncControlsUI();
+          // 设置页打开时选模器已关闭；仅在独立选模器仍打开时重绘，避免 openModelSheet 关闭设置页。
+          const selectorTab=modelMenu?.tab||'main',selectorOpenedBy=modelMenu?.openedBy||'model';
+          if(modelMenu && $('modelPopover') && !$('modelPopover').hidden && $('sheetOverlay')?.hidden)
+            openModelSheet(state.selectedEngine,false,selectorTab,selectorOpenedBy);
+          const authServices=$('authServices');
+          if(authServices)authServices.innerHTML=renderAuthServices();
+        }catch(err){
+          if(!saved)button.setAttribute('aria-checked',String(!enabled));
+          showToast((saved?'已切换，刷新失败：':'切换失败：')+(err?.message||'未知错误'));
+        }finally{button.disabled=false;}
+        return;
+      }
       if(button.dataset.agySettingPreset!==undefined){saveAgyAutoCompactSetting(Number(button.dataset.agySettingPreset));return;}
       if(button.dataset.agySettingApply!==undefined){
         const input=$('settingsPane')?.querySelector('[data-agy-setting-input]');
@@ -2553,6 +3237,34 @@
         guardSettingsLeave('切换',async()=>{
           try{await manageAccounts(button);}catch(err){showToast(err.message);}
         });
+        return;
+      }
+      if(button.dataset.accountExitChoice!==undefined){
+        const form=button.form;
+        if(!form)return;
+        const val=button.dataset.accountExitChoice||'';
+        const hidden=form.querySelector('input[name="exit_id"]');
+        if(hidden)hidden.value=val;
+        form.querySelectorAll('[data-account-exit-choice]').forEach(btn=>btn.classList.toggle('is-active',(btn.dataset.accountExitChoice||'')===val));
+        if(isSettingsSheetOpen())syncSettingsSaveBar();
+        return;
+      }
+      if(button.dataset.accountSiteChoice!==undefined){
+        const form=button.form;
+        if(!form)return;
+        const val=button.dataset.accountSiteChoice||'';
+        const hidden=form.querySelector('input[name="site"]');
+        if(hidden)hidden.value=val;
+        form.querySelectorAll('[data-account-site-choice]').forEach(btn=>btn.classList.toggle('is-active',(btn.dataset.accountSiteChoice||'')===val));
+        // 记录新建账号表单当前选中的站点，供登录提示按目标站点精准匹配并即时刷新提示条。
+        if(form.id==='accountAddForm'){
+          state.workbuddyNewAccountSite=val;
+          state.workbuddyLoginTarget=null;
+          const accountPanelEl=$('accountPanel');
+          if(accountPanelEl?.dataset.engine==='workbuddy'){
+            syncWorkbuddyLoginHintBar(accountPanelEl,'workbuddy',workbuddyLoginHintFor(workbuddyEngineSpec('workbuddy'),val||''));
+          }
+        }
         return;
       }
       if(button.dataset.accountAction){
@@ -2636,8 +3348,15 @@
   function syncDefaultAccountMeta(meta){
     if(Object.prototype.toString.call(meta)==='[object Object]')state.defaultAccountMeta=meta;
   }
-  function accountGroupFromResponse(data){
+  function syncAccountExitPolicy(engine,data){
+    const policy=accountExitPolicy(engine,data);
+    (state.accountExitPolicies ||= {})[engine]=policy;
+    return policy;
+  }
+  function accountGroupFromResponse(data,engine){
     // 剔除 ui_prefs：它属于全局偏好而非账号分组字段，避免写入 state.engineAccounts[engine]
+    const policyEngine=engine || data?.engine;
+    if(policyEngine && data && typeof data==='object')syncAccountExitPolicy(policyEngine,data);
     const {default_account_meta:meta,gateway_bindings:bindings,ui_prefs:_uiPrefs,...group}=data;
     syncDefaultAccountMeta(meta);
     if(bindings)state.gatewayBindings=bindings;
@@ -2703,25 +3422,44 @@
   // 账号状态条 + 按需展开的账号按钮排：自动态只留一行，锁定后才露出解锁与更换入口。
   function renderCliAccountChoices(engine,account,attribute,opts={}){
     const group=engineGroup(engine);
-    const items=account!=='default' && canonicalCliAccount(engine,'default')!=='default'
-      ? group.items.filter(row=>row.id!=='default') : group.items;
+    const sourceItems=Array.isArray(group?.items)?group.items:[];
+    let items=account!=='default' && canonicalCliAccount(engine,'default')!=='default'
+      ? sourceItems.filter(row=>row?.id!=='default') : sourceItems;
+    // 防御过滤后为空：回退原始账号列表，再用网关绑定兜底，绝不只渲染「自动（推荐）」。
+    if(!items.length && sourceItems.length)items=sourceItems;
+    if(!items.length){
+      const binding=gatewayAccountBinding(engine,account);
+      if(binding)items=[{id:account,name:binding.name || binding.provider_name || account}];
+    }
+    if(!items.length)return '';
     if(items.length<2 && !gatewayAccountBinding(engine,account))return '';
+    // 429 冷却中的账号在选项按钮后追加紧凑标注，title 展示重置时间或原因。
+    const cooldownTag=(item)=>{
+      const cds=Array.isArray(item?.cooldowns)?item.cooldowns.filter(Boolean):[];
+      if(!(item?.rate_limited || cds.length)) return '';
+      const cd=cds.find(c=>c.is_429!==false)||cds[0]||{};
+      const until=String(cd.until_cn||cd.until_iso||'').trim();
+      const reason=String(cd.reason||'').trim();
+      const title=[reason, until?`重置 ${until}`:''].filter(Boolean).join(' · ') || '429 冷却中';
+      return `<span class="acct-429-tag" title="${escapeHtml(title)}">429 冷却</span>`;
+    };
     // 异构渠道默认直接外露账号按钮；纯同渠道官方多账号仍完整走下方原有自动/锁定折叠交互。
     if(hasHeterogeneousGatewayAccounts(engine,items)){
       const currentId=String(opts.lockedAccount || account || group.active || items[0]?.id || '').trim();
-      const choices=items.map(({id})=>{
-        const binding=gatewayAccountBinding(engine,id),name=accountName(engine,id);
+      const choices=items.map((item)=>{
+        const id=item.id;
+        const binding=gatewayAccountBinding(engine,id),name=workbuddyAccountDisplayName(engine,id);
         const label=binding?name+' · Key':name;
-        return `<button type="button" class="mini-seg" data-${attribute}="${escapeHtml(id)}" aria-pressed="${id===currentId}">${escapeHtml(label)}</button>`;
+        return `<button type="button" class="mini-seg" data-${attribute}="${escapeHtml(id)}" aria-pressed="${id===currentId}">${escapeHtml(label)}${cooldownTag(item)}</button>`;
       }).join('');
       // 标签与按钮合并为一行，避免独立账号区把模型列表挤进浮层底栏。
-      return `<div class="cli-account-bar"><span class="model-depth-lbl">渠道</span><div class="cli-account-choices" role="group" aria-label="选择 CLI 渠道账号">${choices}<span class="cli-account-status" role="status"></span></div></div>`;
+      return `<div class="cli-account-group"><div class="cli-account-bar"><span class="model-depth-lbl">渠道</span><div class="cli-account-choices" role="group" aria-label="选择 CLI 渠道账号">${choices}<span class="cli-account-status" role="status"></span></div></div></div>`;
     }
     const lockedId=String(opts.lockedAccount || '').trim();
     const lockSource=String(opts.lockSource || '');
     const expanded=Boolean(opts.expanded);
     const currentId=lockedId || account || group.active || items[0]?.id || '';
-    const currentLabel=currentId?accountName(engine,currentId):'';
+    const currentLabel=currentId?workbuddyAccountDisplayName(engine,currentId):'';
     const currentIsGateway=Boolean(currentId&&gatewayAccountBinding(engine,currentId));
     const displayLabel=escapeHtml(currentLabel?(currentIsGateway?currentLabel+' · Key':currentLabel):'待选择');
     // 同引擎子代理仅继承主模型锁：契约上不算独立锁定，但仍需提示来源并只开放「单独锁定」。
@@ -2732,21 +3470,99 @@
     const info=showLocked?`已锁定 · ${displayLabel}`
       :followsEngine?`账号：跟随主模型锁定 · ${displayLabel}`
       :`账号：自动 · 当前 ${displayLabel}`;
-    // 跟随主模型锁时不提供「恢复自动」，避免误触把主模型锁一并清掉。
+    // 跟随主模型锁时不提供「恢复自动」，避免误触把主模型锁一并清掉；展开态按钮统一显示「收起」。
+    const toggleLabel=expanded?'收起':showLocked?'更换':followsEngine?'单独锁定':'锁定';
     const actions=showLocked
-      ? `<button type="button" class="cli-account-lock-btn" data-account-picker-toggle="${attribute}" aria-expanded="${expanded}">更换</button><button type="button" class="cli-account-lock-btn" data-account-unlock="${attribute}">恢复自动</button>`
-      : `<button type="button" class="cli-account-lock-btn" data-account-picker-toggle="${attribute}" aria-expanded="${expanded}">${followsEngine?'单独锁定':'锁定'}</button>`;
+      ? `<button type="button" class="cli-account-lock-btn" data-account-picker-toggle="${attribute}" aria-expanded="${expanded}">${toggleLabel}</button><button type="button" class="cli-account-lock-btn" data-account-unlock="${attribute}">恢复自动</button>`
+      : `<button type="button" class="cli-account-lock-btn" data-account-picker-toggle="${attribute}" aria-expanded="${expanded}">${toggleLabel}</button>`;
     const bar=`<div class="${barClass}">${lockDot}<span class="cli-account-bar-info">${info}</span><span class="cli-account-bar-actions">${actions}</span></div>`;
-    if(!expanded)return bar;
-    const choices=items.map(({id})=>{
-      const binding=gatewayAccountBinding(engine,id), name=accountName(engine,id);
+    if(!expanded)return `<div class="cli-account-group">${bar}</div>`;
+    const choices=items.map((item)=>{
+      const id=item.id;
+      const binding=gatewayAccountBinding(engine,id), name=workbuddyAccountDisplayName(engine,id);
       const label=binding?name+' · Key':id==='default'?name:name+' · 官方';
-      return `<button type="button" class="mini-seg" data-${attribute}="${escapeHtml(id)}" aria-pressed="${showLocked && id===lockedId}">${escapeHtml(label)}</button>`;
+      return `<button type="button" class="mini-seg" data-${attribute}="${escapeHtml(id)}" aria-pressed="${showLocked && id===lockedId}">${escapeHtml(label)}${cooldownTag(item)}</button>`;
     }).join('');
-    return `${bar}<div class="cli-account-choices" role="group" aria-label="选择或锁定 CLI 账号"><button type="button" class="mini-seg" data-${attribute}="__auto__" aria-pressed="${!showLocked}">自动（推荐）</button>${choices}<span class="cli-account-status" role="status"></span></div>`;
+    return `<div class="cli-account-group">${bar}<div class="cli-account-choices" role="group" aria-label="选择或锁定 CLI 账号"><button type="button" class="mini-seg" data-${attribute}="__auto__" aria-pressed="${!showLocked}">自动（推荐）</button>${choices}<span class="cli-account-status" role="status"></span></div></div>`;
+  }
+  function workbuddySiteSelectorHtml(current = '', id = '') {
+    const site = current === 'International' ? 'International' : (current === 'China' ? 'China' : '');
+    const option = (value, label) => `<button type="button" class="mini-seg${site === value ? ' is-active' : ''}" data-account-site-choice="${value}">${label}</button>`;
+    return `<div class="effort-pills" data-account-site-pills role="group" aria-label="WorkBuddy 站点">${option('', '自动识别站点')}${option('China', '中国站')}${option('International', '国际站')}</div><input type="hidden"${id ? ` id="${escapeHtml(id)}"` : ''} name="site" value="${escapeHtml(site)}">`;
+  }
+  // 登录提示按目标待登录槽位或新建表单所选站点匹配，无明确站点时才回退到当前激活站点与通用提示。
+  function workbuddyTargetLoginSite(engineId) {
+    if (!isWorkbuddyEngineId(engineId)) return '';
+    if (settingsUiWorkbuddyIntl(engineId)) return 'International';
+    const target = state?.workbuddyLoginTarget;
+    if (target?.engine === engineId) {
+      const explicit = String(target.site || '').trim();
+      if (explicit) return explicit;
+      const site = workbuddyAccountSite(engineId, target.account);
+      if (site) return site;
+    }
+    const formSite = String(state?.workbuddyNewAccountSite || '').trim();
+    if (formSite) return formSite;
+    if (typeof document !== 'undefined') {
+      const field = document.getElementById?.('accountSite') || document.querySelector?.('#accountPanel input[name="site"]');
+      const value = String(field?.value || '').trim();
+      if (value) return value;
+    }
+    return '';
+  }
+  function workbuddyLoginHintFor(engineOrId, target = '') {
+    const engineId = typeof engineOrId === 'string' ? engineOrId : engineOrId?.id;
+    const spec = typeof engineOrId === 'object' && engineOrId
+      ? engineOrId
+      : (state?.engines || []).find(row => row && row.id === engineId) || { id: engineId };
+    if (!isWorkbuddyEngineId(engineId)) return String(spec.login_hint || '');
+    const hints = spec.login_hints && typeof spec.login_hints === 'object' ? spec.login_hints : null;
+    if (settingsUiWorkbuddyIntl(engineId)) {
+      return String(hints?.International || spec.login_hint || '');
+    }
+    let site = '';
+    const targetText = String(target || '').trim();
+    if (targetText === 'China' || targetText === 'International') {
+      site = targetText;
+    } else if (targetText) {
+      site = workbuddyAccountSite(engineId, targetText);
+      if (!site) {
+        const item = (engineGroup(engineId).items || []).find(row => row && (row.id === targetText || row.name === targetText));
+        site = String(item?.site || '');
+      }
+    } else {
+      site = workbuddyTargetLoginSite(engineId);
+    }
+    if (!site) site = workbuddyAccountSite(engineId, engineGroup(engineId).active);
+    if (!site) site = String(spec.active_site || 'China');
+    if (site && hints?.[site]) return String(hints[site]);
+    return String(spec.login_hint || '');
+  }
+  function syncWorkbuddyLoginHintBar(panel, engine, hint) {
+    const bar = panel?.querySelector?.('[data-workbuddy-login-hint="1"]');
+    if (!bar) return;
+    const text = hint !== undefined ? String(hint || '') : workbuddyLoginHintFor(workbuddyEngineSpec(engine || 'workbuddy'), '');
+    bar.textContent = text;
   }
   function accountUrl(engine){return '/api/engine-accounts/'+encodeURIComponent(engine);}
-  const accountKeyEngines = new Set(["glm","kimi","muse"]);
+  // Key 能力优先读取引擎/账号元数据；详情尚未拉取时保留既有三个引擎的可见入口。
+  function supportsAccountKey(engine) {
+    const spec = state?.engines?.find(row => row && row.id === engine)
+      || (typeof getEngineSpec === 'function' ? getEngineSpec(engine) : null);
+    const engineSpec = spec?.id === engine ? spec : {};
+    const group = state?.engineAccounts?.[engine];
+    const row = group?.items?.find(item => item && item.id === group.active) || group?.items?.[0];
+    const sources = [engineSpec, group, row, defaultAccountMeta(engine)];
+    for (const source of sources) {
+      if (!source || typeof source !== 'object') continue;
+      for (const key of ['supports_api_key', 'supports_account_key', 'api_key_supported', 'account_key_supported', 'supports_key']) {
+        if (typeof source[key] === 'boolean') return source[key];
+      }
+      if (Array.isArray(source.auth_modes)) return source.auth_modes.includes('api_key');
+      if (source.has_api_key === true || source.has_key === true) return true;
+    }
+    return engine === 'glm' || engine === 'kimi' || engine === 'muse';
+  }
   const accountPanelVisible = panel => panel?.isConnected && !$('sheetOverlay').hidden;
   // 拉取指定引擎下各账号的配额状态与容量推算数据
   function syncAccountQuotaButtons(engine) {
@@ -2757,7 +3573,9 @@
       btn.classList.toggle('is-busy', busy);
       if (busy) btn.setAttribute('aria-busy','true');
       else btn.removeAttribute('aria-busy');
-      btn.textContent = busy ? '刷新中…' : btn.dataset.quotaLabel;
+      if (typeof window !== 'undefined' && typeof window.applyQuotaRefreshButtonContent === 'function') {
+        window.applyQuotaRefreshButtonContent(btn, btn.dataset.quotaLabel, busy);
+      } else btn.textContent = busy ? '刷新中…' : btn.dataset.quotaLabel;
     }
   }
 
@@ -2769,6 +3587,7 @@
     try {
       const res = await apiFetch(accountUrl(engine) + "/quotas" + (force ? "?force=1" : ""), {silent:true});
       if (state.acctQuotaLoading[engine] !== request) return false;
+      if(res?.exit_policy || res?.exit_usage || res?.workbuddy_exit_usage)syncAccountExitPolicy(engine,res);
       syncDefaultAccountMeta(res?.default_account_meta);
       if (!Array.isArray(res?.accounts)) throw new Error('未收到账号配额');
       const accounts = res.accounts;
@@ -2802,24 +3621,40 @@
     // 终端授权返回时先恢复设置外壳；分段切换不重建导航。
     if($('sheetOverlay').hidden||$('settingsPane')?.dataset.tab!=='auth')openAuthSheet();
     const pane=$('settingsPane'), current=$('accountPanel'), entering=current?.dataset.engine!==engine;
-    const scroll=entering?0:pane.scrollTop, supportsKey=accountKeyEngines.has(engine), supportsGateway=Object.hasOwn(gatewayEngines,engine);
-    const method=engine==='glm'?'key':mode||(!entering && current.dataset.mode)||'official';
+    const scroll=entering?0:pane.scrollTop, supportsKey=supportsAccountKey(engine), supportsGateway=Object.hasOwn(gatewayEngines,engine);
+    const spec=state.engines.find(row=>row.id===engine) || (typeof getEngineSpec==='function'?getEngineSpec(engine):{});
+    const engineSpec=spec?.id===engine?spec:{};
+    // 纯 Key 引擎不展示官方登录分段；双模引擎继续允许 API Key / OAuth 并存。
+    const pureKey=supportsKey && (engineSpec.supports_oauth===false || engine==='glm');
+    const method=pureKey?'key':mode||(!entering && current.dataset.mode)||'official';
     if(pane.dataset.authScroll===undefined)pane.dataset.authScroll=String(pane.scrollTop);
     const head=pane.querySelector('.settings-pane-head');
     head.innerHTML=`<button type="button" class="soft-btn is-sm" data-settings-tab="auth">← 返回模型与账号</button><h3 class="account-title">${escapeHtml(cleanEngineTitle(engine))} · 账号管理</h3>`;
-    const methods=engine!=='glm'&&(supportsKey||supportsGateway)
+    const methods=!pureKey&&(supportsKey||supportsGateway)
       ? `<div class="setting-seg" role="group" aria-label="接入方式">${[['official','官方登录'],['key','API Key / 网关接入']].map(([value,label])=>`<button type="button" data-account-mode="${value}" aria-pressed="${method===value}">${label}</button>`).join('')}</div>` : '';
-    const add=`<form id="accountAddForm" class="custom-form-box"><label class="field-label" for="accountLabel">新账号备注</label><div class="inline-form-row"><input id="accountLabel" name="account_label" class="clean-input" maxlength="48" required placeholder="例如：工作账号" autocomplete="off"><button type="submit" class="solid-btn">${method==='key'?'+ 添加并配置 Key':'+ 添加账号'}</button></div></form>`;
+    const isWb = isWorkbuddyEngineId(engine);
+    const exitPolicy=accountExitPolicy(engine,group), canBindExit=accountExitBindingSupported(engine,group);
+    const exitLimit=accountExitLimit(exitPolicy), sharedExit=exitPolicy.group && exitPolicy.group!==engine;
+    const exitSelect = canBindExit
+      ? `<div style="margin-top:8px"><span class="field-label">固定出口 IP${exitLimit?`（单 IP 最多 ${exitLimit} 个账号${sharedExit?'，同组合并计数':''}）`:''}</span><div data-account-exit-slot>${accountExitSelectorHtml(engine,'', {allowAuto:!exitPolicy.enabled})}</div></div>`
+      : '';
+    const add=`<form id="accountAddForm" class="custom-form-box"><label class="field-label" for="accountLabel">新账号备注</label><div class="inline-form-row"><input id="accountLabel" name="account_label" class="clean-input" maxlength="48" required placeholder="${settingsUiWorkbuddyIntl(engine)?'例如：国际号 4':'例如：工作账号'}" autocomplete="off"><button type="submit" class="solid-btn">${method==='key'?'+ 添加并配置 Key':'+ 添加账号'}</button></div>${exitSelect}</form>`;
     // 自动切号提示与模型与账号页开关同源，避免旧键残留导致状态不一致。
     let accountNote=state.uiPrefs.auto_switch_account!==false?'已开启额度用尽自动切号；手动切换账号仅对工作台的新任务生效。':'切换账号仅对工作台的新任务生效。';
-    // 积分制引擎（如 WorkBuddy）且两个开关均开启时，补充即将到期积分优先说明。
+    // 积分制引擎（如 WorkBuddy 国内）且两个开关均开启时，补充即将到期积分优先说明。
     const acctCards=state.accountQuotas?.[engine]?.accounts||[];
-    const creditsEngine=engine==='workbuddy'||acctCards.some(a=>a&&a.display_mode==='credits');
+    const creditsEngine=engine==='workbuddy'
+      ? acctCards.some(a=>a && !isWorkbuddyIntlFree(engine,a) && (a.display_mode==='credits'||a.credits_total!=null))
+      : acctCards.some(a=>a&&a.display_mode==='credits');
     if(creditsEngine&&state.uiPrefs.auto_switch_account!==false&&state.uiPrefs.prefer_expiring_credits!==false){
       accountNote=accountNote.replace('已开启额度用尽自动切号','已开启额度用尽自动切号（同站点优先消耗即将到期积分）');
     }
+    const workbuddyLoginHintBar=isWb&&method==='official'
+      ? `<div class="quota-note" data-workbuddy-login-hint="1">${escapeHtml(workbuddyLoginHintFor(workbuddyEngineSpec(engine), ''))}</div>`
+      : '';
     pane.querySelector('.settings-pane-body').innerHTML=`<section id="accountPanel" class="account-panel" data-engine="${escapeHtml(engine)}" data-mode="${method}">${methods}
       <div class="account-note-bar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><p class="quota-note" style="margin:0">${engine==='glm'?'智谱使用专属 API Key，无需终端登录。 ':''}${accountNote}</p>${accountQuotaButton(engine, '↻ 刷新各号限额', true)}</div>
+      ${workbuddyLoginHintBar}
       <div class="option-list" data-account-rows></div>
       <div class="account-edit-slot" data-account-edit-slot></div>
       ${method==='official'||supportsKey?add:''}
@@ -2846,20 +3681,50 @@
   }
 
   function renderAccountRows(engine,group,mode){
+    // Key 与 OAuth 是两条独立状态：双模引擎即使已登录，也不能把“未配置 Key”显示成已配置。
+    const authStatusHtml=(aq,row,rowName,isLoggedIn)=>{
+      const hasKey=Boolean(aq?.has_key || row?.has_key || row?.has_api_key);
+      const authMode=String(aq?.auth_mode || row?.auth_mode || '').trim();
+      const oauthLoggedIn=isLoggedIn && (authMode==='oauth' || (!hasKey && authMode!=='api_key'));
+      const keyTag=supportsAccountKey(engine)&&hasKey?'<span class="subtle-tag">已配置 Key</span>':'';
+      const boundAccount=aq?.account || row?.auth_account || rowName || '';
+      if(!isLoggedIn)return `${keyTag}<span class="subtle-tag">未登录</span>${aq?.note?` <small>${escapeHtml(aq.note)}</small>`:''}`;
+      return `${keyTag}<span class="subtle-tag is-ok">${supportsAccountKey(engine)&&oauthLoggedIn?'已登录（OAuth）':'已登录'}</span>${aq?.plan?` <span class="plan-pill mono">${escapeHtml(aq.plan)}</span>`:''}${boundAccount?` <small class="mono">${escapeHtml(boundAccount)}</small>`:''}`;
+    };
     if(!group?.items?.length){
       const loginBtn=mode==='official'
         ? `<div class="quota-actions"><button type="button" class="solid-btn is-sm" data-account-action="login" data-account-id="default">一键登录</button></div>`
         : '';
       const hint=mode==='key'
-        ? (accountKeyEngines.has(engine)?'在下方填入专属 API Key 或添加账号，即可成为第一个账号。':'在下方挂载渠道或网关后，将自动成为当前引擎的第一个账号。')
+        ? (supportsAccountKey(engine)?'在下方填入专属 API Key 或添加账号，即可成为第一个账号。':'在下方挂载渠道或网关后，将自动成为当前引擎的第一个账号。')
         : '点击右侧一键登录，或在下方添加账号；首个登录或挂载的即为当前账号。';
       return `<div class="option-row account-row is-empty-account"><div class="opt-main"><strong>暂无已登录账号</strong><div class="opt-sub">${hint}</div></div>${loginBtn}</div>`;
     }
     // 格式化积分数值，保留整数原貌并收敛浮点尾差
     const fmtCredit=v=>{const n=Number(String(v).replace(/,/g,''));return Number.isFinite(n)?String(Math.round(n*100)/100):escapeHtml(String(v??0));};
-    return group.items.map(row=>{
-      const id=escapeHtml(row.id),active=row.id===group.active,binding=gatewayAccountBinding(engine,row.id);
+    // WorkBuddy（国内/国际）积分模式在账号列表顶部汇总可用积分、容量与最近到期。
+    const wbCreditsAccounts=isWorkbuddyEngineId(engine)
+      ?(state.accountQuotas?.[engine]?.accounts||[]).filter(a=>a&&a.logged_in!==false&&!isWorkbuddyIntlFree(engine,a)&&a.credits_total!=null)
+      :[];
+    let creditsSummaryHtml='';
+    if(wbCreditsAccounts.length){
+      const totalAvail=wbCreditsAccounts.reduce((sum,a)=>sum+(parseQuotaNum(a.credits_total??a.credits)||0),0);
+      const totalCap=wbCreditsAccounts.reduce((sum,a)=>sum+(parseQuotaNum(a.credits_capacity)||0),0);
+      const nearest=wbCreditsAccounts.map(a=>nearestCreditExpiryMs(a)).filter(ms=>ms!=null).sort((a,b)=>a-b)[0];
+      creditsSummaryHtml=`<div class="account-credits-summary mono" data-account-credits-summary="1">总可用积分 ${fmtCompactCredit(totalAvail)}${totalCap>0?` / 总额 ${fmtCompactCredit(totalCap)}`:''} · ${wbCreditsAccounts.length} 个账号${nearest!=null?` · 最近到期 ${escapeHtml(fmtShortCreditExpiry(nearest))}`:''}</div>`;
+    }
+    const renderedRows=group.items.map(row=>{
+      const id=escapeHtml(row.id),active=row.active===true||(row.active==null&&row.id===group.active),binding=gatewayAccountBinding(engine,row.id);
       const meta=row.id==='default' && !binding ? defaultAccountMeta(engine) : null;
+      // 账号名兜底：普通账号目录缺失时回退后端条目名，确保账号行始终可辨识。
+      const rowName=accountName(engine,row.id) || row.name || row.id;
+      // 同一登录身份重复绑定提醒：优先展示后端给出的冲突槽位名称。
+      const duplicatePeers=(Array.isArray(row.duplicate_peers)?row.duplicate_peers:[])
+        .map(name=>String(name||'').trim()).filter(Boolean);
+      const duplicateBinding=row.duplicate_binding===true || duplicatePeers.length>0;
+      const duplicateTag=duplicateBinding
+        ? `<span class="subtle-tag is-warn" data-account-duplicate="1">与「${escapeHtml(duplicatePeers.join('、') || '其他账号')}」重复绑定</span>`
+        : '';
       // 主模型账号锁命中当前账号时展示锁定标记与解锁入口。
       const locked=lockedMainAccount(engine)===row.id;
       const sourceTag=meta?.duplicate_of
@@ -2871,34 +3736,163 @@
       const d=state.gatewayBindModal;
       const inlineRebind=canRebind && d?.mode==='rebind' && d.from_engine===engine && d.from_account===row.id;
       const aq=(state.accountQuotas?.[engine]?.accounts||[]).find(a=>a.account_id===row.id);
-      let quotaStrip='';
+      // 登录态优先采用配额接口结果，配额未返回时回退账号列表自带标记。
+      const isLoggedIn = Boolean(aq ? aq.logged_in : row.logged_in);
+      const isWb = isWorkbuddyEngineId(engine);
+      const rowSite=row.site||aq?.site||(settingsUiWorkbuddyIntl(engine)?'International':'');
+      const siteActive=false;
+      const canBindExit=accountExitBindingSupported(engine,group);
+      const rowExitId=canBindExit?String(row.exit_id||row.fixed_exit_id||aq?.exit_id||'').trim():'';
+      const exitUsage=canBindExit?accountExitUsageMap(engine):{};
+      const exitLimit=accountExitLimit(accountExitPolicy(engine,group));
+      const siteTag=canBindExit && rowExitId
+        ? `<span class="subtle-tag" data-account-exit="${escapeHtml(rowExitId)}" title="账号专属固定出口，登录/对话/子代理/配额/签到均走此 IP">出口 · ${escapeHtml(accountExitLabel(rowExitId))} (${Number(exitUsage[rowExitId]||0)}/${exitLimit||'—'})</span>`
+        : '';
+      let quotaStrip='', probeBtnHtml='';
       if(aq){
-        // 状态栏：展示登录态、套餐、账号及 Antigravity 单号查配额入口
-        const statusHtml=aq.logged_in
-          ?`<span class="subtle-tag is-ok">已登录</span>${aq.plan?` <span class="plan-pill mono">${escapeHtml(aq.plan)}</span>`:''}${aq.account?` <small class="mono">${escapeHtml(aq.account)}</small>`:''}`
-          :`<span class="subtle-tag">未登录</span>${aq.note?` <small>${escapeHtml(aq.note)}</small>`:''}`;
-        const probeBtn=engine==='agy'&&aq.logged_in
-          ?` <button type="button" class="soft-btn is-sm" data-account-action="probe-agy" data-account-id="${id}">查此号配额</button>`:'';
-        // 限额条与积分信息
+        // 状态栏：区分 Key 与 OAuth，并按引擎能力展示单账号即时查额入口。
+        const statusHtml=authStatusHtml(aq,row,rowName,isLoggedIn);
+        const intlFree=isWorkbuddyIntlFree(engine,aq);
+        const canProbe=Boolean((aq.live_query_supported || engine==='agy') && aq.logged_in);
+        const probeBusy=accountQuotaProbeFlights.has(`${engine}:${row.id}`);
+        const probeBtn=canProbe
+          ?` <button type="button" class="soft-btn is-sm" data-account-action="probe-engine-quota" data-account-id="${id}"${probeBusy?' disabled aria-busy="true"':''}>${probeBusy?'查询中…':'查此号配额'}</button>`:'';
+        probeBtnHtml=probeBtn;
+        // 限额条与积分信息：仅周期额度回退模式按周期额度展示；积分模式展示积分、分组与到期包
         const windowsHtml=Array.isArray(aq.windows)&&aq.windows.length
-          ?renderQuotaWindowsHtml(aq.windows,aq.display_mode==='credits'):'';
-        const creditsAvail=aq.credits_remaining??aq.credits_available??aq.credits_balance??aq.credits_left??((aq.display_mode==='credits'||engine==='workbuddy')?aq.credits_total:aq.credits_used!=null?Math.max(0,Number(aq.credits_total)-Number(aq.credits_used)):0);
-        const creditsHtml=aq.credits_total!=null
-          ?`<div class="account-credits-line mono">可用积分 ${fmtCredit(creditsAvail)} / 总额 ${fmtCredit(aq.credits_capacity??aq.credits_total)}</div>`:'';
+          ?renderQuotaWindowsHtml(aq.windows,aq.display_mode==='credits'&&!intlFree):'';
+        let creditsHtml='';
+        if(intlFree){
+          const nums=freeQuotaNumbers(aq);
+          const known=isWorkbuddyFreeQuotaKnown(aq);
+          if(known){
+            const remainTxt=nums.remain!=null?fmtCompactCredit(nums.remain):(nums.total!=null&&nums.used!=null?fmtCompactCredit(Math.max(0,nums.total-nums.used)):'—');
+            const totalTxt=nums.total!=null?fmtCompactCredit(nums.total):'未知';
+            const usedTxt=nums.used!=null?fmtCompactCredit(nums.used):'—';
+            const resetSource=(Array.isArray(aq.windows)&&aq.windows.find(w=>w&&(w.kind==='free_quota'||w.reset_at_iso||w.reset_at)))||aq;
+            const hasReset=quotaTimestamp(resetSource.reset_at)!=null||quotaTimestamp(resetSource.reset_at_iso)!=null||Boolean(resetSource.reset_text);
+            const resetTxt=hasReset?fmtResetTime(resetSource,false):'';
+            const pctTxt=nums.pct==null?'占比未知':`${nums.pct.toFixed(0)}%`;
+            creditsHtml=`<div class="account-credits-line mono">周期额度 剩余 ${escapeHtml(remainTxt)} / 总量 ${escapeHtml(totalTxt)} · 已用 ${escapeHtml(usedTxt)} (${escapeHtml(pctTxt)})${resetTxt?` · ${escapeHtml(resetTxt)}`:''}</div>`;
+          }else{
+            creditsHtml=`<div class="account-credits-line mono">限额未知 / 待刷新</div>`;
+          }
+        }else{
+          const creditsAvail=aq.credits_remaining??aq.credits_available??aq.credits_balance??aq.credits_left??((aq.display_mode==='credits'||settingsUiWorkbuddyFamily(engine))?aq.credits_total:aq.credits_used!=null?Math.max(0,Number(aq.credits_total)-Number(aq.credits_used)):0);
+          const capNum=parseQuotaNum(aq.credits_capacity??aq.credits_total);
+          const availNum=parseQuotaNum(creditsAvail);
+          const usedNum=parseQuotaNum(aq.credits_used)??(capNum!=null&&availNum!=null?Math.max(0,capNum-availNum):null);
+          const usedPct=parseQuotaNum(aq.credits_used_pct)??(capNum>0&&usedNum!=null?usedNum*100/capNum:null);
+          const progressTxt=usedNum!=null?` · 已用 ${fmtCredit(usedNum)}${usedPct!=null?` (${Number(usedPct).toFixed(0)}%)`:''}`:(usedPct!=null?` · 已用 ${Number(usedPct).toFixed(0)}%`:'');
+          creditsHtml=aq.credits_total!=null
+            ?`<div class="account-credits-line mono">可用积分 ${fmtCredit(creditsAvail)} / 总额 ${fmtCredit(aq.credits_capacity??aq.credits_total)}${progressTxt}</div>`:'';
+        }
         // 容量推算行
         const forecasts=(aq.forecasts||[]).filter(f=>f.est_limit_tokens>0);
         const capHtml=forecasts.length
           ?`<div class="account-cap-line mono">${forecasts.map(f=>`${f.window==='5h'?'5h':'周'}容量上限 ≈ ${fmtTokens(f.est_limit_tokens)}（预计余 ${fmtTokens(f.est_remaining_tokens||0)}）`).join(' · ')}</div>`:'';
-        quotaStrip=`<div class="account-quota-strip"><div class="account-quota-status">${statusHtml}${probeBtn}</div>${windowsHtml}${creditsHtml}${renderCreditExpiries(aq)}${capHtml}</div>`;
+        const groupsHtml=intlFree?'':renderCreditGroupsHtml(aq);
+        const expiryHtml=intlFree?'':renderCreditExpiries(aq);
+        const nearestExpiryHtml=intlFree?'':renderNearestCreditExpiryNote(aq);
+        quotaStrip=`<div class="account-quota-strip"><div class="account-quota-status">${statusHtml}</div>${windowsHtml}${creditsHtml}${groupsHtml}${expiryHtml}${nearestExpiryHtml}${capHtml}</div>`;
+      }else if(isWb||supportsAccountKey(engine)){
+        // 配额未返回时也保留 Key/OAuth 状态，避免双模账号在慢请求期间被误展示。
+        const statusHtml=authStatusHtml(aq,row,rowName,isLoggedIn);
+        quotaStrip=`<div class="account-quota-strip"><div class="account-quota-status">${statusHtml}</div></div>`;
       }
-      return `<div class="option-row account-row"><div class="opt-main"><strong>${escapeHtml(accountName(engine,row.id))}</strong> ${locked?'<span class="acct-lock-badge">已锁定</span>':''} ${binding ? `<span class="gw-chip gw-binding">网关 · ${escapeHtml(binding.provider_name)}</span>` : sourceTag} ${active?'<span class="subtle-tag is-ok">当前使用</span>':''}</div><div class="quota-actions">
-        ${binding?`${canRebind?`<button type="button" class="soft-btn is-sm is-accent" data-gw-action="rebind" data-provider="${escapeHtml(binding.provider_id)}" data-engine="${escapeHtml(engine)}" data-account="${id}">换绑</button>`:''}<button type="button" class="soft-btn is-sm" data-gw-action="unbind" data-engine="${escapeHtml(engine)}" data-account="${id}">解绑</button>`:''}
-        ${mode==='official'&&!binding?action('login','登录'):''}
-        ${mode==='key'&&accountKeyEngines.has(engine)?action('key','配置 / 更换 Key'):''}
-        ${active?'':action('switch','切换到此账号','is-accent')}
-        ${locked?`<button type="button" class="soft-btn is-sm" data-account-action="unlock" data-account-id="${id}">解锁</button>`:''}
-        ${action('rename','改名')}${!binding&&id!=='default'?action('remove','移除','is-danger'):''}</div>${quotaStrip}${inlineRebind?renderGatewayBindForm(bindingProvider || {id:binding.provider_id,protocol:binding.protocol || 'openai',models:binding.models || [binding.model].filter(Boolean)},d):''}</div>`;
-    }).join('');
+      const loginHint=isWb?workbuddyLoginHintFor(state.engines?.find(e=>e&&e.id===engine)||{id:engine},row.id):'';
+      // 按引擎配置的 rebind 能力展示一步「换绑」：清理旧凭据后直接重新登录。
+      const rebindCfg=(workbuddyEngineSpec(engine)?.rebind && typeof workbuddyEngineSpec(engine).rebind==='object') ? workbuddyEngineSpec(engine).rebind : {};
+      const rebindAllowed=rebindCfg.enabled===true && (row.id!=='default' || rebindCfg.allow_default===true);
+      const oneStepRebind=rebindAllowed && isLoggedIn;
+      const loginBtnHtml=mode==='official'&&!binding
+        ? (oneStepRebind
+          ? `<button type="button" class="soft-btn is-sm${row.duplicate_binding?' is-accent':''}" data-account-action="rebind" data-account-id="${id}" title="清理当前槽位旧登录凭据并重新打开授权终端">换绑</button>`
+          : `<button type="button" class="soft-btn is-sm" data-account-action="login" data-account-id="${id}"${loginHint?` title="${escapeHtml(loginHint)}"`:''}>登录</button>`)
+        : '';
+      const logoutBtnHtml=mode==='official'&&!binding&&isLoggedIn&&engine!=='glm'
+        ? action('logout','退出登录','is-danger')
+        : '';
+      const badgeHtml=active
+        ? '<span class="subtle-tag is-ok">当前使用</span>'
+        : (siteActive?'<span class="subtle-tag is-accent" data-site-default-badge="1">本站点默认</span>':'');
+      const rowCooldowns=Array.isArray(row.cooldowns)?row.cooldowns.filter(Boolean):[];
+      const rateLimited=Boolean(row.rate_limited || rowCooldowns.length);
+      const cooldownHtml=typeof window!=='undefined' && typeof window.__tailaiRenderCooldownBadges==='function'
+        ? window.__tailaiRenderCooldownBadges(row.cooldowns) : '';
+      const tokenUsageHtml=typeof window!=='undefined' && typeof window.__tailaiRenderAccountTokenUsage==='function'
+        ? window.__tailaiRenderAccountTokenUsage(row.token_usage) : '';
+      const keyBtnHtml=mode==='key'&&supportsAccountKey(engine)?action('key','配置 / 更换 Key'):'';
+      const switchBtnHtml=active?'':action('switch','切换到此账号','is-accent');
+      const rebindBtnHtml=canRebind?`<button type="button" class="soft-btn is-sm is-accent" data-gw-action="rebind" data-provider="${escapeHtml(binding.provider_id)}" data-engine="${escapeHtml(engine)}" data-account="${id}">换绑</button>`:'';
+      const unbindBtnHtml=binding?`<button type="button" class="soft-btn is-sm" data-gw-action="unbind" data-engine="${escapeHtml(engine)}" data-account="${id}">解绑</button>`:'';
+      const unlockBtnHtml=locked?`<button type="button" class="soft-btn is-sm" data-account-action="unlock" data-account-id="${id}">解锁</button>`:'';
+      const removeBtnHtml=!binding&&id!=='default'?action('remove','移除','is-danger'):'';
+      // 主区最多两个动作：优先登录 / 配置 Key，其次切换；其余能力全部进入单行更多菜单。
+      const primaryActions=binding
+        ? [...(active?[rebindBtnHtml]:[switchBtnHtml,rebindBtnHtml])]
+        : [loginBtnHtml,keyBtnHtml,switchBtnHtml].filter(Boolean).slice(0,2);
+      const moreActions=[
+        probeBtnHtml,
+        ...(binding?[rebindBtnHtml,unbindBtnHtml,keyBtnHtml]:[]),
+        loginBtnHtml,logoutBtnHtml,keyBtnHtml,switchBtnHtml,unlockBtnHtml,
+        action('rename',canBindExit?'改名 / 出口':'改名'),removeBtnHtml
+      ].filter(html=>html && !primaryActions.includes(html)).join('');
+      const moreHtml=moreActions
+        ? `<details class="acct-row-more-wrap"><summary class="acct-row-more-btn" aria-label="更多操作">⋯</summary><div class="acct-row-more-menu" role="group" aria-label="账号更多操作">${moreActions}</div></details>`
+        : '';
+      const html=`<div class="option-row account-row${rateLimited?' acct-rate-limited':''}" data-account-row-site="${escapeHtml(rowSite)}"><div class="opt-main"><strong>${escapeHtml(rowName)}</strong> ${siteTag} ${duplicateTag} ${locked?'<span class="acct-lock-badge">已锁定</span>':''} ${binding ? `<span class="gw-chip gw-binding">网关 · ${escapeHtml(binding.provider_name)}</span>` : sourceTag} ${badgeHtml}</div><div class="quota-actions">
+        ${primaryActions.join('')}${moreHtml}</div>${quotaStrip}${cooldownHtml}${tokenUsageHtml}${inlineRebind?renderGatewayBindForm(bindingProvider || {id:binding.provider_id,protocol:binding.protocol || 'openai',models:binding.models || [binding.model].filter(Boolean)},d):''}</div>`;
+      return {id: row.id, site: rowSite, active, siteActive, html};
+    });
+    return `${creditsSummaryHtml}${renderedRows.map(r=>r.html).join('')}`;
+  }
+
+  // 单账号即时查额按引擎 + 账号单飞，不同账号可并行；结果直接回写账号行与主卡片。
+  const accountQuotaProbeFlights = new Map();
+  function isNotFoundError(err) {
+    return Number(err?.status ?? err?.response?.status ?? err?.statusCode) === 404;
+  }
+  function probeAccountQuota(engine,account,panel) {
+    const accountId=String(account || '').trim(), key=`${engine}:${accountId}`;
+    const previous=accountQuotaProbeFlights.get(key);
+    if(previous)return previous;
+    const payload={account:accountId};
+    if(engine==='agy'){
+      const model=typeof selectedAgyQueryModel==='function'?selectedAgyQueryModel():'';
+      if(model)payload.model=model;
+    }
+    const request=path=>apiFetch(path,{method:'POST',silent:true,body:JSON.stringify(payload)});
+    const flight=request(`/api/usage/${encodeURIComponent(engine)}/quota-query`)
+      .catch(err=>{
+        if(engine!=='agy'||!isNotFoundError(err))throw err;
+        return request('/api/usage/agy-query');
+      }).then(res=>{
+        const quota=res?.quota || res?.account_quota || (res && typeof res==='object' && ('logged_in' in res || 'windows' in res || 'display_mode' in res) ? res : null);
+        if(!quota)throw new Error(res?.error || '未收到配额数据');
+        if(res?.ok===false)throw new Error(res.error || '额度查询失败');
+        syncEngineAccountQuota(engine,{...quota,engine},accountId);
+        if(state.usageCache)state.usageCache={...state.usageCache};
+        persistUsageSnapshot();
+        refreshOverview();
+        if(typeof redrawUsageView==='function')redrawUsageView();
+        if(panel?.isConnected&&panel.dataset.engine===engine)refreshAccountRows(panel,engineGroup(engine));
+        showToast('已更新该账号配额');
+        return true;
+      }).catch(err=>{
+        syncEngineAccountQuota(engine,{engine,stale:true,error:err.message || '额度查询失败'},accountId);
+        if(state.usageCache)state.usageCache={...state.usageCache};
+        persistUsageSnapshot();
+        if(panel?.isConnected&&panel.dataset.engine===engine)refreshAccountRows(panel,engineGroup(engine));
+        showToast(err.message || '额度未更新，请稍后重试');
+        return false;
+      }).finally(()=>{
+        if(accountQuotaProbeFlights.get(key)===flight)accountQuotaProbeFlights.delete(key);
+        if(panel?.isConnected&&panel.dataset.engine===engine)refreshAccountRows(panel,engineGroup(engine));
+      });
+    accountQuotaProbeFlights.set(key,flight);
+    if(panel?.isConnected&&panel.dataset.engine===engine)refreshAccountRows(panel,engineGroup(engine));
+    return flight;
   }
 
   async function handleAccountAction(panel,button){
@@ -2907,11 +3901,8 @@
       await loadEngineAccountQuotas(engine,true);
       return;
     }
-    if(action==='probe-agy'){
-      const model=typeof selectedAgyQueryModel==='function'?selectedAgyQueryModel():'';
-      await apiFetch('/api/usage/agy-query',{method:'POST',body:JSON.stringify({account:id,...(model?{model}:{})})});
-      await loadEngineAccountQuotas('agy',false);
-      showToast('已更新该账号配额');
+    if(action==='probe-engine-quota'||action==='probe-agy'){
+      await probeAccountQuota(engine,id,panel);
       return;
     }
     // 一键解锁：清除该引擎主模型锁后立即重绘账号行，去掉徽标与解锁按钮并同步浮层/用量页。
@@ -2920,18 +3911,77 @@
       refreshAccountRows(panel,engineGroup(engine));
       return;
     }
-    if(action==='login'){state.returnAccountPanel=engine;loginEngineInPty(engine,id);return;}
+    if(action==='login'){
+      if(isWorkbuddyEngineId(engine)){
+        const site=workbuddyAccountSite(engine,id);
+        state.workbuddyLoginTarget={engine,account:id,site:site||''};
+        const hint=workbuddyLoginHintFor(state.engines?.find(row=>row&&row.id===engine)||{id:engine},id);
+        syncWorkbuddyLoginHintBar(panel,engine,hint);
+        // 终端抽屉会关闭设置面板，额外弹出 Toast 保证切入终端后仍能立即看到站点专属登录提示。
+        if(hint&&typeof showToast==='function')showToast(hint,6500);
+      }
+      state.returnAccountPanel=engine;loginEngineInPty(engine,id);return;
+    }
+    // 一步换绑：清理旧槽位授权与本地配额缓存，随后直接打开终端重新登录。
+    if(action==='rebind'){
+      button.disabled=true;
+      try{
+        const data=await apiFetch(accountUrl(engine)+'/rebind',{method:'POST',body:JSON.stringify({account:id})});
+        const group=accountGroupFromResponse(data,engine);
+        (state.engineAccounts ||= {})[engine]=group;
+        void invalidateAccountUsage(engine,id,{removeAccount:true});
+        if(typeof syncControlsUI==='function')syncControlsUI();
+        if(panel?.isConnected && panel.querySelector?.('[data-account-rows]'))refreshAccountRows(panel,engineGroup(engine));
+        else refreshAuthAccounts(engine);
+        let toastText;
+        if(settingsUiWorkbuddyIntl(engine)){
+          toastText='已清理旧登录态，登录新国际站账号请复制链接到无痕窗口打开';
+        }else if(isWorkbuddyEngineId(engine)){
+          toastText='已清理旧登录态，请在终端中重新扫码登录';
+        }else{
+          toastText='已清理旧登录态，请在终端中重新登录';
+        }
+        if(data?.has_api_key===true){
+          toastText+='；该槽位仍配置了 API Key，请同时前往 Key 配置中清理';
+        }
+        showToast(toastText);
+        if(isWorkbuddyEngineId(engine)){
+          const site=workbuddyAccountSite(engine,id);
+          state.workbuddyLoginTarget={engine,account:id,site:site||''};
+        }
+        state.returnAccountPanel=engine;
+        loginEngineInPty(engine,id);
+      }catch(err){
+        showToast(err?.message || '换绑失败，请稍后重试');
+      }finally{
+        button.disabled=false;
+      }
+      return;
+    }
+    if(action==='set_site'){
+      await mutateAccount(engine,'set_site',id,'',button.dataset.site||'');
+      return;
+    }
     if(action==='key'){await openAccountKey(panel,id);return;}
     if(action==='clear-key'){
       button.hidden=true;button.form.querySelector('[data-clear-key]').hidden=false;return;
     }
-    if(action==='rename'||action==='remove'){
+    if(action==='rename'||action==='remove'||action==='logout'){
       const slot=panel.querySelector('[data-account-edit-slot]'),rename=action==='rename';
-      const name=rename ? engineGroup(engine).items.find(row=>row.id===id)?.name || '' : accountName(engine,id);
+      const row=engineGroup(engine).items.find(item=>item.id===id);
+      const aq=(state.accountQuotas?.[engine]?.accounts||[]).find(item=>item.account_id===id);
+      const name=rename ? row?.name || '' : accountName(engine,id);
+      const currentExit=rename && accountExitBindingSupported(engine) ? (row?.exit_id || row?.fixed_exit_id || aq?.exit_id || '') : '';
+      const exitField=rename && accountExitBindingSupported(engine)
+        ? `<div style="margin-top:8px"><span class="field-label">固定出口 IP${accountExitLimit(accountExitPolicy(engine))?`（单 IP 最多 ${accountExitLimit(accountExitPolicy(engine))} 个账号）`:''}</span>${accountExitSelectorHtml(engine,currentExit, {allowAuto:!accountExitPolicy(engine).enabled, excludeAccountId:id})}</div>`
+        : '';
+      const editPrompt=action==='logout'
+        ? `<p class="quota-note">退出「${escapeHtml(name)}」的登录状态？本地授权凭据将安全归档到回收站，保留账号槽位、会话记录与配置，后续可随时重新登录。</p>`
+        : `<p class="quota-note">移除「${escapeHtml(name)}」？账号目录会移到回收站；若它正在使用，将自动切换到剩余账号。</p>`;
+      const submitLabel=action==='rename'?'保存':action==='logout'?'确认退出':'确认移除';
       slot.innerHTML=`<form id="accountEditForm" class="custom-form-box" data-action="${action}" data-account="${escapeHtml(id)}">
-        ${rename?`<label><span class="field-label">修改账号备注</span><input name="account_label" class="clean-input" maxlength="48" value="${escapeHtml(name)}" required autocomplete="off"></label>`:
-        `<p class="quota-note">移除「${escapeHtml(name)}」？账号目录会移到回收站；若它正在使用，将自动切换到剩余账号。</p>`}
-        <div class="quota-actions"><button type="submit" class="${rename?'solid-btn':'soft-btn is-danger'}">${rename?'保存备注':'确认移除'}</button><button type="button" class="soft-btn" data-cancel-account-edit="1">取消</button></div></form>`;
+        ${rename?`<label><span class="field-label">修改账号备注</span><input name="account_label" class="clean-input" maxlength="48" value="${escapeHtml(name)}" required autocomplete="off"></label>${exitField}`:editPrompt}
+        <div class="quota-actions"><button type="submit" class="${rename?'solid-btn':'soft-btn is-danger'}">${submitLabel}</button><button type="button" class="soft-btn" data-cancel-account-edit="1">取消</button></div></form>`;
       slot.querySelector(rename?'input':'[data-cancel-account-edit]').focus();
       // 仅同步新渲染的编辑表单基线，避免把同页其他表单的未保存输入误标为已保存。
       captureSettingsBaselines(slot);
@@ -2941,73 +3991,229 @@
     if(action==='switch')await mutateAccount(engine,action,id);
   }
 
-  async function mutateAccount(engine,action,id,name){
+  async function mutateAccount(engine,action,id,name,site,exitId){
     const body={account:id};
-    if(action==='rename')body.name=name;
+    if(action==='rename'){
+      body.name=name;
+      // 改名表单同时支持调整固定出口 IP 与站点，无需删号重建。
+      if(isWorkbuddyEngineId(engine) && site!==undefined)body.site=site||'';
+      if(exitId!==undefined)body.exit_id=exitId||'';
+    }
+    if(action==='set_site'){
+      body.account_id=id;
+      body.site=site||'';
+    }
+    if(action==='set_exit'){
+      body.account_id=id;
+      body.exit_id=exitId||'';
+    }
     // 切换/移除账号时带上当前主引擎，后端据此判断是否需要反向同步子代理账号
     if(action==='switch'||action==='remove')body.main_engine=state.selectedEngine || '';
+    if(action==='logout'){
+      const logoutName=accountName(engine,id)||id;
+      const data=await apiFetch(accountUrl(engine)+'/logout',{method:'POST',body:JSON.stringify(body)});
+      const group=accountGroupFromResponse(data,engine);
+      (state.engineAccounts ||= {})[engine]=group;
+      void invalidateAccountUsage(engine,id,{removeAccount:true,refresh:false});
+      const panel=$('accountPanel');
+      panel?.querySelector?.('[data-account-edit-slot]')?.replaceChildren?.();
+      if(panel?.isConnected && panel.querySelector?.('[data-account-rows]'))refreshAccountRows(panel,engineGroup(engine));
+      else refreshAuthAccounts(engine);
+      if(typeof syncControlsUI==='function')syncControlsUI();
+      const refreshRes=await apiFetch('/api/engines/refresh',{method:'POST',silent:true}).catch(()=>null);
+      // applyGatewayResult 定义于 90_events_init.js，内部调用 replaceEngines 回写 state.engines 与引擎就绪状态。
+      if(refreshRes?.engines){
+        applyGatewayResult(refreshRes,{resetModel:false,clearUsage:false});
+        syncControlsUI();
+      }
+      refreshAuthAccounts(engine);
+      await refreshUsageView(true,false,true);
+      showToast(data.has_api_key
+        ? '已退出本地登录态；该账号仍配置有专属 API Key，如需停用请在密钥设置中清除'
+        : data.logout_archived===false
+          ? '该账号当前无本地登录凭据'
+          : `已退出「${logoutName}」登录`);
+      return;
+    }
     const previous=engineGroup(engine).active;
     const data=await apiFetch(accountUrl(engine)+'/'+action,{method:'POST',body:JSON.stringify(body)});
+    // 仅删除会移除账号及其旧冷却；switch 必须保留目标账号的真实 429。
+    // 后续 accountChanged 会继续标脏并刷新。
+    if(action==='remove')invalidateAccountUsage(engine,id,{removeAccount:true,refresh:false});
     // switch 即使 previous === data.active（历史错位）也必须进入 accountChanged 触发反向同步
     if(action==='switch'||action==='remove'||previous!==data.active)
       accountChanged(engine,data,{syncSubagentFromSwitch:action==='switch'||action==='remove',removedAccount:action==='remove'?id:''});
     else{
-      (state.engineAccounts ||= {})[engine] = accountGroupFromResponse(data);
-      if(action==='rename'){
-        // 改名后同步内存配额列表的账号备注，避免配额页分账号子列表显示旧名
+      (state.engineAccounts ||= {})[engine] = accountGroupFromResponse(data,engine);
+      if(action==='rename'||action==='set_site'||action==='set_exit'){
+        // 改名/改出口后同步内存配额列表的账号备注与出口，避免配额页与账号页显示旧信息
         const acctList=state.accountQuotas?.[engine]?.accounts;
         const row=Array.isArray(acctList)?acctList.find(a=>a.account_id===id):null;
-        if(row)row.account_label=accountName(engine,id);
-        clearUsageSnapshot();
+        if(row){
+          if(action==='rename')row.account_label=accountName(engine,id);
+          if(isWorkbuddyEngineId(engine) && site!==undefined)row.site=site||'';
+          if(exitId!==undefined)row.exit_id=exitId||'';
+        }
+        if(isWorkbuddyEngineId(engine) && state.workbuddyLoginTarget?.account===id && site!==undefined){
+          state.workbuddyLoginTarget={...state.workbuddyLoginTarget,site:site||''};
+        }
+        if(action==='set_site'||action==='set_exit'||site!==undefined)void invalidateAccountUsage(engine,id);
+        else invalidateUsageSnapshot();
         if(typeof redrawUsageView==='function'&&usageVisible())redrawUsageView();
         syncControlsUI();
       }
       refreshAuthAccounts(engine);
+      const panel=$('accountPanel');
+      if(accountExitBindingSupported(engine) && panel?.isConnected){
+        const exitSlot=panel.querySelector('[data-account-exit-slot]');
+        if(exitSlot)exitSlot.innerHTML=accountExitSelectorHtml(engine,'', {allowAuto:!accountExitPolicy(engine).enabled});
+      }
     }
-    showToast(action==='rename'?'账号备注已更新':action==='remove'?'账号已移除':'已切换到 '+accountName(engine,id)+'，下次任务生效');
+    showToast(action==='rename'?'账号设置已更新':action==='set_exit'?'账号固定出口已更新':action==='set_site'?'账号站点已更新':action==='remove'?'账号已移除':'已切换到 '+accountName(engine,id)+'，下次任务生效');
   }
 
   let accountKeyRequest;
+  function normalizeAccountKeyConfig(engine,account,raw,legacy=false){
+    const response=raw && typeof raw==='object'?raw:{};
+    const nested=response.state && typeof response.state==='object'?response.state
+      :(response.config && typeof response.config==='object'?response.config
+      :[response.muse_config,response.glm_config,response.kimi_config].find(item=>item && typeof item==='object') || null);
+    const config=nested?{...nested,...response}:response;
+    const hasKey=config.has_key===true;
+    const loggedIn=typeof config.logged_in==='boolean'?config.logged_in:(hasKey || config.auth_mode==='api_key');
+    const authMode=String(config.auth_mode || (hasKey?'api_key':(loggedIn?'oauth':'none'))).trim();
+    const options=config.options && typeof config.options==='object'&&!Array.isArray(config.options)?{...config.options}:{};
+    // 旧 GLM key-config 只有顶层 site，旧 Muse 只有登录态字段。
+    if(legacy && engine==='glm' && options.site===undefined && config.site)options.site=config.site;
+    const legacySchema=engine==='glm'?[{key:'site',label:'站点',type:'select',options:[
+      {value:'cn',label:'国内站'},{value:'intl',label:'国际站'}
+    ]}]:[];
+    const optionSchema=Array.isArray(config.option_schema)?config.option_schema:(legacy?legacySchema:[]);
+    const dualMode=engine==='kimi'||engine==='muse';
+    return {
+      supported:config.supported!==false,
+      account:config.account || account,
+      has_key:hasKey,
+      masked_key:String(config.masked_key || ''),
+      logged_in:loggedIn,
+      auth_mode:authMode,
+      can_clear:typeof config.can_clear==='boolean'?config.can_clear:hasKey,
+      options,
+      option_schema:optionSchema,
+      hint:String(config.hint || (dualMode?'同时配置 API Key 与本地 OAuth 时，优先使用 API Key':'')),
+      default_account_meta:config.default_account_meta
+    };
+  }
+  async function fetchAccountKeyConfig(engine,account){
+    const encodedEngine=encodeURIComponent(engine),encodedAccount=encodeURIComponent(account);
+    try{
+      const raw=await apiFetch(`/api/engine-accounts/${encodedEngine}/${encodedAccount}/api-key`);
+      return normalizeAccountKeyConfig(engine,account,raw,false);
+    }catch(err){
+      if(!isNotFoundError(err))throw err;
+      const raw=await apiFetch(`/api/engine-accounts/${encodedEngine}/${encodedAccount}/key-config`);
+      return normalizeAccountKeyConfig(engine,account,raw,true);
+    }
+  }
+  function accountKeyOptionFields(config){
+    return (config.option_schema || []).map(field=>{
+      const key=String(field?.key || '').trim();
+      if(!key)return '';
+      const label=String(field.label || key), type=String(field.type || 'text').toLowerCase();
+      const value=config.options?.[key] ?? '';
+      if(type==='select'){
+        const choices=(Array.isArray(field.options)?field.options:[]).map(item=>{
+          const option=item && typeof item==='object'?item:{value:item,label:item};
+          return `<option value="${escapeHtml(String(option.value ?? ''))}"${String(option.value)===String(value)?' selected':''}>${escapeHtml(String(option.label ?? option.value ?? ''))}</option>`;
+        }).join('');
+        return `<label><span class="field-label">${escapeHtml(label)}</span><select name="${escapeHtml(key)}" data-key-option="${escapeHtml(key)}" class="clean-input">${choices}</select></label>`;
+      }
+      return `<label><span class="field-label">${escapeHtml(label)}</span><input name="${escapeHtml(key)}" data-key-option="${escapeHtml(key)}" class="clean-input" type="text" value="${escapeHtml(String(value))}" autocomplete="off"></label>`;
+    }).join('');
+  }
+  function accountKeyStatusText(config){
+    const parts=[config.has_key?`已配置 Key${config.masked_key?` · ${config.masked_key}`:''}`:'未配置 Key'];
+    parts.push(config.logged_in?(config.auth_mode==='oauth'?'已登录（OAuth）':'已登录'):'未登录');
+    return parts.join(' · ');
+  }
   async function openAccountKey(panel,account,focus=true){
     const engine=panel.dataset.engine, request=accountKeyRequest=Symbol();
-    const config=await apiFetch(`${accountUrl(engine)}/${encodeURIComponent(account)}/key-config`);
+    const config=await fetchAccountKeyConfig(engine,account);
     const isInitial=account==='default' && engineGroup(engine).items.length===0;
     if(request!==accountKeyRequest||!accountPanelVisible(panel)||(!isInitial&&!engineGroup(engine).items.some(row=>row.id===account)))return;
     syncDefaultAccountMeta(config.default_account_meta);
-    const slot=panel.querySelector('[data-account-key-slot]'),glm=engine==='glm';
-    // 若 Muse 已通过官方 OAuth 登录，提示用户可配置专属 API Key 覆盖
-    const oauthHint=engine==='muse'&&config.logged_in&&config.auth_mode==='oauth'
-      ?'<p class="quota-note">当前已通过官方 OAuth 登录，也可在此配置 API Key 覆盖。</p>':'';
+    const slot=panel.querySelector('[data-account-key-slot]');
+    if(!config.supported){
+      slot.innerHTML=`<p class="quota-note">当前引擎不支持账号级 API Key 配置。</p>`;
+      return;
+    }
     slot.innerHTML=`<form id="accountKeyForm" class="custom-form-box" data-account="${escapeHtml(account)}" data-engine="${escapeHtml(engine)}">
       <strong>${escapeHtml(isInitial?'首个账号':accountName(engine,account))} · 专属 API Key</strong>
-      ${oauthHint}
-      ${glm?gatewayChoices('套餐所属站点','site',[['cn','国内站 (open.bigmodel.cn)'],['intl','国际站 (api.z.ai)']],config.site||'cn'):''}
-      <label><span class="field-label">${config.has_key?'已配置 · 输入新 Key 可替换':'输入专属 API Key'}</span><input name="api_key" class="clean-input mono" type="password" autocomplete="new-password" placeholder="${escapeHtml(config.masked_key||'API Key')}" ${glm&&config.has_key?'':'required'}></label>
-      <div class="quota-actions"><button type="submit" class="solid-btn">保存密钥</button>${config.has_key?`<button type="button" class="soft-btn is-danger" data-account-action="clear-key" data-account-id="${escapeHtml(account)}">清除密钥</button><button type="submit" formnovalidate class="soft-btn is-danger" data-clear-key="1" hidden>确认清除</button>`:''}</div></form>`;
-    if(focus)slot.querySelector('input[type="password"]').focus();
+      <p class="quota-note" data-account-key-status="1">${escapeHtml(accountKeyStatusText(config))}</p>
+      ${config.hint?`<p class="quota-note">${escapeHtml(config.hint)}</p>`:''}
+      ${accountKeyOptionFields(config)}
+      <label><span class="field-label">${config.has_key?'已配置 · 输入新 Key 可替换':'输入专属 API Key'}</span><input name="api_key" class="clean-input mono" type="password" autocomplete="new-password" placeholder="${escapeHtml(config.masked_key||'API Key')}" required></label>
+      <div class="quota-actions"><button type="submit" class="solid-btn">保存密钥</button>${config.can_clear?`<button type="button" class="soft-btn is-danger" data-account-action="clear-key" data-account-id="${escapeHtml(account)}">清除密钥</button><button type="submit" formnovalidate class="soft-btn is-danger" data-clear-key="1" hidden>确认清除</button>`:''}</div></form>`;
+    const form=slot.querySelector('form');
+    // 保留未在 schema 中出现的兼容选项，保存时一并回传。
+    form.accountKeyOptions={...config.options};
+    if(focus)form.querySelector('input[type="password"]').focus();
     // 仅同步新渲染的 Key 表单基线，保留同页其他表单的脏状态。
     captureSettingsBaselines(slot);
     syncSettingsSaveBar();
   }
 
+  function applyAccountKeyMutation(engine,account,res){
+    const response=res && typeof res==='object'?res:{};
+    syncDefaultAccountMeta(response.default_account_meta);
+    if(response.engine_accounts)state.engineAccounts=response.engine_accounts;
+    const keyState=normalizeAccountKeyConfig(engine,account,response,true);
+    const hasKeyState=['has_key','logged_in','auth_mode','state','config','muse_config','glm_config','kimi_config']
+      .some(key=>response[key]!==undefined);
+    const row=engineGroup(engine).items.find(item=>item.id===account);
+    if(row && hasKeyState){
+      row.has_key=keyState.has_key;
+      row.has_api_key=keyState.has_key;
+      row.logged_in=keyState.logged_in;
+      row.auth_mode=keyState.auth_mode;
+    }
+    if(engine==='muse')state.museConfig=response.muse_config || keyState;
+    else if(response[engine+'_config'])state[engine+'Config']=response[engine+'_config'];
+    else if(hasKeyState)state[engine+'Config']=keyState;
+    if(response.engines)replaceEngines(response.engines);
+    return keyState;
+  }
+
   async function saveAccountKey(form,clear=false){
     const {account,engine}=form.dataset, fields=form.elements, panel=$('accountPanel');
-    const body={account,api_key:clear?'__CLEAR__':fields.api_key.value.trim()};
-    if(!clear && body.api_key==='__CLEAR__'){showToast('请使用「清除密钥」按钮');return false;}
-    if(engine==='glm')body.site=fields.site.value;
-    else if(!body.api_key){showToast('请输入 API Key');return false;}
-    const keyUrl=engine==='muse'?'/api/providers/muse-key':'/api/providers/'+engine+'-key';
-    const res=await apiFetch(keyUrl,{method:'POST',body:JSON.stringify(body)});
-    syncDefaultAccountMeta(res.default_account_meta);
-    if(res.engine_accounts)state.engineAccounts=res.engine_accounts;
-    fields.api_key.value='';
-    if(engine==='muse'){
-      if(res.muse_config)state.museConfig=res.muse_config;
+    const options={...(form.accountKeyOptions || {})};
+    for(const field of form.querySelectorAll('[data-key-option]'))options[field.name]=field.value;
+    const apiKey=fields.api_key.value.trim();
+    if(!clear && (!apiKey || apiKey==='__CLEAR__')){showToast(apiKey==='__CLEAR__'?'请使用「清除密钥」按钮':'请输入 API Key');return false;}
+    const encodedEngine=encodeURIComponent(engine),encodedAccount=encodeURIComponent(account);
+    const keyUrl=`/api/engine-accounts/${encodedEngine}/${encodedAccount}/api-key`;
+    const legacyUrl=engine==='muse'?'/api/providers/muse-key':'/api/providers/'+encodedEngine+'-key';
+    let res;
+    if(clear){
+      try{
+        res=await apiFetch(keyUrl,{method:'DELETE'});
+      }catch(err){
+        if(!isNotFoundError(err))throw err;
+        res=await apiFetch(legacyUrl,{method:'POST',body:JSON.stringify({account,api_key:'__CLEAR__'})});
+      }
     }else{
-      state[engine+'Config']=res[engine+'_config'];
+      try{
+        res=await apiFetch(keyUrl,{method:'PUT',body:JSON.stringify({api_key:apiKey,options})});
+      }catch(err){
+        if(!isNotFoundError(err))throw err;
+        const legacyBody={account,api_key:apiKey};
+        if(engine==='glm'&&options.site)legacyBody.site=options.site;
+        res=await apiFetch(legacyUrl,{method:'POST',body:JSON.stringify(legacyBody)});
+      }
     }
-    replaceEngines(res.engines||state.engines);
-    clearUsageSnapshot();syncControlsUI();refreshOverview();
+    applyAccountKeyMutation(engine,account,res);
+    fields.api_key.value='';
+    void invalidateAccountUsage(engine,account);syncControlsUI();refreshOverview();
     showToast(clear?'密钥已清除':'密钥已保存');
     void loadEngineAccountQuotas(engine,true);
     if(panel&&accountPanelVisible(panel)){
@@ -3094,7 +4300,7 @@
     const engine=button.dataset.manageAccounts,request=accountRequest=Symbol();
     const data=await apiFetch(accountUrl(engine));
     if(request!==accountRequest||!button.isConnected||$('sheetOverlay').hidden)return;
-    const group=accountGroupFromResponse(data);
+    const group=accountGroupFromResponse(data,engine);
     (state.engineAccounts ||= {})[engine]=group;
     accountPanel(engine,group);
   }
@@ -3110,7 +4316,7 @@
     // 后端切号可能带回反向同步后的全局偏好：先读取，命中去重短路时也要落地，避免合并请求丢掉新偏好。
     const syncedPrefs=(data && typeof data.ui_prefs==='object' && !Array.isArray(data.ui_prefs) ? data.ui_prefs : null)
       || (opts?.uiPrefs && typeof opts.uiPrefs==='object' && !Array.isArray(opts.uiPrefs) ? opts.uiPrefs : null);
-    const group=accountGroupFromResponse(data);
+    const group=accountGroupFromResponse(data,engine);
     if(accountRefresh?.engine===engine && accountRefresh.active===group.active){
       // 去重短路只补应用偏好，不重复刷新，避免并发切号互相覆盖。
       if(syncedPrefs && typeof applyRemoteUiPrefs==='function')applyRemoteUiPrefs(syncedPrefs);
@@ -3134,7 +4340,7 @@
     try{if(typeof syncModeChip==='function')syncModeChip();}catch(_){}
     try{if(typeof renderModePopover==='function')renderModePopover();}catch(_){}
     const rev=++accountRevision, changed=previous!==group.active;
-    clearUsageSnapshot();
+    invalidateUsageSnapshot();
     if(usageVisible())void refreshUsageView(false);
     refreshAuthAccounts(engine);
     const request=accountRefresh={engine,active:group.active};
@@ -3160,9 +4366,36 @@
     }).catch(()=>false).finally(()=>{if(accountRefresh===request)accountRefresh=null;});
     return request.promise;
   }
+  // 外部 CLI 只展示本机已安装项；旧 bootstrap 缺少独立列表时回退到已发现引擎摘要。
+  function installedExternalClis(){
+    const normalize=row=>{
+      if(!row||typeof row!=='object'||row.installed===false)return null;
+      const engineId=String(row.engine_id||'').trim();
+      const id=String(row.id||(engineId.startsWith('ext:')?engineId.slice(4):'')).trim();
+      if(!id)return null;
+      return {...row,id,engine_id:engineId||'ext:'+id,name:String(row.name||id),enabled:row.enabled!==false};
+    };
+    const installed=(Array.isArray(state.installedDiscoveredClis)?state.installedDiscoveredClis:[]).map(normalize).filter(Boolean);
+    if(installed.length)return installed;
+    return (Array.isArray(state.discoveredEngines)?state.discoveredEngines:[])
+      .filter(row=>row&&typeof row==='object'&&String(row.engine_id||'').startsWith('ext:'))
+      .map(normalize).filter(Boolean);
+  }
   function authContent(embedded = false) {
     const renderRow = (e) => {
-      const detail = (e.auth_detail || e.login_hint || '').trim().split(/\s+·\s+/)
+      const activeAcct = state.engineAccounts?.[e.id]?.items?.find(row => row.id === state.engineAccounts?.[e.id]?.active);
+      // WorkBuddy 按目标待登录槽位（或新建表单所选站点）匹配专属提示，其余引擎沿用激活账号站点提示。
+      const targetLogin = isWorkbuddyEngineId(e.id) && state.workbuddyLoginTarget?.engine === e.id
+        ? (state.workbuddyLoginTarget.site || state.workbuddyLoginTarget.account || '')
+        : '';
+      const siteHint = isWorkbuddyEngineId(e.id)
+        ? workbuddyLoginHintFor(e, targetLogin)
+        : (e.login_hints && activeAcct?.site && e.login_hints[activeAcct.site]);
+      const rawDetail = isWorkbuddyEngineId(e.id)
+        ? (String(e.auth_detail || '').trim()
+            || (e.logged_in ? '已就绪' : (settingsUiWorkbuddyIntl(e.id) ? '尚未登录 WorkBuddy 国际站' : '尚未登录 WorkBuddy')))
+        : (e.auth_detail || siteHint || e.login_hint || '');
+      const detail = rawDetail.trim().split(/\s+·\s+/)
         .map(part => part.replace(/^(?:not logged in|none)$/i, '未登录'))
         .filter((part, index, parts) => index === 0 || part !== parts[index - 1])
         .join(' · ');
@@ -3200,7 +4433,7 @@
       : '';
 
     const header = embedded
-      ? `<p class="quota-note" style="margin:0 2px 6px;">仅展示本机已安装的 CLI，各服务可单独登录与切号；API Key 可从下方凭据池挂载。</p>`
+      ? `<p class="quota-note" style="margin:0 2px 6px;">仅显示已安装 CLI；API Key 可从下方凭据池挂载。</p>`
       : `<div class="sheet-sec-bar">
            <span class="sheet-sec-hint">各模型服务可单独管理账号。</span>
            <div class="auth-btn-pair">
@@ -3212,56 +4445,75 @@
     const listHtml = mainRows
       ? `<div class="option-list">${mainRows}</div>${unauthFold}`
       : '<div class="quota-note">当前本机未检测到已安装的内置 CLI，可前往「扩展与自动化 → CLI 发现与内置 Agent」扫描或启用内置 Agent。</div>';
-    return `${header}${autoSwitch}${listHtml}`;
+    const discoveredRows=installedExternalClis().map(cli=>{
+      const enabled=cli.enabled!==false,name=cli.name||cli.id;
+      const protocol=String(cli.protocol||'').trim();
+      const protocolLabel=protocol.toLowerCase()==='acp'?'ACP':protocol.toLowerCase()==='headless'?'Headless':protocol.toUpperCase();
+      const meta=[cli.version,protocolLabel].filter(Boolean).join(' · ')||'本机外部 CLI';
+      return `<div class="option-row is-static">
+        <div class="opt-main">
+          <div class="opt-title"><span>${escapeHtml(name)}</span><span class="subtle-tag ${enabled?'is-ok':''}">${enabled?'已启用':'已停用'}</span></div>
+          <div class="opt-sub">${escapeHtml(meta)}</div>
+        </div>
+        <button type="button" class="setting-switch" role="switch" aria-checked="${enabled}" aria-label="${escapeHtml(name)}开关" data-discovered-cli-toggle="${escapeHtml(cli.id)}" data-value="${!enabled}"><span class="switch-thumb"></span></button>
+      </div>`;
+    }).join('');
+    const discoveredHtml=discoveredRows?`<div class="setting-group-label">本机已发现外部 CLI</div><div class="option-list">${discoveredRows}</div>`:'';
+    return `${header}${autoSwitch}${listHtml}${discoveredHtml}`;
   }
 
   function securityContent() {
     const info = state.authInfo || {};
     const mode = info.access_mode === 'password' ? 'password' : 'private';
     const hasPwd = Boolean(state.hasPasscode || info.has_password);
-    const username = String(info.username || 'admin');
+    const adminBypass = info.admin_node_bypass === true;
+    const username = String(info.username || '');
     const minLen = Number(info.min_password_len || 8);
     const canDisable = mode !== 'password' && info.can_disable_password !== false;
-    const modeTag = mode === 'password'
-      ? '<span class="subtle-tag is-ok">公网密码模式 · password</span>'
-      : '<span class="subtle-tag">内网免登模式 · private</span>';
-    const pwdTag = hasPwd
-      ? `<span class="subtle-tag is-ok">已启用密码保护（${escapeHtml(username)}）</span>`
-      : '<span class="subtle-tag">当前内网免登（未设密码）</span>';
-    const modeDesc = mode === 'password'
-      ? '当前已放开公网登录入口，必须使用管理员用户名与密码进入；忘记密码时可在服务器运行 <code>python app.py --reset-password</code> 重置。'
-      : '默认仅放行本机、Tailscale 内网及 <code>HUB_ALLOWED_CIDRS</code> 配置的局域网段。如需额外加锁，可在下方设置管理员用户名与密码。';
+    const statusTag = adminBypass
+      ? '<span class="subtle-tag is-ok">管理员专属节点免登 · 公网已启用密码保护</span>'
+      : mode === 'password'
+        ? `<span class="subtle-tag is-ok">公网密码模式 · 已登录${username ? `（${escapeHtml(username)}）` : ''}</span>`
+        : hasPwd
+          ? `<span class="subtle-tag is-ok">内网模式 · 已设密码保护${username ? `（${escapeHtml(username)}）` : ''}</span>`
+          : '<span class="subtle-tag">内网模式 · 未设密码</span>';
+    const modeDesc = adminBypass
+      ? '此节点通过管理员专属连接访问，无需登录；公网访问已启用密码保护。'
+      : mode === 'password'
+        ? '当前设备已通过公网密码登录。请妥善保管登录凭据并定期更新密码。'
+        : hasPwd
+          ? '内网模式已设置密码保护；管理员专属节点仍可免登。'
+          : '仅限本机与内网访问，如需额外加锁可在下方设置账号密码。';
     const curPwdField = hasPwd
       ? `<label class="auth-field" for="curPassInp">
-           <span>当前密码（改密或关闭保护时必填）</span>
-           <input id="curPassInp" type="password" class="clean-input" placeholder="输入当前密码校验身份" autocomplete="current-password" />
+           <span>当前密码（修改账号密码时必填）</span>
+           <input id="curPassInp" type="password" class="clean-input" placeholder="输入当前密码" autocomplete="current-password" />
          </label>`
       : '';
-    const sessionActions = hasPwd
-      ? `<button type="button" id="authLogoutBtn" class="soft-btn">退出登录</button>
-         <button type="button" id="authLogoutAllBtn" class="soft-btn">注销全部设备</button>
+    const sessionActions = hasPwd ? adminBypass ? '' : '<button type="button" id="authLogoutBtn" class="soft-btn">退出当前设备</button>' : '';
+    const dangerActions = hasPwd
+      ? `<button type="button" id="authLogoutAllBtn" class="soft-btn is-danger">注销全部公网设备</button>
          ${canDisable ? '<button type="button" id="authDisableBtn" class="soft-btn is-danger">关闭密码保护</button>' : ''}`
       : '';
-    return `<div class="auth-status-row">${modeTag}${pwdTag}</div>
+    return `<div class="auth-status-row">${statusTag}</div>
        <p class="quota-note" style="margin:0 0 12px;">${modeDesc}</p>
        <form id="passForm" novalidate>
-         <div class="auth-form-grid">
+         <div class="auth-form-grid is-inline-submit">
            <label class="auth-field" for="authUserInp">
              <span>管理员用户名</span>
-             <input id="authUserInp" type="text" class="clean-input" value="${escapeHtml(username)}" placeholder="默认 admin" autocomplete="username" autocapitalize="none" spellcheck="false" />
+             <input id="authUserInp" type="text" class="clean-input" value="${escapeHtml(username)}" placeholder="管理员用户名" autocomplete="username" autocapitalize="none" spellcheck="false" />
            </label>
            ${curPwdField}
-           <label class="auth-field ${hasPwd ? 'is-full' : ''}" for="passInp">
+           <label class="auth-field" for="passInp">
              <span>${hasPwd ? '新密码（留空则仅修改用户名）' : `管理员密码（至少 ${minLen} 位）`}</span>
              <input id="passInp" type="password" class="clean-input" placeholder="${hasPwd ? `输入 ${minLen} 位以上新密码` : `设置 ${minLen} 位以上密码`}" autocomplete="new-password" />
            </label>
+           <button type="submit" id="authSaveBtn" class="solid-btn auth-submit-btn">${hasPwd ? '更新账号密码' : '启用账号密码保护'}</button>
          </div>
          <div id="authFormErr" class="err-msg auth-form-err" hidden role="alert"></div>
-         <div class="auth-action-row">
-           <button type="submit" id="authSaveBtn" class="solid-btn">${hasPwd ? '更新账号密码' : '启用账号密码保护'}</button>
-           ${sessionActions}
-         </div>
-       </form>`;
+         ${sessionActions ? `<div class="auth-action-row auth-session-actions">${sessionActions}</div>` : ''}
+       </form>
+       ${dangerActions ? `<div class="sec-danger-zone" role="group" aria-label="危险操作"><div class="setting-group-label">危险操作</div><p class="quota-note">以下操作会影响其他设备或取消公网密码保护，请谨慎执行。</p><div class="auth-action-row auth-session-actions">${dangerActions}</div></div>` : ''}`;
   }
 
   let navigation = 0, loadingConversation = false, stopQueued = false;
@@ -3444,27 +4696,10 @@
     if (hydratingEvicted) hydratingEvicted.add(path);
     void idbDeleteDetail(path);
   }
-  // 判断详情快照是否仍与侧栏行一致；过期快照只会把「最开始」的旧消息先画出来再跳到底部。
+  // 本地快照用于 SWR 首显：运行中、待回答、消息增长或分页不足都不能阻止展示；
+  // 侧栏的新状态交给 known_version 后台增量校验，再与实时消息合并。
   function isDetailCacheFresh(id, pc, snap) {
-    if (!snap || !Array.isArray(snap.messages)) return false;
-    const row = (pc ? state.pcSessions : state.threads).find(item => item.id === id);
-    if (row) {
-      // 运行中会话的消息仍在增长，任何静态快照都已经过期。
-      if (row.running) return false;
-      if (!pc) {
-        // 最后一条消息对不上说明缓存落后于侧栏已知的最新消息。
-        if (row.last_msg_id != null && snap.messages.at(-1)?.id !== row.last_msg_id) return false;
-        // 条数明显少于侧栏统计（分页快照最多只存 16 条）同样是旧快照。
-        if (row.message_count != null && snap.messages.length < Math.min(Number(row.message_count), 16)) return false;
-        if (row.updated_at != null && snap.thread?.updated_at != null && Number(row.updated_at) > Number(snap.thread.updated_at) + 0.001) return false;
-      } else {
-        // 本机会话以同步时间为准，行内已同步到更晚时间即视为过期。
-        if (row.synced_at != null && snap.session?.synced_at != null && Number(row.synced_at) > Number(snap.session.synced_at)) return false;
-        if (row.message_count != null && snap.messages.length < Math.min(Number(row.message_count), 16)) return false;
-      }
-    }
-    // 未提供 last_msg_id / updated_at 的旧夹具保持放行，最新缓存依旧秒开。
-    return true;
+    return Boolean(snap && Array.isArray(snap.messages));
   }
   // 同步清空全部内存缓存与短时复用槽，并异步清空 IDB
   function clearDetailCache() {
@@ -3677,21 +4912,43 @@
     }
     return Boolean(row);
   }
+  // 再次点击当前会话时，优先定位待回答问题，否则仅在未贴底时平滑回底。
+  function focusCurrentConversationLatest(pc) {
+    const scroll = typeof $ === 'function' ? $('chatScroll') : null;
+    if (!pc && state.activeThread?.pending_question && typeof locateInlinePendingQuestion === 'function') {
+      if (typeof programmaticScrollUntil !== 'undefined') programmaticScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 450;
+      if (locateInlinePendingQuestion(state.activeThread.pending_question, { focus: false })) return;
+    }
+    if (!scroll || typeof scroll.scrollTo !== 'function') return;
+    const awayFromBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight > 4;
+    if (!awayFromBottom && follow) return;
+    follow = true;
+    const button = typeof $ === 'function' ? $('backBottom') : null;
+    if (button) button.hidden = true;
+    if (typeof programmaticScrollUntil !== 'undefined') programmaticScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 450;
+    const reduced = typeof motionReduced === 'function' && motionReduced();
+    scroll.scrollTo({ top: scroll.scrollHeight, behavior: reduced ? 'auto' : 'smooth' });
+  }
   function finishConversationView(epoch,reconnect,version,unchanged){
     clearTimeout(skeletonTimer);
+    // 首帧仍在定位护盾期时可强制贴底；缓存已显影后只尊重用户当前的跟随态。
+    const stillPositioning = typeof scrollPositioning !== 'undefined' && scrollPositioning;
+    const shouldForceBottom = stillPositioning || (reconnect && follow);
     // 空白会话没有可定位的内容，立即撤掉护盾，避免停在隐身态。
     if(!state.messages.length && !state.compactEvents.length && !state.compactingThreads.get(state.activeThreadId)){
       if(typeof clearScrollPositioning==='function')clearScrollPositioning();
     }
     // 重连场景先定型底部输入区高度，再渲染消息流，避免控件延迟改高把视图顶离底部。
     if(reconnect)syncControlsUI();
-    if(!unchanged || renderedPath!==historyPath() || renderedVersion!==version){renderStream();scrollBottom(reconnect);}
+    if(!unchanged || renderedPath!==historyPath() || renderedVersion!==version){renderStream();scrollBottom(shouldForceBottom);}
     else if(reconnect && follow)scrollBottom(true);
     else if(typeof scrollPositioning!=='undefined' && scrollPositioning && typeof clearScrollPositioning==='function')clearScrollPositioning();
     renderedPath=historyPath();renderedVersion=version;
     const update=()=>{if(epoch===navigation){
       syncControlsUI();if(!syncSelectedRow())renderThreads();
-      if(follow)scrollBottom();
+      // 待回答问题已触发定位时由定位逻辑接管，两帧兜底不得覆盖问题卡片位置。
+      const pendingQuestionActive=!state.activePcSessionId && Boolean(state.activeThread?.pending_question || state.activeThread?.awaiting_input);
+      if(follow && !pendingQuestionActive)scrollBottom();
       // 两帧后布局已定型，若护盾仍有残留则兜底清除，保证内容可见可滚动。
       if(typeof scrollPositioning!=='undefined' && scrollPositioning && typeof clearScrollPositioning==='function')clearScrollPositioning();
     }};
@@ -3735,10 +4992,25 @@
     if(reconnect)dismissTaskPopups(pc?'pc':'cloud',id);
     closeMeter();
     const key=(pc?'pc:':'thread:')+id;
-    if(selection?.key===key)return selection.promise;
+    if(selection?.key===key){
+      // 复用首轮请求时保留后一次点击的定位意图，不能把用户的主动点击吞掉。
+      if(reconnect && !selection.reconnect){
+        selection.wantFocusLatest=true;
+        return selection.promise.finally(()=>{
+          if((pc?state.activePcSessionId:state.activeThreadId)===id){
+            focusCurrentConversationLatest(pc);
+          }
+        });
+      }
+      return selection.promise;
+    }
     const active=pc?state.activePcSession:state.activeThread, socket=pc?state.pcWs:state.threadWs;
-    if(reconnect && active?.id===id && (active.optimistic || state.pendingNewThreads?.has(id) || socket?.readyState===0 || socket?.readyState===1)){toggleMobileSidebar(false);return Promise.resolve();}
-    const entry={key};selection=entry;
+    if(reconnect && active?.id===id && (active.optimistic || state.pendingNewThreads?.has(id) || socket?.readyState===0 || socket?.readyState===1)){
+      if(typeof toggleMobileSidebar==='function')toggleMobileSidebar(false);
+      focusCurrentConversationLatest(pc);
+      return Promise.resolve();
+    }
+    const entry={key,reconnect:Boolean(reconnect)};selection=entry;
     entry.promise=load(id,reconnect).finally(()=>{if(selection===entry)selection=null;});
     return entry.promise;
   }
@@ -3759,7 +5031,7 @@
   function beginSelection(id,pc) {
     if(side && (pc || side.thread.parent_thread_id!==id))closeBranch();
     const path=(pc?'/api/pc/sessions/':'/api/threads/')+encodeURIComponent(id), cached=detailCache.get(path);
-    // 只有仍与侧栏行一致的新鲜缓存才允许秒开首屏，过期快照必须让位给网络结果。
+    // SWR：任何结构完整的本地快照都立即首显，后台再校验并合并最新数据。
     const freshCached=cached && isDetailCacheFresh(id,pc,cached) ? cached : null;
     stopIdleDetail(path);clearTimeout(skeletonTimer);
     storeDraft(); navigation++;loadingConversation=true;resetHistory();
@@ -3773,9 +5045,9 @@
     restoreDraft(draftKey());toggleMobileSidebar(false);syncSelectedRow();
     const wasEmpty=$('mainStage')?.classList.contains('is-empty');
     if(renderedPath!==path){cards.clear();$('chatStream').replaceChildren();}
-    // 切换会话、从空白画布回到同一会话或消息卡片已清空时，都要开启首帧定位护盾，
-    // 让布局定型前不展示中间位置，也不让滚动监听误判上滑。
-    if(renderedPath!==path || wasEmpty || !cards.size){
+    if(renderedPath!==path){cards.clear();$('chatStream').replaceChildren();}
+    // 仅无缓存的首帧需要定位护盾；缓存快照同步贴底，避免整屏隐藏等待网络。
+    if(!freshCached && (renderedPath!==path || wasEmpty || !cards.size)){
       if(typeof beginScrollPositioning==='function')beginScrollPositioning();
     }
     state.messages=freshCached?.messages.slice()||[];
@@ -3789,9 +5061,9 @@
       renderStream();
     }
     renderedPath=path;renderedVersion=freshCached?freshCached.version:undefined;
-    if(!freshCached){const epoch=navigation;$('mainStage').classList.remove('is-empty');
-      // 延迟 180ms 展示加载提示，避免命中 IDB/快网时出现闪烁
-      skeletonTimer=setTimeout(()=>{if(navigation===epoch && loadingConversation && !state.messages.length)$('chatStream').innerHTML='<div class="chat-skeleton" role="status">正在读取会话…</div>';},180);}
+    if(!freshCached){$('mainStage').classList.remove('is-empty');
+      // 首次点击无缓存也同帧显示轻柔加载态，不留 180ms 白屏空窗。
+      $('chatStream').innerHTML='<div class="chat-skeleton" role="status">正在读取会话…</div>';}
     return navigation;
   }
   async function conversationData(path,epoch) {
@@ -3800,7 +5072,7 @@
     const isPc=path.startsWith('/api/pc/sessions/');
     const id=decodeURIComponent(path.slice((isPc?'/api/pc/sessions/':'/api/threads/').length));
     let cached=detailCache.get(path), settled=false;
-    // 过期内存缓存直接丢弃：不带 known_version 绕一圈，也不把旧快照交回调用方。
+    // SWR 缓存只负责首显；旧内存快照同样参与版本校验，不能直接丢弃。
     if(cached && !isDetailCacheFresh(id,isPc,cached))cached=null;
     try {
       // 优先消费运行中交互预取写入的短时复用槽（消费一次即删），彻底避免二次请求
@@ -3818,7 +5090,7 @@
           if (settled || controller.signal.aborted || epoch !== navigation || gen !== detailCacheGen || !isDetailUnlocked() || state.messages.length) return;
           if (!rec || !rec.data || !validVersion(rec.version) || rec.data.version !== rec.version) return;
           const snap = rec.data;
-          // 旧 IDB 快照可能停留在「最开始」的旧版本，直接放弃，等在途网络请求一次到位。
+          // 旧 IDB 快照也可先首显，网络校验在后台继续，避免首次点击长时间空白。
           if (!isDetailCacheFresh(id, isPc, snap)) return;
           putMemDetail(path, snap);
           cached = snap;

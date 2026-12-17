@@ -11,6 +11,22 @@ function readJson(relativePath) {
   return JSON.parse(fs.readFileSync(path.join(desktopRoot, relativePath), 'utf8'));
 }
 
+// 验收环境可能未暴露全局 URL 规则 API；这里按 capability 规则做等价匹配。
+function matchesRemotePattern(pattern, value) {
+  const parsed = new URL(value);
+  if (pattern === 'https://*' || pattern === 'https://*:*') {
+    return parsed.protocol === 'https:';
+  }
+  if (!pattern.startsWith('http://') || !pattern.endsWith(':*')) {
+    return false;
+  }
+  const hostPattern = pattern.slice('http://'.length, -':*'.length);
+  const escaped = hostPattern.includes('(')
+    ? hostPattern
+    : hostPattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return parsed.protocol === 'http:' && new RegExp('^' + escaped + '$').test(parsed.hostname);
+}
+
 const permissionFile = readJson('permissions/tailai-commands.json');
 const defaultCapability = readJson('capabilities/default.json');
 const localCapability = readJson('capabilities/local-connect.json');
@@ -45,8 +61,8 @@ function loadBridge(invoke) {
 }
 
 test('default capability URL patterns allow local and Tailscale workbenches only', () => {
-  const patterns = defaultCapability.remote.urls.map(pattern => new URLPattern(pattern));
-  const matches = url => patterns.some(pattern => pattern.test(url));
+  const patterns = defaultCapability.remote.urls;
+  const matches = url => patterns.some(pattern => matchesRemotePattern(pattern, url));
 
   for (const url of [
     'http://127.0.0.1:54321/',

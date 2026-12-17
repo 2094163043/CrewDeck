@@ -11,6 +11,12 @@ from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
 
 
+@pytest.fixture(autouse=True)
+def _private_auth_mode(monkeypatch):
+    """本组路由测试按内网免登模式运行，避免宿主环境密码模式干扰。"""
+    monkeypatch.setenv("HUB_ACCESS_MODE", "private")
+
+
 def test_agy_accounts_live_and_snapshot(monkeypatch, tmp_path):
     monkeypatch.setattr(ea, "ROOT", tmp_path / "accounts")
     db = HubDatabase(tmp_path / "db")
@@ -143,7 +149,9 @@ def test_summary_invalidation_retains_only_actual_multi_results(agy_app, monkeyp
             q = (await response).raise_for_status().json()["quotas"][0]
             assert q["account_count"] == 2
             assert q["active_account_id"] == cards[1]["account_id"]
-            assert q["accounts_quotas"] == ([] if cached else cards)
+            assert q["accounts_quotas"] == ([] if cached else [
+                dict(card, token_usage=None, cooldowns=[], rate_limited=False) for card in cards
+            ])
 
     asyncio.run(run())
 
@@ -174,3 +182,23 @@ def test_agy_prefetch_invalidates_accounts_and_newer_main_card_wins(agy_app, mon
         await app.state.stop_quota_prefetch()
 
     asyncio.run(run())
+
+
+def test_agy_refresh_due_uses_account_level_thirty_second_failure_cooldown(monkeypatch, tmp_path):
+    """失败后 30 秒内不自动预刷，冷却按账号隔离且到期后恢复。"""
+    monkeypatch.setattr(ea, "ROOT", tmp_path / "accounts")
+    db = HubDatabase(tmp_path / "db")
+    q = usage_core.QuotaInspector(None, db)
+    default_account = ea.active(db, "agy")
+    q._agy_query_failed_at[default_account] = usage_core.time.monotonic()
+
+    assert q.agy_refresh_due(max_age=0) is False
+    # 另一个账号的失败冷却不能误伤当前账号。
+    other = ea.change(db, "agy", name="另一账号")["items"][-1]["id"]
+    ea.change(db, "agy", activate=other)
+    assert q.agy_refresh_due(max_age=0) is True
+    # 切回失败账号并推进超过冷却时间后，自动预刷恢复。
+    ea.change(db, "agy", activate=default_account)
+    q._agy_query_failed_at[default_account] = usage_core.time.monotonic() - 31
+    assert q.agy_refresh_due(max_age=0) is True
+    db.close()

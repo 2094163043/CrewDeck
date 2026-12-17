@@ -96,7 +96,7 @@ class UpstreamKeepAliveProxy:
     async def _warm(self, key: str) -> None:
         """只建立 TCP/TLS/HTTP 连接，不读取完整响应体，失败不影响业务。"""
         try:
-            async with self._client.stream('HEAD', key, headers={'User-Agent': 'tailai-keepalive/1'}) as response:
+            async with self._client.stream('HEAD', key, headers={'User-Agent': 'crewdeck-keepalive/1'}) as response:
                 response.raise_for_status()
         except Exception:
             pass

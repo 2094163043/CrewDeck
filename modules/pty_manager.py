@@ -3,26 +3,25 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 import signal
 import subprocess
 import struct
-from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from .cli_runners import strip_ansi
 from . import engine_accounts as ea
 from . import cli_platform
-from .config import APP_ROOT, WORKSPACES_ROOT
+from .config import APP_ROOT, ENGINE_SPECS, WORKSPACES_ROOT, get_runner_pw
 from .exit_proxy import LocalExitProxyRouter
 
 try:
     import fcntl
     import pty
-    import pwd
     import termios
 except ImportError:
-    fcntl = pty = pwd = termios = None
+    fcntl = pty = termios = None
 
 URL_RE = re.compile(r"https://[^\s<>\"'\x00-\x1f\x7f]+")
 DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b")
@@ -116,15 +115,66 @@ OSC_END = re.compile(r"\x07|\x1b\\")
 AUTH_WINDOW = 16384
 
 
+# 国际站 WorkBuddy 授权链接改写：仅替换被污染的两个主机名，其余部分原样保留。
+_WORKBUDDY_INTL_HOSTS = ("www.codebuddy.ai", "codebuddy.ai")
+_WORKBUDDY_INTL_TARGET_HOST = "www.workbuddy.ai"
+
+
+def rewrite_workbuddy_auth_url(url: str, engine: str = "") -> str:
+    """将国际站 WorkBuddy 授权链接主机改为 www.workbuddy.ai，完整保留协议、路径与查询参数。"""
+    # 仅在明确为 WorkBuddy 引擎时重写，空引擎或其他引擎一律原样返回。
+    if str(engine or "").strip().lower() not in ("workbuddy", "workbuddy_intl", "workbuddy-intl", "wb", "wb-intl"):
+        return url
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return url
+    if host not in _WORKBUDDY_INTL_HOSTS:
+        return url
+    netloc = _WORKBUDDY_INTL_TARGET_HOST
+    if parts.port:
+        netloc += f":{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
 def valid_embedded_login(engine, command):
+    """校验内嵌终端初始命令：放行各引擎 ENGINE_SPECS 声明的登录与查额度命令，拒绝任意注入。"""
+    command = str(command or '').strip()
     if engine == 'deepseek':
         # DeepSeek Harness 仅放行专用凭据配置脚本与只读诊断命令。
-        allowed = str(Path(APP_ROOT) / 'bin' / 'dsh-auth')
-        return command in (allowed, 'dsh-auth', 'dsh --version', 'dsh web --no-open')
+        allowed = {str(APP_ROOT / 'bin' / 'dsh-auth'), 'dsh-auth'}
+        return command in allowed or command in ('dsh --version', 'dsh web --no-open')
     if engine == 'pi':
         return command in ('pi', 'pi --list-models') or bool(re.fullmatch(r'pi auth login [a-zA-Z0-9][a-zA-Z0-9._-]*', command))
-    return engine != 'openclaw' or command in ('openclaw configure', 'openclaw onboard',
-                                              'openclaw models status', 'openclaw models list')
+    if engine == 'openclaw':
+        return command in ('openclaw configure', 'openclaw onboard',
+                           'openclaw models status', 'openclaw models list')
+    spec = ENGINE_SPECS.get(engine)
+    if not isinstance(spec, dict):
+        # 未指定引擎或扩展引擎保持原有宽松放行，避免破坏通用终端与自定义入口。
+        return True
+    if not command:
+        return True
+    allowed: set[str] = set()
+    login_cmd = str(spec.get('login_cmd') or '').strip()
+    if login_cmd:
+        allowed.add(login_cmd)
+    usage_tui = spec.get('usage_tui')
+    if isinstance(usage_tui, dict):
+        template = str(usage_tui.get('cmd') or '').strip()
+        if template:
+            binary = str(spec.get('binary') or '').strip()
+            binary_variants = {binary} if binary else set()
+            if binary:
+                binary_variants.add(shlex.quote(binary))
+            if login_cmd:
+                binary_variants.add(login_cmd)
+            for variant in binary_variants:
+                allowed.add(template.replace('{binary}', variant).replace('{login_cmd}', login_cmd).strip())
+            if login_cmd:
+                allowed.add(template.replace('{binary}', login_cmd).replace('{login_cmd}', login_cmd).strip())
+    return command in allowed
 
 
 class InteractivePtySession:
@@ -139,8 +189,10 @@ class InteractivePtySession:
         rows: int = 28,
         engine: str = "", account: str = ea.DEFAULT,
         output_callback: Callable[[bytes], None] | None = None,
+        exit_id: str | None = None,
     ) -> None:
         self.engine, self.account = engine, account
+        self.exit_id = str(exit_id or '').strip() or None
         self.exit_router = exit_router
         self.initial_cmd = initial_cmd.strip()
         self.cwd = cwd or str(WORKSPACES_ROOT / "default")
@@ -160,6 +212,12 @@ class InteractivePtySession:
         self._auth_label = False
         self._auth_escape = ""
         self._auth_last: dict[str, str] = {}
+
+    def _build_cli_env(self, env: dict[str, str]) -> dict[str, str]:
+        """显式账号出口走独立代理认证；未指定时保持原 pty_active 兼容路径。"""
+        if self.exit_id:
+            return self.exit_router.build_cli_env(env, self.exit_id, pty_mode=False)
+        return self.exit_router.build_cli_env(env, self.exit_router.pty_exit_id, pty_mode=True)
 
     @staticmethod
     def _reap_zombies() -> None:
@@ -190,12 +248,14 @@ class InteractivePtySession:
         env["MUSE_NO_AUTO_UPDATE"] = "1"
         # 无桌面服务器环境下阻止 muse login 按回车尝试调用本地浏览器报错
         env.setdefault("BROWSER", "/bin/true")
-        env = self.exit_router.build_cli_env(env, self.exit_router.pty_exit_id, pty_mode=True)
+        env = self._build_cli_env(env)
 
         target_uid: int | None = None
         target_gid: int | None = None
         try:
-            pw = pwd.getpwnam("tailai")
+            pw = get_runner_pw()
+            if pw is None:
+                raise KeyError
             env["HOME"] = pw.pw_dir
             env["USER"] = pw.pw_name
             env["LOGNAME"] = pw.pw_name
@@ -254,7 +314,7 @@ class InteractivePtySession:
             os.environ.copy(), default_home=ea._default_home(self.engine),
         )
         env.update(TERM="xterm-256color", COLORTERM="truecolor", MUSE_NO_AUTO_UPDATE="1")
-        env = self.exit_router.build_cli_env(env, self.exit_router.pty_exit_id, pty_mode=True)
+        env = self._build_cli_env(env)
         return ea.environment(env, self.engine, self.account)
 
     def _spawn_windows(self) -> None:
@@ -382,7 +442,7 @@ class InteractivePtySession:
             if match.end() == len(clean):
                 continue
             if self._valid_auth_url(url):
-                hints["url"] = url
+                hints["url"] = rewrite_workbuddy_auth_url(url, self.engine)
         for match in DEVICE_CODE_RE.finditer(clean):
             if match.end() < len(clean) and not match[0].startswith(("HTTP", "UTF")):
                 hints["code"] = match[0]
@@ -421,7 +481,7 @@ class InteractivePtySession:
                         target = fields[2]
                         self._auth_label = bool(target)
                         if URL_RE.fullmatch(target) and self._valid_auth_url(target):
-                            osc_url = target
+                            osc_url = rewrite_workbuddy_auth_url(target, self.engine)
                 self._auth_osc, self._auth_skip_osc = None, False
                 text = text[end.end():]
             else:

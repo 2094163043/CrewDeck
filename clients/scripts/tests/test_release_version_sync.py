@@ -16,7 +16,7 @@ MANIFEST_SPEC = importlib.util.spec_from_file_location(
 )
 generate_manifest = importlib.util.module_from_spec(MANIFEST_SPEC)
 MANIFEST_SPEC.loader.exec_module(generate_manifest)
-EXPECTED_VERSION = "1.2.1"
+EXPECTED_VERSION = "1.3.0"
 EXPECTED_ANDROID_VERSION_CODE = str(generate_manifest.compute_android_version_code(EXPECTED_VERSION))
 EXPECTED_PUBKEY = (
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNFNEQ1N0Q4NEEzNDU2ODEK"
@@ -37,8 +37,8 @@ def _one_match(pattern: str, text: str, label: str) -> re.Match:
 class ReleaseVersionSyncTests(unittest.TestCase):
     """发布版本与兼容契约的标准 unittest 回归用例。"""
 
-    def test_six_client_versions_are_1_2_1(self):
-        """桌面三份配置与 Android/iOS/HarmonyOS 版本统一为 1.2.1。"""
+    def test_six_client_versions_are_1_3_0(self):
+        """桌面三份配置与 Android/iOS/HarmonyOS 版本统一为 1.3.0。"""
         pkg_version = json.loads(_read("desktop/package.json"))["version"]
         conf_version = json.loads(_read("desktop/src-tauri/tauri.conf.json"))["version"]
         cargo_version = _one_match(
@@ -83,9 +83,9 @@ class ReleaseVersionSyncTests(unittest.TestCase):
         self.assertEqual(cargo_version, EXPECTED_VERSION)
         self.assertEqual(android_name, EXPECTED_VERSION)
         self.assertEqual(android_code, EXPECTED_ANDROID_VERSION_CODE)
-        self.assertEqual(EXPECTED_ANDROID_VERSION_CODE, "1020199")
+        self.assertEqual(EXPECTED_ANDROID_VERSION_CODE, "1030099")
         self.assertEqual(set(ios_versions), {EXPECTED_VERSION})
-        self.assertEqual(ios_build, "5")
+        self.assertEqual(ios_build, "6")
         self.assertEqual(harmony_name, EXPECTED_VERSION)
         self.assertEqual(harmony_code, EXPECTED_ANDROID_VERSION_CODE)
         self.assertEqual(harmony_packages, [EXPECTED_VERSION, EXPECTED_VERSION])
@@ -121,6 +121,13 @@ class ReleaseVersionSyncTests(unittest.TestCase):
         self.assertEqual(conf["plugins"]["updater"]["pubkey"], EXPECTED_PUBKEY)
         self.assertEqual(conf["build"]["frontendDist"], "../dist")
         self.assertTrue(conf["bundle"]["createUpdaterArtifacts"])
+        resources = conf["bundle"]["resources"]
+        self.assertEqual(resources.get("../../shared/pc-bridge-agent/tailai_pc_agent.py"), "tailai_pc_agent.py")
+        self.assertEqual(
+            resources.get("../../shared/pc-bridge-agent/pc_agent_file_addon.py"),
+            "pc_agent_file_addon.py",
+        )
+        self.assertTrue((CLIENTS / "shared/pc-bridge-agent/pc_agent_file_addon.py").is_file())
 
         pkg = json.loads(_read("desktop/package.json"))
         self.assertEqual(pkg["name"], "tailai-desktop")
@@ -155,6 +162,9 @@ class ReleaseVersionSyncTests(unittest.TestCase):
         self.assertIn("window.TailAINative", connect_js)
         self.assertIn("CrewDeck", connect_js)
         self.assertNotIn("TailAI Hub", connect_js)
+        self.assertIn("PRODUCT_NAME: CrewDeck", _read("mobile-ios/project.yml"))
+        self.assertIn("<string name=\"app_name\">CrewDeck</string>", _read("mobile-android/app/src/main/res/values/strings.xml"))
+        self.assertIn('{ "name": "app_name", "value": "CrewDeck" }', _read("mobile-harmony/AppScope/resources/base/element/string.json"))
 
     def test_pi_model_catalog_compatibility_entrypoints_remain(self):
         """老客户端依赖的 Pi 模型目录公共入口保持可用。"""
@@ -172,9 +182,9 @@ class ReleaseVersionSyncTests(unittest.TestCase):
                 self.assertNotIn("--ignore-glob", line, "%s 仍存在隐私审计忽略项" % path.name)
 
     def test_release_defaults_and_build_matrix_cover_desktop_and_android(self):
-        """发布默认标签为 v1.2.1，桌面五产物与 Android 均自动构建。"""
+        """发布默认标签为 v1.3.0，桌面五产物与 Android 均自动构建。"""
         text = RELEASE_YML.read_text(encoding="utf-8")
-        self.assertIn("default: 'v1.2.1'", text)
+        self.assertIn("default: 'v1.3.0'", text)
         self.assertIn('needs.metadata.outputs.version', text)
         self.assertNotIn("v1.0.0", text)
         for marker in (
@@ -189,6 +199,28 @@ class ReleaseVersionSyncTests(unittest.TestCase):
         self.assertIn("needs: [metadata, desktop, android, ios, harmony]", text)
         self.assertIn("CrewDeck_${VERSION}_android.apk", text)
         self.assertIn("TAURI_SIGNING_PRIVATE_KEY", text)
+
+    def test_release_workflow_checks_pc_agent_addon_in_every_desktop_bundle(self):
+        """Windows/macOS/Linux 安装包校验均覆盖按需文件插件。"""
+        text = RELEASE_YML.read_text(encoding="utf-8")
+        self.assertIn("pc_agent_file_addon.py", text)
+        self.assertIn('7z l "$nsis"', text)
+        self.assertIn("$app/Contents/Resources/pc_agent_file_addon.py", text)
+        self.assertIn("dpkg-deb -c", text)
+
+    def test_ci_covers_release_backend_modules_and_frontend_assets(self):
+        """CI 显式覆盖 v1.3.0 核心模块、本地文件前端与隐私审计。"""
+        text = CI_YML.read_text(encoding="utf-8")
+        for marker in (
+            "modules/account_concurrency.py",
+            "modules/account_keys.py",
+            "modules/acp_runtime.py",
+            "modules/pc_file_routes.py",
+            "static/src/15_pc_local_files.js",
+            "scripts/privacy_audit.py",
+            "clients/shared/pc-bridge-agent/pc_agent_file_addon.py",
+        ):
+            self.assertIn(marker, text)
 
     def test_ios_workflow_matches_xcodegen_project(self):
         """iOS workflow 的工程名、scheme 与 project.yml 严格一致。"""

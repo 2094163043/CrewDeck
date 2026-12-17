@@ -2,7 +2,7 @@
   "module": {
     "name": "entry",
     "type": "entry",
-    "description": "TailAI 鸿蒙连接壳",
+    "description": "CrewDeck 鸿蒙连接壳",
     "mainElement": "EntryAbility",
     "deviceTypes": [
       "phone",

@@ -1,4 +1,4 @@
-"""TailAI 蓝绿路由入口。"""
+"""CrewDeck 蓝绿路由入口。"""
 import os
 
 import uvicorn

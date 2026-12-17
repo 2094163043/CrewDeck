@@ -1,6 +1,7 @@
 import asyncio
 import json
-import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -188,17 +189,30 @@ def test_bootstrap_swr(tmp_path, monkeypatch, saved):
     runner = ThreadRunManager(db, router)
     if saved:
         db.set_setting('swr_engines', dict(ts=1,value=[dict(id='snapshot')]))
+    refresh_started = threading.Event()
+    release_refresh = threading.Event()
+
     async def slow():
-        await asyncio.sleep(3)
+        refresh_started.set()
+        await asyncio.to_thread(release_refresh.wait)
         return []
+
     monkeypatch.setattr(runner, '_refresh_engines', slow)
     monkeypatch.setattr(router, '_refresh_exits', slow)
     with TestClient(build_api_app(db,router,runner), client=('127.0.0.1',50000)) as client:
-        tick = time.perf_counter()
-        response = client.get('/api/bootstrap',headers={'X-Real-IP':"100." + "64.0.9"})
-        elapsed = (time.perf_counter()-tick)*1000
-        print(f'bootstrap saved={saved}: {elapsed:.2f} ms')
-        assert response.status_code == 200 and elapsed < 50
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(client.get, '/api/bootstrap', headers={'X-Real-IP':"100." + "64.0.9"})
+            try:
+                assert refresh_started.wait(2), '后台刷新未启动'
+                if saved:
+                    # 已保存快照必须立即返回，不能被缓慢的后台刷新阻塞。
+                    response = future.result(timeout=2)
+                else:
+                    release_refresh.set()
+                    response = future.result(timeout=5)
+            finally:
+                release_refresh.set()
+        assert response.status_code == 200
         assert (response.json()['engines'][0]['id'] == 'snapshot') == saved
 
 

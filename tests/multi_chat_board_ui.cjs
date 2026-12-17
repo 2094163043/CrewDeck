@@ -27,8 +27,24 @@ function eq(actual, expected, msg) {
 const ALL = []; // 所有创建过的元素，便于按 class 查找
 let CURRENT_OWNER = null; // 当前 vm 实例的归属标记，避免跨用例串元素
 
+function makeHtmlCollection(getItems) {
+  // 使用代理按需暴露数字索引，集合增长后新节点同样可访问。
+  return new Proxy({}, {
+    get(_target, prop) {
+      const items = getItems();
+      if (prop === 'length') return items.length;
+      if (prop === 'item') return (index) => items[index] || null;
+      if (prop === Symbol.iterator) return function* () { yield* items; };
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) return items[Number(prop)];
+      return undefined;
+    }
+  });
+}
+
 function makeEl(tag) {
   const listeners = new Map();
+  let openValue = false;
+  let toggleQueued = false;
   const el = {
     tagName: String(tag).toUpperCase(),
     __owner: CURRENT_OWNER,
@@ -36,10 +52,36 @@ function makeEl(tag) {
     className: '',
     hidden: false,
     disabled: false,
+    // 真实浏览器修改 open 后异步派发 toggle，且连续修改会合并为一次任务。
+    get open() { return openValue; },
+    set open(value) {
+      const next = Boolean(value);
+      if (next === openValue) return;
+      openValue = next;
+      if (!toggleQueued) {
+        toggleQueued = true;
+        setTimeout(() => {
+          toggleQueued = false;
+          el.dispatchEvent({ type: 'toggle' });
+        }, 0);
+      }
+    },
     value: '',
     textContent: '',
+    nodeType: 1,
     dataset: {},
-    children: [],
+    __children: [],
+    // 模拟真实 HTMLCollection：实时视图、支持索引与迭代，但不提供数组的 slice / filter / find。
+    get children() { return makeHtmlCollection(() => el.__children); },
+    get childNodes() { return makeHtmlCollection(() => el.__children); },
+    get firstChild() { return el.__children[0] || null; },
+    get lastChild() { return el.__children[el.__children.length - 1] || null; },
+    get content() {
+      if (el.tagName !== 'TEMPLATE') return null;
+      if (!el.__content) el.__content = makeEl('fragment');
+      return el.__content;
+    },
+    set children(value) { el.__children = Array.from(value || []); },
     parentNode: null,
     scrollTop: 0,
     scrollHeight: 0,
@@ -53,12 +95,59 @@ function makeEl(tag) {
       toggle(c, on) { if (on) el.classList.add(c); else el.classList.remove(c); },
       contains(c) { return el.className.split(/\s+/).includes(c); }
     },
-    get innerHTML() { return el.__html; },
-    set innerHTML(v) { el.__html = String(v); },
-    appendChild(child) { child.parentNode = el; el.children.push(child); return child; },
+    get innerHTML() {
+      // 动态子节点序列化，供既有 innerHTML 断言覆盖局部更新后的真实结构。
+      if (el.__children.length) {
+        return el.__children.map((child) => child.outerHTML).join('');
+      }
+      return el.__html;
+    },
+    set innerHTML(v) {
+      el.__html = String(v);
+      for (const child of el.__children) child.parentNode = null;
+      el.__children = [];
+      if (el.tagName === 'TEMPLATE') {
+        el.__content = makeEl('fragment');
+        parseSimpleHtml(el.__html, el.__content);
+      } else if (el.classList.contains('mcb-thought-body')) {
+        // 仅为思考/过程正文解析子节点，其他容器保持原有轻量桩行为。
+        parseSimpleHtml(el.__html, el);
+      }
+    },
+    get outerHTML() {
+      if (el.nodeType === 3) return escapeText(el.textContent);
+      const tag = el.tagName.toLowerCase();
+      const attrs = [];
+      if (el.id) attrs.push(' id="' + el.id + '"');
+      if (el.className) attrs.push(' class="' + el.className + '"');
+      for (const [key, value] of Object.entries(el.dataset)) {
+        attrs.push(' data-' + key.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()) + '="' + value + '"');
+      }
+      if (el.open) attrs.push(' open');
+      const content = el.__children.length
+        ? el.__children.map((child) => child.outerHTML).join('')
+        : (el.textContent ? escapeText(el.textContent) : el.__html);
+      return '<' + tag + attrs.join('') + '>' + content + '</' + tag + '>';
+    },
+    appendChild(child) {
+      if (child.parentNode && child.parentNode !== el) {
+        child.parentNode.__children = child.parentNode.__children.filter((x) => x !== child);
+      }
+      child.parentNode = el;
+      if (!el.__children.includes(child)) el.__children.push(child);
+      return child;
+    },
     remove() {
       const parent = el.parentNode;
-      if (parent) parent.children = parent.children.filter((x) => x !== el);
+      if (parent) parent.__children = parent.__children.filter((x) => x !== el);
+      el.parentNode = null;
+    },
+    replaceWith(next) {
+      const parent = el.parentNode;
+      if (!parent) return;
+      const index = parent.__children.indexOf(el);
+      if (index >= 0) parent.__children[index] = next;
+      next.parentNode = parent;
       el.parentNode = null;
     },
     addEventListener(type, fn) {
@@ -96,13 +185,53 @@ function makeEl(tag) {
       return null;
     },
     setAttribute(k, v) { el[k] = v; },
-    removeAttribute() {},
+    removeAttribute(k) { delete el[k]; },
     focus() {},
     blur() {},
     getBoundingClientRect() { return { width: 320, height: 240, left: 0, top: 0, right: 320, bottom: 240 }; }
   };
   ALL.push(el);
   return el;
+}
+
+function decodeText(text) {
+  return String(text).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+}
+
+// template 桩解析嵌套行内节点，用于验证段落/code/strong 在增量更新中的身份复用。
+function parseSimpleHtml(html, parent) {
+  const source = String(html || '');
+  const stack = [parent];
+  const pattern = /<\/?([a-z][\w-]*)([^>]*)>|([^<]+)/gi;
+  const voidTags = new Set(['AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'LINK', 'META', 'PARAM', 'SOURCE', 'TRACK', 'WBR']);
+  let match;
+  while ((match = pattern.exec(source))) {
+    if (match[3] != null) {
+      const text = makeEl('#text');
+      text.nodeType = 3;
+      text.textContent = decodeText(match[3]);
+      stack[stack.length - 1].appendChild(text);
+      continue;
+    }
+    const tag = match[1].toUpperCase();
+    if (match[0].startsWith('</')) {
+      for (let index = stack.length - 1; index > 0; index--) {
+        if (stack[index].tagName === tag) { stack.length = index; break; }
+      }
+      continue;
+    }
+    const node = makeEl(tag);
+    const className = /\bclass="([^"]*)"/i.exec(match[2]);
+    const id = /\bid="([^"]*)"/i.exec(match[2]);
+    if (className) node.className = decodeText(className[1]);
+    if (id) node.id = decodeText(id);
+    stack[stack.length - 1].appendChild(node);
+    if (!voidTags.has(tag) && !match[0].endsWith('/>')) stack.push(node);
+  }
+}
+
+function escapeText(text) {
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function makeDocument() {
@@ -198,7 +327,7 @@ function bootstrap(options = {}) {
       if (/\/stop$/.test(url)) return { ok: true };
       return {};
     },
-    renderMarkdown: (text) => '<p class="md">' + String(text) + '</p>',
+    renderMarkdown: options.renderMarkdown || ((text) => '<p class="md">' + String(text) + '</p>'),
     escapeHtml: (text) => String(text)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
@@ -207,6 +336,8 @@ function bootstrap(options = {}) {
     showToast: (msg) => toasts.push(msg)
   };
   if (options.extractInlineThink) sandbox.extractInlineThink = options.extractInlineThink;
+  if (options.streamProjection) sandbox.TailAIStreamProjection = options.streamProjection;
+  if (options.streamParts) sandbox.streamParts = options.streamParts;
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
@@ -217,7 +348,7 @@ function bootstrap(options = {}) {
 
   const boardEl = () => doc.__board;
   const grid = () => boardEl().querySelector('#mcbGrid');
-  const gridChildren = () => grid().children;
+  const gridChildren = () => Array.from(grid().children);
   const ghostSlots = () => gridChildren().filter((e) => String(e.className).split(/\s+/).includes('mcb-ghost-slot'));
   const emptyStates = () => gridChildren().filter((e) => String(e.className).split(/\s+/).includes('mcb-empty'));
   const countText = () => boardEl().querySelector('#mcbCount').textContent;
@@ -252,6 +383,78 @@ function key(el, props) {
 // 构造一个只带 dataset 的点击目标，模拟事件委托里 closest 命中的元素
 function fakeHit(dataset) {
   return { dataset, closest() { return this; } };
+}
+
+const PENDING_OUTCOME = {
+  outcome: 'pending', reason: 'running', isEffectiveDone: false,
+  isInterrupted: false, isFailed: false, isAwaitingInput: false
+};
+
+// 与 TailAIStreamProjection 契约一致的测试替身：晋升状态按消息对象粘滞保留。
+function makeTestProjection(calls, outcomeFor) {
+  const promoted = new WeakMap();
+  return {
+    projectStreamMessage(msg, options = {}) {
+      calls.push({ msg, index: options.index, thread: options.thread });
+      let content = String(msg.content || '');
+      let thinking = String(msg.thinking || msg.reasoning || '');
+      const inline = /<think>([\s\S]*?)<\/think>/.exec(content);
+      if (inline) {
+        content = content.replace(inline[0], '').trim();
+        thinking = thinking ? thinking + '\n' + inline[1] : inline[1];
+      }
+      const isStreaming = msg.status === 'streaming';
+      if (isStreaming && content.replace(/\s+/g, '').length >= 480) promoted.set(msg, true);
+      const isPromoted = !isStreaming || promoted.get(msg) === true;
+      const body = isPromoted ? content : '';
+      const provisionalBody = isPromoted ? '' : content;
+      const completed = { outcome: 'completed', reason: 'completed', isEffectiveDone: true, isInterrupted: false, isFailed: false, isAwaitingInput: false };
+      return {
+        parsed: { content, thinking }, sm: {},
+        bodyState: { body, provisionalBody, promoted: isPromoted, segmentKey: null },
+        body, provisionalBody, isPromoted, thinking,
+        outcome: outcomeFor ? outcomeFor(msg, options.thread) : (isStreaming ? PENDING_OUTCOME : completed),
+        isStreaming, hasThinking: Boolean(thinking || provisionalBody)
+      };
+    }
+  };
+}
+
+function testEffectiveOutcome(msg, thread) {
+  const source = msg || {}, ctx = thread || {};
+  const result = (outcome, reason) => ({
+    outcome, reason, isEffectiveDone: outcome === 'completed',
+    isInterrupted: outcome === 'interrupted', isFailed: outcome === 'failed', isAwaitingInput: outcome === 'awaiting_input'
+  });
+  const status = String(source.status || ctx.status || '').toLowerCase();
+  if (['error', 'failed'].includes(status)) return result('failed', 'status_failed');
+  if (['interrupted', 'stopped', 'cancelled', 'canceled'].includes(status)) return result('interrupted', 'status_interrupted');
+  if (String(ctx.inbox_kind || source.inbox_kind || '').toLowerCase() === 'interrupted') return result('interrupted', 'inbox_kind');
+  const watchdog = source.stage_metrics?.silence_watchdog?.state || ctx.stage_metrics?.silence_watchdog?.state;
+  if (status === 'done' && watchdog === 'auto_ended') return result('interrupted', 'watchdog_auto_ended');
+  const tools = source.stored_plans || source.tool_events || ctx.stored_plans || ctx.tool_events || [];
+  const steps = tools.map((tool) => tool.detail?.steps || tool.detail?.todos || tool.output?.steps || tool.output?.todos || []).find(Array.isArray);
+  if (status === 'done' && steps) {
+    if (steps.some((step) => step.status === 'failed')) return result('interrupted', 'plan_failed');
+    if (steps.some((step) => ['pending', 'in_progress'].includes(step.status))) return result('interrupted', 'plan_unfinished');
+  }
+  return status === 'done' ? result('completed', 'completed') : PENDING_OUTCOME;
+}
+
+function makeTestStreamParts(calls) {
+  const render = (text) => text ? '<p class="md">' + text + '</p>' : '';
+  return (body, key, previous) => {
+    const start = previous?.end || 0;
+    const boundary = body.lastIndexOf('\n\n');
+    const end = boundary >= start ? boundary + 2 : start;
+    const parts = {
+      end, stable: render(body.slice(0, end)),
+      added: previous ? render(body.slice(start, end)) : '', tail: render(body.slice(end)),
+      codeIndex: 0, imgIndex: 0, seenImages: new Map()
+    };
+    calls.push({ body, key, previous, end });
+    return parts;
+  };
 }
 
 /* ---------------- 用例 ---------------- */
@@ -536,6 +739,10 @@ async function main() {
     const b1 = cardOf('t1').querySelector('.mcb-body').innerHTML;
     ok(b1.includes('mcb-tool-chip'), '工具进度渲染为 chip');
     ok(b1.includes('正在运行 读取配置'), '运行中的工具显示具体名称');
+    const chip = Array.from(Array.from(cardOf('t1').querySelector('.mcb-body').children)
+      .find((node) => node.dataset.mcbMsgId).children)
+      .find((node) => node.classList.contains('mcb-tool-chip'));
+    ok(chip && !chip.innerHTML.includes('mcb-tool-chip'), '工具芯片保持单层结构，不重复嵌套同类容器');
 
     const b2 = cardOf('t2').querySelector('.mcb-body').innerHTML;
     ok(b2.includes('已执行 2 步工具'), '空闲时显示累计工具步数');
@@ -651,6 +858,279 @@ async function main() {
     eq(two.grid().dataset.cols, '2', '平板 820px 为 2 列');
     eq(two.cards().length, 2, '.mcb-card 为 2 张');
     eq(two.ghostSlots().length, 0, '2 % 2 === 0 时不补空槽位');
+  }
+
+  // 21. 流式思考防跳动：消息与 details 原地复用，手动开合偏好跨刷新保留
+  {
+    let messages = [
+      { id: 'u1', role: 'user', content: '原始问题' },
+      { id: 'a1', role: 'assistant', content: '', reasoning: '先看第一点', status: 'streaming' }
+    ];
+    const { MB, cardOf, sandbox, grid } = bootstrap({ messagesFor: () => messages });
+    MB.open();
+    await TICK();
+
+    const body = cardOf('t1').querySelector('.mcb-body');
+    ok(typeof body.children.slice === 'undefined' && typeof body.children.length === 'number',
+      '消息容器 children 暴露为无 slice 的类 HTMLCollection');
+    const refresh = () => cardOf('t1').querySelector('.mcb-refresh').click();
+    const rows = () => Array.from(body.children).filter((node) => node.dataset.mcbMsgId);
+    const assistant = () => rows().find((node) => node.dataset.mcbMsgId === 'a1:0');
+    const thought = () => Array.from(assistant().children).find((node) => node.tagName === 'DETAILS');
+    const thoughtBody = () => Array.from(thought().children).find((node) => node.classList.contains('mcb-thought-body'));
+    const toggleThought = async (open) => {
+      // 按真实浏览器顺序模拟：摘要 click 先登记意图，默认动作切换 open，再异步触发 toggle。
+      Array.from(thought().children).find((node) => node.tagName === 'SUMMARY').click();
+      thought().open = open;
+      await TICK();
+    };
+
+    eq(rows().length, 2, '初始渲染用户与助手两条消息');
+    eq(rows()[0].dataset.mcbMsgId, 'u1:0', '稳定消息键写入 data-mcb-msg-id');
+    eq(rows()[1].dataset.mcbMsgId, 'a1:0', '助手消息键写入 data-mcb-msg-id');
+    const userNode = rows()[0];
+    const assistantNode = assistant();
+    const thoughtNode = thought();
+    const thoughtBodyNode = thoughtBody();
+    const thoughtParagraph = thoughtBody().children[0];
+    ok(thoughtNode.open === true, '无正文的流式思考默认展开');
+
+    // 用户手动收起后，后续多次增字不能把 details 或消息行换掉。
+    await toggleThought(false);
+    messages[1].reasoning = '先看第一点，再看第二点';
+    refresh();
+    await TICK();
+    ok(rows()[0] === userNode, '用户消息节点跨刷新复用');
+    ok(assistant() === assistantNode, '助手消息节点跨增字刷新复用');
+    ok(thought() === thoughtNode, '思考 details 节点跨增字刷新复用');
+    ok(thoughtBody() === thoughtBodyNode, '思考正文容器跨增字刷新复用');
+    ok(thoughtBody().children[0] === thoughtParagraph, '思考内部段落跨增字刷新复用');
+    ok(thoughtNode.open === false, '用户手动收起态跨刷新保留');
+    ok(body.innerHTML.includes('先看第一点，再看第二点'), '第一次思考增字实时更新');
+
+    messages[1].reasoning = '先看第一点，再看第二点，最后核对';
+    refresh();
+    await TICK();
+    ok(assistant() === assistantNode && thought() === thoughtNode, '第二次增字仍复用原消息与思考节点');
+    ok(thoughtBody().children[0] === thoughtParagraph, '多次增字后思考段落仍保持原节点');
+    ok(thoughtNode.open === false, '多次增字后仍保持手动收起');
+    ok(body.innerHTML.includes('最后核对'), '第二次思考增字实时更新');
+
+    // 手动展开后，即使正文到达使默认开合变为收起，也尊重用户偏好。
+    await toggleThought(true);
+    messages[1].content = '最终答案';
+    messages[1].status = 'done';
+    refresh();
+    await TICK();
+    ok(assistant() === assistantNode && thought() === thoughtNode, '正文到达仍不销毁思考节点');
+    ok(thoughtNode.open === true, '用户手动展开态跨刷新及默认开合变化保留');
+    ok(body.innerHTML.includes('最终答案'), '正文局部更新正常');
+
+    // 消息清空后只保留空占位，不能遗留旧节点。
+    messages = [];
+    sandbox.state.threads[0].running = false;
+    refresh();
+    await TICK();
+    eq(rows().length, 0, '空消息清空全部旧消息节点');
+    eq(body.children.length, 1, '空状态只保留一个占位节点');
+    ok(body.children[0].classList.contains('mcb-wait'), '清空后显示暂无消息占位');
+    ok(body.innerHTML.includes('暂无消息'), '空占位文案正确');
+
+    // 重新加入会话属于新会话生命周期，旧的展开偏好不得串入。
+    messages = [{ id: 'a1', role: 'assistant', content: '', reasoning: '新会话思考', status: 'streaming' }];
+    MB.removeThread('t1');
+    MB.addThread('t1');
+    await TICK();
+    const newBody = Array.from(grid().children).find((node) => node.dataset.threadId === 't1').querySelector('.mcb-body');
+    const newThought = Array.from(Array.from(newBody.children).find((node) => node.dataset.mcbMsgId === 'a1:0').children)
+      .find((node) => node.tagName === 'DETAILS');
+    ok(newThought.open === true, '会话切换后按流式默认展开，不继承旧偏好');
+  }
+
+  // 21b. 思考与 provisional 的段落及行内 code/strong 子节点均原地复用
+  {
+    const messages = [{ id: 'a1', role: 'assistant', status: 'streaming', content: '过程一', thinking: '思路一' }];
+    const { MB, cardOf } = bootstrap({
+      messagesFor: () => messages,
+      streamProjection: makeTestProjection([]),
+      renderMarkdown: (text) => '<p class="md">' + String(text) + '<code>live</code><strong>end</strong></p>'
+    });
+    MB.open();
+    await TICK();
+    const assistant = () => Array.from(cardOf('t1').querySelector('.mcb-body').children)
+      .find((node) => node.dataset.mcbMsgId === 'a1:0');
+    const part = (predicate) => Array.from(assistant().children).find(predicate);
+    const thought = () => part((node) => node.tagName === 'DETAILS');
+    const provisional = () => part((node) => node.dataset.mcbProvisionalBody === '1');
+    const richBody = (node) => Array.from(node.children).find((child) => child.classList.contains('mcb-thought-body'));
+    const snapshot = (node) => {
+      const paragraph = richBody(node).children[0];
+      return { paragraph, code: paragraph.children[1], strong: paragraph.children[2] };
+    };
+    const thoughtNodes = snapshot(thought());
+    const provisionalNodes = snapshot(provisional());
+    ok(thoughtNodes.paragraph && thoughtNodes.code && thoughtNodes.strong, '初始思考包含段落与行内节点');
+    ok(provisionalNodes.paragraph && provisionalNodes.code && provisionalNodes.strong, '初始过程区包含段落与行内节点');
+
+    messages[0].thinking = '思路一 plus';
+    messages[0].content = '过程一 plus';
+    cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    const nextThought = snapshot(thought());
+    const nextProvisional = snapshot(provisional());
+    ok(nextThought.paragraph === thoughtNodes.paragraph && nextThought.code === thoughtNodes.code
+      && nextThought.strong === thoughtNodes.strong, '思考增量更新复用段落/code/strong 子节点');
+    ok(nextProvisional.paragraph === provisionalNodes.paragraph && nextProvisional.code === provisionalNodes.code
+      && nextProvisional.strong === provisionalNodes.strong, 'provisional 增量更新复用段落/code/strong 子节点');
+    ok(richBody(thought()).innerHTML.includes('思路一 plus'), '思考差量更新后的正文正确');
+    ok(richBody(provisional()).innerHTML.includes('过程一 plus'), 'provisional 差量更新后的正文正确');
+  }
+
+  // 22. 程序设置 open 的异步 toggle 不算用户操作，仅状态变化也重算默认开合
+  {
+    const messages = [{ id: 'a1', role: 'assistant', content: '', reasoning: '内容保持不变', status: 'streaming' }];
+    const { MB, cardOf, sandbox } = bootstrap({ messagesFor: () => messages });
+    sandbox.state.threads[0].running = false;
+    MB.open();
+    await TICK();
+
+    const body = cardOf('t1').querySelector('.mcb-body');
+    const assistant = () => Array.from(body.children).find((node) => node.dataset.mcbMsgId === 'a1:0');
+    const thought = () => Array.from(assistant().children).find((node) => node.tagName === 'DETAILS');
+    const thoughtNode = thought();
+    ok(thoughtNode.open === true, '流式初始默认展开');
+    // 初始 open 的程序设置已异步触发过 toggle，但不应被记为手动偏好。
+    messages[0].status = 'done';
+    cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    ok(thought() === thoughtNode, '仅状态变化时思考节点仍复用');
+    ok(thoughtNode.open === false, '内容不变、仅状态结束也会自动收起');
+
+    messages[0].status = 'streaming';
+    cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    ok(thought() === thoughtNode, '状态恢复流式时思考节点仍复用');
+    ok(thoughtNode.open === true, '内容不变、仅状态恢复流式也会自动展开');
+  }
+
+  // 23. 共享投影：未晋升过程文本不进入正式正文，晋升 / 终态后完整展示
+  {
+    const projectionCalls = [];
+    const messages = [{ id: 'a1', role: 'assistant', status: 'streaming', content: '正在整理思路', thinking: '先看条件' }];
+    const { MB, cardOf } = bootstrap({
+      messagesFor: () => messages,
+      streamProjection: makeTestProjection(projectionCalls)
+    });
+    MB.open();
+    await TICK();
+
+    const body = cardOf('t1').querySelector('.mcb-body');
+    const assistant = () => Array.from(body.children).find((node) => node.dataset.mcbMsgId === 'a1:0');
+    const directParts = () => Array.from(assistant().children);
+    const thought = () => directParts().find((node) => node.tagName === 'DETAILS');
+    const provisional = () => directParts().find((node) => node.dataset.mcbProvisionalBody === '1');
+    const formal = () => directParts().find((node) => node.classList.contains('mcb-md'));
+    const assistantNode = assistant();
+    const thoughtNode = thought();
+
+    ok(projectionCalls.some((call) => call.msg.id === 'a1' && call.index === 0 && call.thread.id === 't1'),
+      'projectStreamMessage 收到消息 index 与当前 thread');
+    ok(provisional() && provisional().innerHTML.includes('正在整理思路'), '短过程文本进入 provisional 过程区');
+    ok(!formal(), '未晋升短过程文本不生成正式 .mcb-md 正文块');
+    ok(thoughtNode.open === true, '未晋升过程期间思考块仍按流式默认展开');
+
+    // 用户手动收起思考后，晋升与终态更新都不能重置展开偏好。
+    Array.from(thoughtNode.children).find((node) => node.tagName === 'SUMMARY').click();
+    thoughtNode.open = false;
+    await TICK();
+    messages[0].content = '正式回复开始。' + '内容'.repeat(240);
+    cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    ok(!provisional(), '晋升后 provisional 过程块移除');
+    ok(formal() && formal().innerHTML.includes(messages[0].content), '晋升后正式正文完整呈现');
+    ok(assistant() === assistantNode && thought() === thoughtNode, '晋升时消息与思考节点继续复用');
+    ok(thoughtNode.open === false, '晋升不覆盖用户手动收起态');
+
+    const formalNode = formal();
+    messages[0].status = 'done';
+    messages[0].content = '最终简短答复';
+    cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    ok(formal() === formalNode && formal().innerHTML.includes('最终简短答复'), '终态后复用正文节点并完整展示最终 body');
+    ok(!formal().innerHTML.includes('正式回复开始'), '终态正文不被旧流式过程残留污染');
+  }
+
+  // 24. 流式 Markdown 追加时复用 streamParts 稳定前缀节点
+  {
+    const projectionCalls = [], streamCalls = [];
+    const messages = [{ id: 'a1', role: 'assistant', status: 'streaming', content: '第一段稳定内容。\n\n' + '甲'.repeat(480) }];
+    const { MB, cardOf } = bootstrap({
+      messagesFor: () => messages,
+      streamProjection: makeTestProjection(projectionCalls),
+      streamParts: makeTestStreamParts(streamCalls)
+    });
+    MB.open();
+    await TICK();
+    const body = cardOf('t1').querySelector('.mcb-body');
+    const assistant = () => Array.from(body.children).find((node) => node.dataset.mcbMsgId === 'a1:0');
+    const formal = () => Array.from(assistant().children).find((node) => node.classList.contains('mcb-md'));
+    const assistantNode = assistant();
+    const firstStableNode = formal().children[0];
+    ok(firstStableNode && formal().children.length === 2, '初始稳定前缀与未封口尾部均已渲染');
+
+    messages[0].content += '\n\n第二段新增内容。';
+    cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    ok(streamCalls.length >= 2 && streamCalls[1].previous, '追加正文把上一轮 streamParts 状态传入共享助手');
+    ok(assistant() === assistantNode, '稳定前缀更新不销毁消息节点');
+    ok(formal().children[0] === firstStableNode, '旧稳定前缀 DOM 节点原样复用');
+    ok(formal().children.length === 3 && formal().innerHTML.includes('第二段新增内容'), '仅追加新增稳定段并保留完整尾部');
+  }
+
+  // 25. watchdog / 计划异常 / inbox_kind 派生中断必须覆盖 status=done
+  {
+    const cases = [
+      ['watchdog', { stage_metrics: { silence_watchdog: { state: 'auto_ended' } } }, 'watchdog_auto_ended', '看门狗自动结束'],
+      ['plan_failed', { tool_events: [{ detail: { todos: [{ status: 'completed' }, { status: 'failed' }] } }] }, 'plan_failed', '执行计划失败'],
+      ['plan_unfinished', { tool_events: [{ detail: { todos: [{ status: 'completed' }, { status: 'pending' }] } }] }, 'plan_unfinished', '执行计划未完成'],
+      ['inbox_interrupted', { inbox_kind: 'interrupted' }, 'inbox_kind', '已中断']
+    ];
+    for (const [label, threadExtra, reason, text] of cases) {
+      const projectionCalls = [];
+      const thread = { id: 't1', title: '异常会话', engine: 'gpt', status: 'done', ...threadExtra };
+      const messages = [{ id: 'a1', role: 'assistant', status: 'done', content: '执行完毕' }];
+      const { MB, cardOf } = bootstrap({
+        threads: [thread], messagesFor: () => messages,
+        streamProjection: makeTestProjection(projectionCalls, testEffectiveOutcome)
+      });
+      MB.open();
+      await TICK();
+      const card = cardOf('t1');
+      const pill = card.querySelector('.mcb-live-pill');
+      eq(pill.dataset.mcbOutcome, 'interrupted', label + ' 卡片 outcome 为 interrupted');
+      eq(pill.dataset.mcbOutcomeReason, reason, label + ' 卡片保留派生中断 reason');
+      ok(!pill.hidden && pill.textContent === '已中断', label + ' 卡片显示已中断而非运行中');
+      ok(card.classList.contains('is-interrupted'), label + ' 卡片带中断态类名');
+      const assistant = Array.from(card.querySelector('.mcb-body').children).find((node) => node.dataset.mcbMsgId === 'a1:0');
+      const status = Array.from(assistant.children).find((node) => node.dataset.mcbOutcome === 'interrupted');
+      ok(status && status.textContent.includes(text), label + ' 消息区显示具体中断原因');
+      ok(!card.querySelector('.mcb-body').innerHTML.includes('已完成'), label + ' 派生中断不误标完成');
+      ok(projectionCalls.some((call) => call.msg.id === 'a1' && call.index === 0 && call.thread.id === 't1'),
+        label + ' 消息投影复用统一 effectiveTurnOutcome 结果');
+    }
+  }
+
+  // 26. 未加载共享模块时，异常摘要仍走防御回退且不误标完成
+  {
+    const { MB, cardOf } = bootstrap({
+      threads: [{ id: 't1', title: '回退会话', engine: 'gpt', status: 'done', inbox_kind: 'interrupted' }],
+      messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'done', content: '执行完毕' }]
+    });
+    MB.open();
+    await TICK();
+    const card = cardOf('t1');
+    eq(card.querySelector('.mcb-live-pill').dataset.mcbOutcomeReason, 'inbox_kind', '无共享投影时回退识别 inbox 中断');
+    ok(card.querySelector('.mcb-body').innerHTML.includes('已中断'), '无共享投影时消息区仍展示中断态');
   }
 
   console.log('multi_chat_board_ui: 全部通过，共 ' + passed + ' 条断言');

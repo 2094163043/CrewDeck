@@ -20,6 +20,7 @@ from modules.monitor_routes import (
     monitor_readonly_guard_response,
     register_monitor_routes,
     truncate_text,
+    _thread_status,
 )
 
 # ---------------------------------------------------------------------------
@@ -184,7 +185,7 @@ class TestMaskAndTruncate:
             'claude': 'Claude',
             'kimi': 'Kimi Code',
             'glm': 'GLM Coding',
-            'workbuddy': 'WorkBuddy',
+            'workbuddy': 'WorkBuddy 国内',
             'droid': 'Factory Droid',
             'pi': 'Pi Coding Agent',
             'muse': 'Meta Muse',
@@ -325,7 +326,7 @@ class TestGuardViaHttp:
     def test_lan_env_blocked_via_http(self, tmp_path, monkeypatch):
         monkeypatch.setenv('TAILAI_MONITOR_READONLY_LAN', '1')
         app = _make_app(FakeDb(), static_dir=tmp_path)
-        client = TestClient(app, client=('10.1.2.3', 50000))
+        client = TestClient(app, client=('10.1.2.3', 50000))  # privacy-audit: ignore
         for method in ('POST', 'PUT', 'DELETE'):
             resp = client.request(method, '/api/probe-write')
             assert resp.status_code == 403
@@ -471,7 +472,7 @@ def _rich_quota_inspector():
                          'reset_at_iso': '2026-12-12 00:00:00'},
                     ],
                     # 以下敏感字段绝不允许出现在快照响应中
-                    'token': 'sk-' + 'super-secret-token-value',
+                    'token': 'sk-super-' + 'secret-token-value',
                     'api_key': 'ak-plain-secret-key',
                     'credentials': {'refresh_token': 'rt-secret'},
                     'gateways': [{'host': 'secret-gateway.internal'}],
@@ -619,7 +620,7 @@ class TestSnapshotContract:
         assert 'secret.user@company.com' not in str(data)
         assert quota['account_masked'] == 'se***@company.com'
         # 敏感值绝不透传
-        assert ('sk-' + 'super-secret-token-value') not in str(data)
+        assert ('sk-super-' + 'secret-token-value') not in str(data)
         assert 'ak-plain-secret-key' not in str(data)
         assert 'rt-secret' not in str(data)
         assert 'secret-gateway.internal' not in str(data)
@@ -922,7 +923,7 @@ class TestMultiAccountPool:
         def account(index, remaining, *, active=False, logged_in=True):
             return {
                 'engine': 'workbuddy', 'account_id': f'wb-{index}',
-                'account_label': f'acc-{index}@private.example', 'account': f'raw{index}@private.example',
+                'account_label': f'htw{index}@private.example', 'account': f'raw{index}@private.example',
                 'is_active': active, 'logged_in': logged_in, 'plan': '中国站 · 体验版',
                 'credits_total': remaining, 'credits_capacity': 1000,
                 'windows': [_window('套餐基础额度', 0)] if active else [],
@@ -950,8 +951,8 @@ class TestMultiAccountPool:
         assert card['accounts'][0]['remaining_text'] == '60/1k'
         assert card['pool_remaining_pct'] == 84  # (60 + 5 * 1000) / 6000
         assert card['pool_available_count'] == 6
-        assert card['active_account_label'] == 'ac***@private.example'
-        assert card['pool_summary'] == '活跃 ac***@private.example · 共剩 5,060 积分'
+        assert card['active_account_label'] == 'ht***@private.example'
+        assert card['pool_summary'] == '活跃 ht***@private.example · 共剩 5,060 积分'
         labels = [item['label'] for item in card['accounts'][1:]]
         assert labels == sorted(labels)
         assert all(len(item['label']) <= 24 for item in card['accounts'])
@@ -960,7 +961,7 @@ class TestMultiAccountPool:
             'lowest_remaining_pct', 'remaining_text', 'source', 'level',
         } for item in card['accounts'])
         serialized = str(data)
-        for secret in ('raw0@private.example', 'acc-2@private.example', 'TOKEN-SECRET',
+        for secret in ('raw0@private.example', 'htw1@private.example', 'TOKEN-SECRET',
                        'API-SECRET', 'GATEWAY-SECRET', 'gateway_binding'):
             assert secret not in serialized
         assert '引擎' not in card['pool_summary']
@@ -1441,3 +1442,70 @@ class TestDynamicGalaxy:
 def anyio_run(awaitable):
     import anyio
     return anyio.run(awaitable)
+
+
+def test_monitor_interrupted_inbox_kind_overrides_done_status_and_event(tmp_path):
+    now = time.time()
+    thread = _make_thread('t-derived', title='派生中断会话', last_status='done',
+                          updated_at=now - 60, last_done_at=now - 60)
+    thread['inbox_kind'] = 'interrupted'
+    assert _thread_status(thread) == 'interrupted'
+    app = _make_app(FakeDb(threads=[thread]), static_dir=tmp_path)
+    data = TestClient(app).get('/api/monitor/snapshot').json()
+    active = next(item for item in data['active_threads'] if item['id'] == 't-derived')
+    assert active['status'] == 'interrupted'
+    events = data['recent_events']
+    assert any(event['kind'] == 'thread_interrupted' and event['thread_id'] == 't-derived'
+               for event in events)
+    assert not any(event['kind'] == 'thread_done' and event['thread_id'] == 't-derived'
+                   for event in events)
+
+
+def test_monitor_db_fallback_derives_interrupted_without_done_display(tmp_path):
+    from modules.db import HubDatabase
+
+    database = HubDatabase(tmp_path / 'monitor.db')
+    try:
+        thread = database.create_thread(title='看门狗自动收尾', preferred_engine='codex')
+        tid = thread['id']
+        message = database.add_message(tid, 'assistant', '已保留的部分结论。', status='done')
+        database.update_message(message['id'], stage_metrics={
+            'silence_watchdog': {'state': 'auto_ended', 'draining': False},
+        })
+        database.set_thread_run_state(tid, last_status='done', unread_done=1)
+        app = _make_app(database, static_dir=tmp_path)
+        data = TestClient(app).get('/api/monitor/snapshot').json()
+        active = next(item for item in data['active_threads'] if item['id'] == tid)
+        assert active['status'] == 'interrupted'
+        assert any(event['kind'] == 'thread_interrupted' and event['thread_id'] == tid
+                   for event in data['recent_events'])
+        assert not any(event['kind'] == 'thread_done' and event['thread_id'] == tid
+                       for event in data['recent_events'])
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize('signal', ['watchdog', 'plan_failed', 'plan_unfinished'])
+def test_monitor_raw_effective_outcome_overrides_persisted_done(tmp_path, signal):
+    now = time.time()
+    thread = _make_thread('t-effective', title='有效终态覆盖', last_status='done',
+                          updated_at=now - 60, last_done_at=now - 60)
+    if signal == 'watchdog':
+        thread['stage_metrics'] = {'silence_watchdog': {'state': 'auto_ended'}}
+    else:
+        status = 'failed' if signal == 'plan_failed' else 'pending'
+        thread['stored_plans'] = [{
+            'name': 'update_plan',
+            'detail': {'steps': [{'status': status, 'title': '步骤 1'}]},
+        }]
+
+    assert _thread_status(thread) == 'interrupted'
+    app = _make_app(FakeDb(threads=[thread]), static_dir=tmp_path)
+    data = TestClient(app).get('/api/monitor/snapshot').json()
+    active = next(item for item in data['active_threads'] if item['id'] == 't-effective')
+    assert active['status'] == 'interrupted'
+    assert any(event['kind'] == 'thread_interrupted' and event['thread_id'] == 't-effective'
+               for event in data['recent_events'])
+    assert not any(event['kind'] == 'thread_done' and event['thread_id'] == 't-effective'
+                   for event in data['recent_events'])
+

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TailAI 原生 CLI 步级监控命令行工具。
+"""CrewDeck 原生 CLI 步级监控命令行工具。
 
 用法：
   tailai-cli-monitor --list [--limit 15] [--json]
@@ -15,6 +15,28 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _reexec_with_project_python() -> None:
+    """优先使用项目虚拟环境，避免系统 Python 缺少运行时依赖。"""
+    if os.environ.get('CREWDECK_CLI_MONITOR_REEXEC') == '1':
+        return
+    venv_dir = PROJECT_ROOT / '.venv'
+    candidates = (
+        [venv_dir / 'Scripts' / 'python.exe', venv_dir / 'Scripts' / 'python']
+        if os.name == 'nt' else
+        [venv_dir / 'bin' / 'python', venv_dir / 'bin' / 'python3']
+    )
+    current = Path(sys.executable).resolve()
+    for candidate in candidates:
+        if not candidate.is_file() or candidate.resolve() == current:
+            continue
+        env = os.environ.copy()
+        env['CREWDECK_CLI_MONITOR_REEXEC'] = '1'
+        os.execve(str(candidate), [str(candidate), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+
+
+_reexec_with_project_python()
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -85,7 +107,7 @@ def _print_report(report, anomaly: str = '') -> None:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='TailAI 原生 CLI 步级监控')
+    parser = argparse.ArgumentParser(description='CrewDeck 原生 CLI 步级监控')
     parser.add_argument('--list', action='store_true', help='列出最近云端会话')
     parser.add_argument('--limit', type=int, default=15, help='--list 返回条数')
     parser.add_argument('--thread', default='', help='云端会话 thread_id')

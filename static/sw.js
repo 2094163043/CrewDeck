@@ -1,5 +1,5 @@
-const SHELL = 'tailai-shell-7b3161a62d';
-const STATIC = 'tailai-static-7b3161a62d';
+const SHELL = 'tailai-shell-f0b8f53ca3';
+const STATIC = 'tailai-static-f0b8f53ca3';
 self.addEventListener('push', event => {
   event.waitUntil((async () => {
     let payload = {};
@@ -71,6 +71,8 @@ self.addEventListener('notificationclick', event => {
 });
 self.addEventListener('message', event => {
   if (event.data?.type === 'SKIP_WAITING') self.skipWaiting();
+  // 回传当前 SW 壳与静态缓存标识，供前端识别页面已加载资源是否已追平 waiting 版本。
+  else if (event.data?.type === 'GET_SW_META') event.ports?.[0]?.postMessage?.({shell: SHELL, static: STATIC});
 });
 self.addEventListener('install', event => {
   // 预缓存成功后立即结束 install，进入可供前端监听的 waiting；失败则保留旧壳。

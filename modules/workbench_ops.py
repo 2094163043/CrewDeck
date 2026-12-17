@@ -51,7 +51,7 @@ def _sensitive(path):
 
 
 def authorize_workspace(
-    raw_path: str | os.PathLike[str] | None,
+    raw_path: str | None,
     allowed_workspaces: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """授权会话工作区，返回规范化绝对路径；未提供时保留数据库默认值。
@@ -61,8 +61,6 @@ def authorize_workspace(
     """
     if raw_path is None:
         return None
-    if isinstance(raw_path, os.PathLike):
-        raw_path = os.fspath(raw_path)
     if not isinstance(raw_path, str):
         raise ValueError('工作区路径必须是字符串')
     raw = raw_path.strip()
@@ -188,7 +186,8 @@ def browse_host_directories(
     """从宿主机根目录逐级浏览允许访问的文件夹。"""
     raw = (raw_path or '').strip()
     if not raw:
-        target = WORKSPACES_ROOT.resolve()
+        apps = Path('/data/apps').resolve()
+        target = apps if apps.exists() and apps.is_dir() else WORKSPACES_ROOT.resolve()
     else:
         if not raw.startswith('/'):
             raise ValueError('浏览路径必须是以 / 开头的绝对路径')
@@ -272,8 +271,10 @@ def browse_host_directories(
     seen_roots = set()
     for label, raw_root in (
         ('工作区空间', str(WORKSPACES_ROOT.resolve())),
-        ('应用目录', str(APP_ROOT.resolve())),
-        ('用户主目录', str(Path.home().resolve())),
+        ('/data/apps', '/data/apps'),
+        ('/data', '/data'),
+        ('/opt', '/opt'),
+        ('/home', '/home'),
         ('根目录 /', '/'),
     ):
         try:
@@ -514,7 +515,7 @@ def set_workspace_rule_lock(workspace_dir, allowed_workspaces, locked: bool) -> 
         if locked:
             if marker.exists() and not _regular(marker):
                 raise ValueError('工作区规则锁标记不是普通文件')
-            _replace(marker, '该工作区已锁定独立规则，由 TailAI 工作台维护。\n')
+            _replace(marker, '该工作区已锁定独立规则，由 CrewDeck 工作台维护。\n')
         elif marker.exists():
             if not _regular(marker):
                 raise ValueError('工作区规则锁标记不是普通文件')
@@ -745,7 +746,7 @@ def create_git_worktree(workspace_dir, allowed_workspaces, label=''):
     _out(ws, 'rev-parse', '--verify', 'HEAD')
     slug = re.sub('[^a-z0-9]+', '-', label.lower()).strip('-')[:42] or 'task'
     suffix = f'{slug}-{uuid.uuid4().hex[:10]}'
-    branch = 'tailai/' + suffix
+    branch = 'crewdeck/' + suffix
     parent = WORKSPACES_ROOT / '.worktrees'
     if parent.resolve() != parent:
         raise ValueError(_DENIED)

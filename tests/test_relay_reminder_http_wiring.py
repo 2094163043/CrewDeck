@@ -13,14 +13,31 @@
 """
 from __future__ import annotations
 
+# 仅过滤第三方 lark_oapi 在导入时的已知 Python 3.12 弃用噪音，不掩盖本模块警告。
+import warnings
+
+warnings.filterwarnings(
+    'ignore', category=DeprecationWarning,
+    message=r'datetime\.datetime\.utcfromtimestamp\(\) is deprecated.*',
+    module=r'lark_oapi(\.|$)')
+warnings.filterwarnings(
+    'ignore', category=DeprecationWarning,
+    message='There is no current event loop', module=r'lark_oapi(\.|$)')
+
+import base64
+import sqlite3
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from modules import cli_runners as cli
+from modules import config
 from modules import engine_accounts as ea
 from modules import gateway_bridge as gb
+from modules import attachments as attachment_io
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
@@ -29,7 +46,7 @@ from modules.relay_engine import ThreadRelayService
 from modules.reminder_engine import LongTaskReminderService
 
 # 与生产一致的回环地址与管理员节点头：绕过鉴权，专注验证业务接线。
-HEADERS = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
+HEADERS = {'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}
 
 
 @pytest.fixture
@@ -458,7 +475,7 @@ def test_post_relays_explicit_overrides_validation_and_rollback(hub, monkeypatch
         'prompt': '全部结束后汇总',
         'title': '自定义标题', 'workspace_dir': '/tmp/ws-explicit',
         'engine': 'codex', 'model': 'gpt-next', 'reasoning_effort': 'high',
-        'permission_mode': 'suggest', 'exit_mode': 'auto',
+        'permission_mode': 'plan', 'exit_mode': 'auto',
         'trigger_on': 'any_end', 'auto_accept_recommended': True})
     assert response.status_code == 200, response.text
     payload = response.json()
@@ -468,7 +485,7 @@ def test_post_relays_explicit_overrides_validation_and_rollback(hub, monkeypatch
     assert target['preferred_engine'] == 'codex'
     assert target['preferred_model'] == 'gpt-next'
     assert target['preferred_effort'] == 'high'
-    assert target['permission_mode'] == 'suggest'
+    assert target['permission_mode'] == 'plan'
     relay = payload['relay']
     assert relay['trigger_on'] == 'any_end'
     assert relay['auto_accept_recommended'] is True
@@ -593,7 +610,7 @@ def test_thread_relay_create_target_forwards_all_overrides(hub):
         'create_target': True, 'prompt': '快捷覆盖', 'engine': 'codex',
         'model': 'gpt-5.4', 'reasoning_effort': 'high',
         'preferred_account_mode': 'fixed', 'preferred_account': 'default',
-        'permission_mode': 'suggest', 'exit_mode': 'auto',
+        'permission_mode': 'delegate', 'exit_mode': 'auto',
         'title': '快捷自定义标题', 'workspace_dir': '/tmp/ws-relay-override'})
     assert response.status_code == 200, response.text
     payload = response.json()
@@ -601,7 +618,7 @@ def test_thread_relay_create_target_forwards_all_overrides(hub):
     assert payload['relay']['watch_thread_ids'] == [upstream]
     assert target['title'] == '快捷自定义标题'
     assert target['workspace_dir'] == '/tmp/ws-relay-override'
-    assert target['permission_mode'] == 'suggest'
+    assert target['permission_mode'] == 'delegate'
     assert target['preferred_engine'] == 'codex'
     assert target['preferred_model'] == 'gpt-5.4'
     assert target['preferred_effort'] == 'high'
@@ -619,7 +636,8 @@ def test_thread_relay_create_existing_updates_target_and_rolls_back_on_failure(h
         preferred_account='default')['id']
     body = {'watch_thread_ids': [upstream], 'prompt': '覆盖目标模型',
             'engine': 'codex', 'model': 'gpt-5.4', 'reasoning_effort': 'xhigh',
-            'preferred_account_mode': 'fixed', 'preferred_account': 'default'}
+            'preferred_account_mode': 'fixed', 'preferred_account': 'default',
+            'permission_mode': 'delegate'}
     response = client.post(f'/api/threads/{target_id}/relays', json=body)
     assert response.status_code == 200, response.text
     payload = response.json()
@@ -631,6 +649,7 @@ def test_thread_relay_create_existing_updates_target_and_rolls_back_on_failure(h
     assert target['preferred_effort'] == 'xhigh'
     assert target['preferred_account_mode'] == 'fixed'
     assert target['preferred_account'] == 'default'
+    assert target['permission_mode'] == 'delegate'
     before = db.get_thread(target_id)
 
     def fail_rule(*args, **kwargs):
@@ -638,13 +657,14 @@ def test_thread_relay_create_existing_updates_target_and_rolls_back_on_failure(h
 
     monkeypatch.setattr(db, 'create_thread_relay', fail_rule)
     failed = client.post(f'/api/threads/{target_id}/relays', json={
-        **body, 'model': 'gpt-5.3-codex', 'reasoning_effort': 'low'})
+        **body, 'model': 'gpt-5.3-codex', 'reasoning_effort': 'low',
+        'permission_mode': 'plan'})
     monkeypatch.undo()
     assert failed.status_code == 400, failed.text
     assert '环校验失败' in failed.json()['detail']
     restored = db.get_thread(target_id)
     for key in ('preferred_engine', 'preferred_model', 'preferred_effort',
-                'preferred_account_mode', 'preferred_account'):
+                'preferred_account_mode', 'preferred_account', 'permission_mode'):
         assert restored[key] == before[key]
 
 
@@ -706,11 +726,12 @@ def test_patch_relay_rule_failure_rolls_back_target(hub, monkeypatch):
     relay_id = db.create_thread_relay(target_id, [upstream], '原指令')['id']
     before = db.get_thread(target_id)
     response = client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json={
-        'model': 'gpt-5.3-codex', 'trigger_on': 'not-a-trigger'})
+        'model': 'gpt-5.3-codex', 'permission_mode': 'delegate', 'trigger_on': 'not-a-trigger'})
     assert response.status_code == 400, response.text
     after = db.get_thread(target_id)
     assert after['preferred_model'] == before['preferred_model']
     assert after['preferred_effort'] == before['preferred_effort']
+    assert after['permission_mode'] == before['permission_mode']
 
 
 @pytest.mark.parametrize('model_fields', [
@@ -827,6 +848,127 @@ def test_patch_relay_agy_suffix_clears_redundant_effort(hub):
     assert db.get_thread(target_id)['preferred_effort'] == ''
 
 
+# ===================== 接力执行模式 =====================
+
+
+@pytest.mark.parametrize('route_kind', ['new', 'shortcut'])
+@pytest.mark.parametrize('raw_mode,expected', [
+    ('auto', 'auto'), ('plan', 'plan'), ('delegate', 'delegate'),
+    ('  PLAN  ', 'plan'), (' DeLeGaTe ', 'delegate'), (None, 'plan'),
+])
+def test_relay_create_target_permission_modes(hub, route_kind, raw_mode, expected):
+    """两条新建路由接受三种模式及大小写/空白；None 继承上游合法模式。"""
+    upstream = hub.db.create_thread(title='模式继承上游', permission_mode='plan')['id']
+    body = {'create_target': True, 'prompt': '执行模式接力', 'permission_mode': raw_mode}
+    if route_kind == 'new':
+        body['watch_thread_ids'] = [upstream]
+        response = hub.client.post('/api/relays', json=body)
+    else:
+        response = hub.client.post(f'/api/threads/{upstream}/relays', json=body)
+    assert response.status_code == 200, response.text
+    target = response.json()['target_thread']
+    assert target['permission_mode'] == expected
+    assert hub.db.get_thread(target['id'])['permission_mode'] == expected
+
+
+@pytest.mark.parametrize('route_kind', ['new', 'shortcut'])
+def test_relay_create_target_dirty_upstream_mode_falls_back_to_auto(hub, route_kind):
+    """未显式指定模式时，上游非标准旧值回落 auto，不向新会话扩散脏值。"""
+    upstream = hub.db.create_thread(title='脏模式上游', permission_mode='suggest')['id']
+    body = {'create_target': True, 'prompt': '脏模式继承'}
+    if route_kind == 'new':
+        body['watch_thread_ids'] = [upstream]
+        response = hub.client.post('/api/relays', json=body)
+    else:
+        response = hub.client.post(f'/api/threads/{upstream}/relays', json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()['target_thread']['permission_mode'] == 'auto'
+
+
+@pytest.mark.parametrize('route_kind', ['new', 'shortcut', 'existing', 'patch'])
+@pytest.mark.parametrize('bad_mode', ['suggest', '', '   ', 123, {}, []])
+def test_relay_permission_routes_reject_invalid_modes_without_dirty_write(hub, route_kind, bad_mode):
+    """四条写入口严格拒绝非法执行模式，返回 400 且不修改会话或规则。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='非法模式上游')['id']
+    target_id = db.create_thread(title='非法模式目标', permission_mode='auto')['id']
+    relay_id = db.create_thread_relay(target_id, [upstream], '原指令')['id']
+    before = db.get_thread(target_id)
+    thread_count = len(db.list_threads(limit=500))
+    rule_count = len(db.list_thread_relays())
+    if route_kind == 'new':
+        response = client.post('/api/relays', json={
+            'create_target': True, 'watch_thread_ids': [upstream],
+            'prompt': '非法模式新建', 'permission_mode': bad_mode})
+    elif route_kind == 'shortcut':
+        response = client.post(f'/api/threads/{upstream}/relays', json={
+            'create_target': True, 'prompt': '非法模式快捷', 'permission_mode': bad_mode})
+    elif route_kind == 'existing':
+        response = client.post(f'/api/threads/{target_id}/relays', json={
+            'watch_thread_ids': [upstream], 'prompt': '非法模式既有', 'permission_mode': bad_mode})
+    else:
+        response = client.patch(f'/api/threads/{target_id}/relays/{relay_id}', json={
+            'permission_mode': bad_mode})
+    assert response.status_code == 400, response.text
+    assert response.json()['detail'] == '执行模式无效，仅支持 auto、plan、delegate'
+    assert db.get_thread(target_id) == before
+    assert len(db.list_threads(limit=500)) == thread_count
+    assert len(db.list_thread_relays()) == rule_count
+
+
+@pytest.mark.parametrize('mode', ['auto', 'plan', 'delegate'])
+def test_regular_relay_create_permission_mode_and_rollback(hub, monkeypatch, mode):
+    """常规创建仅改执行模式也返回最新目标会话；规则失败时原子恢复模式。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='常规模式上游')['id']
+    target_id = db.create_thread(title='常规模式目标', permission_mode='auto')['id']
+    body = {'watch_thread_ids': [upstream], 'prompt': '常规执行模式', 'permission_mode': mode}
+    response = client.post(f'/api/threads/{target_id}/relays', json=body)
+    assert response.status_code == 200, response.text
+    target = response.json()['target_thread']
+    assert target['id'] == target_id and target['permission_mode'] == mode
+    assert db.get_thread(target_id)['permission_mode'] == mode
+
+    def fail_rule(*args, **kwargs):
+        raise ValueError('成环校验失败')
+
+    monkeypatch.setattr(db, 'create_thread_relay', fail_rule)
+    failed = client.post(f'/api/threads/{target_id}/relays', json={
+        **body, 'permission_mode': 'auto' if mode != 'auto' else 'plan'})
+    monkeypatch.undo()
+    assert failed.status_code == 400, failed.text
+    assert db.get_thread(target_id)['permission_mode'] == mode
+
+
+def test_patch_relay_permission_mode_only_combined_and_invalid(hub):
+    """PATCH 支持单独/组合修改执行模式并返回最新 target_thread；非法值 400。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='模式编辑上游')['id']
+    target_id = db.create_thread(title='模式编辑目标', permission_mode='auto',
+                                 preferred_engine='codex', preferred_model='m-1')['id']
+    relay_id = db.create_thread_relay(target_id, [upstream], '模式编辑')['id']
+    url = f'/api/threads/{target_id}/relays/{relay_id}'
+    for mode in ('plan', 'delegate', 'auto'):
+        response = client.patch(url, json={'permission_mode': mode})
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert {'relay', 'target_thread'} <= payload.keys()
+        assert payload['target_thread']['id'] == target_id
+        assert payload['target_thread']['permission_mode'] == mode
+        assert db.get_thread(target_id)['permission_mode'] == mode
+
+    combined = client.patch(url, json={
+        'prompt': '组合编辑', 'permission_mode': '  DELEGATE ', 'model': 'm-2'})
+    assert combined.status_code == 200, combined.text
+    target = combined.json()['target_thread']
+    assert target['permission_mode'] == 'delegate' and target['preferred_model'] == 'm-2'
+    before = db.get_thread(target_id)
+    invalid = client.patch(url, json={'permission_mode': 'suggest', 'model': 'm-3'})
+    assert invalid.status_code == 400, invalid.text
+    assert invalid.json()['detail'] == '执行模式无效，仅支持 auto、plan、delegate'
+    assert db.get_thread(target_id) == before
+
+
 # ===================== send 路由透传 =====================
 
 def test_send_route_forwards_advisor_keys(hub, monkeypatch):
@@ -911,6 +1053,271 @@ def test_agy_thought_suffix_model_clears_redundant_effort(hub):
     response = client.patch(f'/api/threads/{tid}', json={'preferred_effort': 'xhigh'})
     assert response.status_code == 200, response.text
     assert db.get_thread(tid)['preferred_effort'] == ''
+
+
+# ===================== 接力附件：创建、编辑、清理保护 =====================
+
+def _attachment_body(name: str, content: bytes) -> dict:
+    """构造与普通消息一致的纯 Base64 附件请求对象。"""
+    return {'name': name, 'data': base64.b64encode(content).decode('ascii')}
+
+
+def _only_cleanup_test_workspace(monkeypatch, workspace):
+    """附件保存触发的后台清理仅限临时工作区，避免访问任何线上目录。"""
+    monkeypatch.setattr(attachment_io, 'all_configured_workspace_paths',
+                        lambda *args, **kwargs: [Path(workspace)])
+
+
+def _upload_dirs(workspace) -> list[Path]:
+    """列出临时工作区实际上传目录。"""
+    root = Path(workspace) / '.tailai_uploads'
+    return list(root.iterdir()) if root.is_dir() else []
+
+
+@pytest.mark.parametrize('route_kind', ['new', 'shortcut', 'regular'])
+def test_relay_create_with_attachments_and_default_prompt(hub, monkeypatch, tmp_path, route_kind):
+    """三条创建入口均保存附件，空提示自动补齐，响应与侧栏摘要带附件。"""
+    client, db = hub.client, hub.db
+    workspace = tmp_path / 'relay-ws'
+    _only_cleanup_test_workspace(monkeypatch, workspace)
+    upstream = db.create_thread(title='附件上游', workspace_dir=str(workspace))['id']
+    body = {'prompt': '   ', 'watch_thread_ids': [upstream],
+            'attachments': [_attachment_body('说明.txt', b'hello')]}
+    if route_kind == 'new':
+        body['create_target'] = True
+        response = client.post('/api/relays', json=body)
+    elif route_kind == 'shortcut':
+        body['create_target'] = True
+        response = client.post(f'/api/threads/{upstream}/relays', json=body)
+    else:
+        target = db.create_thread(title='附件目标', workspace_dir=str(workspace))['id']
+        response = client.post(f'/api/threads/{target}/relays', json=body)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    relay, target = payload['relay'], payload['target_thread']
+    assert relay['prompt'] == '请查看附件。'
+    assert relay['attachments'][0]['name'] == '说明.txt'
+    assert relay['attachments'][0]['size'] == 5
+    assert (workspace / '.tailai_uploads' / relay['attachments'][0]['rel_path']).read_bytes() == b'hello'
+    summary = target['waiting_relay']
+    assert summary['attachments'] == relay['attachments'] and summary['attachment_count'] == 1
+
+
+@pytest.mark.parametrize('body', [
+    {'prompt': '', 'watch_thread_ids': ['up']},
+    {'prompt': 'x', 'watch_thread_ids': ['up'], 'attachments': [_attachment_body(str(i), b'x') for i in range(9)]},
+    {'prompt': 'x', 'watch_thread_ids': ['up'], 'attachments': [{'name': 'bad', 'data': '%%%'}]},
+])
+def test_relay_create_attachment_validation_400(hub, body):
+    """提示与附件全空、数量超限或编码非法均返回 400。"""
+    upstream = hub.db.create_thread(title='校验上游')['id']
+    body = {**body, 'watch_thread_ids': [upstream]}
+    response = hub.client.post(f'/api/threads/{hub.db.create_thread(title="目标")["id"]}/relays', json=body)
+    assert response.status_code == 400, response.text
+
+
+def test_relay_attachment_request_limits_and_body_errors(hub):
+    """请求读取完全复用普通附件接口：12 MiB 流式限额与非法请求体错误一致。"""
+    target = hub.db.create_thread(title='限额目标')['id']
+    upstream = hub.db.create_thread(title='限额上游')['id']
+    url = f'/api/threads/{target}/relays'
+    large = hub.client.post(url, content=b'{"padding":"' + b'a' * (12 * 1024 * 1024) + b'"}',
+                            headers={'Content-Type': 'application/json'})
+    assert large.status_code == 413 and large.json()['detail'] == '附件请求过大'
+    for raw in (b'', b'[]', b'null', b'not-json'):
+        response = hub.client.post(url, content=raw, headers={'Content-Type': 'application/json'})
+        assert response.status_code == 400
+        assert response.json()['detail'] == '附件请求格式错误'
+
+
+@pytest.mark.parametrize('route_kind', ['new', 'shortcut', 'regular'])
+def test_relay_create_attachment_failure_cleans_upload_and_rolls_back(hub, monkeypatch, tmp_path, route_kind):
+    """创建接力失败时清理新附件目录，并回滚新建会话或既有目标偏好。"""
+    client, db = hub.client, hub.db
+    workspace = tmp_path / 'rollback-ws'
+    _only_cleanup_test_workspace(monkeypatch, workspace)
+    upstream = db.create_thread(title='回滚上游', workspace_dir=str(workspace))['id']
+    target = db.create_thread(title='回滚目标', workspace_dir=str(workspace), permission_mode='auto')['id']
+    before = {t['id'] for t in db.list_threads(limit=500)}
+
+    def boom(*args, **kwargs):
+        raise ValueError('模拟创建失败')
+
+    monkeypatch.setattr(db, 'create_thread_relay', boom)
+    body = {'watch_thread_ids': [upstream], 'prompt': '失败', 'permission_mode': 'delegate',
+            'attachments': [_attachment_body('a.txt', b'abc')]}
+    if route_kind == 'new':
+        body['create_target'] = True
+        response = client.post('/api/relays', json=body)
+    elif route_kind == 'shortcut':
+        body['create_target'] = True
+        response = client.post(f'/api/threads/{upstream}/relays', json=body)
+    else:
+        response = client.post(f'/api/threads/{target}/relays', json=body)
+    assert response.status_code == 400, response.text
+    assert _upload_dirs(workspace) == []
+    assert {t['id'] for t in db.list_threads(limit=500)} == before
+    assert db.get_thread(target)['permission_mode'] == 'auto'
+
+
+def test_relay_patch_attachment_keep_add_clear_and_combined_limits(hub, monkeypatch, tmp_path):
+    """PATCH 支持对象/字符串保留、新增、清空及数量与 8 MiB 联合校验。"""
+    client, db = hub.client, hub.db
+    workspace = tmp_path / 'patch-ws'
+    _only_cleanup_test_workspace(monkeypatch, workspace)
+    upstream = db.create_thread(title='编辑上游')['id']
+    target = db.create_thread(title='编辑目标', workspace_dir=str(workspace), permission_mode='auto')['id']
+    initial = client.post(f'/api/threads/{target}/relays', json={
+        'watch_thread_ids': [upstream], 'prompt': '编辑',
+        'attachments': [_attachment_body('old.txt', b'old')]}).json()['relay']
+    url = f'/api/threads/{target}/relays/{initial["id"]}'
+    kept = initial['attachments'][0]['rel_path']
+    added = client.patch(url, json={'keep_attachments': [{'rel_path': kept}, 'tailai-files-ghost/x'],
+                                    'new_attachments': [_attachment_body('new.txt', b'new')]})
+    assert added.status_code == 200, added.text
+    payload = added.json()
+    assert [a['name'] for a in payload['relay']['attachments']] == ['old.txt', 'new.txt']
+    assert payload['target_thread']['waiting_relay']['attachment_count'] == 2
+    # 未传附件字段时仅改提示，附件原样保留。
+    unchanged = client.patch(url, json={'prompt': '只改提示'})
+    assert unchanged.json()['relay']['attachments'] == payload['relay']['attachments']
+    before_dirs = {p.name for p in _upload_dirs(workspace)}
+    # 已有 2 个，再加 7 个触及 8 个上限。
+    too_many = client.patch(url, json={'new_attachments': [_attachment_body(f'{i}.txt', b'x') for i in range(7)]})
+    assert too_many.status_code == 400, too_many.text
+    assert {p.name for p in _upload_dirs(workspace)} == before_dirs
+    # 合计超过 8 MiB 时返回 413，新目录删除且旧规则不变。
+    oversized = client.patch(url, json={'new_attachments': [_attachment_body('big.bin', b'x' * (8 * 1024 * 1024 + 1))]})
+    assert oversized.status_code == 413, oversized.text
+    assert {p.name for p in _upload_dirs(workspace)} == before_dirs
+    assert db.get_thread_relay(initial['id'])['attachments'] == payload['relay']['attachments']
+    cleared = client.patch(url, json={'keep_attachments': []})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()['relay']['attachments'] == []
+    assert cleared.json()['target_thread']['waiting_relay']['attachment_count'] == 0
+
+
+def test_relay_patch_attachment_db_failure_rolls_back(hub, monkeypatch, tmp_path):
+    """附件已落库但规则更新失败时删除新目录并回滚目标执行模式。"""
+    client, db = hub.client, hub.db
+    workspace = tmp_path / 'patch-rollback-ws'
+    _only_cleanup_test_workspace(monkeypatch, workspace)
+    upstream = db.create_thread(title='失败上游')['id']
+    target = db.create_thread(title='失败目标', workspace_dir=str(workspace), permission_mode='auto')['id']
+    relay = db.create_thread_relay(target, [upstream], '原提示')['id']
+
+    def boom(*args, **kwargs):
+        raise ValueError('模拟写库失败')
+
+    monkeypatch.setattr(db, 'update_thread_relay', boom)
+    response = client.patch(f'/api/threads/{target}/relays/{relay}', json={
+        'permission_mode': 'plan', 'new_attachments': [_attachment_body('a.txt', b'abc')]})
+    assert response.status_code == 400
+    assert _upload_dirs(workspace) == []
+    assert db.get_thread(target)['permission_mode'] == 'auto'
+
+
+@pytest.mark.parametrize('status', ['waiting', 'blocked', 'cancelled'])
+def test_waiting_relay_attachments_protected_from_cleanup(hub, monkeypatch, tmp_path, status):
+    """waiting/blocked 接力附件受 TTL 与配额保护，已取消接力不再保护。"""
+    db = hub.db
+    workspace = tmp_path / 'cleanup-ws'
+    upstream = db.create_thread(title='清理上游')['id']
+    target = db.create_thread(title='清理目标', workspace_dir=str(workspace))['id']
+    relay = db.create_thread_relay(target, [upstream], '看附件')['id']
+    response = hub.client.post(f'/api/threads/{target}/relays', json={
+        'watch_thread_ids': [upstream], 'prompt': '另一条',
+        'attachments': [_attachment_body('keep.txt', b'keep')]})
+    assert response.status_code == 200, response.text
+    attachment = response.json()['relay']['attachments'][0]
+    attachment_relay_id = response.json()['relay']['id']
+    folder = attachment['rel_path'].split('/', 1)[0]
+    db.update_thread_relay(relay, status=status)
+    db.update_thread_relay(attachment_relay_id, status=status)
+    referenced = attachment_io.referenced_upload_dirs(db.db_path, [workspace])
+    assert (folder in referenced) == (status != 'cancelled')
+    assert attachment_io.referenced_upload_dirs(db.db_path, [tmp_path / 'other']) == set()
+    # 加入一个未引用目录，确保配额回收有可淘汰项。
+    old = workspace / '.tailai_uploads' / 'tailai-files-expired'
+    old.mkdir(parents=True)
+    (old / 'old.txt').write_bytes(b'old')
+    attachment_io.cleanup_uploads([workspace], ttl_seconds=1, max_total_bytes=0,
+                                  now=time.time() + 10 * 86400, db_path=db.db_path)
+    assert not old.exists()
+    assert (workspace / '.tailai_uploads' / folder).exists() == (status != 'cancelled')
+
+
+def test_relay_attachment_cleanup_old_database_safe_fallback(hub, tmp_path):
+    """旧测试库缺表或缺附件列时引用扫描安全降级，不阻断清理。"""
+    path = tmp_path / 'old-cleanup.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE messages (attachments_json TEXT)')
+        conn.execute('CREATE TABLE thread_relays (id TEXT, target_thread_id TEXT, status TEXT)')
+    assert attachment_io.referenced_upload_dirs(path) == set()
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE thread_relays ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
+        conn.execute('INSERT INTO messages VALUES (?)',
+                     ('[{"rel_path": "tailai-files-legacy/a.txt"}]',))
+    assert attachment_io.referenced_upload_dirs(path) == {'tailai-files-legacy'}
+
+
+@pytest.mark.parametrize('route_kind', ['create', 'patch'])
+@pytest.mark.parametrize('workspace_dir', ['', '/opt/relay-unauthorized-workspace'])
+def test_existing_relay_attachments_reauthorize_workspace(hub, monkeypatch, tmp_path, route_kind, workspace_dir):
+    """既有目标附件入口复核工作区授权；空目录与未授权目录均返回 403。"""
+    client, db = hub.client, hub.db
+    upstream = db.create_thread(title='授权上游')['id']
+    target = db.create_thread(title='授权目标', workspace_dir=str(tmp_path / 'safe'))['id']
+    relay_id = db.create_thread_relay(target, [upstream], '原提示')['id']
+    db.update_thread(target, workspace_dir=workspace_dir)
+    monkeypatch.chdir(tmp_path)
+    body = {'attachments': [_attachment_body('a.txt', b'abc')]}
+    if route_kind == 'create':
+        response = client.post(f'/api/threads/{target}/relays', json={
+            **body, 'watch_thread_ids': [upstream], 'prompt': '授权创建'})
+        assert response.status_code == 403, response.text
+        assert db.get_thread_relay(relay_id)['attachments'] == []
+    else:
+        response = client.patch(f'/api/threads/{target}/relays/{relay_id}', json={
+            **body, 'new_attachments': body['attachments']})
+        assert response.status_code == 403, response.text
+        assert db.get_thread_relay(relay_id)['attachments'] == []
+    # 禁止空工作区回退到进程当前目录，也不能留下任何上传目录。
+    assert not (tmp_path / '.tailai_uploads').exists()
+
+
+@pytest.mark.parametrize('operation', ['create', 'patch'])
+def test_relay_new_upload_survives_quota_cleanup_until_commit(hub, monkeypatch, tmp_path, operation):
+    """保存后的内部配额清理不得删除尚未写库的新附件，提交后由接力引用接管。"""
+    client, db = hub.client, hub.db
+    workspace = tmp_path / 'quota-ws'
+    _only_cleanup_test_workspace(monkeypatch, workspace)
+    upstream = db.create_thread(title='配额上游')['id']
+    old_target = db.create_thread(title='旧配额目标', workspace_dir=str(workspace))['id']
+    _, old_attachments = attachment_io.save_attachments(workspace, [
+        {'name': 'old.txt', 'data': base64.b64encode(b'old!').decode('ascii')}])
+    old_relay = db.create_thread_relay(old_target, [upstream], '旧附件', attachments=old_attachments)
+    # 新文件写入后总占用将超配额，内部清理仍须保留活跃引用中的新目录。
+    # 附件内部清理未显式传 db_path，按生产口径使用配置库；测试指向同一临时库。
+    monkeypatch.setattr(config, 'DB_PATH', db.db_path)
+    monkeypatch.setattr(attachment_io, 'MAX_TOTAL_BYTES', 4)
+    target = old_target if operation == 'patch' else db.create_thread(
+        title='新配额目标', workspace_dir=str(workspace))['id']
+    if operation == 'create':
+        response = client.post(f'/api/threads/{target}/relays', json={
+            'watch_thread_ids': [upstream], 'prompt': '新附件',
+            'attachments': [_attachment_body('new.txt', b'new!')]})
+    else:
+        response = client.patch(f'/api/threads/{target}/relays/{old_relay["id"]}', json={
+            'new_attachments': [_attachment_body('new.txt', b'new!')]})
+    assert response.status_code == 200, response.text
+    new_attachment = response.json()['relay']['attachments'][-1]
+    old_file = workspace / '.tailai_uploads' / old_attachments[0]['rel_path']
+    new_file = workspace / '.tailai_uploads' / new_attachment['rel_path']
+    assert old_file.read_bytes() == b'old!'
+    assert new_file.read_bytes() == b'new!'
+    assert new_attachment['rel_path'].split('/', 1)[0] in attachment_io.referenced_upload_dirs(db.db_path)
+    assert str(new_file.parent.resolve()) not in attachment_io._active_upload_keys_snapshot()
 
 
 def test_non_agy_engine_model_choice_unaffected(hub):

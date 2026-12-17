@@ -102,7 +102,7 @@ def _add_account(db: HubDatabase, home, name: str, domain: str = "www.codebuddy.
 def _fake_post(*, credit: int = 100, streak: int = 0):
     """构造签到两步请求的假响应：状态查询未签，领取成功。"""
 
-    async def post(url, *, headers, timeout):
+    async def post(url, *, headers, timeout, account_id=None):
         if "checkin-activity-status" in url:
             return httpx.Response(200, json={
                 "code": 0,
@@ -260,8 +260,8 @@ def test_already_claimed_or_pending_does_not_rewrite_db(sandbox, monkeypatch):
     assert sandbox.db.revision() == revision
 
 
-def test_disabled_paused_and_international_blocked(sandbox, monkeypatch):
-    """停用、风控熔断与国际站均拒绝登记，零写库且不唤醒巡检。"""
+def test_disabled_paused_and_international_supported(sandbox, monkeypatch):
+    """停用与风控熔断仍阻断；国际站登记独立使用信号并触发使用中签到。"""
     clock = _install_clock(monkeypatch, _cn_ts(13, 0))
     mgr = WorkBuddyCheckinManager(sandbox.db, LocalExitProxyRouter(port=0))
     wake = Mock()
@@ -282,13 +282,24 @@ def test_disabled_paused_and_international_blocked(sandbox, monkeypatch):
     assert sandbox.db.get_setting(USAGE_SETTING_KEY) is None
     wake.assert_not_called()
 
-    # 国际站账号不参与使用中签到。
+    # 国际站账号使用独立 settings/usage 键，可正常登记并唤醒巡检。
     intl = _add_account(sandbox.db, sandbox.home, "国际站账号", domain="www.codebuddy.ai")
     _seed(mgr, intl, auto_enabled=True, user_toggled=True, last_claim_date="")
-    assert wbmod.record_workbuddy_account_usage(sandbox.db, intl, now_ts=clock.now) is False
-    assert mgr.notify_account_used(intl, now_ts=clock.now) is False
+    intl_usage_key = f"{USAGE_SETTING_KEY}:intl:{intl}"
+    assert wbmod.record_workbuddy_account_usage(sandbox.db, intl, now_ts=clock.now) is True
+    assert mgr.notify_account_used(intl, now_ts=clock.now) is False  # 已有有效信号，不重复写库
     assert sandbox.db.get_setting(ea.scoped(USAGE_SETTING_KEY, intl)) is None
-    wake.assert_not_called()
+    assert sandbox.db.get_setting(intl_usage_key)["target_ts"] > clock.now
+    wake.assert_called_once()
+
+    monkeypatch.setattr(mgr, "_post_checkin", _fake_post(credit=25))
+    _drive_loop(mgr, clock, monkeypatch,
+                lambda: mgr.get_state(intl).get("last_trigger") == "in_use")
+    st = mgr.get_state(intl)
+    assert st["last_trigger"] == "in_use"
+    assert st["daily_credit"] == 25 and st["last_credit"] == 25
+    assert st["site"] == "International"
+    assert sandbox.db.get_setting(ea.scoped(SETTING_KEY, intl)) is None
 
 
 def test_late_night_usage_after_window_still_claims_today(sandbox, monkeypatch):

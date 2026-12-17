@@ -3,6 +3,8 @@
 
 仅使用临时目录 SQLite，不触碰线上库。
 """
+import json
+import sqlite3
 import time
 
 import pytest
@@ -18,6 +20,60 @@ def _make_db(tmp_path) -> HubDatabase:
 def _relay(db: HubDatabase, target, watch, **kwargs) -> dict:
     """快捷创建接力规则。"""
     return db.create_thread_relay(target, watch, kwargs.pop('prompt', '接力提示'), **kwargs)
+
+
+# ---------------- 接力附件持久化 ----------------
+
+def test_relay_attachments_crud_and_waiting_summary(tmp_path):
+    """附件创建、读取、更新与等待摘要均返回解码后的元数据。"""
+    db = _make_db(tmp_path)
+    attachments = [{'name': 'a.txt', 'rel_path': 'tailai-files-abc/a.txt', 'size': 3}]
+    relay = db.create_thread_relay('target', ['upstream'], '看附件', attachments=attachments)
+    assert relay['attachments'] == attachments
+    assert relay['attachment_count'] == 1
+    assert 'attachments_json' not in relay
+    assert db.get_thread_relay(relay['id'])['attachments'] == attachments
+    assert db.list_thread_relays()[0]['attachments'] == attachments
+    summary = db.list_waiting_relay_summary_map()['target']
+    assert summary['attachments'] == attachments and summary['attachment_count'] == 1
+    assert db.update_thread_relay(relay['id'], prompt='只改文字')['attachments'] == attachments
+    assert db.update_thread_relay(relay['id'], attachments=[])['attachments'] == []
+    summary = db.list_waiting_relay_summary_map()['target']
+    assert summary['attachments'] == [] and summary['attachment_count'] == 0
+    db.close()
+
+
+def test_relay_attachments_old_table_migration_and_dirty_json(tmp_path):
+    """旧表缺列启动时幂等补列，历史行默认空附件，脏 JSON 安全回落。"""
+    path = tmp_path / 'old-relay.db'
+    db = HubDatabase(path)
+    relay_id = db.create_thread_relay('target', ['upstream'], '旧接力')['id']
+    db.close()
+    with sqlite3.connect(path) as conn:
+        # 当前环境的 SQLite 不支持 DROP COLUMN，按旧版建表 SQL 重建造表以模拟升级。
+        old_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='thread_relays'"
+        ).fetchone()[0]
+        conn.execute('DROP TABLE thread_relays')
+        conn.execute(old_sql.replace("\n                    attachments_json TEXT NOT NULL DEFAULT '[]',", ''))
+        conn.execute(
+            "INSERT INTO thread_relays (id, target_thread_id, watch_thread_ids_json, prompt, created_at, updated_at) "
+            "VALUES (?, 'target', '[\"upstream\"]', '旧接力', 1, 1)", (relay_id,))
+    db = HubDatabase(path)
+    assert db.get_thread_relay(relay_id)['attachments'] == []
+    with db._connect() as conn:
+        columns = {row['name'] for row in conn.execute('PRAGMA table_info(thread_relays)')}
+        assert 'attachments_json' in columns
+        for raw in ('not-json', '{}', '[1, null, {"name": "ok"}]'):
+            conn.execute('UPDATE thread_relays SET attachments_json = ? WHERE id = ?', (raw, relay_id))
+            expected = [{'name': 'ok'}] if raw.startswith('[1') else []
+            assert db.get_thread_relay(relay_id)['attachments'] == expected
+            assert db.list_waiting_relay_summary_map()['target']['attachments'] == expected
+    # 重复启动不重复加列，也不影响已有附件。
+    db.close()
+    db = HubDatabase(path)
+    assert db.get_thread_relay(relay_id)['attachments'] == [{'name': 'ok'}]
+    db.close()
 
 
 # ---------------- 创建校验与环检测 ----------------
@@ -255,10 +311,11 @@ def test_claim_mutual_exclusion_between_slots(tmp_path):
     assert abs(first['lease_until'] - (now + 120.0)) < 1e-6
     # 租约未到期时另一槽领取失败（双槽互斥）。
     assert db.claim_due_thread_relay(relay['id'], 'slot-green', now_ts=now) is None
-    # 同一槽可续租。
-    renewed = db.claim_due_thread_relay(relay['id'], 'slot-blue', now_ts=now + 10)
-    assert renewed is not None and renewed['lease_instance_id'] == 'slot-blue'
-    assert renewed['lease_until'] > first['lease_until']
+    # 同一实例在租约未到期时也不得再次抢占，否则异步入队窗口会重复触发。
+    assert db.claim_due_thread_relay(relay['id'], 'slot-blue', now_ts=now + 10) is None
+    unchanged = db.get_thread_relay(relay['id'])
+    assert unchanged['lease_instance_id'] == 'slot-blue'
+    assert unchanged['lease_until'] == first['lease_until']
     # 租约到期后另一槽可抢占。
     stolen = db.claim_due_thread_relay(relay['id'], 'slot-green', now_ts=now + 500)
     assert stolen is not None and stolen['lease_instance_id'] == 'slot-green'

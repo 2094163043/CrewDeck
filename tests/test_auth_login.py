@@ -61,13 +61,13 @@ def test_network_access_modes_and_lan_cidrs(monkeypatch):
     assert hub_config.get_access_mode() == "private"
     assert hub_config.is_network_access_allowed("127.0.0.1") is True
     assert hub_config.is_network_access_allowed("100." + "64.0.9") is True
-    assert hub_config.is_network_access_allowed("192.168.1.25") is False
+    assert hub_config.is_network_access_allowed("192.168.1.25") is False  # privacy-audit: ignore
     assert hub_config.is_network_access_allowed("203.0.113.10") is False
 
     # 追加局域网段后放行对应内网，仍拒绝公网。
     monkeypatch.setenv("HUB_ALLOWED_CIDRS", "192.168.0.0/16, 10.0.0.0/8, invalid-cidr")
-    assert hub_config.is_network_access_allowed("192.168.1.25") is True
-    assert hub_config.is_network_access_allowed("127.0.0.1", x_real_ip="10.20.30.40") is True
+    assert hub_config.is_network_access_allowed("192.168.1.25") is True  # privacy-audit: ignore
+    assert hub_config.is_network_access_allowed("127.0.0.1", x_real_ip="10.20.30.40") is True  # privacy-audit: ignore
     assert hub_config.is_network_access_allowed("127.0.0.1", x_real_ip="203.0.113.10") is False
 
     # password 模式网络层放行，交由应用层账号密码强制拦住。

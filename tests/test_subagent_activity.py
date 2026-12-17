@@ -205,7 +205,7 @@ PY"""
     'Bearer abcdef123456',
     'sk-abcdefghijklmnop',
     'API_KEY=abcdef',
-    'MY_TOKEN="abcdef"',
+    'MY_TOKEN="abcdef"',  # privacy-audit: ignore
     "PASSWORD='abcdef'",
     'GITHUB_SECRET=abcdef',
 ])

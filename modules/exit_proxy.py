@@ -4,6 +4,7 @@ from .swr import Snapshot
 import asyncio
 import base64
 import ipaddress
+import socket
 import struct
 import time
 from typing import Any
@@ -26,6 +27,74 @@ class ExitTunnelError(RuntimeError):
 
 class _TransientTunnelHandshakeError(ExitTunnelError):
     """Raised when local SOCKS5 port refuses or drops before target connect (safe to retry once)."""
+
+
+# 美区 DNS 对 codebuddy.ai 常下发黑洞地址 0.0.0.1，导致经美区 SOCKS5 远端解析超时 502；
+# 命中以下后缀时先在本机（新加坡）动态解析有效公网 IPv4，再以 IPv4 经目标出口建连（不改变出口 IP）。
+_LOCAL_RESOLVE_SOCKS5_SUFFIXES: tuple[str, ...] = ("codebuddy.ai", "workbuddy.ai")
+_LOCAL_RESOLVE_FALLBACK_HOST: str = "www.workbuddy.ai"
+_LOCAL_DNS_TTL_SEC: float = 60.0
+_LOCAL_DNS_STALE_SEC: float = 600.0
+_LOCAL_DNS_CACHE: dict[str, tuple[str, float]] = {}
+
+
+def _should_local_resolve_for_socks5(host: str) -> bool:
+    """判断域名是否需要在本机预解析有效公网 IPv4 再交由 SOCKS5 隧道建连。"""
+    clean = str(host or "").strip().strip("[]").rstrip(".").lower()
+    if not clean:
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return False
+    except ValueError:
+        pass
+    return any(clean == suffix or clean.endswith(f".{suffix}") for suffix in _LOCAL_RESOLVE_SOCKS5_SUFFIXES)
+
+
+async def _resolve_public_ipv4(host: str, port: int, timeout: float = 3.0) -> str | None:
+    """使用本机异步 DNS 解析并筛选有效公网 IPv4，自动剔除 0.0.0.1 等黑洞或私网地址。"""
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, int(port), family=socket.AF_INET, type=socket.SOCK_STREAM),
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        candidate = str(sockaddr[0]).strip()
+        try:
+            ip_obj = ipaddress.IPv4Address(candidate)
+        except ValueError:
+            continue
+        if ip_obj.is_global:
+            return candidate
+    return None
+
+
+async def _resolve_socks5_target_host(target_host: str, target_port: int) -> str:
+    """对易受美区 DNS 黑洞影响的域名执行本机代解析，拿不到有效公网 IP 时安全回退原域名。"""
+    if not _should_local_resolve_for_socks5(target_host):
+        return target_host
+    key = str(target_host or "").strip().strip("[]").rstrip(".").lower()
+    now = time.monotonic()
+    cached = _LOCAL_DNS_CACHE.get(key)
+    if cached and (now - cached[1]) < _LOCAL_DNS_TTL_SEC:
+        return cached[0]
+
+    resolved = await _resolve_public_ipv4(key, target_port)
+    if not resolved and (key == "codebuddy.ai" or key.endswith(".codebuddy.ai")):
+        # 极端情况下本机 DNS 也短暂返回 0.0.0.1 时，回退查询同 EdgeOne 栈的 www.workbuddy.ai
+        resolved = await _resolve_public_ipv4(_LOCAL_RESOLVE_FALLBACK_HOST, target_port)
+    if resolved:
+        _LOCAL_DNS_CACHE[key] = (resolved, now)
+        return resolved
+    if cached and (now - cached[1]) < _LOCAL_DNS_STALE_SEC:
+        return cached[0]
+    return target_host
 
 
 async def _open_socks5_stream_once(
@@ -325,10 +394,11 @@ class LocalExitProxyRouter:
                 raise ExitTunnelError(f"直连目标失败 {target_host}:{target_port}: {exc}") from exc
         if mode == "socks5":
             upstream_host, upstream_port = _upstream_endpoint(spec, exit_id)
+            socks_target = await _resolve_socks5_target_host(target_host, target_port)
             return await open_socks5_stream(
                 upstream_host,
                 upstream_port,
-                target_host,
+                socks_target,
                 target_port,
                 timeout=12.0,
             )
@@ -380,7 +450,7 @@ class LocalExitProxyRouter:
             if not exit_id:
                 client_writer.write(
                     b"HTTP/1.1 407 Proxy Authentication Required\r\n"
-                    b"Proxy-Authenticate: Basic realm=\"TailAIHub\"\r\n"
+                    b"Proxy-Authenticate: Basic realm=\"CrewDeckHub\"\r\n"
                     b"Connection: close\r\n\r\n"
                 )
                 await client_writer.drain()

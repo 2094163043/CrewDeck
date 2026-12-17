@@ -179,7 +179,7 @@ pub fn run() {
             bridge::tailai_pc_bridge_stop,
         ])
         .build(tauri::generate_context!())
-        .expect("TailAI 桌面端构建失败")
+        .expect("CrewDeck 桌面端构建失败")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 local_hub::cleanup(app_handle);

@@ -27,19 +27,18 @@ def test_engine_spec_fields():
     spec = ENGINE_SPECS['deepseek']
     assert spec['name'] == 'DeepSeek Harness'
     assert spec['vendor'] == 'DeepSeek Harness CLI (dsh)'
-    assert spec['binary'] == '/usr/local/bin/dsh'
+    assert Path(spec['binary']).name == 'dsh'
     assert spec['default_exit'] == 'direct'
-    assert Path(spec['login_cmd']) == Path(ENGINE_SPECS['deepseek']['login_cmd']).resolve()
-    assert Path(spec['login_cmd']).name == 'dsh-auth'
+    assert spec['login_cmd'] == 'dsh-auth'
     ids = [row['id'] for row in spec['preset_models']]
     assert ids == ['', 'deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-chat', 'deepseek-reasoner']
     assert spec['efforts'] == ['', 'low', 'medium', 'high']
 
 
-def test_cli_discovery_has_eleven_core_engines():
-    """内置目录扩为 11 个核心引擎，deepseek 以 ACP 协议登记。"""
+def test_cli_discovery_has_twelve_core_engines():
+    """内置目录包含 12 个核心引擎，deepseek 以 ACP 协议登记。"""
     core = [row for row in cli_discovery.CLI_CATALOG if row['tier'] == 'core']
-    assert len(core) == 11
+    assert len(core) == 12
     row = next(item for item in core if item['id'] == 'deepseek')
     assert row['name'] == 'DeepSeek Harness'
     assert row['binaries'] == ['dsh']
@@ -66,7 +65,8 @@ def test_engine_accounts_isolates_dsh_home(tmp_path, monkeypatch):
 
 def test_pty_whitelist_allows_only_dsh_auth_commands():
     """PTY 登录白名单只放行 dsh 专用脚本与只读诊断命令。"""
-    assert pty_manager.valid_embedded_login('deepseek', ENGINE_SPECS['deepseek']['login_cmd'])
+    assert pty_manager.valid_embedded_login('deepseek', 'dsh-auth')
+    assert pty_manager.valid_embedded_login('deepseek', str(Path(pty_manager.APP_ROOT) / 'bin' / 'dsh-auth'))
     assert pty_manager.valid_embedded_login('deepseek', 'dsh --version')
     assert pty_manager.valid_embedded_login('deepseek', 'dsh web --no-open')
     assert not pty_manager.valid_embedded_login('deepseek', 'bash -i')
@@ -80,9 +80,12 @@ def test_slash_commands_declare_deepseek():
     assert '.agents/skills' in slash_commands.LAYOUT['deepseek'][1]
 
 
-def test_usage_core_deepseek_status_card(monkeypatch):
+def test_usage_core_deepseek_status_card(tmp_path, monkeypatch):
     """配额状态卡对 deepseek 返回安装态与凭据配置态，默认窗口为 128K。"""
-    monkeypatch.setattr(QuotaInspector, '_engine_installed', lambda self, engine: True)
+    binary = tmp_path / 'dsh'
+    binary.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    binary.chmod(0o755)
+    monkeypatch.setitem(ENGINE_SPECS['deepseek'], 'binary', str(binary))
     inspector = QuotaInspector(LocalExitProxyRouter(host='127.0.0.1', port=0), _FakeDB())
     card = inspector._local_card('deepseek')
     assert card['engine'] == 'deepseek'
@@ -111,7 +114,8 @@ def test_subagent_alias_and_command_construction():
 
     plan_cmd, plan_stdin = build_cli_command('deepseek', '分析仓库', '/tmp', permission_mode='plan')
     assert plan_stdin is None
-    assert plan_cmd[:4] == ['/usr/local/bin/dsh', '--profile', 'headless', '--json']
+    assert plan_cmd[0] == ENGINE_SPECS['deepseek']['binary']
+    assert plan_cmd[1:4] == ['--profile', 'headless', '--json']
     assert plan_cmd[4:6] == ['--permission-mode', 'read-only']
     assert plan_cmd[-1] == '分析仓库'
 

@@ -10,7 +10,7 @@ on:
       tag:
         description: 发布标签
         type: string
-        default: 'v1.2.1'
+        default: 'v1.3.0'
       publish:
         description: 发布 GitHub Release
         type: boolean
@@ -131,6 +131,10 @@ jobs:
         run: |
           set -euo pipefail
           engine="clients/desktop/hub-engine/tailai-hub-engine"
+          for module in account_concurrency account_keys acp_runtime pc_file_routes; do
+            test -s "clients/desktop/hub-engine/_internal/modules/${module}.py"
+          done
+          test -s clients/desktop/hub-engine/_internal/static/src/15_pc_local_files.js
           if [ "${{ runner.os }}" = "Windows" ]; then
             engine="${engine}.exe"
             python - <<'PY'
@@ -263,6 +267,8 @@ jobs:
             test -n "$app"
             test -d "$app/Contents/Resources/hub-engine/_internal"
             test -s "$app/Contents/Resources/hub-engine/tailai-hub-engine"
+            test -s "$app/Contents/Resources/pc_agent_file_addon.py"
+            test -s "$app/Contents/Resources/tailai_pc_agent.py"
             echo 'macOS 打包资源层级校验通过'
           elif [ "${{ runner.os }}" = "Linux" ]; then
             deb=$(find "$BUNDLE_DIR/deb" -maxdepth 1 -type f -name '*.deb' -print -quit)
@@ -270,13 +276,17 @@ jobs:
             listing=$(dpkg-deb -c "$deb")
             printf '%s\n' "$listing" | grep -E 'hub-engine/_internal/'
             printf '%s\n' "$listing" | grep -E 'hub-engine/tailai-hub-engine$'
+            printf '%s\n' "$listing" | grep -E '/pc_agent_file_addon\.py$'
+            printf '%s\n' "$listing" | grep -E '/tailai_pc_agent\.py$'
             echo 'Linux 打包资源层级校验通过'
           else
             test -s clients/desktop/hub-engine/tailai-hub-engine.exe
             test -d clients/desktop/hub-engine/_internal
             test -n "$(find clients/desktop/hub-engine/_internal -type f -print -quit)"
-            nsis=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -type f \( -name '*.exe' -o -name '*.nsis.zip' \) -print -quit)
+            nsis=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -type f -name '*.exe' -print -quit)
             test -n "$nsis"
+            7z l "$nsis" | grep -E 'pc_agent_file_addon\.py$'
+            7z l "$nsis" | grep -E 'tailai_pc_agent\.py$'
             echo 'Windows NSIS 产物与源资源层级校验通过'
           fi
       - name: 收集产物到平坦目录

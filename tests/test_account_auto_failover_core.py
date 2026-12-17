@@ -71,7 +71,7 @@ def build_app(db):
 
 def build_client(db):
     # 测试客户端模拟 Tailscale 内网来源，绕过仅限内网的访问守卫。
-    return TestClient(build_app(db), headers={'X-Real-IP': "100." + "64.0.9"},
+    return TestClient(build_app(db), headers={'X-Real-IP': '100.64.0.0'},
                       client=('127.0.0.1', 50001))
 
 
@@ -257,8 +257,10 @@ def test_agy_model_bucket_selection(db):
 
 def test_workbuddy_credits_selection(db):
     ids = [A1, A2, A3]
-    set_accounts(db, 'workbuddy', [{'id': ident, 'name': ident[:4]} for ident in ids], A1)
-    bind_accounts(db, 'workbuddy', ids)
+    # 故障转移同站 fail-closed：显式中国站账号且不绑定异构网关，验证同站积分择优。
+    set_accounts(db, 'workbuddy', [{'id': ident, 'name': ident[:4], 'site': 'China'} for ident in ids], A1)
+    for ident in ids:
+        login_workbuddy(ident, 'China')
 
     class Inspector:
         async def inspect_engine_accounts(self, engine, *, force=False, live_agy=False):
@@ -269,7 +271,7 @@ def test_workbuddy_credits_selection(db):
             ]
 
     picked = asyncio.run(af.select_failover_account(
-        db, 'workbuddy', 'default', 'deepseek-v4.1-flash', quota_inspector=Inspector()))
+        db, 'workbuddy', A1, 'deepseek-v4.1-flash', quota_inspector=Inspector()))
     assert picked and picked['account_id'] == A3
     assert picked['score'] == 100.0
 

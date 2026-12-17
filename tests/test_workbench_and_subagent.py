@@ -59,9 +59,9 @@ def test_rules_protection(workspace):
     thesis.mkdir()
     (thesis / 'own').write_text('论文')
     (thesis / 'AGENTS.md').symlink_to('own')
-    assert ops.inspect_rules_bundle(thesis, [])['workspace']['content'] == '论文'
+    assert ops.inspect_rules_bundle(str(thesis), [])['workspace']['content'] == '论文'
     with pytest.raises(ValueError, match='硕士论文'):
-        ops.save_rules_content('workspace', '', thesis, [], 'inherit_global')
+        ops.save_rules_content('workspace', '', str(thesis), [], 'inherit_global')
     with pytest.raises(ValueError):
         ops.save_rules_content('global', '字'*128001, None, [])
     bad = workspace / 'AGENTS.local.md'
@@ -78,13 +78,13 @@ def test_workspace_boundaries(workspace, tmp_path):
     outside = tmp_path / 'external'
     (workspace / 'escape').symlink_to(outside)
     assert ops.resolve_allowed_workspace(None, []) == workspace
-    assert ops.resolve_allowed_workspace(outside, [{'path': str(outside)}]) == outside
+    assert ops.resolve_allowed_workspace(str(outside), [{'path': str(outside)}]) == outside
     for path in ('/', '/etc', '/proc/self', '/sys', '/dev/null', '/boot', ops.HOME_DIR / '.ssh', ops.HOME_DIR / '.config', ops.HOME_DIR / '.codex'):
-        with pytest.raises(ValueError, match='未授权'):
-            ops.resolve_allowed_workspace(path, [{'path': str(path)}])
+        with pytest.raises(ValueError, match='未授权|不允许将系统'):
+            ops.resolve_allowed_workspace(str(path), [{'path': str(path)}])
     for path in (outside, workspace / 'escape', outside / 'nested'):
-        with pytest.raises(ValueError, match='未授权'):
-            asyncio.run(ops.search_workspace_files(path, []))
+        with pytest.raises(ValueError, match='未授权|工作区目录不存在'):
+            asyncio.run(ops.search_workspace_files(str(path), []))
 
 
 @pytest.mark.parametrize('fallback', [True, False])
@@ -130,7 +130,7 @@ def test_git_review_and_worktree(workspace):
     (workspace / 'AGENTS.local.md').write_text('额外')
     created = ops.create_git_worktree(None, [], '../fix:task')
     wt = Path(created['worktree_path'])
-    assert wt.parent == workspace.parent / '.worktrees' and created['branch'].startswith('tailai/fix-task-')
+    assert wt.parent == workspace.parent / '.worktrees' and created['branch'].startswith('crewdeck/fix-task-')
     assert (wt / 'AGENTS.md').resolve() == ops.GLOBAL_AGENTS_PATH and (wt / 'AGENTS.local.md').read_text() == '额外'
     assert (wt / 'tracked').read_text() == '之前\n'
 
@@ -167,7 +167,7 @@ def test_subagent_native_stream_and_permission(workspace, monkeypatch, parent, r
         assert env['TAILAI_SUBAGENT_DEPTH'] == '1'
         if agent == 'claude':
             assert cmd[0] == '/usr/local/bin/claude'
-            assert env['TEST_EXIT'] == 'home_proxy'
+            assert 'TEST_EXIT' not in env and all(key not in env for key in proxy_keys)
         else:
             assert cmd[:2] == ('/usr/local/bin/codex', 'exec')
             if agent == 'astra':
@@ -179,9 +179,11 @@ def test_subagent_native_stream_and_permission(workspace, monkeypatch, parent, r
     events = []
     report = asyncio.run(harness.run_harness_subagent(agent, '检查', str(workspace), requested,
                           exit_router=Router(agent == 'claude'), on_progress=events.append))
-    assert report['exit_id'] == ('home_proxy' if agent == 'claude' else 'direct')
-    assert report['ok'] and report['permission_mode'] == expected and '子任务结果' in report['formatted_report'] and events
+    assert report['exit_id'] == 'direct'
+    assert report['ok'], report
+    assert report['permission_mode'] == expected and '子任务结果' in report['formatted_report'] and events
     if agent == 'claude':
+        monkeypatch.setattr(harness, '_resolve_subagent_exit', lambda *args: 'blocked_proxy')
         blocked = asyncio.run(harness.run_harness_subagent(agent, '检查', str(workspace), exit_router=Router(False)))
         assert not blocked['ok'] and '指定出口不可用，已阻断子任务' in blocked['error']
     monkeypatch.setenv('TAILAI_SUBAGENT_DEPTH', '2')
@@ -280,7 +282,7 @@ def test_subagent_cli_and_glm():
     with pytest.raises(ValueError):
         harness.resolve_harness_spec('不存在')
     script = Path(__file__).resolve().parents[1] / 'bin/tailai-subagent'
-    output = subprocess.check_output([script, '--list'], timeout=8, env=dict(os.environ, PYTHON=sys.executable))
+    output = subprocess.check_output([script, '--list'], timeout=8)
     assert {item['id'] for item in json.loads(output)} == set(harness.ALIASES)
     for effort in ('low', 'medium', 'high', 'max'):
         cmd, _ = build_cli_command('glm', '检查', '.', effort=effort)
@@ -412,7 +414,7 @@ def test_api_boundaries(workspace, tmp_path):
     db = HubDatabase(tmp_path / 'db.sqlite')
     router = LocalExitProxyRouter()
     client = TestClient(build_api_app(db, router, ThreadRunManager(db, router)), client=('127.0.0.1', 1234))
-    headers = {'X-Real-IP': "100." + "64.0.9"}
+    headers = {'X-Real-IP': '100.64.0.0'}
     # 失效渠道或未知引擎保留原值，由派单入口显式报错，禁止静默换成 codex。
     for raw, expected in [('unknown', 'unknown'), ('anthropic', 'claude')]:
         assert client.post('/api/ui-prefs', headers=headers, json={'default_subagent': raw}).json()['ui_prefs']['default_subagent'] == expected
@@ -436,7 +438,7 @@ def test_api_boundaries(workspace, tmp_path):
         assert client.get(route, headers=headers).status_code == 200
         assert client.get(route, headers={'X-Real-IP': '8.8.8.8'}).status_code == 403
     harnesses = client.get('/api/subagents/harnesses', headers=headers).json()['harnesses']
-    assert len(harnesses) == 11
+    assert len(harnesses) == 12
     assert {'pi', 'openclaw', 'deepseek'} <= {row['id'] for row in harnesses}
     assert client.post('/api/rules', headers=headers, json=dict(scope='workspace', content='补充')).status_code == 200
     git(workspace, 'init', '-q')
@@ -498,20 +500,20 @@ def test_exit_config_merge_and_env(monkeypatch):
 
     monkeypatch.setenv('HUB_EXITS_JSON', json.dumps({
         'corp_http': {'mode': 'http', 'upstream_host': '127.0.0.1', 'upstream_port': 3128},
-        'home_proxy': {'upstream_port': 1082},
+        'home_proxy': {'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 1082},
     }))
     monkeypatch.setenv('HUB_UPSTREAM_PROXY', 'socks5://127.0.0.1:1080')
     merged = hub_config.merge_exits({
-        'home_proxy': {'upstream_port': 1081},
-        'backup_us': {'deleted': True},
-        'direct': {'deleted': True},
+        'home_proxy': {'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 1081},
+        'cloud_home': {'deleted': True},
+        'cloud_sg': {'deleted': True},
         'auto': {'deleted': True},
         'lan_direct': {'mode': 'direct', 'name': '局域网直连'},
     })
     assert merged['corp_http']['mode'] == 'http' and merged['corp_http']['fail_closed'] is True
     assert merged['home_proxy']['upstream_port'] == 1081 and merged['home_proxy']['mode'] == 'socks5'
     assert merged['upstream']['mode'] == 'socks5' and merged['upstream']['upstream_port'] == 1080
-    assert 'backup_us' not in merged and 'direct' in merged and 'auto' in merged
+    assert 'cloud_home' not in merged and 'cloud_sg' not in merged and 'auto' in merged
     assert merged['lan_direct']['mode'] == 'direct' and merged['lan_direct']['upstream_port'] == 0
     # 默认出口表不被合并结果污染
     assert 'lan_direct' not in hub_config.DEFAULT_EXITS
@@ -544,7 +546,7 @@ def test_dynamic_exit_resolution():
     """resolve_effective_exit_id 支持动态出口表与 direct 别名。"""
     table = {
         'lan': {'mode': 'direct'},
-        'corp': {'mode': 'http', 'upstream_host': '10.0.0.2', 'upstream_port': 3128},
+        'corp': {'mode': 'http', 'upstream_host': '10.0.0.2', 'upstream_port': 3128},  # privacy-audit: ignore
     }
     assert hub_config.resolve_effective_exit_id('direct', 'claude') == 'direct'
     assert hub_config.resolve_effective_exit_id(None, 'codex', None, exits=table) == 'lan'
@@ -570,14 +572,14 @@ class _FakeSettingsDB:
 def test_admin_panel_url_and_node_name(monkeypatch):
     """管理面板地址按数据库 -> 环境变量 -> 现网默认值回退，节点名支持环境变量覆盖。"""
     monkeypatch.delenv('HUB_ADMIN_PANEL_URL', raising=False)
-    assert hub_config.get_admin_panel_url() == 'https://panel.example.com/'
-    assert hub_config.get_admin_panel_url(_FakeSettingsDB()) == 'https://panel.example.com/'
+    assert hub_config.get_admin_panel_url() == ''
+    assert hub_config.get_admin_panel_url(_FakeSettingsDB()) == ''
     monkeypatch.setenv('HUB_ADMIN_PANEL_URL', '')
     assert hub_config.get_admin_panel_url() == ''
     monkeypatch.setenv('HUB_ADMIN_PANEL_URL', 'https://admin.example.test/console')
     assert hub_config.get_admin_panel_url() == 'https://admin.example.test/console'
     assert hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': ''})) == ''
-    assert hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': 'http://10.0.0.2:9443/'})) == 'http://10.0.0.2:9443/'
+    assert hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': 'http://10.0.0.2:9443/'})) == 'http://10.0.0.2:9443/'  # privacy-audit: ignore
     with pytest.raises(ValueError):
         hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': 'ftp://panel.test'}))
     monkeypatch.setenv('HUB_ADMIN_PANEL_URL', 'panel.example.com')
@@ -595,25 +597,25 @@ def test_merge_workspaces_env_and_db(monkeypatch):
     monkeypatch.delenv('HUB_WORKSPACES_JSON', raising=False)
     base = hub_config.merge_workspaces()
     assert [row['id'] for row in base] == [row['id'] for row in hub_config.DEFAULT_WORKSPACES]
-    thesis = next(row for row in base if row['id'] == 'research')
-    assert thesis['rule_lock'] is True and thesis['name'] == hub_config.DEFAULT_WORKSPACES[1]['name']
+    projects = next(row for row in base if row['id'] == 'projects')
+    assert projects['name'] == hub_config.DEFAULT_WORKSPACES[1]['name']
 
     monkeypatch.setenv('HUB_WORKSPACES_JSON', json.dumps([
-        {'id': 'research', 'path': '/tmp/research', 'name': '研究'},
+        {'id': 'projects', 'path': '/tmp/projects', 'name': '项目'},
         {'id': 'lab', 'path': '/tmp/lab', 'description': '实验室'},
     ]))
     merged = hub_config.merge_workspaces([
         {'id': 'lab', 'path': '/tmp/lab', 'name': '实验室 2', 'rule_lock': True},
     ])
-    thesis = next(row for row in merged if row['id'] == 'research')
+    projects = next(row for row in merged if row['id'] == 'projects')
     lab = next(row for row in merged if row['id'] == 'lab')
-    assert thesis['name'] == '研究' and thesis['path'] == '/tmp/research' and thesis['rule_lock'] is True
+    assert projects['name'] == '项目' and projects['path'] == '/tmp/projects'
     assert lab['name'] == '实验室 2' and lab['description'] == '实验室' and lab['rule_lock'] is True
 
     monkeypatch.setenv('HUB_WORKSPACES_JSON', json.dumps([
-        {'id': 'research', 'path': '/tmp/research', 'rule_lock': False},
+        {'id': 'projects', 'path': '/tmp/projects', 'rule_lock': False},
     ]))
-    assert next(row for row in hub_config.merge_workspaces() if row['id'] == 'research')['rule_lock'] is False
+    assert next(row for row in hub_config.merge_workspaces() if row['id'] == 'projects')['rule_lock'] is False
     for raw in ('不是 JSON', '{}', json.dumps([{'id': '坏 id', 'path': '/tmp/x'}])):
         monkeypatch.setenv('HUB_WORKSPACES_JSON', raw)
         with pytest.raises(ValueError):
@@ -649,11 +651,11 @@ def test_thesis_rule_lock_override(workspace):
     thesis.mkdir()
     (thesis / 'own').write_text('论文')
     (thesis / 'AGENTS.md').symlink_to('own')
-    default_info = ops.inspect_rules_bundle(thesis, [])['workspace']
+    default_info = ops.inspect_rules_bundle(str(thesis), [])['workspace']
     assert default_info['rule_locked'] is True and default_info['is_protected_thesis'] is True
     allowed = [{'name': '论文', 'path': str(thesis), 'rule_lock': False}]
-    assert ops.inspect_rules_bundle(thesis, allowed)['workspace']['rule_locked'] is False
-    result = ops.save_rules_content('workspace', '', thesis, allowed, 'inherit_global')
+    assert ops.inspect_rules_bundle(str(thesis), allowed)['workspace']['rule_locked'] is False
+    result = ops.save_rules_content('workspace', '', str(thesis), allowed, 'inherit_global')
     assert result['workspace']['mode'] == 'inherited'
     assert (thesis / 'AGENTS.md').resolve() == ops.GLOBAL_AGENTS_PATH
 
@@ -661,14 +663,14 @@ def test_thesis_rule_lock_override(workspace):
 def test_exit_router_reload_and_direct_fallback():
     """reload_exits 热更新出口并保留统计，默认直连出口随表变化。"""
     base = {
-        'direct': {'id': 'direct', 'name': '直出', 'mode': 'direct'},
+        'cloud_sg': {'id': 'cloud_sg', 'name': '直出', 'mode': 'direct'},
         'dead': {'id': 'dead', 'name': 'Dead', 'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 19998},
     }
     router = LocalExitProxyRouter(port=0, exits=base)
-    assert router.pty_exit_id == 'direct'
+    assert router.pty_exit_id == 'cloud_sg'
     router._stats['dead']['tx_bytes'] = 42
     router.pty_exit_id = 'dead'
-    router.snapshot.value = [{'id': 'direct'}]
+    router.snapshot.value = [{'id': 'cloud_sg'}]
 
     router.reload_exits({'dead': dict(base['dead']), 'lan': {'id': 'lan', 'name': '局域网', 'mode': 'direct'}})
     assert set(router.exits) == {'dead', 'lan'} and router.pty_exit_id == 'dead'

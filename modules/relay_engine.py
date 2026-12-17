@@ -24,6 +24,7 @@ from typing import Any
 from . import config
 from . import interactive_questions
 from .agy_quota_probe import resolve_safe_model_choice
+from .attachments import UPLOAD_FOLDER_RE, validate_existing_attachments
 
 # 会话终态集合：threads.last_status 落到其中之一即视为该上游已结束。
 # 'idle' 表示从未运行过，不参与补漏登记。
@@ -554,6 +555,8 @@ class ThreadRelayService:
         self._poll_task: asyncio.Task[None] | None = None
         # 入队成功但终态写库失败时的进程内兜底，阻止本实例后续 tick 重发。
         self._completed_relay_ids: set[str] = set()
+        # 同一条接力从领取到 enqueue_turn 完成前只允许一个协程派发，覆盖回调与巡检并发。
+        self._dispatching_relay_ids: set[str] = set()
 
     # ---------------- 生命周期 ----------------
 
@@ -896,6 +899,19 @@ class ThreadRelayService:
             return claimed
 
     async def _execute_relay(self, relay: dict, *, force: bool = False) -> dict:
+        """进程内按 relay_id 互斥派发，并在成功或异常后可靠释放标记。"""
+        rid = str((relay if isinstance(relay, dict) else {}).get('id') or '').strip()
+        if not rid:
+            return {'triggered': False, 'reason': 'missing_relay'}
+        if rid in self._dispatching_relay_ids:
+            return {'triggered': False, 'reason': 'lease_busy'}
+        self._dispatching_relay_ids.add(rid)
+        try:
+            return await self._execute_relay_once(relay, force=force)
+        finally:
+            self._dispatching_relay_ids.discard(rid)
+
+    async def _execute_relay_once(self, relay: dict, *, force: bool = False) -> dict:
         """触发单条接力规则：组装交接包并按目标会话偏好唤醒下游。
 
         所有触发均先原子领取租约；force 仅放宽上游必须结束的条件，并允许
@@ -945,6 +961,10 @@ class ThreadRelayService:
             target = self.db.get_thread(target_id) or {}
         except Exception:
             target = {}
+        # 归一化目标会话执行模式，仅接受三种合法值，历史脏值回落读写执行。
+        permission_mode = str(target.get('permission_mode') or '').strip().lower()
+        if permission_mode not in ('auto', 'plan', 'delegate'):
+            permission_mode = 'auto'
         # 归一化目标会话的账号锁：自动模式忽略残留账号，未知模式不强行指定账号。
         preferred_account_mode = str(target.get('preferred_account_mode') or '').strip().lower()
         preferred_account = str(target.get('preferred_account') or '').strip()
@@ -974,15 +994,57 @@ class ThreadRelayService:
                 logging.exception('接力目标模型回写失败 (target_id=%s)', target_id)
         try:
             handoff = build_handoff_context(self.db, relay)
-            # 真实运行器与支持扩展参数的替身显式接收账号策略；精简旧签名 mock 保持兼容。
+            # 真实运行器与支持扩展参数的替身显式接收账号策略及会话子代理覆盖；
+            # 参数名严格对齐 cli_runners.ThreadRunManager.enqueue_turn，旧精简签名保持兼容。
             account_options = {}
+            workspace_dir = str(target.get('workspace_dir') or '') or None
+            # 接力附件逐项校验：个别文件缺失仅记 warning，不阻塞其余附件与整个触发。
+            valid_attachments: list[dict] = []
+            for item in relay.get('attachments') or []:
+                try:
+                    valid_attachments.extend(validate_existing_attachments(
+                        workspace_dir or '', [item], touch=False))
+                except (ValueError, OSError, TypeError):
+                    logging.warning(
+                        '接力附件文件缺失或无效，已跳过 (relay_id=%s target_id=%s rel_path=%s)',
+                        rid, target_id, item.get('rel_path') if isinstance(item, dict) else '')
             try:
                 parameters = list(inspect.signature(self.runner.enqueue_turn).parameters.values())
                 parameter_names = {p.name for p in parameters}
-                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters) or {
-                    'account_mode', 'account'
-                } <= parameter_names:
+                accepts_options = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters)
+                if accepts_options or {'account_mode', 'account'} <= parameter_names:
                     account_options = {'account_mode': account_mode, 'account': account}
+                if valid_attachments and (accepts_options or 'attachments' in parameter_names):
+                    account_options['attachments'] = valid_attachments
+                    if accepts_options or 'attachment_folders' in parameter_names:
+                        folders: list[str] = []
+                        root = (Path(workspace_dir) / '.tailai_uploads').resolve() if workspace_dir else None
+                        for item in valid_attachments:
+                            rel_path = str(item.get('rel_path') or '').replace('\\', '/')
+                            folder_name = rel_path.split('/', 1)[0]
+                            if root is not None and UPLOAD_FOLDER_RE.match(folder_name):
+                                folder = str(root / folder_name)
+                                if folder not in folders:
+                                    folders.append(folder)
+                        if folders:
+                            account_options['attachment_folders'] = folders
+                override = target.get('subagent_override')
+                if isinstance(override, dict):
+                    subagent_options = {
+                        'default_subagent': override.get('harness', ''),
+                        'default_subagent_model': override.get('model', ''),
+                        'default_subagent_effort': override.get('effort', ''),
+                        'default_subagent_account': override.get('account', ''),
+                        'default_subagent_account_locked': override.get('account_locked'),
+                    }
+                    # 无锁定字段的旧覆盖不显式传 None，交由运行链路按锁定表判断；
+                    # 无 **kwargs 时逐项筛选签名支持的参数，避免部分签名丢失全部覆盖。
+                    subagent_options = {key: value for key, value in subagent_options.items()
+                                        if value is not None}
+                    if not accepts_options:
+                        subagent_options = {key: value for key, value in subagent_options.items()
+                                            if key in parameter_names}
+                    account_options.update(subagent_options)
             except (TypeError, ValueError):
                 # 无法探测签名的历史替身按旧方式调用，避免引入额外异常。
                 pass
@@ -993,8 +1055,8 @@ class ThreadRelayService:
                 model=safe_model,
                 effort=safe_effort,
                 exit_choice=str(target.get('preferred_exit') or 'auto'),
-                permission_mode=str(target.get('permission_mode') or 'auto'),
-                workspace_dir=str(target.get('workspace_dir') or '') or None,
+                permission_mode=permission_mode,
+                workspace_dir=workspace_dir,
                 **account_options,
             )
         except Exception as exc:

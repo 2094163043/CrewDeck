@@ -94,11 +94,42 @@ class BuildHubSidecarTests(unittest.TestCase):
             self.assertEqual(command[collect_data_index + 1], "tzdata")
             self.assertIn("tzdata", sidecar.HIDDEN_IMPORTS)
             self.assertIn("socksio", sidecar.HIDDEN_IMPORTS)
-            for module in sidecar.HIDDEN_IMPORTS:
-                self.assertIn(module, command)
+            self.assertIn("cryptography.hazmat.primitives.asymmetric.utils", sidecar.HIDDEN_IMPORTS)
+            for module in sidecar.RELEASE_BACKEND_MODULES:
+                hidden_name = "modules." + module
+                self.assertIn(hidden_name, command)
+                self.assertEqual(command[command.index(hidden_name) - 1], "--hidden-import")
             self.assertTrue(any(str(hub / "app.py") in item for item in command))
             self.assertTrue(any(str(hub / "modules") in item for item in command))
             self.assertTrue(any(str(hub / "static") in item for item in command))
+
+    def test_validate_source_contract_requires_release_backend_modules(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary)
+            (hub / "modules").mkdir()
+            (hub / "static/src").mkdir(parents=True)
+            (hub / "app.py").write_text("", encoding="utf-8")
+            (hub / "static/src/15_pc_local_files.js").write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(FileNotFoundError, "account_concurrency"):
+                sidecar.validate_source_contract(hub)
+            for name in sidecar.RELEASE_BACKEND_MODULES:
+                (hub / "modules" / (name + ".py")).write_text("", encoding="utf-8")
+            sidecar.validate_source_contract(hub)
+
+    def test_validate_engine_resources_requires_release_payload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / sidecar.executable_name()
+            binary.write_bytes(b"engine")
+            internal = root / "_internal"
+            (internal / "static/src").mkdir(parents=True)
+            (internal / "modules").mkdir()
+            (internal / "static/src/15_pc_local_files.js").write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "account_concurrency"):
+                sidecar.validate_engine_resources(binary)
+            for name in sidecar.RELEASE_BACKEND_MODULES:
+                (internal / "modules" / (name + ".py")).write_text("", encoding="utf-8")
+            sidecar.validate_engine_resources(binary)
 
     def test_smoke_endpoints_preserve_cookie_and_validate_frontend(self):
         with running_smoke_server() as base_url:

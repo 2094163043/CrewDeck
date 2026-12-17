@@ -77,13 +77,219 @@ def _is_site_host(host, site):
     return any(host == marker or host.endswith('.' + marker) for marker in markers)
 
 
+def _normalize_model_id(value):
+    """归一化模型 ID：忽略大小写、空白、厂商前缀与下划线差异。"""
+    text = str(value or '').strip().lower()
+    if not text:
+        return ''
+    if '/' in text:
+        text = text.rsplit('/', 1)[-1].strip()
+    return re.sub(r'[\s_]+', '-', text).strip('-')
+
+
+def _model_aliases(row):
+    """提取模型行中的别名列表（兼容字符串与列表写法）。"""
+    if not isinstance(row, dict):
+        return []
+    raw = row.get('aliases', row.get('alias'))
+    if isinstance(raw, str):
+        items = re.split(r'[,;\s]+', raw)
+    elif isinstance(raw, (list, tuple)):
+        items = raw
+    else:
+        return []
+    return [str(item).strip() for item in items if isinstance(item, str) and str(item).strip()]
+
+
+def _rate_number(value):
+    """解析常见倍率写法，无法识别时返回 None。
+
+    兼容纯数字、x0.5 credits、x0.00、0x、0 credits、带括号说明与大小写差异。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) and num >= 0 else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower().replace('×', 'x')
+    if not text:
+        return None
+    # 去掉中英文括号内的说明文字（如「x0.5 credits (限时5折)」）。
+    text = re.sub(r'[（(][^）)]*[）)]', ' ', text)
+    text = re.sub(r'\s+', ' ', text).strip().strip('，,;；。')
+    if not text:
+        return None
+    if text in ('free', '限免', '限时免费', '免费', '0x限免', '0x 限免'):
+        return 0.0
+    if text.endswith('%'):
+        try:
+            pct = float(text[:-1].strip())
+        except ValueError:
+            return None
+        return pct / 100.0 if math.isfinite(pct) and pct >= 0 else None
+    fold = re.fullmatch(r'(\d+(?:\.\d+)?)\s*折(?:\s*.*)?', text)
+    if fold:
+        num = float(fold.group(1)) / 10.0
+        return num if math.isfinite(num) and num >= 0 else None
+    # 允许数字后带 credits/credit 及任意后缀说明（如「x0.5 credits 限时5折」）。
+    match = re.fullmatch(
+        r'(?:x\s*)?(\d+(?:\.\d+)?)\s*(?:x)?\s*(?:credits?)?'
+        r'(?:\s*[，,;；:：/·|\-]?\s*.*)?$',
+        text,
+    )
+    if not match:
+        return None
+    num = float(match.group(1))
+    return num if math.isfinite(num) and num >= 0 else None
+
+
+_RATE_FIELDS = (
+    'credits', 'credit', 'creditsPerRequest', 'credits_per_request',
+    'creditPerRequest', 'credit_per_request', 'rate', 'multiplier',
+    'creditRate', 'credit_rate', 'discount',
+)
+_RATE_FIELD_CANONICAL = (
+    'credits', 'credit', 'creditsperrequest', 'creditperrequest',
+    'creditrate', 'rate', 'multiplier', 'discount',
+)
+_RATE_FIELD_NORMALIZED = {
+    re.sub(r'[^a-z0-9]+', '', field.lower()) for field in _RATE_FIELDS
+}
+
+
+def _normalize_field_name(key):
+    return re.sub(r'[^a-z0-9]+', '', str(key or '').lower())
+
+
+def _row_field_value(row, canonical_names):
+    """按键名大小写/下划线无关方式读取首个有效字段值。"""
+    if not isinstance(row, dict):
+        return False, None
+    found = {}
+    for key, value in row.items():
+        norm = _normalize_field_name(key)
+        if norm in canonical_names and norm not in found:
+            found[norm] = value
+    for name in canonical_names:
+        if name in found:
+            return True, found[name]
+    return False, None
+
+
+def _rate_from_row(row):
+    """从模型元数据行中提取倍率，兼容多种字段名与值格式。"""
+    if not isinstance(row, dict):
+        return None
+    for canonical in _RATE_FIELD_CANONICAL:
+        present, value = _row_field_value(row, (canonical,))
+        if present:
+            rate = _rate_number(value)
+            if rate is not None:
+                return rate
+    present, raw = _row_field_value(row, ('free',))
+    if present:
+        if isinstance(raw, bool):
+            if raw:
+                return 0.0
+        elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            if raw == 1:
+                return 0.0
+        elif isinstance(raw, str):
+            text = raw.strip().lower()
+            if text in ('true', '1', 'yes', '是', 'free', '限免', '限时免费', '免费'):
+                return 0.0
+            rate = _rate_number(raw)
+            if rate is not None:
+                return rate
+    return None
+
+
+def format_rate_tag(rate):
+    """生成面向展示的简洁倍率标签。"""
+    if rate is None:
+        return '倍率未知'
+    num = float(rate)
+    if abs(num) < 1e-9:
+        return '0× 限免'
+    return f'{num:g}×'
+
+
+def _is_auto_route_model(key, *rows):
+    """判断模型是否为官方自动路由默认项（Auto / default-model）。"""
+    if _normalize_model_id(key) == 'default-model':
+        return True
+    return any(isinstance(row, dict) and row.get('isDefault') is True for row in rows)
+
+
+def _is_empty(value):
+    return value is None or value == '' or value == [] or value == {}
+
+
+def _merge_model_rows(rows):
+    """按归一化模型 ID 合并多份模型行，缺失字段用后续有效值补齐。"""
+    merged = []
+    by_key = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model_id = row.get('id')
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        key = _normalize_model_id(model_id) or model_id.strip()
+        if key not in by_key:
+            copy = dict(row)
+            by_key[key] = copy
+            merged.append(copy)
+            continue
+        existing = by_key[key]
+        if _rate_from_row(existing) is None and _rate_from_row(row) is not None:
+            for field, value in row.items():
+                norm = _normalize_field_name(field)
+                if (norm in _RATE_FIELD_NORMALIZED or norm == 'free') and not _is_empty(value):
+                    existing[field] = value
+        for field, value in row.items():
+            norm = _normalize_field_name(field)
+            if norm in _RATE_FIELD_NORMALIZED or norm == 'free':
+                continue
+            if (field not in existing or _is_empty(existing.get(field))) and not _is_empty(value):
+                existing[field] = value
+    return merged
+
+
+def _merge_account_data(entries):
+    """合并多条账号缓存记录的 data，优先保留有效 models 元数据。"""
+    merged = {}
+    model_rows = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        data = entry.get('data')
+        if not isinstance(data, dict):
+            continue
+        for key, value in data.items():
+            if key == 'models':
+                if isinstance(value, list):
+                    model_rows.extend(row for row in value if isinstance(row, dict))
+                continue
+            if key not in merged or _is_empty(merged.get(key)):
+                if not _is_empty(value):
+                    merged[key] = value
+    if model_rows:
+        merged['models'] = _merge_model_rows(model_rows)
+    return merged
+
+
 def _account_data(home, site=None, domain=''):
-    """仅选择与当前账号唯一匹配的缓存记录，多记录歧义时留空。"""
+    """读取当前账号缓存数据；同站点多条记录时合并有效模型元数据。"""
     entries = read_json(home / CACHE)
-    if isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict):
-        data = entries[0].get('data')
-        return data if isinstance(data, dict) else {}
-    if not isinstance(entries, list) or len(entries) <= 1:
+    if not isinstance(entries, list) or not entries:
+        return {}
+    if len(entries) == 1:
+        if isinstance(entries[0], dict):
+            data = entries[0].get('data')
+            return data if isinstance(data, dict) else {}
         return {}
     site, domain = _account_context(home, site, domain)
     account_hosts = _hosts(domain)
@@ -96,15 +302,15 @@ def _account_data(home, site=None, domain=''):
             host == account or host.endswith('.' + account) or account.endswith('.' + host)
             for host in record_hosts for account in account_hosts)
         same_site = any(_is_site_host(host, site) for host in record_hosts)
-        candidates.append((entry, same_host, same_site))
-    # 账号域名命中时不再混入同站点的其他账号记录。
-    matches = [entry for entry, same_host, _ in candidates if same_host]
+        candidates.append((entry, same_host, same_site, record_hosts))
+    # 账号域名命中时优先合并精确匹配记录；否则合并同站点记录。
+    matches = [entry for entry, same_host, _, _ in candidates if same_host]
     if not matches:
-        matches = [entry for entry, _, same_site in candidates if same_site]
-    if len(matches) == 1:
-        data = matches[0].get('data')
-        return data if isinstance(data, dict) else {}
-    return {}
+        matches = [entry for entry, _, same_site, _ in candidates if same_site]
+    if not matches and candidates and all(not hosts for _, _, _, hosts in candidates):
+        # 旧版缓存记录不含 host 字段时无法按站点拆分，保留合并回退避免清空目录。
+        matches = [entry for entry, _, _, _ in candidates]
+    return _merge_account_data(matches)
 
 
 def _bundled_sources(binary, site):
@@ -119,7 +325,41 @@ def _bundled_sources(binary, site):
 
 
 def _index(source):
-    return {m['id']: m for m in source.get('models', []) if isinstance(m, dict) and isinstance(m.get('id'), str)}
+    """按原始 ID、归一化 ID 与别名建立模型索引，真实 ID 优先于别名。"""
+    index = {}
+    rows = []
+    if isinstance(source, dict) and isinstance(source.get('models'), list):
+        rows = [row for row in source['models'] if isinstance(row, dict) and isinstance(row.get('id'), str)]
+    for row in rows:
+        model_id = row['id'].strip()
+        if not model_id:
+            continue
+        index.setdefault(model_id, row)
+        norm = _normalize_model_id(model_id)
+        if norm:
+            index.setdefault(norm, row)
+    for row in rows:
+        for alias in _model_aliases(row):
+            index.setdefault(alias, row)
+            norm = _normalize_model_id(alias)
+            if norm:
+                index.setdefault(norm, row)
+    return index
+
+
+def _lookup_model(index, key):
+    """按原始/归一化 ID 查找模型行。"""
+    if not index or not isinstance(key, str):
+        return None
+    text = key.strip()
+    if not text:
+        return None
+    if text in index:
+        return index[text]
+    norm = _normalize_model_id(text)
+    if norm and norm in index:
+        return index[norm]
+    return None
 
 
 def _catalog_ids(help_text, data):
@@ -194,7 +434,26 @@ def model_efforts(home, binary, model_id, site=None, domain=''):
     for source in _bundled_sources(binary, site):
         reference.update(_index(source))
     current = _index(data)
-    return _extract_model_efforts(current.get(key), reference.get(key))
+    return _extract_model_efforts(_lookup_model(current, key), _lookup_model(reference, key))
+
+
+def model_rate(home, binary, model_id, site=None, domain=''):
+    """返回指定模型当前生效倍率；优先账号缓存，缺失时回退站点参考表。"""
+    key = str(model_id or '').strip()
+    if not key:
+        return None
+    site, domain = _account_context(home, site, domain)
+    data = _account_data(home, site, domain)
+    current = _index(data)
+    reference = {}
+    for source in _bundled_sources(binary, site):
+        reference.update(_index(source))
+    for row in (_lookup_model(current, key), _lookup_model(reference, key)):
+        if row is not None:
+            rate = _rate_from_row(row)
+            if rate is not None:
+                return rate
+    return None
 
 
 def catalog(home, binary, help_text='', site=None, domain=''):
@@ -210,14 +469,16 @@ def catalog(home, binary, help_text='', site=None, domain=''):
         reference.update(_index(source))
     current = _index(data)
     for key in dict.fromkeys(x for x in ids if isinstance(x, str) and ID.fullmatch(x)):
-        m, ref = current.get(key, {}), reference.get(key, {})
-        tag = '倍率未返回'
-        for source, label in [(m, '目录倍率'), (ref, '参考倍率')]:
-            rate = re.fullmatch(r'x(\d+(?:\.\d+)?) credits', str(source.get('credits', '')))
-            if rate:
-                tag = f'{label} {float(rate[1]):g}×'
-                break
-        item = dict(id=key, label=m.get('name') or ref.get('name') or key, tag=tag)
+        m = _lookup_model(current, key) or {}
+        ref = _lookup_model(reference, key) or {}
+        rate = _rate_from_row(m)
+        if rate is None:
+            rate = _rate_from_row(ref)
+        tag = format_rate_tag(rate)
+        if rate is None and _is_auto_route_model(key, m, ref):
+            tag = '自动路由'
+        item = dict(id=key, label=m.get('name') or ref.get('name') or key, tag=tag,
+                    rate=rate, limited_free=bool(rate is not None and abs(rate) < 1e-9))
         efforts = _extract_model_efforts(m, ref)
         if efforts is not None:
             item['efforts'] = efforts
@@ -235,7 +496,13 @@ def catalog_model_ids(home, binary, help_text='', site=None, domain='') -> set[s
         return valid
     # 中国站存在有效内部模型时，仅使用内部表，避免混入国际站独有模型。
     for source in reversed(_bundled_sources(binary, site)):
-        valid.update(mid for mid in _index(source) if ID.fullmatch(mid))
+        rows = source.get('models') if isinstance(source, dict) else None
+        for row in rows if isinstance(rows, list) else []:
+            mid = row.get('id') if isinstance(row, dict) else None
+            if isinstance(mid, str):
+                mid = mid.strip()
+                if ID.fullmatch(mid):
+                    valid.add(mid)
         if valid:
             break
     return valid

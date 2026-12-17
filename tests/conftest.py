@@ -13,6 +13,18 @@ sys.path.insert(0, str(project))
 _CLEAN_PREFIXES = (
     'TAILAI_DEFAULT_SUBAGENT', 'TAILAI_PARENT_', 'TAILAI_SUBAGENT_',
     'TAILAI_THREAD_', 'TAILAI_MESSAGE_', 'TAILAI_DELEGATE_', 'TAILAI_TURN_',
+    'CREWDECK_DEFAULT_SUBAGENT', 'CREWDECK_PARENT_', 'CREWDECK_SUBAGENT_',
+    'CREWDECK_THREAD_', 'CREWDECK_MESSAGE_', 'CREWDECK_DELEGATE_', 'CREWDECK_TURN_',
+)
+
+# 宿主机服务注入的生产运行态变量不能进入测试进程。
+_CLEAN_ENV_KEYS = (
+    'HUB_ACCESS_MODE', 'HUB_HTTP_HOST', 'HUB_HTTP_PORT', 'HUB_SLOT',
+    'HUB_EXIT_PROXY_PORT', 'HUB_TRUST_ADMIN_NODE_HEADER',
+    'TAILAI_ENGINE_ACCOUNTS', 'CREWDECK_ENGINE_ACCOUNTS',
+    'TAILAI_GATEWAY_API_KEY', 'TAILAI_GATEWAY_REV',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
 )
 
 
@@ -33,17 +45,18 @@ def _make_isolated_root(base):
 
 
 def _clean_env():
-    """清除主会话注入的 TAILAI_* 变量，防止串入测试进程。"""
+    """清除主会话注入的运行态变量，防止串入测试进程。"""
     for key in tuple(os.environ):
-        if key.startswith(_CLEAN_PREFIXES):
+        if key in _CLEAN_ENV_KEYS or key.startswith(_CLEAN_PREFIXES):
             os.environ.pop(key, None)
+
+
+_clean_env()
+# 启动器与子进程测试统一使用当前解释器，避免系统 python3 版本低于项目语法要求。
+os.environ['PYTHON'] = sys.executable
 
 
 # 每个 pytest 进程（含 xdist worker）各自创建独立根目录，避免并发互相污染。
 test_root = _make_isolated_root(_pick_test_tmp_base())
 os.environ['HUB_APP_ROOT'] = test_root
-# 账号选择属于原数据库，临时测试库使用自己的账号索引。
-os.environ.pop('TAILAI_ENGINE_ACCOUNTS', None)
 (Path(test_root) / 'static').symlink_to(project / 'static', target_is_directory=True)
-
-_clean_env()

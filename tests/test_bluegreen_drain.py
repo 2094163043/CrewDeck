@@ -46,7 +46,7 @@ def test_recovery_preserves_only_fresh_live_leases(tmp_path):
     db.close()
 
 
-@pytest.mark.parametrize('peer', ['127.0.0.1', '::1', "100." + "66.77.88"])
+@pytest.mark.parametrize('peer', ['127.0.0.1', '::1', '192.0.2.88'])
 def test_router_control_direct_only(tmp_path, monkeypatch, peer):
     path = tmp_path / 'router.json'
     monkeypatch.setenv('HUB_ROUTER_STATE_PATH', str(path))
@@ -57,7 +57,7 @@ def test_router_control_direct_only(tmp_path, monkeypatch, peer):
                         {'Sec-Fetch-Site': 'cross-site'}):
             for method, route in [('GET', 'status'), ('POST', 'clear-draining'), ('POST', 'switch'), ('GET', 'unknown')]:
                 assert client.request(method, '/__router__/' + route, headers=headers).status_code == 403
-        assert client.get('/__router__/status').status_code == (403 if peer.startswith('100.') else 200)
+        assert client.get('/__router__/status').status_code == (200 if peer in ('127.0.0.1', '::1') else 403)
 
 
 @pytest.mark.parametrize('group,allowed', [('tailscaled.service', False), ('caddy.service', False),
@@ -78,10 +78,18 @@ from modules.exit_proxy import LocalExitProxyRouter
 async def execute(self, **args):
     root = Path(os.environ['HUB_APP_ROOT'])
     (root / 'started').touch()
+    acc = args['acc']
+    acc.input_tokens, acc.output_tokens, acc.cost_usd = 40, 5, .01
+    run = self.db.create_subagent_run(thread_id=args['thread_id'], message_id=args['assistant_msg_id'],
+                                      harness='agy', model='fixture', task='跨槽子代理进度')
+    step = 0
     async with asyncio.timeout(35):
         while not (root / 'finish').exists():
-            await asyncio.sleep(.03)
-    acc = StreamTurnAccumulator(args['engine'])
+            step += 1
+            self.db.update_subagent_run(run['id'], input_tokens=60 + step, output_tokens=10 + step,
+                                        cost_usd=.02 + step / 10000,
+                                        stage_metrics={'usage_source': 'reported'})
+            await asyncio.sleep(.5)
     acc.content = '排空前完整落盘'
     return acc, 0, ''
 
@@ -131,6 +139,9 @@ class Cluster:
                    HUB_ROUTER_HOST='127.0.0.1', HUB_ROUTER_PORT=str(self.ports['router']),
                    HUB_ROUTER_POLL_INTERVAL='.08', HUB_ROUTER_STATE_PATH=str(self.state),
                    HUB_BLUE_PORT=str(self.ports['blue']), HUB_GREEN_PORT=str(self.ports['green']))
+        # 隔离线上鉴权配置，确保测试子进程使用临时库的初始管理员流程。
+        env.pop('HUB_ACCESS_MODE', None)
+        env.pop('HUB_TRUST_ADMIN_NODE_HEADER', None)
         if name == 'router':
             cmd = ['router.py']
         else:
@@ -203,7 +214,7 @@ async def test_real_bluegreen_drain(cluster):
             assert switched.json()['draining_slot'] == 'blue'
             assert json.loads(c.state.read_text()) == switched.json()
             for headers in ({'X-Real-IP': '127.0.0.1'}, {'X-TailAI-Admin-Node': ''},
-                            {'X-Forwarded-For': "100." + "64.0.1"}, {'Sec-Fetch-Site': 'cross-site'}):
+                            {'X-Forwarded-For': '192.0.2.1'}, {'Sec-Fetch-Site': 'cross-site'}):
                 assert (await client.get(c.url('blue') + '/internal/runtime-status', headers=headers)).status_code == 403
                 assert (await client.post(c.url('blue') + '/internal/drain', headers=headers)).status_code == 403
             status = (await client.post(c.url('blue') + '/internal/drain', headers=c.headers,
@@ -274,13 +285,20 @@ async def test_cross_slot_snapshot_omits_foreign_turn_controls(cluster):
                 while True:
                     snapshots = await read_snapshots()
                     foreign = snapshots[0].get(foreign_tid) or snapshots[1].get(foreign_tid)
-                    if foreign and foreign.get('running'):
+                    if foreign and foreign.get('running') and (foreign.get('live_progress') or {}).get('subagent_count') == 1:
                         break
                     await asyncio.sleep(.05)
             for threads in snapshots:
                 foreign = threads[foreign_tid]
                 assert foreign['running'] is True
                 assert control_keys.isdisjoint(foreign)
+                progress = foreign['live_progress']
+                assert progress['phase'] == 'tools'
+                assert progress['subagent_count'] == 1
+                assert progress['subagent_tokens'] >= 71
+                assert progress['tokens'] == progress['main_tokens'] + progress['subagent_tokens']
+                assert progress['cost_usd'] == pytest.approx(
+                    progress['main_cost_usd'] + progress['subagent_cost_usd'])
                 local = threads[local_tid]
                 assert local['running'] is True
                 assert control_keys <= local.keys()
@@ -288,6 +306,25 @@ async def test_cross_slot_snapshot_omits_foreign_turn_controls(cluster):
                 assert local['supports_steer'] is True
                 assert local['supports_interrupt'] is False
                 assert local['running_input_mode'] == 'steer'
+                assert local['live_progress']['subagent_tokens'] >= 71
+            # 旧槽运行状态必须暴露合并进度；新槽再通过回环状态与全局 WS 持续同步。
+            async with asyncio.timeout(3):
+                while True:
+                    status = await client.get(c.url('blue') + '/internal/runtime-status', headers=c.headers)
+                    assert status.status_code == 200, status.text
+                    old_progress = status.json()['thread_progress'].get(foreign_tid) or {}
+                    if old_progress.get('main_tokens') == 45 and old_progress.get('subagent_count') == 1:
+                        break
+                    await asyncio.sleep(.05)
+            assert old_progress['subagent_tokens'] >= 71
+            assert old_progress['tokens'] == old_progress['main_tokens'] + old_progress['subagent_tokens']
+            async with c.ws('/ws/events') as events:
+                initial = json.loads(await events.recv())
+                assert next(t for t in initial['threads'] if t['id'] == foreign_tid)['live_progress']['subagent_count'] == 1
+                pushed = await receive_event(events, lambda ev: ev['type'] == 'thread_progress'
+                                              and ev.get('thread_id') == foreign_tid)
+                assert pushed['phase'] == 'tools' and pushed['subagent_count'] == 1
+                assert pushed['tokens'] == pushed['main_tokens'] + pushed['subagent_tokens']
         finally:
             (c.root / 'finish').touch()
 
@@ -361,7 +398,7 @@ async def test_proxy_stream_headers_and_replay(cluster):
         assert (await client.get('/api/pc/sessions/local')).json()['slot'] == 'blue'
         data = b'x' * (33 * 1024 * 1024 + 37)
         headers = {'Host': 'original.local', 'Cookie': 'c=3', 'X-TailAI-Admin-Node': 'node',
-                   'Authorization': 'Bearer fixture', 'X-Real-IP': "100." + "64.0.1", 'X-Forwarded-For': "100." + "64.0.1",
+                   'Authorization': 'Bearer fixture', 'X-Real-IP': '100.127.255.255', 'X-Forwarded-For': '100.127.255.255',
                    'X-Forwarded-Proto': 'https', 'Connection': 'x-remove', 'X-Remove': 'drop'}
         path = '/api/threads/retry/send?tag=a%2Fb&tag=2'
         res = await client.post(path, content=data, headers=headers)
@@ -519,8 +556,8 @@ def test_deploy_commit_order_and_safe_wait(tmp_path, mode):
     script = (PROJECT/'scripts/bluegreen_deploy.sh').read_text().split('(($# <= 1))')[0]
     stub = r'''
 python="$PYTHON"
-unit_state() { if [[ $1 == tail-ai-hub@green.service ]]; then echo inactive; else echo active; fi; }
-ctl() { echo "$*" >> "$TRACE"; [[ "$MODE:$*" != 'enable-fails:enable tail-ai-hub@green.service' ]]; }
+unit_state() { if [[ $1 == crewdeck-hub@green.service ]]; then echo inactive; else echo active; fi; }
+ctl() { echo "$*" >> "$TRACE"; [[ "$MODE:$*" != 'enable-fails:enable crewdeck-hub@green.service' ]]; }
 get() {
     if [[ $1 == */internal/runtime-status ]]; then echo '{"paused_queue_thread_ids":["blocked"]}';
     else echo '{"active_slot":"blue","draining_slot":null}'; fi
@@ -537,14 +574,14 @@ if [[ $MODE == paused ]]; then wait_old=1; drain_old blue; else deploy; fi
                             capture_output=True, text=True, timeout=5)
     calls = trace.read_text().splitlines()
     switch = 'post http://127.0.0.1:18880/__router__/switch'
-    enable = 'enable tail-ai-hub@green.service'
+    enable = 'enable crewdeck-hub@green.service'
     if mode == 'success':
         assert result.returncode == 0, result.stderr
-        assert calls.index(enable) < calls.index(switch) < calls.index('disable tail-ai-hub@blue.service')
+        assert calls.index(enable) < calls.index(switch) < calls.index('disable crewdeck-hub@blue.service')
     elif mode == 'paused':
         assert result.returncode == 2 and '暂停队列' in result.stderr and 'blocked' in result.stderr
         assert not any(c.startswith('stop') for c in calls)
     else:
-        assert result.returncode != 0 and 'disable tail-ai-hub@blue.service' not in calls
+        assert result.returncode != 0 and 'disable crewdeck-hub@blue.service' not in calls
         assert (switch in calls) == (mode == 'switch-fails')
-        assert 'stop tail-ai-hub@green.service' in calls
+        assert 'stop crewdeck-hub@green.service' in calls

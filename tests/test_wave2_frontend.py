@@ -4,7 +4,6 @@ import re
 import shutil
 import struct
 import subprocess
-from collections import Counter
 from pathlib import Path
 
 
@@ -42,9 +41,7 @@ def test_frontend_shell_contract():
     required = set(re.findall(r"(?:\$|document\.getElementById)\('([\w-]+)'\)", js))
     assert not required - declarations
     static_ids = re.findall(r'id="([\w-]+)"', html)
-    # 开源紧凑布局保留顶栏与编辑器两处助手入口，查询按首项兼容；其余 ID 必须唯一。
-    duplicate_ids = {name for name, count in Counter(static_ids).items() if count > 1}
-    assert duplicate_ids <= {'coworkChipBtn', 'coworkChipText'}
+    assert len(static_ids) == len(set(static_ids))
     assert css.count('{') == css.count('}')
     js_hash = hashlib.sha256((STATIC / 'app.js').read_bytes()).hexdigest()[:10]
     css_hash = hashlib.sha256((STATIC / 'app.css').read_bytes()).hexdigest()[:10]

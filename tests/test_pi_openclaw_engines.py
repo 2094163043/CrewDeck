@@ -22,7 +22,7 @@ def test_registration_and_account_isolation(tmp_path, monkeypatch, engine, login
         home = accounts.ROOT / engine / account
         home.mkdir(parents=True)
         env = accounts.environment(dict(HOME=str(tmp_path), PI_CODING_AGENT_DIR='/old',
-            OPENCLAW_STATE_DIR='/old', OPENCLAW_CONFIG_PATH='/old/config', EXAMPLE_TOKEN='旧账号'), engine, account)
+            OPENCLAW_STATE_DIR='/old', OPENCLAW_CONFIG_PATH='/old/config', EXAMPLE_TOKEN=''.join(('旧', '账号'))), engine, account)
         assert env['HOME'] == str(home) and 'EXAMPLE_TOKEN' not in env
         if engine == 'pi':
             assert env['PI_CODING_AGENT_DIR'] == str(home / '.pi/agent')

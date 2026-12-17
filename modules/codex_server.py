@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from .attachments import image_paths
 from . import cli_platform
+from .acp_runtime import IdlePool, TITLE_CONNECTIONS, terminate_process_group
 from .interactive_questions import (
     build_codex_elicitation_result, build_codex_user_input_result,
     normalize_codex_elicitation, normalize_codex_user_input,
@@ -42,10 +43,9 @@ class _CodexConnection:
         self.allow_interactive_requests = False
         self._closed = False
         self.thread_id = ''
-        # 最近一次回写值用于识别 thread/name/updated 回声；请求回执不进入业务 pending。
         self._title_echo = {}
         self._title_requests = set()
-        _ACTIVE_CONNECTIONS.add(self)
+        TITLE_CONNECTIONS.register(self)
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
     def refresh_turn_context(self, env):
@@ -104,56 +104,42 @@ class _CodexConnection:
                     early.append(msg)
 
     async def initialize(self):
-        await self.handshake('initialize', dict(clientInfo=dict(name='tailai', title='TailAI', version='1.0'), capabilities={}))
+        await self.handshake('initialize', dict(clientInfo=dict(name='tailai', title='CrewDeck', version='1.0'), capabilities={}))
         self.write(dict(method='initialized'))
 
     @property
     def reusable(self):
         return self.alive and not self._closed and self.proc.returncode is None
 
+    def mark_ended(self):
+        """供公共连接池结束连接时同步摘除标题注册，实际回收仍由 aclose 完成。"""
+        self.alive = False
+        _ACTIVE_CONNECTIONS.discard(self)
+        TITLE_CONNECTIONS.unregister(self)
+
     async def aclose(self):
         if self._closed:
             return
         self._closed = True
         _ACTIVE_CONNECTIONS.discard(self)
+        TITLE_CONNECTIONS.unregister(self)
         try:
             await self._close_process()
         finally:
             if self.turn_ctx is not None:
                 self.turn_ctx.close()
+            if self._stderr_task is not None:
+                self._stderr_task.cancel()
+                await asyncio.gather(self._stderr_task, return_exceptions=True)
 
     async def _close_process(self):
         self.alive = False
-        try:
-            if self.proc.stdin is not None and not self.proc.stdin.is_closing():
-                self.proc.stdin.close()
-        except (AttributeError, RuntimeError, ValueError):
-            pass
-        try:
-            await asyncio.wait_for(self.proc.wait(), 2)
-        except (asyncio.TimeoutError, ProcessLookupError):
-            try:
-                self.proc.kill()
-                await self.proc.wait()
-            except (ProcessLookupError, RuntimeError):
-                pass
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            await asyncio.gather(self._stderr_task, return_exceptions=True)
+        # 公共实现负责 EOF、进程组 TERM/KILL 与退出码回收。
+        await terminate_process_group(self.proc, grace=2.0, term_timeout=0.2, drain_stdout=False)
 
 
-class _PoolEntry:
-    __slots__ = ('conn', 'loop', 'idle_since', 'reaper')
-
-    def __init__(self, conn, loop, idle_since):
-        self.conn = conn
-        self.loop = loop
-        self.idle_since = idle_since
-        self.reaper = None
-
-
-# 键为 (binary, workspace, 环境指纹)，值为绑定该事件循环的空闲连接列表。
-_POOL: dict[tuple, list[_PoolEntry]] = {}
+# 键为 (binary, workspace, 环境指纹)，公共连接池按事件循环隔离空闲连接。
+_POOL = IdlePool(_POOL_MAX_IDLE, _POOL_IDLE_SECONDS)
 # 包含运行中与温热池内的连接，供标题异步回写定位；关闭连接时移除。
 _ACTIVE_CONNECTIONS: set[_CodexConnection] = set()
 # Codex app-server model/list 轻量缓存：避免每次刷新频繁拉起进程。
@@ -262,70 +248,22 @@ async def _open_fresh(binary, env, preexec, workspace):
     return conn
 
 
-async def _reap_idle(entry: _PoolEntry):
-    """空闲超过 180 秒自动优雅关闭并移出池，避免常驻进程泄漏。"""
-    try:
-        await asyncio.sleep(_POOL_IDLE_SECONDS)
-    except asyncio.CancelledError:
-        return
-    for entries in _POOL.values():
-        if entry in entries:
-            entries.remove(entry)
-            await entry.conn.aclose()
-            return
-
-
 async def _pool_take(key, binary, env, preexec, workspace):
     """优先借用同事件循环、仍存活的已 initialize 连接；否则新建一条。"""
-    loop = asyncio.get_running_loop()
-    entries = _POOL.get(key)
-    while entries:
-        entry = entries[-1]
-        if entry.loop is not loop:
-            # 跨事件循环的进程无法安全 await，直接杀掉丢弃，避免悬空进程。
-            entries.pop()
-            _ACTIVE_CONNECTIONS.discard(entry.conn)
-            entry.conn.alive = False
-            if entry.conn.turn_ctx is not None:
-                entry.conn.turn_ctx.close()
-            try:
-                entry.conn.proc.kill()
-            except (ProcessLookupError, RuntimeError):
-                pass
-            continue
-        entries.pop()
-        if entry.reaper is not None:
-            entry.reaper.cancel()
-        if entry.conn.reusable:
-            return entry.conn
-        await entry.conn.aclose()
+    conn = await _POOL.take(key)
+    if conn is not None:
+        return conn
     return await _open_fresh(binary, env, preexec, workspace)
 
 
 async def _pool_put(key, conn):
     """归还健康连接；已断开或被外部信号杀死的连接直接销毁，不再入池。"""
-    if not conn.reusable:
-        await conn.aclose()
-        return
-    entries = _POOL.setdefault(key, [])
-    while len(entries) >= _POOL_MAX_IDLE:
-        old = entries.pop(0)
-        if old.reaper is not None:
-            old.reaper.cancel()
-        await old.conn.aclose()
-    entry = _PoolEntry(conn, asyncio.get_running_loop(), time.monotonic())
-    entries.append(entry)
-    entry.reaper = asyncio.create_task(_reap_idle(entry))
+    await _POOL.put(key, conn)
 
 
 async def close_codex_pool():
     """关闭所有空闲温热连接；停止或切号后可安全调用。"""
-    for key in list(_POOL):
-        entries = _POOL.pop(key, [])
-        for entry in entries:
-            if entry.reaper is not None:
-                entry.reaper.cancel()
-            await entry.conn.aclose()
+    await _POOL.close()
 
 
 @asynccontextmanager
@@ -385,6 +323,8 @@ class _TextItem:
     phase: str | None = None
     text: str = ''
     archived: bool = False
+    streamed: bool = False
+    first_ts_ms: int | None = None
 
     @property
     def in_thinking(self):
@@ -446,6 +386,14 @@ class _TurnText:
                     self.trace_positions[other_key] = other_position + 1
             self.trace_positions[key] = position
         entry = self.acc.trace_stream[position]
+        # 迟到 phase 只调整原项类型，首次出现时间与身份始终保持稳定。
+        first_ts_ms = part.first_ts_ms
+        if first_ts_ms is None:
+            first_ts_ms = entry.get('first_ts_ms', entry.get('ts_ms'))
+        if type(first_ts_ms) is not int or first_ts_ms < 0:
+            first_ts_ms = self.acc._trace_elapsed_ms()
+        entry['first_ts_ms'] = first_ts_ms
+        entry['ts_ms'] = first_ts_ms
         if part.in_thinking:
             kind = 'thinking' if part.phase == 'reasoning' else 'commentary'
             if entry.get('kind') != kind:
@@ -464,8 +412,10 @@ class _TurnText:
     def _trace_seq_entry(self, key, part, position):
         self.acc._trace_seq += 1
         kind = 'thinking' if part.phase == 'reasoning' else 'commentary'
+        first_ts_ms = part.first_ts_ms if part.first_ts_ms is not None else self.acc._trace_elapsed_ms()
         entry = {'kind': kind, 'id': f'th_{self.acc._trace_seq}' if kind == 'thinking' else f'c_{self.acc._trace_seq}',
-                 'text': part.text, 'ts_ms': self.acc._trace_elapsed_ms(), 'duration_ms': 0, 'item_id': key}
+                 'text': part.text, 'ts_ms': first_ts_ms, 'first_ts_ms': first_ts_ms,
+                 'duration_ms': 0, 'item_id': key}
         self.acc.trace_stream.insert(position, entry)
         # 前插会移动尚未同步的工具，游标同步后移，避免同一工具被重复编号。
         if position < self._tool_cursor:
@@ -494,15 +444,26 @@ class _TurnText:
                 changed = True
         return changed
 
+    @staticmethod
+    def _is_compatible_shorter_text(current: str, incoming: str) -> bool:
+        # 空白规范化后的前缀仍视为兼容；更短且改写正文的完成帧不能覆盖流式成果。
+        current_normalized = ''.join(current.split())
+        incoming_normalized = ''.join(incoming.split())
+        return not incoming_normalized or current_normalized.startswith(incoming_normalized)
+
     def update(self, key, phase, text, *, append=False):
         # 新消息即划定旧协议正文的边界；推理本身仍可与上一条消息交错。
         moved = False
-        if key not in self.items:
+        first_seen = key not in self.items
+        first_ts_ms = self.acc._trace_elapsed_ms() if first_seen else None
+        if first_seen:
             # 先为期间到达的工具分配序号，再分配新文本项，确保二者严格有序。
             self._sync_tool_orders()
         if phase == 'final_answer' or (phase != 'reasoning' and key not in self.items):
             moved = self.archive_legacy(before=key)
         part = self.items.setdefault(key, _TextItem())
+        if part.first_ts_ms is None:
+            part.first_ts_ms = first_ts_ms if first_ts_ms is not None else self.acc._trace_elapsed_ms()
         if key not in self._item_order:
             self._item_order[key] = self._next_order()
         was_thinking = part.in_thinking
@@ -513,7 +474,17 @@ class _TurnText:
                 part.archived = False
             part.phase = phase
         if text:
-            part.text = part.text + text if append else text
+            if append:
+                part.text = part.text + text
+                part.streamed = True
+            else:
+                if (part.in_thinking and part.streamed and part.text
+                        and len(text) < len(part.text)
+                        and not self._is_compatible_shorter_text(part.text, text)):
+                    text = part.text
+                part.text = text
+        elif append:
+            part.streamed = True
         if part.in_thinking:
             self._trace_text(key, part)
         return self.publish(body=moved or not (was_thinking and part.in_thinking),

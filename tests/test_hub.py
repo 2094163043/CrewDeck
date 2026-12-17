@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from app import create_app
 from modules.agy_quota_probe import parse_agy_usage_output
 from modules.cli_runners import StreamTurnAccumulator, _apply_kimi_api_key_env, build_cli_command
-from modules.config import ENGINE_SPECS, is_tailnet_request_allowed, resolve_effective_exit_id
+from modules.config import DEFAULT_EXITS, ENGINE_SPECS, is_tailnet_request_allowed, resolve_effective_exit_id
 from modules.context_bridge import prepare_turn_context
 from modules.custom_providers import (
     OFFICIAL_BASE,
@@ -40,28 +40,34 @@ from modules.workbuddy_checkin import WorkBuddyCheckinManager, pick_random_dayti
 
 
 def test_tailnet_ip_boundary():
-    assert is_tailnet_request_allowed("100." + "64.0.9") is True
-    assert is_tailnet_request_allowed("fd7a:115c:a1e0::1") is True
-    assert is_tailnet_request_allowed("127.0.0.1", x_real_ip="100." + "64.0.9") is True
+    assert is_tailnet_request_allowed("100.64.0.0") is True
+    assert is_tailnet_request_allowed("100.127.255.255") is True
+    assert is_tailnet_request_allowed("127.0.0.1", x_real_ip="100.64.0.0") is True
     assert is_tailnet_request_allowed("203.0.113.9") is False
     assert is_tailnet_request_allowed("127.0.0.1", x_real_ip="203.0.113.9") is False
-    assert is_tailnet_request_allowed("127.0.0.1", x_forwarded_for="100." + "64.0.9, 8.8.8.8") is False
+    assert is_tailnet_request_allowed("127.0.0.1", x_forwarded_for="100.64.0.0, 8.8.8.8") is False
 
 
 @pytest.mark.parametrize("chosen", ["auto", "unknown"])
 def test_smart_exit_resolution(chosen):
+    exits = {
+        **DEFAULT_EXITS,
+        'office_http': {'id': 'office_http', 'mode': 'http'},
+        'backup_socks': {'id': 'backup_socks', 'mode': 'socks5'},
+    }
     for engine in ENGINE_SPECS:
-        expected = "home_proxy" if engine == "claude" else "direct"
-        assert resolve_effective_exit_id(chosen, engine) == expected
-    assert resolve_effective_exit_id(chosen, "unknown") == "direct"
+        assert resolve_effective_exit_id(chosen, engine, exits=exits) == "direct"
+    assert resolve_effective_exit_id(chosen, "unknown", exits=exits) == "direct"
     for configured in (None, "", "auto", "unknown"):
-        assert resolve_effective_exit_id(chosen, OFFICIAL_ID, configured) == "native_us"
-        assert resolve_effective_exit_id(chosen, "custom_abc123", configured) == "direct"
-    assert resolve_effective_exit_id(chosen, OFFICIAL_ID, "direct") == "direct"
-    assert resolve_effective_exit_id(chosen, "custom_abc123", "home_proxy") == "home_proxy"
-    assert resolve_effective_exit_id("backup_us", OFFICIAL_ID, "home_proxy") == "backup_us"
-    assert resolve_effective_exit_id("home_proxy", "workbuddy") == "home_proxy"
-    assert resolve_effective_exit_id("direct", "claude") == "direct"
+        assert resolve_effective_exit_id(chosen, OFFICIAL_ID, configured, exits) == "direct"
+        assert resolve_effective_exit_id(chosen, "custom_abc123", configured, exits) == "direct"
+    assert resolve_effective_exit_id(chosen, OFFICIAL_ID, "office_http", exits) == "office_http"
+    assert resolve_effective_exit_id(chosen, "custom_abc123", "backup_socks", exits) == "backup_socks"
+    assert resolve_effective_exit_id("office_http", OFFICIAL_ID, "backup_socks", exits) == "office_http"
+    assert resolve_effective_exit_id("backup_socks", OFFICIAL_ID, "office_http", exits) == "backup_socks"
+    assert resolve_effective_exit_id("backup_socks", "workbuddy", exits=exits) == "backup_socks"
+    assert resolve_effective_exit_id("office_http", "workbuddy", exits=exits) == "office_http"
+    assert resolve_effective_exit_id("direct", "claude", exits=exits) == "direct"
 
 
 def test_pty_default_exit():
@@ -78,10 +84,12 @@ def test_official_provider_default_exit(tmp_path, monkeypatch):
     model = "gpt-4.1-mini"
     key = "测试用密钥"
     db.set_setting(OFFICIAL_SETTING, dict(api_key=key, models=[model], default_model=model, updated_at=1))
-    assert official_provider(db)["default_exit"] == "native_us"
+    assert official_provider(db)["default_exit"] == "direct"
     fetch = AsyncMock(return_value=[model])
     monkeypatch.setattr("modules.custom_providers.fetch_remote_models", fetch)
-    for args, expected in [((), "native_us"), (("direct",), "direct"), (("",), "native_us")]:
+    router.reload_exits({**DEFAULT_EXITS, 'office_http': {'id': 'office_http', 'mode': 'http'}})
+    for args, expected in [((), "direct"), (("direct",), "direct"), (("",), "direct"),
+                           (("office_http",), "office_http")]:
         asyncio.run(configure_official(db, router, key, *args))
         fetch.assert_awaited_with(OFFICIAL_BASE, key, router, expected)
         assert db.get_setting(OFFICIAL_SETTING)["default_exit"] == expected
@@ -291,13 +299,13 @@ def test_workbuddy_random_schedule_and_custom_providers(tmp_path: Path):
     with pytest.raises(ValueError):
         validate_public_base_url("http://127.0.0.1:18788/v1")
     with pytest.raises(ValueError):
-        validate_public_base_url("http://100.64.0.0:18880/v1")
+        validate_public_base_url("http://192.0.2.79:18880/v1")
 
     p1 = upsert_custom_provider(
         db=db,
-        name="示例网关",
+        name="示例主站",
         base_url="https://api.example.com/v1",
-        api_key="sk-demo-gateway-9999",
+        api_key="sk-test-secret-9999",
         protocol="openai",
         models=["gpt-5.4", "claude-sonnet-4-6"],
     )
@@ -311,12 +319,39 @@ def test_workbuddy_random_schedule_and_custom_providers(tmp_path: Path):
     )
     listed = list_custom_providers(db, include_secret=False)
     assert len(listed) == 2
-    assert "gateway" not in listed[0]["masked_key"]
+    assert "secret" not in listed[0]["masked_key"]
     assert delete_custom_provider(db, p2["id"]) is True
     assert len(list_custom_providers(db)) == 1
 
     g_cfg = set_glm_config(db, "glm_secret_key_123456", site="cn")
     assert g_cfg["has_key"] is True and "glm_secret" not in g_cfg["masked_key"]
+
+
+def test_custom_socks5_exit_config_and_fail_closed():
+    """自定义 SOCKS5 出口指向本机测试端口，隧道异常时 fail-closed 阻断连接。"""
+    spec = {
+        "id": "test_socks",
+        "name": "测试 SOCKS5",
+        "short_name": "测试",
+        "mode": "socks5",
+        "upstream_host": "127.0.0.1",
+        "upstream_port": 39088,
+        "fail_closed": True,
+    }
+
+    async def _run():
+        exits = {"test_socks": {**spec, "upstream_port": 19998}}
+        router = LocalExitProxyRouter(port=0, exits=exits)
+        await router.start()
+        try:
+            async with httpx.AsyncClient(proxy=router.proxy_url_for("test_socks"), trust_env=False, timeout=3.0) as client:
+                with pytest.raises(Exception):
+                    await client.get("https://example.com")
+            assert router._stats["test_socks"]["blocked_conns"] >= 1
+        finally:
+            await router.stop()
+
+    asyncio.run(_run())
 
 
 def test_fail_closed_exit_proxy():
@@ -362,19 +397,19 @@ def test_http_api_security_and_custom_routes(tmp_path: Path, monkeypatch):
     r_pub = client.get("/api/health", headers={"X-Real-IP": "8.8.8.8"})
     assert r_pub.status_code == 403
 
-    r_ok = client.get("/api/health", headers={"X-Real-IP": "100." + "64.0.9"})
+    r_ok = client.get("/api/health", headers={"X-Real-IP": "100.64.0.0"})
     assert r_ok.status_code == 200 and r_ok.json()["ok"] is True
 
     r_cp = client.post(
         "/api/custom-providers",
         json={
-            "name": "示例站点",
+            "name": "示例主站",
             "base_url": "https://api.example.com/v1",
             "api_key": "sk-test-1234567890",
             "protocol": "openai",
             "models": ["gpt-5.4", "claude-sonnet-4-6"],
         },
-        headers={"X-Real-IP": "100." + "64.0.9"},
+        headers={"X-Real-IP": "100.64.0.0"},
     )
     assert r_cp.status_code == 200
     prov_id = r_cp.json()["provider"]["id"]
@@ -383,26 +418,28 @@ def test_http_api_security_and_custom_routes(tmp_path: Path, monkeypatch):
     r_tog = client.post(
         "/api/workbuddy/checkin/toggle",
         json={"enabled": True},
-        headers={"X-Real-IP": "100." + "64.0.9"},
+        headers={"X-Real-IP": "100.64.0.0"},
     )
     assert r_tog.status_code == 200 and r_tog.json()["checkin"]["auto_enabled"] is True
 
 
 def test_admin_node_tunnel_header_bootstrap(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HUB_TRUST_ADMIN_NODE_HEADER", "1")
+    monkeypatch.delenv("HUB_ADMIN_NODE_TOKEN", raising=False)
     monkeypatch.setenv("HUB_APP_ROOT", str(tmp_path))
     app = create_app()
     app.state.db = HubDatabase(tmp_path / "adm.db")
     from modules.http_routes import build_api_app
     secured_app = build_api_app(app.state.db, app.state.exit_router, app.state.runner)
     client = TestClient(secured_app, client=("127.0.0.1", 50000))
-    r_adm = client.get("/api/bootstrap", headers={"X-Real-IP": "127.0.0.1", "X-TailAI-Admin-Node": "1"})
+    r_adm = client.get("/api/bootstrap", headers={"X-Real-IP": "127.0.0.1", "X-CrewDeck-Admin-Node": "1"})
     assert r_adm.status_code == 200 and r_adm.json()["peer"]["node"] == "管理员专属节点"
 
 
 def test_removed_android_routes_and_pwa(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HUB_APP_ROOT", str(tmp_path))
     client = TestClient(create_app(), client=("127.0.0.1", 50000))
-    headers = {"X-Real-IP": "100." + "64.0.9"}
+    headers = {"X-Real-IP": "100.64.0.0"}
 
     for path in ("/api/app/info", "/downloads/TailAI.apk", "/static/downloads/TailAI.apk"):
         assert client.get(path, headers=headers).status_code == 404, path
@@ -579,7 +616,7 @@ def test_workbuddy_direct_usage_summary_and_engine_stats(tmp_path: Path):
     }
     parsed = parse_workbuddy_resource_summary(sample_payload)
     assert parsed["plan"] == "体验版"
-    assert parsed["credits_total"] == "2,266"
+    assert parsed["credits_total"] == 2266.0
     assert parsed["credits_capacity"] == "2,266"
     assert parsed["credits_used"] == "0"
     assert len(parsed["credit_groups"]) == 2
@@ -687,7 +724,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     # 1. Invalid sync token must be rejected with 401
     r_bad = client.post(
         "/api/pc/agent/sync",
-        headers={"X-Real-IP": "100." + "64.0.9", "X-TailAI-PC-Token": "wrong_token"},
+        headers={"X-Real-IP": "100.64.0.0", "X-TailAI-PC-Token": "wrong_token"},
         json={"host_id": "laptop-k9ljf0le", "sessions": []},
     )
     assert r_bad.status_code == 401
@@ -695,7 +732,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     # 2. Valid Mode A sync upserts local sessions cleanly
     r_sync = client.post(
         "/api/pc/agent/sync",
-        headers={"X-Real-IP": "100." + "64.0.9", "X-TailAI-PC-Token": tok},
+        headers={"X-Real-IP": "100.64.0.0", "X-TailAI-PC-Token": tok},
         json={
             "host_id": "laptop-k9ljf0le",
             "host_label": "Windows 本机",
@@ -706,7 +743,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
                     "engine": "agy",
                     "native_session_id": "conv-abc-123",
                     "title": "本机架构讨论",
-                    "workspace_dir": "C:/Users/user/Desktop/ssh",
+                    "workspace_dir": "C:/Users/demo/Desktop/ssh",
                     "model": "gemini-2.5-pro",
                     "source_updated_at": 1796124000.0,
                     "messages": [
@@ -727,20 +764,20 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     assert r_sync.status_code == 200 and r_sync.json()["upserted"] == 1
 
     # 3. Listing & reading PC sessions works even when PC goes offline
-    r_list = client.get("/api/pc/sessions", headers={"X-Real-IP": "100." + "64.0.9"})
+    r_list = client.get("/api/pc/sessions", headers={"X-Real-IP": "100.64.0.0"})
     assert r_list.status_code == 200
     sessions = r_list.json()["sessions"]
     assert len(sessions) == 1
     pcsid = sessions[0]["id"]
 
-    r_det = client.get(f"/api/pc/sessions/{pcsid}", headers={"X-Real-IP": "100." + "64.0.9"})
+    r_det = client.get(f"/api/pc/sessions/{pcsid}", headers={"X-Real-IP": "100.64.0.0"})
     assert r_det.status_code == 200
     assert len(r_det.json()["messages"]) == 2
 
     # 4. Mode B remote execution must be blocked when in Mode A / disconnected
     r_exec_blocked = client.post(
         f"/api/pc/sessions/{pcsid}/exec",
-        headers={"X-Real-IP": "100." + "64.0.9"},
+        headers={"X-Real-IP": "100.64.0.0"},
         json={"text": "尝试未授权远程执行"},
     )
     assert r_exec_blocked.status_code in (403, 409)
@@ -748,7 +785,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     # 5. Mode A Cloud Handoff creates cloud thread WITH full context & ZERO cloud billing pollution
     r_ho = client.post(
         f"/api/pc/sessions/{pcsid}/handoff",
-        headers={"X-Real-IP": "100." + "64.0.9"},
+        headers={"X-Real-IP": "100.64.0.0"},
         json={"text": "", "engine": "codex"},
     )
     assert r_ho.status_code == 200
@@ -761,7 +798,7 @@ def test_pc_mode_a_sync_handoff_and_mode_b_gate(tmp_path: Path, monkeypatch):
     # 6. Active pull endpoint gracefully falls back to cached archive when PC is offline
     r_pull = client.post(
         "/api/pc/sync-now",
-        headers={"X-Real-IP": "100." + "64.0.9"},
+        headers={"X-Real-IP": "100.64.0.0"},
         json={"host_id": "laptop-k9ljf0le"},
     )
     assert r_pull.status_code == 200
@@ -815,7 +852,7 @@ def test_split_leading_think_and_ui_prefs_workspace_routes(tmp_path: Path):
     runner = ThreadRunManager(db, router)
     app = build_api_app(db, router, runner)
     client = TestClient(app, client=("127.0.0.1", 50000))
-    hdrs = {"X-Real-IP": "100." + "64.0.9"}
+    hdrs = {"X-Real-IP": "100.64.0.0"}
 
     r_save = client.post(
         "/api/ui-prefs",

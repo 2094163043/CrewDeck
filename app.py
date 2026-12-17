@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import inspect
 import logging
 import os
@@ -14,6 +15,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 
+from modules.attachments import cleanup_uploads
 from modules.auth_core import AuthManager, format_initial_password_banner
 from modules.cli_runners import ThreadRunManager
 from modules.config import (
@@ -77,6 +79,8 @@ except ModuleNotFoundError as _relay_err:
 
 # 后台 WAL PASSIVE 检查点默认间隔（秒）；环境变量 <=0 时关闭该循环。
 WAL_CHECKPOINT_DEFAULT_INTERVAL_SEC = 180.0
+# 附件目录回收巡检默认间隔（秒），默认每 30 分钟一次。
+UPLOADS_CLEANUP_DEFAULT_INTERVAL_SEC = 1800.0
 
 
 def _wal_checkpoint_interval_sec() -> float:
@@ -95,6 +99,22 @@ def _wal_checkpoint_interval_sec() -> float:
         return WAL_CHECKPOINT_DEFAULT_INTERVAL_SEC
 
 
+def _uploads_cleanup_interval_sec() -> float:
+    """读取附件回收巡检间隔配置，非法值回退默认 30 分钟。"""
+    raw = os.environ.get("HUB_UPLOADS_CLEANUP_INTERVAL_SEC", "").strip()
+    if not raw:
+        return UPLOADS_CLEANUP_DEFAULT_INTERVAL_SEC
+    try:
+        return float(raw)
+    except ValueError:
+        logging.warning(
+            "HUB_UPLOADS_CLEANUP_INTERVAL_SEC=%r 非法，回退默认 %.0f 秒",
+            raw,
+            UPLOADS_CLEANUP_DEFAULT_INTERVAL_SEC,
+        )
+        return UPLOADS_CLEANUP_DEFAULT_INTERVAL_SEC
+
+
 async def _wal_checkpoint_loop(db: HubDatabase, interval_sec: float) -> None:
     """低频触发非阻塞 WAL PASSIVE 检查点，避免 WAL 无界增长。"""
     while True:
@@ -111,6 +131,96 @@ async def _wal_checkpoint_loop(db: HubDatabase, interval_sec: float) -> None:
             logging.info("WAL PASSIVE 检查点完成：%s", result)
 
 
+def _collect_upload_workspace_dirs(db: HubDatabase) -> list[str]:
+    """收集工作区白名单及已知会话工作区，供附件目录周期清理使用。"""
+    paths: list[str] = []
+
+    def add(value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        clean = value.strip()
+        if clean and clean not in paths:
+            paths.append(clean)
+
+    try:
+        custom = db.get_setting("custom_workspaces")
+        for item in merge_workspaces(custom if isinstance(custom, list) else None):
+            add(item.get("path") if isinstance(item, dict) else "")
+    except Exception:
+        try:
+            for item in merge_workspaces():
+                add(item.get("path") if isinstance(item, dict) else "")
+        except Exception:
+            pass
+    try:
+        with db._lock, db._connect() as conn:
+            for table in ("threads", "pc_sessions"):
+                try:
+                    rows = conn.execute(
+                        f"SELECT DISTINCT workspace_dir FROM {table} WHERE workspace_dir != ''"
+                    ).fetchall()
+                except Exception:
+                    continue
+                for row in rows:
+                    add(row[0])
+    except Exception:
+        pass
+    return paths
+
+
+async def _uploads_cleanup_loop(db: HubDatabase, interval_sec: float) -> None:
+    """周期回收 .tailai_uploads 中过期或超出全局配额的附件目录。"""
+    while True:
+        await asyncio.sleep(interval_sec)
+        try:
+            def run_cleanup() -> dict:
+                return cleanup_uploads(_collect_upload_workspace_dirs(db))
+            result = await asyncio.to_thread(run_cleanup)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # 回收失败不得影响主服务，记录后等待下一轮。
+            logging.exception("附件目录周期回收执行异常")
+            continue
+        if result.get("removed"):
+            logging.info("附件目录周期回收完成：%s", result)
+
+
+def _optional_manager(name: str, module_name: str, class_name: str,
+                     manager_cls: Any, *args: Any, **kwargs: Any) -> Any | None:
+    """隔离可选外设的导入/构造失败，失败时记录中文日志并降级为 None。"""
+    try:
+        cls = manager_cls
+        if cls is None:
+            cls = getattr(importlib.import_module(module_name), class_name)
+        return cls(*args, **kwargs) if cls is not None else None
+    except Exception:
+        logging.exception("%s 初始化失败，已降级禁用", name)
+        return None
+
+
+class _DisabledWorkBuddyCheckin:
+    """路由层要求签到管理器为真值；用它避免外设失败后惰性重建并再次崩溃。"""
+
+    def start(self) -> None:
+        pass
+
+    async def stop(self) -> None:
+        pass
+
+    def public_summary(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": False, "available": False, "message": "WorkBuddy 签到管理器不可用"}
+
+    async def query_remote_status(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def claim_daily_credit(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": False, "message": "WorkBuddy 签到管理器不可用", "checkin": None}
+
+    def set_auto_enabled(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 def create_app() -> FastAPI:
     for d in (DATA_DIR, HOME_DIR, LOG_DIR):
         Path(d).mkdir(parents=True, exist_ok=True)
@@ -120,54 +230,71 @@ def create_app() -> FastAPI:
     db = HubDatabase(DB_PATH)
     exit_router = LocalExitProxyRouter(host=EXIT_PROXY_HOST, port=EXIT_PROXY_PORT)
     runner = ThreadRunManager(db=db, exit_router=exit_router)
-    wb_checkin = WorkBuddyCheckinManager(db=db, exit_router=exit_router)
+    wb_checkin = _optional_manager(
+        "WorkBuddy 签到管理器", "modules.workbuddy_checkin", "WorkBuddyCheckinManager",
+        WorkBuddyCheckinManager, db=db, exit_router=exit_router,
+    )
     # 将 WorkBuddy 使用事件接入签到管理器，实现使用中即时唤醒签到。
     if callable(getattr(wb_checkin, 'on_engine_used', None)):
         runner.on_engine_used_hook = wb_checkin.on_engine_used
     pc_bridge = PCBridgeManager(db=db, runner=runner)
-    push_hub_cls: Any = PushHubManager
-    if push_hub_cls is None:
+    push_hub = _optional_manager(
+        "统一推送管理器", "modules.push_hub", "PushHubManager",
+        PushHubManager, db=db,
+    )
+    im_hub = _optional_manager(
+        "IM 通道管理器", "modules.im_channels", "IMChannelManager",
+        IMChannelManager, db=db, runner=runner,
+    )
+    action_gate = _optional_manager(
+        "动作审批闸门", "modules.action_gate", "ActionGateManager",
+        None, db, push_hub=push_hub,
+        on_execution_result=(getattr(im_hub, 'on_action_execution_result', None)
+                             if im_hub is not None else None),
+    )
+    if im_hub is not None:
         try:
-            from modules.push_hub import PushHubManager as push_hub_cls
-        except ModuleNotFoundError as exc:
-            if exc.name != "modules.push_hub":
-                raise
-    push_hub = push_hub_cls(db=db) if push_hub_cls is not None else None
-    im_hub_cls: Any = IMChannelManager
-    if im_hub_cls is None:
-        try:
-            from modules.im_channels import IMChannelManager as im_hub_cls
-        except ModuleNotFoundError as exc:
-            if exc.name != "modules.im_channels":
-                raise
-    im_hub = im_hub_cls(db=db, runner=runner) if im_hub_cls is not None else None
+            im_hub.push_hub = push_hub
+            im_hub.action_gate = action_gate
+        except Exception:
+            logging.exception("IM 通道管理器依赖装配失败，已降级禁用")
+            im_hub = None
     if push_hub is not None and im_hub is not None:
-        push_hub.im_hub = im_hub
+        try:
+            push_hub.im_hub = im_hub
+        except Exception:
+            logging.exception("统一推送管理器 IM 依赖装配失败")
     runner.push_hub = push_hub
     pc_bridge.push_hub = push_hub
-    dots_cls: Any = ProactiveDotsManager
-    if dots_cls is None:
-        try:
-            from modules.proactive_dots import ProactiveDotsManager as dots_cls
-        except ModuleNotFoundError as exc:
-            if exc.name != "modules.proactive_dots":
-                raise
-    dots = dots_cls(db=db, runner=runner) if dots_cls is not None else None
+    dots = _optional_manager(
+        "常驻主动任务管理器", "modules.proactive_dots", "ProactiveDotsManager",
+        ProactiveDotsManager, db=db, runner=runner,
+    )
     if dots is not None:
-        dots.push_hub = push_hub
-    # 长任务精细提醒与跨会话接力服务：复用同一 db/runner/push_hub 装配；
-    # 模块未落盘时置空，路由挂载与注入自动降级，不影响主服务启动。
-    reminder_service = (LongTaskReminderService(db, runner, push_hub)
-                        if LongTaskReminderService is not None else None)
-    relay_service = (ThreadRelayService(db, runner, push_hub=push_hub,
-                                        reminder_service=reminder_service)
-                     if ThreadRelayService is not None else None)
+        try:
+            dots.push_hub = push_hub
+        except Exception:
+            logging.exception("常驻主动任务管理器推送依赖装配失败，已降级禁用")
+            dots = None
+    # 长任务精细提醒与跨会话接力服务：复用同一 db/runner/push_hub 装配。
+    reminder_service = _optional_manager(
+        "长任务提醒服务", "modules.reminder_engine", "LongTaskReminderService",
+        LongTaskReminderService, db, runner, push_hub,
+        question_lookup=(getattr(im_hub, 'pending_question_items', None)
+                         if im_hub is not None else None),
+    )
+    relay_service = _optional_manager(
+        "跨会话接力服务", "modules.relay_engine", "ThreadRelayService",
+        ThreadRelayService, db, runner, push_hub=push_hub,
+        reminder_service=reminder_service,
+    )
     # W-Wire-1 契约：runner 侧轮次终态回调（跑完推我）与上游结束事件经这两个属性联动。
     runner.reminder_service = reminder_service
     runner.relay_service = relay_service
     # 统一登记需要随服务启停的引擎扩展，签到管理由注册表驱动。
     extensions = EngineExtensionRegistry()
-    extensions.register('workbuddy_checkin', wb_checkin)
+    if wb_checkin is not None:
+        extensions.register('workbuddy_checkin', wb_checkin)
     if im_hub is not None:
         extensions.register('im_channels', im_hub)
 
@@ -178,7 +305,10 @@ def create_app() -> FastAPI:
         extensions.start_all()
         # 启动常驻主动任务 Dots 调度循环
         if dots is not None:
-            dots.start()
+            try:
+                dots.start()
+            except Exception:
+                logging.exception("常驻主动任务管理器启动异常")
         # 启动长任务提醒巡检与接力兜底巡检：start 兼容同步/异步两种实现，
         # 单个服务启动失败只记录日志，不阻断蓝绿主流程。
         for service in (reminder_service, relay_service):
@@ -210,6 +340,13 @@ def create_app() -> FastAPI:
             wal_task = asyncio.create_task(
                 _wal_checkpoint_loop(db, wal_interval), name="wal-checkpoint-passive"
             )
+        # 周期附件目录回收：7 天 TTL + 全局 512 MiB LRU 上限。
+        uploads_task: asyncio.Task[None] | None = None
+        uploads_interval = _uploads_cleanup_interval_sec()
+        if uploads_interval > 0:
+            uploads_task = asyncio.create_task(
+                _uploads_cleanup_loop(db, uploads_interval), name="uploads-cleanup"
+            )
         try:
             yield
         finally:
@@ -217,13 +354,20 @@ def create_app() -> FastAPI:
                 wal_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await wal_task
+            if uploads_task is not None:
+                uploads_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await uploads_task
             await _app.state.stop_quota_prefetch()
             await _app.state.drain.close(db)
             # drain 负责在跑轮次收口；再由运行器统一关闭 Kimi ACP 常驻进程，避免蓝绿槽残留。
             await runner.close()
             # 停止常驻主动任务 Dots 调度循环
             if dots is not None:
-                await dots.stop()
+                try:
+                    await dots.stop()
+                except Exception:
+                    logging.exception("常驻主动任务管理器停止异常")
             # 容错停止接力与提醒巡检（先于推送底座收尾，遵循蓝绿排空优雅停机规范）。
             for service in (relay_service, reminder_service):
                 stopper = getattr(service, 'stop', None) if service is not None else None
@@ -258,9 +402,10 @@ def create_app() -> FastAPI:
         db=db,
         exit_router=exit_router,
         runner=runner,
-        wb_checkin=wb_checkin,
+        wb_checkin=(wb_checkin if wb_checkin is not None else _DisabledWorkBuddyCheckin()),
         pc_bridge=pc_bridge,
         extensions=extensions,
+        action_gate=action_gate,
     )
     sig_params = inspect.signature(build_api_app).parameters
     if "push_hub" in sig_params or any(
@@ -294,6 +439,7 @@ def create_app() -> FastAPI:
     api_app.state.pc_bridge = pc_bridge
     api_app.state.push_hub = push_hub
     api_app.state.im_hub = im_hub
+    api_app.state.action_gate = action_gate
     api_app.state.dots = dots
     api_app.state.reminder_service = reminder_service
     api_app.state.relay_service = relay_service
@@ -305,7 +451,7 @@ def create_app() -> FastAPI:
 
 def _run_reset_password_cli(argv: list[str]) -> int:
     """命令行重置管理员密码并作废全部旧会话（不启动 Web 服务）。"""
-    parser = argparse.ArgumentParser(prog="app.py", description="TailAI Hub 管理员密码重置工具")
+    parser = argparse.ArgumentParser(prog="app.py", description="CrewDeck 管理员密码重置工具")
     parser.add_argument("--reset-password", nargs="?", const="", metavar="USERNAME",
                         help="重置管理员密码（可选直接跟用户名，默认沿用当前用户名）")
     parser.add_argument("--username", default="", help="显式指定新的管理员用户名")
@@ -319,7 +465,7 @@ def _run_reset_password_cli(argv: list[str]) -> int:
     try:
         username, new_password = mgr.reset_password(username=target_user, password=raw_pass)
     except ValueError as exc:
-        sys.stderr.write(f"[TailAI Hub] 重置密码失败：{exc}\n")
+        sys.stderr.write(f"[CrewDeck] 重置密码失败：{exc}\n")
         return 2
     sys.stdout.write(
         format_initial_password_banner(

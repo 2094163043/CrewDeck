@@ -350,7 +350,7 @@ def _probe_http_url(url: str) -> tuple[bool, str]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "TailAI-Hub-MCP-Probe/1.0"},
+        headers={"User-Agent": "CrewDeck-MCP-Probe/1.0"},
         method="GET",
     )
     try:

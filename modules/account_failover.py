@@ -19,15 +19,93 @@ from . import gateway_bridge as gb
 from . import quota_forecast as qf
 from . import usage_core
 from . import workbuddy_models
-from .config import ENGINE_SPECS, HOME_DIR
+from .config import ENGINE_SPECS, HOME_DIR, is_workbuddy_engine, workbuddy_engine_site
 
 AUTO_SWITCH_PREF_KEY = 'auto_switch_account'
 # 手动锁定账号偏好：主审与子代理分域存储，结构均为 engine -> account_id。
 ACCOUNT_LOCKS_PREF_KEY = 'account_locks'
 SUBAGENT_ACCOUNT_LOCKS_PREF_KEY = 'subagent_account_locks'
 EXHAUSTED_SETTING_KEY = 'account_exhausted_v1'
+# 单向身份基线：engine -> account_id -> 'kind:sha256'，仅用于识别槽位换号。
+IDENTITY_FP_SETTING_KEY = 'account_identity_fp_v1'
+_COOLDOWN_429_RE = re.compile(
+    r'(?<!\d)429(?!\d)|too\s+many\s+requests|rate[\s_-]*limit|频率限制',
+    re.I,
+)
 DEFAULT_COOLDOWN_SEC = 300.0
 MAX_COOLDOWN_SEC = 7 * 86400.0
+# 瞬时频率/并发限流的短冷却窗口：默认 45 秒，解析出的重置时间夹取在 15~120 秒。
+DEFAULT_RATE_LIMIT_COOLDOWN_SEC = 45.0
+MIN_RATE_LIMIT_COOLDOWN_SEC = 15.0
+MAX_RATE_LIMIT_COOLDOWN_SEC = 120.0
+# 原生模型发现缓存的最大信任时长：超过 7 天且带时间戳时视为过期，按 fail-open 放行。
+_NATIVE_MODEL_CACHE_MAX_AGE_SEC = 7 * 86400.0
+
+# 硬性额度耗尽特征：配额/积分/余额/周限/5 小时额度等长期或周期性耗尽。
+HARD_EXHAUSTION_RE = re.compile(
+    r'insufficient[_\s-]*quota'
+    r'|quota\s+(?:exceeded|reached|exhausted|depleted)'
+    r'|exceeded\s+your\s+current\s+quota'
+    r'|individual\s+quota'
+    r'|RESOURCE_EXHAUSTED'
+    r'|credits?\s+(?:are\s+)?(?:exhausted|depleted|insufficient)'
+    r'|out\s+of\s+credits?'
+    r'|no\s+credits?\s+remaining'
+    r'|credit\s+balance\s+is\s+too\s+low'
+    r'|insufficient\s+(?:credit|credits|balance)'
+    r'|usage[_\s-]*limit[_\s-]*reached'
+    r'|usage\s+limit\s+(?:reached|exceeded)'
+    r'|hit\s+your\s+(?:usage\s+)?limit'
+    r'|weekly\s+limit'
+    r'|5\s*[- ]?\s*hours?\s+limit'
+    r'|daily\s+limit'
+    r'|account\s+limit'
+    r'|billing\s+hard\s+limit'
+    r'|upgrade\s+to\s+pro'
+    r'|积分(?:已)?(?:用尽|用完|不足)'
+    r'|余额不足'
+    r'|额度(?:已)?(?:用尽|用完|耗尽|不足|超限)'
+    r'|配额(?:已)?(?:用尽|用完|耗尽|不足|超限)'
+    r'|次数(?:已)?(?:用尽|用完)'
+    r'|达到.*?(?:上限|限额)'
+    r'|超出.*?(?:限额|额度)',
+    re.I,
+)
+# 瞬时频率/并发限流特征：429、速率限制、并发超限等可换号重试的错误。
+RATE_LIMIT_TRANSIENT_RE = re.compile(
+    r'(?<!\d)429(?!\d)'
+    r'|too\s+many\s+requests'
+    r'|rate[\s_-]*limit(?:ed|_exceeded|\s+exceeded)?'
+    r'|rate_limit_exceeded'
+    r'|too\s+many\s+concurrent'
+    r'|concurrent(?:cy)?\s+(?:limit|exceeded|overflow)'
+    r'|concurrent\s+requests?'
+    r'|\bconcurrent\b'
+    r'|requests?\s+per\s+minute'
+    r'|\brpm\b'
+    r'|\btpm\b'
+    r'|频率限制'
+    r'|请求过于频繁'
+    r'|并发超限'
+    r'|并发限制'
+    r'|超出频率限制',
+    re.I,
+)
+# 正文中高置信度的瞬时频控短语，用于短文本上下文判定。
+_RATE_LIMIT_NATIVE_RE = re.compile(
+    r'too\s+many\s+requests'
+    r'|rate[\s_-]*limit(?:ed|_exceeded|\s+exceeded)?'
+    r'|rate_limit_exceeded'
+    r'|too\s+many\s+concurrent'
+    r'|requests?\s+per\s+minute'
+    r'|\brpm\b|\btpm\b'
+    r'|频率限制'
+    r'|请求过于频繁'
+    r'|并发超限'
+    r'|并发限制'
+    r'|超出频率限制',
+    re.I,
+)
 # 只读 db 或内存快路径：key 为 f'{engine}:{account_id}:{bucket}'。
 _MEM_EXHAUSTED: dict[str, dict[str, Any]] = {}
 
@@ -158,7 +236,13 @@ _WORKBUDDY_ALL_CREDITS_RE = re.compile(
     r'|\binsufficient\s+credits?\b'
     r'|\bupgrade\s+to\s+pro\b'
     r'|\bno\s+credits?\s+remaining\b'
-    r'|\bcredits?\s+(?:are\s+)?depleted\b',
+    r'|\bcredits?\s+(?:are\s+)?depleted\b'
+    # 国际站英文限额提示统一按全账号桶冷却，避免只冷却单模型。
+    r'|\busage\s+limit\b|\bquota\s+(?:exceeded|reached|exhausted|depleted)\b'
+    r'|\bindividual\s+quota\b|\blimit\s+(?:reached|exceeded|exhausted)\b'
+    r'|\b(?:hit|reached|exceeded)\s+(?:your\s+)?(?:usage\s+)?limit\b'
+    r'|\bout\s+of\s+quota\b|\bno\s+quota\s+remaining\b|\bfree\s+quota\b'
+    r'|\baccount\s+limit\b|\bdaily\s+limit\b',
     re.I,
 )
 
@@ -677,8 +761,11 @@ def clear_credit_quota_snapshots(db=None, engine: str | None = None) -> None:
 
 def account_isolation_scope(db, engine: str, account_id: str, *, card: Any = None) -> str:
     """返回账号的隔离域：WorkBuddy 严格按站点隔离，其他积分制渠道按卡片 site。"""
-    if engine == 'workbuddy':
-        return _workbuddy_native_site(db, account_id)
+    if is_workbuddy_engine(engine):
+        site = _workbuddy_native_site(db, account_id)
+        if not site and isinstance(card, dict) and card.get('site') in ('China', 'International'):
+            site = str(card.get('site'))
+        return site or workbuddy_engine_site(engine)
     try:
         bound = gb.bindings(db).get(engine, {}).get(account_id) if db else None
     except Exception:
@@ -721,33 +808,74 @@ def credit_candidate_rank(
 
 def account_label(db, engine: str, account_id: str) -> str:
     """按账号 id 取备注名，取不到时回退到默认账号名或 id。"""
+    target = str(account_id or '')
+    # 外部发现引擎没有内置多账号表，直接使用安全的默认标签。
+    if engine not in ENGINE_SPECS:
+        return '默认账号' if target == ea.DEFAULT else target
     try:
         items = ea.accounts(db, engine).get('items') or []
     except Exception:
         items = []
-    target = str(account_id or '')
     for row in items:
         if str(row.get('id') or '') == target:
             return str(row.get('name') or target)
     return '默认账号' if target == ea.DEFAULT else target
 
 
+def _normalize_claude_model(model: str) -> str:
+    """规范化 Claude 模型名，便于识别 opus / sonnet 模型族。"""
+    low = str(model or '').strip().lower()
+    if '/' in low:
+        low = low.rsplit('/', 1)[-1]
+    return low
+
+
+def _bucket_for_agy(model: str) -> str:
+    """AGY 按 Gemini 与 Claude/GPT 两大模型组划分冷却桶。"""
+    low = str(model or '').strip().lower()
+    if any(tag in low for tag in ('claude', 'gpt', 'o1', 'o3', 'o4')):
+        return 'claude_gpt'
+    if 'gemini' in low or not low:
+        return 'gemini'
+    return 'all'
+
+
+def _bucket_for_claude(model: str) -> str:
+    """Claude 区分 opus / sonnet 模型族，其余模型归入通用桶。"""
+    low = _normalize_claude_model(model)
+    if 'opus' in low:
+        return 'opus'
+    if 'sonnet' in low:
+        return 'sonnet'
+    return 'all'
+
+
+def _bucket_for_workbuddy(model: str) -> str:
+    """WorkBuddy 频率限制按完整模型名分桶，空模型名才视为全模型桶。"""
+    name = str(model or '').strip().lower()
+    return name or 'all'
+
+
+def _bucket_for_all(_model: str) -> str:
+    """无明确模型分组证据的引擎统一归入全模型桶。"""
+    return 'all'
+
+
+# 模型分组规则表：键为引擎 ID，值为分桶函数；未登记引擎明确返回 all。
+_MODEL_BUCKET_RULES = {
+    'agy': _bucket_for_agy,
+    'claude': _bucket_for_claude,
+    'workbuddy': _bucket_for_workbuddy,
+    'workbuddy_intl': _bucket_for_workbuddy,
+}
+
+
 def model_bucket(engine: str, model: str = '') -> str:
     """把模型名归入配额窗口分组，用于匹配模型组窗口。"""
-    low = str(model or '').lower()
-    if engine == 'agy':
-        if any(tag in low for tag in ('claude', 'gpt', 'o1', 'o3', 'o4')):
-            return 'claude_gpt'
-        if 'gemini' in low or not low:
-            return 'gemini'
-        return 'all'
-    if engine == 'claude':
-        return 'opus' if 'opus' in low else 'all'
-    if engine == 'workbuddy':
-        # WorkBuddy 的频率限制按模型独立计算，空模型名才视为全模型桶。
-        name = str(model or '').strip().lower()
-        return name or 'all'
-    return 'all'
+    rule = _MODEL_BUCKET_RULES.get(str(engine or '').strip().lower(), _bucket_for_all)
+    bucket = rule(model)
+    # 冷却键以 ':' 分段，分组名不得包含冒号，避免解析歧义。
+    return str(bucket or 'all').replace(':', '_') or 'all'
 
 
 def strip_agy_verification_marker(content: str) -> tuple[str, bool]:
@@ -862,6 +990,73 @@ def is_soft_quota_exhausted_content(content: str) -> bool:
     return False
 
 
+def _content_has_rate_limit_context(content: str) -> bool:
+    """判断正文是否具备瞬时频控的错误上下文，避免误判普通 429 讨论。"""
+    text = str(content or '').strip()
+    if not text:
+        return False
+    # 与软失败相同的闸门：长文、多行或代码块中的示例不参与判定。
+    if len(text) > _SOFT_QUOTA_MAX_CHARS:
+        return False
+    if len(text.splitlines()) > _SOFT_QUOTA_MAX_LINES:
+        return False
+    if '```' in text:
+        return False
+    if _SOFT_ERROR_PREFIX_RE.match(text) or _SOFT_CLI_ERROR_RE.match(text):
+        return True
+    if _SOFT_NATIVE_PHRASE_RE.search(text):
+        return True
+    if _SOFT_429_PREFIX_RE.match(text) and _SOFT_429_HINT_RE.search(text):
+        return True
+    return bool(_RATE_LIMIT_NATIVE_RE.search(text))
+
+
+def classify_account_error(error_text: str = "", content: str = "", *, now: float | None = None) -> str:
+    """把账号错误分类为 exhausted / rate_limit / none。
+
+    优先级：硬性额度耗尽 -> 带长周期 reset_at 的限流 -> 瞬时 429/频率/并发限流 -> 原有耗尽规则 -> 无。
+    """
+    base = float(now) if now is not None else time.time()
+    err = str(error_text or '')
+    text = str(content or '')
+    combined_hard = err
+    if text and len(text) <= 600:
+        combined_hard = f'{err}\n{text}'
+    if combined_hard.strip() and HARD_EXHAUSTION_RE.search(combined_hard):
+        return 'exhausted'
+    rate_limit_text = ''
+    if err and RATE_LIMIT_TRANSIENT_RE.search(err):
+        rate_limit_text = err
+    elif text and RATE_LIMIT_TRANSIENT_RE.search(text) and _content_has_rate_limit_context(text):
+        rate_limit_text = text
+    if rate_limit_text:
+        reset_ts = parse_reset_timestamp(rate_limit_text, now=base)
+        if reset_ts is not None and reset_ts - base > MAX_RATE_LIMIT_COOLDOWN_SEC:
+            # 命中明确的长周期重置时间：按硬性/周期配额耗尽处理，交给长冷却与正常故障转移。
+            return 'exhausted'
+        if reset_ts is None and _ISO_RE.search(rate_limit_text):
+            # 明确 ISO 重置时间落在短冷却窗口之外（如历史或超长周期）同样属于周期性配额限流文案。
+            return 'exhausted'
+        return 'rate_limit'
+    if is_soft_quota_exhausted_content(text):
+        return 'exhausted'
+    if err and is_quota_exhausted_error(err, text):
+        return 'exhausted'
+    if not err and text and len(text) <= 600:
+        # 正文单独出现裸 429 不足以判为耗尽，必须命中其它额度/积分/余额特征。
+        for pattern in _EXHAUSTED_PATTERNS:
+            if pattern.pattern in (r'HTTP\s*429', r'\b429\b'):
+                continue
+            if pattern.search(text):
+                return 'exhausted'
+    return 'none'
+
+
+def is_rate_limit_429_error(error_text: str = "", content: str = "") -> bool:
+    """判断错误是否属于可换号重试的瞬时 429/频率/并发限流。"""
+    return classify_account_error(error_text, content) == 'rate_limit'
+
+
 def parse_reset_timestamp(text: str, *, now: float | None = None) -> float | None:
     """解析额度重置时间，结果限制在 30 秒到最长冷却窗口之间。"""
     base = float(now) if now is not None else time.time()
@@ -934,7 +1129,7 @@ def _prune_entries(entries: dict[str, dict[str, Any]], now: float) -> dict[str, 
 
 
 def _load_persisted(db) -> dict[str, dict[str, Any]]:
-    """读取持久化冷却表，读取失败当作空表。"""
+    """读取持久化冷却表；有 db 时 SQLite settings 是唯一真相源。"""
     if db is None:
         return {}
     try:
@@ -946,25 +1141,120 @@ def _load_persisted(db) -> dict[str, dict[str, Any]]:
     return {str(key): dict(val) for key, val in raw.items() if isinstance(val, dict)}
 
 
-def _persist(db, entries: dict[str, dict[str, Any]]) -> None:
-    """尽力写回冷却表；只读库或异常都静默降级。"""
+def _mutate_settings(db, keys, mutator):
+    """原子更新 settings JSON；兼容测试中的简易 db 替身。"""
     if db is None or getattr(db, 'read_only', False):
-        return
+        return None
+    atomic = getattr(db, 'mutate_settings_json', None)
+    if callable(atomic):
+        try:
+            return atomic(keys, mutator)
+        except Exception:
+            return None
+    # 简化 db 替身没有原子辅助方法时，至少在同一进程锁内完成读改写。
     try:
-        db.set_setting(EXHAUSTED_SETTING_KEY, entries)
+        lock = getattr(db, '_lock', None)
+        if lock is None:
+            return None
+        from contextlib import nullcontext
+        with (lock if hasattr(lock, '__enter__') else nullcontext()):
+            values = {key: db.get_setting(key) for key in keys}
+            result = mutator(values)
+            for key in keys:
+                db.set_setting(key, values[key])
+            return result
     except Exception:
-        return
+        return None
+
+
+def _current_identity_fp(db, engine: str, account_id: str) -> str:
+    canonical = 'workbuddy' if is_workbuddy_engine(engine) else str(engine or '')
+    try:
+        kind, digest = ea.account_identity(db, canonical, account_id)
+    except Exception:
+        return ''
+    return f'{kind}:{digest}' if kind and digest else ''
+
+
+def _baseline_set(values, engine: str, account_id: str, fp: str) -> None:
+    canonical = 'workbuddy' if is_workbuddy_engine(engine) else engine
+    baselines = values.get(IDENTITY_FP_SETTING_KEY)
+    if not isinstance(baselines, dict):
+        baselines = {}
+        values[IDENTITY_FP_SETTING_KEY] = baselines
+    group = baselines.get(canonical)
+    if not isinstance(group, dict):
+        group = {}
+        baselines[canonical] = group
+    if fp:
+        group[str(account_id)] = fp
+    else:
+        group.pop(str(account_id), None)
+    if not group:
+        baselines.pop(canonical, None)
+
+
+def _baseline_get(values, engine: str, account_id: str) -> str:
+    canonical = 'workbuddy' if is_workbuddy_engine(engine) else engine
+    raw = values.get(IDENTITY_FP_SETTING_KEY)
+    group = raw.get(canonical) if isinstance(raw, dict) else None
+    value = group.get(str(account_id)) if isinstance(group, dict) else None
+    return str(value) if isinstance(value, str) else ''
+
+
+def _entry_slot(key: str, entry: dict) -> tuple[str, str]:
+    engine = str(entry.get('engine') or '')
+    account = str(entry.get('account_id') or '')
+    if (not engine or not account) and isinstance(key, str):
+        parts = key.split(':', 2)
+        if len(parts) == 3:
+            engine = engine or parts[0]
+            account = account or parts[1]
+    return engine, account
+
+
+def _alias_engines(engine: str) -> tuple[str, ...]:
+    return ('workbuddy', 'workbuddy_intl') if is_workbuddy_engine(engine) else (engine,)
+
+
+def _remove_entries(values: dict, engine: str, account_id: str,
+                    model: str | None = None) -> int:
+    entries = values.get(EXHAUSTED_SETTING_KEY)
+    if not isinstance(entries, dict):
+        return 0
+    aliases = _alias_engines(engine)
+    target = model_bucket(engine, model or '') if model is not None else None
+    removed = 0
+    for key, entry in list(entries.items()):
+        if not isinstance(entry, dict):
+            continue
+        slot_engine, slot_account = _entry_slot(str(key), entry)
+        if slot_engine not in aliases or slot_account != str(account_id):
+            continue
+        bucket = str(entry.get('bucket') or model_bucket(slot_engine, str(entry.get('model') or '')))
+        if target is not None and bucket != target:
+            continue
+        entries.pop(key, None)
+        removed += 1
+    return removed
+
+
+def _clear_memory(engine: str, account_id: str, model: str | None = None) -> None:
+    aliases = _alias_engines(engine)
+    target = model_bucket(engine, model or '') if model is not None else None
+    for key in list(_MEM_EXHAUSTED):
+        parts = str(key).split(':', 2)
+        if len(parts) != 3 or parts[0] not in aliases or parts[1] != str(account_id):
+            continue
+        if target is not None and parts[2] != target:
+            continue
+        _MEM_EXHAUSTED.pop(key, None)
 
 
 def _merged_entries(db, now: float) -> dict[str, dict[str, Any]]:
-    """合并持久化表与内存表，内存项覆盖同键旧值。"""
-    merged = _prune_entries(_load_persisted(db), now)
-    merged.update(_prune_entries(dict(_MEM_EXHAUSTED), now))
-    # 内存表同步清理，避免进程长跑后无限增长。
-    for key in list(_MEM_EXHAUSTED):
-        if key not in merged:
-            _MEM_EXHAUSTED.pop(key, None)
-    return merged
+    """有 db 时只读 SQLite；无 db 时才使用进程内表。"""
+    source = _load_persisted(db) if db is not None else dict(_MEM_EXHAUSTED)
+    return _prune_entries(source, now)
 
 
 def mark_account_exhausted(
@@ -976,21 +1266,55 @@ def mark_account_exhausted(
     reset_at: float | None = None,
     reason: str = '',
     now: float | None = None,
+    kind: str = 'exhausted',
+    cooldown_sec: float | None = None,
 ) -> dict[str, Any]:
-    """记录账号在某个模型桶上的冷却，默认冷却 5 分钟。"""
+    """记录账号在某个模型桶上的冷却，默认冷却 5 分钟；rate_limit 使用短冷却。"""
     base = float(now) if now is not None else time.time()
+    kind_value = 'rate_limit' if str(kind or '') == 'rate_limit' else 'exhausted'
     bucket = model_bucket(engine, model)
-    # WorkBuddy 命中全账号积分耗尽时，同步覆盖全部模型，统一记成 all 桶。
-    if engine == 'workbuddy' and _WORKBUDDY_ALL_CREDITS_RE.search(str(reason or '')):
+    wb_site = ''
+    if is_workbuddy_engine(engine):
+        try:
+            wb_site = _workbuddy_native_site(db, account_id) or workbuddy_engine_site(engine)
+        except Exception:
+            wb_site = workbuddy_engine_site(engine)
+    # WorkBuddy 国际站额度耗尽/英文限额提示按全账号桶冷却，并沿用限额重置时间。
+    if is_workbuddy_engine(engine) and (
+        wb_site == 'International' or _WORKBUDDY_ALL_CREDITS_RE.search(str(reason or ''))
+    ):
+        bucket = 'all'
+        if reset_at is None:
+            reset_at = parse_reset_timestamp(str(reason or ''), now=base)
+    elif is_workbuddy_engine(engine) and _WORKBUDDY_ALL_CREDITS_RE.search(str(reason or '')):
         bucket = 'all'
     # AGY 的 Google 账号二次核验影响该账号下全部模型，统一冷却全账号桶。
     if engine == 'agy' and _AGY_VERIFICATION_ERR_RE.search(str(reason or '')):
         bucket = 'all'
     key = f'{engine}:{account_id}:{bucket}'
     until = _safe_float(reset_at)
-    if until is None or until <= base:
-        until = base + DEFAULT_COOLDOWN_SEC
-    until = min(until, base + MAX_COOLDOWN_SEC)
+    if kind_value == 'rate_limit':
+        if until is None and cooldown_sec is None:
+            until = parse_reset_timestamp(str(reason or ''), now=base)
+        if cooldown_sec is not None:
+            secs = _safe_float(cooldown_sec)
+            if secs is not None:
+                secs = max(MIN_RATE_LIMIT_COOLDOWN_SEC, min(MAX_RATE_LIMIT_COOLDOWN_SEC, secs))
+                until = base + secs
+        if until is None or until <= base:
+            until = base + DEFAULT_RATE_LIMIT_COOLDOWN_SEC
+        else:
+            until = max(base + MIN_RATE_LIMIT_COOLDOWN_SEC, min(base + MAX_RATE_LIMIT_COOLDOWN_SEC, until))
+    else:
+        if until is None or until <= base:
+            if cooldown_sec is not None:
+                secs = _safe_float(cooldown_sec)
+                if secs is not None and secs > 0:
+                    until = base + secs
+        if until is None or until <= base:
+            until = base + DEFAULT_COOLDOWN_SEC
+        until = min(until, base + MAX_COOLDOWN_SEC)
+    identity = _current_identity_fp(db, engine, account_id)
     entry = {
         'engine': engine,
         'account_id': account_id,
@@ -999,12 +1323,47 @@ def mark_account_exhausted(
         'until': until,
         'marked_at': base,
         'reason': str(reason or '')[:300],
+        'kind': kind_value,
+        'identity_fp': identity,
     }
-    _MEM_EXHAUSTED[key] = entry
-    entries = _merged_entries(db, base)
-    entries[key] = entry
-    _persist(db, entries)
+    if db is None:
+        _MEM_EXHAUSTED[key] = entry
+    else:
+        def _write(values):
+            entries = values.get(EXHAUSTED_SETTING_KEY)
+            if not isinstance(entries, dict):
+                entries = {}
+                values[EXHAUSTED_SETTING_KEY] = entries
+            entries[key] = entry
+            if identity:
+                _baseline_set(values, engine, account_id, identity)
+        _mutate_settings(db, (EXHAUSTED_SETTING_KEY, IDENTITY_FP_SETTING_KEY), _write)
+        # db 模式顺手清除本进程历史内存残留，绝不写回或覆盖 DB。
+        _MEM_EXHAUSTED.pop(key, None)
     return dict(entry)
+
+
+def mark_account_rate_limited(
+    db,
+    engine: str,
+    account_id: str,
+    model: str = '',
+    *,
+    reason: str = '',
+    retry_after_sec: float | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """记录瞬时 429/频率/并发限流的短冷却（默认 45 秒，夹取 15~120 秒）。"""
+    return mark_account_exhausted(
+        db,
+        engine,
+        account_id,
+        model,
+        reason=reason,
+        now=now,
+        kind='rate_limit',
+        cooldown_sec=retry_after_sec,
+    )
 
 
 def get_account_cooldown(
@@ -1017,6 +1376,14 @@ def get_account_cooldown(
 ) -> dict[str, Any] | None:
     """取该账号当前仍生效的冷却项，精确桶优先于通用桶。"""
     base = float(now) if now is not None else time.time()
+    if db is not None:
+        # 仅当前账号有活跃桶时才做轻量存在性/身份核对，避免普通查询产生额外读。
+        bucket = model_bucket(engine, model)
+        if any(_entry_slot(key, entry) == (engine, account_id) and
+               (_safe_float(entry.get('until')) or 0.0) > base and
+               str(entry.get('bucket') or '') in (bucket, 'all')
+               for key, entry in _load_persisted(db).items() if isinstance(entry, dict)):
+            reconcile_account_cooldowns(db, engine=engine, account_id=account_id, active_only=True)
     bucket = model_bucket(engine, model)
     entries = _merged_entries(db, base)
     candidates: list[dict[str, Any]] = []
@@ -1033,31 +1400,263 @@ def get_account_cooldown(
         _safe_float(row.get('marked_at')) or 0.0,
         _safe_float(row.get('until')) or 0.0,
     ))
-    return dict(chosen)
+    result = dict(chosen)
+    # 兼容历史冷却条目：未记录 kind 时默认视为额度耗尽。
+    if not result.get('kind'):
+        result['kind'] = 'exhausted'
+    return result
 
 
-def clear_account_cooldown(db, engine: str, account_id: str, model: str | None = None) -> None:
-    """清除该账号的冷却；model 为 None 时清全部模型桶。"""
-    base = time.time()
-    prefix = f'{engine}:{account_id}:'
-    targets = {prefix + model_bucket(engine, model or '')} if model is not None else None
-    entries = _load_persisted(db)
-    changed = False
-    for key in list(entries):
-        if not key.startswith(prefix):
+def list_active_cooldowns(
+    db,
+    *,
+    engine: str | None = None,
+    account_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """只读列出未过期的账号冷却项，并透出 UTC+8 时间与 429 判定。"""
+    now = time.time()
+    if db is not None:
+        reconcile_account_cooldowns(db, engine=engine, account_id=account_id, active_only=True)
+    tz8 = _dt.timezone(_dt.timedelta(hours=8))
+    engine_filter = str(engine).strip() if engine is not None else None
+    account_filter = str(account_id) if account_id is not None else None
+    entries = _merged_entries(db, now)
+    name_cache: dict[tuple[str, str], str] = {}
+
+    def _account_name(eng: str, aid: str) -> str:
+        cache_key = (eng, aid)
+        if cache_key in name_cache:
+            return name_cache[cache_key]
+        label = ''
+        if db is not None:
+            try:
+                for row in ea.accounts(db, eng).get('items') or []:
+                    if isinstance(row, dict) and str(row.get('id') or '') == aid:
+                        label = str(row.get('name') or aid)
+                        break
+            except Exception:
+                label = ''
+            if not label and is_workbuddy_engine(eng):
+                try:
+                    for row in ea.all_workbuddy_accounts(db).get('items') or []:
+                        if isinstance(row, dict) and str(row.get('id') or '') == aid:
+                            label = str(row.get('name') or aid)
+                            break
+                except Exception:
+                    label = ''
+        if not label:
+            label = '默认账号' if aid == ea.DEFAULT else aid
+        name_cache[cache_key] = label
+        return label
+
+    def _cn_time(ts: float) -> str:
+        try:
+            return _dt.datetime.fromtimestamp(ts, tz8).strftime('%Y-%m-%d %H:%M:%S')
+        except (ValueError, OverflowError, OSError):
+            return ''
+
+    out: list[dict[str, Any]] = []
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
             continue
-        if targets is not None and key not in targets:
+        until = _safe_float(entry.get('until'))
+        if until is None or until <= now:
             continue
-        entries.pop(key, None)
-        changed = True
-    if changed:
-        _persist(db, entries)
-    for key in list(_MEM_EXHAUSTED):
-        if not key.startswith(prefix):
+        raw_engine = str(entry.get('engine') or '')
+        raw_account = str(entry.get('account_id') or '')
+        if (not raw_engine or not raw_account) and isinstance(key, str):
+            parts = key.split(':', 2)
+            if len(parts) == 3:
+                raw_engine = raw_engine or parts[0]
+                raw_account = raw_account or parts[1]
+        mapped_engine = raw_engine
+        if is_workbuddy_engine(raw_engine):
+            site = ''
+            try:
+                site = _workbuddy_native_site(db, raw_account)
+            except Exception:
+                site = ''
+            if site not in ('China', 'International'):
+                site = workbuddy_engine_site(raw_engine) or 'China'
+            mapped_engine = 'workbuddy_intl' if site == 'International' else 'workbuddy'
+        if engine_filter is not None and mapped_engine != engine_filter:
             continue
-        if targets is not None and key not in targets:
+        if account_filter is not None and raw_account != account_filter:
             continue
-        _MEM_EXHAUSTED.pop(key, None)
+        model = str(entry.get('model') or '')
+        bucket = str(entry.get('bucket') or model_bucket(mapped_engine, model))
+        marked_at = _safe_float(entry.get('marked_at'))
+        if marked_at is None:
+            marked_at = 0.0
+        reason = str(entry.get('reason') or '')
+        try:
+            until_iso = _dt.datetime.fromtimestamp(until, _dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+        except (ValueError, OverflowError, OSError):
+            until_iso = ''
+        out.append({
+            'engine': mapped_engine,
+            'account_id': raw_account,
+            'account_name': _account_name(mapped_engine, raw_account),
+            'model': model,
+            'bucket': bucket,
+            'until': until,
+            'until_iso': until_iso,
+            'until_cn': _cn_time(until),
+            'remaining_sec': int(math.ceil(max(0.0, until - now))),
+            'marked_at': marked_at,
+            'marked_at_cn': _cn_time(marked_at),
+            'reason': reason,
+            'kind': str(entry.get('kind') or 'exhausted'),
+            'is_429': bool(_COOLDOWN_429_RE.search(reason)),
+        })
+    out.sort(key=lambda item: (item['engine'], item['account_id'], item['bucket'], item['model']))
+    return out
+
+
+def clear_account_cooldown(db, engine: str, account_id: str, model: str | None = None,
+                         *, clear_identity_baseline: bool = False) -> None:
+    """清除该账号全部模型桶；WorkBuddy 双引擎别名同时清理。"""
+    if db is None:
+        _clear_memory(engine, account_id, model)
+        return
+    def _clear(values):
+        _remove_entries(values, engine, account_id, model)
+        if clear_identity_baseline and model is None:
+            _baseline_set(values, engine, account_id, '')
+    _mutate_settings(db, (EXHAUSTED_SETTING_KEY, IDENTITY_FP_SETTING_KEY), _clear)
+    _clear_memory(engine, account_id, model)
+
+
+def _cooldown_account_state(db, engine: str, account_id: str) -> tuple[bool, bool, str, bool]:
+    """返回 (索引是否已知, 账号是否存在, 当前身份摘要)。
+
+    没有索引且账号列表为空的临时 DB / mock 场景保持未知，不能把直接 mock 的
+    account_id 当孤儿清除；真实索引中存在该引擎时，空列表才表示已删除。
+    """
+    canonical = 'workbuddy' if is_workbuddy_engine(engine) else engine
+    raw = db.get_setting(ea.INDEX) if db is not None else None
+    raw_engines = raw if isinstance(raw, dict) else {}
+    known = canonical in raw_engines
+    exists = False
+    try:
+        group = (ea.all_workbuddy_accounts(db) if is_workbuddy_engine(canonical)
+                 else ea.accounts(db, canonical))
+        rows = group.get('items') or []
+        exists = any(isinstance(row, dict) and str(row.get('id') or '') == account_id for row in rows)
+        known = known or bool(rows)
+    except Exception:
+        pass
+    if not exists:
+        return known, False, '', False
+    fp = _current_identity_fp(db, engine, account_id)
+    ready = bool(fp)
+    if not ready:
+        try:
+            ready = is_account_ready(db, canonical, account_id)
+        except Exception:
+            ready = False
+    return known, True, fp, ready
+
+
+def reconcile_account_cooldowns(db, engine: str | None = None, account_id: str | None = None,
+                                active_only: bool = False) -> dict:
+    """核对槽位身份与存在性，清理换号/退出/删除留下的旧冷却。
+
+    全局模式只遍历冷却槽位；显式单账号核对即使没有冷却记录也建立身份基线。
+    active_only 不扫描无冷却账号；身份变化更新基线，同号刷新凭据保留真实长周期
+    exhausted 记录。
+    """
+    empty = {'cleared': 0, 'affected_accounts': [], 'baselines_updated': 0}
+    if db is None:
+        return empty
+    now = time.time()
+    engine_filter = str(engine).strip() if engine is not None else None
+    account_filter = str(account_id) if account_id is not None else None
+    slots: dict[tuple[str, str], list[tuple[str, str, float]]] = {}
+    for key, entry in _load_persisted(db).items():
+        if not isinstance(entry, dict):
+            continue
+        until = _safe_float(entry.get('until')) or 0.0
+        if active_only and until <= now:
+            continue
+        slot_engine, slot_account = _entry_slot(key, entry)
+        if engine_filter and slot_engine not in _alias_engines(engine_filter):
+            continue
+        if account_filter is not None and slot_account != account_filter:
+            continue
+        fp = str(entry.get('identity_fp') or '')
+        slots.setdefault((slot_engine, slot_account), []).append((str(key), fp, until))
+    # 终端登录退出等显式单账号核对需要在零冷却历史时也建立基线，避免第一次
+    # 换号因没有可比对指纹而漏清；全局/active_only 轻量查询仍只遍历冷却槽位。
+    if engine_filter and account_filter is not None and not active_only:
+        slots.setdefault((engine_filter, account_filter), [])
+    affected: set[tuple[str, str]] = set()
+    decisions: list[dict] = []
+    baseline_updates = 0
+    # 同一 WorkBuddy 账号两个别名只检查一次，避免重复读凭据。
+    checked: dict[tuple[str, str], tuple[bool, bool, str, bool]] = {}
+    for (slot_engine, slot_account), rows in slots.items():
+        state_key = (('workbuddy' if is_workbuddy_engine(slot_engine) else slot_engine), slot_account)
+        if state_key not in checked:
+            checked[state_key] = _cooldown_account_state(db, state_key[0], slot_account)
+        known, exists, current_fp, ready = checked[state_key]
+        # 未知索引（纯内存/mock 测试）不做破坏性自愈。
+        if not known:
+            continue
+        baselines = db.get_setting(IDENTITY_FP_SETTING_KEY)
+        prev_fp = _baseline_get({IDENTITY_FP_SETTING_KEY: baselines}, slot_engine, slot_account)
+        entry_fps = {fp for _key, fp, _until in rows if fp}
+        orphan = not exists
+        no_credentials = exists and not ready
+        changed = bool(current_fp and ((prev_fp and prev_fp != current_fp) or
+                                      (entry_fps and entry_fps != {current_fp})))
+        if orphan or no_credentials or changed:
+            decisions.append({'engine': slot_engine, 'account_id': slot_account,
+                              'reason': 'orphan' if orphan else ('no_credentials' if no_credentials else 'identity_changed'),
+                              'expected_baseline': prev_fp})
+            affected.add(state_key)
+        elif current_fp and not prev_fp:
+            decisions.append({'engine': slot_engine, 'account_id': slot_account,
+                              'reason': 'baseline', 'expected_baseline': prev_fp})
+            baseline_updates += 1
+    if not decisions:
+        return empty
+    def _apply(values):
+        cleared = 0
+        updated = 0
+        touched: set[tuple[str, str]] = set()
+        for decision in decisions:
+            slot_engine = decision['engine']
+            slot_account = decision['account_id']
+            # 若另一槽已修改基线，则不覆盖其更新；已清理的空槽自然幂等。
+            if _baseline_get(values, slot_engine, slot_account) != decision['expected_baseline']:
+                continue
+            if decision['reason'] == 'baseline':
+                fp = _current_identity_fp(db, slot_engine, slot_account)
+                if fp:
+                    _baseline_set(values, slot_engine, slot_account, fp)
+                    updated += 1
+                continue
+            count = _remove_entries(values, slot_engine, slot_account)
+            cleared += count
+            touched.add(('workbuddy' if is_workbuddy_engine(slot_engine) else slot_engine, slot_account))
+            if decision['reason'] == 'identity_changed':
+                fp = _current_identity_fp(db, slot_engine, slot_account)
+                if fp:
+                    _baseline_set(values, slot_engine, slot_account, fp)
+                    updated += 1
+            else:
+                _baseline_set(values, slot_engine, slot_account, '')
+        for eng, aid in touched:
+            _clear_memory(eng, aid)
+        return {'cleared': cleared, 'affected_accounts': [f'{e}:{a}' for e, a in sorted(touched)],
+                'baselines_updated': updated}
+    result = _mutate_settings(db, (EXHAUSTED_SETTING_KEY, IDENTITY_FP_SETTING_KEY), _apply)
+    if result is None:
+        return empty
+    if result['cleared']:
+        result['affected_accounts'] = sorted(set(result['affected_accounts']) | {f'{e}:{a}' for e, a in affected})
+    return result
 
 
 def is_account_ready(db, engine: str, account_id: str) -> bool:
@@ -1078,7 +1677,7 @@ def is_account_ready(db, engine: str, account_id: str) -> bool:
     if engine == 'kimi':
         with ea.bound(db, 'kimi', account_id):
             return bool(usage_core.inspect_kimi_local_auth(target_home, db).get('logged_in'))
-    if engine == 'workbuddy':
+    if is_workbuddy_engine(engine):
         return bool(usage_core.inspect_workbuddy_local_auth(target_home).get('logged_in'))
     if engine == 'muse':
         return bool(usage_core.inspect_muse_local_auth(target_home).get('logged_in'))
@@ -1113,16 +1712,191 @@ def _workbuddy_native_models(target_home: Path, binary: str, site: str) -> set[s
     return set()
 
 
+def _workbuddy_bound(db, account_id: str) -> bool:
+    """判断 WorkBuddy 账号是否存在网关渠道绑定。"""
+    try:
+        return bool((gb.bindings(db) or {}).get('workbuddy', {}).get(account_id))
+    except Exception:
+        return False
+
+
+def _workbuddy_legacy_unknown_group(db, items: list[dict[str, Any]]) -> bool:
+    """判断是否为无站点元数据的历史单站 WorkBuddy 账号组（含默认槽位且全未知、无网关绑定）。"""
+    try:
+        has_default = any(str((row or {}).get('id') or '') == ea.DEFAULT for row in items)
+        if not has_default:
+            return False
+        for row in items:
+            account_id = str((row or {}).get('id') or '')
+            if not account_id:
+                continue
+            if _workbuddy_bound(db, account_id):
+                return False
+            if _workbuddy_native_site(db, account_id) in ('China', 'International'):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _workbuddy_native_site(db, account_id: str) -> str:
-    """仅在无网关绑定且原生已登录时返回站点，供跨站切号隔离使用。"""
-    if gb.bindings(db).get('workbuddy', {}).get(account_id):
+    """返回 WorkBuddy 账号原生站点：优先槽位显式记录，其次本地授权识别。"""
+    try:
+        raw = ea.raw_registry(db).get('workbuddy') if db is not None else None
+        if isinstance(raw, dict):
+            for row in raw.get('items') or []:
+                if isinstance(row, dict) and str(row.get('id') or '') == str(account_id):
+                    row_site = row.get('site')
+                    if row_site in ('China', 'International'):
+                        return str(row_site)
+                    break
+    except Exception:
+        pass
+    # 网关绑定账号没有原生站点时保持未知，避免误用残留本地授权。
+    if _workbuddy_bound(db, account_id):
         return ''
+    try:
+        site = ea.account_site(db, 'workbuddy', account_id)
+        if site in ('China', 'International'):
+            return site
+    except Exception:
+        pass
     try:
         target_home = ea.home('workbuddy', account_id, HOME_DIR)
         auth = usage_core.inspect_workbuddy_local_auth(target_home)
     except Exception:
         return ''
     return str(auth.get('site') or '') if auth.get('logged_in') is True else ''
+
+
+def _native_models_from_raw(raw: Any, *, filter_placeholder: bool = False, now: float | None = None) -> set[str] | None:
+    """解析已发现模型缓存，兼容列表与带时间戳的对象形态，空或过期返回 None。"""
+    if raw is None:
+        return None
+    items: Any = raw
+    if isinstance(raw, dict):
+        base = float(now) if now is not None else time.time()
+        # 缓存若自带时间戳，明显过期时视为不可信，交由调用方 fail-open。
+        ts = None
+        for key in ('updated_at', 'observed_at', 'queried_at', 'discovered_at', 'fetched_at', 'timestamp', 'ts'):
+            value = raw.get(key)
+            if value is None:
+                continue
+            ts = _safe_float(value)
+            if ts is None and isinstance(value, str) and value.strip():
+                try:
+                    parsed = _dt.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+                    ts = parsed.timestamp()
+                except ValueError:
+                    ts = None
+            if ts is not None:
+                break
+        if ts is not None and base - ts > _NATIVE_MODEL_CACHE_MAX_AGE_SEC:
+            return None
+        items = None
+        for key in ('models', 'items', 'data', 'ids'):
+            if isinstance(raw.get(key), (list, tuple)):
+                items = raw.get(key)
+                break
+        if items is None:
+            return None
+    if not isinstance(items, (list, tuple)):
+        return None
+    models: set[str] = set()
+    for item in items:
+        raw_id = item.get('id') if isinstance(item, dict) else item
+        if not isinstance(raw_id, str):
+            continue
+        model_id = raw_id.strip()
+        if not model_id:
+            continue
+        if filter_placeholder and model_id.lower().startswith('model_placeholder_'):
+            continue
+        models.add(model_id)
+    return models or None
+
+
+def _read_discovered_cache(db, key: str) -> Any:
+    """安全读取模型发现缓存，读取失败或键缺失返回 None。"""
+    if db is None:
+        return None
+    try:
+        return db.get_setting(key)
+    except Exception:
+        return None
+
+
+def _native_account_models(db, engine: str, account_id: str) -> set[str] | None:
+    """读取候选账号的原生模型目录；缺失或异常返回 None 供上层 fail-open。"""
+    eng = str(engine or '').strip().lower()
+    try:
+        if is_workbuddy_engine(eng):
+            target_home = ea.home(eng, account_id, HOME_DIR)
+            auth = usage_core.inspect_workbuddy_local_auth(target_home)
+            if auth.get('logged_in') is not True:
+                return None
+            site = str(auth.get('site') or workbuddy_engine_site(eng))
+            models = _workbuddy_native_models(target_home, ENGINE_SPECS[eng]['binary'], site)
+            return models or None
+        if eng == 'agy':
+            # 优先读取候选账号自身作用域缓存，缺失或过期时再回退全局缓存。
+            keys: list[str] = []
+            for key in (ea.scoped('agy_last_discovered_models', account_id), 'agy_last_discovered_models'):
+                if key not in keys:
+                    keys.append(key)
+            for key in keys:
+                models = _native_models_from_raw(
+                    _read_discovered_cache(db, key), filter_placeholder=True,
+                )
+                if models:
+                    return models
+            return None
+        if eng == 'codex':
+            key = ea.scoped('codex_last_discovered_models', account_id)
+            return _native_models_from_raw(_read_discovered_cache(db, key))
+        if eng == 'droid':
+            return _native_models_from_raw(_read_discovered_cache(db, 'droid_last_discovered_models'))
+        if eng in ('pi', 'openclaw'):
+            key = ea.scoped(f'{eng}_last_discovered_models', account_id)
+            return _native_models_from_raw(_read_discovered_cache(db, key))
+    except Exception:
+        return None
+    return None
+
+
+def _normalize_model_id(value: Any) -> str:
+    """规范化模型 ID：去空白、转小写并剥离常见网关前缀。"""
+    text = str(value or '').strip().lower()
+    for prefix in ('tailai_gateway/', 'tailai-gateway/'):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    return text
+
+
+def _model_id_variants(value: Any) -> set[str]:
+    """生成模型 ID 匹配变体，兼容带渠道前缀与大小写差异。"""
+    norm = _normalize_model_id(value)
+    if not norm:
+        return set()
+    variants = {norm}
+    if '/' in norm:
+        tail = norm.rsplit('/', 1)[-1].strip()
+        if tail:
+            variants.add(tail)
+    return variants
+
+
+def _models_support_target(catalog: set[str], model: str) -> bool:
+    """按规范化模型 ID 判断目录是否包含目标模型。"""
+    target = _model_id_variants(model)
+    if not target:
+        return True
+    known: set[str] = set()
+    for item in catalog:
+        known.update(_model_id_variants(item))
+    return bool(target & known)
 
 
 def account_supports_model(db, engine: str, account_id: str, model: str = '') -> bool:
@@ -1150,15 +1924,17 @@ def account_supports_model(db, engine: str, account_id: str, model: str = '') ->
     # 无渠道绑定时按原生引擎处理；pi 的网关前缀模型不能走原生账号。
     if engine == 'pi' and model.startswith(('tailai_gateway/', 'tailai-gateway/')):
         return False
-    if engine == 'workbuddy' and model not in ('default', 'default-model'):
-        target_home = ea.home(engine, account_id, HOME_DIR)
-        auth = usage_core.inspect_workbuddy_local_auth(target_home)
-        # 纯 mock 环境没有本地缓存和包目录时保持既有兼容行为。
-        if auth.get('logged_in') is True:
-            models = _workbuddy_native_models(target_home, ENGINE_SPECS['workbuddy']['binary'], str(auth.get('site') or ''))
-            if models:
-                return model in models
-    return True
+    # 默认模型别名不参与原生目录过滤，避免误伤 CLI 默认模型。
+    if model.lower() in ('default', 'default-model'):
+        return True
+    try:
+        catalog = _native_account_models(db, engine, account_id)
+    except Exception:
+        return True
+    # 目录缺失、为空或异常时严格 fail-open，保持既有兼容行为。
+    if not catalog:
+        return True
+    return _models_support_target(catalog, model)
 
 
 def _card_observed_at(card: dict[str, Any] | None) -> float | None:
@@ -1218,17 +1994,110 @@ def _window_matches_bucket(label: str, bucket: str) -> bool:
     return True
 
 
+def _window_explicit_group(win: dict[str, Any]) -> str:
+    """读取窗口显式声明的 model_group 字段，空值返回空串。"""
+    value = str(win.get('model_group') or '').strip().lower()
+    return '' if value in ('', 'all') else value
+
+
+def _claude_window_group(win: dict[str, Any]) -> str:
+    """识别 Claude 窗口归属：opus / sonnet / 空串（基础通用窗口）。"""
+    explicit = _window_explicit_group(win)
+    if explicit:
+        if 'opus' in explicit:
+            return 'opus'
+        if 'sonnet' in explicit:
+            return 'sonnet'
+        return explicit
+    low = str(win.get('label') or '').lower()
+    if 'opus' in low:
+        return 'opus'
+    if 'sonnet' in low:
+        return 'sonnet'
+    return ''
+
+
+def _workbuddy_window_model(win: dict[str, Any]) -> str:
+    """读取 WorkBuddy 窗口明确对应的模型名；无法识别具体模型时返回空串。"""
+    for key in ('model', 'model_id', 'model_name'):
+        value = str(win.get(key) or '').strip().lower()
+        if value and value != 'all':
+            return value
+    label = str(win.get('label') or '').strip().lower()
+    if not label:
+        return ''
+    first = label.split()[0]
+    # 标签首段形如模型 ID（含连字符或点号）时视为模型专属窗口，排除 5h/7d 等时间标签。
+    if (re.fullmatch(r'[a-z0-9][a-z0-9._-]{2,}', first)
+            and ('-' in first or '.' in first)
+            and not re.fullmatch(r'\d+[hdwm]', first)):
+        return first
+    return ''
+
+
+def select_model_windows(engine: str, model: str, windows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按引擎与模型分组筛选参与评估的额度窗口，区分基础窗口与模型组专属窗口。"""
+    selected = [win for win in windows if isinstance(win, dict)]
+    if not selected:
+        return []
+    eng = str(engine or '').strip().lower()
+    if eng == 'claude':
+        bucket = model_bucket('claude', model)
+        picked: list[dict[str, Any]] = []
+        for win in selected:
+            group = _claude_window_group(win)
+            if bucket == 'opus':
+                # Opus 只评估基础窗口与 Opus 专属窗口。
+                if group in ('', 'opus'):
+                    picked.append(win)
+            elif bucket == 'sonnet':
+                # Sonnet 只评估基础窗口与 Sonnet 专属窗口。
+                if group in ('', 'sonnet'):
+                    picked.append(win)
+            else:
+                # 其他模型只评估基础窗口，排除 Opus/Sonnet 专属窗口。
+                if group == '':
+                    picked.append(win)
+        return picked
+    if eng == 'agy':
+        bucket = model_bucket('agy', model)
+        if bucket in ('gemini', 'claude_gpt'):
+            matched = [win for win in selected if _window_matches_bucket(win.get('label'), bucket)]
+            # 全部窗口都没有组关键字时 fail-open 回退全量窗口。
+            if matched:
+                return matched
+        return selected
+    if is_workbuddy_engine(eng):
+        current = _normalize_model_id(model)
+        if not current:
+            return selected
+        explicit_any = any(_workbuddy_window_model(win) for win in selected)
+        if not explicit_any:
+            return selected
+        picked = []
+        for win in selected:
+            win_model = _workbuddy_window_model(win)
+            if not win_model:
+                # 通用基础窗口始终参与评估。
+                picked.append(win)
+            elif _models_support_target({win_model}, current) or _models_support_target({current}, win_model):
+                picked.append(win)
+        return picked
+    # 其他引擎：仅当未来窗口显式携带 model_group 字段时按组过滤，否则取全部。
+    if not any(_window_explicit_group(win) for win in selected):
+        return selected
+    bucket = model_bucket(eng, model)
+    picked = []
+    for win in selected:
+        group = _window_explicit_group(win)
+        if not group or group == bucket:
+            picked.append(win)
+    return picked
+
+
 def _evaluate_windows(windows: list[dict[str, Any]], engine: str, model: str, now: float) -> dict[str, Any] | None:
     """按模型组过滤窗口并计算最差剩余额度；无有效窗口时返回 None。"""
-    bucket = model_bucket(engine, model)
-    selected = [win for win in windows if isinstance(win, dict)]
-    if engine == 'agy' and bucket in ('gemini', 'claude_gpt'):
-        matched = [win for win in selected if _window_matches_bucket(win.get('label'), bucket)]
-        # 全部窗口都没有组关键字时退回全量窗口。
-        if matched:
-            selected = matched
-    if engine == 'claude' and bucket != 'opus':
-        selected = [win for win in selected if 'opus' not in str(win.get('label') or '').lower()]
+    selected = select_model_windows(engine, model, windows)
     used_values: list[float] = []
     for win in selected:
         reset_ts = qf._parse_reset_ts(win)
@@ -1393,6 +2262,9 @@ def evaluate_account_quota(
                 if isinstance(windows, list) and windows:
                     verdict = _evaluate_windows(windows, engine, model, base)
                     if verdict is not None:
+                        mode = str(card_data.get('display_mode') or '')
+                        if mode == 'free_quota':
+                            verdict = {**verdict, 'billing_mode': 'free_quota'}
                         result = {**verdict, 'observed_at': observed_at}
 
     # 步骤 D：冷却态合并；仅当更晚的可用观测出现才视为恢复。
@@ -1401,7 +2273,7 @@ def evaluate_account_quota(
         marked_at = _safe_float(cooldown.get('marked_at')) or 0.0
         recovered = (
             result['status'] == 'available'
-            and card is not None
+            and card_data is not None
             and result['observed_at'] is not None
             and float(result['observed_at']) > marked_at
         )
@@ -1433,9 +2305,20 @@ async def select_failover_account(
         return None
     excluded = set(exclude_accounts or ())
     current = str(current_account or '')
-    # 原生 WorkBuddy 双站账号的模型与币种体系不同，自动切号不得跨站；
-    # 其他积分制渠道按卡片/快照里的 site 自动隔离。
-    current_scope = account_isolation_scope(db, engine, current)
+    # 原生 WorkBuddy 双站账号的模型与币种体系不同，自动切号不得跨站；站点未知直接 fail-closed。
+    legacy_wb = False
+    if is_workbuddy_engine(engine):
+        current_scope = _workbuddy_native_site(db, current)
+        if engine == 'workbuddy' and current_scope == 'International':
+            items = ea.accounts(db, 'workbuddy_intl').get('items') or []
+        legacy_wb = _workbuddy_legacy_unknown_group(db, items)
+        if current_scope not in ('China', 'International') and legacy_wb and not _workbuddy_bound(db, current):
+            # 仅兼容无站点元数据且含默认槽位的历史单站账号组，按默认中国站处理。
+            current_scope = 'China'
+        if current_scope not in ('China', 'International') or _workbuddy_bound(db, current):
+            return None
+    else:
+        current_scope = account_isolation_scope(db, engine, current)
     candidates: list[tuple[int, str, str]] = []
     for idx, row in enumerate(items):
         account_id = str(row.get('id') or '')
@@ -1443,8 +2326,18 @@ async def select_failover_account(
             continue
         if not is_account_ready(db, engine, account_id):
             continue
-        if current_scope and account_isolation_scope(db, engine, account_id) not in ('', current_scope):
-            continue
+        if is_workbuddy_engine(engine):
+            cand_scope = _workbuddy_native_site(db, account_id)
+            if cand_scope not in ('China', 'International') and legacy_wb:
+                cand_scope = 'China'
+            if cand_scope not in ('China', 'International') or cand_scope != current_scope:
+                continue
+            if _workbuddy_bound(db, account_id):
+                continue
+        elif current_scope:
+            cand_scope = account_isolation_scope(db, engine, account_id)
+            if cand_scope not in ('', current_scope):
+                continue
         if not account_supports_model(db, engine, account_id, model):
             continue
         candidates.append((idx, account_id, str(row.get('name') or account_id)))
@@ -1473,8 +2366,8 @@ async def select_failover_account(
             cards_by_id = {}
 
     # 首次探测前拿不到当前账号站点时，用探测卡片补全隔离域，
-    # 让其他带 site 字段的积分制渠道也能在首轮正确隔离站点。
-    if not current_scope:
+    # 让其他带 site 字段的积分制渠道也能在首轮正确隔离站点；WorkBuddy 已 fail-closed 不回填。
+    if not current_scope and not is_workbuddy_engine(engine):
         current_scope = account_isolation_scope(db, engine, current, card=cards_by_id.get(current))
 
     # 探测结果里含积分卡时顺手落盘快照，供下一轮发前预切零网络复用。
@@ -1489,8 +2382,21 @@ async def select_failover_account(
     for idx, account_id, label in candidates:
         card = cards_by_id.get(account_id)
         # 卡片带回的 site 与当前隔离域不一致时同样跳过，防止跨站切号。
-        if current_scope and account_isolation_scope(db, engine, account_id, card=card) not in ('', current_scope):
-            continue
+        if engine == 'workbuddy':
+            cand_scope = _workbuddy_native_site(db, account_id)
+            if cand_scope not in ('China', 'International') and legacy_wb:
+                cand_scope = 'China'
+            if cand_scope not in ('China', 'International') or cand_scope != current_scope:
+                continue
+            if _workbuddy_bound(db, account_id):
+                continue
+            card_site = str((card or {}).get('site') or '') if isinstance(card, dict) else ''
+            if card_site and card_site != current_scope:
+                continue
+        elif current_scope:
+            cand_scope = account_isolation_scope(db, engine, account_id, card=card)
+            if cand_scope not in ('', current_scope):
+                continue
         verdict = evaluate_account_quota(db, engine, account_id, model, card=card)
         if verdict['status'] == 'exhausted':
             continue
@@ -1512,6 +2418,98 @@ async def select_failover_account(
     }
 
 
+def list_eligible_accounts(
+    db,
+    engine: str,
+    current_account: str = '',
+    model: str = '',
+    *,
+    exclude_accounts: set[str] | None = None,
+    include_current: bool = True,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """纯只读列出该引擎当前可用的候选账号，零网络请求、绝不切号。
+
+    严格复用现有过滤规则：就绪态、WorkBuddy 双站隔离与网关绑定保护、
+    非 WorkBuddy 的隔离域、模型支持、额度/冷却评估，并按积分排序规则排序。
+    """
+    base = float(now) if now is not None else time.time()
+    try:
+        items = ea.accounts(db, engine).get('items') or []
+    except Exception:
+        return []
+    current = str(current_account or '')
+    excluded = {str(aid) for aid in (exclude_accounts or ())}
+    legacy_wb = False
+    restrict_to_current = False
+    if is_workbuddy_engine(engine):
+        current_scope = _workbuddy_native_site(db, current)
+        if engine == 'workbuddy' and current_scope == 'International':
+            try:
+                items = ea.accounts(db, 'workbuddy_intl').get('items') or []
+            except Exception:
+                return []
+        legacy_wb = _workbuddy_legacy_unknown_group(db, items)
+        if (current_scope not in ('China', 'International') and legacy_wb
+                and not _workbuddy_bound(db, current)):
+            # 仅兼容无站点元数据且含默认槽位的历史单站账号组，按默认中国站处理。
+            current_scope = 'China'
+        if current_scope not in ('China', 'International') or _workbuddy_bound(db, current):
+            # 站点未知或当前账号为网关绑定时，只允许返回当前账号自身或空。
+            restrict_to_current = True
+    else:
+        current_scope = account_isolation_scope(db, engine, current)
+    prefer_expiring = is_prefer_expiring_credits_enabled(db)
+    evaluated: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    for idx, row in enumerate(items):
+        if not isinstance(row, dict):
+            continue
+        account_id = str(row.get('id') or '')
+        if not account_id or account_id in excluded:
+            continue
+        is_current = bool(current) and account_id == current
+        if is_current and not include_current:
+            continue
+        if restrict_to_current and not is_current:
+            continue
+        if not is_account_ready(db, engine, account_id):
+            continue
+        if is_workbuddy_engine(engine):
+            if not restrict_to_current:
+                cand_scope = _workbuddy_native_site(db, account_id)
+                if cand_scope not in ('China', 'International') and legacy_wb:
+                    cand_scope = 'China'
+                if cand_scope not in ('China', 'International') or cand_scope != current_scope:
+                    continue
+                if _workbuddy_bound(db, account_id):
+                    continue
+                snapshot = get_credit_quota_snapshot(db, engine, account_id, now=base)
+                card_site = str((snapshot or {}).get('site') or '') if isinstance(snapshot, dict) else ''
+                if card_site and card_site != current_scope:
+                    continue
+        elif current_scope:
+            cand_scope = account_isolation_scope(db, engine, account_id)
+            if cand_scope not in ('', current_scope):
+                continue
+        if not account_supports_model(db, engine, account_id, model):
+            continue
+        verdict = evaluate_account_quota(db, engine, account_id, model, now=base)
+        if verdict.get('status') == 'exhausted':
+            continue
+        rank = credit_candidate_rank(verdict, idx, prefer_expiring=prefer_expiring)
+        evaluated.append((rank, {
+            'account_id': account_id,
+            'account_label': str(row.get('name') or account_id),
+            'status': verdict.get('status'),
+            'score': verdict.get('score'),
+            'billing_mode': verdict.get('billing_mode'),
+            'nearest_expire_at': verdict.get('nearest_expire_at'),
+            'is_current': is_current,
+        }))
+    evaluated.sort(key=lambda item: item[0])
+    return [row for _, row in evaluated]
+
+
 def activate_failover_account(db, engine: str, target_account: str) -> dict[str, Any]:
     """把指定账号设为引擎当前激活账号，并反向同步子代理账号偏好。"""
     # 切号前安全读取原激活账号，供同引擎判断是否需要保留刻意分号。
@@ -1519,6 +2517,46 @@ def activate_failover_account(db, engine: str, target_account: str) -> dict[str,
         before_active = ea.accounts(db, engine)['active']
     except Exception:
         before_active = ''
+    if is_workbuddy_engine(engine):
+        before_site = _workbuddy_native_site(db, before_active)
+        target_site = _workbuddy_native_site(db, target_account)
+        bound_before = _workbuddy_bound(db, before_active)
+        bound_target = _workbuddy_bound(db, target_account)
+        known_sites: set[str] = set()
+        try:
+            for row in ea.accounts(db, engine).get('items') or []:
+                row_id = str((row or {}).get('id') or '')
+                row_site = _workbuddy_native_site(db, row_id)
+                if row_site in ('China', 'International'):
+                    known_sites.add(row_site)
+        except Exception:
+            pass
+        strict_context = bool(
+            before_site in ('China', 'International')
+            or target_site in ('China', 'International')
+            or bound_before or bound_target or known_sites
+        )
+        if strict_context:
+            if bound_target or bound_before:
+                raise ValueError('WorkBuddy 网关绑定账号不允许自动切号')
+            if (before_site not in ('China', 'International')
+                    or target_site not in ('China', 'International')
+                    or before_site != target_site):
+                raise ValueError('WorkBuddy 故障转移仅允许同站点账号切换')
+        else:
+            # 兼容仅存历史账号偏好、无站点元数据的旧数据建号流程；新库站点未知直接拒绝。
+            legacy_prefs = False
+            try:
+                legacy_prefs = isinstance(db.get_setting('ui_prefs'), dict)
+            except Exception:
+                legacy_prefs = True
+            try:
+                wb_items = ea.accounts(db, engine).get('items') or []
+            except Exception:
+                wb_items = []
+            legacy_group = _workbuddy_legacy_unknown_group(db, wb_items)
+            if not legacy_prefs and not legacy_group:
+                raise ValueError('WorkBuddy 账号站点未知，拒绝自动切换')
     group = ea.change(db, engine, activate=target_account)
     changed, updated_prefs = False, None
     try:
@@ -1598,7 +2636,16 @@ async def maybe_pre_switch_account(
     if current_eval.get('billing_mode') != 'credits':
         return None
     cur_exp = _safe_float(current_eval.get('nearest_expire_at'))
-    current_scope = account_isolation_scope(db, engine, current_account)
+    legacy_wb = False
+    if is_workbuddy_engine(engine):
+        current_scope = _workbuddy_native_site(db, current_account)
+        legacy_wb = _workbuddy_legacy_unknown_group(db, items)
+        if current_scope not in ('China', 'International') and legacy_wb and not _workbuddy_bound(db, current_account):
+            current_scope = 'China'
+        if current_scope not in ('China', 'International') or _workbuddy_bound(db, current_account):
+            return None
+    else:
+        current_scope = account_isolation_scope(db, engine, current_account)
     current = str(current_account or '')
     best: tuple[tuple[Any, ...], dict[str, Any], str] | None = None
     for idx, row in enumerate(items):
@@ -1607,8 +2654,18 @@ async def maybe_pre_switch_account(
             continue
         if not is_account_ready(db, engine, account_id):
             continue
-        if current_scope and account_isolation_scope(db, engine, account_id) not in ('', current_scope):
-            continue
+        if is_workbuddy_engine(engine):
+            cand_scope = _workbuddy_native_site(db, account_id)
+            if cand_scope not in ('China', 'International') and legacy_wb:
+                cand_scope = 'China'
+            if cand_scope not in ('China', 'International') or cand_scope != current_scope:
+                continue
+            if _workbuddy_bound(db, account_id):
+                continue
+        elif current_scope:
+            cand_scope = account_isolation_scope(db, engine, account_id)
+            if cand_scope not in ('', current_scope):
+                continue
         if not account_supports_model(db, engine, account_id, model):
             continue
         verdict = evaluate_account_quota(db, engine, account_id, model, now=base)

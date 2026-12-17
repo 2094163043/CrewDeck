@@ -286,9 +286,6 @@ async function main() {
   const cowork = tools.renderCoworkSettingsCards();
   assert.match(cowork, /原生插件中心[\s\S]*data-open-ext-hub="skills"/);
   const events = fs.readFileSync(path.join(root, 'static/src/90_events_init.js'), 'utf8');
-  assert.match(events, /extHubTab && typeof openExtensionsHubSheet === 'function'\) openExtensionsHubSheet\(extHubTab\)/);
-  const extensions = fs.readFileSync(path.join(root, 'static/src/89_extensions_hub.js'), 'utf8');
-  assert.match(extensions, /if \(initialTab === 'plugins'\) return callGlobal\('openPluginsCenterSheet', \[options\]\)/);
   assert.match(events, /coworkOpen === 'plugins' && typeof openPluginsCenterSheet === 'function'\) openPluginsCenterSheet\(\)/);
   assert.match(events, /setBoundedMap\(state\.traceOpenOverrides, tkey, opening, 300\)/);
 
@@ -467,20 +464,19 @@ async function main() {
     ] },
   });
   const inlineSegments = inline.buildTurnSegments(inlineMsg, inline.ensureStageMetrics(inlineMsg), { thinking: '', content: '' });
-  assert.deepEqual(Array.from(inlineSegments, seg => seg.type), ['worklog', 'subagent', 'worklog', 'subagent', 'worklog']);
-  assert.deepEqual(Array.from(inlineSegments[1].runs, run => run.id), ['sa_1']);
-  assert.deepEqual(Array.from(inlineSegments[3].runs, run => run.id), ['sa_2']);
-  assert.equal(inlineSegments[0].closedBySubagent, true);
-  assert.equal(inlineSegments[2].closedBySubagent, true);
+  assert.deepEqual(Array.from(inlineSegments, seg => seg.type), ['worklog']);
+  assert.deepEqual(Array.from(inlineSegments[0].inlineSubagentBatches, batch => Array.from(batch.runs, run => run.id)),
+    [['sa_1'], ['sa_2']], '子代理批次按真实时间线原位内联进同一思考框');
+  assert.deepEqual(Array.from(inlineSegments[0].inlineSubagentBatches, batch => batch.offset), [2, 5]);
   const inlineHtml = inline.renderCard(inlineMsg, 0);
   const inlineOrder = ['思考1', 'data-subagent-id="sa_1"', '思考2', 'data-subagent-id="sa_2"', '思考3', '最终正文'].map(text => inlineHtml.indexOf(text));
   assert.ok(inlineOrder.every((pos, index) => pos >= 0 && (!index || pos > inlineOrder[index - 1])), JSON.stringify(inlineOrder));
   assert.equal((inlineHtml.match(/class="subagent-list"/g) || []).length, 2, '每个原位边界各有一个卡片列表，顶部不得重复堆叠');
   assert.equal((inlineHtml.match(/<small class="subagent-level">子代理1<\/small>/g) || []).length, 1);
   assert.equal((inlineHtml.match(/<small class="subagent-level">子代理2<\/small>/g) || []).length, 1);
-  assert.deepEqual(worklogKeys(inlineHtml), ['think', 'think_1', 'think_2']);
+  assert.deepEqual(worklogKeys(inlineHtml), ['think']);
   const inlineSpans = inlineSegments.filter(seg => seg.type === 'worklog').map(seg => inline.worklogSpanMs(inlineMsg, inlineMsg.stage_metrics, seg));
-  assert.deepEqual(Array.from(inlineSpans), [1400, 1600, 2000], '封口按前段末项结束时刻收边，后段不重复计入子代理耗时');
+  assert.deepEqual(Array.from(inlineSpans), [8000], '单段思考框沿用整轮阶段总时长');
 
   // 17. 连续并行派单与单工具一对多均归并成组，不产生空碎片思考段。
   const parallelCases = [
@@ -501,15 +497,15 @@ async function main() {
       ] },
     });
     const parallelSegments = inline.buildTurnSegments(parallelMsg, inline.ensureStageMetrics(parallelMsg), { thinking: '', content: '' });
-    assert.deepEqual(Array.from(parallelSegments, seg => seg.type), ['worklog', 'subagent', 'worklog']);
-    assert.deepEqual(Array.from(parallelSegments[1].runs, run => run.id), ['sa_1', 'sa_2']);
-    assert.equal(parallelSegments[0].items.filter(item => item.kind === 'tool').length, parallel.traceTools.length, '派单工具须留在前段工作日志');
+    assert.deepEqual(Array.from(parallelSegments, seg => seg.type), ['worklog']);
+    assert.deepEqual(Array.from(parallelSegments[0].inlineSubagentBatches, batch => Array.from(batch.runs, run => run.id)), [['sa_1', 'sa_2']]);
+    assert.equal(parallelSegments[0].items.filter(item => item.kind === 'tool').length, parallel.traceTools.length, '派单工具须留在思考框时间线内');
     const parallelHtml = inline.renderCard(parallelMsg, 0);
     assert.equal((parallelHtml.match(/class="subagent-list"/g) || []).length, 1, '同批卡片只渲染一个列表');
     assert.match(parallelHtml, /子代理1[\s\S]*子代理2/);
     assert.ok(parallelHtml.indexOf('并行前思考') < parallelHtml.indexOf('data-subagent-id="sa_1"'));
     assert.ok(parallelHtml.indexOf('data-subagent-id="sa_2"') < parallelHtml.indexOf('并行后接着思考'));
-    assert.equal(inline.worklogSpanMs(parallelMsg, parallelMsg.stage_metrics, parallelSegments[2]), 2900);
+    assert.equal(inline.worklogSpanMs(parallelMsg, parallelMsg.stage_metrics, parallelSegments[0]), 4900, '思考框跨度覆盖最末时间轨迹');
   }
 
   // 18. 流式派出后前段立即封口显示耗时，后续新思考通过拓扑签名创建 :think_1 新槽位。
@@ -526,9 +522,9 @@ async function main() {
   const liveParsed = { thinking: '', content: '' };
   const liveBefore = evolving.renderCard(evolvingMsg, 0);
   const liveBeforeSegments = evolving.buildTurnSegments(evolvingMsg, evolving.ensureStageMetrics(evolvingMsg), liveParsed);
-  assert.deepEqual(Array.from(liveBeforeSegments, seg => seg.type), ['worklog', 'subagent']);
-  assert.match(liveBefore, /data-trace-key="null_40:think"[\s\S]*?用时 200 ms/);
-  assert.doesNotMatch(liveBeforeSegments[0] && evolving.thinkingSummary(evolvingMsg, evolvingMsg.stage_metrics, liveParsed, liveBeforeSegments[0]), /thinking-dot/, '子代理封口前段不得闪烁流式点');
+  assert.deepEqual(Array.from(liveBeforeSegments, seg => seg.type), ['worklog']);
+  assert.deepEqual(Array.from(liveBeforeSegments[0].inlineSubagentBatches, batch => Array.from(batch.runs, run => run.id)), [['sa_live']]);
+  assert.match(liveBefore, /data-trace-key="null_40:think" open>[\s\S]*正在运行子代理/);
   assert.ok(liveBefore.indexOf('data-subagent-id="sa_live"') > liveBefore.indexOf('data-trace-key="null_40:think"'));
   const beforeMeta = evolving.streamCardMeta(evolvingMsg, liveParsed, true, 0).fastMeta;
   evolvingMsg.subagent_runs[0] = { ...evolvingMsg.subagent_runs[0], status: 'done', end_ts_ms: 6000 };
@@ -540,10 +536,10 @@ async function main() {
   assert.notEqual(afterMeta, beforeMeta, '新增后段思考必须改变快速拓扑签名');
   const liveAfter = evolving.renderCard(evolvingMsg, 0);
   const liveAfterSegments = evolving.buildTurnSegments(evolvingMsg, evolving.ensureStageMetrics(evolvingMsg), liveParsed);
-  assert.deepEqual(Array.from(liveAfterSegments, seg => seg.type), ['worklog', 'subagent', 'worklog']);
-  assert.deepEqual(worklogKeys(liveAfter), ['think', 'think_1']);
-  assert.match(liveAfter, /data-trace-key="null_40:think_1" open>[\s\S]*子代理完成后接着思考/);
-  assert.equal(evolving.worklogSpanMs(evolvingMsg, evolvingMsg.stage_metrics, liveAfterSegments[2]), 400);
+  assert.deepEqual(Array.from(liveAfterSegments, seg => seg.type), ['worklog']);
+  assert.deepEqual(worklogKeys(liveAfter), ['think']);
+  assert.match(liveAfter, /data-trace-key="null_40:think" open>[\s\S]*子代理完成后接着思考/);
+  assert.equal(evolving.worklogSpanMs(evolvingMsg, evolvingMsg.stage_metrics, liveAfterSegments[0]), 400);
 
   // 19. 历史瘦身骨架无需先拉 trace 即可原位切段，且与完整轨迹的 data-trace-key 完全一致。
   const deferredInline = boot();
@@ -554,11 +550,18 @@ async function main() {
   const skeletonHtml = deferredInline.renderCard(skeletonMsg, 0);
   assert.equal(deferredInline.calls.filter(call => call.url.endsWith('/trace')).length, 0, '骨架首屏不得先拉明细');
   assert.deepEqual(worklogKeys(skeletonHtml), worklogKeys(inlineHtml));
-  assert.equal((skeletonHtml.match(/class="subagent-list"/g) || []).length, 2);
-  assert.ok(skeletonHtml.indexOf('data-trace-key="null_50:think"') < skeletonHtml.indexOf('data-subagent-id="sa_1"'));
-  assert.ok(skeletonHtml.indexOf('data-subagent-id="sa_1"') < skeletonHtml.indexOf('data-trace-key="null_50:think_1"'));
-  assert.ok(skeletonHtml.indexOf('data-subagent-id="sa_2"') < skeletonHtml.indexOf('data-trace-key="null_50:think_2"'));
-  assert.ok(skeletonHtml.indexOf('data-trace-key="null_50:think_2"') < skeletonHtml.indexOf('骨架正文'));
+  assert.doesNotMatch(skeletonHtml, /data-subagent-id=/, '已完成收起态不得裸露子代理卡片');
+  const skeletonSegments = deferredInline.buildTurnSegments(skeletonMsg, deferredInline.ensureStageMetrics(skeletonMsg), { thinking: '', content: '' });
+  assert.deepEqual(Array.from(skeletonSegments, seg => seg.type), ['worklog']);
+  assert.deepEqual(Array.from(skeletonSegments[0].inlineSubagentBatches, batch => Array.from(batch.runs, run => run.id)),
+    [['sa_1'], ['sa_2']]);
+  deferredInline.state.uiPrefs.thinking_display = 'expanded';
+  const skeletonExpanded = deferredInline.renderCard({ ...skeletonMsg, trace_deferred: false }, 0);
+  assert.equal((skeletonExpanded.match(/class="subagent-list"/g) || []).length, 2);
+  assert.ok(skeletonExpanded.indexOf('data-trace-key="null_50:think"') < skeletonExpanded.indexOf('data-subagent-id="sa_1"'));
+  assert.ok(skeletonExpanded.indexOf('data-subagent-id="sa_1"') < skeletonExpanded.indexOf('data-subagent-id="sa_2"'));
+  assert.ok(skeletonExpanded.indexOf('data-subagent-id="sa_2"') < skeletonExpanded.indexOf('骨架正文'));
+  deferredInline.state.uiPrefs.thinking_display = 'auto';
   // 骨架省略 tool_events 时，同批三路并发派单也须连续归并为一个卡片列表。
   const skeletonBatchMsg = message({ id: 51, status: 'done', thinking: '', content: '正文', trace_deferred: true,
     subagent_runs: [1, 2, 3].map(num => subagentRun(`sa_b${num}`, { ts_ms: 200 + num * 100, end_ts_ms: 3000 + num * 100 })),
@@ -571,12 +574,15 @@ async function main() {
     ] },
   });
   const skeletonBatchSegments = deferredInline.buildTurnSegments(skeletonBatchMsg, deferredInline.ensureStageMetrics(skeletonBatchMsg), { thinking: '', content: '' });
-  assert.deepEqual(Array.from(skeletonBatchSegments, seg => seg.type), ['worklog', 'subagent', 'worklog']);
-  assert.deepEqual(Array.from(skeletonBatchSegments[1].runs, run => run.id), ['sa_b1', 'sa_b2', 'sa_b3']);
-  const skeletonBatchHtml = deferredInline.renderCard(skeletonBatchMsg, 0);
+  assert.deepEqual(Array.from(skeletonBatchSegments, seg => seg.type), ['worklog']);
+  assert.deepEqual(Array.from(skeletonBatchSegments[0].inlineSubagentBatches, batch => Array.from(batch.runs, run => run.id)),
+    [['sa_b1', 'sa_b2', 'sa_b3']]);
+  deferredInline.state.uiPrefs.thinking_display = 'expanded';
+  const skeletonBatchHtml = deferredInline.renderCard({ ...skeletonBatchMsg, trace_deferred: false }, 0);
   assert.equal((skeletonBatchHtml.match(/class="subagent-list"/g) || []).length, 1, '三路骨架并发派单归并为一个卡片列表');
   assert.match(skeletonBatchHtml, /子代理1[\s\S]*子代理2[\s\S]*子代理3/);
   assert.equal(deferredInline.calls.filter(call => call.url.endsWith('/trace')).length, 0, '骨架批量派单首屏仍不得拉取明细');
+  deferredInline.state.uiPrefs.thinking_display = 'auto';
 
   // 20. 工具交错的阶段汇报不提前收起活跃思考，纯单步正文仍按原规则收起。
   const interleaved = boot();

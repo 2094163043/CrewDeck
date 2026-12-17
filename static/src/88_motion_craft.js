@@ -280,7 +280,38 @@ function initMotionCraft() {
     return key;
   }
 
+  // 滑块必须相对宿主 padding box 定位；offset 链天然排除 border 与按压 transform 的视觉干扰。
+  function measureTargetInHost(host, active) {
+    let x = 0;
+    let y = 0;
+    let node = active;
+    while (node && node !== host) {
+      x += node.offsetLeft;
+      y += node.offsetTop;
+      node = node.offsetParent;
+    }
+    if (node === host) {
+      return { x, y, width: active.offsetWidth, height: active.offsetHeight };
+    }
+
+    // position:fixed、shadow DOM 等极少数场景无法沿 offsetParent 回到宿主，回退到视口几何。
+    const hostRect = host.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    const width = active.offsetWidth;
+    const height = active.offsetHeight;
+    // .mc-tap-active 以中心 scale(.955)：按布局尺寸还原缩放产生的左右/上下视觉内缩。
+    const insetX = width > 0 && Math.abs(activeRect.width - width) > 0.5 ? (width - activeRect.width) / 2 : 0;
+    const insetY = height > 0 && Math.abs(activeRect.height - height) > 0.5 ? (height - activeRect.height) / 2 : 0;
+    return {
+      x: activeRect.left - hostRect.left + host.scrollLeft - host.clientLeft - insetX,
+      y: activeRect.top - hostRect.top + host.scrollTop - host.clientTop - insetY,
+      width,
+      height,
+    };
+  }
+
   function writeSliderRect(pill, rect, from) {
+    pill.style.transformOrigin = 'top left';
     pill.style.width = rect.width + 'px';
     pill.style.height = rect.height + 'px';
     pill.style.borderRadius = rect.radius;
@@ -327,17 +358,16 @@ function initMotionCraft() {
       // 设置导航在桌面纵向、手机三列网格均可定位；其他分段控件折行时同样退出接管。
       if (!settingsNav && topSpread > 4) { drop(); continue; }
       const active = actives[0];
-      const hostRect = host.getBoundingClientRect();
-      const activeRect = active.getBoundingClientRect();
-      if (!activeRect.width || !activeRect.height) { drop(); continue; }
+      const rect = measureTargetInHost(host, active);
+      if (!rect.width || !rect.height) { drop(); continue; }
       const activeStyle = window.getComputedStyle(active);
       const key = stableSliderKey(host);
       reads.push({
         host, pill, key, active,
-        x: activeRect.left - hostRect.left + host.scrollLeft,
-        y: activeRect.top - hostRect.top + host.scrollTop,
-        width: activeRect.width,
-        height: activeRect.height,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
         radius: activeStyle.borderRadius || style.borderRadius,
         previous: lastSliderRects.get(key),
       });
@@ -390,10 +420,12 @@ function initMotionCraft() {
     if (destroyed) return;
     if (isPaused()) { paintSliders(true); return; }
     if (syncTimer) window.clearTimeout(syncTimer);
+    // 定时器已触发、rAF 尚未执行时再次调度，取消旧帧，避免同一轮重复全页测量。
+    if (syncRaf) { cancelFrame(syncRaf); syncRaf = 0; }
     syncTimer = window.setTimeout(() => {
       syncTimer = 0;
       if (syncRaf) cancelFrame(syncRaf);
-      syncRaf = nextFrame(paintSliders);
+      syncRaf = nextFrame(() => paintSliders(false));
     }, delay == null ? 64 : delay);
   }
 
@@ -409,6 +441,7 @@ function initMotionCraft() {
       if (sliders.has(host) || !host.isConnected) continue;
       const pill = document.createElement('span');
       pill.className = 'mc-pill-slider mc-no-anim';
+      pill.style.transformOrigin = 'top left';
       pill.setAttribute('aria-hidden', 'true');
       host.classList.add('mc-slider-host');
       if (window.getComputedStyle(host).position === 'static') host.style.position = 'relative';
@@ -435,8 +468,16 @@ function initMotionCraft() {
     sliderObservers.set(host, observer);
   }
 
-  function syncSliders() {
+  function syncSliders(immediate) {
     if (destroyed) return;
+    // 立即贴合前丢弃尚未执行的平滑调度，防止旧帧随后覆盖本次同步结果。
+    if (immediate === true) {
+      if (syncTimer) { window.clearTimeout(syncTimer); syncTimer = 0; }
+      if (syncRaf) { cancelFrame(syncRaf); syncRaf = 0; }
+      discoverSliders(root);
+      paintSliders(true);
+      return;
+    }
     discoverSliders(root);
     if (!shouldAnimate()) { paintSliders(true); return; }
     scheduleSync(0);
@@ -515,6 +556,82 @@ function initMotionCraft() {
       if (icon.classList.contains(className)) icon.classList.remove(className);
       spinTimers.delete(icon);
     }, kind === 'theme' ? 440 : 540));
+  }
+
+  // iPad/Safari 对原生 :active 的反馈不可靠：用委托指针事件提供统一、可感知的微压反馈。
+  // 仅切换类名，不拦截默认行为、不读写布局尺寸，也不改变原生 click 的触发顺序。
+  const tapSelector = 'button,a[href],summary,[role="button"],[role="tab"],[onclick],.soft-btn,.solid-btn,.ghost-icon-btn,.top-usage-btn,.thread-row,.side-thread,.thread-item,.session-item,.folder-head,.folder-row,.subagent-card,.multi-acct-toggle,.quota-card summary,.inbox-card,#inboxPanel [data-inbox-id],.bcard,[data-run]';
+  const activeTaps = new Map();
+  const tapTimers = new WeakMap();
+
+  function installTapFeedbackStyle() {
+    if (document.getElementById('mcTapFeedbackStyle')) return;
+    const style = document.createElement('style');
+    style.id = 'mcTapFeedbackStyle';
+    style.textContent = `
+.usage-refresh-btn.is-busy::before{content:"";display:inline-block;width:1em;height:1em;margin-inline-end:.34em;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.12em;animation:mc-feedback-spin .7s linear infinite}
+.mc-tap-active{transform:scale(.955)!important;filter:brightness(.94) saturate(1.04)!important;background-color:color-mix(in srgb,var(--accent) 12%,var(--surface-soft,transparent))!important;border-color:color-mix(in srgb,var(--accent) 44%,var(--line))!important;transition:transform 90ms ease-out,filter 90ms ease-out,background-color 90ms ease-out,border-color 90ms ease-out!important;will-change:transform,filter}
+.mc-feedback-spin{display:inline-block;width:1em;height:1em;margin-inline-end:.34em;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.12em;animation:mc-feedback-spin .7s linear infinite}
+@keyframes mc-feedback-spin{to{transform:rotate(360deg)}}
+.is-feedback-ok{color:var(--ok,#16803a)!important;border-color:color-mix(in srgb,var(--ok,#16803a) 46%,var(--line))!important;background-color:color-mix(in srgb,var(--ok,#16803a) 10%,var(--surface-soft,transparent))!important}
+.is-feedback-error{color:var(--danger,#c33)!important;border-color:color-mix(in srgb,var(--danger,#c33) 46%,var(--line))!important}
+.mc-feedback-swap{opacity:0;transition:opacity 110ms ease}
+#subagentBody.mc-subagent-loading::before{content:"正在刷新执行详情…";position:sticky;top:0;z-index:2;display:block;margin:0 0 8px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface-soft,var(--panel));color:var(--ink-3);font-size:12px;pointer-events:none}
+@media(prefers-reduced-motion:reduce){.mc-tap-active{transform:none!important;filter:none!important;background-color:color-mix(in srgb,var(--accent) 16%,var(--surface-soft,transparent))!important;border-color:var(--accent)!important;transition:none!important}.mc-feedback-spin{animation-duration:1.4s}.mc-feedback-swap{transition:none}}
+`;
+    (document.head || root).appendChild(style);
+  }
+
+  function tapTarget(target) {
+    const el = target && target.closest ? target.closest(tapSelector) : null;
+    if (!el || el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.closest?.('[hidden]')) return null;
+    return el;
+  }
+
+  function releaseTap(event, immediate = false) {
+    const el = activeTaps.get(event.pointerId);
+    if (!el) return;
+    activeTaps.delete(event.pointerId);
+    const remove = () => {
+      el.classList.remove('mc-tap-active');
+      if (tapTimers.get(el) === timer) tapTimers.delete(el);
+    };
+    const old = tapTimers.get(el);
+    if (old) clearLater(old);
+    // 快速轻点也至少保留 110ms，确保压力态不是一帧即逝；长按松开后同样完整回弹。
+    const timer = immediate ? null : later(remove, 110);
+    if (timer) tapTimers.set(el, timer);
+    else remove();
+  }
+
+  function installTapFeedback() {
+    // 操作反馈样式不能依赖 PointerEvent 能力，旧浏览器也要有转圈与完成态。
+    installTapFeedbackStyle();
+    if (!document.addEventListener || typeof window.PointerEvent === 'undefined') return;
+    document.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.isPrimary === false) return;
+      const el = tapTarget(event.target);
+      if (!el) return;
+      releaseTap(event, true);
+      const old = tapTimers.get(el);
+      if (old) clearLater(old);
+      el.classList.add('mc-tap-active');
+      activeTaps.set(event.pointerId, el);
+    }, { passive: true, capture: true });
+    document.addEventListener('pointerup', (event) => releaseTap(event), { passive: true, capture: true });
+    document.addEventListener('pointercancel', (event) => releaseTap(event, true), { passive: true, capture: true });
+    document.addEventListener('lostpointercapture', (event) => releaseTap(event), { passive: true, capture: true });
+    document.addEventListener('pointerleave', (event) => {
+      const el = tapTarget(event.target);
+      // 在卡片内部子节点间移动会触发子节点的 leave，不能提前结束整张卡片的按压。
+      if (!el || (event.relatedTarget && el.contains(event.relatedTarget))) return;
+      releaseTap(event);
+    }, { passive: true, capture: true });
+    const releaseAll = () => {
+      for (const pointerId of Array.from(activeTaps.keys())) releaseTap({ pointerId }, true);
+    };
+    window.addEventListener('blur', releaseAll, { passive: true });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); }, { passive: true });
   }
 
   // 浮层打开后才挂动画类，关闭立即可断言 hidden；不写内联 transform，避免与定位样式冲突。
@@ -781,8 +898,11 @@ function initMotionCraft() {
       for (const record of records) {
         // 该观察器只挂 body 的 childList+subtree，其余类型不会出现。
         if (record.type !== 'childList') continue;
+        const addedNodes = Array.from(record.addedNodes || []);
+        // 注册滑块时插入的视觉节点不是业务变更，跳过它引发的无意义二次全页测量。
+        if (addedNodes.length && addedNodes.every((node) => node.nodeType === 1 && node.classList?.contains('mc-pill-slider'))) continue;
         let foundSlider = false;
-        for (const node of record.addedNodes) {
+        for (const node of addedNodes) {
           if (discoverSliders(node)) foundSlider = true;
           discoverOverlays(node); markArrivals(node);
         }
@@ -812,12 +932,13 @@ function initMotionCraft() {
       numberFrames.delete(el);
       activeNumbers.delete(el);
     }
+    for (const id of Array.from(activeTaps.keys())) releaseTap({ pointerId: id }, true);
     for (const id of Array.from(motionTimers)) clearLater(id);
     if (syncRaf) { cancelFrame(syncRaf); syncRaf = 0; }
     if (syncTimer) { window.clearTimeout(syncTimer); syncTimer = 0; }
     for (const state of Array.from(flipStates)) cleanupFlip(state);
-    for (const el of document.querySelectorAll('.mc-code-copied,.mc-copy-ok,.mc-copy-done,.mc-copy-flash,.mc-shake,.mc-theme-spin,.mc-spin-once,.mc-pane-in,.mc-backdrop-in,.mc-overlay-in,.mc-fold-open')) {
-      el.classList.remove('mc-code-copied', 'mc-copy-ok', 'mc-copy-done', 'mc-copy-flash', 'mc-shake', 'mc-theme-spin', 'mc-spin-once', 'mc-pane-in', 'mc-backdrop-in', 'mc-overlay-in', 'mc-fold-open');
+    for (const el of document.querySelectorAll('.mc-code-copied,.mc-copy-ok,.mc-copy-done,.mc-copy-flash,.mc-shake,.mc-theme-spin,.mc-spin-once,.mc-pane-in,.mc-backdrop-in,.mc-overlay-in,.mc-fold-open,.mc-tap-active')) {
+      el.classList.remove('mc-code-copied', 'mc-copy-ok', 'mc-copy-done', 'mc-copy-flash', 'mc-shake', 'mc-theme-spin', 'mc-spin-once', 'mc-pane-in', 'mc-backdrop-in', 'mc-overlay-in', 'mc-fold-open', 'mc-tap-active');
     }
     root.classList.add('mc-paused');
     // 暂停时滑块仍落到当前终值，恢复后不会从半帧位置继续。
@@ -849,7 +970,7 @@ function initMotionCraft() {
         if (shouldAnimate()) later(() => spinIcon(themeButton, 'theme'), 0);
         return;
       }
-      const refreshButton = event.target && event.target.closest ? event.target.closest('#refreshBtn,#topRefreshBtn,#sideRefreshBtn,#pcRefreshBtn,#pcSheetRefreshBtn,[data-action="refresh"]') : null;
+      const refreshButton = event.target && event.target.closest ? event.target.closest('#refreshBtn,#topRefreshBtn,#sideRefreshBtn,#pcRefreshBtn,#pcSheetRefreshBtn,#subagentRefresh,#refreshUsageBtn,[data-action="refresh"]') : null;
       if (refreshButton) spinIcon(refreshButton, 'once');
     }, true);
     window.addEventListener('resize', () => {
@@ -864,6 +985,7 @@ function initMotionCraft() {
       motionQuery.addEventListener('change', resumeMotion);
     }
     installCopyFeedback();
+    installTapFeedback();
     installDetails();
     installMutationPipeline();
     if (mutationObserver && document.body) {

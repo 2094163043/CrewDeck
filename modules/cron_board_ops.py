@@ -855,7 +855,10 @@ def build_subagent_board(db: Any, thread_id: str, limit: int = 80) -> dict[str, 
         "handed_back": sum(1 for card in cards if card["replan_needed"]),
         "total_changed_files": sum(card["changed_files_count"] for card in cards),
         "total_duration_ms": sum(card["duration_ms"] for card in cards),
-        "total_cost_usd": round(sum(card["cost_usd"] for card in cards), 6),
+        "total_cost_usd": round(sum(
+            card["cost_usd"] for card in cards
+            if str(card.get("status") or "").strip().lower() not in ("error", "failed")
+        ), 6),
     }
 
     return {"ok": True, "thread_id": tid, "summary": summary, "lanes": lanes}

@@ -66,12 +66,11 @@ def channels(db, protocol='openai'):
                     models=models or [], default_exit='direct')
     db.set_setting(cp.CUSTOM_PROVIDERS_KEY, [
         provider('custom_other', '其他', 'https://other.invalid', models=['gpt-5.4-mini']),
-        provider('custom_disabled', '私有渠道', 'https://disabled.invalid', key=''),
+        provider('custom_disabled', 'NPU365', 'https://disabled.invalid', key=''),
         provider('custom_main', '内网渠道', 'https://api.example.com/v1/responses'),
     ])
     db.set_setting(cp.OFFICIAL_SETTING, dict(api_key='fixture', models=['gpt-6-luna', 'custom-model'],
                    default_model='custom-model', default_exit='direct', updated_at=0))
-    db.set_setting('ui_prefs', {'auto_title_priority': ['custom_main', cp.OFFICIAL_ID, 'custom_other']})
 
 
 @pytest.fixture
@@ -137,19 +136,18 @@ def test_excerpt_selects_visible_first_and_last_turn(db):
 def test_resolve_title_targets(db, monkeypatch):
     assert titles.resolve_title_targets(db) == []
     channels(db)
-    db.set_setting('ui_prefs', {'auto_title_model': 'custom-model',
-                 'auto_title_priority': ['custom_main', cp.OFFICIAL_ID, 'custom_other']})
+    db.set_setting('ui_prefs', {'auto_title_model': 'custom-model'})
     resolved = titles.resolve_title_targets(db)
     assert [(r['id'], r['model']) for r in resolved] == [
-        ('custom_main', 'custom-model'), (cp.OFFICIAL_ID, 'gpt-6-luna'), ('custom_other', 'gpt-5.4-mini')]
+        (cp.OFFICIAL_ID, 'gpt-6-luna'), ('custom_other', 'gpt-5.4-mini'), ('custom_main', 'custom-model')]
     assert all(set(target) == {'id', 'name', 'model'} for target in resolved)
     rows = db.get_setting(cp.CUSTOM_PROVIDERS_KEY)
-    rows[-1].update(name='私有渠道', base_url='https://alternate.invalid', models=['gpt-4o-mini', 'gpt-5.6-luna'])
+    rows[-1].update(name='NPU365', base_url='https://alternate.invalid', models=['gpt-4o-mini', 'gpt-5.6-luna'])
     db.set_setting(cp.CUSTOM_PROVIDERS_KEY, rows)
-    assert titles.resolve_title_targets(db)[0]['model'] == 'gpt-5.6-luna'
+    assert titles.resolve_title_targets(db)[2]['model'] == 'gpt-5.6-luna'
     rows[-1]['api_key'] = ''
     db.set_setting(cp.CUSTOM_PROVIDERS_KEY, rows)
-    assert titles.resolve_title_targets(db)[0]['id'] == cp.OFFICIAL_ID
+    assert [r['id'] for r in titles.resolve_title_targets(db)] == [cp.OFFICIAL_ID, 'custom_other']
     assert titles.resolve_title_targets(db, engine='custom_disabled') == []
     assert [r['id'] for r in titles.resolve_title_targets(db, engine='custom_other')] == ['custom_other']
     assert titles.resolve_title_targets(db, engine='workbuddy')[0]['model'] == 'hy4flash-free'
@@ -221,7 +219,7 @@ def test_local_title_models_env_and_db_overrides(db, monkeypatch):
         'lfm25-q8_0': {'max_chars': 9999},
         'custom_local': {'name': ' 自定义本机 ', 'url': 'http://localhost:19000/', 'max_chars': 50},
         'bad_https': {'url': 'https://127.0.0.1:19001'},
-        'bad_remote': {'url': 'http://192.168.1.5:19002'},
+        'bad_remote': {'url': 'http://192.168.1.5:19002'},  # privacy-audit: ignore
         'bad_cred': {'url': 'http://user:pass@localhost:19003'},
         'bad_query': {'url': 'http://127.0.0.1:19004?v=1'},
         'bad_path': {'url': 'http://127.0.0.1:19005/v1'},
@@ -338,7 +336,7 @@ async def test_local_title_url_override_and_loopback_validation(db, router, tran
     monkeypatch.setenv('TAILAI_LOCAL_TITLE_FAST_URL', 'http://localhost:18895/')
     result = await titles.generate_thread_title(db, router, [dict(role='user', content='摘要')], engine='local')
     assert result['title'] == '回环标题' and calls[0][0] == 'localhost'
-    for url in ('https://127.0.0.1:18895', 'http://192.168.1.2:18895', 'file:///etc/passwd',
+    for url in ('https://127.0.0.1:18895', 'http://192.168.1.2:18895', 'file:///etc/passwd',  # privacy-audit: ignore
                 'http://127.0.0.1:18895/v1?token=secret', 'http://user@localhost:18895', 'not-a-url'):
         monkeypatch.setenv('TAILAI_LOCAL_TITLE_FAST_URL', url)
         with pytest.raises(titles._TitleFailure, match='^本机标题模型服务暂不可用$'):
@@ -392,6 +390,7 @@ async def test_local_title_single_timeout_is_20_seconds(db, router, monkeypatch)
 @pytest.mark.parametrize('protocol,wire', [('openai', 'chat'), ('responses', 'json'), ('openai-responses', 'sse')])
 async def test_http_protocols(db, router, transport, protocol, wire):
     channels(db, protocol)
+    db.set_setting('ui_prefs', {'auto_title_priority': ['custom_main']})
     def handle(request, payload):
         assert 'authorization' in request.headers and 'temperature' not in payload
         if wire == 'chat':
@@ -454,6 +453,7 @@ async def test_endpoint_fallback(db, router, transport, protocol, status):
 @pytest.mark.anyio
 async def test_provider_fallback_and_safe_errors(db, router, transport):
     channels(db)
+    db.set_setting('ui_prefs', {'auto_title_priority': ['custom_main']})
     transport(lambda request, _: chat('官方回退') if request.url.host == 'api.openai.com' else
               httpx.Response(401, text='测试敏感标记'))
     messages = [dict(role='user', content='摘要')]
@@ -487,7 +487,7 @@ async def test_cli_arguments_and_isolation(db, router, tmp_path, monkeypatch, en
     if engine == 'workbuddy':
         assert cmd == (*prefix, '--tools', '', '--no-session-persistence', '--effort', 'minimal',
                        '--system-prompt', titles._SYSTEM_PROMPT, '--model', 'hy4flash-free')
-        assert 'HTTPS_PROXY' not in options['env']
+        assert options['env']['HTTPS_PROXY'] == router.proxy_url_for('direct')
         assert proc.communicate.await_args.args == ('用户：摘要'.encode(),)
     else:
         assert cmd == (*prefix, '--disable-slash-commands', '--model', 'gemini-2.5-flash')
@@ -570,6 +570,7 @@ def test_legacy_title_migration_is_idempotent(db, tmp_path):
 @pytest.mark.anyio
 async def test_regeneration_and_manual_protection(db, router, runner, transport):
     channels(db)
+    db.set_setting('ui_prefs', {'auto_title_priority': ['custom_main']})
     requests, _ = transport(lambda *_: chat('新主题'))
     tid = conversation(db, 'manual')
     other = conversation(db, content='')
@@ -587,7 +588,10 @@ async def test_regeneration_and_manual_protection(db, router, runner, transport)
                            provider_name='内网渠道', model='gpt-6-luna', fallback_used=False, thread=fresh)
     assert fresh['title_source'] == 'ai' and fresh['updated_at'] == stamp
     assert 'inbox_kind' in fresh and fresh['running'] is False
-    assert events.get_nowait() == dict(type='thread_state', thread=fresh, title_updated=True)
+    event = events.get_nowait()
+    assert event['type'] == 'thread_state' and event['title_updated'] is True
+    # 全局事件按安全契约移除完整 pending_question，仅保留其余线程状态。
+    assert event['thread'] == {key: value for key, value in fresh.items() if key != 'pending_question'}
     assert len(db.list_messages(tid)) == 2
 
 
@@ -758,9 +762,9 @@ async def test_batch_rechecks_source_and_running_before_write(db, router, runner
     ('', '', True), ('   ', '', True), ('新对话', '', True), ('New Chat', '', True),
     ('当前工作区补充规则：修复', '修复', True), ('主审子做四步硬契约', '派单', True),
     ('第一行\n第二行', '', True), ('长' * 81, '', True), ('长' * 63 + '…', '', True),
-    ('通用发布规则', '修复附件', True), ('四步硬契约', '怎么派单', True),
-    ('通用发布方案', '请设计发布方案', False), ('原生 CLI 标题', '', False),
-    ('通用发布方案', '', False), ('发布规则', '请先排空旧槽', True), ('发布规则', '修复附件', True),
+    ('双槽蓝绿发布规则', '修复附件', True), ('四步硬契约', '怎么派单', True),
+    ('双槽蓝绿发布方案', '请设计双槽蓝绿发布', False), ('原生 CLI 标题', '', False),
+    ('双槽蓝绿发布方案', '', True), ('蓝绿发布方案', '请先排空旧槽', False), ('蓝绿发布方案', '修复附件', True),
 ])
 def test_native_title_pollution_filter(raw, prompt, polluted):
     assert titles.is_polluted_native_title(raw, prompt) is polluted

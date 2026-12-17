@@ -13,22 +13,43 @@ from typing import Any
 
 from . import engine_accounts as ea
 from . import cli_platform
-from .config import ENGINE_SPECS
+from .config import ENGINE_SPECS, get_runner_pw
 from .exit_proxy import LocalExitProxyRouter
 
 try:
     import fcntl
     import pty
-    import pwd
     import termios
 except ImportError:
-    fcntl = pty = pwd = termios = None
+    fcntl = pty = termios = None
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 FIVE_HOUR_RE = re.compile(r"(?<!\d)(?:5[\s-]*(?:hours?|hrs?|h|小时)|five[\s-]*hours?)|rolling\s+window|滚动窗口", re.I)
 WEEK_RE = re.compile(r"week|周|星期|7[\s-]*(?:days?|d|天)", re.I)
 PERCENT_RE = re.compile(r"(?<![\d.\-])(\d+(?:\.\d+)?)\s*[%％]")
 BAR_RE = re.compile(r"[█▓░▪▫●○■□▰▱]{2,}")
+
+# AGY 原生 usage 子命令与旧版交互回退的超时、并发上限。
+AGY_NATIVE_USAGE_COMMAND = ("usage", "--json")
+AGY_HEADLESS_TIMEOUT_SECONDS = 18.0
+AGY_MAX_CONCURRENT_PROBES = 2
+
+_UNSUPPORTED_CLI_RE = re.compile(
+    r"unknown\s+(?:command|flag)|unrecognized\s+(?:command|flag|option)|"
+    r"flag\s+provided\s+but\s+not\s+defined|invalid\s+command|"
+    r"unsupported\s+(?:command|flag|option)|not\s+a\s+valid\s+command",
+    re.I,
+)
+_AGY_AUTH_ERROR_RE = re.compile(
+    r"\bauth(?:entication|orization)?\b|unauthori[sz]ed|forbidden|not\s+logged\s+in|"
+    r"sign\s*in|log\s*in|permission\s+denied|\b401\b",
+    re.I,
+)
+_AGY_UPSTREAM_ERROR_RE = re.compile(
+    r"rate[\s_-]*limit|too\s+many\s+requests|\b429\b|service\s+unavailable|"
+    r"bad\s+gateway|gateway\s+timeout|internal\s+server|overloaded|upstream\s+error",
+    re.I,
+)
 
 
 def _window_kind(label: str) -> str:
@@ -111,19 +132,22 @@ def parse_agy_usage_output(raw_text: str) -> dict[str, Any]:
         try:
             obj = json.loads(stripped)
             if isinstance(obj, dict):
-                if obj.get("status") == "ERROR" or obj.get("error"):
-                    err = str(obj.get("error") or "")
-                    if "auth" in err.lower() or "login" in err.lower():
+                status = str(obj.get("status") or "").upper()
+                if status == "ERROR" or obj.get("error"):
+                    err = str(obj.get("error") or obj.get("message") or status)
+                    if _AGY_AUTH_ERROR_RE.search(err):
                         return {"ok": False, "auth_required": True, "error": "AGY CLI 尚未完成登录授权"}
                     return {"ok": False, "error": "AGY CLI 返回查询错误"}
-                raw_text = str(obj.get("response") or "")
-                groups = (obj.get("command") or {}).get("data", {}).get("groups", [])
-                for group in groups:
+                command = obj.get("command") if isinstance(obj.get("command"), dict) else {}
+                data = command.get("data") if isinstance(command.get("data"), dict) else {}
+                groups = data.get("groups") or []
+                for group in groups if isinstance(groups, list) else []:
                     if not isinstance(group, dict):
                         continue
                     for bucket in group.get("buckets", []):
                         if isinstance(bucket, dict) and (row := _bucket_row(str(group.get("name", "")), bucket)):
                             windows.append(row)
+                raw_text = str(obj.get("response") or "")
         except (ValueError, TypeError, AttributeError):
             if raw_text == stripped or raw_text.strip() == stripped:
                 return {"ok": False, "error": "AGY CLI 输出不是有效的额度 JSON"}
@@ -331,19 +355,124 @@ def resolve_safe_model_choice(db: Any, engine: str, model: str, effort: str = ''
     return clean_model, clean_effort, changed
 
 
+def _agy_binary() -> str:
+    """统一解析 AGY 可执行文件，确保原生子命令与旧版回退使用同一二进制。"""
+    return cli_platform.resolve_cli_binary(ENGINE_SPECS['agy']['binary']) or ENGINE_SPECS['agy']['binary']
+
+
+def _agy_native_command() -> list[str]:
+    """原生轻量查额命令：不创建会话，也不携带模型参数。"""
+    return [_agy_binary(), *AGY_NATIVE_USAGE_COMMAND]
+
+
+def _agy_legacy_command(model) -> list[str]:
+    """旧版 CLI 不支持 usage 子命令时使用的非交互查额命令。"""
+    flags = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '16s']
+    return [_agy_binary(), *flags, *(['--model', model] if model else [])]
+
+
 def _agy_command(model, *, headless):
+    # 保留旧函数名供伪终端与历史调用方使用；实际 headless 优先走 _agy_native_command。
     flags = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '10s'] if headless else []
-    binary = cli_platform.resolve_cli_binary(ENGINE_SPECS['agy']['binary']) or ENGINE_SPECS['agy']['binary']
-    return [binary, *flags, *(['--model', model] if model else [])]
+    return [_agy_binary(), *flags, *(['--model', model] if model else [])]
+
+
+def _load_agy_json(raw_text: str) -> dict[str, Any] | None:
+    """尽量从 CLI 输出中提取 JSON 信封；无法解析时返回 None。"""
+    text = (raw_text or '').strip()
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'\{', text):
+        try:
+            value, _ = decoder.raw_decode(text[match.start():])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _agy_unsupported_output(raw_text: str) -> bool:
+    return bool(_UNSUPPORTED_CLI_RE.search(raw_text or ''))
+
+
+def _agy_explicit_error(raw_text: str, parsed: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """识别鉴权、限流和服务错误，避免失败后再次启动 PTY 进程。"""
+    parsed = parsed or {}
+    if parsed.get('auth_required'):
+        return dict(parsed, ok=False)
+    obj = _load_agy_json(raw_text)
+    if isinstance(obj, dict):
+        if str(obj.get('status') or '').upper() == 'ERROR' or obj.get('error'):
+            err = str(obj.get('error') or obj.get('message') or obj.get('status') or '')
+            if _AGY_AUTH_ERROR_RE.search(err):
+                return {"ok": False, "auth_required": True, "error": "AGY CLI 尚未完成登录授权"}
+            return {"ok": False, "error": "AGY CLI 返回查询错误"}
+        # 合法 JSON 中的 response 可能描述额度或限流策略，不能把正文当错误。
+        return None
+    if _AGY_AUTH_ERROR_RE.search(raw_text or ''):
+        return {"ok": False, "auth_required": True, "error": "AGY CLI 尚未完成登录授权"}
+    if _AGY_UPSTREAM_ERROR_RE.search(raw_text or ''):
+        return {"ok": False, "error": "AGY CLI 查询服务暂时不可用"}
+    return None
+
+
+def _should_fallback_to_pty(raw_text: str, parsed: dict[str, Any], json_obj: dict[str, Any] | None) -> bool:
+    """仅命令退出后仍无可用 JSON 结果时允许回退伪终端。"""
+    if json_obj is not None or parsed.get('auth_required'):
+        return False
+    # 明确的鉴权、限流或服务错误绝不二次起进程；仅格式损坏允许旧版 PTY 兼容。
+    if parsed.get('error') and parsed.get('error') != 'AGY CLI 输出不是有效的额度 JSON':
+        return False
+    return not parsed.get('ok')
 
 
 _inflight = {}
+_agy_semaphores: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
 
 
-async def probe_agy_quota_interactive(exit_router: LocalExitProxyRouter, home: Path, model: str | None = None) -> dict[str, Any]:
-    key = (asyncio.get_running_loop(), home, valid_agy_model(model), id(exit_router))
+def _agy_probe_semaphore() -> asyncio.Semaphore:
+    """每个事件循环独立维护最多两个 AGY 冷启动探测名额。"""
+    loop = asyncio.get_running_loop()
+    semaphore = _agy_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(AGY_MAX_CONCURRENT_PROBES)
+        _agy_semaphores[loop] = semaphore
+    return semaphore
+
+
+def _probe_exit_id(db=None, exit_id: str = '') -> str:
+    """绑定渠道时优先使用渠道有效出口，无绑定回退 AGY 默认出口。"""
+    chosen = str(exit_id or '').strip()
+    if not chosen and db is not None:
+        try:
+            from . import gateway_bridge as gb
+            if gb.binding(db, 'agy'):
+                chosen = gb.effective_exit(db, 'agy')
+        except Exception:
+            chosen = ''
+    return chosen or ENGINE_SPECS['agy']['default_exit']
+
+
+async def _probe_limited(exit_router, home, model, *, exit_id: str) -> dict[str, Any]:
+    """在事件循环级信号量内执行探测，限制同时冷启动的 AGY 子进程数。"""
+    async with _agy_probe_semaphore():
+        try:
+            coro = _probe(exit_router, home, model, exit_id=exit_id)
+        except TypeError:
+            # 兼容历史测试及第三方注入的旧签名探测器。
+            coro = _probe(exit_router, home, model)
+        return await coro
+
+
+async def probe_agy_quota_interactive(exit_router: LocalExitProxyRouter, home: Path, model: str | None = None,
+                                      *, db=None, exit_id: str = '') -> dict[str, Any]:
+    resolved_exit = _probe_exit_id(db=db, exit_id=exit_id)
+    # 额度属于账号而非模型；同账号不同模型查询必须复用同一笔在途探测。
+    key = (asyncio.get_running_loop(), home, id(exit_router), resolved_exit)
     if key not in _inflight:
-        task = asyncio.create_task(_probe(exit_router, home, model))
+        task = asyncio.create_task(_probe_limited(exit_router, home, model, exit_id=resolved_exit))
         _inflight[key] = task
 
         def finished(done):
@@ -357,7 +486,7 @@ async def probe_agy_quota_interactive(exit_router: LocalExitProxyRouter, home: P
 
 async def cancel_agy_quota_probes(exit_router: LocalExitProxyRouter) -> None:
     loop = asyncio.get_running_loop()
-    tasks = [task for (owner_loop, _, _, router_id), task in _inflight.items()
+    tasks = [task for (owner_loop, _, router_id, _), task in _inflight.items()
              if owner_loop is loop and router_id == id(exit_router) and not task.done()]
     for task in tasks:
         task.cancel()
@@ -411,28 +540,29 @@ async def _reap_pty(pid):
         pass
 
 
-async def _probe(exit_router, home, model):
+async def _probe(exit_router, home, model, exit_id: str = ''):
     # 使用仅探测进程可访问的临时空目录，避免扫描服务工作区与备份。
     uid = os.geteuid() if hasattr(os, 'geteuid') else 'desktop'
     with tempfile.TemporaryDirectory(prefix=f'tailai-agy-probe-{uid}-') as probe_cwd:
-        return await _probe_in_directory(exit_router, home, model, probe_cwd)
+        return await _probe_in_directory(exit_router, home, model, probe_cwd, exit_id=exit_id)
 
 
-async def _probe_in_directory(exit_router, home, model, probe_cwd):
+async def _probe_in_directory(exit_router, home, model, probe_cwd, exit_id: str = ''):
     model = valid_agy_model(model)
     base_env = cli_platform.ensure_runner_env(os.environ.copy(), default_home=home)
     if home.parent == ea.ROOT / 'agy':
         ea.environment(base_env, 'agy', home.name)
     base_env["HOME"] = str(home)
     base_env["NO_COLOR"] = "1"
-    env = exit_router.build_cli_env(base_env, ENGINE_SPECS["agy"]["default_exit"], pty_mode=False)
+    probe_exit = str(exit_id or '').strip() or ENGINE_SPECS["agy"]["default_exit"]
+    env = exit_router.build_cli_env(base_env, probe_exit, pty_mode=False)
 
     preexec = None
     target_uid = target_gid = None
     try:
-        if pwd is None:
+        pw = get_runner_pw()
+        if pw is None:
             raise KeyError
-        pw = pwd.getpwnam("tailai")
         env["USER"] = pw.pw_name
         env["LOGNAME"] = pw.pw_name
         if hasattr(os, 'geteuid') and os.geteuid() == 0:
@@ -447,38 +577,59 @@ async def _probe_in_directory(exit_router, home, model, probe_cwd):
     except KeyError:
         pass
 
-    # 第一步：优先用非交互模式查询 /usage。
-    try:
-        command = cli_platform.prepare_subprocess_command(_agy_command(model, headless=True), env=env)
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=env,
-            cwd=probe_cwd,
-            **({} if cli_platform.is_windows_platform() else {'preexec_fn': preexec, 'start_new_session': True}),
-            **cli_platform.subprocess_kwargs(),
-        )
+    # 第一步：优先调用原生轻量 usage 子命令，旧版不支持时才回退 -p /usage。
+    commands = [_agy_native_command()]
+    parsed: dict[str, Any] = {}
+    for index, headless_command in enumerate(commands):
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=11.5)
+            command = cli_platform.prepare_subprocess_command(headless_command, env=env)
+            proc = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+                cwd=probe_cwd,
+                **({} if cli_platform.is_windows_platform() else {'preexec_fn': preexec, 'start_new_session': True}),
+                **cli_platform.subprocess_kwargs(),
+            )
+        except Exception:
+            return {"ok": False, "queried_model": model, "error": "AGY CLI 启动失败"}
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=AGY_HEADLESS_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            await _reap(proc)
+            return {"ok": False, "queried_model": model, "error": "AGY 配额查询超时"}
         except BaseException:
             await _reap(proc)
             raise
+
         raw_out = out.decode("utf-8", errors="replace")
-        parsed = dict(parse_agy_usage_output(raw_out), queried_model=model)
-        if parsed.get("auth_required"):
-            return parsed
+        json_obj = _load_agy_json(raw_out)
+        parse_input = json.dumps(json_obj, ensure_ascii=False) if json_obj is not None else raw_out
+        parsed = dict(parse_agy_usage_output(parse_input), queried_model=model)
+        explicit_error = _agy_explicit_error(raw_out, parsed)
+        if explicit_error:
+            return dict(explicit_error, queried_model=model)
         # 上游返回码为 0 且解析出任意有效窗口或点数即采信，不再强制要求存在 5h 窗口。
         if proc.returncode == 0 and parsed.get("ok"):
             return parsed
-    except Exception:
-        pass
+        if index == 0 and proc.returncode != 0 and _agy_unsupported_output(raw_out):
+            commands.append(_agy_legacy_command(model))
+            continue
+        break
 
     if cli_platform.is_windows_platform():
-        return dict(parse_agy_usage_output(''), queried_model=model)
+        return dict(parsed or parse_agy_usage_output(''), queried_model=model)
 
-    # 第二步：退回伪终端，捕获 /usage 面板。
-    pty_env = exit_router.build_cli_env(base_env, ENGINE_SPECS["agy"]["default_exit"], pty_mode=False)
+    json_obj = _load_agy_json(raw_out)
+    if not _should_fallback_to_pty(raw_out, parsed, json_obj):
+        if not parsed.get("ok"):
+            parsed["ok"] = False
+            parsed["error"] = parsed.get("error") or "未解析到任何有效额度窗口或点数"
+        return dict(parsed, queried_model=model)
+
+    # 第二步：仅非交互命令退出或输出无法解析为 JSON 时，退回伪终端捕获 /usage 面板。
+    pty_env = exit_router.build_cli_env(base_env, probe_exit, pty_mode=False)
     pty_env["TERM"] = "xterm-256color"
     master_fd, slave_fd = pty.openpty()
     winsize = struct.pack("HHHH", 34, 110, 0, 0)

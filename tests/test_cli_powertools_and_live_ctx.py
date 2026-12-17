@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from modules import agy_acp_server
+from modules import http_routes, subagent_activity
 from modules import cli_powertools, custom_providers as cp, engine_accounts as ea, gateway_bridge as gb, usage_core
 from modules import cli_runners as cr
 from modules.cli_runners import StreamTurnAccumulator, ThreadRunManager, build_subagent_prompt_prefix
@@ -126,6 +127,71 @@ def test_progress_broadcasts_usage_updates_and_heartbeat(mgmt, monkeypatch, tmp_
     assert heartbeats[0]['message_id'] == message['id']
 
 
+def test_runner_and_ws_heartbeat_share_subagent_lock_wait_schema(api, monkeypatch):
+    """运行器广播与 WS 心跳必须经过同一 helper，排队字段不能在帧间闪断。"""
+    client, db, _router, runner = api
+    thread = db.create_thread(preferred_engine='codex')
+    tid = thread['id']
+    message = db.add_message(tid, 'assistant', '', engine='codex', status='streaming')
+    reason = '排队等锁：等待 测试持锁任务 释放（src/a）'
+    db.create_subagent_run('sa_runner_waiter', thread_id=tid, message_id=message['id'], routing_reason=reason)
+    queue = runner.subscribe(tid)
+    runner._controls[tid] = TurnControl(tid, 'one-shot', lambda payload: None)
+    subagent_sent = asyncio.Event()
+    original_broadcast = runner._broadcast
+
+    def capture_broadcast(thread_id, payload):
+        original_broadcast(thread_id, payload)
+        if payload.get('type') == 'turn_update' and payload.get('subagent_runs'):
+            subagent_sent.set()
+
+    monkeypatch.setattr(runner, '_broadcast', capture_broadcast)
+
+    async def probe(exit_id):
+        return {'ok': True, 'ip': '1.2.3.4'}
+
+    async def fake_execute(**kwargs):
+        await asyncio.wait_for(subagent_sent.wait(), 3)
+        return kwargs['acc'], 0, ''
+
+    monkeypatch.setattr(runner.exit_router, 'before_turn', probe)
+    monkeypatch.setattr(runner, '_execute_cli_once', fake_execute)
+    plan = TurnContextPlan(resume_session_id=None, final_prompt='做任务', handoff_from='', synced_msg_count=0)
+    try:
+        asyncio.run(runner._run_turn_task(
+            thread_id=tid, assistant_msg_id=message['id'], user_text='做任务', prior_messages=[],
+            plan=plan, engine='codex', model='gpt-5.4', effort='', effective_exit='auto',
+            permission_mode='auto', workspace_dir='',
+        ))
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        runner_run = http_routes._attach_subagent_lock_wait(next(
+            event['subagent_runs'][0] for event in events
+            if event.get('type') == 'turn_update' and event.get('subagent_runs')
+            and event['subagent_runs'][0].get('status') == 'running'
+        ), db)
+        assert runner_run['lock_wait'] == {'holders': [], 'label': '测试持锁任务'}
+
+        # 父轮收口会把上一条运行记录置为中断；为 WS 心跳单独建立同构的运行记录。
+        db.update_message(message['id'], status='streaming')
+        db.create_subagent_run('sa_ws_waiter', thread_id=tid, message_id=message['id'], routing_reason=reason)
+        monkeypatch.setattr(runner, 'is_running', lambda thread_id: thread_id == tid)
+        with client.websocket_connect(f'/ws/threads/{tid}?page=1&slim=1') as ws:
+            assert ws.receive_json()['type'] == 'snapshot'
+            while True:
+                frame = ws.receive_json()
+                if frame.get('type') == 'turn_heartbeat':
+                    break
+        ws_run = next(run for run in frame['subagent_runs'] if run['id'] == 'sa_ws_waiter')
+        assert ws_run['lock_wait'] == runner_run['lock_wait']
+        assert set(ws_run) == set(runner_run)
+        assert http_routes._attach_subagent_lock_wait is subagent_activity.attach_subagent_lock_wait
+        assert cr.attach_subagent_lock_wait is subagent_activity.attach_subagent_lock_wait
+    finally:
+        runner.unsubscribe(tid, queue)
+
+
 def test_resume_rule_prefix_deduplicated_by_fingerprint(mgmt):
     _db, runner = mgmt
     kwargs = dict(
@@ -161,7 +227,7 @@ def test_resume_rule_prefix_deduplicated_by_fingerprint(mgmt):
 # 3. Codex 温热连接池：复用同一进程并在 close_codex_pool 后干净退出
 # ---------------------------------------------------------------------------
 
-_FAKE_SERVER = r'''#!/usr/bin/env python3
+_FAKE_SERVER = r'''
 import json, os, sys
 pidfile = os.environ.get("FAKE_PID_FILE")
 if pidfile:
@@ -214,16 +280,13 @@ class _DummyControl:
     def resolve(self, *args):
         pass
 
-    def cancel_pending_question(self, *args):
-        pass
-
     def close(self):
         self.closed = True
 
 
 def test_codex_pool_reuses_warm_connection_and_closes_cleanly(tmp_path, monkeypatch):
     binary = tmp_path / 'fake_codex.py'
-    binary.write_text(_FAKE_SERVER, encoding='utf-8')
+    binary.write_text(f'#!{sys.executable}\n' + _FAKE_SERVER, encoding='utf-8')
     binary.chmod(0o755)
     pidfile = tmp_path / 'pids.txt'
     env = os.environ.copy()
@@ -741,24 +804,34 @@ def test_translate_thinking_dynamic_exit_fallback(tmp_path, monkeypatch):
         router = LocalExitProxyRouter(exits={
             'direct': {'id': 'direct', 'mode': 'direct'},
             'nat_ai': {'id': 'nat_ai', 'mode': 'socks5'},
-            'native_us': {'id': 'native_us', 'mode': 'socks5'},
+            'cloud_us': {'id': 'cloud_us', 'mode': 'socks5'},
         })
-        # 未配置 translate_exit 时优先选择已探测可用的代理出口。
+        # 未配置 translate_exit 时默认直连，不再挑选探测可用的代理出口。
         router._probe_cache['nat_ai'] = {'ok': False}
-        router._probe_cache['native_us'] = {'ok': True}
+        router._probe_cache['cloud_us'] = {'ok': True}
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit alpha text.', db=db, exit_router=router))
-        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('native_us')
-        # 配置 translate_exit 后严格按配置解析，即使它是直连出口。
-        db.set_setting('workbench_customization', {'translate_exit': 'direct'})
+        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('direct')
+        # translate_exit 显式设为 auto 时同样走默认直连出口。
+        db.set_setting('workbench_customization', {'translate_exit': 'auto'})
+        asyncio.run(cli_powertools.translate_thinking_text(
+            'Dynamic exit auto text.', db=db, exit_router=router))
+        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('direct')
+        # 显式指定代理出口时严格走指定出口。
+        db.set_setting('workbench_customization', {'translate_exit': 'cloud_us'})
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit beta text.', db=db, exit_router=router))
+        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('cloud_us')
+        # 显式指定直连出口时保持默认直连出口。
+        db.set_setting('workbench_customization', {'translate_exit': 'direct'})
+        asyncio.run(cli_powertools.translate_thinking_text(
+            'Dynamic exit gamma text.', db=db, exit_router=router))
         assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('direct')
         # 没有任何代理出口时兜底默认直连出口。
         db.set_setting('workbench_customization', {})
         direct = LocalExitProxyRouter(exits={'direct': {'id': 'direct', 'mode': 'direct'}})
         asyncio.run(cli_powertools.translate_thinking_text(
-            'Dynamic exit gamma text.', db=db, exit_router=direct))
+            'Dynamic exit delta text.', db=db, exit_router=direct))
         assert _FakeTranslateClient.kwargs['proxy'] == direct.proxy_url_for('direct')
     finally:
         db.close()
@@ -829,7 +902,6 @@ def _cli_env(root):
     env = os.environ.copy()
     env['HUB_APP_ROOT'] = str(root)
     env['PYTHONPATH'] = str(PROJECT_ROOT)
-    env['PYTHON'] = sys.executable
     env.pop('TAILAI_ENGINE_ACCOUNTS', None)
     return env
 
@@ -911,7 +983,7 @@ def api(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50123),
-        headers={'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client, db, router, runner
     db.close()

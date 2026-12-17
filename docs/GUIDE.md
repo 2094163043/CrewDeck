@@ -6,11 +6,21 @@
 
 ## Supported Native AI CLIs
 
-CrewDeck drives official native CLI processes installed on your machine rather than reducing them to generic chat-completion wrappers. Your existing OAuth sessions, subscription quotas, file/command toolchains, MCP servers, Skills, native plugins, and `/` slash commands continue to be managed natively by each CLI. For AI-agent-driven setup, see the [Agent Start Protocol](AGENT_START.md). CrewDeck v1.2.0 also provides Meta Muse Spaces, long-term memory, Muse Sentinel action approvals, event connectors, and Dot / Muse proactive assistants; these are documented below.
+CrewDeck drives official native CLI processes installed on your machine rather than reducing them to generic chat-completion wrappers. Your existing OAuth sessions, subscription quotas, file/command toolchains, MCP servers, Skills, native plugins, and `/` slash commands continue to be managed natively by each CLI. For AI-agent-driven setup, see the [Agent Start Protocol](AGENT_START.md). CrewDeck v1.3.0 adds Qoder, WorkBuddy China/international sites, per-account concurrency balancing, a unified account API Key lifecycle, 429 cooldowns, on-demand local file fetch, IM multi-instance routing, and lease-safe blue-green draining; the v1.x Agent OS features remain available below.
+
+## System Requirements
+
+| Profile | CPU | RAM | Disk | Swap | Suggested use |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Light single user / minimum viable | 1–2 cores | 2 GB minimum; 3–4 GB recommended | 30 GB SSD | 2 GB | One CLI or API provider; no local title model or Playwright |
+| Recommended daily multi-engine | 4 cores | 8 GB | 60–80 GB SSD | 4–8 GB | 2–4 parallel engines/subagents; optional lightweight local title model |
+| High concurrency / browser QA + local models | 8–16 cores | 16–32 GB | 150–250 GB NVMe/SSD | 8–16 GB | 4–8 subagents, Chromium, dual local title models, blue-green releases |
+
+No GPU or external database is required; CrewDeck uses SQLite. RAM is mainly the Hub plus concurrent Node/CLI/MCP processes, optional Chromium/local title models, and the brief blue/green overlap. Disk is mainly repositories, `node_modules`, CLIs, model weights, SQLite/WAL, and the bounded attachment cache. Source installs require Python 3.11+; Git is strongly recommended; Node.js 22+ is only needed to rebuild the frontend.
 
 ## Cost, Quota & Account Boundaries
 
-The local usage ledger records tokens, cache hits, TTFT/TPS, context use, available quota windows, and equivalent cost. Quota cards and forecasts help you plan; they do **not** dispatch work automatically. Accounts on one channel are selected and locked explicitly. Custom API channels can enforce daily and total cost limits, blocking requests at the configured limit (and blocking requests that cannot be safely metered when a limit is configured). Provider quota and billing pages remain authoritative. There is no promised quota-driven routing, automatic account rotation, or cross-channel failover.
+The local usage ledger records tokens, cache hits, TTFT/TPS, context use, available quota windows, and equivalent cost. Quota cards and forecasts help you plan; they do **not** dispatch work automatically. Within a channel, explicit account locks remain authoritative while concurrency slots balance eligible work and 429 cooldowns temporarily skip rate-limited accounts. Custom API channels can enforce daily and total cost limits, blocking requests at the configured limit (and blocking requests that cannot be safely metered when a limit is configured). Provider quota and billing pages remain authoritative. CrewDeck does not promise cross-channel failover or turn forecasts into billing guarantees.
 
 | Driver ID | Native CLI | Detection Check | Credential & Multi-Account Reuse |
 | :--- | :--- | :--- | :--- |
@@ -22,7 +32,9 @@ The local usage ledger records tokens, cache hits, TTFT/TPS, context use, availa
 | `pi` | Pi Coding Agent | `command -v pi && pi --version` | Reuses native Pi config, skills, and plugins |
 | `kimi` | Kimi Code | `command -v kimi && kimi --version` | Reuses Kimi CLI login and subscription quota |
 | `glm` | GLM Coding | `command -v glm && glm --version` | Reuses GLM Coding login and Coding Plan quota |
-| `workbuddy` | WorkBuddy | `command -v workbuddy && workbuddy --version` | Reuses native accounts; account selection and locks are explicit |
+| `workbuddy` | WorkBuddy China | `command -v workbuddy && workbuddy --version` | Reuses native China-site accounts; account selection, locks, and concurrency are explicit |
+| `workbuddy_intl` | WorkBuddy International | `command -v workbuddy && workbuddy --version` | Shares native account storage with site-aware routing for international accounts |
+| `qoder` | Qoder | `command -v qoder && qoder --version` | Reuses the native Qoder CLI login and toolchain |
 | `muse` | Meta Muse | `command -v muse && muse --version` | Reuses native Muse login and settings |
 | `openclaw` | OpenClaw | `command -v openclaw && openclaw --version` | Reuses native OpenClaw agent config and toolchain |
 | Custom Provider | OpenAI / Responses / Anthropic API | Settings → Models & Accounts | No native CLI needed; configure Base URL, wire protocol, model, and API key |
@@ -30,7 +42,8 @@ The local usage ledger records tokens, cache hits, TTFT/TPS, context use, availa
 Verify available engines from the terminal:
 
 ```bash
-./bin/tailai-subagent --list
+./bin/crewdeck-subagent --list
+# Compatibility alias: ./bin/tailai-subagent --list
 ```
 
 ### Official ACP Registry 1.0.0 & Universal ACP Runtime
@@ -88,6 +101,28 @@ export KIMI_MODEL_NAME='kimi-for-coding'
 5. Refresh the quota view and check the available **5h / 7d** windows. Quota display is informational and does not dispatch or rotate accounts automatically.
 
 Native slash commands and compaction-only requests intentionally use the one-shot Kimi CLI path because those flows are not handled by the resident ACP adapter; ordinary conversation, plan/auto permissions, thinking, usage and multi-turn continuation stay on ACP.
+
+## v1.3.0 Account, File & IM Controls
+
+### Per-account concurrency and 429 cooldown
+
+Each account has a configurable concurrency limit. Cross-process file-lock leases count active work, queue excess requests without running model turns, and disappear automatically when the owning process exits. Explicit account locks and exit capacity still take precedence. A transient 429/rate-limit response puts the account into a short visible cooldown; selection skips it until the cooldown expires instead of retrying the same account blindly. This is same-channel scheduling, not a promise of cross-channel failover.
+
+### Unified account API Key lifecycle
+
+Supported engines expose one account-level flow to set, inspect, mask, and clear API Keys. Responses contain only masked key state. New endpoints reject the legacy clear sentinel and require an explicit clear operation; empty or malformed input is not silently treated as a valid key. Keep real keys in the CLI's credential store or a secure process environment, never in documentation or logs.
+
+### On-demand local file fetch
+
+Desktop packages include the PC companion agent and local-file addon. When a remote workbench needs a file from a synced workspace, the agent can fetch that single allowed file in chunks instead of synchronizing the whole disk. Workspace allowlists, path-escape checks, symlink/reparse-point rejection, sensitive-file denial, and size limits remain enforced. The feature does not provide arbitrary shell execution or whole-disk traversal.
+
+### IM multi-instance and direct questions
+
+WeChat, Feishu, and Telegram support multiple instances. Each instance has its own pairing, routing defaults, allowlist, and runtime state while sharing cross-slot persistence. Main-thread and subagent questions can be rendered and answered directly in the originating chat; answering resumes the waiting run.
+
+### Lightweight SWR usage ledger
+
+Usage reads use stale-while-revalidate responses to keep the page responsive. Failed rounds are excluded from completed-turn totals. SQLite `data_version` changes from the other slot refresh `/ws/events`, so analytics and live state do not depend on a full page reload.
 
 ## Quick Start (5 Minutes)
 
@@ -148,36 +183,40 @@ The Windows desktop installer has a two-step first launch:
 
 ### 5. CLI Tools
 
-#### `./bin/tailai-subagent` — Cross-Engine Delegation
+#### `./bin/crewdeck-subagent` — Cross-Engine Delegation
+
+`tailai-subagent` remains available as a compatibility alias.
 
 ```bash
-./bin/tailai-subagent --list
-./bin/tailai-subagent --harness codex --cwd ./repo --mode plan "Review cache concurrency risks"
-./bin/tailai-subagent --harness claude --cwd ./repo --mode auto "Implement fix and unit tests" \
+./bin/crewdeck-subagent --list
+./bin/crewdeck-subagent --harness codex --cwd ./repo --mode plan "Review cache concurrency risks"
+./bin/crewdeck-subagent --harness claude --cwd ./repo --mode auto "Implement fix and unit tests" \
   --allowed-paths src/cache,tests/test_cache.py --verify-cmd "pytest -q" --json
-./bin/tailai-subagent --inspect <run_id>
-./bin/tailai-subagent --resume <run_id> --mode auto "Add missing edge-case test"
+./bin/crewdeck-subagent --inspect <run_id>
+./bin/crewdeck-subagent --resume <run_id> --mode auto "Add missing edge-case test"
 
 # Advisor gate: exactly three enum values; plain text ≤ 3 KB, no tools, 3 calls per rolling 5h
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate major_plan_fork "Keep two cache backends or consolidate to one?" --json
 # Other values: visual_or_tone / rework_arbitration
 # Preflight without consuming a consultation
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate visual_or_tone "Choose a calmer visual direction" --advisor-dry-run --json
 # Audited break-glass call (the actual override flag is --advisor-override)
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate rework_arbitration "Two rework rounds stalled; decide the next step" \
   --advisor-override --advisor-reason "Incident commander approved" --json
 ```
 
-#### `./bin/tailai-cli-monitor` — Step-Level Telemetry
+#### `./bin/crewdeck-cli-monitor` — Step-Level Telemetry
+
+`tailai-cli-monitor` remains available as a compatibility alias.
 
 ```bash
-./bin/tailai-cli-monitor --list --limit 15
-./bin/tailai-cli-monitor --thread <thread_id>
-./bin/tailai-cli-monitor --engine codex --session <native_session_id>
-./bin/tailai-cli-monitor --switch-next workbuddy
+./bin/crewdeck-cli-monitor --list --limit 15
+./bin/crewdeck-cli-monitor --thread <thread_id>
+./bin/crewdeck-cli-monitor --engine codex --session <native_session_id>
+./bin/crewdeck-cli-monitor --switch-next workbuddy
 ```
 
 #### `./bin/dsh-auth` — DeepSeek CLI Credentials
@@ -201,7 +240,7 @@ The Windows desktop installer has a two-step first launch:
 
 | | **Mode A: Local Desktop / Laptop** | **Mode B: 24/7 VPS / Lab Server** |
 | :--- | :--- | :--- |
-| **Prerequisites** | No VPS, domain, or Tailscale required | Any always-on host (1 vCPU / 2 GB RAM+) |
+| **Prerequisites** | No VPS, domain, or Tailscale required; 2 GB RAM minimum, 3–4 GB recommended | Any always-on host; 4 cores / 8 GB recommended for daily multi-engine use |
 | **Access** | Embedded desktop app or `127.0.0.1:18880` | Tailscale passwordless private access or public password auth |
 | **Upgrades** | In-app update or restart | Zero-downtime blue-green draining (`router.py` on `:18880`) |
 | **Cross-Device** | Local browser / desktop app | Mobile PWA, six-platform native clients, WeChat/Feishu/Telegram IM |
@@ -218,7 +257,7 @@ cd CrewDeck
 ./start.sh
 ```
 
-For production always-on hosting with zero-downtime upgrades, install the units in `deploy/systemd/` and run `./scripts/bluegreen_deploy.sh --bootstrap`.
+For production always-on hosting with zero-downtime upgrades, install the units in `deploy/systemd/`. The first `./scripts/bluegreen_deploy.sh --bootstrap` migration requires an empty session/queue maintenance window and an independent SSH terminal outside the Hub cgroup. Normal releases use the script, never `systemctl restart`.
 
 - **Option 2 — Docker Compose (fast isolated setup for API providers or containerized workspaces)**:
 
@@ -251,13 +290,13 @@ Set `HUB_ACCESS_MODE=password` and copy `deploy/Caddyfile.example` to your Caddy
 
 ## Six Native Clients, M4 Icons & Release Rollback
 
-CrewDeck v1.2.0 ships six native clients plus Web/PWA: Windows, macOS, Linux, Android, iOS, and HarmonyOS. Desktop apps embed the backend; mobile apps use the shared connect page. Official assets are on [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest).
+CrewDeck v1.3.0 ships six native clients plus Web/PWA: Windows, macOS, Linux, Android, iOS, and HarmonyOS. Desktop apps embed the backend and PC local-file plugin; mobile apps use the shared connect page. Official assets are on [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest).
 
 - **M4 icons**: `clients/scripts/build_icons.py` renders the shared vector master and platform sizes. Regenerate with `python3 clients/scripts/build_icons.py`.
 - **Shared connect UI**: `clients/scripts/sync_connect_assets.mjs` synchronizes Android, iOS, and HarmonyOS assets; check with `node clients/scripts/sync_connect_assets.mjs --check`.
 - **Release contents**: desktop and Android are required jobs. iOS (`.ipa` / TestFlight) and HarmonyOS (`.hap`) are optional and may be skipped. Verify the assets actually attached to the release. `SHA256SUMS.txt` verifies packages; update signatures and `releases-manifest.json` support in-app updates.
 - **Rollback**: keep the previous installer and a compatible data backup before upgrading. Reinstall the previous package to roll back a native client. For self-hosted blue-green deployments, inspect `./scripts/bluegreen_deploy.sh --status` and use `--rollback` for non-destructive instructions.
-- **Compatibility**: the upgrade from `tail-ai-hub` preserves `dev.tailai.client`, the Tauri update public key, `window.TailAINative`, and `tailai.servers.v1`. Do not rename `bin/tailai-subagent`.
+- **Compatibility**: the upgrade from `tail-ai-hub` preserves `dev.tailai.client`, the Tauri update public key, `window.TailAINative`, and `tailai.servers.v1`. `crewdeck-subagent` is the primary command; keep `bin/tailai-subagent` as its compatibility alias.
 
 ### First-launch notes
 
@@ -265,7 +304,7 @@ Windows open-source builds are not commercially signed: choose **More info → R
 
 ## System Architecture
 
-<img src="images/architecture.svg" alt="CrewDeck three-layer architecture" width="100%" />
+<img src="images/architecture.svg" alt="CrewDeck v1.3.0 architecture with clients, control plane, native engines, safe exits, and blue-green routing" width="100%" />
 
 ```text
                       ┌──────────────────────┐
@@ -276,23 +315,25 @@ Windows open-source builds are not commercially signed: choose **More info → R
                   :18891 exit proxy          :18892 exit proxy
 ```
 
+Blue and green both listen on loopback; Caddy and `tailscale serve` always point to `18880`. A release starts the new slot first, switches the router, then lets the old slot drain and exit with status 0 without restarting active work. During draining, HTTP control requests and WebSockets for running conversations stay sticky by `thread_id` or `pc_session_id`; an HTTP 503 with `X-TailAI-Draining: 1` is retried against the active slot. SQLite `data_version` changes refresh `/ws/events` after writes from the other slot. Startup recovery reaps only orphaned or expired leases and never bulk-interrupts all `running` or `streaming` sessions.
+
 ## Key Views
 
-CrewDeck v1.2.0 uses one workbench across desktop, tablet, and mobile. The guide no longer embeds pre-upgrade screenshots; use the current application to inspect the live UI.
+CrewDeck v1.3.0 uses one workbench across desktop, tablet, and mobile. The seven current previews are embedded in the [README](../README.md#architecture); use the running application to inspect live state.
 
 | View | What it shows |
 | :--- | :--- |
 | Light / dark workbench | Workspace groups, streaming messages, tool status, model controls, and responsive navigation |
 | Subagent trace drawer | Hub → Sub → Grandchild lineage, live states, write-lock waits, tool steps, and unified diffs |
-| Usage & quotas | Local token/cache ledger, available quota cards, forecasts, context use, and API channel cost limits |
+| Usage & quotas | Local token/cache ledger, 7/30-day trends, cache-hit rate, service/model/account rankings, cooldowns, and API cost limits |
 | Exit routing | Per-engine or per-session direct / HTTP / SOCKS5 exits with Fail-Closed behavior |
 | CLI / ACP discovery | Official registry sync, `ext:*` enable/disable, host/ARM64 badges, copyable manual install hints, and built-in fallback |
-| IM channels | One-time pairing and remote launch / inspect / stop controls |
+| IM channels | Multi-instance pairing, independent routing defaults, and direct main/subagent question answers |
 | Mobile / iPad | Touch-safe streaming, stable bottom navigation, sheets, and a composer of at least `16px` |
 | Native connect page | Multi-server profiles for Windows, macOS, Linux, Android, iOS, and HarmonyOS |
 | `/monitor` | Read-only second-screen snapshot without mutation controls |
 
-## High-Frequency Workbench Interactions (v1.2.0)
+## High-Frequency Workbench Interactions (v1.3.0)
 
 All features below work directly inside the workbench UI; CLI-only items are marked.
 
@@ -376,13 +417,13 @@ Open `/monitor` on a tablet or phone to observe active work without controlling 
 
 ```bash
 # Advisor gate: exactly visual_or_tone / major_plan_fork / rework_arbitration
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate major_plan_fork "Keep two cache backends or consolidate to one?" --json
 # Dry-run preflight (no consultation consumed)
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate visual_or_tone "Choose a calmer visual direction" --advisor-dry-run --json
 # Audited break-glass call
-./bin/tailai-subagent --harness agy --cwd ./repo --mode plan \
+./bin/crewdeck-subagent --harness agy --cwd ./repo --mode plan \
   --advisor-gate rework_arbitration "Two rework rounds stalled; decide the next step" \
   --advisor-override --advisor-reason "Incident commander approved" --json
 ```
@@ -401,6 +442,7 @@ python scripts/privacy_audit.py --root . \
 | `HUB_HTTP_HOST` | `127.0.0.1` | Bind address (keep loopback behind reverse proxy) |
 | `HUB_HTTP_PORT` | `18880` | HTTP port for single-instance or slot template |
 | `HUB_APP_ROOT` | Repo root | Application & `data/` storage root |
+| `HUB_RUN_AS_USER` | `tailai` | System user that runs engine CLIs and the web terminal in server mode. A root-started Hub drops to this user; if the user does not exist, CLIs run as the current user. Set to an empty string to disable switching |
 | `TAILAI_LOCAL_MEDIA_EXTRA_ROOTS` | Empty | Additional allowed local roots for image preview |
 | `HUB_ACCESS_MODE` | `private` | `private` (loopback / Tailnet / allowlist) or `password` (public login) |
 | `HUB_ALLOWED_CIDRS` | Empty | Extra allowed LAN CIDRs in `private` mode |
@@ -426,7 +468,7 @@ python scripts/privacy_audit.py --root . \
 CrewDeck/
 ├── start.bat / start.command / start.sh  # One-click cross-platform launchers
 ├── app.py / router.py                    # Backend entrypoint & blue-green sticky router
-├── bin/                                  # tailai-subagent, tailai-cli-monitor, dsh-auth
+├── bin/                                  # crewdeck-subagent, tailai-subagent alias, crewdeck-cli-monitor, dsh-auth
 ├── clients/                              # Six native clients, shared connect UI, icon tools, PC Bridge
 ├── modules/                              # CLI runners, locks, relay, monitor, Agent OS, quotas, exits, IM
 ├── static/                               # Zero-framework frontend, monitor view & PWA assets

@@ -57,9 +57,9 @@ _FORBIDDEN_V6_NETS = (
     ip_network('::ffff:0:0/96'),           # IPv4 映射地址
     ip_network('fe80::/10'),               # IPv6 链路本地
     ip_network('fc00::/7'),                # IPv6 私网
-    ip_network('fd7a:115c:a1e0::/48'),     # Tailscale ULA
     ip_network('ff00::/8'),                # IPv6 组播
-)
+) + tuple(ip_network(value.strip(), strict=False) for value in
+            (os.environ.get('HUB_EVENT_FORBIDDEN_NETWORKS') or '').split(',') if value.strip())
 
 # webhook 验签允许的请求头（按顺序取第一个非空值）。
 SIGNATURE_HEADERS = ('x-hub-signature-256', 'x-signature-256', 'signature')
@@ -232,7 +232,7 @@ def _default_fetch(url: str) -> str:
     """默认 httpx 抓取（仅在 SSRF 校验通过后调用）。"""
     import httpx
     resp = httpx.get(url, timeout=HTTP_FETCH_TIMEOUT_SEC, follow_redirects=True,
-                     headers={'user-agent': 'tailai-web-watch/1.0'})
+                     headers={'user-agent': 'crewdeck-web-watch/1.0'})
     resp.raise_for_status()
     return resp.text
 
@@ -899,7 +899,8 @@ class EventTriggerManager:
             if not valid:
                 self._create_run(tid, 'webhook', 'rejected', summary='签名校验失败')
                 return {'ok': False, 'error': '签名校验失败'}
-        elif str(spec.get('signature_mode') or '').strip().lower() in ('hmac', 'bearer', 'required'):
+        elif (str(spec.get('signature_mode') or '').strip().lower() in ('hmac', 'bearer', 'required')
+              or config.get_access_mode() == 'password'):
             self._create_run(tid, 'webhook', 'rejected', summary='凭据缺失，强制验签被拒绝')
             return {'ok': False, 'error': '凭据缺失，无法完成强制验签'}
         payload_text = body.decode('utf-8', errors='replace')[:WEBHOOK_PAYLOAD_MAX_CHARS]

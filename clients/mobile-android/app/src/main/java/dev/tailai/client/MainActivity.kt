@@ -161,7 +161,7 @@ class MainActivity : AppCompatActivity() {
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             cacheMode = WebSettings.LOAD_DEFAULT
-            userAgentString = "$userAgentString TailAI-Android/${BuildConfig.VERSION_NAME}"
+            userAgentString = "$userAgentString CrewDeck-Android/${BuildConfig.VERSION_NAME}"
         }
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             if (url.isBlank()) return@setDownloadListener
@@ -370,7 +370,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun exportConversation(url: String, contentDisposition: String?, mimeType: String?) {
         val filename = URLUtil.guessFileName(url, contentDisposition, mimeType)
-            .ifBlank { "TailAI-${System.currentTimeMillis()}.txt" }
+            .ifBlank { "CrewDeck-${System.currentTimeMillis()}.txt" }
         val safeMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         val script = """
             (function () {
@@ -386,9 +386,9 @@ class MainActivity : AppCompatActivity() {
                     native.saveDownload(String(reader.result), ${JSONObject.quote(filename)}, ${JSONObject.quote(safeMime)});
                   }
                 };
-                reader.onerror = function () { console.warn('TailAI 导出读取失败'); };
+                reader.onerror = function () { console.warn('CrewDeck 导出读取失败'); };
                 reader.readAsDataURL(blob);
-              }).catch(function (error) { console.warn('TailAI 导出下载失败', error); });
+              }).catch(function (error) { console.warn('CrewDeck 导出下载失败', error); });
             })();
         """.trimIndent()
         webView.evaluateJavascript(script, null)

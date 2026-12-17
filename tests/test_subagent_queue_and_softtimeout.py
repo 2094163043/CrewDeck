@@ -71,11 +71,14 @@ def work_db(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(('TAILAI_PARENT_', 'TAILAI_SUBAGENT_', 'TAILAI_DEFAULT_SUBAGENT', 'TAILAI_DELEGATE_')):
             monkeypatch.delenv(key)
+    monkeypatch.delenv('TAILAI_THREAD_ID', raising=False)
+    monkeypatch.delenv('TAILAI_MESSAGE_ID', raising=False)
+    monkeypatch.delenv('HUB_ACCESS_MODE', raising=False)
     work = tmp_path / 'work'
     work.mkdir()
     with closing(HubDatabase(tmp_path / 'data' / 'hub.db')) as db:
         monkeypatch.setattr(harness, 'DB_PATH', db.db_path)
-        monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+        monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'cloud_sg')
         yield str(work), db
 
 
@@ -84,10 +87,17 @@ def test_harness_queue_persists_progress_and_restarts_exec_budget(work_db, monke
     ws, db = work_db
     budget = '2' if outcome == 'acquire' else '.95'
     monkeypatch.setenv('TAILAI_SUBAGENT_LOCK_WAIT_SEC', budget)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'cloud_sg')
     events, calls = [], []
     lock_root = snapshot.default_storage_root('subagent_locks', db, ws)
-    reason = '主力槽｜排队等锁：等待 sa_holder 释放（src/a）'
+    owner_thread = db.create_thread(title='持锁对话')['id']
+    owner_message = db.add_message(owner_thread, 'assistant')['id']
+    for sibling_id in ('sa_01', 'sa_02', 'sa_holder'):
+        db.create_subagent_run(sibling_id, thread_id=owner_thread, message_id=owner_message,
+                               workspace_dir=ws, task='持锁任务')
+    if outcome == 'timeout':
+        db.update_subagent_run('sa_holder', status='done')
+    reason = '主力槽｜排队等锁：等待 「持锁对话」子代理3 释放'
     cancelled = False
 
     def progress(event):
@@ -95,6 +105,10 @@ def test_harness_queue_persists_progress_and_restarts_exec_budget(work_db, monke
             events.append((event['status'], time.monotonic(), db.get_subagent_run('sa_waiter')))
             if event['status'] == 'queued':
                 assert event['routing_reason'] == reason
+                assert event['type'] == 'subagent_queue_waiting'
+                assert event['lock_wait']['summary'] == '「持锁对话」子代理3'
+                assert event['lock_wait']['holders'][0]['run_id'] == 'sa_holder'
+                assert event['lock_wait']['holders'][0]['overlap_paths'] == ['src/a']
                 assert events[-1][2]['routing_reason'] == reason
 
     spawn = asyncio.create_subprocess_exec
@@ -153,8 +167,9 @@ def test_harness_queue_persists_progress_and_restarts_exec_budget(work_db, monke
         assert execution_timeouts == pytest.approx([15], abs=.35)
     elif outcome == 'timeout':
         assert not result['ok'] and not calls and record['status'] == 'error'
-        for text in ('等待工作区写锁超时', '持锁任务：sa_holder', '重叠路径：src/a', '--allowed-paths'):
+        for text in ('等待工作区写锁超时', '持锁任务：「持锁对话」子代理3', '--allowed-paths'):
             assert text in result['error']
+        assert 'sa_holder' not in result['error'] and '重叠路径：' not in result['error']
     else:
         assert not result['ok'] and not calls and record['status'] == 'cancelled' and result['error'] == '子任务已取消'
     assert not snapshot.inspect_workspace_lock_conflicts(ws, lock_root)
@@ -170,7 +185,7 @@ import sys
 from pathlib import Path
 from modules import cli_runners as cli, config, engine_accounts as ea
 
-config.resolve_effective_exit_id = lambda *args: 'direct'
+config.resolve_effective_exit_id = lambda *args: 'cloud_sg'
 cli.get_runner_user_env = lambda: (os.environ.copy(), None)
 cli.local_rules_text = lambda *args: ''
 ea.environment = lambda *args: None
@@ -268,8 +283,13 @@ def test_harness_cli_native_descendant_inherits_parent_paths(work_db, harness_cl
 
 def test_harness_cli_ancestor_lock_keeps_siblings_exclusive(work_db, harness_cli, tmp_path):
     ws, db = work_db
+    thread_id = db.create_thread(title='原生孙任务对话')['id']
+    message_id = db.add_message(thread_id, 'assistant', status='streaming')['id']
+    db.create_subagent_run('sa_parent', thread_id=thread_id, message_id=message_id, depth=1,
+                           workspace_dir=ws, task='原生父任务')
     lock_root = snapshot.default_storage_root('subagent_locks', db, ws)
-    env = dict(TAILAI_PARENT_SUBAGENT_ID='sa_parent', TAILAI_SUBAGENT_DEPTH='1')
+    env = dict(TAILAI_PARENT_SUBAGENT_ID='sa_parent', TAILAI_SUBAGENT_DEPTH='1',
+               TAILAI_THREAD_ID=thread_id, TAILAI_MESSAGE_ID=str(message_id))
     inspect = snapshot.inspect_workspace_lock_conflicts
 
     def queued_sibling():
@@ -293,8 +313,8 @@ def test_harness_cli_ancestor_lock_keeps_siblings_exclusive(work_db, harness_cli
                 assert _cli_result(outside, 1) == {'ok': False, 'error': '子任务白名单超出父任务的允许修改路径'}
             with harness_cli('重叠孙任务', allowed_paths='src/a', TAILAI_SUBAGENT_LOCK_WAIT_SEC='6', **env) as second:
                 status, reason = _wait_for_cli(second, queued_sibling)
-                assert status == 'running' and held['run_id'] in reason and 'sa_parent' not in reason
-                assert 'src/a' in reason
+                assert status == 'running' and '「原生孙任务对话」子代理1' in reason
+                assert held['run_id'] not in reason and 'src/a' not in reason
                 assert [lock['run_id'] for lock in inspect(ws, lock_root)] == ['sa_parent', held['run_id']]
                 (tmp_path / 'release').touch()
                 assert _cli_result(first)['run_id'] == held['run_id']
@@ -444,7 +464,7 @@ def test_thread_socket_redirect_or_heartbeat_closes_readers(work_db, monkeypatch
             self.conn.close()
 
     monkeypatch.setattr(db, '_reader', Reader)
-    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': "100." + "64.0.9"}) as client:
+    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': '100.64.0.0'}) as client:
         with client.websocket_connect(f'/ws/threads/{tid}?page=1&slim=1') as ws:
             assert ws.receive_json()['type'] == 'snapshot'
             frame = ws.receive_json()

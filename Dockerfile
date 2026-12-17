@@ -1,4 +1,4 @@
-# TailAI Hub 容器镜像（默认非 root 运行，配合 docker-compose 仅绑定宿主机 127.0.0.1:18880）
+# CrewDeck Hub 容器镜像（默认非 root 运行，配合 docker-compose 仅绑定宿主机 127.0.0.1:18880）
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -32,12 +32,12 @@ COPY scripts /app/scripts
 COPY skills /app/skills
 COPY deploy /app/deploy
 
-RUN useradd --create-home --home-dir /app/home --uid 1000 --shell /bin/bash tailai \
+RUN useradd --create-home --home-dir /app/home --uid 1000 --shell /bin/bash crewdeck \
     && mkdir -p /app/data /app/logs /app/workspaces/default /app/home \
     && chmod +x /app/bin/* /app/scripts/*.sh 2>/dev/null || true \
-    && chown -R tailai:tailai /app
+    && chown -R crewdeck:crewdeck /app
 
-USER tailai
+USER crewdeck
 EXPOSE 18880
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

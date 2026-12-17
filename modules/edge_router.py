@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
-from .config import HUB_RUNTIME_DIR, is_network_access_allowed
+from .config import HUB_RUNTIME_DIR, LOOPBACK_NETWORKS, is_ip_in_networks, is_network_access_allowed
 from .drain_control import direct_control, ensure_control_token, resource_owner
 
 
@@ -91,7 +91,7 @@ class Edge:
             return set()
         request = httpx.Request(
             'GET', state.draining_upstream.rstrip('/') + '/internal/runtime-status',
-            headers={'X-TailAI-Control-Token': ensure_control_token()})
+            headers={'X-CrewDeck-Control-Token': ensure_control_token(), 'X-TailAI-Control-Token': ensure_control_token()})
         async with asyncio.timeout(3):
             response = await self.client.send(request)
         data = response.raise_for_status().json()
@@ -189,8 +189,19 @@ def end_headers(raw):
 
 def forward_headers(scope):
     raw = end_headers(scope['headers'])
-    if not any(key == b'x-forwarded-for' for key, _ in raw):
-        raw.append((b'x-forwarded-for', scope['client'][0].encode('ascii')))
+    client_host = scope['client'][0]
+    if not is_ip_in_networks(client_host, LOOPBACK_NETWORKS):
+        # 公网直连不能携带任何可由客户端伪造的代理/管理员节点头。
+        spoofable = {
+            b'x-crewdeck-admin-node', b'x-crewdeck-admin-node-token', b'x-tailai-admin-node', b'x-tailai-admin-node-token', b'x-real-ip',
+            b'x-forwarded-for', b'x-forwarded-proto',
+        }
+        raw = [(key, value) for key, value in raw if key not in spoofable]
+        real_ip = client_host.encode('ascii')
+        raw.extend(((b'x-real-ip', real_ip), (b'x-forwarded-for', real_ip)))
+    elif not any(key == b'x-forwarded-for' for key, _ in raw):
+        # 本机 Caddy/Serve 等受信反代保留原始转发头，仅补齐缺失的 XFF。
+        raw.append((b'x-forwarded-for', client_host.encode('ascii')))
     return raw
 
 
@@ -231,7 +242,7 @@ async def proxy_http(edge, scope, receive, send):
     try:
         try:
             response = await forward(target, upload() if has_body else None)
-            if (draining and response.status_code == 503 and response.headers.get('x-tailai-draining') == '1'
+            if (draining and response.status_code == 503 and (response.headers.get('x-crewdeck-draining') == '1' or response.headers.get('x-tailai-draining') == '1')
                     and (not has_body or (replay is not None and complete))):
                 await response.aclose()
                 response = await forward(edge.state.active_upstream, rewind() if has_body else None)

@@ -2,6 +2,7 @@
   // 旧后端/旧快照没有协作字段时保持安全空值。
   if (state.builtinAgent === undefined) state.builtinAgent = null;
   if (!Array.isArray(state.discoveredEngines)) state.discoveredEngines = [];
+  if (!Array.isArray(state.installedDiscoveredClis)) state.installedDiscoveredClis = [];
   // 图片灯箱：记录同组图片、当前索引、原始文件路径与递增令牌（防止切图竞态）。
   const lightBoxState = { items: [], index: 0, origPath: '', seq: 0 };
   // 按当前缩放状态同步灯箱按钮文案。
@@ -295,6 +296,43 @@
   }
 
   let ptyCopyUrlTimer;
+  // 识别 WorkBuddy 国际站授权域名（codebuddy.ai / workbuddy.ai），不依赖全局 URL 以兼容测试沙箱。
+  function isWorkbuddyIntlAuthUrl(url) {
+    const match = String(url || '').trim().match(/^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i);
+    if (!match) return false;
+    const host = match[1].replace(/^[^@]*@/, '').replace(/:\d+$/, '').toLowerCase();
+    return host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai')
+      || host === 'codebuddy.ai' || host.endsWith('.codebuddy.ai');
+  }
+  // 重置国际站无痕窗口防串号提示，并移除授权栏与复制按钮的轻强调状态。
+  function resetPtyIncognitoTip() {
+    const tip = $('ptyAuthIncognitoTip');
+    if (tip) {
+      tip.hidden = true;
+      tip.textContent = '';
+    }
+    $('ptyAuthBar')?.classList?.remove?.('is-intl-auth');
+    $('ptyCopyUrlBtn')?.classList?.remove?.('is-accent');
+  }
+  // 根据当前授权链接同步无痕提示条：仅国际站显示防串号提醒并轻强调复制按钮。
+  function syncPtyIncognitoTip(url) {
+    const tip = $('ptyAuthIncognitoTip');
+    const isIntl = isWorkbuddyIntlAuthUrl(url);
+    if (tip) {
+      if (isIntl) {
+        tip.textContent = '多账号防串号：登录新国际站账号请点「复制链接」粘贴到浏览器无痕/隐私窗口打开（直接打开会复用浏览器已登录账号）';
+        tip.hidden = false;
+      } else {
+        tip.hidden = true;
+        tip.textContent = '';
+      }
+    }
+    const copyBtn = $('ptyCopyUrlBtn');
+    if (isIntl) copyBtn?.classList?.toggle?.('is-accent', true);
+    else copyBtn?.classList?.remove?.('is-accent');
+    if (isIntl) $('ptyAuthBar')?.classList?.add?.('is-intl-auth');
+    else $('ptyAuthBar')?.classList?.remove?.('is-intl-auth');
+  }
   async function copyPtyAuthUrl() {
     const button = $('ptyCopyUrlBtn');
     const url = button.dataset.url || $('ptyOpenUrlBtn').getAttribute('href');
@@ -306,6 +344,8 @@
     clearTimeout(ptyCopyUrlTimer);
     button.textContent = '已复制';
     ptyCopyUrlTimer = setTimeout(() => { button.textContent = '复制链接'; }, 1400);
+    // 触发全站统一淡蓝扫光 + 绿勾弹簧反馈；测试沙箱无 TailMotion 时静默跳过。
+    window.TailMotion?.markCopySuccess?.(button, $('ptyAuthBar') || button);
   }
 
   async function openPtyDrawer(initCmd = '', exitOverride = '', delayedSlash = '', engine = '', account = '') {
@@ -345,6 +385,7 @@
       copyUrlBtn.dataset.url = '';
       copyUrlBtn.textContent = '复制链接';
     }
+    resetPtyIncognitoTip();
     if ($('ptyAuthPasteForm')) $('ptyAuthPasteForm').hidden = true;
 
     if (exitOverride && exitOverride !== 'auto') {
@@ -442,6 +483,7 @@
             copyUrlBtn.dataset.url = msg.url;
             copyUrlBtn.hidden = false;
           }
+          syncPtyIncognitoTip(msg.url);
           if ($('ptyAuthPasteForm') && !msg.code) {
             $('ptyAuthPasteForm').hidden = false;
           }
@@ -458,6 +500,7 @@
 
   async function closePtyDrawer() {
     const accountEngine=state.returnAccountPanel;state.returnAccountPanel='';
+    const loginEngine=state.ptyAccountEngine;
     const shouldRefresh = Boolean(state.ptyNeedsRefresh || accountEngine);
     state.ptyNeedsRefresh = false;
     $('ptyOverlay').hidden = true;
@@ -467,7 +510,6 @@
       state.ptyWs = null;
     }
     if (!shouldRefresh) return;
-    clearUsageSnapshot();
     const res = await apiFetch('/api/engines/refresh', { method: 'POST', silent: true }).catch(() => null);
     syncDefaultAccountMeta(res?.default_account_meta);
     if (res && res.engines) {
@@ -482,6 +524,11 @@
       syncControlsUI();
       if(accountEngine)refreshAuthAccounts(accountEngine);
     }
+    // 身份 reconcile 后只让快照失效，再以最新摘要覆盖；同号重登的真实 429 不由前端预删。
+    invalidateUsageSnapshot({refresh:false});
+    await refreshUsageView(true,false,true);
+    // 摘要与单账号配额是两份缓存，再用权威账号配额校正已移除的旧冷却。
+    if(loginEngine&&typeof loadEngineAccountQuotas==='function')await loadEngineAccountQuotas(loginEngine,true,false);
   }
 
   function triggerAuthForEngine(eid) {
@@ -558,26 +605,40 @@
   }
 
   function openNativeTuiUsageInPty(eid) {
-    const spec = getEngineSpec(eid);
+    const spec = getEngineSpec(eid) || {};
     const exitId = spec.default_exit || defaultDirectExitId();
-    if (eid === 'droid') {
-      const cmd = state.engines.find((engine) => engine.id === 'droid')?.login_cmd || '"$HOME/.local/bin/droid"';
-      openPtyDrawer(`timeout 15 ${cmd} doctor --checks auth --timeout 5000`, exitId, '', eid);
-    } else if (eid === 'agy') {
-      openPtyDrawer('agy', exitId, '/usage', eid);
-    } else if (eid === 'claude') {
-      openPtyDrawer('claude', exitId, '/usage', eid);
-    } else if (eid === 'kimi') {
-      openPtyDrawer('kimi', exitId, '/usage', eid);
-    } else if (eid === 'pi' || eid === 'openclaw' || eid === 'deepseek') {
-      openPtyDrawer(spec.login_cmd, exitId, '', eid);
-    } else if (eid === 'muse') {
-      openPtyDrawer('muse usage', exitId, '', eid);
-    } else if (eid === 'workbuddy') {
-      openPtyDrawer('workbuddy', exitId, '/usage', eid);
-    } else {
-      openPtyDrawer('codex', exitId, '/status', eid);
+    const usageTui = spec.usage_tui;
+    // GLM 仅支持 API Key 配置，保留原有 Key 配置提示/跳转入口。
+    if (eid === 'glm' || usageTui === null) {
+      if (eid === 'glm') {
+        if (typeof showToast === 'function') showToast('智谱使用专属 API Key，请在 Key 配置中查看额度');
+        if (typeof openGlmKeySheet === 'function') {
+          openGlmKeySheet();
+          return;
+        }
+      }
+      if (usageTui === null) {
+        openPtyDrawer(spec.login_cmd || eid, exitId, '', eid);
+        return;
+      }
     }
+    if (usageTui && typeof usageTui === 'object' && typeof usageTui.cmd === 'string' && usageTui.cmd.trim()) {
+      const loginCmd = String(spec.login_cmd || eid || '').trim();
+      const binary = String(spec.binary || '').trim();
+      // 对含空格等特殊字符的可执行路径做 shell 安全引用，保留 droid 的 timeout 15 语义。
+      const shellQuote = (value) => /^[A-Za-z0-9_./:@%+=,-]+$/.test(value)
+        ? value
+        : `'${value.replace(/'/g, `'\\''`)}'`;
+      const binaryText = binary ? shellQuote(binary) : (loginCmd || String(eid || ''));
+      const cmd = usageTui.cmd
+        .replace(/\{binary\}/g, binaryText)
+        .replace(/\{login_cmd\}/g, loginCmd || String(eid || ''));
+      const slash = typeof usageTui.slash === 'string' ? usageTui.slash : '';
+      openPtyDrawer(cmd, exitId, slash, eid);
+      return;
+    }
+    // 未知或扩展引擎兜底：沿用登录命令 + 空 slash。
+    openPtyDrawer(spec.login_cmd || eid, exitId, '', eid);
   }
 
   // 保存后的渠道优先使用后端下发的 remote_quota_config；旧数据可能只带配置本体。
@@ -720,16 +781,32 @@
   }
   async function loadBootstrap() {
     const data = await fetchBootstrapData();
+    const discoveredEngines = Array.isArray(data.discovered_engines)
+      ? data.discovered_engines.filter(row => row && typeof row === 'object' && !Array.isArray(row))
+      : [];
+    // 新后端返回全部已安装外部 CLI；旧后端仅返回已启用引擎时，用 ext:* 摘要兼容。
+    const installedDiscoveredClis = Array.isArray(data.installed_discovered_clis)
+      ? data.installed_discovered_clis.filter(row => row && typeof row === 'object' && !Array.isArray(row))
+      : discoveredEngines.filter(row => String(row.engine_id || '').startsWith('ext:')).map(row => ({
+          id: row.id || String(row.engine_id).slice(4),
+          engine_id: row.engine_id,
+          name: row.name || row.id || row.engine_id,
+          vendor: row.vendor || '',
+          installed: true,
+          enabled: true,
+          version: row.version || row.registry_version || '',
+          protocol: row.protocol || '',
+        }));
     whenIdle(()=>{try{
       const {engines,workspaces,exits}=data;
       const builtinAgent = data.builtin_agent;
-      const discoveredEngines = data.discovered_engines;
       const fields='id title workspace_dir parent_thread_id pinned queued_count running unread_done last_started_at last_done_at last_duration_ms total_tokens updated_at created_at'.split(' ');
       const threads=(data.threads||[]).slice(0,40).map(row=>Object.fromEntries(fields.map(key=>[key,row[key]])));
-      localStorage.setItem('tailai:shell:v17',JSON.stringify({engines,workspaces,exits,threads,builtinAgent:builtinAgent||null,discoveredEngines:Array.isArray(discoveredEngines)?discoveredEngines:[]}));
+      localStorage.setItem('tailai:shell:v17',JSON.stringify({engines,workspaces,exits,threads,builtinAgent:builtinAgent||null,discoveredEngines,installedDiscoveredClis}));
     }catch(_){}});
     state.builtinAgent = data.builtin_agent && typeof data.builtin_agent === 'object' && !Array.isArray(data.builtin_agent) ? data.builtin_agent : null;
-    state.discoveredEngines = Array.isArray(data.discovered_engines) ? data.discovered_engines.filter(row => row && typeof row === 'object') : [];
+    state.discoveredEngines = discoveredEngines;
+    state.installedDiscoveredClis = installedDiscoveredClis;
     state.threadHistoryEnabled = data.thread_history_enabled === true;
     syncDefaultAccountMeta(data.default_account_meta);
     state.engineAccounts = data.engine_accounts;
@@ -857,8 +934,9 @@
     whenIdle(()=>{try{maybeOpenOnboardingGuide();}catch(_){}});
   }
 
-  // 文件还原仅适用于编辑重发，兼容没有快照字段的旧服务。
-  function restoreOption(available){
+  // 文件还原仅适用于 Git 工作区内的编辑重发；非 Git 工作区直接隐藏，避免展示永远不可用的选项。
+  function restoreOption(available, options = {}){
+    if(options && options.isGit === false)return '';
     const hint=available===true?'回到本条发送前的 Git 工作区快照':available===false?'该消息无可用快照或已切换工作区':'需后端支持还原，未生效时将仅重发消息';
     return `<label class="inline-restore-opt"><input type="checkbox" data-restore-workspace ${available===false?'disabled':''}> 同时还原工作区文件 <small>${hint}</small></label>`;
   }
@@ -869,24 +947,58 @@
     if(result.restore_note||result.workspace_restored!==undefined||Array.isArray(result.restored_files))return '已编辑重发；'+(result.restore_note||'未还原工作区文件');
     return '';
   }
+  // 优先复用主输入框的附件编码与缓存；独立作用域测试缺少该函数时提供等价降级实现。
+  function encodeInlineEditAttachment(file){
+    if(typeof getEncodedFile === 'function')return getEncodedFile(file);
+    if(typeof encodeFile === 'function')return encodeFile(file);
+    if(typeof FileReader === 'undefined')return Promise.reject(new Error('当前环境无法读取附件：'+file.name));
+    return new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onerror=()=>reject(new Error('无法读取附件：'+file.name));
+      reader.onload=()=>resolve({name:file.name,data:String(reader.result||'').split(',')[1]||''});
+      reader.readAsDataURL(file);
+    });
+  }
   async function replay(index, content, options = {}) {
     if(sending || loadingConversation || !state.activeThreadId)return;
     const original=state.messages.slice(), target=original[index], tid=state.activeThreadId, epoch=navigation;
-    const editing=content!==undefined, userIndex=editing?index:original.slice(0,index).map(msg=>msg.role).lastIndexOf('user');
+    const editing=content!==undefined, editContent=editing?String(content??''):'';
+    const userIndex=editing?index:original.slice(0,index).map(msg=>msg.role).lastIndexOf('user');
     if(userIndex<0 && historyPage.before!=null && !editing){
       await loadOlder();const next=state.messages.indexOf(target);if(epoch===navigation && next>=0 && next!==index)return replay(next);return;
     }
-    if(userIndex<0 || (editing&&!content.trim()))return;
-    const pair=waitingPair(editing?content:original[userIndex].content);
+    // 同时兼容普通数组与 FileList 等跨 realm 类数组，避免沙箱或浏览器对象判断失效。
+    const isAttachmentList=value=>Array.isArray(value)||(value&&typeof value.length==='number'&&typeof value!=='string');
+    const attachmentList=value=>isAttachmentList(value)?Array.from(value):[];
+    const keptAttachments=editing?attachmentList(options?.keepAttachments).filter(path=>typeof path==='string'):[];
+    const suppliedAttachments=editing?attachmentList(options?.newAttachments):[];
+    const keptCount=keptAttachments.length,newCount=suppliedAttachments.length;
+    if(userIndex<0 || (editing&&!editContent.trim()&&!(keptCount+newCount)))return;
+    let newAttachments=suppliedAttachments;
+    if(editing&&options?.attachmentsEdited){
+      try{
+        // 已编码对象原样提交；File 对象统一编码，确保编辑重发与主输入框使用同一数据格式。
+        newAttachments=await Promise.all(suppliedAttachments.map(file=>{
+          const isFile=(typeof File!=='undefined'&&file instanceof File)||(typeof Blob!=='undefined'&&file instanceof Blob)||(file&&typeof file==='object'&&typeof file.name==='string'&&typeof file.data!=='string');
+          return isFile?encodeInlineEditAttachment(file):Promise.resolve({name:String(file?.name||''),data:String(file?.data||'')});
+        }));
+      }catch(err){showToast(err.message);return;}
+    }
+    const displayContent=editing?(editContent.trim()?editContent:((keptCount+newCount)?'请查看附件。':editContent)):original[userIndex].content;
+    const pair=waitingPair(displayContent);
     Object.assign(pair[0],original[userIndex],{content:pair[0].content});
+    if(editing&&options?.attachmentsEdited){
+      if(isAttachmentList(options?.optimisticAttachments))pair[0].attachments=attachmentList(options.optimisticAttachments);
+      else pair[0].attachments=[...keptAttachments.map(rel_path=>({rel_path,name:rel_path.split('/').pop()})),...newAttachments.map(file=>({name:file.name,is_image:false}))];
+    }
     sending=true;stopQueued=false;connectThreadWs(null);
     state.messages=[...original.slice(0,userIndex),...pair];renderStream();scrollBottom(true);
     try {
-      const result=await apiFetch(`/api/threads/${encodeURIComponent(tid)}/messages/${target.id}/${editing?'edit':'regenerate'}`,{method:'POST',body:JSON.stringify({content,...(editing?{restore_workspace:Boolean(options?.restoreWorkspace)}:{}),engine:state.selectedEngine,model:state.selectedModel,effort:state.selectedEffort,...mainAccountOptions(),exit_id:state.selectedExit,permission_mode:state.permissionMode,...subagentOptions()})});
+      const result=await apiFetch(`/api/threads/${encodeURIComponent(tid)}/messages/${target.id}/${editing?'edit':'regenerate'}`,{method:'POST',body:JSON.stringify({content:editing?editContent:original[userIndex].content,...(editing?{restore_workspace:Boolean(options?.restoreWorkspace),...(options?.attachmentsEdited?{keep_attachments:keptAttachments,new_attachments:newAttachments}:{})}:{}),engine:state.selectedEngine,model:state.selectedModel,effort:state.selectedEffort,...mainAccountOptions(),exit_id:state.selectedExit,permission_mode:state.permissionMode,...subagentOptions()})});
       if(epoch!==navigation)return;
       bindPair(pair,result);state.activeThread=result.thread;renderStream();
       const feedback=editing&&restoreFeedback(result,options?.restoreWorkspace);if(feedback)showToast(feedback);
-    }catch(err){if(epoch===navigation){state.messages=original;renderStream();if(editing){$('promptInput').value=content;storeDraft();}}showToast(err.message);}
+    }catch(err){if(epoch===navigation){state.messages=original;renderStream();if(editing){$('promptInput').value=editContent;storeDraft();}}showToast(err.message);}
     finally{sending=false;if(epoch===navigation){connectThreadWs(tid);if(stopQueued)stopActiveRun().catch(err=>showToast(err.message));}}
   }
   let pointerKind='', initiatingButton=null, requestsVisible=0;
@@ -944,12 +1056,57 @@
     $('olderMessages').addEventListener('click',loadOlder);
     const scroll=$('chatScroll');
     let scrollRaf = 0, lastScrollTop = 0;
+    // 滚轮与触控是明确的主动滚动意图，立即结束程序化滚动保护，让用户接管。
+    const releaseProgrammaticScroll = () => {
+      if (typeof programmaticScrollUntil !== 'undefined') programmaticScrollUntil = 0;
+    };
+    scroll.addEventListener('wheel', releaseProgrammaticScroll, { passive: true });
+    scroll.addEventListener('touchstart', releaseProgrammaticScroll, { passive: true });
+    scroll.addEventListener('touchmove', releaseProgrammaticScroll, { passive: true });
+    scroll.addEventListener('pointerdown', event => {
+      // 仅滚动条拖拽算指针滚动意图，点击消息内按钮不能误清定位保护。
+      if (event.target !== scroll) return;
+      const rect = scroll.getBoundingClientRect?.();
+      if (!rect || event.clientX < rect.right - 24) return;
+      releaseProgrammaticScroll();
+    }, { passive: true });
+    window.addEventListener('keydown', event => {
+      // 输入框内的方向键/空格用于编辑，不能当作消息流滚动意图。
+      const target = event.target;
+      if (target?.closest?.('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return;
+      if (event.key === 'PageUp' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === ' ' || event.code === 'Space') {
+        releaseProgrammaticScroll();
+      }
+    }, { passive: true });
     scroll.addEventListener('scroll',()=>{
+      // 自动折叠收高也会触发 scroll；折叠期既不能误判用户上滑，也不能强拉回底部。
+      if ($('chatStream')?.querySelector?.('.codex-worklog.is-auto-folding')) return;
+      // 必须在 scrollRaf 排队前同步接管明显上滑：同帧更早排队的贴底 rAF/ResizeObserver 不能再把用户拽回底部。
+      const inProgrammatic = typeof programmaticScrollUntil === 'number' && (typeof performance !== 'undefined' ? performance.now() : Date.now()) < programmaticScrollUntil;
+      if (inProgrammatic && scroll.scrollTop < lastScrollTop - 8) releaseProgrammaticScroll();
+      const shielding = (typeof scrollPositioning !== 'undefined' && scrollPositioning) || (loadingConversation && !state.messages.length);
+      const protectedProgrammatic = typeof programmaticScrollUntil === 'number' && (typeof performance !== 'undefined' ? performance.now() : Date.now()) < programmaticScrollUntil;
+      if (!shielding && !protectedProgrammatic && follow) {
+        const prevTracked = typeof lastTrackedScrollTop === 'number' ? lastTrackedScrollTop : lastScrollTop;
+        if (scroll.scrollTop < prevTracked - 2 && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 90) {
+          follow = false;
+          const btn = $('backBottom');
+          if (btn) btn.hidden = false;
+          lastScrollTop = scroll.scrollTop;
+          if (typeof lastTrackedScrollTop === 'number') lastTrackedScrollTop = scroll.scrollTop;
+        }
+      }
       if (scrollRaf) return;
       scrollRaf = requestAnimationFrame(() => {
         scrollRaf = 0;
-        // 定位隐身期与空载期只同步基准，绝不判上滑、绝不触发历史分页。
-        if ((typeof scrollPositioning !== 'undefined' && scrollPositioning) || (loadingConversation && !state.messages.length)) {
+        // 排队期间可能开始自动折叠，rAF 执行时需再次检查，沿用 ResizeObserver 的折叠期保护。
+        if ($('chatStream')?.querySelector?.('.codex-worklog.is-auto-folding')) return;
+        // 平滑动画期间用户反向拽回超过 8px，立即结束保护并交由正常跟随判定。
+        const inProgrammatic = typeof programmaticScrollUntil === 'number' && (typeof performance !== 'undefined' ? performance.now() : Date.now()) < programmaticScrollUntil;
+        if (inProgrammatic && scroll.scrollTop < lastScrollTop - 8) releaseProgrammaticScroll();
+        // 定位隐身期、空载期与程序化滚动只同步基准，绝不误判上滑或触发历史分页。
+        const protectedProgrammatic = typeof programmaticScrollUntil === 'number' && (typeof performance !== 'undefined' ? performance.now() : Date.now()) < programmaticScrollUntil;
+        if ((typeof scrollPositioning !== 'undefined' && scrollPositioning) || (loadingConversation && !state.messages.length) || protectedProgrammatic) {
           lastScrollTop = scroll.scrollTop;
           if (typeof lastTrackedScrollTop === 'number') lastTrackedScrollTop = scroll.scrollTop;
           return;
@@ -981,23 +1138,41 @@
       const stickObserver = new ResizeObserver(() => {
         if (!follow || !state.messages.length) return;
         if (typeof scrollPositioning !== 'undefined' && scrollPositioning) return;
-        // 只有确实离开底部（>1px）才补贴底，避免观察器空转；用户手动上滑后 follow 为假不会被拉回。
+        // ResizeObserver 已在布局后、绘制前触发：必须同帧直接提交，不能再排到下一帧 rAF。
         if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight > 1) {
           if (typeof commitScrollBottomNow === 'function') commitScrollBottomNow();
+          else if (typeof scheduleFollowScrollBottom === 'function') scheduleFollowScrollBottom();
           else if (typeof scrollBottom === 'function') scrollBottom();
         }
       });
       stickObserver.observe($('chatStream'));
       stickObserver.observe(scroll);
+      // 终态后续提交可能收缩 queueTray/composer，使 chatScroll 的 clientHeight 增大；
+      // 同步观察 composer 外框，在绘制前最终布局再补一次贴底。
+      const composerStage=document.querySelector('.composer-stage');
+      if(composerStage)stickObserver.observe(composerStage);
     }
     // 字体就绪后行高会变化一次，仅在跟随态补一次贴底；一次性回调，空闲零开销。
     if (document.fonts?.ready) document.fonts.ready.then(() => { if (follow && state.messages.length && typeof scrollBottom === 'function') scrollBottom(); }).catch(() => {});
     $('chatStream').addEventListener('load',event=>{
-      // 图片异步撑高消息流时，仅自动跟随模式补一次贴底。
-      if(event.target?.tagName==='IMG' && follow && typeof scrollBottom==='function')scrollBottom();
+      // 图片异步撑高消息流时，跟随态在 load 同一任务同步贴底，避免多露出一帧空隙。
+      if(event.target?.tagName==='IMG' && follow && !scrollPositioning){
+        if(typeof commitScrollBottomNow==='function')commitScrollBottomNow();
+        else if(typeof scrollBottom==='function')scrollBottom();
+      }
     },true);
-    $('backBottom').onclick=()=>{follow=true;scroll.scrollTo({top:scroll.scrollHeight,behavior:'smooth'});};
-    let fitTimer;
+    $('backBottom').onclick=()=>{
+      follow=true;
+      $('backBottom').hidden=true;
+      const reduced=typeof motionReduced==='function'&&motionReduced();
+      if (typeof programmaticScrollUntil!=='undefined') {
+        if (reduced) programmaticScrollUntil=0;
+        else programmaticScrollUntil=(typeof performance!=='undefined'?performance.now():Date.now())+480;
+      }
+      scroll.scrollTo({top:scroll.scrollHeight,behavior:reduced?'auto':'smooth'});
+      if (typeof lastTrackedScrollTop !== 'undefined') lastTrackedScrollTop = scroll.scrollTop;
+    };
+    let fitTimer, lastFitViewport = null;
     const placeResponsiveModel = bindResponsiveModelPopover();
     // 苹果触控设备标记：iPadOS 13 起 UA 伪装成 MacIntel，需配合 maxTouchPoints 才能识别。
     const isAppleTouch = typeof navigator !== 'undefined' && (/iPad|iPhone|iPod/i.test(navigator.userAgent || '') || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1));
@@ -1056,32 +1231,48 @@
       // 缺失高度同样以只读 innerHeight 为基准，避免被自身写入的 CSS 高度污染。
       const deficit = expectedH - (innerHeight || 0);
       const style=document.documentElement.style;
-      document.documentElement.classList.toggle('is-vk-open',vkOpen);
-      document.documentElement.classList.toggle('is-standalone',standalone);
-      document.documentElement.classList.toggle('is-apple-touch',isAppleTouch);
       // 常态独立 PWA 用完整布局视口铺满，消除状态栏与底部安全区造成的底部空白带。
       let effectiveH=(!vkOpen&&standalone)?Math.max(rawH,baseH):rawH;
+      let standaloneHeight='';
       if(standalone&&isAppleTouch&&!vkOpen){
         // 全宽独占屏幕时才按物理高度补足；分屏 Split View、台前调度 Stage Manager 与页面缩放宽度不满，需排除。
         if(isFullWidth&&deficit>0&&deficit<=80){
-          style.setProperty('--standalone-height',Math.round(expectedH)+'px');
+          standaloneHeight=Math.round(expectedH)+'px';
           effectiveH=Math.round(expectedH);
         }else{
-          style.removeProperty('--standalone-height');
           effectiveH=Math.max(rawH,baseH);
         }
-        // 收起软键盘或页面缩放后 WebKit 可能残留滚动与可视视口偏移，会把底部白条重新顶出来。
+      }
+      const nextViewport={
+        standaloneHeight,
+        visualHeight:effectiveH+'px',
+        visualTop:(!vkOpen&&standalone)?'0px':top+'px',
+        keyboardGap:(!vkOpen&&standalone)?'0px':gap+'px',
+        vkOpen,standalone,isAppleTouch
+      };
+      // 即使几何未变，WebKit 残留的页面滚动/放大仍须按原有节流逻辑复位。
+      if(standalone&&isAppleTouch&&!vkOpen){
         if((window.scrollX||0)>0||(window.scrollY||0)>0||(view?.offsetLeft||0)>0||(view?.offsetTop||0)>0){
           try{window.scrollTo(0,0);}catch(_){}
         }
-        // 独立 PWA 停留放大态时同步尝试复位，避免缩放卡死不回弹。
         resetStandaloneZoom();
-      }else{
+      }
+      // WebKit 的 visualViewport scroll 可能在几何完全不变时高频回调；先判重，避免重复写样式和浮层重排。
+      if(lastFitViewport&&Object.keys(nextViewport).every(key=>lastFitViewport[key]===nextViewport[key]))return;
+      const root=document.documentElement;
+      // 三个 class 同样按状态判重，只有真实切换才调用 toggle。
+      if(lastFitViewport?.vkOpen!==vkOpen)root.classList.toggle('is-vk-open',vkOpen);
+      if(lastFitViewport?.standalone!==standalone)root.classList.toggle('is-standalone',standalone);
+      if(lastFitViewport?.isAppleTouch!==isAppleTouch)root.classList.toggle('is-apple-touch',isAppleTouch);
+      if(standaloneHeight){
+        if(lastFitViewport?.standaloneHeight!==standaloneHeight)style.setProperty('--standalone-height',standaloneHeight);
+      }else if(lastFitViewport?.standaloneHeight||style.getPropertyValue('--standalone-height')){
         style.removeProperty('--standalone-height');
       }
-      style.setProperty('--visual-height',effectiveH+'px');
-      style.setProperty('--visual-top',(!vkOpen&&standalone)?'0px':top+'px');
-      style.setProperty('--keyboard-gap',(!vkOpen&&standalone)?'0px':gap+'px');
+      if(lastFitViewport?.visualHeight!==nextViewport.visualHeight)style.setProperty('--visual-height',nextViewport.visualHeight);
+      if(lastFitViewport?.visualTop!==nextViewport.visualTop)style.setProperty('--visual-top',nextViewport.visualTop);
+      if(lastFitViewport?.keyboardGap!==nextViewport.keyboardGap)style.setProperty('--keyboard-gap',nextViewport.keyboardGap);
+      lastFitViewport=nextViewport;
       positionModelMenu();placeResponsiveModel();positionModePopover();positionMeter();
       clearTimeout(fitTimer);if(!$('ptyOverlay').hidden)fitTimer=setTimeout(refitPty,80);
     };
@@ -1231,17 +1422,110 @@
       }
       if(btn.hasAttribute('data-approve-plan')){
         if(!savedCloud() || state.permissionMode!=='plan' || Number(btn.dataset.approvePlan)!==state.messages.length-1 || isConversationRunning()) return;
-        setPermissionMode('auto', true);
+        setPermissionMode('auto', true, false);
         $('promptInput').value='已确认上述方案，请切换为执行模式一次性完整落地修改并完成验证。';
         return submitComposer();
       }
       if(btn.hasAttribute('data-regen'))return replay(Number(btn.dataset.regen));
       if(btn.hasAttribute('data-edit')){
         const col=btn.closest('.user-col');if(col.querySelector('form'))return;
-        const index=Number(btn.dataset.edit), form=document.createElement('form');
-        form.className='inline-editor';form.innerHTML='<textarea class="clean-input" aria-label="编辑提问" rows="4"></textarea>'+restoreOption(state.messages[index].can_restore_workspace)+'<button class="soft-btn">保存并重发</button> <button type="button" class="soft-btn">取消</button>';
-        col.append(form);const area=form.querySelector('textarea');area.value=cleanMessageDisplayText(state.messages[index].content, 'user');area.focus();
-        form.lastChild.onclick=()=>form.remove();form.onsubmit=e=>{e.preventDefault();if(area.value.trim()){const box=form.querySelector('[data-restore-workspace]');form.remove();replay(index,area.value,{restoreWorkspace:!box.disabled&&box.checked});}};
+        const index=Number(btn.dataset.edit),msg=state.messages[index],form=document.createElement('form');
+        const kept=Array.isArray(msg.attachments)?msg.attachments.slice():[],added=[];
+        form.className='inline-editor';
+        form.innerHTML='<textarea class="clean-input" aria-label="编辑提问" rows="4"></textarea>'
+          +'<div class="inline-edit-attachments" hidden></div>'
+          +'<input type="file" multiple hidden>'
+          +restoreOption(msg.can_restore_workspace,{isGit:state.activeThread?.workspace_is_git})
+          +'<div class="inline-edit-actions"><button type="button" class="soft-btn" data-inline-add-attachment>+ 添加附件</button>'
+          +'<button type="submit" class="soft-btn is-accent">保存并重发</button>'
+          +'<button type="button" class="soft-btn" data-inline-cancel>取消</button></div>';
+        col.append(form);
+        const area=form.querySelector('textarea'),bar=form.querySelector('.inline-edit-attachments'),fileInput=form.querySelector('input[type="file"]'),saveBtn=form.querySelector('button[type="submit"]'),cancelBtn=form.querySelector('[data-inline-cancel]'),addBtn=form.querySelector('[data-inline-add-attachment]');
+        area.value=cleanMessageDisplayText(msg.content,'user');
+        let submitting=false,closed=false,confirmTimer=null,dragDepth=0;
+        // 所有新增预览只属于当前编辑框，移除、关闭及请求结束都必须成对释放。
+        const releaseAdded=item=>{if(item.previewUrl){URL.revokeObjectURL(item.previewUrl);item.previewUrl='';}};
+        const cleanup=()=>{
+          if(closed)return;closed=true;clearTimeout(confirmTimer);dragDepth=0;
+          for(const item of added)releaseAdded(item);
+          observer?.disconnect();form.classList.remove('is-drag-over');
+        };
+        const closeEditor=()=>{if(submitting)return;cleanup();form.remove();};
+        const resetConfirm=()=>{
+          if(!saveBtn.classList.contains('is-confirm-replay'))return;
+          clearTimeout(confirmTimer);confirmTimer=null;saveBtn.classList.remove('is-confirm-replay');saveBtn.textContent='保存并重发';
+        };
+        // 使用 DOM 节点渲染文件名，避免历史附件名引入标记注入；旧图沿用消息上传地址，新图使用即时预览。
+        const renderAttachments=()=>{
+          const fragment=document.createDocumentFragment();
+          const appendChip=(item,kind,position)=>{
+            const isImage=kind==='kept'?Boolean(item.is_image||/^image\//.test(item.type||'')):item.isImage;
+            const chip=document.createElement('span');chip.className='inline-edit-chip';
+            if(isImage){
+              const thumb=document.createElement('span');thumb.className='inline-edit-thumb';
+              const img=document.createElement('img');img.alt=item.name||'附件预览';img.loading='lazy';
+              img.src=kind==='kept'?`/api/threads/${encodeURIComponent(state.activeThreadId)}/uploads/${encodeURI(item.rel_path||'')}`:item.previewUrl;
+              thumb.append(img);chip.append(thumb);
+            }else{
+              const icon=document.createElement('span');icon.className='inline-edit-file-icon';icon.textContent='📎';icon.setAttribute('aria-hidden','true');chip.append(icon);
+            }
+            const name=document.createElement('span');name.className='inline-edit-name';name.textContent=item.file?.name||item.name||'附件';name.title=name.textContent;chip.append(name);
+            const remove=document.createElement('button');remove.type='button';remove.className='inline-edit-remove';remove.dataset.inlineRemove=kind;remove.dataset.inlineIndex=String(position);remove.setAttribute('aria-label','移除附件 '+(item.file?.name||item.name||''));remove.textContent='×';chip.append(remove);
+            fragment.append(chip);
+          };
+          kept.forEach((item,position)=>appendChip(item,'kept',position));added.forEach((item,position)=>appendChip(item,'added',position));
+          bar.replaceChildren(fragment);bar.hidden=!kept.length&&!added.length;
+        };
+        const addFiles=incoming=>{
+          if(submitting||closed)return;
+          const files=Array.from(incoming||[]);if(!files.length)return;
+          if(kept.length+added.length+files.length>8||added.reduce((sum,item)=>sum+(item.file.size||0),0)+files.reduce((sum,file)=>sum+(file.size||0),0)>8*1024*1024){
+            showToast('每条消息最多 8 个附件，新增附件合计不超过 8 MiB');return;
+          }
+          for(const file of files){
+            const isImage=Boolean(file.type&&file.type.startsWith('image/'));
+            added.push({file,previewUrl:isImage&&typeof URL!=='undefined'&&typeof URL.createObjectURL==='function'?URL.createObjectURL(file):'',isImage});
+          }
+          resetConfirm();renderAttachments();
+        };
+        bar.addEventListener('click',event=>{
+          const remove=event.target.closest('[data-inline-remove]');if(!remove)return;
+          const kind=remove.dataset.inlineRemove,position=Number(remove.dataset.inlineIndex);
+          if(kind==='added'){const [item]=added.splice(position,1);if(item)releaseAdded(item);}else if(kind==='kept')kept.splice(position,1);
+          resetConfirm();renderAttachments();
+        });
+        addBtn.addEventListener('click',()=>fileInput.click());
+        fileInput.addEventListener('change',()=>{addFiles(fileInput.files);fileInput.value='';});
+        area.addEventListener('paste',event=>{
+          const files=Array.from(event.clipboardData?.files||[]);
+          if(!files.length&&event.clipboardData?.items)for(const item of event.clipboardData.items){const file=item.getAsFile?.();if(file)files.push(file);}
+          if(!files.length)return;event.preventDefault();addFiles(files);
+        });
+        area.addEventListener('input',resetConfirm);
+        form.addEventListener('dragover',event=>{if(submitting)return;event.preventDefault();form.classList.add('is-drag-over');});
+        form.addEventListener('dragenter',event=>{if(submitting)return;event.preventDefault();dragDepth++;form.classList.add('is-drag-over');});
+        form.addEventListener('dragleave',event=>{if(submitting)return;event.preventDefault();dragDepth=Math.max(0,dragDepth-1);if(!dragDepth)form.classList.remove('is-drag-over');});
+        form.addEventListener('drop',event=>{event.preventDefault();dragDepth=0;form.classList.remove('is-drag-over');addFiles(event.dataTransfer?.files);});
+        cancelBtn.addEventListener('click',closeEditor);
+        form.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();closeEditor();}});
+        const observer=typeof MutationObserver!=='undefined'?new MutationObserver(()=>{if(!submitting&&!col.contains(form))cleanup();}):null;
+        observer?.observe(col,{childList:true});
+        form.onsubmit=async event=>{
+          event.preventDefault();if(submitting||closed)return;
+          if(!area.value.trim()&&!kept.length&&!added.length){showToast('消息和附件不能同时为空');return;}
+          const running=(typeof isConversationRunning==='function'&&isConversationRunning())||state.activeThread?.last_status==='running';
+          // 运行中首次点击只改变按钮确认态，4 秒后自动恢复，避免误中断正在生成的回复。
+          if(running&&!saveBtn.classList.contains('is-confirm-replay')){
+            saveBtn.classList.add('is-confirm-replay');saveBtn.textContent='确认中断并重发';clearTimeout(confirmTimer);
+            confirmTimer=setTimeout(resetConfirm,4000);return;
+          }
+          resetConfirm();submitting=true;saveBtn.disabled=true;saveBtn.textContent='保存中…';addBtn.disabled=true;cancelBtn.disabled=true;fileInput.disabled=true;
+          try{
+            const box=form.querySelector('[data-restore-workspace]');
+            await replay(index,area.value,{restoreWorkspace:Boolean(box&&!box.disabled&&box.checked),attachmentsEdited:true,keepAttachments:kept.map(att=>att.rel_path).filter(path=>typeof path==='string'),newAttachments:added.map(item=>item.file),optimisticAttachments:[...kept,...added.map(item=>({name:item.file.name,is_image:item.isImage,preview:item.previewUrl||''}))]});
+          }finally{cleanup();form.remove();}
+        };
+        renderAttachments();area.focus();
       }
     });
   }

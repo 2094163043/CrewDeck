@@ -50,6 +50,8 @@ function initTailAIEventsConnectors() {
     sheetMode: 'own', // 'host' 复用宿主 openSheet；'own' 降级自带弹窗
     root: null,       // .ec-root 根节点
     track: null,      // 分段槽轨道
+    viewport: null,   // 轨道视口：切页时在其真实内容高度之间过渡
+    paneTransitionTimer: null,
     panes: {},        // key -> pane 节点
     segButtons: {},
     activeTab: 'triggers',
@@ -171,10 +173,11 @@ function initTailAIEventsConnectors() {
 .ec-tab-btn{display:inline-flex;align-items:center;min-height:38px;padding:7px 13px;border:1px solid var(--line,#e5e7eb);border-radius:9px;background:var(--surface,#fff);color:var(--ink-2,#455166);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;cursor:pointer;white-space:nowrap;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
 .ec-tab-btn:hover{border-color:var(--line-strong,rgba(15,23,42,.14))}
 .ec-tab-btn.is-selected{border-color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.1));color:var(--accent,#4f63eb)}
-.ec-viewport{position:relative;max-width:100%;overflow-x:hidden}
-.ec-track{display:flex;width:300%;min-width:0;transform:translate3d(0,0,0);will-change:transform;transition:transform .28s cubic-bezier(.32,.72,.28,1)}
-.ec-pane{flex:0 0 33.3333%;min-width:0;padding:1px;transition:none}
-.ec-pane[aria-hidden="true"]{pointer-events:none}
+.ec-viewport{position:relative;max-width:100%;overflow:hidden;transition:height .28s cubic-bezier(.32,.72,.28,1)}
+.ec-track{display:flex;align-items:flex-start;width:300%;min-width:0;transform:translate3d(0,0,0);will-change:transform;transition:transform .28s cubic-bezier(.32,.72,.28,1)}
+.ec-pane{flex:0 0 33.3333%;min-width:0;max-width:100%;padding:1px;transition:max-height .28s cubic-bezier(.32,.72,.28,1),opacity .2s ease}
+.ec-pane.is-active{max-height:none;opacity:1}
+.ec-pane[aria-hidden="true"]{max-height:0;overflow:hidden;opacity:0;pointer-events:none}
 /* ===== 自带降级弹窗：桌面居中，手机窄屏切底部抽屉 ===== */
 .ec-mask{position:fixed;inset:0;z-index:99992;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(15,18,25,.52)}
 .ec-modal{box-sizing:border-box;display:flex;flex-direction:column;width:100%;max-width:640px;max-height:min(88vh,720px);border:1px solid var(--line,#e5e7eb);border-radius:16px;background:var(--surface,#fff);color:var(--ink,#172033);box-shadow:0 24px 64px -18px rgba(15,23,42,.35);overflow:hidden}
@@ -186,8 +189,8 @@ function initTailAIEventsConnectors() {
 .ec-close{flex:none;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin:-6px -8px -6px 0;border:0;border-radius:9px;background:transparent;color:var(--ink-3,#7b8494);font-family:inherit;font-size:15px;line-height:1;cursor:pointer}
 .ec-close:hover{background:var(--surface-soft,#f3f5f9);color:var(--ink,#172033)}
 .ec-modal-body{flex:1 1 auto;min-height:0;max-width:100%;padding:12px 16px;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
-.ec-own .ec-viewport{flex:1 1 auto;min-height:300px}
-.ec-own .ec-pane{height:100%;overflow-y:auto;overflow-x:hidden}
+.ec-own .ec-viewport{flex:0 1 auto;min-height:0}
+.ec-own .ec-pane{height:auto;overflow:visible}
 /* ===== 通用按钮 / 表单控件 ===== */
 .ec-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;max-width:100%;padding:7px 12px;border:1px solid var(--line,#e5e7eb);border-radius:9px;background:var(--surface-soft,#f3f5f9);color:var(--ink-2,#455166);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
 .ec-btn:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}
@@ -211,7 +214,7 @@ function initTailAIEventsConnectors() {
 .ec-check-label{min-width:0;font-size:12px;color:var(--ink-2,#455166);line-height:1.5;overflow-wrap:anywhere}
 .ec-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:9px;margin-top:4px}
 /* ===== 徽章 / 状态胶囊 ===== */
-.ec-badge{display:inline-flex;align-items:center;max-width:100%;padding:2px 8px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 28%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--accent,#4f63eb) 8%,var(--surface,#fff));color:var(--accent,#4f63eb);font-size:10.5px;font-weight:650;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ec-badge{display:inline-flex;align-items:center;min-width:0;max-width:100%;padding:2px 8px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 28%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--accent,#4f63eb) 8%,var(--surface,#fff));color:var(--accent,#4f63eb);font-size:10.5px;font-weight:650;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ec-badge.is-space{border-color:var(--line,#e5e7eb);background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494)}
 .ec-pill{flex:none;display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:600;line-height:1.3;border:1px solid var(--line,#e5e7eb);background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494)}
 .ec-pill.is-done{border-color:color-mix(in srgb,var(--ok,#13966b) 32%,var(--line,#e5e7eb));background:color-mix(in srgb,var(--ok,#13966b) 9%,var(--surface,#fff));color:var(--ok,#13966b)}
@@ -275,7 +278,7 @@ function initTailAIEventsConnectors() {
 @media (pointer:coarse){.ec-btn,.ec-tab-btn{min-height:44px}}
 /* 减少动态效果时关闭过渡与弹簧动画，状态变化仍以文字与颜色明确表达（全部样式零毛玻璃滤镜）。 */
 @media (prefers-reduced-motion:reduce){
-  .ec-track,.ec-btn,.ec-tab-btn,.ec-switch,.ec-switch::after{transition:none!important;animation:none!important}
+  .ec-track,.ec-viewport,.ec-pane,.ec-btn,.ec-tab-btn,.ec-switch,.ec-switch::after{transition:none!important;animation:none!important}
   .ec-check{animation:none!important}
 }
 `;
@@ -1142,6 +1145,7 @@ function initTailAIEventsConnectors() {
     const viewport = makeElement('div', 'ec-viewport');
     const track = makeElement('div', 'ec-track');
     state.track = track;
+    state.viewport = viewport;
     TABS.forEach((tab) => {
       const pane = makeElement('div', 'ec-pane');
       pane.setAttribute('role', 'tabpanel');
@@ -1201,8 +1205,28 @@ function initTailAIEventsConnectors() {
     return root;
   }
 
+  function clearPaneTransition() {
+    if (state.paneTransitionTimer !== null) {
+      clearTimeout(state.paneTransitionTimer);
+      state.paneTransitionTimer = null;
+    }
+    if (state.viewport) state.viewport.style.height = '';
+    Object.keys(state.panes).forEach((paneKey) => {
+      const pane = state.panes[paneKey];
+      pane.style.maxHeight = '';
+      pane.style.opacity = '';
+    });
+  }
+
   function switchTab(key) {
     if (!(key in TAB_INDEX)) return;
+    const viewport = state.viewport;
+    const previous = state.panes[state.activeTab];
+    const next = state.panes[key];
+    // 快速连点时先清理上一次过渡，再以当前视口高度为起点。
+    if (state.paneTransitionTimer !== null) clearPaneTransition();
+    const fromHeight = viewport ? viewport.getBoundingClientRect().height : 0;
+    const previousHeight = previous ? previous.getBoundingClientRect().height : 0;
     state.activeTab = key;
     const index = TAB_INDEX[key];
     // 纯 GPU 分段槽位移：只改 transform，不触发布局重排。
@@ -1213,8 +1237,31 @@ function initTailAIEventsConnectors() {
       const btn = state.segButtons[tab.key];
       if (btn) btn.classList.toggle('is-selected', tab.key === key);
       const pane = state.panes[tab.key];
-      if (pane) pane.setAttribute('aria-hidden', tab.key === key ? 'false' : 'true');
+      if (pane) {
+        pane.classList.toggle('is-active', tab.key === key);
+        pane.setAttribute('aria-hidden', tab.key === key ? 'false' : 'true');
+      }
     });
+    // 非活动页签高度归零，活动页签以真实内容决定视口高度；过渡仅动画显式高度。
+    if (viewport && previous && next && previous !== next) {
+      const toHeight = next.getBoundingClientRect().height;
+      let reduced = false;
+      try { reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (_) { /* 默认动画 */ }
+      if (!reduced && Math.abs(toHeight - fromHeight) > 1) {
+        viewport.style.height = fromHeight + 'px';
+        previous.style.maxHeight = previousHeight + 'px';
+        previous.style.opacity = '1';
+        next.style.maxHeight = '0px';
+        next.style.opacity = '0';
+        void viewport.offsetHeight;
+        viewport.style.height = toHeight + 'px';
+        next.style.maxHeight = toHeight + 'px';
+        next.style.opacity = '1';
+        previous.style.maxHeight = '0px';
+        previous.style.opacity = '0';
+        state.paneTransitionTimer = setTimeout(clearPaneTransition, 300);
+      }
+    }
     // 首次切到运行历史 / 连接器页签时按需拉取数据。
     if (key === 'runs' && !state.runs.length) {
       void loadRuns().catch((error) => toast('加载运行历史失败：' + (error && error.message || ''), 'err'));
@@ -1234,6 +1281,8 @@ function initTailAIEventsConnectors() {
     // 宿主模式由宿主 closeSheet 关闭；这里只同步内部状态。
     state.root = null;
     state.track = null;
+    state.viewport = null;
+    clearPaneTransition();
     state.panes = {};
     state.segButtons = {};
     state.triggers = [];

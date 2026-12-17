@@ -1,10 +1,10 @@
-# TailAI Native v1 共享契约
+# CrewDeck Native v1 共享契约（兼容 TailAINative）
 
 六端（Windows、macOS、Linux、Android、iOS、HarmonyOS）统一在页面注入 `window.TailAINative`。调用方法均返回 Promise；本机桥接在移动端统一返回 supported:false，其他未支持能力以稳定错误码 `unsupported` 拒绝，不得静默伪装成功。
 
 ## 元信息
 
-- `version`：字符串应用壳版本号，如 `1.2.0`。桌面读取 Cargo 包版本，Android 读取 VERSION_NAME，iOS 读取 CFBundleShortVersionString，HarmonyOS 读取 APP_VERSION。
+- `version`：字符串应用壳版本号，如 `1.3.0`。桌面读取 Cargo 包版本，Android 读取 VERSION_NAME，iOS 读取 CFBundleShortVersionString，HarmonyOS 读取 APP_VERSION。
 - `protocolVersion`：数字协议版本，当前固定为 `1`；判断协议兼容性使用此字段，不再使用 version。
 - `platform`：严格限定为 `windows`、`macos`、`linux`、`android`、`ios`、`harmony`。
 - `arch`：`x64`、`arm64`、`x86`、`unknown`。

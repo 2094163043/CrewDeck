@@ -1,0 +1,167 @@
+/* 登录与锁屏覆盖层：与工作台同色系，避免未登录时泄露或闪现主界面。 */
+html[data-auth-locked='1'] {
+  --auth-error-bg: #fff1f3;
+  --auth-error-border: #efb3bf;
+  --auth-error-ink: #a4112f;
+}
+
+html[data-theme='dark'][data-auth-locked='1'] {
+  --auth-error-bg: #2a171d;
+  --auth-error-border: #7f3544;
+  --auth-error-ink: #ffb3c0;
+}
+
+html[data-auth-locked='1'],
+html[data-auth-locked='1'] body {
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+html[data-auth-locked='1'] #appShell {
+  display: none !important;
+}
+
+html[data-auth-locked='1'] body > :not(#lockOverlay):not(script):not(style) {
+  display: none !important;
+}
+
+html[data-auth-locked='1'] #lockOverlay:not([hidden]) {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 100%;
+  min-height: 100%;
+  padding: max(20px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(20px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--bg);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-dialog {
+  width: min(400px, 100%);
+  max-width: 100%;
+  min-width: 0;
+  max-height: calc(100dvh - 40px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  margin: auto;
+  padding: 28px 24px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  text-align: center;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 20px;
+  box-shadow: var(--card-shadow);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-dialog > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-dialog h3 {
+  color: var(--ink);
+  font-size: 20px;
+  line-height: 1.35;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-dialog p {
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-fields {
+  gap: 14px;
+  margin-top: 4px;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-field > span {
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-field .clean-input {
+  min-height: 46px;
+  padding: 10px 12px;
+  font-size: 16px;
+  line-height: 1.4;
+  color: var(--ink);
+  background: var(--surface-soft);
+  border: 1px solid var(--line-strong);
+  border-radius: 11px;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-pass-wrap .clean-input {
+  padding-right: 62px;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-eye-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+  color: var(--ink-2);
+  font-size: 13px;
+  border-radius: 8px;
+}
+
+html[data-auth-locked='1'] #lockOverlay #unlockErr {
+  width: 100%;
+  padding: 10px 12px;
+  color: var(--auth-error-ink);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: left;
+  overflow-wrap: anywhere;
+  background: var(--auth-error-bg);
+  border: 1px solid var(--auth-error-border);
+  border-radius: 10px;
+}
+
+html[data-auth-locked='1'] #lockOverlay #unlockSubmitBtn {
+  min-height: 46px;
+  height: 46px;
+  margin-top: 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+html[data-auth-locked='1'] #lockOverlay #unlockSubmitBtn:disabled {
+  opacity: .62;
+  cursor: not-allowed;
+}
+
+html[data-auth-locked='1'] #lockOverlay input:focus-visible,
+html[data-auth-locked='1'] #lockOverlay button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  html[data-auth-locked='1'] #lockOverlay .lock-dialog {
+    padding: 24px 18px 20px;
+    border-radius: 17px;
+  }
+}
+
+@media (max-height: 560px) {
+  html[data-auth-locked='1'] #lockOverlay {
+    align-items: flex-start;
+  }
+
+  html[data-auth-locked='1'] #lockOverlay .lock-dialog {
+    max-height: none;
+    margin: 0 auto;
+  }
+}

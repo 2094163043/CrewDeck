@@ -27,20 +27,50 @@
         const t = saved === 'dark' ? 'dark' : 'light';
         document.documentElement.setAttribute('data-theme', t);
         const mc = document.getElementById('metaThemeColor');
-        if (mc) mc.setAttribute('content', t === 'dark' ? '#0b0e14' : '#f6f7fa');
+        if (mc) mc.setAttribute('content', t === 'dark' ? '#181818' : '#f6f7fa');
         const w = localStorage.getItem('tailai_chat_width') || 'full';
         document.documentElement.setAttribute('data-chat-width', w === 'wide' || w === 'standard' ? w : 'full');
         if (typeof fetch === 'function') {
-          window.__tailaiBootstrapPreload = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(() => null);
+          const root = document.documentElement;
+          const revealLock = () => {
+            if (root.getAttribute('data-auth-locked') !== '1') return;
+            const overlay = document.getElementById('lockOverlay');
+            if (overlay) overlay.hidden = false;
+          };
+          document.addEventListener('DOMContentLoaded', revealLock, { once: true });
+          window.__TAILAI_EARLY_AUTH_PROMISE__ = fetch('/api/auth/status', {
+            credentials: 'same-origin',
+            headers: { Accept: 'application/json' }
+          }).then(async resp => {
+            const status = await resp.json().catch(() => null);
+            if (resp.ok && status && status.unlocked === true) {
+              root.removeAttribute('data-auth-locked');
+              window.__tailaiBootstrapPreload = fetch('/api/bootstrap', {
+                credentials: 'same-origin',
+                headers: { Accept: 'application/json' }
+              }).catch(() => null);
+            } else {
+              // 未确认解锁前不预取 bootstrap，避免必然的 401 与缓存壳层闪现。
+              root.setAttribute('data-auth-locked', '1');
+              if (document.readyState !== 'loading') revealLock();
+            }
+            return status;
+          }).catch(() => {
+            root.setAttribute('data-auth-locked', '1');
+            if (document.readyState !== 'loading') revealLock();
+            return null;
+          });
         }
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app.css?v=19f2370dc5" />
   <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="/static/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="stylesheet" href="/static/app.css?v=0611cc19e9" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261216-auth" />
   <link rel="preload" href="/static/vendor/markdown-it.min.js?v=20261206-perf" as="script" />
   <link rel="preload" href="/static/vendor/purify.min.js?v=20261206-perf" as="script" />
-  <script defer src="/static/app.js?v=9a1321f4da"></script>
+  <script defer src="/static/app.js?v=b7b43b4cf4"></script>
 </head>
 <body>
   <div id="loadBar" aria-hidden="true"></div>
@@ -136,7 +166,7 @@
           <button id="toggleSidebarBtn" class="ghost-icon-btn" type="button" title="展开/收起侧栏" aria-label="切换侧栏" aria-expanded="true">
             <span data-ic="sidebar"></span>
           </button>
-          <button id="workspaceBtn" class="crumb-btn" type="button" title="切换宿主机本地工作目录（Agent 可直接读写）">
+          <button id="workspaceBtn" class="crumb-btn" type="button" title="切换宿主机本地工作目录（Agent 可直接读写）" aria-label="切换工作区">
             <span class="ws-folder-ic" data-ic="folder"></span>
             <span id="workspaceName">默认远程 AI 空间</span>
             <span class="chevron" data-ic="chevronDown"></span>
@@ -167,6 +197,9 @@
           <button id="newChatTopBtn" class="ghost-icon-btn" type="button" title="新建对话 (/new)" aria-label="新建对话">
             <span data-ic="plus"></span>
           </button>
+          <button type="button" class="ghost-icon-btn pi-dock-pin-btn" data-dock-pin-btn title="钉住宽屏三栏 Dock" aria-label="钉住宽屏三栏 Dock" aria-pressed="false">
+            <span data-ic="pin" aria-hidden="true"></span>
+          </button>
           <button id="toggleDrawerBtn" class="ghost-icon-btn" title="工作台概览（工具 / 任务 / 额度）" aria-label="工作台概览" aria-controls="overviewDrawer" aria-expanded="false"><span data-ic="panelRight"></span></button>
         </div>
       </header>
@@ -187,7 +220,7 @@
           <header><strong>消息导航</strong><button data-nav="close" aria-label="收起目录">收起</button></header>
           <div class="msg-nav-tools"><button data-nav="all" aria-pressed="true">全部</button><button data-nav="user" aria-pressed="false">仅提问</button><button data-nav="top">顶部</button><button data-nav="bottom">底部</button></div>
           <input id="msgNavSearch" type="search" aria-label="搜索消息" placeholder="搜索消息摘要"><button id="msgNavOlder" data-nav="older" hidden>加载更早消息</button>
-          <div id="msgNavList"></div>
+          <div id="msgNavList" hidden aria-hidden="true"></div>
           <footer class="msg-nav-status"><small id="msgNavStats" role="status"></small></footer>
         </section>
       </nav>
@@ -262,6 +295,8 @@
             <div id="waitRelayTray" class="wr-tray-host" hidden aria-live="polite"></div>
             <div id="queueTray" class="queue-tray" hidden aria-live="polite"></div>
             <div id="quoteTray" class="quote-tray" hidden aria-live="polite"></div>
+            <!-- 本机会话转云端时的附件随行提示：仅模式 A 展示，内容由 10_shell_threads.js 按服务端字段渲染。 -->
+            <div id="pcHandoffFileHint" class="pc-handoff-file-hint" hidden aria-live="polite"></div>
             <div id="composerSuggest" hidden><div id="slashMenu" role="listbox" aria-label="命令、子代理和工作区文件" hidden></div></div>
             <div class="composer-text-row">
             <textarea
@@ -302,10 +337,9 @@
               <div id="composerMoreTools" class="composer-more-tools is-collapsed">
                 <button id="exitChipBtn" class="pill-trigger" type="button" title="切换进程级防裸连 AI 出口">
                   <span id="exitChipDot" class="live-dot is-ok"></span>
-                  <span id="exitChipLabel">当前出口</span>
+                  <span id="exitChipLabel">默认直连</span>
                   <span class="chevron" data-ic="chevronDown"></span>
                 </button>
-                <button id="coworkChipBtn" class="pill-trigger is-subtle" type="button" title="当前会话助手预设与三层 Skills"><span class="mode-chip-ic" data-ic="zap" aria-hidden="true"></span><span id="coworkChipText">技能</span></button>
               </div>
               <div class="composer-actions">
                 <button id="queueBtn" class="composer-steer-btn" type="button" hidden title="当前轮结束后按顺序发送 (Tab)">排队发送</button>
@@ -381,7 +415,7 @@
           <span id="ptyCwdChip" class="pty-cwd-chip mono" hidden></span>
           <button id="ptyExitBtn" class="pty-pill is-exit" type="button" title="切换终端实时代理出口">
             <span class="live-dot is-ok"></span>
-            <span id="ptyExitLabel">当前出口</span>
+            <span id="ptyExitLabel">默认直连</span>
             <span class="pty-caret">▾</span>
           </button>
           <span id="ptyConnState" class="pty-conn-state" aria-live="polite">连接中…</span>
@@ -435,7 +469,7 @@
 
       <form id="ptyQuickForm" class="pty-quick-form" hidden>
         <input id="ptyCmdLabelInp" type="text" class="pty-q-inp is-label" maxlength="24" aria-label="按钮名称" placeholder="按钮名称（如：看日志）" required autocomplete="off" />
-        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="命令内容（如：journalctl -u crewdeck -n 40）" required autocomplete="off" spellcheck="false" />
+        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="命令内容（如：journalctl -u tail-ai-hub -n 40）" required autocomplete="off" spellcheck="false" />
         <div class="pty-quick-actions">
           <label class="pty-q-check" title="勾选后点击只输入命令，不自动按回车执行"><input type="checkbox" id="ptyCmdFillOnly" /><span>仅填入</span></label>
           <button type="submit" class="pty-pill is-highlight">保存</button>
@@ -458,6 +492,7 @@
             <button type="submit" id="ptySubmitCodeBtn" class="pty-pill is-submit">提交登录</button>
           </form>
         </div>
+        <div id="ptyAuthIncognitoTip" class="pty-auth-incognito-tip" hidden></div>
       </div>
 
       <div id="xtermMount" class="xterm-box"></div>
@@ -487,11 +522,11 @@
     <form id="unlockForm" class="lock-dialog" novalidate>
       <img src="/static/icon.svg?v=20261211-m4" alt="" width="44" height="44" />
       <h3 id="unlockTitle">登录 CrewDeck</h3>
-      <p id="unlockHint">请输入管理员账号与密码以继续访问工作台</p>
+      <p id="unlockHint">请输入管理员账号与密码</p>
       <div class="lock-fields">
         <label class="lock-field" for="unlockUser">
-          <span>用户名</span>
-          <input id="unlockUser" name="username" type="text" class="clean-input" value="admin" placeholder="输入管理员用户名" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+          <span>管理员用户名</span>
+          <input id="unlockUser" name="username" type="text" class="clean-input" placeholder="管理员用户名" autocomplete="username" autocapitalize="none" spellcheck="false" required />
         </label>
         <label class="lock-field" for="unlockInput">
           <span>密码</span>
@@ -502,7 +537,7 @@
         </label>
       </div>
       <div id="unlockErr" class="err-msg" hidden role="alert"></div>
-      <button type="submit" id="unlockSubmitBtn" class="solid-btn">登录工作台</button>
+      <button type="submit" id="unlockSubmitBtn" class="solid-btn">登录</button>
     </form>
   </div>
 

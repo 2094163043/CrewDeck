@@ -18,6 +18,17 @@ import urllib.request
 from pathlib import Path
 
 ENGINE_NAME = "tailai-hub-engine"
+# v1.3.0 新增的核心后端模块；发布构建必须携带，避免动态导入在冻结后缺失。
+RELEASE_BACKEND_MODULES = (
+    "account_concurrency",
+    "account_keys",
+    "acp_runtime",
+    "pc_file_routes",
+)
+# 新增前端源码随 static 整目录打包，同时在构建后做存在性门禁。
+RELEASE_STATIC_ASSETS = (
+    "static/src/15_pc_local_files.js",
+)
 HIDDEN_IMPORTS = (
     "uvicorn",
     "fastapi",
@@ -27,6 +38,18 @@ HIDDEN_IMPORTS = (
     "httpx",
     "tzdata",
     "socksio",
+    # 后端存在条件导入或 __import__ 动态导入，不能只依赖静态分析。
+    "PIL",
+    "anyio",
+    "cryptography.hazmat.primitives.asymmetric.utils",
+    "h2",
+    "lark_oapi",
+    "pydantic",
+    "pysqlite3",
+    "segno",
+    "starlette",
+    "winpty",
+    "yaml",
 )
 
 
@@ -69,6 +92,8 @@ def pyinstaller_command(hub_root: Path, stage: Path) -> list[str]:
     ]
     for module in HIDDEN_IMPORTS:
         command.extend(("--hidden-import", module))
+    for module in RELEASE_BACKEND_MODULES:
+        command.extend(("--hidden-import", "modules." + module))
     for package in ("uvicorn", "fastapi"):
         command.extend(("--collect-submodules", package))
     command.extend(("--collect-data", "tzdata"))
@@ -82,6 +107,27 @@ def pyinstaller_command(hub_root: Path, stage: Path) -> list[str]:
         )
     )
     return command
+
+
+def validate_source_contract(hub_root: Path) -> None:
+    """拒绝构建缺少 v1.3.0 核心模块或前端资源的源码树。"""
+    required = [hub_root / "modules" / (name + ".py") for name in RELEASE_BACKEND_MODULES]
+    required.extend(hub_root / relative for relative in RELEASE_STATIC_ASSETS)
+    missing = [str(path.relative_to(hub_root)) for path in required if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("Hub 源码缺少 v1.3.0 发布必需资源：" + ", ".join(missing))
+
+
+def validate_engine_resources(binary: Path) -> None:
+    """校验冻结产物确实包含新增核心模块与本地文件前端资源。"""
+    internal = binary.parent / "_internal"
+    if not internal.is_dir():
+        raise RuntimeError("内嵌后端缺少 _internal 目录")
+    required = [internal / "modules" / (name + ".py") for name in RELEASE_BACKEND_MODULES]
+    required.extend(internal / relative for relative in RELEASE_STATIC_ASSETS)
+    missing = [str(path.relative_to(internal)) for path in required if not path.is_file()]
+    if missing:
+        raise RuntimeError("内嵌后端缺少发布必需资源：" + ", ".join(missing))
 
 
 def flatten_engine(stage: Path, out_dir: Path) -> Path:
@@ -239,12 +285,14 @@ def build(hub_root: Path, out_dir: Path, run_smoke_test: bool = False) -> Path:
     for required in (hub_root / "app.py", hub_root / "modules", hub_root / "static"):
         if not required.exists():
             raise FileNotFoundError(f"Hub 源码缺少必要路径：{required}")
+    validate_source_contract(hub_root)
     with tempfile.TemporaryDirectory(prefix="tailai-hub-pyinstaller-") as temporary:
         stage = Path(temporary)
         command = pyinstaller_command(hub_root, stage)
         print("执行 PyInstaller：" + " ".join(command), flush=True)
         subprocess.run(command, check=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         binary = flatten_engine(stage, out_dir)
+        validate_engine_resources(binary)
     print(f"内嵌引擎已生成：{binary}")
     if run_smoke_test:
         smoke_test(binary)

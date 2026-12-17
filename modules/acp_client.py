@@ -9,10 +9,10 @@ import asyncio
 import json
 import os
 import re
-import signal
 from typing import Any, AsyncIterator
 
 from . import cli_platform
+from .acp_runtime import ProtocolError as _RpcError, terminate_process_group
 
 _READ_LIMIT = 4 << 20
 _STDERR_LIMIT = 16 << 10
@@ -29,15 +29,7 @@ _READONLY_TOOL_NAMES = {
 }
 
 
-class _RpcError(RuntimeError):
-    """带 JSON-RPC 错误码的代理错误。"""
-
-    def __init__(self, code: Any, message: str, data: Any = None):
-        super().__init__(message)
-        self.code = code
-        self.data = data
-
-
+# 公共协议异常保留 JSON-RPC code/data 字段与 RuntimeError 兼容性。
 class _TurnCancelled(Exception):
     """取消宽限期已到，主动结束本回合。"""
 
@@ -326,56 +318,14 @@ def _is_auth_error(exc: _RpcError) -> bool:
 
 
 async def _close_process(connection: _Connection | None) -> tuple[int, bool]:
-    """关闭管道并 terminate → wait → kill；返回真实退出码及是否由客户端强杀。"""
+    """复用公共进程组清理，返回真实退出码及是否由客户端强杀。"""
     if connection is None:
         return -1, False
-    process = connection.process
-    terminated_by_client = False
-    # 回执后代理可能自行退出，先给极短窗口，避免把正常退出误报成 -15。
-    if process.returncode is None:
-        try:
-            await asyncio.wait_for(process.wait(), 0.1)
-        except TimeoutError:
-            pass
-    if connection.own_process_group and process.returncode is None:
-        terminated_by_client = True
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    if process.returncode is None:
-        terminated_by_client = True
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass
-    try:
-        await asyncio.wait_for(process.wait(), 1.0)
-    except TimeoutError:
-        terminated_by_client = True
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
-        if connection.own_process_group:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        await asyncio.wait_for(process.wait(), 1.0)
-    if connection.own_process_group:
-        # 主进程退出后仍可能有后代占着管道，补发 SIGKILL 清理整组。
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    if not process.stdin.is_closing():
-        process.stdin.close()
-        try:
-            await process.stdin.wait_closed()
-        except (OSError, RuntimeError):
-            pass
-    return process.returncode if process.returncode is not None else -1, terminated_by_client
+    # 先给正常退出极短窗口，再按公共 TERM/KILL 策略回收整组并排空输出管道。
+    result = await terminate_process_group(
+        connection.process, grace=0.1, term_timeout=1.0, kill_timeout=1.0,
+    )
+    return result['returncode'], result['terminated_by_client']
 
 
 async def _close_stdin(process: asyncio.subprocess.Process) -> None:

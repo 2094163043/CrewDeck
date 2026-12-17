@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+from typing import Any
 
 # 仅从可信字段中读取字符串，绝不执行命令或动态求值。
 _PATH_KEYS = ('path', 'file_path', 'Path', 'TargetFile', 'AbsolutePath', 'FilePath',
@@ -25,6 +26,90 @@ _EDIT_TOOLS = {'edit', 'edit_file', 'apply_patch', 'file_change', 'replace_file_
 _SEARCH_TOOLS = {'grep', 'grep_search', 'glob', 'find_by_name', 'list_dir', 'ls', 'find'}
 _COMMAND_TOOLS = {'bash', 'shell', 'run_command', 'exec', 'exec_command',
                   'command_execution', 'execute'}
+_QUEUE_LOCK_MARKER = '排队等锁：'
+_LEGACY_LOCK_RUN_RE = re.compile(r'(?<![A-Za-z0-9_])sa_[A-Za-z0-9_-]+')
+_LEGACY_LOCK_ID_LIST_RE = re.compile(
+    r'sa_[A-Za-z0-9_-]+(?:\s*[、,，]\s*sa_[A-Za-z0-9_-]+)*(?:\s*等)?')
+_QUEUE_OVERLAP_RE = re.compile(r'（([^）]*)）\s*$')
+_QUEUE_HOLDER_RE = re.compile(r'等待\s*(.*?)\s*释放\s*$')
+
+
+def _parse_queue_lock_reason(queue_reason: str) -> tuple[list[str], list[str], str]:
+    """剥离尾部路径并只接受旧版纯裸 ID 持锁列表，避免标题/路径中的 sa_xxx 误反查。"""
+    text = str(queue_reason or '').strip()
+    overlap_paths = []
+    overlap_match = _QUEUE_OVERLAP_RE.search(text)
+    if overlap_match:
+        overlap_paths = [path.strip() for path in overlap_match.group(1).split('、') if path.strip()]
+        text = text[:overlap_match.start()].strip()
+    holder_match = _QUEUE_HOLDER_RE.search(text)
+    holder_segment = holder_match.group(1).strip() if holder_match else ''
+    legacy_ids = []
+    if holder_segment and _LEGACY_LOCK_ID_LIST_RE.fullmatch(holder_segment):
+        legacy_ids = list(dict.fromkeys(_LEGACY_LOCK_RUN_RE.findall(holder_segment)))
+    return legacy_ids, overlap_paths, holder_segment
+
+
+def attach_subagent_lock_wait(run: Any, db=None) -> Any:
+    """为排队等锁的子代理补充实时持锁归属，供运行器与 HTTP 心跳共用。"""
+    if not isinstance(run, dict):
+        return run
+    reason = str(run.get('routing_reason') or '')
+    if run.get('status') != 'running' or _QUEUE_LOCK_MARKER not in reason:
+        return run
+    # 执行器会反向导入 cli_runners，故这里保持延迟导入，避免形成模块循环。
+    from . import subagent_snapshot as snapshot
+
+    queue_reason = reason.split(_QUEUE_LOCK_MARKER, 1)[1]
+    legacy_ids, legacy_paths, holder_segment = _parse_queue_lock_reason(queue_reason)
+    conflicts = []
+    try:
+        workspace = str(run.get('workspace_dir') or '')
+        if workspace:
+            from . import subagent_harness
+
+            lock_root = snapshot.default_storage_root('subagent_locks', db, workspace)
+            locks = snapshot.inspect_workspace_lock_conflicts(
+                workspace, lock_root, target_paths=run.get('allowed_paths') or None)
+            try:
+                harness_depth = max(0, int(run.get('depth') or 1) - 1)
+            except (TypeError, ValueError):
+                harness_depth = 0
+            metrics = run.get('stage_metrics') if isinstance(run.get('stage_metrics'), dict) else {}
+            child_pid = metrics.get('runner_pid')
+            if type(child_pid) is not int or child_pid <= 0:
+                child_pid = None
+            ignored = subagent_harness.collect_workspace_lock_ignore_run_ids(
+                workspace, lock_root, run_id=str(run.get('id') or ''),
+                thread_id=str(run.get('thread_id') or ''),
+                parent_run_id=str(run.get('parent_run_id') or ''),
+                depth=harness_depth, locks=locks, child_pid=child_pid,
+                trust_parent_lock=True)
+            conflicts = [lock for lock in locks if str(lock.get('run_id') or '') not in ignored]
+    except Exception:
+        conflicts = []
+
+    if not conflicts and legacy_ids:
+        seen = set()
+        for holder_run_id in legacy_ids:
+            if holder_run_id == str(run.get('id') or '') or holder_run_id in seen:
+                continue
+            seen.add(holder_run_id)
+            conflicts.append(dict(run_id=holder_run_id, holder_kind='subagent',
+                                  overlap_paths=list(legacy_paths)))
+
+    if conflicts:
+        from . import subagent_harness
+
+        enriched = subagent_harness.enrich_lock_conflicts(conflicts, db=db)
+        payload = snapshot.build_lock_wait_payload(enriched)
+        holders = payload.get('holders') or []
+        label = str(payload.get('summary') or '')
+    else:
+        holders, label = [], ''
+    if not label:
+        label = holder_segment or '未知任务'
+    return dict(run, lock_wait=dict(holders=holders, label=label))
 
 
 def _text(value) -> str:
@@ -201,7 +286,7 @@ def _command_action(command: str, *, running: bool = True) -> str:
     if not command:
         return '执行命令'
     compact = _compact_command(command)
-    if 'tailai-subagent' in command:
+    if 'tailai-subagent' in command or 'crewdeck-subagent' in command:
         return '委派下属子代理'
     if re.search(r'\b(?:podman|docker)\s', lower):
         return f'容器内验证：{compact}'

@@ -8,6 +8,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import time
@@ -27,15 +28,10 @@ from .telemetry_core import estimate_model_usage_cost_usd, estimate_text_tokens,
 from .db import HubDatabase
 from .exit_proxy import LocalExitProxyRouter
 
-try:
-    import pwd
-except ImportError:
-    pwd = None
-
 CUSTOM_PROVIDERS_KEY = "custom_providers"
 OFFICIAL_ID = "custom_openai_official"
 OFFICIAL_BASE = "https://api.openai.com/v1"
-OFFICIAL_DEFAULT_EXIT = "native_us"
+OFFICIAL_DEFAULT_EXIT = "direct"
 OFFICIAL_SETTING = "openai_official_config"
 BUDGET_FIELDS = ("daily_limit_usd", "total_limit_usd")
 BUDGET_INPUT_FIELDS = ("daily_limit_usd", "total_limit_usd", "total_limit_since")
@@ -49,7 +45,7 @@ KIMI_CONFIG_KEY = "kimi_coding_config"
 # 供应商一键预设：只含公开地址与建议参数，供前端新建渠道时带出，绝不包含密钥。
 PROVIDER_PRESETS = (
     dict(id="openai_official", name="OpenAI 官方 API", protocol="openai",
-         base_url="https://api.openai.com/v1", default_exit="native_us",
+         base_url="https://api.openai.com/v1", default_exit="direct",
          remote_quota_preset="openai_billing", suggested_cli="codex",
          hint="官方 Key 建议优先使用专用官方入口，可启用预算与模型白名单。"),
     dict(id="deepseek", name="DeepSeek", protocol="openai",
@@ -76,14 +72,14 @@ PROVIDER_PRESETS = (
          base_url="https://api.kimi.com/coding", default_exit="direct",
          remote_quota_preset="", suggested_cli="claude",
          hint="Kimi 编程套餐 Anthropic 兼容入口，仅限订阅账号使用。"),
-    dict(id="air_outer", name="Air Outer", protocol="openai",
-         base_url="https://co.air-outer.com/v1", default_exit="direct",
-         remote_quota_preset="air_outer", suggested_cli="codex",
-         hint="自动识别桌面端用量汇总，支持限额与不限额两种展示。"),
+    dict(id="custom_usage", name="自定义用量汇总", protocol="openai",
+         base_url="", default_exit="direct",
+         remote_quota_preset="usage_summary", suggested_cli="codex",
+         hint="填写自定义 Base URL 后可启用 JSON 字段映射额度查询。"),
     dict(id="anthropic_official", name="Anthropic 官方 API", protocol="anthropic",
-         base_url="https://api.anthropic.com", default_exit="home_proxy",
+         base_url="https://api.anthropic.com", default_exit="direct",
          remote_quota_preset="", suggested_cli="claude",
-         hint="官方 Key 默认走住宅代理出口，可按部署环境调整。"),
+         hint="官方 Key 默认使用当前网络出口，可按需切换自定义出口。"),
     dict(id="one_api", name="One-API / New-API 中转", protocol="openai",
          base_url="", default_exit="direct",
          remote_quota_preset="openai_billing", suggested_cli="codex",
@@ -392,7 +388,11 @@ async def configure_official(db: HubDatabase, router: LocalExitProxyRouter, key:
         raise ValueError("请填写 OpenAI 官方 API Key")
     if exit_id == "":
         exit_id = OFFICIAL_DEFAULT_EXIT
-    if exit_id not in DEFAULT_EXITS or exit_id == "auto":
+    valid_exits = getattr(router, "exits", None)
+    if not isinstance(valid_exits, dict) or not valid_exits:
+        valid_exits = merge_exits() or DEFAULT_EXITS
+    spec = valid_exits.get(exit_id)
+    if exit_id == "auto" or not isinstance(spec, dict) or str(spec.get("mode") or "") == "auto":
         raise ValueError("请选择有效的出口线路")
     models = await fetch_remote_models(OFFICIAL_BASE, key, router, exit_id)
     # 查询以上游 /v1/models 为准：不再用本地前缀与关键词黑名单私自剔除，
@@ -470,8 +470,27 @@ def get_custom_provider(db: HubDatabase, provider_id: str, include_secret: bool 
 
 
 def with_provider_budgets(db: HubDatabase, providers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [dict(p, budget=get_provider_budget_status(db, p['id'], _provider=p)) if p.get('id') else p
-            for p in providers]
+    indexed = [(index, p) for index, p in enumerate(providers) if p.get('id')]
+    if not indexed:
+        return list(providers)
+    batch_query = getattr(db, 'query_provider_spends_batch', None)
+    if batch_query is None:
+        return [dict(p, budget=get_provider_budget_status(db, p['id'], _provider=p)) if p.get('id') else p
+                for p in providers]
+    specs: list[dict[str, Any]] = []
+    limits_list: list[dict[str, Any]] = []
+    for _index, provider in indexed:
+        limits = _limits(provider)
+        limits_list.append(limits)
+        specs.append({
+            'provider_id': provider['id'],
+            'total_since': limits['total_limit_since'],
+        })
+    spends = batch_query(specs)
+    out = list(providers)
+    for (index, provider), limits, spend in zip(indexed, limits_list, spends):
+        out[index] = dict(provider, budget=_evaluate_budget_status(provider['id'], spend, limits))
+    return out
 
 
 def _evaluate_budget_status(
@@ -889,7 +908,7 @@ async def _fetch_models_and_meta(
         "x-api-key": key,
         "anthropic-version": "2023-06-01",
         "Accept": "application/json",
-        "User-Agent": "TailAI-Hub/2.1",
+        "User-Agent": "CrewDeck/2.1",
     }
 
     if clean_url == OFFICIAL_BASE:
@@ -1140,7 +1159,9 @@ async def _exec_local_tool(
             env = cli_platform.ensure_runner_env(os.environ.copy(), default_home=config.get_default_cli_home())
             preexec = None if cli_platform.is_windows_platform() else os.setsid
             try:
-                pw = pwd.getpwnam("tailai")
+                pw = config.get_runner_pw()
+                if pw is None:
+                    raise KeyError
                 env["HOME"] = pw.pw_dir
                 env["USER"] = pw.pw_name
                 if hasattr(os, 'geteuid') and os.geteuid() == 0:
@@ -1325,6 +1346,7 @@ async def run_openai_chat_agent_turn(
     soft_deadline_mono: float | None = None, billing_run_id: str = '', billing_message_id: int | None = None,
     default_subagent_account: str = '',
     delegate_max_parallel: int = 4, subagent_lock_wait_sec: int | None = None,
+    subagent_account_max_concurrency: int | None = None,
     subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
     advisor_enabled: bool = False,
     advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
@@ -1379,7 +1401,7 @@ async def run_openai_chat_agent_turn(
                 tool['function']['parameters']['properties']['harness'], enum=harness_ids)
             tools_spec[index] = tool
     try:
-        depth = subagent_depth if subagent_depth is not None else int(os.getenv('TAILAI_SUBAGENT_DEPTH') or '0')
+        depth = subagent_depth if subagent_depth is not None else int(config.get_env('TAILAI_SUBAGENT_DEPTH') or '0')
     except ValueError:
         depth = 2
     if depth >= 2:
@@ -1393,7 +1415,7 @@ async def run_openai_chat_agent_turn(
         Path(workspace_dir) / "AGENTS.md",
         Path(workspace_dir) / "CLAUDE.md",
         Path(workspace_dir) / "GEMINI.md",
-        Path(os.environ.get("HOME", str(Path.home()))) / ".agents" / "AGENTS.md",
+        Path(os.environ.get("HOME") or Path.home()) / ".agents" / "AGENTS.md",
     ):
         try:
             if _cand.is_file():
@@ -1437,7 +1459,7 @@ async def run_openai_chat_agent_turn(
     except Exception:
         host_load_notice = ''
     sys_prompt = (
-        f"你是运行在 TailAI 远程工作台上的编程与运维助手。当前工作区目录为 `{workspace_dir}`。"
+        f"你是运行在 CrewDeck 远程工作台上的编程与运维助手。当前工作区目录为 `{workspace_dir}`。"
         + ("你可以使用工具读取/修改工作区文件或运行命令。" if allow_direct_writes else
            f"当前为主审子做（委派）模式：1）派单执行，负责需求拆解、只读审查与验收。"
            + (f"小单直做豁免：预计只改 1~{direct_max_files} 个文件、无需多路并行、不产生大量日志或测试输出、也非数据库结构/网络/凭据/删除数据/线上重启等高风险操作时，可直接用 write_file / edit_file 修改并用 run_command 自测；系统硬性限制最多直接修改 {direct_max_files} 个文件，超出会被拦截，动手后发现范围变大须立即转为派单。其余"
@@ -1461,7 +1483,7 @@ async def run_openai_chat_agent_turn(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json",
-        "User-Agent": "TailAI-Hub/2.1",
+        "User-Agent": "CrewDeck/2.1",
     }
 
     provider_id = provider.get('id')
@@ -1537,17 +1559,61 @@ async def run_openai_chat_agent_turn(
             raw_step_content = ""
             base_thinking = acc.thinking
             base_content = acc.content
-            saw_explicit_reasoning = False
+            thinking_parts: list[list[str]] = []
+            inline_part: list[str] | None = None
+            inline_trace_entry: dict[str, Any] | None = None
             completed = False
             official_output: list[dict[str, Any]] = []
+
+            def _render_step_thinking() -> str:
+                # 按实际到达顺序重放思考分片，inline 更新时不会覆盖已经到达的显式推理。
+                value = base_thinking
+                for source, part_text in thinking_parts:
+                    if not part_text:
+                        continue
+                    if source == 'inline':
+                        sep = "\n" if value and not value.endswith("\n") else ""
+                        value += sep + part_text
+                    else:
+                        if (value and not value.endswith("\n") and
+                                (part_text.startswith("**") or (value.endswith(('。', '！', '？', '.', '!', '?')) and
+                                                           re.match(r'[A-Z\u4e00-\u9fff]', part_text)))):
+                            value += "\n\n"
+                        value += part_text
+                return value
+
+            def _append_explicit_reasoning(text: str) -> None:
+                thinking_parts.append(['explicit', text])
+                acc.append_thinking(text)
+                acc.thinking = _render_step_thinking()
+
+            def _update_inline_thinking(text: str) -> None:
+                nonlocal inline_part, inline_trace_entry
+                if not text:
+                    return
+                if inline_part is None:
+                    inline_part = ['inline', text]
+                    thinking_parts.append(inline_part)
+                    # inline 思考复用同一轨迹项，只原位更新正文，避免每个流式分片新增条目。
+                    acc._trace_seq += 1
+                    inline_trace_entry = {
+                        'kind': 'thinking', 'id': f'th_{acc._trace_seq}', 'text': text,
+                        'ts_ms': acc._trace_elapsed_ms(), 'duration_ms': 0,
+                    }
+                    acc.trace_stream.append(inline_trace_entry)
+                else:
+                    inline_part[1] = text
+                    inline_trace_entry['text'] = text
+                # 结束 inline 的活跃态，确保后续显式 reasoning 独立追加而不改写该条目。
+                acc._activate_thinking_entry(inline_trace_entry)
+                acc._settle_active_thinking()
+                acc.thinking = _render_step_thinking()
 
             def _apply_step_content_delta(piece: str) -> None:
                 nonlocal raw_step_content, step_text
                 raw_step_content += piece
                 inl_think, clean_body = split_leading_think_block(raw_step_content)
-                if inl_think and not saw_explicit_reasoning:
-                    sep = "\n" if base_thinking and not base_thinking.endswith("\n") else ""
-                    acc.thinking = f"{base_thinking}{sep}{inl_think}"
+                _update_inline_thinking(inl_think)
                 step_text = clean_body
                 acc.content = f"{base_content}{clean_body}"
 
@@ -1605,8 +1671,7 @@ async def run_openai_chat_agent_turn(
                         msg_obj = choices[0].get("message") or {}
                         r_txt = msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or ""
                         if r_txt:
-                            saw_explicit_reasoning = True
-                            acc.append_thinking(str(r_txt))
+                            _append_explicit_reasoning(str(r_txt))
                         c_txt = msg_obj.get("content") or ""
                         if c_txt:
                             _apply_step_content_delta(str(c_txt))
@@ -1643,8 +1708,7 @@ async def run_openai_chat_agent_turn(
                             if kind == 'response.output_text.delta':
                                 _apply_step_content_delta(chunk['delta'])
                             elif kind in ('response.reasoning_summary_text.delta', 'response.reasoning_text.delta'):
-                                saw_explicit_reasoning = True
-                                acc.append_thinking(chunk['delta'])
+                                _append_explicit_reasoning(chunk['delta'])
                             elif kind == 'response.refusal.delta' and official_responses:
                                 _apply_step_content_delta(chunk['delta'])
                             elif kind == 'response.function_call_arguments.delta' and not official_responses:
@@ -1682,8 +1746,7 @@ async def run_openai_chat_agent_turn(
                         delta = choices[0].get("delta") or {}
                         r_delta = delta.get("reasoning_content") or delta.get("reasoning") or ""
                         if isinstance(r_delta, str) and r_delta:
-                            saw_explicit_reasoning = True
-                            acc.append_thinking(r_delta)
+                            _append_explicit_reasoning(r_delta)
                             on_progress()
                         c_delta = delta.get("content")
                         if isinstance(c_delta, str) and c_delta:
@@ -1848,6 +1911,7 @@ async def run_openai_chat_agent_turn(
                             **({'account': config['account']} if config.get('account') and not resume else {}),
                             delegate_max_parallel=max_parallel,
                             **({'lock_wait_sec': subagent_lock_wait_sec} if subagent_lock_wait_sec is not None else {}),
+                            **({'account_max_concurrency': subagent_account_max_concurrency} if subagent_account_max_concurrency is not None else {}),
                             allowed_paths=paths, routing_reason=reason, timeout_sec=config['timeout'], subagent_depth=depth, db=db, exit_router=exit_router or LocalExitProxyRouter(),
                             **({'step_timeout_sec': float(step_timeout_val)} if isinstance(step_timeout_val, (int, float)) and not isinstance(step_timeout_val, bool) else {}),
                             **({'verify_cmds': verify_cmds} if verify_cmds else {}),

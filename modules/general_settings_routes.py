@@ -441,7 +441,10 @@ def _merge_custom_exit_input(exit_id: str, spec: dict) -> dict:
     payload = {key: value for key, value in spec.items() if key not in ('id', 'exit_id', 'deleted')}
     base = dict(config.DEFAULT_EXITS.get(exit_id) or {})
     base.update(payload)
-    return config.normalize_custom_exit(exit_id, base)
+    normalized = config.normalize_custom_exit(exit_id, base)
+    if exit_id == config.DEFAULT_DIRECT_EXIT_ID and normalized.get('mode') != 'direct':
+        raise ValueError(f'默认直连出口 {config.DEFAULT_DIRECT_EXIT_ID} 仅支持 direct 模式，不可改为代理出口')
+    return normalized
 
 
 def _model_metadata_response(db, overrides: dict) -> dict:
@@ -555,6 +558,8 @@ def register_general_settings_routes(
                     raise ValueError('custom_exits 必须是按出口 ID 索引的对象')
                 current = {}
                 for exit_id, spec in raw_map.items():
+                    if str(exit_id or '').strip() == 'auto':
+                        raise ValueError('出口 auto 为内置智能分流配置，不可作为自定义出口保存')
                     if not isinstance(spec, dict):
                         raise ValueError(f'出口 {exit_id} 的配置必须是对象')
                     current[str(exit_id)] = _merge_custom_exit_input(str(exit_id or '').strip(), spec)
@@ -568,6 +573,8 @@ def register_general_settings_routes(
                 if not isinstance(items, dict):
                     raise ValueError('出口配置必须是按出口 ID 索引的对象')
                 for exit_id, spec in items.items():
+                    if str(exit_id or '').strip() == 'auto':
+                        raise ValueError('出口 auto 为内置智能分流配置，不可作为自定义出口保存')
                     if not isinstance(spec, dict):
                         raise ValueError(f'出口 {exit_id} 的配置必须是对象')
                     current[str(exit_id)] = _merge_custom_exit_input(str(exit_id or '').strip(), spec)

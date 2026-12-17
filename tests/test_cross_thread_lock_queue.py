@@ -20,6 +20,7 @@ from modules.http_routes import build_api_app
 def manager(tmp_path, monkeypatch):
     # 等锁预算由测试显式传入，避免开发机环境变量改变回归语义。
     monkeypatch.delenv('TAILAI_SUBAGENT_LOCK_WAIT_SEC', raising=False)
+    monkeypatch.delenv('HUB_ACCESS_MODE', raising=False)
     with closing(HubDatabase(tmp_path / 'hub.db')) as db:
         router = LocalExitProxyRouter()
         runner = cli.ThreadRunManager(db, router)
@@ -138,6 +139,12 @@ def test_project_workspace_runs_in_parallel_with_nonblocking_concurrent_notice(m
 
             release_ab.set()
             await asyncio.wait_for(asyncio.gather(task_a, task_b), 5)
+            db.delete_run_lease(a['id'])
+            db.delete_run_lease(b['id'])
+            for _ in range(50):
+                if not db.list_live_leased_thread_ids():
+                    break
+                await asyncio.sleep(.02)
             assert runner._active_auto_turns == {}
 
             # 前序会话全部结束后，新会话 C 启动不再触发并发提示。
@@ -206,6 +213,11 @@ def test_subagent_lock_stays_enforced_while_main_turn_stays_nonblocking(manager,
     owner_thread = db.create_thread(title='子代理宿主', workspace_dir=str(workspace), permission_mode='delegate')
     main_thread = db.create_thread(title='并行主对话', workspace_dir=str(workspace))
     other_sa_thread = db.create_thread(title='另一个子代理宿主', workspace_dir=str(workspace))
+    owner_message = db.add_message(owner_thread['id'], 'assistant')['id']
+    db.create_subagent_run('sa_sibling', thread_id=owner_thread['id'], message_id=owner_message,
+                           workspace_dir=str(workspace), task='兄弟任务')
+    db.create_subagent_run('sa_holder_1', thread_id=owner_thread['id'], message_id=owner_message,
+                           workspace_dir=str(workspace), task='持锁任务')
     db.upsert_run_lease(owner_thread['id'], pid=os.getpid())
 
     calls = []
@@ -229,7 +241,8 @@ def test_subagent_lock_stays_enforced_while_main_turn_stays_nonblocking(manager,
         asyncio.run(run_main())
         assert calls == [main_thread['id']]
         notices = [e for e in _drain(main_events) if e.get('type') == 'turn_lock_concurrent']
-        assert notices and 'sa_holder_1' in notices[0]['holders']
+        assert notices and notices[0]['holders'] == '「子代理宿主」子代理2'
+        assert 'sa_holder_1' not in notices[0]['holders']
         assert 'src/a' in notices[0]['overlaps']
 
         # 2. 跨会话子代理尝试写入重叠路径 src/a 时，仍严格排队/超时互斥。
@@ -238,6 +251,7 @@ def test_subagent_lock_stays_enforced_while_main_turn_stays_nonblocking(manager,
             run_id='sa_waiter_2', subagent_depth=0, allowed_paths=['src/a'],
             thread_id=other_sa_thread['id'], lock_wait_sec=0))
         assert not sa_result['ok'] and '等待工作区写锁超时' in sa_result['error']
+        assert '「子代理宿主」子代理2' in sa_result['error']
 
 
 def test_bypass_route_compat_and_404(manager):

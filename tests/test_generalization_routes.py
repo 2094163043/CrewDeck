@@ -58,7 +58,7 @@ def client(hub, monkeypatch):
     monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
     monkeypatch.setattr(hub.router, 'list_exits_with_status', AsyncMock(return_value=[]))
     app = build_api_app(hub.db, hub.router, hub.runner)
-    headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}
     with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as c:
         yield c
 
@@ -68,7 +68,7 @@ def test_bootstrap_exposes_generalization_fields(client):
     assert res.status_code == 200
     data = res.json()
     assert BOOTSTRAP_FIELDS <= set(data)
-    assert data['remote_quota_presets'][0]['id'] == 'air_outer'
+    assert data['remote_quota_presets'][0]['id'] == 'usage_summary'
     assert data['provider_presets'][0]['id'] == 'openai_official'
     assert data['model_metadata_overrides'] == {} and data['custom_exits'] == {}
     assert data['local_gateways'] == [] and isinstance(data['local_title_models'], list)
@@ -107,19 +107,22 @@ def test_custom_provider_remote_quota_and_model_metadata(client, monkeypatch):
     assert 'sk-plain-secret' not in res.text
 
 
-def test_test_remote_quota_auto_detects_air_outer(client, hub, monkeypatch):
-    """仅传 provider_id 时，Air Outer 渠道依赖自动识别发起只读查询。"""
+def test_remote_quota_uses_explicit_usage_summary_preset(client, hub, monkeypatch):
+    """渠道显式选择通用用量汇总预设后发起只读查询，不依赖私有域名识别。"""
     monkeypatch.setattr(cp.socket, 'getaddrinfo', lambda *args, **kwargs: [])
-    secret = 'test-only-air-outer-secret'
-    provider = cp.upsert_custom_provider(hub.db, 'Air Outer 渠道', 'https://co.air-outer.com/v1', secret,
-                                         provider_id='air_outer_auto')
-    assert 'remote_quota' not in provider
+    secret = 'test-only-usage-summary-secret'
+    quota_url = 'https://co.example.test/desk/v2/open/cost'
+    provider = cp.upsert_custom_provider(
+        hub.db, '额度渠道', 'https://co.example.test/v1', secret,
+        provider_id='usage_summary_auto',
+        remote_quota={'enabled': True, 'preset': 'usage_summary', 'url': quota_url})
+    assert provider['remote_quota']['preset'] == 'usage_summary'
 
     requests = []
 
     def upstream(req):
         requests.append(req)
-        assert req.method == 'GET' and str(req.url) == provider_remote_quota.AIR_OUTER_COST_URL
+        assert req.method == 'GET' and str(req.url) == quota_url
         assert req.headers['authorization'] == 'Bearer ' + secret
         return httpx.Response(200, json={'data': {'usage_summary': {
             'total': 100.0, 'used': 25.0, 'cost_currency': 'USD',
@@ -188,18 +191,19 @@ def test_openai_official_route_passes_remote_quota(client, hub, monkeypatch):
     monkeypatch.setattr(cp, 'fetch_remote_models', models)
     api = '/api/providers/openai-official'
     saved = client.post(api, json={'api_key': 'test-only-official-secret',
-                                   'remote_quota': {'enabled': True, 'preset': 'air_outer'}})
+                                   'remote_quota': {'enabled': True, 'preset': 'usage_summary',
+                                                    'url': 'https://co.example.test/desk/v2/open/cost'}})
     assert saved.status_code == 200, saved.text
     provider = next(item for item in saved.json()['custom_providers'] if item['id'] == cp.OFFICIAL_ID)
-    assert provider['remote_quota_config']['preset'] == 'air_outer'
+    assert provider['remote_quota_config']['preset'] == 'usage_summary'
     assert provider['remote_quota_effective'] == {
-        'enabled': True, 'auto': False, 'preset': 'air_outer', 'label': 'Air Outer'}
+        'enabled': True, 'auto': False, 'preset': 'usage_summary', 'label': '自定义用量汇总'}
     assert 'test-only-official-secret' not in saved.text
 
     # 未带 remote_quota 字段的保存不得清空已有配置。
     kept = client.post(api, json={'api_key': ''})
     assert kept.status_code == 200, kept.text
-    assert cp.official_provider(hub.db)['remote_quota_config']['preset'] == 'air_outer'
+    assert cp.official_provider(hub.db)['remote_quota_config']['preset'] == 'usage_summary'
 
     # 显式传 None 时清除配置并同步清空生效描述。
     cleared = client.post(api, json={'remote_quota': None})
@@ -226,6 +230,18 @@ def test_custom_exit_hot_reload_and_delete(client, hub):
     assert res.status_code == 200
     assert 'corp_http' not in hub.router.exits and res.json()['custom_exits'] == {}
     assert client.delete('/api/settings/exits/direct').status_code == 400
+
+    # 保留字 auto 不可作为自定义出口保存。
+    res = client.post('/api/settings/exits', json=dict(id='auto', mode='direct'))
+    assert res.status_code == 400 and 'auto' in res.json()['detail']
+    res = client.post('/api/settings/exits', json={'custom_exits': {'auto': {'mode': 'direct'}}})
+    assert res.status_code == 400 and 'auto' in res.json()['detail']
+    # 默认直连出口 direct 仅支持 direct 模式，不可被覆盖成代理出口。
+    res = client.post('/api/settings/exits', json=dict(
+        id='direct', name='本机直连', mode='socks5',
+        upstream_host='127.0.0.1', upstream_port=1080))
+    assert res.status_code == 400 and '仅支持 direct' in res.json()['detail']
+    assert hub.router.exits['direct']['mode'] == 'direct'
 
 
 def test_model_metadata_hot_reload(client, hub, monkeypatch):
@@ -303,7 +319,7 @@ def test_local_gateways_save_and_reject_non_loopback(client, hub):
     assert body['gateway_plugin_config']['panel_url'] == 'http://127.0.0.1:19888'
 
     res = client.post('/api/settings/local-gateways', json=dict(
-        local_gateways=[dict(id='remote', url='http://10.0.0.5:8000')]))
+        local_gateways=[dict(id='remote', url='http://10.0.0.5:8000')]))  # privacy-audit: ignore
     assert res.status_code == 400
     assert [row['id'] for row in gb.list_local_gateways(hub.db)] == ['ollama']
 

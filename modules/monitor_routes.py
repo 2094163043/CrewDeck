@@ -26,9 +26,12 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from . import inbox_core
+
 # 只读 Cookie / 请求头常量
 MONITOR_RO_COOKIE = 'tailai_monitor_ro'
 MONITOR_RO_HEADER = 'x-tailai-monitor-readonly'
+MONITOR_RO_ALT_HEADER = 'x-crewdeck-monitor-readonly'
 
 # 配额拉取超时（秒），避免副屏聚合被慢配额源拖垮；测试可 monkeypatch。
 MONITOR_QUOTA_TIMEOUT = 3.0
@@ -60,22 +63,23 @@ _SERVICE_NAMES = {
     'claude': 'Claude',
     'kimi': 'Kimi Code',
     'glm': 'GLM Coding',
-    'workbuddy': 'WorkBuddy',
+    'workbuddy': 'WorkBuddy 国内',
+    'workbuddy_intl': 'WorkBuddy 国际',
     'droid': 'Factory Droid',
     'pi': 'Pi Coding Agent',
     'muse': 'Meta Muse',
     'deepseek': 'DeepSeek',
     'openclaw': 'OpenClaw',
     'local': '本地服务',
-    'hub': 'CrewDeck 工作台',
+    'hub': 'Hub 工作台',
 }
 _PLANET_ORDER = (
-    'agy', 'pi', 'codex', 'claude', 'workbuddy', 'kimi',
+    'agy', 'pi', 'codex', 'claude', 'workbuddy', 'workbuddy_intl', 'kimi',
     'droid', 'glm', 'deepseek', 'openclaw', 'muse', 'local',
 )
 _PLANET_SHORT_LABELS = {
     'agy': 'AGY', 'pi': 'Pi', 'codex': 'Codex', 'claude': 'Claude',
-    'workbuddy': 'WB', 'kimi': 'Kimi', 'droid': 'Droid', 'glm': 'GLM',
+    'workbuddy': 'WB国内', 'workbuddy_intl': 'WB国际', 'kimi': 'Kimi', 'droid': 'Droid', 'glm': 'GLM',
     'deepseek': 'DS', 'openclaw': 'OC', 'muse': 'Muse', 'local': '本地', 'hub': 'Hub',
 }
 _TERMINAL_SUBAGENT_STATUSES = frozenset({
@@ -130,7 +134,7 @@ def is_monitor_readonly_request(request: Request) -> bool:
         return False
 
     # 1) 显式只读请求头
-    header_value = str(request.headers.get(MONITOR_RO_HEADER) or '').strip().lower()
+    header_value = str((request.headers.get(MONITOR_RO_ALT_HEADER) or request.headers.get(MONITOR_RO_HEADER)) or '').strip().lower()
     if header_value in _TRUE_VALUES:
         return True
 
@@ -158,7 +162,7 @@ def is_monitor_readonly_request(request: Request) -> bool:
         return True
 
     # 5) 局域网强制只读环境变量 + 非回环客户端
-    lan_flag = str(os.environ.get('TAILAI_MONITOR_READONLY_LAN') or '').strip().lower()
+    lan_flag = str(os.environ.get('CREWDECK_MONITOR_READONLY_LAN') or os.environ.get('TAILAI_MONITOR_READONLY_LAN') or '').strip().lower()
     if lan_flag in _LAN_TRUE_VALUES:
         client_host = request.client.host if request.client else None
         if not _is_loopback_host(client_host):
@@ -372,7 +376,13 @@ def _thread_model(thread: dict) -> str:
 
 
 def _thread_status(thread: dict) -> str:
-    """推断线程状态：优先显式 status，其次 last_status / inbox_kind。"""
+    """推断线程状态：有效终态可覆盖持久化 done，其余按原优先级回退。"""
+    effective = inbox_core.effective_turn_outcome(thread, thread, now=time.time())
+    if effective['outcome'] == 'interrupted':
+        for key in ('status', 'last_status'):
+            value = str(thread.get(key) or '').strip().lower()
+            if value in ('done', 'completed', 'success', 'succeeded'):
+                return 'interrupted'
     for key in ('status', 'last_status'):
         value = str(thread.get(key) or '').strip()
         if value:
@@ -1036,7 +1046,7 @@ async def build_monitor_snapshot(
             device_locked = str(request.cookies.get(MONITOR_RO_COOKIE) or '') == '1'
         except Exception:
             device_locked = False
-    lan_readonly = str(os.environ.get('TAILAI_MONITOR_READONLY_LAN') or '').strip().lower() \
+    lan_readonly = str(os.environ.get('CREWDECK_MONITOR_READONLY_LAN') or os.environ.get('TAILAI_MONITOR_READONLY_LAN') or '').strip().lower() \
         in _LAN_TRUE_VALUES
 
     # ---- 线程数据源：优先快照函数，回退 db ----
@@ -1048,7 +1058,17 @@ async def build_monitor_snapshot(
             raw_threads = []
     if not raw_threads and db is not None:
         try:
-            raw_threads = _threads_from_raw(db.list_threads_with_last_messages(limit=40))
+            snapshot = db.list_threads_with_last_messages(limit=40)
+            raw_threads = _threads_from_raw(snapshot)
+            # 直接回退 db 时也复用批量末条消息投影派生待办状态，避免副屏把
+            # 持久化 done 的失败/未完成计划或看门狗自动收尾误显示为已完成。
+            if raw_threads and hasattr(db, 'get_setting'):
+                last_messages = snapshot[1] if isinstance(snapshot, tuple) and len(snapshot) > 1 else None
+                try:
+                    inbox_core.decorate(db, raw_threads, last_messages=last_messages)
+                except Exception:
+                    # 派生失败仍保留原始线程元数据，避免副屏整块数据源被降级为空。
+                    pass
         except Exception:
             raw_threads = []
 
@@ -1317,7 +1337,7 @@ async def build_monitor_snapshot(
         done_at = _as_float(row.get('last_done_at'))
         duration_ms = _as_int(row.get('last_duration_ms'))
         running = entry['running'] if entry is not None else _as_bool(row.get('running'))
-        status = str(row.get('last_status') or row.get('status') or '').lower()
+        status = _thread_status(row).lower()
 
         if running:
             ts = started_at or updated_at

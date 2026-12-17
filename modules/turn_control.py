@@ -1,5 +1,6 @@
 """一次运行的追加收件箱。只在运行器所在的事件循环修改，不跨轮转交。"""
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -10,9 +11,10 @@ import tempfile
 import time
 import uuid
 from copy import deepcopy
+from importlib import import_module
 from pathlib import Path
 
-from .config import DATA_DIR
+from .config import DATA_DIR, ENGINE_SPECS
 
 
 TURN_CTX_FILE_ENV = 'TAILAI_TURN_CTX_FILE'
@@ -24,7 +26,9 @@ TURN_CTX_ENV_KEYS = (
     'TAILAI_DEFAULT_SUBAGENT_EFFORT', 'TAILAI_DEFAULT_SUBAGENT_ACCOUNT', 'TAILAI_DEFAULT_SUBAGENT_TIMEOUT',
     'TAILAI_SUBAGENT_STEP_TIMEOUT', 'TAILAI_SUBAGENT_VERIFY_ROUNDS',
     'TAILAI_DELEGATE_REVIEW_ROUNDS', 'TAILAI_DELEGATE_MAX_PARALLEL', 'TAILAI_SUBAGENT_LOCK_WAIT_SEC',
+    'TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY',
 )
+TURN_CTX_ENV_KEYS += tuple('CREWDECK_' + key[7:] for key in TURN_CTX_ENV_KEYS if key.startswith('TAILAI_'))
 
 
 _SUBAGENT_RUN_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
@@ -145,7 +149,7 @@ def _read_linux_proc_cmdline(pid: int) -> str:
 def is_standalone_subagent_pid(pid: int, *, expected_start_ticks: int | None = None,
                                expected_host: str = '', runner_mode: str = '',
                                allow_cmdline_tokens: tuple[str, ...] = (
-                                   'subagent_harness', 'tailai-subagent')) -> bool:
+                                   'subagent_harness', 'crewdeck-subagent', 'tailai-subagent')) -> bool:
     """严格识别本机独立子代理进程，拒绝槽进程、复用 PID 与无关进程。"""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
         return False
@@ -247,7 +251,7 @@ def _pid_matches_start(pid: int, start_ticks: int) -> bool:
 def terminate_subagent_runs_sync(runs: list[dict], *, reason: str = '', grace_seconds: float = 2.0,
                                  signal_dir: Path | None = None,
                                  allow_cmdline_tokens: tuple[str, ...] = (
-                                     'subagent_harness', 'tailai-subagent')) -> int:
+                                     'subagent_harness', 'crewdeck-subagent', 'tailai-subagent')) -> int:
     """先写中止信号再优雅终止，超时后级联杀掉独立子代理进程树。"""
     prepared = [(run, _run_stage_metrics(run)) for run in runs if isinstance(run, dict)]
     for run, _metrics in prepared:
@@ -361,7 +365,7 @@ async def terminate_subagent_runs_async(runs: list[dict], *, reason: str = '', g
 
 def read_turn_context_env(environ=None) -> dict[str, str]:
     env = os.environ if environ is None else environ
-    path = env.get(TURN_CTX_FILE_ENV)
+    path = env.get('CREWDECK_TURN_CTX_FILE') or env.get(TURN_CTX_FILE_ENV)
     if not path:
         return {}
     try:
@@ -373,9 +377,27 @@ def read_turn_context_env(environ=None) -> dict[str, str]:
     return {key: values[key] for key in TURN_CTX_ENV_KEYS if isinstance(values.get(key), str)}
 
 
+def _alt_brand_env_key(key: str) -> str:
+    if key.startswith('TAILAI_'):
+        return 'CREWDECK_' + key[7:]
+    if key.startswith('CREWDECK_'):
+        return 'TAILAI_' + key[9:]
+    return ''
+
+
 def get_turn_env(key, default='', environ=None) -> str:
     env = os.environ if environ is None else environ
-    return read_turn_context_env(env).get(key, env.get(key, default))
+    ctx = read_turn_context_env(env)
+    if key in ctx:
+        return ctx[key]
+    alt = _alt_brand_env_key(str(key))
+    if alt and alt in ctx:
+        return ctx[alt]
+    if key in env:
+        return env[key]
+    if alt and alt in env:
+        return env[alt]
+    return default
 
 
 def apply_turn_context_to_env(environ=None) -> dict[str, str]:
@@ -394,17 +416,30 @@ def adapter_for(engine):
     # 停止按钮走 stop_event + 进程回收，不冒充支持原生插话的常驻适配器。
     if isinstance(engine, str) and engine.startswith('ext:'):
         return 'one-shot'
-    # deepseek 走 dsh 官方 ACP 常驻适配器，其余保持历史映射。
-    return {'codex': 'app-server', 'agy': 'agy-acp', 'pi': 'pi-rpc', 'deepseek': 'dsh-acp'}.get(engine, 'one-shot')
+    return ENGINE_SPECS.get(engine, {}).get('runtime_adapter', 'one-shot')
 
 
 async def close_cli_pools():
-    """关闭三种常驻适配器的空闲连接，让在跑轮次继续完成。"""
-    from .agy_acp_server import close_agy_pool
-    from .codex_server import close_codex_pool
-    from .pi_rpc_server import close_pi_pool
+    """并发关闭各常驻适配器的空闲连接，让在跑轮次继续完成。"""
+    async def _close_pool(module_name, function_name):
+        # 延迟导入并单独收集异常，确保某个适配器缺失时不阻断其余连接池关闭。
+        try:
+            module = import_module(f'.{module_name}', __package__)
+            await getattr(module, function_name)()
+        except Exception as exc:
+            return exc
 
-    results = await asyncio.gather(close_codex_pool(), close_agy_pool(), close_pi_pool(), return_exceptions=True)
+    pools = (
+        ('codex_server', 'close_codex_pool'),
+        ('agy_acp_server', 'close_agy_pool'),
+        ('pi_rpc_server', 'close_pi_pool'),
+        ('kimi_acp_server', 'close_kimi_pool'),
+        ('dsh_acp_server', 'close_dsh_pool'),
+    )
+    results = await asyncio.gather(
+        *(_close_pool(module_name, function_name) for module_name, function_name in pools),
+        return_exceptions=True,
+    )
     for result in results:
         if isinstance(result, BaseException):
             raise result
@@ -434,6 +469,8 @@ class TurnControl:
         self.closed = False
         self._pending_question = None
         self._question_future = None
+        self._pending_requests = {}
+        self._native_tasks = set()
 
     @property
     def pending_question(self):
@@ -445,6 +482,33 @@ class TurnControl:
         """当前是否存在尚未解析的实时提问。"""
         return bool(self._pending_question is not None and self._question_future is not None
                     and not self._question_future.done())
+
+    @property
+    def awaiting_permission(self):
+        """当前是否存在尚未返回的权限审批反向请求。"""
+        return self._pending_requests.get('session/request_permission', 0) > 0
+
+    @property
+    def has_pending_requests(self):
+        """当前是否存在尚未返回的引擎反向请求。"""
+        return any(count > 0 for count in self._pending_requests.values())
+
+    @property
+    def native_tasks(self):
+        """返回正在调度的原生追加入口任务，供回合循环等待移交。"""
+        return tuple(self._native_tasks)
+
+    def begin_request(self, method):
+        """登记引擎反向请求，避免等待审批时误报插队成功。"""
+        self._pending_requests[method] = self._pending_requests.get(method, 0) + 1
+
+    def end_request(self, method):
+        """解除反向请求登记，计数不能低于零。"""
+        count = self._pending_requests.get(method, 0)
+        if count <= 1:
+            self._pending_requests.pop(method, None)
+        else:
+            self._pending_requests[method] = count - 1
 
     def open_question(self, payload: dict) -> asyncio.Future:
         """挂起一个实时提问，并返回等待引擎应答的 Future。"""
@@ -545,12 +609,32 @@ class TurnControl:
         keys, self.waiting = self.waiting, []
         return [self.items[k] for k in keys]
 
+    async def _run_native(self, item, awaitable):
+        """消费异步 steer 的结果，同步或异步异常都回执为失败。"""
+        try:
+            await awaitable
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.resolve(item, str(exc))
+
+    def _native_done(self, task):
+        """回收任务并检索任何漏网异常，避免事件循环打印未处理告警。"""
+        self._native_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
     def flush_native(self):
         for item in self.take():
             try:
-                self.send_native(item)
+                value = self.send_native(item)
             except Exception as exc:
                 self.resolve(item, str(exc))
+                continue
+            if inspect.isawaitable(value):
+                task = asyncio.ensure_future(self._run_native(item, value))
+                self._native_tasks.add(task)
+                task.add_done_callback(self._native_done)
 
     def resolve(self, item, error=None):
         if item['status'] == 'waiting':
@@ -558,12 +642,19 @@ class TurnControl:
             if error is not None:
                 item['error'] = error or '引擎拒绝追加'
             self.changed()
+        elif error is not None and item['status'] == 'accepted':
+            # 移交确认后仍可能收到该 prompt 的延迟拒绝，必须把已接受回执改成失败。
+            item.update(status='failed', error=error or '引擎拒绝追加')
+            self.changed()
 
     def close(self, reason='当前轮已结束，引擎未确认追加'):
         self.closed = True
         self.cancel_pending_question(reason)
         self.send_native = None
         self.waiting.clear()
+        for task in list(self._native_tasks):
+            if not task.done():
+                task.cancel()
         changed = False
         for item in self.items.values():
             if item['status'] == 'waiting':

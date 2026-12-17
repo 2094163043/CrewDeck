@@ -22,10 +22,19 @@ def git(work, *args, data=None, index=None):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True).stdout
 
 
+def is_git_workspace(work) -> bool:
+    """仅通过目录标记判断 Git 工作区，不启动 Git 子进程。"""
+    try:
+        work = Path(work).resolve(strict=True)
+        return any((p / '.git').exists() for p in (work, *work.parents))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def identity(work):
     work = Path(work).resolve(strict=True)
     # 非 Git 目录直接失败，避免每次发送都启动 git 子进程。
-    if not any((p / '.git').exists() for p in (work, *work.parents)):
+    if not is_git_workspace(work):
         raise ValueError('非 Git 工作区')
     root, git_dir, head = git(work, 'rev-parse', '--show-toplevel', '--absolute-git-dir', 'HEAD').decode().splitlines()
     work.relative_to(root)

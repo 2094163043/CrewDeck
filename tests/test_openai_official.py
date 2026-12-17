@@ -19,7 +19,7 @@ def test_official_channel(tmp_path, monkeypatch):
         return [cp.build_dynamic_engine_spec(p) for p in cp.list_custom_providers(db)]
     monkeypatch.setattr(runner, 'inspect_engines_status', specs)
     client = TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                        headers={'X-Real-IP': "100." + "64.0.9"})
+                        headers={'X-Real-IP': '100.64.0.0'})
     calls = []
     secret = 'test-only-official-credential'
     def upstream(req):
@@ -140,7 +140,7 @@ def test_provider_presets_registry():
     assert isinstance(cp.PROVIDER_PRESETS, tuple)
     ids = [p['id'] for p in cp.PROVIDER_PRESETS]
     assert ids == ['openai_official', 'deepseek', 'openrouter', 'moonshot', 'glm_cn', 'glm_intl',
-                   'kimi_coding', 'air_outer', 'anthropic_official', 'one_api']
+                   'kimi_coding', 'custom_usage', 'anthropic_official', 'one_api']
     fields = {'id', 'name', 'protocol', 'base_url', 'default_exit', 'remote_quota_preset', 'suggested_cli', 'hint'}
     assert all(fields <= set(p) and all(p[f] for f in fields - {'base_url', 'remote_quota_preset'})
                for p in cp.PROVIDER_PRESETS)
@@ -148,7 +148,9 @@ def test_provider_presets_registry():
     assert by_id['glm_cn']['base_url'] == 'https://open.bigmodel.cn/api/anthropic'
     assert by_id['glm_intl']['base_url'] == 'https://api.z.ai/api/anthropic'
     assert by_id['kimi_coding']['base_url'] == 'https://api.kimi.com/coding'
-    assert by_id['air_outer']['base_url'] == 'https://co.air-outer.com/v1'
+    assert by_id['custom_usage']['base_url'] == ''
+    assert by_id['custom_usage']['remote_quota_preset'] == 'usage_summary'
+    assert all(p['default_exit'] == 'direct' for p in cp.PROVIDER_PRESETS)
     assert by_id['one_api']['remote_quota_preset'] == 'openai_billing'
     # OpenAI 协议预设只能建议 Codex/Pi，Claude Code 仅支持 Anthropic 协议。
     assert all(p['suggested_cli'] in ('codex', 'pi') for p in cp.PROVIDER_PRESETS if p['protocol'] == 'openai')
@@ -173,7 +175,7 @@ def test_custom_provider_remote_quota_and_model_metadata(tmp_path, monkeypatch):
     # 未传参数时保留已有远端额度与元数据。
     kept = cp.upsert_custom_provider(db, '测试中转', 'https://relay.example.com/v1', '', provider_id='relay')
     assert kept['remote_quota']['preset'] == 'openai_billing' and kept['model_metadata'] == metadata
-    # 显式禁用必须保留，用于压过 Air Outer 的默认自动识别。
+    # 显式禁用必须保留，用于压过任何默认自动识别。
     disabled = cp.upsert_custom_provider(db, '测试中转', 'https://relay.example.com/v1', '', provider_id='relay',
                                          remote_quota={'enabled': False})
     assert disabled['remote_quota'] == {'enabled': False} and disabled['model_metadata'] == metadata
@@ -206,12 +208,12 @@ def test_official_remote_quota_save_keep_and_clear(tmp_path, monkeypatch):
     assert 'remote_quota' not in official
 
     # 显式配置经规范化后保存，生效描述不再标记为自动识别。
-    configure(remote_quota={'enabled': True, 'preset': 'air_outer'})
+    configure(remote_quota={'enabled': True, 'preset': 'usage_summary'})
     official = cp.official_provider(db)
     config = official['remote_quota_config']
-    assert config['enabled'] is True and config['preset'] == 'air_outer'
+    assert config['enabled'] is True and config['preset'] == 'usage_summary'
     assert official['remote_quota_effective'] == {
-        'enabled': True, 'auto': False, 'preset': 'air_outer', 'label': 'Air Outer'}
+        'enabled': True, 'auto': False, 'preset': 'usage_summary', 'label': '自定义用量汇总'}
     listed, = cp.list_custom_providers(db)
     assert listed['id'] == cp.OFFICIAL_ID
     assert listed['remote_quota_config'] == config
@@ -220,7 +222,7 @@ def test_official_remote_quota_save_keep_and_clear(tmp_path, monkeypatch):
 
     # 未传 remote_quota 时必须保留已有配置。
     configure()
-    assert cp.official_provider(db)['remote_quota_config']['preset'] == 'air_outer'
+    assert cp.official_provider(db)['remote_quota_config']['preset'] == 'usage_summary'
     assert cp.official_provider(db)['remote_quota_effective']['enabled'] is True
 
     # 显式传 None 表示清除配置。
@@ -230,20 +232,20 @@ def test_official_remote_quota_save_keep_and_clear(tmp_path, monkeypatch):
     assert 'remote_quota' not in db.get_setting(cp.OFFICIAL_SETTING)
 
 
-def test_list_custom_providers_remote_quota_effective_air_outer(tmp_path, monkeypatch):
+def test_list_custom_providers_remote_quota_effective_without_private_defaults(tmp_path, monkeypatch):
     # 域名离线解析，避免用例依赖真实 DNS。
     monkeypatch.setattr(cp.socket, 'getaddrinfo', lambda *args, **kwargs: [])
     db = HubDatabase(tmp_path / 'test.db')
-    saved = cp.upsert_custom_provider(db, 'Air Outer 渠道', 'https://co.air-outer.com/v1',
-                                      'test-only-air-outer-key', provider_id='air_outer_auto')
-    # 未保存显式配置时，按 base_url 自动识别为 Air Outer。
+    saved = cp.upsert_custom_provider(db, '自定义额度渠道', 'https://relay.example.com/v1',
+                                      'test-only-relay-key', provider_id='relay_auto')
+    # 开源默认不按私域或固定供应商域名自动识别额度服务。
     assert saved['remote_quota_config'] is None
     assert saved['remote_quota_effective'] == {
-        'enabled': True, 'auto': True, 'preset': 'air_outer', 'label': 'Air Outer'}
+        'enabled': False, 'auto': False, 'preset': '', 'label': ''}
     assert 'remote_quota' not in saved
 
-    # 显式禁用必须保留，用于压过 Air Outer 的自动识别。
-    cp.upsert_custom_provider(db, 'Air Outer 渠道', 'https://co.air-outer.com/v1', '', provider_id='air_outer_auto',
+    # 显式禁用必须保留。
+    cp.upsert_custom_provider(db, '自定义额度渠道', 'https://relay.example.com/v1', '', provider_id='relay_auto',
                               remote_quota={'enabled': False})
     listed, = cp.list_custom_providers(db)
     assert listed['remote_quota_config'] == {'enabled': False}
@@ -295,13 +297,13 @@ def test_trusted_local_gateway_dynamic_extension(monkeypatch):
 
         registered = cp.set_trusted_local_gateway_urls([
             'http://127.0.0.1:39090', '127.0.0.1:39091/v1', 'http://127.0.0.1:18788',
-            'http://localhost:39092', 'http://[::1]:39093', 'https://127.0.0.1:39094', 'http://10.0.0.1:39095'])
+            'http://localhost:39092', 'http://[::1]:39093', 'https://127.0.0.1:39094', 'http://10.0.0.1:39095'])  # privacy-audit: ignore
         assert registered == ('127.0.0.1:39090', '127.0.0.1:39091')
         assert cp.is_trusted_local_gateway_url('http://127.0.0.1:39090/v1')
         assert cp.validate_public_base_url('http://127.0.0.1:39091/v1') == 'http://127.0.0.1:39091/v1'
         for url in ('http://127.0.0.1:18788', 'http://localhost:39090', 'http://[::1]:39090',
                     'http://127.0.0.1:39090/admin', 'http://127.0.0.1:39090?redirect=1',
-                    'ignored@127.0.0.1:39090', 'http://10.0.0.1:39090', 'http://127.0.0.1:22'):
+                    'ignored@127.0.0.1:39090', 'http://10.0.0.1:39090', 'http://127.0.0.1:22'):  # privacy-audit: ignore
             assert not cp.is_trusted_local_gateway_url(url)
 
         # 环境变量支持逗号/空白分隔，敏感管理端口仍被排除。

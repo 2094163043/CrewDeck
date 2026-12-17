@@ -399,7 +399,7 @@ def test_workbuddy_remote_false_clears_local_same_day_claim(wb_sandbox, monkeypa
               today_checked_in=True, daily_credit=100)
     mgr.save_state(st, 'default')
 
-    async def fake_post(url, *, headers, timeout):
+    async def fake_post(url, *, headers, timeout, account_id=None):
         return httpx.Response(200, json={'code': 0, 'data': {
             'active': True, 'today_checked_in': False, 'today_credit': 0}})
 
@@ -416,7 +416,7 @@ def test_workbuddy_remote_false_clears_local_same_day_claim(wb_sandbox, monkeypa
 def test_workbuddy_remote_failure_exposed_and_not_cached(wb_sandbox, monkeypatch):
     mgr = WorkBuddyCheckinManager(wb_sandbox.db, LocalExitProxyRouter(port=0))
 
-    async def broken_post(url, *, headers, timeout):
+    async def broken_post(url, *, headers, timeout, account_id=None):
         raise httpx.ConnectError('模拟远端不可达')
 
     monkeypatch.setattr(mgr, '_post_checkin', broken_post)

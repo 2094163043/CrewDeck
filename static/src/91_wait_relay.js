@@ -24,11 +24,99 @@ function initWaitRelay() {
   // 停靠宿主识别：横条固定停靠在输入框正上方（紧贴 #queueTray）。
   const DOCK_HOST_ID = 'waitRelayTray';
   const DOCK_HOST_CLASS = 'wr-tray-host';
+  // 与主输入框保持同一上限：最多 8 个附件，单个队列合计不超过 8 MiB。
+  const MAX_ATTACHMENTS = 8;
+  const MAX_ATTACH_BYTES = 8 * 1024 * 1024;
+
+  // 执行模式只接受接力后端约定的三种值；旧值或未知值交由调用方回退默认模式。
+  const PERMISSION_MODES = [
+    { value: 'auto', label: '读写执行', hint: '当前主模型直接读写工作区并执行命令' },
+    { value: 'plan', label: '只读规划', hint: '仅分析与输出方案，所有写入操作与子代理均锁定只读' },
+    { value: 'delegate', label: '主审子做', hint: '主对话负责方案与只读审查，编码与验证委派给默认执行子代理' },
+  ];
+  function normalizePermissionMode(value) {
+    const mode = String(value == null ? '' : value).trim();
+    return PERMISSION_MODES.some((item) => item.value === mode) ? mode : '';
+  }
+  function permissionModeLabel(value) {
+    const found = PERMISSION_MODES.find((item) => item.value === normalizePermissionMode(value));
+    return found ? found.label : '';
+  }
+
+  // 读取文件并返回纯 Base64；优先 FileReader，测试桩或旧环境缺少时降级读取。
+  async function readFileAsBase64(file) {
+    const name = String(file && file.name || '附件');
+    const Reader = typeof FileReader === 'function' ? FileReader
+      : (typeof window !== 'undefined' && typeof window.FileReader === 'function' ? window.FileReader : null);
+    if (Reader && typeof Reader.prototype.readAsDataURL === 'function') {
+      let data;
+      try {
+        data = await new Promise((resolve, reject) => {
+          const reader = new Reader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(new Error('无法读取附件：' + name));
+          reader.onabort = () => reject(new Error('附件读取已取消：' + name));
+          try { reader.readAsDataURL(file); } catch (_) { reject(new Error('无法读取附件：' + name)); }
+        });
+      } catch (_) {
+        // FileReader 不可用时仍可通过 arrayBuffer/text 降级提交。
+        data = null;
+      }
+      const text = typeof data === 'string' ? data : '';
+      const comma = text.indexOf(',');
+      const encoded = comma >= 0 && /^data:[^,]*;base64$/i.test(text.slice(0, comma))
+        ? text.slice(comma + 1) : text;
+      if (encoded) return encoded;
+    }
+    const bytes = file && typeof file.arrayBuffer === 'function'
+      ? new Uint8Array(await file.arrayBuffer())
+      : (typeof TextEncoder === 'function'
+        ? new TextEncoder().encode(String(file && file.text ? await file.text() : file || ''))
+        : Uint8Array.from(unescape(encodeURIComponent(String(file && file.text ? await file.text() : file || ''))), (ch) => ch.charCodeAt(0)));
+    return bytesToBase64(bytes);
+  }
+
+  // 纯 JavaScript Base64 编码，避免沙箱或旧浏览器缺少 Buffer/btoa 时无法提交附件。
+  function bytesToBase64(bytes) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += alphabet[a >> 2] + alphabet[((a & 3) << 4) | (b >> 4)]
+        + (i + 1 < bytes.length ? alphabet[((b & 15) << 2) | (c >> 6)] : '=')
+        + (i + 2 < bytes.length ? alphabet[c & 63] : '=');
+    }
+    return out;
+  }
+
+  function isImageFile(name, mime) {
+    return /^image\//i.test(String(mime || '')) || /\.(?:png|jpe?g|webp|gif)$/i.test(String(name || ''));
+  }
+
+  // 与正常对话一致的既有附件预览地址；逐段编码并拒绝协议或路径穿越。
+  function existingAttachmentPreviewUrl(threadId, relPath) {
+    const tid = String(threadId == null ? '' : threadId).trim();
+    const rel = String(relPath == null ? '' : relPath).trim();
+    if (!tid || !rel || rel.startsWith('/') || rel.startsWith('\\') || rel.split(/[\\/]/).some((part) => part === '..' || part === '.')) return '';
+    return '/api/threads/' + encodeURIComponent(tid) + '/uploads/'
+      + rel.split(/[\\/]/).map(encodeURIComponent).join('/');
+  }
+
+  function attachmentTotalBytes(list) {
+    return list.reduce((total, item) => total + (Math.max(0, Number(item && item.size) || 0)), 0);
+  }
 
   // 单色线性铃铛小标：禁用彩色 Emoji，颜色跟随文本（主题变量）。
   const BELL_SVG = '<svg class="wr-bell" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
     + 'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
     + '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
+  // 单色线性文件小标：替代无头 Linux 可能缺字形的 Unicode 附件图标。
+  const FILE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+    + 'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+    + '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>'
+    + '<path d="M14 2v6h6"/></svg>';
 
   // 中文输入法选词期间的按键一律放行，避免回车/Escape 误触提交或关闭。
   function isComposing(event) {
@@ -149,7 +237,7 @@ function initWaitRelay() {
 
   // 所有颜色/阴影均取自 app.css 双主题变量（--bg/--surface/--surface-soft/--line/--line-strong/
   // --ink/--ink-2/--ink-3/--accent/--accent-soft/--ok/--warn/--err 与四级阴影），无任何硬编码色值；
-  // 全部动效仅使用 transform/opacity 纯 GPU 合成层，无毛玻璃效果。
+  // 全部动效仅使用 transform/opacity 纯 GPU 合成层，无 backdrop-filter 毛玻璃。
   function ensureStyles() {
     if (typeof document.getElementById !== 'function' || typeof document.createElement !== 'function') return;
     if (document.getElementById(STYLE_ID)) return;
@@ -171,6 +259,7 @@ function initWaitRelay() {
 .wr-wait-banner.is-collapsed{padding:8px 12px;margin-bottom:8px}
 .wr-wait-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
 .wr-wait-pill{display:inline-flex;align-items:center;gap:6px;flex:none;padding:4px 9px;border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:999px;background:color-mix(in srgb,var(--accent) 9%,var(--surface));color:var(--accent);font-size:11px;font-weight:650;line-height:1}
+.wr-wait-att{display:inline-flex;align-items:center;gap:5px;flex:none;padding:4px 9px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-2);font-size:11px;font-weight:600;line-height:1;white-space:nowrap}
 .wr-wait-dot{width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:var(--accent);animation:wr-pulse 1.8s ease-in-out infinite}
 .wr-wait-banner.is-blocked .wr-wait-dot{background:var(--warn)}
 .wr-wait-banner.is-blocked .wr-wait-pill{border-color:color-mix(in srgb,var(--warn) 30%,var(--line));background:color-mix(in srgb,var(--warn) 10%,var(--surface));color:var(--warn)}
@@ -215,6 +304,13 @@ function initWaitRelay() {
 .wr-modal-close:active{transform:scale(.92)}
 .wr-modal-body{flex:1 1 auto;min-height:0;max-width:100%;padding:12px 16px;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
 .wr-field{margin:0 0 14px;min-width:0;max-width:100%}
+.wr-field-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;margin:0 0 7px}
+.wr-field-head>.wr-field-label{flex:0 1 auto;min-width:0;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wr-quick-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:30px;max-width:64%;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-2);font-family:inherit;font-size:11px;font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;transition:transform .12s ease}
+.wr-quick-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}
+.wr-quick-btn:active:not(:disabled){transform:scale(.97)}
+.wr-quick-btn.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.wr-quick-btn:disabled{cursor:not-allowed;opacity:.55}
 .wr-field-label{display:block;margin:0 0 7px;color:var(--ink-2);font-size:12px;font-weight:650;line-height:1.4}
 .wr-field-hint{margin:6px 0 0;color:var(--ink-3);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 /* 搜索框：输入 + 一键清空（×） */
@@ -255,11 +351,32 @@ function initWaitRelay() {
 .wr-prompt{display:block;width:100%;min-width:0;min-height:96px;max-height:220px;margin:0;padding:9px 11px;border:1px solid var(--line);border-radius:10px;outline:0;background:var(--surface-soft);color:var(--ink);font-family:inherit;font-size:13px;line-height:1.55;resize:vertical;overflow-wrap:anywhere}
 .wr-prompt::placeholder{color:var(--ink-3);opacity:1}
 .wr-prompt:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+/* 接力附件：沿用主输入框 soft-btn 芯片视觉，支持自然换行与图片缩略图。 */
+.wr-att-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin:7px 0 0}
+.wr-att-add{min-height:36px;padding:6px 11px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12px;font-weight:600;line-height:1.3;cursor:pointer}
+.wr-att-add:hover{border-color:var(--line-strong);color:var(--ink)}
+.wr-att-hint{min-width:0;color:var(--ink-3);font-size:11px;line-height:1.5}
+.wr-att-input{display:none}
+.wr-att-list{display:flex;flex-wrap:wrap;gap:6px;min-width:0;margin:7px 0 0}
+.wr-att-list:empty{display:none}
+.wr-att-chip{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;padding:4px 6px 4px 4px;border:1px solid var(--line);border-radius:12px;background:var(--surface-soft);color:var(--ink-2);font-family:inherit;font-size:12px;line-height:1.3}
+.wr-att-thumb{display:block;flex:none;width:30px;height:30px;border-radius:8px;object-fit:cover;background:var(--surface)}
+.wr-att-ico{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--ink-3)}
+.wr-att-ico svg{width:14px;height:14px;display:block}
+.wr-att-name{display:block;min-width:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wr-att-remove{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink-3);font-family:inherit;font-size:16px;line-height:1;cursor:pointer}
+.wr-att-remove:hover{background:var(--surface);color:var(--err)}
+.wr-field.is-dragover .wr-prompt,.wr-field.is-dragover .wr-att-list{border-color:var(--accent);background:var(--accent-soft)}
+@media (max-width:480px){.wr-att-name{max-width:52vw}.wr-att-hint{flex-basis:100%}}
+@media (pointer:coarse){.wr-att-add,.wr-att-remove{min-height:44px}.wr-att-remove{width:36px}}
 .wr-seg{display:flex;flex-wrap:wrap;gap:8px;min-width:0}
 .wr-seg-btn{display:inline-flex;align-items:center;gap:6px;min-height:40px;max-width:100%;padding:7px 12px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;cursor:pointer;white-space:nowrap;transition:transform .12s ease}
 .wr-seg-btn:hover:not(:disabled){border-color:var(--line-strong)}
 .wr-seg-btn:active:not(:disabled){transform:scale(.97)}
 .wr-seg-btn.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+/* 执行模式固定三等分：桌面与 320px 窄屏均保持单行，说明文字自然换行。 */
+.wr-permission-seg{flex-wrap:nowrap}
+.wr-permission-seg .wr-seg-btn{flex:1 1 0;min-width:0;padding-left:6px;padding-right:6px;text-align:center}
 /* 开关：滑块位移走 transform 纯 GPU 过渡 */
 .wr-switch-row{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:40px;margin:0;padding:7px 11px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;font-weight:550;line-height:1.4;text-align:left;cursor:pointer}
 .wr-switch-row[aria-checked="true"]{border-color:color-mix(in srgb,var(--accent) 40%,var(--line));background:var(--accent-soft)}
@@ -318,6 +435,9 @@ function initWaitRelay() {
 .wr-wait-model-compact{display:none}
 .wr-wait-banner.is-collapsed .wr-wait-model-full{display:none}
 .wr-wait-banner.is-collapsed .wr-wait-model-compact{display:inline}
+/* 执行模式是与模型并列的轻量胶囊，不引入额外强调色。 */
+.wr-wait-mode{display:inline-flex;align-items:center;flex:none;max-width:100%;padding:3px 8px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-3);font-size:10.5px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wr-wait-mode.is-only{margin-left:auto}
 /* ===== 纯 GPU 关键帧：仅 opacity/transform，可独立合成，无重排重绘 ===== */
 @keyframes wr-fade-in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 @keyframes wrModelIn{from{opacity:0;transform:translateY(-4px) scale(.99)}to{opacity:1;transform:none}}
@@ -334,15 +454,17 @@ function initWaitRelay() {
   .wr-modal-foot{padding:10px 14px;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
   .wr-modal-foot .wr-btn{flex:1 1 auto;min-width:0}
   .wr-filter,.wr-prompt,.wr-num{font-size:16px}
+  .wr-field-head{gap:6px}
+  .wr-quick-btn{min-height:36px;max-width:62%;padding-left:8px;padding-right:8px}
   .wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:42px}
   .wr-wait-actions .wr-btn{flex:1 1 auto;min-width:0}
   .wr-wait-title{font-size:12px}
   .wr-cand-name{max-width:60%}
 }
-@media (pointer:coarse){.wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:44px}}
+@media (pointer:coarse){.wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:44px}.wr-quick-btn{min-height:40px}}
 /* 减少动态效果：关闭全部过渡与动画，状态变化仍以文字与颜色明确表达。 */
 @media (prefers-reduced-motion:reduce){
-  .wr-wait-banner,.wr-wait-body,.wr-wait-dot,.wr-modal-mask,.wr-modal,.wr-btn,.wr-seg-btn,.wr-cand,.wr-cand-check span,.wr-switch,.wr-switch::after,.wr-pill-btn,.wr-wait-toggle,.wr-modal-close,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-arrow,.wr-model-panel{transition:none!important;animation:none!important}
+  .wr-wait-banner,.wr-wait-body,.wr-wait-dot,.wr-modal-mask,.wr-modal,.wr-btn,.wr-seg-btn,.wr-quick-btn,.wr-cand,.wr-cand-check span,.wr-switch,.wr-switch::after,.wr-pill-btn,.wr-wait-toggle,.wr-modal-close,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-arrow,.wr-model-panel{transition:none!important;animation:none!important}
 }
 `;
     const host = document.head || document.documentElement;
@@ -381,6 +503,9 @@ function initWaitRelay() {
       autoAccept: raw.auto_accept_recommended === true,
       handoffMode: raw.handoff_mode == null ? '' : String(raw.handoff_mode),
       promptPreview: String(raw.prompt_preview || raw.prompt || ''),
+      attachments: Array.isArray(raw.attachments) ? raw.attachments.slice() : [],
+      attachmentCount: Math.max(0, Number(raw.attachment_count) || 0)
+        || (Array.isArray(raw.attachments) ? raw.attachments.length : 0),
     };
   }
 
@@ -429,6 +554,9 @@ function initWaitRelay() {
       handoff_mode: relay.handoff_mode == null ? '' : String(relay.handoff_mode),
       status: status === 'blocked' ? 'blocked' : 'waiting',
       prompt_preview: String(relay.prompt_preview || relay.prompt || ''),
+      attachments: Array.isArray(relay.attachments) ? relay.attachments.slice() : [],
+      attachment_count: Math.max(0, Number(relay.attachment_count) || 0)
+        || (Array.isArray(relay.attachments) ? relay.attachments.length : 0),
     };
   }
 
@@ -470,8 +598,8 @@ function initWaitRelay() {
       const prefEntry = findThreadById(stateObj, returnedId);
       const prefActive = stateObj.activeThread;
       const prefTargets = [prefEntry, prefActive && String(prefActive.id) === returnedId ? prefActive : null].filter(Boolean);
-      ['preferred_engine', 'preferred_model', 'preferred_effort', 'preferred_account_mode', 'preferred_account']
-        .forEach((key) => {
+      ['preferred_engine', 'preferred_model', 'preferred_effort', 'preferred_account_mode', 'preferred_account',
+        'permission_mode', 'subagent_override'].forEach((key) => {
           if (returnedTarget[key] != null && String(returnedTarget[key]) !== '') {
             prefTargets.forEach((target) => { target[key] = returnedTarget[key]; });
           }
@@ -644,6 +772,7 @@ function initWaitRelay() {
     ensureStyles();
 
     const threadId = String((thread && (thread.id ?? thread.thread_id)) || '');
+    const permissionMode = normalizePermissionMode(thread && thread.permission_mode);
     const relayId = info.relayId;
     let banner = existing;
     if (!banner) {
@@ -667,8 +796,11 @@ function initWaitRelay() {
     // 内容签名：数据与折叠态均无变化时跳过重建，避免心跳刷新打断按钮交互。
     // 纳入归一化后的完整模型选择，preferred_* 与 engine/model/reasoning_effort 别名变更都能立即刷新。
     const signature = JSON.stringify([
-      relayId, info.status, info.ids, info.promptPreview, collapsed,
+      // 同时纳入归一化后的执行模式，保存偏好后无需其他字段变化也能即时刷新。
+      relayId, info.status, info.ids, info.promptPreview, collapsed, permissionMode,
       Array.from(info.completed), Array.from(info.failed), statusList,
+      info.attachments.map((item) => [item && (item.rel_path || ''), item && (item.name || '')]),
+      info.attachmentCount,
       readThreadModelChoice(thread),
     ]);
     if (banner.__wrSignature === signature) return true;
@@ -704,6 +836,12 @@ function initWaitRelay() {
 
     const countEl = makeElement('span', 'wr-wait-count', '已完成 ' + doneCount + ' / ' + info.ids.length);
     head.appendChild(countEl);
+    // 有附件时在头部显示紧凑数量胶囊，折叠态同样可见。
+    if (info.attachmentCount > 0) {
+      const attPill = makeElement('span', 'wr-wait-att', '附件 ' + info.attachmentCount);
+      attPill.setAttribute('title', info.attachments.map((item) => item && item.name).filter(Boolean).join('、'));
+      head.appendChild(attPill);
+    }
     const modelText = formatModelSummary(thread, hk);
     if (modelText) {
       const modelPill = makeElement('span', 'wr-wait-model');
@@ -713,6 +851,13 @@ function initWaitRelay() {
       modelPill.appendChild(full);
       modelPill.appendChild(compact);
       head.appendChild(modelPill);
+    }
+    if (permissionMode) {
+      const modePill = makeElement('span', 'wr-wait-mode' + (modelText ? '' : ' is-only'),
+        permissionModeLabel(permissionMode));
+      modePill.setAttribute('data-wr-permission-mode', permissionMode);
+      modePill.setAttribute('aria-label', '执行模式：' + permissionModeLabel(permissionMode));
+      head.appendChild(modePill);
     }
     const toggleBtn = makeElement('button', 'wr-wait-toggle', collapsed ? '展开' : '折叠');
     toggleBtn.type = 'button';
@@ -873,7 +1018,8 @@ function initWaitRelay() {
   function closeModalById(id) {
     if (typeof document.getElementById !== 'function') return;
     const el = document.getElementById(id);
-    if (el && typeof el.remove === 'function') el.remove();
+    if (el && typeof el.__wrClose === 'function') el.__wrClose();
+    else if (el && typeof el.remove === 'function') el.remove();
   }
 
   // 分段按钮组：受控渲染，选中态与说明文案同步更新。
@@ -881,10 +1027,12 @@ function initWaitRelay() {
     let current = String(initial);
     function paint() {
       container.replaceChildren();
+      container.setAttribute('role', 'group');
       options.forEach((opt) => {
         const btn = makeElement('button', 'wr-seg-btn');
         btn.type = 'button';
         btn.setAttribute('data-' + dataAttr, opt.value);
+        btn.setAttribute('aria-pressed', opt.value === current ? 'true' : 'false');
         btn.textContent = opt.label;
         if (opt.value === current) btn.classList.add('is-selected');
         btn.addEventListener('click', () => {
@@ -897,11 +1045,18 @@ function initWaitRelay() {
         });
         container.appendChild(btn);
       });
+      const chosen = options.find((opt) => opt.value === current);
+      if (hintEl) hintEl.textContent = chosen ? (chosen.hint || '') : '';
     }
-    const chosen = options.find((opt) => opt.value === current);
-    if (hintEl) hintEl.textContent = chosen ? (chosen.hint || '') : '';
     paint();
-    return { get: () => current };
+    return {
+      get: () => current,
+      // 异步继承只更新受控选中态，不触发用户切换回调。
+      set(next) {
+        current = String(next);
+        paint();
+      },
+    };
   }
 
   // 弹窗内隔离的模型草稿：所有查询/选择只改闭包变量，不触碰全局模型或活动账号。
@@ -1062,6 +1217,25 @@ function initWaitRelay() {
       return btn;
     }
     function paintPanel() {
+      // 重建前记住模型列表、弹窗正文的阅读位置，以及面板内按钮的稳定身份。
+      const prevList = inner.querySelector('.wr-model-list');
+      const prevListScrollTop = prevList ? prevList.scrollTop : null;
+      const modalBody = typeof host.closest === 'function' ? host.closest('.wr-modal-body') : null;
+      const prevModalScrollTop = modalBody ? modalBody.scrollTop : null;
+      const activeElement = document.activeElement;
+      const focusAttrs = activeElement && inner.contains(activeElement)
+        ? ['data-wr-engine', 'data-wr-effort', 'data-wr-account', 'data-wr-account-action',
+          'data-wr-model', 'data-wr-model-group']
+          .filter((name) => activeElement.hasAttribute(name))
+          .map((name) => ({ name, value: activeElement.getAttribute(name) }))
+        : [];
+      const focusSearch = !!(activeElement && inner.contains(activeElement)
+        && activeElement.classList.contains('wr-model-search'));
+      const restoreScroll = () => {
+        const nextList = inner.querySelector('.wr-model-list');
+        if (nextList && prevListScrollTop != null) nextList.scrollTop = prevListScrollTop;
+        if (modalBody && prevModalScrollTop != null) modalBody.scrollTop = prevModalScrollTop;
+      };
       inner.replaceChildren();
       const ordered = engines.slice().sort((a, b) => Number(b.logged_in === true) - Number(a.logged_in === true));
       // 当前引擎即便未登录也必须保底可见。
@@ -1173,6 +1347,18 @@ function initWaitRelay() {
         inner.appendChild(row);
       }
       if (!engines.length) inner.appendChild(makeElement('div', 'wr-model-empty', '未提供模型目录，将继承默认执行模型。'));
+      restoreScroll();
+      // 先恢复滚动，再无滚动地聚焦；旧浏览器忽略选项时再次兜底恢复位置。
+      let focusTarget = focusSearch ? inner.querySelector('.wr-model-search') : null;
+      if (!focusTarget && focusAttrs.length) {
+        focusTarget = Array.from(inner.querySelectorAll('button')).find((button) =>
+          focusAttrs.every((attr) => button.getAttribute(attr.name) === attr.value)) || null;
+      }
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        try { focusTarget.focus({ preventScroll: true }); }
+        catch (_) { focusTarget.focus(); }
+        restoreScroll();
+      }
     }
     function paintModelList(keyword) {
       const slot = inner.querySelector('[data-model-list-slot]');
@@ -1349,6 +1535,40 @@ function initWaitRelay() {
     // 空白新对话（mode !== 'edit' 且无 targetId）：改走全局 POST /api/relays，由后端新建下游并切入。
     const blankTarget = mode !== 'edit' && !targetId;
 
+    // 执行模式继承：四种模式各取约定来源，缺失时再看活跃会话状态，最后静默补拉详情。
+    const permissionSource = mode === 'edit' ? targetThread
+      : (blankTarget ? draftConfig
+        : (mode === 'from_upstream' ? upstreamThread : targetThread));
+    const sourcePermissionMode = normalizePermissionMode(permissionSource && permissionSource.permission_mode);
+    const inheritedPermissionMode = sourcePermissionMode || (targetId ? livePermissionMode() : '');
+    let permissionMode = inheritedPermissionMode || 'auto';
+    let userPickedMode = false;
+    function livePermissionMode() {
+      let state = null;
+      try {
+        if (typeof hooks.getState === 'function') state = hooks.getState();
+        else if (typeof window !== 'undefined') state = window.state || null;
+      } catch (_) { state = null; }
+      const activeId = String(state && (state.activeThreadId
+        ?? (state.activeThread && state.activeThread.id)) || '');
+      if (state && activeId && activeId === targetId) {
+        const activeMode = normalizePermissionMode(state.activeThread && state.activeThread.permission_mode);
+        if (activeMode) return activeMode;
+        // 活跃会话模式可能尚未同步到裁剪后的线程条目，控件状态仍是权威来源。
+        const controlMode = normalizePermissionMode(state.permissionMode);
+        if (controlMode) return controlMode;
+      }
+      // 兼容宿主直接暴露按 id 读取完整会话的只读 hook。
+      if (typeof hooks.lookupThread === 'function') {
+        try {
+          const foundThread = hooks.lookupThread(targetId);
+          const found = normalizePermissionMode(foundThread && foundThread.permission_mode);
+          if (found) return found;
+        } catch (_) { /* 查询失败继续走详情补拉 */ }
+      }
+      return '';
+    }
+
     // 四种模式只从各自约定来源初始化模型草稿，编辑态绝不混入上游模型。
     let catalog = {};
     if (typeof hooks.getModelCatalog === 'function') {
@@ -1377,6 +1597,15 @@ function initWaitRelay() {
 
     // 候选前置会话：优先外部传入，其次 hooks.getThreads()；运行中的排前面。
     // 快捷模式（from_upstream）的目标是后端新建的下游会话，当前上游必须保留在候选里。
+    // 活跃执行态只在此统一判定，候选胶囊、排序与一键全选共用同一口径。
+    function activeExecutionState(item) {
+      const status = String((item && item.last_status) || '').trim().toLowerCase();
+      if (item && (item.running === true || status === 'running')) return 'running';
+      if (item && (item.compacting === true || ['compacting', 'compressing', '压缩中'].includes(status))) return 'compacting';
+      const queuedCount = Number(item && item.queued_count) || 0;
+      if (item && (item.queued === true || queuedCount > 0 || ['queued', 'queueing', 'pending', '排队', '排队中'].includes(status))) return 'queued';
+      return '';
+    }
     let candidates = Array.isArray(o.threads) ? o.threads.slice() : [];
     if (!candidates.length && typeof hooks.getThreads === 'function') {
       try { candidates = (hooks.getThreads() || []).slice(); } catch (_) { candidates = []; }
@@ -1385,7 +1614,7 @@ function initWaitRelay() {
     candidates = candidates
       .filter((item) => item && typeof item === 'object' && item.id != null)
       .filter((item) => !excludeId || String(item.id) !== excludeId);
-    const runRank = (item) => (item.running === true || String(item.last_status || '') === 'running') ? 0 : 1;
+    const runRank = (item) => activeExecutionState(item) ? 0 : 1;
     const stamp = (item) => Number(item.updated_at || item.updated || 0) || 0;
     candidates.sort((a, b) => runRank(a) - runRank(b) || stamp(b) - stamp(a));
 
@@ -1448,9 +1677,15 @@ function initWaitRelay() {
       errorBox.hidden = !text;
     }
 
-    // —— 前置会话清单：双行卡片多选 + 标题/摘要/ID 关键词过滤 + 一键清空 ——
+    // —— 前置会话清单：双行卡片多选 + 标题/摘要/ID 关键词过滤 + 一键全选运行中 ——
     const fieldUp = makeElement('div', 'wr-field');
-    fieldUp.appendChild(makeElement('span', 'wr-field-label', '前置会话（结束后触发）'));
+    const fieldHead = makeElement('div', 'wr-field-head');
+    fieldHead.appendChild(makeElement('span', 'wr-field-label', '前置会话（结束后触发）'));
+    const selectRunningBtn = makeElement('button', 'wr-quick-btn');
+    selectRunningBtn.type = 'button';
+    selectRunningBtn.setAttribute('data-wr-action', 'select-running');
+    fieldHead.appendChild(selectRunningBtn);
+    fieldUp.appendChild(fieldHead);
     const searchRow = makeElement('div', 'wr-search');
     const filter = makeElement('input', 'wr-filter');
     filter.type = 'text';
@@ -1482,8 +1717,9 @@ function initWaitRelay() {
       }
       return '';
     }
-    // 状态/耗时胶囊：运行中按 last_started_at 实时换算，已完成用 last_duration_ms。
+    // 状态/耗时胶囊：运行、排队与压缩均属活跃执行态，与一键全选完全同口径。
     function chipOf(item) {
+      const active = activeExecutionState(item);
       const status = String((item && item.last_status) || '');
       const durationText = () => {
         let ms = Number(item && item.last_duration_ms) || 0;
@@ -1493,10 +1729,12 @@ function initWaitRelay() {
         }
         return ms > 0 ? fmtZhDurationCN(ms) : '';
       };
-      if (item && (item.running === true || status === 'running')) {
+      if (active === 'running') {
         const dur = durationText();
         return { label: '运行中' + (dur ? ' · ' + dur : ''), cls: 'is-run' };
       }
+      if (active === 'compacting') return { label: '压缩中', cls: 'is-run' };
+      if (active === 'queued') return { label: '排队中', cls: 'is-run' };
       if (item && item.awaiting_input === true) return { label: '等待输入', cls: 'is-wait' };
       if (status === 'done') {
         const dur = durationText();
@@ -1517,7 +1755,24 @@ function initWaitRelay() {
       ].map((part) => String(part == null ? '' : part).toLowerCase()).join('\n');
       return hay.includes(keyword);
     }
+    // 始终从完整候选集计算，搜索仅影响展示，不影响一键全选范围。
+    function runningSelectableIds() {
+      return candidates.filter((item) => {
+        const id = String(item.id);
+        return id !== targetId && !locked.has(id) && chipOf(item).cls === 'is-run';
+      }).map((item) => String(item.id));
+    }
+    function refreshSelectRunningButton() {
+      const ids = runningSelectableIds();
+      const allSelected = ids.length > 0 && ids.every((id) => selected.has(id));
+      selectRunningBtn.disabled = ids.length === 0;
+      selectRunningBtn.classList.toggle('is-selected', allSelected);
+      selectRunningBtn.setAttribute('aria-pressed', allSelected ? 'true' : 'false');
+      selectRunningBtn.textContent = ids.length === 0 ? '暂无运行中'
+        : (allSelected ? '已全选运行中 (' + ids.length + ')' : '全选运行中 (' + ids.length + ')');
+    }
     function renderCandidates() {
+      refreshSelectRunningButton();
       const keyword = String(filter.value || '').trim().toLowerCase();
       searchClear.hidden = !String(filter.value || '');
       cands.replaceChildren();
@@ -1568,10 +1823,26 @@ function initWaitRelay() {
           cand.classList.toggle('is-selected', now);
           cand.setAttribute('aria-pressed', now ? 'true' : 'false');
           showError('');
+          refreshSelectRunningButton();
         });
         cands.appendChild(cand);
       });
     }
+    selectRunningBtn.addEventListener('click', () => {
+      if (selectRunningBtn.disabled) return;
+      const ids = runningSelectableIds();
+      if (!ids.length) return;
+      const allSelected = ids.every((id) => selected.has(id));
+      ids.forEach((id) => {
+        if (allSelected) {
+          if (!locked.has(id)) selected.delete(id);
+        } else {
+          selected.add(id);
+        }
+      });
+      showError('');
+      renderCandidates();
+    });
     filter.addEventListener('input', () => renderCandidates());
     // 一键清空：清关键词、重渲列表并回焦输入框，便于继续输入。
     searchClear.addEventListener('click', () => {
@@ -1592,6 +1863,196 @@ function initWaitRelay() {
     // 编辑模式预填规则里的既有指令，避免用户从零重写。
     prompt.value = mode === 'edit' && relay ? String(relay.prompt || '') : '';
     fieldPrompt.appendChild(prompt);
+
+    // —— 接力附件：粘贴 / 选择 / 拖拽共用同一队列，编辑态预展示既有附件 ——
+    const attBar = makeElement('div', 'wr-att-bar');
+    const pickBtn = makeElement('button', 'wr-att-add', '＋ 添加附件');
+    pickBtn.type = 'button';
+    pickBtn.setAttribute('data-wr-action', 'pick-files');
+    const attInput = makeElement('input', 'wr-att-input');
+    attInput.type = 'file';
+    attInput.multiple = true;
+    attBar.appendChild(pickBtn);
+    attBar.appendChild(attInput);
+    attBar.appendChild(makeElement('span', 'wr-att-hint', '支持粘贴图片、拖拽或选择文件，最多 8 个 / 8 MiB'));
+    fieldPrompt.appendChild(attBar);
+    const attList = makeElement('div', 'wr-att-list');
+    attList.setAttribute('role', 'list');
+    attList.setAttribute('aria-label', '接力附件');
+    fieldPrompt.appendChild(attList);
+
+    const existingSource = mode === 'edit'
+      ? ((relay && Array.isArray(relay.attachments) && relay.attachments)
+        || (targetThread && targetThread.waiting_relay && Array.isArray(targetThread.waiting_relay.attachments)
+          ? targetThread.waiting_relay.attachments : [])) : [];
+    let attachments = existingSource.map((item) => ({
+      existing: true,
+      rel_path: String(item && (item.rel_path || '') || ''),
+      name: String(item && item.name || (item.rel_path || '').split('/').pop() || '附件'),
+      size: Math.max(0, Number(item && item.size) || 0),
+      mime: String(item && (item.mime || item.type) || ''),
+      is_image: Boolean(item && (item.is_image === true || isImageFile(item.name, item.mime || item.type))),
+    }));
+    const initialExistingPaths = attachments.map((item) => item.rel_path);
+    let attachmentsDirty = false;
+    const objectUrls = new Set();
+
+    function renderAttachments() {
+      attList.replaceChildren();
+      attachments.forEach((item, index) => {
+        const chip = makeElement('div', 'wr-att-chip');
+        chip.setAttribute('role', 'listitem');
+        chip.setAttribute('data-wr-attachment-index', String(index));
+        chip.setAttribute('data-wr-existing', item.existing ? 'true' : 'false');
+        if (item.is_image) {
+          const image = makeElement('img', 'wr-att-thumb');
+          image.alt = item.name;
+          image.src = item.existing ? existingAttachmentPreviewUrl(targetId, item.rel_path) : item.objectUrl;
+          if (item.existing) image.loading = 'lazy';
+          chip.appendChild(image);
+        } else {
+          const icon = makeElement('span', 'wr-att-ico');
+          icon.innerHTML = FILE_SVG;
+          chip.appendChild(icon);
+        }
+        const name = makeElement('span', 'wr-att-name', item.name);
+        name.title = item.name;
+        chip.appendChild(name);
+        const remove = makeElement('button', 'wr-att-remove', '×');
+        remove.type = 'button';
+        remove.setAttribute('data-wr-remove-att', String(index));
+        remove.setAttribute('aria-label', '移除附件 ' + item.name);
+        remove.title = '移除 ' + item.name;
+        chip.appendChild(remove);
+        attList.appendChild(chip);
+      });
+    }
+
+    function addAttachments(files) {
+      const incoming = Array.from(files || []);
+      if (!incoming.length) return;
+      const next = attachments.concat(incoming.map((file) => ({
+        existing: false,
+        file,
+        name: String(file.name || '附件'),
+        size: Math.max(0, Number(file.size) || 0),
+        mime: String(file.type || ''),
+        is_image: isImageFile(file.name, file.type),
+        objectUrl: isImageFile(file.name, file.type) && typeof URL !== 'undefined'
+          && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : '',
+      })));
+      if (next.length > MAX_ATTACHMENTS) {
+        next.slice(attachments.length).forEach((item) => {
+          if (item.objectUrl) {
+            try { URL.revokeObjectURL(item.objectUrl); } catch (_) { /* 拒绝的附件立即释放预览 */ }
+          }
+        });
+        showError('每条接力最多添加 ' + MAX_ATTACHMENTS + ' 个附件，请先移除部分附件');
+        return;
+      }
+      if (attachmentTotalBytes(next) > MAX_ATTACH_BYTES) {
+        next.slice(attachments.length).forEach((item) => {
+          if (item.objectUrl) {
+            try { URL.revokeObjectURL(item.objectUrl); } catch (_) { /* 拒绝的附件立即释放预览 */ }
+          }
+        });
+        showError('接力附件合计不能超过 8 MiB，请压缩文件或移除部分附件');
+        return;
+      }
+      attachments = next;
+      next.slice(next.length - incoming.length).forEach((item) => {
+        if (item.objectUrl) objectUrls.add(item.objectUrl);
+      });
+      attachmentsDirty = true;
+      showError('');
+      renderAttachments();
+    }
+
+    function releaseObjectUrls() {
+      objectUrls.forEach((url) => {
+        try {
+          if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+        } catch (_) { /* 释放失败不影响关窗 */ }
+      });
+      objectUrls.clear();
+    }
+
+    pickBtn.addEventListener('click', () => attInput.click());
+    attInput.addEventListener('change', () => {
+      addAttachments(attInput.files);
+      // 清空后允许再次选择同一个文件。
+      attInput.value = '';
+    });
+    attList.addEventListener('click', (ev) => {
+      const button = ev && ev.target && typeof ev.target.closest === 'function'
+        ? ev.target.closest('[data-wr-remove-att]') : null;
+      if (!button || busy) return;
+      const index = Number(button.getAttribute('data-wr-remove-att'));
+      const item = attachments[index];
+      if (!item) return;
+      attachments.splice(index, 1);
+      if (item.objectUrl) {
+        try { URL.revokeObjectURL(item.objectUrl); } catch (_) { /* 已释放时忽略 */ }
+        objectUrls.delete(item.objectUrl);
+      }
+      attachmentsDirty = true;
+      showError('');
+      renderAttachments();
+    });
+
+    function clipboardFiles(ev) {
+      const clip = ev && ev.clipboardData;
+      if (!clip) return [];
+      if (clip.files && clip.files.length) return Array.from(clip.files);
+      return Array.from(clip.items || []).filter((item) => item.kind === 'file')
+        .map((item) => item.getAsFile()).filter(Boolean);
+    }
+    function onPaste(ev) {
+      const files = clipboardFiles(ev);
+      if (!files.length) return; // 无文件时保留普通文本粘贴与输入法行为。
+      ev.preventDefault();
+      ev.stopPropagation();
+      addAttachments(files);
+    }
+    prompt.addEventListener('paste', onPaste);
+    dialog.addEventListener('paste', onPaste);
+
+    let dragDepth = 0;
+    function onDragEnter(ev) {
+      if (!dragHasFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth += 1;
+      fieldPrompt.classList.add('is-dragover');
+    }
+    function onDragOver(ev) {
+      if (!dragHasFiles(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+      fieldPrompt.classList.add('is-dragover');
+    }
+    function onDragLeave(ev) {
+      if (!dragHasFiles(ev)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) fieldPrompt.classList.remove('is-dragover');
+    }
+    function onDrop(ev) {
+      if (!dragHasFiles(ev)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      dragDepth = 0;
+      fieldPrompt.classList.remove('is-dragover');
+      addAttachments(ev.dataTransfer.files);
+    }
+    function dragHasFiles(ev) {
+      const dt = ev && ev.dataTransfer;
+      return Boolean(dt && ((dt.files && dt.files.length)
+        || (dt.types && Array.from(dt.types).includes('Files'))));
+    }
+    dialog.addEventListener('dragenter', onDragEnter);
+    dialog.addEventListener('dragover', onDragOver);
+    dialog.addEventListener('dragleave', onDragLeave);
+    dialog.addEventListener('drop', onDrop);
+    renderAttachments();
     body.appendChild(fieldPrompt);
 
     // —— 执行模型：默认单行摘要，展开后引擎/模型/深度/账号均为自定义胶囊 ——
@@ -1599,6 +2060,21 @@ function initWaitRelay() {
     modelPickerOpts.onError = showError;
     const modelPicker = buildExecutionModelPicker(fieldModel, modelPickerOpts);
     body.appendChild(fieldModel);
+
+    // —— 执行模式：三段等分选择，异步补拉详情不得覆盖用户手动选择 ——
+    const fieldPermission = makeElement('div', 'wr-field');
+    fieldPermission.appendChild(makeElement('span', 'wr-field-label', '执行模式'));
+    const segPermission = makeElement('div', 'wr-seg wr-permission-seg');
+    segPermission.setAttribute('aria-label', '执行模式');
+    const permissionHint = makeElement('p', 'wr-field-hint');
+    fieldPermission.appendChild(segPermission);
+    fieldPermission.appendChild(permissionHint);
+    body.appendChild(fieldPermission);
+    const permissionPicker = buildSeg(segPermission, permissionHint, PERMISSION_MODES,
+      'wr-permission-mode', permissionMode, (value) => {
+        permissionMode = value;
+        userPickedMode = true;
+      }, showError);
 
     // —— 触发时机分段按钮 ——
     const fieldTrig = makeElement('div', 'wr-field');
@@ -1670,13 +2146,39 @@ function initWaitRelay() {
 
     document.body.appendChild(mask);
 
+    // 侧栏条目可能裁剪掉 permission_mode：来源与活跃状态均未知时才补拉，已知 auto 不重复请求。
+    // 无详情能力的极简旧调用保持零额外 GET；浏览器挂载或宿主提供详情 hook 时才异步补读。
+    const canFetchPermissionDetail = typeof hooks.getThreadDetail === 'function'
+      || (typeof window !== 'undefined'
+        && (typeof window.fetch === 'function' || typeof window.apiFetch === 'function'));
+    const needsPermissionFetch = Boolean(targetId && !inheritedPermissionMode && canFetchPermissionDetail);
+    if (needsPermissionFetch) {
+      void (async () => {
+        try {
+          const detail = typeof hooks.getThreadDetail === 'function'
+            ? await hooks.getThreadDetail(targetId)
+            : await apiCall('/api/threads/' + encodeURIComponent(targetId), { method: 'GET' });
+          const fetched = normalizePermissionMode(detail && detail.thread
+            ? detail.thread.permission_mode : detail && detail.permission_mode);
+          if (fetched && !userPickedMode && mask.parentNode === document.body) {
+            permissionMode = fetched;
+            permissionPicker.set(fetched);
+          }
+        } catch (_) { /* 补拉失败保持默认 auto，静默忽略 */ }
+      })();
+    }
+
     function close() {
+      userPickedMode = true; // 关闭后丢弃任何在途补拉结果。
+      mask.__wrClose = null;
+      releaseObjectUrls();
       if (mask.parentNode === document.body && typeof document.body.removeChild === 'function') {
         document.body.removeChild(mask);
       } else if (typeof mask.remove === 'function') {
         mask.remove();
       }
     }
+    mask.__wrClose = close;
     closeBtn.addEventListener('click', close);
     cancelBtn.addEventListener('click', close);
     // 点击遮罩空白处关闭；弹层内部的点击冒泡不关闭。
@@ -1707,9 +2209,10 @@ function initWaitRelay() {
     let busy = false;
     async function submit() {
       if (busy) return;
-      const promptText = String(prompt.value || '').trim();
-      if (!promptText) {
-        showError('请填写接力指令，告诉下游会话接下来做什么');
+      // PATCH 后端不接受空指令，创建接口才有附件默认文案兜底；附件-only 时前端统一补齐。
+      const promptText = String(prompt.value || '').trim() || (attachments.length ? '请查看附件。' : '');
+      if (!promptText && !attachments.length) {
+        showError('请填写接力指令或添加至少一个附件');
         return;
       }
       if (!selected.size) {
@@ -1728,6 +2231,7 @@ function initWaitRelay() {
         trigger_on: triggerOn,
         auto_accept_recommended: autoAccept,
         handoff_mode: handoffMode,
+        permission_mode: permissionMode,
         watch_thread_ids: watchIds,
       };
       let path = '';
@@ -1743,7 +2247,9 @@ function initWaitRelay() {
       } else if (blankTarget) {
         // 空白新对话：全局创建入口，create_target=true 由后端新建下游会话并返回 target_thread。
         path = '/api/relays';
-        bodyPayload = Object.assign({ create_target: true }, payload, draftExtras());
+        // 执行模式始终以弹窗受控值为准，避免空白新对话的旧草稿覆盖用户新选择。
+        bodyPayload = Object.assign({ create_target: true }, payload, draftExtras(),
+          { permission_mode: permissionMode });
       } else if (mode === 'from_upstream') {
         // 快捷接力：thread_id 为上游，create_target=true 由后端新建下游会话。
         path = '/api/threads/' + encodeURIComponent(targetId) + '/relays';
@@ -1757,11 +2263,29 @@ function initWaitRelay() {
       submitBtn.setAttribute('aria-busy', 'true');
       submitBtn.textContent = '提交中…';
       try {
+        const newAttachments = [];
+        for (const item of attachments) {
+          if (item.existing) continue;
+          const data = await readFileAsBase64(item.file);
+          newAttachments.push({ name: item.name, data });
+        }
+        if (mode === 'edit') {
+          // 初始有附件或队列发生过变化时，才发送附件字段，保持旧 PATCH 单测载荷兼容。
+          const kept = attachments.filter((item) => item.existing).map((item) => item.rel_path).filter(Boolean);
+          if (initialExistingPaths.length || attachmentsDirty) {
+            payload.keep_attachments = kept;
+            payload.new_attachments = newAttachments;
+          }
+        } else if (newAttachments.length) {
+          // 空白新对话与快捷接力已复制为 bodyPayload，必须写入最终请求对象。
+          bodyPayload.attachments = newAttachments;
+        }
         const result = await apiCall(path, { method, body: JSON.stringify(bodyPayload) });
         close();
         const savedRelay = result && result.relay ? result.relay : result;
         const newThread = result && result.target_thread ? result.target_thread : null;
-        if (mode === 'edit' && newThread && typeof hooks.onTargetThreadUpdated === 'function') {
+        if ((mode === 'edit' || mode === 'for_target') && newThread
+          && typeof hooks.onTargetThreadUpdated === 'function') {
           try { hooks.onTargetThreadUpdated(newThread); } catch (_) { /* 宿主同步失败不影响保存结果 */ }
         }
         toast(blankTarget || mode === 'from_upstream'
@@ -2050,7 +2574,8 @@ function initWaitRelay() {
       ? document.querySelectorAll('.wr-modal-mask') : [];
     if (masks && masks.length) {
       const top = masks[masks.length - 1];
-      if (top && typeof top.remove === 'function') top.remove();
+      if (top && typeof top.__wrClose === 'function') top.__wrClose();
+      else if (top && typeof top.remove === 'function') top.remove();
     }
   }
 

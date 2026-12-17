@@ -26,21 +26,24 @@ RUNTIME_LIMITS = harness.SUBAGENT_RUNTIME_LIMITS
 
 @pytest.fixture(scope="module")
 def hub(tmp_path_factory):
-    db = HubDatabase(tmp_path_factory.mktemp("recommended-settings") / "prefs.db")
-    router = LocalExitProxyRouter(host="127.0.0.1", port=0)
-    runner = ThreadRunManager(db, router)
+    # 隔离验收进程继承的线上密码模式，避免临时测试库被要求登录。
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("HUB_ACCESS_MODE", "private")
+        db = HubDatabase(tmp_path_factory.mktemp("recommended-settings") / "prefs.db")
+        router = LocalExitProxyRouter(host="127.0.0.1", port=0)
+        runner = ThreadRunManager(db, router)
 
-    async def empty(*args, **kwargs):
-        return []
+        async def empty(*args, **kwargs):
+            return []
 
-    runner.inspect_engines_status = empty
-    router.list_exits_with_status = empty
-    app = build_api_app(db, router, runner)
-    try:
-        with TestClient(app, client=("127.0.0.1", 50000)) as client:
-            yield {"client": client, "db": db}
-    finally:
-        db.close()
+        runner.inspect_engines_status = empty
+        router.list_exits_with_status = empty
+        app = build_api_app(db, router, runner)
+        try:
+            with TestClient(app, client=("127.0.0.1", 50000)) as client:
+                yield {"client": client, "db": db}
+        finally:
+            db.close()
 
 
 @pytest.fixture(autouse=True)
@@ -139,7 +142,8 @@ def test_runtime_null_removes_override_and_restores_factory_default(hub, key):
 
 @pytest.mark.parametrize(
     "raw,expected",
-    ((-2, 1), (1, 1), (2, 2), (3, 4), (4, 4), (999, 4), (False, 4), ("invalid", 4)),
+    ((-2, 1), (1, 1), (2, 2), (3, 4), (4, 4), (5, 6), (6, 6),
+     (7, 8), (8, 8), (9, 8), (99, 8), (999, 8), (False, 4), ("invalid", 4)),
 )
 def test_delegate_parallel_range_and_valid_values(hub, raw, expected):
     assert save(hub, {"delegate_max_parallel": raw})["delegate_max_parallel"] == expected
@@ -231,6 +235,18 @@ def test_snapshot_rollback_restores_values_and_deletes_previously_missing_keys(h
     assert hub["db"].get_setting("ui_prefs") == snapshot
     assert "browser_notify" not in restored
     assert "default_relay_handoff_mode" not in restored
+
+
+@pytest.mark.parametrize("level", (6, 8))
+def test_snapshot_rollback_restores_delegate_parallel_level(hub, level):
+    snapshot = save(hub, {"delegate_max_parallel": level})
+    assert snapshot["delegate_max_parallel"] == level
+    assert hub["client"].get("/api/ui-prefs").json()["ui_prefs"]["delegate_max_parallel"] == level
+    changed_level = 8 if level == 6 else 6
+    assert save(hub, {"delegate_max_parallel": changed_level})["delegate_max_parallel"] == changed_level
+    restored = save(hub, {"delegate_max_parallel": snapshot["delegate_max_parallel"]})
+    assert restored == snapshot
+    assert hub["db"].get_setting("ui_prefs") == snapshot
 
 
 def test_null_for_originally_missing_key_keeps_it_absent(hub):

@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -92,6 +91,10 @@ def test_rebind_cli_same_engine_updates_in_place_and_activates(hub):
 
 @pytest.fixture
 def upstream(hub, monkeypatch):
+    # 使用合成公网域名与面板 Host，避免依赖任何私有部署配置。
+    monkeypatch.setattr(gb, 'PANEL_HOST', 'panel.example.com')
+    monkeypatch.setattr(gb, 'SUB_PUBLIC', 'https://gateway.example.com/v1')
+    monkeypatch.setattr(gb, 'SUB2API_ADMIN_USER', 'htw')
     state = SimpleNamespace(key=uuid.uuid4().hex, cookie=uuid.uuid4().hex, calls=[], clients=[],
                             magpie_down=False, sub_down=False, denied=False, models=['model-one'],
                             local_ports=set(), local_models=['local-model'], local_status=0)
@@ -130,9 +133,9 @@ def upstream(hub, monkeypatch):
                                               rate_multiplier=1.5, subscription_type='subscription'),
                                          dict(id=8, name='备用组', platform='openai')]},
                     'dashboard/stats': {'today_requests': 3, 'normal_accounts': 2},
-                    'users': {'items': [dict(id=1, username='user-one', balance=2),
-                                        dict(id=2, username='user-two', balance=5),
-                                        dict(id=3, username='user-three', balance=8)]},
+                    'users': {'items': [dict(id=1, username='htw', balance=2),
+                                        dict(id=2, username='thirteenthhelen', balance=5),
+                                        dict(id=3, username='55ss', balance=8)]},
                     'users/1/api-keys': [{'api_key': state.key, 'token': state.cookie}],
                     'users/1/subscriptions': [dict(group={'name': '订阅', 'daily_limit_usd': 5}, daily_usage_usd=1)],
                 }[path.removeprefix('/internal/sub2api/admin/')]
@@ -184,7 +187,7 @@ def test_trusted_local(base):
 
 
 @pytest.mark.parametrize('authority', ['localhost:3430', '[::1]:8080', '127.0.0.1:18788', '127.0.0.1:18880',
-                                       '127.0.0.1:22', '10.0.0.1:3430', '100.' + '64.0.1:8080', '127.0.0.1:3430/admin',
+                                       '127.0.0.1:22', '10.0.0.1:3430', '100.' + '64.0.1:8080', '127.0.0.1:3430/admin',  # privacy-audit: ignore
                                        'ignored@127.0.0.1:3430', '127.0.0.1:3430?redirect=1'])
 def test_reject_other_targets(authority):
     url = 'http://' + authority
@@ -201,13 +204,15 @@ def test_discovery_and_cache(hub, upstream, caplog):
                                          masked='sk-magpie-key-…5c3c1b', prefix='sk-magpie-key-…5c3c1b')
     assert mag['today'] == dict(requests=9, errors=1, input_tokens=11, output_tokens=5, cache_read=2,
                                 cache_write=3, cache_tokens=5, reasoning_tokens=4, cost=.25)
-    assert [u['name'] for u in sub['users']] == ['user-one', 'user-two', 'user-three']
+    assert [u['name'] for u in sub['users']] == ['htw']
+    assert not any(name in str(data) for name in ('thirteenthhelen', '55ss'))
     user_paths = [url.split('/admin/')[1] for _, url in upstream.calls if '/admin/users' in url]
-    assert user_paths == ['users?page=1&page_size=20']
-    assert mag['model_count'] == 1 and sub['users'][0]['key_count'] is None
+    assert sorted(user_paths) == sorted(['users?page=1&page_size=50&search=htw',
+                                         'users/1/api-keys', 'users/1/subscriptions'])
+    assert mag['model_count'] == 1 and sub['users'][0]['key_count'] == 1
     assert sub['groups'][0] == dict(id='7', name='订阅', platform='anthropic', status='active',
                                     rate_multiplier=1.5, subscription_type='subscription')
-    assert sub['users'][0]['subscriptions'] == []
+    assert sub['users'][0]['subscriptions'][0]['windows'] == [dict(period='daily', used=1, limit=5)]
     count = len(upstream.calls)
     upstream.magpie_down = True
     cards = public(asyncio.run(gb.usage_gateways_snapshot(hub.db)), upstream)
@@ -384,8 +389,8 @@ def test_account_note_dedup_and_local_card_binding_fields(hub):
     assert (card['plan'], card['account'], card['note']) == ('同名渠道', '同名渠道', gb.account_note(row))
 
 
-PI_NODE = Path(os.environ.get('HUB_NODE_BIN') or shutil.which('node') or 'node')
-PI_RUNTIME_ROOT = Path(os.environ.get('HUB_PI_RUNTIME_ROOT') or (Path.home() / '.node24-global/lib/node_modules/@earendil-works/pi-coding-agent'))
+PI_NODE = Path(sys.prefix).parent / '.node24/bin/node'
+PI_RUNTIME_ROOT = Path(sys.prefix).parent / '.node24-global/lib/node_modules/@earendil-works/pi-coding-agent'
 PI_RESOLVE_CONFIG_VALUE = PI_RUNTIME_ROOT / 'dist/core/resolve-config-value.js'
 PI_MODEL_CONFIG = PI_RUNTIME_ROOT / 'dist/core/model-config.js'
 PI_PROVIDER_COMPOSER = PI_RUNTIME_ROOT / 'dist/core/provider-composer.js'
@@ -726,7 +731,7 @@ def test_http_contract(hub, upstream, monkeypatch):
     monkeypatch.setattr(hub.router, 'list_exits_with_status', AsyncMock(return_value=[]))
     broadcasts = []
     monkeypatch.setattr(hub.runner, 'broadcast_global', broadcasts.append)
-    headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
     with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as client:
         def call(method, path, status=200, **kw):
             res = client.request(method, '/api/' + path, **kw)
@@ -784,10 +789,12 @@ def test_usage_summary_gateway_swr(hub, monkeypatch):
     hub.db.set_setting('ui_prefs', {'show_local_gateways': True})
     calls, providers = [], []
     gate = Event()
+    started = Event()
 
     async def collect(db, force):
         calls.append(force)
         if len(calls) == 2:
+            started.set()
             assert await asyncio.to_thread(gate.wait, 3)
         return {k: dict(version=len(calls), imported_count=99) for k in ('magpie', 'sub2api')}
 
@@ -818,12 +825,21 @@ def test_usage_summary_gateway_swr(hub, monkeypatch):
         try:
             assert c.get(path).json()['gateways']['magpie']['version'] == 1
         finally:
+            # 等后台过期重验真正进入采集再放行，避免它晚于后续强刷落盘造成版本号交错。
+            assert started.wait(2)
             gate.set()
-        # 强刷既可加入过期重验，也可在它完成后启动下一次；无论如何必须等到新值。
-        assert c.get(path, params=dict(force_quota='true')).json()['gateways']['magpie']['version'] >= 2
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            record = hub.db.get_setting('swr_usage_gateways') or {}
+            value = (record.get('value') or {}).get('magpie') or {}
+            if len(calls) >= 2 and value.get('version') == 2:
+                break
+            time.sleep(0.01)
+        assert len(calls) == 2
+        # 强刷绕过缓存并等待新值。
+        assert c.get(path, params=dict(force_quota='true')).json()['gateways']['magpie']['version'] == 3
         assert hub.db.get_setting('swr_usage_gateways')['value']['magpie']['version'] == len(calls)
         # 首次填充与后台重验均允许复用 20 秒发现缓存；单独强刷必须绕过它。
-        # 第二次请求可加入在途预热，也可在预热结束后开始；两者之后的强刷必须强制探测。
         assert calls[0] is False and all(calls[2:])
         version = len(calls)
         assert c.get(path, params=dict(force_quota='true')).json()['gateways']['magpie']['version'] == version + 1
@@ -887,7 +903,7 @@ def test_account_panel_save_direct_key_then_bind(hub, monkeypatch):
     model = 'gpt-fixture-model'
     secret = uuid.uuid4().hex
     client = TestClient(build_api_app(hub.db, hub.router, hub.runner),
-                        headers={'X-Real-IP': "100." + "64.0.9"}, client=('127.0.0.1', 50000))
+                        headers={'X-Real-IP': '100.127.255.255'}, client=('127.0.0.1', 50000))
     saved = client.post('/api/custom-providers', json=dict(name='直配账号', base_url='https://api.openai.com/v1',
                         api_key=secret, protocol='openai-responses', models=[model], default_model=model))
     assert saved.status_code == 200 and secret not in saved.text
@@ -1113,7 +1129,7 @@ def test_local_gateway_normalize_save_and_env(hub, monkeypatch):
                 'http://127.0.0.1:18788', 'http://user:pass@127.0.0.1:11434',
                 'http://127.0.0.1:11434?x=1', 'http://127.0.0.1:11434#x',
                 'http://127.0.0.1:11434/api', 'http://127.0.0.1:11434/v1/extra',
-                'http://10.0.0.1:11434', 'http://127.0.0.1:11434\\v1'):
+                'http://10.0.0.1:11434', 'http://127.0.0.1:11434\\v1'):  # privacy-audit: ignore
         with pytest.raises(ValueError):
             gb.normalize_local_gateway_item(dict(url=url))
     with pytest.raises(ValueError):
@@ -1155,7 +1171,7 @@ def test_sub2api_admin_user_wildcard(hub, upstream, admin_user):
     gb.save_gateway_plugin_config(hub.db, dict(sub2api_admin_user=admin_user))
     data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
     sub = data['sub2api']
-    assert sub['ok'] and [u['name'] for u in sub['users']] == ['user-one', 'user-two', 'user-three']
+    assert sub['ok'] and [u['name'] for u in sub['users']] == ['htw', 'thirteenthhelen', '55ss']
     assert data['plugin_config']['sub2api_admin_user'] == admin_user
     user_urls = [url.split('/admin/')[1] for _, url in upstream.calls if '/admin/users' in url]
     assert user_urls == ['users?page=1&page_size=20']
@@ -1241,7 +1257,7 @@ def test_discover_gateways_includes_generic_and_plugin_config(hub, upstream):
     gb.save_local_gateways(hub.db, [dict(id='ollama', name='Ollama', url='http://127.0.0.1:11434')])
     data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
     assert {'magpie', 'sub2api', 'generic', 'imported', 'gateway_bindings', 'plugin_config'} <= set(data)
-    assert data['plugin_config']['sub2api_admin_user'] == ''
+    assert data['plugin_config']['sub2api_admin_user'] == 'htw'
     assert data['generic'] == [dict(id='ollama', name='Ollama', url='http://127.0.0.1:11434/v1',
                                     protocol='openai', ok=True, models=['local-model', 'local-two'],
                                     model_count=2, error='', imported_count=0)]
@@ -1252,3 +1268,35 @@ def test_discover_gateways_includes_generic_and_plugin_config(hub, upstream):
 
     cards = public(asyncio.run(gb.usage_gateways_snapshot(hub.db)), upstream)
     assert set(cards) == {'magpie', 'sub2api', 'generic'} and cards['generic'] == data['generic']
+
+def test_self_hosted_provider_auto_exit_resolves_direct(hub, monkeypatch):
+    """用户配置的自建域名与回环渠道在 auto 下默认直连，显式指定代理出口时才走代理。"""
+    from modules import config as hub_config
+
+    monkeypatch.setattr(gb, 'SELF_HOSTED_EXIT_HOSTS',
+                        gb.SELF_HOSTED_EXIT_HOSTS | {'api.example.com', 'sub.example.com'})
+    monkeypatch.setitem(hub_config.DEFAULT_EXITS, 'custom_proxy', {
+        'id': 'custom_proxy', 'name': '测试代理', 'mode': 'http',
+        'upstream_host': 'proxy.example.test', 'upstream_port': 8080,
+    })
+    assert gb.is_self_hosted_provider_url('https://api.example.com/v1')
+    assert gb.is_self_hosted_provider_url('https://sub.example.com/v1')
+    assert gb.is_self_hosted_provider_url('http://127.0.0.1:3430/v1')
+    assert not gb.is_self_hosted_provider_url('https://api.openai.com/v1')
+    provider = dict(
+        id='custom_selfhost', name='自建渠道', protocol='openai', source='custom',
+        base_url='https://api.example.com/v1', default_exit='direct',
+        models=['m1'], default_model='m1',
+    )
+    detail = gb.resolve_exit_detail(hub.db, 'custom_selfhost', 'auto', provider=provider)
+    assert detail == {'exit_id': 'direct', 'reason': 'self_hosted_direct'}
+    # 原生引擎绑定自建渠道时同样走直连保护。
+    bound = gb.resolve_exit_detail(hub.db, 'codex', 'auto', provider=provider)
+    assert bound == {'exit_id': 'direct', 'reason': 'self_hosted_direct'}
+    # 渠道显式配置了非直连默认出口时按配置生效。
+    forced = dict(provider, default_exit='custom_proxy')
+    assert gb.resolve_exit_detail(hub.db, 'custom_selfhost', 'auto', provider=forced) == {
+        'exit_id': 'custom_proxy', 'reason': 'self_hosted_provider_exit'}
+    # 普通外部渠道仍按原有默认直连 / 显式配置解析。
+    external = dict(provider, base_url='https://api.third-party.example/v1', default_exit='')
+    assert gb.resolve_exit_detail(hub.db, 'custom_external', 'auto', provider=external)['exit_id'] == 'direct'

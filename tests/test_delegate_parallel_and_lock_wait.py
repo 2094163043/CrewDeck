@@ -27,6 +27,12 @@ LOCK_WAIT = 'TAILAI_SUBAGENT_LOCK_WAIT_SEC'
 def db(tmp_path, monkeypatch):
     for key in (PARALLEL, LOCK_WAIT, TURN_CTX_FILE_ENV):
         monkeypatch.delenv(key, raising=False)
+    # 隔离验收进程继承的线上密码模式，临时测试库默认走无口令私有模式。
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
+    monkeypatch.setenv('HUB_UPSTREAM_PROXY', '')
+    monkeypatch.setenv('HUB_EXITS_JSON', json.dumps({
+        'test_backup': {'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 19082},
+    }))
     with closing(HubDatabase(tmp_path / 'hub.db')) as database:
         monkeypatch.setattr(harness, 'DB_PATH', database.db_path)
         yield database
@@ -36,11 +42,22 @@ def db(tmp_path, monkeypatch):
     (None, 4, 180), ('', 4, 180), ('错误', 4, 180), ([], 4, 180),
     (True, 4, 180), (False, 4, 180), (float('nan'), 4, 180), (float('inf'), 4, 180),
     (-9, 1, 30), (0, 1, 30), ('1', 1, 30), (2, 2, 30), (3, 4, 30), (4, 4, 30),
-    (30, 4, 30), ('60', 4, 60), (120, 4, 120), (180, 4, 180), (300, 4, 300), (301, 4, 300),
+    (5, 6, 30), (6, 6, 30), (7, 8, 30), (8, 8, 30), (9, 8, 30), (99, 8, 99),
+    (30, 8, 30), ('60', 8, 60), (120, 8, 120), (180, 8, 180), (300, 8, 300), (301, 8, 300),
 ])
 def test_clamp(raw, parallel, wait):
     assert harness.clamp_delegate_max_parallel(raw) == parallel
     assert harness.clamp_lock_wait_sec(raw) == wait
+
+
+@pytest.mark.parametrize('level', [4, 6, 8])
+def test_parallel_strategy_uses_real_level(level):
+    strategy = harness.delegate_parallel_strategy(level)
+    assert '积极' not in strategy
+    assert f'并行策略：{level} 路并行' in strategy
+    assert f'最多同时派 {level} 个子代理' in strategy
+    assert '--allowed-paths 精确指定互不重叠的文件/目录' in strategy
+    assert '公共构建产物或 README 等汇总文件留到最后单步收口，避免撞锁' in strategy
 
 
 def test_precedence(db, monkeypatch):
@@ -49,23 +66,34 @@ def test_precedence(db, monkeypatch):
                 harness.resolve_lock_wait_sec(db, explicit.get('wait')))
 
     assert resolved() == (4, 180)
-    db.set_setting('ui_prefs', dict(delegate_max_parallel=2, subagent_lock_wait_sec=120))
-    # 数据库实时偏好优先于陈旧环境变量。
-    monkeypatch.setenv(PARALLEL, '1')
-    monkeypatch.setenv(LOCK_WAIT, '65.9')
-    assert resolved() == (2, 120)
-    for empty in ('', '  '):
-        monkeypatch.setenv(PARALLEL, empty)
-        monkeypatch.setenv(LOCK_WAIT, empty)
-        assert resolved() == (2, 120)
+    # 数据库实时偏好优先于陈旧环境变量，6/8 路同样遵守该优先级。
+    for db_level, env_level in ((6, '4'), (8, '6')):
+        db.set_setting('ui_prefs', dict(delegate_max_parallel=db_level, subagent_lock_wait_sec=120))
+        monkeypatch.setenv(PARALLEL, env_level)
+        monkeypatch.setenv(LOCK_WAIT, '65.9')
+        assert resolved() == (db_level, 120)
+        for empty in ('', '  '):
+            monkeypatch.setenv(PARALLEL, empty)
+            monkeypatch.setenv(LOCK_WAIT, empty)
+            assert resolved() == (db_level, 120)
+    # 即使旧数据库偏好尚未规范化，读取时也按 5->6、7/99->8 归一。
+    for raw, expected in ((5, 6), (7, 8), (99, 8)):
+        db.set_setting('ui_prefs', dict(delegate_max_parallel=raw, subagent_lock_wait_sec=120))
+        monkeypatch.setenv(PARALLEL, '4')
+        assert resolved() == (expected, 120)
     # 数据库未设偏好时环境变量兜底；显式参数最高。
     db.set_setting('ui_prefs', {})
-    for raw_p, raw_w, expected in [('1', '65.9', (1, 65)), ('', '0', (4, 30)),
-                                   ('bad', 'bad', (4, 180)), ('3', 'bad', (4, 180))]:
+    for raw_p, raw_w, expected in [
+        ('1', '65.9', (1, 65)), ('5', '65.9', (6, 65)), ('6', '65.9', (6, 65)),
+        ('7', '65.9', (8, 65)), ('8', '65.9', (8, 65)), ('99', '65.9', (8, 65)),
+        ('', '0', (4, 30)), ('bad', 'bad', (4, 180)), ('3', 'bad', (4, 180)),
+    ]:
         monkeypatch.setenv(PARALLEL, raw_p)
         monkeypatch.setenv(LOCK_WAIT, raw_w)
         assert resolved() == expected
     assert resolved(parallel=3, wait=400) == (4, 300)
+    for raw, expected in ((5, 6), (6, 6), (7, 8), (8, 8), (99, 8)):
+        assert resolved(parallel=raw, wait=400) == (expected, 300)
     assert resolved(parallel=False, wait=False) == (4, 180)
 
 
@@ -73,14 +101,18 @@ def test_ui_prefs(db, monkeypatch):
     router = LocalExitProxyRouter()
     runner = cli.ThreadRunManager(db, router)
     client = TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 1234))
-    headers = {'X-Real-IP': "100." + "64.0.9"}
+    headers = {'X-Real-IP': '100.64.0.0'}
     db.set_setting('ui_prefs', dict(delegate_max_parallel=3, subagent_lock_wait_sec=-1))
     def saved():
         return client.get('/api/ui-prefs', headers=headers).json()['ui_prefs']
     assert saved() == dict(delegate_max_parallel=4, subagent_lock_wait_sec=30)
     for patch, parallel, wait in [
         (dict(delegate_max_parallel=2, subagent_lock_wait_sec='120'), 2, 120),
-        (dict(subagent_lock_wait_sec=999), 2, 300), (dict(delegate_max_parallel=-2), 1, 300),
+        (dict(delegate_max_parallel=6, subagent_lock_wait_sec=180), 6, 180),
+        (dict(delegate_max_parallel=8, subagent_lock_wait_sec=240), 8, 240),
+        (dict(delegate_max_parallel=5), 6, 240), (dict(delegate_max_parallel=7), 8, 240),
+        (dict(delegate_max_parallel=99), 8, 240),
+        (dict(subagent_lock_wait_sec=999), 8, 300), (dict(delegate_max_parallel=-2), 1, 300),
         (dict(delegate_max_parallel=False, subagent_lock_wait_sec='无效'), 4, 180),
     ]:
         expected = dict(delegate_max_parallel=parallel, subagent_lock_wait_sec=wait)
@@ -90,11 +122,13 @@ def test_ui_prefs(db, monkeypatch):
     thread = db.create_thread()
     enqueue = AsyncMock(return_value={'queued': True})
     monkeypatch.setattr(runner, 'enqueue_turn', enqueue)
-    response = client.post(f'/api/threads/{thread["id"]}/send', headers=headers,
-                           json=dict(text='排队', mode='queue', delegate_max_parallel=0, subagent_lock_wait_sec=999))
-    assert response.json() == {'queued': True}
-    assert enqueue.await_args.kwargs['delegate_max_parallel'] == 1
-    assert enqueue.await_args.kwargs['subagent_lock_wait_sec'] == 300
+    for raw, expected in ((0, 1), (5, 6), (6, 6), (7, 8), (8, 8), (99, 8)):
+        response = client.post(f'/api/threads/{thread["id"]}/send', headers=headers,
+                               json=dict(text='排队', mode='queue', delegate_max_parallel=raw,
+                                         subagent_lock_wait_sec=999))
+        assert response.json() == {'queued': True}
+        assert enqueue.await_args.kwargs['delegate_max_parallel'] == expected
+        assert enqueue.await_args.kwargs['subagent_lock_wait_sec'] == 300
 
 
 def test_prompt_and_resume_fingerprint(db):
@@ -102,19 +136,26 @@ def test_prompt_and_resume_fingerprint(db):
     options = dict(engine='codex', resume_session_id='native', permission_mode='delegate', prompt_to_send='继续',
                    supplement='', default_subagent='codex', default_subagent_model='', default_subagent_effort='',
                    default_subagent_timeout=900, delegate_review_rounds=2)
-    for level, policy in [(1, '串行单路'), (2, '适度并行'), (4, '积极并行'), (2, '适度并行')]:
+    for level, policy in [(1, '串行单路'), (2, '适度并行'), (4, '4 路并行'),
+                          (6, '6 路并行'), (8, '8 路并行'), (2, '适度并行')]:
         prefix = cli.build_subagent_prompt_prefix('delegate', 'codex', '', default_subagent_timeout=900,
                                                  delegate_max_parallel=level)
         assert f'并行策略：{policy}' in prefix and f'{level} 个子代理' in prefix
+        if level >= 4:
+            assert '积极' not in prefix and f'最多同时派 {level} 个子代理' in prefix
         if level > 1:
             assert '--allowed-paths 精确指定互不重叠的文件/目录' in prefix and '汇总文件留到最后单步收口' in prefix
-        prompt, fingerprint = runner._compose_prompt_with_rules(**options, delegate_max_parallel=level)
-        assert prompt == prefix + '继续' and fingerprint
+        prompt, fingerprint, rules = runner._compose_prompt_with_rules(**options, delegate_max_parallel=level,
+                                                                 return_system_rules=True)
+        assert prompt == '继续' and fingerprint
+        assert rules.startswith(prefix)
         acc = cli.StreamTurnAccumulator('codex')
         acc.session_id, acc.rule_fingerprint_pending = 'native', fingerprint
         runner._remember_rule_fingerprint(acc, 'codex')
-        prompt, skipped = runner._compose_prompt_with_rules(**options, delegate_max_parallel=level)
-        assert skipped is None and '并行策略' not in prompt
+        prompt, skipped, rules = runner._compose_prompt_with_rules(**options, delegate_max_parallel=level,
+                                                                  return_system_rules=True)
+        assert prompt == '继续' and skipped is None
+        assert '并行策略' not in rules and rules == runner._RESUME_RULE_REMINDER
 
 
 def test_queued_turn_and_native_environment(db, tmp_path, monkeypatch):
@@ -142,10 +183,12 @@ def test_queued_turn_and_native_environment(db, tmp_path, monkeypatch):
         for parent, overrides, expected in [({}, {}, ('1', '120')), ({PARALLEL: '4', LOCK_WAIT: '30'}, options, ('2', '60'))]:
             ctx.write_text(json.dumps(parent))
             await runner._execute_cli_once(tid, None, 'codex', '检查', str(tmp_path), '', '', 'delegate',
-                                          'direct', None, '', progress=lambda: None, **overrides)
+                                          'test_backup', None, '', progress=lambda: None, **overrides)
             env = adapter.await_args.kwargs['env']
-            assert TURN_CTX_FILE_ENV not in env
-            assert tuple(get_turn_env(key, environ=env) for key in (PARALLEL, LOCK_WAIT)) == expected
+            assert env[TURN_CTX_FILE_ENV] == env['CREWDECK_TURN_CTX_FILE'] == str(ctx)
+            assert tuple(env[key] for key in (PARALLEL, LOCK_WAIT)) == expected
+            assert tuple(get_turn_env(key, environ=env) for key in (PARALLEL, LOCK_WAIT)) == (
+                parent.get(PARALLEL, expected[0]), parent.get(LOCK_WAIT, expected[1]))
     asyncio.run(scenario())
 
 
@@ -170,7 +213,7 @@ def test_harness_lock_budget(db, tmp_path, monkeypatch, pref, explicit, raw, exp
         now += seconds
     monkeypatch.setattr(harness, 'time', SimpleNamespace(monotonic=lambda: now, time=time.time))
     monkeypatch.setattr(asyncio, 'sleep', sleep)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'test_backup')
     lock_root = harness.snap_mod.default_storage_root('subagent_locks', db, workspace)
     with harness.snap_mod.acquire_workspace_write_lock(workspace, 'holder', lock_root):
         result = asyncio.run(harness.run_harness_subagent('codex', '检查', str(workspace), db=db,
@@ -220,10 +263,12 @@ def model_reply(protocol, calls=(), content=''):
 
 
 @pytest.mark.parametrize('protocol', ['openai', 'responses'])
-@pytest.mark.parametrize('limit', [1, 2, 4])
+@pytest.mark.parametrize('limit', [1, 2, 4, 6, 8])
 def test_parallel_tools_and_review(db, tmp_path, monkeypatch, limit, protocol):
     active = peak = 0
     full, second_done = asyncio.Event(), asyncio.Event()
+    task_ids = list('0123456789')
+    review_keys = [key for key in task_ids if key not in ('0', '2')]
     finished, requests, observed_progress = [], [], set()
     acc = cli.StreamTurnAccumulator('custom')
 
@@ -255,7 +300,7 @@ def test_parallel_tools_and_review(db, tmp_path, monkeypatch, limit, protocol):
     def read(key):
         return tool('read' + key, 'read_file', path=key)
 
-    first = [tool('child' + key, 'run_subagent', task=key, allowed_paths=[key]) for key in '01234'] + [read('0')]
+    first = [tool('child' + key, 'run_subagent', task=key, allowed_paths=[key]) for key in task_ids] + [read('0')]
     def upstream(request):
         body = json.loads(request.content)
         requests.append(body)
@@ -273,12 +318,13 @@ def test_parallel_tools_and_review(db, tmp_path, monkeypatch, limit, protocol):
                 results = [(m['tool_call_id'], m['content']) for m in messages if m.get('role') == 'tool']
             assert [key for key, _ in results] == [call['id'] for call in first]
             assert results[2][1] == '单个子任务异常' and results[-1][1] == '1: 完成 0'
-            for index in (0, 1, 3, 4):
-                assert results[index][1].startswith(f'完成 {index}\n[主审审查要求]')
+            for index in range(len(task_ids)):
+                if index != 2:
+                    assert results[index][1].startswith(f'完成 {task_ids[index]}\n[主审审查要求]')
             return model_reply(protocol, content='提前结束')
         if len(requests) == 3:
             assert '你尚未调用' in messages[-1]['content']
-            return model_reply(protocol, [read(key) for key in '134'])
+            return model_reply(protocol, [read(key) for key in review_keys])
         assert len(requests) == 4
         return model_reply(protocol, content='审查结论：通过')
 
@@ -294,20 +340,20 @@ def test_parallel_tools_and_review(db, tmp_path, monkeypatch, limit, protocol):
     turn = providers.run_openai_chat_agent_turn(provider, '', '', '执行并审查', str(tmp_path), 'delegate', None,
         acc, progress, lambda: False, db=db, default_subagent='codex', delegate_max_parallel=limit, subagent_lock_wait_sec=120)
     assert asyncio.run(asyncio.wait_for(turn, 5)) == (0, '')
-    assert sorted(finished) == list('01234') and peak == limit and active == 0
+    assert sorted(finished) == task_ids and peak == limit and active == 0
     if limit == 1:
-        assert finished == list('01234')
+        assert finished == task_ids
     else:
         assert finished.index('1') < finished.index('0')
     assert len(requests) == 4 and acc.content == '审查结论：通过'
-    assert observed_progress == {('child' + key, f'会话：{key}｜已使用 1 个工具') for key in '01234'}
+    assert observed_progress == {('child' + key, f'会话：{key}｜已使用 1 个工具') for key in task_ids}
     assert {ev['id']: ev['status'] for ev in acc.tool_events} == {
-        **{'child' + key: 'error' if key == '2' else 'done' for key in '01234'},
-        **{'read' + key: 'done' for key in '0134'}}
+        **{'child' + key: 'error' if key == '2' else 'done' for key in task_ids},
+        **{'read' + key: 'done' for key in ['0', *review_keys]}}
 
 
 def test_child_environment_is_per_run(db, tmp_path, monkeypatch):
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'test_backup')
     create = asyncio.create_subprocess_exec
     observed = {}
     async def spawn(*args, **options):

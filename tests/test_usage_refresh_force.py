@@ -16,6 +16,12 @@ from modules.http_routes import build_api_app
 from modules.swr import Snapshot
 
 
+@pytest.fixture(autouse=True)
+def _private_auth_mode(monkeypatch):
+    """本组路由测试按内网免登模式运行，避免宿主环境密码模式干扰。"""
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
+
+
 def test_force_starts_independent_refresh_and_old_task_cannot_overwrite():
     async def run():
         snap = Snapshot('force', 60)
@@ -110,7 +116,8 @@ def _cards(db: HubDatabase, stamp: int) -> list[dict]:
     group = ea.accounts(db, 'agy')
     return [
         dict(engine='agy', account_id=str(item['id']), account_label=str(item.get('name') or item['id']),
-             is_active=str(item['id']) == group['active'], updated_at=stamp, logged_in=True, windows=[])
+             is_active=str(item['id']) == group['active'], updated_at=stamp, logged_in=True, windows=[],
+             token_usage=None, cooldowns=[], rate_limited=False)
         for item in group['items']
     ]
 
@@ -221,4 +228,26 @@ def test_force_summary_bypasses_background_warm_and_newer_force_wins(monkeypatch
         await app.state.stop_quota_prefetch()
 
     asyncio.run(run())
+    db.close()
+
+
+def test_agy_force_live_refresh_ignores_failure_cooldown(monkeypatch, tmp_path):
+    """账号处于失败冷却期时，手动强刷仍必须真实执行 AGY 实时探测。"""
+    monkeypatch.setattr(ea, 'ROOT', tmp_path / 'accounts')
+    db = HubDatabase(tmp_path / 'db')
+    inspector = usage_core.QuotaInspector(LocalExitProxyRouter(), db)
+    account = ea.active(db, 'agy')
+    inspector._agy_query_failed_at[account] = usage_core.time.monotonic()
+    monkeypatch.setattr(inspector, '_engine_installed', lambda _engine: True)
+    monkeypatch.setattr(usage_core, 'has_local_auth', lambda *_args: True)
+    bound = AsyncMock(return_value={
+        'ok': True,
+        'quota': {'engine': 'agy', 'logged_in': True, 'updated_at': 123, 'windows': []},
+    })
+    monkeypatch.setattr(inspector, '_query_agy_quota_bound', bound)
+
+    cards = asyncio.run(inspector.inspect_engine_accounts('agy', force=True, live_agy=True))
+
+    bound.assert_awaited_once()
+    assert cards[0]['account_id'] == account and cards[0]['updated_at'] == 123
     db.close()

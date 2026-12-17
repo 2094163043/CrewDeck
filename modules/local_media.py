@@ -111,7 +111,7 @@ _REMOTE_URI_PREFIXES = (
     "javascript:", "data:", "vbscript:", "/api/", "/static/",
 )
 # 未显式传入工作区时，允许作为相对图片路径基站的易失目录
-_SNAPSHOT_BASE_ROOTS = (str(hub_config.APP_ROOT), str(Path(tempfile.gettempdir())))
+_SNAPSHOT_BASE_ROOTS = ("/data/apps", "/opt", "/tmp")
 
 _READ_CHUNK = 4096
 
@@ -272,8 +272,8 @@ def _app_root_allowed(
 
 
 def _outside_allowed(target: Path, *, workspace_paths: list[Path]) -> bool:
-    """校验 APP_ROOT 外部路径：仅显式工作区、应用目录与系统临时目录。"""
-    allowed_dirs = [*workspace_paths, Path(hub_config.APP_ROOT), Path(tempfile.gettempdir())]
+    """校验 APP_ROOT 外部路径：仅工作区、/data/apps、/opt、/tmp。"""
+    allowed_dirs = [*workspace_paths, Path("/data/apps"), Path("/opt"), Path("/tmp")]
     return any(_is_under(target, _resolve_root(d)) for d in allowed_dirs)
 
 

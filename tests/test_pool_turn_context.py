@@ -172,7 +172,8 @@ def test_grandchild_environment(tmp_path, monkeypatch):
     ctx = TurnContextFile()
     ctx.write_from_env(dict(TAILAI_THREAD_ID='current', TAILAI_MESSAGE_ID='202',
                             TAILAI_SUBAGENT_DEPTH='1', TAILAI_PARENT_PERMISSION_MODE='plan',
-                            TAILAI_PARENT_SUBAGENT_ID='ancestor', TAILAI_DEFAULT_SUBAGENT='codex'))
+                            TAILAI_PARENT_SUBAGENT_ID='ancestor', TAILAI_DEFAULT_SUBAGENT='codex',
+                            TAILAI_TURN_TOKEN=str('demo-turn-ctx-marker')))
     monkeypatch.setenv(TURN_CTX_FILE_ENV, str(ctx.path))
     monkeypatch.setenv('TAILAI_SUBAGENT_DEPTH', '2')
     monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT_MODEL', 'stale')
@@ -191,6 +192,9 @@ def test_grandchild_environment(tmp_path, monkeypatch):
         assert result['ok'], result['error']
         child, = captured
         assert TURN_CTX_FILE_ENV not in child
+        assert 'CREWDECK_TURN_CTX_FILE' not in child
+        assert 'TAILAI_TURN_TOKEN' not in child
+        assert 'CREWDECK_TURN_TOKEN' not in child
         assert child['TAILAI_THREAD_ID'] == 'current' and child['TAILAI_MESSAGE_ID'] == '202'
         assert child['TAILAI_PARENT_SUBAGENT_ID'] == 'child-run' and child['TAILAI_SUBAGENT_DEPTH'] == '2'
         assert child['TAILAI_PARENT_PERMISSION_MODE'] == 'plan' and child['TAILAI_DEFAULT_SUBAGENT_MODEL'] == ''

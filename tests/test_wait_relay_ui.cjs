@@ -7,6 +7,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const SOURCE = fs.readFileSync(path.join(__dirname, '../static/src/91_wait_relay.js'), 'utf8');
+// 直接读取宿主源码，后续提取真实 buildWaitRelayHooks 做集成验证。
+const SHELL_SOURCE = fs.readFileSync(path.join(__dirname, '../static/src/10_shell_threads.js'), 'utf8');
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 class FakeClassList {
@@ -162,6 +164,20 @@ class FakeElement {
   matches(selector) {
     return String(selector).split(',').some((part) => this.matchesSimple(part.trim()));
   }
+  // 补齐真实 DOM 的祖先查询与包含判断，供模型/模式选择器在沙箱中复用。
+  closest(selector) {
+    let node = this;
+    while (node) {
+      if (node.matches && node.matches(selector)) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+  contains(node) {
+    if (!node) return false;
+    if (node === this) return true;
+    return this.children.some((child) => child.contains && child.contains(node));
+  }
   matchesSimple(selector) {
     if (!selector) return false;
     let rest = selector;
@@ -275,6 +291,20 @@ function boot() {
   };
 
   const sandbox = { window, document, console, setTimeout, clearTimeout };
+  const revoked = []; // 附件 ObjectURL 释放记录，验证移除与关窗均不泄漏。
+  let objectUrlSeq = 0;
+  sandbox.URL = {
+    createObjectURL() { return 'blob:wr-test-' + (++objectUrlSeq); },
+    revokeObjectURL(url) { revoked.push(url); },
+  };
+  // 默认 FileReader 桩：模拟真实 data URL 回包，便于断言提交为纯 Base64。
+  sandbox.FileReader = class {
+    readAsDataURL(file) {
+      this.result = 'data:' + (file.type || 'application/octet-stream') + ';base64,'
+        + Buffer.from(file.text || '').toString('base64');
+      if (this.onload) this.onload();
+    }
+  };
   sandbox.globalThis = sandbox;
   sandbox.apiFetch = apiFetch; // 模块 resolveFetch 优先命中 bundle 作用域的 apiFetch
   // sessionStorage 桩：验证折叠态持久化读写，Map 实现，隐私模式降级路径不在此覆盖。
@@ -294,7 +324,7 @@ function boot() {
     onRefresh() { calls.push({ path: '__hook:onRefresh', method: 'HOOK', body: null }); },
   };
   return {
-    api, sandbox, document, window, calls, toasts, hooks, sessionStore,
+    api, sandbox, document, window, calls, toasts, hooks, sessionStore, revoked,
     setResponder(fn) { responder = fn; },
   };
 }
@@ -318,6 +348,28 @@ function assertHandoffOptions(mask, initial = 'none') {
   assert.ok(!mask.textContent.includes('交接内容'), '不得再显示旧交接内容标签');
 }
 
+// 执行模式三段控件：顺序、文案、选中态与说明必须和受控值一致。
+function assertPermissionOptions(mask, initial = 'auto') {
+  const buttons = mask.querySelectorAll('[data-wr-permission-mode]');
+  assert.equal(buttons.length, 3, '执行模式必须渲染三个分段按钮');
+  assert.deepEqual(buttons.map((btn) => btn.getAttribute('data-wr-permission-mode')), ['auto', 'plan', 'delegate']);
+  assert.deepEqual(buttons.map((btn) => btn.textContent), ['读写执行', '只读规划', '主审子做']);
+  buttons.forEach((btn) => {
+    const selected = btn.getAttribute('data-wr-permission-mode') === initial;
+    assert.equal(btn.classList.contains('is-selected'), selected);
+    assert.equal(btn.getAttribute('aria-pressed'), selected ? 'true' : 'false');
+  });
+  const labels = Array.from(mask.querySelectorAll('.wr-field-label')).map((node) => node.textContent);
+  assert.ok(labels.indexOf('执行模型') < labels.indexOf('执行模式'));
+  assert.ok(labels.indexOf('执行模式') < labels.indexOf('触发时机'));
+  const hints = {
+    auto: '当前主模型直接读写工作区并执行命令',
+    plan: '仅分析与输出方案，所有写入操作与子代理均锁定只读',
+    delegate: '主对话负责方案与只读审查，编码与验证委派给默认执行子代理',
+  };
+  assert.ok(mask.textContent.includes(hints[initial]), '执行模式说明必须跟随选中态');
+}
+
 // ===== 样式注入与契约 =====
 async function testApiMountAndStyleContract() {
   const app = boot();
@@ -328,6 +380,15 @@ async function testApiMountAndStyleContract() {
   assert.equal(styles.length, 1, 'ensureStyles 必须幂等，只注入一份样式');
   const css = styles[0].textContent;
 
+  assert.match(css, /\.wr-permission-seg\{[^}]*flex-wrap:\s*nowrap/);
+  assert.match(css, /\.wr-permission-seg \.wr-seg-btn\{[^}]*flex:\s*1 1 0[^}]*min-width:\s*0/);
+  // 前置会话标题与快捷按钮两端对齐，窄屏标签收缩、按钮单行省略。
+  assert.match(css, /\.wr-field-head\{[^}]*display:\s*flex[^}]*justify-content:\s*space-between[^}]*min-width:\s*0/);
+  assert.match(css, /\.wr-field-head>\.wr-field-label\{[^}]*white-space:\s*nowrap[^}]*text-overflow:\s*ellipsis/);
+  assert.match(css, /\.wr-quick-btn\{[^}]*border-radius:\s*999px[^}]*white-space:\s*nowrap[^}]*text-overflow:\s*ellipsis/);
+  assert.match(css, /\.wr-quick-btn\.is-selected\{[^}]*background:\s*var\(--accent-soft\)/);
+  assert.match(css, /\.wr-quick-btn:disabled\{[^}]*cursor:\s*not-allowed/);
+  assert.match(css, /\.wr-wait-mode\{[^}]*border-radius:\s*999px/);
   // 无大面积毛玻璃：全模块禁用 backdrop-filter（样式正文不得出现任何有效声明）。
   assert.doesNotMatch(css, /backdrop-filter/i, '不得使用 backdrop-filter');
   // 无硬编码深色阴影：阴影必须全部来自 app.css 双主题四级阴影变量。
@@ -787,6 +848,7 @@ async function testRelayModalFromUpstreamCreateTarget() {
   assert.equal(create.body.trigger_on, 'done', '默认触发策略必须是全部成功触发');
   assert.equal(create.body.handoff_mode, 'none', '默认发送内容必须是仅发指令');
   assert.equal(create.body.auto_accept_recommended, false);
+  assert.equal(create.body.permission_mode, 'auto', '快捷接力默认继承读写执行');
   assert.equal(savedRelay.id, 'r9', 'onSaved 必须收到新建规则');
   assert.equal(savedThread.id, 'new1', 'onSaved 必须收到新建的下游会话以便切换');
   assert.match(toasts.at(-1).text, /接力已创建/);
@@ -820,8 +882,9 @@ async function testRelayModalFanInForTarget() {
   // 切换为结束即触发、附前置会话链接、打开自动采纳。
   mask.querySelector('[data-wr-trigger="any_end"]').click();
   assert.equal(mask.querySelector('[data-wr-trigger="any_end"]').classList.contains('is-selected'), true);
-  assert.match(mask.querySelector('.wr-field-hint').textContent, /全部前置会话结束即触发/);
-  assert.match(mask.querySelector('.wr-field-hint').textContent, /失败项会标注（失败）/);
+  const triggerHint = mask.querySelector('[data-wr-trigger="any_end"]').closest('.wr-field').querySelector('.wr-field-hint');
+  assert.match(triggerHint.textContent, /全部前置会话结束即触发/);
+  assert.match(triggerHint.textContent, /失败项会标注（失败）/);
   mask.querySelector('[data-wr-handoff="links"]').click();
   assertHandoffOptions(mask, 'links');
   assert.match(mask.textContent, /仅在指令前附一行前置会话链接/);
@@ -848,6 +911,7 @@ async function testRelayModalFanInForTarget() {
   assert.equal(create.body.trigger_on, 'any_end');
   assert.equal(create.body.handoff_mode, 'links');
   assert.equal(create.body.auto_accept_recommended, true);
+  assert.equal(create.body.permission_mode, 'auto', '多路接力也必须携带执行模式');
   assert.equal(document.getElementById('wr-relay-modal'), null);
 }
 
@@ -899,6 +963,7 @@ async function testRelayModalEditPatch() {
   assert.equal(patch.body.trigger_on, 'any_end');
   assert.equal(patch.body.handoff_mode, 'none');
   assert.equal(patch.body.auto_accept_recommended, false);
+  assert.equal(patch.body.permission_mode, 'auto', '编辑接力也必须携带执行模式');
   assert.equal(saved.id, 'r1', 'onSaved 必须收到保存后的规则');
   assert.match(toasts.at(-1).text, /已保存/);
   assert.equal(document.getElementById('wr-relay-modal'), null);
@@ -1285,7 +1350,7 @@ async function testRelayModalBlankTargetGlobalCreate() {
       engine: 'claude',
       model: 'kimi-k2',
       reasoning_effort: 'high',
-      permission_mode: 'yolo',
+      permission_mode: 'auto',
       exit_mode: 'on_idle',
     },
     hooks: { onToast(text, kind) { toasts.push({ text, kind }); } },
@@ -1300,6 +1365,9 @@ async function testRelayModalBlankTargetGlobalCreate() {
 
   // 选中前置并提交：走全局 POST /api/relays。
   mask.querySelectorAll('.wr-cand')[0].click();
+  assertPermissionOptions(mask, 'auto');
+  mask.querySelector('[data-wr-permission-mode="delegate"]').click();
+  assertPermissionOptions(mask, 'delegate');
   typeInto(mask.querySelector('.wr-prompt'), '等待重构完成后输出迁移报告');
   app.setResponder(() => jsonReply({
     relay: { id: 'r7', status: 'waiting', target_thread_id: 'nt1' },
@@ -1319,7 +1387,7 @@ async function testRelayModalBlankTargetGlobalCreate() {
   assert.equal(create.body.engine, 'claude');
   assert.equal(create.body.model, 'kimi-k2');
   assert.equal(create.body.reasoning_effort, 'high');
-  assert.equal(create.body.permission_mode, 'yolo');
+  assert.equal(create.body.permission_mode, 'delegate', '弹窗新选模式必须覆盖 draftConfig 旧值');
   assert.equal(create.body.exit_mode, 'on_idle');
   // onSaved 必须拿到新规则与新下游会话，供 60/90 立即同步内存态并切入。
   assert.equal(savedRelay.id, 'r7');
@@ -1569,7 +1637,8 @@ async function openModelModal(app, extra = {}) {
 }
 
 function fillAndSubmit(app, mask) {
-  mask.querySelectorAll('.wr-cand')[0].click();
+  const first = mask.querySelector('.wr-cand');
+  if (first && !first.classList.contains('is-selected')) first.click();
   mask.querySelector('.wr-prompt').value = '继续执行';
   mask.querySelector('[data-wr-action="submit"]').click();
 }
@@ -1990,6 +2059,7 @@ async function testApplySavedRelayMergesTargetModelPrefs() {
     target_thread: {
       id: 'down1', preferred_engine: 'codex', preferred_model: 'codex-fast', preferred_effort: 'high',
       preferred_account_mode: 'fixed', preferred_account: 'x1',
+      permission_mode: 'delegate', subagent_override: 'reviewer',
     },
   }, null, '');
   assert.equal(active.preferred_engine, 'codex');
@@ -1997,11 +2067,14 @@ async function testApplySavedRelayMergesTargetModelPrefs() {
   assert.equal(active.preferred_effort, 'high');
   assert.equal(active.preferred_account_mode, 'fixed');
   assert.equal(active.preferred_account, 'x1');
+  assert.equal(active.permission_mode, 'delegate');
+  assert.equal(active.subagent_override, 'reviewer');
   assert.equal(state.threads[0], active);
   const created = {
     id: 'down2', title: '新建下游',
     preferred_engine: 'codex', preferred_model: 'codex-fast', preferred_effort: 'high',
     preferred_account_mode: 'fixed', preferred_account: 'x1',
+    permission_mode: 'plan', subagent_override: 'reviewer',
   };
   const beforeActive = state.activeThread;
   app.api.applySavedRelayToState(state, {
@@ -2012,7 +2085,8 @@ async function testApplySavedRelayMergesTargetModelPrefs() {
   assert.equal(state.activeThread, createdEntry, '传入 newThread 时必须同步切换活跃对象');
   assert.notEqual(state.activeThread, beforeActive, '新建下游不得继续指向原活跃会话');
   assert.equal(createdEntry.waiting_relay.relay_id, 'r2');
-  for (const key of ['preferred_engine', 'preferred_model', 'preferred_effort', 'preferred_account_mode', 'preferred_account']) {
+  for (const key of ['preferred_engine', 'preferred_model', 'preferred_effort', 'preferred_account_mode', 'preferred_account',
+    'permission_mode', 'subagent_override']) {
     assert.equal(state.activeThread[key], created[key], '切入 newThread 时必须保留偏好字段：' + key);
   }
 }
@@ -2044,6 +2118,670 @@ async function testApplySavedRelaySelfContainedClear() {
   assert.equal(state.activeThread.waiting_relay, null, '独立提取的清除路径必须清理活跃对象');
 }
 
+// ===== 执行模式：三选项渲染/切换与四种打开方式的默认继承 =====
+async function testPermissionModeControlAndInheritance() {
+  const app = boot();
+  const threads = [{ id: 'up1', title: '上游' }];
+  const cases = [
+    {
+      name: 'from_upstream', initial: 'plan',
+      opts: { mode: 'from_upstream', upstreamThread: { id: 'up1', permission_mode: 'plan' }, targetThread: { id: 'down1', permission_mode: 'delegate' } },
+    },
+    {
+      name: 'for_target', initial: 'delegate',
+      opts: { mode: 'for_target', upstreamThread: { id: 'up1', permission_mode: 'plan' }, targetThread: { id: 'down1', permission_mode: 'delegate' } },
+    },
+    {
+      name: 'edit', initial: 'plan',
+      opts: { mode: 'edit', relay: { id: 'r1', target_thread_id: 'down1', watch_thread_ids: ['up1'], prompt: '旧指令' }, upstreamThread: { id: 'up1', permission_mode: 'delegate' }, targetThread: { id: 'down1', permission_mode: 'plan' } },
+    },
+    {
+      name: 'blankTarget', initial: 'delegate',
+      opts: { mode: 'for_target', targetThread: null, draftConfig: { permission_mode: 'delegate' } },
+    },
+    { name: 'invalid', initial: 'auto', opts: { mode: 'for_target', targetThread: { id: 'down1', permission_mode: 'yolo' } } },
+  ];
+  for (const item of cases) {
+    const mask = app.api.openRelayModal({ threads, ...item.opts });
+    assertPermissionOptions(mask, item.initial);
+    assert.equal(app.calls.filter((call) => call.method === 'GET').length, 0,
+      item.name + ' 已有合法来源时不得额外补拉详情');
+    mask.querySelector('[data-wr-action="close"]').click();
+  }
+  const switched = app.api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down1', permission_mode: 'auto' }, threads,
+  });
+  ['plan', 'delegate', 'auto'].forEach((mode) => {
+    switched.querySelector('[data-wr-permission-mode="' + mode + '"]').click();
+    assertPermissionOptions(switched, mode);
+  });
+}
+
+// ===== 执行模式：活跃会话状态兼容、详情异步补拉与用户选择/关闭竞态 =====
+async function testPermissionModeLiveStateAndAsyncFallback() {
+  const app = boot();
+  const threads = [{ id: 'up1', title: '上游' }];
+  const openTarget = (hooks = {}, extra = {}) => app.api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down1' }, threads, hooks, ...extra,
+  });
+  let state = { activeThreadId: 'down1', activeThread: { id: 'down1' }, permissionMode: 'plan' };
+  let mask = openTarget({ getState: () => state });
+  assertPermissionOptions(mask, 'plan');
+  assert.equal(app.calls.length, 0, '活跃会话控件状态可直接继承，无需请求');
+  mask.remove();
+  state = { activeThreadId: 'down1', activeThread: { id: 'down1', permission_mode: 'delegate' }, permissionMode: 'plan' };
+  app.window.state = state;
+  mask = openTarget();
+  assertPermissionOptions(mask, 'delegate', '活跃线程字段优先于控件状态');
+  assert.equal(app.calls.length, 0, 'window.state 活跃线程字段可直接继承');
+  mask.remove();
+  app.window.state = { activeThreadId: 'other', activeThread: { id: 'other', permission_mode: 'plan' }, permissionMode: 'plan' };
+  mask = openTarget({ lookupThread: (id) => ({ id, permission_mode: 'delegate' }) });
+  assertPermissionOptions(mask, 'delegate');
+  assert.equal(app.calls.length, 0, '完整会话查询 hook 可直接继承');
+  mask.remove();
+
+  mask = openTarget({ getThreadDetail: async () => ({ thread: { id: 'down1', permission_mode: 'plan' } }) });
+  await flush();
+  assertPermissionOptions(mask, 'plan', '宿主详情加载能力可补齐未知模式');
+  assert.equal(app.calls.length, 0, '宿主详情 hook 不应重复调用全局请求出口');
+  mask.remove();
+
+  // 模拟浏览器真实挂载环境；旧沙箱没有 window.fetch，保持零额外 GET。
+  app.window.fetch = () => Promise.resolve({});
+  app.window.state = { activeThreadId: 'down1', activeThread: { id: 'down1' }, permissionMode: 'auto' };
+  mask = openTarget();
+  assertPermissionOptions(mask, 'auto');
+  assert.equal(app.calls.length, 0, '已知活跃会话就是 auto 时不得补拉详情');
+  mask.remove();
+  app.window.state = { activeThreadId: 'other', activeThread: { id: 'other' }, permissionMode: 'plan' };
+
+  let resolveDetail;
+  app.setResponder(() => new Promise((resolve) => { resolveDetail = resolve; }));
+  mask = openTarget();
+  assertPermissionOptions(mask, 'auto', '详情返回前先展示默认模式');
+  const getCall = app.calls.find((call) => call.method === 'GET' && call.path === '/api/threads/down1');
+  assert.ok(getCall, '裁剪字段必须静默补拉目标会话详情');
+  resolveDetail(jsonReply({ thread: { id: 'down1', permission_mode: 'plan' } }));
+  await flush();
+  assertPermissionOptions(mask, 'plan', '异步详情返回后同步选中态与说明');
+  assert.equal(app.toasts.length, 0, '补拉不得弹提示');
+  mask.remove();
+
+  resolveDetail = null;
+  mask = openTarget();
+  mask.querySelector('[data-wr-permission-mode="delegate"]').click();
+  resolveDetail(jsonReply({ thread: { id: 'down1', permission_mode: 'plan' } }));
+  await flush();
+  assertPermissionOptions(mask, 'delegate', '用户手动切换后不得被在途详情覆盖');
+  fillAndSubmit(app, mask);
+  await flush();
+  assert.equal(app.calls.filter((call) => call.method === 'POST').at(-1).body.permission_mode, 'delegate');
+
+  resolveDetail = null;
+  mask = openTarget();
+  mask.querySelector('[data-wr-action="close"]').click();
+  resolveDetail(jsonReply({ thread: { id: 'down1', permission_mode: 'plan' } }));
+  await flush();
+  assert.equal(app.document.getElementById('wr-relay-modal'), null, '关闭后补拉不得重新打开或修改弹窗');
+
+  app.setResponder(() => { throw new Error('详情读取失败'); });
+  mask = openTarget();
+  await flush();
+  assertPermissionOptions(mask, 'auto', '补拉失败保持默认模式');
+  assert.equal(app.toasts.length, 0, '补拉失败必须静默忽略');
+  assert.equal(mask.querySelector('.wr-modal-error').hidden, true, '补拉失败不得污染提交错误区');
+}
+
+// ===== 执行模式：四种提交路径携带新值，目标会话回调与空白草稿覆盖 =====
+async function testPermissionModeFourPayloadsAndTargetCallback() {
+  const cases = [
+    { mode: 'from_upstream', initial: 'plan', picked: 'auto', upstreamThread: { id: 'up1', permission_mode: 'plan' }, path: '/api/threads/up1/relays', method: 'POST' },
+    { mode: 'for_target', initial: 'auto', picked: 'plan', targetThread: { id: 'down1', permission_mode: 'auto' }, path: '/api/threads/down1/relays', method: 'POST' },
+    { mode: 'edit', initial: 'delegate', picked: 'plan', targetThread: { id: 'down1', permission_mode: 'delegate' }, relay: { id: 'r1', target_thread_id: 'down1', watch_thread_ids: ['up1'], prompt: '旧指令' }, path: '/api/threads/down1/relays/r1', method: 'PATCH' },
+    { mode: 'for_target', initial: 'plan', picked: 'delegate', targetThread: null, draftConfig: { permission_mode: 'plan', workspace_dir: '/tmp/ws' }, path: '/api/relays', method: 'POST' },
+  ];
+  for (const item of cases) {
+    const app = boot();
+    const updated = [];
+    const mask = app.api.openRelayModal({
+      mode: item.mode, upstreamThread: item.upstreamThread, targetThread: item.targetThread,
+      relay: item.relay, draftConfig: item.draftConfig, threads: [{ id: 'up1', title: '上游' }],
+      hooks: { onTargetThreadUpdated: (target) => updated.push(target) },
+    });
+    assertPermissionOptions(mask, item.initial);
+    mask.querySelector('[data-wr-permission-mode="' + item.picked + '"]').click();
+    app.setResponder(() => jsonReply({
+      relay: { id: 'r2', status: 'waiting' },
+      target_thread: { id: item.targetThread ? 'down1' : 'new1', permission_mode: item.picked, subagent_override: 'reviewer' },
+    }));
+    fillAndSubmit(app, mask);
+    await flush();
+    const call = app.calls.find((entry) => entry.path === item.path && entry.method === item.method);
+    assert.ok(call, item.mode + ' 必须发出对应请求');
+    assert.equal(call.body.permission_mode, item.picked, item.mode + ' 必须携带弹窗新选的执行模式');
+    if (item.targetThread || item.draftConfig) {
+      assert.deepEqual(JSON.parse(JSON.stringify(updated)),
+        [{ id: item.targetThread ? 'down1' : 'new1', permission_mode: item.picked, subagent_override: 'reviewer' }],
+        item.mode + ' 保存后必须同步目标会话回调');
+    } else {
+      assert.equal(updated.length, 0, '快捷接力不得误报已有目标更新');
+    }
+    if (item.draftConfig) {
+      assert.equal(call.body.workspace_dir, '/tmp/ws', '其余空白草稿字段仍须透传');
+    }
+  }
+}
+
+// ===== 等待横条：执行模式胶囊与模式变更签名刷新 =====
+async function testWaitingBannerPermissionModePillAndRefresh() {
+  const app = boot();
+  const host = app.document.createElement('div');
+  const thread = {
+    id: 'down1', permission_mode: 'plan', preferred_engine: 'agy', preferred_model: 'neon-high',
+    waiting_relay: { relay_id: 'r1', status: 'waiting', watch_thread_ids: ['up1'], watch_titles: ['上游'] },
+  };
+  app.api.renderWaitingBanner(host, thread, {});
+  let pill = host.querySelector('.wr-wait-mode');
+  assert.ok(pill, '等待横条必须展示执行模式胶囊');
+  assert.equal(pill.textContent, '只读规划');
+  assert.equal(pill.getAttribute('data-wr-permission-mode'), 'plan');
+  assert.equal(pill.getAttribute('aria-label'), '执行模式：只读规划');
+  const headChildren = pill.parentNode.children;
+  assert.equal(headChildren.indexOf(pill), headChildren.indexOf(host.querySelector('.wr-wait-model')) + 1,
+    '模式胶囊必须紧邻模型胶囊');
+  const oldPill = pill;
+  app.api.renderWaitingBanner(host, thread, {});
+  assert.equal(host.querySelector('.wr-wait-mode'), oldPill, '相同模式签名不得重复重建');
+  thread.permission_mode = 'delegate';
+  app.api.renderWaitingBanner(host, thread, {});
+  pill = host.querySelector('.wr-wait-mode');
+  assert.notEqual(pill, oldPill, '模式变更必须进入渲染签名并刷新节点');
+  assert.equal(pill.textContent, '主审子做');
+  thread.permission_mode = 'yolo';
+  app.api.renderWaitingBanner(host, thread, {});
+  assert.equal(host.querySelector('.wr-wait-mode'), null, '非法模式不得展示胶囊');
+  thread.permission_mode = 'auto';
+  app.api.renderWaitingBanner(host, thread, {});
+  assert.equal(host.querySelector('.wr-wait-mode').textContent, '读写执行');
+}
+
+// ===== 接力附件：粘贴 / 选择 / 拖拽 / 缩略图 / 移除 =====
+async function testRelayAttachmentInteractions() {
+  const app = boot();
+  const { api, document } = app;
+  const mask = api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down1' },
+    threads: [{ id: 'u1', title: '上游' }],
+  });
+  const prompt = mask.querySelector('.wr-prompt');
+  const input = mask.querySelector('.wr-att-input');
+  assert.equal(input.type, 'file');
+  assert.equal(input.multiple, true);
+  assert.equal(mask.querySelector('[data-wr-action="pick-files"]').type, 'button');
+  assert.ok(mask.textContent.includes('最多 8 个 / 8 MiB'));
+
+  // clipboardData.files 优先：图片生成缩略图并显示文件名。
+  const paste = new FakeEvent('paste', { bubbles: true, cancelable: true });
+  paste.clipboardData = { files: [{ name: '截图.png', type: 'image/png', size: 5, text: 'png' }], items: [] };
+  prompt.dispatchEvent(paste);
+  assert.equal(paste.defaultPrevented, true, '附件粘贴必须阻止默认文本插入');
+  assert.deepEqual(mask.querySelectorAll('.wr-att-chip').map((chip) => chip.textContent), ['截图.png×']);
+  assert.equal(mask.querySelector('.wr-att-thumb').src, 'blob:wr-test-1');
+
+  // files 为空时回退 items，getAsFile 为 null 的条目被过滤。
+  const itemPaste = new FakeEvent('paste', { bubbles: true, cancelable: true });
+  itemPaste.clipboardData = {
+    files: [],
+    items: [
+      { kind: 'string', getAsFile: () => null },
+      { kind: 'file', getAsFile: () => ({ name: '说明.txt', type: 'text/plain', size: 3, text: 'txt' }) },
+    ],
+  };
+  dialogPaste(mask, itemPaste);
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 2, 'dialog 粘贴也应接入附件队列');
+
+  // 选择文件：input change 接入队列，并清空 input 以便重复选择。
+  input.files = [{ name: '数据.json', type: 'application/json', size: 2, text: '{}' }];
+  input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.equal(input.value, '');
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 3);
+
+  // 拖拽：高亮态随 dragover 出现，drop 阻止冒泡并添加附件。
+  const drag = new FakeEvent('dragenter', { bubbles: true, cancelable: true });
+  drag.dataTransfer = { files: [], types: ['Files'] };
+  mask.querySelector('.wr-modal').dispatchEvent(drag);
+  assert.equal(mask.querySelector('.wr-field.is-dragover') !== null, true);
+  const drop = new FakeEvent('drop', { bubbles: true, cancelable: true });
+  drop.dataTransfer = { files: [{ name: '报告.pdf', type: 'application/pdf', size: 4, text: 'pdf' }], types: ['Files'] };
+  mask.querySelector('.wr-modal').dispatchEvent(drop);
+  assert.equal(drop.defaultPrevented, true);
+  assert.equal(drop.cancelBubble, true, 'drop 不得继续冒泡到全局落区');
+  assert.equal(mask.querySelector('.wr-field.is-dragover'), null);
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 4);
+  assert.ok(mask.textContent.includes('报告.pdf'), '拖入文件必须显示文件名');
+
+  // 单个移除：释放新图片 ObjectURL 并保留其余附件。
+  mask.querySelector('[data-wr-remove-att="0"]').click();
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 3);
+  assert.deepEqual(app.revoked, ['blob:wr-test-1']);
+  assert.equal(mask.querySelector('.wr-att-thumb'), null);
+
+  // 无文件的普通文本粘贴不得被拦截，避免干扰 IME 与文本输入。
+  const textPaste = new FakeEvent('paste', { bubbles: true, cancelable: true });
+  textPaste.clipboardData = { files: [], items: [{ kind: 'string', getAsFile: () => null }] };
+  prompt.dispatchEvent(textPaste);
+  assert.equal(textPaste.defaultPrevented, false);
+  mask.querySelector('[data-wr-action="close"]').click();
+}
+
+function dialogPaste(mask, event) {
+  mask.querySelector('.wr-modal').dispatchEvent(event);
+}
+
+// ===== 接力附件：数量 / 总字节超限时整体拒绝 =====
+async function testRelayAttachmentLimits() {
+  const app = boot();
+  const { api } = app;
+  const open = () => api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down1' }, threads: [{ id: 'u1' }],
+  });
+  const mask = open();
+  const input = mask.querySelector('.wr-att-input');
+  input.files = Array.from({ length: 9 }, (_, i) => ({ name: i + '.txt', size: 1, type: 'text/plain' }));
+  input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 0, '超过 8 个时不得部分追加');
+  assert.match(mask.querySelector('.wr-modal-error').textContent, /最多添加 8 个附件/);
+
+  input.files = Array.from({ length: 8 }, (_, i) => ({ name: i + '.bin', size: 1024 * 1024 + 1, type: 'application/octet-stream' }));
+  input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 0, '超过 8 MiB 时不得部分追加');
+  assert.match(mask.querySelector('.wr-modal-error').textContent, /合计不能超过 8 MiB/);
+
+  // 恰好达到两个上限时允许添加，已有附件也计入总数与总字节。
+  input.files = Array.from({ length: 8 }, (_, i) => ({ name: i + '.bin', size: 1024 * 1024, type: 'application/octet-stream' }));
+  input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 8);
+  input.files = [{ name: 'extra.txt', size: 1, type: 'text/plain' }];
+  input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.match(mask.querySelector('.wr-modal-error').textContent, /最多添加 8 个附件/);
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 8);
+  mask.querySelector('[data-wr-action="close"]').click();
+}
+
+// ===== 接力附件：仅附件无文字可提交，编码为纯 Base64 =====
+async function testRelayAttachmentOnlySubmit() {
+  const app = boot();
+  const { api, calls } = app;
+  const mask = api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down1' }, threads: [{ id: 'u1' }],
+  });
+  mask.querySelector('[data-wr-action="submit"]').click();
+  assert.match(mask.querySelector('.wr-modal-error').textContent, /请填写接力指令或添加至少一个附件/);
+  mask.querySelector('.wr-cand').click();
+  const input = mask.querySelector('.wr-att-input');
+  input.files = [{ name: '图片.png', size: 5, type: 'image/png', text: 'hello' }];
+  input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
+  mask.querySelector('[data-wr-action="submit"]').click();
+  await flush();
+  await flush();
+  const request = calls.find((call) => call.path === '/api/threads/down1/relays');
+  assert.ok(request, '仅附件提交必须发出创建请求，实际请求：' + JSON.stringify(calls) + ' 弹窗错误：' + mask.querySelector('.wr-modal-error').textContent);
+  assert.equal(request.body.prompt, '请查看附件。', '仅附件时提交非空默认指令，兼容创建与编辑接口');
+  assert.deepEqual(request.body.attachments, [{ name: '图片.png', data: Buffer.from('hello').toString('base64') }]);
+  assert.equal(request.body.attachments[0].data.startsWith('data:'), false, '不得包含 data URL 前缀');
+  assert.equal(app.document.getElementById('wr-relay-modal'), null);
+  assert.deepEqual(app.revoked, ['blob:wr-test-1'], '成功关窗同样释放附件预览');
+}
+
+// ===== 接力附件：空白新对话与快捷接力均发送附件-only 创建载荷 =====
+async function testRelayAttachmentCreateBranches() {
+  const scenarios = [
+    {
+      name: 'blankTarget',
+      open: (api) => api.openRelayModal({ mode: 'for_target', threads: [{ id: 'u1', title: '上游' }] }),
+      path: '/api/relays',
+    },
+    {
+      name: 'from_upstream',
+      open: (api) => api.openRelayModal({
+        mode: 'from_upstream', upstreamThread: { id: 'up1', title: '当前上游' },
+        threads: [{ id: 'up1', title: '当前上游' }],
+      }),
+      path: '/api/threads/up1/relays',
+    },
+  ];
+  for (const scenario of scenarios) {
+    const app = boot();
+    const { api, calls } = app;
+    const mask = scenario.open(api);
+    // 指令保持为空，仅添加附件；快捷模式已锁定当前上游。
+    if (scenario.name === 'blankTarget') mask.querySelector('.wr-cand').click();
+    mask.querySelector('.wr-att-input').files = [{ name: '附件.txt', size: 5, type: 'text/plain', text: 'hello' }];
+    mask.querySelector('.wr-att-input').dispatchEvent(new FakeEvent('change', { bubbles: true }));
+    app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
+    mask.querySelector('[data-wr-action="submit"]').click();
+    await flush();
+    await flush();
+    const request = calls.find((call) => call.path === scenario.path && call.method === 'POST');
+    assert.ok(request, scenario.name + ' 必须发出创建请求，实际请求：' + JSON.stringify(calls));
+    assert.equal(request.body.create_target, true);
+    assert.equal(request.body.prompt, '请查看附件。', '附件-only 创建也必须发送非空指令');
+    assert.deepEqual(request.body.attachments,
+      [{ name: '附件.txt', data: Buffer.from('hello').toString('base64') }],
+      scenario.name + ' 的最终请求对象必须包含纯 Base64 附件');
+    assert.equal(request.body.attachments[0].data.startsWith('data:'), false, '附件不得携带 data URL 前缀');
+    assert.equal(app.document.getElementById('wr-relay-modal'), null);
+  }
+}
+
+// ===== 接力附件：缺少 FileReader 时通过 arrayBuffer/text 降级读取 =====
+async function testRelayAttachmentReadFallback() {
+  const app = boot();
+  const { api, calls, sandbox } = app;
+  delete sandbox.FileReader;
+  const mask = api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down1' }, threads: [{ id: 'u1' }],
+  });
+  mask.querySelector('.wr-cand').click();
+  const binary = Uint8Array.from([0, 1, 2, 253, 254, 255]);
+  mask.querySelector('.wr-att-input').files = [{
+    name: '二进制.bin', size: binary.length, type: 'application/octet-stream',
+    arrayBuffer: async () => binary.buffer,
+  }];
+  mask.querySelector('.wr-att-input').dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
+  mask.querySelector('[data-wr-action="submit"]').click();
+  await flush();
+  await flush();
+  const request = calls.find((call) => call.path === '/api/threads/down1/relays');
+  assert.deepEqual(request.body.attachments, [{ name: '二进制.bin', data: Buffer.from(binary).toString('base64') }]);
+}
+
+// ===== 接力附件：编辑态预加载、移除既有、追加新文件及 PATCH 契约 =====
+async function testRelayAttachmentEditSubmit() {
+  const app = boot();
+  const { api, calls } = app;
+  const relay = {
+    id: 'r1', target_thread_id: 'down1', watch_thread_ids: ['u1'], prompt: '继续',
+    attachments: [
+      { rel_path: '.tailai_uploads/old.png', name: 'old.png', size: 5, mime: 'image/png', is_image: true },
+      { rel_path: '.tailai_uploads/keep.txt', name: 'keep.txt', size: 3, mime: 'text/plain', is_image: false },
+    ],
+  };
+  const mask = api.openRelayModal({ mode: 'edit', relay, threads: [{ id: 'u1' }] });
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 2, '编辑态必须预加载既有附件');
+  assert.equal(mask.querySelectorAll('[data-wr-existing="true"]').length, 2);
+  assert.equal(mask.querySelector('.wr-att-thumb').src, '/api/threads/down1/uploads/.tailai_uploads/old.png');
+  mask.querySelector('[data-wr-remove-att="0"]').click();
+  const input = mask.querySelector('.wr-att-input');
+  input.files = [{ name: '新增.txt', size: 3, type: 'text/plain', text: 'new' }];
+  input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
+  mask.querySelector('[data-wr-action="submit"]').click();
+  await flush();
+  const patch = calls.find((call) => call.method === 'PATCH');
+  assert.deepEqual(patch.body.keep_attachments, ['.tailai_uploads/keep.txt']);
+  assert.deepEqual(patch.body.new_attachments, [{ name: '新增.txt', data: Buffer.from('new').toString('base64') }]);
+  assert.equal(patch.body.attachments, undefined, '编辑态不得误用创建态 attachments 字段');
+
+  // targetThread.waiting_relay.attachments 也可作为编辑态回显来源。
+  const fallback = api.openRelayModal({
+    mode: 'edit', relay: { id: 'r2', target_thread_id: 'down2', watch_thread_ids: ['u1'], prompt: '' },
+    targetThread: { id: 'down2', waiting_relay: { attachments: [relay.attachments[1]] } },
+    threads: [{ id: 'u1' }],
+  });
+  assert.equal(fallback.querySelectorAll('.wr-att-chip').length, 1);
+  fallback.querySelector('[data-wr-action="close"]').click();
+}
+
+// ===== 接力附件：编辑态附件-only 提交时补齐非空指令并保留附件字段 =====
+async function testRelayAttachmentEditOnlySubmit() {
+  // 分别覆盖仅保留既有附件、清空指令后仅新增附件两种场景。
+  for (const scenario of ['existing', 'new']) {
+    const app = boot();
+    const { api, calls } = app;
+    const existing = [{ rel_path: '.tailai_uploads/old.txt', name: 'old.txt', size: 3, mime: 'text/plain', is_image: false }];
+    const relay = {
+      id: 'r1', target_thread_id: 'down1', watch_thread_ids: ['u1'], prompt: '原指令',
+      attachments: scenario === 'existing' ? existing : [],
+    };
+    const mask = api.openRelayModal({ mode: 'edit', relay, threads: [{ id: 'u1' }] });
+    typeInto(mask.querySelector('.wr-prompt'), '');
+    if (scenario === 'new') {
+      mask.querySelector('.wr-att-input').files = [{ name: '新增.txt', size: 3, type: 'text/plain', text: 'new' }];
+      mask.querySelector('.wr-att-input').dispatchEvent(new FakeEvent('change', { bubbles: true }));
+    }
+    app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
+    mask.querySelector('[data-wr-action="submit"]').click();
+    await flush();
+    await flush();
+    const patch = calls.find((call) => call.method === 'PATCH');
+    assert.ok(patch, scenario + ' 场景必须发送 PATCH');
+    assert.equal(patch.body.prompt, '请查看附件。', 'PATCH 后端拒绝空指令，附件-only 必须发送非空兜底文案');
+    assert.deepEqual(patch.body.keep_attachments, scenario === 'existing' ? ['.tailai_uploads/old.txt'] : []);
+    assert.deepEqual(patch.body.new_attachments,
+      scenario === 'new' ? [{ name: '新增.txt', data: Buffer.from('new').toString('base64') }] : []);
+    assert.equal(patch.body.attachments, undefined, '编辑态不得发送创建态附件字段');
+  }
+}
+
+// ===== 接力附件：关窗与重新打开均释放 ObjectURL =====
+async function testRelayAttachmentObjectUrlCleanup() {
+  const app = boot();
+  const { api } = app;
+  const mask = api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down1' }, threads: [{ id: 'u1' }],
+  });
+  mask.querySelector('.wr-att-input').files = [
+    { name: '一.png', size: 1, type: 'image/png' },
+    { name: '二.jpg', size: 1, type: 'image/jpeg' },
+  ];
+  mask.querySelector('.wr-att-input').dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.deepEqual(app.revoked, []);
+  mask.querySelector('[data-wr-remove-att="0"]').click();
+  assert.deepEqual(app.revoked, ['blob:wr-test-1']);
+  api.openRelayModal({ mode: 'for_target', targetThread: { id: 'down2' }, threads: [{ id: 'u1' }] });
+  assert.deepEqual(app.revoked, ['blob:wr-test-1', 'blob:wr-test-2'], '单例重开也须关闭旧弹窗并释放预览');
+  app.document.dispatchEvent(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  assert.equal(app.document.getElementById('wr-relay-modal'), null);
+}
+
+// ===== 等待横条：附件胶囊与数量/路径变更刷新签名 =====
+async function testWaitingBannerAttachmentsSignature() {
+  const app = boot();
+  const { api, document } = app;
+  const host = document.createElement('div');
+  host.id = 'waitRelayTray';
+  document.body.appendChild(host);
+  const thread = {
+    id: 'down1', waiting_relay: {
+      relay_id: 'r1', status: 'waiting', watch_thread_ids: ['u1'], attachment_count: 1,
+      attachments: [{ rel_path: '.tailai_uploads/a.png', name: 'a.png' }],
+    },
+  };
+  api.renderWaitingBanner(host, thread, {});
+  const banner = host.querySelector('.wr-wait-banner');
+  assert.equal(banner.querySelector('.wr-wait-att').textContent, '附件 1');
+  const firstSignature = banner.__wrSignature;
+  thread.waiting_relay.attachment_count = 2;
+  api.renderWaitingBanner(host, thread, {});
+  assert.notEqual(banner.__wrSignature, firstSignature, '附件数量变化必须刷新签名');
+  assert.equal(host.querySelector('.wr-wait-banner'), banner, '刷新复用既有横条节点');
+  assert.equal(banner.querySelector('.wr-wait-att').textContent, '附件 2');
+  const secondSignature = banner.__wrSignature;
+  thread.waiting_relay.attachments = [{ rel_path: '.tailai_uploads/b.png', name: 'b.png' }];
+  api.renderWaitingBanner(host, thread, {});
+  assert.notEqual(banner.__wrSignature, secondSignature, '附件路径变化必须刷新签名');
+}
+
+// ===== 一键全选运行中：完整候选口径、搜索无关、二次取消与手动同步 =====
+async function testSelectRunningCandidates() {
+  const app = boot();
+  const { api, document } = app;
+  const threads = [
+    { id: 'run1', title: '运行任务一', running: true },
+    { id: 'run2', title: '运行任务二', last_status: 'running' },
+    { id: 'idle1', title: '空闲任务' },
+    { id: 'down1', title: '目标自身', running: true },
+  ];
+  const mask = api.openRelayModal({ mode: 'for_target', targetThread: threads[3], threads });
+  const quick = mask.querySelector('[data-wr-action="select-running"]');
+  const head = mask.querySelector('.wr-field-head');
+  const card = (id) => mask.querySelector('[data-wr-cand="' + id + '"]');
+  assert.ok(quick, '前置会话标题行必须提供一键全选运行中按钮');
+  assert.equal(quick.type, 'button');
+  assert.equal(quick.parentNode, head, '快捷按钮必须与前置会话标签同一标题行');
+  assert.equal(head.firstChild.textContent, '前置会话（结束后触发）');
+  assert.equal(head.lastChild, quick, '快捷按钮必须位于标题行右侧');
+  assert.equal(quick.disabled, false);
+  assert.equal(quick.textContent, '全选运行中 (2)', '两个运行中候选可全选，目标自身即使运行中也必须排除');
+  assert.equal(quick.getAttribute('aria-pressed'), 'false');
+  assert.equal(quick.classList.contains('is-selected'), false);
+  assert.equal(mask.querySelector('[data-wr-cand="down1"]'), null, '目标自身不得进入候选列表');
+
+  // 先制造错误提示，再验证一键全选会清除错误且不受搜索关键词限制。
+  typeInto(mask.querySelector('.wr-prompt'), '汇总运行结果');
+  mask.querySelector('[data-wr-action="submit"]').click();
+  assert.equal(mask.querySelector('.wr-modal-error').hidden, false, '提交前应存在未选会话错误');
+  typeInto(mask.querySelector('.wr-filter'), '运行任务一');
+  assert.deepEqual(mask.querySelectorAll('.wr-cand').map((cand) => cand.getAttribute('data-wr-cand')), ['run1']);
+  quick.click();
+  assert.equal(mask.querySelector('.wr-modal-error').hidden, true, '一键全选后必须清除错误提示');
+  assert.equal(mask.querySelector('.wr-filter').value, '运行任务一', '一键全选不得篡改搜索关键词');
+  assert.equal(card('run1').classList.contains('is-selected'), true, '搜索命中的运行会话必须选中');
+  typeInto(mask.querySelector('.wr-filter'), '');
+  assert.equal(card('run2').classList.contains('is-selected'), true, '被搜索隐藏的运行会话也必须选中');
+  assert.equal(card('idle1').classList.contains('is-selected'), false);
+  assert.equal(quick.textContent, '已全选运行中 (2)');
+  assert.equal(quick.getAttribute('aria-pressed'), 'true');
+  assert.equal(quick.classList.contains('is-selected'), true);
+  assert.equal(quick.disabled, false);
+
+  // 已勾选的空闲会话必须保留；再次点击只取消两个可勾选的运行会话。
+  card('idle1').click();
+  assert.equal(card('idle1').classList.contains('is-selected'), true);
+  quick.click();
+  assert.equal(card('run1').classList.contains('is-selected'), false);
+  assert.equal(card('run2').classList.contains('is-selected'), false);
+  assert.equal(card('idle1').classList.contains('is-selected'), true, '二次取消必须保留非运行中会话');
+  assert.equal(quick.textContent, '全选运行中 (2)');
+  assert.equal(quick.getAttribute('aria-pressed'), 'false');
+  assert.equal(quick.classList.contains('is-selected'), false);
+
+  // 手动选中与取消运行会话都必须立即回写按钮态。
+  quick.click();
+  card('run1').click();
+  assert.equal(quick.textContent, '全选运行中 (2)', '手动取消一个运行会话后按钮必须立即回退');
+  assert.equal(quick.getAttribute('aria-pressed'), 'false');
+  assert.equal(quick.classList.contains('is-selected'), false);
+  card('run1').click();
+  assert.equal(quick.textContent, '已全选运行中 (2)', '手动补齐运行会话后按钮必须立即恢复全选态');
+  assert.equal(quick.getAttribute('aria-pressed'), 'true');
+  assert.equal(document.getElementById('wr-relay-modal'), mask);
+
+  // 无运行中会话时按钮置灰，点击无效且不选中空闲会话。
+  const idleMask = api.openRelayModal({
+    mode: 'for_target', targetThread: { id: 'down2' },
+    threads: [{ id: 'idle2', title: '空闲甲' }, { id: 'idle3', title: '空闲乙' }],
+  });
+  const idleQuick = idleMask.querySelector('[data-wr-action="select-running"]');
+  assert.equal(idleQuick.disabled, true);
+  assert.equal(idleQuick.textContent, '暂无运行中');
+  assert.equal(idleQuick.getAttribute('aria-pressed'), 'false');
+  assert.equal(idleQuick.classList.contains('is-selected'), false);
+  idleQuick.click();
+  assert.equal(idleMask.querySelectorAll('.wr-cand.is-selected').length, 0, '置灰按钮不得产生选中副作用');
+
+  // 排队与压缩使用同一活跃态胶囊口径，锁定上游保留且不重复计数。
+  const activeMask = api.openRelayModal({
+    mode: 'from_upstream', upstreamThread: { id: 'up-lock', title: '锁定上游', running: true },
+    threads: [
+      { id: 'up-lock', title: '锁定上游', running: true },
+      { id: 'queued1', title: '排队任务', queued_count: 2 },
+      { id: 'compact1', title: '压缩任务', compacting: true },
+      { id: 'idle4', title: '空闲任务' },
+    ],
+  });
+  const activeQuick = activeMask.querySelector('[data-wr-action="select-running"]');
+  assert.equal(activeQuick.textContent, '全选运行中 (2)', '排队与压缩计入活跃态，锁定上游不重复计数');
+  const queuedCard = activeMask.querySelector('[data-wr-cand="queued1"]');
+  const compactCard = activeMask.querySelector('[data-wr-cand="compact1"]');
+  const lockedCard = activeMask.querySelector('[data-wr-cand="up-lock"]');
+  assert.match(queuedCard.querySelector('.wr-cand-status').textContent, /排队中/);
+  assert.match(compactCard.querySelector('.wr-cand-status').textContent, /压缩中/);
+  assert.ok(queuedCard.querySelector('.wr-cand-status').classList.contains('is-run'));
+  assert.ok(compactCard.querySelector('.wr-cand-status').classList.contains('is-run'));
+  activeQuick.click();
+  assert.equal(lockedCard.classList.contains('is-selected'), true, '全选必须保留锁定上游');
+  activeQuick.click();
+  assert.equal(lockedCard.classList.contains('is-selected'), true, '取消全选必须保留锁定上游');
+  assert.equal(lockedCard.disabled, true);
+}
+
+// ===== 宿主集成：提取真实 buildWaitRelayHooks，验证执行模式内存与底栏同步 =====
+async function testBuildWaitRelayHooksPermissionModeSync() {
+  // 只提取真实函数体执行，避免加载整个宿主时触碰无关 DOM 与网络初始化。
+  const start = SHELL_SOURCE.indexOf('  function buildWaitRelayHooks()');
+  const end = SHELL_SOURCE.indexOf('  // 等待横条停靠宿主', start);
+  assert.ok(start >= 0 && end > start, '必须能定位真实 buildWaitRelayHooks 函数');
+  const state = {
+    threads: [
+      { id: 'active1', permission_mode: 'auto', preferred_model: '旧模型' },
+      { id: 'other1', permission_mode: 'delegate', preferred_model: '其他模型' },
+    ],
+    activeThreadId: 'active1',
+    // 使用独立对象验证线程列表与活跃快照都会更新。
+    activeThread: { id: 'active1', permission_mode: 'auto' },
+    permissionMode: 'auto',
+    uiPrefs: { last_permission_mode: 'delegate' },
+    selectedEngine: 'agy', selectedModel: '', selectedEffort: '', selectedAccountMode: '', selectedAccount: '',
+  };
+  let modeRefreshes = 0;
+  let controlRefreshes = 0;
+  const restored = [];
+  const sandbox = {
+    state,
+    restoreComposerChoice(...args) { restored.push(args); },
+    syncControlsUI() { controlRefreshes++; sandbox.syncModeChip(); },
+    syncModeChip() { modeRefreshes++; },
+  };
+  const buildWaitRelayHooks = vm.runInNewContext(
+    '(() => {\n' + SHELL_SOURCE.slice(start, end) + '\nreturn buildWaitRelayHooks; })()', sandbox,
+  );
+  const hooks = buildWaitRelayHooks();
+  hooks.onTargetThreadUpdated({ id: 'active1', permission_mode: 'plan', preferred_model: '新模型' });
+  assert.equal(state.threads[0].permission_mode, 'plan', '目标线程条目必须同步执行模式');
+  assert.equal(state.threads[0].preferred_model, '新模型', '原有模型偏好同步不得回归');
+  assert.equal(state.activeThread.permission_mode, 'plan', '活跃线程快照必须同步执行模式');
+  assert.equal(state.permissionMode, 'plan', '当前控件状态必须同步执行模式');
+  assert.equal(modeRefreshes, 1, '必须经宿主刷新链路更新底栏模式芯片');
+  assert.equal(controlRefreshes, 1, '必须调用宿主控件刷新函数');
+  assert.equal(restored.length, 1, '模型偏好仍应走原宿主恢复链路');
+  assert.equal(restored[0][3], false, '恢复模型选择不得触发全局偏好通知');
+  assert.equal(state.threads[1].permission_mode, 'delegate', '不得污染非活跃会话的执行模式');
+  assert.equal(state.threads[1].preferred_model, '其他模型', '不得污染非活跃会话的模型偏好');
+  assert.equal(state.uiPrefs.last_permission_mode, 'delegate', '严禁改写全局默认执行模式');
+
+  // 非活跃会话只更新自身条目，不改变当前控件或刷新底栏。
+  hooks.onTargetThreadUpdated({ id: 'other1', permission_mode: 'auto', preferred_model: '离线新模型' });
+  assert.equal(state.threads[1].permission_mode, 'auto', '非活跃目标条目仍须同步自身模式');
+  assert.equal(state.threads[1].preferred_model, '离线新模型');
+  assert.equal(state.activeThread.permission_mode, 'plan', '非活跃目标不得覆盖活跃快照');
+  assert.equal(state.permissionMode, 'plan', '非活跃目标不得覆盖当前控件模式');
+  assert.equal(modeRefreshes, 1, '非活跃目标不得刷新当前会话底栏');
+  assert.equal(state.uiPrefs.last_permission_mode, 'delegate', '跨会话同步仍不得改写全局默认');
+
+  // 非法模式与空回调必须被忽略，不能破坏已有合法状态。
+  hooks.onTargetThreadUpdated({ id: 'active1', permission_mode: 'yolo' });
+  hooks.onTargetThreadUpdated(null);
+  assert.equal(state.threads[0].permission_mode, 'plan');
+  assert.equal(state.activeThread.permission_mode, 'plan');
+  assert.equal(state.permissionMode, 'plan');
+  assert.equal(modeRefreshes, 1, '非法模式不得触发底栏刷新');
+}
+
 async function run() {
   const tests = [
     testApiMountAndStyleContract,
@@ -2066,6 +2804,8 @@ async function run() {
     testMemorySyncHelpers,
     testRelayModalBlankTargetGlobalCreate,
     testCandidateDualRowCardsAndSearch,
+    testSelectRunningCandidates,
+    testBuildWaitRelayHooksPermissionModeSync,
     testDockedWaitingBannerLifecycle,
     testExecutionModelExpandCollapseAndFallback,
     testExecutionModelEngineSwitchClearsAndSearches,
@@ -2078,6 +2818,19 @@ async function run() {
     testWaitingBannerModelSummaryRefreshAndHandoff,
     testApplySavedRelayMergesTargetModelPrefs,
     testApplySavedRelaySelfContainedClear,
+    testPermissionModeControlAndInheritance,
+    testPermissionModeLiveStateAndAsyncFallback,
+    testPermissionModeFourPayloadsAndTargetCallback,
+    testWaitingBannerPermissionModePillAndRefresh,
+    testRelayAttachmentInteractions,
+    testRelayAttachmentLimits,
+    testRelayAttachmentOnlySubmit,
+    testRelayAttachmentCreateBranches,
+    testRelayAttachmentReadFallback,
+    testRelayAttachmentEditSubmit,
+    testRelayAttachmentEditOnlySubmit,
+    testRelayAttachmentObjectUrlCleanup,
+    testWaitingBannerAttachmentsSignature,
   ];
   for (const test of tests) {
     await test();

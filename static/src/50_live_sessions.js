@@ -3,11 +3,56 @@
     if(!previews.has(file)) previews.set(file,URL.createObjectURL(file));return previews.get(file);
   }
   function releasePreview(file) {if(previews.has(file)){URL.revokeObjectURL(previews.get(file));previews.delete(file);}}
+  // 实时 429 提示按 key 做 15 秒去重，避免同一轮多条错误事件连续刷屏。
+  const rateLimitToastTimes = new Map();
+  function notifyRateLimitToast(key, text) {
+    const message = String(text || '').trim();
+    if (!message) return false;
+    const now = Date.now();
+    const last = rateLimitToastTimes.get(key) || 0;
+    if (now - last < 15000) return false;
+    rateLimitToastTimes.set(key, now);
+    if (rateLimitToastTimes.size > 200) {
+      for (const [k, t] of rateLimitToastTimes) if (now - t >= 15000) rateLimitToastTimes.delete(k);
+    }
+    if (typeof showToast === 'function') { try { showToast(message); } catch (_) {} }
+    else if (typeof window !== 'undefined' && typeof window.showToast === 'function') { try { window.showToast(message); } catch (_) {} }
+    return true;
+  }
+  function isRateLimitText(value) {
+    const text = String(value || '');
+    if (!text) return false;
+    return /\b429\b|RESOURCE_EXHAUSTED|rate[_\s-]*limit|too many requests|频率限制|限流|额度已?用尽|额度耗尽|quota[_\s-]*(?:exhausted|exceeded)|insufficient[_\s-]*quota/i.test(text);
+  }
+  function extractRateLimitResetText(value) {
+    const text = String(value || '');
+    if (!text) return '';
+    const patterns = [
+      /(?:reset(?:_at|_in|s)?|retry[_ -]?after|until_cn|until_iso|until|重置(?:时间)?|恢复(?:时间)?)[^\d]{0,12}(\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}:\d{2}(?::\d{2})?|\d+\s*(?:秒|s|分钟|m|小时|h|天|d))/i,
+      /(?:until_cn|until_iso|until)[=:：\s]+([^,;。\n)]{1,48})/i,
+      /(\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?)\s*(?:重置|恢复)/,
+    ];
+    for (const re of patterns) {
+      const m = text.match(re);
+      if (m && m[1]) return String(m[1]).trim().replace(/[，。;,]+$/, '');
+    }
+    return '';
+  }
   function waitingPair(text,batch=[]) {
     const prefix='tmp'+performance.now();
     const created_at=Date.now()/1000;
     return [{id:prefix+'u',role:'user',created_at,content:text,attachments:batch.map(file=>({name:file.name,is_image:file.type.startsWith('image/'),preview:file.type.startsWith('image/')?previewUrl(file):''}))},
       {id:prefix+'a',role:'assistant',created_at,model:state.selectedModel,engine:state.selectedEngine,status:'streaming',content:''}];
+  }
+  // 进度帧迟到时不得把已结束消息重新切回流式；新流由 turn_started/queued_turn_started 分支负责。
+  const terminalMessageStatuses = new Set(['done', 'error', 'failed', 'interrupted', 'stopped', 'cancelled', 'canceled']);
+  function isTerminalMessageStatus(status) {
+    return terminalMessageStatuses.has(String(status || '').toLowerCase());
+  }
+  // 思考流只增不减：瘦身快照可能返回较短的尾部片段，不能覆盖已展示的完整思考。
+  function isShorterThinkingSnapshot(known, incoming) {
+    const previous = String(known || ''), next = String(incoming ?? '');
+    return Boolean(previous && next.length < previous.length && !previous.startsWith(next));
   }
   function bindPair(pair,result) {
     pair.forEach((msg,index)=>{
@@ -20,6 +65,12 @@
           const hasLiveValue = typeof liveValue === 'string' ? Boolean(liveValue) : Array.isArray(liveValue) ? liveValue.length > 0 : liveValue && typeof liveValue === 'object' ? Object.keys(liveValue).length > 0 : Boolean(liveValue);
           if (hasLiveValue) real[key] = liveValue;
         }
+        // 正式 ID 绑定时同步运行态，避免子代理列表与进度计时先闪丢再回填。
+        for (const key of ['subagent_runs', '_lastBodyGrowAt', '_lastToolsProgressSig', '_liveElapsedMs', '_livePhase',
+          '_lastApiStep', '_prevApiStepInput', '_traceNeedsFullUpgrade', '_pendingTraceReadRequested', '_traceReadRequested']) {
+          if (msg[key] !== undefined) real[key] = msg[key];
+        }
+        if (Number.isFinite(msg._lastProgressAt)) real._lastProgressAt = msg._lastProgressAt;
         if (msg._promptDispatched) real._promptDispatched = true;
       }
       Object.assign(msg,real);
@@ -44,6 +95,102 @@
       });
       termAssets=Promise.all([asset('xterm.css',true),asset('xterm.js').then(()=>asset('addon-fit.js'))]).catch(err=>{termAssets=null;throw err;});
     }return termAssets;
+  }
+
+  // 后端滑动窗口只保留末尾文本，但屏幕已展示的完整思考不能被后续瘦身帧腰斩。
+  function preserveTraceStreamFullText(nextSm, prevSm) {
+    if (!nextSm || typeof nextSm !== 'object' || Array.isArray(nextSm)) return nextSm;
+    if (!prevSm || typeof prevSm !== 'object' || Array.isArray(prevSm)) return nextSm;
+    const prevTrace = prevSm.trace_stream, nextTrace = nextSm.trace_stream;
+    if (!Array.isArray(prevTrace) || !prevTrace.length) return nextSm;
+    // 精简心跳省略 trace_stream 时沿用整组引用，只读使用，后续合并仍以浅拷贝写回。
+    if (!Array.isArray(nextTrace)) return nextSm.trace_stream === undefined ? {...nextSm, trace_stream:prevTrace} : nextSm;
+
+    // 稳定身份优先用 id，缺失时再退回 kind + ts_ms；最后才在等长同构轨迹上保真。
+    const prevById = new Map(), prevByKindTs = new Map();
+    prevTrace.forEach((item, index) => {
+      if (!item || typeof item !== 'object') return;
+      if (item.id != null && !prevById.has(String(item.id))) prevById.set(String(item.id), index);
+      if (item.kind != null && item.ts_ms != null) {
+        const key = `${String(item.kind)}\u0000${Number(item.ts_ms)}`;
+        if (!prevByKindTs.has(key)) prevByKindTs.set(key, index);
+      }
+    });
+    const matchedPrevIndices = new Set();
+    let changed = false;
+    const restoredNextTrace = nextTrace.map((entry, nextIndex) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      let prevIndex = entry.id == null ? -1 : (prevById.get(String(entry.id)) ?? -1);
+      if (prevIndex < 0 && entry.kind != null && entry.ts_ms != null) {
+        const candidateIndex = prevByKindTs.get(`${String(entry.kind)}\u0000${Number(entry.ts_ms)}`) ?? -1;
+        const candidate = prevTrace[candidateIndex];
+        // 两侧都有 id 且不同则不是同一条，不能仅凭相同时间戳误合并新轮次。
+        if (candidate && (entry.id == null || candidate.id == null || String(entry.id) === String(candidate.id))) prevIndex = candidateIndex;
+      }
+      // 某些瘦身帧同时省略 id 与时间戳；仅等长且同下标 kind 一致、ID 不冲突时复用旧全文。
+      // 长度变化可能意味着滑窗或插入，保守跳过同下标回退，避免错拼另一条轨迹。
+      if (prevIndex < 0 && prevTrace.length === nextTrace.length && entry.kind != null) {
+        const candidate = prevTrace[nextIndex];
+        if (candidate && candidate.kind === entry.kind
+          && (entry.id == null || candidate.id == null || String(entry.id) === String(candidate.id))) prevIndex = nextIndex;
+      }
+      if (prevIndex < 0) return entry;
+      matchedPrevIndices.add(prevIndex);
+      const oldEntry = prevTrace[prevIndex];
+      const oldText = String(oldEntry.text || ''), nextText = String(entry.text || '');
+      const text = oldText.length > nextText.length ? oldText : nextText;
+      // 任一显式未截断状态优先；旧条目未截断时，瘦身帧不得重新标为截断。
+      const truncated = oldEntry.truncated === false || entry.truncated === false ? false
+        : entry.truncated === true ? oldEntry.truncated === true : entry.truncated;
+      if (text === nextText && truncated === entry.truncated) return entry;
+      changed = true;
+      // 只复制需要保真的条目，不修改后端帧或共享条目对象。
+      return {...entry, text, truncated};
+    });
+
+    // 无 ID/时间戳的瘦身快照可能直接丢掉后续条目；同下标回退不能覆盖这种长度变化。
+    // 仅当前缀内容兼容，或旧轨迹含未截断/新增思考增量时保留长轨迹，避免先缩高再弹回。
+    if (nextTrace.length < prevTrace.length
+      && prevTrace.every(entry => entry?.id == null && entry?.ts_ms == null)
+      && nextTrace.every(entry => entry?.id == null && entry?.ts_ms == null)) {
+      const prefixCompatible = nextTrace.length > 0 && nextTrace.every((entry, index) => {
+        const previous = prevTrace[index];
+        if (!previous || previous.kind !== entry.kind) return false;
+        const previousText = String(previous.text || ''), nextText = String(entry.text || '');
+        return previousText === nextText || previousText.startsWith(nextText);
+      });
+      const hasThinkingIncrement = prevTrace.some((entry, index) => entry?.kind === 'thinking'
+        && String(entry.text || '').trim() && (entry.truncated === false || index >= nextTrace.length));
+      if (prefixCompatible || hasThinkingIncrement) return {...nextSm, trace_stream: prevTrace};
+    }
+
+    // 先确认仍是同一条消息：有稳定身份交集，或首条时间不早于旧轨迹末尾。
+    // 后端会把滑窗外的 question_brief 前置，故从旧轨迹末尾回找连续交集后缀；
+    // 其前方未出现在新快照中的旧条目即为滑出前缀，避免把前置 brief 误当窗口起点。
+    let prefixLength = 0;
+    if (matchedPrevIndices.size) {
+      prefixLength = prevTrace.length;
+      for (let index = prevTrace.length - 1; index >= 0; index--) {
+        if (!matchedPrevIndices.has(index)) break;
+        prefixLength = index;
+      }
+    } else {
+      const firstTs = nextTrace[0]?.ts_ms, prevLastTs = prevTrace[prevTrace.length - 1]?.ts_ms;
+      if (firstTs != null && prevLastTs != null && Number(firstTs) >= Number(prevLastTs)) prefixLength = prevTrace.length;
+    }
+    const prefix = prevTrace.slice(0, prefixLength).filter((entry, index) => !matchedPrevIndices.has(index));
+    if (prefix.length) changed = true;
+    const trace_stream = [...prefix, ...restoredNextTrace];
+
+    // 单条消息只保留有限缓存；超限时优先淘汰最早的非关键轨迹，保住提问与插话边界。
+    while (trace_stream.length > 600) {
+      let trimIndex = trace_stream.findIndex(entry => !entry || !(entry.question_brief || entry.kind === 'question' || entry.kind === 'steer'));
+      // 极端全关键轨迹仍须守内存上限，至少淘汰最早一条。
+      if (trimIndex < 0) trimIndex = 0;
+      trace_stream.splice(trimIndex, 1);
+      changed = true;
+    }
+    return changed ? {...nextSm, trace_stream} : nextSm;
   }
 
   function threadAfterTurnEvent(thread,msg){
@@ -75,6 +222,8 @@
       }
       const incoming=mergeThreadKeepingTurnControl(thread,update);
       overlayThreadChoice(incoming,update,true);
+      const questionKeys=['awaiting_input','pending_question','pending_question_count','pending_question_mode'];
+      const questionChanged=questionKeys.some(key=>thread[key]!==incoming[key]);
       state.activeThread=incoming;
       const mainChanged=['preferred_engine','preferred_model','preferred_effort','preferred_account_mode','preferred_account'].some(key=>thread[key]!==incoming[key]);
       const subChanged=Object.hasOwn(update,'subagent_override') && JSON.stringify(thread.subagent_override)!==JSON.stringify(incoming.subagent_override);
@@ -93,6 +242,7 @@
         window.MultiChatBoard?.refreshThreadTitle?.(thread.id);
       }
       renderQueueTray();syncComposerActions();
+      if(questionChanged)renderStream();
     }
   }
 
@@ -116,6 +266,12 @@
     applySidebarThreadEvent(msg);
   };
 
+  // 真实提问轨迹覆盖本地兜底后，即使正文指纹未变也必须立即收敛卡片。
+  function pruneAnsweredQuestionFallback(m) {
+    if (typeof pruneInlineAnsweredQuestions !== 'function' || !pruneInlineAnsweredQuestions(m)) return false;
+    if (cards.has(m.id)) cards.get(m.id).sig = null;
+    return true;
+  }
   function connectThreadWs(tid, version, liveStamp) {
     if (state.threadWs) {
       try { state.threadWs.close(); } catch (_) {}
@@ -160,6 +316,8 @@
         renderStream();
         syncControlsUI();
         scrollBottom();
+        // 建连与重连快照可能补回丢失的插话终态，对仍等待的回执补查一次。
+        void reconcileWaitingSteerInstructions(tid);
       } else if (msg.type === 'thread_state' && msg.thread?.id === tid) {
         syncLiveThread(msg.thread);
       } else if(['compact_started','compact_progress','compact_done'].includes(msg.type)){
@@ -179,23 +337,56 @@
           if(msg.stage_metrics){m.stage_metrics=msg.stage_metrics;stageCache.delete(m);}
           if(cards.has(m.id))cards.get(m.id).sig=null;renderStream();
         }
+        // 终态事件必须先于迟到快照清理等待定时器， accepted/failed 不再继续轮询。
+        for(const item of msg.instructions||[])applySteerInstructionReceipt(tid,msg.message_id,item,null,false);
       } else if (msg.type === 'queued_turn_started') {
         applyQueueThread(msg.thread || state.activeThread); mergeTurn(msg);
       } else if (msg.type === 'turn_question' && msg.thread_id === state.activeThreadId) {
+        // 提问可能携带新轮次消息，立即淘汰旧详情快照，避免切走再点回时重放只有第一轮的旧内容。
+        if (typeof evictDetailCache === 'function') evictDetailCache('/api/threads/' + encodeURIComponent(state.activeThreadId));
+        const previousPending = state.activeThread?.pending_question || null;
         const awaiting = Boolean(msg.awaiting_input && msg.pending_question);
         const pending = awaiting ? msg.pending_question : null;
-        const count = pending ? Number((pending.questions || []).length) : 0;
-        const mode = pending ? (pending.mode || 'live') : null;
-        const questionState = {awaiting_input: awaiting, pending_question: pending, pending_question_count: count, pending_question_mode: mode};
-        // 专属连接携带选项全文，活动视图与侧栏行同步后立即可见选择栏。
-        if (state.activeThread) Object.assign(state.activeThread, questionState);
+        const eventAction = String(msg.event || msg.action || '').toLowerCase();
+        const questionState = questionStateFromThread({...msg, awaiting_input: awaiting});
+        // 专属连接携带选项全文，活动视图与侧栏行同步后立即可见内联提问卡片。
+        if (state.activeThread) Object.assign(state.activeThread, applyThreadQuestionState(state.activeThread, questionState));
         const row = state.threads.find(item => item.id === tid);
-        if (row) Object.assign(row, questionState);
+        if (row) Object.assign(row, applyThreadQuestionState(row, questionState));
+        const targetPending = pending || previousPending;
+        const ownerMsg = findQuestionOwnerMessage(state.messages, targetPending);
+        if (pending && ownerMsg) {
+          if (ownerMsg.trace_deferred) {
+            ownerMsg._pendingTraceReadRequested = true;
+            ownerMsg._traceReadRequested = true;
+            void readTrace(ownerMsg);
+          }
+          const entry = cards.get(ownerMsg.id);
+          if (entry) entry.sig = null;
+          const ownerIndex = state.messages.indexOf(ownerMsg);
+          if (ownerIndex >= 0) updateCard(ownerMsg, ownerIndex);
+        } else if (pending && !ownerMsg && !loadingConversation && typeof selectThread === 'function') {
+          // 新 assistant 尚未合并进消息列表时只保留待回答状态，静默拉取详情，等真实卡片到达后自动挂载定位。
+          void selectThread(state.activeThreadId, false).catch(() => {});
+        } else if (!pending && previousPending && ownerMsg) {
+          // 回答/跳过/取消后立即把归属消息的提问工具归档为已回答卡片，解除思考框强制展开。
+          const resolution = resolveQuestionResolution(previousPending, {action: eventAction, payload: msg});
+          applyQuestionResolutionToMessage(ownerMsg, previousPending, resolution);
+          const entry = cards.get(ownerMsg.id);
+          if (entry) entry.sig = null;
+          const ownerIndex = state.messages.indexOf(ownerMsg);
+          if (ownerIndex >= 0) updateCard(ownerMsg, ownerIndex);
+        }
         renderThreads(new Set([tid]));
         syncComposerActions();
-        const liveMsg = state.messages.findLast(item => item.role === 'assistant' && item.status === 'streaming');
-        if (liveMsg) scheduleTurn(liveMsg);
-        if (awaiting && follow && typeof scrollBottom === 'function') scrollBottom();
+        if (pending) {
+          const liveMsg = state.messages.findLast(item => item.role === 'assistant' && item.status === 'streaming');
+          if (liveMsg && liveMsg !== ownerMsg) scheduleTurn(liveMsg);
+          if (follow && typeof scrollBottom === 'function') scrollBottom();
+        }
+        if (typeof window !== 'undefined' && typeof window.TailAIInteractiveQuestions?.refreshLocator === 'function') {
+          try { window.TailAIInteractiveQuestions.refreshLocator(); } catch (_) {}
+        }
       } else if (msg.type === 'turn_started' && msg.thread_id === state.activeThreadId) {
         if(state.activeThread) applyQueueThread(threadAfterTurnEvent(state.activeThread,msg));
         const m = state.messages.find((x) => x.id === msg.message_id)
@@ -265,6 +456,20 @@
           if (cards.has(m.id)) cards.get(m.id).sig = null;
           scheduleTurn(m);
         }
+        const swList = Array.isArray(msg.account_switches) && msg.account_switches.length
+          ? msg.account_switches
+          : [{ from_label: msg.from_label, from_account: msg.from_account, to_label: msg.to_label, to_account: msg.to_account, trigger: msg.trigger, reason: msg.reason }];
+        const lastSw = swList[swList.length - 1] || {};
+        const switchReason = [msg.reason, msg.error_text, msg.trigger, lastSw.reason, lastSw.trigger].filter(Boolean).join(' ');
+        if (isRateLimitText(switchReason)) {
+          const fromLabel = String(msg.from_label || lastSw.from_label || msg.from_account || lastSw.from_account || '原账号');
+          const toLabel = String(msg.to_label || lastSw.to_label || msg.to_account || lastSw.to_account || '备用账号');
+          const resetText = extractRateLimitResetText(switchReason);
+          const detail = /\b429\b|RESOURCE_EXHAUSTED|rate[_\s-]*limit|too many requests|频率限制|限流/i.test(switchReason)
+            ? '触发 429 限流' : '触发限流/额度耗尽';
+          const text = `账号「${fromLabel}」${detail}，已自动切换至「${toLabel}」${resetText ? `（预计 ${resetText} 重置）` : ''}`;
+          notifyRateLimitToast(`acct-switch:${msg.thread_id || ''}:${msg.message_id ?? ''}:${msg.to_account || lastSw.to_account || ''}`, text);
+        }
       } else if ((msg.type === 'turn_update' || msg.type === 'turn_heartbeat' || msg.type === 'turn_telemetry') && msg.thread_id === state.activeThreadId) {
         const heartbeat=msg.type==='turn_heartbeat';
         const m=state.messages.find(x=>x.id===msg.message_id)
@@ -272,6 +477,8 @@
         const metrics=msg.telemetry?.stage_metrics||msg.telemetry;
         const acp=metrics?.agy_usage_scope==='prompt'||m?.stage_metrics?.agy_usage_scope==='prompt';
         if(m?.status==='cancelled'||(acp&&((m?.id!==msg.message_id&&!String(m?.id).startsWith('tmp'))||finishedAgyTurn(m))))return;
+        // 终态之后的流式进度属于迟到帧，不能重开思考框或改写最终正文。
+        if (isTerminalMessageStatus(m?.status)) return;
         if (m) {
           // 分发标记仅在首次由假变真时触发刷新，后续重复心跳不得击穿正文快速通道。
           if ((msg.telemetry?.prompt_dispatched || metrics?.prompt_dispatched) && !m._promptDispatched) {
@@ -286,7 +493,11 @@
             if (String(msg.content).length > String(m.content || '').length) m._lastBodyGrowAt = Date.now();
             m.content = msg.content; contentChanged = true; progressAdvanced = true;
           }
-          if (msg.thinking != null && msg.thinking !== m.thinking) { m.thinking = msg.thinking; contentChanged = true; progressAdvanced = true; }
+          if (msg.thinking != null && msg.thinking !== m.thinking
+            && !(m.thinking && msg.thinking.length < m.thinking.length && m.thinking.startsWith(msg.thinking))
+            && !isShorterThinkingSnapshot(m.thinking, msg.thinking)) {
+            m.thinking = msg.thinking; contentChanged = true; progressAdvanced = true;
+          }
           if (Array.isArray(msg.tool_events)) {
             const toolSnap = msg.tool_events.map(t => `${t.id || ''}:${t.status || ''}:${String(t.output || '').length}:${String(t.detail || '').length}`).join('|');
             if (toolSnap !== m._lastToolsProgressSig) { m._lastToolsProgressSig = toolSnap; progressAdvanced = true; }
@@ -301,7 +512,7 @@
           if(msg.telemetry){
             // 切号记录不随遥测合并丢失：新快照未携带时沿用上一份，并补回账号标识
             const prevSm=m.stage_metrics;
-            const mergedSm=mergeAgyWindowMetrics(metrics,prevSm);
+            const mergedSm=preserveTraceStreamFullText(mergeAgyWindowMetrics(metrics,prevSm),prevSm);
             const prevSwitches=Array.isArray(prevSm?.account_switches)?prevSm.account_switches:[];
             const mergedSwitches=Array.isArray(mergedSm?.account_switches)?mergedSm.account_switches:[];
             const prevLockQueue=prevSm?.lock_queue;
@@ -345,6 +556,7 @@
               progressAdvanced = true;
             }
           }
+          if (pruneAnsweredQuestionFallback(m)) contentChanged = true;
           if (progressAdvanced) m._lastProgressAt = Date.now();
           if (contentChanged || msg.telemetry || msg.type === 'turn_update') scheduleTurn(m);
         }
@@ -352,19 +564,59 @@
           if (typeof syncStreamingMeters === 'function') syncStreamingMeters(); else syncControlsUI();
         }
       } else if (msg.type === 'turn_done' && msg.thread_id === state.activeThreadId) {
+        // 回合结束时可能没有单独的指令终态事件，立即释放该轮全部对账定时器。
+        clearSteerReceiptPoll(tid,msg.message_id);
         // 兜底提问随轮次结束产生，先写入待回答状态，再继续原有完成与收件箱流程。
-        if (msg.thread && (msg.thread.awaiting_input || msg.thread.pending_question) && state.activeThread) {
-          Object.assign(state.activeThread, msg.thread);
-          const row = state.threads.find(item => item.id === tid);
-          if (row) Object.assign(row, msg.thread);
-          syncComposerActions();
+        const prevPending = state.activeThread?.pending_question || null;
+        if (msg.thread && state.activeThread) {
+          const incoming = msg.thread;
+          const hasQuestionFields = Object.hasOwn(incoming, 'awaiting_input') || Object.hasOwn(incoming, 'pending_question');
+          if (hasQuestionFields) {
+            const questionState = questionStateFromThread({...incoming, awaiting_input: Boolean(incoming.pending_question)});
+            Object.assign(state.activeThread, incoming, applyThreadQuestionState(state.activeThread, questionState));
+            const row = state.threads.find(item => item.id === tid);
+            if (row) Object.assign(row, incoming, applyThreadQuestionState(row, questionState));
+            if (!questionState.pending_question && prevPending) {
+              const owner = findQuestionOwnerMessage(state.messages, prevPending);
+              if (owner) {
+                const resolution = resolveQuestionResolution(prevPending, {action: 'answer'});
+                applyQuestionResolutionToMessage(owner, prevPending, resolution);
+                const entry = cards.get(owner.id);
+                if (entry) entry.sig = null;
+                const ownerIndex = state.messages.indexOf(owner);
+                if (ownerIndex >= 0) updateCard(owner, ownerIndex);
+              }
+            }
+            syncComposerActions();
+            if (typeof window !== 'undefined' && typeof window.TailAIInteractiveQuestions?.refreshLocator === 'function') {
+              try { window.TailAIInteractiveQuestions.refreshLocator(); } catch (_) {}
+            }
+          } else if (incoming.awaiting_input || incoming.pending_question) {
+            const questionState = questionStateFromThread(incoming);
+            Object.assign(state.activeThread, incoming, applyThreadQuestionState(state.activeThread, questionState));
+            const row = state.threads.find(item => item.id === tid);
+            if (row) Object.assign(row, incoming, applyThreadQuestionState(row, questionState));
+            syncComposerActions();
+          }
         }
         const finished=state.messages.find(item=>item.id===msg.message_id);
+        // turn_done 已携带前置合成后的完整终态正文：后台标签页或待发队列连跑跳过 selectThread
+        // 重拉时，也在 notifyInbox 与 scheduleTurn 之前立即同步 finished.content，
+        // 避免主气泡滞留仅含流式尾段的瞬态正文、确认前说明无法与终态合并展示。
+        if(finished && typeof msg.content === "string") finished.content = msg.content;
         const next=state.activeThread && threadAfterTurnEvent(state.activeThread,msg);
         const row={...state.threads.find(item=>item.id===tid),...state.activeThread,...msg.thread};
         notifyInbox({...row,id:tid,running:msg.thread?.running??false,last_status:msg.status,last_msg_id:msg.message_id??row.last_msg_id,
           last_preview:finished?.content||row.last_preview,error_text:msg.error_text||finished?.error_text},msg.status);
-        if(finished){if(msg.error_text)finished.error_text = msg.error_text;finished.status = msg.status || "done";scheduleTurn(finished, true);}
+        if(finished){
+          pruneAnsweredQuestionFallback(finished);
+          if(msg.error_text)finished.error_text = msg.error_text;finished.status = msg.status || "done";scheduleTurn(finished, true);
+        }
+        const doneErrorText = String(msg.error_text || finished?.error_text || '');
+        if (isRateLimitText(doneErrorText)) {
+          const resetText = extractRateLimitResetText(doneErrorText);
+          notifyRateLimitToast(`turn-done:${msg.thread_id || ''}:${msg.message_id ?? ''}`, `接口触发 429 限流/额度耗尽${resetText ? `（预计 ${resetText} 重置）` : ''}，可在账号设置中切换备用账号后重试`);
+        }
         if(next && next!==state.activeThread) applyQueueThread(next);
         if(msg.message_id===interruptingTurnId || (next?.running && next.active_turn_id!==msg.message_id)) return;
         refreshSlashDirectory(true);
@@ -399,8 +651,31 @@
       retryDelays.pcWs=1000;
       if(msg.type==='snapshot' && msg.unchanged){if(!validVersion(version)||msg.version!==version)connectPcSessionWs(sid);return;}
       if (msg.type === 'snapshot' && msg.session && msg.session.id === state.activePcSessionId) {
+        const liveStreaming = new Map((state.messages || []).filter(item => item.status === 'streaming').map(item => [item.id, item]));
         state.activePcSession = msg.session;
-        resetHistory(msg);state.messages=msg.messages||[];
+        resetHistory(msg);
+        state.messages = (msg.messages || []).map(snapshotMessage => {
+          const live = liveStreaming.get(snapshotMessage.id);
+          if (!live) return snapshotMessage;
+          let merged = snapshotMessage;
+          const liveThinking = live.thinking, snapshotThinking = snapshotMessage.thinking;
+          // 同 ID 流式消息重连时，较短快照不能冲短已展示的思考区。
+          if (liveThinking && (snapshotThinking == null || snapshotThinking.length < liveThinking.length)) {
+            merged = {...merged, thinking:liveThinking};
+          }
+          const prevSm = live.stage_metrics;
+          if (prevSm && Array.isArray(prevSm.trace_stream) && prevSm.trace_stream.length) {
+            const nextSm = snapshotMessage.stage_metrics ?? {trace_stream:undefined};
+            let mergedSm = preserveTraceStreamFullText(nextSm, prevSm);
+            const mergedTrace = mergedSm?.trace_stream;
+            // 空数组或无交集的过期短快照也已被同 ID 流式消息身份确认，不能冲掉较长 live 轨迹。
+            if (Array.isArray(mergedTrace) && mergedTrace.length < prevSm.trace_stream.length) {
+              mergedSm = {...mergedSm, trace_stream:prevSm.trace_stream};
+            }
+            if (mergedSm !== snapshotMessage.stage_metrics) merged = {...merged, stage_metrics:mergedSm};
+          }
+          return merged;
+        });
         if (msg.host) state.pcHosts = [msg.host, ...state.pcHosts.filter((h) => h.host_id !== msg.host.host_id)];
         renderStream();
         syncControlsUI();
@@ -417,13 +692,19 @@
       } else if ((msg.type === 'turn_update' || msg.type === 'turn_heartbeat' || msg.type === 'turn_telemetry') && msg.session_id === state.activePcSessionId) {
         const m = state.messages.find((x) => x.id === msg.message_id);
         if (m) {
+          // PC 会话同样忽略终态后的迟到进度，避免已完成消息被切回 streaming。
+          if (isTerminalMessageStatus(m.status)) return;
           let contentChanged = false;
           let progressAdvanced = false;
           if (msg.content != null && msg.content !== m.content) {
             if (String(msg.content).length > String(m.content || '').length) m._lastBodyGrowAt = Date.now();
             m.content = msg.content; contentChanged = true; progressAdvanced = true;
           }
-          if (msg.thinking != null && msg.thinking !== m.thinking) { m.thinking = msg.thinking; contentChanged = true; progressAdvanced = true; }
+          if (msg.thinking != null && msg.thinking !== m.thinking
+            && !(m.thinking && msg.thinking.length < m.thinking.length && m.thinking.startsWith(msg.thinking))
+            && !isShorterThinkingSnapshot(m.thinking, msg.thinking)) {
+            m.thinking = msg.thinking; contentChanged = true; progressAdvanced = true;
+          }
           if (Array.isArray(msg.tool_events)) {
             const toolSnap = msg.tool_events.map(t => `${t.id || ''}:${t.status || ''}:${String(t.output || '').length}:${String(t.detail || '').length}`).join('|');
             if (toolSnap !== m._lastToolsProgressSig) { m._lastToolsProgressSig = toolSnap; progressAdvanced = true; }
@@ -432,7 +713,8 @@
           if (progressAdvanced) m._lastProgressAt = Date.now();
           m.status = 'streaming';
           if(msg.telemetry){
-            m.stage_metrics=msg.telemetry.stage_metrics || msg.telemetry;
+            const prevSm=m.stage_metrics;
+            m.stage_metrics=preserveTraceStreamFullText(msg.telemetry.stage_metrics || msg.telemetry,prevSm);
             for(const key of ['input_tokens','cached_tokens','output_tokens','reasoning_tokens','cost_usd'])if(msg.telemetry[key]!=null)m[key]=msg.telemetry[key];
             // 实时上下文、阶段与步进快照：短会话不会裁剪 stage_metrics，需读顶层字段。
             if(msg.telemetry.elapsed_ms!=null)m._liveElapsedMs=msg.telemetry.elapsed_ms;
@@ -441,6 +723,7 @@
             if(msg.telemetry.last_api_step)m._lastApiStep=msg.telemetry.last_api_step;
             if('prev_api_step_input' in msg.telemetry)m._prevApiStepInput=msg.telemetry.prev_api_step_input;
           }
+          if (pruneAnsweredQuestionFallback(m)) contentChanged = true;
           if (typeof syncStreamingMeters === 'function') syncStreamingMeters(); else syncControlsUI();
           if (contentChanged || msg.telemetry || msg.type === 'turn_update') scheduleTurn(m);
         }
@@ -460,7 +743,12 @@
           Object.assign(listRow,ended);
           renderThreads();
         }
-        if(finished){finished.status=status;if(msg.error_text)finished.error_text=msg.error_text;scheduleTurn(finished,true);}
+        if(finished){pruneAnsweredQuestionFallback(finished);finished.status=status;if(msg.error_text)finished.error_text=msg.error_text;scheduleTurn(finished,true);}
+        const pcDoneErrorText = String(msg.error_text || finished?.error_text || '');
+        if (isRateLimitText(pcDoneErrorText)) {
+          const resetText = extractRateLimitResetText(pcDoneErrorText);
+          notifyRateLimitToast(`turn-done:${msg.session_id || sid || ''}:${msg.message_id ?? ''}`, `接口触发 429 限流/额度耗尽${resetText ? `（预计 ${resetText} 重置）` : ''}，可在账号设置中切换备用账号后重试`);
+        }
         refreshSlashDirectory(true);
         await selectPcSession(sid, false);
         await refreshPcSessions(false);
@@ -589,7 +877,10 @@
     }
   }
 
-  function selectPcSession(sid,reconnect=true){return selectConversation(sid,true,reconnect,loadPcSession);}
+  function selectPcSession(sid,reconnect=true){
+    if(sid!==state.activePcSessionId)clearSteerReceiptPolls();
+    return selectConversation(sid,true,reconnect,loadPcSession);
+  }
   async function loadPcSession(sid, reconnect) {
     if (visiblePage()) clearPcSessionUnread(sid);
     if (state.threadWs) {
@@ -647,9 +938,9 @@
 
     const unlockFormHtml = (host && isWs && !isModeB)
       ? `<form id="pcUnlockBForm" class="custom-form-box" style="margin-top:6px;">
-           <div style="font-weight:600;font-size:13px;">临时开启模式 B（本机直接执行）</div>
+           <div style="font-weight:600;font-size:13px;">临时开启本机执行</div>
            <div style="font-size:12px;color:var(--ink-2);line-height:1.55;">
-             输入仅保存在你 Windows 电脑本地的<strong>独立解锁 PIN</strong>（云端不保存此 PIN），即可临时允许手机把指令发回电脑原目录调用本地 CLI（<code>${escapeHtml(localEngs)}</code>），到期自动退回只读模式 A。
+             输入仅保存在你 Windows 电脑本地的<strong>独立解锁 PIN</strong>（云端不保存此 PIN），即可限时允许云端指令在电脑原目录运行，到期自动恢复只读。
            </div>
            <div class="form-grid-2">
              <div>
@@ -657,19 +948,19 @@
                <input id="pcPinInp" type="password" class="clean-input" placeholder="输入电脑端配置的 PIN" required autocomplete="off" />
              </div>
              <div>
-               <label class="field-label" for="pcTtlSel">自动锁回模式 A 时长</label>
+               <label class="field-label" for="pcTtlSel">自动关闭时长</label>
                <input type="hidden" id="pcTtlSel" value="60"><div class="effort-pills">${[30,60,120,240].map(ttl=>`<button type="button" class="mini-seg ${ttl===60?'is-active':''}" data-ttl="${ttl}">${ttl} 分钟</button>`).join('')}</div>
              </div>
            </div>
            <div id="pcUnlockErr" class="err-msg" hidden></div>
-           <button type="submit" class="solid-btn" id="pcUnlockSubmitBtn">验证 PIN 并开启模式 B</button>
+           <button type="submit" class="solid-btn" id="pcUnlockSubmitBtn">验证并开启本机执行</button>
          </form>`
       : (isModeB
           ? `<div class="custom-form-box is-mode-b-box">
                <div class="sheet-sec-bar">
                  <div class="setting-copy">
                    <div class="pc-mode-b-title"><span class="btn-ic">${ICONS.monitor}</span><span>模式 B · 本机执行已开启</span></div>
-                   <small>可用引擎：<code>${escapeHtml(localEngs)}</code> · 剩余约 ${remMin} 分钟自动退回模式 A</small>
+                   <small>可用工具：<code>${escapeHtml(localEngs)}</code> · 剩余约 ${remMin} 分钟自动恢复只读</small>
                  </div>
                  <button type="button" class="soft-btn is-danger" id="pcSheetLockABtn">切回只读模式</button>
                </div>
@@ -695,15 +986,19 @@
              <span>最近同步 ${escapeHtml(syncTimeStr)}</span>
            </div>
            <ul class="setting-feature-list">
-             <li><strong>模式 A（只读同步）</strong>：电脑不开放入站端口，也不执行远程命令。系统会将 AGY / Codex / Claude / WorkBuddy 会话增量同步至云端工作台。</li>
-             <li><strong>模式 B（限时本机执行）</strong>：可在电脑上开启，或在电脑在线时输入 PIN 临时开启，在原工作目录中读写代码。</li>
+             <li><strong>在线同步：</strong>电脑不开放端口，仅将本机会话只读同步至云端。</li>
+             <li><strong>本机执行：</strong>输入仅保存在电脑本地的 PIN 后，限时允许云端指令在电脑原目录运行，到期自动恢复只读。</li>
            </ul>
          </div>
          ${unlockFormHtml}
        </div>`;
   }
 
-  function selectThread(tid,reconnect=true){return selectConversation(tid,false,reconnect,loadThread);}
+  function selectThread(tid,reconnect=true){
+    // 切换对话立即停止旧会话对账，避免后台请求与旧卡片渲染。
+    if(tid!==state.activeThreadId)clearSteerReceiptPolls();
+    return selectConversation(tid,false,reconnect,loadThread);
+  }
   async function loadThread(tid, reconnect) {
     // 在途新会话只恢复本地乐观视图，绝不请求服务端尚不存在的详情。
     const pending = state.pendingNewThreads?.get(tid);
@@ -727,26 +1022,31 @@
       else if(!Object.hasOwn(data.thread,key) && row && Object.hasOwn(row,key)) data.thread[key]=row[key];
     }
     state.activeThreadId = data.thread.id;
-    confirmThreadSubagentOverride(data.thread);
-    overlayThreadChoice(data.thread,data.thread,!result.unchanged);
-    state.activeThread = data.thread;
-    if (row) Object.assign(row, mergeThreadKeepingTurnControl(row, data.thread));
-    state.compactEvents=data.compact_events||[];state.compactionStatus=data.compaction_status??null;syncCompactThread(data.thread);
+    // 主槽详情缺少轮次字段时安全合并，避免空快照覆写旧槽已获取的提问卡片。
+    const currentThread=state.activeThread;
+    const activeThread=currentThread?.id===data.thread.id && !Object.hasOwn(data.thread,'active_turn_id')
+      ? mergeThreadKeepingTurnControl(currentThread,data.thread) : data.thread;
+    confirmThreadSubagentOverride(activeThread);
+    overlayThreadChoice(activeThread,data.thread,!result.unchanged);
+    state.activeThread = activeThread;
+    if (row) Object.assign(row, mergeThreadKeepingTurnControl(row, activeThread));
+    state.compactEvents=data.compact_events||[];state.compactionStatus=data.compaction_status??null;syncCompactThread(activeThread);
     if(!result.unchanged || renderedPath!==path || renderedVersion!==data.version){
       state.messages=mergeLiveMessages(data.messages||[],state.messages,true);
     }
     resetHistory(data);
-    restoreComposerChoice(data.thread.preferred_engine || state.uiPrefs.last_engine || 'agy',
-      data.thread.preferred_model,data.thread.preferred_effort,reconnect,data.thread.preferred_account_mode,data.thread.preferred_account);
-    state.selectedExit = data.thread.preferred_exit || 'auto';
-    state.permissionMode = data.thread.permission_mode || 'auto';
-    state.workspaceDir = data.thread.workspace_dir || state.workspaceDir;
+    restoreComposerChoice(activeThread.preferred_engine || state.uiPrefs.last_engine || 'agy',
+      activeThread.preferred_model,activeThread.preferred_effort,reconnect,activeThread.preferred_account_mode,activeThread.preferred_account);
+    state.selectedExit = activeThread.preferred_exit || 'auto';
+    state.permissionMode = activeThread.permission_mode || 'auto';
+    state.workspaceDir = activeThread.workspace_dir || state.workspaceDir;
 
     finishConversationView(epoch,reconnect,data.version,result.unchanged);
     if (reconnect) {updateHistoryLocation(tid);rememberOpen(tid,false);connectThreadWs(tid,data.version,data._liveStamp); }
   }
 
   async function startFreshCanvas(targetWorkspaceDir = '') {
+    clearSteerReceiptPolls();
     const removedSelection = (state.activeThreadId && !state.threads.some(item => item.id === state.activeThreadId)) ||
       (state.activePcSessionId && !state.pcSessions.some(item => item.id === state.activePcSessionId));
     closeMeter();

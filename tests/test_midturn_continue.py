@@ -10,35 +10,69 @@ import httpx
 import pytest
 
 from modules import agy_acp_server, cli_runners as cli, codex_server, custom_providers as cp
-from modules import engine_accounts as ea, gateway_bridge as gb, kimi_acp_server, pi_rpc_server
-from modules.config import ENGINE_SPECS
+from modules import dsh_acp_server, engine_accounts as ea, gateway_bridge as gb, kimi_acp_server, pi_rpc_server
+from modules.config import ENGINE_SPECS, get_engine_ui_meta
 from modules.db import HubDatabase
 from modules.drain_control import DrainOptions
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
-from modules.turn_control import TurnControl, adapter_for
+from modules.turn_control import TurnControl, adapter_for, close_cli_pools
 
 
 ADAPTERS = {
     'codex': 'app-server', 'agy': 'agy-acp', 'pi': 'pi-rpc',
     'claude': 'one-shot', 'droid': 'one-shot', 'glm': 'one-shot', 'kimi': 'kimi-acp',
     'muse': 'one-shot', 'openclaw': 'one-shot', 'workbuddy': 'one-shot',
-    'deepseek': 'dsh-acp',
+    'workbuddy_intl': 'one-shot', 'deepseek': 'dsh-acp',
+}
+
+
+EXPECTED_ENGINE_UI_META = {
+    'agy': {'display_label': 'AGY (Gemini)', 'short_label': 'Gemini', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': True, 'quota_family_mode': 'agy_split'},
+    'codex': {'display_label': 'Codex', 'short_label': 'Codex', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'claude': {'display_label': 'Claude', 'short_label': 'Claude', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': 'claude_opus'},
+    'kimi': {'display_label': 'Kimi Code', 'short_label': 'Kimi', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'glm': {'display_label': 'GLM Coding', 'short_label': 'GLM', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'muse': {'display_label': 'Meta Muse', 'short_label': 'Muse', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'workbuddy': {'display_label': 'WorkBuddy 国内', 'short_label': 'WB国内', 'workbuddy_family': True, 'is_workbuddy_intl': False, 'checkin_supported': True, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'workbuddy_intl': {'display_label': 'WorkBuddy 国际', 'short_label': 'WB国际', 'workbuddy_family': True, 'is_workbuddy_intl': True, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'droid': {'display_label': 'Factory Droid', 'short_label': 'Droid', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'pi': {'display_label': 'Pi', 'short_label': 'Pi', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'openclaw': {'display_label': 'OpenClaw', 'short_label': 'OpenClaw', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
+    'deepseek': {'display_label': 'DeepSeek', 'short_label': 'DS', 'workbuddy_family': False, 'is_workbuddy_intl': False, 'checkin_supported': False, 'strip_depth_suffix': False, 'quota_family_mode': ''},
 }
 
 
 @pytest.mark.parametrize('engine,adapter', ADAPTERS.items())
 def test_running_input_mode(engine, adapter):
     assert ENGINE_SPECS.keys() == ADAPTERS.keys()
-    # turn_control 的公共映射暂未纳入 Kimi；运行器通过 _cli_adapter 选择原生 ACP。
+    spec = ENGINE_SPECS[engine]
+    # runtime_adapter 负责公共运行能力；Kimi 的一次性运行入口仍由 turn_adapter 提升为原生 ACP。
     assert adapter_for(engine) == ('one-shot' if engine == 'kimi' else adapter)
+    assert spec['runtime_adapter'] == adapter_for(engine)
+    assert spec['turn_adapter'] == adapter
+    assert spec['slash_fallback_one_shot'] == (engine in {'agy', 'pi', 'deepseek', 'kimi'})
     assert cli._cli_adapter(engine) == adapter
+    fallback = 'one-shot' if spec['slash_fallback_one_shot'] else adapter
+    assert cli._cli_adapter(engine, native_slash=True) == fallback
+    assert cli._cli_adapter(engine, compact_only=True) == fallback
     control = TurnControl(1, adapter, lambda _: None)
     assert control.supports_steer == (adapter != 'one-shot')
     assert control.supports_interrupt == (adapter == 'one-shot')
     assert control.running_input_mode == ('interrupt' if control.supports_interrupt else 'steer')
     control.close()
     assert not control.supports_interrupt and control.running_input_mode is None
+
+
+def test_engine_capability_declarations_and_ui_meta():
+    assert get_engine_ui_meta() == EXPECTED_ENGINE_UI_META
+    # 返回值为独立副本，前端修改展示元数据不能污染后端能力声明。
+    meta = get_engine_ui_meta()
+    meta['agy']['display_label'] = '已修改'
+    meta['agy']['quota_family_mode'] = ''
+    assert get_engine_ui_meta() == EXPECTED_ENGINE_UI_META
+    assert adapter_for('ext:fixture') == cli._cli_adapter('ext:fixture') == 'one-shot'
+    assert adapter_for('unknown') == cli._cli_adapter('unknown') == 'one-shot'
 
 
 @pytest.fixture
@@ -61,7 +95,7 @@ async def hub(tmp_path, monkeypatch):
     runner = cli.ThreadRunManager(db, router)
     app = build_api_app(db, router, runner)
     url = f'/api/threads/{tid}'
-    headers = {'X-Real-IP': '100.' + '64.0.9', 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
                                 headers=headers, timeout=5) as client:
         async def post(path='/send', *, status=200, **body):
@@ -86,7 +120,7 @@ async def test_saved_model_and_subagent_reach_each_queued_turn(hub, monkeypatch,
     monkeypatch.setattr(ea, 'default_account_logged_in', lambda db, engine, **kwargs: engine == 'pi')
     hub.db.set_setting(ea.INDEX, {'pi': {'active': ea.DEFAULT, 'items': [{'id': ea.DEFAULT, 'name': '原生'}]}})
     provider = cp.upsert_custom_provider(hub.db, 'STEP', 'https://example.test/v1', 'fixture', 'openai',
-                                         'direct', ['step-5'], 'step-5', provider_id='fixture-step')
+                                         'cloud_sg', ['step-5'], 'step-5', provider_id='fixture-step')
     step = gb.bind_cli(hub.db, dict(engine='pi', provider_id=provider['id'], name='STEP', model='step-5', activate=True))
     model = 'tailai_gateway/step-5' if main_engine == 'pi' else 'gemini-4-neon-xhigh'
     choice = dict(harness='pi', model='tailai_gateway/step-5', effort='max', account=step, account_locked=True)
@@ -165,6 +199,27 @@ async def test_turn_started_websocket_includes_thread_control_state(hub, monkeyp
     finally:
         release.set()
         hub.runner.unsubscribe(hub.tid, q)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('waiting', ['question', 'permission'])
+async def test_steer_turn_rejects_interaction_wait_without_dispatch(hub, waiting):
+    control = TurnControl('turn-wait', 'agy-acp', lambda _: None)
+    sent = []
+    control.send_native = sent.append
+    if waiting == 'question':
+        control.open_question(dict(id='q1', title='请选择', message='请选择', questions=[]))
+    else:
+        control.begin_request('session/request_permission')
+    hub.runner._controls[hub.tid] = control
+    try:
+        with pytest.raises(RuntimeError, match='等待问题回答或权限审批'):
+            hub.runner.steer_turn(hub.tid, control.id, 'blocked-steer', '不应发送', [])
+        assert not control.items and not sent
+    finally:
+        control.cancel_pending_question('测试结束')
+        control.close()
+        hub.runner._controls.pop(hub.tid, None)
 
 
 @pytest.mark.anyio
@@ -405,10 +460,24 @@ async def test_runner_close_reaps_kimi_acp_pool(hub, monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_bootstrap_exposes_engine_ui_meta(hub, monkeypatch):
+    monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
+    response = await hub.client.get('/api/bootstrap')
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['engine_ui_meta'] == get_engine_ui_meta()
+    assert {'engines', 'threads', 'engine_accounts', 'slash_capabilities'} <= payload.keys()
+    assert payload['engines'] == []
+
+
+@pytest.mark.anyio
 async def test_account_gateway_and_drain_close_all_pools(hub, monkeypatch):
-    closures = [AsyncMock() for _ in range(3)]
-    for module, name, close in zip((codex_server, agy_acp_server, pi_rpc_server),
-                                   ('close_codex_pool', 'close_agy_pool', 'close_pi_pool'), closures):
+    closures = [AsyncMock() for _ in range(5)]
+    for module, name, close in zip(
+        (codex_server, agy_acp_server, pi_rpc_server, kimi_acp_server, dsh_acp_server),
+        ('close_codex_pool', 'close_agy_pool', 'close_pi_pool', 'close_kimi_pool', 'close_dsh_pool'),
+        closures,
+    ):
         monkeypatch.setattr(module, name, close)
     monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
     monkeypatch.setattr(cp.socket, 'getaddrinfo', lambda *a, **kw: [])
@@ -416,18 +485,33 @@ async def test_account_gateway_and_drain_close_all_pools(hub, monkeypatch):
     account = ea.change(hub.db, 'agy', name='备用账号')['items'][-1]['id']
     switched = await hub.client.post('/api/engine-accounts/agy/switch', json={'account': account})
     assert switched.status_code == 200 and switched.json()['active'] == account
-    assert [close.await_count for close in closures] == [1, 1, 1]
+    assert [close.await_count for close in closures] == [1, 1, 1, 1, 1]
 
     provider = cp.upsert_custom_provider(hub.db, '测试渠道', 'https://example.test/v1',
-                                         'test-only', 'openai', 'direct', ['test-model'], provider_id='fixture')
+                                         'test-only', 'openai', 'cloud_sg', ['test-model'], provider_id='fixture')
     changed = await hub.client.post('/api/gateways/bind-cli', json={'engine': 'pi', 'provider_id': provider['id']})
     assert changed.status_code == 200, changed.text
-    assert [close.await_count for close in closures] == [2, 2, 2]
+    assert [close.await_count for close in closures] == [2, 2, 2, 2, 2]
 
     drain = hub.app.state.drain
     try:
         assert (await drain.begin(DrainOptions()))['draining']
-        assert [close.await_count for close in closures] == [3, 3, 3]
+        assert [close.await_count for close in closures] == [3, 3, 3, 3, 3]
     finally:
         await drain.close(hub.db)
-    assert [close.await_count for close in closures] == [4, 4, 4]
+    assert [close.await_count for close in closures] == [4, 4, 4, 4, 4]
+
+
+@pytest.mark.anyio
+async def test_close_cli_pools_attempts_all_before_raising(monkeypatch):
+    closures = [AsyncMock() for _ in range(5)]
+    closures[2].side_effect = RuntimeError('关闭连接池失败')
+    for module, name, close in zip(
+        (codex_server, agy_acp_server, pi_rpc_server, kimi_acp_server, dsh_acp_server),
+        ('close_codex_pool', 'close_agy_pool', 'close_pi_pool', 'close_kimi_pool', 'close_dsh_pool'),
+        closures,
+    ):
+        monkeypatch.setattr(module, name, close)
+    with pytest.raises(RuntimeError, match='关闭连接池失败'):
+        await close_cli_pools()
+    assert [close.await_count for close in closures] == [1, 1, 1, 1, 1]
