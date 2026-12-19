@@ -1,4 +1,3 @@
-import pytest
 from fastapi.testclient import TestClient
 from modules.cli_runners import ThreadRunManager
 from modules.context_bridge import prepare_turn_context
@@ -45,7 +44,7 @@ def test_fork_route(tmp_path):
     other = db.create_thread()['id']
     mid = db.add_message(parent, 'assistant', '进行中', status='streaming')['id']
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "64.0.9", 'Origin':'http://testserver'}) as client:
+                    headers={'X-Real-IP': '100.127.255.255', 'Origin':'http://testserver'}) as client:
         def fork(tid):
             return client.post(f'/api/threads/{tid}/messages/{mid}/fork')
         assert fork(other).status_code == 404 and fork(parent).status_code == 409
@@ -57,7 +56,6 @@ def test_fork_route(tmp_path):
             assert snap['thread']['parent_thread_id'] == parent and snap['messages'][0]['inherited']
 
 
-@pytest.mark.skip(reason='等待 O3 同步最新前端静态资产后启用')
 def test_side_pane_interactions():
     import subprocess
     from pathlib import Path

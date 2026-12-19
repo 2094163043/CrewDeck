@@ -60,7 +60,7 @@ def test_new_privacy_rules_detect_constructed_regressions(tmp_path):
         'fixed_default_secret': 'EXIT_PROXY_' + 'SECRET = "fixed-test-value"',
         'fixed_ula_network': 'network = "fd' + '12:3456:789a::/64"',
         'private_exit_id': 'exit_id = "oracle' + '_sg"',
-        'private_business_domain': 'host = "npu365' + '.com"',
+        'private_business_domain': 'host = "npu365' + '.com"',  # privacy-audit: ignore
         'production_absolute_path': 'path = "/data/apps/' + 'crewdeck-hub/modules/db.py"',
     }
     for rule, sample in samples.items():

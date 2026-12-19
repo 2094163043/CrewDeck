@@ -46,7 +46,13 @@ from modules.relay_engine import ThreadRelayService
 from modules.reminder_engine import LongTaskReminderService
 
 # 与生产一致的回环地址与管理员节点头：绕过鉴权，专注验证业务接线。
-HEADERS = {'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}
+HEADERS = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
+
+
+@pytest.fixture(autouse=True)
+def _isolated_access_mode(monkeypatch):
+    """业务测试使用私有模式，避免继承部署环境的管理员密码配置。"""
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
 
 
 @pytest.fixture
@@ -1116,12 +1122,13 @@ def test_relay_create_attachment_validation_400(hub, body):
     assert response.status_code == 400, response.text
 
 
-def test_relay_attachment_request_limits_and_body_errors(hub):
-    """请求读取完全复用普通附件接口：12 MiB 流式限额与非法请求体错误一致。"""
+def test_relay_attachment_request_limits_and_body_errors(hub, monkeypatch):
+    """请求读取完全复用普通附件接口：monkeypatch 流式限额与非法请求体错误一致。"""
+    monkeypatch.setattr(attachment_io, 'JSON_WIRE_LIMIT', 1024)
     target = hub.db.create_thread(title='限额目标')['id']
     upstream = hub.db.create_thread(title='限额上游')['id']
     url = f'/api/threads/{target}/relays'
-    large = hub.client.post(url, content=b'{"padding":"' + b'a' * (12 * 1024 * 1024) + b'"}',
+    large = hub.client.post(url, content=b'{"padding":"' + b'a' * 2048 + b'"}',
                             headers={'Content-Type': 'application/json'})
     assert large.status_code == 413 and large.json()['detail'] == '附件请求过大'
     for raw in (b'', b'[]', b'null', b'not-json'):
@@ -1161,7 +1168,7 @@ def test_relay_create_attachment_failure_cleans_upload_and_rolls_back(hub, monke
 
 
 def test_relay_patch_attachment_keep_add_clear_and_combined_limits(hub, monkeypatch, tmp_path):
-    """PATCH 支持对象/字符串保留、新增、清空及数量与 8 MiB 联合校验。"""
+    """PATCH 支持对象/字符串保留、新增、清空及数量与字节联合校验。"""
     client, db = hub.client, hub.db
     workspace = tmp_path / 'patch-ws'
     _only_cleanup_test_workspace(monkeypatch, workspace)
@@ -1186,8 +1193,9 @@ def test_relay_patch_attachment_keep_add_clear_and_combined_limits(hub, monkeypa
     too_many = client.patch(url, json={'new_attachments': [_attachment_body(f'{i}.txt', b'x') for i in range(7)]})
     assert too_many.status_code == 400, too_many.text
     assert {p.name for p in _upload_dirs(workspace)} == before_dirs
-    # 合计超过 8 MiB 时返回 413，新目录删除且旧规则不变。
-    oversized = client.patch(url, json={'new_attachments': [_attachment_body('big.bin', b'x' * (8 * 1024 * 1024 + 1))]})
+    # monkeypatch 附件合计上限，确认接力路由运行时读取新限额且原规则不变。
+    monkeypatch.setattr(attachment_io, 'LIMIT', 8)
+    oversized = client.patch(url, json={'new_attachments': [_attachment_body('big.bin', b'x' * 9)]})
     assert oversized.status_code == 413, oversized.text
     assert {p.name for p in _upload_dirs(workspace)} == before_dirs
     assert db.get_thread_relay(initial['id'])['attachments'] == payload['relay']['attachments']

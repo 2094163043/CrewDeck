@@ -6,7 +6,7 @@
 
 ## Supported Native AI CLIs
 
-CrewDeck drives official native CLI processes installed on your machine rather than reducing them to generic chat-completion wrappers. Your existing OAuth sessions, subscription quotas, file/command toolchains, MCP servers, Skills, native plugins, and `/` slash commands continue to be managed natively by each CLI. For AI-agent-driven setup, see the [Agent Start Protocol](AGENT_START.md). CrewDeck v1.3.0 adds Qoder, WorkBuddy China/international sites, per-account concurrency balancing, a unified account API Key lifecycle, 429 cooldowns, on-demand local file fetch, IM multi-instance routing, and lease-safe blue-green draining; the v1.x Agent OS features remain available below.
+CrewDeck drives official native CLI processes installed on your machine rather than reducing them to generic chat-completion wrappers. Your existing OAuth sessions, subscription quotas, file/command toolchains, MCP servers, Skills, native plugins, and `/` slash commands continue to be managed natively by each CLI. For AI-agent-driven setup, see the [Agent Start Protocol](AGENT_START.md). CrewDeck v1.4.0 adds dual `local` / `vps` runtime profiles (`HUB_RUNTIME_PROFILE`), Default / Linear / Paper visual themes with accent color, the `managed_auto` permission gate, AGY Google Workspace Team quota and Dots 90% quota circuit breaker, local first-run onboarding / Cmd+K / preview annotations / LAN QR handoff, the VPS Playwright live observation window, multi-tab side-hidden terminals, 200 MiB video attachments, and daily automatic model refresh per account; it retains Qoder, WorkBuddy China/international sites, per-account concurrency balancing, unified account API Key lifecycle, 429 cooldowns, on-demand local file fetch, IM multi-instance routing, and Agent OS capabilities.
 
 ## System Requirements
 
@@ -14,9 +14,9 @@ CrewDeck drives official native CLI processes installed on your machine rather t
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Light single user / minimum viable | 1–2 cores | 2 GB minimum; 3–4 GB recommended | 30 GB SSD | 2 GB | One CLI or API provider; no local title model or Playwright |
 | Recommended daily multi-engine | 4 cores | 8 GB | 60–80 GB SSD | 4–8 GB | 2–4 parallel engines/subagents; optional lightweight local title model |
-| High concurrency / browser QA + local models | 8–16 cores | 16–32 GB | 150–250 GB NVMe/SSD | 8–16 GB | 4–8 subagents, Chromium, dual local title models, blue-green releases |
+| High concurrency / browser QA + local models | 8–16 cores | 16–32 GB | 150–250 GB NVMe/SSD | 8–16 GB | 4–8 subagents, Chromium / Playwright, dual local title models |
 
-No GPU or external database is required; CrewDeck uses SQLite. RAM is mainly the Hub plus concurrent Node/CLI/MCP processes, optional Chromium/local title models, and the brief blue/green overlap. Disk is mainly repositories, `node_modules`, CLIs, model weights, SQLite/WAL, and the bounded attachment cache. Source installs require Python 3.11+; Git is strongly recommended; Node.js 22+ is only needed to rebuild the frontend.
+No GPU or external database is required; CrewDeck uses SQLite. RAM is mainly the Hub plus concurrent Node/CLI/MCP processes, optional Chromium/local title models, and the VPS Playwright observation window. Disk is mainly repositories, `node_modules`, CLIs, model weights, SQLite/WAL, and the bounded attachment cache. Source installs require Python 3.11+; Git is strongly recommended; Node.js 22+ is only needed to rebuild the frontend. Desktop installers embed the backend engine and do not require Python.
 
 ## Cost, Quota & Account Boundaries
 
@@ -102,7 +102,35 @@ export KIMI_MODEL_NAME='kimi-for-coding'
 
 Native slash commands and compaction-only requests intentionally use the one-shot Kimi CLI path because those flows are not handled by the resident ACP adapter; ordinary conversation, plan/auto permissions, thinking, usage and multi-turn continuation stay on ACP.
 
-## v1.3.0 Account, File & IM Controls
+## v1.4.0 Runtime Profile, Account, File & IM Controls
+
+### Local vs VPS Runtime Profiles (`HUB_RUNTIME_PROFILE`)
+
+CrewDeck v1.4.0 distinguishes `local` and `vps` profiles through the `HUB_RUNTIME_PROFILE` environment variable. Desktop installers (Windows / macOS / Linux) and the desktop shell default to `local`, exposing local file picking and preview annotations while hiding server-only options; cloud servers and containers default to `vps`, keeping exit nodes, PC Bridge, and the admin panel. An explicit `local` or `vps` value takes precedence; unknown values fall back conservatively to `vps`.
+
+### Three Visual Themes and Accent Color
+
+Settings → Appearance offers three visual presets: Default, Linear (calm technical), and Paper (warm paper), plus a custom accent color. Presets change visual hierarchy, surface tone, and atmosphere without altering layout, and the choice is persisted and synced to signed-in clients.
+
+### Managed Auto (`managed_auto`) Permission Gate
+
+The composer permission selector adds **Managed Auto (`managed_auto`)**: routine read/write actions proceed automatically, while out-of-bounds deletes/edits, high-risk commands, and sensitive actions raise an approval card for confirmation or rejection. If evaluation is unavailable or errors, the gate fails closed and waits for approval. Strict read-only red-line work still uses Plan or manual approval.
+
+### AGY Google Workspace Team Quota & Dots 90% Quota Circuit Breaker
+
+AGY quota probing recognizes Google Workspace Team Standard / Team Premium, Gemini for Business, and similar enterprise plans, displaying Teams Quota / Workspace AI Credits windows (subject to the account's actual plan). Dots proactive tasks enable a default 90% quota guard: when account quota usage reaches the threshold, that dispatch is skipped with a recorded reason; the threshold is configurable per task (1–100, blank or 0 disables) without disturbing the normal schedule.
+
+### First-Run Onboarding, Command Palette, Preview Annotations & LAN QR Handoff
+
+Local `local` mode shows a 3-step first-run guide: choose a workspace, scan local CLIs, and set the default permission mode (recommended: `managed_auto`); it can be skipped and reopened later. The `Cmd/Ctrl+K` command palette aggregates `/split`, `/diff`, Worktree, `AGENTS.md`, Plugin Center, and live file preview; Git Diff and subagent details support inline annotations that can be added to references or sent back for immediate rework. Settings adds **Phone QR Handoff (LAN / Tailscale)**: generate a one-time high-entropy pairing QR code so a phone on the same LAN or Tailnet can scan to reuse the existing PWA and auth cookie; tokens store only a SHA-256 hash, expire after 5 minutes by default, and are single-use.
+
+### VPS Playwright Live Observation Window & Multi-Tab Side-Hidden Terminal
+
+The VPS workbench right dock provides an **Observation Window** tab showing Playwright-driven live browser snapshots; snapshots are stored per conversation and pushed as lightweight WebSocket updates. It is a read-only second screen with no write controls and is disabled by default on small-memory machines. The terminal panel supports multiple tabs and can be hidden to the right side while processes keep running in the background, then restored without interruption.
+
+### 200 MiB Video Attachments & Daily Automatic Model Refresh
+
+Message attachments support video with a combined limit of **200 MiB** per message (requests above the limit return 413); attachment cache and cleanup follow quota rules. On each account's first use of the day, CrewDeck automatically refreshes that account's available model list (enabled by default, can be turned off in Settings), storing per-account sync records to avoid repeated probing.
 
 ### Per-account concurrency and 429 cooldown
 
@@ -118,17 +146,17 @@ Desktop packages include the PC companion agent and local-file addon. When a rem
 
 ### IM multi-instance and direct questions
 
-WeChat, Feishu, and Telegram support multiple instances. Each instance has its own pairing, routing defaults, allowlist, and runtime state while sharing cross-slot persistence. Main-thread and subagent questions can be rendered and answered directly in the originating chat; answering resumes the waiting run.
+WeChat, Feishu, and Telegram support multiple instances. Each instance has its own pairing, routing defaults, allowlist, and runtime state while sharing persistence. Main-thread and subagent questions can be rendered and answered directly in the originating chat; answering resumes the waiting run.
 
 ### Lightweight SWR usage ledger
 
-Usage reads use stale-while-revalidate responses to keep the page responsive. Failed rounds are excluded from completed-turn totals. SQLite `data_version` changes from the other slot refresh `/ws/events`, so analytics and live state do not depend on a full page reload.
+Usage reads use stale-while-revalidate responses to keep the page responsive. Failed rounds are excluded from completed-turn totals. SQLite `data_version` changes refresh `/ws/events`, so analytics and live state do not depend on a full page reload.
 
 ## Quick Start (5 Minutes)
 
 ### 1. Desktop App or Source Launch
 
-- **Desktop installer (recommended)**: Download the Windows `.exe`, macOS `.dmg`, or Linux `.AppImage` / `.deb` package from [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest). Desktop builds embed the local backend engine—on first launch, pick **Local Workbench** (no Python or Tailscale required) or connect to a remote VPS; subsequent launches reopen your chosen workbench automatically.
+- **Desktop installer (recommended)**: Download the Windows `.exe`, macOS `.dmg`, or Linux `.AppImage` / `.deb` package from [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest); Android `.apk` is available for phone handoff. Desktop builds embed the local backend engine and automatically enable `HUB_RUNTIME_PROFILE=local`—on first launch, pick **Local Workbench** (no Python or Tailscale required) or connect to a remote VPS; subsequent launches reopen your chosen workbench automatically.
 - **One-click source launchers**:
   - Windows: double-click `start.bat`
   - macOS: double-click `start.command`
@@ -157,12 +185,14 @@ Open `http://127.0.0.1:18880`.
 | **Workspace rules & completion alerts** | Keep project-specific rules in `AGENTS.local.md`; enable **Settings → Notifications → System desktop notifications** for finished long-running tasks. |
 | **Network exit** | Configure a proxy only when your network needs it. If direct access works, leave the exit unchanged. |
 
-### 3. Desktop EXE First Launch & Recommended Wizard
+### 3. Desktop EXE First Launch & Local Onboarding
 
 The Windows desktop installer has a two-step first launch:
 
 1. **Connection picker — required.** Choose **Use Local Workbench** or **Connect to Remote VPS**.
 2. **Recommended Setup Wizard — optional.** After entering the workbench, the wizard appears automatically. Select **Apply Recommended Settings** for a one-click setup, or **Skip for now** to start chatting. Reopen it from Settings whenever you are ready; later launches reuse the selected connection profile.
+
+Local `local` mode also shows a 3-step first-run guide: choose a workspace directory → scan and confirm local CLI status → set the default permission mode (recommended: Managed Auto / `managed_auto`). It can be skipped and reopened later.
 
 ### 4. Execution Modes & Composer Shortcuts
 
@@ -171,6 +201,7 @@ The Windows desktop installer has a two-step first launch:
 | `Auto` (`读写执行`) | Main CLI directly edits files and runs commands | Clear fixes, refactoring, and automated builds |
 | `Plan` (`只读规划`) | Read-only inspection and plan first; approve to execute | Reviewing scope and risks before touching files |
 | `Delegate` (`主审子做`) | Main model plans & reviews read-only; delegates writes to subagents | Multi-file, cross-engine changes requiring objective diff review |
+| `Managed Auto` (`托管自动` / `managed_auto`) | Routine reads/writes proceed; out-of-bounds edits and high-risk commands raise an approval card | Everyday work that needs fewer interruptions while keeping high-risk approval |
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -226,23 +257,37 @@ The Windows desktop installer has a two-step first launch:
 ./bin/dsh-auth --status  # Check credential status without printing plaintext key
 ```
 
-#### `./scripts/bluegreen_deploy.sh` — Zero-Downtime VPS Blue-Green Draining
+#### Single-Instance systemd & Docker Deployment (VPS)
 
 ```bash
-./scripts/bluegreen_deploy.sh --bootstrap  # First-time migration from single instance
-./scripts/bluegreen_deploy.sh              # Start standby slot, switch traffic, drain old slot
-./scripts/bluegreen_deploy.sh --wait       # Deploy and wait for old slot to finish draining
-./scripts/bluegreen_deploy.sh --status     # Inspect active slot, draining progress, and queue
-./scripts/bluegreen_deploy.sh --rollback   # Print non-destructive rollback instructions
+# First-time virtual environment and dependency setup
+./start.sh
+
+# Single-instance systemd: use the deploy/systemd/ template and set explicitly
+# HUB_RUNTIME_PROFILE=vps
+# HUB_HTTP_HOST=127.0.0.1
+# HUB_HTTP_PORT=18880
+sudo systemctl enable --now crewdeck-hub
+sudo systemctl status crewdeck-hub
+
+# Docker Compose (isolated environment or API-only providers)
+docker compose up -d
+docker compose logs -f crewdeck-hub
+
+# Upgrade: back up data/ and source, replace the release, restart the single instance
+sudo systemctl restart crewdeck-hub
+curl -fsS http://127.0.0.1:18880/api/health
 ```
+
+The single-instance service listens only on loopback `127.0.0.1:18880`; Caddy or Tailscale Serve provides the HTTPS entrypoint. Back up `data/` and source before upgrading, and confirm the new release passes syntax checks and health checks.
 
 ## Two Deployment Modes · One Workbench
 
 | | **Mode A: Local Desktop / Laptop** | **Mode B: 24/7 VPS / Lab Server** |
 | :--- | :--- | :--- |
 | **Prerequisites** | No VPS, domain, or Tailscale required; 2 GB RAM minimum, 3–4 GB recommended | Any always-on host; 4 cores / 8 GB recommended for daily multi-engine use |
-| **Access** | Embedded desktop app or `127.0.0.1:18880` | Tailscale passwordless private access or public password auth |
-| **Upgrades** | In-app update or restart | Zero-downtime blue-green draining (`router.py` on `:18880`) |
+| **Access** | Embedded desktop app (`HUB_RUNTIME_PROFILE=local`) or `127.0.0.1:18880` | Single-instance systemd or Docker (`HUB_RUNTIME_PROFILE=vps`), Tailscale private access or public password auth |
+| **Upgrades** | In-app update or restart | Back up `data/` and source, replace the release, restart the single-instance service |
 | **Cross-Device** | Local browser / desktop app | Mobile PWA, six-platform native clients, WeChat/Feishu/Telegram IM |
 
 ### VPS Web Workbench Setup (3 Steps)
@@ -257,7 +302,7 @@ cd CrewDeck
 ./start.sh
 ```
 
-For production always-on hosting with zero-downtime upgrades, install the units in `deploy/systemd/`. The first `./scripts/bluegreen_deploy.sh --bootstrap` migration requires an empty session/queue maintenance window and an independent SSH terminal outside the Hub cgroup. Normal releases use the script, never `systemctl restart`.
+For production always-on hosting, install the single-instance unit from `deploy/systemd/` and set `HUB_RUNTIME_PROFILE=vps`, `HUB_HTTP_HOST=127.0.0.1`, and `HUB_HTTP_PORT=18880`. To upgrade, back up `data/` and source, replace the release, then run `sudo systemctl restart crewdeck-hub` and recheck `/api/health`.
 
 - **Option 2 — Docker Compose (fast isolated setup for API providers or containerized workspaces)**:
 
@@ -290,12 +335,12 @@ Set `HUB_ACCESS_MODE=password` and copy `deploy/Caddyfile.example` to your Caddy
 
 ## Six Native Clients, M4 Icons & Release Rollback
 
-CrewDeck v1.3.0 ships six native clients plus Web/PWA: Windows, macOS, Linux, Android, iOS, and HarmonyOS. Desktop apps embed the backend and PC local-file plugin; mobile apps use the shared connect page. Official assets are on [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest).
+CrewDeck v1.4.0 ships six native clients plus Web/PWA: Windows, macOS, Linux, Android, iOS, and HarmonyOS. Desktop apps embed the backend (automatically `HUB_RUNTIME_PROFILE=local`) and PC local-file plugin; mobile apps use the shared connect page. Official assets are on [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest).
 
 - **M4 icons**: `clients/scripts/build_icons.py` renders the shared vector master and platform sizes. Regenerate with `python3 clients/scripts/build_icons.py`.
 - **Shared connect UI**: `clients/scripts/sync_connect_assets.mjs` synchronizes Android, iOS, and HarmonyOS assets; check with `node clients/scripts/sync_connect_assets.mjs --check`.
 - **Release contents**: desktop and Android are required jobs. iOS (`.ipa` / TestFlight) and HarmonyOS (`.hap`) are optional and may be skipped. Verify the assets actually attached to the release. `SHA256SUMS.txt` verifies packages; update signatures and `releases-manifest.json` support in-app updates.
-- **Rollback**: keep the previous installer and a compatible data backup before upgrading. Reinstall the previous package to roll back a native client. For self-hosted blue-green deployments, inspect `./scripts/bluegreen_deploy.sh --status` and use `--rollback` for non-destructive instructions.
+- **Rollback**: keep the previous installer and a compatible data backup before upgrading. Reinstall the previous package to roll back a native client. For self-hosted deployments, restore the previous source release and the backed-up `data/` directory, then restart the single-instance service.
 - **Compatibility**: the upgrade from `tail-ai-hub` preserves `dev.tailai.client`, the Tauri update public key, `window.TailAINative`, and `tailai.servers.v1`. `crewdeck-subagent` is the primary command; keep `bin/tailai-subagent` as its compatibility alias.
 
 ### First-launch notes
@@ -304,22 +349,23 @@ Windows open-source builds are not commercially signed: choose **More info → R
 
 ## System Architecture
 
-<img src="images/architecture.svg" alt="CrewDeck v1.3.0 architecture with clients, control plane, native engines, safe exits, and blue-green routing" width="100%" />
+<img src="images/architecture.svg" alt="CrewDeck v1.4.0 architecture with clients, control plane, native engines, and safe exits" width="100%" />
 
 ```text
-                      ┌──────────────────────┐
- Caddy / tailscale ──▶│  router  :18880      │  Fixed entrypoint & sticky slot routing
-                      └───────┬───────┬──────┘
-                     blue     │       │     green
-                  :18881 ─────┘       └───── :18882
-                  :18891 exit proxy          :18892 exit proxy
+                      ┌──────────────────────────────┐
+ Caddy / tailscale ──▶│  CrewDeck Hub  :18880        │  Single instance on loopback
+                      └──────────────┬───────────────┘
+                                     │
+                           Native CLI / API provider
+                                     │
+                           Upstream exit (optional proxy)
 ```
 
-Blue and green both listen on loopback; Caddy and `tailscale serve` always point to `18880`. A release starts the new slot first, switches the router, then lets the old slot drain and exit with status 0 without restarting active work. During draining, HTTP control requests and WebSockets for running conversations stay sticky by `thread_id` or `pc_session_id`; an HTTP 503 with `X-TailAI-Draining: 1` is retried against the active slot. SQLite `data_version` changes refresh `/ws/events` after writes from the other slot. Startup recovery reaps only orphaned or expired leases and never bulk-interrupts all `running` or `streaming` sessions.
+The single-instance Hub listens only on loopback; Caddy and `tailscale serve` always point to `18880`. Startup recovery reaps only orphaned or expired leases and never bulk-interrupts all `running` or `streaming` sessions; SQLite `data_version` changes refresh `/ws/events`.
 
 ## Key Views
 
-CrewDeck v1.3.0 uses one workbench across desktop, tablet, and mobile. The seven current previews are embedded in the [README](../README.md#architecture); use the running application to inspect live state.
+CrewDeck v1.4.0 uses one workbench across desktop, tablet, and mobile. The seven current previews are embedded in the [README](../README.md#architecture); use the running application to inspect live state.
 
 | View | What it shows |
 | :--- | :--- |
@@ -333,7 +379,7 @@ CrewDeck v1.3.0 uses one workbench across desktop, tablet, and mobile. The seven
 | Native connect page | Multi-server profiles for Windows, macOS, Linux, Android, iOS, and HarmonyOS |
 | `/monitor` | Read-only second-screen snapshot without mutation controls |
 
-## High-Frequency Workbench Interactions (v1.3.0)
+## High-Frequency Workbench Interactions (v1.4.0)
 
 All features below work directly inside the workbench UI; CLI-only items are marked.
 
@@ -440,7 +486,8 @@ python scripts/privacy_audit.py --root . \
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `HUB_HTTP_HOST` | `127.0.0.1` | Bind address (keep loopback behind reverse proxy) |
-| `HUB_HTTP_PORT` | `18880` | HTTP port for single-instance or slot template |
+| `HUB_HTTP_PORT` | `18880` | HTTP port (default 18880) |
+| `HUB_RUNTIME_PROFILE` | `local` on desktop, otherwise `vps` | Runtime profile: `local` for a personal desktop/laptop, `vps` for a cloud/always-on host; explicit values take precedence |
 | `HUB_APP_ROOT` | Repo root | Application & `data/` storage root |
 | `HUB_RUN_AS_USER` | `tailai` | System user that runs engine CLIs and the web terminal in server mode. A root-started Hub drops to this user; if the user does not exist, CLIs run as the current user. Set to an empty string to disable switching |
 | `TAILAI_LOCAL_MEDIA_EXTRA_ROOTS` | Empty | Additional allowed local roots for image preview |
@@ -456,10 +503,10 @@ python scripts/privacy_audit.py --root . \
 ## Security & Privacy Design
 
 1. **Loopback by default**: Binds only to `127.0.0.1` unless placed behind your reverse proxy or Tailnet.
-2. **Loopback + cgroup control plane**: `/internal/runtime-status`, `/internal/drain`, and `/__router__/*` enforce direct loopback + `ss --cgroup` verification and `0600` control token.
+2. **Loopback + cgroup control plane**: `/internal/runtime-status`, `/internal/drain`, and other internal control endpoints enforce direct loopback + `ss --cgroup` verification and `0600` control token.
 3. **Fail-Closed exits**: Protected proxy failures error explicitly rather than silently falling back to direct traffic.
 4. **One-time IM pairing & burn-after-reading bootstrap password**: Pairing codes expire on first use; generated initial admin passwords (`0600`) are wiped immediately after first login.
-5. **Cross-slot session revocation & strict origin checks**: Shared `auth_sessions` with `auth_version` invalidates old cookies across both blue/green slots; state-changing HTTP and WebSocket requests verify exact same-origin headers.
+5. **Immediate session revocation & strict origin checks**: Shared `auth_sessions` with `auth_version` invalidates old cookies immediately when the password changes, the user logs out, or sessions are revoked; state-changing HTTP and WebSocket requests verify exact same-origin headers.
 6. **Local-only data**: Conversations, attachments, and usage ledgers remain in local SQLite (`data/`), with zero third-party analytics.
 
 ## Directory Layout
@@ -467,13 +514,13 @@ python scripts/privacy_audit.py --root . \
 ```text
 CrewDeck/
 ├── start.bat / start.command / start.sh  # One-click cross-platform launchers
-├── app.py / router.py                    # Backend entrypoint & blue-green sticky router
+├── app.py                                # Backend entrypoint and lifecycle
 ├── bin/                                  # crewdeck-subagent, tailai-subagent alias, crewdeck-cli-monitor, dsh-auth
 ├── clients/                              # Six native clients, shared connect UI, icon tools, PC Bridge
 ├── modules/                              # CLI runners, locks, relay, monitor, Agent OS, quotas, exits, IM
 ├── static/                               # Zero-framework frontend, monitor view & PWA assets
-├── scripts/                              # Frontend build, icon/connect sync, privacy audit, blue-green deploy
-├── deploy/systemd/                       # Router & blue/green systemd unit templates
+├── scripts/                              # Frontend build, icon/connect sync, privacy audit
+├── deploy/systemd/                       # Single-instance systemd unit template
 ├── tests/                                # Backend & multi-viewport UI verification suites
 └── docs/                                 # Full guides, code signing policy, and images
 ```

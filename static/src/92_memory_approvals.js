@@ -31,7 +31,7 @@
     ['rule', '规则'], ['in_progress', '进行中'],
   ];
   // 风险等级语义：徽章配色走宿主 --ok/--warn/--err 变量。
-  const RISK_LABEL = { medium: '中风险', high: '高风险', critical: '严重' };
+  const RISK_LABEL = { low: '低危', medium: '中危', high: '高危', critical: '极高危' };
   // 来源语义（对话 / 定时 / 连接器）。
   const SOURCE_LABEL = {
     chat: '对话', timer: '定时', scheduled: '定时', connector: '连接器', im: '消息通道',
@@ -103,6 +103,7 @@
     editingId: '',            // 就地编辑中的记忆 id
     inflight: {},             // 审批单防重复点击锁：id -> true
     undo: null,               // 挂起的记忆删除：{ item, timer }
+    imeComposing: false,      // 中文输入法组合态：组合期间屏蔽审批快捷键
   };
 
   // ============================================================
@@ -115,7 +116,7 @@
     style.textContent = `
 .tma-top-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink-2,#5b6472);cursor:pointer;padding:0;transition:background .16s ease,color .16s ease,transform .16s ease}
 .tma-top-btn svg{width:16px;height:16px;display:block}
-.tma-top-btn:hover{background:var(--hover,rgba(120,127,140,.1));color:var(--ink,#1a2030)}
+@media (hover:hover) and (pointer:fine){.tma-top-btn:hover{background:var(--hover,rgba(120,127,140,.1));color:var(--ink,#1a2030)}}
 .tma-top-btn:active{transform:scale(.94)}
 .tma-top-btn.has-pending{color:var(--accent,#4f63eb);border-color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.1))}
 .tma-badge{position:absolute;top:-4px;right:-4px;min-width:15px;height:15px;padding:0 3px;border-radius:999px;background:var(--err,#d94862);color:#fff;font:600 10px/15px -apple-system,'Inter',sans-serif;text-align:center;pointer-events:none;transition:opacity .18s ease,transform .18s ease}
@@ -148,7 +149,7 @@
 .tma-sheet-head{display:flex;align-items:center;gap:10px;padding:14px 16px 10px;flex:none}
 .tma-sheet-head b{font-size:15px;flex:1}
 .tma-close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:8px;background:transparent;color:var(--ink-3,#7a828f);cursor:pointer;transition:background .16s ease}
-.tma-close:hover{background:var(--hover,rgba(120,127,140,.12))}
+@media (hover:hover) and (pointer:fine){.tma-close:hover{background:var(--hover,rgba(120,127,140,.12))}}
 .tma-close svg{width:15px;height:15px}
 .tma-sheet-body{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 16px calc(16px + env(safe-area-inset-bottom));font-size:13.5px}
 /* 面板顶部标题栏已由弹窗壳渲染，正文区不再重复渲染标题行。 */
@@ -160,27 +161,46 @@
 .tma-seg-thumb{position:absolute;top:3px;bottom:3px;left:3px;width:calc(50% - 3px);border-radius:8px;background:var(--surface,#fff);box-shadow:var(--card-shadow,0 1px 3px rgba(0,0,0,.12));transition:transform .22s cubic-bezier(.22,1,.36,1)}
 .tma-seg[data-tab="history"] .tma-seg-thumb{transform:translateX(100%)}
 
-/* 审批卡片。 */
-.tma-appr{border:1px solid var(--line,#e2e6ee);border-radius:13px;padding:12px;margin-bottom:10px;background:var(--surface,#fff)}
-.tma-appr-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+/* 审批卡片：侧边柔和风险色条 + 变更摘要，不粗硬装饰、不产生横向溢出。 */
+.tma-appr{position:relative;min-width:0;border:1px solid var(--line,#e2e6ee);border-radius:13px;padding:12px 12px 12px 15px;margin-bottom:10px;background:var(--surface,#fff);overflow:hidden}
+.tma-appr::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--line,#e2e6ee);opacity:.55;pointer-events:none}
+.tma-appr.risk-low::before,.tma-appr[data-risk-level="low"]::before{background:var(--ok,#13966b);opacity:.5}
+.tma-appr.risk-medium::before,.tma-appr[data-risk-level="medium"]::before{background:var(--warn,#d48216);opacity:.58}
+.tma-appr.risk-high::before,.tma-appr[data-risk-level="high"]::before{background:var(--err,#d94862);opacity:.62}
+.tma-appr.risk-critical::before,.tma-appr[data-risk-level="critical"]::before{background:var(--err,#d94862);opacity:.9;width:4px}
+.tma-appr-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .tma-appr-head .tma-code{font:600 11px/1 'JetBrains Mono',monospace;color:var(--ink-3,#7a828f)}
 .tma-appr-head .tma-src{font-size:11px;color:var(--ink-3,#7a828f)}
 .tma-appr-head .tma-when{margin-left:auto;font-size:11px;color:var(--ink-3,#7a828f)}
-.tma-appr h4{margin:8px 0 4px;font-size:14px;line-height:1.4}
-.tma-appr .tma-sum{margin:0 0 8px;font-size:12.5px;color:var(--ink-2,#5b6472);line-height:1.55}
-.tma-payload{margin:0 0 10px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface-soft,#f3f5f9)}
+.tma-appr h4{margin:8px 0 4px;font-size:14px;line-height:1.4;overflow-wrap:anywhere}
+.tma-appr .tma-sum{margin:0 0 8px;font-size:12.5px;color:var(--ink-2,#5b6472);line-height:1.55;overflow-wrap:anywhere}
+.tma-appr-info{display:flex;flex-direction:column;gap:6px;margin:0 0 10px;min-width:0}
+.tma-appr-meta{display:flex;align-items:flex-start;gap:7px;min-width:0;max-width:100%}
+.tma-appr-k{flex:none;padding-top:1px;font-size:11px;line-height:1.5;color:var(--ink-3,#7a828f)}
+.tma-appr-path{flex:1 1 auto;min-width:0;font:600 12px/1.5 'JetBrains Mono',monospace;color:var(--ink,#1a2030);overflow-wrap:anywhere;word-break:break-word}
+.tma-appr-cmd{flex:1 1 auto;min-width:0;max-width:100%;padding:3px 7px;border:1px solid var(--line,#e2e6ee);border-radius:7px;background:var(--surface-soft,#f3f5f9);color:var(--ink,#1a2030);font:12px/1.55 'JetBrains Mono',monospace;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.tma-appr-reason{flex:1 1 auto;min-width:0;font-size:12px;line-height:1.55;color:var(--ink-2,#5b6472);overflow-wrap:anywhere;word-break:break-word}
+.tma-diff{display:inline-flex;align-items:center;gap:5px;flex:none;font-variant-numeric:tabular-nums;font-feature-settings:'tnum';font:600 11.5px/1.4 'JetBrains Mono',monospace}
+.tma-diff-add,.tma-diff-del{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;border:1px solid var(--line,#e2e6ee);background:var(--surface-soft,#f3f5f9)}
+.tma-diff-add{color:var(--ok,#13966b)}
+.tma-diff-del{color:var(--err,#d94862)}
+.tma-payload{margin:0 0 10px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface-soft,#f3f5f9);min-width:0}
 .tma-payload summary{padding:7px 10px;font-size:12px;color:var(--ink-2,#5b6472);cursor:pointer;user-select:none}
-.tma-payload pre{margin:0;padding:0 10px 10px;font:12px/1.6 'JetBrains Mono',monospace;color:var(--ink,#1a2030);white-space:pre-wrap;word-break:break-all}
-.tma-appr-foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.tma-note{flex:1;min-width:140px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:16px;padding:7px 10px;outline:none;transition:border-color .16s ease}
+.tma-payload pre{margin:0;padding:0 10px 10px;font:12px/1.6 'JetBrains Mono',monospace;color:var(--ink,#1a2030);white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere}
+.tma-appr-foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.tma-appr-foot .tma-btn{flex:0 0 auto;flex-shrink:0;white-space:nowrap}
+.tma-note{flex:1 1 140px;min-width:120px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:16px;padding:7px 10px;outline:none;transition:border-color .16s ease}
 .tma-note:focus{border-color:var(--accent,#4f63eb)}
-.tma-btn{flex:none;border:1px solid var(--line-strong,rgba(120,127,140,.24));border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font:600 12.5px/1 inherit;padding:8px 13px;cursor:pointer;transition:background .16s ease,opacity .16s ease,transform .16s ease}
-.tma-btn:hover{background:var(--hover,rgba(120,127,140,.1))}
+.tma-btn{flex:none;flex-shrink:0;white-space:nowrap;border:1px solid var(--line-strong,rgba(120,127,140,.24));border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font:600 12.5px/1 inherit;padding:8px 13px;cursor:pointer;transition:background .16s ease,opacity .16s ease,transform .16s ease}
+@media (hover:hover) and (pointer:fine){.tma-btn:hover{background:var(--hover,rgba(120,127,140,.1))}}
 .tma-btn:active{transform:scale(.96)}
+.tma-btn:focus-visible{outline:2px solid var(--accent,#4f63eb);outline-offset:1px}
 .tma-btn.primary{background:var(--accent,#4f63eb);border-color:var(--accent,#4f63eb);color:#fff}
-.tma-btn.primary:hover{filter:brightness(1.06)}
+@media (hover:hover) and (pointer:fine){.tma-btn.primary:hover{filter:brightness(1.06)}}
 .tma-btn.danger{background:transparent;border-color:var(--err,#d94862);color:var(--err,#d94862)}
+.tma-btn.session{border-color:var(--accent,#4f63eb);color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.08))}
 .tma-btn.ghost{border-color:transparent;background:var(--hover,rgba(120,127,140,.1))}
+.tma-kbd{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:15px;margin-left:6px;padding:0 3px;border:1px solid currentColor;border-radius:4px;font:600 10px/1 -apple-system,'Inter',sans-serif;opacity:.62;vertical-align:middle}
 .tma-btn[disabled]{opacity:.55;cursor:default;pointer-events:none}
 /* 审批按钮 loading 态：等真实后端返回前保持禁用 + 旋转指示。 */
 .tma-btn.is-loading{position:relative;color:transparent!important;pointer-events:none}
@@ -209,9 +229,9 @@
 .tma-mem p{margin:6px 0 0;font-size:12.5px;color:var(--ink-2,#5b6472);line-height:1.6;white-space:pre-wrap;word-break:break-word}
 .tma-mem-ops{display:flex;gap:6px;align-items:center;margin-top:9px;flex-wrap:wrap}
 .tma-mini{border:1px solid var(--line,#e2e6ee);border-radius:8px;background:transparent;color:var(--ink-2,#5b6472);font:600 11.5px/1 inherit;padding:6px 9px;cursor:pointer;transition:background .16s ease,color .16s ease}
-.tma-mini:hover{background:var(--hover,rgba(120,127,140,.1))}
+@media (hover:hover) and (pointer:fine){.tma-mini:hover{background:var(--hover,rgba(120,127,140,.1))}}
 .tma-mini.pin-on{border-color:var(--warn,#d48216);color:var(--warn,#d48216)}
-.tma-mini.del:hover{border-color:var(--err,#d94862);color:var(--err,#d94862)}
+@media (hover:hover) and (pointer:fine){.tma-mini.del:hover{border-color:var(--err,#d94862);color:var(--err,#d94862)}}
 /* 启停开关：纯 transform 滑块。 */
 .tma-switch{position:relative;flex:none;width:34px;height:20px;display:inline-block;cursor:pointer}
 .tma-switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;font-size:16px}
@@ -408,9 +428,14 @@
       + '<button type="button" class="tma-btn danger" data-tma-action="reject" data-tma-id="' + esc(item.id) + '">拒绝</button>';
   }
 
+  // 风险等级归一化：未知值回落到 medium，CSS 类名与 data 属性只使用白名单值。
+  function normalizeRisk(level) {
+    const key = String(level || 'medium').trim().toLowerCase();
+    return ['low', 'medium', 'high', 'critical'].includes(key) ? key : 'medium';
+  }
   function riskBadge(level) {
-    const key = String(level || 'medium');
-    return '<span class="tma-risk r-' + esc(key) + '">' + esc(RISK_LABEL[key] || '中风险') + '</span>';
+    const key = normalizeRisk(level);
+    return '<span class="tma-risk r-' + esc(key) + '">' + esc(RISK_LABEL[key] || '中危') + '</span>';
   }
   function statusBadge(status) {
     const key = String(status || 'pending');
@@ -547,14 +572,77 @@
     list.innerHTML = rows.map(apprCardHtml).join('');
   }
 
-  // 单张审批卡：风险徽章 + 短码 + 来源 + 脱敏 payload 折叠 + 备注 + 批准/拒绝。
+  // 读取 payload 对象，并抽取首个非空文本字段与首个合法数字字段。
+  function payloadOf(a) {
+    return a && a.payload && typeof a.payload === 'object' && !Array.isArray(a.payload) ? a.payload : {};
+  }
+  function firstText() {
+    for (let i = 0; i < arguments.length; i += 1) {
+      const value = arguments[i];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+    return '';
+  }
+  function firstNonNegInt() {
+    for (let i = 0; i < arguments.length; i += 1) {
+      const value = arguments[i];
+      if (value === null || value === undefined || value === '') continue;
+      const n = Number(value);
+      if (Number.isFinite(n)) return Math.max(0, Math.round(n));
+    }
+    return null;
+  }
+  // 本会话允许严格门控：仅非 critical、allow_session_grant===true 且非 destructive / parse_uncertain。
+  function canSessionGrant(a) {
+    const p = payloadOf(a);
+    const detail = p.safety_detail && typeof p.safety_detail === 'object' ? p.safety_detail : {};
+    if (normalizeRisk(a && a.risk_level) === 'critical') return false;
+    if (p.allow_session_grant !== true) return false;
+    if (p.destructive === true || p.parse_uncertain === true) return false;
+    if (detail.destructive === true || detail.parse_uncertain === true) return false;
+    const level = String(p.level || detail.level || '').trim().toLowerCase();
+    if (level === 'destructive' || level === 'unsafe') return false;
+    if (a && (a.destructive === true || a.parse_uncertain === true)) return false;
+    return true;
+  }
+  // 审批卡关键摘要：文件路径、+N -M 行数、命令与安全解析原因（全部转义后输出）。
+  function apprInfoHtml(a) {
+    const p = payloadOf(a);
+    const ds = p.diff_summary && typeof p.diff_summary === 'object' ? p.diff_summary : {};
+    const detail = p.safety_detail && typeof p.safety_detail === 'object' ? p.safety_detail : {};
+    const filePath = firstText(p.file_path, p.path, p.target_path, ds.file_path, ds.path, ds.target_path);
+    const added = firstNonNegInt(ds.added, p.added_lines, p.added, ds.added_lines);
+    const removed = firstNonNegInt(ds.removed, p.removed_lines, p.removed, ds.removed_lines);
+    const hasDiff = added !== null || removed !== null;
+    const addVal = added === null ? 0 : added;
+    const delVal = removed === null ? 0 : removed;
+    const command = firstText(p.command, p.cmd, ds.command, ds.cmd, p.safety_command);
+    const safetyReason = firstText(p.safety_reason, detail.reason, p.reason, a && a.safety_reason);
+    if (!filePath && !hasDiff && !command && !safetyReason) return '';
+    return '<div class="tma-appr-info">'
+      + (filePath ? '<div class="tma-appr-meta"><span class="tma-appr-k">文件</span>'
+        + '<span class="tma-appr-path" title="' + esc(filePath) + '">' + esc(filePath) + '</span></div>' : '')
+      + (hasDiff ? '<div class="tma-appr-meta"><span class="tma-appr-k">变更</span>'
+        + '<span class="tma-diff" aria-label="新增 ' + addVal + ' 行，删除 ' + delVal + ' 行">'
+        + '<span class="tma-diff-add">+' + addVal + '</span>'
+        + '<span class="tma-diff-del">-' + delVal + '</span></span></div>' : '')
+      + (command ? '<div class="tma-appr-meta"><span class="tma-appr-k">命令</span>'
+        + '<code class="tma-appr-cmd" title="' + esc(command) + '">' + esc(command) + '</code></div>' : '')
+      + (safetyReason ? '<div class="tma-appr-meta"><span class="tma-appr-k">安全解析</span>'
+        + '<span class="tma-appr-reason" title="' + esc(safetyReason) + '">' + esc(safetyReason) + '</span></div>' : '')
+      + '</div>';
+  }
+  // 单张审批卡：风险色条 + 风险徽章 + 变更摘要 + 脱敏 payload 折叠 + 备注 + 三按钮/快捷键。
   function apprCardHtml(a) {
     const decided = a.status !== 'pending';
+    const riskKey = normalizeRisk(a.risk_level);
     const payloadText = JSON.stringify(a.payload && typeof a.payload === 'object' ? a.payload : {}, null, 2);
     const src = SOURCE_LABEL[a.source_kind] || a.source_kind || '对话';
     // 时间统一东八区 MM-DD HH:mm，消除英文 12/11/2026, 12:36:05 PM 形态。
     const when = fmtCnTime(a.created_at);
-    let html = '<article class="tma-appr" data-tma-appr="' + esc(a.id) + '">'
+    const sessionGrant = !decided && canSessionGrant(a);
+    let html = '<article class="tma-appr risk-' + esc(riskKey) + '" data-tma-appr="' + esc(a.id)
+      + '" data-risk-level="' + esc(riskKey) + '">'
       + '<div class="tma-appr-head">' + riskBadge(a.risk_level)
       + '<b class="tma-code">' + esc(a.code || a.id) + '</b>'
       + '<span class="tma-src">' + esc(src) + ' · ' + esc(a.action_type || '') + '</span>'
@@ -563,13 +651,18 @@
       + '</div>'
       + '<h4>' + esc(a.title || '待审批动作') + '</h4>'
       + (a.summary ? '<p class="tma-sum">' + esc(a.summary) + '</p>' : '')
+      + apprInfoHtml(a)
       + '<details class="tma-payload"><summary>脱敏参数预览（payload 已由后端脱敏）</summary>'
       + '<pre>' + esc(payloadText) + '</pre></details>';
     if (!decided) {
       html += '<div class="tma-appr-foot">'
         + '<input class="tma-note" data-tma-note="' + esc(a.id) + '" placeholder="备注（可选）" maxlength="200" autocomplete="off">'
-        + '<button type="button" class="tma-btn danger" data-tma-action="reject" data-tma-id="' + esc(a.id) + '">拒绝</button>'
-        + '<button type="button" class="tma-btn primary" data-tma-action="approve" data-tma-id="' + esc(a.id) + '">批准</button>'
+        + '<button type="button" class="tma-btn primary" data-tma-action="approve" data-tma-id="' + esc(a.id)
+        + '" title="允许一次（快捷键 A）">允许一次<span class="tma-kbd" aria-hidden="true">A</span></button>'
+        + (sessionGrant ? '<button type="button" class="tma-btn session" data-tma-action="approve-session" data-tma-id="' + esc(a.id)
+          + '" title="本会话允许（快捷键 S）">本会话允许<span class="tma-kbd" aria-hidden="true">S</span></button>' : '')
+        + '<button type="button" class="tma-btn danger" data-tma-action="reject" data-tma-id="' + esc(a.id)
+        + '" title="拒绝（快捷键 R）">拒绝<span class="tma-kbd" aria-hidden="true">R</span></button>'
         + '</div>';
     } else if (a.result_summary) {
       html += '<div class="tma-result">执行结果：' + esc(a.result_summary) + '</div>';
@@ -585,27 +678,34 @@
   // ============================================================
   function setApprovalBusy(id, busy, decision) {
     document.querySelectorAll('[data-tma-action="approve"][data-tma-id="' + id + '"],'
+      + '[data-tma-action="approve-session"][data-tma-id="' + id + '"],'
       + '[data-tma-action="reject"][data-tma-id="' + id + '"]').forEach((btn) => {
       btn.disabled = busy;
-      btn.classList.toggle('is-loading', busy && decision && btn.dataset.tmaAction === decision);
+      const active = busy && decision && (btn.dataset.tmaAction === decision
+        || (decision === 'approve' && btn.dataset.tmaAction === 'approve-session'));
+      btn.classList.toggle('is-loading', Boolean(active));
     });
   }
 
-  async function decideApproval(id, decision) {
+  async function decideApproval(id, decision, opts) {
     if (state.inflight[id]) return;      // 防重复点击：同一审批单进行中直接忽略
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const grantSession = decision === 'approve' && options.grant_session === true;
     state.inflight[id] = true;
     setApprovalBusy(id, true, decision);
     try {
       const noteInput = document.querySelector('[data-tma-note="' + id + '"]');
       const note = noteInput ? String(noteInput.value || '').trim() : '';
-      const res = await api('POST', '/api/approvals/' + encodeURIComponent(id) + '/' + decision,
-        note ? { note } : {});
+      const body = {};
+      if (note) body.note = note;
+      if (grantSession) body.grant_session = true;
+      const res = await api('POST', '/api/approvals/' + encodeURIComponent(id) + '/' + decision, body);
       if (res && res.ok === false) throw new Error(res.error || '决策失败');
       // 真实返回后才更新本地状态与界面。
       const record = (res && res.approval) || { id, status: (res && res.status) || decision + 'd' };
       mergeApproval(record);
       showToast(decision === 'approve'
-        ? '已批准 ' + (record.code || id) + (record.result_summary ? '：' + record.result_summary : '')
+        ? (grantSession ? '已允许本会话 ' : '已批准 ') + (record.code || id) + (record.result_summary ? '：' + record.result_summary : '')
         : '已拒绝 ' + (record.code || id), false);
       renderAfterApprovalChange();
     } catch (err) {
@@ -909,6 +1009,7 @@
         paintApprovalsList();
         break;
       case 'approve': decideApproval(id, 'approve'); break;
+      case 'approve-session': decideApproval(id, 'approve', { grant_session: true }); break;
       case 'reject': decideApproval(id, 'reject'); break;
       case 'float-detail': openApprovalsSheet(); break;
       case 'mem-new-open': state.memFormOpen = true; paintMemForm(); break;
@@ -957,11 +1058,71 @@
     patchMemory(target.dataset.tmaId || '', { enabled: target.checked });
   }
 
-  // Escape 关闭自带弹窗（宿主弹窗由宿主自行处理）。
+  // 输入控件聚焦时绝不吃单键快捷键，避免误触决策。
+  function isEditableTarget(target) {
+    if (!target || typeof target !== 'object') return false;
+    const tag = String(target.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (target.isContentEditable === true) return true;
+    try {
+      if (typeof target.closest === 'function' && target.closest('[contenteditable="true"],[contenteditable=""]')) return true;
+    } catch (_) { /* 忽略非标准目标 */ }
+    return false;
+  }
+  // 当前待操作的审批卡：优先聚焦卡片，否则取列表首张仍可决策的待审卡。
+  function activeApprovalCard() {
+    if (currentSheetKind !== 'approvals') return null;
+    const active = document.activeElement;
+    let focused = null;
+    try {
+      focused = active && typeof active.closest === 'function' ? active.closest('[data-tma-appr]') : null;
+    } catch (_) { focused = null; }
+    if (focused) return focused.querySelector('[data-tma-action="approve"]') ? focused : null;
+    const list = $id('tmaApprList') || (typeof document.querySelector === 'function' ? document.querySelector('.tma-appr-list') : null);
+    if (!list || typeof list.querySelectorAll !== 'function') return null;
+    const cards = list.querySelectorAll('.tma-appr');
+    for (let i = 0; i < cards.length; i += 1) {
+      const card = cards[i];
+      if (card && typeof card.querySelector === 'function' && card.querySelector('[data-tma-action="approve"]')) return card;
+    }
+    return null;
+  }
+  function onCompositionStart() { state.imeComposing = true; }
+  function onCompositionEnd() { state.imeComposing = false; }
+
+  // Escape 关闭自带弹窗；审批浮层聚焦时 A/S/R 单键决策（忽略输入框与中文 IME 组合态）。
   function onKeyDown(e) {
-    if (e.key !== 'Escape') return;
-    const mask = $id(SHEET_MASK_ID);
-    if (mask && !mask.hidden) { e.preventDefault(); closeSheet(); }
+    if (!e) return;
+    if (e.key === 'Escape') {
+      const mask = $id(SHEET_MASK_ID);
+      if (mask && !mask.hidden) { e.preventDefault(); closeSheet(); }
+      return;
+    }
+    const key = String(e.key || '').toLowerCase();
+    if (key !== 'a' && key !== 's' && key !== 'r') return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    if (state.imeComposing || e.isComposing || e.keyCode === 229) return;
+    if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+    const card = activeApprovalCard();
+    if (!card) return;
+    const id = card.getAttribute('data-tma-appr') || card.dataset && card.dataset.tmaAppr || '';
+    if (!id) return;
+    if (key === 'a') {
+      const btn = card.querySelector('[data-tma-action="approve"]');
+      if (!btn || btn.disabled) return;
+      e.preventDefault();
+      decideApproval(id, 'approve');
+    } else if (key === 's') {
+      const btn = card.querySelector('[data-tma-action="approve-session"]');
+      if (!btn || btn.disabled) return; // 按钮不存在时严格忽略，绝不绕过门控
+      e.preventDefault();
+      decideApproval(id, 'approve', { grant_session: true });
+    } else {
+      const btn = card.querySelector('[data-tma-action="reject"]');
+      if (!btn || btn.disabled) return;
+      e.preventDefault();
+      decideApproval(id, 'reject');
+    }
   }
 
   // ============================================================
@@ -998,6 +1159,8 @@
     document.addEventListener('input', onDelegateInput, true);
     document.addEventListener('change', onDelegateChange, true);
     document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('compositionstart', onCompositionStart, true);
+    document.addEventListener('compositionend', onCompositionEnd, true);
     state.ready = true;
     refreshPendingBadge(); // 初始角标（静默失败）
     return window.TailAIMemoryApprovals;
@@ -1010,6 +1173,8 @@
     document.removeEventListener('input', onDelegateInput, true);
     document.removeEventListener('change', onDelegateChange, true);
     document.removeEventListener('keydown', onKeyDown, true);
+    document.removeEventListener('compositionstart', onCompositionStart, true);
+    document.removeEventListener('compositionend', onCompositionEnd, true);
     ['tmaApprovalsBtn', 'tmaMemoryBtn', FLOAT_ID, SHEET_MASK_ID, UNDO_ID, TOAST_ID]
       .forEach((id) => { const el = $id(id); if (el && el.parentNode) el.parentNode.removeChild(el); });
     if (state.undo && state.undo.timer) clearTimeout(state.undo.timer);

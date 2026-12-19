@@ -5,7 +5,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from modules import http_routes
-from modules import cli_discovery
 from modules.cli_runners import ThreadRunManager
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
@@ -25,8 +24,6 @@ def sidebar(tmp_path, monkeypatch):
 
     def forbid_process(*args, **kwargs):
         pytest.fail('侧栏元数据不应启动子进程')
-
-    monkeypatch.setattr(cli_discovery, 'get_enabled_discovered_engines', lambda db: [])
 
     monkeypatch.setattr(runner, 'inspect_engines_status', empty)
     monkeypatch.setattr(router, 'list_exits_with_status', empty)

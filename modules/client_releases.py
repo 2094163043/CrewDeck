@@ -488,7 +488,7 @@ class ClientReleaseService:
     @staticmethod
     def _open_github_stream(url: str):
         """返回 (client, response)，重定向逐跳验证，调用方负责关闭上下文。"""
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "CrewDeck-Client-Releases"}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "CrewDeck-Hub-Client-Releases"}
         client = httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=False)
         current = url
         for _ in range(6):

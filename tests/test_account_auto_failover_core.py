@@ -71,7 +71,7 @@ def build_app(db):
 
 def build_client(db):
     # 测试客户端模拟 Tailscale 内网来源，绕过仅限内网的访问守卫。
-    return TestClient(build_app(db), headers={'X-Real-IP': '100.64.0.0'},
+    return TestClient(build_app(db), headers={'X-Real-IP': '100.127.255.255'},
                       client=('127.0.0.1', 50001))
 
 
@@ -580,6 +580,186 @@ def test_switch_next_available_account_prefers_earliest_credit(db):
     ea.change(db, 'workbuddy', activate='default')
     db.set_setting('ui_prefs', {'prefer_expiring_credits': False})
     result = cli_powertools.switch_next_available_account(db, 'workbuddy')
+    assert result['switched'] is True and result['active_account'] == A3
+
+
+def _write_wb_model_rates(tmp_path, monkeypatch, *, china=None, intl=None):
+    """写入中国站/国际站临时模型倍率表，并替换 WorkBuddy CLI 二进制路径（零网络）。"""
+    pkg = tmp_path / 'wb-cli'
+    (pkg / 'bin').mkdir(parents=True, exist_ok=True)
+    binary = pkg / 'bin' / 'workbuddy'
+    (pkg / 'product.json').write_text(
+        json.dumps({'models': intl or []}), encoding='utf-8')
+    (pkg / 'product.internal.json').write_text(
+        json.dumps({'models': china or []}), encoding='utf-8')
+    monkeypatch.setitem(af.ENGINE_SPECS['workbuddy'], 'binary', str(binary))
+    monkeypatch.setitem(af.ENGINE_SPECS['workbuddy_intl'], 'binary', str(binary))
+
+
+def test_zero_rate_model_free_verdict_and_site_detection(db, tmp_path, monkeypatch):
+    """0x 倍率模型按站点动态识别：0 积分不判耗尽，收费模型仍按积分判耗尽。"""
+    now = BASE_TS
+    _write_wb_model_rates(
+        tmp_path, monkeypatch,
+        china=[{'id': 'free-cn', 'credits': 'x0.00'}, {'id': 'paid-cn', 'credits': 'x0.11'}],
+        intl=[{'id': 'free-cn', 'credits': 'x0.03'}, {'id': 'free-intl', 'credits': '0x 限免'}],
+    )
+    set_accounts(db, 'workbuddy', [
+        {'id': A1, 'name': '国内号', 'site': 'China'},
+        {'id': A2, 'name': '国际号', 'site': 'International'},
+    ], A1)
+    for ident in (A1, A2):
+        login_workbuddy(ident, 'International' if ident == A2 else 'China')
+
+    assert af.is_zero_rate_model(db, 'workbuddy', A1, 'free-cn') is True
+    assert af.is_zero_rate_model(db, 'workbuddy', A1, 'paid-cn') is False
+    # 同一模型在不同站点倍率不同：国际站 0.03 不属于 0x 限免。
+    assert af.is_zero_rate_model(db, 'workbuddy_intl', A2, 'free-cn') is False
+    assert af.is_zero_rate_model(db, 'workbuddy_intl', A2, 'free-intl') is True
+    # 非 WorkBuddy 引擎、空模型名或网关绑定账号一律不生效。
+    assert af.is_zero_rate_model(db, 'codex', A1, 'free-cn') is False
+    assert af.is_zero_rate_model(db, 'workbuddy', A1, '') is False
+    bind_accounts(db, 'workbuddy', [A1])
+    assert af.is_zero_rate_model(db, 'workbuddy', A1, 'free-cn') is False
+    db.set_setting(gb.BINDINGS, {})
+
+    # 0 积分快照下：0x 模型仍可用且标记 free；收费模型按原逻辑判耗尽。
+    af.record_credit_quota_snapshots(db, 'workbuddy', [
+        credit_card(A1, remain=0, expire_ts=now + 3600),
+        credit_card(A2, remain=0, expire_ts=now + 3600),
+    ], now=now)
+    free_verdict = af.evaluate_account_quota(db, 'workbuddy', A1, 'free-cn', now=now)
+    assert free_verdict['status'] == 'available'
+    assert free_verdict['billing_mode'] == 'free'
+    assert free_verdict['score'] == 100.0
+    assert '0x 限免' in free_verdict['reason']
+    paid_verdict = af.evaluate_account_quota(db, 'workbuddy', A1, 'paid-cn', now=now)
+    assert paid_verdict['status'] == 'exhausted'
+    assert paid_verdict['billing_mode'] == 'credits'
+    intl_card = credit_card(A2, remain=0, expire_ts=now + 3600)
+    intl_free = af.evaluate_account_quota(
+        db, 'workbuddy_intl', A2, 'free-intl', card=intl_card, now=now)
+    assert intl_free['status'] == 'available' and intl_free['billing_mode'] == 'free'
+    intl_paid = af.evaluate_account_quota(
+        db, 'workbuddy_intl', A2, 'free-cn', card=intl_card, now=now)
+    assert intl_paid['status'] == 'exhausted'
+
+
+def test_zero_rate_model_skips_expiring_credits_pre_switch(db, tmp_path, monkeypatch):
+    """0x 限免模型绝不触发到期积分预切号，收费模型保持原到期优先行为。"""
+    now = BASE_TS
+    _write_wb_model_rates(
+        tmp_path, monkeypatch,
+        china=[{'id': 'free-cn', 'credits': 'x0.00'}, {'id': 'paid-cn', 'credits': 'x0.11'}],
+    )
+    ids = [A1, A2, A3]
+    set_accounts(db, 'workbuddy', [
+        {'id': ident, 'name': ident[:4], 'site': 'China'} for ident in ids
+    ], A1)
+    for ident in ids:
+        login_workbuddy(ident, 'China')
+    af.record_credit_quota_snapshots(db, 'workbuddy', [
+        credit_card(A1, remain=500, expire_ts=now + 10 * 86400),
+        credit_card(A2, remain=20, expire_ts=now + 86400),
+        credit_card(A3, remain=100, expire_ts=now + 2 * 86400),
+    ], now=now)
+
+    # 0x 模型：当前账号未耗尽但到期更晚，也不切号。
+    assert asyncio.run(
+        af.maybe_pre_switch_account(db, 'workbuddy', A1, 'free-cn', now=now)
+    ) is None
+    assert ea.active(db, 'workbuddy') == A1
+
+    # 收费模型：仍按最早到期切换到 A2。
+    switched = asyncio.run(
+        af.maybe_pre_switch_account(db, 'workbuddy', A1, 'paid-cn', now=now)
+    )
+    assert switched and switched['trigger'] == 'expiring_credits'
+    assert switched['to_account'] == A2 and ea.active(db, 'workbuddy') == A2
+
+
+def test_zero_rate_model_candidates_rank_ignores_credits_and_keeps_429_failover(db, tmp_path, monkeypatch):
+    """0x 模型候选按原始顺序返回（含 0 积分号），429 冷却仍剔除并正常 failover。"""
+    now = BASE_TS
+    _write_wb_model_rates(
+        tmp_path, monkeypatch,
+        china=[{'id': 'free-cn', 'credits': 'x0.00'}, {'id': 'paid-cn', 'credits': 'x0.11'}],
+    )
+    ids = [A1, A2, A3]
+    set_accounts(db, 'workbuddy', [
+        {'id': ident, 'name': ident[:4], 'site': 'China'} for ident in ids
+    ], A1)
+    for ident in ids:
+        login_workbuddy(ident, 'China')
+    af.record_credit_quota_snapshots(db, 'workbuddy', [
+        credit_card(A1, remain=500, expire_ts=now + 10 * 86400),
+        credit_card(A2, remain=0, expire_ts=now + 10 * 86400),
+        credit_card(A3, remain=100, expire_ts=now + 3600),
+    ], now=now)
+
+    # 列表与备用选择均不按积分余量/到期排序：A2 虽 0 积分且到期最晚，仍按原始顺序排在 A3 前。
+    rows = af.list_eligible_accounts(db, 'workbuddy', A1, 'free-cn', now=now)
+    assert [row['account_id'] for row in rows] == [A1, A2, A3]
+    assert all(row['billing_mode'] == 'free' for row in rows)
+    others = af.list_eligible_accounts(
+        db, 'workbuddy', A1, 'free-cn', include_current=False, now=now)
+    assert [row['account_id'] for row in others] == [A2, A3]
+    picked = asyncio.run(af.select_failover_account(db, 'workbuddy', A1, 'free-cn'))
+    assert picked and picked['account_id'] == A2 and picked['billing_mode'] == 'free'
+
+    # 收费模型仍按最早到期/余量排序，0 积分号被剔除。
+    paid_rows = af.list_eligible_accounts(db, 'workbuddy', A1, 'paid-cn', now=now)
+    assert [row['account_id'] for row in paid_rows] == [A3, A1]
+
+    # 0x 模型撞 429 短冷却：当前账号被剔除，并仍能触发预切故障转移。
+    wall_now = time.time()
+    af.mark_account_rate_limited(
+        db, 'workbuddy', A1, 'free-cn', reason='429 Too Many Requests', now=wall_now,
+    )
+    cooled = af.list_eligible_accounts(
+        db, 'workbuddy', A1, 'free-cn', now=wall_now + 1)
+    assert [row['account_id'] for row in cooled] == [A2, A3]
+    switched = asyncio.run(
+        af.maybe_pre_switch_account(db, 'workbuddy', A1, 'free-cn', now=wall_now + 1)
+    )
+    assert switched and switched['trigger'] == 'precheck'
+    assert switched['to_account'] == A2
+    # 冷却中的账号作为备选同样被排除。
+    af.mark_account_rate_limited(
+        db, 'workbuddy', A2, 'free-cn', reason='429 Too Many Requests', now=wall_now + 1,
+    )
+    cooled_again = af.list_eligible_accounts(
+        db, 'workbuddy', A2, 'free-cn', include_current=False, now=wall_now + 2)
+    assert [row['account_id'] for row in cooled_again] == [A3]
+
+
+def test_switch_next_available_account_zero_rate_skips_expiring_order(db, tmp_path, monkeypatch):
+    """快捷切号在 0x 限免模型下跳过到期积分排序，按正常顺序选择；收费模型保持原行为。"""
+    now = BASE_TS
+    _write_wb_model_rates(
+        tmp_path, monkeypatch,
+        china=[{'id': 'free-cn', 'credits': 'x0.00'}, {'id': 'paid-cn', 'credits': 'x0.11'}],
+    )
+    ids = ['default', A2, A3]
+    set_accounts(db, 'workbuddy', [
+        {'id': ident, 'name': ident[:4], 'site': 'China'} for ident in ids
+    ], 'default')
+    for ident in ids:
+        login_workbuddy(ident, 'China')
+    af.record_credit_quota_snapshots(db, 'workbuddy', [
+        credit_card('default', remain=500, expire_ts=now + 10 * 86400),
+        credit_card(A2, remain=0, expire_ts=now + 10 * 86400),
+        credit_card(A3, remain=100, expire_ts=now + 3600),
+    ], now=now)
+
+    # 0x 模型：不按即将到期切向 A3，也不因 A2 为 0 积分剔除，按正常顺序落到 A2。
+    result = cli_powertools.switch_next_available_account(db, 'workbuddy', model='free-cn')
+    assert result['ok'] is True and result['switched'] is True
+    assert result['active_account'] == A2 and ea.active(db, 'workbuddy') == A2
+
+    # 收费模型：仍按最早到期优先选择 A3。
+    ea.change(db, 'workbuddy', activate='default')
+    result = cli_powertools.switch_next_available_account(db, 'workbuddy', model='paid-cn')
     assert result['switched'] is True and result['active_account'] == A3
 
 

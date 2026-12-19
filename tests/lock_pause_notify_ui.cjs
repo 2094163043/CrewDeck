@@ -10,7 +10,7 @@ const path = require('node:path');
 const {setTimeout: pause} = require('node:timers/promises');
 
 const staticRoot = path.resolve(__dirname, '../static');
-const shotDir = process.env.SHOT_DIR || path.join(os.tmpdir(), 'tailai-lock-pause-notify-shots');
+const shotDir = path.resolve(__dirname, '../backups/nonblocking-main-lock-20261209/shots');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
 const tid = 'aabbccddeeff', mid = 12, otherId = '112233445566';
 const holders = '前序写任务 <A>';
@@ -63,7 +63,6 @@ const send = (socket, message) => socket.write(frame(1, Buffer.from(JSON.stringi
 const closeFrame = code => frame(8, Buffer.from([code >> 8, code & 255]));
 
 async function captureScreenshot(session, filename) {
-  await fs.mkdir(shotDir, {recursive: true});
   const {data} = await session('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false});
   const target = path.join(shotDir, filename);
   await fs.writeFile(target, Buffer.from(data, 'base64'));

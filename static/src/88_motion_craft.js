@@ -10,6 +10,7 @@ function initMotionCraft() {
   const numberFrames = new WeakMap();
   const activeNumbers = new Set();
   const motionTimers = new Set();
+  const chipPopCleanups = new WeakMap();
   const flashTimers = new WeakMap();
   const copyTargetTimers = new WeakMap();
   const copyFlashTimes = new WeakMap();
@@ -34,6 +35,9 @@ function initMotionCraft() {
   let resizeObserver = null;
   let mutationObserver = null;
   let destroyed = false;
+  let scaffoldingInstalled = false;
+  let slidersInstalled = false;
+  let deferredMotionBootStarted = false;
 
   const isReducedMotion = () => Boolean(motionQuery && motionQuery.matches);
   const isPaused = () => destroyed || document.hidden === true || root.classList.contains('mc-paused');
@@ -468,7 +472,7 @@ function initMotionCraft() {
     sliderObservers.set(host, observer);
   }
 
-  function syncSliders(immediate) {
+  function syncSlidersCore(immediate) {
     if (destroyed) return;
     // 立即贴合前丢弃尚未执行的平滑调度，防止旧帧随后覆盖本次同步结果。
     if (immediate === true) {
@@ -483,10 +487,20 @@ function initMotionCraft() {
     scheduleSync(0);
   }
 
+  function syncSliders(immediate) {
+    if (destroyed) return;
+    ensureMotionSliders();
+    syncSlidersCore(immediate);
+  }
+
   function installSliders() {
-    syncSliders();
-    if (typeof window.ResizeObserver === 'function') {
+    if (slidersInstalled || destroyed) return;
+    slidersInstalled = true;
+    syncSlidersCore();
+    if (typeof window.ResizeObserver === 'function' && !resizeObserver) {
       resizeObserver = new window.ResizeObserver(() => scheduleSync(48));
+    }
+    if (resizeObserver) {
       for (const host of sliders.keys()) {
         try { resizeObserver.observe(host); } catch (_) { /* 静默 */ }
       }
@@ -496,9 +510,9 @@ function initMotionCraft() {
 
   function contentTarget(details) {
     const children = Array.from(details.children || []);
-    // 设置折叠优先使用实际内容壳，流式思考与步骤继续覆盖完整内容区。
-    return children.find((el) => el.matches?.('.setting-fold-body,.independent-api-body,.im-sub-fold-body,.option-list,.worklog-panel,.worklog-plan-list,.diff-file-body,.subagent-file-body'))
-      || children.find((el) => el.tagName !== 'SUMMARY') || null;
+    // 聊天过程区需要自然高度随流式内容增长，挂高度/位移动画会打断布局；这里只对设置类内容壳做折叠动效。
+    return children.find((el) => el.matches?.('.setting-fold-body,.independent-api-body,.im-sub-fold-body,.option-list,.diff-file-body,.subagent-file-body'))
+      || children.find((el) => el.tagName !== 'SUMMARY' && !el.matches?.('.worklog-panel,.worklog-plan-list')) || null;
   }
 
   function installDetails() {
@@ -688,6 +702,10 @@ function initMotionCraft() {
       if (el.classList.contains('mc-backdrop-in')) el.classList.remove('mc-backdrop-in');
       if (panel?.classList.contains('mc-overlay-in')) panel.classList.remove('mc-overlay-in');
       if (id === 'sheetOverlay' && wasVisible) clearPaneClasses();
+      // 终端隐藏后立即同步右侧边停靠提示条可见态，避免过渡与遮罩层状态错位。
+      if (id === 'ptyOverlay' && wasVisible && typeof syncPtyDockAndBadge === 'function') {
+        try { syncPtyDockAndBadge(); } catch (_) {}
+      }
       backdropStates.set(id, false);
       return;
     }
@@ -873,10 +891,25 @@ function initMotionCraft() {
     // morph 复用节点时 WeakSet 去重，避免独立胶囊随每帧重复弹跳。
     const seenChips = new WeakSet();
     const markChip = (el) => {
-      if (!el?.classList?.contains?.('mc-chip-pop') && !seenChips.has(el)) {
-        seenChips.add(el);
-        el.classList.add('mc-chip-pop');
-      }
+      if (!el?.classList || seenChips.has(el)) return;
+      seenChips.add(el);
+      // 节点已带其它入场动画时直接跳过，避免叠加第二动画造成二段闪回。
+      if (el.classList.contains('mc-card-in') || el.classList.contains('mc-stream-in') || el.classList.contains('mc-step-check')) return;
+      if (!shouldAnimate()) return;
+      el.classList.add('mc-chip-pop');
+      let timer = 0;
+      const cleanup = () => {
+        clearLater(timer);
+        el.removeEventListener('animationend', onEnd);
+        el.classList.remove('mc-chip-pop');
+        chipPopCleanups.delete(el);
+      };
+      const onEnd = (event) => {
+        if (event.target === el) cleanup();
+      };
+      el.addEventListener('animationend', onEnd, { once: true });
+      chipPopCleanups.set(el, cleanup);
+      timer = later(cleanup, 400);
     };
     const mark = (node) => {
       if (!node || node.nodeType !== 1) return;
@@ -933,6 +966,11 @@ function initMotionCraft() {
       activeNumbers.delete(el);
     }
     for (const id of Array.from(activeTaps.keys())) releaseTap({ pointerId: id }, true);
+    for (const el of document.querySelectorAll('.mc-chip-pop')) {
+      const cleanup = chipPopCleanups.get(el);
+      if (cleanup) cleanup();
+      else el.classList.remove('mc-chip-pop');
+    }
     for (const id of Array.from(motionTimers)) clearLater(id);
     if (syncRaf) { cancelFrame(syncRaf); syncRaf = 0; }
     if (syncTimer) { window.clearTimeout(syncTimer); syncTimer = 0; }
@@ -946,11 +984,56 @@ function initMotionCraft() {
   }
 
   let syncOverlays = () => {};
+  function installMotionScaffolding() {
+    if (scaffoldingInstalled || destroyed) return;
+    scaffoldingInstalled = true;
+    installMutationPipeline();
+    if (mutationObserver && document.body) {
+      // body 仅发现新增节点；所有属性观察都限定在具体浮层或滑块容器。
+      mutationObserver.observe(document.body, { childList: true, subtree: true });
+    }
+    syncOverlays = installOverlays();
+    installArrivalClasses();
+  }
+  function ensureMotionScaffolding() {
+    if (!scaffoldingInstalled) installMotionScaffolding();
+  }
+  function ensureMotionSliders() {
+    ensureMotionScaffolding();
+    if (!slidersInstalled) installSliders();
+  }
+  function scheduleDeferredMotionBoot() {
+    if (deferredMotionBootStarted) return;
+    deferredMotionBootStarted = true;
+    const runScaffolding = () => {
+      if (destroyed) return;
+      try { installMotionScaffolding(); } catch (_) { /* 静默降级 */ }
+    };
+    const runSliders = () => {
+      if (destroyed) return;
+      try { ensureMotionSliders(); } catch (_) { /* 静默降级 */ }
+    };
+    // 首帧只挂轻量观察器与浮层，重量级全页滑块扫描留到空闲回调/下一帧，避免阻塞首屏主线程。
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        if (destroyed) return;
+        runScaffolding();
+        if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(runSliders, { timeout: 600 });
+        else if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(runSliders);
+        else window.setTimeout(runSliders, 16);
+      });
+    } else if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(() => { runScaffolding(); window.requestIdleCallback(runSliders, { timeout: 600 }); }, { timeout: 600 });
+    } else {
+      window.setTimeout(() => { runScaffolding(); window.setTimeout(runSliders, 0); }, 0);
+    }
+  }
   function resumeMotion() {
     if (destroyed) return;
     if (document.hidden || isReducedMotion()) { finishAnimations(); return; }
     root.classList.remove('mc-paused');
     syncSliders();
+    ensureMotionScaffolding();
     syncOverlays();
   }
 
@@ -961,7 +1044,7 @@ function initMotionCraft() {
     }
     document.addEventListener('click', (event) => {
       const target = event.target && event.target.closest ? event.target.closest(sliderSelector) : null;
-      if (target) scheduleSync(0);
+      if (target) { ensureMotionSliders(); scheduleSync(0); }
     }, true);
     document.addEventListener('click', (event) => {
       const themeButton = event.target && event.target.closest ? event.target.closest('#themeBtn,#themeToggleBtn,[data-setting="theme"]') : null;
@@ -970,7 +1053,7 @@ function initMotionCraft() {
         if (shouldAnimate()) later(() => spinIcon(themeButton, 'theme'), 0);
         return;
       }
-      const refreshButton = event.target && event.target.closest ? event.target.closest('#refreshBtn,#topRefreshBtn,#sideRefreshBtn,#pcRefreshBtn,#pcSheetRefreshBtn,#subagentRefresh,#refreshUsageBtn,[data-action="refresh"]') : null;
+      const refreshButton = event.target && event.target.closest ? event.target.closest('#refreshBtn,#topRefreshBtn,#pcRefreshBtn,#pcSheetRefreshBtn,#subagentRefresh,#refreshUsageBtn,[data-action="refresh"]') : null;
       if (refreshButton) spinIcon(refreshButton, 'once');
     }, true);
     window.addEventListener('resize', () => {
@@ -987,20 +1070,13 @@ function initMotionCraft() {
     installCopyFeedback();
     installTapFeedback();
     installDetails();
-    installMutationPipeline();
-    if (mutationObserver && document.body) {
-      // body 仅发现新增节点；所有属性观察都限定在具体浮层或滑块容器。
-      mutationObserver.observe(document.body, { childList: true, subtree: true });
-    }
-    syncOverlays = installOverlays();
-    installSliders();
-    installArrivalClasses();
     window.TailMotion = {
       animateNumber, syncSliders, flashCopied, pulseCheck, markCopySuccess,
       shake, captureFlip, playFlip, spinIcon, onSheetStateChange,
       isReducedMotion, __motionCraftReady: true,
     };
     if (document.hidden || isReducedMotion()) finishAnimations();
+    scheduleDeferredMotionBoot();
   }
   bootMotionCraft();
   return null;

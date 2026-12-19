@@ -746,7 +746,7 @@ def create_git_worktree(workspace_dir, allowed_workspaces, label=''):
     _out(ws, 'rev-parse', '--verify', 'HEAD')
     slug = re.sub('[^a-z0-9]+', '-', label.lower()).strip('-')[:42] or 'task'
     suffix = f'{slug}-{uuid.uuid4().hex[:10]}'
-    branch = 'crewdeck/' + suffix
+    branch = 'tailai/' + suffix
     parent = WORKSPACES_ROOT / '.worktrees'
     if parent.resolve() != parent:
         raise ValueError(_DENIED)

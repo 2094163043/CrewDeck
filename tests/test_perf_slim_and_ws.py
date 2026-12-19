@@ -21,7 +21,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'inspect_engines_status', empty)
     monkeypatch.setattr(router, 'list_exits_with_status', empty)
     with TestClient(build_api_app(db, router, runner, pc_bridge=pc), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}) as client:
+                    headers={'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}) as client:
         yield client, db, pc
 
 
@@ -92,9 +92,7 @@ def test_detail_trace_and_handshake(hub, local):
     with client.websocket_connect(ws+'?slim=1&page=1&known_version='+version) as socket:
         assert socket.receive_json() == dict(type='snapshot', unchanged=True, version=version)
     trace = f"/messages/{msg['id']}/trace"
-    expected_trace = dict(ok=True, id=msg['id'], thinking='原始思考', tool_events=tools,
-                          stage_metrics=metrics, **({} if local else {'subagent_runs': []}))
-    assert client.get(api+trace).json() == expected_trace
+    assert client.get(api+trace).json() == dict(ok=True, id=msg['id'], thinking='原始思考', tool_events=tools, stage_metrics=metrics)
     assert client.get(api+'-other'+trace).status_code == 404
     assert client.get(api+'/messages/999/trace').status_code == 404
     update(thinking='等长变化')

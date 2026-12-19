@@ -11,6 +11,7 @@ from modules import auth_core
 from modules import engine_accounts as ea
 from modules import gateway_bridge as gb
 from modules import http_routes
+from modules import inbox_core
 from modules import usage_core
 from modules.cli_runners import ThreadRunManager
 from modules.db import HubDatabase
@@ -29,13 +30,21 @@ def api(tmp_path, monkeypatch):
     db.close()
 
 
-def _get(app, path):
+def _request(app, method, path, *, headers=None, **kwargs):
     async def request():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            return await client.get(path)
+            return await client.request(method, path, headers=headers, **kwargs)
 
     return asyncio.run(request())
+
+
+def _get(app, path, *, headers=None):
+    return _request(app, "GET", path, headers=headers)
+
+
+def _post(app, path, *, json=None):
+    return _request(app, "POST", path, json=json)
 
 
 def _analytics(days):
@@ -111,3 +120,119 @@ def test_default_summary_keeps_full_response_contract(api, monkeypatch):
     remote_quotas.assert_awaited_once()
     exits.assert_awaited_once()
     gateways.assert_not_awaited()
+
+
+def test_low_balance_thresholds_ui_prefs_persist_and_bootstrap(api, monkeypatch):
+    db, app = api
+    monkeypatch.setattr(ThreadRunManager, "inspect_engines_status", AsyncMock(return_value=[]))
+    monkeypatch.setattr(LocalExitProxyRouter, "list_exits_with_status", AsyncMock(return_value=[]))
+    thresholds = {
+        "cny": 50, "other": 10, "credits": 50, "pct": 5,
+        "providers": {
+            "custom_alpha": {"threshold": 12.5, "pct": 0},
+            "ext:beta": {"pct": 100},
+        },
+    }
+
+    saved = _post(app, "/api/ui-prefs", json={"low_balance_thresholds": thresholds})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["ui_prefs"]["low_balance_thresholds"] == thresholds
+    assert db.get_setting("ui_prefs")["low_balance_thresholds"] == thresholds
+    assert _get(app, "/api/ui-prefs").json()["ui_prefs"]["low_balance_thresholds"] == thresholds
+
+    bootstrap = _get(
+        app, "/api/bootstrap",
+        headers={"X-Real-IP": "127.0.0.1", "X-TailAI-Admin-Node": "1"},
+    )
+    assert bootstrap.status_code == 200, bootstrap.text
+    assert bootstrap.json()["ui_prefs"]["low_balance_thresholds"] == thresholds
+
+    cleared = _post(app, "/api/ui-prefs", json={"remove_keys": ["low_balance_thresholds"]})
+    assert cleared.status_code == 200, cleared.text
+    assert "low_balance_thresholds" not in cleared.json()["ui_prefs"]
+    assert "low_balance_thresholds" not in db.get_setting("ui_prefs")
+
+
+def test_low_balance_thresholds_ui_prefs_reject_invalid_and_bound_providers(api):
+    db, app = api
+    # 非 JSON 可达的 NaN/Inf、超大整数与非法类型也必须在下发前清洗。
+    db.set_setting("ui_prefs", {"low_balance_thresholds": {
+        "cny": float("nan"), "other": float("inf"), "credits": 10 ** 400, "pct": -1,
+        "api_key": "never-persist",
+    }})
+    cleaned = _get(app, "/api/ui-prefs").json()["ui_prefs"]
+    assert "low_balance_thresholds" not in cleaned
+    assert "api_key" not in cleaned
+
+    invalid_providers = {
+        "custom_ok": {"threshold": 7, "pct": 100, "api_key": "secret"},
+        "custom_negative": {"threshold": -1},
+        "custom_bool": {"threshold": True},
+        "custom_text": {"pct": "5"},
+        "bad key": {"threshold": 1},
+        "x" * 161: {"threshold": 1},
+    }
+    invalid = _post(app, "/api/ui-prefs", json={"low_balance_thresholds": {
+        "cny": -1, "other": True, "credits": "50", "pct": 101,
+        "providers": invalid_providers, "unknown": 1,
+    }})
+    assert invalid.status_code == 200, invalid.text
+    assert invalid.json()["ui_prefs"]["low_balance_thresholds"] == {
+        "providers": {"custom_ok": {"threshold": 7, "pct": 100}},
+    }
+    assert "secret" not in invalid.text
+
+    many_providers = {f"custom_{index}": {"threshold": index} for index in range(45)}
+    response = _post(app, "/api/ui-prefs", json={"low_balance_thresholds": {
+        "providers": many_providers,
+    }})
+    assert response.status_code == 200, response.text
+    providers = response.json()["ui_prefs"]["low_balance_thresholds"]["providers"]
+    assert len(providers) == 40
+    assert providers["custom_0"] == {"threshold": 0}
+    assert providers["custom_39"] == {"threshold": 39}
+    assert not {"custom_ok", "custom_negative", "custom_bool", "custom_text", "bad key", "x" * 161} & providers.keys()
+    assert set(response.json()["ui_prefs"]["low_balance_thresholds"]) == {"providers"}
+
+    # 显式空对象用于清除按渠道覆盖；非字典偏好不会覆盖已保存值。
+    reset = _post(app, "/api/ui-prefs", json={"low_balance_thresholds": {"providers": {}}})
+    assert reset.json()["ui_prefs"]["low_balance_thresholds"] == {"providers": {}}
+    ignored = _post(app, "/api/ui-prefs", json={"low_balance_thresholds": [1, 2]})
+    assert ignored.json()["ui_prefs"]["low_balance_thresholds"] == {"providers": {}}
+
+
+def test_turn_outcome_complete_in_threads_bootstrap_and_thread_state(api, monkeypatch):
+    db, app = api
+    monkeypatch.setattr(ThreadRunManager, "inspect_engines_status", AsyncMock(return_value=[]))
+    monkeypatch.setattr(LocalExitProxyRouter, "list_exits_with_status", AsyncMock(return_value=[]))
+    expected = {}
+    for title, status, unread in (("已完成", "done", 1), ("已中断", "interrupted", 2)):
+        thread = db.create_thread(title=title)
+        db.add_message(thread["id"], "assistant", "完整交付正文", status=status)
+        db.set_thread_run_state(thread["id"], last_status=status, unread_done=unread)
+        row = db.get_thread(thread["id"])
+        expected[thread["id"]] = inbox_core.decorate(db, [dict(row)])[0]["turn_outcome"]
+
+    fields = {"outcome", "reason", "plan_tail_exempt", "rule_version", "inbox_kind", "is_effective_done"}
+    assert all(set(outcome) == fields for outcome in expected.values())
+    assert {outcome["outcome"] for outcome in expected.values()} == {"done", "interrupted"}
+
+    listed = _get(app, "/api/threads")
+    assert listed.status_code == 200, listed.text
+    assert {row["id"]: row["turn_outcome"] for row in listed.json()["threads"]} == expected
+    snapshot = app.state.threads_snapshot()[0]
+    assert {row["id"]: row["turn_outcome"] for row in snapshot} == expected
+
+    bootstrap = _get(
+        app, "/api/bootstrap",
+        headers={"X-Real-IP": "127.0.0.1", "X-TailAI-Admin-Node": "1"},
+    )
+    assert bootstrap.status_code == 200, bootstrap.text
+    assert {row["id"]: row["turn_outcome"] for row in bootstrap.json()["threads"]} == expected
+
+    events = []
+    monkeypatch.setattr(ThreadRunManager, "broadcast_global", lambda self, event: events.append(event))
+    changed = _post(app, f"/api/threads/{next(iter(expected))}/snooze", json={"mode": "1h"})
+    assert changed.status_code == 200, changed.text
+    state = next(event for event in events if event.get("type") == "thread_state")
+    assert state["thread"]["turn_outcome"] == expected[state["thread"]["id"]]

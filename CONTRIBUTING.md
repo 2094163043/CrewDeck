@@ -17,7 +17,7 @@ Thanks for your interest in contributing to **CrewDeck**! Bug reports, documenta
 Run the same checks enforced by CI:
 
 ```bash
-python3 -W error -m compileall -q app.py router.py modules/
+python3 -W error -m compileall -q app.py modules/
 python3 -m py_compile clients/shared/pc-bridge-agent/tailai_pc_agent.py clients/scripts/generate_manifest.py clients/scripts/generate_release_notes.py
 python3 -m unittest discover -s clients/shared/pc-bridge-agent/tests -v
 python3 -m unittest discover -s clients/scripts/tests -v

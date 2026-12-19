@@ -37,7 +37,7 @@ def test_global_snapshot_and_read(tmp_path):
     router = LocalExitProxyRouter()
     runner = ThreadRunManager(db, router)
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
+                    headers={'X-Real-IP': '100.127.255.255'}) as client:
         with client.websocket_connect('/ws/events') as socket, client.websocket_connect('/ws/events') as observer:
             snapshot = socket.receive_json()
             assert snapshot['type'] == 'events_snapshot' and snapshot['threads'][0]['queued_count'] == 0
@@ -136,6 +136,74 @@ def test_stepfun_pricing_resolution_estimation_and_stage_metrics(engine, model, 
     assert metrics['pricing'] == rates
     assert (metrics['input_tokens'], metrics['cached_tokens'], metrics['output_tokens']) == (1_000_000, 200_000, 100_000)
     assert sum(phase['cost_usd'] for phase in metrics['phases'].values()) == pytest.approx(expected_cost)
+
+
+def test_newly_added_model_pricing_resolution():
+    """新增模型应命中内置单价表，衍生 ID 归一化与占位符未定价行为保持正确。"""
+    from modules.telemetry_core import (MODEL_PRICING_PER_1M, estimate_turn_cost_usd,
+                                        resolve_model_rates)
+
+    core = {
+        'gpt-6.3-astra': (8.00, 0.40, 40.00),
+        'minimax-m4': (0.80, 0.05, 3.10),
+        'deepseek-v4.1-flash-sg': (0.14, 0.02, 0.28),
+        'gemini-3.5-flash': (1.50, 0.15, 9.00),
+    }
+    for model, expected in core.items():
+        rates = resolve_model_rates('codex', model)
+        assert rates['pricing_known'] is True and rates['source'] == 'builtin'
+        assert tuple(rates[key] for key in ('in_per_1m', 'cache_per_1m', 'out_per_1m')) == pytest.approx(expected)
+
+    # 思考档位后缀与 provider 前缀均应回落到基础模型键。
+    derived = {
+        'gemini-helium-xhigh': ('gemini-helium', (1.50, 0.075, 7.50)),
+        'google-ai-ultra/gemini-3.5-flash-lite': ('gemini-3.5-flash-lite', (0.30, 0.03, 2.50)),
+    }
+    for model, (matched, expected) in derived.items():
+        rates = resolve_model_rates('gemini', model)
+        assert rates['pricing_known'] is True and rates['matched_model'] == matched
+        assert tuple(rates[key] for key in ('in_per_1m', 'cache_per_1m', 'out_per_1m')) == pytest.approx(expected)
+
+    new_models = {
+        'gpt-5.5': (5.00, 0.50, 30.00),
+        'gpt-5.5-pro': (30.00, 3.00, 180.00),
+        'gpt-5.5-fast': (10.00, 1.00, 60.00),
+        'gpt-6.1-sol-ultrafast': (12.00, 0.60, 60.00),
+        'gpt-6-sol-fast': (4.00, 0.20, 20.00),
+        'gpt-6-luna-fast': (0.20, 0.02, 1.00),
+        'gpt-5.6-sol-fast': (8.00, 0.80, 40.00),
+        'gpt-5.4-fast': (5.00, 0.50, 30.00),
+        'gpt-5.4-mini-fast': (0.80, 0.08, 3.20),
+        'gpt-5.3-codex-fast': (4.00, 0.40, 16.00),
+        'claude-opus-5-5-fast': (8.00, 0.40, 40.00),
+        'claude-opus-5-fast': (10.00, 1.00, 50.00),
+        'claude-opus-4-8-fast': (10.00, 1.00, 50.00),
+        'grok-4.7': (2.00, 0.50, 6.00),
+        'grok-4.6': (2.00, 0.50, 6.00),
+        'grok-4.5': (2.00, 0.30, 6.00),
+        'qwen3.8-max': (2.00, 0.25, 6.00),
+        'mistral-medium-3.5': (1.50, 0.15, 7.50),
+        'nemotron-3-ultra': (0.30, 0.03, 1.20),
+        'minimax-m3': (0.30, 0.06, 1.20),
+        'minimax-m2.7': (0.30, 0.06, 1.20),
+        'deepseek-v4-flash-0731': (0.14, 0.014, 0.28),
+        'gemini-helium': (1.50, 0.075, 7.50),
+        'gemini-3.8-flash': (0.75, 0.075, 3.75),
+        'gemini-3.7-flash': (0.75, 0.075, 3.75),
+        'gemini-3.6-flash': (0.75, 0.075, 3.75),
+        'gemini-3.5-flash-lite': (0.30, 0.03, 2.50),
+        'gemini-3-flash-preview': (0.50, 0.05, 3.00),
+        'gemini-3.1-pro-preview': (1.50, 0.15, 10.00),
+    }
+    for model, expected in new_models.items():
+        assert MODEL_PRICING_PER_1M[model] == expected
+        rates = resolve_model_rates('test', model)
+        assert rates['pricing_known'] is True and rates['matched_model'] == model
+        expected_cost = round((800_000 * expected[0] + 200_000 * expected[1] + 100_000 * expected[2]) / 1_000_000, 6)
+        assert estimate_turn_cost_usd('test', model, 1_000_000, 200_000, 100_000) == pytest.approx(expected_cost)
+
+    for placeholder in ('default-model', 'MODEL_PLACEHOLDER_M26'):
+        assert resolve_model_rates('codex', placeholder)['pricing_known'] is False
 
 
 def test_body_speed_excludes_waits_and_single_snapshots(monkeypatch):

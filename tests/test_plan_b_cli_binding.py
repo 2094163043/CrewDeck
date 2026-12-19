@@ -12,7 +12,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
-from modules import cli_runners as cli, codex_server, config as hub_config, custom_providers as cp, engine_accounts as ea
+from modules import cli_runners as cli, codex_server, custom_providers as cp, engine_accounts as ea
 from modules import gateway_bridge as gb, subagent_harness as harness, usage_core
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
@@ -28,15 +28,6 @@ def hub(tmp_path, monkeypatch):
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setenv('HOME', str(home))
-    # 使用中性测试出口，验证动态出口表下的绑定与切换，不依赖生产出口名。
-    monkeypatch.setenv('HUB_UPSTREAM_PROXY', '')
-    test_exits = {
-        'test_proxy': {'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 19081},
-        'test_backup': {'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 19082},
-    }
-    monkeypatch.setenv('HUB_EXITS_JSON', json.dumps(test_exits))
-    for exit_id, spec in test_exits.items():
-        monkeypatch.setitem(hub_config.DEFAULT_EXITS, exit_id, spec)
     monkeypatch.setattr(ea, 'HOME_DIR', home)
     monkeypatch.setattr(usage_core, '_get_tailai_home', lambda: home)
     monkeypatch.setattr(ea, 'ROOT', home / '.engine-accounts')
@@ -58,7 +49,7 @@ def hub(tmp_path, monkeypatch):
 
 def save(hub, *, pid='plan_b', protocol='openai', name='渠道账号', models=None, **kwargs):
     return cp.upsert_custom_provider(hub.db, name, kwargs.pop('base', 'https://example.test/v1'),
-        kwargs.pop('key', hub.key), protocol, kwargs.pop('exit_id', 'test_proxy'),
+        kwargs.pop('key', hub.key), protocol, kwargs.pop('exit_id', 'residential'),
         MODELS if models is None else models, provider_id=pid, **kwargs)
 
 
@@ -75,16 +66,16 @@ def test_complete_cli_catalog_and_explicit_switch(hub, engine, protocol):
     account = bind(hub, engine, provider, activate=True)
     row = gb.binding(hub.db, engine)
     ordered = [MODELS[1], MODELS[0], MODELS[2]]
-    assert row['models'] == ordered and row['default_exit'] == 'test_proxy'
+    assert row['models'] == ordered and row['default_exit'] == 'residential'
     status = gb.engine_status(hub.db, engine)
-    assert status['logged_in'] and status['default_exit'] == 'test_proxy'
+    assert status['logged_in'] and status['default_exit'] == 'residential'
     assert status['gateway_binding']['account_id'] == account
     assert [item['label'] for item in status['preset_models']] == ordered
     assert status['preset_models'][0]['tag'] == '默认'
     ids = [item['id'] for item in status['preset_models']]
     env = {'HOME': str(ea.home(engine, account, hub.home))}
     assert ids[0] == status['default_model']
-    execution_ids = [f'custom:CrewDeck-Gateway-{i}' for i in range(3)] if engine == 'droid' else ids
+    execution_ids = [f'custom:TailAI-Gateway-{i}' for i in range(3)] if engine == 'droid' else ids
     assert gb.configure_env(hub.db, engine, env, '') == execution_ids[0]
     assert gb.configure_env(hub.db, engine, env, ordered[2]) == execution_ids[2]
     assert gb.configure_env(hub.db, engine, env, ids[1]) == execution_ids[1]
@@ -101,19 +92,19 @@ def test_complete_cli_catalog_and_explicit_switch(hub, engine, protocol):
         assert [item['model'] for item in entries] == ordered
         assert all(item['apiKeyHelper'].endswith(gb.KEY_ENV) for item in entries)
         with pytest.raises(ValueError, match='Droid 模型'):
-            gb.configure_env(hub.db, engine, env, 'custom:CrewDeck-Gateway-4')
+            gb.configure_env(hub.db, engine, env, 'custom:TailAI-Gateway-4')
     else:
         provider_cfg = json.loads(config)['providers']['tailai_gateway']
         assert provider_cfg['apiKey'] == '$' + gb.KEY_ENV
         assert [m['id'] for m in provider_cfg['models']] == ordered
     with pytest.raises(ValueError, match='支持的模型'):
         bind(hub, engine, provider, model='未知模型')
-    updated = save(hub, protocol=protocol, models=MODELS[1:], name='新渠道名称', exit_id='test_backup')
+    updated = save(hub, protocol=protocol, models=MODELS[1:], name='新渠道名称', exit_id='direct')
     gb.sync_accounts(hub.db, updated)
     assert ea.active(hub.db, engine) == account
     assert gb.binding(hub.db, engine)['models'] == MODELS[1:]
     assert gb.binding(hub.db, engine)['provider_name'] == '新渠道名称'
-    assert gb.engine_status(hub.db, engine)['default_exit'] == 'test_backup'
+    assert gb.engine_status(hub.db, engine)['default_exit'] == 'direct'
 
 
 @pytest.mark.parametrize('protocol', ['openai', 'responses', 'openai-responses'])
@@ -138,10 +129,10 @@ def test_official_sync_pool_and_delete_routes(hub, monkeypatch):
     monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
     broadcast = []
     monkeypatch.setattr(hub.runner, 'broadcast_global', broadcast.append)
-    headers = {'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
     client = TestClient(build_api_app(hub.db, hub.router, hub.runner), headers=headers, client=('127.0.0.1', 50001))
     url = '/api/providers/openai-official'
-    saved = client.post(url, json=dict(api_key=hub.key, default_exit='test_backup', daily_limit_usd=2, total_limit_usd=5))
+    saved = client.post(url, json=dict(api_key=hub.key, default_exit='direct', daily_limit_usd=2, total_limit_usd=5))
     assert saved.status_code == 200
     official = cp.official_provider(hub.db)
     assert (official['base_url'], official['protocol']) == (cp.OFFICIAL_BASE, 'openai')
@@ -155,13 +146,13 @@ def test_official_sync_pool_and_delete_routes(hub, monkeypatch):
     gb.configure_env(hub.db, 'codex', env, '')
     assert not {'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'CODEX_API_KEY'} & env.keys()
     pool_before = codex_server._pool_key('codex', hub.work, env)
-    updated = client.post(url, json=dict(default_exit='test_proxy', total_limit_usd=6))
+    updated = client.post(url, json=dict(default_exit='residential', total_limit_usd=6))
     assert updated.status_code == 200 and hub.key not in updated.text
     gb.configure_env(hub.db, 'codex', env, '')
     pool_after = codex_server._pool_key('codex', hub.work, env)
     assert pool_before != pool_after and hub.key not in repr(pool_after)
     row = gb.binding(hub.db, 'codex')
-    assert (row['base_url'], row['protocol'], row['default_exit']) == (cp.OFFICIAL_BASE, 'openai', 'test_proxy')
+    assert (row['base_url'], row['protocol'], row['default_exit']) == (cp.OFFICIAL_BASE, 'openai', 'residential')
     assert row['models'] == [MODELS[2], MODELS[1]]
     assert cp.official_provider(hub.db)['daily_limit_usd'] == 2
     bind(hub, 'pi', official, activate=True)
@@ -183,10 +174,10 @@ def test_custom_provider_routes_and_account_prefs(hub, monkeypatch):
     close = AsyncMock()
     monkeypatch.setattr(codex_server, 'close_codex_pool', close)
     monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
-    headers = {'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
     client = TestClient(build_api_app(hub.db, hub.router, hub.runner), headers=headers, client=('127.0.0.1', 50001))
     payload = dict(id=channel['id'], name=channel['name'], base_url=channel['base_url'],
-                   protocol='codex', models=MODELS[1:], default_exit='test_backup')
+                   protocol='codex', models=MODELS[1:], default_exit='direct')
     saved = client.post('/api/custom-providers', json=payload)
     assert saved.status_code == 200 and saved.json()['provider']['protocol'] == 'openai-responses'
     assert gb.binding(hub.db, 'codex')['models'] == MODELS[1:]
@@ -217,7 +208,7 @@ def test_custom_provider_routes_and_account_prefs(hub, monkeypatch):
 
 
 def test_main_turn_exit_billing_and_live_budget(hub, monkeypatch):
-    channel = save(hub, models=MODELS[:2], exit_id='test_backup', cost_multiplier=2, total_limit_usd=.001)
+    channel = save(hub, models=MODELS[:2], exit_id='direct', cost_multiplier=2, total_limit_usd=.001)
     account = bind(hub, 'codex', channel)
     seen = []
 
@@ -238,40 +229,36 @@ def test_main_turn_exit_billing_and_live_budget(hub, monkeypatch):
         return next(item for item in hub.db.list_messages(thread) if item['id'] == started['assistant_message']['id'])
 
     first = asyncio.run(turn())
-    priced = estimate_turn_cost_usd(channel['id'], MODELS[1], 10000, 0, 100, 2)
-    # 实时熔断轮次按失败消息排除计费；另建已完成的历史消费验证下一轮预检。
-    assert hub.db.query_provider_spend(channel['id'])['total_cost_usd'] == 0
-    billed = hub.db.add_message(first['thread_id'], 'assistant', engine=channel['id'], model=MODELS[1],
-                                exit_id='test_backup', status='done')
-    hub.db.update_message(billed['id'], input_tokens=10000, output_tokens=100, cost_usd=priced)
     blocked = asyncio.run(turn())
     assert seen == [MODELS[1]]
-    assert first['exit_id'] == blocked['exit_id'] == 'test_backup'
+    assert first['exit_id'] == blocked['exit_id'] == 'direct'
     assert first['status'] == blocked['status'] == 'error'
     assert '费用限额' in first['error_text'] and '费用限额' in blocked['error_text']
     assert blocked['input_tokens'] == 0
     billing = first['stage_metrics']
     assert (billing['billing_provider_id'], billing['billing_provider_name'], billing['billing_model'],
             billing['account_id'], billing['executor']) == (channel['id'], channel['name'], MODELS[1], account, 'codex-cli')
+    priced = estimate_turn_cost_usd(channel['id'], MODELS[1], 10000, 0, 100, 2)
+    assert first['cost_usd'] == pytest.approx(priced)
     assert hub.db.query_provider_spend(channel['id'])['total_cost_usd'] == pytest.approx(priced)
-    assert hub.db.query_provider_spend(channel['id'], exclude_message_id=billed['id'])['total_cost_usd'] == 0
+    assert hub.db.query_provider_spend(channel['id'], exclude_message_id=first['id'])['total_cost_usd'] == 0
     with hub.db._connect() as conn:
         conn.execute("UPDATE messages SET stage_metrics_json='损坏' WHERE id=?", (blocked['id'],))
     assert hub.db.query_provider_spend(channel['id'])['total_cost_usd'] == pytest.approx(priced)
 
 
 def test_compact_local_exit_and_queue_account(hub, monkeypatch):
-    remote = save(hub, exit_id='test_backup')
+    remote = save(hub, exit_id='direct')
     account = bind(hub, 'codex', remote, activate=True)
     monkeypatch.setattr(cli, 'resolve_allowed_workspace', lambda *a: hub.work)
     execute = AsyncMock(return_value=(cli.StreamTurnAccumulator('codex'), 0, ''))
     monkeypatch.setattr(hub.runner, '_execute_cli_once', execute)
     thread = hub.db.create_thread(workspace_dir=str(hub.work), preferred_exit='auto')
     asyncio.run(hub.runner.native_compact(thread, 'codex', '测试会话'))
-    assert execute.await_args.kwargs['effective_exit'] == 'test_backup'
+    assert execute.await_args.kwargs['effective_exit'] == 'direct'
     local = save(hub, pid='local', base=gb.MAGPIE)
     bind(hub, 'codex', local, name='本机', activate=True)
-    assert gb.effective_exit(hub.db, 'codex', 'test_proxy') == 'direct'
+    assert gb.effective_exit(hub.db, 'codex', 'residential') == 'direct'
 
     async def queue():
         monkeypatch.setattr(hub.runner, 'is_running', lambda _: True)
@@ -310,7 +297,7 @@ def test_delegate_prompt_cost_controls_and_strict_mode():
 
 
 def test_subagent_account_cli_alias_prefs_and_billing(hub, monkeypatch, capsys):
-    channel = save(hub, cost_multiplier=2, exit_id='test_proxy')
+    channel = save(hub, cost_multiplier=2, exit_id='residential')
     account = bind(hub, 'codex', channel, activate=True, name='独立执行账号')
     bind(hub, 'pi', channel, activate=True)
     hub.db.set_setting('ui_prefs', dict(default_subagent='codex', default_subagent_account='独立执行账号',
@@ -339,7 +326,7 @@ def test_subagent_account_cli_alias_prefs_and_billing(hub, monkeypatch, capsys):
     result = asyncio.run(harness.run_harness_subagent(channel['id'], '测试任务', str(hub.work), 'plan',
                                                       MODELS[1], db=hub.db, exit_router=hub.router))
     assert result['ok'] and result['harness'] == 'codex' and result['executor'] == 'codex-cli'
-    assert result['harness_name'] == 'Codex（独立执行账号）' and result['exit_id'] == 'test_proxy'
+    assert result['harness_name'] == 'Codex（独立执行账号）' and result['exit_id'] == 'residential'
     row = hub.db.get_subagent_run(result['run_id'])
     assert row['stage_metrics']['billing_model'] == MODELS[1] and row['stage_metrics']['account_id'] == account
     priced = estimate_turn_cost_usd(channel['id'], MODELS[1], 10000, 0, 100, 2)
@@ -348,10 +335,6 @@ def test_subagent_account_cli_alias_prefs_and_billing(hub, monkeypatch, capsys):
     stopped = asyncio.run(harness.run_harness_subagent('codex', '流式触限', str(hub.work), 'plan', MODELS[1],
                         account='独立执行账号', db=hub.db, exit_router=hub.router))
     assert not stopped['ok'] and '费用限额' in stopped['error']
-    # 失败轮次不计入历史消费；补一条已完成子代理消费后验证发起前熔断。
-    history = hub.db.create_subagent_run(harness='codex', model=MODELS[1],
-        stage_metrics={'billing_provider_id': channel['id'], 'billing_model': MODELS[1]})
-    hub.db.update_subagent_run(history['id'], status='done', input_tokens=10000, output_tokens=100, cost_usd=priced)
     assert hub.db.query_provider_spend(channel['id'])['total_cost_usd'] == pytest.approx(2 * priced)
     blocked = asyncio.run(harness.run_harness_subagent('codex', '发起前触限', str(hub.work), 'plan', MODELS[1],
                         account='独立执行账号', db=hub.db, exit_router=hub.router))
@@ -440,7 +423,7 @@ def test_wave2a_http_runner_and_dots_reject_standalone_channels(hub):
 
 
 def test_wave2a_bound_codex_continues_legacy_channel_thread(hub, monkeypatch):
-    channel = save(hub, exit_id='test_backup')
+    channel = save(hub, exit_id='direct')
     pid = channel['id']
     account = bind(hub, 'codex', channel, activate=True)
     tid = hub.db.create_thread(workspace_dir=str(hub.work), preferred_engine=pid)['id']

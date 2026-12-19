@@ -103,6 +103,37 @@ def _detect_chromium() -> tuple[bool, str]:
     return False, ''
 
 
+def _approval_view(record: Any) -> Any:
+    """透传审批 payload 中的风险解析 / allow_session_grant / diff_summary 摘要。"""
+    if not isinstance(record, dict):
+        return record
+    out = dict(record)
+    payload = out.get('payload') if isinstance(out.get('payload'), dict) else {}
+    safety_detail = payload.get('safety_detail') if isinstance(payload.get('safety_detail'), dict) else {}
+    diff_summary = payload.get('diff_summary') if isinstance(payload.get('diff_summary'), dict) else {}
+    allow_session_grant = bool(payload.get('allow_session_grant', out.get('allow_session_grant', False)))
+    session_rule_key = str(payload.get('session_rule_key') or out.get('session_rule_key') or '')
+    risk_reason = str(payload.get('reason') or payload.get('risk_reason')
+                      or out.get('risk_reason') or '')
+    risk_level = str(out.get('risk_level') or payload.get('risk_level') or '')
+    level = str(payload.get('level') or safety_detail.get('level') or '')
+    out['allow_session_grant'] = allow_session_grant
+    out['session_rule_key'] = session_rule_key
+    out['diff_summary'] = diff_summary
+    out['safety_detail'] = safety_detail
+    out['risk_reason'] = risk_reason
+    out['risk_parse'] = {
+        'risk_level': risk_level,
+        'level': level,
+        'reason': risk_reason,
+        'allow_session_grant': allow_session_grant,
+        'session_rule_key': session_rule_key,
+        'safety_detail': safety_detail,
+        'diff_summary': diff_summary,
+    }
+    return out
+
+
 def _scope_id_of(normalized: dict) -> str:
     """把归一化记忆载荷折叠成真实库的 scope_id（space→space_id，workspace→目录）。"""
     scope = str(normalized.get('scope') or 'global')
@@ -307,7 +338,8 @@ def register_agent_os_routes(
             pending_count = int(db.count_pending_action_approvals(space_id=space_id or None))
         except Exception:
             pending_count = 0
-        return {'ok': True, 'items': items, 'pending_count': pending_count}
+        return {'ok': True, 'items': [_approval_view(item) for item in items],
+                'pending_count': pending_count}
 
     @app.get('/api/approvals/pending-count')
     async def approvals_pending_count(space_id: str | None = None):
@@ -317,6 +349,29 @@ def register_agent_os_routes(
         except Exception:
             pending_count = 0
         return {'ok': True, 'pending_count': pending_count}
+
+    @app.get('/api/approvals/{id_or_code}')
+    async def get_approval_detail(id_or_code: str):
+        """审批单详情：透传 payload 中的风险解析与允许会话授权摘要。"""
+        record = None
+        getter = getattr(db, 'get_action_approval', None)
+        if callable(getter):
+            try:
+                record = getter(id_or_code)
+            except Exception:
+                record = None
+        if record is None:
+            try:
+                for item in db.list_action_approvals(limit=500):
+                    if str(item.get('id') or '') == id_or_code or str(item.get('short_code') or '') == id_or_code:
+                        record = item
+                        break
+            except Exception:
+                record = None
+        if record is None:
+            raise HTTPException(status_code=404, detail=f'审批单不存在: {id_or_code}')
+        view = _approval_view(record)
+        return {'ok': True, 'item': view, 'approval': view}
 
     @app.post('/api/approvals')
     async def create_approval(request: Request):
@@ -342,26 +397,31 @@ def register_agent_os_routes(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {'ok': True, 'item': record, 'approval': record}
+        view = _approval_view(record)
+        return {'ok': True, 'item': view, 'approval': view}
 
     @app.post('/api/approvals/{id_or_code}/approve')
     async def approve_approval(id_or_code: str, request: Request):
         """批准审批单：可选带执行器受控执行；防重放，重复决策幂等返回。"""
         body = await _object_body(request)
+        grant_session = _as_bool(body.get('grant_session'), default=False)
         result = action_gate.approve(
             id_or_code,
             channel=str(body.get('channel') or 'web'),
             note=str(body.get('note') or ''),
             execute=_as_bool(body.get('execute'), default=True),
+            grant_session=grant_session,
         )
         if not result.get('ok'):
             raise HTTPException(status_code=404, detail=str(result.get('error') or '审批单不存在'))
+        approval = _approval_view(result.get('approval'))
         return {
             'ok': True,
-            'item': result.get('approval'),
-            'approval': result.get('approval'),
+            'item': approval,
+            'approval': approval,
             'already_decided': bool(result.get('already_decided')),
             'executed': bool(result.get('executed')),
+            'grant_session': grant_session,
         }
 
     @app.post('/api/approvals/{id_or_code}/reject')
@@ -375,10 +435,11 @@ def register_agent_os_routes(
         )
         if not result.get('ok'):
             raise HTTPException(status_code=404, detail=str(result.get('error') or '审批单不存在'))
+        approval = _approval_view(result.get('approval'))
         return {
             'ok': True,
-            'item': result.get('approval'),
-            'approval': result.get('approval'),
+            'item': approval,
+            'approval': approval,
             'already_decided': bool(result.get('already_decided')),
         }
 

@@ -303,7 +303,7 @@ def test_approval_email_flow_zero_adapter_on_real_db(tmp_path, monkeypatch):
     assert len(sent) == 1
     assert sent[0]['json']['to'] == ['boss@x.com']
     assert sent[0]['json']['subject'] == '周报'
-    assert sent[0]['headers']['Authorization'].startswith('Bearer re_parity_key_123456')
+    assert sent[0]['headers']['Authorization'].startswith('Bearer REDACTED')
     stored = db.get_action_approval(rec['id'])
     assert stored['status'] == 'executed'
     assert stored['executed_at'] > 0

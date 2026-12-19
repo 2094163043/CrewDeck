@@ -11,14 +11,14 @@ const {
 
 const root = path.resolve(__dirname, '..');
 const staticDir = path.join(root, 'static');
-const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '40_settings_history', '50_live_sessions', '88_motion_craft'];
+const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '21_thinking_view', '40_settings_history', '50_live_sessions', '88_motion_craft'];
 const runtimeTail = `
 function syncComposerActions(){}
 function renderQueueTray(){}
 scheduleMsgNav = () => {};
 refreshOverview = () => {};
 window.__provisionalTest = {state, cards, updateCard, extractInlineThink, ensureStageMetrics, streamBodyState,
-  promotedStreamBody, provisionalStreamBody, resolveNonPromotedStreamBody, effectiveStreamBody, thinkingOpenForMode, streamCardMeta, PROVISIONAL_BODY_PROMOTE_CHARS,
+  promotedStreamBody, provisionalStreamBody, resolveNonPromotedStreamBody, effectiveStreamBody, streamCardMeta, PROVISIONAL_BODY_PROMOTE_CHARS,
   __setMorph: fn => { const prev = morph; morph = fn; return prev; }};`;
 const page = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/static/app.css"></head><body class="app">
@@ -58,7 +58,9 @@ const page = `<!doctype html><html><head><meta name="viewport" content="width=de
       prose:document.querySelector('[data-prose-idx]')?.textContent || '',
       status:document.querySelector('.turn-live-label')?.textContent || '',
       summary:det?.querySelector(':scope > summary')?.textContent || '',
+      stepsOpen:Boolean(document.querySelector('.codex-steps-worklog')?.open),
       worklog:det?.textContent || '', provisionalCount:rows.length,
+      provisionalVisible:rows.filter(row=>row.getClientRects().length>0).length,
       commentaryTop:commentary&&body ? commentary.getBoundingClientRect().top-body.getBoundingClientRect().top : null};
   };
   window.__run = {reset, update, snapshot, current:() => current,
@@ -214,22 +216,26 @@ async function main() {
       const pause=ms=>new Promise(r=>setTimeout(r,ms)), final='最终回复内容'.repeat(100);
       __run.reset({thinking:'最终思考',content:final.slice(0,479),_livePhase:'answer',stage_metrics:{current_phase:'answer'}});
       const before=__run.snapshot(), beforeMorphs=window.__prov.articleMorphs;
-      __run.update({content:final.slice(0,480)}); await pause(30);
+      const det=__run.think(); let closes=0;
+      const observer=new MutationObserver(()=>{if(!det.open)closes++;}); observer.observe(det,{attributes:true,attributeFilter:['open']});
+      __run.update({content:final.slice(0,480)}); await pause(360);
       const at480=__run.snapshot(), promotionMorphs=window.__prov.articleMorphs-beforeMorphs;
       __run.update({content:final}); await pause(30);
       const grown=__run.snapshot(), growthMorphs=window.__prov.articleMorphs-beforeMorphs-promotionMorphs;
-      const det=__run.think(); let closes=0;
-      const observer=new MutationObserver(()=>{if(!det.open)closes++;}); observer.observe(det,{attributes:true,attributeFilter:['open']});
       __run.update({status:'done',content:final}); await pause(80); observer.disconnect();
       return {final,before,at480,grown,promotionMorphs,growthMorphs,closes,done:__run.snapshot()};
     })()`);
-    assert.equal(promotion.before.provisionalCount, 1, 'd) 479 字未保持 provisional');
+    assert.equal(promotion.before.provisionalVisible, 1, 'd) 479 字未保持 provisional');
     assert.equal(promotion.before.prose, '', 'd) 479 字提前进入正文');
-    assert.equal(promotion.at480.provisionalCount, 0, 'd) 480 字未移出思考框');
+    assert.equal(promotion.at480.provisionalCount, 0, 'd) 480 字晋升后 provisional 节点仍留在思考框内');
+    assert.equal(promotion.at480.provisionalVisible, 0, 'd) 480 字晋升后 provisional 仍可见');
+    assert.equal(promotion.at480.open, true, 'd) 480 字晋升后思考框仍应保持展开');
+    assert.equal(promotion.grown.open, true, 'd) 晋升后继续流式输出思考框仍应保持展开');
     assert.ok(promotion.at480.prose.includes('最终回复内容'), 'd) 480 字未晋升正文');
     assert.equal(promotion.promotionMorphs, 1, 'd) 晋升触发多次整卡转换');
     assert.equal(promotion.growthMorphs, 0, 'd) 晋升后继续增长又触发整卡转换');
-    assert.equal(promotion.grown.provisionalCount, 0, 'd) 晋升后回退 provisional');
+    assert.equal(promotion.grown.provisionalCount, 0, 'd) 晋升后 provisional 节点仍留在思考框内');
+    assert.equal(promotion.grown.provisionalVisible, 0, 'd) 晋升后 provisional 仍可见');
     assert.ok(promotion.done.prose.includes(promotion.final), 'd) done 后正文不完整');
     assert.equal(promotion.done.open, false, 'd) done 后思考框未收起');
     assert.equal(promotion.closes, 1, 'd) 思考框收起次数不是一次');
@@ -255,7 +261,8 @@ async function main() {
       const compact=__run.snapshot(); window.__provisionalTest.state.uiPrefs.thinking_display='auto';
       return {auto,compact};
     })()`);
-    assert.equal(closed.auto.open, false, 'f) 纯步骤轮次思考框未按原规则关闭');
+    assert.equal(closed.auto.open, false, 'f) 纯步骤轮次按 plan 例外保持原规则关闭思考框');
+    assert.equal(closed.auto.stepsOpen, true, 'f) 纯步骤轮次运行中步骤块应保持展开');
     assert.ok(closed.auto.summary.includes('第二句最新进展。'), 'f) 收起摘要未显示 provisional 最新一句');
     assert.equal(closed.auto.prose, '', 'f) 收起场景 provisional 进入正文');
     assert.ok(closed.compact.worklog.includes('第二句最新进展。'), 'f) 紧凑流未显示 provisional 最新一句');

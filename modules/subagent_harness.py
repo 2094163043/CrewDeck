@@ -33,6 +33,7 @@ from . import cli_runners as cli
 from . import cli_platform
 from . import custom_providers as providers
 from . import pi_model_catalog as pmc
+from . import readonly_policy as rp
 from . import subagent_questions
 from . import usage_core
 from . import workbuddy_models as wb
@@ -59,6 +60,84 @@ ALIASES = {
     'pi': ('pi',), 'openclaw': ('openclaw', 'open-claw', 'claw'),
     'deepseek': ('deepseek', 'dsh', 'deepseek-harness'),
 }
+
+# S9 硬红线与只读白名单统一由 readonly_policy 提供；保留原模块符号兼容既有导入。
+FORBIDDEN_READONLY_FLAGS = rp.FORBIDDEN_READONLY_FLAGS
+OPENCLAW_READONLY_ERROR = 'OpenClaw 无原生只读沙箱，plan/只读模式禁止运行'
+READONLY_TOOL_NAMES = rp.READONLY_TOOL_NAMES
+READONLY_BASH_ALLOWLIST = rp.READONLY_BASH_ALLOWLIST
+READONLY_DISALLOWED_TOOLS = rp.READONLY_DISALLOWED_TOOLS
+DROID_READONLY_TOOLS = rp.DROID_READONLY_TOOLS
+
+
+def _is_forbidden_readonly_token(token: str) -> bool:
+    return rp.is_forbidden_readonly_token(token)
+
+
+def _assert_no_forbidden_readonly_flags(cmd: list[str]) -> None:
+    rp.assert_no_forbidden_readonly_flags(cmd)
+
+
+def _apply_readonly_command_policy(engine: str, cmd: list[str]) -> list[str]:
+    """按 S9 把各引擎 plan 命令收敛为只读工具/沙箱策略，绝不引入提权参数。"""
+    if engine == 'openclaw':
+        raise ValueError(OPENCLAW_READONLY_ERROR)
+    out = list(cmd)
+    if engine in ('workbuddy', 'workbuddy_intl', 'claude', 'glm'):
+        permission_mode = rp.get_engine_readonly_permission_mode(engine)
+        readonly_tools = rp.get_engine_readonly_tools(engine)
+        bash_allowlist = rp.get_engine_readonly_bash_allowlist(engine)
+        disallowed_tools = rp.get_engine_readonly_disallowed_tools(engine)
+        cleaned = []
+        index = 0
+        while index < len(out):
+            token = out[index]
+            # 幂等：先移除已有权限模式与工具名单，再统一追加规范参数，避免重复追加。
+            if token == '--permission-mode' and index + 1 < len(out):
+                index += 2
+                continue
+            if token.startswith('--permission-mode='):
+                index += 1
+                continue
+            if token in ('--allowedTools', '--disallowedTools'):
+                index += 1
+                while index < len(out) and not str(out[index]).startswith('--'):
+                    index += 1
+                continue
+            if token.startswith('--allowedTools=') or token.startswith('--disallowedTools='):
+                index += 1
+                continue
+            cleaned.append(token)
+            index += 1
+        out = [*cleaned, '--permission-mode', permission_mode,
+               '--allowedTools', *readonly_tools, *bash_allowlist,
+               '--disallowedTools', *disallowed_tools]
+    elif engine == 'codex':
+        approval_policy = rp.get_engine_readonly_approval_policy(engine)
+        sandbox_mode = rp.get_engine_readonly_sandbox_mode(engine)
+        approval_arg = f'approval_policy="{approval_policy}"'
+        if approval_arg not in out:
+            inserted = False
+            for index, token in enumerate(out):
+                if token == '-c' and index + 1 < len(out) and 'sandbox_mode' in out[index + 1]:
+                    out = [*out[:index + 2], '-c', approval_arg, *out[index + 2:]]
+                    inserted = True
+                    break
+                if token == '-s' and index + 1 < len(out) and out[index + 1] == sandbox_mode:
+                    out = [*out[:index + 2], '-c', approval_arg, *out[index + 2:]]
+                    inserted = True
+                    break
+            if not inserted:
+                position = len(out) - 1 if out and out[-1] == '-' else len(out)
+                out = [*out[:position], '-c', approval_arg, *out[position:]]
+    elif engine == 'droid':
+        if '--only-tools' not in out:
+            position = len(out) - 1
+            if position > 0 and out[position - 1] == '--':
+                position -= 1
+            out[position:position] = ['--only-tools', ','.join(rp.get_engine_readonly_tools(engine))]
+    _assert_no_forbidden_readonly_flags(out)
+    return out
 
 # 自定义子代理别名：运行时通过 set_custom_subagent_aliases() 覆盖，值为 (引擎, 模型) 二元组。
 _CUSTOM_ALIASES_RUNTIME: dict[str, tuple[str, str]] = {}
@@ -141,19 +220,6 @@ _IS_STANDALONE_CLI = False
 # CLI 剥离环境变量后，当前调用仍通过该快照监控原回合上下文文件。
 _CLI_TURN_CTX_FILE = ''
 _RUNNER_IDENTITY_EXTRA_FIELDS = frozenset({'runner_mode', 'runner_pgid', 'turn_token'})
-_TURN_CONTEXT_ENV_KEYS = (
-    TURN_CTX_FILE_ENV,
-    hub_config.alt_brand_env_key(TURN_CTX_FILE_ENV),
-    'TAILAI_TURN_TOKEN',
-    hub_config.alt_brand_env_key('TAILAI_TURN_TOKEN'),
-)
-
-
-def _strip_turn_context_env(env: dict[str, Any]) -> dict[str, Any]:
-    """剥离父回合上下文路径与令牌，避免非受控子进程继承后误认作当前回合。"""
-    for key in _TURN_CONTEXT_ENV_KEYS:
-        env.pop(key, None)
-    return env
 
 
 class _RunnerIdentity(dict):
@@ -170,7 +236,7 @@ class _RunnerIdentity(dict):
 
 def _read_turn_context_payload(path: str | Path | None = None) -> dict[str, Any] | None:
     """读取原始回合上下文；文件缺失或短时写入竞态由调用方决定是否宽容。"""
-    raw_path = str(path or hub_config.get_env(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or '').strip()
+    raw_path = str(path or os.environ.get(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or '').strip()
     if not raw_path:
         return None
     try:
@@ -183,8 +249,8 @@ def _read_turn_context_payload(path: str | Path | None = None) -> dict[str, Any]
 def _current_turn_token() -> str:
     """每次合并读取当前回合令牌，避免把某一回合的令牌缓存到后续回合。"""
     payload = _read_turn_context_payload()
-    context_token = str((payload or {}).get('CREWDECK_TURN_TOKEN') or (payload or {}).get('TAILAI_TURN_TOKEN') or '').strip()
-    env_token = str(hub_config.get_env('TAILAI_TURN_TOKEN') or '').strip()
+    context_token = str((payload or {}).get('TAILAI_TURN_TOKEN') or '').strip()
+    env_token = str(os.environ.get('TAILAI_TURN_TOKEN') or '').strip()
     return context_token or env_token
 
 
@@ -344,16 +410,71 @@ def resolve_harness_spec(raw_harness: str, model: str = '', effort: str = '', db
     raise ValueError('未知子代理引擎或渠道已删除')
 
 
-def resolve_default_subagent(raw: str = '', db: HubDatabase | None = None, *, strict: bool = False) -> str:
-    # 解析顺序：显式参数 > 数据库实时 ui_prefs > 环境变量兜底 > 出厂默认，避免陈旧环境变量盖掉设置页新配置。
+def _resolve_thread_subagent_override(settings, thread_id: str = '') -> dict[str, Any]:
+    """实时读取当前会话的 subagent_override（thread_model_choice:<tid>）。
+
+    仅当 subagent_override 为 dict 且 harness 为非空字符串时返回归一化 dict；
+    兼容非 HubDatabase 桩对象或读取异常，避免未捕获错误。
+    """
+    effective_tid = str(thread_id or get_turn_env('TAILAI_THREAD_ID') or '').strip()
+    if settings is None or not effective_tid:
+        return {}
+    getter = getattr(settings, 'get_setting', None)
+    if not callable(getter):
+        return {}
+    try:
+        choice = getter('thread_model_choice:' + effective_tid)
+    except Exception:
+        return {}
+    if not isinstance(choice, dict):
+        return {}
+    raw = choice.get('subagent_override')
+    if not isinstance(raw, dict):
+        return {}
+    raw_harness = raw.get('harness')
+    if not isinstance(raw_harness, str) or not raw_harness.strip():
+        return {}
+    raw_locked = raw.get('account_locked')
+    return {
+        'harness': raw_harness.strip(),
+        'model': raw['model'].strip() if isinstance(raw.get('model'), str) else '',
+        'effort': raw['effort'].strip() if isinstance(raw.get('effort'), str) else '',
+        'account': raw['account'].strip() if isinstance(raw.get('account'), str) else '',
+        'account_locked': raw_locked if isinstance(raw_locked, bool) else None,
+    }
+
+
+def _resolve_global_default_subagent(settings, *, strict: bool = False) -> str:
+    """解析全局默认子代理（不含会话级覆盖）：ui_prefs > TAILAI_DEFAULT_SUBAGENT > codex。"""
+    value = ''
+    if settings:
+        prefs = settings.get_setting('ui_prefs') or {}
+        if isinstance(prefs, dict):
+            value = str(prefs.get('default_subagent') or '').strip()
+    if not value:
+        value = (get_turn_env('TAILAI_DEFAULT_SUBAGENT') or '').strip()
+    try:
+        return resolve_harness_spec(value or 'codex', db=settings)[0]
+    except ValueError:
+        if strict:
+            raise ValueError(f'默认子代理「{value}」无效或渠道已删除，请在设置中重新选择；系统未自动改用其他引擎')
+        return 'codex'
+
+
+def resolve_default_subagent(raw: str = '', db: HubDatabase | None = None, *, strict: bool = False,
+                             thread_id: str = '') -> str:
+    # 解析顺序：显式参数 > 当前会话 subagent_override > 全局 ui_prefs > 环境变量兜底 > 出厂默认，
+    # 避免陈旧环境变量盖掉数据库新配置或当前会话覆盖。
     value = str(raw or '').strip()
     with _settings_db(db) as settings:
         if not value and settings:
-            value = (settings.get_setting('ui_prefs') or {}).get('default_subagent')
+            override = _resolve_thread_subagent_override(settings, thread_id)
+            if override:
+                value = override['harness']
         if not value:
-            value = (get_turn_env('TAILAI_DEFAULT_SUBAGENT') or '').strip()
+            return _resolve_global_default_subagent(settings, strict=strict)
         try:
-            return resolve_harness_spec(str(value or 'codex'), db=settings)[0]
+            return resolve_harness_spec(value, db=settings)[0]
         except ValueError:
             if strict:
                 raise ValueError(f'默认子代理「{value}」无效或渠道已删除，请在设置中重新选择；系统未自动改用其他引擎')
@@ -784,7 +905,7 @@ def _channel_binding(db, provider_id, model, account):
             raise ValueError('该渠道存在同名账号，请指定账号 ID')
         raise ValueError('该渠道下找不到指定的子代理账号')
     preferred = channel_cli_preference(provider['protocol'], model or provider['default_model'])
-    if model.startswith(('custom:TailAI-Gateway-', 'custom:CrewDeck-Gateway-')):
+    if model.startswith('custom:TailAI-Gateway-'):
         preferred = 'droid'
     elif model.startswith('tailai_gateway/'):
         preferred = 'pi'
@@ -837,40 +958,86 @@ def _resolve_gateway_model_account(db, engine: str, model: str, current_account:
 
 def resolve_default_subagent_config(db: HubDatabase | None = None, *, harness: str = '', model: str = '', effort: str = '',
                                     timeout: int | float | None = None, review_rounds: int | None = None,
-                                    strict: bool = False, account: str = '') -> dict[str, Any]:
+                                    strict: bool = False, account: str = '', thread_id: str = '',
+                                    ignore_global_account_lock: bool = False) -> dict[str, Any]:
     with _settings_db(db) as settings:
         prefs = settings.get_setting('ui_prefs') or {} if settings else {}
-        default = resolve_default_subagent(db=settings, strict=strict and not harness.strip())
-        engine, implicit, _ = resolve_harness_spec(harness.strip() or default, db=settings)
+        explicit_harness = harness.strip()
+        # 仅在未显式传入 harness 时实时读取会话级 subagent_override，避免跨引擎污染。
+        override = _resolve_thread_subagent_override(settings, thread_id) if (not explicit_harness and settings) else {}
+        # global_default 始终不混入会话覆盖，确保全局默认模型/深度/账号不会错配到另一引擎。
+        global_default = _resolve_global_default_subagent(
+            settings, strict=strict and not explicit_harness and not override)
+        if override:
+            try:
+                engine, implicit, _ = resolve_harness_spec(override['harness'], db=settings)
+            except ValueError:
+                if strict:
+                    raise
+                override = {}
+                engine, implicit, _ = resolve_harness_spec(global_default, db=settings)
+        else:
+            engine, implicit, _ = resolve_harness_spec(explicit_harness or global_default, db=settings)
         if engine.startswith('custom_') and gb.find_bindings_for_provider(settings, engine):
             implicit = ''
         saved = (prefs.get('subagent_models') or {}).get(engine, {})
+        if not isinstance(saved, dict):
+            saved = {}
         if _is_ignored_cross_engine_account(settings, harness, engine, model or implicit, account):
             # 切换默认子代理引擎后，旧引擎账号 ID 不再视为显式选择，重新走新引擎正常解析顺序。
             account = ''
-        default_account = prefs.get('default_subagent_account') if engine == default else ''
-        env_account = (get_turn_env('TAILAI_DEFAULT_SUBAGENT_ACCOUNT') if engine == default else '') or ''
-        # 只要未显式传 account 就允许读该引擎的子代理锁定账号；锁定账号不再被陈旧环境变量屏蔽。
+        override_account = override.get('account', '') if override else ''
+        override_locked = override.get('account_locked') if override else None
+        # 会话覆盖显式设置 account_locked=False（或执行器显式透传 ignore_global_account_lock）
+        # 表示本会话自动账号，跳过全局锁定与全局默认账号。
+        override_auto_account = bool(ignore_global_account_lock) or (bool(override) and override_locked is False)
+        override_locked_account = (
+            override_account if (override and override_locked is True and override_account) else ''
+        )
+        # 兼容未显式设置 account_locked 的旧覆盖数据：账号非空时作为优先候选。
+        override_candidate_account = (
+            override_account if (override and override_locked is None and override_account) else ''
+        )
+        default_account = (
+            prefs.get('default_subagent_account')
+            if (engine == global_default and not override_auto_account) else ''
+        )
+        env_account = (
+            get_turn_env('TAILAI_DEFAULT_SUBAGENT_ACCOUNT')
+            if (engine == global_default and not override_auto_account) else ''
+        ) or ''
+        # 只要未显式传 account、未在会话中显式设为自动账号、也未命中会话锁定账号，就允许读全局锁定账号。
         locked_account = ''
-        if not account:
+        if not account and not override_auto_account and not override_locked_account:
             lock_getter = getattr(af, 'get_subagent_locked_account', None)
             if callable(lock_getter) and settings is not None:
                 try:
                     locked_account = str(lock_getter(settings, engine) or '').strip()
                 except Exception:
                     locked_account = ''
-        # 账号解析顺序：显式传参 > 锁定账号 > 数据库默认账号 > 引擎级已存账号 > 环境变量兜底。
-        chosen_account = (account or locked_account or default_account
-                          or saved.get('account') or env_account or '').strip()
+        # 账号解析顺序：
+        # 显式传参 > 会话显式自动账号（空串交由站点选号/自动切号） > 会话锁定账号 >
+        # 旧覆盖候选账号 > 全局锁定账号 > 数据库默认账号 > 引擎级已存账号 > 环境变量兜底。
+        if account:
+            chosen_account = account.strip()
+        elif override_auto_account:
+            chosen_account = ''
+        elif override_locked_account:
+            chosen_account = override_locked_account
+        elif override_candidate_account:
+            chosen_account = override_candidate_account
+        else:
+            chosen_account = (locked_account or default_account or saved.get('account') or env_account or '').strip()
         def pick(key, explicit):
-            # 模型/思考深度按「显式 > 引擎级已存偏好 > 数据库默认偏好 > 环境变量兜底」解析。
-            env = get_turn_env('TAILAI_DEFAULT_SUBAGENT_' + key.upper()) if engine == default else ''
-            fallback = prefs.get('default_subagent_' + key) if engine == default else ''
+            # 模型/思考深度按「显式 > 会话覆盖 > 引擎级已存偏好 > 数据库默认偏好（仅同引擎） > 环境变量兜底（仅同引擎）」解析。
+            env = get_turn_env('TAILAI_DEFAULT_SUBAGENT_' + key.upper()) if engine == global_default else ''
+            fallback = prefs.get('default_subagent_' + key) if engine == global_default else ''
             per_engine = saved.get(key)
+            override_value = override.get(key) if override else ''
             if default_account and chosen_account == default_account and saved.get('account') != chosen_account:
                 # 默认账号与引擎级账号不一致时不吃引擎级偏好，避免账号与模型/深度错配。
                 per_engine = None
-            return (explicit or per_engine or fallback or env or '').strip()
+            return (explicit or override_value or per_engine or fallback or env or '').strip()
         try:
             if timeout is not None:
                 seconds = int(timeout)
@@ -908,7 +1075,7 @@ def resolve_default_subagent_config(db: HubDatabase | None = None, *, harness: s
         if is_workbuddy_engine(engine):
             chosen_account = _resolve_workbuddy_site_account(
                 settings, chosen_account, config.get('model', ''),
-                explicit=bool(account), locked=bool(locked_account), engine=engine)
+                explicit=bool(account), locked=bool(locked_account or override_locked_account), engine=engine)
             # 若用户在旧 workbuddy 入口下传了国际站专属模型并解析到国际账号，同步切到 workbuddy_intl 视图校验。
             if engine == 'workbuddy' and chosen_account and _workbuddy_account_site(settings, chosen_account) == 'International':
                 config['harness'] = 'workbuddy_intl'
@@ -1227,20 +1394,39 @@ def _primary_quota_exhausted(db, engine: str, threshold: float = 90.0) -> bool:
 
 
 def resolve_routed_subagent_config(db=None, *, harness='', model='', effort='', timeout=None, account='',
-                                   review_rounds=None, task_kind='implement', strict=False) -> dict:
+                                   review_rounds=None, task_kind='implement', strict=False, thread_id='',
+                                   ignore_global_account_lock: bool = False) -> dict:
     with _settings_db(db) as settings:
         base = resolve_default_subagent_config(settings, harness=harness, model=model, effort=effort,
-                                              timeout=timeout, review_rounds=review_rounds, strict=strict, account=account)
+                                              timeout=timeout, review_rounds=review_rounds, strict=strict,
+                                              account=account, thread_id=thread_id,
+                                              ignore_global_account_lock=ignore_global_account_lock)
         ignored_account = _is_ignored_cross_engine_account(
             settings, harness, base['harness'], base['model'], account)
         effective_account = '' if ignored_account else account
-        return _route_subagent_config(settings, base, task_kind,
-            any(value.strip() for value in (harness, model, effort, effective_account)))
+        explicit = any(value.strip() for value in (harness, model, effort, effective_account))
+        used_thread_override = False
+        if not explicit and not harness.strip():
+            raw_override = _resolve_thread_subagent_override(settings, thread_id)
+            if raw_override:
+                try:
+                    resolve_harness_spec(raw_override['harness'], db=settings)
+                    used_thread_override = True
+                except ValueError:
+                    used_thread_override = False
+        return _route_subagent_config(settings, base, task_kind, explicit,
+                                      thread_override=used_thread_override)
 
 
-def _route_subagent_config(db, base, task_kind, explicit):
+def _route_subagent_config(db, base, task_kind, explicit, *, thread_override: bool = False):
     # 只有一个主力子代理：额度耗尽仅允许同渠道内切号，严禁按任务类型或配额阈值跨渠道改派。
-    return dict(base, routing_reason='显式指定模型参数' if explicit else '主力子代理默认路由')
+    if explicit:
+        reason = '显式指定模型参数'
+    elif thread_override:
+        reason = '会话子代理覆盖'
+    else:
+        reason = '主力子代理默认路由'
+    return dict(base, routing_reason=reason)
 
 
 def _previous_run(db, run_id):
@@ -1566,9 +1752,7 @@ def _compact_context(task, content, *, changes=None, replan_reason=''):
 _TOOL_COMMAND_KEYS = ('command', 'CommandLine', 'cmd', 'shell_command')
 _TOOL_PATH_KEYS = ('path', 'file_path', 'FilePath', 'TargetFile', 'AbsolutePath')
 _WRITE_TOOL_PATH_KEYS = ('path', 'file_path', 'Path', 'TargetFile', 'AbsolutePath', 'FilePath')
-_READ_ONLY_TOOL_NAMES = {'read', 'read_file', 'readfile', 'grep', 'grep_search', 'find', 'find_by_name',
-                         'ls', 'glob', 'list_dir', 'listdir', 'view', 'view_file', 'search', 'search_files',
-                         'read_directory'}
+_READ_ONLY_TOOL_NAMES = rp.SUBAGENT_READONLY_TOOL_NAMES
 
 
 def _tool_event_detail(event: dict) -> dict:
@@ -1660,7 +1844,7 @@ def _extract_self_touched_write_paths(workspace_dir: str, tool_events: list[dict
         title = next((str(event.get(key) or '').strip() for key in ('title', 'name', 'tool_name')
                       if str(event.get(key) or '').strip()), '')
         name = re.sub(r'^\s*tool\s*:\s*', '', title, flags=re.I).split(':', 1)[0].strip().lower()
-        if name in _READ_ONLY_TOOL_NAMES:
+        if rp.is_readonly_tool_name(name):
             continue
         detail = _tool_event_detail(event)
         args = event.get('args')
@@ -1677,6 +1861,66 @@ def _extract_self_touched_write_paths(workspace_dir: str, tool_events: list[dict
             if rel:
                 touched.add(rel)
     return touched
+
+
+def _is_readonly_shell_command(command: str) -> bool:
+    """委托统一只读策略；子代理事件审核显式允许逐段校验只读管道。"""
+    return rp.is_readonly_shell_command(command, allow_readonly_pipe=True)
+
+
+def _get_usage_broadcaster(callback=None) -> Callable[[dict[str, Any]], Any] | None:
+    """从现有进度回调容错解析全局广播；无事件循环或独立 CLI 调用时静默跳过。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    pending = [callback]
+    seen: set[int] = set()
+    # 兼容直接传入绑定方法及 custom_providers 的闭包进度回调，避免新增跨模块注入接口。
+    while pending and len(seen) < 12:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        try:
+            for candidate in (current, getattr(current, '__self__', None)):
+                broadcaster = getattr(candidate, 'broadcast_global', None)
+                if callable(broadcaster):
+                    return broadcaster
+            closure = getattr(current, '__closure__', None) or ()
+            for cell in closure:
+                try:
+                    pending.append(cell.cell_contents)
+                except (ValueError, AttributeError):
+                    continue
+        except Exception:
+            continue
+    return None
+
+
+def _has_self_write_tool_call(tool_events: list[dict]) -> bool:
+    """检测本任务是否触发过任何写工具或非只读 shell 写入。"""
+    for event in tool_events if isinstance(tool_events, (list, tuple)) else ():
+        if not isinstance(event, dict):
+            continue
+        title = next((str(event.get(key) or '').strip() for key in ('title', 'name', 'tool_name')
+                      if str(event.get(key) or '').strip()), '')
+        name = re.sub(r'^\s*tool\s*:\s*', '', title, flags=re.I).split(':', 1)[0].strip().lower()
+        if rp.is_readonly_tool_name(name):
+            continue
+        if name in ('bash', 'shell', 'command_execution', 'run_command', 'shell_command', 'terminal'):
+            detail = _tool_event_detail(event)
+            args = event.get('args')
+            if isinstance(args, (dict, str)):
+                detail.update(_tool_event_detail({'detail': args}))
+            command = next((str(detail.get(key) or '').strip() for key in _TOOL_COMMAND_KEYS
+                            if str(detail.get(key) or '').strip()), '')
+            if not command and title.lower().startswith('shell:'):
+                command = title.split(':', 1)[1].strip()
+            if _is_readonly_shell_command(command):
+                continue
+        return True
+    return False
 
 
 def _extract_replan_signal(content: str) -> str:
@@ -1759,7 +2003,7 @@ class _UpstreamGuard:
     def __init__(self, thread_id: str = '', message_id: int | None = None, run_id: str = '', *,
                  origin_turn_ctx_file: str = '', expected_turn_token: str = '', db=None):
         self.origin_turn_ctx_file = str(
-            origin_turn_ctx_file or hub_config.get_env(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or ''
+            origin_turn_ctx_file or os.environ.get(TURN_CTX_FILE_ENV) or _CLI_TURN_CTX_FILE or ''
         ).strip()
         payload = _read_turn_context_payload(self.origin_turn_ctx_file) if self.origin_turn_ctx_file else None
         payload = payload or {}
@@ -1778,7 +2022,7 @@ class _UpstreamGuard:
         # 建记录前只检查消息；成功落库后才允许数据库检查真实 run 的存在与终态。
         self.record_persisted = False
         self.expected_turn_token = str(
-            expected_turn_token or payload.get('CREWDECK_TURN_TOKEN') or payload.get('TAILAI_TURN_TOKEN') or hub_config.get_env('TAILAI_TURN_TOKEN') or ''
+            expected_turn_token or payload.get('TAILAI_TURN_TOKEN') or os.environ.get('TAILAI_TURN_TOKEN') or ''
         ).strip()
         self.db = db
 
@@ -2301,6 +2545,35 @@ def _resolve_run_account_meta(db_obj, engine: str, account: str, gateway=None) -
     return '', ''
 
 
+async def _apply_subagent_exit_env(env: dict[str, str], *, exit_id: str, direct_exit: str,
+        gateway=None, local_provider=None, exit_router: LocalExitProxyRouter | None = None) -> dict[str, str]:
+    """按已解析出口注入子代理环境；非直连必须先通过出口预检。"""
+    if exit_id != direct_exit:
+        if exit_router is not None:
+            probe = await asyncio.wait_for(exit_router.before_turn(exit_id), 15)
+            if not probe.get('ok'):
+                raise ValueError('指定出口不可用，已阻断子任务')
+            return exit_router.build_cli_env(env, exit_id, pty_mode=False)
+        router = LocalExitProxyRouter()
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(router.host, router.port), 2)
+            writer.close()
+            await writer.wait_closed()
+        except (TimeoutError, OSError) as exc:
+            raise ValueError('本地防裸连网关未监听，已阻断子任务') from exc
+        return router.build_cli_env(env, exit_id, pty_mode=False)
+    # 仅明确直连允许 HTTPS 连接复用；优化失败仍按真实直连清理代理。
+    if keepalive_mod is not None and (gateway or local_provider):
+        try:
+            return await keepalive_mod.rewrite_env_for_keepalive(env)
+        except Exception:
+            pass
+    for key in ('http_proxy', 'https_proxy', 'all_proxy'):
+        env.pop(key, None)
+        env.pop(key.upper(), None)
+    return env
+
+
 async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str, permission_mode: str = 'auto',
         model: str = '', effort: str = '', timeout_sec: float = float(SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout']), db: HubDatabase | None = None,
         exit_router: LocalExitProxyRouter | None = None, on_progress: Callable[[dict[str, Any]], None] | None = None,
@@ -2311,7 +2584,9 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         lock_wait_sec: float | None = None, delegate_max_parallel: int | None = None,
         account_max_concurrency: int | None = None,
         # 显式账号标记：None 表示由本函数按 account 是否为空自行推断，_main() 可显式覆盖
-        explicit_account: bool | None = None, handoff: str = '',
+        explicit_account: bool | None = None,
+        # 显式跳过全局锁定账号表：供 CLI 在会话 subagent_override.account_locked=False 时透传
+        ignore_global_account_lock: bool = False, handoff: str = '',
         # continuation 保留兼容；verify_rework 表示子代理侧验收未通过后的原地整改，不占主审打回轮次但允许升档
         continuation: bool = False, verify_rework: bool = False,
         step_timeout_sec: float | None = None, idle_timeout_sec: float | None = None,
@@ -2420,8 +2695,11 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     allowed_paths = prev.get('allowed_paths')
                 prior_context = prev.get('resume_context') or _compact_context(prev.get('task'), prev.get('content'))
             else:
-                routed = resolve_routed_subagent_config(settings, harness=harness, model=model, effort=effort,
-                                                       account=account, task_kind=task_kind, strict=True)
+                routed = resolve_routed_subagent_config(
+                    settings, harness=harness, model=model, effort=effort,
+                    account=account, task_kind=task_kind, strict=True,
+                    thread_id=thread_id,
+                    ignore_global_account_lock=ignore_global_account_lock)
                 engine, model, effort = routed['harness'], routed['model'], routed['effort']
                 if _is_ignored_cross_engine_account(settings, harness, engine, model, account):
                     # 直接 Python 调用与 CLI 共用语义：陈旧跨引擎账号不得形成显式账号锁。
@@ -2430,14 +2708,33 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 routing_reason = routing_reason or routed['routing_reason']
             account = account.strip()
             # 子代理账号锁定：未显式指定账号时，锁定账号优先于历史 prefs 中的旧账号。
+            # 若未显式传引擎与账号且命中会话 subagent_override：
+            # - account_locked=False 时跳过全局锁定账号表（CLI 预解析后亦通过 ignore_global_account_lock 保持该语义）；
+            # - account_locked=True 且账号非空时锁定该账号，禁止被全局锁定覆盖或自动切号。
+            override = (
+                _resolve_thread_subagent_override(settings, thread_id)
+                if (not resume_run_id and not harness.strip() and not explicit_account)
+                else {}
+            )
+            override_auto_account = bool(ignore_global_account_lock) or (
+                bool(override) and override.get('account_locked') is False
+            )
+            override_locked_account = (
+                override['account']
+                if (override and override.get('account_locked') is True and override.get('account'))
+                else ''
+            )
             locked_account = ''
-            if not explicit_account and engine in ALIASES:
-                lock_getter = getattr(af, 'get_subagent_locked_account', None)
-                if callable(lock_getter):
-                    try:
-                        locked_account = str(lock_getter(settings, engine) or '').strip()
-                    except Exception:
-                        locked_account = ''
+            if not explicit_account and not override_auto_account and engine in ALIASES:
+                if override_locked_account:
+                    locked_account = override_locked_account
+                else:
+                    lock_getter = getattr(af, 'get_subagent_locked_account', None)
+                    if callable(lock_getter):
+                        try:
+                            locked_account = str(lock_getter(settings, engine) or '').strip()
+                        except Exception:
+                            locked_account = ''
             if locked_account:
                 # 强制以锁定账号为准，即使历史偏好曾解析出其他账号。
                 account = locked_account
@@ -2482,9 +2779,12 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     mode = 'auto' if permission_mode == 'delegate' else permission_mode
     if parent_mode == 'plan' or read_only or task_kind == 'review':
         mode = 'plan'
+    if mode == 'plan' and engine == 'openclaw':
+        return {'ok': False, 'status': 'failed', 'error': OPENCLAW_READONLY_ERROR}
     exit_id = resolve_effective_exit_id('auto', engine)
     direct_exit = _default_direct_exit()
     start = time.monotonic()
+    started_wall = time.time()
     exec_started = None
     waited = 0.0
     base_routing_reason = routing_reason
@@ -2514,6 +2814,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     account_slot_metrics: dict[str, Any] = {}
     tried_accounts: set[str] = set()
     requested_model = model
+    usage_broadcaster = _get_usage_broadcaster(on_progress)
     stderr_text = ''
     # 早停回交与运行中检查点状态：统一由 persist() 落库并在最终报告中回显。
     replan_needed, replan_reason, replan_trigger = False, '', ''
@@ -2890,25 +3191,31 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         raw_model = model or local_provider['local_model']
                         acc.gateway_billing = gb.local_billing_fields(db, engine, local_provider, raw_model)
                         acc.gateway_multiplier = local_provider['cost_multiplier']
-            if snap_mod and mode == 'auto':
+            if snap_mod:
                 lock_root = _storage_root('subagent_locks', db, workspace_dir)
-                locks = snap_mod.inspect_workspace_lock_conflicts(workspace_dir, lock_root)
-                ignore_run_ids = collect_workspace_lock_ignore_run_ids(
-                    workspace_dir, lock_root, thread_id=thread_id,
-                    parent_run_id=parent_run_id, depth=depth, locks=locks)
-                if depth == 1 and parent_run_id:
-                    # 即使白名单不重叠也要校验父锁；只跳过祖先锁，子任务仍单独持锁。
-                    parent_lock = next((lock for lock in locks
-                                        if str(lock.get('run_id') or '') == str(parent_run_id)), None)
-                    if parent_lock is not None:
-                        if not snap_mod._is_ancestor_pid(parent_lock.get('pid')):
-                            raise ValueError('父任务写锁不属于存活的祖先进程，已拒绝等待')
-                        parent_paths = parent_lock['allowed_paths']
-                        if not allowed_list:
-                            allowed_list = list(parent_paths)
-                        elif not all(snap_mod.is_path_allowed(path, parent_paths) for path in allowed_list):
-                            error = '子任务白名单超出父任务的允许修改路径'
-                            return {'ok': False, 'error': error}
+                if mode == 'auto':
+                    locks = snap_mod.inspect_workspace_lock_conflicts(workspace_dir, lock_root)
+                    ignore_run_ids = collect_workspace_lock_ignore_run_ids(
+                        workspace_dir, lock_root, thread_id=thread_id,
+                        parent_run_id=parent_run_id, depth=depth, locks=locks)
+                    if depth == 1 and parent_run_id:
+                        # 即使白名单不重叠也要校验父锁；只跳过祖先锁，子任务仍单独持锁。
+                        parent_lock = next((lock for lock in locks
+                                            if str(lock.get('run_id') or '') == str(parent_run_id)), None)
+                        if parent_lock is not None:
+                            if not snap_mod._is_ancestor_pid(parent_lock.get('pid')):
+                                raise ValueError('父任务写锁不属于存活的祖先进程，已拒绝等待')
+                            parent_paths = parent_lock['allowed_paths']
+                            if not allowed_list:
+                                allowed_list = list(parent_paths)
+                            elif not all(snap_mod.is_path_allowed(path, parent_paths) for path in allowed_list):
+                                error = '子任务白名单超出父任务的允许修改路径'
+                                return {'ok': False, 'error': error}
+                else:
+                    # plan 只读同样定位真实写锁存储根，并排除祖先/同线程锁，避免把自身链路误判并发。
+                    ignore_run_ids = collect_workspace_lock_ignore_run_ids(
+                        workspace_dir, lock_root, thread_id=thread_id,
+                        parent_run_id=parent_run_id, depth=depth)
             exit_id = _resolve_subagent_exit(db, engine, gateway, local_provider, thread_id)
             local = gb.local_gateway(db, engine, gateway or local_provider)
             if local:
@@ -2934,6 +3241,11 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if 'lock_scope' in pre_params or any(
                         param.kind is inspect.Parameter.VAR_KEYWORD for param in pre_params.values()):
                     pre_kwargs['lock_scope'] = 'subagent'
+                if override_auto_account and (
+                        'respect_lock' in pre_params or any(
+                            param.kind is inspect.Parameter.VAR_KEYWORD for param in pre_params.values())):
+                    # 会话显式设为自动账号时，预检切号也不得被全局账号锁定表拦截。
+                    pre_kwargs['respect_lock'] = False
             except (TypeError, ValueError):
                 pre_kwargs = {}
             pre = await af.maybe_pre_switch_account(
@@ -3013,7 +3325,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 payload = _read_turn_context_payload(origin_turn_ctx_file) or {}
                 upstream_guard.expected_turn_token = str(payload.get('TAILAI_TURN_TOKEN') or '').strip()
         apply_turn_context_to_env(base_env)
-        _strip_turn_context_env(base_env)
+        base_env.pop(TURN_CTX_FILE_ENV, None)
         base_env['TAILAI_DELEGATE_MAX_PARALLEL'] = str(delegate_max_parallel)
         base_env['TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY'] = str(
             resolve_account_max_concurrency(store or db, account_max_concurrency))
@@ -3021,7 +3333,6 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             # lock_wait_sec 为 None（未显式传参且库偏好未设置）时按「库偏好 > 环境变量 > 默认 180」补齐子进程兜底值。
             base_env['TAILAI_SUBAGENT_LOCK_WAIT_SEC'] = str(lock_wait_sec) if lock_wait_sec is not None \
                 else str(resolve_lock_wait_sec(store or db))
-        hub_config.ensure_dual_env(base_env)
         exec_budget = max(15.0, min(float(timeout_sec), 1800.0))
         if snap_mod:
             if mode == 'auto':
@@ -3126,33 +3437,12 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if not str(env.get('TAILAI_PARENT_THREAD_ID') or '').strip():
                     # 自动透传父线程 ID（若尚未透传），供子代理 --ask-question 冒泡提问定位展示会话。
                     env['TAILAI_PARENT_THREAD_ID'] = str(thread_id or '')
-                hub_config.ensure_dual_env(env)
                 if local:
                     gb.direct_env(env)
-                # 仅网关 HTTPS 上游走本机连接池；普通单测和非 HTTPS 地址保持原样。
-                if keepalive_mod is not None and (gateway or local_provider):
-                    try:
-                        env = await keepalive_mod.rewrite_env_for_keepalive(env)
-                    except Exception:
-                        pass
-                elif exit_id != direct_exit and exit_router is not None:
-                    probe = await asyncio.wait_for(exit_router.before_turn(exit_id), 15)
-                    if not probe.get('ok'):
-                        raise ValueError('指定出口不可用，已阻断子任务')
-                    env = exit_router.build_cli_env(env, exit_id, pty_mode=False)
-                elif exit_id != direct_exit:
-                    router = LocalExitProxyRouter()
-                    try:
-                        _, writer = await asyncio.wait_for(asyncio.open_connection(router.host, router.port), 2)
-                        writer.close()
-                        await writer.wait_closed()
-                    except (TimeoutError, OSError) as exc:
-                        raise ValueError('本地防裸连网关未监听，已阻断子任务') from exc
-                    env = router.build_cli_env(env, exit_id, pty_mode=False)
-                else:
-                    for key in ('http_proxy', 'https_proxy', 'all_proxy'):
-                        env.pop(key, None)
-                        env.pop(key.upper(), None)
+                # 非直连出口优先预检并注入指定代理，不能进入仅支持直连的连接池。
+                env = await _apply_subagent_exit_env(
+                    env, exit_id=exit_id, direct_exit=direct_exit, gateway=gateway,
+                    local_provider=local_provider, exit_router=exit_router)
                 if engine == 'agy':
                     if db is None and DB_PATH.exists():
                         owned = db = HubDatabase(DB_PATH, read_only=True)
@@ -3199,10 +3489,16 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     executor = 'kimi-acp' if use_kimi_acp else 'dsh-acp'
                     cmd, payload = [], None
                 elif engine in ('pi', 'openclaw'):
+                    if mode == 'plan' and engine == 'openclaw':
+                        raise ValueError(OPENCLAW_READONLY_ERROR)
                     cmd, payload = await asyncio.to_thread(cli.build_cli_command, engine, prompt, workspace_dir, model, effort, mode, env=env, **resume_options)
+                    if mode == 'plan':
+                        cmd = _apply_readonly_command_policy(engine, cmd)
                     acc.session_id = cmd[cmd.index('--session-id') + 1]
                 else:
                     cmd, payload = cli.build_cli_command(engine, prompt, workspace_dir, model, effort, mode, kimi_mode=kimi_mode, **resume_options)
+                    if mode == 'plan':
+                        cmd = _apply_readonly_command_policy(engine, cmd)
                 stderr_text = ''
                 rc, is_budget, budget_err, finished_status = -1, False, '', ''
                 pooled_stop: asyncio.Event | None = asyncio.Event() if use_pooled_acp else None
@@ -3516,11 +3812,11 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         sub_verify = err_kind == 'verification'
                         if err_kind == 'provider_stop':
                             acc.agy_provider_stop = True
-                            error = f'上游模型流式输出中断（AGY 内置重试已耗尽），已保留本轮进度：{err_detail[:300] or "（未提供错误详情）"}'
+                            error = f'上游模型流式输出中断（Antigravity 内置重试已耗尽），已保留本轮进度：{err_detail[:300] or "（未提供错误详情）"}'
                         elif err_kind == 'verification':
-                            error = 'AGY 上游触发 Google 账号二次核验拦截（HTTP 403: Verification Required）'
+                            error = 'Antigravity 上游触发 Google 账号二次核验拦截（HTTP 403: Verification Required）'
                         else:
-                            error = f'AGY 上游请求异常，已保留本轮进度：{err_detail[:400] or "（未提供错误详情）"}'
+                            error = f'Antigravity 上游请求异常，已保留本轮进度：{err_detail[:400] or "（未提供错误详情）"}'
                         rc = 1
                         finished_status = 'error'
                         acc.errors.append(error)
@@ -3622,9 +3918,11 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         await _stop_group(proc)
                         proc = None
                     try:
-                        af.mark_account_rate_limited(
+                        af.record_cooldown_and_notify(
                             store or db, engine, account, requested_model,
-                            reason=err_blob[:240])
+                            reset_at=None, reason=err_blob[:240], kind='rate_limit',
+                            broadcaster=usage_broadcaster,
+                        )
                     except Exception:
                         pass
                     can_temp_switch = bool(
@@ -3702,6 +4000,19 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     if soft_quota_detected:
                         acc.content = ''
                     break
+                # 命中额度耗尽或 AGY 核验拦截时，无论是否允许自动切号或剩余时间是否充足，
+                # 都先落库冷却记录，保证刷新用量面板可见 429 限流/耗尽标签；
+                # 锁定、显式指定与剩余时间不足仍保持不切号语义。
+                if quota_exhausted or agy_verify_err:
+                    try:
+                        af.record_cooldown_and_notify(
+                            store or db, engine, account, requested_model,
+                            reset_at=af.parse_reset_timestamp(err_blob),
+                            reason=err_blob[:240], kind='exhausted',
+                            broadcaster=usage_broadcaster,
+                        )
+                    except Exception:
+                        pass
                 # 额度耗尽或 AGY 核验拦截且剩余时间足够时，只在同渠道内切换备用账号。
                 if not (allow_auto_switch and (quota_exhausted or agy_verify_err) and time_left > 15):
                     # 剩余时间不足无法切号：软额度耗尽也不能把 429 伪装成成功返回。
@@ -3726,8 +4037,6 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if proc:
                     await _stop_group(proc)
                     proc = None
-                af.mark_account_exhausted(store or db, engine, account, requested_model,
-                    reset_at=af.parse_reset_timestamp(err_blob), reason=err_blob[:240])
                 # 到达 8 次上限时不再选号，统一走「无可用备用号」分支保留真实错误。
                 cand = (await af.select_failover_account(store or db, engine, account, requested_model,
                     exclude_accounts=tried_accounts)) if len(account_switches) < 8 else None
@@ -3736,7 +4045,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         # 核验拦截没有同渠道备用号：交回主审重规划，但绝不改派其他渠道。
                         replan_needed = True
                         replan_trigger = 'agy_verification_required'
-                        replan_reason = ('AGY 渠道当前账号触发 Google 二次核验拦截且同渠道暂无其他可用备用账号；'
+                        replan_reason = ('Antigravity 渠道当前账号触发 Google 二次核验拦截且同渠道暂无其他可用备用账号；'
                                          '严禁擅自改派其他渠道')
                         suffix = '（同渠道暂无其他可用备用账号，未自动切换其他渠道）'
                         base_err = (_summarize_cli_error(acc.errors, stderr_text, budget_err, max_chars=400)
@@ -3820,7 +4129,19 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             if before and snap_mod:
                 try:
                     change_kwargs = {}
-                    if mode == 'auto' and allowed_list:
+                    if mode == 'plan':
+                        lock_state = await asyncio.to_thread(
+                            snap_mod.collect_concurrent_lock_state, workspace_dir, lock_root, run_id=run_id,
+                            since_ts=float(before.get('captured_at') or started_wall), until_ts=time.time(),
+                            ignore_run_ids=ignore_run_ids)
+                        change_kwargs['concurrent_allowed_paths'] = lock_state['paths']
+                        change_kwargs['concurrent_full_workspace_active'] = bool(
+                            lock_state.get('concurrent_full_workspace_active'))
+                        # plan 只读同样提取自身写工具触达路径与写调用标记，防止真越权被并发锁掩盖。
+                        change_kwargs['self_touched_paths'] = _extract_self_touched_write_paths(
+                            workspace_dir, acc.tool_events)
+                        change_kwargs['self_write_tool_called'] = _has_self_write_tool_call(acc.tool_events)
+                    elif mode == 'auto' and allowed_list:
                         change_kwargs['concurrent_allowed_paths'] = await asyncio.to_thread(
                             snap_mod.collect_concurrent_locked_paths, workspace_dir, lock_root, run_id=run_id,
                             since_ts=float(before.get('captured_at') or 0.0), until_ts=time.time(),
@@ -3830,6 +4151,19 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                                             allowed_paths=allowed_list, **change_kwargs))
                     if not before.get('is_git'):
                         changes['diff_excerpt'] = ''
+                    if mode == 'plan' and before.get('read_only'):
+                        # 越权告警只来源于真实检测到的工作区变更；自身写调用仅用于禁止并发豁免。
+                        violations = list(changes.get('changed_files') or [])
+                        if changes.get('head_changed'):
+                            violations.append('Git HEAD')
+                        violations = list(dict.fromkeys(violations))
+                        if violations:
+                            alert = ('⚠ 只读越权写入告警：只读/plan 子代理运行期间检测到工作区写入或变更：'
+                                     + '、'.join(violations[:20]) + (' 等' if len(violations) > 20 else '')
+                                     + '；该只读运行已标记失败，请立即核查工作区。')
+                            changes['read_only_violation'] = True
+                            changes['read_only_violation_files'] = violations
+                            error = f'{error}\n{alert}' if error else alert
                 except Exception as exc:
                     error = error or f'工作区核验失败：{exc}'
             elif before:
@@ -3843,7 +4177,9 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     replan_needed = True
                     replan_reason = self_reason
                     replan_trigger = 'self_report'
-            status = (upstream_terminal_status if upstream_cancelled else
+            read_only_violation = bool(mode == 'plan' and changes.get('read_only_violation'))
+            status = ('failed' if read_only_violation else
+                      upstream_terminal_status if upstream_cancelled else
                       'cancelled' if error == '子任务已取消' else 'error' if error else 'done')
             extra = dict(file_changes=changes.get('file_changes', []), allowed_paths=allowed_list, engine_session_id=acc.session_id or prev_session_id,
                          effort=effort, routing_reason=routing_reason,
@@ -3887,10 +4223,15 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     for key, label in [('out_of_scope_files', '越界修改'), ('secret_warning_files', '敏感文件'), ('head_changed', 'Git HEAD 已改变')]:
         if changes.get(key):
             evidence += f'\n⚠ {label}：' + (', '.join(changes[key]) if isinstance(changes[key], list) else '请核验')
+    if changes.get('read_only_violation'):
+        evidence += ('\n⚠ 只读越权写入告警：'
+                     + ', '.join(changes.get('read_only_violation_files') or []))
     if changes.get('concurrent_external_files'):
         concurrent_paths = changes['concurrent_external_files']
         evidence += ('\n（信息：已排除同期并发任务文件：' + ', '.join(concurrent_paths[:15])
                      + (' 等' if len(concurrent_paths) > 15 else '') + '）')
+    if changes.get('concurrent_external_git_head_changed'):
+        evidence += '\n（信息：Git HEAD 变化归因于同期并发任务）'
     runtime_noise = changes.get('runtime_noise_files') or []
     if runtime_noise:
         noise_paths = ([str(item) for item in runtime_noise[:15]]
@@ -3899,9 +4240,11 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                      + (' 等' if len(runtime_noise) > 15 else '') + '）')
     report_body = _trim_report_body(error or acc.content, max_chars=REPORT_BODY_MAX_CHARS, run_id=run_id)
     duration = int((time.monotonic()-start)*1000)
-    result_status = (upstream_terminal_status if upstream_cancelled else
+    result_status = ('failed' if (mode == 'plan' and changes.get('read_only_violation')) else
+                     upstream_terminal_status if upstream_cancelled else
                      'cancelled' if error == '子任务已取消' else 'error' if error else 'done')
-    return dict(ok=not error, status=result_status, run_id=run_id, parent_run_id=parent_run_id, depth=depth+1, harness=engine, harness_name=name, model=model, effort=effort, permission_mode=mode,
+    return dict(ok=not error, status=result_status, read_only_violation=bool(changes.get('read_only_violation')),
+                read_only_violation_files=list(changes.get('read_only_violation_files') or []), run_id=run_id, parent_run_id=parent_run_id, depth=depth+1, harness=engine, harness_name=name, model=model, effort=effort, permission_mode=mode,
                 account=account, exit_id=exit_id, duration_ms=duration, tool_count=len(acc.tool_events), tools=tools, content=acc.content, executor=executor,
                 round_index=round_index, max_rounds=max_rounds, root_run_id=root_run_id, routing_reason=routing_reason,
                 thinking_chars=len(acc.thinking), error=error,
@@ -4031,7 +4374,7 @@ async def _run_verify_commands(cmds: list[str], workspace_dir: str, *, timeout_s
                 payload = _read_turn_context_payload(origin) or {}
                 upstream_guard.expected_turn_token = str(payload.get('TAILAI_TURN_TOKEN') or '').strip()
     apply_turn_context_to_env(base_env)
-    _strip_turn_context_env(base_env)
+    base_env.pop(TURN_CTX_FILE_ENV, None)
     results: list[dict[str, Any]] = []
     for cmd in cmds:
         item = await _run_single_verify_cmd(cmd, workspace_dir, base_env, preexec,
@@ -4602,8 +4945,8 @@ def _handle_ask_question_cli(args) -> int:
     防止主对话侧栏残留僵尸待回答项。
     """
     payload = _parse_ask_question_payload(getattr(args, 'ask_question', ''))
-    parent_thread = str(getattr(args, 'parent_thread', '') or hub_config.get_env('TAILAI_PARENT_THREAD_ID') or '').strip()
-    run_id = str(getattr(args, 'run_id', '') or hub_config.get_env('TAILAI_SUBAGENT_RUN_ID') or '').strip()
+    parent_thread = str(getattr(args, 'parent_thread', '') or os.environ.get('TAILAI_PARENT_THREAD_ID') or '').strip()
+    run_id = str(getattr(args, 'run_id', '') or os.environ.get('TAILAI_SUBAGENT_RUN_ID') or '').strip()
     raw_timeout = getattr(args, 'timeout', None)
     try:
         wait_sec = float(raw_timeout) if raw_timeout else 300.0
@@ -4707,11 +5050,11 @@ def main():
     _IS_STANDALONE_CLI = True
     _RUNNER_IDENTITY_CACHE = None
     # 先捕获原始上下文路径，再展开字段并剥离变量，避免路径泄漏给非受控子进程。
-    origin_turn_ctx_file = str(hub_config.get_env(TURN_CTX_FILE_ENV) or '').strip()
+    origin_turn_ctx_file = str(os.environ.get(TURN_CTX_FILE_ENV) or '').strip()
     _CLI_TURN_CTX_FILE = origin_turn_ctx_file
     try:
         apply_turn_context_to_env(os.environ)
-        _strip_turn_context_env(os.environ)
+        os.environ.pop(TURN_CTX_FILE_ENV, None)
         return _main_with_cli_identity(origin_turn_ctx_file)
     finally:
         _IS_STANDALONE_CLI = previous_cli_mode
@@ -4806,6 +5149,7 @@ def _main(args, parser, db, *, origin_turn_ctx_file: str = ''):
                   resolve_routed_subagent_config(db, task_kind=args.task_kind, harness=args.harness, model=args.model,
                                                 effort=args.effort, account=account, timeout=args.timeout, strict=True))
         options = dict(routing_reason=config['routing_reason'])
+        thread_override = {}
         if args.resume:
             # 续跑配置尚未解析引擎，需用上一轮实际引擎判定陈旧账号，不能拿空 harness 猜默认引擎。
             prev = _previous_run(db, args.resume)
@@ -4817,6 +5161,22 @@ def _main(args, parser, db, *, origin_turn_ctx_file: str = ''):
         else:
             ignored_account = _is_ignored_cross_engine_account(
                 db, args.harness, config['harness'], config['model'], account)
+            effective_cli_account = '' if ignored_account else account.strip()
+            if not args.harness.strip() and not effective_cli_account:
+                thread_override = _resolve_thread_subagent_override(db)
+        override_locked_account = (
+            bool(thread_override)
+            and thread_override.get('account_locked') is True
+            and bool(thread_override.get('account'))
+            and bool(config.get('account'))
+        )
+        override_auto_account = (
+            bool(thread_override)
+            and thread_override.get('account_locked') is False
+        )
+        if override_auto_account:
+            # 会话显式设为自动账号时，阻止执行器再次回读全局账号锁定表。
+            options['ignore_global_account_lock'] = True
         if getattr(args, 'handoff', ''):
             # 主审给定的结构化交接计划透传给子代理，放在任务最前面。
             options['handoff'] = args.handoff
@@ -4852,8 +5212,9 @@ def _main(args, parser, db, *, origin_turn_ctx_file: str = ''):
                     result = await run_harness_subagent(config['harness'], task, args.cwd, args.mode,
                         config['model'], config['effort'], config['timeout'], db=db,
                         is_cancelled=lambda: cancelled_by_signal is not None,
-                        # 明确告知是否由命令行 --account 显式锁定；已忽略的旧跨引擎账号不算显式锁定。
-                        explicit_account=bool(account.strip()) and not ignored_account,
+                        # 明确告知是否由命令行 --account 或会话 account_locked=True 显式锁定；
+                        # 已忽略的旧跨引擎账号不算显式锁定。
+                        explicit_account=(bool(account.strip()) and not ignored_account) or override_locked_account,
                         origin_turn_ctx_file=origin_turn_ctx_file,
                         **({'account': config['account']} if config.get('account') else {}), **options)
                 except asyncio.CancelledError:

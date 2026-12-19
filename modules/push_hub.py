@@ -28,7 +28,7 @@ _EVENT_TYPES = ('done', 'needs_confirm', 'error', 'dots', 'pc_done', 'remind', '
                 'action_approval', 'event_trigger')
 _LEVELS = ('timeSensitive', 'active', 'passive')
 _FORMATS = ('generic', 'ntfy', 'feishu')
-_DEFAULT_BASE = (os.environ.get('HUB_PUBLIC_BASE_URL') or 'http://127.0.0.1:18880').rstrip('/')
+_DEFAULT_BASE = 'https://ai.example.com'
 _DEDUP_TTL = 60.0
 _DEDUP_CAPACITY = 512
 _KEYS_SETTING = 'push_vapid_keys'
@@ -295,8 +295,8 @@ class PushHubManager:
     def ensure_vapid_keys(self) -> dict:
         saved = self.db.get_setting(_KEYS_SETTING)
         if isinstance(saved, dict) and saved.get('public_key') and saved.get('private_pem'):
-            # 保存时验证完整性，但任何情况下都不回传私钥；校验受众使用固定 HTTPS 占位地址。
-            build_vapid_headers('https://push.example.invalid', saved['private_pem'], saved['public_key'],
+            # 保存时验证完整性，但任何情况下都不回传私钥。
+            build_vapid_headers(_DEFAULT_BASE, saved['private_pem'], saved['public_key'],
                                 saved.get('subject') or 'mailto:notify@example.com', now=0)
             return {'public_key': saved['public_key'],
                     'subject': saved.get('subject') or 'mailto:notify@example.com'}

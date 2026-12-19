@@ -6,6 +6,7 @@ import inspect
 import os
 import pwd
 import random
+import threading
 import time
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
@@ -13,8 +14,9 @@ from typing import Any
 
 import httpx
 
+from . import config as hub_config
 from . import engine_accounts as ea
-from .config import HOME_DIR, get_runner_pw, is_workbuddy_engine
+from .config import HOME_DIR, is_workbuddy_engine
 from .db import HubDatabase
 from .exit_proxy import LocalExitProxyRouter
 from .usage_core import build_workbuddy_headers, inspect_workbuddy_local_auth
@@ -39,6 +41,8 @@ IN_USE_MAX_DELAY_SEC = 12
 # 后台巡检节奏：每 45 秒全量巡检一次，其余时间每 2 秒轮询跨进程数据版本。
 LOOP_FULL_SCAN_SEC = 45.0
 LOOP_POLL_SEC = 2.0
+# 强刷签到状态的短防抖窗口：仅复用同一账号、同一自然日的成功结果。
+FORCE_STATUS_DEBOUNCE_SECONDS = 30.0
 
 # Natural human daytime window in UTC+8: 09:20:00 ~ 21:35:00
 WINDOW_START_SEC = 9 * 3600 + 20 * 60
@@ -153,12 +157,50 @@ def _claim_message(prefix: str, engine: str, st: dict[str, Any]) -> str:
     return f"{prefix}{site_label}成功，{detail}"
 
 
+_TAILAI_HOME_CACHE: dict[tuple[Any, ...], Path] = {}
+_TAILAI_HOME_LOCK = threading.Lock()
+
+
+def _tailai_home_env_key() -> tuple[Any, ...]:
+    """采集影响主目录解析的环境与桌面模式因子，变化时自动失效缓存。"""
+    try:
+        desktop = bool(hub_config.is_desktop_local_mode())
+    except Exception:
+        desktop = False
+    return (
+        bool(getattr(hub_config, "IS_FROZEN", False)),
+        os.environ.get("CREWDECK_DESKTOP_MODE") or "",
+        os.environ.get("HUB_USER_DATA_DIR") or "",
+        os.environ.get("HUB_CLI_HOME_DIR") or "",
+        os.environ.get("USERPROFILE") or "",
+        os.environ.get("HOME") or "",
+        str(HOME_DIR),
+        pwd is None,
+        id(pwd),
+        id(getattr(pwd, "getpwnam", None)),
+        id(getattr(hub_config, "get_default_cli_home", None)),
+        desktop,
+    )
+
+
 def _get_tailai_home() -> Path:
-    if pwd is None:
-        # Windows 没有 pwd 模块，按桌面端环境变量与系统主目录降级。
-        return Path(os.environ.get("USERPROFILE") or Path.home()).expanduser()
-    pw = get_runner_pw()
-    return Path(pw.pw_dir) if pw is not None else HOME_DIR
+    key = _tailai_home_env_key()
+    cached = _TAILAI_HOME_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _TAILAI_HOME_LOCK:
+        cached = _TAILAI_HOME_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if hub_config.is_desktop_local_mode() or pwd is None:
+            resolved = hub_config.get_default_cli_home()
+        else:
+            try:
+                resolved = Path(pwd.getpwnam("crewdeck").pw_dir)
+            except KeyError:
+                resolved = HOME_DIR
+        _TAILAI_HOME_CACHE[key] = resolved
+        return resolved
 
 
 def _today_cn_str(now_ts: float | None = None) -> str:
@@ -298,7 +340,7 @@ class WorkBuddyCheckinManager:
                 return str(exit_id)
         except Exception:
             pass
-        return "direct"
+        return "proxy_a" if eng == "workbuddy_intl" else "direct"
 
     def _checkin_client(self, exit_id: str = "direct") -> httpx.AsyncClient:
         """按事件循环与出口代理复用签到长连接池，连接池内不保留任何上游 Cookie。"""
@@ -598,7 +640,13 @@ class WorkBuddyCheckinManager:
         }
 
     @ea.pinned
-    async def query_remote_status(self, force: bool = False, account_id: str | None = None, engine: str | None = None) -> dict[str, Any] | None:
+    async def query_remote_status(
+        self,
+        force: bool = False,
+        account_id: str | None = None,
+        engine: str | None = None,
+        bypass_debounce: bool = False,
+    ) -> dict[str, Any] | None:
         eng = _resolve_engine(self.db, account_id, engine)
         acct = self._account_id(account_id, eng)
         cache_key = (eng, acct)
@@ -607,9 +655,21 @@ class WorkBuddyCheckinManager:
 
         now = time.time()
         cached = self._status_cache.get(cache_key)
-        if not force and cached and cached.get("data") and (now - float(cached.get("ts") or 0)) < 300.0:
-            return cached["data"]
+        if not bypass_debounce and cached and cached.get("data"):
+            cached_ts = float(cached.get("ts") or 0)
+            cache_age = now - cached_ts
+            if not force and cache_age < 300.0:
+                return cached["data"]
+            # 强刷默认短期防抖；跨 UTC+8 自然日必须重新确认当日签到状态。
+            if (
+                force
+                and cache_age < FORCE_STATUS_DEBOUNCE_SECONDS
+                and _today_cn_str(cached_ts) == _today_cn_str(now)
+            ):
+                return cached["data"]
 
+        # 每次真正查询前清除旧摘要，远端失败时不留下旧成功缓存供后续强刷误用。
+        self._status_cache.pop(cache_key, None)
         st = self.ensure_schedule(now, account_id=acct, engine=eng)
         if not auth.get("logged_in") or not auth.get("access_token"):
             summary = self.public_summary(st, acct, eng)
@@ -703,6 +763,8 @@ class WorkBuddyCheckinManager:
         acct = self._account_id(account_id, eng)
         cache_key = (eng, acct)
         async with self._lock:
+            # 签到可能改变当日状态，先清旧缓存；成功分支会回填最新摘要供随后的强刷复用。
+            self._status_cache.pop(cache_key, None)
             now = time.time()
             home = ea.home(eng, acct, _get_tailai_home())
             auth = inspect_workbuddy_local_auth(home)

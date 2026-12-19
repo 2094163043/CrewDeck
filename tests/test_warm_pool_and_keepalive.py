@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from modules import subagent_harness as harness
 from modules import subagent_snapshot as ss
 from modules import upstream_keepalive_proxy as proxy_mod
 
@@ -236,3 +237,257 @@ def test_rewrite_env_respects_pytest_default_and_kill_switch(tmp_path, monkeypat
 
 async def _ready(value):
     return value
+
+
+@pytest.mark.parametrize('gateway,local_provider', [
+    ({'id': 'remote-gateway'}, None),
+    (None, {'id': 'local-provider'}),
+    ({'id': 'remote-gateway'}, {'id': 'local-provider'}),
+    (None, None),
+])
+def test_non_direct_exit_always_preflights_and_injects_proxy(monkeypatch, gateway, local_provider):
+    async def scenario():
+        calls = []
+
+        class Router:
+            async def before_turn(self, exit_id):
+                calls.append(('probe', exit_id))
+                return {'ok': True}
+
+            def build_cli_env(self, env, exit_id, pty_mode=False):
+                calls.append(('build', exit_id, pty_mode))
+                return dict(env, HTTPS_PROXY=f'http://route_{exit_id}@127.0.0.1:9001')
+
+        async def forbidden_keepalive(env):
+            raise AssertionError('非直连不得进入直连连接池')
+
+        monkeypatch.setattr(harness.keepalive_mod, 'rewrite_env_for_keepalive', forbidden_keepalive)
+        result = await harness._apply_subagent_exit_env(
+            {'OPENAI_BASE_URL': 'https://upstream.example/v1'}, exit_id='relay',
+            direct_exit='direct', gateway=gateway, local_provider=local_provider,
+            exit_router=Router())
+        assert calls == [('probe', 'relay'), ('build', 'relay', False)]
+        assert result['HTTPS_PROXY'] == 'http://route_relay@127.0.0.1:9001'
+
+    asyncio.run(scenario())
+
+
+def test_non_direct_exit_preflight_failure_blocks_without_fallback(monkeypatch):
+    async def scenario():
+        class Router:
+            async def before_turn(self, exit_id):
+                return {'ok': False, 'error': 'probe failed'}
+
+            def build_cli_env(self, env, exit_id, pty_mode=False):
+                raise AssertionError('预检失败不得注入代理')
+
+        async def forbidden_keepalive(env):
+            raise AssertionError('预检失败不得退回直连连接池')
+
+        monkeypatch.setattr(harness.keepalive_mod, 'rewrite_env_for_keepalive', forbidden_keepalive)
+        with pytest.raises(ValueError, match='指定出口不可用，已阻断子任务'):
+            await harness._apply_subagent_exit_env(
+                {}, exit_id='relay', direct_exit='direct', gateway={'id': 'remote-gateway'},
+                exit_router=Router())
+
+    asyncio.run(scenario())
+
+
+def test_non_direct_exit_without_router_checks_listener_and_injects_proxy(monkeypatch):
+    async def scenario():
+        calls = []
+
+        class Writer:
+            def close(self):
+                calls.append('close')
+
+            async def wait_closed(self):
+                calls.append('wait_closed')
+
+        class Router:
+            host = '127.0.0.1'
+            port = 9002
+
+            def build_cli_env(self, env, exit_id, pty_mode=False):
+                calls.append(('build', exit_id, pty_mode))
+                return dict(env, HTTP_PROXY=f'http://route_{exit_id}@127.0.0.1:9002')
+
+        async def open_connection(host, port):
+            calls.append(('connect', host, port))
+            return object(), Writer()
+
+        async def forbidden_keepalive(env):
+            raise AssertionError('非直连不得进入直连连接池')
+
+        monkeypatch.setattr(harness, 'LocalExitProxyRouter', Router)
+        monkeypatch.setattr(harness.asyncio, 'open_connection', open_connection)
+        monkeypatch.setattr(harness.keepalive_mod, 'rewrite_env_for_keepalive', forbidden_keepalive)
+        result = await harness._apply_subagent_exit_env(
+            {}, exit_id='relay', direct_exit='direct', gateway={'id': 'remote-gateway'})
+        assert calls == [('connect', '127.0.0.1', 9002), 'close', 'wait_closed', ('build', 'relay', False)]
+        assert result['HTTP_PROXY'] == 'http://route_relay@127.0.0.1:9002'
+
+    asyncio.run(scenario())
+
+
+def test_non_direct_exit_without_router_listener_failure_blocks(monkeypatch):
+    async def scenario():
+        class Router:
+            host = '127.0.0.1'
+            port = 9002
+
+            def build_cli_env(self, env, exit_id, pty_mode=False):
+                raise AssertionError('监听失败不得注入代理或退回直连')
+
+        async def open_connection(host, port):
+            raise OSError('listener closed')
+
+        async def forbidden_keepalive(env):
+            raise AssertionError('监听失败不得退回直连连接池')
+
+        monkeypatch.setattr(harness, 'LocalExitProxyRouter', Router)
+        monkeypatch.setattr(harness.asyncio, 'open_connection', open_connection)
+        monkeypatch.setattr(harness.keepalive_mod, 'rewrite_env_for_keepalive', forbidden_keepalive)
+        with pytest.raises(ValueError, match='本地防裸连网关未监听，已阻断子任务'):
+            await harness._apply_subagent_exit_env(
+                {}, exit_id='relay', direct_exit='direct', local_provider={'id': 'local-provider'})
+
+    asyncio.run(scenario())
+
+
+def test_direct_gateway_uses_keepalive_connection_reuse(monkeypatch):
+    async def scenario():
+        calls = []
+
+        async def rewrite(env):
+            calls.append(dict(env))
+            return dict(env, OPENAI_BASE_URL='http://127.0.0.1:9003/upstream')
+
+        class Router:
+            async def before_turn(self, exit_id):
+                raise AssertionError('明确直连不应走指定出口预检')
+
+            def build_cli_env(self, env, exit_id, pty_mode=False):
+                raise AssertionError('明确直连不应注入指定出口代理')
+
+        monkeypatch.setattr(harness.keepalive_mod, 'rewrite_env_for_keepalive', rewrite)
+        result = await harness._apply_subagent_exit_env(
+            {'OPENAI_BASE_URL': 'https://upstream.example/v1'}, exit_id='direct',
+            direct_exit='direct', gateway={'id': 'local-gateway'}, exit_router=Router())
+        assert calls == [{'OPENAI_BASE_URL': 'https://upstream.example/v1'}]
+        assert result['OPENAI_BASE_URL'] == 'http://127.0.0.1:9003/upstream'
+
+    asyncio.run(scenario())
+
+
+def test_direct_keepalive_failure_still_clears_proxy_env(monkeypatch):
+    async def scenario():
+        async def rewrite(env):
+            raise RuntimeError('keepalive unavailable')
+
+        monkeypatch.setattr(harness.keepalive_mod, 'rewrite_env_for_keepalive', rewrite)
+        env = {key: 'http://stale-proxy:1' for key in (
+            'http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')}
+        result = await harness._apply_subagent_exit_env(
+            env, exit_id='direct', direct_exit='direct', gateway={'id': 'local-gateway'})
+        assert result == {}
+
+    asyncio.run(scenario())
+
+
+def test_prewarm_thread_allows_gateway_bound_account_without_local_auth(tmp_path, monkeypatch):
+    """有效网关凭据与本地登录等效，预热不得误判为 not_logged_in。"""
+    from modules import acp_runtime, cli_runners as cli, gateway_bridge as gb
+    from modules.cli_runners import ThreadRunManager
+    from modules.db import HubDatabase
+    from modules.exit_proxy import LocalExitProxyRouter
+
+    db = HubDatabase(tmp_path / 'hub.db')
+    try:
+        thread = db.create_thread(workspace_dir=str(tmp_path), preferred_engine='codex')
+        db.add_message(thread['id'], 'assistant', '最近用过', engine='codex', status='done')
+        captured = {}
+        original_spec = acp_runtime.get_pool_adapter('app-server')
+        assert original_spec is not None
+
+        async def fake_prewarm(**kwargs):
+            captured.update(kwargs)
+            return {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+
+        monkeypatch.setitem(acp_runtime.POOL_ADAPTERS, 'app-server', acp_runtime.PoolAdapterSpec(
+            'app-server', ('codex',), original_spec.run_fn, prewarm_fn=fake_prewarm,
+            close_fn=original_spec.close_fn, supports_pool=True))
+        monkeypatch.setattr(cli, 'get_runner_user_env', lambda: ({'HOME': str(tmp_path / 'home')}, None))
+        monkeypatch.setattr(cli, 'has_local_auth', lambda *args, **kwargs: False)
+        monkeypatch.setattr(cli, '_resolve_default_subagent_config', lambda *args, **kwargs: {
+            'harness': '', 'model': '', 'effort': '', 'account': '',
+            'timeout': 120, 'review_rounds': 2,
+        })
+        monkeypatch.setattr(gb, 'local_gateway', lambda *args, **kwargs: True)
+        monkeypatch.setattr(gb, 'effective_exit', lambda *args, **kwargs: 'direct')
+
+        def configure_env(_db, _engine, env, model):
+            env[gb.KEY_ENV] = 'gateway-test-key'
+            return model
+
+        monkeypatch.setattr(gb, 'configure_env', configure_env)
+        runner = ThreadRunManager(db, LocalExitProxyRouter())
+        result = asyncio.run(runner.prewarm_thread(
+            thread['id'], workspace_dir=str(tmp_path), engine='codex', model='gpt-test'))
+        assert result == {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        assert captured['env'][gb.KEY_ENV] == 'gateway-test-key'
+        assert captured['workspace'] == str(tmp_path)
+    finally:
+        db.close()
+
+
+def test_close_cli_pools_uses_registry_and_isolates_errors(monkeypatch):
+    """清池只遍历注册表，顺序执行且单池异常不阻断后续适配器。"""
+    from modules import acp_runtime, turn_control
+
+    calls = []
+
+    async def close_first():
+        calls.append('first')
+
+    def close_broken():
+        calls.append('broken')
+        raise RuntimeError('close failed')
+
+    async def close_last():
+        calls.append('last')
+
+    monkeypatch.setattr(acp_runtime, 'POOL_ADAPTERS', {})
+    monkeypatch.setattr(turn_control, 'ensure_pool_adapters_registered', lambda: None)
+    run = lambda **kwargs: None
+    for spec in (
+            acp_runtime.PoolAdapterSpec('first', ('first',), run, close_fn=close_first),
+            acp_runtime.PoolAdapterSpec('unsupported', ('unsupported',), run,
+                                        close_fn=lambda: calls.append('unsupported'), supports_pool=False),
+            acp_runtime.PoolAdapterSpec('broken', ('broken',), run, close_fn=close_broken),
+            acp_runtime.PoolAdapterSpec('last', ('last',), run, close_fn=close_last)):
+        acp_runtime.register_pool_adapter(spec)
+
+    asyncio.run(turn_control.close_cli_pools())
+    assert calls == ['first', 'broken', 'last']
+
+
+def test_codex_prewarm_delegates_capacity_and_cleanup_to_shared_runtime(monkeypatch):
+    """Codex 预热保留原池键，并复用公共占位、排空与零泄漏协调器。"""
+    from modules import codex_server
+
+    captured = {}
+
+    async def fake_prewarm_with_spec(**kwargs):
+        captured.update(kwargs)
+        return {'ok': True, 'prewarmed': False, 'reason': 'pool_full'}
+
+    monkeypatch.setattr(codex_server, 'prewarm_with_spec', fake_prewarm_with_spec)
+    result = asyncio.run(codex_server.prewarm_codex_server(
+        binary='/tmp/codex', env={'HOME': '/tmp/home'}, preexec=None,
+        workspace='/tmp/workspace', permission='plan'))
+    assert result == {'ok': True, 'prewarmed': False, 'reason': 'pool_full'}
+    assert captured['pool'] is codex_server._POOL
+    assert captured['key'] == codex_server._pool_key(
+        '/tmp/codex', '/tmp/workspace', {'HOME': '/tmp/home'}, 'plan')
+    assert callable(captured['spawn_and_init_fn'])

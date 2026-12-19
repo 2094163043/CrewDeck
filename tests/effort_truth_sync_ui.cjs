@@ -27,21 +27,21 @@ function startStaticServer() {
     engines: [
       {
         id: 'pi', name: 'Pi Coding Agent', installed: true, logged_in: true, default_exit: 'direct',
-        default_model: 'google-ai-ultra/gemini-2.5-pro',
+        default_model: 'google-ai-ultra/gemini-4-carbon',
         efforts: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
         preset_models: [
           { id: '', label: '原生默认模型', tag: '可自定义' },
-          { id: 'google-ai-ultra/gemini-2.5-pro', label: 'google-ai-ultra/gemini-2.5-pro', tag: 'google-ai-ultra', efforts: ['', 'low', 'medium', 'high'] },
-          { id: 'google-ai-ultra/gemini-2.5-pro-max', label: 'google-ai-ultra/gemini-2.5-pro-max', tag: 'google-ai-ultra', efforts: ['', 'low', 'medium', 'high', 'xhigh'] },
+          { id: 'google-ai-ultra/gemini-4-carbon', label: 'google-ai-ultra/gemini-4-carbon', tag: 'google-ai-ultra', efforts: ['', 'low', 'medium', 'high'] },
+          { id: 'google-ai-ultra/gemini-4-neon', label: 'google-ai-ultra/gemini-4-neon', tag: 'google-ai-ultra', efforts: ['', 'low', 'medium', 'high', 'xhigh'] },
         ],
       },
       {
         id: 'codex', name: 'Codex', installed: true, logged_in: true, default_exit: 'direct',
-        default_model: 'gpt-5.4-pro',
+        default_model: 'gpt-6.2-astra',
         efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
         preset_models: [
           { id: '', label: 'Codex 默认模型', tag: '自动' },
-          { id: 'gpt-5.4-pro', label: 'GPT-5.4 Pro', tag: '主力', efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'] },
+          { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', tag: '主力', efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'] },
           { id: 'o3', label: 'o3', tag: '深度推理', efforts: ['', 'low', 'medium', 'high'] },
         ],
       },
@@ -51,16 +51,16 @@ function startStaticServer() {
         efforts: ['', 'off', 'low', 'medium', 'high', 'xhigh', 'max'],
         preset_models: [
           { id: 'auto', label: 'Auto Model', efforts: [''] },
-          { id: 'claude-opus-4-6', label: 'Opus 4.6 (default)', efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'] },
+          { id: 'claude-opus-5-5', label: 'Opus 5.5 (default)', efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'] },
         ],
       },
       {
         id: 'workbuddy', name: 'WorkBuddy', installed: true, logged_in: true, default_exit: 'direct',
-        default_model: 'deepseek-reasoner',
+        default_model: 'deepseek-v4.1-flash',
         efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
         preset_models: [
           { id: '', label: 'WorkBuddy 默认模型' },
-          { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', tag: '目录倍率 0.5×', efforts: ['', 'minimal', 'low', 'medium', 'high'] },
+          { id: 'deepseek-v4.1-flash', label: 'Deepseek-V4.1-Flash', tag: '目录倍率 0.5×', efforts: ['', 'minimal', 'low', 'medium', 'high'] },
           { id: 'hy4-preview', label: 'Hy4 preview', tag: '目录倍率 1×', efforts: ['', 'high'] },
         ],
       },
@@ -68,44 +68,44 @@ function startStaticServer() {
     discovered_engines: [],
     builtin_agent: { configured: false, presets: [] },
     engine_accounts: {
-      pi: { active: 'default', items: [{ id: 'default', name: '默认账号' }, { id: 'acc_gw_pi', name: 'DemoGW' }] },
+      pi: { active: 'default', items: [{ id: 'default', name: '默认账号' }, { id: 'acc_step_pi', name: 'STEP' }] },
       codex: { active: 'default', items: [{ id: 'default', name: '默认账号' }] },
-      droid: { active: 'default', items: [{ id: 'default', name: '默认账号' }, { id: 'acc_gw_droid', name: 'DemoGW-Droid' }] },
+      droid: { active: 'default', items: [{ id: 'default', name: '默认账号' }, { id: 'acc_step_droid', name: 'STEP-Droid' }] },
       workbuddy: { active: 'default', items: [{ id: 'default', name: '默认账号' }] },
     },
     gateway_bindings: {
       pi: {
-        acc_gw_pi: {
-          name: 'DemoGW', provider_id: 'custom_gw', provider_name: 'DemoGW', protocol: 'openai',
-          model: 'demo-reasoning-5', models: ['demo-reasoning-5', 'demo-reasoning-preview'],
+        acc_step_pi: {
+          name: 'STEP', provider_id: 'custom_step', provider_name: 'STEP', protocol: 'openai',
+          model: 'step-5', models: ['step-5', 'step-5-preview'],
         },
       },
       droid: {
-        acc_gw_droid: {
-          name: 'DemoGW-Droid', provider_id: 'custom_gw', provider_name: 'DemoGW', protocol: 'openai',
-          model: 'demo-reasoning-5', models: ['demo-reasoning-5'],
+        acc_step_droid: {
+          name: 'STEP-Droid', provider_id: 'custom_step', provider_name: 'STEP', protocol: 'openai',
+          model: 'step-5', models: ['step-5'],
         },
       },
     },
     gateway_model_efforts: {
       pi: {
-        acc_gw_pi: {
-          'demo-reasoning-5': ['', 'low', 'medium', 'high', 'xhigh', 'max'],
-          'demo-reasoning-preview': ['', 'low', 'medium', 'high'],
+        acc_step_pi: {
+          'step-5': ['', 'low', 'medium', 'high', 'xhigh', 'max'],
+          'step-5-preview': ['', 'low', 'medium', 'high'],
         },
       },
       droid: {
-        acc_gw_droid: { 'demo-reasoning-5': [''] },
+        acc_step_droid: { 'step-5': [''] },
       },
     },
     default_account_meta: {},
     custom_providers: [
-      { id: 'custom_gw', name: 'DemoGW', protocol: 'openai', default_model: 'demo-reasoning-5', models: ['demo-reasoning-5', 'demo-reasoning-preview'], has_key: true },
+      { id: 'custom_step', name: 'STEP', protocol: 'openai', default_model: 'step-5', models: ['step-5', 'step-5-preview'], has_key: true },
     ],
-    exits: [{ id: 'direct', name: '本机直连', short_name: '直连', ok: true, mode: 'direct' }],
+    exits: [{ id: 'direct', name: '新加坡直连', short_name: '新加坡', ok: true, mode: 'direct' }],
     workspaces: [{ id: 'default', name: '默认工作区', path: '/tmp/ws', description: '' }],
     threads: [
-      { id: 'th_effort_01', title: '思考深度对齐验收', workspace_dir: '/tmp/ws', preferred_engine: 'pi', preferred_model: 'google-ai-ultra/gemini-2.5-pro', preferred_effort: 'high', permission_mode: 'delegate', updated_at: Date.now() / 1000, created_at: Date.now() / 1000 },
+      { id: 'th_effort_01', title: '思考深度对齐验收', workspace_dir: '/tmp/ws', preferred_engine: 'pi', preferred_model: 'google-ai-ultra/gemini-4-carbon', preferred_effort: 'high', permission_mode: 'delegate', updated_at: Date.now() / 1000, created_at: Date.now() / 1000 },
     ],
     pc_status: { agents: [] },
     pty_exit_id: 'direct',
@@ -113,31 +113,31 @@ function startStaticServer() {
     has_passcode: false,
     auth: { locked: false, has_password: false },
     ui_prefs: {
-      last_engine: 'pi', last_model: 'google-ai-ultra/gemini-2.5-pro', last_effort: 'high',
+      last_engine: 'pi', last_model: 'google-ai-ultra/gemini-4-carbon', last_effort: 'high',
       last_permission_mode: 'delegate',
-      default_subagent: 'pi', default_subagent_model: 'tailai_gateway/demo-reasoning-5', default_subagent_effort: 'high',
-      default_subagent_account: 'acc_gw_pi',
-      subagent_account_locks: { pi: 'acc_gw_pi' },
-      subagent_models: { pi: { model: 'tailai_gateway/demo-reasoning-5', effort: 'high', account: 'acc_gw_pi' } },
+      default_subagent: 'pi', default_subagent_model: 'tailai_gateway/step-5', default_subagent_effort: 'high',
+      default_subagent_account: 'acc_step_pi',
+      subagent_account_locks: { pi: 'acc_step_pi' },
+      subagent_models: { pi: { model: 'tailai_gateway/step-5', effort: 'high', account: 'acc_step_pi' } },
       subagent_escalate_effort: true,
     },
     model_metadata_overrides: {},
     model_pricing: {},
-    subagent_runtime_defaults: { subagent_step_timeout: 180, default_subagent_timeout: 900, subagent_verify_rounds: 2, delegate_review_rounds: 2, delegate_direct_max_files: 2 },
-    subagent_runtime_limits: { subagent_step_timeout: [60, 600], default_subagent_timeout: [180, 1800], subagent_verify_rounds: [0, 3], delegate_review_rounds: [1, 3], delegate_direct_max_files: [0, 3] },
+    subagent_runtime_defaults: { default_subagent_timeout: 300, delegate_review_rounds: 2, subagent_auto_continue: 1, subagent_continue_timeout: 240, subagent_idle_timeout: 90, delegate_direct_max_files: 2 },
+    subagent_runtime_limits: { default_subagent_timeout: [60, 900], delegate_review_rounds: [1, 3], subagent_auto_continue: [0, 2], subagent_continue_timeout: [60, 600], subagent_idle_timeout: [0, 600], delegate_direct_max_files: [0, 3] },
     timezone: { name: 'Asia/Shanghai', offset_minutes: 480, label: '东八区' },
   };
 
   const sampleRun = {
     id: 'run_clamped_1', thread_id: 'th_effort_01', message_id: 2, parent_run_id: '', depth: 1,
-    harness: 'pi', harness_name: 'Pi Coding Agent（DemoGW）', model: 'tailai_gateway/demo-reasoning-preview',
+    harness: 'pi', harness_name: 'Pi Coding Agent（STEP）', model: 'tailai_gateway/step-5-preview',
     effort: 'max', permission_mode: 'auto', exit_id: 'direct', status: 'done',
     task: '验收子代理思考深度压档展示', task_preview: '验收子代理思考深度压档展示',
     duration_ms: 4200, tool_count: 2, changed_files_count: 0, input_tokens: 1200, cached_tokens: 400,
     output_tokens: 260, reasoning_tokens: 110, cost_usd: 0.002,
     content: '已完成检查', thinking: '检查档位映射', tool_events: [], file_changes: [], ancestors: [{ id: 'run_clamped_1', depth: 1 }], children: [],
     stage_metrics: {
-      account_id: 'acc_gw_pi', account_label: 'DemoGW',
+      account_id: 'acc_step_pi', account_label: 'STEP',
       effort_adjustment: { requested: 'max', effective: 'high', source: 'pi' },
     },
   };
@@ -147,7 +147,7 @@ function startStaticServer() {
     messages: [
       { id: 1, role: 'user', content: '请检查思考深度', created_at: Date.now() / 1000 - 15 },
       {
-        id: 2, role: 'assistant', engine: 'pi', model: 'google-ai-ultra/gemini-2.5-pro', exit_id: 'direct',
+        id: 2, role: 'assistant', engine: 'pi', model: 'google-ai-ultra/gemini-4-carbon', exit_id: 'direct',
         status: 'done', content: '已完成实测核对。', thinking: '核对思考深度映射', thinking_chars: 8,
         duration_ms: 3500, created_at: Date.now() / 1000 - 10, updated_at: Date.now() / 1000 - 6,
         stage_metrics: {
@@ -254,10 +254,8 @@ async function createCdp(browserBin, url) {
   };
   const close = async () => {
     try { ws.close(); } catch (_) {}
-    const exited = proc.exitCode !== null ? Promise.resolve() : new Promise((r) => { proc.once('exit', r); setTimeout(r, 1000); });
     try { proc.kill('SIGKILL'); } catch (_) {}
-    await exited;
-    try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
+    fs.rmSync(userDir, { recursive: true, force: true });
   };
   return { send, evaluate, pageErrors, close };
 }
@@ -337,9 +335,9 @@ async function until(fn, msg, timeout = 8000) {
         await cdp.evaluate("document.querySelector('#modelChipBtn')?.click()");
         await until(() => cdp.evaluate("Boolean(document.querySelector('#modelPopover:not([hidden])'))"), `${vp.name} 模型浮层未打开`);
         const piPills = await cdp.evaluate("[...document.querySelectorAll('#modelPopover .model-depth-pill')].map(b => b.textContent.trim())");
-        assert.deepEqual(piPills, ['默认', 'Low', 'Medium', 'High'], `${vp.name} Pi gemini-2.5-pro 档位错误: ${JSON.stringify(piPills)}`);
+        assert.deepEqual(piPills, ['默认', 'Low', 'Medium', 'High'], `${vp.name} Pi gemini-4-carbon 档位错误: ${JSON.stringify(piPills)}`);
 
-        // 切 Codex 核验 gpt-5.4-pro 已解锁 Max
+        // 切 Codex 核验 gpt-6.2-astra 已解锁 Max
         await cdp.evaluate("document.querySelector('#modelPopover [data-model-tab=\"codex\"]')?.click()");
         await until(() => cdp.evaluate("[...document.querySelectorAll('#modelPopover .model-depth-pill')].some(b => b.textContent.trim() === 'Max')"), `${vp.name} Codex 未展示 Max`);
 
@@ -347,11 +345,11 @@ async function until(fn, msg, timeout = 8000) {
         await cdp.evaluate("document.querySelector('#modelPopover [data-model-tab=\"droid\"]')?.click()");
         await until(() => cdp.evaluate("Boolean(document.querySelector('#modelPopover .mode-depth-fixed'))"), `${vp.name} Droid auto 未显示固定深度`);
 
-        // 切子代理页签核验非激活网关账号 DemoGW (demo-reasoning-5) 精确五档
+        // 切子代理页签核验非激活网关账号 STEP (step-5) 精确五档
         await cdp.evaluate("document.querySelector('#modelPopover [data-popover-tab=\"subagent\"]')?.click()");
-        await until(() => cdp.evaluate("[...document.querySelectorAll('#modelPopover .mode-efforts button[data-level]')].length === 6"), `${vp.name} 子代理 DemoGW 档位数不对`);
+        await until(() => cdp.evaluate("[...document.querySelectorAll('#modelPopover .mode-efforts button[data-level]')].length === 6"), `${vp.name} 子代理 STEP step-5 档位数不对`);
         const subPills = await cdp.evaluate("[...document.querySelectorAll('#modelPopover .mode-efforts button[data-level]')].map(b => b.textContent.trim())");
-        assert.deepEqual(subPills, ['默认', 'Low', 'Medium', 'High', 'XHigh', 'Max'], `${vp.name} 子代理 DemoGW 档位不对`);
+        assert.deepEqual(subPills, ['默认', 'Low', 'Medium', 'High', 'XHigh', 'Max'], `${vp.name} 子代理 STEP step-5 档位不对`);
 
         const popOverflow = await cdp.evaluate(`(() => {
           const pop = document.querySelector('#modelPopover');

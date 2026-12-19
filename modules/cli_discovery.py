@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -29,6 +30,7 @@ from .custom_providers import get_custom_provider, upsert_custom_provider
 
 DISCOVERY_SETTING_KEY = "discovered_cli_registry_v1"
 ACP_REGISTRY_CACHE_KEY = "acp_registry_cache_v1"
+PROBE_CACHE_SETTING_KEY = "cli_discovery_probe_cache_v1"
 BUILTIN_AGENT_ID = "builtin_agent"
 
 _CLI_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
@@ -36,7 +38,13 @@ _BINARY_RE = re.compile(r"^[A-Za-z0-9_./:@+\-]+$")
 _ACP_MARK_RE = re.compile(r"(?<![a-z])acp(?![a-z])|agent[- ]client[- ]protocol")
 _SCAN_TTL = 30.0
 _PROBE_TIMEOUT = 1.1
+_PROBE_VERSION_MAX = 120
+_PROBE_ENTRY_KEYS = frozenset({"realpath", "mtime_ns", "size", "version", "acp"})
 _SCAN_CACHE: dict[tuple[str, ...], tuple[float, dict[str, dict[str, Any]]]] = {}
+# 探测结果按 (realpath, mtime_ns, size) 持久缓存，避免每次 bootstrap 同步跑子进程。
+_PROBE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_PROBE_INFLIGHT: set[tuple[str, int, int]] = set()
+_PROBE_CACHE_LOCK = threading.Lock()
 
 
 class _TurnAborted(Exception):
@@ -135,7 +143,7 @@ def sync_acp_registry(db: Any, *, proxy_url: str | None = None,
         handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
     opener = urllib.request.build_opener(*handlers) if handlers else urllib.request.build_opener()
     request = urllib.request.Request(ACP_REGISTRY_URL, headers={
-        "User-Agent": "CrewDeck/1.0 (+ACP registry sync)", "Accept": "application/json",
+        "User-Agent": "CrewDeck-Hub/1.0 (+ACP registry sync)", "Accept": "application/json",
     })
     try:
         with opener.open(request, timeout=max(0.1, float(timeout))) as response:
@@ -263,24 +271,260 @@ def _probe(binary: str) -> dict[str, Any]:
     return {"version": version, "acp": bool(_ACP_MARK_RE.search(help_text))}
 
 
-def _detect(dirs: list[str], force: bool, specs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _fingerprint(binary: str) -> tuple[str, int, int] | None:
+    """返回二进制文件指纹 (realpath, mtime_ns, size)，不可访问时返回 None。"""
+    try:
+        real = os.path.realpath(binary)
+        st = os.stat(real)
+    except (OSError, ValueError):
+        return None
+    return (real, int(st.st_mtime_ns), int(st.st_size))
+
+
+def _probe_cache_key(fp: tuple[str, int, int]) -> str:
+    return json.dumps([fp[0], fp[1], fp[2]], ensure_ascii=False, separators=(",", ":"))
+
+
+def _decode_probe_cache_key(key: Any) -> tuple[str, int, int] | None:
+    try:
+        raw = json.loads(key) if isinstance(key, str) else key
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        return None
+    if not isinstance(raw[0], str) or not raw[0]:
+        return None
+    if not _is_strict_int(raw[1]) or not _is_strict_int(raw[2]):
+        return None
+    return (raw[0], raw[1], raw[2])
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _normalize_probe_result(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    version = value.get("version")
+    acp = value.get("acp")
+    if not isinstance(version, str) or not isinstance(acp, bool):
+        return None
+    return {"version": version[:_PROBE_VERSION_MAX], "acp": acp}
+
+
+def _probe_cache_entry(fp: tuple[str, int, int], result: dict[str, Any]) -> dict[str, Any]:
+    """持久化条目仅保存 S7 白名单字段，不含 --help 原文或 env。"""
+    return {
+        "realpath": fp[0],
+        "mtime_ns": fp[1],
+        "size": fp[2],
+        "version": str(result.get("version") or "")[:_PROBE_VERSION_MAX],
+        "acp": bool(result.get("acp")),
+    }
+
+
+def _validate_probe_entry(
+    value: Any, expected_fp: tuple[str, int, int] | None = None,
+) -> tuple[tuple[str, int, int], dict[str, Any]] | None:
+    """严格校验持久条目类型并重新 stat，确认磁盘文件指纹仍一致。"""
+    if not isinstance(value, dict) or frozenset(value.keys()) != _PROBE_ENTRY_KEYS:
+        return None
+    realpath = value.get("realpath")
+    mtime_ns = value.get("mtime_ns")
+    size = value.get("size")
+    version = value.get("version")
+    acp = value.get("acp")
+    if not isinstance(realpath, str) or not realpath.strip():
+        return None
+    if not _is_strict_int(mtime_ns) or not _is_strict_int(size):
+        return None
+    if not isinstance(version, str) or not isinstance(acp, bool):
+        return None
+    fp = (realpath, mtime_ns, size)
+    if expected_fp is not None and fp != expected_fp:
+        return None
+    try:
+        st = os.stat(realpath)
+    except (OSError, ValueError):
+        return None
+    if int(st.st_mtime_ns) != mtime_ns or int(st.st_size) != size:
+        return None
+    return fp, {"version": version[:_PROBE_VERSION_MAX], "acp": acp}
+
+
+def _load_probe_cache(db: Any) -> None:
+    """从 db setting 恢复持久探测缓存到内存；损坏或失效数据安全忽略。"""
+    if db is None:
+        return
+    try:
+        raw = db.get_setting(PROBE_CACHE_SETTING_KEY)
+    except Exception:
+        return
+    if not isinstance(raw, dict):
+        return
+    entries = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
+    if not isinstance(entries, dict):
+        return
+    loaded: dict[tuple[str, int, int], dict[str, Any]] = {}
+    for key, value in entries.items():
+        key_fp = _decode_probe_cache_key(key)
+        if key_fp is None:
+            continue
+        validated = _validate_probe_entry(value, key_fp)
+        if validated is not None:
+            fp, result = validated
+            loaded[fp] = result
+    if loaded:
+        with _PROBE_CACHE_LOCK:
+            for fp, result in loaded.items():
+                _PROBE_CACHE.setdefault(fp, result)
+
+
+def _store_probe_result(fp: tuple[str, int, int], result: dict[str, Any], db: Any) -> None:
+    normalized = _normalize_probe_result(result)
+    if normalized is None:
+        return
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE[fp] = normalized
+        if db is None:
+            return
+        try:
+            raw = db.get_setting(PROBE_CACHE_SETTING_KEY)
+        except Exception:
+            raw = None
+        entries: dict[str, dict[str, Any]] = {}
+        if isinstance(raw, dict):
+            persisted = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
+            if isinstance(persisted, dict):
+                for key, value in persisted.items():
+                    key_fp = _decode_probe_cache_key(key)
+                    if key_fp is None:
+                        continue
+                    validated = _validate_probe_entry(value, key_fp)
+                    if validated is not None:
+                        entry_fp, entry_result = validated
+                        entries[_probe_cache_key(entry_fp)] = _probe_cache_entry(entry_fp, entry_result)
+        for key_fp, value in _PROBE_CACHE.items():
+            entries[_probe_cache_key(key_fp)] = _probe_cache_entry(key_fp, value)
+        payload = {"entries": entries}
+        # 仅在指纹或探测值真正变化时写库，避免无谓推进 data_version。
+        if raw == payload:
+            return
+        try:
+            db.set_setting(PROBE_CACHE_SETTING_KEY, payload)
+        except Exception:
+            pass
+
+
+def _schedule_background_probe(binary: str, fp: tuple[str, int, int], db: Any) -> None:
+    """按指纹单飞启动 daemon 后台探测；调用线程不执行子进程、不等待。"""
+    with _PROBE_CACHE_LOCK:
+        if fp in _PROBE_CACHE or fp in _PROBE_INFLIGHT:
+            return
+        _PROBE_INFLIGHT.add(fp)
+
+    def _run() -> None:
+        result: dict[str, Any] | None = None
+        try:
+            result = _probe(binary)
+        except Exception:
+            result = None
+        try:
+            if result is not None:
+                _store_probe_result(fp, result, db)
+        except Exception:
+            pass
+        finally:
+            with _PROBE_CACHE_LOCK:
+                _PROBE_INFLIGHT.discard(fp)
+
+    thread = threading.Thread(target=_run, name=f"cli-probe-{fp[0]}", daemon=True)
+    thread.start()
+
+
+def _probe_fields(binary: str, db: Any, force: bool) -> dict[str, Any]:
+    """返回版本/acp 字段；force=False 仅读指纹缓存或非阻塞启动后台单飞探测。"""
+    fp = _fingerprint(binary)
+    if fp is None:
+        return {"version": "", "acp": False}
+    if force:
+        result = _probe(binary)
+        _store_probe_result(fp, result, db)
+        return dict(result)
+    with _PROBE_CACHE_LOCK:
+        cached = _PROBE_CACHE.get(fp)
+        if cached is not None:
+            return dict(cached)
+    _schedule_background_probe(binary, fp, db)
+    return {"version": "", "acp": False}
+
+
+def _refresh_found_from_cache(found: dict[str, dict[str, Any]]) -> None:
+    """把已完成后台探测的结果回填到本次返回结构，不等待未完成探测。"""
+    for info in found.values():
+        binary = str(info.get("binary_path") or "")
+        if not binary:
+            continue
+        fp = _fingerprint(binary)
+        if fp is None:
+            continue
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(fp)
+        if cached is not None:
+            info.update(cached)
+
+
+def _refresh_rows_from_cache(rows: list[dict[str, Any]]) -> None:
+    for row in rows:
+        if not row.get("installed"):
+            continue
+        binary = str(row.get("binary_path") or "")
+        if not binary:
+            continue
+        fp = _fingerprint(binary)
+        if fp is None:
+            continue
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(fp)
+        if cached is not None:
+            row.update(cached)
+
+
+def _detect(dirs: list[str], force: bool, specs: list[dict[str, Any]],
+            db: Any = None) -> dict[str, dict[str, Any]]:
     key = tuple(dirs) + (tuple((s["id"], tuple(s.get("binaries") or [])) for s in specs),)
     now = time.time()
+    _load_probe_cache(db)
     cached = _SCAN_CACHE.get(key)
     if not force and cached and now - cached[0] <= _SCAN_TTL:
-        return cached[1]
-    found: dict[str, dict[str, Any]] = {}
+        found: dict[str, dict[str, Any]] = {}
+        for item in specs:
+            old = cached[1].get(item["id"]) or {}
+            binary = str(old.get("binary_path") or "")
+            info: dict[str, Any] = {"installed": bool(binary), "binary_path": binary,
+                                    "version": "", "acp": False}
+            if binary:
+                info.update(_probe_fields(binary, db, False))
+            found[item["id"]] = info
+        if not force:
+            _refresh_found_from_cache(found)
+        _SCAN_CACHE[key] = (now, found)
+        return found
+    found = {}
     for item in specs:
         binary = ""
         for name in item["binaries"]:
             binary = _resolve_binary(name, dirs)
             if binary:
                 break
-        info: dict[str, Any] = {"installed": bool(binary), "binary_path": binary,
-                                "version": "", "acp": False}
+        info = {"installed": bool(binary), "binary_path": binary,
+                "version": "", "acp": False}
         if binary:
-            info.update(_probe(binary))
+            info.update(_probe_fields(binary, db, force))
         found[item["id"]] = info
+    if not force:
+        _refresh_found_from_cache(found)
     _SCAN_CACHE[key] = (now, found)
     return found
 
@@ -296,7 +540,7 @@ def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = N
     rows = [dict(spec) for spec in CLI_CATALOG]
     _merge_registry_rows(rows, normalized)
     external_specs = [row for row in rows if row["tier"] != "core"]
-    detected = _detect(dirs, force, external_specs)
+    detected = _detect(dirs, force, external_specs, db)
     items: list[dict[str, Any]] = []
     core_count = discovered_count = installed_count = 0
     for row in rows:
@@ -322,7 +566,9 @@ def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = N
             if row["installed"]:
                 installed_count += 1
         items.append(row)
-    custom_clis = [_custom_row(rec, dirs, state) for rec in state["custom_clis"]]
+    custom_clis = [_custom_row(rec, dirs, state, db, force) for rec in state["custom_clis"]]
+    if not force:
+        _refresh_rows_from_cache(items + custom_clis)
     installed_acp_count = sum(1 for row in items + custom_clis
                               if row.get("protocol") == "acp" and row.get("installed"))
     cache = _registry_cache(db)
@@ -341,17 +587,21 @@ def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = N
             }}
 
 
-def _custom_row(rec: dict[str, Any], dirs: list[str], state: dict[str, Any]) -> dict[str, Any]:
+def _custom_row(rec: dict[str, Any], dirs: list[str], state: dict[str, Any],
+                db: Any = None, force: bool = False) -> dict[str, Any]:
     binary = str(rec.get("binary") or "")
     path = _resolve_binary(binary, dirs)
     protocol = str(rec.get("protocol") or "headless")
     row = dict(rec)
+    fields: dict[str, Any] = {"version": "", "acp": False}
+    if path:
+        fields = _probe_fields(path, db, force)
     row.update(tier="custom", binaries=[binary], installed=bool(path), binary_path=path,
                enabled=bool(state["enabled"].get(rec["id"], True)),
                default_exit=_pick_exit(state["exits"].get(rec["id"]), None),
                headless_args=list(rec.get("args_template") or []),
                acp_args=list(rec.get("acp_args") or (["acp"] if protocol == "acp" else [])),
-               source="custom")
+               source="custom", version=fields["version"], acp=fields["acp"])
     return row
 
 
@@ -432,7 +682,7 @@ def register_custom_cli(db: Any, payload: dict[str, Any]) -> dict[str, Any]:
     state["enabled"].setdefault(cli_id, True)
     state["exits"][cli_id] = exit_id
     _save_state(db, state)
-    return _custom_row(record, dirs, state)
+    return _custom_row(record, dirs, state, db)
 
 
 def delete_custom_cli(db: Any, cli_id: str) -> bool:

@@ -66,10 +66,42 @@
   // 动效仅标记新节点，避免流式轮询反复播放；不使用 data-*，保持现有 DOM 契约。
   const motionSeenNodes = new WeakSet();
   const motionStepStates = new WeakMap();
+  // 子代理卡片按「所属消息 id + data-subagent-id」跨节点替换去重，避免 worklog 重建时重复播放入场动画。
+  const motionSeenSubagentKeys = new Set();
+  const MOTION_SEEN_SUBAGENT_LIMIT = 600;
+  // 工具摘要与子代理卡片同理按稳定逻辑键去重，morph 替换节点后也不能重复播放入场动画。
+  const motionSeenToolKeys = new Set();
+  const MOTION_SEEN_TOOL_LIMIT = 1200;
+  function markSubagentMotionCards(root) {
+    if (!root || typeof root.querySelectorAll !== 'function' || motionReduced() || selectionProtects(root)) return;
+    const cards = [];
+    if (root.matches?.('.subagent-card')) cards.push(root);
+    cards.push(...root.querySelectorAll('.subagent-card'));
+    for (const card of cards) {
+      if (!card?.classList || motionSeenNodes.has(card)) continue;
+      const subagentId = card.dataset?.subagentId ?? card.getAttribute?.('data-subagent-id') ?? '';
+      if (!subagentId) continue;
+      const owner = card.closest?.('[data-msg-id]') || root.closest?.('[data-msg-id]') || root;
+      const msgId = owner?.dataset?.msgId ?? owner?.getAttribute?.('data-msg-id') ?? '';
+      const key = `${msgId}\0${subagentId}`;
+      if (motionSeenSubagentKeys.has(key)) {
+        // 逻辑键已播放过：即使 DOM 节点被重建也直接记入节点去重，绝不重复触发入场动画。
+        motionSeenNodes.add(card);
+        continue;
+      }
+      motionSeenSubagentKeys.add(key);
+      if (motionSeenSubagentKeys.size > MOTION_SEEN_SUBAGENT_LIMIT) {
+        const oldest = motionSeenSubagentKeys.values().next().value;
+        motionSeenSubagentKeys.delete(oldest);
+      }
+      motionSeenNodes.add(card);
+      markMotionClass(card, 'mc-card-in');
+    }
+  }
   // 只保留正在播放的瞬态类；去重集合仍按节点记录，清理类名不会让旧节点重播。
   const transientMotionClasses = ['mc-stream-in', 'mc-card-in', 'mc-fold-open', 'mc-step-check', 'mc-chip-pop'];
   // 持久过渡类与用户展开态必须跨 morph 保留，不能按瞬态动画清理。
-  const preservedMotionClasses = [...transientMotionClasses, 'mc-progress-smooth', 'is-auto-folding'];
+  const preservedMotionClasses = [...transientMotionClasses, 'mc-progress-smooth'];
   function markMotionClass(node, className) {
     if (!node?.classList?.add) return;
     node.classList.add(className);
@@ -85,6 +117,26 @@
     if (!root || typeof root.querySelectorAll !== 'function' || motionReduced() || selectionProtects(root)) return;
     for (const node of root.querySelectorAll(selector)) {
       if (motionSeenNodes.has(node)) continue;
+      if (className === 'mc-card-in' && node.matches?.('.tool-step > summary')) {
+        const details = node.parentElement;
+        const traceKey = details?.classList?.contains?.('tool-step')
+          ? (details.dataset?.traceKey ?? details.getAttribute?.('data-trace-key') ?? '') : '';
+        const owner = details?.closest?.('[data-msg-id]') || root.closest?.('[data-msg-id]') || root;
+        const msgId = owner?.dataset?.msgId ?? owner?.getAttribute?.('data-msg-id') ?? '';
+        const toolIndex = details?.dataset?.toolIndex ?? details?.getAttribute?.('data-tool-index') ?? '';
+        const key = traceKey ? `trace\0${traceKey}` : (msgId && toolIndex !== '' ? `${msgId}\0${toolIndex}` : '');
+        if (key && motionSeenToolKeys.has(key)) {
+          motionSeenNodes.add(node);
+          continue;
+        }
+        if (key) {
+          motionSeenToolKeys.add(key);
+          if (motionSeenToolKeys.size > MOTION_SEEN_TOOL_LIMIT) {
+            const oldest = motionSeenToolKeys.values().next().value;
+            motionSeenToolKeys.delete(oldest);
+          }
+        }
+      }
       motionSeenNodes.add(node);
       markMotionClass(node, className);
     }
@@ -93,8 +145,10 @@
     if (!root || typeof root.querySelectorAll !== 'function' || motionReduced() || selectionProtects(root)) return;
     // 正文扫描限定在正文槽位，避免每个流式帧遍历整张卡片。
     if (body) markMotionNodes(typeof root.querySelector === 'function' ? root.querySelector('[data-prose-idx]') || root : root, 'p, li, blockquote, h1, h2, h3, h4, h5, h6, .code-card, table', 'mc-stream-in');
-    // 工具、文件/引用胶囊与子代理卡片只在首次落位时轻量入场。
-    markMotionNodes(root, '.subagent-card, .tool-step > summary, .md-file-chip, .history-source', 'mc-card-in');
+    // 工具与引用胶囊只在首次落位时轻量入场；文件胶囊统一由 88_motion_craft 的 mc-chip-pop 单一管理，避免双动画冲突。
+    markMotionNodes(root, '.tool-step > summary, .history-source', 'mc-card-in');
+    // 子代理卡片按稳定逻辑键去重，节点被 worklog 重建替换后也不会重复播放入场动画。
+    markSubagentMotionCards(root);
     for (const item of root.querySelectorAll('.worklog-plan-list li, .steps-card li')) {
       const status = ['done', 'in_progress', 'pending', 'failed', 'skipped'].find(name => item.classList?.contains?.(`plan-${name}`)) || '';
       const previous = motionStepStates.get(item);
@@ -119,12 +173,12 @@
     return details('plan','steps-card',`执行计划 <small>已完成 ${done} / ${plan.length}</small><progress value="${done}" max="${plan.length}"></progress>`,
       () => `<ul>${plan.map(item => `<li class="plan-${item.status}"><b>${symbols[item.status]}</b>${escapeHtml(stripAnsi(item.label))}</li>`).join('')}</ul>`,live);
   }
-  function renderStepsWorklog(msg, plan, scope) {
+  function renderStepsWorklog(msg, plan, scope, view = mainMessageView) {
     if (!plan?.length) return '';
     // 步骤使用整条消息的固定 key，不随思考切段重建移位。
     const traceKey = `${scope}:plan`;
     const autoOpen = getThinkingDisplayMode() === 'expanded' || msg.status === 'streaming';
-    const open = state.traceOpenOverrides.get(traceKey) ?? autoOpen;
+    const open = view.traceOpenOverrides.get(traceKey) ?? autoOpen;
     const done = plan.filter(item => item.status === 'done').length;
     const active = plan.find(item => item.status === 'in_progress');
     const live = msg.status === 'streaming';
@@ -152,10 +206,10 @@
     return diffPreview(lines);
   }
   const subagentLabel=index=>`子代理${index}`;
-  function subagentIndex(id, indexes) {
+  function subagentIndex(id, indexes, view = mainMessageView) {
     if(indexes.has(id))return indexes.get(id);
     // 祖先摘要可能只有编号和深度，按运行标识找回消息里的完整同级顺序。
-    for(const msg of state.messages){
+    for(const msg of view.messages){
       const runs=msg.subagent_runs;
       const match=runs?.find(run=>run.id===id);
       if(!match)continue;
@@ -171,8 +225,15 @@
     const wait=run?.lock_wait;
     return Boolean(wait && typeof wait==='object' && wait.waiting!==false);
   }
+  function normalizeRunStatus(status) {
+    return String(status||'').trim().toLowerCase();
+  }
+  function isFailureRunStatus(status) {
+    const normalized=normalizeRunStatus(status);
+    return normalized==='error'||normalized==='failed';
+  }
   function visualRunStatus(run) {
-    const status=run?.status||'';
+    const status=normalizeRunStatus(run?.status);
     return status==='queued'||(status==='running'&&(String(run?.routing_reason||'').includes(queueRunMarker)||subagentLockWaitActive(run)))?'queued':status;
   }
   function queuePathList(value) {
@@ -237,6 +298,8 @@
   }
   // 同一条错误可能包含多个关键词，按顺序取首个匹配的原因。
   const subagentFailureRules=[
+    // 只读越权写入会将终态覆写为 failed 并可能拼在原错误后，优先识别避免被核验或拦截类规则吞掉。
+    [/只读越权写入|只读模式检测到.*越权|只读子代理触发写工具/i,'readonly_violation','只读越权'],
     [/等待工作区写锁超时/i,'lock_timeout','等锁超时'],
     [/写模式子代理正在执行|工作区写锁|持锁|父任务写锁/i,'lock_conflict','写锁冲突'],
     [/单步执行超时/i,'step_timeout','单步超时'],
@@ -254,7 +317,7 @@
     [/白名单|越界|最大嵌套深度|打回上限/i,'policy','规则拦截']
   ];
   function subagentFailureInfo(run) {
-    if(visualRunStatus(run)!=='error')return null;
+    if(!isFailureRunStatus(visualRunStatus(run)))return null;
     const detail=String(run?.error_text||'').replace(/\s+/g,' ').trim();
     if(!detail)return null;
     for(const [pattern,code,label] of subagentFailureRules){
@@ -266,11 +329,12 @@
     return {code:'other',label:'',detail,showDetail:true};
   }
   function runStatus(status, run) {
-    if(status==='error'){
+    const normalized=normalizeRunStatus(status);
+    if(isFailureRunStatus(normalized)){
       const label=subagentFailureInfo(run)?.label;
       return label?'失败 · '+label:'失败';
     }
-    return ({queued:'排队等锁',running:'运行中',done:'已完成',cancelled:'已取消',interrupted:'已中断'})[status]||'未知';
+    return ({queued:'排队等锁',running:'运行中',done:'已完成',cancelled:'已取消',interrupted:'已中断'})[normalized]||'未知';
   }
   if (typeof renderSubagentDetail === 'function') {
     const renderDetailTemplate=renderSubagentDetail;
@@ -466,12 +530,15 @@
     if (runs.some(run => ['running', 'queued'].includes(visualRunStatus(run)))) return `正在运行子代理（已完成 ${doneCount}/${runs.length} · ${range}）`;
     return `子代理（已完成 ${doneCount}/${runs.length} · ${range}）`;
   }
-  function renderSubagentBatch(runs, scope, batchIndex, orderMap, msg) {
+  function renderSubagentBatch(runs, scope, batchIndex, orderMap, msg, view = mainMessageView) {
     const traceKey = `${scope}:subagents${batchIndex ? `_${batchIndex}` : ''}`;
     const autoOpen = subagentBatchNeedsOpen(runs);
-    const open = state.traceOpenOverrides.get(traceKey) ?? autoOpen;
+    const open = view.traceOpenOverrides.get(traceKey) ?? autoOpen;
     const live = runs.some(run => ['running', 'queued'].includes(visualRunStatus(run)));
-    const hasError = runs.some(run => ['error', 'cancelled', 'interrupted'].includes(visualRunStatus(run)));
+    const hasError = runs.some(run => {
+      const status = visualRunStatus(run);
+      return isFailureRunStatus(status) || status === 'cancelled' || status === 'interrupted';
+    });
     return `<details class="trace-item is-subagent-group codex-subagent-group${hasError ? ' has-error' : ''}" data-trace-key="${escapeHtml(traceKey)}" data-subagent-batch="${batchIndex}"${open ? ' open' : ''}><summary>${live ? '<i class="thinking-dot is-tool" aria-hidden="true"></i>' : ''}<span class="worklog-sum-label">${subagentBatchSummary(runs, orderMap, msg)}</span><span class="trace-caret" aria-hidden="true">›</span></summary>${renderSubagentTopology(runs, orderMap, msg)}</details>`;
   }
   const subagentCommandPattern=/(?:tailai|crewdeck)-subagent|modules\.subagent_harness|run_subagent/i;
@@ -620,7 +687,7 @@
     if (subagentCommandPattern.test(command)) return '委派子代理';
     if (/\b(?:pytest|unittest)\b|node\s+--test|npm\s+test/.test(lower)) return `运行测试：${compact(command)}`;
     if (/build_app_js\.mjs|build_.*bundle|npm\s+run\s+build/.test(lower)) return '构建前端产物';
-    if (lower.includes('bluegreen_deploy.sh')) return '执行蓝绿发布或巡检';
+    if (/\bdeploy(?:_[\w-]+)?\.(?:sh|py)\b|(?:^|\/)[\w-]*deploy[\w-]*\.(?:sh|py)\b/.test(lower)) return '执行部署或巡检';
     if (lower.includes('compileall') || lower.includes('py_compile')) return '执行编译检查';
     if (/\bgit\s+(?:diff|status)\b/.test(lower)) return '核对工作区变更';
     if (/\b(?:podman|docker)\s/.test(lower)) return `容器验证：${compact(command)}`;
@@ -732,11 +799,12 @@
     return { kind: 'tool', label: `${prefix}调用 ${shortTitle}` };
   }
   function renderToolStep({tool,index}, details, runId, context={}) {
+    const view = context.view || mainMessageView;
     if (isQuestionToolEvent(tool)) {
       const msg = context?.msg || context?.message || null;
-      const pending = msg ? inlinePendingQuestionForMessage(msg) : null;
+      const pending = msg ? inlinePendingQuestionForMessage(msg, undefined, view) : null;
       const pendingMatches = pending && questionToolMatchesPending(tool, pending);
-      if (pendingMatches) return renderPendingQuestionCardHtml(pending, msg);
+      if (pendingMatches) return renderPendingQuestionCardHtml(pending, msg, view);
       return renderAnsweredQuestionCardHtml(tool, msg);
     }
     const title = toolName(tool), name = title.toLowerCase(), detail = toolText(tool.detail), args = parseToolArgs(detail);
@@ -793,7 +861,7 @@
     }
     const errorBadge=result.exitCode!==null&&result.exitCode!==0?`<small class="exit-bad">exit ${result.exitCode}</small>`:failed?'<small class="exit-bad">失败</small>':'';
     const traceKey=`${context.scope||''}:step${index}`;
-    const open=state.traceOpenOverrides.get(traceKey)??false;
+    const open=view.traceOpenOverrides.get(traceKey)??false;
     const cls=`trace-item tool-step${subagent?' is-subagent-step':''} is-clean-tool`;
     return `<details class="${cls}" data-tool-index="${index}" data-trace-key="${escapeHtml(traceKey)}" data-status="${escapeHtml(status)}"${open?' open':''}><summary>${status==='running'?'<i class="tool-live-dot" aria-hidden="true"></i>':''}<span class="tool-sum-text">${escapeHtml(actionLabel)}</span>${hint?` <small class="tool-sum-hint">${escapeHtml(hint)}</small>`:''}${errorBadge}${subagentLink(runIdFinal)}<span class="trace-caret" aria-hidden="true">›</span></summary>${open?inside():''}</details>`;
   }
@@ -824,19 +892,19 @@
     return {quota, title, code, hint: reset ? `约 ${reset}后恢复` : '可切换服务或查看配额'};
   }
 
-  function renderErrorCard(msg, cloud, action, index = -1) {
+  function renderErrorCard(msg, cloud, action, index = -1, view = mainMessageView) {
     const raw = String(msg.error_text || '').trim();
     const budget = /可在用量与配额中调整限额/.test(raw);
     const parsed = budget ? null : parseReplyError(raw);
     const auth = /未登录|授权|鉴权|密钥|unauthorized|authentication|api[ _-]?key|401/i.test(raw);
-    const retry = cloud ? action('regen', '↻ 重试') : '';
-    const authBtn = auth ? `<button type="button" class="err-act" data-auth-action="${escapeHtml(msg.engine)}">检查授权</button>` : '';
+    const retry = cloud && view.capabilities.regen ? action('regen', '↻ 重试') : '';
+    const authBtn = auth && view.capabilities.auth ? `<button type="button" class="err-act" data-auth-action="${escapeHtml(msg.engine)}">检查授权</button>` : '';
     // 内置引擎遇到 429/额度限制时，提供一键切换备用账号；自定义渠道无账号池。
-    const switchBtn = parsed && !String(msg.engine || '').startsWith('custom_')
-      ? `<button type="button" class="err-act is-accent" data-switch-next-acct="${escapeHtml(msg.engine)}" data-regen-idx="${cloud && Number.isInteger(index) && index >= 0 ? index : ''}">⇄ 切备用号${cloud ? '并重试' : ''}</button>` : '';
+    const switchBtn = parsed && view.capabilities.switchAccount && !String(msg.engine || '').startsWith('custom_')
+      ? `<button type="button" class="err-act is-accent" data-switch-next-acct="${escapeHtml(msg.engine)}" data-regen-idx="${cloud && view.capabilities.regen && Number.isInteger(index) && index >= 0 ? index : ''}">⇄ 切备用号${cloud && view.capabilities.regen ? '并重试' : ''}</button>` : '';
     const actions = budget
-      ? `<button type="button" class="err-act" data-open-usage="1" data-budget-focus="${escapeHtml(msg.engine)}">调整费用限额</button><button type="button" class="err-act" data-open-model="1">切换模型</button>` : parsed
-      ? `${switchBtn}${retry}${authBtn}<button type="button" class="err-act" data-open-usage="1">查看配额</button><button type="button" class="err-act" data-open-model="1">切换模型</button>`
+      ? `${view.capabilities.usage ? '<button type="button" class="err-act" data-open-usage="1" data-budget-focus="'+escapeHtml(msg.engine)+'">调整费用限额</button>' : ''}${view.capabilities.model ? '<button type="button" class="err-act" data-open-model="1">切换模型</button>' : ''}` : parsed
+      ? `${switchBtn}${retry}${authBtn}${view.capabilities.usage ? '<button type="button" class="err-act" data-open-usage="1">查看配额</button>' : ''}${view.capabilities.model ? '<button type="button" class="err-act" data-open-model="1">切换模型</button>' : ''}`
       : `${retry}${authBtn}`;
     const brief = raw.replace(/\s+/g, ' ').trim();
     const long = raw.length > 180 || raw.includes('\n') || raw.includes('{') || raw.includes('<');
@@ -852,22 +920,22 @@
   }
 
   // 思考译文：按「会话作用域:消息ID:think」缓存，避免切换轮次重复请求。
-  function thinkTranslationKey(msg){
-    return `${state.activePcSessionId||state.activeThreadId}_${escapeHtml(msg.id)}:think`;
+  function thinkTranslationKey(msg, view = mainMessageView){
+    return `${view.traceScope}_${escapeHtml(msg.id)}:think`;
   }
   function thinkingSourceText(msg){
     const parsed=extractInlineThink(msg.content,msg.thinking);
     const traced=thinkingTraceItems(ensureStageMetrics(msg)).filter(item=>item.kind==='thinking').map(item=>item.text).join('\n');
     return String(parsed.thinking||'').trim() || traced.trim();
   }
-  function redrawMessageCard(msg){
-    const index=state.messages.indexOf(msg);
-    if(index<0||!cards.has(msg.id))return;
-    cards.get(msg.id).sig=null;
-    updateCard(msg,index);
+  function redrawMessageCard(msg, view = mainMessageView){
+    const index=view.messages.indexOf(msg);
+    if(index<0||!view.cards.has(msg.id))return;
+    view.cards.get(msg.id).sig=null;
+    updateCard(msg,index,null,view);
   }
-  async function requestThinkTranslation(msg,{silent=true}={}){
-    const key=thinkTranslationKey(msg),cached=state.thinkTranslations.get(key);
+  async function requestThinkTranslation(msg,{silent=true}={}, view = mainMessageView){
+    const key=thinkTranslationKey(msg,view),cached=state.thinkTranslations.get(key);
     if(cached?.text||cached?.alreadyZh||state.thinkTranslatePending.has(key))return;
     const text=thinkingSourceText(msg);
     if(!text)return;
@@ -877,7 +945,7 @@
       if(res?.already_zh){setBoundedMap(state.thinkTranslations,key,{alreadyZh:true},100);if(!silent)showToast('当前思考内容已是中文');return;}
       if(res?.ok&&res.translated){
         setBoundedMap(state.thinkTranslations,key,{text:res.translated,show:true},100);
-        redrawMessageCard(msg);
+        redrawMessageCard(msg,view);
       }else if(!silent)showToast(res?.error||'翻译失败');
     }catch(err){
       if(!silent)showToast(err.message||'翻译失败');
@@ -885,23 +953,23 @@
       state.thinkTranslatePending.delete(key);
     }
   }
-  async function toggleThinkTranslation(msgId){
-    const msg=state.messages.find(item=>String(item.id)===String(msgId));
+  async function toggleThinkTranslation(msgId, view = mainMessageView){
+    const msg=view.messages.find(item=>String(item.id)===String(msgId));
     if(!msg)return;
-    const key=thinkTranslationKey(msg),cached=state.thinkTranslations.get(key);
-    if(cached?.text){cached.show=!cached.show;redrawMessageCard(msg);return;}
+    const key=thinkTranslationKey(msg,view),cached=state.thinkTranslations.get(key);
+    if(cached?.text){cached.show=!cached.show;redrawMessageCard(msg,view);return;}
     if(cached?.alreadyZh){showToast('当前思考内容已是中文');return;}
     // 手动点击时不静默，失败要给出明确提示。
-    await requestThinkTranslation(msg,{silent:false});
+    await requestThinkTranslation(msg,{silent:false},view);
   }
-  function maybeAutoTranslateThink(msg){
+  function maybeAutoTranslateThink(msg, view = mainMessageView){
     if(!state.uiPrefs.auto_translate_thinking||!msg)return;
     const text=thinkingSourceText(msg);
     if(!text)return;
     // 中文占比已较高时不自动请求，避免无意义的翻译往返。
     const han=(text.match(/[\u4e00-\u9fff]/g)||[]).length;
     if(han/Math.max(1,text.length)>0.2)return;
-    void requestThinkTranslation(msg,{silent:true});
+    void requestThinkTranslation(msg,{silent:true},view);
   }
 
   // 思考摘要：流式仅认已闭合显式标题，历史消息仍兼容末行短句。
@@ -980,6 +1048,8 @@
       if (itemToolId && itemToolId === String(tool.id ?? '').trim()) return true;
       const signature = inlineQuestionTextSignature(tool);
       const completed = Boolean(tool.question_resolution) || ['done', 'completed', 'success', 'cancelled', 'canceled', 'skipped'].includes(String(tool.status || '').toLowerCase());
+      // 多轮提问可能复用完全相同的问题文案；双方都有明确 question_id 时不得仅凭文案判重。
+      if (itemId && inlineQuestionSourceId(tool)) return false;
       return Boolean(completed && itemSignature && signature && itemSignature === signature);
     }) || (msg?.stage_metrics?.trace_stream || []).some(traceItem => traceItem?.kind === 'question'
       && Boolean(itemId) && itemId === String(traceItem.question_id ?? traceItem.id ?? '').trim());
@@ -996,25 +1066,26 @@
     else delete msg._inlineAnsweredQuestions;
     return true;
   }
-  function activeThreadForInlineQuestions() {
-    if (state.activePcSessionId) return null;
-    if (state.activeThread && (!state.activeThreadId || String(state.activeThread.id) === String(state.activeThreadId))) return state.activeThread;
-    return state.threads?.find(item => String(item.id) === String(state.activeThreadId)) || null;
+  function activeThreadForInlineQuestions(view = mainMessageView) {
+    if (view.sessionId) return null;
+    if (view.thread && (!view.threadId || String(view.thread.id) === String(view.threadId))) return view.thread;
+    return view === mainMessageView ? state.threads?.find(item => String(item.id) === String(view.threadId)) || null : null;
   }
   function inlinePendingOwnerIndex(messages, pending) {
     const owner = findQuestionOwnerMessage(messages, pending);
     return owner ? messages.indexOf(owner) : -1;
   }
-  function inlinePendingQuestionForMessage(msg, index) {
+  function inlinePendingQuestionForMessage(msg, index, view = mainMessageView) {
     if (!msg || msg.role !== 'assistant') return null;
-    const thread = activeThreadForInlineQuestions();
+    const thread = activeThreadForInlineQuestions(view);
     const pending = (thread && typeof thread.pending_question === 'object' && thread.pending_question)
       || (msg.awaiting_input && msg.pending_question && typeof msg.pending_question === 'object' ? msg.pending_question : null);
     if (!pending) return null;
-    const ownerIndex = inlinePendingOwnerIndex(state.messages, pending);
+    const messages = view.messages || [];
+    const ownerIndex = inlinePendingOwnerIndex(messages, pending);
     if (ownerIndex < 0) return null;
-    let msgIndex = Number.isInteger(index) ? index : (state.messages || []).indexOf(msg);
-    if (msgIndex < 0 && (state.messages || []).at(-1) === msg) msgIndex = state.messages.length - 1;
+    let msgIndex = Number.isInteger(index) ? index : messages.indexOf(msg);
+    if (msgIndex < 0 && messages.at(-1) === msg) msgIndex = messages.length - 1;
     return msgIndex >= 0 && msgIndex === ownerIndex ? pending : null;
   }
   function inlineQuestionCount(pending) {
@@ -1095,9 +1166,10 @@
     const rows = questions.map((question, idx) => `<div class="iq-answered-question"><div class="iq-answered-q-title"><span class="iq-question-index">第 ${idx + 1} 题</span>${escapeHtml(String(question?.question || question?.title || question?.prompt || '请选择或填写回复'))}</div></div>`).join('');
     return `<section class="inline-question-card is-pending" data-inline-question-id="${escapeHtml(String(pending?.id ?? pending?.question_id ?? ''))}" data-inline-question-kind="pending" data-msg-id="${escapeHtml(String(msg?.id ?? ''))}"><div class="iq-card-head"><span class="iq-card-kicker">待你回答</span><span class="iq-card-title">${escapeHtml(title)}</span><span class="iq-card-status">待回答 · ${questions.length || 1} 题</span></div><div class="iq-answered-list">${rows}</div></section>`;
   }
-  function renderPendingQuestionCardHtml(pending, msg) {
+  function renderPendingQuestionCardHtml(pending, msg, view = mainMessageView) {
     const api = inlineQuestionApi();
-    if (api && typeof api.renderInlinePendingQuestionCard === 'function') return api.renderInlinePendingQuestionCard(pending, msg);
+    const threadId = view?.threadId || view?.thread?.id || pending?.thread_id || '';
+    if (api && typeof api.renderInlinePendingQuestionCard === 'function') return api.renderInlinePendingQuestionCard(pending, msg, threadId, view?.viewId);
     return fallbackPendingQuestionCard(pending, msg);
   }
   function renderAnsweredQuestionCardHtml(itemOrTool, msg) {
@@ -1189,6 +1261,8 @@
   const PROVISIONAL_BODY_PROMOTE_CHARS = 480;
   // 晋升状态按“本段开始前 commentary 条数”分段；archive 后 content 清空即进入新段，整卡 morph 不会丢失粘滞状态。
   const provisionalBodySegments = new WeakMap();
+  let nextThinkingBodyRoundKey = 1;
+  function newThinkingBodyRoundKey() { return `round-${nextThinkingBodyRoundKey++}`; }
   function streamBodyState(msg, sm, rawBody, index) {
     const resolved = effectiveStreamBody(msg, sm, rawBody, index);
     const segmentKey = segmentTraceItems(sm).filter(item => item?.kind === 'commentary').length;
@@ -1197,11 +1271,12 @@
     let segment = provisionalBodySegments.get(msg);
     if (msg?.status !== 'streaming') {
       if (segment) segment.status = msg?.status;
-      return {body: resolved, provisionalBody: '', promoted: true, segmentKey: null};
+      return {body: resolved, provisionalBody: '', promoted: true, segmentKey: null, roundKey: segment?.roundKey || ''};
     }
     const newRound = segment && (segment.status !== 'streaming' || Boolean(turnId && segment.turnId !== turnId));
     if (!segment || newRound || (!segment.promoted && segment.key !== segmentKey)) {
-      segment = {key: segmentKey, promoted: false, status: 'streaming', turnId};
+      segment = {key: segmentKey, promoted: false, status: 'streaming', turnId,
+        roundKey: !segment || newRound ? newThinkingBodyRoundKey() : segment.roundKey};
       provisionalBodySegments.set(msg, segment);
     } else {
       // 迟到 commentary 只增长段号，不得把已晋升正文打回 provisional，避免正文与思考区往返迁移。
@@ -1215,6 +1290,7 @@
       provisionalBody: segment.promoted ? '' : resolved,
       promoted: segment.promoted,
       segmentKey,
+      roundKey: segment.roundKey,
     };
   }
   function promotedStreamBody(msg, sm, rawBody, index) {
@@ -1224,21 +1300,26 @@
     return streamBodyState(msg, sm, rawBody, index).provisionalBody;
   }
   function latestProvisionalSentence(text) {
-    const source = String(text || '').trim();
+    // 摘要按纯文本显示：先把链接（含尚未写完的）收成标签，去掉行首块标记与强调符号，避免露出 Markdown 原文。
+    const source = String(text || '')
+      .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)?/g, '$1')
+      .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/gm, '')
+      .replace(/\*\*|__|\x60/g, '')
+      .trim();
     if (!source) return '';
     const sentences = source.match(/[^。！？!?；;\n]+[。！？!?；;]?/g) || [source];
     const latest = String(sentences.at(-1) || source).trim();
     return latest.length > 80 ? `…${latest.slice(-79)}` : latest;
   }
-  function renderWorklogCommentaryRow(text, cacheKey, live, provisional) {
-    return `<div class="worklog-step is-commentary" data-worklog-kind="commentary"${provisional ? ' data-provisional-commentary="1"' : ''}><div class="worklog-commentary-text md-prose">${worklogRenderMd(String(text || ''), cacheKey, live)}</div></div>`;
+  function renderWorklogCommentaryRow(text, cacheKey, live, provisional, view = mainMessageView) {
+    return `<div class="worklog-step is-commentary" data-worklog-kind="commentary"${provisional ? ' data-provisional-commentary="1"' : ''}><div class="worklog-commentary-text md-prose">${worklogRenderMd(String(text || ''), cacheKey, live, view)}</div></div>`;
   }
-  // 全量条目参与签名；首尾特征加速常规增量，轻哈希兜住非尾条补报与中段同长度改写。
+  // 轨迹内容签名只描述条目与文本；对外 traceStreamSig 另保留耗时契约。
   // 流式帧通常复用同一 trace 数组与条目对象：数组级 WeakMap 短路重复哈希/JSON 序列化，
   // 条目级缓存供新数组复用旧条目；仍逐项核对 id/kind/text，保留中段改写检测能力。
   const thinkingTraceArrayCache = new WeakMap();
   const thinkingTraceEntryCache = new WeakMap();
-  function thinkingTraceSignature(sm) {
+  function thinkingTraceContentSignature(sm) {
     const trace = thinkingTraceItems(sm);
     const textSig = text => {
       const source = String(text || '');
@@ -1258,7 +1339,6 @@
       }
       return cached;
     };
-    const duration = thinkingDurationMs(null, sm);
     const cachedArray = thinkingTraceArrayCache.get(trace);
     if (cachedArray && cachedArray.length === trace.length) {
       let unchanged = true;
@@ -1270,7 +1350,7 @@
           break;
         }
       }
-      if (unchanged) return `${duration}:${cachedArray.signature}`;
+      if (unchanged) return cachedArray.signature;
     }
     const entries = trace.map(item => {
       const cached = entrySig(item);
@@ -1278,16 +1358,25 @@
     });
     const signature = JSON.stringify(entries.map(entry => [entry.id ?? '', entry.kind ?? '', entry.sig]));
     thinkingTraceArrayCache.set(trace, {length: trace.length, entries, signature});
-    return `${duration}:${signature}`;
+    return signature;
   }
-  function liveThinkingPhase(msg, sm, body, tools = msg.tool_events || []) {
+  // 兼容既有调用/测试：完整轨迹签名仍感知耗时；thinkSig 只使用上面的无耗时内容签名。
+  function thinkingTraceSignature(sm) {
+    return `${thinkingDurationMs(null, sm)}:${thinkingTraceContentSignature(sm)}`;
+  }
+  // streamCardMeta 的对外字段保留旧版“长度:尾类型:尾文本长度:耗时”契约。
+  function thinkingTraceStreamSignature(sm) {
+    const trace = thinkingTraceItems(sm), tail = trace.at(-1);
+    return `${trace.length}:${tail?.kind || ''}:${String(tail?.text || '').length}:${thinkingDurationMs(null, sm)}`;
+  }
+  function liveThinkingPhase(msg, sm, body, tools = msg.tool_events || [], view = mainMessageView) {
     const events = tools.map(item => item.tool || item);
     // 运行中工具优先级最高，避免工具输出阶段仍显示“正在思考”。
     if (events.some(tool => tool.status === 'running')) return 'tools';
     const phase = msg._livePhase || sm?.current_phase;
     // 服务端可能先把阶段汇报标成 answer/connecting；只要正文尚未晋升，就仍按思考/汇报阶段处理。
     const provisional = !String(body || '').trim() && msg?.status === 'streaming'
-      ? provisionalStreamBody(msg, sm, extractInlineThink(msg.content, msg.thinking).content, state.messages.indexOf(msg)) : '';
+      ? provisionalStreamBody(msg, sm, extractInlineThink(msg.content, msg.thinking).content, view.messages.indexOf(msg)) : '';
     if (provisional && phase !== 'tools') return 'thinking';
     if (phase === 'connecting') return 'connecting';
     if (phase === 'tools' && events.length) return 'tools';
@@ -1296,141 +1385,76 @@
     if (events.length) return 'tools';
     return 'connecting';
   }
+  function thinkingWaitingElapsedMs(msg, sm) {
+    const liveMs = Number(msg?._liveElapsedMs);
+    if (Number.isFinite(liveMs) && liveMs >= 0) return liveMs;
+    const createdMs = positive(msg?.created_at) ? Number(msg.created_at) * 1000 : 0;
+    if (createdMs > 0) return Math.max(0, Date.now() - createdMs);
+    return positive(msg?.duration_ms);
+  }
   function hasInterleavedProcess(msg, sm) {
     return Boolean((Array.isArray(msg?.tool_events) && msg.tool_events.length > 0) ||
       (Array.isArray(msg?.subagent_runs) && msg.subagent_runs.length > 0) ||
       segmentTraceItems(sm).some(item => item.kind === 'tool' || item.kind === 'commentary' || item.kind === 'steer'));
   }
-  const LIVE_THINKING_BODY_FOLD_DELAY_MS = 350;
-  function clearThinkingBodyFoldLock(msg) {
-    if (!msg) return;
-    if (msg._bodyFoldTimer) clearTimeout(msg._bodyFoldTimer);
-    if ('_bodyFoldTimer' in msg) msg._bodyFoldTimer = 0;
-    delete msg._bodyFirstSeenAt;
-  }
-  // 正文首帧可能只是 AGY 的阶段汇报，工具轨迹随后 50~200ms 才到；留出短防抖窗避免先塌再弹。
-  function scheduleThinkingBodyFoldCheck(msg, firstSeenAt) {
-    if (!msg || msg._bodyFoldTimer) return;
-    if (hasSubagentActivity(msg)) { clearThinkingBodyFoldLock(msg); return; }
-    const delay = Math.max(0, LIVE_THINKING_BODY_FOLD_DELAY_MS - (Date.now() - firstSeenAt));
-    msg._bodyFoldTimer = setTimeout(() => {
-      msg._bodyFoldTimer = 0;
-      if (msg.status !== 'streaming' || msg._bodyFirstSeenAt !== firstSeenAt) return;
-      const index = state.messages.indexOf(msg), card = cards.get(msg.id);
-      if (index < 0 || !card?.node || typeof card.node.querySelectorAll !== 'function') return;
-      const sm = ensureStageMetrics(msg), parsed = extractInlineThink(msg.content, msg.thinking);
-      const body = promotedStreamBody(msg, sm, parsed.content, index);
-      // liveThinkingPhase 在正文非空时会优先返回 answer；这里必须先直接识别服务端阶段，
-      // 确保正文仍在但阶段已转回 thinking/tools 时立即撤销防抖锁。
-      const declaredPhase = msg._livePhase || sm.current_phase;
-      if (!String(body || '').trim() || hasInterleavedProcess(msg, sm) ||
-        ['thinking', 'tools'].includes(declaredPhase) || ['thinking', 'tools'].includes(liveThinkingPhase(msg, sm, body))) {
-        clearThinkingBodyFoldLock(msg);
-        return;
-      }
-      if (getThinkingDisplayMode() !== 'auto' || inlinePendingQuestionForMessage(msg, index)) {
-        clearThinkingBodyFoldLock(msg);
-        return;
-      }
-      // 防抖到期主动刷新一次思考槽，确保没有后续轮询帧时也能完成平滑收起。
-      updateStreamingThinkingSlot(card.node, msg, parsed, index);
-      if (typeof scheduleFollowScrollBottom === 'function') scheduleFollowScrollBottom();
-    }, delay);
-    msg._bodyFoldTimer?.unref?.();
-  }
-  function thinkingOpenForMode(msg, sm, body) {
-    // 待回答提问强制保持思考框展开，确保内联提问卡片始终可见。
-    if (inlinePendingQuestionForMessage(msg)) { clearThinkingBodyFoldLock(msg); return true; }
-    const mode = getThinkingDisplayMode();
-    if (mode === 'expanded') { clearThinkingBodyFoldLock(msg); return true; }
-    // 子代理运行期间保持思考框展开，完成后随整个思考框按模式统一收起。
-    if (hasRunningSubagent(msg)) { clearThinkingBodyFoldLock(msg); return true; }
-    if (mode !== 'auto' || msg.status !== 'streaming') { clearThinkingBodyFoldLock(msg); return false; }
-    // 选择/提问栏弹出后暂停本轮：自动模式立即让出空间，用户仍可点击摘要查看。
-    if (isMessageAwaitingInput(msg)) { clearThinkingBodyFoldLock(msg); return false; }
-    // 本轮已有子代理活动时，计划步骤不得抢走思考视窗；批次间盲审/再派单间隙仍保持展开。
-    if (hasSubagentActivity(msg)) { clearThinkingBodyFoldLock(msg); return true; }
-    // 执行计划出现后由独立步骤槽承担主展开视图，思考收为实时单行摘要。
-    if (splitTraceTools(msg?.tool_events || []).plan.length > 0) { clearThinkingBodyFoldLock(msg); return false; }
-    // 无执行步骤时，多步任务的阶段汇报仍属于过程直播，活跃思考段保持展开。
-    if (hasInterleavedProcess(msg, sm)) { clearThinkingBodyFoldLock(msg); return true; }
-    const hasBody = Boolean(String(body || '').trim());
-    const phase = liveThinkingPhase(msg, sm, body);
-    // 正文非空会让 liveThinkingPhase 优先返回 answer，因此显式阶段必须单独先判定。
-    const declaredPhase = msg._livePhase || sm?.current_phase;
-    // 正文归空或重新转回思考/工具阶段时撤销首次正文防抖，继续保持展开。
-    if (!hasBody || ['thinking', 'tools'].includes(declaredPhase) || ['thinking', 'tools'].includes(phase)) {
-      clearThinkingBodyFoldLock(msg);
-      return true;
+  // 每个消息视图懒持有一个折叠控制器；模块求值早于 21 号状态源，不能在视图创建时提前访问其注册表。
+  function thinkingFoldControllerFor(view = mainMessageView) {
+    if (!view.thinkingFoldController) {
+      view.thinkingFoldController = createThinkingFoldController({
+        getScroller: () => view.scroller || (view === mainMessageView ? $('chatScroll') : null),
+        isFollowing: () => view === mainMessageView ? follow :
+          (typeof view.scrollHooks?.isFollowing === 'function' ? view.scrollHooks.isFollowing() : true),
+        commitScrollBottom: () => {
+          if (view === mainMessageView) commitScrollBottomNow();
+          else view.scrollHooks?.commitScrollBottom?.();
+        },
+        reducedMotion: motionReduced,
+      });
     }
-    const now = Date.now();
-    if (!msg._bodyFirstSeenAt) msg._bodyFirstSeenAt = now;
-    if (now - msg._bodyFirstSeenAt < LIVE_THINKING_BODY_FOLD_DELAY_MS) {
-      scheduleThinkingBodyFoldCheck(msg, msg._bodyFirstSeenAt);
-      return true;
+    return view.thinkingFoldController;
+  }
+  function computeThinkingViewState(msg, sm, body, seg, index, view = mainMessageView, roundKey = '') {
+    const traceKey = worklogTraceScope(msg, seg.segIndex ?? 0, view);
+    const pendingQuestion = Boolean(inlinePendingQuestionForMessage(msg, index, view)) && (seg.final ?? true);
+    return thinkingViewState({
+      status: msg.status,
+      displayMode: getThinkingDisplayMode(),
+      declaredPhase: msg._livePhase || sm?.current_phase,
+      phase: liveThinkingPhase(msg, sm, body, msg.tool_events || [], view),
+      hasBody: Boolean(String(body || '').trim()),
+      bodyPromoted: true,
+      segPending: pendingQuestion,
+      pendingQuestion,
+      awaiting: isMessageAwaitingInput(msg, index, view),
+      // 已归档提问且仍只有临时汇报时让位；正式正文或真实工具到达后恢复旧展开规则。
+      answeredQuestionOnly: inlineAnsweredQuestionItems(msg).length > 0 &&
+        !hasInterleavedProcess(msg, sm) && !String(body || '').trim(),
+      hasRunningSubagent: hasRunningSubagent(msg),
+      hasSubagent: hasSubagentActivity(msg),
+      isPlanTurn: splitTraceTools(msg?.tool_events || []).plan.length > 0,
+      closedBySteer: seg.closedBySteer === true,
+      closedBySubagent: seg.closedBySubagent === true,
+      hasInterleavedProcess: hasInterleavedProcess(msg, sm),
+      hasLiveSubagentExclusion: hasLiveSubagentViewportExclusion(msg, seg),
+      userOverride: view.traceOpenOverrides.get(traceKey),
+      foldCommitted: thinkingFoldControllerFor(view).hasCommitted(traceKey, roundKey),
+    });
+  }
+  // 同一帧内每个思考段只调用一次状态源；整卡、局部槽与折叠入口共享这份结果。
+  function buildThinkingViewContext(msg, sm, parsed, index, view = mainMessageView, bodyState = null) {
+    const resolvedBodyState = bodyState || streamBodyState(msg, sm, parsed.content, index);
+    const segments = buildTurnSegments(msg, sm, parsed, view);
+    const states = new Map();
+    for (const seg of segments) {
+      if (seg.type !== 'worklog') continue;
+      states.set(seg.segIndex, computeThinkingViewState(msg, sm, resolvedBodyState.body, seg, index, view, resolvedBodyState.roundKey));
     }
-    return false;
+    return {bodyState: resolvedBodyState, segments, states};
   }
   function hasLiveSubagentViewportExclusion(msg, seg) {
     // 子代理拓扑必须自然舒展；工具已发起但 run 尚未回填时也不能短暂闪回内滚动视窗。
     return Boolean((Array.isArray(msg?.subagent_runs) && msg.subagent_runs.length > 0) || seg?.inlineSubagentBatches?.length ||
       (msg?.tool_events || []).some(item => { const tool = item?.tool || item; return tool && isSubagentTool(tool); }));
-  }
-  function isLiveThinkingViewport(msg, open, traceKey, segPending, seg) {
-    return Boolean(msg?.status === 'streaming' && open && !segPending &&
-      !hasLiveSubagentViewportExclusion(msg, seg) &&
-      getThinkingDisplayMode() !== 'expanded' && state.traceOpenOverrides.get(traceKey) !== true);
-  }
-  const liveThinkingPanelInteraction = new WeakMap();
-  function liveThinkingPanelState(panel) {
-    let interaction = liveThinkingPanelInteraction.get(panel);
-    if (interaction) return interaction;
-    interaction = {holding: false, reading: false, lastScrollTop: Number(panel.scrollTop) || 0, programmaticTop: null};
-    liveThinkingPanelInteraction.set(panel, interaction);
-    const markReading = () => {
-      interaction.reading = panel.scrollHeight - panel.scrollTop - panel.clientHeight > 28;
-    };
-    const press = () => { interaction.holding = true; interaction.lastScrollTop = Number(panel.scrollTop) || 0; };
-    const release = () => { interaction.holding = false; markReading(); };
-    // 每个面板只绑定一次；按住与主动上滑阅读期间暂停流式贴底，回到底部后自动恢复。
-    for (const type of ['pointerdown', 'touchstart']) panel.addEventListener?.(type, press, {passive: true});
-    for (const type of ['pointerup', 'pointercancel', 'touchend', 'touchcancel']) panel.addEventListener?.(type, release, {passive: true});
-    panel.addEventListener?.('wheel', event => {
-      if (event.deltaY < 0) markReading();
-    }, {passive: true});
-    panel.addEventListener?.('scroll', () => {
-      const top = Number(panel.scrollTop) || 0, delta = top - interaction.lastScrollTop;
-      interaction.lastScrollTop = top;
-      if (interaction.programmaticTop != null && Math.abs(top - interaction.programmaticTop) <= 1) {
-        interaction.programmaticTop = null;
-        markReading();
-        return;
-      }
-      // 向下回到底部即重新跟随；向上离开底部视为用户主动阅读。
-      if (delta < -1 || interaction.holding) markReading();
-      else if (panel.scrollHeight - top - panel.clientHeight <= 28) interaction.reading = false;
-    }, {passive: true});
-    return interaction;
-  }
-  function liveThinkingPanelShouldStick(det) {
-    const panel = det?.classList?.contains?.('is-live-viewport') ? det.querySelector?.(':scope > .worklog-panel') : null;
-    if (!panel) return true;
-    const interaction = liveThinkingPanelState(panel);
-    return !interaction.holding && !interaction.reading && panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 28;
-  }
-  function followLiveThinkingPanel(det, shouldStick) {
-    if (!shouldStick || !det?.classList?.contains?.('is-live-viewport')) return;
-    const panel = det.querySelector?.(':scope > .worklog-panel');
-    if (!panel) return;
-    const interaction = liveThinkingPanelState(panel);
-    if (interaction.holding || interaction.reading) return;
-    const target = Math.max(0, panel.scrollHeight - panel.clientHeight);
-    // Safari 对相同 scrollTop 的重复赋值也可能打断惯性滚动，超过 1px 才写入。
-    if (Math.abs(panel.scrollTop - target) > 1) {
-      panel.scrollTop = target;
-      interaction.programmaticTop = Number(panel.scrollTop) || 0;
-      interaction.lastScrollTop = interaction.programmaticTop;
-    }
   }
   function thinkingHeadline(msg, sm, parsed) {
     const source = parsed?.thinking || msg.thinking || thinkingTraceItems(sm).filter(item => item.kind === 'thinking').map(item => item.text).join('\n');
@@ -1465,8 +1489,8 @@
     return 0;
   }
   // 已完成轮次把过程噪声压成单行；流式与待回答轮次绝不走此分支，实时状态栏仍可见。
-  function completedTraceTurnSummary(msg, sm, parsed, seg = {}) {
-    if (msg?.status !== 'done' || inlinePendingQuestionForMessage(msg)) return '';
+  function completedTraceTurnSummary(msg, sm, parsed, seg = {}, view = mainMessageView) {
+    if (msg?.status !== 'done' || inlinePendingQuestionForMessage(msg, undefined, view)) return '';
     const trace = seg.items || segmentTraceItems(sm);
     const thinkingText = trace.filter(item => item.kind === 'thinking').map(item => String(item.text || '')).join('\n') || (!trace.length ? parsed?.thinking : '');
     const hasThinking = Boolean(String(thinkingText || '').trim() || (msg.trace_deferred && (msg.has_thinking || positive(msg.thinking_chars))));
@@ -1481,20 +1505,22 @@
     if (!parts.length) return '';
     return `<span class="worklog-sum-label trace-turn-summary">${parts.join(' · ')}</span>`;
   }
-  function thinkingSummary(msg, sm, parsed, segOpts={}) {
-    const msgIndex = segOpts.msgIndex ?? state.messages.indexOf(msg);
+  function thinkingSummary(msg, sm, parsed, segOpts={}, view = mainMessageView, includeDuration = false) {
+    const msgIndex = segOpts.msgIndex ?? view.messages.indexOf(msg);
     const bodyState = streamBodyState(msg, sm, parsed.content, msgIndex);
-    const phase = liveThinkingPhase(msg, sm, bodyState.body);
+    const phase = liveThinkingPhase(msg, sm, bodyState.body, msg.tool_events, view);
     const headline = thinkingHeadline(msg, sm, parsed);
     const spanMs=worklogSpanMs(msg,sm,segOpts);
     const duration=spanMs || (!segOpts.segIndex && !segOpts.closedBySteer && !segOpts.closedBySubagent && !segOpts.afterSubagent ? thinkingDurationMs(msg,sm) : 0);
+    const suffix=includeDuration&&duration?` · ${fmtThinkDuration(duration)}`:'';
     const items=segOpts.items||segmentTraceItems(sm);
     const ids=new Set(items.filter(item=>item.kind==='tool').map(item=>String(item.tool_id)));
     const chars = msg.trace_deferred ? positive(msg.thinking_chars)||parsed.thinking.length : parsed.thinking.length;
     const toolCount = msg.trace_deferred ? positive(msg.tool_count) : ids.size || splitTraceTools(msg.tool_events || []).events.length;
-    const pendingQuestion = inlinePendingQuestionForMessage(msg, segOpts.msgIndex);
+    const wrap = (icon, text) => `${icon}<span class="worklog-sum-text">${text}${suffix}</span>`;
+    const pendingQuestion = inlinePendingQuestionForMessage(msg, segOpts.msgIndex, view);
     if (pendingQuestion && segOpts.final !== false) {
-      return `<i class="thinking-dot is-awaiting"></i>待你回答 · ${inlineQuestionCount(pendingQuestion)} 题${duration ? ` · ${fmtThinkDuration(duration)}` : ''}`;
+      return wrap('<i class="thinking-dot is-awaiting"></i>', `待你回答 · ${inlineQuestionCount(pendingQuestion)} 题`);
     }
     const allRoots = (msg.subagent_runs || []).filter(run => !run.parent_run_id);
     const activeRuns = allRoots.filter(run => ['running', 'queued'].includes(visualRunStatus(run)));
@@ -1502,39 +1528,69 @@
       const subLabel = activeRuns.length === 1
         ? `正在运行子代理（${escapeHtml(String(activeRuns[0].harness_name || activeRuns[0].harness || '子代理'))}）`
         : `正在运行 ${activeRuns.length} 个子代理`;
-      return `<i class="thinking-dot is-tool"></i>${subLabel}${duration ? ` · ${fmtThinkDuration(duration)}` : ''}`;
+      return wrap('<i class="thinking-dot is-tool"></i>', subLabel);
     }
     if (allRoots.length && segOpts.final !== false) {
       const rootOrder = new Map(allRoots.map((run, idx) => [String(run.id), idx + 1]));
       const subSummary = subagentBatchSummary(allRoots, rootOrder, msg);
-      if (subSummary) return subSummary;
+      if (subSummary) return wrap('<i class="thinking-dot is-tool"></i>', subSummary);
     }
     if (msg.status === 'streaming' && !(segOpts.closedBySteer || segOpts.closedBySubagent)) {
-      if (isMessageAwaitingInput(msg, segOpts.msgIndex)) return '<i class="thinking-dot is-awaiting"></i>已暂停思考 · 等待你回答';
-      if (phase !== 'answer') {
-      if (phase === 'tools') return `<i class="thinking-dot is-tool"></i>正在执行工具（${toolCount} 步）${duration ? ` · ${fmtThinkDuration(duration)}` : ''}`;
+      if (isMessageAwaitingInput(msg, segOpts.msgIndex, view)) return wrap('<i class="thinking-dot is-awaiting"></i>', '已暂停思考 · 等待你回答');
+      if (phase !== 'answer' || !String(bodyState.body || '').trim()) {
+      if (phase === 'tools') return wrap('<i class="thinking-dot is-tool"></i>', `正在执行工具（${toolCount} 步）`);
       if (bodyState.provisionalBody) {
         const latest = latestProvisionalSentence(bodyState.provisionalBody);
-        return `<i class="thinking-dot"></i>正在汇报${latest ? ' · ' + escapeHtml(latest) : '…'}`;
+        return wrap('<i class="thinking-dot"></i>', `正在汇报${latest ? ' · ' + escapeHtml(latest) : '…'}`);
       }
       if (phase === 'connecting') {
         const lockQueue=msg.stage_metrics?.lock_queue || sm?.lock_queue;
-        if (lockQueue?.waiting) return `<i class="thinking-dot is-queued"></i>排队等锁（已暂停 · 零词元消耗）· 等待 ${escapeHtml(String(lockQueue.holders || '其他写任务'))} 释放`;
-        return (msg._promptDispatched || sm?.prompt_dispatched) ? '<i class="thinking-dot"></i>已发送 · 等待模型首字…' : '<i class="thinking-dot"></i>正在连接…';
+        if (lockQueue?.waiting) return wrap('<i class="thinking-dot is-queued"></i>', `排队等锁（已暂停 · 零词元消耗）· 等待 ${escapeHtml(String(lockQueue.holders || '其他写任务'))} 释放`);
+        return wrap('<i class="thinking-dot"></i>', formatThinkingWaitingText(thinkingWaitingElapsedMs(msg, sm)));
       }
-      return `<i class="thinking-dot"></i>正在思考${headline ? ' · ' + escapeHtml(headline) : '…'}`;
+      const waitingMs = thinkingWaitingElapsedMs(msg, sm);
+      const hasTiming = positive(msg?.created_at) || Number.isFinite(Number(msg?._liveElapsedMs)) || positive(msg?.duration_ms);
+      const waitingText = hasTiming ? formatThinkingWaitingText(waitingMs) : '正在思考…';
+      return wrap('<i class="thinking-dot"></i>', `${waitingText}${headline ? ' · ' + escapeHtml(headline) : ''}`);
       }
     }
-    if(spanMs>0)return `用时 ${fmtThinkDuration(spanMs)}`;
-    if(toolCount)return `思考过程 · 工具 ${toolCount} 步`;
-    return `思考过程 · ${chars} 字`;
+    if(spanMs>0)return wrap('<i class="thinking-dot"></i>', '思考过程');
+    if(toolCount)return wrap('<i class="thinking-dot is-tool"></i>', `思考过程 · 工具 ${toolCount} 步`);
+    return wrap('<i class="thinking-dot"></i>', `思考过程 · ${chars} 字`);
+  }
+  function thinkingTimerModel(msg, sm, seg = {}, nowMs = Date.now()) {
+    const items = seg.items || segmentTraceItems(sm);
+    const relativeStart = Number.isFinite(seg.startMs) ? Math.max(0, seg.startMs) :
+      (items.map(item => item.ts_ms).filter(Number.isFinite).sort((a, b) => a - b)[0] || 0);
+    const createdMs = positive(msg.created_at) * 1000;
+    const startMs = createdMs ? createdMs + relativeStart : 0;
+    let frozenMs = null;
+    if (Number.isFinite(seg.endMs) && Number.isFinite(seg.startMs) && seg.endMs > seg.startMs) frozenMs = seg.endMs - seg.startMs;
+    else if (msg.status !== 'streaming' || (sm?.current_phase === 'answer' && positive(thinkingDurationMs(msg, sm)))) frozenMs = worklogSpanMs(msg, sm, seg) || thinkingDurationMs(msg, sm);
+    const elapsedMs = frozenMs ?? (startMs ? Math.max(0, nowMs - startMs) : (worklogSpanMs(msg, sm, seg) || thinkingDurationMs(msg, sm)));
+    return {startMs, frozenMs, text: formatThinkElapsed(elapsedMs)};
+  }
+  function renderThinkingSummarySlot(msg, sm, parsed, seg, index, view = mainMessageView) {
+    const timer = thinkingTimerModel(msg, sm, seg);
+    const frozenAttr = timer.frozenMs === null ? '' : ` data-think-frozen-ms="${Math.max(0, Math.round(timer.frozenMs))}"`;
+    const startAttr = timer.startMs ? ` data-think-start="${Math.round(timer.startMs)}"` : '';
+    return `<span class="worklog-sum-label">${thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index},view)}</span><span class="worklog-sum-timer" data-think-timer${startAttr}${frozenAttr}>${timer.text}</span>`;
+  }
+  function syncThinkingSummaryTimer(timer, msg, sm, seg) {
+    if (!timer) return;
+    const model = thinkingTimerModel(msg, sm, seg);
+    if (model.startMs) timer.setAttribute?.('data-think-start', String(Math.round(model.startMs)));
+    else timer.removeAttribute?.('data-think-start');
+    if (model.frozenMs === null) timer.removeAttribute?.('data-think-frozen-ms');
+    else timer.setAttribute?.('data-think-frozen-ms', String(Math.max(0, Math.round(model.frozenMs))));
+    writeThinkClock(timer, model.text);
   }
   const worklogMdCache=new Map();
   // 活跃思考按会话与槽位复用稳定前缀，只重解析尚未闭合的尾部。
   const thinkingStreamMdCache=new Map();
-  function worklogRenderMd(text,cacheSlotKey,live=false){
+  function worklogRenderMd(text,cacheSlotKey,live=false,view=mainMessageView){
     const raw=String(text??'');
-    const sessionKey=`${state.activePcSessionId||state.activeThreadId||''}\0${cacheSlotKey}`;
+    const sessionKey=`${view.cacheScope}\0${cacheSlotKey}`;
     if(live){
       const prev=thinkingStreamMdCache.get(sessionKey);
       const reuse=prev&&raw.startsWith(prev.text)?prev.parts:null;
@@ -1548,9 +1604,9 @@
     if(worklogMdCache.has(key))return worklogMdCache.get(key);
     return setBoundedMap(worklogMdCache,key,renderMarkdown(raw,cacheSlotKey),400);
   }
-  function renderThinkingWorklog(msg, sm, parsed, details, trans, seg={}, index) {
+  function renderThinkingWorklog(msg, sm, parsed, details, trans, seg={}, index, view = mainMessageView) {
     const trace = seg.items || thinkingTraceItems(sm), segIdx=seg.segIndex??0, tools = msg.tool_events || [];
-    const bodyState = streamBodyState(msg, sm, parsed.content, index ?? state.messages.indexOf(msg));
+    const bodyState = streamBodyState(msg, sm, parsed.content, index ?? view.messages.indexOf(msg));
     const { events } = splitTraceTools(tools), roots = msg.subagent_runs?.filter(run => !run.parent_run_id) || [];
     const rootOrder = new Map(roots.map((run, idx) => [String(run.id), idx + 1]));
     // 工具事件按 ID 建索引，长轨迹逐项查找由 O(N²) 降为 O(N)。
@@ -1558,9 +1614,9 @@
     const ids = toolRunIds(tools, roots), referenced = new Set();
     // 工具归属以整轮轨迹为准，尾段补漏时不能再追加已由前段渲染的工具。
     const fullTrace = segmentTraceItems(sm); const allReferenced = new Set(fullTrace.filter(item => item.kind === "tool").map(item => String(item.tool_id)));
-    const scope = `${state.activePcSessionId || state.activeThreadId}_${msg.id}`;
-    const context={msg,scope,roots,runs:msg.subagent_runs};
-    const pending = (seg.final ?? true) ? inlinePendingQuestionForMessage(msg, index) : null;
+    const scope = `${view.traceScope}_${msg.id}`;
+    const context={msg,scope,roots,runs:msg.subagent_runs,view};
+    const pending = (seg.final ?? true) ? inlinePendingQuestionForMessage(msg, index, view) : null;
     const traceQuestionItems = fullTrace.filter(item => item?.kind === 'question');
     const isDuplicateQuestionTool = tool => traceQuestionItems.some(item => questionTraceCoversTool(item, tool));
     // 待回答卡片锚点优先级：原生提问条目 / 当前工具 / 紧邻说明之后 / 活跃提问工具 / 思考框末尾。
@@ -1588,7 +1644,7 @@
       }
     }
     let pendingPlaced = false;
-    const pendingHtml = pending ? renderPendingQuestionCardHtml(pending, msg) : '';
+    const pendingHtml = pending ? renderPendingQuestionCardHtml(pending, msg, view) : '';
     const renderPendingRow = () => {
       if (!pendingHtml || pendingPlaced) return '';
       pendingPlaced = true;
@@ -1604,24 +1660,25 @@
       emittedBatchKeys.add(key);
       const firstOrder = rootOrder.get(String(batch.runs?.[0]?.id));
       const batchIndex = firstOrder ? Math.max(0, firstOrder - 1) : 0;
-      return `<div class="worklog-step is-subagent-seg" data-worklog-kind="subagent">${renderSubagentBatch(batch.runs, scope, batchIndex, rootOrder, msg)}</div>`;
+      return `<div class="worklog-step is-subagent-seg" data-worklog-kind="subagent">${renderSubagentBatch(batch.runs, scope, batchIndex, rootOrder, msg, view)}</div>`;
     }).join('');
     const rows = [];
     const pushRow = html => { if (html) rows.push(html); };
     // 无结构化轨迹的老消息先渲染思考正文，再在其后衔接待回答卡片/子代理等内联条目。
     if (!fullTrace.length && String(parsed.thinking || '').trim()) {
-      pushRow(`<div class="worklog-think-prose trace-content md-prose">${worklogRenderMd(parsed.thinking, segIdx ? `think_${msg.id}_${segIdx}` : `think_${msg.id}`, msg.status === 'streaming')}</div>`);
+      pushRow(`<div class="worklog-think-prose trace-content md-prose">${worklogRenderMd(parsed.thinking, segIdx ? `think_${msg.id}_${segIdx}` : `think_${msg.id}`, msg.status === 'streaming', view)}</div>`);
     }
     for (let itemIndex = 0; itemIndex <= trace.length; itemIndex++) {
       pushRow(emitBatches(itemIndex));
       if (itemIndex >= trace.length) break;
       const item = trace[itemIndex];
       if (item.kind === 'thinking') {
-        pushRow(`<section class="worklog-step is-thinking-seg" data-worklog-kind="thinking"><div class="worklog-think-prose md-prose">${worklogRenderMd(String(item.text || ''), `think_${msg.id}_${segIdx}_${itemIndex}`, msg.status === 'streaming')}</div></section>`);
+        pushRow(`<section class="worklog-step is-thinking-seg" data-worklog-kind="thinking"><div class="worklog-think-prose md-prose">${worklogRenderMd(String(item.text || ''), `think_${msg.id}_${segIdx}_${itemIndex}`, msg.status === 'streaming', view)}</div></section>`);
         continue;
       }
       if (item.kind === 'commentary') {
-        pushRow(renderWorklogCommentaryRow(String(item.text || ''), `comm_${msg.id}_${segIdx}_${itemIndex}`, false, false));
+        // 轨迹内汇报在流式期间仍可能被追加（如 Codex 按 item 续写），与思考段一样走流式尾段渲染，半截链接不会先撑高再回缩。
+        pushRow(renderWorklogCommentaryRow(String(item.text || ''), `comm_${msg.id}_${segIdx}_${itemIndex}`, msg.status === 'streaming', false, view));
         if (placement.kind === 'after-commentary' && String(item.id ?? '') === placement.value) pushRow(renderPendingRow());
         continue;
       }
@@ -1635,7 +1692,7 @@
       }
       if (item.kind !== 'tool') continue;
       const event = eventsById.get(String(item.tool_id));
-      if (!event) continue;
+      if (!event || referenced.has(event.tool.id)) continue;
       referenced.add(event.tool.id);
       if (pending && placement.kind === 'tool' && placement.value === String(event.tool.id)) {
         pushRow(renderPendingRow());
@@ -1651,7 +1708,7 @@
     }
     // provisional 与归档 commentary 共用模板和稳定 cache key；放在尾段补漏工具之前，归档时原位转正。
     if ((seg.final ?? true) && bodyState.provisionalBody) {
-      pushRow(renderWorklogCommentaryRow(bodyState.provisionalBody, `comm_${msg.id}_${segIdx}_${trace.length}`, msg.status === 'streaming', true));
+      pushRow(renderWorklogCommentaryRow(bodyState.provisionalBody, `comm_${msg.id}_${segIdx}_${trace.length}`, msg.status === 'streaming', true, view));
     }
     // 尾段补漏：提问类工具始终以卡片归档；普通未引用工具仅在存在结构化轨迹时补齐。
     if (seg.final ?? true) for (const event of events) {
@@ -1681,13 +1738,13 @@
       ? `<header class="think-toolbar"><button type="button" class="think-translate-link" data-translate-think="${escapeHtml(msg.id)}">${trans?.text ? (trans.show ? '收起译文' : '显示中文译文') : '译为中文对照'}</button></header>` : '';
     if(!body&&!toolbar&&!(trans?.text&&trans.show))return '';
     // 统一折叠内容容器，点击展开动画与样式过渡均作用于整块面板。
-    return `<div class="worklog-panel">${toolbar}<div class="worklog-body">${body}</div>${trans?.text && trans.show ? `<div class="think-translation-box md-prose">${worklogRenderMd(trans.text, `think_zh_${msg.id}_${segIdx}`)}</div>` : ''}</div>`;
+    return `<div class="worklog-panel">${toolbar}<div class="worklog-body">${body}</div>${trans?.text && trans.show ? `<div class="think-translation-box md-prose">${worklogRenderMd(trans.text, `think_zh_${msg.id}_${segIdx}`, false, view)}</div>` : ''}</div>`;
   }
-  function renderThinkingCompactFeed(msg, sm, details, seg={}, index) {
+  function renderThinkingCompactFeed(msg, sm, details, seg={}, index, view = mainMessageView) {
     const trace = seg.items || thinkingTraceItems(sm), mode = getThinkingDisplayMode(), segIdx=seg.segIndex??0;
-    const traceKey=worklogTraceScope(msg,segIdx),userOpened=state.traceOpenOverrides.get(traceKey)===true;
+    const traceKey=worklogTraceScope(msg,segIdx,view),userOpened=view.traceOpenOverrides.get(traceKey)===true;
     const parsed=extractInlineThink(msg.content,msg.thinking);
-    const bodyState=streamBodyState(msg,sm,parsed.content,index??state.messages.indexOf(msg));
+    const bodyState=streamBodyState(msg,sm,parsed.content,index??view.messages.indexOf(msg));
     const hasThinking=Boolean(parsed.thinking||trace.some(item=>item.kind==='thinking')||
       (msg.trace_deferred&&(msg.has_thinking||positive(msg.thinking_chars)||positive(sm?.thinking_segments))));
     let hasPhaseTrigger=false;
@@ -1695,9 +1752,10 @@
     const rootOrder = new Map(roots.map((run, idx) => [String(run.id), idx + 1]));
     // 整轮已归属工具集用于尾段补漏；各段只渲染自己的工具，避免插话后重复追加前段工具。
     const fullTrace = thinkingTraceItems(sm); const allReferenced = new Set(fullTrace.filter(item => item.kind === "tool").map(item => String(item.tool_id)));
-    const scope = `${state.activePcSessionId || state.activeThreadId}_${msg.id}`;
-    const context={msg,scope,roots,runs:msg.subagent_runs};
+    const scope = `${view.traceScope}_${msg.id}`;
+    const context={msg,scope,roots,runs:msg.subagent_runs,view};
     const eventsById = new Map(splitTraceTools(msg.tool_events || []).events.map(entry => [String(entry.tool.id), entry]));
+    const renderedToolIds = new Set();
     const traceQuestionItems = segmentTraceItems(sm).filter(item => item?.kind === 'question');
     const isDuplicateQuestionTool = tool => traceQuestionItems.some(item => questionTraceCoversTool(item, tool));
     const rows = [];
@@ -1712,7 +1770,7 @@
       emittedBatchKeys.add(key);
       const firstOrder = rootOrder.get(String(batch.runs?.[0]?.id));
       const batchIndex = firstOrder ? Math.max(0, firstOrder - 1) : 0;
-      push(`<div class="worklog-compact-item is-subagent-seg">${renderSubagentBatch(batch.runs, scope, batchIndex, rootOrder, msg)}</div>`);
+      push(`<div class="worklog-compact-item is-subagent-seg">${renderSubagentBatch(batch.runs, scope, batchIndex, rootOrder, msg, view)}</div>`);
     });
     for (let itemIndex = 0; itemIndex <= trace.length; itemIndex++) {
       emitBatches(itemIndex);
@@ -1724,8 +1782,14 @@
         push(`<div class="worklog-compact-item is-question-seg">${renderAnsweredQuestionCardHtml(item, msg)}</div>`);
       } else if (item.kind === 'tool') {
         const event = eventsById.get(String(item.tool_id));
+        if (!event) continue;
+        const toolId = String(event.tool.id);
+        if (renderedToolIds.has(toolId)) continue;
         if (event && (mode === 'hidden' || event.tool.status === 'running' || isQuestionToolEvent(event.tool))) {
-          if (!isQuestionToolEvent(event.tool) || !isDuplicateQuestionTool(event.tool)) push(`<div class="worklog-compact-item is-tool-seg">${renderToolStep(event, details, ids[event.index], context)}</div>`);
+          if (!isQuestionToolEvent(event.tool) || !isDuplicateQuestionTool(event.tool)) {
+            renderedToolIds.add(toolId);
+            push(`<div class="worklog-compact-item is-tool-seg">${renderToolStep(event, details, ids[event.index], context)}</div>`);
+          }
         }
       }
     }
@@ -1736,16 +1800,18 @@
     const segReferenced=new Set(trace.filter(item=>item.kind==='tool').map(item=>String(item.tool_id)));
     for (const event of splitTraceTools(msg.tool_events || []).events) {
       const toolId=String(event.tool.id);
+      if (renderedToolIds.has(toolId)) continue;
       // 当前段仅渲染本段工具；只有尾段可补整轮均未引用的孤儿工具。
       if (!segReferenced.has(toolId) && !((seg.final??true) && !allReferenced.has(toolId))) continue;
       if (segReferenced.has(toolId)) continue;
       if (mode !== 'hidden' && event.tool.status !== 'running' && !isQuestionToolEvent(event.tool)) continue;
       if (isQuestionToolEvent(event.tool) && isDuplicateQuestionTool(event.tool)) continue;
+      renderedToolIds.add(toolId);
       push(`<div class="worklog-compact-item is-tool-seg">${renderToolStep(event, details, ids[event.index], context)}</div>`);
     }
     // 老消息没有交错轨迹时，也保留一行实时阶段状态，避免紧凑模式只剩空白。
     if (!rows.length && msg.status === 'streaming') {
-      const phaseSummary=thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index});
+      const phaseSummary=thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index},view,true);
       if(mode==='hidden'&&!userOpened){
         rows.push(`<button type="button" class="worklog-compact-item is-phase is-think-trigger" data-open-trace-key="${escapeHtml(traceKey)}" role="button" tabindex="0" aria-label="查看思考过程">${phaseSummary}</button>`);
         hasPhaseTrigger=true;
@@ -1761,23 +1827,22 @@
     if (!rows.length) return mode==='hidden'?'<div class="worklog-compact-feed" data-worklog-compact="1"></div>':'';
     return `<div class="worklog-compact-feed" data-worklog-compact="1">${rows.join('')}</div>`;
   }
-  function shouldAutoTranslateOpen(msg, scope) {
-    const keys=[`${scope}:think`,...Array.from(state.traceOpenOverrides.keys()).filter(key=>new RegExp(`^${scope.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}:think_\\d+$`).test(key))];
-    const explicit=keys.map(key=>state.traceOpenOverrides.get(key)).find(value=>value!==undefined);
-    const index=state.messages.indexOf(msg),sm=ensureStageMetrics(msg);
-    const open = explicit ?? thinkingOpenForMode(msg, sm, promotedStreamBody(msg, sm, extractInlineThink(msg.content, msg.thinking).content, index));
+  function shouldAutoTranslateOpen(msg, scope, view = mainMessageView, thinkingContext = null) {
+    const keys=[`${scope}:think`,...Array.from(view.traceOpenOverrides.keys()).filter(key=>new RegExp(`^${scope.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}:think_\\d+$`).test(key))];
+    const explicit=keys.map(key=>view.traceOpenOverrides.get(key)).find(value=>value!==undefined);
+    const open = explicit ?? (thinkingContext?.states?.get(0)?.open ?? getThinkingDisplayMode() === 'expanded');
     return msg.status === 'done' && open;
   }
-  function hasExplicitOpenTrace(msg){
-    const scope=`${state.activePcSessionId||state.activeThreadId}_${msg.id}:`;
-    for(const [key,value] of state.traceOpenOverrides)if(value===true&&key.startsWith(scope)&&/^(think(?:_\d+)?|tools|stages|report|timeline_exec)$/.test(key.slice(scope.length)))return true;
+  function hasExplicitOpenTrace(msg, view = mainMessageView){
+    const scope=`${view.traceScope}_${msg.id}:`;
+    for(const [key,value] of view.traceOpenOverrides)if(value===true&&key.startsWith(scope)&&/^(think(?:_\d+)?|tools|stages|report|timeline_exec)$/.test(key.slice(scope.length)))return true;
     return false;
   }
-  function shouldReadDeferredTrace(msg, index) {
+  function shouldReadDeferredTrace(msg, index, view = mainMessageView) {
     // 每条历史消息最多预取一次；显式展开不受末尾三条限制，避免加载态卡死。
-    if(msg._traceReadRequested)return false;
-    const explicit=hasExplicitOpenTrace(msg),expanded=getThinkingDisplayMode()==='expanded';
-    return Boolean((msg.trace_deferred&&((expanded&&index>=state.messages.length-3)||explicit))||
+    if(typeof view.readTrace!=='function'||msg._traceReadRequested)return false;
+    const explicit=hasExplicitOpenTrace(msg,view),expanded=getThinkingDisplayMode()==='expanded';
+    return Boolean((msg.trace_deferred&&((expanded&&index>=view.messages.length-3)||explicit))||
       (msg._traceNeedsFullUpgrade&&(expanded||explicit)));
   }
 
@@ -1796,19 +1861,20 @@
     if (startMs !== null && positive(run?.duration_ms) > 0) return startMs + positive(run.duration_ms);
     return startMs;
   }
-  function worklogTraceScope(msg,segIndex=0){
-    return `${state.activePcSessionId || state.activeThreadId}_${msg.id}:think${segIndex?`_${segIndex}`:''}`;
+  function worklogTraceScope(msg,segIndex=0,view=mainMessageView){
+    return `${view.traceScope}_${msg.id}:think${segIndex?`_${segIndex}`:''}`;
   }
   function instructionTimestamp(inst,msg){
     if(Number.isFinite(inst?.ts_ms))return Math.max(0,inst.ts_ms);
     if(inst?.created_at!=null&&msg?.created_at!=null)return Math.max(0,(Number(inst.created_at)-Number(msg.created_at))*1000);
     return null;
   }
-  function buildTurnSegments(msg, sm, parsed) {
+  function buildTurnSegments(msg, sm, parsed, view = mainMessageView) {
     const traceItems=segmentTraceItems(sm), instructions=Array.isArray(msg.instructions)?msg.instructions:[];
     const roots = Array.isArray(msg.subagent_runs) ? msg.subagent_runs.filter(run => !run.parent_run_id) : [];
-    const msgIndex = Array.isArray(state.messages) ? state.messages.indexOf(msg) : -1;
-    const hasPendingForMsg = Boolean(inlinePendingQuestionForMessage(msg, msgIndex));
+    const msgIndex = Array.isArray(view.messages) ? view.messages.indexOf(msg) : -1;
+    const anchorPrefix = view === mainMessageView ? '' : `${view.traceScope}\0`;
+    const hasPendingForMsg = Boolean(inlinePendingQuestionForMessage(msg, msgIndex, view));
     const hasQuestionTools = (msg.tool_events || []).some(item => isQuestionToolEvent(item?.tool || item));
     const hasAnsweredInline = inlineAnsweredQuestionItems(msg).length > 0;
     const consumed=new Set(), boundaries=new Map(), subagentBoundaries=new Map();
@@ -1833,7 +1899,7 @@
         const timed=traceItems.findIndex(item=>Number.isFinite(item.ts_ms)&&item.ts_ms>ts);
         at(timed<0?traceItems.length:timed,inst);
       }else if(msg.status==='streaming'){
-        const anchorKey=`${msg.id}:${inst.id}`;
+        const anchorKey=`${anchorPrefix}${msg.id}:${inst.id}`;
         if(!steerTraceAnchors.has(anchorKey))steerTraceAnchors.set(anchorKey,traceItems.length);
         at(Math.min(traceItems.length,steerTraceAnchors.get(anchorKey)),inst);
       }else{
@@ -1898,7 +1964,7 @@
           idx=advanceContiguousSubTools(idx);
           atSubagent(idx,[run]);
         }else if(msg.status==='streaming'){
-          const anchorKey=`${msg.id}:sa:${run.id}`;
+          const anchorKey=`${anchorPrefix}${msg.id}:sa:${run.id}`;
           if(!subagentTraceAnchors.has(anchorKey))subagentTraceAnchors.set(anchorKey,traceItems.length);
           atSubagent(Math.min(traceItems.length,subagentTraceAnchors.get(anchorKey)),[run]);
         }else{
@@ -1970,90 +2036,6 @@
     worklogs.forEach((seg,index)=>{seg.final=index===worklogs.length-1;seg.segIndex=index;});
     return segments;
   }
-  function cancelThinkingAutoFold(det) {
-    if (!det) return;
-    if (det._autoFoldTimer) clearTimeout(det._autoFoldTimer);
-    det._autoFoldTimer = 0;
-    stopAutoFoldScrollFollow(det);
-    det.classList?.remove?.('is-auto-folding');
-    // 手动接管或规则刷新时彻底清除动画中间态，避免 maxHeight:0 锁死正文。
-    const panel = det.querySelector?.(':scope > .worklog-panel');
-    if (panel?.style) panel.style.maxHeight = '';
-  }
-  // 从实际像素高度收起，兼容不支持 interpolate-size 的 Safari / iOS WebKit。
-  function stopAutoFoldScrollFollow(det) {
-    if (!det?._autoFoldScrollRaf) return;
-    cancelAnimationFrame(det._autoFoldScrollRaf);
-    det._autoFoldScrollRaf = 0;
-  }
-  // 折叠高度每帧减少时同步扣除 scrollTop，避免浏览器先把旧 scrollTop 截断、下一帧再补底。
-  function startAutoFoldScrollFollow(det) {
-    if (!det || typeof requestAnimationFrame !== 'function') return;
-    stopAutoFoldScrollFollow(det);
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    programmaticScrollUntil = Math.max(programmaticScrollUntil, now + 260);
-    const step = () => {
-      det._autoFoldScrollRaf = 0;
-      if (!det.isConnected || !det._autoFoldTimer) return;
-      if (follow && !scrollPositioning) commitScrollBottomNow();
-      det._autoFoldScrollRaf = requestAnimationFrame(step);
-    };
-    step();
-  }
-  function startThinkingAutoFold(det, msg, sm, parsed, seg, traceKey, savedVisibleHeight = 0) {
-    if (!det?.querySelector) return;
-    // 待回答提问期间严禁自动折叠，回答完成后恢复常规折叠节奏。
-    if (inlinePendingQuestionForMessage(msg)) return;
-    // 高频增量到达时冻结已启动的 190ms 过渡，不能取消计时器后从新高度反复重启。
-    if (det.classList?.contains?.('is-auto-folding') && det._autoFoldTimer) return;
-    flattenStreamTokens(det);
-    cancelThinkingAutoFold(det);
-    const panel = det.querySelector(':scope > .worklog-panel');
-    const msgIndex = state.messages.indexOf(msg);
-    const shouldClose = () => inlinePendingQuestionForMessage(msg) ? false : (state.traceOpenOverrides.get(traceKey) ??
-      ((seg.closedBySteer || seg.closedBySubagent) ? getThinkingDisplayMode() === 'expanded' :
-        thinkingOpenForMode(msg, sm, promotedStreamBody(msg, sm, parsed.content, msgIndex))));
-    if (!panel || shouldClose() || motionReduced() || document.hidden) return;
-    // 整卡 pendingFold 会在面板移出限高视窗前传入可见高度；局部刷新则就地测量。
-    const measuredH = Math.round(panel.getBoundingClientRect?.().height || 0);
-    const startH = Number.isFinite(savedVisibleHeight) && savedVisibleHeight > 0 ? savedVisibleHeight : measuredH;
-    const fromH = startH > 0 ? Math.min(panel.scrollHeight, startH) : panel.scrollHeight;
-    panel.style.maxHeight = `${fromH}px`;
-    void panel.offsetHeight;
-    det.classList.add('is-auto-folding');
-    panel.style.maxHeight = '0px';
-    det._autoFoldTimer = setTimeout(() => {
-      det._autoFoldTimer = 0;
-      // 到期时基于 state.messages 中的最新对象重算阶段与规则，旧闭包不得误关已回切的思考/工具帧。
-      const currentMsg = (state.messages || []).find(item => String(item.id) === String(msg.id)) || msg;
-      const currentIndex = state.messages.indexOf(currentMsg);
-      const latestSm = ensureStageMetrics(currentMsg), latestParsed = extractInlineThink(currentMsg.content, currentMsg.thinking);
-      const latestWorklogs = buildTurnSegments(currentMsg, latestSm, latestParsed).filter(item => item.type === 'worklog');
-      const latestSeg = latestWorklogs[seg.segIndex] || latestWorklogs.at(-1) || seg;
-      const latestBody = promotedStreamBody(currentMsg, latestSm, latestParsed.content, currentIndex);
-      const declaredPhase = currentMsg._livePhase || latestSm.current_phase;
-      const phase = liveThinkingPhase(currentMsg, latestSm, latestBody);
-      const latestShouldClose = inlinePendingQuestionForMessage(currentMsg, currentIndex) ? false : (state.traceOpenOverrides.get(traceKey) ??
-        ((latestSeg.closedBySteer || latestSeg.closedBySubagent) ? getThinkingDisplayMode() === 'expanded' :
-          thinkingOpenForMode(currentMsg, latestSm, latestBody)));
-      if (det.isConnected === false || latestShouldClose || (currentMsg.status === 'streaming' &&
-        (['thinking', 'tools'].includes(declaredPhase) || ['thinking', 'tools'].includes(phase)))) {
-        cancelThinkingAutoFold(det);
-        return;
-      }
-      det.classList.remove('is-auto-folding');
-      det.open = false;
-      det.removeAttribute('open');
-      panel.style.maxHeight = '';
-      panel.remove();
-      stopAutoFoldScrollFollow(det);
-      programmaticScrollUntil = Math.max(programmaticScrollUntil, (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 80);
-      // 终态与折叠完成在同一任务内落底；rAF 仅作后续异步高度的轻量保底。
-      if (follow) commitScrollBottomNow();
-      if (follow && typeof scheduleFollowScrollBottom === 'function') scheduleFollowScrollBottom();
-    }, 200);
-    startAutoFoldScrollFollow(det);
-  }
   function animateTracePanel(det) {
     const panel = det?.querySelector?.('.worklog-panel, .worklog-plan-list');
     if (panel?.classList?.add && !motionReduced() && !document.hidden) markMotionClass(panel, 'mc-fold-open');
@@ -2075,15 +2057,11 @@
       feed.append(button);
     }
   }
-  function toggleTraceItemDom(det,msg,index,tkey,opening){
-    // 待回答提问期间也允许用户手动收起思考框，并记住本次选择避免刷新弹回。
-    const wasPending=!opening&&Boolean(inlinePendingQuestionForMessage(msg,index));
-    if(wasPending){
-      cancelThinkingAutoFold(det);
-      if(tkey)setBoundedMap(state.traceOpenOverrides,tkey,false,300);
+  function toggleTraceItemDom(det,msg,index,tkey,opening,view=mainMessageView){
+    if(tkey&&det.classList?.contains?.('codex-worklog')){
+      thinkingFoldControllerFor(view).noteUserToggle(tkey,opening);
+      setBoundedMap(view.traceOpenOverrides,tkey,opening,300);
     }
-    // 手动操作立即接管自动收拢，用户展开不再被旧定时器关回。
-    cancelThinkingAutoFold(det);
     syncHiddenThinkingTriggers(det,msg,index,tkey,opening);
     if(!opening)flattenStreamTokens(det);
     // Node 轻量沙箱没有真实子树能力，保留 updateCard 回退，避免把占位元素误判为浏览器 DOM。
@@ -2095,14 +2073,13 @@
     if(det.classList?.contains('codex-steps-worklog')||det.classList?.contains('codex-subagent-group')){
       det.open=opening;
       if(opening){det.setAttribute?.('open','');animateTracePanel(det);}else det.removeAttribute?.('open');
-      if(wasPending){try{window.TailAIInteractiveQuestions?.refreshLocator?.();}catch(_){}}
       return true;
     }
     // 收起只翻开关，完整保留已渲染子树，二次展开不再计算任何 Markdown。
-    if(!opening){det.open=false;det.removeAttribute?.('open');if(wasPending){try{window.TailAIInteractiveQuestions?.refreshLocator?.();}catch(_){}}return true;}
+    if(!opening){det.open=false;det.removeAttribute?.('open');return true;}
     const match=/:think(?:_(\d+))?$/.exec(tkey);
     if(!det.classList?.contains('codex-worklog')||!match||!msg)return false;
-    const trans=state.thinkTranslations.get(thinkTranslationKey(msg)),transSig=trans?JSON.stringify(trans):'';
+    const trans=state.thinkTranslations.get(thinkTranslationKey(msg,view)),transSig=trans?JSON.stringify(trans):'';
     if(!msg.trace_deferred&&det._renderedMsg===msg&&det._renderedTransSig===transSig&&
       det._renderedUpgrade===Boolean(msg._traceNeedsFullUpgrade)&&det.querySelector('.worklog-body')){
       det.open=true;det.setAttribute?.('open','');animateTracePanel(det);return true;
@@ -2110,55 +2087,148 @@
     if(typeof document?.createElement!=='function')return false;
     const sm=ensureStageMetrics(msg),parsed=extractInlineThink(msg.content,msg.thinking);
     const segIndex=match[1]?Number(match[1]):0;
-    const worklogs=buildTurnSegments(msg,sm,parsed).filter(item=>item.type==='worklog');
+    const worklogs=buildTurnSegments(msg,sm,parsed,view).filter(item=>item.type==='worklog');
     const seg=worklogs[segIndex]||worklogs.at(-1)||worklogs[0];
     if(!seg)return false;
-    const scope=`${state.activePcSessionId||state.activeThreadId}_${msg.id}`;
+    const scope=`${view.traceScope}_${msg.id}`;
     const details=(id,cls,sumText,inside,auto=false)=>{
-      const key=`${scope}:${id}`,open=state.traceOpenOverrides.get(key)??auto;
+      const key=`${scope}:${id}`,open=view.traceOpenOverrides.get(key)??auto;
       const deferred=msg.trace_deferred&&['think','tools','stages','report','timeline_exec'].includes(id);
       const content=open&&deferred?'<div role="status">正在读取明细…</div>':typeof inside==='function'?(open?inside():''):inside;
       return `<details class="trace-item ${cls}" data-trace-key="${escapeHtml(key)}" ${open?'open':''}><summary><span class="trace-caret" aria-hidden="true">▸</span>${sumText}</summary>${content}</details>`;
     };
-    const pendingForMsg=inlinePendingQuestionForMessage(msg,index);
-    const deferredPendingHtml=pendingForMsg?`<div role="status">正在读取明细…</div>${renderThinkingWorklog(msg,sm,parsed,details,trans,seg,index)}`:'<div role="status">正在读取明细…</div>';
-    const bodyHtml=msg.trace_deferred?deferredPendingHtml:renderThinkingWorklog(msg,sm,parsed,details,trans,seg,index);
-    // 摘要只做轻量同步，正文以片段原子替换；绝不重跑整卡 renderCard。
-    const summaryHtml=`<span class="worklog-sum-label">${thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index})}</span><span class="trace-caret" aria-hidden="true">›</span>`;
-    if(summary._sumHtml!==summaryHtml&&typeof summary.innerHTML!=='undefined'){summary.innerHTML=summaryHtml;summary._sumHtml=summaryHtml;}
+    const pendingForMsg=inlinePendingQuestionForMessage(msg,index,view);
+    const deferredPendingHtml=pendingForMsg?`<div role="status">正在读取明细…</div>${renderThinkingWorklog(msg,sm,parsed,details,trans,seg,index,view)}`:'<div role="status">正在读取明细…</div>';
+    const bodyHtml=msg.trace_deferred?deferredPendingHtml:renderThinkingWorklog(msg,sm,parsed,details,trans,seg,index,view);
     const template=document.createElement('template');template.innerHTML=bodyHtml;
-    if(det.replaceChildren){det.replaceChildren(summary,...template.content.childNodes);}
-    else{
-      while(det.childNodes.length>1)det.lastChild.remove();
-      det.insertAdjacentHTML('beforeend',bodyHtml);
-    }
+    const summaryNode=det.querySelector(':scope > summary');
+    const label=summaryNode?.querySelector(':scope > .worklog-sum-label');
+    if(label)syncThinkingSummaryText(label,thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index},view));
+    const timer=summaryNode?.querySelector(':scope > .worklog-sum-timer');
+    if(timer)syncThinkingSummaryTimer(timer,msg,sm,seg);
+    // 只替换正文子树，摘要及其计时槽始终保持原节点身份。
+    for(const child of [...det.childNodes])if(child!==summaryNode)child.remove();
+    det.append(template.content);
     det.open=true;det.setAttribute?.('open','');
     animateTracePanel(det);
     det._renderedMsg=msg;det._renderedTransSig=transSig;det._renderedUpgrade=Boolean(msg._traceNeedsFullUpgrade);
     enhanceRichContent(det);return true;
   }
-  function renderMessageAttachments(attachments) {
+  function isMessageVideoAttachment(file) {
+    return Boolean(file?.is_video) || /^video\//i.test(file?.mime || '') || /\.(mp4|mov|webm|m4v|mkv|3gp|avi|ogv)$/i.test(file?.name || file?.rel_path || '');
+  }
+  function renderMessageAttachments(attachments, view = mainMessageView) {
     return (attachments||[]).map(file => {
-      const rawSrc = file.preview || `/api/threads/${encodeURIComponent(state.activeThreadId)}/uploads/${String(file.rel_path).split('/').map(encodeURIComponent).join('/')}`;
+      const name = String(file.name || file.rel_path || '附件').split(/[\\/]/).pop() || '附件';
+      const rawSrc = file.preview || (file.rel_path ? `/api/threads/${encodeURIComponent(view.threadId)}/uploads/${String(file.rel_path).split('/').map(encodeURIComponent).join('/')}` : '');
+      // 优先复用上传模块的 File 判定；历史/只读附件再按 MIME、扩展名等元数据兜底。
+      const isVideo = (typeof isVideoAttachment === 'function' && isVideoAttachment(file)) || isMessageVideoAttachment(file);
+      if (isVideo && rawSrc) {
+        const size = Number(file.size);
+        const hasSize = file.size != null && file.size !== '' && Number.isFinite(size) && size >= 0;
+        const sizeText = hasSize ? `<span class="attach-video-size">${escapeHtml(fmtBytes(size))}</span>` : '';
+        const safeName = escapeHtml(name), safeSrc = escapeHtml(rawSrc);
+        return `<div class="attach-video-card"><video class="attach-video-player" controls playsinline preload="metadata" src="${safeSrc}" aria-label="视频附件：${safeName}"></video><div class="attach-video-meta"><svg class="attach-video-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="m10 9 5 3-5 3Z"></path></svg><span class="attach-video-name" title="${safeName}">${safeName}</span>${sizeText}<a class="attach-video-download" href="${safeSrc}" download="${safeName}" title="下载 ${safeName}" aria-label="下载 ${safeName}">下载</a></div></div>`;
+      }
       // 上传附件缩略图默认 480 宽，按钮上保留高清与原图地址供灯箱升清；data: 预览图保持原样。
       const thumbSrc = file.preview ? rawSrc : (typeof withImageWidth === 'function' ? withImageWidth(rawSrc, 480) : rawSrc);
       const hdSrc = file.preview ? '' : (typeof withImageWidth === 'function' ? withImageWidth(rawSrc, 1600) : '');
       const extra = (!file.preview && thumbSrc !== rawSrc) ? ` data-full-src="${escapeHtml(rawSrc)}" data-hd-src="${escapeHtml(hdSrc)}"` : '';
-      return file.is_image ? `<button type="button" class="thumb" data-img-label="${escapeHtml(file.name)}"${extra} data-preview><img src="${escapeHtml(thumbSrc)}" alt="${escapeHtml(file.name)}" loading="lazy" decoding="async"></button>` : `<span class="file-chip"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:4px"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>${escapeHtml(file.name)}</span>`;
+      return file.is_image ? `<button type="button" class="thumb" data-img-label="${escapeHtml(name)}"${extra} data-preview><img src="${escapeHtml(thumbSrc)}" alt="${escapeHtml(name)}" loading="lazy" decoding="async"></button>` : `<span class="file-chip" title="${escapeHtml(name)}"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:4px"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span class="file-chip-name">${escapeHtml(name)}</span></span>`;
     }).join('');
   }
-  function renderSteerBubble(inst, msg, recoverable = true) {
+  function renderSteerBubble(inst, msg, recoverable = true, view = mainMessageView) {
     const status=inst.status||'accepted';
     const statusLabel=status==='waiting'?'等待接收…':status==='accepted'?'已插入本轮':`发送失败${inst.error?' · '+escapeHtml(inst.error):''}`;
-    const attHtml=renderMessageAttachments(inst.attachments);
-    const recoverBtn=status==='failed'&&recoverable?`<button class="soft-btn" type="button" data-recover-input="${escapeHtml(inst.id)}" data-turn="${Number(msg.id)}">取回文本</button>`:'';
+    const attHtml=renderMessageAttachments(inst.attachments,view);
+    const recoverBtn=status==='failed'&&recoverable&&view.capabilities.recover?`<button class="soft-btn" type="button" data-recover-input="${escapeHtml(inst.id)}" data-turn="${Number(msg.id)}">取回文本</button>`:'';
     return `<div class="turn-user turn-steer-user" data-steer-id="${escapeHtml(inst.id)}" data-steer-status="${escapeHtml(status)}"><div class="user-col"><div class="user-pill">${inst.text?displayUserBody(inst.text):''}${attHtml?`<div class="attach-grid">${attHtml}</div>`:''}</div><div class="user-actions steer-meta">${inst.created_at?`<time class="msg-time mono" title="${fmtFullTime(inst.created_at)}">${fmtMsgTime(inst.created_at)}</time>`:''}<span class="steer-status is-${escapeHtml(status)}">${statusLabel}</span>${recoverBtn}</div></div></div>`;
   }
   const cards = new Map();
+  const STREAM_RENDER_INTERVAL_MS=50,pendingTurns=new Map();
+  const MESSAGE_VIEW_CAPABILITY_DEFAULTS=Object.freeze({fork:false,regen:false,edit:false,approve:false,resume:false,quote:false,copy:false,learn:false,recover:false,bypassLock:false,stop:false,switchAccount:false,auth:false,usage:false,model:false,locateQuestions:false});
+  const messageViews=new Set(),messageViewContainers=new WeakMap();
+  let messageViewSequence=0;
+  const messageViewOption=value=>typeof value==='function'?value():value;
+  function registerMessageView(view){
+    messageViews.add(view);
+    return view;
+  }
+  function unregisterMessageView(view){
+    messageViews.delete(view);
+  }
+  function messageViewForThread(threadId){
+    if(threadId==null||threadId==='')return null;
+    if(!state.activePcSessionId&&String(state.activeThreadId)===String(threadId))return mainMessageView;
+    for(const view of messageViews){
+      if(view===mainMessageView||view.sessionId)continue;
+      if(String(view.threadId||view.thread?.id||'')===String(threadId))return view;
+    }
+    return null;
+  }
+  function messageViewForNode(node){
+    for(let current=node;current;current=current.parentElement||current.parentNode){
+      const registered=messageViewContainers.get(current);
+      if(registered){
+        if(messageViews.has(registered)&&registered.container===current)return registered;
+        messageViewContainers.delete(current);
+      }
+      for(const view of messageViews)if(view.container===current){
+        messageViewContainers.set(current,view);
+        return view;
+      }
+    }
+    return mainMessageView;
+  }
+  function createMessageView(opts={}){
+    const viewId=opts.viewId||`message-view-${++messageViewSequence}`;
+    const hasTraceOpenOverrides=Object.hasOwn(opts,'traceOpenOverrides');
+    const defaultTraceOpenOverrides=new Map(),defaultMessages=[],defaultExits=[];
+    const view={
+      viewId,
+      get messages(){return messageViewOption(opts.messages)||defaultMessages;},
+      get thread(){return messageViewOption(opts.thread)||null;},
+      get threadId(){return Object.hasOwn(opts,'threadId')?messageViewOption(opts.threadId):messageViewOption(opts.thread)?.id??null;},
+      get sessionId(){return Object.hasOwn(opts,'sessionId')?messageViewOption(opts.sessionId):null;},
+      get traceScope(){return Object.hasOwn(opts,'traceScope')?messageViewOption(opts.traceScope):`${this.sessionId||this.threadId}`;},
+      get cacheScope(){return Object.hasOwn(opts,'cacheScope')?messageViewOption(opts.cacheScope):(this.traceScope||'');},
+      cards:opts.cards||new Map(),
+      // 单一脏消息集合 + 单一帧句柄：同一 view 的流式增量不再各自 setTimeout。
+      pendingTurns:opts.pendingTurns||new Map(),
+      streamFrame:0,
+      streamFrameUsesRaf:false,
+      streamLastFlushAt:0,
+      streamHasFlushed:false,
+      thinkingFoldController:null,
+      get container(){return messageViewOption(opts.container)||null;},
+      get scroller(){return messageViewOption(opts.scroller)||null;},
+      get traceOpenOverrides(){return hasTraceOpenOverrides?messageViewOption(opts.traceOpenOverrides):defaultTraceOpenOverrides;},
+      get permissionMode(){return Object.hasOwn(opts,'permissionMode')?messageViewOption(opts.permissionMode):this.thread?.permission_mode||'auto';},
+      get exits(){return Object.hasOwn(opts,'exits')?messageViewOption(opts.exits)||defaultExits:defaultExits;},
+      get tracePath(){return Object.hasOwn(opts,'tracePath')?messageViewOption(opts.tracePath):null;},
+      scrollHooks:opts.scrollHooks||null,
+      readTrace:typeof opts.readTrace==='function'?opts.readTrace:null,
+      capabilities:Object.freeze({...MESSAGE_VIEW_CAPABILITY_DEFAULTS,...(opts.capabilities||{})}),
+      isLast(index){return index===this.messages.length-1;},
+      findMessage(indexOrId){return Number.isInteger(indexOrId)?this.messages[indexOrId]||null:this.messages.find(msg=>String(msg.id)===String(indexOrId))||null;},
+      updateCard(msg,index,parent=null){return updateCard(msg,index,parent,view);},
+      scheduleTurn(msg,flush=false){return scheduleTurn(msg,flush,view);},
+    };
+    return registerMessageView(view);
+  }
+  const mainMessageView=createMessageView({
+    viewId:'main',messages:()=>state.messages,thread:()=>state.activeThread,threadId:()=>state.activeThreadId,
+    sessionId:()=>state.activePcSessionId,traceScope:()=>`${state.activePcSessionId||state.activeThreadId}`,
+    cacheScope:()=>`${state.activePcSessionId||state.activeThreadId||''}`,
+    cards,pendingTurns,container:()=>$('chatStream'),scroller:()=>$('chatScroll'),
+    traceOpenOverrides:()=>state.traceOpenOverrides,permissionMode:()=>state.permissionMode,exits:()=>state.exits,
+    tracePath:()=>historyPath(),readTrace:msg=>readTrace(msg,mainMessageView),
+    capabilities:{fork:true,regen:true,edit:true,approve:true,resume:true,quote:true,copy:true,learn:true,recover:true,bypassLock:true,stop:true,switchAccount:true,auth:true,usage:true,model:true,locateQuestions:true},
+  });
   let follow = true;
   // 侧边分支小抽屉仍使用旧回执入口；主对话插话继续使用 thinkingFlow 内的原位气泡。
-  function renderReceipts(msg, recoverable = true) {
-    return (msg.instructions||[]).map(i=>`<div class="turn-input-receipt"><strong>${({waiting:'等待接收',accepted:'已追加到当前轮',failed:'发送失败'})[i.status]}</strong> · ${escapeHtml(i.text)} ${escapeHtml((i.attachments||[]).map(a=>a.name).join('、'))}${i.error?' · '+escapeHtml(i.error):''}${i.status==='failed'&&recoverable?` <button class="soft-btn" type="button" data-recover-input="${escapeHtml(i.id)}" data-turn="${Number(msg.id)}">取回文本</button>`:''}</div>`).join('');
+  function renderReceipts(msg, recoverable = true, view = mainMessageView) {
+    return (msg.instructions||[]).map(i=>`<div class="turn-input-receipt"><strong>${({waiting:'等待接收',accepted:'已追加到当前轮',failed:'发送失败'})[i.status]}</strong> · ${escapeHtml(i.text)} ${escapeHtml((i.attachments||[]).map(a=>a.name).join('、'))}${i.error?' · '+escapeHtml(i.error):''}${i.status==='failed'&&recoverable&&view.capabilities.recover?` <button class="soft-btn" type="button" data-recover-input="${escapeHtml(i.id)}" data-turn="${Number(msg.id)}">取回文本</button>`:''}</div>`).join('');
   }
   const timelineTime=ms=>fmtZhDuration(ms,{subSecondMs:true});
   function buildTurnTimeline(sm,msg) {
@@ -2332,6 +2402,7 @@
   function navJump(pos,instant=false,highlight=true){
     const nav=msgNavState,row=nav.rows[pos],node=row&&cards.get(row.id)?.node;if(!node)return;
     const sc=$('chatScroll');nav.lock=row.id;follow=false;navSelection(pos);
+    markChatScrollIntent(instant?250:900);
     sc.scrollTo({top:Math.max(0,sc.scrollTop+node.getBoundingClientRect().top-navTop()),behavior:instant||window.matchMedia?.('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
     if(highlight){node.classList.remove('is-nav-target');void node.offsetWidth;node.classList.add('is-nav-target');clearTimeout(node._navPulse);node._navPulse=setTimeout(()=>node.classList.remove('is-nav-target'),1350);}
   }
@@ -2352,17 +2423,18 @@
     }
     return best > 0 ? Math.min(best, now) : 0;
   }
-  function isMessageAwaitingInput(msg, index) {
-    if (!msg || msg.status !== 'streaming' || state.activePcSessionId) return false;
-    if(index===undefined)index=state.messages.at(-1)===msg?state.messages.length-1:-1;
-    const thread = state.activeThread?.id===state.activeThreadId ? state.activeThread
-      : state.threads?.find(item=>item.id===state.activeThreadId);
+  function isMessageAwaitingInput(msg, index, view = mainMessageView) {
+    if (!msg || msg.status !== 'streaming' || view.sessionId) return false;
+    const messages=view.messages||[];
+    if(index===undefined)index=messages.at(-1)===msg?messages.length-1:-1;
+    const thread = view.thread?.id===view.threadId ? view.thread
+      : view === mainMessageView ? state.threads?.find(item=>item.id===view.threadId) : view.thread;
     if (!thread || !(thread.awaiting_input || thread.pending_question)) return false;
     const pendingMsgId = thread.pending_question?.message_id;
     if (pendingMsgId != null && String(pendingMsgId) === String(msg.id)) return true;
-    return index === state.messages.length - 1;
+    return index === messages.length - 1;
   }
-  function computeLiveStatusModel(msg, sm, parsed, body, index) {
+  function computeLiveStatusModel(msg, sm, parsed, body, index, view = mainMessageView) {
     const now = Date.now();
     const rawLockQ = msg.stage_metrics?.lock_queue ?? sm?.lock_queue;
     const tools = msg.tool_events || [];
@@ -2380,7 +2452,7 @@
         lastProgressAt,
       };
     }
-    if (isMessageAwaitingInput(msg, index)) {
+    if (isMessageAwaitingInput(msg, index, view)) {
       return {
         tone: 'awaiting',
         label: '等待你回答 · 请在下方选择或回复后继续',
@@ -2428,7 +2500,7 @@
         lastProgressAt,
       };
     }
-    const livePhase = liveThinkingPhase(msg, sm, body, tools);
+    const livePhase = liveThinkingPhase(msg, sm, body, tools, view);
     const hasBody = Boolean(String(body || '').trim());
     const bodyGrowAt = positive(msg._lastBodyGrowAt);
     const bodyJustGrew = hasBody && (bodyGrowAt > 0 ? (now - bodyGrowAt < 8000) : (!events.length && !segmentTraceItems(sm).length && (lastProgressAt > 0 ? now - lastProgressAt < 8000 : true)));
@@ -2447,7 +2519,7 @@
       return {
         tone: 'silence',
         label: `正文已输出 · 已静默 ${mins} 分钟，疑似残留后台进程`,
-        showStopAction: Boolean(!state.activePcSessionId),
+        showStopAction: Boolean(!view.sessionId && view.capabilities.stop),
         showIdle: true,
         idleThresholdSec: 10,
         startedAtMs,
@@ -2455,9 +2527,11 @@
       };
     }
     if (livePhase === 'connecting' && !hasBody && !events.length) {
+      const waitingElapsed = thinkingWaitingElapsedMs(msg, sm);
       return {
         tone: 'wait',
-        label: (msg._promptDispatched || sm?.prompt_dispatched) ? '已发送 · 等待模型首字…' : '正在连接…',
+        label: formatThinkingWaitingText(waitingElapsed),
+        thinkingWait: true,
         showIdle: true,
         idleThresholdSec: 15,
         startedAtMs,
@@ -2509,18 +2583,25 @@
       };
     }
     if (headline) {
+      const waitingNoBody = !hasBody && !events.length;
+      const waitingElapsed = thinkingWaitingElapsedMs(msg, sm);
       return {
-        tone: 'thinking',
-        label: `正在思考 · ${headline}`,
+        tone: waitingNoBody ? 'wait' : 'thinking',
+        label: waitingNoBody
+          ? `${formatThinkingWaitingText(waitingElapsed)} · ${headline}`
+          : `正在思考 · ${headline}`,
+        thinkingWait: waitingNoBody,
         showIdle: true,
         idleThresholdSec: 10,
         startedAtMs,
         lastProgressAt,
       };
     }
+    const waitingNoBody = !hasBody && !events.length;
     return {
-      tone: 'thinking',
-      label: hasBody ? '仍在执行中 · 等待后续响应' : '正在思考…',
+      tone: waitingNoBody ? 'wait' : 'thinking',
+      label: hasBody ? '仍在执行中 · 等待后续响应' : formatThinkingWaitingText(thinkingWaitingElapsedMs(msg, sm)),
+      thinkingWait: waitingNoBody,
       showIdle: true,
       idleThresholdSec: 10,
       startedAtMs,
@@ -2529,18 +2610,29 @@
   }
   function liveStatusSignature(model) {
     // silence 分钟数变化体现在 label；showStopAction 变化（如进入 PC 会话）也必须实时刷新 DOM。
-    return `${model.tone}|${model.label}|${model.showIdle ? 1 : 0}|${model.idleThresholdSec || 10}|${model.lastProgressAt > 0 ? 1 : 0}|${model.showStopAction ? 1 : 0}`;
+    // 首字等待秒数由 1s 心跳原位刷新，不进入签名避免每次事件跨秒都触发整槽 morph。
+    const label = model?.thinkingWait
+      ? String(model.label || '').replace(/^思考中，已 \d+ 秒/, '思考中，已 … 秒')
+      : model?.label;
+    return `${model.tone}|${label}|${model.showIdle ? 1 : 0}|${model.idleThresholdSec || 10}|${model.lastProgressAt > 0 ? 1 : 0}|${model.showStopAction ? 1 : 0}`;
   }
-  function renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ) {
+  function renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ, view = mainMessageView) {
     if (msg.status !== 'streaming') return '';
-    const awaiting = isMessageAwaitingInput(msg, index);
-    // 无正文无思考且非待回答时沿用既有 pulse-wait 契约，避免破坏首字前动画与单测。
+    const awaiting = isMessageAwaitingInput(msg, index, view);
+    // 无正文无思考且非待回答时沿用既有 pulse-wait 容器；等锁保留静态队列提示，其余统一展示「思考中，已 xx 秒」。
     if (!body && !thinkingFlow && !awaiting) {
-      return `<div class="pulse-wait"><i class="pulse-orb${rawLockQ?.waiting?' is-queued':''}"></i>${engine} ${waitLabel} · <time>${elapsed}</time></div>`;
+      if (rawLockQ?.waiting) {
+        return `<div class="pulse-wait"><i class="pulse-orb is-queued"></i>${engine} ${waitLabel} · <time>${elapsed}</time></div>`;
+      }
+      const runningTool = splitTraceTools(msg.tool_events || []).events.some(({ tool }) => tool?.status === 'running');
+      if (!runningTool) {
+        const waitingElapsed = thinkingWaitingElapsedMs(msg, sm);
+        return `<div class="pulse-wait" role="status" aria-live="polite" data-thinking-wait="1"><i class="pulse-orb"></i><span class="pulse-wait-label">${formatThinkingWaitingHtml(waitingElapsed)}</span></div>`;
+      }
     }
     // 卡片顶部已有醒目的等锁横条与「立即开始」按钮，底部不再重复渲染等锁条，避免超窄屏挤占。
     if (rawLockQ?.waiting) return '';
-    const model = computeLiveStatusModel(msg, sm, parsed, body, index);
+    const model = computeLiveStatusModel(msg, sm, parsed, body, index, view);
     const now = Date.now();
     const elapsedMs = model.startedAtMs > 0 ? Math.max(0, now - model.startedAtMs) : Math.max(0, positive(msg._liveElapsedMs) || positive(msg.duration_ms));
     const elapsedZh = fmtZhDuration(elapsedMs, { integerUnderMin: true });
@@ -2549,28 +2641,30 @@
     const idleText = idleSec >= threshold ? `距上次进展 ${fmtZhDuration(idleSec * 1000, { integerUnderMin: true })}` : '';
     // 静默残留告警附带快捷「结束本轮」按钮，复用既有 stopActiveRun 委托。
     const stopBtn = model.showStopAction ? `<button type="button" class="turn-live-stop-btn" data-stop-silence="1">结束本轮</button>` : '';
-    return `<div class="turn-live-bar is-${escapeHtml(model.tone)}" role="status" aria-live="polite" data-live-status-bar="1" data-live-tone="${escapeHtml(model.tone)}" data-live-started="${model.startedAtMs || ''}" data-live-progress="${model.lastProgressAt || ''}" data-live-show-idle="${model.showIdle ? '1' : '0'}" data-live-idle-threshold="${threshold}"><i class="turn-live-dot" aria-hidden="true"></i><span class="turn-live-label" title="${escapeHtml(model.label)}">${escapeHtml(model.label)}</span><span class="turn-live-meta mono"><span class="turn-live-elapsed" data-live-bar-elapsed="1">已用 ${escapeHtml(elapsedZh)}</span><span class="turn-live-idle" data-live-bar-idle="1"${idleText ? '' : ' hidden'}>${idleText ? ` · ${escapeHtml(idleText)}` : ''}</span></span>${stopBtn}</div>`;
+    return `<div class="turn-live-bar is-${escapeHtml(model.tone)}" role="status" aria-live="polite" data-live-status-bar="1" data-live-tone="${escapeHtml(model.tone)}" data-live-started="${model.startedAtMs || ''}" data-live-progress="${model.lastProgressAt || ''}" data-live-show-idle="${model.showIdle ? '1' : '0'}" data-live-idle-threshold="${threshold}"${model.thinkingWait ? ' data-live-thinking-wait="1"' : ''}><i class="turn-live-dot" aria-hidden="true"></i><span class="turn-live-label" title="${escapeHtml(model.label)}">${escapeHtml(model.label)}</span><span class="turn-live-meta mono"><span class="turn-live-elapsed" data-live-bar-elapsed="1">已用 ${escapeHtml(elapsedZh)}</span><span class="turn-live-idle" data-live-bar-idle="1"${idleText ? '' : ' hidden'}>${idleText ? escapeHtml(idleText) : ''}</span></span>${stopBtn}</div>`;
   }
-  function updateStreamingLiveBarSlot(node, msg, parsed, body, index) {
+  function updateStreamingLiveBarSlot(node, msg, parsed, body, index, view = mainMessageView) {
     const slot = node?.querySelector?.('[data-live-status-slot="1"]');
     if (!slot) return;
     const sm = ensureStageMetrics(msg);
     const rawLockQ = msg.stage_metrics?.lock_queue ?? sm.lock_queue;
     const engine = escapeHtml(cleanEngineTitle(msg.engine));
     const elapsed = fmtDuration(msg.created_at ? Date.now() - msg.created_at * 1000 : msg.duration_ms);
-    const waitLabel = rawLockQ?.waiting ? '已暂停等锁（零词元消耗）' : (msg._promptDispatched || sm?.prompt_dispatched) ? '已发送 · 等待模型首字…' : '正在连接…';
+    const waitLabel = rawLockQ?.waiting ? '已暂停等锁（零词元消耗）' : formatThinkingWaitingText(thinkingWaitingElapsedMs(msg, sm));
     const hasThinkingFlow = Boolean(node?.querySelector?.('details.codex-worklog, details.codex-steps-worklog, details.codex-subagent-group, .turn-steer-user'));
-    const nextHtml = renderLiveStatusSlot(msg, sm, parsed, body, index, hasThinkingFlow ? '1' : '', engine, waitLabel, elapsed, rawLockQ);
+    const nextHtml = renderLiveStatusSlot(msg, sm, parsed, body, index, hasThinkingFlow ? '1' : '', engine, waitLabel, elapsed, rawLockQ, view);
     const tpl = document.createElement('template');
     tpl.innerHTML = `<div class="turn-live-slot" data-live-status-slot="1">${nextHtml}</div>`;
     if (tpl.content.firstElementChild) morph(slot, tpl.content.firstElementChild);
   }
   // 看板/分支侧栏共享的流式投影：只组合纯解析与正文状态，不读写 DOM、不拉取详情。
   // 调用方须传 index（消息在列表中的下标）与 thread（当前会话快照）；缺省 index=0、thread=null。
-  function projectStreamMessage(msg, opts = {}) {
+  function projectStreamMessage(msg, opts = {}, view = mainMessageView) {
     const source = msg && typeof msg === 'object' ? msg : {};
-    const index = Number.isInteger(opts?.index) ? opts.index : 0;
-    const thread = opts?.thread ?? null;
+    const options = opts || {};
+    const context = options.view || (arguments.length >= 3 ? view : null);
+    const index = Number.isInteger(options.index) ? options.index : (context ? context.messages.indexOf(source) : 0);
+    const thread = 'thread' in options ? (options.thread ?? null) : (context && index===context.messages.length-1 ? context.thread : null);
     const parsed = extractInlineThink(source.content, source.thinking);
     const sm = ensureStageMetrics(source);
     const bodyState = streamBodyState(source, sm, parsed.content, index);
@@ -2588,57 +2682,71 @@
   }
   if (typeof window !== 'undefined') window.TailAIStreamProjection = Object.freeze({projectStreamMessage});
 
-  function renderCard(msg, index, proseHtml) {
+  function headTelemetryParts(msg, sm, view, hasUsage, elapsed, live) {
+    const exitRow = view.exits.find(exit => exit.id === msg.exit_id);
+    const exitLabel = exitRow ? (typeof exitDisplayShortName === 'function' ? exitDisplayShortName(exitRow) : exitRow.short_name) : '';
+    const parts = [];
+    const time = fmtMsgTime(msg.created_at);
+    if (time) parts.push(`<span data-tel-key="time">${escapeHtml(time)}</span>`);
+    if (msg.model) parts.push(`<span data-tel-key="model">${escapeHtml(msg.model)}</span>`);
+    if (exitLabel) parts.push(`<span data-tel-key="exit">${escapeHtml(exitLabel)}</span>`);
+    parts.push(...renderTurnUsageInfo(msg, sm, hasUsage));
+    if (live) parts.push(`<span class="live-timer" data-tel-key="elapsed" data-msg-live-elapsed="${positive(msg.created_at)||''}">${elapsed}</span>`);
+    return parts;
+  }
+  function renderCard(msg, index, proseHtml, view = mainMessageView, thinkingContext = null) {
     const key = escapeHtml(msg.id), engine = escapeHtml(cleanEngineTitle(msg.engine));
-    const cloud = !state.activePcSessionId && !String(msg.id).startsWith('tmp');
-    const action = (attr, label) => `<button class="turn-act-btn" data-${attr}="${index}">${label.startsWith('↻')?'':ICONS[{'copy-msg':'copy','quote-msg':'quote',regen:'retry',edit:'edit'}[attr]]}<span>${label}</span></button>`;
-    const fork = cloud && Number.isInteger(msg.id) && state.activeThread && 'parent_thread_id' in state.activeThread && msg.status!=='streaming'
-      ? `<button class="turn-act-btn" data-fork="${key}">⑂ 从这里开侧边对话</button>` : '';
+    const cloud = !view.sessionId && !String(msg.id).startsWith('tmp');
+    const action = (attr, label) => view.capabilities[{'copy-msg':'copy','quote-msg':'quote',regen:'regen',edit:'edit'}[attr]]
+      ? `<button class="turn-act-btn" data-${attr}="${index}">${label.startsWith('↻')?'':ICONS[{'copy-msg':'copy','quote-msg':'quote',regen:'retry',edit:'edit'}[attr]]}<span>${label}</span></button>` : '';
+    const forkIcon = '<svg class="turn-act-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="6.5" r="1.5"/><path d="M4.5 5v6M4.5 9c0-1.9 2.1-2.5 5.5-2.5"/></svg>';
+    const fork = cloud && view.capabilities.fork && Number.isInteger(msg.id) && view.thread && 'parent_thread_id' in view.thread && msg.status!=='streaming'
+      ? `<button class="turn-act-btn" data-fork="${key}">${forkIcon}<span>从这里开侧边对话</span></button>` : '';
     if (msg.role === 'user') {
-      const attachments=renderMessageAttachments(msg.attachments);
+      const attachments=renderMessageAttachments(msg.attachments,view);
       return `<div class="turn-user" data-msg-id="${key}" data-msg-idx="${index}"><div class="user-col"><div class="user-pill">${displayUserBody(msg.content)}${attachments?`<div class="attach-grid">${attachments}</div>`:''}</div><div class="user-actions">${msg.created_at?`<time class="msg-time mono" title="${fmtFullTime(msg.created_at)}">${fmtMsgTime(msg.created_at)}</time>`:''}${action('copy-msg','复制')}${action('quote-msg','引用')}${cloud?action('edit','编辑重发'):''}${fork}</div></div></div>`;
     }
-    const {parsed, sm, bodyState, body, outcome} = projectStreamMessage(msg, {index, thread: index===state.messages.length-1?state.activeThread:null});
+    const {parsed, sm, bodyState, body, outcome} = projectStreamMessage(msg, {index, thread: index===view.messages.length-1?view.thread:null}, view);
     const tools = msg.tool_events || [];
-    const completed=cloud && state.activeThreadId && msg.role==='assistant' && outcome.isEffectiveDone && body.trim();
-    const approve=completed && state.permissionMode==='plan' && index===state.messages.length-1;
-    const scope = `${state.activePcSessionId || state.activeThreadId}_${key}`;
+    const completed=cloud && view.threadId && msg.role==='assistant' && outcome.isEffectiveDone && body.trim();
+    const approve=completed && view.capabilities.approve && view.permissionMode==='plan' && index===view.messages.length-1;
+    const scope = `${view.traceScope}_${key}`;
     const details = (id, cls, summary, inside, auto=false) => {
-      const traceKey=`${scope}:${id}`, open=state.traceOpenOverrides.get(traceKey) ?? auto;
+      const traceKey=`${scope}:${id}`, open=view.traceOpenOverrides.get(traceKey) ?? auto;
       const deferred=msg.trace_deferred && ['think','tools','stages','report','timeline_exec'].includes(id);
       const content=open && deferred?'<div role="status">正在读取明细…</div>':typeof inside==='function'?(open?inside():''):inside;
-      const compactSummary = id === 'tools' ? completedTraceTurnSummary(msg, sm, extractInlineThink(msg.content, msg.thinking)) : '';
+      const compactSummary = id === 'tools' ? completedTraceTurnSummary(msg, sm, extractInlineThink(msg.content, msg.thinking), {}, view) : '';
       return `<details class="trace-item ${cls}${compactSummary ? ' is-compact-trace' : ''}" data-trace-key="${escapeHtml(traceKey)}" ${open?'open':''}><summary><span class="trace-caret" aria-hidden="true">▸</span>${compactSummary || summary}</summary>${content}</details>`;
     };
     // 等锁状态优先读原始指标，避免阶段统计加工时丢失释放等待信息。
     const rawLockQ = msg.stage_metrics?.lock_queue ?? sm.lock_queue;
     const displayMode=getThinkingDisplayMode(), traceItems=segmentTraceItems(sm);
-    const autoOpen=thinkingOpenForMode(msg,sm,body);
     const thinkingChars=msg.trace_deferred?msg.thinking_chars||parsed.thinking.length:parsed.thinking.length;
     const {plan,events}=splitTraceTools(tools);
     const hasThinking=Boolean(thinkingChars||traceItems.length||(msg.status==='streaming' && (events.length||bodyState.provisionalBody)));
     // 译文工具栏与轨迹正文放在展开体内，避免与折叠点击互相干扰。
-    const thinkKey=thinkTranslationKey(msg),trans=state.thinkTranslations.get(thinkKey);
-    const segments=buildTurnSegments(msg,sm,hasThinking?parsed:{...parsed,thinking:''});
+    const thinkKey=thinkTranslationKey(msg,view),trans=state.thinkTranslations.get(thinkKey);
+    const context=thinkingContext||buildThinkingViewContext(msg,sm,hasThinking?parsed:{...parsed,thinking:''},index,view,bodyState);
+    const segments=context.segments;
     const roots=msg.subagent_runs?.filter(run=>!run.parent_run_id);
-    const pendingForMsg=inlinePendingQuestionForMessage(msg,index);
-    const stepsWorklog=renderStepsWorklog(msg,plan,scope);
+    const pendingForMsg=inlinePendingQuestionForMessage(msg,index,view);
+    const stepsWorklog=renderStepsWorklog(msg,plan,scope,view);
     const thinkingFlow=(segments.map(seg=>{
-      if(seg.type==='steer')return renderSteerBubble(seg.inst,msg);
-      const traceKey=worklogTraceScope(msg,seg.segIndex);
-      const segPending=Boolean(pendingForMsg) && (seg.final ?? true);
-      // 插话前序思考段在自动模式下收起；待回答提问默认展开，但尊重用户手动收起选择。
-      const segAutoOpen=segPending ? true : ((seg.closedBySteer || seg.closedBySubagent) ? displayMode === "expanded" : autoOpen);
-      const open=state.traceOpenOverrides.has(traceKey) ? state.traceOpenOverrides.get(traceKey) : segAutoOpen;
+      if(seg.type==='steer')return renderSteerBubble(seg.inst,msg,true,view);
+      const traceKey=worklogTraceScope(msg,seg.segIndex,view);
+      const segPending=Boolean(pendingForMsg)&&(seg.final??true);
+      const viewState=context.states.get(seg.segIndex);
+      const open=viewState.open;
       const deferredHtml='<div role="status">正在读取明细…</div>';
       // 收起时不生成内部重 DOM；历史明细尚未拉回时只保留轻量加载态，待回答卡片仍先原位渲染。
-      const bodyHtml = !open ? "" : (msg.trace_deferred ? (segPending ? deferredHtml+renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index) : deferredHtml) : renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index));
-      const userOpened=state.traceOpenOverrides.get(traceKey)===true;
-      const turnSummary = completedTraceTurnSummary(msg, sm, parsed, {...seg,msgIndex:index});
-      const liveViewport=isLiveThinkingViewport(msg,open,traceKey,segPending,seg);
-      const expandLiveButton=liveViewport?`<button type="button" class="worklog-expand-btn" data-expand-live-think="${escapeHtml(traceKey)}" aria-label="展开查看完整思考">展开</button>`:'';
-      const html=`<details class="trace-item is-thinking is-worklog codex-worklog${segmentTraceItems(sm).length ? ' has-trace-stream' : ''}${liveViewport?' is-live-viewport':''}${userOpened?' is-user-opened':''}${segPending?' is-awaiting-question':''}${turnSummary?' is-compact-trace':''}" data-trace-key="${escapeHtml(traceKey)}"${open?' open':''}><summary>${turnSummary || `<span class="worklog-sum-label">${thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index})}</span>`}${expandLiveButton}<span class="trace-caret" aria-hidden="true">›</span></summary>${bodyHtml}</details>`;
-      const compact=['compact','hidden'].includes(displayMode)&&!segPending&&!hasRunningSubagent(msg)?renderThinkingCompactFeed(msg,sm,details,seg,index):'';
+      const bodyHtml = !open ? "" : (msg.trace_deferred ? (segPending ? deferredHtml+renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index, view) : deferredHtml) : renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index, view));
+      const userOpened=view.traceOpenOverrides.get(traceKey)===true;
+      const turnSummary = completedTraceTurnSummary(msg, sm, parsed, {...seg,msgIndex:index}, view);
+      const summaryHtml=turnSummary||renderThinkingSummarySlot(msg,sm,parsed,seg,index,view);
+      const html=`<details class="trace-item is-thinking is-worklog codex-worklog${segmentTraceItems(sm).length ? ' has-trace-stream' : ''}${userOpened?' is-user-opened':''}${segPending?' is-awaiting-question':''}${turnSummary?' is-compact-trace':''}" data-trace-key="${escapeHtml(traceKey)}"${open?' open':''}><summary>${summaryHtml}<span class="trace-caret" aria-hidden="true">›</span></summary>${bodyHtml}</details>`;
+      let compact=['compact','hidden'].includes(displayMode)?renderThinkingCompactFeed(msg,sm,details,seg,index,view):'';
+      // 子代理运行或待回答期间保留紧凑 feed 节点并仅隐藏，条件解除后可原地复用既有胶囊与卡片。
+      if(compact&&(segPending||hasRunningSubagent(msg)))compact=compact.replace('<div class="worklog-compact-feed"','<div class="worklog-compact-feed" hidden');
       return html+compact;
     }).join('')+stepsWorklog);
     const stepsCard='';
@@ -2648,22 +2756,17 @@
     // 轨迹内已内联工具时不再重复渲染 timeline，计划与阶段估算仍保留在底部报告。
     const timeline=!traceItems.length && timelineEvents.length ? details('tools','timeline',`已调用 ${timelineEvents.length} 步工具${timelineEvents.some(({tool})=>tool.status==='running')?' · 执行中':''}`,()=>{
       const ids=toolRunIds(tools,roots);
-      return timelineEvents.map(event=>renderToolStep(event,details,ids[event.index],{msg,scope,roots,runs:msg.subagent_runs})).join('');
+      return timelineEvents.map(event=>renderToolStep(event,details,ids[event.index],{msg,scope,roots,runs:msg.subagent_runs,view})).join('');
     }) : '';
     const subUsage=computeTurnCombinedUsage(msg,sm);
     const hasUsage=Boolean(body||thinkingChars||toolCount||msg.has_stage_detail||tools.length||sm.total_tokens||sm.cost_usd||subUsage.hasSubUsage);
     const stages=hasUsage?details('stages','is-stages',`<svg class="trace-item-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>阶段估算`,()=>stageDetail(sm,msg)):'';
-    const exitRow=state.exits.find(exit=>exit.id===msg.exit_id);
-    const exitLabel=exitRow ? (typeof exitDisplayShortName==='function'?exitDisplayShortName(exitRow):exitRow.short_name) : '';
-    const usageInfo=renderTurnUsageInfo(msg,sm,hasUsage);
-    const info=[fmtMsgTime(msg.created_at),msg.model,exitLabel].filter(Boolean).map(escapeHtml);
-    info.push(...usageInfo);
     const elapsed=fmtDuration(msg.created_at?Date.now()-msg.created_at*1000:msg.duration_ms);
-    // 首字前区分连接与已分发，等待提示必须与思考轨迹使用同一分发状态。
-    const waitLabel = rawLockQ?.waiting ? '已暂停等锁（零词元消耗）' : (msg._promptDispatched || sm?.prompt_dispatched) ? '已发送 · 等待模型首字…' : '正在连接…';
-    if(msg.status==='streaming')info.push(`<span class="live-timer" data-msg-live-elapsed="${positive(msg.created_at)||''}">${elapsed}</span>`);
+    const info=headTelemetryParts(msg,sm,view,hasUsage,elapsed,msg.status==='streaming');
+    // 首字前统一展示「思考中，已 xx 秒」，等锁场景保留静态队列提示。
+    const waitLabel = rawLockQ?.waiting ? '已暂停等锁（零词元消耗）' : formatThinkingWaitingText(thinkingWaitingElapsedMs(msg, sm));
     const live=msg.status==='streaming';
-    const doneAt=messageDoneAt(msg, index===state.messages.length-1?state.activeThread:null);
+    const doneAt=messageDoneAt(msg, index===view.messages.length-1?view.thread:null);
     if(doneAt)info.push(`<time class="msg-done-time mono" title="完成于 ${fmtFullTime(doneAt)}">完成于 ${navClock(doneAt)}</time>`);
     const summary=[];
     if(Number.isFinite(sm.first_body_ms))summary.push(`首字 ${fmtZhDuration(sm.first_body_ms)}`);
@@ -2686,25 +2789,27 @@
       ? `<div class="account-switch-divider is-effort-adjust" data-effort-adjust-banner="1"><span>思考深度已由引擎调整：${escapeHtml(effortLabelText(rawEffAdj.requested))} → ${escapeHtml(effortLabelText(rawEffAdj.effective))}</span></div>`
       : '';
     const lockQueueBanner = rawLockQ?.waiting && msg.status === 'streaming'
-      ? `<div class="lock-queue-banner is-waiting" data-lock-queue-banner="waiting"><span class="lock-queue-text"><svg class="lock-queue-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg>排队等锁（已暂停避免词元消耗）· 等待 ${escapeHtml(String(rawLockQ.holders || '其他写任务'))} 完成后自动开始</span>${cloud && state.activeThreadId ? `<button type="button" class="lock-bypass-btn" data-bypass-lock="${escapeHtml(String(state.activeThreadId))}">立即开始</button>` : ''}</div>`
+      ? `<div class="lock-queue-banner is-waiting" data-lock-queue-banner="waiting"><span class="lock-queue-text"><svg class="lock-queue-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg>排队等锁（已暂停避免词元消耗）· 等待 ${escapeHtml(String(rawLockQ.holders || '其他写任务'))} 完成后自动开始</span>${cloud && view.capabilities.bypassLock && view.threadId ? `<button type="button" class="lock-bypass-btn" data-bypass-lock="${escapeHtml(String(view.threadId))}">立即开始</button>` : ''}</div>`
       : rawLockQ?.concurrent && msg.status === 'streaming'
         ? `<div class="lock-queue-banner is-concurrent" data-lock-queue-banner="concurrent"><span class="lock-queue-text"><svg class="lock-queue-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.2h9.5M9.8 2.8l2.7 2.4-2.7 2.4M13 10.8H3.5M6.2 8.4l-2.7 2.4 2.7 2.4"/></svg>同目录另有 ${escapeHtml(String(rawLockQ.holders || '可写任务'))} 并行运行，留意避免同时改同一文件</span></div>`
         : rawLockQ && !rawLockQ.waiting && (rawLockQ.bypassed || Number(rawLockQ.waited_ms) >= 500)
           ? `<div class="lock-queue-banner is-acquired" data-lock-queue-banner="acquired"><span class="lock-queue-text">${rawLockQ.bypassed ? '<svg class="lock-queue-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 1.8L3.8 8.8H8l-1 5.4 5.2-7H8l1-5.4z"/></svg>已手动跳过等锁，立即开始执行' : `✓ 前序写锁已释放（零词元暂停等待 ${fmtZhDuration(Number(rawLockQ.waited_ms))}），已刷新文件基线开始改动`}</span></div>`
           : '';
     const footer=folded?details('report','turn-report',summary.join(' · ')||'阶段汇报',()=>trace):`<small class="asst-telemetry mono">${summary.join(' · ')}</small>`;
-    const liveStatusHtml = renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ);
+    const liveStatusHtml = renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ, view);
     const renderedProse = proseHtml ?? renderMarkdown(body,msg.id);
     const emptyBody = !String(body || '').trim() && (proseHtml === undefined || String(proseHtml || '') === '');
-    const html=`<article class="turn-assistant" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&index===state.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">↻ 接着继续</button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','↻ 重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
+    const html=`<article class="turn-assistant" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">↻ 接着继续</button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','↻ 重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
     // 完成且思考块处于展开态时自动翻译；请求内部按译文缓存与中文占比去重。
-    if (shouldAutoTranslateOpen(msg, scope)) maybeAutoTranslateThink(msg);
+    if (shouldAutoTranslateOpen(msg, scope, view, context)) maybeAutoTranslateThink(msg,view);
     return html;
   }
 
   const traceRequests=new Map();
-  async function readTrace(msg){
-    const path=historyPath(),url=path+'/messages/'+encodeURIComponent(msg.id)+'/trace';
+  async function readTrace(msg,view=mainMessageView){
+    const path=view===mainMessageView?historyPath():view.tracePath;
+    if(!path)return;
+    const url=path+'/messages/'+encodeURIComponent(msg.id)+'/trace';
     if(!traceRequests.has(url))traceRequests.set(url,apiFetch(url,{silent:true}).finally(()=>traceRequests.delete(url)));
     try{
       const data=await traceRequests.get(url);
@@ -2717,32 +2822,61 @@
       if(data.subagent_runs)msg.subagent_runs=data.subagent_runs;
       stageCache.delete(msg);
       // 明细拉回后，仅展开中的已完成思考块自动补译，缓存不会重复请求。
-      if (shouldAutoTranslateOpen(msg, `${state.activePcSessionId || state.activeThreadId}_${msg.id}`)) maybeAutoTranslateThink(msg);
-    }catch(error){if(historyPath()===path && state.messages.includes(msg)){
+      if (shouldAutoTranslateOpen(msg, `${view.traceScope}_${msg.id}`,view)) maybeAutoTranslateThink(msg,view);
+    }catch(error){if(path===view.tracePath && view.messages.includes(msg)){
       showToast(error.message);
-      const scope=`${state.activePcSessionId||state.activeThreadId}_${msg.id}:`;
+      const scope=`${view.traceScope}_${msg.id}:`;
       // 失败回退须覆盖所有思考分段，否则 :think_1 等显式展开态会继续显示永久加载态。
-      for(const key of Array.from(state.traceOpenOverrides.keys()))if(key.startsWith(scope)&&/^(think(?:_\d+)?|tools|stages|report|timeline_exec)$/.test(key.slice(scope.length)))setBoundedMap(state.traceOpenOverrides,key,false,300);
+      for(const key of Array.from(view.traceOpenOverrides.keys()))if(key.startsWith(scope)&&/^(think(?:_\d+)?|tools|stages|report|timeline_exec)$/.test(key.slice(scope.length)))setBoundedMap(view.traceOpenOverrides,key,false,300);
     }}
-    const index=state.messages.indexOf(msg),card=cards.get(msg.id);
-    if(historyPath()===path && index>=0 && card){card.sig=null;updateCard(msg,index);
+    const index=view.messages.indexOf(msg),card=view.cards.get(msg.id);
+    if(path===view.tracePath && index>=0 && card){card.sig=null;updateCard(msg,index,null,view);
       // 轨迹延迟加载补齐真实工具后，若当前提问仍归属该消息且尚未定位成功，则补跑一次自动定位。
-      const pending=activeThreadForInlineQuestions()?.pending_question;
-      if(pending && inlinePendingQuestionForMessage(msg,index))scheduleAutoLocatePendingQuestion(state.activeThreadId,pending);
+      const pending=activeThreadForInlineQuestions(view)?.pending_question;
+      if(pending && inlinePendingQuestionForMessage(msg,index,view))scheduleAutoLocatePendingQuestion(view.threadId,pending,view);
     }
   }
   const autoLocatedInlineQuestions = new Set();
   const locatingInlineQuestions = new Set();
+  let inlineQuestionInteractionUntil = 0;
+  function noteInlineQuestionInteraction(ms = 1200) {
+    const now = typeof readingNow === 'function' ? readingNow() : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    inlineQuestionInteractionUntil = Math.max(inlineQuestionInteractionUntil, now + ms);
+    if (typeof markChatScrollIntent === 'function') markChatScrollIntent(900);
+    // 交互期间暂停自动贴底跟随，避免流式重排或留白收缩把提问卡片拽离视口。
+    if (follow) {
+      follow = false;
+      if (typeof syncBackBottomButton === 'function') syncBackBottomButton(typeof $ === 'function' ? $('chatScroll') : null);
+    }
+  }
+  function inlineQuestionInteractionActive() {
+    const now = typeof readingNow === 'function' ? readingNow() : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    return now < inlineQuestionInteractionUntil;
+  }
+  function bindInlineQuestionInteractionGuards() {
+    if (bindInlineQuestionInteractionGuards.bound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    bindInlineQuestionInteractionGuards.bound = true;
+    const onInteract = event => {
+      const card = event.target?.closest?.('.inline-question-card.is-pending');
+      if (!card) return;
+      noteInlineQuestionInteraction(1200);
+    };
+    // 捕获阶段先同步滚动意图，确保后续卡片重绘或焦点切换不会触发意外跳滚。
+    for (const type of ['pointerdown', 'click', 'focusin', 'input']) document.addEventListener(type, onInteract, true);
+  }
+  if (typeof document !== 'undefined') bindInlineQuestionInteractionGuards();
   // 复合键区分同一消息中的多个提问，避免自动定位机会被彼此抢占。
   function inlinePendingAutoLocateKey(threadId, pending) {
     const firstQuestion = Array.isArray(pending?.questions) ? pending.questions[0] : null;
     const text = String(firstQuestion?.question || firstQuestion?.title || firstQuestion?.prompt || firstQuestion?.label || pending?.question || '').replace(/\s+/g, ' ').trim().slice(0, 48);
     return [threadId ?? '', pending?.id ?? '', pending?.question_id ?? '', pending?.tool_id ?? '', pending?.message_id ?? '', text].join('\0');
   }
-  function findInlineQuestionCard(questionId, ownerMessageId) {
+  function findInlineQuestionCard(questionId, ownerMessageId, view = mainMessageView) {
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
+    const root = view === mainMessageView ? document : view.container;
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
     const target = String(questionId ?? '');
-    for (const card of document.querySelectorAll('.inline-question-card.is-pending')) {
+    for (const card of root.querySelectorAll('.inline-question-card.is-pending')) {
       if (String(card?.dataset?.inlineQuestionId ?? card?.getAttribute?.('data-inline-question-id') ?? '') !== target) continue;
       // 同一提问标识重复时仍要求卡片位于真实归属消息内，避免误定位旧轮次。
       if (ownerMessageId != null && card.closest) {
@@ -2761,17 +2895,25 @@
       if (typeof control.focus === 'function') control.focus({ preventScroll: true });
     } catch (_) { try { control.focus?.(); } catch (_) {} }
   }
-  function scrollInlineQuestionCardIntoView(card, focus = false, opts = {}) {
+  function scrollInlineQuestionCardIntoView(card, focus = false, opts = {}, view = mainMessageView) {
     if (!card) return false;
+    const mainView = view === mainMessageView;
     const instant = Boolean(scrollPositioning || opts.instant || motionReduced());
-    const scroller = typeof $ === 'function' ? $('chatScroll') : null;
+    if (mainView) markChatScrollIntent(instant ? 250 : 900);
+    const scroller = mainView ? (typeof $ === 'function' ? $('chatScroll') : null) : view.scroller;
+    if (mainView) {
+      const now = typeof readingNow === 'function' ? readingNow() : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      // 定位窗口内保持阅读锚点，避免流式重绘把提问卡片拽离视口。
+      inlineQuestionInteractionUntil = Math.max(inlineQuestionInteractionUntil, now + (instant ? 300 : 900));
+    }
     let targetTop = scroller?.scrollTop || 0;
     try {
+      let usedRectScroll = false;
       if (scroller && typeof scroller.getBoundingClientRect === 'function' && typeof scroller.scrollTo === 'function') {
         const scRect = scroller.getBoundingClientRect(), cardRect = card.getBoundingClientRect?.();
         if (scRect && cardRect && scRect.height > 0) {
           targetTop = scroller.scrollTop + (cardRect.top - scRect.top) - Math.max(12, (scroller.clientHeight - cardRect.height) / 2);
-          scroller.scrollTo({ top: Math.max(0, targetTop), behavior: instant ? 'auto' : 'smooth' });
+          usedRectScroll = true;
         } else if (typeof card.scrollIntoView === 'function') {
           card.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'center' });
         }
@@ -2779,22 +2921,37 @@
         card.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'center' });
       }
       if (scroller) {
-        // 只有真实 smooth 动画需要保护；同步落位立即交还用户滚动控制权。
-        if (!instant) programmaticScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 480;
-        else programmaticScrollUntil = 0;
-        // 滚动目标先钳制到真实范围，再据此判断是否贴近底部，避免目标越界误关跟随。
-        const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-        const clampedTop = Math.max(0, Math.min(targetTop, maxScrollTop));
-        const nearBottom = scroller.scrollHeight - clampedTop - scroller.clientHeight < 90;
-        // 问题卡片在底部附近时保持流式跟随，远离底部时才交还用户滚动控制权。
-        follow = nearBottom;
-        const button = $('backBottom');
-        if (button) button.hidden = nearBottom;
-        lastTrackedScrollTop = instant ? scroller.scrollTop : clampedTop;
-        if (instant && scrollPositioning) {
-          const epoch = navigation;
-          const exitShield = () => { if (epoch === navigation && scrollPositioning) clearScrollPositioning(); };
-          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(exitShield); else setTimeout(exitShield, 0);
+        if (mainView) {
+          const maxScrollTop = typeof effectiveChatMaxScrollTop === 'function'
+            ? effectiveChatMaxScrollTop(scroller)
+            : Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+          // 真实内容可滚动上限用于兜底定位，禁止把提问卡片滚出内容边界。
+          const clampedTop = Math.max(0, Math.min(targetTop, maxScrollTop));
+          if (usedRectScroll) scroller.scrollTo({ top: clampedTop, behavior: instant ? 'auto' : 'smooth' });
+          // 只有真实 smooth 动画需要保护；同步落位立即交还用户滚动控制权。
+          if (!instant) programmaticScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 480;
+          else programmaticScrollUntil = 0;
+          // 用真实内容底边间隙判断 nearBottom，避免把远离底部的提问卡片误判为跟随态。
+          const baseGap = typeof effectiveChatContentBottomGap === 'function'
+            ? effectiveChatContentBottomGap(scroller)
+            : (scroller.scrollHeight - (Number(scroller.scrollTop) || 0) - scroller.clientHeight);
+          const contentGap = baseGap + ((Number(scroller.scrollTop) || 0) - clampedTop);
+          const nearBottom = contentGap >= -2 && contentGap < 90;
+          // 问题卡片在底部附近时保持流式跟随，否则交还用户滚动控制权。
+          follow = nearBottom;
+          if (typeof syncBackBottomButton === 'function') syncBackBottomButton(scroller);
+          else {
+            const button = $('backBottom');
+            if (button) button.hidden = nearBottom;
+          }
+          lastTrackedScrollTop = instant ? scroller.scrollTop : clampedTop;
+          if (instant && scrollPositioning) {
+            const epoch = navigation;
+            const exitShield = () => { if (epoch === navigation && scrollPositioning) clearScrollPositioning(); };
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(exitShield); else setTimeout(exitShield, 0);
+          }
+        } else if (usedRectScroll) {
+          scroller.scrollTo({ top: Math.max(0, targetTop), behavior: instant ? 'auto' : 'smooth' });
         }
       }
     } catch (_) { try { card.scrollIntoView?.({ behavior: instant ? 'auto' : 'smooth', block: 'center' }); } catch (_) {} }
@@ -2809,21 +2966,21 @@
     }
     return true;
   }
-  function inlinePendingStillActive(pending) {
+  function inlinePendingStillActive(pending, view = mainMessageView) {
     if (!pending) return false;
-    const thread = activeThreadForInlineQuestions();
+    const thread = activeThreadForInlineQuestions(view);
     const current = thread?.pending_question;
     if (!current) return false;
     const a = String(current.id ?? current.question_id ?? ''), b = String(pending.id ?? pending.question_id ?? '');
     return a && b ? a === b : current === pending;
   }
-  function locateInlinePendingQuestion(pending, opts = {}) {
+  function locateInlinePendingQuestion(pending, opts = {}, view = mainMessageView) {
     if (!pending) return false;
     const focus = Boolean(opts.focus);
     const maxAttempts = Number(opts.maxAttempts || 0);
     let attempts = Number(opts.attempts || 0);
     const done = success => { try { opts.onComplete?.(Boolean(success)); } catch (_) {} };
-    const messages = state.messages || [];
+    const messages = view.messages || [];
     // 显式标识未命中时立即退出，绝不展开旧消息思考框或改写其 traceOpenOverrides。
     const msgIndex = inlinePendingOwnerIndex(messages, pending);
     if (msgIndex < 0) { done(false); return false; }
@@ -2833,26 +2990,28 @@
       if (!msg._pendingTraceReadRequested) {
         msg._pendingTraceReadRequested = true;
         msg._traceReadRequested = true;
-        void readTrace(msg).then(() => {
-          if (!inlinePendingStillActive(pending)) { done(false); return; }
-          if (!msg.trace_deferred) locateInlinePendingQuestion(pending, { ...opts, attempts: attempts + 1 });
+        const request = view.readTrace?.(msg,view);
+        if (!request || typeof request.then !== 'function') { done(false); return false; }
+        void request.then(() => {
+          if (!inlinePendingStillActive(pending,view)) { done(false); return; }
+          if (!msg.trace_deferred) locateInlinePendingQuestion(pending, { ...opts, attempts: attempts + 1 }, view);
           else done(false);
         });
       } else done(false);
       return false;
     }
-    const scope = `${state.activePcSessionId || state.activeThreadId}_${msg.id}`;
-    const segs = buildTurnSegments(msg, ensureStageMetrics(msg), extractInlineThink(msg.content, msg.thinking)).filter(seg => seg.type === 'worklog');
-    for (const seg of segs) setBoundedMap(state.traceOpenOverrides, worklogTraceScope(msg, seg.segIndex), true, 300);
-    setBoundedMap(state.traceOpenOverrides, `${scope}:think`, true, 300);
-    const cardNode = cards.get(msg.id)?.node;
+    const scope = `${view.traceScope}_${msg.id}`;
+    const segs = buildTurnSegments(msg, ensureStageMetrics(msg), extractInlineThink(msg.content, msg.thinking), view).filter(seg => seg.type === 'worklog');
+    for (const seg of segs) setBoundedMap(view.traceOpenOverrides, worklogTraceScope(msg, seg.segIndex, view), true, 300);
+    setBoundedMap(view.traceOpenOverrides, `${scope}:think`, true, 300);
+    const cardNode = view.cards.get(msg.id)?.node;
     if (cardNode && typeof cardNode.querySelectorAll === 'function') {
       for (const det of cardNode.querySelectorAll('details.codex-worklog')) {
         det.open = true;
         det.setAttribute?.('open', '');
       }
     }
-    let card = findInlineQuestionCard(pending.id ?? pending.question_id ?? '', msg.id);
+    let card = findInlineQuestionCard(pending.id ?? pending.question_id ?? '', msg.id, view);
     if (card && typeof card.closest === 'function') {
       let ancestor = card.parentElement;
       while (ancestor) {
@@ -2863,111 +3022,121 @@
     if (!card && attempts < maxAttempts) {
       attempts += 1;
       setTimeout(() => {
-        if (inlinePendingStillActive(pending)) locateInlinePendingQuestion(pending, { ...opts, focus, maxAttempts, attempts });
+        if (inlinePendingStillActive(pending,view)) locateInlinePendingQuestion(pending, { ...opts, focus, maxAttempts, attempts }, view);
         else done(false);
       }, 60);
       return false;
     }
-    if (!card && state.messages.includes(msg)) {
-      const entry = cards.get(msg.id);
+    if (!card && view.messages.includes(msg)) {
+      const entry = view.cards.get(msg.id);
       if (entry) entry.sig = null;
-      updateCard(msg, msgIndex);
-      card = findInlineQuestionCard(pending.id ?? pending.question_id ?? '', msg.id);
+      updateCard(msg, msgIndex, null, view);
+      card = findInlineQuestionCard(pending.id ?? pending.question_id ?? '', msg.id, view);
     }
     if (!card) { done(false); return false; }
     try {
       const iq = inlineQuestionApi();
-      if (iq && typeof iq.expandInlineQuestion === 'function') iq.expandInlineQuestion(pending.id ?? pending.question_id ?? '');
+      if (iq && typeof iq.expandInlineQuestion === 'function') iq.expandInlineQuestion(pending.id ?? pending.question_id ?? '', {threadId: view.threadId || view.thread?.id, view, viewId: view.viewId});
     } catch (_) {}
-    const success = scrollInlineQuestionCardIntoView(card, focus, { instant: Boolean(opts.instant) });
+    const success = scrollInlineQuestionCardIntoView(card, focus, { instant: Boolean(opts.instant) }, view);
     try {
       const iq = inlineQuestionApi();
-      if (iq && typeof iq.mountOrSyncInlineQuestionDom === 'function') iq.mountOrSyncInlineQuestionDom(card, msg, pending);
-      if (iq && typeof iq.refreshLocator === 'function') iq.refreshLocator();
+      if (iq && typeof iq.mountOrSyncInlineQuestionDom === 'function') iq.mountOrSyncInlineQuestionDom(card, msg, pending, {threadId: view.threadId || view.thread?.id, view, viewId: view.viewId});
+      if (iq && typeof iq.refreshLocator === 'function' && view === mainMessageView) iq.refreshLocator();
     } catch (_) {}
     done(success);
     return success;
   }
   // 同一会话同一提问只自动定位滚动一次；仅真实卡片定位成功后才记账。
-  function scheduleAutoLocatePendingQuestion(threadId, pending) {
-    if (!pending) return;
-    const key = inlinePendingAutoLocateKey(threadId ?? state.activeThreadId, pending);
+  function scheduleAutoLocatePendingQuestion(threadId, pending, view = mainMessageView) {
+    if (!pending || !view.capabilities.locateQuestions) return;
+    const key = inlinePendingAutoLocateKey(threadId ?? view.threadId, pending);
     if (autoLocatedInlineQuestions.has(key) || locatingInlineQuestions.has(key)) return;
     locatingInlineQuestions.add(key);
     // 首屏护盾内发起的定位即使显影帧先退出护盾，也须保持无动画落位，避免与问题卡片抢滚动。
     const instant = Boolean(scrollPositioning);
     const attempt = () => {
-      if (!inlinePendingStillActive(pending)) { locatingInlineQuestions.delete(key); return; }
+      if (!inlinePendingStillActive(pending,view)) { locatingInlineQuestions.delete(key); return; }
       locateInlinePendingQuestion(pending, { focus: false, instant, maxAttempts: 24, attempts: 0, onComplete(success) {
-        if (success && inlinePendingStillActive(pending)) autoLocatedInlineQuestions.add(key);
+        if (success && inlinePendingStillActive(pending,view)) autoLocatedInlineQuestions.add(key);
         locatingInlineQuestions.delete(key);
       } });
     };
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(attempt, 0));
     else setTimeout(attempt, 0);
   }
-  function syncInlineQuestionsForCard(root, msg, index) {
+  function syncInlineQuestionsForCard(root, msg, index, view = mainMessageView) {
     if (!root || !msg) return;
-    const pending = inlinePendingQuestionForMessage(msg, index);
+    const pending = inlinePendingQuestionForMessage(msg, index, view);
     if (pending) {
       if (msg.trace_deferred && !msg._pendingTraceReadRequested) {
         msg._pendingTraceReadRequested = true;
         msg._traceReadRequested = true;
-        void readTrace(msg);
+        if (view.readTrace) void view.readTrace(msg,view);
       }
       try {
         const iq = inlineQuestionApi();
-        if (iq && typeof iq.mountOrSyncInlineQuestionDom === 'function') iq.mountOrSyncInlineQuestionDom(root, msg, pending);
+        if (iq && typeof iq.mountOrSyncInlineQuestionDom === 'function') iq.mountOrSyncInlineQuestionDom(root, msg, pending, {threadId: view.threadId || view.thread?.id, view, viewId: view.viewId});
+        if (view === mainMessageView && iq && typeof iq.refreshLocator === 'function') iq.refreshLocator();
       } catch (_) {}
-      scheduleAutoLocatePendingQuestion(state.activeThreadId, pending);
+      scheduleAutoLocatePendingQuestion(view.threadId, pending, view);
     }
   }
   // 供底部定位胶囊调用：展开思考框并滚到内联提问卡片，聚焦首个可交互控件。
-  function locateInlineQuestion(questionId, opts = {}) {
-    const thread = activeThreadForInlineQuestions();
+  function locateInlineQuestion(questionId, opts = {}, view = mainMessageView) {
+    const thread = activeThreadForInlineQuestions(view);
     const pending = opts.pending || thread?.pending_question || null;
     if (!pending) return false;
     if (questionId != null && String(questionId) !== '') {
       const id = String(pending.id ?? pending.question_id ?? '');
       if (id && id !== String(questionId)) return false;
     }
-    return locateInlinePendingQuestion(pending, { focus: opts.focus !== false, maxAttempts: 8, attempts: 0 });
+    return locateInlinePendingQuestion(pending, { focus: opts.focus !== false, maxAttempts: 8, attempts: 0 }, view);
   }
-  // 本地回答成功后立即归档卡片并解除待回答强制展开。
-  function finalizeAnsweredQuestionUI(threadId, pending, action, payload) {
+  // 本地回答成功后立即归档卡片并解除待回答强制展开；view 必须与 threadId 同属目标视图。
+  function finalizeAnsweredQuestionUI(threadId, pending, action, payload, view = null) {
     if (!pending) return;
-    const thread = activeThreadForInlineQuestions();
+    const targetView = view && messageViews.has(view) ? view
+      : (messageViewForThread(threadId) || (String(threadId) === String(state.activeThreadId) ? mainMessageView : null));
+    if (!targetView) return;
+    const thread = activeThreadForInlineQuestions(targetView);
     const pendingId = String(pending.id ?? pending.question_id ?? '');
     const current = thread?.pending_question;
     const cleared = questionStateFromThread({awaiting_input: false, pending_question: null});
     if (current && String(current.id ?? current.question_id ?? '') === pendingId) {
       Object.assign(thread, cleared);
-      const row = state.threads?.find(item => String(item.id) === String(thread.id));
-      if (row) Object.assign(row, cleared);
     }
-    const messages = state.messages || [];
+    const row = state.threads?.find(item => String(item.id) === String(threadId));
+    if (row) Object.assign(row, cleared);
+    const messages = targetView.messages || [];
     const msgIndex = inlinePendingOwnerIndex(messages, pending);
     const msg = msgIndex >= 0 ? messages[msgIndex] : null;
     if (msg) {
       const resolution = resolveQuestionResolution(pending, {action, payload});
       applyQuestionResolutionToMessage(msg, pending, resolution);
+      // 线程态已清除时，消息上的旧 pending 字段不能再被内联卡片回退复用。
+      msg.awaiting_input = false;
+      msg.pending_question = null;
+      msg.pending_question_count = 0;
       // 提问归档后清除定位阶段写入的强制展开覆盖，让已答卡片随思考框按当前显示模式收起。
-      const traceScope = `${state.activePcSessionId || state.activeThreadId}_${msg.id}`;
-      for (const key of Array.from(state.traceOpenOverrides.keys())) {
-        if (key === `${traceScope}:think` || key.startsWith(`${traceScope}:think_`)) state.traceOpenOverrides.delete(key);
+      const traceScope = `${targetView.traceScope}_${msg.id}`;
+      for (const key of Array.from(targetView.traceOpenOverrides.keys())) {
+        if (key === `${traceScope}:think` || key.startsWith(`${traceScope}:think_`)) targetView.traceOpenOverrides.delete(key);
       }
-      const entry = cards.get(msg.id);
+      const entry = targetView.cards.get(msg.id);
       if (entry) entry.sig = null;
-      updateCard(msg, msgIndex);
+      updateCard(msg, msgIndex, null, targetView);
     }
-    if (typeof syncComposerActions === 'function') syncComposerActions();
-    try { inlineQuestionApi()?.refreshLocator?.(); } catch (_) {}
+    if (targetView === mainMessageView && typeof syncComposerActions === 'function') syncComposerActions();
+    if (targetView === mainMessageView) try { inlineQuestionApi()?.refreshLocator?.(); } catch (_) {}
   }
   let deferredSelection=false;
   function selectionProtects(node) {
     const selection=typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
     if(!node || !selection?.rangeCount || selection.isCollapsed || !selection.getRangeAt(0).intersectsNode(node))return false;
-    deferredSelection=true;return true;
+    // 仅主视图选区释放后触发主对话补渲，侧边视图不能污染主渲染调度。
+    if(messageViewForNode(node)===mainMessageView)deferredSelection=true;
+    return true;
   }
   const streamTokenTimers = new WeakMap();
   // 解包单片并仅合并相邻纯文本，保留其余仍在播放的柔焦片。
@@ -3025,6 +3194,8 @@
         if(units.length&&!units.at(-1).endsWith(' '))units[units.length-1]+=space;else units.push(space);
       }else units.push(graphemes[i++]);
     }
+    // 空白没有可渐显的字形：开头的空白并入下一片，避免生成纯空白柔焦片。
+    if(units.length>1&&!/\S/.test(units[0]))units.splice(0,2,units[0]+units[1]);
     if(!units.length)return [text];
     if(units.length<=4)return units;
     const waves=[];let current='',target=Math.max(1,text.length/4);
@@ -3056,6 +3227,12 @@
   }
   const streamTokenForbiddenTags = new Set(['PRE', 'CODE', 'A', 'BUTTON', 'SCRIPT', 'STYLE', 'TEXTAREA', 'SVG']);
   const streamTokenForbiddenSelector = '.math-tex,.mermaid-stage,.code-card,.md-file-chip,.file-chip,.command-chip';
+  // 待回答卡片自身或其直接承载行携带同一稳定 ID，位置变化时先移动旧节点再对齐。
+  function inlinePendingCardId(child) {
+    const card = child?.matches?.('.inline-question-card.is-pending') ? child : child?.querySelector?.(':scope > .inline-question-card.is-pending');
+    const id = card?.dataset?.inlineQuestionId ?? card?.getAttribute?.('data-inline-question-id');
+    return id == null ? '' : String(id);
+  }
   function morph(node, next, opts = {}) {
     if (!node || node.nodeName !== next.nodeName) { if(!selectionProtects(node))node?.replaceWith(next);return; }
     let streamToken = Boolean(opts.streamToken), passStream = streamToken;
@@ -3080,17 +3257,21 @@
       const nid = node.dataset?.inlineQuestionId ?? node.getAttribute?.('data-inline-question-id');
       const nextId = next.dataset?.inlineQuestionId ?? next.getAttribute?.('data-inline-question-id');
       if (nid && nextId && String(nid) === String(nextId)) {
-        try { inlineQuestionApi()?.mountOrSyncInlineQuestionDom?.(node, opts.msg || null, opts.pending || null); } catch (_) {}
+        try {
+          const view = opts.view || messageViewForNode(node);
+          const threadId = view?.threadId || view?.thread?.id || opts.pending?.thread_id || '';
+          inlineQuestionApi()?.mountOrSyncInlineQuestionDom?.(node, opts.msg || null, opts.pending || null, {threadId, view, viewId: view?.viewId});
+        } catch (_) {}
         return;
       }
     }
     if (streamTokenForbiddenTags.has(node.nodeName) || node.matches?.(streamTokenForbiddenSelector)) {
       streamToken = passStream = applyStreamToken = false;
     }
-    // 思考摘要按稳定角色 key 对齐：阶段切换只更新 label 内容，按钮与 caret 不拆建、不错位。
+    // 思考摘要按稳定角色 key 对齐：阶段切换只更新 label 内容，caret 不拆建、不错位。
     if (node.nodeName === 'SUMMARY' && next.nodeName === 'SUMMARY' && node.parentElement?.classList?.contains?.('codex-worklog')) {
       const keyOf = child => child?.nodeType === Node.ELEMENT_NODE
-        ? (child.classList.contains('worklog-sum-label') ? 'label' : child.classList.contains('worklog-expand-btn') ? 'expand' : child.classList.contains('trace-caret') ? 'caret' : '')
+        ? (child.classList.contains('worklog-sum-label') ? 'label' : child.classList.contains('worklog-sum-timer') ? 'timer' : child.classList.contains('trace-caret') ? 'caret' : '')
         : '';
       const oldChildren = [...node.childNodes], nextChildren = [...next.childNodes];
       let oldIndex = 0;
@@ -3099,7 +3280,7 @@
         const oldChild = key ? oldChildren.find((child, index) => index >= oldIndex && keyOf(child) === key) : null;
         if (oldChild) {
           if (oldChild !== node.childNodes[oldIndex]) node.insertBefore(oldChild, node.childNodes[oldIndex] || null);
-          morph(oldChild, nextChild, {});
+          morph(oldChild, nextChild, {msg:opts.msg || null,pending:opts.pending || null,view:opts.view || null});
         } else node.insertBefore(nextChild, node.childNodes[oldIndex] || null);
         oldIndex++;
       }
@@ -3113,11 +3294,27 @@
     // 仅对小型浅层子树做 isEqualNode 短路，避免在大型容器每一层都重复全子树 O(N*depth) 递归比对。
     if (node.childNodes.length === next.childNodes.length && node.childElementCount <= 4 && node.attributes.length === next.attributes.length && node.isEqualNode(next)) return;
     const traceFollow=node.classList.contains('trace-content') && node.scrollHeight-node.scrollTop-node.clientHeight<28;
-    // 属性同步前截留活跃动效类，避免整卡或局部 morph 半途掐断入场/折叠动画。
+    // 属性同步前截留活跃动效类；class 必须合并后一次比对/写入，不能先删除再加回。
     const activeMotion = preservedMotionClasses.filter(name => node.classList.contains(name));
-    for (const attr of [...node.attributes]) if (!next.hasAttribute(attr.name)) node.removeAttribute(attr.name);
-    for (const attr of next.attributes) if (node.getAttribute(attr.name)!==attr.value) node.setAttribute(attr.name,attr.value);
-    for (const name of activeMotion) node.classList.add(name);
+    for (const attr of [...node.attributes]) {
+      if (!next.hasAttribute(attr.name) && !(attr.name === 'class' && activeMotion.length)) node.removeAttribute(attr.name);
+    }
+    if (!next.hasAttribute('class') && activeMotion.length) {
+      const currentClasses = new Set((node.getAttribute('class') || '').split(/\s+/).filter(Boolean));
+      const targetClasses = new Set(activeMotion);
+      if (currentClasses.size !== targetClasses.size || [...targetClasses].some(name => !currentClasses.has(name))) node.setAttribute('class', [...targetClasses].join(' '));
+    }
+    for (const attr of next.attributes) {
+      let value = attr.value;
+      if (attr.name === 'class') {
+        const currentClasses = new Set((node.getAttribute('class') || '').split(/\s+/).filter(Boolean));
+        const targetClasses = new Set(`${value} ${activeMotion.join(' ')}`.split(/\s+/).filter(Boolean));
+        // 仅类名顺序不同也视为等价，避免无意义重设 class 触发动画重播。
+        if (currentClasses.size === targetClasses.size && [...targetClasses].every(name => currentClasses.has(name))) continue;
+        value = [...targetClasses].join(' ');
+      }
+      if (node.getAttribute(attr.name)!==value) node.setAttribute(attr.name,value);
+    }
     // 工具栏改为 header 后，首个子节点增删必须精确对齐，不能把旧正文错位 morph 成工具栏。
     let nodeIdx = 0, nextIdx = 0;
     if (node.classList?.contains?.('worklog-panel') && next.classList?.contains?.('worklog-panel')) {
@@ -3132,6 +3329,33 @@
     const nextChildren = [...next.childNodes];
     while (nextIdx < nextChildren.length) {
       const nextChild = nextChildren[nextIdx];
+      const nextPendingId = inlinePendingCardId(nextChild);
+      const currentChild = node.childNodes[nodeIdx];
+      const currentPendingId = inlinePendingCardId(currentChild);
+      // 当前旧节点是 pending 且与目标角色不符时，绝不能先按位置 morph 它；
+      // 优先把后面的同角色旧节点/普通节点换到前面，否则把新节点插在 pending 之前。
+      if (currentPendingId && currentPendingId !== nextPendingId) {
+        if (selectionProtects(currentChild)) return;
+        const candidate = [...node.childNodes].slice(nodeIdx + 1).find(child => nextPendingId
+          ? inlinePendingCardId(child) === nextPendingId
+          : !inlinePendingCardId(child) && !selectionProtects(child));
+        if (candidate) {
+          if (selectionProtects(candidate)) return;
+          node.insertBefore(candidate, currentChild);
+        } else {
+          node.insertBefore(nextChild, currentChild);
+          nodeIdx++;
+          nextIdx++;
+          continue;
+        }
+      }
+      // 前置思考/工具节点增删不能把旧提问卡片按位置替换掉；按 ID 原地对齐可保住焦点、IME 与动画。
+      if (nextPendingId) {
+        const oldPendingChild = [...node.childNodes].find(child => inlinePendingCardId(child) === nextPendingId);
+        if (oldPendingChild && oldPendingChild !== node.childNodes[nodeIdx] && !selectionProtects(oldPendingChild)) {
+          node.insertBefore(oldPendingChild, node.childNodes[nodeIdx] || null);
+        }
+      }
       if (applyStreamToken && nextChild.nodeType === Node.TEXT_NODE) {
         // 双指针按逻辑文本组对齐，节点列表只读快照，不能在遍历中直接切片。
         let groupEnd = nodeIdx;
@@ -3141,7 +3365,16 @@
         // 空组同样走波浪插入，补齐行内代码、加粗之后刚吐出的第一段新文本。
         if (nextChild.data.startsWith(logical)) {
           const delta = nextChild.data.slice(logical.length);
-          if (delta) {
+          if (delta && !/\S/.test(delta)) {
+            // 纯空白增量（如块级段落之间的换行）没有可渐显的字形；包成 span 会让前一段失去 :last-child，
+            // 多出的段落下边距在拆包时回落，贴底时整片内容随之下跳。直接并入纯文本，保持元素结构不变。
+            const tail = groupEnd > nodeIdx ? node.childNodes[groupEnd - 1] : null;
+            if (tail?.nodeType === Node.TEXT_NODE) tail.appendData(delta);
+            else node.insertBefore(document.createTextNode(delta), node.childNodes[groupEnd] || null);
+            let finalEnd = nodeIdx;
+            while(finalEnd<node.childNodes.length&&(node.childNodes[finalEnd].nodeType===Node.TEXT_NODE||node.childNodes[finalEnd].matches?.('span.mc-tok')))finalEnd++;
+            nodeIdx = finalEnd;
+          } else if (delta) {
             const groupStart = nodeIdx, pieces = splitStreamWave(delta);
             pieces.forEach((piece,idx)=>{
               let curEnd = groupStart;
@@ -3184,7 +3417,10 @@
           mergeStreamText(node);
         }
       }
-      if (node.childNodes[nodeIdx]) morph(node.childNodes[nodeIdx], nextChild, passStream ? {streamToken: true,streamTokenTarget:opts.streamTokenTarget,streamTokenRoot:opts.streamTokenRoot} : {});
+      const morphOpts = passStream
+        ? {streamToken:true,streamTokenTarget:opts.streamTokenTarget,streamTokenRoot:opts.streamTokenRoot,msg:opts.msg || null,pending:opts.pending || null,view:opts.view || null}
+        : {msg:opts.msg || null,pending:opts.pending || null,view:opts.view || null};
+      if (node.childNodes[nodeIdx]) morph(node.childNodes[nodeIdx], nextChild, morphOpts);
       else node.append(nextChild);
       nodeIdx++;
       nextIdx++;
@@ -3236,28 +3472,31 @@
     }
   }
   // 构造流式阶段轻量拓扑指纹，将 thinking / tool_events 文本变化拆出走局部槽位增量更新，不再每 100ms 击穿整卡重渲。
-  function streamCardMeta(msg, parsed, last, index) {
+  function streamCardMeta(msg, parsed, last, index, view = mainMessageView) {
     const tools = msg.tool_events || [];
     const { plan, events } = splitTraceTools(tools);
     const tailEvent = events.at(-1)?.tool;
     const planSig = plan.length ? plan.map(item => `${item.status}:${item.label}`).join('|') : '0';
     const toolSig = events.length ? `${events.length}:${events.some(({tool})=>tool.status==='running')?1:0}:${tailEvent?.status || ''}:${String(tailEvent?.output || '').length}:${String(tailEvent?.detail || '').length}` : '0';
-    const sm = ensureStageMetrics(msg), traceStreamSig = thinkingTraceSignature(sm);
+    const sm = ensureStageMetrics(msg), traceContentSig = thinkingTraceContentSignature(sm), traceStreamSig = thinkingTraceStreamSignature(sm);
     const rawLockQ = msg.stage_metrics?.lock_queue ?? sm?.lock_queue;
     // 等锁展示只关心阈值是否达到，原始毫秒心跳不得反复改变正文快速签名。
     const lockQueueSig = rawLockQ ? `${Boolean(rawLockQ.waiting)}:${Boolean(rawLockQ.concurrent)}:${rawLockQ.holders || ''}:${rawLockQ.overlaps || ''}:${Boolean(Number(rawLockQ.waited_ms || 0)>=500)}:${Boolean(rawLockQ.bypassed)}` : '';
     const bodyState = streamBodyState(msg, sm, parsed.content, index);
+    const thinkingContext = buildThinkingViewContext(msg, sm, parsed, index, view, bodyState);
     const effectiveBody = bodyState.body;
     const provisionalBody = bodyState.provisionalBody;
-    const displayMode = getThinkingDisplayMode(), livePhase = liveThinkingPhase(msg, sm, effectiveBody, tools);
+    const displayMode = getThinkingDisplayMode();
+    const summarySeg = thinkingContext.segments.filter(s => s.type === 'worklog').at(-1);
+    const livePhase = summarySeg ? thinkingContext.states.get(summarySeg.segIndex).phase : liveThinkingPhase(msg, sm, effectiveBody, tools, view);
     // 首字前分发状态独立入签名，确保连接提示能立即切为等待模型首字。
     const promptDispatched = Boolean(msg._promptDispatched || sm?.prompt_dispatched);
-    const awaitingInput=isMessageAwaitingInput(msg,index);
+    const awaitingInput=isMessageAwaitingInput(msg,index,view);
     const questionRunning=tools.some(item=>{const tool=item.tool||item;return tool.status==='running'&&isQuestionToolEvent(tool);});
     // 签名必须感知 question_brief 变化与待回答提问进退，确保思考槽及时原位刷新。
     const briefs=collectQuestionBriefCommentaries(msg,sm);
     const briefSig=briefs.length?briefs.map(entry=>`${entry.item?.id??''}:${String(entry.text).length}:${String(entry.text).slice(-24)}`).join('|'):'-';
-    const pendingQ=inlinePendingQuestionForMessage(msg,index);
+    const pendingQ=inlinePendingQuestionForMessage(msg,index,view);
     const pendingSig=pendingQ?`${pendingQ.id??pendingQ.question_id??''}:${pendingQ.tool_id??''}:${pendingQ.anchor_trace_id??''}:${inlineQuestionCount(pendingQ)}`:'-';
     // 快速签名只保留拓扑和大状态；计数、活动文案与 livePhase 都交给 thinkSig 局部刷新。
     const runTopoSig = (msg.subagent_runs || []).map(run => [run.id, Boolean(run.parent_run_id), visualRunStatus(run)]);
@@ -3265,7 +3504,7 @@
       const status=visualRunStatus(run);
       // 纯计时秒数交给头部普通刷新，留在快速签名里会每秒击穿正文柔焦。
       const elapsed=null;
-      const statusDetail=status==='error'?(run.error_text||''):queuedRunHint(run,status);
+      const statusDetail=isFailureRunStatus(status)?(run.error_text||''):queuedRunHint(run,status);
       // 账户解析结果与落库字段一并入签名，自动切号或账户回填时触发卡片头部增量刷新。
       const acct=subagentAccountInfo(run);
       return [run.id, run.model, status, run.tool_count, run.child_count, run.round_index, run.task_kind, statusDetail, elapsed, run.activity_kind || '', run.activity_text || '',
@@ -3273,10 +3512,12 @@
         run.stage_metrics?.effort_adjustment?.requested || '', run.stage_metrics?.effort_adjustment?.effective || '',
         Boolean(run?.stage_metrics?.replan?.needed || run?.stage_metrics?.checkpoint?.stopped)];
     });
-    const thinkSig = `${parsed.thinking.length}:${parsed.thinking.slice(-24)}:${traceStreamSig}:${thinkingDurationMs(msg, sm)}:${promptDispatched}:${lockQueueSig}:${awaitingInput}:${questionRunning}:${briefSig}:${pendingSig}:${livePhase}:${provisionalBody.length}:${provisionalBody.slice(-24)}:${JSON.stringify(runLiveSig)}`;
+    const thinkSig = `${parsed.thinking.length}:${parsed.thinking.slice(-24)}:${traceContentSig}:${promptDispatched}:${lockQueueSig}:${awaitingInput}:${questionRunning}:${briefSig}:${pendingSig}:${livePhase}:${provisionalBody.length}:${provisionalBody.slice(-24)}:${JSON.stringify(runLiveSig)}`;
     const instSig = (msg.instructions || []).map(i => `${i.id}:${i.status}:${(i.attachments||[]).length}`).join(',');
     const steerCount=thinkingTraceItems(sm).filter(item=>item.kind==='steer').length;
-    const segTopo = buildTurnSegments(msg, sm, parsed).map(s => s.type === 'worklog' ? `w${s.segIndex}${s.closedBySteer || s.closedBySubagent ? 'c' : 'o'}:${(s.inlineSubagentBatches || []).map(b => `${b.offset}:${b.runs.map(r => r.id).join('&')}`).join(',')}` : `st:${s.inst?.id || ''}`).join('|');
+    const segments = thinkingContext.segments;
+    const segTopo = segments.map(s => s.type === 'worklog' ? `w${s.segIndex}${s.closedBySteer || s.closedBySubagent ? 'c' : 'o'}:${(s.inlineSubagentBatches || []).map(b => `${b.offset}:${b.runs.map(r => r.id).join('&')}`).join(',')}` : `st:${s.inst?.id || ''}`).join('|');
+    const summaryHtml = summarySeg ? thinkingSummary(msg, sm, parsed, {...summarySeg,msgIndex:index}, view) : '';
     const effAdj = msg.stage_metrics?.effort_adjustment ?? sm?.effort_adjustment;
     const effAdjSig = effAdj ? `${effAdj.requested || ''}>${effAdj.effective || ''}` : '';
     const baseMeta = [
@@ -3286,46 +3527,19 @@
       effAdjSig,
       Boolean(effectiveBody), Boolean(effectiveBody.trim()),
       displayMode, promptDispatched, lockQueueSig,
-      state.permissionMode, last, index, state.activePcSessionId, state.activeThreadId
+      view.permissionMode, last, index, view.sessionId, view.threadId
     ];
     // 完整签名覆盖阶段、轨迹与耗时；快速路径仅排除可由局部槽位接手的轨迹/耗时变化。
-    const liveBarSig = liveStatusSignature(computeLiveStatusModel(msg, sm, parsed, effectiveBody, index));
+    const liveBarSig = liveStatusSignature(computeLiveStatusModel(msg, sm, parsed, effectiveBody, index, view));
     const meta = JSON.stringify([...baseMeta, planSig, traceStreamSig, thinkingDurationMs(msg, sm)]);
     const fastMeta = JSON.stringify(baseMeta);
-    return { meta, fastMeta, planSig, thinkSig, toolSig, liveBarSig, tools, events, livePhase, displayMode, traceStreamSig };
+    return { meta, fastMeta, planSig, thinkSig, toolSig, liveBarSig, tools, events, livePhase, displayMode, traceStreamSig, summaryHtml, thinkingContext };
   }
-  // 文档级只注册一次委托，兼容聊天容器延迟创建或后续替换。
-  // 捕获阶段先拦住“展开全量”按钮，避免事件继续传到 summary 的原生折叠处理。
-  if(typeof document !== 'undefined')document.addEventListener?.('click', event => {
-    const button=event.target?.closest?.('[data-expand-live-think]');
-    if(!button)return;
-    event.preventDefault?.();
-    event.stopPropagation?.();
-    const traceKey=button.dataset?.expandLiveThink||button.getAttribute?.('data-expand-live-think');
-    if(!traceKey)return;
-    setBoundedMap(state.traceOpenOverrides,traceKey,true,300);
-    const card=button.closest?.('[data-msg-idx]'),index=Number(card?.dataset?.msgIdx),msg=state.messages[index];
-    const det=[...(card?.querySelectorAll?.('details.codex-worklog')||[])].find(item=>item.dataset?.traceKey===traceKey);
-    if(det){
-      cancelThinkingAutoFold(det);
-      det.classList?.remove?.('is-live-viewport');
-      det.classList?.add?.('is-user-opened');
-      const panel=det.querySelector?.(':scope > .worklog-panel');
-      if(panel?.style)panel.style.maxHeight='';
-    }
-    if(msg&&card&&cards.has(msg.id)){
-      if(msg.trace_deferred||msg._traceNeedsFullUpgrade){msg._traceReadRequested=true;void readTrace(msg);}
-      if(/:think(?:_\d+)?$/.test(traceKey))maybeAutoTranslateThink(msg);
-      cards.get(msg.id).sig=null;
-      updateCard(msg,index);
-    }else if(det){
-      det.open=true;det.setAttribute?.('open','');
-      det.querySelector?.(':scope > summary [data-expand-live-think]')?.remove?.();
-    }
-  }, true);
   if(typeof document !== 'undefined')document.addEventListener?.('click', async event => {
     const button=event.target?.closest?.('#chatStream [data-bypass-lock], [data-bypass-lock]');
     if(!button || button.disabled)return;
+    const view=messageViewForNode(button);
+    if(!view.capabilities.bypassLock)return;
     const tid=button.dataset.bypassLock;
     if(!tid)return;
     button.disabled=true;
@@ -3333,7 +3547,7 @@
     catch(err){button.disabled=false;showToast(err.message);}
   });
   // 思考稳定前缀晋升后按元素节点回收柔焦片，避免误伤尾部仍在播放的片段。
-  function flattenStableThinkingTokens(det,msg,sm,parsed,seg) {
+  function flattenStableThinkingTokens(det,msg,sm,parsed,seg,view=mainMessageView) {
     if (!det?.querySelectorAll || !parsed) return;
     const trace=seg.items||thinkingTraceItems(sm), segIdx=seg.segIndex??0;
     const slots=[];
@@ -3341,7 +3555,7 @@
     if(!fullTrace.length&&String(parsed.thinking||'').trim())slots.push(segIdx?`think_${msg.id}_${segIdx}`:`think_${msg.id}`);
     trace.forEach((item,itemIndex)=>{if(item.kind==='thinking')slots.push(`think_${msg.id}_${segIdx}_${itemIndex}`);});
     const roots=[...det.querySelectorAll('.worklog-think-prose')];
-    const session=`${state.activePcSessionId||state.activeThreadId||''}`;
+    const session=`${view.cacheScope}`;
     roots.forEach((root,rootIndex)=>{
       const cached=thinkingStreamMdCache.get(`${session}\0${slots[rootIndex]||''}`);
       if(!cached?.parts?.stable)return;
@@ -3352,114 +3566,476 @@
   }
   // follow=false 时仅复用具名业务节点补偿阅读锚点，程序滚动保护避免误判用户滚动。
   let scrollAnchorDepth = 0;
+  let cardBatchDepth = 0;
   function chatScrollAnchorKey(node) {
     const id=node?.dataset?.subagentId, trace=node?.dataset?.traceKey, message=node?.dataset?.msgId;
     return id ? `subagent:${id}` : trace ? `trace:${trace}` : message != null ? `message:${message}` : '';
   }
+  // 只读取视口附近的少量顶层块，避免对全表节点逐个 getBoundingClientRect / getComputedStyle。
   function captureChatScrollAnchor() {
     if (typeof document === 'undefined' || follow !== false || scrollPositioning || scrollAnchorDepth) return null;
     const sc = $('chatScroll');
-    if (!sc || sc.classList.contains('is-positioning') || $('chatStream')?.querySelector?.('.codex-worklog.is-auto-folding')) return null;
+    if (!sc || sc.classList.contains('is-positioning')) return null;
+    const stream = $('chatStream') || sc.querySelector?.('#chatStream');
+    if (!stream) return null;
     const viewport = sc.getBoundingClientRect();
     if (!viewport.height) return null;
-    // 只锚定具名业务节点；思考段落会随流式切分复用，绝不能作为阅读锚点。
-    const candidates = sc.querySelectorAll('#chatStream [data-msg-id], #chatStream .subagent-card[data-subagent-id], #chatStream details.codex-worklog[data-trace-key], #chatStream details.codex-subagent-group[data-trace-key]');
-    let anchor = null, fallback = null, best = Infinity, fallbackHeight = Infinity;
+    const named = '[data-msg-id], .subagent-card[data-subagent-id], details.codex-worklog[data-trace-key], details.codex-subagent-group[data-trace-key]';
     const target = viewport.top + 8;
-    for (const node of candidates) {
-      const rect = node.getBoundingClientRect(), style = getComputedStyle(node);
-      if (!rect.height || rect.width < 8 || rect.bottom <= viewport.top + 4 || rect.top >= viewport.bottom - 4 || style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) continue;
+    const topLevel = stream.children;
+    if (!topLevel?.length) return null;
+    // 顶层消息块按文档顺序排列，二分找到首个与视口相交的块，不再扫描整张列表。
+    let lo = 0, hi = topLevel.length - 1, start = hi;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (topLevel[mid].getBoundingClientRect().bottom <= viewport.top + 4) lo = mid + 1;
+      else { start = mid; hi = mid - 1; }
+    }
+    let anchor = null, fallback = null, best = Infinity, fallbackHeight = Infinity, anchorTop = 0, fallbackTop = 0;
+    const consider = node => {
+      const rect = node.getBoundingClientRect();
+      if (!rect.height || rect.width < 8 || rect.bottom <= viewport.top + 4 || rect.top >= viewport.bottom - 4) return;
+      if (typeof node.checkVisibility === 'function' && !node.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return;
       if (rect.top >= viewport.top + 4 && rect.top < viewport.bottom - 4) {
         const distance = Math.abs(rect.top - target);
-        if (distance < best) { best = distance; anchor = node; }
+        if (distance < best) { best = distance; anchor = node; anchorTop = rect.top; }
       } else if (rect.top <= viewport.top + 4 && rect.bottom > viewport.top + 4 && rect.height < fallbackHeight) {
-        fallbackHeight = rect.height; fallback = node;
+        fallbackHeight = rect.height; fallback = node; fallbackTop = rect.top;
       }
+    };
+    for (let i = Math.max(0, start - 1); i < topLevel.length; i++) {
+      const block = topLevel[i], blockRect = block.getBoundingClientRect();
+      if (blockRect.top >= viewport.bottom - 4) break;
+      if (blockRect.bottom <= viewport.top + 4) continue;
+      if (block.matches?.(named)) consider(block);
+      for (const node of block.querySelectorAll?.(named) || []) consider(node);
     }
-    anchor ||= fallback;
-    const anchorKey = chatScrollAnchorKey(anchor);
-    if (!anchor || !anchorKey) return null;
+    const chosen = anchor || fallback;
+    const anchorKey = chatScrollAnchorKey(chosen);
+    if (!chosen || !anchorKey) return null;
     scrollAnchorDepth++;
-    return {node: anchor, anchorKey, oldTop: anchor.getBoundingClientRect().top, sc, beforeTop: sc.scrollTop};
+    return {node: chosen, anchorKey, oldTop: anchor ? anchorTop : fallbackTop, sc, beforeTop: sc.scrollTop};
   }
   function restoreChatScrollAnchor(anchor) {
     if (!anchor) return;
     scrollAnchorDepth = Math.max(0, scrollAnchorDepth - 1);
+    const sc = anchor.sc;
     if (scrollAnchorDepth || follow !== false || scrollPositioning || !anchor.node.isConnected ||
-      chatScrollAnchorKey(anchor.node) !== anchor.anchorKey || anchor.sc.scrollTop !== anchor.beforeTop ||
-      anchor.sc.classList.contains('is-positioning') || $('chatStream')?.querySelector?.('.codex-worklog.is-auto-folding')) return;
+      chatScrollAnchorKey(anchor.node) !== anchor.anchorKey || sc.classList.contains('is-positioning')) return;
+    // 先读完所有几何量，再统一写 scrollTop，避免写后回读触发强制回流。
+    const currentTop = sc.scrollTop;
+    if (currentTop !== anchor.beforeTop) return;
     const delta = anchor.node.getBoundingClientRect().top - anchor.oldTop;
     if (!Number.isFinite(delta) || Math.abs(delta) < 0.5) return;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     // 大块子代理或长思考展开常超过一屏；只做有限值与滚动边界保护，不能再按屏高放弃补偿。
     const maxScrollTop = Math.max(0, anchor.sc.scrollHeight - anchor.sc.clientHeight);
-    const nextTop = anchor.sc.scrollTop + delta;
+    const nextTop = Math.max(0, Math.min(maxScrollTop, currentTop + delta));
     if (!Number.isFinite(nextTop) || !Number.isFinite(maxScrollTop)) return;
     programmaticScrollUntil = Math.max(programmaticScrollUntil, now + 80);
-    anchor.sc.scrollTop = Math.max(0, Math.min(maxScrollTop, nextTop));
-    lastTrackedScrollTop = anchor.sc.scrollTop;
+    sc.scrollTop = nextTop;
+    lastTrackedScrollTop = nextTop;
   }
-  function updateStreamingThinkingSlot(node, msg, parsed, index) {
+  // 阅读位置保持层：follow=false 时以视口顶部最深的可见阅读块为锚点，按其内容坐标位移校正 scrollTop。
+  // .chat-scroll 关闭了 overflow-anchor，iPad Safari 也不支持滚动锚定；上方流式增量、自动折叠、
+  // 子代理面板伸缩以及下方内容收缩导致的 scrollTop 钳制都只能在这里统一抵消。
+  // 锚点内容坐标未变的滚动（用户手势、查找、程序跳转）一律视为有意滚动，只重选锚点不回写。
+  const READING_LEAF_SELECTOR = 'p,li,pre,blockquote,table,h1,h2,h3,h4,h5,h6,summary,hr,img,svg,video,canvas,.asst-head,.user-pill,.compact-divider,.compact-pending';
+  // 垫高后至少留出的底部余量须大于滚动监听回到跟随态的 90px 阈值，否则恢复位置后会被翻回跟随并贴底。
+  const READING_FLOOR_GAP = 96;
+  // 状态挂在函数属性上，避免 renderStream 首帧早于本段 let 初始化时触发暂时性死区。
+  function readingKeeperState() {
+    return readingKeeperState.s || (readingKeeperState.s = {
+      bound: false, anchor: null, raf: 0, settleUntil: 0, touchAt: 0, dragAt: 0,
+      gestureUntil: 0, intentUntil: 0, lastIntentScrollAt: 0, toggleUntil: 0, floor: null, floorPx: 0, dirty: false, frozen: null,
+    });
+  }
+  const readingNow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  // 等待秒表原位刷新：仅改写文本节点数据，保留思考摘要子树节点身份（避免 textContent 整段重建）。
+  if (typeof updateThinkingWaitingClocks === 'function') {
+    const setTextPreserveNode = (el, text) => {
+      if (!el) return;
+      const next = String(text);
+      if (el.textContent === next) return;
+      if (el.firstChild?.nodeType === 3 && el.childNodes?.length === 1) el.firstChild.data = next;
+      else el.textContent = next;
+    };
+    updateThinkingWaitingClocks = function(article, elapsedMs) {
+      if (!article || typeof article.querySelector !== 'function') return;
+      const seconds = Math.floor(Math.max(0, Number(elapsedMs) || 0) / 1000);
+      const waitSec = article.querySelector('.pulse-wait-sec');
+      if (waitSec) setTextPreserveNode(waitSec, String(seconds));
+      const waitingText = typeof formatThinkingWaitingText === 'function'
+        ? formatThinkingWaitingText(elapsedMs) : `思考中，已 ${seconds} 秒`;
+      const replaceWaitingPrefix = el => {
+        if (!el) return;
+        const current = String(el.textContent || '');
+        if (!current.startsWith('思考中，已 ')) return;
+        const next = current.replace(/^思考中，已 \d+ 秒/, waitingText);
+        if (next !== current) setTextPreserveNode(el, next);
+      };
+      replaceWaitingPrefix(article.querySelector('[data-live-thinking-wait="1"] .turn-live-label'));
+      for (const el of article.querySelectorAll?.('.worklog-sum-label .worklog-sum-text') || []) replaceWaitingPrefix(el);
+    };
+  }
+  // 记录用户滚动意图与最近一次上滑时间，供零死区脱锁和主动下滑恢复跟随判定使用。
+  let lastUserScrollIntentAt = -1e9;
+  let lastUserUpIntentAt = -1e9;
+  // 程序主动跳转（导航、问题卡定位、诊断跳转等）前调用，期间不回写 scrollTop，以免打断平滑滚动。
+  function markChatScrollIntent(ms = 900) {
+    const k = readingKeeperState();
+    k.intentUntil = Math.max(k.intentUntil, readingNow() + ms);
+    k.anchor = null;
+  }
+  function readingGestureActive(k, now) {
+    // 触摸或拖动滚动条最多按 10 秒计，防止丢失结束事件后永久停止保持。
+    return (k.touchAt && now - k.touchAt < 10000) || (k.dragAt && now - k.dragAt < 10000) ||
+      now < k.gestureUntil || now < k.intentUntil || now - k.lastIntentScrollAt < 160;
+  }
+  function releaseReadingFloor() {
+    const k = readingKeeperState.s;
+    if (!k) return;
+    k.anchor = null;
+    if (k.floor && k.floorPx) { k.floorPx = 0; k.floor.style.height = '0px'; }
+  }
+  // 用布局偏移累加内容坐标，不受 transform 入场动画与当前 scrollTop 影响。
+  function readingContentTop(el, sc) {
+    let top = 0, node = el;
+    while (node && node !== sc) { top += node.offsetTop || 0; node = node.offsetParent; }
+    if (node === sc) return top;
+    return el.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop;
+  }
+  function pickReadingAnchorAt(sc, stream, scRect, line) {
+    const nodes = [], path = [];
+    let parent = stream;
+    for (let depth = 0; depth < 16 && parent; depth++) {
+      let picked = null, index = -1, pickedStyle = null, below = null, belowIndex = -1, belowStyle = null;
+      const kids = parent.children;
+      for (let i = 0; i < kids.length; i++) {
+        const el = kids[i], r = el.getBoundingClientRect();
+        if ((!r.height && !r.width) || r.bottom <= line || r.top >= scRect.bottom) continue;
+        const cs = getComputedStyle(el);
+        // 悬浮、粘顶元素的位置随滚动变化，不能作为内容锚点。
+        if (cs.position === 'absolute' || cs.position === 'fixed' || cs.position === 'sticky') continue;
+        if (r.top <= line) { picked = el; index = i; pickedStyle = cs; break; }
+        if (!below) { below = el; belowIndex = i; belowStyle = cs; }
+      }
+      if (!picked) { picked = below; index = belowIndex; pickedStyle = belowStyle; }
+      if (!picked) break;
+      nodes.push(picked);
+      path.push({i: index, tag: picked.tagName, pos: readingContentTop(picked, sc)});
+      if (picked.matches?.(READING_LEAF_SELECTOR) || !picked.firstElementChild) break;
+      // 内部滚动容器自带滚动位置，锚点停在容器本身。
+      if (/(auto|scroll)/.test(pickedStyle.overflowY) && picked.scrollHeight > picked.clientHeight + 1) break;
+      parent = picked;
+    }
+    if (!nodes.length) return null;
+    const root = nodes[0];
+    const key = root.dataset?.msgId != null ? ['data-msg-id', root.dataset.msgId]
+      : root.dataset?.compactId != null ? ['data-compact-id', root.dataset.compactId] : null;
+    return {nodes, path, key, sig: String(nodes.at(-1).textContent || '').trim().slice(0, 64)};
+  }
+  // 视口内取多条探测线各选一个锚点：整段重绘替换掉顶部锚点时，下方仍存活的节点依然能给出精确位移。
+  function pickReadingAnchor(sc, stream) {
+    const scRect = sc.getBoundingClientRect();
+    if (!scRect.height) return null;
+    const headerBottom = document.querySelector('.floating-header')?.getBoundingClientRect?.().bottom || 0;
+    const line = Math.max(scRect.top, Math.min(headerBottom, scRect.bottom - 48)) + 8;
+    const span = Math.max(0, scRect.bottom - 24 - line), list = [];
+    for (const ratio of [0, 0.3, 0.6, 1]) {
+      const anchor = pickReadingAnchorAt(sc, stream, scRect, line + span * ratio);
+      if (anchor && !list.some(item => item.nodes.at(-1) === anchor.nodes.at(-1))) list.push(anchor);
+    }
+    if (!list.length) return null;
+    return {sc, list, st: sc.scrollTop, scope: `${state.activePcSessionId || ''}|${state.activeThreadId || ''}`};
+  }
+  const readingVisible = (node, stream) => Boolean(node?.isConnected && stream.contains(node) && node.getClientRects().length);
+  function locateReadingAnchor(a, stream) {
+    for (const item of a.list) {
+      const leaf = item.nodes.at(-1);
+      if (readingVisible(leaf, stream)) return {el: leaf, pos: item.path.at(-1).pos};
+    }
+    // 锚点全被替换：在最深的存活祖先内按同标签与文本前缀找回同一段内容，取离原位置最近者。
+    for (const item of a.list) {
+      if (item.sig.length < 6) continue;
+      let scope = stream;
+      for (let d = item.nodes.length - 2; d >= 0; d--) if (readingVisible(item.nodes[d], stream)) { scope = item.nodes[d]; break; }
+      const pos = item.path.at(-1).pos, tag = item.path.at(-1).tag;
+      let best = null, bestDistance = Infinity, scanned = 0;
+      for (const node of scope.getElementsByTagName(tag)) {
+        if (++scanned > 800) break;
+        if (!node.getClientRects().length || !String(node.textContent || '').trim().startsWith(item.sig)) continue;
+        const distance = Math.abs(readingContentTop(node, a.sc) - pos);
+        if (distance < bestDistance) { bestDistance = distance; best = node; }
+      }
+      if (best) return {el: best, pos};
+    }
+    // 最后退回按下标与标签逐层找回首个锚点。
+    const first = a.list[0];
+    let depth = -1, el = null;
+    for (let d = first.nodes.length - 1; d >= 0; d--) if (readingVisible(first.nodes[d], stream)) { depth = d; el = first.nodes[d]; break; }
+    if (!el) {
+      if (!first.key || typeof CSS === 'undefined' || typeof CSS.escape !== 'function') return null;
+      el = stream.querySelector(`:scope > [${first.key[0]}="${CSS.escape(String(first.key[1]))}"]`);
+      if (!el || !el.getClientRects().length) return null;
+      depth = 0;
+    }
+    for (let d = depth + 1; d < first.path.length; d++) {
+      const next = el.children[first.path[d].i];
+      if (!next || next.tagName !== first.path[d].tag || !next.getClientRects().length) break;
+      el = next; depth = d;
+    }
+    return {el, pos: first.path[depth].pos};
+  }
+  function readingFloor(sc) {
+    const k = readingKeeperState();
+    if (!k.floor) {
+      k.floor = document.createElement('div');
+      k.floor.className = 'chat-reading-floor';
+      k.floor.setAttribute('aria-hidden', 'true');
+      k.floor.style.cssText = 'height:0;margin:0;padding:0;border:0;pointer-events:none;overflow-anchor:none';
+      k.floorPx = 0;
+    }
+    if (k.floor.parentNode !== sc || sc.lastElementChild !== k.floor) sc.append(k.floor);
+    return k.floor;
+  }
+  function applyReadingTarget(k, sc, target, allowFloor) {
+    // 读阶段：一次性取齐几何量，写 floor/style 后绝不再回读 scrollHeight。
+    const ch = sc.clientHeight, scrollHeight = sc.scrollHeight, currentTop = sc.scrollTop;
+    const oldFloorPx = k.floorPx || 0, contentH = Math.max(0, scrollHeight - oldFloorPx);
+    let nextFloorPx = oldFloorPx, max = Math.max(0, scrollHeight - ch);
+    if (target > max + 0.5) {
+      if (allowFloor) {
+        const need = Math.ceil(target + ch + READING_FLOOR_GAP - contentH);
+        if (need > nextFloorPx) nextFloorPx = need;
+      }
+      max = Math.max(0, contentH + nextFloorPx - ch);
+      target = Math.min(target, max);
+    }
+    target = Math.max(0, target);
+    // 写阶段：先写垫块高度，再写 scrollTop，不读回任何布局属性。
+    if (nextFloorPx !== oldFloorPx) {
+      if (nextFloorPx > 0) {
+        const floor = readingFloor(sc);
+        floor.style.height = `${nextFloorPx}px`;
+      } else if (k.floor) {
+        k.floor.style.height = '0px';
+      }
+      k.floorPx = nextFloorPx;
+    }
+    if (Math.abs(currentTop - target) < 0.5) return;
+    programmaticScrollUntil = Math.max(programmaticScrollUntil, readingNow() + 80);
+    sc.scrollTop = target;
+    lastTrackedScrollTop = target;
+  }
+  // 垫高只保证当前视口不被钳制并留出余量，随下方内容增长或用户上移逐步收回。
+  function shrinkReadingFloor(k, sc) {
+    if (!k.floorPx || !k.floor) return;
+    // 读阶段完成后只写一次高度。
+    const ch = sc.clientHeight, scrollHeight = sc.scrollHeight, scrollTop = sc.scrollTop;
+    const contentH = Math.max(0, scrollHeight - k.floorPx);
+    const keep = Math.max(0, Math.ceil(scrollTop + ch + READING_FLOOR_GAP - contentH));
+    if (keep < k.floorPx) { k.floorPx = keep; k.floor.style.height = `${keep}px`; }
+  }
+  function runReadingKeeper() {
+    if (typeof document === 'undefined') return;
+    const k = readingKeeperState(), sc = $('chatScroll'), stream = $('chatStream');
+    if (!sc || !stream) return;
+    const active = follow === false && !scrollPositioning && state.messages.length > 0 &&
+      !sc.classList.contains('is-positioning');
+    if (!active) { releaseReadingFloor(); return; }
+    // ===== 读阶段：先取齐滚动几何，再定位锚点与采集下一帧锚点，期间不写样式/scrollTop =====
+    const st = sc.scrollTop, ch = sc.clientHeight, scrollHeight = sc.scrollHeight;
+    if (!ch) { releaseReadingFloor(); return; }
+    const now = readingNow(), a = k.anchor;
+    const scope = `${state.activePcSessionId || ''}|${state.activeThreadId || ''}`;
+    let target = null, allowFloor = false;
+    if (a && a.sc === sc && a.scope === scope && !readingGestureActive(k, now)) {
+      const hit = locateReadingAnchor(a, stream);
+      if (hit) {
+        const shift = readingContentTop(hit.el, sc) - hit.pos;
+        const toggling = now < k.toggleUntil;
+        // 上方自然增长只推动阅读内容，不撑垫块；只有内容收缩导致的钳制才允许垫高。
+        if (Math.abs(shift) >= 1) { target = a.st + shift; allowFloor = !toggling && shift < 0; }
+        // 锚点没动但 scrollTop 变小：要么正被压在新的最大值（下方收缩），要么是重绘中途先删后加、
+        // 被中间态钳低后内容又长回来（无任何脚本滚动调用）。两者都不是用户滚动，垫高后恢复原位。
+        else if (!toggling && st < a.st - 1 && (k.dirty || st >= scrollHeight - ch - 1)) { target = a.st; allowFloor = true; }
+      }
+    }
+    const nextAnchor = pickReadingAnchor(sc, stream);
+    // ===== 计算阶段：基于同一份只读几何快照推导垫块与目标滚动位置 =====
+    const oldFloorPx = k.floorPx || 0, contentH = Math.max(0, scrollHeight - oldFloorPx);
+    let nextFloorPx = oldFloorPx, targetTop = st;
+    if (target != null) {
+      const max0 = Math.max(0, scrollHeight - ch);
+      if (target > max0 + 0.5) {
+        if (allowFloor) {
+          const need = Math.ceil(target + ch + READING_FLOOR_GAP - contentH);
+          if (need > nextFloorPx) nextFloorPx = need;
+        }
+        const maxAfter = Math.max(0, contentH + nextFloorPx - ch);
+        targetTop = Math.max(0, Math.min(target, maxAfter));
+      } else {
+        targetTop = Math.max(0, Math.min(target, max0));
+      }
+    }
+    const keep = Math.max(0, Math.ceil(targetTop + ch + READING_FLOOR_GAP - contentH));
+    if (keep < nextFloorPx) nextFloorPx = keep;
+    const maxFinal = Math.max(0, contentH + nextFloorPx - ch);
+    if (targetTop > maxFinal) targetTop = maxFinal;
+    // ===== 写阶段：统一提交垫块高度与 scrollTop，写后不再读取布局 =====
+    if (nextFloorPx !== oldFloorPx) {
+      if (nextFloorPx > 0) {
+        const floor = readingFloor(sc);
+        floor.style.height = `${nextFloorPx}px`;
+      } else if (k.floor) {
+        k.floor.style.height = '0px';
+      }
+      k.floorPx = nextFloorPx;
+    }
+    const moved = target != null && Math.abs(st - targetTop) >= 0.5;
+    if (moved) {
+      programmaticScrollUntil = Math.max(programmaticScrollUntil, now + 80);
+      sc.scrollTop = targetTop;
+      lastTrackedScrollTop = targetTop;
+    }
+    k.dirty = false;
+    if (nextAnchor) { nextAnchor.st = moved ? targetTop : st; k.anchor = nextAnchor; }
+    else k.anchor = null;
+  }
+  // 非跟随态整卡重绘期间锁住消息流高度，避免先删后加的中间态把 scrollTop 钳低。
+  function freezeReadingHeight() {
+    if (typeof document === 'undefined' || follow !== false || scrollPositioning) return false;
+    const k = readingKeeperState(), stream = $('chatStream');
+    if (k.frozen || !stream?.style) return false;
+    const height = Number(stream.offsetHeight) || 0;
+    if (!height) return false;
+    k.frozen = {stream, prev: stream.style.minHeight};
+    stream.style.minHeight = `${height}px`;
+    return true;
+  }
+  function thawReadingHeight(frozen) {
+    const k = readingKeeperState.s;
+    if (!frozen || !k?.frozen) return;
+    const {stream, prev} = k.frozen;
+    k.frozen = null;
+    stream.style.minHeight = prev;
+  }
+  function bindReadingKeeper() {
+    const k = readingKeeperState();
+    if (k.bound || typeof document === 'undefined' || typeof requestAnimationFrame !== 'function') return;
+    const sc = $('chatScroll'), stream = $('chatStream');
+    if (!sc || !stream || typeof sc.addEventListener !== 'function') return;
+    k.bound = true;
+    const passive = {passive: true}, capture = {passive: true, capture: true};
+    // ResizeObserver / scroll / MutationObserver 统一合批到单帧 rAF，避免同帧多次重入与读写交错。
+    const settle = () => {
+      if (k.raf) return;
+      k.raf = requestAnimationFrame(() => {
+        k.raf = 0;
+        try { runReadingKeeper(); } catch (_) {}
+        if (readingNow() < k.settleUntil && follow === false) settle();
+      });
+    };
+    sc.addEventListener('scroll', () => {
+      const now = readingNow();
+      if (readingGestureActive(k, now)) { k.lastIntentScrollAt = now; settle(); return; }
+      // 非手势滚动也走单帧 rAF 合批，避免滚动事件同帧反复进入阅读位置保持层。
+      settle();
+    }, passive);
+    sc.addEventListener('wheel', () => { k.gestureUntil = Math.max(k.gestureUntil, readingNow() + 220); }, passive);
+    sc.addEventListener('touchstart', () => { k.touchAt = readingNow(); }, passive);
+    const touchEnd = event => {
+      if (event.touches?.length) return;
+      k.touchAt = 0;
+      k.gestureUntil = Math.max(k.gestureUntil, readingNow() + 260);
+    };
+    sc.addEventListener('touchend', touchEnd, passive);
+    sc.addEventListener('touchcancel', touchEnd, passive);
+    sc.addEventListener('pointerdown', event => { if (event.target === sc) k.dragAt = readingNow(); }, passive);
+    document.addEventListener('pointerdown', event => {
+      const target = event.target;
+      if (target?.closest?.('#chatStream')) {
+        k.toggleUntil = readingNow() + 700;
+        if (event.pointerType !== 'touch') k.dragAt = readingNow();
+        return;
+      }
+      if (target === sc || target?.closest?.('.composer-stage')) return;
+      markChatScrollIntent(900);
+    }, capture);
+    const pointerEnd = () => {
+      if (!k.dragAt) return;
+      k.dragAt = 0;
+      k.gestureUntil = Math.max(k.gestureUntil, readingNow() + 200);
+    };
+    document.addEventListener('pointerup', pointerEnd, capture);
+    document.addEventListener('pointercancel', pointerEnd, capture);
+    document.addEventListener('keydown', event => {
+      if (event.target?.closest?.('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return;
+      markChatScrollIntent(700);
+    }, capture);
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(records => {
+        if (follow !== false) return;
+        // 计时器只替换文本节点，不会让内容先变短；元素删除与属性切换才可能触发中间态钳制。
+        if (!k.dirty) k.dirty = records.some(record => record.type === 'attributes' ||
+          (record.type === 'childList' && [...record.removedNodes].some(node => node.nodeType === 1)));
+        k.settleUntil = readingNow() + 300;
+        settle();
+      }).observe(stream, {subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'open', 'hidden', 'style']});
+    }
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(() => { k.dirty = true; settle(); });
+      observer.observe(stream);
+      observer.observe(sc);
+    }
+  }
+  function updateStreamingThinkingSlot(node, msg, parsed, index, view = mainMessageView, thinkingContext = null) {
     const det = [...(node?.querySelectorAll?.('details.trace-item.is-thinking.codex-worklog')||[])].at(-1);
     if (!det) return;
-    const sm = ensureStageMetrics(msg), scope = `${state.activePcSessionId || state.activeThreadId}_${msg.id}`;
-    const effectiveBody = promotedStreamBody(msg, sm, parsed.content, index);
-    const trans = state.thinkTranslations.get(thinkTranslationKey(msg));
+    const sm = ensureStageMetrics(msg), scope = `${view.traceScope}_${msg.id}`;
+    const context = thinkingContext || buildThinkingViewContext(msg, sm, parsed, index, view);
+    const trans = state.thinkTranslations.get(thinkTranslationKey(msg,view));
     const details = (id, cls, sumText, inside, auto = false) => {
-      const key = `${scope}:${id}`, expanded = state.traceOpenOverrides.get(key) ?? auto;
+      const key = `${scope}:${id}`, expanded = view.traceOpenOverrides.get(key) ?? auto;
       const content = typeof inside === 'function' ? (expanded ? inside() : '') : inside;
       return `<details class="trace-item ${cls}" data-trace-key="${escapeHtml(key)}" ${expanded ? 'open' : ''}><summary><span class="trace-caret" aria-hidden="true">▸</span>${sumText}</summary>${content}</details>`;
     };
-    const segments=buildTurnSegments(msg,sm,parsed).filter(seg=>seg.type==='worklog');
+    const segments=context.segments.filter(seg=>seg.type==='worklog');
     const seg=segments.at(-1)||{items:segmentTraceItems(sm),segIndex:0,final:true,closedBySteer:false,closedBySubagent:false};
-    const pendingForMsg=inlinePendingQuestionForMessage(msg,index);
+    const pendingForMsg=inlinePendingQuestionForMessage(msg,index,view);
     const segPending=Boolean(pendingForMsg)&&(seg.final??true);
-    const traceKey = det.dataset?.traceKey || worklogTraceScope(msg, seg.segIndex);
-    // 流式局部更新与整卡渲染使用同一套封口折叠和显式覆盖规则；待回答默认展开但尊重手动收起。
-    const segAutoOpen = segPending ? true : ((seg.closedBySteer || seg.closedBySubagent) ? getThinkingDisplayMode() === "expanded" : thinkingOpenForMode(msg, sm, effectiveBody));
-    const open = state.traceOpenOverrides.has(traceKey) ? state.traceOpenOverrides.get(traceKey) : segAutoOpen;
-    const liveViewport = isLiveThinkingViewport(msg, open, traceKey, segPending, seg);
-    const shouldStickPanel = liveThinkingPanelShouldStick(det);
-    const autoFolding = !segPending && det.open === true && !open && state.traceOpenOverrides.get(traceKey) === undefined;
-    const autoFoldingInProgress = Boolean(det.classList?.contains?.('is-auto-folding') && det._autoFoldTimer);
-    const scrollAnchor = autoFolding ? null : captureChatScrollAnchor();
-    try {
-    // 折叠过渡期间只同步提问等外围状态，绝不 morph 面板或重启动画。
-    if (!autoFoldingInProgress) {
+    const traceKey = det.dataset?.traceKey || worklogTraceScope(msg, seg.segIndex, view);
+    const viewState = context.states.get(seg.segIndex) || computeThinkingViewState(msg, sm, context.bodyState.body, seg, index, view, context.bodyState.roundKey);
     // 收起、自动收拢或终态都立即摊平，保证思考区不遗留柔焦片。
-    if(msg.status!=='streaming'||!det.open||autoFolding)flattenStreamTokens(det);
-    const canFoldSmoothly = autoFolding && det.querySelector?.('.worklog-panel') && typeof setTimeout === 'function' &&
-      !motionReduced() && !document.hidden && typeof window !== 'undefined';
-    if (canFoldSmoothly) startThinkingAutoFold(det, msg, sm, parsed, seg, traceKey);
-    else {
-      cancelThinkingAutoFold(det);
-      const next = document.createElement('template');
-      const deferredHtml='<div role="status">正在读取明细…</div>';
-      const slotBody = open ? (msg.trace_deferred ? (segPending ? deferredHtml+renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index) : deferredHtml) : renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index)) : '';
-      const expandLiveButton=liveViewport?`<button type="button" class="worklog-expand-btn" data-expand-live-think="${escapeHtml(traceKey)}" aria-label="展开查看完整思考">展开</button>`:'';
-      next.innerHTML = `<details class="trace-item is-thinking is-worklog codex-worklog${seg.items?.length?' has-trace-stream':''}${liveViewport?' is-live-viewport':''}${open&&state.traceOpenOverrides.get(traceKey)===true?' is-user-opened':''}${segPending?' is-awaiting-question':''}" data-trace-key="${escapeHtml(traceKey)}" ${open ? 'open' : ''}><summary><span class="worklog-sum-label">${thinkingSummary(msg, sm, parsed, {...seg,msgIndex:index})}</span>${expandLiveButton}<span class="trace-caret" aria-hidden="true">›</span></summary>${slotBody}</details>`;
-      // 只更新最后一段思考槽位，并仅让最后一条活跃文字段增量吐字。
-      const savedPendingCards = captureInlinePendingCardState(det);
-      const target='.worklog-body > .worklog-think-prose, .worklog-step:last-child > .worklog-think-prose, .worklog-step:last-child > .worklog-commentary-text';
-      morph(det,next.content.firstElementChild,{streamToken:msg.status==='streaming'&&det.open&&open&&!autoFolding,streamTokenTarget:target,streamTokenRoot:det});
-      followLiveThinkingPanel(det, shouldStickPanel);
-      // morph 可能给刚晋升的稳定段补了尾字柔焦，必须在动画落地后立即摊平。
-      if(msg.status==='streaming'&&open)flattenStableThinkingTokens(det,msg,sm,parsed,seg);
-      restoreInlinePendingCardState(det, savedPendingCards);
-    }
-    }
-    syncInlineQuestionsForCard(node, msg, index);
+    if(msg.status!=='streaming'||!det.open||!viewState.open)flattenStreamTokens(det);
+    const next = document.createElement('template');
+    const deferredHtml='<div role="status">正在读取明细…</div>';
+    const slotBody = viewState.open ? (msg.trace_deferred ? (segPending ? deferredHtml+renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index, view) : deferredHtml) : renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index, view)) : '';
+    next.innerHTML = `<details class="trace-item is-thinking is-worklog codex-worklog${seg.items?.length?' has-trace-stream':''}${viewState.open&&view.traceOpenOverrides.get(traceKey)===true?' is-user-opened':''}${segPending?' is-awaiting-question':''}" data-trace-key="${escapeHtml(traceKey)}" ${viewState.open ? 'open' : ''}><summary>${renderThinkingSummarySlot(msg,sm,parsed,seg,index,view)}<span class="trace-caret" aria-hidden="true">›</span></summary>${slotBody}</details>`;
+    // 只更新最后一段思考槽位，并仅让最后一条活跃文字段增量吐字。
+    const savedPendingCards = captureInlinePendingCardState(det);
+    const target='.worklog-body > .worklog-think-prose, .worklog-step:last-child > .worklog-think-prose, .worklog-step:last-child > .worklog-commentary-text';
+    morph(det,next.content.firstElementChild,{msg,pending:pendingForMsg,view,streamToken:msg.status==='streaming'&&det.open&&viewState.open,streamTokenTarget:target,streamTokenRoot:det});
+    // morph 可能给刚晋升的稳定段补了尾字柔焦；必须在动画落地后立即摊平。
+    if(msg.status==='streaming'&&viewState.open)flattenStableThinkingTokens(det,msg,sm,parsed,seg,view);
+    restoreInlinePendingCardState(det, savedPendingCards);
+    syncInlineQuestionsForCard(node, msg, index, view);
     const compact = det.nextElementSibling?.matches?.('.worklog-compact-feed')?det.nextElementSibling:null;
     if (compact) {
-      if (segPending || hasRunningSubagent(msg)) { compact.remove(); return; }
+      if (segPending || hasRunningSubagent(msg)) {
+        // 子代理运行或待回答期间只隐藏紧凑 feed，保留节点供条件解除后原地复用，避免销毁重建造成闪烁。
+        compact.hidden = true;
+        return;
+      }
+      if (compact.hidden) compact.hidden = false;
       const feed = document.createElement('template');
-      feed.innerHTML = renderThinkingCompactFeed(msg, sm, details, seg, index);
-      if (feed.content.firstElementChild) morph(compact, feed.content.firstElementChild);
+      feed.innerHTML = renderThinkingCompactFeed(msg, sm, details, seg, index, view);
+      if (feed.content.firstElementChild) morph(compact, feed.content.firstElementChild, {msg,pending:pendingForMsg,view});
       else compact.remove();
     }
-    } finally { restoreChatScrollAnchor(scrollAnchor); }
   }
-  function updateStreamingStepsSlot(node, msg, plan, scope) {
+  function updateStreamingStepsSlot(node, msg, plan, scope, view = mainMessageView) {
     const prose = node?.querySelector?.('[data-prose-idx]');
     const existing = node?.querySelector?.('details.codex-steps-worklog');
     if (!plan?.length) {
@@ -3467,7 +4043,7 @@
       return;
     }
     const template = document.createElement('template');
-    template.innerHTML = renderStepsWorklog(msg, plan, scope);
+    template.innerHTML = renderStepsWorklog(msg, plan, scope, view);
     const next = template.content.firstElementChild;
     if (!next) return;
     if (existing) morph(existing, next);
@@ -3476,11 +4052,11 @@
     // 完成项反馈只走节点去重标记，不依赖原生 toggle 或全局完成态观察器。
     markStreamingMotion(node?.querySelector?.('details.codex-steps-worklog') || node);
   }
-  function updateStreamingToolsSlot(node, msg, tools, events, index) {
+  function updateStreamingToolsSlot(node, msg, tools, events, index, view = mainMessageView) {
     const det = node?.querySelector?.('details.trace-item.timeline');
     // Codex 轨迹已内联工具时，工具增量交给思考槽位中的 worklog 原地更新。
     if (!det) {
-      if (node?.querySelector?.('details.trace-item.is-thinking.is-worklog')) updateStreamingThinkingSlot(node, msg, extractInlineThink(msg.content, msg.thinking), index);
+      if (node?.querySelector?.('details.trace-item.is-thinking.is-worklog')) updateStreamingThinkingSlot(node, msg, extractInlineThink(msg.content, msg.thinking), index, view);
       return;
     }
     const summary = det.querySelector(':scope > summary');
@@ -3490,22 +4066,37 @@
       if (summary._sumHtml !== nextSumHtml) { summary.innerHTML = nextSumHtml; summary._sumHtml = nextSumHtml; }
     }
     if (!det.open) return;
+    const pendingForMsg = inlinePendingQuestionForMessage(msg, index, view);
     const key = escapeHtml(msg.id);
-    const scope = `${state.activePcSessionId || state.activeThreadId}_${key}`;
+    const scope = `${view.traceScope}_${key}`;
     const details = (id, cls, sumText, inside, auto = false) => {
-      const traceKey = `${scope}:${id}`, open = state.traceOpenOverrides.get(traceKey) ?? auto;
+      const traceKey = `${scope}:${id}`, open = view.traceOpenOverrides.get(traceKey) ?? auto;
       const content = typeof inside === 'function' ? (open ? inside() : '') : inside;
       return `<details class="trace-item ${cls}" data-trace-key="${escapeHtml(traceKey)}" ${open ? 'open' : ''}><summary><span class="trace-caret" aria-hidden="true">▸</span>${sumText}</summary>${content}</details>`;
     };
     const roots = msg.subagent_runs?.filter(run => !run.parent_run_id);
     const ids = toolRunIds(tools, roots);
     const tpl = document.createElement('template');
-    tpl.innerHTML = events.map(event => renderToolStep(event, details, ids[event.index], {msg,scope,roots,runs:msg.subagent_runs})).join('');
+    tpl.innerHTML = events.map(event => renderToolStep(event, details, ids[event.index], {msg,scope,roots,runs:msg.subagent_runs,view})).join('');
     const nextSteps = [...tpl.content.childNodes];
     // 跳过 det.childNodes[0]（即 summary），原地增量 morph 工具步骤节点
     for (let i = 0; i < nextSteps.length; i++) {
-      const existing = det.childNodes[i + 1];
-      if (existing) morph(existing, nextSteps[i]);
+      let existing = det.childNodes[i + 1];
+      const nextPendingId = inlinePendingCardId(nextSteps[i]);
+      const currentPendingId = inlinePendingCardId(existing);
+      // 与 worklog 一致：旧 pending 不得先被非匹配步骤按位置 morph/替换。
+      if (currentPendingId && currentPendingId !== nextPendingId) {
+        if (selectionProtects(existing)) return;
+        const candidate = [...det.childNodes].slice(i + 2).find(child => nextPendingId
+          ? inlinePendingCardId(child) === nextPendingId
+          : !inlinePendingCardId(child) && !selectionProtects(child));
+        if (candidate) {
+          if (selectionProtects(candidate)) return;
+          det.insertBefore(candidate, existing);
+        } else { det.insertBefore(nextSteps[i], existing); continue; }
+        existing = det.childNodes[i + 1];
+      }
+      if (existing) morph(existing, nextSteps[i], {msg,pending:pendingForMsg,view});
       else det.append(nextSteps[i]);
     }
     while (det.childNodes.length > nextSteps.length + 1) {
@@ -3513,21 +4104,37 @@
       det.lastChild.remove();
     }
   }
-  function updateStreamingHeadTelemetry(node, msg) {
+  function updateStreamingHeadTelemetry(node, msg, view = mainMessageView) {
     const tel = node?.querySelector?.('.asst-head .asst-telemetry');
     if (!tel) return;
     const sm = ensureStageMetrics(msg);
     const subUsage=computeTurnCombinedUsage(msg,sm);
     const hasUsage = Boolean(msg.content || msg.thinking || msg.tool_events?.length || sm.total_tokens || sm.cost_usd || subUsage.hasSubUsage);
-    const exitRow = state.exits.find(exit => exit.id === msg.exit_id);
-    const exitLabel = exitRow ? (typeof exitDisplayShortName === 'function' ? exitDisplayShortName(exitRow) : exitRow.short_name) : '';
-    const usageInfo=renderTurnUsageInfo(msg,sm,hasUsage);
-    const info=[fmtMsgTime(msg.created_at),msg.model,exitLabel].filter(Boolean).map(escapeHtml);
-    info.push(...usageInfo);
     const elapsed = fmtDuration(msg.created_at ? Date.now() - msg.created_at * 1000 : msg.duration_ms);
-    info.push(`<span class="live-timer" data-msg-live-elapsed="${positive(msg.created_at) || ''}">${elapsed}</span>`);
-    const nextHtml = info.join(' · ');
-    if (tel._telHtml !== nextHtml) { tel.innerHTML = nextHtml; tel._telHtml = nextHtml; }
+    const template=document.createElement('template');
+    template.innerHTML=headTelemetryParts(msg,sm,view,hasUsage,elapsed,true).join(' · ');
+    const targets=[...template.content.querySelectorAll('[data-tel-key]')];
+    const current=[...tel.querySelectorAll('[data-tel-key]')];
+    const sameKeys=targets.length===current.length&&targets.every((item,index)=>item.dataset.telKey===current[index]?.dataset.telKey);
+    if(!sameKeys){
+      // 仅在遥测拓扑变化时重建子项；普通秒表与用量刷新一律按 key 原位写文本。
+      tel.replaceChildren(...template.content.childNodes);
+      return;
+    }
+    targets.forEach((target,index)=>{
+      const item=current[index];
+      if(item.textContent!==target.textContent)item.textContent=target.textContent;
+      if(item.className!==target.className)item.className=target.className;
+      if(item.getAttribute('title')!==target.getAttribute('title')){
+        if(target.hasAttribute('title'))item.setAttribute('title',target.getAttribute('title'));
+        else item.removeAttribute('title');
+      }
+      for(const attr of ['data-msg-live-elapsed']){
+        const value=target.getAttribute(attr);
+        if(value===null)item.removeAttribute(attr);
+        else if(item.getAttribute(attr)!==value)item.setAttribute(attr,value);
+      }
+    });
   }
   function updateStreamingSubagentStats(node, msg) {
     // 秒表与活动指纹解耦：仅原位刷新统计文本，不重建卡片或等锁提示。
@@ -3551,25 +4158,63 @@
       }
     }
   }
-  function updateCard(msg,index,targetParent=null) {
+  // 摘要耗时只改文本节点；结构或角色变化仍交给 thinkSig 触发的正常 morph。
+  function syncThinkingSummaryText(root, nextHtml) {
+    if (!root || !nextHtml || selectionProtects(root)) return;
+    const template = document.createElement('template');
+    template.innerHTML = nextHtml;
+    const children = [...root.childNodes], targetChildren = [...template.content.childNodes];
+    if (children.length !== targetChildren.length || children.some((child, index) => child.nodeType !== targetChildren[index].nodeType)) return;
+    const syncText = (node, target) => {
+      if (target.nodeType === Node.TEXT_NODE) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          if (node.data !== target.data) node.data = target.data;
+          return true;
+        }
+        if (node.nodeType === Node.ELEMENT_NODE && node.childNodes.length === 1 && node.firstChild.nodeType === Node.TEXT_NODE) {
+          if (node.firstChild.data !== target.data) node.firstChild.data = target.data;
+          return true;
+        }
+        return false;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE || target.nodeType !== Node.ELEMENT_NODE
+        || node.nodeName !== target.nodeName) return false;
+      // 角色类名与数据属性可原位同步；节点身份不变，避免摘要图标切换时重建。
+      if (node.className !== target.className) node.className = target.className;
+      for (const attr of [...target.attributes]) {
+        if (attr.name === 'class') continue;
+        if (node.getAttribute(attr.name) !== attr.value) node.setAttribute(attr.name, attr.value);
+      }
+      for (const attr of [...node.attributes]) {
+        if (attr.name !== 'class' && !target.hasAttribute(attr.name)) node.removeAttribute(attr.name);
+      }
+      const nodeChildren = [...node.childNodes], targetNodes = [...target.childNodes];
+      if (nodeChildren.length !== targetNodes.length || nodeChildren.some((child, index) => child.nodeType !== targetNodes[index].nodeType)) return false;
+      return nodeChildren.every((child, index) => syncText(child, targetNodes[index]));
+    };
+    children.forEach((child, index) => syncText(child, targetChildren[index]));
+  }
+  function updateCard(msg,index,targetParent=null,view = mainMessageView) {
     const displayMode=getThinkingDisplayMode();
-    const prev=cards.get(msg.id), sig=msg;
-    const livePanelStick=new Map();
-    for(const det of prev?.node?.querySelectorAll?.('details.codex-worklog.is-live-viewport')||[]){
-      livePanelStick.set(det.dataset.traceKey,liveThinkingPanelShouldStick(det));
-    }
-    if(msg.status!=='streaming')cancelTurn(msg);
-    if (prev?.cardMode===state.permissionMode && prev.thinkingDisplay===displayMode && prev.last===(index===state.messages.length-1) && prev?.sig===sig && prev.status===msg.status && prev.index===index && msg.status!=='streaming' && !String(msg.id).startsWith('tmp')) return;
-    const scrollAnchor = captureChatScrollAnchor();
+    const prev=view.cards.get(msg.id), sig=msg;
+    if(msg.status!=='streaming')cancelTurn(msg,view);
+    if (prev?.cardMode===view.permissionMode && prev.thinkingDisplay===displayMode && prev.last===(index===view.messages.length-1) && prev?.sig===sig && prev.status===msg.status && prev.index===index && msg.status!=='streaming' && !String(msg.id).startsWith('tmp')) return;
+    const batchManaged = cardBatchDepth > 0;
+    // 整批渲染由外层 runCardBatch 统一采集/恢复一次锚点与冻结高度，逐卡不再触发布局读写。
+    const scrollAnchor = view === mainMessageView && !batchManaged ? captureChatScrollAnchor() : null;
+    // 流式更新只做原位增量 morph，不锁 min-height，避免每次事件触发高度往返。
+    const readingFrozen = !batchManaged && view === mainMessageView && msg.status !== 'streaming' && freezeReadingHeight();
     try {
-    const last=index===state.messages.length-1;
-    let parts,meta,fastMeta,planSig='',body,thinkSig='',toolSig='',liveBarSig='';
+    const cardPendingForMsg = inlinePendingQuestionForMessage(msg, index, view);
+    const last=index===view.messages.length-1;
+    let parts,meta,fastMeta,planSig='',body,thinkSig='',toolSig='',liveBarSig='',thinkingContext=null;
     if(msg.role==='assistant' && msg.status==='streaming'){
       // 遥测每帧更新，先失效阶段缓存再计算摘要与轨迹签名。
       stageCache.delete(msg);
       const parsed=extractInlineThink(msg.content,msg.thinking);
-      body=promotedStreamBody(msg,ensureStageMetrics(msg),parsed.content,index);
-      const snap=streamCardMeta(msg,parsed,last,index);
+      const snap=streamCardMeta(msg,parsed,last,index,view);
+      thinkingContext=snap.thinkingContext;
+      body=thinkingContext.bodyState.body;
       meta=snap.meta; fastMeta=snap.fastMeta; planSig=snap.planSig; thinkSig=snap.thinkSig; toolSig=snap.toolSig; liveBarSig=snap.liveBarSig;
       const plan = splitTraceTools(snap.tools).plan, hasSteps = Boolean(plan.length);
       const fast=prev?.sig && prev.fastMeta===snap.fastMeta && body.length>=prev.body.length && body.startsWith(prev.body) && !selectionProtects(prev.node);
@@ -3590,7 +4235,7 @@
             const isTail = offset >= nextStable;
             const existing = prose.childNodes[offset];
             if (!isTail && existing) flattenStreamTokens(existing);
-            if (existing) morph(existing, child, isTail ? { streamToken: true } : {});
+            if (existing) morph(existing, child, isTail ? { streamToken: true,msg,pending:cardPendingForMsg,view } : {msg,pending:cardPendingForMsg,view});
             else prose.append(child);
             offset++;
           }
@@ -3599,22 +4244,32 @@
         }
         const stepsAppeared = hasSteps && !prev.hasSteps;
         if (planSig !== prev.planSig) {
-          updateStreamingStepsSlot(prev.node, msg, plan, `${state.activePcSessionId || state.activeThreadId}_${msg.id}`);
+          updateStreamingStepsSlot(prev.node, msg, plan, `${view.traceScope}_${msg.id}`, view);
           prev.planSig = planSig;
         }
         prev.hasSteps = hasSteps;
         if (thinkSig !== prev.thinkSig || stepsAppeared) {
-          updateStreamingThinkingSlot(prev.node, msg, parsed, index);
+          updateStreamingThinkingSlot(prev.node, msg, parsed, index, view, thinkingContext);
           markStreamingMotion(prev.node);
           prev.thinkSig = thinkSig;
         }
+        // 秒级计时不进入签名；逐段原位同步摘要与独立计时槽，保留整个 summary 子树。
+        const sm=ensureStageMetrics(msg);
+        for(const det of prev.node.querySelectorAll?.('details.codex-worklog.is-thinking')||[]){
+          const segIndex=Number(/:think(?:_(\d+))?$/.exec(det.dataset?.traceKey||'')?.[1]||0);
+          const seg=thinkingContext.segments.find(item=>item.type==='worklog'&&item.segIndex===segIndex);
+          if(!seg)continue;
+          const label=det.querySelector(':scope > summary > .worklog-sum-label');
+          if(label)syncThinkingSummaryText(label,thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index},view));
+          syncThinkingSummaryTimer(det.querySelector(':scope > summary > .worklog-sum-timer'),msg,sm,seg);
+        }
         if (toolSig !== prev.toolSig) {
-          updateStreamingToolsSlot(prev.node, msg, snap.tools, snap.events, index);
+          updateStreamingToolsSlot(prev.node, msg, snap.tools, snap.events, index, view);
           markStreamingMotion(prev.node);
           prev.toolSig = toolSig;
         }
         if (liveBarSig !== prev.liveBarSig) {
-          updateStreamingLiveBarSlot(prev.node, msg, parsed, body, index);
+          updateStreamingLiveBarSlot(prev.node, msg, parsed, body, index, view);
           prev.liveBarSig = liveBarSig;
         } else if (bodyGrew) {
           const liveBar = prev.node.querySelector?.('[data-live-status-bar="1"]');
@@ -3622,16 +4277,19 @@
         }
         if (bodyGrew) markStreamingMotion(prev.node, {body:true});
         updateStreamingSubagentStats(prev.node, msg);
-        updateStreamingHeadTelemetry(prev.node, msg);
-        // 正文增量与工具插入同帧落底，不能等下一帧再发现高度变化。
-        if (follow && !scrollPositioning) commitScrollBottomNow();
+        updateStreamingHeadTelemetry(prev.node, msg, view);
+        // 正文增量与工具插入同帧落底，不能等下一帧再发现高度变化；已贴底时不再冗余提交。
+        if (view === mainMessageView && follow && !scrollPositioning) {
+          const sc = view.scroller || $('chatScroll');
+          if (sc && effectiveChatBottomGap(sc) > 1) commitScrollBottomNow();
+        }
         return;
       }
     }
     const template=document.createElement('template');
     const parsedBody=msg.role==='assistant'&&msg.status!=='streaming'?effectiveStreamBody(msg,ensureStageMetrics(msg),extractInlineThink(msg.content,msg.thinking).content,index):undefined;
     const nextProseHtml=parsedBody!==undefined?((parsedBody.trim()==='')?'':((prev?.node&&prev.renderedBody===parsedBody&&typeof prev.proseHtml==='string')?prev.proseHtml:renderMarkdown(parsedBody,msg.id))):undefined;
-    template.innerHTML=renderCard(msg,index,parts?parts.stable+parts.tail:nextProseHtml);
+    template.innerHTML=renderCard(msg,index,parts?parts.stable+parts.tail:nextProseHtml,view,thinkingContext);
     const next=template.content.firstElementChild, node=prev?.node||next;
     if(parsedBody!==undefined&&next)next._proseBody=parsedBody;
     const nextProse=next?.querySelector?.('[data-prose-idx]');
@@ -3642,47 +4300,15 @@
     }
     // 新建卡片且指定了离线父容器时直接挂入片段，避免先进实时 DOM 再抽离引发滚动抖动。
     if(prev) {
-      // 整卡替换前保留待自动收起的思考面板，避免 morph 瞬间删空 DOM 引发视口塌陷。
-      const pendingFolds = [];
-      const cardPendingForMsg = inlinePendingQuestionForMessage(msg, index);
-      if (msg.status === 'streaming' && !cardPendingForMsg && !motionReduced() && !document.hidden) {
-        const sm = ensureStageMetrics(msg), parsed = extractInlineThink(msg.content, msg.thinking);
-        const segments = buildTurnSegments(msg, sm, parsed).filter(seg => seg.type === 'worklog');
-        for (const det of prev.node.querySelectorAll?.('details.codex-worklog[open]') || []) {
-          const traceKey = det.dataset.traceKey;
-          const nextDet = [...(next?.querySelectorAll?.('details.codex-worklog') || [])].find(item => item.dataset.traceKey === traceKey);
-          const seg = segments[Number(/:think(?:_(\d+))?$/.exec(traceKey || '')?.[1] || 0)];
-          const shouldClose = state.traceOpenOverrides.get(traceKey) ??
-            (seg ? ((seg.closedBySteer || seg.closedBySubagent) ? displayMode === 'expanded' : thinkingOpenForMode(msg, sm, promotedStreamBody(msg, sm, parsed.content, index))) : true);
-          // 规则重新要求展开（或用户已接管）时，先解除旧折叠中间态，避免 morph 保留 is-auto-folding。
-          if(det.classList?.contains?.('is-auto-folding')&&(nextDet?.open||!shouldClose))cancelThinkingAutoFold(det);
-          const panel = det.querySelector(':scope > .worklog-panel');
-          if (!nextDet || nextDet.open || shouldClose || !panel || !seg) continue;
-          // 必须在面板移出旧限高视窗前保存真实可见高度，否则 morph 后只能量到完整 scrollHeight。
-          const savedVisibleHeight = Math.round(panel.getBoundingClientRect?.().height || 0);
-          nextDet.setAttribute('open', '');
-          nextDet.querySelector(':scope > .worklog-panel')?.remove();
-          nextDet.append(panel);
-          pendingFolds.push({det, msg, sm, parsed, seg, traceKey, savedVisibleHeight});
-        }
-      }
       const savedPendingCards = captureInlinePendingCardState(prev.node);
-      morph(node,next);
+      morph(node,next,{msg,pending:cardPendingForMsg,view});
       restoreInlinePendingCardState(node, savedPendingCards);
-      for(const det of node?.querySelectorAll?.('details.codex-worklog.is-live-viewport')||[]){
-        followLiveThinkingPanel(det,livePanelStick.get(det.dataset.traceKey)!==false);
-      }
-      for (const fold of pendingFolds) {
-        const det = [...node.querySelectorAll('details.codex-worklog')].find(item => item.dataset.traceKey === fold.traceKey);
-        startThinkingAutoFold(det || fold.det, fold.msg, fold.sm, fold.parsed, fold.seg, fold.traceKey, fold.savedVisibleHeight);
-      }
     }
     else if (targetParent && typeof targetParent.append === 'function') targetParent.append(node);
-    else {const nextCard=cards.get(state.messages[index+1]?.id);if(nextCard)nextCard.node.before(node);else $('chatStream').append(node);}
-    if(!prev)for(const det of node?.querySelectorAll?.('details.codex-worklog.is-live-viewport')||[])followLiveThinkingPanel(det,true);
+    else {const nextCard=view.cards.get(view.messages[index+1]?.id);if(nextCard)nextCard.node.before(node);else view.container.append(node);}
     if (msg.status === 'streaming') markStreamingMotion(node, {body:true});
     if(parsedBody!==undefined&&!msg.trace_deferred){
-      const trans=state.thinkTranslations.get(thinkTranslationKey(msg)),transSig=trans?JSON.stringify(trans):'';
+      const trans=state.thinkTranslations.get(thinkTranslationKey(msg,view)),transSig=trans?JSON.stringify(trans):'';
       // 整卡刷新后同步复用签名，先收起再展开也能直接复用已渲染的思考子树。
       for(const det of node?.querySelectorAll?.('details.codex-worklog[open]')||[])if(det.querySelector?.('.worklog-body')){
         det._renderedMsg=msg;det._renderedTransSig=transSig;det._renderedUpgrade=Boolean(msg._traceNeedsFullUpgrade);
@@ -3690,16 +4316,18 @@
     }
     // 仅当前真实选区保护整卡时失效签名；已释放的历史标记不得锁死快速路径。
     const cardProtected = selectionProtects(node);
-    cards.set(msg.id,{node,index,cardMode:state.permissionMode,thinkingDisplay:displayMode,last:index===state.messages.length-1,status:msg.status,sig:cardProtected?null:sig,since:prev?.since||performance.now(),renderedBody:parsedBody,proseHtml:nextProseHtml});
-    if(parts){template.innerHTML=parts.stable;Object.assign(cards.get(msg.id),{meta,fastMeta,planSig,thinkSig,toolSig,liveBarSig,hasSteps:Boolean(planSig!=='0'),body,parts,stableNodes:template.content.childNodes.length});}
+    view.cards.set(msg.id,{node,index,cardMode:view.permissionMode,thinkingDisplay:displayMode,last:index===view.messages.length-1,status:msg.status,sig:cardProtected?null:sig,since:prev?.since||performance.now(),renderedBody:parsedBody,proseHtml:nextProseHtml});
+    if(parts){template.innerHTML=parts.stable;Object.assign(view.cards.get(msg.id),{meta,fastMeta,planSig,thinkSig,toolSig,liveBarSig,hasSteps:Boolean(planSig!=='0'),body,parts,stableNodes:template.content.childNodes.length});}
     // 默认展开的历史明细只预取列表末尾三条，避免长对话同时触发大量请求。
-    if(shouldReadDeferredTrace(msg,index)){
+    if(shouldReadDeferredTrace(msg,index,view)){
       msg._traceReadRequested=true;
-      void readTrace(msg);
+      if(view.readTrace)void view.readTrace(msg,view);
     }
-    syncInlineQuestionsForCard(node, msg, index);
+    syncInlineQuestionsForCard(node, msg, index, view);
     if(msg.status!=='streaming')enhanceRichContent(node);
-    } finally { restoreChatScrollAnchor(scrollAnchor); }
+    } finally {
+      if (!batchManaged) { thawReadingHeight(readingFrozen); restoreChatScrollAnchor(scrollAnchor); }
+    }
   }
   const compactMode=event=>event.mode==='native'?'工具原生压缩':'网页本地摘录';
   const compactTime=event=>new Date(Number(event.created_at)*1000).toLocaleString();
@@ -3725,9 +4353,43 @@
   }
   // 超长首屏异步补帧状态须在函数调用前完成初始化，避免首帧同步进入时触发暂时性死区。
   let initialPrependPending = false;
+  // 整批卡片渲染外层：整批前单次读锚点，整批写 DOM 后单次校正，避免 O(卡片数 × 候选数) 回流。
+  function runCardBatch(render) {
+    if (cardBatchDepth > 0) return render();
+    const anchor = captureChatScrollAnchor();
+    const frozen = freezeReadingHeight();
+    cardBatchDepth++;
+    try { return render(); }
+    finally {
+      cardBatchDepth--;
+      restoreChatScrollAnchor(anchor);
+      thawReadingHeight(frozen);
+    }
+  }
   function renderStream() {
+    try { bindReadingKeeper(); } catch (_) {}
+    renderStreamNow();
+  }
+  // 无新鲜缓存的冷切换：只做轻量清场并立即显示骨架屏，避免先跑一遍空态 renderStream 再被覆盖。
+  function renderConversationSkeleton() {
     scheduleMsgNav(true);
-    renderedVersion=null;
+    refreshOverview();
+    const stream = $('chatStream'), displayMode = getThinkingDisplayMode();
+    if (stream) {
+      stream.classList.toggle('is-hide-thinking', displayMode === 'hidden');
+      stream.dataset.thinkingDisplay = displayMode;
+      stream.replaceChildren();
+    }
+    cards.clear();
+    initialPrependPending = false;
+    $('mainStage')?.classList.remove('is-empty');
+    syncComposerActions();
+    renderQueueTray();
+    if (stream) stream.innerHTML = '<div class="chat-skeleton" role="status">正在读取会话…</div>';
+  }
+  function renderStreamNow() {
+    return runCardBatch(() => {
+    scheduleMsgNav(true);
     refreshOverview();
     const stream=$('chatStream'),displayMode=getThinkingDisplayMode();
     stream.classList.toggle('is-hide-thinking',displayMode==='hidden');
@@ -3757,43 +4419,152 @@
     for(let i=end;i<list.length;i++){updateCard(list[i],i,initialFrag);initialFrag.append(cards.get(list[i].id).node);}
     stream.append(initialFrag);
     initialPrependPending=true;
-    if(!$('chatStream')?.querySelector?.('.codex-worklog.is-auto-folding')){
-      if(scrollPositioning)commitScrollBottomNow();else scrollBottom(true);
-    }
+    if(scrollPositioning)commitScrollBottomNow();else scrollBottom(true);
     const later=fn=>(window.requestIdleCallback?window.requestIdleCallback(fn,{timeout:120}):setTimeout(fn,16));
     const prepend=()=>{
       if(state.messages!==list || end<=0 || cards.size===list.length){initialPrependPending=false;return;}
       const sc=$('chatScroll'),anchor=stream.firstElementChild,top=anchor?.getBoundingClientRect().top;
       const start=Math.max(0,end-8),frag=document.createDocumentFragment();
-      for(let i=start;i<end;i++){updateCard(list[i],i,frag);frag.append(cards.get(list[i].id).node);}
+      // 历史补帧也按整批渲染处理，避免逐卡采集锚点与冻结高度。
+      runCardBatch(() => {
+        for(let i=start;i<end;i++){updateCard(list[i],i,frag);frag.append(cards.get(list[i].id).node);}
+      });
       stream.prepend(frag);
       // 护盾内补帧后同步刷新程序滚动窗口并贴底，完成前不提前显影。
-      if(follow&&!$('chatStream')?.querySelector?.('.codex-worklog.is-auto-folding')){if(scrollPositioning)commitScrollBottomNow();else scrollBottom();}
+      if(follow){if(scrollPositioning)commitScrollBottomNow();else scrollBottom();}
       else if(anchor){sc.scrollTop+=anchor.getBoundingClientRect().top-top;lastTrackedScrollTop=sc.scrollTop;}
       end=start;
       if(end)later(prepend);
       else{initialPrependPending=false;scheduleMsgNav(true);if(scrollPositioning&&follow)settleScrollReveal();}
     };later(prepend);
+    });
   }
-  const STREAM_RENDER_INTERVAL_MS=50,pendingTurns=new Map();
-  function cancelTurn(msg){clearTimeout(pendingTurns.get(msg.id));pendingTurns.delete(msg.id);}
-  function scheduleTurn(msg,flush=false) {
-    if(msg.status!=='streaming')scheduleMsgNav(true);
-    const paint=()=>{pendingTurns.delete(msg.id);const index=state.messages.indexOf(msg);if(index>=0){updateCard(msg,index);
-      // 所有 WS 绘制入口（首帧、晋升、正文增量、终态）都在 DOM 提交后同任务落底。
+  function streamRenderingPaused() {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  }
+  function cancelScheduledStreamFrame(view) {
+    if (!view.streamFrame) return;
+    if (view.streamFrameUsesRaf) {
+      const cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame
+        : (typeof window !== 'undefined' ? window.cancelAnimationFrame : null);
+      if (cancel) {
+        if (typeof window !== 'undefined' && typeof cancelAnimationFrame !== 'function') cancel.call(window, view.streamFrame);
+        else cancel(view.streamFrame);
+      }
+    } else if (typeof clearTimeout === 'function') clearTimeout(view.streamFrame);
+    view.streamFrame = 0;
+    view.streamFrameUsesRaf = false;
+  }
+  function flushTurnQueue(view) {
+    if (streamRenderingPaused() || !view.pendingTurns.size) return;
+    const queued = [...view.pendingTurns.keys()]
+      .map(id => view.messages.find(msg => String(msg.id) === String(id)))
+      .filter(Boolean);
+    view.pendingTurns.clear();
+    if (!queued.length) return;
+    const sc = view === mainMessageView && typeof document !== 'undefined' ? $('chatScroll') : null;
+    // 先读完旧滚动范围，再批量写 DOM；写完后只走一次统一贴底提交。
+    const prevMaxTop = sc ? effectiveChatMaxScrollTop(sc) : -1;
+    const painted = [];
+    let hadStreaming = false;
+    for (const msg of queued) {
+      const index = view.messages.indexOf(msg);
+      if (index < 0) continue;
+      updateCard(msg, index, null, view);
+      painted.push(msg);
+      if (msg.status === 'streaming') hadStreaming = true;
+    }
+    view.streamLastFlushAt = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+    view.streamHasFlushed = true;
+    if (view === mainMessageView) {
+      if (painted.some(msg => msg.status !== 'streaming')) scheduleMsgNav(true);
+      if (follow && !scrollPositioning) {
+        const epoch = navigation;
+        commitScrollBottomNow();
+        const nextMaxTop = sc ? effectiveChatMaxScrollTop(sc) : -1;
+        // 与旧单消息路径一致：滚动范围未变且已在底部容差内时不额外排贴底帧。
+        if (!sc || !hadStreaming || nextMaxTop !== prevMaxTop || Math.abs(nextMaxTop - (Number(sc.scrollTop) || 0)) > 1) {
+          scheduleFollowScrollBottom();
+        }
+        if (painted.some(msg => msg.status !== 'streaming')) {
+          const defer = typeof queueMicrotask === 'function' ? queueMicrotask : fn => Promise.resolve().then(fn);
+          defer(() => { if (follow && epoch === navigation && !scrollPositioning) commitScrollBottomNow(); });
+        }
+      }
+    } else {
+      for (const msg of painted) view.scrollHooks?.afterPaint?.(msg);
+    }
+  }
+  function requestStreamFrame(view, force = false) {
+    if (!view.pendingTurns.size || view.streamFrame || streamRenderingPaused()) return;
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame
+      : (typeof window !== 'undefined' ? window.requestAnimationFrame : null);
+    if (raf) {
+      const tick = () => {
+        if (streamRenderingPaused()) { view.streamFrame = 0; view.streamFrameUsesRaf = false; return; }
+        const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        const wait = force || !view.streamHasFlushed ? 0 : Math.max(0, STREAM_RENDER_INTERVAL_MS - (now - view.streamLastFlushAt));
+        if (wait > 0) { view.streamFrame = raf.call(typeof window !== 'undefined' ? window : globalThis, tick); return; }
+        view.streamFrame = 0;
+        view.streamFrameUsesRaf = false;
+        flushTurnQueue(view);
+      };
+      view.streamFrameUsesRaf = true;
+      view.streamFrame = raf.call(typeof window !== 'undefined' ? window : globalThis, tick);
+      return;
+    }
+    // 无 rAF 的 VM/单测环境保留定时器降级，首个窗口与旧行为一致等待 50ms。
+    const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+    const delay = force ? 0 : view.streamHasFlushed
+      ? Math.max(0, STREAM_RENDER_INTERVAL_MS - (now - view.streamLastFlushAt))
+      : STREAM_RENDER_INTERVAL_MS;
+    view.streamFrameUsesRaf = false;
+    view.streamFrame = setTimeout(() => {
+      view.streamFrame = 0;
+      flushTurnQueue(view);
+    }, delay);
+  }
+  function cancelTurn(msg,view=mainMessageView){
+    view.pendingTurns.delete(msg.id);
+    if (!view.pendingTurns.size) cancelScheduledStreamFrame(view);
+  }
+  function paintTurnImmediately(msg,view) {
+    const index=view.messages.indexOf(msg);
+    if(index<0)return;
+    const sc=view===mainMessageView&&typeof document!=='undefined'?$('chatScroll'):null;
+    const prevMaxTop=sc?effectiveChatMaxScrollTop(sc):-1;
+    updateCard(msg,index,null,view);
+    // 所有 WS 绘制入口（首帧、晋升、正文增量、终态）都在 DOM 提交后同任务落底。
+    if(view===mainMessageView){
       const epoch=navigation;
       if(follow&&!scrollPositioning){
         commitScrollBottomNow();
-        scheduleFollowScrollBottom();
-        // turn-done 在同任务后续还会提交 queue/composer 收缩；等整个 WS 任务结束后再贴一次，
-        // 避免终态首贴后 clientHeight 增大，把已贴底视图留在 gap>2 的中间态。
+        const nextMaxTop=sc?effectiveChatMaxScrollTop(sc):-1;
+        if(!sc||msg.status!=='streaming'||nextMaxTop!==prevMaxTop||Math.abs(nextMaxTop-(Number(sc.scrollTop)||0))>1){
+          scheduleFollowScrollBottom();
+        }
         if(msg.status!=='streaming'){
           const defer=typeof queueMicrotask==='function'?queueMicrotask:fn=>Promise.resolve().then(fn);
           defer(()=>{if(follow&&epoch===navigation&&!scrollPositioning)commitScrollBottomNow();});
         }
-      }}};
-    if(flush || msg.status!=='streaming'){cancelTurn(msg);paint();}
-    else if(!pendingTurns.has(msg.id))pendingTurns.set(msg.id,setTimeout(paint,STREAM_RENDER_INTERVAL_MS));
+      }
+    }else view.scrollHooks?.afterPaint?.(msg);
+  }
+  function scheduleTurn(msg,flush=false,view=mainMessageView) {
+    if(view===mainMessageView&&msg.status!=='streaming')scheduleMsgNav(true);
+    if(flush || msg.status!=='streaming'){cancelTurn(msg,view);paintTurnImmediately(msg,view);return;}
+    view.pendingTurns.set(msg.id,true);
+    requestStreamFrame(view);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (streamRenderingPaused()) {
+        for (const view of messageViews) cancelScheduledStreamFrame(view);
+        return;
+      }
+      // 回前台后立即在下一帧补齐脏队列，不受后台停留时长影响。
+      for (const view of messageViews) if (view.pendingTurns.size) requestStreamFrame(view, true);
+    });
   }
   // 滚动定位状态：切换会话首帧先隐藏消息流，贴底完成后再显影，避免先露顶部再跳到底部的闪现。
   let scrollBottomRaf = 0;
@@ -3803,14 +4574,118 @@
   let scrollRevealFallbackTimer = 0;
   let programmaticScrollUntil = 0;
   let lastTrackedScrollTop = 0;
+  // iPadOS Safari 跨进程滚动层（WKChildScrollView）在特定视口下可能将最大滚动偏移钳在 rawMaxTop - slack（<=80px）；
+  // 按视口尺寸与滚动区 clientHeight 记忆零用户手势下的原生回钳余量，既阻断流式增长期往复拉扯，也覆盖输入台横条伸缩恢复。
+  const nativeBottomClampByCh = new Map();
+  let nativeBottomClampViewportKey = '';
+  let lastBottomCommitMeta = null;
+  function syncNativeBottomClampViewport() {
+    const vpKey = typeof window !== 'undefined'
+      ? `${Math.round(Number(window.innerWidth) || 0)}x${Math.round(Number(window.innerHeight) || 0)}`
+      : '';
+    if (vpKey !== nativeBottomClampViewportKey) {
+      nativeBottomClampByCh.clear();
+      nativeBottomClampViewportKey = vpKey;
+    }
+  }
+  function resetNativeBottomClampSlack() {
+    nativeBottomClampByCh.clear();
+    nativeBottomClampViewportKey = '';
+    lastBottomCommitMeta = null;
+  }
+  function hasKnownNativeBottomClamp(sc) {
+    if (!sc) return false;
+    syncNativeBottomClampViewport();
+    const chKey = Math.round(Number(sc.clientHeight) || 0);
+    return (nativeBottomClampByCh.get(chKey) || 0) > 0;
+  }
+  function effectiveChatMaxScrollTop(sc) {
+    if (!sc) return 0;
+    syncNativeBottomClampViewport();
+    const scrollH = Number(sc.scrollHeight) || 0, clientH = Number(sc.clientHeight) || 0;
+    const rawMaxTop = Math.max(0, scrollH - clientH);
+    const knownSlack = nativeBottomClampByCh.get(Math.round(clientH)) || 0;
+    const slack = (knownSlack > 0 && rawMaxTop > knownSlack) ? knownSlack : 0;
+    return Math.max(0, rawMaxTop - slack);
+  }
+  function effectiveChatBottomGap(sc) {
+    if (!sc) return 0;
+    return effectiveChatMaxScrollTop(sc) - (Number(sc.scrollTop) || 0);
+  }
+  // 真实内容底边间隙：只扣除阅读垫块，反映实际消息内容到视口底边的距离。
+  function effectiveChatContentBottomGap(sc) {
+    if (!sc) return 0;
+    const k = readingKeeperState.s;
+    const floorPx = Number(k?.floorPx) || 0;
+    const scrollH = Number(sc.scrollHeight) || 0;
+    const clientH = Number(sc.clientHeight) || 0;
+    const contentH = Math.max(0, scrollH - floorPx);
+    return contentH - (Number(sc.scrollTop) || 0) - clientH;
+  }
+  function syncBackBottomButton(sc) {
+    if (typeof document === 'undefined') return;
+    if (!sc) sc = $('chatScroll');
+    const btn = $('backBottom');
+    if (!btn) return;
+    if (follow) { btn.hidden = true; return; }
+    if (!sc) return;
+    btn.hidden = !(effectiveChatContentBottomGap(sc) > 24);
+  }
+  function disengageFollow(sc, opts = {}) {
+    if (!sc && typeof $ === 'function') sc = $('chatScroll');
+    const now = readingNow();
+    follow = false;
+    // 脱锁后短暂标记阅读意图并清空旧锚点，防止真实上滑被阅读保持层回写旧底部；停稳后再采集新锚点。
+    markChatScrollIntent(220);
+    if (scrollBottomRaf) { cancelAnimationFrame(scrollBottomRaf); scrollBottomRaf = 0; }
+    if (followScrollRaf) { cancelAnimationFrame(followScrollRaf); followScrollRaf = 0; }
+    lastUserScrollIntentAt = Math.max(lastUserScrollIntentAt, now);
+    if (opts && opts.fromUpIntent) lastUserUpIntentAt = Math.max(lastUserUpIntentAt, now);
+    if (sc) syncBackBottomButton(sc);
+  }
+  function noteNativeChatScrollClamp(sc) {
+    // 仅 Apple 触屏环境学习原生回钳，避免桌面浏览器把用户小幅上滑误判为 iPadOS 回钳。
+    if (typeof document !== 'undefined' && !document.documentElement?.classList?.contains?.('is-apple-touch')) return false;
+    if (!sc || !follow || !lastBottomCommitMeta) return false;
+    const now = readingNow();
+    const committedAt = Number(lastBottomCommitMeta.at);
+    // 仅最近一次贴底提交后的短暂窗口内，且用户超过 600ms 无任何滚动意图/手势时，才可能是 Safari 原生回钳。
+    if (!Number.isFinite(committedAt) || now - committedAt > 180) return false;
+    if (now - lastUserScrollIntentAt <= 600) return false;
+    const k = readingKeeperState.s;
+    if (k && readingGestureActive(k, now)) return false;
+    syncNativeBottomClampViewport();
+    const scrollH = Number(sc.scrollHeight) || 0, clientH = Number(sc.clientHeight) || 0;
+    if (!(scrollH > 0 && clientH > 0)) return false;
+    // 仅排除内容变矮导致的正常钳制；放行首帧护盾期内及输入区增高（如 529->504->446）后的原生回钳。
+    if (scrollH < lastBottomCommitMeta.sh - 1) return false;
+    const rawMaxTop = Math.max(0, scrollH - clientH);
+    const currentTop = Number(sc.scrollTop) || 0;
+    const prevTop = Number.isFinite(lastTrackedScrollTop) ? lastTrackedScrollTop : lastBottomCommitMeta.targetTop;
+    const gap = rawMaxTop - currentTop;
+    if (currentTop < prevTop - 0.5 && gap > 1 && gap <= 80) {
+      const chKey = Math.round(clientH);
+      if (!nativeBottomClampByCh.has(chKey) && nativeBottomClampByCh.size >= 8) {
+        const oldestKey = nativeBottomClampByCh.keys().next().value;
+        nativeBottomClampByCh.delete(oldestKey);
+      }
+      nativeBottomClampByCh.set(chKey, gap);
+      lastBottomCommitMeta = { sh: scrollH, ch: clientH, targetTop: currentTop, at: now };
+      lastTrackedScrollTop = currentTop;
+      return true;
+    }
+    return false;
+  }
   // 进入定位态：隐藏消息流并取消所有待执行的补帧，等待贴底稳定后再显影。
   function beginScrollPositioning() {
     if (scrollRevealRaf) { cancelAnimationFrame(scrollRevealRaf); scrollRevealRaf = 0; }
     if (scrollRevealFallbackTimer) { clearTimeout(scrollRevealFallbackTimer); scrollRevealFallbackTimer = 0; }
     if (scrollBottomRaf) { cancelAnimationFrame(scrollBottomRaf); scrollBottomRaf = 0; }
     if (followScrollRaf) { cancelAnimationFrame(followScrollRaf); followScrollRaf = 0; }
+    resetNativeBottomClampSlack();
     // 无 document 的 VM 沙箱直接返回，避免后续 DOM 查询触发 ReferenceError
     if (typeof document === 'undefined') return;
+    releaseReadingFloor();
     scrollPositioning = true; follow = true;
     const btn = $('backBottom'); if (btn) btn.hidden = true;
     const sc = $('chatScroll'); if (sc) sc.classList.add('is-positioning');
@@ -3830,11 +4705,18 @@
     if (typeof document === 'undefined') return false;
     const sc = $('chatScroll'), button = $('backBottom');
     if (!sc) return false;
-    // 同步贴底已同步刷新基准，无需冻结随后到来的用户上滑事件。
-    sc.scrollTop = sc.scrollHeight;
+    if (!readingKeeperState.s?.bound) { try { bindReadingKeeper(); } catch (_) {} }
+    releaseReadingFloor();
+    // 计算扣除原生回钳余量后的有效最大滚动偏移；已在 1px 容差内时不再重复触发 setter 写入。
+    const scrollH = Number(sc.scrollHeight) || 0, clientH = Number(sc.clientHeight) || 0;
+    const targetTop = effectiveChatMaxScrollTop(sc);
+    if (!Number.isFinite(sc.scrollTop) || Math.abs(targetTop - sc.scrollTop) > 1) {
+      sc.scrollTop = targetTop;
+    }
+    lastBottomCommitMeta = { sh: scrollH, ch: clientH, targetTop: sc.scrollTop, at: readingNow() };
     lastTrackedScrollTop = sc.scrollTop;
     if (button) button.hidden = true;
-    return sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 2;
+    return Math.abs(effectiveChatMaxScrollTop(sc) - sc.scrollTop) <= 2;
   }
   // 首帧落底：连续两帧确认贴底后显影，rAF 被系统暂停时用短定时器兜底。
   function settleScrollReveal(epoch = navigation) {
@@ -3909,13 +4791,27 @@
     }
   }
 
-  const subagentLabels = {codex:'Codex', claude:'Claude', agy:'AGY', droid:'Droid', kimi:'Kimi', glm:'GLM', workbuddy:'WB国内', workbuddy_intl:'WB国际', muse:'Muse', pi:'Pi', openclaw:'OpenClaw'};
-  const modeLabels = {auto:'读写执行', plan:'只读规划', delegate:'主审子做'};
+  const subagentLabels = {codex:'Codex', claude:'Claude', agy:'Antigravity', droid:'Droid', kimi:'Kimi', glm:'GLM', workbuddy:'WB国内', workbuddy_intl:'WB国际', muse:'Muse', pi:'Pi', openclaw:'OpenClaw'};
+  // 执行模式白名单与中文文案：managed_auto 为托管自动，常规读写放行，越界/高危弹卡审批。
+  const modeLabels = {auto:'读写执行', plan:'只读规划', delegate:'主审子做', managed_auto:'托管自动'};
   const modeDescriptions = {
     auto:'当前主模型直接读写工作区并执行命令',
     plan:'仅分析与输出方案，所有写入操作与子代理均锁定只读',
-    delegate:'主对话负责方案与只读审查，编码与验证委派给下方执行子代理'
+    delegate:'主对话负责方案与只读审查，编码与验证委派给下方执行子代理',
+    managed_auto:'常规读写放行，删改越界与高危命令弹卡审批'
   };
+  const VALID_PERMISSION_MODES = Object.freeze(['auto','plan','delegate','managed_auto']);
+  // 模式选项悬停说明：统一从 labels/descs 取值，避免与菜单渲染漂移。
+  function applyModeButtonHints(root){
+    if(!root || typeof root.querySelectorAll!=='function')return;
+    root.querySelectorAll('.mode-segments [data-mode]').forEach(btn=>{
+      const key=btn?.dataset?.mode;
+      if(!key || !Object.hasOwn(modeDescriptions,key))return;
+      const label=modeLabels[key]||key, desc=modeDescriptions[key]||'';
+      btn.title=desc ? `${label} · ${desc}` : label;
+      btn.setAttribute?.('aria-label',desc ? `${label}：${desc}` : label);
+    });
+  }
 
   let modeMenu = null;
   const nativeAccountCatalogs = new Map();
@@ -4220,27 +5116,49 @@
     const parts=[...subagentDisplay(id,account,{locked:accountLocked}),model||'默认模型',depth||'默认'];
     const threadScope=typeof hasThreadSubagentOverride==='function'&&hasThreadSubagentOverride();
     chip?.classList.toggle('is-plan-mode',mode==='plan');chip?.classList.toggle('is-delegate-mode',mode==='delegate');
+    chip?.classList.toggle('is-managed-auto-mode',mode==='managed_auto');
+    if(chip){
+      // 托管自动胶囊用柔和中性色，沿用宿主变量随浅/深色切换；其他模式恢复原样式。
+      if(mode==='managed_auto'){
+        chip.style.color='var(--ink-2,#5b6472)';
+        chip.style.backgroundColor='var(--surface-soft,#f3f5f9)';
+      }else{
+        chip.style.color='';
+        chip.style.backgroundColor='';
+      }
+    }
     $('modelModeCombo')?.classList.toggle('is-plan-mode',mode==='plan');
     $('modelModeCombo')?.classList.toggle('is-delegate-mode',mode==='delegate');
+    $('modelModeCombo')?.classList.toggle('is-managed-auto-mode',mode==='managed_auto');
     const nativeOrch=mode==='delegate'&&typeof agyNativeOrchestratorTarget==='function'?agyNativeOrchestratorTarget():null;
     // 命中原生直通时突出主模型；未命中时完整保留原有子代理摘要与作用域文案。
     const modeChipText=$('modeChipText');
+    // 委派模式底栏只展示紧凑短标签（如「主审 · WB国际」），完整明细保留在 chip.title 与模型弹窗中。
+    const shortSubagent=()=>{
+      if(id==='workbuddy_intl')return 'WB国际';
+      if(id==='workbuddy'){
+        const site=typeof workbuddyAccountSite==='function'?workbuddyAccountSite(id,account):'';
+        return site==='International'?'WB国际':site==='China'?'WB中国':'WB';
+      }
+      return agentName(id);
+    };
     if(modeChipText)modeChipText.textContent=mode==='delegate'
-      ? (nativeOrch?'AGY 原生编排 · '+nativeOrch.short+(threadScope?' · 本会话':''):parts.join(' · ')+(threadScope?' · 本会话':''))
-      : mode==='plan'?'只读规划':'读写执行';
+      ? (nativeOrch?'原生编排 · '+nativeOrch.short+(threadScope?' · 本会话':''):'主审 · '+shortSubagent()+(threadScope?' · 本会话':''))
+      : mode==='plan'?'只读规划':mode==='managed_auto'?'托管自动':'读写执行';
     // 局部单测环境可能未加载 engineGroup；主审未选引擎时不输出主审前缀。
     const activeAccount=eng=>(typeof engineGroup==='function' ? engineGroup(eng)?.active : '') || '';
     const reviewerAccount=state.selectedAccountMode==='fixed'?state.selectedAccount:activeAccount(state.selectedEngine);
     const reviewer=state.selectedEngine?[...subagentDisplay(state.selectedEngine,reviewerAccount),state.selectedModel||'默认模型'].join(' · '):'';
     const reviewerPrefix=reviewer?`主审 ${reviewer} · `:'';
-    const labels=typeof modeLabels==='undefined'?{auto:'读写执行',plan:'只读规划',delegate:'主审子做'}:modeLabels;
-    const descs=typeof modeDescriptions==='undefined'?{auto:'当前主模型直接读写工作区并执行命令',plan:'仅分析与输出方案，所有写入操作与子代理均锁定只读'}:modeDescriptions;
+    const labels=typeof modeLabels==='undefined'?{auto:'读写执行',plan:'只读规划',delegate:'主审子做',managed_auto:'托管自动'}:modeLabels;
+    const descs=typeof modeDescriptions==='undefined'?{auto:'当前主模型直接读写工作区并执行命令',plan:'仅分析与输出方案，所有写入操作与子代理均锁定只读',managed_auto:'常规读写放行，删改越界与高危命令弹卡审批'}:modeDescriptions;
     if(chip)chip.title=mode==='delegate'
-      ? `${reviewerPrefix}${labels[mode]} · ${parts.join(' · ')} · 单步 ${stepTimeout} 秒 · 上限 ${timeout} 秒 · 验收复审 ${verifyRounds} 轮 · 打回上限 ${rounds} 轮 · 等锁 ${lockWait} 秒 · ${parallel===1?'串行':'并行 '+parallel+' 路'} · 单号并发 ${accountConcurrency===0?'不限':accountConcurrency+' 路'}${nativeOrch?' · AGY 原生 '+nativeOrch.label+' · 同上下文热切':''}`
+      ? `${reviewerPrefix}${labels[mode]} · ${parts.join(' · ')} · 单步 ${stepTimeout} 秒 · 上限 ${timeout} 秒 · 验收复审 ${verifyRounds} 轮 · 打回上限 ${rounds} 轮 · 等锁 ${lockWait} 秒 · ${parallel===1?'串行':'并行 '+parallel+' 路'} · 单号并发 ${accountConcurrency===0?'不限':accountConcurrency+' 路'}${nativeOrch?' · Antigravity 原生 '+nativeOrch.label+' · 同上下文热切':''}`
       : `${labels[mode]} · ${descs[mode]||''}`;
   }
   function setPermissionMode(mode,silent=false,syncGlobalMode=true){
-    if(typeof modeLabels==='undefined'||!Object.hasOwn(modeLabels,mode))return;
+    // 模式校验白名单：仅接受 auto / plan / delegate / managed_auto，未知值静默拒绝。
+    if(typeof modeLabels==='undefined'||!VALID_PERMISSION_MODES.includes(mode)||!Object.hasOwn(modeLabels,mode))return;
     state.permissionMode=mode;rememberModelChoice(true,syncGlobalMode);syncControlsUI();renderStream();
     if(!silent)showToast(`已选择${modeLabels[mode]}${mode==='delegate'?' · '+agentName(subagentOptions().default_subagent):''}`);
   }
@@ -4455,9 +5373,10 @@
     pop.querySelector('.model-mode-body')?.append(section);
   }
   function renderModePopover(){
-    // 非主审子做模式下不展示子代理页签，统一收敛回主模型视图。
+    // 非主审子做模式（auto / plan / managed_auto）不展示子代理页签，统一收敛回主模型视图。
     if(state.permissionMode!=='delegate'){
       if(modelMenu)openModelSheet(modelMenu.engId,false,'main',modelMenu.openedBy);
+      applyModeButtonHints($('modelPopover'));
       return;
     }
     // 旧联动在主模型页签调用时同样刷新统一顶部摘要与主体。
@@ -4545,7 +5464,7 @@
     // 高门槛顾问位配置行：advisor_harness 空串表示未指定、随推荐引擎；5h 关口上限缺省 3 次、范围 1~10。
     // 仅在 advisor_enabled 开启时渲染，且整体位于默认折叠的 eco-box 内，不增加浮层初始高度。
     const advisorEnabled=prefs.advisor_enabled===true,advisorHarness=String(prefs.advisor_harness||''),advisorGate=advisorGateLimit(prefs.advisor_gate_limit);
-    const advisorHarnessOptions=[['','随推荐'],['claude','Claude'],['agy','AGY'],['codex','Codex'],['droid','Droid'],['pi','Pi'],['custom','自定义']];
+    const advisorHarnessOptions=[['','随推荐'],['claude','Claude'],['agy','Antigravity'],['codex','Codex'],['droid','Droid'],['pi','Pi'],['custom','自定义']];
     // 顾问引擎胶囊组沿用 mode-efforts 单选样式（测试契约钉死该模板前缀）；外层在渲染时包 mode-advisor-box 分层收纳胶囊组与 5h 关口上限。
     const advisorRow=advisorEnabled?`<div class="mode-efforts">${advisorHarnessOptions.map(([value,text])=>btn('advisor-harness',value,text,advisorHarness===value)).join('')}</div>`:'';
     const customized=SUBAGENT_RUNTIME_KEYS.some(key=>Number.isInteger(prefs[key]))||prefs.subagent_escalate_effort===false
@@ -4573,10 +5492,10 @@
       <div class="mode-runtime is-wide"><strong>并行拆分</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-delegate-parallel">${[[1,'串行'],[2,'2 路'],[4,'4 路'],[6,'6 路'],[8,'8 路']].map(([n,label])=>btn('delegate-parallel',n,label,parallel===n)).join('')}</div></div>
       <div class="mode-runtime is-wide"><strong>单账号并发上限</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-account-concurrency">${[[1,'1 路'],[2,'2 路'],[3,'3 路'],[4,'4 路'],[6,'6 路'],[0,'不限']].map(([n,label])=>btn('account-concurrency',n,label,accountConcurrency===n)).join('')}</div></div></div>
       <details class="mode-manual mode-eco-box"${ecoOpen?' open':''}><summary>验收与升档</summary>
-        <div class="mode-toggle-group" data-mc-no-slider role="group" aria-label="验收与升档开关">${toggle('subagent_escalate_effort','打回自动升档')}${toggle('agy_native_orchestrator','AGY 原生编排')}${toggle('advisor_enabled','高门槛顾问位','仅视觉定调/架构分叉/2轮打回仲裁，<=3KB纯文本',false)}</div>
+        <div class="mode-toggle-group" data-mc-no-slider role="group" aria-label="验收与升档开关">${toggle('subagent_escalate_effort','打回自动升档')}${toggle('agy_native_orchestrator','Antigravity 原生编排')}${toggle('advisor_enabled','高门槛顾问位','仅视觉定调/架构分叉/2轮打回仲裁，<=3KB纯文本',false)}</div>
         ${advisorRow?`<div class="mode-advisor-box"><div class="mode-advisor-head"><span>顾问引擎</span>${advisorRow}</div><div class="mode-advisor-gate"><label class="mode-runtime-input"><span>5h 关口上限</span><input class="clean-input" type="number" inputmode="numeric" min="1" max="10" step="1" data-advisor-gate-input value="${advisorGate}" aria-label="顾问5小时关口上限"><small>次</small></label></div></div>`:''}
         <div class="mode-runtime-inputs">${runtimeInput('subagent_step_timeout','单步超时','秒')}${runtimeInput('default_subagent_timeout','整单上限','秒')}</div>
-        <p>有输出或工具完成即重置单步计时，仅当某步或运行中工具静默超过单步超时、或总耗时达到整单上限时终止。附带验收条件时，交卷后自动执行客观命令与同侧只读盲审，未通过则在子代理侧原地整改并按需升档。AGY 同账号 Neon/Carbon + Hydrogen 自动直通原生 Orchestrator。</p>
+        <p>有输出或工具完成即重置单步计时，仅当某步或运行中工具静默超过单步超时、或总耗时达到整单上限时终止。附带验收条件时，交卷后自动执行客观命令与同侧只读盲审，未通过则在子代理侧原地整改并按需升档。Antigravity 同账号 Neon/Carbon + Hydrogen 自动直通原生 Orchestrator。</p>
         <button type="button" class="mode-runtime-reset" data-runtime-reset${customized?'':' disabled'}>恢复默认</button></details>
       <dl class="mode-meta"><div class="mode-meta-row"><dt>子代理出口</dt><dd title="${escapeHtml(subagentExitInfo?.reason || '')}">${escapeHtml(subagentExitName || '待确认')}</dd></div><div class="mode-meta-row"><dt>安全边界</dt><dd>最多嵌套 2 层 · 强制客观审查 · 规划锁继承</dd></div></dl></div>`;
     if(modeMenu.markup===markup&&modeMenu.headerState===headerState&&pop.dataset.popoverTab==='subagent')return;
@@ -4624,6 +5543,22 @@
   }
   function bindModePopover(){
     hookModelPopoverEgress();
+    // 模式选择器每轮重绘后补齐悬停说明，managed_auto 与既有模式共用同一套提示。
+    if(typeof renderUnifiedModelPopover==='function' && !bindModePopover.hintsHooked){
+      const baseRender=renderUnifiedModelPopover;
+      renderUnifiedModelPopover=function(tab,bodyHtml,footerHtml){
+        baseRender(tab,bodyHtml,footerHtml);
+        const pop=$('modelPopover');
+        applyModeButtonHints(pop);
+        const activeMode=pop?.querySelector?.('[data-mode][aria-pressed="true"]');
+        if(activeMode && state.permissionMode==='managed_auto'){
+          const desc=modeDescriptions.managed_auto;
+          activeMode.title=`${modeLabels.managed_auto} · ${desc}`;
+          activeMode.setAttribute('aria-label',`${modeLabels.managed_auto}：${desc}`);
+        }
+      };
+      bindModePopover.hintsHooked=true;
+    }
     const pop=$('modelPopover'),chip=$('modeChipBtn');chip?.addEventListener('click',toggleModePopover);
     function setRuntimePref(patch,attribute){
       saveUiPrefs(patch);syncModeChip();renderModePopover();
@@ -4681,6 +5616,7 @@
       else if(data.clearThreadSubagent!==undefined){modeMenu.accountPickerOpen=true;clearThreadSubagentOverride();modeMenu.scope='global';syncModeChip();renderModePopover();showToast('已恢复全局默认子代理');}
       else if(data.mode){
         const prevMode=state.permissionMode,nextMode=data.mode;
+        if(!VALID_PERMISSION_MODES.includes(nextMode))return;
         setPermissionMode(nextMode,true);
         if(nextMode==='delegate'){
           // 从非主审子做切入主审子做时直接展开执行子代理页签；已在主审子做内重复点击则保持当前页签。
@@ -4797,7 +5733,8 @@
     window.TailMotion?.onSheetStateChange?.(false);
     $('sheetPanel').classList.toggle('is-wide', false);
     $('sheetPanel').classList.toggle('is-settings', false);
-    if (wasOpen && sheetFocusReturn && sheetFocusReturn.isConnected) sheetFocusReturn.focus();
+    $('sheetPanel').classList.remove('is-usage-split');
+    if (wasOpen && sheetFocusReturn && sheetFocusReturn.isConnected) { markChatScrollIntent(400); sheetFocusReturn.focus(); }
     sheetFocusReturn = null;
   }
 

@@ -8,6 +8,8 @@ import hmac
 import inspect
 import json
 import logging
+import math
+import mimetypes
 import os
 import re
 import secrets
@@ -18,7 +20,13 @@ from contextlib import closing, suppress
 from datetime import datetime, timedelta, timezone
 
 from . import attachments
-from .attachments import read_attachment_request, save_attachments, touch_attachment_path, upload_path
+from .attachments import (
+    cleanup_staged_uploads,
+    read_attachment_request,
+    save_attachments,
+    touch_attachment_path,
+    upload_path,
+)
 from . import thread_history, inbox_core, interactive_questions
 from . import host_metrics, subagent_questions
 from . import client_releases as cr
@@ -40,6 +48,8 @@ from . import cli_discovery as cd, hub_extensions_routes as her
 from . import cli_platform
 from . import local_media
 from . import workbench_ops as workbench
+from .lan_pairing import LanPairingManager, register_lan_pairing_routes
+from .workspace_preview import BrowserPreviewStore, register_browser_preview_routes
 from pydantic import BaseModel
 from .config import ensure_workspace
 import time
@@ -89,17 +99,25 @@ from .custom_providers import (
 )
 from .streaming_slim import compact_streaming_stage_metrics, compact_streaming_tools
 from . import compaction_reader, slash_commands, cli_powertools
-from .drain_control import DrainControl, mount_control
+from .drain_control import DrainControl, is_dual_slot, mount_control
 from .db import HubDatabase, plan_event as _plan_event
 from .exit_proxy import LocalExitProxyRouter
 from .pc_bridge import DEFAULT_HANDOFF_ATTACHMENT_TEXT, PCBridgeManager
 from . import engine_accounts as ea
 from . import account_keys
+from . import account_model_sync as ams
 from . import gateway_bridge as gb
 from . import subagent_harness
 from .subagent_activity import attach_subagent_lock_wait as _attach_subagent_lock_wait
 from .turn_control import close_cli_pools
-from .pty_manager import InteractivePtySession, valid_embedded_login
+from .acp_runtime import is_pool_draining
+from .pty_manager import (
+    InteractivePtySession,
+    ManagedPtySession,
+    PersistentPtyPool,
+    PtyCapacityError,
+    valid_embedded_login,
+)
 from .swr import Snapshot
 from . import usage_core
 from . import account_failover as af
@@ -109,7 +127,7 @@ from .quota_forecast import attach_quota_forecasts
 from .workbuddy_checkin import WorkBuddyCheckinManager, _resolve_engine
 from .engine_extensions import EngineExtensionRegistry
 from . import general_settings_routes as gsr
-from .provider_remote_quota import REMOTE_QUOTA_PRESETS, describe_remote_quota
+from .provider_remote_quota import REMOTE_QUOTA_PRESETS, describe_remote_quota, supports_remote_quota
 from . import thread_titles
 from .workspace_checkpoint import is_git_workspace
 
@@ -371,7 +389,66 @@ def _slim_subagent_run(run: Any, db=None) -> Any:
             slim['stage_metrics'] = slim_metrics
         else:
             slim['stage_metrics'] = metrics
-    return slim
+    return _scrub_sensitive_fields(slim)
+
+
+_SENSITIVE_FIELD_KEYS = frozenset({
+    'access_token', 'accesstoken', 'token', 'uid', 'api_key', 'apikey', 'cookie', 'endpoint',
+})
+
+
+def _scrub_sensitive_fields(value: Any) -> Any:
+    """S6：递归剔除 WebSocket/心跳载荷中的敏感字段，且不原地修改入参。"""
+    if isinstance(value, dict):
+        return {
+            key: _scrub_sensitive_fields(item)
+            for key, item in value.items()
+            if str(key).strip().lower().replace('-', '_') not in _SENSITIVE_FIELD_KEYS
+        }
+    if isinstance(value, list):
+        return [_scrub_sensitive_fields(item) for item in value]
+    return value
+
+
+# 心跳去重指纹忽略纯计时字段，避免秒表推进导致每 2 秒重复推送完整子代理数组。
+_HEARTBEAT_TIMING_KEYS = frozenset({
+    'duration_ms', 'elapsed_ms', 'thinking_ms', 'waited_ms',
+    'started_at', 'created_at', 'updated_at', 'finished_at', 'server_ts',
+})
+
+
+def _heartbeat_signature_payload(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _heartbeat_signature_payload(item)
+            for key, item in value.items()
+            if key not in _HEARTBEAT_TIMING_KEYS
+        }
+    if isinstance(value, list):
+        return [_heartbeat_signature_payload(item) for item in value]
+    return value
+
+
+def _heartbeat_signature(heartbeat: dict[str, Any]) -> str:
+    payload = {key: value for key, value in heartbeat.items() if key != 'server_ts'}
+    canonical = json.dumps(
+        _heartbeat_signature_payload(payload),
+        ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str,
+    )
+    return hashlib.sha256(canonical.encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def _heartbeat_with_dedup(
+    heartbeat: dict[str, Any], last_sig: str | None,
+) -> tuple[dict[str, Any], str]:
+    """内容未变化时仅发极简保活心跳（省略重复 subagent_runs），变化时立即发送完整裁剪载荷。"""
+    sig = _heartbeat_signature(heartbeat)
+    if sig == last_sig:
+        minimal = {key: heartbeat[key] for key in ('type', 'thread_id', 'message_id') if key in heartbeat}
+        minimal['server_ts'] = heartbeat.get('server_ts')
+        minimal['subagent_runs_omitted'] = True
+        return minimal, sig
+    return heartbeat, sig
 
 
 _TRACE_SKELETON_KEYS = ('kind', 'ts_ms', 'duration_ms', 'tool_id', 'instruction_id', 'question_id')
@@ -486,6 +563,14 @@ def _slim_message(msg, *, preserve_pending: bool = False, db=None):
     return out
 
 
+_TURN_OUTCOME_FIELDS = frozenset({
+    'outcome', 'reason', 'plan_tail_exempt', 'rule_version',
+    'inbox_kind', 'is_effective_done',
+})
+_LOW_BALANCE_MAX_AMOUNT = 1_000_000_000_000
+_LOW_BALANCE_PROVIDER_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,160}$')
+
+
 _SIDEBAR_DROP_KEYS = (
     'engine_sessions',
     'last_preview',
@@ -511,6 +596,7 @@ def _slim_live_progress(progress: dict[str, Any]) -> dict[str, Any]:
 
 def _slim_sidebar_thread(thread: dict[str, Any]) -> dict[str, Any]:
     """裁剪侧栏列表无用冗长载荷及静止会话默认运行态字段，减小 /api/threads 与 events_snapshot 体积。"""
+    # turn_outcome 是 inbox_core 的完整 canonical 契约，不属于可裁剪字段，始终原样保留。
     for key in _SIDEBAR_DROP_KEYS:
         thread.pop(key, None)
     # 提问选项全文只出现在会话详情，侧栏与全局快照始终剥离重对象。
@@ -631,13 +717,14 @@ def _is_allowed_ws_origin(websocket: WebSocket) -> bool:
             return False
         origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-        host_header = (websocket.headers.get("host") or "").strip()
+        host_header = (websocket.headers.get("x-forwarded-host") or websocket.headers.get("host") or "").split(",", 1)[0].strip()
         if not host_header:
             return False
         target = urlsplit("//" + host_header)
         if not target.hostname or target.username is not None or target.password is not None:
             return False
         target_port = target.port
+        raw_target_has_port = target_port is not None
 
         forwarded_proto = (websocket.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
         if forwarded_proto:
@@ -650,12 +737,22 @@ def _is_allowed_ws_origin(websocket: WebSocket) -> bool:
                 return False
             target_scheme = "https" if ws_scheme == "wss" else "http"
         if target_port is None:
-            target_port = 443 if target_scheme == "https" else 80
-        return (
-            parsed.scheme == target_scheme
-            and parsed.hostname.lower() == target.hostname.lower()
-            and int(origin_port) == int(target_port)
-        )
+            fwd_port = (websocket.headers.get("x-forwarded-port") or "").split(",", 1)[0].strip()
+            if fwd_port.isdigit():
+                target_port = int(fwd_port)
+            else:
+                target_port = 443 if target_scheme == "https" else 80
+        if parsed.scheme != target_scheme or parsed.hostname.lower() != target.hostname.lower():
+            return False
+        if int(origin_port) == int(target_port):
+            return True
+        # 兼容 Caddy 反代备用 HTTPS 端口（如 :9443）剥离 Host 端口的场景：仅在同协议、同域名下放行白名单端口
+        if target_scheme == "https" and not raw_target_has_port and int(target_port) == 443:
+            alt_raw = os.environ.get("HUB_WS_ALLOWED_ALT_PORTS", "9443")
+            alt_ports = {int(p.strip()) for p in alt_raw.split(",") if p.strip().isdigit()}
+            if int(origin_port) in alt_ports:
+                return True
+        return False
     except (TypeError, ValueError):
         return False
 
@@ -700,9 +797,13 @@ class TailscaleWhoisCache:
         return info
 
 
+# 局域网 / Tailscale 扫码配对临时会话 Cookie 名称（独立于管理员登录 Cookie）。
+_LAN_PAIR_COOKIE_NAME = 'tailai_lan_pair'
+
+
 def _permission_mode(value: Any) -> str:
     mode = str(value or '').strip().lower()
-    return mode if mode in ('auto', 'plan', 'delegate') else 'auto'
+    return mode if mode in ('auto', 'plan', 'delegate', 'managed_auto') else 'auto'
 
 
 def inspect_muse_account_config(db: HubDatabase, account: str | None = None) -> dict[str, Any]:
@@ -832,10 +933,17 @@ def build_api_app(
     spaces_mgr: Any = None,
     event_mgr: Any = None,
     connector_vault: Any = None,
+    pty_pool: Any = None,
 ) -> FastAPI:
     # 默认 JSON 响应改走 orjson 快速编码；显式 JSONResponse 返回保持原样。
     app = FastAPI(title="CrewDeck Remote Hub", docs_url=None, redoc_url=None, openapi_url=None,
                   default_response_class=FastORJSONResponse)
+    # 阶段四：局域网 / Tailscale 手机扫码配对管理器（默认关闭，仅 local 模式可开启）。
+    lan_pairing = LanPairingManager()
+    app.state.lan_pairing = lan_pairing
+    # 阶段六：浏览器观察窗快照存储（按会话落盘，路由保持既有 /api 鉴权守卫）。
+    browser_preview_store = BrowserPreviewStore()
+    app.state.browser_preview_store = browser_preview_store
     whois_cache = TailscaleWhoisCache()
     whois_snapshots = {}
     checkin_mgr = wb_checkin or WorkBuddyCheckinManager(db=db, exit_router=exit_router)
@@ -849,6 +957,22 @@ def build_api_app(
     if ext_registry.get('workbuddy_checkin') is None:
         ext_registry.register('workbuddy_checkin', checkin_mgr)
     bridge_mgr = pc_bridge or PCBridgeManager(db=db, runner=runner)
+    # S8：出口表配置变更后关闭相关常驻池（保持 reload_exits 同步签名不变）。
+    try:
+        _orig_reload_exits = exit_router.reload_exits
+        if callable(_orig_reload_exits) and not getattr(_orig_reload_exits, '_cli_pool_aware', False):
+            def _pool_aware_reload_exits(*args, **kwargs):
+                result = _orig_reload_exits(*args, **kwargs)
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(close_cli_pools())
+                except RuntimeError:
+                    pass
+                return result
+            _pool_aware_reload_exits._cli_pool_aware = True
+            exit_router.reload_exits = _pool_aware_reload_exits
+    except Exception:
+        pass
 
     def _pc_agent_auth_host_id(token: str) -> str | None:
         """兼容新旧设备令牌校验，并提取新接口返回的绑定 host_id。"""
@@ -916,6 +1040,12 @@ def build_api_app(
             )
         except Exception:
             action_gate = None
+    # 运行器与路由层必须共享同一审批闸门实例，保证引擎挂起等待、WS/IM 推送与
+    # /api/approvals/{id}/approve(grant_session=True) 会话白名单写入完全一致。
+    try:
+        runner.action_gate = action_gate
+    except Exception:
+        pass
     if spaces_mgr is None:
         try:
             spaces_mgr = SpacesManager(
@@ -944,6 +1074,11 @@ def build_api_app(
     app.state.action_gate = action_gate
     app.state.spaces_mgr = spaces_mgr
     app.state.event_mgr = event_mgr
+    pty_pool_mgr = pty_pool if pty_pool is not None else PersistentPtyPool(
+        exit_router=exit_router,
+        session_factory=lambda **kwargs: InteractivePtySession(**kwargs),
+    )
+    app.state.pty_pool = pty_pool_mgr
     control = DrainControl(runner, bridge_mgr, checkin_mgr, dots=dots_mgr,
                            extensions=ext_registry, event_mgr=event_mgr)
     mount_control(app, control)
@@ -951,6 +1086,21 @@ def build_api_app(
     def _enrich_thread(runner_arg, thread):
         # 路由层统一复用跨槽待回答合并，避免标已读、改名、暂搁等辅助广播覆盖旧槽状态。
         return _enrich_thread_with_control(runner_arg, thread, control)
+
+    def _ensure_turn_outcome(thread):
+        """保留 inbox_core 已产出的完整终态；缺失时按同一规则补齐，绝不投影成旧四字段。"""
+        if not isinstance(thread, dict):
+            return thread
+        outcome = thread.get('turn_outcome')
+        if isinstance(outcome, dict) and _TURN_OUTCOME_FIELDS <= outcome.keys():
+            return thread
+        return inbox_core.decorate(db, [thread])[0]
+
+    def _thread_payload(thread):
+        return _ensure_turn_outcome(_enrich_thread(runner, thread))
+
+    def _broadcast_thread_state(thread, **extra):
+        runner.broadcast_global(dict(type='thread_state', thread=_ensure_turn_outcome(thread), **extra))
 
     class _TitleRunnerProxy:
         """让标题模块复用路由层跨槽感知的 enrich 与广播，其他运行器能力保持透传。"""
@@ -994,7 +1144,11 @@ def build_api_app(
     multi_account_quotas_rank: dict[Any, tuple[int, int]] = {}
     multi_account_write_seq = 0
     # 多账号后台刷新单飞登记：同一账户组合只保留一笔在途刷新，避免并发请求重复探测远端。
-    multi_account_bg_tasks: dict[Any, asyncio.Task[None]] = {}
+    multi_account_bg_tasks: dict[Any, asyncio.Task[Any]] = {}
+    # 记录当前单飞任务是否强刷；普通任务在途时允许另起强刷，避免手动刷新被旧预热截流。
+    multi_account_bg_force: dict[Any, bool] = {}
+    # 主配额卡与自定义渠道远端额度的后台强刷单飞登记，统一纳入退出清理。
+    usage_quota_bg_tasks: dict[str, asyncio.Task[Any]] = {}
 
     # 多账号配额脱敏快照持久化：蓝绿重启后先水合旧快照，避免冷启动同步探测全部账号。
     MULTI_ACCOUNT_QUOTA_SNAPSHOT_SETTING = 'multi_account_quotas_snapshot'
@@ -1003,7 +1157,21 @@ def build_api_app(
         'authorization', 'credential', 'session',
     )
     persisted_multi_account_quotas: dict[Any, tuple[float, list[dict[str, Any]]]] = {}
-    multi_snapshot_loaded = {'done': False}
+    multi_snapshot_loaded = {'done': False, 'initialized': False}
+    multi_snapshot_db_updated_at = {'value': 0.0}
+
+    def _multi_snapshot_meta() -> tuple[Any, float]:
+        getter = getattr(db, 'get_setting_with_meta', None)
+        if callable(getter):
+            try:
+                raw, updated_at = getter(MULTI_ACCOUNT_QUOTA_SNAPSHOT_SETTING)
+                return raw, float(updated_at or 0.0)
+            except Exception:
+                pass
+        try:
+            return db.get_setting(MULTI_ACCOUNT_QUOTA_SNAPSHOT_SETTING), 0.0
+        except Exception:
+            return None, 0.0
 
     def _sanitize_quota_snapshot(value: Any, depth: int = 0) -> Any:
         if depth > 8:
@@ -1069,17 +1237,37 @@ def build_api_app(
             result[key] = (ts, cards)
         return result
 
-    def _load_persisted_quota_snapshots(*, force: bool = False) -> None:
-        if multi_snapshot_loaded['done'] and not force:
-            return
-        multi_snapshot_loaded['done'] = True
-        try:
-            raw = db.get_setting(MULTI_ACCOUNT_QUOTA_SNAPSHOT_SETTING)
-        except Exception:
-            raw = None
+    def _load_persisted_quota_snapshots(*, force: bool = False) -> bool:
+        """从数据库水合多账号快照；落库 updated_at 更新时立即穿透到内存缓存。"""
+        raw, meta_ts = _multi_snapshot_meta()
+        if (not force and multi_snapshot_loaded['done']
+                and meta_ts <= multi_snapshot_db_updated_at['value']):
+            return False
         parsed = _parse_persisted_quota_snapshot(raw)
-        for key, value in parsed.items():
-            persisted_multi_account_quotas.setdefault(key, value)
+        first_load = not multi_snapshot_loaded['initialized']
+        multi_snapshot_loaded['done'] = True
+        multi_snapshot_loaded['initialized'] = True
+        if first_load or force:
+            for key, value in parsed.items():
+                persisted_multi_account_quotas.setdefault(key, value)
+        else:
+            # 其他实例写入了更新的持久化版本：以数据库快照为准重水合内存缓存。
+            persisted_multi_account_quotas.clear()
+            persisted_multi_account_quotas.update(parsed)
+            for key in list(multi_account_quotas_cache):
+                if key not in parsed:
+                    multi_account_quotas_cache.pop(key, None)
+                    multi_account_quotas_rank.pop(key, None)
+            for key, (wall_ts, cards) in parsed.items():
+                age = max(0.0, time.time() - float(wall_ts or 0.0))
+                multi_account_quotas_cache[key] = (
+                    time.monotonic() - age,
+                    [dict(card) for card in cards if isinstance(card, dict)],
+                )
+                multi_account_quotas_rank[key] = (0, multi_account_write_seq)
+        multi_snapshot_db_updated_at['value'] = max(
+            multi_snapshot_db_updated_at['value'], float(meta_ts or 0.0))
+        return True
 
     def _save_persisted_quota_snapshots() -> None:
         entries = []
@@ -1093,6 +1281,10 @@ def build_api_app(
                 MULTI_ACCOUNT_QUOTA_SNAPSHOT_SETTING,
                 {'version': 1, 'entries': entries},
             )
+            _raw, meta_ts = _multi_snapshot_meta()
+            if meta_ts > 0:
+                multi_snapshot_db_updated_at['value'] = max(
+                    multi_snapshot_db_updated_at['value'], float(meta_ts))
         except Exception:
             pass
 
@@ -1121,8 +1313,8 @@ def build_api_app(
                 persisted_multi_account_quotas.pop(stale_key, None)
             # 重新读取最新持久化内容并按时间戳合并，避免并发写入互相覆盖。
             try:
-                latest = _parse_persisted_quota_snapshot(
-                    db.get_setting(MULTI_ACCOUNT_QUOTA_SNAPSHOT_SETTING))
+                latest_raw, _latest_meta = _multi_snapshot_meta()
+                latest = _parse_persisted_quota_snapshot(latest_raw)
             except Exception:
                 latest = {}
             for key, (ts, card_list) in latest.items():
@@ -1136,10 +1328,10 @@ def build_api_app(
             pass
 
     def _hydrate_multi_account_quota(c_key: Any):
+        _load_persisted_quota_snapshots()
         cached = multi_account_quotas_cache.get(c_key)
         if cached is not None:
             return cached
-        _load_persisted_quota_snapshots()
         saved = persisted_multi_account_quotas.get(c_key)
         if saved is None:
             return None
@@ -1165,6 +1357,7 @@ def build_api_app(
         for key in tuple(multi_account_bg_tasks):
             if engine is None or key[0] == engine:
                 multi_account_bg_tasks.pop(key, None)
+                multi_account_bg_force.pop(key, None)
         # 同步丢弃持久化旧快照，避免失效后又被重新水合或重启恢复。
         _load_persisted_quota_snapshots()
         removed_snapshot = False
@@ -1232,10 +1425,67 @@ def build_api_app(
             _persist_multi_account_quotas_snapshot(key, cards)
         return cards
 
+    def _update_multi_account_cache_card(engine: str, card: dict[str, Any]) -> None:
+        """单账号刷新成功后原位更新多账号缓存，不触发其他账号远端探测。"""
+        nonlocal multi_account_write_seq
+        if not isinstance(card, dict):
+            return
+        try:
+            group = ea.accounts(db, engine)
+            items = list(group.get('items') or [])
+            if len(items) <= 1:
+                return
+            c_key = account_quota_key(engine, group)
+            entry = _hydrate_multi_account_quota(c_key)
+            if entry is None:
+                return
+            account_id = str(card.get('account_id') or ea.active(db, engine))
+            cards = [dict(item) for item in entry[1] if isinstance(item, dict)]
+            replaced = False
+            for index, item in enumerate(cards):
+                if str(item.get('account_id') or '') == account_id:
+                    merged = dict(item)
+                    merged.update(card)
+                    merged['account_id'] = account_id
+                    cards[index] = merged
+                    replaced = True
+                    break
+            if not replaced:
+                merged = dict(card)
+                merged.setdefault('account_id', account_id)
+                cards.append(merged)
+            multi_account_write_seq += 1
+            multi_account_quotas_cache[c_key] = (time.monotonic(), cards)
+            multi_account_quotas_rank[c_key] = (1, multi_account_write_seq)
+            _persist_multi_account_quotas_snapshot(c_key, cards)
+        except Exception:
+            pass
+
     def _invalidate_quota_caches() -> None:
         """统一清理配额探测器缓存与多账号汇总短效缓存。"""
         quota_inspector.invalidate_cache()
         invalidate_account_quota_cache()
+
+    def _invalidate_workbuddy_site_cache_safe(account_id: Any = None) -> None:
+        """安全调用 W2 的 WorkBuddy 站点识别缓存失效入口，兼容模块未提供该函数。"""
+        invalidator = getattr(ea, 'invalidate_workbuddy_site_cache', None)
+        if not callable(invalidator):
+            return
+        try:
+            if account_id not in (None, ''):
+                invalidator(account_id=str(account_id))
+            else:
+                invalidator()
+        except TypeError:
+            try:
+                if account_id not in (None, ''):
+                    invalidator(str(account_id))
+                else:
+                    invalidator()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     # 自动切号：向运行器注入配额探测器与切号回调，保证切号后额度缓存同步失效。
     runner.quota_inspector = quota_inspector
@@ -1291,40 +1541,48 @@ def build_api_app(
         finally:
             agy_prefetch_accounts.discard(account)
 
-    async def prefetch_quotas(engine: str, used_model: str | None) -> None:
+    async def prefetch_quotas(engine: str, used_model: str | None,
+                              account: str | None = None) -> None:
         await asyncio.sleep(0.5)
         if control.draining:
             return
-        # 不继承完成轮次的账号上下文，始终按当前活跃账号刷新。
+        if engine not in ENGINE_SPECS:
+            return
+        # 每轮结束只刷新本轮引擎与本轮账号（AGY 带本轮模型），绝不触发全引擎强刷。
         with ea.bound(db, fresh=True):
-            refreshes = [quota_inspector.get_all_quotas(force=True)]
-            if engine == 'agy':
-                refreshes.append(prefetch_agy(used_model))
-            results = await asyncio.gather(*refreshes, return_exceptions=True)
-            # 方案 A：本轮引擎卡片已刷新完成，多账号积分制引擎顺手刷新账号级到期快照，
-            # 保证下一轮发前预切能读到新鲜数据；单飞后台执行，不阻塞本轮收尾。
-            if not control.draining and engine in ENGINE_SPECS:
-                cards = results[0] if results and isinstance(results[0], list) else []
-                engine_card = next(
-                    (card for card in cards if isinstance(card, dict) and card.get('engine') == engine), None,
+            target_account = (str(account).strip() if account not in (None, '')
+                              else ea.active(db, engine))
+            try:
+                card = await quota_inspector.refresh_engine_quota(
+                    engine,
+                    model=used_model if engine == 'agy' else None,
+                    account=target_account,
                 )
-                is_credits = engine == 'workbuddy' or (
-                    isinstance(engine_card, dict) and str(engine_card.get('display_mode') or '') == 'credits'
-                )
-                if is_credits:
-                    try:
-                        grp = ea.accounts(db, engine)
-                    except Exception:
-                        grp = {}
-                    if len(list(grp.get('items') or [])) > 1:
-                        _schedule_bg_multi_refresh(engine, account_quota_key(engine, grp))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                card = None
+            if not control.draining and isinstance(card, dict):
+                if engine == 'agy':
+                    invalidate_account_quota_cache(engine)
+                else:
+                    _update_multi_account_cache_card(engine, card)
+                try:
+                    runner.broadcast_global({
+                        'type': 'usage_quota_updated',
+                        'engine': engine,
+                        'card': usage_core.sanitize_quota_card_for_broadcast(card),
+                    })
+                except Exception:
+                    pass
         if not control.draining:
             runner.broadcast_global({'type': 'usage_updated'})
 
-    def schedule_quota_prefetch(engine: str, used_model: str | None) -> None:
+    def schedule_quota_prefetch(engine: str, used_model: str | None,
+                                account: str | None = None) -> None:
         if runner.on_turn_done_hook is not schedule_quota_prefetch or control.draining:
             return
-        task = asyncio.create_task(prefetch_quotas(engine, used_model))
+        task = asyncio.create_task(prefetch_quotas(engine, used_model, account))
         quota_prefetch_tasks.add(task)
 
         def finished(done):
@@ -1354,18 +1612,19 @@ def build_api_app(
     app.state.schedule_quota_prefetch = schedule_quota_prefetch
     app.state.stop_quota_prefetch = stop_quota_prefetch
 
-    def _schedule_bg_multi_refresh(eng_name: str, c_key: Any):
-        """调度多账号配额后台刷新；同一账户组合单飞，避免并发请求重复探测远端。"""
+    def _schedule_bg_multi_refresh(eng_name: str, c_key: Any, *, force: bool = False):
+        """调度多账号配额后台刷新；同组合单飞，强刷可绕过普通预热任务。"""
         if control.draining:
             return None
         existing = multi_account_bg_tasks.get(c_key)
-        if existing is not None and not existing.done():
-            # 已有在途刷新时直接跳过，复用其结果写回缓存。
+        if (existing is not None and not existing.done()
+                and (not force or multi_account_bg_force.get(c_key, False))):
+            # 普通请求复用任意在途任务；强刷请求只复用已有的强刷任务。
             return existing
 
         async def _bg_job():
             try:
-                cards = await fetch_account_quotas(c_key)
+                cards = await fetch_account_quotas(c_key, force=force)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1373,19 +1632,64 @@ def build_api_app(
             try:
                 broadcast = getattr(runner, 'broadcast_global', None)
                 if callable(broadcast):
-                    broadcast({'type': 'usage_quotas_refreshed', 'engine': eng_name})
+                    broadcast({
+                        'type': 'usage_quotas_refreshed',
+                        'engine': eng_name,
+                        'forced': bool(force),
+                    })
             except Exception:
                 pass
             return cards
 
         bg_task = asyncio.create_task(_bg_job())
         multi_account_bg_tasks[c_key] = bg_task
+        multi_account_bg_force[c_key] = bool(force)
         quota_prefetch_tasks.add(bg_task)
 
-        def _finished(done: asyncio.Task[None]) -> None:
+        def _finished(done: asyncio.Task[Any]) -> None:
             # 完成回调同时清理单飞登记与退出等待集合，并取回异常避免未消费告警。
             if multi_account_bg_tasks.get(c_key) is done:
                 multi_account_bg_tasks.pop(c_key, None)
+                multi_account_bg_force.pop(c_key, None)
+            quota_prefetch_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        bg_task.add_done_callback(_finished)
+        return bg_task
+
+    def _schedule_bg_quota_scope_refresh(scope: str):
+        """将主配额卡或渠道远端额度强刷放入后台单飞，并广播完成事件。"""
+        if control.draining or scope not in ('quotas', 'providers'):
+            return None
+        existing = usage_quota_bg_tasks.get(scope)
+        if existing is not None and not existing.done():
+            return existing
+
+        async def _bg_job():
+            try:
+                if scope == 'quotas':
+                    await quota_inspector.get_all_quotas(force=True)
+                else:
+                    await quota_inspector.fetch_custom_provider_remote_quotas(force=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None
+            try:
+                broadcast = getattr(runner, 'broadcast_global', None)
+                if callable(broadcast):
+                    broadcast({'type': 'usage_quotas_refreshed', 'scope': scope, 'forced': True})
+            except Exception:
+                pass
+
+        bg_task = asyncio.create_task(_bg_job())
+        usage_quota_bg_tasks[scope] = bg_task
+        quota_prefetch_tasks.add(bg_task)
+
+        def _finished(done: asyncio.Task[Any]) -> None:
+            if usage_quota_bg_tasks.get(scope) is done:
+                usage_quota_bg_tasks.pop(scope, None)
             quota_prefetch_tasks.discard(done)
             if not done.cancelled():
                 done.exception()
@@ -1401,8 +1705,85 @@ def build_api_app(
         peer_ip = request_or_ws.client.host if request_or_ws.client else ""
         return is_trusted_admin_node_request(peer_ip, request_or_ws.headers)
 
+    def _local_direct_bypass(request_or_ws: Request | WebSocket) -> bool:
+        """仅 local 模式且回环直连、无任何代理转发头时免口令放行，vps 模式永不生效。"""
+        profile = _hub_config.get_runtime_profile()
+        if profile != "local":
+            return False
+        if not _hub_config.get_runtime_capabilities(profile).get("allow_local_no_auth"):
+            return False
+        peer_ip = str((request_or_ws.client.host if request_or_ws.client else "") or "").strip()
+        if peer_ip.startswith("[") and peer_ip.endswith("]"):
+            peer_ip = peer_ip[1:-1]
+        if peer_ip not in ("127.0.0.1", "::1"):
+            return False
+        headers = request_or_ws.headers
+        # 只要出现代理转发头或受信节点头，就说明请求并非浏览器直连本机。
+        for name in (
+            "x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host",
+            "x-forwarded-proto", "x-forwarded-port",
+            "x-tailai-admin-node", "x-crewdeck-admin-node",
+        ):
+            if headers.get(name) is not None:
+                return False
+        for value in headers.getlist("sec-fetch-site"):
+            if any(token.strip().lower() == "cross-site" for token in value.split(",")):
+                return False
+        return True
+
+    def _lan_pair_source_allowed(request_or_ws: Request | WebSocket) -> bool:
+        """仅回环 / RFC1918 局域网 / Tailscale 来源允许使用局域网配对能力。"""
+        if lan_pairing is None:
+            return False
+        peer_ip = request_or_ws.client.host if request_or_ws.client else ""
+        peer_ip, xff, xri = _extract_client_ip(request_or_ws.headers, peer_ip)
+        candidates = [peer_ip]
+        if xff:
+            candidates.extend(part.strip() for part in xff.split(",") if part.strip())
+        if xri:
+            candidates.append(xri.strip())
+        candidates = [ip for ip in candidates if ip]
+        if not candidates:
+            return False
+        return all(lan_pairing.is_lan_or_tailscale_ip(ip) for ip in candidates)
+
+    def _lan_pair_local_source(request_or_ws: Request | WebSocket) -> bool:
+        # vps 模式零放宽：任何配对网络/鉴权放行都仅在 local 模式生效。
+        return (
+            _hub_config.get_runtime_profile() == "local"
+            and _lan_pair_source_allowed(request_or_ws)
+        )
+
+    def _lan_pair_cookie_valid(request_or_ws: Request | WebSocket) -> bool:
+        if lan_pairing is None or not _lan_pair_local_source(request_or_ws):
+            return False
+        if not lan_pairing.enabled:
+            return False
+        token = request_or_ws.cookies.get(_LAN_PAIR_COOKIE_NAME, "")
+        return bool(token) and lan_pairing.is_paired_session_valid(token)
+
+    def _lan_pair_network_bypass(request: Request | WebSocket) -> bool:
+        """local 模式下对局域网/Tailscale 配对流量放行网络层限制。
+
+        - /api/lan-pairing/pair 仅在开关开启且来源合规时放行；
+        - 已配对临时会话放行；
+        - 携带已失效配对 Cookie 时仅放行到鉴权层返回 401，绝不因此解锁。
+        """
+        if not _lan_pair_local_source(request):
+            return False
+        path = request.url.path
+        if path == "/api/lan-pairing/pair":
+            return bool(lan_pairing is not None and lan_pairing.enabled)
+        if _lan_pair_cookie_valid(request):
+            return True
+        return bool(request.cookies.get(_LAN_PAIR_COOKIE_NAME, ""))
+
     def _is_unlocked(request_or_ws: Request | WebSocket) -> bool:
+        if _local_direct_bypass(request_or_ws):
+            return True
         if _is_admin_node(request_or_ws):
+            return True
+        if _lan_pair_cookie_valid(request_or_ws):
             return True
         return auth_mgr.is_cookie_valid(request_or_ws.cookies.get(auth_core.AUTH_COOKIE_NAME, ""))
 
@@ -1413,10 +1794,25 @@ def build_api_app(
             "websocket": websocket,
             "token": websocket.cookies.get(auth_core.AUTH_COOKIE_NAME, ""),
             "admin_node": _is_admin_node(websocket),
+            "local_bypass": _local_direct_bypass(websocket),
+            "lan_pair_token": websocket.cookies.get(_LAN_PAIR_COOKIE_NAME, ""),
+            "lan_paired": _lan_pair_cookie_valid(websocket),
             "session": None,
         }
         browser_ws_connections[id(websocket)] = record
         return record
+
+    def _ws_lan_pair_still_valid(record: dict[str, Any]) -> bool:
+        if not record.get("lan_paired"):
+            return False
+        token = str(record.get("lan_pair_token") or "")
+        if not token or lan_pairing is None:
+            return False
+        return (
+            _hub_config.get_runtime_profile() == "local"
+            and bool(lan_pairing.enabled)
+            and lan_pairing.is_paired_session_valid(token)
+        )
 
     def _unregister_browser_ws(record: dict[str, Any]) -> None:
         browser_ws_connections.pop(id(record["websocket"]), None)
@@ -1425,7 +1821,9 @@ def build_api_app(
         websocket = record["websocket"]
         while True:
             await asyncio.sleep(1.0)
-            if record.get("admin_node") or auth_mgr.is_cookie_valid(record["token"]):
+            if (record.get("admin_node") or record.get("local_bypass")
+                    or auth_mgr.is_cookie_valid(record["token"])
+                    or _ws_lan_pair_still_valid(record)):
                 continue
             session = record.get("session")
             if session is not None:
@@ -1438,7 +1836,7 @@ def build_api_app(
     async def _close_browser_ws(*, token: str | None = None, all_sessions: bool = False) -> None:
         records = [
             record for record in tuple(browser_ws_connections.values())
-            if not record.get("admin_node")
+            if not record.get("admin_node") and not record.get("local_bypass")
             and (all_sessions or (token is not None and record.get("token") == token))
         ]
         for record in records:
@@ -1472,13 +1870,27 @@ def build_api_app(
             secure=request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https",
         )
 
+    def _issue_lan_pair_cookie(request: Request, response: Response, session_token: str) -> None:
+        if not session_token:
+            response.delete_cookie(_LAN_PAIR_COOKIE_NAME)
+            return
+        response.set_cookie(
+            _LAN_PAIR_COOKIE_NAME,
+            session_token,
+            max_age=auth_core.AUTH_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https",
+        )
+
     @app.middleware("http")
     async def tailnet_and_csrf_guard(request: Request, call_next: Any) -> Response:
         peer_ip = request.client.host if request.client else ""
         peer_ip, xff, xri = _extract_client_ip(request.headers, peer_ip)
-        if not is_network_access_allowed(peer_ip, xff, xri):
-            return JSONResponse({"error": "Forbidden: Tailscale internal network only"}, status_code=403)
         path = request.url.path
+        lan_pair_bypass = _lan_pair_network_bypass(request)
+        if not is_network_access_allowed(peer_ip, xff, xri) and not lan_pair_bypass:
+            return JSONResponse({"error": "Forbidden: Tailscale internal network only"}, status_code=403)
         if path.startswith("/api/pc/agent/"):
             agent_tok = request.headers.get("x-crewdeck-pc-token") or request.headers.get("x-tailai-pc-token") or ""
             auth_host_id = _pc_agent_auth_host_id(agent_tok)
@@ -1502,8 +1914,15 @@ def build_api_app(
                 or path.startswith("/api/client/tauri-updater/")
                 or path.startswith("/api/client/download/")
             )
+            lan_pair_route_allowed = (
+                path == "/api/lan-pairing/pair"
+                and _lan_pair_local_source(request)
+                and lan_pairing is not None
+                and bool(lan_pairing.enabled)
+            )
             if (path.startswith("/api/") and not public_client_read
-                    and path not in ("/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/unlock")):
+                    and path not in ("/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/unlock")
+                    and not lan_pair_route_allowed):
                 if not _is_unlocked(request):
                     return JSONResponse({"error": "Locked", "locked": True}, status_code=401)
 
@@ -1519,8 +1938,11 @@ def build_api_app(
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:
         status = control.status()
-        return {"ok": True, "service": "tail-ai-hub", "ts": int(time.time()),
-                **{key: status[key] for key in ("slot", "instance_id", "pid", "draining", "active_count")}}
+        payload = {"ok": True, "service": "tail-ai-hub", "ts": int(time.time())}
+        # 单槽模式不暴露蓝绿槽位运维概念，仅双槽 blue/green 保持原有健康检查字段。
+        if is_dual_slot():
+            payload.update({key: status[key] for key in ("slot", "instance_id", "pid", "draining", "active_count")})
+        return payload
 
     @app.get("/api/auth/status")
     async def api_auth_status(request: Request) -> dict[str, Any]:
@@ -1528,6 +1950,7 @@ def build_api_app(
             unlocked=_is_unlocked(request),
             client_ip=_client_ip_for_auth(request),
             admin_node_bypass=_is_admin_node(request),
+            local_bypass=_local_direct_bypass(request),
         )
 
     async def _handle_login(request: Request, response: Response, *, allow_legacy_passcode: bool) -> dict[str, Any]:
@@ -1553,6 +1976,7 @@ def build_api_app(
             raise HTTPException(status_code=status_code, detail=result.get("detail") or "用户名或密码不正确", headers=headers)
         if result.get("cookie_token"):
             _set_auth_cookie(request, response, result["cookie_token"])
+        _invalidate_workbuddy_site_cache_safe()
         return {
             "ok": True,
             "username": result.get("username") or "",
@@ -1588,11 +2012,13 @@ def build_api_app(
             auth_mgr.revoke_session(token)
             await _close_browser_ws(token=token)
         response.delete_cookie(auth_core.AUTH_COOKIE_NAME)
+        _invalidate_workbuddy_site_cache_safe()
         return {
             "ok": True,
             "revoked_all": revoked_all,
             "auth": auth_mgr.status_payload(
-                unlocked=_is_admin_node(request) or not auth_mgr.is_password_required(),
+                unlocked=(_is_admin_node(request) or _local_direct_bypass(request)
+                          or not auth_mgr.is_password_required()),
                 admin_node_bypass=_is_admin_node(request),
             ),
         }
@@ -1675,11 +2101,22 @@ def build_api_app(
     cr.register_client_release_routes(app, db=db)
     pr.register_push_routes(app, push_hub=push_hub)
     imr.register_im_routes(app, im_hub=im_hub)
+    # 阶段六：挂载浏览器观察窗路由，快照更新仅向对应会话 WS 订阅者推送轻量事件。
+    register_browser_preview_routes(
+        app, browser_preview_store, broadcast_fn=runner._broadcast)
     # 绑定查询/解绑路由与 IM 管理器共用同一实例；缺省 IM 时为 None。
     app.state.im_channels = im_hub
     # 挂载长任务提醒与跨会话接力路由：服务缺省时路由仍可用，仅触发/全局阈值类操作降级报错。
     register_reminder_routes(app, db, push_hub, reminder_service)
     register_relay_routes(app, db, relay_service)
+    # 阶段四：挂载局域网 / Tailscale 手机扫码配对路由（仅 local 模式可开启）。
+    register_lan_pairing_routes(
+        app,
+        lan_pairing,
+        require_local_fn=lambda: _hub_config.get_runtime_profile() == "local",
+        issue_session_cookie_fn=_issue_lan_pair_cookie,
+        is_authorized_fn=lambda request: _is_unlocked(request),
+    )
     # 挂载 Agent OS 五组路由（记忆/审批闸门/动态空间/事件触发器/连接器凭据）：
     # 依赖缺省时由 register_agent_os_routes 内部基于 db 安全降级。
     register_agent_os_routes(
@@ -1819,6 +2256,52 @@ def build_api_app(
                 out[key] = value
         return out
 
+    def _sanitize_low_balance_number(value: Any, maximum: float) -> int | float | None:
+        # 仅接受 JSON 数值；布尔、数字文本、NaN/Inf、负数与超大值均不进入持久化偏好。
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number) or not 0 <= number <= maximum:
+            return None
+        return value
+
+    def _sanitize_low_balance_thresholds(raw: Any) -> dict[str, Any] | None:
+        """清洗低余额预警偏好：固定币种/credits、百分比及有界的按渠道覆盖。"""
+        if not isinstance(raw, dict):
+            return None
+        out: dict[str, Any] = {}
+        for key in ('cny', 'other', 'credits'):
+            value = _sanitize_low_balance_number(raw.get(key), _LOW_BALANCE_MAX_AMOUNT)
+            if value is not None:
+                out[key] = value
+        pct = _sanitize_low_balance_number(raw.get('pct'), 100)
+        if pct is not None:
+            out['pct'] = pct
+        raw_providers = raw.get('providers')
+        if isinstance(raw_providers, dict):
+            providers: dict[str, Any] = {}
+            for provider_id, item in list(raw_providers.items())[:40]:
+                if (not isinstance(provider_id, str)
+                        or not _LOW_BALANCE_PROVIDER_ID_RE.fullmatch(provider_id)
+                        or not isinstance(item, dict)):
+                    continue
+                clean: dict[str, Any] = {}
+                threshold = _sanitize_low_balance_number(item.get('threshold'), _LOW_BALANCE_MAX_AMOUNT)
+                if threshold is not None:
+                    clean['threshold'] = threshold
+                provider_pct = _sanitize_low_balance_number(item.get('pct'), 100)
+                if provider_pct is not None:
+                    clean['pct'] = provider_pct
+                if clean:
+                    providers[provider_id] = clean
+            # 显式空对象可清空覆盖；非空但全部非法时不覆盖已保存配置。
+            if providers or not raw_providers:
+                out['providers'] = providers
+        return out if out or not raw else None
+
     def _sanitize_ui_prefs(raw: Any, *, keep_empty_locks: bool = False) -> dict[str, Any]:
         """校验并归一化跨端界面偏好，保留未随补丁提交的偏好。"""
         if not isinstance(raw, dict):
@@ -1911,6 +2394,10 @@ def build_api_app(
             parsed = usage_core.parse_agy_auto_compact_tokens(raw['agy_auto_compact_tokens'])
             if parsed is not None:
                 out['agy_auto_compact_tokens'] = parsed
+        if 'low_balance_thresholds' in raw:
+            thresholds = _sanitize_low_balance_thresholds(raw['low_balance_thresholds'])
+            if thresholds is not None:
+                out['low_balance_thresholds'] = thresholds
         if isinstance(raw.get('subagent_models'), dict):
             out['subagent_models'] = {key.strip()[:64]: dict(model=clean_model(item.get('model')),
                 effort=item['effort'] if item.get('effort') in efforts else '',
@@ -1923,7 +2410,8 @@ def build_api_app(
         if 'last_permission_mode' in out:
             out['last_permission_mode'] = _permission_mode(out['last_permission_mode'])
         for key in ("show_unauth_engines", "drawer_open", "drawer_pinned", "show_local_gateways",
-                    "auto_switch_account", "prefer_expiring_credits", "task_popup_notify", "browser_notify"):
+                    "auto_switch_account", "prefer_expiring_credits", "auto_refresh_models_daily",
+                    "task_popup_notify", "browser_notify"):
             # false 是有效显式值；null 表达删除覆盖并恢复缺省语义，不能被 bool(None) 吞掉。
             if key in raw and raw[key] is None:
                 out[key] = None
@@ -1976,6 +2464,21 @@ def build_api_app(
                 value = raw.get(key)
                 if isinstance(value, str) and value in allowed:
                     out[key] = value
+        # 前端视觉主题仅放行两个最小偏好键；非法值不参与浅合并，避免覆盖已保存设置。
+        if 'theme_preset' in raw:
+            value = raw.get('theme_preset')
+            if value is None:
+                out['theme_preset'] = None
+            elif isinstance(value, str) and value in ('default', 'linear', 'paper'):
+                out['theme_preset'] = value
+        if 'accent_color' in raw:
+            value = raw.get('accent_color')
+            if value is None:
+                out['accent_color'] = None
+            elif isinstance(value, str):
+                value = value.strip().lower()
+                if value == '' or re.fullmatch(r'#[0-9a-f]{6}', value):
+                    out['accent_color'] = value
         if isinstance(raw.get('sidebar_archived_only'), bool):
             out['sidebar_archived_only'] = raw['sidebar_archived_only']
         # 非法字段不参加浅合并；显式传空列表仍可清空已有偏好。
@@ -2057,11 +2560,17 @@ def build_api_app(
         # 数据库切点按线程版本复用；原生日志在数据库无写入时也能独立追加。
         cached = compaction_inputs.get(owner)
         if not cached or cached['rev'] != db_rev:
-            thread = db.get_thread(owner)
-            if not thread:
+            def _load_inputs():
+                thread = db.get_thread(owner)
+                if not thread:
+                    return None
+                return dict(rev=db_rev, thread=thread, events=db.list_compact_events(owner),
+                            checkpoint=db.compact_checkpoint(owner))
+
+            loaded = await asyncio.to_thread(_load_inputs)
+            if not loaded:
                 return None, None
-            cached = dict(rev=db_rev, thread=thread, events=db.list_compact_events(owner),
-                          checkpoint=db.compact_checkpoint(owner))
+            cached = loaded
             if len(compaction_inputs) >= 512 and owner not in compaction_inputs:
                 compaction_inputs.pop(next(iter(compaction_inputs)))
             compaction_inputs[owner] = cached
@@ -2071,7 +2580,8 @@ def build_api_app(
             if native is not None:
                 return cached, native
         if 'fallback' not in cached:
-            cached['fallback'] = compaction_reader.read_db_status(db, owner, checkpoint, cached['events'])
+            cached['fallback'] = await asyncio.to_thread(
+                compaction_reader.read_db_status, db, owner, checkpoint, cached['events'])
         return cached, cached['fallback']
 
     async def live_detail_stamp(owner, page, before, slim, compaction_status, relay_state=None):
@@ -2080,7 +2590,8 @@ def build_api_app(
         context = (live[0], live[1].get('agy_context_updated_at')) if live else None
         if relay_state is None:
             relay_state = await _thread_relay_push_state(owner)
-        return _digest([epoch, 'live', owner, page, before, bool(slim), detail_stamp(False, owner),
+        stamp = await asyncio.to_thread(detail_stamp, False, owner)
+        return _digest([epoch, 'live', owner, page, before, bool(slim), stamp,
                         compaction_status, context, relay_state])
 
     def restore_agy_history(messages, thread, compaction_status):
@@ -2285,7 +2796,7 @@ def build_api_app(
     async def cached_detail(kind, owner, page, before, slim, known, peek=True, limit=16):
         local = kind == 'pc'
         key = kind, owner, page, before, slim, limit
-        rev = detail_stamp(local, owner)
+        rev = await asyncio.to_thread(detail_stamp, local, owner)
         if not local:
             inputs, compaction_status = await cloud_compaction(owner, rev[0])
             if not inputs:
@@ -2306,7 +2817,10 @@ def build_api_app(
                         copied['thread'] = dict(copied['thread'])
                     return copied
         if local:
-            detail = bridge_mgr.session_page(owner, before) if page == 1 else bridge_mgr.get_session_detail(owner)
+            if page == 1:
+                detail = await asyncio.to_thread(bridge_mgr.session_page, owner, before)
+            else:
+                detail = await asyncio.to_thread(bridge_mgr.get_session_detail, owner)
             if not detail:
                 return None
         else:
@@ -2326,7 +2840,8 @@ def build_api_app(
             thread, history, marked_read = await asyncio.to_thread(load_cloud_history)
             if marked_read:
                 runner.broadcast_global(dict(type='thread_read', thread_id=owner))
-                rev = (*detail_stamp(False, owner), compaction_status, _digest(relay_state))
+                fresh_stamp = await asyncio.to_thread(detail_stamp, False, owner)
+                rev = (*fresh_stamp, compaction_status, _digest(relay_state))
             if any(msg.get('engine') == 'agy' and msg.get('role') == 'assistant' and msg.get('status') != 'streaming'
                    for msg in history['messages']):
                 await asyncio.to_thread(restore_agy_history, history['messages'], thread, compaction_status)
@@ -2416,21 +2931,29 @@ def build_api_app(
         peer_ip, xff, xri = _extract_client_ip(request.headers, request.client.host if request.client else "")
         eff_ip = _effective_tailnet_ip(peer_ip, xff, xri)
         is_admin_tunnel = _is_admin_node(request)
+        runtime_profile = _hub_config.get_runtime_profile()
+        runtime_capabilities = _hub_config.get_runtime_capabilities(runtime_profile)
         engines_task = asyncio.create_task(runner.inspect_engines_status(force=False))
-        exits_task = asyncio.create_task(exit_router.list_exits_with_status(force_probe=False))
         threads_task = asyncio.create_task(asyncio.to_thread(threads_snapshot))
-        if is_admin_tunnel:
-            engines, exits, threads_snapshot_result = await asyncio.gather(
-                engines_task, exits_task, threads_task
-            )
-            peer_info = {"ip": "admin-tunnel", "node": "管理员专属节点", "user": "admin"}
+        if runtime_profile == "local":
+            # 本机 local 模式跳过远端出口探测与 Tailscale whois 查询，避免无意义依赖。
+            exits = []
+            peer_info = {}
+            engines, threads_snapshot_result = await asyncio.gather(engines_task, threads_task)
         else:
-            if eff_ip not in whois_snapshots:
-                whois_snapshots[eff_ip] = Snapshot('whois', 300)
-            peer_info = await whois_snapshots[eff_ip].get(lambda: dict(ip=eff_ip, node='', user=''), lambda: whois_cache.lookup(eff_ip))
-            engines, exits, threads_snapshot_result = await asyncio.gather(
-                engines_task, exits_task, threads_task
-            )
+            exits_task = asyncio.create_task(exit_router.list_exits_with_status(force_probe=False))
+            if is_admin_tunnel:
+                engines, exits, threads_snapshot_result = await asyncio.gather(
+                    engines_task, exits_task, threads_task
+                )
+                peer_info = {"ip": "admin-tunnel", "node": "管理员专属节点", "user": "admin"}
+            else:
+                if eff_ip not in whois_snapshots:
+                    whois_snapshots[eff_ip] = Snapshot('whois', 300)
+                peer_info = await whois_snapshots[eff_ip].get(lambda: dict(ip=eff_ip, node='', user=''), lambda: whois_cache.lookup(eff_ip))
+                engines, exits, threads_snapshot_result = await asyncio.gather(
+                    engines_task, exits_task, threads_task
+                )
         threads, windows, version = threads_snapshot_result
 
         def _build_bootstrap_sync_payload() -> dict[str, Any]:
@@ -2479,8 +3002,14 @@ def build_api_app(
             "pc_status": bridge_mgr.get_public_summary(),
             "pty_exit_id": exit_router.pty_exit_id,
             "peer": peer_info,
-            "has_passcode": bool(auth_mgr.status_payload(unlocked=True, admin_node_bypass=is_admin_tunnel)["has_password"]),
-            "auth": auth_mgr.status_payload(unlocked=True, admin_node_bypass=is_admin_tunnel),
+            "has_passcode": bool(auth_mgr.status_payload(
+                unlocked=True, admin_node_bypass=is_admin_tunnel,
+                local_bypass=_local_direct_bypass(request),
+            )["has_password"]),
+            "auth": auth_mgr.status_payload(
+                unlocked=True, admin_node_bypass=is_admin_tunnel,
+                local_bypass=_local_direct_bypass(request),
+            ),
             "ui_prefs": _sanitize_ui_prefs(db.get_setting("ui_prefs") or {}),
             "remote_quota_presets": list(REMOTE_QUOTA_PRESETS),
             "provider_presets": list(PROVIDER_PRESETS),
@@ -2492,6 +3021,10 @@ def build_api_app(
             "gateway_plugin_config": gb.get_gateway_plugin_config(db),
             "custom_exits": db.get_setting('custom_exits') or {},
             "admin_panel_url": admin_panel_url,
+            "runtime": {
+                "profile": runtime_profile,
+                "capabilities": runtime_capabilities,
+            },
             "workbench_customization": gsr.public_workbench_customization(db),
             "native_orchestrator": subagent_harness.get_native_orchestrator_spec(db),
             # 子代理运行参数出厂默认值与范围，前端「恢复默认」和缺省展示都以此为准。
@@ -2693,8 +3226,9 @@ def build_api_app(
             aid = str(row.get('id') or '')
             if not aid:
                 continue
-            site = str(row.get('site') or '')
-            eng = 'workbuddy_intl' if site == 'International' else 'workbuddy'
+            site = str(row.get('site') or '').strip().lower()
+            eng = 'workbuddy_intl' if site in (
+                'international', 'intl', 'global', '国际', '国际站') else 'workbuddy'
             directory[(eng, aid)] = str(row.get('name') or aid)
         return directory
 
@@ -2721,8 +3255,10 @@ def build_api_app(
         def _historical_name(raw, slot=None) -> str:
             for source in (raw, slot or {}):
                 name = str(source.get('historical_account_name') or '').strip()
+                account_id = str(raw.get('account_id') or source.get('account_id') or '')
                 if (name and name != '__untracked__'
-                        and name != str(raw.get('account_id') or '')
+                        and name.lower() != 'default'
+                        and name != account_id
                         and not re.fullmatch(r'[0-9a-fA-F]{32}', name)):
                     return name
             return ''
@@ -2731,9 +3267,11 @@ def build_api_app(
             account_id = str(raw.get('account_id') or '')
             if account_id == '__untracked__':
                 return '未归属账号'
-            if name:
+            if name and not (account_id == 'default' and name == 'default'):
                 return name
             historical = _historical_name(raw, slot)
+            if account_id == 'default':
+                return historical or '默认账号'
             if not historical:
                 return '已删除账号'
             suffix = '（已删除）'
@@ -2836,6 +3374,7 @@ def build_api_app(
                 'engine': slot['engine'],
                 'account_id': slot['account_id'],
                 'account_name': slot['account_name'],
+                'historical_account_name': slot.get('historical_account_name') or '',
                 'input_tokens': slot['input_tokens'],
                 'cached_tokens': slot['cached_tokens'],
                 'output_tokens': slot['output_tokens'],
@@ -2852,6 +3391,31 @@ def build_api_app(
             item['engine'],
             item['account_id'],
         ))
+        return result
+
+    def _decorate_analytics_accounts(analytics: Any,
+                                     directory: dict[tuple[str, str], str] | None = None,
+                                     merged_by_account: list[dict[str, Any]] | None = None
+                                     ) -> Any:
+        """统一 analytics.by_account 与 daily[].by_account 的账号名称口径。"""
+        if not isinstance(analytics, dict):
+            return analytics
+        if directory is None:
+            directory = _account_directory_map()
+        result = dict(analytics)
+        if merged_by_account is None:
+            result['by_account'] = _merge_account_usage_rows(
+                analytics.get('by_account') or [], directory)
+        else:
+            result['by_account'] = merged_by_account
+        daily = result.get('daily')
+        if isinstance(daily, list):
+            result['daily'] = [
+                dict(item, by_account=_merge_account_usage_rows(
+                    item.get('by_account') or [], directory))
+                if isinstance(item, dict) else item
+                for item in daily
+            ]
         return result
 
     def _reconcile_key_cooldowns(engine: str, account: str) -> None:
@@ -2872,8 +3436,10 @@ def build_api_app(
             if previous_fp != current_fp:
                 af.clear_account_cooldown(db, engine, account, clear_identity_baseline=True)
             _reconcile_key_cooldowns(engine, account)
+        await close_cli_pools()
         runner.invalidate_auth_cache()
         _invalidate_quota_caches()
+        _invalidate_workbuddy_site_cache_safe(account or None)
         group = ea.accounts(db, engine)
         runner.broadcast_global({'type': 'engine_account_changed', 'engine': engine, 'group': group})
         return await runner.inspect_engines_status(force=True)
@@ -2887,6 +3453,14 @@ def build_api_app(
             'default_account_meta': gb.default_account_meta(db),
             'engines': engines,
         }
+
+    def _account_cooldown_snapshot():
+        """额度快速刷新只读账号冷却映射，不查询或合并 messages 用量统计。"""
+        cooldown_rows = af.list_active_cooldowns(db)
+        cooldown_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for cd in cooldown_rows:
+            cooldown_map.setdefault((cd['engine'], cd['account_id']), []).append(cd)
+        return {}, cooldown_map, cooldown_rows
 
     def _account_activity_snapshot(days: int = 0, base_rows: list[dict[str, Any]] | None = None,
                                   directory: dict[tuple[str, str], str] | None = None):
@@ -2955,6 +3529,7 @@ def build_api_app(
                 # 单账号槽位无需读取身份文件，保持列表查询轻量。
                 if len(group_data.get('items') or []) > 1:
                     identity = ea.account_identity(db, engine_name, item_id)
+            item['model_sync'] = ams.describe_account_model_sync(db, engine_name, item_id)
             items.append(item)
             if isinstance(identity, tuple) and len(identity) == 2 and identity[1]:
                 identities.append(identity)
@@ -3005,16 +3580,14 @@ def build_api_app(
         """按引擎并发查询其下所有已登记账号的独立配额与容量预测。"""
         try:
             if is_workbuddy_engine(engine):
-                ea.sync_workbuddy_account_sites(db)
-            group = ea.accounts(db, engine)
+                await asyncio.to_thread(ea.sync_workbuddy_account_sites, db)
+            group = await asyncio.to_thread(ea.accounts, db, engine)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         c_key = account_quota_key(engine, group)
         cached_entry = None if force else _hydrate_multi_account_quota(c_key)
         if not force and cached_entry is not None:
-            # 非强刷直接命中多账号缓存（含持久化水合），超过 15 秒时只触发后台刷新，不阻塞本次响应。
-            if (time.monotonic() - cached_entry[0]) >= 15.0:
-                _schedule_bg_multi_refresh(engine, c_key)
+            # 非强刷直接命中多账号缓存（含持久化水合），读取缓存不再自动触发后台刷新。
             accounts = [dict(card) for card in cached_entry[1]]
         else:
             accounts = [dict(card) for card in await fetch_account_quotas(c_key, force=force, live_agy=force)]
@@ -3118,6 +3691,14 @@ def build_api_app(
                 previous_account=before_active,
                 main_engine=str(body.get('main_engine') or '').strip(),
             )
+            active_next = str(result.get('active_account') or '').strip()
+            if active_next and engine in ENGINE_SPECS:
+                ams.maybe_schedule_daily_model_sync(
+                    db, runner, exit_router, engine, active_next,
+                    trigger='daily_first_use',
+                    usage_gateways=usage_gateways,
+                    quota_inspector=quota_inspector,
+                )
         sanitized = None
         if prefs_changed:
             sanitized = _sanitize_ui_prefs(updated_prefs)
@@ -3158,6 +3739,42 @@ def build_api_app(
         chosen = cli_powertools._pick_translate_exit(exit_router)
         proxy_url = exit_router.proxy_url_for(chosen) if chosen else None
         return await cli_powertools.translate_thinking_text(text, proxy_url=proxy_url, db=db)
+
+    @app.post('/api/engine-accounts/{engine}/refresh-models')
+    async def account_refresh_models(engine: str, request: Request):
+        # 注册在通用 /{engine}/{action} 之前，避免被当作账号操作 action。
+        if engine not in ENGINE_SPECS:
+            raise HTTPException(400, f'不支持的引擎：{engine}')
+        body = await _optional_json(request)
+        account_id = str(body.get('account') or body.get('account_id') or '').strip()
+        if account_id:
+            account_id = verified_account(engine, {'account': account_id}, allow_initial_default=True)
+        else:
+            account_id = ea.active(db, engine)
+        force = body.get('force', True)
+        if not isinstance(force, bool):
+            force = True
+        try:
+            result = await ams.sync_account_models(
+                db,
+                runner,
+                exit_router,
+                engine,
+                account_id,
+                force=force,
+                trigger='manual' if force else 'daily_first_use',
+                usage_gateways=usage_gateways,
+                quota_inspector=quota_inspector,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(502, str(exc)) from exc
+        try:
+            group = _account_group_payload(engine, ea.accounts(db, engine))
+        except Exception:
+            group = ea.accounts(db, engine)
+        return dict(result, group=group)
 
     @app.post('/api/engine-accounts/{engine}/{action}')
     async def account_action(engine: str, action: str, request: Request):
@@ -3227,6 +3844,17 @@ def build_api_app(
                 raise ValueError('不支持的账号操作')
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        site_cache_target = ''
+        if isinstance(body, dict):
+            site_cache_target = str(body.get('account_id') or body.get('account') or '').strip()
+        if action in ('add', 'create'):
+            items = list(group.get('items') or [])
+            if items:
+                site_cache_target = str(items[-1].get('id') or '')
+        elif action == 'switch':
+            site_cache_target = str(group.get('active') or site_cache_target)
+        if action in ('add', 'create', 'remove', 'logout', 'rebind', 'switch'):
+            _invalidate_workbuddy_site_cache_safe(site_cache_target or None)
         if action in ('remove', 'logout', 'rebind', 'set_site'):
             # 生命周期入口立即清旧全桶/别名冷却，不依赖下一次配额或用量查询。
             target = str(body.get('account_id') or body.get('account') or
@@ -3255,6 +3883,14 @@ def build_api_app(
         # 以修复历史错位（before_active 已是新号但子代理偏好仍指向旧号）。
         prefs_changed = False
         if action == 'switch':
+            switched_acct = str(group.get('active') or '').strip()
+            if switched_acct and engine in ENGINE_SPECS:
+                ams.maybe_schedule_daily_model_sync(
+                    db, runner, exit_router, engine, switched_acct,
+                    trigger='daily_first_use',
+                    usage_gateways=usage_gateways,
+                    quota_inspector=quota_inspector,
+                )
             sync_sub = not isinstance(body, dict) or body.get('sync_subagent', True) is not False
             if not sync_sub and lock_opt is not None:
                 # 仅同步锁定状态：绝不触碰与锁定无关的子代理账号偏好。
@@ -3372,6 +4008,71 @@ def build_api_app(
             payload['queried_model'] = selected_model or card.get('queried_model')
         return payload
 
+    @app.post('/api/usage/quotas/refresh')
+    async def api_usage_quota_refresh(body: dict | None = Body(None)) -> dict[str, Any]:
+        """单引擎额度刷新：只查询指定引擎（可选账号/模型），合并快照并广播脱敏卡片。"""
+        data = body if isinstance(body, dict) else {}
+        engine = str(data.get('engine') or '').strip().lower()
+        if not engine or engine not in ENGINE_SPECS:
+            raise HTTPException(400, '该引擎不支持按需额度刷新')
+        raw_account = data.get('account')
+        account: str | None = None
+        if raw_account not in (None, ''):
+            if not isinstance(raw_account, str):
+                raise HTTPException(400, '无效的引擎账号')
+            account = verified_account(
+                engine, {'account': raw_account.strip()}, allow_initial_default=True,
+            )
+        if not usage_core.supports_live_quota_query(engine):
+            # Pi 等引擎没有官方查额接口，但绑定渠道可提供远端余额时仍允许按需刷新。
+            target_account = account or ea.active(db, engine)
+            binding = gb.bindings(db).get(engine, {}).get(target_account)
+            provider = (
+                get_custom_provider(db, binding.get('provider_id'), include_secret=True)
+                if isinstance(binding, dict) else None
+            )
+            if not supports_remote_quota(provider):
+                raise HTTPException(400, '该引擎不支持按需额度刷新')
+        raw_model = data.get('model')
+        model: str | None = None
+        if raw_model not in (None, ''):
+            if not isinstance(raw_model, str):
+                raise HTTPException(400, '无效的模型标识')
+            from .agy_quota_probe import list_known_agy_models, valid_agy_model
+            model = valid_agy_model(raw_model.strip())
+            if not model:
+                raise HTTPException(400, '无效的模型标识')
+            if engine == 'agy' and model not in list_known_agy_models(db):
+                raise HTTPException(400, '无效的模型标识')
+        try:
+            card = await quota_inspector.refresh_engine_quota(
+                engine, model=model, account=account,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        card = dict(card) if isinstance(card, dict) else {}
+        _update_multi_account_cache_card(engine, card)
+        broadcast_card = usage_core.sanitize_quota_card_for_broadcast(card)
+        try:
+            broadcast = getattr(runner, 'broadcast_global', None)
+            if callable(broadcast):
+                broadcast({
+                    'type': 'usage_quota_updated',
+                    'engine': engine,
+                    'card': broadcast_card,
+                })
+        except Exception:
+            pass
+        return {
+            'ok': True,
+            'engine': engine,
+            'account': card.get('account_id') or account,
+            'model': model,
+            'card': card,
+            'updated_at': card.get('updated_at'),
+            'last_used_at': card.get('last_used_at'),
+        }
+
     @app.post('/api/usage/{engine}/quota-query')
     async def api_engine_live_quota_query(
         engine: str, body: dict | None = Body(None),
@@ -3456,7 +4157,7 @@ def build_api_app(
             if "remote_quota" in body:
                 save_kwargs["remote_quota"] = body.get("remote_quota")
             await configure_official(db, exit_router, str(body.get("api_key") or ""),
-                                     str(body.get("default_exit") or "direct"), **save_kwargs)
+                                     str(body.get("default_exit") or "proxy_a"), **save_kwargs)
             try:
                 gb.sync_accounts(db, get_custom_provider(db, OFFICIAL_ID, include_secret=False))
             finally:
@@ -3472,6 +4173,78 @@ def build_api_app(
                 "engines": await runner.inspect_engines_status(force=True), "gateway_bindings": gb.bindings(db),
                 "gateway_model_efforts": gb.public_model_efforts(db),
                 "default_account_meta": gb.default_account_meta(db)}
+
+    @app.post("/api/providers/openai-official/refresh-models")
+    async def api_refresh_official_models() -> dict[str, Any]:
+        """一键刷新 OpenAI 官方 API 模型列表，并同步所有挂载该渠道的 CLI 账号。"""
+        try:
+            prev_ids, models, _ = await ams._sync_openai_official(db, exit_router)
+            changed = prev_ids != models
+            if changed:
+                await close_cli_pools()
+            usage_gateways.invalidate()
+            quota_inspector.invalidate_cache()
+            runner.invalidate_auth_cache()
+            now_ts = time.time()
+            today_str = ams.today_shanghai_str(now_ts)
+            prev_set = set(prev_ids)
+            next_set = set(models)
+            added = [m for m in models if m not in prev_set]
+            removed = [m for m in prev_ids if m not in next_set]
+            record = {
+                'date': today_str,
+                'synced_at': now_ts,
+                'count': len(models),
+                'source': 'openai_official',
+                'trigger': 'manual',
+                'changed': changed,
+                'added_count': len(added),
+                'removed_count': len(removed),
+            }
+            updates = {
+                ams._sync_key(be, ba): dict(record)
+                for be, ba, _ in gb.find_bindings_for_provider(db, OFFICIAL_ID)
+            }
+            ams._save_sync_records(db, updates)
+            engines = await runner.inspect_engines_status(force=True)
+            custom_providers = list_custom_providers(db, include_budget=True)
+            bindings_map = gb.bindings(db)
+            efforts_map = gb.public_model_efforts(db)
+            default_meta = gb.default_account_meta(db)
+            runner.broadcast_global({
+                'type': 'engine_models_updated',
+                'engine': '',
+                'account_id': '',
+                'account_label': 'OpenAI 官方 API',
+                'trigger': 'manual',
+                'changed': changed,
+                'count': len(models),
+                'added_count': len(added),
+                'added_models': added[:5],
+                'synced_date': today_str,
+                'synced_at': now_ts,
+                'engines': engines,
+                'custom_providers': custom_providers,
+                'gateway_bindings': bindings_map,
+                'gateway_model_efforts': efforts_map,
+                'default_account_meta': default_meta,
+            })
+            return {
+                "ok": True,
+                "models": models,
+                "count": len(models),
+                "changed": changed,
+                "added_count": len(added),
+                "custom_providers": custom_providers,
+                "engines": engines,
+                "gateway_bindings": bindings_map,
+                "gateway_model_efforts": efforts_map,
+                "default_account_meta": default_meta,
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/custom-providers/fetch-models")
     async def api_fetch_custom_models(request: Request) -> dict[str, Any]:
@@ -3529,6 +4302,7 @@ def build_api_app(
                         gb.sync_accounts(db, saved)
                     finally:
                         await close_cli_pools()
+                    ams.mark_provider_synced(db, saved.get('id') or provider_id, models, source='custom_provider', trigger='manual')
                     usage_gateways.invalidate()
                     quota_inspector.invalidate_cache()
                     runner.invalidate_auth_cache()
@@ -3686,6 +4460,96 @@ def build_api_app(
             result["ui_prefs"] = ui_prefs
         return result
 
+    def _format_pty_banner(display_exit_id: str) -> str:
+        return (
+            f"\x1b[38;5;39m● CrewDeck 内置终端已就绪\x1b[0m "
+            f"(当前终端出口: \x1b[32m{display_exit_id}\x1b[0m，可随时在上方下拉框热切换)\r\n"
+        )
+
+    def _resolve_pty_launch_params(
+        *,
+        engine: Any = "",
+        account: Any = "",
+        cmd: Any = "",
+        cwd: Any = "",
+        cols: Any = 100,
+        rows: Any = 28,
+        exit_id: Any = "",
+    ) -> dict[str, Any]:
+        """统一校验并解析终端启动参数（账号固定出口优先于临时 exit_id）。"""
+        for label, value in (
+            ("引擎", engine),
+            ("账号", account),
+            ("初始命令", cmd),
+            ("工作目录", cwd),
+            ("出口", exit_id),
+        ):
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{label}参数无效")
+        engine_text = str(engine or "").strip()
+        requested_account = str(account or "").strip()
+        if engine_text:
+            requested = requested_account or ea.accounts(db, engine_text)["active"] or ea.DEFAULT
+            chosen_account = ea.choose(db, engine_text, requested, allow_initial_default=True)
+        else:
+            if requested_account:
+                raise ValueError("缺少引擎")
+            chosen_account = ea.DEFAULT
+        init_cmd = str(cmd or "")
+        if not valid_embedded_login(engine_text, init_cmd):
+            raise ValueError("不允许的初始命令")
+        cwd_text = str(cwd or "").strip() or None
+        if cwd_text and "\x00" in cwd_text:
+            raise ValueError("工作目录路径非法")
+        if isinstance(cols, bool) or isinstance(rows, bool):
+            raise ValueError("终端尺寸参数无效")
+        try:
+            cols_int = int(100 if cols is None or cols == "" else cols)
+            rows_int = int(28 if rows is None or rows == "" else rows)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("终端尺寸参数无效") from exc
+        exit_override = str(exit_id or "").strip()
+        # 账号固定出口优先于临时出口；每个 PTY 通过独立 route_{exit_id} 认证，绝不污染全局 pty_exit_id。
+        resolved_exit_id = ea.account_exit_id(db, engine_text, chosen_account) if engine_text else ""
+        if resolved_exit_id not in exit_router.exits or resolved_exit_id == "auto":
+            resolved_exit_id = ""
+        if not resolved_exit_id and exit_override in exit_router.exits and exit_override != "auto":
+            resolved_exit_id = exit_override
+        display_exit_id = resolved_exit_id or exit_router.pty_exit_id
+        return {
+            "engine": engine_text,
+            "account": chosen_account,
+            "init_cmd": init_cmd,
+            "cwd": cwd_text,
+            "cols": cols_int,
+            "rows": rows_int,
+            "resolved_exit_id": resolved_exit_id,
+            "display_exit_id": display_exit_id,
+        }
+
+    def _finalize_pty_engine(engine: str, account: str) -> None:
+        """终端销毁后同步 WorkBuddy 站点并清理对应账号冷却状态。"""
+        if is_workbuddy_engine(engine):
+            try:
+                ea.sync_workbuddy_account_sites(db)
+            except Exception:
+                pass
+        if engine:
+            try:
+                result = af.reconcile_account_cooldowns(
+                    db, engine=engine, account_id=account, active_only=False
+                )
+                if result.get("cleared"):
+                    _invalidate_quota_caches()
+                    runner.invalidate_auth_cache()
+                    runner.broadcast_global({
+                        "type": "usage_updated",
+                        "engine": engine,
+                        "cooldowns_changed": True,
+                    })
+            except Exception:
+                pass
+
     @app.post("/api/pty/exit")
     async def api_set_pty_exit(request: Request) -> dict[str, Any]:
         body = await request.json()
@@ -3697,6 +4561,96 @@ def build_api_app(
         exit_router.pty_exit_id = eid
         probe = await exit_router.probe_exit(eid, force=False)
         return {"ok": True, "pty_exit_id": eid, "probe": probe}
+
+    @app.get("/api/pty/sessions")
+    async def api_list_pty_sessions() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "max_sessions": pty_pool_mgr.max_sessions,
+            "sessions": pty_pool_mgr.list_sessions(),
+        }
+
+    @app.post("/api/pty/sessions")
+    async def api_create_pty_session(request: Request) -> Response:
+        try:
+            raw_body = await request.body()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+        if not raw_body or not raw_body.strip():
+            body: dict[str, Any] = {}
+        else:
+            try:
+                parsed = json.loads(raw_body)
+            except (TypeError, ValueError):
+                return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+            if not isinstance(parsed, dict):
+                return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+            body = parsed
+
+        raw_title = body.get("title")
+        if raw_title is not None and not isinstance(raw_title, str):
+            return JSONResponse({"ok": False, "error": "终端标题参数无效"}, status_code=400)
+
+        try:
+            params = _resolve_pty_launch_params(
+                engine=body.get("engine", ""),
+                account=body.get("account", ""),
+                cmd=body.get("cmd", ""),
+                cwd=body.get("cwd", ""),
+                cols=body.get("cols", 100),
+                rows=body.get("rows", 28),
+                exit_id=body.get("exit_id", ""),
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+        try:
+            managed = pty_pool_mgr.create_session(
+                title=raw_title or "",
+                initial_cmd=params["init_cmd"],
+                cwd=params["cwd"],
+                cols=params["cols"],
+                rows=params["rows"],
+                engine=params["engine"],
+                account=params["account"],
+                exit_id=params["resolved_exit_id"] or None,
+                display_exit_id=params["display_exit_id"],
+                banner=_format_pty_banner(params["display_exit_id"]),
+            )
+        except PtyCapacityError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "session": managed.to_summary()})
+
+    @app.patch("/api/pty/sessions/{session_id}")
+    async def api_rename_pty_session(session_id: str, request: Request) -> Response:
+        if pty_pool_mgr.get(session_id) is None:
+            return JSONResponse({"ok": False, "error": "终端会话已关闭或已过期"}, status_code=404)
+        try:
+            body = json.loads(await request.body())
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+        raw_title = body.get("title")
+        if not isinstance(raw_title, str):
+            return JSONResponse({"ok": False, "error": "终端标题不能为空"}, status_code=400)
+        try:
+            managed = pty_pool_mgr.rename_session(session_id, raw_title)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if managed is None:
+            return JSONResponse({"ok": False, "error": "终端会话已关闭或已过期"}, status_code=404)
+        return JSONResponse({"ok": True, "session": managed.to_summary()})
+
+    @app.delete("/api/pty/sessions/{session_id}")
+    async def api_delete_pty_session(session_id: str) -> Response:
+        managed = pty_pool_mgr.close_session(session_id)
+        if managed is None:
+            return JSONResponse({"ok": False, "error": "终端会话已关闭或已过期"}, status_code=404)
+        _finalize_pty_engine(managed.engine, managed.account)
+        return JSONResponse({"ok": True, "closed": True, "engine": managed.engine})
 
     async def _workbench_call(func, *args):
         try:
@@ -3889,7 +4843,7 @@ def build_api_app(
         enriched = _enrich_thread(runner, updated)
         inbox_core.decorate(db, [enriched])
         snapshots.clear()
-        runner.broadcast_global({'type': 'thread_state', 'thread': enriched})
+        _broadcast_thread_state(enriched)
         runner.broadcast_global({'type': 'inbox_updated'})
         summary = await asyncio.to_thread(inbox_core.build_inbox_summary, db, runner, 0)
         return {'ok': True, 'thread': enriched, 'manual_confirm': enabled, 'counts': summary['counts']}
@@ -3989,7 +4943,13 @@ def build_api_app(
         if not d.get_task(task_id):
             raise HTTPException(404, "常驻任务不存在")
         safe_limit = max(1, min(200, int(limit)))
-        return {"ok": True, "task_id": task_id, "runs": d.list_runs(task_id, limit=safe_limit)}
+        runs = []
+        for run in d.list_runs(task_id, limit=safe_limit):
+            item = dict(run) if isinstance(run, dict) else run
+            if isinstance(item, dict) and str(item.get("status") or "") == "skipped_near_limit":
+                item.setdefault("reason", str(item.get("summary") or ""))
+            runs.append(item)
+        return {"ok": True, "task_id": task_id, "runs": runs}
 
     @app.get("/api/threads")
     async def api_list_threads() -> dict[str, Any]:
@@ -4074,17 +5034,17 @@ def build_api_app(
             preferred_exit=str(body.get("preferred_exit") or "auto"),
             permission_mode=_permission_mode(body.get("permission_mode")),
         )
-        return {"thread": _enrich_thread(runner, t), "messages": []}
+        return {"thread": _thread_payload(t), "messages": []}
 
     @app.post('/api/threads/{thread_id}/messages/{msg_id}/fork')
     async def fork_conversation(thread_id: str, msg_id: int):
         try:
-            thread = _enrich_thread(runner, db.fork_thread(thread_id, msg_id))
+            thread = _thread_payload(db.fork_thread(thread_id, msg_id))
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        runner.broadcast_global(dict(type='thread_state', thread=thread))
+        _broadcast_thread_state(thread)
         return dict(thread=thread)
 
     @app.get('/api/threads/{thread_id}/usage')
@@ -4149,8 +5109,8 @@ def build_api_app(
             if inspect.isawaitable(result):
                 await result
         snapshots.clear()
-        fresh = _enrich_thread(runner, db.get_thread(thread_id) or {'id': thread_id})
-        runner.broadcast_global({'type': 'thread_state', 'thread_id': thread_id, 'thread': fresh})
+        fresh = _thread_payload(db.get_thread(thread_id) or {'id': thread_id})
+        _broadcast_thread_state(fresh, thread_id=thread_id)
         return {'ok': True, 'thread_id': thread_id}
 
     @app.get("/api/threads/{thread_id}")
@@ -4175,34 +5135,49 @@ def build_api_app(
 
     @app.get('/api/threads/{thread_id}/messages/{message_id}/subagents')
     async def api_message_subagents(thread_id: str, message_id: int):
-        if not db.message_exists(thread_id, message_id):
+        def _load_message_subagents():
+            if not db.message_exists(thread_id, message_id):
+                return None
+            # 批量只读查询并保留完整任务与遥测，消除逐条 get_subagent_run 的 N+1 与写锁争用。
+            runs = db.list_subagent_run_details_for_message(thread_id, message_id)
+            return [_attach_subagent_lock_wait(run, db) for run in runs]
+
+        runs = await asyncio.to_thread(_load_message_subagents)
+        if runs is None:
             raise HTTPException(404, '消息不存在')
-        summaries = db.list_subagent_runs_for_message(thread_id, message_id)
-        # 钻取接口保留完整任务与遥测，不能复用侧栏摘要中的截断字段。
-        runs = [db.get_subagent_run(run['id']) or run for run in summaries]
-        runs = [_attach_subagent_lock_wait(run, db) for run in runs]
         return dict(ok=True, runs=runs)
 
     @app.get('/api/subagents/runs/{run_id}')
-    async def api_subagent_run(run_id: str):
-        run = db.get_subagent_run(run_id)
-        if run is None:
+    async def api_subagent_run(run_id: str, slim: str = '', known_version: str = ''):
+        is_slim = str(slim or '').strip().lower() in ('1', 'true')
+        expected_version = str(known_version or '').strip()
+
+        def _load_subagent_run():
+            if expected_version:
+                cur_ver = db.get_subagent_run_version(run_id)
+                if cur_ver is None:
+                    return None
+                if cur_ver == expected_version:
+                    return dict(unchanged=True, version=cur_ver)
+            run = db.get_subagent_run(run_id, include_diff=not is_slim)
+            if run is None:
+                return None
+            run = _attach_subagent_lock_wait(run, db)
+            if is_slim:
+                return dict(ok=True, run=run, version=run['version'])
+            return dict(ok=True, run=run)
+
+        payload = await asyncio.to_thread(_load_subagent_run)
+        if payload is None:
             raise HTTPException(404, '子对话不存在')
-        run = _attach_subagent_lock_wait(run, db)
-        return dict(ok=True, run=run)
+        return payload
 
     @app.get('/api/subagents/runs/{run_id}/diff')
     async def api_subagent_run_diff(run_id: str, path: str = ''):
-        run = db.get_subagent_run(run_id)
-        if run is None:
+        result = await asyncio.to_thread(db.get_subagent_run_diff, run_id, path)
+        if result is None:
             raise HTTPException(404, '子对话不存在')
-        changes = run.get('file_changes') or []
-        if changes:
-            from . import subagent_snapshot
-            diff_text = subagent_snapshot.inspect_run_change(changes, path)
-        else:
-            diff_text = run.get('diff_excerpt') or ''
-        return dict(ok=True, run_id=run_id, path=path, diff=diff_text)
+        return dict(ok=True, **result)
 
     @app.post('/api/subagents/runs/{run_id}/revert-file')
     async def api_subagent_revert_file(run_id: str, body: dict = Body(...)):
@@ -4287,7 +5262,7 @@ def build_api_app(
         if not thread:
             raise HTTPException(404, '对话不存在')
         runner.broadcast_global(dict(type='thread_read', thread_id=thread_id))
-        return dict(ok=True, thread=_enrich_thread(runner, thread))
+        return dict(ok=True, thread=_thread_payload(thread))
 
     @app.patch("/api/threads/{thread_id}")
     async def api_patch_thread(thread_id: str, request: Request) -> dict[str, Any]:
@@ -4347,15 +5322,15 @@ def build_api_app(
         )
         if not updated:
             raise HTTPException(status_code=404, detail="对话不存在")
-        enriched = _enrich_thread(runner, updated)
+        enriched = _thread_payload(updated)
         if rename:
             # 手动改名必须即时广播，并异步回写已绑定的 Codex 原生会话。
-            runner.broadcast_global(dict(type='thread_state', thread=enriched, title_updated=True))
+            _broadcast_thread_state(enriched, title_updated=True)
             sync = getattr(runner, 'sync_title_to_native_async', None)
             if callable(sync):
                 sync(thread_id, updated['title'])
         elif policy or any(key in body for key in ('preferred_engine','preferred_model','preferred_effort')):
-            runner.broadcast_global(dict(type='thread_state', thread_id=thread_id, thread=enriched))
+            _broadcast_thread_state(enriched, thread_id=thread_id)
         return {"thread": enriched}
 
     @app.delete("/api/threads/{thread_id}")
@@ -4412,6 +5387,9 @@ def build_api_app(
             except Exception:
                 pass
         ok = db.delete_thread(thread_id)
+        clear_permissions = getattr(runner, 'clear_thread_permissions', None)
+        if callable(clear_permissions):
+            clear_permissions(thread_id)
         return {"ok": ok}
 
     @app.post("/api/threads/{thread_id}/messages")
@@ -4420,6 +5398,15 @@ def build_api_app(
     async def api_send_message(thread_id: str, request: Request) -> dict[str, Any]:
         importing = request.url.path.endswith("/send-with-files")
         body = await read_attachment_request(request) if importing else await request.json()
+        try:
+            return await _send_message_with_upload_cleanup(thread_id, request, importing, body)
+        finally:
+            # multipart 临时目录必须在成功、提前返回和异常路径都清理。
+            cleanup_staged_uploads(body)
+
+    async def _send_message_with_upload_cleanup(
+        thread_id: str, request: Request, importing: bool, body: dict[str, Any],
+    ) -> dict[str, Any]:
         if 'native_slash' in body and not isinstance(body['native_slash'],bool):
             raise HTTPException(422,'native_slash 应为布尔值')
         mode = str(body.get('mode') or '').strip().lower()
@@ -4478,7 +5465,12 @@ def build_api_app(
             ws = Path(effective_workspace)
             ensure_workspace(ws)
             try:
-                folder, attachments = await asyncio.to_thread(save_attachments, ws, body.get('attachments'))
+                folder, attachments = await asyncio.to_thread(
+                    save_attachments,
+                    ws,
+                    body.get('attachments'),
+                    staged_uploads=body.get('_staged_uploads'),
+                )
             except Exception:
                 if new_thread:
                     await asyncio.to_thread(db.delete_thread, thread_id)
@@ -4525,10 +5517,9 @@ def build_api_app(
                 # 避免该会话的待办继续被收件箱红点过滤吞掉。
                 fresh = await asyncio.to_thread(db.set_thread_snooze, thread_id, 0.0)
                 snapshots.clear()
-                runner.broadcast_global({'type': 'thread_state',
-                                         'thread': _enrich_thread(runner, fresh or thread)})
+                _broadcast_thread_state(_thread_payload(fresh or thread))
             if isinstance(started.get('thread'), dict):
-                started['thread'] = _enrich_thread(runner, started['thread'])
+                started['thread'] = _thread_payload(started['thread'])
             return started
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve)) from ve
@@ -4582,9 +5573,9 @@ def build_api_app(
             raise HTTPException(400, str(exc)) from exc
         if updated is None:
             raise HTTPException(404, '会话不存在')
-        fresh = _enrich_thread(runner, updated)
+        fresh = _thread_payload(updated)
         snapshots.clear()
-        runner.broadcast_global({'type': 'thread_state', 'thread': fresh})
+        _broadcast_thread_state(fresh)
         return {'ok': True, 'thread_id': thread_id, 'snooze_until': fresh.get('snooze_until'),
                 'is_snoozed': bool(fresh.get('is_snoozed'))}
 
@@ -4653,8 +5644,8 @@ def build_api_app(
             except ValueError as exc:
                 status = 400 if '不支持' in str(exc) else 409
                 raise HTTPException(status, str(exc)) from exc
-            fresh = _enrich_thread(runner, await asyncio.to_thread(db.get_thread, thread_id) or thread)
-            runner.broadcast_global({'type': 'thread_state', 'thread_id': thread_id, 'thread': fresh})
+            fresh = _thread_payload(await asyncio.to_thread(db.get_thread, thread_id) or thread)
+            _broadcast_thread_state(fresh, thread_id=thread_id)
             formatted = subagent_questions.format_question_for_thread_ui(record)
             return dict(ok=True, mode='live', source='subagent', action=action,
                         question_id=question_id, title=formatted.get('title'),
@@ -4676,8 +5667,8 @@ def build_api_app(
             runner._broadcast(thread_id, dict(
                 type='turn_question', thread_id=thread_id, message_id=message_id,
                 awaiting_input=False, pending_question=None, event=action))
-            fresh = _enrich_thread(runner, thread)
-            runner.broadcast_global(dict(type='thread_state', thread_id=thread_id, thread=fresh))
+            fresh = _thread_payload(thread)
+            _broadcast_thread_state(fresh, thread_id=thread_id)
             return dict(ok=True, mode='followup', action=action, summary='已跳过提问')
 
         answer_text = interactive_questions.format_followup_answer_text(
@@ -4754,15 +5745,53 @@ def build_api_app(
                 'Cache-Control': 'private, max-age=86400',
                 'Content-Security-Policy': "sandbox; default-src 'none'",
                 'X-Content-Type-Options': 'nosniff',
+                'Accept-Ranges': 'bytes',
                 **extra_headers,
             })
-        return FileResponse(path, headers={'Cache-Control': 'private, max-age=86400',
-                                           'Content-Security-Policy': "sandbox; default-src 'none'"})
+        video_mime_types = {
+            '.3g2': 'video/3gpp2',
+            '.3gp': 'video/3gpp',
+            '.avi': 'video/x-msvideo',
+            '.flv': 'video/x-flv',
+            '.m4v': 'video/mp4',
+            '.mkv': 'video/x-matroska',
+            '.mov': 'video/quicktime',
+            '.mp4': 'video/mp4',
+            '.mpeg': 'video/mpeg',
+            '.mpg': 'video/mpeg',
+            '.ogv': 'video/ogg',
+            '.ts': 'video/mp2t',
+            '.webm': 'video/webm',
+            '.wmv': 'video/x-ms-wmv',
+        }
+        # 显式补齐系统 mimetypes 可能未注册的视频类型，确保 <video> 可直接播放。
+        media_type = video_mime_types.get(path.suffix.lower())
+        if media_type is None:
+            media_type = mimetypes.guess_type(path.name)[0]
+        return FileResponse(
+            path,
+            media_type=media_type,
+            headers={
+                'Cache-Control': 'private, max-age=86400',
+                'Content-Security-Policy': "sandbox; default-src 'none'",
+                'X-Content-Type-Options': 'nosniff',
+                'Accept-Ranges': 'bytes',
+            },
+        )
 
     @app.post('/api/threads/{thread_id}/messages/{msg_id}/regenerate')
     @app.post('/api/threads/{thread_id}/messages/{msg_id}/edit')
     async def replay_message(thread_id: str, msg_id: int, request: Request):
-        body = await request.json() if await request.body() else {}
+        body = await read_attachment_request(request)
+        try:
+            return await _replay_message_with_upload_cleanup(thread_id, msg_id, request, body)
+        finally:
+            # 编辑重发使用 multipart 时，同样覆盖所有提前返回与异常路径。
+            cleanup_staged_uploads(body)
+
+    async def _replay_message_with_upload_cleanup(
+        thread_id: str, msg_id: int, request: Request, body: dict[str, Any],
+    ):
         editing = request.url.path.endswith('/edit')
         restore_requested = body.get('restore_workspace', False)
         if type(restore_requested) is not bool or (restore_requested and not editing):
@@ -4779,12 +5808,21 @@ def build_api_app(
         if not isinstance(text, str):
             raise HTTPException(400, '消息内容必须为字符串')
         orig_attachments = user.get('attachments') or []
-        attachments_edited = editing and ('keep_attachments' in body or 'new_attachments' in body)
+        staged_uploads = body.get('_staged_uploads')
+        # 兼容旧客户端的 new_attachments，同时接受统一字段 attachments 和纯 staged 上传。
+        new_items = body.get('new_attachments')
+        if new_items is None:
+            new_items = body.get('attachments') or []
+        attachments_edited = editing and (
+            'keep_attachments' in body
+            or 'new_attachments' in body
+            or 'attachments' in body
+            or staged_uploads is not None
+        )
         kept_items = []
-        new_items = []
+        existing_bytes = 0
         if attachments_edited:
             keep_paths = body.get('keep_attachments', [])
-            new_items = body.get('new_attachments', [])
             if (not isinstance(keep_paths, list)
                     or not all(isinstance(path, str) for path in keep_paths)):
                 raise HTTPException(400, 'keep_attachments 必须为字符串列表')
@@ -4826,6 +5864,12 @@ def build_api_app(
                     workspace_dir, kept_items, touch=True)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+            # 只统计已通过路径与存在性校验的保留附件，避免客户端伪造 size 绕过总上限。
+            for item in kept_validated:
+                try:
+                    existing_bytes += upload_path(Path(workspace_dir), item['rel_path']).stat().st_size
+                except (OSError, HTTPException) as exc:
+                    raise HTTPException(400, '原附件文件已不存在或路径无效，请移除后再重发') from exc
             final_attachments = kept_validated
         run_options = _subagent_options(body, thread)
         mode = run_options.get('account_mode')
@@ -4885,14 +5929,32 @@ def build_api_app(
         turn_started = False
         protected_dirs = []
         try:
-            if new_items:
+            if new_items or staged_uploads:
                 # 新附件同样在截断前完成落盘；任一校验失败均不会影响原历史。
+                if existing_bytes > attachments.LIMIT:
+                    raise HTTPException(413, f'每条消息的附件合计不能超过 {attachments.LIMIT // (1024 * 1024)} MiB')
                 try:
                     saved_folder, saved_new = await asyncio.to_thread(
-                        save_attachments, Path(workspace_dir), new_items)
-                except (HTTPException, ValueError) as exc:
+                        save_attachments,
+                        Path(workspace_dir),
+                        new_items,
+                        staged_uploads=staged_uploads,
+                        existing_bytes=existing_bytes,
+                    )
+                except HTTPException:
+                    raise
+                except ValueError as exc:
                     raise HTTPException(400, str(exc)) from exc
                 final_attachments = kept_validated + saved_new
+                # save_attachments 负责新附件落盘前的限额校验；此处再核对合并结果，
+                # 防止保留旧附件与新附件组合后突破条数或 200 MiB 总字节限制。
+                if len(final_attachments) > 8:
+                    raise HTTPException(400, '每条消息最多支持 8 个附件')
+                combined_bytes = existing_bytes + sum(
+                    int(item.get('size') or 0) for item in saved_new
+                )
+                if combined_bytes > attachments.LIMIT:
+                    raise HTTPException(413, f'每条消息的附件合计不能超过 {attachments.LIMIT // (1024 * 1024)} MiB')
             if not text.strip() and final_attachments:
                 text = '请查看附件。'
             if not text.strip():
@@ -4913,7 +5975,7 @@ def build_api_app(
                                            reuse_user=None if editing else user)
             turn_started = True
             if isinstance(started.get('thread'), dict):
-                started['thread'] = _enrich_thread(runner, started['thread'])
+                started['thread'] = _thread_payload(started['thread'])
             return {**started, **restoration} if editing else started
         finally:
             attachments.release_upload_dirs(protected_dirs)
@@ -4925,6 +5987,47 @@ def build_api_app(
         require_thread(thread_id)
         return runner.bypass_turn_lock(thread_id)
 
+    prewarm_inflight: set[str] = set()
+
+    @app.post("/api/threads/{thread_id}/prewarm")
+    async def api_prewarm_thread(thread_id: str, request: Request) -> dict[str, Any]:
+        """S1/S3：按会话现有配置预热常驻连接，只接受路径 thread_id。"""
+        body = await _optional_json(request)
+        if isinstance(body, dict) and any(
+                key in body for key in ('binary', 'args', 'env', 'workspace', 'workspace_dir')):
+            raise HTTPException(400, '预启动接口只接受会话标识，不接受启动参数')
+        if is_pool_draining():
+            return JSONResponse({"ok": False, "reason": "draining"}, status_code=503)
+        thread = await asyncio.to_thread(db.get_thread, thread_id)
+        if not thread:
+            raise HTTPException(404, '会话不存在')
+        if thread_id in prewarm_inflight:
+            return {"ok": True, "prewarmed": False, "reason": "already_prewarming"}
+        engine = str(thread.get('preferred_engine') or '').strip()
+        model = str(thread.get('preferred_model') or '').strip()
+        effort = str(thread.get('preferred_effort') or '').strip()
+        exit_choice = str(thread.get('preferred_exit') or 'auto').strip()
+        permission_mode = _permission_mode(thread.get('permission_mode'))
+        workspace_dir = _authorize_workspace(
+            thread.get('workspace_dir') or DEFAULT_WORKSPACES[0]['path'])
+        account_mode = str(thread.get('preferred_account_mode') or '').strip()
+        requested_account = str(thread.get('preferred_account') or '').strip()
+        try:
+            chosen_account = gb.resolve_main_account(db, engine, model, account_mode, requested_account)
+        except ValueError:
+            return {"ok": True, "prewarmed": False, "reason": "account_invalid"}
+        prewarm = getattr(runner, 'prewarm_thread', None)
+        if not callable(prewarm):
+            return {"ok": True, "prewarmed": False, "reason": "unsupported_engine"}
+        prewarm_inflight.add(thread_id)
+        try:
+            return await prewarm(
+                thread_id, workspace_dir=workspace_dir, engine=engine, model=model, effort=effort,
+                exit_choice=exit_choice, permission_mode=permission_mode,
+                chosen_account=chosen_account)
+        finally:
+            prewarm_inflight.discard(thread_id)
+
     @app.post("/api/threads/{thread_id}/stop")
     async def api_stop_turn(thread_id: str, body: dict | None = None) -> dict[str, Any]:
         if body and body.get('turn_id') is not None and runner.enrich_thread_state({'id': thread_id})['active_turn_id'] != body['turn_id']:
@@ -4935,8 +6038,9 @@ def build_api_app(
     async def _authorize_socket(websocket):
         peer_ip = websocket.client.host if websocket.client else ""
         peer_ip, xff, xri = _extract_client_ip(websocket.headers, peer_ip)
+        lan_pair_bypass = _lan_pair_network_bypass(websocket)
         if (not _is_allowed_ws_origin(websocket)
-                or not is_network_access_allowed(peer_ip, xff, xri)
+                or (not is_network_access_allowed(peer_ip, xff, xri) and not lan_pair_bypass)
                 or not _is_unlocked(websocket)):
             await websocket.close(code=4403)
             return False
@@ -4998,7 +6102,7 @@ def build_api_app(
             for run in runs:
                 if run['status'] in ('running', 'queued') and run.get('created_at'):
                     run['duration_ms'] = max(run['duration_ms'], int((server_ts - run['created_at']) * 1000))
-            runs = [_attach_subagent_lock_wait(run, db) for run in runs]
+            runs = [_slim_subagent_run(run, db) for run in runs]
             heartbeat.update(message_id=msg_id, subagent_runs=runs)
         return heartbeat
 
@@ -5016,7 +6120,11 @@ def build_api_app(
             before_i = int(params['before']) if params.get('before') else None
             is_slim = params.get('slim') == '1'
             live_stamp = params.get('live_stamp', '').strip()
-            inputs, status = await cloud_compaction(thread_id, detail_stamp(False, thread_id)[0]) if live_stamp else (None, None)
+            if live_stamp:
+                live_rev = await asyncio.to_thread(detail_stamp, False, thread_id)
+                inputs, status = await cloud_compaction(thread_id, live_rev[0])
+            else:
+                inputs, status = None, None
             if inputs and live_stamp == await live_detail_stamp(thread_id, page_i, before_i, is_slim, status):
                 await websocket.send_json(dict(type='snapshot', unchanged=True, live_stamp=live_stamp))
             else:
@@ -5036,6 +6144,7 @@ def build_api_app(
                 foreign_since = None
                 last_checked_lease_rev = None
                 cached_foreign_slot: str | None = None
+                last_hb_sig: str | None = None
                 while True:
                     is_running = runner.is_running(thread_id)
                     timeout = 1.5
@@ -5071,6 +6180,7 @@ def build_api_app(
                             foreign_since = None
                         if is_running and now - last_sent >= 2.0:
                             heartbeat = await asyncio.to_thread(_build_turn_heartbeat, thread_id)
+                            heartbeat, last_hb_sig = _heartbeat_with_dedup(heartbeat, last_hb_sig)
                             await websocket.send_json(heartbeat)
                             last_sent = time.monotonic()
                     else:
@@ -5173,9 +6283,19 @@ def build_api_app(
 
     @app.post("/api/pc/sessions/{session_id}/handoff")
     async def api_pc_session_handoff(session_id: str, request: Request) -> dict[str, Any]:
-        # 接力请求可能携带手动选择的附件，统一走 12 MiB 上限的附件读取器。
+        # 接力请求可能携带手动选择的附件，统一走新版附件读取与保存器。
         body = await read_attachment_request(request)
+        try:
+            return await _pc_session_handoff_with_upload_cleanup(session_id, request, body)
+        finally:
+            cleanup_staged_uploads(body)
+
+    async def _pc_session_handoff_with_upload_cleanup(
+        session_id: str, request: Request, body: dict[str, Any],
+    ) -> dict[str, Any]:
         raw_attachments = body.get('attachments')
+        staged_uploads = body.get('_staged_uploads')
+        has_attachments = bool(raw_attachments or staged_uploads)
         if raw_attachments is not None and not isinstance(raw_attachments, list):
             raise HTTPException(400, '附件格式错误')
         allow_start = True
@@ -5183,7 +6303,7 @@ def build_api_app(
             if not isinstance(body['start_turn'], bool):
                 raise HTTPException(400, 'start_turn 应为布尔值')
             allow_start = body['start_turn']
-        if raw_attachments and not allow_start:
+        if has_attachments and not allow_start:
             raise HTTPException(400, '显式禁止启动轮次时不能携带附件')
         with closing(db._reader()) as conn:
             source = conn.execute('SELECT engine,model FROM pc_sessions WHERE id=?', (session_id,)).fetchone()
@@ -5206,9 +6326,12 @@ def build_api_app(
             raise HTTPException(400, str(exc)) from exc
         saved_folder = None
         saved_attachments: list[dict] = []
-        if raw_attachments:
+        if has_attachments:
             saved_folder, saved_attachments = await asyncio.to_thread(
-                save_attachments, Path(target_ws), raw_attachments
+                save_attachments,
+                Path(target_ws),
+                raw_attachments or [],
+                staged_uploads=staged_uploads,
             )
 
         def cleanup_saved_folder() -> None:
@@ -5229,28 +6352,28 @@ def build_api_app(
 
         try:
             text = str(body.get('text') or '').strip()
-            if raw_attachments and not text:
+            if has_attachments and not text:
                 # 无文本但带附件时补默认用户提示词，确保创建承载附件的用户消息并启动轮次。
                 text = DEFAULT_HANDOFF_ATTACHMENT_TEXT
             resume_pending = bool(body.get('resume_pending'))
             takeover_running = bool(body.get('takeover_running'))
             # 若本机正在跑，先在数据库锁外尽力停止并落盘最新缓冲，避免持锁跨 await
             takeover = await bridge_mgr.takeover_running_session(session_id) if takeover_running else None
-            with db._lock, db._connect():
-                imported = await bridge_mgr.handoff_to_cloud_thread(
-                    session_id=session_id,
-                    user_text=text,
-                    engine=engine, model=model,
-                    effort=str(body.get('effort') or ''),
-                    exit_id=str(body.get('exit_id') or 'auto'),
-                    permission_mode=_permission_mode(body.get('permission_mode')),
-                    workspace_dir=target_ws,
-                    resume_pending=resume_pending,
-                    takeover_info=takeover,
-                    start_turn=False,
-                )
-                if policy:
-                    imported['thread'] = db.update_thread(imported['thread']['id'], touch_updated_at=False, **policy)
+            # 数据库锁不得跨 await 持有：handoff 内部自行管理各次写事务，避免阻塞心跳与状态读。
+            imported = await bridge_mgr.handoff_to_cloud_thread(
+                session_id=session_id,
+                user_text=text,
+                engine=engine, model=model,
+                effort=str(body.get('effort') or ''),
+                exit_id=str(body.get('exit_id') or 'auto'),
+                permission_mode=_permission_mode(body.get('permission_mode')),
+                workspace_dir=target_ws,
+                resume_pending=resume_pending,
+                takeover_info=takeover,
+                start_turn=False,
+            )
+            if policy:
+                imported['thread'] = db.update_thread(imported['thread']['id'], touch_updated_at=False, **policy)
             resume_plan = imported.pop('_resume_plan', None)
             thread = imported['thread']
             if text and allow_start:
@@ -5445,41 +6568,215 @@ def build_api_app(
             _unregister_browser_ws(record)
             bridge_mgr.unsubscribe_session(session_id, q)
 
+    async def _serve_persistent_pty_ws(
+        websocket: WebSocket,
+        managed: ManagedPtySession,
+        *,
+        reattached: bool,
+        banner: str = "",
+        probe_exit_id: str = "",
+    ) -> None:
+        """将浏览器 WebSocket 附着到持久化 PTY 会话；普通断开或鉴权撤销只 detach，不杀死 PTY。"""
+        record = _register_browser_ws(websocket)
+        watch_task = asyncio.create_task(_watch_browser_ws_auth(record))
+        sub_q, snap = managed.attach()
+        sent_exit = False
+        probe_warn_task: asyncio.Task[None] | None = None
+
+        async def _send_exit_once() -> None:
+            nonlocal sent_exit
+            if not sent_exit:
+                sent_exit = True
+                with suppress(Exception):
+                    await websocket.send_json({"type": "exit"})
+
+        try:
+            await websocket.send_json({
+                "type": "session",
+                "session": snap["session"],
+                "reattached": reattached,
+            })
+            if reattached:
+                if snap["scrollback"]:
+                    await websocket.send_json({
+                        "type": "history",
+                        "data": snap["scrollback"],
+                        "seq": snap["seq"],
+                    })
+                if snap["auth_hints"]:
+                    await websocket.send_json({"type": "auth_helper", **snap["auth_hints"]})
+                if not snap["alive"]:
+                    await _send_exit_once()
+            else:
+                if banner:
+                    await websocket.send_json({"type": "output", "data": banner})
+                if probe_exit_id:
+                    async def _warn_if_persistent_exit_down(checked_exit_id: str) -> None:
+                        try:
+                            pr = await exit_router.probe_exit(checked_exit_id, force=False)
+                            if not pr.get("ok", True):
+                                warn = (
+                                    f"\r\n\x1b[33m⚠ 提醒：当前终端出口 [{checked_exit_id}] 探测暂不可达，"
+                                    f"正在等待反向隧道自动重连；提交单次 OAuth 授权码前建议先点上方「测出口」确认恢复，避免 502 Bad Gateway。\x1b[0m\r\n"
+                                )
+                                managed.append_system_text(warn, broadcast=True)
+                        except Exception:
+                            pass
+
+                    probe_warn_task = asyncio.create_task(_warn_if_persistent_exit_down(probe_exit_id))
+
+            async def _pump_out() -> None:
+                while True:
+                    event = await sub_q.get()
+                    if event is None:
+                        await _send_exit_once()
+                        break
+                    if event.get("type") == "exit":
+                        await _send_exit_once()
+                        continue
+                    await websocket.send_json(event)
+
+            async def _pump_in() -> None:
+                while True:
+                    raw = await websocket.receive_text()
+                    if not _is_unlocked(websocket):
+                        await websocket.close(code=4401, reason="session revoked")
+                        return
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        managed.write(raw)
+                        continue
+                    if not isinstance(msg, dict):
+                        managed.write(raw)
+                        continue
+                    mtype = msg.get("type")
+                    if mtype == "input":
+                        managed.write(str(msg.get("data") or ""))
+                    elif mtype == "resize":
+                        try:
+                            rows = int(msg.get("rows") or 28)
+                            cols = int(msg.get("cols") or 100)
+                        except (TypeError, ValueError):
+                            continue
+                        managed.resize(rows, cols)
+                    elif mtype == "run_cmd":
+                        cmd_line = str(msg.get("cmd") or "").strip()
+                        if cmd_line:
+                            managed.write(cmd_line + "\n")
+                    elif mtype == "terminate":
+                        closed = pty_pool_mgr.close_session(managed.session_id)
+                        if closed is not None:
+                            _finalize_pty_engine(closed.engine, closed.account)
+                        await _send_exit_once()
+                        return
+
+            await _await_first_and_cleanup(
+                [asyncio.create_task(_pump_out()), asyncio.create_task(_pump_in()), watch_task]
+            )
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            if probe_warn_task is not None and not probe_warn_task.done():
+                probe_warn_task.cancel()
+            if not watch_task.done():
+                watch_task.cancel()
+            _unregister_browser_ws(record)
+            managed.detach(sub_q)
+
     @app.websocket("/ws/pty")
     async def ws_pty_terminal(websocket: WebSocket) -> None:
         if not await _authorize_socket(websocket):
             return
 
         qp = websocket.query_params
-        engine = qp.get('engine', '')
+        session_id = (qp.get("session_id") or "").strip()
+        persist = (qp.get("persist") or "").strip() == "1"
+
+        # 持久化模式 A：按 session_id 附着已有会话，刷新网页可无缝回放历史与授权条。
+        # 先 accept 再查找会话，避免 accept 等待期间会话被删除/回收造成的 TOCTOU 竞态。
+        if session_id:
+            await websocket.accept()
+            managed = pty_pool_mgr.get(session_id)
+            if managed is None or managed.is_destroyed:
+                await websocket.send_json({
+                    "type": "error",
+                    "code": "not_found",
+                    "message": "终端会话已关闭或已过期",
+                })
+                await websocket.close(code=4404)
+                return
+            await _serve_persistent_pty_ws(websocket, managed, reattached=True)
+            return
+
         try:
-            if engine:
-                requested = qp.get('account') or ea.accounts(db, engine)['active'] or ea.DEFAULT
-                account = ea.choose(db, engine, requested, allow_initial_default=True)
-            else:
-                account = ea.DEFAULT
-            if qp.get('account') and not engine:
-                raise ValueError('缺少引擎')
+            params = _resolve_pty_launch_params(
+                engine=qp.get("engine", ""),
+                account=qp.get("account", ""),
+                cmd=qp.get("cmd", ""),
+                cwd=qp.get("cwd", ""),
+                cols=qp.get("cols", "100") or 100,
+                rows=qp.get("rows", "28") or 28,
+                exit_id=qp.get("exit_id", ""),
+            )
         except ValueError:
             await websocket.close(code=4400)
             return
-        init_cmd = qp.get("cmd", "")
-        if not valid_embedded_login(engine, init_cmd):
-            await websocket.close(code=4400)
-            return
-        cwd = qp.get("cwd", "") or None
-        cols = int(qp.get("cols", "100") or 100)
-        rows = int(qp.get("rows", "28") or 28)
-        exit_override = qp.get("exit_id", "").strip()
-        # 账号固定出口优先于临时出口；每个 PTY 通过独立 route_{exit_id} 认证，绝不污染全局 pty_exit_id。
-        resolved_exit_id = ea.account_exit_id(db, engine, account) if engine else ''
-        if resolved_exit_id not in exit_router.exits or resolved_exit_id == 'auto':
-            resolved_exit_id = ''
-        if not resolved_exit_id and exit_override in exit_router.exits and exit_override != 'auto':
-            resolved_exit_id = exit_override
-        display_exit_id = resolved_exit_id or exit_router.pty_exit_id
+        engine = params["engine"]
+        account = params["account"]
+        init_cmd = params["init_cmd"]
+        cwd = params["cwd"]
+        cols = params["cols"]
+        rows = params["rows"]
+        resolved_exit_id = params["resolved_exit_id"]
+        display_exit_id = params["display_exit_id"]
 
         await websocket.accept()
+
+        # 持久化模式 B：未带 session_id 但带 persist=1 时自动创建持久化会话并附着。
+        if persist:
+            banner = _format_pty_banner(display_exit_id)
+            try:
+                managed = pty_pool_mgr.create_session(
+                    title=qp.get("title", ""),
+                    initial_cmd=init_cmd,
+                    cwd=cwd,
+                    cols=cols,
+                    rows=rows,
+                    engine=engine,
+                    account=account,
+                    exit_id=resolved_exit_id or None,
+                    display_exit_id=display_exit_id,
+                    banner=banner,
+                )
+            except PtyCapacityError as exc:
+                await websocket.send_json({
+                    "type": "error",
+                    "code": "capacity_exceeded",
+                    "message": str(exc),
+                })
+                await websocket.close(code=4429)
+                return
+            except (ValueError, OSError) as exc:
+                await websocket.send_json({
+                    "type": "error",
+                    "code": "spawn_failed",
+                    "message": str(exc),
+                })
+                await websocket.close(code=4400)
+                return
+            await _serve_persistent_pty_ws(
+                websocket,
+                managed,
+                reattached=False,
+                banner=banner,
+                probe_exit_id=display_exit_id,
+            )
+            return
+
+        # 兼容模式 C：未带 session_id 且未带 persist=1，保持原有临时单连接 PTY 行为。
         record = _register_browser_ws(websocket)
         watch_task = asyncio.create_task(_watch_browser_ws_auth(record))
         out_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=1024)
@@ -5530,10 +6827,7 @@ def build_api_app(
 
         probe_warn_task: asyncio.Task[None] | None = None
         try:
-            banner = (
-                f"\x1b[38;5;39m● CrewDeck 内置终端已就绪\x1b[0m "
-                f"(当前终端出口: \x1b[32m{exit_router.pty_exit_id}\x1b[0m，可随时在上方下拉框热切换)\r\n"
-            )
+            banner = _format_pty_banner(display_exit_id)
             await websocket.send_json({"type": "output", "data": banner})
 
             async def _warn_if_pty_exit_down(checked_exit_id: str) -> None:
@@ -5567,6 +6861,8 @@ def build_api_app(
                 while True:
                     raw = await websocket.receive_text()
                     if not _is_unlocked(websocket):
+                        with suppress(Exception):
+                            session.close()
                         await websocket.close(code=4401, reason="session revoked")
                         return
                     try:
@@ -5602,33 +6898,20 @@ def build_api_app(
             except Exception:
                 pass
             session.close()
-            if is_workbuddy_engine(engine):
-                try:
-                    ea.sync_workbuddy_account_sites(db)
-                except Exception:
-                    pass
-            if engine:
-                try:
-                    result = af.reconcile_account_cooldowns(db, engine=engine, account_id=account,
-                                                            active_only=False)
-                    if result.get('cleared'):
-                        _invalidate_quota_caches()
-                        runner.invalidate_auth_cache()
-                        runner.broadcast_global({'type': 'usage_updated', 'engine': engine,
-                                                 'cooldowns_changed': True})
-                except Exception:
-                    pass
+            _finalize_pty_engine(engine, account)
 
     @app.get("/api/usage/summary")
     async def api_usage_summary(days: int = 7, force_quota: bool = False,
-                                analytics_only: bool = False) -> dict[str, Any]:
+                                analytics_only: bool = False, quotas_only: bool = False,
+                                stream_multi: bool = False) -> dict[str, Any]:
         if analytics_only:
             # 7/30 天切换只需要统计：在任何账号、配额、余额、出口或网关探测前早返回。
             analytics_days = 30 if int(days) == 30 else 7
             analytics = await asyncio.to_thread(
                 db.query_usage_analytics, days=analytics_days)
             if isinstance(analytics, dict):
-                analytics = dict(analytics)
+                analytics = await asyncio.to_thread(
+                    _decorate_analytics_accounts, analytics)
                 analytics["days"] = analytics_days
             return {
                 "ok": True,
@@ -5639,38 +6922,53 @@ def build_api_app(
             }
 
         # 预先识别多账号引擎以决定是否并入顶层并发查询；单账号引擎保持零额外子进程与零额外耗时
-        now_mono = time.monotonic()
+        stream_force = bool(stream_multi and force_quota)
         engine_groups: dict[str, dict[str, Any]] = {}
         multi_fetch_engines: dict[str, Any] = {}
         cold_bg_tasks: dict[str, asyncio.Task[Any]] = {}
+        refreshing_engines: list[str] = []
 
-        for eng_name in ENGINE_SPECS:
-            try:
-                grp = ea.accounts(db, eng_name)
-            except ValueError:
-                continue
+        def _load_engine_groups():
+            groups: dict[str, dict[str, Any]] = {}
+            for name in ENGINE_SPECS:
+                try:
+                    groups[name] = ea.accounts(db, name)
+                except ValueError:
+                    continue
+            return groups
+
+        loaded_groups = await asyncio.to_thread(_load_engine_groups)
+        for eng_name, grp in loaded_groups.items():
             engine_groups[eng_name] = grp
             items = list(grp.get("items") or [])
             if len(items) > 1:
                 c_key = account_quota_key(eng_name, grp)
-                if force_quota:
+                if stream_force:
+                    # 流式强刷：已有快照立即回显，所有多账号引擎分别后台强刷、完成后广播。
+                    cached_entry = _hydrate_multi_account_quota(c_key)
+                    if cached_entry is None:
+                        # 纯冷启动没有可展示的分卡，保留同步兜底避免空白。
+                        multi_fetch_engines[eng_name] = c_key
+                    else:
+                        bg_task = _schedule_bg_multi_refresh(eng_name, c_key, force=True)
+                        if bg_task is not None:
+                            refreshing_engines.append(eng_name)
+                elif force_quota:
                     # 仅强刷时同步拉取，保持手动刷新实时准确性。
                     multi_fetch_engines[eng_name] = c_key
                 else:
-                    # 真正的 SWR：内存或持久化快照命中时立即返回旧值，绝不加入同步等待集合；
-                    # 即使纯冷启动无任何快照，也只调度后台单飞刷新，当前请求立刻用单号数据返回。
+                    # 读缓存不再自动触发后台刷新；仅冷启动完全没有任何快照时调度一次初始化。
                     cached_entry = _hydrate_multi_account_quota(c_key)
                     if cached_entry is None:
                         bg_task = _schedule_bg_multi_refresh(eng_name, c_key)
                         if bg_task is not None:
                             cold_bg_tasks[eng_name] = bg_task
-                    elif (now_mono - cached_entry[0]) >= 15.0:
-                        _schedule_bg_multi_refresh(eng_name, c_key)
 
         # 先读取显示偏好与公开渠道列表，供预算计算和按需网关探测共用。
         ui_prefs = _sanitize_ui_prefs(db.get_setting('ui_prefs') or {})
         show_local_gateways = bool(ui_prefs.get('show_local_gateways', False))
         raw_providers = await asyncio.to_thread(list_custom_providers, db, include_secret=False)
+        has_remote_quota_providers = any(supports_remote_quota(p) for p in raw_providers)
         imported_sources = {p.get('source') for p in raw_providers
                             if p.get('source') in ('magpie', 'sub2api', 'local_gateway')}
 
@@ -5680,27 +6978,65 @@ def build_api_app(
                 return None
             return await usage_gateways.get(
                 lambda: None, lambda: gb.usage_gateways_snapshot(db, force=force_quota),
-                force_quota, warm_after=warm_after)
+                force_quota, warm_after=None, auto_refresh=bool(force_quota))
 
         # 并行拉取本地统计、各引擎额度、渠道预算、多账号分卡（按需）与出口网关状态，缩短强刷端到端等待。
-        warm_after = None if force_quota else 15.0
+        warm_after = None
         multi_eng_names = list(multi_fetch_engines.keys())
         # 记录本轮拉取前的写入序号，用于识别期间新写入的更高优先级结果。
         multi_rank_before = {
             en: multi_account_quotas_rank.get(multi_fetch_engines[en], (0, 0))[1]
             for en in multi_eng_names
         }
-        gathered = await asyncio.gather(
-            asyncio.to_thread(db.query_usage_analytics, days=days),
-            quota_inspector.get_all_quotas(force=force_quota, warm_after=warm_after),
-            quota_inspector.fetch_custom_provider_remote_quotas(force=force_quota),
-            exit_router.list_exits_with_status(force_probe=False),
-            _fetch_gateways(),
-            asyncio.to_thread(lambda: with_provider_budgets(db, raw_providers)),
-            *(fetch_account_quotas(multi_fetch_engines[en], force=force_quota) for en in multi_eng_names),
-        )
-        analytics, quotas, remote_quotas, exits, gateways, providers = gathered[:6]
-        fetched_multi_map = dict(zip(multi_eng_names, gathered[6:]))
+
+        async def _load_analytics():
+            # 额度页快速刷新完全不读取 messages 大表，也不做每日统计合并。
+            if quotas_only:
+                return None
+            return await asyncio.to_thread(db.query_usage_analytics, days=days)
+
+        refresh_queued = False
+        if stream_force:
+            # 先瞬时读取主卡与渠道快照；只有完全无快照的冷启动才同步强刷兜底。
+            cached_quotas, cached_remote_quotas = await asyncio.gather(
+                quota_inspector.get_all_quotas(force=False, warm_after=None),
+                quota_inspector.fetch_custom_provider_remote_quotas(force=False),
+            )
+            quotas = cached_quotas
+            if isinstance(quotas, list) and quotas:
+                if _schedule_bg_quota_scope_refresh('quotas') is not None:
+                    refresh_queued = True
+            else:
+                quotas = await quota_inspector.get_all_quotas(force=True)
+
+            remote_quotas = cached_remote_quotas if isinstance(cached_remote_quotas, dict) else {}
+            if remote_quotas or not has_remote_quota_providers:
+                if remote_quotas and _schedule_bg_quota_scope_refresh('providers') is not None:
+                    refresh_queued = True
+            else:
+                # 已配置渠道但没有任何可用余额快照：同步拉取一次，避免返回空白额度。
+                remote_quotas = await quota_inspector.fetch_custom_provider_remote_quotas(force=True)
+
+            gathered = await asyncio.gather(
+                _load_analytics(),
+                exit_router.list_exits_with_status(force_probe=False),
+                _fetch_gateways(),
+                asyncio.to_thread(lambda: with_provider_budgets(db, raw_providers)),
+                *(fetch_account_quotas(multi_fetch_engines[en], force=force_quota) for en in multi_eng_names),
+            )
+            analytics, exits, gateways, providers = gathered[:4]
+        else:
+            gathered = await asyncio.gather(
+                _load_analytics(),
+                quota_inspector.get_all_quotas(force=force_quota, warm_after=warm_after),
+                quota_inspector.fetch_custom_provider_remote_quotas(force=force_quota),
+                exit_router.list_exits_with_status(force_probe=False),
+                _fetch_gateways(),
+                asyncio.to_thread(lambda: with_provider_budgets(db, raw_providers)),
+                *(fetch_account_quotas(multi_fetch_engines[en], force=force_quota) for en in multi_eng_names),
+            )
+            analytics, quotas, remote_quotas, exits, gateways, providers = gathered[:6]
+        fetched_multi_map = dict(zip(multi_eng_names, gathered[-len(multi_eng_names):] if multi_eng_names else []))
         if isinstance(analytics, dict):
             # 避免原地改写 db.query_usage_analytics 缓存对象中的 by_account/daily。
             analytics = dict(analytics)
@@ -5719,19 +7055,20 @@ def build_api_app(
             if isinstance(raw_account_rows, list) and 1 <= days_int <= 90
             else None
         )
-        account_directory = await asyncio.to_thread(_account_directory_map)
-        usage_map, cooldown_map, active_cooldowns, merged_usage = await asyncio.to_thread(
-            _account_activity_snapshot, days, reuse_account_rows, account_directory)
-        if isinstance(analytics, dict):
-            analytics["by_account"] = merged_usage
-            if isinstance(analytics.get("daily"), list):
-                def _merge_daily(daily_rows):
-                    return [dict(item, by_account=_merge_account_usage_rows(
-                        item.get("by_account") or [], account_directory))
-                        if isinstance(item, dict) else item for item in daily_rows]
-
-                analytics["daily"] = await asyncio.to_thread(
-                    _merge_daily, analytics["daily"])
+        account_directory = None
+        if quotas_only:
+            # 快速额度刷新只提取冷却状态；usage_map 为空，卡片保留 token_usage=None。
+            usage_map, cooldown_map, active_cooldowns = await asyncio.to_thread(
+                _account_cooldown_snapshot)
+            merged_usage = None
+        else:
+            account_directory = await asyncio.to_thread(_account_directory_map)
+            usage_map, cooldown_map, active_cooldowns, merged_usage = await asyncio.to_thread(
+                _account_activity_snapshot, days, reuse_account_rows, account_directory)
+        if isinstance(analytics, dict) and account_directory is not None:
+            analytics = await asyncio.to_thread(
+                _decorate_analytics_accounts, analytics,
+                account_directory, merged_usage)
         exit_traffic = [
             {
                 "id": ex["id"],
@@ -5755,7 +7092,7 @@ def build_api_app(
             grp = engine_groups.get(eng_name)
             if grp is None and eng_name:
                 try:
-                    grp = ea.accounts(db, eng_name)
+                    grp = await asyncio.to_thread(ea.accounts, db, eng_name)
                 except ValueError:
                     grp = None
             if grp is not None:
@@ -5847,6 +7184,56 @@ def build_api_app(
             provider.pop('api_key', None)
             providers_with_remote_quotas.append(provider)
         providers = providers_with_remote_quotas
+        providers_by_id = {
+            str(provider.get('id') or ''): provider
+            for provider in providers if provider.get('id')
+        }
+        bound_remote_fields = (
+            'remaining_text', 'used_text', 'total_text', 'remaining', 'used', 'total',
+            'used_pct', 'remaining_pct', 'currency', 'period_key', 'period_label',
+            'balance_only', 'unlimited', 'provider_kind',
+            'low_balance_threshold', 'low_balance_pct',
+        )
+        bound_remote_snapshot_fields = (
+            'ok', *bound_remote_fields, 'updated_at', 'error',
+        )
+
+        def _merge_bound_provider_fields(card: dict[str, Any]) -> None:
+            if not isinstance(card, dict):
+                return
+            binding = card.get('gateway_binding')
+            provider_id = str(
+                card.get('provider_id')
+                or (binding.get('provider_id') if isinstance(binding, dict) else '')
+                or ''
+            )
+            provider = providers_by_id.get(provider_id)
+            if provider is None:
+                return
+            remote = provider.get('remote_quota')
+            if isinstance(remote, dict) and 'ok' in remote:
+                # 只补充缺失字段，保留账号卡或单账号刷新刚写入的较新结果。
+                for key in bound_remote_fields:
+                    if key in remote:
+                        card.setdefault(key, copy.deepcopy(remote[key]))
+                snapshot = {
+                    key: copy.deepcopy(remote[key])
+                    for key in bound_remote_snapshot_fields if key in remote
+                }
+                card.setdefault('remote_quota', snapshot)
+                card.setdefault('can_query_live', True)
+                card.setdefault('live_query_supported', True)
+            for key in ('remote_quota_effective', 'budget'):
+                if key in provider:
+                    card.setdefault(key, copy.deepcopy(provider[key]))
+            card.setdefault('provider_id', provider_id)
+            card.setdefault('is_gateway_binding', True)
+            card.setdefault('source', '网关通道')
+
+        for quota_card in quotas:
+            _merge_bound_provider_fields(quota_card)
+            for account_card in quota_card.get('accounts_quotas') or []:
+                _merge_bound_provider_fields(account_card)
         # 导入数是本机实时状态，不随远端网关快照过期；不要修改共享快照。
         if gateways is not None:
             merged_gateways: dict[str, Any] = {}
@@ -5881,7 +7268,7 @@ def build_api_app(
                 merged_gateways[source] = dict(
                     card, imported_count=sum(p.get('source') == source for p in providers))
             gateways = merged_gateways
-        return {
+        payload = {
             "quotas": quotas,
             "quota_forecasts": quota_forecasts,
             "gateways": gateways,
@@ -5891,10 +7278,48 @@ def build_api_app(
             "active_cooldowns": active_cooldowns,
             "exit_traffic": exit_traffic,
         }
+        if quotas_only:
+            payload["quotas_only"] = True
+        if stream_force:
+            # 仅在显式流式强刷时补充调度状态，默认汇总响应字段保持原样。
+            payload["refresh_queued"] = bool(refresh_queued or refreshing_engines)
+            payload["refreshing_engines"] = refreshing_engines
+        return payload
 
     @app.get("/manifest.webmanifest")
     async def pwa_manifest() -> FileResponse:
-        return FileResponse(STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+        return FileResponse(
+            STATIC_DIR / "manifest.webmanifest",
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    # iPadOS 添加主屏幕时会直接请求根目录图标；这些路由必须先于 SPA catch-all 注册。
+    @app.api_route("/apple-touch-icon.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-precomposed.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-180x180.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-180x180-precomposed.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-167x167.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-167x167-precomposed.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-152x152.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-152x152-precomposed.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-120x120.png", methods=["GET", "HEAD"])
+    @app.api_route("/apple-touch-icon-120x120-precomposed.png", methods=["GET", "HEAD"])
+    async def pwa_apple_touch_icon() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "apple-touch-icon.png",
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.api_route("/favicon.ico", methods=["GET", "HEAD"])
+    async def pwa_favicon() -> FileResponse:
+        # 虽然扩展名是 .ico，仍返回真实 PNG，避免浏览器收到 SPA HTML。
+        return FileResponse(
+            STATIC_DIR / "icon-192.png",
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.get("/sw.js")
     async def pwa_sw() -> FileResponse:
@@ -5907,7 +7332,7 @@ def build_api_app(
     app.mount("/static", PrecompressedStaticFiles(directory=str(STATIC_DIR)), name="static")
 
     async def _monitor_multi_account_quotas(engine: str) -> list[dict[str, Any]]:
-        """副屏复用主屏多账号缓存；只读探测，冷缓存最多等待 2.8 秒。"""
+        """副屏复用主屏多账号缓存；只读缓存，绝不触发上游刷新。"""
         try:
             group = ea.accounts(db, engine)
             if len(list(group.get("items") or [])) <= 1:
@@ -5916,26 +7341,9 @@ def build_api_app(
         except Exception:
             return []
         cached = _hydrate_multi_account_quota(c_key)
-        if cached is not None and time.monotonic() - cached[0] < 60:
-            return list(cached[1])
         if cached is not None:
-            _schedule_bg_multi_refresh(engine, c_key)
             return list(cached[1])
-        if control.draining:
-            return []
-        _schedule_bg_multi_refresh(engine, c_key)
-        task = multi_account_bg_tasks.get(c_key)
-        if task is None:
-            return []
-        try:
-            # shield + wait_for：请求超时/被取消都不会取消共享后台任务。
-            await asyncio.wait_for(asyncio.shield(task), timeout=2.8)
-            # 后台任务只负责写共享缓存；完成后直接读取，避免依赖任务返回值。
-            refreshed = multi_account_quotas_cache.get(c_key)
-            return list(refreshed[1]) if refreshed is not None else []
-        except Exception:
-            # 包括 TimeoutError：仅放弃本次等待，shield 保证后台任务继续。
-            return []
+        return []
 
     # 副屏只读监工路由薄接入（GET /monitor 与 GET /api/monitor/snapshot）。
     # 必须注册于 /static 挂载与 SPA catch-all 之前，确保 /monitor 优先返回真实 monitor.html；

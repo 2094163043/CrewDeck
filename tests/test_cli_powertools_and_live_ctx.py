@@ -166,11 +166,11 @@ def test_runner_and_ws_heartbeat_share_subagent_lock_wait_schema(api, monkeypatc
         events = []
         while not queue.empty():
             events.append(queue.get_nowait())
-        runner_run = http_routes._attach_subagent_lock_wait(next(
+        runner_run = next(
             event['subagent_runs'][0] for event in events
             if event.get('type') == 'turn_update' and event.get('subagent_runs')
             and event['subagent_runs'][0].get('status') == 'running'
-        ), db)
+        )
         assert runner_run['lock_wait'] == {'holders': [], 'label': '测试持锁任务'}
 
         # 父轮收口会把上一条运行记录置为中断；为 WS 心跳单独建立同构的运行记录。
@@ -227,7 +227,7 @@ def test_resume_rule_prefix_deduplicated_by_fingerprint(mgmt):
 # 3. Codex 温热连接池：复用同一进程并在 close_codex_pool 后干净退出
 # ---------------------------------------------------------------------------
 
-_FAKE_SERVER = r'''
+_FAKE_SERVER = r'''#!/opt/crewdeck/.venv/bin/python
 import json, os, sys
 pidfile = os.environ.get("FAKE_PID_FILE")
 if pidfile:
@@ -286,7 +286,7 @@ class _DummyControl:
 
 def test_codex_pool_reuses_warm_connection_and_closes_cleanly(tmp_path, monkeypatch):
     binary = tmp_path / 'fake_codex.py'
-    binary.write_text(f'#!{sys.executable}\n' + _FAKE_SERVER, encoding='utf-8')
+    binary.write_text(_FAKE_SERVER, encoding='utf-8')
     binary.chmod(0o755)
     pidfile = tmp_path / 'pids.txt'
     env = os.environ.copy()
@@ -804,11 +804,11 @@ def test_translate_thinking_dynamic_exit_fallback(tmp_path, monkeypatch):
         router = LocalExitProxyRouter(exits={
             'direct': {'id': 'direct', 'mode': 'direct'},
             'nat_ai': {'id': 'nat_ai', 'mode': 'socks5'},
-            'cloud_us': {'id': 'cloud_us', 'mode': 'socks5'},
+            'proxy_a': {'id': 'proxy_a', 'mode': 'socks5'},
         })
-        # 未配置 translate_exit 时默认直连，不再挑选探测可用的代理出口。
+        # 未配置 translate_exit 时默认直连 direct，不再挑选探测可用的代理出口。
         router._probe_cache['nat_ai'] = {'ok': False}
-        router._probe_cache['cloud_us'] = {'ok': True}
+        router._probe_cache['proxy_a'] = {'ok': True}
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit alpha text.', db=db, exit_router=router))
         assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('direct')
@@ -818,10 +818,10 @@ def test_translate_thinking_dynamic_exit_fallback(tmp_path, monkeypatch):
             'Dynamic exit auto text.', db=db, exit_router=router))
         assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('direct')
         # 显式指定代理出口时严格走指定出口。
-        db.set_setting('workbench_customization', {'translate_exit': 'cloud_us'})
+        db.set_setting('workbench_customization', {'translate_exit': 'proxy_a'})
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit beta text.', db=db, exit_router=router))
-        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('cloud_us')
+        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('proxy_a')
         # 显式指定直连出口时保持默认直连出口。
         db.set_setting('workbench_customization', {'translate_exit': 'direct'})
         asyncio.run(cli_powertools.translate_thinking_text(
@@ -911,12 +911,12 @@ def test_cli_monitor_thread_list_and_native_session(tmp_path):
     env = _cli_env(root)
     binary = str(PROJECT_ROOT / 'bin/tailai-cli-monitor')
 
-    thread_run = subprocess.run([sys.executable, binary, '--thread', tid, '--json'], capture_output=True, text=True, env=env, timeout=60)
+    thread_run = subprocess.run([binary, '--thread', tid, '--json'], capture_output=True, text=True, env=env, timeout=60)
     assert thread_run.returncode == 0, thread_run.stderr
     thread_payload = json.loads(thread_run.stdout)
     assert thread_payload['thread_id'] == tid and thread_payload['steps']
 
-    list_run = subprocess.run([sys.executable, binary, '--list', '--json'], capture_output=True, text=True, env=env, timeout=60)
+    list_run = subprocess.run([binary, '--list', '--json'], capture_output=True, text=True, env=env, timeout=60)
     assert list_run.returncode == 0, list_run.stderr
     assert json.loads(list_run.stdout)['sessions']
 
@@ -931,7 +931,7 @@ def test_cli_monitor_thread_list_and_native_session(tmp_path):
         ],
     )
     native_run = subprocess.run(
-        [sys.executable, binary, '--engine', 'codex', '--session', sid, '--json'],
+        [binary, '--engine', 'codex', '--session', sid, '--json'],
         capture_output=True, text=True, env=env, timeout=60,
     )
     assert native_run.returncode == 0, native_run.stderr
@@ -957,7 +957,7 @@ def test_cli_monitor_pipeline_head_without_broken_pipe(tmp_path):
 
     env = _cli_env(root)
     binary = str(PROJECT_ROOT / 'bin/tailai-cli-monitor')
-    command = f'{shlex.quote(sys.executable)} {shlex.quote(binary)} --thread {shlex.quote(tid)} | head -n 20'
+    command = f'{shlex.quote(binary)} --thread {shlex.quote(tid)} | head -n 20'
     result = subprocess.run(['bash', '-c', command], capture_output=True, text=True, env=env, timeout=60)
     assert result.returncode == 0, result.stderr
     assert 'BrokenPipeError' not in result.stderr and 'Traceback' not in result.stderr
@@ -983,7 +983,7 @@ def api(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50123),
-        headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client, db, router, runner
     db.close()

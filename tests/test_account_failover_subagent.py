@@ -85,7 +85,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(sh, 'snap_mod', None)
     db = HubDatabase(tmp_path / 'hub.db')
     db.set_setting(ea.INDEX, {'workbuddy': {'active': 'default', 'items': [
-        {'id': 'default', 'name': '主账号'}, {'id': ACC2, 'name': '备用账号'}]}})
+        {'id': 'default', 'name': 'htw'}, {'id': ACC2, 'name': 'zyd'}]}})
     ws = tmp_path / 'ws'
     ws.mkdir()
     af._MEM_EXHAUSTED.clear()
@@ -96,15 +96,15 @@ def hub(tmp_path, monkeypatch):
     db.close()
 
 
-def _install_proc(monkeypatch, calls, *, main_stdout=b'', main_stderr=b'', main_rc=0,
-                  spare_stdout=b'done_by_spare\n'):
+def _install_proc(monkeypatch, calls, *, htw_stdout=b'', htw_stderr=b'', htw_rc=0,
+                  zyd_stdout=b'done_by_zyd\n'):
     """按 env['HOME'] 分流：命中 ACC2 目录返回成功账号，否则返回首个账号。"""
 
     async def fake_exec(*cmd, env=None, **_kwargs):
         calls.append(list(cmd))
         if ACC2 in str((env or {}).get('HOME', '')):
-            return FakeProc(stdout=spare_stdout, rc=0)
-        return FakeProc(stdout=main_stdout, stderr=main_stderr, rc=main_rc)
+            return FakeProc(stdout=zyd_stdout, rc=0)
+        return FakeProc(stdout=htw_stdout, stderr=htw_stderr, rc=htw_rc)
 
     monkeypatch.setattr(sh.asyncio, 'create_subprocess_exec', fake_exec)
 
@@ -112,7 +112,7 @@ def _install_proc(monkeypatch, calls, *, main_stdout=b'', main_stderr=b'', main_
 def test_subagent_stderr_429_failover_preserves_model(hub, monkeypatch):
     db, ws = hub
     calls = []
-    _install_proc(monkeypatch, calls, main_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', main_rc=1)
+    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
         model=MODEL, effort='max', db=db, explicit_account=False))
     assert result['ok'] is True
@@ -129,19 +129,221 @@ def test_subagent_soft_429_rc0_failover(hub, monkeypatch):
     db, ws = hub
     calls = []
     soft_429 = '429 您的使用量已超出频率限制，将在 2026-12-08 12:10:03 UTC+8 重置，您也可以切换其他模型继续使用。\n'
-    _install_proc(monkeypatch, calls, main_stdout=soft_429.encode(), main_rc=0)
+    _install_proc(monkeypatch, calls, htw_stdout=soft_429.encode(), htw_rc=0)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
         model=MODEL, effort='max', db=db, explicit_account=False))
     assert result['ok'] is True
     assert len(calls) == 2
-    assert 'done_by_spare' in result['content']
+    assert 'done_by_zyd' in result['content']
     assert ea.active(db, 'workbuddy') == ACC2
+
+
+def test_subagent_stderr_429_failover_marks_exhausted_once(hub, monkeypatch):
+    """子代理允许自动切号时，耗尽落库只调用一次 mark_account_exhausted。"""
+    db, ws = hub
+    calls = []
+    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
+    recorded = []
+    original = af.mark_account_exhausted
+
+    def spy(*args, **kwargs):
+        recorded.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(af, 'mark_account_exhausted', spy)
+    result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
+        model=MODEL, effort='max', db=db, explicit_account=False))
+    assert result['ok'] is True
+    assert len(calls) == 2
+    assert ea.active(db, 'workbuddy') == ACC2
+    assert [args[2] for args in recorded] == ['default']
+
+
+def test_subagent_stderr_429_failover_marks_and_broadcasts_once(hub, monkeypatch):
+    """子代理允许自动切号时，耗尽落库只调用一次统一通知入口并广播。"""
+    db, ws = hub
+    calls = []
+    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
+    recorded = []
+    events = []
+    original = af.record_cooldown_and_notify
+
+    def spy(*args, **kwargs):
+        recorded.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    class ProgressOwner:
+        def broadcast_global(self, event):
+            events.append(event)
+
+        def on_progress(self, event):
+            pass
+
+    monkeypatch.setattr(af, 'record_cooldown_and_notify', spy)
+    owner = ProgressOwner()
+    result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
+        model=MODEL, effort='max', db=db, explicit_account=False, on_progress=owner.on_progress))
+    assert result['ok'] is True
+    assert len(calls) == 2
+    assert ea.active(db, 'workbuddy') == ACC2
+    assert len(recorded) == 1
+    args, kwargs = recorded[0]
+    assert args == (db, 'workbuddy', 'default', MODEL)
+    assert kwargs['kind'] == 'exhausted'
+    assert kwargs['broadcaster'] == owner.broadcast_global
+    assert events == [{
+        'type': 'usage_updated', 'engine': 'workbuddy', 'account': 'default',
+        'model': MODEL, 'cooldowns_changed': True,
+    }]
+
+
+@pytest.mark.parametrize('lock_kind', ['locked', 'explicit'])
+def test_subagent_single_account_429_records_and_broadcasts_once(hub, monkeypatch, lock_kind):
+    """锁定或显式账号不切号，但仍只落库一次并发送用量更新广播。"""
+    db, ws = hub
+    if lock_kind == 'locked':
+        db.set_setting('ui_prefs', {'subagent_account_locks': {'workbuddy': 'default'}})
+    calls = []
+    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
+    recorded = []
+    events = []
+    original = af.record_cooldown_and_notify
+
+    def spy(*args, **kwargs):
+        recorded.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    class ProgressOwner:
+        def broadcast_global(self, event):
+            events.append(event)
+
+        def on_progress(self, event):
+            pass
+
+    monkeypatch.setattr(af, 'record_cooldown_and_notify', spy)
+    owner = ProgressOwner()
+    explicit = {'account': 'default', 'explicit_account': True} if lock_kind == 'explicit' else {}
+    result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
+        model=MODEL, effort='max', db=db, on_progress=owner.on_progress, **explicit))
+    assert result['ok'] is False
+    assert len(calls) == 1
+    assert ea.active(db, 'workbuddy') == 'default'
+    assert len(recorded) == 1
+    assert recorded[0][0] == (db, 'workbuddy', 'default', MODEL)
+    assert events == [{
+        'type': 'usage_updated', 'engine': 'workbuddy', 'account': 'default',
+        'model': MODEL, 'cooldowns_changed': True,
+    }]
+
+
+def test_subagent_429_broadcast_failure_does_not_break_failover(hub, monkeypatch):
+    db, ws = hub
+    calls = []
+    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
+
+    class ProgressOwner:
+        def broadcast_global(self, event):
+            raise RuntimeError('frontend unavailable')
+
+        def on_progress(self, event):
+            pass
+
+    result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
+        model=MODEL, effort='max', db=db, explicit_account=False, on_progress=ProgressOwner().on_progress))
+    assert result['ok'] is True
+    assert len(calls) == 2
+
+
+def test_subagent_429_broadcasts_through_nested_progress_closures(hub, monkeypatch):
+    """复现生产回调链：update_child -> _on_progress -> 闭包捕获 runner 实例。"""
+    db, ws = hub
+    calls = []
+    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
+
+    class Runner:
+        def __init__(self):
+            self.events = []
+            self.progress_calls = 0
+
+        def broadcast_global(self, event):
+            self.events.append(event)
+
+    runner = Runner()
+
+    def make_progress_callback():
+        def _on_progress():
+            runner.progress_calls += 1
+
+        def update_child(event):
+            _on_progress()
+
+        return update_child
+
+    callback = make_progress_callback()
+
+    async def scenario():
+        assert sh._get_usage_broadcaster(callback) == runner.broadcast_global
+        return await sh.run_harness_subagent(
+            'workbuddy', '修任务', str(ws), permission_mode='plan', model=MODEL,
+            db=db, account='default', explicit_account=True, on_progress=callback,
+        )
+
+    result = asyncio.run(scenario())
+    assert result['ok'] is False
+    assert len(calls) == 1
+    assert runner.progress_calls > 0
+    assert runner.events == [{
+        'type': 'usage_updated', 'engine': 'workbuddy', 'account': 'default',
+        'model': MODEL, 'cooldowns_changed': True,
+    }]
+
+
+def test_subagent_transient_429_uses_unified_rate_limit_notification(hub, monkeypatch):
+    db, ws = hub
+    monkeypatch.setattr(sh, 'RATE_LIMIT_MAX_WAIT_RETRIES', 0)
+    _install_proc(monkeypatch, [], htw_stderr=b'HTTP 429 Too Many Requests\n', htw_rc=1)
+    recorded = []
+    events = []
+    original = af.record_cooldown_and_notify
+
+    def spy(*args, **kwargs):
+        recorded.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    class ProgressOwner:
+        def broadcast_global(self, event):
+            events.append(event)
+
+        def on_progress(self, event):
+            pass
+
+    monkeypatch.setattr(af, 'record_cooldown_and_notify', spy)
+    result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
+        model=MODEL, db=db, account='default', explicit_account=True,
+        on_progress=ProgressOwner().on_progress))
+    assert result['ok'] is False
+    assert len(recorded) == 1
+    assert recorded[0][1]['kind'] == 'rate_limit'
+    assert events == [{
+        'type': 'usage_updated', 'engine': 'workbuddy', 'account': 'default',
+        'model': MODEL, 'cooldowns_changed': True,
+    }]
+
+
+def test_usage_broadcaster_lookup_is_optional():
+    assert sh._get_usage_broadcaster(None) is None
+
+    async def scenario():
+        assert sh._get_usage_broadcaster(None) is None
+        assert sh._get_usage_broadcaster(lambda event: None) is None
+
+    asyncio.run(scenario())
 
 
 def test_subagent_explicit_account_no_failover(hub, monkeypatch):
     db, ws = hub
     calls = []
-    _install_proc(monkeypatch, calls, main_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', main_rc=1)
+    _install_proc(monkeypatch, calls, htw_stderr=b'HTTP 429 RESOURCE_EXHAUSTED\n', htw_rc=1)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
         model=MODEL, effort='max', db=db, account='default', explicit_account=True))
     # 显式指定账号时只跑一次，绝不自动切号。
@@ -240,7 +442,7 @@ def test_subagent_workbuddy_expiring_credits_pre_switch(hub, monkeypatch):
     async def fake_exec(*cmd, env=None, **_kwargs):
         # 账号目录通过 HOME 传递，记录 HOME 才能确认子进程实际落在哪个账号。
         calls.append({'cmd': list(cmd), 'home': str((env or {}).get('HOME', ''))})
-        return FakeProc(stdout=b'done_by_spare\n', rc=0)
+        return FakeProc(stdout=b'done_by_zyd\n', rc=0)
 
     monkeypatch.setattr(sh.asyncio, 'create_subprocess_exec', fake_exec)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
@@ -249,7 +451,7 @@ def test_subagent_workbuddy_expiring_credits_pre_switch(hub, monkeypatch):
     # 预切发生在首轮执行前，因此只会拉起一次子进程，且直接落在 ACC2 目录。
     assert len(calls) == 1
     assert ACC2 in calls[0]['home']
-    assert 'done_by_spare' in result['content']
+    assert 'done_by_zyd' in result['content']
     assert ea.active(db, 'workbuddy') == ACC2
     row = db.get_subagent_run(result['run_id'])
     assert '优先消耗即将到期积分' in row['routing_reason']
@@ -264,7 +466,7 @@ def test_subagent_workbuddy_expiring_credits_respects_explicit_account(hub, monk
 
     async def fake_exec(*cmd, env=None, **_kwargs):
         calls.append({'cmd': list(cmd), 'home': str((env or {}).get('HOME', ''))})
-        return FakeProc(stdout=b'done_by_main\n', rc=0)
+        return FakeProc(stdout=b'done_by_htw\n', rc=0)
 
     monkeypatch.setattr(sh.asyncio, 'create_subprocess_exec', fake_exec)
     result = asyncio.run(sh.run_harness_subagent('workbuddy', '修任务', str(ws), permission_mode='plan',
@@ -272,7 +474,7 @@ def test_subagent_workbuddy_expiring_credits_respects_explicit_account(hub, monk
     assert result['ok'] is True
     assert len(calls) == 1
     assert ACC2 not in calls[0]['home']
-    assert 'done_by_main' in result['content']
+    assert 'done_by_htw' in result['content']
     assert ea.active(db, 'workbuddy') == 'default'
     row = db.get_subagent_run(result['run_id'])
     assert '优先消耗即将到期积分' not in row['routing_reason']

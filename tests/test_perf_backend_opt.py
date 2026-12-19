@@ -38,7 +38,7 @@ def hub(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client, db, runner, pc
     db.close()
@@ -429,7 +429,7 @@ def test_pc_mode_b_coalesced_flush_and_disconnect_safety(tmp_path, monkeypatch):
             frames.append({'type': 'pc_turn_done', 'session_id': sid, 'run_id': 'r1', 'content': '最终完整正文'})
 
             ws1 = FakeAgentWS(frames)
-            await pc.handle_agent_ws(ws1, "100." + "64.0.10")
+            await pc.handle_agent_ws(ws1, '100.64.0.10')  # privacy-audit: ignore
 
             assert live_seen['saves_mid'] == 0, '0.85s 内的 12 条流式更新应被合并，不逐帧落盘'
             assert live_seen['detail_content'] == '块-12'
@@ -456,7 +456,7 @@ def test_pc_mode_b_coalesced_flush_and_disconnect_safety(tmp_path, monkeypatch):
                 {'type': 'hello', 'host_id': 'pc1', 'mode': 'B', 'mode_b_expires_at': time.time() + 3600},
                 {'type': 'pc_turn_update', 'session_id': sid, 'run_id': 'r2', 'content': '断连前最后输出'},
             ])
-            await pc.handle_agent_ws(ws2, "100." + "64.0.10")
+            await pc.handle_agent_ws(ws2, '100.64.0.10')  # privacy-audit: ignore
             assert save_calls == save_calls_before + 1
             assert sid not in pc._active_buffers
             final_msg = pc.get_session_detail(sid)['messages'][-1]

@@ -22,15 +22,19 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import re
 import threading
 import time
 from typing import Any, Callable
 
+from modules.command_safety import analyze_command
+
 # 合法动作类型白名单：只有这些类型允许进入审批闸门。
 VALID_ACTION_TYPES = (
     'send_email', 'webhook_write', 'external_im',
     'shell_high_risk', 'browser_submit', 'custom',
+    'file_write', 'file_delete', 'shell_exec', 'mcp_tool',
 )
 
 # 合法风险等级白名单：审批单只允许落这三档。
@@ -44,7 +48,36 @@ _ACTION_DEFAULT_RISK = {
     'browser_submit': 'high',
     'shell_high_risk': 'critical',
     'custom': 'medium',
+    'file_write': 'medium',
+    'file_delete': 'high',
+    'shell_exec': 'high',
+    'mcp_tool': 'medium',
 }
+
+# 托管 Auto 模式下禁止会话授权/需要重点拦截的系统目录。
+_SYSTEM_DIRS = ('/etc', '/usr', '/bin', '/sbin', '/boot', '/root', '/var', '/sys', '/proc')
+
+# 敏感文件/目录特征。
+_SENSITIVE_PATH_COMPONENTS = (
+    '.git', '.ssh', '.aws', '.gnupg', '.kube', '.docker',
+)
+_SENSITIVE_FILENAMES = (
+    'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
+    '.npmrc', '.pypirc', '.netrc', '.git-credentials',
+    'credentials', 'credentials.json', 'secret', 'secrets',
+)
+_SENSITIVE_EXTS = ('.pem', '.key', '.p12', '.pfx', '.jks', '.keystore')
+
+# MCP 工具名中代表只读的词元与代表写入/执行风险的词元。
+_MCP_READONLY_TOKENS = (
+    'read', 'get', 'list', 'search', 'query', 'lookup', 'inspect',
+    'stat', 'show', 'view', 'fetch', 'find', 'describe', 'help', 'info',
+)
+_MCP_WRITE_OR_EXEC_TOKENS = (
+    'write', 'edit', 'create', 'delete', 'remove', 'rm', 'move', 'rename',
+    'update', 'modify', 'patch', 'apply', 'save', 'execute', 'exec', 'run',
+    'shell', 'bash', 'command', 'terminal', 'submit', 'send', 'post', 'put',
+)
 
 # 风险等级从低到高的排序表，用于“只升不降”合并。
 _RISK_ORDER = {'medium': 1, 'high': 2, 'critical': 3}
@@ -207,6 +240,380 @@ def _risk_max(a: str, b: str) -> str:
     return a if _RISK_ORDER.get(a, 3) >= _RISK_ORDER.get(b, 3) else b
 
 
+# ---------------------------------------------------------------------------
+# 托管 Auto：路径安全校验与统一策略评估
+# ---------------------------------------------------------------------------
+def _normalize_path(raw_path: str, workspace_root: str | None) -> tuple[str, str]:
+    """使用 expanduser + realpath 规范化路径，返回 (规范路径, 原始绝对路径)。"""
+    text = str(raw_path or '').strip()
+    if not text:
+        return '', ''
+    expanded = os.path.expanduser(text)
+    if workspace_root and not os.path.isabs(expanded):
+        expanded = os.path.join(str(workspace_root), expanded)
+    abs_path = os.path.abspath(expanded)
+    # realpath 会解析符号链接，从而识别 symlink 逃逸工作区。
+    resolved = os.path.realpath(abs_path)
+    return resolved, abs_path
+
+
+def _is_path_inside(path: str, workspace_root: str | None) -> bool:
+    """判断规范路径是否位于工作区内。"""
+    if not workspace_root or not path:
+        return False
+    try:
+        root = os.path.realpath(os.path.abspath(str(workspace_root)))
+        return os.path.commonpath([root, path]) == root
+    except (ValueError, OSError):
+        return False
+
+
+def _path_sensitive_reason(path: str, raw_path: str = '') -> str:
+    """检测敏感文件/目录/系统目录，返回命中原因（空串代表不敏感）。"""
+    if not path:
+        return ''
+    lower = path.lower()
+    base = os.path.basename(lower)
+    raw_lower = str(raw_path or '').lower()
+    # 系统目录前缀（按路径边界匹配）。
+    for sys_dir in _SYSTEM_DIRS:
+        if lower == sys_dir or lower.startswith(sys_dir + '/'):
+            return f'系统目录路径：{sys_dir}'
+    # 路径组件中的 .git/.ssh 等敏感目录（同时检查未解析的原始路径）。
+    parts = [p for p in lower.replace('\\', '/').split('/') if p]
+    raw_parts = [p for p in raw_lower.replace('\\', '/').split('/') if p]
+    for comp in _SENSITIVE_PATH_COMPONENTS:
+        if comp in parts or comp in raw_parts:
+            return f'敏感目录/文件：{comp}'
+    # .env 及 .env.* 文件。
+    if base == '.env' or base.startswith('.env.') or any(
+            p == '.env' or p.startswith('.env.') for p in raw_parts):
+        return '.env 环境变量/凭据文件'
+    if base in _SENSITIVE_FILENAMES or any(p in _SENSITIVE_FILENAMES for p in raw_parts):
+        return f'凭据/私钥相关文件：{base}'
+    if base.endswith(_SENSITIVE_EXTS):
+        return f'私钥/证书文件：{base}'
+    if 'credential' in base or 'secret' in base or 'private_key' in base:
+        return f'凭据相关文件：{base}'
+    return ''
+
+
+def _extract_path(payload: dict | None) -> str:
+    """从 payload 中提取待操作文件路径（兼容常见字段名）。"""
+    if not isinstance(payload, dict):
+        return ''
+    for key in ('path', 'file_path', 'target_path', 'filepath', 'file', 'target'):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+def _extract_command(payload: dict | None) -> str:
+    """从 payload 中提取待执行命令字符串。"""
+    if not isinstance(payload, dict):
+        return ''
+    for key in ('command', 'cmd', 'command_line', 'shell_command'):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+def _extract_mcp_tool(payload: dict | None) -> tuple[str, str]:
+    """提取 MCP 工具名与描述文本，供只读/高危判定。"""
+    if not isinstance(payload, dict):
+        return '', ''
+    name = ''
+    for key in ('tool_name', 'tool', 'name', 'mcp_tool'):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            name = value.strip()
+            break
+    desc = ''
+    for key in ('description', 'title'):
+        value = payload.get(key)
+        if isinstance(value, str):
+            desc += ' ' + value.lower()
+    return name, desc.strip()
+
+
+def _sanitize_for_diff(payload: dict | None) -> dict:
+    """生成审批预览用的精简摘要（强制脱敏，避免泄露凭据）。"""
+    if not isinstance(payload, dict):
+        return {}
+    preview: dict[str, Any] = {}
+    for key in ('path', 'file_path', 'target_path', 'command', 'cmd',
+                'tool_name', 'tool', 'name', 'summary'):
+        if key in payload:
+            preview[key] = payload[key]
+    return sanitize_action_payload(preview)
+
+
+def _session_grants_contains(session_grants: Any, thread_id: str | None,
+                             rule_key: str) -> bool:
+    """判断 session_grants 是否包含当前 thread 的 rule_key。
+
+    session_grants 支持两种形态：
+    - 直接是 rule_key 的集合/列表（由调用方已按 thread 过滤）；
+    - {thread_id: set/list[rule_key]} 映射（按 thread_id 隔离）。
+    """
+    if not rule_key or not session_grants:
+        return False
+    if isinstance(session_grants, dict):
+        granted = session_grants.get(str(thread_id or ''))
+        if granted is None:
+            return False
+    else:
+        granted = session_grants
+    if isinstance(granted, (str, bytes)):
+        return str(granted) == rule_key
+    try:
+        return rule_key in granted
+    except TypeError:
+        return False
+
+
+def _managed_result(
+    *,
+    decision: str,
+    requires_approval: bool,
+    risk_level: str,
+    level: str,
+    reason: str,
+    allow_session_grant: bool = False,
+    session_rule_key: str = '',
+    safety_detail: dict | None = None,
+    diff_summary: dict | None = None,
+    granted_by_session: bool = False,
+) -> dict:
+    """构造 evaluate_managed_auto 的统一返回字典。"""
+    return {
+        'decision': decision,
+        'requires_approval': bool(requires_approval),
+        'risk_level': risk_level,
+        'level': level,
+        'reason': reason,
+        'allow_session_grant': bool(allow_session_grant),
+        'session_rule_key': session_rule_key,
+        'safety_detail': safety_detail if isinstance(safety_detail, dict) else {},
+        'diff_summary': diff_summary if isinstance(diff_summary, dict) else {},
+        'granted_by_session': bool(granted_by_session),
+    }
+
+
+def evaluate_managed_auto(
+    action_type: str,
+    payload: dict | None,
+    workspace_root: str | None,
+    thread_id: str | None = None,
+    *,
+    session_grants: Any = None,
+) -> dict:
+    """托管 Auto 模式统一动作策略：安全操作直接放行，其余挂起审批。
+
+    返回统一字典：
+    {decision, requires_approval, risk_level, level, reason,
+     allow_session_grant, session_rule_key, safety_detail, diff_summary,
+     granted_by_session}
+    """
+    safe_payload = payload if isinstance(payload, dict) else {}
+    diff_summary = _sanitize_for_diff(safe_payload)
+
+    if not isinstance(payload, dict):
+        return _managed_result(
+            decision='require_approval', requires_approval=True,
+            risk_level='high', level='unsafe',
+            reason='payload 非法或缺失，Fail-Closed 挂起审批',
+            safety_detail={'parse_uncertain': True}, diff_summary={},
+        )
+
+    if action_type not in VALID_ACTION_TYPES:
+        return _managed_result(
+            decision='require_approval', requires_approval=True,
+            risk_level='critical', level='unsafe',
+            reason=f'未知动作类型 {action_type!r}，按最保守策略挂起审批',
+            safety_detail={'valid': False}, diff_summary=diff_summary,
+        )
+
+    # 1) 文件写入：仅工作区内、非敏感路径可直接放行；其余挂起审批。
+    if action_type == 'file_write':
+        raw_path = _extract_path(payload)
+        if not raw_path:
+            return _managed_result(
+                decision='require_approval', requires_approval=True,
+                risk_level='high', level='unsafe',
+                reason='file_write 缺少目标路径，Fail-Closed 挂起审批',
+                safety_detail={'parse_uncertain': True},
+                diff_summary=diff_summary,
+            )
+        resolved, abs_path = _normalize_path(raw_path, workspace_root)
+        inside = _is_path_inside(resolved, workspace_root)
+        sensitive = _path_sensitive_reason(resolved, raw_path)
+        detail = {
+            'path': resolved or abs_path,
+            'in_workspace': inside,
+            'sensitive': sensitive,
+        }
+        if inside and not sensitive:
+            return _managed_result(
+                decision='allow', requires_approval=False,
+                risk_level='low', level='safe',
+                reason='工作区内普通文件写入，直接放行',
+                safety_detail=detail, diff_summary=diff_summary,
+            )
+        # 敏感文件（.env/凭据/.git/系统目录）禁止生成会话授权规则；
+        # 普通越界写入可按路径规则授予本会话白名单。
+        if sensitive:
+            return _managed_result(
+                decision='require_approval', requires_approval=True,
+                risk_level='high', level='risky',
+                reason=f'写入敏感路径需审批：{sensitive}',
+                allow_session_grant=False,
+                safety_detail=detail, diff_summary=diff_summary,
+            )
+        rule_key = f'file_write:{resolved or abs_path}'
+        if _session_grants_contains(session_grants, thread_id, rule_key):
+            return _managed_result(
+                decision='allow', requires_approval=False,
+                risk_level='high', level='risky',
+                reason='命中本会话白名单，放行工作区外普通写入',
+                allow_session_grant=True, session_rule_key=rule_key,
+                safety_detail=detail, diff_summary=diff_summary,
+                granted_by_session=True,
+            )
+        return _managed_result(
+            decision='require_approval', requires_approval=True,
+            risk_level='high', level='risky',
+            reason='工作区外路径写入，挂起审批',
+            allow_session_grant=True, session_rule_key=rule_key,
+            safety_detail=detail, diff_summary=diff_summary,
+        )
+
+    # 2) 文件删除：一律 destructive 挂起审批，禁止会话授权。
+    if action_type == 'file_delete':
+        raw_path = _extract_path(payload)
+        resolved, abs_path = _normalize_path(raw_path, workspace_root) if raw_path else ('', '')
+        detail = {
+            'path': resolved or abs_path, 'in_workspace': _is_path_inside(resolved, workspace_root),
+            'sensitive': _path_sensitive_reason(resolved, raw_path) if resolved else '',
+        }
+        return _managed_result(
+            decision='require_approval', requires_approval=True,
+            risk_level='critical', level='destructive',
+            reason='file_delete 删除文件属于破坏性操作，必须人工审批',
+            allow_session_grant=False, safety_detail=detail,
+            diff_summary=diff_summary,
+        )
+
+    # 3) shell 命令：交给 Fail-Closed 词法分析器。
+    if action_type == 'shell_exec':
+        command = _extract_command(payload)
+        if not command:
+            return _managed_result(
+                decision='require_approval', requires_approval=True,
+                risk_level='high', level='unsafe',
+                reason='shell_exec 缺少命令行，Fail-Closed 挂起审批',
+                safety_detail={'parse_uncertain': True},
+                diff_summary=diff_summary,
+            )
+        safety = analyze_command(command, workspace_root)
+        detail = safety.to_dict()
+        if safety.level == 'safe':
+            return _managed_result(
+                decision='allow', requires_approval=False,
+                risk_level=safety.risk_level, level=safety.level,
+                reason=safety.reason, allow_session_grant=safety.allow_session_grant,
+                session_rule_key=safety.rule_key,
+                safety_detail=detail, diff_summary=diff_summary,
+            )
+        # 仅非 destructive 且 allow_session_grant=True 才可基于会话白名单放行。
+        grantable = (
+            safety.level not in ('destructive', 'unsafe')
+            and safety.allow_session_grant
+            and not safety.parse_uncertain
+        )
+        rule_key = safety.rule_key if grantable else ''
+        if grantable and _session_grants_contains(session_grants, thread_id, rule_key):
+            return _managed_result(
+                decision='allow', requires_approval=False,
+                risk_level=safety.risk_level, level=safety.level,
+                reason=f'命中本会话白名单（{rule_key}），放行 {safety.level} 命令',
+                allow_session_grant=True, session_rule_key=rule_key,
+                safety_detail=detail, diff_summary=diff_summary,
+                granted_by_session=True,
+            )
+        return _managed_result(
+            decision='require_approval', requires_approval=True,
+            risk_level=safety.risk_level if safety.risk_level in VALID_RISK_LEVELS else 'high',
+            level=safety.level or 'unsafe', reason=safety.reason,
+            allow_session_grant=bool(grantable), session_rule_key=rule_key,
+            safety_detail=detail, diff_summary=diff_summary,
+        )
+
+    # 4) MCP 工具：只读工具放行，写入/执行/未知工具挂起审批。
+    if action_type == 'mcp_tool':
+        tool_name, desc = _extract_mcp_tool(payload)
+        tokens = set(re.findall(r'[a-z0-9]+', (tool_name + ' ' + desc).lower()))
+        detail = {'tool': tool_name, 'readonly_tokens': sorted(tokens)}
+        if not tool_name and not desc:
+            return _managed_result(
+                decision='require_approval', requires_approval=True,
+                risk_level='high', level='unsafe',
+                reason='mcp_tool 缺少工具名，Fail-Closed 挂起审批',
+                safety_detail=detail, diff_summary=diff_summary,
+            )
+        risky_hit = sorted(tokens & set(_MCP_WRITE_OR_EXEC_TOKENS))
+        explicit_readonly = payload.get('read_only') is True or payload.get('readonly') is True
+        readonly_hit = sorted(tokens & set(_MCP_READONLY_TOKENS))
+        explicit_risk = str(payload.get('risk_level') or '').strip().lower()
+        # 显式声明 high/critical 风险必须强制审批，绝不允许被 read_only=True 覆盖放行。
+        if explicit_risk in ('critical', 'high'):
+            detail['explicit_risk'] = explicit_risk
+            return _managed_result(
+                decision='require_approval', requires_approval=True,
+                risk_level=explicit_risk,
+                level='destructive' if explicit_risk == 'critical' else 'risky',
+                reason=f'MCP 工具显式声明风险等级 {explicit_risk}，强制挂起审批',
+                allow_session_grant=explicit_risk == 'high',
+                session_rule_key=f'mcp:{tool_name or desc}' if explicit_risk == 'high' else '',
+                safety_detail=detail, diff_summary=diff_summary,
+            )
+        if not risky_hit and (explicit_readonly or readonly_hit):
+            return _managed_result(
+                decision='allow', requires_approval=False,
+                risk_level='low', level='safe',
+                reason=f'MCP 只读工具直接放行：{tool_name or desc}',
+                safety_detail=detail, diff_summary=diff_summary,
+            )
+        rule_key = f'mcp:{tool_name or desc}'
+        if _session_grants_contains(session_grants, thread_id, rule_key):
+            return _managed_result(
+                decision='allow', requires_approval=False,
+                risk_level='high', level='risky',
+                reason=f'命中本会话白名单（{rule_key}），放行 MCP 工具',
+                allow_session_grant=True, session_rule_key=rule_key,
+                safety_detail=detail, diff_summary=diff_summary,
+                granted_by_session=True,
+            )
+        return _managed_result(
+            decision='require_approval', requires_approval=True,
+            risk_level='high', level='risky',
+            reason=f'MCP 非只读/高危工具需审批：{tool_name or "未知工具"}',
+            allow_session_grant=True, session_rule_key=rule_key,
+            safety_detail=detail, diff_summary=diff_summary,
+        )
+
+    # 5) 其他已有动作类型保持原有策略评估语义，托管 Auto 下挂起审批。
+    policy = evaluate_action_policy(action_type, safe_payload)
+    return _managed_result(
+        decision='require_approval', requires_approval=True,
+        risk_level=policy['risk_level'], level='risky',
+        reason=policy['reason'],
+        safety_detail=policy, diff_summary=diff_summary,
+    )
+
+
 class ActionGateManager:
     """动作审批闸门管理器：审批单创建 / 批准 / 拒绝 / 受控执行。"""
 
@@ -230,6 +637,10 @@ class ActionGateManager:
             self.register_execution_result_callback(on_execution_result)
         # 进程内锁：保证“原子决策 + 防重放检查 + 执行”序列串行化。
         self._lock = threading.RLock()
+        # 进程内会话白名单：thread_id -> set(rule_key)，线程结束由 clear 清理。
+        self._session_grants: dict[str, set[str]] = {}
+        # 挂起等待审批的等待者：ref(code/id) -> waiter 列表。
+        self._waiters: dict[str, list[dict]] = {}
 
     # ------------------------------------------------------------------
     # 基础设施
@@ -262,6 +673,251 @@ class ActionGateManager:
             )
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # 托管 Auto：本会话白名单（按 thread_id 隔离，进程内线程安全）
+    # ------------------------------------------------------------------
+    def grant_session_rule(self, thread_id: str, rule_key: str) -> bool:
+        """为指定 thread 写入一条“本会话总是允许”规则。"""
+        tid = str(thread_id or '').strip()
+        key = str(rule_key or '').strip()
+        if not tid or not key:
+            return False
+        with self._lock:
+            self._session_grants.setdefault(tid, set()).add(key)
+        return True
+
+    def has_session_grant(self, thread_id: str, rule_key: str) -> bool:
+        """查询指定 thread 是否已拥有某条会话白名单规则。"""
+        tid = str(thread_id or '').strip()
+        key = str(rule_key or '').strip()
+        if not tid or not key:
+            return False
+        with self._lock:
+            return key in self._session_grants.get(tid, set())
+
+    def clear_session_grants(self, thread_id: str) -> None:
+        """清理指定 thread 的全部进程内会话白名单。"""
+        tid = str(thread_id or '').strip()
+        if not tid:
+            return
+        with self._lock:
+            self._session_grants.pop(tid, None)
+
+    def get_session_grants(self, thread_id: str) -> set[str]:
+        """返回指定 thread 当前会话白名单副本，供 evaluate_managed_auto 使用。"""
+        tid = str(thread_id or '').strip()
+        if not tid:
+            return set()
+        with self._lock:
+            return set(self._session_grants.get(tid, set()))
+
+    def _maybe_grant_session_from_record(self, record: dict) -> bool:
+        """根据审批记录 payload 决定是否写入会话白名单。
+
+        仅当 payload.allow_session_grant is True 且 risk_level != 'critical'
+        （非 destructive）且携带非空 session_rule_key 时允许写入。
+        """
+        if not isinstance(record, dict):
+            return False
+        risk_level = str(record.get('risk_level') or '').lower()
+        if risk_level == 'critical':
+            return False
+        payload = record.get('payload')
+        if not isinstance(payload, dict):
+            return False
+        if payload.get('allow_session_grant') is not True:
+            return False
+        detail = payload.get('safety_detail')
+        if isinstance(detail, dict) and str(detail.get('level') or '') in (
+                'destructive', 'unsafe'):
+            return False
+        rule_key = str(payload.get('session_rule_key') or '').strip()
+        thread_id = str(record.get('thread_id') or '').strip()
+        if not rule_key or not thread_id:
+            return False
+        return self.grant_session_rule(thread_id, rule_key)
+
+    # ------------------------------------------------------------------
+    # 托管 Auto：挂起等待审批桥接（同步 Event / 异步 Future，零轮询）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _ref_keys(ref: Any, record: dict | None = None) -> list[str]:
+        """收集审批单的 id/code/short_code 引用键，用于匹配等待者。"""
+        keys: list[str] = []
+        if isinstance(ref, dict):
+            record = record or ref
+            ref = ref.get('id') or ref.get('code') or ref.get('short_code') or ''
+        if ref:
+            keys.append(str(ref))
+        if isinstance(record, dict):
+            for field in ('id', 'code', 'short_code'):
+                value = record.get(field)
+                if value:
+                    keys.append(str(value))
+        # 去重保序。
+        seen: set[str] = set()
+        out: list[str] = []
+        for key in keys:
+            if key and key not in seen:
+                seen.add(key)
+                out.append(key)
+        return out
+
+    def _register_waiter(self, keys: list[str], waiter: dict) -> None:
+        with self._lock:
+            for key in keys:
+                self._waiters.setdefault(key, []).append(waiter)
+
+    def _unregister_waiter(self, keys: list[str], waiter: dict) -> None:
+        with self._lock:
+            for key in keys:
+                entries = self._waiters.get(key)
+                if not entries:
+                    continue
+                self._waiters[key] = [w for w in entries if w is not waiter]
+                if not self._waiters[key]:
+                    self._waiters.pop(key, None)
+
+    def resolve_waiters(self, id_or_code: Any, result: dict) -> int:
+        """即时唤醒等待指定审批单的所有同步/异步等待者，返回唤醒数量。"""
+        if not isinstance(result, dict):
+            result = {'ok': False, 'status': 'unknown', 'approval': None}
+        keys = self._ref_keys(id_or_code)
+        woke: list[dict] = []
+        with self._lock:
+            for key in keys:
+                entries = self._waiters.pop(key, [])
+                for waiter in entries:
+                    if waiter.get('resolved'):
+                        continue
+                    waiter['resolved'] = True
+                    waiter['result'] = dict(result)
+                    woke.append(waiter)
+        for waiter in woke:
+            waiter['event'].set()
+            loop = waiter.get('loop')
+            future = waiter.get('future')
+            if loop is not None and future is not None:
+                def _set_future(fut=future, res=dict(result)):
+                    if not fut.done():
+                        fut.set_result(res)
+                try:
+                    loop.call_soon_threadsafe(_set_future)
+                except RuntimeError:
+                    pass
+        return len(woke)
+
+    @staticmethod
+    def _decision_result_from_record(record: dict, *,
+                                     raw_result: dict | None = None) -> dict:
+        """把审批单现状归一化为等待返回结构（兼容 approved/executed 等）。"""
+        status = str(record.get('status') or '')
+        approved = status in ('approved', 'executed', 'succeeded') or bool(
+            record.get('executed_at'))
+        rejected = status == 'rejected'
+        expired = status == 'expired'
+        out = {
+            'ok': approved or rejected,
+            'approved': approved,
+            'rejected': rejected,
+            'timed_out': expired,
+            'decision': 'approved' if approved else ('rejected' if rejected else status),
+            'status': status,
+            'approval': dict(record),
+            'result': raw_result,
+        }
+        return out
+
+    def _wait_registration_keys(self, id_or_code: Any) -> tuple[list[str], dict | None]:
+        """查询当前审批单并返回等待注册键与记录（不存在时记录为 None）。"""
+        record = self._resolve_for_ownership(str(id_or_code))
+        keys = self._ref_keys(id_or_code, record)
+        return keys, record
+
+    def wait_for_approval(
+        self,
+        id_or_code: str,
+        *,
+        timeout: float | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict:
+        """同步阻塞等待审批结果；approve/reject 调用时通过 Event 即时唤醒。"""
+        wait_timeout = timeout_sec if timeout_sec is not None else (
+            timeout if timeout is not None else 300.0)
+        waiter = {
+            'event': threading.Event(), 'loop': None, 'future': None,
+            'result': None, 'resolved': False,
+        }
+        with self._lock:
+            keys, record = self._wait_registration_keys(id_or_code)
+            if not isinstance(record, dict):
+                return {'ok': False, 'approved': False, 'rejected': False,
+                        'timed_out': False, 'decision': 'not_found',
+                        'status': 'not_found', 'approval': None, 'result': None,
+                        'error': f'审批单不存在：{id_or_code}'}
+            status = str(record.get('status') or '')
+            if status != 'pending':
+                return self._decision_result_from_record(record)
+            for key in keys:
+                self._waiters.setdefault(key, []).append(waiter)
+        signaled = waiter['event'].wait(wait_timeout)
+        if signaled and waiter.get('result') is not None:
+            return waiter['result']
+        self._unregister_waiter(keys, waiter)
+        if waiter.get('resolved') and waiter.get('result') is not None:
+            return waiter['result']
+        # 超时后再读一次库，避免极窄竞态下错过刚完成的决策。
+        record = self._resolve_for_ownership(str(id_or_code))
+        if isinstance(record, dict) and str(record.get('status') or '') != 'pending':
+            return self._decision_result_from_record(record)
+        return {'ok': False, 'approved': False, 'rejected': False,
+                'timed_out': True, 'decision': 'timeout', 'status': 'timeout',
+                'approval': record if isinstance(record, dict) else None,
+                'result': None}
+
+    async def async_wait_for_approval(
+        self,
+        id_or_code: str,
+        *,
+        timeout: float | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict:
+        """异步挂起等待审批结果；approve/reject 通过 Future 即时唤醒。"""
+        wait_timeout = timeout_sec if timeout_sec is not None else (
+            timeout if timeout is not None else 300.0)
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        waiter = {
+            'event': threading.Event(), 'loop': loop, 'future': future,
+            'result': None, 'resolved': False,
+        }
+        with self._lock:
+            keys, record = self._wait_registration_keys(id_or_code)
+            if not isinstance(record, dict):
+                return {'ok': False, 'approved': False, 'rejected': False,
+                        'timed_out': False, 'decision': 'not_found',
+                        'status': 'not_found', 'approval': None, 'result': None,
+                        'error': f'审批单不存在：{id_or_code}'}
+            status = str(record.get('status') or '')
+            if status != 'pending':
+                return self._decision_result_from_record(record)
+            for key in keys:
+                self._waiters.setdefault(key, []).append(waiter)
+        try:
+            return await asyncio.wait_for(future, timeout=wait_timeout)
+        except asyncio.TimeoutError:
+            self._unregister_waiter(keys, waiter)
+            record = self._resolve_for_ownership(str(id_or_code))
+            if isinstance(record, dict) and str(record.get('status') or '') != 'pending':
+                return self._decision_result_from_record(record)
+            return {'ok': False, 'approved': False, 'rejected': False,
+                    'timed_out': True, 'decision': 'timeout', 'status': 'timeout',
+                    'approval': record if isinstance(record, dict) else None,
+                    'result': None}
+
+    # 兼容别名：英文语序更贴近调用方习惯。
+    wait_for_approval_async = async_wait_for_approval
 
     def register_executor(self, action_type: str, fn: Callable[[dict], Any]) -> None:
         """注册批准后的受控执行器；执行器只在对应动作被批准后调用。"""
@@ -443,12 +1099,15 @@ class ActionGateManager:
         expected_thread_id: str | None = None,
         allowed_thread_ids: Any = None,
         actor_id: str | None = None,
+        grant_session: bool = False,
     ) -> dict:
         """批准审批单；execute=True 且已注册执行器时立即受控执行。
 
         防重放：先 expire_stale_action_approvals 清理过期单，再经
         db.decide_action_approval 原子决策；非本次变更（已被决定/过期）
         返回 already_decided=True，绝不二次触发执行器。
+        grant_session=True 且 payload.allow_session_grant=True 且非 critical 时，
+        将 session_rule_key 写入对应 thread_id 的进程内会话白名单。
         """
         with self._lock:
             ownership_error = self._ownership_error(
@@ -473,8 +1132,15 @@ class ActionGateManager:
             self._broadcast({'type': 'action_approval_update', 'approval': record})
             if not decision['changed']:
                 # 幂等防重放：该单已在先前被批准/拒绝/过期，直接返回现状。
-                return {'ok': True, 'already_decided': True, 'executed': False,
-                        'status': record.get('status'), 'approval': record}
+                result = {'ok': True, 'already_decided': True, 'executed': False,
+                          'status': record.get('status'), 'approval': record}
+                wait_result = self._decision_result_from_record(record, raw_result=result)
+                self.resolve_waiters(id_or_code, wait_result)
+                self.resolve_waiters(record, wait_result)
+                return result
+            # 本次决策成功：按需写入本会话白名单（destructive 永不可入白名单）。
+            if grant_session:
+                self._maybe_grant_session_from_record(record)
             # 本次决策成功：若要求执行且执行器已注册，则受控执行。
             if execute:
                 record = self._execute_approval(record)
@@ -483,6 +1149,10 @@ class ActionGateManager:
                       'executed': executed, 'status': record.get('status'), 'approval': record}
             if not executed and record.get('status') == 'failed':
                 result['error'] = str(record.get('result_summary') or '动作执行失败')
+            wait_result = self._decision_result_from_record(record, raw_result=result)
+            wait_result['ok'] = bool(result.get('ok', True))
+            self.resolve_waiters(id_or_code, wait_result)
+            self.resolve_waiters(record, wait_result)
             return result
 
     def reject(self, id_or_code: str, *, channel: str = 'web', note: str = '',
@@ -509,8 +1179,12 @@ class ActionGateManager:
                         'already_decided': False, 'approval': None}
             record = decision['approval']
             self._broadcast({'type': 'action_approval_update', 'approval': record})
-            return {'ok': True, 'already_decided': not decision['changed'],
-                    'status': record.get('status'), 'approval': record}
+            result = {'ok': True, 'already_decided': not decision['changed'],
+                      'status': record.get('status'), 'approval': record}
+            wait_result = self._decision_result_from_record(record, raw_result=result)
+            self.resolve_waiters(id_or_code, wait_result)
+            self.resolve_waiters(record, wait_result)
+            return result
 
     # ------------------------------------------------------------------
     # 受控执行

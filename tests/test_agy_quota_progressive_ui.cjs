@@ -74,14 +74,14 @@ function testApiFetchTimeout() {
       method: 'POST',
       silent: true,
       timeoutMs: 22000,
-      timeoutMessage: '反重力配额查询超时，请稍后重试',
+      timeoutMessage: 'Antigravity 配额查询超时，请稍后重试',
     }).catch(error => error);
     assert.equal(requestSignal.aborted, false);
     assert.equal(harness.timers.size, 1);
     assert.equal([...harness.timers.values()][0].ms, 22000);
     [...harness.timers.values()][0].fn();
     const error = await pending;
-    assert.equal(error.message, '反重力配额查询超时，请稍后重试');
+    assert.equal(error.message, 'Antigravity 配额查询超时，请稍后重试');
     assert.equal(error.code, 'TIMEOUT');
     assert.equal(requestSignal.aborted, true);
     assert.equal(harness.timers.size, 0);
@@ -253,6 +253,7 @@ function usageHarness({apiFetch, fallback} = {}) {
     let agyQuery = null;
     let agyRevision = 0;
     let usageIdentity = 1;
+    let usageAnalyticsSeq = 0;
     let accountQuotaRevision = 0;
     let usageLoad = null;
     let usageSummaryCheckedAt = 0;
@@ -299,12 +300,12 @@ async function testProgressiveAccounts() {
   assert.deepEqual(calls.map(call => call.url), [
     '/api/usage/agy/quota-query',
     '/api/usage/agy/quota-query',
-    '/api/usage/summary?days=7&force_quota=true',
+    '/api/usage/summary?days=7&force_quota=true&quotas_only=1&stream_multi=1',
   ]);
   assert.deepEqual(calls.slice(0, 2).map(call => JSON.parse(call.opts.body).account), ['fast', 'slow']);
   assert.equal(calls[0].opts.method, 'POST');
   assert.equal(calls[0].opts.timeoutMs, 22000);
-  assert.equal(calls[0].opts.timeoutMessage, '反重力配额查询超时，请稍后重试');
+  assert.equal(calls[0].opts.timeoutMessage, 'Antigravity 配额查询超时，请稍后重试');
   assert.equal(harness.api.isEngineQuotaQuerying('agy', 'fast'), true);
   assert.equal(harness.api.isEngineQuotaQuerying('agy', 'slow'), true);
 
@@ -342,14 +343,14 @@ async function testProgressiveAccounts() {
   assert.equal(await refresh, true);
   assert.equal(harness.context.state.usageCache.quotas[0].accounts_quotas[0].plan, '快号最新');
 
-  const timeoutError = new Error('反重力配额查询超时，请稍后重试');
+  const timeoutError = new Error('Antigravity 配额查询超时，请稍后重试');
   timeoutError.code = 'TIMEOUT';
   accountRequests.get('slow').reject(timeoutError);
   await new Promise(resolve => setImmediate(resolve));
   const accounts = harness.context.state.accountQuotas.agy.accounts;
   assert.equal(accounts[0].plan, '快号最新');
   assert.equal(accounts[0].error, undefined);
-  assert.equal(accounts[1].error, '反重力配额查询超时，请稍后重试');
+  assert.equal(accounts[1].error, 'Antigravity 配额查询超时，请稍后重试');
   assert.equal(accounts[1].stale, true);
   assert.equal(harness.context.state.usageCache.quotas[0].accounts_quotas[0].plan, '快号最新');
   assert.equal(harness.api.engineQuotaQueryFlights.size, 0);
@@ -406,7 +407,7 @@ async function testOtherEngineTimeout() {
   await testProgressiveAccounts();
   await testFallbackWithoutAccountIds();
   await testOtherEngineTimeout();
-  console.log('AGY 渐进刷新与请求超时测试通过');
+  console.log('Antigravity 渐进刷新与请求超时测试通过');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

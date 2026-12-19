@@ -35,9 +35,17 @@ def test_edit_checkpoint(tmp_path, monkeypatch, case):
     runner = ThreadRunManager(db, router)
     monkeypatch.setattr(runner, '_run_turn_task', AsyncMock())
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
+                    headers={'X-Real-IP': '100.127.255.255'}) as client:
         sent = client.post('/api/threads/new/send', json=dict(text='old', workspace_dir=str(work), engine='droid')).json()
         tid, mid = sent['thread']['id'], sent['user_message']['id']
+        is_git = case != 'non_git'
+        assert sent['thread']['workspace_is_git'] is is_git
+        url = f'/api/threads/{tid}'
+        assert client.get(url).json()['thread']['workspace_is_git'] is is_git
+        assert any(thread['id'] == tid and thread['workspace_is_git'] is is_git
+                   for thread in client.get('/api/threads').json()['threads'])
+        assert any(thread['id'] == tid and thread['workspace_is_git'] is is_git
+                   for thread in client.get('/api/bootstrap').json()['threads'])
         if case == 'missing':
             with db._connect() as conn:
                 conn.execute('DELETE FROM message_checkpoints WHERE message_id=?', (mid,))
@@ -54,6 +62,7 @@ def test_edit_checkpoint(tmp_path, monkeypatch, case):
         replay = client.post(f'{url}/messages/{mid}/edit', json=dict(content='edited', **params))
         assert replay.status_code == 200, replay.text
         data = replay.json()
+        assert data['thread']['workspace_is_git'] is is_git
         assert data['workspace_restored'] == (case == 'restore')
         assert data['restored_files'] == (['file'] if case == 'restore' else [])
         assert data['restore_note'] and data['user_message']['content'] == 'edited'

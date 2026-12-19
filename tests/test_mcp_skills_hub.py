@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import tomllib
 from pathlib import Path
 
@@ -421,6 +422,184 @@ def test_three_layer_skills_save_and_delete(tmp_path, home):
     assert hub.delete_custom_skill("new-skill", home, app_root) is False
 
 
+def test_workspace_skill_symlink_escapes_are_ignored(tmp_path, home):
+    app_root = tmp_path / "app"
+    workspace = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    _write_skill(app_root / "skills/builtin/alpha/SKILL.md", "内置", "内置", "内置正文。")
+    _write_skill(home / ".agents/skills/custom-one/SKILL.md", "自定义", "自定义", "自定义正文。")
+    legal_dir = workspace / ".agents/skills/legal"
+    _write_skill(legal_dir / "SKILL.md", "合法", "工作区", "合法工作区正文。")
+    _write_skill(outside / "skill/SKILL.md", "越界目录", "不应读取", "outside-directory-marker")
+    _write_skill(outside / "outside.md", "越界文件", "不应读取", "outside-file-marker")
+    (outside / "meta.json").write_text(
+        json.dumps({"source": "outside-metadata-marker"}), encoding="utf-8",
+    )
+
+    # 工作区下层目录、技能目录和 SKILL.md 的软链都不能读出工作区边界。
+    lower = outside / "lower"
+    _write_skill(lower / "skills/lower-link/SKILL.md", "下层越界", "不应读取", "outside-lower-marker")
+    (workspace / ".claude").symlink_to(lower, target_is_directory=True)
+    codex_skills = workspace / ".codex/skills"
+    codex_skills.mkdir(parents=True)
+    (codex_skills / "dir-link").symlink_to(outside / "skill", target_is_directory=True)
+    gemini_skill = workspace / ".gemini/skills/file-link"
+    gemini_skill.mkdir(parents=True)
+    (gemini_skill / "SKILL.md").symlink_to(outside / "outside.md")
+
+    # 可选元数据被拒绝时不影响合法技能，但绝不返回外部元数据。
+    meta_skill = workspace / ".agents/skills/meta-link"
+    _write_skill(meta_skill / "SKILL.md", "元数据软链", "工作区", "元数据技能正文。")
+    (meta_skill / ".tailai-skill.json").symlink_to(outside / "meta.json")
+    (legal_dir / "outside.txt").symlink_to(outside / "outside.md")
+    (legal_dir / "outside-dir").symlink_to(outside / "skill", target_is_directory=True)
+
+    # 断链与互环必须按单项拒绝处理，不能拖垮整个列表。
+    (workspace / ".agents/skills/broken").symlink_to(outside / "missing", target_is_directory=True)
+    (workspace / ".agents/skills/cycle-a").symlink_to("cycle-b", target_is_directory=True)
+    (workspace / ".agents/skills/cycle-b").symlink_to("cycle-a", target_is_directory=True)
+
+    items = hub.list_skills(workspace, home, app_root)
+    by_slug = {item["slug"]: item for item in items}
+    assert {"alpha", "custom-one", "legal", "meta-link"} <= set(by_slug)
+    assert not {"lower-link", "dir-link", "file-link", "broken", "cycle-a", "cycle-b"} & set(by_slug)
+    assert by_slug["meta-link"]["installed_from"] == {}
+    assert "outside-" not in json.dumps(items, ensure_ascii=False)
+
+    detail = hub.get_skill_detail("legal", layer="workspace", workspace_dir=workspace, home_dir=home, app_root=app_root)
+    assert detail["body"].strip() == "合法工作区正文。"
+    assert detail["files"] == ["SKILL.md"]
+    assert hub.get_skill_detail("dir-link", layer="workspace", workspace_dir=workspace, home_dir=home, app_root=app_root) is None
+    assert hub.get_skill_detail("file-link", layer="workspace", workspace_dir=workspace, home_dir=home, app_root=app_root) is None
+
+
+def test_get_skill_detail_rechecks_skill_file_symlink(tmp_path, home, monkeypatch):
+    app_root = tmp_path / "app"
+    workspace = tmp_path / "ws"
+    outside = tmp_path / "outside.md"
+    _write_skill(workspace / ".agents/skills/swapped/SKILL.md", "临时替换", "工作区", "原正文。")
+    _write_skill(outside, "外部", "不应读取", "outside-detail-marker")
+    original_list_skills = hub.list_skills
+
+    def swap_after_listing(*args, **kwargs):
+        items = original_list_skills(*args, **kwargs)
+        md_path = workspace / ".agents/skills/swapped/SKILL.md"
+        md_path.unlink()
+        md_path.symlink_to(outside)
+        return items
+
+    monkeypatch.setattr(hub, "list_skills", swap_after_listing)
+    detail = hub.get_skill_detail(
+        "swapped", layer="workspace", workspace_dir=workspace, home_dir=home, app_root=app_root,
+    )
+    assert detail is None
+    assert "outside-detail-marker" not in json.dumps(detail, ensure_ascii=False)
+
+
+def test_save_custom_skill_rejects_symlinks_before_read_or_write(tmp_path, home):
+    outside = tmp_path / "outside"
+    _write_skill(outside / "SKILL.md", "外部", "不应改写", "outside-save-marker")
+    outside_meta = tmp_path / "outside-meta.json"
+    outside_meta.write_text(json.dumps({"source": "outside-save-meta-marker"}), encoding="utf-8")
+    custom_root = home / ".agents/skills"
+    custom_root.mkdir(parents=True)
+
+    # 技能目录软链：必须在读取既有正文前拒绝。
+    (custom_root / "dir-link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError):
+        hub.save_custom_skill("dir-link", "新", "描述", "新正文。", home_dir=home, sync_cli_links=False)
+    assert "outside-save-marker" in (outside / "SKILL.md").read_text(encoding="utf-8")
+
+    # 正文软链：不能读取或改写外部目标。
+    file_skill = custom_root / "file-link"
+    file_skill.mkdir()
+    (file_skill / "SKILL.md").symlink_to(outside / "SKILL.md")
+    with pytest.raises(ValueError):
+        hub.save_custom_skill("file-link", "新", "描述", "新正文。", home_dir=home, sync_cli_links=False)
+    assert "outside-save-marker" in (outside / "SKILL.md").read_text(encoding="utf-8")
+
+    # 元数据软链：写正文前就应拒绝，避免只完成一半更新。
+    meta_skill = custom_root / "meta-link"
+    _write_skill(meta_skill / "SKILL.md", "旧", "旧描述", "旧正文。")
+    before = (meta_skill / "SKILL.md").read_text(encoding="utf-8")
+    (meta_skill / ".tailai-skill.json").symlink_to(outside_meta)
+    with pytest.raises(ValueError):
+        hub.save_custom_skill(
+            "meta-link", "新", "新描述", "新正文。", home_dir=home,
+            sync_cli_links=False, meta={"version": "new"},
+        )
+    assert (meta_skill / "SKILL.md").read_text(encoding="utf-8") == before
+    assert json.loads(outside_meta.read_text(encoding="utf-8")) == {"source": "outside-save-meta-marker"}
+
+
+def test_safe_skill_access_keeps_cli_sync_links_compatible(tmp_path, home):
+    app_root = tmp_path / "app"
+    saved = hub.save_custom_skill("safe-link", "同步", "描述", "同步正文。", home_dir=home)
+    source = Path(saved["path"]).parent
+    item = next(item for item in hub.list_skills(home_dir=home, app_root=app_root) if item["slug"] == "safe-link")
+    assert set(item["synced_targets"]) == set(hub.SKILL_SYNC_TARGETS)
+    detail = hub.get_skill_detail("safe-link", layer="custom", home_dir=home, app_root=app_root)
+    assert detail["body"].strip() == "同步正文。"
+    for directories in hub._skill_target_dirs(home).values():
+        for directory in directories:
+            link = directory / "safe-link"
+            assert link.is_symlink() and link.resolve() == source.resolve()
+
+
+def test_save_custom_skill_file_modes_are_safe_and_existing_modes_unchanged(tmp_path, home):
+    saved = hub.save_custom_skill(
+        "mode-safe", "权限", "描述", "正文。", home_dir=home,
+        sync_cli_links=False, meta={"version": "1"},
+    )
+    md_path = Path(saved["path"])
+    meta_path = md_path.parent / ".tailai-skill.json"
+    assert stat.S_IMODE(md_path.stat().st_mode) & 0o111 == 0
+    assert stat.S_IMODE(meta_path.stat().st_mode) & 0o111 == 0
+
+    # 显式创建模式不能覆盖既有文件权限。
+    md_path.chmod(0o640)
+    meta_path.chmod(0o640)
+    hub.save_custom_skill(
+        "mode-safe", "权限", "描述", "更新正文。", home_dir=home,
+        sync_cli_links=False, meta={"version": "2"},
+    )
+    assert stat.S_IMODE(md_path.stat().st_mode) == 0o640
+    assert stat.S_IMODE(meta_path.stat().st_mode) == 0o640
+
+
+def test_list_skills_rejects_replaced_workspace_root_symlink(tmp_path, home):
+    app_root = tmp_path / "app"
+    workspace = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    _write_skill(workspace / ".agents/skills/before/SKILL.md", "原先", "工作区", "原先正文。")
+    _write_skill(outside / ".agents/skills/root-link/SKILL.md", "根软链", "不应读取", "outside-root-marker")
+    assert "before" in {item["slug"] for item in hub.list_skills(workspace, home, app_root)}
+
+    # 模拟授权后工作区根被替换：不得再次 resolve 成外部目录。
+    workspace.rename(tmp_path / "ws-real")
+    workspace.symlink_to(outside, target_is_directory=True)
+    items = hub.list_skills(workspace, home, app_root)
+    assert all(item["layer"] != "workspace" for item in items)
+    assert "outside-root-marker" not in json.dumps(items, ensure_ascii=False)
+    assert hub.get_skill_detail(
+        "root-link", layer="workspace", workspace_dir=workspace, home_dir=home, app_root=app_root,
+    ) is None
+
+
+def test_list_skills_keeps_trusted_home_and_app_root_aliases(tmp_path, home):
+    app_real = tmp_path / "app-real"
+    _write_skill(app_real / "skills/builtin/alias-builtin/SKILL.md", "内置别名", "内置", "内置正文。")
+    _write_skill(home / ".agents/skills/alias-custom/SKILL.md", "自定义别名", "自定义", "自定义正文。")
+    home_alias = tmp_path / "home-alias"
+    home_alias.symlink_to(home, target_is_directory=True)
+    app_alias = tmp_path / "app-alias"
+    app_alias.symlink_to(app_real, target_is_directory=True)
+
+    by_slug = {item["slug"]: item for item in hub.list_skills(home_dir=home_alias, app_root=app_alias)}
+    assert by_slug["alias-builtin"]["layer"] == "builtin"
+    assert by_slug["alias-custom"]["layer"] == "custom"
+
+
 # ---------------------------------------------------------------------------
 # 五、本机 Skills 发现与去重
 # ---------------------------------------------------------------------------
@@ -780,7 +959,7 @@ def test_dry_run_probe_is_opt_in_uses_four_seconds_and_never_follows_redirects(m
     "http://[::1]/mcp",
     "http://10.0.0.1/mcp",  # privacy-audit: ignore
     "http://169.254.169.254/mcp",
-    "http://100." + "64.0.1/mcp",
+    "http://100.64.0.1/mcp",  # privacy-audit: ignore
 ])
 def test_dry_run_probe_rejects_local_and_private_addresses(url, monkeypatch):
     def forbidden_opener(*args, **kwargs):

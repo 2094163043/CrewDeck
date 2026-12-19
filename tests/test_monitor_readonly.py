@@ -180,7 +180,7 @@ class TestMaskAndTruncate:
 
     def test_service_names_match_main_site(self):
         expected = {
-            'agy': 'AGY (Gemini)',
+            'agy': 'Antigravity',
             'codex': 'Codex',
             'claude': 'Claude',
             'kimi': 'Kimi Code',
@@ -472,7 +472,7 @@ def _rich_quota_inspector():
                          'reset_at_iso': '2026-12-12 00:00:00'},
                     ],
                     # 以下敏感字段绝不允许出现在快照响应中
-                    'token': 'sk-super-' + 'secret-token-value',
+                    'token': 'sk-REDACTED',
                     'api_key': 'ak-plain-secret-key',
                     'credentials': {'refresh_token': 'rt-secret'},
                     'gateways': [{'host': 'secret-gateway.internal'}],
@@ -620,7 +620,7 @@ class TestSnapshotContract:
         assert 'secret.user@company.com' not in str(data)
         assert quota['account_masked'] == 'se***@company.com'
         # 敏感值绝不透传
-        assert ('sk-super-' + 'secret-token-value') not in str(data)
+        assert 'sk-REDACTED' not in str(data)
         assert 'ak-plain-secret-key' not in str(data)
         assert 'rt-secret' not in str(data)
         assert 'secret-gateway.internal' not in str(data)
@@ -976,14 +976,14 @@ class TestMultiAccountPool:
         async def multi(engine):
             calls.append(engine)
             return [
-                {'account_label': 'AGY 主号', 'account': 'agy.main@example.com',
+                {'account_label': 'Antigravity 主号', 'account': 'agy.main@example.com',
                  'is_active': True, 'logged_in': True, 'windows': [_window('5 小时', 26)]},
                 {'account_label': 'agy.backup@example.com', 'is_active': False,
                  'logged_in': True, 'windows': [_window('5 小时', 14)]},
             ]
 
         data = _accounts_snapshot(tmp_path, [{
-            'engine': 'agy', 'name': 'AGY', 'logged_in': True, 'windows': [],
+            'engine': 'agy', 'name': 'Antigravity', 'logged_in': True, 'windows': [],
         }], multi_account_quotas_fn=multi)
         card = data['quotas'][0]
         assert calls == ['agy']
@@ -991,7 +991,7 @@ class TestMultiAccountPool:
         assert card['account_count'] == 2
         assert [item['primary_remaining_pct'] for item in card['accounts']] == [26, 14]
         assert card['accounts'][1]['label'] == 'ag***@example.com'
-        assert card['pool_summary'] == '活跃 AGY 主号 · 2 号池 · 均余 20%'
+        assert card['pool_summary'] == '活跃 Antigravity 主号 · 2 号池 · 均余 20%'
         assert 'agy.main@example.com' not in str(data)
         assert 'agy.backup@example.com' not in str(data)
 

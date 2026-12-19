@@ -10,7 +10,7 @@
   const qs = (selector, root) => (root || document).querySelector(selector);
   const qsa = (selector, root) => Array.from((root || document).querySelectorAll(selector));
   const ENGINE_IDS = ['agy', 'codex', 'pi'];
-  const ENGINE_LABELS = { agy: 'AGY', codex: 'Codex', pi: 'Pi' };
+  const ENGINE_LABELS = { agy: 'Antigravity', codex: 'Codex', pi: 'Pi' };
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -442,15 +442,15 @@
     dot.setAttribute('aria-hidden', 'true');
     const status = el('div', 'plugin-sync-status');
     status.append(
-      el('strong', 'plugin-sync-title', 'AGY 多账号'),
+      el('strong', 'plugin-sync-title', 'Antigravity 多账号'),
       el('span', 'plugin-sync-meta', `${accounts} 个账号 · ${inSync ? '已同步' : '待同步'}`)
     );
     if (missing) status.appendChild(el('span', 'plugin-sync-missing', `缺少映射 ${missing} 项`));
     if (syncResult) status.appendChild(el('span', 'plugin-sync-result', syncResult));
     const syncButton = btn('同步账号', inSync ? 'soft-btn is-sm' : 'soft-btn is-sm is-accent', async () => {
-      await runAction(syncButton, '同步中…', '正在同步 AGY 多账号…', async () => {
+      await runAction(syncButton, '同步中…', '正在同步 Antigravity 多账号…', async () => {
         const result = await post('/api/plugins/sync-accounts', { engine: 'agy' });
-        syncResult = stringValue(result.message || result.detail) || (result.ok === false ? '同步未完成' : 'AGY 多账号同步完成');
+        syncResult = stringValue(result.message || result.detail) || (result.ok === false ? '同步未完成' : 'Antigravity 多账号同步完成');
         await refreshPlugins(false);
         // 返回本次结果中的提示，避免把点击前已求值的默认文案传给 runAction。
         return { ...result, message: syncResult };
@@ -561,8 +561,8 @@
     const actions = el('div', 'plugin-install-actions');
     const validateButton = btn('校验', 'soft-btn', async () => {
       const value = installTarget.trim();
-      if (!value) return toast('请先填写 AGY 插件目标');
-      await runAction(validateButton, '校验中…', '正在校验 AGY 插件…', async () => {
+      if (!value) return toast('请先填写 Antigravity 插件目标');
+      await runAction(validateButton, '校验中…', '正在校验 Antigravity 插件…', async () => {
         validation = await post('/api/plugins/validate', { target: value, strict: false });
         renderValidation();
         return validation;
@@ -887,7 +887,7 @@
     // 根容器存在表示已在本页；首次打开没有快照，仍从顶部开始。
     const view = captureSheetView(body, Boolean(qs('.plugins-center', body)));
     body.innerHTML = '';
-    body.appendChild(makeBackBar('管理 AGY / Codex / Pi 原生插件，启用后可在对话中输入 / 直接调用'));
+    body.appendChild(makeBackBar('管理 Antigravity / Codex / Pi 原生插件，启用后可在对话中输入 / 直接调用'));
 
     if (loadError) {
       const error = el('div', 'plugin-load-error');
@@ -1049,7 +1049,7 @@
     ensurePluginLoadingStyles();
     const body = qs('#sheetBody');
     if (body) {
-      body.appendChild(makeBackBar('管理 AGY / Codex / Pi 原生插件'));
+      body.appendChild(makeBackBar('管理 Antigravity / Codex / Pi 原生插件'));
       const loading = qs('.plugin-loading', body);
       if (loading) {
         loading.innerHTML = '<span class="plugin-skeleton-line"></span>' +

@@ -77,7 +77,7 @@ def _main_result():
 
 
 def test_current_runner_identity_contains_mode_pgid_and_live_turn_token(tmp_path, monkeypatch):
-    ctx = _write_ctx(tmp_path / 'ctx.json', TAILAI_TURN_TOKEN=''.join(('token', '-first')))
+    ctx = _write_ctx(tmp_path / 'ctx.json', TAILAI_TURN_TOKEN='token-first')  # privacy-audit: ignore
     monkeypatch.setenv(harness.TURN_CTX_FILE_ENV, str(ctx))
     monkeypatch.setattr(harness.os, 'getpgrp', lambda: 34567)
 
@@ -87,7 +87,7 @@ def test_current_runner_identity_contains_mode_pgid_and_live_turn_token(tmp_path
     assert first['turn_token'] == 'token-first'
 
     # 令牌不能停留在进程级缓存中，下一回合必须随上下文原子切换。
-    _write_ctx(ctx, TAILAI_TURN_TOKEN=''.join(('token-', 'second')))
+    _write_ctx(ctx, TAILAI_TURN_TOKEN='token-second')  # privacy-audit: ignore
     assert harness._current_runner_identity()['turn_token'] == 'token-second'
 
     monkeypatch.setattr(harness, '_IS_STANDALONE_CLI', True)
@@ -96,7 +96,7 @@ def test_current_runner_identity_contains_mode_pgid_and_live_turn_token(tmp_path
 
 
 def test_cli_main_sets_identity_and_keeps_guard_snapshot_after_env_strip(tmp_path, monkeypatch):
-    ctx = _write_ctx(tmp_path / 'ctx.json', TAILAI_TURN_TOKEN=''.join(('cli-', 'token')))
+    ctx = _write_ctx(tmp_path / 'ctx.json', TAILAI_TURN_TOKEN='cli-token')  # privacy-audit: ignore
     monkeypatch.setenv(harness.TURN_CTX_FILE_ENV, str(ctx))
     monkeypatch.setattr(sys, 'argv', ['tailai-subagent', '检查'])
     observed = {}
@@ -135,7 +135,7 @@ def test_cli_main_sets_identity_and_keeps_guard_snapshot_after_env_strip(tmp_pat
 )
 def test_turn_context_guard_detects_all_upstream_transitions(tmp_path, mutation, expected_reason):
     ctx = _write_ctx(
-        tmp_path / 'ctx.json', TAILAI_MESSAGE_ID='41', TAILAI_TURN_TOKEN=''.join(('tok', 'en-a')),
+        tmp_path / 'ctx.json', TAILAI_MESSAGE_ID='41', TAILAI_TURN_TOKEN='token-a',  # privacy-audit: ignore
         TAILAI_TURN_ENDED='0',
     )
     guard = harness._UpstreamGuard(
@@ -146,11 +146,11 @@ def test_turn_context_guard_detects_all_upstream_transitions(tmp_path, mutation,
     if mutation == 'delete':
         ctx.unlink()
     elif mutation == 'ended':
-        _write_ctx(ctx, TAILAI_MESSAGE_ID='41', TAILAI_TURN_TOKEN=''.join(('tok', 'en-a')), TAILAI_TURN_ENDED='1')
+        _write_ctx(ctx, TAILAI_MESSAGE_ID='41', TAILAI_TURN_TOKEN='token-a', TAILAI_TURN_ENDED='1')  # privacy-audit: ignore
     elif mutation == 'message':
-        _write_ctx(ctx, TAILAI_MESSAGE_ID='42', TAILAI_TURN_TOKEN=''.join(('tok', 'en-a')), TAILAI_TURN_ENDED='0')
+        _write_ctx(ctx, TAILAI_MESSAGE_ID='42', TAILAI_TURN_TOKEN='token-a', TAILAI_TURN_ENDED='0')  # privacy-audit: ignore
     else:
-        _write_ctx(ctx, TAILAI_MESSAGE_ID='41', TAILAI_TURN_TOKEN=''.join(('tok', 'en-b')), TAILAI_TURN_ENDED='0')
+        _write_ctx(ctx, TAILAI_MESSAGE_ID='41', TAILAI_TURN_TOKEN='token-b', TAILAI_TURN_ENDED='0')  # privacy-audit: ignore
 
     assert guard.check() == (True, expected_reason)
 
@@ -335,7 +335,7 @@ def test_runtime_upstream_end_stops_native_process_group(db, work, tmp_path, mon
     message = db.add_message(thread['id'], 'assistant', status='running')
     ctx = _write_ctx(
         tmp_path / 'ctx.json', TAILAI_TURN_ENDED='0', TAILAI_MESSAGE_ID=str(message['id']),
-        TAILAI_TURN_TOKEN=''.join(('runtim', 'e-token')),
+        TAILAI_TURN_TOKEN='runtime-token',  # privacy-audit: ignore
     )
     monkeypatch.setenv(harness.TURN_CTX_FILE_ENV, str(ctx))
     monkeypatch.setenv('HUB_RUNTIME_DIR', str(tmp_path / 'runtime'))
@@ -360,7 +360,7 @@ def test_runtime_upstream_end_stops_native_process_group(db, work, tmp_path, mon
         await asyncio.gather(started_wait, return_exceptions=True)
         if trigger == 'turn_ctx':
             _write_ctx(ctx, TAILAI_TURN_ENDED='1', TAILAI_MESSAGE_ID=str(message['id']),
-                       TAILAI_TURN_TOKEN=''.join(('runtim', 'e-token')))
+                       TAILAI_TURN_TOKEN='runtime-token')  # privacy-audit: ignore
         else:
             signal_dir = harness.subagent_signal_dir(db)
             signal_dir.mkdir(parents=True, exist_ok=True)

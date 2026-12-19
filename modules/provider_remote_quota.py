@@ -1,4 +1,4 @@
-"""自定义渠道远端余额/额度查询引擎。"""
+"""自定义渠道远端余额/额度查询引擎（兼容 Air Outer）。"""
 
 import asyncio
 import datetime as dt
@@ -15,12 +15,16 @@ import httpx
 from .custom_providers import is_trusted_local_gateway_url
 
 
+AIR_OUTER_HOST = 'co.provider.example'
+AIR_OUTER_COST_URL = 'https://co.provider.example/desk/v2/open/cost'
+
+
 # 供前端展示的预设清单；example_mapping 仅作示例，不参与实际解析。
 REMOTE_QUOTA_PRESETS = (
     {
-        'id': 'usage_summary',
-        'name': '自定义用量汇总',
-        'description': '通过自定义 URL 与 JSON 字段映射读取用量汇总，支持限额与不限额两种模式。',
+        'id': 'air_outer',
+        'name': 'Air Outer',
+        'description': '读取 Air Outer 桌面端用量汇总，支持限额与不限额两种模式。',
         'default_method': 'GET',
         'default_auth_type': 'bearer',
         'default_path': '/desk/v2/open/cost',
@@ -109,9 +113,11 @@ REMOTE_QUOTA_PRESETS = (
 )
 
 _PRESET_BY_ID = {item['id']: item for item in REMOTE_QUOTA_PRESETS}
+DEFAULT_LOW_BALANCE_PCT = 5.0
 _ALLOWED_CONFIG_FIELDS = frozenset({
     'enabled', 'preset', 'url', 'method', 'auth_type', 'auth_header',
     'auth_prefix', 'currency', 'period_key', 'mapping', 'scale',
+    'low_balance_threshold', 'low_balance_pct',
 })
 _ALLOWED_MAPPING_FIELDS = frozenset({
     'total_path', 'used_path', 'remaining_path', 'unlimited_path',
@@ -152,6 +158,23 @@ def _nonnegative_number(value: Any) -> float:
     return number
 
 
+def _low_balance_threshold(value: Any) -> float | None:
+    """低余额绝对阈值：缺省表示未覆盖，否则须为有限非负数。"""
+    if value is None:
+        return None
+    return _nonnegative_number(value)
+
+
+def _low_balance_pct(value: Any) -> float:
+    """低余额百分比阈值：缺省为 5%，范围 0~100。"""
+    if value is None:
+        return DEFAULT_LOW_BALANCE_PCT
+    number = _finite_number(value)
+    if not 0 <= number <= 100:
+        raise ValueError('低余额百分比阈值须在 0~100 之间')
+    return number
+
+
 def format_period_label(period_key: str) -> str:
     """把常见周期键转换为中文，日期等未知周期保留原文。"""
     key = str(period_key or '').strip()
@@ -181,8 +204,8 @@ def format_quota_amount(value: float, currency: str = '') -> str:
     return text
 
 
-def parse_usage_summary_cost_payload(payload: Any, *, now: float | None = None) -> dict:
-    """解析自定义用量汇总响应，统一输出限额与不限额结构。"""
+def parse_air_outer_cost_payload(payload: Any, *, now: float | None = None) -> dict:
+    """解析 Air Outer 额度响应，统一输出限额与不限额结构。"""
     summary = None
     if isinstance(payload, dict):
         data = payload.get('data')
@@ -202,7 +225,7 @@ def parse_usage_summary_cost_payload(payload: Any, *, now: float | None = None) 
         used = _nonnegative_number(summary.get('used'))
         return dict(
             ok=True,
-            provider_kind='usage_summary',
+            provider_kind='air_outer',
             unlimited=True,
             total=None,
             used=used,
@@ -217,6 +240,7 @@ def parse_usage_summary_cost_payload(payload: Any, *, now: float | None = None) 
             remaining_text='不限',
             updated_at=updated_at,
             error='',
+            balance_only=False,
         )
 
     total = _nonnegative_number(summary.get('total'))
@@ -235,7 +259,7 @@ def parse_usage_summary_cost_payload(payload: Any, *, now: float | None = None) 
 
     return dict(
         ok=True,
-        provider_kind='usage_summary',
+        provider_kind='air_outer',
         unlimited=False,
         total=total,
         used=used,
@@ -250,6 +274,7 @@ def parse_usage_summary_cost_payload(payload: Any, *, now: float | None = None) 
         remaining_text=format_quota_amount(remaining, currency),
         updated_at=updated_at,
         error='',
+        balance_only=False,
     )
 
 
@@ -274,7 +299,7 @@ def _limited_result(
     *,
     now: float | None = None,
 ) -> dict:
-    """构造限额模式结果，字段口径与自定义用量汇总保持一致。"""
+    """构造限额模式结果，字段口径与 Air Outer 保持一致。"""
     if total > 0:
         used_pct = min(100.0, max(0.0, round(used / total * 100.0, 1)))
         remaining_pct = round(max(0.0, 100.0 - used_pct), 1)
@@ -500,7 +525,7 @@ def normalize_remote_quota_config(raw: Any) -> dict | None:
 
     enabled = raw.get('enabled')
     if enabled is False:
-        # 显式关闭必须保留，用于压过默认自动识别。
+        # 显式关闭必须保留，用于压过 Air Outer 的默认自动识别。
         return {'enabled': False}
     if enabled is not True:
         return None
@@ -578,6 +603,8 @@ def normalize_remote_quota_config(raw: Any) -> dict | None:
         'period_key': _clean_period(raw.get('period_key')),
         'mapping': mapping,
         'scale': scale,
+        'low_balance_threshold': _low_balance_threshold(raw.get('low_balance_threshold')),
+        'low_balance_pct': _low_balance_pct(raw.get('low_balance_pct')),
     }
 
 
@@ -586,9 +613,30 @@ def _provider_has_key(provider: dict) -> bool:
     return bool(provider.get('has_key') or str(provider.get('api_key') or '').strip())
 
 
-def _legacy_usage_summary_spec(base_url: str) -> dict | None:
-    """不再按域名自动识别额度服务；用户需显式选择预设并填写 URL。"""
-    return None
+def _legacy_air_outer_spec(base_url: str) -> dict | None:
+    """按历史规则从 base_url 自动识别 Air Outer。"""
+    try:
+        parsed = urlsplit(base_url.strip())
+        hostname = (parsed.hostname or '').lower().rstrip('.')
+    except ValueError:
+        return None
+    if parsed.scheme != 'https' or hostname != AIR_OUTER_HOST:
+        return None
+    return {
+        'enabled': True,
+        'preset': 'air_outer',
+        'url': AIR_OUTER_COST_URL,
+        'method': 'GET',
+        'auth_type': 'bearer',
+        'auth_header': 'Authorization',
+        'auth_prefix': 'Bearer ',
+        'currency': '',
+        'period_key': '',
+        'mapping': {'scale': 1.0},
+        'scale': 1.0,
+        'low_balance_threshold': None,
+        'low_balance_pct': DEFAULT_LOW_BALANCE_PCT,
+    }
 
 
 def _configured_remote_quota(provider: dict) -> Any:
@@ -640,13 +688,13 @@ def describe_remote_quota(provider: dict) -> dict:
 
     base_url = provider.get('base_url')
     if isinstance(base_url, str) and base_url.strip():
-        spec = _legacy_usage_summary_spec(base_url)
+        spec = _legacy_air_outer_spec(base_url)
         if spec is not None:
-            preset = _PRESET_BY_ID['usage_summary']
+            preset = _PRESET_BY_ID['air_outer']
             return {
                 'enabled': True,
                 'auto': True,
-                'preset': 'usage_summary',
+                'preset': 'air_outer',
                 'label': preset['name'],
             }
     return disabled
@@ -689,7 +737,7 @@ def _spec_from_config(config: dict, provider: dict) -> dict | None:
 
 
 def resolve_remote_quota_spec(provider: dict | None) -> dict | None:
-    """整合显式额度配置与历史自动识别，实时快照不参与解析。"""
+    """整合显式额度配置与 Air Outer 历史自动识别，实时快照不参与解析。"""
     if not isinstance(provider, dict):
         return None
     if not _provider_has_key(provider):
@@ -706,7 +754,7 @@ def resolve_remote_quota_spec(provider: dict | None) -> dict | None:
     base_url = provider.get('base_url')
     if not isinstance(base_url, str) or not base_url.strip():
         return None
-    return _legacy_usage_summary_spec(base_url)
+    return _legacy_air_outer_spec(base_url)
 
 
 def supports_remote_quota(provider: dict | None) -> bool:
@@ -718,7 +766,7 @@ def error_remote_quota(message: str, *, now: float | None = None) -> dict:
     """生成不包含密钥、响应体等敏感信息的失败对象。"""
     return dict(
         ok=False,
-        provider_kind='usage_summary',
+        provider_kind='air_outer',
         unlimited=None,
         total=None,
         used=None,
@@ -739,7 +787,7 @@ def error_remote_quota(message: str, *, now: float | None = None) -> dict:
 def _error_remote_quota(provider_kind: str, message: str, *, now: float | None = None) -> dict:
     """生成带预设标识的脱敏失败对象，键集合与历史结构一致。"""
     result = error_remote_quota(message, now=now)
-    if provider_kind and provider_kind != 'usage_summary':
+    if provider_kind and provider_kind != 'air_outer':
         result['provider_kind'] = provider_kind
     return result
 
@@ -801,7 +849,7 @@ def _build_request_headers(api_key: str, spec: dict) -> dict[str, str]:
     """按渠道配置生成鉴权与通用请求头。"""
     headers = {
         'Accept': 'application/json',
-        'User-Agent': 'CrewDeck/2.1',
+        'User-Agent': 'CrewDeck-Hub/2.1',
     }
     header = spec.get('auth_header') or ''
     if header:
@@ -987,17 +1035,20 @@ def _billing_usage_url(url: str, *, now: float | None = None) -> str:
     return f'{origin}/v1/dashboard/billing/usage?start_date={start}&end_date={end}'
 
 
+PRESET_PARSER_REGISTRY = {
+    'openrouter': _parse_openrouter_payload,
+    'deepseek': _parse_deepseek_payload,
+    'moonshot': _parse_moonshot_payload,
+    'custom': _parse_custom_payload,
+}
+
+
 def _parse_preset_payload(provider_kind: str, payload: Any, spec: dict) -> dict:
-    """按预设分派解析器。"""
-    if provider_kind == 'openrouter':
-        return _parse_openrouter_payload(payload, spec)
-    if provider_kind == 'deepseek':
-        return _parse_deepseek_payload(payload, spec)
-    if provider_kind == 'moonshot':
-        return _parse_moonshot_payload(payload, spec)
-    if provider_kind == 'custom':
-        return _parse_custom_payload(payload, spec)
-    raise ValueError('未知的远端额度预设')
+    """按预设注册表分派解析器。"""
+    parser = PRESET_PARSER_REGISTRY.get(provider_kind)
+    if parser is None:
+        raise ValueError('未知的远端额度预设')
+    return parser(payload, spec)
 
 
 class ProviderRemoteQuotaStore:
@@ -1007,7 +1058,7 @@ class ProviderRemoteQuotaStore:
         'ok', 'provider_kind', 'unlimited', 'total', 'used', 'remaining',
         'used_pct', 'remaining_pct', 'currency', 'period_key', 'period_label',
         'total_text', 'used_text', 'remaining_text', 'updated_at', 'error',
-        'balance_only',
+        'balance_only', 'low_balance_threshold', 'low_balance_pct',
     )
 
     def __init__(
@@ -1183,6 +1234,18 @@ class ProviderRemoteQuotaStore:
         return self.ttl_seconds if result.get('ok') else 15.0
 
     async def _request(self, provider: dict, api_key: str, exit_router) -> dict:
+        """查询并附加非敏感的渠道级低余额预警配置。"""
+        result = await self._request_payload(provider, api_key, exit_router)
+        spec = resolve_remote_quota_spec(provider)
+        if spec is None:
+            return result
+        return dict(
+            result,
+            low_balance_threshold=spec['low_balance_threshold'],
+            low_balance_pct=spec['low_balance_pct'],
+        )
+
+    async def _request_payload(self, provider: dict, api_key: str, exit_router) -> dict:
         """按渠道配置动态请求上游，并确保异常不泄漏上游细节。"""
         spec = resolve_remote_quota_spec(provider)
         if spec is None:
@@ -1217,9 +1280,9 @@ class ProviderRemoteQuotaStore:
                 except (ValueError, TypeError):
                     return _error_remote_quota(provider_kind, '响应格式异常')
 
-                if provider_kind == 'usage_summary':
+                if provider_kind == 'air_outer':
                     try:
-                        return parse_usage_summary_cost_payload(payload)
+                        return parse_air_outer_cost_payload(payload)
                     except (ValueError, TypeError):
                         return _error_remote_quota(provider_kind, '响应格式异常')
                 if provider_kind == 'openai_billing':
@@ -1329,12 +1392,58 @@ async def test_remote_quota(provider: dict, exit_router) -> dict:
     return result
 
 
+_QUOTA_CARD_VALUE_FIELDS = (
+    'remaining_text', 'used_text', 'total_text', 'remaining', 'used', 'total',
+    'used_pct', 'remaining_pct', 'currency', 'period_key', 'period_label',
+    'balance_only', 'unlimited', 'provider_kind',
+    'low_balance_threshold', 'low_balance_pct',
+)
+_REMOTE_QUOTA_SNAPSHOT_FIELDS = (
+    'ok', *_QUOTA_CARD_VALUE_FIELDS, 'updated_at', 'error',
+)
+
+
+def _remote_quota_card_fields(remote_quota: dict) -> dict:
+    """仅复制可公开的结构化额度字段，生成卡片字段与安全快照。"""
+    ok = bool(remote_quota.get('ok'))
+    defaults = {
+        'remaining_text': '', 'used_text': '', 'total_text': '',
+        'remaining': None, 'used': None, 'total': None,
+        'used_pct': None, 'remaining_pct': None,
+        'currency': '', 'period_key': '', 'period_label': '',
+        'balance_only': False if ok else None,
+        'unlimited': False if ok else None,
+        'provider_kind': '',
+        'low_balance_threshold': None,
+        'low_balance_pct': DEFAULT_LOW_BALANCE_PCT,
+    }
+    fields = {key: remote_quota.get(key, defaults[key]) for key in _QUOTA_CARD_VALUE_FIELDS}
+    try:
+        fields['low_balance_threshold'] = _low_balance_threshold(fields['low_balance_threshold'])
+    except ValueError:
+        fields['low_balance_threshold'] = None
+    try:
+        fields['low_balance_pct'] = _low_balance_pct(fields['low_balance_pct'])
+    except ValueError:
+        fields['low_balance_pct'] = DEFAULT_LOW_BALANCE_PCT
+    snapshot = {
+        key: (ok if key == 'ok' else fields.get(key))
+        for key in _REMOTE_QUOTA_SNAPSHOT_FIELDS
+        if key not in ('updated_at', 'error')
+    }
+    snapshot['updated_at'] = remote_quota.get('updated_at')
+    snapshot['error'] = str(remote_quota.get('error') or '')
+    return dict(fields, remote_quota=snapshot)
+
+
 def to_quota_card_fields(remote_quota: dict | None, *, provider_name: str = '', base_note: str = '') -> dict:
     """将远端额度对象转换为引擎配额卡字段。"""
     if remote_quota is None:
         return {}
+    fields = _remote_quota_card_fields(remote_quota)
     if remote_quota.get('ok') and remote_quota.get('unlimited'):
         return dict(
+            fields,
             can_query_live=True,
             display_mode='status',
             stale=False,
@@ -1351,6 +1460,7 @@ def to_quota_card_fields(remote_quota: dict | None, *, provider_name: str = '', 
     ):
         # 仅余额模式：DeepSeek、Moonshot 或只配置了 remaining_path 的自定义渠道。
         return dict(
+            fields,
             can_query_live=True,
             display_mode='status',
             stale=False,
@@ -1372,6 +1482,7 @@ def to_quota_card_fields(remote_quota: dict | None, *, provider_name: str = '', 
         if period_tag:
             label += f'（{period_tag}）'
         return dict(
+            fields,
             can_query_live=True,
             display_mode='quota',
             stale=False,
@@ -1388,15 +1499,17 @@ def to_quota_card_fields(remote_quota: dict | None, *, provider_name: str = '', 
             )],
         )
     if not remote_quota.get('ok'):
+        error = str(remote_quota.get('error') or '远端额度暂不可用')
         return dict(
+            fields,
             can_query_live=True,
             display_mode='status',
             stale=True,
-            error='',
+            error=error,
             updated_at=remote_quota['updated_at'],
             windows=[],
             note=(f'{base_note} · ' if base_note else '')
-            + f'远端额度暂不可用（{remote_quota["error"] or "查询失败"}）',
+            + f'远端额度暂不可用（{error}）',
         )
     # 零总额度没有可展示的百分比，交由调用方保留原有卡片。
     return {}

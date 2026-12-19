@@ -7,21 +7,27 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import inspect
 import json
 import os
+import re
 import signal
+import sys
 import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
 
 from fastapi import HTTPException
 
 from . import cli_platform
+from . import config as hub_config
 from .attachments import image_paths
-from .turn_control import TURN_CTX_FILE_ENV, TurnContextFile
+from .turn_control import TURN_CTX_FILE_ENV, TURN_TOKEN_ENV, TurnContextFile
 
 DEFAULT_STDERR_LIMIT = 16 * 1024
 READ_LIMIT = 16 * 1024 * 1024
@@ -48,6 +54,439 @@ _SetupFailed = SetupFailed
 
 def _error_text(error: BaseException) -> str:
     return str(getattr(error, 'detail', '') or error or '原生协议连接异常')
+
+
+def hash_pool_key(*parts) -> str:
+    """把池键材料统一哈希为 SHA-256 hex，池与日志只保存哈希值，绝不保留 env 原文。"""
+    normalized = []
+    for part in parts:
+        if isinstance(part, bytes):
+            normalized.append({'__bytes__': part.hex()})
+        elif isinstance(part, Mapping):
+            normalized.append({str(key): part[key] for key in sorted(part, key=str)})
+        elif isinstance(part, (list, tuple)):
+            normalized.append([str(item) if not isinstance(item, (dict, list, tuple, bytes)) else item
+                               for item in part])
+        else:
+            normalized.append(part)
+    payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True, default=str, separators=(',', ':'))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _read_proc_stat_fields(pid: int):
+    """读取 /proc/<pid>/stat 的 state/ppid/pgrp/session；解析异常返回 None。"""
+    raw = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+    end = raw.rfind(')')
+    if end < 0:
+        raise ValueError('invalid proc stat')
+    fields = raw[end + 1:].split()
+    if len(fields) < 20 or len(fields[0]) != 1:
+        raise ValueError('invalid proc stat fields')
+    return fields[0], int(fields[1]), int(fields[2]), int(fields[3])
+
+
+def find_descendant_pids(root_pid: int, pgid: int | None = None, sid: int | None = None) -> tuple[bool, set[int]]:
+    """枚举 root_pid 的全部后代以及同 pgid/sid 残留进程。
+
+    返回 (verified, pids)：/proc 不可读或任何解析异常返回 (False, set()) 表示无法确认。
+    root_pid 本体不计入残留集合。
+    """
+    if not isinstance(root_pid, int) or isinstance(root_pid, bool) or root_pid <= 1:
+        return False, set()
+    if not sys.platform.startswith('linux'):
+        return False, set()
+    try:
+        entries = [entry for entry in Path('/proc').iterdir() if entry.name.isdecimal()]
+    except (OSError, ValueError):
+        return False, set()
+    if not entries:
+        return False, set()
+    stats: dict[int, tuple[str, int, int, int]] = {}
+    for entry in entries:
+        pid = int(entry.name)
+        try:
+            stats[pid] = _read_proc_stat_fields(pid)
+        except FileNotFoundError:
+            # 进程在扫描瞬间退出，不视为 /proc 不可读。
+            continue
+        except (OSError, ValueError, IndexError, UnicodeError, TypeError):
+            return False, set()
+    root = stats.get(root_pid)
+    if root is None:
+        # 常驻进程已退出时不存在任何后代；调用方会另行检查进程健康态。
+        return True, set()
+    root_pgid = root[2] if pgid is None else int(pgid)
+    root_sid = root[3] if sid is None else int(sid)
+    children: dict[int, list[int]] = {}
+    for pid, (state, ppid, _pgrp, _sid) in stats.items():
+        children.setdefault(ppid, []).append(pid)
+    found: set[int] = set()
+    pending = [root_pid]
+    seen = {root_pid}
+    while pending:
+        parent = pending.pop()
+        for child in children.get(parent, ()):
+            if child in seen:
+                continue
+            seen.add(child)
+            pending.append(child)
+            found.add(child)
+    for pid, (state, _ppid, pgrp, sid_value) in stats.items():
+        if pid == root_pid or pid == os.getpid():
+            continue
+        if (root_pgid and pgrp == root_pgid) or (root_sid and sid_value == root_sid):
+            found.add(pid)
+    # 过滤已退出/僵尸进程；只报告仍可能继续工作的残留。
+    live = set()
+    for pid in found:
+        info = stats.get(pid)
+        if info is None or info[0] == 'Z':
+            continue
+        live.add(pid)
+    return True, live
+
+
+def _protected_pid_chain() -> set[int]:
+    protected = {os.getpid()}
+    pid = os.getpid()
+    while pid and pid not in protected - {os.getpid()}:
+        try:
+            info = _read_proc_stat_fields(pid)
+        except Exception:
+            break
+        parent = info[1]
+        if not parent or parent in protected:
+            break
+        protected.add(parent)
+        pid = parent
+    return protected
+
+
+def scan_turn_token_pids(tokens: Iterable[str], *, exclude: Iterable[int] = ()) -> set[int]:
+    """扫描 /proc/<pid>/environ，找出带任一历史 turn token 的残留进程。"""
+    wanted = {str(token) for token in (tokens or ()) if token}
+    if not wanted:
+        return set()
+    if not sys.platform.startswith('linux'):
+        return set()
+    markers = set()
+    for token in wanted:
+        for env_name in (TURN_TOKEN_ENV, 'CREWDECK_TURN_TOKEN'):
+            markers.add(os.fsencode(f'{env_name}={token}'))
+    protected = _protected_pid_chain() | {int(pid) for pid in (exclude or ()) if isinstance(pid, int)}
+    try:
+        uid = os.geteuid()
+        entries = list(Path('/proc').iterdir())
+    except OSError:
+        return set()
+    matches: set[int] = set()
+    for entry in entries:
+        if not entry.name.isdecimal():
+            continue
+        pid = int(entry.name)
+        if pid in protected:
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            environ = (entry / 'environ').read_bytes().split(b'\0')
+        except (FileNotFoundError, PermissionError, ProcessLookupError, OSError):
+            continue
+        if markers.intersection(environ):
+            matches.add(pid)
+    return matches
+
+
+def _record_conn_turn_token(conn, env) -> None:
+    """把本轮 turn token 记入连接历史，供停止后覆盖全部历史残留扫描。"""
+    if not isinstance(env, Mapping):
+        return
+    tokens = getattr(conn, 'used_turn_tokens', None)
+    if tokens is None:
+        tokens = set()
+        try:
+            conn.used_turn_tokens = tokens
+        except Exception:
+            return
+    for key in (TURN_TOKEN_ENV, 'CREWDECK_TURN_TOKEN'):
+        value = str(env.get(key) or '').strip()
+        if value:
+            tokens.add(value)
+
+
+class PoolCapacityError(RuntimeError):
+    """当前槽常驻进程总数已达 CLI_POOL_MAX_TOTAL 上限。"""
+
+
+class PoolDrainingError(RuntimeError):
+    """实例排空期间拒绝预启动或新增常驻进程。"""
+
+
+class GlobalPoolCoordinator:
+    """跨引擎统一统计与淘汰当前槽常驻进程（空闲 + 借出运行 + 启动中）。"""
+
+    def __init__(self):
+        self._pools: weakref.WeakSet = weakref.WeakSet()
+        self._starting: dict[int, dict[str, Any]] = {}
+        self._token_seq = 0
+        self._draining = False
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._state_lock = threading.RLock()
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        key = id(loop)
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    def register_pool(self, pool) -> None:
+        with self._state_lock:
+            self._pools.add(pool)
+
+    def unregister_pool(self, pool) -> None:
+        with self._state_lock:
+            self._pools.discard(pool)
+
+    @property
+    def draining(self) -> bool:
+        return self._draining
+
+    def set_draining(self, value: bool) -> None:
+        with self._state_lock:
+            self._draining = bool(value)
+
+    def starting_count(self) -> int:
+        with self._state_lock:
+            return len(self._starting)
+
+    def total_processes(self) -> int:
+        total = self.starting_count()
+        for pool in list(self._pools):
+            try:
+                total += int(pool.process_count())
+            except Exception:
+                continue
+        return total
+
+    def _idle_candidates(self):
+        candidates = []
+        for pool in list(self._pools):
+            for conn, entry in list(getattr(pool, 'entries', {}).items()):
+                last_used = entry[3] if len(entry) > 3 else 0.0
+                candidates.append((float(last_used), id(pool), pool, conn))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates
+
+    async def evict_oldest_idle(self) -> bool:
+        for _ts, _pid, pool, conn in self._idle_candidates():
+            if conn in getattr(pool, 'entries', {}):
+                await pool.discard(conn)
+                return True
+        return False
+
+    async def evict_idle_to_fit(self, *, limit: int | None = None) -> None:
+        cap = max(1, int(limit if limit is not None else hub_config.CLI_POOL_MAX_TOTAL))
+        while self.total_processes() >= cap:
+            if not await self.evict_oldest_idle():
+                break
+
+    async def reserve_starting(self, *, kind: str = 'run') -> int:
+        async with self._get_lock():
+            if kind == 'prewarm' and self._draining:
+                raise PoolDrainingError('draining')
+            if self._draining and kind == 'prewarm':
+                raise PoolDrainingError('draining')
+            cap = max(1, int(hub_config.CLI_POOL_MAX_TOTAL))
+            while self.total_processes() >= cap:
+                if not await self.evict_oldest_idle():
+                    raise PoolCapacityError('常驻进程已达上限')
+            with self._state_lock:
+                self._token_seq += 1
+                token = self._token_seq
+                self._starting[token] = {'kind': kind, 'created_at': time.monotonic()}
+                return token
+
+    def release_starting(self, token: int | None) -> None:
+        if token is None:
+            return
+        with self._state_lock:
+            self._starting.pop(token, None)
+
+    def reset(self) -> None:
+        with self._state_lock:
+            self._starting.clear()
+            self._draining = False
+        self._locks.clear()
+
+
+POOL_COORDINATOR = GlobalPoolCoordinator()
+
+
+def set_pool_draining(value: bool) -> None:
+    """设置当前槽 draining 标记：拒绝预启动且运行结束连接不再回池。"""
+    POOL_COORDINATOR.set_draining(value)
+
+
+def is_pool_draining() -> bool:
+    return POOL_COORDINATOR.draining
+
+
+@dataclass(frozen=True)
+class PoolAdapterSpec:
+    """常驻 ACP 适配器的声明式注册信息。
+
+    运行时只依赖这里声明的入口，无需导入具体引擎模块；同一 adapter_id
+    重复注册会替换旧声明，便于模块重载并保证注册表只有一个关闭入口。
+    """
+
+    adapter_id: str
+    engines: tuple[str, ...]
+    run_fn: Callable[..., Any]
+    prewarm_fn: Callable[..., Any] | None = None
+    close_fn: Callable[..., Any] | None = None
+    supports_pool: bool = True
+
+    def __post_init__(self) -> None:
+        adapter_id = str(self.adapter_id or '').strip()
+        if not adapter_id:
+            raise ValueError('adapter_id 不能为空')
+        engines = (self.engines,) if isinstance(self.engines, str) else tuple(self.engines or ())
+        object.__setattr__(self, 'adapter_id', adapter_id)
+        object.__setattr__(self, 'engines', tuple(str(engine) for engine in engines if str(engine)))
+
+
+def resolve_live_callable(fn):
+    """优先返回函数在所属模块中的最新可调用绑定，兼容 monkeypatch 与模块重载。"""
+    module_name = getattr(fn, '__module__', None)
+    name = getattr(fn, '__name__', None)
+    if module_name and name:
+        module = sys.modules.get(module_name)
+        live_fn = getattr(module, name, None) if module is not None else None
+        if callable(live_fn):
+            return live_fn
+    return fn
+
+
+# 声明顺序即迭代顺序；注册表只保存函数引用，不持有引擎配置或进程。
+POOL_ADAPTERS: dict[str, PoolAdapterSpec] = {}
+
+
+def register_pool_adapter(spec: PoolAdapterSpec) -> PoolAdapterSpec:
+    """注册（或替换）一个常驻适配器声明。"""
+    if not isinstance(spec, PoolAdapterSpec):
+        raise TypeError('spec 必须是 PoolAdapterSpec')
+    POOL_ADAPTERS[spec.adapter_id] = spec
+    return spec
+
+
+def get_pool_adapter(adapter_id: str) -> PoolAdapterSpec | None:
+    """按适配器 id 查询声明；未注册返回 None。"""
+    return POOL_ADAPTERS.get(str(adapter_id or '').strip())
+
+
+def iter_pool_adapters() -> tuple[PoolAdapterSpec, ...]:
+    """返回注册表快照，避免调用方迭代时修改全局注册表。"""
+    return tuple(POOL_ADAPTERS.values())
+
+
+async def close_all_registered_pools() -> None:
+    """逐一关闭已注册常驻池；单个适配器关闭失败不阻断其它适配器。"""
+    for spec in iter_pool_adapters():
+        if not spec.supports_pool or spec.close_fn is None:
+            continue
+        try:
+            await _maybe_await(resolve_live_callable(spec.close_fn)())
+        except Exception:
+            # 关闭是尽力而为：其它引擎仍必须获得回收机会，调用方负责后续重试。
+            continue
+
+
+async def _close_prewarm_connection(conn) -> None:
+    """预热失败/取消时释放已经交接的连接，且不覆盖原始异常。"""
+    if conn is None:
+        return
+    try:
+        await _maybe_await(conn.aclose())
+    except Exception:
+        pass
+
+
+async def prewarm_with_spec(*, pool, key, spawn_and_init_fn) -> dict[str, Any]:
+    """协调一次声明式预热：占位、spawn/init、释放占位、排空检查、回池。
+
+    ``spawn_and_init_fn`` 必须返回已完成握手且可由协调器持有的连接；若它
+    在返回前失败，应由该回调关闭自己已创建的半初始化连接。协调器保证所有
+    已接管连接在排空、回池失败或取消时都被关闭，并始终释放启动占位。
+    """
+    if is_pool_draining():
+        return {'ok': True, 'prewarmed': False, 'reason': 'draining'}
+    if pool.has_idle(key):
+        return {'ok': True, 'prewarmed': False, 'reason': 'already_warm'}
+    token = None
+    try:
+        token = await POOL_COORDINATOR.reserve_starting(kind='prewarm')
+    except PoolDrainingError:
+        return {'ok': True, 'prewarmed': False, 'reason': 'draining'}
+    except PoolCapacityError:
+        return {'ok': True, 'prewarmed': False, 'reason': 'pool_full'}
+
+    conn = None
+    try:
+        try:
+            conn = await _maybe_await(spawn_and_init_fn())
+        except Exception:
+            return {'ok': True, 'prewarmed': False, 'reason': 'prewarm_failed'}
+        # 进程已进入稳定状态，先归还全局“启动中”占位，再决定回池或关闭。
+        POOL_COORDINATOR.release_starting(token)
+        token = None
+        try:
+            if is_pool_draining():
+                await conn.aclose()
+                return {'ok': True, 'prewarmed': False, 'reason': 'draining'}
+            await pool.put(key, conn)
+            return {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        except asyncio.CancelledError:
+            await _close_prewarm_connection(conn)
+            raise
+        except Exception:
+            await _close_prewarm_connection(conn)
+            return {'ok': True, 'prewarmed': False, 'reason': 'prewarm_failed'}
+    finally:
+        if token is not None:
+            POOL_COORDINATOR.release_starting(token)
+
+
+def _active_connection_registry() -> dict[int, Any]:
+    global _CONNECTIONS_BY_PID
+    return _CONNECTIONS_BY_PID
+
+
+_CONNECTIONS_BY_PID: dict[int, Any] = {}
+
+
+def register_connection_pid(conn, pid) -> None:
+    if isinstance(pid, int) and pid > 0:
+        _CONNECTIONS_BY_PID[pid] = conn
+
+
+def unregister_connection_pid(conn, pid=None) -> None:
+    if isinstance(pid, int):
+        if _CONNECTIONS_BY_PID.get(pid) is conn:
+            _CONNECTIONS_BY_PID.pop(pid, None)
+        return
+    for key, value in list(_CONNECTIONS_BY_PID.items()):
+        if value is conn:
+            _CONNECTIONS_BY_PID.pop(key, None)
+
+
+def connection_for_pid(pid) -> Any:
+    try:
+        return _CONNECTIONS_BY_PID.get(int(pid))
+    except (TypeError, ValueError):
+        return None
 
 
 async def _maybe_await(value):
@@ -178,7 +617,11 @@ class StdioConnection:
         self.capabilities = {}
         self.available_commands = []
         self.config_options = {}
+        # S5：记录该常驻连接历史上用过的全部 turn token，停止时统一扫描残留。
+        self.used_turn_tokens: set[str] = set()
+        self._stop_reusable = False
         self._stderr_task = asyncio.create_task(self._drain(self.proc.stderr))
+        register_connection_pid(self, getattr(self.proc, 'pid', None))
 
     @property
     def alive(self):
@@ -226,12 +669,14 @@ class StdioConnection:
             )
             conn = cls(proc, *args, **kwargs)
             conn.turn_ctx = turn_ctx
+            _record_conn_turn_token(conn, env)
             return conn
         except BaseException:
             turn_ctx.close()
             raise
 
     def refresh_turn_context(self, env):
+        _record_conn_turn_token(self, env)
         if self.turn_ctx is not None:
             self.turn_ctx.write_from_env(env)
 
@@ -262,14 +707,20 @@ class StdioConnection:
 
     @property
     def reusable(self):
+        if self._ended:
+            return False
         if self._reusable_override is not None:
-            return self._reusable_override
+            return self._reusable_override and self.alive
         return self.alive
 
     @reusable.setter
     def reusable(self, value):
-        # 只允许收紧，避免调用方把已经失联的连接重新放宽为可复用。
+        # 停止后默认收紧为 False；仅 S5 校验通过时显式放宽，且仍要求进程存活。
         if not value:
+            self._reusable_override = False
+        elif self.alive and not self._ended:
+            self._reusable_override = True
+        else:
             self._reusable_override = False
 
     @property
@@ -429,6 +880,7 @@ class StdioConnection:
             if self._closed:
                 return
             self._closed = True
+            unregister_connection_pid(self)
             self.mark_ended()
             try:
                 await terminate_process_group(self.proc)
@@ -451,11 +903,33 @@ _StdioConnection = StdioConnection
 class IdlePool:
     """按事件循环和 key 隔离的空闲连接池，支持工厂获取与 TTL 回收。"""
 
-    def __init__(self, max_idle=8, idle_seconds=300.0, factory=None):
+    def __init__(self, max_idle=8, idle_seconds=None, factory=None):
         self.max_idle = max(1, int(max_idle))
-        self.idle_seconds = float(idle_seconds)
+        self.idle_seconds = float(hub_config.CLI_POOL_IDLE_SECONDS if idle_seconds is None else idle_seconds)
         self.factory = factory
         self.entries = {}
+        self._borrowed = set()
+        POOL_COORDINATOR.register_pool(self)
+
+    def process_count(self):
+        return len(self.entries) + len(self._borrowed)
+
+    def track_borrowed(self, conn):
+        self._borrowed.add(conn)
+
+    def untrack_borrowed(self, conn):
+        self._borrowed.discard(conn)
+
+    def has_idle(self, key):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        return any(entry[0] == key and (loop is None or entry[1] is loop)
+                   for entry in self.entries.values())
+
+    def idle_key_count(self, key):
+        return sum(1 for entry in self.entries.values() if entry[0] == key)
 
     @staticmethod
     def _matching(entries, key, loop):
@@ -472,6 +946,7 @@ class IdlePool:
                 # 跨循环不能安全 await，先摘除并同步杀进程，再排入当前循环关闭。
                 self.entries.pop(conn, None)
                 entry[2].cancel()
+                self._borrowed.discard(conn)
                 try:
                     conn.proc.kill()
                 except (ProcessLookupError, RuntimeError, AttributeError):
@@ -483,7 +958,9 @@ class IdlePool:
                 continue
             self.entries.pop(conn, None)
             entry[2].cancel()
+            # 借用也计入常驻进程数。
             if conn.reusable:
+                self._borrowed.add(conn)
                 return conn
             await conn.aclose()
         return None
@@ -498,7 +975,8 @@ class IdlePool:
         return await _maybe_await(create(key))
 
     async def put(self, key, conn):
-        if not conn.reusable:
+        self._borrowed.discard(conn)
+        if not conn.reusable or is_pool_draining():
             await conn.aclose()
             return
         old = self.entries.pop(conn, None)
@@ -516,6 +994,7 @@ class IdlePool:
 
     def expire(self, conn):
         if self.entries.pop(conn, None) is not None:
+            self._borrowed.discard(conn)
             try:
                 asyncio.get_running_loop().create_task(conn.aclose())
             except RuntimeError:
@@ -527,6 +1006,7 @@ class IdlePool:
 
     async def discard(self, conn):
         entry = self.entries.pop(conn, None)
+        self._borrowed.discard(conn)
         if entry is not None:
             entry[2].cancel()
         await conn.aclose()
@@ -537,6 +1017,7 @@ class IdlePool:
             item for item, entry in list(self.entries.items()) if key is None or entry[0] == key]
         for item in targets:
             entry = self.entries.pop(item, None)
+            self._borrowed.discard(item)
             if entry is not None:
                 entry[2].cancel()
             item.mark_ended()
@@ -568,19 +1049,108 @@ class IdlePool:
 _IdlePool = IdlePool
 
 
+async def _kill_stopped_connection(conn, tokens) -> None:
+    """停止校验失败时强杀整个进程组，并按历史全部 turn token 补杀残留。"""
+    proc = getattr(conn, 'proc', None)
+    if proc is not None:
+        try:
+            await terminate_process_group(proc, grace=0.2, term_timeout=0.3, kill_timeout=0.5)
+        except Exception:
+            pass
+    for pid in scan_turn_token_pids(tokens):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        conn.reusable = False
+    except Exception:
+        pass
+
+
+async def _verify_stop_reusable(conn, *, cancel_ok: bool, converged: bool) -> bool:
+    """S5：仅当协议内 cancel 正常收敛、进程健康、/proc 无残留且历史 token 无残留才允许回池。"""
+    if not cancel_ok or not converged:
+        return False
+    tokens = set(getattr(conn, 'used_turn_tokens', set()) or ())
+    # 生产常驻连接每轮都携带 turn token；无历史 token 的连接无法完成残留校验，保持收紧。
+    if not tokens:
+        return False
+    alive = getattr(conn, 'alive', False)
+    if callable(alive):
+        try:
+            alive = alive()
+        except Exception:
+            alive = False
+    proc = getattr(conn, 'proc', None)
+    if not alive or proc is None or getattr(proc, 'returncode', None) is not None:
+        return False
+    pid = getattr(proc, 'pid', None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    verified, descendants = find_descendant_pids(pid)
+    if not verified or descendants:
+        return False
+    if scan_turn_token_pids(tokens, exclude={pid}):
+        return False
+    try:
+        conn.reusable = True
+    except Exception:
+        return False
+    return bool(getattr(conn, 'reusable', False))
+
+
 async def _run_with_stop(conn, run, stop_event, cancel_timeout=1.5):
     if stop_event is None:
         return await run()
+    try:
+        conn._stop_reusable = False
+    except Exception:
+        pass
     active = asyncio.create_task(run())
     stop = asyncio.create_task(stop_event.wait())
     try:
-        await asyncio.wait((active, stop), return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait((active, stop), return_when=asyncio.FIRST_COMPLETED)
         if not stop_event.is_set():
             return active.result()
+        cancel_ok = False
+        cancel_fn = getattr(conn, 'cancel', None)
+        if callable(cancel_fn):
+            try:
+                value = cancel_fn()
+                if inspect.isawaitable(value):
+                    await value
+                cancel_ok = True
+            except _IO_ERRORS:
+                cancel_ok = False
+            except Exception:
+                cancel_ok = False
+        # 先给本轮协议内 cancel 短暂收敛窗口，再决定回池或强杀整组。
+        if not active.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(active), max(0.05, float(cancel_timeout)))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        converged = False
+        if active.done() and not active.cancelled():
+            try:
+                active.result()
+                converged = True
+            except BaseException:
+                converged = False
+        safe = await _verify_stop_reusable(conn, cancel_ok=cancel_ok, converged=converged)
         try:
-            conn.cancel()
-        except _IO_ERRORS:
+            conn._stop_reusable = bool(safe)
+        except Exception:
             pass
+        if not safe:
+            try:
+                conn.reusable = False
+            except Exception:
+                pass
+            await _kill_stopped_connection(conn, getattr(conn, 'used_turn_tokens', set()))
         return 130, '本轮已取消'
     finally:
         for task in (active, stop):
@@ -613,15 +1183,30 @@ async def run_pooled(
         retries = 0
         while True:
             healthy = False
+            stop_safe = False
+            start_token = None
             try:
                 if conn is None:
-                    conn = await open_connection()
+                    if reuse_pool and pool is not None:
+                        try:
+                            start_token = await POOL_COORDINATOR.reserve_starting(kind='run')
+                        except PoolCapacityError:
+                            return acc, 1, '常驻进程已达上限'
+                    try:
+                        conn = await open_connection()
+                    finally:
+                        if start_token is not None:
+                            POOL_COORDINATOR.release_starting(start_token)
+                            start_token = None
+                    if reuse_pool and pool is not None:
+                        pool.track_borrowed(conn)
                 elif env is not None:
                     conn.refresh_turn_context(env)
                 if register is not None:
                     register(conn.proc)
                 rc, error = await _run_with_stop(conn, lambda: run(conn, borrowed), stop_event)
                 healthy = rc == 0
+                stop_safe = bool(getattr(conn, '_stop_reusable', False))
                 return acc, rc, error
             except (SetupFailed, *_IO_ERRORS) as exc:
                 if borrowed and retries < max_retries:
@@ -629,6 +1214,8 @@ async def run_pooled(
                 else:
                     return acc, 1, _error_text(exc)
             finally:
+                if start_token is not None:
+                    POOL_COORDINATOR.release_starting(start_token)
                 if control is not None:
                     control.send_native = None
                 if conn is not None:
@@ -639,9 +1226,10 @@ async def run_pooled(
                         for future in unfinished_prompts:
                             future.cancel()
                         conn.reusable = False
-                    if (healthy and reuse_pool and not unfinished_prompts
+                    if ((healthy or stop_safe) and reuse_pool and not unfinished_prompts
+                            and not is_pool_draining()
                             and getattr(conn, 'reusable', True)
-                            and (stop_event is None or not stop_event.is_set())):
+                            and (stop_event is None or not stop_event.is_set() or stop_safe)):
                         if turn_ctx is not None:
                             try:
                                 turn_ctx.mark_ended()
@@ -653,6 +1241,8 @@ async def run_pooled(
                             conn.mark_ended()
                         except Exception:
                             pass
+                        if pool is not None:
+                            pool.untrack_borrowed(conn)
                         await conn.aclose()
             borrowed, conn = False, None
     finally:
@@ -661,6 +1251,291 @@ async def run_pooled(
 
 
 _run_pooled = run_pooled
+
+
+_MANAGED_AUTO_TIMEOUT_SEC = 300.0
+
+_MANAGED_AUTO_DELETE_TOKENS = frozenset({
+    'delete', 'remove', 'rm', 'unlink', 'rmdir', 'purge', 'trash',
+})
+_MANAGED_AUTO_WRITE_TOKENS = frozenset({
+    'edit', 'write', 'create', 'patch', 'apply', 'save', 'modify', 'update',
+    'insert', 'append', 'truncate', 'mkdir', 'touch', 'chmod', 'chown',
+    'move', 'rename', 'copy', 'cp', 'mv', 'overwrite', 'overwrites',
+    'overwriting', 'overwritten',
+})
+_MANAGED_AUTO_EXEC_TOKENS = frozenset({
+    'execute', 'exec', 'run', 'bash', 'shell', 'command', 'terminal',
+})
+_MANAGED_AUTO_DELETE_WORDS = ('删除', '移除', '清空')
+_MANAGED_AUTO_WRITE_WORDS = ('写入', '修改', '创建', '保存', '移动', '重命名',
+                             '追加', '覆盖', '编辑', '新建')
+_MANAGED_AUTO_EXEC_WORDS = ('执行命令', '运行命令', '执行', '运行')
+
+
+def _identifier_tokens(text) -> set[str]:
+    raw = str(text or '')
+    spaced = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', ' ', raw)
+    return set(re.findall(r'[a-z0-9]+', spaced.lower()))
+
+
+def _first_mapping_text(mapping, keys) -> str:
+    if not isinstance(mapping, Mapping):
+        return ''
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+def _path_from_text(text) -> str:
+    for raw in re.split(r'[\s，。；：:、（）()\[\]"\'“”‘’`]+', str(text or '')):
+        candidate = raw.strip('`')
+        if not candidate:
+            continue
+        if candidate.startswith(('http://', 'https://')):
+            continue
+        if ('/' in candidate or candidate.startswith('.')
+                or re.search(r'\.[A-Za-z0-9]{1,10}$', candidate)):
+            return candidate
+    return ''
+
+
+def classify_tool_action(tool_name: str = '', args=None, title: str = '') -> tuple[str, dict]:
+    """把 ACP / Pi / 工具调用映射为 evaluate_managed_auto 的动作类型与载荷。"""
+    args_map = dict(args) if isinstance(args, Mapping) else {}
+    if isinstance(args, str) and args.strip():
+        args_map.setdefault('raw_input', args.strip())
+    command = _first_mapping_text(args_map, (
+        'command', 'CommandLine', 'cmd', 'command_line', 'shell_command', 'commandLine',
+    ))
+    path = _first_mapping_text(args_map, (
+        'path', 'file_path', 'target_path', 'filepath', 'file', 'target',
+        'AbsolutePath', 'Path', 'TargetFile', 'DirectoryPath',
+    ))
+    name = str(tool_name or '').strip()
+    title_text = str(title or '').strip()
+    combined = f'{name} {title_text}'
+    lower = combined.lower()
+    tokens = _identifier_tokens(combined)
+    if not path:
+        path = _path_from_text(title_text) or _path_from_text(
+            _first_mapping_text(args_map, ('raw_input',)))
+    # 明确的命令字段优先归为 shell_exec。
+    if command:
+        return 'shell_exec', {
+            'command': command,
+            'tool_name': name or title_text,
+            'name': name or title_text,
+            'summary': title_text or command,
+        }
+    if tokens & _MANAGED_AUTO_DELETE_TOKENS or any(w in lower for w in _MANAGED_AUTO_DELETE_WORDS):
+        return 'file_delete', {
+            'path': path,
+            'tool_name': name or title_text,
+            'name': name or title_text,
+            'summary': title_text,
+        }
+    if tokens & _MANAGED_AUTO_WRITE_TOKENS or any(w in lower for w in _MANAGED_AUTO_WRITE_WORDS):
+        return 'file_write', {
+            'path': path,
+            'tool_name': name or title_text,
+            'name': name or title_text,
+            'summary': title_text,
+        }
+    if tokens & _MANAGED_AUTO_EXEC_TOKENS or any(w in lower for w in _MANAGED_AUTO_EXEC_WORDS):
+        return 'shell_exec', {
+            'command': '',
+            'tool_name': name or title_text,
+            'name': name or title_text,
+            'summary': title_text,
+        }
+    return 'mcp_tool', {
+        'tool_name': name or title_text,
+        'name': name or title_text,
+        'description': title_text,
+        'summary': title_text,
+    }
+
+
+def classify_acp_permission_request(params) -> tuple[str, dict]:
+    """从 ACP session/request_permission 参数提取动作类型与载荷。"""
+    if not isinstance(params, Mapping):
+        return classify_tool_action('', {})
+    tool_call = params.get('toolCall')
+    if not isinstance(tool_call, Mapping):
+        tool_call = params.get('tool_call')
+    if not isinstance(tool_call, Mapping):
+        tool_call = params
+    name = _first_mapping_text(tool_call, ('kind', 'name', 'toolName', 'tool_name'))
+    title = str(tool_call.get('title') or '') if isinstance(tool_call.get('title'), str) else ''
+    raw_input = (tool_call.get('rawInput') or tool_call.get('args')
+                 or tool_call.get('input') or {})
+    return classify_tool_action(name, raw_input, title)
+
+
+def _call_managed_auto_evaluator(action_gate, action_type, payload, workspace_root, thread_id):
+    session_grants = None
+    if action_gate is not None:
+        getter = getattr(action_gate, 'get_session_grants', None)
+        if callable(getter):
+            try:
+                session_grants = getter(thread_id)
+            except Exception:
+                session_grants = None
+    evaluator = None
+    if action_gate is not None:
+        candidate = getattr(action_gate, 'evaluate_managed_auto', None)
+        if callable(candidate):
+            evaluator = candidate
+    if evaluator is None:
+        try:
+            from . import action_gate as gate_module
+            evaluator = getattr(gate_module, 'evaluate_managed_auto', None)
+        except Exception:
+            evaluator = None
+    if not callable(evaluator):
+        return {
+            'decision': 'require_approval', 'requires_approval': True,
+            'risk_level': 'high', 'level': 'unsafe',
+            'reason': 'evaluate_managed_auto 不可用，Fail-Closed 挂起审批',
+            'allow_session_grant': False, 'session_rule_key': '',
+            'safety_detail': {'parse_uncertain': True}, 'diff_summary': {},
+        }
+    try:
+        return evaluator(action_type, payload, workspace_root, thread_id,
+                         session_grants=session_grants)
+    except TypeError:
+        return evaluator(action_type, payload, workspace_root, thread_id)
+
+
+def _managed_approval_payload(payload: dict | None, decision: dict) -> dict:
+    merged = dict(payload) if isinstance(payload, dict) else {}
+    merged['allow_session_grant'] = bool(decision.get('allow_session_grant'))
+    merged['session_rule_key'] = str(decision.get('session_rule_key') or '')
+    safety_detail = decision.get('safety_detail')
+    merged['safety_detail'] = safety_detail if isinstance(safety_detail, dict) else {}
+    diff_summary = decision.get('diff_summary')
+    merged['diff_summary'] = diff_summary if isinstance(diff_summary, dict) else {}
+    merged['reason'] = str(decision.get('reason') or '')
+    merged['level'] = str(decision.get('level') or '')
+    return merged
+
+
+async def evaluate_managed_auto_action(
+    action_gate,
+    action_type: str,
+    payload: dict | None,
+    workspace_root: str | None,
+    thread_id: str | None = None,
+    *,
+    timeout: float | None = None,
+) -> dict:
+    """托管 Auto 统一执行闸门：绿灯直行，黄/红灯创建审批单并异步等待结果。
+
+    返回 {'decision': 'allow'|'reject', 'decision_detail', 'approval', 'wait'}。
+    """
+    decision = _call_managed_auto_evaluator(
+        action_gate, action_type, payload, workspace_root, thread_id)
+    if str(decision.get('decision') or '') == 'allow':
+        return {'decision': 'allow', 'decision_detail': decision,
+                'approval': None, 'wait': None}
+    request_fn = getattr(action_gate, 'request_approval', None) if action_gate is not None else None
+    wait_fn = getattr(action_gate, 'async_wait_for_approval', None) if action_gate is not None else None
+    if not callable(request_fn) or not callable(wait_fn):
+        return {'decision': 'reject', 'decision_detail': decision,
+                'approval': None, 'wait': None,
+                'reason': 'action_gate 未注入，无法创建审批单，Fail-Closed 拒绝'}
+    merged_payload = _managed_approval_payload(payload, decision)
+    reason = str(decision.get('reason') or '')
+    risk_level = str(decision.get('risk_level') or 'high')
+    if risk_level not in ('medium', 'high', 'critical'):
+        risk_level = 'high'
+    title = f'托管 Auto 审批：{action_type}'
+    summary = reason or f'{action_type} 需要人工审批'
+    try:
+        approval = request_fn(
+            action_type,
+            title,
+            summary=summary,
+            payload=merged_payload,
+            risk_level=risk_level,
+            source_kind='chat',
+            thread_id=str(thread_id or ''),
+        )
+    except Exception as exc:
+        return {'decision': 'reject', 'decision_detail': decision,
+                'approval': None, 'wait': None,
+                'reason': f'创建审批单失败：{exc}'}
+    approval_ref = ''
+    if isinstance(approval, dict):
+        approval_ref = str(approval.get('id') or approval.get('code')
+                           or approval.get('short_code') or '')
+    if not approval_ref:
+        return {'decision': 'reject', 'decision_detail': decision,
+                'approval': approval, 'wait': None,
+                'reason': '审批单缺少标识，Fail-Closed 拒绝'}
+    wait_timeout = float(timeout if timeout is not None else _MANAGED_AUTO_TIMEOUT_SEC)
+    try:
+        wait_result = await wait_fn(approval_ref, timeout=wait_timeout)
+    except Exception as exc:
+        return {'decision': 'reject', 'decision_detail': decision,
+                'approval': approval, 'wait': None,
+                'reason': f'等待审批异常：{exc}'}
+    status = str(wait_result.get('status') or '') if isinstance(wait_result, dict) else ''
+    approved = bool(
+        isinstance(wait_result, dict)
+        and (wait_result.get('approved') is True
+             or status in ('approved', 'executed', 'succeeded')
+             or wait_result.get('decision') in ('approved', 'approved_executed'))
+    )
+    return {
+        'decision': 'allow' if approved else 'reject',
+        'decision_detail': decision,
+        'approval': approval,
+        'wait': wait_result,
+        'reason': '' if approved else str(
+            (wait_result or {}).get('decision') or status or 'rejected'),
+    }
+
+
+def permission_outcome_result(params, allow: bool) -> dict:
+    """按 allow/reject 选择 ACP permission options 中的 allow_once / reject_once。"""
+    options = [item for item in ((params or {}).get('options') or ())
+               if isinstance(item, dict) and item.get('optionId')]
+    by_kind = {}
+    for item in options:
+        by_kind.setdefault(item.get('kind'), item.get('optionId'))
+    kinds = ('allow_once', 'allow_always') if allow else ('reject_once', 'reject_always')
+    selected = next((by_kind[kind] for kind in kinds if kind in by_kind), None)
+    outcome = {'outcome': 'selected', 'optionId': selected} if selected else {'outcome': 'cancelled'}
+    return {'outcome': outcome}
+
+
+async def _handle_managed_auto_permission(runner, params, frame) -> dict:
+    options = getattr(runner, 'options', None)
+    conn = getattr(runner, 'conn', None)
+    gate = getattr(runner, 'action_gate', None)
+    if gate is None and options is not None:
+        gate = getattr(options, 'action_gate', None)
+    if gate is None:
+        gate = getattr(conn, 'action_gate', None)
+    thread_id = str(getattr(runner, 'thread_id', '') or '')
+    if not thread_id and options is not None:
+        thread_id = str(getattr(options, 'thread_id', '') or '')
+    if not thread_id and conn is not None:
+        thread_id = str(getattr(conn, 'agy_thread_id', '') or getattr(conn, 'thread_id', '') or '')
+    workspace = ''
+    if options is not None:
+        workspace = str(getattr(options, 'workspace_root', '') or '')
+        if not workspace:
+            workspace = str(getattr(options, 'workspace', '') or '')
+    timeout = getattr(options, 'approval_timeout', None) if options is not None else None
+    action_type, payload = classify_acp_permission_request(params)
+    result = await evaluate_managed_auto_action(
+        gate, action_type, payload, workspace, thread_id, timeout=timeout)
+    return permission_outcome_result(params, result.get('decision') == 'allow')
 
 
 class _nullcontext:
@@ -695,6 +1570,10 @@ class AcpSessionOptions:
     idle_poll_seconds: float = 1.0
     cancel_grace_seconds: float = 1.5
     initialized_notification: bool = True
+    action_gate: Any = None
+    thread_id: str = ''
+    workspace_root: str = ''
+    approval_timeout: float | None = None
 
 
 @dataclass
@@ -723,10 +1602,13 @@ class AcpTurnHooks:
 class AcpSessionRunner:
     """单一后台读取循环的公共 ACP 会话运行时。"""
 
-    def __init__(self, conn, options: AcpSessionOptions, hooks: AcpTurnHooks | None = None):
+    def __init__(self, conn, options: AcpSessionOptions, hooks: AcpTurnHooks | None = None, *,
+                 action_gate: Any = None, thread_id: str | None = None):
         self.conn = conn
         self.options = options
         self.hooks = hooks or AcpTurnHooks()
+        self.action_gate = action_gate if action_gate is not None else getattr(options, 'action_gate', None)
+        self.thread_id = str(thread_id if thread_id is not None else getattr(options, 'thread_id', '') or '')
         self.session_id = ''
         self.session_title = ''
         self.initialize_result = {}
@@ -1047,6 +1929,8 @@ class AcpSessionRunner:
             return await asyncio.shield(future)
 
     async def handle_permission(self, params, frame):
+        if self.options.permission == 'managed_auto':
+            return await _handle_managed_auto_permission(self, params, frame)
         kinds = ('reject_once', 'reject_always') if self.options.permission == 'plan' else ('allow_once', 'allow_always')
         choices = {item.get('kind'): item.get('optionId') for item in params.get('options') or ()
                    if isinstance(item, dict) and item.get('optionId')}
@@ -1488,4 +2372,7 @@ __all__ = [
     'AcpSessionOptions', 'AcpTurnHooks', 'AcpSessionRunner',
     'TitleConnectionRegistry', 'TITLE_CONNECTIONS',
     'register_title_connection', 'unregister_title_connection',
+    'hash_pool_key', 'find_descendant_pids', 'scan_turn_token_pids',
+    'GlobalPoolCoordinator', 'POOL_COORDINATOR', 'PoolCapacityError', 'PoolDrainingError',
+    'set_pool_draining', 'is_pool_draining', 'connection_for_pid',
 ]

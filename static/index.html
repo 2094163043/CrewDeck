@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-theme-preset="default">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#f6f7fa" id="metaThemeColor" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="CrewDeck" />
   <title>CrewDeck</title>
@@ -26,8 +27,39 @@
         const saved = localStorage.getItem('tailai_theme') || 'light';
         const t = saved === 'dark' ? 'dark' : 'light';
         document.documentElement.setAttribute('data-theme', t);
+        const savedPreset = localStorage.getItem('tailai_theme_preset');
+        const preset = savedPreset === 'linear' || savedPreset === 'paper' ? savedPreset : 'default';
+        document.documentElement.setAttribute('data-theme-preset', preset);
+        document.documentElement.setAttribute('data-runtime-profile', 'vps');
+        const themeBgs = {
+          default: {light: '#f6f7fa', dark: '#181818'},
+          linear: {light: '#f8f9fb', dark: '#0b0d10'},
+          paper: {light: '#faf9f6', dark: '#161513'},
+        };
         const mc = document.getElementById('metaThemeColor');
-        if (mc) mc.setAttribute('content', t === 'dark' ? '#181818' : '#f6f7fa');
+        if (mc) mc.setAttribute('content', themeBgs[preset][t]);
+        // 首帧前恢复自定义强调色，派生规则与 10_shell_threads.js 保持一致。
+        const savedAccent = localStorage.getItem('tailai_accent_color') || '';
+        const accent = /^#[0-9a-fA-F]{6}$/.test(savedAccent) ? savedAccent.toLowerCase() : '';
+        const root = document.documentElement;
+        if (accent) {
+          const channels = [1, 3, 5].map(i => parseInt(accent.slice(i, i + 2), 16) / 255);
+          const linear = channels.map(v => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+          const luminance = linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+          const whiteContrast = 1.05 / (luminance + 0.05);
+          const ink = whiteContrast >= 4.5 ? '#ffffff' : '#111111';
+          const ringTarget = t === 'dark' ? '#ffffff' : '#111111';
+          const ringChannels = [1, 3, 5].map(i => parseInt(ringTarget.slice(i, i + 2), 16));
+          const accentChannels = [1, 3, 5].map(i => parseInt(accent.slice(i, i + 2), 16));
+          const ring = '#' + ringChannels.map((v, i) => Math.round(accentChannels[i] * 0.62 + v * 0.38).toString(16).padStart(2, '0')).join('');
+          root.setAttribute('data-custom-accent', '1');
+          root.style.setProperty('--accent', accent);
+          root.style.setProperty('--accent-soft', `rgba(${accentChannels.join(', ')}, ${t === 'dark' ? '0.20' : '0.10'})`);
+          root.style.setProperty('--accent-ring', ring);
+          root.style.setProperty('--accent-ink', ink);
+        } else {
+          root.removeAttribute('data-custom-accent');
+        }
         const w = localStorage.getItem('tailai_chat_width') || 'full';
         document.documentElement.setAttribute('data-chat-width', w === 'wide' || w === 'standard' ? w : 'full');
         if (typeof fetch === 'function') {
@@ -40,6 +72,7 @@
           document.addEventListener('DOMContentLoaded', revealLock, { once: true });
           window.__TAILAI_EARLY_AUTH_PROMISE__ = fetch('/api/auth/status', {
             credentials: 'same-origin',
+            cache: 'no-store',
             headers: { Accept: 'application/json' }
           }).then(async resp => {
             const status = await resp.json().catch(() => null);
@@ -48,6 +81,18 @@
               window.__tailaiBootstrapPreload = fetch('/api/bootstrap', {
                 credentials: 'same-origin',
                 headers: { Accept: 'application/json' }
+              }).then(resp => {
+                if (resp && resp.ok && typeof resp.clone === 'function') {
+                  try {
+                    resp.clone().json().then(data => {
+                      const rt = data && data.runtime;
+                      const rawProfile = rt && (rt.profile || (rt.capabilities && rt.capabilities.profile));
+                      const profile = rawProfile === 'local' ? 'local' : 'vps';
+                      root.setAttribute('data-runtime-profile', profile);
+                    }).catch(() => {});
+                  } catch (_) {}
+                }
+                return resp;
               }).catch(() => null);
             } else {
               // 未确认解锁前不预取 bootstrap，避免必然的 401 与缓存壳层闪现。
@@ -66,11 +111,11 @@
   </script>
   <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/static/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="/static/app.css?v=0611cc19e9" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261216-auth" />
+  <link rel="stylesheet" href="/static/app.css?v=53ef4ee407" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261219-auth" />
   <link rel="preload" href="/static/vendor/markdown-it.min.js?v=20261206-perf" as="script" />
   <link rel="preload" href="/static/vendor/purify.min.js?v=20261206-perf" as="script" />
-  <script defer src="/static/app.js?v=b7b43b4cf4"></script>
+  <script defer src="/static/app.js?v=1f5ef1d6c0"></script>
 </head>
 <body>
   <div id="loadBar" aria-hidden="true"></div>
@@ -131,7 +176,7 @@
       <div id="pcFilterBox" class="pc-filter-box" hidden>
         <div class="pc-eng-chips" id="pcEngChips">
           <button type="button" class="pc-eng-chip is-active" data-pc-eng="">全部</button>
-          <button type="button" class="pc-eng-chip" data-pc-eng="agy">AGY</button>
+          <button type="button" class="pc-eng-chip" data-pc-eng="agy">Antigravity</button>
           <button type="button" class="pc-eng-chip" data-pc-eng="codex">Codex</button>
           <button type="button" class="pc-eng-chip" data-pc-eng="claude">Claude</button>
           <button type="button" class="pc-eng-chip" data-pc-eng="workbuddy">WB</button>
@@ -153,7 +198,7 @@
       </div>
       <div id="threadList" class="thread-list"></div>
 
-      <div class="settings-footer"><button id="sideExtensionsBtn" class="soft-btn" type="button" title="扩展中心（Skill · 市场 · MCP · 插件）"><span class="side-ic" data-ic="puzzle"></span><span>扩展</span></button><button id="sideSettingsBtn" class="soft-btn" type="button"><span class="side-ic" data-ic="settings"></span><span>设置</span></button><button id="sideRefreshBtn" class="ghost-icon-btn" type="button" title="刷新页面与最新资源" aria-label="刷新页面"><span data-ic="refresh"></span></button><button id="themeBtn" class="ghost-icon-btn" type="button" title="切换浅色/深色" aria-label="切换主题"></button></div>
+      <div class="settings-footer"><button id="sideSettingsBtn" class="soft-btn" type="button"><span class="side-ic" data-ic="settings"></span><span>设置</span></button><button id="themeBtn" class="ghost-icon-btn" type="button" title="切换浅色/深色" aria-label="切换主题"></button></div>
     </aside>
 
     <!-- Main Open Canvas with Ambient Light -->
@@ -175,12 +220,12 @@
 
         <div class="fh-right">
           <button id="coworkChipBtn" class="top-usage-btn" type="button" data-cowork-open="skills" title="当前会话助手预设与三层 Skills" aria-label="助手与技能"><span class="top-usage-ic" data-ic="sparkles"></span><span id="coworkChipText">技能</span></button>
-          <button id="topInboxBtn" class="top-usage-btn" type="button" aria-label="全局待办"><span class="top-usage-ic" data-ic="bell"></span><span>待办</span><b id="topInboxBadge" hidden>0</b></button>
+          <button id="topInboxBtn" class="top-usage-btn" type="button" title="待办与通知" aria-label="全局待办"><span class="top-usage-ic" data-ic="bell"></span><b id="topInboxBadge" hidden>0</b></button>
           <button id="topUsageBtn" class="top-usage-btn" type="button" title="用量与配额 (/usage)" aria-label="用量与配额">
             <span class="top-usage-ic" data-ic="chart"></span>
             <span class="top-usage-lbl">用量</span>
           </button>
-          <button id="topPtyBtn" class="top-usage-btn" type="button" data-open-pty="1" title="打开宿主机原生终端" aria-label="打开终端"><span class="top-usage-ic" data-ic="terminal"></span><span class="top-usage-lbl">终端</span></button>
+          <button id="topPtyBtn" class="top-usage-btn" type="button" data-open-pty="1" title="打开宿主机原生终端" aria-label="打开终端"><span class="top-usage-ic" data-ic="terminal"></span><span class="top-usage-lbl">终端</span><span id="topPtyBadge" class="top-pty-badge mono" hidden></span></button>
           <button id="topMultiChatBtn" class="top-usage-btn" type="button" title="多对话并排看板 (/split)" aria-label="多对话并排"><span class="top-usage-ic" data-ic="columns"></span><span class="top-usage-lbl">并排</span></button>
           <div class="pc-combo-pill" id="topPcCombo" hidden><button id="topPcModeBtn" class="pc-top-pill" type="button" title="查看本机会话同步与 A/B 双档状态">
             <i id="topPcDot" class="live-dot"></i>
@@ -291,7 +336,10 @@
           </div>
 
           <div class="composer-island">
-            <small id="turnHint" role="status" hidden></small>
+            <div id="composerRunningRow" class="composer-running-row" hidden>
+              <small id="turnHint" role="status" hidden></small>
+              <button id="queueBtnMobile" class="composer-steer-btn composer-queue-secondary" type="button" hidden title="当前轮结束后按顺序发送">排队发送</button>
+            </div>
             <div id="waitRelayTray" class="wr-tray-host" hidden aria-live="polite"></div>
             <div id="queueTray" class="queue-tray" hidden aria-live="polite"></div>
             <div id="quoteTray" class="quote-tray" hidden aria-live="polite"></div>
@@ -316,7 +364,7 @@
                 <div id="modelModeCombo" class="model-mode-combo">
                   <button id="modelChipBtn" class="pill-trigger is-model" type="button" aria-expanded="false" aria-controls="modelPopover" aria-haspopup="dialog" title="切换引擎与模型">
                     <span id="modelChipIcon" class="provider-dot"></span>
-                    <span id="modelChipLabel">Gemini</span>
+                    <span id="modelChipLabel">Antigravity</span>
                     <span id="modelChipDepth" hidden></span>
                   </button>
                   <button id="modeChipBtn" aria-expanded="false" aria-controls="modelPopover" class="pill-trigger is-subtle" type="button" aria-haspopup="dialog" title="切换执行模式">
@@ -324,23 +372,28 @@
                   </button>
                 </div>
                 <button id="contextChipBtn" aria-expanded="false" aria-controls="contextPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前会话上下文窗口拆解 (/context)" hidden>
-                    <svg class="ctx-ring" viewBox="0 0 18 18" width="13" height="13">
-                      <circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="2.2"/>
-                      <circle id="ctxRingArc" cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="0 41" transform="rotate(-90 9 9)"/>
-                    </svg>
-                    <span id="contextChipText">0k</span>
+                    <span id="contextChipText">已用 0</span>
                     <span id="contextChipExtra" class="ctx-extra" aria-hidden="true"></span>
-                  </button>
+                </button>
+                <button id="quotaChipBtn" aria-expanded="false" aria-controls="quotaPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前引擎配额" hidden>
+                    <svg class="quota-ring" viewBox="0 0 18 18" width="13" height="13" aria-hidden="true">
+                        <circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="2.2"/>
+                        <circle id="quotaRingArc" cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="0 41" transform="rotate(-90 9 9)"/>
+                    </svg>
+                    <span id="quotaChipText">查配额</span>
+                    <span id="quotaChipReset" class="quota-chip-reset" hidden></span>
+                </button>
                 <button id="speedChip" class="pill-trigger is-subtle mono speed-chip-btn" type="button" aria-expanded="false" aria-controls="statsPopover" aria-haspopup="dialog" title="查看当前会话统计" hidden><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 17a9 9 0 1 1 18 0M12 15l5-6"/></svg><span></span></button>
               </div>
               <button type="button" id="composerMoreBtn" class="pill-trigger is-subtle composer-more-btn" aria-expanded="false" aria-controls="composerMoreTools">更多 <span class="chevron" data-ic="chevronDown"></span></button>
               <div id="composerMoreTools" class="composer-more-tools is-collapsed">
                 <button id="exitChipBtn" class="pill-trigger" type="button" title="切换进程级防裸连 AI 出口">
                   <span id="exitChipDot" class="live-dot is-ok"></span>
-                  <span id="exitChipLabel">默认直连</span>
+                  <span id="exitChipLabel">新加坡直出</span>
                   <span class="chevron" data-ic="chevronDown"></span>
                 </button>
               </div>
+              <span class="composer-bar-break" aria-hidden="true"></span>
               <div class="composer-actions">
                 <button id="queueBtn" class="composer-steer-btn" type="button" hidden title="当前轮结束后按顺序发送 (Tab)">排队发送</button>
                 <button id="stopBtn" class="send-orb is-stop" type="button" hidden aria-label="停止生成" title="停止当前运行"><span id="stopBtnIcon" data-ic="stop"></span></button>
@@ -384,11 +437,12 @@
     </aside>
     <button id="branchShade" type="button" hidden aria-label="关闭侧边对话"></button>
     <aside id="branchPane" class="branch-pane" hidden aria-label="侧边对话">
+      <div id="branchResizer" class="branch-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调节侧边对话宽度" tabindex="0" title="拖动调节宽度，双击恢复默认"></div>
       <header><strong id="branchTitle">侧边对话</strong><button id="branchBack" class="soft-btn" type="button">回到分叉点</button><button id="branchClose" class="soft-btn" type="button" aria-label="收起侧边对话">收起</button></header>
       <p class="branch-note">分支消息不会写回主线，工作区文件共享。</p>
       <button id="branchOlder" type="button" class="soft-btn" hidden>↑ 查看更早消息</button>
       <div id="branchLog" class="branch-log"></div>
-      <form id="branchForm"><label for="branchInput">只发到侧边对话</label><textarea id="branchInput" rows="3" placeholder="在这条分支里追问…"></textarea><div><span id="branchStatus" role="status"></span><button id="branchQueue" class="soft-btn" type="button" hidden>排队发送</button><button id="branchStop" class="soft-btn" type="button" hidden>停止</button><button id="branchSend" class="solid-btn">发送</button></div></form>
+      <form id="branchForm"><label for="branchInput">只发到侧边对话</label><textarea id="branchInput" rows="3" enterkeyhint="send" placeholder="在这条分支里追问…"></textarea><div id="branchFiles" class="branch-files" role="list" aria-label="侧边对话待发附件" hidden></div><input id="branchFileInput" class="sr-only" type="file" multiple tabindex="-1" aria-label="选择侧边对话附件"><span id="branchStatus" role="status" aria-live="polite"></span><div class="branch-actions"><button id="branchAttachBtn" class="soft-btn branch-attach-btn" type="button" title="添加图片或文件到侧边对话" aria-label="添加侧边对话附件"><span class="branch-attach-icon" aria-hidden="true">＋</span><span class="branch-attach-label">附件</span></button><button id="branchQueue" class="soft-btn" type="button" hidden>排队发送</button><button id="branchStop" class="soft-btn" type="button" hidden>停止</button><button id="branchSend" class="solid-btn">发送</button></div></form>
     </aside>
   </div>
 
@@ -415,7 +469,7 @@
           <span id="ptyCwdChip" class="pty-cwd-chip mono" hidden></span>
           <button id="ptyExitBtn" class="pty-pill is-exit" type="button" title="切换终端实时代理出口">
             <span class="live-dot is-ok"></span>
-            <span id="ptyExitLabel">默认直连</span>
+            <span id="ptyExitLabel">新加坡直出</span>
             <span class="pty-caret">▾</span>
           </button>
           <span id="ptyConnState" class="pty-conn-state" aria-live="polite">连接中…</span>
@@ -434,7 +488,7 @@
             <div id="ptyLoginMenu" class="pty-login-menu" role="menu" hidden>
               <div class="pty-login-menu-head">引擎与 CLI 授权登录</div>
               <div id="ptyLoginGrid" class="pty-login-grid">
-                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="agy">登 AGY</button>
+                <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="agy">登 Antigravity</button>
                 <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="codex">登 Codex</button>
                 <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="claude">登 Claude</button>
                 <button type="button" class="pty-menu-item" role="menuitem" data-pty-login="kimi">登 Kimi</button>
@@ -449,8 +503,20 @@
             </div>
           </div>
           <button type="button" class="pty-pill" id="ptyClearBtn" title="清屏 (Ctrl+L)">清屏</button>
-          <button type="button" class="pty-close-btn dialog-close-btn" id="ptyCloseBtn" aria-label="关闭终端" title="关闭终端 (Esc)">✕</button>
+          <button type="button" class="pty-pill pty-minimize-btn" id="ptyMinimizeBtn" title="隐藏到侧边并保持后台运行 (Esc)" aria-label="隐藏到侧边并保持后台运行">
+            <svg class="pty-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/><polyline points="10 9 13 12 10 15"/></svg>
+            <span>隐藏</span>
+          </button>
+          <button type="button" class="pty-close-btn dialog-close-btn" id="ptyCloseBtn" aria-label="关闭当前终端并结束进程" title="关闭当前终端并结束进程">✕</button>
         </div>
+      </div>
+
+      <div id="ptyTabBar" class="pty-tabbar" role="tablist" aria-label="已打开的终端" data-mc-no-slider>
+        <div id="ptyTabList" class="pty-tab-list"></div>
+        <button type="button" id="ptyNewTabBtn" class="pty-tab-new" title="新建终端会话 (上限 6 个)" aria-label="新建终端会话">
+          <span aria-hidden="true">＋</span>
+          <span class="pty-tab-new-lbl">新建</span>
+        </button>
       </div>
 
       <div id="ptyQuickBar" class="pty-quick-bar" aria-label="终端快捷命令">
@@ -469,7 +535,7 @@
 
       <form id="ptyQuickForm" class="pty-quick-form" hidden>
         <input id="ptyCmdLabelInp" type="text" class="pty-q-inp is-label" maxlength="24" aria-label="按钮名称" placeholder="按钮名称（如：看日志）" required autocomplete="off" />
-        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="命令内容（如：journalctl -u tail-ai-hub -n 40）" required autocomplete="off" spellcheck="false" />
+        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="命令内容（如：journalctl -u crewdeck-hub -n 40）" required autocomplete="off" spellcheck="false" />
         <div class="pty-quick-actions">
           <label class="pty-q-check" title="勾选后点击只输入命令，不自动按回车执行"><input type="checkbox" id="ptyCmdFillOnly" /><span>仅填入</span></label>
           <button type="submit" class="pty-pill is-highlight">保存</button>
@@ -526,18 +592,25 @@
       <div class="lock-fields">
         <label class="lock-field" for="unlockUser">
           <span>管理员用户名</span>
-          <input id="unlockUser" name="username" type="text" class="clean-input" placeholder="管理员用户名" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+          <input id="unlockUser" name="username" type="text" class="clean-input" placeholder="管理员用户名" autocomplete="username" autocapitalize="none" spellcheck="false" enterkeyhint="next" required />
         </label>
         <label class="lock-field" for="unlockInput">
           <span>密码</span>
           <div class="lock-pass-wrap">
-            <input id="unlockInput" name="password" type="password" class="clean-input" placeholder="输入管理员密码" autocomplete="current-password" required />
+            <input id="unlockInput" name="password" type="password" class="clean-input" placeholder="输入管理员密码" autocomplete="current-password" enterkeyhint="done" required />
             <button type="button" id="unlockTogglePwd" class="lock-eye-btn" aria-label="显示或隐藏密码" aria-pressed="false">显示</button>
           </div>
         </label>
       </div>
       <div id="unlockErr" class="err-msg" hidden role="alert"></div>
       <button type="submit" id="unlockSubmitBtn" class="solid-btn">登录</button>
+      <div class="lock-aux-actions">
+        <button type="button" id="unlockProbeBtn" class="lock-probe-btn">
+          <svg class="lock-probe-ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><polyline points="20 4 20 11 13 11"/></svg>
+          <span id="unlockProbeLabel">检测节点 / 刷新</span>
+        </button>
+        <div id="unlockProbeStatus" class="lock-probe-status" role="status" aria-live="polite" hidden></div>
+      </div>
     </form>
   </div>
 
@@ -558,6 +631,16 @@
     </div>
   </section>
   <div id="uxToast" class="ux-toast" hidden role="status" aria-live="polite"></div>
+  <button id="ptySideDock" class="pty-side-dock" type="button" hidden aria-label="展开隐藏的终端">
+    <span class="pty-dock-status" aria-hidden="true"></span>
+    <span class="pty-dock-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
+    <span class="pty-dock-meta">
+      <strong id="ptyDockCount" class="pty-dock-count mono">1</strong>
+      <span class="pty-dock-label">终端</span>
+    </span>
+    <span id="ptyDockUnread" class="pty-dock-unread" hidden aria-hidden="true"></span>
+    <span id="ptyDockTip" class="pty-dock-tip" role="tooltip" aria-hidden="true"></span>
+  </button>
   <div id="taskPopupStack" class="task-popup-stack" aria-live="polite" aria-label="任务完成提醒"></div>
 
 <!-- 首次 / 桌面版推荐设置向导：独立轻量层，可跳过且不自动改写安全配置。 -->
@@ -566,6 +649,7 @@
 <section id="modePopover" role="dialog" aria-label="执行模式与子代理配置" aria-hidden="true" hidden></section>
 <section id="contextPopover" role="dialog" aria-label="上下文窗口" hidden></section>
 <section id="statsPopover" role="dialog" aria-label="会话统计" hidden></section>
+<section id="quotaPopover" role="dialog" aria-label="引擎配额" hidden></section>
 <section id="modelPopover" role="dialog" aria-label="模型与执行模式" hidden></section>
 <section id="sideFilterPopover" role="dialog" aria-label="侧栏筛选与分组" hidden>
   <div id="sideFilterMain" class="side-filter-card">

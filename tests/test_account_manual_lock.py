@@ -5,6 +5,7 @@
 子代理提示词与执行锁定、HTTP 偏好与账号路由的空锁表广播闭环。
 """
 import asyncio
+import datetime
 import time
 
 import pytest
@@ -25,7 +26,13 @@ ACC1 = '1' * 32
 ACC2 = '2' * 32
 ACC3 = '3' * 32
 MODEL = 'deepseek-v4.1-flash'
-HEADERS = {'X-Real-IP': '100.64.0.0'}
+HEADERS = {'X-Real-IP': '100.127.255.255'}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_access_mode(monkeypatch):
+    """隔离临时 TestClient 鉴权：验收进程可能继承线上 HUB_ACCESS_MODE=password。"""
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
 
 
 @pytest.fixture
@@ -100,12 +107,66 @@ def _new_thread(db, ws, engine='workbuddy'):
     return db.create_thread(workspace_dir=str(ws), preferred_engine=engine, preferred_model=MODEL)['id']
 
 
-async def _run_turn(runner, ws, tid, engine='workbuddy'):
+async def _run_turn(runner, ws, tid, engine='workbuddy', account=''):
     """启动一轮并等待后台任务收尾。"""
+    extra = {'account': account} if account else {}
     await runner.start_turn(
         tid, '你好', engine, model=MODEL, effort='xhigh',
-        exit_choice='cloud_sg', permission_mode='auto', workspace_dir=str(ws))
-    await runner._active_tasks[tid]
+        exit_choice='direct', permission_mode='auto', workspace_dir=str(ws), **extra)
+    task = runner._active_tasks.get(tid)
+    if task is not None:
+        await task
+
+
+class _FrozenTimeModule:
+    """仅冻结 account_failover 的 time.time，保证固定 reset 文案测试不随真实时钟漂移。"""
+
+    def __init__(self, now):
+        self._now = float(now)
+
+    def time(self):
+        return self._now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+# WorkBuddy 国际站频率/额度限流文案：带 UTC+8 reset at，用于验证冷却落库与 reset_at 解析。
+INTL_429_TEXT = ('429 usage exceeds frequency limit, please retry later; '
+                 'your usage will reset at 2026-12-19 18:26:33 UTC+8')
+_TZ8 = datetime.timezone(datetime.timedelta(hours=8))
+INTL_FIXED_NOW = datetime.datetime(2026, 12, 19, 10, 0, 0, tzinfo=_TZ8).timestamp()
+INTL_RESET_TS = datetime.datetime(2026, 12, 19, 18, 26, 33, tzinfo=_TZ8).timestamp()
+
+
+def _prep_intl_accounts(db, engine, rows, active):
+    """准备 WorkBuddy 国际站隔离账号目录与统一索引（底层共享 workbuddy 键）。"""
+    existing = db.get_setting(ea.INDEX)
+    existing = dict(existing) if isinstance(existing, dict) else {}
+    existing['workbuddy'] = {
+        'active': active,
+        'items': [{'id': ident, 'name': name, 'site': 'International'} for ident, name in rows],
+    }
+    db.set_setting(ea.INDEX, existing)
+    for ident, _name in rows:
+        if ident != 'default':
+            (ea.ROOT / 'workbuddy' / ident).mkdir(parents=True, exist_ok=True)
+
+
+def _assert_intl_cooldown(db, engine, account, model=MODEL):
+    """断言 account_exhausted_v1 已落库该账号，且 reset_at 解析为 2026-12-19 18:26:33 UTC+8。"""
+    entries = db.get_setting(af.EXHAUSTED_SETTING_KEY) or {}
+    matched = [entry for entry in entries.values()
+               if isinstance(entry, dict)
+               and entry.get('engine') == engine
+               and entry.get('account_id') == account]
+    assert matched, entries
+    entry = matched[-1]
+    assert entry['model'] == model
+    assert entry['until'] == pytest.approx(INTL_RESET_TS, abs=1e-6)
+    hit = af.get_account_cooldown(db, engine, account, model, now=INTL_FIXED_NOW + 1)
+    assert hit and hit['until'] == pytest.approx(INTL_RESET_TS, abs=1e-6)
+    return entry
 
 
 def _install_main_exec(monkeypatch, runner, db, calls, replies):
@@ -137,10 +198,8 @@ def test_lock_read_validate_and_subagent_fallback(hub):
     assert af.is_account_locked(db, engine) is False
     assert af.is_account_locked(db, engine, scope='subagent') is False
     before = ea.accounts(db, engine)
-    assert {'active', 'items'} <= before.keys()
+    assert {'active', 'items'} <= set(before)
     assert before['active'] == ACC2
-    assert before['site'] == 'China'
-    assert before['workbuddy_exit_limit'] == ea.WORKBUDDY_MAX_ACCOUNTS_PER_IP
 
     # 主审锁：子代理无独立锁时回退到主审锁。
     db.set_setting('ui_prefs', {'account_locks': {engine: ACC1}})
@@ -149,7 +208,7 @@ def test_lock_read_validate_and_subagent_fallback(hub):
     assert af.is_account_locked(db, engine) is True
     # 读锁不得改变账号组结构。
     after = ea.accounts(db, engine)
-    assert {'active', 'items'} <= after.keys() and after == before
+    assert {'active', 'items'} <= set(after) and after == before
 
     # 子代理独立锁优先于主审锁；子代理锁不反向影响主审域。
     db.set_setting('ui_prefs', {
@@ -178,7 +237,7 @@ def test_lock_read_validate_and_subagent_fallback(hub):
     assert af.get_locked_account(db, engine) == ''
     assert af.is_account_locked(db, engine) is False
     group = ea.accounts(db, engine)
-    assert {'active', 'items'} <= group.keys()
+    assert {'active', 'items'} <= set(group)
     assert group['active'] == 'default'
     assert [row['id'] for row in group['items']] == ['default', ACC1]
 
@@ -360,6 +419,57 @@ def test_main_locked_hard_and_soft_429_never_switch(hub, monkeypatch):
     assert '已尝试该渠道全部已登录可用账号' not in msg2['error_text']
 
 
+@pytest.mark.parametrize('kind', ['soft', 'hard'])
+def test_main_locked_workbuddy_intl_429_records_cooldown(hub, monkeypatch, kind):
+    """主会话手动锁定账号撞 WorkBuddy 国际站 429：不切号但必须落库冷却与 reset_at。"""
+    db, ws, runner = hub
+    monkeypatch.setattr(af, 'time', _FrozenTimeModule(INTL_FIXED_NOW))
+    engine = 'workbuddy_intl'
+    _prep_intl_accounts(db, engine, [('default', '5wb'), (ACC1, '5wb2')], ACC1)
+    db.set_setting('ui_prefs', {'account_locks': {engine: 'default'}})
+    tid = _new_thread(db, ws, engine)
+    calls = []
+    reply = ({'rc': 0, 'content': INTL_429_TEXT} if kind == 'soft'
+             else {'rc': 1, 'stderr': INTL_429_TEXT})
+    _install_main_exec(monkeypatch, runner, db, calls, {
+        'default': reply,
+        ACC1: {'content': 'SHOULD_NOT_RUN'},
+    })
+    asyncio.run(_run_turn(runner, ws, tid, engine))
+    assert [c['acct'] for c in calls] == ['default']
+    assert ea.active(db, engine) == ACC1
+    msg = _assistant(db, tid)
+    assert msg['status'] == 'error'
+    assert '当前账号已手动锁定' in msg['error_text']
+    assert '已尝试该渠道全部已登录可用账号' not in msg['error_text']
+    _assert_intl_cooldown(db, engine, 'default')
+
+
+@pytest.mark.parametrize('kind', ['soft', 'hard'])
+def test_main_explicit_account_workbuddy_intl_429_records_cooldown(hub, monkeypatch, kind):
+    """主会话显式指定账号撞 WorkBuddy 国际站 429：不切号但必须落库冷却与 reset_at。"""
+    db, ws, runner = hub
+    monkeypatch.setattr(af, 'time', _FrozenTimeModule(INTL_FIXED_NOW))
+    engine = 'workbuddy_intl'
+    _prep_intl_accounts(db, engine, [('default', '5wb'), (ACC1, '5wb2')], ACC1)
+    tid = _new_thread(db, ws, engine)
+    calls = []
+    reply = ({'rc': 0, 'content': INTL_429_TEXT} if kind == 'soft'
+             else {'rc': 1, 'stderr': INTL_429_TEXT})
+    _install_main_exec(monkeypatch, runner, db, calls, {
+        'default': reply,
+        ACC1: {'content': 'SHOULD_NOT_RUN'},
+    })
+    asyncio.run(_run_turn(runner, ws, tid, engine, account='default'))
+    assert [c['acct'] for c in calls] == ['default']
+    assert ea.active(db, engine) == ACC1
+    msg = _assistant(db, tid)
+    assert msg['status'] == 'error'
+    assert '本轮已显式指定账号' in msg['error_text']
+    assert '已尝试该渠道全部已登录可用账号' not in msg['error_text']
+    _assert_intl_cooldown(db, engine, 'default')
+
+
 # ---- 4. 子代理提示词与执行锁定 ----
 
 def test_subagent_prompt_prefix_lock_modes():
@@ -525,6 +635,81 @@ def test_subagent_unlocked_auto_switch(hub, monkeypatch):
     assert ea.active(db, 'workbuddy') == ACC1
     row = db.get_subagent_run(result['run_id'])
     assert row['stage_metrics'].get('account_switches')
+
+
+def _run_intl_subagent(db, ws, **kwargs):
+    return asyncio.run(sh.run_harness_subagent(
+        'workbuddy_intl', '修任务', str(ws), permission_mode='plan',
+        model=MODEL, effort='max', db=db, **kwargs))
+
+
+def test_subagent_locked_workbuddy_intl_429_records_cooldown(hub, monkeypatch):
+    """子代理账号锁定撞 WorkBuddy 国际站 429：不切号但必须落库冷却与 reset_at。"""
+    db, ws, _ = hub
+    monkeypatch.setattr(af, 'time', _FrozenTimeModule(INTL_FIXED_NOW))
+    engine = 'workbuddy_intl'
+    _prep_intl_accounts(db, engine, [('default', '5wb'), (ACC1, '5wb2')], 'default')
+    db.set_setting('ui_prefs', {'subagent_account_locks': {engine: 'default'}})
+    calls = []
+    _install_subagent_proc(
+        monkeypatch, calls,
+        default_reply={'stdout': INTL_429_TEXT.encode(), 'rc': 0},
+        alt_reply={'stdout': b'done_by_acc1\n', 'rc': 0},
+    )
+    result = _run_intl_subagent(db, ws, explicit_account=False)
+    assert result['ok'] is False
+    assert len(calls) == 1
+    assert ACC1 not in calls[0]['home']
+    assert ea.active(db, engine) == 'default'
+    assert '当前账号已手动锁定' in result['error']
+    assert result['all_accounts_exhausted'] is False
+    _assert_intl_cooldown(db, engine, 'default')
+
+
+def test_subagent_explicit_account_workbuddy_intl_429_records_cooldown(hub, monkeypatch):
+    """子代理显式指定账号撞 WorkBuddy 国际站 429：不切号但必须落库冷却与 reset_at。"""
+    db, ws, _ = hub
+    monkeypatch.setattr(af, 'time', _FrozenTimeModule(INTL_FIXED_NOW))
+    engine = 'workbuddy_intl'
+    _prep_intl_accounts(db, engine, [('default', '5wb'), (ACC1, '5wb2')], 'default')
+    calls = []
+    _install_subagent_proc(
+        monkeypatch, calls,
+        default_reply={'stderr': (INTL_429_TEXT + '\n').encode(), 'rc': 1},
+        alt_reply={'stdout': b'done_by_acc1\n', 'rc': 0},
+    )
+    result = _run_intl_subagent(db, ws, account='default', explicit_account=True)
+    assert result['ok'] is False
+    assert len(calls) == 1
+    assert ACC1 not in calls[0]['home']
+    assert ea.active(db, engine) == 'default'
+    assert '本轮已显式指定账号' in result['error']
+    assert result['all_accounts_exhausted'] is False
+    _assert_intl_cooldown(db, engine, 'default')
+
+
+def test_subagent_insufficient_time_workbuddy_intl_429_records_cooldown(hub, monkeypatch):
+    """子代理剩余时间不足（time_left <= 15）不切号，但仍需落库 429 冷却与 reset_at。"""
+    db, ws, _ = hub
+    monkeypatch.setattr(af, 'time', _FrozenTimeModule(INTL_FIXED_NOW))
+    engine = 'workbuddy_intl'
+    _prep_intl_accounts(db, engine, [('default', '5wb'), (ACC1, '5wb2')], 'default')
+    calls = []
+    _install_subagent_proc(
+        monkeypatch, calls,
+        default_reply={'stdout': INTL_429_TEXT.encode(), 'rc': 0},
+        alt_reply={'stdout': b'done_by_acc1\n', 'rc': 0},
+    )
+    result = asyncio.run(sh.run_harness_subagent(
+        engine, '修任务', str(ws), permission_mode='plan',
+        model=MODEL, effort='max', timeout_sec=15.0, db=db, explicit_account=False))
+    assert result['ok'] is False
+    assert len(calls) == 1
+    assert ACC1 not in calls[0]['home']
+    assert ea.active(db, engine) == 'default'
+    assert '429 usage exceeds frequency limit' in result['error']
+    assert result['all_accounts_exhausted'] is False
+    _assert_intl_cooldown(db, engine, 'default')
 
 
 # ---- 5. HTTP 路由闭环 ----

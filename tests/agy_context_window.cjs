@@ -5,6 +5,26 @@ const vm = require('node:vm');
 const http = require('node:http');
 const {spawn} = require('node:child_process');
 const {setTimeout: delay} = require('node:timers/promises');
+
+// 极简 VM 中 window.document 可能缺失、为空对象或没有 DOM 方法；配额模块必须安全空转。
+const quotaSource = fs.readFileSync(require.resolve('../static/src/89_composer_quota.js'), 'utf8');
+const quotaSandboxes = [
+  {window: {}},
+  {window: {document: null}},
+  {window: {document: {}}},
+  {window: {document: {getElementById: null}}},
+  {window: {document: {readyState: 'loading'}}},
+  {window: {}, document: {}},
+  {window: {}, document: {getElementById() { return null; }, addEventListener() {}, removeEventListener() {}}},
+];
+for (const sandbox of quotaSandboxes) {
+  assert.doesNotThrow(() => vm.runInNewContext(quotaSource, sandbox, {filename: '89_composer_quota.js'}));
+  const api = sandbox.window.CrewDeckComposerQuota;
+  assert.equal(api.mount(), false);
+  assert.equal(api.installed, false);
+  assert.doesNotThrow(() => api.unmount());
+}
+
 const js = fs.readFileSync(require.resolve('../static/app.js'),'utf8');
 const exported = js.replace('  init();',
   'Object.assign(globalThis,{state,bindMeters,bindOverview,contextCard,computeActiveContextStats,stageDetail,ensureStageMetrics,usageLabel,mergeLiveMessages,mergeAgyWindowMetrics,agyPromptUsage,legacySlimAgyMulti,renderContextChip,applyAgyAutoCompactTokens,getAgyAutoCompactTokens,parseAgyAutoCompactTokens,selectedWindow,openSettingsSheet,applyTheme,closeMeter,openContextBreakdownSheet});');
@@ -17,7 +37,7 @@ const known={...prompt,stage_metrics:{...prompt.stage_metrics,context_snapshot:s
 const native={...known,stage_metrics:{...known.stage_metrics,context_snapshot:{...snap,source:'agy_native_step',
   input_tokens:204073,output_tokens:1219,cached_tokens:186404,cache_reported:true,prev_input_tokens:197058}}};
 const old={...prompt,stage_metrics:{...bill,api_steps:[{...bill,duration_ms:327253}]}};
-const env={navigator:{},window:{},document:{addEventListener(){}},localStorage:{getItem:()=>null,setItem:()=>{}},setTimeout:()=>0,clearTimeout:()=>{},queueMicrotask:()=>{}};
+const env={navigator:{},window:{},document:{addEventListener(){},getElementById(){return null;}},localStorage:{getItem:()=>null,setItem:()=>{}},setTimeout:()=>0,clearTimeout:()=>{},queueMicrotask:()=>{}};
 const context=vm.createContext(env);
 vm.runInContext(exported,context);
 // app.js 是既有构建产物；单测直接叠加白名单源码中的最新函数，避免依赖被禁止的构建步骤。
@@ -123,13 +143,13 @@ const liveNonAgy={...otherEngine,thinking:'已经展示的完整思考',stage_me
 const snapshotNonAgy={...otherEngine,content:'快照权威正文',model:'snapshot-model',input_tokens:99,thinking:'瘦身片段',
   stage_metrics:{input_tokens:99,trace_stream:[{id:'trace-1',kind:'thinking',text:'短',truncated:true}]}};
 const mergedNonAgy=env.mergeLiveMessages([snapshotNonAgy],[liveNonAgy],true)[0];
-assert.notEqual(mergedNonAgy,snapshotNonAgy,'非 AGY 同 ID 流式快照应合并内存保真字段');
-assert.equal(mergedNonAgy.content,'快照权威正文','非 AGY 快照标量正文仍以 snapshot 为准');
-assert.equal(mergedNonAgy.model,'snapshot-model','非 AGY 快照标量模型仍以 snapshot 为准');
-assert.equal(mergedNonAgy.input_tokens,99,'非 AGY 快照顶层标量仍以 snapshot 为准');
-assert.equal(mergedNonAgy.thinking,'已经展示的完整思考','非 AGY 瘦身快照不得冲短 thinking');
+assert.notEqual(mergedNonAgy,snapshotNonAgy,'非 Antigravity 同 ID 流式快照应合并内存保真字段');
+assert.equal(mergedNonAgy.content,'快照权威正文','非 Antigravity 快照标量正文仍以 snapshot 为准');
+assert.equal(mergedNonAgy.model,'snapshot-model','非 Antigravity 快照标量模型仍以 snapshot 为准');
+assert.equal(mergedNonAgy.input_tokens,99,'非 Antigravity 快照顶层标量仍以 snapshot 为准');
+assert.equal(mergedNonAgy.thinking,'已经展示的完整思考','非 Antigravity 瘦身快照不得冲短 thinking');
 assert.equal(mergedNonAgy.stage_metrics.input_tokens,99,'trace 合并不得覆盖 snapshot 阶段标量');
-assert.equal(mergedNonAgy.stage_metrics.trace_stream[0].text,'完整轨迹正文','非 AGY 瘦身快照不得冲短 trace_stream');
+assert.equal(mergedNonAgy.stage_metrics.trace_stream[0].text,'完整轨迹正文','非 Antigravity 瘦身快照不得冲短 trace_stream');
 assert.equal(mergedNonAgy.stage_metrics.trace_stream[0].truncated,false,'trace 保真沿用旧条目的未截断标记');
 const savedPreserve=env.preserveTraceStreamFullText;
 env.preserveTraceStreamFullText=undefined;
@@ -342,7 +362,7 @@ server.listen(0,'127.0.0.1',async()=>{
       const settings=await evalPage(`(()=>{const pane=document.getElementById('settingsPane'),input=pane.querySelector('[data-agy-setting-input]'),bar=document.getElementById('settingsSaveBar');
         return {text:pane.textContent,fontSize:parseFloat(getComputedStyle(input).fontSize),overflow:pane.scrollWidth>pane.clientWidth+1,scrollWidth:pane.scrollWidth,clientWidth:pane.clientWidth,
           barHidden:!bar||bar.hidden,dirty:bar?.dataset.dirty??null,saveDisabled:document.getElementById('settingsSaveBtn')?.disabled??null};})()`);
-      assert.ok(settings.text.includes('AGY 自动压缩窗口'),JSON.stringify(settings));
+      assert.ok(settings.text.includes('Antigravity 自动压缩窗口'),JSON.stringify(settings));
       assert.ok(settings.fontSize>=16&&!settings.overflow,JSON.stringify(settings));
       assert.ok(settings.barHidden||settings.dirty==='false',JSON.stringify(settings));
       assertNoOverlap(await rects('#settingsPane [data-agy-setting-preset]'),'设置弹窗 '+width+'×'+height+' '+theme);

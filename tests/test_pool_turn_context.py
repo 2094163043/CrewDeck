@@ -83,11 +83,19 @@ def test_pool_turn_context(tmp_path, monkeypatch, engine, run, close):
     binary = tmp_path / engine
     binary.write_text(f'#!{sys.executable}\n' + FAKE)
     binary.chmod(0o700)
-    turns = [
-        dict(TAILAI_THREAD_ID='first', TAILAI_MESSAGE_ID='101', TAILAI_PARENT_PERMISSION_MODE='auto',
-             TAILAI_DEFAULT_SUBAGENT_MODEL='old-model'),
-        dict(TAILAI_THREAD_ID='second', TAILAI_MESSAGE_ID='202', TAILAI_PARENT_PERMISSION_MODE='plan'),
-    ]
+    if engine == 'codex':
+        turns = [
+            dict(TAILAI_THREAD_ID='first', TAILAI_MESSAGE_ID='101', TAILAI_PARENT_PERMISSION_MODE='auto',
+                 TAILAI_DEFAULT_SUBAGENT_MODEL='old-model'),
+            dict(TAILAI_THREAD_ID='second', TAILAI_MESSAGE_ID='202', TAILAI_PARENT_PERMISSION_MODE='auto'),
+            dict(TAILAI_THREAD_ID='third', TAILAI_MESSAGE_ID='303', TAILAI_PARENT_PERMISSION_MODE='plan'),
+        ]
+    else:
+        turns = [
+            dict(TAILAI_THREAD_ID='first', TAILAI_MESSAGE_ID='101', TAILAI_PARENT_PERMISSION_MODE='auto',
+                 TAILAI_DEFAULT_SUBAGENT_MODEL='old-model'),
+            dict(TAILAI_THREAD_ID='second', TAILAI_MESSAGE_ID='202', TAILAI_PARENT_PERMISSION_MODE='plan'),
+        ]
     sessions, pids = [], []
 
     async def scenario():
@@ -105,13 +113,21 @@ def test_pool_turn_context(tmp_path, monkeypatch, engine, run, close):
                 assert TURN_CTX_FILE_ENV not in env
                 sessions.append(acc.session_id)
             assert sessions[0] != sessions[1]
-            first, second = [json.loads(line) for line in (tmp_path / 'turns.jsonl').read_text().splitlines()]
-            assert first['pid'] == second['pid'] == pids[0] == pids[1]
-            assert first['path'] == second['path']
+            rows = [json.loads(line) for line in (tmp_path / 'turns.jsonl').read_text().splitlines()]
+            if engine == 'codex':
+                # S4：同权限复用同一进程；权限模式变化必须换新进程。
+                first, second, third = rows
+                assert first['pid'] == second['pid'] == pids[0] == pids[1]
+                assert third['pid'] != first['pid'] and third['pid'] == pids[2]
+                assert first['path'] == second['path']
+            else:
+                first, second = rows
+                assert first['pid'] == second['pid'] == pids[0] == pids[1]
+                assert first['path'] == second['path']
             path = Path(first['path'])
             assert path.parent == tmp_path / 'turn_ctx'
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
-            for observed, values in zip((first, second), turns):
+            for observed, values in zip(rows, turns):
                 assert observed['ctx'] == {key: values.get(key, '') for key in TURN_CTX_ENV_KEYS}
         finally:
             await close()
@@ -172,8 +188,7 @@ def test_grandchild_environment(tmp_path, monkeypatch):
     ctx = TurnContextFile()
     ctx.write_from_env(dict(TAILAI_THREAD_ID='current', TAILAI_MESSAGE_ID='202',
                             TAILAI_SUBAGENT_DEPTH='1', TAILAI_PARENT_PERMISSION_MODE='plan',
-                            TAILAI_PARENT_SUBAGENT_ID='ancestor', TAILAI_DEFAULT_SUBAGENT='codex',
-                            TAILAI_TURN_TOKEN=str('demo-turn-ctx-marker')))
+                            TAILAI_PARENT_SUBAGENT_ID='ancestor', TAILAI_DEFAULT_SUBAGENT='codex'))
     monkeypatch.setenv(TURN_CTX_FILE_ENV, str(ctx.path))
     monkeypatch.setenv('TAILAI_SUBAGENT_DEPTH', '2')
     monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT_MODEL', 'stale')
@@ -192,9 +207,6 @@ def test_grandchild_environment(tmp_path, monkeypatch):
         assert result['ok'], result['error']
         child, = captured
         assert TURN_CTX_FILE_ENV not in child
-        assert 'CREWDECK_TURN_CTX_FILE' not in child
-        assert 'TAILAI_TURN_TOKEN' not in child
-        assert 'CREWDECK_TURN_TOKEN' not in child
         assert child['TAILAI_THREAD_ID'] == 'current' and child['TAILAI_MESSAGE_ID'] == '202'
         assert child['TAILAI_PARENT_SUBAGENT_ID'] == 'child-run' and child['TAILAI_SUBAGENT_DEPTH'] == '2'
         assert child['TAILAI_PARENT_PERMISSION_MODE'] == 'plan' and child['TAILAI_DEFAULT_SUBAGENT_MODEL'] == ''

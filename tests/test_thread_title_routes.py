@@ -1,4 +1,4 @@
-from unittest.mock import ANY, AsyncMock, Mock, create_autospec
+from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
 from fastapi.testclient import TestClient
@@ -84,7 +84,7 @@ def test_local_title_preferences_and_regeneration(routes, generators, model):
     assert client.get('/api/bootstrap').json()['ui_prefs'] == expected
     response = client.post('/api/threads/a/regenerate-title', json={'engine': ' local ', 'model': model})
     assert response.status_code == 200
-    single.assert_awaited_once_with(db, router, ANY, 'a', engine='local', model=model, force=True)
+    single.assert_awaited_once_with(db, router, runner, 'a', engine='local', model=model, force=True)
     assert db.get_setting('ui_prefs') == expected
 
 
@@ -181,7 +181,7 @@ def test_regenerate_title(routes, generators, body, engine, model, force):
     response = client.post('/api/threads/a/regenerate-title', **({} if body is None else {'json': body}))
     assert response.status_code == 200
     assert response.json() == {'thread': {'id': 'a', 'title': '生成的标题'}}
-    single.assert_awaited_once_with(db, router, ANY, 'a', engine=engine, model=model, force=force)
+    single.assert_awaited_once_with(db, router, runner, 'a', engine=engine, model=model, force=force)
 
 
 @pytest.mark.parametrize('is_batch, error, status, detail', [
@@ -221,7 +221,7 @@ def test_batch_generation(routes, generators, payload, expected):
     assert response.status_code == 200
     assert response.json() == {'updated': 1}
     ids, scope, limit, engine, model = expected
-    batch.assert_awaited_once_with(db, router, ANY, thread_ids=ids, scope=scope, limit=limit,
+    batch.assert_awaited_once_with(db, router, runner, thread_ids=ids, scope=scope, limit=limit,
                                    engine=engine, model=model)
 
 

@@ -1,4 +1,4 @@
-# CrewDeck Workflow Interview · v1.3.0 一轮摸底清单
+# CrewDeck Workflow Interview · v1.4.0 一轮摸底清单
 
 [← 返回 README](../README.md) · [Agent 启动协议](AGENT_START.md) · [完整文档](GUIDE_zh_CN.md)
 
@@ -10,7 +10,7 @@ The agent preflights the machine, asks all five questions in one round, then dra
 
 ## 访谈前预检
 
-记录操作系统、CPU 架构与核心数、可用内存（运存 RAM）、硬盘余量、Swap、Python 3.11+、Git 与端口 `18880`。源码安装后运行 `./bin/crewdeck-subagent --list` 核对可调度引擎。按三档硬件表判断适合的并行度和可选组件：2 GB 机器不默认启用本地标题模型与 Playwright，4 核 / 8 GB 适合日常多引擎，8–16 核 / 16–32 GB 才适合高并发、浏览器验收与双本地标题模型。
+记录操作系统、CPU 架构与核心数、可用内存（运存 RAM）、硬盘余量、Swap、Python 3.11+（仅源码路线）、Git 与端口 `18880`。先确认 `HUB_RUNTIME_PROFILE` 运行形态：`local` 本机桌面 / 个人电脑，或 `vps` 云服务器 / 常在线主机。源码安装后运行 `./bin/crewdeck-subagent --list` 核对可调度引擎。按三档硬件表判断适合的并行度和可选组件：2 GB 机器不默认启用本地标题模型与 Playwright，4 核 / 8 GB 适合日常多引擎，8–16 核 / 16–32 GB 才适合高并发、浏览器验收与双本地标题模型。
 
 ## 5 个摸底问题
 
@@ -41,7 +41,7 @@ The agent preflights the machine, asks all five questions in one round, then dra
 | 微信 / 飞书 / Telegram 多账号或多团队 | IM 多实例 | 每实例独立配对、路由、白名单与运行状态；提问直达对应聊天 |
 | 高危红线 | 审批策略 | 固定只读规划或人工审批，不擅自交给执行小队 |
 | 多设备使用 | 六端 + Web/PWA | Windows / macOS / Linux / Android / iOS / HarmonyOS 与 PWA 共用连接页 |
-| Linux 7×24 与无感升级 | 蓝绿双槽 | 固定路由切槽，旧槽排空；租约保护在跑任务，首次迁移需空闲维护窗口 |
+| Linux 7×24 常驻 | 单实例 systemd / Docker | 监听 `127.0.0.1:18880`，由 HTTPS 反代或 Tailscale 暴露；`HUB_RUNTIME_PROFILE=vps`，升级备份后重启服务 |
 
 ## 产出约定
 

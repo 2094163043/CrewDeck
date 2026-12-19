@@ -13,10 +13,12 @@ const ok = (name, fn) => { fn(); passed++; console.log('  ✓ ' + name); };
 
 console.log('[1] 静态契约');
 const html = read('static/index.html'), css = read('static/app.css'), live = read('static/src/50_live_sessions.js');
-ok('index.html 锁定缩放并适配安全区', () => {
+ok('index.html 不锁死缩放并保留安全区适配', () => {
   const m = html.match(/<meta name="viewport"\s+content="([^"]+)"/);
   assert.ok(m, '缺少 viewport meta');
-  for (const r of ['minimum-scale=1.0', 'maximum-scale=1.0', 'user-scalable=no', 'viewport-fit=cover']) assert.ok(m[1].includes(r), '缺少 ' + r);
+  assert.equal(/maximum-scale=1(?:[.\s,"]|$)/.test(m[1]), false, 'viewport 不得写死 maximum-scale=1');
+  assert.equal(m[1].includes('user-scalable=no'), false, 'viewport 不得禁用用户缩放');
+  assert.ok(m[1].includes('viewport-fit=cover'), '缺少 viewport-fit=cover');
 });
 ok('index.html 首屏标记苹果触控/独立模式并归零滚动', () => {
   assert.match(html, /classList\.add\('is-apple-touch'\)/);
@@ -30,7 +32,7 @@ ok('app.css 关闭字体自动放大与双击缩放', () => {
 ok('app.css 独立模式禁滚动链、限手势并留灯箱例外', () => {
   assert.match(css, /:root\.is-standalone[\s\S]{0,400}?--standalone-height/);
   assert.match(css, /overscroll-behavior:\s*none/); assert.match(css, /touch-action:\s*pan-x pan-y/);
-  assert.match(css, /:has\(#imageOverlay:not\(\[hidden\]\)\)[^{]*\{[^}]*touch-action:\s*manipulation/);
+  assert.match(css, /:root\.is-standalone\.has-image-overlay[^{]*\{[^}]*touch-action:\s*manipulation/);
 });
 ok('app.css 苹果触控设备输入框固定 16px', () => {
   assert.match(css, /:root\.is-apple-touch[\s\S]{0,300}?font-size:\s*16px\s*!important/);
@@ -85,13 +87,15 @@ const START = "const isAppleTouch = typeof navigator !== 'undefined'";
 const END = "window.visualViewport?.addEventListener('scroll',fitViewport);fitViewport();";
 const from = bundle.indexOf(START), to = bundle.indexOf(END, from);
 assert.ok(from >= 0 && to > from, `${bundlePath} 未找到视口切片边界`);
-const slice = bundle.slice(from, to + END.length);
+const slice = (bundle.slice(from, to + END.length).includes('let fitTimer, lastFitViewport = null') ? '' : 'let fitTimer, lastFitViewport = null;\n') + bundle.slice(from, to + END.length);
 // 硬断言：切片必须包含本次修复，构建产物回退时直接失败，避免假绿
 assert.ok(slice.includes('resetStandaloneZoom'), `${bundlePath} 的切片缺少 resetStandaloneZoom 缩放复位逻辑`);
+// 去掉切片末尾的首次自动 fitViewport()，由各场景显式调用 fit()，避免初始化缓存吞掉断言。
+const runnable = slice.replace(/fitViewport\(\);\s*$/, '');
 
 console.log(`[2] VM 场景（${bundlePath}）`);
 // (A) 异常放大：可视视口变小但折算后高度正常，不得误判软键盘
-const envA = createEnv(slice);
+const envA = createEnv(runnable);
 envA.reset();
 envA.setView({ width: 758, height: 568, scale: 1.35, offsetTop: 20, offsetLeft: 30 });
 envA.fit();
@@ -99,11 +103,14 @@ ok('A1 iPad 独立模式 scale=1.35 不挂 is-vk-open', () => {
   assert.equal(envA.classes.has('is-vk-open'), false);
   assert.ok(envA.classes.has('is-standalone') && envA.classes.has('is-apple-touch'));
 });
-ok('A2 偏移归零且 meta 先写 1.0001 再于下一帧恢复 1.0', () => {
+ok('A2 偏移归零且 meta 先写 1.0001 再于下一帧恢复干净基线', () => {
   assert.ok(envA.logs.scrollTo.some(([x, y]) => x === 0 && y === 0), '未复位滚动偏移');
-  assert.equal(envA.logs.meta.length, 1); assert.match(envA.logs.meta[0], /maximum-scale=1\.0001/);
+  assert.equal(envA.logs.meta.length, 1);
+  assert.match(envA.logs.meta[0], /initial-scale=1\.0001/);
+  assert.equal(/maximum-scale|user-scalable/.test(envA.logs.meta[0]), false, '复位不得写入 maximum-scale/user-scalable');
   envA.flushRaf();
-  assert.match(envA.logs.meta.at(-1), /maximum-scale=1\.0, user-scalable=no/);
+  assert.equal(envA.logs.meta.at(-1), 'width=device-width, initial-scale=1.0, viewport-fit=cover');
+  assert.equal(/maximum-scale|user-scalable/.test(envA.logs.meta.at(-1)), false);
   assert.equal(envA.logs.meta.at(-1).includes('1.0001'), false);
 });
 ok('A3 400ms 内节流不重发、连续 3 次达上限停止', () => {
@@ -124,7 +131,7 @@ ok('A4 超过 5s 或 scale 回 1.0 后计数清零可再次复位', () => {
 });
 
 // (B) 真实软键盘：高度差明显，应进入键盘态且不改写 meta
-const envB = createEnv(slice);
+const envB = createEnv(runnable);
 envB.reset();
 envB.setView({ width: 1024, height: 420, scale: 1, offsetTop: 0, offsetLeft: 0 });
 envB.fit();
@@ -133,7 +140,7 @@ ok('B 真实软键盘挂 is-vk-open 且不动 meta viewport', () => {
   assert.equal(envB.logs.meta.length, 0);
 });
 // (C) pageshow / visibilitychange 回到前台：延时调度并复位缩放与偏移
-const envC = createEnv(slice);
+const envC = createEnv(runnable);
 envC.reset();
 envC.setView({ height: 568, scale: 1.35, offsetTop: 20, offsetLeft: 0 });
 envC.s.sy = 25;
@@ -142,10 +149,11 @@ envC.advance(400); envC.flushRaf();
 ok('C 前台唤醒后延时复位缩放与偏移', () => {
   assert.ok(envC.logs.scrollTo.some(([x, y]) => x === 0 && y === 0), '未复位偏移');
   assert.equal(envC.styles.get('--visual-top'), '0px');
-  assert.match(envC.logs.meta.at(-1), /maximum-scale=1\.0, user-scalable=no/);
+  assert.equal(envC.logs.meta.at(-1), 'width=device-width, initial-scale=1.0, viewport-fit=cover');
+  assert.equal(/maximum-scale|user-scalable/.test(envC.logs.meta.at(-1)), false);
 });
 // (D) 底部白带修复无回归：布局视口比物理高度少 24px 时按物理高度补足
-const envD = createEnv(slice);
+const envD = createEnv(runnable);
 envD.reset();
 envD.s.ih = 744;
 envD.setView({ height: 744, scale: 1, offsetTop: 0, offsetLeft: 0 });
@@ -154,6 +162,19 @@ ok('D 全宽独立模式写 --standalone-height: 768px', () => {
   assert.equal(envD.styles.get('--standalone-height'), '768px');
   assert.equal(envD.styles.get('--visual-height'), '768px');
   assert.equal(envD.classes.has('is-vk-open'), false);
+});
+// (E) iPad 横屏截图瞬间：scale=1 但 view.width 略小于 innerWidth，不得覆写 viewport meta
+const envE = createEnv(runnable);
+envE.reset();
+envE.s.iw = 1180;
+envE.s.ih = 820;
+envE.s.screen.width = 1180;
+envE.s.screen.height = 820;
+envE.setView({ width: 1140, height: 820, scale: 1, offsetTop: 0, offsetLeft: 0 });
+envE.fit();
+ok('E iPad 横屏截图瞬间 scale=1 的宽度瞬态差不改写 viewport meta', () => {
+  assert.equal(envE.logs.meta.length, 0, 'scale<=1.01 时不得覆写 viewport meta');
+  assert.equal(envE.classes.has('is-vk-open'), false);
 });
 
 console.log(`\n全部通过：静态 6 项 + VM 场景 ${passed - 6} 项`);

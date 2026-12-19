@@ -59,6 +59,51 @@ def test_storage(ws, tmp_path, monkeypatch):
     assert not list(ws.iterdir())
 
 
+def test_lock_holder_labels_and_structured_wait_payload(ws, tmp_path):
+    long_title = '这是一个超过二十四个字符的子代理宿主对话标题'
+    assert ss.format_lock_holder_label(dict(holder_label='已解析标签', run_id='sa_x')) == '已解析标签'
+    assert ss.format_lock_holder_label(dict(holder_kind='main_turn', thread_title=long_title)) == f'会话「{long_title[:24]}」'
+    assert ss.format_lock_holder_label(dict(holder_kind='subagent', thread_title=long_title, subagent_index=3)) == f'「{long_title[:24]}」子代理3'
+    assert ss.format_lock_holder_label(dict(holder_kind='subagent', title='对话')) == '「对话」子代理'
+    assert ss.format_lock_holder_label(dict(holder_kind='subagent', subagent_index=2)) == '子代理2'
+    assert ss.format_lock_holder_label(dict(run_id='sa_fallback')) == 'sa_fallback'
+    assert ss.format_lock_holder_label(dict(pid=42)) == 'PID 42'
+    assert ss.format_lock_holder_label({}) == '未知任务'
+
+    conflicts = [dict(run_id='sa_holder', holder_kind='subagent', thread_id='thread-1',
+                      thread_title='对话标题', subagent_index=3, overlap_paths=['src/a', 'src/b'])]
+    assert ss.build_lock_wait_payload(conflicts) == {
+        'holders': [dict(run_id='sa_holder', holder_kind='subagent', thread_id='thread-1',
+                         thread_title='对话标题', subagent_index=3, label='「对话标题」子代理3',
+                         overlap_paths=['src/a', 'src/b'])],
+        'summary': '「对话标题」子代理3',
+    }
+    assert ss.format_lock_conflict_summary(conflicts) == ('「对话标题」子代理3', 'src/a、src/b')
+
+
+def test_acquire_persists_display_metadata_and_reads_legacy_lock(ws, tmp_path):
+    storage = tmp_path / 'locks'
+    with ss.acquire_workspace_write_lock(
+            str(ws), 'sa_holder', storage, allowed_paths=['src'], thread_id='thread-1',
+            title='兼容旧标题', thread_title='对话标题', subagent_index=3):
+        lock_dir = ss._lock_dir(str(ws), storage)
+        active, = [path for path in lock_dir.glob('*.lock') if path.name != '.coord.lock']
+        meta = json.loads(active.read_text(encoding='utf-8'))
+        assert meta['title'] == '兼容旧标题'
+        assert meta['thread_title'] == '对话标题' and meta['subagent_index'] == 3
+        conflict, = ss.inspect_workspace_lock_conflicts(str(ws), storage, target_paths=['src/a'])
+        assert conflict['thread_title'] == '对话标题' and conflict['subagent_index'] == 3
+        assert ss.format_lock_holder_label(conflict) == '「对话标题」子代理3'
+
+        # 模拟前序版本写出的旧锁文件：没有 thread_title/subagent_index/holder_label。
+        for key in ('thread_title', 'subagent_index', 'holder_label'):
+            meta.pop(key, None)
+        active.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+        legacy, = ss.inspect_workspace_lock_conflicts(str(ws), storage, target_paths=['src/a'])
+        assert legacy['thread_title'] == '' and legacy['subagent_index'] is None
+        assert ss.format_lock_holder_label(legacy) == '「兼容旧标题」子代理'
+
+
 def test_service_root_storage_and_runtime_dirs(ws, tmp_path, monkeypatch):
     monkeypatch.setattr(ss, 'DATA_DIR', ws / 'data')
     monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
@@ -338,7 +383,7 @@ def test_git_net_changes(ws):
     assert '-before run\n+after run' in diff and 'committed' not in diff
 
 
-@pytest.mark.parametrize('secret', ['sk-' + 'A' * 20, 'AIza' + 'b' * 35, 'ghp_' + 'c' * 36, '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----'])
+@pytest.mark.parametrize('secret', ['sk-' + 'A' * 20, 'AIza' + 'b' * 35, 'ghp_' + 'c' * 36, 'REDACTED KEY'])
 def test_non_git_diff_and_warnings(ws, secret):
     (ws / 'allowed').mkdir()
     (ws / 'allowed/key').write_text(secret + '\n')

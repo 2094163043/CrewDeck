@@ -10,7 +10,7 @@ const {assertNoConsoleErrors, until, withBrowserSession} = require('./helpers/br
 
 const root = path.resolve(__dirname, '..');
 const staticDir = path.join(root, 'static');
-const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '40_settings_history', '50_live_sessions', '88_motion_craft'];
+const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '21_thinking_view', '40_settings_history', '50_live_sessions', '88_motion_craft'];
 const runtimeTail = `
 // renderStream 的轻量 UI 副作用不参与本专项；为未加载模块补齐最小 stub，避免把夹具缺依赖误判成源码缺陷。
 function syncComposerActions(){}
@@ -18,16 +18,21 @@ function renderQueueTray(){}
 scheduleMsgNav = () => {};
 refreshOverview = () => {};
 window.__jitterTest = {state, cards, updateCard, morph, extractThinkingHeadline, thinkingHeadline, thinkingSummary,
-  renderThinkingWorklog, worklogRenderMd, thinkingStreamMdCache, scheduleFollowScrollBottom, startThinkingAutoFold,
-  hasRunningSubagent, hasSubagentActivity, hasLiveSubagentViewportExclusion, isLiveThinkingViewport, thinkingOpenForMode, scheduleThinkingBodyFoldCheck, ensureStageMetrics, splitTraceTools,
+  renderThinkingWorklog, worklogRenderMd, thinkingStreamMdCache, scheduleFollowScrollBottom,
+  hasRunningSubagent, hasSubagentActivity, hasLiveSubagentViewportExclusion, ensureStageMetrics, splitTraceTools,
   preserveTraceStreamFullText, resolveNonPromotedStreamBody, effectiveStreamBody, streamCardMeta, extractInlineThink, isSubagentTool,
   classifyShellAction, thinkingTraceSignature, captureChatScrollAnchor, restoreChatScrollAnchor, updateStreamingSubagentStats,
-  renderStream, connectThreadWs, cancelTurn, scrollBottom, cancelThinkingAutoFold, liveThinkingPanelState,
-  __setCommit: fn => { const prev = commitScrollBottomNow; commitScrollBottomNow = fn; return prev; },
+  renderStream, connectThreadWs, cancelTurn, scrollBottom, thinkingFoldControllerFor, streamBodyState,
+  thinkingStateFor(msg) {
+    const index = state.messages.indexOf(msg), parsed = extractInlineThink(msg.content, msg.thinking), sm = ensureStageMetrics(msg);
+    const bodyState = streamBodyState(msg, sm, parsed.content, index);
+    const seg = {items:[],segIndex:0,final:true,closedBySteer:false,closedBySubagent:false};
+    return computeThinkingViewState(msg, sm, bodyState.body, seg, index, mainMessageView, bodyState.roundKey);
+  },
+  __setCommit: fn => { const prev = commitScrollBottomNow; commitScrollBottomNow = () => { const result = prev(); if (result) fn?.(result); return result; }; return prev; },
   __setFollow: fn => { const prev = scheduleFollowScrollBottom; scheduleFollowScrollBottom = fn; return prev; },
   __setFollowState: value => { const prev = follow; follow = value; return prev; },
-  __setAutoFold: fn => { const prev = startThinkingAutoFold; startThinkingAutoFold = fn; return prev; },
-  __setSyncMeters: fn => { syncStreamingMeters = fn; }};`;
+  __setSyncMeters: fn => { const prev = syncStreamingMeters; syncStreamingMeters = fn; return prev; }};`;
 const page = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/static/app.css"></head><body class="app">
 <main id="mainStage"><div id="chatScroll"><div id="chatStream"></div></main>
@@ -44,6 +49,7 @@ const page = `<!doctype html><html><head><meta name="viewport" content="width=de
   const reset = patch => {
     document.getElementById('chatStream').replaceChildren(); t.cards.clear();
     t.state.messages = []; t.state.traceOpenOverrides.clear(); t.thinkingStreamMdCache.clear();
+    t.thinkingFoldControllerFor().noteUserToggle('77_1:think', undefined);
     current = {id:1, role:'assistant', engine:'codex', model:'test', status:'streaming', content:'', thinking:'', tool_events:[], ...patch};
     t.state.messages.push(current); t.updateCard(current, 0); return current;
   };
@@ -158,9 +164,9 @@ async function main() {
     assert.equal(stable.cached, true);
     assert.equal(stable.cleared, true, '非流式渲染未清理思考流式缓存');
 
-    // 四、普通贴底请求同帧只提交一次；无 rAF 环境同步提交；自动折叠结束补一帧。
+    // 四、普通贴底请求同帧只提交一次；无 rAF 环境同步提交；终态折叠控制器一次提交到位且无高度动画。
     const scroll = await evaluate(`(async () => {
-      const t=window.__jitterTest, oldRaf=window.requestAnimationFrame, oldCommit=window.commitScrollBottomNow;
+      const t=window.__jitterTest, oldRaf=window.requestAnimationFrame;
       const queue=[]; let commits=0;
       window.requestAnimationFrame=cb=>{queue.push(cb);return queue.length;};
       const prevCommit=t.__setCommit(()=>{commits++;});
@@ -169,25 +175,27 @@ async function main() {
       const flushed=commits;
       window.requestAnimationFrame=undefined; t.scheduleFollowScrollBottom();
       const synchronous=commits;
-      window.requestAnimationFrame=oldRaf; window.commitScrollBottomNow=oldCommit;
+      window.requestAnimationFrame=oldRaf;
       const det=document.createElement('details'); det.className='codex-worklog'; det.open=true;
       det.innerHTML='<summary>思考</summary><div class="worklog-panel"><div class="worklog-body">内容</div></div>';
       document.getElementById('chatStream').append(det);
-      const msg={id:99,status:'streaming',content:stableBody,thinking:'思考',tool_events:[]};
-      t.state.traceOpenOverrides.set('fold-key',false); follow=true;
-      let followUps=0; const oldFollow=t.__setFollow(()=>{followUps++;});
-      t.startThinkingAutoFold(det,msg,{}, {thinking:'思考',content:stableBody}, {items:[],segIndex:0,final:true}, 'fold-key');
-      const folding=det.classList.contains('is-auto-folding');
-      await new Promise(r=>setTimeout(r,240));
-      const finished={followUps,foldingClass:det.classList.contains('is-auto-folding'),open:det.open};
-      t.__setFollow(oldFollow); t.__setCommit(prevCommit);
-      det.remove(); return {queued,flushed,synchronous,folding,finished};
+      const beforeFold=commits;
+      const controller=t.thinkingFoldControllerFor();
+      const started=controller.request(det,'fold-key-round-scoped','round-1');
+      const immediate={open:det.open,folding:det.classList.contains('is-folding'),committed:controller.hasCommitted('fold-key-round-scoped','round-1')};
+      const repeat=controller.request(det,'fold-key-round-scoped','round-1');
+      await new Promise(r=>setTimeout(r,260));
+      const finished={commits:commits-beforeFold,foldingClass:det.classList.contains('is-folding'),open:det.open,committed:controller.hasCommitted('fold-key-round-scoped','round-1')};
+      t.__setCommit(prevCommit);
+      det.remove(); return {queued,flushed,synchronous,started,immediate,repeat,finished};
     })()`);
     assert.deepEqual(scroll.queued, {commits:0,frames:1});
     assert.equal(scroll.flushed, 1);
     assert.equal(scroll.synchronous, 2, '无 rAF 沙箱未保持同步贴底');
-    assert.equal(scroll.folding, true);
-    assert.deepEqual(scroll.finished, {followUps:1,foldingClass:false,open:false});
+    assert.equal(scroll.started, true);
+    assert.deepEqual(scroll.immediate, {open:false,folding:false,committed:true}, '整轮结束收起未一次性提交到位或仍残留折叠过渡');
+    assert.equal(scroll.repeat, false, '同一轮次重复触发折叠');
+    assert.deepEqual(scroll.finished, {commits:1,foldingClass:false,open:false,committed:true});
 
     // 六、滑动窗口截断保真：>24 条后仍增长（28 -> 29），旧 950 字思考截成 300 字不得腰斩；省略心跳不得冲空。
     const trim = await evaluate(`(async () => {
@@ -306,7 +314,7 @@ async function main() {
     assert.equal(sliding.grown, sliding.full+'继续', '更长的 thinking 增量未继续增长');
     assert.equal(sliding.shrunk, sliding.full+'继续', '增长后的 thinking 再次被较短前缀帧回退');
 
-    // 十一、AGY 阶段循环不误折；正文非空但阶段回切 thinking/tools 时撤销防抖，稳定 answer 超过 350ms 才单向折叠。
+    // 十一、AGY 阶段循环不误折；thinking/tools/answer 运行中一律保持展开，整轮 done 一次性收起为单行摘要。
     const agy = await evaluate(`(async () => {
       const pause=ms=>new Promise(r=>setTimeout(r,ms));
       tStateAuto();
@@ -317,7 +325,8 @@ async function main() {
       const think2={id:'agy-think-2',kind:'thinking',text:'第一阶段思考继续',ts_ms:4};
       __run.reset({engine:'agy',thinking:think.text,_livePhase:'thinking',stage_metrics:{current_phase:'thinking',trace_stream:[think]}});
       const det=__run.think();
-      const snapshot=name=>({name,open:det.open,connected:det===__run.think()&&det.isConnected,folding:det.classList.contains('is-auto-folding')});
+      const snapshot=name=>({name,open:det.open,connected:det===__run.think()&&det.isConnected,folding:det.classList.contains('is-folding'),
+        live:det.classList.contains('is-live-viewport'),expand:!!det.querySelector('[data-expand-live-think]')});
       const loop=[snapshot('thinking')];
       __run.update({content:'阶段后续正文',_livePhase:'answer',stage_metrics:{current_phase:'answer',trace_stream:[think,comm]}}); await pause(60); loop.push(snapshot('commentary'));
       __run.update({_livePhase:'thinking',stage_metrics:{current_phase:'thinking',trace_stream:[think,comm]}}); await pause(60); loop.push(snapshot('thinking-again'));
@@ -326,57 +335,67 @@ async function main() {
       __run.update({_livePhase:'thinking',thinking:think2.text,stage_metrics:{current_phase:'thinking',trace_stream:[think,comm,tool,think2]}}); await pause(60); loop.push(snapshot('thinking-after-tool'));
       const declared=[];
       for(const phase of ['thinking','tools']){
-        __run.reset({thinking:'独立阶段思考',content:stableBody,_livePhase:'answer',stage_metrics:{current_phase:'answer',trace_stream:[think]}});
-        await pause(40);
-        __run.update({_livePhase:phase,stage_metrics:{current_phase:'answer',trace_stream:[think]}});
+        __run.reset({thinking:'独立阶段思考',content:stableBody,_livePhase:phase,stage_metrics:{current_phase:'answer',trace_stream:[think]}});
         await pause(400);
-        declared.push({phase,open:__run.think().open,timer:__run.current()._bodyFoldTimer||0});
+        declared.push({phase,open:__run.think().open,folding:__run.think().classList.contains('is-folding'),
+          live:__run.think().classList.contains('is-live-viewport'),expand:!!__run.think().querySelector('[data-expand-live-think]')});
       }
       for(const phase of ['thinking','tools']){
-        __run.reset({thinking:'独立阶段思考',content:stableBody,stage_metrics:{current_phase:'answer',trace_stream:[think]}});
-        await pause(40);
-        __run.update({_livePhase:undefined,stage_metrics:{current_phase:phase,trace_stream:[think]}});
+        __run.reset({thinking:'独立阶段思考',content:stableBody,_livePhase:undefined,stage_metrics:{current_phase:phase,trace_stream:[think]}});
         await pause(400);
-        declared.push({phase:'current_phase-'+phase,open:__run.think().open,timer:__run.current()._bodyFoldTimer||0});
+        declared.push({phase:'current_phase-'+phase,open:__run.think().open,folding:__run.think().classList.contains('is-folding'),
+          live:__run.think().classList.contains('is-live-viewport'),expand:!!__run.think().querySelector('[data-expand-live-think]')});
       }
-      __run.reset({thinking:'稳定折叠思考',content:stableBody,_livePhase:'answer',stage_metrics:{current_phase:'answer',trace_stream:[think]}});
-      const foldDet=__run.think(), started=Date.now();
-      const initiallyOpen=foldDet.open;
-      await pause(260); const before350Open=foldDet.open;
-      let sawFolding=false,foldAt=0;
-      const poll=setInterval(()=>{if(!sawFolding&&foldDet.classList.contains('is-auto-folding')){sawFolding=true;foldAt=Date.now()-started;}},5);
-      while(foldDet.open&&Date.now()-started<1000)await pause(10);
-      clearInterval(poll);
-      const closed=!foldDet.open,closedAt=Date.now()-started;
-      __run.update({thinking:'稳定折叠思考',content:stableBody}); await pause(30);
-      return {loop,declared,initiallyOpen,before350Open,sawFolding,foldAt,closed,closedAt,staysClosed:!__run.think().open};
+      __run.reset({thinking:'稳定折叠思考',_livePhase:'thinking',stage_metrics:{current_phase:'thinking',trace_stream:[think]}});
+      const foldDet=__run.think(), initiallyOpen=foldDet.open;
+      __run.update({content:stableBody,_livePhase:'answer',stage_metrics:{current_phase:'answer',trace_stream:[think]}});
+      await pause(80);
+      const streamingAnswer={open:foldDet.open,connected:foldDet===__run.think()&&foldDet.isConnected,
+        folding:foldDet.classList.contains('is-folding'),live:foldDet.classList.contains('is-live-viewport'),
+        expand:!!foldDet.querySelector('[data-expand-live-think]'),
+        maxHeight:getComputedStyle(foldDet.querySelector(':scope > .worklog-panel')).maxHeight,
+        rule:window.__jitterTest.thinkingStateFor(__run.current()).open};
+      __run.update({status:'done'}); await pause(60);
+      const doneDet=__run.think();
+      const done={open:doneDet.open,folding:doneDet.classList.contains('is-folding'),live:doneDet.classList.contains('is-live-viewport'),
+        hasBody:!!doneDet.querySelector('.worklog-body'),summary:doneDet.querySelector('summary')?.textContent||''};
+      return {loop,declared,initiallyOpen,streamingAnswer,done,staysClosed:!__run.think().open};
     })()`);
-    assert.ok(agy.loop.every(item=>item.open&&item.connected&&!item.folding), 'AGY thinking/commentary/tool_call/thinking 循环发生误折或重建');
+    assert.ok(agy.loop.every(item=>item.open&&item.connected&&!item.folding&&!item.live&&!item.expand), 'AGY thinking/commentary/tool_call/thinking 循环发生误折或重建');
     assert.deepEqual(agy.loop.map(item=>item.name), ['thinking','commentary','thinking-again','tool-call','thinking-after-tool']);
-    assert.ok(agy.declared.every(item=>item.open&&item.timer===0), '正文非空且 _livePhase/current_phase 回切 thinking/tools 时仍被折叠');
+    assert.ok(agy.declared.every(item=>item.open&&!item.folding&&!item.live&&!item.expand), '正文非空且 _livePhase/current_phase 为 thinking/tools 时仍被折叠');
     assert.equal(agy.initiallyOpen, true);
-    assert.equal(agy.before350Open, true, '正文稳定不足 350ms 即折叠');
-    assert.equal(agy.sawFolding, true, '稳定正文未进入单向平滑折叠过渡');
-    assert.ok(agy.foldAt>=350, '平滑折叠起点早于 350ms：'+agy.foldAt);
-    assert.equal(agy.closed, true);
+    assert.deepEqual(agy.streamingAnswer, {open:true,connected:true,folding:false,live:false,expand:false,maxHeight:'none',rule:true},
+      '运行中正文晋升或进入 answer 阶段发生了中途折叠');
+    assert.equal(agy.done.open, false);
+    assert.equal(agy.done.folding, false, '整轮结束收起仍残留高度过渡');
+    assert.equal(agy.done.live, false);
+    assert.equal(agy.done.hasBody, false, '整轮结束收起后仍保留思考正文 DOM');
+    assert.match(agy.done.summary, /思考过程|已处理|用时|已完成|正在|待你回答/, '整轮结束收起后缺少单行摘要');
     assert.equal(agy.staysClosed, true, '自动折叠后又被后续帧弹回');
 
     // 十一补、auto 下 plan 与多批子代理交替：完成/盲审/再派单间隙不得收起再弹开。
     const planJitter = await evaluate(`(async () => {
       const t=window.__jitterTest, pause=ms=>new Promise(r=>setTimeout(r,ms));
       t.state.uiPrefs.thinking_display='auto';
-      const long='计划与子代理切换期间的持续思考内容，用于确认思考框始终保留限高视窗。'.repeat(40);
+      const long='计划与子代理切换期间的持续思考内容，用于确认思考框始终自然高度展开。'.repeat(40);
       const plan={id:'plan-jitter',title:'update_steps',status:'done',detail:JSON.stringify({steps:[
         {title:'检查输入',status:'in_progress'},{title:'验证输出',status:'pending'}]})};
       const run1={id:'run-jitter-1',status:'running',tool_count:1,child_count:0,round_index:1};
       const run2={id:'run-jitter-2',status:'running',tool_count:1,child_count:0,round_index:2};
       let foldCalls=0,closedSamples=0;
-      const oldAuto=t.__setAutoFold((...args)=>{foldCalls++;return oldAuto(...args);});
+      const controller=t.thinkingFoldControllerFor(),oldRequest=controller.request;
+      controller.request=function(...args){const result=oldRequest.apply(this,args);if(result)foldCalls++;return result;};
+      const foldActive=()=>typeof controller.isActive==='function'&&controller.isActive();
       const snapshot=name=>{
-        const msg=__run.current(),det=__run.think(),parsed=t.extractInlineThink(msg.content,msg.thinking);
-        return {name,open:det.open,live:det.classList.contains('is-live-viewport'),folding:det.classList.contains('is-auto-folding'),
+        const msg=__run.current(),det=__run.think(),panel=det.querySelector(':scope > .worklog-panel'),parsed=t.extractInlineThink(msg.content,msg.thinking);
+        return {name,open:det.open,live:det.classList.contains('is-live-viewport'),folding:det.classList.contains('is-folding'),
+          expand:!!det.querySelector('[data-expand-live-think]'),
+          maxHeight:panel?getComputedStyle(panel).maxHeight:null,
+          overflowY:panel?getComputedStyle(panel).overflowY:null,
+          natural:panel?Math.round(panel.getBoundingClientRect().height)===panel.scrollHeight:true,
           planLength:t.splitTraceTools(msg.tool_events||[]).plan.length,running:t.hasRunningSubagent(msg),activity:t.hasSubagentActivity(msg),
-          rule:t.thinkingOpenForMode(msg,t.ensureStageMetrics(msg),parsed.content),timer:msg._bodyFoldTimer||0};
+          rule:t.thinkingStateFor(msg).open,foldActive:foldActive()};
       };
       const poll=setInterval(()=>{const det=__run.think();if(det&&!det.open)closedSamples++;},5);
       try{
@@ -390,11 +409,9 @@ async function main() {
         const gap2=snapshot('run-2-done-next-gap');
         const sameDet=det===__run.think()&&det.isConnected,foldCallsBeforeDone=foldCalls,closedBeforeDone=closedSamples;
 
-        // 防抖回调本身也必须识别已出现过的子代理活动，不能等待 350ms 后误折。
-        const scheduleMsg={...__run.current(),subagent_runs:[{...run1,status:'done'},{...run2,status:'done'}]};
-        scheduleMsg._bodyFirstSeenAt=Date.now()-1000;
-        t.scheduleThinkingBodyFoldCheck(scheduleMsg,scheduleMsg._bodyFirstSeenAt);await pause(20);
-        const schedule={timer:scheduleMsg._bodyFoldTimer||0,lockCleared:!('_bodyFirstSeenAt' in scheduleMsg)};
+        // 子代理活动间隙必须保持展开，且不能遗留进行中的自动折叠。
+        const gapState=t.thinkingStateFor(__run.current());
+        const schedule={open:gapState.open,foldActive:foldActive()};
 
         // 子代理工具已发起、subagent_runs 尚未回填时，同样不能暴露 plan 折叠窗口。
         __run.reset({thinking:long,tool_events:[plan,{id:'launch-jitter',title:'Bash',status:'running',detail:'tailai-subagent "检查回归"'}],subagent_runs:[]});
@@ -405,7 +422,9 @@ async function main() {
         // 整轮完成后统一收起；终态不得被已完成的子代理记录永久撑开。
         __run.reset({thinking:long,tool_events:[plan],subagent_runs:[{...run1,status:'done'},{...run2,status:'done'}]});
         const beforeDone=snapshot('before-done');__run.update({status:'done'});await pause(30);
-        const done=snapshot('done'),doneActivity=t.hasSubagentActivity(__run.current());
+        const doneDet=__run.think();
+        const done={...snapshot('done'),hasBody:!!doneDet.querySelector('.worklog-body'),
+          summary:doneDet.querySelector('summary')?.textContent||''},doneActivity=t.hasSubagentActivity(__run.current());
 
         // 对照组：没有任何子代理活动的纯步骤轮次仍保持“步骤展开、思考收起”。
         __run.reset({thinking:long,tool_events:[plan],subagent_runs:[]});
@@ -413,21 +432,28 @@ async function main() {
         const pureAfter=snapshot('plan-only-settled');
         return {first,gap1,secondStart,gap2,sameDet,foldCallsBeforeDone,closedBeforeDone,schedule,
           toolOnlyStart,toolOnlyGap,wrappedActivity,beforeDone,done,doneActivity,pure,pureStepsOpen,pureAfter};
-      }finally{clearInterval(poll);t.__setAutoFold(oldAuto);}
+      }finally{clearInterval(poll);controller.request=oldRequest;}
     })()`);
     for (const sample of [planJitter.first, planJitter.gap1, planJitter.secondStart, planJitter.gap2,
       planJitter.beforeDone]) {
       assert.equal(sample.open, true, sample.name + ' 思考框被折叠');
-      assert.equal(sample.live, false, sample.name + ' 含子代理轮次错误进入 is-live-viewport 限高视窗');
-      assert.equal(sample.folding, false, sample.name + ' 触发了自动折叠动画');
-      assert.equal(sample.rule, true, sample.name + ' thinkingOpenForMode 未保持展开');
+      assert.equal(sample.live, false, sample.name + ' 错误进入 is-live-viewport 内滚视窗');
+      assert.equal(sample.folding, false, sample.name + ' 触发了自动折叠');
+      assert.equal(sample.expand, false, sample.name + ' 运行中不应出现展开按钮');
+      assert.equal(sample.maxHeight, 'none', sample.name + ' 运行中思考面板被限高');
+      assert.equal(sample.overflowY, 'visible', sample.name + ' 运行中思考面板出现内滚');
+      assert.equal(sample.natural, true, sample.name + ' 运行中思考面板未保持自然高度');
+      assert.equal(sample.rule, true, sample.name + ' thinkingViewState 未保持展开');
       assert.equal(sample.activity, true, sample.name + ' 未识别到本轮子代理活动');
-      assert.equal(sample.timer, 0, sample.name + ' 遗留了思考折叠防抖锁');
+      assert.equal(sample.foldActive, false, sample.name + ' 遗留了进行中的思考折叠');
     }
     for (const sample of [planJitter.toolOnlyStart, planJitter.toolOnlyGap]) {
       assert.equal(sample.open, true, sample.name + ' 思考框被折叠');
-      assert.equal(sample.live, false, sample.name + ' 无真实 subagent_runs 时必须保留纯思考限高');
+      assert.equal(sample.live, false, sample.name + ' 自然高度面板不应进入 is-live-viewport');
       assert.equal(sample.folding, false);
+      assert.equal(sample.expand, false, sample.name + ' 自然高度面板不应显示展开按钮');
+      assert.equal(sample.maxHeight, 'none');
+      assert.equal(sample.natural, true, sample.name + ' 首心跳前子代理命令未保持自然高度');
       assert.equal(sample.activity, true, sample.name + ' 未识别真实子代理命令');
     }
     for (const sample of [planJitter.gap1, planJitter.gap2, planJitter.toolOnlyGap]) {
@@ -437,69 +463,100 @@ async function main() {
     assert.equal(planJitter.sameDet, true, '子代理切换期间思考框节点被重建');
     assert.equal(planJitter.foldCallsBeforeDone, 0, 'plan + 子代理流式时间线触发过自动折叠');
     assert.equal(planJitter.closedBeforeDone, 0, 'plan + 子代理流式时间线经历过收起再弹开');
-    assert.deepEqual(planJitter.schedule, {timer:0,lockCleared:true}, '子代理活动未撤销正文折叠防抖锁');
+    assert.deepEqual(planJitter.schedule, {open:true,foldActive:false}, '子代理活动间隙未保持展开');
     assert.equal(planJitter.wrappedActivity, true, '嵌套 tool 字段的子代理工具未被识别');
     assert.equal(planJitter.done.open, false, '整轮完成后思考框未正常收起');
-    assert.equal(planJitter.done.live, false, '整轮完成后仍保留流式限高视窗');
-    assert.equal(planJitter.done.rule, false, '终态 thinkingOpenForMode 未按计划步骤收起');
+    assert.equal(planJitter.done.live, false, '整轮完成后仍保留流式内滚视窗');
+    assert.equal(planJitter.done.folding, false, '整轮完成收起仍残留高度过渡');
+    assert.equal(planJitter.done.expand, false);
+    assert.equal(planJitter.done.hasBody, false, '整轮完成收起后仍保留思考正文 DOM');
+    assert.match(planJitter.done.summary, /思考过程|已处理|用时|已完成|正在|待你回答/, '整轮完成收起缺少单行摘要');
+    assert.equal(planJitter.done.rule, false, '终态 thinkingViewState 未按计划步骤收起');
     assert.equal(planJitter.doneActivity, false, '终态仍被判定为子代理活动');
     assert.equal(planJitter.pure.open, false, '纯步骤轮次思考框未按原规则收起');
     assert.equal(planJitter.pure.live, false, '纯步骤轮次错误保留流式视窗');
     assert.equal(planJitter.pure.activity, false, '纯步骤轮次被误判为子代理活动');
-    assert.equal(planJitter.pure.rule, false, '纯步骤轮次 thinkingOpenForMode 被改变');
+    assert.equal(planJitter.pure.rule, false, '纯步骤轮次 thinkingViewState 被改变');
     assert.equal(planJitter.pureStepsOpen, true, '纯步骤轮次执行步骤未展开');
     assert.equal(planJitter.pureAfter.open, false, '纯步骤轮次等待防抖期后错误弹开');
 
-    // 十二、auto 流式思考固定限高：桌面 180px、390px 窄屏 156px；贴底跟随、上滑保护和手点展开均在同一视口内完成。
-    await evaluate(`window.__probeLiveViewport = async () => {
+    // 十二、auto 运行中思考保持自然高度展开：无内滚视窗、无限高、无展开按钮，阶段切换与正文晋升都不折叠，done 一次性收起。
+    await evaluate(`window.__probeNaturalThinking = async () => {
       const pause=ms=>new Promise(r=>setTimeout(r,ms));
       window.__jitterTest.state.uiPrefs.thinking_display='auto';
-      const long=Array.from({length:60},(_,i)=>'第'+(i+1)+'段持续增长的思考内容，用于验证内部滚动而不是整卡高度跳动。').join('\\n\\n');
-      __run.reset({thinking:long,_livePhase:'thinking'});
       const measure=()=>{
         const det=__run.think(),panel=det.querySelector(':scope > .worklog-panel'),style=getComputedStyle(panel),rect=panel.getBoundingClientRect();
-        return {height:Math.round(rect.height),clientHeight:panel.clientHeight,scrollHeight:panel.scrollHeight,scrollTop:panel.scrollTop,
-          gap:panel.scrollHeight-panel.scrollTop-panel.clientHeight,maxHeight:style.maxHeight,overflowY:style.overflowY,
-          live:det.classList.contains('is-live-viewport'),userOpened:det.classList.contains('is-user-opened')};
+        return {height:Math.round(rect.height),clientHeight:panel.clientHeight,scrollHeight:panel.scrollHeight,
+          maxHeight:style.maxHeight,overflowY:style.overflowY,open:det.open,
+          live:det.classList.contains('is-live-viewport'),folding:det.classList.contains('is-folding'),
+          expand:!!det.querySelector('[data-expand-live-think]'),btn:!!det.querySelector('.worklog-expand-btn')};
       };
+      const short='短思考内容';
+      __run.reset({thinking:short,_livePhase:'thinking'});
+      const natural=measure();
+      const long=Array.from({length:60},(_,i)=>'第'+(i+1)+'段持续增长的思考内容，用于验证自然高度而不是内部滚动。').join('\\n\\n');
+      __run.reset({thinking:long,_livePhase:'thinking'});
       const initial=measure(); await pause(20);
       __run.update({thinking:long+'\\n\\n新增第一段'}); await pause(80); const appended=measure();
-      const panel=__run.think().querySelector(':scope > .worklog-panel'); panel.scrollTop=0;
-      const upGap=panel.scrollHeight-panel.scrollTop-panel.clientHeight;
-      __run.update({thinking:long+'\\n\\n新增第一段\\n\\n新增第二段'}); await pause(80); const userUp=measure();
-      const button=__run.think().querySelector('[data-expand-live-think]');
-      const beforeExpand=measure(); button.click(); const expanded=measure();
-      __run.update({thinking:long+'\\n\\n新增第一段\\n\\n新增第二段\\n\\n展开后继续输出'}); await pause(80); const afterExpand=measure();
-      return {initial,appended,upGap,userUp,beforeExpand,expanded,afterExpand};
-    }; window.__probeLiveViewport()`);
-    const viewportDesktop = await evaluate(`window.__probeLiveViewport()`);
-    assert.equal(viewportDesktop.initial.live, true);
-    assert.ok(viewportDesktop.initial.height<=180 && viewportDesktop.initial.height>0, '桌面流式思考未限高到 180px');
-    assert.equal(viewportDesktop.initial.maxHeight, '180px');
-    assert.equal(viewportDesktop.initial.overflowY, 'auto');
-    assert.ok(viewportDesktop.initial.gap<=2, '首帧思考视窗未自动贴底');
-    assert.ok(viewportDesktop.appended.gap<=2, '新增思考段落后原本贴底的视窗未自动滚底');
-    assert.ok(viewportDesktop.upGap>28);
-    assert.ok(viewportDesktop.userUp.scrollTop<=1, '用户上滑后继续输出被强制拉回底部');
-    assert.ok(viewportDesktop.userUp.gap>28);
-    assert.equal(viewportDesktop.expanded.live, false, '手点展开后 is-live-viewport 未立即移除');
-    assert.equal(viewportDesktop.expanded.userOpened, true, '手点展开后未标记 is-user-opened');
-    assert.equal(viewportDesktop.expanded.maxHeight, 'none');
-    assert.ok(viewportDesktop.expanded.height>viewportDesktop.beforeExpand.height+50, '手点展开后未释放限高显示全量');
-    assert.equal(viewportDesktop.afterExpand.live, false);
-    assert.equal(viewportDesktop.afterExpand.userOpened, true);
-    assert.equal(viewportDesktop.afterExpand.maxHeight, 'none');
+      __run.update({content:stableBody,_livePhase:'answer'}); await pause(80); const promoted=measure();
+      __run.update({_livePhase:'thinking'}); await pause(80); const backToThinking=measure();
+      __run.update({status:'done'}); await pause(80);
+      const doneDet=__run.think();
+      const done={open:doneDet.open,folding:doneDet.classList.contains('is-folding'),live:doneDet.classList.contains('is-live-viewport'),
+        expand:!!doneDet.querySelector('[data-expand-live-think]'),hasBody:!!doneDet.querySelector('.worklog-body'),
+        summary:doneDet.querySelector('summary')?.textContent||''};
+      return {natural,initial,appended,promoted,backToThinking,done};
+    }; 1`);
+    const naturalDesktop = await evaluate(`window.__probeNaturalThinking()`);
+    assert.equal(naturalDesktop.natural.open, true);
+    assert.equal(naturalDesktop.natural.live, false, '运行中出现已删除的 is-live-viewport 内滚视窗');
+    assert.equal(naturalDesktop.natural.expand, false, '运行中不应显示展开按钮');
+    assert.equal(naturalDesktop.natural.btn, false);
+    assert.equal(naturalDesktop.natural.maxHeight, 'none');
+    assert.equal(naturalDesktop.natural.overflowY, 'visible');
+    assert.ok(naturalDesktop.natural.height<180 && naturalDesktop.natural.scrollHeight===naturalDesktop.natural.clientHeight, '桌面短思考未从内容自然高度开始');
+    for (const key of ['initial','appended','promoted','backToThinking']) {
+      const sample = naturalDesktop[key];
+      assert.equal(sample.open, true, key + ' 运行中思考框被折叠');
+      assert.equal(sample.live, false, key + ' 运行中错误进入 is-live-viewport');
+      assert.equal(sample.folding, false, key + ' 运行中触发折叠');
+      assert.equal(sample.expand, false, key + ' 运行中出现展开按钮');
+      assert.equal(sample.maxHeight, 'none', key + ' 运行中思考面板被限高');
+      assert.equal(sample.overflowY, 'visible', key + ' 运行中思考面板出现内滚');
+      assert.equal(sample.height, sample.scrollHeight, key + ' 运行中思考面板未保持自然高度');
+    }
+    assert.ok(naturalDesktop.appended.height>naturalDesktop.initial.height, '新增思考段落后自然高度未增长');
+    assert.ok(naturalDesktop.promoted.height>=naturalDesktop.initial.height, '正文晋升时运行中思考区高度回缩');
+    assert.ok(naturalDesktop.backToThinking.height>=naturalDesktop.initial.height, '阶段回切 thinking 时思考区高度回缩');
+    assert.equal(naturalDesktop.done.open, false, '整轮 done 后未一次性收起');
+    assert.equal(naturalDesktop.done.folding, false, '整轮 done 收起仍残留高度过渡');
+    assert.equal(naturalDesktop.done.live, false);
+    assert.equal(naturalDesktop.done.expand, false);
+    assert.equal(naturalDesktop.done.hasBody, false, '整轮 done 收起后仍保留思考正文 DOM');
+    assert.match(naturalDesktop.done.summary, /思考过程|已处理|用时|已完成|正在|待你回答/, '整轮 done 收起缺少单行摘要');
     await dev('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, deviceScaleFactor: 1, mobile: true});
-    const viewportMobile = await evaluate(`window.__probeLiveViewport()`);
-    assert.equal(viewportMobile.initial.live, true);
-    assert.ok(viewportMobile.initial.height<=156 && viewportMobile.initial.height>0, '390px 窄屏流式思考未限高到 156px');
-    assert.equal(viewportMobile.initial.maxHeight, '156px');
-    assert.ok(viewportMobile.initial.gap<=2 && viewportMobile.appended.gap<=2, '窄屏思考视窗未内部自动滚底');
-    assert.ok(viewportMobile.upGap>28 && viewportMobile.userUp.scrollTop<=1, '窄屏思考视窗未保护用户上滑');
-    assert.equal(viewportMobile.expanded.live, false);
-    assert.equal(viewportMobile.expanded.userOpened, true);
-    assert.equal(viewportMobile.expanded.maxHeight, 'none');
-    assert.ok(viewportMobile.expanded.height>viewportMobile.beforeExpand.height+50);
+    const naturalMobile = await evaluate(`window.__probeNaturalThinking()`);
+    assert.equal(naturalMobile.natural.live, false);
+    assert.equal(naturalMobile.natural.expand, false);
+    assert.equal(naturalMobile.natural.maxHeight, 'none');
+    assert.equal(naturalMobile.natural.overflowY, 'visible');
+    assert.ok(naturalMobile.natural.height<156 && naturalMobile.natural.scrollHeight===naturalMobile.natural.clientHeight, '窄屏短思考未从内容自然高度开始');
+    for (const key of ['initial','appended','promoted','backToThinking']) {
+      const sample = naturalMobile[key];
+      assert.equal(sample.open, true, '窄屏 ' + key + ' 运行中思考框被折叠');
+      assert.equal(sample.live, false, '窄屏 ' + key + ' 错误进入 is-live-viewport');
+      assert.equal(sample.folding, false);
+      assert.equal(sample.expand, false);
+      assert.equal(sample.maxHeight, 'none', '窄屏 ' + key + ' 思考面板被限高');
+      assert.equal(sample.overflowY, 'visible', '窄屏 ' + key + ' 思考面板出现内滚');
+      assert.equal(sample.height, sample.scrollHeight, '窄屏 ' + key + ' 未保持自然高度');
+    }
+    assert.ok(naturalMobile.appended.height>naturalMobile.initial.height, '窄屏新增思考段落后自然高度未增长');
+    assert.equal(naturalMobile.done.open, false, '窄屏整轮 done 后未一次性收起');
+    assert.equal(naturalMobile.done.folding, false);
+    assert.equal(naturalMobile.done.hasBody, false);
+    assert.match(naturalMobile.done.summary, /思考过程|已处理|用时|已完成|正在|待你回答/);
+    await dev('Emulation.setDeviceMetricsOverride', {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
 
     // 十二补、含子代理轮次精准退出限高：自然高度、无内滚动/展开按钮，心跳复用卡片且单卡稳高。
     await dev('Emulation.setDeviceMetricsOverride', {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
@@ -524,7 +581,7 @@ async function main() {
       const beforeRegions=regions();
       const separators=nodes.map(node=>[...node.querySelectorAll('.subagent-card-stats i')]);
       const excluded=t.hasLiveSubagentViewportExclusion(__run.current(),{inlineSubagentBatches:[{runs}]});
-      const direct=t.isLiveThinkingViewport(__run.current(),true,'77_1:think',false,{inlineSubagentBatches:[{runs}]});
+      const direct=t.thinkingStateFor(__run.current()).liveViewport;
       for(let i=0;i<4;i++){
         __run.update({subagent_runs:runs.map((run,n)=>({...run,duration_ms:2000+(i*4+n)*1000,activity_text:'正在执行步骤 '+(n+1)+'｜心跳 '+i,tool_count:n+1+i}))});
         await pause(35);
@@ -562,7 +619,7 @@ async function main() {
     assert.equal(subagentMobile.heartbeat.sameSeparators, true, '手机端子代理耗时刷新重建了分隔符结构');
     if (!subagentMobile.heartbeat.sameHeights) console.log('手机子代理卡片高度诊断', JSON.stringify(subagentMobile.diagnostics));
 
-    // 十二补二、普通工具参数提到“子代理”不得退出纯思考限高；真实命令仍能识别。
+    // 十二补二、普通工具参数提到“子代理”时仍保持自然高度，且真实命令识别不受影响。
     await dev('Emulation.setDeviceMetricsOverride', {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
     const scheduleOnly = await evaluate(`(() => {
       const t=window.__jitterTest;
@@ -570,14 +627,20 @@ async function main() {
       const tool={id:'schedule-1',name:'schedule',title:'schedule',status:'running',detail:JSON.stringify({command:'检查并发写 static/app.css 的子代理进程是否结束'})};
       __run.reset({thinking:'普通定时工具的长思考内容。'.repeat(100),tool_events:[tool]});
       const det=__run.think(),panel=det.querySelector(':scope > .worklog-panel');
-      return {live:det.classList.contains('is-live-viewport'),maxHeight:getComputedStyle(panel).maxHeight,expand:!!det.querySelector('[data-expand-live-think]'),
+      return {open:det.open,live:det.classList.contains('is-live-viewport'),folding:det.classList.contains('is-folding'),
+        height:Math.round(panel.getBoundingClientRect().height),scrollHeight:panel.scrollHeight,
+        maxHeight:getComputedStyle(panel).maxHeight,overflowY:getComputedStyle(panel).overflowY,
+        expand:!!det.querySelector('[data-expand-live-think]'),btn:!!det.querySelector('.worklog-expand-btn'),
         excluded:t.hasLiveSubagentViewportExclusion(__run.current(),{items:[]}),isSubagent:t.isSubagentTool(tool),
         command:t.isSubagentTool({name:'run_command',detail:'tailai-subagent check'}),
         crewdeckCommand:t.isSubagentTool({name:'run_command',detail:'crewdeck-subagent check'}),
         tailaiAction:t.classifyShellAction('tailai-subagent check'),crewdeckAction:t.classifyShellAction('crewdeck-subagent check'),
         named:t.isSubagentTool({name:'delegate',detail:'普通说明'}),runId:t.isSubagentTool({name:'schedule',run_id:'sa_1',detail:'普通说明'})};
     })()`);
-    assert.deepEqual(scheduleOnly, {live:true,maxHeight:'180px',expand:true,excluded:false,isSubagent:false,command:true,crewdeckCommand:true,tailaiAction:'委派子代理',crewdeckAction:'委派子代理',named:true,runId:true});
+    assert.deepEqual(scheduleOnly, {open:true,live:false,folding:false,height:scheduleOnly.height,scrollHeight:scheduleOnly.scrollHeight,
+      maxHeight:'none',overflowY:'visible',expand:false,btn:false,excluded:false,isSubagent:false,command:true,crewdeckCommand:true,
+      tailaiAction:'委派子代理',crewdeckAction:'委派子代理',named:true,runId:true});
+    assert.ok(scheduleOnly.height===scheduleOnly.scrollHeight && scheduleOnly.height>180, '普通工具长思考未保持自然高度');
 
     // 十二补四、两个品牌的子代理命令在首条 run 到达前均应退出 180px/156px 限高与折叠态。
     await evaluate(`window.__probeCommandViewport = async command => {
@@ -589,19 +652,20 @@ async function main() {
       __run.reset({thinking:long,content:stableBody,tool_events:[plan,launch],subagent_runs:[]});
       const det=__run.think(),panel=det.querySelector(':scope > .worklog-panel');
       await pause(450);
-      return {open:det.open,live:det.classList.contains('is-live-viewport'),folding:det.classList.contains('is-auto-folding'),
+      return {open:det.open,live:det.classList.contains('is-live-viewport'),folding:det.classList.contains('is-folding'),
         maxHeight:getComputedStyle(panel).maxHeight,overflowY:getComputedStyle(panel).overflowY,expand:!!det.querySelector('[data-expand-live-think]'),
         activity:t.hasSubagentActivity(__run.current()),excluded:t.hasLiveSubagentViewportExclusion(__run.current(),{items:[]}),
-        rule:t.thinkingOpenForMode(__run.current(),t.ensureStageMetrics(__run.current()),stableBody),timer:__run.current()._bodyFoldTimer||0,
+        rule:t.thinkingStateFor(__run.current()).open,
+        foldActive:typeof t.thinkingFoldControllerFor().isActive==='function'?t.thinkingFoldControllerFor().isActive():false,
         sameDet:det===__run.think()&&det.isConnected};
     }; 1`);
     const commandDesktop = await evaluate(`window.__probeCommandViewport('crewdeck-subagent')`);
     assert.deepEqual(commandDesktop, {open:true,live:false,folding:false,maxHeight:'none',overflowY:'visible',expand:false,
-      activity:true,excluded:true,rule:true,timer:0,sameDet:true}, '桌面 crewdeck-subagent 首心跳前仍误入限高或折叠态');
+      activity:true,excluded:true,rule:true,foldActive:false,sameDet:true}, '桌面 crewdeck-subagent 首心跳前仍误入限高或折叠态');
     await dev('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, deviceScaleFactor: 1, mobile: true});
     const commandMobile = await evaluate(`window.__probeCommandViewport('crewdeck-subagent')`);
     assert.deepEqual(commandMobile, {open:true,live:false,folding:false,maxHeight:'none',overflowY:'visible',expand:false,
-      activity:true,excluded:true,rule:true,timer:0,sameDet:true}, '390px crewdeck-subagent 首心跳前仍误入 156px 限高或折叠态');
+      activity:true,excluded:true,rule:true,foldActive:false,sameDet:true}, '390px crewdeck-subagent 首心跳前仍误入 156px 限高或折叠态');
     await dev('Emulation.setDeviceMetricsOverride', {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
 
     // 十二补五、全量轨迹签名感知非尾条补报、尾条同长度改写及中段同长度改写。
@@ -689,135 +753,149 @@ async function main() {
     if (anchorSamples.samples.some(sample=>Math.abs(sample.cardTop-anchorSamples.samples[0].cardTop)>1)) console.log('滚动锚点诊断', JSON.stringify(anchorSamples));
     assert.ok(anchorSamples.samples.every(sample=>Math.abs(sample.cardTop-anchorSamples.samples[0].cardTop)<=1), '具名子代理卡片阅读锚点发生位移：'+JSON.stringify(anchorSamples));
 
-    // 十三、整卡 pendingFolds 与局部自动折叠都从真实可见限高起步，不能拿完整 scrollHeight 当起点。
+    // 十三、运行中正文晋升/整卡刷新都不触发折叠且保持完整自然高度；整轮 done 一次性收起为单行摘要，无高度动画。
     await evaluate(`window.__probeFoldStart = async () => {
       const pause=ms=>new Promise(r=>setTimeout(r,ms)),t=window.__jitterTest;
       t.state.uiPrefs.thinking_display='auto';
       const long='折叠起点测试\\n\\n'.repeat(80),starts=[];
-      const oldAuto=t.__setAutoFold((...args)=>{
-        const panel=args[0].querySelector(':scope > .worklog-panel');
-        const measured=Math.round(panel.getBoundingClientRect().height),saved=Number(args[6])||0;
-        const result=oldAuto(...args);
-        if(args[0].classList.contains('is-auto-folding'))starts.push({saved,measured,full:panel.scrollHeight});
-        return result;
-      });
+      const controller=t.thinkingFoldControllerFor(),oldRequest=controller.request;
+      controller.request=function(...args){const result=oldRequest.apply(this,args);if(result)starts.push('request');return result;};
       try{
         __run.reset({thinking:long,_livePhase:'thinking'});
         let det=__run.think(),panel=det.querySelector(':scope > .worklog-panel');
-        const visible=Math.round(panel.getBoundingClientRect().height),full=panel.scrollHeight;
-        __run.update({content:stableBody,_livePhase:'answer'}); await pause(30);
-        __run.current()._bodyFirstSeenAt=Date.now()-1000;
-        const localIndex=starts.length;
-        __run.update({thinking:long+'局部触发'}); await pause(0);
-        const localStarts=starts.slice(localIndex).map(item=>item.saved||item.measured);
-        await pause(240);
+        const full=panel.scrollHeight,visible=Math.round(panel.getBoundingClientRect().height);
+        __run.update({content:stableBody,_livePhase:'answer'}); await pause(60);
+        const local={open:det.open,folding:det.classList.contains('is-folding'),height:Math.round(panel.getBoundingClientRect().height),
+          full:panel.scrollHeight,starts:[...starts]};
         __run.reset({thinking:long,_livePhase:'thinking'});
-        det=__run.think(); panel=det.querySelector(':scope > .worklog-panel');
-        __run.update({content:stableBody,_livePhase:'answer'}); await pause(30);
-        __run.current()._bodyFirstSeenAt=Date.now()-1000;
-        const cardIndex=starts.length;
-        __run.update({model:'force-full-card',content:stableBody}); await pause(0);
-        const cardStarts=starts.slice(cardIndex).map(item=>item.saved||item.measured);
-        return {visible,full,longLength:long.length,textLength:panel.textContent.length,paragraphs:panel.querySelectorAll('p').length,live:det.classList.contains('is-live-viewport'),
-          status:__run.current().status,open:det.open,mode:t.state.uiPrefs.thinking_display,override:[...t.state.traceOpenOverrides],excluded:t.hasLiveSubagentViewportExclusion(__run.current(),{items:[]}),
-          firstPHeight:panel.querySelector('p')?.getBoundingClientRect().height,fontSize:getComputedStyle(panel.querySelector('p')||panel).fontSize,lineHeight:getComputedStyle(panel.querySelector('p')||panel).lineHeight,bodyHeight:panel.querySelector('.worklog-body')?.getBoundingClientRect().height,
-          pRects:[...panel.querySelectorAll('p')].slice(0,3).concat([...panel.querySelectorAll('p')].slice(-2)).map(p=>({top:p.getBoundingClientRect().top,position:getComputedStyle(p).position,display:getComputedStyle(p).display})),
-          panelDisplay:getComputedStyle(panel).display,panelHeight:getComputedStyle(panel).height,panelOverflow:getComputedStyle(panel).overflow,
-          proseStyle:(()=>{const el=panel.querySelector('.worklog-think-prose'),s=getComputedStyle(el);return {height:s.height,position:s.position,display:s.display,flex:s.flex,overflow:s.overflow,maxHeight:s.maxHeight}})(),
-          bodyStyle:(()=>{const b=panel.querySelector('.worklog-body'),s=getComputedStyle(b);return {height:s.height,maxHeight:s.maxHeight,display:s.display,overflow:s.overflow,flex:s.flex,position:s.position}})(),localStarts,cardStarts};
-      }finally{t.__setAutoFold(oldAuto);}
-    }`);
+        __run.update({model:'force-full-card',content:stableBody,_livePhase:'answer'}); await pause(60);
+        const det2=__run.think(),panel2=det2.querySelector(':scope > .worklog-panel');
+        const card={open:det2.open,folding:det2.classList.contains('is-folding'),height:Math.round(panel2.getBoundingClientRect().height),
+          full:panel2.scrollHeight,starts:[...starts]};
+        __run.update({status:'done'}); await pause(30);
+        const doneDet=__run.think();
+        const done={open:doneDet.open,folding:doneDet.classList.contains('is-folding'),
+          hasBody:!!doneDet.querySelector('.worklog-body'),summary:doneDet.querySelector('summary')?.textContent||'',starts:[...starts]};
+        return {visible,full,local,card,done};
+      }finally{controller.request=oldRequest;}
+    }; 1`);
     const foldDesktop = await evaluate(`window.__probeFoldStart()`);
     for(const [label,fold] of [['桌面',foldDesktop]]){
-      if (!(fold.full>fold.visible+100)) console.log('折叠起点诊断', label, JSON.stringify(fold));
-      assert.ok(fold.full>fold.visible+100, label+'折叠样例没有产生完整超长内容');
-      assert.ok(fold.localStarts.some(value=>Math.abs(value-fold.visible)<=2), label+'局部折叠未从可见限高起步：'+JSON.stringify(fold.localStarts));
-      assert.ok(fold.cardStarts.some(value=>Math.abs(value-fold.visible)<=2), label+'整卡 pendingFolds 未从可见限高起步：'+JSON.stringify(fold.cardStarts));
-      assert.ok(fold.localStarts.every(value=>value<fold.full)&&fold.cardStarts.every(value=>value<fold.full), label+'折叠起点错误使用完整 scrollHeight');
+      if (!(fold.full>200)) console.log('自然高度诊断', label, JSON.stringify(fold));
+      assert.ok(fold.full>200, label+'运行中思考样例没有产生完整超长内容');
+      assert.equal(fold.full, fold.visible, label+'运行中思考面板未保持完整自然高度');
+      for (const sample of [fold.local, fold.card]) {
+        assert.equal(sample.open, true, label+'运行中正文晋升或整卡刷新触发了折叠');
+        assert.equal(sample.folding, false, label+'运行中出现折叠过渡');
+        assert.equal(sample.height, sample.full, label+'运行中思考区未保持完整自然高度');
+        assert.equal(sample.starts.length, 0, label+'运行中错误调用了折叠控制器');
+      }
+      assert.equal(fold.done.open, false, label+'整轮 done 后未收起');
+      assert.equal(fold.done.folding, false, label+'整轮 done 收起仍残留高度过渡');
+      assert.equal(fold.done.hasBody, false, label+'整轮 done 收起后仍保留思考正文');
+      assert.match(fold.done.summary, /思考过程|已处理|用时|已完成|正在|待你回答/, label+'整轮 done 收起缺少单行摘要');
+      assert.equal(fold.done.starts.length, 0, label+'整轮 done 收起不应依赖动画控制器');
     }
     const foldMobile = await evaluate(`window.__probeFoldStart()`);
-    assert.ok(foldMobile.full>foldMobile.visible+100);
-    assert.ok(foldMobile.localStarts.some(value=>Math.abs(value-foldMobile.visible)<=2), '窄屏局部折叠未从可见限高起步：'+JSON.stringify(foldMobile.localStarts));
-    assert.ok(foldMobile.cardStarts.some(value=>Math.abs(value-foldMobile.visible)<=2), '窄屏整卡 pendingFolds 未从可见限高起步：'+JSON.stringify(foldMobile.cardStarts));
-    assert.ok(foldMobile.localStarts.every(value=>value<foldMobile.full)&&foldMobile.cardStarts.every(value=>value<foldMobile.full));
+    assert.ok(foldMobile.full>200);
+    assert.equal(foldMobile.full, foldMobile.visible, '窄屏运行中思考面板未保持完整自然高度');
+    for (const sample of [foldMobile.local, foldMobile.card]) {
+      assert.equal(sample.open, true, '窄屏运行中正文晋升或整卡刷新触发了折叠');
+      assert.equal(sample.folding, false);
+      assert.equal(sample.height, sample.full, '窄屏运行中思考区未保持完整自然高度');
+      assert.equal(sample.starts.length, 0);
+    }
+    assert.equal(foldMobile.done.open, false, '窄屏整轮 done 后未收起');
+    assert.equal(foldMobile.done.folding, false);
+    assert.equal(foldMobile.done.hasBody, false);
+    assert.match(foldMobile.done.summary, /思考过程|已处理|用时|已完成|正在|待你回答/);
 
-    // 十四、自动折叠期合帧贴底与 renderStream 直接贴底保持开启。
+    // 十四、运行中保持展开且外层贴底入口正常工作；整轮 done 无折叠过渡并一次性收起。
     const foldPause = await evaluate(`(async () => {
       const t=window.__jitterTest,pause=ms=>new Promise(r=>setTimeout(r,ms));
       t.state.uiPrefs.thinking_display='auto';
-      const long='过渡期贴底暂停测试\\n\\n'.repeat(80);
+      const long='运行期贴底测试\\n\\n'.repeat(80);
       __run.reset({thinking:long,_livePhase:'thinking'});
-      __run.update({content:stableBody,_livePhase:'answer'}); await pause(30);
-      __run.current()._bodyFirstSeenAt=Date.now()-1000;
-      __run.update({thinking:long+'触发折叠'});
-      const folding=__run.think().classList.contains('is-auto-folding');
+      __run.update({content:stableBody,_livePhase:'answer'});
+      const det=__run.think();
+      const streaming={open:det.open,folding:det.classList.contains('is-folding'),live:det.classList.contains('is-live-viewport'),
+        expand:!!det.querySelector('[data-expand-live-think]')};
+      follow=true;
       let commits=0; const oldCommit=t.__setCommit(()=>{commits++;});
-      t.scheduleFollowScrollBottom(); await pause(30); const scheduledDuring=commits;
-      t.renderStream(); const renderedDuring=commits;
-      await pause(240); commits=0;
-      t.renderStream(); const renderedAfter=commits; await pause(30);
-      t.scheduleFollowScrollBottom(); await pause(30); const scheduledAfter=commits;
+      t.scheduleFollowScrollBottom(); await pause(30); const scheduledDuring=commits; commits=0;
+      t.renderStream(); await pause(30); const renderedDuring=commits;
+      __run.update({status:'done'}); await pause(30);
+      const doneDet=__run.think();
+      const done={open:doneDet.open,folding:doneDet.classList.contains('is-folding'),
+        summary:doneDet.querySelector('summary')?.textContent||''};
       t.__setCommit(oldCommit);
-      return {folding,scheduledDuring,renderedDuring,renderedAfter,scheduledAfter};
+      return {streaming,scheduledDuring,renderedDuring,done};
     })()`);
-    assert.equal(foldPause.folding, true);
-    assert.ok(foldPause.scheduledDuring>=1, '折叠过渡期 scheduleFollowScrollBottom 未贴底');
-    assert.ok(foldPause.renderedDuring>=1, '折叠过渡期 renderStream 未直接贴底');
-    assert.ok(foldPause.renderedAfter>=1 && foldPause.scheduledAfter>=2, '折叠过渡结束后贴底未恢复');
+    assert.deepEqual(foldPause.streaming, {open:true,folding:false,live:false,expand:false}, '运行中正文晋升触发了折叠');
+    assert.ok(foldPause.scheduledDuring>=1, '运行中贴底调度被错误暂停');
+    assert.ok(foldPause.renderedDuring>=1, '运行中整卡渲染未恢复贴底提交');
+    assert.equal(foldPause.done.open, false, '整轮 done 未收起');
+    assert.equal(foldPause.done.folding, false, '整轮 done 收起仍残留折叠过渡');
+    assert.match(foldPause.done.summary, /思考过程|已处理|用时|已完成|正在|待你回答/);
 
     const foldFreeze = await evaluate(`(async () => {
       const t=window.__jitterTest,pause=ms=>new Promise(r=>setTimeout(r,ms));
       t.state.uiPrefs.thinking_display='auto';
-      const long='自动折叠冻结测试\\n\\n'.repeat(80);
+      const long='运行期高频增量保持展开测试\\n\\n'.repeat(80);
       let starts=0;
-      const oldAuto=t.__setAutoFold((...args)=>{
-        const det=args[0],before=det._autoFoldTimer;
-        const result=oldAuto(...args);
-        if(det.classList.contains('is-auto-folding')&&det._autoFoldTimer&&det._autoFoldTimer!==before)starts++;
-        return result;
-      });
+      const controller=t.thinkingFoldControllerFor(),oldRequest=controller.request;
+      controller.request=function(...args){const result=oldRequest.apply(this,args);if(result)starts++;return result;};
       try{
-        __run.reset({thinking:long,content:stableBody,_livePhase:'answer'});
-        __run.current()._bodyFirstSeenAt=Date.now()-1000;
-        __run.update({thinking:long+'触发折叠'});
-        const det=__run.think(),panel=det.querySelector(':scope > .worklog-panel'),timer=det._autoFoldTimer;
+        __run.reset({thinking:long,_livePhase:'thinking'});
+        const det=__run.think(),panel=det.querySelector(':scope > .worklog-panel');
         for(let i=0;i<8;i++){
           __run.update({thinking:long+'\\n\\n高频增量 '+i});
           await pause(10);
         }
-        const during={starts,folding:det.classList.contains('is-auto-folding'),open:det.open,
-          samePanel:panel===det.querySelector(':scope > .worklog-panel'),sameTimer:!!timer&&timer===det._autoFoldTimer};
-        await pause(220);
-        const finished={starts,open:det.open,folding:det.classList.contains('is-auto-folding'),timer:det._autoFoldTimer||0};
-        __run.update({thinking:long+'\\n\\n折叠后增量'});await pause(20);
-        return {during,finished,staysClosed:!__run.think().open};
-      }finally{t.__setAutoFold(oldAuto);}
+        const during={starts,open:det.open,folding:det.classList.contains('is-folding'),
+          samePanel:panel===det.querySelector(':scope > .worklog-panel'),
+          natural:Math.round(panel.getBoundingClientRect().height)===panel.scrollHeight};
+        __run.update({status:'done'});await pause(30);
+        const doneDet=__run.think();
+        const done={starts,open:doneDet.open,folding:doneDet.classList.contains('is-folding'),
+          hasBody:!!doneDet.querySelector('.worklog-body')};
+        __run.update({thinking:long+'\\n\\n终态后增量'});await pause(20);
+        return {during,done,staysClosed:!__run.think().open};
+      }finally{controller.request=oldRequest;}
     })()`);
-    assert.deepEqual(foldFreeze.during, {starts:1,folding:true,open:true,samePanel:true,sameTimer:true}, '高频增量取消重启了已启动的折叠动画');
-    assert.deepEqual(foldFreeze.finished, {starts:1,open:false,folding:false,timer:0}, '冻结的折叠动画未能只启动一次并顺利完成');
-    assert.equal(foldFreeze.staysClosed, true, '折叠完成后的增量又弹开思考框');
+    assert.deepEqual(foldFreeze.during, {starts:0,open:true,folding:false,samePanel:true,natural:true}, '运行期高频增量触发了折叠或重建面板');
+    assert.deepEqual(foldFreeze.done, {starts:0,open:false,folding:false,hasBody:false}, '整轮 done 未一次性收起或仍残留折叠过渡');
+    assert.equal(foldFreeze.staysClosed, true, '收起后的增量又弹开思考框');
 
-    // 十四补、跟随态自动折叠逐帧 gap≤2px，scrollTop 下降不超过实际高度下降。
+    // 十四补、贴底跟随态运行中自然增长持续贴底，整轮 done 收起后仍贴底。
     const foldGap = await evaluate(`(async () => {
       const t=window.__jitterTest,pause=ms=>new Promise(r=>setTimeout(r,ms));
       t.state.uiPrefs.thinking_display='auto';
       const filler=document.createElement('div');filler.style.height='2400px';document.getElementById('chatStream').before(filler);
-      const long='过渡期同帧贴底测试。'.repeat(500);
-      __run.reset({thinking:long,_livePhase:'thinking'});t.scrollBottom(true);await pause(30);
-      __run.update({content:stableBody,_livePhase:'answer'});await pause(30);
-      __run.current()._bodyFirstSeenAt=Date.now()-1000;__run.update({thinking:long+'触发折叠'});
+      const long='自然高度贴底增长测试。'.repeat(500);
+      __run.reset({thinking:long,_livePhase:'thinking'});t.scrollBottom(true);await pause(50);
       const det=__run.think(),sc=document.getElementById('chatScroll'),samples=[];
-      const startedFolding=det.classList.contains('is-auto-folding');
-      const started=performance.now();let previous=null,overshoot=0;
-      await new Promise(resolve=>{const step=()=>{const now={top:sc.scrollTop,height:sc.scrollHeight,clientHeight:sc.clientHeight,gap:sc.scrollHeight-sc.scrollTop-sc.clientHeight};
-        if(previous&&previous.gap<=2)overshoot=Math.max(overshoot,previous.top-now.top-Math.max(0,previous.height-now.height)-Math.max(0,now.clientHeight-previous.clientHeight));
-        samples.push(now);previous=now;if(performance.now()-started<260)requestAnimationFrame(step);else resolve();};requestAnimationFrame(step);});
-      const result={folding:startedFolding,samples,overshoot,open:det.open};filler.remove();return result;
+      const started=performance.now();let stepIndex=0;
+      await new Promise(resolve=>{const step=()=>{
+        if(stepIndex<12){__run.update({thinking:long+'\\n\\n增长段 '+stepIndex});stepIndex++;}
+        samples.push({gap:sc.scrollHeight-sc.scrollTop-sc.clientHeight,open:det.open,
+          folding:det.classList.contains('is-folding')});
+        if(performance.now()-started<220)requestAnimationFrame(step);else resolve();};requestAnimationFrame(step);});
+      const maxGap=Math.max(...samples.map(sample=>sample.gap));
+      __run.update({status:'done'});await pause(30);t.scrollBottom(true);await pause(30);
+      const doneDet=__run.think();
+      const result={maxGap,allOpen:samples.every(sample=>sample.open&&!sample.folding),
+        done:{open:doneDet.open,folding:doneDet.classList.contains('is-folding'),
+          gap:sc.scrollHeight-sc.scrollTop-sc.clientHeight,
+          summary:doneDet.querySelector('summary')?.textContent||''}};
+      filler.remove();return result;
     })()`);
-    assert.equal(foldGap.folding,true);
-    assert.ok(foldGap.samples.every(sample=>sample.gap<=2),'自动折叠跟随态出现 gap>2px：'+JSON.stringify(foldGap.samples.filter(sample=>sample.gap>2)));
-    assert.ok(foldGap.overshoot<=2,'自动折叠 scrollTop 过冲：'+foldGap.overshoot);
-    assert.equal(foldGap.open,false);
+    assert.equal(foldGap.allOpen, true, '贴底跟随期间运行中思考框被折叠');
+    assert.ok(foldGap.maxGap<=2, '贴底跟随期间运行中自然增长未持续贴底：'+foldGap.maxGap);
+    assert.equal(foldGap.done.open, false, '整轮 done 未收起');
+    assert.equal(foldGap.done.folding, false, '整轮 done 收起仍残留折叠过渡');
+    assert.ok(foldGap.done.gap<=2, '整轮 done 收起后未保持贴底：'+foldGap.done.gap);
+    assert.match(foldGap.done.summary, /思考过程|已处理|用时|已完成|正在|待你回答/);
 
     // 十五、实时状态栏文案与计时增长不折行，桌面和 390px 窄屏高度均保持稳定。
     await evaluate(`window.__probeLiveBar = () => {
@@ -829,7 +907,7 @@ async function main() {
       const before=measure();
       bar.querySelector('.turn-live-label').textContent='正在思考 · '+'持续增长的阶段说明与工具动作'.repeat(20);
       bar.querySelector('.turn-live-elapsed').textContent='已用 01:23:45';
-      const idle=bar.querySelector('.turn-live-idle'); idle.hidden=false; idle.textContent=' · 距上次进展 00:10:00';
+      const idle=bar.querySelector('.turn-live-idle'); idle.hidden=false; idle.textContent='距上次进展 00:10:00';
       const after=measure(); return {before,after};
     }; window.__probeLiveBar()`);
     const liveBarDesktop = await evaluate(`window.__probeLiveBar()`);
@@ -885,160 +963,207 @@ async function main() {
     }
     await dev('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
 
-    // 十五补、思考阶段切换复用按钮/caret，label 与按钮各自占据稳定槽。
+    // 十五补、思考阶段切换复用 caret/label 节点，无展开按钮，摘要槽位置稳定。
     await dev('Emulation.setDeviceMetricsOverride', {width: 820, height: 1180, deviceScaleFactor: 1, mobile: false});
     const summaryStable = await evaluate(`(async () => {
       const pause=ms=>new Promise(r=>setTimeout(r,ms)),t=window.__jitterTest;
       t.state.uiPrefs.thinking_display='auto';
       const think={id:'stable-summary-think',kind:'thinking',text:'阶段切换前的持续思考内容'.repeat(40),ts_ms:1};
       __run.reset({thinking:think.text,_livePhase:'thinking',stage_metrics:{current_phase:'thinking',trace_stream:[think]}});await pause(30);
-      const det=__run.think(),button=det.querySelector('.worklog-expand-btn'),caret=det.querySelector('.trace-caret'),label=det.querySelector('.worklog-sum-label');
-      const measure=()=>{const rect=node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width};};return {button:rect(button),caret:rect(caret),label:rect(label)};};
+      const det=__run.think(),caret=det.querySelector('.trace-caret'),label=det.querySelector('.worklog-sum-label');
+      const measure=()=>{const rect=node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width};};return {caret:rect(caret),label:rect(label)};};
       const before=measure(),phases=[];
       for(const [index,phase] of ['tools','thinking','tools','thinking'].entries()){
         const tool={id:'stable-tool-'+index,kind:'tool',tool_id:'tool-'+index,text:'Bash',ts_ms:index+2};
         const trace=phase==='tools'?[think,tool]:[think];
         __run.update({_livePhase:phase,stage_metrics:{current_phase:phase,trace_stream:trace},tool_events:phase==='tools'?[{id:'tool-'+index,name:'Bash',status:'done',output:'ok'}]:[]});await pause(30);
-        phases.push(measure());
+        phases.push({...measure(),open:det.open,expand:!!det.querySelector('[data-expand-live-think]'),
+          btn:!!det.querySelector('.worklog-expand-btn')});
       }
-      return {before,phases,sameButton:button===det.querySelector('.worklog-expand-btn')&&button.isConnected,
-        sameCaret:caret===det.querySelector('.trace-caret')&&caret.isConnected,sameLabel:label===det.querySelector('.worklog-sum-label')};
+      return {before,phases,sameCaret:caret===det.querySelector('.trace-caret')&&caret.isConnected,
+        sameLabel:label===det.querySelector('.worklog-sum-label')&&label.isConnected};
     })()`);
-    assert.deepEqual([summaryStable.sameButton,summaryStable.sameCaret,summaryStable.sameLabel],[true,true,true],'阶段切换重建了摘要节点');
-    for(const phase of summaryStable.phases)for(const key of ['button','caret','label']){
-      assert.ok(Math.abs(phase[key].x-summaryStable.before[key].x)<=2 && Math.abs(phase[key].y-summaryStable.before[key].y)<=2,key+' 阶段切换位置跳动：'+JSON.stringify({before:summaryStable.before[key],phase:phase[key]}));
+    assert.deepEqual([summaryStable.sameCaret,summaryStable.sameLabel],[true,true],'阶段切换重建了摘要节点');
+    for(const phase of summaryStable.phases){
+      assert.equal(phase.open,true,'阶段切换折叠了思考框');
+      assert.equal(phase.expand,false,'运行中不应出现展开按钮');
+      assert.equal(phase.btn,false,'运行中不应出现旧展开按钮');
+      for(const key of ['caret','label']){
+        assert.ok(Math.abs(phase[key].x-summaryStable.before[key].x)<=2 && Math.abs(phase[key].y-summaryStable.before[key].y)<=2,key+' 阶段切换位置跳动：'+JSON.stringify({before:summaryStable.before[key],phase:phase[key]}));
+      }
     }
     await dev('Emulation.setDeviceMetricsOverride', {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
 
-    // 十五补二、秒数 9→10→100 不挤动标签；手机仍保持两行 grid。
-    const elapsedStable = await evaluate(`(() => {
-      __run.reset({thinking:'秒数槽宽测试',_livePhase:'thinking'});
-      const bar=document.querySelector('.turn-live-bar'),label=bar.querySelector('.turn-live-label'),elapsed=bar.querySelector('.turn-live-elapsed');
-      const samples=[];
-      for(const value of [9,10,100]){elapsed.textContent='已用 '+value+' 秒';const r=label.getBoundingClientRect();samples.push({x:r.x,width:r.width});}
-      const style=getComputedStyle(bar);return {samples,display:style.display,elapsedMinWidth:getComputedStyle(elapsed).minWidth};
-    })()`);
-    assert.ok(elapsedStable.samples.every(sample=>Math.abs(sample.x-elapsedStable.samples[0].x)<=2&&Math.abs(sample.width-elapsedStable.samples[0].width)<=2),'秒数增长挤动标签：'+JSON.stringify(elapsedStable));
-    assert.equal(elapsedStable.display,'flex');
+    // 十五补二、秒数 9→10→100 以及一小时内「X 分 Y 秒」各种位数都不挤动标签与计时左缘（桌面与 iPad 竖屏）；手机仍保持两行 grid。
+    for (const vp of [{width: 1440, height: 900, mobile: false}, {width: 820, height: 1180, mobile: false}]) {
+      await dev('Emulation.setDeviceMetricsOverride', {width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile});
+      const elapsedStable = await evaluate(`(() => {
+        __run.reset({thinking:'秒数槽宽测试',_livePhase:'thinking'});
+        const bar=document.querySelector('.turn-live-bar'),label=bar.querySelector('.turn-live-label'),meta=bar.querySelector('.turn-live-meta'),elapsed=bar.querySelector('.turn-live-elapsed');
+        const samples=[];
+        for(const text of ['已用 9 秒','已用 10 秒','已用 100 秒','已用 1 分','已用 9 分 59 秒','已用 10 分','已用 10 分 1 秒','已用 10 分 10 秒','已用 59 分 59 秒']){elapsed.textContent=text;const r=label.getBoundingClientRect(),m=meta.getBoundingClientRect();samples.push({text,x:r.x,width:r.width,metaX:m.x});}
+        const idle=bar.querySelector('.turn-live-idle'),idleSamples=[];
+        for(const text of ['','距上次进展 10 秒','距上次进展 9 分 59 秒','距上次进展 10 分','距上次进展 59 分 59 秒','']){idle.hidden=!text;idle.textContent=text;idleSamples.push({text,elapsedX:elapsed.getBoundingClientRect().x,idleX:text?idle.getBoundingClientRect().x:null,meta:meta.textContent,sep:text?getComputedStyle(idle,'::after').content:''});}
+        const style=getComputedStyle(bar);return {samples,idleSamples,display:style.display,elapsedMinWidth:getComputedStyle(elapsed).minWidth};
+      })()`);
+      assert.ok(elapsedStable.samples.every(sample=>Math.abs(sample.x-elapsedStable.samples[0].x)<=2&&Math.abs(sample.width-elapsedStable.samples[0].width)<=2&&Math.abs(sample.metaX-elapsedStable.samples[0].metaX)<=1),vp.width+' 秒数/分钟位数变化挤动状态栏：'+JSON.stringify(elapsedStable));
+      assert.equal(elapsedStable.display,'flex');
+      const idleShown=elapsedStable.idleSamples.filter(sample=>sample.text);
+      assert.ok(elapsedStable.idleSamples.every(sample=>Math.abs(sample.elapsedX-elapsedStable.idleSamples[0].elapsedX)<=1),vp.width+' 静默提示出现/消失挤动已用计时：'+JSON.stringify(elapsedStable.idleSamples));
+      assert.ok(idleShown.every(sample=>Math.abs(sample.idleX-idleShown[0].idleX)<=1&&sample.idleX<sample.elapsedX&&sample.sep==='" · "'),vp.width+' 静默提示位数变化横移或未排在计时左侧：'+JSON.stringify(idleShown));
+    }
     await dev('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, deviceScaleFactor: 1, mobile: true});
-    const elapsedMobile = await evaluate(`(() => {__run.reset({thinking:'手机秒数槽宽测试',_livePhase:'thinking'});const bar=document.querySelector('.turn-live-bar');const r=bar.getBoundingClientRect();return {display:getComputedStyle(bar).display,height:r.height,labelRow:getComputedStyle(bar.querySelector('.turn-live-label')).gridRow,metaRow:getComputedStyle(bar.querySelector('.turn-live-meta')).gridRow};})()`);
+    const elapsedMobile = await evaluate(`(() => {__run.reset({thinking:'手机秒数槽宽测试',_livePhase:'thinking'});const bar=document.querySelector('.turn-live-bar');const r=bar.getBoundingClientRect();const idle=bar.querySelector('.turn-live-idle'),elapsed=bar.querySelector('.turn-live-elapsed');idle.hidden=false;idle.textContent='距上次进展 12 秒';const idleAfter=idle.getBoundingClientRect().x>elapsed.getBoundingClientRect().x,before=getComputedStyle(idle,'::before').content;idle.hidden=true;idle.textContent='';return {display:getComputedStyle(bar).display,height:r.height,labelRow:getComputedStyle(bar.querySelector('.turn-live-label')).gridRow,metaRow:getComputedStyle(bar.querySelector('.turn-live-meta')).gridRow,idleAfter,before};})()`);
+    assert.deepEqual([elapsedMobile.idleAfter,elapsedMobile.before],[true,'" · "'],'手机静默提示应排在计时之后并带前置分隔符：'+JSON.stringify(elapsedMobile));
     assert.equal(elapsedMobile.display,'grid','手机两行状态栏布局被破坏');
     assert.ok(elapsedMobile.height>=52&&elapsedMobile.height<=56,'手机状态栏自然高度被改变');
     assert.deepEqual([elapsedMobile.labelRow,elapsedMobile.metaRow],['1','2'],'手机标签/秒数未保持两行 grid');
     await dev('Emulation.setDeviceMetricsOverride', {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
 
-    // 十五补三、scrollBottom(true) 保留一次同步显式贴底；折叠期保底 rAF 同样保持贴底。
+    // 十五补三、折叠控制器一次提交到位无折叠期阻塞；scrollBottom 同步显式贴底与保底 rAF 正常。
     const forcedFold = await evaluate(`(() => {
       const t=window.__jitterTest,queue=[];let commits=0;
-      __run.reset({thinking:'强制贴底折叠期测试'});
-      const det=document.createElement('details');det.className='codex-worklog is-auto-folding';
+      __run.reset({thinking:'强制贴底收起测试'});
+      const det=document.createElement('details');det.className='codex-worklog';det.open=true;
+      det.innerHTML='<summary>思考</summary><div class="worklog-panel"><div class="worklog-body">内容</div></div>';
       document.getElementById('chatStream').append(det);
-      const oldRaf=window.requestAnimationFrame,oldFollow=t.__setFollowState(false);
+      const oldFollow=t.__setFollowState(true),oldRaf=window.requestAnimationFrame;
       const oldCommit=t.__setCommit(()=>{commits++;});
       window.requestAnimationFrame=cb=>{queue.push(cb);return queue.length;};
       try{
+        const controller=t.thinkingFoldControllerFor();
+        const started=controller.request(det,'forced-fold-round','round-1');
+        const immediate={open:det.open,folding:det.classList.contains('is-folding'),
+          committed:controller.hasCommitted('forced-fold-round','round-1'),commits};
+        const repeat=controller.request(det,'forced-fold-round','round-1');
+        commits=0;queue.length=0;
         t.scrollBottom(true);const synchronous=commits,queued=queue.length;
-        queue.shift()();const duringFolding=commits;
-        det.classList.remove('is-auto-folding');
-        t.scrollBottom(true);const afterFoldingSynchronous=commits,afterFoldingQueued=queue.length;
-        queue.shift()();const afterFolding=commits;
-        return {synchronous,queued,duringFolding,afterFoldingSynchronous,afterFoldingQueued,afterFolding};
+        queue.shift()();const afterRaf=commits;
+        return {started,immediate,repeat,synchronous,queued,afterRaf};
       }finally{
         t.__setCommit(oldCommit);t.__setFollowState(oldFollow);window.requestAnimationFrame=oldRaf;det.remove();
       }
     })()`);
-    assert.deepEqual(forcedFold,{synchronous:1,queued:1,duringFolding:2,afterFoldingSynchronous:3,afterFoldingQueued:1,afterFolding:4},
-      'scrollBottom(true) 的同步贴底或折叠期保底 rAF 不符合预期');
+    assert.equal(forcedFold.started,true);
+    assert.deepEqual(forcedFold.immediate,{open:false,folding:false,committed:true,commits:1},
+      '折叠控制器未一次提交到位或未在跟随态统一贴底');
+    assert.equal(forcedFold.repeat,false,'同一轮次重复触发折叠');
+    assert.deepEqual([forcedFold.synchronous,forcedFold.queued,forcedFold.afterRaf],[1,1,2],
+      'scrollBottom(true) 同步贴底与保底 rAF 未正常工作');
 
-    // 十五补三、自动折叠 200ms 窗口内回切 thinking/tools 必须撤销且不闪关；自然 done 仍正常收起。
+    // 十五补三、运行中阶段回切不折叠不闪关；整轮 done 一次性收起且无高度动画。
     const foldWindow = await evaluate(`(async () => {
       const pause=ms=>new Promise(r=>setTimeout(r,ms)),t=window.__jitterTest;
       t.state.uiPrefs.thinking_display='auto';
-      const long='折叠窗口阶段回切测试内容。'.repeat(100),think={id:'fold-window-think',kind:'thinking',text:long,ts_ms:1};
-      const seg={items:[think],segIndex:0,final:true,closedBySteer:false,closedBySubagent:false},switched=[];
+      const long='运行期阶段回切测试内容。'.repeat(100),think={id:'fold-window-think',kind:'thinking',text:long,ts_ms:1};
+      const switched=[];
       for(const phase of ['thinking','tools']){
-        __run.reset({thinking:long,content:stableBody,_livePhase:'answer',stage_metrics:{current_phase:'answer',trace_stream:[think]}});
-        await pause(30);
+        __run.reset({thinking:long,_livePhase:'thinking',stage_metrics:{current_phase:'thinking',trace_stream:[think]}});
         const det=__run.think(),msg=__run.current();let closes=0;
         const observer=new MutationObserver(()=>{if(!det.open)closes++;});observer.observe(det,{attributes:true,attributeFilter:['open']});
-        msg._bodyFirstSeenAt=Date.now()-1000;
-        t.startThinkingAutoFold(det,msg,t.ensureStageMetrics(msg),t.extractInlineThink(msg.content,msg.thinking),seg,det.dataset.traceKey);
-        const started=det.classList.contains('is-auto-folding');
-        await pause(60);
+        __run.update({content:stableBody,_livePhase:'answer',stage_metrics:{current_phase:'answer',trace_stream:[think]}});
+        const started=det.classList.contains('is-folding');
+        await pause(30);
         Object.assign(msg,{_livePhase:phase,stage_metrics:{current_phase:phase,trace_stream:[think]}});t.updateCard(msg,0);
         const samples=[];
-        for(const delay of [0,60,100]){await pause(delay);samples.push({open:det.open,folding:det.classList.contains('is-auto-folding'),connected:det===__run.think()&&det.isConnected});}
+        for(const delay of [0,60,100]){await pause(delay);samples.push({open:det.open,folding:det.classList.contains('is-folding'),
+          live:det.classList.contains('is-live-viewport'),expand:!!det.querySelector('[data-expand-live-think]'),
+          connected:det===__run.think()&&det.isConnected});}
         observer.disconnect();switched.push({phase,started,samples,closes});
       }
-      __run.reset({thinking:long,content:stableBody,_livePhase:'answer',stage_metrics:{current_phase:'answer',trace_stream:[think]}});
-      await pause(30);
-      const det=__run.think(),msg=__run.current();let closes=0;
+      __run.reset({thinking:long,_livePhase:'thinking',stage_metrics:{current_phase:'thinking',trace_stream:[think]}});
+      const det=__run.think(),msg=__run.current(),doneBeforeOpen=det.open;let closes=0;
       const observer=new MutationObserver(()=>{if(!det.open)closes++;});observer.observe(det,{attributes:true,attributeFilter:['open']});
-      msg._bodyFirstSeenAt=Date.now()-1000;
-      t.startThinkingAutoFold(det,msg,t.ensureStageMetrics(msg),t.extractInlineThink(msg.content,msg.thinking),seg,det.dataset.traceKey);
-      const doneStarted=det.classList.contains('is-auto-folding');
-      await pause(60);msg.status='done';await pause(230);
-      const done={open:det.open,folding:det.classList.contains('is-auto-folding'),connected:det===__run.think()&&det.isConnected,closes};
-      observer.disconnect();t.updateCard(msg,0);await pause(30);
-      return {switched,doneStarted,done,staysClosed:!__run.think().open};
+      __run.update({status:'done',content:stableBody,_livePhase:'answer',stage_metrics:{current_phase:'answer',trace_stream:[think]}});
+      const immediateDone={open:det.open,folding:det.classList.contains('is-folding'),closes};
+      await pause(260);
+      const done={open:det.open,folding:det.classList.contains('is-folding'),connected:det===__run.think()&&det.isConnected,closes,
+        hasBody:!!__run.think().querySelector('.worklog-body'),summary:__run.think().querySelector('summary')?.textContent||''};
+      observer.disconnect();
+      return {switched,doneBeforeOpen,immediateDone,done,staysClosed:!__run.think().open};
     })()`);
-    assert.ok(foldWindow.switched.every(item=>item.started),'阶段回切夹具未进入自动折叠窗口');
-    assert.ok(foldWindow.switched.every(item=>item.closes===0&&item.samples.every(sample=>sample.open&&sample.connected)),
-      '200ms 折叠窗口内 thinking/tools 回切发生闪关：'+JSON.stringify(foldWindow.switched));
-    assert.ok(foldWindow.switched.every(item=>!item.samples.at(-1).folding),
-      '200ms 折叠窗口内 thinking/tools 回切未按期撤销折叠：'+JSON.stringify(foldWindow.switched));
-    assert.equal(foldWindow.doneStarted,true);
-    assert.deepEqual(foldWindow.done,{open:false,folding:false,connected:true,closes:1},'消息自然 done 后未正常收起');
+    assert.ok(foldWindow.switched.every(item=>!item.started),'运行中正文晋升错误进入折叠过渡');
+    assert.ok(foldWindow.switched.every(item=>item.closes===0&&item.samples.every(sample=>sample.open&&sample.connected&&!sample.folding&&!sample.live&&!sample.expand)),
+      '运行中阶段回切发生折叠或内滚视窗回归：'+JSON.stringify(foldWindow.switched));
+    assert.equal(foldWindow.doneBeforeOpen,true,'自然 done 夹具应先处于展开状态');
+    assert.deepEqual(foldWindow.immediateDone,{open:false,folding:false,closes:0},'整轮 done 未立即一次性收起');
+    assert.equal(foldWindow.done.open,false);
+    assert.equal(foldWindow.done.folding,false,'整轮 done 收起仍残留折叠过渡');
+    assert.equal(foldWindow.done.connected,true,'整轮 done 重建了思考框节点');
+    assert.equal(foldWindow.done.closes,1,'整轮 done 收起发生多次开合');
+    assert.equal(foldWindow.done.hasBody,false,'整轮 done 收起后仍保留思考正文');
+    assert.match(foldWindow.done.summary,/思考过程|已处理|用时|已完成|正在|待你回答/,'整轮 done 收起缺少单行摘要');
     assert.equal(foldWindow.staysClosed,true,'done 收起后又被增量弹开');
 
-    // 十五补四、触控按住与向上 wheel 回看时，流式增量不得把 .worklog-panel 拉回底部；回底后可恢复跟随。
+    // 十五补四、非贴底阅读时运行中内容只在下方自然增长：锚点位置稳定、.chat-reading-floor 高度不随事件变化；贴底跟随时持续贴底。
     const panelReading = await evaluate(`(async () => {
       const pause=ms=>new Promise(r=>setTimeout(r,ms)),t=window.__jitterTest;
       t.state.uiPrefs.thinking_display='auto';
-      const base='触控与滚轮回看测试，持续输出足够长的思考内容以形成内部滚动。'.repeat(100);
+      const base='自然高度阅读位置保持测试，持续输出足够长的思考内容。'.repeat(80);
       __run.reset({thinking:base,_livePhase:'thinking'});await pause(380);
-      let panel=__run.think().querySelector(':scope > .worklog-panel');
-      const gap=()=>panel.scrollHeight-panel.scrollTop-panel.clientHeight;
-      const initialGap=gap();
-      panel.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
-      const heldTop=panel.scrollTop;
-      __run.update({thinking:base+'\\n\\n按住期间继续输出'});await pause(60);
-      const heldAtBottom={scrollTop:panel.scrollTop,heldTop,gap:gap()};
-      panel.scrollTop=0;
-      __run.update({thinking:base+'\\n\\n按住期间继续输出\\n\\n按住回看时继续输出'});await pause(60);
-      const heldReading={scrollTop:panel.scrollTop,gap:gap()};
-      panel.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));
-      __run.update({thinking:base+'\\n\\n按住期间继续输出\\n\\n按住回看时继续输出\\n\\n松开后继续输出'});await pause(60);
-      const releasedReading={scrollTop:panel.scrollTop,gap:gap()};
-      __run.reset({thinking:base,_livePhase:'thinking'});await pause(380);
-      panel=__run.think().querySelector(':scope > .worklog-panel');panel.scrollTop=0;
-      panel.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:-120,cancelable:true}));
-      __run.update({thinking:base+'\\n\\n向上 wheel 回看后继续输出'});await pause(60);
-      const wheelReading={scrollTop:panel.scrollTop,gap:gap()};
-      panel.scrollTop=panel.scrollHeight;await pause(30);
-      __run.update({thinking:base+'\\n\\n向上 wheel 回看后继续输出\\n\\n回到底部后继续输出'});await pause(60);
-      const recovered={scrollTop:panel.scrollTop,gap:gap(),state:t.liveThinkingPanelState(panel)};
-      return {initialGap,heldAtBottom,heldReading,releasedReading,wheelReading,recovered};
+      const stream=document.getElementById('chatStream'),sc=document.getElementById('chatScroll');
+      const spacer=document.createElement('div');spacer.style.height='1600px';stream.prepend(spacer);
+      const tail=document.createElement('div');tail.style.height='1600px';stream.append(tail);
+      const det=__run.think(),panel=det.querySelector(':scope > .worklog-panel');
+      const anchorNode=det.querySelector('.worklog-think-prose p')||det;
+      sc.style.height='700px';sc.style.overflowY='auto';
+      const oldFollow=t.__setFollowState(false);
+      sc.scrollTop=anchorNode.getBoundingClientRect().top-sc.getBoundingClientRect().top+sc.scrollTop-20;
+      await pause(350);
+      const floor=()=>{const el=document.querySelector('.chat-reading-floor');return el?(parseFloat(el.style.height)||el.getBoundingClientRect().height):0;};
+      const before={scrollTop:sc.scrollTop,anchorTop:anchorNode.getBoundingClientRect().top,floor:floor(),
+        panelHeight:panel.getBoundingClientRect().height,open:det.open};
+      const samples=[];let thinking=base;
+      for(let i=0;i<6;i++){
+        thinking+='\\n\\n新增自然增长段落 '+i;
+        __run.update({thinking});
+        await pause(30);
+        samples.push({scrollTop:sc.scrollTop,anchorTop:anchorNode.getBoundingClientRect().top,floor:floor(),
+          panelHeight:panel.getBoundingClientRect().height,open:det.open,
+          folding:det.classList.contains('is-folding'),live:det.classList.contains('is-live-viewport'),
+          expand:!!det.querySelector('[data-expand-live-think]')});
+      }
+      t.__setFollowState(true);t.scrollBottom(true);await pause(50);
+      const followBefore=sc.scrollHeight-sc.scrollTop-sc.clientHeight;
+      __run.update({thinking:thinking+'\\n\\n贴底继续增长'});await pause(60);
+      const followAfter={gap:sc.scrollHeight-sc.scrollTop-sc.clientHeight,open:__run.think().open};
+      t.__setFollowState(oldFollow);sc.style.height='';sc.style.overflowY='';spacer.remove();tail.remove();
+      return {before,samples,followBefore,followAfter};
     })()`);
-    assert.ok(panelReading.initialGap<=2,'回看夹具首帧未贴底');
-    assert.equal(panelReading.heldAtBottom.scrollTop,panelReading.heldAtBottom.heldTop,'触控按住期间仍被流式增量强制贴底');
-    assert.ok(panelReading.heldReading.scrollTop<=1&&panelReading.heldReading.gap>28,'触控按住回看被拉回底部');
-    assert.ok(panelReading.releasedReading.scrollTop<=1&&panelReading.releasedReading.gap>28,'触控松开后仍处于回看位置却被拉回底部');
-    assert.ok(panelReading.wheelReading.scrollTop<=1&&panelReading.wheelReading.gap>28,'向上 wheel 回看被流式增量拉回底部');
-    assert.ok(panelReading.recovered.gap<=2&&!panelReading.recovered.state.holding&&!panelReading.recovered.state.reading,'回到底部后未恢复自动跟随');
+    assert.equal(panelReading.before.open,true);
+    assert.ok(panelReading.before.panelHeight>180,'阅读位置夹具未形成自然高度长思考');
+    for(const sample of panelReading.samples){
+      assert.equal(sample.open,true,'运行中思考框被折叠');
+      assert.equal(sample.folding,false,'运行中触发折叠');
+      assert.equal(sample.live,false,'运行中出现 is-live-viewport 内滚视窗');
+      assert.equal(sample.expand,false,'运行中出现展开按钮');
+      assert.ok(sample.scrollTop>=panelReading.before.scrollTop-0.5,'运行中内容增长导致阅读位置自动上移');
+      assert.ok(Math.abs(sample.anchorTop-panelReading.before.anchorTop)<=1,'运行中内容增长导致阅读锚点位移：'+JSON.stringify({before:panelReading.before,sample}));
+      assert.ok(Math.abs(sample.floor-panelReading.before.floor)<=1,'非贴底运行中 .chat-reading-floor 高度随事件变化：'+JSON.stringify({before:panelReading.before.floor,sample}));
+      assert.ok(sample.panelHeight>=panelReading.before.panelHeight,'运行中内容只在下方自然增长，面板高度不应回缩');
+    }
+    assert.ok(panelReading.samples.at(-1).panelHeight>panelReading.before.panelHeight,'运行中自然增长未撑高面板');
+    assert.ok(panelReading.followBefore<=2,'贴底夹具未处于底部');
+    assert.ok(panelReading.followAfter.gap<=2&&panelReading.followAfter.open,'贴底跟随态运行中未持续贴底');
 
     // 十六、生产包必须包含关键修复，index.html 的 JS/CSS hash 与当前产物及预压缩字节完全一致。
     const appJsPath=path.join(staticDir,'app.js'), appCssPath=path.join(staticDir,'app.css');
     const appJs=fs.readFileSync(appJsPath), appCss=fs.readFileSync(appCssPath);
-    for(const token of ['declaredPhase','savedVisibleHeight','isLiveThinkingViewport','hasLiveSubagentViewportExclusion','captureChatScrollAnchor','restoreChatScrollAnchor','data-expand-live-think','is-live-viewport','is-auto-folding','hasSubagentActivity','liveThinkingPanelState','thinkingTraceArrayCache','lastFitViewport']) {
+    for(const token of ['declaredPhase','hasLiveSubagentViewportExclusion','captureChatScrollAnchor','restoreChatScrollAnchor','thinkingViewState','createThinkingFoldController','hasSubagentActivity','thinkingTraceArrayCache']) {
       assert.ok(appJs.includes(token), '生产包缺少关键修复片段：'+token);
     }
-    for(const token of ['scrollbar-gutter','mcStreamInViewport']) {
+    for(const token of ['data-expand-live-think','is-live-viewport','is-folding','liveThinkingPanelState']) {
+      assert.ok(!appJs.includes(token), '生产包仍残留已删除的旧内滚/过渡片段：'+token);
+    }
+    for(const token of ['scrollbar-gutter']) {
       assert.ok(appCss.includes(token), '生产样式包缺少平板关键修复片段：'+token);
     }
+    assert.ok(!appCss.includes('is-live-viewport')&&!appCss.includes('mcStreamInViewport'), '生产样式包仍残留旧内滚视窗片段');
     assert.match(appJs.toString('utf8'), /const prefix = prevTrace\.slice\(0, prefixLength\)/);
     assert.ok((appJs.toString('utf8').match(/m\.thinking\.startsWith\(msg\.thinking\)/g)||[]).length>=2, '生产包缺少 thinking 单调性保护');
-    assert.match(appJs.toString('utf8'), /LIVE_THINKING_BODY_FOLD_DELAY_MS = 350/);
+    assert.doesNotMatch(appJs.toString('utf8'), /LIVE_THINKING_BODY_FOLD_DELAY_MS = 350/);
+    assert.doesNotMatch(appJs.toString('utf8'), /THINKING_FOLD_FALLBACK_MS = 320/);
+    assert.match(appJs.toString('utf8'), /thinkingFoldCommittedKeys\.add\(foldKey\)/);
     const html=fs.readFileSync(path.join(staticDir,'index.html'),'utf8');
     const shortHash=buffer=>createHash('sha256').update(buffer).digest('hex').slice(0,10);
     const jsRef=html.match(/\/static\/app\.js\?v=([0-9a-f]+)/), cssRef=html.match(/\/static\/app\.css\?v=([0-9a-f]+)/);
@@ -1052,24 +1177,25 @@ async function main() {
       assert.ok(zlib.zstdDecompressSync(fs.readFileSync(appCssPath+'.zst')).equals(appCss), 'app.css.zst 与生产包不一致');
     }
 
-    // 十七、观察器在自动折叠期间也通过逐帧同步贴底保持跟随，不得暂停。
+    // 十七、观察器在自然高度增长时优先同帧直接贴底，不再依赖已删除的折叠过渡守卫。
     const bootstrapSource = fs.readFileSync(path.join(root, 'static/src/70_pty_bootstrap.js'), 'utf8');
     const observerSource = bootstrapSource.slice(bootstrapSource.indexOf('const stickObserver'), bootstrapSource.indexOf('stickObserver.observe'));
-    assert.doesNotMatch(observerSource, /querySelector\?\.\('\.codex-worklog\.is-auto-folding'\)\) return;/);
+    assert.doesNotMatch(observerSource, /isThinkingGeometryTransitionActive/);
     assert.match(observerSource, /commitScrollBottomNow\(\)/);
     assert.ok(observerSource.indexOf('commitScrollBottomNow') < observerSource.indexOf('scheduleFollowScrollBottom'), '观察器必须优先同帧直接贴底');
     // 十八、真源必须包含本单五项修复，避免浏览器夹具加载到旧模块。
     const coreSource=fs.readFileSync(path.join(staticDir,'src/20_messages_modes.js'),'utf8');
     assert.ok((coreSource.match(/\(\?:tailai\|crewdeck\)-subagent/g)||[]).length>=2, '真源未同时兼容两个子代理命令品牌');
-    assert.match(coreSource, /det\._autoFoldTimer\) return;/);
-    assert.match(coreSource, /autoFoldingInProgress/);
+    assert.match(coreSource, /newThinkingBodyRoundKey\(\)/);
+    assert.match(coreSource, /context\.bodyState\.roundKey/);
+    assert.match(coreSource, /data-provisional-commentary/);
     assert.match(coreSource, /!segment\.promoted && segment\.key !== segmentKey/);
     assert.match(coreSource, /hash \^= source\.charCodeAt\(index\)/);
     assert.match(coreSource, /const maxScrollTop = Math\.max\(0, anchor\.sc\.scrollHeight - anchor\.sc\.clientHeight\)/);
     assert.doesNotMatch(coreSource, /Math\.abs\(delta\) > anchor\.sc\.clientHeight/);
     assert.match(coreSource, /textNodes\.forEach/);
     assertNoConsoleErrors(errors);
-    console.log('思考流式抖动专项通过：摘要稳定 / header 防错位 / 稳定前缀复用 / 合帧贴底 / 折叠逐帧同步贴底 / 截断保真 / commentary 去重 / fastMeta 稳定 / 121-123 滑窗与 thinking 单调性 / AGY 阶段回切 / 180-156px 限高视窗与展开 / 双品牌子代理首心跳前退出限高 / 全量轨迹签名 / 可见高度折叠 / 高频增量冻结折叠 / 超过一屏锚点补偿 / 自动折叠 gap≤2px 无过冲 / 实时状态栏稳高 / iPad 横竖屏遥测稳高 / 强制贴底保底帧 / 200ms 阶段回切撤销折叠 / 触控与 wheel 回看保护 / 生产包与 hash 一致');
+    console.log('思考流式抖动专项通过：摘要稳定 / header 防错位 / 稳定前缀复用 / 合帧贴底 / 终态一次收起 / 截断保真 / commentary 去重 / fastMeta 稳定 / 121-123 滑窗与 thinking 单调性 / AGY 阶段回切 / 运行中自然高度展开 / 双品牌子代理首心跳前自然高度 / 全量轨迹签名 / 阅读锚点与垫块稳定 / 超过一屏锚点补偿 / 贴底跟随无过冲 / 实时状态栏稳高 / iPad 横竖屏遥测稳高 / 强制贴底保底帧 / 运行期阶段回切不折叠 / 非贴底阅读位置稳定 / 生产包与 hash 一致');
   });
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

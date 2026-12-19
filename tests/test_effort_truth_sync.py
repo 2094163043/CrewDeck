@@ -20,18 +20,10 @@ from modules.pi_rpc_server import close_pi_pool, run_pi_rpc_server
 from modules.turn_control import TurnControl
 
 
-def _use_fixture_catalog(tmp_path, monkeypatch):
-    """用临时目录复刻 pi-ai 目录契约，避免测试依赖本机 Node 安装。"""
-    directory = tmp_path / 'pi-models'
-    directory.mkdir()
-    base = {'off': None, 'minimal': None, 'low': 'low', 'medium': 'medium', 'high': 'high'}
-    payload = {'provider': 'google-ai-ultra', 'api': 'google-generative-ai', 'models': {
-        'gemini-4-carbon': {'reasoning': True, 'thinkingLevelMap': base},
-        'gemini-4-neon': {'reasoning': True, 'thinkingLevelMap': {**base, 'xhigh': 'xhigh'}},
-        'gemini-3.5-flash-lite': {'reasoning': True, 'thinkingLevelMap': {**base, 'minimal': 'minimal'}},
-    }}
-    (directory / 'google.json').write_text(json.dumps(payload), encoding='utf-8')
-    monkeypatch.setattr(pmc, 'PI_AI_MODELS_DIR', directory)
+_REAL_PI_MODELS_DIR = (
+    Path(__file__).resolve().parents[1]
+    / '.node24-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai/dist/providers/data'
+)
 
 
 def test_droid_legacy_effort_uses_selected_bound_model(monkeypatch):
@@ -42,9 +34,9 @@ def test_droid_legacy_effort_uses_selected_bound_model(monkeypatch):
         assert harness.resolve_model_efforts('droid', selection, db=object(), account='team') == ['second-model']
 
 
-def test_pi_model_efforts_aligns_with_pi_ai_catalog_and_overrides(tmp_path, monkeypatch):
+def test_pi_model_efforts_aligns_with_pi_ai_catalog_and_overrides(monkeypatch):
     """Pi 单模型思考深度与 pi-ai thinkingLevelMap 规则对齐，且支持动态覆写。"""
-    _use_fixture_catalog(tmp_path, monkeypatch)
+    monkeypatch.setattr(pmc, 'PI_AI_MODELS_DIR', _REAL_PI_MODELS_DIR)
     assert pmc.pi_model_efforts('tailai_gateway/step-5', 'openai-completions') == [
         '', 'low', 'medium', 'high', 'xhigh', 'max',
     ]
@@ -225,7 +217,7 @@ def test_kimi_api_key_native_effort_and_ui_prefs_keeps_off_adaptive(tmp_path):
     db = HubDatabase(tmp_path / 'hub.db')
     try:
         app = build_api_app(db, LocalExitProxyRouter(port=0), cli.ThreadRunManager(db, LocalExitProxyRouter(port=0)))
-        headers = {'X-Real-IP': '100.' + '64.0.9', 'X-TailAI-Admin-Node': '1'}
+        headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
         client = TestClient(app, headers=headers, client=('127.0.0.1', 50001))
         resp = client.post('/api/ui-prefs', json={
             'default_subagent': 'pi',
@@ -253,9 +245,9 @@ def test_kimi_api_key_native_effort_and_ui_prefs_keeps_off_adaptive(tmp_path):
     assert slim['stage_metrics']['effort_adjustment'] == {'requested': 'max', 'effective': 'high', 'source': 'pi'}
 
 
-def test_escalate_effort_respects_model_capabilities(tmp_path, monkeypatch):
+def test_escalate_effort_respects_model_capabilities(monkeypatch):
     """打回升档按目标模型实际支持档位阶梯递增，不超过上限且不破坏无模型上下文旧行为。"""
-    _use_fixture_catalog(tmp_path, monkeypatch)
+    monkeypatch.setattr(pmc, 'PI_AI_MODELS_DIR', _REAL_PI_MODELS_DIR)
     # step-5: high -> xhigh -> max -> max
     assert harness.escalate_effort('high', 'pi', model='tailai_gateway/step-5') == 'xhigh'
     assert harness.escalate_effort('xhigh', 'pi', model='tailai_gateway/step-5') == 'max'

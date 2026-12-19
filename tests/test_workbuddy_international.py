@@ -361,7 +361,7 @@ def test_international_checkin_routes_support_engine_and_invalidate_cache(tmp_pa
     if explicit_engine:
         body['engine'] = 'workbuddy_intl'
 
-    response = client.post(path, json=body, headers={'X-Real-IP': '100.64.0.0'})
+    response = client.post(path, json=body, headers={'X-Real-IP': '100.127.255.255'})
 
     assert response.status_code == 200
     payload = response.json()
@@ -697,7 +697,6 @@ function fixture() {
     localStorage: {getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k)},
     setTimeout() { return 0; }, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     requestAnimationFrame: () => 0, cancelAnimationFrame() {},
-    queueMicrotask: callback => Promise.resolve().then(callback),
     WebSocket: class {}, XMLSerializer: class {serializeToString() { return ''; }},
     MutationObserver: class {observe() {} disconnect() {} takeRecords() { return []; }},
     ResizeObserver: class {observe() {} disconnect() {} unobserve() {}},
@@ -826,7 +825,7 @@ f.ctx.state.engineAccounts.workbuddy_intl = {active: 'intl1', items: [
 ]};
 f.ctx.state.accountQuotas.workbuddy_intl = {accounts: [intlCredits, intlSecond]};
 const multi = f.ctx.renderQuotaCard({...intlCredits, accounts_quotas: [intlCredits, intlSecond], account_count: 2});
-assert.match(multi, /2 号合计可用/);
+assert.match(multi, /全部 2 号合计可用积分/);
 assert.match(multi, /500/);
 assert.match(multi, /套餐基础积分/);
 assert.match(multi, /最近到期 · 250 积分/);
@@ -861,8 +860,8 @@ assert.doesNotMatch(compact, /积分/);
 const compactUnknown = f.ctx.renderCompactAccountMetrics('workbuddy', {...base, quota_known: false, windows: []});
 assert.match(compactUnknown, /限额未知 \/ 待刷新/);
 assert.doesNotMatch(compactUnknown, /积分/);
-const rowsCn = f.ctx.renderAccountRows('workbuddy', {active: 'a', items: [{id: 'a', name: '中国号', site: 'China', exit_id: 'cloud_sg'}]}, 'official');
-const rowsIntl = f.ctx.renderAccountRows('workbuddy_intl', {active: 'b', items: [{id: 'b', name: '国际号', site: 'International', exit_id: 'cloud_us'}]}, 'official');
+const rowsCn = f.ctx.renderAccountRows('workbuddy', {active: 'a', items: [{id: 'a', name: '中国号', site: 'China', exit_id: 'direct'}]}, 'official');
+const rowsIntl = f.ctx.renderAccountRows('workbuddy_intl', {active: 'b', items: [{id: 'b', name: '国际号', site: 'International', exit_id: 'proxy_a'}]}, 'official');
 assert.match(rowsCn, /data-account-row-site="China"/);
 assert.match(rowsIntl, /data-account-row-site="International"/);
 """)
@@ -930,7 +929,7 @@ def test_http_account_list_exposes_site_metadata_and_set_site(tmp_path, monkeypa
     client = TestClient(build_api_app(db, router, ThreadRunManager(db, router)),
                         client=("127.0.0.1", 50001))
     try:
-        headers = {"X-Real-IP": "100.64.0.0"}
+        headers = {"X-Real-IP": "100.127.255.255"}
         first = client.post("/api/engine-accounts/workbuddy/add",
                             json={"name": "中国站"}, headers=headers).json()
         cn = first["items"][-1]["id"]
@@ -1245,7 +1244,7 @@ def test_main_turn_workbuddy_site_resolves_same_site_account(tmp_path, monkeypat
         async def run():
             await runner.start_turn(tid, "你好", "workbuddy", model="glm-5.3",
                                     workbuddy_site="International",
-                                    exit_choice="cloud_sg", workspace_dir=str(ws))
+                                    exit_choice="direct", workspace_dir=str(ws))
             await runner._active_tasks[tid]
 
         asyncio.run(run())
@@ -1497,7 +1496,7 @@ def test_http_workbuddy_duplicate_binding_and_rebind(tmp_path, monkeypatch):
     router = LocalExitProxyRouter(port=0)
     client = TestClient(build_api_app(db, router, ThreadRunManager(db, router)),
                         client=("127.0.0.1", 50002))
-    headers = {"X-Real-IP": "100.64.0.0"}
+    headers = {"X-Real-IP": "100.127.255.255"}
     try:
         first = client.post("/api/engine-accounts/workbuddy_intl/add",
                             json={"name": "国际槽位一"},

@@ -27,14 +27,14 @@ function fixture(saved = null) {
     if (!nodes.has(id)) nodes.set(id, {id, hidden: true, style: {}, dataset: {}, innerHTML: '', textContent: '',
       classList: {toggle() {}, add() {}, remove() {}, contains() { return false; }},
       setAttribute() {}, removeAttribute() {}, addEventListener() {}, querySelector() { return null; },
-      querySelectorAll() { return []; }, contains() { return false; }, focus() {}});
+      querySelectorAll() { return []; }, contains() { return false; }, focus() {}, appendChild() {}, insertBefore() {}, removeChild() {}, prepend() {}, append() {}, isConnected: true});
     return nodes.get(id);
   };
   const document = {hidden: false, visibilityState: 'visible', readyState: 'loading', documentElement: {dataset: {}},
     getElementById: node, createElement: () => node('created-' + nodes.size),
     querySelector() { return null; }, querySelectorAll() { return []; }, addEventListener() {},
     head: {appendChild() {}}, body: node('body')};
-  const ctx = {navigator: {}, window: {addEventListener() {}}, document,
+  const ctx = {navigator: {}, window: {addEventListener() {}}, document, queueMicrotask: fn => fn(),
     localStorage: {getItem: name => store.get(name) ?? null, setItem: (name, value) => store.set(name, value),
       removeItem: name => store.delete(name)},
     sessionStorage: {getItem: () => null, setItem() {}}, setTimeout: () => 0, clearTimeout() {},

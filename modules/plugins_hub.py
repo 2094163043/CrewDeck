@@ -919,8 +919,8 @@ def _pi_operation(action: str, source: str, home_dir: str | Path | None = None) 
 
 
 CURATED_PLUGINS = [
-    {"id": "antigravity-plugin-context-mode", "name": "Context Mode", "description": "优化 AGY 长上下文与上下文切换体验。", "source": "antigravity-plugin-context-mode", "tags": ["上下文"], "scope": "curated", "install_target": "antigravity-plugin-context-mode", "target": "antigravity-plugin-context-mode"},
-    {"id": "agy-fast-io", "name": "AGY Fast IO", "description": "提升原生工具输入输出与响应效率。", "source": "agy-fast-io", "tags": ["性能"], "scope": "curated", "install_target": "agy-fast-io", "target": "agy-fast-io"},
+    {"id": "antigravity-plugin-context-mode", "name": "Context Mode", "description": "优化 Antigravity 长上下文与上下文切换体验。", "source": "antigravity-plugin-context-mode", "tags": ["上下文"], "scope": "curated", "install_target": "antigravity-plugin-context-mode", "target": "antigravity-plugin-context-mode"},
+    {"id": "agy-fast-io", "name": "Antigravity Fast IO", "description": "提升原生工具输入输出与响应效率。", "source": "agy-fast-io", "tags": ["性能"], "scope": "curated", "install_target": "agy-fast-io", "target": "agy-fast-io"},
     {"id": "superpowers", "name": "Superpowers", "description": "面向复杂开发任务的工作流与技能增强。", "source": "superpowers", "tags": ["工作流", "技能"], "scope": "curated", "install_target": "superpowers", "target": "superpowers"},
     {"id": "google-cloud-developer", "name": "Google Cloud Developer", "description": "Google Cloud 开发与调试能力扩展。", "source": "google-cloud-developer", "tags": ["云服务"], "scope": "curated", "install_target": "google-cloud-developer", "target": "google-cloud-developer"},
 ]

@@ -44,9 +44,6 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(hub_config, "HOME_DIR", home_dir)
     monkeypatch.setattr(usage_core, "HOME_DIR", home_dir)
     monkeypatch.setattr(usage_core, "_get_tailai_home", lambda: home_dir)
-    # 开源版启用了全局登录守卫；Key 生命周期测试统一使用已认证请求。
-    from modules import auth_core
-    monkeypatch.setattr(auth_core.AuthManager, "is_cookie_valid", lambda self, token: True)
 
     db = HubDatabase(tmp_path / "data" / "hub.db")
     try:
@@ -102,7 +99,7 @@ def test_registry_and_unsupported_engine(env: dict[str, Any]) -> None:
 def test_glm_lifecycle_isolation_validation_and_legacy(env: dict[str, Any]) -> None:
     """验证 GLM 适配器描述、写入、清除、站点校验、账号隔离与旧语义兼容。"""
     db = env["db"]
-    default_key = "fixture-glm-default-1234567890"
+    default_key = "sk-REDACTED"
 
     initial = describe_account_key(db, "glm", "default")
     assert initial["supported"] is True
@@ -156,7 +153,7 @@ def test_glm_lifecycle_isolation_validation_and_legacy(env: dict[str, Any]) -> N
     # 默认账号与非默认账号严格隔离。
     other = _add_account(db, "glm", "二号 GLM")
     assert describe_account_key(db, "glm", other)["has_key"] is False
-    other_key = "fixture-glm-other-0987654321"
+    other_key = "sk-REDACTED"
     other_state = set_account_key(db, "glm", other, other_key, options={"site": "intl"})
     assert other_state["account"] == other
     assert other_state["has_key"] is True
@@ -234,7 +231,7 @@ def test_kimi_dual_mode_and_isolation(env: dict[str, Any]) -> None:
     assert oauth_state["option_schema"] == []
     _assert_no_secret(oauth_state, oauth_secret)
 
-    default_key = "fixture-kimi-default-55667788"
+    default_key = "sk-REDACTED"
     key_state = set_account_key(db, "kimi", "default", default_key)
     assert key_state["has_key"] is True
     assert key_state["logged_in"] is True
@@ -252,7 +249,7 @@ def test_kimi_dual_mode_and_isolation(env: dict[str, Any]) -> None:
     assert other_initial["logged_in"] is False
     assert other_initial["auth_mode"] == "none"
 
-    other_key = "fixture-kimi-other-99001122"
+    other_key = "sk-REDACTED"
     other_state = set_account_key(db, "kimi", other, other_key)
     assert other_state["has_key"] is True
     assert other_state["auth_mode"] == "api_key"
@@ -325,7 +322,7 @@ def test_muse_file_key_write_clear_archive_and_modes(env: dict[str, Any]) -> Non
     assert initial["option_schema"] == []
     assert account_has_stored_key(db, "muse", "default") is False
 
-    default_key = "fixture-muse-default-33445566"
+    default_key = "sk-REDACTED"
     saved = set_account_key(db, "muse", "default", default_key)
     assert saved["has_key"] is True
     assert saved["logged_in"] is True
@@ -359,7 +356,7 @@ def test_muse_file_key_write_clear_archive_and_modes(env: dict[str, Any]) -> Non
     other = _add_account(db, "muse", "二号 Muse")
     other_home = accounts_root / "muse" / other
     assert describe_account_key(db, "muse", other)["has_key"] is False
-    other_key = "fixture-muse-other-77889900"
+    other_key = "sk-REDACTED"
     other_state = set_account_key(db, "muse", other, other_key)
     assert other_state["account"] == other
     assert other_state["has_key"] is True
@@ -483,7 +480,7 @@ def test_muse_cli_stdin_has_no_plaintext_in_argv(
     script.chmod(0o700)
     monkeypatch.setattr(cli_platform, "resolve_cli_binary", lambda *args, **kwargs: str(script))
 
-    secret = "fixture-muse-cli-12345678"
+    secret = "sk-REDACTED"
     state = set_account_key(db, "muse", "default", secret)
     assert state["has_key"] is True
     assert state["auth_mode"] == "api_key"
@@ -501,7 +498,7 @@ def _api_client(env, monkeypatch):
     monkeypatch.setattr(runner, "inspect_engines_status", AsyncMock(return_value=[]))
     app = http_routes.build_api_app(env["db"], runner.exit_router, runner)
     return TestClient(
-        app, headers={"X-Real-IP": "100.64.0.0"}, client=("127.0.0.1", 50001),
+        app, headers={"X-Real-IP": "100.127.255.255"}, client=("127.0.0.1", 50001),
     ), runner
 
 
@@ -582,7 +579,7 @@ def test_legacy_key_routes_match_adapter_payloads(env, monkeypatch, engine, endp
 def test_unified_api_key_rejects_unsupported_engine_without_secret(env, monkeypatch):
     """未注册 Key 适配器的写入返回 400，且错误响应不回显输入。"""
     client, _runner = _api_client(env, monkeypatch)
-    secret = "fixture-unsupported-123456"
+    secret = "sk-REDACTED"
     response = client.put("/api/engine-accounts/codex/default/api-key", json={"api_key": secret})
     assert response.status_code == 400
     assert secret not in response.text

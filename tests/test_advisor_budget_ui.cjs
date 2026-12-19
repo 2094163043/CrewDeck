@@ -23,7 +23,7 @@ assert.ok(/delegate_max_parallel:delegateMaxParallel\(prefs\.delegate_max_parall
 // 2. 5h 关口上限归一化：缺省 3，收敛回 1~10。
 assert.ok(/function advisorGateLimit\(value\)\{return Math\.max\(1,Math\.min\(10,runtimeInteger\(value,3\)\)\);\}/.test(src20), 'advisorGateLimit 归一化缺失或语义不符');
 
-// 3. eco-box 内高门槛顾问位开关（默认关）与既有开关共存，复用既有 toggle/mode-efforts。
+// 3. eco-box 内保留高门槛顾问位开关（默认关），复用既有 toggle/mode-efforts。
 assert.ok(src20.includes(`toggle('advisor_enabled','高门槛顾问位','仅视觉定调/架构分叉/2轮打回仲裁，<=3KB纯文本',false)`), '缺少高门槛顾问位开关（需带默认关闭语义）');
 assert.ok(/<details class="mode-manual mode-eco-box"\$\{ecoOpen\?' open':''\}><summary>验收与升档<\/summary>/.test(src20), 'eco-box 折叠容器结构被破坏');
 assert.ok(/\$\{advisorRow\}/.test(src20), '顾问位配置行未挂载到 eco-box');
@@ -32,10 +32,10 @@ assert.ok(/data-advisor-gate-input/.test(src20), '缺少 5h 关口上限数字�
 assert.ok(/toggle\('subagent_escalate_effort','打回自动升档'\)/.test(src20), '原有 eco-box 开关被破坏');
 
 // 4. 事件分发沿用 data-toggle-pref / saveUiPrefs 既有机制，并保留胶囊与数字项分支。
-assert.ok(/'advisor_enabled'\]\.includes\(data\.togglePref\)/.test(src20), '顾问位开关未纳入 data-toggle-pref 分发');
+assert.ok(/'agy_native_orchestrator','advisor_enabled'\]\.includes\(data\.togglePref\)/.test(src20), '顾问位开关未纳入 data-toggle-pref 分发');
 assert.ok(/data\.advisorHarness!==undefined/.test(src20), '缺少顾问引擎胶囊点击分支');
 assert.ok(/advisorGateInput!==undefined/.test(src20), '缺少 5h 关口数字项 change 分支');
-assert.ok(/advisor_enabled:false,advisor_harness:null,advisor_gate_limit:null/.test(src20), '恢复默认未同步重置 3 项顾问位偏好');
+assert.ok(/advisor_enabled:false,advisor_harness:null,advisor_gate_limit:null/.test(src20), '恢复默认未同步重置顾问位 3 项偏好');
 
 // 5. 零新增原生 select；开关按钮 title 说明复用既有 btn 输出。
 assert.ok(!/<select[\s>]/i.test(src20), '禁止新增原生 select');
@@ -142,7 +142,7 @@ let body = ctx.__modeBody;
 assert.ok(!body.includes('mode-eco-box" open'), 'eco-box 应保持默认折叠态');
 let eco = ecoSlice(body);
 assert.ok(eco.includes('data-toggle-pref="advisor_enabled"') && eco.includes('高门槛顾问位'), 'eco-box 缺少顾问位开关');
-assert.ok(eco.includes('3KB'), '开关缺少阈值说明文案');
+assert.ok(eco.includes('3KB'), '开关缺少简报上限说明文案');
 assert.ok(!body.includes('data-advisor-harness') && !body.includes('data-advisor-gate-input'), '顾问位关闭时不应渲染配置行');
 
 // 3. 偏好生效与越界收敛：透传值与 clamp 语义（1~10、缺省 3）。

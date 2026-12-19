@@ -374,6 +374,9 @@ class TestActionGateManager:
         record = gate.request_approval('send_email', 't', payload={})
         result = gate.approve(record['id'])
         assert result['status'] == 'failed'
+        assert result['executed'] is False
+        assert result['ok'] is False
+        assert 'smtp down' in result['error']
         stored = db.records[record['id']]
         assert stored['status'] == 'failed'
         assert 'smtp down' in stored['result_summary']
@@ -801,3 +804,92 @@ class TestSpacesRealDbIntegration:
         assert db.get_action_approval(rec2['id'])['status'] == 'rejected'
         assert db.count_pending_action_approvals(space_id='sp-int') == 0
         db.close()
+
+
+def test_approve_and_reject_enforce_thread_ownership_before_mutation():
+    db = FakeApprovalDB()
+    gate = ActionGateManager(db)
+    calls = []
+    gate.register_executor('send_email', lambda payload: calls.append(payload))
+    record = gate.request_approval('send_email', '会话内审批', thread_id='thread-a')
+    denied = gate.approve(record['id'], expected_thread_id='thread-b', execute=True)
+    assert denied['ok'] is False and denied['executed'] is False
+    assert '归属会话不匹配' in denied['error']
+    assert db.records[record['id']]['status'] == 'pending' and calls == []
+    denied = gate.reject(record['id'], allowed_thread_ids=['thread-b'])
+    assert denied['ok'] is False and '越权' in denied['error']
+    assert db.records[record['id']]['status'] == 'pending'
+    allowed = gate.approve(record['id'], expected_thread_id='thread-a',
+                           allowed_thread_ids=['thread-a', 'thread-b'])
+    assert allowed['ok'] is True and allowed['executed'] is True and len(calls) == 1
+
+
+def test_actor_id_is_checked_when_approval_has_owner():
+    db = FakeApprovalDB()
+    gate = ActionGateManager(db)
+    record = gate.request_approval('send_email', '本人审批')
+    db.records[record['id']]['actor_id'] = 'alice'
+    denied = gate.approve(record['id'], actor_id='bob')
+    assert denied['ok'] is False and '越权' in denied['error']
+    assert db.records[record['id']]['status'] == 'pending'
+    assert gate.reject(record['id'], actor_id='alice')['status'] == 'rejected'
+
+
+def test_execution_result_callback_reports_success_and_failure():
+    results = []
+    db = FakeApprovalDB()
+    gate = ActionGateManager(db, on_execution_result=results.append)
+    gate.register_executor('send_email', lambda payload: {'sent': True})
+    record = gate.request_approval('send_email', '成功回执', thread_id='thread-a')
+    assert gate.approve(record['id'])['executed'] is True
+    assert results[-1]['status'] == 'executed' and results[-1]['ok'] is True
+    assert results[-1]['thread_id'] == 'thread-a'
+    assert 'sent' in results[-1]['result_summary']
+
+    def fail(payload):
+        raise RuntimeError('async failure')
+
+    gate.register_executor('webhook_write', fail)
+    failed = gate.request_approval('webhook_write', '失败回执')
+    assert gate.approve(failed['id'])['executed'] is False
+    assert results[-1]['status'] == 'failed' and results[-1]['ok'] is False
+    assert 'async failure' in results[-1]['result_summary']
+
+
+def test_async_execution_result_callback_runs_after_background_completion():
+    db = FakeApprovalDB()
+    gate = ActionGateManager(db)
+    results = []
+
+    async def on_result(event):
+        await asyncio.sleep(0)
+        results.append(event)
+
+    gate.register_execution_result_callback(on_result)
+    gate.register_executor('send_email', lambda payload: {'sent': True})
+    record = gate.request_approval('send_email', '异步回执')
+
+    async def scenario():
+        gate.approve(record['id'])
+        assert results == []
+        await asyncio.sleep(0.01)
+
+    asyncio.run(scenario())
+    assert results[-1]['status'] == 'executed'
+
+
+def test_succeeded_executor_status_is_reported_as_executed():
+    db = FakeApprovalDB()
+    gate = ActionGateManager(db)
+    gate.register_executor('send_email', lambda payload: 'ok')
+    record = gate.request_approval('send_email', '兼容成功态')
+    original_mark = db.mark_action_approval_executed
+
+    def mark(approval_id, *, status, result_summary=''):
+        original_mark(approval_id, status=status, result_summary=result_summary)
+        db.records[approval_id]['status'] = 'succeeded'
+        return dict(db.records[approval_id])
+
+    db.mark_action_approval_executed = mark
+    result = gate.approve(record['id'])
+    assert result['status'] == 'executed' and result['executed'] is True

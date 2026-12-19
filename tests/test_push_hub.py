@@ -85,7 +85,7 @@ def test_generate_keypair_and_persistence(manager, db):
     pair = generate_vapid_keypair()
     assert len(_unb64u(pair['public_key'])) == 65
     assert pair['public_key'][0] in 'B'  # 未压缩点首字节为 04。
-    assert pair['private_pem'].startswith('-----BEGIN ' + 'PRIVATE KEY-----')
+    assert pair['private_pem'].startswith('REDACTED KEY')
     assert pair['subject'] == 'mailto:notify@example.com'
     first = manager.ensure_vapid_keys()
     second = manager.ensure_vapid_keys()
@@ -250,7 +250,7 @@ def test_public_config_masks_urls_and_secrets(manager):
     assert config['web_push_ready'] is True
     assert config['bark']['configured'] and config['bark']['url_masked'].endswith('/***')
     assert config['webhook']['secret_configured'] is True
-    assert config['public_base_url'] == 'http://127.0.0.1:18880'
+    assert config['public_base_url'] == 'https://ai.example.com'
 
 
 def test_update_config_blank_keeps_old_and_clear_flags(manager, db):
@@ -376,7 +376,7 @@ def test_generic_webhook_json_and_secret_header(db):
     assert request.headers['X-TailAI-Webhook-Secret'] == 'top-secret'
     payload = json.loads(request.content)
     assert payload['event_type'] == 'done' and payload['scope'] == 'test'
-    assert payload['title'] == '推送测试' and payload['jump_url'] == 'http://127.0.0.1:18880/'
+    assert payload['title'] == '推送测试' and payload['jump_url'] == 'https://ai.example.com/'
 
 
 def test_ntfy_webhook_plain_body_and_headers(db):
@@ -388,7 +388,7 @@ def test_ntfy_webhook_plain_body_and_headers(db):
     request = requests[0]
     assert request.content.decode() == '这是一条 CrewDeck 推送测试消息。'
     assert str(make_header(decode_header(request.headers['Title']))) == '推送测试'
-    assert request.headers['Click'] == 'http://127.0.0.1:18880/'
+    assert request.headers['Click'] == 'https://ai.example.com/'
     assert request.headers['Tags'] == 'crewdeck,done'
     assert request.headers['Authorization'] == 'Bearer bearer-secret'
 
@@ -436,7 +436,7 @@ def test_feishu_webhook_text_with_jump_link(db):
     payload = json.loads(request.content)
     assert payload['msg_type'] == 'text'
     assert '推送测试' in payload['content']['text']
-    assert 'http://127.0.0.1:18880/' in payload['content']['text']
+    assert 'https://ai.example.com/' in payload['content']['text']
     assert request.headers['X-TailAI-Webhook-Secret'] == 'feishu-secret'
 
 
@@ -523,20 +523,19 @@ def make_app(hub):
     return app
 
 
-def test_build_api_app_mounts_push_routes_and_requires_hub(tmp_path, monkeypatch):
+def test_build_api_app_mounts_push_routes_and_requires_hub(tmp_path):
     from modules.cli_runners import ThreadRunManager
     from modules.db import HubDatabase
     from modules.exit_proxy import LocalExitProxyRouter
     from modules.http_routes import build_api_app
 
     db = HubDatabase(tmp_path / 'push-api.db')
-    monkeypatch.setenv('HUB_ACCESS_MODE', 'password')
     exit_router = LocalExitProxyRouter(port=0)
     runner = ThreadRunManager(db, exit_router)
     push_hub = PushHubManager(db)
     app = build_api_app(db, exit_router, runner, push_hub=push_hub)
     client_kwargs = {'client': ('127.0.0.1', 50000),
-                     'headers': {'X-Real-IP': '100.64.0.0', 'Origin': 'http://127.0.0.1'}}
+                     'headers': {'X-Real-IP': '100.127.255.255', 'Origin': 'http://127.0.0.1'}}
 
     with TestClient(app, base_url='http://127.0.0.1', **client_kwargs) as client:
         # 全局 API 登录守卫已启用；使用一次性初始管理员凭据登录，不改变路由断言语义。
@@ -624,7 +623,7 @@ def test_public_results_never_expose_any_private_material(manager, receiver_key)
     manager.upsert_subscription(subscription(receiver_key=receiver_key))
     manager.ensure_vapid_keys()
     public = json.dumps(manager.get_public_config(), ensure_ascii=False)
-    forbidden = ['private_pem', 'BEGIN PRIVATE KEY', 'bark-plaintext', 'webhook-plaintext',
+    forbidden = ['private_pem', 'REDACTED KEY', 'bark-plaintext', 'webhook-plaintext',
                  'push_subscriptions', 'p256dh', '"auth"']
     assert all(value not in public for value in forbidden)
     assert _unb64u(manager.get_public_config()['vapid_public_key'])[0] == 4
@@ -634,14 +633,14 @@ def test_public_base_url_helper_and_all_event_defaults(manager, db):
     expected_events = {'done', 'needs_confirm', 'error', 'dots', 'pc_done', 'remind',
                        'relay', 'action_approval', 'event_trigger'}
     assert manager.get_public_config()['events'] == {event: True for event in expected_events}
-    assert manager.get_public_base_url() == 'http://127.0.0.1:18880'
-    assert get_public_base_url() == 'http://127.0.0.1:18880'
+    assert manager.get_public_base_url() == 'https://ai.example.com'
+    assert get_public_base_url() == 'https://ai.example.com'
     manager.update_config({'public_base_url': 'https://tail.example.test/'})
     assert manager.get_public_base_url() == 'https://tail.example.test'
     assert get_public_base_url({'public_base_url': ' https://other.example.test/ '}) == \
         'https://other.example.test'
     db.settings['push_config'] = {'public_base_url': 'file:///invalid'}
-    assert manager.get_public_base_url() == 'http://127.0.0.1:18880'
+    assert manager.get_public_base_url() == 'https://ai.example.com'
 
 
 def test_structured_event_fields_reach_im_unchanged(db):
@@ -661,7 +660,7 @@ def test_structured_event_fields_reach_im_unchanged(db):
     event = im_hub.deliver_push_event.await_args.args[0]
     for key, value in structured.items():
         assert event[key] == value
-    assert im_hub.deliver_push_event.await_args.args[1] == 'http://127.0.0.1:18880'
+    assert im_hub.deliver_push_event.await_args.args[1] == 'https://ai.example.com'
 
 
 def test_notify_task_event_forwards_structured_fields(db):

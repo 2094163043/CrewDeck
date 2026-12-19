@@ -19,6 +19,7 @@ def _private_auth_mode(monkeypatch):
 
 def test_agy_accounts_live_and_snapshot(monkeypatch, tmp_path):
     monkeypatch.setattr(ea, "ROOT", tmp_path / "accounts")
+    monkeypatch.setattr(ea, "default_account_logged_in", lambda db, engine, home=None: True)
     db = HubDatabase(tmp_path / "db")
     offline = ea.change(db, "agy", name="未登录")["items"][-1]["id"]
     failed = ea.change(db, "agy", name="探测超时")["items"][-1]["id"]
@@ -47,6 +48,7 @@ def test_agy_accounts_live_and_snapshot(monkeypatch, tmp_path):
 
 def test_account_force_wins_over_old_request_and_reopen(monkeypatch, tmp_path):
     monkeypatch.setattr(ea, "ROOT", tmp_path / "accounts")
+    monkeypatch.setattr(ea, "default_account_logged_in", lambda db, engine, home=None: True)
     db = HubDatabase(tmp_path / "db")
     ea.change(db, "agy", name="备用")
     router = LocalExitProxyRouter()
@@ -124,6 +126,7 @@ def agy_app(monkeypatch, tmp_path):
 @pytest.mark.parametrize("cached", [False, True])
 def test_summary_invalidation_retains_only_actual_multi_results(agy_app, monkeypatch, cached):
     app, _, cards = agy_app
+    monkeypatch.setattr(ea, "default_account_logged_in", lambda db, engine, home=None: True)
 
     async def run():
         waiting, release, inspected = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -158,27 +161,54 @@ def test_summary_invalidation_retains_only_actual_multi_results(agy_app, monkeyp
 
 def test_agy_prefetch_invalidates_accounts_and_newer_main_card_wins(agy_app, monkeypatch):
     app, runner, cards = agy_app
-    inspect = AsyncMock(return_value=cards)
-    monkeypatch.setattr(usage_core.QuotaInspector, "inspect_engine_accounts", inspect)
+    db = runner.db
+    active = ea.active(db, "agy")
+    seen = []
+
+    async def fake_inspect_account(self, engine, account=None, *, force=True, model=None):
+        seen.append((engine, account, bool(force), model))
+        return {
+            "ok": True,
+            "engine": engine,
+            "account": account,
+            "card": {
+                "engine": engine,
+                "account_id": account,
+                "updated_at": 30,
+                "logged_in": True,
+                "windows": [{"window": "5h", "used_pct": 3}],
+            },
+        }
+
+    monkeypatch.setattr(usage_core.QuotaInspector, "inspect_engine_account", fake_inspect_account)
     monkeypatch.setattr(usage_core.QuotaInspector, "get_all_quotas", AsyncMock(return_value=[
-        dict(engine="agy", updated_at=20, windows=[{"window":"5h","used_pct":3}])]))
-    monkeypatch.setattr(usage_core.QuotaInspector, "agy_refresh_due", lambda *args, **kwargs: True)
+        dict(engine="agy", updated_at=20, windows=[{"window": "5h", "used_pct": 3}])]))
 
     async def run():
         done = asyncio.Event()
-        monkeypatch.setattr(runner, "broadcast_global", lambda message: done.set())
+        broadcasts = []
+
+        def capture(message):
+            broadcasts.append(dict(message))
+            if message.get("type") == "usage_quota_updated":
+                done.set()
+
+        monkeypatch.setattr(runner, "broadcast_global", capture)
         runner.on_turn_done_hook = app.state.schedule_quota_prefetch
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
-            (await client.get("/api/engine-accounts/agy/quotas")).raise_for_status()
             q = (await client.get("/api/usage/summary")).raise_for_status().json()["quotas"][0]
-            assert inspect.await_count == 1
-            assert q["updated_at"] == q["accounts_quotas"][1]["updated_at"] == 20
-            assert q["windows"] == q["accounts_quotas"][1]["windows"]
-            assert q["accounts_quotas"][0]["updated_at"] == 10
-            runner.on_turn_done_hook("agy", None)
+            assert q["updated_at"] == 20
+            # 每轮结束只刷新本轮引擎与本轮账号（钩子第三参补传账号）。
+            runner.on_turn_done_hook("agy", "gemini-test", active)
             await asyncio.wait_for(done.wait(), 2)
-            (await client.get("/api/usage/summary")).raise_for_status()
-            assert inspect.await_count == 2
+            assert seen == [("agy", active, True, "gemini-test")]
+            event = next(e for e in broadcasts if e.get("type") == "usage_quota_updated")
+            assert event["engine"] == "agy"
+            assert event["card"]["updated_at"] == 30
+            assert event["card"]["windows"] == [{"window": "5h", "used_pct": 3}]
+            body = (await client.get("/api/usage/summary")).raise_for_status().json()
+            q = body["quotas"][0]
+            assert q["updated_at"] == 20
         await app.state.stop_quota_prefetch()
 
     asyncio.run(run())
@@ -187,6 +217,7 @@ def test_agy_prefetch_invalidates_accounts_and_newer_main_card_wins(agy_app, mon
 def test_agy_refresh_due_uses_account_level_thirty_second_failure_cooldown(monkeypatch, tmp_path):
     """失败后 30 秒内不自动预刷，冷却按账号隔离且到期后恢复。"""
     monkeypatch.setattr(ea, "ROOT", tmp_path / "accounts")
+    monkeypatch.setattr(ea, "default_account_logged_in", lambda db, engine, home=None: True)
     db = HubDatabase(tmp_path / "db")
     q = usage_core.QuotaInspector(None, db)
     default_account = ea.active(db, "agy")

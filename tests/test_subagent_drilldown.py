@@ -52,13 +52,18 @@ def test_run_tree_and_message_views(db):
     assert db.get_subagent_run(root['id'])['children'] == [runs[1]]
     assert detail['children'] == [] and 'thinking' not in runs[1] and 'tool_events_json' not in runs[1]
     assert db.message_trace(tid, msg)['subagent_runs'] == runs
+    with closing(db._reader()) as ro:
+        ro_conn = getattr(ro, '_conn', ro)
     for slim in (True, False):
         statements = []
+        # list_messages 已切至只读连接池，需同时在写连接与只读连接挂载 trace 严格校验单次查询。
         conn.set_trace_callback(statements.append)
+        ro_conn.set_trace_callback(statements.append)
         try:
             messages = db.list_messages(tid, slim=slim)
         finally:
             conn.set_trace_callback(None)
+            ro_conn.set_trace_callback(None)
         assert sum('FROM subagent_runs r' in query for query in statements) == 1
         assert [m['subagent_runs'] for m in messages] == [runs, []]
         assert db.message_page(tid, before=other, slim=slim)['messages'][0]['subagent_runs'] == runs
@@ -160,7 +165,7 @@ def test_routes_auth_and_external_cache_invalidation(db):
     router = LocalExitProxyRouter()
     app = build_api_app(db, router, ThreadRunManager(db, router))
     prefix = f'/api/threads/{tid}/messages/{mid}'
-    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': '100.64.0.0'}) as client:
+    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': '100.127.255.255'}) as client:
         assert client.get(prefix+'/subagents').json() == dict(ok=True, runs=[])
         url = f'/api/threads/{tid}?page=1&slim=1'
         version = client.get(url).json()['version']
@@ -232,7 +237,7 @@ def test_nested_harness_progress_and_native_context(db, tmp_path, monkeypatch):
                                tool_events=parent_acc.tool_events)
     parent = db.get_subagent_run('sa_parent')
     child = db.get_subagent_run(parent['children'][0]['id'])
-    assert child['status'] == parent['status'] == 'done', child.get('error_text') or child
+    assert child['status'] == parent['status'] == 'done'
     assert child['content'].strip() == '已核验' and child['changed_files'] == ['demo.txt']
     assert parent['content'] == '主审结果' and child['id'] in parent['tool_events'][0]['output']
 

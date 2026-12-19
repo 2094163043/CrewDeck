@@ -13,15 +13,16 @@ from typing import Any
 
 from . import engine_accounts as ea
 from . import cli_platform
-from .config import ENGINE_SPECS, get_runner_pw
+from .config import ENGINE_SPECS
 from .exit_proxy import LocalExitProxyRouter
 
 try:
     import fcntl
     import pty
+    import pwd
     import termios
 except ImportError:
-    fcntl = pty = termios = None
+    fcntl = pty = pwd = termios = None
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 FIVE_HOUR_RE = re.compile(r"(?<!\d)(?:5[\s-]*(?:hours?|hrs?|h|小时)|five[\s-]*hours?)|rolling\s+window|滚动窗口", re.I)
@@ -120,13 +121,726 @@ def _clean_tui_text(raw: str) -> str:
     return "\n".join(lines)
 
 
+WORKSPACE_TIER_RE = re.compile(
+    r"google\s+workspace|workspace\s+ai|workspace\s+pool|"
+    r"team\s*standard|team\s*premium|gemini\s+for\s+business|"
+    r"teams?\s+quota|workspace\s+ai\s+credits?|business\s+(?:standard|premium)",
+    re.I,
+)
+ENTERPRISE_TIER_RE = re.compile(
+    r"enterprise|gemini\s+enterprise|organization|organisation|corporate",
+    re.I,
+)
+TEAMS_QUOTA_RE = re.compile(r"teams?\s*quota|workspace\s*pool|团队配额|workspace\s+quota", re.I)
+AI_CREDITS_RE = re.compile(
+    r"workspace\s+ai\s+credits?|workspace\s+credits?|ai\s+credits?|ai\s+credit", re.I
+)
+_PLAN_KEYS = (
+    "plan_name", "planName", "plan", "tier_name", "tierName", "tier",
+    "subscription_name", "subscriptionName", "subscription", "product_name",
+    "productName", "product", "package_name", "packageName", "license_type",
+    "licenseType", "account_type", "accountType",
+)
+
+
+def _iter_text_values(value: Any, depth: int = 0) -> list[str]:
+    """递归收集 dict/list 中的键名与字符串值，供 tier/plan 文本识别使用。"""
+    if depth > 6 or value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        out: list[str] = []
+        for key, item in value.items():
+            if item is not None and item != "" and item != [] and item != {} and item is not False:
+                out.append(str(key).replace("_", " ").replace("-", " "))
+            out.extend(_iter_text_values(item, depth + 1))
+        return out
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            out.extend(_iter_text_values(item, depth + 1))
+        return out
+    return []
+
+
+def _clean_plan_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = ANSI_ESCAPE_RE.sub("", value)
+    text = re.sub(r"[*_`#>|]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -:：·•")
+    return text[:120]
+
+
+def _explicit_plan_from_data(data: Any) -> str:
+    if isinstance(data, str):
+        return _clean_plan_text(data)
+    if not isinstance(data, dict):
+        return ""
+    for key in _PLAN_KEYS:
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return _clean_plan_text(val)
+    for nested_key in ("command", "data", "usage", "summary", "account", "subscription"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            found = _explicit_plan_from_data(nested)
+            if found:
+                return found
+    return ""
+
+
+def classify_agy_account_tier(raw_plan: Any = None, data: Any = None, text: Any = None) -> dict[str, str]:
+    """识别 AGY 账号套餐层级：personal / workspace / enterprise。
+
+    - Google Workspace Team Standard / Team Premium / Gemini for Business /
+      Teams Quota / Workspace AI Credits → workspace；
+    - Enterprise / Gemini Enterprise / Organization / Corporate → enterprise；
+    - Personal / Pro / Ultra / AI Pro / AI Ultra / 默认无企业特征 → personal。
+    """
+    explicit = _clean_plan_text(raw_plan) if isinstance(raw_plan, str) else ""
+    if not explicit and isinstance(raw_plan, dict):
+        explicit = _explicit_plan_from_data(raw_plan)
+    if not explicit and isinstance(data, dict):
+        explicit = _explicit_plan_from_data(data)
+
+    pieces = [explicit, str(text or "")]
+    pieces.extend(_iter_text_values(data))
+    blob = re.sub(r"[_\-]+", " ", " ".join(p for p in pieces if p))
+    blob = re.sub(r"\s+", " ", blob)
+
+    if ENTERPRISE_TIER_RE.search(blob):
+        tier = "enterprise"
+    elif WORKSPACE_TIER_RE.search(blob):
+        tier = "workspace"
+    else:
+        tier = "personal"
+
+    plan_name = ""
+    if tier == "enterprise":
+        if explicit and ENTERPRISE_TIER_RE.search(explicit):
+            plan_name = explicit
+        elif re.search(r"gemini\s+enterprise", blob, re.I):
+            plan_name = "Gemini Enterprise"
+        elif explicit:
+            plan_name = explicit
+        else:
+            plan_name = "Enterprise"
+    elif tier == "workspace":
+        if explicit and re.search(
+            r"workspace|team\s*(?:standard|premium)|gemini\s+for\s+business|business|teams?\s*quota",
+            explicit, re.I,
+        ):
+            plan_name = explicit
+        elif re.search(r"team\s*premium", blob, re.I):
+            plan_name = "Google Workspace Team Premium"
+        elif re.search(r"team\s*standard", blob, re.I):
+            plan_name = "Google Workspace Team Standard"
+        elif re.search(r"gemini\s+for\s+business", blob, re.I):
+            plan_name = "Gemini for Business"
+        elif explicit:
+            plan_name = explicit
+        else:
+            plan_name = "Google Workspace"
+    else:
+        if explicit and not re.fullmatch(r"(?i)(?:personal|pro|ultra|ai)", explicit):
+            plan_name = explicit
+        elif re.search(r"google\s+ai\s+ultra|ai\s+ultra", blob, re.I):
+            plan_name = "Google AI Ultra"
+        elif re.search(r"google\s+ai\s+pro|ai\s+pro", blob, re.I):
+            plan_name = "Google AI Pro"
+        elif re.search(r"\bpersonal\b", blob, re.I):
+            plan_name = "Personal"
+        elif explicit:
+            plan_name = explicit
+        else:
+            plan_name = ""
+
+    return {"tier": tier, "plan_name": plan_name}
+
+
+def _num_value(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        text = raw.strip().replace(",", "")
+        m = re.search(r"-?\d+(?:\.\d+)?", text)
+        if m:
+            try:
+                return float(m.group())
+            except ValueError:
+                return None
+    return None
+
+
+def _pct_value(raw: Any, key: str = "") -> float | None:
+    val = _num_value(raw)
+    if val is None:
+        return None
+    low_key = str(key or "").lower()
+    if 0 < val <= 1 and any(tok in low_key for tok in ("fraction", "ratio", "rate")):
+        val *= 100.0
+    if isinstance(raw, str) and "%" not in raw and "％" not in raw and val <= 1 \
+            and any(tok in low_key for tok in ("fraction", "ratio", "rate")):
+        val *= 100.0
+    return min(100.0, max(0.0, round(val, 1)))
+
+
+def _fmt_num(value: float | None) -> str:
+    if value is None:
+        return ""
+    if abs(value - round(value)) < 1e-9:
+        return str(int(round(value)))
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def _first_item(data: dict[str, Any], keys: tuple[str, ...]) -> tuple[Any, str]:
+    for key in keys:
+        if key in data and data[key] is not None and data[key] != "":
+            return data[key], key
+    return None, ""
+
+
+def _percent_roles_from_text(text: str) -> tuple[float | None, float | None]:
+    """从文本百分比中区分 used / remaining 角色，兼容 "20% used (80% remaining)" 等写法。"""
+    used = remaining = None
+    consumed_spans: list[tuple[int, int]] = []
+
+    def _assign(role: str, val: float) -> None:
+        nonlocal used, remaining
+        role_low = role.lower()
+        if re.search(r"remain|left|available|剩余|可用", role_low):
+            if remaining is None:
+                remaining = val
+        elif re.search(r"used|consumed|已用|消耗|使用", role_low):
+            if used is None:
+                used = val
+
+    for m in re.finditer(
+        r"(\d+(?:\.\d+)?)\s*[%％]\s*(used|consumed|已用|消耗|remaining|remain|left|available|剩余|可用)"
+        r"(?![A-Za-z])(?!\s*[:：])",
+        text, re.I,
+    ):
+        _assign(m.group(2), float(m.group(1)))
+        consumed_spans.append(m.span())
+    for m in re.finditer(
+        r"(used|consumed|已用|消耗|remaining|remain|left|available|剩余|可用)(?![A-Za-z])\s*[:：]?\s*(\d+(?:\.\d+)?)\s*[%％]",
+        text, re.I,
+    ):
+        if any(not (m.end() <= s or m.start() >= e) for s, e in consumed_spans):
+            continue
+        _assign(m.group(1), float(m.group(2)))
+        consumed_spans.append(m.span())
+
+    if used is None or remaining is None:
+        unmatched: list[float] = []
+        for m in PERCENT_RE.finditer(text):
+            if any(not (m.end() <= s or m.start() >= e) for s, e in consumed_spans):
+                continue
+            unmatched.append(float(m.group(1)))
+        for val in unmatched:
+            if used is None and remaining is None:
+                if re.search(r"remain|left|剩余|可用|available", text, re.I):
+                    remaining = val
+                else:
+                    used = val
+            elif used is None:
+                used = val
+            elif remaining is None:
+                remaining = val
+
+    if used is None and remaining is not None:
+        used = 100.0 - remaining
+    if remaining is None and used is not None:
+        remaining = 100.0 - used
+    if used is not None:
+        used = min(100.0, max(0.0, round(used, 1)))
+    if remaining is not None:
+        remaining = min(100.0, max(0.0, round(remaining, 1)))
+    return used, remaining
+
+
+def _parse_text_quota_fields(text: str) -> dict[str, Any]:
+    """解析单行文本中的百分比、进度条与 remaining/used/total 数值。"""
+    low = text.lower()
+    used_pct, remaining_pct = _percent_roles_from_text(text)
+    if used_pct is None and remaining_pct is None:
+        bar = BAR_RE.search(text)
+        if bar:
+            filled = sum(c in "█▓▪●■▰" for c in bar.group(0))
+            ratio = round(100.0 * filled / max(1, len(bar.group(0))), 1)
+            if re.search(r"remain|left|剩余|可用", low):
+                remaining_pct = ratio
+                used_pct = round(max(0.0, 100.0 - ratio), 1)
+            else:
+                used_pct = ratio
+                remaining_pct = round(max(0.0, 100.0 - ratio), 1)
+
+    used = remaining = total = None
+    rem_m = re.search(r"(?:remaining|remain|left|剩余|余量)\s*[:：]?\s*([0-9][0-9,.]*)(?![0-9,.]|\s*[%％])", low)
+    if rem_m:
+        remaining = _num_value(rem_m.group(1))
+    rem_after = re.search(r"([0-9][0-9,.]*)(?![0-9,.]|\s*[%％])\s*(?:credits?\s*)?(?:remaining|left|剩余)", low)
+    if remaining is None and rem_after:
+        remaining = _num_value(rem_after.group(1))
+    used_m = re.search(r"(?:used|已用|已消耗)\s*[:：]?\s*([0-9][0-9,.]*)(?![0-9,.]|\s*[%％])", low)
+    if used_m:
+        used = _num_value(used_m.group(1))
+    total_m = re.search(r"(?:total|limit|quota|总额|总量)\s*[:：]?\s*([0-9][0-9,.]*)(?![0-9,.]|\s*[%％])", low)
+    if total_m:
+        total = _num_value(total_m.group(1))
+    of_m = re.search(
+        r"([0-9][0-9,.]*)(?![0-9,.]|\s*[%％])\s*(?:[A-Za-z]+\s*)?(?:/|of)\s*(?:[A-Za-z]+\s*)?([0-9][0-9,.]*)(?![0-9,.]|\s*[%％])",
+        low,
+    )
+    if of_m:
+        if remaining is None:
+            remaining = _num_value(of_m.group(1))
+        if total is None:
+            total = _num_value(of_m.group(2))
+    total_after = re.search(r"([0-9][0-9,.]*)(?![0-9,.]|\s*[%％])\s*(?:credits?\s*)?total\b", low)
+    if total is None and total_after:
+        total = _num_value(total_after.group(1))
+    used_after = re.search(r"([0-9][0-9,.]*)(?![0-9,.]|\s*[%％])\s*(?:credits?\s*)?used\b", low)
+    if used is None and used_after:
+        used = _num_value(used_after.group(1))
+    if remaining is None and used is None and total is None:
+        simple = re.search(r"[:：]\s*([0-9][0-9,.]*)(?![0-9,.A-Za-z]|\s*[%％])", text)
+        if simple:
+            remaining = _num_value(simple.group(1))
+
+    if used_pct is None and remaining_pct is None:
+        if total is not None and total > 0:
+            if used is not None:
+                used_pct = min(100.0, max(0.0, round(used * 100.0 / total, 1)))
+            elif remaining is not None:
+                used_pct = min(100.0, max(0.0, round((total - remaining) * 100.0 / total, 1)))
+        elif used is not None and remaining is not None and used + remaining > 0:
+            used_pct = min(100.0, max(0.0, round(used * 100.0 / (used + remaining), 1)))
+        elif remaining is not None:
+            used_pct = 0.0
+        if used_pct is not None:
+            remaining_pct = round(max(0.0, 100.0 - used_pct), 1)
+    if used_pct is None:
+        return {}
+    if remaining_pct is None:
+        remaining_pct = round(max(0.0, 100.0 - used_pct), 1)
+    out: dict[str, Any] = {"used_pct": used_pct, "remaining_pct": remaining_pct}
+    if used is not None:
+        out["used"] = used
+    if remaining is not None:
+        out["remaining"] = remaining
+    if total is not None:
+        out["total"] = total
+    if remaining is not None and total is not None:
+        out["value_text"] = f"剩余 {_fmt_num(remaining)} / {_fmt_num(total)}"
+    elif remaining is not None:
+        out["value_text"] = f"剩余 {_fmt_num(remaining)}"
+    elif used is not None and total is not None:
+        out["value_text"] = f"已用 {_fmt_num(used)} / {_fmt_num(total)}"
+    return out
+
+
+def _normalize_quota_payload(value: Any, *, label: str, window: str) -> dict[str, Any] | None:
+    """把 Teams Quota / AI Credits 等标量或对象统一为百分比与余量字段。"""
+    if value is None:
+        return None
+    out: dict[str, Any] = {"label": label, "window": window}
+    used = remaining = total = None
+    used_pct = remaining_pct = None
+    raw_label = label
+
+    if isinstance(value, dict):
+        raw_label = str(value.get("label") or value.get("name") or value.get("title") or label).strip() or label
+        used_raw, _ = _first_item(value, (
+            "used", "used_credits", "usedCredits", "used_amount", "usedAmount",
+            "consumed", "spent", "usage", "current", "current_usage", "currentUsage",
+        ))
+        rem_raw, _ = _first_item(value, (
+            "remaining", "remaining_credits", "remainingCredits", "remaining_amount",
+            "remainingAmount", "remain", "left", "balance", "available",
+        ))
+        total_raw, _ = _first_item(value, (
+            "total", "total_credits", "totalCredits", "limit", "quota", "allowance",
+            "capacity", "max", "included", "allocated",
+        ))
+        used = _num_value(used_raw)
+        remaining = _num_value(rem_raw)
+        total = _num_value(total_raw)
+
+        pct_raw, pct_key = _first_item(value, (
+            "used_pct", "usedPct", "used_percent", "usedPercent", "percent_used",
+            "percentUsed", "usage_pct", "usagePct", "utilization", "used_ratio", "usedRatio",
+        ))
+        if pct_raw is not None:
+            used_pct = _pct_value(pct_raw, pct_key)
+        rem_pct_raw, rem_pct_key = _first_item(value, (
+            "remaining_pct", "remainingPct", "remaining_percent", "remainingPercent",
+            "percent_remaining", "percentRemaining", "remaining_ratio", "remainingRatio",
+        ))
+        if rem_pct_raw is not None:
+            remaining_pct = _pct_value(rem_pct_raw, rem_pct_key)
+        for frac_key in ("used_fraction", "usedFraction", "usage_fraction"):
+            if used_pct is None and value.get(frac_key) is not None:
+                frac = _num_value(value.get(frac_key))
+                if frac is not None:
+                    used_pct = min(100.0, max(0.0, round(frac * 100.0, 1)))
+        for frac_key in ("remaining_fraction", "remainingFraction", "remainingFraction"):
+            if remaining_pct is None and value.get(frac_key) is not None:
+                frac = _num_value(value.get(frac_key))
+                if frac is not None:
+                    remaining_pct = min(100.0, max(0.0, round(frac * 100.0, 1)))
+    else:
+        parsed_text = _parse_text_quota_fields(str(value))
+        if not parsed_text:
+            return None
+        out.update(parsed_text)
+        return out
+
+    if used_pct is None and remaining_pct is not None:
+        used_pct = round(max(0.0, 100.0 - remaining_pct), 1)
+    if remaining_pct is None and used_pct is not None:
+        remaining_pct = round(max(0.0, 100.0 - used_pct), 1)
+    if used_pct is None and remaining_pct is None:
+        if total is not None and total > 0:
+            if used is not None:
+                used_pct = min(100.0, max(0.0, round(used * 100.0 / total, 1)))
+            elif remaining is not None:
+                used_pct = min(100.0, max(0.0, round((total - remaining) * 100.0 / total, 1)))
+        elif used is not None and remaining is not None and used + remaining > 0:
+            used_pct = min(100.0, max(0.0, round(used * 100.0 / (used + remaining), 1)))
+        elif remaining is not None and used is None:
+            # 仅有余额没有总量时按全额余量展示，避免误判为已用 100%。
+            used_pct = 0.0
+        if used_pct is not None:
+            remaining_pct = round(max(0.0, 100.0 - used_pct), 1)
+
+    if used_pct is None:
+        return None
+
+    out["label"] = raw_label
+    out["used_pct"] = used_pct
+    out["remaining_pct"] = remaining_pct if remaining_pct is not None else round(max(0.0, 100.0 - used_pct), 1)
+    if used is not None:
+        out["used"] = used
+    if remaining is not None:
+        out["remaining"] = remaining
+    if total is not None:
+        out["total"] = total
+    if remaining is not None and total is not None:
+        out["value_text"] = f"剩余 {_fmt_num(remaining)} / {_fmt_num(total)}"
+    elif remaining is not None:
+        out["value_text"] = f"剩余 {_fmt_num(remaining)}"
+    elif used is not None and total is not None:
+        out["value_text"] = f"已用 {_fmt_num(used)} / {_fmt_num(total)}"
+    if isinstance(value, dict):
+        reset = value.get("reset_at") or value.get("reset_time") or value.get("resetAt") or value.get("resetTime")
+        if isinstance(reset, str) and reset and not reset.startswith("1970-01-01"):
+            out["reset_at_iso"] = reset
+            out["reset_at"] = reset
+        elif type(reset) in (int, float) and reset > 0:
+            out["reset_at"] = reset
+        if value.get("reset_text"):
+            out["reset_text"] = str(value["reset_text"])
+    return out
+
+
+def _quota_window_row(quota: dict[str, Any], *, label: str | None = None, window: str | None = None) -> dict[str, Any]:
+    row = {
+        "label": label or str(quota.get("label") or "配额"),
+        "window": window or str(quota.get("window") or "workspace_pool"),
+        "used_pct": quota.get("used_pct", 0.0),
+        "remaining_pct": quota.get("remaining_pct", 100.0 - float(quota.get("used_pct") or 0.0)),
+    }
+    for key in ("used", "remaining", "total", "value_text", "reset_at", "reset_at_iso", "reset_text"):
+        if quota.get(key) is not None:
+            row[key] = quota[key]
+    return row
+
+
+def _append_window(windows: list[dict[str, Any]], row: dict[str, Any] | None) -> None:
+    if not isinstance(row, dict):
+        return
+    if type(row.get("used_pct")) not in (int, float):
+        return
+    if not 0 <= float(row["used_pct"]) <= 100:
+        return
+    key = (str(row.get("window") or ""), str(row.get("label") or ""))
+    for existing in windows:
+        if (str(existing.get("window") or ""), str(existing.get("label") or "")) == key:
+            # 已有同窗口行时补齐缺失的余量/文本字段，不重复追加。
+            for extra_key in ("remaining_pct", "value_text", "used", "remaining", "total", "reset_at", "reset_at_iso"):
+                if existing.get(extra_key) is None and row.get(extra_key) is not None:
+                    existing[extra_key] = row[extra_key]
+            return
+    if "remaining_pct" not in row:
+        row["remaining_pct"] = round(max(0.0, 100.0 - float(row["used_pct"])), 1)
+    windows.append(row)
+
+
+def _extract_reset_from_dict(obj: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ("reset_at", "reset_time", "resetAt", "resetTime"):
+        if obj.get(key):
+            val = obj[key]
+            if isinstance(val, str) and val.startswith("1970-01-01"):
+                continue
+            if isinstance(val, str):
+                out["reset_at_iso"] = val
+                out["reset_at"] = val
+            elif type(val) in (int, float) and val > 0:
+                out["reset_at"] = val
+            break
+    if obj.get("reset_text"):
+        out["reset_text"] = str(obj["reset_text"])
+    return out
+
+
+def _markdown_table_rows(lines: list[str]) -> list[tuple[list[str], list[str]]]:
+    """返回 (表头单元格, 数据单元格) 列表，兼容无表头表格。"""
+    rows: list[tuple[list[str], list[str]]] = []
+    header: list[str] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line.startswith("|") and line.count("|") < 2:
+            continue
+        cells = [re.sub(r"\s+", " ", c).strip() for c in line.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", c or "") for c in cells):
+            continue
+        if not header:
+            header = cells
+            continue
+        rows.append((header, cells))
+    return rows
+
+
+def _parse_markdown_metric_line(line: str, label: str, window: str) -> dict[str, Any] | None:
+    """解析单行 Markdown 中的百分比/进度条/数值指标。"""
+    parsed = _parse_text_quota_fields(line)
+    if not parsed:
+        return None
+    quota: dict[str, Any] = {"label": label, "window": window, **parsed}
+    return quota
+
+
+def parse_agy_acp_usage_markdown(markdown_text: str) -> dict[str, Any]:
+    """解析新版 ACP 内 /usage 返回的 Markdown（表格/列表/标题/键值行）。"""
+    raw = ANSI_ESCAPE_RE.sub("", str(markdown_text or ""))
+    lines = raw.splitlines()
+    tier_info = classify_agy_account_tier(None, None, raw)
+    tier = tier_info["tier"]
+    plan_name = tier_info["plan_name"]
+
+    # 显式 Plan/Tier 行优先修正套餐名
+    for line in lines:
+        plain = _clean_plan_text(line)
+        m = re.search(r"(?:^|\b)(?:plan|tier|subscription|套餐|订阅|方案)\s*[:：\-]\s*(.+)$", plain, re.I)
+        if m:
+            candidate = _clean_plan_text(m.group(1))
+            if candidate:
+                tier_info = classify_agy_account_tier(candidate, None, raw)
+                tier, plan_name = tier_info["tier"], tier_info["plan_name"]
+                break
+        if line.lstrip().startswith("#"):
+            heading = _clean_plan_text(line)
+            if heading and re.search(r"workspace|enterprise|team\s*(?:standard|premium)|ultra|ai\s+pro|personal|gemini", heading, re.I):
+                candidate_info = classify_agy_account_tier(heading, None, raw)
+                if candidate_info["tier"] != "personal" or candidate_info["plan_name"]:
+                    tier_info = candidate_info
+                    tier, plan_name = tier_info["tier"], tier_info["plan_name"]
+
+    windows: list[dict[str, Any]] = []
+    summary_lines: list[str] = []
+    teams_quota: dict[str, Any] | None = None
+    ai_credits: dict[str, Any] | None = None
+    credits_val: str | None = None
+    pending_label = ""
+    pending_window = ""
+
+    def _consume_line(line: str, label_hint: str = "", window_hint: str = "") -> None:
+        nonlocal teams_quota, ai_credits, credits_val, pending_label, pending_window
+        text = line.strip()
+        if not text:
+            return
+        plain = _clean_plan_text(text)
+        low = plain.lower()
+        is_teams = bool(TEAMS_QUOTA_RE.search(plain))
+        is_ai = bool(AI_CREDITS_RE.search(plain))
+        kind = _window_kind(plain)
+        if is_teams:
+            label = "Teams Quota"
+            window = "teams_quota"
+        elif is_ai:
+            label = "Workspace AI Credits" if "workspace" in low else "AI Credits"
+            window = "ai_credits"
+        elif kind:
+            label = label_hint or re.sub(r"[:：]?\s*\d.*$", "", plain).strip(" -:：|") or plain[:80]
+            window = kind
+        elif label_hint and (PERCENT_RE.search(plain) or BAR_RE.search(plain) or re.search(r"\d", plain)):
+            label = label_hint
+            window = window_hint or ""
+        else:
+            if _window_kind(plain):
+                pending_label, pending_window = plain[:80], _window_kind(plain)
+            return
+
+        if is_ai:
+            # 先尝试旧式 "AI Credits: 88"
+            legacy = re.search(r"ai\s*credits?\s*[:：]\s*([0-9][0-9,.]*)", plain, re.I)
+            if legacy and not PERCENT_RE.search(plain) and not re.search(r"remain|used|total|/|of", low):
+                credits_val = credits_val or legacy.group(1)
+            normalized = _normalize_quota_payload(plain, label=label, window=window)
+            if normalized is None:
+                normalized = _parse_markdown_metric_line(plain, label, window)
+            if normalized:
+                ai_credits = normalized
+                if not credits_val:
+                    rem = normalized.get("remaining")
+                    credits_val = _fmt_num(rem) if rem is not None else str(normalized.get("used_pct"))
+                _append_window(windows, _quota_window_row(normalized, label=normalized.get("label") or label, window="ai_credits"))
+            elif not re.search(r"\d", plain):
+                pending_label, pending_window = label, window
+            return
+
+        if is_teams:
+            normalized = _normalize_quota_payload(plain, label=label, window=window)
+            if normalized is None:
+                normalized = _parse_markdown_metric_line(plain, label, window)
+            if normalized:
+                teams_quota = normalized
+                _append_window(windows, _quota_window_row(normalized, label=normalized.get("label") or label, window="teams_quota"))
+            elif not re.search(r"\d", plain):
+                pending_label, pending_window = label, window
+            return
+
+        metric = PERCENT_RE.search(plain) or BAR_RE.search(plain)
+        if not metric and not re.search(r"\d", plain):
+            return
+        if not window:
+            return
+        quota = _parse_markdown_metric_line(plain, label, window)
+        if quota:
+            _append_window(windows, _quota_window_row(quota, label=label, window=window))
+            if window == "teams_quota" and teams_quota is None:
+                teams_quota = {**quota, "label": "Teams Quota", "window": "teams_quota"}
+            elif window == "ai_credits" and ai_credits is None:
+                ai_credits = {**quota, "label": label, "window": "ai_credits"}
+                if not credits_val:
+                    rem = quota.get("remaining")
+                    credits_val = _fmt_num(rem) if rem is not None else str(quota.get("used_pct"))
+
+    # 表格行按表头列名拼接后交给统一指标解析
+    table_lines = {id(line) for line in lines}
+    header_cells: list[str] = []
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("|") or stripped.count("|") >= 2:
+            if all(re.fullmatch(r":?-{2,}:?", c.strip()) for c in stripped.strip("|").split("|")):
+                table_lines.discard(id(raw_line))
+                continue
+            cells = [re.sub(r"\s+", " ", c).strip() for c in stripped.strip("|").split("|")]
+            if not header_cells:
+                header_cells = cells
+                table_lines.discard(id(raw_line))
+                continue
+            parts: list[str] = []
+            for idx, cell in enumerate(cells):
+                if not cell:
+                    continue
+                head = header_cells[idx] if idx < len(header_cells) else ""
+                parts.append(f"{head}: {cell}" if head and head.lower() != cell.lower() else cell)
+            joined = " | ".join(parts)
+            first = cells[0] if cells else ""
+            label_hint = ""
+            window_hint = ""
+            low_join = joined.lower()
+            if TEAMS_QUOTA_RE.search(joined):
+                label_hint, window_hint = "Teams Quota", "teams_quota"
+            elif AI_CREDITS_RE.search(joined):
+                label_hint, window_hint = ("Workspace AI Credits" if "workspace" in low_join else "AI Credits"), "ai_credits"
+            elif _window_kind(joined):
+                window_hint = _window_kind(joined)
+                label_hint = first or joined[:80]
+            if label_hint:
+                _consume_line(joined, label_hint, window_hint)
+            table_lines.discard(id(raw_line))
+        else:
+            header_cells = []
+
+    for raw_line in lines:
+        if id(raw_line) not in table_lines:
+            continue
+        line = raw_line.strip()
+        if not line:
+            continue
+        # 表格分隔行跳过
+        if re.fullmatch(r"[\s|:\-]+", line):
+            continue
+        plain = _clean_plan_text(line)
+        if not plain:
+            continue
+        # 重置行挂到最近窗口
+        reset = re.search(r"(?:resets?|刷新|重置)\s*[:：]?\s*(.+)$", plain, re.I)
+        if reset and windows and not (TEAMS_QUOTA_RE.search(plain) or AI_CREDITS_RE.search(plain) or _window_kind(plain)):
+            windows[-1]["reset_text"] = reset.group(1).strip()
+            continue
+        before = len(windows)
+        _consume_line(line, pending_label, pending_window)
+        if len(windows) > before and pending_label:
+            pending_label, pending_window = "", ""
+        low = plain.lower()
+        if any(k in low for k in (
+            "gemini", "claude", "gpt", "quota", "limit", "reset", "credit",
+            "weekly", "hour", "team", "workspace", "plan", "tier", "%",
+        )):
+            if len(plain) <= 140 and plain not in summary_lines:
+                summary_lines.append(plain)
+
+    has_time_window = any(str(w.get("window") or "") in ("5h", "weekly") for w in windows)
+    bucketless = bool(
+        not has_time_window and (
+            teams_quota or (ai_credits and tier in ("workspace", "enterprise"))
+        )
+    )
+    if not credits_val and ai_credits:
+        rem = ai_credits.get("remaining")
+        credits_val = _fmt_num(rem) if rem is not None else None
+
+    return {
+        "ok": bool(windows or credits_val or teams_quota or ai_credits),
+        "windows": windows,
+        "credits": credits_val,
+        "summary": " / ".join(summary_lines[:3]) if summary_lines else "",
+        "tier": tier,
+        "plan_name": plan_name,
+        "teams_quota": teams_quota,
+        "ai_credits": ai_credits,
+        "bucketless": bucketless,
+    }
+
+
 def parse_agy_usage_output(raw_text: str) -> dict[str, Any]:
-    """Extract structured quota windows and readable summary lines from AGY /usage output."""
+    """Extract structured quota windows and readable summary lines from AGY /usage output.
+
+    同时兼容 agy usage --json（1.5.22+，含无固定时间窗 bucketless summary）与
+    新版 ACP /usage Markdown 文本；返回结构向后兼容 ok/windows/credits/summary，
+    并补充 tier/plan_name/teams_quota/ai_credits/bucketless。
+    """
     windows: list[dict[str, Any]] = []
     credits_val: str | None = None
     summary_lines: list[str] = []
+    teams_quota: dict[str, Any] | None = None
+    ai_credits: dict[str, Any] | None = None
+    bucketless = False
+    tier = "personal"
+    plan_name = ""
+    json_text_for_tier = ""
+    response_text = ""
 
-    # Try JSON envelope first (from agy -p /usage --output-format json)
+    # Try JSON envelope first (from agy -p /usage --output-format json or agy usage --json)
     stripped = (raw_text or "").strip()
     if stripped.startswith("{"):
         try:
@@ -136,26 +850,178 @@ def parse_agy_usage_output(raw_text: str) -> dict[str, Any]:
                 if status == "ERROR" or obj.get("error"):
                     err = str(obj.get("error") or obj.get("message") or status)
                     if _AGY_AUTH_ERROR_RE.search(err):
-                        return {"ok": False, "auth_required": True, "error": "AGY CLI 尚未完成登录授权"}
-                    return {"ok": False, "error": "AGY CLI 返回查询错误"}
+                        return {"ok": False, "auth_required": True, "error": "Antigravity CLI 尚未完成登录授权"}
+                    return {"ok": False, "error": "Antigravity CLI 返回查询错误"}
                 command = obj.get("command") if isinstance(obj.get("command"), dict) else {}
                 data = command.get("data") if isinstance(command.get("data"), dict) else {}
-                groups = data.get("groups") or []
+                if not data and isinstance(obj.get("data"), dict):
+                    data = obj["data"]
+                json_text_for_tier = json.dumps(obj, ensure_ascii=False)
+                tier_info = classify_agy_account_tier(None, obj, json_text_for_tier)
+                tier, plan_name = tier_info["tier"], tier_info["plan_name"]
+                groups = data.get("groups") or obj.get("groups") or []
+                has_time_bucket = False
                 for group in groups if isinstance(groups, list) else []:
                     if not isinstance(group, dict):
                         continue
                     for bucket in group.get("buckets", []):
                         if isinstance(bucket, dict) and (row := _bucket_row(str(group.get("name", "")), bucket)):
-                            windows.append(row)
-                raw_text = str(obj.get("response") or "")
+                            row_key = str(row.get("label") or "") + " " + str(row.get("window") or "")
+                            if TEAMS_QUOTA_RE.search(row_key):
+                                row["window"] = "teams_quota"
+                                row["label"] = "Teams Quota"
+                                teams_quota = _normalize_quota_payload(bucket, label="Teams Quota", window="teams_quota")
+                                if teams_quota:
+                                    row["used_pct"] = teams_quota.get("used_pct", row.get("used_pct"))
+                                    row["remaining_pct"] = teams_quota.get("remaining_pct", row.get("remaining_pct"))
+                                    for extra_key in ("used", "remaining", "total", "value_text"):
+                                        if teams_quota.get(extra_key) is not None:
+                                            row[extra_key] = teams_quota[extra_key]
+                            elif AI_CREDITS_RE.search(row_key):
+                                row["window"] = "ai_credits"
+                                row["label"] = "Workspace AI Credits" if "workspace" in row_key.lower() else "AI Credits"
+                                ai_credits = _normalize_quota_payload(
+                                    bucket, label=row["label"], window="ai_credits",
+                                )
+                                if ai_credits:
+                                    row["used_pct"] = ai_credits.get("used_pct", row.get("used_pct"))
+                                    row["remaining_pct"] = ai_credits.get("remaining_pct", row.get("remaining_pct"))
+                                    for extra_key in ("used", "remaining", "total", "value_text"):
+                                        if ai_credits.get(extra_key) is not None:
+                                            row[extra_key] = ai_credits[extra_key]
+                            if row.get("remaining_pct") is None and type(row.get("used_pct")) in (int, float):
+                                row["remaining_pct"] = round(max(0.0, 100.0 - float(row["used_pct"])), 1)
+                            _append_window(windows, row)
+                            if row.get("window") in ("5h", "weekly"):
+                                has_time_bucket = True
+
+                # 兼容 1.5.22+ bucketless summary / Teams Quota / Workspace AI Credits 顶层字段
+                scope_dicts = [data, obj]
+                if isinstance(command, dict):
+                    scope_dicts.append(command)
+                for source in list(scope_dicts):
+                    if not isinstance(source, dict):
+                        continue
+                    for nested_key in ("usage", "quota", "result", "workspace"):
+                        nested = source.get(nested_key)
+                        if isinstance(nested, dict) and nested not in scope_dicts:
+                            scope_dicts.append(nested)
+                for scope in scope_dicts:
+                    if not isinstance(scope, dict):
+                        continue
+                    if teams_quota is None:
+                        for key in ("teams_quota", "teamsQuota", "teams_quota_summary", "workspace_quota"):
+                            if scope.get(key) is not None:
+                                teams_quota = _normalize_quota_payload(scope[key], label="Teams Quota", window="teams_quota")
+                                if teams_quota:
+                                    break
+                    if ai_credits is None:
+                        for key in ("workspace_ai_credits", "workspaceAiCredits", "ai_credits", "aiCredits",
+                                    "workspace_credits", "workspaceCredits", "credit_balance", "credits"):
+                            if scope.get(key) is not None:
+                                ai_credits = _normalize_quota_payload(
+                                    scope[key], label="Workspace AI Credits", window="ai_credits",
+                                )
+                                if ai_credits:
+                                    break
+                    if not credits_val:
+                        for key in ("credits", "credit_balance", "creditBalance"):
+                            val = scope.get(key)
+                            if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                                num = _num_value(val)
+                                if num is not None:
+                                    credits_val = _fmt_num(num)
+                                    break
+                    if scope.get("bucketless") is True:
+                        bucketless = True
+                    summary_obj = scope.get("summary")
+                    if summary_obj is not None and teams_quota is None and not has_time_bucket:
+                        label = "Workspace Teams Quota" if tier in ("workspace", "enterprise") else "Quota Summary"
+                        normalized = _normalize_quota_payload(summary_obj, label=label, window="workspace_pool")
+                        if normalized:
+                            _append_window(windows, _quota_window_row(
+                                normalized, label=normalized.get("label") or label, window="workspace_pool",
+                            ))
+                    # 顶层 remaining/used/total 且没有任何固定时间窗桶 → bucketless summary
+                    if not has_time_bucket and teams_quota is None:
+                        top_remaining = scope.get("remaining")
+                        top_used = scope.get("used")
+                        top_total = scope.get("total") or scope.get("limit")
+                        if top_remaining is not None or top_used is not None:
+                            payload = {
+                                "remaining": top_remaining, "used": top_used,
+                                "total": top_total,
+                                "used_pct": scope.get("used_pct") or scope.get("used_percent"),
+                                "remaining_pct": scope.get("remaining_pct") or scope.get("remaining_percent"),
+                            }
+                            label = "Workspace Teams Quota" if tier in ("workspace", "enterprise") else "Quota Summary"
+                            normalized = _normalize_quota_payload(payload, label=label, window="workspace_pool")
+                            if normalized:
+                                _append_window(windows, _quota_window_row(
+                                    normalized, label=normalized.get("label") or label, window="workspace_pool",
+                                ))
+
+                if teams_quota:
+                    _append_window(windows, _quota_window_row(teams_quota, label="Teams Quota", window="teams_quota"))
+                if ai_credits:
+                    _append_window(windows, _quota_window_row(
+                        ai_credits, label=ai_credits.get("label") or "Workspace AI Credits", window="ai_credits",
+                    ))
+                    if not credits_val:
+                        rem = ai_credits.get("remaining")
+                        credits_val = _fmt_num(rem) if rem is not None else str(ai_credits.get("used_pct"))
+                has_time_window = any(str(w.get("window") or "") in ("5h", "weekly") for w in windows)
+                if not has_time_window and (
+                    teams_quota or bucketless
+                    or (ai_credits and tier in ("workspace", "enterprise"))
+                    or any(str(w.get("window") or "") in ("workspace_pool", "teams_quota", "ai_credits") for w in windows)
+                ):
+                    bucketless = True
+                response_text = str(obj.get("response") or "")
+                raw_text = response_text
         except (ValueError, TypeError, AttributeError):
             if raw_text == stripped or raw_text.strip() == stripped:
-                return {"ok": False, "error": "AGY CLI 输出不是有效的额度 JSON"}
+                return {"ok": False, "error": "Antigravity CLI 输出不是有效的额度 JSON"}
+
+    # 新版 ACP /usage Markdown 文本解析（与普通文本/TUI 回退无缝衔接）
+    json_window_kinds = {str(w.get("window") or "") for w in windows}
+    looks_markdown = bool(
+        raw_text and (
+            re.search(r"(?m)^\s*(?:#|\||[-*]\s|\d+\.\s)|\*\*|`", raw_text)
+            or TEAMS_QUOTA_RE.search(raw_text)
+            or AI_CREDITS_RE.search(raw_text)
+            or re.search(r"(?i)\b(?:plan|tier|subscription)\s*[:：]", raw_text)
+        )
+    )
+    if raw_text and looks_markdown:
+        md_parsed = parse_agy_acp_usage_markdown(raw_text)
+        for row in md_parsed.get("windows") or []:
+            row_kind = str(row.get("window") or "")
+            # JSON 已解析出同类固定时间窗时，不再用 response 摘要重复追加。
+            if json_window_kinds and row_kind in json_window_kinds:
+                continue
+            _append_window(windows, row)
+        if md_parsed.get("teams_quota") and teams_quota is None:
+            teams_quota = md_parsed["teams_quota"]
+        if md_parsed.get("ai_credits") and ai_credits is None:
+            ai_credits = md_parsed["ai_credits"]
+        if md_parsed.get("credits") and not credits_val:
+            credits_val = str(md_parsed["credits"])
+        if md_parsed.get("bucketless"):
+            bucketless = True
+        if md_parsed.get("summary"):
+            summary_lines.extend(
+                part.strip() for part in str(md_parsed["summary"]).split(" / ") if part.strip()
+            )
+        if md_parsed.get("tier") and md_parsed.get("tier") != "personal":
+            tier = md_parsed["tier"]
+        if md_parsed.get("plan_name") and not plan_name:
+            plan_name = md_parsed["plan_name"]
 
     cleaned = _clean_tui_text(raw_text)
     low = cleaned.lower()
     if "authentication required" in low or "authentication failed" in low or "sign in with google" in low:
-        return {"ok": False, "auth_required": True, "error": "AGY CLI 尚未登录，请先点击「一键登录」完成授权"}
+        return {"ok": False, "auth_required": True, "error": "Antigravity CLI 尚未登录，请先点击「一键登录」完成授权"}
 
     structured = bool(windows)
     pending_label = ""
@@ -180,8 +1046,7 @@ def parse_agy_usage_output(raw_text: str) -> dict[str, Any]:
                 if 0 <= value <= 100:
                     used = 100 - value if remaining or (bar and not pct and not re.search('used|已用', label + ln, re.I)) else value
                     row = {"label": label, "window": kind, "used_pct": round(used, 1)}
-                    if row not in windows:
-                        windows.append(row)
+                    _append_window(windows, row)
         reset = re.search(r'(?:resets?|刷新|重置)\s*[:：]?\s*(.+)', ln, re.I)
         if not structured and windows and reset and (metric or reset.start() == 0):
             windows[-1]['reset_text'] = reset[1].strip()
@@ -191,11 +1056,27 @@ def parse_agy_usage_output(raw_text: str) -> dict[str, Any]:
             if len(ln) <= 120 and ln not in summary_lines:
                 summary_lines.append(ln)
 
+    if not tier or (tier == "personal" and not plan_name):
+        tier_info = classify_agy_account_tier(plan_name or None, None, json_text_for_tier or raw_text)
+        if tier_info["tier"] != "personal" or tier_info["plan_name"]:
+            tier, plan_name = tier_info["tier"], tier_info["plan_name"]
+        else:
+            tier = tier_info["tier"]
+
+    if not credits_val and ai_credits:
+        rem = ai_credits.get("remaining")
+        credits_val = _fmt_num(rem) if rem is not None else None
+
     return {
-        "ok": bool(windows or credits_val),
+        "ok": bool(windows or credits_val or teams_quota or ai_credits),
         "windows": windows,
         "credits": credits_val,
         "summary": " / ".join(summary_lines[:3]) if summary_lines else "",
+        "tier": tier,
+        "plan_name": plan_name,
+        "teams_quota": teams_quota,
+        "ai_credits": ai_credits,
+        "bucketless": bool(bucketless),
     }
 
 
@@ -407,14 +1288,14 @@ def _agy_explicit_error(raw_text: str, parsed: dict[str, Any] | None = None) -> 
         if str(obj.get('status') or '').upper() == 'ERROR' or obj.get('error'):
             err = str(obj.get('error') or obj.get('message') or obj.get('status') or '')
             if _AGY_AUTH_ERROR_RE.search(err):
-                return {"ok": False, "auth_required": True, "error": "AGY CLI 尚未完成登录授权"}
-            return {"ok": False, "error": "AGY CLI 返回查询错误"}
+                return {"ok": False, "auth_required": True, "error": "Antigravity CLI 尚未完成登录授权"}
+            return {"ok": False, "error": "Antigravity CLI 返回查询错误"}
         # 合法 JSON 中的 response 可能描述额度或限流策略，不能把正文当错误。
         return None
     if _AGY_AUTH_ERROR_RE.search(raw_text or ''):
-        return {"ok": False, "auth_required": True, "error": "AGY CLI 尚未完成登录授权"}
+        return {"ok": False, "auth_required": True, "error": "Antigravity CLI 尚未完成登录授权"}
     if _AGY_UPSTREAM_ERROR_RE.search(raw_text or ''):
-        return {"ok": False, "error": "AGY CLI 查询服务暂时不可用"}
+        return {"ok": False, "error": "Antigravity CLI 查询服务暂时不可用"}
     return None
 
 
@@ -423,7 +1304,7 @@ def _should_fallback_to_pty(raw_text: str, parsed: dict[str, Any], json_obj: dic
     if json_obj is not None or parsed.get('auth_required'):
         return False
     # 明确的鉴权、限流或服务错误绝不二次起进程；仅格式损坏允许旧版 PTY 兼容。
-    if parsed.get('error') and parsed.get('error') != 'AGY CLI 输出不是有效的额度 JSON':
+    if parsed.get('error') and parsed.get('error') != 'Antigravity CLI 输出不是有效的额度 JSON':
         return False
     return not parsed.get('ok')
 
@@ -560,9 +1441,9 @@ async def _probe_in_directory(exit_router, home, model, probe_cwd, exit_id: str 
     preexec = None
     target_uid = target_gid = None
     try:
-        pw = get_runner_pw()
-        if pw is None:
+        if pwd is None:
             raise KeyError
+        pw = pwd.getpwnam("crewdeck")
         env["USER"] = pw.pw_name
         env["LOGNAME"] = pw.pw_name
         if hasattr(os, 'geteuid') and os.geteuid() == 0:
@@ -593,7 +1474,7 @@ async def _probe_in_directory(exit_router, home, model, probe_cwd, exit_id: str 
                 **cli_platform.subprocess_kwargs(),
             )
         except Exception:
-            return {"ok": False, "queried_model": model, "error": "AGY CLI 启动失败"}
+            return {"ok": False, "queried_model": model, "error": "Antigravity CLI 启动失败"}
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=AGY_HEADLESS_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
@@ -678,7 +1559,7 @@ async def _probe_in_directory(exit_router, home, model, probe_cwd, exit_id: str 
         _drain()
         early = "".join(chunks).lower()
         if "sign in" in early or "accounts.google" in early or "authorization code" in early:
-            return {"ok": False, "auth_required": True, "queried_model": model, "error": "AGY CLI 尚未完成登录，请先点击「一键登录」完成 Google 授权"}
+            return {"ok": False, "auth_required": True, "queried_model": model, "error": "Antigravity CLI 尚未完成登录，请先点击「一键登录」完成 Google 授权"}
 
         os.write(master_fd, b"/usage\r")
         await asyncio.sleep(2.4)

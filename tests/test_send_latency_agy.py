@@ -29,8 +29,6 @@ def _connection(permission='auto'):
     conn._applied_mode = None
     conn._applied_model = None
     conn._applied_effort = None
-    conn.slash_key = None
-    conn.available_commands = []
 
     async def call(method, **params):
         if method == 'initialize':

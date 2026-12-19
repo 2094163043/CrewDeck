@@ -33,7 +33,7 @@ from modules.usage_core import inspect_muse_local_auth, parse_muse_usage_payload
 from modules.workbuddy_checkin import WorkBuddyCheckinManager
 
 
-TAILNET_HEADERS = {"X-Real-IP": "100." + "64.0.9"}
+TAILNET_HEADERS = {"X-Real-IP": "100.127.255.255"}
 
 
 @pytest.fixture
@@ -65,7 +65,6 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(ea, "HOME_DIR", home_dir)
     monkeypatch.setattr(ea, "ROOT", accounts_root)
-    monkeypatch.setattr(ea, "_default_home", lambda engine: home_dir)
 
     monkeypatch.setattr(usage_core, "HOME_DIR", home_dir)
     monkeypatch.setattr(usage_core, "_get_tailai_home", lambda: home_dir)
@@ -232,7 +231,7 @@ def test_inspect_muse_local_auth_modes_and_no_secret_leak(isolated_env: dict[str
     default_home = isolated_env["home_dir"]
     key_file = default_home / ".config" / "muse" / "auth.json"
     key_file.parent.mkdir(parents=True, exist_ok=True)
-    plain_api_key = 'sk-' + 'muse-fixture-plaintext-99887766'
+    plain_api_key = "sk-REDACTED"
     key_file.write_text(
         json.dumps({"providers": {"meta": {"mechanism": "api_key", "api_key": plain_api_key}}}),
         encoding="utf-8",
@@ -326,7 +325,7 @@ def test_muse_multi_account_lifecycle_key_archive_and_quotas(
         content="已完成代码重构",
         engine="muse",
         model="muse-spark-1.3",
-        exit_id="home_proxy",
+        exit_id="residential",
         status="done",
     )
     db.update_message(
@@ -379,7 +378,6 @@ def test_muse_multi_account_lifecycle_key_archive_and_quotas(
         return _FakeProc(returncode=1)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_subprocess_exec)
-    monkeypatch.setattr(usage_core.QuotaInspector, '_engine_installed', staticmethod(lambda engine: True))
     app = build_api_app(db, runner.exit_router, runner)
 
     async def _scenario() -> None:
@@ -416,7 +414,7 @@ def test_muse_multi_account_lifecycle_key_archive_and_quotas(
             assert r_sw.json()["active"] == acct2
 
             # 4) POST /api/providers/muse-key 写入密钥
-            secret_key = 'sk-' + 'muse-fixture-account2-9911'
+            secret_key = "sk-REDACTED"
             r_save = await client.post(
                 "/api/providers/muse-key",
                 json={"account": acct2, "api_key": secret_key},

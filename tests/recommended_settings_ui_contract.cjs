@@ -68,10 +68,13 @@ assert.match(state, /browser_notify:\s*initPrefs\.browser_notify\s*===\s*true/);
 assert.match(state, /client_update_channel:\s*initPrefs\.client_update_channel\s*===\s*'beta'\s*\?\s*'beta'\s*:\s*'stable'/);
 assert.match(state, /default_relay_handoff_mode:[\s\S]*?'none',\s*'links',\s*'summary'/);
 
-const recCss = css.slice(css.indexOf('.onboarding-entry {'));
+const recCssStart = css.indexOf('.onboarding-entry {');
+const recCssEnd = css.indexOf('.client-update-modal {', recCssStart);
+const recCss = css.slice(recCssStart, recCssEnd === -1 ? undefined : recCssEnd);
 assert.match(recCss, /width:\s*min\(820px,\s*100%\)/);
 assert.match(recCss, /height:\s*100dvh/);
-assert.match(recCss, /env\(safe-area-inset-bottom\)/);
+assert.match(css, /--safe-bottom:\s*env\(safe-area-inset-bottom(?:,\s*0px)?\)/);
+assert.match(recCss, /var\(--safe-bottom\)/);
 assert.match(recCss, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
 assert.match(recCss, /tabular-nums/);
 assert.match(recCss, /prefers-reduced-motion:\s*reduce/);
@@ -106,10 +109,33 @@ assert.equal(presets.speed.values.delegate_max_parallel, 4);
 assert.equal(presets.unattended.values.subagent_step_timeout, 300);
 assert.equal(presets.unattended.values.default_subagent_timeout, 1800);
 assert.equal(presets.unattended.values.delegate_review_rounds, 3);
+assert.equal(presets.unattended.values.delegate_max_parallel, 2);
 for (const [key, min, max] of [['subagent_step_timeout', 60, 600], ['default_subagent_timeout', 180, 1800], ['long_task_threshold_min', 5, 240], ['question_timeout_min', 0, 120]]) {
   const field = fields.find(item => item.key === key);
   assert.equal(field.min, min);
   assert.equal(field.max, max);
+}
+
+const parallelField = fields.find(item => item.key === 'delegate_max_parallel');
+assert.deepEqual(plain(parallelField.choices), [[1, '1'], [2, '2'], [4, '4'], [6, '6'], [8, '8']]);
+vm.runInContext(`${block(recommended, 'function recommendedFormatValue(')}\n${block(recommended, 'function recommendedRow(')}\nthis.renderApi={recommendedFormatValue,recommendedRow};`, pure);
+const { recommendedFormatValue, recommendedRow } = pure.renderApi;
+for (const value of [6, 8]) {
+  assert.equal(recommendedFormatValue(parallelField, value), String(value));
+  const renderContext = vm.createContext({
+    recommendedFormatValue,
+    recommendedDiff: () => [{ key: 'delegate_max_parallel', current: 2, target: value, changed: true, optimal: false }],
+    recommendedDraft: { delegate_max_parallel: value },
+    recommendedBusy: false,
+    recommendedError: '',
+    escapeHtml: value => String(value),
+  });
+  vm.runInContext(block(recommended, 'function recommendedRow('), renderContext);
+  const html = renderContext.recommendedRow(parallelField);
+  assert.ok(html.includes(`aria-label="当前值 2，目标值 ${value}"`));
+  for (const [id] of parallelField.choices) {
+    assert.ok(html.includes(`data-rec-value="${id}" aria-pressed="${id === value}"`));
+  }
 }
 
 vm.runInContext(`\n${block(recommended, 'function serializeRecommendedSnapshot(')}\n${block(recommended, 'function recommendedRestoreDiff(')}\nthis.snapshotApi={serializeRecommendedSnapshot,recommendedRestoreDiff};`, pure);
@@ -126,6 +152,12 @@ assert.equal(diff.patch.delegate_max_parallel, 4);
 for (const key of ['browser_notify', 'client_update_channel', 'later_key']) assert.ok(diff.remove_keys.includes(key), `restore must remove ${key}`);
 assert.equal(new Set(diff.remove_keys).size, diff.remove_keys.length);
 assert.deepEqual(plain(recommendedRestoreDiff(null)), { patch: {}, remove_keys: [] });
+for (const value of [6, 8]) {
+  const parallelSnapshot = JSON.parse(serializeRecommendedSnapshot({ delegate_max_parallel: value }, {}));
+  assert.deepEqual(plain(parallelSnapshot.ui_prefs.delegate_max_parallel), { existed: true, value });
+  const parallelDiff = recommendedRestoreDiff(parallelSnapshot, { delegate_max_parallel: value === 6 ? 8 : 6 });
+  assert.equal(parallelDiff.patch.delegate_max_parallel, value);
+}
 
 // Range validator accepts every preset and rejects non-integers / out-of-range values.
 const validation = vm.createContext({ recommendedFields: fields, recommendedActiveFields: () => fields, recommendedDraft: {} });
@@ -160,6 +192,46 @@ validation.recommendedDraft = { ...presets.balanced.values, browser_notify: fals
 assert.doesNotThrow(() => validation.recommendedValidate());
 validation.recommendedDraft = { ...presets.balanced.values, browser_notify: false, subagent_step_timeout: 180.5 };
 assert.throws(() => validation.recommendedValidate(), /整数/);
+for (const value of [1, 2, 4, 6, 8]) {
+  validation.recommendedDraft = { ...presets.balanced.values, browser_notify: false, delegate_max_parallel: value };
+  assert.doesNotThrow(() => validation.recommendedValidate());
+}
+for (const value of [0, 3, 5, 7, 9]) {
+  validation.recommendedDraft = { ...presets.balanced.values, browser_notify: false, delegate_max_parallel: value };
+  assert.throws(() => validation.recommendedValidate(), /并发上限选项无效/);
+}
+
+async function testParallelApply() {
+  const applySource = block(recommended, 'async function applyOnboardingGuide(');
+  for (const value of [6, 8]) {
+    const patches = [], snapshots = [];
+    const context = {
+      $: () => ({}),
+      recommendedBusy: false,
+      recommendedError: '',
+      recommendedDraft: { ...presets.balanced.values, browser_notify: false, delegate_max_parallel: value },
+      recommendedCurrent: { delegate_max_parallel: 2, browser_notify: false },
+      recommendedActiveFields: () => [parallelField],
+      recommendedDiff: () => [{ key: 'delegate_max_parallel', changed: true }],
+      recommendedSnapshot: () => ({ version: 2, ui_prefs: { delegate_max_parallel: { existed: true, value: 2 } } }),
+      RECOMMENDED_SNAPSHOT_KEY: 'test-recommended-snapshot',
+      localStorage: { setItem(key, raw) { snapshots.push({ key, value: JSON.parse(raw) }); } },
+      renderRecommendedBody() {},
+      titleSummarySelection: () => ({ engine: 'test', model: 'test' }),
+      isHeavyTitleModel: () => false,
+      state: { uiPrefs: {}, pushConfig: {} },
+      async saveUiPrefsNow(patch) { patches.push(patch); return { ok: true }; },
+      closeOnboardingGuide() {},
+      showRecommendedUndo() {},
+    };
+    const vmContext = vm.createContext(context);
+    vm.runInContext(`${block(recommended, 'function recommendedValidate(')}\n${applySource}`, vmContext);
+    await context.applyOnboardingGuide();
+    assert.deepEqual(plain(patches), [{ delegate_max_parallel: value }]);
+    assert.equal(snapshots.length, 1);
+    assert.equal(snapshots[0].key, 'test-recommended-snapshot');
+  }
+}
 
 // saveUiPrefsNow must send explicit false, map remove_keys to null, await JSON, and report failures.
 async function testImmediateSave() {
@@ -200,10 +272,12 @@ async function testImmediateSave() {
 }
 
 (async () => {
+  await testParallelApply();
   await testImmediateSave();
   console.log('PASS recommended_settings_ui_contract');
   console.log('  syntax: 2/2');
   console.log('  presets: 3/3; fields: 17/17');
+  console.log('  delegate_max_parallel 6/8: choices + render + validate + apply + snapshot PASS');
   console.log('  snapshot + restore diff: PASS');
   console.log('  range validation + explicit false + failure propagation: PASS');
 })().catch(error => { console.error(error); process.exitCode = 1; });

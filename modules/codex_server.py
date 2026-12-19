@@ -9,7 +9,13 @@ from dataclasses import dataclass
 
 from .attachments import image_paths
 from . import cli_platform
-from .acp_runtime import IdlePool, TITLE_CONNECTIONS, terminate_process_group
+from . import config as hub_config
+from .acp_runtime import (
+    IdlePool, POOL_COORDINATOR, PoolAdapterSpec, PoolCapacityError, TITLE_CONNECTIONS,
+    _record_conn_turn_token, _run_with_stop, hash_pool_key, prewarm_with_spec,
+    register_connection_pid, register_pool_adapter, terminate_process_group,
+    unregister_connection_pid,
+)
 from .interactive_questions import (
     build_codex_elicitation_result, build_codex_user_input_result,
     normalize_codex_elicitation, normalize_codex_user_input,
@@ -18,7 +24,7 @@ from .turn_control import TURN_CTX_FILE_ENV, TurnContextFile, instruction_text
 
 # 每个 (binary, workspace, 环境指纹) 分组最多保留的空闲进程数与空闲回收秒数。
 _POOL_MAX_IDLE = 3
-_POOL_IDLE_SECONDS = 180.0
+_POOL_IDLE_SECONDS = hub_config.CLI_POOL_IDLE_SECONDS
 # 参与环境指纹的键：换账号、换 HOME 或换代理出口时必须拆成不同分组，避免串号。
 _POOL_ENV_KEYS = (
     'HOME', 'CODEX_HOME', 'TAILAI_ENGINE_ACCOUNTS', 'TAILAI_GATEWAY_REV', 'TAILAI_DEFAULT_SUBAGENT_ACCOUNT',
@@ -43,12 +49,18 @@ class _CodexConnection:
         self.allow_interactive_requests = False
         self._closed = False
         self.thread_id = ''
+        self.active_turn_id = ''
+        self.used_turn_tokens: set[str] = set()
+        self._reusable_override = None
+        self._stop_reusable = False
         self._title_echo = {}
         self._title_requests = set()
+        register_connection_pid(self, getattr(proc, 'pid', None))
         TITLE_CONNECTIONS.register(self)
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
     def refresh_turn_context(self, env):
+        _record_conn_turn_token(self, env)
         if self.turn_ctx is not None:
             self.turn_ctx.write_from_env(env)
 
@@ -109,7 +121,26 @@ class _CodexConnection:
 
     @property
     def reusable(self):
+        if self._reusable_override is not None:
+            return bool(self._reusable_override) and self.alive and not self._closed and self.proc.returncode is None
         return self.alive and not self._closed and self.proc.returncode is None
+
+    @reusable.setter
+    def reusable(self, value):
+        if not value:
+            self._reusable_override = False
+        elif self.alive and not self._closed and self.proc.returncode is None:
+            self._reusable_override = True
+        else:
+            self._reusable_override = False
+
+    def cancel(self):
+        """协议内取消当前 turn；供 S5 停止流程优先触发。"""
+        if self.thread_id and self.active_turn_id:
+            try:
+                self.request('turn/interrupt', dict(threadId=self.thread_id, turnId=self.active_turn_id))
+            except (OSError, ValueError, RuntimeError):
+                pass
 
     def mark_ended(self):
         """供公共连接池结束连接时同步摘除标题注册，实际回收仍由 aclose 完成。"""
@@ -121,6 +152,7 @@ class _CodexConnection:
         if self._closed:
             return
         self._closed = True
+        unregister_connection_pid(self)
         _ACTIVE_CONNECTIONS.discard(self)
         TITLE_CONNECTIONS.unregister(self)
         try:
@@ -147,6 +179,8 @@ _CODEX_MODEL_CACHE: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
 _CODEX_MODEL_CACHE_TTL = 300.0
 # Codex 0.175 实测对 ultra 会静默压档（压成 xhigh 或 medium），仅向前端放行可靠透传的档位。
 _CODEX_EFFORT_ORDER = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+# 真实连接按对象身份哈希；不可哈希的测试替身用 id 计数，且 strongref 防止 id 复用。
+_UNHASHABLE_BORROWED: dict[int, object] = {}
 
 
 def parse_codex_model_list(rows) -> list[dict]:
@@ -210,12 +244,10 @@ async def discover_codex_models(binary: str, env: dict, preexec, workspace: str,
     return [dict(item, **({'efforts': list(item['efforts'])} if 'efforts' in item else {})) for item in cached[1]] if cached else []
 
 
-def _pool_key(binary, workspace, env):
-    fingerprint = json.dumps(
-        {key: str(env.get(key, '')) for key in _POOL_ENV_KEYS},
-        sort_keys=True, ensure_ascii=False,
-    )
-    return (str(binary), str(workspace), fingerprint)
+def _pool_key(binary, workspace, env, permission='auto'):
+    """S4：池键只保留包含权限模式的 SHA-256 哈希，不保存代理 URL 或 env 明文。"""
+    fingerprint = {key: str(env.get(key, '')) for key in _POOL_ENV_KEYS}
+    return hash_pool_key(str(binary), str(workspace), str(permission or 'auto'), fingerprint)
 
 
 async def _spawn(binary, env, preexec, workspace):
@@ -237,6 +269,7 @@ async def _open_fresh(binary, env, preexec, workspace):
         spawn_env = {**env, TURN_CTX_FILE_ENV: str(turn_ctx.path)}
         proc = await _spawn(binary, spawn_env, preexec, workspace)
         conn = _CodexConnection(proc, turn_ctx)
+        _record_conn_turn_token(conn, env)
     except BaseException:
         turn_ctx.close()
         raise
@@ -248,17 +281,81 @@ async def _open_fresh(binary, env, preexec, workspace):
     return conn
 
 
+async def _open_tracked(binary, env, preexec, workspace):
+    """新建运行连接：启动期间占 starting，打开后转为 borrowed 计入全局容量。"""
+    token = await POOL_COORDINATOR.reserve_starting(kind='run')
+    try:
+        conn = await _open_fresh(binary, env, preexec, workspace)
+    finally:
+        POOL_COORDINATOR.release_starting(token)
+    try:
+        _track_borrowed(conn)
+    except BaseException:
+        try:
+            await conn.aclose()
+        except Exception:
+            pass
+        raise
+    return conn
+
+
 async def _pool_take(key, binary, env, preexec, workspace):
-    """优先借用同事件循环、仍存活的已 initialize 连接；否则新建一条。"""
+    """优先借用同事件循环、仍存活的已 initialize 连接；否则计入容量限制新建。"""
     conn = await _POOL.take(key)
     if conn is not None:
         return conn
-    return await _open_fresh(binary, env, preexec, workspace)
+    return await _open_tracked(binary, env, preexec, workspace)
+
+
+def _is_hashable(value):
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+def _track_borrowed(conn):
+    if _is_hashable(conn):
+        _POOL.track_borrowed(conn)
+        return
+    key = id(conn)
+    _UNHASHABLE_BORROWED[key] = conn
+    try:
+        _POOL.track_borrowed(key)
+    except BaseException:
+        _UNHASHABLE_BORROWED.pop(key, None)
+        raise
+
+
+def _release_borrowed(conn):
+    """IdlePool 是 borrowed 计数的所有者；对应公共池的 untrack_borrowed 契约。"""
+    if _is_hashable(conn):
+        _POOL.untrack_borrowed(conn)
+        return
+    key = id(conn)
+    if _UNHASHABLE_BORROWED.get(key) is conn:
+        _UNHASHABLE_BORROWED.pop(key, None)
+        _POOL.untrack_borrowed(key)
+
+
+async def _close_borrowed(conn):
+    try:
+        await conn.aclose()
+    finally:
+        _release_borrowed(conn)
 
 
 async def _pool_put(key, conn):
     """归还健康连接；已断开或被外部信号杀死的连接直接销毁，不再入池。"""
-    await _POOL.put(key, conn)
+    if not _is_hashable(conn):
+        # 空闲池以连接对象为键；不可哈希替身只参与运行计数，不参与复用。
+        await _close_borrowed(conn)
+        return
+    try:
+        await _POOL.put(key, conn)
+    finally:
+        _release_borrowed(conn)
 
 
 async def close_codex_pool():
@@ -268,12 +365,12 @@ async def close_codex_pool():
 
 @asynccontextmanager
 async def _connection(binary, env, preexec, workspace, register):
-    conn = await _open_fresh(binary, env, preexec, workspace)
+    conn = await _open_tracked(binary, env, preexec, workspace)
     try:
         register(conn.proc)
         yield conn
     finally:
-        await conn.aclose()
+        await _close_borrowed(conn)
 
 
 def compact_text(data):
@@ -526,7 +623,7 @@ async def sync_title_to_codex_async(db, thread_id, title):
 
 async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, effort, permission,
                            resume, attachments, control, acc, progress, register, native_slash: bool = False,
-                           reuse_pool: bool = False, system_rules='', on_title=None):
+                           reuse_pool: bool = False, system_rules='', on_title=None, stop_event=None):
     """执行一轮原生 app-server 会话；reuse_pool=True 时优先复用温热连接。"""
     turn = None
 
@@ -587,6 +684,7 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
                 turn_prompt = f'<workspace-rules>\n{system_rules}\n</workspace-rules>\n\n' + turn_prompt
             thread = acc.session_id = reply['thread']['id']
             conn.thread_id = thread
+            conn.active_turn_id = ''
             args = dict(threadId=thread, input=inputs(turn_prompt, attachments))
             if effort:
                 args['effort'] = effort
@@ -599,6 +697,7 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
             else:
                 reply = await conn.handshake('turn/start', args, early)
             turn = reply['turn']['id']
+            conn.active_turn_id = str(turn or '')
             control.send_native = steer
             control.flush_native()
         except (RuntimeError, OSError, ValueError, TimeoutError, KeyError) as exc:
@@ -688,8 +787,13 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
                     result = p['turn']
                     return acc, (0 if result['status'] == 'completed' else 1), str((result.get('error') or {}).get('message') or '')
                 if method == 'item/agentMessage/delta':
+                    if p.get('delta'):
+                        # commentary / final_answer 首个可见分片立即计入首字，不等最终正文。
+                        acc.mark_first_visible()
                     changed = texts.update(key, None, p['delta'], append=True)
                 elif method in ('item/reasoning/summaryTextDelta', 'item/reasoning/textDelta'):
+                    if p.get('delta'):
+                        acc.mark_first_visible()
                     changed = texts.update(key, 'reasoning', p['delta'], append=True)
                 elif method in ('item/started', 'item/completed'):
                     kind = i['type']
@@ -697,11 +801,17 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
                         record_compaction(i, method == 'item/completed')
                         continue
                     if kind == 'agentMessage':
+                        if i.get('text'):
+                            acc.mark_first_visible()
                         changed = texts.update(key, i.get('phase'), i.get('text'))
                     elif kind == 'exitedReviewMode':
+                        if i.get('review'):
+                            acc.mark_first_visible()
                         changed = texts.update(key, 'final_answer', i.get('review'))
                     elif kind == 'reasoning':
                         text = '\n'.join(i.get('summary') or i.get('content') or [])
+                        if text:
+                            acc.mark_first_visible()
                         changed = texts.update(key, 'reasoning', text)
                     elif kind == 'userMessage':
                         continue
@@ -747,53 +857,76 @@ async def run_codex_server(*, binary, env, preexec, workspace, prompt, model, ef
 
     if not reuse_pool:
         try:
-            conn = await _open_fresh(binary, env, preexec, workspace)
+            conn = await _open_tracked(binary, env, preexec, workspace)
         except (RuntimeError, OSError, ValueError, TimeoutError, KeyError) as exc:
             return acc, 1, str(exc) or 'App Server 握手超时'
         try:
             register(conn.proc)
-            return await session(conn)
+            return await _run_with_stop(conn, lambda: session(conn), stop_event)
         except _SetupFailed as exc:
             return acc, 1, str(exc) or 'App Server 握手超时'
         finally:
-            cleanup()
-            await conn.aclose()
+            try:
+                cleanup()
+            finally:
+                await _close_borrowed(conn)
 
-    key = _pool_key(binary, workspace, env)
+    key = _pool_key(binary, workspace, env, permission)
     for attempt in (0, 1):
+        return_to_pool = False
         try:
             conn = await (_pool_take(key, binary, env, preexec, workspace) if attempt == 0
-                          else _open_fresh(binary, env, preexec, workspace))
+                          else _open_tracked(binary, env, preexec, workspace))
+        except PoolCapacityError as exc:
+            return acc, 1, str(exc) or '常驻进程已达上限'
         except (RuntimeError, OSError, ValueError, TimeoutError, KeyError) as exc:
             if attempt == 0:
                 continue
             return acc, 1, str(exc) or 'App Server 握手超时'
         # 本轮运行期间仍注册进程，停止操作可正常杀掉并自动从池中剔除。
         try:
-            register(conn.proc)
             try:
-                conn.refresh_turn_context(env)
-            except OSError as exc:
-                raise _SetupFailed(str(exc)) from exc
-            result = await session(conn)
-        except _SetupFailed as exc:
-            cleanup()
-            await conn.aclose()
-            if attempt == 0:
-                continue
-            return acc, 1, str(exc) or 'App Server 握手超时'
-        except BaseException:
-            cleanup()
-            await conn.aclose()
-            raise
-        cleanup()
-        # 归还温热连接前封口本轮上下文，标记失败不得影响连接复用。
-        turn_ctx = getattr(conn, 'turn_ctx', None)
-        if turn_ctx is not None:
+                register(conn.proc)
+                try:
+                    conn.refresh_turn_context(env)
+                except OSError as exc:
+                    raise _SetupFailed(str(exc)) from exc
+                result = await _run_with_stop(conn, lambda: session(conn), stop_event)
+                return_to_pool = True
+            except _SetupFailed as exc:
+                if attempt == 0:
+                    continue
+                return acc, 1, str(exc) or 'App Server 握手超时'
+        finally:
             try:
-                turn_ctx.mark_ended()
-            except Exception:
-                pass
-        await _pool_put(key, conn)
+                cleanup()
+            finally:
+                if return_to_pool:
+                    # 归还温热连接前封口本轮上下文，标记失败不得影响连接复用。
+                    turn_ctx = getattr(conn, 'turn_ctx', None)
+                    if turn_ctx is not None:
+                        try:
+                            turn_ctx.mark_ended()
+                        except Exception:
+                            pass
+                    await _pool_put(key, conn)
+                else:
+                    await _close_borrowed(conn)
         return result
     return acc, 1, 'App Server 握手超时'
+
+
+async def prewarm_codex_server(*, binary, env, preexec, workspace, permission='auto') -> dict:
+    """S3：按真实运行完全相同的池键预热一条 Codex 常驻连接。"""
+    key = _pool_key(binary, workspace, env, permission)
+
+    async def spawn_and_init():
+        return await _open_fresh(binary, env, preexec, workspace)
+
+    return await prewarm_with_spec(pool=_POOL, key=key, spawn_and_init_fn=spawn_and_init)
+
+
+register_pool_adapter(PoolAdapterSpec(
+    adapter_id='app-server', engines=('codex',), run_fn=run_codex_server,
+    prewarm_fn=prewarm_codex_server, close_fn=close_codex_pool, supports_pool=True,
+))

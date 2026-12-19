@@ -20,6 +20,9 @@ def lock_env(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(('TAILAI_PARENT_', 'TAILAI_SUBAGENT_', 'TAILAI_DEFAULT_SUBAGENT', 'TAILAI_DELEGATE_')):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv('TAILAI_THREAD_ID', raising=False)
+    monkeypatch.delenv('TAILAI_MESSAGE_ID', raising=False)
+    monkeypatch.delenv('HUB_ACCESS_MODE', raising=False)
     workspace = tmp_path / 'work'
     workspace.mkdir()
     with closing(HubDatabase(tmp_path / 'data' / 'hub.db')) as db:
@@ -58,6 +61,8 @@ def test_lock_metadata_and_conflict_summary(lock_env):
         assert conflict['thread_id'] == 'thread-1'
         assert conflict['holder_kind'] == 'main_turn'
         assert conflict['title'] == title
+        assert conflict['thread_title'] == title and conflict['subagent_index'] is None
+        assert snapshot.format_lock_holder_label(conflict) == f'会话「{title[:24]}」'
         assert snapshot.format_lock_conflict_summary([conflict]) == (
             f'会话「{title[:24]}」', 'src/a')
 
@@ -182,9 +187,59 @@ def test_other_thread_main_turn_lock_queues_with_title(lock_env, monkeypatch):
             on_progress=events.append, lock_wait_sec=0))
     assert not result['ok'] and '等待工作区写锁超时' in result['error']
     assert '会话「标题」' in result['error']
-    assert any(event.get('status') == 'queued' and '会话「标题」' in event['routing_reason']
-               for event in events)
+    queued = [event for event in events if event.get('status') == 'queued']
+    assert queued and queued[0]['type'] == 'subagent_queue_waiting'
+    assert queued[0]['routing_reason'].endswith('排队等锁：等待 会话「标题」 释放')
+    assert '（' not in queued[0]['routing_reason'] and 'src/a' not in queued[0]['routing_reason']
+    assert queued[0]['lock_wait']['summary'] == '会话「标题」'
+    assert queued[0]['lock_wait']['holders'][0]['label'] == '会话「标题」'
     assert not spawn_times
+
+
+def test_subagent_queue_enriches_legacy_holder_and_writes_own_metadata(lock_env):
+    workspace, db = lock_env
+    owner_thread = db.create_thread(title='宿主对话')['id']
+    owner_message = db.add_message(owner_thread, 'assistant')['id']
+    for sibling_id in ('sa_01', 'sa_02', 'sa_holder'):
+        db.create_subagent_run(sibling_id, thread_id=owner_thread, message_id=owner_message,
+                               workspace_dir=str(workspace), task='持锁任务')
+    waiter_thread = db.create_thread(title='等待对话')['id']
+    waiter_message = db.add_message(waiter_thread, 'assistant')['id']
+    db.create_subagent_run('sa_wait_1', thread_id=waiter_thread, message_id=waiter_message,
+                           workspace_dir=str(workspace), task='兄弟任务')
+    db.create_subagent_run('sa_waiter', thread_id=waiter_thread, message_id=waiter_message,
+                           workspace_dir=str(workspace), task='等待任务')
+    locks = snapshot.default_storage_root('subagent_locks', db, workspace)
+    notices = []
+    stack = ExitStack()
+    with snapshot.acquire_workspace_write_lock(
+            str(workspace), 'sa_holder', locks, allowed_paths=['src'], title='过时标题'):
+        # 模拟旧版本只写 title、没有 thread_title 的锁文件。
+        lock_dir = snapshot._lock_dir(str(workspace), locks)
+        active, = [path for path in lock_dir.glob('*.lock') if path.name != '.coord.lock']
+        meta = json.loads(active.read_text(encoding='utf-8'))
+        meta.pop('thread_title', None)
+        active.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+        with pytest.raises(ValueError, match='等待工作区写锁超时'):
+            asyncio.run(harness._queue_workspace_write_lock(
+                stack, str(workspace), 'sa_waiter', locks, ['src/a'], 30, None,
+                lambda *args: notices.append(args), lock_wait_sec=0, db=db,
+                thread_id=waiter_thread))
+    assert notices
+    holders, overlaps, lock_wait = notices[0]
+    assert holders == '「宿主对话」子代理3' and overlaps == 'src/a'
+    assert lock_wait['summary'] == holders
+    assert lock_wait['holders'][0]['thread_title'] == '宿主对话'
+    assert lock_wait['holders'][0]['subagent_index'] == 3
+    assert lock_wait['holders'][0]['overlap_paths'] == ['src/a']
+
+    asyncio.run(harness._queue_workspace_write_lock(
+        stack, str(workspace), 'sa_waiter', locks, ['src/a'], 30, None,
+        lambda *_: None, lock_wait_sec=0, db=db, thread_id=waiter_thread))
+    own_lock, = snapshot.inspect_workspace_lock_conflicts(str(workspace), locks, target_paths=['src/a'])
+    assert own_lock['run_id'] == 'sa_waiter'
+    assert own_lock['thread_title'] == '等待对话' and own_lock['subagent_index'] == 2
+    stack.close()
 
 
 def test_bypass_event_skips_lock_wait_immediately(lock_env):

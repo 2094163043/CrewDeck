@@ -587,7 +587,7 @@ def test_delegate_prompt_template_and_direct_exemption():
                                               default_subagent_effort='high', default_subagent_timeout=900,
                                               subagent_step_timeout=180, subagent_verify_rounds=2,
                                               delegate_direct_max_files=2)
-    assert 'tailai-subagent --cwd "$PWD" --mode auto "<具体任务与验收标准>"' in prefix
+    assert 'crewdeck-subagent --cwd "$PWD" --mode auto "<具体任务与验收标准>"' in prefix
     for flag in ('--harness', '--model', '--effort', '--timeout', 'mechanical'):
         assert flag not in prefix
     assert '单步超时：180 秒，整单上限：900 秒' in prefix
@@ -661,7 +661,8 @@ def test_custom_provider_forwards_verify_and_step_timeout(db, work, monkeypatch)
     assert kw['verify_cmds'] == ['pytest -q'] and kw['acceptance'] == '全绿' and kw['step_timeout_sec'] == 120.0
 
 
-def test_http_send_and_queue_accept_subagent_step_timeout_and_verify_rounds(db, work, monkeypatch):
+@pytest.mark.parametrize('parallel', [4, 6, 8])
+def test_http_send_and_queue_accept_subagent_step_timeout_and_verify_rounds(db, work, monkeypatch, parallel):
     router = LocalExitProxyRouter(port=0)
     runner = cli.ThreadRunManager(db, router)
     monkeypatch.setattr(cli.af, 'maybe_pre_switch_account', AsyncMock(return_value=None))
@@ -689,13 +690,14 @@ def test_http_send_and_queue_accept_subagent_step_timeout_and_verify_rounds(db, 
         subagent_verify_rounds=1,
         default_subagent_timeout=900,
         delegate_review_rounds=2,
-        delegate_max_parallel=4,
+        delegate_max_parallel=parallel,
         subagent_lock_wait_sec=180,
     ))
     assert res_new.status_code == 200, res_new.text
     tid = res_new.json()['thread']['id']
     assert captured[-1]['subagent_step_timeout'] == 240
     assert captured[-1]['subagent_verify_rounds'] == 1
+    assert captured[-1]['delegate_max_parallel'] == parallel
 
     # 2) 已有会话发消息 + 排队模式均正常透传单步超时与验收轮次
     res_existing = client.post(f'/api/threads/{tid}/send', json=dict(

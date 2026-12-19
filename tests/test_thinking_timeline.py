@@ -595,13 +595,13 @@ def hub(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client
     db.close()
 
 
-def test_thread_trace_returns_full_thinking_tools_stage_metrics_and_subagent_runs(hub, monkeypatch):
+def test_thread_trace_returns_full_thinking_tools_and_stage_metrics(hub, monkeypatch):
     trace = dict(
         thinking='完整思考',
         tool_events=[dict(tool_id='tool-1', status='done')],
@@ -622,7 +622,7 @@ def test_thread_trace_returns_full_thinking_tools_stage_metrics_and_subagent_run
     assert 'subagent_runs' not in response.json()
 
 
-def test_thread_trace_preserves_heavy_subagent_runs(hub, monkeypatch):
+def test_thread_trace_slims_heavy_subagent_runs(hub, monkeypatch):
     long_task = '超长子任务' * 200
     run = dict(
         id='run-1',

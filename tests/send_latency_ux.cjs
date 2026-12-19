@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const root = path.join(__dirname, '..');
-const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '30_usage_analytics',
+const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '21_thinking_view', '30_usage_analytics',
   '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',
   '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels',
   '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '90_events_init'];
@@ -16,6 +16,13 @@ const source = "(() => {\n'use strict';\n" + modules
     submitComposer, queueFiles, currentFiles:()=>files, connectThreadWs,
     setEncoder:(fn)=>{encodeFile=fn;}, setRequestId:(fn)=>{newRequestId=fn;}};})();`;
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+class TestFormData {
+  constructor() { this.entries = []; }
+  append(name, value, filename) { this.entries.push({name, value, filename}); }
+  get(name) { return this.entries.find(item => item.name === name)?.value ?? null; }
+  getAll(name) { return this.entries.filter(item => item.name === name).map(item => item.value); }
+}
 
 function element() {
   return {
@@ -33,14 +40,18 @@ function boot(realWs = false, realRenderStream = false) {
     return nodes.get(id);
   };
   const apiFetch = (url, options = {}) => {
-    requests.push({ url, body: options.body ? JSON.parse(options.body) : null });
+    const form = options.body instanceof TestFormData ? options.body : null;
+    requests.push({ url, form, files: form?.getAll('files') || [],
+      body: form ? JSON.parse(form.get('payload')) : options.body ? JSON.parse(options.body) : null });
     return ctx.__apiFetch(url, options);
   };
   const ctx = {
     __apiFetch: async () => { throw new Error('未配置测试响应'); },
     __wrapApiFetch: apiFetch,
     __connections: connections, __toasts: toasts, __requests: requests, __renders: renders,
-    crypto: require('node:crypto'), console, setTimeout, clearTimeout,
+    crypto: require('node:crypto'), console, setTimeout, clearTimeout, queueMicrotask: () => {},
+    FormData: TestFormData,
+    FileReader: class { readAsDataURL() { throw new Error('附件发送不得调用 FileReader 进行 Base64 编码'); } },
     performance: { now: () => 123 }, innerWidth: 1280, innerHeight: 800,
     navigator: {}, window: {getSelection:()=>null}, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
     location: { protocol: 'https:', host: 'example.test' },
@@ -119,22 +130,25 @@ async function testReuseOpenWs() {
   assert.equal(ctx.state.threadWs, ws);
 }
 
-async function testAttachmentPreencode() {
+async function testAttachmentRawFormData() {
   const ctx = boot();
   ctx.state.activeThreadId = 't1'; ctx.state.activeThread = { id: 't1', running: false };
   ctx.state.messages = []; ctx.getElement('promptInput').value = '带图发送';
-  const file = { name: '图.png', type: 'image/png', size: 10 };
+  const file = new File(['hello'], 'note.txt', {type: 'text/plain'});
   let encodeCalls = 0;
-  ctx.setEncoder(file => { encodeCalls++; return Promise.resolve({ name: file.name, data: 'YQ==' }); });
+  ctx.setEncoder(() => { encodeCalls++; throw new Error('附件不得进行 Base64 预编码'); });
   ctx.queueFiles([file]);
   await tick();
-  assert.equal(encodeCalls, 1, '添加附件后立即后台预编码');
+  assert.equal(encodeCalls, 0, '添加附件不得立即后台预编码');
   const response = deferred(); ctx.__apiFetch = () => response.promise;
   const sending = ctx.submitComposer();
   await tick();
   assert.equal(ctx.requests[0].url, '/api/threads/t1/send-with-files');
-  assert.equal(ctx.requests[0].body.attachments[0].data, 'YQ==');
-  assert.equal(encodeCalls, 1, '发送必须复用预编码 Promise，不得二次编码');
+  assert.ok(ctx.requests[0].form instanceof TestFormData, '附件发送必须使用 FormData multipart');
+  assert.equal(ctx.requests[0].body.text, '带图发送');
+  assert.deepEqual(ctx.requests[0].files, [file], 'FormData 必须提交原始 File');
+  assert.equal(ctx.requests[0].body.attachments, undefined, 'payload 不得携带 Base64 附件');
+  assert.equal(encodeCalls, 0, '发送不得调用 Base64 编码');
   response.resolve({ thread: { id: 't1' }, user_message: { id: 1 }, assistant_message: { id: 2, status: 'streaming' } });
   await sending;
 }
@@ -216,8 +230,8 @@ async function testOptimisticSteer(outcome, missReceipt = false, serverFirst = f
 async function testPromptDispatchedCopy() {
   const ctx = boot(), msg = { id: 7, role: 'assistant', status: 'streaming', content: '', thinking: '', tool_events: [] };
   const sm = { current_phase: 'connecting' }, parsed = ctx.extractInlineThink('', '');
-  const connecting = '<i class="thinking-dot"></i>正在连接…';
-  const dispatched = '<i class="thinking-dot"></i>已发送 · 等待模型首字…';
+  const connecting = '<i class="thinking-dot"></i><span class="worklog-sum-text">思考中，已 0 秒</span>';
+  const dispatched = connecting;
   assert.equal(ctx.thinkingSummary(msg, sm, parsed), connecting);
   assert.equal(ctx.thinkingSummary(msg, { ...sm, prompt_dispatched: true }, parsed), dispatched);
   msg._promptDispatched = true;
@@ -233,18 +247,19 @@ async function testEmptyStreamWaitCopy() {
   ctx.state.activeThreadId = 't1';
   const msg = {id:7, role:'assistant', engine:'codex', status:'streaming', content:'', thinking:'', tool_events:[]};
   ctx.state.messages = [msg];
+  const waitCopy = /<div class="pulse-wait" role="status" aria-live="polite" data-thinking-wait="1"><i class="pulse-orb"><\/i><span class="pulse-wait-label">思考中，已 <time class="pulse-wait-sec" data-pulse-wait-sec="1">\d+<\/time> 秒<\/span><\/div>/;
   let html = ctx.renderCard(msg, 0);
-  assert.match(html, /<div class="pulse-wait"><i class="pulse-orb"><\/i>Codex 正在连接… · <time>[^<]+<\/time><\/div>/, '无思考正文的流式卡片应显示连接中');
+  assert.match(html, waitCopy, '无思考正文的流式卡片应显示连接中');
   assert.doesNotMatch(html, /思考\/连接中/, '首字前不得再显示模糊的思考/连接中');
   msg._promptDispatched = true;
   html = ctx.renderCard(msg, 0);
-  assert.match(html, /<div class="pulse-wait"><i class="pulse-orb"><\/i>Codex 已发送 · 等待模型首字… · <time>[^<]+<\/time><\/div>/, '分发后无思考正文的流式卡片应切换为等待模型首字');
-  assert.match(html, /<time>[^<]+<\/time>/, '等待提示必须保留 time 节点供秒表刷新');
+  assert.match(html, waitCopy, '分发后无思考正文的流式卡片应切换为等待模型首字');
+  assert.match(html, /<time class="pulse-wait-sec"[^>]*>[^<]+<\/time>/, '等待提示必须保留 time 节点供秒表刷新');
 }
 
 async function main() {
   await testReuseOpenWs();
-  await testAttachmentPreencode();
+  await testAttachmentRawFormData();
   await testOptimisticQueue('resolve');
   await testOptimisticQueue('reject');
   await testOptimisticSteer('resolve');
@@ -253,6 +268,6 @@ async function main() {
   await testOptimisticSteer('resolve', false, true);
   await testPromptDispatchedCopy();
   await testEmptyStreamWaitCopy();
-  console.log('发送延迟专项通过：OPEN 连接复用与实时字段保留、附件预编码、排队/追加乐观上屏与回滚、等待首字提示及签名刷新、无文本流式卡片连接/已分发切换');
+  console.log('发送延迟专项通过：OPEN 连接复用与实时字段保留、附件 FormData 原始文件且零 Base64 编码、排队/追加乐观上屏与回滚、等待首字提示及签名刷新、无文本流式卡片连接/已分发切换');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

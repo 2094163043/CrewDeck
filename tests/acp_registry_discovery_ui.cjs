@@ -130,7 +130,10 @@ function startServer() {
 async function runBrowser(origin) {
   fs.mkdirSync(shotDir, { recursive: true });
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-registry-ui-'));
-  const bin = process.env.CHROMIUM_BIN || 'chromium';
+  const requestedBin = process.env.CHROMIUM_BIN || 'chromium';
+  // 验收环境可能保留不可访问的 PATH 项；裸命令名优先复用仓库内 Chromium。
+  const repoChromium = path.resolve(__dirname, '../bin/chromium');
+  const bin = requestedBin === 'chromium' && fs.existsSync(repoChromium) ? repoChromium : requestedBin;
   const browser = spawn(bin, [
     '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking',
     '--remote-debugging-pipe', '--window-size=1440,900', '--user-data-dir=' + profile, 'about:blank',

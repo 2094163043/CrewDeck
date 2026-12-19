@@ -10,7 +10,7 @@ function element(tag='div'){
     classList:{add:noop,remove:noop,toggle:noop,contains:()=>false}};
 }
 const ctx=vm.createContext({
-  window:{addEventListener:noop,removeEventListener:noop},navigator:{},localStorage:{getItem:()=>null,setItem:noop,removeItem:noop},
+  window:{},navigator:{},localStorage:{getItem:()=>null,setItem:noop,removeItem:noop},
   crypto:require('node:crypto').webcrypto,console,setTimeout,clearTimeout,
   document:{createElement:element,getElementById:()=>null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener:noop,
     body:element('body'),head:element('head'),documentElement:element('html')}
@@ -56,10 +56,10 @@ assert.match(out,/>查看大图</);
 assert.doesNotMatch(out,/📄|md-file-chip/);
 
 // 4. Windows 盘符图片 → 本机未同步占位胶囊，不请求 /api/local-image
-out=html('![本机](C:/Users/example/e.png)\n\n[本机链接](file:///C:/Users/example/f.png)');
+out=html('![本机](C:/Users/me/e.png)\n\n[本机链接](file:///C:/Users/me/f.png)');  // privacy-audit: ignore
 assert.equal([...out.matchAll(/is-local-win-img/g)].length,2);
-assert.match(out,/data-copy-path="C:\/Users\/example\/e\.png"/);
-assert.match(out,/data-copy-path="C:\/Users\/example\/f\.png"/);
+assert.match(out,/data-copy-path="C:\/Users\/me\/e\.png"/);  // privacy-audit: ignore
+assert.match(out,/data-copy-path="C:\/Users\/me\/f\.png"/);  // privacy-audit: ignore
 assert.match(out,/💻|本机图片/);
 assert.doesNotMatch(out,/🖼/);
 assert.doesNotMatch(out,/api\/local-image/);
@@ -73,7 +73,7 @@ assert.doesNotMatch(out,/📄|<svg|data-file-kind="dir"/);
 assert.doesNotMatch(out,/md-img-card/);
 
 // 5b. 无扩展名目录与常见无扩展名文件名：主引擎和降级引擎使用同一判定契约
-const directoryPath='/workspace/backups/subagent-reap-20261210';
+const directoryPath='/opt/crewdeck/backups/subagent-reap-20261210';
 for(const render of [html,api.fallbackMarkdown]){
   for(const target of [directoryPath,directoryPath+'/']){
     out=render(`[目录](file://${target})`);
@@ -82,7 +82,7 @@ for(const render of [html,api.fallbackMarkdown]){
     assert.doesNotMatch(out,/📄|<svg/);
   }
   out=render(`[带行号目录](file://${directoryPath}#L2)`);
-  assert.match(out,/data-copy-path="\/workspace\/backups\/subagent-reap-20261210:2"/);
+  assert.match(out,/data-copy-path="\/data\/apps\/tail-ai-hub\/backups\/subagent-reap-20261210:2"/);
   assert.match(out,/<small>\s*· L2\s*<\/small>/);
   assert.doesNotMatch(out,/data-file-kind="dir"/);
   for(const name of ['Makefile','Dockerfile','Caddyfile','LICENSE','README','CHANGELOG','Procfile','Vagrantfile','Gemfile','Rakefile','Brewfile','Justfile','Taskfile']){
@@ -126,7 +126,7 @@ assert.equal(previous.stable+previous.tail,html(full,'stream'),'流式 DOM 等�
 assert.match(previous.stable+previous.tail,/data-tex="a &lt; b"/);
 
 // 9. fallbackMarkdown 降级引擎行为一致
-out=api.fallbackMarkdown('![绝对图](/tmp/pic/a.png)\n\n[缩略](file:///tmp/pic/d.png)\n\n[文件](file:///tmp/src/a.c#L2)\n\n![本机](C:/Users/example/e.png)\n\n[邮件](mailto:a.png)');
+out=api.fallbackMarkdown('![绝对图](/tmp/pic/a.png)\n\n[缩略](file:///tmp/pic/d.png)\n\n[文件](file:///tmp/src/a.c#L2)\n\n![本机](C:/Users/me/e.png)\n\n[邮件](mailto:a.png)');  // privacy-audit: ignore
 assert.match(out,/md-img-card/);
 assert.match(out,/md-img-card is-inline-link/);
 assert.match(out,/data-copy-path="\/tmp\/pic\/d\.png"/);
@@ -180,14 +180,14 @@ for(const pattern of [/&amp;w=960/,/&amp;w=480/,/data-hd-src="[^"]*&amp;w=1600"/
 
 // 13. 本机会话仅相对路径透传工作区，绝对路径与流式/降级渲染保持一致
 api.state.activePcSessionId='pc-1';
-api.state.pcSessions=[{id:'pc-1',workspace_dir:'/srv/demo/pc-ws'}];
+api.state.pcSessions=[{id:'pc-1',workspace_dir:'/data/apps/pc-ws'}];
 const pcOptions={};
-assert.equal(api.currentImageWorkspace(pcOptions),'/srv/demo/pc-ws');
+assert.equal(api.currentImageWorkspace(pcOptions),'/data/apps/pc-ws');
 const pcAbsolute=html('![pc](/tmp/h.png)','m0',pcOptions);
 assert.doesNotMatch(pcAbsolute,/thread_id=|workspace=/);
 const pcMarkdown='![pc](/tmp/h.png)\n\n![rel](sub/pic.png)';
 const pcFull=html(pcMarkdown,'pc-stream',pcOptions);
-assert.match(pcFull,/workspace=%2Fsrv%2Fdemo%2Fpc-ws/);
+assert.match(pcFull,/workspace=%2Fdata%2Fapps%2Fpc-ws/);
 let pcPrev=null,pcText='';
 for(const chunk of ['![pc](/tmp/h.png)\n\n','![rel](sub/pic.png)']){
   pcText+=chunk;
@@ -261,11 +261,11 @@ relativePrev=api.streamParts(relativeMixed,'relative-mixed',relativePrev);
 assert.equal(relativePrev.stable+relativePrev.tail,relativeCloud,'相对路径图文混排流式逐字节等价');
 assert.equal(normalize(api.fallbackMarkdown(relativeMixed,'relative-mixed')),normalize(relativeCloud),'相对路径图文混排降级渲染严格等价');
 api.state.activePcSessionId='pc-1';
-api.state.pcSessions=[{id:'pc-1',workspace_dir:'/srv/demo/pc-ws'}];
+api.state.pcSessions=[{id:'pc-1',workspace_dir:'/data/apps/pc-ws'}];
 const relativePc=html(relativeMixed,'relative-pc',{});
 const relativePcStack=relativePc.match(/<span class="md-img-stack">([\s\S]*)<\/span><\/p>\s*$/);
 assert.ok(relativePcStack);
-assert.match(relativePcStack[1],/<img src="[^"]*path=sub%2Fmix\.png&amp;workspace=%2Fsrv%2Fdemo%2Fpc-ws(?:&amp;w=\d+)?"/);
+assert.match(relativePcStack[1],/<img src="[^"]*path=sub%2Fmix\.png&amp;workspace=%2Fdata%2Fapps%2Fpc-ws(?:&amp;w=\d+)?"/);
 let relativePcPrev=null;
 for(const chunk of ['文字 ![混排','相对](sub/mix.png)']){
   const parts=api.streamParts((relativePcPrev?.text||'')+chunk,'relative-pc',relativePcPrev);

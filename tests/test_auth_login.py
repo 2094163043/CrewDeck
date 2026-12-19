@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import os
@@ -10,12 +11,13 @@ import sys
 from pathlib import Path
 
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from modules import auth_core, config as hub_config
 from modules.cli_runners import ThreadRunManager
 from modules.db import HubDatabase
-from modules.edge_router import create_router
+from modules.event_connectors import EventTriggerManager
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
 from modules.pc_bridge import PCBridgeManager
@@ -29,6 +31,8 @@ def _make_app(tmp_path: Path, *, monkeypatch: pytest.MonkeyPatch, env: dict[str,
         "HUB_AUTH_USERNAME",
         "HUB_AUTH_PASSWORD",
         "HUB_AUTH_PASSWORD_HASH",
+        "HUB_TRUST_ADMIN_NODE_HEADER",
+        "HUB_ADMIN_NODE_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
     for k, v in (env or {}).items():
@@ -42,7 +46,7 @@ def _make_app(tmp_path: Path, *, monkeypatch: pytest.MonkeyPatch, env: dict[str,
 
 
 def test_pbkdf2_hash_verify_and_legacy_sha256_compat():
-    hashed = auth_core.hash_password("S3curePass!99", iterations=20_000)
+    hashed = auth_core.hash_password("S3curePass!99", iterations=210_000)
     assert auth_core.is_pbkdf2_hash(hashed)
     ok, upgrade = auth_core.verify_password("S3curePass!99", hashed)
     assert ok is True and upgrade is False
@@ -217,7 +221,7 @@ def test_rate_limit_and_legacy_sha256_auto_upgrade(tmp_path, monkeypatch):
     app.state.auth.limiter = auth_core.LoginRateLimiter(window_seconds=120, max_attempts=3)
 
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
-        h = {"Origin": "http://127.0.0.1", "X-Real-IP": "100." + "64.0.9"}
+        h = {"Origin": "http://127.0.0.1", "X-Real-IP": "100.64.0.9"}  # privacy-audit: ignore
         assert client.post("/api/auth/login", json={"username": "admin", "password": "bad1"}, headers=h).status_code == 403
         assert client.post("/api/auth/login", json={"username": "admin", "password": "bad2"}, headers=h).status_code == 403
         r3 = client.post("/api/auth/login", json={"username": "admin", "password": "bad3"}, headers=h)
@@ -225,7 +229,7 @@ def test_rate_limit_and_legacy_sha256_auto_upgrade(tmp_path, monkeypatch):
         assert int(r3.headers.get("Retry-After", "0")) > 0
 
         # 换一个 IP 用旧版 /api/auth/unlock 仅传 passcode 仍可登录，并自动平滑升级为 PBKDF2 散列。
-        h2 = {"Origin": "http://127.0.0.1", "X-Real-IP": "100." + "64.0.10"}
+        h2 = {"Origin": "http://127.0.0.1", "X-Real-IP": "100.64.0.10"}  # privacy-audit: ignore
         r_up = client.post("/api/auth/unlock", json={"passcode": "legacy9999"}, headers=h2)
         assert r_up.status_code == 200
         assert auth_core.is_pbkdf2_hash(db.get_setting("access_pass_hash"))
@@ -253,10 +257,207 @@ def test_cli_reset_password_invalidates_old_cookie(tmp_path):
     assert int(db.get_setting("access_auth_version")) >= 2
 
 
-def test_edge_router_respects_access_mode_and_keeps_internal_local(monkeypatch):
-    router = create_router()
+def _make_password_app(tmp_path, monkeypatch):
+    return _make_app(
+        tmp_path,
+        monkeypatch=monkeypatch,
+        env={
+            "HUB_ACCESS_MODE": "password",
+            "HUB_AUTH_USERNAME": "admin",
+            "HUB_AUTH_PASSWORD": "S3cureInitialPass!99",
+        },
+    )
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+def test_admin_node_header_trust_opt_in_and_token_precedence(monkeypatch, value):
+    monkeypatch.delenv("HUB_ADMIN_NODE_TOKEN", raising=False)
+    monkeypatch.setenv("HUB_TRUST_ADMIN_NODE_HEADER", value)
+    assert hub_config.is_admin_node_header_trusted() is True
+    assert hub_config.is_trusted_admin_node_request(
+        "127.0.0.1", {"X-TailAI-Admin-Node": "1"}
+    ) is True
+    assert hub_config.is_trusted_admin_node_request(
+        "::1", [(b"x-tailai-admin-node", b"1")]
+    ) is True
+    assert hub_config.is_trusted_admin_node_request(
+        "127.0.0.1", {"X-TailAI-Admin-Node": " 1"}
+    ) is False
+    assert hub_config.is_trusted_admin_node_request(
+        "203.0.113.8", {"X-TailAI-Admin-Node": "1"}
+    ) is False
+
+    monkeypatch.setenv("HUB_ADMIN_NODE_TOKEN", "  node-secret  ")
+    assert hub_config.get_admin_node_token() == "node-secret"
+    assert hub_config.is_trusted_admin_node_request(
+        "127.0.0.1", {"X-TailAI-Admin-Node": "1", "X-TailAI-Admin-Node-Token": "wrong"}
+    ) is False
+    assert hub_config.is_trusted_admin_node_request(
+        "127.0.0.1",
+        {"x-tailai-admin-node": "1", "x-tailai-admin-node-token": "node-secret"},
+    ) is True
+
+
+def test_admin_node_default_fail_closed_and_password_http_bypass(tmp_path, monkeypatch):
+    app, _ = _make_password_app(tmp_path, monkeypatch)
+    admin_headers = {"X-TailAI-Admin-Node": "1"}
+    with TestClient(app, base_url="http://testserver", client=("127.0.0.1", 50000)) as client:
+        status = client.get("/api/auth/status", headers=admin_headers)
+        assert status.status_code == 200
+        assert status.json()["admin_node_bypass"] is False
+        assert status.json()["unlocked"] is False
+        assert client.get("/api/ui-prefs", headers=admin_headers).status_code == 401
+
+        monkeypatch.setenv("HUB_TRUST_ADMIN_NODE_HEADER", "1")
+        status = client.get("/api/auth/status", headers=admin_headers).json()
+        assert status["admin_node_bypass"] is True
+        assert status["unlocked"] is True
+        assert client.get("/api/ui-prefs", headers=admin_headers).status_code == 200
+
+        login = client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "S3cureInitialPass!99"},
+            headers={**admin_headers, "Origin": "http://testserver"},
+        )
+        assert login.status_code == 200
+        assert login.json()["auth"]["admin_node_bypass"] is True
+        unlock = client.post(
+            "/api/auth/unlock",
+            json={"passcode": "S3cureInitialPass!99"},
+            headers={**admin_headers, "Origin": "http://testserver"},
+        )
+        assert unlock.status_code == 200
+        assert unlock.json()["auth"]["admin_node_bypass"] is True
+
+        logout = client.post(
+            "/api/auth/logout",
+            json={"all_sessions": True},
+            headers={**admin_headers, "Origin": "http://testserver"},
+        )
+        assert logout.status_code == 200
+        assert logout.json()["auth"]["unlocked"] is True
+        assert logout.json()["auth"]["admin_node_bypass"] is True
+
+
+def test_admin_node_requires_matching_token_and_bootstrap_uses_trusted_identity(tmp_path, monkeypatch):
+    app, _ = _make_password_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("HUB_ADMIN_NODE_TOKEN", "node-secret")
+
+    async def engines_ok(*args, **kwargs):
+        return []
+
+    async def exits_ok(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(ThreadRunManager, "inspect_engines_status", engines_ok)
+    monkeypatch.setattr(LocalExitProxyRouter, "list_exits_with_status", exits_ok)
+    headers = {"X-TailAI-Admin-Node": "1", "X-TailAI-Admin-Node-Token": "wrong"}
+    with TestClient(app, base_url="http://testserver", client=("127.0.0.1", 50000)) as client:
+        assert client.get("/api/ui-prefs", headers=headers).status_code == 401
+        headers["X-TailAI-Admin-Node-Token"] = "node-secret"
+        bootstrap = client.get("/api/bootstrap", headers=headers)
+        assert bootstrap.status_code == 200
+        assert bootstrap.json()["peer"] == {"ip": "admin-tunnel", "node": "管理员专属节点", "user": "admin"}
+        assert bootstrap.json()["auth"]["admin_node_bypass"] is True
+
+
+def test_public_client_cannot_forge_admin_node_even_with_trust_enabled(tmp_path, monkeypatch):
+    app, _ = _make_password_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("HUB_TRUST_ADMIN_NODE_HEADER", "1")
+    headers = {
+        "X-TailAI-Admin-Node": "1",
+        "X-TailAI-Admin-Node-Token": "node-secret",
+        "X-Real-IP": "127.0.0.1",
+        "X-Forwarded-For": "127.0.0.1",
+    }
+    with TestClient(app, base_url="http://testserver", client=("203.0.113.9", 50001)) as client:
+        status = client.get("/api/auth/status", headers=headers).json()
+        assert status["admin_node_bypass"] is False
+        assert status["unlocked"] is False
+        assert client.get("/api/ui-prefs", headers=headers).status_code == 401
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect("/ws/events", headers=headers):
+                pass
+        assert closed.value.code == 4403
+
+
+def test_admin_node_ws_bypass_survives_public_session_revocation(tmp_path, monkeypatch):
+    app, _ = _make_password_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("HUB_TRUST_ADMIN_NODE_HEADER", "1")
+    admin_headers = {"X-TailAI-Admin-Node": "1"}
+    origin = "http://testserver"
+    with (
+        TestClient(app, base_url=origin, client=("127.0.0.1", 50000)) as admin,
+        TestClient(app, base_url=origin, client=("203.0.113.9", 50001)) as public,
+    ):
+        assert admin.cookies.get(auth_core.AUTH_COOKIE_NAME) is None
+        login = public.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "S3cureInitialPass!99"},
+            headers={"Origin": origin},
+        )
+        assert login.status_code == 200
+        with (
+            admin.websocket_connect("/ws/events", headers={**admin_headers, "Origin": origin}) as admin_ws,
+            public.websocket_connect("/ws/events", headers={"Origin": origin}) as public_ws,
+        ):
+            assert admin.cookies.get(auth_core.AUTH_COOKIE_NAME) is None
+            assert admin_ws.receive_json()["type"] == "events_snapshot"
+            assert public_ws.receive_json()["type"] == "events_snapshot"
+            revoked = admin.post(
+                "/api/auth/logout",
+                json={"all_sessions": True},
+                headers={**admin_headers, "Origin": origin},
+            )
+            assert revoked.status_code == 200
+            with pytest.raises(WebSocketDisconnect) as closed:
+                public_ws.receive_json()
+            assert closed.value.code == 4401
+            admin_ws.send_text("ping")
+            assert admin_ws.receive_json() == {"type": "pong"}
+
+
+def test_password_mode_rate_limit_uses_independent_real_forwarded_ips(tmp_path, monkeypatch):
+    app, _ = _make_password_app(tmp_path, monkeypatch)
+    app.state.auth.limiter = auth_core.LoginRateLimiter(window_seconds=120, max_attempts=3)
+    origin = "http://testserver"
+    with TestClient(app, base_url=origin, client=("127.0.0.1", 50000)) as client:
+        first = {"Origin": origin, "X-Real-IP": "198.51.100.10"}
+        second = {"Origin": origin, "X-Real-IP": "198.51.100.11"}
+        for index in range(3):
+            response = client.post("/api/auth/login", json={"username": "admin", "password": f"bad-{index}"}, headers=first)
+            assert response.status_code == (429 if index == 2 else 403)
+        assert client.post(
+            "/api/auth/login", json={"username": "admin", "password": "bad-other"}, headers=second
+        ).status_code == 403
+
+    with TestClient(app, base_url=origin, client=("203.0.113.9", 50001)) as public:
+        for index in range(3):
+            response = public.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": f"bad-public-{index}"},
+                headers={"Origin": origin, "X-Real-IP": f"198.51.100.{20 + index}"},
+            )
+            assert response.status_code == (429 if index == 2 else 403)
+
+
+def test_password_mode_webhook_rejects_unsigned_but_private_mode_stays_compatible(tmp_path, monkeypatch):
     monkeypatch.setenv("HUB_ACCESS_MODE", "password")
-    with TestClient(router) as client:
-        # 内部控制面即便在 password 模式下也绝不放行公网转发头或外部控制请求。
-        r_int = client.get("/internal/runtime-status", headers={"X-Forwarded-For": "203.0.113.8"})
-        assert r_int.status_code == 403
+    db = HubDatabase(tmp_path / "events.db")
+    try:
+        db.create_event_trigger(
+            name="unsigned", trigger_type="webhook", trigger_id="unsigned",
+            config={"credential_ref": "webhook:unsigned"},
+        )
+        manager = EventTriggerManager(db, None, slot="single")
+        unsigned = asyncio.run(manager.handle_webhook("unsigned", b'{"title":"x"}'))
+        assert unsigned["ok"] is False
+        assert "凭据缺失" in unsigned["error"]
+        invalid = asyncio.run(manager.handle_webhook(
+            "unsigned", b'{"title":"x"}', {"X-Hub-Signature-256": "sha256=" + "0" * 64}
+        ))
+        assert invalid["ok"] is False
+        monkeypatch.setenv("HUB_ACCESS_MODE", "private")
+        assert asyncio.run(manager.handle_webhook("unsigned", b'{"title":"x"}'))["ok"] is True
+    finally:
+        db.close()

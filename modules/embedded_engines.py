@@ -13,6 +13,9 @@ from . import cli_platform
 # Pi 只读模式仅开放内置读取工具，避免禁用全部工具后无法查阅工作区。
 PI_READONLY_TOOLS = 'read,grep,find,ls'
 
+# OpenClaw 没有原生只读沙箱，plan/只读模式必须直接拒绝而不能只靠提示词。
+OPENCLAW_READONLY_ERROR = 'OpenClaw 无原生只读沙箱，plan/只读模式禁止运行'
+
 
 _TOOL_ARG_PRIORITY = (
     'path', 'file_path', 'Path', 'TargetFile', 'AbsolutePath', 'FilePath',
@@ -150,6 +153,9 @@ def check_workspace(binary, env, workspace):
 def command(engine, prompt, workspace, model, effort, mode, session, env):
     binary = ENGINE_SPECS[engine]['binary']
     session = session or str(uuid.uuid4())
+    mode = str(mode or '').strip().lower()
+    if engine == 'openclaw' and mode in ('plan', 'read_only', 'read-only'):
+        raise ValueError(OPENCLAW_READONLY_ERROR)
     if mode == 'plan':
         prompt = '只读规划：仅可使用只读工具查阅并分析，不得修改文件、运行写命令或委派写入。\n' + prompt
     if engine == 'openclaw':

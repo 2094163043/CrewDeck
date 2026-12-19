@@ -59,9 +59,9 @@ def test_rules_protection(workspace):
     thesis.mkdir()
     (thesis / 'own').write_text('论文')
     (thesis / 'AGENTS.md').symlink_to('own')
-    assert ops.inspect_rules_bundle(str(thesis), [])['workspace']['content'] == '论文'
+    assert ops.inspect_rules_bundle(thesis, [])['workspace']['content'] == '论文'
     with pytest.raises(ValueError, match='硕士论文'):
-        ops.save_rules_content('workspace', '', str(thesis), [], 'inherit_global')
+        ops.save_rules_content('workspace', '', thesis, [], 'inherit_global')
     with pytest.raises(ValueError):
         ops.save_rules_content('global', '字'*128001, None, [])
     bad = workspace / 'AGENTS.local.md'
@@ -78,13 +78,13 @@ def test_workspace_boundaries(workspace, tmp_path):
     outside = tmp_path / 'external'
     (workspace / 'escape').symlink_to(outside)
     assert ops.resolve_allowed_workspace(None, []) == workspace
-    assert ops.resolve_allowed_workspace(str(outside), [{'path': str(outside)}]) == outside
+    assert ops.resolve_allowed_workspace(outside, [{'path': str(outside)}]) == outside
     for path in ('/', '/etc', '/proc/self', '/sys', '/dev/null', '/boot', ops.HOME_DIR / '.ssh', ops.HOME_DIR / '.config', ops.HOME_DIR / '.codex'):
-        with pytest.raises(ValueError, match='未授权|不允许将系统'):
-            ops.resolve_allowed_workspace(str(path), [{'path': str(path)}])
+        with pytest.raises(ValueError, match='未授权'):
+            ops.resolve_allowed_workspace(path, [{'path': str(path)}])
     for path in (outside, workspace / 'escape', outside / 'nested'):
-        with pytest.raises(ValueError, match='未授权|工作区目录不存在'):
-            asyncio.run(ops.search_workspace_files(str(path), []))
+        with pytest.raises(ValueError, match='未授权'):
+            asyncio.run(ops.search_workspace_files(path, []))
 
 
 @pytest.mark.parametrize('fallback', [True, False])
@@ -130,7 +130,7 @@ def test_git_review_and_worktree(workspace):
     (workspace / 'AGENTS.local.md').write_text('额外')
     created = ops.create_git_worktree(None, [], '../fix:task')
     wt = Path(created['worktree_path'])
-    assert wt.parent == workspace.parent / '.worktrees' and created['branch'].startswith('crewdeck/fix-task-')
+    assert wt.parent == workspace.parent / '.worktrees' and created['branch'].startswith('tailai/fix-task-')
     assert (wt / 'AGENTS.md').resolve() == ops.GLOBAL_AGENTS_PATH and (wt / 'AGENTS.local.md').read_text() == '额外'
     assert (wt / 'tracked').read_text() == '之前\n'
 
@@ -167,7 +167,7 @@ def test_subagent_native_stream_and_permission(workspace, monkeypatch, parent, r
         assert env['TAILAI_SUBAGENT_DEPTH'] == '1'
         if agent == 'claude':
             assert cmd[0] == '/usr/local/bin/claude'
-            assert 'TEST_EXIT' not in env and all(key not in env for key in proxy_keys)
+            assert env['TEST_EXIT'] == 'residential'
         else:
             assert cmd[:2] == ('/usr/local/bin/codex', 'exec')
             if agent == 'astra':
@@ -179,11 +179,9 @@ def test_subagent_native_stream_and_permission(workspace, monkeypatch, parent, r
     events = []
     report = asyncio.run(harness.run_harness_subagent(agent, '检查', str(workspace), requested,
                           exit_router=Router(agent == 'claude'), on_progress=events.append))
-    assert report['exit_id'] == 'direct'
-    assert report['ok'], report
-    assert report['permission_mode'] == expected and '子任务结果' in report['formatted_report'] and events
+    assert report['exit_id'] == ('residential' if agent == 'claude' else 'direct')
+    assert report['ok'] and report['permission_mode'] == expected and '子任务结果' in report['formatted_report'] and events
     if agent == 'claude':
-        monkeypatch.setattr(harness, '_resolve_subagent_exit', lambda *args: 'blocked_proxy')
         blocked = asyncio.run(harness.run_harness_subagent(agent, '检查', str(workspace), exit_router=Router(False)))
         assert not blocked['ok'] and '指定出口不可用，已阻断子任务' in blocked['error']
     monkeypatch.setenv('TAILAI_SUBAGENT_DEPTH', '2')
@@ -311,7 +309,7 @@ def test_delegate_defaults(workspace, monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['tailai-subagent', '测试'])
     assert harness.main() == 0 and child.await_args.args[:4] == ('droid', '测试', os.getcwd(), 'auto')
     prefix = build_subagent_prompt_prefix('delegate', 'claude', '检查')
-    assert '主审官' in prefix and 'Claude Code (claude)' in prefix and 'tailai-subagent --cwd "$PWD" --mode auto "' in prefix
+    assert '主审官' in prefix and 'Claude Code (claude)' in prefix and 'crewdeck-subagent --cwd "$PWD" --mode auto "' in prefix
     assert '--harness' not in prefix and '无需手写' in prefix
     contract = build_subagent_prompt_prefix('delegate', 'claude', '检查', delegate_review_rounds=3)
     cost_requirements = ('前置摸底外包', '--mode plan --read-only', '严禁后台轮询',
@@ -325,7 +323,7 @@ def test_delegate_defaults(workspace, monkeypatch):
         assert required in strict
     assert not build_subagent_prompt_prefix('auto', 'agy', '检查')
     hint = build_subagent_prompt_prefix('auto', 'agy', '请用子代理')
-    assert 'tailai-subagent --cwd "$PWD" --mode auto "' in hint and '默认引擎为' in hint and '--harness 换其他引擎' in hint
+    assert 'crewdeck-subagent --cwd "$PWD" --mode auto "' in hint and '默认引擎为' in hint and '--harness 换其他引擎' in hint
     db.close()
 
 
@@ -414,7 +412,7 @@ def test_api_boundaries(workspace, tmp_path):
     db = HubDatabase(tmp_path / 'db.sqlite')
     router = LocalExitProxyRouter()
     client = TestClient(build_api_app(db, router, ThreadRunManager(db, router)), client=('127.0.0.1', 1234))
-    headers = {'X-Real-IP': '100.64.0.0'}
+    headers = {'X-Real-IP': '100.127.255.255'}
     # 失效渠道或未知引擎保留原值，由派单入口显式报错，禁止静默换成 codex。
     for raw, expected in [('unknown', 'unknown'), ('anthropic', 'claude')]:
         assert client.post('/api/ui-prefs', headers=headers, json={'default_subagent': raw}).json()['ui_prefs']['default_subagent'] == expected
@@ -438,7 +436,7 @@ def test_api_boundaries(workspace, tmp_path):
         assert client.get(route, headers=headers).status_code == 200
         assert client.get(route, headers={'X-Real-IP': '8.8.8.8'}).status_code == 403
     harnesses = client.get('/api/subagents/harnesses', headers=headers).json()['harnesses']
-    assert len(harnesses) == 12
+    assert len(harnesses) == 11
     assert {'pi', 'openclaw', 'deepseek'} <= {row['id'] for row in harnesses}
     assert client.post('/api/rules', headers=headers, json=dict(scope='workspace', content='补充')).status_code == 200
     git(workspace, 'init', '-q')
@@ -500,20 +498,20 @@ def test_exit_config_merge_and_env(monkeypatch):
 
     monkeypatch.setenv('HUB_EXITS_JSON', json.dumps({
         'corp_http': {'mode': 'http', 'upstream_host': '127.0.0.1', 'upstream_port': 3128},
-        'home_proxy': {'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 1082},
+        'residential': {'upstream_port': 1082},
     }))
     monkeypatch.setenv('HUB_UPSTREAM_PROXY', 'socks5://127.0.0.1:1080')
     merged = hub_config.merge_exits({
-        'home_proxy': {'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 1081},
-        'cloud_home': {'deleted': True},
-        'cloud_sg': {'deleted': True},
+        'residential': {'upstream_port': 1081},
+        'proxy_c': {'deleted': True},
+        'direct': {'deleted': True},
         'auto': {'deleted': True},
         'lan_direct': {'mode': 'direct', 'name': '局域网直连'},
     })
     assert merged['corp_http']['mode'] == 'http' and merged['corp_http']['fail_closed'] is True
-    assert merged['home_proxy']['upstream_port'] == 1081 and merged['home_proxy']['mode'] == 'socks5'
+    assert merged['residential']['upstream_port'] == 1081 and merged['residential']['mode'] == 'socks5'
     assert merged['upstream']['mode'] == 'socks5' and merged['upstream']['upstream_port'] == 1080
-    assert 'cloud_home' not in merged and 'cloud_sg' not in merged and 'auto' in merged
+    assert 'proxy_c' not in merged and 'direct' in merged and 'auto' in merged
     assert merged['lan_direct']['mode'] == 'direct' and merged['lan_direct']['upstream_port'] == 0
     # 默认出口表不被合并结果污染
     assert 'lan_direct' not in hub_config.DEFAULT_EXITS
@@ -570,8 +568,9 @@ class _FakeSettingsDB:
 
 
 def test_admin_panel_url_and_node_name(monkeypatch):
-    """管理面板地址按数据库 -> 环境变量 -> 现网默认值回退，节点名支持环境变量覆盖。"""
+    """管理面板地址按数据库 -> 环境变量 -> 空串回退，节点名支持环境变量覆盖。"""
     monkeypatch.delenv('HUB_ADMIN_PANEL_URL', raising=False)
+    assert hub_config.DEFAULT_ADMIN_PANEL_URL == ''
     assert hub_config.get_admin_panel_url() == ''
     assert hub_config.get_admin_panel_url(_FakeSettingsDB()) == ''
     monkeypatch.setenv('HUB_ADMIN_PANEL_URL', '')
@@ -582,7 +581,7 @@ def test_admin_panel_url_and_node_name(monkeypatch):
     assert hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': 'http://10.0.0.2:9443/'})) == 'http://10.0.0.2:9443/'  # privacy-audit: ignore
     with pytest.raises(ValueError):
         hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': 'ftp://panel.test'}))
-    monkeypatch.setenv('HUB_ADMIN_PANEL_URL', 'panel.example.com')
+    monkeypatch.setenv('HUB_ADMIN_PANEL_URL', 'panel.example.test')
     with pytest.raises(ValueError):
         hub_config.get_admin_panel_url()
 
@@ -597,25 +596,25 @@ def test_merge_workspaces_env_and_db(monkeypatch):
     monkeypatch.delenv('HUB_WORKSPACES_JSON', raising=False)
     base = hub_config.merge_workspaces()
     assert [row['id'] for row in base] == [row['id'] for row in hub_config.DEFAULT_WORKSPACES]
-    projects = next(row for row in base if row['id'] == 'projects')
-    assert projects['name'] == hub_config.DEFAULT_WORKSPACES[1]['name']
+    thesis = next(row for row in base if row['id'] == 'thesis')
+    assert thesis['rule_lock'] is True and thesis['name'] == hub_config.DEFAULT_WORKSPACES[1]['name']
 
     monkeypatch.setenv('HUB_WORKSPACES_JSON', json.dumps([
-        {'id': 'projects', 'path': '/tmp/projects', 'name': '项目'},
+        {'id': 'thesis', 'path': '/tmp/thesis', 'name': '论文'},
         {'id': 'lab', 'path': '/tmp/lab', 'description': '实验室'},
     ]))
     merged = hub_config.merge_workspaces([
         {'id': 'lab', 'path': '/tmp/lab', 'name': '实验室 2', 'rule_lock': True},
     ])
-    projects = next(row for row in merged if row['id'] == 'projects')
+    thesis = next(row for row in merged if row['id'] == 'thesis')
     lab = next(row for row in merged if row['id'] == 'lab')
-    assert projects['name'] == '项目' and projects['path'] == '/tmp/projects'
+    assert thesis['name'] == '论文' and thesis['path'] == '/tmp/thesis' and thesis['rule_lock'] is True
     assert lab['name'] == '实验室 2' and lab['description'] == '实验室' and lab['rule_lock'] is True
 
     monkeypatch.setenv('HUB_WORKSPACES_JSON', json.dumps([
-        {'id': 'projects', 'path': '/tmp/projects', 'rule_lock': False},
+        {'id': 'thesis', 'path': '/tmp/thesis', 'rule_lock': False},
     ]))
-    assert next(row for row in hub_config.merge_workspaces() if row['id'] == 'projects')['rule_lock'] is False
+    assert next(row for row in hub_config.merge_workspaces() if row['id'] == 'thesis')['rule_lock'] is False
     for raw in ('不是 JSON', '{}', json.dumps([{'id': '坏 id', 'path': '/tmp/x'}])):
         monkeypatch.setenv('HUB_WORKSPACES_JSON', raw)
         with pytest.raises(ValueError):
@@ -651,11 +650,11 @@ def test_thesis_rule_lock_override(workspace):
     thesis.mkdir()
     (thesis / 'own').write_text('论文')
     (thesis / 'AGENTS.md').symlink_to('own')
-    default_info = ops.inspect_rules_bundle(str(thesis), [])['workspace']
+    default_info = ops.inspect_rules_bundle(thesis, [])['workspace']
     assert default_info['rule_locked'] is True and default_info['is_protected_thesis'] is True
     allowed = [{'name': '论文', 'path': str(thesis), 'rule_lock': False}]
-    assert ops.inspect_rules_bundle(str(thesis), allowed)['workspace']['rule_locked'] is False
-    result = ops.save_rules_content('workspace', '', str(thesis), allowed, 'inherit_global')
+    assert ops.inspect_rules_bundle(thesis, allowed)['workspace']['rule_locked'] is False
+    result = ops.save_rules_content('workspace', '', thesis, allowed, 'inherit_global')
     assert result['workspace']['mode'] == 'inherited'
     assert (thesis / 'AGENTS.md').resolve() == ops.GLOBAL_AGENTS_PATH
 
@@ -663,14 +662,14 @@ def test_thesis_rule_lock_override(workspace):
 def test_exit_router_reload_and_direct_fallback():
     """reload_exits 热更新出口并保留统计，默认直连出口随表变化。"""
     base = {
-        'cloud_sg': {'id': 'cloud_sg', 'name': '直出', 'mode': 'direct'},
+        'direct': {'id': 'direct', 'name': '直出', 'mode': 'direct'},
         'dead': {'id': 'dead', 'name': 'Dead', 'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 19998},
     }
     router = LocalExitProxyRouter(port=0, exits=base)
-    assert router.pty_exit_id == 'cloud_sg'
+    assert router.pty_exit_id == 'direct'
     router._stats['dead']['tx_bytes'] = 42
     router.pty_exit_id = 'dead'
-    router.snapshot.value = [{'id': 'cloud_sg'}]
+    router.snapshot.value = [{'id': 'direct'}]
 
     router.reload_exits({'dead': dict(base['dead']), 'lan': {'id': 'lan', 'name': '局域网', 'mode': 'direct'}})
     assert set(router.exits) == {'dead', 'lan'} and router.pty_exit_id == 'dead'
@@ -770,3 +769,356 @@ def test_http_upstream_proxy_exit():
             await dead.stop()
 
     asyncio.run(_run())
+
+
+def _seed_override_accounts(db, tmp_path, monkeypatch):
+    """隔离账号目录与索引，用于验证会话级 subagent_override 的账号锁定语义。"""
+    from modules import account_failover as af
+    from modules import engine_accounts as ea
+
+    home = tmp_path / 'override_home'
+    home.mkdir(parents=True, exist_ok=True)
+    for mod in (ea, af, harness, harness.cli):
+        monkeypatch.setattr(mod, 'HOME_DIR', home)
+    monkeypatch.setattr(ea, 'ROOT', home / '.engine-accounts')
+    monkeypatch.setattr(af, 'is_account_ready', lambda *a, **k: True)
+    monkeypatch.setattr(ea, 'default_account_logged_in', lambda *a, **k: True)
+    monkeypatch.setattr(harness, 'snap_mod', None)
+    codex_a, codex_b = 'a' * 32, 'b' * 32
+    wb_intl_a, wb_intl_b = 'c' * 32, 'd' * 32
+    for eng, ids in (('codex', (codex_a, codex_b)), ('workbuddy', (wb_intl_a, wb_intl_b))):
+        for ident in ids:
+            (ea.ROOT / eng / ident).mkdir(parents=True, exist_ok=True)
+    db.set_setting(ea.INDEX, {
+        'codex': {
+            'active': codex_a,
+            'items': [{'id': codex_a, 'name': 'Codex A'}, {'id': codex_b, 'name': 'Codex B'}],
+        },
+        'workbuddy': {
+            'active': wb_intl_a,
+            'items': [
+                {'id': wb_intl_a, 'name': 'WB Intl A', 'site': 'International'},
+                {'id': wb_intl_b, 'name': 'WB Intl B', 'site': 'International'},
+            ],
+        },
+    })
+    return codex_a, codex_b, wb_intl_a, wb_intl_b
+
+
+def test_thread_subagent_override_routing_and_cli(workspace, tmp_path, monkeypatch):
+    """全局默认 agy 且存在陈旧环境变量时，会话 subagent_override 在全入口生效。"""
+    from unittest.mock import AsyncMock
+
+    db_path = tmp_path / 'override_route.sqlite'
+    db = HubDatabase(db_path)
+    monkeypatch.setattr(harness, 'DB_PATH', db_path)
+    db.set_setting('ui_prefs', {
+        'default_subagent': 'agy',
+        'default_subagent_model': 'gemini-global',
+        'default_subagent_effort': 'low',
+    })
+    db.set_setting('thread_model_choice:t_wb', {
+        'subagent_override': {
+            'harness': 'workbuddy_intl',
+            'model': 'deepseek-v4.1-flash-sg',
+            'effort': 'high',
+            'account': '',
+            'account_locked': False,
+        },
+    })
+    monkeypatch.setenv('TAILAI_THREAD_ID', 't_wb')
+    monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT', 'claude')
+    monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT_MODEL', 'opus')
+    monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT_EFFORT', 'max')
+    monkeypatch.delenv('TAILAI_DEFAULT_SUBAGENT_ACCOUNT', raising=False)
+
+    assert harness.resolve_default_subagent(db=db) == 'workbuddy_intl'
+    assert harness.resolve_default_subagent(db=db, thread_id='t_other') == 'agy'
+    assert harness.resolve_default_subagent('codex', db=db) == 'codex'
+
+    cfg = harness.resolve_default_subagent_config(db)
+    assert cfg == {
+        'harness': 'workbuddy_intl',
+        'model': 'deepseek-v4.1-flash-sg',
+        'effort': 'high',
+        'timeout': harness.SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout'],
+        'review_rounds': 2,
+    }
+    routed = harness.resolve_routed_subagent_config(db)
+    assert routed == dict(cfg, routing_reason='会话子代理覆盖')
+
+    # 无覆盖会话仍优先全局 ui_prefs，不被陈旧 TAILAI_DEFAULT_SUBAGENT 覆盖。
+    monkeypatch.setenv('TAILAI_THREAD_ID', 't_empty')
+    assert harness.resolve_default_subagent(db=db) == 'agy'
+    assert harness.resolve_routed_subagent_config(db)['routing_reason'] == '主力子代理默认路由'
+
+    # 切回命中覆盖的会话验证 CLI main() 透传语义。
+    monkeypatch.setenv('TAILAI_THREAD_ID', 't_wb')
+    child = AsyncMock(return_value={'ok': True, 'formatted_report': '完成'})
+    monkeypatch.setattr(harness, 'run_harness_subagent', child)
+    monkeypatch.setattr(sys, 'argv', ['tailai-subagent', '--cwd', str(workspace), '检查'])
+    assert harness.main() == 0
+    assert child.await_args.args[:5] == ('workbuddy_intl', '检查', str(workspace), 'auto', 'deepseek-v4.1-flash-sg')
+    assert child.await_args.args[5] == 'high'
+    assert child.await_args.kwargs['routing_reason'] == '会话子代理覆盖'
+    assert child.await_args.kwargs['explicit_account'] is False
+    assert child.await_args.kwargs['ignore_global_account_lock'] is True
+
+    # 辅助函数兼容轻量桩、异常与畸形数据，不抛未捕获错误。
+    class _BrokenDB:
+        def get_setting(self, _key):
+            raise RuntimeError('db busy')
+
+    class _RawDB:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def get_setting(self, _key):
+            return self.payload
+
+    assert harness._resolve_thread_subagent_override(object(), 't_wb') == {}
+    assert harness._resolve_thread_subagent_override(_BrokenDB(), 't_wb') == {}
+    assert harness._resolve_thread_subagent_override(_RawDB({'subagent_override': {'harness': '  '}}), 't_wb') == {}
+    assert harness._resolve_thread_subagent_override(_RawDB({'subagent_override': {'harness': 123}}), 't_wb') == {}
+    assert harness._resolve_thread_subagent_override(_RawDB({'subagent_override': None}), 't_wb') == {}
+    assert harness._resolve_thread_subagent_override(_RawDB('bad'), 't_wb') == {}
+    db.close()
+
+
+def test_thread_subagent_override_live_switch_and_clear(tmp_path, monkeypatch):
+    """运行中途修改或清空 thread_model_choice:<tid> 后，下次解析立即实时生效。"""
+    db_path = tmp_path / 'override_live.sqlite'
+    db = HubDatabase(db_path)
+    monkeypatch.setattr(harness, 'DB_PATH', db_path)
+    db.set_setting('ui_prefs', {'default_subagent': 'agy'})
+    monkeypatch.setenv('TAILAI_THREAD_ID', 't_live')
+    monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT', 'claude')
+
+    db.set_setting('thread_model_choice:t_live', {
+        'subagent_override': {'harness': 'workbuddy_intl', 'model': 'm-wb', 'effort': 'high', 'account': '', 'account_locked': False},
+    })
+    first = harness.resolve_routed_subagent_config(db)
+    assert first['harness'] == 'workbuddy_intl' and first['model'] == 'm-wb' and first['routing_reason'] == '会话子代理覆盖'
+
+    db.set_setting('thread_model_choice:t_live', {
+        'subagent_override': {'harness': 'droid', 'model': 'm-droid', 'effort': 'medium', 'account': '', 'account_locked': False},
+    })
+    second = harness.resolve_routed_subagent_config(db)
+    assert second['harness'] == 'droid' and second['model'] == 'm-droid' and second['effort'] == 'medium'
+    assert second['routing_reason'] == '会话子代理覆盖'
+
+    # 清空会话覆盖后回落全局 ui_prefs，而非陈旧环境变量。
+    db.set_setting('thread_model_choice:t_live', {'subagent_override': None})
+    cleared = harness.resolve_routed_subagent_config(db)
+    assert cleared['harness'] == 'agy' and cleared['routing_reason'] == '主力子代理默认路由'
+
+    # 全局 ui_prefs 亦为空时，才回落 TAILAI_DEFAULT_SUBAGENT 环境变量兜底。
+    db.set_setting('ui_prefs', {})
+    assert harness.resolve_default_subagent(db=db) == 'claude'
+
+    # strict=True 下无效会话引擎必须显式抛 ValueError，不静默回退。
+    db.set_setting('thread_model_choice:t_live', {
+        'subagent_override': {'harness': 'deleted_custom_engine', 'model': '', 'effort': '', 'account': '', 'account_locked': False},
+    })
+    with pytest.raises(ValueError):
+        harness.resolve_default_subagent(db=db, strict=True)
+    with pytest.raises(ValueError):
+        harness.resolve_default_subagent_config(db, strict=True)
+    with pytest.raises(ValueError):
+        harness.resolve_routed_subagent_config(db, strict=True)
+    assert harness.resolve_routed_subagent_config(db, strict=False)['routing_reason'] == '主力子代理默认路由'
+    db.close()
+
+
+def test_thread_subagent_override_account_lock_semantics(workspace, tmp_path, monkeypatch):
+    """验证会话 override 中 account_locked=False / True / 缺省三种账号锁定语义与执行期行为。"""
+    from unittest.mock import AsyncMock
+    from modules import account_failover as af
+
+    db_path = tmp_path / 'override_lock.sqlite'
+    db = HubDatabase(db_path)
+    monkeypatch.setattr(harness, 'DB_PATH', db_path)
+    codex_a, codex_b, wb_intl_a, wb_intl_b = _seed_override_accounts(db, tmp_path, monkeypatch)
+    monkeypatch.setenv('TAILAI_THREAD_ID', 't_lock')
+    monkeypatch.delenv('TAILAI_DEFAULT_SUBAGENT', raising=False)
+    monkeypatch.delenv('TAILAI_DEFAULT_SUBAGENT_ACCOUNT', raising=False)
+    db.set_setting('ui_prefs', {
+        'default_subagent': 'codex',
+        'default_subagent_account': codex_b,
+        'subagent_account_locks': {'codex': codex_b, 'workbuddy_intl': wb_intl_b},
+        'subagent_auto_switch': True,
+    })
+
+    # 1) account_locked=False：跳过全局锁定与默认账号，Codex 不带锁定账号，CLI 与执行期均不被锁死。
+    db.set_setting('thread_model_choice:t_lock', {
+        'subagent_override': {'harness': 'codex', 'model': 'm-auto', 'effort': 'high', 'account': '', 'account_locked': False},
+    })
+    auto_cfg = harness.resolve_default_subagent_config(db)
+    assert auto_cfg['harness'] == 'codex' and 'account' not in auto_cfg
+
+    cli_child = AsyncMock(return_value={'ok': True, 'formatted_report': '完成'})
+    monkeypatch.setattr(harness, 'run_harness_subagent', cli_child)
+    monkeypatch.setattr(sys, 'argv', ['tailai-subagent', '--cwd', str(workspace), '检查'])
+    assert harness.main() == 0
+    assert 'account' not in cli_child.await_args.kwargs
+    assert cli_child.await_args.kwargs['explicit_account'] is False
+    assert cli_child.await_args.kwargs['ignore_global_account_lock'] is True
+
+    # 执行期真实走 _run_harness_subagent_once，确认未再被全局 get_subagent_locked_account 覆盖。
+    lock_calls = []
+    orig_lock_getter = af.get_subagent_locked_account
+
+    def _spy_lock_getter(*args, **kwargs):
+        lock_calls.append((args, kwargs))
+        return orig_lock_getter(*args, **kwargs)
+
+    monkeypatch.setattr(af, 'get_subagent_locked_account', _spy_lock_getter)
+    spawn = asyncio.create_subprocess_exec
+
+    async def fake_exec(*cmd, **kwargs):
+        return await spawn(sys.executable, '-c', 'import sys;sys.stdin.read();print("完成")', **kwargs)
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', fake_exec)
+    auto_res = asyncio.run(harness._run_harness_subagent_once(
+        'codex', '测试自动账号', str(workspace), 'auto', 'm-auto', 'high',
+        db=db, exit_router=Router(), subagent_depth=0, explicit_account=False,
+        ignore_global_account_lock=True,
+    ))
+    assert auto_res['ok'] is True and lock_calls == []
+    assert auto_res.get('account', '') != codex_b
+
+    # WorkBuddy 国际版在 account_locked=False 时跳过全局锁 wb_intl_b，自动按站点选活跃国际账号 wb_intl_a。
+    monkeypatch.setattr(harness.ea, 'workbuddy_model_site', lambda _db, model: 'International' if model == 'deepseek-v4.1-flash-sg' else '')
+    db.set_setting('thread_model_choice:t_lock', {
+        'subagent_override': {'harness': 'workbuddy_intl', 'model': 'deepseek-v4.1-flash-sg', 'effort': 'high', 'account': '', 'account_locked': False},
+    })
+    wb_cfg = harness.resolve_default_subagent_config(db)
+    assert wb_cfg['harness'] == 'workbuddy_intl' and wb_cfg['account'] == wb_intl_a
+
+    # 2) account_locked=True + 非空 account：锁定该账号，不被全局锁定覆盖且关闭自动切号。
+    db.set_setting('thread_model_choice:t_lock', {
+        'subagent_override': {'harness': 'codex', 'model': 'm-lock', 'effort': 'high', 'account': codex_a, 'account_locked': True},
+    })
+    locked_cfg = harness.resolve_default_subagent_config(db)
+    assert locked_cfg['account'] == codex_a
+
+    cli_child.reset_mock()
+    monkeypatch.setattr(sys, 'argv', ['tailai-subagent', '--cwd', str(workspace), '锁定检查'])
+    assert harness.main() == 0
+    assert cli_child.await_args.kwargs['account'] == codex_a
+    assert cli_child.await_args.kwargs['explicit_account'] is True
+    assert 'ignore_global_account_lock' not in cli_child.await_args.kwargs
+    assert cli_child.await_args.kwargs['routing_reason'] == '会话子代理覆盖'
+
+    # 直接以空 harness 调 _run_harness_subagent_once：保持 codex_a 且禁用自动切号。
+    switch_checks = []
+    orig_auto_switch = af.is_auto_switch_enabled
+
+    def _spy_auto_switch(*args, **kwargs):
+        switch_checks.append(True)
+        return orig_auto_switch(*args, **kwargs)
+
+    monkeypatch.setattr(af, 'is_auto_switch_enabled', _spy_auto_switch)
+    lock_calls.clear()
+    locked_res = asyncio.run(harness._run_harness_subagent_once(
+        '', '测试锁定账号', str(workspace), 'auto',
+        db=db, exit_router=Router(), subagent_depth=0,
+    ))
+    assert locked_res['ok'] is True and locked_res.get('account') == codex_a
+    assert lock_calls == [] and switch_checks == []
+
+    # 3) 兼容旧覆盖数据（未显式设 account_locked）：非空 account 作为优先候选。
+    db.set_setting('thread_model_choice:t_lock', {
+        'subagent_override': {'harness': 'codex', 'account': codex_a},
+    })
+    assert harness.resolve_default_subagent_config(db)['account'] == codex_a
+    db.close()
+
+
+def test_thread_subagent_override_explicit_harness_and_priority(workspace, tmp_path, monkeypatch):
+    """显式传 --harness 不受会话覆盖污染，且 model/effort 严格遵守五级优先级。"""
+    from unittest.mock import AsyncMock
+
+    db_path = tmp_path / 'override_priority.sqlite'
+    db = HubDatabase(db_path)
+    monkeypatch.setattr(harness, 'DB_PATH', db_path)
+    _codex_a, _codex_b, _wb_intl_a, wb_intl_b = _seed_override_accounts(db, tmp_path, monkeypatch)
+    monkeypatch.setenv('TAILAI_THREAD_ID', 't_prio')
+    monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT', 'claude')
+    monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT_MODEL', 'env-model')
+    monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT_EFFORT', 'max')
+    monkeypatch.delenv('TAILAI_DEFAULT_SUBAGENT_ACCOUNT', raising=False)
+
+    db.set_setting('ui_prefs', {
+        'default_subagent': 'agy',
+        'default_subagent_model': 'gemini-default',
+        'default_subagent_effort': 'low',
+        'subagent_models': {
+            'codex': {'model': 'gpt-codex', 'effort': 'medium'},
+        },
+    })
+    db.set_setting('thread_model_choice:t_prio', {
+        'subagent_override': {
+            'harness': 'workbuddy_intl',
+            'model': 'deepseek-v4.1-flash-sg',
+            'effort': 'high',
+            'account': wb_intl_b,
+            'account_locked': True,
+        },
+    })
+
+    # 显式传入 harness=codex：完全隔离会话 workbuddy_intl 覆盖的模型/深度/账号。
+    explicit_cfg = harness.resolve_default_subagent_config(db, harness='codex')
+    assert explicit_cfg == {
+        'harness': 'codex',
+        'model': 'gpt-codex',
+        'effort': 'medium',
+        'timeout': harness.SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout'],
+        'review_rounds': 2,
+    }
+    explicit_routed = harness.resolve_routed_subagent_config(db, harness='codex')
+    assert explicit_routed['routing_reason'] == '显式指定模型参数'
+
+    child = AsyncMock(return_value={'ok': True, 'formatted_report': '完成'})
+    monkeypatch.setattr(harness, 'run_harness_subagent', child)
+    monkeypatch.setattr(sys, 'argv', ['tailai-subagent', '--cwd', str(workspace), '--harness', 'codex', '显式检查'])
+    assert harness.main() == 0
+    assert child.await_args.args[:6] == ('codex', '显式检查', str(workspace), 'auto', 'gpt-codex', 'medium')
+    assert child.await_args.kwargs['routing_reason'] == '显式指定模型参数'
+    assert child.await_args.kwargs['explicit_account'] is False
+    assert 'account' not in child.await_args.kwargs
+    assert 'ignore_global_account_lock' not in child.await_args.kwargs
+
+    # 五级优先级验证：显式 > override > saved > global default（仅同引擎） > env。
+    db.set_setting('thread_model_choice:t_prio', {
+        'subagent_override': {'harness': 'workbuddy_intl', 'model': '', 'effort': '', 'account': '', 'account_locked': False},
+    })
+    cross = harness.resolve_default_subagent_config(db)
+    assert cross['model'] == '' and cross['effort'] == ''
+
+    prefs = db.get_setting('ui_prefs')
+    prefs['subagent_models']['workbuddy_intl'] = {'model': 'wb-saved', 'effort': 'medium'}
+    db.set_setting('ui_prefs', prefs)
+    saved_hit = harness.resolve_default_subagent_config(db)
+    assert saved_hit['model'] == 'wb-saved' and saved_hit['effort'] == 'medium'
+
+    db.set_setting('thread_model_choice:t_prio', {
+        'subagent_override': {'harness': 'workbuddy_intl', 'model': 'wb-override', 'effort': 'high', 'account': '', 'account_locked': False},
+    })
+    ov_hit = harness.resolve_default_subagent_config(db)
+    assert ov_hit['model'] == 'wb-override' and ov_hit['effort'] == 'high'
+
+    ex_hit = harness.resolve_default_subagent_config(db, model='wb-explicit', effort='xhigh')
+    assert ex_hit['model'] == 'wb-explicit' and ex_hit['effort'] == 'xhigh'
+
+    # 同引擎（override.harness == global_default == agy）时回落全局默认与环境变量兜底。
+    db.set_setting('thread_model_choice:t_prio', {
+        'subagent_override': {'harness': 'agy', 'model': '', 'effort': '', 'account': '', 'account_locked': False},
+    })
+    same_global = harness.resolve_default_subagent_config(db)
+    assert same_global['model'] == 'gemini-default' and same_global['effort'] == 'low'
+
+    db.set_setting('ui_prefs', {'default_subagent': 'agy'})
+    same_env = harness.resolve_default_subagent_config(db)
+    assert same_env['model'] == 'env-model' and same_env['effort'] == 'max'
+    db.close()

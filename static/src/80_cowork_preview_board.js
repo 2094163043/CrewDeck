@@ -419,7 +419,8 @@
 
   /* ==================== 多标签实时文件预览 ==================== */
 
-  const preview = { tabs: [], active: 0, tree: [], tools: { office_cli: false, libreoffice: false }, timer: null, autoSync: false, treeFilter: '', workspace: '' };
+  const preview = { tabs: [], active: 0, tree: [], tools: { office_cli: false, libreoffice: false }, timer: null, autoSync: false, treeFilter: '', workspace: '',
+    dev: { url: '', annotate: false }, annotGlobalCleanup: null, annotFrameCleanup: null, annotTimers: [] };
   const esc = s => escapeHtml(s == null ? '' : String(s));
   function stopPreviewTimer() { if (preview.timer) { clearInterval(preview.timer); preview.timer = null; } }
 
@@ -463,10 +464,701 @@
     return url + (extra || '');
   }
 
+  /* ==================== 本机开发预览与元素点选批注 ==================== */
+
+  // 读取运行时能力开关（兼容打包作用域与测试沙箱）
+  function previewReadCap(name) {
+    try {
+      if (typeof hasCap === 'function') return !!hasCap(name);
+      if (typeof window !== 'undefined' && typeof window.__tailaiHasCap === 'function') return !!window.__tailaiHasCap(name);
+    } catch (_) { /* 能力读取失败按未开启处理 */ }
+    return false;
+  }
+
+  // 读取当前运行时画像（local / vps），用于避免 vps 默认能力误开跨域注入
+  function previewRuntimeProfile() {
+    try {
+      if (typeof state !== 'undefined' && state && state.runtimeProfile) return String(state.runtimeProfile);
+      if (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset)
+        return String(document.documentElement.dataset.runtimeProfile || '');
+    } catch (_) {}
+    return '';
+  }
+
+  // local 模式能力判定：既要求能力开启，也排除显式 vps 画像
+  function isLocalModeActive() {
+    const profile = previewRuntimeProfile();
+    let cap;
+    try {
+      if (typeof hasCap === 'function') cap = !!hasCap('local_preview_annotate');
+      else if (typeof window !== 'undefined' && typeof window.__tailaiHasCap === 'function')
+        cap = !!window.__tailaiHasCap('local_preview_annotate');
+      else cap = profile === 'local';
+    } catch (_) { cap = false; }
+    if (!cap) return false;
+    if (profile === 'vps') return false;
+    return true;
+  }
+
+  // 本机开发地址安全校验：仅放行 loopback http 地址与同源相对路径
+  function normalizeLocalDevUrl(input) {
+    let raw = String(input == null ? '' : input).trim();
+    if (!raw) return '';
+    if (/[\u0000-\u001f\u007f\s]/.test(raw)) return '';
+    if (raw.includes('\\')) return '';
+    if (/^(?:javascript|file|data|vbscript|blob|about|ftp):/i.test(raw)) return '';
+    // 纯端口输入按 127.0.0.1 归一化，方便填写本地 Vite/Webpack 端口
+    if (/^\d{2,5}$/.test(raw)) {
+      const port = Number(raw);
+      return port >= 1 && port <= 65535 ? 'http://127.0.0.1:' + port : '';
+    }
+    // 无协议 loopback 地址补齐 http://
+    if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#].*)?$/i.test(raw)) raw = 'http://' + raw;
+    if (raw.startsWith('//')) return '';
+    const m = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?(?:[/?#].*)?$/i.exec(raw);
+    if (m) {
+      if (m[2] != null) {
+        const port = Number(m[2]);
+        if (!(port >= 1 && port <= 65535)) return '';
+      }
+      return raw;
+    }
+    // 同源相对路径（/xxx、./xxx、../xxx），拒绝协议相对外链与任意外网地址
+    if (/^\/(?!\/)/.test(raw) || /^\.\.?\//.test(raw)) return raw;
+    return '';
+  }
+
+  // 判定当前预览是否可开启元素点选批注：loopback/同源预览始终可用，外链仅 local 能力开启时可用
+  function isLocalAnnotateEligible(url) {
+    const raw = String(url == null ? '' : url).trim();
+    if (raw && /^(?:javascript|file|data|vbscript|blob):/i.test(raw)) return false;
+    if (raw && normalizeLocalDevUrl(raw)) return true;
+    return isLocalModeActive();
+  }
+
+  // CSS 标识符转义（无浏览器 CSS.escape 时使用保守转义）
+  function cssEscapeIdent(value) {
+    const text = String(value == null ? '' : value);
+    try {
+      if (typeof CSS !== 'undefined' && CSS && typeof CSS.escape === 'function') return CSS.escape(text);
+    } catch (_) {}
+    return text.replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+  }
+
+  // 生成稳定且尽量唯一的 CSS 选择器：优先 id，其次 class + nth-of-type 祖先路径
+  function buildUniqueCssSelector(el) {
+    if (!el) return '';
+    const doc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const tagOf = node => String(node && (node.tagName || node.nodeName) || '').toLowerCase();
+    if (el.id) {
+      const idSel = '#' + cssEscapeIdent(el.id);
+      try {
+        if (!doc || typeof doc.querySelectorAll !== 'function') return idSel;
+        const matches = doc.querySelectorAll(idSel);
+        if (!matches || matches.length <= 1 || matches[0] === el) return idSel;
+      } catch (_) { return idSel; }
+    }
+    const parts = [];
+    let cur = el;
+    let guard = 0;
+    while (cur && cur.nodeType !== 9 && guard++ < 64) {
+      const tag = tagOf(cur);
+      if (!tag || tag === '#document' || tag === 'html') break;
+      if (cur.id && parts.length > 0) {
+        parts.unshift('#' + cssEscapeIdent(cur.id));
+        break;
+      }
+      let seg = tag;
+      const classes = [];
+      try {
+        if (cur.classList && typeof cur.classList.length === 'number') {
+          for (let i = 0; i < cur.classList.length; i++) classes.push(cur.classList[i]);
+        } else if (typeof cur.className === 'string') {
+          classes.push.apply(classes, cur.className.trim().split(/\s+/).filter(Boolean));
+        } else if (cur.className && typeof cur.className.baseVal === 'string') {
+          classes.push.apply(classes, cur.className.baseVal.trim().split(/\s+/).filter(Boolean));
+        }
+      } catch (_) {}
+      const usableClasses = classes.slice(0, 2);
+      if (usableClasses.length) seg += '.' + usableClasses.map(cssEscapeIdent).join('.');
+      const parent = cur.parentElement || cur.parentNode;
+      if (parent && parent.children) {
+        try {
+          const siblings = Array.prototype.slice.call(parent.children).filter(s => tagOf(s) === tag);
+          if (siblings.length > 1) {
+            const idx = siblings.indexOf(cur);
+            if (idx >= 0) seg += ':nth-of-type(' + (idx + 1) + ')';
+          }
+        } catch (_) {}
+      }
+      parts.unshift(seg);
+      if (tag === 'body') break;
+      cur = parent;
+    }
+    return parts.join(' > ');
+  }
+
+  // 提取元素文本摘要并做空白归一与截断，缺文本时回退到可读属性
+  function extractElementSummary(el, maxLen) {
+    const limit = Number.isFinite(Number(maxLen)) && Number(maxLen) > 0 ? Math.floor(Number(maxLen)) : 80;
+    if (!el) return '';
+    let raw = '';
+    if (typeof el.innerText === 'string' && el.innerText.trim()) raw = el.innerText;
+    else if (typeof el.textContent === 'string' && el.textContent.trim()) raw = el.textContent;
+    if (!raw) {
+      const attrs = ['aria-label', 'title', 'alt', 'placeholder'];
+      if (typeof el.getAttribute === 'function') {
+        for (const name of attrs) {
+          try {
+            const value = el.getAttribute(name);
+            if (value && String(value).trim()) { raw = String(value); break; }
+          } catch (_) {}
+        }
+      }
+      if (!raw) raw = el.ariaLabel || el.title || el.alt || el.placeholder || '';
+    }
+    if (!raw) {
+      const tag = String(el.tagName || el.nodeName || '元素').toLowerCase();
+      raw = '<' + tag + '>';
+    }
+    const text = String(raw).replace(/\s+/g, ' ').trim();
+    if (text.length <= limit) return text;
+    return text.slice(0, Math.max(1, limit - 1)) + '…';
+  }
+
+  // 组装结构化元素批注提示词（包含页面/路径、选择器、文本摘要、视口、快照引用与批注）
+  function formatElementAnnotationPrompt(info) {
+    const data = info && typeof info === 'object' ? info : {};
+    const url = data.url || data.pageUrl || data.page_url || data.path || data.filePath || data.file_path || data.rel || '';
+    const selector = data.selector || data.cssSelector || data.css_selector || '';
+    const summaryRaw = data.summary != null ? data.summary : (data.textSummary != null ? data.textSummary : (data.text != null ? data.text : ''));
+    let viewport = data.viewport || data.viewportSize || null;
+    let vw = '', vh = '';
+    if (viewport && typeof viewport === 'object') {
+      vw = viewport.width != null ? viewport.width : (viewport.w != null ? viewport.w : '');
+      vh = viewport.height != null ? viewport.height : (viewport.h != null ? viewport.h : '');
+    } else if (typeof viewport === 'string') {
+      const vm = /(\d+)\s*[x×X]\s*(\d+)/.exec(viewport);
+      if (vm) { vw = vm[1]; vh = vm[2]; }
+    }
+    if (vw === '') vw = data.viewportWidth != null ? data.viewportWidth : (data.width != null ? data.width : (data.vw != null ? data.vw : ''));
+    if (vh === '') vh = data.viewportHeight != null ? data.viewportHeight : (data.height != null ? data.height : (data.vh != null ? data.vh : ''));
+    const viewportText = (vw !== '' || vh !== '') ? String(vw === '' ? '?' : vw) + 'x' + String(vh === '' ? '?' : vh) : '未知';
+    const note = data.note != null ? data.note : (data.comment != null ? data.comment : (data.annotation != null ? data.annotation : ''));
+    const snapshot = data.snapshot || data.snapshotRef || data.snapshot_ref || data.previewRef || '';
+    const rect = data.rect || data.bounds || null;
+    const lines = ['【前端元素批注】'];
+    lines.push('页面：' + (url ? String(url) : '（未提供）'));
+    lines.push('CSS 选择器：' + (selector ? String(selector) : '（未提供）'));
+    lines.push('元素文本摘要：' + (summaryRaw ? String(summaryRaw) : '（无文本）'));
+    lines.push('视口信息：' + viewportText);
+    if (rect && typeof rect === 'object') {
+      const rx = Math.round(Number(rect.x != null ? rect.x : (rect.left || 0)) || 0);
+      const ry = Math.round(Number(rect.y != null ? rect.y : (rect.top || 0)) || 0);
+      const rw = Math.round(Number(rect.width || 0) || 0);
+      const rh = Math.round(Number(rect.height || 0) || 0);
+      lines.push('元素边界：' + rx + ',' + ry + ' ' + rw + 'x' + rh);
+    }
+    if (snapshot) lines.push('预览快照/引用：' + String(snapshot));
+    lines.push('用户批注：' + (String(note == null ? '' : note).trim() || '（未填写）'));
+    lines.push('请定位上述选择器对应的元素并按批注调整样式/交互。');
+    return lines.join('\n');
+  }
+
+  // 生成同源页面的轻量快照引用（页面 URL/源 + 视口 + 元素 DOM 片段）
+  function capturePreviewSnapshot(iframe, el, meta) {
+    const data = meta && typeof meta === 'object' ? meta : {};
+    let outer = '';
+    try {
+      if (el && el.outerHTML) outer = String(el.outerHTML).replace(/\s+/g, ' ').slice(0, 240);
+    } catch (_) {}
+    const vp = data.viewport && data.viewport.width != null
+      ? String(data.viewport.width) + 'x' + String(data.viewport.height) : '';
+    const parts = [];
+    if (data.url) parts.push('源 ' + data.url);
+    if (vp) parts.push('视口 ' + vp);
+    if (data.selector) parts.push('元素 ' + data.selector);
+    if (outer) parts.push('DOM快照 ' + outer);
+    return parts.join(' | ') || '当前预览快照引用';
+  }
+
+  // 注入点选批注所需的轻量样式（不改动其他样式文件）
+  function ensurePreviewAnnotStyles() {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+    try {
+      if (typeof document.getElementById === 'function' && document.getElementById('pvAnnotStyles')) return;
+      const style = document.createElement('style');
+      style.id = 'pvAnnotStyles';
+      style.textContent = [
+        '.pv-dev-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid rgba(128,138,160,.22);font-size:12px;line-height:1.4}',
+        '.pv-dev-label{color:#8b93a1;white-space:nowrap}',
+        '.pv-dev-input{flex:1;min-width:160px;height:28px;padding:0 8px;border-radius:6px;border:1px solid rgba(128,138,160,.35);background:transparent;color:inherit;font-size:12px}',
+        '.pv-stage{position:relative;display:flex;flex-direction:column;flex:1;min-height:0;height:100%}',
+        '.pv-stage .preview-frame{flex:1;min-height:0}',
+        '.pv-dev-frame.is-annotating{cursor:crosshair}',
+        '.pv-annot-hint{align-self:flex-start;margin:6px 8px;padding:4px 10px;border-radius:999px;background:rgba(77,141,255,.16);color:#6ea2ff;font-size:12px;pointer-events:none}',
+        '.pv-annot-pop{position:absolute;z-index:40;width:280px;max-width:calc(100% - 16px);box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid rgba(128,138,160,.35);background:#1c212b;color:#e8edf5;box-shadow:0 10px 28px rgba(0,0,0,.35);font-size:12px}',
+        '.pv-annot-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}',
+        '.pv-annot-pop-head code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#8fb7ff}',
+        '.pv-annot-close{border:0;background:transparent;color:#9aa4b2;cursor:pointer;font-size:16px;line-height:1;padding:0 4px}',
+        '.pv-annot-sum{color:#9aa4b2;margin-bottom:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.pv-annot-input{width:100%;box-sizing:border-box;height:30px;padding:0 8px;border-radius:6px;border:1px solid rgba(128,138,160,.35);background:rgba(255,255,255,.04);color:#e8edf5;font-size:12px}',
+        '.pv-annot-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}',
+        '.pv-annot-tip{color:#7f8896;font-size:11px}',
+        '.pv-annot-fallback{position:absolute;z-index:35;left:12px;right:12px;bottom:12px;max-width:520px;margin:0 auto;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid rgba(128,138,160,.35);background:#1c212b;color:#e8edf5;box-shadow:0 10px 28px rgba(0,0,0,.35);font-size:12px}',
+        '.pv-annot-fallback-title{font-weight:600;margin-bottom:4px}',
+        '.pv-annot-fallback-hint{color:#9aa4b2;margin-bottom:8px;line-height:1.5}',
+        '.pv-annot-fallback-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px}',
+        '.pv-annot-fallback-grid .pv-annot-input{min-width:0}',
+        '.pv-annot-fallback-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}'
+      ].join('');
+      const host = document.head || document.documentElement;
+      if (host && typeof host.appendChild === 'function') host.appendChild(style);
+    } catch (_) { /* 样式注入失败不影响功能 */ }
+  }
+
+  // 当前预览页面的批注目标地址（优先本机开发预览，其次同源 HTML 工作区文件）
+  function currentPreviewTarget(tab) {
+    if (preview.dev && preview.dev.url) return preview.dev.url;
+    if (tab && tab.kind === 'html' && tab.body && !tab.body.error) return previewRawUrl(tab.rel);
+    return '';
+  }
+
+  // 是否展示本机开发预览工具条：local 模式全量展示，其余仅在可批注 HTML 预览时展示
+  function shouldShowDevPreview(tab) {
+    if (isLocalModeActive()) return true;
+    const target = currentPreviewTarget(tab);
+    return !!target && isLocalAnnotateEligible(target);
+  }
+
+  // 点选批注开关按钮（data 属性绑定，允许工具栏与开发预览条复用同一动作）
+  function renderAnnotateToggleButton(tab) {
+    const target = currentPreviewTarget(tab);
+    const hasFrame = !!(preview.dev && preview.dev.url) || !!(tab && tab.kind === 'html' && tab.body && !tab.body.error);
+    const canAnnotate = !!target && hasFrame && isLocalAnnotateEligible(target);
+    const on = !!(preview.dev && preview.dev.annotate) && canAnnotate;
+    const title = canAnnotate ? '点选页面元素添加样式批注' : '当前预览不支持元素批注';
+    return '<button type="button" id="pvAnnotate" class="pv-op-btn pv-op-annotate' + (on ? ' is-on' : '') + '" data-pv-annotate-toggle="1"' +
+      (canAnnotate ? '' : ' disabled') + ' title="' + title + '">' + pvIcon('edit') +
+      '<span>点选元素批注</span></button>';
+  }
+
+  // 本机开发预览工具条：地址输入、加载/返回与批注开关（不占用普通文件预览简洁度）
+  function renderDevPreviewBar(tab) {
+    if (!shouldShowDevPreview(tab)) return '';
+    const devUrl = (preview.dev && preview.dev.url) || '';
+    const toggle = tab ? '' : renderAnnotateToggleButton(tab);
+    return '<div class="pv-dev-bar" id="pvDevBar">' +
+      '<span class="pv-dev-label">本机开发预览</span>' +
+      '<input type="text" id="pvDevUrl" class="soft-input pv-dev-input" placeholder="http://127.0.0.1:5173" value="' + esc(devUrl) + '" aria-label="本机开发预览地址">' +
+      '<button type="button" id="pvDevLoad" class="pv-op-btn" title="加载本机开发服务">加载</button>' +
+      (devUrl ? '<button type="button" id="pvDevExit" class="pv-op-btn" title="关闭本机预览并回到文件预览">返回文件</button>' : '') +
+      toggle + '</div>';
+  }
+
+  // 点选批注中的等待提示条
+  function renderAnnotateHintHtml(text) {
+    return '<div class="pv-annot-hint" id="pvAnnotHint">' + esc(text) + '</div>';
+  }
+
+  // 本机开发预览 iframe 正文（跨端口时后续由 setupPreviewAnnotation 优雅降级）
+  function renderDevPreviewBody() {
+    const url = (preview.dev && preview.dev.url) || '';
+    const annotating = !!(preview.dev && preview.dev.annotate);
+    return '<div class="pv-stage" id="pvStage" style="position:relative;display:flex;flex-direction:column;flex:1;min-height:0;height:100%">' +
+      '<iframe class="preview-frame pv-dev-frame' + (annotating ? ' is-annotating' : '') + '" id="pvPreviewFrame" data-pv-src="' + esc(url) + '" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups" src="' + esc(url) + '"></iframe>' +
+      (annotating ? renderAnnotateHintHtml('点选元素批注已开启：点击页面元素添加批注，Esc 取消选择') : '') +
+      '</div>';
+  }
+
+  // 安全的 iframe 同源文档读取：跨域/沙箱访问被拒绝时返回 null，绝不抛出 SecurityError
+  function safeIframeDocument(iframe) {
+    if (!iframe) return null;
+    try {
+      const win = iframe.contentWindow;
+      if (win) void win.location.href;
+      const doc = iframe.contentDocument || (win && win.document);
+      if (!doc) return null;
+      void doc.documentElement;
+      return doc;
+    } catch (_) { return null; }
+  }
+
+  // 读取预览视口尺寸，同源不可读时退回 iframe 盒尺寸
+  function readIframeViewport(iframe, doc) {
+    try {
+      const win = doc && (doc.defaultView || iframe && iframe.contentWindow);
+      if (win && win.innerWidth && win.innerHeight)
+        return { width: Math.round(win.innerWidth), height: Math.round(win.innerHeight) };
+    } catch (_) {}
+    try {
+      if (iframe && typeof iframe.getBoundingClientRect === 'function') {
+        const rect = iframe.getBoundingClientRect();
+        if (rect && rect.width && rect.height) return { width: Math.round(rect.width), height: Math.round(rect.height) };
+      }
+    } catch (_) {}
+    return { width: 0, height: 0 };
+  }
+
+  // 当前预览页面对外展示的引用（URL 或工作区文件路径）
+  function currentPreviewPageRef(iframe) {
+    if (preview.dev && preview.dev.url) return preview.dev.url;
+    const tab = activeTab();
+    if (tab && tab.rel) return tab.rel;
+    try {
+      if (iframe) {
+        const src = iframe.getAttribute ? iframe.getAttribute('src') : '';
+        if (src) return src;
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  // 定位对话输入框（复用 index.html 的 promptInput 与草稿自动保存逻辑）
+  function getComposerInput() {
+    if (typeof document === 'undefined') return null;
+    return document.getElementById('promptInput') ||
+      document.querySelector('.composer-textarea') || document.querySelector('textarea');
+  }
+
+  // 将元素批注写入对话输入区并触发草稿保存与聚焦
+  function appendAnnotationToDraft(promptText) {
+    const text = String(promptText == null ? '' : promptText).trim();
+    if (!text) return false;
+    const input = getComposerInput();
+    if (!input) { showToast('未找到对话输入框'); return false; }
+    const cur = String(input.value || '');
+    input.value = (cur ? cur + (/\s$/.test(cur) ? '' : '\n\n') : '') + text;
+    try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) {}
+    try { input.focus(); } catch (_) {}
+    try {
+      if (typeof input.setSelectionRange === 'function') {
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+      }
+    } catch (_) {}
+    showToast('已将元素批注写入对话输入框');
+    return true;
+  }
+
+  // 清理上一次点选批注的监听与临时浮层
+  function cleanupPreviewAnnotation() {
+    if (preview.annotDocCleanup) {
+      try { preview.annotDocCleanup(); } catch (_) {}
+      preview.annotDocCleanup = null;
+    }
+    if (preview.annotGlobalCleanup) {
+      try { preview.annotGlobalCleanup(); } catch (_) {}
+      preview.annotGlobalCleanup = null;
+    }
+    if (preview.annotFrameCleanup) {
+      try { preview.annotFrameCleanup(); } catch (_) {}
+      preview.annotFrameCleanup = null;
+    }
+    if (Array.isArray(preview.annotTimers)) {
+      preview.annotTimers.forEach(timer => { try { clearTimeout(timer); } catch (_) {} });
+      preview.annotTimers = [];
+    }
+  }
+
+  // 极简批注浮层：Enter 提交（不拦截 IME 选词），Esc 取消
+  function openAnnotationPopup(el, ctx) {
+    const data = ctx || {};
+    const stage = data.stage;
+    const iframe = data.iframe;
+    if (!stage || typeof document === 'undefined' || typeof document.createElement !== 'function') return { close: () => {} };
+    ensurePreviewAnnotStyles();
+    const old = stage.querySelector('.pv-annot-pop');
+    if (old) old.remove();
+    const selector = buildUniqueCssSelector(el);
+    const summary = extractElementSummary(el);
+    const viewport = readIframeViewport(iframe, data.doc);
+    const frameHref = (() => {
+      try { if (data.doc && data.doc.defaultView && data.doc.defaultView.location) return data.doc.defaultView.location.href; } catch (_) {}
+      try { if (iframe && iframe.getAttribute) return iframe.getAttribute('src') || ''; } catch (_) {}
+      return '';
+    })();
+    const pageRef = currentPreviewPageRef(iframe);
+    const pop = document.createElement('div');
+    pop.className = 'pv-annot-pop';
+    pop.id = 'pvAnnotPop';
+    pop.innerHTML = '<div class="pv-annot-pop-head"><code title="' + esc(selector) + '">' + esc(selector || '未生成选择器') + '</code>' +
+      '<button type="button" class="pv-annot-close" id="pvAnnotCancel" title="取消 (Esc)" aria-label="取消">×</button></div>' +
+      '<div class="pv-annot-sum" title="' + esc(summary) + '">' + esc(summary) + ' · ' + viewport.width + 'x' + viewport.height + '</div>' +
+      '<input type="text" id="pvAnnotNote" class="pv-annot-input" placeholder="描述要修改的样式/交互，Enter 提交" autocomplete="off">' +
+      '<div class="pv-annot-actions"><span class="pv-annot-tip">Esc 取消 · Enter 提交</span>' +
+      '<button type="button" id="pvAnnotSubmit" class="pv-op-btn is-primary">写入对话</button></div>';
+    stage.appendChild(pop);
+    // 定位到元素下方，越界时翻到元素上方
+    try {
+      const stageRect = stage.getBoundingClientRect ? stage.getBoundingClientRect() : { left: 0, top: 0, width: 400, height: 600 };
+      const frameRect = iframe && iframe.getBoundingClientRect ? iframe.getBoundingClientRect() : stageRect;
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, bottom: 0, width: 0, height: 0 };
+      let left = (frameRect.left - stageRect.left) + rect.left;
+      let top = (frameRect.top - stageRect.top) + rect.bottom + 8;
+      left = Math.max(8, Math.min(left, Math.max(8, (stageRect.width || 400) - 288)));
+      if (top + 140 > (stageRect.height || 600) - 8)
+        top = Math.max(8, (frameRect.top - stageRect.top) + rect.top - 148);
+      pop.style.left = Math.round(left) + 'px';
+      pop.style.top = Math.round(top) + 'px';
+    } catch (_) {}
+    const input = pop.querySelector('#pvAnnotNote');
+    let composing = false;
+    let closed = false;
+    const clearSelection = typeof data.clearSelection === 'function' ? data.clearSelection : () => {};
+    const onGlobalKey = ev => {
+      if (ev.key === 'Escape') { ev.preventDefault(); close(); clearSelection(); }
+    };
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      try { document.removeEventListener('keydown', onGlobalKey, true); } catch (_) {}
+      if (preview.annotGlobalCleanup === onGlobalKey) preview.annotGlobalCleanup = null;
+      try { pop.remove(); } catch (_) {}
+    };
+    const submit = () => {
+      const note = String(input ? input.value : '').trim();
+      const rect = (() => {
+        try {
+          if (el && typeof el.getBoundingClientRect === 'function') {
+            const r = el.getBoundingClientRect();
+            return { x: r.left, y: r.top, width: r.width, height: r.height };
+          }
+        } catch (_) {}
+        return null;
+      })();
+      const snapshot = capturePreviewSnapshot(iframe, el, {
+        url: frameHref || pageRef, viewport, selector
+      });
+      const prompt = formatElementAnnotationPrompt({
+        url: pageRef || frameHref, selector, summary, viewport, rect,
+        snapshot, note: note || '请优化该元素的样式与布局'
+      });
+      appendAnnotationToDraft(prompt);
+      close();
+      clearSelection();
+    };
+    try { document.addEventListener('keydown', onGlobalKey, true); preview.annotGlobalCleanup = onGlobalKey; } catch (_) {}
+    if (input) {
+      input.addEventListener('compositionstart', () => { composing = true; });
+      input.addEventListener('compositionend', () => { composing = false; });
+      input.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); close(); clearSelection(); return; }
+        if (ev.key === 'Enter') {
+          if (ev.isComposing || composing || ev.keyCode === 229 || ev.key === 'Process') return;
+          ev.preventDefault();
+          submit();
+        }
+      });
+      try { input.focus({ preventScroll: true }); } catch (_) { try { input.focus(); } catch (_) {} }
+    }
+    const cancelBtn = pop.querySelector('#pvAnnotCancel');
+    if (cancelBtn) cancelBtn.onclick = () => { close(); clearSelection(); };
+    const submitBtn = pop.querySelector('#pvAnnotSubmit');
+    if (submitBtn) submitBtn.onclick = submit;
+    return { close };
+  }
+
+  // 同源 iframe 注入：轻量高亮框 + hover/click 监听 + 父级批注浮层
+  function attachIframeAnnotate(iframe, doc, stage) {
+    if (!doc || !doc.documentElement) return;
+    try {
+      const oldStyle = doc.getElementById && doc.getElementById('__tailai_annot_style');
+      if (oldStyle) oldStyle.remove();
+      const oldBox = doc.getElementById && doc.getElementById('__tailai_annot_highlight');
+      if (oldBox) oldBox.remove();
+    } catch (_) {}
+    const host = doc.body || doc.documentElement;
+    if (!host || typeof doc.createElement !== 'function') return;
+    const hl = doc.createElement('div');
+    hl.id = '__tailai_annot_highlight';
+    hl.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #4d8dff;background:rgba(77,141,255,.14);border-radius:3px;box-sizing:border-box;display:none;';
+    host.appendChild(hl);
+    let locked = null;
+    let activePopup = null;
+    const prevCursor = doc.documentElement.style && doc.documentElement.style.cursor || '';
+    try { if (doc.documentElement.style) doc.documentElement.style.cursor = 'crosshair'; } catch (_) {}
+    const positionHighlight = target => {
+      try {
+        if (!target || typeof target.getBoundingClientRect !== 'function') { hl.style.display = 'none'; return; }
+        const r = target.getBoundingClientRect();
+        hl.style.display = 'block';
+        hl.style.left = r.left + 'px';
+        hl.style.top = r.top + 'px';
+        hl.style.width = Math.max(0, r.width) + 'px';
+        hl.style.height = Math.max(0, r.height) + 'px';
+      } catch (_) { hl.style.display = 'none'; }
+    };
+    const clearSelection = () => {
+      locked = null;
+      hl.style.display = 'none';
+      if (activePopup) { try { activePopup.close(); } catch (_) {} activePopup = null; }
+    };
+    const onMove = ev => {
+      if (locked) return;
+      const target = ev && ev.target;
+      if (!target || target === hl) return;
+      positionHighlight(target);
+    };
+    const onClick = ev => {
+      const target = ev && ev.target;
+      if (!target || target === hl) return;
+      if (ev.preventDefault) ev.preventDefault();
+      if (ev.stopPropagation) ev.stopPropagation();
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+      locked = target;
+      positionHighlight(target);
+      if (activePopup) { try { activePopup.close(); } catch (_) {} }
+      activePopup = openAnnotationPopup(target, { doc, iframe, stage, clearSelection });
+    };
+    const onKey = ev => {
+      if (ev && ev.key === 'Escape') {
+        if (ev.preventDefault) ev.preventDefault();
+        clearSelection();
+      }
+    };
+    const onViewport = () => { if (locked) positionHighlight(locked); };
+    try {
+      doc.addEventListener('mousemove', onMove, true);
+      doc.addEventListener('click', onClick, true);
+      doc.addEventListener('keydown', onKey, true);
+      doc.addEventListener('scroll', onViewport, true);
+      doc.addEventListener('resize', onViewport, true);
+    } catch (_) {}
+    const cleanup = () => {
+      clearSelection();
+      try {
+        doc.removeEventListener('mousemove', onMove, true);
+        doc.removeEventListener('click', onClick, true);
+        doc.removeEventListener('keydown', onKey, true);
+        doc.removeEventListener('scroll', onViewport, true);
+        doc.removeEventListener('resize', onViewport, true);
+      } catch (_) {}
+      try { if (doc.documentElement.style) doc.documentElement.style.cursor = prevCursor; } catch (_) {}
+      try { if (hl && hl.parentNode) hl.parentNode.removeChild(hl); } catch (_) {}
+    };
+    preview.annotDocCleanup = cleanup;
+  }
+
+  // 跨域/跨端口的优雅降级面板：手动粘贴选择器或填写坐标 + 批注，绝不抛 SecurityError
+  function showAnnotateFallback(stage, reason) {
+    if (!stage || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+    if (stage.querySelector('.pv-annot-fallback')) return;
+    ensurePreviewAnnotStyles();
+    const iframe = document.getElementById('pvPreviewFrame');
+    const viewport = readIframeViewport(iframe, null);
+    const pageRef = currentPreviewPageRef(iframe);
+    let frameSrc = pageRef;
+    try { if (iframe && iframe.getAttribute) frameSrc = iframe.getAttribute('src') || pageRef; } catch (_) {}
+    const panel = document.createElement('div');
+    panel.className = 'pv-annot-fallback';
+    panel.id = 'pvAnnotFallback';
+    panel.innerHTML = '<div class="pv-annot-fallback-title">该预览受同源策略限制，已切换为手动批注</div>' +
+      '<div class="pv-annot-fallback-hint">' + esc(reason || '跨端口 / 跨域 iframe 无法直接注入点选脚本') +
+      '。请在开发者工具复制 CSS 选择器后粘贴到下方，或填写元素坐标与批注（视口 ' + viewport.width + 'x' + viewport.height + '）。</div>' +
+      '<div class="pv-annot-fallback-grid">' +
+      '<input type="text" id="pvFallbackSelector" class="pv-annot-input" placeholder="CSS 选择器，如 .btn-primary" autocomplete="off">' +
+      '<input type="text" id="pvFallbackText" class="pv-annot-input" placeholder="元素文本摘要（可选）" autocomplete="off">' +
+      '<input type="text" id="pvFallbackRect" class="pv-annot-input" placeholder="坐标 x,y,w,h（可选）" autocomplete="off">' +
+      '<input type="text" id="pvFallbackNote" class="pv-annot-input" placeholder="批注说明，Enter 提交" autocomplete="off">' +
+      '</div><div class="pv-annot-fallback-foot"><span class="pv-annot-tip">Esc 退出批注 · Enter 提交</span>' +
+      '<span><button type="button" id="pvFallbackClose" class="pv-op-btn">退出批注</button> ' +
+      '<button type="button" id="pvFallbackSubmit" class="pv-op-btn is-primary">写入对话</button></span></div>';
+    stage.appendChild(panel);
+    const selectorInput = panel.querySelector('#pvFallbackSelector');
+    const textInput = panel.querySelector('#pvFallbackText');
+    const rectInput = panel.querySelector('#pvFallbackRect');
+    const noteInput = panel.querySelector('#pvFallbackNote');
+    let composing = false;
+    const closePanel = () => {
+      try { panel.remove(); } catch (_) {}
+      if (preview.annotGlobalCleanup === onGlobalKey) preview.annotGlobalCleanup = null;
+      try { document.removeEventListener('keydown', onGlobalKey, true); } catch (_) {}
+    };
+    const onGlobalKey = ev => {
+      if (ev.key === 'Escape') { ev.preventDefault(); preview.dev.annotate = false; closePanel(); renderPreviewShell(); }
+    };
+    const submit = () => {
+      const selector = String(selectorInput ? selectorInput.value : '').trim();
+      const summary = String(textInput ? textInput.value : '').trim();
+      const note = String(noteInput ? noteInput.value : '').trim();
+      const rectRaw = String(rectInput ? rectInput.value : '').trim();
+      if (!selector && !rectRaw && !note) { showToast('请填写 CSS 选择器、坐标或批注说明'); return; }
+      let rect = null;
+      const rm = /(-?\d+(?:\.\d+)?)\s*[,，\s]\s*(-?\d+(?:\.\d+)?)(?:\s*[,，\s]\s*(-?\d+(?:\.\d+)?)\s*[,，\s]\s*(-?\d+(?:\.\d+)?))?/.exec(rectRaw);
+      if (rm) rect = { x: Number(rm[1]), y: Number(rm[2]), width: Number(rm[3] || 0), height: Number(rm[4] || 0) };
+      const snapshot = capturePreviewSnapshot(iframe, null, { url: frameSrc, viewport, selector });
+      const prompt = formatElementAnnotationPrompt({
+        url: pageRef || frameSrc, selector, summary,
+        viewport, rect, snapshot, note: note || '请优化该元素的样式与布局'
+      });
+      appendAnnotationToDraft(prompt);
+      closePanel();
+    };
+    try { document.addEventListener('keydown', onGlobalKey, true); preview.annotGlobalCleanup = onGlobalKey; } catch (_) {}
+    [selectorInput, textInput, rectInput, noteInput].forEach(input => {
+      if (!input) return;
+      input.addEventListener('compositionstart', () => { composing = true; });
+      input.addEventListener('compositionend', () => { composing = false; });
+      input.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape') { ev.preventDefault(); preview.dev.annotate = false; closePanel(); renderPreviewShell(); return; }
+        if (ev.key === 'Enter') {
+          if (ev.isComposing || composing || ev.keyCode === 229 || ev.key === 'Process') return;
+          ev.preventDefault();
+          submit();
+        }
+      });
+    });
+    const submitBtn = panel.querySelector('#pvFallbackSubmit');
+    if (submitBtn) submitBtn.onclick = submit;
+    const closeBtn = panel.querySelector('#pvFallbackClose');
+    if (closeBtn) closeBtn.onclick = () => { preview.dev.annotate = false; closePanel(); renderPreviewShell(); };
+  }
+
+  // 渲染后按需绑定同源 iframe 点选批注或拉起跨域降级面板
+  function setupPreviewAnnotation() {
+    cleanupPreviewAnnotation();
+    if (!preview.dev || !preview.dev.annotate) return;
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const iframe = document.getElementById('pvPreviewFrame');
+    const stage = document.getElementById('pvStage');
+    if (!iframe || !stage) return;
+    ensurePreviewAnnotStyles();
+    let attached = false;
+    const fallback = () => showAnnotateFallback(stage, '跨端口 / 跨域 iframe 无法读取页面内容，已自动降级为手动选择器或坐标批注');
+    const tryAttach = () => {
+      if (attached || !preview.dev || !preview.dev.annotate) return;
+      const doc = safeIframeDocument(iframe);
+      if (!doc || !doc.documentElement) { fallback(); return; }
+      const src = (() => { try { return String(iframe.getAttribute ? iframe.getAttribute('src') || '' : ''); } catch (_) { return ''; } })();
+      let currentHref = '';
+      try { currentHref = doc.defaultView && doc.defaultView.location ? String(doc.defaultView.location.href || '') : ''; } catch (_) {}
+      // iframe 仍停在 about:blank 时等待 load，避免注入被导航清空
+      if (src && src !== 'about:blank' && currentHref === 'about:blank') return;
+      if ((!doc.body || doc.readyState === 'loading') && src && src !== 'about:blank') return;
+      attached = true;
+      attachIframeAnnotate(iframe, doc, stage);
+    };
+    const onLoad = () => { tryAttach(); };
+    try { iframe.addEventListener('load', onLoad); } catch (_) {}
+    preview.annotFrameCleanup = () => { try { iframe.removeEventListener('load', onLoad); } catch (_) {} };
+    tryAttach();
+    if (!attached) {
+      const timer = setTimeout(() => {
+        if (!preview.dev || !preview.dev.annotate || attached) return;
+        if (stage.querySelector('.pv-annot-fallback')) return;
+        if (!safeIframeDocument(iframe)) fallback();
+      }, 180);
+      preview.annotTimers.push(timer);
+    }
+  }
+
   // 打开实时预览弹窗：workspaceDir 为外部（消息胶囊/预览桥）解析出的允许工作区目录
   async function openPreviewSheet(initialRelPath, workspaceDir) {
     if(typeof activateRightDockMode==='function')activateRightDockMode('files');
     preview.tabs = []; preview.active = 0; preview.autoSync = false; preview.treeFilter = '';
+    preview.dev = { url: '', annotate: false };
+    cleanupPreviewAnnotation();
     // 仅当传入有效 workspace_dir 时记录，保证后续预览请求锚定同一工作区
     preview.workspace = typeof workspaceDir === 'string' && workspaceDir ? workspaceDir : '';
     stopPreviewTimer(); renderPreviewShell();
@@ -600,7 +1292,13 @@
     switch (tab.kind) {
       case 'markdown': return '<div class="preview-md">' + (tab.body.rendered_html ||
         (typeof renderMarkdown === 'function' ? renderMarkdown(tab.body.content || '', 'preview-md') : '<pre class="preview-code"><code>' + esc(tab.body.content || '') + '</code></pre>')) + '</div>';
-      case 'html': return '<iframe class="preview-frame" sandbox="allow-scripts" src="' + raw + '"></iframe>';
+      case 'html': {
+        const annotating = !!(preview.dev && preview.dev.annotate);
+        const sandbox = annotating ? 'allow-scripts allow-same-origin' : 'allow-scripts';
+        return '<div class="pv-stage" id="pvStage" style="position:relative;display:flex;flex-direction:column;flex:1;min-height:0;height:100%">' +
+          '<iframe class="preview-frame' + (annotating ? ' is-annotating' : '') + '" id="pvPreviewFrame" data-pv-src="' + esc(raw) + '" sandbox="' + sandbox + '" src="' + esc(raw) + '"></iframe>' +
+          (annotating ? renderAnnotateHintHtml('点选元素批注已开启：点击页面元素添加批注，Esc 取消选择') : '') + '</div>';
+      }
       case 'image': return '<img class="preview-img" src="' + raw + '" alt="' + esc(tab.rel) + '">';
       case 'pdf': return '<iframe class="preview-frame" src="' + raw + '"></iframe>';
       case 'office': return '<iframe class="preview-frame" src="' + previewPathUrl('/api/preview/office-pdf', tab.rel) + '"></iframe>';
@@ -696,9 +1394,10 @@
     const btn = (id, icon, label, cls) =>
       '<button type="button" id="' + id + '" class="pv-op-btn' + (cls ? ' ' + cls : '') + '" title="' + label + '">' +
       pvIcon(icon) + '<span>' + label + '</span></button>';
+    const annotateBtn = shouldShowDevPreview(tab) ? renderAnnotateToggleButton(tab) : '';
     const mainGroup = btn('pvRefresh', 'refresh', '刷新') +
       '<button type="button" id="pvAuto" class="pv-op-btn' + (preview.autoSync ? ' is-on' : '') + '" title="自动同步">' +
-      pvIcon('sync') + '<span>自动同步</span><span class="pv-sync-dot" aria-hidden="true"></span></button>';
+      pvIcon('sync') + '<span>自动同步</span><span class="pv-sync-dot" aria-hidden="true"></span></button>' + annotateBtn;
     const editGroup = (isEditableTab(tab) ? btn('pvToggle', 'edit', tab.mode === 'edit' ? '预览' : '编辑') : '') +
       (isEditableTab(tab) && tab.mode === 'edit' ? btn('pvSave', 'save', '保存', 'is-primary') : '');
     const endGroup = btn('pvDownload', 'download', '下载到本地') +
@@ -709,6 +1408,7 @@
   }
 
   function renderPreviewShell() {
+    ensurePreviewAnnotStyles();
     const tab = activeTab();
     // 已打开的同页重绘不再调用 openSheet（它会无条件归零），改为原地更新正文。
     const sheet = document.getElementById('sheetOverlay');
@@ -748,7 +1448,8 @@
       (tab ? renderMetaBar(tab) : '') +
       // 无标签时隐藏操作栏，避免留空边框。
       '<div class="pops"' + (tab ? '' : ' hidden') + '>' + (tab ? renderOpBar(tab) : '') + '</div>' +
-      '<div class="pbody">' + renderPreviewBody(tab) + '</div>' +
+      renderDevPreviewBar(tab) +
+      '<div class="pbody">' + ((preview.dev && preview.dev.url) ? renderDevPreviewBody() : renderPreviewBody(tab)) + '</div>' +
       (tab && tab.history ? renderHistory(tab) : '') + '</div></div>';
     if (samePage) {
       body.innerHTML = html;
@@ -795,6 +1496,43 @@
     bind('pvHistoryClose', loadPreviewHistory);
     bind('pvDownload', downloadActivePreviewFile);
     bind('pvToDraft', appendActivePreviewToDraft);
+    // 本机开发预览：安全校验后加载本机端口服务，或返回原文件预览
+    bind('pvDevLoad', () => {
+      const input = document.getElementById('pvDevUrl');
+      const normalized = normalizeLocalDevUrl(input ? input.value : '');
+      if (!normalized) { showToast('仅支持 localhost / 127.0.0.1 / [::1] 本机开发地址'); return; }
+      preview.dev.url = normalized;
+      preview.dev.annotate = false;
+      renderPreviewShell();
+      showToast('已加载本机开发预览：' + normalized);
+    });
+    bind('pvDevExit', () => {
+      preview.dev.url = '';
+      preview.dev.annotate = false;
+      renderPreviewShell();
+    });
+    const devInput = document.getElementById('pvDevUrl');
+    if (devInput) devInput.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        ev.preventDefault();
+        const loadBtn = document.getElementById('pvDevLoad');
+        if (loadBtn) loadBtn.click();
+      }
+    });
+    document.querySelectorAll('[data-pv-annotate-toggle]').forEach(el => el.onclick = () => {
+      const activeTabNow = activeTab();
+      const target = currentPreviewTarget(activeTabNow);
+      const hasFrame = !!(preview.dev && preview.dev.url) || !!(activeTabNow && activeTabNow.kind === 'html' && activeTabNow.body && !activeTabNow.body.error);
+      if (!hasFrame || !isLocalAnnotateEligible(target)) {
+        showToast('当前预览不支持元素点选批注');
+        return;
+      }
+      preview.dev.annotate = !preview.dev.annotate;
+      renderPreviewShell();
+      if (preview.dev.annotate) showToast('点选元素批注已开启，点击预览页面元素添加批注');
+    });
+    setupPreviewAnnotation();
     document.querySelectorAll('[data-rev]').forEach(el => el.onclick = () => loadPreviewRevision(el.dataset.rev));
     // 二进制信息卡内的动作按钮
     document.querySelectorAll('[data-pv-action]').forEach(el => el.onclick = () => {
@@ -948,5 +1686,14 @@
   window.openSubagentBoardSheet = openSubagentBoardSheet;
   // 路径直达预览桥：外部（消息正文胶囊等）可按原始路径打开预览，失败时优雅降级
   window.TailAIPreviewBridge = { openPreviewByPath };
+  // 本机开发预览与元素点选批注纯函数导出（便于单测与后续联动）
+  window.TailAIPreviewAnnotate = {
+    buildUniqueCssSelector,
+    normalizeLocalDevUrl,
+    formatElementAnnotationPrompt,
+    isLocalAnnotateEligible,
+    extractElementSummary,
+    capturePreviewSnapshot
+  };
   window.CoworkPreviewBoard = { preview, coworkState, loadCoworkState, syncCoworkChip, openCoworkSkillsSheet, openPreviewSheet, openSubagentBoardSheet, stopPreviewTimer, openPreviewByPath };
 })();

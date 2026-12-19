@@ -120,7 +120,7 @@ class TestValidateSafePublicUrl:
         'http://192.168.1.1/router',              # 私网  # privacy-audit: ignore
         'http://169.254.169.254/latest/meta-data',  # 云元数据（链路本地）
         'http://169.254.1.2/x',                   # 链路本地
-        'http://' + '100.' + '64.1.1/x',                    # Tailscale CGNAT
+        'http://100.64.0.11/x',                    # Tailscale CGNAT  # privacy-audit: ignore
         'http://[::1]/x',                         # IPv6 回环
         'http://[fe80::1]/x',                     # IPv6 链路本地
         'http://[fd7a:115c:a1e0::1]/x',           # Tailscale ULA
@@ -317,8 +317,6 @@ class TestCheckWebWatch:
         # 指向不存在的显式二进制且固化路径为空时，应返回明确错误而不是崩溃。
         import modules.event_connectors as ec
         monkeypatch.setattr(ec.config, 'APP_ROOT', tmp_path)
-        # 不读取宿主机 /tmp/chromium，确保缺失二进制分支确定性执行。
-        monkeypatch.setattr(ec, '_resolve_chromium_bin', lambda explicit=None: '')
         spec = {'url': 'https://example.com/page', 'use_browser': True,
                 'chromium_bin': str(tmp_path / 'missing')}
         result = check_web_watch(spec, None, resolver=_public_resolver)

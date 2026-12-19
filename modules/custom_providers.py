@@ -28,10 +28,15 @@ from .telemetry_core import estimate_model_usage_cost_usd, estimate_text_tokens,
 from .db import HubDatabase
 from .exit_proxy import LocalExitProxyRouter
 
+try:
+    import pwd
+except ImportError:
+    pwd = None
+
 CUSTOM_PROVIDERS_KEY = "custom_providers"
 OFFICIAL_ID = "custom_openai_official"
 OFFICIAL_BASE = "https://api.openai.com/v1"
-OFFICIAL_DEFAULT_EXIT = "direct"
+OFFICIAL_DEFAULT_EXIT = "proxy_a"
 OFFICIAL_SETTING = "openai_official_config"
 BUDGET_FIELDS = ("daily_limit_usd", "total_limit_usd")
 BUDGET_INPUT_FIELDS = ("daily_limit_usd", "total_limit_usd", "total_limit_since")
@@ -45,7 +50,7 @@ KIMI_CONFIG_KEY = "kimi_coding_config"
 # 供应商一键预设：只含公开地址与建议参数，供前端新建渠道时带出，绝不包含密钥。
 PROVIDER_PRESETS = (
     dict(id="openai_official", name="OpenAI 官方 API", protocol="openai",
-         base_url="https://api.openai.com/v1", default_exit="direct",
+         base_url="https://api.openai.com/v1", default_exit="proxy_a",
          remote_quota_preset="openai_billing", suggested_cli="codex",
          hint="官方 Key 建议优先使用专用官方入口，可启用预算与模型白名单。"),
     dict(id="deepseek", name="DeepSeek", protocol="openai",
@@ -72,14 +77,14 @@ PROVIDER_PRESETS = (
          base_url="https://api.kimi.com/coding", default_exit="direct",
          remote_quota_preset="", suggested_cli="claude",
          hint="Kimi 编程套餐 Anthropic 兼容入口，仅限订阅账号使用。"),
-    dict(id="custom_usage", name="自定义用量汇总", protocol="openai",
-         base_url="", default_exit="direct",
-         remote_quota_preset="usage_summary", suggested_cli="codex",
-         hint="填写自定义 Base URL 后可启用 JSON 字段映射额度查询。"),
+    dict(id="air_outer", name="Air Outer", protocol="openai",
+         base_url="https://co.provider.example/v1", default_exit="direct",
+         remote_quota_preset="air_outer", suggested_cli="codex",
+         hint="自动识别桌面端用量汇总，支持限额与不限额两种展示。"),
     dict(id="anthropic_official", name="Anthropic 官方 API", protocol="anthropic",
-         base_url="https://api.anthropic.com", default_exit="direct",
+         base_url="https://api.anthropic.com", default_exit="residential",
          remote_quota_preset="", suggested_cli="claude",
-         hint="官方 Key 默认使用当前网络出口，可按需切换自定义出口。"),
+         hint="官方 Key 默认走美国 AT&T 家宽出口，避免风控拦截。"),
     dict(id="one_api", name="One-API / New-API 中转", protocol="openai",
          base_url="", default_exit="direct",
          remote_quota_preset="openai_billing", suggested_cli="codex",
@@ -89,7 +94,7 @@ PROVIDER_PRESETS = (
 # 默认放行的本机网关（Magpie / Sub2API 本地端口），动态登记只允许 127.0.0.1 的普通端口。
 _DEFAULT_LOCAL_GATEWAY_NETLOCS = ("127.0.0.1:3430", "127.0.0.1:8080")
 # 管理面板、SSH、DNS 等敏感端口严禁作为模型网关目标。
-_SENSITIVE_LOCAL_PORTS = frozenset({22, 53, 18788, 18880, 18881, 18882, 18891, 18892})
+_SENSITIVE_LOCAL_PORTS = frozenset({22, 53, 18788, 18880, 18891, 18892})
 _trusted_local_gateway_netlocs: tuple[str, ...] = ()
 
 
@@ -908,7 +913,7 @@ async def _fetch_models_and_meta(
         "x-api-key": key,
         "anthropic-version": "2023-06-01",
         "Accept": "application/json",
-        "User-Agent": "CrewDeck/2.1",
+        "User-Agent": "CrewDeck-Hub/2.1",
     }
 
     if clean_url == OFFICIAL_BASE:
@@ -1159,9 +1164,7 @@ async def _exec_local_tool(
             env = cli_platform.ensure_runner_env(os.environ.copy(), default_home=config.get_default_cli_home())
             preexec = None if cli_platform.is_windows_platform() else os.setsid
             try:
-                pw = config.get_runner_pw()
-                if pw is None:
-                    raise KeyError
+                pw = pwd.getpwnam("crewdeck")
                 env["HOME"] = pw.pw_dir
                 env["USER"] = pw.pw_name
                 if hasattr(os, 'geteuid') and os.geteuid() == 0:
@@ -1325,6 +1328,58 @@ def visual_content(prompt, workspace, attachments, responses):
     return parts if len(parts) > 1 or responses else prompt
 
 
+def _map_custom_tool_action(fn_name: str, parsed_args: Any) -> tuple[str, dict]:
+    args = parsed_args if isinstance(parsed_args, dict) else {}
+    if fn_name in ('write_file', 'edit_file'):
+        return 'file_write', {
+            'path': str(args.get('path') or ''),
+            'tool_name': fn_name,
+            'name': fn_name,
+        }
+    if fn_name in ('delete_file', 'remove_file', 'delete_path', 'rm'):
+        return 'file_delete', {
+            'path': str(args.get('path') or ''),
+            'tool_name': fn_name,
+            'name': fn_name,
+        }
+    if fn_name == 'run_command':
+        return 'shell_exec', {
+            'command': str(args.get('command') or ''),
+            'tool_name': fn_name,
+            'name': fn_name,
+        }
+    if fn_name in ('read_file', 'list_dir', 'search_files', 'inspect_diff'):
+        return 'mcp_tool', {
+            'tool_name': fn_name,
+            'name': fn_name,
+            'description': fn_name,
+            'read_only': True,
+        }
+    payload = {
+        'tool_name': fn_name,
+        'name': fn_name,
+        'description': str(args.get('task') or fn_name) if fn_name == 'run_subagent' else fn_name,
+    }
+    if fn_name == 'run_subagent':
+        payload['read_only'] = bool(args.get('read_only'))
+    return 'mcp_tool', payload
+
+
+async def _managed_auto_gate_tool(action_gate, fn_name: str, parsed_args: Any,
+                                  workspace_dir: str, thread_id: str) -> str:
+    """托管 Auto 工具执行前闸门：放行返回空串，拒绝/超时返回清晰拒绝文案。"""
+    from .acp_runtime import evaluate_managed_auto_action
+    action_type, payload = _map_custom_tool_action(fn_name, parsed_args)
+    result = await evaluate_managed_auto_action(
+        action_gate, action_type, payload, workspace_dir, thread_id or '')
+    if result.get('decision') == 'allow':
+        return ''
+    wait = result.get('wait') if isinstance(result.get('wait'), dict) else {}
+    status = str(wait.get('decision') or wait.get('status') or 'rejected')
+    reason = str(result.get('reason') or '未获批准')
+    return f'托管 Auto 审批未通过（{status}），已拒绝执行工具 {fn_name}：{reason}'
+
+
 async def run_openai_chat_agent_turn(
     provider: dict[str, Any],
     model: str,
@@ -1350,6 +1405,7 @@ async def run_openai_chat_agent_turn(
     subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
     advisor_enabled: bool = False,
     advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
+    action_gate: Any = None, workspace_root: str = '',
 ) -> tuple[int, str]:
     """流式调用 OpenAI 兼容接口，执行并回传工作区工具结果。"""
     v1_base = normalize_openai_v1_base(provider["base_url"])
@@ -1368,6 +1424,7 @@ async def run_openai_chat_agent_turn(
 
     is_plan = permission_mode == "plan"
     is_delegate = permission_mode == "delegate"
+    is_managed_auto = permission_mode == "managed_auto"
     from .subagent_harness import (clamp_delegate_max_parallel, clamp_review_rounds, delegate_parallel_strategy,
                                    resolve_default_subagent, resolve_subagent_runtime)
     if not default_subagent:
@@ -1380,7 +1437,7 @@ async def run_openai_chat_agent_turn(
     child_slots = asyncio.Semaphore(max_parallel)
     pending_review = {}
     review_nudged = False
-    allow_direct_writes = permission_mode == "auto"
+    allow_direct_writes = permission_mode in ("auto", "managed_auto")
     # 小单直做豁免与子代理侧验收闭环参数统一读运行默认值（支持本轮显式覆盖）。
     runtime_cfg = resolve_subagent_runtime(
         db,
@@ -1401,7 +1458,7 @@ async def run_openai_chat_agent_turn(
                 tool['function']['parameters']['properties']['harness'], enum=harness_ids)
             tools_spec[index] = tool
     try:
-        depth = subagent_depth if subagent_depth is not None else int(config.get_env('TAILAI_SUBAGENT_DEPTH') or '0')
+        depth = subagent_depth if subagent_depth is not None else int(os.getenv('TAILAI_SUBAGENT_DEPTH') or '0')
     except ValueError:
         depth = 2
     if depth >= 2:
@@ -1415,7 +1472,7 @@ async def run_openai_chat_agent_turn(
         Path(workspace_dir) / "AGENTS.md",
         Path(workspace_dir) / "CLAUDE.md",
         Path(workspace_dir) / "GEMINI.md",
-        Path(os.environ.get("HOME") or Path.home()) / ".agents" / "AGENTS.md",
+        Path(os.environ.get("HOME", "/opt/crewdeck/home")) / ".agents" / "AGENTS.md",
     ):
         try:
             if _cand.is_file():
@@ -1450,7 +1507,7 @@ async def run_openai_chat_agent_turn(
             # 高门槛顾问位三关口条款：仅在显式启用顾问位时追加，避免误消耗稀缺顾问名额。
             delegate_cost_rules += (
                 '高门槛顾问位：仅 visual_or_tone / major_plan_fork / rework_arbitration 三关口可调用 '
-                f'tailai-subagent --advisor-gate（简报限 <=3KB 纯文本，单轮默认最多 {advisor_gate_limit} 次），'
+                f'crewdeck-subagent --advisor-gate（简报限 <=3KB 纯文本，单轮默认最多 {advisor_gate_limit} 次），'
                 '其余决策一律不得打扰顾问位。'
             )
         # 宿主机负载超载提示：正常态返回空串零开销；异常态把单行提示轻量附入系统提示。
@@ -1483,7 +1540,7 @@ async def run_openai_chat_agent_turn(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json",
-        "User-Agent": "CrewDeck/2.1",
+        "User-Agent": "CrewDeck-Hub/2.1",
     }
 
     provider_id = provider.get('id')
@@ -1856,11 +1913,17 @@ async def run_openai_chat_agent_turn(
                 if not skip_tool:
                     acc.upsert_tool(tc_id, title, detail=raw_args[:500], status="running")
                     on_progress()
+                managed_reject = ''
+                if is_managed_auto and not is_cancelled() and not skip_tool:
+                    managed_reject = await _managed_auto_gate_tool(
+                        action_gate, fn_name, parsed_args, workspace_root or workspace_dir, thread_id)
                 if is_cancelled():
                     out_str, is_err = '子任务已取消', True
                 elif skip_tool:
                     # 即使跳过执行，每个调用仍需用原始编号回传一条工具结果。
                     out_str, is_err = '已进入超时前收尾窗口，跳过额外工具调用；请基于已有信息直接输出结论。', False
+                elif managed_reject:
+                    out_str, is_err = managed_reject, True
                 elif fn_name == 'run_subagent':
                     from .subagent_harness import run_harness_subagent, _route_subagent_config, resolve_default_subagent, resolve_default_subagent_config, resolve_harness_spec
 

@@ -18,12 +18,16 @@ import urllib.request
 from pathlib import Path
 
 ENGINE_NAME = "tailai-hub-engine"
-# v1.3.0 新增的核心后端模块；发布构建必须携带，避免动态导入在冻结后缺失。
+# v1.4.0 新增的核心后端模块；发布构建必须携带，避免动态导入在冻结后缺失。
 RELEASE_BACKEND_MODULES = (
     "account_concurrency",
     "account_keys",
     "acp_runtime",
     "pc_file_routes",
+    "command_safety",
+    "lan_pairing",
+    "account_model_sync",
+    "workspace_preview",
 )
 # 新增前端源码随 static 整目录打包，同时在构建后做存在性门禁。
 RELEASE_STATIC_ASSETS = (
@@ -110,12 +114,12 @@ def pyinstaller_command(hub_root: Path, stage: Path) -> list[str]:
 
 
 def validate_source_contract(hub_root: Path) -> None:
-    """拒绝构建缺少 v1.3.0 核心模块或前端资源的源码树。"""
+    """拒绝构建缺少 v1.4.0 核心模块或前端资源的源码树。"""
     required = [hub_root / "modules" / (name + ".py") for name in RELEASE_BACKEND_MODULES]
     required.extend(hub_root / relative for relative in RELEASE_STATIC_ASSETS)
     missing = [str(path.relative_to(hub_root)) for path in required if not path.is_file()]
     if missing:
-        raise FileNotFoundError("Hub 源码缺少 v1.3.0 发布必需资源：" + ", ".join(missing))
+        raise FileNotFoundError("Hub 源码缺少 v1.4.0 发布必需资源：" + ", ".join(missing))
 
 
 def validate_engine_resources(binary: Path) -> None:

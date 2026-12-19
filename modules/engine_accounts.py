@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 
@@ -22,7 +23,6 @@ from .config import (
     WORKBUDDY_POOL_EXCLUDED_EXITS,
     WORKBUDDY_SITE_EXIT_ORDER,
     get_account_exit_policy,
-    set_dual_env,
     is_workbuddy_engine,
     merge_exits,
     workbuddy_engine_site,
@@ -49,6 +49,8 @@ def move_account_dir_to_trash(engine, acct_id):
     """将非默认账号目录安全移入回收站，目录不存在时不处理。"""
     if acct_id == DEFAULT:
         raise ValueError('默认账号目录不可回收')
+    if is_workbuddy_engine(engine):
+        invalidate_workbuddy_site_cache(acct_id)
     directory = home(engine, acct_id, ROOT)
     if not directory.exists() and not directory.is_symlink():
         return None
@@ -168,7 +170,7 @@ def _assign_missing_workbuddy_exits(
                 changed = True
             pending.append(row)
     capacity = max(1, int(get_account_exit_policy('workbuddy').get('capacity') or 1))
-    # 先按站点顺序分配；未配置专用出口时统一使用本机直连。
+    # 先按站点顺序分配：国内优先新加坡→家人云→PROXY_LEGACY，国际优先 PROXY_LEGACY→家人云→新加坡。
     for row in pending:
         site = _workbuddy_row_site(row)
         candidates = _workbuddy_pool_candidates(site, exits_map)
@@ -176,7 +178,7 @@ def _assign_missing_workbuddy_exits(
         if not chosen:
             # 兜底：历史存量超 15 个且无新增出口时，挑选当前人数最少的候选出口，避免读取阶段崩溃。
             chosen = min(candidates, key=lambda eid: counts.get(eid, 0)) if candidates else (
-                'direct' if site == 'International' else 'direct'
+                'proxy_a' if site == 'International' else 'direct'
             )
         row['exit_id'] = chosen
         counts[chosen] = counts.get(chosen, 0) + 1
@@ -240,14 +242,142 @@ def normalize_site(value: object) -> str:
     raise ValueError('无效的 WorkBuddy 站点')
 
 
-def _detect_workbuddy_site(db, account_id: str) -> str:
-    """从账号本地授权文件识别 WorkBuddy 站点，失败时返回空串。"""
+_WORKBUDDY_SITE_CACHE_TTL = 60.0
+# 键为 (account_id, 槽位 home 字符串)，值为 (指纹, 写入时间戳, 识别站点)。
+# 指纹仅含路径与 mtime/size 元数据；识别站点仅保存规范化站点字符串
+# （"" / "China" / "International"，与 SITES 及 inspect_workbuddy_local_auth 口径一致），
+# 不保存 auth 字典、access_token 或其他探测结果字段，也不写数据库（S7）。
+_WORKBUDDY_SITE_CACHE: dict[tuple[str, str], tuple[tuple, float, str]] = {}
+_WORKBUDDY_SITE_CACHE_SITE_VALUES = ('',) + SITES
+_WORKBUDDY_SITE_CACHE_LOCK = threading.RLock()
+_WORKBUDDY_SITE_CANDIDATE_PATTERNS = (
+    '*auth*',
+    '*cred*',
+    '*.info',
+    'local_storage/*.info',
+    'settings.json',
+    'settings.local.json',
+)
+
+
+def _workbuddy_path_fingerprint(path: Path) -> tuple:
+    """记录单个候选路径的存在性与轻量 stat 指纹（不读取文件内容）。"""
     try:
-        from .usage_core import inspect_workbuddy_local_auth
+        stat_result = path.stat()
+    except OSError:
+        return (str(path), None, None)
+    return (str(path), int(stat_result.st_mtime_ns), int(stat_result.st_size))
+
+
+def _workbuddy_site_fingerprint(slot_home: Path) -> tuple:
+    """计算与 inspect_workbuddy_local_auth 扫描范围一致的轻量文件系统指纹。"""
+    home_path = Path(slot_home)
+    parts: list[tuple] = [('home', str(home_path))]
+    ext_auth_dir = home_path / '.local' / 'share' / 'CodeBuddyExtension' / 'Data' / 'Public' / 'auth'
+    parts.append(('dir', str(ext_auth_dir), ext_auth_dir.exists()))
+    if ext_auth_dir.exists():
+        try:
+            for candidate in sorted(ext_auth_dir.glob('*'), key=lambda p: str(p)):
+                parts.append(_workbuddy_path_fingerprint(candidate))
+        except OSError:
+            parts.append(('glob_error', str(ext_auth_dir)))
+    for dirname in ('.codebuddy', '.workbuddy'):
+        candidate_dir = home_path / dirname
+        dir_exists = candidate_dir.exists()
+        parts.append(('dir', str(candidate_dir), dir_exists))
+        if not dir_exists:
+            continue
+        local_storage = candidate_dir / 'local_storage'
+        parts.append(('dir', str(local_storage), local_storage.exists()))
+        matched: dict[str, Path] = {}
+        for pattern in _WORKBUDDY_SITE_CANDIDATE_PATTERNS:
+            try:
+                for candidate in candidate_dir.glob(pattern):
+                    matched[str(candidate)] = candidate
+            except OSError:
+                parts.append(('glob_error', str(candidate_dir), pattern))
+        for key in sorted(matched):
+            parts.append(_workbuddy_path_fingerprint(matched[key]))
+    parts.append(_workbuddy_path_fingerprint(home_path / '.codebuddy.json'))
+    return tuple(parts)
+
+
+def _workbuddy_slot_home_for(account_id: str) -> Path | None:
+    """解析 WorkBuddy 账号对应槽位目录；非法账号标识静默返回 None。"""
+    try:
         legacy = _default_home('workbuddy')
-        auth = inspect_workbuddy_local_auth(home('workbuddy', account_id, legacy))
-        if auth.get('logged_in') is True and auth.get('site') in SITES:
-            return str(auth['site'])
+        return Path(home('workbuddy', str(account_id), legacy))
+    except Exception:
+        return None
+
+
+def invalidate_workbuddy_site_cache(
+    home: Path | str | os.PathLike | None = None,
+    *,
+    account_id: str | None = None,
+) -> None:
+    """失效 WorkBuddy 站点识别缓存；不传参数清空全部。
+
+    支持传槽位 home 目录精准失效，也兼容传纯账号 ID（匹配缓存账号键或解析其槽位 home）。
+    """
+    with _WORKBUDDY_SITE_CACHE_LOCK:
+        if home is None and account_id is None:
+            _WORKBUDDY_SITE_CACHE.clear()
+            return
+        target_homes: set[str] = set()
+        target_accounts: set[str] = set()
+        if account_id is not None:
+            acct = str(account_id)
+            target_accounts.add(acct)
+            slot_home = _workbuddy_slot_home_for(acct)
+            if slot_home is not None:
+                target_homes.add(str(slot_home))
+        if home is not None:
+            try:
+                raw_home = os.fspath(home)
+            except TypeError:
+                raw_home = str(home)
+            if isinstance(raw_home, bytes):
+                raw_home = raw_home.decode('utf-8', errors='replace')
+            target_homes.add(str(raw_home))
+            try:
+                target_homes.add(str(Path(raw_home)))
+            except (TypeError, ValueError):
+                pass
+            # 兼容旧调用传入纯账号 ID 字符串：同时按账号匹配并解析其槽位 home。
+            target_accounts.add(str(raw_home))
+            slot_home = _workbuddy_slot_home_for(str(raw_home))
+            if slot_home is not None:
+                target_homes.add(str(slot_home))
+        for key in list(_WORKBUDDY_SITE_CACHE):
+            key_account, key_home = key
+            if key_account in target_accounts or key_home in target_homes:
+                _WORKBUDDY_SITE_CACHE.pop(key, None)
+
+
+def _detect_workbuddy_site(db, account_id: str) -> str:
+    """从账号本地授权文件识别 WorkBuddy 站点，按 home 与候选文件指纹缓存，失败时返回空串。"""
+    try:
+        legacy = _default_home('workbuddy')
+        slot_home = home('workbuddy', account_id, legacy)
+        cache_key = (str(account_id), str(slot_home))
+        fingerprint = _workbuddy_site_fingerprint(slot_home)
+        with _WORKBUDDY_SITE_CACHE_LOCK:
+            now = time.time()
+            cached = _WORKBUDDY_SITE_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and cached[0] == fingerprint
+                and 0 <= now - cached[1] < _WORKBUDDY_SITE_CACHE_TTL
+            ):
+                return cached[2]
+            from .usage_core import inspect_workbuddy_local_auth
+            auth = inspect_workbuddy_local_auth(slot_home)
+            result = ''
+            if auth.get('logged_in') is True and auth.get('site') in SITES:
+                result = str(auth['site'])
+            _WORKBUDDY_SITE_CACHE[cache_key] = (fingerprint, now, result)
+            return result
     except Exception:
         pass
     return ''
@@ -302,6 +432,7 @@ def _normalize_workbuddy_storage(
     raw: dict | None,
     *,
     exits: dict[str, dict[str, Any]] | None = None,
+    detected_sites: dict[str, str] | None = None,
 ) -> dict:
     """规范化共享的底层 WorkBuddy 全量账号表（含双站站点识别、双站激活与固定出口）。"""
     default_ready = default_account_logged_in(db, 'workbuddy') or default_account_logged_in(db, 'workbuddy_intl')
@@ -315,8 +446,12 @@ def _normalize_workbuddy_storage(
             items.insert(0, {'id': DEFAULT, 'name': '默认账号'})
     else:
         items = [row for row in items if row['id'] != DEFAULT]
+    site_cache = detected_sites if detected_sites is not None else {}
     for row in items:
-        detected = _detect_workbuddy_site(db, str(row['id']))
+        row_id = str(row['id'])
+        if row_id not in site_cache:
+            site_cache[row_id] = _detect_workbuddy_site(db, row_id)
+        detected = site_cache[row_id]
         if detected in SITES:
             row['site'] = detected
         elif row.get('site') not in SITES:
@@ -726,6 +861,7 @@ def ensure_workbuddy_account_exits(
         }
         raw['workbuddy'] = persisted
         db.set_setting(INDEX, raw)
+        invalidate_workbuddy_site_cache()
     return normalized
 
 
@@ -739,18 +875,23 @@ def sync_workbuddy_account_sites(db):
         return None
     raw_items = {str(row.get('id') or ''): row for row in (group.get('items') or [])
                  if isinstance(row, dict)}
-    normalized = _normalize_workbuddy_storage(db, group)
+    detected_sites: dict[str, str] = {}
+    normalized = _normalize_workbuddy_storage(db, group, detected_sites=detected_sites)
     changed = False
     rows = []
     cooldown_changed = []
     for row in normalized.get('items') or []:
         item = dict(row)
         if item.get('id'):
-            detected = _detect_workbuddy_site(db, str(item['id']))
-            original = raw_items.get(str(item['id'])) or {}
+            row_id = str(item['id'])
+            detected = detected_sites.get(row_id)
+            if detected is None:
+                detected = _detect_workbuddy_site(db, row_id)
+                detected_sites[row_id] = detected
+            original = raw_items.get(row_id) or {}
             if detected and item.get('site') != detected:
                 item['site'] = detected
-                cooldown_changed.append(str(item['id']))
+                cooldown_changed.append(row_id)
             if item.get('site') != original.get('site') or item.get('exit_id') != original.get('exit_id'):
                 changed = True
         rows.append(item)
@@ -763,9 +904,10 @@ def sync_workbuddy_account_sites(db):
         _sync_site_active('workbuddy', persisted)
         raw['workbuddy'] = persisted
         db.set_setting(INDEX, raw)
-        normalized = _normalize_workbuddy_storage(db, persisted)
+        normalized = _normalize_workbuddy_storage(db, persisted, detected_sites=detected_sites)
     for acct_id in cooldown_changed:
         clear_account_cooldown(db, 'workbuddy', acct_id)
+    invalidate_workbuddy_site_cache()
     return normalized
 
 
@@ -945,6 +1087,7 @@ def archive_workbuddy_account_auth(db, account_id: str, *, engine: str = 'workbu
     if acct_id == DEFAULT:
         raise ValueError('默认账号槽位不支持换绑清理，请新建独立账号槽位')
     slot_home = home('workbuddy', acct_id, _default_home('workbuddy'))
+    invalidate_workbuddy_site_cache(acct_id)
     targets = _collect_workbuddy_auth_files(slot_home)
     if not targets:
         return {'archived': False, 'files': []}
@@ -1300,6 +1443,7 @@ def logout_engine_account(db, engine: str, account_id: str) -> dict:
                     '.codebuddy.json'):
             archive.backup_and_rewrite(
                 rel, _json_clean_transform(_clean_workbuddy_mixed_config))
+        invalidate_workbuddy_site_cache(acct_id)
         if archive.moved or archive.cleaned:
             sync_workbuddy_account_sites(db)
     elif engine == 'deepseek':
@@ -1727,6 +1871,7 @@ def rebind_engine_account(db, engine: str, account_id: str) -> dict:
     if is_workbuddy_engine(engine):
         result = archive_workbuddy_account_auth(db, target, engine=engine)
         archived = bool(result.get('archived'))
+        invalidate_workbuddy_site_cache(target)
         clear_account_cooldown(db, engine, target)
         return {
             'logged_out': archived,
@@ -2238,7 +2383,9 @@ def change(
         db.set_setting(INDEX, index)
         for acct_id in cooldown_cleanup:
             clear_account_cooldown(db, engine, acct_id)
-        return accounts(db, engine)
+        result = accounts(db, engine)
+        invalidate_workbuddy_site_cache()
+        return result
     index[engine] = group
     db.set_setting(INDEX, index)
     for acct_id in cooldown_cleanup:
@@ -2429,17 +2576,16 @@ def home(engine, account, legacy):
 
 
 def export_selection(env):
-    set_dual_env(env, 'TAILAI_ENGINE_ACCOUNTS', json.dumps(_selection.get() or {}))
+    env['TAILAI_ENGINE_ACCOUNTS'] = json.dumps(_selection.get() or {})
 
 
 @contextmanager
 def inherited(db, env):
     # 跨外壳调用的子任务沿用父轮次选择；只接受已登记账号或空引擎的初始默认项。
     with bound(db):
-        raw_selection = env.get('CREWDECK_ENGINE_ACCOUNTS') or env.get('TAILAI_ENGINE_ACCOUNTS')
-        if raw_selection is not None:
+        if 'TAILAI_ENGINE_ACCOUNTS' in env:
             try:
-                ids = json.loads(raw_selection)
+                ids = json.loads(env['TAILAI_ENGINE_ACCOUNTS'])
             except (TypeError, ValueError):
                 raise ValueError('子任务账号选择无效') from None
             if not isinstance(ids, dict):
@@ -2465,8 +2611,65 @@ def inherited(db, env):
             yield
 
 
+def _is_under_root(path: Path) -> bool:
+    """判断路径是否位于账号隔离根目录 ROOT 之下（用于识别嵌套子代理传入的隔离 HOME）。"""
+    try:
+        path.resolve(strict=False).relative_to(ROOT.resolve(strict=False))
+        return True
+    except ValueError:
+        return False
+
+
+def _inherit_host_git_gh_env(
+    env: dict[str, str],
+    target: Path,
+    original_home: str | Path | None,
+    default_home: Path,
+) -> None:
+    """在账号隔离 HOME 下默认继承宿主主目录的 gh 与全局 git 配置，避免引擎会话丢失 GitHub 授权。"""
+    candidates: list[Path] = []
+    if original_home:
+        orig_path = Path(original_home)
+        if _is_under_root(orig_path):
+            # 嵌套子代理的原始 HOME 仍是隔离槽位目录，回退宿主默认主目录查找共享凭据。
+            candidates.append(default_home)
+        else:
+            candidates.append(orig_path)
+    else:
+        candidates.append(default_home)
+
+    target_key = str(target)
+    host_homes: list[Path] = []
+    seen: set[str] = set()
+    for base in candidates:
+        key = str(base)
+        if key == target_key or key in seen:
+            continue
+        seen.add(key)
+        host_homes.append(base)
+    if not host_homes:
+        return
+
+    # 仅在调用方未显式覆盖且隔离账号没有独立 gh 凭据时，透传宿主主目录的 .config/gh。
+    if not str(env.get('GH_CONFIG_DIR') or '').strip() and not (target / '.config' / 'gh' / 'hosts.yml').is_file():
+        for base in host_homes:
+            gh_dir = base / '.config' / 'gh'
+            if (gh_dir / 'hosts.yml').is_file():
+                env['GH_CONFIG_DIR'] = str(gh_dir)
+                break
+    # 仅在调用方未显式覆盖且隔离账号没有独立 .gitconfig 时，透传宿主主目录的全局 git 配置。
+    if not str(env.get('GIT_CONFIG_GLOBAL') or '').strip() and not (target / '.gitconfig').is_file():
+        for base in host_homes:
+            gitconfig = base / '.gitconfig'
+            if gitconfig.is_file():
+                env['GIT_CONFIG_GLOBAL'] = str(gitconfig)
+                break
+
+
 def environment(env, engine, account):
-    env.setdefault('HOME', str(_default_home(engine)))
+    default_home = _default_home(engine)
+    original_home = env.get('HOME')
+    env.setdefault('HOME', str(default_home))
     if engine in ('pi', 'openclaw'):
         target = home(engine, account, env['HOME'])
         if account != DEFAULT and not target.is_dir():
@@ -2476,6 +2679,7 @@ def environment(env, engine, account):
                 if key.startswith(('PI_', 'OPENCLAW_', 'XDG_')) or key.endswith(('_API_KEY', '_TOKEN', '_CREDENTIALS', '_BASE_URL')):
                     env.pop(key, None)
         env.update(HOME=str(target), NODE_USE_ENV_PROXY='1')
+        _inherit_host_git_gh_env(env, target, original_home, default_home)
         if engine == 'pi':
             env.setdefault('PI_CODING_AGENT_DIR', str(target / '.pi/agent'))
         else:
@@ -2486,6 +2690,7 @@ def environment(env, engine, account):
         if engine == 'kimi':
             env['KIMI_CODE_HOME'] = str(Path(env['HOME']) / '.kimi-code')
             env['KIMI_CODE_TRUST_WORKSPACE'] = '1'
+        _inherit_host_git_gh_env(env, Path(env['HOME']), original_home, default_home)
         return env
     target = home(engine, account, env['HOME'])
     if not target.is_dir():
@@ -2508,6 +2713,7 @@ def environment(env, engine, account):
     for name in overrides.split():
         env.pop(name, None)
     env.update(HOME=str(target), MUSE_NO_AUTO_UPDATE='1')
+    _inherit_host_git_gh_env(env, target, original_home, default_home)
     if cli_platform.is_windows_platform():
         env['USERPROFILE'] = str(target)
     # DeepSeek 独立账号槽位：把 dsh 的配置根指向槽位内 .dsh，实现凭据隔离。

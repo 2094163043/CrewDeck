@@ -29,10 +29,6 @@ def db(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     # 隔离验收进程继承的线上密码模式，临时测试库默认走无口令私有模式。
     monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
-    monkeypatch.setenv('HUB_UPSTREAM_PROXY', '')
-    monkeypatch.setenv('HUB_EXITS_JSON', json.dumps({
-        'test_backup': {'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 19082},
-    }))
     with closing(HubDatabase(tmp_path / 'hub.db')) as database:
         monkeypatch.setattr(harness, 'DB_PATH', database.db_path)
         yield database
@@ -101,7 +97,7 @@ def test_ui_prefs(db, monkeypatch):
     router = LocalExitProxyRouter()
     runner = cli.ThreadRunManager(db, router)
     client = TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 1234))
-    headers = {'X-Real-IP': '100.64.0.0'}
+    headers = {'X-Real-IP': '100.127.255.255'}
     db.set_setting('ui_prefs', dict(delegate_max_parallel=3, subagent_lock_wait_sec=-1))
     def saved():
         return client.get('/api/ui-prefs', headers=headers).json()['ui_prefs']
@@ -183,12 +179,10 @@ def test_queued_turn_and_native_environment(db, tmp_path, monkeypatch):
         for parent, overrides, expected in [({}, {}, ('1', '120')), ({PARALLEL: '4', LOCK_WAIT: '30'}, options, ('2', '60'))]:
             ctx.write_text(json.dumps(parent))
             await runner._execute_cli_once(tid, None, 'codex', '检查', str(tmp_path), '', '', 'delegate',
-                                          'test_backup', None, '', progress=lambda: None, **overrides)
+                                          'direct', None, '', progress=lambda: None, **overrides)
             env = adapter.await_args.kwargs['env']
-            assert env[TURN_CTX_FILE_ENV] == env['CREWDECK_TURN_CTX_FILE'] == str(ctx)
-            assert tuple(env[key] for key in (PARALLEL, LOCK_WAIT)) == expected
-            assert tuple(get_turn_env(key, environ=env) for key in (PARALLEL, LOCK_WAIT)) == (
-                parent.get(PARALLEL, expected[0]), parent.get(LOCK_WAIT, expected[1]))
+            assert TURN_CTX_FILE_ENV not in env
+            assert tuple(get_turn_env(key, environ=env) for key in (PARALLEL, LOCK_WAIT)) == expected
     asyncio.run(scenario())
 
 
@@ -213,7 +207,7 @@ def test_harness_lock_budget(db, tmp_path, monkeypatch, pref, explicit, raw, exp
         now += seconds
     monkeypatch.setattr(harness, 'time', SimpleNamespace(monotonic=lambda: now, time=time.time))
     monkeypatch.setattr(asyncio, 'sleep', sleep)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'test_backup')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
     lock_root = harness.snap_mod.default_storage_root('subagent_locks', db, workspace)
     with harness.snap_mod.acquire_workspace_write_lock(workspace, 'holder', lock_root):
         result = asyncio.run(harness.run_harness_subagent('codex', '检查', str(workspace), db=db,
@@ -353,7 +347,7 @@ def test_parallel_tools_and_review(db, tmp_path, monkeypatch, limit, protocol):
 
 
 def test_child_environment_is_per_run(db, tmp_path, monkeypatch):
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'test_backup')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
     create = asyncio.create_subprocess_exec
     observed = {}
     async def spawn(*args, **options):

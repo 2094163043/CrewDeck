@@ -2,10 +2,13 @@
 import asyncio
 import json
 import re
+from copy import deepcopy
 
 import pytest
 
+from modules.cli_runners import StreamTurnAccumulator, strip_prepended_question_briefs
 from modules.interactive_questions import (
+    apply_question_resolution,
     build_agy_elicitation_result,
     build_codex_elicitation_result,
     build_codex_user_input_result,
@@ -526,3 +529,363 @@ def test_turn_control_legacy_constructor_and_steer_still_work():
         assert item['status'] == 'failed'
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# 提问前说明打标（question_brief）、历史正文剥离与终态正文收口
+# ---------------------------------------------------------------------------
+
+def _brief_acc(engine='agy'):
+    return StreamTurnAccumulator(engine)
+
+
+def test_upsert_question_tool_marks_preceding_brief_idempotently():
+    acc = _brief_acc()
+    acc.content = '先说明分析结论，需要确认发布方式。'
+    acc.upsert_tool('q1', 'Tool: ask_question', detail='{"questions": []}', status='running')
+    # 未先归档的说明会在打标时立即 archive 为 commentary 条目
+    entry = next(item for item in acc.trace_stream if item.get('kind') == 'commentary')
+    assert entry['question_brief'] is True
+    assert entry['text'] == '先说明分析结论，需要确认发布方式。'
+    # 提问打开路径会先把未归档正文立即归档为 commentary，正文随即清空
+    assert acc.content == ''
+    # 双路径重复触发（工具结果回填 + 再次手动调用）必须幂等
+    acc.upsert_tool('q1', 'Tool: ask_question', status='done', output='等待用户回答')
+    assert acc.mark_question_brief() is entry
+    assert len(acc._question_brief_entries) == 1
+    assert acc.compose_final_content('已按稳定版发布') == '已按稳定版发布'
+    assert strip_prepended_question_briefs(
+        '先说明分析结论，需要确认发布方式。\n\n已按稳定版发布', acc.trace_stream
+    ) == '已按稳定版发布'
+
+
+def test_question_tool_with_parallel_plan_tool_still_marks():
+    acc = _brief_acc()
+    acc.content = '执行前的计划说明。'
+    # 模型同时并行调用 update_steps 与 ask_question：规划工具不产生轨迹工具节点
+    acc.upsert_tool('p1', 'Tool: update_steps',
+                    detail=json.dumps({'steps': [{'title': '步骤一'}]}), status='running')
+    acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+    briefs = [item for item in acc.trace_stream if item.get('question_brief')]
+    assert len(briefs) == 1 and briefs[0]['text'] == '执行前的计划说明。'
+    assert acc.compose_final_content('执行结果') == '执行结果'
+    assert strip_prepended_question_briefs(
+        '执行前的计划说明。\n\n执行结果', acc.trace_stream
+    ) == '执行结果'
+
+
+def test_plain_tool_between_commentary_and_question_never_marks():
+    acc = _brief_acc()
+    # 说明已先归档为 commentary，其后注册普通工具，再注册提问工具
+    acc.record_commentary('普通阶段汇报。')
+    acc.upsert_tool('t1', 'Tool: run_command', detail='{"command": "ls"}', status='running')
+    acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+    # 中间隔了普通工具：该说明归属普通工具阶段，绝不打标
+    assert all(not item.get('question_brief') for item in acc.trace_stream)
+    assert acc.compose_final_content('最终正文') == '最终正文'
+
+
+def test_mark_question_brief_archives_unarchived_brief_on_open():
+    acc = _brief_acc()
+    acc.content = '尚未归档的说明正文。'
+    entry = acc.mark_question_brief()
+    assert entry is not None and entry['question_brief'] is True
+    assert entry['kind'] == 'commentary'
+    assert acc.content == ''
+    assert acc.compose_final_content('回答后的正文') == '回答后的正文'
+    assert strip_prepended_question_briefs(
+        '尚未归档的说明正文。\n\n回答后的正文', acc.trace_stream
+    ) == '回答后的正文'
+
+
+def test_mark_question_brief_blocked_by_steer():
+    acc = _brief_acc()
+    acc.record_commentary('被打断的说明。')
+    acc.record_steer({'id': 'i1'})
+    assert acc.mark_question_brief() is None
+    assert all(not item.get('question_brief') for item in acc.trace_stream)
+
+
+def test_mark_question_brief_without_commentary_returns_none():
+    acc = _brief_acc()
+    assert acc.mark_question_brief() is None
+    assert acc.compose_final_content('仅正文') == '仅正文'
+
+
+def test_compose_final_content_strips_multiple_briefs_in_time_order():
+    acc = _brief_acc()
+    acc.content = '第一次说明。'
+    acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+    acc.content = '第二次说明。'
+    acc.upsert_tool('q2', 'Tool: AskUserQuestion', status='running')
+    history = '第一次说明。\n\n第二次说明。\n\n最终结果。'
+    assert acc.compose_final_content(history) == '最终结果。'
+    assert acc.compose_final_content('最终结果。') == '最终结果。'
+    briefs = [item['text'] for item in acc.trace_stream if item.get('question_brief')]
+    assert briefs == ['第一次说明。', '第二次说明。']
+
+
+def test_compose_final_content_only_briefs_or_empty_tail_returns_empty():
+    acc = _brief_acc()
+    acc.content = '仅有说明。'
+    acc.upsert_tool('q1', 'Tool: request_user_input', status='running')
+    assert acc.compose_final_content('') == ''
+    assert acc.compose_final_content('   ') == ''
+    assert acc.compose_final_content('仅有说明。') == ''
+    assert strip_prepended_question_briefs('仅有说明。\n\n', acc.trace_stream) == ''
+
+
+def test_compose_final_content_without_briefs_returns_tail_unchanged():
+    acc = _brief_acc()
+    acc.content = '普通阶段汇报。'
+    acc.upsert_tool('t1', 'Tool: run_command', status='running')
+    assert acc.compose_final_content('最终正文。') == '最终正文。'
+    assert acc.compose_final_content('') == ''
+
+
+def test_compose_final_content_strips_prepended_brief_prefix_in_tail():
+    acc = _brief_acc()
+    acc.content = '实施方案说明'
+    acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+    # 终态正文头部若仍携带旧版前置拼接的说明前缀，按归一化空白剥离后只留结论
+    assert acc.compose_final_content('实施方案说明：已全部完成') == '：已全部完成'
+    assert acc.compose_final_content('实施方案说明\n\n已全部完成') == '已全部完成'
+
+
+def test_compose_final_content_strips_partial_multiple_brief_prefixes():
+    acc = _brief_acc()
+    acc.content = '第一次说明。'
+    acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+    acc.content = '第二次说明。'
+    acc.upsert_tool('q2', 'Tool: ask_question', status='running')
+    # 头部依次包含全部 brief 时全部剥离，仅保留最终结果
+    assert acc.compose_final_content('第一次说明。\n\n第二次说明。\n\n最终结果。') == '最终结果。'
+    # 仅包含第一条时只剥离已匹配前缀，未拼接的后续 brief 不再主动前置
+    assert acc.compose_final_content('第一次说明。\n\n最终结果。') == '最终结果。'
+    assert acc.compose_final_content('最终结果。') == '最终结果。'
+
+
+def test_compose_final_content_prefix_match_requires_word_boundaries():
+    acc = _brief_acc()
+    acc.content = '第一次说明。'
+    acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+    # brief 内部无空白时，正文对应位置插入空白不得视为前缀匹配，原样保留
+    assert acc.compose_final_content('第一次 说明。后续') == '第一次 说明。后续'
+    # 单条 brief 与正文首段相似但结尾不同：不视为前缀匹配，原样保留
+    assert acc.compose_final_content('第一次说明二。后续') == '第一次说明二。后续'
+
+
+def test_strip_prepended_question_briefs_handles_duplicates_and_plain_commentary():
+    trace = [
+        {'kind': 'commentary', 'id': 'c_1', 'text': '说明一', 'question_brief': True},
+        {'kind': 'commentary', 'id': 'c_2', 'text': '普通汇报'},
+        {'kind': 'commentary', 'id': 'c_3', 'text': '说明二', 'question_brief': True},
+        {'kind': 'commentary', 'id': 'c_1', 'text': '说明一', 'question_brief': True},
+    ]
+    assert strip_prepended_question_briefs('说明一\n\n说明二\n\n最终结论', trace) == '最终结论'
+    assert strip_prepended_question_briefs('说明一\n\n说明二', trace) == ''
+    assert strip_prepended_question_briefs('最终结论', trace) == '最终结论'
+    assert trace[0]['text'] == '说明一' and len(trace) == 4
+
+
+def test_extract_followup_question_recovers_tool_and_trace_anchors():
+    thread, message = _agy_followup_fixture()
+    message['tool_events'][0]['id'] = 'call_q1'
+    message['stage_metrics'] = {'trace_stream': [
+        {'kind': 'thinking', 'id': 'th_1', 'text': '思考', 'ts_ms': 10},
+        {'kind': 'commentary', 'id': 'c_2', 'text': '需要你先确认两项配置。',
+         'question_brief': True, 'ts_ms': 20},
+        {'kind': 'tool', 'tool_id': 'call_q1', 'ts_ms': 30},
+    ]}
+    payload = extract_followup_question(thread, message)
+    assert payload is not None
+    assert payload['tool_id'] == 'call_q1'
+    assert payload['anchor_trace_id'] == 'c_2'
+    assert payload['ts_ms'] == 30
+    assert payload['trace_item_id'] is None
+
+
+def test_apply_question_resolution_updates_tool_event_and_question_trace_once():
+    pending = {'id': 'q1', 'tool_id': 'call_q1', 'trace_item_id': 'q_q1',
+               'title': '确认范围', 'questions': [{'id': 'scope'}]}
+    events = [{'id': 'call_q1', 'title': 'Tool: ask_question', 'status': 'done',
+               'output': '等待用户回答'}]
+    trace = [{'kind': 'question', 'id': 'q_q1', 'question_id': 'q1', 'status': 'pending'}]
+    resolution = apply_question_resolution(
+        pending, 'submit', {'scope': {'selected': ['all'], 'other_text': ''}}, '备注',
+        tool_events=events, trace_stream=trace,
+    )
+    assert resolution['question_id'] == 'q1'
+    assert resolution['action'] == 'submit'
+    assert resolution['answers'] == {'scope': {'selected': ['all'], 'other_text': ''}}
+    assert resolution['note'] == '备注'
+    assert resolution['title'] == '确认范围'
+    assert isinstance(resolution['answered_at'], float)
+    assert events[0]['question_resolution'] == resolution
+    assert trace[0]['status'] == 'answered'
+    assert trace[0]['question_resolution'] == resolution
+    again = apply_question_resolution(
+        pending, 'skip', {}, '', tool_events=events, trace_stream=trace,
+    )
+    assert again is resolution
+    assert events[0]['question_resolution'] == resolution
+    assert trace[0]['status'] == 'answered'
+
+
+def test_early_elicitation_then_tool_call_keeps_multi_round_questions_separate():
+    """复现同一条流式消息中两轮 elicitation 均早于 tool_call 到达的场景。"""
+    acc = _brief_acc()
+    acc.record_commentary('第一问说明。', item_id='brief1')
+    first_pending = acc.enrich_pending_question({
+        'id': 'question-1', 'title': '第一问', 'message': '请选择第一项',
+        'questions': [{'id': 'scope', 'question': '第一项'}],
+    })
+    assert first_pending['tool_id'] is None
+    first_entry = next(item for item in acc.trace_stream
+                       if item.get('kind') == 'question' and item.get('question_id') == 'question-1')
+    first_tool = acc.upsert_tool('call_q1', 'Tool: ask_question', status='running')
+    assert first_tool['question_id'] == 'question-1'
+    assert first_entry['tool_id'] == 'call_q1'
+    first_resolution = apply_question_resolution(
+        first_pending, 'submit', {'scope': {'selected': ['first']}}, '',
+        tool_events=acc.tool_events, trace_stream=acc.trace_stream,
+    )
+    first_anchor = first_tool['anchor_trace_id']
+    first_entry_anchor = first_entry['anchor_trace_id']
+    first_brief_id = next(item['id'] for item in acc.trace_stream
+                          if item.get('kind') == 'commentary' and item.get('item_id') == 'brief1')
+    assert first_anchor == first_entry_anchor == first_brief_id
+
+    acc.upsert_tool('plain_1', 'Tool: run_command', status='done', output='ok')
+    acc.record_commentary('第二问说明。', item_id='brief2')
+    # 旧工具结果在更新说明之后才回填，不得把旧锚点改到新说明上。
+    acc.upsert_tool('call_q1', 'Tool: ask_question', status='done', output='已回答')
+    assert first_tool['anchor_trace_id'] == first_anchor
+
+    second_pending = acc.enrich_pending_question({
+        'id': 'question-2', 'title': '第二问', 'message': '请选择第二项',
+        'questions': [{'id': 'scope', 'question': '第二项'}],
+    })
+    assert second_pending['tool_id'] is None
+    second_entry = next(item for item in acc.trace_stream
+                        if item.get('kind') == 'question' and item.get('question_id') == 'question-2')
+    assert acc.trace_stream[-1] is second_entry
+    second_brief_id = next(item['id'] for item in acc.trace_stream
+                           if item.get('kind') == 'commentary' and item.get('item_id') == 'brief2')
+    assert second_entry['anchor_trace_id'] == second_brief_id
+    assert second_pending['trace_item_id'] == second_entry['id']
+
+    second_tool = acc.upsert_tool('call_q2', 'Tool: ask_question', status='running')
+    assert second_tool['question_id'] == 'question-2'
+    assert second_entry['tool_id'] == 'call_q2'
+    assert first_entry['tool_id'] == 'call_q1'
+    assert first_entry['anchor_trace_id'] == first_entry_anchor
+    assert first_tool['question_resolution'] == first_resolution
+
+    second_resolution = apply_question_resolution(
+        second_pending, 'submit', {'scope': {'selected': ['second']}}, '',
+        tool_events=acc.tool_events, trace_stream=acc.trace_stream,
+    )
+    assert second_tool['question_resolution'] == second_resolution
+    assert second_resolution['question_id'] == 'question-2'
+    assert second_entry['question_resolution'] == second_resolution
+    assert first_tool['status'] == 'done'
+    assert first_tool['question_resolution'] == first_resolution
+    assert first_entry['question_resolution'] == first_resolution
+    assert first_tool['anchor_trace_id'] == first_anchor
+
+
+def test_native_elicitation_after_resolved_tool_gets_new_trace_position():
+    """正常 tool_call -> elicitation 完成后的纯原生提问不得污染第一问工具。"""
+    acc = _brief_acc()
+    acc.content = '第一问说明。'
+    first_tool = acc.upsert_tool('call_q1', 'Tool: ask_question', status='running')
+    first_pending = acc.enrich_pending_question({
+        'id': 'question-1', 'title': '第一问', 'message': '请选择第一项',
+        'questions': [{'id': 'scope', 'question': '第一项'}],
+    })
+    assert first_pending['tool_id'] == 'call_q1'
+    first_resolution = apply_question_resolution(
+        first_pending, 'submit', {'scope': {'selected': ['first']}}, '',
+        tool_events=acc.tool_events, trace_stream=acc.trace_stream,
+    )
+    acc.upsert_tool('call_q1', 'Tool: ask_question', status='done', output='已回答')
+    first_anchor = first_tool['anchor_trace_id']
+    old_tool_snapshot = deepcopy(first_tool)
+
+    acc.record_commentary('第二轮原生提问说明。', item_id='brief2')
+    second_pending = acc.enrich_pending_question({
+        'id': 'question-2', 'title': '第二问', 'message': '请选择第二项',
+        'questions': [{'id': 'scope', 'question': '第二项'}],
+    })
+    assert second_pending['tool_id'] is None
+    second_brief_id = next(item['id'] for item in acc.trace_stream
+                           if item.get('kind') == 'commentary' and item.get('item_id') == 'brief2')
+    assert second_pending['anchor_trace_id'] == second_brief_id
+    second_entry = next(item for item in acc.trace_stream
+                        if item.get('kind') == 'question' and item.get('question_id') == 'question-2')
+    assert acc.trace_stream[-1] is second_entry
+
+    second_resolution = apply_question_resolution(
+        second_pending, 'submit', {'scope': {'selected': ['second']}}, '',
+        tool_events=acc.tool_events, trace_stream=acc.trace_stream,
+    )
+    assert second_entry['question_resolution'] == second_resolution
+    assert second_entry['status'] == 'answered'
+    assert first_tool == old_tool_snapshot
+    assert first_tool['question_resolution'] == first_resolution
+    assert first_tool['anchor_trace_id'] == first_anchor
+
+
+def test_new_question_tool_does_not_link_unpaired_question_across_plain_tool():
+    acc = _brief_acc()
+    pending = acc.enrich_pending_question({'id': 'old-question', 'title': '旧问题'})
+    old_entry = next(item for item in acc.trace_stream if item.get('kind') == 'question')
+    assert pending['tool_id'] is None
+
+    acc.upsert_tool('plain_1', 'Tool: run_command', status='done', output='ok')
+    new_tool = acc.upsert_tool('call_new', 'Tool: ask_question', status='running')
+
+    assert 'question_id' not in new_tool
+    assert 'tool_id' not in old_entry
+
+
+def test_apply_question_resolution_rejects_foreign_tool_and_finished_fallback():
+    old_resolution = {'question_id': 'question-1', 'action': 'submit', 'answers': {'scope': 'first'}}
+    events = [{
+        'id': 'call_q1', 'title': 'Tool: ask_question', 'status': 'done',
+        'question_id': 'question-1', 'question_resolution': old_resolution,
+    }]
+    trace = [{'kind': 'question', 'id': 'q_question-2', 'question_id': 'question-2',
+              'tool_id': 'call_q2', 'status': 'pending'}]
+    pending = {'id': 'question-2', 'tool_id': 'call_q1', 'trace_item_id': 'q_question-2',
+               'title': '第二问', 'questions': []}
+
+    resolution = apply_question_resolution(
+        pending, 'submit', {}, '', tool_events=events, trace_stream=trace,
+    )
+
+    assert resolution['question_id'] == 'question-2'
+    assert events[0]['question_resolution'] == old_resolution
+    assert trace[0]['question_resolution'] == resolution
+    assert trace[0]['status'] == 'answered'
+
+
+def test_build_telemetry_preserves_question_brief_across_sliding_window():
+    acc = _brief_acc()
+    brief_text = '关键说明' * 5000
+    acc.content = brief_text
+    acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+    # 制造超过 120 步的后续轨迹，把打标条目挤出滑窗
+    for index in range(150):
+        acc.record_commentary(f'普通汇报 {index}', item_id=f'c{index}')
+    metrics = acc.build_telemetry(model='m', user_prompt='p', final_prompt='p', duration_ms=1)
+    trace = metrics['trace_stream']
+    briefs = [item for item in trace if item.get('question_brief')]
+    assert len(briefs) == 1
+    # 滑窗外的打标条目按原序前置保留，且完整原文不参与 16000 字截断
+    assert trace[0]['question_brief'] is True
+    assert briefs[0]['text'] == brief_text
+    assert len(trace) == 121
+    # 普通说明条目仍按 16000 字上限截断
+    assert all(len(item['text']) <= 16000 for item in trace[1:])

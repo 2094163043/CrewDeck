@@ -210,7 +210,7 @@ def format_initial_password_banner(
     line = "=" * 62
     return (
         f"\n{line}\n"
-        f"[CrewDeck] 管理员登录凭据\n"
+        f"[CrewDeck Hub] 管理员登录凭据\n"
         f"{reason}\n"
         f"  用户名:   {username}\n"
         f"  初始密码: {password}\n"
@@ -225,7 +225,7 @@ def format_initial_password_file_banner(password_file: Path) -> str:
     line = "=" * 62
     return (
         f"\n{line}\n"
-        "[CrewDeck] 已生成初始管理员凭据\n"
+        "[CrewDeck Hub] 已生成初始管理员凭据\n"
         f"  密码文件: {password_file}\n"
         "提示: 请立即从该文件读取初始密码并登录修改；文件权限为 0600，首次成功认证后自动销毁。\n"
         f"{line}\n"
@@ -249,7 +249,7 @@ class AuthManager:
         self._ensure_auth_sessions_table()
 
     def _ensure_auth_sessions_table(self) -> None:
-        """在共享 SQLite 中建立独立会话表，供蓝绿双槽实时吊销。"""
+        """在共享 SQLite 中建立独立会话表，供多实例实时吊销。"""
         with self.db._lock, self.db._connect() as conn:
             conn.execute(
                 """
@@ -466,7 +466,7 @@ class AuthManager:
             # 默认 private 模式且未配置密码：保持开箱内网免登。
             return {"initialized": False, "source": "none", "username": username, "generated_password": "", "password_file": ""}
 
-        # 原子写入：防止蓝绿双槽同时冷启时互相覆盖刚生成的初始密码。
+        # 原子写入：防止多实例同时冷启时互相覆盖刚生成的初始密码。
         if hasattr(self.db, "set_auth_if_absent"):
             created = bool(self.db.set_auth_if_absent(username, new_hash))
         else:
@@ -679,12 +679,20 @@ class AuthManager:
         self._invalidate_cache()
         return target_user, raw_pass
 
-    def status_payload(self, *, unlocked: bool, client_ip: str = "", admin_node_bypass: bool = False) -> dict[str, Any]:
+    def status_payload(
+        self,
+        *,
+        unlocked: bool,
+        client_ip: str = "",
+        admin_node_bypass: bool = False,
+        local_bypass: bool = False,
+    ) -> dict[str, Any]:
         """构造给前端与状态查询接口的脱敏认证状态。"""
         cur = self._load_state()
         mode = self.access_mode()
         has_password = bool(cur["pass_hash"])
-        auth_required = mode == "password" or has_password
+        # 本机 local 回环免口令直进时，不向前端声明需要登录口令。
+        auth_required = False if local_bypass else (mode == "password" or has_password)
         retry = self.limiter.retry_after(client_ip) if not unlocked else 0
         return {
             "access_mode": mode,

@@ -27,6 +27,7 @@ from modules.config import (
     HTTP_HOST,
     HTTP_PORT,
     LOG_DIR,
+    get_hub_slot,
     merge_workspaces,
 )
 from modules.db import HubDatabase
@@ -34,6 +35,7 @@ from modules.engine_extensions import EngineExtensionRegistry
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
 from modules.pc_bridge import PCBridgeManager
+from modules.pty_manager import PersistentPtyPool
 from modules.workbuddy_checkin import WorkBuddyCheckinManager
 
 # 兼容导入常驻主动任务管理器（若并发合入前模块尚未落盘则回退为空，合入后自动激活）
@@ -229,6 +231,7 @@ def create_app() -> FastAPI:
 
     db = HubDatabase(DB_PATH)
     exit_router = LocalExitProxyRouter(host=EXIT_PROXY_HOST, port=EXIT_PROXY_PORT)
+    pty_pool = PersistentPtyPool(exit_router=exit_router)
     runner = ThreadRunManager(db=db, exit_router=exit_router)
     wb_checkin = _optional_manager(
         "WorkBuddy 签到管理器", "modules.workbuddy_checkin", "WorkBuddyCheckinManager",
@@ -248,10 +251,16 @@ def create_app() -> FastAPI:
     )
     action_gate = _optional_manager(
         "动作审批闸门", "modules.action_gate", "ActionGateManager",
-        None, db, push_hub=push_hub,
+        None, db,
+        broadcast_fn=getattr(runner, 'broadcast_global', None),
+        push_hub=push_hub,
         on_execution_result=(getattr(im_hub, 'on_action_execution_result', None)
                              if im_hub is not None else None),
     )
+    # 全局审批闸门创建后立即注入运行器，确保托管 Auto 挂起等待、WS/IM 推送与
+    # 路由层 /api/approvals/{id}/approve(grant_session=True) 共享同一实例。
+    if action_gate is not None:
+        runner.action_gate = action_gate
     if im_hub is not None:
         try:
             im_hub.push_hub = push_hub
@@ -303,6 +312,11 @@ def create_app() -> FastAPI:
         await exit_router.start()
         db.recover_interrupted_runs()
         extensions.start_all()
+        # 启动持久化多终端 PTY 会话池后台空闲回收巡检（每 60 秒一次）
+        try:
+            pty_pool.start_janitor()
+        except Exception:
+            logging.exception("持久化 PTY 会话池巡检启动异常")
         # 启动常驻主动任务 Dots 调度循环
         if dots is not None:
             try:
@@ -362,6 +376,11 @@ def create_app() -> FastAPI:
             await _app.state.drain.close(db)
             # drain 负责在跑轮次收口；再由运行器统一关闭 Kimi ACP 常驻进程，避免蓝绿槽残留。
             await runner.close()
+            # 停止持久化多终端 PTY 会话池巡检并销毁残留终端会话
+            try:
+                await pty_pool.close_all()
+            except Exception:
+                logging.exception("持久化 PTY 会话池关闭异常")
             # 停止常驻主动任务 Dots 调度循环
             if dots is not None:
                 try:
@@ -428,6 +447,10 @@ def create_app() -> FastAPI:
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
     ):
         build_kwargs["relay_service"] = relay_service
+    if "pty_pool" in sig_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+    ):
+        build_kwargs["pty_pool"] = pty_pool
     api_app = build_api_app(**build_kwargs)
     api_app.router.lifespan_context = lifespan
     api_app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=1)
@@ -443,15 +466,17 @@ def create_app() -> FastAPI:
     api_app.state.dots = dots
     api_app.state.reminder_service = reminder_service
     api_app.state.relay_service = relay_service
+    api_app.state.pty_pool = pty_pool
     api_app.state.drain.dots = dots
-    # 注入排空态探测回调：蓝绿旧槽排空时，AGY 静默看门狗据此缩短自动收尾阈值。
-    runner.drain_probe = lambda: bool(getattr(api_app.state.drain, 'draining', False))
+    # 仅双槽蓝绿实例注入排空态探测回调；单槽实例保持零蓝绿槽位概念。
+    if get_hub_slot() in ("blue", "green"):
+        runner.drain_probe = lambda: bool(getattr(api_app.state.drain, 'draining', False))
     return api_app
 
 
 def _run_reset_password_cli(argv: list[str]) -> int:
     """命令行重置管理员密码并作废全部旧会话（不启动 Web 服务）。"""
-    parser = argparse.ArgumentParser(prog="app.py", description="CrewDeck 管理员密码重置工具")
+    parser = argparse.ArgumentParser(prog="app.py", description="CrewDeck Hub 管理员密码重置工具")
     parser.add_argument("--reset-password", nargs="?", const="", metavar="USERNAME",
                         help="重置管理员密码（可选直接跟用户名，默认沿用当前用户名）")
     parser.add_argument("--username", default="", help="显式指定新的管理员用户名")
@@ -465,7 +490,7 @@ def _run_reset_password_cli(argv: list[str]) -> int:
     try:
         username, new_password = mgr.reset_password(username=target_user, password=raw_pass)
     except ValueError as exc:
-        sys.stderr.write(f"[CrewDeck] 重置密码失败：{exc}\n")
+        sys.stderr.write(f"[CrewDeck Hub] 重置密码失败：{exc}\n")
         return 2
     sys.stdout.write(
         format_initial_password_banner(

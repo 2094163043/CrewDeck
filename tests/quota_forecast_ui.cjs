@@ -11,6 +11,7 @@ const nodes = {
 };
 const ctx = {
   navigator: {},
+  queueMicrotask: () => {},
   window: {},
   localStorage: { getItem: () => null, setItem: () => {} },
   document: {
@@ -83,7 +84,7 @@ ctx.state.usageCache = {
   analytics: { days: 7, by_engine: [], all_time_by_engine: {} },
 };
 
-const html = ctx.renderUsageSheetContent();
+const html = ctx.renderQuotaCard(ctx.state.usageCache.quotas[0]);
 // 预测条已内嵌到各引擎配额卡，不再单独渲染 .quota-forecast-card。
 assert.match(html, /class="quota-forecast-inline mono"/);
 assert.doesNotMatch(html, /class="chart-card quota-forecast-card"/);
@@ -152,8 +153,21 @@ const multiModelData = {
 const multiHtml = ctx.renderCardForecastStrip(multiModelData.quotas[0], multiModelData);
 // neon $3 + carbon $4 = $7，按 10% 推算 $70；单模等效：neon 23.33M、carbon 17.50M
 assert.match(multiHtml, /\$70\.00/);
-assert.match(multiHtml, /gemini-4-neon-xhigh[\s\S]*\$3\/\$0\.15\/\$15[\s\S]*单模上限(?:<\/span>)? ≈ 23\.33M/);
-assert.match(multiHtml, /gemini-4-carbon-high[\s\S]*\$4\/\$0\.2\/\$20[\s\S]*单模上限(?:<\/span>)? ≈ 17\.50M/);
+// 阶段一将单价拆解移至消耗统计页，配额卡只保留聚合预测结论；模型拆分数据仍按各模型单价计算。
+const multiRows = ctx.forecastsForQuota(multiModelData.quotas[0], multiModelData);
+const multiBreakdown = multiRows[0]?.model_breakdown || [];
+const neon = multiBreakdown.find(m => m.model === 'gemini-4-neon-xhigh');
+const carbon = multiBreakdown.find(m => m.model === 'gemini-4-carbon-high');
+assert.ok(neon && carbon, '按模型拆解应包含 neon 与 carbon');
+assert.equal(neon.pricing.in_per_1m, 3);
+assert.equal(neon.pricing.cache_per_1m, 0.15);
+assert.equal(neon.pricing.out_per_1m, 15);
+assert.equal(neon.est_limit_tokens, 23333333);
+assert.equal(carbon.pricing.in_per_1m, 4);
+assert.equal(carbon.pricing.cache_per_1m, 0.2);
+assert.equal(carbon.pricing.out_per_1m, 20);
+assert.equal(carbon.est_limit_tokens, 17500000);
+assert.doesNotMatch(multiHtml, /quota-forecast-details|forecast-models|gemini-4-neon-xhigh|gemini-4-carbon-high/, '配额卡内不应再渲染单价明细');
 
 // 4. Droid 月度限额：官方月度窗口参与预测并独立成格
 const monthlyData = {

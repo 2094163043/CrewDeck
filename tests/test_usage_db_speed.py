@@ -61,7 +61,7 @@ def test_unrelated_external_writes_keep_usage_revision_and_cache(tmp_path, monke
         now = time.time()
 
         _exec(db, 'INSERT OR REPLACE INTO active_run_leases VALUES (?,?,?,?,?,?)',
-              ('thread-heartbeat', 'slot-blue', 4242, 'blue', 18881, now))
+              ('thread-heartbeat', 'slot-blue', 4242, 'blue', 18889, now))
         assert db.usage_revision() == rev0
         assert db.query_usage_analytics(7) is first
 

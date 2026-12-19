@@ -81,11 +81,13 @@ def _assistant(db, tid):
 
 
 async def _run_turn(runner, ws, tid, *, engine='agy', model=MODEL):
-    """启动一轮并等待后台任务收尾；任务会自行从 _active_tasks 移除，先取句柄。"""
+    """启动一轮并等待后台任务收尾；任务可能先于 start_turn 返回即完成并自行移除句柄。"""
     await runner.start_turn(
         tid, '你好', engine, model=model, effort='xhigh',
         exit_choice='direct', permission_mode='auto', workspace_dir=str(ws))
-    await runner._active_tasks[tid]
+    task = runner._active_tasks.get(tid)
+    if task is not None:
+        await task
 
 
 def test_runtime_failover_preserves_model_and_session(hub, monkeypatch):
@@ -158,6 +160,41 @@ def test_disabled_pref_no_failover(hub, monkeypatch):
     assert _assistant(db, tid)['status'] == 'error'
 
 
+def test_runtime_failover_records_cooldown_once_and_broadcasts(hub, monkeypatch):
+    """允许自动切号时，冷却落库与 usage_updated 广播都只触发一次。"""
+    db, ws, router = hub
+    tid, calls, runner = _setup(db, ws, router, monkeypatch, {
+        'default': {'rc': 1, 'stderr': 'RESOURCE_EXHAUSTED: individual quota reached'},
+        ACC2: {'content': 'OK20X'}})
+    global_q = runner.subscribe_global()
+    recorded = []
+    marked = []
+    original_record = af.record_cooldown_and_notify
+    original_mark = af.mark_account_exhausted
+
+    def record_spy(*args, **kwargs):
+        recorded.append((args, kwargs))
+        return original_record(*args, **kwargs)
+
+    def mark_spy(*args, **kwargs):
+        marked.append(args)
+        return original_mark(*args, **kwargs)
+
+    monkeypatch.setattr(af, 'record_cooldown_and_notify', record_spy)
+    monkeypatch.setattr(af, 'mark_account_exhausted', mark_spy)
+    asyncio.run(_run_turn(runner, ws, tid))
+    assert len(calls) == 2
+    assert ea.active(db, 'agy') == ACC2
+    assert len(recorded) == 1 and recorded[0][0][2] == 'default'
+    assert callable(recorded[0][1]['broadcaster'])
+    assert [args[2] for args in marked] == ['default']
+    usage_events = [e for e in _drain(global_q) if e.get('type') == 'usage_updated']
+    assert len(usage_events) == 1
+    assert usage_events[0]['engine'] == 'agy'
+    assert usage_events[0]['account'] == 'default'
+    assert usage_events[0]['cooldowns_changed'] is True
+
+
 def test_all_accounts_exhausted_when_backup_already_in_cooldown(hub, monkeypatch):
     db, ws, router = hub
     tid, calls, runner = _setup(db, ws, router, monkeypatch, {
@@ -178,7 +215,7 @@ def test_workbuddy_expiring_credits_pre_switch(hub, monkeypatch):
     db, ws, router = hub
     wb_model = 'deepseek-v4.1-flash'
     db.set_setting(ea.INDEX, {'workbuddy': {'active': 'default', 'items': [
-        {'id': 'default', 'name': '主账号'}, {'id': ACC2, 'name': '备用账号'}]}})
+        {'id': 'default', 'name': 'htw'}, {'id': ACC2, 'name': 'zyd'}]}})
     now = time.time()
     af.record_credit_quota_snapshots(db, 'workbuddy', [
         {'account_id': 'default', 'display_mode': 'credits', 'credits_remaining': 500,
@@ -199,6 +236,43 @@ def test_workbuddy_expiring_credits_pre_switch(hub, monkeypatch):
     assert msg['status'] == 'done'
     assert msg['stage_metrics']['account_switches'][0]['trigger'] == 'expiring_credits'
     assert msg['stage_metrics']['account_id'] == ACC2
+
+
+def test_workbuddy_zero_rate_model_skips_expiring_pre_switch(hub, monkeypatch, tmp_path):
+    """0x 限免模型免积分：0 积分账号不耗尽，且发前不触发即将到期积分切号。"""
+    db, ws, router = hub
+    pkg = tmp_path / 'wb-cli'
+    (pkg / 'bin').mkdir(parents=True)
+    binary = pkg / 'bin' / 'workbuddy'
+    (pkg / 'product.json').write_text(json.dumps({'models': [
+        {'id': 'free-model', 'credits': 'x0.00'},
+    ]}), encoding='utf-8')
+    monkeypatch.setitem(af.ENGINE_SPECS['workbuddy'], 'binary', str(binary))
+    db.set_setting(ea.INDEX, {'workbuddy': {'active': 'default', 'items': [
+        {'id': 'default', 'name': 'htw', 'site': 'China'},
+        {'id': ACC2, 'name': 'zyd', 'site': 'China'}]}})
+    now = time.time()
+    af.record_credit_quota_snapshots(db, 'workbuddy', [
+        {'account_id': 'default', 'display_mode': 'credits', 'credits_remaining': 500,
+         'credit_expiries': [{'expires_at': now + 10 * 86400, 'remain': 500}]},
+        {'account_id': ACC2, 'display_mode': 'credits', 'credits_remaining': 0,
+         'credit_expiries': [{'expires_at': now + 86400, 'remain': 0}]},
+    ], now=now)
+    # 当前账号 0x 模型评估为免费可用，不因备号更早到期而预切。
+    verdict = af.evaluate_account_quota(db, 'workbuddy', 'default', 'free-model', now=now)
+    assert verdict['status'] == 'available' and verdict['billing_mode'] == 'free'
+    assert asyncio.run(
+        af.maybe_pre_switch_account(db, 'workbuddy', 'default', 'free-model', now=now)
+    ) is None
+    assert ea.active(db, 'workbuddy') == 'default'
+    # 0 积分备号在候选池中仍可用，且不按到期/积分排序。
+    rows = af.list_eligible_accounts(db, 'workbuddy', 'default', 'free-model', now=now)
+    assert [row['account_id'] for row in rows] == ['default', ACC2]
+    tid, calls, runner = _setup(db, ws, router, monkeypatch,
+                                {'default': {'content': 'OK_FREE'}}, engine='workbuddy')
+    asyncio.run(_run_turn(runner, ws, tid, engine='workbuddy', model='free-model'))
+    assert [(c['acct'], c['model']) for c in calls] == [('default', 'free-model')]
+    assert _assistant(db, tid)['status'] == 'done'
 
 
 def test_agy_resource_exhausted_rc0_switches_account(hub, monkeypatch):

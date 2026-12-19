@@ -5,6 +5,12 @@
   if (!Array.isArray(state.installedDiscoveredClis)) state.installedDiscoveredClis = [];
   // 图片灯箱：记录同组图片、当前索引、原始文件路径与递增令牌（防止切图竞态）。
   const lightBoxState = { items: [], index: 0, origPath: '', seq: 0 };
+  // 同步根元素轻状态类，替代 html:has(#imageOverlay:not([hidden])) 全局选择器。
+  function syncImageOverlayRootClass(){
+    if(typeof document==='undefined')return;
+    const overlay=$('imageOverlay');
+    document.documentElement?.classList?.toggle?.('has-image-overlay', Boolean(overlay&&!overlay.hidden));
+  }
   // 按当前缩放状态同步灯箱按钮文案。
   function updateLightboxZoomBtn(){
     const overlay=$('imageOverlay'),btn=$('imgLbZoom');
@@ -178,12 +184,14 @@
     renderLightboxItem(lightBoxState.index);
     const overlay=$('imageOverlay');
     if(overlay){overlay.hidden=false;overlay.focus?.();}
+    syncImageOverlayRootClass();
   }
   // 关闭灯箱并复位缩放、浏览与「加载原图」按钮状态。
   function closeImagePreview(){
     const overlay=$('imageOverlay');
     if(!overlay)return;
     overlay.hidden=true;
+    syncImageOverlayRootClass();
     overlay.classList.remove('is-zoomed');
     updateLightboxZoomBtn();
     // 递增令牌，取消尚未返回的预加载回调。
@@ -283,13 +291,18 @@
     }
   }
   function refitPty() {
-    if (!$('ptyOverlay').hidden && state.fitAddon && state.xterm) {
+    const overlay = $('ptyOverlay');
+    const active = typeof getActivePtyEntry === 'function' ? getActivePtyEntry() : null;
+    const term = active?.xterm || state.xterm;
+    const fit = active?.fitAddon || state.fitAddon;
+    const ws = active?.ws || state.ptyWs;
+    if (overlay && !overlay.hidden && fit && term) {
       try {
-        const size=window.innerWidth<768?12.5:13.5;
-        if(state.xterm.options.fontSize!==size)state.xterm.options.fontSize=size;
-        state.fitAddon.fit();
-        if (state.ptyWs && state.ptyWs.readyState === WebSocket.OPEN) {
-          state.ptyWs.send(JSON.stringify({ type: 'resize', cols: state.xterm.cols, rows: state.xterm.rows }));
+        const size = (typeof window !== 'undefined' && window.innerWidth < 768) ? 12.5 : 13.5;
+        if (term.options && term.options.fontSize !== size) term.options.fontSize = size;
+        fit.fit();
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
         }
       } catch (_) {}
     }
@@ -348,170 +361,924 @@
     window.TailMotion?.markCopySuccess?.(button, $('ptyAuthBar') || button);
   }
 
-  async function openPtyDrawer(initCmd = '', exitOverride = '', delayedSlash = '', engine = '', account = '') {
-    closeSheet();
-    toggleMobileSidebar(false);
-    if(engine && !account)account=!$('ptyOverlay').hidden && state.ptyAccountEngine===engine ? state.ptyAccountId : engineGroup(engine).active;
-    state.ptyAccountEngine=engine;state.ptyAccountId=account;
-    state.ptyNeedsRefresh=Boolean(engine || /\b(login|auth|doctor|kdocs-cli)\b/i.test(initCmd || ''));
-    const title=$('ptyOverlay').querySelector('.pty-heading');
-    if(title)title.textContent=engine?[cleanEngineTitle(engine),accountName(engine,account)].filter(Boolean).join(' · '):'原生终端';
+  // ===== 多终端会话池与右侧边隐藏停靠 =====
+  const PTY_DOCK_TIP_KEY = 'tailai_pty_dock_tip_shown_v1';
+  let ptySyncInFlight = null;
+  let ptyLegacyCounter = 0;
+
+  function ensurePtyPoolState() {
+    if (!Array.isArray(state.ptySessions)) state.ptySessions = [];
+    if (!state.ptySessionMap || typeof state.ptySessionMap !== 'object') state.ptySessionMap = {};
+    if (typeof state.activePtyId !== 'string') state.activePtyId = '';
+    if (!Number.isInteger(state.ptyMaxSessions) || state.ptyMaxSessions <= 0) state.ptyMaxSessions = 6;
+    if (typeof state.ptyDockTipShown !== 'boolean') {
+      let saved = false;
+      try { saved = typeof localStorage !== 'undefined' && localStorage.getItem(PTY_DOCK_TIP_KEY) === '1'; } catch (_) {}
+      state.ptyDockTipShown = saved;
+    }
+  }
+
+  function ptyEscapeSafe(text) {
+    if (typeof escapeHtml === 'function') return escapeHtml(text);
+    return String(text ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  }
+
+  function ptyIsTouchSafe() {
+    return typeof isTouchLayout === 'function' ? isTouchLayout() : false;
+  }
+
+  function ptyIsLockedSafe() {
+    if (typeof isAuthLocked === 'function') return isAuthLocked();
+    if (typeof document !== 'undefined' && document.documentElement?.getAttribute) {
+      return document.documentElement.getAttribute('data-auth-locked') === '1';
+    }
+    return false;
+  }
+
+  function ptyDefaultExitId() {
+    if (state.ptyExitId) return state.ptyExitId;
+    if (typeof defaultDirectExitId === 'function') return defaultDirectExitId();
+    return 'direct';
+  }
+
+  function ptyFormatEngineTitle(engine, account) {
+    const label = typeof cleanEngineTitle === 'function' ? cleanEngineTitle(engine) : String(engine || '');
+    const acct = typeof accountName === 'function' ? accountName(engine, account) : String(account || '');
+    return [label, acct].filter(Boolean).join(' · ') || '原生终端';
+  }
+
+  function getPtyEntry(sid) {
+    ensurePtyPoolState();
+    if (!sid) return null;
+    return state.ptySessionMap[sid] || state.ptySessions.find(item => item.id === sid) || null;
+  }
+
+  function getActivePtyEntry() {
+    ensurePtyPoolState();
+    if (state.activePtyId) {
+      const hit = getPtyEntry(state.activePtyId);
+      if (hit) return hit;
+    }
+    return state.ptySessions.find(item => item.alive !== false && !item.invalid) || state.ptySessions[0] || null;
+  }
+
+  function nextPtyDefaultTitle(engine, account) {
+    ensurePtyPoolState();
+    if (engine) return ptyFormatEngineTitle(engine, account);
+    const used = new Set();
+    for (const item of state.ptySessions) {
+      const match = /^终端\s+(\d+)$/.exec(String(item.title || '').trim());
+      if (match) used.add(Number(match[1]));
+    }
+    let idx = 1;
+    while (used.has(idx)) idx += 1;
+    return `终端 ${idx}`;
+  }
+
+  function countPtyUnread() {
+    ensurePtyPoolState();
+    let count = 0;
+    for (const item of state.ptySessions) if (item.hasUnread) count += 1;
+    return count;
+  }
+
+  function isPtyOverlayHidden() {
+    const overlay = $('ptyOverlay');
+    return !overlay || overlay.hidden !== false;
+  }
+
+  // 同步全局兼容指针，保证历史快捷键、出口切换与旧测试契约零破坏。
+  function syncActivePtyCompat() {
+    const active = getActivePtyEntry();
+    state.ptyWs = active?.ws || null;
+    state.xterm = active?.xterm || null;
+    state.fitAddon = active?.fitAddon || null;
+    state.ptyAccountEngine = active?.engine || '';
+    state.ptyAccountId = active?.account || '';
+    state.ptyNeedsRefresh = Boolean(active?.needsRefresh);
+  }
+
+  // 隐藏弹窗或非激活标签时关闭光标闪烁，保证后台零无效重绘。
+  function setAllPtyCursorBlink(enabled) {
+    ensurePtyPoolState();
+    const activeId = state.activePtyId;
+    for (const entry of state.ptySessions) {
+      const opts = entry?.xterm?.options;
+      if (!opts) continue;
+      const target = Boolean(enabled && entry.id === activeId && !entry.invalid);
+      if (opts.cursorBlink !== target) opts.cursorBlink = target;
+    }
+  }
+
+  function ptyConnText(entry) {
+    if (!entry) return { text: '未连接', cls: '' };
+    if (entry.invalid) return { text: '已失效', cls: 'is-offline' };
+    if (entry.connState === 'exited' || entry.alive === false) return { text: '已退出', cls: 'is-offline' };
+    if (entry.connState === 'online' || (entry.ws && entry.ws.readyState === WebSocket.OPEN)) return { text: '已就绪', cls: 'is-online' };
+    if (entry.connState === 'offline') return { text: '已断开', cls: 'is-offline' };
+    return { text: '连接中…', cls: '' };
+  }
+
+  function syncPtyHeaderForEntry(entry) {
+    const overlay = $('ptyOverlay');
+    const titleEl = overlay?.querySelector?.('.pty-heading');
+    if (titleEl) {
+      if (entry?.title) titleEl.textContent = entry.title;
+      else if (entry?.engine) titleEl.textContent = ptyFormatEngineTitle(entry.engine, entry.account);
+      else titleEl.textContent = '原生终端';
+    }
     const cwdChip = $('ptyCwdChip');
     if (cwdChip) {
-      const rawDir = String(state.workspaceDir || '').replace(/\/+$/, '');
+      const rawDir = String(entry?.cwd || state.workspaceDir || '').replace(/\/+$/, '');
       const shortDir = rawDir ? (rawDir.split('/').pop() || rawDir) : '';
       cwdChip.hidden = !shortDir;
       cwdChip.textContent = shortDir ? `~/${shortDir}` : '';
       cwdChip.title = rawDir ? `工作目录：${rawDir}` : '';
     }
+    const exitLabel = $('ptyExitLabel');
+    if (exitLabel && Array.isArray(state.exits)) {
+      const targetExit = entry?.exitId || ptyDefaultExitId();
+      const matched = state.exits.find(x => x.id === targetExit);
+      if (matched) exitLabel.textContent = typeof exitDisplayShortName === 'function' ? exitDisplayShortName(matched) : matched.short_name;
+    }
     const conn = $('ptyConnState');
     if (conn) {
-      conn.textContent = '连接中…';
+      const info = ptyConnText(entry);
+      conn.textContent = info.text;
       conn.classList?.remove?.('is-online', 'is-offline');
+      if (info.cls) conn.classList?.add?.(info.cls);
     }
-    const loginMenu = $('ptyLoginMenu');
-    if (loginMenu) loginMenu.hidden = true;
-    $('ptyLoginMenuBtn')?.setAttribute?.('aria-expanded', 'false');
-    $('ptyOverlay').hidden = false;
-    $('ptyAuthBar').hidden = true;
-    $('ptyAuthCodeBox').hidden = true;
-    $('ptyCopyCodeBtn').hidden = true;
-    $('ptyOpenUrlBtn').hidden = true;
-    $('ptyOpenUrlBtn').href = '#';
+  }
+
+  function clearPtyAuthBarDom() {
+    const bar = $('ptyAuthBar');
+    if (bar) bar.hidden = true;
+    const codeBox = $('ptyAuthCodeBox');
+    if (codeBox) codeBox.hidden = true;
+    const codeText = $('ptyAuthCode');
+    if (codeText) codeText.textContent = '';
+    const copyCode = $('ptyCopyCodeBtn');
+    if (copyCode) {
+      copyCode.hidden = true;
+      if (copyCode.dataset) copyCode.dataset.code = '';
+    }
+    const openUrl = $('ptyOpenUrlBtn');
+    if (openUrl) {
+      openUrl.hidden = true;
+      openUrl.href = '#';
+    }
     const copyUrlBtn = $('ptyCopyUrlBtn');
     if (copyUrlBtn) {
       clearTimeout(ptyCopyUrlTimer);
       copyUrlBtn.hidden = true;
-      copyUrlBtn.dataset.url = '';
+      if (copyUrlBtn.dataset) copyUrlBtn.dataset.url = '';
       copyUrlBtn.textContent = '复制链接';
     }
     resetPtyIncognitoTip();
-    if ($('ptyAuthPasteForm')) $('ptyAuthPasteForm').hidden = true;
+    const pasteForm = $('ptyAuthPasteForm');
+    if (pasteForm) pasteForm.hidden = true;
+  }
 
-    if (exitOverride && exitOverride !== 'auto') {
-      state.ptyExitId = exitOverride;
-      syncControlsUI();
+  // 每个标签拥有独立的 authHints，切换标签时无损还原对应 OAuth 授权条与国际站无痕提示。
+  function syncPtyAuthBarForEntry(entry) {
+    clearPtyAuthBarDom();
+    const hints = entry?.authHints;
+    if (!hints || (!hints.url && !hints.code)) return;
+    const bar = $('ptyAuthBar');
+    if (bar) bar.hidden = false;
+    if (hints.code) {
+      const codeBox = $('ptyAuthCodeBox');
+      if (codeBox) codeBox.hidden = false;
+      const codeText = $('ptyAuthCode');
+      if (codeText) codeText.textContent = hints.code;
+      const copyCode = $('ptyCopyCodeBtn');
+      if (copyCode) {
+        copyCode.hidden = false;
+        if (copyCode.dataset) copyCode.dataset.code = hints.code;
+      }
+    }
+    if (hints.url) {
+      const openUrl = $('ptyOpenUrlBtn');
+      if (openUrl) {
+        openUrl.hidden = false;
+        openUrl.href = hints.url;
+      }
+      const copyUrlBtn = $('ptyCopyUrlBtn');
+      if (copyUrlBtn) {
+        if (copyUrlBtn.dataset) copyUrlBtn.dataset.url = hints.url;
+        copyUrlBtn.hidden = false;
+      }
+      syncPtyIncognitoTip(hints.url);
+      const pasteForm = $('ptyAuthPasteForm');
+      if (pasteForm && !hints.code) pasteForm.hidden = false;
+    }
+  }
+
+  // 统一同步右侧边停靠提示条与顶栏数量徽标。
+  function syncPtyDockAndBadge() {
+    ensurePtyPoolState();
+    const total = state.ptySessions.length;
+    const unread = countPtyUnread();
+    const hidden = isPtyOverlayHidden();
+    const locked = ptyIsLockedSafe();
+    const allExited = total > 0 && state.ptySessions.every(item => item.alive === false || item.invalid);
+
+    const badge = $('topPtyBadge');
+    if (badge) {
+      if (locked || total === 0) {
+        badge.hidden = true;
+        badge.textContent = '';
+        badge.classList?.remove?.('has-unread');
+      } else {
+        badge.hidden = false;
+        badge.textContent = String(total);
+        badge.classList?.toggle?.('has-unread', unread > 0);
+      }
+    }
+    const topBtn = $('topPtyBtn');
+    if (topBtn) {
+      if (locked || total === 0) {
+        topBtn.title = '打开宿主机原生终端';
+        topBtn.setAttribute?.('aria-label', '打开终端');
+      } else {
+        const unreadText = unread > 0 ? `，${unread} 个有新输出` : '';
+        const label = `宿主机原生终端（${total} 个会话${unreadText}）`;
+        topBtn.title = label;
+        topBtn.setAttribute?.('aria-label', label);
+      }
     }
 
-    const finish = requestFeedback(true);
-    try {await loadTerminalAssets();}catch(err){showToast(err.message);return;}finally{finish();}
-    if($('ptyOverlay').hidden)return;
-    if (!state.xterm && window.Terminal) {
+    const dock = $('ptySideDock');
+    if (!dock) return;
+    const showDock = !locked && hidden && total > 0;
+    dock.hidden = !showDock;
+    dock.classList?.toggle?.('has-unread', unread > 0);
+    dock.classList?.toggle?.('is-all-exited', allExited);
+    const countEl = $('ptyDockCount');
+    if (countEl) countEl.textContent = String(total);
+    const unreadEl = $('ptyDockUnread');
+    if (unreadEl) unreadEl.hidden = !(showDock && unread > 0);
+
+    const names = state.ptySessions.slice(0, 3).map(item => item.title || '终端');
+    const summary = names.join(' / ') + (total > 3 ? ` 等 ${total} 个` : '');
+    const unreadHint = unread > 0 ? `（${unread} 个有新输出）` : '';
+    const tipText = total > 0 ? `后台终端：${summary}${unreadHint}` : '';
+    const tipEl = $('ptyDockTip');
+    if (tipEl) tipEl.textContent = tipText;
+    if (showDock) {
+      const ariaText = `展开隐藏的终端：当前 ${total} 个会话${unreadHint}，点击恢复`;
+      dock.title = tipText || ariaText;
+      dock.setAttribute?.('aria-label', ariaText);
+    }
+  }
+
+  function renderPtyTabs() {
+    ensurePtyPoolState();
+    const list = $('ptyTabList');
+    if (list) {
+      const hidden = isPtyOverlayHidden();
+      const html = state.ptySessions.map(entry => {
+        const active = entry.id === state.activePtyId;
+        const conn = ptyConnText(entry);
+        const dotCls = entry.invalid ? 'is-invalid'
+          : (entry.alive === false || entry.connState === 'exited') ? 'is-exited'
+          : (entry.connState === 'online' || (entry.ws && entry.ws.readyState === WebSocket.OPEN)) ? 'is-online'
+          : 'is-connecting';
+        const showUnread = Boolean(entry.hasUnread && (!active || hidden));
+        const safeTitle = ptyEscapeSafe(entry.title || '终端');
+        const safeId = ptyEscapeSafe(entry.id);
+        const classes = ['pty-tab'];
+        if (active) classes.push('is-active');
+        if (entry.invalid) classes.push('is-invalid');
+        else if (entry.alive === false) classes.push('is-exited');
+        return `<div class="${classes.join(' ')}" role="tab" tabindex="${active ? '0' : '-1'}" aria-selected="${active ? 'true' : 'false'}" data-pty-tab="${safeId}" title="${safeTitle}（${conn.text}）">`
+          + `<span class="pty-tab-dot ${dotCls}" aria-hidden="true"></span>`
+          + `<span class="pty-tab-title">${safeTitle}</span>`
+          + `<span class="pty-tab-unread" ${showUnread ? '' : 'hidden'} aria-hidden="true"></span>`
+          + `<button type="button" class="pty-tab-close" data-pty-close="${safeId}" aria-label="关闭 ${safeTitle} 并结束进程" title="关闭此终端并结束进程">×</button>`
+          + `</div>`;
+      }).join('');
+      if (typeof list.innerHTML === 'string') list.innerHTML = html;
+    }
+    const newBtn = $('ptyNewTabBtn');
+    if (newBtn) {
+      const atLimit = state.ptySessions.length >= state.ptyMaxSessions;
+      newBtn.classList?.toggle?.('is-disabled', atLimit);
+      newBtn.setAttribute?.('aria-disabled', atLimit ? 'true' : 'false');
+      newBtn.title = atLimit
+        ? `已达上限 ${state.ptyMaxSessions} 个，请先关闭不再使用的终端`
+        : `新建终端会话 (当前 ${state.ptySessions.length}/${state.ptyMaxSessions})`;
+    }
+  }
+
+  function applyPtyPaneVisibility() {
+    ensurePtyPoolState();
+    for (const entry of state.ptySessions) {
+      if (entry.paneEl) entry.paneEl.hidden = entry.id !== state.activePtyId;
+    }
+  }
+
+  function createPtyEntry(raw = {}, extra = {}) {
+    const id = String(raw.session_id || extra.id || '');
+    const engine = raw.engine || extra.engine || '';
+    const account = raw.account || extra.account || '';
+    const entry = {
+      id,
+      title: String(raw.title || extra.title || (engine ? ptyFormatEngineTitle(engine, account) : '终端')),
+      cwd: raw.cwd || extra.cwd || state.workspaceDir || '',
+      engine,
+      account,
+      exitId: raw.exit_id || extra.exitId || ptyDefaultExitId(),
+      alive: raw.alive !== false,
+      invalid: false,
+      needsRefresh: Boolean(extra.needsRefresh || engine || (raw.auth_hints && (raw.auth_hints.url || raw.auth_hints.code))),
+      returnAccountPanel: extra.returnAccountPanel || '',
+      attached: false,
+      connected: false,
+      connState: raw.alive === false ? 'exited' : 'idle',
+      hasUnread: false,
+      authHints: (raw.auth_hints && typeof raw.auth_hints === 'object') ? { ...raw.auth_hints } : null,
+      paneEl: null,
+      xterm: null,
+      fitAddon: null,
+      ws: null,
+      delayedSlash: extra.delayedSlash || '',
+      delayedSlashTimer: null,
+      legacy: Boolean(extra.legacy),
+      createdAt: raw.created_at || Date.now() / 1000,
+      lastActiveAt: raw.last_active_at || Date.now() / 1000,
+      seq: Number(raw.seq || 0),
+    };
+    return entry;
+  }
+
+  function registerPtyEntry(entry) {
+    ensurePtyPoolState();
+    const existing = getPtyEntry(entry.id);
+    if (existing) {
+      existing.title = entry.title || existing.title;
+      existing.cwd = entry.cwd || existing.cwd;
+      existing.engine = entry.engine || existing.engine;
+      existing.account = entry.account || existing.account;
+      existing.exitId = entry.exitId || existing.exitId;
+      existing.alive = entry.alive;
+      existing.lastActiveAt = entry.lastActiveAt || existing.lastActiveAt;
+      existing.seq = Math.max(existing.seq || 0, entry.seq || 0);
+      // 合并本地与服务端已捕获的授权提示，保留两边非空 url 与 code，避免已有 url 时跳过合并 code。
+      if (entry.authHints && typeof entry.authHints === 'object') {
+        const prev = (existing.authHints && typeof existing.authHints === 'object') ? existing.authHints : {};
+        const merged = { ...prev };
+        for (const [k, v] of Object.entries(entry.authHints)) {
+          if (v !== undefined && v !== null && v !== '' && (merged[k] === undefined || merged[k] === null || merged[k] === '')) {
+            merged[k] = v;
+          }
+        }
+        if (Object.keys(merged).length > 0) existing.authHints = merged;
+      }
+      return existing;
+    }
+    state.ptySessions.push(entry);
+    state.ptySessionMap[entry.id] = entry;
+    return entry;
+  }
+
+  function mergeServerSessionIntoEntry(entry, raw) {
+    if (!entry || !raw || typeof raw !== 'object') return;
+    if (raw.title) entry.title = raw.title;
+    if (raw.cwd) entry.cwd = raw.cwd;
+    if (raw.engine !== undefined) entry.engine = raw.engine || entry.engine;
+    if (raw.account !== undefined) entry.account = raw.account || entry.account;
+    if (raw.exit_id) entry.exitId = raw.exit_id;
+    if (typeof raw.alive === 'boolean') entry.alive = raw.alive;
+    if (raw.last_active_at) entry.lastActiveAt = raw.last_active_at;
+    if (typeof raw.seq === 'number') entry.seq = Math.max(entry.seq || 0, raw.seq);
+    if (raw.auth_hints && typeof raw.auth_hints === 'object' && (raw.auth_hints.url || raw.auth_hints.code)) {
+      entry.authHints = Object.assign({}, entry.authHints || {}, raw.auth_hints);
+      entry.needsRefresh = true;
+    }
+  }
+
+  function ensurePtyPane(entry) {
+    if (!entry || entry.xterm) return;
+    const mount = $('xtermMount');
+    let target = mount;
+    if (!entry.paneEl && typeof document !== 'undefined' && typeof document.createElement === 'function' && mount?.appendChild) {
+      const pane = document.createElement('div');
+      pane.className = 'xterm-pane';
+      pane.dataset.ptySid = entry.id;
+      pane.hidden = entry.id !== state.activePtyId;
+      mount.appendChild(pane);
+      entry.paneEl = pane;
+      target = pane;
+    }
+    if (window.Terminal) {
       const term = new window.Terminal({
-        cursorBlink: true,
-        fontSize: window.innerWidth < 768 ? 12.5 : 13.5,
+        cursorBlink: !isPtyOverlayHidden() && entry.id === state.activePtyId,
+        fontSize: (typeof window !== 'undefined' && window.innerWidth < 768) ? 12.5 : 13.5,
         fontFamily: 'JBMonoVar, ui-monospace, Menlo, Consolas, monospace',
         theme: { background: '#0d1017', foreground: '#e2e8f0', cursor: '#818cf8' }
       });
       const fit = window.FitAddon ? new window.FitAddon.FitAddon() : null;
-      if (fit) term.loadAddon(fit);
-      term.open($('xtermMount'));
+      if (fit && term.loadAddon) term.loadAddon(fit);
+      if (target && term.open) term.open(target);
       if (fit) { try { fit.fit(); } catch (_) {} }
-      term.onData((data) => {
-        if (state.ptyWs && state.ptyWs.readyState === WebSocket.OPEN) {
-          state.ptyWs.send(JSON.stringify({ type: 'input', data }));
-        }
-      });
-      state.xterm = term;
-      state.fitAddon = fit;
-    } else if (state.xterm) {
-      state.xterm.clear();
+      if (term.onData) {
+        term.onData((data) => {
+          if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+            entry.ws.send(JSON.stringify({ type: 'input', data }));
+          }
+        });
+      }
+      entry.xterm = term;
+      entry.fitAddon = fit;
     }
+  }
 
-    if (state.ptyWs) {
-      try { state.ptyWs.close(); } catch (_) {}
-      state.ptyWs = null;
+  // 兼容 apiFetch 与纯 fetch（便于测试沙箱注入 mock）。
+  async function ptyHttpJson(url, opts = {}) {
+    const method = opts.method || 'GET';
+    const body = opts.body;
+    if (typeof fetch === 'function') {
+      const headers = { Accept: 'application/json' };
+      const req = { method, credentials: 'same-origin', headers };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        req.body = typeof body === 'string' ? body : JSON.stringify(body);
+      }
+      const resp = await fetch(url, req);
+      const data = await resp.json().catch(() => null);
+      if (resp.status === 401 && typeof openLockScreen === 'function') openLockScreen();
+      return { ok: resp.ok, status: resp.status, data };
     }
+    if (typeof apiFetch === 'function') {
+      try {
+        const data = await apiFetch(url, {
+          method,
+          silent: true,
+          ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+        });
+        return { ok: true, status: 200, data };
+      } catch (err) {
+        return { ok: false, status: Number(err?.status || 0), data: { ok: false, error: err?.message || '请求失败' } };
+      }
+    }
+    return { ok: false, status: 0, data: null };
+  }
 
-    const cols = state.xterm ? state.xterm.cols : 100;
-    const rows = state.xterm ? state.xterm.rows : 28;
-    const qs = new URLSearchParams({
-      cols: String(cols),
-      rows: String(rows),
-      cwd: state.workspaceDir || '',
-      exit_id: state.ptyExitId || defaultDirectExitId(),
-      ...(engine?{engine,account:account||engineGroup(engine).active||'default'}:{}),
-      cmd: initCmd || ''
-    });
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws/pty?${qs.toString()}`);
-    state.ptyWs = ws;
+  function hasPtyPoolTransport() {
+    return typeof fetch === 'function' || typeof apiFetch === 'function';
+  }
+
+  function bindPtyWsEvents(entry, ws) {
+    entry.ws = ws;
+    entry.attached = true;
+    entry.connState = 'connecting';
+    syncActivePtyCompat();
+    if (entry.id === state.activePtyId) syncPtyHeaderForEntry(entry);
+    renderPtyTabs();
 
     ws.onopen = () => {
-      const c = $('ptyConnState');
-      if (c && state.ptyWs === ws) {
-        c.textContent = '已就绪';
-        c.classList?.remove?.('is-offline');
-        c.classList?.add?.('is-online');
+      if (entry.ws !== ws) return;
+      entry.connected = true;
+      entry.connState = entry.alive === false ? 'exited' : 'online';
+      if (entry.id === state.activePtyId) {
+        syncPtyHeaderForEntry(entry);
+        refitPty();
       }
-      if (delayedSlash) {
-        setTimeout(() => {
-          if (state.ptyWs === ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'input', data: delayedSlash + '\r' }));
+      renderPtyTabs();
+      if (entry.delayedSlash) {
+        const slash = entry.delayedSlash;
+        entry.delayedSlash = '';
+        clearTimeout(entry.delayedSlashTimer);
+        entry.delayedSlashTimer = setTimeout(() => {
+          entry.delayedSlashTimer = null;
+          if (entry.ws === ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'input', data: slash + '\r' }));
           }
         }, 1600);
       }
     };
 
     ws.onclose = () => {
-      const c = $('ptyConnState');
-      if (c && state.ptyWs === ws) {
-        c.textContent = '已断开';
-        c.classList?.remove?.('is-online');
-        c.classList?.add?.('is-offline');
+      if (entry.ws !== ws) return;
+      entry.connected = false;
+      if (!entry.invalid && entry.alive !== false && entry.connState !== 'exited') {
+        entry.connState = 'offline';
       }
+      if (entry.id === state.activePtyId) syncPtyHeaderForEntry(entry);
+      renderPtyTabs();
+      syncPtyDockAndBadge();
     };
 
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
-      if (msg.type === 'output' && state.xterm) {
-        state.xterm.write(msg.data);
+      if (msg.type === 'session') {
+        if (msg.session) mergeServerSessionIntoEntry(entry, msg.session);
+        if (entry.id === state.activePtyId) {
+          syncPtyHeaderForEntry(entry);
+          syncPtyAuthBarForEntry(entry);
+        }
+        renderPtyTabs();
+        syncPtyDockAndBadge();
+      } else if (msg.type === 'history') {
+        // 先 reset 再写入历史缓冲，防止页面重连或重复 attach 叠加回放。
+        if (entry.xterm) {
+          if (typeof entry.xterm.reset === 'function') entry.xterm.reset();
+          else if (typeof entry.xterm.clear === 'function') entry.xterm.clear();
+          if (msg.data) entry.xterm.write(msg.data);
+        }
+        if (typeof msg.seq === 'number') entry.seq = Math.max(entry.seq || 0, msg.seq);
+      } else if (msg.type === 'output') {
+        // 收到实时输出时优先同步服务端序号，未带 seq 时本地递增，避免序号停滞。
+        if (typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
+          entry.seq = Math.max(entry.seq || 0, msg.seq);
+        } else {
+          entry.seq = (entry.seq || 0) + 1;
+        }
+        if (entry.xterm && msg.data) entry.xterm.write(msg.data);
+        // 弹窗隐藏中或输出属于非激活标签时点亮未读提醒。
+        if (msg.data && (isPtyOverlayHidden() || entry.id !== state.activePtyId)) {
+          entry.hasUnread = true;
+          renderPtyTabs();
+          syncPtyDockAndBadge();
+        }
       } else if (msg.type === 'auth_helper') {
-        state.ptyNeedsRefresh = true;
-        $('ptyAuthBar').hidden = false;
-        if (msg.code) {
-          $('ptyAuthCodeBox').hidden = false;
-          $('ptyAuthCode').textContent = msg.code;
-          $('ptyCopyCodeBtn').hidden = false;
-          $('ptyCopyCodeBtn').dataset.code = msg.code;
+        const nextHints = Object.assign({}, entry.authHints || {});
+        if (msg.code) nextHints.code = msg.code;
+        if (msg.url) nextHints.url = msg.url;
+        entry.authHints = nextHints;
+        entry.needsRefresh = true;
+        if (entry.id === state.activePtyId) {
+          state.ptyNeedsRefresh = true;
+          syncPtyAuthBarForEntry(entry);
+          setTimeout(refitPty, 60);
         }
-        if (msg.url) {
-          $('ptyOpenUrlBtn').hidden = false;
-          $('ptyOpenUrlBtn').href = msg.url;
-          if (copyUrlBtn) {
-            copyUrlBtn.dataset.url = msg.url;
-            copyUrlBtn.hidden = false;
-          }
-          syncPtyIncognitoTip(msg.url);
-          if ($('ptyAuthPasteForm') && !msg.code) {
-            $('ptyAuthPasteForm').hidden = false;
-          }
+      } else if (msg.type === 'exit') {
+        if (entry.alive !== false) {
+          entry.alive = false;
+          entry.connState = 'exited';
+          if (entry.xterm?.writeln) entry.xterm.writeln('\r\n\x1b[90m[终端进程已退出]\x1b[0m');
+        } else {
+          entry.connState = 'exited';
         }
-        setTimeout(refitPty, 60);
+        if (entry.id === state.activePtyId) syncPtyHeaderForEntry(entry);
+        renderPtyTabs();
+        syncPtyDockAndBadge();
+      } else if (msg.type === 'error') {
+        if (msg.code === 'not_found') {
+          entry.alive = false;
+          entry.invalid = true;
+          entry.connState = 'invalid';
+          const tip = msg.message || '终端会话已关闭或已过期';
+          if (entry.xterm?.writeln) {
+            entry.xterm.writeln(`\r\n\x1b[33m[${tip}，可点击关闭 × 移除此标签]\x1b[0m`);
+          }
+          if (entry.id === state.activePtyId) syncPtyHeaderForEntry(entry);
+          renderPtyTabs();
+          syncPtyDockAndBadge();
+        } else if (msg.message) {
+          showToast(msg.message);
+        }
       }
     };
-
-    setTimeout(() => {
-      refitPty();
-      if (state.xterm && !isTouchLayout()) state.xterm.focus();
-    }, 120);
   }
 
-  async function closePtyDrawer() {
-    const accountEngine=state.returnAccountPanel;state.returnAccountPanel='';
-    const loginEngine=state.ptyAccountEngine;
-    const shouldRefresh = Boolean(state.ptyNeedsRefresh || accountEngine);
-    state.ptyNeedsRefresh = false;
-    $('ptyOverlay').hidden = true;
-    if(accountEngine)accountPanel(accountEngine,engineGroup(accountEngine));
-    if (state.ptyWs) {
-      try { state.ptyWs.close(); } catch (_) {}
-      state.ptyWs = null;
+  async function attachPtySession(entry) {
+    if (!entry || entry.legacy || entry.invalid) return;
+    if (entry.ws && (entry.ws.readyState === WebSocket.OPEN || entry.ws.readyState === WebSocket.CONNECTING)) {
+      return;
     }
-    if (!shouldRefresh) return;
+    const finish = requestFeedback(true);
+    try { await loadTerminalAssets(); } catch (err) { showToast(err.message); return; } finally { finish(); }
+    ensurePtyPane(entry);
+    applyPtyPaneVisibility();
+    const cols = entry.xterm?.cols || 100;
+    const rows = entry.xterm?.rows || 28;
+    const qs = new URLSearchParams({
+      session_id: entry.id,
+      cols: String(cols),
+      rows: String(rows),
+    });
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws/pty?${qs.toString()}`);
+    bindPtyWsEvents(entry, ws);
+  }
+
+  // 页面加载或解锁后静默发现后端存活终端，仅亮起侧边停靠条与顶栏徽标，不强弹弹窗。
+  async function syncPtySessionsFromServer() {
+    ensurePtyPoolState();
+    if (ptyIsLockedSafe() || state.ptyLegacyMode || !hasPtyPoolTransport()) return state.ptySessions;
+    if (ptySyncInFlight) return ptySyncInFlight;
+    ptySyncInFlight = (async () => {
+      try {
+        const res = await ptyHttpJson('/api/pty/sessions', { method: 'GET' });
+        if (res.status === 404) {
+          state.ptyLegacyMode = true;
+          return state.ptySessions;
+        }
+        if (!res.ok || !res.data || !res.data.ok) return state.ptySessions;
+        if (Number.isInteger(res.data.max_sessions) && res.data.max_sessions > 0) {
+          state.ptyMaxSessions = res.data.max_sessions;
+        }
+        const serverList = Array.isArray(res.data.sessions) ? res.data.sessions : [];
+        const serverIds = new Set();
+        for (const raw of serverList) {
+          if (!raw || !raw.session_id) continue;
+          serverIds.add(raw.session_id);
+          registerPtyEntry(createPtyEntry(raw));
+        }
+        // 清理尚未建立本地连接且后端已消失的条目；已连接但后端消失的标为已失效。
+        const nextSessions = [];
+        for (const entry of state.ptySessions) {
+          if (entry.legacy || serverIds.has(entry.id)) {
+            nextSessions.push(entry);
+          } else if (entry.attached) {
+            entry.alive = false;
+            entry.invalid = true;
+            entry.connState = 'invalid';
+            nextSessions.push(entry);
+          } else {
+            delete state.ptySessionMap[entry.id];
+          }
+        }
+        state.ptySessions = nextSessions;
+        if (!state.activePtyId || !getPtyEntry(state.activePtyId)) {
+          const fallback = state.ptySessions.find(item => item.alive !== false && !item.invalid) || state.ptySessions[0];
+          state.activePtyId = fallback ? fallback.id : '';
+        }
+        syncActivePtyCompat();
+        renderPtyTabs();
+        syncPtyDockAndBadge();
+        return state.ptySessions;
+      } catch (_) {
+        return state.ptySessions;
+      } finally {
+        ptySyncInFlight = null;
+      }
+    })();
+    return ptySyncInFlight;
+  }
+
+  function revealPtyOverlayWindow() {
+    closeSheet();
+    toggleMobileSidebar(false);
+    try { window.__tailaiEnsurePtyUi?.(); } catch (_) {}
+    if (typeof renderPtyLoginMenu === 'function') renderPtyLoginMenu();
+    const loginMenu = $('ptyLoginMenu');
+    if (loginMenu) loginMenu.hidden = true;
+    $('ptyLoginMenuBtn')?.setAttribute?.('aria-expanded', 'false');
+    const overlay = $('ptyOverlay');
+    if (overlay) overlay.hidden = false;
+    state.ptyHidden = false;
+    syncPtyDockAndBadge();
+  }
+
+  function switchPtySession(sid) {
+    ensurePtyPoolState();
+    const entry = getPtyEntry(sid);
+    if (!entry) return null;
+    state.activePtyId = entry.id;
+    entry.hasUnread = false;
+    syncActivePtyCompat();
+    applyPtyPaneVisibility();
+    syncPtyHeaderForEntry(entry);
+    syncPtyAuthBarForEntry(entry);
+    const visible = !isPtyOverlayHidden();
+    setAllPtyCursorBlink(visible);
+    renderPtyTabs();
+    syncPtyDockAndBadge();
+    if (visible) {
+      if (!entry.attached && !entry.legacy && !entry.invalid) {
+        void attachPtySession(entry).then(() => {
+          setTimeout(() => {
+            refitPty();
+            if (entry.xterm && !ptyIsTouchSafe()) entry.xterm.focus?.();
+          }, 80);
+        });
+      } else {
+        setTimeout(() => {
+          refitPty();
+          if (entry.xterm && !ptyIsTouchSafe()) entry.xterm.focus?.();
+        }, 60);
+      }
+    }
+    return entry;
+  }
+
+  // 隐藏终端弹窗到右侧边：不断开任何 WS、不销毁任何 PTY、暂停所有光标闪烁。
+  function hidePtyDrawer(opts = {}) {
+    ensurePtyPoolState();
+    const loginMenu = $('ptyLoginMenu');
+    if (loginMenu) loginMenu.hidden = true;
+    $('ptyLoginMenuBtn')?.setAttribute?.('aria-expanded', 'false');
+    const overlay = $('ptyOverlay');
+    if (overlay) overlay.hidden = true;
+    state.ptyHidden = true;
+    setAllPtyCursorBlink(false);
+    renderPtyTabs();
+    syncPtyDockAndBadge();
+    if (!opts.silent && !state.ptyDockTipShown && state.ptySessions.length > 0) {
+      state.ptyDockTipShown = true;
+      try { if (typeof localStorage !== 'undefined') localStorage.setItem(PTY_DOCK_TIP_KEY, '1'); } catch (_) {}
+      showToast('终端已隐藏到右侧边，后台持续运行');
+    }
+  }
+
+  // 旧后端（无 /api/pty/sessions）或精简测试沙箱的单终端直连降级模式。
+  async function openLegacyPtyDrawer(initCmd = '', exitOverride = '', delayedSlash = '', engine = '', account = '') {
+    ensurePtyPoolState();
+    revealPtyOverlayWindow();
+    const effectiveExit = (exitOverride && exitOverride !== 'auto') ? exitOverride : ptyDefaultExitId();
+    if (exitOverride && exitOverride !== 'auto') {
+      state.ptyExitId = exitOverride;
+      if (typeof syncControlsUI === 'function') syncControlsUI();
+    }
+    if (engine && !account && typeof engineGroup === 'function') {
+      account = engineGroup(engine).active;
+    }
+    const needsRefresh = Boolean(engine || /\b(login|auth|doctor|kdocs-cli)\b/i.test(initCmd || ''));
+    const returnAccountPanel = state.returnAccountPanel || '';
+    state.returnAccountPanel = '';
+
+    const legacyId = `legacy-${++ptyLegacyCounter}`;
+    // 降级模式下仅保留当前一个直连会话，避免混叠旧句柄。
+    for (const old of state.ptySessions) {
+      clearTimeout(old.delayedSlashTimer);
+      if (old.ws) { try { old.ws.close(); } catch (_) {} old.ws = null; }
+      old.xterm?.dispose?.();
+      old.paneEl?.remove?.();
+    }
+    state.ptySessions = [];
+    state.ptySessionMap = {};
+
+    const entry = createPtyEntry(
+      {
+        session_id: legacyId,
+        title: engine ? ptyFormatEngineTitle(engine, account) : '原生终端',
+        cwd: state.workspaceDir || '',
+        engine,
+        account,
+        exit_id: effectiveExit,
+        alive: true,
+      },
+      { legacy: true, needsRefresh, returnAccountPanel, delayedSlash }
+    );
+    registerPtyEntry(entry);
+    state.activePtyId = entry.id;
+    syncPtyHeaderForEntry(entry);
+    clearPtyAuthBarDom();
+    renderPtyTabs();
+    syncPtyDockAndBadge();
+
+    const finish = requestFeedback(true);
+    try { await loadTerminalAssets(); } catch (err) { showToast(err.message); return null; } finally { finish(); }
+    if (isPtyOverlayHidden()) return entry;
+
+    ensurePtyPane(entry);
+    if (entry.xterm && !entry.paneEl && typeof entry.xterm.clear === 'function') {
+      entry.xterm.clear();
+    }
+    const cols = entry.xterm ? entry.xterm.cols : 100;
+    const rows = entry.xterm ? entry.xterm.rows : 28;
+    const qs = new URLSearchParams({
+      cols: String(cols),
+      rows: String(rows),
+      cwd: state.workspaceDir || '',
+      exit_id: effectiveExit,
+      ...(engine ? { engine, account: account || (typeof engineGroup === 'function' ? engineGroup(engine).active : '') || 'default' } : {}),
+      cmd: initCmd || ''
+    });
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws/pty?${qs.toString()}`);
+    bindPtyWsEvents(entry, ws);
+    setAllPtyCursorBlink(true);
+    setTimeout(() => {
+      refitPty();
+      if (entry.xterm && !ptyIsTouchSafe()) entry.xterm.focus?.();
+    }, 120);
+    return entry;
+  }
+
+  async function createNewPtySession(opts = {}) {
+    ensurePtyPoolState();
+    const initCmd = opts.cmd || '';
+    const engine = opts.engine || '';
+    const rawAccount = opts.account || '';
+    const account = (engine && !rawAccount && typeof engineGroup === 'function') ? engineGroup(engine).active : rawAccount;
+    const exitOverride = opts.exit_id || '';
+    const effectiveExit = (exitOverride && exitOverride !== 'auto') ? exitOverride : ptyDefaultExitId();
+    const delayedSlash = opts.delayedSlash || '';
+    const cwd = opts.cwd || state.workspaceDir || '';
+    const needsRefresh = Boolean(engine || /\b(login|auth|doctor|kdocs-cli)\b/i.test(initCmd));
+
+    if (state.ptyLegacyMode || !hasPtyPoolTransport()) {
+      return openLegacyPtyDrawer(initCmd, exitOverride, delayedSlash, engine, account);
+    }
+    if (state.ptySessions.length >= state.ptyMaxSessions) {
+      showToast(`最多同时打开 ${state.ptyMaxSessions} 个终端，请先关闭不再使用的标签`);
+      renderPtyTabs();
+      return null;
+    }
+
+    const title = opts.title || nextPtyDefaultTitle(engine, account);
+    const activeTerm = getActivePtyEntry()?.xterm || state.xterm;
+    const payload = {
+      title,
+      cwd,
+      cols: opts.cols || activeTerm?.cols || 100,
+      rows: opts.rows || activeTerm?.rows || 28,
+      exit_id: effectiveExit,
+      ...(engine ? { engine, account: account || 'default' } : {}),
+      ...(initCmd ? { cmd: initCmd } : {}),
+    };
+
+    const res = await ptyHttpJson('/api/pty/sessions', { method: 'POST', body: payload });
+    if (res.status === 404) {
+      state.ptyLegacyMode = true;
+      return openLegacyPtyDrawer(initCmd, exitOverride, delayedSlash, engine, account);
+    }
+    if (res.status === 409) {
+      showToast(res.data?.error || `最多同时打开 ${state.ptyMaxSessions} 个终端，请先关闭不再使用的标签`);
+      renderPtyTabs();
+      return null;
+    }
+    if (!res.ok || !res.data?.ok || !res.data?.session) {
+      showToast(res.data?.error || '创建终端会话失败，请稍后重试');
+      return null;
+    }
+
+    const returnAccountPanel = state.returnAccountPanel || '';
+    if (returnAccountPanel && engine) state.returnAccountPanel = '';
+
+    revealPtyOverlayWindow();
+    const entry = registerPtyEntry(createPtyEntry(res.data.session, {
+      needsRefresh,
+      returnAccountPanel: engine ? returnAccountPanel : '',
+      delayedSlash,
+    }));
+    if (exitOverride && exitOverride !== 'auto') {
+      state.ptyExitId = exitOverride;
+      if (typeof syncControlsUI === 'function') syncControlsUI();
+    }
+    state.activePtyId = entry.id;
+    entry.hasUnread = false;
+    syncActivePtyCompat();
+    applyPtyPaneVisibility();
+    syncPtyHeaderForEntry(entry);
+    syncPtyAuthBarForEntry(entry);
+    renderPtyTabs();
+    syncPtyDockAndBadge();
+    await attachPtySession(entry);
+    setAllPtyCursorBlink(!isPtyOverlayHidden());
+    setTimeout(() => {
+      refitPty();
+      if (entry.xterm && !ptyIsTouchSafe()) entry.xterm.focus?.();
+    }, 120);
+    return entry;
+  }
+
+  async function openPtyDrawer(initCmd = '', exitOverride = '', delayedSlash = '', engine = '', account = '') {
+    ensurePtyPoolState();
+    revealPtyOverlayWindow();
+    if (exitOverride && exitOverride !== 'auto') {
+      state.ptyExitId = exitOverride;
+      if (typeof syncControlsUI === 'function') syncControlsUI();
+    }
+    const hasTaskArgs = Boolean(initCmd || delayedSlash || engine || account || (exitOverride && exitOverride !== 'auto'));
+    if (state.ptyLegacyMode || !hasPtyPoolTransport()) {
+      await openLegacyPtyDrawer(initCmd, exitOverride, delayedSlash, engine, account);
+      return;
+    }
+    if (!hasTaskArgs) {
+      if (state.ptySessions.length === 0) {
+        await syncPtySessionsFromServer();
+        if (isPtyOverlayHidden()) return;
+      }
+      if (state.ptySessions.length > 0) {
+        const target = getPtyEntry(state.activePtyId)
+          || state.ptySessions.find(item => item.alive !== false && !item.invalid)
+          || state.ptySessions[0];
+        switchPtySession(target.id);
+        return;
+      }
+      await createNewPtySession({});
+      return;
+    }
+    // 带指定命令、引擎登录或用量查询时新建独立标签，保留用户已有终端不被覆盖。
+    await createNewPtySession({
+      cmd: initCmd,
+      exit_id: exitOverride,
+      delayedSlash,
+      engine,
+      account,
+    });
+  }
+
+  async function refreshAfterPtyClose(loginEngine, accountEngine) {
+    if (typeof apiFetch !== 'function') return;
     const res = await apiFetch('/api/engines/refresh', { method: 'POST', silent: true }).catch(() => null);
-    syncDefaultAccountMeta(res?.default_account_meta);
+    if (typeof syncDefaultAccountMeta === 'function') syncDefaultAccountMeta(res?.default_account_meta);
     if (res && res.engines) {
       if (res.engine_accounts) state.engineAccounts = res.engine_accounts;
       state.gatewayBindings = res.gateway_bindings || {};
@@ -520,15 +1287,113 @@
       if (res.glm_config) state.glmConfig = res.glm_config;
       if (res.kimi_config) state.kimiConfig = res.kimi_config;
       if (res.muse_config) state.museConfig = res.muse_config;
-      replaceEngines(res.engines);
-      syncControlsUI();
-      if(accountEngine)refreshAuthAccounts(accountEngine);
+      if (typeof replaceEngines === 'function') replaceEngines(res.engines);
+      if (typeof syncControlsUI === 'function') syncControlsUI();
+      if (accountEngine && typeof refreshAuthAccounts === 'function') refreshAuthAccounts(accountEngine);
     }
     // 身份 reconcile 后只让快照失效，再以最新摘要覆盖；同号重登的真实 429 不由前端预删。
-    invalidateUsageSnapshot({refresh:false});
-    await refreshUsageView(true,false,true);
+    if (typeof invalidateUsageSnapshot === 'function') invalidateUsageSnapshot({ refresh: false });
+    if (loginEngine && typeof refreshEngineQuotaCard === 'function') await refreshEngineQuotaCard(loginEngine);
+    else if (loginEngine && typeof queryEngineQuota === 'function') await queryEngineQuota(loginEngine);
+    else if (!loginEngine && typeof refreshUsageView === 'function') await refreshUsageView(true, false, true);
     // 摘要与单账号配额是两份缓存，再用权威账号配额校正已移除的旧冷却。
-    if(loginEngine&&typeof loadEngineAccountQuotas==='function')await loadEngineAccountQuotas(loginEngine,true,false);
+    if (loginEngine && typeof loadEngineAccountQuotas === 'function') await loadEngineAccountQuotas(loginEngine, true, false);
+  }
+
+  async function closePtySession(sid) {
+    ensurePtyPoolState();
+    const targetId = sid || state.activePtyId;
+    const idx = state.ptySessions.findIndex(item => item.id === targetId);
+    if (idx < 0) {
+      hidePtyDrawer({ silent: true });
+      return;
+    }
+    const entry = state.ptySessions[idx];
+    const loginEngine = entry.engine || '';
+    const accountEngine = entry.returnAccountPanel || state.returnAccountPanel || '';
+    if (entry.returnAccountPanel || !state.ptySessions.some(item => item.id !== entry.id && item.returnAccountPanel)) {
+      state.returnAccountPanel = '';
+    }
+    const shouldRefresh = Boolean(entry.needsRefresh || entry.engine || accountEngine);
+
+    // 销毁对应终端 WebSocket、xterm 与 DOM 容器。
+    clearTimeout(entry.delayedSlashTimer);
+    entry.delayedSlashTimer = null;
+    if (entry.ws) {
+      try {
+        if (!entry.legacy && entry.ws.readyState === WebSocket.OPEN) {
+          entry.ws.send(JSON.stringify({ type: 'terminate' }));
+        }
+      } catch (_) {}
+      try { entry.ws.close(); } catch (_) {}
+      entry.ws = null;
+    }
+    if (entry.xterm?.dispose) {
+      try { entry.xterm.dispose(); } catch (_) {}
+    }
+    if (entry.paneEl?.remove) {
+      try { entry.paneEl.remove(); } catch (_) {}
+    }
+    state.ptySessions.splice(idx, 1);
+    delete state.ptySessionMap[entry.id];
+
+    // 先发起后端销毁请求（旧后端/降级模式跳过），待本地 UI 即时切换后再等待其完成，避免与 _finalize_pty_engine 竞态。
+    let deletePromise = null;
+    if (!entry.legacy && hasPtyPoolTransport()) {
+      deletePromise = ptyHttpJson(`/api/pty/sessions/${encodeURIComponent(entry.id)}`, { method: 'DELETE' }).catch(() => null);
+    }
+
+    if (state.ptySessions.length > 0) {
+      const next = state.ptySessions[Math.min(idx, state.ptySessions.length - 1)];
+      if (state.activePtyId === entry.id || !getPtyEntry(state.activePtyId)) {
+        switchPtySession(next.id);
+      } else {
+        renderPtyTabs();
+        syncPtyDockAndBadge();
+      }
+    } else {
+      state.activePtyId = '';
+      syncActivePtyCompat();
+      const overlay = $('ptyOverlay');
+      if (overlay) overlay.hidden = true;
+      state.ptyHidden = true;
+      clearPtyAuthBarDom();
+      syncPtyHeaderForEntry(null);
+      renderPtyTabs();
+      syncPtyDockAndBadge();
+      if (accountEngine && typeof accountPanel === 'function' && typeof engineGroup === 'function') {
+        accountPanel(accountEngine, engineGroup(accountEngine));
+      }
+    }
+
+    if (deletePromise) await deletePromise;
+    if (shouldRefresh) await refreshAfterPtyClose(loginEngine, accountEngine);
+  }
+
+  async function closePtyDrawer() {
+    ensurePtyPoolState();
+    if (state.activePtyId && getPtyEntry(state.activePtyId)) {
+      await closePtySession(state.activePtyId);
+      return;
+    }
+    const accountEngine = state.returnAccountPanel;
+    state.returnAccountPanel = '';
+    const loginEngine = state.ptyAccountEngine;
+    const shouldRefresh = Boolean(state.ptyNeedsRefresh || accountEngine);
+    state.ptyNeedsRefresh = false;
+    const overlay = $('ptyOverlay');
+    if (overlay) overlay.hidden = true;
+    state.ptyHidden = true;
+    if (accountEngine && typeof accountPanel === 'function' && typeof engineGroup === 'function') {
+      accountPanel(accountEngine, engineGroup(accountEngine));
+    }
+    if (state.ptyWs) {
+      try { state.ptyWs.close(); } catch (_) {}
+      state.ptyWs = null;
+    }
+    syncPtyDockAndBadge();
+    if (!shouldRefresh) return;
+    await refreshAfterPtyClose(loginEngine, accountEngine);
   }
 
   function triggerAuthForEngine(eid) {
@@ -709,7 +1574,7 @@
       Object.assign(state.customDraft, {
         id: officialId,
         base_url: openAIBase,
-        default_exit: found?.default_exit || 'cloud_us',
+        default_exit: found?.default_exit || 'proxy_a',
         remote_quota: officialQuota ? JSON.parse(JSON.stringify(officialQuota)) : null
       });
       return;
@@ -736,6 +1601,36 @@
   }
 
   const whenIdle=work=>window.requestIdleCallback?window.requestIdleCallback(work,{timeout:1000}):setTimeout(work,16);
+  // 首帧后再执行非首屏初始化；避免启动同步阶段与首屏渲染抢占同一长任务。
+  const deferAfterFirstFrame=work=>{
+    const run=()=>{try{work();}catch(_){}};
+    if(typeof requestAnimationFrame==='function'){
+      return requestAnimationFrame(()=>{
+        if(typeof window!=='undefined'&&typeof window.requestIdleCallback==='function')window.requestIdleCallback(run,{timeout:800});
+        else setTimeout(run,0);
+      });
+    }
+    if(typeof window!=='undefined'&&typeof window.requestIdleCallback==='function')return window.requestIdleCallback(run,{timeout:800});
+    return Promise.resolve().then(run);
+  };
+  // 缓存快照先经 rAF 合并渲染；若 bootstrap 更快返回则取消缓存帧，避免连续同步重绘两轮。
+  let startupCachedRenderFrame=0;
+  let startupBootstrapRenderClaimed=false;
+  function scheduleCachedThreadsRender(){
+    if(typeof renderThreads!=='function')return;
+    if(typeof requestAnimationFrame!=='function'){renderThreads();return;}
+    startupCachedRenderFrame=requestAnimationFrame(()=>{
+      startupCachedRenderFrame=0;
+      if(!startupBootstrapRenderClaimed)renderThreads();
+    });
+  }
+  function claimBootstrapThreadsRender(){
+    startupBootstrapRenderClaimed=true;
+    if(startupCachedRenderFrame&&typeof cancelAnimationFrame==='function'){
+      cancelAnimationFrame(startupCachedRenderFrame);
+      startupCachedRenderFrame=0;
+    }
+  }
   let desktopSyncScheduled=false;
   async function fetchBootstrapData() {
     const pre = typeof window !== 'undefined' ? window.__tailaiBootstrapPreload : null;
@@ -781,6 +1676,7 @@
   }
   async function loadBootstrap() {
     const data = await fetchBootstrapData();
+    if (typeof applyRuntimeProfile === 'function') applyRuntimeProfile(data?.runtime);
     const discoveredEngines = Array.isArray(data.discovered_engines)
       ? data.discovered_engines.filter(row => row && typeof row === 'object' && !Array.isArray(row))
       : [];
@@ -837,8 +1733,8 @@
     state.customExits = bootstrapObject(data.custom_exits) ? data.custom_exits : {};
     state.adminPanelUrl = typeof data.admin_panel_url === 'string' ? data.admin_panel_url : '';
     state.workbenchCustomization = bootstrapObject(data.workbench_customization) ? data.workbench_customization : {};
-    // 自定义登录项依赖配置，需在状态写入后重建登录菜单。
-    renderPtyLoginMenu();
+    // 自定义登录项依赖配置；首屏之后空闲重建登录菜单，首次打开终端前仍会按需同步补齐。
+    deferAfterFirstFrame(() => renderPtyLoginMenu());
     // 同步常驻主动任务 (Dots) 开关、汇总统计与 Muse 授权配置
     if (data.dots_enabled !== undefined) state.dotsEnabled = Boolean(data.dots_enabled);
     if (data.dots_summary) state.dotsSummary = data.dots_summary;
@@ -896,6 +1792,7 @@
     }
 
     syncControlsUI();
+    claimBootstrapThreadsRender();
     renderThreads();
     renderStream();
     // 启动数据落地后若已在某个会话内且处于跟随态，立即贴到底部再交还交互。
@@ -927,11 +1824,13 @@
       syncInboxFromThreads(state.threads, true);
       paintInbox();
     }
-    refreshOverview();
+    // renderThreads 内已同步刷新概览；只有深链切换会话后才需再刷新抽屉进度，避免重复同步计算。
+    if (state.uiPrefs.drawer_open && deep && !state.activePcSessionId) refreshOverview();
     if (typeof syncCoworkChip === 'function') syncCoworkChip();
     if(state.uiPrefs.drawer_open)loadDrawerUsage();
-    // 首屏与当前会话加载完成后再检查，避免向导打断首帧或深链接恢复。
+    // 首屏与当前会话加载完成后再检查，避免向导或后台终端探活打断首帧或深链接恢复。
     whenIdle(()=>{try{maybeOpenOnboardingGuide();}catch(_){}});
+    whenIdle(()=>{try{void syncPtySessionsFromServer();}catch(_){}});
   }
 
   // 文件还原仅适用于 Git 工作区内的编辑重发；非 Git 工作区直接隐藏，避免展示永远不可用的选项。
@@ -947,17 +1846,22 @@
     if(result.restore_note||result.workspace_restored!==undefined||Array.isArray(result.restored_files))return '已编辑重发；'+(result.restore_note||'未还原工作区文件');
     return '';
   }
-  // 优先复用主输入框的附件编码与缓存；独立作用域测试缺少该函数时提供等价降级实现。
-  function encodeInlineEditAttachment(file){
-    if(typeof getEncodedFile === 'function')return getEncodedFile(file);
-    if(typeof encodeFile === 'function')return encodeFile(file);
-    if(typeof FileReader === 'undefined')return Promise.reject(new Error('当前环境无法读取附件：'+file.name));
-    return new Promise((resolve,reject)=>{
-      const reader=new FileReader();
-      reader.onerror=()=>reject(new Error('无法读取附件：'+file.name));
-      reader.onload=()=>resolve({name:file.name,data:String(reader.result||'').split(',')[1]||''});
-      reader.readAsDataURL(file);
-    });
+  // 附件上限优先复用主输入框共享契约；独立加载或旧单测缺少常量时回退到 8 个 / 200 MiB。
+  const inlineAttachmentMaxCount=typeof ATTACHMENT_MAX_COUNT==='number'?ATTACHMENT_MAX_COUNT:8;
+  const inlineAttachmentMaxBytes=typeof ATTACHMENT_MAX_BYTES==='number'?ATTACHMENT_MAX_BYTES:200*1024*1024;
+  const inlineAttachmentMaxLabel=typeof ATTACHMENT_MAX_LABEL==='string'?ATTACHMENT_MAX_LABEL:'200 MiB';
+  const isInlineAttachmentFile=file=>Boolean((typeof File!=='undefined'&&file instanceof File)
+    ||(typeof Blob!=='undefined'&&file instanceof Blob)
+    ||(file&&typeof file==='object'&&typeof file.name==='string'&&typeof file.data!=='string'));
+  function inlineEditRequestBody(payload,files){
+    if(!files.length)return JSON.stringify(payload);
+    const FormDataCtor=typeof FormData==='function'?FormData
+      :(typeof window!=='undefined'&&typeof window.FormData==='function'?window.FormData:null);
+    if(!FormDataCtor)throw new Error('当前环境不支持 FormData 附件上传');
+    const form=new FormDataCtor();
+    form.append('payload',JSON.stringify(payload));
+    for(const file of files)form.append('files',file,file.name||'attachment');
+    return form;
   }
   async function replay(index, content, options = {}) {
     if(sending || loadingConversation || !state.activeThreadId)return;
@@ -974,27 +1878,27 @@
     const suppliedAttachments=editing?attachmentList(options?.newAttachments):[];
     const keptCount=keptAttachments.length,newCount=suppliedAttachments.length;
     if(userIndex<0 || (editing&&!editContent.trim()&&!(keptCount+newCount)))return;
-    let newAttachments=suppliedAttachments;
+    let newAttachments=suppliedAttachments,uploadFiles=[];
     if(editing&&options?.attachmentsEdited){
-      try{
-        // 已编码对象原样提交；File 对象统一编码，确保编辑重发与主输入框使用同一数据格式。
-        newAttachments=await Promise.all(suppliedAttachments.map(file=>{
-          const isFile=(typeof File!=='undefined'&&file instanceof File)||(typeof Blob!=='undefined'&&file instanceof Blob)||(file&&typeof file==='object'&&typeof file.name==='string'&&typeof file.data!=='string');
-          return isFile?encodeInlineEditAttachment(file):Promise.resolve({name:String(file?.name||''),data:String(file?.data||'')});
-        }));
-      }catch(err){showToast(err.message);return;}
+      const legacyAttachments=[];
+      for(const file of suppliedAttachments){
+        if(isInlineAttachmentFile(file))uploadFiles.push(file);
+        else legacyAttachments.push({name:String(file?.name||''),data:String(file?.data||'')});
+      }
+      newAttachments=legacyAttachments;
     }
     const displayContent=editing?(editContent.trim()?editContent:((keptCount+newCount)?'请查看附件。':editContent)):original[userIndex].content;
     const pair=waitingPair(displayContent);
     Object.assign(pair[0],original[userIndex],{content:pair[0].content});
     if(editing&&options?.attachmentsEdited){
       if(isAttachmentList(options?.optimisticAttachments))pair[0].attachments=attachmentList(options.optimisticAttachments);
-      else pair[0].attachments=[...keptAttachments.map(rel_path=>({rel_path,name:rel_path.split('/').pop()})),...newAttachments.map(file=>({name:file.name,is_image:false}))];
+      else pair[0].attachments=[...keptAttachments.map(rel_path=>({rel_path,name:rel_path.split('/').pop()})),...suppliedAttachments.map(file=>({name:file.name,is_image:Boolean(file.type&&file.type.startsWith('image/'))}))];
     }
     sending=true;stopQueued=false;connectThreadWs(null);
     state.messages=[...original.slice(0,userIndex),...pair];renderStream();scrollBottom(true);
     try {
-      const result=await apiFetch(`/api/threads/${encodeURIComponent(tid)}/messages/${target.id}/${editing?'edit':'regenerate'}`,{method:'POST',body:JSON.stringify({content:editing?editContent:original[userIndex].content,...(editing?{restore_workspace:Boolean(options?.restoreWorkspace),...(options?.attachmentsEdited?{keep_attachments:keptAttachments,new_attachments:newAttachments}:{})}:{}),engine:state.selectedEngine,model:state.selectedModel,effort:state.selectedEffort,...mainAccountOptions(),exit_id:state.selectedExit,permission_mode:state.permissionMode,...subagentOptions()})});
+      const payload={content:editing?editContent:original[userIndex].content,...(editing?{restore_workspace:Boolean(options?.restoreWorkspace),...(options?.attachmentsEdited?{keep_attachments:keptAttachments,new_attachments:newAttachments}:{})}:{}),engine:state.selectedEngine,model:state.selectedModel,effort:state.selectedEffort,...mainAccountOptions(),exit_id:state.selectedExit,permission_mode:state.permissionMode,...subagentOptions()};
+      const result=await apiFetch(`/api/threads/${encodeURIComponent(tid)}/messages/${target.id}/${editing?'edit':'regenerate'}`,{method:'POST',body:inlineEditRequestBody(payload,uploadFiles)});
       if(epoch!==navigation)return;
       bindPair(pair,result);state.activeThread=result.thread;renderStream();
       const feedback=editing&&restoreFeedback(result,options?.restoreWorkspace);if(feedback)showToast(feedback);
@@ -1055,57 +1959,106 @@
     document.addEventListener('selectionchange',()=>{if(deferredSelection && window.getSelection()?.isCollapsed){deferredSelection=false;renderStream();scrollBottom();}});
     $('olderMessages').addEventListener('click',loadOlder);
     const scroll=$('chatScroll');
-    let scrollRaf = 0, lastScrollTop = 0;
+    let scrollRaf = 0, lastScrollTop = 0, touchStartY = null;
+    const nowMs = () => (typeof readingNow === 'function' ? readingNow() : (typeof performance !== 'undefined' ? performance.now() : Date.now()));
     // 滚轮与触控是明确的主动滚动意图，立即结束程序化滚动保护，让用户接管。
     const releaseProgrammaticScroll = () => {
       if (typeof programmaticScrollUntil !== 'undefined') programmaticScrollUntil = 0;
     };
-    scroll.addEventListener('wheel', releaseProgrammaticScroll, { passive: true });
-    scroll.addEventListener('touchstart', releaseProgrammaticScroll, { passive: true });
-    scroll.addEventListener('touchmove', releaseProgrammaticScroll, { passive: true });
+    const markUserScrollIntent = (up = false) => {
+      const now = nowMs();
+      if (typeof lastUserScrollIntentAt !== 'undefined') lastUserScrollIntentAt = Math.max(lastUserScrollIntentAt, now);
+      if (up && typeof lastUserUpIntentAt !== 'undefined') lastUserUpIntentAt = Math.max(lastUserUpIntentAt, now);
+      releaseProgrammaticScroll();
+    };
+    const disengageFromUp = () => {
+      if (typeof disengageFollow === 'function') disengageFollow(scroll, { fromUpIntent: true });
+      else {
+        follow = false;
+        const btn = $('backBottom');
+        if (btn) btn.hidden = false;
+      }
+    };
+    scroll.addEventListener('wheel', event => {
+      markUserScrollIntent(false);
+      if (event.deltaY < 0 && !(typeof scrollPositioning !== 'undefined' && scrollPositioning)) {
+        disengageFromUp();
+      }
+    }, { passive: true });
+    scroll.addEventListener('touchstart', event => {
+      markUserScrollIntent(false);
+      touchStartY = event.touches?.[0]?.clientY ?? null;
+    }, { passive: true });
+    scroll.addEventListener('touchmove', event => {
+      markUserScrollIntent(false);
+      const y = event.touches?.[0]?.clientY;
+      if (touchStartY != null && y != null && y - touchStartY > 4 && !(typeof scrollPositioning !== 'undefined' && scrollPositioning)) {
+        disengageFromUp();
+      }
+    }, { passive: true });
+    const endTouchTracking = () => { touchStartY = null; };
+    scroll.addEventListener('touchend', endTouchTracking, { passive: true });
+    scroll.addEventListener('touchcancel', endTouchTracking, { passive: true });
     scroll.addEventListener('pointerdown', event => {
       // 仅滚动条拖拽算指针滚动意图，点击消息内按钮不能误清定位保护。
       if (event.target !== scroll) return;
       const rect = scroll.getBoundingClientRect?.();
       if (!rect || event.clientX < rect.right - 24) return;
-      releaseProgrammaticScroll();
+      markUserScrollIntent(false);
     }, { passive: true });
     window.addEventListener('keydown', event => {
       // 输入框内的方向键/空格用于编辑，不能当作消息流滚动意图。
       const target = event.target;
       if (target?.closest?.('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return;
       if (event.key === 'PageUp' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === ' ' || event.code === 'Space') {
-        releaseProgrammaticScroll();
+        markUserScrollIntent(false);
+        if ((event.key === 'PageUp' || event.key === 'ArrowUp' || event.key === 'Home') && !(typeof scrollPositioning !== 'undefined' && scrollPositioning)) {
+          disengageFromUp();
+        }
       }
     }, { passive: true });
     scroll.addEventListener('scroll',()=>{
-      // 自动折叠收高也会触发 scroll；折叠期既不能误判用户上滑，也不能强拉回底部。
-      if ($('chatStream')?.querySelector?.('.codex-worklog.is-auto-folding')) return;
       // 必须在 scrollRaf 排队前同步接管明显上滑：同帧更早排队的贴底 rAF/ResizeObserver 不能再把用户拽回底部。
-      const inProgrammatic = typeof programmaticScrollUntil === 'number' && (typeof performance !== 'undefined' ? performance.now() : Date.now()) < programmaticScrollUntil;
+      const inProgrammatic = typeof programmaticScrollUntil === 'number' && nowMs() < programmaticScrollUntil;
       if (inProgrammatic && scroll.scrollTop < lastScrollTop - 8) releaseProgrammaticScroll();
       const shielding = (typeof scrollPositioning !== 'undefined' && scrollPositioning) || (loadingConversation && !state.messages.length);
-      const protectedProgrammatic = typeof programmaticScrollUntil === 'number' && (typeof performance !== 'undefined' ? performance.now() : Date.now()) < programmaticScrollUntil;
+      const protectedProgrammatic = typeof programmaticScrollUntil === 'number' && nowMs() < programmaticScrollUntil;
+      if (state.messages.length && !protectedProgrammatic && follow && typeof noteNativeChatScrollClamp === 'function' && noteNativeChatScrollClamp(scroll)) {
+        lastScrollTop = scroll.scrollTop;
+        return;
+      }
       if (!shielding && !protectedProgrammatic && follow) {
         const prevTracked = typeof lastTrackedScrollTop === 'number' ? lastTrackedScrollTop : lastScrollTop;
-        if (scroll.scrollTop < prevTracked - 2 && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 90) {
-          follow = false;
-          const btn = $('backBottom');
-          if (btn) btn.hidden = false;
+        if (scroll.scrollTop < prevTracked - 2) {
+          // 内容变矮（如图片/占位移除）或视口变高（输入台横条收起）触发浏览器把 scrollTop 钳回新底边时仍处于贴底态，不算用户上滑。
+          const commitMeta = typeof lastBottomCommitMeta === 'object' && lastBottomCommitMeta ? lastBottomCommitMeta : null;
+          const shrankContent = Boolean(commitMeta) && scroll.scrollHeight < Number(commitMeta.sh || 0) - 1;
+          const grewViewport = Boolean(commitMeta) && scroll.clientHeight > Number(commitMeta.ch || 0) + 1;
+          const gapNow = typeof effectiveChatBottomGap === 'function' ? effectiveChatBottomGap(scroll) : 0;
+          const shrinkClamp = Boolean(commitMeta) && (shrankContent || grewViewport) &&
+            typeof effectiveChatBottomGap === 'function' && gapNow <= (shrankContent ? 80 : 2);
+          if (!shrinkClamp) {
+            // 零死区：任何真实上滑（哪怕 1~2px 级轻滚/触控）都立即解除跟随并取消挂起的贴底帧。
+            disengageFromUp();
+            if (typeof followScrollRaf !== 'undefined' && followScrollRaf) { cancelAnimationFrame(followScrollRaf); followScrollRaf = 0; }
+            if (typeof scrollBottomRaf !== 'undefined' && scrollBottomRaf) { cancelAnimationFrame(scrollBottomRaf); scrollBottomRaf = 0; }
+          } else if (follow && typeof commitScrollBottomNow === 'function') {
+            // 内容变矮/视口变高后浏览器钳位或滚动锚定偏移留下的少量余量，直接补回贴底。
+            commitScrollBottomNow();
+          }
           lastScrollTop = scroll.scrollTop;
           if (typeof lastTrackedScrollTop === 'number') lastTrackedScrollTop = scroll.scrollTop;
         }
       }
+      if (!follow && typeof syncBackBottomButton === 'function') syncBackBottomButton(scroll);
       if (scrollRaf) return;
       scrollRaf = requestAnimationFrame(() => {
         scrollRaf = 0;
-        // 排队期间可能开始自动折叠，rAF 执行时需再次检查，沿用 ResizeObserver 的折叠期保护。
-        if ($('chatStream')?.querySelector?.('.codex-worklog.is-auto-folding')) return;
         // 平滑动画期间用户反向拽回超过 8px，立即结束保护并交由正常跟随判定。
-        const inProgrammatic = typeof programmaticScrollUntil === 'number' && (typeof performance !== 'undefined' ? performance.now() : Date.now()) < programmaticScrollUntil;
+        const inProgrammatic = typeof programmaticScrollUntil === 'number' && nowMs() < programmaticScrollUntil;
         if (inProgrammatic && scroll.scrollTop < lastScrollTop - 8) releaseProgrammaticScroll();
         // 定位隐身期、空载期与程序化滚动只同步基准，绝不误判上滑或触发历史分页。
-        const protectedProgrammatic = typeof programmaticScrollUntil === 'number' && (typeof performance !== 'undefined' ? performance.now() : Date.now()) < programmaticScrollUntil;
+        const protectedProgrammatic = typeof programmaticScrollUntil === 'number' && nowMs() < programmaticScrollUntil;
         if ((typeof scrollPositioning !== 'undefined' && scrollPositioning) || (loadingConversation && !state.messages.length) || protectedProgrammatic) {
           lastScrollTop = scroll.scrollTop;
           if (typeof lastTrackedScrollTop === 'number') lastTrackedScrollTop = scroll.scrollTop;
@@ -1123,14 +2076,26 @@
             lastScrollTop = scroll.scrollTop;
             return;
           }
-          if (follow) { follow = false; $('backBottom').hidden = false; }
-        } else if (!follow) {
-          follow = true; $('backBottom').hidden = true;
+          if (follow) disengageFromUp();
         }
-        const scrollingDown = scroll.scrollTop > lastScrollTop;
+        const scrollingDown = scroll.scrollTop > lastScrollTop + 1;
+        const now = nowMs();
+        const lastUpAt = typeof lastUserUpIntentAt === 'number' ? lastUserUpIntentAt : -1e9;
+        const contentGap = typeof effectiveChatContentBottomGap === 'function'
+          ? effectiveChatContentBottomGap(scroll)
+          : (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight);
+        if (!follow && scrollingDown && now - lastUpAt >= 350 && contentGap <= 16) {
+          follow = true;
+          const btn = $('backBottom'); if (btn) btn.hidden = true;
+          if (typeof commitScrollBottomNow === 'function') commitScrollBottomNow();
+          else if (typeof scheduleFollowScrollBottom === 'function') scheduleFollowScrollBottom();
+        }
         lastScrollTop = scroll.scrollTop;
         if (typeof lastTrackedScrollTop === 'number') lastTrackedScrollTop = scroll.scrollTop;
-        if (!follow && !scrollingDown && scroll.scrollTop < 72) loadOlder();
+        if (!follow) {
+          if (typeof syncBackBottomButton === 'function') syncBackBottomButton(scroll);
+          if (!scrollingDown && scroll.scrollTop < 72) loadOlder();
+        }
       });
     },{passive:true});
     // 轻量观察器覆盖图片解码、Markdown 回填、公式图表渲染、输入区增高与侧栏开合等异步高度变化。
@@ -1139,7 +2104,14 @@
         if (!follow || !state.messages.length) return;
         if (typeof scrollPositioning !== 'undefined' && scrollPositioning) return;
         // ResizeObserver 已在布局后、绘制前触发：必须同帧直接提交，不能再排到下一帧 rAF。
-        if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight > 1) {
+        // 同时覆盖输入台横条收起恢复原 clientHeight 时 WebCore 停在 rawMaxTop 而超出已知原生上限的情形（bottomGap < -1）。
+        const bottomGap = typeof effectiveChatBottomGap === 'function'
+          ? effectiveChatBottomGap(scroll)
+          : (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight);
+        const overKnownClamp = bottomGap < -1
+          && typeof hasKnownNativeBottomClamp === 'function'
+          && hasKnownNativeBottomClamp(scroll);
+        if (bottomGap > 1 || overKnownClamp) {
           if (typeof commitScrollBottomNow === 'function') commitScrollBottomNow();
           else if (typeof scheduleFollowScrollBottom === 'function') scheduleFollowScrollBottom();
           else if (typeof scrollBottom === 'function') scrollBottom();
@@ -1162,15 +2134,20 @@
       }
     },true);
     $('backBottom').onclick=()=>{
+      if (typeof resetNativeBottomClampSlack === 'function') resetNativeBottomClampSlack();
+      // 回底按钮不使用平滑动画：流式目标持续变化，平滑滚动容易停在半路；同步落底后由跟随帧承接后续增长。
+      if (typeof programmaticScrollUntil!=='undefined') programmaticScrollUntil=0;
       follow=true;
       $('backBottom').hidden=true;
-      const reduced=typeof motionReduced==='function'&&motionReduced();
-      if (typeof programmaticScrollUntil!=='undefined') {
-        if (reduced) programmaticScrollUntil=0;
-        else programmaticScrollUntil=(typeof performance!=='undefined'?performance.now():Date.now())+480;
+      if (typeof commitScrollBottomNow==='function') commitScrollBottomNow();
+      else {
+        const targetBottomTop = typeof effectiveChatMaxScrollTop === 'function'
+          ? effectiveChatMaxScrollTop(scroll)
+          : Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+        scroll.scrollTo({top:targetBottomTop,behavior:'auto'});
+        if (typeof lastTrackedScrollTop !== 'undefined') lastTrackedScrollTop = scroll.scrollTop;
       }
-      scroll.scrollTo({top:scroll.scrollHeight,behavior:reduced?'auto':'smooth'});
-      if (typeof lastTrackedScrollTop !== 'undefined') lastTrackedScrollTop = scroll.scrollTop;
+      if (typeof scheduleFollowScrollBottom === 'function') scheduleFollowScrollBottom();
     };
     let fitTimer, lastFitViewport = null;
     const placeResponsiveModel = bindResponsiveModelPopover();
@@ -1184,8 +2161,8 @@
     const resetStandaloneZoom=()=>{
       if(!(isStandalonePwa()&&isAppleTouch))return;
       const view=window.visualViewport;
-      // 未缩放时 scale≈1 且可视视口宽度与布局视口一致；只有异常放大才需要复位。
-      const zoomed=Number(view?.scale||1)>1.01||!!(view&&Number(view.width)>0&&(innerWidth||0)>0&&innerWidth-view.width>4);
+      // 仅当可视视口真实放大（scale>1.01）才复位；截图/旋屏瞬间 scale≈1 的宽度瞬态差不覆写 viewport meta。
+      const zoomed=Number(view?.scale||1)>1.01;
       if(!zoomed){zoomResetRetries=0;return;}
       const now=Date.now();
       // 距上次复位超过 5 秒视为新一次唤醒/旋屏周期，重新发放 3 次尝试额度，避免计数永久锁死。
@@ -1195,13 +2172,24 @@
       zoomResetLast=now;zoomResetRetries++;
       const meta=document.querySelector('meta[name="viewport"]');
       if(!meta)return;
-      // 先写入 maximum-scale=1.0001 的临时值，迫使 WebKit 丢掉放大态并重新计算视口。
-      meta.setAttribute('content','width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0001, user-scalable=no, viewport-fit=cover');
+      // 从当前 meta 剥离 maximum-scale/user-scalable，绝不重新锁死 iPadOS 横屏短边宽度。
+      const current=typeof meta.getAttribute==='function'?meta.getAttribute('content'):meta.content;
+      const stripped=String(current||'')
+        .split(',')
+        .map(part=>part.trim())
+        .filter(part=>part&&!/^(maximum-scale|user-scalable)\s*=/i.test(part)&&!/^initial-scale\s*=/i.test(part));
+      const widthPart=stripped.find(part=>/^width\s*=/i.test(part))||'width=device-width';
+      const fitPart=stripped.find(part=>/^viewport-fit\s*=/i.test(part))||'viewport-fit=cover';
+      const extras=stripped.filter(part=>!/^width\s*=/i.test(part)&&!/^viewport-fit\s*=/i.test(part));
+      const clean=[widthPart,'initial-scale=1.0',...extras,fitPart].join(', ');
+      const temp=[widthPart,'initial-scale=1.0001',...extras,fitPart].join(', ');
+      // 先切到 1.0001 迫使 WebKit 丢掉放大态，下一帧恢复无缩放锁的干净基线。
+      meta.setAttribute('content',temp);
       const restore=()=>{
-        meta.setAttribute('content','width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover');
+        meta.setAttribute('content',clean);
         try{window.scrollTo(0,0);}catch(_){}
       };
-      // 下一帧恢复标准锁定值；无 requestAnimationFrame 时用 16ms 兜底。
+      // 下一帧恢复干净基线；无 requestAnimationFrame 时用 16ms 兜底。
       if(typeof requestAnimationFrame==='function')requestAnimationFrame(restore);else setTimeout(restore,16);
     };
     const fitViewport=()=>{
@@ -1273,7 +2261,10 @@
       if(lastFitViewport?.visualTop!==nextViewport.visualTop)style.setProperty('--visual-top',nextViewport.visualTop);
       if(lastFitViewport?.keyboardGap!==nextViewport.keyboardGap)style.setProperty('--keyboard-gap',nextViewport.keyboardGap);
       lastFitViewport=nextViewport;
-      positionModelMenu();placeResponsiveModel();positionModePopover();positionMeter();
+      const modelPop=$('modelPopover');
+      if(modelPop&&!modelPop.hidden){positionModelMenu();placeResponsiveModel();positionModePopover();}
+      const contextPop=$('contextPopover'),statsPop=$('statsPopover');
+      if((contextPop&&!contextPop.hidden)||(statsPop&&!statsPop.hidden))positionMeter();
       clearTimeout(fitTimer);if(!$('ptyOverlay').hidden)fitTimer=setTimeout(refitPty,80);
     };
     // 旋转与软键盘收起后 WebKit 的视口数据要延迟若干帧才稳定，用双档延时统一兜底回弹。
@@ -1305,7 +2296,8 @@
     window.visualViewport?.addEventListener('resize',fitViewport);window.visualViewport?.addEventListener('scroll',fitViewport);fitViewport();
     for(const handle of document.querySelectorAll('.sheet-drag-handle')){
       let start=null;handle.onpointerdown=e=>{start=e.clientY;handle.setPointerCapture(e.pointerId);};handle.onpointercancel=()=>{start=null;};
-      handle.onpointerup=e=>{if(start!==null && e.clientY-start>48){if(handle.closest('#ptyOverlay'))closePtyDrawer();else closeSheet();}start=null;};
+      // 终端窗口下滑手柄默认隐藏到侧边并保活，避免手机误滑销毁后台进程。
+      handle.onpointerup=e=>{if(start!==null && e.clientY-start>48){if(handle.closest('#ptyOverlay'))hidePtyDrawer();else closeSheet();}start=null;};
     }
     let pcRefreshing=false, pcRefreshTimer=null;
     function pollPcSessions(){
@@ -1407,7 +2399,9 @@
     });
     startLiveTicker();
     syncPcRefreshTimer();
-    $('chatStream').addEventListener('click',event=>{
+    function handleThreadCardAction(event){
+      // 侧聊卡片不开放线程级写操作，避免任何入口误落到主对话线程。
+      if(messageViewForNode(event.target)!==mainMessageView)return;
       const btn=event.target.closest('button');if(!btn)return;
       if(btn.hasAttribute('data-recover-input')){
         const item=state.messages.find(m=>m.id===Number(btn.dataset.turn))?.instructions?.find(i=>i.id===btn.dataset.recoverInput);
@@ -1436,13 +2430,14 @@
           +'<div class="inline-edit-attachments" hidden></div>'
           +'<input type="file" multiple hidden>'
           +restoreOption(msg.can_restore_workspace,{isGit:state.activeThread?.workspace_is_git})
-          +'<div class="inline-edit-actions"><button type="button" class="soft-btn" data-inline-add-attachment>+ 添加附件</button>'
+          +'<div class="inline-edit-actions"><button type="button" class="soft-btn" data-inline-add-attachment title="也可将文件直接拖入编辑框">+ 添加附件</button>'
           +'<button type="submit" class="soft-btn is-accent">保存并重发</button>'
           +'<button type="button" class="soft-btn" data-inline-cancel>取消</button></div>';
         col.append(form);
         const area=form.querySelector('textarea'),bar=form.querySelector('.inline-edit-attachments'),fileInput=form.querySelector('input[type="file"]'),saveBtn=form.querySelector('button[type="submit"]'),cancelBtn=form.querySelector('[data-inline-cancel]'),addBtn=form.querySelector('[data-inline-add-attachment]');
         area.value=cleanMessageDisplayText(msg.content,'user');
         let submitting=false,closed=false,confirmTimer=null,dragDepth=0;
+        const attachmentLimitMessage='每条消息最多 '+inlineAttachmentMaxCount+' 个附件，合计不超过 '+inlineAttachmentMaxLabel;
         // 所有新增预览只属于当前编辑框，移除、关闭及请求结束都必须成对释放。
         const releaseAdded=item=>{if(item.previewUrl){URL.revokeObjectURL(item.previewUrl);item.previewUrl='';}};
         const cleanup=()=>{
@@ -1460,6 +2455,10 @@
           const fragment=document.createDocumentFragment();
           const appendChip=(item,kind,position)=>{
             const isImage=kind==='kept'?Boolean(item.is_image||/^image\//.test(item.type||'')):item.isImage;
+            const mime=item.file?.type||item.type||item.mime||'';
+            const videoSource=item.file||item;
+            const isVideo=typeof isVideoAttachment==='function'?isVideoAttachment(videoSource)
+              :(/^video\//i.test(mime)||/\.(?:mp4|webm|mov|m4v|avi|mkv|3gp|ogv)(?:[?#].*)?$/i.test(item.file?.name||item.name||item.rel_path||''));
             const chip=document.createElement('span');chip.className='inline-edit-chip';
             if(isImage){
               const thumb=document.createElement('span');thumb.className='inline-edit-thumb';
@@ -1467,7 +2466,12 @@
               img.src=kind==='kept'?`/api/threads/${encodeURIComponent(state.activeThreadId)}/uploads/${encodeURI(item.rel_path||'')}`:item.previewUrl;
               thumb.append(img);chip.append(thumb);
             }else{
-              const icon=document.createElement('span');icon.className='inline-edit-file-icon';icon.textContent='📎';icon.setAttribute('aria-hidden','true');chip.append(icon);
+              const icon=document.createElement('span');icon.className='inline-edit-file-icon';icon.innerHTML=ICONS.paperclip;
+              if(isVideo){icon.textContent='视频';icon.title='视频附件';}
+              else{
+                const iconSvg=icon.querySelector('svg');if(iconSvg){iconSvg.setAttribute('width','12');iconSvg.setAttribute('height','12');iconSvg.setAttribute('fill','none');iconSvg.setAttribute('stroke','currentColor');iconSvg.setAttribute('stroke-width','1.7');iconSvg.setAttribute('stroke-linecap','round');iconSvg.setAttribute('stroke-linejoin','round');}
+              }
+              icon.setAttribute('aria-hidden','true');chip.append(icon);
             }
             const name=document.createElement('span');name.className='inline-edit-name';name.textContent=item.file?.name||item.name||'附件';name.title=name.textContent;chip.append(name);
             const remove=document.createElement('button');remove.type='button';remove.className='inline-edit-remove';remove.dataset.inlineRemove=kind;remove.dataset.inlineIndex=String(position);remove.setAttribute('aria-label','移除附件 '+(item.file?.name||item.name||''));remove.textContent='×';chip.append(remove);
@@ -1479,14 +2483,22 @@
         const addFiles=incoming=>{
           if(submitting||closed)return;
           const files=Array.from(incoming||[]);if(!files.length)return;
-          if(kept.length+added.length+files.length>8||added.reduce((sum,item)=>sum+(item.file.size||0),0)+files.reduce((sum,file)=>sum+(file.size||0),0)>8*1024*1024){
-            showToast('每条消息最多 8 个附件，新增附件合计不超过 8 MiB');return;
+          const keptBytes=kept.reduce((sum,item)=>sum+Math.max(0,Number(item?.size)||0),0);
+          const addedBytes=added.reduce((sum,item)=>sum+(item.file.size||0),0);
+          const incomingBytes=files.reduce((sum,file)=>sum+(file.size||0),0);
+          if(kept.length+added.length+files.length>inlineAttachmentMaxCount||keptBytes+addedBytes+incomingBytes>inlineAttachmentMaxBytes){
+            showToast(attachmentLimitMessage);return;
           }
           for(const file of files){
             const isImage=Boolean(file.type&&file.type.startsWith('image/'));
             added.push({file,previewUrl:isImage&&typeof URL!=='undefined'&&typeof URL.createObjectURL==='function'?URL.createObjectURL(file):'',isImage});
           }
           resetConfirm();renderAttachments();
+        };
+        const dragHasFiles=event=>{
+          const dt=event&&event.dataTransfer;if(!dt)return false;
+          const types=dt.types?Array.from(dt.types):[];
+          return types.indexOf('Files')!==-1||(dt.files&&dt.files.length>0);
         };
         bar.addEventListener('click',event=>{
           const remove=event.target.closest('[data-inline-remove]');if(!remove)return;
@@ -1502,10 +2514,22 @@
           if(!files.length)return;event.preventDefault();addFiles(files);
         });
         area.addEventListener('input',resetConfirm);
-        form.addEventListener('dragover',event=>{if(submitting)return;event.preventDefault();form.classList.add('is-drag-over');});
-        form.addEventListener('dragenter',event=>{if(submitting)return;event.preventDefault();dragDepth++;form.classList.add('is-drag-over');});
-        form.addEventListener('dragleave',event=>{if(submitting)return;event.preventDefault();dragDepth=Math.max(0,dragDepth-1);if(!dragDepth)form.classList.remove('is-drag-over');});
-        form.addEventListener('drop',event=>{event.preventDefault();dragDepth=0;form.classList.remove('is-drag-over');addFiles(event.dataTransfer?.files);});
+        form.addEventListener('dragover',event=>{
+          if(submitting||closed||!dragHasFiles(event))return;
+          event.preventDefault();if(event.dataTransfer)event.dataTransfer.dropEffect='copy';form.classList.add('is-drag-over');
+        });
+        form.addEventListener('dragenter',event=>{
+          if(submitting||closed||!dragHasFiles(event))return;
+          event.preventDefault();dragDepth++;form.classList.add('is-drag-over');
+        });
+        form.addEventListener('dragleave',event=>{
+          if(submitting||closed||!dragHasFiles(event))return;
+          event.preventDefault();dragDepth=Math.max(0,dragDepth-1);if(!dragDepth)form.classList.remove('is-drag-over');
+        });
+        form.addEventListener('drop',event=>{
+          if(!dragHasFiles(event))return;
+          event.preventDefault();dragDepth=0;form.classList.remove('is-drag-over');addFiles(event.dataTransfer?.files);
+        });
         cancelBtn.addEventListener('click',closeEditor);
         form.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();closeEditor();}});
         const observer=typeof MutationObserver!=='undefined'?new MutationObserver(()=>{if(!submitting&&!col.contains(form))cleanup();}):null;
@@ -1513,6 +2537,9 @@
         form.onsubmit=async event=>{
           event.preventDefault();if(submitting||closed)return;
           if(!area.value.trim()&&!kept.length&&!added.length){showToast('消息和附件不能同时为空');return;}
+          const keptBytes=kept.reduce((sum,item)=>sum+Math.max(0,Number(item?.size)||0),0);
+          const addedBytes=added.reduce((sum,item)=>sum+(item.file.size||0),0);
+          if(kept.length+added.length>inlineAttachmentMaxCount||keptBytes+addedBytes>inlineAttachmentMaxBytes){showToast(attachmentLimitMessage);return;}
           const running=(typeof isConversationRunning==='function'&&isConversationRunning())||state.activeThread?.last_status==='running';
           // 运行中首次点击只改变按钮确认态，4 秒后自动恢复，避免误中断正在生成的回复。
           if(running&&!saveBtn.classList.contains('is-confirm-replay')){
@@ -1527,7 +2554,9 @@
         };
         renderAttachments();area.focus();
       }
-    });
+    }
+    $('chatStream').addEventListener('click',handleThreadCardAction);
+    $('branchLog').addEventListener('click',handleThreadCardAction);
   }
 
   function bindQuoteSelection() {
@@ -1554,7 +2583,8 @@
       const anc = range.commonAncestorContainer.nodeType === 1
         ? range.commonAncestorContainer
         : range.commonAncestorContainer.parentElement;
-      if (!anc || !anc.closest('#chatStream') || anc.closest('.trace-block') || anc.closest('.turn-actions') || anc.closest('.user-actions') || anc.closest('.code-head')) {
+      const view=messageViewForNode(anc);
+      if (!anc || !anc.closest('#chatStream, #branchLog') || !view.capabilities.quote || anc.closest('.trace-block') || anc.closest('.turn-actions') || anc.closest('.user-actions') || anc.closest('.code-head')) {
         hideSelPopover();
         return;
       }
@@ -1563,7 +2593,7 @@
         ? (msgArt.getAttribute('data-msg-source') || (msgArt.classList.contains('turn-user') ? '我的提问' : '助手回复'))
         : '助手回复';
       const rect = range.getBoundingClientRect();
-      state.pendingSelection = { text: txt, source: srcLabel, rect };
+      state.pendingSelection = { text: txt, source: srcLabel, rect, target: view === mainMessageView ? 'main' : 'branch' };
       if (!rect || (rect.width === 0 && rect.height === 0)) {
         hideSelPopover();
         return;
@@ -1590,6 +2620,7 @@
       selTimer = setTimeout(updateSelPopover, 130);
     });
     $('chatScroll').addEventListener('scroll', hideSelPopover, { passive: true });
+    $('branchLog')?.addEventListener('scroll', hideSelPopover, { passive: true });
 
     for(const button of [ $('selQuoteBtn'), $('selCopyBtn') ]){
       button?.addEventListener('pointerdown',event=>event.preventDefault());
@@ -1599,7 +2630,8 @@
       $('selQuoteBtn').addEventListener('mousedown', (e) => e.preventDefault());
       $('selQuoteBtn').addEventListener('click', () => {
         if (state.pendingSelection && state.pendingSelection.text) {
-          openQuoteEditor(state.pendingSelection.text,state.pendingSelection.source,state.pendingSelection.rect);
+          if(state.pendingSelection.target==='branch')appendBranchQuote(state.pendingSelection.text);
+          else openQuoteEditor(state.pendingSelection.text,state.pendingSelection.source,state.pendingSelection.rect);
           try { window.getSelection().removeAllRanges(); } catch (_) {}
           hideSelPopover();
         }

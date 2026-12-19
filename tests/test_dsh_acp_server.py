@@ -10,11 +10,13 @@ from pathlib import Path
 
 import pytest
 
+from modules import acp_runtime, dsh_acp_server
 from modules.cli_runners import StreamTurnAccumulator
 from modules.dsh_acp_server import (
     close_dsh_pool,
     dsh_status,
     has_dsh_auth,
+    prewarm_dsh_acp_server,
     run_dsh_acp_server,
 )
 from modules.turn_control import TurnControl
@@ -108,6 +110,8 @@ for line in sys.stdin:
         text = blocks[0]['text']
         head = text.splitlines()[0]
         trace(prompt=text, images=[(x.get('mimeType'), len(x.get('data') or '')) for x in blocks[1:]])
+        if active is not None:
+            reply(active, dict(stopReason='end_turn'))
         active = key
         body('工具前正文')
         body('思考', 'agent_thought_chunk')
@@ -156,6 +160,58 @@ def dsh(tmp_path):
     return run, trace, procs
 
 
+def test_dsh_pool_adapter_registered():
+    spec = acp_runtime.get_pool_adapter('dsh-acp')
+    assert isinstance(spec, acp_runtime.PoolAdapterSpec)
+    assert acp_runtime.POOL_ADAPTERS['dsh-acp'] is spec
+    assert spec.adapter_id == 'dsh-acp'
+    assert spec.engines == ('deepseek',)
+    assert spec.run_fn is run_dsh_acp_server
+    assert spec.prewarm_fn is prewarm_dsh_acp_server
+    assert spec.close_fn is close_dsh_pool
+    assert spec.supports_pool is True
+
+
+@async_test
+async def test_prewarm_uses_shared_coordinator_and_reuses_run_process(dsh, tmp_path, monkeypatch):
+    run, trace, procs = dsh
+    await close_dsh_pool()
+    binary = tmp_path / 'dsh'
+    env = {'HOME': str(tmp_path)}
+    calls = []
+    shared_prewarm = dsh_acp_server.prewarm_with_spec
+
+    async def tracked_prewarm(**kwargs):
+        calls.append(kwargs)
+        return await shared_prewarm(**kwargs)
+
+    monkeypatch.setattr(dsh_acp_server, 'prewarm_with_spec', tracked_prewarm)
+    try:
+        first = await prewarm_dsh_acp_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(tmp_path))
+        assert first == {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        assert len(calls) == 1
+        assert calls[0]['pool'] is dsh_acp_server._POOL
+        assert calls[0]['key'] == dsh_acp_server._pool_key(
+            str(binary), str(tmp_path), 'auto', env, dsh_acp_server._POOL_ENV_KEYS)
+        assert callable(calls[0]['spawn_and_init_fn'])
+        conn, = list(dsh_acp_server._POOL.entries)
+        prewarmed_proc = conn.proc
+
+        again = await prewarm_dsh_acp_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(tmp_path))
+        assert again == {'ok': True, 'prewarmed': False, 'reason': 'already_warm'}
+        assert len(calls) == 2
+
+        acc, rc, error = await run()
+        assert rc == 0, error
+        assert procs == [prewarmed_proc]
+        assert len([row for row in trace() if row.get('pid') == prewarmed_proc.pid
+                    and row.get('method') == 'initialize']) == 1
+    finally:
+        await close_dsh_pool()
+
+
 def test_has_dsh_auth_sources(tmp_path):
     home = tmp_path / 'home'
     home.mkdir()
@@ -164,7 +220,7 @@ def test_has_dsh_auth_sources(tmp_path):
     assert has_dsh_auth(home, env={}) == (
         False, '尚未配置 DeepSeek API Key，请打开终端运行配 Key 向导')
 
-    secret = 'sk-' + 'credentials-1234567890'
+    secret = 'sk-REDACTED'
     credentials = dsh_home / '.credentials.yaml'
     credentials.write_text('version: 1\nrefs:\n  "DEEPSEEK_API_KEY": "%s"\n' % secret)
     logged, note = has_dsh_auth(home, env={})
@@ -363,6 +419,29 @@ async def test_stop_event_cancels_and_discards(dsh):
         await run()
         assert procs[0] is not procs[1]
     finally:
+        await close_dsh_pool()
+
+
+@async_test
+async def test_production_turn_control_steer_sends_second_prompt(dsh):
+    run, trace, _ = dsh
+    control = TurnControl('turn', 'dsh-acp', lambda _: None)
+    task = asyncio.create_task(run('hold', control=control, reuse=False))
+    try:
+        async with asyncio.timeout(5):
+            while not any(row.get('prompt') == 'hold' for row in trace()):
+                await asyncio.sleep(0.01)
+        control.submit('steer-1', 'steer-1', [])
+        acc, rc, error = await task
+        assert rc == 0, error
+        assert control.items['steer-1']['status'] == 'accepted'
+        assert [row['prompt'] for row in trace() if row.get('prompt') in ('hold', 'steer-1')] == [
+            'hold', 'steer-1']
+        assert '最终正文' in acc.content
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await close_dsh_pool()
 
 

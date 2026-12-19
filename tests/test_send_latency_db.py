@@ -66,7 +66,7 @@ def test_external_non_usage_writes_defer_watermark_scan(tmp_path, monkeypatch, w
                       "VALUES ('run-running',?,?,'running','执行中',?,?)", (tid, msg_id, now, now))
         else:
             _exec(db, 'INSERT OR REPLACE INTO active_run_leases VALUES (?,?,?,?,?,?)',
-                  (tid, 'slot-peer', 12345, 'peer', 18881, now))
+                  (tid, 'slot-peer', 12345, 'peer', 18889, now))
         db.poll_peer_state()
         db.lease_revision()
         db.list_revision()

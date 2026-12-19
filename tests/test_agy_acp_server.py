@@ -7,9 +7,13 @@ from functools import wraps
 
 import pytest
 
+import modules.acp_runtime as acp_runtime
+import modules.agy_acp_server as agy_module
+import modules.readonly_policy as readonly_policy
 from modules.agy_acp_server import (
     _AgyConnection, _AgySessionRunner, _IdlePool, _POOL_ENV_KEYS, _StdioConnection, _feed_update, _pool_key,
-    _run_prompt_loop, close_agy_pool, run_agy_acp_server, unregister_title_connection,
+    _is_readonly_permission_request, _is_readonly_shell_command, _run_prompt_loop, _select_permission_option,
+    close_agy_pool, prewarm_agy_acp_server, run_agy_acp_server, unregister_title_connection,
 )
 from modules.acp_runtime import AcpSessionOptions, ProtocolError
 from modules.cli_runners import StreamTurnAccumulator, _apply_agy_auto_compact_env
@@ -198,6 +202,125 @@ def test_pool_key_includes_agy_auto_compact_override():
     default_env = {'AGY_CLI_AUTO_COMPACT_OVERRIDE': '512000'}
     compact_env = {'AGY_CLI_AUTO_COMPACT_OVERRIDE': '768000'}
     assert _pool_key(*args, default_env, _POOL_ENV_KEYS) != _pool_key(*args, compact_env, _POOL_ENV_KEYS)
+
+
+def test_agy_pool_adapter_registered():
+    spec = acp_runtime.get_pool_adapter('agy-acp')
+    assert isinstance(spec, acp_runtime.PoolAdapterSpec)
+    assert acp_runtime.POOL_ADAPTERS['agy-acp'] is spec
+    assert spec.adapter_id == 'agy-acp'
+    assert spec.engines == ('agy',)
+    assert spec.run_fn is run_agy_acp_server
+    assert spec.prewarm_fn is prewarm_agy_acp_server
+    assert spec.close_fn is close_agy_pool
+    assert spec.supports_pool is True
+
+
+@async_test
+async def test_prewarm_uses_shared_coordinator_and_reuses_run_process(agy, tmp_path, monkeypatch):
+    run, trace, procs = agy
+    await close_agy_pool()
+    binary = tmp_path / 'agy'
+    env = {'HOME': str(tmp_path)}
+    calls = []
+    shared_prewarm = agy_module.prewarm_with_spec
+
+    async def tracked_prewarm(**kwargs):
+        calls.append(kwargs)
+        return await shared_prewarm(**kwargs)
+
+    monkeypatch.setattr(agy_module, 'prewarm_with_spec', tracked_prewarm)
+    try:
+        first = await prewarm_agy_acp_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(tmp_path))
+        assert first == {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        assert len(calls) == 1
+        assert calls[0]['pool'] is agy_module._POOL
+        assert calls[0]['key'] == _pool_key(
+            str(binary), str(tmp_path), 'auto', env, agy_module._POOL_ENV_KEYS)
+        assert callable(calls[0]['spawn_and_init_fn'])
+        conn, = list(agy_module._POOL.entries)
+        prewarmed_proc = conn.proc
+        assert conn.request_dispatcher is None
+
+        again = await prewarm_agy_acp_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(tmp_path))
+        assert again == {'ok': True, 'prewarmed': False, 'reason': 'already_warm'}
+        assert len(calls) == 2
+
+        acc, rc, error = await run()
+        assert rc == 0, error
+        assert procs == [prewarmed_proc]
+        assert len([row for row in trace() if row.get('pid') == prewarmed_proc.pid
+                    and row.get('method') == 'initialize']) == 1
+    finally:
+        await close_agy_pool()
+
+
+def test_readonly_helpers_delegate_to_shared_policy(monkeypatch):
+    assert agy_module._READONLY_TOOL_TOKENS is readonly_policy.ACP_READONLY_TOOL_TOKENS
+    assert agy_module._WRITE_TOOL_TOKENS is readonly_policy.ACP_WRITE_TOOL_TOKENS
+    assert agy_module._EXEC_TOOL_TOKENS is readonly_policy.ACP_EXEC_TOOL_TOKENS
+    assert agy_module._READONLY_COMMANDS is readonly_policy.READONLY_COMMANDS
+    assert agy_module._GIT_READONLY_SUBCOMMANDS is readonly_policy.GIT_READONLY_SUBCOMMANDS
+    calls = []
+
+    def shell_policy(command, *, allow_readonly_pipe=False):
+        calls.append(('shell', command, allow_readonly_pipe))
+        return True
+
+    def permission_policy(params):
+        calls.append(('permission', params))
+        return True
+
+    monkeypatch.setattr(readonly_policy, 'is_readonly_shell_command', shell_policy)
+    monkeypatch.setattr(readonly_policy, 'is_acp_readonly_tool_call', permission_policy)
+    assert _is_readonly_shell_command('ls') is True
+    assert _is_readonly_permission_request({'toolCall': {'kind': 'read'}}) is True
+    assert calls == [('shell', 'ls', False), ('permission', {'toolCall': {'kind': 'read'}})]
+
+
+@pytest.mark.parametrize('tool_name,command,expected', [
+    ('read_file', None, True),
+    ('mcp__agy__read_file', None, True),
+    ('查看目录', None, True),
+    ('edit_file', None, False),
+    ('read_and_write_file', None, False),
+    ('unknown_tool', None, False),
+    ('execute', None, False),
+    ('execute', 'ls -la', True),
+    ('run_command', '/usr/bin/git status --short', True),
+    ('bash', 'git grep needle', True),
+    ('bash', "sed -n '1,5p' file", True),
+    ('bash', '/bin/cat file', True),
+    ('bash', 'git add file', False),
+    ('bash', 'git diff --output=/tmp/out file', False),
+    ('bash', "git diff '--format=%G?'", False),
+    ('bash', 'find . -delete', False),
+    ('bash', 'find . -fprint0', False),
+    ('bash', "find . -name '*.py'", True),
+    ('bash', "sed -i 's/a/b/' file", False),
+    ('bash', 'sort -o out file', False),
+    ('bash', 'rg --pre cat needle .', False),
+    ('bash', 'cat file | grep text', False),
+    ('bash', 'cat file > copy', False),
+    ('bash', 'cat *', False),
+    ('bash', 'unknown-command', False),
+    ('read_file', 'cat file', False),
+    ('unknown_tool', 'cat file', False),
+])
+def test_plan_permission_readonly_boundaries(tool_name, command, expected):
+    tool_call = dict(kind=tool_name)
+    if command is not None:
+        tool_call['rawInput'] = {'command': command}
+    params = dict(toolCall=tool_call, options=[
+        dict(optionId='allow', kind='allow_once'),
+        dict(optionId='deny', kind='reject_once'),
+    ])
+    assert _is_readonly_permission_request(params) is expected
+    assert _select_permission_option(params, 'plan') == ('allow' if expected else 'deny')
+    if command is not None and tool_name in ('execute', 'run_command', 'bash'):
+        assert _is_readonly_shell_command(command) is expected
 
 
 def test_apply_agy_auto_compact_env_default_override_and_model_clamp(tmp_path):

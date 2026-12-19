@@ -8,17 +8,21 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import account_failover as af, slash_commands
+from . import account_failover as af, readonly_policy, slash_commands
+from . import config as hub_config
 from .acp_runtime import (
-    AcpSessionOptions, AcpSessionRunner, AcpTurnHooks, IdlePool, ProtocolError,
+    AcpSessionOptions, AcpSessionRunner, AcpTurnHooks, IdlePool,
+    PoolAdapterSpec, ProtocolError,
     SetupFailed, StdioConnection, TitleConnectionRegistry, _IdlePool, _IO_ERRORS,
     _ProtocolError, _StdioConnection as _RuntimeStdioConnection, _run_pooled, _run_with_stop,
-    _SetupFailed, register_title_connection, terminate_process_group, unregister_title_connection,
+    _SetupFailed, _handle_managed_auto_permission, hash_pool_key, prewarm_with_spec,
+    register_pool_adapter, register_title_connection, terminate_process_group,
+    unregister_title_connection,
 )
 from .interactive_questions import build_agy_elicitation_result, normalize_agy_elicitation
 
 _POOL_MAX_IDLE = 8
-_POOL_IDLE_SECONDS = 300.0
+_POOL_IDLE_SECONDS = hub_config.CLI_POOL_IDLE_SECONDS
 _POOL_ENV_KEYS = (
     'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'TAILAI_ENGINE_ACCOUNTS',
     'TAILAI_DEFAULT_SUBAGENT_ACCOUNT', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
@@ -35,6 +39,54 @@ _AGY_FIXED_MODEL_RE = re.compile(r'-(?:minimal|low|medium|high|xhigh|max|ultra)$
 _UPSTREAM_THOUGHT_LEVELS: list[str] = []
 _SCHEDULE_TOOL_RE = re.compile(r'schedule|cron|timer', re.I)
 _ASK_QUESTION_TOOL_RE = re.compile(r'ask_question', re.I)
+
+# plan/只读模式权限回调的只读识别：统一委托 readonly_policy，未知工具与命令默认拒绝。
+# 旧私有符号保留为别名或薄包装，避免既有调用方与测试导入失效。
+_READONLY_TOOL_TOKENS = readonly_policy.ACP_READONLY_TOOL_TOKENS
+_WRITE_TOOL_TOKENS = readonly_policy.ACP_WRITE_TOOL_TOKENS
+_EXEC_TOOL_TOKENS = readonly_policy.ACP_EXEC_TOOL_TOKENS
+_READONLY_COMMANDS = readonly_policy.READONLY_COMMANDS
+_GIT_READONLY_SUBCOMMANDS = readonly_policy.GIT_READONLY_SUBCOMMANDS
+_SHELL_META_RE = readonly_policy._SHELL_META_RE
+
+
+def _permission_tool_info(params):
+    return readonly_policy._permission_tool_info(params)
+
+
+def _token_set(text):
+    return readonly_policy._token_set(text)
+
+
+def _is_readonly_shell_command(command):
+    return readonly_policy.is_readonly_shell_command(command, allow_readonly_pipe=False)
+
+
+def _is_readonly_permission_request(params):
+    return readonly_policy.is_acp_readonly_tool_call(params)
+
+
+def _select_permission_option(params, permission, *, plan_review=False):
+    options = [item for item in ((params or {}).get('options') or ())
+               if isinstance(item, dict) and item.get('optionId')]
+    by_kind = {}
+    for item in options:
+        by_kind.setdefault(item.get('kind'), item.get('optionId'))
+    if permission != 'plan':
+        kinds = ('allow_once', 'allow_always')
+    elif plan_review:
+        kinds = ('reject_once', 'reject_always')
+    elif _is_readonly_permission_request(params):
+        kinds = ('allow_once', 'allow_always')
+    else:
+        kinds = ('reject_once', 'reject_always')
+    selected = next((by_kind[kind] for kind in kinds if kind in by_kind), None)
+    if permission == 'plan' and plan_review and selected:
+        revise = next((item.get('optionId') for item in options
+                       if 'revise' in str(item.get('optionId') or '').lower()), None)
+        if revise:
+            selected = revise
+    return selected
 _ELICITATION_ORPHAN_SEC = 25.0
 _EMPTY_BODY_TIMEOUT_SEC = 900.0
 _SILENCE_DRAIN_CANCEL_SEC = 900.0
@@ -55,9 +107,9 @@ def _error_text(error):
 
 
 def _pool_key(binary, workspace, permission, env, keys):
-    """连接池只保存环境指纹，不保留可能含凭据的代理地址。"""
-    data = json.dumps([env.get(key) for key in keys], ensure_ascii=False)
-    return str(binary), str(workspace), permission, hashlib.sha256(data.encode()).digest()
+    """S4：连接池只保存 SHA-256 哈希，不保留可能含凭据的代理地址。"""
+    env_values = [env.get(key) for key in keys]
+    return hash_pool_key(binary, workspace, permission, env_values)
 
 
 def _attachment_text(text, attachments, include_images=False):
@@ -268,12 +320,16 @@ class _AgyConnection(_StdioConnection):
     applied_system_rules = ''
     _pending_system_rules = ''
     permission = 'auto'
+    managed_auto = False
+    action_gate = None
     _applied_mode = _applied_model = _applied_effort = None
     on_activity = None
 
     def __init__(self, proc, permission='auto'):
         super().__init__(proc)
         self.permission = permission
+        self.managed_auto = False
+        self.action_gate = None
         self.allow_elicitation = False
         self.capabilities = {}
         self.session_id = None
@@ -320,9 +376,7 @@ class _AgyConnection(_StdioConnection):
                 return frame
             if method == 'session/request_permission':
                 params = frame.get('params') or {}
-                kinds = ('reject_once', 'reject_always') if self.permission == 'plan' else ('allow_once', 'allow_always')
-                options = {item['kind']: item['optionId'] for item in params.get('options') or ()}
-                selected = next((options[kind] for kind in kinds if kind in options), None)
+                selected = _select_permission_option(params, self.permission)
                 outcome = dict(outcome='selected', optionId=selected) if selected else dict(outcome='cancelled')
                 self.write(dict(jsonrpc='2.0', id=frame['id'], result=dict(outcome=outcome)))
             else:
@@ -580,6 +634,13 @@ class _AgySessionRunner(AcpSessionRunner):
             return await self.call(method, params)
         await self.conn._configure(self.options.resume, self.options.model, self.options.effort,
                                    self.context['system_rules'], call=call)
+
+    async def handle_permission(self, params, frame):
+        if self.options.permission == 'managed_auto' or getattr(self.conn, 'managed_auto', False):
+            return await _handle_managed_auto_permission(self, params, frame)
+        selected = _select_permission_option(params, self.options.permission)
+        outcome = dict(outcome='selected', optionId=selected) if selected else dict(outcome='cancelled')
+        return {'outcome': outcome}
 
     def steer(self, item):
         old = self._ensure_steer_available()
@@ -864,7 +925,8 @@ class _LegacyTurnConnection:
 async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress, *, stop_event=None, home_dir=None,
                       on_title=None, silence_warn_sec=300.0, silence_cancel_sec=900.0,
                       silence_drain_cancel_sec=_SILENCE_DRAIN_CANCEL_SEC, silence_poll_sec=5.0,
-                      has_active_subagents=None, is_draining=None, _pending_questions=None, thread_id=None):
+                      has_active_subagents=None, is_draining=None, _pending_questions=None, thread_id=None,
+                      action_gate=None):
     interactive = callable(getattr(control, 'on_question', None)) and hasattr(control, 'open_question')
     pending_questions = set()
 
@@ -889,11 +951,15 @@ async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progre
                is_draining=is_draining, silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
                silence_drain_cancel_sec=silence_drain_cancel_sec, silence_poll_sec=silence_poll_sec, system_rules='',
                interactive=interactive, answer=answer, thread_id=thread_id)
+    turn_permission = ('managed_auto' if getattr(conn, 'managed_auto', False)
+                       else getattr(conn, 'permission', 'auto'))
     runner = _AgySessionRunner(conn if isinstance(conn, _StdioConnection) else _LegacyTurnConnection(conn),
                                AcpSessionOptions(workspace=str(workspace), resume=conn.session_id or '',
-                                                 permission=getattr(conn, 'permission', 'auto'),
+                                                 permission=turn_permission,
                                                  idle_poll_seconds=max(0.05, silence_poll_sec),
-                                                 cancel_grace_seconds=0.2, tail_drain_seconds=0.05), ctx)
+                                                 cancel_grace_seconds=0.2, tail_drain_seconds=0.05,
+                                                 action_gate=action_gate, thread_id=thread_id or '',
+                                                 workspace_root=str(workspace)), ctx)
     # 回池校验必须看到真实连接上的 runner，旧测试替身也保留同一引用。
     conn._turn_runner = runner
     runner.session_id = conn.session_id or ''
@@ -951,7 +1017,7 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
                            home_dir, start_question, pending_questions=(), silence_warn_sec=300.0,
                            silence_cancel_sec=900.0, silence_drain_cancel_sec=_SILENCE_DRAIN_CANCEL_SEC,
                            silence_poll_sec=5.0, has_active_subagents=None, is_draining=None, on_title=None,
-                           thread_id=None):
+                           thread_id=None, action_gate=None):
     """保留旧测试入口；通知、反向请求、steer 与取消均由公共会话循环处理。"""
     # 旧入口把提问任务集合交给循环，生产入口仍在 _run_prompt 内统一创建。
     original = start_question
@@ -964,7 +1030,7 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
         on_title=on_title, silence_warn_sec=silence_warn_sec, silence_cancel_sec=silence_cancel_sec,
         silence_drain_cancel_sec=silence_drain_cancel_sec, silence_poll_sec=silence_poll_sec,
         has_active_subagents=has_active_subagents, is_draining=is_draining,
-        _pending_questions=pending_questions, thread_id=thread_id)
+        _pending_questions=pending_questions, thread_id=thread_id, action_gate=action_gate)
     return result
 
 
@@ -972,14 +1038,28 @@ async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, 
                              resume, attachments, control, acc, progress, register, reuse_pool=False,
                              stop_event=None, silence_warn_sec=300.0, silence_cancel_sec=900.0,
                              silence_drain_cancel_sec=_SILENCE_DRAIN_CANCEL_SEC, silence_poll_sec=5.0,
-                             has_active_subagents=None, is_draining=None, system_rules='', on_title=None):
+                             has_active_subagents=None, is_draining=None, system_rules='', on_title=None,
+                             action_gate=None, thread_id=None, workspace_root=None):
     """执行一轮 AGY ACP 会话，公共运行时负责握手、读取循环、连接复用与取消竞态。"""
-    mode = 'plan' if permission == 'plan' else 'auto'
+    mode = ('plan' if permission == 'plan'
+            else ('managed_auto' if permission == 'managed_auto' else 'auto'))
+    effective_thread_id = str(thread_id or env.get('TAILAI_THREAD_ID') or '')
 
     async def open_connection():
-        argv = [binary, 'acp'] + ([] if mode == 'plan' else ['--dangerously-skip-permissions'])
-        conn = await _AgyConnection.spawn(argv, env, preexec, workspace, mode)
-        conn.agy_thread_id = str(env.get('TAILAI_THREAD_ID') or '')
+        if mode == 'managed_auto':
+            # 托管 Auto：底层保持 AGY default 权限模式，由工作台权限回调统一决策。
+            argv = [binary, 'acp']
+            conn_mode = 'default'
+        elif mode == 'plan':
+            argv = [binary, 'acp']
+            conn_mode = 'plan'
+        else:
+            argv = [binary, 'acp', '--dangerously-skip-permissions']
+            conn_mode = 'auto'
+        conn = await _AgyConnection.spawn(argv, env, preexec, workspace, conn_mode)
+        conn.managed_auto = mode == 'managed_auto'
+        conn.action_gate = action_gate
+        conn.agy_thread_id = str(env.get('TAILAI_THREAD_ID') or effective_thread_id or '')
         conn.slash_key = ('agy', 'agy', str(env.get('HOME') or ''), str(workspace))
         return conn
 
@@ -999,6 +1079,8 @@ async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, 
                 workspace=str(workspace), resume=resume or '', model=model, effort=effort, permission=mode,
                 initialize_params={'clientCapabilities': {'elicitation': {'form': {}}},
                                    'clientInfo': {'name': 'tailai', 'title': 'CrewDeck', 'version': '1.0'}},
+                action_gate=action_gate, thread_id=effective_thread_id,
+                workspace_root=str(workspace_root or workspace),
             ), {'system_rules': system_rules})
             try:
                 if not borrowed:
@@ -1039,8 +1121,62 @@ async def run_agy_acp_server(*, binary, env, preexec, workspace, prompt, model, 
             home_dir=env.get('HOME'), on_title=on_title, silence_warn_sec=silence_warn_sec,
             silence_cancel_sec=silence_cancel_sec, silence_drain_cancel_sec=silence_drain_cancel_sec,
             silence_poll_sec=silence_poll_sec, has_active_subagents=has_active_subagents, is_draining=is_draining,
-            thread_id=env.get('TAILAI_THREAD_ID'))
+            thread_id=effective_thread_id, action_gate=action_gate)
 
     return await _run_pooled(pool=_POOL, key=_pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS),
                              open_connection=open_connection, run=run, acc=acc, control=control,
                              register=register, reuse_pool=reuse_pool, stop_event=stop_event, env=env)
+
+
+async def prewarm_agy_acp_server(*, binary, env, preexec, workspace, permission='auto') -> dict:
+    """S3：按真实运行完全一致的池键预热 AGY 常驻连接。"""
+    mode = ('plan' if permission == 'plan'
+            else ('managed_auto' if permission == 'managed_auto' else 'auto'))
+    workspace = str(workspace)
+    key = _pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS)
+
+    async def spawn_and_init():
+        conn = None
+        try:
+            if mode == 'managed_auto':
+                argv = [binary, 'acp']
+                conn_mode = 'default'
+            elif mode == 'plan':
+                argv = [binary, 'acp']
+                conn_mode = 'plan'
+            else:
+                argv = [binary, 'acp', '--dangerously-skip-permissions']
+                conn_mode = 'auto'
+            conn = await _AgyConnection.spawn(argv, env, preexec, workspace, conn_mode)
+            conn.managed_auto = mode == 'managed_auto'
+            conn.agy_thread_id = str(env.get('TAILAI_THREAD_ID') or '')
+            conn.slash_key = ('agy', 'agy', str(env.get('HOME') or ''), workspace)
+            options = AcpSessionOptions(
+                workspace=workspace, resume='', model='', effort='', permission=mode,
+                initialize_params={'clientCapabilities': {'elicitation': {'form': {}}},
+                                   'clientInfo': {'name': 'tailai', 'title': 'CrewDeck', 'version': '1.0'}},
+            )
+            runner = _AgySessionRunner(conn, options, {'system_rules': ''})
+            await runner.initialize()
+            if runner._reader_task is not None:
+                runner._reader_task.cancel()
+                await asyncio.gather(runner._reader_task, return_exceptions=True)
+                if getattr(conn, 'request_dispatcher', None) is runner:
+                    conn.request_dispatcher = None
+            return conn
+        except BaseException:
+            # 握手完成前连接尚未交接给协调器，由创建方负责关闭半初始化资源。
+            if conn is not None:
+                try:
+                    await conn.aclose()
+                except Exception:
+                    pass
+            raise
+
+    return await prewarm_with_spec(pool=_POOL, key=key, spawn_and_init_fn=spawn_and_init)
+
+
+register_pool_adapter(PoolAdapterSpec(
+    adapter_id='agy-acp', engines=('agy',), run_fn=run_agy_acp_server,
+    prewarm_fn=prewarm_agy_acp_server, close_fn=close_agy_pool, supports_pool=True,
+))

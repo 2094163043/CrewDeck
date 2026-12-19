@@ -1,7 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(require('node:path').join(__dirname,'../static/app.js'),'utf8');
-const input={value:'',style:{},focus(){},setAttribute(){},removeAttribute(){}}, menu={hidden:true}, popup={hidden:true};
+const input={value:'',selectionStart:0,selectionEnd:0,style:{},focus(){},setAttribute(){},removeAttribute(){},setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}}, menu={hidden:true}, popup={hidden:true};
 const calls=[],toasts=[],sheets=[];
 let offline=false,compactResult={mode:'native',engine:'agy',summary:'保留结论'};
 const officialAgy=[
@@ -39,9 +39,9 @@ const ctx={performance,setInterval,clearInterval,setTimeout:fn=>fn(),Blob,URL,na
   }};
 vm.runInNewContext(source.replace('  init();',`showToast=text=>toasts.push(text);openSheet=(title,html)=>sheets.push(html);apiFetch=request;
 storeDraft=syncComposerActions=rememberModelChoice=renderThreads=renderFiles=renderStream=scrollBottom=connectThreadWs=renderQuoteTray=()=>{};
-Object.assign(globalThis,{state,cards,detailCache,layoutCompactCards,drawMeter,compactFromComposer,switchThread(id){navigation++;state.activeThreadId=id;state.activeThread={id};state.compactEvents=[];state.compactionStatus=null;},showSlashHelp,showSlashMenu,acceptSlash,composerKeydown,submitComposer,refreshSlashDirectory});`),ctx);
+Object.assign(globalThis,{state,cards,detailCache,layoutCompactCards,drawMeter,compactFromComposer,setComposerFiles(next){files=Array.isArray(next)?next:[];},switchThread(id){navigation++;state.activeThreadId=id;state.activeThread={id};state.compactEvents=[];state.compactionStatus=null;},showSlashHelp,showSlashMenu,acceptSlash,composerKeydown,submitComposer,refreshSlashDirectory});`),ctx);
 const {state}=ctx;
-function type(value){input.value=value;ctx.showSlashMenu();return menu.innerHTML;}
+function type(value,caret=value.length){input.value=value;input.selectionStart=caret;input.selectionEnd=caret;ctx.showSlashMenu();return menu.innerHTML;}
 function key(name){ctx.composerKeydown({key:name,preventDefault(){}});}
 async function submit(value){type(value);await ctx.submitComposer();}
 async function sent(value,canonical=value){await submit(value);const call=calls.at(-1);assert.equal(call.path,'/api/threads/t/send');assert.equal(call.method,'POST');assert.equal(call.body.text,canonical);assert.equal(call.body.native_slash,true);}
@@ -125,5 +125,48 @@ async function sent(value,canonical=value){await submit(value);const call=calls.
   assert.equal(menu.hidden,false);ctx.showSlashHelp();assert.match(sheets.pop(),/官方上游命令与技能/);
   for(const token of ['goal','grill-me','teamwork','boost','schedule','browser','swarm'])assert.match(type('/'+token),new RegExp(`data-slash="/${token}"`));
   for(const action of ['openDiffSheet','openRulesSheet','openWorktree','openDotsSheet','openContextBreakdownSheet','showSlashUsage'])assert.equal(typeof ctx.window.TailWorkbenchActions?.[action],'function');
-  console.log('官方上游目录、干净渲染、补全直传、动态发现、离线回退、压缩及全局动作均通过');
+
+  // 文中与行尾斜杠均按光标局部补全，保留前后文且复用已有空格。
+  offline=false;state.selectedEngine='agy';await ctx.refreshSlashDirectory(true);
+  for(const [raw,expected] of [['bug /pl','bug /plan '],['帮我看看/pl','帮我看看/plan '],['这段代码，/pl','这段代码，/plan ']]){
+    type(raw);assert.equal(menu.hidden,false,raw+' 应弹出命令菜单');key('Enter');
+    assert.equal(input.value,expected);assert.equal(input.selectionStart,expected.length);
+  }
+  const inline='先看下 /pl 再改代码', inlineCaret=inline.indexOf('/pl')+3;
+  type(inline,inlineCaret);assert.equal(menu.hidden,false);key('Enter');
+  assert.equal(input.value,'先看下 /plan 再改代码');assert.equal(input.selectionStart,input.value.indexOf('再改代码'));
+  assert.equal(input.value[input.selectionStart-1],' ');assert.doesNotMatch(input.value,/  +/u);
+  input.selectionStart=inlineCaret;input.selectionEnd=inlineCaret+1;ctx.showSlashMenu();assert.equal(menu.hidden,true);
+
+  // URL、英文/数字路径及双斜杠不得被识别为命令菜单。
+  for(const value of ['https://a.com','http:/','src/app.js','a/b','2026/12','./scripts','../app','~/dir','foo//bar']){
+    type(value);assert.equal(menu.hidden,true,value+' 不应弹出命令菜单');
+  }
+
+  // 附件与引用只影响特殊命令的独立性，不再屏蔽普通斜杠菜单。
+  ctx.setComposerFiles([{name:'note.txt',type:'text/plain',size:1}]);type('bug /pl');assert.equal(menu.hidden,false);key('Enter');assert.equal(input.value,'bug /plan ');ctx.setComposerFiles([]);
+  state.quotes=[{text:'引用上下文'}];type('/pl');assert.equal(menu.hidden,false);key('Enter');assert.equal(input.value,'/plan ');state.quotes=[];
+
+  // 非独立 /compact 仅补全；独立命令仍直接调用压缩接口。
+  const compactBefore=calls.length;type('帮我看看 /compac');key('Enter');
+  assert.equal(input.value,'帮我看看 /compact ');assert.equal(calls.length,compactBefore);
+  ctx.setComposerFiles([{name:'note.txt',type:'text/plain',size:1}]);type('/compac');key('Enter');
+  assert.equal(input.value,'/compact ');assert.equal(calls.length,compactBefore);ctx.setComposerFiles([]);
+  compactResult={mode:'native',engine:'agy',summary:'独立压缩'};type('/compac');key('Enter');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,compactBefore+1);assert.equal(calls.at(-1).path,'/api/threads/t/compact');assert.equal(input.value,'');
+
+  // 文中 /relay、/remind 无论回车或点击都只补全，不清草稿、不弹窗、不发请求。
+  const specialCalls=[],specialBefore=calls.length;
+  ctx.window.TailAIWaitRelay={openRelayModal(){specialCalls.push('relay');},openReminderSettingsModal(){specialCalls.push('remind');}};
+  for(const [partial,canonical] of [['/rel','/relay'],['/rem','/remind']]){
+    for(const viaClick of [false,true]){
+      const raw='帮我看看 '+partial;type(raw);ctx.acceptSlash(canonical,!viaClick,viaClick);
+      assert.equal(input.value,'帮我看看 '+canonical+' ');assert.deepEqual(specialCalls,[]);assert.equal(calls.length,specialBefore);
+    }
+  }
+  state.quotes=[{text:'引用上下文'}];type('/rel');key('Enter');assert.equal(input.value,'/relay ');assert.deepEqual(specialCalls,[]);state.quotes=[];
+
+  // codex 离线目录仍可识别中文标点后的 /review。
+  state.selectedEngine='codex';offline=true;await ctx.refreshSlashDirectory(true);type('这段代码，/rev');assert.equal(menu.hidden,false);key('Enter');assert.equal(input.value,'这段代码，/review ');
+  console.log('官方上游目录、干净渲染、补全直传、动态发现、离线回退、压缩、全局动作及文中斜杠补全均通过');
 })().catch(error=>{console.error(error);process.exitCode=1;});

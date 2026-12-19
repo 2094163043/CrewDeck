@@ -13,11 +13,17 @@ assert.ok(start >= 0 && end > start, '应能定位远端额度与渠道卡片渲
 const ctx = {
   state: {budgetEditingId: ''},
   positive: value => Number(value) > 0 ? Number(value) : 0,
+  parseQuotaNum: value => {
+    if (value == null || String(value).trim() === '') return null;
+    const n = Number(String(value).replace(/,/g, ''));
+    return Number.isFinite(n) ? n : null;
+  },
   iconForEngine: () => 'API',
   fmtTokens: value => String(value || 0),
   budgetCost: value => '$' + Number(value).toFixed(2),
   budgetLimit: value => '$' + Number(value).toFixed(2),
   usageMoney: (value, format = value => '$' + Number(value || 0).toFixed(2)) => format(value),
+  formatQuotaUpdatedAt: value => value ? `更新 ${value}` : '',
   escapeHtml: value => String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 };
 // 仅加载字段声明与预设匹配之后的函数，跳过真实金额格式化声明，继续使用原有轻量金额桩。
@@ -28,9 +34,16 @@ const presetsEnd = source.indexOf('  function availableExitOptions(', presetsSta
 const effStart = source.indexOf('  function usageProviderSnapshot(');
 const effEnd = source.indexOf('  // 设置页渠道卡片内的紧凑额度条', effStart);
 assert.ok(presetsStart >= 0 && presetsEnd > presetsStart && effStart >= 0 && effEnd > effStart, '应能定位余额监控辅助函数');
+const toneStart = source.indexOf('  function quotaRemainingTone(');
+const toneEnd = source.indexOf('  // 远端渠道额度按月重置', toneStart);
+assert.ok(toneStart >= 0 && toneEnd > toneStart, '应能定位剩余比例配色函数');
+const longStart = source.indexOf('  function remoteQuotaIsLongCycle(');
+const longEnd = source.indexOf('  function quotaWindowTone(', longStart);
+assert.ok(longStart >= 0 && longEnd > longStart, '应能定位远端长周期判定函数');
 const budgetSource = source.slice(start, fieldsEnd) + '\n' + source.slice(source.indexOf('  function presetMatches(', start), end)
-  + '\n' + source.slice(presetsStart, presetsEnd) + '\n' + source.slice(effStart, effEnd);
-vm.runInNewContext(budgetSource + '\nObject.assign(globalThis,{formatBudgetSinceShort,formatBudgetSinceFull,formatBudgetSinceInput,renderBudgetInputs,readBudgetInputs,syncBudgetSinceUi,renderProviderRemoteQuota,renderProviderBudgetCard});', ctx);
+  + '\n' + source.slice(presetsStart, presetsEnd) + '\n' + source.slice(effStart, effEnd)
+  + '\n' + source.slice(toneStart, toneEnd) + '\n' + source.slice(longStart, longEnd);
+vm.runInNewContext(budgetSource + '\nObject.assign(globalThis,{formatBudgetSinceShort,formatBudgetSinceFull,formatBudgetSinceInput,renderBudgetInputs,readBudgetInputs,syncBudgetSinceUi,renderProviderRemoteQuota,renderProviderBudgetCard,resolveLowBalanceThreshold,resolveLowCreditThreshold,balanceHealth});', ctx);
 const provider = {
   id: 'custom_remote', name: '远端<测试>&渠道', has_key: true,
   budget: {today_cost_usd: 1.25, total_cost_usd: 8.5, today_tokens: 120, total_tokens: 850,
@@ -54,11 +67,11 @@ assert.equal(ctx.formatBudgetSinceInput(since), `${currentYear}-12-06T23:05`);
 assert.equal(ctx.formatBudgetSinceShort(Date.UTC(currentYear - 1, 11, 6, 15, 5) / 1000), `${currentYear - 1}-12-06 23:05`);
 const withSince = ctx.renderProviderBudgetCard({...provider, budget:{...provider.budget, total_limit_since:since, total_budget_cost_usd:12.34}});
 assert.match(withSince, /<div class="budget-stats">[\s\S]*累计消耗<\/span><strong class="mono">\$8\.50<\/strong>/);
-assert.match(withSince, new RegExp(`<span class="budget-meter-title">累计限额 \\$50\\.00<span class="budget-since-tag" title="累计限额起算时间（东八区）：${sinceFull}">自 12-06 23:05 起<\/span><\/span><span class="mono">已用 \\$12\\.34 · 余 \\$41\\.50 · 83%<\/span>`));
-assert.match(ctx.renderProviderBudgetCard({...provider, budget:{...provider.budget, total_limit_since:since}}), /已用 \$8\.50 · 余 \$41\.50 · 83%/);
+assert.match(withSince, new RegExp(`<span class="budget-meter-title">累计限额 \\$50\\.00<span class="budget-since-tag" title="累计限额起算时间（东八区）：${sinceFull}">自 12-06 23:05 起<\/span><\/span><span class="mono">已用 \\$12\\.34 · 剩余 \\$41\\.50 · 83%<\/span>`));
+assert.match(ctx.renderProviderBudgetCard({...provider, budget:{...provider.budget, total_limit_since:since}}), /已用 \$8\.50 · 剩余 \$41\.50 · 83%/);
 for (const absent of [undefined, null, 0, -1]) {
   const html = ctx.renderProviderBudgetCard({...provider, budget:{...provider.budget, total_limit_since:absent}});
-  assert.match(html, /<div class="budget-meter-caption"><span>累计限额 \$50\.00<\/span><span class="mono">余 \$41\.50 · 83%<\/span>/);
+  assert.match(html, /<div class="budget-meter-caption"><span>累计限额 \$50\.00<\/span><span class="mono">剩余 \$41\.50 · 83%<\/span>/);
   assert.doesNotMatch(html, /budget-since-tag/);
 }
 
@@ -102,10 +115,11 @@ existingBudget.elements.total_limit_since_mode.value = 'custom';
 existingBudget.elements.total_limit_since_at.value = '';
 assert.throws(()=>ctx.readBudgetInputs(existingBudget), /请选择累计限额起算时间/);
 
-// 有限额：正常、低剩余警告、耗尽三种状态，以及本地统计和限额条的位置关系。
-for (const [remaining, pct, stateClass, summary] of [[87.7, 87.7, '', '余 87.7%'], [12.3, 12.3, ' is-warn', '余 12.3%'], [0, 0, ' is-exhausted', '已耗尽']]) {
-  const html = render({...quota, remaining, remaining_pct: pct, remaining_text: pct ? '$87.70' : '$0.00'});
-  for (const label of ['远端实时额度', '周期 2026-12', '已用', '总额', '剩余', '$12.30', '$100.00', pct ? '$87.70' : '$0.00']) assert.ok(html.includes(label), label);
+// 有限额：正常、低余额警告、耗尽三种状态，以及本地统计和限额条的位置关系。
+for (const [remaining, pct, stateClass, summary] of [[87.7, 87.7, ' is-ok', '剩余 87.7%'], [8, 8, ' is-warn', '余额偏低 · 剩余 8%'], [0, 0, ' is-err is-exhausted', '已用完']]) {
+  const remainingText = `$${remaining.toFixed(2)}`;
+  const html = render({...quota, remaining, remaining_pct: pct, remaining_text: remainingText});
+  for (const label of ['远端实时额度', '周期 2026-12', '已用', '总额', '剩余', '$12.30', '$100.00', remainingText]) assert.ok(html.includes(label), label);
   assert.ok(html.includes(summary), summary);
   assert.match(html, /class="remote-quota-grid">/);
   assert.match(html, new RegExp('class="remote-quota-box' + stateClass + '"'));
@@ -128,16 +142,40 @@ const preferred = render({...quota, period_key: 'total', period_label: '累计'}
 assert.match(preferred, /<span class="remote-quota-tag">累计<\/span>/);
 assert.doesNotMatch(preferred, /周期 total/);
 assert.match(render({...quota, period_key: '2026-12', period_label: '周期 2026-12'}), /<span class="remote-quota-tag">周期 2026-12<\/span>/);
-assert.match(render({...quota, period_key: '', period_label: undefined}), /<span>远端实时额度<\/span>/);
+assert.ok(render({...quota, period_key: '', period_label: undefined}).includes('<span>远端实时额度'), '无周期标签时仍应显示远端实时额度');
+assert.match(render({...quota, period_key: '', period_label: undefined}), /remote-quota-tag mono">USD</, '完整余额卡应展示币种');
+assert.match(render(quota), /remote-quota-updated[^>]*>更新 /, '完整余额卡应展示最近更新时间');
 assert.doesNotMatch(render({...quota, period_key: '', period_label: undefined}), /周期 /);
-// 空百分比不能被 Number(null) 误判为耗尽；仅在明确剩余为零时显示耗尽。
+// 空百分比不能被 Number(null) 误判为耗尽；无百分比时降级为仅余额展示，仅在明确剩余为零时显示耗尽。
 for (const pct of [null, undefined, '']) {
-  const html = render({...quota, remaining_pct: pct});
-  assert.match(html, /aria-label="远端实时额度剩余比例" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"/);
-  assert.match(html, /余 100%/);
-  assert.doesNotMatch(html, /remote-quota-box is-exhausted|aria-valuetext="已耗尽"/);
-  assert.match(render({...quota, remaining_pct: pct, remaining: 0, remaining_text: '$0.00'}), /aria-valuenow="0"[^>]*aria-valuetext="已耗尽"/);
+  const html = render({...quota, remaining_pct: pct, used_pct: null, remaining: null, total: null});
+  assert.match(html, /class="remote-quota-box is-balance(?: [^"]*)?"/);
+  assert.doesNotMatch(html, /aria-label="远端实时额度剩余比例"|remote-quota-box is-exhausted|aria-valuetext="已耗尽"/);
 }
+assert.match(render({...quota, remaining_pct: 0, remaining: 0, remaining_text: '$0.00'}), /aria-valuenow="0"[^>]*aria-valuetext="已耗尽"/);
+// STEP 金额余额：7.3% 但仍有 ¥365.05 时健康；¥35 偏低；归零才算用完。
+const stepHealthy = render({...quota, total: 5000, used: 4634.95, remaining: 365.05, used_pct: 92.699, remaining_pct: 7.301,
+  currency: 'CNY', total_text: '¥5,000', used_text: '¥4,634.95', remaining_text: '¥365.05', period_key: 'total', period_label: '累计'});
+assert.match(stepHealthy, /class="remote-quota-box is-ok"/);
+assert.doesNotMatch(stepHealthy, /余额偏低|已用完|is-exhausted/);
+assert.match(render({...quota, total: 5000, remaining: 35, remaining_pct: 0.7, currency: 'CNY', remaining_text: '¥35'}), /class="remote-quota-box is-warn"/);
+assert.match(render({...quota, total: 5000, remaining: 35, remaining_pct: 0.7, currency: 'CNY', remaining_text: '¥35'}), /余额偏低/);
+assert.match(render({...quota, total: 5000, remaining: 0, remaining_pct: 0, currency: 'CNY', remaining_text: '¥0'}), /class="remote-quota-box is-err is-exhausted"/);
+
+// 自定义阈值：单渠道卡/实时额度 > 渠道偏好 > 全局币种/占比 > 默认值；归零口径不变。
+assert.deepEqual({...ctx.resolveLowBalanceThreshold(provider, 'USD')}, {amount: 10, pct: 5});
+assert.deepEqual({...ctx.resolveLowBalanceThreshold(provider, 'CNY')}, {amount: 50, pct: 5});
+assert.equal(ctx.resolveLowCreditThreshold(), 50);
+ctx.state.uiPrefs = {low_balance_thresholds: {other: 100, pct: 90, providers: {custom_remote: {low_balance_threshold: 80, low_balance_pct: 80}}}};
+assert.deepEqual({...ctx.resolveLowBalanceThreshold(provider, 'USD')}, {amount: 80, pct: 80}, '渠道偏好应优先于全局阈值');
+assert.deepEqual({...ctx.resolveLowBalanceThreshold({id: 'another'}, 'USD')}, {amount: 100, pct: 90}, '无渠道偏好时应读取全局其他币种与占比阈值');
+assert.match(render({...quota, low_balance_threshold: 95, low_balance_pct: 95}), /class="remote-quota-box is-warn"/, '实时额度自带阈值应优先于渠道偏好');
+assert.match(ctx.renderProviderBudgetCard({...provider, low_balance_threshold: 95, remote_quota: quota}), /class="remote-quota-box is-warn"/, '渠道卡自带阈值应传入远端余额卡');
+assert.match(render({...quota, remaining: 0, remaining_pct: 0, remaining_text: '$0.00', low_balance_threshold: 1000, low_balance_pct: 100}), /class="remote-quota-box is-err is-exhausted"/, '自定义高阈值不得把零余额改成偏低');
+ctx.state.uiPrefs = {low_balance_thresholds: {other: 5, pct: 1}};
+assert.match(render(quota), /class="remote-quota-box is-ok"/, '自定义其他币种金额与占比均高于余量时应保持健康');
+assert.equal(ctx.balanceHealth(8, 8, {currency: 'USD', total: 100}).lowBalance, false);
+ctx.state.uiPrefs = {};
 
 // 无限额：只展示已用，不展示进度条。
 const unlimited = render({...quota, unlimited: true});
@@ -189,7 +227,8 @@ const ordinary = render(undefined);
 assert.doesNotMatch(ordinary, /remote-quota/);
 assert.match(ordinary, /^<article class="quota-card budget-card" data-budget-card="custom_remote"><div class="quota-head budget-card-head">/);
 assert.match(ordinary, /远端&lt;测试&gt;&amp;渠道/);
-assert.match(ordinary, /<div class="budget-stats"><div><span>今日消耗<\/span><strong class="mono">\$1\.25<\/strong><small class="mono">120 Tokens<\/small><\/div><div><span>累计消耗<\/span><strong class="mono">\$8\.50<\/strong><small class="mono">850 Tokens<\/small><\/div><\/div><\/div><\/div><div class="budget-meter">/);
+assert.match(ordinary, /<div class="budget-stats"><div><span>今日消耗<\/span><strong class="mono">\$1\.25<\/strong><small class="mono">120 Tokens<\/small><\/div><div><span>累计消耗<\/span><strong class="mono">\$8\.50<\/strong><small class="mono">850 Tokens<\/small><\/div><\/div>/);
+assert.match(ordinary, /<div class="budget-meter">/);
 assert.equal((ordinary.match(/quota-bar-track/g) || []).length, 2);
 assert.match(ordinary, /data-budget-toggle="custom_remote" aria-expanded="false">日 \$5\.00 · 调整<\/button>/);
 ctx.state.budgetEditingId = provider.id;
@@ -237,7 +276,9 @@ async function testSaveKeepsRemoteQuota() {
     },
     redrawUsageView() { throw new Error('已连接表单不应走整页重绘'); },
     refreshOverview() {},
-    usageBody: () => ({querySelector: () => ({focus() {}})}),
+    captureUsageDetailsState: () => null,
+    restoreUsageDetailsState() {},
+    usageBody: () => ({querySelector: selector => selector === '[data-usage-workbench]' ? null : ({focus() {}})}),
     document: {activeElement: null}
   };
   vm.runInNewContext(source.slice(saveStart, saveEnd) + '\nglobalThis.saveProviderBudgetForm=saveProviderBudgetForm;', saveCtx);
@@ -275,9 +316,9 @@ function balancedCssBlock(header, sourceCss = css) {
   }
   assert.fail(`CSS 块括号未配平：${header}`);
 }
-assert.equal(topLevelCssRule('.budget-cards'), 'display:grid;grid-template-columns:minmax(0,1fr);gap:10px;min-width:0');
+assert.equal(topLevelCssRule('.budget-cards').replace(/\s+/g, ''), 'display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:10px;min-width:0');
 assert.equal(topLevelCssRule('.gw-usage-grid'), 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start', '引擎配额网格须保持原有两列与样式');
-assert.doesNotMatch(css, /\.budget-cards\s*,\s*\.gw-usage-grid/, '渠道卡与引擎配额网格不得继续共用容器规则');
+assert.doesNotMatch(css, /\.budget-cards\s*,\s*\.gw-usage-grid\s*\{[^}]*display\s*:\s*grid/, '渠道卡与引擎配额网格不得继续共用容器规则');
 assert.match(topLevelCssRule('.budget-card'), /display:\s*grid;\s*grid-template-columns:\s*minmax\(0, 1fr\);\s*gap:\s*10px/);
 
 const bodyRule = topLevelCssRule('.budget-card-body');

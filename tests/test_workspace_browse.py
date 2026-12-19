@@ -252,7 +252,7 @@ def test_validate_workspace_target_keeps_normal_host_paths(tmp_path):
     normal = tmp_path / 'normal'
     assert ops.validate_workspace_target(normal) == normal.resolve()
     assert ops.validate_workspace_target(Path('/tmp')) == Path('/tmp')
-    assert ops.validate_workspace_target(Path('/opt/tail-ai-hub')) == Path('/opt/tail-ai-hub')
+    assert ops.validate_workspace_target(Path('/opt/crewdeck')) == Path('/opt/crewdeck')
     assert ops.validate_workspace_target(Path('/data/apps/example')) == Path('/data/apps/example')
     assert ops.validate_workspace_target(Path('/opt/example')) == Path('/opt/example')
     assert ops.validate_workspace_target(Path('/home/example')) == Path('/home/example')

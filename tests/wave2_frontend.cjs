@@ -1,60 +1,8 @@
 'use strict';
-class EventStub {
-  constructor(type, options = {}) {
-    this.type = type;
-    this.bubbles = Boolean(options.bubbles);
-    this.cancelable = Boolean(options.cancelable);
-    this.defaultPrevented = false;
-  }
-  preventDefault() { this.defaultPrevented = true; }
-  stopPropagation() {}
-}
-class CustomEventStub extends EventStub {
-  constructor(type, options = {}) {
-    super(type, options);
-    this.detail = options.detail;
-  }
-}
-const domGlobals = { Event: EventStub, CustomEvent: CustomEventStub };
-function createElementStub() {
-  const classes = new Set();
-  return {
-    classList: {
-      add(...names) { names.forEach(name => classes.add(name)); },
-      remove(...names) { names.forEach(name => classes.delete(name)); },
-      toggle(name, force) {
-        const enabled = force === undefined ? !classes.has(name) : Boolean(force);
-        if (enabled) classes.add(name); else classes.delete(name);
-        return enabled;
-      },
-      contains(name) { return classes.has(name); }
-    },
-    dataset: {}, style: {}, children: [], childNodes: [],
-    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {}, hasAttribute() { return false; },
-    appendChild(node) { return node; }, insertBefore(node) { return node; }, removeChild(node) { return node; },
-    replaceChildren() {}, remove() {},
-    addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
-    focus() {}, blur() {}, click() {},
-    querySelector() { return null; }, querySelectorAll() { return []; },
-    closest() { return null; }, matches() { return false; }, contains() { return false; },
-    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
-  };
-}
-function createDocumentStub(getElementById = () => null) {
-  return {
-    readyState: 'loading',
-    body: createElementStub(),
-    createElement: createElementStub,
-    head: createElementStub(),
-    addEventListener() {},
-    querySelector() { return null; }, querySelectorAll() { return []; },
-    getElementById
-  };
-}
 async function testWorkbench(){
   const input={value:'',setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}},menu={},popup={};
   const timers=new Map(),requests=[],pending=[];let timerId=0;
-  const sandbox={...domGlobals,navigator:{},window:{addEventListener(){}},localStorage:{getItem:()=>null},queueMicrotask,document:createDocumentStub(id=>({promptInput:input,slashMenu:menu,composerSuggest:popup})[id]||null),
+  const sandbox={navigator:{},window:{},localStorage:{getItem:()=>null},document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},getElementById:id=>({promptInput:input,slashMenu:menu,composerSuggest:popup})[id]||null},
     setTimeout(fn,delay){assert.ok([0,120,250].includes(delay),`未预期的延时 ${delay}ms`);timers.set(++timerId,fn);return timerId;},clearTimeout(id){timers.delete(id);},
     fetchStub(url){requests.push(url);return url.includes('/harnesses')?Promise.resolve({harnesses:[{id:'codex',name:'Codex',installed:true,logged_in:true}]}):new Promise(resolve=>pending.push(resolve));}};
   vm.runInNewContext(source.replace('  init();',`apiFetch=fetchStub;storeDraft=syncComposerActions=()=>{};Object.assign(globalThis,{state,effortsForSelection,normalizeEffort,renderCard,renderUnifiedDiff,showSlashMenu,slashKeys,mentionAt});`),sandbox);
@@ -76,15 +24,30 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
+
+class TestFormData {
+  constructor() { this.entries = []; }
+  append(name, value, filename) { this.entries.push({name, value, filename}); }
+  get(name) { return this.entries.find(item => item.name === name)?.value ?? null; }
+  getAll(name) { return this.entries.filter(item => item.name === name).map(item => item.value); }
+}
 const source = fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8');
+const build = fs.readFileSync(path.join(__dirname,'../scripts/build_app_js.mjs'),'utf8');
+const block = /const modules\s*=\s*\[([\s\S]*?)\]\.map/.exec(build);
+if(!block) throw new Error('无法从 scripts/build_app_js.mjs 解析模块顺序');
+const modules = [...block[1].matchAll(/'([^']+)'/g)].map(match => match[1] + '.js');
+if(!modules.length) throw new Error('build_app_js.mjs 模块清单为空');
+const srcSource = "(() => {\n  'use strict';\n" + modules
+  .map(file => fs.readFileSync(path.join(__dirname,'../static/src',file),'utf8'))
+  .join('\n') + '\n})();\n';
 testWorkbench().catch(error=>{console.error(error);process.exitCode=1;});
-const context = {...domGlobals,navigator:{},window:{addEventListener(){}},localStorage:{getItem:()=>null},queueMicrotask};
+const context = {navigator:{},window:{},localStorage:{getItem:()=>null}};
 
 async function testModePopover(gatewayAtStartup=false){
   const handlers={},label={},chip={classList:{toggle(){}},addEventListener(_,fn){this.click=fn;},focus(){},setAttribute(k,v){this[k]=v;},getBoundingClientRect:()=>({top:600,bottom:632,left:12})};
   const pop={style:{},dataset:{},hidden:true,setAttribute(k,v){this[k]=v;},querySelector:()=>null,addEventListener(k,fn){handlers[k]=fn;}};
-  const env={...context,closed:0,testPop:pop,testChip:chip,window:{addEventListener(){}},innerWidth:400,innerHeight:800,document:createDocumentStub(id=>({modeChipBtn:chip,modeChipText:label,modelPopover:pop})[id])};
-  vm.runInNewContext(source.replace('  init();',`closeModelMenu=()=>{closed++;testPop.hidden=true;testChip.setAttribute('aria-expanded','false');};closeSheet=()=>{};openModelSheet=()=>{};rememberModelChoice=renderStream=()=>{};
+  const env={...context,closed:0,testPop:pop,testChip:chip,window:{addEventListener(){}},innerWidth:400,innerHeight:800,document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},querySelector:()=>null,addEventListener(){},getElementById:id=>({modeChipBtn:chip,modeChipText:label,modelPopover:pop})[id]}};
+  vm.runInNewContext(srcSource.replace('  init();',`closeModelMenu=()=>{closed++;testPop.hidden=true;testChip.setAttribute('aria-expanded','false');};closeSheet=()=>{};openModelSheet=()=>{};rememberModelChoice=renderStream=()=>{};
     toggleModePopover=()=>{if(testPop.hidden){closed++;state.permissionMode='delegate';modeMenu={scope:'global'};renderModePopover();testPop.hidden=false;testChip.setAttribute('aria-expanded','true');}else closeModelMenu(true);};
     positionModelMenu=()=>{testPop.style.maxHeight='624px';};syncModelPopoverScroll=()=>{};
     syncControlsUI=syncModeChip;saveUiPrefs=patch=>Object.assign(state.uiPrefs,patch);
@@ -104,7 +67,7 @@ async function testModePopover(gatewayAtStartup=false){
     const native=['','gpt-6.2-astra','gpt-5.4','gpt-5.3-codex','gpt-5.4-mini','o3','o4-mini']
       .map(id=>({id,label:id||'Codex 默认模型'}));
     native[5].efforts=['','low','high'];
-    env.state.engineAccounts={codex:{active:'key',items:[{id:'default',name:'默认账号'},{id:'key',name:'示例账号'}]}};
+    env.state.engineAccounts={codex:{active:'key',items:[{id:'default',name:'默认账号'},{id:'key',name:'example'}]}};
     env.state.gatewayBindings={codex:{key:binding}};
     env.state.selectedEngine='codex';env.state.selectedModel='remote';
     Object.assign(env.state.uiPrefs,{default_subagent_account:'default',subagent_account_locks:{codex:'default'},default_subagent_model:'',default_subagent_effort:''});
@@ -155,13 +118,16 @@ async function testModePopover(gatewayAtStartup=false){
       assert.equal(prefs.delegate_max_parallel,parallel);
     }
     assert.ok(chip.title.includes(`打回上限 3 轮 · 等锁 ${lockWait} 秒 · ${parallel===1?'串行':'并行 '+parallel+' 路'}`));
-    for(const [key,value,options] of [['lock-wait',lockWait,[60,120,180,300]],['delegate-parallel',parallel,[1,2,4]]]){
+    for(const [key,value,options] of [['lock-wait',lockWait,[60,120,180,300]],['delegate-parallel',parallel,[1,2,4,6,8]]]){
       for(const option of options)assert.ok(pop.innerHTML.includes(`type="button" data-${key}="${option}" aria-pressed="${option===value}"`));
     }
   }
   checkRuntime(180,4);
+  const parallelGroup=pop.innerHTML.match(/data-mc-slider-key="subagent-delegate-parallel">([\s\S]*?)<\/div>/)?.[1]||'';
+  assert.deepEqual([...parallelGroup.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map(match=>match[1]),['串行','2 路','4 路','6 路','8 路']);
+  assert.doesNotMatch(parallelGroup,/积极/);
   for(const wait of [60,120,180,300]){choose('lock-wait',String(wait));checkRuntime(wait,4);}
-  for(const n of [1,2,4]){choose('delegate-parallel',String(n));checkRuntime(300,n);}
+  for(const n of [1,2,4,6,8]){choose('delegate-parallel',String(n));checkRuntime(300,n);}
   console.log('等锁与并行默认值、各档切换、消息选项、摘要及按钮选中状态通过');
   choose('all','');assert.match(pop.innerHTML,/data-harness="glm"/);chip.click();assert.equal(pop.hidden,true);assert.equal(chip['aria-expanded'],'false');
   const css=fs.readFileSync(path.join(__dirname,'../static/app.css'),'utf8');assert.doesNotMatch(css,/\.mode-sheet[^{}]*::before/);assert.match(css,/\.mode-efforts\s*\{[^}]*flex-wrap:wrap/);
@@ -172,7 +138,7 @@ testModePopover(true).catch(error=>{console.error(error);process.exitCode=1;});
 async function testDelegatePrefsRestore(){
   const key='tailai_ui_prefs_v1',storage=new Map([[key,JSON.stringify({delegate_max_parallel:'2',subagent_lock_wait_sec:9})]]);
   const env={...context,window:{requestIdleCallback(){}},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)}};
-  vm.runInNewContext(source.replace('  init();',`
+  vm.runInNewContext(srcSource.replace('  init();',`
     connectEventsWs=syncControlsUI=renderThreads=renderStream=scheduleIdleDetail=refreshInbox=refreshOverview=loadDrawerUsage=()=>{};
     state.activeThreadId='thread';apiFetch=async path=>{if(path!=='/api/bootstrap')throw Error(path);return {ui_prefs:remote};};
     Object.assign(globalThis,{state,loadBootstrap});`),env);
@@ -182,6 +148,7 @@ async function testDelegatePrefsRestore(){
     [{},[2,30]], [{delegate_max_parallel:0,subagent_lock_wait_sec:'350'},[1,300]],
     [{delegate_max_parallel:'3',subagent_lock_wait_sec:95},[4,95]],
     [{delegate_max_parallel:'2',subagent_lock_wait_sec:'60'},[2,60]],
+    ...[5,6,7,8,99].map(value=>[{delegate_max_parallel:value,subagent_lock_wait_sec:120},[value<=4?4:value<=6?6:8,120]]),
     ...[null,'',false,[1],'1s',1.5].map(value=>[{delegate_max_parallel:value,subagent_lock_wait_sec:value},[4,180]])
   ]){
     env.remote=remote;await env.loadBootstrap();
@@ -231,14 +198,11 @@ assert.match(code,/data-wrap-code="cb_123_0"/);
 const message={id:20,role:'assistant',engine:'droid',status:'streaming',thinking:'analysis',content:''};
 assert.match(renderCard(message,1),/data-trace-key="thread_20:think" open/);
 const dualMessage={...message,thinking:'**重点**\n- 列表\n```js\n<script>\n```',content:'```js\nbody\n```'};
-const streamingDual=renderCard(dualMessage,1);
-assert.match(streamingDual,/data-trace-key="thread_20:think" open/);
-for(const fragment of ['<strong>重点</strong>','<ul><li>列表','&lt;script&gt;', 'id="cb_think_20_0"','id="cb_comm_20_0_0_0"'])assert.ok(streamingDual.includes(fragment));
-assert.ok(!streamingDual.includes('<script>'));
+assert.doesNotMatch(renderCard(dualMessage,1),/cb_think_20_0|<strong>重点<\/strong>|<ul><li>列表/);
 state.traceOpenOverrides.set('thread_20:think',true);
 const dual=renderCard(dualMessage,1);
 state.traceOpenOverrides.delete('thread_20:think');
-for(const fragment of ['<strong>重点</strong>','<ul><li>列表','&lt;script&gt;', 'id="cb_think_20_0"','id="cb_comm_20_0_0_0"'])assert.ok(dual.includes(fragment));
+for(const fragment of ['<strong>重点</strong>','<ul><li>列表','&lt;script&gt;', 'id="cb_think_20_0"','id="cb_20_0"'])assert.ok(dual.includes(fragment));
 assert.ok(!dual.includes('<script>'));
 message.content='partial';message.status='error';message.error_text='network error';
 const error=renderCard(message,1);
@@ -258,31 +222,31 @@ for(const delay of [1000,2000,4000,8000,10000,10000]){
 assert.equal(tries,6);state.threadWs=null;state.activeThreadId=null;
 console.log('Wave 2 Markdown, message, attachment and reconnect contracts passed');
 
-async function testOptimisticSend(fail) {
-  const promptInput={value:'原始草稿',style:{},classList:{add(){},remove(){},toggle(){},contains(){return false;}},appendChild(){},insertBefore(){},removeChild(){}}, calls=[], cardsSeen=[], sockets=[];
+async function testOptimisticSend(fail,rawParallel=2,expectedParallel=rawParallel) {
+  const promptInput={value:'原始草稿',style:{}}, calls=[], cardsSeen=[], sockets=[];
   let resolveSend, rejectSend;
   const response=new Promise((resolve,reject)=>{resolveSend=resolve;rejectSend=reject;});
   const harness={...context,crypto:require('node:crypto'),navigator:{},performance:{now:()=>52},promptInput,calls,cardsSeen,sockets,response,
-    document:createDocumentStub(id=>id==='promptInput'?promptInput:null),sessionStorage:{setItem(){}},renderFiles:null};
+    document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},getElementById:()=>promptInput},sessionStorage:{setItem(){}},renderFiles:null};
   const setup=`
     rememberModelChoice=()=>{}; renderFiles=renderThreads=renderQuoteTray=syncControlsUI=scrollBottom=showToast=()=>{};
     renderStream=()=>cardsSeen.push(state.messages.map(message=>({...message})));
     connectThreadWs=id=>sockets.push(id);
     apiFetch=(path,options)=>{calls.push([path,JSON.parse(options.body)]);return response;};
     Object.assign(globalThis,{sendOrStop,state});`;
-  vm.runInNewContext(source.replace('  init();',setup),harness);
+  vm.runInNewContext(srcSource.replace('  init();',setup),harness);
   harness.state.engineAccounts={codex:{active:'default',items:[{id:'default',name:'默认账号'},{id:'work-key',name:'执行账号'}]}};
   // 新契约：只有显式锁定才写入有效子代理账号，未锁定时自动跟随引擎当前账号。
   harness.state.uiPrefs.subagent_account_locks={codex:'work-key'};
   harness.state.uiPrefs.default_subagent_account='work-key';
-  Object.assign(harness.state.uiPrefs,{delegate_max_parallel:2,subagent_lock_wait_sec:60});
+  Object.assign(harness.state.uiPrefs,{delegate_max_parallel:rawParallel,subagent_lock_wait_sec:60});
   const sending=harness.sendOrStop();
   assert.equal(promptInput.value,'');assert.equal(cardsSeen[0][0].content,'原始草稿');
   assert.equal(cardsSeen[0][1].status,'streaming');
   assert.equal(calls.length,1);assert.equal(calls[0][0],'/api/threads/new/send');
   assert.ok(!('mode' in calls[0][1]));
   assert.equal(calls[0][1].default_subagent_account,'work-key');
-  assert.equal(calls[0][1].delegate_max_parallel,2);
+  assert.equal(calls[0][1].delegate_max_parallel,expectedParallel);
   assert.equal(calls[0][1].subagent_lock_wait_sec,60);
   if(fail)rejectSend(new Error('offline'));
   else resolveSend({thread:{id:'created'},user_message:{id:1},assistant_message:{id:2}});
@@ -292,19 +256,19 @@ async function testOptimisticSend(fail) {
 }
 async function testRunningComposer(mode,outcome){
   const nodes=new Map(), calls=[], notices=[], sockets=[], released=[];
-  const attachment={name:'续聊.png',type:'image/png',size:1};
+  const attachment=new File(['hello'],'续聊.png',{type:'image/png'});
   const element=id=>{
-    if(!nodes.has(id)) nodes.set(id,{...createElementStub(),value:''});
+    if(!nodes.has(id)) nodes.set(id,{value:'',style:{},classList:{toggle(){},remove(){}}});
     return nodes.get(id);
   };
   let resolve,reject;
   const response=new Promise((yes,no)=>{resolve=yes;reject=no;});
-  const harness={...context,crypto:require('node:crypto'),document:createDocumentStub(element),matchMedia:()=>({matches:false}),calls,sockets,notices,response,released};
+  const harness={...context,crypto:require('node:crypto'),FormData:TestFormData,document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},getElementById:element},matchMedia:()=>({matches:false}),calls,sockets,notices,response,released};
   vm.runInNewContext(source.replace('  init();',`
     rememberModelChoice=renderThreads=renderStream=renderFiles=scrollBottom=()=>{};
     showToast=text=>notices.push(text);connectThreadWs=id=>sockets.push(id);
-    releasePreview=file=>released.push(file);encodeFile=async file=>({name:file.name,data:'YQ=='});
-    apiFetch=(path,options)=>{calls.push([path,JSON.parse(options.body)]);return response;};
+    releasePreview=file=>released.push(file);
+    apiFetch=(path,options)=>{const form=options.body instanceof FormData?options.body:null;calls.push([path,form?JSON.parse(form.get('payload')):JSON.parse(options.body),form,form?form.getAll('files'):[]]);return response;};
     Object.assign(globalThis,{state,composerKeydown,syncComposerActions,runningAction,queueFiles,currentFiles:()=>files});`),harness);
   const state=harness.state, input=element('promptInput');
   state.engineAccounts={codex:{active:'default',items:[{id:'default',name:'默认账号'},{id:'work-key',name:'执行账号'}]}};
@@ -341,14 +305,17 @@ async function testRunningComposer(mode,outcome){
   assert.equal(calls.length,1);assert.equal(calls[0][0],mode==='interrupt'?'/api/threads/t/send-with-files':'/api/threads/t/send');assert.equal(calls[0][1].mode,mode);
   if(mode==='interrupt'){
     assert.equal(calls[0][1].turn_id,1);assert.equal(calls[0][1].request_id,undefined);
-    assert.equal(calls[0][1].attachments[0].name,attachment.name);
+    assert.ok(calls[0][2] instanceof TestFormData,'interrupt 附件必须使用 FormData multipart');
+    assert.equal(calls[0][1].text,'追加任务');
+    assert.deepEqual(calls[0][3],[attachment],'interrupt 附件必须以原始 File 提交');
+    assert.equal(calls[0][1].attachments,undefined,'payload 不得携带 Base64 附件');
     assert.ok(notices.includes('正在打断当前轮并续聊…'));
   }
   assert.equal(calls[0][1].default_subagent_account,'work-key');
   await enter();assert.equal(calls.length,1);
   const queued=outcome==='queued', thread={id:'t',running:true,queued_count:+queued,queued_turns:queued?[{id:'q',text:'追加任务'}]:[]};
   if(outcome==='failure'){input.value='后来输入';reject(new Error('离线'));}
-  else if(mode==='steer')resolve({turn_id:1,instruction:{id:calls[0][1].request_id,text:'追加任务',status:'waiting'}});
+  else if(mode==='steer')resolve({turn_id:1,instruction:{id:'a',text:'追加任务',status:'waiting'}});
   else resolve({queued,thread,...(queued?{}:{user_message:{id:2},assistant_message:{id:3,status:'streaming'}}),
     ...(mode==='interrupt'?{interrupted:true,interrupted_turn_id:1}:{})});
   await pending;
@@ -372,7 +339,7 @@ async function testRunningComposer(mode,outcome){
 }
 async function testQueueEvents(){
   const tray={classList:{}}, harness={...context,WebSocket:class {},location:{protocol:'https:',host:'localhost'},
-    document:createDocumentStub(id=>id==='queueTray'?tray:null)};
+    document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},getElementById:id=>id==='queueTray'?tray:null}};
   vm.runInNewContext(source.replace('  init();',`
     renderStream=renderThreads=scrollBottom=()=>{};
     Object.assign(globalThis,{connectThreadWs,state});`),harness);
@@ -389,7 +356,7 @@ async function testQueueEvents(){
 }
 async function testLiveModelChoice(){
   const calls=[], replies=[];
-  const h={...context,calls,replies,clearTimeout,document:{...createDocumentStub(),hidden:true,visibilityState:"hidden"}};
+  const h={...context,calls,replies,clearTimeout,document:{readyState:'loading',createElement:()=>({}),head:{appendChild(){}},addEventListener(){},hidden:true,visibilityState:"hidden",getElementById:()=>null}};
   vm.runInNewContext(source.replace('  init();',`
     saveUiPrefs=syncControlsUI=renderThreads=renderStream=scrollBottom=()=>{};
     conversationData=async()=>({thread:{id:'t',preferred_engine:'old',preferred_model:'stale'}});
@@ -404,7 +371,10 @@ async function testLiveModelChoice(){
   assert.deepEqual(calls.map(c=>c.preferred_model),['first','latest']);
   replies.shift()();await h.pendingChoices.get('t').done;
 }
-Promise.all([testLiveModelChoice(),testQueueEvents(),testOptimisticSend(false),testOptimisticSend(true),testRunningComposer('queue','queued'),testRunningComposer('queue','failure'),testRunningComposer('queue','started'),testRunningComposer('steer','started'),testRunningComposer('interrupt','started'),testRunningComposer('interrupt','failure')])
+Promise.all([testLiveModelChoice(),testQueueEvents(),testOptimisticSend(false),testOptimisticSend(true),
+  testOptimisticSend(false,5,6),testOptimisticSend(false,6),testOptimisticSend(false,7,8),
+  testOptimisticSend(false,8),testOptimisticSend(false,99,8),
+  testRunningComposer('queue','queued'),testRunningComposer('queue','failure'),testRunningComposer('queue','started'),testRunningComposer('steer','started'),testRunningComposer('interrupt','started'),testRunningComposer('interrupt','failure')])
   .then(()=>console.log('空闲直发、三档运行态、附件及草稿恢复契约通过'))
   .catch(error=>{console.error(error);process.exitCode=1;});
 
@@ -419,7 +389,7 @@ assert.match(md('| A |\n| --- |\n| x<br />y |'),/x<br>y/);
 assert.match(md('~~删~~ <kbd>Esc</kbd> \\$5 \\*'),/<del>删<\/del> <kbd class="nc-kbd mono">Esc<\/kbd> \$5 \*/);
 assert.match(md('https://example.com/docs），继续'),/docs<\/a>），继续/);
 assert.match(md('[**文档**](https://example.com)'),/<strong>文档<\/strong><\/a>/);
-assert.match(md('[`app.js`](file:///tmp/x.js#L10)'),/data-copy-path="\/tmp\/x.js:10".*inline-code">app.js/);
+assert.match(md('[`app.js`](file:///data/apps/x.js#L10)'),/data-copy-path="\/data\/apps\/x.js:10".*inline-code">app.js/);
 assert.match(md('[记录](conversation://uuid)'),/class="md-file-chip" href="conversation:\/\/uuid"/);
 assert.match(md('![图](/static/icon.svg)'),/data-preview><img src="\/static\/icon.svg" alt="图" loading="lazy"/);
 assert.doesNotMatch(md('![图](javascript:bad) <img src=x> <iframe>'),/<img|<iframe/);

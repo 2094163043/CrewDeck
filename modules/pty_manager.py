@@ -1,27 +1,33 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import logging
 import os
 import re
+import secrets
 import shlex
 import signal
 import subprocess
 import struct
+import time
+from collections import deque
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from .cli_runners import strip_ansi
 from . import engine_accounts as ea
 from . import cli_platform
-from .config import APP_ROOT, ENGINE_SPECS, WORKSPACES_ROOT, get_runner_pw
+from .config import ENGINE_SPECS, WORKSPACES_ROOT
 from .exit_proxy import LocalExitProxyRouter
 
 try:
     import fcntl
     import pty
+    import pwd
     import termios
 except ImportError:
-    fcntl = pty = termios = None
+    fcntl = pty = pwd = termios = None
 
 URL_RE = re.compile(r"https://[^\s<>\"'\x00-\x1f\x7f]+")
 DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b")
@@ -143,8 +149,7 @@ def valid_embedded_login(engine, command):
     command = str(command or '').strip()
     if engine == 'deepseek':
         # DeepSeek Harness 仅放行专用凭据配置脚本与只读诊断命令。
-        allowed = {str(APP_ROOT / 'bin' / 'dsh-auth'), 'dsh-auth'}
-        return command in allowed or command in ('dsh --version', 'dsh web --no-open')
+        return command in ('/opt/crewdeck/bin/dsh-auth', '/opt/crewdeck/bin/dsh-auth', 'dsh --version', 'dsh web --no-open')
     if engine == 'pi':
         return command in ('pi', 'pi --list-models') or bool(re.fullmatch(r'pi auth login [a-zA-Z0-9][a-zA-Z0-9._-]*', command))
     if engine == 'openclaw':
@@ -253,9 +258,7 @@ class InteractivePtySession:
         target_uid: int | None = None
         target_gid: int | None = None
         try:
-            pw = get_runner_pw()
-            if pw is None:
-                raise KeyError
+            pw = pwd.getpwnam("crewdeck")
             env["HOME"] = pw.pw_dir
             env["USER"] = pw.pw_name
             env["LOGNAME"] = pw.pw_name
@@ -564,3 +567,605 @@ class InteractivePtySession:
             loop.call_later(0.25, self._reap_zombies)
         except RuntimeError:
             pass
+
+
+# 持久化多终端 PTY 会话池默认配置（支持环境变量覆盖）。
+DEFAULT_PTY_MAX_SESSIONS = 6
+MIN_PTY_MAX_SESSIONS = 1
+MAX_PTY_MAX_SESSIONS = 20
+DEFAULT_PTY_DETACHED_TTL_SECONDS = 1800.0
+DEFAULT_PTY_EXITED_TTL_SECONDS = 300.0
+DEFAULT_PTY_SCROLLBACK_BYTES = 256 * 1024
+DEFAULT_PTY_SUBSCRIBER_QUEUE_SIZE = 512
+DEFAULT_PTY_JANITOR_INTERVAL_SECONDS = 60.0
+DEFAULT_PTY_TITLE_MAX_LEN = 32
+
+
+class PtyCapacityError(RuntimeError):
+    """持久化终端数量已达到池容量上限。"""
+
+
+def _read_env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    """读取整型环境变量并钳制在安全范围内；空值或非法值回退默认。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return max(minimum, min(default, maximum))
+    try:
+        value = int(raw)
+    except ValueError:
+        logging.warning("%s=%r 非法，回退默认值 %d", name, raw, default)
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def _read_env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    """读取浮点型环境变量并校验下限；空值或非法值回退默认。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return max(minimum, default)
+    try:
+        value = float(raw)
+    except ValueError:
+        logging.warning("%s=%r 非法，回退默认值 %.0f", name, raw, default)
+        return max(minimum, default)
+    if value < minimum:
+        logging.warning("%s=%r 小于下限 %.0f，回退默认值 %.0f", name, raw, minimum, default)
+        return max(minimum, default)
+    return value
+
+
+def sanitize_pty_title(title: str | None, *, max_len: int = DEFAULT_PTY_TITLE_MAX_LEN) -> str:
+    """规范化终端标题：去除控制字符与首尾空白，并按上限截断。"""
+    if not isinstance(title, str):
+        return ""
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in title)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len].strip()
+
+
+def _enqueue_drop_oldest(
+    queue: asyncio.Queue[dict[str, Any] | None],
+    item: dict[str, Any] | None,
+) -> None:
+    """向有界订阅队列写入事件；队列满时丢弃最旧块，绝不阻塞 PTY 读取循环。"""
+    while queue.full():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+    try:
+        queue.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
+class ManagedPtySession:
+    """对单个持久化 InteractivePtySession 的托管封装：持续读取、环形缓冲、多路广播与状态快照。"""
+
+    def __init__(
+        self,
+        session_id: str,
+        session: InteractivePtySession,
+        *,
+        title: str = "",
+        cwd: str = "",
+        engine: str = "",
+        account: str = ea.DEFAULT,
+        exit_id: str = "",
+        cols: int = 100,
+        rows: int = 28,
+        scrollback_bytes: int = DEFAULT_PTY_SCROLLBACK_BYTES,
+        subscriber_queue_size: int = DEFAULT_PTY_SUBSCRIBER_QUEUE_SIZE,
+    ) -> None:
+        now = time.time()
+        self.session_id = session_id
+        self.session = session
+        self.title = sanitize_pty_title(title) or session_id
+        self.cwd = str(cwd or getattr(session, "cwd", "") or str(WORKSPACES_ROOT / "default"))
+        self.engine = str(engine or "")
+        self.account = str(account or ea.DEFAULT)
+        self.exit_id = str(exit_id or "")
+        self._cols = int(getattr(session, "cols", cols))
+        self._rows = int(getattr(session, "rows", rows))
+        self.scrollback_limit = max(0, int(scrollback_bytes))
+        self.subscriber_queue_size = max(1, int(subscriber_queue_size))
+
+        self.alive = True
+        self.created_at = now
+        self.last_active_at = now
+        self.detached_at: float | None = now
+        self.exited_at: float | None = None
+        self.seq = 0
+        self.auth_hints: dict[str, str] = {}
+
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._scrollback: deque[tuple[str, int]] = deque()
+        self._scrollback_bytes = 0
+        self._subscribers: set[asyncio.Queue[dict[str, Any] | None]] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._reader_fd: int | None = None
+        self._exit_emitted = False
+        self._destroyed = False
+
+    @property
+    def attached_count(self) -> int:
+        return len(self._subscribers)
+
+    @property
+    def is_destroyed(self) -> bool:
+        return self._destroyed
+
+    @property
+    def cols(self) -> int:
+        return int(getattr(self.session, "cols", self._cols))
+
+    @property
+    def rows(self) -> int:
+        return int(getattr(self.session, "rows", self._rows))
+
+    @property
+    def scrollback_bytes(self) -> int:
+        return self._scrollback_bytes
+
+    def get_scrollback(self) -> str:
+        """返回当前环形缓冲中保留的完整 UTF-8 历史输出文本。"""
+        if not self._scrollback:
+            return ""
+        return "".join(chunk for chunk, _ in self._scrollback)
+
+    def to_summary(self) -> dict[str, Any]:
+        """返回供 REST API 与 WebSocket 握手使用的会话摘要字典。"""
+        return {
+            "session_id": self.session_id,
+            "title": self.title,
+            "cwd": self.cwd,
+            "engine": self.engine,
+            "account": self.account,
+            "exit_id": self.exit_id,
+            "cols": self.cols,
+            "rows": self.rows,
+            "alive": self.alive,
+            "attached_count": self.attached_count,
+            "created_at": self.created_at,
+            "last_active_at": self.last_active_at,
+            "detached_at": self.detached_at,
+            "seq": self.seq,
+            "auth_hints": dict(self.auth_hints),
+        }
+
+    def start(self) -> None:
+        """在当前事件循环上注册 PTY master_fd 持续读取（Windows 由 output_callback 驱动）。"""
+        self._remove_reader()
+        if cli_platform.is_windows_platform():
+            return
+        fd = getattr(self.session, "master_fd", None)
+        if fd is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._loop = loop
+        self._reader_fd = fd
+        loop.add_reader(fd, self._on_pty_readable)
+
+    def _remove_reader(self) -> None:
+        loop = self._loop
+        fd = self._reader_fd
+        self._loop = None
+        self._reader_fd = None
+        if loop is not None and fd is not None:
+            try:
+                loop.remove_reader(fd)
+            except Exception:
+                pass
+
+    def _broadcast(self, event: dict[str, Any] | None) -> None:
+        for queue in tuple(self._subscribers):
+            _enqueue_drop_oldest(queue, event)
+
+    def _append_text(
+        self,
+        text: str,
+        *,
+        extract_hints: bool,
+        broadcast: bool,
+    ) -> dict[str, str] | None:
+        if not text:
+            return None
+        encoded = text.encode("utf-8")
+        encoded_len = len(encoded)
+        if self.scrollback_limit > 0:
+            if encoded_len > self.scrollback_limit:
+                # 单个输出块即超过上限时，保留尾部并按 UTF-8 边界对齐，防止清空或损坏字符。
+                text = encoded[-self.scrollback_limit:].decode("utf-8", errors="ignore")
+                if not text:
+                    return None
+                encoded_len = len(text.encode("utf-8"))
+                self._scrollback.clear()
+                self._scrollback_bytes = 0
+            self._scrollback.append((text, encoded_len))
+            self._scrollback_bytes += encoded_len
+            while self._scrollback_bytes > self.scrollback_limit and self._scrollback:
+                _, oldest_len = self._scrollback.popleft()
+                self._scrollback_bytes -= oldest_len
+        self.seq += 1
+        self.last_active_at = time.time()
+        if broadcast:
+            self._broadcast({"type": "output", "data": text, "seq": self.seq})
+        if not extract_hints:
+            return None
+        try:
+            hints = self.session.extract_auth_hints(text)
+        except Exception:
+            hints = None
+        if hints:
+            self.auth_hints = dict(hints)
+            if broadcast:
+                self._broadcast({"type": "auth_helper", **self.auth_hints})
+        return hints
+
+    def append_system_text(self, text: str, *, broadcast: bool = True) -> None:
+        """写入系统提示文本（如欢迎 banner 或出口探测告警），不触发授权提示解析。"""
+        if not text:
+            return
+        self._append_text(text, extract_hints=False, broadcast=broadcast)
+
+    def feed_output_bytes(self, chunk: bytes) -> None:
+        """消费原始 PTY 输出字节流（供 Linux reader 与 Windows output_callback 复用）。"""
+        if self._destroyed:
+            return
+        if not chunk:
+            self._handle_eof()
+            return
+        text = self._decoder.decode(chunk)
+        if text:
+            self._append_text(text, extract_hints=True, broadcast=True)
+
+    def _on_pty_readable(self) -> None:
+        if self._destroyed:
+            self._remove_reader()
+            return
+        fd = getattr(self.session, "master_fd", None)
+        if fd is None:
+            self._handle_eof()
+            return
+        try:
+            chunk = os.read(fd, 16384)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._handle_eof()
+            return
+        if not chunk:
+            self._handle_eof()
+            return
+        self.feed_output_bytes(chunk)
+
+    def _handle_eof(self) -> None:
+        """子进程退出或管道 EOF：冲刷解码尾部、标记已退出并释放底层 fd，但保留会话供回放。"""
+        self._remove_reader()
+        if not self.alive:
+            return
+        tail = self._decoder.decode(b"", final=True)
+        if tail:
+            self._append_text(tail, extract_hints=True, broadcast=True)
+        now = time.time()
+        self.alive = False
+        self.exited_at = now
+        self.last_active_at = now
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        if not self._exit_emitted:
+            self._exit_emitted = True
+            self._broadcast({"type": "exit"})
+
+    def attach(self) -> tuple[asyncio.Queue[dict[str, Any] | None], dict[str, Any]]:
+        """同步登记新订阅队列并返回一致快照，确保历史回放与实时输出零丢失、零重复。"""
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=self.subscriber_queue_size)
+        now = time.time()
+        if self._destroyed:
+            # 会话已彻底销毁时不再登记订阅者，立即投递结束哨兵避免调用方挂起。
+            _enqueue_drop_oldest(queue, None)
+        else:
+            self._subscribers.add(queue)
+            self.detached_at = None
+            self.last_active_at = now
+        snapshot = {
+            "session": self.to_summary(),
+            "scrollback": self.get_scrollback(),
+            "seq": self.seq,
+            "auth_hints": dict(self.auth_hints),
+            "alive": self.alive,
+        }
+        return queue, snapshot
+
+    def detach(self, queue: asyncio.Queue[dict[str, Any] | None]) -> None:
+        """分离一个订阅队列；若无人附着则记录 detached_at 以启动空闲回收计时。"""
+        if queue not in self._subscribers:
+            return
+        self._subscribers.discard(queue)
+        now = time.time()
+        self.last_active_at = now
+        if not self._subscribers:
+            self.detached_at = now
+
+    def write(self, data: str | bytes) -> None:
+        if self._destroyed or not self.alive:
+            return
+        self.last_active_at = time.time()
+        self.session.write(data)
+
+    def resize(self, rows: int, cols: int) -> None:
+        if self._destroyed or not self.alive:
+            return
+        clamped_rows = max(10, min(int(rows), 150))
+        clamped_cols = max(30, min(int(cols), 320))
+        self._rows = clamped_rows
+        self._cols = clamped_cols
+        self.last_active_at = time.time()
+        self.session.resize(clamped_rows, clamped_cols)
+
+    def close(self) -> bool:
+        """彻底销毁该持久化会话并通知所有仍附着的 WebSocket 结束循环。"""
+        if self._destroyed:
+            return False
+        self._destroyed = True
+        self._remove_reader()
+        now = time.time()
+        if self.alive:
+            self.alive = False
+            self.exited_at = self.exited_at or now
+        self.last_active_at = now
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        if not self._exit_emitted:
+            self._exit_emitted = True
+            self._broadcast({"type": "exit"})
+        # 发送 None 哨兵唤醒仍在监听的订阅者退出循环（不会再有新输出）。
+        self._broadcast(None)
+        return True
+
+
+class PersistentPtyPool:
+    """跨刷新保活的多终端 PTY 会话池：容量限制、优先淘汰已退出会话、空闲巡检与优雅关闭。"""
+
+    def __init__(
+        self,
+        exit_router: LocalExitProxyRouter | None = None,
+        *,
+        max_sessions: int | None = None,
+        detached_ttl_seconds: float | None = None,
+        exited_ttl_seconds: float | None = None,
+        scrollback_bytes: int = DEFAULT_PTY_SCROLLBACK_BYTES,
+        subscriber_queue_size: int = DEFAULT_PTY_SUBSCRIBER_QUEUE_SIZE,
+        janitor_interval_seconds: float = DEFAULT_PTY_JANITOR_INTERVAL_SECONDS,
+        session_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.exit_router = exit_router
+        if max_sessions is None:
+            self.max_sessions = _read_env_int(
+                "HUB_PTY_MAX_SESSIONS",
+                DEFAULT_PTY_MAX_SESSIONS,
+                minimum=MIN_PTY_MAX_SESSIONS,
+                maximum=MAX_PTY_MAX_SESSIONS,
+            )
+        else:
+            self.max_sessions = max(MIN_PTY_MAX_SESSIONS, min(int(max_sessions), MAX_PTY_MAX_SESSIONS))
+        if detached_ttl_seconds is None:
+            self.detached_ttl_seconds = _read_env_float(
+                "HUB_PTY_DETACHED_TTL",
+                DEFAULT_PTY_DETACHED_TTL_SECONDS,
+                minimum=0.0,
+            )
+        else:
+            self.detached_ttl_seconds = max(0.0, float(detached_ttl_seconds))
+        if exited_ttl_seconds is None:
+            self.exited_ttl_seconds = _read_env_float(
+                "HUB_PTY_EXITED_TTL",
+                DEFAULT_PTY_EXITED_TTL_SECONDS,
+                minimum=0.0,
+            )
+        else:
+            self.exited_ttl_seconds = max(0.0, float(exited_ttl_seconds))
+        self.scrollback_bytes = max(0, int(scrollback_bytes))
+        self.subscriber_queue_size = max(1, int(subscriber_queue_size))
+        self.janitor_interval_seconds = max(0.05, float(janitor_interval_seconds))
+        self._session_factory = session_factory
+        self._sessions: dict[str, ManagedPtySession] = {}
+        self._counter = 0
+        self._janitor_task: asyncio.Task[None] | None = None
+
+    def _evict_oldest_exited_detached(self) -> list[str]:
+        """当池达到容量上限时，优先清理已退出且无附着的最旧会话以腾出槽位。"""
+        evicted: list[str] = []
+        while len(self._sessions) >= self.max_sessions:
+            candidates = [
+                item for item in self._sessions.values()
+                if not item.alive and item.attached_count == 0
+            ]
+            if not candidates:
+                break
+            oldest = min(candidates, key=lambda item: (item.exited_at or item.created_at, item.created_at))
+            self._sessions.pop(oldest.session_id, None)
+            oldest.close()
+            evicted.append(oldest.session_id)
+        return evicted
+
+    def _default_title(self, engine: str, account: str) -> str:
+        if engine:
+            if account and account != ea.DEFAULT:
+                return sanitize_pty_title(f"{engine} · {account}")
+            return sanitize_pty_title(engine)
+        return sanitize_pty_title(f"终端 {self._counter}")
+
+    def create_session(
+        self,
+        *,
+        title: str = "",
+        initial_cmd: str = "",
+        cwd: str | None = None,
+        cols: int = 100,
+        rows: int = 28,
+        engine: str = "",
+        account: str = ea.DEFAULT,
+        exit_id: str | None = None,
+        display_exit_id: str | None = None,
+        banner: str = "",
+    ) -> ManagedPtySession:
+        """创建并启动一个新的持久化 PTY 会话；满额时先清理已退出无附着会话。"""
+        if len(self._sessions) >= self.max_sessions:
+            self._evict_oldest_exited_detached()
+        if len(self._sessions) >= self.max_sessions:
+            raise PtyCapacityError(f"最多同时打开 {self.max_sessions} 个终端，请先关闭不需要的终端")
+
+        self._counter += 1
+        session_id = f"pty_{secrets.token_hex(6)}"
+        while session_id in self._sessions:
+            session_id = f"pty_{secrets.token_hex(6)}"
+
+        clean_title = sanitize_pty_title(title) or self._default_title(engine, account)
+        resolved_display_exit = str(display_exit_id or exit_id or "").strip()
+        if not resolved_display_exit and self.exit_router is not None:
+            resolved_display_exit = str(getattr(self.exit_router, "pty_exit_id", "") or "").strip()
+
+        holder: dict[str, ManagedPtySession] = {}
+
+        def _on_windows_output(chunk: bytes) -> None:
+            managed_ref = holder.get("managed")
+            if managed_ref is not None:
+                managed_ref.feed_output_bytes(chunk)
+
+        windows_pty = cli_platform.is_windows_platform()
+        factory = self._session_factory or InteractivePtySession
+        raw_session = factory(
+            exit_router=self.exit_router,
+            initial_cmd=initial_cmd,
+            cwd=cwd,
+            cols=cols,
+            rows=rows,
+            engine=engine,
+            account=account,
+            output_callback=_on_windows_output if windows_pty else None,
+            exit_id=exit_id,
+        )
+        managed = ManagedPtySession(
+            session_id=session_id,
+            session=raw_session,
+            title=clean_title,
+            cwd=str(getattr(raw_session, "cwd", "") or cwd or str(WORKSPACES_ROOT / "default")),
+            engine=engine,
+            account=account,
+            exit_id=resolved_display_exit,
+            cols=cols,
+            rows=rows,
+            scrollback_bytes=self.scrollback_bytes,
+            subscriber_queue_size=self.subscriber_queue_size,
+        )
+        holder["managed"] = managed
+        try:
+            raw_session.spawn()
+            managed.start()
+        except Exception:
+            managed.close()
+            raise
+        if banner:
+            managed.append_system_text(banner, broadcast=False)
+        self._sessions[session_id] = managed
+        return managed
+
+    def get(self, session_id: str) -> ManagedPtySession | None:
+        return self._sessions.get(session_id)
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        return [item.to_summary() for item in self._sessions.values()]
+
+    def rename_session(self, session_id: str, title: str) -> ManagedPtySession | None:
+        """修改指定会话标题；不存在返回 None，清洗后为空则抛出 ValueError。"""
+        managed = self._sessions.get(session_id)
+        if managed is None:
+            return None
+        cleaned = sanitize_pty_title(title)
+        if not cleaned:
+            raise ValueError("终端标题不能为空")
+        managed.title = cleaned
+        managed.last_active_at = time.time()
+        return managed
+
+    def close_session(self, session_id: str) -> ManagedPtySession | None:
+        """从池中移除并彻底销毁指定会话；不存在返回 None。"""
+        managed = self._sessions.pop(session_id, None)
+        if managed is None:
+            return None
+        managed.close()
+        return managed
+
+    def sweep_expired(self, now: float | None = None) -> list[str]:
+        """巡检并回收达到 detached_ttl 或 exited_ttl 的无附着会话。"""
+        current = time.time() if now is None else float(now)
+        removed: list[str] = []
+        for session_id, managed in list(self._sessions.items()):
+            if managed.attached_count > 0:
+                continue
+            if not managed.alive:
+                # 已退出且无连接：以两者较晚时刻作为倒计时起点。
+                idle_since = max(managed.exited_at or managed.created_at, managed.detached_at or managed.created_at)
+                if current - idle_since >= self.exited_ttl_seconds:
+                    self._sessions.pop(session_id, None)
+                    managed.close()
+                    removed.append(session_id)
+            else:
+                detached_since = managed.detached_at if managed.detached_at is not None else managed.created_at
+                if current - detached_since >= self.detached_ttl_seconds:
+                    self._sessions.pop(session_id, None)
+                    managed.close()
+                    removed.append(session_id)
+        return removed
+
+    async def _janitor_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.janitor_interval_seconds)
+            try:
+                self.sweep_expired()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.exception("持久化 PTY 会话池巡检异常")
+
+    def start_janitor(self) -> None:
+        """幂等启动后台定时回收巡检任务（默认每 60 秒一次）。"""
+        if self._janitor_task is not None and not self._janitor_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._janitor_task = loop.create_task(self._janitor_loop(), name="pty-pool-janitor")
+
+    async def stop_janitor(self) -> None:
+        """停止并等待后台巡检任务收尾。"""
+        task = self._janitor_task
+        self._janitor_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def close_all(self) -> int:
+        """停止巡检并销毁池内所有持久化 PTY 会话，供 lifespan 优雅停机调用。"""
+        await self.stop_janitor()
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        for managed in sessions:
+            try:
+                managed.close()
+            except Exception:
+                logging.exception("关闭持久化 PTY 会话失败: %s", managed.session_id)
+        return len(sessions)

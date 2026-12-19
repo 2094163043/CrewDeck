@@ -31,7 +31,7 @@ function checkStaticAndCss() {
   // 拉取本机防双转圈、非触控 16px 隔离、补齐缺失组件类
   assert.match(css, /\.pc-pull-btn\.is-busy::after[^{]*\{[^}]*display:\s*none/);
   assert.match(css, /@media\s*\(pointer:coarse\)\s*\{body input,[^}]*font-size:16px!important/);
-  for (const cls of ['.turn-input-receipt', '.msg-interrupted', '.branch-prose', '.mini-seg.is-radio-pill', '.diff-filter-row', '.usage-bill-details']) {
+  for (const cls of ['.turn-input-receipt', '.msg-interrupted', '.md-prose', '.mini-seg.is-radio-pill', '.diff-filter-row', '.usage-bill-details']) {
     assert.ok(css.includes(cls), 'app.css 缺少样式 ' + cls);
   }
   assert.equal((css.match(/\{/g) || []).length, (css.match(/\}/g) || []).length);
@@ -105,7 +105,7 @@ async function checkBootstrapPtyAndViews() {
   let apiCalls = [];
   const preloadPayload = { engines: [{ id: 'codex', name: 'Codex', logged_in: true }], threads: [], workspaces: [], exits: [] };
   const nodes = {};
-  const node = id => (nodes[id] ??= { hidden: true, style: {}, dataset: {}, innerHTML: '', scrollHeight: 0, scrollTop: 0, clientHeight: 0, classList: { toggle() {}, remove() {} }, querySelector: () => null, setAttribute() {}, addEventListener() {} });
+  const node = id => (nodes[id] ??= { hidden: true, style: {}, dataset: {}, innerHTML: '', scrollHeight: 0, scrollTop: 0, clientHeight: 0, classList: { toggle() {}, remove() {} }, querySelector: () => null, querySelectorAll: () => [], setAttribute() {}, addEventListener() {} });
   const env = {
     navigator: {}, location: { protocol: 'https:', host: 'local.test', hash: '' },
     localStorage: { getItem: () => null, setItem() {} },
@@ -140,9 +140,9 @@ async function checkBootstrapPtyAndViews() {
   assert.match(diffHtml, /class="clean-input diff-filter-inp" data-diff-filter/);
 
   // 分支助手回复支持 Markdown 渲染，用户消息转义 HTML
-  env.branchHistory({ messages: [{ id: 1, role: 'user', content: '<x>' }, { id: 2, role: 'assistant', content: '**加粗** `code`' }] });
+  env.branchHistory({thread: {id: 'branch', running: false}, messages: [{ id: 1, role: 'user', content: '<x>' }, { id: 2, role: 'assistant', content: '**加粗** `code`' }]});
   assert.match(nodes.branchLog.innerHTML, /&lt;x&gt;/);
-  assert.match(nodes.branchLog.innerHTML, /class="branch-prose md-prose"[\s\S]*<strong>加粗<\/strong>[\s\S]*<code class="inline-code">code<\/code>/);
+  assert.match(nodes.branchLog.innerHTML, /class="md-prose"[^>]*data-prose-idx="1"[\s\S]*<strong>加粗<\/strong>[\s\S]*<code class="inline-code">code<\/code>/);
 }
 
 (async () => {

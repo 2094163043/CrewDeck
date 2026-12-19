@@ -40,7 +40,7 @@ def default_user_data_dir() -> Path:
 
 
 def _use_user_data_dir() -> bool:
-    """桌面冻结或桌面平台使用独立用户目录；甲骨文生产仓保持原目录。"""
+    """桌面冻结或桌面平台使用独立用户目录；生产服务器保持原目录。"""
     return bool((os.environ.get("HUB_USER_DATA_DIR") or "").strip() or IS_FROZEN or sys.platform in {"win32", "darwin"})
 
 
@@ -63,6 +63,70 @@ HUB_SLOT = os.environ.get("HUB_SLOT", "single")
 HUB_INSTANCE_ID = os.environ.get("HUB_INSTANCE_ID") or f"{HUB_SLOT}-{os.getpid()}-{secrets.token_hex(4)}"
 HUB_RUNTIME_DIR = Path(os.environ.get("HUB_RUNTIME_DIR", DATA_DIR / "runtime"))
 DEFAULT_TIMEZONE_NAME = 'Asia/Shanghai'
+
+def _env_positive_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or '').strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if value > 0 else default
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or '').strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if value > 0 else default
+
+
+# CLI 常驻连接池统一策略：空闲回收默认 20 分钟，每槽跨引擎常驻进程上限默认 12。
+CLI_POOL_IDLE_SECONDS = _env_positive_float('HUB_CLI_POOL_IDLE_SECONDS', 1200.0)
+CLI_POOL_MAX_TOTAL = _env_positive_int('HUB_CLI_POOL_MAX_TOTAL', 12)
+
+
+def get_hub_slot() -> str:
+    """返回当前运行槽位：blue/green 为双槽蓝绿模式，其余一律视为单槽。"""
+    raw = os.environ.get("HUB_SLOT")
+    if raw is not None and raw.strip():
+        return raw.strip().lower()
+    return str(HUB_SLOT or "single").strip().lower() or "single"
+
+
+def get_runtime_profile() -> str:
+    """返回运行模式（local 或 vps），优先读 HUB_RUNTIME_PROFILE 显式配置。"""
+    explicit = (os.environ.get("HUB_RUNTIME_PROFILE") or "").strip().lower()
+    if explicit in ("local", "vps"):
+        return explicit
+    # 未显式配置时，桌面冻结端、桌面平台或桌面外壳环境视为本机 local 模式。
+    if IS_FROZEN or sys.platform in ("win32", "darwin"):
+        return "local"
+    if (os.environ.get("HUB_DESKTOP_SHELL") or "").strip() == "1":
+        return "local"
+    return "vps"
+
+
+def get_runtime_capabilities(profile: str | None = None) -> dict[str, Any]:
+    """返回前端与路由共用的统一能力位；未知模式按 vps 保守处理。"""
+    normalized = str(profile if profile is not None else get_runtime_profile()).strip().lower()
+    if normalized not in ("local", "vps"):
+        normalized = "vps"
+    is_local = normalized == "local"
+    return {
+        "profile": normalized,
+        "show_exits": not is_local,
+        "show_pc_bridge": not is_local,
+        "show_admin_panel": not is_local,
+        "local_fs_picker": is_local,
+        "local_preview_annotate": is_local,
+        "allow_local_no_auth": is_local,
+    }
 
 
 def get_timezone_name() -> str:
@@ -137,67 +201,18 @@ def ensure_workspace(path: Path) -> None:
                 shutil.copy2(source, path / 'AGENTS.md')
 
 
-DEFAULT_RUNNER_USER = "crewdeck"
-
-
-def get_runner_user_name() -> str:
-    """返回服务器模式下运行引擎 CLI 的系统用户名；HUB_RUN_AS_USER 显式置空表示不切换用户。"""
-    raw = os.environ.get("HUB_RUN_AS_USER")
-    return DEFAULT_RUNNER_USER if raw is None else raw.strip()
-
-
-def get_runner_pw():
-    """返回运行用户的 passwd 记录；未配置、平台不支持或系统中不存在该用户时返回 None。"""
-    name = get_runner_user_name()
-    if pwd is None or not name:
-        return None
-    try:
-        return pwd.getpwnam(name)
-    except KeyError:
-        return None
-
-
-def alt_brand_env_key(key: str) -> str:
-    """返回 CrewDeck / TailAI 双品牌环境变量名的另一写法。"""
-    if key.startswith("TAILAI_"):
-        return "CREWDECK_" + key[7:]
-    if key.startswith("CREWDECK_"):
-        return "TAILAI_" + key[9:]
-    return ""
-
-
-def get_env(key: str, default: str = "") -> str:
-    """读取环境变量，新品牌名优先并兼容旧品牌名。"""
-    alt = alt_brand_env_key(key)
-    value = os.environ.get(key)
-    if value is None and alt:
-        value = os.environ.get(alt)
-    return default if value is None else value
-
-
-def set_dual_env(env: dict[str, Any], key: str, value: Any) -> None:
-    """同时写入新旧品牌环境变量，保证跨版本子进程与 CLI 配置兼容。"""
-    env[key] = str(value)
-    alt = alt_brand_env_key(key)
-    if alt:
-        env[alt] = str(value)
-
-
-def ensure_dual_env(env: dict[str, Any]) -> dict[str, Any]:
-    """为环境中的品牌变量补齐另一写法，不覆盖已显式设置的值。"""
-    for key in tuple(env):
-        alt = alt_brand_env_key(str(key))
-        if alt and alt not in env:
-            env[alt] = env[key]
-    return env
-
-
 def is_desktop_local_mode() -> bool:
     """判断 CLI 是否应读取当前系统真实用户目录。"""
     if IS_FROZEN or sys.platform in {"win32", "darwin"}:
         return True
     if sys.platform == "linux" and _use_user_data_dir():
-        return get_runner_pw() is None
+        try:
+            if pwd is not None:
+                pwd.getpwnam("crewdeck")
+                return False
+        except KeyError:
+            return True
+        return pwd is None
     return False
 
 
@@ -236,34 +251,119 @@ LOOPBACK_NETWORKS = (
     ipaddress.ip_network("::1/128"),
 )
 
-DEFAULT_EXITS: dict[str, dict[str, Any]] = {
-    "auto": {
-        "id": "auto",
-        "name": "智能分流",
-        "short_name": "智能分流",
-        "mode": "auto",
-        "upstream_host": "",
-        "upstream_port": 0,
-        "fail_closed": True,
-        "expected_hint": "按引擎与渠道配置选择出口；未配置代理时直连",
-        "description": "默认使用本机直连，可在设置中添加自定义 SOCKS5 或 HTTP 出口。",
-    },
-    "direct": {
-        "id": "direct",
-        "name": "本机直连",
-        "short_name": "直连",
-        "mode": "direct",
-        "upstream_host": "",
-        "upstream_port": 0,
-        "fail_closed": False,
-        "expected_hint": "当前服务器公网出口",
-        "description": "不经代理，直接使用当前服务器的网络出口。",
-    },
-}
+def _env_text(name: str, default: str) -> str:
+    """优先读取环境变量文本，未配置或空串时使用中性默认文案。"""
+    raw = os.environ.get(name)
+    if raw is not None and raw.strip():
+        return raw.strip()
+    return default
 
-# 默认直连出口与自定义出口允许的模式。
+
+def _build_default_exit_spec(
+    exit_id: str,
+    *,
+    name: str,
+    short_name: str,
+    mode: str,
+    upstream_host: str,
+    upstream_port: int,
+    fail_closed: bool,
+    expected_hint: str,
+    description: str,
+) -> dict[str, Any]:
+    """构造单条内置出口配置，名称与文案优先通过 HUB_EXIT_<ID>_* 环境变量注入。"""
+    prefix = f"HUB_EXIT_{exit_id.upper()}_"
+    return {
+        "id": exit_id,
+        "name": _env_text(prefix + "NAME", name),
+        "short_name": _env_text(prefix + "SHORT_NAME", short_name),
+        "mode": mode,
+        "upstream_host": upstream_host,
+        "upstream_port": upstream_port,
+        "fail_closed": fail_closed,
+        "expected_hint": _env_text(prefix + "EXPECTED_HINT", expected_hint),
+        "description": _env_text(prefix + "DESCRIPTION", description),
+    }
+
+
+def _build_default_exits() -> dict[str, dict[str, Any]]:
+    """构建内置默认出口表；保留兼容 ID，默认文案使用通用中性占位。"""
+    return {
+        "auto": _build_default_exit_spec(
+            "auto",
+            name="智能分流",
+            short_name="智能分流",
+            mode="auto",
+            upstream_host="",
+            upstream_port=0,
+            fail_closed=True,
+            expected_hint="按引擎与渠道自动选择出口",
+            description="根据引擎及官方渠道配置自动选择可用出口，未指定时使用默认直连出口。",
+        ),
+        "residential": _build_default_exit_spec(
+            "residential",
+            name="专用住宅出口",
+            short_name="住宅出口",
+            mode="socks5",
+            upstream_host="127.0.0.1",
+            upstream_port=1080,
+            fail_closed=True,
+            expected_hint="专用住宅代理出口",
+            description="通过本机隧道转发的专用住宅出口，隧道不可用时阻断连接。",
+        ),
+        "proxy_a": _build_default_exit_spec(
+            "proxy_a",
+            name="代理出口一",
+            short_name="代理一",
+            mode="socks5",
+            upstream_host="127.0.0.1",
+            upstream_port=39086,
+            fail_closed=True,
+            expected_hint="备用代理出口（通道一）",
+            description="经本机代理隧道转发的备用出口，隧道异常时自动阻断连接。",
+        ),
+        "proxy_b": _build_default_exit_spec(
+            "proxy_b",
+            name="代理出口二",
+            short_name="代理二",
+            mode="socks5",
+            upstream_host="127.0.0.1",
+            upstream_port=39088,
+            fail_closed=True,
+            expected_hint="备用代理出口（通道二）",
+            description="经本机代理隧道转发的备用出口，隧道异常时自动阻断连接。",
+        ),
+        "proxy_c": _build_default_exit_spec(
+            "proxy_c",
+            name="独立代理出口",
+            short_name="独立出口",
+            mode="socks5",
+            upstream_host="127.0.0.1",
+            upstream_port=39087,
+            fail_closed=True,
+            expected_hint="独立反向隧道出口",
+            description="独立反向隧道出口，包含防裸连阻断保护。",
+        ),
+        "direct": _build_default_exit_spec(
+            "direct",
+            name="默认直连出口",
+            short_name="默认直出",
+            mode="direct",
+            upstream_host="",
+            upstream_port=0,
+            fail_closed=False,
+            expected_hint="默认直连出口",
+            description="未指定专用出口的请求默认由本机直连出口发出。",
+        ),
+    }
+
+
+DEFAULT_EXITS: dict[str, dict[str, Any]] = _build_default_exits()
+
+# 默认直连出口 ID 与自定义出口允许的模式；保持既有 direct 兼容键名。
 DEFAULT_DIRECT_EXIT_ID = "direct"
 CUSTOM_EXIT_MODES = ("direct", "socks5", "http")
+# 管理工作台地址不再内置现网域名，默认留空，需通过 HUB_ADMIN_PANEL_URL 或数据库显式配置。
 DEFAULT_ADMIN_PANEL_URL = (os.environ.get("HUB_ADMIN_PANEL_URL") or "").strip()
 _EXIT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _WORKSPACE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
@@ -353,7 +453,8 @@ def _parse_upstream_proxy(url: str) -> dict[str, Any]:
 
 def merge_exits(db_exits: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """按「内置默认 -> 环境变量 -> 数据库」顺序合并出口表，支持覆盖与新增。"""
-    merged: dict[str, dict[str, Any]] = {key: dict(spec) for key, spec in DEFAULT_EXITS.items()}
+    defaults = _build_default_exits()
+    merged: dict[str, dict[str, Any]] = {key: dict(spec) for key, spec in defaults.items()}
     raw_json = (os.environ.get("HUB_EXITS_JSON") or "").strip()
     if raw_json:
         try:
@@ -365,7 +466,7 @@ def merge_exits(db_exits: dict[str, Any] | None = None) -> dict[str, dict[str, A
         for exit_id, spec in env_exits.items():
             if not isinstance(spec, dict):
                 raise ValueError(f"HUB_EXITS_JSON 中出口 {exit_id} 的配置必须是 JSON 对象")
-            base = dict(DEFAULT_EXITS.get(str(exit_id)) or {})
+            base = dict(defaults.get(str(exit_id)) or {})
             base.update(spec)
             merged[str(exit_id)] = normalize_custom_exit(str(exit_id), base)
     upstream = (os.environ.get("HUB_UPSTREAM_PROXY") or "").strip()
@@ -375,7 +476,7 @@ def merge_exits(db_exits: dict[str, Any] | None = None) -> dict[str, dict[str, A
         eid = str(exit_id or "").strip()
         if not isinstance(raw, dict):
             raise ValueError(f"数据库出口 {eid or '(空)'} 的配置必须是对象")
-        default_spec = DEFAULT_EXITS.get(eid) or {}
+        default_spec = defaults.get(eid) or {}
         if raw.get("deleted"):
             # auto 与默认直连出口不可隐藏，其余条目按删除标记下线。
             if eid == "auto" or default_spec.get("mode") == "direct":
@@ -409,35 +510,49 @@ _ENGINE_UI_CAPABILITY_DEFAULTS: dict[str, Any] = {
     "checkin_supported": False,
     "strip_depth_suffix": False,
     "quota_family_mode": "",
+    # 输入框配额胶囊的保守默认值：新引擎未声明前不展示配额、不推断远端余额。
+    "composer_quota_supported": False,
+    "quota_display_mode": "none",
+    "quota_model_group_mode": "none",
+    "supports_remote_balance": False,
 }
 
 ENGINE_SPECS: dict[str, dict[str, Any]] = {
     "droid": {
         "id": "droid", "name": "Factory Droid", "vendor": "Factory",
         "display_label": "Factory Droid", "short_label": "Droid",
+        "turn_adapter": "droid-acp", "slash_fallback_one_shot": True,
         "binary": "",
         "default_exit": "direct", "login_cmd": "droid", "login_hint": "打开终端登录 Factory Droid",
         "preset_models": [{"id": "", "label": "跟随 Droid 默认模型"}],
         "efforts": ["", "off", "low", "medium", "high", "xhigh", "max"],
         "rebind": {"enabled": True, "allow_default": True},
+        "ui_capabilities": {
+            "composer_quota_supported": True, "quota_display_mode": "windows",
+            "quota_model_group_mode": "none", "supports_remote_balance": True,
+        },
         "usage_tui": {"cmd": "timeout 15 {binary} doctor --checks auth --timeout 5000", "slash": ""},
     },
     "agy": {
         "id": "agy",
-        "name": "AGY (Gemini)",
-        "display_label": "AGY (Gemini)", "short_label": "Gemini",
+        "name": "Antigravity",
+        "display_label": "Antigravity", "short_label": "Antigravity",
         "runtime_adapter": "agy-acp", "slash_fallback_one_shot": True,
-        "ui_capabilities": {"strip_depth_suffix": True, "quota_family_mode": "agy_split"},
+        "ui_capabilities": {
+            "strip_depth_suffix": True, "quota_family_mode": "agy_split",
+            "composer_quota_supported": True, "quota_display_mode": "windows",
+            "quota_model_group_mode": "agy_family", "supports_remote_balance": False,
+        },
         "vendor": "Google Antigravity CLI",
         "binary": "",
         "default_exit": "direct",
         "login_cmd": "agy",
-        "login_hint": "点击打开内置终端，AGY 会输出 Google 授权链接，打开完成登录即可。",
+        "login_hint": "点击打开内置终端，Antigravity 会输出 Google 授权链接，打开完成登录即可。",
         "preset_models": [
-            {"id": "", "label": "AGY 默认模型", "tag": "自动"},
+            {"id": "", "label": "Antigravity 默认模型", "tag": "自动"},
             {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "tag": "旗舰"},
             {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "tag": "极速"},
-            {"id": "claude-sonnet-4-6", "label": "AGY / Claude Sonnet 4.6", "tag": "混合"},
+            {"id": "claude-sonnet-4-6", "label": "Antigravity / Claude Sonnet 4.6", "tag": "混合"},
         ],
         # 与上游 ACP thought_level 实报可选值对齐，不提供上游不支持的 max 档。
         "efforts": ["", "low", "medium", "high", "xhigh"],
@@ -449,6 +564,10 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "name": "Codex",
         "display_label": "Codex", "short_label": "Codex",
         "runtime_adapter": "app-server",
+        "ui_capabilities": {
+            "composer_quota_supported": True, "quota_display_mode": "windows",
+            "quota_model_group_mode": "none", "supports_remote_balance": True,
+        },
         "vendor": "OpenAI Codex CLI",
         "binary": "",
         "default_exit": "direct",
@@ -471,10 +590,14 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "id": "claude",
         "name": "Claude Code",
         "display_label": "Claude", "short_label": "Claude",
-        "ui_capabilities": {"quota_family_mode": "claude_opus"},
+        "ui_capabilities": {
+            "quota_family_mode": "claude_opus",
+            "composer_quota_supported": True, "quota_display_mode": "windows",
+            "quota_model_group_mode": "none", "supports_remote_balance": True,
+        },
         "vendor": "Anthropic Claude CLI",
         "binary": "",
-        "default_exit": "direct",
+        "default_exit": "residential",
         "login_cmd": "claude auth login",
         "login_hint": "点击打开内置终端执行 claude auth login，打开输出的 Anthropic 授权链接完成绑定。",
         "preset_models": [
@@ -494,6 +617,10 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "name": "Kimi Code",
         "display_label": "Kimi Code", "short_label": "Kimi",
         "turn_adapter": "kimi-acp", "slash_fallback_one_shot": True,
+        "ui_capabilities": {
+            "composer_quota_supported": True, "quota_display_mode": "windows",
+            "quota_model_group_mode": "none", "supports_remote_balance": False,
+        },
         "vendor": "Moonshot Kimi Code CLI",
         "binary": "",
         "default_exit": "direct",
@@ -518,6 +645,10 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "default_exit": "direct",
         "login_cmd": "",
         "auth_mode": "glm_key",
+        "ui_capabilities": {
+            "composer_quota_supported": True, "quota_display_mode": "windows",
+            "quota_model_group_mode": "none", "supports_remote_balance": False,
+        },
         "login_hint": "填写智谱 Coding Plan 专属 API Key（支持国内 bigmodel.cn 与国际 z.ai），独立环境驱动不影响官方 Claude 账号，自动展示 5h/周限额百分比。",
         "preset_models": [
             {"id": "", "label": "GLM Coding 默认主力", "tag": "自动"},
@@ -534,7 +665,12 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "id": "workbuddy",
         "name": "WorkBuddy 国内",
         "display_label": "WorkBuddy 国内", "short_label": "WB国内",
-        "ui_capabilities": {"workbuddy_family": True, "checkin_supported": True},
+        "ui_capabilities": {
+            "workbuddy_family": True, "checkin_supported": True,
+            "composer_quota_supported": True, "quota_display_mode": "credits",
+            "quota_model_group_mode": "none", "supports_remote_balance": False,
+        },
+        "turn_adapter": "workbuddy-acp", "slash_fallback_one_shot": True,
         "vendor": "腾讯 WorkBuddy CLI（中国站）",
         "site": "China",
         "binary": "",
@@ -554,11 +690,16 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "id": "workbuddy_intl",
         "name": "WorkBuddy 国际",
         "display_label": "WorkBuddy 国际", "short_label": "WB国际",
-        "ui_capabilities": {"workbuddy_family": True, "is_workbuddy_intl": True},
+        "ui_capabilities": {
+            "workbuddy_family": True, "is_workbuddy_intl": True,
+            "composer_quota_supported": True, "quota_display_mode": "credits",
+            "quota_model_group_mode": "none", "supports_remote_balance": False,
+        },
+        "turn_adapter": "workbuddy-acp", "slash_fallback_one_shot": True,
         "vendor": "腾讯 WorkBuddy CLI（国际站）",
         "site": "International",
         "binary": "",
-        "default_exit": "direct",
+        "default_exit": "proxy_a",
         "login_cmd": "workbuddy",
         "login_hint": _WORKBUDDY_INTL_LOGIN_HINT,
         "login_hints": {
@@ -573,6 +714,10 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "id": "muse",
         "name": "Meta Muse",
         "display_label": "Meta Muse", "short_label": "Muse",
+        "ui_capabilities": {
+            "composer_quota_supported": True, "quota_display_mode": "windows",
+            "quota_model_group_mode": "none", "supports_remote_balance": True,
+        },
         "vendor": "Meta Muse Code CLI (Muse Spark)",
         "binary": "",
         "default_exit": "direct",
@@ -595,10 +740,15 @@ ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "name": "DeepSeek Harness",
         "display_label": "DeepSeek", "short_label": "DS",
         "runtime_adapter": "dsh-acp", "slash_fallback_one_shot": True,
+        # 官方 Harness 没有订阅窗口；绑定渠道时可展示远端余额。
+        "ui_capabilities": {
+            "composer_quota_supported": True, "quota_display_mode": "remote_balance",
+            "quota_model_group_mode": "none", "supports_remote_balance": True,
+        },
         "vendor": "DeepSeek Harness CLI (dsh)",
         "binary": "",
         "default_exit": "direct",
-        "login_cmd": "dsh-auth",
+        "login_cmd": "/opt/crewdeck/bin/dsh-auth",
         "login_hint": "点击打开内置终端配置 DeepSeek API Key（写入 ~/.dsh/.credentials.yaml，权限 0600），配置完成后立即生效。",
         "preset_models": [
             {"id": "", "label": "DeepSeek 默认模型", "tag": "自动"},
@@ -626,6 +776,10 @@ for _id, _name, _cmd, _hint in (
         preset_models=[dict(id='', label='原生默认模型', tag='可自定义')],
         efforts=['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] + (['adaptive', 'ultra'] if _id == 'openclaw' else []),
         rebind={'enabled': True, 'allow_default': True},
+        ui_capabilities=({
+            'composer_quota_supported': True, 'quota_display_mode': 'remote_balance',
+            'quota_model_group_mode': 'none', 'supports_remote_balance': True,
+        } if _id == 'pi' else {}),
         usage_tui={'cmd': '{login_cmd}', 'slash': ''})
 
 for _engine_id, _spec in ENGINE_SPECS.items():
@@ -646,7 +800,10 @@ def get_engine_ui_meta() -> dict[str, dict[str, Any]]:
         engine: {
             'display_label': spec['display_label'],
             'short_label': spec['short_label'],
-            **{key: spec['ui_capabilities'][key] for key in _ENGINE_UI_CAPABILITY_DEFAULTS},
+            **{
+                key: spec.get('ui_capabilities', {}).get(key, default_value)
+                for key, default_value in _ENGINE_UI_CAPABILITY_DEFAULTS.items()
+            },
         }
         for engine, spec in ENGINE_SPECS.items()
     }
@@ -660,20 +817,60 @@ for _spec in ENGINE_SPECS.values():
             _preset['efforts'] = ['', 'low', 'medium']
 
 
-DEFAULT_WORKSPACES: list[dict[str, str]] = [
-    {
-        "id": "default",
-        "name": "默认远程 AI 空间",
-        "path": str(WORKSPACES_ROOT / "default"),
-        "description": "日常对话、代码草稿与临时任务目录",
-    },
-    {
-        "id": "projects",
-        "name": "项目工作区",
-        "path": str(WORKSPACES_ROOT / "projects"),
-        "description": "按需创建的项目目录，可配置独立工作区规则",
-    },
-]
+def _build_default_workspace_spec(
+    workspace_id: str,
+    *,
+    name: str,
+    default_path: Path,
+    description: str,
+) -> dict[str, str]:
+    """构造单个内置工作区，名称/描述/路径优先通过 HUB_WORKSPACE_<ID>_* 环境变量注入。"""
+    prefix = f"HUB_WORKSPACE_{workspace_id.upper()}_"
+    return {
+        "id": workspace_id,
+        "name": _env_text(prefix + "NAME", name),
+        "path": _env_text(prefix + "PATH", str(default_path)),
+        "description": _env_text(prefix + "DESCRIPTION", description),
+    }
+
+
+def _build_default_workspaces() -> list[dict[str, str]]:
+    """构建内置默认工作区列表，默认使用中性占位文案与相对运行目录。"""
+    return [
+        _build_default_workspace_spec(
+            "default",
+            name="默认工作区",
+            default_path=WORKSPACES_ROOT / "default",
+            description="日常对话、代码草稿与临时任务目录",
+        ),
+        _build_default_workspace_spec(
+            "thesis",
+            name="文档工作区",
+            default_path=WORKSPACES_ROOT / "thesis",
+            description="可选的文档协作与同步工作区",
+        ),
+        _build_default_workspace_spec(
+            "ops",
+            name="运维工作区",
+            default_path=WORKSPACES_ROOT / "ops",
+            description="基础设施与运维脚本目录",
+        ),
+        _build_default_workspace_spec(
+            "admin_panel",
+            name="管理面板工作区",
+            default_path=WORKSPACES_ROOT / "admin_panel",
+            description="可选的管理面板代码目录",
+        ),
+        _build_default_workspace_spec(
+            "schematic",
+            name="审查工作区",
+            default_path=WORKSPACES_ROOT / "schematic",
+            description="可选的审查工具工作区目录",
+        ),
+    ]
+
+
+DEFAULT_WORKSPACES: list[dict[str, str]] = _build_default_workspaces()
 
 
 def _normalize_workspace(raw: Any) -> dict[str, Any]:
@@ -698,7 +895,7 @@ def _normalize_workspace(raw: Any) -> dict[str, Any]:
 
 def merge_workspaces(db_workspaces: list[Any] | None = None) -> list[dict[str, Any]]:
     """按「内置默认 -> 环境变量 HUB_WORKSPACES_JSON -> 数据库」顺序合并工作区列表。"""
-    items: list[dict[str, Any]] = [dict(row) for row in DEFAULT_WORKSPACES]
+    items: list[dict[str, Any]] = [dict(row) for row in _build_default_workspaces()]
 
     def merge_by_id(normalized: dict[str, Any]) -> None:
         index = next((i for i, item in enumerate(items) if item.get("id") == normalized["id"]), None)
@@ -748,7 +945,7 @@ def merge_workspaces(db_workspaces: list[Any] | None = None) -> list[dict[str, A
                         continue
                     if key not in items[index] or items[index][key] in (None, ""):
                         items[index][key] = value
-    # 硕士论文工作区默认锁定独立规则；显式 rule_lock=False 仍可覆盖。
+    # 文档工作区默认锁定独立规则；显式 rule_lock=False 仍可覆盖。
     for item in items:
         if item.get("id") == "thesis":
             item["rule_lock"] = bool(item.get("rule_lock", True))
@@ -757,44 +954,44 @@ def merge_workspaces(db_workspaces: list[Any] | None = None) -> list[dict[str, A
 
 WORKBUDDY_ENGINES: tuple[str, ...] = ("workbuddy", "workbuddy_intl")
 WORKBUDDY_MAX_ACCOUNTS_PER_IP: int = 5
-# 自动分流池默认只排除 auto；用户可在设置中为账号显式绑定自定义出口。
-WORKBUDDY_POOL_EXCLUDED_EXITS: frozenset[str] = frozenset({"auto"})
+# 默认自动分流池排除 auto 与家宽（保护 Claude 专用家宽 IP），仅使用服务器及用户自建出口。
+WORKBUDDY_POOL_EXCLUDED_EXITS: frozenset[str] = frozenset({"auto", "residential"})
 WORKBUDDY_SITE_EXIT_ORDER: dict[str, tuple[str, ...]] = {
-    "China": ("direct",),
-    "International": ("direct",),
+    "China": ("direct", "proxy_c", "proxy_a", "proxy_b"),
+    "International": ("proxy_a", "proxy_b", "proxy_c", "direct"),
 }
 
 # 账号固定出口策略：容量按引擎独立计算，仅国内/国际 WorkBuddy 共享底层计数组。
 # enabled 只控制存量账号的自动/懒分配；allow_bind 始终允许人工显式绑定，不强制改写历史账号。
-_DEFAULT_ACCOUNT_EXIT_POOL_ORDER = ("direct",)
+_DEFAULT_ACCOUNT_EXIT_POOL_ORDER = ("direct", "proxy_c", "proxy_a", "proxy_b")
 ACCOUNT_EXIT_POLICIES: dict[str, dict[str, Any]] = {
     "workbuddy": {
         "enabled": True, "allow_bind": True, "capacity": WORKBUDDY_MAX_ACCOUNTS_PER_IP,
         "group": "workbuddy", "site_aware": True,
-        "pool_order": WORKBUDDY_SITE_EXIT_ORDER, "exclude": ("auto",),
+        "pool_order": WORKBUDDY_SITE_EXIT_ORDER, "exclude": ("auto", "residential"),
     },
     "workbuddy_intl": {
         "enabled": True, "allow_bind": True, "capacity": WORKBUDDY_MAX_ACCOUNTS_PER_IP,
         "group": "workbuddy", "site_aware": True,
-        "pool_order": WORKBUDDY_SITE_EXIT_ORDER, "exclude": ("auto",),
+        "pool_order": WORKBUDDY_SITE_EXIT_ORDER, "exclude": ("auto", "residential"),
     },
     "codex": {
         "enabled": False, "allow_bind": True, "capacity": 3, "group": "codex",
-        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto",),
+        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto", "residential"),
     },
     "claude": {
         "enabled": False, "allow_bind": True, "capacity": 3, "group": "claude",
-        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto",),
+        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto", "residential"),
     },
     "agy": {
         "enabled": False, "allow_bind": True, "capacity": 3, "group": "agy",
-        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto",),
+        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto", "residential"),
     },
 }
 for _exit_engine in ("kimi", "droid", "muse", "glm", "pi", "openclaw", "deepseek"):
     ACCOUNT_EXIT_POLICIES[_exit_engine] = {
         "enabled": False, "allow_bind": True, "capacity": 4, "group": _exit_engine,
-        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto",),
+        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto", "residential"),
     }
 
 
@@ -806,7 +1003,7 @@ def get_account_exit_policy(engine: str | None) -> dict[str, Any]:
         return configured
     return {
         "enabled": False, "allow_bind": True, "capacity": 4, "group": eid,
-        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto",),
+        "site_aware": False, "pool_order": _DEFAULT_ACCOUNT_EXIT_POOL_ORDER, "exclude": ("auto", "residential"),
     }
 
 
@@ -860,14 +1057,14 @@ def resolve_effective_exit_id(
         configured = concrete(custom_default_exit)
         if configured:
             return configured
-        return direct_exit
+        return "proxy_a" if eng == "custom_openai_official" and "proxy_a" in table else direct_exit
     spec = ENGINE_SPECS.get(eng) or {}
     picked = concrete(str(spec.get("default_exit") or ""))
     return picked or direct_exit
 
 
 def get_admin_panel_url(db=None) -> str:
-    """解析管理工作台地址：数据库 -> 环境变量 -> 空值（隐藏入口）。"""
+    """解析管理工作台地址：数据库 -> 环境变量 -> 空串，空串表示隐藏入口。"""
     value: str | None = None
     if db is not None:
         config = db.get_setting("workbench_customization", None)

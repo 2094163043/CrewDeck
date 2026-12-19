@@ -1,0 +1,323 @@
+"""用量分析窗口数值剪枝与列表水位聚合回归测试。"""
+from __future__ import annotations
+
+import datetime
+import sqlite3
+import time
+
+import pytest
+
+from modules import db as db_module
+from modules.db import HubDatabase
+
+
+@pytest.fixture(autouse=True)
+def _clear_process_caches():
+    db_module._API_STEPS_CORRECTION_CACHE.clear()
+    db_module._LEGACY_SUBAGENT_USAGE_CACHE.clear()
+    yield
+    db_module._API_STEPS_CORRECTION_CACHE.clear()
+    db_module._LEGACY_SUBAGENT_USAGE_CACHE.clear()
+
+
+def _ts_at(tz, day, hour=12, minute=0, second=0, microsecond=0) -> float:
+    return datetime.datetime(
+        day.year, day.month, day.day, hour, minute, second, microsecond, tzinfo=tz
+    ).timestamp()
+
+
+def _insert_message(db: HubDatabase, thread_id: str, *, created_at: float,
+                    engine: str = 'codex', model: str = 'gpt-5',
+                    input_tokens: int = 100, output_tokens: int = 20,
+                    account_id: str = 'acct-opt') -> None:
+    stage = (
+        '{"account_id":"%s","billing_provider_id":"prov-opt","billing_model":"%s"}'
+        % (account_id, model)
+    )
+    with sqlite3.connect(str(db.db_path), timeout=10) as conn:
+        conn.execute(
+            "INSERT INTO messages(thread_id, role, engine, model, content, status, "
+            "input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, "
+            "stage_metrics_json, created_at) "
+            "VALUES (?, 'assistant', ?, ?, 'ok', 'done', ?, 10, ?, 5, 0.01, ?, ?)",
+            (thread_id, engine, model, input_tokens, output_tokens, stage, created_at),
+        )
+        conn.commit()
+
+
+def _insert_run(db: HubDatabase, run_id: str, thread_id: str, *, created_at: float,
+                engine: str = 'codex', model: str = 'gpt-5',
+                input_tokens: int = 200, output_tokens: int = 40,
+                account_id: str = 'acct-opt') -> None:
+    stage = (
+        '{"account_id":"%s","billing_provider_id":"prov-opt","billing_model":"%s"}'
+        % (account_id, model)
+    )
+    with sqlite3.connect(str(db.db_path), timeout=10) as conn:
+        conn.execute(
+            "INSERT INTO subagent_runs(id, thread_id, message_id, harness, model, status, task, "
+            "input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, "
+            "stage_metrics_json, created_at, updated_at, finished_at) "
+            "VALUES (?, ?, 0, ?, ?, 'done', 'opt-run', ?, 20, ?, 10, 0.02, ?, ?, ?, ?)",
+            (run_id, thread_id, engine, model, input_tokens, output_tokens, stage,
+             created_at, created_at + 1, created_at + 1),
+        )
+        conn.commit()
+
+
+def _seed_mixed_history(db: HubDatabase, tz) -> tuple[str, dict[int, list[float]]]:
+    """构造跨越 1/7/30 天窗口与东八区午夜边界的混合历史记录。"""
+    thread_id = db.create_thread('窗口剪枝测试')['id']
+    today = datetime.datetime.now(tz).date()
+    offsets = {
+        0: [_ts_at(tz, today, 0, 0, 0), _ts_at(tz, today, 23, 59, 59)],
+        1: [_ts_at(tz, today - datetime.timedelta(days=1), 23, 59, 59, 999000)],
+        6: [_ts_at(tz, today - datetime.timedelta(days=6), 0, 0, 0)],
+        7: [_ts_at(tz, today - datetime.timedelta(days=7), 23, 59, 59, 999000)],
+        29: [_ts_at(tz, today - datetime.timedelta(days=29), 0, 0, 0)],
+        30: [_ts_at(tz, today - datetime.timedelta(days=30), 23, 59, 59, 999000)],
+        45: [_ts_at(tz, today - datetime.timedelta(days=45), 12, 0, 0)],
+    }
+    seq = 0
+    for offset, timestamps in offsets.items():
+        for idx, created_at in enumerate(timestamps):
+            seq += 1
+            _insert_message(
+                db, thread_id, created_at=created_at,
+                engine='codex' if seq % 2 else 'agy',
+                model='gpt-5' if seq % 2 else 'gemini-2.5-pro',
+                input_tokens=100 + seq, output_tokens=20 + idx,
+                account_id=f'acct-{seq % 3}',
+            )
+            _insert_run(
+                db, f'run-opt-{seq}', thread_id, created_at=created_at,
+                engine='codex' if seq % 2 else 'agy',
+                model='gpt-5' if seq % 2 else 'gemini-2.5-pro',
+                input_tokens=200 + seq, output_tokens=40 + idx,
+                account_id=f'acct-{seq % 3}',
+            )
+    return thread_id, offsets
+
+
+def _legacy_daily_by_account(db: HubDatabase, days: int) -> list[list[dict]]:
+    """按优化前的全历史 fromtimestamp/strftime 口径生成每日账号聚合基准。"""
+    tz = db_module._app_tz()
+    today = datetime.datetime.now(tz).date()
+    start_dt = (datetime.datetime(today.year, today.month, today.day, tzinfo=tz)
+                - datetime.timedelta(days=days - 1))
+    date_keys = [
+        (start_dt + datetime.timedelta(days=i)).strftime('%Y-%m-%d')
+        for i in range(days)
+    ]
+    records_by_date = {
+        key: {'msg_records': {}, 'run_records': {}}
+        for key in date_keys
+    }
+    state = db._account_usage_state
+    for record_kind in ('msg_records', 'run_records'):
+        for row_id, rec in state[record_kind].items():
+            try:
+                date_key = datetime.datetime.fromtimestamp(
+                    float(rec['created_at']), tz).strftime('%Y-%m-%d')
+            except (TypeError, ValueError, OSError, OverflowError):
+                continue
+            records = records_by_date.get(date_key)
+            if records is not None:
+                records[record_kind][row_id] = rec
+    return [
+        db._aggregate_account_usage(records_by_date[key], cutoff=None)
+        for key in date_keys
+    ]
+
+
+def test_usage_analytics_window_parity_across_midnight_boundaries(tmp_path):
+    """1/7/30 天窗口输出与全量日期格式化口径逐字段一致，边界严格贴合东八区午夜。"""
+    db = HubDatabase(tmp_path / 'parity.db')
+    try:
+        tz = db_module._app_tz()
+        _thread_id, offsets = _seed_mixed_history(db, tz)
+        for days in (1, 7, 30):
+            result = db.query_usage_analytics(days)
+            assert result['days'] == days
+            assert len(result['daily']) == days
+            legacy = _legacy_daily_by_account(db, days)
+            for daily, expected_by_account in zip(result['daily'], legacy):
+                assert daily['by_account'] == expected_by_account
+
+            # 顶层与每日总计口径一致，且窗口外记录不进入汇总。
+            today = datetime.datetime.now(tz).date()
+            start_ts = _ts_at(tz, today - datetime.timedelta(days=days - 1), 0, 0, 0)
+            end_ts = _ts_at(tz, today + datetime.timedelta(days=1), 0, 0, 0)
+            in_window = sum(
+                1
+                for timestamps in offsets.values()
+                for ts in timestamps
+                if start_ts <= ts < end_ts
+            ) * 2  # 每个时间戳同时写入一条消息与一条子代理记录
+            assert result['totals']['turns'] == in_window
+            assert sum(day['turns'] for day in result['daily']) == in_window
+
+        # 东八区午夜边界：昨天 23:59:59.999 只属于昨天，今天 00:00:00 只属于今天。
+        one_day = db.query_usage_analytics(1)
+        assert one_day['daily'][-1]['turns'] == len(offsets[0]) * 2
+        seven_day = db.query_usage_analytics(7)
+        assert seven_day['daily'][-1]['turns'] == len(offsets[0]) * 2
+        assert seven_day['daily'][-2]['turns'] == len(offsets[1]) * 2
+        assert seven_day['daily'][0]['turns'] == len(offsets[6]) * 2
+        thirty_day = db.query_usage_analytics(30)
+        assert thirty_day['daily'][0]['turns'] == len(offsets[29]) * 2
+
+        # 冷启动只读库口径一致。
+        cold = HubDatabase(db.db_path, read_only=True, initialize=False)
+        try:
+            for days in (1, 7, 30):
+                assert cold.query_usage_analytics(days) == db.query_usage_analytics(days)
+        finally:
+            cold.close()
+    finally:
+        db.close()
+
+
+def test_out_of_window_history_skips_date_conversion_and_speeds_up_7d(tmp_path, monkeypatch):
+    """窗口外大量历史记录不再进入日期格式化，7 天查询仅转换窗口内记录并显著更快。"""
+    db = HubDatabase(tmp_path / 'perf.db')
+    try:
+        tz = db_module._app_tz()
+        thread_id = db.create_thread('剪枝性能')['id']
+        today = datetime.datetime.now(tz).date()
+        base_day = today - datetime.timedelta(days=8)
+        old_rows = 12000
+        old_messages = []
+        old_runs = []
+        for i in range(old_rows):
+            created_at = _ts_at(tz, base_day - datetime.timedelta(days=i % 40), 12, 0, 0) - i
+            old_messages.append((
+                thread_id, 'codex', 'gpt-5', 100, 10, 20, 5, 0.01, created_at,
+            ))
+            old_runs.append((
+                f'run-old-{i}', thread_id, 'codex', 'gpt-5', 200, 20, 40, 10, 0.02,
+                created_at, created_at + 1, created_at + 1,
+            ))
+        recent_messages = []
+        recent_runs = []
+        recent_count = 0
+        for i in range(10):
+            created_at = _ts_at(tz, today, 10, 0, i)
+            recent_messages.append((
+                thread_id, 'codex', 'gpt-5', 100, 10, 20, 5, 0.01, created_at,
+            ))
+            recent_count += 1
+        for i in range(5):
+            created_at = _ts_at(tz, today, 11, 0, i)
+            recent_runs.append((
+                f'run-recent-{i}', thread_id, 'codex', 'gpt-5', 200, 20, 40, 10, 0.02,
+                created_at, created_at + 1, created_at + 1,
+            ))
+            recent_count += 1
+        with sqlite3.connect(str(db.db_path), timeout=10) as conn:
+            conn.executemany(
+                "INSERT INTO messages(thread_id, role, engine, model, content, status, "
+                "input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, created_at) "
+                "VALUES (?, 'assistant', ?, ?, 'ok', 'done', ?, ?, ?, ?, ?, ?)",
+                old_messages,
+            )
+            conn.executemany(
+                "INSERT INTO messages(thread_id, role, engine, model, content, status, "
+                "input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, created_at) "
+                "VALUES (?, 'assistant', ?, ?, 'ok', 'done', ?, ?, ?, ?, ?, ?)",
+                recent_messages,
+            )
+            conn.executemany(
+                "INSERT INTO subagent_runs(id, thread_id, message_id, harness, model, status, task, "
+                "input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, "
+                "created_at, updated_at, finished_at) "
+                "VALUES (?, ?, 0, ?, ?, 'done', 'perf-run', ?, ?, ?, ?, ?, ?, ?, ?)",
+                old_runs,
+            )
+            conn.executemany(
+                "INSERT INTO subagent_runs(id, thread_id, message_id, harness, model, status, task, "
+                "input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, "
+                "created_at, updated_at, finished_at) "
+                "VALUES (?, ?, 0, ?, ?, 'done', 'perf-run', ?, ?, ?, ?, ?, ?, ?, ?)",
+                recent_runs,
+            )
+            conn.commit()
+
+        # 预热逐行缓存（1 天结果），随后测 7 天查询的窗口剪枝路径。
+        db.query_usage_analytics(1)
+        calls = [0]
+        original_day_key = db_module._usage_day_key
+
+        def counted_day_key(ts, timezone):
+            calls[0] += 1
+            return original_day_key(ts, timezone)
+
+        monkeypatch.setattr(db_module, '_usage_day_key', counted_day_key)
+        started = time.perf_counter()
+        result = db.query_usage_analytics(7)
+        elapsed = time.perf_counter() - started
+        assert calls[0] == recent_count, (
+            f'仅窗口内 {recent_count} 条记录应进入日期转换，实际 {calls[0]} 次'
+        )
+        assert result['totals']['turns'] == recent_count
+        assert elapsed < 0.5, f'大量窗口外历史下 7 天查询耗时 {elapsed:.4f}s，超过 500ms'
+
+        # 与优化前口径对比：同样数据若全量转换日期，耗时显著更高。
+        state = db._account_usage_state
+        legacy_started = time.perf_counter()
+        date_keys = set()
+        today_dt = datetime.datetime(today.year, today.month, today.day, tzinfo=tz)
+        start_dt = today_dt - datetime.timedelta(days=6)
+        for i in range(7):
+            date_keys.add((start_dt + datetime.timedelta(days=i)).strftime('%Y-%m-%d'))
+        for record_kind in ('msg_records', 'run_records'):
+            for rec in state[record_kind].values():
+                try:
+                    date_key = datetime.datetime.fromtimestamp(
+                        float(rec['created_at']), tz).strftime('%Y-%m-%d')
+                except (TypeError, ValueError, OSError, OverflowError):
+                    continue
+                if date_key in date_keys:
+                    pass
+        legacy_elapsed = time.perf_counter() - legacy_started
+        assert elapsed < legacy_elapsed * 0.5, (
+            f'剪枝后 7 天查询 {elapsed:.4f}s 未显著低于全量日期转换基准 {legacy_elapsed:.4f}s'
+        )
+    finally:
+        db.close()
+
+
+def test_watermark_detects_external_subagent_token_change(tmp_path):
+    """即使外部只改 subagent_runs token 且不推进 updated_at，列表与用量水位仍能感知。"""
+    db = HubDatabase(tmp_path / 'watermark.db')
+    try:
+        thread_id = db.create_thread('水位测试')['id']
+        run = db.create_subagent_run(
+            'run-watermark', thread_id=thread_id, message_id=0,
+            harness='codex', model='gpt-5', task='水位子代理',
+        )
+        db.update_subagent_run(
+            run['id'], status='done', input_tokens=100, output_tokens=50,
+            finished_at=time.time(),
+        )
+        list_rev0 = db.list_revision()
+        usage_rev0 = db.usage_revision()
+
+        # 模拟旧槽/外部原始 SQL 仅更新 token，不修改 updated_at 与行数。
+        conn = sqlite3.connect(str(db.db_path), timeout=10)
+        try:
+            conn.execute(
+                "UPDATE subagent_runs SET input_tokens=900, output_tokens=300 WHERE id=?",
+                (run['id'],),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        assert db.list_revision() != list_rev0, '列表水位必须感知子代理 token 变化'
+        assert db.usage_revision() != usage_rev0, '用量水位必须感知子代理 token 变化'
+        result = db.query_usage_analytics(7)
+        assert result['totals']['input_tokens'] == 900
+        assert result['totals']['output_tokens'] == 300
+    finally:
+        db.close()

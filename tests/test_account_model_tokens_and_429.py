@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 
 from modules import account_failover as af
 from modules import engine_accounts as ea
@@ -17,6 +18,11 @@ from modules.cli_runners import ThreadRunManager
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.usage_core import parse_workbuddy_international_quota
+
+
+@pytest.fixture(autouse=True)
+def _private_auth_mode(monkeypatch):
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
 
 
 def test_parse_workbuddy_international_quota_packages_no_double_count():

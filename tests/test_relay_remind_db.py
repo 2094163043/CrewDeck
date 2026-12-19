@@ -298,7 +298,7 @@ def test_trigger_on_done_blocks_on_failure(tmp_path):
     db.close()
 
 
-# ---------------- 原子领取与蓝绿双槽互斥 ----------------
+# ---------------- 原子领取与多实例互斥 ----------------
 
 def test_claim_mutual_exclusion_between_slots(tmp_path):
     db = _make_db(tmp_path)

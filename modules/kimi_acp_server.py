@@ -10,23 +10,37 @@ import base64
 import hashlib
 import inspect
 import json
+import re
 from types import SimpleNamespace
 
+from . import config as hub_config
 from .acp_runtime import (
     AcpSessionOptions,
     AcpSessionRunner,
     AcpTurnHooks,
     IdlePool,
+    PoolAdapterSpec,
     ProtocolError as _ProtocolError,
     SetupFailed as _SetupFailed,
     StdioConnection as _StdioConnection,
     _IO_ERRORS,
+    hash_pool_key,
+    prewarm_with_spec,
+    register_pool_adapter,
     run_pooled as _run_pooled,
 )
 from .attachments import image_paths
-
+from .readonly_policy import (
+    ACP_EXEC_TOOL_TOKENS,
+    ACP_READONLY_TOOL_TOKENS,
+    ACP_WRITE_TOOL_TOKENS,
+    GIT_READONLY_SUBCOMMANDS,
+    READONLY_COMMANDS,
+    is_acp_readonly_tool_call,
+    is_readonly_shell_command,
+)
 _POOL_MAX_IDLE = 3
-_POOL_IDLE_SECONDS = 180.0
+_POOL_IDLE_SECONDS = hub_config.CLI_POOL_IDLE_SECONDS
 # 上游先完成 prompt，再异步发送 usage_update；留出有界窗口排空尾帧。
 _TAIL_DRAIN_SECONDS = 1.0
 # 账号、模型、代理和 CLI 主目录都必须参与指纹，防止常驻进程串号。
@@ -38,6 +52,74 @@ _POOL_ENV_KEYS = (
     'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
 )
 _MISSING_AUTH_NOTE = '尚未配置 Kimi 登录凭据或 KIMI_MODEL_API_KEY'
+# 保留旧常量导出名，统一策略只由 readonly_policy 维护。
+_READONLY_TOOL_TOKENS = ACP_READONLY_TOOL_TOKENS
+_WRITE_TOOL_TOKENS = ACP_WRITE_TOOL_TOKENS
+_EXEC_TOOL_TOKENS = ACP_EXEC_TOOL_TOKENS
+_READONLY_COMMANDS = READONLY_COMMANDS
+_GIT_READONLY_SUBCOMMANDS = GIT_READONLY_SUBCOMMANDS
+
+
+def _permission_tool_info(params):
+    tool_call = params.get('toolCall') if isinstance(params, dict) else None
+    if not isinstance(tool_call, dict):
+        tool_call = params.get('tool_call') if isinstance(params, dict) else None
+    if not isinstance(tool_call, dict):
+        tool_call = {}
+    names = []
+    for key in ('kind', 'name', 'toolName', 'tool_name'):
+        value = tool_call.get(key)
+        if isinstance(value, str) and value.strip():
+            names.append(value.strip())
+    title = tool_call.get('title') if isinstance(tool_call.get('title'), str) else ''
+    raw = tool_call.get('rawInput') or tool_call.get('args') or tool_call.get('input') or {}
+    command = ''
+    if isinstance(raw, dict):
+        for key in ('command', 'CommandLine', 'cmd', 'command_line', 'shell_command'):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                command = value
+                break
+    elif isinstance(raw, str):
+        command = raw
+    return names, title, command
+
+
+def _token_set(text):
+    # 保留旧内部入口；词元白名单及命名规范以统一策略为准。
+    return set(re.findall(r'[a-z]+', str(text or '').lower()))
+
+
+def _is_readonly_shell_command(command):
+    # ACP 路径始终严格 default-deny，不允许兼容子代理的只读管道。
+    return is_readonly_shell_command(command, allow_readonly_pipe=False)
+
+
+def _is_readonly_permission_request(params):
+    return is_acp_readonly_tool_call(params)
+
+
+def _select_permission_option(params, permission, *, plan_review=False):
+    options = [item for item in ((params or {}).get('options') or ())
+               if isinstance(item, dict) and item.get('optionId')]
+    by_kind = {}
+    for item in options:
+        by_kind.setdefault(item.get('kind'), item.get('optionId'))
+    if permission != 'plan':
+        kinds = ('allow_once', 'allow_always')
+    elif plan_review:
+        kinds = ('reject_once', 'reject_always')
+    elif _is_readonly_permission_request(params):
+        kinds = ('allow_once', 'allow_always')
+    else:
+        kinds = ('reject_once', 'reject_always')
+    selected = next((by_kind[kind] for kind in kinds if kind in by_kind), None)
+    if permission == 'plan' and plan_review and selected:
+        revise = next((item.get('optionId') for item in options
+                       if 'revise' in str(item.get('optionId') or '').lower()), None)
+        if revise:
+            selected = revise
+    return selected
 _TOOL_ARG_KEYS = (
     'CommandLine', 'command', 'file_path', 'path', 'Path', 'AbsolutePath',
     'TargetFile', 'DirectoryPath', 'Query', 'query', 'Url',
@@ -374,10 +456,9 @@ _POOL = KimiAcpPool(_POOL_MAX_IDLE, _POOL_IDLE_SECONDS)
 
 
 def _pool_key(binary, workspace, permission, account_key, env, env_sig):
-    # 即使调用方提供 env_sig，也再核对真实环境，防止错误签名造成串号。
-    data = json.dumps([env.get(key) for key in _POOL_ENV_KEYS], ensure_ascii=False)
-    actual = hashlib.sha256(data.encode()).digest()
-    return str(binary), str(workspace), permission, str(account_key or ''), str(env_sig or ''), actual
+    # S4：池键只保留 SHA-256 哈希，不保存 env 或密钥明文。
+    env_values = [env.get(key) for key in _POOL_ENV_KEYS]
+    return hash_pool_key(binary, workspace, permission, account_key, env_sig, env_values)
 
 
 async def close_kimi_pool():
@@ -455,14 +536,10 @@ async def _build_prompt_blocks(runner, text, workspace, attachments):
 
 
 async def _handle_permission(runner, params, frame):
-    options = params.get('options') or ()
-    kinds = ('reject_once',) if runner.options.permission == 'plan' else ('allow_once', 'allow_always')
-    # plan_review 在只读模式优先选择“修改计划”，绝不批准写操作。
-    choices = {item.get('kind'): item.get('optionId') for item in options
-               if isinstance(item, dict) and item.get('kind') in kinds and item.get('optionId')}
-    selected = next((choices[kind] for kind in kinds if kind in choices), None)
-    if runner.options.permission == 'plan' and selected and 'revise' in str(selected).lower():
-        return dict(outcome=dict(outcome='selected', optionId=selected))
+    names, title, _ = _permission_tool_info(params)
+    combined = ' '.join([*names, title]).lower()
+    plan_review = 'plan_review' in combined or 'plan review' in combined
+    selected = _select_permission_option(params, runner.options.permission, plan_review=plan_review)
     return dict(outcome=dict(outcome='selected', optionId=selected)) if selected else dict(outcome=dict(outcome='cancelled'))
 
 
@@ -481,6 +558,18 @@ async def _on_usage_update(runner, usage, update):
 async def _on_session_info_update(runner, update):
     # 公共运行时已同步连接标题，这里保留累加器的原生标题回写语义。
     return None
+
+
+
+def _kimi_hooks():
+    return AcpTurnHooks(
+        apply_session_config=_apply_session_config,
+        build_prompt_blocks=_build_prompt_blocks,
+        handle_permission=_handle_permission,
+        handle_session_update=_handle_session_update,
+        on_session_info_update=_on_session_info_update,
+        on_usage_update=_on_usage_update,
+    )
 
 
 async def run_kimi_acp_turn(
@@ -519,15 +608,7 @@ async def run_kimi_acp_turn(
         conn.config_warnings = []
         runner = getattr(conn, '_kimi_runner', None)
         if runner is None:
-            hooks = AcpTurnHooks(
-                apply_session_config=_apply_session_config,
-                build_prompt_blocks=_build_prompt_blocks,
-                handle_permission=_handle_permission,
-                handle_session_update=_handle_session_update,
-                on_session_info_update=_on_session_info_update,
-                on_usage_update=_on_usage_update,
-            )
-            runner = _KimiSessionRunner(conn, options, hooks)
+            runner = _KimiSessionRunner(conn, options, _kimi_hooks())
             conn._kimi_runner = runner
         else:
             # 一条连接只保留一个后台读取循环，后续回合复用会话运行时。
@@ -558,3 +639,44 @@ async def run_kimi_acp_turn(
         open_connection=open_connection, run=run, acc=acc, control=control,
         register=register, reuse_pool=reuse_pool, stop_event=stop_event, env=env,
     )
+
+
+async def prewarm_kimi_acp_turn(*, binary, env, preexec, workspace, permission='auto',
+                                account_key='', env_sig=None) -> dict:
+    """S3：按真实运行完全一致的池键预热 Kimi 常驻连接。"""
+    mode = 'plan' if permission == 'plan' else 'auto'
+    env = env or {}
+    workspace = str(workspace)
+    key = _pool_key(binary, workspace, mode, account_key, env, env_sig)
+
+    async def spawn_and_init():
+        conn = None
+        try:
+            conn = await _KimiConnection.spawn([binary, 'acp'], env, preexec, workspace, mode)
+            options = AcpSessionOptions(
+                workspace=workspace, resume='', model='', effort='', permission=mode,
+                initialize_params={'clientCapabilities': {'session': {'notices': {}}}},
+                restore_strategy='resume_load_new', fallback_to_request_id=True, set_mode=False,
+                config_failure='raise', image_prompt=True, tail_drain_seconds=_TAIL_DRAIN_SECONDS,
+                initialized_notification=False,
+            )
+            runner = _KimiSessionRunner(conn, options, _kimi_hooks())
+            conn._kimi_runner = runner
+            await runner.initialize()
+            return conn
+        except BaseException:
+            # 握手完成前连接尚未交接给协调器，由创建方负责关闭半初始化资源。
+            if conn is not None:
+                try:
+                    await conn.aclose()
+                except Exception:
+                    pass
+            raise
+
+    return await prewarm_with_spec(pool=_POOL, key=key, spawn_and_init_fn=spawn_and_init)
+
+
+register_pool_adapter(PoolAdapterSpec(
+    adapter_id='kimi-acp', engines=('kimi',), run_fn=run_kimi_acp_turn,
+    prewarm_fn=prewarm_kimi_acp_turn, close_fn=close_kimi_pool, supports_pool=True,
+))

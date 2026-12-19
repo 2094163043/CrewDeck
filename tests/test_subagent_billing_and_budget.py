@@ -33,7 +33,7 @@ def db(tmp_path):
 
 
 def setup_provider(db, provider_id, *, protocol='openai', model='gpt-6.2-sol', multiplier=1.0):
-    common = dict(api_key='fixture-not-a-real-key', default_exit='cloud_sg', models=[model], default_model=model)
+    common = dict(api_key='fixture-not-a-real-key', default_exit='direct', models=[model], default_model=model)
     if provider_id == cp.OFFICIAL_ID:
         db.set_setting(cp.OFFICIAL_SETTING, dict(common, updated_at=0))
     else:

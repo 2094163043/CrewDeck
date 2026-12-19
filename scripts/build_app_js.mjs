@@ -10,9 +10,9 @@ import * as zlib from 'node:zlib';
 
 const base = new URL('../static/', import.meta.url);
 const modules = [
-  '00_state_markdown', '10_shell_threads', '15_pc_local_files', '20_messages_modes', '30_usage_analytics',
+  '00_state_markdown', '10_shell_threads', '15_pc_local_files', '20_messages_modes', '21_thinking_view', '30_usage_analytics',
   '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',
-  '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '88_motion_craft', '89_composer_enhancements', '89_extensions_hub', '89_interactive_questions',   '90_events_init', '91_wait_relay', '92_memory_approvals', '93_spaces_workspace', '94_events_connectors',
+  '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '88_motion_craft', '89_composer_enhancements', '89_composer_quota', '89_extensions_hub', '89_interactive_questions',   '90_events_init', '91_wait_relay', '92_memory_approvals', '93_spaces_workspace', '94_events_connectors', '95_branch_view', '96_jump_probe', '97_browser_preview_panel',
 ].map(name => `${name}.js`);
 
 // 前端模块顺序的单一真源：构建脚本与浏览器测试夹具共用，避免两份清单漂移。

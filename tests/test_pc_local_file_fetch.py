@@ -47,7 +47,7 @@ class _AgentSocket:
         self.task = None
 
     async def start(self, label='测试电脑'):
-        self.task = asyncio.create_task(self.bridge.handle_agent_ws(self, '100.64.0.0', self.host_id))
+        self.task = asyncio.create_task(self.bridge.handle_agent_ws(self, '100.127.255.255', self.host_id))
         self.incoming.put_nowait({
             'type': 'hello',
             'host_id': self.host_id,
@@ -182,7 +182,7 @@ def _sync_session(bridge: PCBridgeManager, *, host='pc1', native='n1', ws='',
         session['artifacts'] = artifacts
     if referenced_files != '__unset__':
         session['referenced_files'] = referenced_files
-    bridge.upsert_synced_sessions(host, '测试电脑', '100.64.0.0', [session])
+    bridge.upsert_synced_sessions(host, '测试电脑', '100.127.255.255', [session])
     return f'pc:{host}:agy:{native}'
 
 
@@ -398,7 +398,7 @@ def test_ws_list_and_multichunk_fetch_reuse_lru_and_refetch(tmp_path: Path):
             (cloud / '.tailai_uploads' / folder_name / META_FILENAME).write_text(
                 json.dumps(refreshed), encoding='utf-8'
             )
-            cleanup_uploads([cloud], ttl_seconds=7 * 86400, max_total_bytes=512 * 1024 * 1024)
+            cleanup_uploads([cloud], ttl_seconds=7 * 86400, max_total_bytes=attachments.MAX_TOTAL_BYTES)
             assert not (cloud / '.tailai_uploads' / folder_name).exists()
             evicted = bridge.get_imported_capsule(tid, thread_workspace=cloud)
             assert evicted['pulled_files'][0]['cached_on_cloud'] is False
@@ -621,7 +621,7 @@ def test_context_bridge_injects_pulled_files_all_branches_and_eviction(tmp_path:
             meta['created_at'] = time.time() - 8 * 86400
             meta['last_used_at'] = time.time() - 8 * 86400
             meta_path.write_text(json.dumps(meta), encoding='utf-8')
-            cleanup_uploads([cloud], ttl_seconds=7 * 86400, max_total_bytes=512 * 1024 * 1024)
+            cleanup_uploads([cloud], ttl_seconds=7 * 86400, max_total_bytes=attachments.MAX_TOTAL_BYTES)
             assert not (cloud / '.tailai_uploads' / folder_name).exists()
             for engine_sessions, prior in (
                 ({}, messages),
@@ -689,8 +689,8 @@ def test_pc_file_routes_http_capsule_artifacts_fetch_and_file_addon(tmp_path: Pa
             assert 'alice' not in json.dumps(data, ensure_ascii=False)
             assert data['host_label'] == '测试电脑'
             assert data['quota'] == {
-                'max_total_bytes': 512 * 1024 * 1024,
-                'max_file_bytes': 20 * 1024 * 1024,
+                'max_total_bytes': attachments.MAX_TOTAL_BYTES,
+                'max_file_bytes': attachments.MAX_PC_FETCH_FILE_BYTES,
                 'ttl_days': 7,
             }
             assert data['artifacts_meta'][0]['name'] == 'plan.md'

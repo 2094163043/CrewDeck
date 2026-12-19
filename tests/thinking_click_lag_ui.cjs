@@ -5,12 +5,12 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 const root=path.join(__dirname,'..');
-const modules=['00_state_markdown','10_shell_threads','20_messages_modes','30_usage_analytics',
+const modules=['00_state_markdown','10_shell_threads','20_messages_modes','21_thinking_view','30_usage_analytics',
   '40_settings_history','50_live_sessions','60_composer_commands','70_pty_bootstrap','90_events_init'];
 const source="(() => {\n'use strict';\n"+modules.map(name=>fs.readFileSync(path.join(root,'static/src',name+'.js'),'utf8')).join('')+
   `\nreturn {state,mergeLiveMessages,shouldReadDeferredTrace,readTrace,renderCard,updateCard,cards,
     toggleTraceItemDom,worklogRenderMd,buildTurnSegments,ensureStageMetrics,thinkTranslationKey,getThinkingDisplayMode,handleChatStreamClick,
-    thinkingOpenForMode,thinkingSummary,extractInlineThink,streamCardMeta,updateStreamingThinkingSlot,computeActiveContextStats,runText,
+    computeThinkingViewState,thinkingViewState,thinkingSummary,extractInlineThink,streamCardMeta,updateStreamingThinkingSlot,computeActiveContextStats,runText,
     effectiveStreamBody,collectQuestionBriefCommentaries};})();`;
 const prefsKey='tailai_ui_prefs_v1';
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
@@ -33,7 +33,8 @@ class El{
   get lastChild(){ return this.childNodes.at(-1) || null; }
   get firstChild(){ return this.childNodes[0] || null; }
   get nextElementSibling(){const siblings=this.parentElement?.childNodes||[],index=siblings.indexOf(this);return siblings[index+1]||null;}
-  append(...nodes){for(const node of nodes){node.parentElement=this;this.childNodes.push(node);}this.childElementCount=this.childNodes.length;}
+  append(...nodes){for(const node of nodes){const items=node&&node.nodeType===undefined&&Array.isArray(node.childNodes)?[...node.childNodes]:[node];for(const item of items){item.parentElement=this;this.childNodes.push(item);}}this.childElementCount=this.childNodes.length;}
+  insertBefore(node,ref){const items=node&&node.nodeType===undefined&&Array.isArray(node.childNodes)?[...node.childNodes]:[node];for(const item of items){item.parentElement=this;const index=this.childNodes.indexOf(ref);if(index<0)this.childNodes.push(item);else this.childNodes.splice(index,0,item);}this.childElementCount=this.childNodes.length;return node;}
   replaceChildren(...nodes){this.childNodes=[];this.childElementCount=0;this.append(...nodes);}
   remove(){if(this.parentElement){this.parentElement.childNodes=this.parentElement.childNodes.filter(node=>node!==this);this.parentElement.childElementCount=this.parentElement.childNodes.length;}}
   setAttribute(name,value){this.attributes=this.attributes.filter(attr=>attr.name!==name);this.attributes.push({name,value:String(value)});if(name==='class')this.className=String(value);if(name==='open')this.open=true;}
@@ -114,7 +115,9 @@ function boot(remote={}){
           else if(value.includes('<article ')){const prose=new El('div');prose.setAttribute('data-prose-idx','0');prose.innerHTML='<p>最终正文</p>';root.append(prose);}
           node.content.childNodes=[root];node.content.firstElementChild=root;
         }});return node;
-      }},
+      },
+      createTextNode:data=>{const node=new El('#text');node.nodeType=3;node.nodeName='#text';node.data=String(data??'');node.nodeValue=node.data;node.length=node.data.length;node.appendData=text=>{node.data+=String(text??'');node.nodeValue=node.data;node.length=node.data.length;};node.replaceData=(start,count,text)=>{node.data=node.data.slice(0,start)+String(text??'')+node.data.slice(start+count);node.nodeValue=node.data;node.length=node.data.length;};return node;},
+    },
     __apiFetch:async(url,options={})=>{calls.push({url,body:options.body?JSON.parse(options.body):null});
       if(url.endsWith('/trace'))return remote;
       if(url.endsWith('/translate-thinking'))return {ok:true,translated:'中文思考译文'};
@@ -241,11 +244,12 @@ async function main(){
   const awaitingMsg=full();awaiting.state.messages=[awaitingMsg];
   const awaitingParsed=awaiting.extractInlineThink(awaitingMsg.content,awaitingMsg.thinking);
   const beforeAwaitingSig=awaiting.streamCardMeta(awaitingMsg,awaitingParsed,true,0).thinkSig;
-  equal(awaiting.thinkingOpenForMode(awaitingMsg,awaiting.ensureStageMetrics(awaitingMsg),awaitingParsed.content),true,'待回答前自动模式保持展开');
+  const awaitingViewOpen=()=>awaiting.computeThinkingViewState(awaitingMsg,awaiting.ensureStageMetrics(awaitingMsg),awaitingParsed.content,{segIndex:0,final:true}).open;
+  equal(awaitingViewOpen(),true,'待回答前自动模式保持展开');
   awaiting.state.activeThread.awaiting_input=true;
   const afterAwaitingSig=awaiting.streamCardMeta(awaitingMsg,awaitingParsed,true,0).thinkSig;
   ok(afterAwaitingSig!==beforeAwaitingSig,'awaiting_input 必须进入 thinkSig 触发局部刷新');
-  equal(awaiting.thinkingOpenForMode(awaitingMsg,awaiting.ensureStageMetrics(awaitingMsg),awaitingParsed.content),false,'待回答时 auto 自动收起思考');
+  equal(awaitingViewOpen(),false,'待回答时 auto 自动收起思考');
   const awaitingSummary=awaiting.thinkingSummary(awaitingMsg,awaiting.ensureStageMetrics(awaitingMsg),awaitingParsed);
   ok(awaitingSummary.includes('已暂停思考 · 等待你回答'),'待回答摘要显示暂停提示');
   ok(awaitingSummary.includes('thinking-dot is-awaiting'),'待回答摘要使用静态暖色点');
@@ -259,7 +263,7 @@ async function main(){
   ok(!awaiting.runText('thread',Date.now()).includes('思考中'),'侧栏待回答不得显示思考中');
   awaiting.state.activeThread.awaiting_input=false;
   awaiting.state.activeThread.pending_question={message_id:awaitingMsg.id};
-  ok(awaiting.thinkingOpenForMode(awaitingMsg,awaiting.ensureStageMetrics(awaitingMsg),awaitingParsed.content),'pending_question 强制展开思考框');
+  ok(awaitingViewOpen(),'pending_question 强制展开思考框');
   const pendingSummary=awaiting.thinkingSummary(awaitingMsg,awaiting.ensureStageMetrics(awaitingMsg),awaitingParsed);
   ok(pendingSummary.includes('待你回答 · 1 题'),'pending_question 摘要显示待你回答');
   ok(pendingSummary.includes('thinking-dot is-awaiting'),'pending_question 摘要使用静态暖色点');
@@ -311,20 +315,16 @@ async function main(){
   const deferredHiddenMsg=slim();deferredHidden.state.messages=[deferredHiddenMsg];
   ok(deferredHidden.renderCard(deferredHiddenMsg,0).includes('data-open-trace-key="thread_7:think"'),'hidden 延迟历史思考也提供展开入口');
 
-  // 10. auto / awaiting 收起后手动点开，并在后续流式槽位刷新中持续保持展开。
+  // 10. auto / awaiting 收起后手动点开，并在后续流式槽位刷新中持续保持展开；新契约不再有旧自动折叠中间态。
   for(const awaitingInput of [false,true]){
     const persistent=boot();persistent.state.activeThreadId='thread';
     persistent.state.activeThread={id:'thread',awaiting_input:awaitingInput,pending_question:null};
     persistent.state.uiPrefs.thinking_display='auto';persistent.state.messages=[full()];
     const current=persistent.state.messages[0],parsed=persistent.extractInlineThink(current.content,current.thinking);
     const dom=worklogDom(persistent,current,'thread_7:think');dom.det.open=false;
-    // 模拟自动折叠动画中间态：open 尚未翻 false，但 maxHeight 已被锁定。
-    const panel=new El('div','worklog-panel');panel.style.maxHeight='0px';dom.det.append(panel);
-    dom.det.classList.add('is-auto-folding');
     persistent.handleChatStreamClick({target:dom.summary,preventDefault(){}});
-    equal(dom.det.open,true,(awaitingInput?'待回答':'流式')+'自动折叠中点击 summary 立即展开');
-    equal(panel.style.maxHeight,'',(awaitingInput?'待回答':'流式')+'点击清除 maxHeight 锁定');
-    ok(!dom.det.classList.contains('is-auto-folding'),'点击立即取消自动折叠类');
+    equal(dom.det.open,true,(awaitingInput?'待回答':'流式')+'收起后点击 summary 立即展开');
+    ok(!dom.det.classList.contains('is-auto-folding')&&!dom.det.classList.contains('is-live-viewport'),'点击不引入旧折叠/内滚视窗类');
     current.thinking+='\n后续流式帧继续增长。';current.stage_metrics.trace_stream[0].text=current.thinking;
     persistent.updateStreamingThinkingSlot(dom.card,current,persistent.extractInlineThink(current.content,current.thinking));
     equal(dom.det.open,true,(awaitingInput?'待回答':'流式')+'首次刷新保持展开');

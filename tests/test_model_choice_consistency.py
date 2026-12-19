@@ -36,7 +36,7 @@ def test_droid_binding_ordinal_matches_installed_order(monkeypatch):
     catalog = gb.engine_status(None, 'droid')['preset_models']
     assert [(row['id'],row['label']) for row in catalog] == [('A','A'),('B','B'),('C','C')]
     assert gb.resolve_raw_model(None, 'droid', 'custom:TailAI-Gateway-1') == 'B'
-    assert gb.cli_model('droid', binding, gb.resolve_raw_model(None, 'droid', 'C')) == 'custom:CrewDeck-Gateway-2'
+    assert gb.cli_model('droid', binding, gb.resolve_raw_model(None, 'droid', 'C')) == 'custom:TailAI-Gateway-2'
 
 
 @pytest.mark.anyio

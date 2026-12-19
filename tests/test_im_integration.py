@@ -56,8 +56,7 @@ class FakeAdapter:
 
 
 @pytest.fixture()
-def runtime(tmp_path, monkeypatch):
-    monkeypatch.setenv('HUB_ACCESS_MODE', 'password')
+def runtime(tmp_path):
     db = HubDatabase(tmp_path / 'integration.db')
     exit_router = LocalExitProxyRouter(port=0)
     runner = ThreadRunManager(db, exit_router)
@@ -97,7 +96,7 @@ def test_build_api_app_mounts_legacy_and_instance_im_routes(runtime):
         ('/api/im/instances/{instance_id}/wechat/logout', 'POST'),
     }
     client_options = {'client': ('127.0.0.1', 50000), 'base_url': 'http://127.0.0.1',
-                      'headers': {'X-Real-IP': '100.64.0.0', 'Origin': 'http://127.0.0.1'}}
+                      'headers': {'X-Real-IP': '100.127.255.255', 'Origin': 'http://127.0.0.1'}}
     with TestClient(api, **client_options) as client:
         # 全局 API 登录守卫先于 IM 路由执行，使用一次性初始管理员凭据认证。
         password = (db.db_path.parent / 'initial_admin_password.txt').read_text(encoding='utf-8').strip()
@@ -174,7 +173,6 @@ def _load_app_module(monkeypatch, tmp_path):
 
 
 def test_create_app_wires_im_hub_push_hub_and_extensions(tmp_path, monkeypatch):
-    monkeypatch.setenv('HUB_ACCESS_MODE', 'password')
     app_module = _load_app_module(monkeypatch, tmp_path)
     api = app_module.create_app()
     try:

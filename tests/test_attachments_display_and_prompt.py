@@ -3,16 +3,30 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from modules.attachments import (
+    META_FILENAME,
+    cleanup_uploads,
+    referenced_upload_dirs,
+    validate_existing_attachments,
+)
 from modules.cli_runners import StreamTurnAccumulator, ThreadRunManager
 from modules.context_bridge import _format_message_for_handoff
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
+from modules.workspace_checkpoint import is_git_workspace
+
+
+@pytest.fixture(autouse=True)
+def _isolated_access_mode(monkeypatch):
+    """业务测试使用私有模式，避免继承部署环境的管理员密码配置。"""
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
 
 
 @pytest.fixture
@@ -155,3 +169,163 @@ async def test_start_turn_prompt_adds_only_missing_attachment_paths(
     persisted = db.list_messages(thread['id'])[0]
     assert persisted['role'] == 'user'
     assert persisted['content'] == user_text
+
+
+def test_is_git_workspace_checks_markers_without_subprocess(tmp_path, monkeypatch):
+    repo = tmp_path / 'repo'
+    nested = repo / 'src' / 'nested'
+    nested.mkdir(parents=True)
+    (repo / '.git').mkdir()
+    plain = tmp_path / 'plain'
+    plain.mkdir()
+
+    def fail_subprocess(*args, **kwargs):
+        raise AssertionError('工作区判断不应启动子进程')
+
+    monkeypatch.setattr('modules.workspace_checkpoint.subprocess.run', fail_subprocess)
+
+    assert is_git_workspace(repo) is True
+    assert is_git_workspace(nested) is True
+    assert is_git_workspace(plain) is False
+    assert is_git_workspace(tmp_path / 'missing') is False
+
+
+def _make_attachment_folder(workspace, name='tailai-files-one', payload=b'a', last_used=1.0):
+    folder = workspace / '.tailai_uploads' / name
+    folder.mkdir(parents=True)
+    (folder / '1-a.txt').write_bytes(payload)
+    (folder / META_FILENAME).write_text(
+        json.dumps({'created_at': 1.0, 'last_used_at': last_used}), encoding='utf-8'
+    )
+    return folder
+
+
+def test_validate_existing_attachments_returns_copies_and_touches_folder(tmp_path):
+    folder = _make_attachment_folder(tmp_path)
+    attachments = [{'name': 'a.txt', 'rel_path': f'{folder.name}/./1-a.txt', 'size': 1}]
+    original = copy.deepcopy(attachments)
+
+    validated = validate_existing_attachments(str(tmp_path), attachments)
+
+    assert validated == [{'name': 'a.txt', 'rel_path': f'{folder.name}/1-a.txt', 'size': 1}]
+    assert validated is not attachments
+    assert validated[0] is not attachments[0]
+    assert attachments == original
+    meta = json.loads((folder / META_FILENAME).read_text(encoding='utf-8'))
+    assert meta['last_used_at'] > 1.0
+
+
+def test_validate_existing_attachments_can_skip_touch_and_accepts_none(tmp_path):
+    folder = _make_attachment_folder(tmp_path)
+    attachments = [{'rel_path': f'{folder.name}/1-a.txt'}]
+
+    assert validate_existing_attachments(str(tmp_path), attachments, touch=False) == attachments
+    assert validate_existing_attachments(str(tmp_path), None) == []
+    meta = json.loads((folder / META_FILENAME).read_text(encoding='utf-8'))
+    assert meta['last_used_at'] == 1.0
+
+
+@pytest.mark.parametrize(
+    'rel_path',
+    [
+        'tailai-files-missing/1-a.txt',
+        'tailai-files-one',
+        '../outside.txt',
+        'tailai-files-one/../../outside.txt',
+    ],
+)
+def test_validate_existing_attachments_rejects_missing_directory_and_traversal(tmp_path, rel_path):
+    _make_attachment_folder(tmp_path)
+    (tmp_path / 'outside.txt').write_text('外部文件', encoding='utf-8')
+
+    with pytest.raises(ValueError, match='原附件文件已不存在或路径无效'):
+        validate_existing_attachments(str(tmp_path), [{'rel_path': rel_path}])
+
+
+@pytest.mark.parametrize(
+    'item',
+    ['损坏条目', None, {}, {'rel_path': ''}, {'rel_path': '   '}, {'rel_path': None}, {'rel_path': 3}],
+)
+def test_validate_existing_attachments_rejects_malformed_items(tmp_path, item):
+    _make_attachment_folder(tmp_path)
+
+    with pytest.raises(ValueError, match='原附件文件已不存在或路径无效'):
+        validate_existing_attachments(str(tmp_path), [item])
+
+
+def test_cleanup_uploads_preserves_expired_directories_referenced_by_messages(
+    tmp_path, db, monkeypatch
+):
+    workspace = tmp_path / 'workspace'
+    referenced = _make_attachment_folder(workspace, 'tailai-files-referenced', b'a', last_used=1.0)
+    unreferenced = _make_attachment_folder(workspace, 'tailai-files-unreferenced', b'b', last_used=1.0)
+    thread = db.create_thread(workspace_dir=str(workspace))
+    db.add_message(
+        thread['id'],
+        'user',
+        attachments=[
+            {'rel_path': f'{referenced.name}/1-a.txt'},
+            '损坏条目',
+            {'rel_path': ''},
+        ],
+    )
+    # 未显式传数据库时，应动态读取当前配置的默认数据库路径。
+    monkeypatch.setattr('modules.config.DB_PATH', db.db_path)
+
+    assert referenced_upload_dirs() == {referenced.name}
+    result = cleanup_uploads([workspace], ttl_seconds=10, now=100.0)
+
+    assert referenced.is_dir()
+    assert not unreferenced.exists()
+    assert result['removed_expired'] == 1
+
+
+def test_cleanup_uploads_quota_prefers_unreferenced_then_falls_back(tmp_path, db):
+    workspace = tmp_path / 'workspace'
+    referenced = _make_attachment_folder(workspace, 'tailai-files-referenced', b'a' * 60, last_used=80.0)
+    unreferenced = _make_attachment_folder(workspace, 'tailai-files-unreferenced', b'b' * 60, last_used=90.0)
+    thread = db.create_thread(workspace_dir=str(workspace))
+    db.add_message(thread['id'], 'user', attachments=[{'rel_path': f'{referenced.name}/1-a.txt'}])
+
+    cleanup_uploads(
+        [workspace], ttl_seconds=1000, max_total_bytes=70, now=100.0, db_path=db.db_path
+    )
+
+    assert referenced.is_dir()
+    assert not unreferenced.exists()
+
+    cleanup_uploads(
+        [workspace], ttl_seconds=1000, max_total_bytes=10, now=100.0, db_path=db.db_path
+    )
+
+    assert not referenced.exists()
+
+
+@pytest.mark.anyio
+async def test_start_turn_ignores_malformed_attachment_entries(
+    db, router, runner, tmp_path, monkeypatch
+):
+    thread = db.create_thread(workspace_dir=str(tmp_path / 'workspace'))
+    db.update_thread(thread['id'], title='已有标题', title_source='manual')
+    attachments = [
+        {'rel_path': 'group/a.txt'},
+        '损坏条目',
+        None,
+        {'name': '缺少路径'},
+        {'rel_path': ''},
+        {'rel_path': None},
+        {'rel_path': 3},
+    ]
+    execute = AsyncMock(return_value=(StreamTurnAccumulator('codex'), 0, ''))
+    monkeypatch.setattr(router, 'before_turn', AsyncMock(return_value={'ok': True}))
+    monkeypatch.setattr(runner, '_execute_cli_once', execute)
+
+    started = await runner.start_turn(
+        thread['id'], '请处理附件', engine='codex', attachments=attachments
+    )
+    task = runner._active_tasks[thread['id']]
+    await asyncio.wait_for(task, timeout=3)
+
+    prompt = execute.await_args.kwargs['prompt_to_send']
+    assert prompt == '请处理附件\n\n本轮附件：\n.tailai_uploads/group/a.txt'
+    assert started['user_message']['attachments'] == attachments

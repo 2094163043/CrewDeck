@@ -91,10 +91,6 @@ def test_rebind_cli_same_engine_updates_in_place_and_activates(hub):
 
 @pytest.fixture
 def upstream(hub, monkeypatch):
-    # 使用合成公网域名与面板 Host，避免依赖任何私有部署配置。
-    monkeypatch.setattr(gb, 'PANEL_HOST', 'panel.example.com')
-    monkeypatch.setattr(gb, 'SUB_PUBLIC', 'https://gateway.example.com/v1')
-    monkeypatch.setattr(gb, 'SUB2API_ADMIN_USER', 'htw')
     state = SimpleNamespace(key=uuid.uuid4().hex, cookie=uuid.uuid4().hex, calls=[], clients=[],
                             magpie_down=False, sub_down=False, denied=False, models=['model-one'],
                             local_ports=set(), local_models=['local-model'], local_status=0)
@@ -187,7 +183,7 @@ def test_trusted_local(base):
 
 
 @pytest.mark.parametrize('authority', ['localhost:3430', '[::1]:8080', '127.0.0.1:18788', '127.0.0.1:18880',
-                                       '127.0.0.1:22', '10.0.0.1:3430', '100.' + '64.0.1:8080', '127.0.0.1:3430/admin',  # privacy-audit: ignore
+                                       '127.0.0.1:22', '10.0.0.1:3430', '100.64.0.1:8080', '127.0.0.1:3430/admin',  # privacy-audit: ignore
                                        'ignored@127.0.0.1:3430', '127.0.0.1:3430?redirect=1'])
 def test_reject_other_targets(authority):
     url = 'http://' + authority
@@ -389,8 +385,8 @@ def test_account_note_dedup_and_local_card_binding_fields(hub):
     assert (card['plan'], card['account'], card['note']) == ('同名渠道', '同名渠道', gb.account_note(row))
 
 
-PI_NODE = Path(sys.prefix).parent / '.node24/bin/node'
-PI_RUNTIME_ROOT = Path(sys.prefix).parent / '.node24-global/lib/node_modules/@earendil-works/pi-coding-agent'
+PI_NODE = Path('/opt/crewdeck/.node24/bin/node')
+PI_RUNTIME_ROOT = Path('/opt/crewdeck/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent')
 PI_RESOLVE_CONFIG_VALUE = PI_RUNTIME_ROOT / 'dist/core/resolve-config-value.js'
 PI_MODEL_CONFIG = PI_RUNTIME_ROOT / 'dist/core/model-config.js'
 PI_PROVIDER_COMPOSER = PI_RUNTIME_ROOT / 'dist/core/provider-composer.js'
@@ -783,19 +779,13 @@ def test_http_contract(hub, upstream, monkeypatch):
 
 def test_usage_summary_gateway_swr(hub, monkeypatch):
     from modules import http_routes
-    from threading import Event
 
-    # 显式开启本机网关显示，保持原有 SWR 首次填充与后台重验断言。
+    # 显式开启本机网关显示，验证冷启动填充、只读缓存不自动重验与强刷绕过缓存。
     hub.db.set_setting('ui_prefs', {'show_local_gateways': True})
     calls, providers = [], []
-    gate = Event()
-    started = Event()
 
     async def collect(db, force):
-        calls.append(force)
-        if len(calls) == 2:
-            started.set()
-            assert await asyncio.to_thread(gate.wait, 3)
+        calls.append(bool(force))
         return {k: dict(version=len(calls), imported_count=99) for k in ('magpie', 'sub2api')}
 
     def public_providers(db, include_secret):
@@ -813,34 +803,25 @@ def test_usage_summary_gateway_swr(hub, monkeypatch):
         return TestClient(build_api_app(hub.db, hub.router, hub.runner), client=('127.0.0.1', 50001))
 
     with client() as c:
+        # 冷启动数据库无 swr_usage_gateways：允许拉取一次并落盘。
         assert c.get(path).json()['gateways']['magpie'] == dict(version=1, imported_count=0)
         providers.append(dict(source='magpie'))
         assert c.get(path).json()['gateways']['magpie'] == dict(version=1, imported_count=1)
     assert len(calls) == 1
-    quotas.assert_awaited_with(force=False, warm_after=15.0)
+    quotas.assert_awaited_with(force=False, warm_after=None)
+
+    # 持久化快照过期后读取仍只返回缓存，不自动触发后台刷新。
     record = hub.db.get_setting('swr_usage_gateways')
     record['ts'] = 1
     hub.db.set_setting('swr_usage_gateways', record)
     with client() as c:
-        try:
-            assert c.get(path).json()['gateways']['magpie']['version'] == 1
-        finally:
-            # 等后台过期重验真正进入采集再放行，避免它晚于后续强刷落盘造成版本号交错。
-            assert started.wait(2)
-            gate.set()
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            record = hub.db.get_setting('swr_usage_gateways') or {}
-            value = (record.get('value') or {}).get('magpie') or {}
-            if len(calls) >= 2 and value.get('version') == 2:
-                break
-            time.sleep(0.01)
-        assert len(calls) == 2
+        assert c.get(path).json()['gateways']['magpie']['version'] == 1
+        assert len(calls) == 1
         # 强刷绕过缓存并等待新值。
-        assert c.get(path, params=dict(force_quota='true')).json()['gateways']['magpie']['version'] == 3
+        assert c.get(path, params=dict(force_quota='true')).json()['gateways']['magpie']['version'] == 2
         assert hub.db.get_setting('swr_usage_gateways')['value']['magpie']['version'] == len(calls)
-        # 首次填充与后台重验均允许复用 20 秒发现缓存；单独强刷必须绕过它。
-        assert calls[0] is False and all(calls[2:])
+        # 首次填充与后续强刷分别使用 force=False / force=True。
+        assert calls[0] is False and all(calls[1:])
         version = len(calls)
         assert c.get(path, params=dict(force_quota='true')).json()['gateways']['magpie']['version'] == version + 1
         assert calls[version:] == [True]
@@ -935,8 +916,10 @@ def test_snapshot_warms_only_after_fifteen_seconds(monkeypatch):
     async def exercise():
         nonlocal now
         started, release = asyncio.Event(), asyncio.Event()
+        calls = []
 
         async def refresh():
+            calls.append(1)
             started.set()
             await release.wait()
             return '新快照'
@@ -944,36 +927,32 @@ def test_snapshot_warms_only_after_fifteen_seconds(monkeypatch):
         collect = AsyncMock(side_effect=refresh)
         initial = lambda: '旧快照'
         snap.value, snap.updated = initial(), now
+        snap._has_snapshot = True
         now += 14.99
-        assert await snap.get(initial, collect, warm_after=15) == '旧快照'
+        # 只读模式即使超过 warm_after/ttl 也绝不自动触发后台刷新。
+        assert await snap.get(initial, collect, warm_after=15, auto_refresh=False) == '旧快照'
         assert snap.task is None
         collect.assert_not_called()
 
         now = 115.0
-        assert await asyncio.wait_for(snap.get(initial, collect, warm_after=15), 1) == '旧快照'
-        await asyncio.wait_for(started.wait(), 1)
-        task = snap.task
-        assert task is not None and not task.done() and snap.value == '旧快照'
-        assert await snap.get(initial, collect, warm_after=15) == '旧快照'
+        assert await snap.get(initial, collect, warm_after=15, auto_refresh=False) == '旧快照'
+        assert snap.task is None and calls == []
+        # 强刷仍独立执行并可等待；在途期间只读读取继续返回旧值。
         forced = asyncio.create_task(snap.get(initial, collect, force=True))
-        await asyncio.sleep(0)
-        # 强刷不得复用非强刷预热，改为另起任务；旧任务仍保留到统一收尾。
-        assert snap.task is not task and not forced.done() and not task.done()
-        assert snap.value == '旧快照'
+        await asyncio.wait_for(started.wait(), 1)
+        assert snap.task is not None and not snap.task.done()
+        assert await snap.get(initial, collect, warm_after=15, auto_refresh=False) == '旧快照'
         release.set()
         assert await asyncio.wait_for(forced, 1) == '新快照'
-        assert await asyncio.wait_for(task, 1) == '新快照'
         assert snap.value == '新快照' and snap.updated == now
-        assert collect.await_count == 2
+        assert collect.await_count == 1
 
     asyncio.run(exercise())
 
 
 def test_post_turn_usage_prefetch_lifespan_and_drain(tmp_path, monkeypatch):
-    import time
     from unittest.mock import Mock
     import app as hub_app
-    from modules import agy_quota_probe
 
     monkeypatch.setattr(hub_app, 'DB_PATH', tmp_path / 'prefs.db')
     monkeypatch.setattr(hub_app, 'EXIT_PROXY_PORT', 0)
@@ -981,56 +960,57 @@ def test_post_turn_usage_prefetch_lifespan_and_drain(tmp_path, monkeypatch):
     monkeypatch.setattr(hub_app.WorkBuddyCheckinManager, 'stop', AsyncMock())
     api = hub_app.create_app()
     runner, db = api.state.runner, api.state.db
-    quota_calls, models = [], []
+    inspect_calls, broadcasts = [], []
 
     async def exercise():
-        quota_started, agy_started = asyncio.Event(), asyncio.Event()
-        quota_stopped, agy_stopped = asyncio.Event(), asyncio.Event()
+        quota_started, quota_stopped = asyncio.Event(), asyncio.Event()
 
-        async def refresh(self, force):
-            quota_calls.append(force)
-            if len(quota_calls) == 1:
-                return []
+        async def fake_inspect(engine, account=None, *, force=True, model=None):
+            inspect_calls.append((engine, account, bool(force), model))
+            if len(inspect_calls) == 1:
+                return {
+                    'ok': True, 'engine': engine, 'account': account,
+                    'card': {'engine': engine, 'windows': [], 'updated_at': 111.0},
+                }
             quota_started.set()
             try:
                 await asyncio.Future()
             finally:
                 quota_stopped.set()
 
-        async def probe(router, home, model):
-            models.append(model)
-            agy_started.set()
-            try:
-                await asyncio.Future()
-            finally:
-                agy_stopped.set()
-
-        monkeypatch.setattr(usage_core.QuotaInspector, '_refresh_quotas', refresh)
-        monkeypatch.setattr(agy_quota_probe, '_probe', probe)
-        snapshot_key = usage_core.AGY_QUOTA_SETTING_KEY
-        db.set_setting(snapshot_key, {'updated_at': time.time() - 80})
+        monkeypatch.setattr(runner.quota_inspector, 'inspect_engine_account', fake_inspect)
+        monkeypatch.setattr(runner, 'broadcast_global', lambda event: broadcasts.append(dict(event)))
         queue = runner.subscribe_global()
         assert runner.on_turn_done_hook is None
         api.state.schedule_quota_prefetch('agy', 'disabled')
         async with api.router.lifespan_context(api):
             runner.on_turn_done_hook('agy', 'gemini-fresh')
-            assert not quota_calls
-            assert await asyncio.wait_for(queue.get(), 2) == {'type': 'usage_updated'}
-            assert quota_calls == [True] and not models
+            # 第一轮完成只刷新本轮引擎并广播单卡更新与 usage_updated。
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not any(
+                    e.get('type') == 'usage_quota_updated' and e.get('engine') == 'agy'
+                    for e in broadcasts):
+                await asyncio.sleep(0.01)
+            assert inspect_calls == [('agy', ea.active(db, 'agy'), True, 'gemini-fresh')]
+            while time.monotonic() < deadline and not any(
+                    e.get('type') == 'usage_updated' for e in broadcasts):
+                await asyncio.sleep(0.01)
+            assert any(e.get('type') == 'usage_updated' for e in broadcasts)
+            while not queue.empty():
+                await queue.get()
 
-            db.set_setting(snapshot_key, {'updated_at': time.time() - 91})
+            # 同键在途刷新单飞：第二轮与第三轮只触发一次上游探测。
             runner.on_turn_done_hook('agy', 'gemini-stale')
-            runner.on_turn_done_hook('agy', 'gemini-other')
-            await asyncio.wait_for(asyncio.gather(quota_started.wait(), agy_started.wait()), 2)
-            assert quota_calls == [True, True] and models == ['gemini-stale']
-            runner.on_turn_done_hook('agy', 'before-drain')
+            runner.on_turn_done_hook('agy', 'gemini-stale')
+            await asyncio.wait_for(quota_started.wait(), 2)
+            await asyncio.sleep(0.05)
+            assert len(inspect_calls) == 2
             api.state.drain.draining = True
             runner.on_turn_done_hook('agy', 'during-drain')
             await asyncio.sleep(0.55)
-            assert quota_calls == [True, True] and models == ['gemini-stale'] and queue.empty()
+            assert len(inspect_calls) == 2 and queue.empty()
         assert runner.on_turn_done_hook is None
-        assert quota_stopped.is_set() and agy_stopped.is_set() and queue.empty()
-        assert not agy_quota_probe._inflight
+        assert quota_stopped.is_set() and queue.empty()
 
     try:
         asyncio.run(exercise())
@@ -1068,7 +1048,8 @@ def test_agy_quota_empty_cwd_does_not_invalidate_fresh_summary(hub, monkeypatch)
         assert not inspector.agy_refresh_due(max_age=90)
         quotas = await inspector.get_all_quotas(warm_after=15)
         assert inspector.snapshot.updated == stamp and inspector.snapshot.task is None
-        assert quotas[0]['queried_model'] == 'gemini-fixture' and quotas[0]['windows'][0]['used_pct'] == 20
+        # 只读缓存不自动刷新，返回已持久化的旧快照而不重新探测 AGY。
+        assert quotas[0]['engine'] == 'agy' and 'queried_model' not in quotas[0]
 
     asyncio.run(exercise())
     assert len(work) == 1 and not work[0].exists()
@@ -1269,16 +1250,8 @@ def test_discover_gateways_includes_generic_and_plugin_config(hub, upstream):
     cards = public(asyncio.run(gb.usage_gateways_snapshot(hub.db)), upstream)
     assert set(cards) == {'magpie', 'sub2api', 'generic'} and cards['generic'] == data['generic']
 
-def test_self_hosted_provider_auto_exit_resolves_direct(hub, monkeypatch):
-    """用户配置的自建域名与回环渠道在 auto 下默认直连，显式指定代理出口时才走代理。"""
-    from modules import config as hub_config
-
-    monkeypatch.setattr(gb, 'SELF_HOSTED_EXIT_HOSTS',
-                        gb.SELF_HOSTED_EXIT_HOSTS | {'api.example.com', 'sub.example.com'})
-    monkeypatch.setitem(hub_config.DEFAULT_EXITS, 'custom_proxy', {
-        'id': 'custom_proxy', 'name': '测试代理', 'mode': 'http',
-        'upstream_host': 'proxy.example.test', 'upstream_port': 8080,
-    })
+def test_self_hosted_provider_auto_exit_resolves_direct(hub):
+    """自建域名与回环渠道在 auto 下默认直连，显式指定代理出口时才走代理。"""
     assert gb.is_self_hosted_provider_url('https://api.example.com/v1')
     assert gb.is_self_hosted_provider_url('https://sub.example.com/v1')
     assert gb.is_self_hosted_provider_url('http://127.0.0.1:3430/v1')
@@ -1294,9 +1267,10 @@ def test_self_hosted_provider_auto_exit_resolves_direct(hub, monkeypatch):
     bound = gb.resolve_exit_detail(hub.db, 'codex', 'auto', provider=provider)
     assert bound == {'exit_id': 'direct', 'reason': 'self_hosted_direct'}
     # 渠道显式配置了非直连默认出口时按配置生效。
-    forced = dict(provider, default_exit='custom_proxy')
+    forced = dict(provider, default_exit='proxy_a')
     assert gb.resolve_exit_detail(hub.db, 'custom_selfhost', 'auto', provider=forced) == {
-        'exit_id': 'custom_proxy', 'reason': 'self_hosted_provider_exit'}
+        'exit_id': 'proxy_a', 'reason': 'self_hosted_provider_exit'}
     # 普通外部渠道仍按原有默认直连 / 显式配置解析。
-    external = dict(provider, base_url='https://api.third-party.example/v1', default_exit='')
+    external = dict(provider, base_url='https://api.example.com/v1', default_exit='')
     assert gb.resolve_exit_detail(hub.db, 'custom_external', 'auto', provider=external)['exit_id'] == 'direct'
+

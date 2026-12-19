@@ -5,6 +5,8 @@ import base64
 import hashlib
 import json
 import math
+import os
+import re
 try:
     import pwd
 except ImportError:
@@ -12,6 +14,7 @@ except ImportError:
 import subprocess
 import time
 import tomllib
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
@@ -21,7 +24,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .agy_quota_probe import cancel_agy_quota_probes, has_agy_five_hour, probe_agy_quota_interactive, valid_agy_model
+from .agy_quota_probe import (
+    cancel_agy_quota_probes, classify_agy_account_tier, has_agy_five_hour,
+    probe_agy_quota_interactive, valid_agy_model,
+)
 from . import engine_accounts as ea
 from . import gateway_bridge as gb
 from . import cli_platform
@@ -43,6 +49,123 @@ AGY_THEORETICAL_MAX_TOKENS = 1_048_576
 # 单账号 AGY 实时查额的整体超时与失败后的自动预刷冷却时间。
 AGY_QUOTA_QUERY_TIMEOUT_SECONDS = 20.0
 AGY_QUERY_FAILURE_COOLDOWN_SECONDS = 30.0
+_AGY_ULTRA_LABEL_RE = re.compile(r"\bultra\b", re.I)
+
+
+def _agy_metadata(payload: dict[str, Any]) -> dict[str, Any]:
+    """统一 AGY 账号 tier/plan 展示与倍率字段，屏蔽 workspace/enterprise 的个人 Ultra 假定。"""
+    payload = payload if isinstance(payload, dict) else {}
+    raw_tier = str(payload.get("tier") or "").strip().lower()
+    raw_plan = str(payload.get("plan_name") or "").strip()
+    data = {
+        "tier": raw_tier,
+        "plan": payload.get("plan") or raw_plan,
+        "plan_name": raw_plan,
+        "teams_quota": payload.get("teams_quota"),
+        "ai_credits": payload.get("ai_credits"),
+        "bucketless": payload.get("bucketless"),
+        "windows": payload.get("windows"),
+    }
+    info = classify_agy_account_tier(raw_plan or payload.get("plan"), data, "")
+    tier = info.get("tier") or "personal"
+    if raw_tier in ("workspace", "enterprise"):
+        tier = raw_tier
+    plan_name = str(info.get("plan_name") or "").strip()
+    if raw_plan and tier in ("workspace", "enterprise"):
+        plan_name = raw_plan
+    if tier == "workspace" and not plan_name:
+        plan_name = "Google Workspace"
+    elif tier == "enterprise" and not plan_name:
+        plan_name = "Enterprise"
+    if tier in ("workspace", "enterprise"):
+        if _AGY_ULTRA_LABEL_RE.search(plan_name):
+            plan_name = "Google Workspace" if tier == "workspace" else "Enterprise"
+        multiplier = None
+        quota_multiplier: Any = 1.0
+        personal_ultra_assumption = False
+    else:
+        multiplier = payload.get("multiplier")
+        quota_multiplier = payload.get("quota_multiplier")
+        personal_ultra_assumption = bool(payload.get("personal_ultra_assumption"))
+    return {
+        "tier": tier,
+        "plan_name": plan_name,
+        "multiplier": multiplier,
+        "quota_multiplier": quota_multiplier,
+        "personal_ultra_assumption": personal_ultra_assumption,
+    }
+
+
+def _agy_normalized_windows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """规范化 AGY 窗口并补齐 workspace/enterprise 的 Teams Quota / AI Credits 行。"""
+    payload = payload if isinstance(payload, dict) else {}
+    windows: list[dict[str, Any]] = []
+    for row in payload.get("windows") or []:
+        if isinstance(row, dict):
+            windows.append(dict(row))
+    tier = str(payload.get("tier") or "").strip().lower()
+    if tier not in ("workspace", "enterprise"):
+        return windows
+    for item in windows:
+        if type(item.get("used_pct")) in (int, float) and item.get("remaining_pct") is None:
+            item["remaining_pct"] = round(max(0.0, 100.0 - float(item["used_pct"])), 1)
+
+    def _has(kind: str) -> bool:
+        return any(str(row.get("window") or "") == kind for row in windows)
+
+    for field, kind, default_label in (
+        ("teams_quota", "teams_quota", "Teams Quota"),
+        ("ai_credits", "ai_credits", "Workspace AI Credits"),
+    ):
+        info = payload.get(field)
+        if not isinstance(info, dict) or _has(kind):
+            continue
+        used_pct = info.get("used_pct")
+        if type(used_pct) not in (int, float):
+            used = _safe_float(info.get("used"))
+            remaining = _safe_float(info.get("remaining"))
+            total = _safe_float(info.get("total"))
+            if total is not None and total > 0:
+                if used is not None:
+                    used_pct = used * 100.0 / total
+                elif remaining is not None:
+                    used_pct = (total - remaining) * 100.0 / total
+            elif used is not None and remaining is not None and used + remaining > 0:
+                used_pct = used * 100.0 / (used + remaining)
+            elif remaining is not None:
+                used_pct = 0.0
+        if type(used_pct) not in (int, float):
+            used_pct = 0.0
+        used_pct = min(100.0, max(0.0, round(float(used_pct), 1)))
+        row_out: dict[str, Any] = {
+            "label": str(info.get("label") or default_label),
+            "window": kind,
+            "used_pct": used_pct,
+            "remaining_pct": round(max(0.0, 100.0 - used_pct), 1),
+        }
+        for key in ("used", "remaining", "total", "value_text", "reset_at", "reset_at_iso", "reset_text"):
+            if info.get(key) is not None:
+                row_out[key] = info[key]
+        windows.append(row_out)
+    return windows
+
+
+def _apply_agy_metadata(card: dict[str, Any]) -> dict[str, Any]:
+    """把 tier/plan/倍率与 Teams Quota/AI Credits 字段落到 AGY 配额卡片。"""
+    if not isinstance(card, dict):
+        return card
+    meta = _agy_metadata(card)
+    card["tier"] = meta["tier"]
+    card["plan_name"] = meta["plan_name"]
+    card["multiplier"] = meta["multiplier"]
+    card["quota_multiplier"] = meta["quota_multiplier"]
+    card["personal_ultra_assumption"] = meta["personal_ultra_assumption"]
+    if meta["plan_name"]:
+        card["plan"] = meta["plan_name"]
+    card["windows"] = _agy_normalized_windows(card)
+    return card
+# 单引擎额度刷新同键冷却：15 秒内直接返回最近一次缓存，避免重复请求上游。
+ENGINE_REFRESH_COOLDOWN_SECONDS = 15.0
 
 DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
     'pi': 200_000,
@@ -74,8 +197,87 @@ def supports_live_quota_query(engine: Any) -> bool:
 def _mark_live_query_support(card: dict[str, Any], engine: str) -> dict[str, Any]:
     """统一补充 live_query_supported 能力标记，不改变既有 can_query_live 字段。"""
     if isinstance(card, dict):
-        card["live_query_supported"] = supports_live_quota_query(engine)
+        # 绑定渠道的远端余额本身即可按需查询，不能被非官方引擎的静态集合覆盖。
+        card["live_query_supported"] = bool(card.get("can_query_live")) or supports_live_quota_query(engine)
     return card
+
+
+# WebSocket 广播额度卡片的字段白名单：仅允许展示所需字段，严禁带出任何凭据。
+QUOTA_BROADCAST_CARD_FIELDS = frozenset({
+    "engine", "name", "installed", "logged_in", "windows", "credits", "credits_total",
+    "credits_used", "credits_remaining", "credits_capacity", "credit_expiries",
+    "nearest_expire_at_iso", "plan", "plan_name", "account", "note", "source",
+    "display_mode", "can_query_live", "live_query_supported", "provider_id",
+    "is_gateway_binding", "updated_at", "last_used_at", "stale", "stale_reason", "error",
+    "error_code", "account_id", "account_label", "is_active", "gateway_binding", "site",
+    "exit_id", "queried_model", "forecasts", "token_usage", "billing_mode", "quota_known",
+    "free_quota", "model", "status", "cooldowns", "rate_limited", "auth_mode",
+    "subscription", "tier", "live_query_error", "five_hour", "weekly", "limits",
+    "remaining", "used", "total", "reset_at", "reset_at_iso", "expires_at_iso",
+    "expiry", "detail", "label", "value_text", "used_pct", "remaining_pct", "level",
+    "reset_text", "is_primary", "kind", "metadata", "extra", "pool_remaining_pct",
+    "pool_summary", "account_count", "active_account_id", "active_account_label",
+    "accounts_quotas", "percentages", "updated", "ts", "ok", "window", "window_label",
+    "remaining_text", "credits_remaining_text", "is_credits", "balance_only",
+    "used_text", "total_text", "currency", "remote_quota", "budget",
+    "period_key", "period_label", "unlimited", "provider_kind",
+    "low_balance_threshold", "low_balance_pct", "teams_quota", "ai_credits",
+    "bucketless", "multiplier", "quota_multiplier", "personal_ultra_assumption",
+})
+
+# 用量统计类字段虽含 token 字样但属于安全展示字段，不按凭据处理。
+_SAFE_TOKEN_QUOTA_FIELDS = frozenset({
+    "token_usage", "tokens", "input_tokens", "output_tokens", "cached_tokens",
+    "reasoning_tokens", "total_tokens",
+})
+_SENSITIVE_QUOTA_KEY_PARTS = (
+    "api_key", "apikey", "cookie", "endpoint", "secret", "password",
+    "authorization", "credential", "session",
+)
+
+
+def _is_sensitive_quota_key(key: Any) -> bool:
+    lowered = str(key or "").strip().lower()
+    if not lowered:
+        return False
+    if lowered in _SAFE_TOKEN_QUOTA_FIELDS:
+        return False
+    if lowered == "uid" or lowered.endswith("_uid") or lowered.startswith("uid_"):
+        return True
+    if "token" in lowered:
+        return True
+    return any(part in lowered for part in _SENSITIVE_QUOTA_KEY_PARTS)
+
+
+def _sanitize_quota_broadcast_value(value: Any, depth: int = 0) -> Any:
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for raw_key, raw_value in value.items():
+            key = str(raw_key)
+            if _is_sensitive_quota_key(key):
+                continue
+            cleaned[key] = _sanitize_quota_broadcast_value(raw_value, depth + 1)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_quota_broadcast_value(item, depth + 1) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def sanitize_quota_card_for_broadcast(card: Any) -> dict[str, Any]:
+    """按安全字段白名单过滤额度卡片，递归剥离 token/uid/api_key/cookie/endpoint 等敏感键。"""
+    if not isinstance(card, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for raw_key, raw_value in card.items():
+        key = str(raw_key)
+        if _is_sensitive_quota_key(key) or key not in QUOTA_BROADCAST_CARD_FIELDS:
+            continue
+        cleaned[key] = _sanitize_quota_broadcast_value(raw_value)
+    return cleaned
 
 
 def _clamp_agy_auto_compact_tokens(value: float | int) -> int:
@@ -255,11 +457,40 @@ def context_catalog(db: HubDatabase):
 AGY_QUOTA_SETTING_KEY = "agy_quota_snapshot"
 
 
+_TAILAI_HOME_CACHE: dict[tuple[Any, ...], Path] = {}
+_TAILAI_HOME_LOCK = Lock()
+
+
+def _tailai_home_env_key() -> tuple[Any, ...]:
+    """采集影响桌面/服务器主目录解析的环境因子，环境变化时自动失效缓存。"""
+    return (
+        bool(getattr(hub_config, 'IS_FROZEN', False)),
+        os.environ.get('HUB_USER_DATA_DIR') or '',
+        os.environ.get('HUB_CLI_HOME_DIR') or '',
+        os.environ.get('USERPROFILE') or '',
+        os.environ.get('HOME') or '',
+        pwd is None,
+    )
+
+
 def _get_tailai_home() -> Path:
-    if hub_config.is_desktop_local_mode() or pwd is None:
-        return hub_config.get_default_cli_home()
-    pw = hub_config.get_runner_pw()
-    return Path(pw.pw_dir) if pw is not None else HOME_DIR
+    key = _tailai_home_env_key()
+    cached = _TAILAI_HOME_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _TAILAI_HOME_LOCK:
+        cached = _TAILAI_HOME_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if hub_config.is_desktop_local_mode() or pwd is None:
+            resolved = hub_config.get_default_cli_home()
+        else:
+            try:
+                resolved = Path(pwd.getpwnam("crewdeck").pw_dir)
+            except KeyError:
+                resolved = HOME_DIR
+        _TAILAI_HOME_CACHE[key] = resolved
+        return resolved
 
 
 def _decode_jwt_payload(jwt_str: str) -> dict[str, Any]:
@@ -1808,6 +2039,12 @@ class QuotaInspector:
         self._inflight_cards: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
         # 单账号按需实时探测的单飞表：同一循环/引擎/账号/归一化模型并发时共享同一笔探测。
         self._inflight_live_queries: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
+        # 单引擎额度刷新单飞表：按 (事件循环, 引擎, 账号, 模型) 合并并发请求。
+        self._engine_refresh_tasks: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
+        # 每键最近一次刷新完成时间与卡片，用于 15 秒内直接返回缓存。
+        self._engine_refresh_recent: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+        # 全局额度刷新并发信号量（每个事件循环独立持有，上限恒为 2）。
+        self._quota_refresh_semaphores: dict[int, asyncio.Semaphore] = {}
 
         self._clients = {}
         self._pool_keepers = {}
@@ -1885,6 +2122,7 @@ class QuotaInspector:
     def invalidate_cache(self) -> None:
         ea.invalidate_snapshots(self, 'snapshot')
         self.remote_quota_store.invalidate()
+        self._engine_refresh_recent.clear()
 
     async def cancel_pending_refreshes(self) -> None:
         # 强刷及 AGY 探测有单飞保护，退出时也须显式取消内部任务。
@@ -1894,12 +2132,14 @@ class QuotaInspector:
         # 单卡在途探测同样登记在这里，退出时一并取消并等待，避免跨事件循环遗留任务。
         inflight = [task for task in self._inflight_cards.values() if not task.done()]
         live_inflight = [task for task in self._inflight_live_queries.values() if not task.done()]
-        for task in (*tasks, *inflight, *live_inflight):
+        engine_refresh = [task for task in self._engine_refresh_tasks.values() if not task.done()]
+        for task in (*tasks, *inflight, *live_inflight, *engine_refresh):
             task.cancel()
-        await asyncio.gather(*tasks, *inflight, *live_inflight,
+        await asyncio.gather(*tasks, *inflight, *live_inflight, *engine_refresh,
                              cancel_agy_quota_probes(self.exit_router), return_exceptions=True)
         self._inflight_cards.clear()
         self._inflight_live_queries.clear()
+        self._engine_refresh_tasks.clear()
 
     def agy_refresh_due(self, *, max_age: float) -> bool:
         account = ea.active(self.db, 'agy')
@@ -1913,6 +2153,65 @@ class QuotaInspector:
 
     def _home(self, engine):
         return ea.home(engine, ea.active(self.db, engine), ea._default_home(engine))
+
+    def _last_used_at_by_engine(self) -> dict[str, float]:
+        """按引擎查询最近一次助手消息时间，SQL 精确命中 idx_messages_billing。"""
+        if self.db is None:
+            return {}
+        try:
+            with closing(self.db._reader()) as conn:
+                rows = conn.execute(
+                    "SELECT engine, MAX(created_at) AS last_used_at FROM messages "
+                    "WHERE inherited=0 AND role='assistant' AND exit_id!='pc_imported' "
+                    "GROUP BY engine"
+                ).fetchall()
+        except Exception:
+            return {}
+        result: dict[str, float] = {}
+        for row in rows:
+            try:
+                engine = str(row['engine'] or '').strip()
+                stamp = row['last_used_at']
+            except Exception:
+                engine = str(row[0] or '').strip()
+                stamp = row[1] if len(row) > 1 else None
+            if engine and isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                result[engine] = float(stamp)
+        return result
+
+    def _attach_quota_timestamps(self, cards: Any, *, now: float | None = None,
+                                 last_used_map: dict[str, float] | None = None) -> list[dict[str, Any]]:
+        """为每张额度卡片补齐 updated_at（Unix 秒）与按引擎的 last_used_at。"""
+        stamp = time.time() if now is None else float(now)
+        usage = self._last_used_at_by_engine() if last_used_map is None else last_used_map
+        out: list[dict[str, Any]] = []
+        for raw in cards if isinstance(cards, (list, tuple)) else ():
+            if not isinstance(raw, dict):
+                out.append(raw)
+                continue
+            card = dict(raw)
+            updated = card.get('updated_at')
+            if isinstance(updated, (int, float)) and not isinstance(updated, bool) and updated > 0:
+                card['updated_at'] = float(updated)
+            else:
+                card['updated_at'] = stamp
+            engine = str(card.get('engine') or '').strip()
+            card['last_used_at'] = usage.get(engine)
+            out.append(card)
+        return out
+
+    def _merge_engine_card(self, current: Any, engine: str, card: dict[str, Any]) -> list[dict[str, Any]]:
+        """将单引擎最新卡片原位合并进配额快照列表。"""
+        if isinstance(current, list):
+            merged = [dict(item) if isinstance(item, dict) else item for item in current]
+        else:
+            merged = [self._local_card(key) for key in ENGINE_SPECS]
+        for index, item in enumerate(merged):
+            if isinstance(item, dict) and item.get('engine') == engine:
+                merged[index] = dict(card)
+                return merged
+        merged.append(dict(card))
+        return merged
 
     def _resolve_agy_query_model(self, model: str | None, account: str) -> str | None:
         """按显式模型、线程偏好、账号偏好和默认模型依次解析本次查额模型。"""
@@ -1930,7 +2229,7 @@ class QuotaInspector:
     async def _agy_query_timeout_result(self, model: str | None, home: Path | None = None) -> dict[str, Any]:
         """构造统一超时结果，同时保留历史成功快照并记录失败冷却。"""
         account = ea.active(self.db, 'agy')
-        error = "AGY 配额查询超时"
+        error = "Antigravity 配额查询超时"
         self._record_agy_query_failure(account, error)
         q_card = await self._inspect_agy_quota(home or self._home('agy'))
         q_card.update(stale=True, error=error, note=f"本次刷新未取到有效额度（{error}）")
@@ -1942,19 +2241,46 @@ class QuotaInspector:
             probed = await probe_agy_quota_interactive(
                 self.exit_router, home, model=model, db=self.db, exit_id=self._probe_exit_id('agy'))
         except TimeoutError:
-            probed = {"error": "AGY 配额查询超时"}
+            probed = {"error": "Antigravity 配额查询超时"}
         except Exception as exc:
-            probed = {"error": f"AGY 配额查询异常（{type(exc).__name__}）"}
+            probed = {"error": f"Antigravity 配额查询异常（{type(exc).__name__}）"}
         windows = probed.get("windows") or []
         error = probed.get("error")
         if probed.get("auth_required"):
-            error = error or "AGY 尚未登录"
-        elif not probed.get("ok") or not (windows or probed.get("credits")):
-            # 上游只返回非 5h 新桶或仅返回点数时同样视为有效结果。
+            error = error or "Antigravity 尚未登录"
+        elif not probed.get("ok") or not (
+            windows or probed.get("credits") or probed.get("teams_quota")
+            or probed.get("ai_credits") or probed.get("bucketless")
+        ):
+            # 上游只返回非 5h 新桶、Teams Quota/AI Credits 或仅返回点数时同样视为有效结果。
             error = error or ("未解析到任何有效额度窗口或点数" if not windows else "未解析到有效额度窗口")
         if not error:
-            snap = {"queried_model": model, "windows": windows, "credits": probed.get("credits"), "updated_at": time.time(),
-                    "stale": False, "error": None}
+            meta = _agy_metadata(probed)
+            snap_payload = {
+                **probed,
+                "windows": windows,
+                "tier": meta["tier"],
+                "plan_name": meta["plan_name"],
+                "multiplier": meta["multiplier"],
+                "quota_multiplier": meta["quota_multiplier"],
+                "personal_ultra_assumption": meta["personal_ultra_assumption"],
+            }
+            snap = {
+                "queried_model": model,
+                "windows": _agy_normalized_windows(snap_payload),
+                "credits": probed.get("credits"),
+                "tier": meta["tier"],
+                "plan_name": meta["plan_name"],
+                "teams_quota": probed.get("teams_quota"),
+                "ai_credits": probed.get("ai_credits"),
+                "bucketless": bool(probed.get("bucketless")),
+                "multiplier": meta["multiplier"],
+                "quota_multiplier": meta["quota_multiplier"],
+                "personal_ultra_assumption": meta["personal_ultra_assumption"],
+                "updated_at": time.time(),
+                "stale": False,
+                "error": None,
+            }
             if self.db is not None:
                 self.db.set_setting(ea.scoped(AGY_QUOTA_SETTING_KEY, account), snap)
             self._agy_live_cache[account] = snap
@@ -2057,15 +2383,18 @@ class QuotaInspector:
                 except Exception as exc:
                     return {
                         "ok": False, "engine": engine, "account": target_account, "card": {},
-                        "error": f"AGY 配额查询异常（{type(exc).__name__}）",
+                        "error": f"Antigravity 配额查询异常（{type(exc).__name__}）",
                     }
                 raw_card = data.get("quota") if isinstance(data, dict) else None
                 card = dict(raw_card) if isinstance(raw_card, dict) else {}
             _mark_live_query_support(card, engine)
+            if card:
+                card.setdefault('engine', engine)
+                card = self._attach_quota_timestamps([card])[0]
             ok = bool(data.get("ok")) if isinstance(data, dict) else False
-            error = data.get("error") if isinstance(data, dict) else "AGY 配额查询失败"
+            error = data.get("error") if isinstance(data, dict) else "Antigravity 配额查询失败"
             if not ok and not error:
-                error = "AGY 配额查询失败"
+                error = "Antigravity 配额查询失败"
             if target_account == active_id:
                 self._invalidate_active_quota_snapshot()
             return {
@@ -2090,6 +2419,9 @@ class QuotaInspector:
                     }
             card = dict(raw_card) if isinstance(raw_card, dict) else {}
             _mark_live_query_support(card, engine)
+            if card:
+                card.setdefault('engine', engine)
+                card = self._attach_quota_timestamps([card])[0]
             error = str(card.get("error") or "").strip()
             if not error and card.get("logged_in") is False:
                 error = str(card.get("note") or "未登录或未配置凭据").strip()
@@ -2165,7 +2497,7 @@ class QuotaInspector:
                         try:
                             card = (await asyncio.wait_for(self._query_agy_quota_bound(), timeout=AGY_QUOTA_QUERY_TIMEOUT_SECONDS))['quota']
                         except Exception as exc:
-                            reason = "AGY 配额查询超时" if isinstance(exc, TimeoutError) else "AGY 配额查询失败"
+                            reason = "Antigravity 配额查询超时" if isinstance(exc, TimeoutError) else "Antigravity 配额查询失败"
                             self._record_agy_query_failure(ea.active(self.db, 'agy'), reason)
                             card = dict(await self._inspect_agy_quota(home), stale=True, error=reason)
                     else:
@@ -2257,16 +2589,24 @@ class QuotaInspector:
                 raise result
             if isinstance(result, Exception):
                 acct_id = str(item["id"])
+                binding = eng_bindings.get(acct_id)
                 result = dict(engine=engine, name=ENGINE_SPECS[engine]["name"], account_id=acct_id,
                               account_label=str(item.get("name") or acct_id), is_active=acct_id == active_id,
-                              gateway_binding=eng_bindings.get(acct_id), windows=[], stale=True,
+                              gateway_binding=binding, windows=[], stale=True,
                               error="该账号配额查询失败")
+                if isinstance(binding, dict):
+                    result.update(
+                        provider_id=str(binding.get("provider_id") or ""),
+                        is_gateway_binding=True,
+                        source="网关通道",
+                    )
             cards.append(result)
         # 容量预测需读取历史样本，放到线程池执行，避免同步阻塞事件循环。
         enriched, _ = await asyncio.to_thread(attach_quota_forecasts, self.db, cards)
         for item_card in enriched:
             if isinstance(item_card, dict):
                 item_card.setdefault("forecasts", [])
+        enriched = self._attach_quota_timestamps(enriched)
         # 整轮探测结束后批量落盘积分快照，并按账号索引清理已删除账号。
         self._persist_credit_cards(engine, cards, prune=True)
         return enriched
@@ -2316,12 +2656,126 @@ class QuotaInspector:
             return results
 
     @ea.pinned
-    async def get_all_quotas(self, force: bool = False, *, warm_after: float | None = None) -> list[dict[str, Any]]:
-        cards = await ea.snapshot(self, 'snapshot', 'quotas', 60).get(
-            lambda: [self._local_card(key) for key in ENGINE_SPECS],
-            lambda: self._refresh_quotas(force), force, warm_after=warm_after,
+    async def get_all_quotas(self, force: bool = False, *, warm_after: float | None = None,
+                             auto_refresh: bool | None = None) -> list[dict[str, Any]]:
+        snap = ea.snapshot(self, 'snapshot', 'quotas', 60)
+        initial = lambda: [self._local_card(key) for key in ENGINE_SPECS]
+        if auto_refresh is None:
+            # 默认读取路径只读缓存，不再自动触发后台全量刷新；显式 force=True 才强刷。
+            auto_refresh = bool(force)
+        cards = await snap.get(
+            initial,
+            lambda: self._refresh_quotas(bool(force)),
+            bool(force),
+            warm_after=None if force else warm_after,
+            auto_refresh=bool(auto_refresh),
         )
-        return [await self._inspect_agy_quota(self._home('agy')) if card['engine'] == 'agy' else card for card in cards]
+        if not isinstance(cards, list):
+            cards = initial()
+        # 不再在每次读取时无条件重跑 _inspect_agy_quota；仅强刷或单引擎刷新时更新。
+        return self._attach_quota_timestamps(cards)
+
+    async def get_cached_quotas(self) -> list[dict[str, Any]]:
+        """只读配额缓存；已有内存/持久化快照时直接返回，绝不触发后台刷新。"""
+        return await self.get_all_quotas(force=False, auto_refresh=False)
+
+    def _quota_refresh_semaphore(self) -> asyncio.Semaphore:
+        """按事件循环取全局并发信号量，限制所有单引擎额度刷新并发不超过 2。"""
+        loop = asyncio.get_running_loop()
+        key = id(loop)
+        semaphore = self._quota_refresh_semaphores.get(key)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(2)
+            self._quota_refresh_semaphores[key] = semaphore
+        return semaphore
+
+    async def refresh_engine_quota(self, engine: str, *, model: str | None = None,
+                                   account: str | None = None) -> dict[str, Any]:
+        """单引擎单飞刷新并合并进当前 SWR 快照；多账号引擎传 account 时只刷该账号。"""
+        engine = str(engine or '').strip()
+        if engine not in ENGINE_SPECS:
+            raise ValueError('不支持的引擎')
+        raw_account = str(account).strip() if account not in (None, '') else ''
+        if self.db is not None:
+            target = (ea.choose(self.db, engine, raw_account, allow_initial_default=True)
+                      if raw_account else ea.active(self.db, engine))
+        else:
+            target = raw_account or ea.DEFAULT
+        norm_model = str(model or '').strip().lower()
+        loop = asyncio.get_running_loop()
+        key = (id(loop), engine, target, norm_model)
+        recent = self._engine_refresh_recent.get(key)
+        if recent is not None and time.monotonic() - recent[0] < ENGINE_REFRESH_COOLDOWN_SECONDS:
+            return dict(recent[1])
+        existing = self._engine_refresh_tasks.get(key)
+        if existing is not None and not existing.done():
+            return dict(await asyncio.shield(existing))
+
+        semaphore = self._quota_refresh_semaphore()
+
+        async def _do() -> dict[str, Any]:
+            async with semaphore:
+                if engine in LIVE_QUOTA_ENGINES:
+                    with ea.bound(self.db, engine, target):
+                        result = await self.inspect_engine_account(
+                            engine, account=target, force=True, model=model,
+                        )
+                    raw_card = result.get('card') if isinstance(result, dict) else None
+                    card = dict(raw_card) if isinstance(raw_card, dict) else {}
+                    if not card:
+                        card = self._local_card(engine)
+                else:
+                    with ea.bound(self.db, engine, target):
+                        raw_card = await self._engine_quota_card(
+                            engine, force=True, main_refresh=True,
+                        )
+                    card = dict(raw_card) if isinstance(raw_card, dict) else self._local_card(engine)
+            card.setdefault('engine', engine)
+            card.setdefault('installed', self._engine_installed(engine))
+            card['account_id'] = target
+            if not card.get('account_label'):
+                label = target
+                if self.db is not None:
+                    try:
+                        group = ea.accounts(self.db, engine)
+                        for item in group.get('items') or []:
+                            if str(item.get('id') or '') == target:
+                                label = str(item.get('name') or target)
+                                break
+                    except Exception:
+                        pass
+                card['account_label'] = label
+            active_id = ea.active(self.db, engine) if self.db is not None else ea.DEFAULT
+            card['is_active'] = target == active_id
+            _mark_live_query_support(card, engine)
+            card = self._attach_quota_timestamps([card])[0]
+            if engine != 'agy':
+                card['updated_at'] = time.time()
+            if self.db is not None:
+                with ea.bound(self.db, fresh=True):
+                    snap = ea.snapshot(self, 'snapshot', 'quotas', 60)
+                    await snap.update_value(
+                        lambda current: self._merge_engine_card(current, engine, card),
+                    )
+            else:
+                snap = self.snapshot
+                await snap.update_value(
+                    lambda current: self._merge_engine_card(current, engine, card),
+                )
+            self._engine_refresh_recent[key] = (time.monotonic(), dict(card))
+            return card
+
+        task = loop.create_task(_do())
+        self._engine_refresh_tasks[key] = task
+
+        def _cleanup(done: asyncio.Task[dict[str, Any]]) -> None:
+            if self._engine_refresh_tasks.get(key) is done:
+                self._engine_refresh_tasks.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+        return dict(await asyncio.shield(task))
 
     async def _inspect_gateway_card(self, key: str, *, force: bool = False) -> dict[str, Any]:
         """在本地网关卡片上合并绑定渠道的远端额度。"""
@@ -2333,6 +2787,9 @@ class QuotaInspector:
                 card.update(to_quota_card_fields(
                     rq, provider_name=row.get('provider_name', ''), base_note=card.get('note', ''),
                 ))
+                # 远端余额查询与该引擎是否具备官方查额接口无关。
+                card['can_query_live'] = True
+                card['live_query_supported'] = True
         return card
 
     def _local_card(self, key):
@@ -2377,7 +2834,7 @@ class QuotaInspector:
         cards = await asyncio.gather(*(
             self._engine_quota_card(engine, force=force, main_refresh=True) for engine in ENGINE_SPECS
         ))
-        return list(cards)
+        return self._attach_quota_timestamps(list(cards))
 
     async def _refresh_droid_auth(self, home: Path) -> bool:
         """调用原生 droid doctor --checks auth 触发 WorkOS refresh_token 自动续期。"""
@@ -2745,15 +3202,23 @@ class QuotaInspector:
             "live_query_supported": True,
             "logged_in": False,
             "plan": "",
+            "plan_name": "",
+            "tier": "personal",
             "account": "",
             "windows": [],
             "credits": None,
+            "teams_quota": None,
+            "ai_credits": None,
+            "bucketless": False,
+            "multiplier": None,
+            "quota_multiplier": None,
+            "personal_ultra_assumption": False,
             "source": "",
             "tui_cmd": "agy",
             "stale": True,
             "updated_at": None,
             "error": query_error,
-            "note": "尚未登录 AGY CLI",
+            "note": "尚未登录 Antigravity CLI",
         }
 
         base_info['logged_in'] = has_local_auth(home, 'agy')
@@ -2768,20 +3233,36 @@ class QuotaInspector:
                 snap = saved
                 self._agy_live_cache[account] = saved
 
-        if isinstance(snap, dict) and snap.get("windows"):
-            base_info["windows"] = list(snap.get("windows") or [])
-            base_info['queried_model'] = snap.get('queried_model')
-            base_info["credits"] = snap.get("credits")
-            base_info["source"] = "上次成功查询快照"
-            updated = snap.get("updated_at")
-            base_info["updated_at"] = float(updated) if isinstance(updated, (float, int)) else None
-            error = query_error or snap.get("error")
-            base_info["error"] = error
-            base_info["stale"] = bool(error or snap.get("stale"))
-            stamp = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(updated)) if updated else "时间未知"
-            prefix = f"本次刷新未取到有效额度（{error}），以下为" if error else "显示"
-            base_info["note"] = f"{prefix}上次成功结果（{stamp}）"
-            return base_info
+        if isinstance(snap, dict):
+            meta = _agy_metadata(snap)
+            base_info["tier"] = meta["tier"]
+            base_info["plan_name"] = meta["plan_name"]
+            base_info["multiplier"] = meta["multiplier"]
+            base_info["quota_multiplier"] = meta["quota_multiplier"]
+            base_info["personal_ultra_assumption"] = meta["personal_ultra_assumption"]
+            if meta["plan_name"]:
+                base_info["plan"] = meta["plan_name"]
+            elif base_info["logged_in"] and not base_info["plan"]:
+                base_info["plan"] = "Antigravity"
+            base_info["teams_quota"] = snap.get("teams_quota")
+            base_info["ai_credits"] = snap.get("ai_credits")
+            base_info["bucketless"] = bool(snap.get("bucketless"))
+            snap_payload = {**snap, **meta, "teams_quota": snap.get("teams_quota"), "ai_credits": snap.get("ai_credits")}
+            snap_windows = _agy_normalized_windows(snap_payload)
+            if snap_windows or snap.get("teams_quota") or snap.get("ai_credits") or snap.get("bucketless"):
+                base_info["windows"] = snap_windows
+                base_info['queried_model'] = snap.get('queried_model')
+                base_info["credits"] = snap.get("credits")
+                base_info["source"] = "上次成功查询快照"
+                updated = snap.get("updated_at")
+                base_info["updated_at"] = float(updated) if isinstance(updated, (float, int)) else None
+                error = query_error or snap.get("error")
+                base_info["error"] = error
+                base_info["stale"] = bool(error or snap.get("stale"))
+                stamp = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(updated)) if updated else "时间未知"
+                prefix = f"本次刷新未取到有效额度（{error}），以下为" if error else "显示"
+                base_info["note"] = f"{prefix}上次成功结果（{stamp}）"
+                return _apply_agy_metadata(base_info)
 
         if query_error:
             base_info["note"] = f"本次刷新未取到有效额度（{query_error}），暂无历史成功结果"

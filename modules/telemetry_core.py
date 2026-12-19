@@ -97,6 +97,45 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "step-5-preview": (1.00, 0.10, 2.70),
     "step-3.7-flash": (0.20, 0.04, 1.15),
     "step-3.5-flash": (0.10, 0.02, 0.30),
+    # 数据库已产生实际用量但此前缺失的模型（输入 / 缓存命中 / 输出，每百万 token）。
+    "gpt-6.3-astra": (8.00, 0.40, 40.00),
+    "minimax-m4": (0.80, 0.05, 3.10),
+    "minimax-m3": (0.30, 0.06, 1.20),
+    "minimax-m2.7": (0.30, 0.06, 1.20),
+    "deepseek-v4.1-flash-sg": (0.14, 0.02, 0.28),
+    "deepseek-v4-flash-0731": (0.14, 0.014, 0.28),
+    # Google Gemini 缺失模型（gemini-helium 自动覆盖思考档位后缀，flash-lite 自动覆盖 provider 前缀）。
+    "gemini-helium": (1.50, 0.075, 7.50),
+    "gemini-3.8-flash": (0.75, 0.075, 3.75),
+    "gemini-3.7-flash": (0.75, 0.075, 3.75),
+    "gemini-3.6-flash": (0.75, 0.075, 3.75),
+    "gemini-3.5-flash": (1.50, 0.15, 9.00),
+    "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
+    "gemini-3-flash-preview": (0.50, 0.05, 3.00),
+    "gemini-3.1-pro-preview": (1.50, 0.15, 10.00),
+    # xAI Grok 系列（标准上下文 <200K）。
+    "grok-4.7": (2.00, 0.50, 6.00),
+    "grok-4.6": (2.00, 0.50, 6.00),
+    "grok-4.5": (2.00, 0.30, 6.00),
+    # OpenAI GPT-5.5 及 Fast / Ultrafast 变体（Fast 为标准价 2x，Ultrafast 为 6x）。
+    "gpt-5.5": (5.00, 0.50, 30.00),
+    "gpt-5.5-pro": (30.00, 3.00, 180.00),
+    "gpt-5.5-fast": (10.00, 1.00, 60.00),
+    "gpt-6.1-sol-ultrafast": (12.00, 0.60, 60.00),
+    "gpt-6-sol-fast": (4.00, 0.20, 20.00),
+    "gpt-6-luna-fast": (0.20, 0.02, 1.00),
+    "gpt-5.6-sol-fast": (8.00, 0.80, 40.00),
+    "gpt-5.4-fast": (5.00, 0.50, 30.00),
+    "gpt-5.4-mini-fast": (0.80, 0.08, 3.20),
+    "gpt-5.3-codex-fast": (4.00, 0.40, 16.00),
+    # Anthropic Claude Opus Fast 变体（Fast 为标准价 2x）。
+    "claude-opus-5-5-fast": (8.00, 0.40, 40.00),
+    "claude-opus-5-fast": (10.00, 1.00, 50.00),
+    "claude-opus-4-8-fast": (10.00, 1.00, 50.00),
+    # 阿里 Qwen / Mistral / NVIDIA。
+    "qwen3.8-max": (2.00, 0.25, 6.00),
+    "mistral-medium-3.5": (1.50, 0.15, 7.50),
+    "nemotron-3-ultra": (0.30, 0.03, 1.20),
 }
 
 # 运行时单价覆盖表，键为清洗后的小写模型 ID，值为 (输入, 缓存, 输出) 每百万 token 单价。

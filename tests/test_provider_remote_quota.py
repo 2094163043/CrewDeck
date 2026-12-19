@@ -12,17 +12,18 @@ from fastapi.testclient import TestClient
 
 from modules import cli_runners as cli, custom_providers as cp, engine_accounts as ea
 from modules import gateway_bridge as gb, http_routes, provider_remote_quota as quota, subagent_harness as harness
+from modules import usage_core
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 
 
 API_KEY = 'test-only-remote-quota-secret'
 OTHER_API_KEY = 'test-only-ordinary-provider-secret'
-BASE_URL = 'https://co.example.test'
+BASE_URL = 'https://co.provider.example'
 UPSTREAM_TEXT = 'upstream-private-response-text'
 
 
-def make_provider(provider_id='air-outer', **overrides):
+def make_provider(provider_id='provider', **overrides):
     provider = dict(
         id=provider_id,
         name='测试渠道',
@@ -30,7 +31,6 @@ def make_provider(provider_id='air-outer', **overrides):
         api_key=API_KEY,
         has_key=True,
         default_exit='direct',
-        remote_quota={'enabled': True, 'preset': 'usage_summary'},
     )
     provider.update(overrides)
     return provider
@@ -62,8 +62,8 @@ def mock_client(monkeypatch, handler):
     BASE_URL,
     BASE_URL + '/',
     BASE_URL + '/v1',
-    'https://CO.EXAMPLE.TEST.',
-    '  https://co.example.test  ',
+    'https://CO.provider.example.',
+    '  https://co.provider.example  ',
 ])
 def test_supports_remote_quota_whitelist(base_url):
     assert quota.supports_remote_quota(make_provider(base_url=base_url))
@@ -72,17 +72,17 @@ def test_supports_remote_quota_whitelist(base_url):
 
 
 @pytest.mark.parametrize('base_url', [
-    'http://co.example.test',
-    'https://co.example.test@evil.example',
+    'http://co.provider.example',
+    'https://sub.co.provider.example',
+    'https://co.provider.example.evil.example',
+    'https://other.example',
+    'https://co.provider.example@evil.example',
     'https://[invalid',
     '',
     None,
 ])
 def test_supports_remote_quota_rejects_unsafe_urls(base_url):
-    assert not quota.supports_remote_quota(make_provider(
-        base_url=base_url,
-        remote_quota={'enabled': True, 'preset': 'custom', 'url': base_url},
-    ))
+    assert not quota.supports_remote_quota(make_provider(base_url=base_url))
 
 
 def test_supports_remote_quota_rejects_missing_key_or_non_dict():
@@ -141,12 +141,12 @@ def test_format_quota_amount_rejects_invalid_numbers(value):
     ('PTS', '100 PTS', '25 PTS', '75 PTS'),
 ])
 def test_parse_limited_quota(currency, total_text, used_text, remaining_text):
-    result = quota.parse_usage_summary_cost_payload(
+    result = quota.parse_air_outer_cost_payload(
         make_payload(cost_currency=currency), now=1234.5
     )
     assert result == dict(
         ok=True,
-        provider_kind='usage_summary',
+        provider_kind='air_outer',
         unlimited=False,
         total=100.0,
         used=25.0,
@@ -161,11 +161,12 @@ def test_parse_limited_quota(currency, total_text, used_text, remaining_text):
         remaining_text=remaining_text,
         updated_at=1234.5,
         error='',
+        balance_only=False,
     )
 
 
 def test_parse_accepts_top_level_summary_and_normalizes_metadata():
-    result = quota.parse_usage_summary_cost_payload(dict(
+    result = quota.parse_air_outer_cost_payload(dict(
         usage_summary=dict(total=3, used=1, cost_currency='  usd  ', period_key='  period-1  '),
     ), now=0)
     assert result['total'] == 3.0
@@ -178,7 +179,7 @@ def test_parse_accepts_top_level_summary_and_normalizes_metadata():
 
 
 def test_parse_caps_percentage_and_clamps_calculated_remaining_to_zero():
-    result = quota.parse_usage_summary_cost_payload(make_payload(total=10, used=12.5))
+    result = quota.parse_air_outer_cost_payload(make_payload(total=10, used=12.5))
     assert result['remaining'] == 0.0
     assert result['remaining_text'] == '$0'
     assert result['used_pct'] == 100.0
@@ -186,31 +187,31 @@ def test_parse_caps_percentage_and_clamps_calculated_remaining_to_zero():
 
 
 def test_parse_validates_explicit_remaining():
-    result = quota.parse_usage_summary_cost_payload(make_payload(total=10, used=8, remaining=2.5))
+    result = quota.parse_air_outer_cost_payload(make_payload(total=10, used=8, remaining=2.5))
     assert result['remaining'] == 2.5
     for invalid in (-1, True, float('nan'), float('inf'), 'bad'):
         with pytest.raises(ValueError):
-            quota.parse_usage_summary_cost_payload(make_payload(remaining=invalid))
+            quota.parse_air_outer_cost_payload(make_payload(remaining=invalid))
 
 
 def test_parse_null_remaining_uses_calculated_remaining():
-    result = quota.parse_usage_summary_cost_payload(make_payload(total=10, used=8, remaining=None))
+    result = quota.parse_air_outer_cost_payload(make_payload(total=10, used=8, remaining=None))
     assert result['remaining'] == 2.0
     assert result['remaining_text'] == '$2'
-    exhausted = quota.parse_usage_summary_cost_payload(make_payload(total=10, used=12, remaining=None))
+    exhausted = quota.parse_air_outer_cost_payload(make_payload(total=10, used=12, remaining=None))
     assert exhausted['remaining'] == 0.0
     assert exhausted['remaining_text'] == '$0'
 
 
 def test_parse_zero_total_has_no_percentages():
-    result = quota.parse_usage_summary_cost_payload(make_payload(total=0, used=0, remaining=0))
+    result = quota.parse_air_outer_cost_payload(make_payload(total=0, used=0, remaining=0))
     assert result['ok'] is True
     assert result['used_pct'] is None
     assert result['remaining_pct'] is None
 
 
 def test_parse_unlimited_quota_requires_only_used():
-    result = quota.parse_usage_summary_cost_payload(dict(
+    result = quota.parse_air_outer_cost_payload(dict(
         data=dict(usage_summary=dict(
             unlimited=True,
             used=0.0025,
@@ -221,7 +222,7 @@ def test_parse_unlimited_quota_requires_only_used():
     ), now=99)
     assert result == dict(
         ok=True,
-        provider_kind='usage_summary',
+        provider_kind='air_outer',
         unlimited=True,
         total=None,
         used=0.0025,
@@ -236,13 +237,14 @@ def test_parse_unlimited_quota_requires_only_used():
         remaining_text='不限',
         updated_at=99,
         error='',
+        balance_only=False,
     )
 
 
 @pytest.mark.parametrize('payload', [None, [], {}, dict(data=[]), dict(data=None), dict(data=dict(usage_summary=[]))])
 def test_parse_rejects_malformed_structure(payload):
     with pytest.raises(ValueError, match='^响应格式异常$'):
-        quota.parse_usage_summary_cost_payload(payload)
+        quota.parse_air_outer_cost_payload(payload)
 
 
 @pytest.mark.parametrize('field', ['used', 'total'])
@@ -250,14 +252,14 @@ def test_parse_rejects_malformed_structure(payload):
 def test_parse_rejects_invalid_numeric_fields(field, invalid):
     payload = make_payload(**{field: invalid})
     with pytest.raises(ValueError):
-        quota.parse_usage_summary_cost_payload(payload)
+        quota.parse_air_outer_cost_payload(payload)
 
 
 def test_error_remote_quota_is_redacted_and_truncated():
     result = quota.error_remote_quota(API_KEY + 'x' * 100, now=42)
     assert result == dict(
         ok=False,
-        provider_kind='usage_summary',
+        provider_kind='air_outer',
         unlimited=None,
         total=None,
         used=None,
@@ -339,10 +341,10 @@ def test_fetch_uses_fixed_endpoint_proxy_timeout_and_exact_auth_headers(monkeypa
     assert len(requests) == 1
     request = requests[0]
     assert request.method == 'GET'
-    assert str(request.url) == BASE_URL + '/desk/v2/open/cost'
+    assert str(request.url) == quota.AIR_OUTER_COST_URL
     assert request.headers['authorization'] == f'Bearer {API_KEY}'
     assert request.headers['accept'] == 'application/json'
-    assert request.headers['user-agent'] == 'CrewDeck/2.1'
+    assert request.headers['user-agent'] == 'CrewDeck-Hub/2.1'
     assert set(name for name in request.headers if name not in {
         'host', 'accept', 'accept-encoding', 'authorization', 'user-agent', 'content-length', 'connection',
     }) == set()
@@ -374,7 +376,7 @@ def test_fetch_unsupported_or_missing_key_never_opens_client(monkeypatch):
 
     monkeypatch.setattr(quota.httpx, 'AsyncClient', forbidden)
     store = quota.ProviderRemoteQuotaStore()
-    assert asyncio.run(store.fetch_provider(make_provider(base_url='http://co.example.test'), None)) is None
+    assert asyncio.run(store.fetch_provider(make_provider(base_url='http://co.provider.example'), None)) is None
     missing = asyncio.run(store.fetch_provider(make_provider(has_key=True, api_key=''), None))
     assert missing['ok'] is False
     assert missing['error'] == '未配置渠道密钥'
@@ -502,7 +504,7 @@ def test_fetch_all_queries_supported_providers_concurrently(monkeypatch):
     mock_client(monkeypatch, handler)
     providers = [
         make_provider('first'),
-        make_provider('unsupported', base_url='https://other.example', remote_quota=None),
+        make_provider('unsupported', base_url='https://other.example'),
         make_provider('second'),
     ]
     results = asyncio.run(quota.ProviderRemoteQuotaStore().fetch_all(providers, None))
@@ -517,20 +519,23 @@ def test_fetch_all_queries_supported_providers_concurrently(monkeypatch):
     ('2026-12', '周期 2026-12', 'STEP 额度（2026-12）'),
 ])
 def test_total_and_date_period_labels(period_key, period_label, expected):
-    remote = quota.parse_usage_summary_cost_payload(make_payload(period_key=period_key), now=123)
+    remote = quota.parse_air_outer_cost_payload(make_payload(period_key=period_key), now=123)
     assert remote['period_label'] == period_label
     assert quota.to_quota_card_fields(remote, provider_name='STEP')['windows'][0]['label'] == expected
 
 
 def test_to_quota_card_fields_limited_falls_back_to_period_key():
-    remote = quota.parse_usage_summary_cost_payload(make_payload(period_key='total'), now=123)
+    remote = quota.parse_air_outer_cost_payload(make_payload(period_key='total'), now=123)
     remote.pop('period_label')
     assert quota.to_quota_card_fields(remote, provider_name='STEP')['windows'][0]['label'] == 'STEP 额度（累计）'
 
 
 def test_to_quota_card_fields_limited():
-    remote = quota.parse_usage_summary_cost_payload(make_payload(), now=123)
-    assert quota.to_quota_card_fields(remote, provider_name='Air Outer') == dict(
+    remote = quota.parse_air_outer_cost_payload(make_payload(), now=123)
+    card = quota.to_quota_card_fields(remote, provider_name='Air Outer')
+    assert {key: card[key] for key in (
+        'can_query_live', 'display_mode', 'stale', 'error', 'updated_at', 'windows',
+    )} == dict(
         can_query_live=True,
         display_mode='quota',
         stale=False,
@@ -546,14 +551,17 @@ def test_to_quota_card_fields_limited():
 
 
 def test_to_quota_card_fields_limited_default_name_and_no_period():
-    remote = quota.parse_usage_summary_cost_payload(make_payload(period_key=''), now=123)
+    remote = quota.parse_air_outer_cost_payload(make_payload(period_key=''), now=123)
     card = quota.to_quota_card_fields(remote)
     assert card['windows'][0]['label'] == '渠道 额度'
 
 
 def test_to_quota_card_fields_unlimited():
-    remote = quota.parse_usage_summary_cost_payload(make_payload(unlimited=True, used=5), now=123)
-    assert quota.to_quota_card_fields(remote, base_note='在线') == dict(
+    remote = quota.parse_air_outer_cost_payload(make_payload(unlimited=True, used=5), now=123)
+    card = quota.to_quota_card_fields(remote, base_note='在线')
+    assert {key: card[key] for key in (
+        'can_query_live', 'display_mode', 'stale', 'error', 'updated_at', 'windows', 'note',
+    )} == dict(
         can_query_live=True,
         display_mode='status',
         stale=False,
@@ -566,20 +574,84 @@ def test_to_quota_card_fields_unlimited():
 
 def test_to_quota_card_fields_failure():
     remote = quota.error_remote_quota('HTTP 500', now=123)
-    assert quota.to_quota_card_fields(remote, base_note='在线') == dict(
+    card = quota.to_quota_card_fields(remote, base_note='在线')
+    assert {key: card[key] for key in (
+        'can_query_live', 'display_mode', 'stale', 'error', 'updated_at', 'windows', 'note',
+    )} == dict(
         can_query_live=True,
         display_mode='status',
         stale=True,
-        error='',
+        error='HTTP 500',
         updated_at=123,
         windows=[],
         note='在线 · 远端额度暂不可用（HTTP 500）',
     )
 
 
+@pytest.mark.parametrize('mode', ['limited', 'balance_only', 'unlimited', 'failure'])
+def test_to_quota_card_fields_preserves_structured_fields_and_safe_snapshot(mode):
+    if mode == 'limited':
+        remote = quota.parse_air_outer_cost_payload(make_payload(), now=123)
+    elif mode == 'balance_only':
+        remote = quota._balance_result('deepseek', 12.5, 'CNY', 'monthly', now=123)
+    elif mode == 'unlimited':
+        remote = quota.parse_air_outer_cost_payload(
+            make_payload(unlimited=True, used=5), now=123,
+        )
+    else:
+        remote = quota.error_remote_quota('HTTP 500', now=123)
+    remote = dict(
+        remote, api_key=API_KEY, token='must-not-leak', secret='must-not-leak',
+        low_balance_threshold=12.5, low_balance_pct=10.0,
+    )
+
+    card = quota.to_quota_card_fields(remote, provider_name='STEP')
+
+    value_fields = (
+        'remaining_text', 'used_text', 'total_text', 'remaining', 'used', 'total',
+        'used_pct', 'remaining_pct', 'currency', 'period_key', 'period_label',
+        'balance_only', 'unlimited', 'provider_kind',
+        'low_balance_threshold', 'low_balance_pct',
+    )
+    for field in value_fields:
+        assert card[field] == remote.get(field)
+    assert card['remote_quota'] == dict(
+        ok=remote['ok'],
+        **{field: remote.get(field) for field in value_fields},
+        updated_at=123,
+        error=remote.get('error', ''),
+    )
+    assert card['error'] == (remote.get('error') if mode == 'failure' else '')
+    assert API_KEY not in repr(card)
+    assert 'must-not-leak' not in repr(card)
+
+
+def test_quota_broadcast_whitelist_preserves_structured_balance_fields():
+    required = {
+        'remaining_text', 'used_text', 'total_text', 'currency', 'remote_quota',
+        'budget', 'period_key', 'period_label', 'unlimited', 'provider_kind',
+    }
+    assert required <= usage_core.QUOTA_BROADCAST_CARD_FIELDS
+    card = usage_core.sanitize_quota_card_for_broadcast({
+        'remaining_text': '$75', 'used_text': '$25', 'total_text': '$100',
+        'currency': 'USD', 'period_key': 'monthly', 'period_label': '每月',
+        'unlimited': False, 'provider_kind': 'air_outer',
+        'remote_quota': {'ok': True, 'remaining': 75, 'api_key': API_KEY},
+        'budget': {'total_limit_usd': 100, 'token': 'must-not-leak'},
+        'api_key': API_KEY,
+    })
+    assert card['remaining_text'] == '$75'
+    assert card['used_text'] == '$25'
+    assert card['total_text'] == '$100'
+    assert card['remote_quota'] == {'ok': True, 'remaining': 75}
+    assert card['budget'] == {'total_limit_usd': 100}
+    assert API_KEY not in repr(card)
+    assert 'must-not-leak' not in repr(card)
+
+
 def test_to_quota_card_fields_none_and_zero_total():
     assert quota.to_quota_card_fields(None) == {}
-    assert quota.to_quota_card_fields(quota.parse_usage_summary_cost_payload(
+    assert quota.to_quota_card_fields(quota.parse_air_outer_cost_payload(
         make_payload(total=0, used=0)
     )) == {}
 
@@ -600,13 +672,15 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
     runner = cli.ThreadRunManager(db, router)
     try:
         step = cp.upsert_custom_provider(
-            db, 'STEP', 'https://co.example.test/v1', API_KEY,
+            db, 'STEP', 'https://co.provider.example/v1', API_KEY,
             'openai', 'direct', ['step-model'], provider_id='step',
-            remote_quota={'enabled': True, 'preset': 'usage_summary'},
         )
         ordinary = cp.upsert_custom_provider(
             db, '普通外部渠道', 'https://example.test/v1', OTHER_API_KEY,
             'openai', 'direct', ['ordinary-model'], provider_id='ordinary',
+        )
+        cp.set_provider_budget(
+            db, step['id'], daily_limit_usd=10.0, total_limit_usd=100.0,
         )
         gb.bind_cli(db, dict(
             engine='pi', provider_id=step['id'], activate=True, name='STEP 独立账号',
@@ -615,9 +689,10 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
         requests = []
 
         def handler(request):
-            if str(request.url) == BASE_URL + '/desk/v2/open/cost':
+            if str(request.url) == quota.AIR_OUTER_COST_URL:
                 requests.append(request)
-                return httpx.Response(200, json=make_payload(period_key='total'))
+                used = 25.0 if len(requests) == 1 else 30.0
+                return httpx.Response(200, json=make_payload(period_key='total', used=used))
             return httpx.Response(503, text=UPSTREAM_TEXT)
 
         mock_client(monkeypatch, handler)
@@ -641,19 +716,40 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
         headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
         with TestClient(app, headers=headers, client=('127.0.0.1', 50001)) as client:
             response = client.get('/api/usage/summary?force_quota=true')
+            assert response.status_code == 200
+            data = response.json()
+            pi_account_id = next(
+                card['account_id'] for card in data['quotas']
+                if card['engine'] == 'pi' for card in card.get('accounts_quotas') or []
+                if card.get('is_active')
+            )
+            refresh_response = client.post('/api/usage/quotas/refresh', json={
+                'engine': 'pi', 'account': pi_account_id,
+            })
 
-        assert response.status_code == 200
-        data = response.json()
-        assert len(requests) == 1
+        assert refresh_response.status_code == 200, refresh_response.text
+        refreshed = refresh_response.json()
+        assert refreshed['ok'] is True
+        assert refreshed['engine'] == 'pi'
+        assert refreshed['account'] == pi_account_id
+        assert refreshed['card']['remaining_text'] == '$70'
+        assert refreshed['card']['used_text'] == '$30'
+        assert refreshed['card']['total_text'] == '$100'
+        assert refreshed['card']['remote_quota']['remaining'] == 70.0
+        assert refreshed['card']['live_query_supported'] is True
+        assert len(requests) == 2
 
         providers = {provider['id']: provider for provider in data['custom_providers']}
         step_remote = providers[step['id']]['remote_quota']
         assert set(step_remote) == {
             'ok', 'provider_kind', 'unlimited', 'total', 'used', 'remaining',
             'used_pct', 'remaining_pct', 'currency', 'period_key', 'period_label', 'total_text',
-            'used_text', 'remaining_text', 'updated_at', 'error',
+            'used_text', 'remaining_text', 'updated_at', 'error', 'balance_only',
+            'low_balance_threshold', 'low_balance_pct',
         }
         assert step_remote['ok'] is True
+        assert step_remote['low_balance_threshold'] is None
+        assert step_remote['low_balance_pct'] == 5.0
         assert step_remote['period_key'] == 'total'
         assert step_remote['period_label'] == '累计'
         assert step_remote['used'] == 25.0
@@ -663,22 +759,50 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
         assert step_remote['total_text'] == '$100'
         assert step_remote['remaining_text'] == '$75'
         assert 'remote_quota' not in providers[ordinary['id']]
-        serialized = json.dumps(data, ensure_ascii=False)
+        serialized = json.dumps([data, refreshed], ensure_ascii=False)
         assert API_KEY not in serialized
         assert OTHER_API_KEY not in serialized
 
         pi_card = next(card for card in data['quotas'] if card['engine'] == 'pi')
+        assert pi_card['provider_id'] == step['id']
+        assert pi_card['is_gateway_binding'] is True
+        assert pi_card['source'] == '网关通道'
+        assert pi_card['live_query_supported'] is True
         assert pi_card['display_mode'] == 'quota'
         assert pi_card['windows'][0]['label'] == 'STEP 额度（累计）'
         assert pi_card['windows'][0]['used_pct'] == 25.0
         assert '剩余 $75 / $100' in pi_card['windows'][0]['value_text']
         assert '已用 $25' in pi_card['windows'][0]['value_text']
 
+        summary_account_cards = pi_card['accounts_quotas']
+        assert len(summary_account_cards) == 1
+        summary_active_card = summary_account_cards[0]
+        assert summary_active_card['account_id'] == pi_account_id
+        for card in (pi_card, summary_active_card):
+            assert card['remaining_text'] == '$75'
+            assert card['used_text'] == '$25'
+            assert card['total_text'] == '$100'
+            assert card['currency'] == 'USD'
+            assert card['period_key'] == 'total'
+            assert card['period_label'] == '累计'
+            assert card['balance_only'] is False
+            assert card['unlimited'] is False
+            assert card['remote_quota']['remaining'] == 75.0
+            assert card['remote_quota']['remaining_text'] == '$75'
+            assert card['remote_quota']['used_text'] == '$25'
+            assert card['remote_quota']['total_text'] == '$100'
+            assert card['budget']['provider_id'] == step['id']
+            assert card['budget']['daily_limit_usd'] == 10.0
+            assert card['budget']['total_limit_usd'] == 100.0
+            assert card['remote_quota_effective']['enabled'] is True
+
         account_cards = asyncio.run(inspectors[0].inspect_engine_accounts('pi'))
         active_card = next(card for card in account_cards if card['is_active'])
-        assert active_card['windows'][0]['used_pct'] == 25.0
-        assert '剩余 $75 / $100' in active_card['windows'][0]['value_text']
-        assert len(requests) == 1
+        assert active_card['windows'][0]['used_pct'] == 30.0
+        assert '剩余 $70 / $100' in active_card['windows'][0]['value_text']
+        assert active_card['remaining_text'] == '$70'
+        assert active_card['remote_quota']['used'] == 30.0
+        assert len(requests) == 2
     finally:
         db.close()
 
@@ -690,7 +814,8 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
 REMOTE_QUOTA_RESULT_KEYS = {
     'ok', 'provider_kind', 'unlimited', 'total', 'used', 'remaining',
     'used_pct', 'remaining_pct', 'currency', 'period_key', 'period_label', 'total_text',
-    'used_text', 'remaining_text', 'updated_at', 'error',
+    'used_text', 'remaining_text', 'updated_at', 'error', 'balance_only',
+    'low_balance_threshold', 'low_balance_pct',
 }
 
 
@@ -704,7 +829,7 @@ def make_remote_provider(preset, *, provider_id=None, base_url='https://api.exam
 def test_remote_quota_presets_expose_frontend_metadata():
     presets = {item['id']: item for item in quota.REMOTE_QUOTA_PRESETS}
     assert set(presets) == {
-        'usage_summary', 'openai_billing', 'openrouter', 'deepseek', 'moonshot', 'custom',
+        'air_outer', 'openai_billing', 'openrouter', 'deepseek', 'moonshot', 'custom',
     }
     required = {
         'id', 'name', 'description', 'default_method', 'default_auth_type',
@@ -715,8 +840,31 @@ def test_remote_quota_presets_expose_frontend_metadata():
         assert item['default_method'] in ('GET', 'POST')
         assert item['default_auth_type'] in ('bearer', 'x-api-key', 'header')
         assert isinstance(item['example_mapping'], dict)
-    assert presets['usage_summary']['supports_custom_url'] is True
+    assert presets['air_outer']['supports_custom_url'] is True
     assert presets['custom']['supports_custom_url'] is True
+
+
+def test_preset_parser_registry_dispatches_registered_parser(monkeypatch):
+    assert set(quota.PRESET_PARSER_REGISTRY) == {
+        'openrouter', 'deepseek', 'moonshot', 'custom',
+    }
+    payload = {'data': {'balance': 1}}
+    spec = {'preset': 'custom'}
+    sentinel = {'ok': True}
+    calls = []
+
+    def parser(actual_payload, actual_spec):
+        calls.append((actual_payload, actual_spec))
+        return sentinel
+
+    monkeypatch.setitem(quota.PRESET_PARSER_REGISTRY, 'custom', parser)
+    assert quota._parse_preset_payload('custom', payload, spec) is sentinel
+    assert calls == [(payload, spec)]
+
+
+def test_parse_preset_payload_rejects_unregistered_preset():
+    with pytest.raises(ValueError, match='^未知的远端额度预设$'):
+        quota._parse_preset_payload('not-registered', {}, {})
 
 
 @pytest.mark.parametrize('raw,expected', [
@@ -745,6 +893,8 @@ def test_normalize_remote_quota_config_applies_preset_defaults():
         period_key='',
         mapping={'scale': 1.0},
         scale=1.0,
+        low_balance_threshold=None,
+        low_balance_pct=5.0,
     )
 
 
@@ -770,6 +920,47 @@ def test_normalize_remote_quota_config_custom_fields():
     assert config['mapping']['scale'] == 2.0
     assert config['mapping']['total_path'] == 'data.items.0.total'
     assert config['mapping']['remaining_path'] == 'data.items.0.balance'
+    assert config['low_balance_threshold'] is None
+    assert config['low_balance_pct'] == 5.0
+
+
+@pytest.mark.parametrize('threshold,pct,expected_threshold,expected_pct', [
+    (None, None, None, 5.0),
+    (0, 0, 0.0, 0.0),
+    ('12.50', '7.5', 12.5, 7.5),
+    (100, 100, 100.0, 100.0),
+])
+def test_normalize_remote_quota_config_low_balance_thresholds(
+    threshold, pct, expected_threshold, expected_pct,
+):
+    config = quota.normalize_remote_quota_config({
+        'enabled': True,
+        'preset': 'deepseek',
+        'low_balance_threshold': threshold,
+        'low_balance_pct': pct,
+    })
+    assert config['low_balance_threshold'] == expected_threshold
+    assert config['low_balance_pct'] == expected_pct
+
+
+@pytest.mark.parametrize('field,value', [
+    ('low_balance_threshold', -1),
+    ('low_balance_threshold', True),
+    ('low_balance_threshold', float('nan')),
+    ('low_balance_threshold', float('inf')),
+    ('low_balance_threshold', 'bad'),
+    ('low_balance_pct', -1),
+    ('low_balance_pct', 100.1),
+    ('low_balance_pct', True),
+    ('low_balance_pct', float('nan')),
+    ('low_balance_pct', float('inf')),
+    ('low_balance_pct', 'bad'),
+])
+def test_normalize_remote_quota_config_rejects_invalid_low_balance_thresholds(field, value):
+    with pytest.raises(ValueError):
+        quota.normalize_remote_quota_config({
+            'enabled': True, 'preset': 'deepseek', field: value,
+        })
 
 
 def test_normalize_remote_quota_config_custom_header_auth():
@@ -841,53 +1032,51 @@ def test_normalize_remote_quota_config_rejects_invalid(raw):
         quota.normalize_remote_quota_config(raw)
 
 
-@pytest.mark.parametrize('base_url,expected_url', [
-    (BASE_URL, BASE_URL + '/desk/v2/open/cost'),
-    ('https://CO.EXAMPLE.TEST.', 'https://co.example.test./desk/v2/open/cost'),
-    (BASE_URL + '/v1', BASE_URL + '/desk/v2/open/cost'),
-])
-def test_resolve_explicit_usage_summary_spec(base_url, expected_url):
+@pytest.mark.parametrize('base_url', [BASE_URL, 'https://CO.provider.example.', BASE_URL + '/v1'])
+def test_resolve_legacy_air_outer_spec(base_url):
     provider = make_provider(base_url=base_url)
     spec = quota.resolve_remote_quota_spec(provider)
-    assert spec['preset'] == 'usage_summary'
-    assert spec['url'] == expected_url
+    assert spec['preset'] == 'air_outer'
+    assert spec['url'] == quota.AIR_OUTER_COST_URL
     assert quota.supports_remote_quota(provider) is True
+    assert spec['low_balance_threshold'] is None
+    assert spec['low_balance_pct'] == 5.0
 
 
-def test_resolve_explicit_usage_summary_on_other_public_domain():
+def test_resolve_explicit_air_outer_on_other_public_domain():
     provider = make_provider(
         base_url='https://gateway.example.com/v1',
-        remote_quota={'enabled': True, 'preset': 'usage_summary'},
+        remote_quota={'enabled': True, 'preset': 'air_outer'},
     )
     spec = quota.resolve_remote_quota_spec(provider)
-    assert spec['preset'] == 'usage_summary'
+    assert spec['preset'] == 'air_outer'
     assert spec['url'] == 'https://gateway.example.com/desk/v2/open/cost'
     assert quota.supports_remote_quota(provider) is True
 
 
-def test_resolve_explicit_usage_summary_custom_url():
+def test_resolve_explicit_air_outer_custom_url():
     provider = make_provider(
         base_url='https://gateway.example.com/v1',
         remote_quota={
             'enabled': True,
-            'preset': 'usage_summary',
+            'preset': 'air_outer',
             'url': 'https://gateway.example.com/custom/cost',
         },
     )
     assert quota.resolve_remote_quota_spec(provider)['url'] == 'https://gateway.example.com/custom/cost'
 
 
-def test_explicit_disable_suppresses_usage_summary():
+def test_explicit_disable_suppresses_legacy_air_outer():
     provider = make_provider(remote_quota={'enabled': False})
     assert quota.resolve_remote_quota_spec(provider) is None
     assert quota.supports_remote_quota(provider) is False
 
 
 def test_ordinary_domain_still_unsupported_without_config():
-    assert quota.supports_remote_quota(make_provider(base_url='https://other.example', remote_quota=None)) is False
+    assert quota.supports_remote_quota(make_provider(base_url='https://other.example')) is False
 
 
-def test_fetch_explicit_usage_summary_reuses_protocol_on_other_domain(monkeypatch):
+def test_fetch_explicit_air_outer_reuses_protocol_on_other_domain(monkeypatch):
     requests = []
 
     def handler(request):
@@ -897,11 +1086,11 @@ def test_fetch_explicit_usage_summary_reuses_protocol_on_other_domain(monkeypatc
     mock_client(monkeypatch, handler)
     provider = make_provider(
         base_url='https://gateway.example.com/v1',
-        remote_quota={'enabled': True, 'preset': 'usage_summary'},
+        remote_quota={'enabled': True, 'preset': 'air_outer'},
     )
     result = asyncio.run(quota.ProviderRemoteQuotaStore().fetch_provider(provider, None))
     assert result['ok'] is True
-    assert result['provider_kind'] == 'usage_summary'
+    assert result['provider_kind'] == 'air_outer'
     assert set(result) == REMOTE_QUOTA_RESULT_KEYS
     assert str(requests[0].url) == 'https://gateway.example.com/desk/v2/open/cost'
 
@@ -1012,7 +1201,56 @@ def test_fetch_deepseek_balance_only_and_card(monkeypatch):
         updated_at=777.0,
         windows=[],
         note='在线 · 渠道实时余额 ¥12.5',
+        remaining_text='¥12.5', used_text='', total_text='',
+        remaining=12.5, used=None, total=None, used_pct=None, remaining_pct=None,
+        currency='CNY', period_key='', period_label='', balance_only=True,
+        unlimited=False, provider_kind='deepseek',
+        low_balance_threshold=None, low_balance_pct=5.0,
+        remote_quota=dict(
+            ok=True, remaining_text='¥12.5', used_text='', total_text='',
+            remaining=12.5, used=None, total=None, used_pct=None, remaining_pct=None,
+            currency='CNY', period_key='', period_label='', balance_only=True,
+            unlimited=False, provider_kind='deepseek',
+            low_balance_threshold=None, low_balance_pct=5.0,
+            updated_at=777.0, error='',
+        ),
     )
+
+
+def test_fetch_low_balance_thresholds_reach_card_and_safe_snapshot(monkeypatch):
+    mock_client(monkeypatch, lambda request: httpx.Response(200, json={
+        'balance_infos': [{'currency': 'CNY', 'total_balance': 0}],
+    }))
+    provider = make_remote_provider(
+        'deepseek',
+        base_url='https://api.deepseek.com/v1',
+        low_balance_threshold='2.5',
+        low_balance_pct='8',
+    )
+    result = asyncio.run(quota.ProviderRemoteQuotaStore().fetch_provider(provider, None))
+    assert result['remaining'] == 0.0
+    assert result['low_balance_threshold'] == 2.5
+    assert result['low_balance_pct'] == 8.0
+
+    card = quota.to_quota_card_fields(dict(result, api_key=API_KEY, secret='must-not-leak'))
+    assert card['low_balance_threshold'] == 2.5
+    assert card['low_balance_pct'] == 8.0
+    assert card['remote_quota']['low_balance_threshold'] == 2.5
+    assert card['remote_quota']['low_balance_pct'] == 8.0
+    assert card['remote_quota']['remaining'] == 0.0
+    assert API_KEY not in repr(card)
+    assert 'must-not-leak' not in repr(card)
+
+
+def test_to_quota_card_fields_cleans_invalid_low_balance_thresholds():
+    remote = quota._balance_result('deepseek', 1.0, 'CNY', '', now=123)
+    card = quota.to_quota_card_fields(dict(
+        remote, low_balance_threshold='bad', low_balance_pct=101,
+    ))
+    assert card['low_balance_threshold'] is None
+    assert card['low_balance_pct'] == 5.0
+    assert card['remote_quota']['low_balance_threshold'] is None
+    assert card['remote_quota']['low_balance_pct'] == 5.0
 
 
 def test_fetch_moonshot_defaults_to_cny(monkeypatch):

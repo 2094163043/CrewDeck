@@ -58,7 +58,7 @@ _MAX_ORBIT_STREAMS = 32
 
 # 用户可见的服务名与状态文案（不暴露底层配置或运行错误原文）。
 _SERVICE_NAMES = {
-    'agy': 'AGY (Gemini)',
+    'agy': 'Antigravity',
     'codex': 'Codex',
     'claude': 'Claude',
     'kimi': 'Kimi Code',
@@ -78,7 +78,7 @@ _PLANET_ORDER = (
     'droid', 'glm', 'deepseek', 'openclaw', 'muse', 'local',
 )
 _PLANET_SHORT_LABELS = {
-    'agy': 'AGY', 'pi': 'Pi', 'codex': 'Codex', 'claude': 'Claude',
+    'agy': 'Antigravity', 'pi': 'Pi', 'codex': 'Codex', 'claude': 'Claude',
     'workbuddy': 'WB国内', 'workbuddy_intl': 'WB国际', 'kimi': 'Kimi', 'droid': 'Droid', 'glm': 'GLM',
     'deepseek': 'DS', 'openclaw': 'OC', 'muse': 'Muse', 'local': '本地', 'hub': 'Hub',
 }
@@ -428,12 +428,25 @@ def _thread_sort_key(thread: dict, now: float) -> tuple:
 
 
 async def _pull_quotas(quota_inspector: Any) -> list:
-    """拉取配额卡片：兼容同步/异步 get_all_quotas，带超时保护避免阻塞副屏聚合。"""
+    """拉取配额缓存卡片：只读缓存不触发上游刷新，兼容同步/异步实现并带超时保护。"""
     timeout = MONITOR_QUOTA_TIMEOUT
 
     def _call():
         # 同步上下文里仅做调用分派；若为协程函数则返回协程对象交回事件循环。
-        return quota_inspector.get_all_quotas(False)
+        cached_getter = getattr(quota_inspector, 'get_cached_quotas', None)
+        if callable(cached_getter):
+            return cached_getter()
+        getter = getattr(quota_inspector, 'get_all_quotas', None)
+        if not callable(getter):
+            return []
+        try:
+            params = inspect.signature(getter).parameters
+            if 'auto_refresh' in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return getter(False, auto_refresh=False)
+        except (TypeError, ValueError):
+            pass
+        return getter(False)
 
     raw = await asyncio.wait_for(asyncio.to_thread(_call), timeout=timeout)
     if inspect.isawaitable(raw):

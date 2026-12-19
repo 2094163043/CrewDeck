@@ -198,7 +198,7 @@ function fixture() {
         description: '全局安装的工作流', components: { skills: ['workflow'], hooks: ['Stop'] }
       },
       {
-        engine: 'codex', plugin_id: 'superpowers', name: 'Superpowers 市场包', source: 'market', installed: false,
+        engine: 'codex', plugin_id: 'superpowers', name: 'Superpowers 市场包', source: 'market', installed: true, enabled: false,
         description: 'Codex 精选技能包', install_target: 'superpowers@openai-api-curated',
         components: { skills: ['test-driven-development'], agents: ['planner'] }
       },
@@ -331,7 +331,7 @@ async function backendContractRegression() {
       { engine: 'agy', plugin_id: 'swarm', scope: 'builtin', display_name: 'Swarm', installed: true, enabled: true, components: { hooks: true } },
       {
         engine: 'codex', plugin_id: 'game-studio', scope: 'marketplace', display_name: 'Game Studio',
-        source: path.resolve(__dirname, '..', 'home/.codex/.tmp/plugins/plugins/game-studio'),
+        source: '/opt/crewdeck/home/.codex/.tmp/plugins/plugins/game-studio',  // privacy-audit: ignore
         install_target: 'game-studio@curated', installed: false
       },
       { engine: 'agy', plugin_id: 'workspace-tools', scope: 'workspace', display_name: 'Workspace Tools', installed: true, enabled: false, hooks: true }
@@ -350,11 +350,11 @@ async function backendContractRegression() {
   assert.ok(swarm.querySelector('[data-component="hooks"]'));
   assert.match(swarm.querySelector('[data-component="hooks"]').textContent, /hooks\.json/);
   action(swarm, 'toggle').click();
-  await waitFor(() => app.calls.some((call) => call.url === '/api/plugins/toggle'), 'AGY 启停请求');
+  await waitFor(() => app.calls.some((call) => call.url === '/api/plugins/toggle'), 'Antigravity 启停请求');
   assert.deepEqual(app.calls.find((call) => call.url === '/api/plugins/toggle').body, {
     engine: 'agy', plugin_id: 'swarm', enabled: false, workspace: '/tmp/work space', sync_accounts: true
   });
-  await waitFor(() => app.calls.filter((call) => call.method === 'GET').length >= 2, 'AGY 启停后刷新');
+  await waitFor(() => app.calls.filter((call) => call.method === 'GET').length >= 2, 'Antigravity 启停后刷新');
 
   // Codex 真实返回：本机 source 路径不得成为徽标，marketplace 仍需展示安装按钮。
   const codex = pluginCard(app.sheetBody, 'codex:game-studio');
@@ -472,6 +472,47 @@ async function presentationContractRegression() {
   assert.equal(actions[1].className, 'soft-btn');
 }
 
+// 精选推荐去重回归：已安装精选不再重复成卡，全部精选安装后展示完结空态。
+async function curatedDedupRegression() {
+  // 部分已安装：superpowers 已装、curated-extra 未装，精选区仅剩 1 项且不含已装项。
+  const partial = boot({
+    plugins: [
+      { engine: 'codex', plugin_id: 'superpowers', name: 'Superpowers 市场包', source: 'market', installed: true, enabled: true, components: {} },
+      { engine: 'codex', plugin_id: 'curated-extra', name: '精选额外包', source: 'market', installed: false, install_target: 'extra@openai-api-curated' }
+    ],
+    curated: [
+      { engine: 'codex', plugin_id: 'superpowers', name: 'Superpowers 市场包', source: 'market', install_target: 'superpowers@openai-api-curated' },
+      { engine: 'codex', plugin_id: 'curated-extra', name: '精选额外包', source: 'market', install_target: 'extra@openai-api-curated' }
+    ]
+  });
+  await partial.window.openPluginsCenterSheet();
+  assert.equal(partial.sheetBody.querySelectorAll('.plugin-curated-card').length, 1);
+  assert.doesNotMatch(partial.sheetBody.querySelector('.plugin-curated-grid').textContent, /Superpowers/);
+  assert.ok(partial.sheetBody.querySelectorAll('.plugin-card').find((node) => node.dataset.pluginKey === 'codex:superpowers'), '已安装精选仍应在已发现列表成卡');
+  assert.equal(partial.sheetBody.querySelector('.plugin-curated-empty').hidden, true);
+  assert.equal(partial.sheetBody.querySelector('.plugin-curated').querySelector('.plugin-section-count').textContent, '1 项');
+
+  // 全部精选已安装：精选区清空隐藏并显示「全部精选插件均已安装」。
+  const allInstalled = boot({
+    plugins: [
+      { engine: 'codex', plugin_id: 'superpowers', name: 'Superpowers 市场包', source: 'market', installed: true, enabled: true, components: {} },
+      { engine: 'codex', plugin_id: 'curated-extra', name: '精选额外包', source: 'market', installed: true, enabled: true, components: {} }
+    ],
+    curated: [
+      { engine: 'codex', plugin_id: 'superpowers', name: 'Superpowers 市场包', source: 'market', install_target: 'superpowers@openai-api-curated' },
+      { engine: 'codex', plugin_id: 'curated-extra', name: '精选额外包', source: 'market', install_target: 'extra@openai-api-curated' }
+    ]
+  });
+  await allInstalled.window.openPluginsCenterSheet();
+  assert.equal(allInstalled.sheetBody.querySelectorAll('.plugin-curated-card').length, 0);
+  assert.equal(allInstalled.sheetBody.querySelector('.plugin-curated-grid').hidden, true);
+  assert.equal(allInstalled.sheetBody.querySelector('.plugin-curated-empty').hidden, false);
+  assert.equal(allInstalled.sheetBody.querySelector('.plugin-curated-empty').textContent, '全部精选插件均已安装');
+  assert.equal(allInstalled.sheetBody.querySelector('.plugin-curated').querySelector('.plugin-section-count').textContent, '0 项');
+  // 已装精选的推荐项即使保留在精选数据中，也不得在精选区渲染出第二张卡。
+  assert.doesNotMatch(allInstalled.sheetBody.querySelector('.plugin-curated').textContent, /Superpowers|精选额外包/);
+}
+
 async function run() {
   const app = boot();
   assert.equal(typeof app.window.openPluginsCenterSheet, 'function', '必须导出 window.openPluginsCenterSheet');
@@ -484,7 +525,7 @@ async function run() {
   assert.equal(app.calls[0].method, 'GET');
   assert.equal(app.sheetBody.querySelectorAll('.plugin-tab').length, 4);
   assert.equal(listCards(app.sheetBody).length, 5);
-  assert.match(app.sheetBody.textContent, /管理 AGY \/ Codex \/ Pi 原生插件/);
+  assert.match(app.sheetBody.textContent, /管理 Antigravity \/ Codex \/ Pi 原生插件/);
   assert.match(tab(app.sheetBody, 'pi').textContent, /不可用/);
   ['agy', 'codex'].forEach((engine) => {
     assert.doesNotMatch(tab(app.sheetBody, engine).textContent, /可用/, '可用引擎页签不得冗余展示状态文案');
@@ -493,7 +534,12 @@ async function run() {
   assert.ok(tab(app.sheetBody, 'pi').classList.contains('is-unavailable'));
   assert.match(tab(app.sheetBody, 'all').textContent, /全部.*5/);
   assert.equal(app.sheetBody.querySelector('.plugin-list-section').querySelector('.plugin-section-count').textContent, '5 项');
-  assert.equal(app.sheetBody.querySelector('.plugin-curated').querySelector('.plugin-section-count').textContent, '2 项');
+  assert.equal(app.sheetBody.querySelector('.plugin-curated').querySelector('.plugin-section-count').textContent, '1 项');
+  // 精选推荐过滤已安装插件：superpowers 已安装后不再与已发现列表同屏重复成卡。
+  assert.equal(app.sheetBody.querySelectorAll('.plugin-curated-card').length, 1);
+  assert.doesNotMatch(app.sheetBody.querySelector('.plugin-curated-grid').textContent, /Superpowers/);
+  assert.ok(listCards(app.sheetBody).find((node) => node.dataset.pluginKey === 'codex:superpowers'), '已安装插件仍应保留在已发现列表成卡');
+  assert.equal(app.sheetBody.querySelector('.plugin-curated-empty').hidden, true);
 
   const search = app.sheetBody.querySelector('.plugin-search');
   assert.equal(search.style.fontSize, '16px');
@@ -596,7 +642,7 @@ async function run() {
   assert.equal(toolbar.children[0].className, 'plugin-sync-bar');
   assert.equal(toolbar.children[1].className, 'plugin-toolbar-actions');
   assert.deepEqual(toolbar.querySelector('.plugin-toolbar-actions').querySelectorAll('button').map((node) => node.dataset.action), ['refresh', 'toggle-install']);
-  assert.equal(app.sheetBody.querySelector('.plugin-sync-title').textContent, 'AGY 多账号');
+  assert.equal(app.sheetBody.querySelector('.plugin-sync-title').textContent, 'Antigravity 多账号');
   assert.equal(app.sheetBody.querySelector('.plugin-sync-dot').getAttribute('aria-hidden'), 'true');
   assert.ok(app.sheetBody.querySelector('.plugin-sync-dot').classList.contains('is-warn'));
   installToggle.click();
@@ -707,7 +753,8 @@ async function run() {
 
   await presentationContractRegression();
   await backendContractRegression();
-  console.log('插件中心加载渲染、真实接口结构回归、信息层级与卡片折叠、页签搜索清空、启停、安装导入校验、同步、内置保护、详情与提示词回填全部通过');
+  await curatedDedupRegression();
+  console.log('插件中心加载渲染、真实接口结构回归、信息层级与卡片折叠、页签搜索清空、启停、安装导入校验、同步、内置保护、详情与提示词回填、精选去重与全安装空态全部通过');
 }
 
 run().catch((error) => {

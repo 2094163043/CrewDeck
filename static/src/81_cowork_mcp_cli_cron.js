@@ -150,7 +150,7 @@
   const MCP_TARGET_IDS = ['claude', 'codex', 'gemini', 'kimi', 'workbuddy'];
   const MCP_ALL_TARGET_IDS = ['agy', 'codex', 'droid', 'pi', 'claude', 'gemini', 'kimi', 'workbuddy'];
   const MCP_TARGET_LABELS = {
-    agy: 'AGY', codex: 'Codex', droid: 'Droid', pi: 'Pi', claude: 'Claude',
+    agy: 'Antigravity', codex: 'Codex', droid: 'Droid', pi: 'Pi', claude: 'Claude',
     gemini: 'Gemini', kimi: 'Kimi', workbuddy: 'WorkBuddy'
   };
   const discoveredCliCache = { items: [], custom_clis: [], acp_registry: null };
@@ -261,7 +261,7 @@
         const accountCount = result.account_sync_count ?? (Array.isArray(result.synced_accounts) ? result.synced_accounts.length : null);
         const details = [];
         if (Array.isArray(result.synced_ids)) details.push('MCP ' + result.synced_ids.length);
-        if (accountCount != null) details.push('AGY 账号 ' + accountCount);
+        if (accountCount != null) details.push('Antigravity 账号 ' + accountCount);
         if (result.backup_path) details.push('备份 ' + result.backup_path);
         line.innerHTML = '<strong>' + escapeHtml(ui.targetLabels[String(target).toLowerCase()] || target) + '</strong>：' +
           (result.ok ? '成功' : '失败') + (details.length ? ' · ' + escapeHtml(details.join(' · ')) : '') +

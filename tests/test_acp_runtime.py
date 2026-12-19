@@ -717,3 +717,213 @@ async def test_title_registry_registration_echo_and_unregister():
     assert conn in runtime._ACTIVE_CONNECTIONS
     runtime.unregister_title_connection(conn)
     assert conn not in runtime._ACTIVE_CONNECTIONS
+
+
+def test_pool_adapter_spec_registry_register_get_iter_and_replace(monkeypatch):
+    monkeypatch.setattr(runtime, 'POOL_ADAPTERS', {})
+    run = lambda **kwargs: None
+    spec = runtime.PoolAdapterSpec('droid', ['droid'], run)
+
+    assert spec.adapter_id == 'droid' and spec.engines == ('droid',)
+    assert spec.run_fn is run and spec.supports_pool is True
+    assert spec.prewarm_fn is None and spec.close_fn is None
+    assert runtime.register_pool_adapter(spec) is spec
+    assert runtime.get_pool_adapter('droid') is spec
+    assert runtime.get_pool_adapter('missing') is None
+
+    snapshot = runtime.iter_pool_adapters()
+    assert snapshot == (spec,)
+    replacement = runtime.PoolAdapterSpec(
+        'droid', ('droid',), run, prewarm_fn=lambda **kwargs: None,
+        close_fn=lambda: None, supports_pool=False)
+    runtime.register_pool_adapter(replacement)
+    assert runtime.get_pool_adapter('droid') is replacement
+    assert snapshot == (spec,)
+    assert runtime.iter_pool_adapters() == (replacement,)
+
+    with pytest.raises(ValueError, match='adapter_id'):
+        runtime.PoolAdapterSpec('', ('droid',), run)
+    with pytest.raises(TypeError, match='PoolAdapterSpec'):
+        runtime.register_pool_adapter(object())
+
+
+@async_test
+async def test_close_all_registered_pools_calls_supported_closers_and_isolates_errors(monkeypatch):
+    monkeypatch.setattr(runtime, 'POOL_ADAPTERS', {})
+    calls = []
+
+    async def close_first():
+        calls.append('first')
+
+    def close_second():
+        calls.append('second')
+
+    def close_broken():
+        calls.append('broken')
+        raise RuntimeError('关闭失败')
+
+    run = lambda **kwargs: None
+    for spec in (
+            runtime.PoolAdapterSpec('first', ('first',), run, close_fn=close_first),
+            runtime.PoolAdapterSpec('unsupported', ('unsupported',), run,
+                                    close_fn=lambda: calls.append('unsupported'), supports_pool=False),
+            runtime.PoolAdapterSpec('no-close', ('no-close',), run),
+            runtime.PoolAdapterSpec('second', ('second',), run, close_fn=close_second),
+            runtime.PoolAdapterSpec('broken', ('broken',), run, close_fn=close_broken)):
+        runtime.register_pool_adapter(spec)
+
+    assert await runtime.close_all_registered_pools() is None
+    assert calls == ['first', 'second', 'broken']
+
+
+@pytest.fixture
+def clean_pool_coordinator(monkeypatch):
+    runtime.POOL_COORDINATOR.reset()
+    runtime.set_pool_draining(False)
+    monkeypatch.setattr(runtime.hub_config, 'CLI_POOL_MAX_TOTAL', 8)
+    yield
+    runtime.POOL_COORDINATOR.reset()
+    runtime.set_pool_draining(False)
+
+
+@async_test
+async def test_prewarm_with_spec_success_already_warm_and_releases_reservation(clean_pool_coordinator):
+    pool = runtime.IdlePool()
+    conn = MemoryConnection()
+    calls = 0
+
+    async def spawn_and_init():
+        nonlocal calls
+        calls += 1
+        assert runtime.POOL_COORDINATOR.starting_count() == 1
+        return conn
+
+    try:
+        assert await runtime.prewarm_with_spec(
+            pool=pool, key='key', spawn_and_init_fn=spawn_and_init) == {
+                'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        assert pool.idle_count == 1 and conn.closed == 0
+        assert runtime.POOL_COORDINATOR.starting_count() == 0
+        assert await runtime.prewarm_with_spec(
+            pool=pool, key='key', spawn_and_init_fn=spawn_and_init) == {
+                'ok': True, 'prewarmed': False, 'reason': 'already_warm'}
+        assert calls == 1
+    finally:
+        await pool.close()
+    assert conn.closed == 1
+
+
+@async_test
+async def test_prewarm_with_spec_refuses_draining_without_spawning(clean_pool_coordinator):
+    pool = runtime.IdlePool()
+    called = False
+
+    async def spawn_and_init():
+        nonlocal called
+        called = True
+        return MemoryConnection()
+
+    try:
+        runtime.set_pool_draining(True)
+        assert await runtime.prewarm_with_spec(
+            pool=pool, key='key', spawn_and_init_fn=spawn_and_init) == {
+                'ok': True, 'prewarmed': False, 'reason': 'draining'}
+        assert not called and pool.idle_count == 0
+        assert runtime.POOL_COORDINATOR.starting_count() == 0
+    finally:
+        runtime.set_pool_draining(False)
+        await pool.close()
+
+
+@async_test
+async def test_prewarm_with_spec_closes_connection_when_draining_during_init(clean_pool_coordinator):
+    pool = runtime.IdlePool()
+    conn = MemoryConnection()
+
+    async def spawn_and_init():
+        assert runtime.POOL_COORDINATOR.starting_count() == 1
+        runtime.set_pool_draining(True)
+        return conn
+
+    try:
+        assert await runtime.prewarm_with_spec(
+            pool=pool, key='key', spawn_and_init_fn=spawn_and_init) == {
+                'ok': True, 'prewarmed': False, 'reason': 'draining'}
+        assert conn.closed == 1 and pool.idle_count == 0
+        assert runtime.POOL_COORDINATOR.starting_count() == 0
+    finally:
+        runtime.set_pool_draining(False)
+        await pool.close()
+
+
+@async_test
+async def test_prewarm_with_spec_capacity_full_does_not_spawn(clean_pool_coordinator, monkeypatch):
+    monkeypatch.setattr(runtime.hub_config, 'CLI_POOL_MAX_TOTAL', 1)
+    pool = runtime.IdlePool()
+    busy = MemoryConnection()
+    pool.track_borrowed(busy)
+    called = False
+
+    async def spawn_and_init():
+        nonlocal called
+        called = True
+        return MemoryConnection()
+
+    try:
+        assert await runtime.prewarm_with_spec(
+            pool=pool, key='key', spawn_and_init_fn=spawn_and_init) == {
+                'ok': True, 'prewarmed': False, 'reason': 'pool_full'}
+        assert not called and pool.idle_count == 0
+        assert runtime.POOL_COORDINATOR.starting_count() == 0
+    finally:
+        pool.untrack_borrowed(busy)
+        await busy.aclose()
+        await pool.close()
+
+
+@async_test
+async def test_prewarm_with_spec_init_failure_cleans_partial_connection_and_reservation(
+        clean_pool_coordinator):
+    pool = runtime.IdlePool()
+    conn = MemoryConnection()
+
+    async def spawn_and_init():
+        assert runtime.POOL_COORDINATOR.starting_count() == 1
+        try:
+            raise RuntimeError('握手失败')
+        finally:
+            # 交接前的半初始化资源由 spawn 回调负责关闭。
+            await conn.aclose()
+
+    try:
+        assert await runtime.prewarm_with_spec(
+            pool=pool, key='key', spawn_and_init_fn=spawn_and_init) == {
+                'ok': True, 'prewarmed': False, 'reason': 'prewarm_failed'}
+        assert conn.closed == 1 and pool.idle_count == 0
+        assert runtime.POOL_COORDINATOR.starting_count() == 0
+    finally:
+        await pool.close()
+
+
+@async_test
+async def test_prewarm_with_spec_put_failure_closes_handed_off_connection(
+        clean_pool_coordinator, monkeypatch):
+    pool = runtime.IdlePool()
+    conn = MemoryConnection()
+
+    async def spawn_and_init():
+        return conn
+
+    async def fail_put(key, current):
+        assert key == 'key' and current is conn
+        raise RuntimeError('回池失败')
+
+    monkeypatch.setattr(pool, 'put', fail_put)
+    try:
+        assert await runtime.prewarm_with_spec(
+            pool=pool, key='key', spawn_and_init_fn=spawn_and_init) == {
+                'ok': True, 'prewarmed': False, 'reason': 'prewarm_failed'}
+        assert conn.closed == 1 and pool.idle_count == 0
+        assert runtime.POOL_COORDINATOR.starting_count() == 0
+    finally:
+        await pool.close()

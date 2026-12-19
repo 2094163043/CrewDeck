@@ -270,6 +270,13 @@ function jsonReply(data, status = 200) {
   return { ok: status < 400, status, json: async () => data };
 }
 
+class TestFormData {
+  constructor(){this.entries=[];}
+  append(name,value,filename){this.entries.push({name,value,filename});}
+  get(name){return this.entries.find(item=>item.name===name)?.value ?? null;}
+  getAll(name){return this.entries.filter(item=>item.name===name).map(item=>item.value);}
+}
+
 function boot() {
   const document = new FakeDocument();
   const window = new FakeWindow(document);
@@ -279,31 +286,26 @@ function boot() {
 
   const apiFetch = async (url, opts = {}) => {
     const method = String(opts.method || 'GET').toUpperCase();
-    let body = null;
-    if (opts.body) {
+    let body = null, form = null;
+    if (opts.body instanceof TestFormData) {
+      form = opts.body;
+      body = {...JSON.parse(form.get('payload') || '{}'),files:form.getAll('files')};
+    } else if (opts.body) {
       try { body = JSON.parse(opts.body); } catch (_) { body = opts.body; }
     }
-    calls.push({ path: url, method, body });
+    calls.push(form ? { path: url, method, body, form } : { path: url, method, body });
     if (!responder) return jsonReply({ ok: true });
     const result = responder(url, { ...opts, method });
     if (result instanceof Error) throw result;
     return result;
   };
 
-  const sandbox = { window, document, console, setTimeout, clearTimeout };
+  const sandbox = { window, document, console, setTimeout, clearTimeout, FormData: TestFormData };
   const revoked = []; // 附件 ObjectURL 释放记录，验证移除与关窗均不泄漏。
   let objectUrlSeq = 0;
   sandbox.URL = {
     createObjectURL() { return 'blob:wr-test-' + (++objectUrlSeq); },
     revokeObjectURL(url) { revoked.push(url); },
-  };
-  // 默认 FileReader 桩：模拟真实 data URL 回包，便于断言提交为纯 Base64。
-  sandbox.FileReader = class {
-    readAsDataURL(file) {
-      this.result = 'data:' + (file.type || 'application/octet-stream') + ';base64,'
-        + Buffer.from(file.text || '').toString('base64');
-      if (this.onload) this.onload();
-    }
   };
   sandbox.globalThis = sandbox;
   sandbox.apiFetch = apiFetch; // 模块 resolveFetch 优先命中 bundle 作用域的 apiFetch
@@ -2319,7 +2321,7 @@ async function testRelayAttachmentInteractions() {
   assert.equal(input.type, 'file');
   assert.equal(input.multiple, true);
   assert.equal(mask.querySelector('[data-wr-action="pick-files"]').type, 'button');
-  assert.ok(mask.textContent.includes('最多 8 个 / 8 MiB'));
+  assert.ok(mask.textContent.includes('最多 8 个 / 200 MiB'));
 
   // clipboardData.files 优先：图片生成缩略图并显示文件名。
   const paste = new FakeEvent('paste', { bubbles: true, cancelable: true });
@@ -2393,13 +2395,13 @@ async function testRelayAttachmentLimits() {
   assert.equal(mask.querySelectorAll('.wr-att-chip').length, 0, '超过 8 个时不得部分追加');
   assert.match(mask.querySelector('.wr-modal-error').textContent, /最多添加 8 个附件/);
 
-  input.files = Array.from({ length: 8 }, (_, i) => ({ name: i + '.bin', size: 1024 * 1024 + 1, type: 'application/octet-stream' }));
+  input.files = Array.from({ length: 8 }, (_, i) => ({ name: i + '.bin', size: 25 * 1024 * 1024 + 1, type: 'application/octet-stream' }));
   input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
-  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 0, '超过 8 MiB 时不得部分追加');
-  assert.match(mask.querySelector('.wr-modal-error').textContent, /合计不能超过 8 MiB/);
+  assert.equal(mask.querySelectorAll('.wr-att-chip').length, 0, '超过 200 MiB 时不得部分追加');
+  assert.match(mask.querySelector('.wr-modal-error').textContent, /合计不能超过 200 MiB/);
 
   // 恰好达到两个上限时允许添加，已有附件也计入总数与总字节。
-  input.files = Array.from({ length: 8 }, (_, i) => ({ name: i + '.bin', size: 1024 * 1024, type: 'application/octet-stream' }));
+  input.files = Array.from({ length: 8 }, (_, i) => ({ name: i + '.bin', size: 25 * 1024 * 1024, type: 'application/octet-stream' }));
   input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
   assert.equal(mask.querySelectorAll('.wr-att-chip').length, 8);
   input.files = [{ name: 'extra.txt', size: 1, type: 'text/plain' }];
@@ -2409,7 +2411,7 @@ async function testRelayAttachmentLimits() {
   mask.querySelector('[data-wr-action="close"]').click();
 }
 
-// ===== 接力附件：仅附件无文字可提交，编码为纯 Base64 =====
+// ===== 接力附件：仅附件无文字可提交，payload + 原始 File 走 FormData =====
 async function testRelayAttachmentOnlySubmit() {
   const app = boot();
   const { api, calls } = app;
@@ -2420,7 +2422,8 @@ async function testRelayAttachmentOnlySubmit() {
   assert.match(mask.querySelector('.wr-modal-error').textContent, /请填写接力指令或添加至少一个附件/);
   mask.querySelector('.wr-cand').click();
   const input = mask.querySelector('.wr-att-input');
-  input.files = [{ name: '图片.png', size: 5, type: 'image/png', text: 'hello' }];
+  const file = { name: '图片.png', size: 5, type: 'image/png' };
+  input.files = [file];
   input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
   app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
   mask.querySelector('[data-wr-action="submit"]').click();
@@ -2428,9 +2431,11 @@ async function testRelayAttachmentOnlySubmit() {
   await flush();
   const request = calls.find((call) => call.path === '/api/threads/down1/relays');
   assert.ok(request, '仅附件提交必须发出创建请求，实际请求：' + JSON.stringify(calls) + ' 弹窗错误：' + mask.querySelector('.wr-modal-error').textContent);
+  assert.ok(request.form instanceof TestFormData, '附件提交必须使用 FormData');
   assert.equal(request.body.prompt, '请查看附件。', '仅附件时提交非空默认指令，兼容创建与编辑接口');
-  assert.deepEqual(request.body.attachments, [{ name: '图片.png', data: Buffer.from('hello').toString('base64') }]);
-  assert.equal(request.body.attachments[0].data.startsWith('data:'), false, '不得包含 data URL 前缀');
+  assert.deepEqual(request.body.files, [file], 'files 必须保留原始 File');
+  assert.equal(request.body.attachments, undefined, '不得再发送 Base64 attachments 字段');
+  assert.equal(request.form.getAll('files')[0], file, 'FormData files 不得提前编码');
   assert.equal(app.document.getElementById('wr-relay-modal'), null);
   assert.deepEqual(app.revoked, ['blob:wr-test-1'], '成功关窗同样释放附件预览');
 }
@@ -2458,7 +2463,8 @@ async function testRelayAttachmentCreateBranches() {
     const mask = scenario.open(api);
     // 指令保持为空，仅添加附件；快捷模式已锁定当前上游。
     if (scenario.name === 'blankTarget') mask.querySelector('.wr-cand').click();
-    mask.querySelector('.wr-att-input').files = [{ name: '附件.txt', size: 5, type: 'text/plain', text: 'hello' }];
+    const file = { name: '附件.txt', size: 5, type: 'text/plain' };
+    mask.querySelector('.wr-att-input').files = [file];
     mask.querySelector('.wr-att-input').dispatchEvent(new FakeEvent('change', { bubbles: true }));
     app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
     mask.querySelector('[data-wr-action="submit"]').click();
@@ -2466,18 +2472,18 @@ async function testRelayAttachmentCreateBranches() {
     await flush();
     const request = calls.find((call) => call.path === scenario.path && call.method === 'POST');
     assert.ok(request, scenario.name + ' 必须发出创建请求，实际请求：' + JSON.stringify(calls));
+    assert.ok(request.form instanceof TestFormData, scenario.name + ' 必须使用 FormData');
     assert.equal(request.body.create_target, true);
     assert.equal(request.body.prompt, '请查看附件。', '附件-only 创建也必须发送非空指令');
-    assert.deepEqual(request.body.attachments,
-      [{ name: '附件.txt', data: Buffer.from('hello').toString('base64') }],
-      scenario.name + ' 的最终请求对象必须包含纯 Base64 附件');
-    assert.equal(request.body.attachments[0].data.startsWith('data:'), false, '附件不得携带 data URL 前缀');
+    assert.deepEqual(request.body.files.map(file => file.name), ['附件.txt'], scenario.name + ' 的 files 必须携带原始 File');
+    assert.equal(request.body.files[0], file, scenario.name + ' 不得提前编码原始 File');
+    assert.equal(request.body.attachments, undefined, '不得再发送 Base64 attachments 字段');
     assert.equal(app.document.getElementById('wr-relay-modal'), null);
   }
 }
 
-// ===== 接力附件：缺少 FileReader 时通过 arrayBuffer/text 降级读取 =====
-async function testRelayAttachmentReadFallback() {
+// ===== 接力附件：原始二进制 File 不做 FileReader / Base64 降级读取 =====
+async function testRelayAttachmentRawFilePassthrough() {
   const app = boot();
   const { api, calls, sandbox } = app;
   delete sandbox.FileReader;
@@ -2485,18 +2491,20 @@ async function testRelayAttachmentReadFallback() {
     mode: 'for_target', targetThread: { id: 'down1' }, threads: [{ id: 'u1' }],
   });
   mask.querySelector('.wr-cand').click();
-  const binary = Uint8Array.from([0, 1, 2, 253, 254, 255]);
-  mask.querySelector('.wr-att-input').files = [{
-    name: '二进制.bin', size: binary.length, type: 'application/octet-stream',
-    arrayBuffer: async () => binary.buffer,
-  }];
+  const file = {
+    name: '二进制.bin', size: 6, type: 'application/octet-stream',
+    arrayBuffer: async () => { throw new Error('不得读取或编码附件'); },
+  };
+  mask.querySelector('.wr-att-input').files = [file];
   mask.querySelector('.wr-att-input').dispatchEvent(new FakeEvent('change', { bubbles: true }));
   app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
   mask.querySelector('[data-wr-action="submit"]').click();
   await flush();
   await flush();
   const request = calls.find((call) => call.path === '/api/threads/down1/relays');
-  assert.deepEqual(request.body.attachments, [{ name: '二进制.bin', data: Buffer.from(binary).toString('base64') }]);
+  assert.ok(request.form instanceof TestFormData);
+  assert.deepEqual(request.body.files, [file]);
+  assert.equal(request.body.files[0], file, '原始 File 引用必须保持不变');
 }
 
 // ===== 接力附件：编辑态预加载、移除既有、追加新文件及 PATCH 契约 =====
@@ -2516,14 +2524,17 @@ async function testRelayAttachmentEditSubmit() {
   assert.equal(mask.querySelector('.wr-att-thumb').src, '/api/threads/down1/uploads/.tailai_uploads/old.png');
   mask.querySelector('[data-wr-remove-att="0"]').click();
   const input = mask.querySelector('.wr-att-input');
-  input.files = [{ name: '新增.txt', size: 3, type: 'text/plain', text: 'new' }];
+  const file = { name: '新增.txt', size: 3, type: 'text/plain' };
+  input.files = [file];
   input.dispatchEvent(new FakeEvent('change', { bubbles: true }));
   app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
   mask.querySelector('[data-wr-action="submit"]').click();
   await flush();
   const patch = calls.find((call) => call.method === 'PATCH');
+  assert.ok(patch.form instanceof TestFormData);
   assert.deepEqual(patch.body.keep_attachments, ['.tailai_uploads/keep.txt']);
-  assert.deepEqual(patch.body.new_attachments, [{ name: '新增.txt', data: Buffer.from('new').toString('base64') }]);
+  assert.deepEqual(patch.body.new_attachments, []);
+  assert.deepEqual(patch.body.files, [file]);
   assert.equal(patch.body.attachments, undefined, '编辑态不得误用创建态 attachments 字段');
 
   // targetThread.waiting_relay.attachments 也可作为编辑态回显来源。
@@ -2550,7 +2561,8 @@ async function testRelayAttachmentEditOnlySubmit() {
     const mask = api.openRelayModal({ mode: 'edit', relay, threads: [{ id: 'u1' }] });
     typeInto(mask.querySelector('.wr-prompt'), '');
     if (scenario === 'new') {
-      mask.querySelector('.wr-att-input').files = [{ name: '新增.txt', size: 3, type: 'text/plain', text: 'new' }];
+      const file = { name: '新增.txt', size: 3, type: 'text/plain' };
+      mask.querySelector('.wr-att-input').files = [file];
       mask.querySelector('.wr-att-input').dispatchEvent(new FakeEvent('change', { bubbles: true }));
     }
     app.setResponder(() => jsonReply({ relay: { id: 'r1' } }));
@@ -2561,8 +2573,9 @@ async function testRelayAttachmentEditOnlySubmit() {
     assert.ok(patch, scenario + ' 场景必须发送 PATCH');
     assert.equal(patch.body.prompt, '请查看附件。', 'PATCH 后端拒绝空指令，附件-only 必须发送非空兜底文案');
     assert.deepEqual(patch.body.keep_attachments, scenario === 'existing' ? ['.tailai_uploads/old.txt'] : []);
-    assert.deepEqual(patch.body.new_attachments,
-      scenario === 'new' ? [{ name: '新增.txt', data: Buffer.from('new').toString('base64') }] : []);
+    assert.deepEqual(patch.body.new_attachments, []);
+    assert.equal((patch.body.files || []).length, scenario === 'new' ? 1 : 0);
+    if (scenario === 'new') assert.ok(patch.form instanceof TestFormData);
     assert.equal(patch.body.attachments, undefined, '编辑态不得发送创建态附件字段');
   }
 }
@@ -2826,7 +2839,7 @@ async function run() {
     testRelayAttachmentLimits,
     testRelayAttachmentOnlySubmit,
     testRelayAttachmentCreateBranches,
-    testRelayAttachmentReadFallback,
+    testRelayAttachmentRawFilePassthrough,
     testRelayAttachmentEditSubmit,
     testRelayAttachmentEditOnlySubmit,
     testRelayAttachmentObjectUrlCleanup,

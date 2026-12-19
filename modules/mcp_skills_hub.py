@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import http.client
 import ipaddress
 import json
@@ -15,6 +16,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import tempfile
 import time
 import tomllib
@@ -350,7 +352,7 @@ def _probe_http_url(url: str) -> tuple[bool, str]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "CrewDeck-MCP-Probe/1.0"},
+        headers={"User-Agent": "CrewDeck-Hub-MCP-Probe/1.0"},
         method="GET",
     )
     try:
@@ -976,17 +978,280 @@ def sync_skill_links(
     }
 
 
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_READ_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_WRITE_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_NEW_SKILL_FILE_MODE = 0o600
+
+
+def _open_dir_nofollow(path: Path) -> int:
+    """从根目录逐级打开目录，任何一级软链或非目录都被拒绝。"""
+    path = Path(os.path.abspath(os.fspath(path)))
+    fd = os.open(path.anchor, _DIR_OPEN_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, _DIR_OPEN_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _open_child_dir(parent_fd: int, name: str, create: bool = False) -> int:
+    """基于已打开父目录安全打开子目录，可选创建，但绝不跟随软链。"""
+    try:
+        return os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if not create:
+            raise
+        try:
+            os.mkdir(name, 0o777, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        return os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+
+
+def _open_regular_file(
+    parent_fd: int,
+    name: str,
+    flags: int = _READ_FILE_FLAGS,
+    mode: int = _NEW_SKILL_FILE_MODE,
+) -> int:
+    """打开单个普通文件；软链、目录、FIFO 等均在读取或写入前拒绝。"""
+    # mode 只用于 O_CREAT 新建文件；显式 0600 避免默认 0777 带入执行位，既有权限不变。
+    fd = os.open(name, flags, mode, dir_fd=parent_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "不是普通文件", name)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_regular_file_at(parent_fd: int, name: str) -> bytes:
+    fd = _open_regular_file(parent_fd, name)
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_optional_regular_file_at(parent_fd: int, name: str) -> bytes | None:
+    """读取可选普通文件；把软链/非普通文件转成明确的值错误。"""
+    try:
+        return _read_regular_file_at(parent_fd, name)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EINVAL, errno.EISDIR):
+            raise ValueError(f"{name} 不能是软链或非普通文件") from exc
+        raise
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    parent_fd = _open_dir_nofollow(path.parent)
+    try:
+        return _read_regular_file_at(parent_fd, path.name)
+    finally:
+        os.close(parent_fd)
+
+
+def _write_regular_file_at(parent_fd: int, name: str, text: str) -> None:
+    """通过 dirfd 安全改写普通文件，O_NOFOLLOW 阻止改写软链目标。"""
+    fd = _open_regular_file(parent_fd, name, _WRITE_FILE_FLAGS)
+    try:
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _absolute_root(path: str | Path) -> Path:
+    """返回规范绝对路径但不解析软链，供已授权工作区逐级 O_NOFOLLOW 校验。"""
+    return Path(os.path.abspath(os.fspath(Path(path).expanduser())))
+
+
+def _resolved_root(path: str | Path) -> Path:
+    """仅解析显式信任根；根内各层仍由 O_NOFOLLOW 逐级校验。"""
+    try:
+        return Path(path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return Path(path).expanduser()
+
+
+def _canonical_roots(paths: object) -> tuple[Path, ...]:
+    roots: list[Path] = []
+    for path in paths or ():
+        try:
+            root = Path(path).expanduser().resolve(strict=False)
+        except (OSError, RuntimeError):
+            continue
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
+def _allowed_symlink_target(path: Path, allowed_roots: tuple[Path, ...]) -> Path | None:
+    """只放行解析后仍位于受信技能根内的目录软链。"""
+    if not allowed_roots:
+        return None
+    try:
+        target = path.resolve(strict=True)
+        if not target.is_dir():
+            return None
+    except (OSError, RuntimeError):
+        return None
+    for root in allowed_roots:
+        try:
+            target.relative_to(root)
+        except ValueError:
+            continue
+        if target != root:
+            return target
+    return None
+
+
+def _safe_glob_files(base: Path, pattern: str, allowed_link_roots: tuple[Path, ...] = ()) -> list[Path]:
+    """安全匹配技能文件；通配目录不跟随软链，受信目录软链需仍在技能根内。"""
+    parts = Path(pattern).parts
+    if not parts or Path(pattern).is_absolute() or ".." in parts:
+        return []
+    try:
+        base_fd = _open_dir_nofollow(base)
+    except OSError:
+        return []
+    results: list[Path] = []
+
+    def walk(parent_fd: int, current: Path, index: int) -> None:
+        part = parts[index]
+        last = index == len(parts) - 1
+        if part == "*":
+            try:
+                with os.scandir(parent_fd) as iterator:
+                    entries = list(iterator)
+            except OSError:
+                return
+            for entry in entries:
+                try:
+                    if last:
+                        if entry.is_file(follow_symlinks=False):
+                            results.append(current / entry.name)
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        child_fd = os.open(entry.name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+                        try:
+                            walk(child_fd, current / entry.name, index + 1)
+                        finally:
+                            os.close(child_fd)
+                    elif entry.is_symlink():
+                        target = _allowed_symlink_target(current / entry.name, allowed_link_roots)
+                        if target is None:
+                            continue
+                        child_fd = _open_dir_nofollow(target)
+                        try:
+                            walk(child_fd, target, index + 1)
+                        finally:
+                            os.close(child_fd)
+                except OSError:
+                    continue
+            return
+        try:
+            if last:
+                file_fd = _open_regular_file(parent_fd, part)
+                os.close(file_fd)
+                results.append(current / part)
+            else:
+                child_fd = _open_child_dir(parent_fd, part)
+                try:
+                    walk(child_fd, current / part, index + 1)
+                finally:
+                    os.close(child_fd)
+        except OSError:
+            return
+
+    try:
+        walk(base_fd, Path(base), 0)
+    finally:
+        os.close(base_fd)
+    return sorted(results, key=str)
+
+
+def _safe_child_dirs(base: Path) -> list[Path]:
+    """列出真实子目录，不跟随软链，供共享技能根发现使用。"""
+    try:
+        base_fd = _open_dir_nofollow(base)
+    except OSError:
+        return []
+    try:
+        with os.scandir(base_fd) as entries:
+            return sorted(
+                [base / entry.name for entry in entries if entry.is_dir(follow_symlinks=False)],
+                key=lambda path: path.name,
+            )
+    except OSError:
+        return []
+    finally:
+        os.close(base_fd)
+
+
+def _safe_regular_files(skill_dir: Path) -> list[str]:
+    """递归列出技能内普通文件，隐藏过滤由调用方决定，全程不跟随软链。"""
+    try:
+        root_fd = _open_dir_nofollow(skill_dir)
+    except OSError:
+        return []
+    files: list[str] = []
+
+    def walk(parent_fd: int, relative: Path) -> None:
+        try:
+            with os.scandir(parent_fd) as iterator:
+                entries = list(iterator)
+        except OSError:
+            return
+        for entry in entries:
+            child_relative = relative / entry.name
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    child_fd = os.open(entry.name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+                    try:
+                        walk(child_fd, child_relative)
+                    finally:
+                        os.close(child_fd)
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(child_relative.as_posix())
+            except OSError:
+                continue
+
+    try:
+        walk(root_fd, Path())
+    finally:
+        os.close(root_fd)
+    return files
+
+
 def _read_installed_from(skill_dir: Path) -> dict:
-    """读取可选来源元数据，并对疑似凭据字段继续脱敏。"""
-    data, error = _read_json_dict(skill_dir / ".tailai-skill.json")
-    return {} if error else mask_secret_map(data)
+    """安全读取可选来源元数据；软链、断链、环和非法 JSON 均按无元数据处理。"""
+    try:
+        raw = _read_regular_bytes(skill_dir / ".tailai-skill.json")
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
+        return {}
+    return mask_secret_map(data) if isinstance(data, dict) else {}
 
 
 def _count_skill_files(skill_dir: Path) -> int:
-    try:
-        return sum(1 for path in skill_dir.rglob("*") if path.is_file())
-    except OSError:
-        return 0
+    return len(_safe_regular_files(skill_dir))
 
 
 def _synced_skill_targets(skill_dir: Path, slug: str, home: Path) -> list[str]:
@@ -999,17 +1264,11 @@ def _synced_skill_targets(skill_dir: Path, slug: str, home: Path) -> list[str]:
 
 
 def _skill_files(skill_dir: Path, limit: int = 100) -> list[str]:
-    """列出技能目录内的相对文件路径，排除隐藏路径与来源元数据。"""
-    files: list[str] = []
-    try:
-        for path in skill_dir.rglob("*"):
-            relative = path.relative_to(skill_dir)
-            if any(part.startswith(".") for part in relative.parts):
-                continue
-            if path.is_file():
-                files.append(relative.as_posix())
-    except OSError:
-        pass
+    """列出技能目录内的相对普通文件路径，排除隐藏路径与来源元数据。"""
+    files = [
+        name for name in _safe_regular_files(skill_dir)
+        if not any(part.startswith(".") for part in Path(name).parts)
+    ]
     return sorted(files)[:limit]
 
 
@@ -1106,7 +1365,7 @@ def _summarise(text: str, limit: int = 160) -> str:
 
 def _read_skill(path: Path) -> dict | None:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _read_regular_bytes(path).decode("utf-8", errors="replace")
     except OSError:
         return None
     meta, body = _split_frontmatter(text)
@@ -1148,8 +1407,8 @@ def list_skills(
     app_root: str | Path = APP_ROOT,
 ) -> list[dict]:
     """按 builtin/custom/workspace/local 顺序扫描 SKILL.md，返回轻量索引。"""
-    home = Path(home_dir).expanduser()
-    root = Path(app_root).expanduser()
+    home = _resolved_root(home_dir)
+    root = _resolved_root(app_root)
     layers: list[tuple[str, str, list[tuple[Path, str]]]] = [
         ("builtin", "内置", [("*/SKILL.md", root / "skills" / "builtin")]),
         ("custom", "自定义", [("*/SKILL.md", home / ".agents" / "skills")]),
@@ -1157,7 +1416,7 @@ def list_skills(
         ("local", "", []),
     ]
     if workspace_dir:
-        workspace = Path(workspace_dir).expanduser()
+        workspace = _absolute_root(workspace_dir)
         layers[2][2].extend([
             ("*/SKILL.md", workspace / ".agents" / "skills"),
             ("*/SKILL.md", workspace / ".claude" / "skills"),
@@ -1187,20 +1446,32 @@ def list_skills(
         from modules.slash_commands import get_extra_skill_dirs
 
         for name, relative in get_extra_skill_dirs().items():
-            directory = home / relative
-            trusted_dirs.add(str(directory.resolve(strict=False)))
+            directory = _resolved_root(home / relative)
+            trusted_dirs.add(str(directory))
             local_roots.append((name, [("SKILL.md", directory), ("skills/*/SKILL.md", directory)]))
 
     # 通配外部目录在任何隔离 HOME 下均可发现，不依赖环境变量。
     share = home / ".local/share"
-    for directory in sorted(share.glob("*-skill")):
-        if str(directory.resolve(strict=False)) in trusted_dirs:
+    for directory in _safe_child_dirs(share):
+        if not directory.name.endswith("-skill"):
+            continue
+        if str(directory) in trusted_dirs:
             continue
         local_roots.append((directory.name.removesuffix("-skill"), [
             ("SKILL.md", directory), ("skills/*/SKILL.md", directory),
         ]))
     layers[3][2].extend([(pattern, base) for _source, entries in local_roots for pattern, base in entries])
     local_sources = [source for source, entries in local_roots for _entry in entries]
+    custom_root = home / ".agents" / "skills"
+    local_link_roots = _canonical_roots(
+        [custom_root, *(base for _source, entries in local_roots for _pattern, base in entries)]
+    )
+    layer_link_roots = {
+        "builtin": _canonical_roots([root / "skills" / "builtin"]),
+        "custom": _canonical_roots([custom_root]),
+        "workspace": (),
+        "local": local_link_roots,
+    }
 
     items: list[dict] = []
     seen_paths: set[str] = set()
@@ -1212,16 +1483,11 @@ def list_skills(
             if layer == "local":
                 local_index += 1
             try:
-                files = sorted(base.glob(pattern))
-            except OSError:
+                files = _safe_glob_files(base, pattern, layer_link_roots[layer])
+            except (OSError, RuntimeError):
                 continue
             for md_path in files:
-                try:
-                    if not md_path.is_file():
-                        continue
-                    key = str(md_path.resolve(strict=False))
-                except OSError:
-                    continue
+                key = str(md_path)
                 if key in seen_paths:
                     continue
                 # 本机缓存可能含同名技能的多套版本，仅保留扫描顺序中的首条。
@@ -1262,6 +1528,24 @@ def get_skill_detail(
     return None
 
 
+def _open_custom_skill_dir(home: Path, slug: str, create: bool = False) -> tuple[int, Path]:
+    """逐级打开自定义技能目录，父目录或技能目录为软链时直接失败。"""
+    home_fd = _open_dir_nofollow(home)
+    try:
+        agents_fd = _open_child_dir(home_fd, ".agents", create=create)
+    finally:
+        os.close(home_fd)
+    try:
+        skills_fd = _open_child_dir(agents_fd, "skills", create=create)
+    finally:
+        os.close(agents_fd)
+    try:
+        skill_fd = _open_child_dir(skills_fd, slug, create=create)
+    finally:
+        os.close(skills_fd)
+    return skill_fd, home / ".agents" / "skills" / slug
+
+
 def save_custom_skill(
     slug: str,
     name: str,
@@ -1285,37 +1569,57 @@ def save_custom_skill(
     if meta is not None and not isinstance(meta, dict):
         raise ValueError("meta 必须是对象")
 
-    home = Path(home_dir).expanduser()
+    home = _resolved_root(home_dir)
     skill_dir = home / ".agents" / "skills" / slug
-    md_path = skill_dir / "SKILL.md"
-    existing = _read_skill(md_path) if md_path.exists() else None
-    if skill_dir.is_symlink():
-        raise ValueError("自定义技能目录不能是软链")
-    skill_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        skill_fd, skill_dir = _open_custom_skill_dir(home, slug, create=True)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError("自定义技能路径不能包含软链") from exc
+        raise
+    try:
+        # 所有既有内容都在写前通过 dirfd + O_NOFOLLOW 读取，软链不会被跟随。
+        existing_raw = _read_optional_regular_file_at(skill_fd, "SKILL.md")
+        existing = None
+        if existing_raw is not None:
+            existing_meta, _ = _split_frontmatter(existing_raw.decode("utf-8", errors="replace"))
+            existing = {"meta": existing_meta}
 
-    if tags is None:
-        raw_tags = existing["meta"].get("tags", []) if existing else []
-    else:
-        raw_tags = tags
-    if isinstance(raw_tags, str):
-        tag_list = _parse_tags(raw_tags)
-    else:
-        tag_list = _clean_str_list(raw_tags)
-    text = (
-        f"---\nname: {json.dumps(name, ensure_ascii=False)}\n"
-        f"description: {json.dumps(description, ensure_ascii=False)}\n"
-        f"tags: {json.dumps(tag_list, ensure_ascii=False)}\n---\n\n{body}\n"
-    )
-    md_path.write_text(text, encoding="utf-8")
+        previous_meta: dict = {}
+        if meta is not None:
+            meta_raw = _read_optional_regular_file_at(skill_fd, ".tailai-skill.json")
+            if meta_raw is not None:
+                try:
+                    parsed_meta = json.loads(meta_raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    parsed_meta = {}
+                if isinstance(parsed_meta, dict):
+                    previous_meta = parsed_meta
+            previous_meta.update(copy.deepcopy(meta))
 
-    if meta is not None:
-        meta_path = skill_dir / ".tailai-skill.json"
-        previous_meta, _ = _read_json_dict(meta_path)
-        previous_meta.update(copy.deepcopy(meta))
-        meta_path.write_text(
-            json.dumps(previous_meta, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        if tags is None:
+            raw_tags = existing["meta"].get("tags", []) if existing else []
+        else:
+            raw_tags = tags
+        if isinstance(raw_tags, str):
+            tag_list = _parse_tags(raw_tags)
+        else:
+            tag_list = _clean_str_list(raw_tags)
+        text = (
+            f"---\nname: {json.dumps(name, ensure_ascii=False)}\n"
+            f"description: {json.dumps(description, ensure_ascii=False)}\n"
+            f"tags: {json.dumps(tag_list, ensure_ascii=False)}\n---\n\n{body}\n"
         )
+        meta_text = (
+            json.dumps(previous_meta, ensure_ascii=False, indent=2) + "\n"
+            if meta is not None else None
+        )
+
+        _write_regular_file_at(skill_fd, "SKILL.md", text)
+        if meta_text is not None:
+            _write_regular_file_at(skill_fd, ".tailai-skill.json", meta_text)
+    finally:
+        os.close(skill_fd)
 
     links: dict[str, dict] = {}
     if sync_cli_links:
@@ -1327,7 +1631,7 @@ def save_custom_skill(
         "description": description,
         "tags": tag_list,
         "installed_from": _read_installed_from(skill_dir),
-        "path": str(md_path),
+        "path": str(skill_dir / "SKILL.md"),
         "readonly": False,
         "links": links,
     }

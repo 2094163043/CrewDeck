@@ -448,7 +448,7 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         # 3. 未登录引擎首次挂载网关（即使未勾选 activate）也直接成为唯一并激活的首个账号
         db.set_setting(ea.INDEX, {})
         provider = cp.upsert_custom_provider(
-            db, 'STEP', 'https://co.example.test/v1', 'fake-step-key',
+            db, 'STEP', 'https://co.provider.example/v1', 'fake-step-key',
             'openai', 'direct', ['step-5'], 'step-5',
         )
         bound_id = gb.bind_cli(db, {'engine': 'pi', 'provider_id': provider['id'], 'name': 'STEP', 'model': 'step-5'})
@@ -483,7 +483,7 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         codex_cfg = clean_home / '.codex' / 'config.toml'
         codex_cfg.parent.mkdir(parents=True, exist_ok=True)
         codex_cfg.write_text(
-            'model = "gpt-6.2-astra"\nmodel_provider = "npu"\n[model_providers.npu]\nname = "NPU365"\nbase_url = "https://api.example.com/v1"\n',
+            'model = "gpt-6.2-astra"\nmodel_provider = "npu"\n[model_providers.npu]\nname = "example"\nbase_url = "https://api.example.com/v1"\n',
             encoding='utf-8',
         )
         assert not (codex_cfg.with_name('auth.json')).exists()
@@ -629,11 +629,7 @@ def test_inherited_removed_account_falls_back_to_active(hub):
             assert ea.active(db, 'claude') == key
             exported = {}
             ea.export_selection(exported)
-            selection = '{"claude": "' + key + '"}'
-            assert exported == {
-                'TAILAI_ENGINE_ACCOUNTS': selection,
-                'CREWDECK_ENGINE_ACCOUNTS': selection,
-            }
+            assert exported == {'TAILAI_ENGINE_ACCOUNTS': '{"claude": "' + key + '"}'}
 
 
 def test_inherited_removed_last_account_falls_back_to_default(hub):
@@ -651,7 +647,6 @@ def test_inherited_rejects_invalid_selection(hub, raw):
     with pytest.raises(ValueError, match='^子任务账号选择无效$'):
         with ea.inherited(db, {'TAILAI_ENGINE_ACCOUNTS': raw}):
             pass
-
 
 def test_agy_unified_oauth_token_counts_as_logged_in(tmp_path):
     # AGY 1.5.30 起的统一 Google 登录只写 antigravity-oauth-token-unified，不再写旧文件名。
@@ -685,3 +680,57 @@ def test_has_local_auth_unifies_workbuddy_and_muse(tmp_path):
     assert usage_core.has_local_auth(muse_home, 'muse') is False
     (muse_cfg / 'auth.json').write_text('{"mechanism":"api_key","api_key":"sk-muse-fake"}', encoding='utf-8')
     assert usage_core.has_local_auth(muse_home, 'muse') is True
+
+
+def test_isolated_environment_inherits_host_gh_and_git_config(tmp_path, monkeypatch):
+    """隔离账号目录应默认透传宿主主目录的 gh 与全局 git 配置，且不覆盖显式设置或账号自有配置。"""
+    host_home = tmp_path / 'host_home'
+    gh_dir = host_home / '.config' / 'gh'
+    gh_dir.mkdir(parents=True)
+    (gh_dir / 'hosts.yml').write_text('github.com:\n  user: demo\n', encoding='utf-8')
+    (host_home / '.gitconfig').write_text('[credential "https://github.com"]\n\thelper = !gh auth git-credential\n', encoding='utf-8')
+
+    root = host_home / '.engine-accounts'
+    agy_id = 'a' * 32
+    pi_id = 'b' * 32
+    own_id = 'c' * 32
+    agy_slot = root / 'agy' / agy_id
+    pi_slot = root / 'pi' / pi_id
+    own_slot = root / 'codex' / own_id
+    agy_slot.mkdir(parents=True)
+    pi_slot.mkdir(parents=True)
+    (own_slot / '.config' / 'gh').mkdir(parents=True)
+    (own_slot / '.config' / 'gh' / 'hosts.yml').write_text('github.com:\n  user: own\n', encoding='utf-8')
+    (own_slot / '.gitconfig').write_text('[user]\n\tname = own\n', encoding='utf-8')
+
+    monkeypatch.setattr(ea, 'HOME_DIR', host_home)
+    monkeypatch.setattr(ea, 'ROOT', root)
+
+    # 1. 标准隔离账号（AGY）应继承宿主 GH_CONFIG_DIR 与 GIT_CONFIG_GLOBAL。
+    agy_env = ea.environment({'HOME': str(host_home), 'XDG_CONFIG_HOME': '/stale'}, 'agy', agy_id)
+    assert agy_env['HOME'] == str(agy_slot)
+    assert 'XDG_CONFIG_HOME' not in agy_env
+    assert agy_env['GH_CONFIG_DIR'] == str(gh_dir)
+    assert agy_env['GIT_CONFIG_GLOBAL'] == str(host_home / '.gitconfig')
+
+    # 2. Pi 隔离账号与嵌套子代理（原始 HOME 位于 ROOT 内）同样应回退继承宿主配置。
+    pi_env = ea.environment({'HOME': str(agy_slot)}, 'pi', pi_id)
+    assert pi_env['HOME'] == str(pi_slot)
+    assert pi_env['GH_CONFIG_DIR'] == str(gh_dir)
+    assert pi_env['GIT_CONFIG_GLOBAL'] == str(host_home / '.gitconfig')
+
+    # 3. 隔离账号已有自有 gh / .gitconfig 时不应被宿主配置覆盖。
+    own_env = ea.environment({'HOME': str(host_home)}, 'codex', own_id)
+    assert own_env['HOME'] == str(own_slot)
+    assert 'GH_CONFIG_DIR' not in own_env
+    assert 'GIT_CONFIG_GLOBAL' not in own_env
+
+    # 4. 调用方显式指定 GH_CONFIG_DIR / GIT_CONFIG_GLOBAL 时应保持原值。
+    custom_env = ea.environment(
+        {'HOME': str(host_home), 'GH_CONFIG_DIR': '/custom/gh', 'GIT_CONFIG_GLOBAL': '/custom/gitconfig'},
+        'agy', agy_id,
+    )
+    assert custom_env['GH_CONFIG_DIR'] == '/custom/gh'
+    assert custom_env['GIT_CONFIG_GLOBAL'] == '/custom/gitconfig'
+
+

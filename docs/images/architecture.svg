@@ -1,125 +1,122 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1400" height="850" viewBox="0 0 1400 850" role="img" aria-labelledby="title desc">
-  <title id="title">CrewDeck v1.3.0 系统架构</title>
-  <desc id="desc">六端原生客户端、Web/PWA 与 IM 多实例接入 CrewDeck 控制面。控制面提供主审子做、账号并发均衡、通用 Key、公共 ACP 运行时、用量账本、本机按需取件和蓝绿双槽路由，连接原生 CLI、自定义 API 与 Fail-Closed 安全多出口。</desc>
+  <title id="title">CrewDeck v1.4.0 Architecture · Local-First &amp; VPS Dual-Mode AI Workbench</title>
+  <desc id="desc">CrewDeck v1.4.0 架构：六端客户端与 IM 多实例接入，单端口 18880 提供 Local 本机模式与 VPS 服务器模式，核心编排与治理底座承载主审子做并行编排、公共 ACP 运行时、ActionGate 安全门控、Dots 额度熔断、持久化多终端与 SQLite 用量账本，底层连接多引擎与自定义 API。</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#F8FAFC"/>
       <stop offset="1" stop-color="#EEF4FB"/>
     </linearGradient>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M0 0L10 5L0 10Z" fill="#2563EB"/>
-    </marker>
     <style>
       text { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif; }
-      .title { fill: #0F172A; font-size: 29px; font-weight: 750; }
-      .subtitle { fill: #475569; font-size: 14px; }
-      .section { font-size: 17px; font-weight: 700; }
-      .head { fill: #0F172A; font-size: 14px; font-weight: 650; }
-      .body { fill: #475569; font-size: 12px; }
+      .title { fill: #0F172A; font-size: 26px; font-weight: 750; }
+      .subtitle { fill: #475569; font-size: 13.5px; }
+      .section { font-size: 15px; font-weight: 700; }
+      .note { fill: #64748B; font-size: 12px; font-weight: 600; }
+      .head { fill: #0F172A; font-size: 13.5px; font-weight: 650; }
+      .body { fill: #475569; font-size: 11.5px; }
+      .chip { fill: #0F172A; font-size: 12px; font-weight: 650; }
+      .badge { font-size: 11px; font-weight: 700; }
       .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
       .card { fill: #FFFFFF; stroke: #DBEAFE; }
-      .blue { fill: #EFF6FF; }
-      .violet { fill: #F5F3FF; }
-      .green { fill: #ECFDF5; }
+      .tint-blue { fill: #EFF6FF; stroke: #BFDBFE; }
+      .tint-violet { fill: #F5F3FF; stroke: #DDD6FE; }
+      .tint-amber { fill: #FFFBEB; stroke: #FDE68A; }
+      .tint-slate { fill: #F8FAFC; stroke: #E2E8F0; }
+      .tint-teal { fill: #F0FDFA; stroke: #99F6E4; }
       @media (prefers-color-scheme: dark) {
-        .title { fill: #F1F5F9; }
+        .title, .head, .chip { fill: #F1F5F9; }
         .subtitle, .body { fill: #CBD5E1; }
-        .head { fill: #F8FAFC; }
+        .note { fill: #94A3B8; }
         .card { fill: #1E293B; stroke: #475569; }
-        .blue { fill: #1E3A5F; }
-        .violet { fill: #342E58; }
-        .green { fill: #164B3D; }
+        .tint-blue { fill: #1E3A5F; stroke: #3B82F6; }
+        .tint-violet { fill: #342E58; stroke: #8B5CF6; }
+        .tint-amber { fill: #4A3A12; stroke: #D97706; }
+        .tint-slate { fill: #273449; stroke: #475569; }
+        .tint-teal { fill: #134E4A; stroke: #14B8A6; }
       }
     </style>
   </defs>
   <rect x="8" y="8" width="1384" height="834" rx="26" fill="url(#bg)" stroke="#CBD5E1"/>
-  <text x="48" y="58" class="title">CrewDeck v1.3.0</text>
-  <text x="48" y="86" class="subtitle">多引擎并行编排工作台 · 六端原生客户端 + Web/PWA + IM 多实例</text>
-  <rect x="1110" y="34" width="242" height="38" rx="19" fill="#EFF6FF" stroke="#BFDBFE"/>
-  <text x="1231" y="58" text-anchor="middle" fill="#1D4ED8" font-size="13" font-weight="700">蓝绿双槽 · 无感排空发布</text>
+  <text x="48" y="54" class="title">CrewDeck v1.4.0 Architecture · Local-First &amp; VPS Dual-Mode AI Workbench</text>
+  <text x="48" y="84" class="subtitle">本地与 VPS 双模式 · 单端口 18880 · 主审子做并行编排 · 多引擎运行时</text>
 
-  <rect x="36" y="116" width="408" height="586" rx="20" class="card"/>
-  <rect x="480" y="116" width="440" height="586" rx="20" class="card" style="stroke:#DDD6FE"/>
-  <rect x="956" y="116" width="408" height="586" rx="20" class="card" style="stroke:#A7F3D0"/>
-  <text x="62" y="153" class="section" fill="#1D4ED8">01 · 多端接入层</text>
-  <text x="506" y="153" class="section" fill="#6D28D9">02 · CrewDeck 控制面</text>
-  <text x="982" y="153" class="section" fill="#047857">03 · 执行与安全出口层</text>
+  <!-- 第一层：接入端 -->
+  <rect x="36" y="112" width="1328" height="120" rx="18" class="card"/>
+  <text x="58" y="138" class="section" fill="#1D4ED8">01 · 接入端 ACCESS</text>
+  <text x="1342" y="138" text-anchor="end" class="note">六端客户端 + IM 多实例</text>
+  <rect x="58" y="150" width="828" height="70" rx="12" class="tint-blue"/>
+  <text x="76" y="172" class="head">六端客户端 · Six-End Clients</text>
+  <text x="76" y="191" class="body">Windows / macOS / Linux（Tauri v2 桌面端）· Android / iOS / HarmonyOS</text>
+  <text x="76" y="209" class="body">Web / PWA · 局域网 / Tailscale 扫码接力</text>
+  <rect x="902" y="150" width="440" height="70" rx="12" class="tint-blue"/>
+  <text x="920" y="172" class="head">IM 多实例通道</text>
+  <text x="920" y="191" class="body">微信 / 飞书 / Telegram</text>
+  <text x="920" y="209" class="body">独立实例 · 白名单 · 提问直达工作台</text>
 
-  <g>
-    <rect x="58" y="176" width="364" height="82" rx="13" class="blue"/>
-    <text x="78" y="202" class="head">六端原生客户端</text>
-    <text x="78" y="224" class="body">Windows · macOS · Linux</text>
-    <text x="78" y="243" class="body">Android · iOS · HarmonyOS</text>
-    <rect x="58" y="270" width="364" height="66" rx="13" class="blue"/>
-    <text x="78" y="296" class="head">Web / PWA</text>
-    <text x="78" y="318" class="body">浏览器与移动端 · 响应式工作台 · 事件流</text>
-    <rect x="58" y="348" width="364" height="88" rx="13" class="blue"/>
-    <text x="78" y="374" class="head">IM 聊天通道 · 多实例</text>
-    <text x="78" y="396" class="body">微信 / 飞书 / Telegram</text>
-    <text x="78" y="417" class="body">独立实例 · 白名单 · 提问直达工作台</text>
-    <rect x="58" y="448" width="364" height="106" rx="13" fill="#F8FAFC" stroke="#E2E8F0"/>
-    <text x="78" y="475" class="head">一致体验</text>
-    <text x="78" y="498" class="body">流式正文 · 工具轨迹 · 跨会话接力</text>
-    <text x="78" y="519" class="body">桌面与移动端 · 主题同步 · 安全连接</text>
-    <text x="78" y="540" class="body">连接档案 · 本机按需取件 · 原生桥接</text>
-    <rect x="58" y="568" width="364" height="110" rx="13" fill="#F8FAFC" stroke="#E2E8F0"/>
-    <text x="78" y="596" class="head">统一控制面入口</text>
-    <text x="78" y="620" class="body mono">Caddy / Tailscale Serve → 127.0.0.1:18880</text>
-    <text x="78" y="643" class="body">内部控制面仅允许本机回环直连</text>
-    <text x="78" y="663" class="body">cgroup 校验套接字归属 · 禁止反向代理暴露</text>
-  </g>
+  <!-- 第二层：双运行模式入口 -->
+  <rect x="36" y="244" width="1328" height="160" rx="18" class="card"/>
+  <text x="58" y="270" class="section" fill="#6D28D9">02 · 双运行模式入口 · 单端口 18880</text>
+  <text x="1342" y="270" text-anchor="end" class="note">Local-First &amp; VPS Dual-Mode</text>
+  <rect x="58" y="282" width="634" height="110" rx="12" class="tint-blue"/>
+  <text x="76" y="307" class="head">Local 本机模式</text>
+  <rect x="556" y="291" width="120" height="24" rx="12" fill="#DBEAFE" stroke="#93C5FD"/>
+  <text x="616" y="307" text-anchor="middle" class="badge" fill="#1D4ED8">桌面内嵌引擎</text>
+  <text x="76" y="331" class="body">桌面内嵌引擎 · 本机回环免密 · 3 步引导 · Cmd+K</text>
+  <text x="76" y="350" class="body">本地预览批注 · 局域网 / Tailscale 扫码接力</text>
+  <text x="76" y="369" class="body">数据留在本机 · 离线可用</text>
+  <rect x="708" y="282" width="634" height="110" rx="12" class="tint-violet"/>
+  <text x="726" y="307" class="head">VPS 服务器模式</text>
+  <rect x="1190" y="291" width="136" height="24" rx="12" fill="#EDE9FE" stroke="#C4B5FD"/>
+  <text x="1258" y="307" text-anchor="middle" class="badge" fill="#6D28D9">单实例 / Docker</text>
+  <text x="726" y="331" class="body">单实例 / Docker 部署 · 2FA / 口令鉴权</text>
+  <text x="726" y="350" class="body">多号防限流与 429 冷却 · Playwright 实时观察窗</text>
+  <text x="726" y="369" class="body">Fail-Closed 安全出口 · 多端共享</text>
 
-  <g>
-    <rect x="502" y="176" width="396" height="72" rx="13" class="violet"/>
-    <text x="522" y="201" class="head">主审子做 · 4–8 路并行编排</text>
-    <text x="522" y="224" class="body">写锁协调 · 客观验收 · 回交主审 · 统一 Diff</text>
-    <rect x="502" y="258" width="396" height="72" rx="13" class="violet"/>
-    <text x="522" y="283" class="head">账号并发均衡 + 通用 Key 管理</text>
-    <text x="522" y="306" class="body">多引擎账号池 · 单号并发上限 · 按额度均衡切号</text>
-    <rect x="502" y="340" width="396" height="72" rx="13" class="violet"/>
-    <text x="522" y="365" class="head">公共 ACP 运行时</text>
-    <text x="522" y="388" class="body">统一 Agent 协议 · CLI 发现 · 跨槽会话续传</text>
-    <rect x="502" y="422" width="396" height="72" rx="13" class="violet"/>
-    <text x="522" y="447" class="head">轻量用量账本</text>
-    <text x="522" y="470" class="body">SQLite · Token / 缓存 / 等效费用 · 配额趋势</text>
-    <rect x="502" y="504" width="396" height="72" rx="13" class="violet"/>
-    <text x="522" y="529" class="head">本机按需取件</text>
-    <text x="522" y="552" class="body">文件选择后再同步 · 最小权限 · 客户端桥接</text>
-    <rect x="502" y="586" width="396" height="92" rx="13" fill="#F8FAFC" stroke="#E2E8F0"/>
-    <text x="522" y="611" class="head">蓝绿双槽 · 无感排空路由</text>
-    <text x="522" y="633" class="body mono">:18880 → blue (:18881) / green (:18882)</text>
-    <text x="522" y="654" class="body">按 thread_id / pc_session_id 粘性转发旧槽</text>
-    <text x="522" y="672" class="body">租约心跳保护 · 旧槽排空后退出 · SQLite data_version</text>
-  </g>
+  <!-- 第三层：核心编排与治理底座 -->
+  <rect x="36" y="416" width="1328" height="200" rx="18" class="card"/>
+  <text x="58" y="442" class="section" fill="#B45309">03 · 核心编排与治理底座 · Orchestration &amp; Governance</text>
+  <rect x="58" y="452" width="420" height="70" rx="12" class="tint-violet"/>
+  <text x="78" y="476" class="head">主审子做 · 1–8 路并行编排</text>
+  <text x="78" y="499" class="body">写锁协调 · 客观验收 · 回交主审 · 统一 Diff</text>
+  <rect x="490" y="452" width="420" height="70" rx="12" class="tint-violet"/>
+  <text x="510" y="476" class="head">公共 ACP / 原生 CLI 运行时</text>
+  <text x="510" y="499" class="body">统一 Agent 协议 · CLI 发现 · 多终端会话续传</text>
+  <rect x="922" y="452" width="420" height="70" rx="12" class="tint-amber"/>
+  <text x="942" y="476" class="head">ActionGate 托管自动（managed_auto）</text>
+  <text x="942" y="499" class="body">安全门控 · 风险分级确认 · 受控执行边界</text>
+  <rect x="58" y="534" width="420" height="70" rx="12" class="tint-amber"/>
+  <text x="78" y="558" class="head">Dots 90% 额度自动熔断</text>
+  <text x="78" y="581" class="body">额度水位监测 · 自动熔断保护 · 防超支</text>
+  <rect x="490" y="534" width="420" height="70" rx="12" class="tint-teal"/>
+  <text x="510" y="558" class="head">持久化多终端</text>
+  <text x="510" y="581" class="body">多端会话同步 · 断线续传 · 统一状态</text>
+  <rect x="922" y="534" width="420" height="70" rx="12" class="tint-teal"/>
+  <text x="942" y="558" class="head">SQLite 用量账本与记忆</text>
+  <text x="942" y="581" class="body">Token / 缓存 / 等效费用 · 配额趋势 · 长期记忆</text>
 
-  <g>
-    <rect x="978" y="176" width="364" height="126" rx="13" class="green"/>
-    <text x="998" y="202" class="head">原生 CLI 执行器</text>
-    <text x="998" y="225" class="body">Claude Code · Codex · Gemini AGY</text>
-    <text x="998" y="246" class="body">Pi · Droid · Kimi · WorkBuddy · Qoder</text>
-    <text x="998" y="269" class="body">原生工具链 · 沙箱权限 · 子代理运行</text>
-    <text x="998" y="289" class="body">停止信号与资源回收</text>
-    <rect x="978" y="314" width="364" height="82" rx="13" class="green"/>
-    <text x="998" y="340" class="head">自定义 API 渠道</text>
-    <text x="998" y="363" class="body">OpenAI · Responses · Anthropic</text>
-    <text x="998" y="383" class="body">通用 Key 凭据池 · 模型元数据 · 费用限额</text>
-    <rect x="978" y="408" width="364" height="106" rx="13" class="green"/>
-    <text x="998" y="434" class="head">Fail-Closed 安全多出口</text>
-    <text x="998" y="457" class="body">直连 / HTTP / SOCKS5 · 代理保护</text>
-    <text x="998" y="478" class="body">进程级防裸连 · 故障显式阻断</text>
-    <text x="998" y="499" class="body">账号固定出口 · 出口容量与并发限制</text>
-    <rect x="978" y="526" width="364" height="152" rx="13" fill="#F8FAFC" stroke="#E2E8F0"/>
-    <text x="998" y="553" class="head">发布、回滚与隐私门禁</text>
-    <text x="998" y="577" class="body">备份 → 切槽 → 排空 → 健康核验</text>
-    <text x="998" y="599" class="body">蓝绿差异回滚 · 保留共享模块改动</text>
-    <text x="998" y="621" class="body">本机内部接口 · cgroup 直连鉴权</text>
-    <text x="998" y="643" class="body">脱敏截图 · 零私人信息泄露</text>
-    <text x="998" y="665" class="body">公开仓库不包含账号、凭据与生产地址</text>
-  </g>
+  <!-- 第四层：底层引擎层 -->
+  <rect x="36" y="628" width="1328" height="150" rx="18" class="card"/>
+  <text x="58" y="654" class="section" fill="#0F766E">04 · 底层引擎层 · Engines</text>
+  <text x="1342" y="654" text-anchor="end" class="note">原生 CLI + 自定义 API</text>
+  <rect x="58" y="664" width="247" height="42" rx="11" class="tint-slate"/>
+  <text x="181" y="690" text-anchor="middle" class="chip">Claude Code</text>
+  <rect x="317" y="664" width="247" height="42" rx="11" class="tint-slate"/>
+  <text x="440" y="690" text-anchor="middle" class="chip">Codex</text>
+  <rect x="576" y="664" width="247" height="42" rx="11" class="tint-slate"/>
+  <text x="699" y="690" text-anchor="middle" class="chip" font-size="11.5">Antigravity（含 Workspace Team）</text>
+  <rect x="835" y="664" width="247" height="42" rx="11" class="tint-slate"/>
+  <text x="958" y="690" text-anchor="middle" class="chip">Droid</text>
+  <rect x="1094" y="664" width="247" height="42" rx="11" class="tint-slate"/>
+  <text x="1217" y="690" text-anchor="middle" class="chip">WorkBuddy（CN &amp; Intl）</text>
+  <rect x="58" y="716" width="312" height="42" rx="11" class="tint-slate"/>
+  <text x="214" y="742" text-anchor="middle" class="chip">Kimi</text>
+  <rect x="382" y="716" width="312" height="42" rx="11" class="tint-slate"/>
+  <text x="538" y="742" text-anchor="middle" class="chip">Qoder</text>
+  <rect x="706" y="716" width="312" height="42" rx="11" class="tint-slate"/>
+  <text x="862" y="742" text-anchor="middle" class="chip">Pi</text>
+  <rect x="1030" y="716" width="312" height="42" rx="11" class="tint-slate"/>
+  <text x="1186" y="742" text-anchor="middle" class="chip" font-size="11.5">自定义 API · OpenAI / Responses / Anthropic</text>
 
-  <path d="M449 399H474" fill="none" stroke="#2563EB" stroke-width="2.5" marker-end="url(#arrow)"/>
-  <path d="M925 399H950" fill="none" stroke="#2563EB" stroke-width="2.5" marker-end="url(#arrow)"/>
-  <text x="700" y="746" text-anchor="middle" class="subtitle">请求向右分发 · 流式结果向左回推 · 新任务进入主槽 · 旧槽完成粘性续传后排空</text>
-  <text x="700" y="778" text-anchor="middle" class="body">架构示意图，非界面截图 · 端口与发布流程对应 v1.3.0 双槽实现</text>
-  <text x="700" y="810" text-anchor="middle" class="body mono">github.com/2094163043/CrewDeck</text>
+  <text x="700" y="802" text-anchor="middle" class="subtitle">Local 本机模式与 VPS 服务器模式共享单端口 18880 控制面 · 统一编排、安全门控与多引擎运行时</text>
+  <text x="700" y="826" text-anchor="middle" class="body mono">github.com/2094163043/CrewDeck</text>
 </svg>

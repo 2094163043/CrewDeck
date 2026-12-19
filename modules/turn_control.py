@@ -28,7 +28,6 @@ TURN_CTX_ENV_KEYS = (
     'TAILAI_DELEGATE_REVIEW_ROUNDS', 'TAILAI_DELEGATE_MAX_PARALLEL', 'TAILAI_SUBAGENT_LOCK_WAIT_SEC',
     'TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY',
 )
-TURN_CTX_ENV_KEYS += tuple('CREWDECK_' + key[7:] for key in TURN_CTX_ENV_KEYS if key.startswith('TAILAI_'))
 
 
 _SUBAGENT_RUN_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
@@ -174,8 +173,7 @@ def is_standalone_subagent_pid(pid: int, *, expected_start_ticks: int | None = N
         cmdline = _read_linux_proc_cmdline(pid)
         if not cmdline:
             return False
-        if (('app.py' in cmdline or 'router.py' in cmdline)
-                and 'subagent_harness' not in cmdline):
+        if 'app.py' in cmdline and 'subagent_harness' not in cmdline:
             return False
         tokens = tuple(token for token in allow_cmdline_tokens if isinstance(token, str) and token)
         return any(token in cmdline for token in tokens)
@@ -365,7 +363,7 @@ async def terminate_subagent_runs_async(runs: list[dict], *, reason: str = '', g
 
 def read_turn_context_env(environ=None) -> dict[str, str]:
     env = os.environ if environ is None else environ
-    path = env.get('CREWDECK_TURN_CTX_FILE') or env.get(TURN_CTX_FILE_ENV)
+    path = env.get(TURN_CTX_FILE_ENV)
     if not path:
         return {}
     try:
@@ -419,30 +417,24 @@ def adapter_for(engine):
     return ENGINE_SPECS.get(engine, {}).get('runtime_adapter', 'one-shot')
 
 
-async def close_cli_pools():
-    """并发关闭各常驻适配器的空闲连接，让在跑轮次继续完成。"""
-    async def _close_pool(module_name, function_name):
-        # 延迟导入并单独收集异常，确保某个适配器缺失时不阻断其余连接池关闭。
-        try:
-            module = import_module(f'.{module_name}', __package__)
-            await getattr(module, function_name)()
-        except Exception as exc:
-            return exc
+_POOL_ADAPTER_MODULES = (
+    'codex_server', 'agy_acp_server', 'pi_rpc_server', 'kimi_acp_server',
+    'dsh_acp_server', 'droid_acp_server', 'workbuddy_acp_server',
+)
 
-    pools = (
-        ('codex_server', 'close_codex_pool'),
-        ('agy_acp_server', 'close_agy_pool'),
-        ('pi_rpc_server', 'close_pi_pool'),
-        ('kimi_acp_server', 'close_kimi_pool'),
-        ('dsh_acp_server', 'close_dsh_pool'),
-    )
-    results = await asyncio.gather(
-        *(_close_pool(module_name, function_name) for module_name, function_name in pools),
-        return_exceptions=True,
-    )
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
+
+def ensure_pool_adapters_registered() -> None:
+    """按需加载常驻适配器；模块导入时会向公共注册表登记能力声明。"""
+    for module_name in _POOL_ADAPTER_MODULES:
+        import_module(f'.{module_name}', __package__)
+
+
+async def close_cli_pools():
+    """按注册表顺序关闭各常驻适配器，单池失败不阻断其余连接池。"""
+    ensure_pool_adapters_registered()
+    from .acp_runtime import close_all_registered_pools
+
+    await close_all_registered_pools()
 
 
 def channel_cli_preference(protocol, model) -> str:

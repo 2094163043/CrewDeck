@@ -3,6 +3,31 @@
     if(!previews.has(file)) previews.set(file,URL.createObjectURL(file));return previews.get(file);
   }
   function releasePreview(file) {if(previews.has(file)){URL.revokeObjectURL(previews.get(file));previews.delete(file);}}
+  function syncBrowserPreviewToThread(tid) {
+    const target = tid == null ? '' : String(tid);
+    if (typeof window !== 'undefined') {
+      try {
+        if (typeof CustomEvent === 'function' && typeof window.dispatchEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('tailai:active-thread-changed', { detail: { threadId: target } }));
+        }
+      } catch (_) {}
+    }
+    const api = typeof window !== 'undefined' ? window.TailAIBrowserPreview : null;
+    if (!api) return;
+    try {
+      if (!target) {
+        // 回到空白画布时只清理展示态，不删除服务端已落盘的观察快照。
+        api.closeLightbox?.();
+        return;
+      }
+      const dockMode = window.TailAIRightDock?.getState?.()?.mode;
+      const cached = Boolean(api.state?.threads?.[target]) || Boolean(api.hasActivity?.(target));
+      if (dockMode === 'browser' || cached) {
+        const pending = window.TailAIBrowserPreview?.loadThread?.(target);
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+      }
+    } catch (_) {}
+  }
   // 实时 429 提示按 key 做 15 秒去重，避免同一轮多条错误事件连续刷屏。
   const rateLimitToastTimes = new Map();
   function notifyRateLimitToast(key, text) {
@@ -50,30 +75,32 @@
     return terminalMessageStatuses.has(String(status || '').toLowerCase());
   }
   // 思考流只增不减：瘦身快照可能返回较短的尾部片段，不能覆盖已展示的完整思考。
-  function isShorterThinkingSnapshot(known, incoming) {
-    const previous = String(known || ''), next = String(incoming ?? '');
-    return Boolean(previous && next.length < previous.length && !previous.startsWith(next));
+  function isShorterThinkingSnapshot(m, msg) {
+    return Boolean(m?.thinking && msg?.thinking.length < m.thinking.length && m.thinking.startsWith(msg.thinking));
   }
   function bindPair(pair,result) {
     pair.forEach((msg,index)=>{
-      const real=index?result.assistant_message:result.user_message, card=cards.get(msg.id);
-      if(card){cards.delete(msg.id);cards.set(real.id,card);card.node.dataset.msgId=real.id;}
+      const m=index?result.assistant_message:result.user_message, card=cards.get(msg.id);
+      if(card){cards.delete(msg.id);cards.set(m.id,card);card.node.dataset.msgId=m.id;}
       // 复用长连接时，实时事件可能先于 HTTP 响应写入临时卡；绑定正式标识时保留这些增量。
       if (index === 1 && String(msg.id).startsWith('tmp')) {
-        for (const key of ['content', 'thinking', 'tool_events', 'stage_metrics', 'exit_ip', 'handoff_from']) {
+        // 正式消息已有更长思考时，迟到的短快照不得在 ID 绑定时把它截短。
+        if (typeof msg.thinking !== 'string') msg.thinking = '';
+        if (!(m.thinking && msg.thinking.length < m.thinking.length && m.thinking.startsWith(msg.thinking))) m.thinking=msg.thinking;
+        for (const key of ['content', 'tool_events', 'stage_metrics', 'exit_ip', 'handoff_from']) {
           const liveValue = msg[key];
           const hasLiveValue = typeof liveValue === 'string' ? Boolean(liveValue) : Array.isArray(liveValue) ? liveValue.length > 0 : liveValue && typeof liveValue === 'object' ? Object.keys(liveValue).length > 0 : Boolean(liveValue);
-          if (hasLiveValue) real[key] = liveValue;
+          if (hasLiveValue) m[key] = liveValue;
         }
         // 正式 ID 绑定时同步运行态，避免子代理列表与进度计时先闪丢再回填。
-        for (const key of ['subagent_runs', '_lastBodyGrowAt', '_lastToolsProgressSig', '_liveElapsedMs', '_livePhase',
+        for (const key of ['subagent_runs', '_lastBodyGrowAt', '_lastToolsProgressSig', '_lastToolsVisualSig', '_lastSubagentVisualSig', '_liveElapsedMs', '_livePhase',
           '_lastApiStep', '_prevApiStepInput', '_traceNeedsFullUpgrade', '_pendingTraceReadRequested', '_traceReadRequested']) {
-          if (msg[key] !== undefined) real[key] = msg[key];
+          if (msg[key] !== undefined) m[key] = msg[key];
         }
-        if (Number.isFinite(msg._lastProgressAt)) real._lastProgressAt = msg._lastProgressAt;
-        if (msg._promptDispatched) real._promptDispatched = true;
+        if (Number.isFinite(msg._lastProgressAt)) m._lastProgressAt = msg._lastProgressAt;
+        if (msg._promptDispatched) m._promptDispatched = true;
       }
-      Object.assign(msg,real);
+      Object.assign(msg,m);
     });
   }
   const retryDelays={threadWs:1000,pcWs:1000};
@@ -106,33 +133,64 @@
     // 精简心跳省略 trace_stream 时沿用整组引用，只读使用，后续合并仍以浅拷贝写回。
     if (!Array.isArray(nextTrace)) return nextSm.trace_stream === undefined ? {...nextSm, trace_stream:prevTrace} : nextSm;
 
-    // 稳定身份优先用 id，缺失时再退回 kind + ts_ms；最后才在等长同构轨迹上保真。
-    const prevById = new Map(), prevByKindTs = new Map();
+    // 稳定身份优先用 id；无 id 的工具/提问按业务 id 匹配，最后才退回 kind + ts_ms 与等长同下标。
+    const prevById = new Map(), prevByToolId = new Map(), prevByQuestionId = new Map(), prevByKindTs = new Map();
+    const indexByKey = (map, key, index) => {
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(index);
+    };
     prevTrace.forEach((item, index) => {
       if (!item || typeof item !== 'object') return;
-      if (item.id != null && !prevById.has(String(item.id))) prevById.set(String(item.id), index);
+      if (item.id != null && String(item.id)) indexByKey(prevById, String(item.id), index);
+      const toolId = String(item.tool_id ?? '').trim();
+      if (item.kind === 'tool' && toolId) indexByKey(prevByToolId, toolId, index);
+      if (item.kind === 'question') {
+        const questionId = String(item.question_id ?? '').trim() || toolId;
+        if (questionId) indexByKey(prevByQuestionId, questionId, index);
+      }
       if (item.kind != null && item.ts_ms != null) {
-        const key = `${String(item.kind)}\u0000${Number(item.ts_ms)}`;
-        if (!prevByKindTs.has(key)) prevByKindTs.set(key, index);
+        indexByKey(prevByKindTs, `${String(item.kind)}\u0000${Number(item.ts_ms)}`, index);
       }
     });
+    const identitiesConflict = (left, right) => {
+      if (!left || !right) return false;
+      if (left.id != null && right.id != null && String(left.id) !== String(right.id)) return true;
+      const leftToolId = String(left.tool_id ?? '').trim(), rightToolId = String(right.tool_id ?? '').trim();
+      if (leftToolId && rightToolId && leftToolId !== rightToolId) return true;
+      const leftQuestionId = String(left.question_id ?? '').trim(), rightQuestionId = String(right.question_id ?? '').trim();
+      return Boolean(leftQuestionId && rightQuestionId && leftQuestionId !== rightQuestionId);
+    };
     const matchedPrevIndices = new Set();
+    const markStableMatches = (indices = []) => {
+      for (const index of indices) matchedPrevIndices.add(index);
+      // 同一业务键的历史重复项可能残留污染；最新一条作为主条目恢复文本。
+      return indices.at(-1) ?? -1;
+    };
     let changed = false;
     const restoredNextTrace = nextTrace.map((entry, nextIndex) => {
       if (!entry || typeof entry !== 'object') return entry;
-      let prevIndex = entry.id == null ? -1 : (prevById.get(String(entry.id)) ?? -1);
-      if (prevIndex < 0 && entry.kind != null && entry.ts_ms != null) {
-        const candidateIndex = prevByKindTs.get(`${String(entry.kind)}\u0000${Number(entry.ts_ms)}`) ?? -1;
-        const candidate = prevTrace[candidateIndex];
-        // 两侧都有 id 且不同则不是同一条，不能仅凭相同时间戳误合并新轮次。
-        if (candidate && (entry.id == null || candidate.id == null || String(entry.id) === String(candidate.id))) prevIndex = candidateIndex;
+      let prevIndex = -1;
+      if (entry.id != null && String(entry.id)) prevIndex = markStableMatches(prevById.get(String(entry.id)));
+      const toolId = String(entry.tool_id ?? '').trim();
+      if (prevIndex < 0 && entry.id == null && entry.kind === 'tool' && toolId) {
+        prevIndex = markStableMatches(prevByToolId.get(toolId));
       }
-      // 某些瘦身帧同时省略 id 与时间戳；仅等长且同下标 kind 一致、ID 不冲突时复用旧全文。
+      if (prevIndex < 0 && entry.id == null && entry.kind === 'question') {
+        const questionId = String(entry.question_id ?? '').trim() || toolId;
+        if (questionId) prevIndex = markStableMatches(prevByQuestionId.get(questionId));
+      }
+      if (prevIndex < 0 && entry.kind != null && entry.ts_ms != null) {
+        const candidates = prevByKindTs.get(`${String(entry.kind)}\u0000${Number(entry.ts_ms)}`) || [];
+        const candidateIndex = candidates.find(index => !matchedPrevIndices.has(index)
+          && !identitiesConflict(entry, prevTrace[index]));
+        if (candidateIndex !== undefined) prevIndex = candidateIndex;
+      }
+      // 某些瘦身帧同时省略 id 与时间戳；仅等长且同下标 kind 一致、稳定身份不冲突时复用旧全文。
       // 长度变化可能意味着滑窗或插入，保守跳过同下标回退，避免错拼另一条轨迹。
       if (prevIndex < 0 && prevTrace.length === nextTrace.length && entry.kind != null) {
         const candidate = prevTrace[nextIndex];
-        if (candidate && candidate.kind === entry.kind
-          && (entry.id == null || candidate.id == null || String(entry.id) === String(candidate.id))) prevIndex = nextIndex;
+        if (candidate && !matchedPrevIndices.has(nextIndex) && candidate.kind === entry.kind
+          && !identitiesConflict(entry, candidate)) prevIndex = nextIndex;
       }
       if (prevIndex < 0) return entry;
       matchedPrevIndices.add(prevIndex);
@@ -179,8 +237,24 @@
       if (firstTs != null && prevLastTs != null && Number(firstTs) >= Number(prevLastTs)) prefixLength = prevTrace.length;
     }
     const prefix = prevTrace.slice(0, prefixLength).filter((entry, index) => !matchedPrevIndices.has(index));
+    // 滑窗前缀不得重新引入新快照已有的业务身份；重复污染按最后一次出现保留，确保下一帧立即自愈。
+    const nextIds = new Set(nextTrace.filter(entry => entry?.id != null && String(entry.id)).map(entry => String(entry.id)));
+    const nextToolIds = new Set(nextTrace.filter(entry => entry?.kind === 'tool').map(entry => String(entry.tool_id ?? '').trim()).filter(Boolean));
+    const prefixIds = new Set(), prefixToolIds = new Set(), prefixReverse = [];
+    for (let index = prefix.length - 1; index >= 0; index--) {
+      const entry = prefix[index];
+      const id = entry?.id == null ? '' : String(entry.id);
+      const toolId = entry?.kind === 'tool' ? String(entry.tool_id ?? '').trim() : '';
+      if ((id && nextIds.has(id)) || (toolId && nextToolIds.has(toolId))) continue;
+      if (id && prefixIds.has(id)) continue;
+      if (toolId && prefixToolIds.has(toolId)) continue;
+      if (id) prefixIds.add(id);
+      if (toolId) prefixToolIds.add(toolId);
+      prefixReverse.push(entry);
+    }
+    const dedupedPrefix = prefixReverse.reverse();
     if (prefix.length) changed = true;
-    const trace_stream = [...prefix, ...restoredNextTrace];
+    const trace_stream = [...dedupedPrefix, ...restoredNextTrace];
 
     // 单条消息只保留有限缓存；超限时优先淘汰最早的非关键轨迹，保住提问与插话边界。
     while (trace_stream.length > 600) {
@@ -191,6 +265,205 @@
       changed = true;
     }
     return changed ? {...nextSm, trace_stream} : nextSm;
+  }
+
+  // 纯计时字段只供秒表/时间线使用，不能进入展示指纹，否则 turn_heartbeat 会反复击穿整卡与思考槽 morph。
+  const turnTimingFieldNames = new Set(['elapsed_ms', 'duration_ms', 'thinking_ms', 'waited_ms', 'server_ts', 'started_at', 'created_at', 'updated_at', 'finished_at']);
+  function turnVisualDataFingerprint(value) {
+    if (value === undefined) return '';
+    return JSON.stringify(value, (key, item) => turnTimingFieldNames.has(key) ? undefined : item) || '';
+  }
+  function turnTextVisualFingerprint(value) {
+    const text = String(value ?? '');
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index++) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return `${text.length}:${(hash >>> 0).toString(36)}:${text.slice(0, 12)}:${text.slice(-12)}`;
+  }
+  function turnTraceVisualFingerprint(trace) {
+    if (!Array.isArray(trace)) return '';
+    // 文本用轻哈希覆盖同长度改写；其余展示字段（含 question_brief、id/kind、截断状态等）完整比较，耗时字段除外。
+    return JSON.stringify(trace.map(item => {
+      if (!item || typeof item !== 'object') return [item ?? ''];
+      const rest = {...item};
+      delete rest.text;
+      return [turnTextVisualFingerprint(item.text), turnVisualDataFingerprint(rest)];
+    }));
+  }
+  function lockQueueDisplayFingerprint(queue) {
+    return JSON.stringify([Boolean(queue?.waiting), Boolean(queue?.concurrent), queue?.holders || '', queue?.overlaps || '', queue?.bypassed || '', Boolean(Number(queue?.waited_ms) >= 500)]);
+  }
+  function silenceWatchdogDisplayFingerprint(watchdog) {
+    if (!watchdog || typeof watchdog !== 'object') return '';
+    // 告警条仅在 warning 态按分钟展示；按分钟分桶避免 idle_sec 每秒递增击穿 turn_heartbeat 零调度。
+    const state = String(watchdog.state || '');
+    const idleMinuteBucket = state === 'warning' ? Math.floor((Number(watchdog.idle_sec) || 0) / 60) : 0;
+    return JSON.stringify([
+      state,
+      idleMinuteBucket,
+      Boolean(watchdog.draining),
+      Number(watchdog.running_tools) || 0,
+      Array.isArray(watchdog.running_tool_ids) ? watchdog.running_tool_ids : [],
+      watchdog.cancel_limit_sec ?? null,
+      watchdog.reason || '',
+      watchdog.message || '',
+    ]);
+  }
+  function turnTelemetryVisualFingerprint(msg) {
+    const sm = msg.stage_metrics || {};
+    const isStreaming = msg.status === 'streaming';
+    const scalarKeys = ['prompt_dispatched', 'current_phase', 'account_id', 'account_label',
+      'input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens',
+      'first_body_ms', 'ttft_ms', 'estimated_body_tps', 'total_tokens', 'cost_usd', 'cost_known', 'exact_usage', 'usage_source',
+      'thinking_segments', 'commentary_count', 'thinking_headline', 'agy_usage_scope', 'agy_context_size', 'agy_context_updated_at',
+      'workbuddy_site', 'workbuddy_model_rate', 'workbuddy_limited_free', 'workbuddy_rate_tag', 'workbuddy_credits'];
+    // ctx_stats 首项是工具耗时，仅保留后续步数/Token 展示；api_steps 与 phases 由统一指纹剔除纯耗时。
+    const ctxStats = Array.isArray(sm.ctx_stats) ? sm.ctx_stats.slice(1) : sm.ctx_stats;
+    return JSON.stringify([
+      Boolean(msg._promptDispatched || sm.prompt_dispatched),
+      msg._livePhase || sm.current_phase || '',
+      msg.exit_ip || '',
+      // 流式期间卡片快速路径不渲染底部 estimated_body_tps（顶栏速率由 syncStreamingMeters 独立刷新），
+      // 仅比较有无首值，避免耗时递增引起的速率自然衰减每秒击穿 turn_heartbeat 零调度保护。
+      scalarKeys.map(key => (isStreaming && key === 'estimated_body_tps') ? (sm[key] != null) : (sm[key] ?? null)),
+      ['input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd', 'total_tokens'].map(key => msg[key] ?? null),
+      turnVisualDataFingerprint(sm.account_switches),
+      turnVisualDataFingerprint(sm.effort_adjustment),
+      lockQueueDisplayFingerprint(sm.lock_queue),
+      turnTraceVisualFingerprint(sm.trace_stream),
+      turnVisualDataFingerprint(sm.trace_skeleton),
+      turnVisualDataFingerprint(ctxStats),
+      turnVisualDataFingerprint(sm.last_api_step),
+      turnVisualDataFingerprint(msg._lastApiStep),
+      msg._prevApiStepInput ?? sm.prev_api_step_input ?? null,
+      turnVisualDataFingerprint(sm.api_steps),
+      turnVisualDataFingerprint(sm.phases),
+      turnVisualDataFingerprint(sm.pricing),
+      turnVisualDataFingerprint(sm.context_snapshot),
+      turnVisualDataFingerprint(sm.agy_prompt_usage),
+      silenceWatchdogDisplayFingerprint(sm.silence_watchdog),
+      Boolean(msg.awaiting_input),
+      turnVisualDataFingerprint(msg.pending_question),
+      msg.pending_question_count ?? null,
+      msg.pending_question_mode ?? '',
+    ]);
+  }
+
+  // 只合并消息数据，视图层自行处理卡片缓存失效与合帧调度。
+  function applyTurnUpdateToMessage(msg,event,opts={}){
+    const heartbeat=Boolean(opts.heartbeat??event.type==='turn_heartbeat');
+    const result={ignored:false,shouldSchedule:false,contentChanged:false,telemetryVisualChanged:false,progressAdvanced:false,promptDispatchedChanged:false,lockQueueChanged:false};
+    // 终态之后的流式进度属于迟到帧，不能重开思考框或改写最终正文。
+    if(!msg||msg.status==='cancelled'||isTerminalMessageStatus(msg.status))return {...result,ignored:true};
+    const prevTelemetryVisualFingerprint=turnTelemetryVisualFingerprint(msg);
+    const metrics=event.telemetry?.stage_metrics||event.telemetry;
+    if((event.telemetry?.prompt_dispatched||metrics?.prompt_dispatched)&&!msg._promptDispatched){
+      msg._promptDispatched=true;result.promptDispatchedChanged=true;
+    }
+    const prevTraceLen=Array.isArray(msg.stage_metrics?.trace_stream)?msg.stage_metrics.trace_stream.length:0;
+    const prevTraceTailLen=prevTraceLen?String(msg.stage_metrics.trace_stream[prevTraceLen-1]?.text||'').length:0;
+    if(event.content!=null&&event.content!==msg.content){
+      if(String(event.content).length>String(msg.content||'').length)msg._lastBodyGrowAt=Date.now();
+      msg.content=event.content;result.contentChanged=true;result.progressAdvanced=true;
+    }
+    if(event.thinking!=null&&event.thinking!==msg.thinking
+      &&!(msg.thinking&&event.thinking.length<msg.thinking.length&&msg.thinking.startsWith(event.thinking))
+      // 尾部片段瘦身并非前缀，但思考流仍只增不减，任何较短快照都不能覆盖已展示内容。
+      &&!(msg.thinking&&event.thinking.length<msg.thinking.length)
+      &&!isShorterThinkingSnapshot(msg,{thinking:event.thinking})){
+      msg.thinking=event.thinking;result.contentChanged=true;result.progressAdvanced=true;
+    }
+    if(Array.isArray(event.tool_events)){
+      const toolSnap=event.tool_events.map(t=>`${t.id||''}:${t.status||''}:${String(t.output||'').length}:${String(t.detail||'').length}`).join('|');
+      if(toolSnap!==msg._lastToolsProgressSig){msg._lastToolsProgressSig=toolSnap;result.progressAdvanced=true;}
+      const prevToolVisualSig=msg._lastToolsVisualSig??turnVisualDataFingerprint(msg.tool_events);
+      const nextToolVisualSig=turnVisualDataFingerprint(event.tool_events);
+      if(nextToolVisualSig!==prevToolVisualSig){msg._lastToolsVisualSig=nextToolVisualSig;result.contentChanged=true;}
+      msg.tool_events=event.tool_events;
+    }
+    // 子代理秒表只更新 duration_ms；状态、活动、账号、压档、用量等展示变化才触发刷新。
+    if(Array.isArray(event.subagent_runs)){
+      const prevRunsVisualSig=msg._lastSubagentVisualSig??turnVisualDataFingerprint(msg.subagent_runs);
+      const nextRunsVisualSig=turnVisualDataFingerprint(event.subagent_runs);
+      if(nextRunsVisualSig!==prevRunsVisualSig){result.contentChanged=true;result.progressAdvanced=true;}
+      msg._lastSubagentVisualSig=nextRunsVisualSig;
+      msg.subagent_runs=event.subagent_runs;
+    }
+    if(event.exit_ip!=null)msg.exit_ip=event.exit_ip;
+    // 提问状态可能随更新帧到达；单独 turn_question 仍走原路径，这里保证遗漏时也不会静默。
+    for(const key of ['awaiting_input','pending_question','pending_question_count','pending_question_mode']){
+      if(Object.hasOwn(event,key))msg[key]=event[key];
+      else if(metrics&&Object.hasOwn(metrics,key))msg[key]=metrics[key];
+    }
+    msg.status='streaming';
+    if(event.telemetry){
+      // 切号记录不随遥测合并丢失：新快照未携带时沿用上一份，并补回账号标识。
+      const prevSm=msg.stage_metrics;
+      // 仅计时载荷才与旧快照浅合并；完整快照仍按服务端字段覆盖，确保 silence_watchdog 等告警清除生效。
+      const timingOnlyMetrics=metrics&&typeof metrics==='object'&&Object.keys(metrics).every(key=>turnTimingFieldNames.has(key));
+      const incomingSm=heartbeat&&prevSm&&timingOnlyMetrics?{...prevSm,...metrics}:metrics;
+      const mergedSm=preserveTraceStreamFullText(mergeAgyWindowMetrics(incomingSm,prevSm),prevSm);
+      const prevSwitches=Array.isArray(prevSm?.account_switches)?prevSm.account_switches:[];
+      const mergedSwitches=Array.isArray(mergedSm?.account_switches)?mergedSm.account_switches:[];
+      const prevLockQueue=prevSm?.lock_queue;
+      const incomingLockQueue=event.telemetry?.lock_queue||metrics?.lock_queue;
+      if(prevSwitches.length&&!mergedSwitches.length){
+        msg.stage_metrics={...mergedSm,account_switches:prevSwitches,
+          account_id:mergedSm?.account_id??prevSm.account_id,account_label:mergedSm?.account_label??prevSm.account_label};
+      }else if(mergedSwitches.length){
+        // 非空切号记录时浅拷贝，避免后续写入突变原对象。
+        msg.stage_metrics={...mergedSm};
+      }else msg.stage_metrics=mergedSm;
+      // 必须在切号与遥测合并完成后回填等锁与压档提示，确保后续心跳不会清空横条。
+      const prevEffAdj=prevSm?.effort_adjustment;
+      const incomingEffAdj=event.telemetry?.effort_adjustment||metrics?.effort_adjustment;
+      if(prevEffAdj&&!incomingEffAdj)msg.stage_metrics={...(msg.stage_metrics||{}),effort_adjustment:prevEffAdj};
+      if(prevLockQueue||incomingLockQueue){
+        // 保留无 lock_queue 心跳不冲掉横条的合并保护，只对关键展示指纹变化强制刷新。
+        const mergedLockQueue={...(prevLockQueue||{}),...(incomingLockQueue||{})};
+        const lockQueueFingerprint=lockQueueDisplayFingerprint;
+        result.lockQueueChanged=lockQueueFingerprint(prevLockQueue)!==lockQueueFingerprint(mergedLockQueue);
+        msg.stage_metrics={...(msg.stage_metrics||{}),lock_queue:mergedLockQueue};
+      }
+      // 卡片既读顶层也读 stage_metrics；嵌套 token 单独变化必须同步并参与展示指纹。
+      for(const key of ['input_tokens','cached_tokens','output_tokens','reasoning_tokens','cost_usd']){
+        const value=event.telemetry[key]??metrics?.[key];
+        if(value!=null)msg[key]=value;
+      }
+      // 实时上下文、阶段与步进快照：短会话不会裁剪 stage_metrics，需读顶层字段。
+      if(event.telemetry.elapsed_ms!=null)msg._liveElapsedMs=event.telemetry.elapsed_ms;
+      const phase=event.telemetry.current_phase||msg.stage_metrics?.current_phase;
+      if(phase)msg._livePhase=phase;
+      if(event.telemetry.last_api_step)msg._lastApiStep=event.telemetry.last_api_step;
+      if('prev_api_step_input' in event.telemetry)msg._prevApiStepInput=event.telemetry.prev_api_step_input;
+      const nextTrace=msg.stage_metrics?.trace_stream;
+      const nextTraceLen=Array.isArray(nextTrace)?nextTrace.length:0;
+      const nextTraceTailLen=nextTraceLen?String(nextTrace[nextTraceLen-1]?.text||'').length:0;
+      // 精简心跳省略 trace_stream 时长度不变；只有真实轨迹增长才推进静默计时，不能因 heartbeat 类型本身更新时间。
+      if(nextTraceLen>prevTraceLen||(nextTraceLen>0&&nextTraceLen===prevTraceLen&&nextTraceTailLen>prevTraceTailLen))result.progressAdvanced=true;
+    }
+    if(pruneAnsweredQuestionFallback(msg))result.contentChanged=true;
+    if(result.progressAdvanced)msg._lastProgressAt=Date.now();
+    // 非心跳更新保留原有调度语义；纯子代理秒表 turn_update 与无展示变化的 turn_heartbeat 均不触发整卡贴底调度。
+    const telemetryVisualChanged=prevTelemetryVisualFingerprint!==turnTelemetryVisualFingerprint(msg);
+    const subagentClockOnly=!heartbeat&&event.type==='turn_update'&&Array.isArray(event.subagent_runs)
+      &&!result.contentChanged&&!telemetryVisualChanged&&!result.promptDispatchedChanged&&!result.lockQueueChanged
+      &&event.content==null&&event.thinking==null&&!Array.isArray(event.tool_events)&&!event.telemetry
+      &&!Object.hasOwn(event,'awaiting_input')&&!Object.hasOwn(event,'pending_question');
+    const nonHeartbeatUpdate=!heartbeat&&!subagentClockOnly&&(event.type==='turn_update'||event.type==='turn_telemetry');
+    result.telemetryVisualChanged=telemetryVisualChanged;
+    result.shouldSchedule=Boolean(result.contentChanged||telemetryVisualChanged||nonHeartbeatUpdate);
+    return result;
+  }
+
+  // 子代理 duration_ms 秒表在零调度帧中直接原位更新文本节点，避免秒表冻结或触发整卡 morph 与冗余贴底。
+  function syncHeartbeatSubagentStats(msg,event,update) {
+    if(update.shouldSchedule||!Array.isArray(event.subagent_runs))return;
+    if(event.type!=='turn_heartbeat'&&event.type!=='turn_update')return;
+    const node=cards.get(msg.id)?.node;
+    if(node&&typeof updateStreamingSubagentStats==='function')updateStreamingSubagentStats(node,msg);
   }
 
   function threadAfterTurnEvent(thread,msg){
@@ -288,6 +561,12 @@
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
       if(state.threadWs!==ws || tid!==state.activeThreadId) return;
+      if (msg.type === 'browser_preview_update') {
+        if (typeof window !== 'undefined') {
+          try { window.TailAIBrowserPreview?.handleWsEvent?.(msg); } catch (_) {}
+        }
+        return;
+      }
       if(msg.type==='slot_redirect' && msg.thread_id===state.activeThreadId){
         retryDelays.threadWs=120;
         connectThreadWs(tid);
@@ -313,7 +592,14 @@
         syncLiveThread(msg.thread);
         applyQueueThread(msg.thread);
         resetHistory(msg);state.messages=mergeLiveMessages(msg.messages||[],state.messages,true);
-        renderStream();
+        const snapshotPath='/api/threads/'+encodeURIComponent(tid);
+        const sameRendered=validVersion(msg.version)&&renderedPath===snapshotPath&&renderedVersion===msg.version;
+        if(!sameRendered){
+          renderStream();
+          renderedPath=snapshotPath;
+          renderedVersion=validVersion(msg.version)?msg.version:'';
+        }
+        renderedSignature=currentConversationSignature();
         syncControlsUI();
         scrollBottom();
         // 建连与重连快照可能补回丢失的插话终态，对仍等待的回执补查一次。
@@ -480,85 +766,16 @@
         // 终态之后的流式进度属于迟到帧，不能重开思考框或改写最终正文。
         if (isTerminalMessageStatus(m?.status)) return;
         if (m) {
+          const update=applyTurnUpdateToMessage(m,msg,{heartbeat});
+          if(update.ignored)return;
           // 分发标记仅在首次由假变真时触发刷新，后续重复心跳不得击穿正文快速通道。
-          if ((msg.telemetry?.prompt_dispatched || metrics?.prompt_dispatched) && !m._promptDispatched) {
-            m._promptDispatched = true;
-            if (cards.has(m.id)) cards.get(m.id).sig = null;
+          if(update.promptDispatchedChanged&&cards.has(m.id))cards.get(m.id).sig=null;
+          if(update.lockQueueChanged){
+            stageCache.delete(m);
+            if(cards.has(m.id))cards.get(m.id).sig=null;
           }
-          let contentChanged = false;
-          let progressAdvanced = false;
-          const prevTraceLen = Array.isArray(m.stage_metrics?.trace_stream) ? m.stage_metrics.trace_stream.length : 0;
-          const prevTraceTailLen = prevTraceLen ? String(m.stage_metrics.trace_stream[prevTraceLen - 1]?.text || '').length : 0;
-          if (msg.content != null && msg.content !== m.content) {
-            if (String(msg.content).length > String(m.content || '').length) m._lastBodyGrowAt = Date.now();
-            m.content = msg.content; contentChanged = true; progressAdvanced = true;
-          }
-          if (msg.thinking != null && msg.thinking !== m.thinking
-            && !(m.thinking && msg.thinking.length < m.thinking.length && m.thinking.startsWith(msg.thinking))
-            && !isShorterThinkingSnapshot(m.thinking, msg.thinking)) {
-            m.thinking = msg.thinking; contentChanged = true; progressAdvanced = true;
-          }
-          if (Array.isArray(msg.tool_events)) {
-            const toolSnap = msg.tool_events.map(t => `${t.id || ''}:${t.status || ''}:${String(t.output || '').length}:${String(t.detail || '').length}`).join('|');
-            if (toolSnap !== m._lastToolsProgressSig) { m._lastToolsProgressSig = toolSnap; progressAdvanced = true; }
-            m.tool_events = msg.tool_events; contentChanged = true;
-          }
-          // 纯计时心跳会重复推送同一批运行态，只在快照真实变化时更新并触发局部槽刷新。
-          if (Array.isArray(msg.subagent_runs) && JSON.stringify(msg.subagent_runs) !== JSON.stringify(m.subagent_runs)) {
-            m.subagent_runs = msg.subagent_runs; contentChanged = true; progressAdvanced = true;
-          }
-          if (msg.exit_ip) m.exit_ip = msg.exit_ip;
-          m.status = 'streaming';
-          if(msg.telemetry){
-            // 切号记录不随遥测合并丢失：新快照未携带时沿用上一份，并补回账号标识
-            const prevSm=m.stage_metrics;
-            const mergedSm=preserveTraceStreamFullText(mergeAgyWindowMetrics(metrics,prevSm),prevSm);
-            const prevSwitches=Array.isArray(prevSm?.account_switches)?prevSm.account_switches:[];
-            const mergedSwitches=Array.isArray(mergedSm?.account_switches)?mergedSm.account_switches:[];
-            const prevLockQueue=prevSm?.lock_queue;
-            const incomingLockQueue=msg.telemetry?.lock_queue || metrics?.lock_queue;
-            if(prevSwitches.length && !mergedSwitches.length){
-              m.stage_metrics={...mergedSm,account_switches:prevSwitches,
-                account_id:mergedSm?.account_id??prevSm.account_id,account_label:mergedSm?.account_label??prevSm.account_label};
-            } else if(mergedSwitches.length){
-              // 非空切号记录时浅拷贝，避免后续写入突变原对象
-              m.stage_metrics={...mergedSm};
-            } else m.stage_metrics=mergedSm;
-            // 必须在切号与遥测合并完成后回填等锁与压档提示，确保后续心跳不会清空横条。
-            const prevEffAdj=prevSm?.effort_adjustment;
-            const incomingEffAdj=msg.telemetry?.effort_adjustment || metrics?.effort_adjustment;
-            if(prevEffAdj && !incomingEffAdj){
-              m.stage_metrics={...(m.stage_metrics||{}),effort_adjustment:prevEffAdj};
-            }
-            if(prevLockQueue || incomingLockQueue){
-              // 保留无 lock_queue 心跳不冲掉横条的合并保护，只对关键展示指纹变化强制刷新。
-              const mergedLockQueue={...(prevLockQueue||{}),...(incomingLockQueue||{})};
-              const lockQueueFingerprint=q=>JSON.stringify([Boolean(q?.waiting),Boolean(q?.concurrent),q?.holders||'',q?.overlaps||'',q?.bypassed||'',Boolean(Number(q?.waited_ms)>=500)]);
-              const lockQueueChanged=lockQueueFingerprint(prevLockQueue)!==lockQueueFingerprint(mergedLockQueue);
-              m.stage_metrics={...(m.stage_metrics||{}),lock_queue:mergedLockQueue};
-              if(lockQueueChanged){
-                stageCache.delete(m);
-                if(cards.has(m.id))cards.get(m.id).sig=null;
-              }
-            }
-            for(const key of ['input_tokens','cached_tokens','output_tokens','reasoning_tokens','cost_usd'])if(msg.telemetry[key]!=null)m[key]=msg.telemetry[key];
-            // 实时上下文、阶段与步进快照：短会话不会裁剪 stage_metrics，需读顶层字段。
-            if(msg.telemetry.elapsed_ms!=null)m._liveElapsedMs=msg.telemetry.elapsed_ms;
-            const phase=msg.telemetry.current_phase || m.stage_metrics?.current_phase;
-            if(phase)m._livePhase=phase;
-            if(msg.telemetry.last_api_step)m._lastApiStep=msg.telemetry.last_api_step;
-            if('prev_api_step_input' in msg.telemetry)m._prevApiStepInput=msg.telemetry.prev_api_step_input;
-            const nextTrace = m.stage_metrics?.trace_stream;
-            const nextTraceLen = Array.isArray(nextTrace) ? nextTrace.length : 0;
-            const nextTraceTailLen = nextTraceLen ? String(nextTrace[nextTraceLen - 1]?.text || '').length : 0;
-            // 仅在轨迹真正增长时记录新进展，精简心跳省略 trace_stream 时绝不重置静默计时。
-            if (!heartbeat && (nextTraceLen > prevTraceLen || (nextTraceLen > 0 && nextTraceLen === prevTraceLen && nextTraceTailLen > prevTraceTailLen))) {
-              progressAdvanced = true;
-            }
-          }
-          if (pruneAnsweredQuestionFallback(m)) contentChanged = true;
-          if (progressAdvanced) m._lastProgressAt = Date.now();
-          if (contentChanged || msg.telemetry || msg.type === 'turn_update') scheduleTurn(m);
+          if(update.shouldSchedule)scheduleTurn(m);
+          else syncHeartbeatSubagentStats(m,msg,update);
         }
         if (m || heartbeat) {
           if (typeof syncStreamingMeters === 'function') syncStreamingMeters(); else syncControlsUI();
@@ -608,6 +825,19 @@
         const row={...state.threads.find(item=>item.id===tid),...state.activeThread,...msg.thread};
         notifyInbox({...row,id:tid,running:msg.thread?.running??false,last_status:msg.status,last_msg_id:msg.message_id??row.last_msg_id,
           last_preview:finished?.content||row.last_preview,error_text:msg.error_text||finished?.error_text},msg.status);
+        if (typeof window !== 'undefined' && msg.status !== 'cancelled') {
+          try {
+            const nativeTitle = String(msg.thread?.title || state.activeThread?.title || row.title || '会话');
+            const nativeBody = String(msg.error_text || finished?.content || row.last_preview || '').trim().slice(0, 160);
+            window.TailAINativeBridge?.notifyNativeWorkEvent?.({
+              kind: 'turn_done',
+              threadId: tid,
+              title: `${nativeTitle} · 已完成`,
+              body: nativeBody || '本轮任务已完成',
+              id: `turn-done:${tid}:${msg.message_id ?? ''}`
+            });
+          } catch (_) {}
+        }
         if(finished){
           pruneAnsweredQuestionFallback(finished);
           if(msg.error_text)finished.error_text = msg.error_text;finished.status = msg.status || "done";scheduleTurn(finished, true);
@@ -622,8 +852,12 @@
         refreshSlashDirectory(true);
         scheduleDiff(true);
         state.usageStale = true;
-        if (usageVisible()) void refreshUsageView(false);
-        if (state.uiPrefs.drawer_open) void loadDrawerUsage(false);
+        state.usageAnalyticsStale = true;
+        if (usageVisible() && state.usageTab === 'analytics') {
+          state.usageAnalyticsStale = false;
+          if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
+          else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+        }
         if(visiblePage())await selectThread(state.activeThreadId, false);
         else state.hiddenFinishedId=msg.thread_id;
       }
@@ -677,7 +911,14 @@
           return merged;
         });
         if (msg.host) state.pcHosts = [msg.host, ...state.pcHosts.filter((h) => h.host_id !== msg.host.host_id)];
-        renderStream();
+        const snapshotPath='/api/pc/sessions/'+encodeURIComponent(state.activePcSessionId);
+        const sameRendered=validVersion(msg.version)&&renderedPath===snapshotPath&&renderedVersion===msg.version;
+        if(!sameRendered){
+          renderStream();
+          renderedPath=snapshotPath;
+          renderedVersion=validVersion(msg.version)?msg.version:'';
+        }
+        renderedSignature=currentConversationSignature();
         syncControlsUI();
         scrollBottom();
       } else if (msg.type === 'queue_updated') {
@@ -690,42 +931,21 @@
         if(msg.assistant_message)mergeTurn(msg);
         renderStream();
       } else if ((msg.type === 'turn_update' || msg.type === 'turn_heartbeat' || msg.type === 'turn_telemetry') && msg.session_id === state.activePcSessionId) {
+        const heartbeat=msg.type==='turn_heartbeat';
         const m = state.messages.find((x) => x.id === msg.message_id);
         if (m) {
-          // PC 会话同样忽略终态后的迟到进度，避免已完成消息被切回 streaming。
+          // PC 会话与线程共用同一展示指纹，纯计时心跳同样不能触发整卡重绘。
           if (isTerminalMessageStatus(m.status)) return;
-          let contentChanged = false;
-          let progressAdvanced = false;
-          if (msg.content != null && msg.content !== m.content) {
-            if (String(msg.content).length > String(m.content || '').length) m._lastBodyGrowAt = Date.now();
-            m.content = msg.content; contentChanged = true; progressAdvanced = true;
+          const update=applyTurnUpdateToMessage(m,msg,{heartbeat});
+          if(update.ignored)return;
+          if(update.promptDispatchedChanged&&cards.has(m.id))cards.get(m.id).sig=null;
+          if(update.lockQueueChanged){
+            stageCache.delete(m);
+            if(cards.has(m.id))cards.get(m.id).sig=null;
           }
-          if (msg.thinking != null && msg.thinking !== m.thinking
-            && !(m.thinking && msg.thinking.length < m.thinking.length && m.thinking.startsWith(msg.thinking))
-            && !isShorterThinkingSnapshot(m.thinking, msg.thinking)) {
-            m.thinking = msg.thinking; contentChanged = true; progressAdvanced = true;
-          }
-          if (Array.isArray(msg.tool_events)) {
-            const toolSnap = msg.tool_events.map(t => `${t.id || ''}:${t.status || ''}:${String(t.output || '').length}:${String(t.detail || '').length}`).join('|');
-            if (toolSnap !== m._lastToolsProgressSig) { m._lastToolsProgressSig = toolSnap; progressAdvanced = true; }
-            m.tool_events = msg.tool_events; contentChanged = true;
-          }
-          if (progressAdvanced) m._lastProgressAt = Date.now();
-          m.status = 'streaming';
-          if(msg.telemetry){
-            const prevSm=m.stage_metrics;
-            m.stage_metrics=preserveTraceStreamFullText(msg.telemetry.stage_metrics || msg.telemetry,prevSm);
-            for(const key of ['input_tokens','cached_tokens','output_tokens','reasoning_tokens','cost_usd'])if(msg.telemetry[key]!=null)m[key]=msg.telemetry[key];
-            // 实时上下文、阶段与步进快照：短会话不会裁剪 stage_metrics，需读顶层字段。
-            if(msg.telemetry.elapsed_ms!=null)m._liveElapsedMs=msg.telemetry.elapsed_ms;
-            const phase=msg.telemetry.current_phase || m.stage_metrics?.current_phase;
-            if(phase)m._livePhase=phase;
-            if(msg.telemetry.last_api_step)m._lastApiStep=msg.telemetry.last_api_step;
-            if('prev_api_step_input' in msg.telemetry)m._prevApiStepInput=msg.telemetry.prev_api_step_input;
-          }
-          if (pruneAnsweredQuestionFallback(m)) contentChanged = true;
+          if(update.shouldSchedule)scheduleTurn(m);
+          else syncHeartbeatSubagentStats(m,msg,update);
           if (typeof syncStreamingMeters === 'function') syncStreamingMeters(); else syncControlsUI();
-          if (contentChanged || msg.telemetry || msg.type === 'turn_update') scheduleTurn(m);
         }
       } else if (msg.type === 'turn_done' && msg.session_id === state.activePcSessionId) {
         const finished=state.messages.findLast(item=>item.role==='assistant' && item.status==='streaming');
@@ -735,6 +955,19 @@
         const ended={...pcCompletionTiming(row),running:false,last_status:status};
         if(status!=='cancelled' && (row?.last_status!=='cancelled'||row.running))notifyInbox({...state.activePcSession,...row,id:sid,running:false,last_status:status,
           taskRun:row?.taskRun??row?.last_started_at??row?.source_updated_at,last_preview:finished?.content||row?.last_preview,error_text:msg.error_text},status,'pc');
+        if (typeof window !== 'undefined' && status !== 'cancelled') {
+          try {
+            const nativeTitle = String(state.activePcSession?.title || row?.title || listRow?.title || '本机会话');
+            const nativeBody = String(msg.error_text || finished?.content || row?.last_preview || '').trim().slice(0, 160);
+            window.TailAINativeBridge?.notifyNativeWorkEvent?.({
+              kind: 'turn_done',
+              threadId: sid,
+              title: `${nativeTitle} · 已完成`,
+              body: nativeBody || '本轮任务已完成',
+              id: `turn-done:pc:${sid}:${msg.message_id ?? ''}`
+            });
+          } catch (_) {}
+        }
         if(listRow){
           if (listRow.running) {
             retainFinishedPcRow(listRow);
@@ -785,7 +1018,22 @@
         const updatedAt = positive(session.source_updated_at || session.updated_at);
         const timing = pcCompletionTiming(prev, updatedAt > positive(prev.last_started_at) ? updatedAt : undefined);
         if (!(state.activePcSessionId === session.id && visiblePage())) state.pcUnreadDone.set(session.id, isUnsuccessful(session) ? 2 : 1);
-        if (session.last_status !== 'cancelled') notifyInbox(session, isUnsuccessful(session) ? session.last_status : 'done', 'pc');
+        if (session.last_status !== 'cancelled') {
+          notifyInbox(session, isUnsuccessful(session) ? session.last_status : 'done', 'pc');
+          if (typeof window !== 'undefined') {
+            try {
+              const nativeTitle = String(session.title || '本机会话');
+              const nativeBody = String(session.last_preview || session.last_summary || '').trim().slice(0, 160);
+              window.TailAINativeBridge?.notifyNativeWorkEvent?.({
+                kind: 'turn_done',
+                threadId: session.id,
+                title: `${nativeTitle} · 已完成`,
+                body: nativeBody || '本轮任务已完成',
+                id: `turn-done:pc:${session.id}:${session.last_done_at ?? timing.last_done_at ?? ''}`
+              });
+            } catch (_) {}
+          }
+        }
         session.last_done_at ||= timing.last_done_at;
         session.last_duration_ms ??= timing.last_duration_ms;
       } else if (prev) {
@@ -889,7 +1137,7 @@
     }
     const epoch=reconnect?beginSelection(sid,true):navigation;
     const path=`/api/pc/sessions/${encodeURIComponent(sid)}`, result=await conversationData(path,epoch);
-    const data=result?.unchanged?detailCache.get(path):result;
+    const data=resolveConversationData(path,result);
     if(!data || navigation!==epoch || state.activePcSessionId!==sid)return;
     state.activePcSessionId = null;
     state.activePcSession = null;
@@ -897,7 +1145,7 @@
     state.activeThread = null;
     state.activePcSessionId = data.session.id;
     state.activePcSession = data.session;
-    if(!result.unchanged || renderedPath!==path || renderedVersion!==data.version)state.messages=data.messages?.slice()||[];
+    if(!result.unchanged || renderedPath!==path || (validVersion(data.version)&&renderedVersion!==data.version))state.messages=data.messages?.slice()||[];
     resetHistory(data);
     if (data.host) {
       state.pcHosts = [data.host, ...state.pcHosts.filter((h) => h.host_id !== data.host.host_id)];
@@ -926,7 +1174,7 @@
       : '尚未同步';
     const remMin = isModeB ? Math.max(1, Math.ceil((host.mode_b_remaining_sec || 60) / 60)) : 0;
     const caps = (host && host.capabilities) || {};
-    const localEngs = (caps.engines || []).join(' / ') || 'codex / claude / agy';
+    const localEngs = (caps.engines || []).map(engine => String(engine).toLowerCase() === 'agy' ? 'Antigravity' : engine).join(' / ') || 'codex / claude / Antigravity';
 
     const statusBadge = !host
       ? `<span class="subtle-tag">尚未连接电脑</span>`
@@ -1006,6 +1254,7 @@
       const epoch = reconnect ? beginSelection(tid, false) : navigation;
       state.activeThreadId = tid; state.activeThread = pending.thread; state.messages = pending.pair;
       state.compactEvents = []; state.compactionStatus = null;
+      syncBrowserPreviewToThread(tid);
       finishConversationView(epoch, reconnect, null, false);
       if (reconnect) updateHistoryLocation(tid);
       return;
@@ -1013,7 +1262,7 @@
     if(visiblePage())markThreadRead(tid);
     const epoch=reconnect?beginSelection(tid,false):navigation;
     const path=`/api/threads/${encodeURIComponent(tid)}`, result=await conversationData(path,epoch);
-    const data=result?.unchanged?detailCache.get(path):result;
+    const data=resolveConversationData(path,result);
     if(!data || navigation!==epoch || state.activeThreadId!==tid)return;
     const row = state.threads.find(item => item.id === data.thread.id);
     // 缓存详情可能早于接力变更：命中旧缓存时以侧栏新态为准；网络详情缺字段时保留本地值。
@@ -1022,6 +1271,7 @@
       else if(!Object.hasOwn(data.thread,key) && row && Object.hasOwn(row,key)) data.thread[key]=row[key];
     }
     state.activeThreadId = data.thread.id;
+    syncBrowserPreviewToThread(state.activeThreadId);
     // 主槽详情缺少轮次字段时安全合并，避免空快照覆写旧槽已获取的提问卡片。
     const currentThread=state.activeThread;
     const activeThread=currentThread?.id===data.thread.id && !Object.hasOwn(data.thread,'active_turn_id')
@@ -1031,7 +1281,7 @@
     state.activeThread = activeThread;
     if (row) Object.assign(row, mergeThreadKeepingTurnControl(row, activeThread));
     state.compactEvents=data.compact_events||[];state.compactionStatus=data.compaction_status??null;syncCompactThread(activeThread);
-    if(!result.unchanged || renderedPath!==path || renderedVersion!==data.version){
+    if(!result.unchanged || renderedPath!==path || (validVersion(data.version)&&renderedVersion!==data.version)){
       state.messages=mergeLiveMessages(data.messages||[],state.messages,true);
     }
     resetHistory(data);
@@ -1067,6 +1317,7 @@
     state.activeThread = null;
     state.messages = [];
     state.compactEvents=[];state.compactionStatus=null;
+    syncBrowserPreviewToThread('');
     restoreDraft('new');updateHistoryLocation(null);
     if (targetWorkspaceDir) {
       state.workspaceDir = targetWorkspaceDir;

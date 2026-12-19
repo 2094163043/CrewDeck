@@ -19,31 +19,6 @@ from modules.usage_core import QuotaInspector
 from modules.workbuddy_checkin import WorkBuddyCheckinManager
 
 
-@pytest.fixture(autouse=True)
-def _neutral_workbuddy_exits(monkeypatch):
-    """用四个中性出口验证容量均衡，不依赖开源版默认单一直连出口。"""
-    exits = {
-        "cloud_us": {"mode": "direct"},
-        "cloud_eu": {"mode": "direct"},
-        "cloud_ap": {"mode": "direct"},
-        "cloud_au": {"mode": "direct"},
-        "home_proxy": {"mode": "socks5", "upstream_host": "127.0.0.1", "upstream_port": 1080},
-    }
-    monkeypatch.setenv("HUB_EXITS_JSON", json.dumps(exits))
-    monkeypatch.setattr(ea, "WORKBUDDY_POOL_EXCLUDED_EXITS", frozenset({"auto", "home_proxy"}))
-    site_order = {
-        "China": ("cloud_us", "cloud_eu", "cloud_ap", "cloud_au"),
-        "International": ("cloud_ap", "cloud_au", "cloud_eu", "cloud_us"),
-    }
-    monkeypatch.setattr(ea, "WORKBUDDY_SITE_EXIT_ORDER", site_order)
-    for engine in ("workbuddy", "workbuddy_intl"):
-        policy = dict(ea.ACCOUNT_EXIT_POLICIES[engine])
-        policy.update(pool_order=site_order, exclude=("auto", "home_proxy"))
-        monkeypatch.setitem(ea.ACCOUNT_EXIT_POLICIES, engine, policy)
-    from modules import auth_core
-    monkeypatch.setattr(auth_core.AuthManager, "is_cookie_valid", lambda self, token: True)
-
-
 def _write_wb_auth(home: Path, domain: str, uid: str = "u-1") -> None:
     home.mkdir(parents=True, exist_ok=True)
     (home / ".codebuddy.json").write_text(
@@ -91,79 +66,70 @@ def test_split_engines_independent_active_and_shared_home(tmp_path, monkeypatch)
 
 
 def test_single_ip_max_five_auto_distribution_and_hard_limit(tmp_path, monkeypatch):
-    """默认单出口双站共享容量；新增中性出口后自动均衡，历史缺失出口平滑兜底。"""
-    # 本用例显式恢复开源版出厂配置，不依赖服务器多 IP 出口或私有代理名称。
-    monkeypatch.setenv("HUB_EXITS_JSON", "")
-    monkeypatch.delenv("HUB_UPSTREAM_PROXY", raising=False)
-    monkeypatch.setattr(ea, "WORKBUDDY_POOL_EXCLUDED_EXITS", hub_config.WORKBUDDY_POOL_EXCLUDED_EXITS)
-    monkeypatch.setattr(ea, "WORKBUDDY_SITE_EXIT_ORDER", hub_config.WORKBUDDY_SITE_EXIT_ORDER)
-    for engine in ("workbuddy", "workbuddy_intl"):
-        policy = dict(hub_config.ACCOUNT_EXIT_POLICIES[engine])
-        policy.update(pool_order=hub_config.WORKBUDDY_SITE_EXIT_ORDER, exclude=("auto",))
-        monkeypatch.setitem(ea.ACCOUNT_EXIT_POLICIES, engine, policy)
-
+    """4 个服务器出口共 20 槽位自动分配，第 21 个硬拦截；国际站前 5 个 proxy_a、第 6 个 proxy_b。"""
     monkeypatch.setattr(ea, "ROOT", tmp_path / "accounts")
     monkeypatch.setattr(ea, "default_account_logged_in", lambda *a, **k: False)
     db = HubDatabase(tmp_path / "hub.db")
     try:
-        assert ea.account_exit_policy("workbuddy", db)["candidates"] == ["direct"]
-        cn_ids = [ea.change(db, "workbuddy", name=f"cn-{i}")["items"][-1]["id"] for i in range(3)]
-        in_ids = [ea.change(db, "workbuddy_intl", name=f"intl-{i}")["items"][-1]["id"] for i in range(2)]
+        cn_ids = [ea.change(db, "workbuddy", name=f"cn-{i}")["items"][-1]["id"] for i in range(6)]
+        in_ids = [ea.change(db, "workbuddy_intl", name=f"intl-{i}")["items"][-1]["id"] for i in range(6)]
 
-        # 双站共享底层容量：默认直连合计占满 5 个后，不再自动接纳第 6 个新账号。
-        assert [ea.account_exit_id(db, "workbuddy", aid) for aid in cn_ids] == ["direct"] * 3
-        assert [ea.account_exit_id(db, "workbuddy_intl", aid) for aid in in_ids] == ["direct"] * 2
-        with pytest.raises(ValueError, match="所有可用服务器出口均已达到单 IP 最多 5 个 WorkBuddy 账号上限"):
-            ea.change(db, "workbuddy_intl", name="sixth")
+        cn_exits = [ea.account_exit_id(db, "workbuddy", aid) for aid in cn_ids]
+        in_exits = [ea.account_exit_id(db, "workbuddy_intl", aid) for aid in in_ids]
+        assert cn_exits[:5] == ["direct"] * 5
+        assert cn_exits[5] == "proxy_c"
+        assert in_exits[:5] == ["proxy_a"] * 5
+        assert in_exits[5] == "proxy_b"
 
-        # 显式指定已满出口与设为 auto 都不能绕过固定出口约束。
+        # residential 家宽绝不被自动占用
+        counts = ea.workbuddy_exit_counts(db)
+        assert counts == {"direct": 5, "proxy_c": 1, "proxy_a": 5, "proxy_b": 1}
+        assert "residential" not in counts
+
+        # 试图把第 6 个国内账号手动改绑到已满 5/5 的 direct：硬拦截
         with pytest.raises(ValueError, match="已达单 IP 防风控上限"):
-            ea.change(db, "workbuddy", name="overflow-direct", exit_id="direct")
+            ea.change(db, "workbuddy", action="set_exit", account_id=cn_ids[5], exit_id="direct")
+
+        # 试图新建账号并指定已满的 direct：硬拦截
+        with pytest.raises(ValueError, match="已达单 IP 防风控上限"):
+            ea.change(db, "workbuddy_intl", name="overflow-sg", exit_id="direct")
+
+        # 试图设为 auto：硬拦截
         with pytest.raises(ValueError, match="不能设为智能分流"):
             ea.change(db, "workbuddy_intl", action="set_exit", account_id=in_ids[0], exit_id="auto")
 
-        # 注入一个中性第二出口后，新账号自动进入新出口；第二出口满员后同样硬拦截。
-        monkeypatch.setenv("HUB_EXITS_JSON", json.dumps({"cloud_us": {"mode": "direct"}}))
-        assert ea.account_exit_policy("workbuddy", db)["candidates"] == ["direct", "cloud_us"]
-        extra_ids = []
-        for i in range(5):
-            engine = "workbuddy" if i % 2 == 0 else "workbuddy_intl"
-            extra_ids.append(ea.change(db, engine, name=f"extra-{i}")["items"][-1]["id"])
-        assert [ea.account_exit_id(db, "workbuddy" if i % 2 == 0 else "workbuddy_intl", aid)
-                for i, aid in enumerate(extra_ids)] == ["cloud_us"] * 5
-        assert ea.workbuddy_exit_counts(db) == {"direct": 5, "cloud_us": 5}
-        with pytest.raises(ValueError, match="所有可用服务器出口均已达到单 IP 最多 5 个 WorkBuddy 账号上限"):
-            ea.change(db, "workbuddy_intl", name="eleventh")
+        # 合法改绑：把国际 1 个号手动切到 proxy_b
+        ea.change(db, "workbuddy_intl", action="set_exit", account_id=in_ids[0], exit_id="proxy_b")
+        assert ea.account_exit_id(db, "workbuddy_intl", in_ids[0]) == "proxy_b"
+        counts = ea.workbuddy_exit_counts(db)
+        assert counts["proxy_b"] == 2 and counts["proxy_a"] == 4
 
-        # 历史存量可能已超过新建上限；读取时按最少占用候选平滑补足，不能因此崩溃。
-        raw = ea._raw_registry(db)
-        raw["workbuddy"]["items"].extend([
-            {"id": "legacy-missing", "name": "legacy-missing", "site": "China"},
-            {"id": "legacy-invalid", "name": "legacy-invalid", "site": "International", "exit_id": "removed-exit"},
-        ])
-        db.set_setting(ea.INDEX, raw)
-        normalized = ea.all_workbuddy_accounts(db)
-        exits_by_id = {row["id"]: row["exit_id"] for row in normalized["items"]}
-        assert len(normalized["items"]) == 12
-        assert exits_by_id["legacy-missing"] == "direct"
-        assert exits_by_id["legacy-invalid"] == "cloud_us"
-        assert ea.workbuddy_exit_counts(db) == {"direct": 6, "cloud_us": 6}
+        # 补齐剩余 8 个账号，填满 4 台服务器出口（总计 20 个槽位）
+        for i in range(8):
+            ea.change(db, "workbuddy_intl", name=f"extra-{i}")
+        counts = ea.workbuddy_exit_counts(db)
+        assert sum(counts.values()) == 20
+        assert counts == {"direct": 5, "proxy_c": 5, "proxy_a": 5, "proxy_b": 5}
+
+        # 第 21 个账号自动分配应硬拦截
+        with pytest.raises(ValueError, match="单 IP 最多 5 个 WorkBuddy 账号上限"):
+            ea.change(db, "workbuddy_intl", name="twenty-first")
     finally:
         db.close()
 
 
 def test_china_site_exit_order_covers_all_four_server_exits(tmp_path, monkeypatch):
-    """中国站自动分配顺序覆盖 cloud_us -> cloud_eu -> cloud_ap -> cloud_au。"""
+    """中国站自动分配顺序覆盖 direct -> proxy_c -> proxy_a -> proxy_b。"""
     monkeypatch.setattr(ea, "ROOT", tmp_path / "accounts")
     monkeypatch.setattr(ea, "default_account_logged_in", lambda *a, **k: False)
     db = HubDatabase(tmp_path / "hub.db")
     try:
         ids = [ea.change(db, "workbuddy", name=f"cn-{i}")["items"][-1]["id"] for i in range(20)]
         exits = [ea.account_exit_id(db, "workbuddy", aid) for aid in ids]
-        assert exits[:5] == ["cloud_us"] * 5
-        assert exits[5:10] == ["cloud_eu"] * 5
-        assert exits[10:15] == ["cloud_ap"] * 5
-        assert exits[15:20] == ["cloud_au"] * 5
+        assert exits[:5] == ["direct"] * 5
+        assert exits[5:10] == ["proxy_c"] * 5
+        assert exits[10:15] == ["proxy_a"] * 5
+        assert exits[15:20] == ["proxy_b"] * 5
     finally:
         db.close()
 
@@ -177,39 +143,39 @@ def test_all_five_paths_stick_to_account_exit(tmp_path, monkeypatch):
     try:
         cn_ids = [ea.change(db, "workbuddy", name=f"cn-{i}")["items"][-1]["id"] for i in range(6)]
         in_ids = [ea.change(db, "workbuddy_intl", name=f"intl-{i}")["items"][-1]["id"] for i in range(6)]
-        sixth_cn = cn_ids[5]  # 分配在 cloud_eu
-        sixth_intl = in_ids[5]  # 分配在 cloud_au
+        sixth_cn = cn_ids[5]  # 分配在 proxy_c
+        sixth_intl = in_ids[5]  # 分配在 proxy_b
 
-        # 1) 主对话 gateway_bridge.effective_exit（即使传入顶栏临时出口 cloud_us，仍锁定账号出口）
+        # 1) 主对话 gateway_bridge.effective_exit（即使传入顶栏临时出口 direct，仍锁定账号出口）
         with ea.bound(db, "workbuddy", sixth_cn):
-            assert gb.effective_exit(db, "workbuddy", "cloud_us") == "cloud_eu"
+            assert gb.effective_exit(db, "workbuddy", "direct") == "proxy_c"
         with ea.bound(db, "workbuddy_intl", sixth_intl):
-            assert gb.effective_exit(db, "workbuddy_intl", "cloud_us") == "cloud_au"
+            assert gb.effective_exit(db, "workbuddy_intl", "direct") == "proxy_b"
 
         # 2) 出口解析明细 resolve_exit_detail
         with ea.bound(db, "workbuddy_intl", sixth_intl):
-            assert gb.resolve_exit_detail(db, "workbuddy_intl", "cloud_us") == {
-                "exit_id": "cloud_au", "reason": "workbuddy_account_exit"}
+            assert gb.resolve_exit_detail(db, "workbuddy_intl", "direct") == {
+                "exit_id": "proxy_b", "reason": "workbuddy_account_exit"}
 
         # 3) 子代理 _resolve_subagent_exit
         with ea.bound(db, "workbuddy", sixth_cn):
-            assert sh._resolve_subagent_exit(db, "workbuddy", None, None, "") == "cloud_eu"
+            assert sh._resolve_subagent_exit(db, "workbuddy", None, None, "") == "proxy_c"
         with ea.bound(db, "workbuddy_intl", sixth_intl):
-            assert sh._resolve_subagent_exit(db, "workbuddy_intl", None, None, "") == "cloud_au"
+            assert sh._resolve_subagent_exit(db, "workbuddy_intl", None, None, "") == "proxy_b"
 
         # 4) 配额探测 QuotaInspector._probe_exit_id
         inspector = QuotaInspector(router, db=db)
         with ea.bound(db, "workbuddy", sixth_cn):
-            assert inspector._probe_exit_id("workbuddy") == "cloud_eu"
+            assert inspector._probe_exit_id("workbuddy") == "proxy_c"
         with ea.bound(db, "workbuddy_intl", sixth_intl):
-            assert inspector._probe_exit_id("workbuddy_intl") == "cloud_au"
+            assert inspector._probe_exit_id("workbuddy_intl") == "proxy_b"
 
         # 5) 每日签到 WorkBuddyCheckinManager._checkin_exit_id 与账号固定出口读取
         checkin = WorkBuddyCheckinManager(db, router)
-        assert checkin._checkin_exit_id(cn_ids[0]) == "cloud_us"
-        assert checkin._checkin_exit_id(sixth_cn) == "cloud_eu"
+        assert checkin._checkin_exit_id(cn_ids[0]) == "direct"
+        assert checkin._checkin_exit_id(sixth_cn) == "proxy_c"
         with ea.bound(db, "workbuddy_intl", sixth_intl):
-            assert ea.account_exit_id(db, "workbuddy_intl") == "cloud_au"
+            assert ea.account_exit_id(db, "workbuddy_intl") == "proxy_b"
     finally:
         db.close()
 
@@ -222,7 +188,7 @@ def test_subagent_harness_intl_aliases_and_http_set_exit(tmp_path, monkeypatch):
     router = LocalExitProxyRouter(port=0)
     client = TestClient(build_api_app(db, router, cli.ThreadRunManager(db, router)),
                         client=("127.0.0.1", 50011))
-    headers = {"X-Real-IP": "100.64.0.0"}
+    headers = {"X-Real-IP": "100.127.255.255"}
     try:
         cn_resp = client.post("/api/engine-accounts/workbuddy/add",
                               json={"name": "国内主号"}, headers=headers)
@@ -234,9 +200,9 @@ def test_subagent_harness_intl_aliases_and_http_set_exit(tmp_path, monkeypatch):
         assert in_resp.status_code == 200
         in_body = in_resp.json()
         in_id = in_body["items"][-1]["id"]
-        assert in_body["items"][-1]["exit_id"] == "cloud_ap"
+        assert in_body["items"][-1]["exit_id"] == "proxy_a"
         assert in_body["workbuddy_exit_limit"] == 5
-        assert in_body["workbuddy_exit_usage"] == {"cloud_us": 1, "cloud_ap": 1}
+        assert in_body["workbuddy_exit_usage"] == {"direct": 1, "proxy_a": 1}
 
         # 子代理别名独立解析
         cfg_intl = sh.resolve_default_subagent_config(db, harness="workbuddy-intl")
@@ -250,11 +216,11 @@ def test_subagent_harness_intl_aliases_and_http_set_exit(tmp_path, monkeypatch):
 
         # HTTP 改绑出口
         set_res = client.post("/api/engine-accounts/workbuddy_intl/set_exit",
-                              json={"account_id": in_id, "exit_id": "cloud_eu"},
+                              json={"account_id": in_id, "exit_id": "proxy_c"},
                               headers=headers)
         assert set_res.status_code == 200
-        assert set_res.json()["items"][-1]["exit_id"] == "cloud_eu"
-        assert set_res.json()["workbuddy_exit_usage"] == {"cloud_us": 1, "cloud_eu": 1}
+        assert set_res.json()["items"][-1]["exit_id"] == "proxy_c"
+        assert set_res.json()["workbuddy_exit_usage"] == {"direct": 1, "proxy_c": 1}
 
         # 国际站独立故障切号（仅在 workbuddy_intl 账号池内轮换）
         in2_id = client.post("/api/engine-accounts/workbuddy_intl/add",

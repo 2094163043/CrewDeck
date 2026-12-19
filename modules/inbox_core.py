@@ -4,6 +4,7 @@ import re
 import time
 
 KINDS = ('needs_confirm', 'interrupted', 'unread_done')
+TURN_OUTCOME_RULE_VERSION = 'thread-turn-outcome-v1'
 BROKEN = {'interrupted', 'error', 'failed'}
 DEFAULT_MAX_AGE_SECONDS = 24 * 3600
 SIGNAL = re.compile(r'^(?:请(?:你|您)?确认|确认后(?:继续|执行)|请回复.{0,6}确认)|[?？]$')
@@ -20,6 +21,7 @@ _INTERRUPTION_ERROR_RE = re.compile(
 
 _PLAN_TOOL_NAMES = frozenset({'plan', 'update_plan', 'update_steps', 'update_focus', 'todowrite'})
 _CLOSED_PLAN_STATUSES = frozenset({'done', 'completed', 'skipped'})
+_PLAN_TAIL_MIN_SUBSTANTIVE_LENGTH = 40
 
 
 def _json_value(value):
@@ -56,12 +58,8 @@ def _is_plan_tool(tool):
     return bool(names & _PLAN_TOOL_NAMES) or _plan_steps(tool) is not None
 
 
-def stored_plan_state(raw):
-    """返回最后一个规划事件的末态：failed / unfinished / complete / None。
-
-    只读取已投影的 stored_plans，不回表；旧规划事件未完但最新规划已收束时，
-    以最新事件为准。非法 JSON、非数组或损坏 detail 均不触发降级。
-    """
+def _latest_plan_steps(raw):
+    """提取最后一个规划事件的步骤列表；非法或损坏值返回 None。"""
     tools = _json_value(raw)
     if not isinstance(tools, list):
         return None
@@ -71,7 +69,17 @@ def stored_plan_state(raw):
         if _is_plan_tool(tool):
             found = True
             latest_steps = _plan_steps(tool)
-    if not found or latest_steps is None:
+    return latest_steps if found else None
+
+
+def stored_plan_state(raw):
+    """返回最后一个规划事件的末态：failed / unfinished / complete / None。
+
+    只读取已投影的 stored_plans，不回表；旧规划事件未完但最新规划已收束时，
+    以最新事件为准。非法 JSON、非数组或损坏 detail 均不触发降级。
+    """
+    latest_steps = _latest_plan_steps(raw)
+    if latest_steps is None:
         return None
     statuses = set()
     for step in latest_steps:
@@ -86,6 +94,40 @@ def stored_plan_state(raw):
     if statuses and statuses <= _CLOSED_PLAN_STATUSES:
         return 'complete'
     return None
+
+
+def _plan_tail_in_progress_settled(raw):
+    """仅最后一步停在 in_progress 且前面步骤全部已关闭时返回 True。"""
+    steps = _latest_plan_steps(raw)
+    if not isinstance(steps, list) or len(steps) < 2:
+        return False
+    statuses = []
+    for step in steps:
+        status = step.get('status') if isinstance(step, dict) else step
+        statuses.append(str(status or '').strip().lower())
+    if any(status in {'failed', 'pending'} for status in statuses):
+        return False
+    if statuses[-1] != 'in_progress':
+        return False
+    return all(status in _CLOSED_PLAN_STATUSES for status in statuses[:-1])
+
+
+def _substantive_content_length(message):
+    """统计消息正文去掉空白后的有效字符数，避免把空回复或极短残片误判完成。"""
+    if not isinstance(message, dict):
+        return 0
+    content = message.get('content')
+    head = message.get('content_head')
+    tail = message.get('content_tail')
+    if isinstance(content, str) and content.strip():
+        return len(re.sub(r'\s+', '', content))
+    head_text = head if isinstance(head, str) else ''
+    tail_text = tail if isinstance(tail, str) else ''
+    head_clean = re.sub(r'\s+', '', head_text)
+    tail_clean = re.sub(r'\s+', '', tail_text)
+    if head_clean and tail_clean and head_clean != tail_clean and tail_clean not in head_clean and head_clean not in tail_clean:
+        return len(head_clean) + len(tail_clean)
+    return max(len(head_clean), len(tail_clean))
 
 
 def _silence_watchdog_state(message):
@@ -151,20 +193,11 @@ def _confirmation_question(message):
     return ask
 
 
-def effective_turn_outcome(thread=None, message=None, *, now=None):
-    """计算一轮对话的有效终态，作为收件箱、监工与收尾通知的唯一判定源。
+def _compute_turn_outcome(thread=None, message=None, *, now=None):
+    """计算兼容收件箱的有效终态及标准化终态所需的豁免元数据。
 
-    参数均为普通字典且函数不会修改入参；``now`` 仅用于复现 24 小时新鲜度门控，
-    未传入时不应用历史新鲜度衰减，函数本身不读取时钟或外部状态。
-    返回契约固定为：
-    - outcome: completed / interrupted / failed / awaiting_input / pending；
-    - is_effective_done: 仅 outcome=completed 时为 True；
-    - reason: 稳定机器可读原因码，供日志与后续前端对齐；
-    - inbox_kind: unread_done / needs_confirm / interrupted / None。
-
-    outcome 优先级：显式异常 > watchdog > plan failed > plan unfinished > 待输入/确认
-    > 正常完成。为兼容既有收件箱，plan unfinished 同时带确认问句时，outcome 仍为
-    interrupted，但 inbox_kind 继续返回 needs_confirm，避免破坏原有待确认入口。
+    该内部函数是终态规则的唯一计算源；公开的 ``compute_thread_turn_outcome``
+    与兼容既有调用方的 ``effective_turn_outcome`` 都只做结果投影，不重复判定。
     """
     thread = thread if isinstance(thread, dict) else {}
     source = message if isinstance(message, dict) else thread
@@ -186,11 +219,28 @@ def effective_turn_outcome(thread=None, message=None, *, now=None):
     role = _status_text(source.get('role'))
     derivation_allowed = fresh and status in _SUCCESS_STATUSES and role in {'', 'assistant'}
     watchdog_state = _silence_watchdog_state(source) or _silence_watchdog_state(thread)
-    plan_state = stored_plan_state(source.get('stored_plans')) if derivation_allowed else None
-    if plan_state is None and source is not thread:
-        plan_state = stored_plan_state(thread.get('stored_plans')) if derivation_allowed else None
+    plan_state = None
+    plan_raw = None
+    plan_tail_exempt = False
+    if derivation_allowed:
+        plan_state = stored_plan_state(source.get('stored_plans'))
+        if plan_state is not None:
+            plan_raw = source.get('stored_plans')
+        elif source is not thread:
+            plan_state = stored_plan_state(thread.get('stored_plans'))
+            if plan_state is not None:
+                plan_raw = thread.get('stored_plans')
     ask = _confirmation_question(source) if derivation_allowed else ''
     error = str(source.get('error_text') or thread.get('error_text') or '').strip()
+    # 精准豁免：仅末步停在 in_progress、前序步骤全部已关闭，且已有完整交付正文时
+    # 视作规划已收尾；空正文、极短残片、报错或看门狗仍严格保持中断判定。
+    if (plan_state == 'unfinished' and plan_raw is not None
+            and derivation_allowed and not error
+            and watchdog_state != 'auto_ended'
+            and _substantive_content_length(source) >= _PLAN_TAIL_MIN_SUBSTANTIVE_LENGTH
+            and _plan_tail_in_progress_settled(plan_raw)):
+        plan_state = 'complete'
+        plan_tail_exempt = True
     pending_question = _has_unanswered_question(thread) or _has_unanswered_question(source)
     awaiting_input = (_as_bool(thread.get('awaiting_input')) or _as_bool(source.get('awaiting_input'))
                       or status == 'awaiting_input')
@@ -239,10 +289,75 @@ def effective_turn_outcome(thread=None, message=None, *, now=None):
         'is_effective_done': outcome == 'completed',
         'reason': reason,
         'inbox_kind': inbox_kind,
+        'plan_tail_exempt': plan_tail_exempt,
+        'rule_version': TURN_OUTCOME_RULE_VERSION,
     }
 
 
-def classify_inbox_item(thread, last_msg, ack_map, manual_map=None):
+def _public_turn_outcome(result):
+    """把内部兼容终态投影为前后端共享的标准化结构。"""
+    legacy_outcome = result['outcome']
+    if legacy_outcome == 'completed':
+        outcome = 'done'
+    elif legacy_outcome == 'awaiting_input':
+        outcome = 'waiting'
+    elif legacy_outcome == 'failed':
+        outcome = 'error'
+    elif legacy_outcome == 'interrupted':
+        outcome = 'interrupted'
+    elif legacy_outcome == 'pending' and result['reason'] == 'running':
+        outcome = 'running'
+    else:
+        outcome = 'idle'
+    return {
+        'outcome': outcome,
+        'reason': result['reason'],
+        'plan_tail_exempt': result['plan_tail_exempt'],
+        'rule_version': result['rule_version'],
+        'inbox_kind': result['inbox_kind'],
+        'is_effective_done': result['is_effective_done'],
+    }
+
+
+def compute_thread_turn_outcome(thread=None, message=None, *, now=None):
+    """返回标准化的一轮会话终态，供列表、bootstrap 与前端共用。
+
+    参数均为普通字典且函数不会修改入参；``now`` 仅用于复现 24 小时新鲜度门控，
+    未传入时不应用历史新鲜度衰减，函数本身不读取时钟或外部状态。
+    返回契约：
+    - outcome: running / waiting / done / interrupted / error / idle；
+    - reason: 与既有有效终态一致的稳定机器可读原因码；
+    - plan_tail_exempt: 是否命中“末步 in_progress + 有效正文至少 40 字”豁免；
+    - rule_version: 终态规则版本；
+    - inbox_kind: unread_done / needs_confirm / interrupted / None；
+    - is_effective_done: 仅 outcome=done 时为 True。
+
+    判定优先级与 ``effective_turn_outcome`` 完全一致：显式异常 > watchdog > plan failed
+    > plan unfinished > 待输入/确认 > 正常完成。
+    """
+    return _public_turn_outcome(_compute_turn_outcome(thread, message, now=now))
+
+
+def effective_turn_outcome(thread=None, message=None, *, now=None):
+    """兼容既有调用方，只投影标准化终态计算源中的旧版四字段契约。"""
+    result = _compute_turn_outcome(thread, message, now=now)
+    return {
+        'outcome': result['outcome'],
+        'is_effective_done': result['is_effective_done'],
+        'reason': result['reason'],
+        'inbox_kind': result['inbox_kind'],
+    }
+
+
+def annotate_thread_turn_outcome(thread, message=None, *, now=None):
+    """轻量挂载标准化终态到单个线程字典，供列表或 bootstrap 调用。"""
+    if not isinstance(thread, dict):
+        raise TypeError('thread must be a dict')
+    thread['turn_outcome'] = compute_thread_turn_outcome(thread, message, now=now)
+    return thread
+
+
+def classify_inbox_item(thread, last_msg, ack_map, manual_map=None, *, _computed=None):
     if thread.get('running'):
         return None
     is_manual = bool(manual_map and thread['id'] in manual_map)
@@ -269,7 +384,7 @@ def classify_inbox_item(thread, last_msg, ack_map, manual_map=None):
     updated = thread.get('updated_at') or 0
     now = time.time()
     fresh = not updated or updated >= now - DEFAULT_MAX_AGE_SECONDS
-    effective = effective_turn_outcome(thread, last_msg, now=now)
+    effective = _computed if _computed is not None else _compute_turn_outcome(thread, last_msg, now=now)
     # 历史陈旧异常不重新生成待办；未读完成仍按原有规则展示。
     if not fresh and effective['outcome'] in {'failed', 'interrupted', 'awaiting_input'}:
         return None
@@ -345,11 +460,14 @@ def decorate(db, threads, *, last_messages=None):
     messages = last_messages if last_messages is not None else db.list_threads_last_messages([row['id'] for row in threads])
     acks = read_acks(db)
     manual = read_manual_confirms(db)
+    now = time.time()
     for row in threads:
         msg = messages.get(row['id'], {})
-        item = classify_inbox_item(row, msg, acks, manual) or {}
+        computed = _compute_turn_outcome(row, msg or None, now=now)
+        item = classify_inbox_item(row, msg, acks, manual, _computed=computed) or {}
         row.update(inbox_kind=item.get('kind'), inbox_excerpt=item.get('excerpt', ''),
-                   inbox_manual=bool(row['id'] in manual), last_msg_id=msg.get('id'))
+                   inbox_manual=bool(row['id'] in manual), last_msg_id=msg.get('id'),
+                   turn_outcome=_public_turn_outcome(computed))
     return threads
 
 

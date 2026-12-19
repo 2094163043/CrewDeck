@@ -126,7 +126,7 @@
 
   // 引擎界面能力兜底表：后端未下发元数据或离线缓存下保持原有展示与判断。
   const DEFAULT_ENGINE_UI_META = {
-    agy: {display_label: 'AGY (Gemini)', short_label: 'Gemini', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: true, quota_family_mode: 'agy_split'},
+    agy: {display_label: 'Antigravity', short_label: 'Antigravity', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: true, quota_family_mode: 'agy_split'},
     codex: {display_label: 'Codex', short_label: 'Codex', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
     claude: {display_label: 'Claude', short_label: 'Claude', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: 'claude_opus'},
     kimi: {display_label: 'Kimi Code', short_label: 'Kimi', workbuddy_family: false, is_workbuddy_intl: false, checkin_supported: false, strip_depth_suffix: false, quota_family_mode: ''},
@@ -296,7 +296,7 @@
       try { refreshOpenContextMeter(); } catch (_) {}
     }
     if (!silent && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-      try { showToast('AGY 自动压缩窗口已设为 ' + fmtWindowTokens(parsed) + (parsed === AGY_DEFAULT_AUTO_COMPACT_TOKENS ? '（默认）' : '')); } catch (_) {}
+      try { showToast('Antigravity 自动压缩窗口已设为 ' + fmtWindowTokens(parsed) + (parsed === AGY_DEFAULT_AUTO_COMPACT_TOKENS ? '（默认）' : '')); } catch (_) {}
     }
     return parsed;
   }
@@ -541,6 +541,12 @@
     mergeAgyAutoCompactPref(remote, key => localSidebarEdits.has(key));
   }
 
+  const RUNTIME_PROFILE_DEFAULTS = {
+    vps: {profile: 'vps', show_exits: true, show_pc_bridge: true, show_admin_panel: true, local_fs_picker: true, local_preview_annotate: true, allow_local_no_auth: false},
+    local: {profile: 'local', show_exits: false, show_pc_bridge: false, show_admin_panel: false, local_fs_picker: true, local_preview_annotate: true, allow_local_no_auth: true}
+  };
+  const RUNTIME_CAPABILITY_KEYS = ['show_exits', 'show_pc_bridge', 'show_admin_panel', 'local_fs_picker', 'local_preview_annotate', 'allow_local_no_auth'];
+
   const state = {
     // 仅缓存 bootstrap 中的界面能力，避免重复保存整份启动数据。
     bootstrap: null,
@@ -570,6 +576,9 @@
     gatewayPluginConfig: {},
     customExits: {},
     adminPanelUrl: '',
+    runtimeProfile: 'vps',
+    runtimeCapabilities: {...RUNTIME_PROFILE_DEFAULTS.vps},
+    showLocalServerAdvanced: false,
     workbenchCustomization: {},
     workspaces: [],
     threads: [],
@@ -593,6 +602,9 @@
     subagentRuntimeDefaults: {},
     subagentRuntimeLimits: {},
     uiPrefs: {
+      theme_preset: normalizeThemePreset(readThemeStorage('tailai_theme_preset') ?? initPrefs.theme_preset
+        ?? (typeof document !== 'undefined' ? document.documentElement?.dataset?.themePreset : '')),
+      accent_color: normalizeAccentColor(readThemeStorage('tailai_accent_color') ?? initPrefs.accent_color ?? ''),
       browser_notify: initPrefs.browser_notify === true,
       task_popup_notify: initPrefs.task_popup_notify !== false,
       client_update_channel: initPrefs.client_update_channel === 'beta' ? 'beta' : 'stable',
@@ -667,6 +679,10 @@
     usageCache: null,
     usageStale: false,
     usageTab: 'quotas',
+    usageSelection: { kind: 'overview' },
+    usageAcctDay: '',
+    usageAcctScope: 'range',
+    usageMobileDetailOpen: false,
     usageDays: 7,
     usageMetric: 'tokens',
     usageSelectedDate: '',
@@ -709,6 +725,14 @@
     ptyWs: null,
     xterm: null,
     fitAddon: null,
+    // 多终端会话池与右侧边停靠状态（ptyWs/xterm/fitAddon 始终同步指向当前激活终端）。
+    ptySessions: [],
+    ptySessionMap: {},
+    activePtyId: '',
+    ptyMaxSessions: 6,
+    ptyDockTipShown: false,
+    ptyLegacyMode: false,
+    ptyHidden: true,
     // 常驻主动任务 (Dots) 与多账号配额状态
     dotsEnabled: true,
     dotsSummary: { total: 0, enabled: 0, running: 0, needs_confirm: 0, notified_today: 0, silent_today: 0 },
@@ -726,6 +750,49 @@
     museConfig: { logged_in: false }
   };
 
+  // 运行时能力画像：缺省按 vps 兜底，旧后端未下发 runtime 时保持既有完整布局。
+  function defaultRuntimeCapabilities(profile = 'vps') {
+    return {...(RUNTIME_PROFILE_DEFAULTS[profile === 'local' ? 'local' : 'vps'] || RUNTIME_PROFILE_DEFAULTS.vps)};
+  }
+  function applyRuntimeProfile(runtime) {
+    const raw = runtime && typeof runtime === 'object' && !Array.isArray(runtime) ? runtime : null;
+    const rawCaps = raw && raw.capabilities && typeof raw.capabilities === 'object' && !Array.isArray(raw.capabilities) ? raw.capabilities : {};
+    const profile = (raw?.profile || rawCaps.profile) === 'local' ? 'local' : 'vps';
+    const caps = defaultRuntimeCapabilities(profile);
+    caps.profile = profile;
+    for (const key of RUNTIME_CAPABILITY_KEYS) {
+      if (typeof rawCaps[key] === 'boolean') caps[key] = rawCaps[key];
+      else if (typeof raw?.[key] === 'boolean') caps[key] = raw[key];
+    }
+    state.runtimeProfile = profile;
+    state.runtimeCapabilities = caps;
+    try {
+      if (typeof document !== 'undefined' && document.documentElement?.dataset) {
+        document.documentElement.dataset.runtimeProfile = profile;
+      }
+    } catch (_) {}
+    try {
+      if (typeof window !== 'undefined') window.__tailaiHasCap = hasCap;
+    } catch (_) {}
+    return caps;
+  }
+  function hasCap(name) {
+    const key = String(name || '').trim();
+    if (!key) return false;
+    if (key === 'profile') return state.runtimeProfile || 'vps';
+    const caps = state.runtimeCapabilities && typeof state.runtimeCapabilities === 'object' ? state.runtimeCapabilities : null;
+    if (caps && typeof caps[key] === 'boolean') return caps[key];
+    const fallback = defaultRuntimeCapabilities(state.runtimeProfile || 'vps');
+    if (typeof fallback[key] === 'boolean') return fallback[key];
+    return state.runtimeProfile !== 'local';
+  }
+  try {
+    if (typeof window !== 'undefined') {
+      window.__tailaiHasCap = hasCap;
+      window.__tailaiApplyRuntimeProfile = applyRuntimeProfile;
+    }
+  } catch (_) {}
+
   // 默认直连出口：从已加载出口中取首个 direct 出口；配置尚未加载完时回退历史默认值。
   function defaultDirectExitId() {
     const list = Array.isArray(state.exits) ? state.exits : [];
@@ -735,11 +802,11 @@
 
   // 出口展示兜底：接口未返回线路时仍能给出可读名称，避免把内部 ID 直接暴露给用户。
   const EXIT_FALLBACK_META = {
-    direct: { name: '默认直连', short: '默认直连' },
-    home_us: { name: '美国家宽', short: '美国家宽' },
-    cloud_us: { name: '云出口 A', short: '云出口 A' },
-    cloud_l3: { name: '云出口 B', short: '云出口 B' },
-    family_us: { name: '家宽出口', short: '家宽出口' }
+    direct: { name: '甲骨文新加坡直出', short: '新加坡直出' },
+    residential: { name: '美国 AT&T 家宽', short: 'AT&T 家宽' },
+    proxy_a: { name: 'PROXY_LEGACY L2 美国', short: 'PROXY_LEGACY L2' },
+    proxy_b: { name: 'PROXY_LEGACY L3 美国', short: 'PROXY_LEGACY L3' },
+    proxy_c: { name: '家人云美国出口', short: '家人云出口' }
   };
   // 出口名称统一出口：智能分流不再沿用后端旧工程名，避免界面出现内部术语。
   function exitDisplayName(ex) {
@@ -747,12 +814,12 @@
     if (ex.id === 'auto') return '智能分流';
     return String(ex.name || ex.short_name || ex.id || '').trim();
   }
-  // 出口短名：顶栏与按钮统一展示口径，通用云出口统一标注线路代号。
+  // 出口短名：顶栏与按钮统一展示口径，PROXY_LEGACY 统一标注线路代号。
   function exitDisplayShortName(ex) {
     if (!ex) return '';
     if (ex.id === 'auto') return '智能';
-    if (ex.id === 'cloud_us') return '云出口 A';
-    if (ex.id === 'cloud_l3') return '云出口 B';
+    if (ex.id === 'proxy_a') return 'PROXY_LEGACY L2';
+    if (ex.id === 'proxy_b') return 'PROXY_LEGACY L3';
     return String(ex.short_name || ex.name || ex.id || '').replace(/\s*原生$/, '').trim();
   }
   // 探针健康态：只有明确 ok===true 才算正常，未返回探针时保持中性待测。
@@ -789,7 +856,7 @@
     return match ? match[1].toLowerCase().replace(/^\[|\]$/g, '') : '';
   }
   function isDirectGatewayHost(host) {
-    return ['127.0.0.1', 'localhost', '::1'].includes(host);
+    return ['127.0.0.1', 'localhost', '::1', 'example.com', 'api.example.com'].includes(host) || host.endsWith('.example.com');
   }
   // 合并账号固定出口策略：兼容直接策略对象与 { exit_policy: {...} } 包装，缺失字段不覆盖旧值。
   function mergeAccountExitPolicy(engine, source) {
@@ -886,8 +953,8 @@
       if (directHost && !forcedProxy) return buildInfo(directId, '跟随渠道默认');
       if (channelDefault) return buildInfo(channelDefault, '跟随渠道默认');
       if (engine === 'custom_openai_official') {
-        const hasCloudExit = byId.has('cloud_us') || !byId.size;
-        return buildInfo(hasCloudExit ? 'cloud_us' : directId, '跟随渠道默认');
+        const hasproxy_legacy = byId.has('proxy_a') || !byId.size;
+        return buildInfo(hasproxy_legacy ? 'proxy_a' : directId, '跟随渠道默认');
       }
       if (isCustomEngine) return buildInfo(directId, '跟随渠道默认');
     }
@@ -906,10 +973,10 @@
     // d) 未固定出口时，才允许本对话临时出口覆盖引擎默认出口。
     const chosen = concrete(choice);
     if (chosen) return buildInfo(chosen, '本对话临时指定');
-    // e) OpenAI 官方 API 未指定出口时默认走通用云出口。
+    // e) OpenAI 官方 API 未指定出口时默认走 PROXY_LEGACY 美国。
     if (engine === 'custom_openai_official') {
-      const hasCloudExit = byId.has('cloud_us') || !byId.size;
-      return buildInfo(hasCloudExit ? 'cloud_us' : directId, '智能分流');
+      const hasproxy_legacy = byId.has('proxy_a') || !byId.size;
+      return buildInfo(hasproxy_legacy ? 'proxy_a' : directId, '智能分流');
     }
     // f) 其余自动模式：跟随当前工具默认出口。
     const spec = engines.find(row => row.id === engine) ||
@@ -1287,6 +1354,18 @@
     const isLocalProtected = key => Object.hasOwn(pendingRemotePrefs, key) || Object.hasOwn(inFlightRemotePrefs, key);
     const beforeSubagent = subagentPrefSnapshot();
     const beforeAgyCompact = state.uiPrefs.agy_auto_compact_tokens;
+    let themeAppearanceChanged = false;
+    // 主题偏好仅在后端确实下发对应键时对齐；本地待发/在途选择仍优先，避免旧快照回滚。
+    if (Object.hasOwn(rp, 'theme_preset') && !isLocalProtected('theme_preset')) {
+      state.uiPrefs.theme_preset = normalizeThemePreset(rp.theme_preset);
+      if (typeof applyThemePreset === 'function') applyThemePreset(state.uiPrefs.theme_preset, {persist: false, present: false});
+      themeAppearanceChanged = true;
+    }
+    if (Object.hasOwn(rp, 'accent_color') && !isLocalProtected('accent_color')) {
+      state.uiPrefs.accent_color = normalizeAccentColor(rp.accent_color);
+      if (typeof applyAccentColor === 'function') applyAccentColor(state.uiPrefs.accent_color, {persist: false, present: false});
+      themeAppearanceChanged = true;
+    }
 
     // 子代理全套字段：本地待发/在途的新值优先。
     if (rp.default_subagent && !isLocalProtected('default_subagent')) {
@@ -1382,6 +1461,7 @@
       if (Object.keys(missingPrefs).length) {
         apiFetch('/api/ui-prefs', {method:'POST', body:JSON.stringify(missingPrefs), silent:true}).catch(() => {});
       }
+      if (themeAppearanceChanged && typeof refreshThemePresentation === 'function') refreshThemePresentation();
       saveUiPrefs({}, false);
       return;
     }
@@ -1418,6 +1498,7 @@
         inFlightPrefValue('engine_models') || {}, pendingRemotePrefs.engine_models || {});
     }
     // 仅持久化到本地，绝不触发 POST，避免远端推送与回写形成回环。
+    if (themeAppearanceChanged && typeof refreshThemePresentation === 'function') refreshThemePresentation();
     saveUiPrefs({}, false);
     if (beforeAgyCompact !== state.uiPrefs.agy_auto_compact_tokens) {
       // 远端档位变化只刷新本地视图，不再回写服务端形成同步回环。
@@ -1972,6 +2053,7 @@
     if (typeof closeSideFilter === 'function' && closeSideFilter(true)) return true;
     // 返回键关闭面板时走统一守卫，避免静默丢弃设置页未保存改动
     if (!$('sheetOverlay').hidden) {
+      if (typeof resetUsageWorkbenchShell === 'function') resetUsageWorkbenchShell();
       const beforeClose = () => {
         window.CoworkPreviewBoard?.stopPreviewTimer?.();
         if (typeof stopImQrPolling === 'function') stopImQrPolling();
@@ -1981,7 +2063,11 @@
       return true;
     }
     if (!$('ptyLoginMenu').hidden) { $('ptyLoginMenuBtn').click(); return true; }
-    if (!$('ptyOverlay').hidden) { closePtyDrawer(); return true; }
+    if (!$('ptyOverlay').hidden) {
+      if (typeof hidePtyDrawer === 'function') hidePtyDrawer();
+      else closePtyDrawer();
+      return true;
+    }
     if (side) { closeBranch(); return true; }
     if (state.uiPrefs.drawer_open && (!state.uiPrefs.drawer_pinned || window.innerWidth <= 1180)) { setOverview(false); return true; }
     if ($('sidebar').classList.contains('is-mobile-open')) { toggleMobileSidebar(false); return true; }
@@ -2063,6 +2149,15 @@
     if(src.length<=64000)setBoundedMap(highlightCache,key,html,200);
     return html;
   }
+  // 流式尾段末尾尚未写完的 Markdown 结构暂不渲染：半截链接会以长地址原文多折出一行，
+  // 只有 -、*、=、#、1. * 这类标记的末行会被临时解析成空列表或 setext 标题；
+  // 补全后结构变矮，贴底跟随时整片内容随之下跳。终态整篇渲染不经过这里。
+  function trimStreamTail(text){
+    let out=String(text||'');
+    const lineStart=out.lastIndexOf('\n')+1, last=out.slice(lineStart);
+    if(/\S/.test(last)&&/^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$))*[-*+=_#>~\x60|: \t]*$/.test(last))out=out.slice(0,lineStart);
+    return out.replace(/(!?)\[([^[\]\n]*)\]\([^)\n]*$/,(_,bang,label)=>bang?'':label);
+  }
   function streamParts(body,id,previous) {
     const start=previous?.end||0, rest=body.slice(start);
     let boundary=0;
@@ -2081,7 +2176,7 @@
     const options={codeIndex:previous?.codeIndex||0,imgIndex:previous?.imgIndex||0,seenImages:new Map(previous?.seenImages||[])};
     const added=boundary?renderMarkdown(rest.slice(0,boundary),id,options):'';
     // 尾部用副本试渲染（图片去重表同样用副本），返回的槽位只推进到已稳定前缀，避免下一段重复占号。
-    const tail=renderMarkdown(rest.slice(boundary),id,{...options,seenImages:new Map(options.seenImages)});
+    const tail=renderMarkdown(trimStreamTail(rest.slice(boundary)),id,{...options,seenImages:new Map(options.seenImages)});
     return {end:start+boundary,codeIndex:options.codeIndex,imgIndex:options.imgIndex,seenImages:options.seenImages,stable:(previous?.stable||'')+added,added,tail};
   }
   let markdownEngine, markdownLoading, usedFallback=false;
@@ -2916,7 +3011,7 @@
     const idx=state.messages.findIndex(m=>m.id===mid);
     if(idx>=0 && !cards.has(mid))renderStream();
     const el=cards.get(mid)?.node;
-    if(el){follow=false;el.scrollIntoView({block:'center'});el.classList.add('branch-anchor');setTimeout(()=>el.classList.remove('branch-anchor'),1500);}
+    if(el){follow=false;if(typeof markChatScrollIntent==='function')markChatScrollIntent(300);el.scrollIntoView({block:'center'});el.classList.add('branch-anchor');setTimeout(()=>el.classList.remove('branch-anchor'),1500);}
     else showToast('对话已打开，命中消息未能定位或已删除');
   }
   function openHistorySearch() {
@@ -3016,3 +3111,250 @@
     window.addEventListener('resize',positionQuoteEditor);
     for(const event of ['resize','scroll'])window.visualViewport?.addEventListener(event,positionQuoteEditor);
   }
+
+  // 纯图标刷新按钮共享反馈：只替换 SVG，完成态按 key 保活，重绘不延长 1200ms 窗口。
+  const IconButtonFeedback = (() => {
+    const DONE_MS = 1200;
+    const buttonStates = new WeakMap();
+    const activeByKey = new Map();
+    const idleByKey = new Map();
+
+    function normalizeKey(key) {
+      if (key === undefined || key === null) return null;
+      if (typeof key === 'string') return key.trim() || null;
+      return key;
+    }
+    function reducedMotion() {
+      try { return globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true; }
+      catch (_) { return false; }
+    }
+    function motionStyle() {
+      return reducedMotion() ? ' style="animation:none;will-change:auto"' : '';
+    }
+    function refreshSvg(done = false, spinning = false) {
+      const style = motionStyle();
+      if (done) {
+        return '<svg class="usage-refresh-ico usage-refresh-done-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"' + style + '><path d="M3.5 8.5 6.5 11.5 12.5 5"/></svg>';
+      }
+      return '<svg class="usage-refresh-ico' + (spinning ? ' is-spinning' : '') + '" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"' + style + '><path d="M13.5 6.5A5.5 5.5 0 1 0 13 11"/><path d="M13.5 2.5v4h-4"/></svg>';
+    }
+    function hasDoneMarkup(html) {
+      return String(html || '').includes('usage-refresh-done-ico');
+    }
+    function isDoneButton(btn) {
+      return hasDoneMarkup(btn.innerHTML) || btn.classList?.contains?.('is-refresh-done') === true;
+    }
+    function clearStateClasses(btn) {
+      btn.classList?.remove?.('is-busy', 'is-spinning', 'is-refresh-done', 'is-refresh-restoring', 'is-feedback-ok', 'is-feedback-error');
+    }
+    function remember(btn, opts, cacheKey = false) {
+      let record = buttonStates.get(btn);
+      const key = normalizeKey(opts.key === undefined ? record?.key : opts.key);
+      const idleTitle = String(opts.idleTitle || btn.dataset?.iconIdleTitle || btn.getAttribute?.('title') || btn.getAttribute?.('aria-label') || '刷新');
+      const cachedHtml = key !== null ? idleByKey.get(key) : '';
+      const optionHtml = typeof opts.idleHtml === 'string' && opts.idleHtml.trim() && !hasDoneMarkup(opts.idleHtml)
+        ? opts.idleHtml
+        : '';
+      const currentHtml = !isDoneButton(btn) ? String(btn.innerHTML || '') : '';
+      const html = cachedHtml
+        || (record && key !== record.key ? optionHtml : '')
+        || record?.html
+        || optionHtml
+        || currentHtml
+        || refreshSvg();
+      if (record) {
+        record.idleTitle = idleTitle;
+        record.html = hasDoneMarkup(html) ? refreshSvg() : html;
+      } else {
+        record = {
+          html: hasDoneMarkup(html) ? refreshSvg() : html,
+          idleTitle,
+          disabled: Boolean(btn.disabled),
+          key: null,
+          timer: null,
+          until: 0,
+        };
+        buttonStates.set(btn, record);
+      }
+      if (btn.dataset) btn.dataset.iconIdleTitle = idleTitle;
+      if (cacheKey && key !== null && !idleByKey.has(key)) idleByKey.set(key, record.html);
+      return record;
+    }
+    function cancelKey(key, exceptButton = null) {
+      if (key === null) return;
+      const active = activeByKey.get(key);
+      if (!active) {
+        idleByKey.delete(key);
+        return;
+      }
+      if (active.timer !== null) clearTimeout(active.timer);
+      activeByKey.delete(key);
+      for (const btn of active.buttons) {
+        if (btn !== exceptButton) restoreButton(btn, false);
+      }
+      idleByKey.delete(key);
+    }
+    function restoreButton(btn, restoring) {
+      const record = buttonStates.get(btn);
+      if (!record) return btn;
+      const cachedHtml = record.key !== null ? idleByKey.get(record.key) : '';
+      if (cachedHtml) record.html = cachedHtml;
+      if (hasDoneMarkup(record.html)) record.html = refreshSvg();
+      if (record.timer !== null) clearTimeout(record.timer);
+      buttonStates.delete(btn);
+      record.key = null;
+      clearStateClasses(btn);
+      btn.classList?.toggle?.('is-refresh-restoring', Boolean(restoring));
+      btn.disabled = record.disabled;
+      btn.removeAttribute?.('aria-busy');
+      btn.setAttribute?.('title', record.idleTitle);
+      btn.setAttribute?.('aria-label', record.idleTitle);
+      btn.innerHTML = record.html;
+      if (record.html.includes('data-ic')) {
+        if (typeof injectIcons === 'function') injectIcons(btn);
+        else {
+          const slot = btn.querySelector?.('span[data-ic="refresh"]');
+          if (slot && !slot.querySelector?.('svg') && ICONS.refresh) slot.innerHTML = ICONS.refresh;
+        }
+      }
+      return btn;
+    }
+    function finishKey(key, active) {
+      if (activeByKey.get(key) !== active) return;
+      if (active.timer !== null) clearTimeout(active.timer);
+      activeByKey.delete(key);
+      for (const btn of active.buttons) restoreButton(btn, true);
+      idleByKey.delete(key);
+    }
+    function expireIfNeeded(key, active) {
+      if (active.until > Date.now()) return false;
+      finishKey(key, active);
+      return true;
+    }
+    function setBusy(btn, opts = {}) {
+      if (!btn || typeof btn !== 'object') return null;
+      const options = opts && typeof opts === 'object' ? opts : {};
+      const previous = buttonStates.get(btn);
+      if (previous?.timer !== null && previous?.timer !== undefined) clearTimeout(previous.timer);
+      if (previous) cancelKey(previous.key, btn);
+      const record = remember(btn, options, true);
+      record.timer = null;
+      record.key = normalizeKey(options.key);
+      record.phase = 'busy';
+      clearStateClasses(btn);
+      btn.classList?.add?.('is-busy', 'is-spinning');
+      btn.disabled = true;
+      btn.setAttribute?.('aria-busy', 'true');
+      const tip = String(options.busyTitle || options.title || '刷新中…');
+      btn.setAttribute?.('title', tip);
+      btn.setAttribute?.('aria-label', tip);
+      btn.innerHTML = refreshSvg(false, true);
+      return btn;
+    }
+    function setDone(btn, opts = {}) {
+      if (!btn || typeof btn !== 'object') return null;
+      const options = opts && typeof opts === 'object' ? opts : {};
+      const previous = buttonStates.get(btn);
+      if (previous?.timer !== null && previous?.timer !== undefined) clearTimeout(previous.timer);
+      if (previous) cancelKey(previous.key, btn);
+      const record = remember(btn, options, true);
+      record.timer = null;
+      const key = normalizeKey(options.key === undefined ? record.key : options.key);
+      record.key = key;
+      record.phase = 'done';
+      clearStateClasses(btn);
+      btn.classList?.add?.('is-refresh-done');
+      btn.disabled = false;
+      btn.removeAttribute?.('aria-busy');
+      const tip = String(options.doneTitle || options.title || '已刷新');
+      btn.setAttribute?.('title', tip);
+      btn.setAttribute?.('aria-label', tip);
+      btn.innerHTML = refreshSvg(true);
+      const requested = Number(options.duration ?? options.restoreMs ?? DONE_MS);
+      const duration = Number.isFinite(requested) ? Math.max(0, requested) : DONE_MS;
+      record.until = Date.now() + duration;
+      if (key !== null) {
+        const until = record.until;
+        const active = { buttons: new Set([btn]), until, timer: null };
+        activeByKey.set(key, active);
+        active.timer = setTimeout(() => finishKey(key, active), duration);
+      } else {
+        record.timer = setTimeout(() => {
+          if (buttonStates.get(btn) !== record || record.phase !== 'done') return;
+          restoreButton(btn, true);
+        }, duration);
+      }
+      return btn;
+    }
+    function setError(btn, opts = {}) {
+      if (!btn || typeof btn !== 'object') return null;
+      const options = opts && typeof opts === 'object' ? opts : {};
+      const record = remember(btn, options);
+      cancelKey(record.key, btn);
+      record.key = null;
+      record.phase = 'error';
+      restoreButton(btn, false);
+      btn.classList?.add?.('is-feedback-error');
+      const tip = String(options.errorTitle || options.title || '刷新失败，请重试');
+      btn.setAttribute?.('title', tip);
+      btn.setAttribute?.('aria-label', tip);
+      return btn;
+    }
+    function restore(btn, opts = {}) {
+      if (!btn || typeof btn !== 'object') return null;
+      const options = opts && typeof opts === 'object' ? opts : {};
+      const record = buttonStates.get(btn);
+      if (!record) return btn;
+      const cachedHtml = record.key !== null ? idleByKey.get(record.key) : '';
+      if (cachedHtml) record.html = cachedHtml;
+      cancelKey(record.key, btn);
+      record.key = null;
+      return restoreButton(btn, options.restoring !== false);
+    }
+    function sync(btn, key, opts = {}) {
+      if (!btn || typeof btn !== 'object') return false;
+      const normalized = normalizeKey(key);
+      if (normalized === null) return false;
+      const active = activeByKey.get(normalized);
+      if (!active) return false;
+      if (expireIfNeeded(normalized, active)) return false;
+      const options = opts && typeof opts === 'object' ? opts : {};
+      const previous = buttonStates.get(btn);
+      if (previous && previous.key !== normalized) cancelKey(previous.key, btn);
+      const record = remember(btn, options);
+      record.key = normalized;
+      record.phase = 'done';
+      active.buttons.add(btn);
+      clearStateClasses(btn);
+      btn.classList?.add?.('is-refresh-done');
+      btn.disabled = false;
+      btn.removeAttribute?.('aria-busy');
+      const tip = String(options.doneTitle || options.title || '已刷新');
+      btn.setAttribute?.('title', tip);
+      btn.setAttribute?.('aria-label', tip);
+      btn.innerHTML = refreshSvg(true);
+      return true;
+    }
+    function isDoneActive(keyOrBtn) {
+      if (!keyOrBtn) return false;
+      let key = normalizeKey(keyOrBtn);
+      if (keyOrBtn && typeof keyOrBtn === 'object') {
+        const record = buttonStates.get(keyOrBtn);
+        if (!record || record.phase !== 'done') return false;
+        key = record.key;
+        if (key === null) {
+          if (record.until > Date.now()) return true;
+          restoreButton(keyOrBtn, true);
+          return false;
+        }
+      }
+      if (key === null) return false;
+      const active = activeByKey.get(key);
+      if (!active) return false;
+      if (expireIfNeeded(key, active)) return false;
+      return typeof keyOrBtn !== 'object' || active.buttons.has(keyOrBtn);
+    }
+    return Object.freeze({ setBusy, setDone, setError, restore, sync, isDoneActive });
+  })();
+  if (typeof globalThis !== 'undefined') globalThis.IconButtonFeedback = IconButtonFeedback;
+  if (typeof window !== 'undefined') window.IconButtonFeedback = IconButtonFeedback;

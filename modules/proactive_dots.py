@@ -14,8 +14,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import cli_runners, engine_accounts as ea, inbox_core
-from .config import DEFAULT_WORKSPACES, ENGINE_SPECS, HUB_INSTANCE_ID, HUB_RUNTIME_DIR, HUB_SLOT
+from . import account_failover as af, cli_runners, engine_accounts as ea, inbox_core, quota_forecast as qf, usage_core
+from .config import (
+    DEFAULT_WORKSPACES,
+    ENGINE_SPECS,
+    HUB_INSTANCE_ID,
+    HUB_RUNTIME_DIR,
+    HUB_SLOT,
+    is_workbuddy_engine,
+)
 from .db import HubDatabase
 
 # 后台轮询间隔（秒）与分布式实例抢占租约时长（秒）
@@ -57,6 +64,694 @@ DEFAULT_WARM_CACHE_TTL = 3600.0
 WARM_COMPACT_ENABLED_SETTING = "dots_warm_compact_enabled"
 WARM_COMPACT_MIN_CONTEXT_PCT = 0.30          # 最近上下文占用占比门槛
 WARM_COMPACT_MIN_UNCOMPRESSED_ROUNDS = 4     # 未压缩轮次门槛（估算兜底）
+
+# Dots 定时任务额度保护默认阈值（百分比）与持久化设置键。
+# 任务表本身不含独立列，复用 settings JSON 按 task_id 做向后兼容存储，旧任务缺省按 90 生效。
+DEFAULT_QUOTA_GUARD_PCT = 90
+DOTS_QUOTA_GUARD_SETTING_KEY = "dots_quota_guard_pct_v1"
+SKIPPED_NEAR_LIMIT_STATUS = "skipped_near_limit"
+
+
+def normalize_quota_guard_pct(
+    value: Any,
+    *,
+    default: int | float = DEFAULT_QUOTA_GUARD_PCT,
+) -> int | float | None:
+    """规范化 Dots 额度保护阈值；None/''/0/False 表示关闭，合法范围 1~100。"""
+    if value is None or value is False:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "":
+            return None
+        try:
+            value = float(text)
+        except ValueError as exc:
+            raise ValueError("quota_guard_pct 必须为 1~100 的数字，或设为 null/0 关闭") from exc
+    if isinstance(value, bool):
+        raise ValueError("quota_guard_pct 必须为 1~100 的数字，或设为 null/0 关闭")
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError("quota_guard_pct 必须为有限数字")
+        if num == 0:
+            return None
+        if num < 1 or num > 100:
+            raise ValueError("quota_guard_pct 必须在 1~100 之间（设为 null/0 关闭）")
+        return int(num) if num.is_integer() else num
+    raise ValueError("quota_guard_pct 必须为 1~100 的数字，或设为 null/0 关闭")
+
+
+def _read_dots_quota_guard_map(db: Any) -> dict[str, Any]:
+    """读取按任务 ID 存储的 quota_guard_pct 映射，读取失败按空表处理。"""
+    if db is None:
+        return {}
+    try:
+        raw = db.get_setting(DOTS_QUOTA_GUARD_SETTING_KEY, {})
+    except Exception:
+        return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _store_dots_quota_guard_pct(db: Any, task_id: str, value: Any) -> None:
+    """持久化单个任务的 quota_guard_pct（不修改任务表结构，兼容旧数据）。"""
+    if db is None:
+        return
+    key = str(task_id or "")
+    if not key:
+        return
+    stored = normalize_quota_guard_pct(value)
+
+    def _mutate(values: dict[str, Any]) -> dict[str, Any]:
+        table = values.get(DOTS_QUOTA_GUARD_SETTING_KEY)
+        if not isinstance(table, dict):
+            table = {}
+            values[DOTS_QUOTA_GUARD_SETTING_KEY] = table
+        table[key] = stored
+        return values
+
+    mutate = getattr(db, "mutate_settings_json", None)
+    if callable(mutate):
+        try:
+            mutate((DOTS_QUOTA_GUARD_SETTING_KEY,), _mutate)
+            return
+        except Exception:
+            pass
+    try:
+        table = _read_dots_quota_guard_map(db)
+        table[key] = stored
+        db.set_setting(DOTS_QUOTA_GUARD_SETTING_KEY, table)
+    except Exception:
+        pass
+
+
+def _overlay_dots_task_quota_guard(task: dict[str, Any], guard_map: dict[str, Any]) -> dict[str, Any]:
+    """为任务字典补齐/覆盖 quota_guard_pct，旧任务未设置时默认 90。"""
+    if not isinstance(task, dict):
+        return task
+    out = dict(task)
+    task_id = str(out.get("id") or "")
+    if task_id and task_id in guard_map:
+        raw = guard_map[task_id]
+    elif "quota_guard_pct" in out:
+        raw = out.get("quota_guard_pct")
+    else:
+        raw = DEFAULT_QUOTA_GUARD_PCT
+    try:
+        out["quota_guard_pct"] = normalize_quota_guard_pct(raw)
+    except ValueError:
+        out["quota_guard_pct"] = DEFAULT_QUOTA_GUARD_PCT
+    return out
+
+
+def _safe_num(value: Any) -> float | None:
+    """把数字或数字文本转为有限浮点数，布尔与无效值返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        text = value.strip().replace(",", "").replace("%", "")
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+        return num if math.isfinite(num) else None
+    return None
+
+
+def _parse_quota_ts(value: Any) -> float | None:
+    """解析重置时间字段（秒/毫秒时间戳或 ISO 字符串）为 Unix 秒。"""
+    num = _safe_num(value)
+    if num is not None:
+        if num <= 0:
+            return None
+        return num / 1000.0 if abs(num) >= 1e11 else num
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.timestamp()
+
+
+def _quota_window_expired(win: dict[str, Any], now: float) -> bool:
+    """若窗口重置时间已过，视为旧窗口数据不再代表当前周期。"""
+    for key in (
+        "reset_at", "reset_at_iso", "resets_at", "resetAt", "resetTime",
+        "reset_time", "reset_bucket",
+    ):
+        if key not in win:
+            continue
+        ts = _parse_quota_ts(win.get(key))
+        if ts is not None and ts <= now:
+            return True
+    return False
+
+
+def _quota_window_used_pct(win: Any, now: float) -> float | None:
+    """从本地窗口字典提取已用百分比，优先 used_pct，其次剩余比例/用量字段。"""
+    if not isinstance(win, dict) or _quota_window_expired(win, now):
+        return None
+    for key in (
+        "used_pct", "used_percent", "usedPercent", "percent_used",
+        "utilization", "usage_pct", "pct",
+    ):
+        value = _safe_num(win.get(key))
+        if value is not None:
+            return min(100.0, max(0.0, value))
+    remaining = _safe_num(win.get("remaining_pct"))
+    if remaining is not None:
+        return min(100.0, max(0.0, 100.0 - remaining))
+    used = _safe_num(win.get("used"))
+    total = _safe_num(win.get("total"))
+    if used is not None and total is not None and total > 0:
+        return min(100.0, max(0.0, used * 100.0 / total))
+    limit = _safe_num(win.get("limit"))
+    remain = _safe_num(win.get("remaining"))
+    if limit is not None and limit > 0 and remain is not None:
+        return min(100.0, max(0.0, (limit - remain) * 100.0 / limit))
+    return None
+
+
+def _quota_card_credits_used_pct(card: dict[str, Any]) -> float | None:
+    """从积分制本地快照提取已用百分比。"""
+    explicit = _safe_num(card.get("credits_used_pct"))
+    remaining = None
+    for key in (
+        "credits_remaining", "credits_available", "credits_balance",
+        "credits_left", "credits_total",
+    ):
+        remaining = _safe_num(card.get(key))
+        if remaining is not None:
+            break
+    capacity = _safe_num(card.get("credits_capacity"))
+    if capacity is not None and capacity > 0 and remaining is not None:
+        return min(100.0, max(0.0, (capacity - remaining) * 100.0 / capacity))
+    if explicit is not None:
+        return min(100.0, max(0.0, explicit))
+    used = _safe_num(card.get("credits_used"))
+    total = _safe_num(card.get("credits_total"))
+    if used is not None and total is not None and total > 0 and used <= total:
+        return min(100.0, max(0.0, used * 100.0 / total))
+    return None
+
+
+def _quota_card_max_used_pct(
+    card: Any,
+    engine: str,
+    model: str,
+    now: float,
+) -> float | None:
+    """提取单张本地额度卡片核心窗口/积分的最大已用百分比，无有效数据返回 None。"""
+    if not isinstance(card, dict):
+        return None
+    values: list[float] = []
+    windows = card.get("windows")
+    if isinstance(windows, list) and windows:
+        selected = windows
+        try:
+            picked = af.select_model_windows(engine, model, windows)
+            if isinstance(picked, list) and picked:
+                selected = picked
+        except Exception:
+            selected = windows
+        for win in selected:
+            pct = _quota_window_used_pct(win, now)
+            if pct is not None:
+                values.append(pct)
+    for key in (
+        "five_hour", "weekly", "teams_quota", "limits",
+        "quota_windows", "window_5h", "window_weekly",
+    ):
+        obj = card.get(key)
+        if isinstance(obj, dict):
+            pct = _quota_window_used_pct(obj, now)
+            if pct is not None:
+                values.append(pct)
+        elif isinstance(obj, list):
+            for win in obj:
+                pct = _quota_window_used_pct(win, now)
+                if pct is not None:
+                    values.append(pct)
+    for key in ("used_pct", "credits_used_pct", "limit_used_pct"):
+        pct = _safe_num(card.get(key))
+        if pct is not None:
+            values.append(min(100.0, max(0.0, pct)))
+    credit_pct = _quota_card_credits_used_pct(card)
+    if credit_pct is not None:
+        values.append(credit_pct)
+    remote = card.get("remote_quota")
+    if isinstance(remote, dict):
+        for key in ("used_pct", "used_percent"):
+            pct = _safe_num(remote.get(key))
+            if pct is not None:
+                values.append(min(100.0, max(0.0, pct)))
+    return max(values) if values else None
+
+
+def _iter_swr_quota_setting_keys(db: Any) -> list[str]:
+    """列出本地持久化的 SWR 额度快照键（含按账号隔离域摘要后缀的键）。"""
+    keys = ["swr_quotas"]
+    reader = getattr(db, "_reader", None) if db is not None else None
+    if callable(reader):
+        try:
+            with reader() as conn:
+                rows = conn.execute(
+                    "SELECT key FROM settings WHERE key LIKE 'swr_quotas%'"
+                ).fetchall()
+            for row in rows:
+                try:
+                    key = str(row["key"])
+                except Exception:
+                    key = str(row[0]) if row else ""
+                if key and key not in keys:
+                    keys.append(key)
+        except Exception:
+            pass
+    return keys
+
+
+def _load_local_quota_cards(
+    db: Any,
+    engine: str,
+    account_id: str,
+    now: float,
+) -> list[tuple[dict[str, Any], str]]:
+    """只读加载指定账号的本地额度快照卡片，绝不触发任何网络探测。"""
+    cards: list[tuple[dict[str, Any], str]] = []
+    if db is None:
+        return cards
+    account_id = str(account_id or "")
+    engine = str(engine or "")
+
+    # 1) AGY 单账号本地快照
+    try:
+        snap = db.get_setting(ea.scoped(usage_core.AGY_QUOTA_SETTING_KEY, account_id))
+        if isinstance(snap, dict):
+            cards.append((snap, "agy_snapshot"))
+    except Exception:
+        pass
+
+    # 2) account_failover 积分额度快照（含内存与持久化）
+    try:
+        snap = af.get_credit_quota_snapshot(db, engine, account_id, now=now)
+        if isinstance(snap, dict):
+            cards.append((snap, "credit_snapshot"))
+        else:
+            raw = db.get_setting(af.CREDIT_SNAPSHOT_SETTING_KEY, {})
+            if isinstance(raw, dict):
+                entry = (raw.get(engine) or {}).get(account_id)
+                if isinstance(entry, dict):
+                    cards.append((entry, "credit_snapshot_raw"))
+    except Exception:
+        pass
+
+    # 3) 多账号配额脱敏持久化快照
+    try:
+        raw_multi = db.get_setting("multi_account_quotas_snapshot", {})
+        entries = raw_multi.get("entries") if isinstance(raw_multi, dict) else None
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                entry_engine = str(entry.get("engine") or "")
+                same_engine = entry_engine == engine or (
+                    is_workbuddy_engine(engine) and is_workbuddy_engine(entry_engine)
+                )
+                if not same_engine:
+                    continue
+                entry_active = str(entry.get("active") or "")
+                for card in entry.get("cards") or []:
+                    if not isinstance(card, dict):
+                        continue
+                    card_account = str(card.get("account_id") or "")
+                    if card_account == account_id or (
+                        not card_account and entry_active == account_id
+                    ):
+                        cards.append((card, "multi_account_snapshot"))
+    except Exception:
+        pass
+
+    # 4) usage_core SWR 额度快照（主快照与账号隔离域快照）
+    try:
+        active_id = ea.active(db, engine) if engine in ENGINE_SPECS else ""
+    except Exception:
+        active_id = ""
+    for key in _iter_swr_quota_setting_keys(db):
+        try:
+            record = db.get_setting(key)
+        except Exception:
+            continue
+        value = record.get("value") if isinstance(record, dict) and "value" in record else record
+        if not isinstance(value, list):
+            continue
+        for card in value:
+            if not isinstance(card, dict):
+                continue
+            card_engine = str(card.get("engine") or "")
+            if card_engine and card_engine != engine:
+                continue
+            card_account = str(card.get("account_id") or "")
+            if card_account == account_id or (
+                not card_account and active_id and account_id == active_id
+            ):
+                cards.append((card, "swr_quota_snapshot"))
+
+    # 5) 本地额度采样（quota_forecast_samples_v1）
+    try:
+        samples = db.get_setting(qf.SAMPLE_SETTING_KEY, {})
+        if isinstance(samples, dict):
+            from_samples = getattr(af, "_windows_from_samples", None)
+            if callable(from_samples):
+                windows = from_samples(samples, engine, account_id, now)
+                if windows:
+                    cards.append(({"windows": windows}, "forecast_samples"))
+    except Exception:
+        pass
+
+    return cards
+
+
+def _account_local_quota_state(
+    db: Any,
+    engine: str,
+    account_id: str,
+    model: str,
+    now: float,
+) -> tuple[float | None, str]:
+    """汇总账号所有本地快照来源的最大已用比例与来源标识。"""
+    best: float | None = None
+    source = ""
+    for card, card_source in _load_local_quota_cards(db, engine, account_id, now):
+        pct = _quota_card_max_used_pct(card, engine, model, now)
+        if pct is not None and (best is None or pct > best):
+            best = pct
+            source = card_source
+    return best, source
+
+
+def _persisted_active_cooldowns(
+    db: Any,
+    engine: str,
+    model: str,
+    now: float,
+) -> dict[str, dict[str, Any]]:
+    """只读快照本地持久化冷却表中当前账号的活跃项，避免后续读取触发自愈清理。"""
+    result: dict[str, dict[str, Any]] = {}
+    if db is None:
+        return result
+    try:
+        raw = db.get_setting(af.EXHAUSTED_SETTING_KEY, {})
+    except Exception:
+        return result
+    if not isinstance(raw, dict):
+        return result
+    try:
+        bucket = af.model_bucket(engine, model)
+        wide = str(
+            af.get_engine_cooldown_policy(engine).get("account_wide_bucket") or "all"
+        ).replace(":", "_") or "all"
+        bucket_names = {bucket, wide}
+    except Exception:
+        bucket_names = set()
+    aliases = ("workbuddy", "workbuddy_intl") if is_workbuddy_engine(engine) else (engine,)
+    for key, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        slot_engine = str(entry.get("engine") or "")
+        slot_account = str(entry.get("account_id") or "")
+        if (not slot_engine or not slot_account) and isinstance(key, str):
+            parts = key.split(":", 2)
+            if len(parts) == 3:
+                slot_engine = slot_engine or parts[0]
+                slot_account = slot_account or parts[1]
+        if not slot_account or slot_engine not in aliases:
+            continue
+        until = _safe_num(entry.get("until"))
+        if until is None or until <= now:
+            continue
+        entry_bucket = str(entry.get("bucket") or "")
+        if bucket_names and entry_bucket and entry_bucket not in bucket_names:
+            continue
+        result[slot_account] = dict(entry)
+    return result
+
+
+def _active_account_cooldown(
+    db: Any,
+    engine: str,
+    account_id: str,
+    model: str,
+    now: float,
+    *,
+    fallback: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """只读查询账号当前活跃冷却项，异常按无冷却处理。"""
+    raw_entry: dict[str, Any] | None = dict(fallback) if isinstance(fallback, dict) else None
+    if db is not None and raw_entry is None:
+        try:
+            raw_entry = _persisted_active_cooldowns(db, engine, model, now).get(str(account_id))
+        except Exception:
+            raw_entry = None
+    try:
+        cooldown = af.get_account_cooldown(db, engine, account_id, model, now=now)
+    except Exception:
+        cooldown = None
+    if isinstance(cooldown, dict):
+        return cooldown
+    return raw_entry
+
+
+def _dots_guard_candidate_ids(
+    db: Any,
+    engine: str,
+    account_id: str,
+    model: str,
+    now: float,
+    cooldown_snapshot: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[str], str]:
+    """确定额度预检候选账号池：锁定/单号/关闭自动切号仅查目标号，否则查同域候选池。"""
+    target = str(account_id or "").strip()
+    item_ids: list[str] = []
+    try:
+        group = ea.accounts(db, engine)
+        for row in group.get("items") or []:
+            if isinstance(row, dict) and row.get("id"):
+                item_ids.append(str(row["id"]))
+        if not target:
+            target = str(group.get("active") or ea.DEFAULT)
+    except Exception:
+        item_ids = []
+    if not target:
+        target = ea.DEFAULT
+    try:
+        locked = str(af.get_locked_account(db, engine) or "").strip()
+    except Exception:
+        locked = ""
+    if locked:
+        return [locked], "locked"
+    if len(item_ids) <= 1:
+        return [target], "single"
+    try:
+        auto_switch = bool(af.is_auto_switch_enabled(db))
+    except Exception:
+        auto_switch = True
+    if not auto_switch:
+        return [target], "no_auto_switch"
+
+    try:
+        target_scope = str(af.account_isolation_scope(db, engine, target) or "")
+    except Exception:
+        target_scope = ""
+    domain_ids: list[str] = []
+    for aid in item_ids:
+        if aid == target:
+            domain_ids.append(aid)
+            continue
+        try:
+            cand_scope = str(af.account_isolation_scope(db, engine, aid) or "")
+        except Exception:
+            cand_scope = ""
+        if is_workbuddy_engine(engine):
+            if target_scope and cand_scope == target_scope:
+                domain_ids.append(aid)
+        elif not target_scope or cand_scope in ("", target_scope):
+            domain_ids.append(aid)
+
+    eligible_ids: list[str] = []
+    try:
+        rows = af.list_eligible_accounts(
+            db, engine, target, model, include_current=True, now=now,
+        )
+        for row in rows or []:
+            if isinstance(row, dict) and row.get("account_id"):
+                eligible_ids.append(str(row["account_id"]))
+    except Exception:
+        eligible_ids = []
+
+    ordered: list[str] = []
+
+    def _add(aid: str) -> None:
+        if aid and aid not in ordered:
+            ordered.append(aid)
+
+    _add(target)
+    for aid in eligible_ids:
+        _add(aid)
+    # 同域非目标账号只有在通过 list_eligible_accounts 的就绪态、模型支持与
+    # 网关绑定等可用性过滤后才可纳入候选；未就绪账号即使存在本地旧快照也
+    # 绝不能作为可用候选触发立即放行。
+    eligible_set = set(eligible_ids)
+    for aid in domain_ids:
+        if aid in ordered or aid not in eligible_set:
+            continue
+        _add(aid)
+    return ordered, "domain"
+
+
+def check_dots_quota_guard(
+    db: Any,
+    engine: str,
+    account_id: str,
+    model: str,
+    threshold_pct: Any,
+    *,
+    now: float | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Dots 派发前零网络本地额度预检。
+
+    返回 (是否允许执行, 可读原因, 详情)。仅当同隔离域全部候选账号核心窗口
+    已用比例均达到阈值，或全部处于活跃冷却中时返回 False 暂缓执行；无本地
+    快照的候选账号按未知保守放行，绝不发起网络探测。
+    """
+    base = float(now) if now is not None else time.time()
+    engine_key = str(engine or "").strip()
+    target = str(account_id or "").strip()
+    model_name = str(model or "").strip()
+    if threshold_pct is None or threshold_pct is False:
+        return True, "额度保护已关闭", {
+            "engine": engine_key,
+            "account_id": target,
+            "model": model_name,
+            "threshold_pct": None,
+            "candidates": [],
+            "reason": "额度保护已关闭",
+            "checked_at": base,
+        }
+    threshold = normalize_quota_guard_pct(threshold_pct)
+    if threshold is None or float(threshold) <= 0:
+        return True, "额度保护已关闭", {
+            "engine": engine_key,
+            "account_id": target,
+            "model": model_name,
+            "threshold_pct": None,
+            "candidates": [],
+            "reason": "额度保护已关闭",
+            "checked_at": base,
+        }
+
+    cooldown_snapshot = _persisted_active_cooldowns(db, engine_key, model_name, base)
+    candidate_ids, mode = _dots_guard_candidate_ids(
+        db, engine_key, target, model_name, base, cooldown_snapshot,
+    )
+    if not candidate_ids:
+        candidate_ids = [target or ea.DEFAULT]
+    threshold_num = float(threshold)
+    pct_text = str(int(threshold_num)) if threshold_num.is_integer() else f"{threshold_num:g}"
+    states: list[dict[str, Any]] = []
+    for aid in candidate_ids:
+        cooldown = _active_account_cooldown(
+            db, engine_key, aid, model_name, base,
+            fallback=cooldown_snapshot.get(aid),
+        )
+        if cooldown is not None:
+            states.append({
+                "account_id": aid,
+                "state": "cooling",
+                "used_pct": None,
+                "source": "cooldown",
+                "cooldown": {
+                    "bucket": cooldown.get("bucket"),
+                    "until": cooldown.get("until"),
+                    "reason": cooldown.get("reason"),
+                    "kind": cooldown.get("kind"),
+                },
+            })
+            continue
+        used_pct, source = _account_local_quota_state(
+            db, engine_key, aid, model_name, base,
+        )
+        if used_pct is not None:
+            if used_pct >= threshold_num:
+                states.append({
+                    "account_id": aid,
+                    "state": "near_limit",
+                    "used_pct": round(used_pct, 2),
+                    "source": source,
+                })
+            else:
+                states.append({
+                    "account_id": aid,
+                    "state": "available",
+                    "used_pct": round(used_pct, 2),
+                    "source": source,
+                })
+            continue
+        # 无本地快照时用本地只读评估兜底识别已耗尽账号；未知则保守放行。
+        verdict: dict[str, Any] = {}
+        try:
+            verdict = af.evaluate_account_quota(
+                db, engine_key, aid, model_name, now=base,
+            ) or {}
+        except Exception:
+            verdict = {}
+        if str(verdict.get("status") or "") == "exhausted":
+            states.append({
+                "account_id": aid,
+                "state": "near_limit",
+                "used_pct": None,
+                "source": "evaluate_account_quota",
+                "detail": str(verdict.get("reason") or ""),
+            })
+        else:
+            states.append({
+                "account_id": aid,
+                "state": "available",
+                "used_pct": None,
+                "source": "unknown",
+                "unknown": True,
+            })
+
+    blocked_states = ("near_limit", "cooling")
+    all_blocked = bool(states) and all(item["state"] in blocked_states for item in states)
+    all_cooling = bool(states) and all(item["state"] == "cooling" for item in states)
+    detail: dict[str, Any] = {
+        "engine": engine_key,
+        "account_id": target,
+        "model": model_name,
+        "threshold_pct": threshold,
+        "candidate_mode": mode,
+        "candidates": states,
+        "checked_at": base,
+    }
+    if all_blocked:
+        if all_cooling:
+            reason = "候选账号均处于 429 冷却中，已自动暂缓"
+        else:
+            reason = f"候选账号额度均 ≥{pct_text}%，已自动暂缓"
+        detail["reason"] = reason
+        return False, reason, detail
+    reason = "额度水位正常，允许执行"
+    detail["reason"] = reason
+    return True, reason, detail
 
 
 def _parse_cron_field(
@@ -432,12 +1127,34 @@ class ProactiveDotsManager:
         }
 
     def list_tasks(self) -> list[dict[str, Any]]:
-        """返回全部常驻主动任务列表。"""
-        return self.db.list_dots_tasks()
+        """返回全部常驻主动任务列表（含向后兼容的 quota_guard_pct）。"""
+        guard_map = _read_dots_quota_guard_map(self.db)
+        return [
+            _overlay_dots_task_quota_guard(task, guard_map)
+            for task in self.db.list_dots_tasks()
+        ]
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
-        """查询指定 ID 的常驻主动任务。"""
-        return self.db.get_dots_task(task_id)
+        """查询指定 ID 的常驻主动任务（含向后兼容的 quota_guard_pct）。"""
+        task = self.db.get_dots_task(task_id)
+        if not task:
+            return None
+        return _overlay_dots_task_quota_guard(task, _read_dots_quota_guard_map(self.db))
+
+    def _resolve_task_quota_guard_pct(self, task: dict[str, Any]) -> int | float | None:
+        """解析任务生效的 quota_guard_pct；持久化映射优先，旧任务缺省 90。"""
+        task_id = str((task or {}).get("id") or "")
+        guard_map = _read_dots_quota_guard_map(self.db)
+        if task_id and task_id in guard_map:
+            raw = guard_map[task_id]
+        elif isinstance(task, dict) and "quota_guard_pct" in task:
+            raw = task.get("quota_guard_pct")
+        else:
+            raw = DEFAULT_QUOTA_GUARD_PCT
+        try:
+            return normalize_quota_guard_pct(raw)
+        except ValueError:
+            return DEFAULT_QUOTA_GUARD_PCT
 
     def _validate_engine_account(self, engine: str, raw_account: Any) -> str:
         if engine.startswith("custom_"):
@@ -488,6 +1205,11 @@ class ProactiveDotsManager:
         schedule_kind = str(merged.get("schedule_kind") or "interval").strip().lower()
         schedule_expr = str(merged.get("schedule_expr") or "").strip()
 
+        if "quota_guard_pct" in merged:
+            quota_guard_pct = normalize_quota_guard_pct(merged.get("quota_guard_pct"))
+        else:
+            quota_guard_pct = DEFAULT_QUOTA_GUARD_PCT
+
         return {
             "title": title,
             "goal_prompt": goal_prompt,
@@ -504,6 +1226,7 @@ class ProactiveDotsManager:
             "thread_mode": thread_mode,
             "bound_thread_id": str(merged.get("bound_thread_id") or "").strip(),
             "notify_policy": notify_policy,
+            "quota_guard_pct": quota_guard_pct,
         }
 
     def create_task(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -526,7 +1249,9 @@ class ProactiveDotsManager:
         }
         if payload.get("id"):
             create_fields["id"] = str(payload["id"]).strip()
-        return self.db.create_dots_task(**create_fields)
+        task = self.db.create_dots_task(**create_fields)
+        _store_dots_quota_guard_pct(self.db, str(task.get("id") or ""), normalized["quota_guard_pct"])
+        return _overlay_dots_task_quota_guard(task, _read_dots_quota_guard_map(self.db))
 
     def update_task(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """合并更新指定常驻主动任务配置并按需重算下次触发时间。"""
@@ -538,6 +1263,9 @@ class ProactiveDotsManager:
             raise KeyError("常驻任务不存在")
 
         merged: dict[str, Any] = dict(existing)
+        # 未显式传入 quota_guard_pct 时必须沿用已落盘配置（含 None/自定义阈值），
+        # 避免局部更新把既有值静默重置为默认 90。
+        merged["quota_guard_pct"] = self._resolve_task_quota_guard_pct(existing)
         editable_keys = (
             "title",
             "goal_prompt",
@@ -558,6 +1286,9 @@ class ProactiveDotsManager:
         for key in editable_keys:
             if key in payload and payload[key] is not None:
                 merged[key] = payload[key]
+        # quota_guard_pct 显式传 null/0/'' 表示关闭保护，必须允许 None 覆盖旧值
+        if "quota_guard_pct" in payload:
+            merged["quota_guard_pct"] = payload.get("quota_guard_pct")
 
         # 若切换了引擎且调用方未显式指定 account_id，回退为 default 避免旧引擎专属账号越界
         if (
@@ -603,7 +1334,8 @@ class ProactiveDotsManager:
         )
         if not updated:
             raise KeyError("常驻任务不存在")
-        return updated
+        _store_dots_quota_guard_pct(self.db, task_id, normalized["quota_guard_pct"])
+        return _overlay_dots_task_quota_guard(updated, _read_dots_quota_guard_map(self.db))
 
     def delete_task(self, task_id: str) -> bool:
         """删除指定常驻主动任务及其历史运行记录。"""
@@ -865,11 +1597,63 @@ class ProactiveDotsManager:
             self.db.release_dots_claim(*key, "idle")
         return result
 
+    def _record_quota_guard_skip(
+        self,
+        task: dict[str, Any],
+        trigger_kind: str,
+        token: str,
+        reason: str,
+    ) -> tuple[int, str]:
+        """写入 skipped_near_limit 运行记录并释放租约，不触发错误/重试/告警。"""
+        task_id = str(task["id"])
+        thread_id = ""
+        if str(task.get("thread_mode") or "reuse").strip() == "reuse":
+            thread_id = str(task.get("bound_thread_id") or "").strip()
+        run_id = self.db.create_dots_run(
+            task_id,
+            thread_id,
+            trigger_kind=trigger_kind,
+            token=token,
+        )
+        self.db.finish_dots_run(
+            run_id,
+            task_id,
+            token=token,
+            status=SKIPPED_NEAR_LIMIT_STATUS,
+            outcome=SKIPPED_NEAR_LIMIT_STATUS,
+            summary=str(reason or "额度接近上限，已自动暂缓"),
+            thread_id=thread_id,
+        )
+        logging.info(
+            "常驻任务命中额度保护已暂缓 (task_id=%s, trigger=%s)：%s",
+            task_id, trigger_kind, reason,
+        )
+        self._leases.discard((task_id, token))
+        return run_id, thread_id
+
     async def _start_owned_turn(self, task, trigger_kind, manual):
         task_id = task["id"]
         token = task["lease_instance_id"]
         engine = str(task.get("engine") or "agy")
         account = self._validate_engine_account(engine, task.get("account_id"))
+
+        # 实际派发前的零网络本地额度预检：命中熔断直接记录跳过并保持正常调度节奏。
+        guard_pct = self._resolve_task_quota_guard_pct(task)
+        allowed, guard_reason, guard_detail = check_dots_quota_guard(
+            self.db,
+            engine,
+            account,
+            str(task.get("model") or ""),
+            guard_pct,
+            now=time.time(),
+        )
+        if not allowed:
+            logging.info(
+                "常驻任务额度预检暂缓 (task_id=%s, detail=%s)",
+                task_id, guard_detail,
+            )
+            return self._record_quota_guard_skip(task, trigger_kind, token, guard_reason)
+
         thread_mode = str(task.get("thread_mode") or "reuse").strip()
         bound_tid = str(task.get("bound_thread_id") or "").strip()
 

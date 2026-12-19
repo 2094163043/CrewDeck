@@ -11,11 +11,20 @@ html[data-theme='dark'][data-auth-locked='1'] {
   --auth-error-ink: #ffb3c0;
 }
 
+:root[data-auth-locked='1'],
+:root[data-auth-locked='1'] body,
+:root.is-standalone[data-auth-locked='1'],
+:root.is-standalone[data-auth-locked='1'] body,
 html[data-auth-locked='1'],
 html[data-auth-locked='1'] body {
   width: 100%;
   max-width: 100%;
-  overflow: hidden;
+  height: auto;
+  min-height: 100dvh;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: auto;
+  touch-action: manipulation;
   background: var(--bg);
 }
 
@@ -28,15 +37,17 @@ html[data-auth-locked='1'] body > :not(#lockOverlay):not(script):not(style) {
 }
 
 html[data-auth-locked='1'] #lockOverlay:not([hidden]) {
+  position: relative;
+  inset: auto;
   display: flex !important;
   align-items: center;
   justify-content: center;
   width: 100%;
   max-width: 100%;
-  min-height: 100%;
+  min-height: 100dvh;
   padding: max(20px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(20px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: visible;
+  overscroll-behavior-y: auto;
   background: var(--bg);
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
@@ -46,11 +57,10 @@ html[data-auth-locked='1'] #lockOverlay .lock-dialog {
   width: min(400px, 100%);
   max-width: 100%;
   min-width: 0;
-  max-height: calc(100dvh - 40px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   margin: auto;
   padding: 28px 24px 24px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: visible;
+  overscroll-behavior-y: auto;
   text-align: center;
   background: var(--surface);
   border: 1px solid var(--line-strong);
@@ -142,6 +152,74 @@ html[data-auth-locked='1'] #lockOverlay #unlockSubmitBtn:disabled {
   cursor: not-allowed;
 }
 
+html[data-auth-locked='1'] #lockOverlay .lock-aux-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 2px;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-probe-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 152px;
+  min-height: 40px;
+  padding: 6px 12px;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  user-select: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-probe-btn .lock-probe-ic {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-probe-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-probe-btn:disabled {
+  opacity: .62;
+  cursor: progress;
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-probe-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  html[data-auth-locked='1'] #lockOverlay .lock-probe-btn:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--hover);
+  }
+}
+
+html[data-auth-locked='1'] #lockOverlay .lock-probe-status {
+  width: 100%;
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
 html[data-auth-locked='1'] #lockOverlay input:focus-visible,
 html[data-auth-locked='1'] #lockOverlay button:focus-visible {
   outline: 2px solid var(--accent);
@@ -161,7 +239,6 @@ html[data-auth-locked='1'] #lockOverlay button:focus-visible {
   }
 
   html[data-auth-locked='1'] #lockOverlay .lock-dialog {
-    max-height: none;
     margin: 0 auto;
   }
 }

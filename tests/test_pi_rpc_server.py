@@ -3,11 +3,16 @@ import asyncio
 import json
 import sys
 from functools import wraps
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from modules import acp_runtime, pi_rpc_server
+from modules.acp_runtime import StdioConnection
 from modules.cli_runners import StreamTurnAccumulator
-from modules.pi_rpc_server import close_pi_pool, run_pi_rpc_server
+from modules.pi_rpc_server import close_pi_pool, prewarm_pi_rpc_server, run_pi_rpc_server
+from modules.slash_commands import _reap_probe
 from modules.turn_control import TurnControl
 
 
@@ -141,6 +146,30 @@ for line in sys.stdin:
 '''
 
 
+@async_test
+async def test_reap_probe_cleans_stdio_connection_tasks():
+    """公共 ACP 连接的 stderr 缓冲区不是任务，回收时应取消两个后台任务。"""
+    proc = SimpleNamespace(
+        stdin=SimpleNamespace(is_closing=Mock(return_value=False), close=Mock()),
+        wait=AsyncMock(return_value=0), kill=Mock(), stderr=asyncio.StreamReader(),
+    )
+    conn = StdioConnection(proc)
+    conn._flush_task = asyncio.create_task(asyncio.Event().wait())
+    tasks = (conn._stderr_task, conn._flush_task)
+    try:
+        assert isinstance(conn._stderr, bytearray)
+        await _reap_probe(conn)
+        proc.stdin.close.assert_called_once_with()
+        proc.wait.assert_awaited_once_with()
+        proc.kill.assert_not_called()
+        assert all(task.cancelled() for task in tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @pytest.fixture
 def pi(tmp_path):
     binary = tmp_path / 'pi'
@@ -163,6 +192,56 @@ def pi(tmp_path):
         return [json.loads(line) for line in (tmp_path / 'pi-trace').read_text().splitlines()]
 
     return run, trace, procs
+
+
+def test_pi_pool_adapter_registered():
+    spec = acp_runtime.get_pool_adapter('pi-rpc')
+    assert isinstance(spec, acp_runtime.PoolAdapterSpec)
+    assert acp_runtime.POOL_ADAPTERS['pi-rpc'] is spec
+    assert spec.adapter_id == 'pi-rpc'
+    assert spec.engines == ('pi',)
+    assert spec.run_fn is run_pi_rpc_server
+    assert spec.prewarm_fn is prewarm_pi_rpc_server
+    assert spec.close_fn is close_pi_pool
+    assert spec.supports_pool is True
+
+
+@async_test
+async def test_prewarm_uses_shared_coordinator_and_reuses_run_process(pi, tmp_path, monkeypatch):
+    run, _, procs = pi
+    await close_pi_pool()
+    binary = tmp_path / 'pi'
+    env = {'HOME': str(tmp_path)}
+    calls = []
+    shared_prewarm = pi_rpc_server.prewarm_with_spec
+
+    async def tracked_prewarm(**kwargs):
+        calls.append(kwargs)
+        return await shared_prewarm(**kwargs)
+
+    monkeypatch.setattr(pi_rpc_server, 'prewarm_with_spec', tracked_prewarm)
+    try:
+        first = await prewarm_pi_rpc_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(tmp_path))
+        assert first == {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        assert len(calls) == 1
+        assert calls[0]['pool'] is pi_rpc_server._POOL
+        assert calls[0]['key'] == pi_rpc_server._pool_key(
+            str(binary), str(tmp_path), 'auto', env, pi_rpc_server._POOL_ENV_KEYS)
+        assert callable(calls[0]['spawn_and_init_fn'])
+        conn, = list(pi_rpc_server._POOL.entries)
+        prewarmed_proc = conn.proc
+
+        again = await prewarm_pi_rpc_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(tmp_path))
+        assert again == {'ok': True, 'prewarmed': False, 'reason': 'already_warm'}
+        assert len(calls) == 2
+
+        acc, rc, error = await run()
+        assert rc == 0, error
+        assert procs == [prewarmed_proc]
+    finally:
+        await close_pi_pool()
 
 
 @async_test

@@ -159,6 +159,9 @@ pub fn ensure_started(app: &AppHandle) -> Result<String, String> {
         .env("HUB_HTTP_PORT", http_port.to_string())
         .env("HUB_EXIT_PROXY_PORT", exit_port.to_string())
         .env("HUB_DESKTOP_BOOTSTRAP_TOKEN", &token)
+        .env("HUB_RUNTIME_PROFILE", "local")
+        .env("HUB_DESKTOP_SHELL", "1")
+        .env("HUB_SLOT", "single")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

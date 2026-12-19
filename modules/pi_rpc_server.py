@@ -4,19 +4,22 @@ import base64
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
 from . import embedded_engines
+from . import config as hub_config
 from .acp_runtime import (
-    _IO_ERRORS, _IdlePool, _ProtocolError, _SetupFailed, _StdioConnection, _run_pooled,
-    terminate_process_group,
+    PoolAdapterSpec, _IO_ERRORS, _IdlePool, _ProtocolError, _SetupFailed, _StdioConnection, _run_pooled,
+    classify_tool_action, evaluate_managed_auto_action, hash_pool_key, prewarm_with_spec,
+    register_pool_adapter, terminate_process_group,
 )
 from .embedded_engines import PI_READONLY_TOOLS
 from .interactive_questions import build_pi_ui_response, normalize_pi_ui_request
 
 _POOL_MAX_IDLE = 3
-_POOL_IDLE_SECONDS = 180.0
+_POOL_IDLE_SECONDS = hub_config.CLI_POOL_IDLE_SECONDS
 _POOL_ENV_KEYS = (
     'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'TAILAI_ENGINE_ACCOUNTS',
     'TAILAI_DEFAULT_SUBAGENT_ACCOUNT', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
@@ -32,9 +35,9 @@ def _error_text(error):
 
 
 def _pool_key(binary, workspace, permission, env, keys):
-    """连接池只保存环境指纹，不保留可能含凭据的代理地址。"""
-    data = json.dumps([env.get(key) for key in keys], ensure_ascii=False)
-    return str(binary), str(workspace), permission, hashlib.sha256(data.encode()).digest()
+    """S4：连接池只保存 SHA-256 哈希，不保留可能含凭据的代理地址。"""
+    env_values = [env.get(key) for key in keys]
+    return hash_pool_key(binary, workspace, permission, env_values)
 
 
 def _attachment_text(text, attachments):
@@ -56,6 +59,7 @@ class _PiConnection(_StdioConnection):
     def __init__(self, proc, *args):
         super().__init__(proc, *args)
         self.allow_interactive_requests = False
+        self.permission_handler = None
 
     def request(self, command, **params):
         self.serial += 1
@@ -75,9 +79,14 @@ class _PiConnection(_StdioConnection):
 
     async def read(self):
         frame = await super().read()
-        if (frame.get('type') == 'extension_ui_request' and 'id' in frame
-                and frame.get('method') in ('confirm', 'select', 'input', 'editor')):
-            if not self.allow_interactive_requests:
+        if frame.get('type') == 'extension_ui_request' and 'id' in frame:
+            method = frame.get('method')
+            handler = getattr(self, 'permission_handler', None)
+            if callable(handler) and method in ('confirm', 'permission', 'approval', 'tool_permission'):
+                frame['_managed_auto_handled'] = True
+                await handler(frame)
+                return frame
+            if method in ('confirm', 'select', 'input', 'editor') and not self.allow_interactive_requests:
                 # 后台运行没有交互界面，取消会阻塞执行的对话框。
                 self.write(dict(type='extension_ui_response', id=frame['id'], cancelled=True))
         return frame
@@ -152,10 +161,76 @@ async def close_pi_pool():
     await _POOL.close()
 
 
-async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress):
+def _pi_extract_command(frame):
+    for key in ('command', 'cmd', 'CommandLine', 'command_line', 'shell_command'):
+        value = frame.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    for container_key in ('args', 'input', 'rawInput', 'tool', 'params'):
+        container = frame.get(container_key)
+        if isinstance(container, dict):
+            for key in ('command', 'cmd', 'CommandLine', 'command_line', 'shell_command'):
+                value = container.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+    text = str(frame.get('message') or frame.get('title') or frame.get('prompt') or '')
+    if not text.strip():
+        return ''
+    match = re.search(r'(?:命令|command)\s*[:：]\s*(.+)$', text, re.I)
+    if match:
+        return match.group(1).strip().strip('`\'"？?。')
+    match = re.search(r'(?:执行|运行|execute|run)\s+([^？?。]+)$', text, re.I)
+    if match:
+        candidate = match.group(1).strip().strip('`\'"')
+        if candidate and not re.search(r'[\u4e00-\u9fff]', candidate):
+            return candidate
+    if not re.search(r'[\u4e00-\u9fff]', text) and re.search(r'[a-z0-9]', text, re.I):
+        candidate = text.strip().strip('`\'"？?。')
+        if candidate and not candidate.endswith('?'):
+            return candidate
+    return ''
+
+
+def _classify_pi_permission_frame(frame):
+    tool_name = ''
+    for key in ('toolName', 'tool_name', 'tool', 'name', 'kind'):
+        value = frame.get(key)
+        if isinstance(value, str) and value.strip():
+            tool_name = value.strip()
+            break
+    args = (frame.get('args') or frame.get('input') or frame.get('rawInput')
+            or frame.get('tool_args') or {})
+    if isinstance(args, str):
+        args = {'raw_input': args}
+    elif not isinstance(args, dict):
+        args = dict(args) if isinstance(args, Mapping) else {}
+    command = _pi_extract_command(frame)
+    if command and not any(isinstance(args.get(key), str) and args.get(key).strip()
+                           for key in ('command', 'cmd', 'CommandLine', 'command_line', 'shell_command')):
+        args = {**args, 'command': command}
+    title = str(frame.get('message') or frame.get('title') or frame.get('prompt') or '')
+    return classify_tool_action(tool_name, args, title)
+
+
+async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progress, *,
+                      permission='auto', action_gate=None, thread_id='', workspace_root=''):
     # 只有显式提供提问回调且控制对象支持挂起时，才启用原生交互请求。
     interactive = callable(getattr(control, 'on_question', None)) and hasattr(control, 'open_question')
     pending_questions: set[asyncio.Task] = set()
+
+    async def handle_permission(frame):
+        try:
+            action_type, payload = _classify_pi_permission_frame(frame)
+            result = await evaluate_managed_auto_action(
+                action_gate, action_type, payload, workspace_root or workspace, thread_id)
+            allow = result.get('decision') == 'allow'
+        except Exception:
+            allow = False
+        try:
+            if conn.reusable:
+                conn.write(dict(type='extension_ui_response', id=frame['id'], confirmed=allow))
+        except _IO_ERRORS:
+            pass
 
     async def handle_question(frame):
         payload, wire_meta = normalize_pi_ui_request(
@@ -174,7 +249,8 @@ async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progre
                 pass
 
     def start_question(frame):
-        if (not interactive or frame.get('type') != 'extension_ui_request' or 'id' not in frame
+        if (frame.get('_managed_auto_handled')
+                or not interactive or frame.get('type') != 'extension_ui_request' or 'id' not in frame
                 or frame.get('method') not in ('confirm', 'select', 'input', 'editor')):
             return
         task = asyncio.create_task(handle_question(frame))
@@ -182,6 +258,10 @@ async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progre
         task.add_done_callback(pending_questions.discard)
 
     conn.allow_interactive_requests = interactive
+    if permission == 'managed_auto':
+        conn.permission_handler = handle_permission
+    else:
+        conn.permission_handler = None
     try:
         return await _run_prompt_loop(
             conn, workspace, prompt, attachments, control, acc, progress, start_question=start_question,
@@ -192,6 +272,7 @@ async def _run_prompt(conn, workspace, prompt, attachments, control, acc, progre
             control.cancel_pending_question('本轮已结束')
         finally:
             conn.allow_interactive_requests = False
+            conn.permission_handler = None
             tasks = list(pending_questions)
             for task in tasks:
                 if not task.done():
@@ -262,9 +343,12 @@ async def _run_prompt_loop(conn, workspace, prompt, attachments, control, acc, p
 
 async def run_pi_rpc_server(*, binary, env, preexec, workspace, prompt, model, effort, permission,
                             resume, attachments, control, acc, progress, register, reuse_pool=False,
-                            stop_event=None, on_title=None):
+                            stop_event=None, on_title=None, action_gate=None, thread_id=None,
+                            workspace_root=None):
     """执行一轮 Pi RPC 会话，支持原生追加、会话切换和进程复用。"""
-    mode = 'plan' if permission == 'plan' else 'auto'
+    mode = ('plan' if permission == 'plan'
+            else ('managed_auto' if permission == 'managed_auto' else 'auto'))
+    effective_thread_id = str(thread_id or env.get('TAILAI_THREAD_ID') or '')
     if mode == 'plan':
         prompt = '只读规划：仅可使用只读工具查阅并分析，不得修改文件、运行写命令或委派写入。\n' + prompt
 
@@ -295,7 +379,10 @@ async def run_pi_rpc_server(*, binary, env, preexec, workspace, prompt, model, e
         if effort and actual_thinking and hasattr(acc, 'record_effective_effort'):
             if acc.record_effective_effort(actual_thinking, requested=effort, source='pi'):
                 progress()
-        result = await _run_prompt(conn, workspace, prompt, attachments, control, acc, progress)
+        result = await _run_prompt(conn, workspace, prompt, attachments, control, acc, progress,
+                                   permission=mode, action_gate=action_gate,
+                                   thread_id=effective_thread_id,
+                                   workspace_root=str(workspace_root or workspace))
         try:
             # 原生 set_session_name 可能在本回合内更新名称，结束后再读一次。
             apply_title(await conn.call('get_state'))
@@ -306,3 +393,37 @@ async def run_pi_rpc_server(*, binary, env, preexec, workspace, prompt, model, e
     return await _run_pooled(pool=_POOL, key=_pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS),
                              open_connection=open_connection, run=run, acc=acc, control=control,
                              register=register, reuse_pool=reuse_pool, stop_event=stop_event, env=env)
+
+
+async def prewarm_pi_rpc_server(*, binary, env, preexec, workspace, permission='auto',
+                                resume=None) -> dict:
+    """S3：按真实运行完全一致的池键预热 Pi RPC 常驻连接。"""
+    mode = ('plan' if permission == 'plan'
+            else ('managed_auto' if permission == 'managed_auto' else 'auto'))
+    workspace = str(workspace)
+    key = _pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS)
+
+    async def spawn_and_init():
+        conn = None
+        try:
+            argv = [binary, '--mode', 'rpc', '--session-id', str(resume or uuid4())]
+            if mode == 'plan':
+                argv.extend(('--tools', PI_READONLY_TOOLS, '--no-mcp'))
+            conn = await _PiConnection.spawn(argv, env, preexec, workspace)
+            return conn
+        except BaseException:
+            # 进程完成启动前连接尚未交接给协调器，由创建方负责关闭半初始化资源。
+            if conn is not None:
+                try:
+                    await conn.aclose()
+                except Exception:
+                    pass
+            raise
+
+    return await prewarm_with_spec(pool=_POOL, key=key, spawn_and_init_fn=spawn_and_init)
+
+
+register_pool_adapter(PoolAdapterSpec(
+    adapter_id='pi-rpc', engines=('pi',), run_fn=run_pi_rpc_server,
+    prewarm_fn=prewarm_pi_rpc_server, close_fn=close_pi_pool, supports_pool=True,
+))

@@ -5,19 +5,155 @@
   let interactiveQuestionDockConfigured=false;
   // 在途新会话按预分配编号索引，侧栏升级与再次点开都复用同一份乐观消息。
   state.pendingNewThreads = state.pendingNewThreads || new Map();
+  // 附件上限与 10_shell_threads.js 共享；单独加载本分片时使用同一组兜底值。
+  const COMPOSER_ATTACHMENT_MAX_COUNT = typeof ATTACHMENT_MAX_COUNT === 'number' ? ATTACHMENT_MAX_COUNT : 8;
+  const COMPOSER_ATTACHMENT_MAX_BYTES = typeof ATTACHMENT_MAX_BYTES === 'number' ? ATTACHMENT_MAX_BYTES : 200 * 1024 * 1024;
+  const COMPOSER_ATTACHMENT_MAX_LABEL = typeof ATTACHMENT_MAX_LABEL === 'string' ? ATTACHMENT_MAX_LABEL : '200 MiB';
+  const optimisticVideoPreviews = new Map();
+  const videoPreviewFiles = new WeakMap();
+  let attachmentUploadInFlight = false;
+  let attachmentUploadLabel = '';
+
+  function isImageAttachment(file) {
+    return /^image\//i.test(String(file?.type || ''));
+  }
+  // 完整应用优先委托 10_shell_threads.js 的共享识别器；独立加载时兼容后端附件元数据。
+  function isComposerVideoAttachment(file) {
+    if (typeof isVideoAttachment === 'function') return Boolean(isVideoAttachment(file));
+    if (!file) return false;
+    if (file.is_video === true || file.is_video === 1 || file.is_video === '1' || file.is_video === 'true') return true;
+    if ([file.mime, file.type].some(value => String(value || '').trim().toLowerCase().startsWith('video/'))) return true;
+    return [file.name, file.rel_path].some(value => /\.(?:mp4|mov|webm|m4v|mkv|3gp|avi|ogv)(?:[?#].*)?$/i.test(String(value || '').trim()));
+  }
+  function formatComposerAttachmentSize(bytes) {
+    if (typeof formatAttachmentSize === 'function') return formatAttachmentSize(bytes);
+    const size = Number(bytes) || 0;
+    if (size >= 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MiB`;
+    if (size >= 1024) return `${(size / 1024).toFixed(1)} KiB`;
+    return `${size} B`;
+  }
+  // 预览地址统一复用 previewUrl 的对象 URL 缓存；视频元数据仅用于本地乐观气泡增强。
+  function attachmentMetadata(file, preview = '') {
+    const isVideo = isComposerVideoAttachment(file), isImage = !isVideo && isImageAttachment(file);
+    let nextPreview = preview || '';
+    if ((isImage || isVideo) && !nextPreview && typeof previewUrl === 'function') nextPreview = previewUrl(file);
+    if (isVideo && nextPreview) {
+      optimisticVideoPreviews.set(nextPreview, { name: String(file.name || '视频附件'), size: Number(file.size) || 0, preview: nextPreview });
+      videoPreviewFiles.set(file, nextPreview);
+    }
+    return { name: String(file.name || '附件'), size: Number(file.size) || 0, is_image: isImage, is_video: isVideo, preview: nextPreview };
+  }
+  function releaseAttachmentPreview(file) {
+    const preview = videoPreviewFiles.get(file);
+    if (preview) { optimisticVideoPreviews.delete(preview); videoPreviewFiles.delete(file); }
+    if (typeof releasePreview === 'function') releasePreview(file);
+  }
+  // waitingPair 由 50_live_sessions.js 提供；在此补齐视频标识、体积与缓存预览，避免改动共享渲染分片。
+  function waitingPairWithAttachments(text, batch = []) {
+    // 部分手机视频的 MIME 为空；共享 waitingPair 会读取 type.startsWith，先为它补安全字符串。
+    const pairBatch = batch.map(file => typeof file?.type === 'string' ? file : { name: file?.name || '附件', type: '' });
+    const pair = typeof waitingPair === 'function' ? waitingPair(text, pairBatch) : [];
+    if (pair[0] && Array.isArray(pair[0].attachments)) {
+      pair[0].attachments = batch.map((file, idx) => attachmentMetadata(file, pair[0].attachments[idx]?.preview || ''));
+    }
+    return pair;
+  }
+  function attachmentRequestBody(payload, batch = []) {
+    if (!batch.length) return JSON.stringify(payload);
+    if (typeof FormData === 'undefined') throw new Error('当前浏览器不支持附件上传');
+    const body = new FormData();
+    body.append('payload', JSON.stringify(payload));
+    for (const file of batch) body.append('files', file, file.name || 'attachment');
+    return body;
+  }
+  function setAttachmentUploadStatus(active, batch = []) {
+    const send = $('sendBtn');
+    if (active) {
+      const total = batch.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+      attachmentUploadLabel = `正在上传 ${batch.length} 个附件（${formatComposerAttachmentSize(total)}），请稍候…`;
+      attachmentUploadInFlight = true;
+      if (send) {
+        if (send.dataset.attachmentUploadBusy !== '1') send.dataset.attachmentUploadWasDisabled = send.disabled ? '1' : '0';
+        send.dataset.attachmentUploadBusy = '1';
+        send.disabled = true;
+        send.classList.add('is-uploading');
+        send.setAttribute('aria-busy', 'true');
+        send.title = attachmentUploadLabel;
+        send.setAttribute('aria-label', attachmentUploadLabel);
+      }
+      showToast(attachmentUploadLabel, 600000);
+      return;
+    }
+    attachmentUploadInFlight = false;
+    if (send?.dataset?.attachmentUploadBusy === '1') {
+      delete send.dataset.attachmentUploadBusy;
+      send.disabled = send.dataset.attachmentUploadWasDisabled === '1';
+      delete send.dataset.attachmentUploadWasDisabled;
+      send.classList.remove('is-uploading');
+      send.removeAttribute('aria-busy');
+    }
+    const toast = $('uxToast');
+    if (toast && attachmentUploadLabel && toast.textContent === attachmentUploadLabel) toast.hidden = true;
+    attachmentUploadLabel = '';
+  }
+  // 20_messages_modes.js 对非图片附件只渲染文件名；仅在本地的 tmp/发送中气泡里补视频缩略与体积。
+  function enhanceOptimisticVideoAttachments(root) {
+    if (!root?.querySelectorAll || !optimisticVideoPreviews.size) return;
+    const usedPreviews = new Set([...root.querySelectorAll('.file-chip[data-tailai-video-preview]')].map(chip => chip.dataset.tailaiVideoPreview));
+    for (const chip of root.querySelectorAll('.file-chip')) {
+      if (chip.dataset.tailaiVideoPreview) continue;
+      const messageId = chip.closest('[data-msg-id]')?.dataset.msgId || '';
+      const steerSending = chip.closest('.turn-steer-user')?.dataset.steerStatus === 'sending';
+      if (!String(messageId).startsWith('tmp') && !steerSending) continue;
+      const meta = [...optimisticVideoPreviews.values()].find(item => item.name === chip.textContent.trim() && !usedPreviews.has(item.preview));
+      if (!meta) continue;
+      usedPreviews.add(meta.preview);
+      const video = document.createElement('video');
+      video.src = meta.preview; video.muted = true; video.playsInline = true; video.preload = 'metadata';
+      video.className = 'tailai-optimistic-video'; video.setAttribute('aria-hidden', 'true');
+      const info = document.createElement('span'); info.className = 'tailai-video-meta';
+      const name = document.createElement('span'); name.className = 'tailai-video-name'; name.textContent = meta.name; name.title = meta.name;
+      const size = document.createElement('span'); size.className = 'tailai-video-size'; size.textContent = `视频 · ${formatComposerAttachmentSize(meta.size)}`;
+      info.append(name, size); chip.replaceChildren(video, info);
+      chip.classList.add('tailai-video-attachment'); chip.title = meta.name;
+      chip.dataset.tailaiVideoPreview = meta.preview;
+    }
+  }
   function renderFiles() {
     syncComposerActions();
     const box = $('attachmentList');
     box.replaceChildren();
     files.forEach((f, idx) => {
       const btn = document.createElement('button');
-      btn.type = 'button'; btn.className = 'soft-btn';
-      btn.textContent = `${f.name} ×`; btn.title = `移除 ${f.name}`;
-      if(f.type.startsWith('image/')) {const img=new Image();img.src=previewUrl(f);img.className='file-preview';btn.prepend(img);}
-      btn.onclick = () => { if (!sending) { releasePreview(f);encodedFiles.delete(f);files = files.filter(x => x !== f); renderFiles(); } };
+      btn.type = 'button'; btn.className = 'soft-btn attachment-file';
+      btn.title = `移除 ${f.name} · ${formatComposerAttachmentSize(f.size)}`;
+      btn.setAttribute('aria-label', `移除附件 ${f.name}`);
+      const isVideo = isComposerVideoAttachment(f), isImage = !isVideo && isImageAttachment(f);
+      if (isImage || isVideo) {
+        const thumbWrap = document.createElement('span'); thumbWrap.className = 'attachment-thumb';
+        if (isImage) {
+          const img = new Image(); img.src = previewUrl(f); img.className = 'file-preview'; img.alt = ''; thumbWrap.append(img);
+        } else {
+          const video = document.createElement('video');
+          video.src = previewUrl(f); video.className = 'file-preview attachment-video-preview';
+          video.muted = true; video.playsInline = true; video.preload = 'metadata'; video.setAttribute('aria-hidden', 'true');
+          const badge = document.createElement('span'); badge.className = 'attachment-video-badge'; badge.textContent = '▶ 视频';
+          thumbWrap.append(video, badge);
+        }
+        btn.append(thumbWrap);
+      } else {
+        const icon = document.createElement('span'); icon.className = 'attachment-file-icon'; icon.textContent = '📎'; icon.setAttribute('aria-hidden', 'true'); btn.append(icon);
+      }
+      const info = document.createElement('span'); info.className = 'attachment-info';
+      const name = document.createElement('span'); name.className = 'attachment-name'; name.textContent = f.name; name.title = f.name;
+      const size = document.createElement('span'); size.className = 'attachment-size'; size.textContent = formatComposerAttachmentSize(f.size);
+      info.append(name, size);
+      const remove = document.createElement('span'); remove.className = 'attachment-remove'; remove.textContent = '×'; remove.setAttribute('aria-hidden', 'true');
+      btn.append(info, remove);
+      btn.onclick = () => { if (!sending) { releaseAttachmentPreview(f); encodedFiles.delete(f); files = files.filter(x => x !== f); renderFiles(); } };
       box.append(btn);
       // 图片附件追加「标注」入口：保存后原位替换文件，不打乱队列顺序。
-      if(f.type.startsWith('image/') && typeof window!=='undefined' && window.TailAIComposerEnhancements?.openImageAnnotator){
+      if(isImageAttachment(f) && typeof window!=='undefined' && window.TailAIComposerEnhancements?.openImageAnnotator){
         const mark=document.createElement('button');
         mark.type='button';mark.className='soft-btn';mark.textContent='标注';
         mark.title='打开图片原位圈画标注';mark.setAttribute('data-annotate-file',String(idx));
@@ -46,7 +182,7 @@
       const pos=files.indexOf(old);
       if(pos<0 || !nextFile) return;
       files[pos]=nextFile;
-      if(typeof releasePreview==='function') releasePreview(old);
+      if(typeof releasePreview==='function') releaseAttachmentPreview(old);
       encodedFiles.delete(old);
       renderFiles();
       showToast('图片标注已应用');
@@ -103,7 +239,7 @@
     if(!hasComposerDraft()) return showToast('暂无内容可暂存');
     enh.stashDraft({ scopeKey: stashScopeKey(), text: ta.value, quotes: cloneQuotes(state.quotes), files: files.slice() });
     ta.value='';ta.style.height='auto';
-    for(const f of files){ if(typeof releasePreview==='function') releasePreview(f); encodedFiles.delete(f); }
+    for(const f of files){ releaseAttachmentPreview(f); encodedFiles.delete(f); }
     files=[];state.quotes=[];
     storeDraft();renderFiles();renderQuoteTray();syncComposerActions();
     showToast('草稿已暂存，可点「草稿栈」恢复');
@@ -120,7 +256,7 @@
       getCurrentDraft: ()=> (ta?.value || ''),
       onRestore: entry => {
         if(!entry) return;
-        for(const f of files){ if(typeof releasePreview==='function') releasePreview(f); encodedFiles.delete(f); }
+        for(const f of files){ releaseAttachmentPreview(f); encodedFiles.delete(f); }
         files=Array.isArray(entry.files)?entry.files.slice():[];
         state.quotes=Array.isArray(entry.quotes)?cloneQuotes(entry.quotes):[];
         if(ta){ ta.value=typeof entry.text==='string'?entry.text:''; ta.style.height='auto'; }
@@ -134,10 +270,9 @@
     if (sending) return;
     if (state.activePcSessionId && state.pcTargetMode === 'B') return showToast('本机模式 B 暂不支持附带文件，请切回模式 A 转云端发送或先移除附件');
     const next = files.concat(Array.from(added));
-    if (next.length > 8 || next.reduce((n, f) => n + f.size, 0) > 8 * 1024 * 1024) return showToast('每条消息最多 8 个附件，合计不超过 8 MiB');
+    if (next.length > COMPOSER_ATTACHMENT_MAX_COUNT || next.reduce((n, f) => n + f.size, 0) > COMPOSER_ATTACHMENT_MAX_BYTES) return showToast(`每条消息最多 ${COMPOSER_ATTACHMENT_MAX_COUNT} 个附件，合计不超过 ${COMPOSER_ATTACHMENT_MAX_LABEL}`);
     files = next; renderFiles();
-    // 添加后立即在后台预编码，发送时直接复用同一份结果，避免首帧等待 Base64 转换。
-    for (const f of next) void getEncodedFile(f);
+    // 不在选文件时预编码 Base64：大视频直接以原始 File 进入 FormData，避免手机内存峰值。
   }
   function encodeFile(file) {
     return new Promise((resolve, reject) => {
@@ -346,6 +481,9 @@
     }
     return title.length > 32 ? title.slice(0, 31).trimEnd() + '…' : title;
   }
+  function isCompactMobileComposer() {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 640px)').matches;
+  }
   function runningAction(thread=state.activePcSessionId?null:state.activeThread){
     if(!state.turnControls || !thread?.active_turn_id) return 'queue';
     if(thread.running_input_mode==='steer' || thread.supports_steer) return 'steer';
@@ -358,25 +496,73 @@
     const path = '/api/threads/' + encodeURIComponent(threadId);
     if (typeof evictDetailCache === 'function') evictDetailCache(path);
     else if (typeof detailCache !== 'undefined' && detailCache && typeof detailCache.delete === 'function') detailCache.delete(path);
-    const row = state.threads.find(item => item.id === threadId);
+    const row = state.threads.find(item => String(item.id) === String(threadId));
     if (row) {
       row.running = true;
-      row.message_count = Math.max(Number(row.message_count || 0), state.messages.length);
+      if (!state.activePcSessionId && String(state.activeThreadId) === String(threadId)) {
+        row.message_count = Math.max(Number(row.message_count || 0), state.messages.length);
+      }
       row.updated_at = Math.floor(Date.now() / 1000);
     }
   }
+  function interactiveBranchView() {
+    return typeof window !== 'undefined' ? window.TailAIBranchView || null : null;
+  }
+  function isInteractiveBranchThread(threadId) {
+    const api = interactiveBranchView();
+    return Boolean(threadId && api && String(api.getOpenThreadId?.() || '') === String(threadId));
+  }
+  function interactiveQuestionThread(threadId) {
+    if (isInteractiveBranchThread(threadId)) return interactiveBranchView()?.getThread?.(threadId) || null;
+    if (!state.activePcSessionId && String(state.activeThreadId) === String(threadId)) return state.activeThread;
+    return state.threads.find(item => String(item.id) === String(threadId)) || null;
+  }
+  function questionRefreshResult(thread, pendingId) {
+    const pending = thread?.pending_question || null;
+    const same = pending && String(pending.id ?? pending.question_id ?? '') === String(pendingId ?? '');
+    return {thread, pending, expired: pendingId != null && String(pendingId) !== '' ? !same : !pending};
+  }
+  async function refreshInteractiveQuestionThread(threadId, pendingId) {
+    if (isInteractiveBranchThread(threadId)) return interactiveBranchView().refresh(threadId, pendingId);
+    const path = '/api/threads/' + encodeURIComponent(threadId);
+    if (typeof evictDetailCache === 'function') evictDetailCache(path);
+    else if (typeof detailCache !== 'undefined' && detailCache && typeof detailCache.delete === 'function') detailCache.delete(path);
+    const data = await apiFetch(path, {silent: true});
+    const thread = data.thread || {id: threadId};
+    let refreshedThread = thread;
+    if (!state.activePcSessionId && String(state.activeThreadId) === String(threadId)) {
+      refreshedThread = state.activeThread = mergeThreadKeepingTurnControl(state.activeThread || {}, thread);
+      state.messages = mergeLiveMessages(data.messages || [], state.messages, true);
+      const row = state.threads.find(item => String(item.id) === String(threadId));
+      if (row) Object.assign(row, mergeThreadKeepingTurnControl(row, refreshedThread));
+      renderStream();
+      syncComposerActions();
+    } else {
+      const row = state.threads.find(item => String(item.id) === String(threadId));
+      if (row) {
+        Object.assign(row, mergeThreadKeepingTurnControl(row, thread));
+        refreshedThread = row;
+      }
+    }
+    renderThreads(new Set([threadId]));
+    return questionRefreshResult(refreshedThread, pendingId);
+  }
   // 回答提交成功后恢复新回复的自动跟随；用户已切走时不触碰当前视图。
   function followQuestionAnswer(threadId) {
+    if (isInteractiveBranchThread(threadId)) {
+      interactiveBranchView().scrollToBottom?.(threadId);
+      return;
+    }
     if (state.activePcSessionId || state.activeThreadId !== threadId) return;
     follow = true;
     if (typeof scrollBottom === 'function') scrollBottom(true);
   }
   const runningInputCopy={
-    steer:{label:'追加到当前轮',hint:'Enter 追加到当前轮 · Tab 排队发送',placeholder:'补充或修正指令…（Enter 追加到当前轮）'},
-    interrupt:{label:'打断并续聊',hint:'Enter 打断当前轮并续聊 · Tab 排队发送',placeholder:'输入新指令打断并继续…（Enter 打断并续聊）'},
-    queue:{label:'排队发送',hint:'当前对话暂不支持同轮追加，将排队发送',placeholder:'补充或修正指令…（Enter 排队发送）'}
+    steer:{label:'追加到当前轮',hint:'Enter 追加到当前轮 · Tab 排队发送',mobileHint:'运行中 · 点发送追加到当前轮',placeholder:'补充或修正指令…（Enter 追加到当前轮）'},
+    interrupt:{label:'打断并续聊',hint:'Enter 打断当前轮并续聊 · Tab 排队发送',mobileHint:'运行中 · 点发送打断并续聊',placeholder:'输入新指令打断并继续…（Enter 打断并续聊）'},
+    queue:{label:'排队发送',hint:'当前对话暂不支持同轮追加，将排队发送',mobileHint:'当前对话暂不支持同轮追加，将排队发送',placeholder:'补充或修正指令…（Enter 排队发送）'}
   };
-  // 选择栏回调只注册一次；模块缺失或尚未切到云端会话时保持静默降级。
+  // 选择栏回调只注册一次；所有后续动作先按 threadId 分流到主线、侧边分支或后台线程。
   function syncInteractiveQuestionDock() {
     const iq = typeof window !== 'undefined' ? window.TailAIInteractiveQuestions : null;
     if (!iq || typeof iq.configure !== 'function' || typeof iq.sync !== 'function') return;
@@ -386,7 +572,9 @@
       if (typeof evictDetailCache === 'function') evictDetailCache(path);
       else if (typeof detailCache !== 'undefined' && detailCache && typeof detailCache.delete === 'function') detailCache.delete(path);
       const cleared = questionStateFromThread({awaiting_input: false, pending_question: null});
-      if (state.activeThread && String(state.activeThread.id) === String(threadId)) Object.assign(state.activeThread, cleared);
+      if (!state.activePcSessionId && state.activeThread && String(state.activeThread.id) === String(threadId)) Object.assign(state.activeThread, cleared);
+      if (state.branch?.thread && String(state.branch.thread.id) === String(threadId)) Object.assign(state.branch.thread, cleared);
+      if (isInteractiveBranchThread(threadId)) interactiveBranchView().syncThread?.(threadId, cleared);
       const row = state.threads.find(item => String(item.id) === String(threadId));
       if (row) Object.assign(row, cleared);
     }
@@ -399,18 +587,25 @@
           // 请求尚未返回也立即失效，防止提交后切走再点回读到旧问题快照。
           invalidateThreadDetailAfterSend(threadId);
           const res = await apiFetch('/api/threads/' + encodeURIComponent(threadId) + '/question-response', {method: 'POST', body: JSON.stringify(payload)});
+          const branchTarget = isInteractiveBranchThread(threadId);
+          const mainTarget = !state.activePcSessionId && String(state.activeThreadId) === String(threadId);
           clearQuestionState(threadId);
           if (res.mode === 'followup' && res.started) {
             // 现有后端 started 为布尔值；兼容携带 started.thread 的扩展响应。
             const started = typeof res.started === 'object' ? res.started : null;
-            const nextThread = (started && started.thread) || res.thread || (state.activeThread && String(state.activeThread.id) === String(threadId)
-              ? {...state.activeThread, id: threadId, running: true} : {id: threadId, running: true});
+            const current = interactiveQuestionThread(threadId);
+            const sourceThread = (started && started.thread) || res.thread || current || {id: threadId};
+            const nextThread = !started && sourceThread === current
+              ? {...sourceThread, id: threadId, running: true}
+              : (branchTarget && String(sourceThread.id) !== String(threadId) ? {...sourceThread, id: threadId} : sourceThread);
             applyQueueThread(nextThread);
-            if (started) mergeTurn(started);
-            connectThreadWs(threadId);
+            if (started && (branchTarget || mainTarget)) mergeTurn({...started, thread: nextThread});
+            if (branchTarget) interactiveBranchView().reconnect?.(threadId);
+            else if (mainTarget) connectThreadWs(threadId);
+            renderThreads(new Set([threadId]));
           } else {
             renderThreads(new Set([threadId]));
-            syncComposerActions();
+            if (mainTarget) syncComposerActions();
             showToast(res.summary || '已提交回答，继续执行中…', 2600);
           }
           followQuestionAnswer(threadId);
@@ -419,12 +614,14 @@
           // 与提交保持一致：请求前淘汰旧快照，返回后恢复自动跟随，切走后不触碰当前视图。
           invalidateThreadDetailAfterSend(threadId);
           const res = await apiFetch('/api/threads/' + encodeURIComponent(threadId) + '/question-response', {method: 'POST', body: JSON.stringify({...payload, action: 'skip'})});
+          const mainTarget = !state.activePcSessionId && String(state.activeThreadId) === String(threadId);
           clearQuestionState(threadId);
           renderThreads(new Set([threadId]));
-          syncComposerActions();
+          if (mainTarget) syncComposerActions();
           showToast(res.summary || '已跳过提问', 2400);
           followQuestionAnswer(threadId);
         },
+        onExpired: (threadId, pendingId) => refreshInteractiveQuestionThread(threadId, pendingId),
       });
       interactiveQuestionDockConfigured = true;
     }
@@ -449,22 +646,6 @@
     if (typeof document === 'undefined') return;
     const island = document.querySelector('.composer-island');
     island?.classList.add('is-pi-composer-island');
-    const chip = document.getElementById('contextChipBtn');
-    const ring = chip?.querySelector('svg.ctx-ring');
-    if (ring) {
-      ring.classList.add('ctx-ring-svg');
-      ring.setAttribute('aria-hidden', 'true');
-      const circles = ring.querySelectorAll('circle');
-      circles[0]?.classList.add('ctx-ring-track');
-      const fill = circles[1] || ring.querySelector('#ctxRingArc');
-      fill?.classList.add('ctx-ring-fill');
-      if (fill) {
-        if (!fill.id) fill.id = 'ctxRingArc';
-        fill.setAttribute('pathLength', '100');
-        fill.setAttribute('stroke-dasharray', '100');
-        if (!fill.hasAttribute('stroke-dashoffset')) fill.setAttribute('stroke-dashoffset', '100');
-      }
-    }
     if (document.getElementById('tailai-pi-composer-style')) return;
     const style = document.createElement('style');
     style.id = 'tailai-pi-composer-style';
@@ -473,15 +654,24 @@
       '.is-pi-composer-island .composer-textarea{min-height:34px;padding:2px 2px 4px;line-height:1.35}',
       '.is-pi-composer-island .composer-textarea:placeholder-shown{min-height:36px}',
       '.is-pi-composer-island .composer-bar{min-height:32px}',
-      '.is-pi-composer-island .ctx-ring-svg{width:14px;height:14px;flex:none;overflow:visible}',
-      '.is-pi-composer-island .ctx-ring-track{stroke:currentColor;opacity:.18}',
-      '.is-pi-composer-island .ctx-ring-fill{stroke:currentColor;stroke-linecap:round;transition:stroke-dashoffset .25s ease,stroke .18s ease}',
       '.is-pi-composer-island #contextChipBtn{gap:4px;padding-inline:6px}',
-      '.is-pi-composer-island #contextChipBtn.is-ctx-warn .ctx-ring-fill{stroke:var(--warn,#d48216)}',
-      '.is-pi-composer-island #contextChipBtn.is-ctx-danger .ctx-ring-fill{stroke:var(--err,#d94862)}',
-      '.is-pi-composer-island #contextChipBtn:has(.is-ctx-critical) .ctx-ring-fill{stroke:#fff}',
-      '@media(max-width:420px){.is-pi-composer-island .ctx-extra{display:none}.is-pi-composer-island #contextChipBtn{font-size:10.5px}}',
-      '@media(prefers-reduced-motion:reduce){.is-pi-composer-island .ctx-ring-fill{transition:none}}'
+      '#attachmentList .attachment-file{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:min(100%,280px);padding:4px 7px;white-space:normal;text-overflow:clip;text-align:left}',
+      '#attachmentList .attachment-thumb{position:relative;display:inline-flex;flex:none;min-width:0}',
+      '#attachmentList .attachment-info{display:flex;flex-direction:column;align-items:flex-start;min-width:0;line-height:1.25}',
+      '#attachmentList .attachment-name{display:block;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#attachmentList .attachment-size{color:var(--ink-3);font-size:10px}',
+      '#attachmentList .attachment-remove{flex:none;margin-left:2px;color:var(--ink-3);font-size:15px}',
+      '#attachmentList .attachment-file-icon{flex:none;font-size:13px}',
+      '#attachmentList .attachment-video-preview{width:48px;height:36px;background:#000}',
+      '#attachmentList .attachment-video-badge{position:absolute;left:2px;bottom:2px;padding:0 3px;border-radius:3px;background:rgba(0,0,0,.72);color:#fff;font-size:8px;line-height:13px;pointer-events:none}',
+      '#sendBtn.is-uploading{opacity:.65;cursor:progress}',
+      '#chatStream .file-chip.tailai-video-attachment{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-width:0}',
+      '#chatStream .tailai-optimistic-video{width:72px;height:44px;flex:none;object-fit:cover;border-radius:6px;background:#000}',
+      '#chatStream .tailai-video-meta{display:flex;flex-direction:column;min-width:0;line-height:1.3}',
+      '#chatStream .tailai-video-name{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#chatStream .tailai-video-size{color:var(--ink-3);font-size:10px}',
+      '@media(max-width:420px){#attachmentList .attachment-file{max-width:100%}#attachmentList .attachment-name{max-width:150px}#chatStream .tailai-video-name{max-width:130px}}',
+      '@media(max-width:420px){.is-pi-composer-island .ctx-extra{display:none}.is-pi-composer-island #contextChipBtn{font-size:10.5px}}'
     ].join('\n');
     document.head.appendChild(style);
   }
@@ -496,20 +686,25 @@
     const pendingCloudIdle=!running && !pcCloudMode && !state.activePcSessionId && Boolean(state.activeThreadId && state.activeThread && (state.activeThread.awaiting_input || state.activeThread.pending_question || state.activeThread.inbox_manual || state.activeThread.inbox_kind==='needs_confirm'));
     const sendNextMode=pendingCloudIdle?readSendNextMode():'off';
     const send=$('sendBtn'), queue=$('queueBtn'), stop=$('stopBtn'), input=$('promptInput'), hint=$('turnHint');
+    const runningRow=$('composerRunningRow'), mobileQueue=$('queueBtnMobile');
+    const uploadBusy=attachmentUploadInFlight || send?.dataset?.attachmentUploadBusy==='1';
     const action=runningAction(), copy=runningInputCopy[action], label=pcCloudMode?'转至云端发送':copy.label;
     if(stop) stop.hidden=!running;
     if(queue) queue.hidden=!running || !draft || pcCloudMode;
+    const canQueueSecondary=running && draft && !pcCloudMode && !awaiting && action!=='queue';
+    if(mobileQueue) mobileQueue.hidden=!canQueueSecondary || uploadBusy;
     if(hint){hint.hidden=!running&&!awaiting;hint.textContent=awaiting?(running
       ?'待回答 · 请在上方选择栏作答并点击「提交并继续」，提交后原轮自动继续'
       :'待回答 · 请在上方选择栏选择或填写自定义回复，提交后自动继续')
-      :pcCloudMode?'本机正在运行 · 发送消息或点「立即转云端继续 (A)」将直接接管到云端':!state.turnControls?'运行中发送需要服务升级，草稿会保留':copy.hint;}
+      :pcCloudMode?'本机正在运行 · 发送消息或点「立即转云端继续 (A)」将直接接管到云端':!state.turnControls?'运行中发送需要服务升级，草稿会保留':(running && isCompactMobileComposer()?(copy.mobileHint || copy.hint):copy.hint);}
+    if(runningRow) runningRow.hidden=Boolean((!hint || hint.hidden) && (!mobileQueue || mobileQueue.hidden));
     if(send){
-      send.hidden=running && !draft;
+      send.hidden=running && (!draft || awaiting);
       send.classList?.toggle('is-queue',running && !pcCloudMode && action==='queue');
       send.classList?.toggle('is-interrupt',running && !pcCloudMode && action==='interrupt');
       // 空闲态云端待处理会话按 Send & Next 模式提示快捷键；其余场景保持原样。
-      send.title=running?label+' (Enter)':sendNextMode==='enter'?'发送并切至下一条 (Enter)':sendNextMode==='ctrl_enter'?'发送消息 (Enter · Ctrl+Enter 切下一条)':'发送消息 (Enter)';
-      send.setAttribute?.('aria-label',running?label:'发送');
+      send.title=attachmentUploadInFlight?attachmentUploadLabel:running?label+' (Enter)':sendNextMode==='enter'?'发送并切至下一条 (Enter)':sendNextMode==='ctrl_enter'?'发送消息 (Enter · Ctrl+Enter 切下一条)':'发送消息 (Enter)';
+      send.setAttribute?.('aria-label',attachmentUploadInFlight?attachmentUploadLabel:running?label:'发送');
     }
     const icon=$('sendBtnIcon'); if(icon && icon.innerHTML!==ICONS.arrowUp) icon.innerHTML=ICONS.arrowUp;
     if(input) input.placeholder=running?(pcCloudMode?'输入补充指令并直接转云端继续…（Enter 发送）':copy.placeholder):state.activePcSession ?
@@ -534,8 +729,29 @@
     }).join('');
   }
 
+  // 跨槽快照保留运行轮控制态：applyThreadQuestionState 在无提问字段时会再次展开 update，此处兜底保留。
+  if (typeof mergeThreadKeepingTurnControl === 'function') {
+    const mergeTurnControlBase = mergeThreadKeepingTurnControl;
+    mergeThreadKeepingTurnControl = function(prev, update) {
+      const keepTurnControl = prev && update && update.running && !update.compacting
+        && prev.active_turn_id != null && update.active_turn_id == null;
+      const merged = mergeTurnControlBase(prev, update);
+      if (keepTurnControl) Object.assign(merged, {
+        active_turn_id: prev.active_turn_id,
+        running_input_mode: prev.running_input_mode,
+        supports_steer: Boolean(prev.supports_steer),
+        supports_interrupt: Boolean(prev.supports_interrupt),
+      });
+      return merged;
+    };
+  }
   function applyQueueThread(thread){
     if(!thread) return;
+    if(isInteractiveBranchThread(thread.id)){
+      interactiveBranchView().syncThread?.(thread.id,thread);
+      renderThreads(new Set([thread.id]));
+      return;
+    }
     const index=state.threads.findIndex(item=>item.id===thread.id);
     const previous=index>=0?state.threads[index]:(thread.id===state.activeThreadId?state.activeThread:null);
     // 精简快照未下发的接力字段沿用本地状态，显式 null/false 仍按新值清除。
@@ -547,8 +763,10 @@
     }
     const next=previous?merge(previous,incoming):incoming;
     if(index<0) state.threads.unshift(next); else state.threads[index]=next;
-    if(thread.id===state.activeThreadId) state.activeThread=next;
-    renderThreads(new Set([thread.id])); renderQueueTray(); syncComposerActions();
+    const mainTarget=!state.activePcSessionId&&thread.id===state.activeThreadId;
+    if(mainTarget) state.activeThread=next;
+    renderThreads(new Set([thread.id]));
+    if(mainTarget){renderQueueTray();syncComposerActions();}
   }
   function settlePreviousTurn(messages,result){
     if(!result.assistant_message) return;
@@ -559,6 +777,7 @@
     }
   }
   function mergeTurn(result,force=true){
+    if(isInteractiveBranchThread(result?.thread?.id)){interactiveBranchView().mergeTurn?.(result.thread.id,result);return;}
     settlePreviousTurn(state.messages,result);
     for(const message of [result.user_message,result.assistant_message]){
       if(!message) continue;
@@ -880,7 +1099,7 @@
         "help clear new login logout doctor status add-dir agents multitask branch btw compact config context cost init mcp memory model model:lite model:reasoning agent-mode model:image-gen model:video-gen permissions plan goal upgrade bashes terminal-setup todos statusline security-review theme export feedback fork resume rewind sandbox stats ide plugin plugin-validate reload-plugins skills insights simplify code-review verify copy debug"
     ],
     "agy": [
-        "AGY 1.5.20",
+        "Antigravity 1.5.20",
         "agents artifact btw changelog clear config context copy credits dictate diff effort exit feedback fork help hooks keybindings logout mcp model open permissions plugin projects rename resume rewind search skills statusline tasks thinking title usage"
     ],
     "pi": ["Pi Coding Agent", "login logout settings model new resume"],
@@ -1558,7 +1777,7 @@
     const query=token.query.toLowerCase();
     const agentChoices=rows=>rows.flatMap(row=>{
       if(!isNativeCli(row) || !row.installed || !row.logged_in)return [];
-      const title=({codex:'Codex',claude:'Claude Code',agy:'AGY (Gemini)',droid:'Factory Droid'})[row.id]||row.name;
+      const title=({codex:'Codex',claude:'Claude Code',agy:'Antigravity',droid:'Factory Droid'})[row.id]||row.name;
       if(![row.id,row.name,title,...(row.aliases||[])].join(' ').toLowerCase().includes(query))return [];
       const name='@sub:'+row.id;
       return [[name,'🤖 '+title+' Harness',name+' ']];
@@ -1715,8 +1934,13 @@
     }
     async function readQuota(){
       try {
-        const res=await apiFetch('/api/usage/summary?days=7');
-        const q=(res.quotas||[]).find(item=>item.engine===engine), parts=[];
+        // 只读缓存：优先复用现有用量快照；缺失时也只取 quotas_only 轻快照，绝不触发上游强刷。
+        let q=(state.usageCache?.quotas||[]).find(item=>item.engine===engine);
+        if(!q){
+          const res=await apiFetch('/api/usage/summary?quotas_only=1',{silent:true});
+          q=(res.quotas||[]).find(item=>item.engine===engine);
+        }
+        const parts=[];
         const intlFree=isWorkbuddyIntlFree(engine,q);
         if(intlFree && q?.quota_known===false && !(q?.windows||[]).length) parts.push('限额未知 / 待刷新');
         else if(q?.credits_total!=null && !intlFree) {
@@ -1853,7 +2077,7 @@
     // 已有空闲会话且长连接仍处于 OPEN 态时，发送全程复用该连接。
     const reuseOpenThreadWs = !mode && !state.activePcSessionId && target !== 'new' && Boolean(state.threadWs && state.threadWs.readyState === 1);
     if(mode && !state.turnControls){showToast('服务升级后可在运行中发送，草稿已保留');return false;}
-    const origin=draftKey(), epoch=navigation, pair=mode?[]:waitingPair(text,batch);
+    const origin=draftKey(), epoch=navigation, pair=mode?[]:waitingPairWithAttachments(text,batch);
     const pcWasRunning = Boolean(state.activePcSessionId && (state.activePcSession?.running || state.messages.some((m) => m.status === 'streaming')));
     const pcActiveTurnId = state.activePcSession?.active_turn_id;
     // 模式 B 不发送附件，存在待发文件时直接阻止并保留草稿，绝不静默吞掉附件。
@@ -1866,7 +2090,9 @@
     // 普通发送、steer 与 queue 都在乐观上屏前同步失效旧详情。
     invalidateThreadDetailAfterSend(targetId);
     if(!mode){if(state.activePcSessionId) closePcSessionWs();else if (!reuseOpenThreadWs) connectThreadWs(null);
-      state.messages.push(...pair);renderStream();scrollBottom(true);}
+      state.messages.push(...pair);
+      renderStream(); scrollBottom(true);
+    }
     // 通过全部前置校验后立即让出隧道带宽，远端偏好同步延后到发送收尾。
     if (typeof stopIdleDetail === 'function') stopIdleDetail();
     if (prefsSaveTimer) { clearTimeout(prefsSaveTimer); prefsSaveTimer = null; }
@@ -1900,14 +2126,14 @@
       optimisticThread = state.activeThread;
       prevQueuedTurns = Array.isArray(optimisticThread.queued_turns) ? optimisticThread.queued_turns.slice() : undefined;
       prevQueuedCount = optimisticThread.queued_count;
-      optimisticThread.queued_turns = [...(prevQueuedTurns || []), { id: 'tmpq_' + Date.now(), text, attachments: batch.map(f => ({ name: f.name })), optimistic: true }];
+      optimisticThread.queued_turns = [...(prevQueuedTurns || []), { id: 'tmpq_' + Date.now(), text, attachments: batch.map(f => attachmentMetadata(f)), optimistic: true }];
       optimisticThread.queued_count = optimisticThread.queued_turns.length;
       renderQueueTray(); syncComposerActions();
     }
     if (!state.activePcSessionId && mode === 'steer' && turnId != null) {
       steerTargetMsg = state.messages.find(x => x.id === turnId);
       if (steerTargetMsg) {
-        steerTargetMsg.instructions = [...(steerTargetMsg.instructions || []), { id: requestId, text, status: 'sending', created_at: Date.now() / 1000, attachments: batch.map(f => ({ name: f.name, is_image: Boolean(f.type && f.type.startsWith('image/')), preview: (f.type && f.type.startsWith('image/')) ? previewUrl(f) : '' })), optimistic: true }];
+        steerTargetMsg.instructions = [...(steerTargetMsg.instructions || []), { id: requestId, text, status: 'sending', created_at: Date.now() / 1000, attachments: batch.map(f => attachmentMetadata(f)), optimistic: true }];
         if (cards.has(steerTargetMsg.id)) cards.get(steerTargetMsg.id).sig = null;
         renderStream(); scrollBottom(true);
       }
@@ -1924,6 +2150,7 @@
     try {
       if(mode==='steer') showToast('等待接收');
       if(mode==='interrupt') showToast('正在打断当前轮并续聊…');
+      if (batch.length) setAttachmentUploadStatus(true, batch);
       if (state.activePcSessionId && state.activePcSession) {
         const pcsid = state.activePcSessionId;
         const host = primaryPcHost();
@@ -1964,7 +2191,7 @@
         // Mode A Default: Seamless Cloud Handoff on Oracle
         const hoRes = await apiFetch(`/api/pc/sessions/${encodeURIComponent(pcsid)}/handoff`, {
           method: 'POST',
-          body: JSON.stringify({
+          body: attachmentRequestBody({
             text,
             takeover_running: true,
             engine: state.selectedEngine,
@@ -1972,13 +2199,10 @@
             effort: state.selectedEffort,
             exit_id: state.selectedExit,
             permission_mode: state.permissionMode, ...mainAccountOptions(), ...subagentOptions(),
-            workspace_dir: state.workspaceDir,
-            ...(batch.length ? {attachments: await Promise.all(batch.map(getEncodedFile))} : {})
-          })
+            workspace_dir: state.workspaceDir
+          }, batch)
         });
         accepted=true;
-        // 接力请求成功受理后释放本次手选附件的本地预览地址。
-        batch.forEach(releasePreview);
         let stopWarning = hoRes.stop_warning || '';
         if (pcWasRunning && !hoRes.handoff_handled_takeover) {
           try {
@@ -1997,13 +2221,14 @@
           stopWarning,
           notify: Boolean(stopWarning || pcWasRunning)
         });
+        batch.forEach(releaseAttachmentPreview);
         return true;
       }
 
       const res = await apiFetch(`/api/threads/${encodeURIComponent(target)}/${batch.length ? 'send-with-files' : 'send'}`, {
         method: 'POST',
         priority: 'high',
-        body: JSON.stringify({
+        body: attachmentRequestBody({
           text,
           ...(clientThreadId ? {client_thread_id: clientThreadId} : {}),
           ...(target==='new'?{subagent_override:getThreadSubagentOverride(clientThreadId || '__draft__')}:{}),
@@ -2017,13 +2242,12 @@
           ...(ref ? {thread_reference:{thread_id:ref.threadId,messages:ref.items.map(({id,version})=>({id,version}))}} : {}),
           ...(mode ? {mode} : {}),
           ...(mode==='steer'?{turn_id:turnId,request_id:requestId}:{}),
-          ...(mode==='interrupt'?{turn_id:turnId}:{}),
-          ...(batch.length ? {attachments: await Promise.all(batch.map(getEncodedFile))} : {})
-        })
+          ...(mode==='interrupt'?{turn_id:turnId}:{})
+        }, batch)
       });
       accepted=true;
       if(mode){
-        batch.forEach(releasePreview);
+        batch.forEach(releaseAttachmentPreview);
         if(mode==='steer'){
           const item=res.instruction;
           if(item){
@@ -2056,16 +2280,16 @@
         confirmThreadSubagentOverride(res.thread);
         const stillOnThisNewThread = (epoch === navigation) || state.activeThreadId === clientThreadId;
         if (!stillOnThisNewThread) {
-          batch.forEach(releasePreview); renderThreads(new Set([res.thread.id])); return true;
+          batch.forEach(releaseAttachmentPreview); renderThreads(new Set([res.thread.id])); return true;
         }
         state.activeThreadId = res.thread.id; state.activeThread = realThread;
         updateHistoryLocation(res.thread.id); bindPair(pair, res);
         connectThreadWs(res.thread.id);
-        batch.forEach(releasePreview);
+        batch.forEach(releaseAttachmentPreview);
         renderThreads(new Set([res.thread.id])); renderStream(); syncControlsUI(); scrollBottom(false);
         return true;
       }
-      if(epoch!==navigation){batch.forEach(releasePreview);return true;}
+      if(epoch!==navigation){batch.forEach(releaseAttachmentPreview);return true;}
       if(state.activeThreadId!==res.thread.id){state.compactEvents=[];state.compactionStatus=null;}
       state.activeThreadId=res.thread.id;updateHistoryLocation(res.thread.id);
       if(typeof migrateDraftSubagentOverride==='function')migrateDraftSubagentOverride(res.thread.id);
@@ -2073,7 +2297,7 @@
       state.threads=[state.activeThread,...state.threads.filter(thread=>thread.id!==res.thread.id)];
       bindPair(pair,res);
       if (!(reuseOpenThreadWs && state.threadWs && state.threadWs.readyState === 1 && res.thread.id === target)) connectThreadWs(res.thread.id);
-      batch.forEach(releasePreview);
+      batch.forEach(releaseAttachmentPreview);
       renderThreads(new Set([res.thread.id]));
       renderStream();
       syncControlsUI();
@@ -2095,7 +2319,7 @@
         try {
           const receipt=await apiFetch(`/api/threads/${encodeURIComponent(targetId)}/messages/${turnId}/instructions/${requestId}`,{silent:true});
           if(receipt.instruction){
-            batch.forEach(releasePreview);
+            batch.forEach(releaseAttachmentPreview);
             const status=applySteerInstructionReceipt(targetId,turnId,receipt.instruction,steerTargetMsg,true);
             if(origin===draftKey()){
               connectThreadWs(targetId);
@@ -2129,12 +2353,15 @@
         renderThreads(); syncControlsUI();
       }
       showToast('发送失败：'+(err.message || '请检查连接'));
-      if(origin!==draftKey()){const old=drafts.get(origin)||{};storeDraft(origin,[originalDraft,old.text].filter(Boolean).join('\n'),[...batch,...(old.attachments||[])],[...activeQuotes,...(old.quotes||[])]);return false;}
+      if(origin!==draftKey()){const old=drafts.get(origin)||{};batch.forEach(releaseAttachmentPreview);storeDraft(origin,[originalDraft,old.text].filter(Boolean).join('\n'),[...batch,...(old.attachments||[])],[...activeQuotes,...(old.quotes||[])]);return false;}
       state.messages=state.messages.filter(msg=>!pair.includes(msg));
       ta.value=[originalDraft,ta.value].filter(Boolean).join('\n');files=[...batch,...files];state.quotes=[...activeQuotes,...state.quotes];storeDraft();renderFiles();renderQuoteTray();renderStream();
       if(state.activeThreadId)connectThreadWs(state.activeThreadId);else if(state.activePcSessionId)connectPcSessionWs(state.activePcSessionId);
       return false;
     } finally {
+      // 无论后续绑定是否抛错，已受理上传都不在内存中继续持有本地大文件预览。
+      if(accepted) batch.forEach(releaseAttachmentPreview);
+      setAttachmentUploadStatus(false);
       pendingQuoteSlots=null;interruptingTurnId=null;sending=false;syncComposerActions();
       // 仅恢复发送前已保存偏好的远端同步，不读取发送期间切换到的其他会话模型。
       if (Object.keys(pendingRemotePrefs).length && !prefsSaveTimer) prefsSaveTimer = setTimeout(flushRemotePrefs, 320);
@@ -2150,6 +2377,16 @@
     });
   }
   // 首帧渲染后幂等补挂暂存控件，不依赖附件入队时机。
+  if(typeof document!=='undefined'){
+    const composerStream=$('chatStream');
+    if(composerStream){
+      enhanceOptimisticVideoAttachments(composerStream);
+      if(typeof MutationObserver==='function'){
+        const composerPreviewObserver=new MutationObserver(()=>enhanceOptimisticVideoAttachments(composerStream));
+        composerPreviewObserver.observe(composerStream,{childList:true,subtree:true});
+      }
+    }
+  }
   if(typeof window!=='undefined' && typeof requestAnimationFrame==='function'){
     requestAnimationFrame(()=>{try{syncComposerStashControls();}catch{/* 挂载失败不影响主流程 */}});
   }

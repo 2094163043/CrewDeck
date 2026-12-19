@@ -78,7 +78,7 @@ def work_db(tmp_path, monkeypatch):
     work.mkdir()
     with closing(HubDatabase(tmp_path / 'data' / 'hub.db')) as db:
         monkeypatch.setattr(harness, 'DB_PATH', db.db_path)
-        monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'cloud_sg')
+        monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
         yield str(work), db
 
 
@@ -87,7 +87,7 @@ def test_harness_queue_persists_progress_and_restarts_exec_budget(work_db, monke
     ws, db = work_db
     budget = '2' if outcome == 'acquire' else '.95'
     monkeypatch.setenv('TAILAI_SUBAGENT_LOCK_WAIT_SEC', budget)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'cloud_sg')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
     events, calls = [], []
     lock_root = snapshot.default_storage_root('subagent_locks', db, ws)
     owner_thread = db.create_thread(title='持锁对话')['id']
@@ -185,7 +185,7 @@ import sys
 from pathlib import Path
 from modules import cli_runners as cli, config, engine_accounts as ea
 
-config.resolve_effective_exit_id = lambda *args: 'cloud_sg'
+config.resolve_effective_exit_id = lambda *args: 'direct'
 cli.get_runner_user_env = lambda: (os.environ.copy(), None)
 cli.local_rules_text = lambda *args: ''
 ea.environment = lambda *args: None
@@ -464,7 +464,7 @@ def test_thread_socket_redirect_or_heartbeat_closes_readers(work_db, monkeypatch
             self.conn.close()
 
     monkeypatch.setattr(db, '_reader', Reader)
-    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': '100.64.0.0'}) as client:
+    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': '100.127.255.255'}) as client:
         with client.websocket_connect(f'/ws/threads/{tid}?page=1&slim=1') as ws:
             assert ws.receive_json()['type'] == 'snapshot'
             frame = ws.receive_json()

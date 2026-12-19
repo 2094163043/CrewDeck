@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
+
 import pytest
 from fastapi import FastAPI
 from starlette.testclient import TestClient
@@ -17,6 +20,16 @@ def client(tmp_path):
     workspace.mkdir()
     (workspace / "note.txt").write_text("你好，世界", encoding="utf-8")
     (workspace / "page.html").write_text("<h1>标题</h1>", encoding="utf-8")
+    # 本地空白图片夹具用于验证原图响应头，不依赖外部资源。
+    (workspace / "blank.png").write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        "+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    ))
+    blank_svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+    for name in ("blank.svg", "BLANK.SVG"):
+        (workspace / name).write_bytes(blank_svg)
+    for name in ("blank.svgz", "BLANK.SVGZ"):
+        (workspace / name).write_bytes(gzip.compress(blank_svg))
 
     tmp_home = tmp_path / "home"
     tmp_home.mkdir()
@@ -88,6 +101,54 @@ class TestSkills:
     def test_get_missing_returns_404(self, client):
         assert client.get("/api/skills/not-exist").status_code == 404
 
+    def test_unregistered_workspace_rejected_before_scan(self, client, tmp_path, monkeypatch):
+        """未登记工作区必须在进入扫描函数前被拒绝。"""
+        from unittest.mock import Mock
+        from modules import mcp_skills_hub as msh
+
+        other = tmp_path / "other"
+        other.mkdir()
+        list_scan = Mock(side_effect=AssertionError("未授权工作区不应进入列表扫描"))
+        detail_scan = Mock(side_effect=AssertionError("未授权工作区不应进入详情扫描"))
+        monkeypatch.setattr(msh, "list_skills", list_scan)
+        monkeypatch.setattr(msh, "get_skill_detail", detail_scan)
+
+        responses = [
+            client.get("/api/skills", params={"workspace_dir": str(other)}),
+            client.get("/api/skills/demo", params={"workspace_dir": str(other)}),
+        ]
+        assert all(resp.status_code == 400 for resp in responses)
+        assert all("允许列表" in resp.json()["detail"] for resp in responses)
+        list_scan.assert_not_called()
+        detail_scan.assert_not_called()
+
+    @pytest.mark.parametrize("workspace_kind", ["id", "path", "empty"])
+    def test_list_and_detail_workspace_authorization(
+        self, client, tmp_path, monkeypatch, workspace_kind,
+    ):
+        """登记 id、登记真实路径和空值分别保持授权与默认行为。"""
+        from unittest.mock import Mock
+        from modules import mcp_skills_hub as msh
+
+        workspace_path = tmp_path / "ws"
+        workspace_value = {
+            "id": "w",
+            "path": str(workspace_path),
+            "empty": "",
+        }[workspace_kind]
+        expected = None if workspace_kind == "empty" else str(workspace_path)
+        list_scan = Mock(return_value=[])
+        detail_scan = Mock(return_value={"slug": "demo"})
+        monkeypatch.setattr(msh, "list_skills", list_scan)
+        monkeypatch.setattr(msh, "get_skill_detail", detail_scan)
+
+        listed = client.get("/api/skills", params={"workspace_dir": workspace_value})
+        detail = client.get("/api/skills/demo", params={"workspace_dir": workspace_value})
+        assert listed.status_code == 200
+        assert detail.status_code == 200
+        assert list_scan.call_args.kwargs["workspace_dir"] == expected
+        assert detail_scan.call_args.kwargs["workspace_dir"] == expected
+
     def test_delete_missing_returns_404(self, client):
         assert client.delete("/api/skills/custom/not-exist").status_code == 404
 
@@ -148,6 +209,79 @@ class TestPreview:
         assert resp.headers["Content-Security-Policy"] == "sandbox allow-scripts"
         assert resp.headers["X-Content-Type-Options"] == "nosniff"
 
+        downloaded = client.get(
+            "/api/preview/raw",
+            params={"workspace": "w", "path": "page.html", "download": True},
+        )
+        assert downloaded.status_code == 200
+        assert downloaded.headers["Content-Security-Policy"] == "sandbox allow-scripts"
+        assert downloaded.headers["Content-Disposition"].startswith("attachment;")
+
+    @pytest.mark.parametrize("name", ["blank.svg", "BLANK.SVG", "blank.svgz", "BLANK.SVGZ"])
+    @pytest.mark.parametrize("download", [False, True])
+    def test_raw_svg_has_strict_sandbox_headers(self, client, tmp_path, name, download):
+        """大小写与 svgz 变体都必须使用严格 SVG 沙箱并保留下载头。"""
+        resp = client.get(
+            "/api/preview/raw",
+            params={"workspace": "w", "path": name, "download": download},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["Content-Security-Policy"] == "sandbox; default-src 'none'"
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+        assert resp.headers["Content-Type"].startswith("image/svg+xml")
+        assert resp.content == (tmp_path / "ws" / name).read_bytes()
+        if download:
+            assert resp.headers["Content-Disposition"].startswith("attachment;")
+        else:
+            assert "Content-Disposition" not in resp.headers
+
+    def test_raw_svg_with_width_stays_sandboxed_original(self, client, tmp_path, monkeypatch):
+        """SVG 即使携带宽度参数也返回原图，不能误进位图缩略图分支。"""
+        from unittest.mock import Mock
+        from modules import local_media as lm
+
+        thumbnail = Mock(side_effect=AssertionError("SVG 原图不应进入位图缩略图"))
+        monkeypatch.setattr(lm, "maybe_make_thumbnail", thumbnail)
+        resp = client.get(
+            "/api/preview/raw",
+            params={"workspace": "w", "path": "blank.svg", "w": 64},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["Content-Security-Policy"] == "sandbox; default-src 'none'"
+        assert resp.content == (tmp_path / "ws" / "blank.svg").read_bytes()
+        thumbnail.assert_not_called()
+
+    def test_raw_bitmap_and_thumbnail_keep_safe_behavior(self, client, tmp_path, monkeypatch):
+        """安全位图原图与 WebP 缩略图分支保持原有响应语义。"""
+        from unittest.mock import Mock
+        from modules import local_media as lm
+
+        original = client.get("/api/preview/raw", params={"workspace": "w", "path": "blank.png"})
+        assert original.status_code == 200
+        assert original.headers["Content-Type"].startswith("image/png")
+        assert original.headers["X-Content-Type-Options"] == "nosniff"
+        assert "Content-Security-Policy" not in original.headers
+        assert original.content == (tmp_path / "ws" / "blank.png").read_bytes()
+
+        thumb_path = tmp_path / "thumb.webp"
+        thumb_path.write_bytes(b"blank-webp")
+        thumbnail = Mock(return_value=(
+            thumb_path, "image/webp", {"X-TailAI-Image-Mode": "thumb"},
+        ))
+        monkeypatch.setattr(lm, "maybe_make_thumbnail", thumbnail)
+        resized = client.get(
+            "/api/preview/raw",
+            params={"workspace": "w", "path": "blank.png", "w": 64, "download": True},
+        )
+        assert resized.status_code == 200
+        assert resized.headers["Content-Type"].startswith("image/webp")
+        assert resized.headers["Content-Security-Policy"] == "sandbox; default-src 'none'"
+        assert resized.headers["X-Content-Type-Options"] == "nosniff"
+        assert resized.headers["X-TailAI-Image-Mode"] == "thumb"
+        assert resized.headers["Content-Disposition"].startswith("attachment;")
+        assert resized.content == b"blank-webp"
+        thumbnail.assert_called_once()
+
     def test_office_tools_status(self, client):
         assert client.get("/api/preview/tools").status_code == 200
 
@@ -183,12 +317,12 @@ class TestCliDiscovery:
         assert resp.json()["scan"]["acp_registry"]["extension_count"] == 36
         assert sync.call_args.kwargs == {"proxy_url": None}
         scan.assert_called_once()
-        with_json = client.post("/api/cli-discovery/sync-registry", json={"exit_id": "cloud_sg"})
+        with_json = client.post("/api/cli-discovery/sync-registry", json={"exit_id": "direct"})
         assert with_json.status_code == 200, with_json.text
         assert with_json.json()["ok"] is True
         assert scan.call_count == 2
         sync.side_effect = RuntimeError("ACP 官方目录同步失败，已保留原有缓存")
-        failed = client.post("/api/cli-discovery/sync-registry", json={"exit_id": "cloud_sg"})
+        failed = client.post("/api/cli-discovery/sync-registry", json={"exit_id": "direct"})
         assert failed.status_code == 502
         assert "保留原有缓存" in failed.json()["detail"]
         assert scan.call_count == 2

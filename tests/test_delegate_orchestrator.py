@@ -298,7 +298,7 @@ def test_checkpoint_stop_http_endpoint(db, work):
     run_id = 'sa_http_checkpoint'
     db.create_subagent_run(run_id, thread_id=thread['id'], harness='codex', workspace_dir=str(work))
     url = f'/api/subagents/runs/{run_id}/checkpoint-stop'
-    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': "100." + "64.0.9"}) as client:
+    with TestClient(app, client=('127.0.0.1', 3100), headers={'X-Real-IP': '100.127.255.255'}) as client:
         # running 状态下接受收口并落盘信号文件。
         response = client.post(url, json={'note': '先收口交主审'})
         assert response.status_code == 200

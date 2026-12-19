@@ -55,7 +55,7 @@ async def hub(tmp_path, paths):
     router.before_turn = monkeypatch_router
     runner = cli.ThreadRunManager(db, router)
     app = hr.build_api_app(db, router, runner)
-    headers = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
+    headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
                                 headers=headers, timeout=5) as client:
         try:
@@ -190,13 +190,13 @@ async def test_live_question_full_chain_state_snapshot_ws_and_response(hub, monk
         response = await hub.client.post(hub.url + '/question-response', json={
             'question_id': pending['id'],
             'answers': {'scope': {'selected': ['all'], 'other_text': '先保留回归测试'}},
-            'note': '注意兼容蓝绿双槽',
+            'note': '注意兼容多实例',
         })
         assert response.status_code == 200, response.text
         assert response.json()['summary'] == '已提交 1 题回答'
         assert live.future.done()
         assert live.future.result()['answers']['scope']['other_text'] == '先保留回归测试'
-        assert live.future.result()['note'] == '注意兼容蓝绿双槽'
+        assert live.future.result()['note'] == '注意兼容多实例'
         assert live.responses[0]['action'] == 'submit'
         restored = hub.runner.enrich_thread_state(hub.db.get_thread(hub.tid))
         assert restored['awaiting_input'] is False
@@ -279,6 +279,7 @@ async def test_followup_question_full_and_slim_detail_submit(hub, monkeypatch, e
         assert thread['pending_question_count'] == 1
         assert thread['pending_question']['message_id'] == assistant['id']
         assert thread['pending_question']['engine'] == engine
+        assert thread['pending_question']['tool_id'] == f'tool-{"ask_question" if engine == "agy" else "AskUserQuestion"}'
     assert hub.runner._followup_badges[hub.tid] == (assistant['id'], 1)
     snapshots, _, _ = hub.app.state.threads_snapshot()
     sidebar = next(thread for thread in snapshots if thread['id'] == hub.tid)
@@ -313,6 +314,14 @@ async def test_followup_question_full_and_slim_detail_submit(hub, monkeypatch, e
     assert kwargs['workspace_dir'] == str(hub.workspace)
     assert hub.runner.get_dismissed_followup_questions()[hub.tid] == str(assistant['id'])
     assert hub.tid not in hub.runner._followup_badges
+    trace = hub.db.message_trace(hub.tid, assistant['id'])
+    resolved_event = trace['tool_events'][0]
+    resolution = resolved_event['question_resolution']
+    assert resolution['question_id'] == question_id
+    assert resolution['action'] == 'submit'
+    assert resolution['note'] == '请保留迁移回滚方案'
+    assert resolution['title'] == '补充提问'
+
 
 
 @pytest.mark.anyio
@@ -320,6 +329,7 @@ async def test_followup_skip_clears_badge_and_ignores_setting(hub, monkeypatch):
     assistant = _add_followup(hub)
     detail = (await hub.client.get(hub.url + '?slim=1')).json()['thread']
     assert detail['awaiting_input'] is True
+    assert detail['pending_question']['tool_id'] == 'tool-ask_question'
     question_id = detail['pending_question']['id']
     start = AsyncMock()
     monkeypatch.setattr(hub.runner, 'start_turn', start)
@@ -331,6 +341,11 @@ async def test_followup_skip_clears_badge_and_ignores_setting(hub, monkeypatch):
     start.assert_not_awaited()
     assert hub.runner.get_dismissed_followup_questions() == {hub.tid: str(assistant['id'])}
     assert hub.tid not in hub.runner._followup_badges
+    trace = hub.db.message_trace(hub.tid, assistant['id'])
+    resolution = trace['tool_events'][0]['question_resolution']
+    assert resolution['question_id'] == question_id
+    assert resolution['action'] == 'skip'
+    assert resolution['answers'] == {}
     after = (await hub.client.get(hub.url)).json()['thread']
     assert after['awaiting_input'] is False
     assert after['pending_question'] is None
@@ -392,6 +407,211 @@ async def test_turn_done_and_global_state_include_followup_badge(hub, monkeypatc
     finally:
         hub.runner.unsubscribe(hub.tid, session_queue)
         hub.runner.unsubscribe_global(global_queue)
+
+
+@pytest.mark.anyio
+async def test_question_brief_archived_in_trace_and_final_content_only_conclusion(hub, monkeypatch):
+    """确认后收口：终态正文只保留最终结论，提问前说明仅归档在思考轨迹中。"""
+    opened = asyncio.Event()
+
+    async def execute(**kwargs):
+        acc = kwargs['acc']
+        acc.content = '我先说明实施方案，需要确认实施范围。'
+        acc.upsert_tool('q1', 'Tool: ask_question',
+                        detail=json.dumps(_agy_detail(), ensure_ascii=False), status='running')
+        control = hub.runner._controls[hub.tid]
+        future = control.open_question(_live_payload(control))
+        opened.set()
+        await future
+        acc.content = '已按确认范围完成实施。'
+        return acc, 0, ''
+
+    monkeypatch.setattr(hub.runner, '_execute_cli_once', execute)
+    session_queue = hub.runner.subscribe(hub.tid)
+    try:
+        await hub.runner.start_turn(hub.tid, '确认后实施', 'agy')
+        await asyncio.wait_for(opened.wait(), 3)
+        pending = hub.runner._controls[hub.tid].pending_question
+        assert pending is not None
+        assert pending['tool_id'] == 'q1'
+        assert pending['ts_ms'] is not None and type(pending['ts_ms']) is int
+        assert pending['anchor_trace_id']
+        response = await hub.client.post(hub.url + '/question-response', json={
+            'question_id': pending['id'],
+            'answers': {'scope': {'selected': ['all']}},
+        })
+        assert response.status_code == 200, response.text
+        # 等待终态收口：turn_done 广播中的会话快照已带收口后的 last_preview
+        done = await _next_event(session_queue, 'turn_done', timeout=5)
+        assert done['status'] == 'done'
+        expected = '已按确认范围完成实施。'
+        # DB 落库正文仅保留最终结论，不再前置拼接提问前说明
+        messages = hub.db.list_messages(hub.tid)
+        assert messages[-1]['content'] == expected
+        # 提问前说明原文仍完整保留在 trace_stream 并带 question_brief 标记
+        trace = messages[-1]['stage_metrics']['trace_stream']
+        briefs = [item for item in trace if item.get('question_brief')]
+        assert len(briefs) == 1 and briefs[0]['text'] == '我先说明实施方案，需要确认实施范围。'
+        assert briefs[0]['id'] == pending['anchor_trace_id']
+        # 提问工具事件写回结构化决议快照
+        tool_event = next(item for item in messages[-1]['tool_events'] if item.get('id') == 'q1')
+        resolution = tool_event['question_resolution']
+        assert resolution['question_id'] == pending['id']
+        assert resolution['action'] == 'submit'
+        assert resolution['answers'] == {'scope': {'selected': ['all'], 'other_text': ''}}
+        # turn_done 广播携带的 last_preview 与落库正文 100% 一致
+        assert done['thread']['last_preview'] == expected
+        # turn_done 广播负载本身携带收口后的完整终态正文：
+        # 后台标签页或待发队列连跑跳过 selectThread 重拉时也能立即拿到。
+        assert done.get('content') == expected
+    finally:
+        hub.runner.unsubscribe(hub.tid, session_queue)
+
+
+@pytest.mark.anyio
+async def test_question_brief_prefix_stripped_from_final_content(hub, monkeypatch):
+    """终态正文若仍以旧版拼接的提问前说明开头，收口时自动剥离前缀只留结论。"""
+    opened = asyncio.Event()
+
+    async def execute(**kwargs):
+        acc = kwargs['acc']
+        acc.content = '实施方案说明'
+        acc.upsert_tool('q1', 'Tool: ask_question', status='running')
+        control = hub.runner._controls[hub.tid]
+        future = control.open_question(_live_payload(control))
+        opened.set()
+        await future
+        acc.content = '实施方案说明：已全部完成'
+        return acc, 0, ''
+
+    monkeypatch.setattr(hub.runner, '_execute_cli_once', execute)
+    session_queue = hub.runner.subscribe(hub.tid)
+    try:
+        await hub.runner.start_turn(hub.tid, '去重收口', 'agy')
+        await asyncio.wait_for(opened.wait(), 3)
+        pending = hub.runner._controls[hub.tid].pending_question
+        response = await hub.client.post(hub.url + '/question-response', json={
+            'question_id': pending['id'], 'answers': {'scope': {'selected': ['all']}},
+        })
+        assert response.status_code == 200, response.text
+        await _next_event(session_queue, 'turn_done', timeout=5)
+        messages = hub.db.list_messages(hub.tid)
+        assert messages[-1]['content'] == '：已全部完成'
+    finally:
+        hub.runner.unsubscribe(hub.tid, session_queue)
+
+
+@pytest.mark.anyio
+async def test_live_question_without_tool_event_gets_question_trace_and_resolution(hub, monkeypatch):
+    """纯原生提问无 tool_event 时补 kind='question' 轨迹锚点，回答后写回决议快照。"""
+    opened = asyncio.Event()
+    recorded = {}
+
+    async def execute(**kwargs):
+        acc = kwargs['acc']
+        acc.content = '判断说明。'
+        control = hub.runner._controls[hub.tid]
+        future = control.open_question(_live_payload(control))
+        recorded['acc'] = acc
+        opened.set()
+        await future
+        acc.content = '最终结论。'
+        return acc, 0, ''
+
+    monkeypatch.setattr(hub.runner, '_execute_cli_once', execute)
+    session_queue = hub.runner.subscribe(hub.tid)
+    try:
+        await hub.runner.start_turn(hub.tid, '原生提问', 'agy')
+        await asyncio.wait_for(opened.wait(), 3)
+        pending = hub.runner._controls[hub.tid].pending_question
+        assert pending['tool_id'] is None
+        assert type(pending['ts_ms']) is int and pending['ts_ms'] >= 0
+        assert pending['trace_item_id'] == f"q_{pending['id']}"
+        assert pending['anchor_trace_id']
+        opened_event = await _next_event(
+            session_queue, 'turn_question', matches=lambda event: event.get('event') == 'opened')
+        assert opened_event['pending_question']['tool_id'] is None
+        assert opened_event['pending_question']['trace_item_id'] == pending['trace_item_id']
+        assert opened_event['pending_question']['anchor_trace_id'] == pending['anchor_trace_id']
+        assert opened_event['pending_question']['ts_ms'] == pending['ts_ms']
+        response = await hub.client.post(hub.url + '/question-response', json={
+            'question_id': pending['id'],
+            'answers': {'scope': {'selected': ['all']}},
+        })
+        assert response.status_code == 200, response.text
+        done = await _next_event(session_queue, 'turn_done', timeout=5)
+        assert done['content'] == '最终结论。'
+        acc = recorded['acc']
+        question_entry = next(item for item in acc.trace_stream
+                              if item.get('kind') == 'question' and item.get('question_id') == pending['id'])
+        assert question_entry['status'] == 'answered'
+        resolution = question_entry['question_resolution']
+        assert resolution['question_id'] == pending['id']
+        assert resolution['action'] == 'submit'
+        assert resolution['answers'] == {'scope': {'selected': ['all'], 'other_text': ''}}
+        messages = hub.db.list_messages(hub.tid)
+        stored_trace = messages[-1]['stage_metrics']['trace_stream']
+        stored_entry = next(item for item in stored_trace if item.get('kind') == 'question')
+        assert stored_entry['status'] == 'answered'
+        assert stored_entry['question_resolution']['question_id'] == pending['id']
+        brief = next(item for item in stored_trace if item.get('question_brief'))
+        assert brief['text'] == '判断说明。'
+    finally:
+        hub.runner.unsubscribe(hub.tid, session_queue)
+
+
+@pytest.mark.anyio
+async def test_pending_followup_slim_first_screen_keeps_trace_and_question_tool(hub):
+    """待回答会话 slim 首屏保留完整 trace_stream 与提问工具事件，无需二次请求 /trace。"""
+    brief = '判断说明文本'
+    tool = _tool_event('ask_question', _agy_detail(), output='等待用户回答')
+    tool['id'] = 'tool-ask'
+    trace = [
+        {'kind': 'thinking', 'id': 'th_1', 'text': '思考内容', 'ts_ms': 0, 'duration_ms': 10},
+        {'kind': 'commentary', 'id': 'c_2', 'text': brief, 'question_brief': True, 'ts_ms': 20},
+        {'kind': 'tool', 'tool_id': 'tool-ask', 'ts_ms': 30},
+    ]
+    hub.db.add_message(hub.tid, 'user', '请先确认配置', status='done')
+    assistant = hub.db.add_message(hub.tid, 'assistant', '需要你先确认配置。',
+                                   engine='agy', status='done')
+    hub.db.update_message(assistant['id'], tool_events=[tool],
+                          stage_metrics={'trace_stream': trace, 'thinking_ms': 10})
+    hub.db.set_thread_run_state(hub.tid, last_status='done')
+    detail = (await hub.client.get(hub.url + '?slim=1')).json()
+    thread = detail['thread']
+    pending = thread['pending_question']
+    assert pending['tool_id'] == 'tool-ask'
+    assert pending['anchor_trace_id'] == 'c_2'
+    assert pending['ts_ms'] == 30
+    msg = next(item for item in detail['messages'] if item['id'] == assistant['id'])
+    assert msg['trace_deferred'] is False
+    assert msg['stage_metrics']['trace_stream'] == trace
+    assert any(item.get('id') == 'tool-ask' for item in msg['tool_events'])
+
+
+@pytest.mark.anyio
+async def test_historical_composed_content_stripped_on_read_without_touching_trace(hub):
+    """历史已落库消息读取时自动剥离旧版前置 question_brief，trace_stream 原文保持不变。"""
+    brief1 = '旧版前置说明一。'
+    brief2 = '旧版前置说明二。'
+    final = '**审查结论：通过**\n\n已完成。'
+    trace = [
+        {'kind': 'commentary', 'id': 'c_1', 'text': brief1, 'question_brief': True, 'ts_ms': 10},
+        {'kind': 'commentary', 'id': 'c_2', 'text': brief2, 'question_brief': True, 'ts_ms': 20},
+    ]
+    composed = f'{brief1}\n\n{brief2}\n\n{final}'
+    assistant = hub.db.add_message(hub.tid, 'assistant', composed, engine='agy', status='done')
+    hub.db.update_message(assistant['id'], stage_metrics={'trace_stream': trace})
+    full_msgs = hub.db.message_page(hub.tid, slim=False)['messages']
+    slim_msgs = hub.db.message_page(hub.tid, slim=True)['messages']
+    full = next(item for item in full_msgs if item['id'] == assistant['id'])
+    slim = next(item for item in slim_msgs if item['id'] == assistant['id'])
+    assert full['content'] == final
+    assert slim['content'] == final
+    assert hr._slim_message(full)['content'] == final
+    assert hr._slim_message(slim)['content'] == final
+    stored_trace = hub.db.message_trace(hub.tid, assistant['id'])['stage_metrics']['trace_stream']
+    assert [item['text'] for item in stored_trace] == [brief1, brief2]
 
 
 @pytest.mark.anyio

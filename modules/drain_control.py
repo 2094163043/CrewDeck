@@ -19,8 +19,30 @@ import httpx
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
+from . import config as _hub_config
 from .config import EXIT_PROXY_PORT, HTTP_PORT, HUB_INSTANCE_ID, HUB_RUNTIME_DIR, HUB_SLOT
 from .turn_control import close_cli_pools
+from .acp_runtime import set_pool_draining
+
+_IMPORTED_HUB_SLOT = HUB_SLOT
+
+
+def _current_slot() -> str:
+    """读取当前槽位，兼容模块常量注入与运行时环境变量切换。"""
+    if HUB_SLOT != _IMPORTED_HUB_SLOT:
+        return str(HUB_SLOT or "").strip().lower() or "single"
+    return _hub_config.get_hub_slot()
+
+
+def is_dual_slot() -> bool:
+    """仅 blue/green 双槽启用跨槽租约与排空运维能力。"""
+    return _current_slot() in ("blue", "green")
+
+
+def _drain_log(level: int, message: str, *args, **kwargs) -> None:
+    """单槽模式完全静默，双槽模式保持原有排空日志输出。"""
+    if is_dual_slot():
+        logging.log(level, message, *args, **kwargs)
 
 
 def local_direct(peer, headers):
@@ -35,8 +57,9 @@ CONTROL_TOKEN_ALT_HEADER = 'x-crewdeck-control-token'
 # 主任务租约必须独立于界面/跨槽刷新，默认每 20 秒续租一次。
 LEASE_HEARTBEAT_INTERVAL_SEC = 20.0
 DENIED_CONTROL_CGROUPS = (
-    'tailscaled.service', 'caddy.service', 'podman-', 'libpod-', 'roundcube.service',
-    'app-panel.service', 'schematic-review-' + 'next.service', 'magpie.service', 'sub2api-worker.service',
+    'tailscaled.service', 'caddy.service',
+    'podman-', 'libpod-', 'example-', 'roundcube.service',
+    'schematic-review-' + 'next.service', 'magpie.service', 'sub2api-',
 )
 
 
@@ -248,6 +271,8 @@ class DrainControl:
     @staticmethod
     def _read_foreign_run_leases(db) -> list[dict]:
         """只读查找其它实例仍存活的主会话租约，并携带其本机回环 HTTP 端口。"""
+        if not is_dual_slot():
+            return []
         reader = getattr(db, '_reader', None)
         lease_live = getattr(db, '_lease_live', None)
         if not callable(reader) or not callable(lease_live):
@@ -261,6 +286,8 @@ class DrainControl:
     @staticmethod
     async def _fetch_peer_progress(client, lease) -> dict | None:
         """短超时读取对端运行状态；旧版本没有 thread_progress 时返回 None 触发 SQLite 降级。"""
+        if not is_dual_slot():
+            return None
         try:
             port = int(lease.get('http_port') or 0)
         except (TypeError, ValueError):
@@ -292,11 +319,13 @@ class DrainControl:
 
     async def _refresh_cross_slot_progress(self, db) -> None:
         """每轮合并对端实时进度与 SQLite 兜底，并按变化或约 2 秒节流广播。"""
+        if not is_dual_slot():
+            return
         try:
             leases = await asyncio.to_thread(self._read_foreign_run_leases, db)
         except Exception:
             # 租约表瞬时不可读时保留现有进度，避免每秒刷屏。
-            logging.debug('跨槽活跃租约读取失败', exc_info=True)
+            _drain_log(logging.DEBUG, '跨槽活跃租约读取失败', exc_info=True)
             return
         if not leases:
             self._cross_slot_progress = {}
@@ -352,7 +381,7 @@ class DrainControl:
                     fallback_ok = True
                 except Exception:
                     # 对端不可达且数据库瞬时读取失败时保留现有缓存，不刷屏报错。
-                    logging.debug('跨槽实时进度 SQLite 降级读取失败', exc_info=True)
+                    _drain_log(logging.DEBUG, '跨槽实时进度 SQLite 降级读取失败', exc_info=True)
                     fallback = {}
         current = {}
         current_pending = {}
@@ -440,7 +469,7 @@ class DrainControl:
         thread_progress = get_progress() if callable(get_progress) else {}
         get_pending = getattr(self.runner, 'get_pending_questions_map', None)
         pending_questions = get_pending() if callable(get_pending) else {}
-        return dict(slot=HUB_SLOT, instance_id=HUB_INSTANCE_ID, pid=os.getpid(), http_port=HTTP_PORT,
+        return dict(slot=_current_slot(), instance_id=HUB_INSTANCE_ID, pid=os.getpid(), http_port=HTTP_PORT,
                     exit_proxy_port=EXIT_PROXY_PORT, started_at=self.started_at, draining=self.draining,
                     active_thread_ids=sorted(active), queued_thread_ids=sorted(queued),
                     paused_queue_thread_ids=sorted(tid for tid in queued if self.runner.is_queue_paused(tid)),
@@ -475,24 +504,29 @@ class DrainControl:
         if self.draining:
             return self.status()
         self.draining = True
+        # 进入排空立即禁止预启动，并让运行结束的连接直接关闭而不回池。
+        try:
+            set_pool_draining(True)
+        except Exception:
+            _drain_log(logging.ERROR, '排空设置常驻池 draining 标记异常', exc_info=True)
         try:
             # 先统一停止扩展注册表；已登记其中的 checkin 不重复停止。
             if self.extensions is not None:
                 try:
                     await self.extensions.stop_all()
                 except Exception:
-                    logging.exception('排空停止引擎扩展异常')
+                    _drain_log(logging.ERROR, '排空停止引擎扩展异常', exc_info=True)
             if self.checkin is not None and not self.checkin_registered():
                 try:
                     await self.checkin.stop()
                 except Exception:
-                    logging.exception('排空停止 WorkBuddy 签到管理器异常')
+                    _drain_log(logging.ERROR, '排空停止 WorkBuddy 签到管理器异常', exc_info=True)
             # 进入蓝绿排空后立即停止旧槽抢占新的常驻主动任务。
             if self.dots is not None:
                 try:
                     await self.dots.stop()
                 except Exception:
-                    logging.exception('排空停止常驻主动任务管理器异常')
+                    _drain_log(logging.ERROR, '排空停止常驻主动任务管理器异常', exc_info=True)
             # 进入蓝绿排空后立即停止事件触发器轮询：排空期间不再发起新一轮检查。
             if self.event_mgr is not None:
                 try:
@@ -500,16 +534,16 @@ class DrainControl:
                     if inspect.isawaitable(stop_result):
                         await stop_result
                 except Exception:
-                    logging.exception('排空停止事件触发器轮询异常')
+                    _drain_log(logging.ERROR, '排空停止事件触发器轮询异常', exc_info=True)
             if self.bridge is not None and hasattr(self.bridge, 'close_idle_agent_sockets'):
                 try:
                     await self.bridge.close_idle_agent_sockets()
                 except Exception:
-                    logging.exception('排空关闭空闲外设套接字异常')
+                    _drain_log(logging.ERROR, '排空关闭空闲外设套接字异常', exc_info=True)
             try:
                 await close_cli_pools()
             except Exception:
-                logging.exception('排空关闭 CLI 连接池异常')
+                _drain_log(logging.ERROR, '排空关闭 CLI 连接池异常', exc_info=True)
         finally:
             # 任何停止步骤失败都不能让实例卡死在半排空状态；重复 begin 不覆盖既有监听。
             if self.watch is None:
@@ -536,7 +570,7 @@ class DrainControl:
                     await self.bridge.close_idle_agent_sockets()
                 except Exception:
                     # 监听器必须继续判断活跃数并触发退出，不能被外设清理异常杀死。
-                    logging.debug('排空监听关闭空闲外设套接字失败', exc_info=True)
+                    _drain_log(logging.DEBUG, '排空监听关闭空闲外设套接字失败', exc_info=True)
             if self.status()['active_count']:
                 idle_since = None
             elif idle_since is None:
@@ -618,11 +652,12 @@ class DrainControl:
                                                               'ui_prefs': current_prefs})
                     except Exception:
                         logging.exception('维护任务刷新界面偏好失败')
-                # 阶段 4：旧排空槽进度同步。
-                try:
-                    await self._refresh_cross_slot_progress(db)
-                except Exception:
-                    logging.exception('维护任务同步跨槽进度失败')
+                # 阶段 4：旧排空槽进度同步（仅双槽蓝绿模式执行，单槽保持静默跳过）。
+                if is_dual_slot():
+                    try:
+                        await self._refresh_cross_slot_progress(db)
+                    except Exception:
+                        _drain_log(logging.ERROR, '维护任务同步跨槽进度失败', exc_info=True)
 
         initial = db.poll_peer_state() if use_watermarks else db.peer_data_version()
         self.maintenance = asyncio.create_task(maintain(initial))
@@ -637,7 +672,7 @@ class DrainControl:
                 except asyncio.CancelledError:
                     pass
                 except Exception:
-                    logging.exception('排空后台任务关闭异常')
+                    _drain_log(logging.ERROR, '排空后台任务关闭异常', exc_info=True)
         # 关闭时优雅停止事件触发器管理器（stop 兼容同步/协程两种实现）
         if self.event_mgr is not None:
             try:

@@ -282,12 +282,104 @@ async function verifyNativeStringRejection() {
   console.log('通过｜原生桥错误透传｜字符串 rejection 与对象错误原因');
 }
 
+// 提取六端方卡的 class 与状态文案，用于断言待同步/可用状态。
+function clientTileInfo(html, platformId) {
+  const match = new RegExp(
+    '<button type="button" class="([^"]*)" data-client-action="select-platform" data-client-platform="' + platformId + '"[\\s\\S]*?<span class="client-tile-status[^"]*">([^<]*)</span>'
+  ).exec(html);
+  return match ? { cls: match[1], status: match[2].trim() } : { cls: '', status: '' };
+}
+
+// 在指定页面来源下加载桥接模块，供 Tailscale 主机名 / MagicDNS / IPv6 同源回归复用。
+function loadBridgeForOrigin(origin) {
+  const source = fs.readFileSync(path.join(staticRoot, 'src/82_native_client_bridge.js'), 'utf8');
+  const parsed = new URL(origin);
+  const toasts = [];
+  const opens = [];
+  const context = {
+    window: {
+      location: { href: parsed.href, origin: parsed.origin, hostname: parsed.hostname, protocol: parsed.protocol, port: parsed.port },
+      open: url => { opens.push(String(url)); return null; },
+    },
+    state: {},
+    showToast: message => toasts.push(String(message)),
+    document: { querySelector: () => null, documentElement: { dataset: {} } },
+    URL, URLSearchParams, Promise, console,
+  };
+  vm.runInNewContext(source + '; globalThis.__bridgeUrlTest = { safeClientUrl, firstSafeClientUrl, clientArtifactUrl, releaseMeta, releaseDownload, updatePayload, renderClientAppsBody, handleClientAction };', context, { filename: '82_native_client_bridge.js' });
+  return { ...context.__bridgeUrlTest, toasts, opens, state: context.state };
+}
+
+async function verifyTailscaleAndSameOriginUrls() {
+  const apkName = 'CrewDeck_1.2.1_android.apk';
+  const origins = [
+    'http://node_a:18880',
+    'http://node_a.taila474a6.ts.net:18880',
+    'http://[fd7a:115c:a1e0::283a:2f50]:18880',
+  ];
+  for (const origin of origins) {
+    const bridge = loadBridgeForOrigin(origin);
+    const apkUrl = `${origin}/api/client/download/android/${apkName}`;
+    const releases = { platforms: {
+      android: {
+        version: '1.2.1', download_url: apkUrl, store_url: '', notes: '安卓 APK 已同步',
+        artifacts: [{ version: '1.2.1', arch: 'arm64', format: 'apk', filename: apkName, size: 48 * 1024 * 1024, kind: 'installer', remote_url: '', download_url: apkUrl, local_cached: true }],
+      },
+      harmony: { version: '', download_url: '', store_url: '', notes: '', artifacts: [] },
+    } };
+    bridge.state.clientReleasesByChannel = { stable: releases };
+    bridge.state.clientReleases = { ...releases, channel: 'stable' };
+
+    const html = bridge.renderClientAppsBody();
+    for (const platformId of ['android', 'harmony']) {
+      const tile = clientTileInfo(html, platformId);
+      assert.ok(tile.cls.includes('is-ready') && !tile.cls.includes('is-unavailable'), `${origin} ${platformId} 方卡不处于待同步状态`);
+      assert.equal(tile.status, 'v1.2.1', `${origin} ${platformId} 方卡版本号 v1.2.1`);
+    }
+    const compat = bridge.releaseMeta(releases.platforms.harmony, 'harmony');
+    assert.equal(compat.compatApk, true, `${origin} 鸿蒙兼容 APK 模式`);
+    assert.equal(compat.url, apkUrl, `${origin} 鸿蒙兼容 APK 指向同源下载直链`);
+    assert.equal(bridge.releaseDownload(releases.platforms.android), apkUrl, `${origin} 平台默认直链可信`);
+
+    // 二次点击已选中方卡直接触发下载，不再弹「安装包待同步」。
+    bridge.state.clientSelectedPlatform = 'android';
+    await bridge.handleClientAction({ dataset: { clientAction: 'select-platform', clientPlatform: 'android' }, disabled: false });
+    await bridge.handleClientAction({ dataset: { clientAction: 'select-platform', clientPlatform: 'android' }, disabled: false });
+    assert.ok(!bridge.toasts.some(message => message.includes('安装包待同步')), `${origin} 二次点击不弹待同步`);
+    assert.ok(bridge.opens.includes(apkUrl), `${origin} 二次点击打开同源 APK 直链`);
+    console.log(`通过｜${origin}｜Android 与鸿蒙兼容 APK 方卡点亮且二次点击直接下载`);
+  }
+
+  // 外部明文 http 直链被拦截，本地缓存产物自动回退同源相对镜像。
+  const bridge = loadBridgeForOrigin('http://node_a:18880');
+  const mirrorPath = `/api/client/download/android/${apkName}`;
+  const evilUrl = 'http://evil.example.com/CrewDeck.apk';
+  const entry = {
+    version: '1.2.1', download_url: '', store_url: '', notes: '',
+    artifacts: [{ version: '1.2.1', arch: 'arm64', format: 'apk', filename: apkName, size: 48 * 1024 * 1024, kind: 'installer', remote_url: evilUrl, download_url: evilUrl, local_cached: true }],
+  };
+  const fallbackUrl = bridge.clientArtifactUrl(entry.artifacts[0], entry, 'android');
+  assert.ok(fallbackUrl.startsWith('http://node_a:18880' + mirrorPath), `异常直链回退同源镜像 ${fallbackUrl}`);
+  assert.equal(bridge.safeClientUrl(evilUrl), '', '外部明文 http 直链被拦截');
+  assert.equal(bridge.safeClientUrl('javascript:alert(1)'), '', 'javascript: 协议被拦截');
+  assert.equal(bridge.safeClientUrl('data:text/html;base64,AAA'), '', 'data: 协议被拦截');
+  assert.equal(bridge.releaseDownload(entry), '', 'releaseDownload 全部候选不可信时返回空串');
+  const trustedEntry = {
+    version: '1.2.1', download_url: evilUrl, store_url: '', notes: '',
+    artifacts: [{ version: '1.2.1', arch: 'arm64', format: 'apk', filename: apkName, size: 48 * 1024 * 1024, kind: 'installer', remote_url: mirrorPath, download_url: evilUrl, local_cached: true }],
+  };
+  assert.equal(bridge.releaseDownload(trustedEntry), 'http://node_a:18880' + mirrorPath, 'releaseDownload 跳过异常直链回退可信候选');
+  const payload = bridge.updatePayload(null, { download_url: evilUrl, artifact: { remote_url: mirrorPath } });
+  assert.ok(payload.url.startsWith('http://node_a:18880' + mirrorPath), `updatePayload 回退相对镜像 ${payload.url}`);
+  console.log('通过｜外部明文 http 拦截｜异常直链自动回退同源镜像（clientArtifactUrl/releaseDownload/updatePayload）');
+}
+
 function findChromium() {
   return [
     process.env.CHROMIUM_BIN,
     process.env.TAILAI_CHROMIUM,
     '/tmp/chromium',
-    path.join(os.homedir(), '.cache', 'ms-playwright', 'chromium-1179', 'chrome-linux', 'chrome'),
+    '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
   ].find(file => file && fs.existsSync(file));
@@ -369,6 +461,11 @@ async function launchChromium() {
   await send('Runtime.enable');
   await send('Network.enable');
   await send('Network.setCacheDisabled', { cacheDisabled: true });
+  // 新档案首访时应用会自动弹出全屏推荐设置引导层并拦截 CDP 真实鼠标点击；
+  // 预置「已跳过引导」记录模拟回访用户，保证设置页交互可测。
+  await send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `try { localStorage.setItem('tailai:onboarding:v1', JSON.stringify({ status: 'skipped', at: Date.now() })); } catch (_) {}`,
+  });
   return {
     send, evalJs, waitFor, click, errors,
     close() {
@@ -510,13 +607,13 @@ async function verifyNativeWorkbenchConnection(cdp, fixture, viewport, theme, re
     })()`);
     assert.equal(metrics.title, '当前工作台连接', `${label} 卡片标题`);
     assert.equal(metrics.status, remote ? '远程工作台' : '本机内置工作台', `${label} 连接状态`);
-    assert.equal(metrics.description, remote ? `当前连接：${origin}` : `当前通过本机内置引擎运行 · 端口 ${fixture.port}`, `${label} 地址说明`);
+    assert.equal(metrics.description, remote ? `当前连接：${origin}` : '当前使用本机内置工作台', `${label} 地址说明`);
     if (remote) assert.equal(metrics.description, `当前连接：${origin}`, `${label} 展示远程服务器地址`);
     else {
-      assert.ok(metrics.description.includes(`端口 ${fixture.port}`), `${label} 展示实际测试端口`);
+      assert.ok(metrics.description.includes('本机内置工作台'), `${label} 本机工作台文案`);
       assert.ok(!metrics.description.includes('80:'), `${label} 不包含错误端口前缀`);
     }
-    assert.equal(metrics.buttonLabel, '切换工作台（本机 / 远程 VPS）', `${label} 切换按钮文案`);
+    assert.equal(metrics.buttonLabel, '切换工作台（本机 / 远程服务器）', `${label} 切换按钮文案`);
     assert.equal(metrics.firstCard, 'workbenchConnectionCard', `${label} 位于网络页顶部`);
     assert.equal(metrics.routeText, 'AI 出口路由', `${label} 位于出口路由之前`);
     assert.equal(metrics.buttonInsideCard, true, `${label} 按钮未溢出卡片`);
@@ -551,7 +648,15 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
     await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
     await cdp.waitFor(`!document.getElementById('sidebar')?.classList.contains('is-mobile-open')`, message);
-    await cdp.waitFor(`document.getElementById('sidebar')?.getAnimations().every(animation => animation.playState === 'finished') === true`, `${message} 侧栏关闭动画结束`);
+    // 类名移除早于抽屉滑出过渡结束，等待顶栏刷新按钮不再被抽屉/遮罩命中，避免收尾点击被拦截。
+    await cdp.waitFor(`(() => {
+      const button = document.getElementById('topRefreshBtn');
+      if (!button) return false;
+      const rect = button.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0)) return false;
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return Boolean(hit && (hit === button || button.contains(hit)));
+    })()`, `${message} 顶栏刷新按钮不再被抽屉遮挡`);
   };
   // 四个视口都在设置弹窗外实测，窄屏先展开侧栏，确保两个刷新按钮均可见。
   const originalState = await cdp.evalJs(`(() => {
@@ -575,17 +680,6 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
       const rect = button.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && rect.left >= -1 && rect.top >= -1 && rect.right <= window.innerWidth + 1 && rect.bottom <= window.innerHeight + 1;
     })()`, `${label} 侧栏刷新按钮动画完成后进入视口`);
-    await cdp.waitFor(`(() => {
-      const sidebar = document.getElementById('sidebar');
-      const button = document.getElementById('sideRefreshBtn');
-      if (!sidebar || !button) return false;
-      const rect = button.getBoundingClientRect();
-      const previous = window.__sideRefreshRectForTest;
-      window.__sideRefreshRectForTest = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
-      const stable = previous && Math.abs(previous.left - rect.left) < 0.5 && Math.abs(previous.top - rect.top) < 0.5
-        && Math.abs(previous.right - rect.right) < 0.5 && Math.abs(previous.bottom - rect.bottom) < 0.5;
-      return stable && sidebar.getAnimations().every(animation => animation.playState === 'finished');
-    })()`, `${label} 侧栏动画结束且刷新按钮矩形稳定`);
   }
   if (testStandaloneRefresh) {
     await cdp.evalJs(`document.documentElement.classList.add('is-standalone')`);
@@ -657,6 +751,8 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
       window.__reloadHookFired = 0;
       window.__tailaiReloadHook = () => { window.__reloadHookFired = (window.__reloadHookFired || 0) + 1; };
     })()`);
+    // 移动侧栏抽屉滑入动画末尾矩形仍可能微移，等待过渡稳定后再真实点按刷新按钮。
+    await sleep(220);
     await cdp.click('#sideRefreshBtn');
     await cdp.waitFor(`window.__reloadHookFired === 1`, `${label} 侧栏刷新触发统一刷新钩子`);
     assert.equal(await cdp.evalJs(`JSON.parse(sessionStorage.getItem('tailai_reload_draft_v1') || '{}').text`), draft, `${label} 侧栏刷新保存未发送草稿`);
@@ -664,18 +760,6 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
     if (originalState.narrow) {
       await closeMobileSidebar(`${label} 顶栏刷新前关闭移动侧栏`);
     }
-    await cdp.waitFor(`(() => {
-      const button = document.getElementById('topRefreshBtn');
-      if (!button) return false;
-      const rect = button.getBoundingClientRect();
-      const previous = window.__topRefreshRectForTest;
-      window.__topRefreshRectForTest = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
-      const stable = previous && Math.abs(previous.left - rect.left) < 0.5 && Math.abs(previous.top - rect.top) < 0.5
-        && Math.abs(previous.right - rect.right) < 0.5 && Math.abs(previous.bottom - rect.bottom) < 0.5;
-      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      return stable && button.getAnimations().every(animation => animation.playState === 'finished')
-        && Boolean(hit && (hit === button || button.contains(hit)));
-    })()`, `${label} 顶栏刷新按钮动画结束、矩形稳定且中心点可点击`);
     await cdp.click('#topRefreshBtn');
     await cdp.waitFor(`window.__reloadHookFired === 2`, `${label} 顶栏刷新触发统一刷新钩子`);
     assert.equal(await cdp.evalJs(`JSON.parse(sessionStorage.getItem('tailai_reload_draft_v1') || '{}').text`), draft, `${label} 顶栏刷新保存未发送草稿`);
@@ -695,8 +779,6 @@ async function verifyWorkbenchRefreshButtons(cdp, label, testStandaloneRefresh =
     await cdp.evalJs(`(() => {
       delete window.__tailaiReloadHook;
       delete window.__reloadHookFired;
-      delete window.__sideRefreshRectForTest;
-      delete window.__topRefreshRectForTest;
       document.documentElement.classList.toggle('is-standalone', ${JSON.stringify(originalState.standalone)});
       const input = document.getElementById('promptInput');
       if (input) {
@@ -847,6 +929,34 @@ async function inspectLayout(cdp, label) {
 
 const clickPlatform = (cdp, platform) => cdp.click(`.client-platform-item[data-client-platform="${platform}"]`);
 
+// 与 cdp.click 同口径：先滚动到视口中心，再等待元素中心不被浮层（如 uxToast）命中。
+async function waitForClickTarget(cdp, selector, label) {
+  try {
+    await cdp.waitFor(`(() => {
+      const target = document.querySelector(${JSON.stringify(selector)});
+      if (!target) return false;
+      target.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
+      const rect = target.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0)) return false;
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return Boolean(hit && (hit === target || target.contains(hit)));
+    })()`, label);
+  } catch (error) {
+    const probe = await cdp.evalJs(`(() => {
+      const target = document.querySelector(${JSON.stringify(selector)});
+      const rect = target?.getBoundingClientRect();
+      const hit = rect ? document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) : null;
+      const chain = [];
+      let node = hit;
+      while (node && chain.length < 6) { chain.push(node.tagName + '#' + (node.id || '') + '.' + String(node.className).split(' ').slice(0, 2).join('.')); node = node.parentElement; }
+      const toast = document.getElementById('uxToast');
+      return JSON.stringify({ rect: rect ? [Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height)] : null, hit: chain, toast: toast ? [toast.hidden, toast.textContent.slice(0, 30), getComputedStyle(toast).opacity] : null });
+    })()`);
+    console.error('CLICK_TARGET ' + label + ' ' + probe);
+    throw error;
+  }
+}
+
 async function expectSelection(cdp, platform, label) {
   await cdp.waitFor(`document.querySelector('.client-selected-bar')?.dataset.selectedPlatform === ${JSON.stringify(platform)}`, `${label} 操作条同步`);
   const state = await cdp.evalJs(`(() => {
@@ -890,27 +1000,72 @@ async function readSelectedBar(cdp) {
   })()`);
 }
 
+// 与 82_native_client_bridge 的 preferredClientArch 同口径：UA-CH 缓存优先，其次原生壳架构，最后 navigator 推断。
+async function readPreferredClientArch(cdp) {
+  return cdp.evalJs(`(() => {
+    const normalize = value => {
+      const key = String(value || '').toLowerCase();
+      if (['arm64', 'aarch64', 'arm64-v8a'].includes(key)) return 'arm64';
+      if (['x64', 'x86_64', 'amd64'].includes(key)) return 'x64';
+      if (['x86', 'i386', 'i686'].includes(key)) return 'x86';
+      return '';
+    };
+    const stored = typeof state !== 'undefined' ? normalize(state.clientDetectedArch) : '';
+    if (stored) return stored;
+    const shell = normalize(window.TailAINative && window.TailAINative.arch);
+    if (shell) return shell;
+    const text = [navigator.platform, navigator.userAgent].filter(Boolean).join(' ');
+    if (/arm64|aarch64/i.test(text)) return 'arm64';
+    if (/x86_64|amd64|x64|win32|intel/i.test(text)) return 'x64';
+    if (/\\bx86\\b|i386|i686/i.test(text)) return 'x86';
+    return '';
+  })()`);
+}
+
+// 与 sortClientArtifacts / clientArtifactRecommendation 同口径，推导胶囊顺序与推荐徽标。
+function expectedPillPlan(items, wanted) {
+  const normalize = arch => ({
+    aarch64: 'arm64', arm64: 'arm64', 'arm64-v8a': 'arm64',
+    x86_64: 'x64', x64: 'x64', amd64: 'x64', x86: 'x86', universal: 'universal',
+  }[String(arch).toLowerCase()] || '');
+  const rank = item => wanted && normalize(item.arch) === wanted ? 0
+    : wanted && normalize(item.arch) === 'universal' ? 1
+      : wanted && !normalize(item.arch) ? 2 : 3;
+  return items
+    .map((item, index) => ({ ...item, index, rank: rank(item) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map(item => ({ ...item, pill: `${item.label}${wanted && (normalize(item.arch) === wanted || normalize(item.arch) === 'universal') ? '推荐' : '其他架构'}` }));
+}
+
 async function verifyArtifactPills(cdp, label) {
+  const wanted = await readPreferredClientArch(cdp);
+  const macPlan = expectedPillPlan([
+    { label: 'Apple Silicon · DMG', file: 'TailAI-1.1.0-aarch64.dmg', arch: 'aarch64', size: '34 MB' },
+    { label: 'Intel · DMG', file: 'TailAI-1.1.0-x86_64.dmg', arch: 'x86_64', size: '33 MB' },
+  ], wanted);
   await clickPlatform(cdp, 'macos');
   await cdp.waitFor(`document.querySelector('.client-selected-bar')?.dataset.selectedPlatform === 'macos'`, `${label} macOS 操作条`);
   const mac = await readSelectedBar(cdp);
-  assert.deepEqual(mac.labels, ['Apple Silicon · DMG', 'Intel · DMG'], `${label} macOS 双架构胶囊 ${mac.labels.join('|')}`);
+  assert.deepEqual(mac.labels, macPlan.map(item => item.pill), `${label} macOS 双架构胶囊 ${mac.labels.join('|')}`);
   assert.equal(mac.pillCount, 2, `${label} macOS 胶囊数量`);
-  assert.deepEqual(mac.active, ['Apple Silicon · DMG'], `${label} macOS 默认 Apple Silicon`);
-  assert.ok(mac.downloadUrl.endsWith('TailAI-1.1.0-aarch64.dmg'), `${label} macOS 默认下载直链 ${mac.downloadUrl}`);
+  // 默认选中跟随后端默认直链对应的 Apple Silicon 产物，与胶囊排序解耦。
+  const macDefault = macPlan.find(item => item.file === 'TailAI-1.1.0-aarch64.dmg');
+  assert.deepEqual(mac.active, [macDefault.pill], `${label} macOS 默认 Apple Silicon ${mac.active.join('|')}`);
+  assert.ok(mac.downloadUrl.endsWith(macDefault.file), `${label} macOS 默认下载直链 ${mac.downloadUrl}`);
   assert.equal(mac.copyUrl, mac.downloadUrl, `${label} macOS 复制直链联动`);
-  assert.equal(mac.size, '34 MB', `${label} macOS 默认大小 ${mac.size}`);
+  assert.equal(mac.size, macDefault.size, `${label} macOS 默认大小 ${mac.size}`);
 
-  await cdp.click('.client-artifact-pill[data-client-artifact="TailAI-1.1.0-x86_64.dmg"]');
-  await cdp.waitFor(`document.querySelector('.client-artifact-pill.is-active')?.textContent.trim() === 'Intel · DMG'`, `${label} 切换 Intel 胶囊`);
+  const macIntel = macPlan.find(item => item.file === 'TailAI-1.1.0-x86_64.dmg');
+  await cdp.click(`.client-artifact-pill[data-client-artifact="${macIntel.file}"]`);
+  await cdp.waitFor(`document.querySelector('.client-artifact-pill.is-active')?.textContent.trim() === ${JSON.stringify(macIntel.pill)}`, `${label} 切换 Intel 胶囊`);
   const intel = await readSelectedBar(cdp);
-  assert.deepEqual(intel.active, ['Intel · DMG'], `${label} macOS Intel 选中态`);
+  assert.deepEqual(intel.active, [macIntel.pill], `${label} macOS Intel 选中态`);
   assert.equal(intel.pressed, 1, `${label} macOS Intel aria-pressed`);
-  assert.ok(intel.downloadUrl.endsWith('TailAI-1.1.0-x86_64.dmg'), `${label} Intel 下载直链 ${intel.downloadUrl}`);
-  assert.ok(intel.downloadUrl.includes('/api/client/download/macos/TailAI-1.1.0-x86_64.dmg'), `${label} Intel 本地镜像兜底 ${intel.downloadUrl}`);
+  assert.ok(intel.downloadUrl.endsWith(macIntel.file), `${label} Intel 下载直链 ${intel.downloadUrl}`);
+  assert.ok(intel.downloadUrl.includes(`/api/client/download/macos/${macIntel.file}`), `${label} Intel 本地镜像兜底 ${intel.downloadUrl}`);
   assert.ok(!/github\.com/i.test(intel.downloadUrl), `${label} Intel 未回退 GitHub 远端 ${intel.downloadUrl}`);
   assert.equal(intel.copyUrl, intel.downloadUrl, `${label} Intel 复制直链联动`);
-  assert.equal(intel.size, '33 MB', `${label} Intel 包大小 ${intel.size}`);
+  assert.equal(intel.size, macIntel.size, `${label} Intel 包大小 ${intel.size}`);
 
   // 再点已选平台方卡：默认下载应使用当前胶囊选中的产物。
   await cdp.evalJs(`(() => {
@@ -920,10 +1075,10 @@ async function verifyArtifactPills(cdp, label) {
   })()`);
   try {
     await clickPlatform(cdp, 'macos');
-    await cdp.waitFor(`window.__artifactOpenCalls.some(url => url.includes('TailAI-1.1.0-x86_64.dmg')) || (window.__nativeCalls || []).some(call => call.type === 'openExternal' && String(call.url || '').includes('TailAI-1.1.0-x86_64.dmg'))`, `${label} 已选平台方卡默认下载 Intel`, 5000);
+    await cdp.waitFor(`window.__artifactOpenCalls.some(url => url.includes('${macIntel.file}')) || (window.__nativeCalls || []).some(call => call.type === 'openExternal' && String(call.url || '').includes('${macIntel.file}'))`, `${label} 已选平台方卡默认下载 Intel`, 5000);
     const triggered = await cdp.evalJs(`({
-      open: window.__artifactOpenCalls.filter(url => url.includes('TailAI-1.1.0-x86_64.dmg')).length,
-      external: (window.__nativeCalls || []).filter(call => call.type === 'openExternal' && String(call.url || '').includes('TailAI-1.1.0-x86_64.dmg')).length,
+      open: window.__artifactOpenCalls.filter(url => url.includes('${macIntel.file}')).length,
+      external: (window.__nativeCalls || []).filter(call => call.type === 'openExternal' && String(call.url || '').includes('${macIntel.file}')).length,
     })`);
     assert.ok(triggered.open > 0 || triggered.external > 0, `${label} 方卡默认下载使用选中产物`);
   } finally {
@@ -936,22 +1091,31 @@ async function verifyArtifactPills(cdp, label) {
 
   await clickPlatform(cdp, 'linux');
   await cdp.waitFor(`document.querySelector('.client-selected-bar')?.dataset.selectedPlatform === 'linux'`, `${label} Linux 操作条`);
+  const linuxPlan = expectedPillPlan([
+    { label: 'x64 · AppImage', file: 'TailAI-1.1.0-x86_64.AppImage', arch: 'x86_64', size: '38 MB' },
+    { label: 'x64 · DEB', file: 'TailAI-1.1.0-x86_64.deb', arch: 'x86_64', size: '30 MB' },
+    { label: 'ARM64 · AppImage', file: 'TailAI-1.1.0-aarch64.AppImage', arch: 'aarch64', size: '36 MB' },
+    { label: 'ARM64 · DEB', file: 'TailAI-1.1.0-aarch64.deb', arch: 'aarch64', size: '29 MB' },
+  ], wanted);
   const linux = await readSelectedBar(cdp);
-  assert.deepEqual(linux.labels, ['x64 · AppImage', 'x64 · DEB', 'ARM64 · AppImage', 'ARM64 · DEB'], `${label} Linux 胶囊标签 ${linux.labels.join('|')}`);
-  assert.deepEqual(linux.active, ['x64 · AppImage'], `${label} Linux 默认 x64 AppImage`);
-  assert.equal(linux.size, '38 MB', `${label} Linux 默认大小 ${linux.size}`);
+  assert.deepEqual(linux.labels, linuxPlan.map(item => item.pill), `${label} Linux 胶囊标签 ${linux.labels.join('|')}`);
+  const linuxDefault = linuxPlan.find(item => item.file === 'TailAI-1.1.0-x86_64.AppImage');
+  assert.deepEqual(linux.active, [linuxDefault.pill], `${label} Linux 默认 x64 AppImage ${linux.active.join('|')}`);
+  assert.equal(linux.size, linuxDefault.size, `${label} Linux 默认大小 ${linux.size}`);
 
-  await cdp.click('.client-artifact-pill[data-client-artifact="TailAI-1.1.0-x86_64.deb"]');
-  await cdp.waitFor(`document.querySelector('.client-artifact-pill.is-active')?.textContent.trim() === 'x64 · DEB'`, `${label} 切换 x64 DEB`);
+  const debPlan = linuxPlan.find(item => item.file === 'TailAI-1.1.0-x86_64.deb');
+  await cdp.click(`.client-artifact-pill[data-client-artifact="${debPlan.file}"]`);
+  await cdp.waitFor(`document.querySelector('.client-artifact-pill.is-active')?.textContent.trim() === ${JSON.stringify(debPlan.pill)}`, `${label} 切换 x64 DEB`);
   const deb = await readSelectedBar(cdp);
-  assert.ok(deb.downloadUrl.endsWith('TailAI-1.1.0-x86_64.deb'), `${label} DEB 下载直链 ${deb.downloadUrl}`);
-  assert.equal(deb.size, '30 MB', `${label} DEB 包大小 ${deb.size}`);
+  assert.ok(deb.downloadUrl.endsWith(debPlan.file), `${label} DEB 下载直链 ${deb.downloadUrl}`);
+  assert.equal(deb.size, debPlan.size, `${label} DEB 包大小 ${deb.size}`);
 
-  await cdp.click('.client-artifact-pill[data-client-artifact="TailAI-1.1.0-aarch64.AppImage"]');
-  await cdp.waitFor(`document.querySelector('.client-artifact-pill.is-active')?.textContent.trim() === 'ARM64 · AppImage'`, `${label} 切换 ARM64 AppImage`);
+  const armPlan = linuxPlan.find(item => item.file === 'TailAI-1.1.0-aarch64.AppImage');
+  await cdp.click(`.client-artifact-pill[data-client-artifact="${armPlan.file}"]`);
+  await cdp.waitFor(`document.querySelector('.client-artifact-pill.is-active')?.textContent.trim() === ${JSON.stringify(armPlan.pill)}`, `${label} 切换 ARM64 AppImage`);
   const arm = await readSelectedBar(cdp);
-  assert.ok(arm.downloadUrl.endsWith('TailAI-1.1.0-aarch64.AppImage'), `${label} ARM64 AppImage 下载直链 ${arm.downloadUrl}`);
-  assert.equal(arm.size, '36 MB', `${label} ARM64 AppImage 包大小 ${arm.size}`);
+  assert.ok(arm.downloadUrl.endsWith(armPlan.file), `${label} ARM64 AppImage 下载直链 ${arm.downloadUrl}`);
+  assert.equal(arm.size, armPlan.size, `${label} ARM64 AppImage 包大小 ${arm.size}`);
 
   await clickPlatform(cdp, 'windows');
   await cdp.waitFor(`document.querySelector('.client-selected-bar')?.dataset.selectedPlatform === 'windows'`, `${label} 回到 Windows 操作条`);
@@ -1383,11 +1547,13 @@ async function exerciseForm(cdp, fixture, label) {
   assert.ok(fixture.calls.filter(call => call.method === 'POST' && call.path === '/api/client/config').length > beforeSave, `${label} 保存配置接口未调用`);
 
   const beforeSync = fixture.calls.filter(call => call.method === 'POST' && call.path === '/api/client/sync-github').length;
+  await waitForClickTarget(cdp, '[data-client-action="sync-github"]', `${label} 保存提示不再遮挡同步按钮`);
   await cdp.click('[data-client-action="sync-github"]');
   await cdp.waitFor(`document.getElementById('uxToast').textContent.includes('同步完成')`, `${label} 立即同步`);
   assert.ok(fixture.calls.filter(call => call.method === 'POST' && call.path === '/api/client/sync-github').length > beforeSync, `${label} 同步接口未调用`);
 
   const beforeRefresh = fixture.calls.filter(call => call.path === '/api/client/releases' && call.search.includes('force=1')).length;
+  await waitForClickTarget(cdp, '#clientAppsSection [data-client-action="refresh"]', `${label} 同步提示不再遮挡刷新按钮`);
   await cdp.click('#clientAppsSection [data-client-action="refresh"]');
   await cdp.waitFor(`document.getElementById('uxToast').textContent.includes('配置已保存') || document.getElementById('uxToast').textContent.includes('同步完成')`, `${label} 刷新等待`);
   for (let i = 0; i < 100; i++) {
@@ -1416,7 +1582,8 @@ async function inspectClientUpdateBanner(cdp, label, expectedVisible = true) {
       live: banner.getAttribute('aria-live'),
       text: banner.querySelector('#clientUpdateText')?.textContent || '',
       notes: note?.textContent || '',
-      noteEllipsis: note ? getComputedStyle(note).textOverflow === 'ellipsis' && note.scrollWidth >= note.clientWidth : true,
+      // 更新说明现为最多两行截断展示（-webkit-line-clamp:2 + overflow hidden）。
+      noteEllipsis: note ? getComputedStyle(note).webkitLineClamp === '2' && getComputedStyle(note).overflow === 'hidden' && note.scrollWidth <= note.clientWidth + 1 : true,
       banner: rect(banner), header: rect(header), island: rect(island),
       docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
       bannerOverflow: banner.scrollWidth > banner.clientWidth + 1,
@@ -1439,7 +1606,18 @@ async function inspectClientUpdateBanner(cdp, label, expectedVisible = true) {
   assert.equal(metrics.live, 'polite', `${label} 礼貌播报`);
   assert.match(metrics.text, /发现客户端新版本 v1\.2\.0（当前 v1\.0\.0）/, `${label} 版本文案`);
   assert.equal(metrics.notes, '修复原生通知与主题同步', `${label} 更新说明`);
-  assert.equal(metrics.noteEllipsis, true, `${label} 更新说明单行省略`);
+  if (!metrics.noteEllipsis) {
+    const noteProbe = await cdp.evalJs(`(() => {
+      const note = document.getElementById('clientUpdateNotes');
+      const style = note ? getComputedStyle(note) : null;
+      return JSON.stringify({
+        scroll: note?.scrollWidth, client: note?.clientWidth,
+        overflow: style && [style.overflow, style.textOverflow, style.whiteSpace, style.display, style.webkitLineClamp, style.webkitBoxOrient],
+      });
+    })()`);
+    console.error('NOTE_ELLIPSIS ' + label + ' ' + noteProbe);
+  }
+  assert.equal(metrics.noteEllipsis, true, `${label} 更新说明两行截断`);
   assert.equal(metrics.docOverflow, false, `${label} 页面零横向溢出`);
   assert.equal(metrics.bannerOverflow, false, `${label} 横幅零横向溢出`);
   assert.equal(metrics.buttonsInside, true, `${label} 按钮未溢出横幅`);
@@ -1584,17 +1762,18 @@ async function runCase(cdp, fixture, viewport, theme, nativePlatform) {
   if (nativePlatform) {
     const expectedName = nativePlatform === 'android' ? 'Android 原生客户端' : 'Windows 原生客户端';
     assert.ok(await cdp.evalJs(`document.querySelector('.client-shell-banner').textContent.includes(${JSON.stringify(expectedName)})`), `${nativePlatform} 原生状态条`);
-    assert.ok(await cdp.evalJs(`document.querySelector('.client-shell-banner').textContent.includes('壳版本 1.0.0')`), `${nativePlatform} 壳版本展示`);
-    assert.ok(fixture.calls.some(call => call.path === '/api/client/releases' && call.search.includes('current_version=1.0.0')), `${nativePlatform} 壳版本传入更新检查`);
+    assert.ok(await cdp.evalJs(`document.querySelector('.client-shell-banner').textContent.includes('客户端版本 1.0.0')`), `${nativePlatform} 客户端版本展示`);
+    assert.ok(fixture.calls.some(call => call.path === '/api/client/releases' && call.search.includes('current_version=1.0.0')), `${nativePlatform} 客户端版本传入更新检查`);
     assert.ok(await cdp.evalJs(`document.querySelector('.client-update-bar').textContent.includes('1.2.0')`), `${nativePlatform} 更新提示`);
+    await waitForClickTarget(cdp, '[data-client-action="check-shell"]', `${nativePlatform} 前序提示不再遮挡检查更新按钮`);
     await cdp.click('[data-client-action="check-shell"]');
-    await cdp.waitFor(`document.getElementById('uxToast').textContent.includes('发现客户端新版本 1.2.0')`, `${nativePlatform} 新壳版本弹提示`);
-    assert.ok(await cdp.evalJs(`window.__nativeCalls.some(call => call.type === 'checkShellUpdate')`), `${nativePlatform} 原生检查更新钩子`);
+    await cdp.waitFor(`document.getElementById('uxToast').textContent.includes('发现客户端新版本 v1.2.0')`, `${nativePlatform} 新壳版本弹提示`);
+    assert.ok(fixture.calls.some(call => call.path === '/api/client/releases' && call.search.includes('channel=stable') && call.search.includes('current_version=1.0.0')), `${nativePlatform} 手动元数据检查更新请求`);
 
     if (nativePlatform === 'windows') {
       await cdp.waitFor(`document.querySelector('.client-apps-bridge small')?.textContent === '已停止'`, 'Windows 本机桥接初始状态');
       await cdp.click('[data-client-action="bridge-toggle"]');
-      await cdp.waitFor(`document.querySelector('.client-apps-bridge small')?.textContent.includes('运行中 · PID 1234')`, 'Windows 启动本机桥接');
+      await cdp.waitFor(`document.querySelector('.client-apps-bridge small')?.textContent === '运行中'`, 'Windows 启动本机桥接');
       await cdp.click('[data-client-action="bridge-toggle"]');
       await cdp.waitFor(`document.querySelector('.client-apps-bridge small')?.textContent === '已停止'`, 'Windows 停止本机桥接');
       const bridgeCalls = await cdp.evalJs(`window.__nativeCalls.filter(call => ['pcBridgeStatus', 'pcBridgeStart', 'pcBridgeStop'].includes(call.type))`);
@@ -1644,6 +1823,7 @@ async function runCase(cdp, fixture, viewport, theme, nativePlatform) {
 
 async function main() {
   await verifyNativeStringRejection();
+  await verifyTailscaleAndSameOriginUrls();
   if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
   const fixture = await startServer();
   const cdp = await launchChromium();

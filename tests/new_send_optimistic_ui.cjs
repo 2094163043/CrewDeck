@@ -19,6 +19,13 @@ const source = "(() => {\n'use strict';\n" + modules
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+class TestFormData {
+  constructor() { this.entries = []; }
+  append(name, value, filename) { this.entries.push({name, value, filename}); }
+  get(name) { return this.entries.find(item => item.name === name)?.value ?? null; }
+  getAll(name) { return this.entries.filter(item => item.name === name).map(item => item.value); }
+}
+
 function element() {
   return {
     value: '', style: {}, hidden: false, innerHTML: '', textContent: '', dataset: {}, children: [],
@@ -38,7 +45,9 @@ function boot() {
   const ctx = {
     __apiFetch: async () => { throw new Error('未配置测试响应'); },
     __requests: requests, __toasts: toasts, __renderCalls: renderCalls, __rowNodes: rowNodes,
-    crypto: require('node:crypto'), console, setTimeout, clearTimeout,
+    crypto: require('node:crypto'), console, setTimeout, clearTimeout, queueMicrotask: () => {},
+    FormData: TestFormData,
+    FileReader: class { readAsDataURL() { throw new Error('附件发送不得调用 FileReader 进行 Base64 编码'); } },
     performance: { now: () => 123 }, innerWidth: 1280, innerHeight: 800,
     navigator: { connection: { saveData: false } },
     window: { getSelection: () => null }, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
@@ -48,10 +57,12 @@ function boot() {
     URL: { createObjectURL: () => 'blob:preview', revokeObjectURL() {} },
     AbortController, requestAnimationFrame: fn => setTimeout(fn, 0),
     WebSocket: class { constructor(url) { this.url = url; this.readyState = 1; } close() { this.readyState = 3; } },
-    document: { hidden: false, visibilityState: 'visible', getElementById: getElement, querySelector: () => null, querySelectorAll: () => [], createElement: () => element() },
+    document: { hidden: false, visibilityState: 'visible', getElementById: getElement, querySelector: () => null, querySelectorAll: () => [], createElement: () => element(), documentElement: { getAttribute: () => null, setAttribute() {}, removeAttribute() {} } },
   };
   const apiFetch = (url, options = {}) => {
-    requests.push({ url, options, body: options.body ? JSON.parse(options.body) : null });
+    const form = options.body instanceof TestFormData ? options.body : null;
+    requests.push({ url, options, form, files: form?.getAll('files') || [],
+      body: form ? JSON.parse(form.get('payload')) : options.body ? JSON.parse(options.body) : null });
     // 偏好定时器可能跨用例收尾，统一消费，避免污染下一个用例的发送模拟。
     if (url === '/api/ui-prefs') return Promise.resolve({ ui_prefs: {} });
     return ctx.__apiFetch(url, options);
@@ -117,8 +128,8 @@ function optimisticRow(ctx, id) {
 async function testInstantSidebarAndHighPriority() {
   const ctx = boot(), response = deferred(); prepare(ctx, '# 修复登录问题\n> 忽略这段引用\n```js\n忽略代码```\n补充背景');
   ctx.state.threadSubagentOverrides.__draft__ = { agent: 'reviewer' };
-  const image = { name: '截图.png', type: 'image/png', size: 3 };
-  ctx.setEncoder(file => Promise.resolve({ name: file.name, data: 'YQ==' }));
+  const image = new File(['hello'], '截图.png', {type: 'image/png'});
+  ctx.setEncoder(() => { throw new Error('附件不得进行 Base64 预编码'); });
   ctx.queueFiles([image]);
   ctx.__apiFetch = (url, options) => {
     assert.equal(url, '/api/threads/new/send-with-files');
@@ -140,7 +151,10 @@ async function testInstantSidebarAndHighPriority() {
   assert.equal(ctx.requests.length, 1);
   assert.equal(ctx.requests[0].body.client_thread_id, thread.id);
   assert.equal(ctx.requests[0].options.priority, 'high');
-  assert.equal(ctx.requests[0].body.attachments[0].data, 'YQ==');
+  assert.ok(ctx.requests[0].form instanceof TestFormData, '新会话附件必须使用 FormData multipart');
+  assert.equal(ctx.requests[0].body.text, '# 修复登录问题\n> 忽略这段引用\n```js\n忽略代码```\n补充背景');
+  assert.deepEqual(ctx.requests[0].files, [image], '新会话附件必须以原始 File 提交');
+  assert.equal(ctx.requests[0].body.attachments, undefined, 'payload 不得携带 Base64 附件');
   assert.equal(ctx.draft('new').text, ''); assert.equal(ctx.draft('new').attachments.length, 0);
   assert.equal(ctx.__renderCalls[0].has(thread.id), true, '首帧必须按新编号局部刷新侧栏');
   response.resolve(sendResponse(thread.id));

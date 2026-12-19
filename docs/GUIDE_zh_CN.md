@@ -6,7 +6,7 @@
 
 ## 支持的原生 AI CLI 与接入方式
 
-CrewDeck 不重写模型协议，也不把官方 CLI 的能力裁剪成一组聊天接口。工作台发现本机 CLI 后，直接启动对应的官方原生进程；你在终端里登录的账号、订阅配额、工具链、MCP、Skills、插件和斜杠命令继续由该 CLI 自己管理。命令行子代理也走同一条原生驱动链路。想让 AI Agent 替你自动完成三体分工配置，请把 [Agent 启动协议](AGENT_START.md) 丢给它。CrewDeck v1.3.0 新增 Qoder、WorkBuddy 中国站 / 国际站、单账号并发均衡、通用账号 API Key 生命周期、429 冷却、本机按需单文件取件、IM 多实例与租约安全的蓝绿排空；Agent OS 等既有能力继续保留。
+CrewDeck 不重写模型协议，也不把官方 CLI 的能力裁剪成一组聊天接口。工作台发现本机 CLI 后，直接启动对应的官方原生进程；你在终端里登录的账号、订阅配额、工具链、MCP、Skills、插件和斜杠命令继续由该 CLI 自己管理。命令行子代理也走同一条原生驱动链路。想让 AI Agent 替你自动完成三体分工配置，请把 [Agent 启动协议](AGENT_START.md) 丢给它。CrewDeck v1.4.0 新增 local / vps 双运行形态（`HUB_RUNTIME_PROFILE`）、Default / Linear / Paper 三套视觉主题与强调色、托管自动（`managed_auto`）权限门控、AGY Google Workspace Team 配额与 Dots 90% 额度自动熔断、本机首启引导 / Cmd+K / 预览批注 / 局域网扫码接力、VPS Playwright 实时观察窗、多标签侧边隐藏终端、200 MiB 视频附件与账号每日自动拉取新模型；同时保留 Qoder、WorkBuddy 中国站 / 国际站、单账号并发均衡、通用账号 API Key 生命周期、429 冷却、本机按需单文件取件、IM 多实例与 Agent OS 等能力。
 
 ### 系统运行条件
 
@@ -14,9 +14,9 @@ CrewDeck 不重写模型协议，也不把官方 CLI 的能力裁剪成一组聊
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 轻量单人 / 最低可运行 | 1–2 核 | 最低 2 GB，推荐 3–4 GB | 30 GB SSD | 2 GB | 1 个 CLI 或 API；不开本地标题模型与 Playwright |
 | 推荐日常多引擎 | 4 核 | 8 GB | 60–80 GB SSD | 4–8 GB | 2–4 路并行；可选 1 个轻量本地标题模型 |
-| 高并发 / 浏览器验收 + 本地模型 | 8–16 核 | 16–32 GB | 150–250 GB NVMe/SSD | 8–16 GB | 4–8 路子代理、Chromium、双本地标题模型、蓝绿发布 |
+| 高并发 / 浏览器验收 + 本地模型 | 8–16 核 | 16–32 GB | 150–250 GB NVMe/SSD | 8–16 GB | 4–8 路子代理、Chromium / Playwright、双本地标题模型 |
 
-无需 GPU 或外置数据库，内置 SQLite。内存主要被 Hub、并发 Node/CLI/MCP、可选 Chromium / 本地标题模型与蓝绿短暂双槽占用；硬盘主要被仓库、`node_modules`、CLI、模型权重、SQLite/WAL 与附件缓存占用。源码安装要求 Python 3.11+，强烈建议 Git；只有重建前端时才需要 Node.js 22+。
+无需 GPU 或外置数据库，内置 SQLite。内存主要被 Hub、并发 Node/CLI/MCP、可选 Chromium / 本地标题模型与 VPS Playwright 观察窗占用；硬盘主要被仓库、`node_modules`、CLI、模型权重、SQLite/WAL 与附件缓存占用。源码安装要求 Python 3.11+，强烈建议 Git；只有重建前端时才需要 Node.js 22+。桌面安装包内嵌后端引擎，不要求预装 Python。
 
 ### 支持的 CLI 清单
 
@@ -112,7 +112,35 @@ export KIMI_MODEL_NAME='kimi-for-coding'
 
 本机账本记录 Token、缓存命中、TTFT / TPS、上下文占用、可获取的配额窗口与等效费用。配额看板与预测用于规划，**不会自动派单**；同渠道内显式锁号仍然优先，并发槽位在可用账号间均衡分配，429 冷却账号会被暂时跳过。自定义 API 渠道可设置每日 / 累计费用限额，达到配置限额后停止请求；配置限额却无法安全计费的请求也会被阻止。各服务商的配额与账单页面仍是最终依据；CrewDeck 不承诺跨渠道故障转移，也不把预测当成账单保证。
 
-## v1.3.0 账号、本机文件与 IM 控制
+## v1.4.0 运行形态、账号、本机文件与 IM 控制
+
+### Local 与 VPS 双运行形态（`HUB_RUNTIME_PROFILE`）
+
+CrewDeck v1.4.0 通过环境变量 `HUB_RUNTIME_PROFILE` 显式区分 `local` 与 `vps` 两种运行形态。桌面安装包（Windows / macOS / Linux）与桌面外壳默认启用 `local`，展示本机文件选择、预览批注等本地能力并隐藏服务器专属选项；云服务器与容器默认按 `vps` 处理，保留出口节点、PC Bridge 与管理员面板。显式设置 `local` 或 `vps` 时以环境变量为准，未知值按 `vps` 保守处理。
+
+### 三套视觉主题与强调色
+
+「设置 → 外观」提供三套视觉预设：Default（默认）、Linear（冷静极客）与 Paper（温润纸张），并支持自定义强调色。预设只调整视觉层级、底色与氛围，不改变内容布局；选择会持久化并同步到已登录端。
+
+### 托管自动（`managed_auto`）权限门控
+
+底栏权限档新增「托管自动（`managed_auto`）」：常规读写操作自动放行，删改越界、高危命令与敏感动作会弹出审批卡，由用户确认或拒绝后继续；审批不可用或评估异常时按 Fail-Closed 挂起等待审批。需要严格只读的红线任务仍使用「只读规划」或人工审批。
+
+### AGY Google Workspace Team 配额与 Dots 90% 额度自动熔断
+
+AGY 配额探测可识别 Google Workspace Team Standard / Team Premium、Gemini for Business 等企业套餐，并展示 Teams Quota / Workspace AI Credits 窗口（以账号实际套餐为准）。Dots 常驻任务默认启用 90% 额度保护阈值：账号额度使用率达到阈值时跳过本轮派发并记录跳过原因，阈值可逐任务配置（1–100，留空或 0 关闭），不影响正常调度节奏。
+
+### 首启引导、快捷面板、预览批注与局域网扫码接力
+
+本机 `local` 模式首次启动提供「3 步开干引导」：选择工作区、扫描本机 CLI、设置默认权限档（默认推荐 `managed_auto`），可跳过并在之后重新打开。`Cmd/Ctrl+K` 命令面板聚合 `/split`、`/diff`、Worktree、`AGENTS.md`、插件中心与文件实时预览；Git Diff 与子代理详情支持行内批注并加入引用或立即返工。设置页新增「手机扫码接力（局域网 / Tailscale）」：生成一次性高熵配对二维码，手机与主机同局域网或同 Tailnet 时扫码即可复用现有 PWA 与鉴权 Cookie；令牌仅保存 SHA-256 哈希、默认 5 分钟有效且一次消费。
+
+### VPS Playwright 实时观察窗与多标签侧边隐藏终端
+
+VPS 工作台右侧 Dock 提供「观察窗」页签，展示 Playwright 驱动的实时浏览器快照，快照按会话落盘并通过 WebSocket 推送轻量更新；观察窗为只读副屏，不提供写控制，小内存机器默认不启用。终端面板支持多标签，并可隐藏到右侧边继续在后台运行，按需恢复且不中断进程。
+
+### 200 MiB 视频附件与账号每日自动拉取新模型
+
+消息附件支持视频，单条消息附件合计上限提升至 **200 MiB**，超限返回 413；附件缓存与清理按配额执行。账号每日首次使用会自动拉取该账号可用新模型列表（默认开启，可在设置中关闭），拉取记录按账号保存，避免重复探测。
 
 ### 单账号并发与 429 冷却
 
@@ -128,11 +156,11 @@ export KIMI_MODEL_NAME='kimi-for-coding'
 
 ### IM 多实例与提问直达
 
-微信、飞书、Telegram 支持多实例，每个实例独立配对、默认路由、白名单与运行状态，并共享跨槽持久化。主线程与子代理提问可渲染到来源聊天，直接回答后等待中的任务继续运行。
+微信、飞书、Telegram 支持多实例，每个实例独立配对、默认路由、白名单与运行状态，并共享持久化数据。主线程与子代理提问可渲染到来源聊天，直接回答后等待中的任务继续运行。
 
 ### 轻量 SWR 用量账本
 
-用量读取采用 Stale-While-Revalidate（过期数据先返回、后台刷新），失败轮次不计入已完成轮次汇总。另一槽写入产生 SQLite `data_version` 变化时，`/ws/events` 会刷新，分析页与实时状态无需整页重载。
+用量读取采用 Stale-While-Revalidate（过期数据先返回、后台刷新），失败轮次不计入已完成轮次汇总。SQLite `data_version` 变化时，`/ws/events` 会刷新，分析页与实时状态无需整页重载。
 
 ## 完整使用说明（5 分钟上手）
 
@@ -140,7 +168,7 @@ export KIMI_MODEL_NAME='kimi-for-coding'
 
 **推荐：直接安装桌面版**
 
-从 GitHub Releases 下载 Windows `.exe`、macOS `.dmg` 或 Linux `.AppImage` / `.deb` 安装包。桌面安装包已内嵌独立后端引擎，无需预装 Python 或配置 Tailscale；首次启动可一键选择「本机工作台」或连接远程 VPS，之后启动自动进入已选工作台。
+从 GitHub Releases 下载 Windows `.exe`、macOS `.dmg` 或 Linux `.AppImage` / `.deb` 安装包；手机接力可另下 Android `.apk`。桌面安装包已内嵌独立后端引擎并自动启用 `HUB_RUNTIME_PROFILE=local`，无需预装 Python 或配置 Tailscale；首次启动可一键选择「本机工作台」或连接远程 VPS，之后启动自动进入已选工作台。
 
 **源码运行：跨平台一键启动（自动配置虚拟环境并打开浏览器）**
 
@@ -181,12 +209,14 @@ python app.py
 | **工作区规则与完成提醒** | 在 `AGENTS.local.md` 维护项目专属规则；长任务需要离开电脑时，开启「设置 → 通知 → 系统桌面通知」。 |
 | **网络代理出口** | 按需配置代理；直连已经可用时保持原样即可。 |
 
-### 桌面版 EXE 首次启动与推荐向导
+### 本机首启引导与桌面版首次启动
 
 Windows 安装版首次启动是真实的两步流程：
 
 1. **连接选择页（必选）：**选择「使用本机工作台」或「连接远程 VPS」。
 2. **推荐设置向导（可跳过）：**进入工作台后自动弹出「推荐设置向导」，可点「应用推荐设置」一键生效，也可点「跳过，以后再说」直接开始对话；之后可随时在设置里再次打开。后续启动会沿用已选连接档案。
+
+本机 `local` 模式首次进入还会显示「3 步开干引导」：选择工作区目录 → 扫描并确认本机 CLI 状态 → 设置默认权限档（推荐「托管自动（`managed_auto`）」）；同样可跳过并在之后重新打开。
 
 ### 步骤 3：接入与管理你的 AI CLI
 
@@ -234,6 +264,7 @@ cd CrewDeck
 | `读写执行` | 主 CLI 直接修改文件、运行命令 | 明确的修复、重构与自动化任务 |
 | `只读规划` | 强制只读巡检出方案，确认后一键批准执行 | 先看改动范围、风险评估与实施步骤 |
 | `主审子做` | 主模型只读拆解与核验，执行委派给子代理 | 多文件、跨引擎、需要独立验收的复杂改动 |
+| `托管自动`（`managed_auto`） | 常规读写自动放行，删改越界与高危命令弹审批卡 | 希望少打断、同时保留高危动作审批的日常任务 |
 
 「主审子做」会给子代理加 `--allowed-paths` 文件级写锁。多个子代理修改重叠路径时按锁排队，等锁期间暂停运行且不消耗 Token；主模型最后检查净 Diff 与测试结果，不打「自述通过」的分。
 
@@ -326,26 +357,29 @@ printf '%s\n' "总结当前目录的模块边界" | \
 ./bin/dsh-auth --status   # 只查看配置状态与凭据文件位置
 ```
 
-#### `./scripts/bluegreen_deploy.sh`：VPS 双槽蓝绿发布
+#### 单实例 systemd 与 Docker 部署（VPS）
 
 ```bash
-# 首次从单实例迁到双槽：确认会话与队列为空，在维护窗口执行
-./scripts/bluegreen_deploy.sh --bootstrap
+# 首次初始化虚拟环境与依赖
+./start.sh
 
-# 日常发布：启动空闲槽、切流并开始排空旧槽
-./scripts/bluegreen_deploy.sh
+# 单实例 systemd：使用 deploy/systemd/ 模板，显式设置运行形态与监听地址
+# HUB_RUNTIME_PROFILE=vps
+# HUB_HTTP_HOST=127.0.0.1
+# HUB_HTTP_PORT=18880
+sudo systemctl enable --now crewdeck-hub
+sudo systemctl status crewdeck-hub
 
-# 日常发布并等待旧槽排空退出
-./scripts/bluegreen_deploy.sh --wait
+# Docker Compose（隔离环境或纯 API 渠道）
+docker compose up -d
+docker compose logs -f crewdeck-hub
 
-# 查看当前主槽、旧槽状态与暂停队列
-./scripts/bluegreen_deploy.sh --status
-
-# 打印回滚操作指引；脚本不会自动覆盖当前源码或删除数据
-./scripts/bluegreen_deploy.sh --rollback
+# 升级流程：备份数据与源码，替换新版本后重启单实例服务
+sudo systemctl restart crewdeck-hub
+curl -fsS http://127.0.0.1:18880/api/health
 ```
 
-蓝绿脚本会按 systemd 状态执行操作，需要相应主机的服务管理权限。发布前先备份源码与数据，并确认新版本已通过语法检查和健康检查。
+单实例服务只监听回环 `127.0.0.1:18880`，由 Caddy 或 Tailscale Serve 对外提供 HTTPS 入口；发布前先备份 `data/` 与源码，并确认新版本通过语法检查和健康检查。
 
 ## 两种打开方式 · 一套工作台
 
@@ -355,9 +389,9 @@ printf '%s\n' "总结当前目录的模块边界" | \
 | :--- | :--- | :--- |
 | **一句话定位** | 原生 AI CLI 的统一图形工作台 | 7×24 跨端远程 AI 中枢 |
 | **前置条件** | 无需 VPS、域名、Tailscale；内存最低 2 GB，推荐 3–4 GB | 一台常在线主机；日常多引擎推荐 4 核 / 8 GB，可选域名 |
-| **启动方式** | `python app.py`，打开 `127.0.0.1:18880` | systemd 常驻，反代到固定入口 `18880` |
+| **启动方式** | 桌面安装包自动 `HUB_RUNTIME_PROFILE=local`，或 `python app.py` 打开 `127.0.0.1:18880` | 单实例 systemd 或 Docker，`HUB_RUNTIME_PROFILE=vps`，监听 `127.0.0.1:18880` |
 | **访问入口** | 本机浏览器 | Tailscale 内网免登 / 公网密码，双模鉴权 |
-| **升级体验** | 重启进程 | 蓝绿双槽排空，无感发布 |
+| **升级体验** | 应用内更新或重启进程 | 备份 `data/` 与源码后替换版本并重启单实例服务 |
 | **跨端能力** | 本机浏览器 | 手机 PWA + 六端原生客户端 + IM 双向遥控 |
 | **网络出口** | 本机直连或自定义代理 | Fail-Closed 多出口路由，按引擎 / 会话分流 |
 | **适合谁** | 想把 Claude Code、Codex、AGY 等 CLI 收进一个图形界面的人 | 想让长任务在关机后继续跑、随时用手机接手的人 |
@@ -376,7 +410,7 @@ cd CrewDeck
 ./start.sh
 ```
 
-长期常驻可配合 `deploy/systemd/` 单元开启双槽蓝绿。首次执行 `./scripts/bluegreen_deploy.sh --bootstrap` 前，必须确认会话与队列为空，并在独立 SSH 终端的空闲维护窗口进行；日常发布使用部署脚本，禁止直接 `systemctl restart`。
+长期常驻可配合 `deploy/systemd/` 单实例单元常驻。服务显式设置 `HUB_RUNTIME_PROFILE=vps`、`HUB_HTTP_HOST=127.0.0.1`、`HUB_HTTP_PORT=18880`；升级时备份 `data/` 与源码，替换版本后执行 `sudo systemctl restart crewdeck-hub` 并复查 `/api/health`。
 
 - **方式 B（Docker 一键启动，适合隔离环境与 API 渠道）**：
 
@@ -409,12 +443,12 @@ tailscale serve --bg http://127.0.0.1:18880
 
 ## 六端原生客户端、M4 图标与 Release 回滚
 
-CrewDeck v1.3.0 提供 Windows、macOS、Linux、Android、iOS、HarmonyOS 六端原生客户端与 Web/PWA。桌面端内嵌后端与 PC 本机取件插件，移动端共用连接页；官方产物统一发布在 [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest)。
+CrewDeck v1.4.0 提供 Windows、macOS、Linux、Android、iOS、HarmonyOS 六端原生客户端与 Web/PWA。桌面端内嵌后端（自动 `HUB_RUNTIME_PROFILE=local`）与 PC 本机取件插件，移动端共用连接页；官方产物统一发布在 [GitHub Releases](https://github.com/2094163043/CrewDeck/releases/latest)。
 
 - **M4 图标**：`clients/scripts/build_icons.py` 从统一矢量母版生成全端尺寸，修改后运行 `python3 clients/scripts/build_icons.py`。
 - **共享连接资源**：`clients/scripts/sync_connect_assets.mjs` 同步 Android / iOS / HarmonyOS，使用 `node clients/scripts/sync_connect_assets.mjs --check` 验活。
 - **Release 产物**：桌面与 Android 为必需任务；iOS（`.ipa` / TestFlight）与鸿蒙（`.hap`）为可选构建，可能跳过，以实际附件为准。`SHA256SUMS.txt` 校验下载，更新签名与 `releases-manifest.json` 支持应用内更新。
-- **回滚路径**：升级前保留下一个版本安装包与兼容数据备份；原生客户端装回旧包并恢复数据。自建蓝绿部署用 `./scripts/bluegreen_deploy.sh --status` 查状态，`--rollback` 只打印非破坏性指引。
+- **回滚路径**：升级前保留上一版本安装包与兼容数据备份；原生客户端装回旧包并恢复数据。自建服务器部署恢复上一版本源码与备份的 `data/` 目录，然后重启单实例服务。
 - **兼容标识**：从 `tail-ai-hub` 升级后继续保留 `dev.tailai.client`、Tauri 更新公钥、`window.TailAINative`、`tailai.servers.v1`；当前入口为 `bin/crewdeck-subagent`，`bin/tailai-subagent` 保留为兼容别名。
 
 ### 首次启动说明
@@ -423,30 +457,31 @@ Windows 开源构建暂未商业签名，遇到 SmartScreen 可选择「更多�
 
 ## 系统架构
 
-<img src="images/architecture.svg" alt="CrewDeck v1.3.0 架构：多端接入、控制面、原生引擎、安全出口与蓝绿路由" width="100%" />
+<img src="images/architecture.svg" alt="CrewDeck v1.4.0 架构：多端接入、控制面、原生引擎与安全出口" width="100%" />
 
 | 层级 | 职责 | 关键点 |
 | :--- | :--- | :--- |
 | **多端接入层** | 浏览器、手机 PWA、六端原生客户端、IM 机器人、命令行 Harness | 共用会话、配对与权限边界 |
-| **CrewDeck 控制面** | 会话与线程、任务队列、写锁、租约与恢复、用量账本、配对与权限、CLI / ACP 目录与扩展启停 | 本机单实例，或 VPS 上的蓝绿双槽；固定入口由路由持有 |
+| **CrewDeck 控制面** | 会话与线程、任务队列、写锁、租约与恢复、用量账本、配对与权限、CLI / ACP 目录与扩展启停 | 单实例运行；本机 `local` 或服务器 `vps` 由 `HUB_RUNTIME_PROFILE` 区分 |
 | **原生 CLI 执行与安全出口层** | 启动本机官方 CLI 进程，或连接自定义 API 渠道 | CLI 自己管理 OAuth、工具链、MCP、Skills 与插件；上游出口策略 Fail-Closed |
 
-数据流可以概括成四步：任一端发起请求 → 固定入口 `18880` 的路由按 `thread_id` 选择槽位 → Hub 启动对应原生 CLI 子进程，工具调用与流式输出经 `/ws/events` 回传 → 上游请求按出口规则发出，Token 与费用写入本机账本。
+数据流可以概括成四步：任一端发起请求 → 单实例 Hub 在 `127.0.0.1:18880` 接收并鉴权 → Hub 启动对应原生 CLI 子进程，工具调用与流式输出经 `/ws/events` 回传 → 上游请求按出口规则发出，Token 与费用写入本机账本。
 
 ```text
-                      ┌──────────────────────┐
- Caddy / tailscale ──▶│  router  :18880      │  固定入口，切槽在这里发生
-                      └───────┬───────┬──────┘
-                     blue     │       │     green
-                  :18881 ─────┘       └───── :18882
-                  :18891 出口代理           :18892 出口代理
+                      ┌──────────────────────────────┐
+ Caddy / tailscale ──▶│  CrewDeck Hub  :18880        │  单实例，监听回环
+                      └──────────────┬───────────────┘
+                                     │
+                          原生 CLI / API 渠道
+                                     │
+                          上游出口（可选代理）
 ```
 
-蓝绿两槽都只监听回环，Caddy 与 `tailscale serve` 永远只指向 `18880`。发布时新槽先起，路由切流，旧槽排空后以状态码 0 退出并保持停止；在跑的任务不会被 restart 打断。路由按 `thread_id` 或 `pc_session_id` 把在跑会话的 HTTP 控制请求与 WebSocket 继续转发到旧槽；旧槽返回带 `X-TailAI-Draining: 1` 的 HTTP 503 时，路由自动向主槽重试。新槽通过 SQLite `data_version` 感知另一槽写入并刷新 `/ws/events`。启动恢复只回收所属进程已退出或租约过期的僵尸任务，禁止批量中断全部 `running` / `streaming` 会话。
+单实例 Hub 只监听回环地址，Caddy 与 `tailscale serve` 永远只指向 `18880`。启动恢复只回收所属进程已退出或租约过期的僵尸任务，不会批量中断全部 `running` / `streaming` 会话；SQLite `data_version` 变化会刷新 `/ws/events`。
 
 ## 七大核心场景
 
-下面七个场景对应工作台中的真实功能路径，并附可以直接复制的命令或配置。v1.3.0 的架构图与七张新版界面图统一展示在 [README 第 3 节](../README_zh_CN.md#architecture)，本文聚焦实际操作路径。
+下面七个场景对应工作台中的真实功能路径，并附可以直接复制的命令或配置。v1.4.0 的架构图与七张新版界面图统一展示在 [README 第 3 节](../README_zh_CN.md#architecture)，本文聚焦实际操作路径。
 
 ### 1. 多引擎 CLI 工作台：一个窗口，上下文不断线
 
@@ -490,7 +525,7 @@ xdg-open http://127.0.0.1:18880    # Linux / WSL2
 
 配合 5 小时限额、周限额与重置倒计时，能提前判断今天还能不能跑完一个大任务；对话底栏显示当前会话真实占用，比如 `44.7k / 272k`，不是一个笼统的百分比。逐步耗时、TTFT（首 Token 时间）与 TPS（每秒生成 Token 数）可在运行监控中查看。
 
-账本采用轻量 SWR（过期数据先返回、后台刷新）与 `usage_revision` 水位缓存，后台用 WAL PASSIVE 检查点摊平写入开销，接口默认走 orjson 快速编码。失败轮次不计入已完成轮次汇总；跨槽写入的 `data_version` 变化会刷新 `/ws/events`，终态用量及时更新，流式中间态不会反复触发重算。
+账本采用轻量 SWR（过期数据先返回、后台刷新）与 `usage_revision` 水位缓存，后台用 WAL PASSIVE 检查点摊平写入开销，接口默认走 orjson 快速编码。失败轮次不计入已完成轮次汇总；SQLite `data_version` 变化会刷新 `/ws/events`，终态用量及时更新，流式中间态不会反复触发重算。
 
 ```bash
 # 账本就在本机数据目录里，随 data/ 一起备份即可
@@ -685,7 +720,8 @@ python scripts/privacy_audit.py --root . \
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `HUB_HTTP_HOST` | `127.0.0.1` | 监听地址，公网部署保持回环交由反向代理 |
-| `HUB_HTTP_PORT` | `18880` | 服务端口（单实例直启或蓝绿单槽配置） |
+| `HUB_HTTP_PORT` | `18880` | 服务端口（默认 18880） |
+| `HUB_RUNTIME_PROFILE` | 桌面端 `local`，其余 `vps` | 运行形态：`local` 本机桌面 / 个人电脑，`vps` 云服务器 / 常在线主机；显式配置优先 |
 | `HUB_APP_ROOT` | 项目根目录 | 应用与 `data/` 存储根目录 |
 | `HUB_RUN_AS_USER` | `tailai` | 服务器模式下运行引擎 CLI 与网页终端的系统用户；后台以 root 启动时降权到该用户，系统中不存在该用户时以当前用户运行；设为空字符串表示不切换 |
 | `TAILAI_LOCAL_MEDIA_EXTRA_ROOTS` | 空 | 额外允许图片预览的本地根目录（默认已含工作区与 `/tmp`） |
@@ -703,13 +739,13 @@ python scripts/privacy_audit.py --root . \
 ## 安全与隐私设计
 
 1. **默认不暴露公网**：只绑定 `127.0.0.1`，要远程访问就加反向代理和密码，或者走 Tailscale 身份，二者可同时开启。
-2. **控制面只对回环开放**：`/internal/runtime-status`、`/internal/drain`、`/__router__/*` 仅接受本机直连，并用 `ss --cgroup` 校验套接字归属，代理转发一律拒绝。
+2. **控制面只对回环开放**：`/internal/runtime-status`、`/internal/drain` 等内部控制接口仅接受本机直连，并用 `ss --cgroup` 校验套接字归属，代理转发一律拒绝。
 3. **Fail-Closed 出口**：选定代理不可用时请求失败并明确报错，不会静默回落到直连，避免真实来源暴露。
 4. **一次性配对**：IM 绑定使用短时效配对码，绑定成功即失效；解绑后旧会话立即失去控制权限。
-5. **0600 控制面令牌**：`data/runtime/control.token` 以原子方式创建，权限固定为 `0600`；内部切流、排空与状态接口同时校验回环来源和 `X-TailAI-Control-Token`。
+5. **0600 控制面令牌**：`data/runtime/control.token` 以原子方式创建，权限固定为 `0600`；内部控制接口同时校验回环来源和 `X-TailAI-Control-Token`。
 6. **会话写入有边界**：浏览器写请求校验同源 `Origin` / `Sec-Fetch-Site`，请求体有上限，退出登录强制 POST；原生 CLI 的工具执行仍受所选权限模式与子代理写锁约束。
 7. **数据留在本机**：会话、附件、用量账本全部落在本地 SQLite 与数据目录，不上传任何第三方分析服务；各 CLI 自己的遥测行为仍由对应官方 CLI 控制。
-8. **`auth_sessions` 跨槽即时下线**：登录会话写入共享数据库并带 `auth_version`；修改密码、退出登录或撤销会话会提升版本，蓝绿两槽都拒绝旧 Cookie，避免切槽后旧登录继续有效。
+8. **`auth_sessions` 即时下线**：登录会话写入数据库并带 `auth_version`；修改密码、退出登录或撤销会话会提升版本，旧 Cookie 立即失效。
 9. **PC Bridge 单设备令牌锁定**：每台桌面设备绑定独立 `host_id` 与令牌，令牌只保存散列；同一设备重复连接或身份不一致会被拒绝，重绑前旧令牌不可继续使用。
 10. **WS Origin 精确校验**：浏览器 WebSocket 要求协议、主机、端口与请求目标精确同源；无 `Origin` 的连接只允许非浏览器本机工具，避免跨站劫持事件流。
 11. **初始密码阅后即焚**：公网密码模式首次启动时生成一次性初始密码，写入权限为 `0600` 的 `data/initial_admin_password.txt`；首次成功认证后立即销毁，不再保留明文副本。
@@ -723,7 +759,6 @@ CrewDeck/
 ├── start.command              # macOS 一键启动：自动配置环境并打开浏览器
 ├── start.sh                   # Linux / WSL 一键启动：自动配置环境并打开浏览器
 ├── app.py                     # 应用入口：启动、路由挂载、生命周期
-├── router.py                  # 固定入口路由：切槽、粘性转发、排空重试
 ├── bin/
 │   ├── crewdeck-subagent      # 当前入口：跨引擎只读规划 / 读写派单 / 审查 / 续跑
 │   ├── tailai-subagent        # 兼容别名
@@ -738,9 +773,8 @@ CrewDeck/
 │   ├── build_icons.py         # 位于 clients/scripts/，生成 M4 全端图标
 │   ├── sync_connect_assets.mjs # 位于 clients/scripts/，同步共享连接资源
 │   ├── privacy_audit.py       # 发布前隐私审计
-│   └── bluegreen_deploy.sh    # 引导、发布、状态与回滚指引
-├── deploy/systemd/            # router 与双槽模板单元
-├── tests/                     # 租约、鉴权、切流、用量、子代理与客户端测试
+├── deploy/systemd/            # 单实例 systemd 服务单元模板
+├── tests/                     # 租约、鉴权、用量、子代理与客户端测试
 ├── docs/images/               # README 与架构文档配图
 └── data/                      # 运行时生成：SQLite、会话、账本、控制令牌
 ```

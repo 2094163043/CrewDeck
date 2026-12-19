@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from modules.cli_runners import ThreadRunManager
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
-from modules.http_routes import build_api_app
+from modules.http_routes import _slim_message, build_api_app
 from modules.pc_bridge import PCBridgeManager
 from modules.streaming_slim import compact_streaming_stage_metrics, compact_streaming_tools
 
@@ -26,7 +26,7 @@ def hub(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client, db, runner
 
@@ -118,6 +118,66 @@ def test_compact_streaming_stage_metrics_preserves_summary_and_ctx_stats():
     assert slim['phases']['tools']['step_count'] == 40
     assert slim['total_tokens'] == 95000
     assert slim_bytes < raw_bytes * 0.25
+
+
+def test_compact_streaming_stage_metrics_keeps_question_brief_full_text():
+    brief_text = '提问前说明' * 200
+    trace = [{'kind': 'commentary', 'id': 'c_brief', 'text': brief_text,
+              'ts_ms': 1, 'question_brief': True}]
+    trace += [{'kind': 'commentary', 'id': f'c_{i}', 'text': '普通说明' * 200, 'ts_ms': 10 + i}
+              for i in range(30)]
+    metrics = {
+        'api_steps': [{'input_tokens': 1000 + i, 'output_tokens': 20} for i in range(12)],
+        'trace_stream': trace,
+    }
+    slim = compact_streaming_stage_metrics(metrics)
+    # 触发裁剪后，打标条目完整保留原文与标记，不被截成 300 字
+    slim_brief = slim['trace_stream'][0]
+    assert slim_brief['question_brief'] is True
+    assert slim_brief['text'] == brief_text
+    # 普通说明条目仍按 300 字截断
+    slim_plain = slim['trace_stream'][1]
+    assert 'question_brief' not in slim_plain
+    assert slim_plain['text'] == ('普通说明' * 200)[:300]
+    assert slim_plain.get('truncated') is True
+
+
+def test_slim_message_trace_skeleton_keeps_question_id():
+    trace = [{'kind': 'question', 'id': 'q_1', 'question_id': 'q_1', 'ts_ms': 12, 'text': '题目'}]
+    msg = dict(role='assistant', status='done', thinking='', tool_events=[],
+               instructions=[{'id': 'i1'}],
+               stage_metrics=dict(trace_stream=trace))
+    slim = _slim_message(msg)
+    assert slim['stage_metrics']['trace_skeleton'] == [
+        {'kind': 'question', 'ts_ms': 12, 'question_id': 'q_1'}
+    ]
+
+
+def test_slim_message_preserves_pending_question_trace_and_tool_events():
+    tool = {'id': 'call_q', 'title': 'Tool: ask_question', 'status': 'done',
+            'detail': '{}', 'output': '等待用户回答'}
+    trace = [
+        {'kind': 'commentary', 'id': 'c_1', 'text': '判断说明', 'question_brief': True, 'ts_ms': 1},
+        {'kind': 'thinking', 'id': 'th_1', 'text': '思考', 'ts_ms': 2},
+    ]
+    msg = dict(role='assistant', status='done', thinking='完整思考', content='最终',
+               tool_events=[tool],
+               stage_metrics=dict(trace_stream=trace, thinking_ms=5))
+    slim = _slim_message(msg)
+    assert slim['trace_deferred'] is False
+    assert slim['stage_metrics']['trace_stream'] == trace
+    assert any(item.get('id') == 'call_q' for item in slim['tool_events'])
+    assert slim['has_stage_detail'] is True
+
+
+def test_slim_message_preserves_trace_when_pending_flag_marked():
+    trace = [{'kind': 'commentary', 'id': 'c_1', 'text': '判断说明',
+              'question_brief': True, 'ts_ms': 1}]
+    msg = dict(role='assistant', status='done', thinking='', content='正文',
+               tool_events=[], stage_metrics=dict(trace_stream=trace))
+    slim = _slim_message(msg, preserve_pending=True)
+    assert slim['trace_deferred'] is False
+    assert slim['stage_metrics']['trace_stream'] == trace
 
 
 def test_streaming_slim_http_and_ws_live_stamp_handshake(hub):

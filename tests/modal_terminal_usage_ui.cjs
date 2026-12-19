@@ -9,8 +9,8 @@ const css = read('app.css');
 const app = read('app.js');
 
 // 1. 静态 HTML 与 CSS 契约
-assert.match(html, /app\.css\?v=20261202-opt2[^" ]+&amp;modalui=1&amp;inbox=1&amp;taskpop=1(?:&amp;|")/);
-assert.match(html, /app\.js\?v=20261202-opt2[^" ]+&amp;modalui=1&amp;inbox=1&amp;taskpop=1(?:&amp;|")/);
+assert.match(html, /app\.css\?v=[0-9a-f]{10}/);
+assert.match(html, /app\.js\?v=[0-9a-f]{10}/);
 for (const id of ['ptyCwdChip', 'ptyConnState', 'ptyQuickToggleBtn', 'ptyLoginMenuBtn', 'ptyLoginMenu', 'ptyClearBtn', 'ptyCloseBtn', 'ptyQuickBar', 'ptyQuickList', 'ptyCustomCmds', 'ptyAddCmdBtn', 'ptyQuickForm']) {
   assert.match(html, new RegExp(`id="${id}"`), `index.html 缺少 #${id}`);
 }

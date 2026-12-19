@@ -12,7 +12,7 @@ def hub(tmp_path):
     router = LocalExitProxyRouter()
     runner = ThreadRunManager(db, router)
     with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
-                    headers={'X-Real-IP': "100." + "64.0.9"}) as client:
+                    headers={'X-Real-IP': '100.127.255.255'}) as client:
         yield db, client, runner
 
 

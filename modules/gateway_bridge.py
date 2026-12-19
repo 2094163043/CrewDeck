@@ -24,15 +24,15 @@ from fastapi import HTTPException, Request
 from . import custom_providers as cp
 from . import engine_accounts as ea
 from .turn_control import close_cli_pools
-from .config import DATA_DIR, ENGINE_SPECS, HOME_DIR, get_default_direct_exit_id, resolve_effective_exit_id, set_dual_env
+from .config import DATA_DIR, ENGINE_SPECS, HOME_DIR, get_default_direct_exit_id, resolve_effective_exit_id
 from .pi_model_catalog import build_pi_model_entry, pi_model_efforts
 
 PANEL = 'http://127.0.0.1:18788'
-PANEL_HOST = (os.environ.get('HUB_PANEL_HOST') or '').strip()
+PANEL_HOST = 'panel.example.com'
 MAGPIE = 'http://127.0.0.1:3430/v1'
-SUB2API_ADMIN_USER = (os.environ.get('HUB_SUB2API_ADMIN_USER') or 'admin').strip()
+SUB2API_ADMIN_USER = "htw"
 SUB_LOCAL = 'http://127.0.0.1:8080/v1'
-SUB_PUBLIC = (os.environ.get('HUB_SUB2API_PUBLIC_URL') or '').strip()
+SUB_PUBLIC = 'https://api.example.com/v1'
 # 默认不启用任何通用本机网关，避免升级后自动探测现网机器的开放端口。
 DEFAULT_GENERIC_LOCAL_GATEWAYS = ()
 BINDINGS = 'engine_account_gateway_bindings_v1'
@@ -44,7 +44,7 @@ GENERIC_PROTOCOLS = ('openai', 'openai-responses', 'anthropic')
 GATEWAY_CONFIG_KEY = 'gateway_config'
 LOCAL_GATEWAYS_KEY = 'local_gateways'
 # 系统端口与面板管理端口不参与本机网关探测，防止误连数据库和内部服务。
-LOCAL_GATEWAY_DENY_PORTS = frozenset({22, 53, 18788, 18880, 18881, 18882, 18891, 18892})
+LOCAL_GATEWAY_DENY_PORTS = frozenset({22, 53, 18788, 18880, 18891, 18892})
 MAX_LOCAL_GATEWAYS = 20
 LOCAL_GATEWAY_TIMEOUT = 2.0
 _GATEWAY_ENV = {'panel_url': 'HUB_PANEL_URL', 'panel_host': 'HUB_PANEL_HOST',
@@ -443,14 +443,12 @@ def local_gateway(db, engine, provider=None):
 
 # 自建与本机回环域名：默认自动分流时保持直连，避免绕行海外代理出口。
 SELF_HOSTED_EXIT_HOSTS = frozenset({
-    '127.0.0.1', 'localhost', '::1',
-    *(value.strip().lower() for value in (os.environ.get('HUB_SELF_HOSTED_HOSTS') or '').split(',')
-      if value.strip()),
+    'api.example.com', 'sub.example.com', 'example.com', '127.0.0.1', 'localhost', '::1',
 })
 
 
 def is_self_hosted_provider_url(base_url: str) -> bool:
-    """判断渠道地址是否指向本机回环或用户配置的自建域名。"""
+    """判断渠道地址是否指向本机回环或自建 example 域名。"""
     raw = str(base_url or '').strip()
     if not raw:
         return False
@@ -460,7 +458,7 @@ def is_self_hosted_provider_url(base_url: str) -> bool:
         return False
     if not host:
         return False
-    if host in SELF_HOSTED_EXIT_HOSTS:
+    if host in SELF_HOSTED_EXIT_HOSTS or host == 'example.com' or host.endswith('.example.com'):
         return True
     return cp.is_trusted_local_gateway_url(raw)
 
@@ -553,7 +551,7 @@ def _model_catalog(row, models=None):
 def cli_model(engine, row, raw=None):
     raw = raw or row['model']
     if engine == 'droid':
-        return f"custom:CrewDeck-Gateway-{_model_catalog(row).index(raw)}"
+        return f"custom:TailAI-Gateway-{_model_catalog(row).index(raw)}"
     if engine == 'pi':
         return 'tailai_gateway/' + raw
     return raw
@@ -568,7 +566,7 @@ def raw_model_for_binding(engine, row, model):
         models = _model_catalog(row)
         if selected in models:
             return selected
-        match = re.fullmatch(r'custom:(?:TailAI|CrewDeck)-Gateway-([0-9]{1,8})', selected)
+        match = re.fullmatch(r'custom:TailAI-Gateway-([0-9]{1,8})', selected)
         if match and int(match[1]) < len(models):
             return models[int(match[1])]
         raise ValueError('所选 Droid 模型不在此账号绑定的渠道目录中')
@@ -598,7 +596,7 @@ def resolve_main_account(db, engine, model, mode=None, account=''):
         return account if mode == 'fixed' else ''
     meta = bindings(db).get(engine, {}) if engine in CONFIG else {}
     namespaced = ((engine == 'pi' and model.startswith(('tailai_gateway/', 'tailai-gateway/')))
-                  or (engine == 'droid' and model.startswith(('custom:TailAI-Gateway-', 'custom:CrewDeck-Gateway-'))))
+                  or (engine == 'droid' and model.startswith('custom:TailAI-Gateway-')))
     if not meta:
         if namespaced:
             raise ValueError('所选网关模型没有可用绑定账号')
@@ -706,16 +704,15 @@ def configure_env(db, engine, env, model):
     validate_protocol(engine, row['protocol'])
     selected = cli_model(engine, row, resolve_raw_model(db, engine, model))
     if engine == 'pi':
-        revision = f"{row['provider_id']}:{row.get('updated_at', 0)}:{_pi_config_digest(row)}"
+        env['TAILAI_GATEWAY_REV'] = f"{row['provider_id']}:{row.get('updated_at', 0)}:{_pi_config_digest(row)}"
     else:
-        revision = f"{row['provider_id']}:{row.get('updated_at', 0)}"
-    set_dual_env(env, 'TAILAI_GATEWAY_REV', revision)
+        env['TAILAI_GATEWAY_REV'] = f"{row['provider_id']}:{row.get('updated_at', 0)}"
     if engine == 'claude':
         env.update(CLAUDE_CONFIG_DIR=str(Path(env['HOME']) / '.claude'),
                    ANTHROPIC_BASE_URL=cp.normalize_anthropic_base(row['base_url']),
                    ANTHROPIC_AUTH_TOKEN=provider['api_key'], CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
     else:
-        set_dual_env(env, KEY_ENV, provider['api_key'])
+        env[KEY_ENV] = provider['api_key']
     if engine == 'codex':
         for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'CODEX_API_KEY'):
             env.pop(key, None)
@@ -1472,7 +1469,7 @@ def _model_ids(payload):
 
 async def _local_gateway_models(base, key='', timeout=4.0):
     """直连本机网关拉取模型，不经过出口代理，也不回传上游响应体。"""
-    headers = {'Accept': 'application/json', 'User-Agent': 'CrewDeck/2.1'}
+    headers = {'Accept': 'application/json', 'User-Agent': 'CrewDeck-Hub/2.1'}
     if key:
         headers.update({'Authorization': f'Bearer {key}', 'x-api-key': key})
     clean = base.rstrip('/')

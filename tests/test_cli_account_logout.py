@@ -2,6 +2,7 @@
 
 所有测试仅使用 tmp_path 与假占位值，不触碰真实凭据或生产目录。
 """
+import hashlib
 import json
 import os
 import stat
@@ -40,6 +41,8 @@ def env(tmp_path, monkeypatch):
 @pytest.fixture
 def http_hub(tmp_path, monkeypatch):
     """HTTP 路由测试夹具：隔离数据库、运行器与默认登录态。"""
+    # 不继承宿主机的公网密码模式，确保临时应用保持测试所需的私网免登语义。
+    monkeypatch.delenv('HUB_ACCESS_MODE', raising=False)
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setattr(ea, 'ROOT', tmp_path / 'accounts')
@@ -528,7 +531,7 @@ def test_http_logout_success_invalidates_and_broadcasts(http_hub, monkeypatch):
     events = []
     monkeypatch.setattr(runner, 'broadcast_global', events.append)
     baseline = dict(calls)
-    client = TestClient(app, headers={'X-Real-IP': '100.64.0.0'},
+    client = TestClient(app, headers={'X-Real-IP': '100.127.255.255'},
                         client=('127.0.0.1', 50001))
     try:
         response = client.post('/api/engine-accounts/kimi/logout', json={'account': slot})
@@ -566,7 +569,7 @@ def test_http_logout_rejects_gateway_bound_account(http_hub, monkeypatch):
 
     monkeypatch.setattr(hr, 'close_cli_pools', fake_close)
     app = build_api_app(db, runner.exit_router, runner)
-    client = TestClient(app, headers={'X-Real-IP': '100.64.0.0'},
+    client = TestClient(app, headers={'X-Real-IP': '100.127.255.255'},
                         client=('127.0.0.1', 50001))
     try:
         response = client.post('/api/engine-accounts/codex/logout', json={'account': slot})
@@ -591,7 +594,7 @@ def test_http_workbuddy_rebind_default_rejected_and_slot_closes_pools(http_hub, 
 
     monkeypatch.setattr(hr, 'close_cli_pools', fake_close)
     app = build_api_app(db, runner.exit_router, runner)
-    client = TestClient(app, headers={'X-Real-IP': '100.64.0.0'},
+    client = TestClient(app, headers={'X-Real-IP': '100.127.255.255'},
                         client=('127.0.0.1', 50001))
     try:
         rejected = client.post('/api/engine-accounts/workbuddy/rebind',
@@ -624,3 +627,50 @@ def test_built_app_js_contains_logout_flow():
     assert "accountUrl(engine)+'/logout'" in js
     assert 'logout_archived' in js
     assert 'logout_files_count' in js or 'has_api_key' in js
+
+
+def test_built_app_js_keeps_account_edit_inline_and_preserves_on_refresh():
+    js = (Path(__file__).resolve().parents[1] / 'static' / 'app.js').read_text(encoding='utf-8')
+    assert 'data-account-row-id="${id}"' in js
+    assert 'data-account-row-edit-slot="${id}"' in js
+    row_markup = js.split('const html=`<div class="option-row account-row', 1)[1].split('return {id:', 1)[0]
+    assert row_markup.index('<div class="quota-actions">') < row_markup.index('data-account-row-edit-slot="${id}"') < row_markup.index('${quotaStrip}')
+    assert 'account-inline-confirm is-danger-confirm' in js
+    assert 'account-inline-confirm is-inline-edit' in js
+    assert "'solid-btn is-danger-solid'" in js
+    assert 'class="quota-actions account-inline-confirm-actions"' in js
+    assert "panel.querySelector('#accountEditForm')?.remove?.()" in js
+    assert 'el.dataset.accountRowEditSlot===id' in js
+    assert "panel.querySelector('[data-account-edit-slot]')" in js
+    assert "editing.classList.add('is-restored')" in js
+    assert 'activeElement.focus?.({preventScroll:true})' in js
+    assert "form.scrollIntoView?.({block:'nearest'" in js
+
+
+def test_account_inline_confirm_styles_are_distinct_and_motion_safe():
+    css = (Path(__file__).resolve().parents[1] / 'static' / 'app.css').read_text(encoding='utf-8')
+    inline = '.account-row-edit-slot {' + css.split('.account-row-edit-slot {', 1)[1].split('.account-quota-strip progress', 1)[0]
+    assert '.account-row-edit-slot { flex: 1 1 100%; width: 100%; min-width: 0; }' in inline
+    assert '.account-row-edit-slot:empty { display: none; }' in inline
+    assert 'background: color-mix(in srgb, var(--err) 8%, var(--surface));' in inline
+    assert 'border: 1px solid color-mix(in srgb, var(--err) 42%, var(--line));' in inline
+    assert '.account-inline-confirm.is-inline-edit .clean-input { font-size: 16px;' in inline
+    assert '.account-inline-confirm.is-restored { animation: none; }' in inline
+    assert '@media (prefers-reduced-motion: reduce)' in inline
+    assert '@keyframes account-inline-confirm-enter' in inline
+    assert '@media (hover: hover) and (pointer: fine)' in inline
+    assert 'transition: all' not in inline
+    assert 'border-inline-start' not in inline
+
+
+def test_static_asset_cache_hashes_match_built_assets():
+    static = Path(__file__).resolve().parents[1] / 'static'
+    js_hash = hashlib.sha256((static / 'app.js').read_bytes()).hexdigest()[:10]
+    css_hash = hashlib.sha256((static / 'app.css').read_bytes()).hexdigest()[:10]
+    sw_hash = hashlib.sha256(f'{js_hash}:{css_hash}'.encode()).hexdigest()[:10]
+    html = (static / 'index.html').read_text(encoding='utf-8')
+    sw = (static / 'sw.js').read_text(encoding='utf-8')
+    assert f'/static/app.js?v={js_hash}' in html
+    assert f'/static/app.css?v={css_hash}' in html
+    assert f"const SHELL = 'tailai-shell-{sw_hash}';" in sw
+    assert f"const STATIC = 'tailai-static-{sw_hash}';" in sw

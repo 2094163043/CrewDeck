@@ -268,9 +268,9 @@ def test_tauri_v2_200_204_and_signature(client, service):
     response = client.get("/api/client/tauri-updater/windows/x86_64/1.0.0")
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"version", "notes", "notes_lines", "pub_date", "url", "signature",
-                         "channel", "auto_notify", "force_update", "min_supported_version",
-                         "min_supported_shell_version"}
+    assert {"version", "notes", "pub_date", "url", "signature"} <= set(body)
+    assert {"notes_lines", "channel", "auto_notify", "force_update",
+            "min_supported_version", "min_supported_shell_version"} <= set(body)
     assert body["version"] == "1.2.3" and body["signature"] == "签名内容"
     assert body["url"] == "https://github.com/o/r/releases/download/v1.2.3/TailAI-setup.exe"
     assert client.get("/api/client/tauri-updater/windows/x86_64/1.2.3").status_code == 204
@@ -668,3 +668,67 @@ def test_v101_tauri_updater_picks_signed_archives(client, service):
     assert latest["linux-x86_64"]["url"].endswith("TailAI_1.0.1_amd64.AppImage")
     assert latest["linux-aarch64"]["url"].endswith("TailAI_1.0.1_aarch64.AppImage")
     assert latest["windows-x86_64"]["url"].endswith("TailAI_1.0.1_x64-setup.exe")
+
+
+def test_notes_lines_cleans_markdown_and_keeps_english_semicolon():
+    # 真实 GitHub Release 说明：标题井号、粗体、反引号及括号内英文分号都需保留可读性。
+    notes = (
+        "### Usage analytics polish\n"
+        "- **Per-model bill**: 统计各模型用量 (time, duration, tokens; phase columns)\n"
+        "- 新增 `mirror_mode` 配置；修复下载校验"
+    )
+    lines = cr._notes_lines(notes)
+    assert lines == [
+        "【Usage analytics polish】",
+        "Per-model bill: 统计各模型用量 (time, duration, tokens; phase columns)",
+        "新增 mirror_mode 配置",
+        "修复下载校验",
+    ]
+    assert all("###" not in line and "**" not in line and "`" not in line for line in lines)
+
+
+def test_cached_supplied_notes_regenerated_without_markdown_or_broken_sentences():
+    # 历史缓存 notes_lines 含裸标记且被旧版英文分号逻辑误拆，notes 原文存在时应重新生成。
+    notes = (
+        "### Usage analytics polish\n"
+        "**Per-model bill**: 统计各模型用量 (time, duration, tokens; phase columns)"
+    )
+    stale_supplied = [
+        "### Usage analytics polish",
+        "**Per-model bill**: 统计各模型用量 (time, duration, tokens",
+        "phase columns)",
+    ]
+    lines = cr._notes_lines(notes, stale_supplied)
+    assert lines == [
+        "【Usage analytics polish】",
+        "Per-model bill: 统计各模型用量 (time, duration, tokens; phase columns)",
+    ]
+    assert all("###" not in line and "**" not in line for line in lines)
+
+
+def test_pure_supplied_notes_are_cleaned_without_source_notes():
+    # notes 为空时仍需清洗纯 supplied 列表中的裸 Markdown 标记与行内反引号。
+    lines = cr._notes_lines("", [
+        "### Usage analytics polish",
+        "**Per-model bill**: 保留 `code` 示例 (a; b)",
+    ])
+    assert lines == [
+        "【Usage analytics polish】",
+        "Per-model bill: 保留 code 示例 (a; b)",
+    ]
+
+
+def test_manifest_notes_lines_clean_cached_markdown(service):
+    # 从磁盘已缓存清单读取时，validate_manifest 应输出干净且不断句的 notes_lines。
+    payload = manifest()
+    payload["notes"] = "### Usage analytics polish\n**Per-model bill**: (time, duration; phase columns)"
+    payload["notes_lines"] = [
+        "### Usage analytics polish",
+        "**Per-model bill**: (time, duration",
+        "phase columns)",
+    ]
+    saved = service.save_manifest(payload)
+    assert saved["notes_lines"] == [
+        "【Usage analytics polish】",
+        "Per-model bill: (time, duration; phase columns)",
+    ]

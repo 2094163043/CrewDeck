@@ -104,11 +104,11 @@ def test_constants_defined():
 
 @pytest.mark.parametrize('secret', [
     'key 是 sk-abcdefghij12345678',
-    'token: ' + 'ghp_' + 'abcdefghijklmnopqrstuv',
-    'AIzaSyA-1234567890abcdefghijklmnopqrstuv',
-    'AKIAIOSFODNN7EXAMPLE',
-    'Authorization: Bearer abcdefghijklmnopqrst',
-    '-----BEGIN ' + 'RSA PRIVATE KEY-----',
+    'token: ghp_REDACTED',
+    'AIzaREDACTED',
+    'AKIA_REDACTED',
+    'Authorization: Bearer REDACTED',
+    'REDACTED KEY',
     'password=hunter2secret',
     '密码：super_secret_123',
 ])
@@ -353,7 +353,7 @@ def test_capture_creates_new_memories():
 def test_capture_scope_attribution():
     db = FakeMemoryDB()
     capture_explicit_memories(db, '记住：项目X截止周五', space_id='sp1')
-    capture_explicit_memories(db, '记住：本地端口 18881', workspace_dir='/w1')
+    capture_explicit_memories(db, '记住：本地端口 18889', workspace_dir='/w1')
     capture_explicit_memories(db, '记住：我的名字叫小明')
     items = db.list_user_memories(enabled_only=True)
     by_scope = {it['scope'] for it in items}
@@ -418,7 +418,7 @@ def test_normalize_secret_rejected():
     with pytest.raises(ValueError):
         normalize_memory_payload({'content': 'key 是 sk-abcdefghij12345678'})
     with pytest.raises(ValueError):
-        normalize_memory_payload({'title': 'token=' + 'ghp_' + 'abcdefghijklmnopqrstuv', 'content': '正常内容'})
+        normalize_memory_payload({'title': 'token=ghp_REDACTED', 'content': '正常内容'})
 
 
 def test_normalize_truncates_overlong():

@@ -10,8 +10,14 @@ function node(id){
   }
   return nodes.get(id);
 }
-const env={renders,document:Object.assign(node('document'),{getElementById:node}),window:node('window'),navigator:{},localStorage:{getItem:()=>null},
-  innerWidth:900,innerHeight:700,requestAnimationFrame(){},request:async(url,opts)=>{calls.push([url,opts]);if(response instanceof Error)throw response;return response;},toast:text=>toasts.push(text),compact:()=>{}};
+class TestFormData {
+  constructor(){this.entries=[];}
+  append(name,value,filename){this.entries.push({name,value,filename});}
+  get(name){return this.entries.find(item=>item.name===name)?.value ?? null;}
+  getAll(name){return this.entries.filter(item=>item.name===name).map(item=>item.value);}
+}
+const env={renders,FormData:TestFormData,document:Object.assign(node('document'),{getElementById:node}),window:node('window'),navigator:{},localStorage:{getItem:()=>null},
+  innerWidth:900,innerHeight:700,queueMicrotask(){},requestAnimationFrame(){},request:async(url,opts)=>{calls.push([url,opts]);if(response instanceof Error)throw response;return response;},toast:text=>toasts.push(text),compact:()=>{}};
 const source70=read('src/70_pty_bootstrap.js'),bundled=read('app.js');
 const start=bundled.indexOf('  // 文件还原仅适用于'),end=bundled.indexOf('  let pointerKind=',start);
 const sourceStart=source70.indexOf('  // 文件还原仅适用于'),sourceEnd=source70.indexOf('  let pointerKind=',sourceStart);
@@ -32,12 +38,15 @@ function resetEditState(){
 async function replayAttachments(){
   resetEditState();
   const optimistic=[{name:'old.txt',rel_path:'old.txt',is_image:false},{name:'new.txt',is_image:false,preview:''}];
-  await env.replay(0,'编辑后',{restoreWorkspace:true,attachmentsEdited:true,keepAttachments:['old.txt'],newAttachments:[{name:'new.txt',data:'bmV3'}],optimisticAttachments:optimistic});
+  const file={name:'new.txt',size:3,type:'text/plain'};
+  await env.replay(0,'编辑后',{restoreWorkspace:true,attachmentsEdited:true,keepAttachments:['old.txt'],newAttachments:[file],optimisticAttachments:optimistic});
   assert.equal(calls.length,1);
   const [url,opts]=calls[0];assert.equal(url,'/api/threads/tid/messages/u/edit');
-  const body=JSON.parse(opts.body);
+  assert.ok(opts.body instanceof TestFormData,'新增附件必须使用 FormData multipart');
+  const body=JSON.parse(opts.body.get('payload'));
   assert.equal(body.content,'编辑后');assert.equal(body.restore_workspace,true);
-  assert.deepEqual(body.keep_attachments,['old.txt']);assert.deepEqual(body.new_attachments,[{name:'new.txt',data:'bmV3'}]);
+  assert.deepEqual(body.keep_attachments,['old.txt']);assert.deepEqual(body.new_attachments,[]);
+  assert.deepEqual(opts.body.getAll('files'),[file],'FormData 必须携带原始 File，不得 Base64 编码');
   assert.deepEqual(plain(renders[0][0].attachments),optimistic);assert.equal(renders[0][0].content,'编辑后');
 }
 async function attachmentOnly(){
@@ -53,14 +62,16 @@ async function emptyBlocked(){
   await env.replay(0,' \n ',{attachmentsEdited:true,keepAttachments:[],newAttachments:[]});
   assert.equal(calls.length,0,'正文和附件均为空时不得发起编辑请求');assert.equal(renders.length,0);
 }
-async function encodeFileAttachment(){
+async function rawFileAttachment(){
   resetEditState();
-  // 模拟浏览器 FileReader，验证 File 对象会先编码为后端需要的 base64 结构。
-  env.FileReader=class{readAsDataURL(file){this.result='data:application/octet-stream;base64,'+file.encoded;this.onload();}};
-  // 模拟没有 readAsDataURL 属性的浏览器 File mock，仍应通过 name 与缺失 data 字段识别为待编码文件。
-  const file={name:'file.bin',size:3,encoded:'YWJj'};
+  // FileReader 不可调用：新增文件必须原样进入 FormData，不能先读成 Base64。
+  env.FileReader=class{readAsDataURL(){throw new Error('不得预编码附件');}};
+  const file={name:'video.mp4',size:3,type:'video/mp4'};
   await env.replay(0,'',{attachmentsEdited:true,keepAttachments:[],newAttachments:[file]});
-  assert.equal(calls.length,1);assert.deepEqual(JSON.parse(calls[0][1].body).new_attachments,[{name:'file.bin',data:'YWJj'}]);
+  assert.equal(calls.length,1);
+  const opts=calls[0][1];assert.ok(opts.body instanceof TestFormData);
+  const body=JSON.parse(opts.body.get('payload'));
+  assert.deepEqual(body.new_attachments,[]);assert.deepEqual(opts.body.getAll('files'),[file]);
 }
 async function rollback(){
   resetEditState();const original=JSON.parse(JSON.stringify(state.messages));response=new Error('编辑重发失败');
@@ -77,16 +88,20 @@ function sourceContracts(){
     /URL\.createObjectURL\(file\)/,/URL\.revokeObjectURL\(item\.previewUrl\)/,
     /data-inline-remove/,/added\.splice\(position,1\)/,/kept\.splice\(position,1\)/,
     /type="file" multiple hidden/,/data-inline-add-attachment/,
+    /icon\.innerHTML=ICONS\.paperclip/,/iconSvg\.setAttribute\('stroke','currentColor'\)/,
+    /title="也可将文件直接拖入编辑框"/,
     /clipboardData\?\.files/,/addEventListener\('paste'/,
     /addEventListener\('dragover'/,/addEventListener\('dragleave'/,/addEventListener\('drop'/,
-    /is-drag-over/,/kept\.length\+added\.length\+files\.length>8/,/8\*1024\*1024/,
+    /is-drag-over/,/kept\.length\+added\.length\+files\.length>inlineAttachmentMaxCount/,/>inlineAttachmentMaxBytes/,
+    /inlineEditRequestBody\(payload,uploadFiles\)/,/form\.append\('payload',JSON\.stringify\(payload\)\)/,/form\.append\('files',file,file\.name\|\|'attachment'\)/,
     /消息和附件不能同时为空/,/isConversationRunning/,/last_status==='running'/,
     /确认中断并重发/,/setTimeout\(resetConfirm,4000\)/,
     /restoreOption\(msg\.can_restore_workspace,\{isGit:state\.activeThread\?\.workspace_is_git\}\)/,
-    /keepAttachments:kept\.map/,/newAttachments:added\.map/,/optimisticAttachments:/,
+    /keepAttachments:kept\.map/,/newAttachments:added\.map\(item=>item\.file\)/,/optimisticAttachments:/,
   ])assert.match(source70,pattern,'缺少交互源码契约：'+pattern);
   assert.doesNotMatch(source70,/window\.confirm\s*\(/,'运行中确认不得使用原生对话框');
+  assert.doesNotMatch(source70,/📎/,'行内附件图标不得依赖 Emoji 字体');
   const css=read('app.css');
   for(const selector of ['.inline-edit-attachments','.inline-edit-chip','.inline-edit-thumb','.inline-edit-remove','.inline-edit-actions','.inline-editor.is-drag-over','.is-confirm-replay'])assert.ok(css.includes(selector),'缺少附件编辑样式：'+selector);
 }
-(async()=>{sourceContracts();await replayAttachments();await attachmentOnly();await emptyBlocked();await encodeFileAttachment();await rollback();console.log('内联编辑附件、纯附件重发、编码、回滚与源码契约专项通过');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{sourceContracts();await replayAttachments();await attachmentOnly();await emptyBlocked();await rawFileAttachment();await rollback();console.log('内联编辑附件、纯附件重发、FormData 原始文件、回滚与源码契约专项通过');})().catch(error=>{console.error(error);process.exitCode=1;});

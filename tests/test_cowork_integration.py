@@ -130,7 +130,7 @@ def _api_client(tmp_path, isolated_paths):
 def test_full_api_app_bootstrap_extension_routes_and_engine_redlines(tmp_path, isolated_paths):
     db, _runner, client = _api_client(tmp_path, isolated_paths)
     assert db.db_path.is_relative_to(tmp_path)
-    headers = {"X-Real-IP": "100." + "64.0.9", "X-TailAI-Admin-Node": "1"}
+    headers = {"X-Real-IP": "100.127.255.255", "X-TailAI-Admin-Node": "1"}
 
     bootstrap = client.get("/api/bootstrap", headers=headers)
     assert bootstrap.status_code == 200, bootstrap.text
@@ -138,6 +138,7 @@ def test_full_api_app_bootstrap_extension_routes_and_engine_redlines(tmp_path, i
     assert payload["builtin_agent"]["id"] == "builtin_agent"
     assert payload["builtin_agent"]["configured"] is False
     assert isinstance(payload["discovered_engines"], list)
+    assert isinstance(payload["installed_discovered_clis"], list)
 
     extension_routes = (
         "/api/mcp/servers",
@@ -163,6 +164,38 @@ def test_full_api_app_bootstrap_extension_routes_and_engine_redlines(tmp_path, i
     assert disabled_ext.status_code == 400, disabled_ext.text
     assert "未启用或未安装" in disabled_ext.json()["detail"]
     assert db.list_threads() == []
+
+
+def test_bootstrap_lists_installed_external_cli_after_explicit_disable(tmp_path, isolated_paths):
+    db, _runner, client = _api_client(tmp_path, isolated_paths)
+    headers = {"X-Real-IP": "100.127.255.255", "X-TailAI-Admin-Node": "1"}
+    script, _capture = _write_fake_cli(tmp_path)
+    cd.register_custom_cli(
+        db,
+        {
+            "id": "disabled-bootstrap-cli",
+            "name": "已停用 bootstrap CLI",
+            "binary": str(script),
+            "protocol": "headless",
+            "args_template": ["{prompt}"],
+        },
+    )
+    cd.toggle_discovered_cli(db, "disabled-bootstrap-cli", False)
+
+    bootstrap = client.get("/api/bootstrap", headers=headers)
+    assert bootstrap.status_code == 200, bootstrap.text
+    payload = bootstrap.json()
+    assert isinstance(payload["installed_discovered_clis"], list)
+    assert "ext:disabled-bootstrap-cli" not in {
+        item["engine_id"] for item in payload["discovered_engines"]
+    }
+    installed = next(
+        item
+        for item in payload["installed_discovered_clis"]
+        if item["engine_id"] == "ext:disabled-bootstrap-cli"
+    )
+    assert installed["installed"] is True
+    assert installed["enabled"] is False
 
 
 def _write_fake_cli(tmp_path: Path) -> tuple[Path, Path]:

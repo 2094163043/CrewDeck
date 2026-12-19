@@ -8,11 +8,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import slash_commands
+from . import config as hub_config
 from .acp_runtime import (
     AcpSessionOptions,
     AcpSessionRunner,
     AcpTurnHooks,
     IdlePool as _IdlePool,
+    PoolAdapterSpec,
+    PoolCapacityError,
+    PoolDrainingError,
     ProtocolError as _ProtocolError,
     SetupFailed as _SetupFailed,
     StdioConnection,
@@ -21,11 +25,15 @@ from .acp_runtime import (
     _error_text,
     _run_pooled,
     _run_with_stop,
+    hash_pool_key,
+    is_pool_draining,
+    prewarm_with_spec,
+    register_pool_adapter,
 )
 from .attachments import image_paths
 
 _POOL_MAX_IDLE = 3
-_POOL_IDLE_SECONDS = 180.0
+_POOL_IDLE_SECONDS = hub_config.CLI_POOL_IDLE_SECONDS
 _POOL_ENV_KEYS = (
     'HOME', 'DSH_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
     'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
@@ -44,9 +52,9 @@ _TOOL_ARG_KEYS = (
 
 
 def _pool_key(binary, workspace, permission, env, keys):
-    # 代理地址可能含凭据，池中只保存指纹。
-    data = json.dumps([env.get(key) for key in keys], ensure_ascii=False)
-    return str(binary), str(workspace), permission, hashlib.sha256(data.encode()).digest()
+    # S4：代理地址可能含凭据，池中只保存 SHA-256 哈希。
+    env_values = [env.get(key) for key in keys]
+    return hash_pool_key(binary, workspace, permission, env_values)
 
 
 def _attachment_text(text, attachments, include_images=False):
@@ -489,3 +497,45 @@ async def run_dsh_acp_server(*, binary, env, preexec, workspace, prompt, model='
     return await _run_pooled(pool=_POOL, key=_pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS),
                              open_connection=open_connection, run=run, acc=acc, control=control,
                              register=register, reuse_pool=reuse_pool, stop_event=stop_event, env=env)
+
+
+async def prewarm_dsh_acp_server(*, binary, env, preexec, workspace, permission='auto') -> dict:
+    """S3：按真实运行完全一致的池键预热 DeepSeek Harness 常驻连接。"""
+    mode = 'plan' if permission == 'plan' else 'auto'
+    env = env or {}
+    spawn_env = dict(env)
+    if mode == 'plan':
+        spawn_env['DSH_PERMISSION_MODE'] = 'read-only'
+    elif spawn_env.get('DSH_PERMISSION_MODE') == 'read-only':
+        spawn_env.pop('DSH_PERMISSION_MODE', None)
+    workspace = str(workspace)
+    key = _pool_key(binary, workspace, mode, env, _POOL_ENV_KEYS)
+
+    async def spawn_and_init():
+        conn = None
+        try:
+            conn = await _DshConnection.spawn(
+                [binary, '--profile', 'acp'], spawn_env, preexec, workspace, mode)
+            conn.slash_key = ('deepseek', 'deepseek', str(env.get('HOME') or ''), workspace)
+            runner = AcpSessionRunner(
+                conn, _session_options(workspace, '', '', '', mode),
+                _dsh_hooks(_new_acc(), lambda: None, conn.slash_key))
+            conn.runner = runner
+            await runner.initialize()
+            return conn
+        except BaseException:
+            # 握手完成前连接尚未交接给协调器，由创建方负责关闭半初始化资源。
+            if conn is not None:
+                try:
+                    await conn.aclose()
+                except Exception:
+                    pass
+            raise
+
+    return await prewarm_with_spec(pool=_POOL, key=key, spawn_and_init_fn=spawn_and_init)
+
+
+register_pool_adapter(PoolAdapterSpec(
+    adapter_id='dsh-acp', engines=('deepseek',), run_fn=run_dsh_acp_server,
+    prewarm_fn=prewarm_dsh_acp_server, close_fn=close_dsh_pool, supports_pool=True,
+))

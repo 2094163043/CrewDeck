@@ -37,6 +37,8 @@ def _is_noise_path(rel_path: str) -> bool:
 
 _RUNTIME_DIRS = {'data', 'home', 'logs', 'workspaces'}
 _RECENT_LOCKS_TTL_SECONDS = 2 * 3600
+# 文件系统 mtime 与锁账本落盘存在微抖动，时间窗口边界保留容差避免漏检同期并发任务。
+_CONCURRENT_LOCK_JITTER_SECONDS = 0.5
 _RECENT_LOCKS_LIMIT = 200
 _BINARY = set('.png .jpg .jpeg .gif .webp .pdf .doc .docx .xls .xlsx .ppt .pptx .zip .gz .tar .sqlite .db .bin .woff .woff2 .so .exe'.split())
 _RUNTIME_DB_SUFFIXES = ('.db', '.db-wal', '.db-shm', '.db-journal', '.sqlite', '.sqlite3',
@@ -365,15 +367,16 @@ def _record_recent_workspace_lock(directory, run_id, started_ts, ended_ts, paths
                 pass
 
 
-def collect_concurrent_locked_paths(workspace_dir: str, lock_root=None, *, run_id="", since_ts=0.0,
-                                    until_ts=None, ignore_run_ids=None) -> list[str]:
-    """汇总当前及父子嵌套工作区同期存活、近期已释放写锁的路径。"""
+def collect_concurrent_lock_state(workspace_dir: str, lock_root=None, *, run_id="", since_ts=0.0,
+                                  until_ts=None, ignore_run_ids=None) -> dict:
+    """汇总同期并发写锁路径，并标记是否存在覆盖当前工作区的整目录写锁。"""
     cur_root = Path(workspace_dir).resolve()
     directory = _lock_dir(cur_root, lock_root)
     storage = _storage(cur_root, lock_root, 'subagent_locks')
     ignored = ignore_run_ids or ()
     until = time.time() if until_ts is None else until_ts
     collected = []
+    full_workspace_active = False
 
     def add_path(value):
         if not isinstance(value, str) or not value:
@@ -427,12 +430,29 @@ def collect_concurrent_locked_paths(workspace_dir: str, lock_root=None, *, run_i
                 if target.is_relative_to(cur_root) and target != cur_root:
                     add_path(target.relative_to(cur_root).as_posix())
 
+    def is_full_workspace_lock(record, fallback_root):
+        """整目录锁（allowed_paths 为空）且覆盖当前工作区时返回 True。"""
+        other_root = record_root(record, fallback_root)
+        if other_root is None:
+            return False
+        raw_paths = record.get('allowed_paths')
+        if not isinstance(raw_paths, list) or not all(isinstance(p, str) and p for p in raw_paths):
+            return False
+        try:
+            paths = normalize_allowed_paths(str(other_root), raw_paths)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            return False
+        return not paths and (other_root == cur_root or cur_root.is_relative_to(other_root))
+
     def scan_directory(scan_dir, fallback_root):
+        nonlocal full_workspace_active
         try:
             with _coordinated(scan_dir):
                 for lock in _held_workspace_locks(scan_dir):
                     if lock['run_id'] != run_id and lock['run_id'] not in ignored:
                         add_lock_paths(lock, fallback_root)
+                        if is_full_workspace_lock(lock, fallback_root):
+                            full_workspace_active = True
                 try:
                     records = json.loads((scan_dir / '.recent_locks.json').read_text(encoding='utf-8'))
                 except (OSError, ValueError, RecursionError):
@@ -446,8 +466,12 @@ def collect_concurrent_locked_paths(workspace_dir: str, lock_root=None, *, run_i
                         if (type(started) not in (int, float) or type(ended) not in (int, float)
                                 or not math.isfinite(started) or not math.isfinite(ended)):
                             continue
-                        if ended >= since_ts and started <= until:
+                        # 时间窗口两端加入落盘抖动容差，避免刚释放锁或刚落盘的边界漏检。
+                        if (ended >= since_ts - _CONCURRENT_LOCK_JITTER_SECONDS
+                                and started <= until + _CONCURRENT_LOCK_JITTER_SECONDS):
                             add_lock_paths(item, fallback_root)
+                            if is_full_workspace_lock(item, fallback_root):
+                                full_workspace_active = True
         except (OSError, RuntimeError, ValueError):
             # 目录可能在遍历期间被删除或不可读，跳过它而不影响其他工作区。
             return
@@ -466,7 +490,15 @@ def collect_concurrent_locked_paths(workspace_dir: str, lock_root=None, *, run_i
         except OSError:
             continue
         scan_directory(other_directory, None)
-    return collected
+    return {'paths': collected, 'concurrent_full_workspace_active': full_workspace_active}
+
+
+def collect_concurrent_locked_paths(workspace_dir: str, lock_root=None, *, run_id="", since_ts=0.0,
+                                    until_ts=None, ignore_run_ids=None) -> list[str]:
+    """汇总当前及父子嵌套工作区同期存活、近期已释放写锁的路径。"""
+    return collect_concurrent_lock_state(
+        workspace_dir, lock_root, run_id=run_id, since_ts=since_ts,
+        until_ts=until_ts, ignore_run_ids=ignore_run_ids)['paths']
 
 
 @contextmanager
@@ -592,12 +624,42 @@ def _fingerprint(path, backup=None):
                 is_binary=path.suffix.lower() in _BINARY, pre_snap_file=snap_file)
 
 
+def _light_scan(root: Path) -> dict:
+    """只读模式轻量扫描：仅记录文件大小与 mtime_ns，不落盘任何 .before 备份。"""
+    files = {}
+    for path in _walk(root):
+        try:
+            rel = _relative(root, path.relative_to(root).as_posix())
+        except (OSError, ValueError):
+            continue
+        if _is_noise_path(rel) or path.is_symlink():
+            continue
+        try:
+            if not path.is_file():
+                continue
+            st = path.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        files[rel] = dict(size=st.st_size, mtime_ns=st.st_mtime_ns)
+    return files
+
+
+def _git_status_z(root: Path) -> str:
+    return _git(root, 'status', '--porcelain=v1', '-z').decode('utf-8', 'surrogateescape')
+
+
 def capture_run_baseline(workspace_dir: str, run_id: str, *, allowed_paths: list[str] | None = None,
                          read_only: bool = False, snap_root: Path | str | None = None) -> dict:
     root = Path(workspace_dir).resolve()
     is_git = _git(root, 'rev-parse', '--is-inside-work-tree').strip() == b'true'
     result = dict(read_only=read_only, is_git=is_git, head=_head(root) if is_git else '', snap_dir='', files={})
     if read_only:
+        # 只读基线零拷贝：记录 (size, mtime_ns) 清单，git 仓库额外记录 HEAD 与工作区状态。
+        result['files'] = _light_scan(root)
+        if is_git:
+            result['git_status'] = _git_status_z(root)
         return result
     rules = normalize_allowed_paths(workspace_dir, allowed_paths)
     if not run_id or Path(run_id).name != run_id or run_id in ('.', '..'):
@@ -720,18 +782,99 @@ def prune_expired_snapshots(snap_root: Path | str, *, max_age_sec: float | None 
     return removed
 
 
+def _collect_readonly_changes(root, baseline, result, rules, concurrent_rules, self_touched, *,
+                              concurrent_full_workspace_active=False, self_write_tool_called=False):
+    """只读模式变更检测：重新轻量扫描并与基线比对，检出任何写入即报告。"""
+    old = baseline.get('files') or {}
+    current = _light_scan(root)
+    # 自身写工具调用或命中自触达路径时绝不可借并发锁豁免。
+    self_wrote = bool(self_write_tool_called or self_touched)
+    concurrent_present = bool(concurrent_rules or concurrent_full_workspace_active)
+    if result['is_git']:
+        if _head(root) != baseline.get('head', ''):
+            if concurrent_present and not self_wrote:
+                # 同期存在并发写任务且自身零写调用时，HEAD 变化降级为信息记录。
+                result['concurrent_external_git_head_changed'] = True
+            else:
+                result['head_changed'] = True
+        if 'git_status' in baseline:
+            status_changed = _git_status_z(root) != baseline.get('git_status', '')
+            if status_changed:
+                result['git_status_changed'] = True
+    changes = 0
+    for rel in sorted(set(old) | set(current)):
+        prior = old.get(rel)
+        cur = current.get(rel)
+        if prior and cur and (prior.get('size') == cur.get('size')
+                              and prior.get('mtime_ns') == cur.get('mtime_ns')):
+            continue
+        if not prior and not cur:
+            continue
+        try:
+            _relative(root, rel)
+        except ValueError:
+            continue
+        if concurrent_rules and is_path_allowed(rel, concurrent_rules) and not self_wrote:
+            # 自身存在写工具调用或自触达路径时，任何同期并发锁均不得豁免真实变更。
+            result.setdefault('concurrent_external_files', []).append(rel)
+            continue
+        if _is_runtime_db_noise(rel):
+            result['runtime_noise_files'].append(rel)
+            continue
+        if concurrent_full_workspace_active and not self_wrote:
+            # 同期其他任务持有整目录写锁且自身零写工具调用/无自触达路径，归入外部并发文件。
+            result.setdefault('concurrent_external_files', []).append(rel)
+            continue
+        outside = not is_path_allowed(rel, rules)
+        changes += 1
+        change_type = 'added' if not prior else 'deleted' if not cur else 'modified'
+        result['changed_files'].append(rel)
+        if len(result['file_changes']) < 30:
+            warnings = ['只读模式禁止写入']
+            if outside:
+                warnings.append('超出允许修改路径')
+                result['out_of_scope_files'].append(rel)
+            result['file_changes'].append(dict(
+                path=rel, change_type=change_type, added_lines=0, removed_lines=0,
+                out_of_scope=outside, secret_warning=False, warnings=warnings, diff_text='',
+                pre_exists=bool(prior), pre_snap_file='', after_sha256='', reverted=False))
+    result['runtime_noise_files'] = sorted(set(result['runtime_noise_files']))
+    if (changes or result.get('head_changed') or result.get('git_status_changed')
+            or result.get('concurrent_external_git_head_changed')):
+        parts = [f'只读模式检测到 {changes} 项越权写入' if changes else '只读模式未检测到文件内容变更']
+        if result.get('head_changed'):
+            parts.append('Git HEAD 已改变')
+        if result.get('concurrent_external_git_head_changed'):
+            parts.append('Git HEAD 变化归因于同期并发任务')
+        if result.get('git_status_changed'):
+            parts.append('Git 工作区状态已改变')
+        if result.get('concurrent_external_files'):
+            parts.append(f"已排除 {len(result['concurrent_external_files'])} 项同期并发任务文件")
+        result['summary'] = '；'.join(parts)
+    if result['is_git']:
+        result['diff_excerpt'] = ''
+    return result
+
+
 def collect_run_changes(workspace_dir: str, baseline: dict, *, allowed_paths: list[str] | None = None,
                        concurrent_allowed_paths: list[str] | None = None,
-                       self_touched_paths: set[str] | None = None) -> dict:
+                       self_touched_paths: set[str] | None = None,
+                       concurrent_full_workspace_active: bool = False,
+                       self_write_tool_called: bool = False) -> dict:
     result = dict(is_git=bool(baseline and baseline.get('is_git')), changed_files=[], file_changes=[],
                   out_of_scope_files=[], runtime_noise_files=[], secret_warning_files=[], head_changed=False,
                   summary='', diff_excerpt='')
-    if not baseline or baseline.get('read_only'):
+    if not baseline:
         return result
     root = Path(workspace_dir).resolve()
     rules = normalize_allowed_paths(workspace_dir, allowed_paths)
     concurrent_rules = normalize_allowed_paths(workspace_dir, concurrent_allowed_paths)
     self_touched = list(normalize_allowed_paths(workspace_dir, list(self_touched_paths or ())))
+    if baseline.get('read_only'):
+        return _collect_readonly_changes(
+            root, baseline, result, rules, concurrent_rules, self_touched,
+            concurrent_full_workspace_active=bool(concurrent_full_workspace_active),
+            self_write_tool_called=bool(self_write_tool_called))
     old = baseline['files']
     result['head_changed'] = _head(root) != baseline['head']
     changes = 0

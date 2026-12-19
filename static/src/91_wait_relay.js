@@ -24,9 +24,10 @@ function initWaitRelay() {
   // 停靠宿主识别：横条固定停靠在输入框正上方（紧贴 #queueTray）。
   const DOCK_HOST_ID = 'waitRelayTray';
   const DOCK_HOST_CLASS = 'wr-tray-host';
-  // 与主输入框保持同一上限：最多 8 个附件，单个队列合计不超过 8 MiB。
-  const MAX_ATTACHMENTS = 8;
-  const MAX_ATTACH_BYTES = 8 * 1024 * 1024;
+  // 与主输入框保持同一上限：最多 8 个附件，单个队列合计不超过 200 MiB。
+  const MAX_ATTACHMENTS = typeof ATTACHMENT_MAX_COUNT === 'number' ? ATTACHMENT_MAX_COUNT : 8;
+  const MAX_ATTACH_BYTES = typeof ATTACHMENT_MAX_BYTES === 'number' ? ATTACHMENT_MAX_BYTES : 200 * 1024 * 1024;
+  const MAX_ATTACH_LABEL = typeof ATTACHMENT_MAX_LABEL === 'string' ? ATTACHMENT_MAX_LABEL : '200 MiB';
 
   // 执行模式只接受接力后端约定的三种值；旧值或未知值交由调用方回退默认模式。
   const PERMISSION_MODES = [
@@ -41,54 +42,6 @@ function initWaitRelay() {
   function permissionModeLabel(value) {
     const found = PERMISSION_MODES.find((item) => item.value === normalizePermissionMode(value));
     return found ? found.label : '';
-  }
-
-  // 读取文件并返回纯 Base64；优先 FileReader，测试桩或旧环境缺少时降级读取。
-  async function readFileAsBase64(file) {
-    const name = String(file && file.name || '附件');
-    const Reader = typeof FileReader === 'function' ? FileReader
-      : (typeof window !== 'undefined' && typeof window.FileReader === 'function' ? window.FileReader : null);
-    if (Reader && typeof Reader.prototype.readAsDataURL === 'function') {
-      let data;
-      try {
-        data = await new Promise((resolve, reject) => {
-          const reader = new Reader();
-          reader.onload = () => resolve(reader.result);
-          reader.onerror = () => reject(new Error('无法读取附件：' + name));
-          reader.onabort = () => reject(new Error('附件读取已取消：' + name));
-          try { reader.readAsDataURL(file); } catch (_) { reject(new Error('无法读取附件：' + name)); }
-        });
-      } catch (_) {
-        // FileReader 不可用时仍可通过 arrayBuffer/text 降级提交。
-        data = null;
-      }
-      const text = typeof data === 'string' ? data : '';
-      const comma = text.indexOf(',');
-      const encoded = comma >= 0 && /^data:[^,]*;base64$/i.test(text.slice(0, comma))
-        ? text.slice(comma + 1) : text;
-      if (encoded) return encoded;
-    }
-    const bytes = file && typeof file.arrayBuffer === 'function'
-      ? new Uint8Array(await file.arrayBuffer())
-      : (typeof TextEncoder === 'function'
-        ? new TextEncoder().encode(String(file && file.text ? await file.text() : file || ''))
-        : Uint8Array.from(unescape(encodeURIComponent(String(file && file.text ? await file.text() : file || ''))), (ch) => ch.charCodeAt(0)));
-    return bytesToBase64(bytes);
-  }
-
-  // 纯 JavaScript Base64 编码，避免沙箱或旧浏览器缺少 Buffer/btoa 时无法提交附件。
-  function bytesToBase64(bytes) {
-    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    let out = '';
-    for (let i = 0; i < bytes.length; i += 3) {
-      const a = bytes[i];
-      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-      out += alphabet[a >> 2] + alphabet[((a & 3) << 4) | (b >> 4)]
-        + (i + 1 < bytes.length ? alphabet[((b & 15) << 2) | (c >> 6)] : '=')
-        + (i + 2 < bytes.length ? alphabet[c & 63] : '=');
-    }
-    return out;
   }
 
   function isImageFile(name, mime) {
@@ -1874,7 +1827,7 @@ function initWaitRelay() {
     attInput.multiple = true;
     attBar.appendChild(pickBtn);
     attBar.appendChild(attInput);
-    attBar.appendChild(makeElement('span', 'wr-att-hint', '支持粘贴图片、拖拽或选择文件，最多 8 个 / 8 MiB'));
+    attBar.appendChild(makeElement('span', 'wr-att-hint', '支持粘贴图片、拖拽或选择文件，最多 ' + MAX_ATTACHMENTS + ' 个 / ' + MAX_ATTACH_LABEL));
     fieldPrompt.appendChild(attBar);
     const attList = makeElement('div', 'wr-att-list');
     attList.setAttribute('role', 'list');
@@ -1956,7 +1909,7 @@ function initWaitRelay() {
             try { URL.revokeObjectURL(item.objectUrl); } catch (_) { /* 拒绝的附件立即释放预览 */ }
           }
         });
-        showError('接力附件合计不能超过 8 MiB，请压缩文件或移除部分附件');
+        showError('接力附件合计不能超过 ' + MAX_ATTACH_LABEL + '，请压缩文件或移除部分附件');
         return;
       }
       attachments = next;
@@ -2263,24 +2216,26 @@ function initWaitRelay() {
       submitBtn.setAttribute('aria-busy', 'true');
       submitBtn.textContent = '提交中…';
       try {
-        const newAttachments = [];
-        for (const item of attachments) {
-          if (item.existing) continue;
-          const data = await readFileAsBase64(item.file);
-          newAttachments.push({ name: item.name, data });
-        }
+        const newFiles = attachments.filter((item) => !item.existing && item.file).map((item) => item.file);
         if (mode === 'edit') {
           // 初始有附件或队列发生过变化时，才发送附件字段，保持旧 PATCH 单测载荷兼容。
           const kept = attachments.filter((item) => item.existing).map((item) => item.rel_path).filter(Boolean);
           if (initialExistingPaths.length || attachmentsDirty) {
             payload.keep_attachments = kept;
-            payload.new_attachments = newAttachments;
+            payload.new_attachments = [];
           }
-        } else if (newAttachments.length) {
-          // 空白新对话与快捷接力已复制为 bodyPayload，必须写入最终请求对象。
-          bodyPayload.attachments = newAttachments;
         }
-        const result = await apiCall(path, { method, body: JSON.stringify(bodyPayload) });
+        let body = JSON.stringify(bodyPayload);
+        if (newFiles.length) {
+          const FormDataCtor = typeof FormData === 'function' ? FormData
+            : (typeof window !== 'undefined' && typeof window.FormData === 'function' ? window.FormData : null);
+          if (!FormDataCtor) throw new Error('当前环境不支持 FormData 附件上传');
+          const form = new FormDataCtor();
+          form.append('payload', JSON.stringify(bodyPayload));
+          for (const file of newFiles) form.append('files', file, file.name || 'attachment');
+          body = form;
+        }
+        const result = await apiCall(path, { method, body });
         close();
         const savedRelay = result && result.relay ? result.relay : result;
         const newThread = result && result.target_thread ? result.target_thread : null;

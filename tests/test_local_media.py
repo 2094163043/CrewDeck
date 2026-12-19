@@ -161,9 +161,9 @@ def test_symlink_to_sensitive_name_rejected(tmp_path):
 def test_windows_drive_rejected(tmp_path):
     """Windows 盘符路径返回参数错误。"""
     with pytest.raises(ValueError, match="Windows"):
-        lm.resolve_local_image(r"C:\Users\user\a.png", [])
+        lm.resolve_local_image(r"C:\Users\me\a.png", [])  # privacy-audit: ignore
     with pytest.raises(ValueError, match="Windows"):
-        lm.resolve_local_image(r"/C:/Users/user/a.png", [])
+        lm.resolve_local_image(r"/C:/Users/me/a.png", [])  # privacy-audit: ignore
 
 
 def test_fake_png_magic_rejected(tmp_path):

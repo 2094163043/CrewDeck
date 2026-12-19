@@ -5,10 +5,13 @@ realpath 二次复核，拦截路径穿越、软链逃逸、HOME_DIR/系统目�
 敏感文件名；写操作只允许白名单内的文本类型并采用同目录原子替换。
 """
 
+import base64
+import copy
 import csv
 import difflib
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -21,6 +24,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+
 from .config import APP_ROOT, DATA_DIR, HOME_DIR
 from .workbench_ops import resolve_allowed_workspace
 
@@ -29,6 +35,9 @@ __all__ = [
     'stat_preview_file', 'read_preview_file', 'save_preview_file',
     'render_office_to_pdf', 'list_file_git_history', 'read_file_git_revision',
     'get_office_tools_status', 'build_download_headers', 'resolve_file_within_workspace',
+    'BrowserPreviewStore', 'register_browser_preview_routes',
+    'BROWSER_PREVIEW_MAX_SNAPSHOTS', 'BROWSER_PREVIEW_MAX_CONSOLE_ITEMS',
+    'BROWSER_PREVIEW_MAX_NETWORK_ITEMS',
 ]
 
 MAX_TEXT_BYTES = 1024 * 1024
@@ -727,3 +736,562 @@ def get_office_tools_status() -> dict[str, Any]:
         value = _probe_tools()
         _TOOLS_CACHE.update(at=now, value=value)
         return _clone_status(value)
+
+
+# ---------------------------------------------------------------------------
+# 浏览器实时预览快照存储与事件桥接
+# ---------------------------------------------------------------------------
+
+BROWSER_PREVIEW_MAX_SNAPSHOTS = 10
+BROWSER_PREVIEW_MAX_CONSOLE_ITEMS = 20
+BROWSER_PREVIEW_MAX_NETWORK_ITEMS = 20
+
+# 单个 thread_id 严格限制字符集，杜绝路径穿越与特殊路径片段
+_BROWSER_THREAD_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+# 图片文件名仅允许安全字符与白名单后缀，禁止斜杠、反斜杠与 .. 片段
+_BROWSER_FILE_RE = re.compile(
+    r'^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:png|jpe?g|webp)$', re.IGNORECASE)
+_BROWSER_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp'})
+_BROWSER_MEDIA_TYPES = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+}
+_BROWSER_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_BROWSER_MAX_URL_CHARS = 2048
+_BROWSER_MAX_TITLE_CHARS = 300
+_BROWSER_MAX_MESSAGE_CHARS = 1000
+_BROWSER_MAX_SOURCE_CHARS = 500
+_BROWSER_MAX_ERROR_CHARS = 1000
+_BROWSER_VIEWPORT_LABELS = frozenset({'desktop', 'ipad', 'mobile'})
+
+
+def _validate_browser_thread_id(thread_id: Any) -> str:
+    """校验 thread_id 字符集，非法即抛 ValueError。"""
+    if not isinstance(thread_id, str) or not _BROWSER_THREAD_RE.fullmatch(thread_id):
+        raise ValueError('非法的 thread_id')
+    return thread_id
+
+
+def _browser_clip_str(value: Any, limit: int) -> str:
+    """把任意值转为字符串并截断到指定长度。"""
+    if value is None:
+        return ''
+    text = value if isinstance(value, str) else str(value)
+    return text[:limit]
+
+
+def _browser_safe_int(value: Any, default: int = 0, low: int = 0, high: int = 100000) -> int:
+    """安全解析整数并夹紧范围。"""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(number, high))
+
+
+def _normalize_browser_viewport(viewport: Any) -> dict[str, Any]:
+    """规范化视口信息为 {width, height, label}，label 仅限 desktop/ipad/mobile。"""
+    source = viewport if isinstance(viewport, dict) else {}
+    width = _browser_safe_int(source.get('width'), 0, 0, 100000)
+    height = _browser_safe_int(source.get('height'), 0, 0, 100000)
+    raw_label = source.get('label')
+    label = raw_label.strip().lower() if isinstance(raw_label, str) else ''
+    if label == 'tablet':
+        label = 'ipad'
+    elif label == 'phone':
+        label = 'mobile'
+    if label not in _BROWSER_VIEWPORT_LABELS:
+        # 未显式提供合法标签时按宽度推断，宽度未知默认桌面
+        if width and width <= 480:
+            label = 'mobile'
+        elif width and width <= 1100:
+            label = 'ipad'
+        else:
+            label = 'desktop'
+    return {'width': width, 'height': height, 'label': label}
+
+
+def _browser_norm_ts(value: Any) -> Any:
+    """保留时间戳的数值或短字符串形态，避免超长内容写入 manifest。"""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return value
+    return _browser_clip_str(value, 64)
+
+
+def _normalize_console_errors(items: Any) -> list[dict[str, Any]]:
+    """规范化 Console error/warning，仅保留最近 20 条并做长度保护。"""
+    if not isinstance(items, (list, tuple)):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for raw in items:
+        if isinstance(raw, str):
+            entry: dict[str, Any] = {'level': 'error', 'message': raw, 'source': '', 'ts': 0}
+        elif isinstance(raw, dict):
+            raw_level = raw.get('level')
+            level = str(raw_level).strip().lower() if raw_level is not None else 'error'
+            if level == 'warn':
+                level = 'warning'
+            if level not in ('error', 'warning'):
+                continue
+            entry = {
+                'level': level,
+                'message': raw.get('message', raw.get('text', '')),
+                'source': raw.get('source', ''),
+                'ts': raw.get('ts', 0),
+            }
+        else:
+            continue
+        normalized.append({
+            'level': entry['level'],
+            'message': _browser_clip_str(entry['message'], _BROWSER_MAX_MESSAGE_CHARS),
+            'source': _browser_clip_str(entry['source'], _BROWSER_MAX_SOURCE_CHARS),
+            'ts': _browser_norm_ts(entry['ts']),
+        })
+    return normalized[-BROWSER_PREVIEW_MAX_CONSOLE_ITEMS:]
+
+
+def _normalize_network_failures(items: Any) -> list[dict[str, Any]]:
+    """规范化失败网络请求摘要，仅保留最近 20 条并做长度保护。"""
+    if not isinstance(items, (list, tuple)):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        status_raw = raw.get('status')
+        status: int | None
+        if status_raw is None or status_raw == '':
+            status = None
+        else:
+            try:
+                status = int(status_raw)
+            except (TypeError, ValueError):
+                status = None
+        normalized.append({
+            'url': _browser_clip_str(raw.get('url'), _BROWSER_MAX_URL_CHARS),
+            'method': _browser_clip_str(raw.get('method'), 16).upper(),
+            'status': status,
+            'error': _browser_clip_str(raw.get('error'), _BROWSER_MAX_ERROR_CHARS),
+            'ts': _browser_norm_ts(raw.get('ts')),
+        })
+    return normalized[-BROWSER_PREVIEW_MAX_NETWORK_ITEMS:]
+
+
+def _browser_atomic_write_bytes(target: Path, data: bytes) -> None:
+    """同目录临时文件 + os.replace 原子写入二进制文件。"""
+    temp = target.parent / f'.{target.name}.{uuid.uuid4().hex}.tmp'
+    try:
+        with open(temp, 'xb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(temp, 0o600)
+        except OSError:
+            pass
+        os.replace(temp, target)
+        _sync_directory(target.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _browser_atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+    """将 manifest 以 UTF-8 JSON 原子替换写入。"""
+    data = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    _browser_atomic_write_bytes(target, data)
+
+
+class BrowserPreviewStore:
+    """按会话保存最近一次浏览器观察快照与最近 10 条历史记录。
+
+    - 不启动任何常驻无头浏览器进程，仅按需落盘调用方提供的截图；
+    - 每个 thread_id 独占一个子目录，所有文件访问均做字符集与 realpath 校验；
+    - 超出上限时立即删除最旧快照的磁盘图片，并清理目录中的孤立旧图。
+    """
+
+    def __init__(self, root_dir: str | os.PathLike[str] | None = None) -> None:
+        self.root_dir = (Path(root_dir).expanduser() if root_dir is not None
+                         else DATA_DIR / 'browser_preview').resolve()
+        self._lock = threading.RLock()
+
+    def _thread_dir(self, thread_id: str) -> Path:
+        """返回会话快照目录（调用前会校验 thread_id）。"""
+        safe_id = _validate_browser_thread_id(thread_id)
+        return self.root_dir / safe_id
+
+    def _manifest_path(self, thread_dir: Path) -> Path:
+        return thread_dir / 'manifest.json'
+
+    def _load_snapshots(self, thread_dir: Path) -> list[dict[str, Any]]:
+        """读取 manifest；文件不存在或损坏时按空历史处理。"""
+        manifest = self._manifest_path(thread_dir)
+        try:
+            raw = manifest.read_text(encoding='utf-8')
+            payload = json.loads(raw)
+        except (OSError, ValueError, TypeError):
+            return []
+        items = payload.get('snapshots') if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return []
+        snapshots: list[dict[str, Any]] = []
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get('snapshot_id'), str):
+                snapshots.append(item)
+        return snapshots
+
+    def _save_snapshots(self, thread_id: str, thread_dir: Path,
+                        snapshots: list[dict[str, Any]]) -> None:
+        """原子写入会话 manifest。"""
+        payload = {
+            'thread_id': thread_id,
+            'updated_at': int(time.time()),
+            'snapshots': snapshots,
+        }
+        _browser_atomic_write_json(self._manifest_path(thread_dir), payload)
+
+    def _cleanup_files(self, thread_dir: Path, snapshots: list[dict[str, Any]]) -> None:
+        """删除不在保留清单内的旧图片与孤立图片文件。"""
+        referenced: set[str] = set()
+        for item in snapshots:
+            for key in ('image_filename', 'thumb_filename'):
+                name = item.get(key)
+                if isinstance(name, str) and name:
+                    referenced.add(name)
+        try:
+            entries = list(thread_dir.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            if name in referenced:
+                continue
+            is_image = entry.suffix.lower() in _BROWSER_IMAGE_SUFFIXES
+            is_temp = name.startswith('.') and name.endswith('.tmp')
+            if not (is_image or is_temp):
+                continue
+            try:
+                if entry.is_dir():
+                    continue
+                entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+    def _create_thumbnail(self, image_path: Path, thumb_path: Path) -> bool:
+        """尽力生成缩略图；Pillow 不可用或图片无法解析时回退为原图。"""
+        try:
+            from PIL import Image
+        except Exception:
+            return False
+        temp = thumb_path.parent / f'.{thumb_path.name}.{uuid.uuid4().hex}.tmp'
+        try:
+            with Image.open(image_path) as image:
+                image.thumbnail((480, 480))
+                if image.mode not in ('RGB', 'RGBA'):
+                    image = image.convert('RGBA')
+                image.save(temp, format='PNG')
+            os.replace(temp, thumb_path)
+            return True
+        except Exception:
+            return False
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _normalize_ext(image_ext: Any, source_path: Path | None = None) -> str:
+        """规范化图片后缀；给定源文件时优先沿用其白名单后缀。"""
+        if source_path is not None and source_path.suffix.lower() in _BROWSER_IMAGE_SUFFIXES:
+            return source_path.suffix.lower().lstrip('.')
+        ext = str(image_ext or 'png').strip().lower().lstrip('.')
+        if ext not in ('png', 'jpg', 'jpeg', 'webp'):
+            raise ValueError('不支持的图片格式')
+        return ext
+
+    def record_snapshot(
+        self,
+        thread_id: str,
+        *,
+        url: str = '',
+        title: str = '',
+        viewport: dict[str, Any] | None = None,
+        image_bytes: bytes | bytearray | None = None,
+        image_path: str | os.PathLike[str] | None = None,
+        image_ext: str = 'png',
+        console_errors: list[dict[str, Any]] | None = None,
+        network_failures: list[dict[str, Any]] | None = None,
+        ts: int | float | str | None = None,
+        broadcast_fn: Any = None,
+    ) -> dict[str, Any]:
+        """记录一次浏览器观察快照并返回轻量元信息（绝不包含 Base64 图片数据）。"""
+        safe_id = _validate_browser_thread_id(thread_id)
+        if ts is None:
+            created_at = int(time.time())
+        else:
+            try:
+                created_at = int(float(ts))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError('ts 不合法') from exc
+
+        # 读取图片内容：支持直接字节或本机截图路径
+        data: bytes | None = None
+        source_path: Path | None = None
+        if image_bytes is not None:
+            if not isinstance(image_bytes, (bytes, bytearray)):
+                raise ValueError('image_bytes 必须是字节数据')
+            data = bytes(image_bytes)
+        elif image_path is not None:
+            source_path = Path(image_path).expanduser()
+            if not source_path.is_file():
+                raise ValueError('截图文件不存在或不是普通文件')
+            try:
+                size = source_path.stat().st_size
+            except OSError as exc:
+                raise ValueError('截图文件无法读取') from exc
+            if size > _BROWSER_MAX_IMAGE_BYTES:
+                raise ValueError('截图文件过大')
+            try:
+                with source_path.open('rb') as handle:
+                    data = handle.read(_BROWSER_MAX_IMAGE_BYTES + 1)
+            except OSError as exc:
+                raise ValueError('截图文件无法读取') from exc
+            if len(data) > _BROWSER_MAX_IMAGE_BYTES:
+                raise ValueError('截图文件过大')
+        if data is not None and len(data) > _BROWSER_MAX_IMAGE_BYTES:
+            raise ValueError('截图文件过大')
+        ext = self._normalize_ext(image_ext, source_path) if data is not None else 'png'
+
+        clean_url = _browser_clip_str(url, _BROWSER_MAX_URL_CHARS)
+        clean_title = _browser_clip_str(title, _BROWSER_MAX_TITLE_CHARS)
+        clean_viewport = _normalize_browser_viewport(viewport)
+        clean_console = _normalize_console_errors(console_errors)
+        clean_network = _normalize_network_failures(network_failures)
+
+        snapshot_id = f'{uuid.uuid4().hex[:12]}-{int(time.time() * 1000)}'
+        with self._lock:
+            thread_dir = self._thread_dir(safe_id)
+            thread_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            snapshots = self._load_snapshots(thread_dir)
+
+            image_filename = ''
+            thumb_filename = ''
+            image_url = ''
+            thumb_url = ''
+            if data is not None:
+                image_filename = f'{snapshot_id}.{ext}'
+                image_file = thread_dir / image_filename
+                _browser_atomic_write_bytes(image_file, data)
+                thumb_name = f'{snapshot_id}.thumb.png'
+                if self._create_thumbnail(image_file, thread_dir / thumb_name):
+                    thumb_filename = thumb_name
+                image_url = f'/api/browser-preview/{safe_id}/image/{image_filename}'
+                thumb_url = (f'/api/browser-preview/{safe_id}/image/{thumb_filename}'
+                             if thumb_filename else image_url)
+
+            meta: dict[str, Any] = {
+                'snapshot_id': snapshot_id,
+                'thread_id': safe_id,
+                'url': clean_url,
+                'title': clean_title,
+                'viewport': clean_viewport,
+                'image_filename': image_filename,
+                'thumb_filename': thumb_filename,
+                'image_url': image_url,
+                'thumb_url': thumb_url,
+                'created_at': created_at,
+                'console_errors': clean_console,
+                'network_failures': clean_network,
+                'history_count': 0,
+            }
+            snapshots.append(meta)
+            # 仅保留最近 10 条，超出部分立即裁掉并清理对应磁盘文件
+            if len(snapshots) > BROWSER_PREVIEW_MAX_SNAPSHOTS:
+                snapshots = snapshots[-BROWSER_PREVIEW_MAX_SNAPSHOTS:]
+            for item in snapshots:
+                item['history_count'] = len(snapshots)
+            self._save_snapshots(safe_id, thread_dir, snapshots)
+            self._cleanup_files(thread_dir, snapshots)
+
+            result = copy.deepcopy(meta)
+            result['history_count'] = len(snapshots)
+
+        if broadcast_fn is not None:
+            event = {
+                'type': 'browser_preview_update',
+                'thread_id': safe_id,
+                'snapshot': copy.deepcopy(result),
+            }
+            try:
+                broadcast_fn(safe_id, event)
+            except Exception:
+                # 广播失败不影响快照已落盘的结果
+                pass
+        return result
+
+    def get_latest_snapshot(self, thread_id: str) -> dict[str, Any] | None:
+        """返回该会话最新一条快照元信息，无记录时返回 None。"""
+        safe_id = _validate_browser_thread_id(thread_id)
+        with self._lock:
+            thread_dir = self._thread_dir(safe_id)
+            snapshots = self._load_snapshots(thread_dir)
+            if not snapshots:
+                return None
+            result = copy.deepcopy(snapshots[-1])
+            result['history_count'] = len(snapshots)
+            return result
+
+    def list_snapshots(self, thread_id: str) -> list[dict[str, Any]]:
+        """返回该会话最近快照历史（按时间从新到旧）。"""
+        safe_id = _validate_browser_thread_id(thread_id)
+        with self._lock:
+            thread_dir = self._thread_dir(safe_id)
+            snapshots = self._load_snapshots(thread_dir)
+            history: list[dict[str, Any]] = []
+            for item in reversed(snapshots):
+                entry = copy.deepcopy(item)
+                entry['history_count'] = len(snapshots)
+                history.append(entry)
+            return history
+
+    def resolve_image_file(self, thread_id: str, filename: str) -> Path:
+        """解析会话快照图片路径，严格 realpath 校验防路径穿越与软链逃逸。"""
+        safe_id = _validate_browser_thread_id(thread_id)
+        if (not isinstance(filename, str) or not filename
+                or '\x00' in filename or not _BROWSER_FILE_RE.fullmatch(filename)):
+            raise ValueError('非法的图片文件名')
+        thread_dir = self._thread_dir(safe_id)
+        if not thread_dir.is_dir():
+            raise FileNotFoundError('图片不存在')
+        raw_candidate = thread_dir / filename
+        if raw_candidate.is_symlink():
+            raise ValueError('图片路径不允许为软链')
+        try:
+            real_dir = thread_dir.resolve()
+            real_candidate = raw_candidate.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError('图片路径解析失败') from exc
+        if (not _inside(real_candidate, real_dir)
+                or real_candidate.parent != real_dir
+                or real_candidate.suffix.lower() not in _BROWSER_IMAGE_SUFFIXES):
+            raise ValueError('图片路径越界')
+        if not real_candidate.is_file():
+            raise FileNotFoundError('图片不存在')
+        return real_candidate
+
+    def clear_thread_snapshots(self, thread_id: str) -> int:
+        """清空该会话的全部快照与磁盘文件，返回被清理的快照条数。"""
+        safe_id = _validate_browser_thread_id(thread_id)
+        with self._lock:
+            thread_dir = self._thread_dir(safe_id)
+            snapshots = self._load_snapshots(thread_dir)
+            if thread_dir.exists():
+                # 再次确认目录位于存储根目录内
+                real_root = self.root_dir.resolve()
+                try:
+                    real_dir = thread_dir.resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise ValueError('快照目录解析失败') from exc
+                if not _inside(real_dir, real_root) or real_dir == real_root:
+                    raise ValueError('快照目录越界')
+                shutil.rmtree(thread_dir, ignore_errors=True)
+            return len(snapshots)
+
+
+def register_browser_preview_routes(app: FastAPI, store: BrowserPreviewStore,
+                                    *, broadcast_fn: Any = None) -> None:
+    """注册浏览器预览查询、快照上报、安全图片读取与清理路由。"""
+    active_store = store if store is not None else BrowserPreviewStore()
+
+    async def _json_object(request: Request) -> dict[str, Any]:
+        try:
+            value = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail='请求体必须是有效 JSON') from exc
+        if not isinstance(value, dict):
+            raise HTTPException(status_code=400, detail='请求体必须是 JSON 对象')
+        return value
+
+    @app.get('/api/browser-preview/{thread_id}')
+    async def get_browser_preview(thread_id: str) -> dict[str, Any]:
+        try:
+            latest = active_store.get_latest_snapshot(thread_id)
+            history = active_store.list_snapshots(thread_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {'latest': latest, 'history': history}
+
+    @app.post('/api/browser-preview/{thread_id}/snapshot')
+    async def post_browser_preview_snapshot(thread_id: str, request: Request) -> dict[str, Any]:
+        try:
+            _validate_browser_thread_id(thread_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        payload = await _json_object(request)
+        image_bytes: bytes | None = None
+        image_ext = payload.get('image_ext') or 'png'
+        image_base64 = payload.get('image_base64')
+        image_path = payload.get('image_path')
+        if isinstance(image_base64, str) and image_base64.strip():
+            encoded = image_base64.strip()
+            if encoded.startswith('data:'):
+                header, sep, encoded = encoded.partition(',')
+                if not sep:
+                    raise HTTPException(status_code=400, detail='image_base64 数据格式错误')
+                mime = header[5:].split(';', 1)[0].strip().lower()
+                mime_ext = {'image/png': 'png', 'image/jpeg': 'jpg',
+                            'image/webp': 'webp'}.get(mime)
+                if mime_ext and not payload.get('image_ext'):
+                    image_ext = mime_ext
+            try:
+                image_bytes = base64.b64decode(encoded, validate=True)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail='image_base64 解码失败') from exc
+        elif image_base64 is not None and not isinstance(image_base64, str):
+            raise HTTPException(status_code=400, detail='image_base64 必须是字符串')
+        try:
+            snapshot = active_store.record_snapshot(
+                thread_id,
+                url=payload.get('url') or '',
+                title=payload.get('title') or '',
+                viewport=payload.get('viewport'),
+                image_bytes=image_bytes,
+                image_path=image_path if image_bytes is None else None,
+                image_ext=image_ext,
+                console_errors=payload.get('console_errors'),
+                network_failures=payload.get('network_failures'),
+                ts=payload.get('ts'),
+                broadcast_fn=broadcast_fn,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return snapshot
+
+    @app.get('/api/browser-preview/{thread_id}/image/{filename}')
+    async def get_browser_preview_image(thread_id: str, filename: str) -> FileResponse:
+        try:
+            path = active_store.resolve_image_file(thread_id, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        media_type = _BROWSER_MEDIA_TYPES.get(path.suffix.lower(), 'application/octet-stream')
+        headers = {
+            'Cache-Control': 'private, max-age=300',
+            'X-Content-Type-Options': 'nosniff',
+        }
+        return FileResponse(path, media_type=media_type, headers=headers)
+
+    @app.delete('/api/browser-preview/{thread_id}')
+    async def delete_browser_preview(thread_id: str) -> dict[str, Any]:
+        try:
+            deleted = active_store.clear_thread_snapshots(thread_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {'thread_id': thread_id, 'deleted': deleted}

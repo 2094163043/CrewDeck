@@ -296,8 +296,6 @@ def _command_action(command: str, *, running: bool = True) -> str:
         return '执行编译检查'
     if re.search(r'build_app_js\.mjs|build_.*bundle|compress_static_assets|npm\s+run\s+build', lower):
         return '构建前端产物'
-    if 'bluegreen_deploy.sh' in lower:
-        return '执行蓝绿发布或巡检'
     if re.search(r'git\s+(?:diff|status)\b', lower):
         return '核对工作区变更'
     if 'sha256sum' in lower or re.search(r'\bcmp\s', lower):
@@ -425,6 +423,8 @@ def summarize_subagent_activity(
     stage_metrics: dict | None = None,
 ) -> tuple[str, str]:
     """汇总子代理当前动作；无可靠信息时返回空二元组。"""
+    # 统一归一化状态大小写与首尾空白，与工具/步骤状态解析风格保持一致。
+    status = _text(status).strip().lower()
     if status == 'queued' or status == 'running' and '排队等锁：' in _text(routing_reason):
         return 'queued', ''
     tool = _parse_tool_event(last_tool) if last_tool else {}
@@ -480,14 +480,15 @@ def summarize_subagent_activity(
             return 'done', summary
         return '', ''
 
-    if status in ('error', 'cancelled', 'interrupted') and tool_title:
+    # 将 failed（如只读越权写入告警）与 error 等失败/中断终态统一按 stopped 汇总。
+    if status in ('error', 'failed', 'cancelled', 'interrupted') and tool_title:
         done = summarize_tool_action(tool_title, tool_detail, running=False)[1]
         if tool_status == 'running':
             return 'stopped', _clean(f'中断前正在{done}')
         if tool_status == 'error':
             return 'stopped', _clean(f'最后一步失败：{done}')
         return 'stopped', _clean(f'最后一步：{done}')
-    if status in ('error', 'cancelled', 'interrupted'):
+    if status in ('error', 'failed', 'cancelled', 'interrupted'):
         if content_len > 0:
             return 'stopped', '最后阶段：整理输出中'
         if thinking_len > 0:

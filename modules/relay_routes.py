@@ -13,12 +13,14 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 
 from . import cli_discovery as cd
+from . import attachments
 from .attachments import (
-    LIMIT as ATTACHMENT_LIMIT,
+    cleanup_staged_uploads,
     acquire_upload_dirs,
     read_attachment_request,
     release_upload_dirs,
     save_attachments,
+    upload_path,
     validate_existing_attachments,
 )
 from . import gateway_bridge as gb
@@ -149,12 +151,35 @@ def _validate_attachment_items(raw: Any) -> list[dict]:
     return raw
 
 
-def _save_new_attachments(workspace_dir: str, raw: Any) -> tuple[Path | None, list[dict]]:
-    """落盘并临时保护新附件，覆盖保存、内部清理到数据库提交的窗口。"""
+def _validate_relay_attachment_total(count: int, total_bytes: int) -> None:
+    """接力附件沿用普通消息的数量与 200 MiB 合计上限。"""
+    if count > 8:
+        raise HTTPException(status_code=400, detail='每条消息支持 1 至 8 个附件')
+    if total_bytes > attachments.LIMIT:
+        raise HTTPException(
+            status_code=413,
+            detail=f'每条消息的附件合计不能超过 {attachments.LIMIT // (1024 * 1024)} MiB',
+        )
+
+
+def _save_new_attachments(workspace_dir: str, raw: Any, *,
+                          staged_uploads: dict | None = None, existing_bytes: int = 0,
+                          existing_count: int = 0) -> tuple[Path | None, list[dict]]:
+    """落盘 Base64 或 multipart 新附件，并按合并后的数量与字节数校验。"""
     items = _validate_attachment_items(raw)
-    if not items:
-        return None, []
-    folder, metadata = save_attachments(Path(workspace_dir), items, protect=True)
+    if staged_uploads is None:
+        if not items:
+            return None, []
+        new_count = len(items)
+    else:
+        files = staged_uploads.get('files') if isinstance(staged_uploads, dict) else None
+        # 非法的 staged 结构交由 save_attachments 返回统一的格式错误。
+        new_count = len(files) if isinstance(files, list) else 0
+    _validate_relay_attachment_total(existing_count + new_count, existing_bytes)
+    folder, metadata = save_attachments(
+        Path(workspace_dir), items, protect=True,
+        staged_uploads=staged_uploads, existing_bytes=existing_bytes,
+    )
     return folder, metadata
 
 
@@ -175,9 +200,9 @@ def _cleanup_new_upload(folder: Path | None) -> None:
         release_upload_dirs([folder])
 
 
-def _combine_relay_attachments(workspace_dir: str, existing: list[dict], keep_raw: Any,
-                               new_metadata: list[dict]) -> list[dict]:
-    """按当前规则已有附件过滤保留项，再联合新增附件校验数量与字节数。"""
+def _kept_relay_attachments(workspace_dir: str, existing: list[dict], keep_raw: Any,
+                            ) -> tuple[list[dict], int]:
+    """筛选保留附件并按真实文件大小计算字节数，避免元数据 size 绕过限额。"""
     if keep_raw is None:
         kept = list(existing)
     else:
@@ -191,18 +216,34 @@ def _combine_relay_attachments(workspace_dir: str, existing: list[dict], keep_ra
             keep_paths.append(rel_path.strip())
         by_path = {item.get('rel_path'): item for item in existing if isinstance(item, dict)}
         kept = [by_path[path] for path in dict.fromkeys(keep_paths) if path in by_path]
+    try:
+        validated = validate_existing_attachments(workspace_dir, kept, touch=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        existing_bytes = sum(
+            upload_path(Path(workspace_dir), item['rel_path']).stat().st_size
+            for item in validated
+        )
+    except (OSError, HTTPException) as exc:
+        raise HTTPException(
+            status_code=400, detail='原附件文件已不存在或路径无效，请移除后再重发',
+        ) from exc
+    _validate_relay_attachment_total(len(validated), existing_bytes)
+    return validated, existing_bytes
+
+
+def _combine_relay_attachments(workspace_dir: str, existing: list[dict], keep_raw: Any,
+                               new_metadata: list[dict]) -> list[dict]:
+    """按当前规则已有附件过滤保留项，再联合新增附件校验数量与字节数。"""
+    kept, existing_bytes = _kept_relay_attachments(workspace_dir, existing, keep_raw)
     combined = [*kept, *new_metadata]
     if not combined:
         return []
-    if len(combined) > 8:
-        raise HTTPException(status_code=400, detail='每条消息支持 1 至 8 个附件')
-    try:
-        validated = validate_existing_attachments(workspace_dir, combined, touch=False)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if sum(int(item.get('size') or 0) for item in validated) > ATTACHMENT_LIMIT:
-        raise HTTPException(status_code=413, detail='每条消息的附件合计不能超过 8 MiB')
-    return validated
+    _validate_relay_attachment_total(
+        len(combined), existing_bytes + sum(int(item.get('size') or 0) for item in new_metadata),
+    )
+    return combined
 
 
 async def _relay_body(request: Request) -> dict[str, Any]:
@@ -366,6 +407,7 @@ def _create_relay_with_new_target(
     permission_mode: str | None = None,
     exit_mode: str | None = None,
     attachments: list[dict] | None = None,
+    staged_uploads: dict | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """以 watch_ids 为上游集合新建下游目标会话并绑定接力规则，返回 (relay, target_thread)。
 
@@ -433,9 +475,11 @@ def _create_relay_with_new_target(
     try:
         # 必须先确定并授权目标工作区，才能落盘附件；失败时连同新会话一起回滚。
         attachment_workspace = str(target_thread.get('workspace_dir') or '')
-        if attachments:
+        if attachments or staged_uploads is not None:
             attachment_workspace = _authorize_attachment_workspace(db, attachment_workspace)
-        folder, saved = _save_new_attachments(attachment_workspace, attachments)
+        folder, saved = _save_new_attachments(
+            attachment_workspace, attachments, staged_uploads=staged_uploads,
+        )
         relay_options: dict[str, Any] = {}
         if saved:
             try:
@@ -557,41 +601,46 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
         显式传入优先，未传则继承首个上游会话的偏好。
         """
         body = await _relay_body(request)
-        if not body.get('create_target'):
-            raise HTTPException(status_code=400, detail='create_target 必须为 true（本接口面向空白新对话）')
-        prompt = str(body.get('prompt') or '').strip()
-        attachments = _validate_attachment_items(body.get('attachments'))
-        if not prompt and attachments:
-            prompt = '请查看附件。'
-        if not prompt:
-            raise HTTPException(status_code=400, detail='prompt 不能为空')
-        watch_ids = _clean_watch_ids(body.get('watch_thread_ids'))
-        if not watch_ids:
-            raise HTTPException(status_code=400, detail='watch_thread_ids 不能为空')
-        for wid in watch_ids:
-            _require_thread(db, wid, label='上游会话')
+        staged_uploads = body.get('_staged_uploads')
         try:
-            relay, target_thread = _create_relay_with_new_target(
-                db, watch_ids, prompt,
-                trigger_on=str(body.get('trigger_on') or 'done').strip(),
-                handoff_mode=str(body.get('handoff_mode') or 'none').strip(),
-                auto_accept=bool(body.get('auto_accept_recommended')),
-                title=_opt_str(body.get('title')),
-                workspace_dir=_opt_str(body.get('workspace_dir')),
-                engine=_opt_str(body.get('engine')),
-                model=_explicit_str(body, 'model'),
-                reasoning_effort=_explicit_str(body, 'reasoning_effort'),
-                preferred_account_mode=body.get('preferred_account_mode'),
-                preferred_account=body.get('preferred_account'),
-                permission_mode=body.get('permission_mode'),
-                exit_mode=_opt_str(body.get('exit_mode')),
-                attachments=attachments)
-        except ValueError as exc:
-            # 环校验失败或枚举字段非法等业务校验错误统一返回 400（新建会话已回滚）。
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        payload = _decorate_relay_payload(db, relay, target_thread)
-        _broadcast_relay_change(db, relay_service, relay, reason='created')
-        return payload
+            if not body.get('create_target'):
+                raise HTTPException(status_code=400, detail='create_target 必须为 true（本接口面向空白新对话）')
+            prompt = str(body.get('prompt') or '').strip()
+            attachments = _validate_attachment_items(body.get('attachments'))
+            if not prompt and (attachments or staged_uploads is not None):
+                prompt = '请查看附件。'
+            if not prompt:
+                raise HTTPException(status_code=400, detail='prompt 不能为空')
+            watch_ids = _clean_watch_ids(body.get('watch_thread_ids'))
+            if not watch_ids:
+                raise HTTPException(status_code=400, detail='watch_thread_ids 不能为空')
+            for wid in watch_ids:
+                _require_thread(db, wid, label='上游会话')
+            try:
+                relay, target_thread = _create_relay_with_new_target(
+                    db, watch_ids, prompt,
+                    trigger_on=str(body.get('trigger_on') or 'done').strip(),
+                    handoff_mode=str(body.get('handoff_mode') or 'none').strip(),
+                    auto_accept=bool(body.get('auto_accept_recommended')),
+                    title=_opt_str(body.get('title')),
+                    workspace_dir=_opt_str(body.get('workspace_dir')),
+                    engine=_opt_str(body.get('engine')),
+                    model=_explicit_str(body, 'model'),
+                    reasoning_effort=_explicit_str(body, 'reasoning_effort'),
+                    preferred_account_mode=body.get('preferred_account_mode'),
+                    preferred_account=body.get('preferred_account'),
+                    permission_mode=body.get('permission_mode'),
+                    exit_mode=_opt_str(body.get('exit_mode')),
+                    attachments=attachments,
+                    staged_uploads=staged_uploads)
+            except ValueError as exc:
+                # 环校验失败或枚举字段非法等业务校验错误统一返回 400（新建会话已回滚）。
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            payload = _decorate_relay_payload(db, relay, target_thread)
+            _broadcast_relay_change(db, relay_service, relay, reason='created')
+            return payload
+        finally:
+            cleanup_staged_uploads(body)
 
     @app.post('/api/threads/{thread_id}/relays')
     async def create_thread_relay(thread_id: str, request: Request):
@@ -602,96 +651,103 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
           watch_thread_ids），后端自动新建继承工作区与偏好的下游会话并绑定规则。
         """
         body = await _relay_body(request)
-        prompt = str(body.get('prompt') or '').strip()
-        attachments = _validate_attachment_items(body.get('attachments'))
-        if not prompt and attachments:
-            prompt = '请查看附件。'
-        if not prompt:
-            raise HTTPException(status_code=400, detail='prompt 不能为空')
-        trigger_on = str(body.get('trigger_on') or 'done').strip()
-        handoff_mode = str(body.get('handoff_mode') or 'none').strip()
-        auto_accept = bool(body.get('auto_accept_recommended'))
-        raw_watch = _clean_watch_ids(body.get('watch_thread_ids'))
-
+        staged_uploads = body.get('_staged_uploads')
         try:
-            if body.get('create_target'):
-                # 快捷接力：thread_id 为上游，复用共享装配函数新建下游会话。
-                _require_thread(db, thread_id, label='上游会话')
+            prompt = str(body.get('prompt') or '').strip()
+            attachments = _validate_attachment_items(body.get('attachments'))
+            if not prompt and (attachments or staged_uploads is not None):
+                prompt = '请查看附件。'
+            if not prompt:
+                raise HTTPException(status_code=400, detail='prompt 不能为空')
+            trigger_on = str(body.get('trigger_on') or 'done').strip()
+            handoff_mode = str(body.get('handoff_mode') or 'none').strip()
+            auto_accept = bool(body.get('auto_accept_recommended'))
+            raw_watch = _clean_watch_ids(body.get('watch_thread_ids'))
+
+            try:
+                if body.get('create_target'):
+                    # 快捷接力：thread_id 为上游，复用共享装配函数新建下游会话。
+                    _require_thread(db, thread_id, label='上游会话')
+                    for wid in raw_watch:
+                        _require_thread(db, wid, label='上游会话')
+                    watch_ids = _clean_watch_ids([thread_id, *raw_watch])
+                    relay, target_thread = _create_relay_with_new_target(
+                        db, watch_ids, prompt,
+                        trigger_on=trigger_on, handoff_mode=handoff_mode,
+                        auto_accept=auto_accept,
+                        title=_opt_str(body.get('title')),
+                        workspace_dir=_opt_str(body.get('workspace_dir')),
+                        engine=_opt_str(body.get('engine')),
+                        model=_explicit_str(body, 'model'),
+                        reasoning_effort=_explicit_str(body, 'reasoning_effort'),
+                        preferred_account_mode=body.get('preferred_account_mode'),
+                        preferred_account=body.get('preferred_account'),
+                        permission_mode=body.get('permission_mode'),
+                        exit_mode=_opt_str(body.get('exit_mode')),
+                        attachments=attachments,
+                        staged_uploads=staged_uploads)
+                    payload = _decorate_relay_payload(db, relay, target_thread)
+                    _broadcast_relay_change(db, relay_service, relay, reason='created')
+                    return payload
+
+                # 常规模式：thread_id 为下游目标会话。模型、执行模式与规则字段先全部校验，再写库。
+                target_thread = _require_thread(db, thread_id, label='目标会话')
+                if not raw_watch:
+                    raise HTTPException(status_code=400, detail='watch_thread_ids 不能为空')
                 for wid in raw_watch:
                     _require_thread(db, wid, label='上游会话')
-                watch_ids = _clean_watch_ids([thread_id, *raw_watch])
-                relay, target_thread = _create_relay_with_new_target(
-                    db, watch_ids, prompt,
-                    trigger_on=trigger_on, handoff_mode=handoff_mode,
-                    auto_accept=auto_accept,
-                    title=_opt_str(body.get('title')),
-                    workspace_dir=_opt_str(body.get('workspace_dir')),
-                    engine=_opt_str(body.get('engine')),
-                    model=_explicit_str(body, 'model'),
-                    reasoning_effort=_explicit_str(body, 'reasoning_effort'),
-                    preferred_account_mode=body.get('preferred_account_mode'),
-                    preferred_account=body.get('preferred_account'),
-                    permission_mode=body.get('permission_mode'),
-                    exit_mode=_opt_str(body.get('exit_mode')),
-                    attachments=attachments)
-                payload = _decorate_relay_payload(db, relay, target_thread)
+                model_patch: dict[str, Any] = {}
+                if any(key in body for key in _MODEL_FIELDS):
+                    try:
+                        model_patch, _choice = _model_config(db, body, target_thread)
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                thread_patch = dict(model_patch)
+                if body.get('permission_mode') is not None:
+                    thread_patch['permission_mode'] = _validate_permission_mode(body['permission_mode'])
+                snapshot = dict(target_thread)
+                attachment_workspace = str(target_thread.get('workspace_dir') or '')
+                if attachments or staged_uploads is not None:
+                    attachment_workspace = _authorize_attachment_workspace(db, attachment_workspace)
+                folder: Path | None = None
+                try:
+                    if thread_patch:
+                        updated_thread = db.update_thread(thread_id, touch_updated_at=False, **thread_patch)
+                        if updated_thread is None:
+                            raise HTTPException(status_code=404, detail='目标会话不存在')
+                        target_thread = updated_thread
+                    folder, saved = _save_new_attachments(
+                        attachment_workspace, attachments, staged_uploads=staged_uploads,
+                    )
+                    relay_options: dict[str, Any] = {}
+                    if saved:
+                        try:
+                            if 'attachments' in inspect.signature(db.create_thread_relay).parameters:
+                                relay_options['attachments'] = saved
+                        except (TypeError, ValueError):
+                            pass
+                    relay = db.create_thread_relay(
+                        thread_id, raw_watch, prompt,
+                        trigger_on=trigger_on, auto_accept_recommended=auto_accept,
+                        handoff_mode=handoff_mode, **relay_options)
+                except BaseException:
+                    # 规则或附件失败时恢复目标会话原偏好（含执行模式），并清理新上传目录。
+                    _cleanup_new_upload(folder)
+                    if thread_patch:
+                        target_thread = _rollback_thread(db, thread_id, snapshot)
+                    raise
+                if folder is not None:
+                    release_upload_dirs([folder])
+                payload = _decorate_relay_payload(db, relay, db.get_thread(thread_id))
                 _broadcast_relay_change(db, relay_service, relay, reason='created')
                 return payload
-
-            # 常规模式：thread_id 为下游目标会话。模型、执行模式与规则字段先全部校验，再写库。
-            target_thread = _require_thread(db, thread_id, label='目标会话')
-            if not raw_watch:
-                raise HTTPException(status_code=400, detail='watch_thread_ids 不能为空')
-            for wid in raw_watch:
-                _require_thread(db, wid, label='上游会话')
-            model_patch: dict[str, Any] = {}
-            if any(key in body for key in _MODEL_FIELDS):
-                try:
-                    model_patch, _choice = _model_config(db, body, target_thread)
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
-            thread_patch = dict(model_patch)
-            if body.get('permission_mode') is not None:
-                thread_patch['permission_mode'] = _validate_permission_mode(body['permission_mode'])
-            snapshot = dict(target_thread)
-            attachment_workspace = str(target_thread.get('workspace_dir') or '')
-            if attachments:
-                attachment_workspace = _authorize_attachment_workspace(db, attachment_workspace)
-            folder: Path | None = None
-            try:
-                if thread_patch:
-                    updated_thread = db.update_thread(thread_id, touch_updated_at=False, **thread_patch)
-                    if updated_thread is None:
-                        raise HTTPException(status_code=404, detail='目标会话不存在')
-                    target_thread = updated_thread
-                folder, saved = _save_new_attachments(attachment_workspace, attachments)
-                relay_options: dict[str, Any] = {}
-                if saved:
-                    try:
-                        if 'attachments' in inspect.signature(db.create_thread_relay).parameters:
-                            relay_options['attachments'] = saved
-                    except (TypeError, ValueError):
-                        pass
-                relay = db.create_thread_relay(
-                    thread_id, raw_watch, prompt,
-                    trigger_on=trigger_on, auto_accept_recommended=auto_accept,
-                    handoff_mode=handoff_mode, **relay_options)
-            except BaseException:
-                # 规则或附件失败时恢复目标会话原偏好（含执行模式），并清理新上传目录。
-                _cleanup_new_upload(folder)
-                if thread_patch:
-                    target_thread = _rollback_thread(db, thread_id, snapshot)
+            except HTTPException:
                 raise
-            if folder is not None:
-                release_upload_dirs([folder])
-            payload = _decorate_relay_payload(db, relay, db.get_thread(thread_id))
-            _broadcast_relay_change(db, relay_service, relay, reason='created')
-            return payload
-        except HTTPException:
-            raise
-        except ValueError as exc:
-            # 环校验失败或枚举字段非法等业务校验错误统一返回 400。
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except ValueError as exc:
+                # 环校验失败或枚举字段非法等业务校验错误统一返回 400。
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            cleanup_staged_uploads(body)
 
     @app.patch('/api/threads/{thread_id}/relays/{relay_id}')
     async def update_thread_relay(thread_id: str, relay_id: str, request: Request):
@@ -700,82 +756,98 @@ def register_relay_routes(app: FastAPI, db: HubDatabase, relay_service: ThreadRe
         if str(relay.get('status') or '') != 'waiting':
             raise HTTPException(status_code=400, detail='仅等待中的接力可编辑')
         body = await _relay_body(request)
-        fields: dict[str, Any] = {}
-        for key in _EDITABLE_FIELDS:
-            if key in body and body[key] is not None:
-                fields[key] = body[key]
-        has_attachment_update = 'keep_attachments' in body or 'new_attachments' in body
-        if (not fields and not any(key in body for key in _MODEL_FIELDS)
-                and body.get('permission_mode') is None and not has_attachment_update):
-            raise HTTPException(status_code=400, detail='没有可更新的字段')
-        if 'prompt' in fields and not str(fields['prompt']).strip():
-            raise HTTPException(status_code=400, detail='prompt 不能为空')
-        if 'watch_thread_ids' in fields:
-            cleaned = _clean_watch_ids(fields['watch_thread_ids'])
-            if not cleaned:
-                raise HTTPException(status_code=400, detail='watch_thread_ids 不能为空')
-            for wid in cleaned:
-                _require_thread(db, wid, label='上游会话')
-            fields['watch_thread_ids'] = cleaned
-        target_thread = _require_thread(db, thread_id, label='目标会话')
-        thread_patch: dict[str, Any] = {}
-        if any(key in body for key in _MODEL_FIELDS):
-            try:
-                thread_patch, _choice = _model_config(db, body, target_thread)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if body.get('permission_mode') is not None:
-            try:
-                thread_patch['permission_mode'] = _validate_permission_mode(body['permission_mode'])
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-        # 附件读取、落盘与联合校验均先于目标偏好写入，失败时无需半更新。
-        new_attachments = _validate_attachment_items(body.get('new_attachments'))
-        attachment_workspace = ''
-        if has_attachment_update:
-            attachment_workspace = _authorize_attachment_workspace(
-                db, target_thread.get('workspace_dir'))
-        folder: Path | None = None
+        staged_uploads = body.get('_staged_uploads')
         try:
-            folder, saved = _save_new_attachments(attachment_workspace, new_attachments)
+            fields: dict[str, Any] = {}
+            for key in _EDITABLE_FIELDS:
+                if key in body and body[key] is not None:
+                    fields[key] = body[key]
+            has_attachment_update = (
+                'keep_attachments' in body or 'new_attachments' in body
+                or staged_uploads is not None
+            )
+            if (not fields and not any(key in body for key in _MODEL_FIELDS)
+                    and body.get('permission_mode') is None and not has_attachment_update):
+                raise HTTPException(status_code=400, detail='没有可更新的字段')
+            if 'prompt' in fields and not str(fields['prompt']).strip():
+                raise HTTPException(status_code=400, detail='prompt 不能为空')
+            if 'watch_thread_ids' in fields:
+                cleaned = _clean_watch_ids(fields['watch_thread_ids'])
+                if not cleaned:
+                    raise HTTPException(status_code=400, detail='watch_thread_ids 不能为空')
+                for wid in cleaned:
+                    _require_thread(db, wid, label='上游会话')
+                fields['watch_thread_ids'] = cleaned
+            target_thread = _require_thread(db, thread_id, label='目标会话')
+            thread_patch: dict[str, Any] = {}
+            if any(key in body for key in _MODEL_FIELDS):
+                try:
+                    thread_patch, _choice = _model_config(db, body, target_thread)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if body.get('permission_mode') is not None:
+                try:
+                    thread_patch['permission_mode'] = _validate_permission_mode(body['permission_mode'])
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            # 附件读取、落盘与联合校验均先于目标偏好写入，失败时无需半更新。
+            new_attachments = _validate_attachment_items(body.get('new_attachments'))
+            attachment_workspace = ''
+            kept: list[dict] = []
+            existing_bytes = 0
             if has_attachment_update:
-                fields['attachments'] = _combine_relay_attachments(
+                attachment_workspace = _authorize_attachment_workspace(
+                    db, target_thread.get('workspace_dir'))
+                kept, existing_bytes = _kept_relay_attachments(
                     attachment_workspace,
                     list(relay.get('attachments') or []),
-                    body.get('keep_attachments'), saved)
-        except BaseException:
-            _cleanup_new_upload(folder)
-            raise
-        snapshot = dict(target_thread)
-        try:
-            if thread_patch:
-                updated_thread = db.update_thread(thread_id, touch_updated_at=False, **thread_patch)
-                if updated_thread is None:
-                    _cleanup_new_upload(folder)
-                    raise HTTPException(status_code=404, detail='目标会话不存在')
-                target_thread = updated_thread
-            updated = db.update_thread_relay(relay_id, **fields)
-        except ValueError as exc:
-            _cleanup_new_upload(folder)
-            if thread_patch:
-                target_thread = _rollback_thread(db, thread_id, snapshot)
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except BaseException:
-            _cleanup_new_upload(folder)
-            if thread_patch:
-                _rollback_thread(db, thread_id, snapshot)
-            raise
-        if updated is None:
-            _cleanup_new_upload(folder)
-            if thread_patch:
-                _rollback_thread(db, thread_id, snapshot)
-            raise HTTPException(status_code=404, detail='接力规则不存在')
-        if folder is not None:
-            release_upload_dirs([folder])
-        updated_payload = _relay_with_watch_titles(db, updated)
-        _broadcast_relay_change(db, relay_service, updated, reason='updated')
-        payload = _decorate_relay_payload(db, updated, db.get_thread(thread_id) or target_thread)
-        return payload
+                    body.get('keep_attachments'),
+                )
+            folder: Path | None = None
+            try:
+                folder, saved = _save_new_attachments(
+                    attachment_workspace, new_attachments,
+                    staged_uploads=staged_uploads,
+                    existing_bytes=existing_bytes, existing_count=len(kept),
+                )
+                if has_attachment_update:
+                    fields['attachments'] = _combine_relay_attachments(
+                        attachment_workspace, kept, None, saved)
+            except BaseException:
+                _cleanup_new_upload(folder)
+                raise
+            snapshot = dict(target_thread)
+            try:
+                if thread_patch:
+                    updated_thread = db.update_thread(thread_id, touch_updated_at=False, **thread_patch)
+                    if updated_thread is None:
+                        _cleanup_new_upload(folder)
+                        raise HTTPException(status_code=404, detail='目标会话不存在')
+                    target_thread = updated_thread
+                updated = db.update_thread_relay(relay_id, **fields)
+            except ValueError as exc:
+                _cleanup_new_upload(folder)
+                if thread_patch:
+                    target_thread = _rollback_thread(db, thread_id, snapshot)
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except BaseException:
+                _cleanup_new_upload(folder)
+                if thread_patch:
+                    _rollback_thread(db, thread_id, snapshot)
+                raise
+            if updated is None:
+                _cleanup_new_upload(folder)
+                if thread_patch:
+                    _rollback_thread(db, thread_id, snapshot)
+                raise HTTPException(status_code=404, detail='接力规则不存在')
+            if folder is not None:
+                release_upload_dirs([folder])
+            updated_payload = _relay_with_watch_titles(db, updated)
+            _broadcast_relay_change(db, relay_service, updated, reason='updated')
+            payload = _decorate_relay_payload(db, updated, db.get_thread(thread_id) or target_thread)
+            return payload
+        finally:
+            cleanup_staged_uploads(body)
 
     @app.delete('/api/threads/{thread_id}/relays/{relay_id}')
     async def cancel_thread_relay(thread_id: str, relay_id: str):

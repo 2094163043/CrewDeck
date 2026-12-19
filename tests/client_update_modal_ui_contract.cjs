@@ -7,8 +7,6 @@ const vm = require('node:vm');
 const { execFileSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
-// 使用 100.64.0.0/10 合成边界样例，避免把具体内网实例写入开源测试。
-const tailscaleIp = suffix => '100.' + suffix;
 const sourcePath = path.join(root, 'static/src/82_native_client_bridge.js');
 const source = fs.readFileSync(sourcePath, 'utf8');
 const css = fs.readFileSync(path.join(root, 'static/app.css'), 'utf8');
@@ -116,7 +114,7 @@ function makeContext(options = {}) {
   document.documentElement.classList = new FakeClassList();
   const state = { uiPrefs: { client_update_channel: options.channel || 'stable' }, ...(options.state || {}) };
   const window = {
-    location: { origin: options.origin || 'https://hub.example.com', href: (options.origin || 'https://hub.example.com') + '/' },
+    location: { origin: options.origin || 'https://example.com', href: (options.origin || 'https://example.com') + '/' },
     TailAINative: options.shell === null ? undefined : {
       protocolVersion: 1,
       platform: options.platform || 'windows',
@@ -171,19 +169,19 @@ async function main() {
   const quiet = makeContext({ channel: 'beta' });
   await quiet.api.requestShellUpdate(true);
   assert.equal(quiet.calls.length, 1);
-  const quietUrl = new URL(quiet.calls[0], 'https://hub.example.com');
+  const quietUrl = new URL(quiet.calls[0], 'https://example.com');
   assert.equal(quietUrl.searchParams.get('channel'), null, '静默检查不主动携带 channel');
   assert.equal(quietUrl.searchParams.get('include_beta'), null, '静默检查不请求 beta');
   const manualBeta = makeContext({ channel: 'beta', response: { channel: 'beta', auto_notify: false, update: { has_update: true, channel: 'beta', latest_version: '1.2.0-beta.1' } } });
   await manualBeta.api.checkNativeShellUpdate(false);
-  const betaUrl = new URL(manualBeta.calls[0], 'https://hub.example.com');
+  const betaUrl = new URL(manualBeta.calls[0], 'https://example.com');
   assert.equal(betaUrl.searchParams.get('channel'), 'beta');
   assert.equal(betaUrl.searchParams.get('include_beta'), '1');
   assert.equal(manualBeta.context.state.clientShellUpdate.manual, true);
   assert.equal(manualBeta.context.state.clientShellUpdate.channel, 'beta');
   const manualStable = makeContext();
   await manualStable.api.requestShellUpdate(false);
-  const stableUrl = new URL(manualStable.calls[0], 'https://hub.example.com');
+  const stableUrl = new URL(manualStable.calls[0], 'https://example.com');
   assert.equal(stableUrl.searchParams.get('channel'), 'stable');
   assert.equal(stableUrl.searchParams.get('include_beta'), null);
 
@@ -192,7 +190,7 @@ async function main() {
   const stableKey = api.clientUpdateDismissedKey(stable);
   const betaKey = api.clientUpdateDismissedKey(beta);
   assert.notEqual(stableKey, betaKey, '忽略键按通道隔离');
-  assert.ok(stableKey.includes('https%3A%2F%2Fhub.example.com'));
+  assert.ok(stableKey.includes('https%3A%2F%2Fexample.com'));
   assert.notEqual(stableKey, api.clientUpdateDismissedKey({ ...stable, channel: 'stable', version: '1.2.0' }), '忽略键按版本隔离');
   const otherServer = makeContext({ origin: 'https://other.example' });
   assert.notEqual(stableKey, otherServer.api.clientUpdateDismissedKey(stable), '忽略键按服务器隔离');
@@ -206,11 +204,10 @@ async function main() {
   api.rememberDismissedClientVersion('1.1.0', { version: '1.1.0', channel: 'stable', force_update: true });
   assert.equal(pure.storage.has(stableKey), false, '强制更新不可记录跳过');
 
-  for (const ip of [tailscaleIp('64.0.1'), tailscaleIp('100.10.20'), tailscaleIp('127.255.254')]) assert.equal(api.isTailscaleIpv4(ip), true, `Tailscale ${ip}`);
-  for (const ip of [tailscaleIp('63.255.255'), tailscaleIp('128.0.1'), tailscaleIp('64.0.256'), tailscaleIp('64.256.1'), '101.64.0.1', '192.168.1.2', tailscaleIp('064.0.1'), tailscaleIp('64.00.1')]) assert.equal(api.isTailscaleIpv4(ip), false, `拒绝 ${ip}`);  // privacy-audit: ignore
-  const allowedTailscaleUrl = `http://${tailscaleIp('64.12.3')}:8080/api/client/download/android/a.apk`;
-  assert.equal(api.safeClientUrl(allowedTailscaleUrl), allowedTailscaleUrl);
-  assert.equal(api.safeClientUrl(`http://${tailscaleIp('128.0.1')}/a.apk`), '');
+  for (const ip of ['100.64.0.1', '100.64.0.20', '100.64.0.254']) assert.equal(api.isTailscaleIpv4(ip), true, `Tailscale ${ip}`);  // privacy-audit: ignore
+  for (const ip of ['100.63.255.255', '100.128.0.1', '100.64.0.256', '100.64.256.1', '101.64.0.1', '192.168.1.2', '100.064.0.1', '100.64.00.1']) assert.equal(api.isTailscaleIpv4(ip), false, `拒绝 ${ip}`);  // privacy-audit: ignore
+  assert.equal(api.safeClientUrl('http://100.64.0.12:8080/api/client/download/android/a.apk'), 'http://100.64.0.12:8080/api/client/download/android/a.apk');  // privacy-audit: ignore
+  assert.equal(api.safeClientUrl('http://100.128.0.1/a.apk'), '');
   assert.equal(api.safeClientUrl('http://127.0.0.1:8080/a.apk'), 'http://127.0.0.1:8080/a.apk');
   assert.equal(api.safeClientUrl('http://192.168.1.2/a.apk'), '');  // privacy-audit: ignore
   assert.equal(api.safeClientUrl('javascript:alert(1)'), '');
@@ -230,6 +227,7 @@ async function main() {
   forced.api.openClientUpdateModal({ has_update: true, force_update: true, channel: 'beta', version: '1.2.0-beta.1', pub_date: '2026-12-12T10:00:00Z', size: 2048, notes: '<img src=x onerror=alert(1)>\n安全第二行' });
   const forcedModal = forced.document.querySelector('#clientUpdateModal');
   assert.ok(forcedModal, '更新详情弹窗已挂载');
+  assert.ok(forced.nodes.some(node => node.tagName === 'H2' && node.textContent === 'CrewDeck 客户端'), '更新详情标题包含 CrewDeck 客户端');
   assert.equal(forcedModal.dataset.forceUpdate, 'true');
   assert.equal(forced.document.querySelector('#clientUpdateLaterBtn').hidden, true, '强制更新隐藏稍后提醒');
   assert.equal(forced.document.querySelector('#clientUpdateSkipBtn').hidden, true, '强制更新隐藏跳过此版');

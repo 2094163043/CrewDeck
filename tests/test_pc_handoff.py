@@ -81,13 +81,13 @@ def _build_env(tmp_path: Path, monkeypatch):
 
 def test_immediate_handoff_idle_and_pending_user_and_tool_in_progress(tmp_path: Path, monkeypatch):
     db, runner, pc_mgr, client = _build_env(tmp_path, monkeypatch)
-    hdr = {"X-Real-IP": "100." + "64.0.9"}
+    hdr = {"X-Real-IP": "100.127.255.255"}
 
     # 1. 已完成对话：一键接力只导入，不重复开跑
     pc_mgr.upsert_synced_sessions(
         "pc1",
         "Windows 本机",
-        "100." + "64.0.9",
+        "100.127.255.255",
         [
             {
                 "engine": "agy",
@@ -193,7 +193,7 @@ def test_takeover_running_mode_b_empty_and_partial_and_unconfirmed_stop(tmp_path
         bridge.upsert_synced_sessions(
             "pc",
             "电脑",
-            "100." + "64.0.9",
+            "100.127.255.255",
             [
                 {"engine": "codex", "native_session_id": "run-empty", "title": "运行中空输出", "messages": []},
                 {"engine": "codex", "native_session_id": "run-partial", "title": "运行中已有进展", "messages": []},
@@ -223,7 +223,7 @@ def test_takeover_running_mode_b_empty_and_partial_and_unconfirmed_stop(tmp_path
                     else:
                         incoming.put_nowait({"type": "rpc_reply", "req_id": msg["req_id"], "ok": True})
 
-        task = asyncio.create_task(bridge.handle_agent_ws(Agent(), "100." + "64.0.9"))
+        task = asyncio.create_task(bridge.handle_agent_ws(Agent(), "100.127.255.255"))
         try:
             async with asyncio.timeout(6):
                 incoming.put_nowait({"type": "hello", "host_id": "pc", "mode": "B", "mode_b_expires_at": time.time() + 120})

@@ -43,9 +43,6 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(gb, 'HOME_DIR', home)
     af._MEM_EXHAUSTED.clear()
     af._MEM_CREDIT_SNAPSHOTS.clear()
-    # 开源版启用了全局登录守卫；本组只验证并发契约，统一使用已认证请求。
-    from modules import auth_core
-    monkeypatch.setattr(auth_core.AuthManager, 'is_cookie_valid', lambda self, token: True)
     yield
     af._MEM_EXHAUSTED.clear()
     af._MEM_CREDIT_SNAPSHOTS.clear()
@@ -504,6 +501,56 @@ def test_list_eligible_accounts_workbuddy_bound_or_unknown_site_only_current(db)
     ) == []
 
 
+def test_zero_rate_free_accounts_balance_without_credit_sort(db, tmp_path, monkeypatch):
+    """0x 限免模型下 0 积分账号也进入均衡池，候选不按积分/到期排序并可正常分槽。"""
+    now = BASE_TS
+    pkg = tmp_path / 'wb-cli'
+    (pkg / 'bin').mkdir(parents=True)
+    binary = pkg / 'bin' / 'workbuddy'
+    (pkg / 'product.json').write_text(json.dumps({'models': [
+        {'id': 'free-model', 'credits': 'x0.00'},
+    ]}), encoding='utf-8')
+    monkeypatch.setitem(af.ENGINE_SPECS['workbuddy'], 'binary', str(binary))
+    ids = [A1, A2, A3]
+    set_accounts(db, 'workbuddy', [
+        {'id': ident, 'name': f'账号{ident[:4]}', 'site': 'China'} for ident in ids
+    ], A1)
+    for ident in ids:
+        login_workbuddy(ident, 'China')
+    af.record_credit_quota_snapshots(db, 'workbuddy', [
+        credit_card(A1, remain=0, expire_ts=now + 10 * 86400, site='China'),
+        credit_card(A2, remain=500, expire_ts=now + 10 * 86400, site='China'),
+        credit_card(A3, remain=20, expire_ts=now + 3600, site='China'),
+    ], now=now)
+
+    # 候选按原始槽位顺序返回，不按到期时间或积分余量重排。
+    rows = af.list_eligible_accounts(db, 'workbuddy', A1, 'free-model', now=now)
+    assert [row['account_id'] for row in rows] == [A1, A2, A3]
+    assert all(row['billing_mode'] == 'free' for row in rows)
+
+    # 并发均衡器按空闲槽位分流，0 积分账号同样参与打散。
+    candidates = [row['account_id'] for row in rows]
+    first = ac.try_acquire_balanced_slot(
+        'workbuddy', candidates, max_per_account=1,
+        prefer_account=A1, run_id='free-1', db=db,
+    )
+    assert first is not None and first.account_id == A1
+    second = ac.try_acquire_balanced_slot(
+        'workbuddy', candidates, max_per_account=1,
+        prefer_account=A1, run_id='free-2', db=db,
+    )
+    assert second is not None and second.account_id == A2 and second.mode == 'balanced'
+    third = ac.try_acquire_balanced_slot(
+        'workbuddy', candidates, max_per_account=1,
+        prefer_account=A1, run_id='free-3', db=db,
+    )
+    assert third is not None and third.account_id == A3 and third.mode == 'balanced'
+    first.release()
+    second.release()
+    third.release()
+    assert ac.get_engine_inflight_counts('workbuddy', db=db) == {}
+
+
 # ---- 长周期 429 分类、子代理均衡/排队/429 短冷却与配置透传 ----
 
 MAIN = 'default'
@@ -854,7 +901,7 @@ def test_subagent_persistent_429_reports_rate_limit_not_channel_exhausted(harnes
 def test_http_ui_prefs_subagent_account_max_concurrency_roundtrip(db):
     router = LocalExitProxyRouter()
     app = hr.build_api_app(db, router, ThreadRunManager(db, router))
-    with TestClient(app, headers={'X-Real-IP': '100.64.0.0'},
+    with TestClient(app, headers={'X-Real-IP': '100.127.255.255'},
                     client=('127.0.0.1', 50002)) as client:
         resp = client.post('/api/ui-prefs', json={'subagent_account_max_concurrency': 4})
         assert resp.status_code == 200
@@ -887,7 +934,7 @@ def test_http_send_and_files_and_queue_accept_subagent_account_max_concurrency(d
 
     monkeypatch.setattr(runner, '_run_turn_task', fake_run_turn_task)
     app = hr.build_api_app(db, router, runner)
-    with TestClient(app, headers={'X-Real-IP': '100.64.0.0'},
+    with TestClient(app, headers={'X-Real-IP': '100.127.255.255'},
                     client=('127.0.0.1', 50002)) as client:
         res_new = client.post('/api/threads/new/send', json=dict(
             text='测试新建会话携带单号并发上限',

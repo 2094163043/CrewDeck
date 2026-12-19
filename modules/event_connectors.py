@@ -57,9 +57,9 @@ _FORBIDDEN_V6_NETS = (
     ip_network('::ffff:0:0/96'),           # IPv4 映射地址
     ip_network('fe80::/10'),               # IPv6 链路本地
     ip_network('fc00::/7'),                # IPv6 私网
+    ip_network('fd00::/8'),                # IPv6 唯一本地地址
     ip_network('ff00::/8'),                # IPv6 组播
-) + tuple(ip_network(value.strip(), strict=False) for value in
-            (os.environ.get('HUB_EVENT_FORBIDDEN_NETWORKS') or '').split(',') if value.strip())
+)
 
 # webhook 验签允许的请求头（按顺序取第一个非空值）。
 SIGNATURE_HEADERS = ('x-hub-signature-256', 'x-signature-256', 'signature')

@@ -32,7 +32,7 @@ _LEASE_KEY = 'im_channels_leader_lease'
 _QR_KEY = 'im_channels_qr_sessions'
 _LEASE_TTL = 25.0
 _CONTEXT_TTL = 24 * 3600.0
-_PUBLIC_BASE = (os.environ.get('HUB_PUBLIC_BASE_URL') or 'http://127.0.0.1:18880').rstrip('/')
+_PUBLIC_BASE = 'https://ai.example.com'
 _COMMANDS = {'help', 'new', 'threads', 'use', 'link', 'unlink', 'status', 'engine',
              'model', 'effort', 'mode', 'workspace', 'queue', 'resume', 'clear',
              'stop', 'approve', 'reject', 'pair'}

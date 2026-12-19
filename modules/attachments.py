@@ -1,6 +1,7 @@
 """云端消息附件：限制请求体，保存到本轮独立的工作区目录，并按 TTL 与全局配额回收。"""
 import base64
 import binascii
+import errno
 import json
 import mimetypes
 import os
@@ -10,19 +11,50 @@ import tempfile
 import threading
 import time
 import uuid
+from email.message import Message
 from pathlib import Path
 
 from fastapi import HTTPException, Request
 
-LIMIT = 8 * 1024 * 1024
-WIRE_LIMIT = 12 * 1024 * 1024
-# 未使用附件的保留时间（7 天）与跨工作区总占用上限（512 MiB）。
+MAX_ATTACHMENTS = 8
+LIMIT = 200 * 1024 * 1024
+WIRE_LIMIT = 210 * 1024 * 1024
+JSON_WIRE_LIMIT = 284 * 1024 * 1024
+MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+# 未使用附件的保留时间（7 天）与跨工作区总占用上限（2 GiB）。
 TTL_SECONDS = 7 * 86400
-MAX_TOTAL_BYTES = 512 * 1024 * 1024
 META_FILENAME = '.tailai_meta.json'
 UPLOAD_FOLDER_RE = re.compile(r'^tailai-files-[A-Za-z0-9_-]+$')
-# 按需拉取单文件上限（20 MiB），与全局 512 MiB / 7 天缓存配额配合。
+# 按需拉取单文件上限（20 MiB），与全局 2 GiB / 7 天缓存配额配合。
 MAX_PC_FETCH_FILE_BYTES = 20 * 1024 * 1024
+# 图片仍沿用原来的 8 MiB 内联护栏，避免视频配额放大模型上下文。
+IMAGE_INLINE_LIMIT = 8 * 1024 * 1024
+VIDEO_MIME_PREFIX = 'video/'
+_MAX_FORM_BYTES = 4 * 1024 * 1024
+_MAX_PART_HEADER_BYTES = 64 * 1024
+_STREAM_SLICE_BYTES = 256 * 1024
+_STAGED_TEMP_PREFIX = 'tailai-multipart-'
+
+for _extension, _mime_type in {
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.webm': 'video/webm',
+    '.m4v': 'video/mp4',
+    '.mkv': 'video/x-matroska',
+    '.3gp': 'video/3gpp',
+    '.avi': 'video/x-msvideo',
+    '.ogv': 'video/ogg',
+}.items():
+    mimetypes.add_type(_mime_type, _extension)
+
+
+def is_video_mime(mime, filename='') -> bool:
+    """根据 MIME 或文件名扩展名判断视频附件。"""
+    normalized = str(mime or '').split(';', 1)[0].strip().lower()
+    if normalized.startswith(VIDEO_MIME_PREFIX):
+        return True
+    guessed = mimetypes.guess_type(str(filename or ''))[0]
+    return bool(guessed and guessed.lower().startswith(VIDEO_MIME_PREFIX))
 
 # 正在排队或执行轮次引用的上传目录采用进程内引用计数保护，避免回收线程误删。
 _ACTIVE_UPLOAD_LOCK = threading.Lock()
@@ -86,19 +118,409 @@ def _active_upload_keys_snapshot() -> set[str]:
         return {key for key, count in _ACTIVE_UPLOAD_COUNTS.items() if count > 0}
 
 
-async def read_attachment_request(request: Request) -> dict:
-    raw = bytearray()
-    async for chunk in request.stream():
-        if len(raw) + len(chunk) > WIRE_LIMIT:
-            raise HTTPException(413, '附件请求过大')
-        raw.extend(chunk)
+# 仅允许清理本进程 multipart 解析器实际创建的目录，防止客户端伪造路径。
+_STAGED_UPLOAD_LOCK = threading.Lock()
+_STAGED_UPLOAD_DIRS: set[str] = set()
+
+
+def _staged_upload_key(path) -> str:
+    return str(Path(path).resolve(strict=False))
+
+
+def _register_staged_upload_dir(path) -> None:
+    with _STAGED_UPLOAD_LOCK:
+        _STAGED_UPLOAD_DIRS.add(_staged_upload_key(path))
+
+
+def _unregister_staged_upload_dir(path) -> None:
+    with _STAGED_UPLOAD_LOCK:
+        _STAGED_UPLOAD_DIRS.discard(_staged_upload_key(path))
+
+
+def _safe_staged_temp_dir(value) -> Path | None:
+    """只接受本进程创建并登记的暂存目录，且拒绝软链接与临时根目录。"""
     try:
-        data = json.loads(raw)
-    except (ValueError, RecursionError):
+        path = Path(value)
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        resolved = path.resolve(strict=False)
+        key = str(resolved)
+        with _STAGED_UPLOAD_LOCK:
+            registered = key in _STAGED_UPLOAD_DIRS
+        if (registered
+                and resolved != temp_root
+                and resolved.is_relative_to(temp_root)
+                and not path.is_symlink()
+                and path.is_dir()):
+            return path
+    except (OSError, RuntimeError, TypeError, ValueError):
+        pass
+    return None
+
+
+def cleanup_staged_uploads(body: dict | None) -> None:
+    """幂等清理已登记的 multipart 暂存目录，并移除内部字段。"""
+    if not isinstance(body, dict):
+        return
+    staged = body.pop('_staged_uploads', None)
+    if not isinstance(staged, dict):
+        return
+    temp_dir = _safe_staged_temp_dir(staged.get('temp_dir'))
+    if temp_dir is not None:
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        finally:
+            _unregister_staged_upload_dir(temp_dir)
+
+
+class _MultipartAttachmentParser:
+    """纯标准库 multipart/form-data 流式解析器，文件内容不进入内存。"""
+
+    def __init__(self, boundary: str):
+        self.marker = b'--' + boundary.encode('ascii')
+        self.body_marker = b'\r\n' + self.marker
+        self.buffer = bytearray()
+        self.state = 'preamble'
+        self.eof = False
+        self.temp_dir = Path(tempfile.mkdtemp(prefix=_STAGED_TEMP_PREFIX))
+        _register_staged_upload_dir(self.temp_dir)
+        self.files: list[dict] = []
+        self.form_fields: list[tuple[str, bytes]] = []
+        self.form_bytes = 0
+        self.total_file_bytes = 0
+        self.current: dict | None = None
+        self.candidate = bytearray()
+
+    @property
+    def done(self) -> bool:
+        return self.state == 'epilogue'
+
+    def feed(self, data: bytes, *, final: bool = False) -> None:
+        self.eof = final
+        self.buffer.extend(data)
+        self._process()
+
+    def finish(self) -> None:
+        self.feed(b'', final=True)
+        if not self.done:
+            raise HTTPException(400, '附件请求格式错误')
+
+    def cleanup(self) -> None:
+        """异常或空上传时关闭文件句柄并删除本次暂存目录。"""
+        current = self.current
+        if current is not None and current.get('kind') == 'file':
+            fp = current.get('fp')
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            current['fp'] = None
+        try:
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+        finally:
+            _unregister_staged_upload_dir(self.temp_dir)
+
+    def payload(self) -> dict:
+        payload_values = [value for name, value in self.form_fields if name == 'payload']
+        if payload_values:
+            raw = b''.join(payload_values)
+        elif len(self.form_fields) == 1:
+            # 兼容只提交一个 JSON 字段但未将其命名为 payload 的客户端。
+            raw = self.form_fields[0][1]
+        elif not self.form_fields:
+            raw = b'{}'
+        else:
+            raise HTTPException(400, '附件请求格式错误')
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            raise HTTPException(400, '附件请求格式错误') from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, '附件请求格式错误')
+        # 该字段只能由服务端在 multipart 解析成功后附加。
+        body.pop('_staged_uploads', None)
+        return body
+
+    def _write_body(self, data: bytes) -> None:
+        if not data:
+            return
+        current = self.current
+        if current is None:
+            raise HTTPException(400, '附件请求格式错误')
+        if current['kind'] == 'file':
+            new_total = self.total_file_bytes + len(data)
+            if new_total > LIMIT:
+                raise HTTPException(413, '每条消息的附件合计不能超过 200 MiB')
+            current['fp'].write(data)
+            current['size'] += len(data)
+            self.total_file_bytes = new_total
+            return
+        if self.form_bytes + len(data) > _MAX_FORM_BYTES:
+            raise HTTPException(413, '附件请求过大')
+        current['data'].extend(data)
+        self.form_bytes += len(data)
+
+    def _finish_part(self) -> None:
+        current = self.current
+        if current is None:
+            return
+        if current['kind'] == 'file':
+            fp = current.get('fp')
+            if fp is not None:
+                fp.close()
+                current['fp'] = None
+        else:
+            self.form_fields.append((current['name'], bytes(current['data'])))
+        self.current = None
+
+    def _invalid_boundary(self) -> None:
+        # 形似 boundary、但后缀不合法的字节属于上一部分内容，不能截断文件。
+        if self.current is not None:
+            self._write_body(bytes(self.candidate))
+        self.candidate.clear()
+        self.state = 'body' if self.current is not None else 'preamble'
+
+    def _start_part(self, raw_headers: bytes) -> None:
+        try:
+            text = raw_headers.decode('latin-1')
+            text = re.sub(r'\r\n[ \t]+', ' ', text)
+            headers = Message()
+            for line in text.split('\r\n'):
+                if not line or ':' not in line:
+                    raise ValueError
+                key, value = line.split(':', 1)
+                headers[key.strip()] = value.strip()
+            if headers.get('content-disposition') is None:
+                raise ValueError
+            name = headers.get_param('name', header='content-disposition')
+            filename = headers.get_filename()
+        except (TypeError, ValueError):
+            raise HTTPException(400, '附件请求格式错误') from None
+
+        name = str(name or '')
+        if filename is not None:
+            if name not in ('files', 'attachments'):
+                raise HTTPException(400, '附件格式错误')
+            if len(self.files) >= MAX_ATTACHMENTS:
+                raise HTTPException(400, f'每条消息最多支持 {MAX_ATTACHMENTS} 个附件')
+            path = self.temp_dir / f'part-{len(self.files) + 1:06d}'
+            fp = open(path, 'xb')
+            mime = headers.get('content-type', '').split(';', 1)[0].strip().lower()
+            current = {
+                'kind': 'file',
+                'name': str(filename),
+                'path': path,
+                'size': 0,
+                'mime': mime,
+                'fp': fp,
+            }
+            self.files.append(current)
+            self.current = current
+            return
+        if not name:
+            raise HTTPException(400, '附件请求格式错误')
+        self.current = {'kind': 'field', 'name': name, 'data': bytearray()}
+
+    def _process(self) -> None:
+        while True:
+            if self.state == 'epilogue':
+                self.buffer.clear()
+                return
+
+            if self.state == 'preamble':
+                index = self.buffer.find(self.marker)
+                if index < 0:
+                    keep = max(0, len(self.marker) - 1)
+                    if len(self.buffer) > keep:
+                        del self.buffer[:-keep]
+                    return
+                if index and self.buffer[max(0, index - 2):index] != b'\r\n':
+                    del self.buffer[:index + 1]
+                    continue
+                self.candidate = bytearray(self.marker)
+                del self.buffer[:index + len(self.marker)]
+                self.state = 'boundary'
+                continue
+
+            if self.state == 'boundary':
+                if len(self.buffer) < 2:
+                    if not self.eof:
+                        return
+                    self._invalid_boundary()
+                    continue
+                suffix = bytes(self.buffer[:2])
+                if suffix == b'--':
+                    del self.buffer[:2]
+                    self.candidate.extend(suffix)
+                    self.state = 'closing'
+                    continue
+                if suffix == b'\r\n':
+                    del self.buffer[:2]
+                    self.candidate.extend(suffix)
+                    self._finish_part()
+                    self.candidate.clear()
+                    self.state = 'headers'
+                    continue
+                if suffix[:1] in (b' ', b'\t'):
+                    count = 0
+                    while count < len(self.buffer) and self.buffer[count] in (32, 9):
+                        count += 1
+                    self.candidate.extend(self.buffer[:count])
+                    del self.buffer[:count]
+                    self.state = 'boundary_padding'
+                    continue
+                self._invalid_boundary()
+                continue
+
+            if self.state == 'boundary_padding':
+                # transport padding 可能跨任意多个 chunk，先持续消费再判断后缀。
+                count = 0
+                while count < len(self.buffer) and self.buffer[count] in (32, 9):
+                    count += 1
+                if count:
+                    self.candidate.extend(self.buffer[:count])
+                    del self.buffer[:count]
+                if len(self.buffer) < 2:
+                    if not self.eof:
+                        return
+                    self._invalid_boundary()
+                    continue
+                suffix = bytes(self.buffer[:2])
+                if suffix == b'--':
+                    del self.buffer[:2]
+                    self.candidate.extend(suffix)
+                    self.state = 'closing'
+                    continue
+                if suffix == b'\r\n':
+                    del self.buffer[:2]
+                    self.candidate.extend(suffix)
+                    self._finish_part()
+                    self.candidate.clear()
+                    self.state = 'headers'
+                    continue
+                self._invalid_boundary()
+                continue
+
+            if self.state == 'closing':
+                count = 0
+                while count < len(self.buffer) and self.buffer[count] in (32, 9):
+                    count += 1
+                if count:
+                    self.candidate.extend(self.buffer[:count])
+                    del self.buffer[:count]
+                if not self.buffer and not self.eof:
+                    return
+                if self.buffer.startswith(b'\r\n'):
+                    del self.buffer[:2]
+                elif self.buffer and not self.eof:
+                    if len(self.buffer) < 2 and self.buffer == b'\r':
+                        return
+                    self._invalid_boundary()
+                    continue
+                elif self.buffer:
+                    self._invalid_boundary()
+                    continue
+                self._finish_part()
+                self.candidate.clear()
+                self.state = 'epilogue'
+                continue
+
+            if self.state == 'headers':
+                index = self.buffer.find(b'\r\n\r\n')
+                if index < 0:
+                    if len(self.buffer) > _MAX_PART_HEADER_BYTES:
+                        raise HTTPException(413, '附件请求过大')
+                    return
+                if index + 4 > _MAX_PART_HEADER_BYTES:
+                    raise HTTPException(413, '附件请求过大')
+                raw_headers = bytes(self.buffer[:index])
+                del self.buffer[:index + 4]
+                self._start_part(raw_headers)
+                self.state = 'body'
+                continue
+
+            if self.state == 'body':
+                index = self.buffer.find(self.body_marker)
+                if index >= 0:
+                    self._write_body(bytes(self.buffer[:index]))
+                    del self.buffer[:index + len(self.body_marker)]
+                    self.candidate = bytearray(self.body_marker)
+                    self.state = 'boundary'
+                    continue
+                # 尾部保留 boundary 最大长度减一，确保跨 chunk 匹配不丢字节。
+                keep = max(0, len(self.body_marker) - 1)
+                safe = max(0, len(self.buffer) - keep)
+                if safe:
+                    self._write_body(bytes(self.buffer[:safe]))
+                    del self.buffer[:safe]
+                return
+
+            raise HTTPException(400, '附件请求格式错误')
+
+
+async def read_attachment_request(request: Request) -> dict:
+    content_type = request.headers.get('content-type', '')
+    message = Message()
+    message['content-type'] = content_type
+    if message.get_content_type().lower() != 'multipart/form-data':
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > JSON_WIRE_LIMIT:
+                raise HTTPException(413, '附件请求过大')
+            raw.extend(chunk)
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            raise HTTPException(400, '附件请求格式错误')
+        if not isinstance(data, dict):
+            raise HTTPException(400, '附件请求格式错误')
+        # 客户端 payload 不得注入服务端内部暂存指令。
+        data.pop('_staged_uploads', None)
+        return data
+
+    boundary = message.get_param('boundary', header='content-type')
+    if (not isinstance(boundary, str) or not boundary or len(boundary) > 200
+            or '\r' in boundary or '\n' in boundary):
         raise HTTPException(400, '附件请求格式错误')
-    if not isinstance(data, dict):
-        raise HTTPException(400, '附件请求格式错误')
-    return data
+    try:
+        boundary.encode('ascii')
+    except UnicodeEncodeError:
+        raise HTTPException(400, '附件请求格式错误') from None
+
+    parser = _MultipartAttachmentParser(boundary)
+    keep_temp_dir = False
+    try:
+        wire_bytes = 0
+        async for chunk in request.stream():
+            chunk = bytes(chunk)
+            wire_bytes += len(chunk)
+            if wire_bytes > WIRE_LIMIT:
+                raise HTTPException(413, '附件请求过大')
+            # 即使 ASGI 上游给出超大 chunk，也切片处理以保持解析缓冲有界。
+            for offset in range(0, len(chunk), _STREAM_SLICE_BYTES):
+                if parser.done:
+                    break
+                parser.feed(chunk[offset:offset + _STREAM_SLICE_BYTES])
+        parser.finish()
+        body = parser.payload()
+        if parser.files:
+            body['_staged_uploads'] = {
+                'temp_dir': parser.temp_dir,
+                'files': [
+                    {
+                        'name': item['name'],
+                        'path': item['path'],
+                        'size': item['size'],
+                        'mime': item['mime'],
+                    }
+                    for item in parser.files
+                ],
+            }
+            keep_temp_dir = True
+        return body
+    finally:
+        if not keep_temp_dir:
+            parser.cleanup()
 
 
 def upload_root(workspace: Path) -> Path:
@@ -239,11 +661,23 @@ def referenced_upload_dirs(db_path: str | Path | None = None,
 
 
 def image_paths(workspace, attachments):
+    """只返回可内联图片，保留单图与累计 8 MiB 护栏并彻底排除视频。"""
+    total = 0
     for item in attachments or []:
-        if item.get('is_image'):
-            path = upload_path(Path(workspace), item['rel_path'])
-            if path.stat().st_size <= LIMIT:
-                yield path, item['mime']
+        if not item.get('is_image'):
+            continue
+        mime = item.get('mime') or 'application/octet-stream'
+        if item.get('is_video') or is_video_mime(mime, item.get('name', '')):
+            continue
+        path = upload_path(Path(workspace), item['rel_path'])
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size > IMAGE_INLINE_LIMIT or total + size > IMAGE_INLINE_LIMIT:
+            continue
+        total += size
+        yield path, mime
 
 
 def _read_meta_full(folder: Path) -> dict | None:
@@ -706,50 +1140,196 @@ def open_pc_fetch_writer(workspace: Path, source_rel_path: str, *,
     return PCFetchWriter(workspace, source_rel_path, max_bytes=max_bytes, db=db)
 
 
-def save_attachments(workspace: Path, items: list, *, protect: bool = False) -> tuple[Path, list[dict]]:
-    """保存附件；protect=True 时在内部清理前登记引用，由调用方提交后释放。"""
-    if not isinstance(items, list) or not 1 <= len(items) <= 8:
-        raise HTTPException(400, '每条消息支持 1 至 8 个附件')
+def _normalized_existing_bytes(existing_bytes: int) -> int:
+    try:
+        value = int(existing_bytes)
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, '附件格式错误') from None
+    if value < 0:
+        raise HTTPException(400, '附件格式错误')
+    return value
+
+
+def _attachment_mime(item: dict, name: str) -> str:
+    supplied = str(item.get('mime') or '').split(';', 1)[0].strip().lower()
+    return supplied or mimetypes.guess_type(name)[0] or 'application/octet-stream'
+
+
+def _safe_attachment_name(value) -> str:
+    """沿用旧 Base64 路径的文件名清洗与 60 字符截断规则。"""
+    base = str(value or '附件').replace('\\', '/').split('/')[-1]
+    name = re.sub(r'[^\w. -]', '_', base).strip(' .') or '附件'
+    return name[-60:]
+
+
+def _attachment_metadata(folder: Path, name: str, content_name: str,
+                         size: int, mime: str) -> dict:
+    is_video = is_video_mime(mime, content_name)
+    return {
+        'name': name,
+        'rel_path': f'{folder.name}/{content_name}',
+        'mime': mime,
+        'size': int(size),
+        'is_image': (not is_video and mime in ('image/png', 'image/jpeg', 'image/webp', 'image/gif')),
+        'is_video': is_video,
+    }
+
+
+def _move_staged_file(source: Path, destination: Path) -> None:
+    try:
+        os.replace(source, destination)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.move(str(source), str(destination))
+
+
+def save_attachments(
+    workspace: Path,
+    items: list | None = None,
+    *,
+    protect: bool = False,
+    staged_uploads: dict | None = None,
+    existing_bytes: int = 0,
+) -> tuple[Path, list[dict]]:
+    """保存 Base64 或已暂存附件；protect=True 时在内部清理前登记引用。"""
+    existing_bytes = _normalized_existing_bytes(existing_bytes)
+    if staged_uploads is not None:
+        try:
+            return _save_staged_attachments(
+                workspace,
+                staged_uploads,
+                protect=protect,
+                existing_bytes=existing_bytes,
+            )
+        except BaseException:
+            # 校验阶段失败也必须回收本次已暂存文件。
+            cleanup_staged_uploads({'_staged_uploads': staged_uploads})
+            raise
+
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_ATTACHMENTS:
+        raise HTTPException(400, f'每条消息支持 1 至 {MAX_ATTACHMENTS} 个附件')
     files = []
-    total = 0
+    total = existing_bytes
     for i, item in enumerate(items, 1):
         if not isinstance(item, dict) or not isinstance(item.get('data'), str):
             raise HTTPException(400, '附件格式错误')
-        name = re.sub(r'[^\w. -]', '_', str(item.get('name') or '附件').replace('\\', '/').split('/')[-1]).strip(' .') or '附件'
+        name = _safe_attachment_name(item.get('name'))
         try:
             content = base64.b64decode(item['data'], validate=True)
         except (ValueError, binascii.Error):
             raise HTTPException(400, '附件编码无效')
         total += len(content)
         if total > LIMIT:
-            raise HTTPException(413, '每条消息的附件合计不能超过 8 MiB')
-        files.append((f'{i}-{name[-60:]}', content))
+            raise HTTPException(413, '每条消息的附件合计不能超过 200 MiB')
+        mime = _attachment_mime(item, name)
+        files.append((i, name, content, mime))
+
     workspace.mkdir(parents=True, exist_ok=True)
     root = upload_root(workspace)
     root.mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='tailai-files-', dir=root))
     metadata = []
     try:
-        for name, content in files:
-            (folder / name).write_bytes(content)
-            mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
-            metadata.append(dict(name=name.split('-', 1)[1], rel_path=f'{folder.name}/{name}', mime=mime,
-                                 size=len(content), is_image=mime in ('image/png','image/jpeg','image/webp','image/gif')))
+        for index, name, content, mime in files:
+            content_name = f'{index}-{name}'
+            (folder / content_name).write_bytes(content)
+            metadata.append(_attachment_metadata(
+                folder, name, content_name, len(content), mime,
+            ))
         now = time.time()
         _write_meta(folder, now, now)
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
-    # protect 模式必须先于内部清理登记活跃引用，避免新目录尚未写库时被配额淘汰。
     if protect:
         acquire_upload_dirs([folder])
-    # 保存成功后轻量触发一次清理，确保新增附件不会长期突破全局配额。
     try:
         cleanup_uploads(all_configured_workspace_paths(workspace),
                         ttl_seconds=TTL_SECONDS, max_total_bytes=MAX_TOTAL_BYTES)
     except Exception:
         pass
     return folder, metadata
+
+
+def _save_staged_attachments(
+    workspace: Path,
+    staged_uploads: dict,
+    *,
+    protect: bool,
+    existing_bytes: int,
+) -> tuple[Path, list[dict]]:
+    if not isinstance(staged_uploads, dict):
+        raise HTTPException(400, '附件格式错误')
+    temp_dir = _safe_staged_temp_dir(staged_uploads.get('temp_dir'))
+    files = staged_uploads.get('files')
+    if temp_dir is None or not isinstance(files, list):
+        raise HTTPException(400, '附件格式错误')
+    if not 1 <= len(files) <= MAX_ATTACHMENTS:
+        message = (f'每条消息最多支持 {MAX_ATTACHMENTS} 个附件'
+                   if len(files) > MAX_ATTACHMENTS else f'每条消息支持 1 至 {MAX_ATTACHMENTS} 个附件')
+        raise HTTPException(400, message)
+
+    validated = []
+    total = existing_bytes
+    temp_root = temp_dir.resolve()
+    for item in files:
+        if not isinstance(item, dict):
+            raise HTTPException(400, '附件格式错误')
+        raw_path = item.get('path')
+        try:
+            source = Path(raw_path)
+            source_resolved = source.resolve(strict=False)
+            if (source.is_symlink() or not source.is_file()
+                    or source_resolved.parent != temp_root):
+                raise ValueError
+            size = source.stat().st_size
+            declared_size = int(item.get('size', size))
+            if declared_size != size:
+                raise ValueError
+        except (OSError, RuntimeError, TypeError, ValueError):
+            raise HTTPException(400, '附件格式错误') from None
+        total += size
+        if total > LIMIT:
+            raise HTTPException(413, '每条消息的附件合计不能超过 200 MiB')
+        name = _safe_attachment_name(item.get('name'))
+        mime = _attachment_mime(item, name)
+        validated.append((source, name, size, mime))
+
+    folder = None
+    protected = False
+    try:
+        workspace = Path(workspace)
+        workspace.mkdir(parents=True, exist_ok=True)
+        root = upload_root(workspace)
+        root.mkdir(exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix='tailai-files-', dir=root))
+        metadata = []
+        for index, (source, name, size, mime) in enumerate(validated, 1):
+            content_name = f'{index}-{name}'
+            _move_staged_file(source, folder / content_name)
+            metadata.append(_attachment_metadata(
+                folder, name, content_name, size, mime,
+            ))
+        now = time.time()
+        _write_meta(folder, now, now)
+        if protect:
+            acquire_upload_dirs([folder])
+            protected = True
+        try:
+            cleanup_uploads(all_configured_workspace_paths(workspace),
+                            ttl_seconds=TTL_SECONDS, max_total_bytes=MAX_TOTAL_BYTES)
+        except Exception:
+            pass
+        return folder, metadata
+    except BaseException:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
+    finally:
+        cleanup_staged_uploads({'_staged_uploads': staged_uploads})
+        if protected and folder is not None and not folder.exists():
+            release_upload_dirs([folder])
 
 
 def touch_attachment_path(workspace, rel_path: str | None = None, *, now: float | None = None) -> bool:

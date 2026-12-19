@@ -1,0 +1,326 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const read = name => fs.readFileSync(require.resolve('../static/' + name), 'utf8');
+const app = read('app.js'), index = read('index.html'), css = read('app.css');
+const plain = v => JSON.parse(JSON.stringify(v));
+new vm.Script(app);
+const ids = Array.from(index.matchAll(/\sid\s*=\s*["']([^"']+)["']/gi), m => m[1]);
+assert.equal(new Set(ids).size, ids.length);
+assert.equal(css.split('{').length, css.split('}').length);
+assert.doesNotMatch(index, /<select\b/i);
+for (const file of ['css', 'js']) assert.match(index, new RegExp('/static/app\\.' + file + '\\?v=[0-9a-f]{10}'));
+
+const nodes = {sheetOverlay:{hidden:false}, sheetTitle:{textContent:'用量与配额'}, sheetBody:{}, independentApiSection:{open:false}};
+const ctx = {navigator: {}, window: {}, setTimeout() { return 0; }, clearTimeout() {}, document: {readyState: 'loading', addEventListener() {}, getElementById(id) { return nodes[id]; }}, localStorage: {getItem() { return null; }}};
+const calls = [], notices = [];
+const p = {id: 'custom_gw', name: '测试<&>', models: ['m1'], default_model: 'm1', source: 'magpie', has_key: true};
+const ordinary = {id: 'custom_other', name: '普通渠道', models: [], has_key: true};
+const bindings = {pi: {acc: {provider_id: p.id, provider_name: p.name, name: '独立账号'}}};
+const group = {active: 'acc', items: [{id: 'default', name: '默认账号'}, {id: 'acc', name: '独立账号'}, {id: 'native', name: '扩展账号'}]};
+const user = {name: 'htw', balance: .002501, subscriptions: [{name: '套餐', windows: ['daily', 'weekly', 'monthly'].map(period => ({period, used: 6, limit: 5}))}]};
+const gateways = {
+  magpie: {ok: true, caller_keys: [{id: 'k', name: '业务', masked: '••••', off: true}], disabled: 1, enabled: 0, group_count: 2,
+    model_count: 5, today: {cost:.002501, errors: 0, cache_tokens: 10, reasoning_tokens: 7}, imported_count: 1},
+  sub2api: {ok: true, health: {normal: 3, ratelimit: 1, overload: 2, error: 0, rpm: 13}, groups: [
+    {id: 'g', name: '分组一', platform: 'anthropic', status: 'active', rate_multiplier: 1.5},
+    {id: 'o', name: '分组二', platform: 'openai'}], users: [user, {...user, name:'thirteenthhelen'}, {...user, name:'55ss'}], today: {cost:.002501, requests: 0}, imported_count: 2}
+};
+ctx.mockApi = async (path, opts) => {
+  calls.push({path, method: opts.method, body: opts.body && JSON.parse(opts.body)});
+  if (path.startsWith('/api/gateways/discover')) return {...gateways, gateway_bindings: bindings};
+  return {gateway_bindings: bindings, engine_accounts: {pi: group}, custom_providers: [p, ordinary], engines: [],
+    warning: calls.at(-1).body?.source === 'magpie' ? '调用 Key 已停用' : ''};
+};
+ctx.notice = s => notices.push(s);
+vm.runInNewContext(app.replace('  init();', [
+  'apiFetch = mockApi; showToast = notice; syncControlsUI = () => {}; replaceEngines = rows => state.engines = rows;',
+  'openSheet = (title,html) => globalThis.sheet = html;',
+  'Object.assign(globalThis,{state,loadGatewayDiscover,revealIndependentApi,gatewayAction,submitGatewayForm,updateGatewayDraft,renderCustomProvidersPane,renderAccountRows,renderUsageSheetContent,setGatewayDetailOpen,redrawUsageView,loadCustomDraftFromId,resolveEffectiveExitInfo,exitDisplayName,exitDisplayShortName,defaultDirectExitId,renderExitNetworkCard,exitContent,renderCustomExitsPanel});'
+].join('\n')), ctx);
+
+const input = value => ({value});
+const button = (gwAction, extra = {}) => ({dataset: {gwAction, ...extra}});
+const form = (kind, elements) => ({dataset: {gwForm: kind}, elements, querySelector: () => elements.reuse_provider_id});
+async function run() {
+  // 默认关闭且没有已导入网关时，用量页与发现面板都必须彻底隐藏。
+  assert.equal(ctx.state.uiPrefs.show_local_gateways, false);
+  ctx.state.customProviders = [ordinary];
+  ctx.state.usageTab = 'quotas';
+  ctx.state.usageCache = {gateways: {...gateways,
+    sub2api: {...gateways.sub2api, imported_count: 0}, magpie: {...gateways.magpie, imported_count: 0}}};
+  let html = ctx.renderCustomProvidersPane();
+  assert.doesNotMatch(html, /id="gatewayDiscoverCard"|本机网关对接|一键导入 Magpie|一键导入 Sub2API/);
+  assert.match(html, /保存的 API Key 须挂载到 Codex、Claude Code、Factory Droid 或 Pi 后使用。/);
+  assert.doesNotMatch(ctx.renderUsageSheetContent(), /本机网关与中转额度|Sub2API|Magpie/);
+
+  // 关闭时展开凭据池不得触发后台网关探测。
+  ctx.revealIndependentApi(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 0);
+  assert.equal(nodes.independentApiSection.open, true);
+
+  // 关闭发现入口但仅导入 Magpie 时，只渲染 Magpie 单卡并切换为单列布局。
+  ctx.state.customProviders = [p];
+  html = ctx.renderUsageSheetContent();
+  assert.match(html, /<div class="gw-usage-grid is-single"><article class="gw-usage-card">/);
+  assert.match(html, /<h5>Magpie<\/h5>/);
+  assert.doesNotMatch(html, /<h5>Sub2API<\/h5>/);
+  assert.equal((html.match(/class="gw-usage-card"/g) || []).length, 1);
+
+  // 开启后继续执行原有网关发现、导入、挂载与双卡明细断言。
+  ctx.state.uiPrefs.show_local_gateways = true;
+  ctx.revealIndependentApi(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/api/gateways/discover');
+  ctx.state.customProviders = [p, ordinary];
+  await Promise.all([ctx.loadGatewayDiscover(), ctx.loadGatewayDiscover()]);
+  await ctx.loadGatewayDiscover();
+  assert.equal(calls.length, 1);
+  await ctx.gatewayAction(button('discover'));
+  assert.equal(calls.at(-1).path, '/api/gateways/discover?force=true');
+  html = ctx.renderCustomProvidersPane();
+  for (const label of ['本机网关对接', '一键导入 Magpie', '一键导入 Sub2API', '业务 · •••• · 已停用',
+    '分组一 · anthropic · active · 1.5×', '127.0.0.1:8080/v1', 'api.example.com/v1', '复用已有渠道', '↻ 同步', '解绑']) assert.ok(html.includes(label), label);
+  assert.match(html, /name="protocol" value="anthropic" checked/);
+  assert.equal((html.match(/>挂给 CLI</g) || []).length, 2);
+  // XSS 防护仍覆盖整页；远端额度折叠区按新交互允许原生下拉，其余区域继续禁止 select。
+  assert.doesNotMatch(html, /测试<&>/);
+  assert.doesNotMatch(html.replace(/<details class="remote-quota-config" id="remoteQuotaDetails"[^>]*>[\s\S]*?<\/details>/g, ''), /<select\b/i);
+
+  const mag = form('magpie', {key_id: input('k'), protocol: input('openai-responses')});
+  await ctx.submitGatewayForm(mag);
+  assert.deepEqual(plain(calls.at(-1)), {path: '/api/gateways/import', method: 'POST', body: {source: 'magpie', key_id: 'k', protocol: 'openai-responses'}});
+  assert.match(ctx.renderCustomProvidersPane(), /role="status">调用 Key 已停用/);
+  const fields = {group_id: input('o'), endpoint_mode: input('public'), protocol: input('anthropic'), key_source: input('reuse'),
+    reuse_provider_id: input(p.id), api_key: input('仅供模拟')};
+  const sub = form('sub2api', fields);
+  ctx.updateGatewayDraft({form: sub, name: 'group_id'});
+  assert.equal(fields.protocol.value, 'openai');
+  await ctx.submitGatewayForm(sub);
+  assert.deepEqual(plain(calls.at(-1).body), {source: 'sub2api', protocol: 'openai', group_id: 'o', endpoint_mode: 'public', reuse_provider_id: p.id});
+  fields.key_source.value = 'new';
+  await ctx.submitGatewayForm(sub);
+  assert.equal(calls.at(-1).body.api_key, '仅供模拟');
+  assert.ok(!Object.hasOwn(calls.at(-1).body, 'reuse_provider_id'));
+  assert.doesNotMatch(JSON.stringify(ctx.state), /仅供模拟/);
+  await ctx.gatewayAction(button('sync', {provider: p.id}));
+  assert.equal(calls.at(-1).path, '/api/gateways/sync/' + p.id);
+  await ctx.gatewayAction(button('bind', {provider: p.id}));
+  html = ctx.renderCustomProvidersPane();
+  for (const label of ['挂载目标', 'Codex', 'Factory Droid', 'Pi', '挂载后立即切换到此账号', '确认挂载']) assert.ok(html.includes(label), label);
+  assert.equal(ctx.state.gatewayBindModal.activate, true);
+  assert.match(html, /name="model" value="m1" checked/);
+  assert.match(html, /name="activate" type="checkbox" checked/);
+  assert.doesNotMatch(html, /<input name="model"/);
+  assert.doesNotMatch(html, /<select\b/i);
+  await ctx.submitGatewayForm(form('bind', {engine: input('pi'), model: input('m1'), namedItem: () => input('独立账号'), activate: {checked: true}}));
+  assert.deepEqual(plain(calls.at(-1).body), {provider_id: p.id, engine: 'pi', model: 'm1', name: '独立账号', activate: true});
+  assert.ok(ctx.state.engineAccounts.pi && !ctx.state.gatewayBindModal);
+  ctx.sheet=ctx.renderAccountRows('pi',group,'official');
+  assert.match(ctx.sheet, /网关 · 测试&lt;&amp;&gt;/);
+  assert.equal((ctx.sheet.match(/网关 · /g) || []).length, 1);
+  assert.match(ctx.sheet, /data-gw-action="rebind"[^>]*data-engine="pi"[^>]*data-account="acc">换绑/);
+  assert.match(ctx.sheet, /data-gw-action="unbind"[^>]*data-engine="pi"[^>]*data-account="acc">解绑/);
+  assert.doesNotMatch(ctx.sheet, /data-account-action="remove"[^>]*data-account-id="acc"/);
+  assert.match(ctx.sheet, /data-account-action="remove"[^>]*data-account-id="native"/);
+  await ctx.gatewayAction(button('rebind', {provider: p.id, engine: 'pi', account: 'acc'}));
+  assert.deepEqual(plain(ctx.state.gatewayBindModal), {mode: 'rebind', provider_id: p.id, from_engine: 'pi', from_account: 'acc',
+    engine: 'codex', model: 'm1', name: '独立账号', activate: true});
+  html = ctx.renderCustomProvidersPane();
+  assert.match(html, /换绑目标 CLI/);
+  assert.match(html, /name="engine" value="codex" checked/);
+  assert.match(html, /name="model" value="m1" checked/);
+  assert.match(html, /<input type="hidden" name="name" value="独立账号">/);
+  assert.match(html, /name="activate" type="checkbox" checked/);
+  assert.doesNotMatch(html, /<input name="model"/);
+  nodes.accountPanel = {dataset: {engine: 'pi', mode: 'official'}, querySelector: () => ({innerHTML: ''})};
+  await ctx.gatewayAction(button('rebind', {provider: p.id, engine: 'pi', account: 'acc'}));
+  assert.match(ctx.renderAccountRows('pi', group, 'official'), /data-gw-form="bind"[\s\S]*确认换绑/);
+  const rebindFields = {engine: input('codex'), model: input('m1'), activate: {checked: true},
+    namedItem: name => name === 'name' ? input('独立账号') : null};
+  await ctx.submitGatewayForm(form('bind', rebindFields));
+  assert.equal(calls.at(-1).path, '/api/gateways/rebind-cli');
+  assert.equal(calls.at(-1).method, 'POST');
+  assert.deepEqual(plain(calls.at(-1).body), {from_engine: 'pi', from_account: 'acc', to_engine: 'codex', model: 'm1', name: '独立账号', activate: true});
+  assert.equal(ctx.state.gatewayBindModal, null);
+  delete nodes.accountPanel;
+  await ctx.gatewayAction(button('unbind', {engine: 'pi', account: 'acc'}));
+  assert.equal(calls.at(-1).path, '/api/gateways/bind-cli/pi/acc');
+  assert.equal(calls.at(-1).method, 'DELETE');
+
+  const official = {id: 'custom_openai_official', name: 'OpenAI 官方 API', has_key: true, models: ['gpt'], default_exit: 'residential'};
+  ctx.state.customProviders.push(official);
+  ctx.loadCustomDraftFromId(official.id);
+  html = ctx.renderCustomProvidersPane();
+  assert.doesNotMatch(html, /id="officialKeyForm"/);
+  assert.match(html, /data-gw-action="bind" data-provider="custom_openai_official">挂给 CLI/);
+  assert.match(html, /data-del-custom="custom_openai_official">移除官方 Key/);
+  assert.doesNotMatch(html, /data-use-custom|选模使用|data-draft-proto="codex"/);
+  // 官方预设改为统一渠道表单：标题展示「编辑渠道：OpenAI 官方 API」，出口与模型数由独立控件承载。
+  assert.match(html, /id="customProviderForm"[^>]*data-official="true"[\s\S]*编辑渠道：OpenAI 官方 API[\s\S]*data-provider-preset="openai_official"[\s\S]*value="https:\/\/api\.openai\.com\/v1" readonly/);
+  assert.match(html, /class="mini-seg is-active" data-draft-exit="residential"/);
+  assert.match(html, /class="subtle-tag is-ok mono">1 模型/);
+  assert.match(html, /name="bind_engine" value="codex" checked/);
+  ctx.state.usageTab = 'quotas';
+  ctx.state.usageCache = {};
+  assert.doesNotMatch(ctx.renderUsageSheetContent(), /本机网关与中转额度/);
+  ctx.state.usageCache.gateways = gateways;
+  html = ctx.renderUsageSheetContent();
+  for (const label of ['本机网关与中转额度', '网关与渠道配置', 'htw', '日额度', '周额度', '月额度', '实时 13 RPM', '已导入 2 个渠道', '已启用 0']) assert.ok(html.includes(label), label);
+  assert.match(html, /<section class="gw-usage-section" aria-label="本机网关与中转额度">/);
+  assert.equal((html.match(/class="gw-usage-card"/g) || []).length, 2);
+  // 网关区与新增的「API 渠道余额与预算」区各自保留一个设置入口。
+  assert.equal((html.match(/data-gw-action="settings">网关与渠道配置/g) || []).length, 1);
+  assert.equal((html.match(/data-gw-action="settings">管理渠道/g) || []).length, 1);
+  const section = {}, focus = [];
+  nodes.sheetBody.querySelector = selector => {
+    if (selector === '.gw-usage-section') return section;
+    if (['[data-gw-detail-close]','[data-gw-detail-toggle]'].includes(selector))
+      return {focus:()=>focus.push(selector), closest:()=>({scrollIntoView(){}})};
+    return null;
+  };
+  assert.doesNotMatch(html, /gw-detail-fold|class="gw-detail-panel"/);
+  assert.match(html, /data-gw-detail-toggle="magpie" aria-expanded="false">明细与密钥/);
+  assert.equal((html.match(/title="精确金额：\$0\.002501">\$0\.0025</g) || []).length, 2 + gateways.sub2api.users.length);
+  ctx.setGatewayDetailOpen(true);
+  const checkOpen = markup => {
+    assert.match(markup, /class="gw-usage-card is-editing"/);
+    assert.match(markup, /aria-expanded="true">收起明细/);
+    assert.match(markup, /<\/article><\/div><section class="gw-detail-panel"/);
+    assert.match(markup, /<li><b>业务<\/b><code>••••<\/code><span>已停用/);
+    for (const label of ['输入 Token','输出 Token','缓存 Token','推理 Token','错误数','调用密钥']) assert.ok(markup.includes(label));
+    assert.doesNotMatch(markup, /<details[^>]*class="gw-|<article class="gw-usage-card[^]*?<details[^]*?<\/article>/);
+  };
+  assert.equal(ctx.state.gwDetailOpen, true);
+  checkOpen(section.outerHTML);
+  ctx.redrawUsageView();
+  checkOpen(nodes.sheetBody.innerHTML);
+  ctx.setGatewayDetailOpen(false);
+  assert.equal(ctx.state.gwDetailOpen, false);
+  assert.doesNotMatch(section.outerHTML, /<details|class="gw-detail-panel"|is-editing/);
+  assert.deepEqual(focus, ['[data-gw-detail-close]','[data-gw-detail-toggle]']);
+  assert.match(html, /<dt>Tokens<\/dt><dd>17<\/dd>/);
+  assert.match(html, /class="gw-alert">限流 1/);
+  assert.match(html, /class="gw-alert">过载 2/);
+  assert.match(html, /<progress max="5" value="5"/);
+  // 前端不再写死过滤 htw，后端返回的用户须全部正常渲染。
+  assert.doesNotMatch(html, /NaN|undefined|127\.0\.0\.1|去导入|class="gw-block"|异常 0/);
+  for (const label of ['htw', 'thirteenthhelen', '55ss']) assert.ok(html.includes(label), '用户未渲染：' + label);
+  gateways.sub2api.health = {normal:0, ratelimit:0, overload:0, error:0, rpm:0};
+  assert.doesNotMatch(ctx.renderUsageSheetContent(), /class="gw-alert"/);
+  gateways.sub2api.health.error = 1;
+  gateways.magpie.today.errors = 2;
+  html = ctx.renderUsageSheetContent();
+  assert.match(html, /class="gw-alert">异常 1/);
+  assert.match(html, /class="gw-alert">错误 2/);
+  ctx.state.usageCache.gateways = {sub2api: {partial: true}, magpie: {ok: false}};
+  html = ctx.renderUsageSheetContent();
+  for (const label of ['离线', '部分可用', '实时 RPM —']) assert.ok(html.includes(label), label);
+  ctx.setGatewayDetailOpen(true);
+  assert.match(section.outerHTML, /暂无调用密钥/);
+  ctx.setGatewayDetailOpen(false);
+  ctx.state.usageCache.quotas = [{engine: 'codex', logged_in: true}, {engine: 'claude', logged_in: false}];
+  html = ctx.renderUsageSheetContent();
+  // 旧汇总标题已由用量页签与摘要条取代。
+  assert.match(html, /data-usage-tab="quotas">额度与余额<\/button>/);
+  assert.match(html, /data-usage-tab="analytics">消耗统计<\/button>/);
+  // 未登录引擎改为折叠的「未登录服务」详情组。
+  assert.match(html, /class="usage-unauth-group"/);
+  assert.match(html, /未登录服务/);
+  ctx.state.usageTab = 'analytics';
+  assert.match(ctx.renderUsageSheetContent(), /模型服务消耗分布/);
+  console.log('网关发现与刷新、导入与凭据边界、同步及 CLI 挂载解绑、账号徽标、双网关配额及静态结构通过');
+}
+run().catch(err => { console.error(err); process.exitCode = 1; });
+async function runExitChecks() {
+  const exits = [
+    { id: 'auto', name: '智能分流', short_name: '智能分流', mode: 'auto', description: '默认走甲骨文新加坡直出，自建与国内渠道自动直连。' },
+    { id: 'direct', name: '甲骨文新加坡直出', short_name: '新加坡直出', mode: 'direct',
+      probe: { ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 18 } },
+    { id: 'residential', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', mode: 'socks5',
+      probe: { ok: true, ip: '203.0.113.20', loc: 'US', latency_ms: 160 } },
+    { id: 'proxy_a', name: 'PROXY_LEGACY L2 美国', short_name: 'PROXY_LEGACY L2', mode: 'socks5',
+      probe: { ok: false, error: '不可达' } },
+    { id: 'proxy_c', name: '家人云美国出口', short_name: '家人云出口', mode: 'socks5',
+      probe: { ok: true, ip: '203.0.113.30', loc: 'US', latency_ms: 150 } },
+  ];
+  const npu = { id: 'custom_selfhost', name: '自建渠道', base_url: 'https://api.example.com/v1', default_exit: 'direct', models: ['m1'] };
+  const external = { id: 'custom_ext', name: '外部渠道', base_url: 'https://api.example.com/v1', default_exit: 'residential', models: ['m2'] };
+  const official = { id: 'custom_openai_official', name: 'OpenAI 官方 API', base_url: 'https://api.openai.com/v1', default_exit: 'proxy_a', models: ['gpt'] };
+  ctx.state.exits = exits;
+  ctx.state.customProviders = [npu, external, official];
+  ctx.state.engines = [
+    { id: 'agy', name: 'Antigravity', default_exit: 'direct', logged_in: true },
+    { id: 'claude', name: 'Claude', default_exit: 'residential', logged_in: true },
+    { id: 'codex', name: 'Codex', default_exit: 'direct', logged_in: true },
+    { id: 'custom_openai_official', name: 'OpenAI 官方 API', default_exit: 'proxy_a', logged_in: true },
+  ];
+  ctx.state.engineAccounts = { codex: { active: 'acc', items: [
+    { id: 'default', name: '默认账号' }, { id: 'acc', name: '自建账号' }, { id: 'ext', name: '外部账号' },
+  ] } };
+  ctx.state.gatewayBindings = { codex: {
+    acc: { provider_id: 'custom_selfhost', base_url: 'https://api.example.com/v1', default_exit: 'direct', name: '自建账号' },
+    ext: { provider_id: 'custom_ext', base_url: 'https://api.example.com/v1', default_exit: 'residential', name: '外部账号' },
+  } };
+  ctx.state.localGateways = [];
+  ctx.state.selectedEngine = 'codex';
+  ctx.state.selectedExit = 'auto';
+  ctx.state.selectedAccountMode = 'auto';
+  ctx.state.selectedAccount = '';
+
+  assert.equal(ctx.defaultDirectExitId(), 'direct');
+  assert.equal(ctx.exitDisplayShortName(exits[3]), 'PROXY_LEGACY L2');
+  assert.equal(ctx.exitDisplayName(exits[0]), '智能分流');
+
+  // auto 默认分流：普通工具跟随自身默认出口，OpenAI 官方 API 默认走 PROXY_LEGACY L2。
+  const agyAuto = ctx.resolveEffectiveExitInfo('agy', 'auto');
+  assert.equal(agyAuto.id, 'direct');
+  assert.equal(agyAuto.reason, '智能分流');
+  assert.equal(agyAuto.isDirect, true);
+  const claudeAuto = ctx.resolveEffectiveExitInfo('claude', 'auto');
+  assert.equal(claudeAuto.id, 'residential');
+  assert.equal(claudeAuto.shortName, 'AT&T 家宽');
+  assert.equal(claudeAuto.isDirect, false);
+  const officialAuto = ctx.resolveEffectiveExitInfo('custom_openai_official', 'auto');
+  assert.equal(officialAuto.id, 'proxy_a');
+  assert.equal(officialAuto.name, 'PROXY_LEGACY L2 美国');
+
+  // 渠道绑定：自建域名 api.example.com 在 auto 下自动直连，普通外部渠道跟随渠道默认出口。
+  const selfHosted = ctx.resolveEffectiveExitInfo('codex', 'auto', 'acc');
+  assert.equal(selfHosted.id, 'direct');
+  assert.equal(selfHosted.reason, '跟随渠道默认');
+  assert.equal(selfHosted.name, '甲骨文新加坡直出');
+  assert.equal(selfHosted.isDirect, true);
+  const externalBound = ctx.resolveEffectiveExitInfo('codex', 'auto', 'ext');
+  assert.equal(externalBound.id, 'residential');
+  assert.equal(externalBound.reason, '跟随渠道默认');
+
+  // 本对话临时指定具体出口时优先于自动分流。
+  const specified = ctx.resolveEffectiveExitInfo('claude', 'proxy_a');
+  assert.equal(specified.id, 'proxy_a');
+  assert.equal(specified.reason, '本对话临时指定');
+  assert.equal(specified.shortName, 'PROXY_LEGACY L2');
+
+  // 设置 -> 网络线路实况卡片：展示物理线路、探针状态与默认分流规则，不再重复临时出口按钮。
+  const card = ctx.renderExitNetworkCard();
+  for (const label of ['exitNetworkCard', '出口线路实况与默认分流规则', '物理线路', '默认分流规则',
+    '甲骨文新加坡直出', '新加坡直出', '203.0.113.10 · SG · 18 ms', '探测异常（不可达）',
+    'Claude 官方 → 美国 AT&amp;T 家宽', 'OpenAI 官方 API → PROXY_LEGACY L2 美国',
+    'Antigravity / WorkBuddy / 自建与国内渠道 / 思考翻译 → 甲骨文新加坡直出',
+    '自建渠道 → 甲骨文新加坡直出', '外部渠道 → 美国 AT&amp;T 家宽']) {
+    assert.ok(card.includes(label), '网络线路卡片缺少：' + label);
+  }
+  assert.doesNotMatch(card, /data-set-exit|智能跟随引擎|引擎/);
+  // 输入框旁的临时出口面板仍保留 data-set-exit 切换按钮，并按真实生效出口展示直连保护提示。
+  const sheet = ctx.exitContent(false);
+  assert.match(sheet, /data-set-exit="auto"/);
+  assert.match(sheet, /data-set-exit="proxy_a"/);
+  assert.match(sheet, /当前为本机直连出网/);
+  assert.doesNotMatch(sheet, /智能跟随引擎/);
+  console.log('出口解析（auto/渠道绑定/本对话指定）与设置网络线路实况卡片测试通过');
+}
+runExitChecks().catch(err => { console.error(err); process.exitCode = 1; });
+

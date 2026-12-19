@@ -6,6 +6,17 @@
 """
 from __future__ import annotations
 
+# 仅过滤第三方 lark_oapi 在导入时的已知 Python 3.12 弃用噪音，不掩盖本模块警告。
+import warnings
+
+warnings.filterwarnings(
+    'ignore', category=DeprecationWarning,
+    message=r'datetime\.datetime\.utcfromtimestamp\(\) is deprecated.*',
+    module=r'lark_oapi(\.|$)')
+warnings.filterwarnings(
+    'ignore', category=DeprecationWarning,
+    message='There is no current event loop', module=r'lark_oapi(\.|$)')
+
 import asyncio
 import json
 import logging
@@ -625,6 +636,8 @@ def test_execute_relay_error_marks_failed(db):
     assert '引擎不可用' in results[0]['error']
     fresh = db.get_thread_relay(relay['id'])
     assert fresh['status'] == 'failed' and '引擎不可用' in fresh['last_error']
+    assert fresh['lease_instance_id'] == '' and fresh['lease_until'] == 0
+    assert relay['id'] not in service._dispatching_relay_ids
     assert any(e.get('type') == 'relay_updated' and e.get('reason') == 'failed' for e in runner.events)
 
 
@@ -915,10 +928,10 @@ def test_claim_lease_mutex_prevents_double_send(db):
     service_b = ThreadRelayService(db, runner_b, instance_id='slot-green')
     relay_dict = db.get_thread_relay(relay['id'])
     finish_thread(db, upstream['id'])
-    # 模拟已登记齐活后的陈旧快照被蓝绿双槽并发消费。
+    # 模拟已登记齐活后的陈旧快照被多实例并发消费。
     relay_dict = db.record_relay_upstream_outcome(upstream['id'], 'done')[0]
 
-    # 模拟同一齐活事件被蓝绿双槽并发消费。
+    # 模拟同一齐活事件被多实例并发消费。
     async def both():
         return await asyncio.gather(
             service_a._execute_relay(relay_dict), service_b._execute_relay(relay_dict))
@@ -1425,6 +1438,193 @@ def test_execute_relay_supports_legacy_runner_without_account_parameters(db):
     assert 'account_mode' not in runner.enqueued[0] and 'account' not in runner.enqueued[0]
 
 
+# ---------------- 接力引擎：目标会话执行模式归一化 ----------------
+
+@pytest.mark.parametrize('stored_mode,expected', [
+    ('auto', 'auto'), ('plan', 'plan'), ('delegate', 'delegate'),
+    ('  PLAN  ', 'plan'), (' DeLeGaTe ', 'delegate'),
+    ('suggest', 'auto'), ('', 'auto'), (123, 'auto'),
+])
+def test_execute_relay_normalizes_permission_mode(db, stored_mode, expected):
+    """触发接力按目标会话偏好执行，三种合法模式保留，异常脏模式回落 auto。"""
+    target = db.create_thread(title='执行模式目标', permission_mode=stored_mode)
+    upstream = db.create_thread(title='执行模式上游')
+    relay = db.create_thread_relay(target['id'], [upstream['id']], '按目标模式执行')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'])
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    assert db.get_thread_relay(relay['id'])['status'] == 'triggered'
+    assert len(runner.enqueued) == 1
+    assert runner.enqueued[0]['permission_mode'] == expected
+
+
+# ---------------- 接力引擎：目标会话子代理覆盖透传 ----------------
+
+def test_execute_relay_passes_subagent_override_to_kwargs_runner(db):
+    """目标会话子代理覆盖映射为真实运行器参数名，经 **kwargs 完整透传。"""
+    override = {'harness': 'codex', 'model': 'gpt-5.4', 'effort': 'high',
+                'account': 'sub-acc', 'account_locked': True}
+    target = db.create_thread(title='子代理目标', subagent_override=override)
+    upstream = db.create_thread(title='子代理上游')
+    db.create_thread_relay(target['id'], [upstream['id']], '主审子做')
+    runner = FakeRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'])
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    assert len(runner.enqueued) == 1
+    call = runner.enqueued[0]
+    assert call['default_subagent'] == 'codex'
+    assert call['default_subagent_model'] == 'gpt-5.4'
+    assert call['default_subagent_effort'] == 'high'
+    assert call['default_subagent_account'] == 'sub-acc'
+    assert call['default_subagent_account_locked'] is True
+
+
+def test_execute_relay_passes_subagent_override_to_explicit_parameters(db):
+    """无 **kwargs 但显式支持五个子代理参数的运行器也能收到完整覆盖。"""
+    class ExplicitRunner(FakeRunner):
+        async def enqueue_turn(
+                self, thread_id, user_text, engine, model='', effort='',
+                exit_choice='auto', permission_mode='auto', workspace_dir=None,
+                account_mode=None, account=None, default_subagent='',
+                default_subagent_model='', default_subagent_effort='',
+                default_subagent_account='', default_subagent_account_locked=None):
+            self.enqueued.append({
+                'thread_id': thread_id, 'text': user_text, 'engine': engine,
+                'model': model, 'effort': effort, 'exit_choice': exit_choice,
+                'permission_mode': permission_mode, 'workspace_dir': workspace_dir,
+                'account_mode': account_mode, 'account': account,
+                'default_subagent': default_subagent,
+                'default_subagent_model': default_subagent_model,
+                'default_subagent_effort': default_subagent_effort,
+                'default_subagent_account': default_subagent_account,
+                'default_subagent_account_locked': default_subagent_account_locked,
+            })
+            return {'queued': False, 'thread_id': thread_id}
+
+    target = db.create_thread(title='显式子代理目标', subagent_override={
+        'harness': 'claude', 'model': 'sonnet', 'effort': 'low',
+        'account': 'sub-acc', 'account_locked': False})
+    upstream = db.create_thread(title='显式子代理上游')
+    db.create_thread_relay(target['id'], [upstream['id']], '显式参数接力')
+    runner = ExplicitRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'])
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    call = runner.enqueued[0]
+    assert (call['default_subagent'], call['default_subagent_model'],
+            call['default_subagent_effort'], call['default_subagent_account'],
+            call['default_subagent_account_locked']) == ('claude', 'sonnet', 'low', 'sub-acc', False)
+
+
+def test_execute_relay_filters_subagent_options_for_partial_signature(db):
+    """旧运行器仅支持部分子代理参数时，按签名逐项透传且不注入其余参数。"""
+    class PartialRunner(FakeRunner):
+        async def enqueue_turn(
+                self, thread_id, user_text, engine, model='', effort='',
+                exit_choice='auto', permission_mode='auto', workspace_dir=None,
+                default_subagent='', default_subagent_account=''):
+            self.enqueued.append({
+                'thread_id': thread_id, 'text': user_text, 'engine': engine,
+                'model': model, 'effort': effort, 'exit_choice': exit_choice,
+                'permission_mode': permission_mode, 'workspace_dir': workspace_dir,
+                'default_subagent': default_subagent,
+                'default_subagent_account': default_subagent_account,
+            })
+            return {'queued': False, 'thread_id': thread_id}
+
+    target = db.create_thread(title='部分签样子代理目标', subagent_override={
+        'harness': 'codex', 'model': 'gpt-5.4', 'effort': 'high',
+        'account': 'sub-acc', 'account_locked': True})
+    upstream = db.create_thread(title='部分签样子代理上游')
+    db.create_thread_relay(target['id'], [upstream['id']], '部分签名接力')
+    runner = PartialRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'])
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    assert len(runner.enqueued) == 1
+    call = runner.enqueued[0]
+    assert call['default_subagent'] == 'codex'
+    assert call['default_subagent_account'] == 'sub-acc'
+    assert 'default_subagent_model' not in call
+    assert 'default_subagent_effort' not in call
+    assert 'default_subagent_account_locked' not in call
+
+
+def test_execute_relay_passes_legacy_override_without_account_locked(db):
+    """旧覆盖缺少 account_locked 时仍透传其余四项，不传锁定参数。"""
+    class ExplicitRunner(FakeRunner):
+        async def enqueue_turn(
+                self, thread_id, user_text, engine, model='', effort='',
+                exit_choice='auto', permission_mode='auto', workspace_dir=None,
+                default_subagent='', default_subagent_model='',
+                default_subagent_effort='', default_subagent_account='',
+                default_subagent_account_locked='未传参'):
+            self.enqueued.append({
+                'thread_id': thread_id, 'text': user_text, 'engine': engine,
+                'default_subagent': default_subagent,
+                'default_subagent_model': default_subagent_model,
+                'default_subagent_effort': default_subagent_effort,
+                'default_subagent_account': default_subagent_account,
+                'default_subagent_account_locked': default_subagent_account_locked,
+            })
+            return {'queued': False, 'thread_id': thread_id}
+
+    target = db.create_thread(title='旧覆盖目标', subagent_override={
+        'harness': 'claude', 'model': 'sonnet', 'effort': 'low', 'account': 'sub-acc'})
+    upstream = db.create_thread(title='旧覆盖上游')
+    db.create_thread_relay(target['id'], [upstream['id']], '旧覆盖接力')
+    runner = ExplicitRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'])
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    assert len(runner.enqueued) == 1
+    call = runner.enqueued[0]
+    assert (call['default_subagent'], call['default_subagent_model'],
+            call['default_subagent_effort'], call['default_subagent_account']) == (
+                'claude', 'sonnet', 'low', 'sub-acc')
+    assert call['default_subagent_account_locked'] == '未传参'
+
+
+def test_execute_relay_keeps_legacy_signature_with_subagent_override(db):
+    """旧精简运行器无账号/子代理参数及 **kwargs 时，不透传新参数仍正常触发。"""
+    class LegacyRunner(FakeRunner):
+        async def enqueue_turn(self, thread_id, user_text, engine, model='', effort='',
+                               exit_choice='auto', permission_mode='auto', workspace_dir=None):
+            self.enqueued.append({
+                'thread_id': thread_id, 'text': user_text, 'engine': engine,
+                'model': model, 'effort': effort, 'exit_choice': exit_choice,
+                'permission_mode': permission_mode, 'workspace_dir': workspace_dir,
+            })
+            return {'queued': False, 'thread_id': thread_id}
+
+    target = db.create_thread(title='旧签样子代理目标', subagent_override={
+        'harness': 'codex', 'model': 'gpt-5.4', 'effort': 'high',
+        'account': 'sub-acc', 'account_locked': True})
+    upstream = db.create_thread(title='旧签样子代理上游')
+    db.create_thread_relay(target['id'], [upstream['id']], '旧签名接力')
+    runner = LegacyRunner()
+    service = make_service(db, runner)
+    finish_thread(db, upstream['id'])
+
+    results = run(service.handle_upstream_finished(upstream['id'], 'done'))
+    assert len(results) == 1 and results[0]['triggered'] is True
+    assert len(runner.enqueued) == 1
+    assert runner.enqueued[0]['thread_id'] == target['id']
+    assert 'default_subagent' not in runner.enqueued[0]
+
+
 # ---------------- 交接包瘦身：噪音过滤 / 预算护栏 / 摘要与指令排版 ----------------
 
 def test_changed_files_noise_filter_and_budget(db):
@@ -1609,3 +1809,90 @@ def test_handoff_prompt_keeps_multiline_in_context(db):
     # 多行结构与分段空行完整保留，不再被压成单行。
     assert prompt_part.split('\n') == [
         '第一步：核对结论', '', '第二步：落地实现', '', '第三步：回归验证']
+
+
+# ---------------- 接力附件触发透传 ----------------
+
+def _relay_attachment_files(db, tmp_path, monkeypatch):
+    """在临时工作区保存真实附件，并限制保存后的清理范围。"""
+    from modules import attachments as attachment_io
+    monkeypatch.setattr(attachment_io, 'all_configured_workspace_paths',
+                        lambda *args, **kwargs: [tmp_path])
+    workspace = tmp_path / 'trigger-ws'
+    _, attachments = attachment_io.save_attachments(workspace, [
+        {'name': 'a.txt', 'data': 'YQ=='}, {'name': 'b.txt', 'data': 'Yg=='}])
+    return workspace, attachments
+
+
+def test_execute_relay_passes_valid_attachments_to_kwargs_runner(db, tmp_path, monkeypatch):
+    """触发时完整附件元数据与目录保护参数透传给 enqueue_turn。"""
+    workspace, attachments = _relay_attachment_files(db, tmp_path, monkeypatch)
+    upstream = db.create_thread(title='附件触发上游')['id']
+    target = db.create_thread(title='附件触发目标', workspace_dir=str(workspace))['id']
+    relay = db.create_thread_relay(target, [upstream], '查看附件', attachments=attachments)
+    runner = FakeRunner()
+    result = run(make_service(db, runner).trigger_relay_now(relay['id']))
+    assert result['triggered'] is True
+    sent = runner.enqueued[0]
+    assert sent['attachments'] == attachments
+    expected_folders = [str((workspace / '.tailai_uploads' / a['rel_path'].split('/', 1)[0]).resolve())
+                         for a in attachments]
+    assert sent['attachment_folders'] == list(dict.fromkeys(expected_folders))
+
+
+def test_execute_relay_skips_missing_attachment_without_blocking(db, tmp_path, monkeypatch, caplog):
+    """个别附件缺失只记录 warning，其余有效附件仍完整传入。"""
+    workspace, attachments = _relay_attachment_files(db, tmp_path, monkeypatch)
+    missing = {**attachments[0], 'rel_path': 'tailai-files-missing/gone.txt'}
+    upstream = db.create_thread(title='缺失附件上游')['id']
+    target = db.create_thread(title='缺失附件目标', workspace_dir=str(workspace))['id']
+    relay = db.create_thread_relay(target, [upstream], '查看附件', attachments=[missing, attachments[1]])
+    runner = FakeRunner()
+    with caplog.at_level(logging.WARNING):
+        result = run(make_service(db, runner).trigger_relay_now(relay['id']))
+    assert result['triggered'] is True
+    assert runner.enqueued[0]['attachments'] == [attachments[1]]
+    assert '接力附件文件缺失或无效' in caplog.text
+
+
+def test_execute_relay_all_attachments_missing_still_triggers(db, tmp_path, monkeypatch):
+    """全部附件缺失时不阻塞触发，也不向不支持的运行器传空附件参数。"""
+    workspace, attachments = _relay_attachment_files(db, tmp_path, monkeypatch)
+    for attachment in attachments:
+        (workspace / '.tailai_uploads' / attachment['rel_path']).unlink()
+    upstream = db.create_thread(title='全缺失上游')['id']
+    target = db.create_thread(title='全缺失目标', workspace_dir=str(workspace))['id']
+    relay = db.create_thread_relay(target, [upstream], '查看附件', attachments=attachments)
+    runner = FakeRunner()
+    result = run(make_service(db, runner).trigger_relay_now(relay['id']))
+    assert result['triggered'] is True
+    assert 'attachments' not in runner.enqueued[0]
+
+
+def test_execute_relay_attachment_legacy_and_explicit_signatures(db, tmp_path, monkeypatch):
+    """显式附件签名可接收附件，旧精简签名与部分签名均保持兼容。"""
+    workspace, attachments = _relay_attachment_files(db, tmp_path, monkeypatch)
+    upstream = db.create_thread(title='签名上游')['id']
+    target = db.create_thread(title='签名目标', workspace_dir=str(workspace))['id']
+    relay = db.create_thread_relay(target, [upstream], '查看附件', attachments=[attachments[0]])
+
+    class ExplicitRunner(FakeRunner):
+        async def enqueue_turn(self, thread_id, user_text, engine, model='', effort='',
+                               exit_choice='auto', permission_mode='auto', workspace_dir=None,
+                               attachments=None):
+            self.enqueued.append({'thread_id': thread_id, 'text': user_text, 'attachments': attachments})
+            return {'queued': True}
+
+    class LegacyRunner(FakeRunner):
+        async def enqueue_turn(self, thread_id, user_text, engine, model='', effort='',
+                               exit_choice='auto', permission_mode='auto', workspace_dir=None):
+            self.enqueued.append({'thread_id': thread_id, 'text': user_text})
+            return {'queued': True}
+
+    explicit = ExplicitRunner()
+    assert run(make_service(db, explicit).trigger_relay_now(relay['id']))['triggered'] is True
+    assert explicit.enqueued[0]['attachments'] == [attachments[0]]
+    legacy_relay = db.create_thread_relay(target, [upstream], '旧签名附件', attachments=[attachments[0]])
+    legacy = LegacyRunner()
+    assert run(make_service(db, legacy).trigger_relay_now(legacy_relay['id']))['triggered'] is True
+    assert legacy.enqueued[0]['text'] == '旧签名附件'

@@ -1341,8 +1341,16 @@ def switch_next_available_account(db, engine: str, *, model: str = '') -> dict[s
     if not evaluated:
         return dict(ok=True, switched=False, engine=engine, active_account=previous,
                     reason='当前引擎其他已登录备用账号暂无可用额度')
+    # 可信目录中的 0x 限免模型不消耗积分，存在免积分候选时跳过即将到期积分排序，按正常顺序切号。
+    has_free_candidate = any(
+        item[0].get('billing_mode') == 'free'
+        or af.is_catalog_zero_rate_model(
+            engine, requested_model, db=db, account_id=item[3]['id'],
+        )
+        for item in evaluated
+    )
     credit_rows = [item for item in evaluated if item[0].get('billing_mode') == 'credits']
-    if af.is_prefer_expiring_credits_enabled(db) and credit_rows:
+    if not has_free_candidate and af.is_prefer_expiring_credits_enabled(db) and credit_rows:
         # 方案 A：积分制账号优先切向最早到期的账号，避免积分过期浪费。
         # 有隔离域时先收敛到同站点候选；同域无候选再放开，保证手动快捷切号不死锁。
         pool = credit_rows

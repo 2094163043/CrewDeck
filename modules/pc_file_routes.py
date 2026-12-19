@@ -15,10 +15,10 @@ from fastapi.responses import PlainTextResponse
 
 from . import auth_core
 from .attachments import MAX_PC_FETCH_FILE_BYTES, MAX_TOTAL_BYTES, TTL_SECONDS
-from .config import APP_ROOT, is_network_access_allowed
+from .config import is_network_access_allowed
 
 # 供本机 Agent 获取的文件读取插件脚本路径（测试可替换该模块常量）。
-PC_AGENT_FILE_ADDON_PATH = APP_ROOT / 'scripts' / 'pc_agent_file_addon.py'
+PC_AGENT_FILE_ADDON_PATH = Path('/opt/crewdeck/scripts/pc_agent_file_addon.py')
 
 _QUOTA = {
     'max_total_bytes': int(MAX_TOTAL_BYTES),

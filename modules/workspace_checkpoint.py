@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -55,9 +56,18 @@ def tracked(work):
 
 
 def capture(work):
-    key = identity(work)
-    names = tracked(work)
-    patch = git(work, 'diff', *DIFF, 'HEAD', '--', '.')
+    work = Path(work).resolve(strict=True)
+    # 进入并行前先用纯文件系统判定拦截非 Git 工作区，避免 fork 任何 git 子进程。
+    if not is_git_workspace(work):
+        raise ValueError('非 Git 工作区')
+    # 三个只读 git 子进程彼此独立，并行执行以压缩发送链路的同步等待。
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        key_future = pool.submit(identity, work)
+        names_future = pool.submit(tracked, work)
+        patch_future = pool.submit(git, work, 'diff', *DIFF, 'HEAD', '--', '.')
+        key = key_future.result()
+        names = names_future.result()
+        patch = patch_future.result()
     if len(patch) > 4 * 1024 * 1024:
         raise ValueError('补丁过大')
     return key, names, patch

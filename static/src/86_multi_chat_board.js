@@ -57,6 +57,11 @@
     if (typeof iconForEngine !== 'function') return '';
     try { return iconForEngine(engine) || ''; } catch (err) { return ''; }
   };
+  const hostIconButtonFeedback = () => {
+    if (typeof globalThis !== 'undefined' && globalThis.IconButtonFeedback) return globalThis.IconButtonFeedback;
+    if (typeof window !== 'undefined' && window.IconButtonFeedback) return window.IconButtonFeedback;
+    return null;
+  };
 
   /* ==================== 图标（内联 SVG，零依赖） ==================== */
 
@@ -454,7 +459,12 @@
   function destroyPanel(id) {
     const panel = board.panels.get(id);
     if (!panel) return;
-    if (panel.card && panel.card.remove) panel.card.remove();
+    const feedback = hostIconButtonFeedback();
+    if (panel.card) {
+      const refreshBtn = panel.card.querySelector('.mcb-refresh');
+      if (refreshBtn && feedback) feedback.restore(refreshBtn, { restoring: false });
+      if (panel.card.remove) panel.card.remove();
+    }
     board.panels.delete(id);
   }
 
@@ -513,25 +523,62 @@
     return Boolean(th.running) || th.status === 'running' || th.status === 'streaming';
   }
 
+  /* ==================== 后端轮次终态消费 ==================== */
+
+  // turn_outcome 是后端 canonical 契约；仅在此做标准化到现有消息组件的兼容投影。
+  function canonicalTurnOutcome(raw) {
+    const value = typeof raw === 'string' ? { outcome: raw } : raw;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const name = String(value.outcome || (value.is_effective_done === true ? 'done' : '')).trim().toLowerCase();
+    const states = {
+      done: { outcome: 'completed', canonicalOutcome: 'done', reason: 'completed' },
+      completed: { outcome: 'completed', canonicalOutcome: 'done', reason: 'completed' },
+      waiting: { outcome: 'awaiting_input', canonicalOutcome: 'waiting', reason: 'awaiting_input' },
+      awaiting_input: { outcome: 'awaiting_input', canonicalOutcome: 'waiting', reason: 'awaiting_input' },
+      running: { outcome: 'pending', canonicalOutcome: 'running', reason: 'running' },
+      interrupted: { outcome: 'interrupted', canonicalOutcome: 'interrupted', reason: 'status_interrupted' },
+      error: { outcome: 'failed', canonicalOutcome: 'error', reason: 'status_failed' },
+      failed: { outcome: 'failed', canonicalOutcome: 'error', reason: 'status_failed' },
+      idle: { outcome: 'pending', canonicalOutcome: 'idle', reason: 'not_terminal' }
+    };
+    const state = states[name];
+    if (!state) return null;
+    return {
+      outcome: state.outcome,
+      canonicalOutcome: state.canonicalOutcome,
+      source: 'turn_outcome',
+      reason: String(value.reason || state.reason),
+      isEffectiveDone: state.canonicalOutcome === 'done',
+      isInterrupted: state.canonicalOutcome === 'interrupted',
+      isFailed: state.canonicalOutcome === 'error',
+      isAwaitingInput: state.canonicalOutcome === 'waiting',
+      planTailExempt: value.plan_tail_exempt === true,
+      inboxKind: String(value.inbox_kind || '')
+    };
+  }
+
   function threadOutcome(panel, th) {
-    const outcome = hostTurnOutcome(null, th);
-    if (outcome.isInterrupted || outcome.isFailed || outcome.isAwaitingInput) return outcome;
-    // 精简 thread 摘要可能没有 watchdog / 计划字段，再由最后一条助手消息补判。
-    const latest = (panel.messages || []).findLast((msg) => msg && msg.role === 'assistant');
-    if (!latest) return outcome;
-    const messageOutcome = hostTurnOutcome(latest, th);
-    return messageOutcome.isInterrupted || messageOutcome.isFailed || messageOutcome.isAwaitingInput ? messageOutcome : outcome;
+    const canonical = canonicalTurnOutcome(th && th.turn_outcome)
+      || canonicalTurnOutcome(panel && panel.thread && panel.thread.turn_outcome)
+      || canonicalTurnOutcome(panel && panel.turn_outcome);
+    if (canonical) return canonical;
+    return fallbackTurnOutcome(null, th);
   }
 
   function panelIsRunning(panel, th) {
     const outcome = threadOutcome(panel, th);
+    if (outcome.source === 'turn_outcome') return outcome.canonicalOutcome === 'running';
     return (isThreadRunning(th) || panel.sending) && !outcome.isInterrupted && !outcome.isFailed && !outcome.isAwaitingInput;
   }
 
   function syncHead(id, forceBottom = false) {
     const panel = board.panels.get(id);
     if (!panel) return;
-    const th = threadOf(id);
+    let th = threadOf(id);
+    // 刷新接口带回的 canonical 终态优先于宿主列表中的旧基础字段。
+    if (!th.turn_outcome && panel.thread && panel.thread.turn_outcome) {
+      th = Object.assign({}, panel.thread, th, { turn_outcome: panel.thread.turn_outcome });
+    }
     panel.thread = th;
     const outcome = threadOutcome(panel, th);
     const abnormal = outcome.isInterrupted || outcome.isFailed || outcome.isAwaitingInput;
@@ -544,7 +591,8 @@
     }
     const icEl = card.querySelector('.mcb-engine');
     if (icEl) icEl.innerHTML = hostIcon(th.engine);
-    const running = (isThreadRunning(th) || panel.sending) && !abnormal;
+    const running = outcome.source === 'turn_outcome' ? outcome.canonicalOutcome === 'running'
+      : (isThreadRunning(th) || panel.sending) && !abnormal;
     if (card.classList) {
       card.classList.toggle('is-running', running);
       card.classList.toggle('is-interrupted', outcome.isInterrupted || outcome.isFailed);
@@ -554,11 +602,16 @@
     if (runSlot) runSlot.hidden = !running;
     const pill = card.querySelector('.mcb-live-pill');
     if (pill) {
-      pill.hidden = !running && !abnormal;
-      pill.textContent = running ? '运行中' : outcome.isFailed ? '执行异常' : outcome.isAwaitingInput ? '等待输入' : abnormal ? '已中断' : '';
+      pill.hidden = !running && !abnormal && !outcome.isEffectiveDone;
+      pill.textContent = running ? '运行中' : outcome.isEffectiveDone ? '完成'
+        : outcome.isFailed ? '异常' : outcome.isAwaitingInput
+          ? ((outcome.inboxKind || outcome.inbox_kind) === 'needs_confirm' ? '待确认' : '待回答')
+          : abnormal ? '已中断' : '';
       pill.className = 'mcb-live-pill' + (abnormal && !outcome.isAwaitingInput ? ' mcb-err' : '');
-      pill.dataset.mcbOutcome = outcome.outcome;
+      pill.dataset.mcbOutcome = outcome.canonicalOutcome || outcome.outcome;
       pill.dataset.mcbOutcomeReason = outcome.reason;
+      if (outcome.planTailExempt) pill.dataset.mcbTurnOutcomePlanTailExempt = '1';
+      else delete pill.dataset.mcbTurnOutcomePlanTailExempt;
     }
     const stopBtn = card.querySelector('.mcb-stop');
     if (stopBtn) stopBtn.hidden = !running;
@@ -567,82 +620,67 @@
     renderMessages(id, forceBottom);
   }
 
-  // 无共享投影时的防御回退：保持旧消息解析行为，并覆盖看板必须区分的异常终态。
+  // 缺少后端 canonical 终态时，只映射基础 status；规划、正文长度与问句等启发式全部留给后端。
   function fallbackTurnOutcome(msg, thread) {
     const source = msg && typeof msg === 'object' ? msg : {};
     const ctx = thread && typeof thread === 'object' ? thread : {};
     const text = (value) => String(value == null ? '' : value).trim().toLowerCase();
-    const flag = (value) => typeof value === 'string' ? ['1', 'true', 'yes', 'on'].includes(text(value)) : Boolean(value);
-    const decode = (value) => {
-      if (typeof value !== 'string') return value;
-      try { return JSON.parse(value); } catch (err) { return null; }
-    };
-    const result = (outcome, reason) => ({ outcome, reason, isEffectiveDone: outcome === 'completed', isInterrupted: outcome === 'interrupted', isFailed: outcome === 'failed', isAwaitingInput: outcome === 'awaiting_input' });
     const statuses = [source.status, ctx.status, source.last_status, ctx.last_status].map(text).filter(Boolean);
     const status = statuses[0] || '';
-    if (statuses.some((value) => ['interrupted', 'stopped', 'cancelled', 'canceled'].includes(value))) return result('interrupted', 'status_interrupted');
-    if (statuses.some((value) => ['error', 'failed'].includes(value))) return result('failed', 'status_failed');
-    if ([text(source.inbox_kind), text(ctx.inbox_kind)].includes('interrupted')) return result('interrupted', 'inbox_kind');
-    const error = String(source.error_text || ctx.error_text || '').trim();
-    if (error || Number(source.unread_done) === 2 || Number(ctx.unread_done) === 2) {
-      return result('interrupted', /中断|停止|取消|终止|中止|abort|cancel|interrupt|terminat|stopped/i.test(error) ? 'interruption_error' : error ? 'error_text' : 'unread_interrupted');
+    const result = (outcome, canonicalOutcome, reason) => ({
+      outcome, canonicalOutcome, reason, source: 'status',
+      isEffectiveDone: canonicalOutcome === 'done',
+      isInterrupted: canonicalOutcome === 'interrupted',
+      isFailed: canonicalOutcome === 'error',
+      isAwaitingInput: canonicalOutcome === 'waiting',
+      planTailExempt: false,
+      inboxKind: ''
+    });
+    if (statuses.some(value => ['interrupted', 'stopped', 'cancelled', 'canceled'].includes(value))) {
+      return result('interrupted', 'interrupted', 'status_interrupted');
     }
-    const pending = source.pending_question || ctx.pending_question;
-    const resolved = new Set(['answered', 'resolved', 'closed', 'skipped', 'cancelled', 'canceled']);
-    const unanswered = Array.isArray(pending) ? pending.some((item) => item && typeof item === 'object' ? !resolved.has(text(item.status)) && !flag(item.answered) && !flag(item.resolved) : Boolean(item))
-      : Boolean(pending && typeof pending === 'object' && !resolved.has(text(pending.status)) && !flag(pending.answered) && !flag(pending.resolved));
-    const awaiting = flag(source.awaiting_input) || flag(ctx.awaiting_input) || status === 'awaiting_input' || text(ctx.inbox_kind) === 'needs_confirm';
-    if (status === 'done') {
-      const watchdog = text(source.silence_watchdog_state) || text(decode(source.stage_metrics)?.silence_watchdog?.state)
-        || text(ctx.silence_watchdog_state) || text(decode(ctx.stage_metrics)?.silence_watchdog?.state);
-      if (watchdog === 'auto_ended') return result('interrupted', 'watchdog_auto_ended');
-      const planState = (raw) => {
-        const tools = decode(raw);
-        if (!Array.isArray(tools)) return null;
-        let steps = null;
-        for (const tool of tools) {
-          if (!tool || typeof tool !== 'object') continue;
-          for (const key of ['detail', 'output']) {
-            const payload = decode(tool[key]);
-            const list = payload && typeof payload === 'object' ? payload.steps ?? payload.todos : null;
-            if (Array.isArray(list)) { steps = list; break; }
-          }
-          if (steps) break;
-        }
-        if (!steps) return null;
-        const states = new Set(steps.map((step) => text(step && typeof step === 'object' ? step.status : step)).filter(Boolean));
-        if (states.has('failed')) return 'failed';
-        if ([...states].some((value) => ['pending', 'in_progress'].includes(value))) return 'unfinished';
-        return null;
-      };
-      const plan = planState(source.stored_plans) || planState(source.tool_events) || planState(ctx.stored_plans) || planState(ctx.tool_events);
-      if (plan === 'failed') return result('interrupted', 'plan_failed');
-      if (plan === 'unfinished') return result('interrupted', 'plan_unfinished');
+    if (statuses.some(value => ['error', 'failed'].includes(value))) return result('failed', 'error', 'status_failed');
+    if (['waiting', 'awaiting_input'].includes(status)) return result('awaiting_input', 'waiting', 'awaiting_input');
+    if (['done', 'completed', 'success', 'succeeded'].includes(status)) return result('completed', 'done', 'completed');
+    if (['running', 'streaming', 'pending', 'queued', 'starting'].includes(status) || ctx.running) {
+      return result('pending', 'running', 'running');
     }
-    if (unanswered || awaiting || Number(source.pending_question_count) > 0 || Number(ctx.pending_question_count) > 0) return result('awaiting_input', 'awaiting_input');
-    return result(status === 'done' ? 'completed' : 'pending', status === 'done' ? 'completed' : 'not_terminal');
+    return result('pending', 'idle', 'not_terminal');
   }
 
   function hostTurnOutcome(msg, thread) {
+    const canonical = canonicalTurnOutcome(thread && thread.turn_outcome) || canonicalTurnOutcome(msg && msg.turn_outcome);
+    if (canonical) return canonical;
+    let outcome = null;
     if (typeof effectiveTurnOutcome === 'function') {
-      try { return effectiveTurnOutcome(msg, thread); } catch (err) { /* 继续尝试共享投影 */ }
+      try { outcome = effectiveTurnOutcome(msg, thread); } catch (err) { /* 继续尝试共享投影 */ }
     }
-    const projection = hostStreamProjection();
-    if (projection && typeof projection.effectiveTurnOutcome === 'function') {
-      try { return projection.effectiveTurnOutcome(msg, thread); } catch (err) { /* 继续尝试投影 */ }
+    if (!outcome) {
+      const projection = hostStreamProjection();
+      if (projection && typeof projection.effectiveTurnOutcome === 'function') {
+        try { outcome = projection.effectiveTurnOutcome(msg, thread); } catch (err) { /* 继续尝试投影 */ }
+      }
+      if (!outcome && projection && typeof projection.projectStreamMessage === 'function') {
+        try {
+          const projected = projection.projectStreamMessage(msg || {}, { index: 0, thread });
+          outcome = projected && projected.outcome;
+        } catch (err) { /* 使用本地防御回退 */ }
+      }
     }
-    if (projection && typeof projection.projectStreamMessage === 'function') {
-      try { return projection.projectStreamMessage(msg || {}, { index: 0, thread }).outcome; } catch (err) { /* 使用本地防御回退 */ }
-    }
-    return fallbackTurnOutcome(msg, thread);
+    if (!outcome) outcome = fallbackTurnOutcome(msg, thread);
+    return outcome;
   }
 
   function hostProjectMessage(msg, options) {
     const projection = hostStreamProjection();
+    const canonical = canonicalTurnOutcome(options.thread && options.thread.turn_outcome) || canonicalTurnOutcome(msg && msg.turn_outcome);
     if (projection && typeof projection.projectStreamMessage === 'function') {
       try {
         const projected = projection.projectStreamMessage(msg, options);
-        if (projected && projected.parsed && projected.outcome) return projected;
+        if (projected && projected.parsed) {
+          if (canonical) projected.outcome = canonical;
+          return projected;
+        }
       } catch (err) { /* 未加载 / 旧版共享模块时保留原看板解析 */ }
     }
     const parsed = parseMessage(msg);
@@ -715,7 +753,8 @@
   function messageModels(id, messages, running) {
     const models = [];
     const seen = new Map();
-    const thread = threadOf(id);
+    const panel = board.panels.get(id);
+    const thread = panel && panel.thread ? panel.thread : threadOf(id);
     let lastRole = '';
     let lastText = '';
     messages.forEach((msg, index) => {
@@ -751,7 +790,8 @@
         if (item.error_text) parts.push({ kind: 'error', text: String(item.error_text) });
       }
       if (!parts.length) return;
-      const defaultThoughtOpen = role !== 'user' && item.status === 'streaming' && !body;
+      // 运行中（streaming）始终展开，整轮结束（非 streaming）才默认收起；与正文是否已出现无关，避免中途折叠再回弹。
+      const defaultThoughtOpen = role !== 'user' && item.status === 'streaming';
       models.push({
         key,
         role,
@@ -981,7 +1021,9 @@
       reconcileChildren(state.node, parts.map((part) => part.node));
       const thought = parts.find((part) => part.kind === 'thought');
       if (thought) {
-        thought.node.open = state.preference.touched ? state.preference.open : model.defaultThoughtOpen;
+        const nextOpen = state.preference.touched ? state.preference.open : model.defaultThoughtOpen;
+        // 仅在实际状态变化时写入 open，避免运行中正文/签名刷新重复赋值触发无意义的 toggle 往返。
+        if (thought.node.open !== nextOpen) thought.node.open = nextOpen;
       }
       state.signature = model.signature;
     }
@@ -1051,8 +1093,10 @@
     const panel = board.panels.get(id);
     if (!panel || panel.loading) return;
     panel.loading = true;
-    const spinBtn = panel.card.querySelector('.mcb-refresh');
-    if (spinBtn && spinBtn.classList) spinBtn.classList.add('is-spinning');
+    const refreshBtn = panel.card.querySelector('.mcb-refresh');
+    const feedback = hostIconButtonFeedback();
+    const feedbackKey = 'mcb-refresh:' + id;
+    if (refreshBtn && feedback) feedback.setBusy(refreshBtn, { key: feedbackKey });
     try {
       if (typeof apiFetch !== 'function') throw new Error('apiFetch 不可用');
       const data = (await apiFetch('/api/threads/' + encodeURIComponent(id) + '?page=1')) || {};
@@ -1063,7 +1107,13 @@
       panel.error = '加载失败：' + (err && err.message ? err.message : String(err));
     } finally {
       panel.loading = false;
-      if (spinBtn && spinBtn.classList) spinBtn.classList.remove('is-spinning');
+      if (refreshBtn && feedback && refreshBtn.isConnected !== false) {
+        if (!panel.error) feedback.setDone(refreshBtn, { key: feedbackKey, duration: 1200 });
+        else feedback.setError(refreshBtn, { key: feedbackKey, title: panel.error });
+      } else if (refreshBtn && feedback) {
+        feedback.restore(refreshBtn, { restoring: false });
+      }
+      if (panel.error) hostToast(panel.error);
       const still = board.panels.get(id);
       if (still === panel) syncHead(id);
     }
@@ -1466,7 +1516,7 @@
     isOpen: () => Boolean(board.open),
     addThread, removeThread, setColumns, loadRunningThreads,
     handleWsEvent, refreshThreadTitle, computeEffectiveColumns, getState,
-    __test: { isUncertainDelivery, restoreFailedDraft }
+    __test: { isUncertainDelivery, restoreFailedDraft, hostTurnOutcome, fallbackTurnOutcome, threadOutcome }
   };
   if (typeof window !== 'undefined') window.MultiChatBoard = api;
   else if (typeof globalThis !== 'undefined') globalThis.MultiChatBoard = api;

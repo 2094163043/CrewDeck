@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 import shutil
-from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import AsyncMock
 
@@ -28,6 +27,12 @@ class Snapshot(NamedTuple):
     first_body_ms: int | None
 
 
+class _ReplayConnection:
+    # 真实连接默认按对象身份哈希；替身也保持同一契约，供 borrowed 计数使用。
+    proc = None
+    reusable = True
+
+
 def run_turn(acc, progress, workspace, binary='fixture', env=None):
     return codex_server.run_codex_server(
         binary=binary, env=env or {}, preexec=None, workspace=str(workspace),
@@ -50,10 +55,10 @@ def replay(monkeypatch, tmp_path):
                 states.append(Snapshot(acc.content, acc.thinking, acc._first_body_ms))
             yield dict(method='turn/completed', params=dict(threadId='t', turn=dict(id='u', status='completed')))
 
-        conn = SimpleNamespace(
-            proc=None, aclose=AsyncMock(), read=AsyncMock(side_effect=frames()),
-            handshake=AsyncMock(side_effect=[{'thread': {'id': 't'}}, {'turn': {'id': 'u'}}]),
-        )
+        conn = _ReplayConnection()
+        conn.aclose = AsyncMock()
+        conn.read = AsyncMock(side_effect=frames())
+        conn.handshake = AsyncMock(side_effect=[{'thread': {'id': 't'}}, {'turn': {'id': 'u'}}])
         monkeypatch.setattr(codex_server, '_open_fresh', AsyncMock(return_value=conn))
         _, rc, error = asyncio.run(run_turn(acc, lambda: notifications.append(len(states)), tmp_path))
         assert rc == 0, error

@@ -163,7 +163,7 @@ def test_compose_native_rules_resume_and_switch_back(db):
     assert first == '执行任务'
     assert rules.startswith('当前工作区补充规则：\n我的规则\n\n当前会话已直通 AGY 原生 Orchestrator')
     assert f'（{native}）' in rules
-    assert '无需调用 tailai-subagent。' in rules
+    assert '无需调用 crewdeck-subagent。' in rules
     assert '主审子做四步硬契约：' not in rules
     manager._session_rule_fingerprints[('agy', 'session-native')] = fingerprint
     assert compose(manager, native=native, resume='session-native', supplement='我的规则') == ('执行任务', None, '')
@@ -219,7 +219,7 @@ def test_execute_cli_once_native_model_effort_prompt_and_env(db, tmp_path, monke
         acc, rc, error = await manager._execute_cli_once(
             thread_id=thread['id'], assistant_msg_id=None, engine='agy', prompt_to_send='实现并复核',
             workspace_dir=str(tmp_path), model='gemini-4-neon', effort='high', permission_mode='delegate',
-            effective_exit='cloud_sg', resume_session_id=None, exit_ip='', progress=lambda: None,
+            effective_exit='direct', resume_session_id=None, exit_ip='', progress=lambda: None,
             default_subagent='agy', default_subagent_model='gemini-4-hydrogen',
             default_subagent_effort='high', default_subagent_account=main_account if sub_account == 'same' else other_account,
             agy_native_orchestrator=enabled)
@@ -269,7 +269,7 @@ def test_run_turn_task_passes_switch_to_resume_fallback(db, tmp_path, monkeypatc
     asyncio.run(manager._run_turn_task(
         thread_id=thread['id'], assistant_msg_id=int(assistant['id']), user_text='执行任务',
         prior_messages=[], plan=plan, engine='agy', model='gemini-4-neon', effort='high',
-        effective_exit='cloud_sg', permission_mode='delegate', workspace_dir=str(tmp_path),
+        effective_exit='direct', permission_mode='delegate', workspace_dir=str(tmp_path),
         default_subagent='agy', default_subagent_model='gemini-4-hydrogen',
         agy_native_orchestrator=False))
     assert len(calls) == 2
@@ -299,7 +299,7 @@ def test_bootstrap_exposes_native_orchestrator_and_timezone(db, monkeypatch):
     monkeypatch.setattr(router, 'list_exits_with_status', AsyncMock(return_value=[]))
     app = build_api_app(db, router, runner)
     with TestClient(app, client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'}) as client:
+                    headers={'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}) as client:
         data = client.get('/api/bootstrap').json()
         assert data['native_orchestrator'] == custom
         assert data['timezone'] == timezone_info
@@ -310,7 +310,7 @@ def test_bootstrap_exposes_native_orchestrator_and_timezone(db, monkeypatch):
 
 def test_ui_prefs_read_write_agy_native_orchestrator(db):
     with TestClient(make_app(db), client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': '100.64.0.0'}) as client:
+                    headers={'X-Real-IP': '100.127.255.255'}) as client:
         assert client.get('/api/ui-prefs').json()['ui_prefs'].get('agy_native_orchestrator', True) is True
         for value in (False, True):
             response = client.post('/api/ui-prefs', json={'agy_native_orchestrator': value})
@@ -331,7 +331,7 @@ def test_subagent_options_passes_agy_native_orchestrator(db, tmp_path, monkeypat
     monkeypatch.setattr(runner, 'enqueue_turn', enqueue)
     app = build_api_app(db, runner.exit_router, runner)
     with TestClient(app, client=('127.0.0.1', 3100),
-                    headers={'X-Real-IP': '100.64.0.0'}) as client:
+                    headers={'X-Real-IP': '100.127.255.255'}) as client:
         response = client.post(f'/api/threads/{thread["id"]}/send', json={
             'text': '测试开关透传', 'engine': 'agy', 'permission_mode': 'delegate',
             'agy_native_orchestrator': False, 'mode': 'queue'})

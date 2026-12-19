@@ -24,7 +24,7 @@ from modules.http_routes import build_api_app
 from modules.monitor_routes import MONITOR_RO_COOKIE
 
 # 与生产一致的回环地址与管理员节点头：绕过鉴权，专注验证业务接线。
-HEADERS = {'X-Real-IP': "100." + "64.0.9", 'X-TailAI-Admin-Node': '1'}
+HEADERS = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
 
 
 @pytest.fixture
@@ -172,80 +172,51 @@ def test_real_app_passes_optional_multi_account_reader(monkeypatch, tmp_path):
     assert inspect.iscoroutinefunction(reader)
     assert any(route.path == '/api/monitor/snapshot' for route in app.routes)
     variables = inspect.getclosurevars(reader)
-    for name in ('multi_account_quotas_cache', 'multi_account_bg_tasks',
-                 'account_quota_key', '_schedule_bg_multi_refresh'):
+    for name in ('account_quota_key', '_hydrate_multi_account_quota'):
         assert name in variables.nonlocals
     assert variables.globals['ea'] is http_routes.ea
-    scheduler = variables.nonlocals['_schedule_bg_multi_refresh']
-    assert 'fetch_account_quotas' in inspect.getclosurevars(scheduler).nonlocals
+    # 副屏多账号读取只走只读缓存，不再持有后台刷新调度器或探测入口。
+    assert '_schedule_bg_multi_refresh' not in variables.nonlocals
+    assert 'fetch_account_quotas' not in variables.nonlocals
+    hydrate = variables.nonlocals['_hydrate_multi_account_quota']
+    hydrate_vars = inspect.getclosurevars(hydrate).nonlocals
+    assert 'multi_account_quotas_cache' in hydrate_vars
+    assert 'persisted_multi_account_quotas' in hydrate_vars
 
 
 def test_monitor_reader_swr_and_cold_shield_are_readonly(monkeypatch, tmp_path):
     import asyncio
-    import anyio
 
     _, reader = _capture_monitor_wiring(monkeypatch, tmp_path)
-    cells = {name: cell for name, cell in zip(reader.__code__.co_freevars, reader.__closure__)}
-    scheduler = inspect.getclosurevars(reader).nonlocals['_schedule_bg_multi_refresh']
-    job_cells = {name: cell for name, cell in zip(scheduler.__code__.co_freevars, scheduler.__closure__)}
-    calls = []
+    hydrate = inspect.getclosurevars(reader).nonlocals['_hydrate_multi_account_quota']
+    cells = {name: cell for name, cell in zip(hydrate.__code__.co_freevars, hydrate.__closure__)}
     group = {'active': 'a', 'items': [{'id': 'a', 'name': '主号'}, {'id': 'b', 'name': '备号'}]}
     monkeypatch.setattr(http_routes.ea, 'accounts', lambda db, engine: group)
-    cells['control'].cell_contents = SimpleNamespace(draining=False)
-    cache, tasks = {}, {}
+    cache = {}
     cells['multi_account_quotas_cache'].cell_contents = cache
-    cells['multi_account_bg_tasks'].cell_contents = tasks
-    job_cells['quota_prefetch_tasks'].cell_contents = set()
+    cells['persisted_multi_account_quotas'].cell_contents = {}
+    calls = []
+
+    async def fake_inspect(engine, force=False, *, live_agy=False):
+        calls.append((engine, force, live_agy))
+        return [{'account_label': '不应被触发', 'logged_in': True}]
+
+    monkeypatch.setattr(
+        usage_core.QuotaInspector, 'inspect_engine_accounts', fake_inspect)
     key = ('workbuddy', (('a', '主号'), ('b', '备号')), 'a')
 
     async def run():
-        started = asyncio.Event()
-        release = asyncio.Event()
-
-        async def fake_inspect(engine, force=False, *, live_agy=False):
-            calls.append((engine, force, live_agy))
-            started.set()
-            await release.wait()
-            return [{'account_label': '主号', 'logged_in': True}]
-
-        # 保留真实 fetch_account_quotas，验证其优先级/版本守卫与缓存写入。
-        fetch_fn = inspect.getclosurevars(scheduler).nonlocals['fetch_account_quotas']
-        fetch_cells = {name: cell for name, cell in zip(fetch_fn.__code__.co_freevars, fetch_fn.__closure__)}
-        fetch_cells['quota_inspector'].cell_contents = SimpleNamespace(
-            inspect_engine_accounts=fake_inspect,
-        )
-        original_wait_for = asyncio.wait_for
-
-        async def short_wait_for(awaitable, timeout):
-            return await original_wait_for(awaitable, timeout=0.02)
-
-        monkeypatch.setattr(http_routes.asyncio, 'wait_for', short_wait_for)
-        assert await reader('workbuddy') == []  # 冷缓存超时
-        await started.wait()
-        assert key in tasks and not tasks[key].done()  # 后台任务未被取消
-        release.set()
-        await tasks[key]
-        assert cache[key][1] == [{'account_label': '主号', 'logged_in': True}]
-        monkeypatch.setattr(http_routes.asyncio, 'wait_for', original_wait_for)
-        fresh = await reader('workbuddy')
-        assert fresh == [{'account_label': '主号', 'logged_in': True}]
-        assert fresh is not cache[key][1]
-        assert len(calls) == 1
-
-        # 陈旧缓存立即返回旧列表，并仅调度一次普通后台刷新。
-        release.clear()
-        started.clear()
+        # 冷缓存只返回空列表，绝不探测上游或调度后台刷新。
+        assert await reader('workbuddy') == []
+        assert calls == []
+        # 命中内存缓存时即使陈旧也直接返回副本，同样不触发后台刷新。
         cache[key] = (time.monotonic() - 61, [{'account_label': '旧值'}])
         stale = await reader('workbuddy')
         assert stale == [{'account_label': '旧值'}]
-        await started.wait()
-        await reader('workbuddy')
-        assert len(calls) == 2
-        release.set()
-        await tasks[key]
-        assert calls == [('workbuddy', False, False), ('workbuddy', False, False)]
+        assert stale is not cache[key][1]
+        assert calls == []
 
-    anyio.run(run)
+    asyncio.run(run())
 
 
 def test_real_monitor_snapshot_uses_pool_cache_without_live_refresh(hub, monkeypatch):
@@ -271,6 +242,22 @@ def test_real_monitor_snapshot_uses_pool_cache_without_live_refresh(hub, monkeyp
              'credits_total': 1000, 'credits_capacity': 1000, 'windows': []},
         ]
 
+    # 预先落盘一份多账号配额快照，验证副屏从持久化池缓存读取且不触发实时探测。
+    hub.db.set_setting('multi_account_quotas_snapshot', {
+        'version': 1,
+        'entries': [{
+            'engine': 'workbuddy',
+            'items': [['a', '主号'], ['b', '备号']],
+            'active': 'a',
+            'ts': time.time(),
+            'cards': [
+                {'engine': 'workbuddy', 'account_label': '主号', 'is_active': True,
+                 'logged_in': True, 'credits_total': 60, 'credits_capacity': 1000, 'windows': []},
+                {'engine': 'workbuddy', 'account_label': '备号', 'is_active': False,
+                 'logged_in': True, 'credits_total': 1000, 'credits_capacity': 1000, 'windows': []},
+            ],
+        }],
+    })
     monkeypatch.setattr(http_routes.ea, 'accounts', accounts)
     monkeypatch.setattr(usage_core.QuotaInspector, 'get_all_quotas', get_all_quotas)
     monkeypatch.setattr(usage_core.QuotaInspector, 'inspect_engine_accounts', inspect_accounts)
@@ -280,7 +267,7 @@ def test_real_monitor_snapshot_uses_pool_cache_without_live_refresh(hub, monkeyp
     assert card['account_count'] == 2
     assert card['pool_remaining_pct'] == 53
     assert card['pool_summary'] == '活跃 主号 · 共剩 1,060 积分'
-    assert fetch_calls == [(False, False)]
+    assert fetch_calls == []
     planet = next(p for p in response.json()['orbit']['planets'] if p['engine'] == 'workbuddy')
     assert planet['quota_pct'] == 53 and planet['quota_level'] == 'ok'
     assert planet['account_count'] == 2 and planet['models'] == []

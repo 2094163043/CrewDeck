@@ -40,6 +40,9 @@ MIN_RATE_LIMIT_COOLDOWN_SEC = 15.0
 MAX_RATE_LIMIT_COOLDOWN_SEC = 120.0
 # 原生模型发现缓存的最大信任时长：超过 7 天且带时间戳时视为过期，按 fail-open 放行。
 _NATIVE_MODEL_CACHE_MAX_AGE_SEC = 7 * 86400.0
+# 可信模型计费目录扩展点：仅由服务端代码注册，绝不读取用户可编辑的模型列表/设置。
+# resolver(db=..., engine=..., account_id=..., model=...) 返回目录结构或模型元数据行。
+MODEL_BILLING_CATALOG_SOURCES: dict[str, Any] = {}
 
 # 硬性额度耗尽特征：配额/积分/余额/周限/5 小时额度等长期或周期性耗尽。
 HARD_EXHAUSTION_RE = re.compile(
@@ -787,11 +790,14 @@ def credit_candidate_rank(
     prefer_expiring: bool = True,
 ) -> tuple[Any, ...]:
     """通用候选排序键：可用优先，其次按最近到期、剩余额度与原始顺序。"""
+    status_key = verdict.get('status') != 'available'
+    if verdict.get('billing_mode') == 'free':
+        # 0x 限免模型不消耗积分，不看积分余量或到期时间，退化为状态键加原始顺序，交由并发均衡器分流。
+        return (status_key, idx)
     score = _safe_float(verdict.get('score'))
     score_key = -score if score is not None else 1.0
     remaining = _safe_float(verdict.get('credits_remaining'))
     remaining_key = -remaining if remaining is not None else 1.0
-    status_key = verdict.get('status') != 'available'
     if prefer_expiring and verdict.get('billing_mode') == 'credits':
         nearest = _safe_float(verdict.get('nearest_expire_at'))
         # 有未来到期批次的账号排前面；全部无到期时自动退化为分数/积分排序。
@@ -861,21 +867,79 @@ def _bucket_for_all(_model: str) -> str:
     return 'all'
 
 
-# 模型分组规则表：键为引擎 ID，值为分桶函数；未登记引擎明确返回 all。
-_MODEL_BUCKET_RULES = {
-    'agy': _bucket_for_agy,
-    'claude': _bucket_for_claude,
-    'workbuddy': _bucket_for_workbuddy,
-    'workbuddy_intl': _bucket_for_workbuddy,
+# 引擎冷却策略：模型桶、默认窗口与上游重置时间的信任边界均在此声明。
+# bucket_mode: model_group=AGY 双组，model_family=Claude 族，model=完整模型，account=全账号。
+_DEFAULT_ENGINE_COOLDOWN_POLICY: dict[str, Any] = {
+    'bucket_mode': 'account',
+    'default_cooldown_seconds': DEFAULT_COOLDOWN_SEC,
+    'default_rate_limit_cooldown_seconds': DEFAULT_RATE_LIMIT_COOLDOWN_SEC,
+    'min_rate_limit_cooldown_seconds': MIN_RATE_LIMIT_COOLDOWN_SEC,
+    'max_rate_limit_cooldown_seconds': MAX_RATE_LIMIT_COOLDOWN_SEC,
+    'max_cooldown_seconds': MAX_COOLDOWN_SEC,
+    'trust_upstream_reset': True,
+    'account_wide_bucket': 'all',
+    'account_wide_sites': (),
+    'account_wide_error_re': None,
+    'parse_account_wide_reset': False,
 }
+ENGINE_COOLDOWN_POLICIES: dict[str, dict[str, Any]] = {
+    'agy': {
+        **_DEFAULT_ENGINE_COOLDOWN_POLICY,
+        'bucket_mode': 'model_group',
+        # Google 账号二次核验影响该账号下全部模型。
+        'account_wide_error_re': _AGY_VERIFICATION_ERR_RE,
+    },
+    'claude': {
+        **_DEFAULT_ENGINE_COOLDOWN_POLICY,
+        'bucket_mode': 'model_family',
+    },
+    'workbuddy': {
+        **_DEFAULT_ENGINE_COOLDOWN_POLICY,
+        'bucket_mode': 'model',
+        # 国际站与积分/额度耗尽按全账号桶冷却，并沿用限额重置时间。
+        'account_wide_sites': ('International',),
+        'account_wide_error_re': _WORKBUDDY_ALL_CREDITS_RE,
+        'parse_account_wide_reset': True,
+    },
+    'workbuddy_intl': {
+        **_DEFAULT_ENGINE_COOLDOWN_POLICY,
+        'bucket_mode': 'model',
+        'account_wide_sites': ('International',),
+        'account_wide_error_re': _WORKBUDDY_ALL_CREDITS_RE,
+        'parse_account_wide_reset': True,
+    },
+}
+
+
+def get_engine_cooldown_policy(engine: str) -> dict[str, Any]:
+    """返回引擎冷却策略；未登记引擎使用保守的全账号默认策略。"""
+    return ENGINE_COOLDOWN_POLICIES.get(
+        str(engine or '').strip().lower(), _DEFAULT_ENGINE_COOLDOWN_POLICY,
+    )
 
 
 def model_bucket(engine: str, model: str = '') -> str:
     """把模型名归入配额窗口分组，用于匹配模型组窗口。"""
-    rule = _MODEL_BUCKET_RULES.get(str(engine or '').strip().lower(), _bucket_for_all)
-    bucket = rule(model)
+    policy = get_engine_cooldown_policy(engine)
+    bucket_mode = policy.get('bucket_mode')
+    if bucket_mode == 'model_group':
+        bucket = _bucket_for_agy(model)
+    elif bucket_mode == 'model_family':
+        bucket = _bucket_for_claude(model)
+    elif bucket_mode == 'model':
+        bucket = _bucket_for_workbuddy(model)
+    else:
+        bucket = policy.get('account_wide_bucket') or 'all'
     # 冷却键以 ':' 分段，分组名不得包含冒号，避免解析歧义。
     return str(bucket or 'all').replace(':', '_') or 'all'
+
+
+def _cooldown_bucket_candidates(engine: str, model: str = '') -> tuple[str, ...]:
+    """返回查询命中顺序：精确模型桶优先，其次是策略声明的全账号桶。"""
+    bucket = model_bucket(engine, model)
+    account_wide = str(get_engine_cooldown_policy(engine).get('account_wide_bucket') or 'all')
+    account_wide = account_wide.replace(':', '_') or 'all'
+    return tuple(dict.fromkeys((bucket, account_wide)))
 
 
 def strip_agy_verification_marker(content: str) -> tuple[str, bool]:
@@ -1223,7 +1287,7 @@ def _remove_entries(values: dict, engine: str, account_id: str,
     if not isinstance(entries, dict):
         return 0
     aliases = _alias_engines(engine)
-    target = model_bucket(engine, model or '') if model is not None else None
+    target = f'{model_bucket(engine, model or '')}' if model is not None else None
     removed = 0
     for key, entry in list(entries.items()):
         if not isinstance(entry, dict):
@@ -1269,51 +1333,71 @@ def mark_account_exhausted(
     kind: str = 'exhausted',
     cooldown_sec: float | None = None,
 ) -> dict[str, Any]:
-    """记录账号在某个模型桶上的冷却，默认冷却 5 分钟；rate_limit 使用短冷却。"""
+    """按引擎策略记录模型桶冷却；rate_limit 使用短冷却并夹取安全窗口。"""
     base = float(now) if now is not None else time.time()
     kind_value = 'rate_limit' if str(kind or '') == 'rate_limit' else 'exhausted'
+    policy = get_engine_cooldown_policy(engine)
+    reason_text = str(reason or '')
     bucket = model_bucket(engine, model)
+
+    # 站点级或错误特征级的全账号桶由策略声明，避免各引擎在写入路径分叉。
     wb_site = ''
     if is_workbuddy_engine(engine):
         try:
             wb_site = _workbuddy_native_site(db, account_id) or workbuddy_engine_site(engine)
         except Exception:
             wb_site = workbuddy_engine_site(engine)
-    # WorkBuddy 国际站额度耗尽/英文限额提示按全账号桶冷却，并沿用限额重置时间。
-    if is_workbuddy_engine(engine) and (
-        wb_site == 'International' or _WORKBUDDY_ALL_CREDITS_RE.search(str(reason or ''))
-    ):
-        bucket = 'all'
-        if reset_at is None:
-            reset_at = parse_reset_timestamp(str(reason or ''), now=base)
-    elif is_workbuddy_engine(engine) and _WORKBUDDY_ALL_CREDITS_RE.search(str(reason or '')):
-        bucket = 'all'
-    # AGY 的 Google 账号二次核验影响该账号下全部模型，统一冷却全账号桶。
-    if engine == 'agy' and _AGY_VERIFICATION_ERR_RE.search(str(reason or '')):
-        bucket = 'all'
-    key = f'{engine}:{account_id}:{bucket}'
-    until = _safe_float(reset_at)
+    account_wide_sites = policy.get('account_wide_sites') or ()
+    account_wide_error_re = policy.get('account_wide_error_re')
+    account_wide = bool(
+        (account_wide_sites and wb_site in account_wide_sites)
+        or (account_wide_error_re is not None and account_wide_error_re.search(reason_text))
+    )
+    if account_wide:
+        bucket = str(policy.get('account_wide_bucket') or 'all').replace(':', '_') or 'all'
+        if (reset_at is None and policy.get('parse_account_wide_reset')
+                and policy.get('trust_upstream_reset', True)):
+            reset_at = parse_reset_timestamp(reason_text, now=base)
+
+    trust_upstream_reset = bool(policy.get('trust_upstream_reset', True))
+    until = _safe_float(reset_at) if trust_upstream_reset else None
     if kind_value == 'rate_limit':
-        if until is None and cooldown_sec is None:
-            until = parse_reset_timestamp(str(reason or ''), now=base)
+        default_sec = _safe_float(policy.get('default_rate_limit_cooldown_seconds'))
+        if default_sec is None:
+            default_sec = DEFAULT_RATE_LIMIT_COOLDOWN_SEC
+        min_sec = _safe_float(policy.get('min_rate_limit_cooldown_seconds'))
+        if min_sec is None:
+            min_sec = MIN_RATE_LIMIT_COOLDOWN_SEC
+        max_sec = _safe_float(policy.get('max_rate_limit_cooldown_seconds'))
+        if max_sec is None:
+            max_sec = MAX_RATE_LIMIT_COOLDOWN_SEC
+        if until is None and cooldown_sec is None and trust_upstream_reset:
+            until = parse_reset_timestamp(reason_text, now=base)
         if cooldown_sec is not None:
             secs = _safe_float(cooldown_sec)
             if secs is not None:
-                secs = max(MIN_RATE_LIMIT_COOLDOWN_SEC, min(MAX_RATE_LIMIT_COOLDOWN_SEC, secs))
-                until = base + secs
+                until = base + max(min_sec, min(max_sec, secs))
         if until is None or until <= base:
-            until = base + DEFAULT_RATE_LIMIT_COOLDOWN_SEC
+            until = base + default_sec
         else:
-            until = max(base + MIN_RATE_LIMIT_COOLDOWN_SEC, min(base + MAX_RATE_LIMIT_COOLDOWN_SEC, until))
+            until = max(base + min_sec, min(base + max_sec, until))
     else:
+        default_sec = _safe_float(policy.get('default_cooldown_seconds'))
+        if default_sec is None:
+            default_sec = DEFAULT_COOLDOWN_SEC
+        max_sec = _safe_float(policy.get('max_cooldown_seconds'))
+        if max_sec is None:
+            max_sec = MAX_COOLDOWN_SEC
         if until is None or until <= base:
             if cooldown_sec is not None:
                 secs = _safe_float(cooldown_sec)
                 if secs is not None and secs > 0:
                     until = base + secs
         if until is None or until <= base:
-            until = base + DEFAULT_COOLDOWN_SEC
-        until = min(until, base + MAX_COOLDOWN_SEC)
+            until = base + default_sec
+        until = min(until, base + max_sec)
+
+    key = f'{engine}:{account_id}:{bucket}'
     identity = _current_identity_fp(db, engine, account_id)
     entry = {
         'engine': engine,
@@ -1322,7 +1406,7 @@ def mark_account_exhausted(
         'bucket': bucket,
         'until': until,
         'marked_at': base,
-        'reason': str(reason or '')[:300],
+        'reason': reason_text[:300],
         'kind': kind_value,
         'identity_fp': identity,
     }
@@ -1341,6 +1425,47 @@ def mark_account_exhausted(
         # db 模式顺手清除本进程历史内存残留，绝不写回或覆盖 DB。
         _MEM_EXHAUSTED.pop(key, None)
     return dict(entry)
+
+
+def record_cooldown_and_notify(
+    db,
+    engine: str,
+    account: str,
+    model: str = '',
+    *,
+    reset_at: float | None = None,
+    reason: str = '',
+    broadcaster=None,
+    now: float | None = None,
+    kind: str = 'exhausted',
+    cooldown_sec: float | None = None,
+    notify: bool = True,
+) -> dict[str, Any]:
+    """统一冷却落库入口；可选广播 usage_updated，广播失败绝不阻塞主流程。"""
+    entry = mark_account_exhausted(
+        db,
+        engine,
+        account,
+        model,
+        reset_at=reset_at,
+        reason=reason,
+        now=now,
+        kind=kind,
+        cooldown_sec=cooldown_sec,
+    )
+    if notify and callable(broadcaster):
+        payload = {
+            'type': 'usage_updated',
+            'engine': str(engine or ''),
+            'account': str(account or ''),
+            'model': str(model or ''),
+            'cooldowns_changed': True,
+        }
+        try:
+            broadcaster(payload)
+        except Exception:
+            pass
+    return entry
 
 
 def mark_account_rate_limited(
@@ -1378,16 +1503,15 @@ def get_account_cooldown(
     base = float(now) if now is not None else time.time()
     if db is not None:
         # 仅当前账号有活跃桶时才做轻量存在性/身份核对，避免普通查询产生额外读。
-        bucket = model_bucket(engine, model)
+        bucket_names = _cooldown_bucket_candidates(engine, model)
         if any(_entry_slot(key, entry) == (engine, account_id) and
                (_safe_float(entry.get('until')) or 0.0) > base and
-               str(entry.get('bucket') or '') in (bucket, 'all')
+               str(entry.get('bucket') or '') in bucket_names
                for key, entry in _load_persisted(db).items() if isinstance(entry, dict)):
             reconcile_account_cooldowns(db, engine=engine, account_id=account_id, active_only=True)
-    bucket = model_bucket(engine, model)
     entries = _merged_entries(db, base)
     candidates: list[dict[str, Any]] = []
-    for name in (bucket, 'all'):
+    for name in _cooldown_bucket_candidates(engine, model):
         entry = entries.get(f'{engine}:{account_id}:{name}')
         if entry is None:
             continue
@@ -1716,6 +1840,223 @@ def _workbuddy_bound(db, account_id: str) -> bool:
     """判断 WorkBuddy 账号是否存在网关渠道绑定。"""
     try:
         return bool((gb.bindings(db) or {}).get('workbuddy', {}).get(account_id))
+    except Exception:
+        return False
+
+
+def _billing_field_map(row: dict[str, Any]) -> dict[str, Any]:
+    """把元数据字段名归一为大小写/下划线无关的紧凑键。"""
+    return {
+        re.sub(r'[^a-z0-9]+', '', str(key or '').lower()): value
+        for key, value in row.items()
+    }
+
+
+def _billing_flag(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes', '是')
+    return False
+
+
+def _catalog_row_matches_model(row: dict[str, Any], model: str) -> bool:
+    fields = _billing_field_map(row)
+    target = _model_id_variants(model)
+    for key in ('id', 'model', 'modelid', 'name'):
+        value = fields.get(key)
+        if value is not None and target & _model_id_variants(value):
+            return True
+    return False
+
+
+def _find_catalog_model_row(catalog: Any, engine: str, model: str) -> dict[str, Any] | None:
+    """从可信目录的常见容器结构中查找模型元数据行。"""
+    if isinstance(catalog, list):
+        return next((row for row in catalog if isinstance(row, dict)
+                     and _catalog_row_matches_model(row, model)), None)
+    if not isinstance(catalog, dict) or not catalog:
+        return None
+
+    fields = _billing_field_map(catalog)
+    has_identity = any(key in fields for key in ('id', 'model', 'modelid', 'name'))
+    has_billing = any(key in fields for key in (
+        'billingmode', 'zerorate', 'rate', 'multiplier', 'credits', 'credit',
+        'creditsperrequest', 'creditperrequest', 'creditrate', 'discount', 'free',
+    ))
+    # resolver 可直接返回单行元数据；有 id 时必须与目标模型匹配。
+    if (has_billing and (not has_identity or _catalog_row_matches_model(catalog, model))
+            and not any(isinstance(value, (dict, list)) for value in catalog.values())):
+        return catalog
+
+    models = catalog.get('models')
+    if isinstance(models, dict):
+        engine_rows = models.get(engine)
+        if isinstance(engine_rows, (dict, list)):
+            return _find_catalog_model_row(engine_rows, engine, model)
+    if models is not None:
+        return _find_catalog_model_row(models, engine, model)
+
+    engine_rows = catalog.get(engine)
+    if isinstance(engine_rows, (dict, list)):
+        return _find_catalog_model_row(engine_rows, engine, model)
+
+    target = _model_id_variants(model)
+    for key, row in catalog.items():
+        if isinstance(row, dict) and target & _model_id_variants(key):
+            return row
+    return None
+
+
+def _billing_policy_from_row(
+    engine: str,
+    model: str,
+    row: dict[str, Any] | None,
+    *,
+    source: str,
+) -> dict[str, Any]:
+    """把可信模型元数据规范为统一计费策略；缺失信息一律按未知处理。"""
+    policy: dict[str, Any] = {
+        'engine': engine,
+        'model': model,
+        'billing_mode': 'unknown',
+        'zero_rate': False,
+        'rate': None,
+        'source': source,
+    }
+    if not isinstance(row, dict):
+        return policy
+    fields = _billing_field_map(row)
+    mode = str(fields.get('billingmode') or '').strip().lower().replace('-', '_').replace(' ', '_')
+    if mode in ('free', 'zero_rate') or _billing_flag(fields.get('zerorate')):
+        return {**policy, 'billing_mode': 'free', 'zero_rate': True, 'rate': 0.0}
+
+    # 复用 WorkBuddy 目录的倍率解析规则，统一支持 x0、0 credits、数值与 free 标记。
+    rate = workbuddy_models._rate_from_row(row)
+    if rate is not None:
+        zero_rate = abs(float(rate)) < 1e-9
+        return {
+            **policy,
+            'billing_mode': 'free' if zero_rate else 'credits',
+            'zero_rate': zero_rate,
+            'rate': float(rate),
+        }
+    return policy
+
+
+def _billing_policy_from_catalog(
+    engine: str,
+    model: str,
+    catalog: Any,
+    *,
+    source: str,
+) -> dict[str, Any]:
+    row = _find_catalog_model_row(catalog, engine, model)
+    return _billing_policy_from_row(engine, model, row, source=source)
+
+
+def register_model_billing_catalog_source(engine: str, resolver) -> None:
+    """注册服务端可信模型目录解析器；普通用户输入/设置不能进入该注册表。"""
+    if not callable(resolver):
+        raise TypeError('model billing catalog resolver must be callable')
+    MODEL_BILLING_CATALOG_SOURCES[str(engine or '').strip().lower()] = resolver
+
+
+def get_model_billing_policy(
+    engine: str,
+    model: str,
+    *,
+    db=None,
+    account_id: str = '',
+    catalog: Any = None,
+) -> dict[str, Any]:
+    """解析可信模型目录中的计费策略，默认接入 WorkBuddy 原生 0x 目录。
+
+    catalog 参数与注册表 resolver 都只能由服务端可信代码提供；本函数不会读取用户
+    可编辑的发现模型列表或设置。目录缺失、字段缺失或解析异常均返回 unknown/False。
+    """
+    engine_key = str(engine or '').strip().lower()
+    model_name = str(model or '').strip()
+    unknown = _billing_policy_from_row(engine_key, model_name, None, source='none')
+    if not model_name:
+        return unknown
+
+    if catalog is not None:
+        try:
+            return _billing_policy_from_catalog(
+                engine_key, model_name, catalog, source='provided',
+            )
+        except Exception:
+            return unknown
+
+    resolver = MODEL_BILLING_CATALOG_SOURCES.get(engine_key)
+    if callable(resolver):
+        try:
+            trusted_catalog = resolver(
+                db=db, engine=engine_key, account_id=str(account_id or ''), model=model_name,
+            )
+            return _billing_policy_from_catalog(
+                engine_key, model_name, trusted_catalog, source=f'registry:{engine_key}',
+            )
+        except Exception:
+            return unknown
+
+    if not is_workbuddy_engine(engine_key):
+        return unknown
+    account = str(account_id or '')
+    if not account or _workbuddy_bound(db, account):
+        return unknown
+    try:
+        target_home = Path(ea.home(engine_key, account, HOME_DIR))
+        binary = str(ENGINE_SPECS[engine_key]['binary'] or '')
+        site = _workbuddy_native_site(db, account) or workbuddy_engine_site(engine_key)
+        rate = workbuddy_models.model_rate(target_home, binary, model_name, site=site)
+        if rate is None:
+            return unknown
+        zero_rate = abs(float(rate)) < 1e-9
+        return {
+            **unknown,
+            'billing_mode': 'free' if zero_rate else 'credits',
+            'zero_rate': zero_rate,
+            'rate': float(rate),
+            'source': 'workbuddy-native',
+        }
+    except Exception:
+        return unknown
+
+
+def is_catalog_zero_rate_model(
+    engine: str,
+    model: str,
+    catalog: Any = None,
+    *,
+    db=None,
+    account_id: str = '',
+) -> bool:
+    """判断可信目录是否把模型显式标为 zero_rate/free 或 0 倍率。"""
+    if catalog is None:
+        return bool(get_model_billing_policy(
+            engine, model, db=db, account_id=account_id,
+        ).get('zero_rate'))
+    try:
+        return bool(_billing_policy_from_catalog(
+            str(engine or '').strip().lower(), str(model or '').strip(), catalog,
+            source='provided',
+        ).get('zero_rate'))
+    except Exception:
+        return False
+
+
+def is_zero_rate_model(db, engine: str, account_id: str, model: str = '', *, catalog: Any = None) -> bool:
+    """判断指定账号下的模型是否为可信目录中的 0x 限免模型。"""
+    try:
+        if is_workbuddy_engine(engine) and _workbuddy_bound(db, account_id):
+            return False
+        return is_catalog_zero_rate_model(
+            engine, model, catalog, db=db, account_id=account_id,
+        )
     except Exception:
         return False
 
@@ -2220,8 +2561,17 @@ def evaluate_account_quota(
 
     result = dict(unknown)
 
+    # 步骤 C 前置：可信目录中的 0x/zero_rate 模型免积分，跳过积分/窗口耗尽判定。
+    if is_zero_rate_model(db, engine, account_id, model):
+        result = {
+            'status': 'available',
+            'score': 100.0,
+            'billing_mode': 'free',
+            'reason': '0x 限免模型免积分',
+            'observed_at': None,
+        }
     # 步骤 C：积分、远端余额、额度窗口三条路径依次尝试。
-    if card_data is not None:
+    elif card_data is not None:
         credits = _evaluate_credits(card_data, now=base)
         if credits is not None:
             result = {**credits, 'observed_at': observed_at}
@@ -2628,6 +2978,10 @@ async def maybe_pre_switch_account(
         if activated.get('ui_prefs'):
             payload['ui_prefs'] = activated['ui_prefs']
         return payload
+
+    # 0x 限免模型免积分，绝不触发按到期积分的预切号；429 冷却等耗尽场景仍走上方故障转移。
+    if current_eval.get('billing_mode') == 'free' or is_zero_rate_model(db, engine, current_account, model):
+        return None
 
     # 方案 A：当前账号未耗尽时，若开启了优先消耗即将到期积分，则只读本地快照比较到期时间。
     # 该路径不发任何网络请求，避免阻塞发消息。

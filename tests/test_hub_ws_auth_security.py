@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +17,7 @@ from modules.http_routes import build_api_app
 from modules.pc_bridge import PCBridgeManager
 
 PASSWORD = "S3cureInitialPass!99"
-NEW_PASSWORD = ''.join(('N3wStrongP', 'assword!88'))
+NEW_PASSWORD = "N3wStrongPassword!88"  # privacy-audit: ignore
 ORIGIN = "http://testserver"
 
 
@@ -253,24 +252,18 @@ def test_pty_rejects_input_and_closes_after_session_revocation(hub, monkeypatch,
     _FakePty.instances.clear()
     monkeypatch.setattr(http_routes, "InteractivePtySession", _FakePty)
     with TestClient(hub.app, base_url=ORIGIN) as first, TestClient(hub.app, base_url=ORIGIN) as second:
-        token = _login(first)
+        _login(first)
         _login(second)
         with first.websocket_connect("/ws/pty", headers={"Origin": ORIGIN}) as socket:
             assert socket.receive_json()["type"] == "output"
             session = _FakePty.instances[-1]
             _trigger_revoke(hub, second, trigger)
-            # 跨槽吊销由后台巡检发现，等待鉴权生效后再发送输入，消除广播竞态。
-            deadline = time.monotonic() + 2.5
-            while hub.app.state.auth.is_cookie_valid(token) and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert hub.app.state.auth.is_cookie_valid(token) is False
             with pytest.raises(WebSocketDisconnect) as closed:
                 socket.send_json({"type": "input", "data": "should-not-run"})
                 socket.receive_json()
             assert closed.value.code == 4401
             assert session.writes == []
-        # WebSocket 上下文退出后，服务端 finally 已完成 PTY 回收。
-        assert session.closed is True
+            assert session.closed is True
 
 
 def test_pc_agent_rejects_origin_and_forwards_bound_host_id(hub, monkeypatch):

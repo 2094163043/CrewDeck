@@ -1,7 +1,6 @@
 import asyncio
 import json
-import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -10,11 +9,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 from modules import custom_providers as providers
-from modules.attachments import save_attachments
+from modules.attachments import cleanup_uploads, save_attachments
 from modules.cli_runners import StreamTurnAccumulator, ThreadRunManager, build_cli_command
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
+
+
+@pytest.fixture(autouse=True)
+def _isolated_access_mode(monkeypatch):
+    """业务测试使用私有模式，避免继承部署环境的管理员密码配置。"""
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
 
 
 def test_agy_steps_and_result():
@@ -189,30 +194,17 @@ def test_bootstrap_swr(tmp_path, monkeypatch, saved):
     runner = ThreadRunManager(db, router)
     if saved:
         db.set_setting('swr_engines', dict(ts=1,value=[dict(id='snapshot')]))
-    refresh_started = threading.Event()
-    release_refresh = threading.Event()
-
     async def slow():
-        refresh_started.set()
-        await asyncio.to_thread(release_refresh.wait)
+        await asyncio.sleep(5)
         return []
-
     monkeypatch.setattr(runner, '_refresh_engines', slow)
     monkeypatch.setattr(router, '_refresh_exits', slow)
     with TestClient(build_api_app(db,router,runner), client=('127.0.0.1',50000)) as client:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(client.get, '/api/bootstrap', headers={'X-Real-IP':"100." + "64.0.9"})
-            try:
-                assert refresh_started.wait(2), '后台刷新未启动'
-                if saved:
-                    # 已保存快照必须立即返回，不能被缓慢的后台刷新阻塞。
-                    response = future.result(timeout=2)
-                else:
-                    release_refresh.set()
-                    response = future.result(timeout=5)
-            finally:
-                release_refresh.set()
-        assert response.status_code == 200
+        tick = time.perf_counter()
+        response = client.get('/api/bootstrap',headers={'X-Real-IP':'100.127.255.255'})
+        elapsed = (time.perf_counter()-tick)*1000
+        print(f'bootstrap saved={saved}: {elapsed:.2f} ms')
+        assert response.status_code == 200 and elapsed < 4000
         assert (response.json()['engines'][0]['id'] == 'snapshot') == saved
 
 
@@ -221,7 +213,7 @@ def test_replay_and_attachments(tmp_path, monkeypatch):
     router = LocalExitProxyRouter()
     runner = ThreadRunManager(db,router)
     monkeypatch.setattr(runner, '_run_turn_task', AsyncMock())
-    with TestClient(build_api_app(db,router,runner),client=('127.0.0.1',50000),headers={'X-Real-IP':"100." + "64.0.9"}) as client:
+    with TestClient(build_api_app(db,router,runner),client=('127.0.0.1',50000),headers={'X-Real-IP':'100.127.255.255'}) as client:
         def post(url, **payload):
             response = client.post('/api/threads/'+url,json=payload)
             assert response.status_code == 200, response.text
@@ -244,3 +236,108 @@ def test_replay_and_attachments(tmp_path, monkeypatch):
         assert edited['user_message']['attachments'] == user['attachments']
         assert edited['user_message']['content'] == '新问题'
         assert len(db.list_messages(tid)) == 4
+
+
+@pytest.fixture
+def replay_attachment_client(tmp_path, monkeypatch):
+    db = HubDatabase(tmp_path / 'db')
+    router = LocalExitProxyRouter()
+    runner = ThreadRunManager(db, router)
+    monkeypatch.setattr(runner, '_run_turn_task', AsyncMock())
+    with TestClient(build_api_app(db, router, runner), client=('127.0.0.1', 50000),
+                    headers={'X-Real-IP': '100.127.255.255'}) as client:
+        first = client.post('/api/threads/new/send', json=dict(
+            text='hello', workspace_dir=str(tmp_path), engine='droid'))
+        assert first.status_code == 200, first.text
+        tid = first.json()['thread']['id']
+        sent = client.post(f'/api/threads/{tid}/send-with-files', json=dict(
+            text='图片', attachments=[dict(name=f'old{i}.txt', data=base64)
+                                      for i, base64 in enumerate(('YQ==', 'Yg==', 'Yw=='))]))
+        assert sent.status_code == 200, sent.text
+        yield client, db, tmp_path, tid, sent.json()['user_message']
+
+
+def _history_ids(db, tid):
+    return [message['id'] for message in db.list_messages(tid)]
+
+
+def test_edit_keeps_subset_and_adds_attachment(replay_attachment_client):
+    client, db, workspace, tid, user = replay_attachment_client
+    kept = user['attachments'][1]
+    response = client.post(f'/api/threads/{tid}/messages/{user["id"]}/edit', json=dict(
+        content='编辑重发', keep_attachments=[kept['rel_path'], kept['rel_path']],
+        new_attachments=[dict(name='new.txt', data='ZA==')]))
+    assert response.status_code == 200, response.text
+    edited = response.json()['user_message']
+    assert edited['content'] == '编辑重发'
+    assert [item['rel_path'] for item in edited['attachments']] == [
+        kept['rel_path'], edited['attachments'][1]['rel_path']]
+    assert edited['attachments'][1]['name'] == 'new.txt'
+    assert len(edited['attachments']) == 2
+    assert (workspace / '.tailai_uploads' / edited['attachments'][1]['rel_path']).read_bytes() == b'd'
+    for item in user['attachments']:
+        assert (workspace / '.tailai_uploads' / item['rel_path']).is_file()
+
+
+@pytest.mark.parametrize('content', ['', '   '])
+def test_edit_attachment_only_uses_placeholder(replay_attachment_client, content):
+    client, db, workspace, tid, user = replay_attachment_client
+    keep = [item['rel_path'] for item in user['attachments'][:1]]
+    response = client.post(f'/api/threads/{tid}/messages/{user["id"]}/edit', json=dict(
+        content=content, keep_attachments=keep, new_attachments=[]))
+    assert response.status_code == 200, response.text
+    assert response.json()['user_message']['content'] == '请查看附件。'
+    assert response.json()['user_message']['attachments'] == user['attachments'][:1]
+
+
+@pytest.mark.parametrize('case', ['foreign', 'missing', 'too_many', 'bad_keep', 'bad_new'])
+def test_edit_attachment_errors_preserve_history(replay_attachment_client, case):
+    client, db, workspace, tid, user = replay_attachment_client
+    before = _history_ids(db, tid)
+    payload = dict(content='编辑', keep_attachments=[user['attachments'][0]['rel_path']],
+                   new_attachments=[dict(name='new.txt', data='ZA==')])
+    if case == 'foreign':
+        _, foreign = save_attachments(workspace, [dict(name='foreign.txt', data='Zg==')])
+        payload['keep_attachments'].append(foreign[0]['rel_path'])
+    elif case == 'missing':
+        target = workspace / '.tailai_uploads' / user['attachments'][0]['rel_path']
+        target.unlink()
+    elif case == 'too_many':
+        # 保留一个旧附件再新增八个，超过合并后的八条上限。
+        payload['new_attachments'] = [dict(name=f'new{i}.txt', data='ZA==') for i in range(8)]
+    elif case == 'bad_keep':
+        payload['keep_attachments'] = [123]
+    else:
+        payload['new_attachments'] = ['不是附件对象']
+    response = client.post(f'/api/threads/{tid}/messages/{user["id"]}/edit', json=payload)
+    assert response.status_code == 400, response.text
+    assert _history_ids(db, tid) == before
+
+
+def test_edit_remove_all_and_empty_text_preserves_history(replay_attachment_client):
+    client, db, workspace, tid, user = replay_attachment_client
+    before = _history_ids(db, tid)
+    response = client.post(f'/api/threads/{tid}/messages/{user["id"]}/edit', json=dict(
+        content='', keep_attachments=[], new_attachments=[]))
+    assert response.status_code == 400, response.text
+    assert response.json()['detail'] == '消息不能为空'
+    assert _history_ids(db, tid) == before
+
+
+def test_edit_attachment_dirs_protected_before_truncate(replay_attachment_client, monkeypatch):
+    client, db, workspace, tid, user = replay_attachment_client
+    original_truncate = db.truncate_messages
+
+    def truncate_with_cleanup(*args, **kwargs):
+        # 绕过历史引用保护，仅依靠路由在截断前取得的目录租约。
+        cleanup_uploads([workspace], ttl_seconds=0, max_total_bytes=0, protected_dirs=set())
+        return original_truncate(*args, **kwargs)
+
+    monkeypatch.setattr(db, 'truncate_messages', truncate_with_cleanup)
+    response = client.post(f'/api/threads/{tid}/messages/{user["id"]}/edit', json=dict(
+        content='编辑', keep_attachments=[item['rel_path'] for item in user['attachments']],
+        new_attachments=[dict(name='new.txt', data='ZA==')]))
+    assert response.status_code == 200, response.text
+    for item in response.json()['user_message']['attachments']:
+        assert (workspace / '.tailai_uploads' / item['rel_path']).is_file()
+

@@ -18,7 +18,7 @@ import httpx
 from . import custom_providers, engine_accounts, gateway_bridge, inbox_core, usage_core
 from . import workbuddy_models as wb
 from . import cli_platform
-from .config import ENGINE_SPECS, HOME_DIR, get_env, is_workbuddy_engine, workbuddy_engine_site
+from .config import ENGINE_SPECS, HOME_DIR, is_workbuddy_engine, workbuddy_engine_site
 from .thread_history import visible_body
 
 _LEAD = re.compile(r'^(?:你好[呀啊]?|您好|麻烦你?|能不能|可不可以|可以帮我|请问|请你?|帮我|我想要?|我希望|我需要|最好(?:能)?|(?:现在)?你(?:先)?(?:仔细)?看一下|(?:然后|还有|以及|另外)|(?:could you|can you|please|i would like to)\b)[ ，,：:]*', re.I)
@@ -295,11 +295,11 @@ def get_local_title_models_map(db=None) -> dict[str, dict]:
     """返回按标识索引的本机标题模型；环境变量与数据库设置可扩展或覆盖默认值。"""
     models = {}
     for model_id, spec in _LOCAL_MODELS.items():
-        base = (get_env(spec['env']) or '').strip() or spec['default_url']
+        base = (os.environ.get(spec['env']) or '').strip() or spec['default_url']
         models[model_id] = dict(id=model_id, name=spec['name'], base_url=base,
                                 max_chars=_clamp_local_max_chars(spec['max_chars'], _LOCAL_DEFAULT_MAX_CHARS),
                                 disable_thinking=bool(spec['disable_thinking']))
-    raw_env = (get_env(_LOCAL_MODELS_ENV) or '').strip()
+    raw_env = (os.environ.get(_LOCAL_MODELS_ENV) or '').strip()
     if raw_env:
         try:
             _merge_local_models(models, json.loads(raw_env))
@@ -325,7 +325,7 @@ def _title_priority(db) -> list[str]:
     rows = _title_prefs(db).get('auto_title_priority')
     items = [row.strip() for row in rows if isinstance(row, str) and row.strip()] if isinstance(rows, list) else []
     if not items:
-        env_value = get_env('TAILAI_TITLE_PRIORITY_PROVIDERS') or ''
+        env_value = os.environ.get('TAILAI_TITLE_PRIORITY_PROVIDERS') or ''
         items = [row.strip() for row in env_value.split(',') if row.strip()]
     return items
 
@@ -545,7 +545,7 @@ def resolve_title_targets(
                     if key.casefold() in (row['id'].casefold(), row['name'].strip().casefold()):
                         return index
                 return len(prioritized)
-            if gateway_bridge.is_self_hosted_provider_url(str(row.get('base_url') or '')):
+            if row['name'].strip().casefold() == 'example' or urlsplit(row['base_url']).hostname == 'api.example.com':
                 return 0
             return 1 if row['id'] == custom_providers.OFFICIAL_ID else 2
         providers = sorted(custom_providers.list_custom_providers(db), key=priority)
@@ -720,7 +720,7 @@ async def _cli_title(db, exit_router, target, excerpt):
     engine = target['id']
     env, preexec = get_runner_user_env()
     for key in tuple(env):
-        if key.startswith(('TAILAI_', 'CREWDECK_')):
+        if key.startswith('TAILAI_'):
             env.pop(key)
     chosen_account = str(target.get('account') or '').strip() or engine_accounts.active(db, engine)
     with engine_accounts.bound(db, engine, chosen_account, fresh=True):

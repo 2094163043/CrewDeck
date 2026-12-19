@@ -2,6 +2,39 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## [v1.4.0] - 2026-12-19
+
+### Architecture convergence: single instance, dual modes
+
+- **Local / VPS dual runtime**: one codebase adapts automatically to a local desktop (`local` mode) or an always-on cloud server (`vps` mode). A single instance listens on port `18880`, with reverse proxy or Tailscale for remote access.
+- **Desktop packages start locally**: Windows `.exe`, macOS `.dmg`, and Linux `.AppImage` / `.deb` installers bundle the backend engine and start in `local` mode on double-click, while still allowing connection to a remote VPS.
+- **Single-instance operations**: Docker Compose and single-instance systemd units are the documented VPS routes; upgrades restart one instance and preserve active conversations through heartbeat leases.
+
+### Interface, themes & desktop feel
+
+- **Three built-in visual styles**: Default, cool-geek Linear, and warm Paper, with a custom accent color and a minimal top/bottom bar.
+- **Four-viewport anti-jitter experience**: desktop light/dark, iPad portrait/landscape, and mobile layouts keep controls visible and stable without overflow or clipping.
+- **3-step first-run onboarding**: local desktop first launch guides users through environment checks, engine binding, and local / remote mode selection.
+- **Cmd+K zero-latency command palette**: keyboard-first navigation and actions across the workbench.
+- **Local preview element annotation**: annotate elements directly on local previews and attach them to the conversation.
+- **LAN and Tailscale QR-code relay**: continue a session on mobile by scanning a QR code over the local network or Tailscale.
+
+### Permissions, quota governance & reliability
+
+- **ActionGate `managed_auto`**: Fail-Closed permission gate that automatically allows low-risk actions within the authorized scope and denies anything outside it pending explicit confirmation.
+- **AGY Google Workspace Team quota parsing**: parse AGY team quota windows and surface them in quota views.
+- **Dots 90% auto circuit breaker**: Dots automatically trips the breaker when quota usage reaches 90% to avoid continued consumption.
+- **Daily first-use model refresh per account**: each account refreshes its available model list automatically on its first use each day.
+- **Lease-safe single-instance lifecycle**: heartbeat-backed leases and graceful shutdown keep in-flight work intact; startup recovery only reaps orphaned or expired runs.
+
+### Remote observation, terminals & media
+
+- **VPS right-side Playwright live observer**: watch browser execution live from a right-side panel in VPS mode for remote QA.
+- **Persistent multi-tab hidden side terminal**: side terminal supports multiple tabs and keeps state when hidden across session switches.
+- **200 MiB video attachments**: upload and play video attachments up to 200 MiB in a single message.
+- **Multi-instance IM channels**: WeChat, Feishu, and Telegram remain independently configurable, with interactive questions answerable directly in chat.
+- **Six native clients**: Windows, macOS, Linux, Android, iOS, and HarmonyOS clients, plus Web/PWA, are synchronized to v1.4.0 and share the unified multi-server connection page.
+
 ## v1.3.0 (2026-12-17)
 
 ### Engine ecosystem & account control
@@ -21,7 +54,7 @@ All notable changes to **CrewDeck** and its six native clients are documented he
 
 ### IM, interaction & frontend
 
-- **IM multi-instance channels**: WeChat, Feishu, and Telegram support multiple independently paired instances with separate routing defaults, allowlists, runtime state, and shared cross-slot persistence.
+- **IM multi-instance channels**: WeChat, Feishu, and Telegram support multiple independently paired instances with separate routing defaults, allowlists, runtime state, and shared cross-process persistence.
 - **Interactive questions in chat**: main-thread and subagent questions are rendered for IM, pushed to the originating chat, and can be answered directly so the waiting run continues.
 - **Four-viewport UI polish**: desktop light/dark, iPad, and mobile layouts were checked for clipped controls, horizontal overflow, sheet truncation, and tap obstruction.
 - **Streaming debounce**: batched streaming updates reduce redundant rendering while preserving tool status, subagent cards, question state, and final content.
@@ -37,10 +70,10 @@ All notable changes to **CrewDeck** and its six native clients are documented he
 
 ### Deployment, reliability & privacy
 
-- **Blue-green draining**: the fixed router switches new work to the active slot while existing HTTP/WebSocket conversations remain sticky to the draining slot; draining responses can be retried against the active slot.
+- **Graceful release handoff**: during upgrades, new work goes to the active instance while existing HTTP/WebSocket conversations finish cleanly; retryable draining responses can be replayed against the active instance.
 - **Lease-safe recovery**: heartbeat-backed `active_run_leases` protect active runs; startup recovery only reaps orphaned or expired work and never bulk-interrupts running or streaming sessions.
-- **Cross-slot state refresh**: SQLite `data_version` polling refreshes the event stream after writes from the other slot.
-- **Loopback-only control plane**: `/internal/runtime-status`, `/internal/drain`, and `/__router__/*` require direct loopback access plus `ss --cgroup` socket ownership checks and must not be exposed by Caddy or Tailscale Serve.
+- **Cross-process state refresh**: SQLite `data_version` polling refreshes the event stream after writes from another process.
+- **Loopback-only control plane**: internal runtime status and drain endpoints require direct loopback access plus `ss --cgroup` socket ownership checks and must not be exposed by Caddy or Tailscale Serve.
 - **Brand and documentation dual recognition**: public documentation consistently uses CrewDeck while preserving documented TailAI compatibility identifiers and commands.
 - **Privacy and release hardening**: documentation, skills, client metadata, and release assets were audited for private domains, instance addresses, production paths, credentials, and internal exit identifiers; public examples use `/opt/crewdeck` or `~/CrewDeck`.
 
@@ -87,7 +120,7 @@ All notable changes to **CrewDeck** and its six native clients are documented he
 - **Six native clients + Web/PWA**: Windows, macOS, and Linux Tauri desktop apps; Android, iOS, and HarmonyOS native apps; plus installable Web/PWA. Desktop builds embed the backend engine, and mobile clients share the multi-server connect experience.
 - **Unified icon and connection assets**: `clients/scripts/build_icons.py` generates the M4 vector master and platform icons; `clients/scripts/sync_connect_assets.mjs` synchronizes the shared connection UI into Android, iOS, and HarmonyOS, with a CI consistency check.
 - **Hot-update compatibility retained**: existing installations keep `dev.tailai.client`, the Tauri update public key, `window.TailAINative`, and `tailai.servers.v1`. `bin/tailai-subagent` also keeps its name so existing scripts continue to work.
-- **Release integrity and rollback**: tagged builds publish platform packages, signed update metadata where applicable, `releases-manifest.json`, `latest.json`, and `SHA256SUMS.txt`. Desktop and Android are required jobs; iOS and HarmonyOS remain optional. Keep the previous package and data backup for client rollback; blue-green deployments provide status and non-destructive rollback instructions.
+- **Release integrity and rollback**: tagged builds publish platform packages, signed update metadata where applicable, `releases-manifest.json`, `latest.json`, and `SHA256SUMS.txt`. Desktop and Android are required jobs; iOS and HarmonyOS remain optional. Keep the previous package and a compatible data backup for client rollback.
 
 ### Crew orchestration & advisor gate
 
@@ -131,7 +164,7 @@ All notable changes to **CrewDeck** and its six native clients are documented he
 - **Interactive questions & streaming UI**: single/multi-select question cards, needs-confirmation markers, streaming motion, and live tool status across desktop, tablet, and mobile.
 - **Embedded desktop backend**: Windows, macOS, and Linux installers bundle the engine; first launch selects a local or remote workbench.
 - **Secure clients & updates**: shared connection flow, least-privilege Tauri configuration, signed desktop update metadata, and signed Android packages.
-- **Fail-Closed exits & blue-green releases**: direct, HTTP, and SOCKS5 exits fail explicitly; always-on deployments switch slots and drain active runs.
+- **Fail-Closed exits & single-instance releases**: direct, HTTP, and SOCKS5 exits fail explicitly; single-instance deployments upgrade with graceful shutdown and lease recovery.
 - **Local usage ledger**: tokens, cache hits, TTFT/TPS, context windows, quota snapshots, and equivalent API costs in local SQLite without third-party telemetry.
 - **IM control & multi-session workflows**: pair supported IM channels to launch, inspect, and stop work; compare up to six sessions side by side.
 - **Release infrastructure**: cross-platform launchers, multi-architecture GitHub Actions builds, manifests, checksums, and unified update metadata.

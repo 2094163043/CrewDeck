@@ -97,7 +97,7 @@ def test_authorize_workspace_compatibility_and_symlink(tmp_path):
     home_double_slash = "/" + str(config.HOME_DIR)
     data_mixed_separators = "/" + str(config.DATA_DIR).replace("/", "\\")
     for raw in (
-        "/", "/etc", "/proc", "/sys", "/tmp/..", "C:\\", "C:/Users/user/.ssh",
+        "/", "/etc", "/proc", "/sys", "/tmp/..", "C:\\", "C:/Users/me/.ssh",  # privacy-audit: ignore
         str(config.DATA_DIR), str(config.DATA_DIR / "child"), str(data_parent_escape),
         str(config.HOME_DIR), str(config.HOME_DIR / "project"),
         data_double_slash, data_double_slash + "/child",

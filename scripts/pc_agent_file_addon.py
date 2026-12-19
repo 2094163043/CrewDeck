@@ -245,7 +245,7 @@ def _collection_allowed_roots(allowed_roots):
             roots.append(allowed_roots)
         elif isinstance(allowed_roots, (list, tuple, set)):
             roots.extend(item for item in allowed_roots if isinstance(item, str))
-    env_value = os.environ.get('CREWDECK_ALLOWED_ROOTS') or os.environ.get('TAILAI_ALLOWED_ROOTS', '')
+    env_value = os.environ.get('TAILAI_ALLOWED_ROOTS', '')
     if env_value:
         roots.extend(item for item in env_value.split(os.pathsep) if item.strip())
     with _STATE_LOCK:

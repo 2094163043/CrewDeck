@@ -128,7 +128,8 @@
   // 只识别协议版本为 1 且属于六端之一的原生壳，网页垫片保持 inactive。
   function getNativeShell() {
     const empty = { active: false, platform: 'web', arch: 'unknown', protocolVersion: 0, version: 0, capabilities: {
-      updater: false, pcBridge: false, serverSwitcher: false, notify: false, themeSync: false
+      updater: false, pcBridge: false, serverSwitcher: false, notify: false, themeSync: false,
+      directoryPicker: false, localTools: false, keychain: false, tray: false
     } };
     try {
       if (typeof window === 'undefined' || !window || !window.TailAINative) return empty;
@@ -142,6 +143,8 @@
         ? bridge.version
         : String(bridge.appVersion || bridge.shellVersion || String(bridge.version || ''));
       const caps = bridge.capabilities && typeof bridge.capabilities === 'object' ? bridge.capabilities : {};
+      const desktopPlatform = ['windows', 'macos', 'linux'].includes(platform);
+      const localAllowed = desktopPlatform && isLoopbackHubHost();
       return {
         active: true,
         platform,
@@ -150,10 +153,15 @@
         version,
         capabilities: {
           updater: caps.updater === true,
-          pcBridge: caps.pcBridge === true && ['windows', 'macos', 'linux'].includes(platform),
+          pcBridge: caps.pcBridge === true && desktopPlatform,
           serverSwitcher: caps.serverSwitcher === true,
           notify: caps.notify === true,
-          themeSync: caps.themeSync === true
+          themeSync: caps.themeSync === true,
+          // 本机能力仅在桌面三平台且页面来自本机回环地址时生效，远程页面一律关闭。
+          directoryPicker: caps.directoryPicker === true && localAllowed,
+          localTools: caps.localTools === true && localAllowed,
+          keychain: caps.keychain === true && localAllowed,
+          tray: caps.tray === true
         }
       };
     } catch (_) {
@@ -198,14 +206,20 @@
     }
   }
 
-  // 页面主题变化时同步原生壳，浏览器或弱环境直接返回 false。
-  function syncThemeToNativeShell(theme) {
+  // 页面主题变化时同步原生壳，浏览器或弱环境直接返回 false；第二个参数为当前有效底色。
+  function syncThemeToNativeShell(theme, backgroundColor = '') {
     const shell = getNativeShell();
     if (!shell.active || !shell.capabilities.themeSync) return false;
     try {
       if (typeof window === 'undefined' || typeof window.TailAINative.setTheme !== 'function') return false;
       const nextTheme = theme === 'dark' ? 'dark' : 'light';
-      const result = window.TailAINative.setTheme(nextTheme, nextTheme === 'dark' ? '#0b0e14' : '#f6f7fa');
+      const backgrounds = {light: '#f6f7fa', dark: '#181818'};
+      let background = String(backgroundColor || '').trim().toLowerCase();
+      if (!/^#[0-9a-f]{6}$/.test(background) && typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+        background = String(getComputedStyle(document.documentElement).getPropertyValue('--bg') || '').trim().toLowerCase();
+      }
+      if (!/^#[0-9a-f]{6}$/.test(background)) background = backgrounds[nextTheme];
+      const result = window.TailAINative.setTheme(nextTheme, background);
       if (result && typeof result.catch === 'function') result.catch(() => {});
       return true;
     } catch (_) {
@@ -221,17 +235,251 @@
     if (!shell.active || !shell.capabilities.notify || !title) return false;
     try {
       if (typeof window === 'undefined' || typeof window.TailAINative.notify !== 'function') return false;
-      const result = window.TailAINative.notify({
+      const payload = {
         title: title.slice(0, 120),
         body: String(item.body || '').slice(0, 1000),
         scope: String(item.scope || 'default').slice(0, 120),
         id: String(item.id || title).slice(0, 160)
-      });
+      };
+      // 仅在调用方显式给出事件类型时透传，保持既有普通通知的载荷契约不变。
+      const kind = String(item.kind || '').trim();
+      if (kind) {
+        payload.kind = kind.slice(0, 80);
+        payload.event = kind.slice(0, 80);
+      }
+      const threadId = String(item.threadId || '').trim();
+      if (threadId) payload.threadId = threadId.slice(0, 160);
+      const result = window.TailAINative.notify(payload);
       if (result && typeof result.catch === 'function') result.catch(() => {});
       return true;
     } catch (_) {
       return false;
     }
+  }
+
+  // 工作事件防抖去重窗口：同一会话同一类事件在短时间内的重复推送只提醒一次。
+  const NATIVE_WORK_NOTIFY_DEBOUNCE_MS = 3000;
+  const nativeWorkNotifySeen = new Map();
+  const nativeWorkEventKinds = {
+    approval: { shellKind: 'action_gate', trayStatus: 'pending_approval', title: '待审批', body: '有一个操作等待你的审批，点击查看对应会话。' },
+    question: { shellKind: 'question', trayStatus: 'pending_approval', title: '待回答', body: '有一个问题等待你的回答，点击查看对应会话。' },
+    turn_done: { shellKind: 'long_task_done', trayStatus: 'idle', title: '长任务完成', body: '长任务已完成，点击查看结果。' }
+  };
+
+  function isNativeDesktopPlatform(shell) {
+    return Boolean(shell && shell.active === true && ['windows', 'macos', 'linux'].includes(shell.platform));
+  }
+
+  // 本地工具与钥匙串统一要求：桌面三平台 + 本机回环 + 壳能力白名单。
+  function canOpenNativeLocalTools() {
+    if (!isLoopbackHubHost()) return false;
+    const shell = getNativeShell();
+    if (!isNativeDesktopPlatform(shell) || !shell.capabilities.localTools) return false;
+    try {
+      return typeof window !== 'undefined' && Boolean(window.TailAINative)
+        && (typeof window.TailAINative.openInFileManager === 'function'
+          || typeof window.TailAINative.openInEditor === 'function');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 在系统文件管理器中打开工作区/Worktree；浏览器与远程环境安全降级为 unavailable。
+  async function openNativeFileManager(targetPath) {
+    if (!canOpenNativeLocalTools()) return { ok: false, error: 'unavailable' };
+    const path = String(targetPath == null ? '' : targetPath).trim();
+    if (!path) return { ok: false, error: 'invalid-path' };
+    try {
+      if (typeof window === 'undefined' || !window.TailAINative || typeof window.TailAINative.openInFileManager !== 'function') {
+        return { ok: false, error: 'unavailable' };
+      }
+      const result = await window.TailAINative.openInFileManager(path);
+      if (result && typeof result === 'object' && (result.ok === false || result.error)) {
+        return { ok: false, error: clientErrorMessage(result.error || result.message, 'failed') };
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: clientErrorMessage(error, 'failed') };
+    }
+  }
+
+  // 在本地编辑器（仅支持 VS Code / Cursor）中打开工作区或 Worktree。
+  async function openNativeEditor(targetPath, editor = 'vscode') {
+    const choice = String(editor == null ? 'vscode' : editor).trim().toLowerCase();
+    if (!['vscode', 'cursor'].includes(choice)) return { ok: false, error: 'unsupported-editor' };
+    if (!canOpenNativeLocalTools()) return { ok: false, error: 'unavailable' };
+    const path = String(targetPath == null ? '' : targetPath).trim();
+    if (!path) return { ok: false, error: 'invalid-path' };
+    try {
+      if (typeof window === 'undefined' || !window.TailAINative || typeof window.TailAINative.openInEditor !== 'function') {
+        return { ok: false, error: 'unavailable' };
+      }
+      const result = await window.TailAINative.openInEditor(path, choice);
+      if (result && typeof result === 'object' && (result.ok === false || result.error)) {
+        return { ok: false, error: clientErrorMessage(result.error || result.message, 'failed') };
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: clientErrorMessage(error, 'failed') };
+    }
+  }
+
+  // 系统钥匙串仅在具备完整 CRUD 桥接能力的桌面回环环境可用。
+  function canUseNativeKeychain() {
+    if (!isLoopbackHubHost()) return false;
+    const shell = getNativeShell();
+    if (!isNativeDesktopPlatform(shell) || !shell.capabilities.keychain) return false;
+    try {
+      return typeof window !== 'undefined' && Boolean(window.TailAINative)
+        && typeof window.TailAINative.keychainGet === 'function'
+        && typeof window.TailAINative.keychainSet === 'function'
+        && typeof window.TailAINative.keychainDelete === 'function';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 钥匙串读取失败或不可用时绝不回退到 localStorage 明文，直接返回 unavailable/error。
+  async function nativeKeychainGet(key) {
+    if (!canUseNativeKeychain()) return { ok: false, error: 'unavailable' };
+    const normalizedKey = String(key == null ? '' : key).trim();
+    if (!normalizedKey) return { ok: false, error: 'invalid-key' };
+    try {
+      const result = await window.TailAINative.keychainGet(normalizedKey);
+      if (result && typeof result === 'object') {
+        if (result.ok === false || result.error) {
+          return { ok: false, error: clientErrorMessage(result.error || result.message, 'failed') };
+        }
+        if (result.found === false || result.value == null) return { ok: true, value: null };
+        return { ok: true, value: String(result.value) };
+      }
+      if (typeof result === 'string') return { ok: true, value: result };
+      return { ok: true, value: null };
+    } catch (error) {
+      return { ok: false, error: clientErrorMessage(error, 'failed') };
+    }
+  }
+
+  async function nativeKeychainSet(key, value) {
+    if (!canUseNativeKeychain()) return { ok: false, error: 'unavailable' };
+    const normalizedKey = String(key == null ? '' : key).trim();
+    if (!normalizedKey) return { ok: false, error: 'invalid-key' };
+    try {
+      const result = await window.TailAINative.keychainSet(normalizedKey, String(value == null ? '' : value));
+      if (result && typeof result === 'object' && (result.ok === false || result.error)) {
+        return { ok: false, error: clientErrorMessage(result.error || result.message, 'failed') };
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: clientErrorMessage(error, 'failed') };
+    }
+  }
+
+  async function nativeKeychainDelete(key) {
+    if (!canUseNativeKeychain()) return { ok: false, error: 'unavailable' };
+    const normalizedKey = String(key == null ? '' : key).trim();
+    if (!normalizedKey) return { ok: false, error: 'invalid-key' };
+    try {
+      const result = await window.TailAINative.keychainDelete(normalizedKey);
+      if (result && typeof result === 'object' && (result.ok === false || result.error)) {
+        return { ok: false, error: clientErrorMessage(result.error || result.message, 'failed') };
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: clientErrorMessage(error, 'failed') };
+    }
+  }
+
+  // 同步系统托盘状态与待审批角标；仅托盘能力可用时生效。
+  function syncNativeTrayStatus(status, badgeCount = 0) {
+    const raw = String(status == null ? '' : status).trim().toLowerCase();
+    const normalized = raw === 'pending' || raw === 'pending-approval' || raw === 'approval' ? 'pending_approval' : raw;
+    if (!['idle', 'running', 'pending_approval'].includes(normalized)) return false;
+    const shell = getNativeShell();
+    if (!shell.active || !shell.capabilities.tray) return false;
+    try {
+      if (typeof window === 'undefined' || !window.TailAINative || typeof window.TailAINative.setTrayStatus !== 'function') return false;
+      const badge = Math.max(0, Math.floor(Number(badgeCount) || 0));
+      const result = window.TailAINative.setTrayStatus({ status: normalized, badgeCount: badge });
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 推送待审批 / 待回答 / 长任务完成三类工作事件：防抖去重后发系统通知并联动托盘状态。
+  function notifyNativeWorkEvent(event) {
+    const item = event && typeof event === 'object' ? event : {};
+    const kind = String(item.kind || '').trim().toLowerCase();
+    const preset = nativeWorkEventKinds[kind];
+    if (!preset) return false;
+    const shell = getNativeShell();
+    if (!shell.active) return false;
+    const canNotify = shell.capabilities.notify && typeof window !== 'undefined'
+      && window.TailAINative && typeof window.TailAINative.notify === 'function';
+    const canTray = shell.capabilities.tray && typeof window !== 'undefined'
+      && window.TailAINative && typeof window.TailAINative.setTrayStatus === 'function';
+    if (!canNotify && !canTray) return false;
+    const threadId = String(item.threadId || item.thread_id || '').trim();
+    const eventId = String(item.id || threadId || '').trim();
+    const title = String(item.title || preset.title).trim().slice(0, 120) || preset.title;
+    const body = String(item.body || preset.body).trim().slice(0, 1000) || preset.body;
+    const dedupeKey = [kind, threadId, eventId || title].join(':');
+    const now = Date.now();
+    const lastAt = nativeWorkNotifySeen.get(dedupeKey) || 0;
+    if (lastAt && now - lastAt < NATIVE_WORK_NOTIFY_DEBOUNCE_MS) return false;
+    nativeWorkNotifySeen.set(dedupeKey, now);
+    if (nativeWorkNotifySeen.size > 128) {
+      for (const [key, at] of nativeWorkNotifySeen) {
+        if (now - at >= NATIVE_WORK_NOTIFY_DEBOUNCE_MS) nativeWorkNotifySeen.delete(key);
+      }
+    }
+    const scope = String(item.scope || 'cloud').trim() === 'pc' ? 'pc' : 'cloud';
+    const notified = sendNativeShellNotify({
+      kind: preset.shellKind,
+      title,
+      body,
+      scope,
+      id: eventId || title,
+      threadId
+    });
+    const traySynced = syncNativeTrayStatus(preset.trayStatus, preset.trayStatus === 'pending_approval' ? 1 : 0);
+    return Boolean(notified || traySynced);
+  }
+
+  // 原生通知/托盘点击后拉起对应会话：优先走既有 __tailaiOpenTask，再回退全局会话切换函数。
+  function openNativeThreadTarget(payload) {
+    const item = payload && typeof payload === 'object' ? payload : {};
+    const data = item.payload && typeof item.payload === 'object' ? item.payload : item;
+    const threadId = String(data.threadId || data.thread_id || data.id || data.targetId || data.conversationId || '').trim();
+    if (!threadId) return false;
+    const scope = String(data.scope || '').trim() === 'pc' ? 'pc' : 'cloud';
+    try {
+      if (typeof window !== 'undefined' && window && typeof window.__tailaiOpenTask === 'function') {
+        window.__tailaiOpenTask(scope, threadId);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      if (typeof openTaskTarget === 'function') {
+        void openTaskTarget(scope, threadId);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      if (typeof window !== 'undefined' && window && typeof window.__tailaiOpenThread === 'function') {
+        window.__tailaiOpenThread(threadId, scope);
+        return true;
+      }
+    } catch (_) {}
+    // 最后兜底：仅更新当前激活会话标识，避免缺失挂载函数时抛错。
+    try {
+      const store = clientStore();
+      if (scope === 'pc') store.activePcSessionId = threadId;
+      else store.activeThreadId = threadId;
+    } catch (_) {}
+    return false;
   }
 
   function releasePlatformFor(shell) {
@@ -323,7 +571,7 @@
     const raw = String(value || '').trim();
     if (!raw) return '';
     try {
-      const url = new URL(raw, typeof window !== 'undefined' && window.location ? window.location.href : 'https://hub.example.com');
+      const url = new URL(raw, typeof window !== 'undefined' && window.location ? window.location.href : 'https://example.com');
       if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
       const https = url.protocol === 'https:';
       const loopback = url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(url.hostname);
@@ -443,7 +691,7 @@
     const legacy = String(update && update.version || '').trim().replace(/^v/i, '');
     try {
       return normalizeClientChannel(update && update.channel) === 'stable'
-        && (currentServerOrigin() === 'https://hub.example.com' || clientUpdateLoopbackOrigin())
+        && (currentServerOrigin() === 'https://example.com' || clientUpdateLoopbackOrigin())
         && legacy && typeof localStorage !== 'undefined' && localStorage.getItem(CLIENT_UPDATE_DISMISSED_KEY) === legacy;
     } catch (_) { return false; }
   }
@@ -781,9 +1029,29 @@
   }
 
   function handleNativeEvent(type, payload) {
-    const eventType = String(type || '').trim();
-    const item = payload && typeof payload === 'object' ? payload : {};
+    // 兼容对象式事件对象与既有 (type, payload) 双参数调用。
+    let rawType = type;
+    let rawPayload = payload;
+    if (type && typeof type === 'object' && payload === undefined) {
+      const evt = type;
+      rawType = evt.type || evt.event || evt.kind || '';
+      rawPayload = evt.payload && typeof evt.payload === 'object' ? evt.payload : evt;
+    }
+    const eventType = String(rawType || '').trim();
+    const item = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
     const store = clientStore();
+    // 系统通知或托盘提醒点击：拉起主窗后跳转到对应会话。
+    if (eventType === 'open-thread' || eventType === 'notification-click' || item.source === 'notification-click') {
+      openNativeThreadTarget(item);
+      return;
+    }
+    // 托盘菜单暂停通知状态变化：仅记录本地状态，不触发系统通知。
+    if (eventType === 'tray-pause-changed' || eventType === 'notifications-paused') {
+      const paused = item.paused === true || item.notificationsPaused === true || item.notifications_paused === true;
+      store.nativeTrayPaused = paused;
+      store.nativeNotificationsPaused = paused;
+      return;
+    }
     if (eventType === 'native-ready') {
       // 兼容 Android onPageFinished 才注入桥：晚注入时补齐主题与首次静默检查。
       void activateNativeShell();
@@ -2113,5 +2381,29 @@
     }
     await activateNativeShell();
   }
+
+  // 将阶段五原生桌面壳安全封装挂载到 window.TailAINativeBridge，供后续薄挂载调用。
+  function mountNativeBridgeExports() {
+    try {
+      if (typeof window === 'undefined' || !window) return;
+      const previous = window.TailAINativeBridge && typeof window.TailAINativeBridge === 'object'
+        ? window.TailAINativeBridge : {};
+      window.TailAINativeBridge = Object.assign(previous, {
+        canOpenNativeLocalTools,
+        openNativeFileManager,
+        openNativeEditor,
+        canUseNativeKeychain,
+        nativeKeychainGet,
+        nativeKeychainSet,
+        nativeKeychainDelete,
+        syncNativeTrayStatus,
+        notifyNativeWorkEvent,
+        handleNativeEvent
+      });
+    } catch (_) {}
+  }
+
+  // 脚本加载即挂载导出，浏览器环境无 window.TailAINative 时所有方法安全降级。
+  mountNativeBridgeExports();
 
   // 后续薄挂载通过作用域内函数名调用，不向 window 暴露额外业务入口。

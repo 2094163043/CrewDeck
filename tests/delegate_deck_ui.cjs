@@ -2,6 +2,11 @@
 const fs=require('node:fs'), http=require('node:http'), os=require('node:os'), path=require('node:path');
 const {spawn}=require('node:child_process');
 const root=path.resolve(__dirname,'../static');
+const srcDir=path.join(root,'src');
+const {FRONTEND_MODULES}=require('../scripts/build_app_js.mjs');
+// 与正式构建使用同一模块清单、包裹和拼接方式；仅不执行构建瘦身与产物发布。
+const frontendSource="(() => {\n  'use strict';\n"+FRONTEND_MODULES
+  .map(name=>fs.readFileSync(path.join(srcDir,name),'utf8')).join('')+'})();\n';
 async function* scenario(){
   const check=(ok,msg)=>{if(!ok)throw Error(msg);};
   async function until(test,label){
@@ -21,7 +26,7 @@ async function* scenario(){
     {id:'agy',name:'AGY',logged_in:true,installed:true},
     {id:'kimi',name:'Kimi',logged_in:true,installed:true},
     {id:'glm',name:'GLM',logged_in:true,installed:true},
-    {id:'custom_fb4a4a20',name:'Custom Gateway',logged_in:true,installed:true,is_custom:true},
+    {id:'custom_fb4a4a20',name:'example',logged_in:true,installed:true,is_custom:true},
     {id:'custom_openai_official',name:'OpenAI 官方 API',logged_in:true,installed:true,is_custom:true},
     {id:'workbuddy',name:'WorkBuddy',logged_in:true,installed:true},
     {id:'droid',name:'Droid',logged_in:true,installed:true},
@@ -55,6 +60,7 @@ async function* scenario(){
   state.subagentRuntimeLimits={subagent_step_timeout:[60,600],default_subagent_timeout:[180,1800],
     subagent_verify_rounds:[0,3],delegate_review_rounds:[1,3],delegate_direct_max_files:[0,3]};
   bindEvents();
+  initMotionCraft();
   // 读写执行默认态点击模式胶囊仅打开主浮层且不展示角色页签；主审子做态则直接打开执行子代理页签。
   const pop=$('modelPopover');$('modeChipBtn').click();
   check(!pop.hidden&&pop.dataset.popoverTab==='main'&&!pop.querySelector('.model-role-tabs'),'读写执行态不应展示子代理页签');
@@ -110,17 +116,16 @@ async function* scenario(){
     {id:'openclaw',name:'OpenClaw',logged_in:true,installed:true},
     {id:'muse',name:'Muse',logged_in:true,installed:true}];
   state.customProviders=[
-    {id:'custom_fb4a4a20',name:'Custom Gateway',has_key:true,models:['deepseek-v4.1-flash','kimi-k2.5'],default_model:'deepseek-v4.1-flash'},
+    {id:'custom_fb4a4a20',name:'example',has_key:true,models:['deepseek-v4.1-flash','kimi-k2.5'],default_model:'deepseek-v4.1-flash'},
     {id:'custom_openai_official',name:'OpenAI 官方 API',has_key:true,models:['gpt-5.4'],default_model:'gpt-5.4'},
     {id:'custom_nokey',name:'未配密钥渠道',has_key:false,models:[],default_model:''}];
   state.engineAccounts={codex:{active:'default',items:[
-    {id:'default',name:'默认账号'},{id:'acct_1',name:'Custom Gateway'},{id:'acct_2',name:'OpenAI 官方 API'}]}};
+    {id:'default',name:'默认账号'},{id:'acct_1',name:'example'},{id:'acct_2',name:'OpenAI 官方 API'}]}};
   state.gatewayBindings={codex:{acct_1:{provider_id:'custom_fb4a4a20'},acct_2:{provider_id:'custom_openai_official'}}};
   $('modeChipBtn').click();check(!pop.hidden&&pop.dataset.popoverTab==='subagent','模式浮层未打开子代理页签');
-  // 新契约：账号按钮排默认收起，先点状态条上的「锁定」展开，再断言账号按钮。
+  // 新契约：子代理页签默认直接外露账号按钮，不再要求先点状态条展开。
   await until(()=>pop.querySelector('[data-account-picker-toggle="subagent-account"]'),'账号状态条未渲染');
-  one(pop,'[data-account-picker-toggle="subagent-account"]').click();
-  await until(()=>pop.querySelector('[data-subagent-account="acct_1"]'),'Custom Gateway 子代理账号未显示');
+  await until(()=>pop.querySelector('[data-subagent-account="acct_1"]'),'example 子代理账号未显示');
   // 一体化浮层不再使用旧折叠容器，改为断言子代理配置区默认实际可见。
   const subagentContent=one(pop,'.mode-subagent-content');
   check(subagentContent.getClientRects().length>0&&getComputedStyle(subagentContent).display!=='none','子代理区默认不可见');
@@ -132,7 +137,7 @@ async function* scenario(){
   function checkRuntimeLayout(){
     const bounds=pop.getBoundingClientRect(),buttons=[];
     const rows=pop.querySelectorAll('.mode-runtime');
-    check([...rows].map(row=>one(row,'strong').textContent).join(',')==='单步超时,整单上限,验收复审,小单直做,主审打回,等锁超时,并行拆分','运行设置行顺序');
+    check([...rows].map(row=>one(row,'strong').textContent).join(',')==='单步超时,整单上限,验收复审,小单直做,主审打回,等锁超时,并行拆分,单账号并发上限','运行设置行顺序（含既有单账号并发上限）');
     for(const row of rows){
       const title=one(row,'strong'),group=one(row,'.mode-timeout-group');
       for(const el of [row,group]){
@@ -155,10 +160,38 @@ async function* scenario(){
         buttons.push(rect);
       }
     }
+    const parallelGroup=one(pop,'[data-mc-slider-key="subagent-delegate-parallel"]');
+    check([...parallelGroup.querySelectorAll('button')].map(el=>el.textContent).join(',')==='串行,2 路,4 路,6 路,8 路','并行拆分应为 1/2/4/6/8 五档');
+    check(!pop.textContent.includes('积极'),'并行拆分仍含积极字样');
+    const popScroll=pop.scrollTop,bodyScroll=pop.querySelector('.model-mode-body')?.scrollTop;
+    parallelGroup.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+    const groupRect=parallelGroup.getBoundingClientRect(),choiceRects=[...parallelGroup.querySelectorAll('button')].map(el=>el.getBoundingClientRect());
+    const topSpread=Math.max(...choiceRects.map(rect=>rect.top))-Math.min(...choiceRects.map(rect=>rect.top));
+    check(topSpread<=2,'并行拆分按钮折行 topSpread='+topSpread);
+    check(groupRect.height>=28&&groupRect.height<=40,'并行拆分按钮组高度异常 '+groupRect.height);
+    check(parallelGroup.scrollWidth<=parallelGroup.clientWidth,'并行拆分按钮组横向溢出');
+    check(document.documentElement.scrollWidth<=innerWidth,'页面横向溢出');
+    for(const button of parallelGroup.querySelectorAll('button')){
+      const rect=button.getBoundingClientRect();
+      check(document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===button,'并行拆分按钮中心未命中 '+button.textContent);
+    }
+    pop.scrollTop=popScroll;const modeBody=pop.querySelector('.model-mode-body');if(modeBody)modeBody.scrollTop=bodyScroll;
+  }
+  async function checkParallelSlider(value){
+    await until(()=>{
+      const group=one(pop,'[data-mc-slider-key="subagent-delegate-parallel"]'),active=one(group,`[data-delegate-parallel="${value}"][aria-pressed="true"]`);
+      const pill=group.querySelector('.mc-pill-slider');if(!pill)return false;
+      const hostRect=group.getBoundingClientRect(),activeRect=active.getBoundingClientRect();
+      const matrix=new DOMMatrixReadOnly(getComputedStyle(pill).transform);
+      return Math.abs(matrix.m41-(activeRect.left-hostRect.left+group.scrollLeft))<=1
+        &&Math.abs(matrix.m42-(activeRect.top-hostRect.top+group.scrollTop))<=1
+        &&Math.abs(parseFloat(pill.style.width)-activeRect.width)<=1
+        &&Math.abs(parseFloat(pill.style.height)-activeRect.height)<=1;
+    },'并行拆分滑块未对齐 '+value);
   }
   const waitKey='subagent_lock_wait_sec',parallelKey='delegate_max_parallel';
   const current=attr=>one(pop,`[data-${attr}][aria-pressed="true"]`);
-  for(const [attr,label,value] of [['step-timeout','3m','180'],['timeout','25m','1500'],['verify-rounds','2 轮','2'],['direct-files','2 文件','2'],['review-rounds','2 轮','2'],['lock-wait','3m','180'],['delegate-parallel','积极 4 路','4']]){
+  for(const [attr,label,value] of [['step-timeout','3m','180'],['timeout','25m','1500'],['verify-rounds','2 轮','2'],['direct-files','2 文件','2'],['review-rounds','2 轮','2'],['lock-wait','3m','180'],['delegate-parallel','4 路','4'],['account-concurrency','2 路','2']]){
     const button=current(attr);
     check(button.textContent===label && button.getAttribute('data-'+attr)===value && getComputedStyle(button).boxShadow!=='none','默认高亮 '+label);
   }
@@ -167,6 +200,15 @@ async function* scenario(){
     await until(()=>innerWidth===width && innerHeight===height,'视口尺寸错误');
     document.documentElement.dataset.theme=theme;
     if(width>640)check(pop.offsetWidth===428,'桌面或平板浮层宽度 '+pop.offsetWidth);
+    // 视口切换后等待真实滑块模块完成 ResizeObserver 重定位，避免把上一视口的胶囊尺寸误判为按钮溢出。
+    await until(()=>[...pop.querySelectorAll('.mode-timeout-group')].every(group=>{
+      const active=group.querySelector('[aria-pressed="true"]'),pill=group.querySelector('.mc-pill-slider');if(!active||!pill)return false;
+      const hostRect=group.getBoundingClientRect(),activeRect=active.getBoundingClientRect(),matrix=new DOMMatrixReadOnly(getComputedStyle(pill).transform);
+      return Math.abs(matrix.m41-(activeRect.left-hostRect.left+group.scrollLeft))<=1
+        &&Math.abs(matrix.m42-(activeRect.top-hostRect.top+group.scrollTop))<=1
+        &&Math.abs(parseFloat(pill.style.width)-activeRect.width)<=1
+        &&Math.abs(parseFloat(pill.style.height)-activeRect.height)<=1;
+    }),'视口切换后滑块未重定位');
     checkRuntimeLayout();
     if(width<=640){
       const ecoBox=one(pop,'.mode-eco-box');if(!ecoBox.open)one(ecoBox,'summary').click();
@@ -181,7 +223,8 @@ async function* scenario(){
       ['verify-rounds','subagent_verify_rounds',0],['verify-rounds','subagent_verify_rounds',2],
       ['direct-files','delegate_direct_max_files',3],['direct-files','delegate_direct_max_files',2],
       ['lock-wait',waitKey,60],['lock-wait',waitKey,300],['lock-wait',waitKey,180],
-      ['delegate-parallel',parallelKey,1],['delegate-parallel',parallelKey,2],['delegate-parallel',parallelKey,4]
+      ['delegate-parallel',parallelKey,1],['delegate-parallel',parallelKey,2],['delegate-parallel',parallelKey,4],
+      ['delegate-parallel',parallelKey,6],['delegate-parallel',parallelKey,8]
     ]){
       const button=one(pop,`[data-${attr}="${value}"]`);
       button.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
@@ -193,23 +236,24 @@ async function* scenario(){
       yield {x,y};
       await until(()=>prefs.length>count,'实点未提交 '+attr);
       check(trusted && prefs.length===count+1 && prefs[count][key]===value,'实点或偏好载荷错误 '+attr);
+      if(attr==='delegate-parallel')check(state.uiPrefs[parallelKey]===value,'并行拆分持久化状态错误 '+value);
       check(current(attr)===document.activeElement && current(attr).getAttribute('data-'+attr)===String(value),'选中状态或焦点丢失 '+attr);
+      if(attr==='delegate-parallel')await checkParallelSlider(value);
       check(pop.scrollTop===scroll,`点击后浮层滚位跳动 ${attr} ${viewport||''} pop=${scroll}->${pop.scrollTop} body=${pop.querySelector('.model-mode-body')?.scrollTop}`);
       checkRuntimeLayout();
     }
   }
   const npu=one(pop,'[data-subagent-account="acct_1"]');
-  check(npu.textContent.includes('Custom Gateway')&&!npu.textContent.includes('custom_fb4a4a20'),'Custom Gateway 显示裸 ID');
+  check(npu.textContent.includes('example')&&!npu.textContent.includes('custom_fb4a4a20'),'example 显示裸 ID');
   check(!pop.querySelector('[data-harness="pi"]'),'未登录引擎默认应折叠');
   check(!pop.querySelector('[data-harness^="custom_"]'),'出现独立渠道标签');
   check(one(pop,'footer').textContent.includes('未登录'),'隐藏文案未统计未登录引擎');
   noSpill('默认');
   npu.click();
-  // 锁号后按钮排按新契约自动收起，重新展开才能校验锁定态高亮。
+  // 锁号后按钮排保持外露，直接校验锁定态高亮。
   await until(()=>prefs.at(-1).subagent_account_locks?.codex==='acct_1','账号偏好未持久化');
-  one(pop,'[data-account-picker-toggle="subagent-account"]').click();
-  await until(()=>pop.querySelector('[data-subagent-account="acct_1"][aria-pressed="true"]'),'Custom Gateway 账号未切换');
-  check(one(pop,'.mode-models').textContent.includes('deepseek-v4.1-flash'),'Custom Gateway 模型列表未展示');
+  await until(()=>pop.querySelector('[data-subagent-account="acct_1"][aria-pressed="true"]'),'example 账号未切换');
+  check(one(pop,'.mode-models').textContent.includes('deepseek-v4.1-flash'),'example 模型列表未展示');
   check(state.engineAccounts.codex.active==='default','子代理切换影响了主账号');
   check(prefs.at(-1).default_subagent_account==='acct_1','锁定账号未同步默认子代理账号');
   check(prefs.at(-1).subagent_models.codex.account==='acct_1','每引擎账号偏好缺失');
@@ -230,8 +274,8 @@ async function* scenario(){
   ]){
     check(runStatus('error',{status:'error',error_text:errText})===expectedLabel,'失败分类标签错误 '+errText);
   }
-  const message={id:1,role:'assistant',engine:'codex',status:'done',content:'完成',subagent_runs:[run]};
-  state.messages=[message];const chat=$('chatStream');chat.innerHTML=renderCard(message,0);
+  const message={id:1,role:'assistant',engine:'codex',status:'done',content:'完成',thinking:'逐项核查',subagent_runs:[run]};
+  state.messages=[message];state.uiPrefs.thinking_display='expanded';const chat=$('chatStream');chat.innerHTML=renderCard(message,0);
   const card=one(chat,'.subagent-card'),tags=[...card.querySelectorAll('.run-tag')].map(el=>el.textContent);
   check(tags.includes('第 2 轮')&&tags.includes('只读审查'),'主对话卡片标签');card.click();
   const pane=$('subagentPane');await until(()=>!pane.hidden&&pane.querySelector('.subagent-file-card'),'未打开文件详情');
@@ -263,11 +307,13 @@ async function* scenario(){
   check(!file(changed).querySelector('[data-revert-ask],[data-revert-confirm],[data-revert-cancel]'),'回滚按钮残留');
   check(file(outside).open&&think().open,'回滚后丢失其他展开状态');check(!unexpected.length,'意外请求 '+unexpected.join(', '));
 }
-const script=fs.readFileSync(path.join(root,'app.js'),'utf8').replace('  init();',()=>`window.deckScenario=(${scenario.toString()})();`);
+const script=frontendSource.replace('  init();',()=>`window.deckScenario=(${scenario.toString()})();`);
 const page=fs.readFileSync(path.join(root,'index.html'),'utf8').replace('<head>','<head><script>window.onerror=message=>{window.deckError=String(message);};</script>');
 const server=http.createServer((req,res)=>{
   const url=req.url.split('?')[0];
   if(url==='/')res.writeHead(200,{'content-type':'text/html; charset=utf-8'}).end(page);
+  else if(url==='/api/auth/status')res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({unlocked:true,authenticated:true,auth_enabled:false}));
+  else if(url==='/api/bootstrap')res.writeHead(200,{'content-type':'application/json'}).end('{}');
   else if(url==='/static/app.js')res.writeHead(200,{'content-type':'application/javascript'}).end(script);
   else if(url==='/static/app.css')res.writeHead(200,{'content-type':'text/css'}).end(fs.readFileSync(path.join(root,'app.css')));
   else res.writeHead(404).end();
@@ -331,7 +377,7 @@ async function runBrowser(origin){
         for(const type of ['mousePressed','mouseReleased'])await dev('Input.dispatchMouseEvent',{type,...value,button:'left',clickCount:1});
       }
     }
-    console.log('Chromium 5/5 视口通过（1440×900、1024×768、820×1180、390×844、360×780） · 默认高亮、60 次实点载荷、数值输入与恢复默认、焦点、滚位和布局通过');
+    console.log('Chromium 5/5 视口通过（1440×900、1024×768、820×1180、390×844、360×780） · 8 行默认高亮、80 次实点载荷、并行 1/2/4/6/8 档滑块对齐与持久化、单行无溢出、数值输入与恢复默认、焦点、滚位和布局通过');
   }finally{
     browser.kill();browser.stdio[3].destroy();browser.stdio[4].destroy();
     await closed;clearTimeout(timer);

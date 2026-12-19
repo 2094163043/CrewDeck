@@ -1,6 +1,6 @@
-# Code Signing Policy
+# Code Signing Policy (v1.4.0)
 
-This policy applies to binary distributions of CrewDeck and its six native clients built and published from [`2094163043/CrewDeck`](https://github.com/2094163043/CrewDeck).
+This policy applies to binary distributions of CrewDeck v1.4.0 and its six native clients built and published from [`2094163043/CrewDeck`](https://github.com/2094163043/CrewDeck).
 
 ## Signing Status
 
@@ -21,7 +21,7 @@ All maintainers holding commit, review, or signing approval privileges enforce M
 - Official releases are built exclusively on GitHub-hosted CI runners from tagged commits in the public repository.
 - Release assets cover Windows, macOS, Linux, and Android by default; iOS (`.ipa`) and HarmonyOS (`.hap`) are optional and may be skipped. Always inspect the assets attached to the tag.
 - Release assets are accompanied by `SHA256SUMS.txt` checksums and, for desktop auto-updates, Tauri `minisign` `.sig` signatures verified before installation.
-- Keep the previous platform installer and a compatible data backup before upgrading. Native-client rollback means reinstalling the previous package and restoring its compatible data; self-hosted blue-green rollback uses `scripts/bluegreen_deploy.sh --rollback` for non-destructive instructions.
+- Keep the previous platform installer and a compatible data backup before upgrading. Native-client rollback means reinstalling the previous package and restoring its compatible data; self-hosted single-instance rollback means restoring the previous source release and the backed-up `data/` directory, then restarting the service.
 - Unsigned local developer builds are never uploaded as official release binaries.
 
 ## Privacy Policy

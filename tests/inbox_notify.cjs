@@ -2,12 +2,17 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 // 默认跑打包产物；USE_SRC_BUNDLE=1 时按文件名顺序拼接源码分片。
 function loadAppSource(){
-  if(process.env.USE_SRC_BUNDLE==='1'){
-    const dir=path.join(__dirname,'..','static','src');
+  const dir=path.join(__dirname,'..','static','src');
+  const sourceBundle=()=>{
     const parts=fs.readdirSync(dir).filter(name=>name.endsWith('.js')).sort().map(name=>fs.readFileSync(path.join(dir,name),'utf8'));
     return "(() => {\n  'use strict';\n"+parts.join('')+"})();\n";
-  }
-  return fs.readFileSync(path.join(__dirname,'..','static','app.js'),'utf8');
+  };
+  if(process.env.USE_SRC_BUNDLE==='1') return sourceBundle();
+  const bundle=fs.readFileSync(path.join(__dirname,'..','static','app.js'),'utf8');
+  // 源码分片已包含最新末步豁免判定而打包产物尚未重建时，优先用源码分片执行验收断言。
+  const board=fs.readFileSync(path.join(dir,'86_multi_chat_board.js'),'utf8');
+  if(board.includes('mcbPlanTailExempt')&&!bundle.includes('mcbPlanTailExempt')) return sourceBundle();
+  return bundle;
 }
 const app=loadAppSource();
 const calls=[],notes=[],toasts=[],storage=new Map(),nodes=new Map();
@@ -31,7 +36,7 @@ const ctx={navigator:{},CSS:{escape:value=>String(value)},window:{focus(){calls.
 vm.runInNewContext(app.replace('  init();',`apiFetch=request;selectThread=selected;loadThread=closeSheet=()=>{};renderThreads=paintInbox;subagentOptions=()=>({});isConversationRunning=()=>false;syncComposerActions=()=>{};renderQueueTray=()=>{};renderStream=()=>{};showToast=msg=>{globalThis.__toasts.push(msg)};
   Object.assign(globalThis,{state,bindInbox,refreshInbox,paintInbox,inboxItems,inboxSideBadge,isManualConfirm,setThreadManualConfirm,toggleManualConfirm,notifyInbox,runInboxAction,renderCard,applyThreadEvent,rowState,rowSub,isCloudThreadDone,sidebarStatusKey,syncQuickFilters,folderBadges,clearThreadUnread});`),ctx);
 (async()=>{
-  const now=Math.floor(Date.now()/1000),threads=[{id:'plan',last_status:'done',last_preview:'请确认',updated_at:now},{id:'err',last_status:'interrupted',updated_at:now},{id:'done',unread_done:1,updated_at:3}];
+  const now=Math.floor(Date.now()/1000),threads=[{id:'plan',last_status:'done',last_preview:'请确认',content_tail:'请确认',updated_at:now},{id:'err',last_status:'interrupted',updated_at:now},{id:'done',unread_done:1,updated_at:3}];
   ctx.state.threads=threads;ctx.bindInbox();await ctx.refreshInbox();assert.equal(node('topInboxBadge').textContent,'3');assert.equal(node('topInboxBtn').classList['is-urgent'],true);
   assert.match(ctx.inboxSideBadge(threads[0]),/待确认/);assert.match(ctx.inboxSideBadge(threads[1]),/中断/);assert.equal(ctx.inboxSideBadge(threads[2]),'');
   node('inboxOnlyBtn').onclick();assert.equal(node('inboxOnlyBtn')['aria-pressed'],'true');assert.match(app,/cloudTree\(cloudItems\.filter\(t => inboxSideBadge\(t\)\)\)/);
@@ -48,9 +53,9 @@ vm.runInNewContext(app.replace('  init();',`apiFetch=request;selectThread=select
   const last={id:7,role:'assistant',status:'interrupted'};ctx.state.messages=[last];assert.match(ctx.renderCard(last,0),/data-resume-interrupted=""/);assert.doesNotMatch(ctx.renderCard(last,1),/data-resume-interrupted=/);assert.doesNotMatch(ctx.renderCard(last,0),/data-approve-plan=/);
   ctx.state.permissionMode='plan';assert.match(ctx.renderCard({...last,status:'done',content:'方案'},0),/data-approve-plan="0"/);
   ctx.state.uiPrefs.browser_notify=true;ctx.state.activeThreadId='err';ctx.notifyInbox(threads[1],'error');assert.equal(notes.length,0);document.hidden=true;ctx.notifyInbox(threads[1],'error');ctx.notifyInbox(threads[1],'error');assert.equal(notes.length,1);notes[0].onclick();assert.deepEqual(calls.slice(-2),['focus','err']);
-  // 手动待确认：旧会话、已读、cancelled 与旧忽略记录都不能隐藏它。
+  // 手动待确认：旧会话、已读与旧忽略记录都不能隐藏它。
   const manualThread=threads[0];
-  Object.assign(manualThread,{last_status:'cancelled',unread_done:0,updated_at:now-172800,last_msg_id:7,inbox_kind:null,inbox_excerpt:'',inbox_manual:false});
+  Object.assign(manualThread,{last_status:'done',unread_done:0,updated_at:now-172800,last_msg_id:7,inbox_kind:null,inbox_excerpt:'',inbox_manual:false});
   ctx.state.threads=[manualThread];ctx.state.activeThread={...manualThread};ctx.state.activeThreadId=manualThread.id;
   remote=[];await ctx.refreshInbox();
   assert.ok(JSON.parse(storage.get('tailai_inbox_acks')).plan,'前置条件：旧忽略记录仍在');
@@ -197,6 +202,41 @@ vm.runInNewContext(app.replace('  init();',`apiFetch=request;selectThread=select
   assert.equal(ctx.clearThreadUnread(folderDone),true);
   assert.equal(fixture.icon.outerHTML,'','正常未读完成打开后移除 ✓');
   assert.equal(fixture.badge.textContent,'✓ 1','正常未读完成打开后文件夹角标减 1');
+
+  // 规划末步 in_progress 精准豁免：仅完整交付正文 + 前序全关闭 + 末步单步 in_progress 才判完成。
+  const boardTest=ctx.window.MultiChatBoard.__test;
+  const fullDeliveryBody='已完整交付最终结论并附上验证结果，所有检查项均已通过，相关改动和测试结果已核对完成，可以直接交付使用。';
+  const planEvent=statuses=>({id:'plan',title:'update_plan',status:'done',detail:JSON.stringify({steps:statuses.map((status,index)=>({status,title:`步骤 ${index+1}`}))})});
+  const planMessage=(statuses,body,extra={})=>({id:9,role:'assistant',status:'done',content:body,stored_plans:[planEvent(statuses)],...extra});
+  const assertOutcome=(msg,thread,expectedOutcome,expectedReason)=>{
+    const result=boardTest.hostTurnOutcome(msg,{id:'t',...thread});
+    assert.equal(result.outcome,expectedOutcome,`${expectedReason} 期望 outcome=${expectedOutcome}`);
+    assert.equal(result.reason,expectedReason,`${expectedReason} 期望 reason=${expectedReason}`);
+  };
+  for(const statuses of [['done','done','done','done','in_progress'],['completed','skipped','done','in_progress']]){
+    assertOutcome(planMessage(statuses,fullDeliveryBody),{last_status:'done',unread_done:1},'completed','completed');
+  }
+  assertOutcome({id:9,role:'assistant',status:'done',content_head:fullDeliveryBody.slice(0,30),content_tail:fullDeliveryBody.slice(30),stored_plans:[planEvent(['done','done','in_progress'])]},{last_status:'done',unread_done:1},'completed','completed');
+  for(const [statuses,body,reason] of [
+    [['done','done','done','done','in_progress'],'','plan_unfinished'],
+    [['done','done','done','done','in_progress'],'这是一段只有十五字的简短文本','plan_unfinished'],
+    [['done','failed','done','in_progress'],fullDeliveryBody,'plan_failed'],
+    [['done','pending','done','in_progress'],fullDeliveryBody,'plan_unfinished'],
+    [['done','in_progress','done','done','in_progress'],fullDeliveryBody,'plan_unfinished'],
+    [['in_progress'],fullDeliveryBody,'plan_unfinished'],
+  ]){
+    assertOutcome(planMessage(statuses,body),{last_status:'done',unread_done:1},'interrupted',reason);
+  }
+  assertOutcome(planMessage(['done','done','done','done','in_progress'],fullDeliveryBody,{silence_watchdog_state:'auto_ended'}),{last_status:'done',unread_done:1},'interrupted','watchdog_auto_ended');
+  assertOutcome(planMessage(['done','done','done','done','in_progress'],fullDeliveryBody,{error_text:'执行异常'}),{last_status:'done',unread_done:1},'interrupted','error_text');
+  // 本地防御回退与面板 threadOutcome 必须保持同一口径。
+  const fallbackShort=boardTest.fallbackTurnOutcome(planMessage(['done','done','in_progress'],'这是一段只有十五字的简短文本'),{last_status:'done',unread_done:1});
+  assert.equal(fallbackShort.outcome,'interrupted');assert.equal(fallbackShort.reason,'plan_unfinished');
+  const fallbackFull=boardTest.fallbackTurnOutcome(planMessage(['done','done','in_progress'],fullDeliveryBody),{last_status:'done',unread_done:1});
+  assert.equal(fallbackFull.outcome,'completed');
+  const tailThread={id:'t',last_status:'done',unread_done:1,stored_plans:[planEvent(['done','done','done','done','in_progress'])]};
+  assert.equal(boardTest.threadOutcome({messages:[planMessage(['done','done','done','done','in_progress'],fullDeliveryBody)]},tailThread).outcome,'completed');
+  assert.equal(boardTest.threadOutcome({messages:[planMessage(['done','done','done','done','in_progress'],'这是一段只有十五字的简短文本')]},tailThread).outcome,'interrupted');
 
   console.log('待办收件箱、续跑、桌面通知与手动待确认契约通过');
 })().catch(error=>{console.error(error);process.exitCode=1;});

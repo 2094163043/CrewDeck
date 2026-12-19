@@ -22,7 +22,7 @@ def test_registration_and_account_isolation(tmp_path, monkeypatch, engine, login
         home = accounts.ROOT / engine / account
         home.mkdir(parents=True)
         env = accounts.environment(dict(HOME=str(tmp_path), PI_CODING_AGENT_DIR='/old',
-            OPENCLAW_STATE_DIR='/old', OPENCLAW_CONFIG_PATH='/old/config', EXAMPLE_TOKEN=''.join(('旧', '账号'))), engine, account)
+            OPENCLAW_STATE_DIR='/old', OPENCLAW_CONFIG_PATH='/old/config', EXAMPLE_TOKEN='旧账号'), engine, account)  # privacy-audit: ignore
         assert env['HOME'] == str(home) and 'EXAMPLE_TOKEN' not in env
         if engine == 'pi':
             assert env['PI_CODING_AGENT_DIR'] == str(home / '.pi/agent')
@@ -176,7 +176,10 @@ def test_login(engine, allowed, denied):
 def test_quota_status_only(tmp_path, monkeypatch, engine, directory):
     inspector = QuotaInspector(None)
     monkeypatch.setattr(inspector, '_home', lambda _: tmp_path)
-    monkeypatch.setattr(inspector, '_engine_installed', lambda engine: True)
+    binary = tmp_path / f'{engine}-test-binary'
+    binary.write_text('#!/bin/sh\nexit 0\n')
+    binary.chmod(0o700)
+    monkeypatch.setitem(ENGINE_SPECS[engine], 'binary', str(binary))
     for expected in ('尚未检测到配置目录', '检测到配置目录，但尚未检测到有效登录凭据'):
         card = inspector._local_card(engine)
         assert card['engine'] == engine and expected in card['note']
@@ -246,14 +249,13 @@ def test_exact_commands(command):
 
 def test_harness_local_state(tmp_path, monkeypatch):
     monkeypatch.setattr(harness, 'HOME_DIR', tmp_path)
+    monkeypatch.setattr(accounts, 'HOME_DIR', tmp_path)
     monkeypatch.setattr(harness, 'DB_PATH', tmp_path / 'absent')
     for engine in ('pi', 'openclaw'):
-        binary = tmp_path / engine / 'bin' / engine
-        binary.parent.mkdir(parents=True)
-        binary.touch(mode=0o700)
+        binary = tmp_path / f'{engine}-test-binary'
+        binary.write_text('#!/bin/sh\nexit 0\n')
+        binary.chmod(0o700)
         monkeypatch.setitem(ENGINE_SPECS[engine], 'binary', str(binary))
-    monkeypatch.setattr(cli.cli_platform, 'refresh_engine_binaries', lambda *args, **kwargs: {})
-    monkeypatch.setattr(accounts, '_default_home', lambda engine: tmp_path)
     assert {'.node24', '.node24-global'} <= harness._SKIP_DIRS
     for alias in ('claw', 'open-claw'):
         assert harness.resolve_harness_spec(alias)[0] == 'openclaw'
@@ -317,12 +319,16 @@ def test_refresh_models(tmp_path, monkeypatch):
         rows = refresh()
         assert sorted(calls) == ['openclaw', 'pi']
         for engine, row in rows.items():
-            default, discovered = row['preset_models'][:2]
-            assert row['logged_in'] and default == ENGINE_SPECS[engine]['preset_models'][0]
-            assert discovered['id'] == CLAW_ROW['key']
+            preset_models = row['preset_models']
+            preset_ids = [model['id'] for model in preset_models]
+            default_id = ENGINE_SPECS[engine]['preset_models'][0]['id']
+            assert row['logged_in']
+            assert preset_ids[0] == default_id
+            assert CLAW_ROW['key'] in preset_ids[1:]
+            assert preset_ids.count(CLAW_ROW['key']) == 1
             key = f'{engine}_last_discovered_models'
-            stored = settings[accounts.scoped(key, account)]
-            assert stored == [{k: v for k, v in discovered.items() if k != 'efforts'}] and key not in settings
+            cached = settings[accounts.scoped(key, account)]
+            assert len(cached) == 1 and cached[0]['id'] == CLAW_ROW['key'] and key not in settings
             assert ('缓存' in row['auth_detail']) is not success
     for path in paths:
         path.unlink()

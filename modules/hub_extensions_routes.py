@@ -29,6 +29,12 @@ _HTML_RAW_HEADERS = {
     "X-Content-Type-Options": "nosniff",
 }
 
+# 原始 SVG 可能包含脚本或外部引用，必须使用禁止脚本和同源的严格沙箱。
+_SVG_RAW_HEADERS = {
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+    "X-Content-Type-Options": "nosniff",
+}
+
 
 def _wrap_errors(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """执行底层调用并将常见异常转换为中文 HTTPException。"""
@@ -279,7 +285,11 @@ def register_hub_extension_routes(
     @app.get("/api/skills")
     def list_skills(workspace_dir: str | None = Query(None)) -> dict[str, Any]:
         kwargs = _home_kwargs()
-        return {"skills": _wrap_errors(msh.list_skills, workspace_dir=workspace_dir, **kwargs)}
+        # 显式工作区先按插件白名单校验，未授权值不得进入技能扫描函数。
+        authorized_workspace = _plugin_workspace(workspace_dir)
+        return {"skills": _wrap_errors(
+            msh.list_skills, workspace_dir=authorized_workspace, **kwargs,
+        )}
 
     @app.get("/api/skills/targets")
     async def list_skill_targets() -> dict[str, Any]:
@@ -294,7 +304,12 @@ def register_hub_extension_routes(
         workspace_dir: str | None = Query(None),
     ) -> dict[str, Any]:
         kwargs = _home_kwargs()
-        detail = _wrap_errors(msh.get_skill_detail, slug, layer=layer, workspace_dir=workspace_dir, **kwargs)
+        # 列表与详情复用同一工作区授权，空值仍保持原有默认扫描行为。
+        authorized_workspace = _plugin_workspace(workspace_dir)
+        detail = _wrap_errors(
+            msh.get_skill_detail, slug, layer=layer,
+            workspace_dir=authorized_workspace, **kwargs,
+        )
         if not detail:
             raise HTTPException(status_code=404, detail=f"技能不存在：{slug}")
         return detail
@@ -490,7 +505,7 @@ def register_hub_extension_routes(
         w: int | None = Query(None),
         download: bool = Query(False),
     ) -> Response:
-        # 解析目标并按类型返回原始内容；HTML 强制加沙箱 CSP 头
+        # 解析目标并按类型返回原始内容；HTML 与 SVG 分别使用对应沙箱 CSP 头
         _ws, target, _norm = _wrap_errors(
             wp.resolve_preview_target, _ws_arg(workspace), path, _allowed(), require_exists=True,
         )
@@ -500,6 +515,9 @@ def register_hub_extension_routes(
         if kind == "html" or target.suffix.lower() in (".html", ".htm"):
             return FileResponse(target, media_type="text/html",
                                 headers={**_HTML_RAW_HEADERS, **download_headers})
+        # SVG 原图（含压缩变体）不走 HTML 的 allow-scripts，也不进入位图缩略图分支。
+        if target.suffix.lower() in (".svg", ".svgz"):
+            return FileResponse(target, headers={**_SVG_RAW_HEADERS, **download_headers})
         # 图片携带 w 时按需转码为 WebP，其余分支保持原有响应
         if kind == "image" and w is not None:
             serve_path, serve_mime, extra_headers = await run_in_threadpool(

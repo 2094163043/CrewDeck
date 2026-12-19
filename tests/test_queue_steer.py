@@ -21,6 +21,8 @@ def anyio_backend():
 
 @pytest.fixture
 async def hub(tmp_path, monkeypatch):
+    # HTTP 用例验证业务链路，不应继承运维进程的强制密码模式。
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
     ws = tmp_path / 'work'
     db = HubDatabase(tmp_path / 'db')
     tid = db.create_thread(workspace_dir=str(ws))['id']
@@ -40,7 +42,7 @@ async def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, '_execute_cli_once', execute)
     app = build_api_app(db, router, runner)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
-                                headers={'X-Real-IP': "100." + "64.0.9"}) as client:
+                                headers={'X-Real-IP': '100.127.255.255'}) as client:
         url = f'/api/threads/{tid}'
 
         async def post(path, **body):

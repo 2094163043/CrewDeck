@@ -8,11 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from modules import kimi_acp_server
+from modules import acp_runtime, kimi_acp_server
 from modules.cli_runners import StreamTurnAccumulator
 from modules.kimi_acp_server import (
     KimiAcpPool,
     close_kimi_pool,
+    prewarm_kimi_acp_turn,
     run_kimi_acp_turn,
     shutdown_kimi_acp_pool,
 )
@@ -136,6 +137,8 @@ for line in sys.stdin:
     elif method == 'session/prompt':
         text = p['prompt'][0]['text']
         head = text.splitlines()[0]
+        if active is not None:
+            reply(active, dict(stopReason='end_turn'))
         active = key
         if head == 'crash':
             sys.exit(9)
@@ -206,6 +209,86 @@ def kimi(tmp_path):
         return [item for item in records if pid is None or item.get('pid') == pid]
 
     return run, trace, procs
+
+
+def test_kimi_pool_adapter_registered():
+    spec = acp_runtime.get_pool_adapter('kimi-acp')
+    assert isinstance(spec, acp_runtime.PoolAdapterSpec)
+    assert acp_runtime.POOL_ADAPTERS['kimi-acp'] is spec
+    assert spec.adapter_id == 'kimi-acp'
+    assert spec.engines == ('kimi',)
+    assert spec.run_fn is run_kimi_acp_turn
+    assert spec.prewarm_fn is prewarm_kimi_acp_turn
+    assert spec.close_fn is close_kimi_pool
+    assert spec.supports_pool is True
+
+
+@async_test
+async def test_prewarm_uses_shared_coordinator_and_reuses_run_process(kimi, tmp_path, monkeypatch):
+    run, trace, procs = kimi
+    await close_kimi_pool()
+    binary = tmp_path / 'kimi'
+    env = {'HOME': str(tmp_path), 'KIMI_TRACE': str(tmp_path / 'kimi-trace')}
+    calls = []
+    shared_prewarm = kimi_acp_server.prewarm_with_spec
+
+    async def tracked_prewarm(**kwargs):
+        calls.append(kwargs)
+        return await shared_prewarm(**kwargs)
+
+    monkeypatch.setattr(kimi_acp_server, 'prewarm_with_spec', tracked_prewarm)
+    try:
+        first = await prewarm_kimi_acp_turn(
+            binary=str(binary), env=env, preexec=None, workspace=str(tmp_path))
+        assert first == {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        assert len(calls) == 1
+        assert calls[0]['pool'] is kimi_acp_server._POOL
+        assert calls[0]['key'] == kimi_acp_server._pool_key(
+            str(binary), str(tmp_path), 'auto', '', env, None)
+        assert callable(calls[0]['spawn_and_init_fn'])
+        conn, = list(kimi_acp_server._POOL.entries)
+        prewarmed_proc = conn.proc
+
+        again = await prewarm_kimi_acp_turn(
+            binary=str(binary), env=env, preexec=None, workspace=str(tmp_path))
+        assert again == {'ok': True, 'prewarmed': False, 'reason': 'already_warm'}
+        assert len(calls) == 2
+
+        acc, rc, error = await run()
+        assert rc == 0, error
+        assert procs == [prewarmed_proc]
+        assert len([row for row in trace() if row.get('pid') == prewarmed_proc.pid
+                    and row.get('method') == 'initialize']) == 1
+    finally:
+        await close_kimi_pool()
+
+
+@pytest.mark.parametrize('params,expected', [
+    ({'toolCall': {'name': 'Read', 'title': '读取文件'}}, True),
+    ({'tool_call': {'tool_name': 'read_file', 'title': '查看目录'}}, True),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'git status --short'}}}, True),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': "sed -n 'p' README.md"}}}, True),
+    ({'toolCall': {'name': '未知工具', 'title': '看起来只读'}}, False),
+    ({'toolCall': {'name': 'Read', 'rawInput': {'command': 'rm -rf build'}}}, False),
+    ({'toolCall': {'name': 'overwrite_read_file', 'title': '读取文件'}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'git reset --hard'}}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'git diff --output=/tmp/patch'}}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'find . -delete'}}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'find . -fprint /tmp/files'}}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': "sed -i 's/a/b/' README.md"}}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'cat README.md | sort'}}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'cat README.md > COPY'}}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'cat *.md'}}}, False),
+    ({'toolCall': {'name': 'execute', 'rawInput': {'command': 'unknown-command'}}}, False),
+])
+def test_readonly_permission_wrappers_enforce_shared_default_deny(params, expected):
+    assert kimi_acp_server._is_readonly_permission_request(params) is expected
+    selected = kimi_acp_server._select_permission_option(
+        {**params, 'options': [
+            {'optionId': 'allow-once', 'kind': 'allow_once'},
+            {'optionId': 'reject-once', 'kind': 'reject_once'},
+        ]}, 'plan')
+    assert selected == ('allow-once' if expected else 'reject-once')
 
 
 @async_test
@@ -386,6 +469,31 @@ async def test_crash_cleanup_and_rebuild_leave_no_process(kimi):
     finally:
         await close_kimi_pool()
     assert all(proc.returncode is not None for proc in procs)
+
+
+@async_test
+async def test_production_turn_control_steer_sends_second_prompt(kimi):
+    run, trace, _ = kimi
+    control = TurnControl('turn', 'kimi-acp', lambda _: None)
+    dispatched = asyncio.Event()
+    task = asyncio.create_task(run(
+        'hold', control=control, reuse=False,
+        progress=lambda acc: dispatched.set() if acc.agy_context_snapshot else None))
+    try:
+        await asyncio.wait_for(dispatched.wait(), 5)
+        control.submit('steer-1', 'steer-1', [])
+        acc, rc, error = await task
+        assert rc == 0, error
+        assert control.items['steer-1']['status'] == 'accepted'
+        prompts = [row['params']['prompt'][0]['text'] for row in trace()
+                   if row.get('params', {}).get('prompt')]
+        assert prompts == ['hold', 'steer-1']
+        assert '最终正文' in acc.content
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await close_kimi_pool()
 
 
 @async_test

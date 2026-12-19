@@ -33,6 +33,7 @@ class _OffsetTime:
 def hub(monkeypatch, tmp_path):
     monkeypatch.setattr(ea, "ROOT", tmp_path / "accounts")
     db = HubDatabase(tmp_path / "db")
+    ea.change(db, "agy", name="第一号")
     other = ea.change(db, "agy", name="第二号")["items"][-1]["id"]
     ea.change(db, "agy", activate=other)
     router = LocalExitProxyRouter()
@@ -61,7 +62,7 @@ def _agy_cards(db: HubDatabase) -> list[dict]:
 
 
 def test_summary_stale_cache_returns_without_blocking_and_single_flight(hub, monkeypatch):
-    """缓存超过 60 秒后汇总请求立即返回旧快照，且只触发一次单飞后台刷新。"""
+    """缓存超过 60 秒后汇总请求立即返回旧快照，且读缓存不再触发任何后台刷新。"""
     app, db, fake_time = hub
     cards = _agy_cards(db)
     calls: list[dict] = []
@@ -83,24 +84,20 @@ def test_summary_stale_cache_returns_without_blocking_and_single_flight(hub, mon
             warm = (await client.get("/api/engine-accounts/agy/quotas")).raise_for_status().json()
             assert len(calls) == 1
 
-            # 把 http_routes 视角的单调时钟推后 61 秒，令缓存落入“过期但可用”的 SWR 区间。
+            # 把 http_routes 视角的单调时钟推后 61 秒，旧缓存仍立即可用但不再自动刷新。
             fake_time.offset = 61.0
             state["block"] = True
             first = await asyncio.wait_for(client.get("/api/usage/summary?force_quota=false"), 2)
             body = first.raise_for_status().json()["quotas"][0]
-            # 后台刷新仍阻塞在远端探测时，汇总已返回旧快照。
             assert body["accounts_quotas"] == warm["accounts"]
+            assert len(calls) == 1
+            assert not started.is_set()
 
-            await asyncio.wait_for(started.wait(), 2)
-            assert [call.get("force") for call in calls] == [False, False]
-
-            # 第二次请求仍处于同一笔后台刷新窗口内，单飞防重不再新增探测。
+            # 再次读取仍命中同一缓存，不新增上游探测，也不阻塞事件循环。
             second = await asyncio.wait_for(client.get("/api/usage/summary?force_quota=false"), 2)
             assert second.raise_for_status().json()["quotas"][0]["accounts_quotas"] == warm["accounts"]
-            assert len(calls) == 2
-
-            release.set()
-            await asyncio.sleep(0)
+            assert len(calls) == 1
+            assert not started.is_set()
         await app.state.stop_quota_prefetch()
 
     asyncio.run(run())

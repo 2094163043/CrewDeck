@@ -290,6 +290,7 @@ function bootstrap(options = {}) {
   const calls = [];
   const toasts = [];
   const jumps = [];
+  const iconFeedbackCalls = [];
   let seq = 0;
 
   const messagesFor = options.messagesFor || ((id) => [
@@ -338,6 +339,28 @@ function bootstrap(options = {}) {
   if (options.extractInlineThink) sandbox.extractInlineThink = options.extractInlineThink;
   if (options.streamProjection) sandbox.TailAIStreamProjection = options.streamProjection;
   if (options.streamParts) sandbox.streamParts = options.streamParts;
+  sandbox.IconButtonFeedback = options.iconButtonFeedback || {
+    setBusy(btn, opts = {}) {
+      iconFeedbackCalls.push({ action: 'setBusy', btn, options: opts });
+      btn.classList.remove('is-refresh-done', 'is-refresh-restoring', 'is-feedback-error');
+      btn.classList.add('is-busy', 'is-spinning');
+    },
+    setDone(btn, opts = {}) {
+      iconFeedbackCalls.push({ action: 'setDone', btn, options: opts });
+      btn.classList.remove('is-busy', 'is-spinning');
+      btn.classList.add('is-refresh-done');
+    },
+    setError(btn, opts = {}) {
+      iconFeedbackCalls.push({ action: 'setError', btn, options: opts });
+      btn.classList.remove('is-busy', 'is-spinning', 'is-refresh-done');
+      btn.classList.add('is-feedback-error');
+    },
+    restore(btn, opts = {}) {
+      iconFeedbackCalls.push({ action: 'restore', btn, options: opts });
+      btn.classList.remove('is-busy', 'is-spinning', 'is-refresh-done', 'is-feedback-error');
+      btn.classList.toggle('is-refresh-restoring', opts.restoring !== false);
+    }
+  };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
@@ -365,7 +388,7 @@ function bootstrap(options = {}) {
   };
 
   return {
-    MB, sandbox, doc, storage, calls, toasts, jumps,
+    MB, sandbox, doc, storage, calls, toasts, jumps, iconFeedbackCalls,
     boardEl, grid, gridChildren, ghostSlots, emptyStates, countText, badge,
     cards, cardOf, inputOf, sendCount, stopCount, getCount, sendBody
   };
@@ -701,27 +724,56 @@ async function main() {
     eq(MB.getState().threadIds.length, 4, '四路会话全部保留');
   }
 
-  // 13. 思考块：renderMarkdown 渲染 + 流式展开 / 正文出现后折叠
+  // 13. 思考块：renderMarkdown 渲染 + 运行中始终展开、整轮结束收起、用户手动收起优先
   {
+    const t1Messages = [{ role: 'assistant', content: '', reasoning: '边想边说', status: 'streaming' }];
+    const t2Messages = [{ role: 'assistant', content: '结论如下', reasoning: '先推理', status: 'streaming' }];
     const { MB, cardOf } = bootstrap({
-      messagesFor: (id) => (id === 't1'
-        ? [{ role: 'assistant', content: '', reasoning: '边想边说', status: 'streaming' }]
-        : [{ role: 'assistant', content: '结论如下', reasoning: '先推理', status: 'streaming' }])
+      messagesFor: (id) => (id === 't1' ? t1Messages : t2Messages)
     });
     MB.open();
     await TICK();
     MB.addThread('t2');
     await TICK();
 
-    const b1 = cardOf('t1').querySelector('.mcb-body').innerHTML;
+    const bodyOf = (id) => cardOf(id).querySelector('.mcb-body');
+    const thoughtOf = (id) => {
+      const rows = Array.from(bodyOf(id).children).filter((node) => node.dataset.mcbMsgId);
+      const row = rows[rows.length - 1];
+      return Array.from(row.children).find((node) => node.tagName === 'DETAILS');
+    };
+    const refresh = (id) => cardOf(id).querySelector('.mcb-refresh').click();
+
+    const b1 = bodyOf('t1').innerHTML;
     ok(b1.includes('<p class="md">边想边说</p>'), '思考内容经 renderMarkdown 渲染');
     ok(b1.includes('<details class="mcb-thought" open>'), '流式且正文为空时自动展开');
     ok(b1.includes('mcb-typing'), '运行中显示生成中指示');
 
-    const b2 = cardOf('t2').querySelector('.mcb-body').innerHTML;
+    const b2 = bodyOf('t2').innerHTML;
     ok(b2.includes('<p class="md">先推理</p>'), '正文消息同样渲染思考块');
-    ok(!b2.includes('<details class="mcb-thought" open>'), '正文出现后思考块折叠');
+    ok(b2.includes('<details class="mcb-thought" open>'), '运行中正文出现后思考块仍保持展开');
     ok(b2.includes('<p class="md">结论如下</p>'), '正文照常渲染');
+
+    // 整轮结束后一次性收起，正文仍完整保留。
+    t2Messages[0].status = 'done';
+    refresh('t2');
+    await TICK();
+    ok(thoughtOf('t2').open === false, '整轮结束后思考块自动收起');
+    ok(bodyOf('t2').innerHTML.includes('<p class="md">结论如下</p>'), '结束后正文照常渲染');
+
+    // 用户手动收起后，运行中后续更新不得强制重新展开。
+    const t1Thought = thoughtOf('t1');
+    ok(t1Thought.open === true, '流式初始展开');
+    Array.from(t1Thought.children).find((node) => node.tagName === 'SUMMARY').click();
+    t1Thought.open = false;
+    await TICK();
+    t1Messages[0].reasoning = '边想边说，继续推理';
+    t1Messages[0].content = '过程正文';
+    refresh('t1');
+    await TICK();
+    ok(thoughtOf('t1') === t1Thought, '运行中更新复用思考节点');
+    ok(t1Thought.open === false, '用户手动收起后运行中不被强制展开');
+    ok(bodyOf('t1').innerHTML.includes('边想边说，继续推理'), '运行中思考内容仍实时更新');
   }
 
   // 14. 工具进度摘要
@@ -1087,7 +1139,7 @@ async function main() {
     ok(formal().children.length === 3 && formal().innerHTML.includes('第二段新增内容'), '仅追加新增稳定段并保留完整尾部');
   }
 
-  // 25. watchdog / 计划异常 / inbox_kind 派生中断必须覆盖 status=done
+  // 25. canonical interrupted 必须覆盖 status=done，并保留后端 reason
   {
     const cases = [
       ['watchdog', { stage_metrics: { silence_watchdog: { state: 'auto_ended' } } }, 'watchdog_auto_ended', '看门狗自动结束'],
@@ -1097,7 +1149,10 @@ async function main() {
     ];
     for (const [label, threadExtra, reason, text] of cases) {
       const projectionCalls = [];
-      const thread = { id: 't1', title: '异常会话', engine: 'gpt', status: 'done', ...threadExtra };
+      const thread = {
+        id: 't1', title: '异常会话', engine: 'gpt', status: 'done', ...threadExtra,
+        turn_outcome: { outcome: 'interrupted', reason, is_effective_done: false, plan_tail_exempt: false, inbox_kind: 'interrupted' }
+      };
       const messages = [{ id: 'a1', role: 'assistant', status: 'done', content: '执行完毕' }];
       const { MB, cardOf } = bootstrap({
         threads: [thread], messagesFor: () => messages,
@@ -1116,21 +1171,159 @@ async function main() {
       ok(status && status.textContent.includes(text), label + ' 消息区显示具体中断原因');
       ok(!card.querySelector('.mcb-body').innerHTML.includes('已完成'), label + ' 派生中断不误标完成');
       ok(projectionCalls.some((call) => call.msg.id === 'a1' && call.index === 0 && call.thread.id === 't1'),
-        label + ' 消息投影复用统一 effectiveTurnOutcome 结果');
+        label + ' 消息仍复用共享投影，终态由 canonical 覆盖');
     }
   }
 
-  // 26. 未加载共享模块时，异常摘要仍走防御回退且不误标完成
+  // 26. 未加载共享模块时，缺失 turn_outcome 只做基础 status 兜底
   {
     const { MB, cardOf } = bootstrap({
-      threads: [{ id: 't1', title: '回退会话', engine: 'gpt', status: 'done', inbox_kind: 'interrupted' }],
-      messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'done', content: '执行完毕' }]
+      threads: [{ id: 't1', title: '回退会话', engine: 'gpt', status: 'interrupted' }],
+      messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'interrupted', content: '执行完毕' }]
     });
     MB.open();
     await TICK();
     const card = cardOf('t1');
-    eq(card.querySelector('.mcb-live-pill').dataset.mcbOutcomeReason, 'inbox_kind', '无共享投影时回退识别 inbox 中断');
+    eq(card.querySelector('.mcb-live-pill').dataset.mcbOutcomeReason, 'status_interrupted', '无共享投影时回退识别基础中断 status');
     ok(card.querySelector('.mcb-body').innerHTML.includes('已中断'), '无共享投影时消息区仍展示中断态');
+
+    const fallback = MB.__test.fallbackTurnOutcome({
+      status: 'done', content: '短',
+      stored_plans: [{ detail: { steps: [{ status: 'done' }, { status: 'in_progress' }] } }]
+    }, { inbox_kind: 'interrupted', pending_question_count: 1 });
+    eq(fallback.canonicalOutcome, 'done', '缺失 canonical 时不再复制规划、问句或 inbox 启发式');
+    eq(fallback.isEffectiveDone, true, '基础 done 状态兜底为有效完成');
+  }
+
+  // 27. canonical turn_outcome 字符串直接驱动状态徽章
+  {
+    const cases = [
+      ['done', '完成', true],
+      ['interrupted', '已中断', true],
+      ['error', '异常', true],
+      ['waiting', '待回答', true],
+      ['running', '运行中', true]
+    ];
+    for (const [canonical, label, visible] of cases) {
+      const { MB, cardOf } = bootstrap({
+        threads: [{
+          id: 't1', title: 'canonical 会话', engine: 'gpt',
+          status: canonical === 'running' ? 'done' : 'streaming',
+          running: canonical === 'done', turn_outcome: canonical
+        }],
+        messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'done', content: '答复' }]
+      });
+      MB.open();
+      await TICK();
+      const card = cardOf('t1');
+      const pill = card.querySelector('.mcb-live-pill');
+      eq(pill.dataset.mcbOutcome, canonical, canonical + ' 徽章使用后端 canonical 值');
+      eq(pill.textContent, label, canonical + ' 徽章文案正确');
+      eq(pill.hidden, !visible, canonical + ' 徽章可见性正确');
+      eq(card.classList.contains('is-running'), canonical === 'running', canonical + ' 运行态只由 canonical 决定');
+      eq(card.querySelector('.mcb-stop').hidden, canonical !== 'running', canonical + ' 停止按钮可见性正确');
+    }
+  }
+
+  // 28. plan_tail_exempt=true 的后端完成态覆盖旧投影与 40 字前端启发式
+  {
+    const plans = [{ detail: { steps: [{ status: 'done' }, { status: 'in_progress' }] } }];
+    const thread = {
+      id: 't1', title: '计划豁免会话', engine: 'gpt', status: 'done', running: true,
+      stored_plans: plans,
+      turn_outcome: {
+        outcome: 'done', reason: 'completed', is_effective_done: true,
+        plan_tail_exempt: true, inbox_kind: 'unread_done'
+      }
+    };
+    const messages = [{ id: 'a1', role: 'assistant', status: 'done', content: '短', stored_plans: plans }];
+    const { MB, cardOf } = bootstrap({
+      threads: [thread], messagesFor: () => messages,
+      streamProjection: makeTestProjection([], testEffectiveOutcome)
+    });
+    MB.open();
+    await TICK();
+    const card = cardOf('t1');
+    const pill = card.querySelector('.mcb-live-pill');
+    eq(MB.__test.threadOutcome({ messages }, thread).canonicalOutcome, 'done', 'thread.turn_outcome 为终态唯一真源');
+    eq(pill.dataset.mcbOutcome, 'done', 'plan_tail_exempt 完成态直接显示 done');
+    eq(pill.dataset.mcbTurnOutcomePlanTailExempt, '1', '看板保留后端 plan_tail_exempt 元数据');
+    eq(pill.textContent, '完成', '即使正文短于 40 字也按后端豁免结果显示完成');
+    ok(!card.classList.contains('is-running'), '完成态覆盖线程残留 running 标志');
+    ok(!card.querySelector('.mcb-body').innerHTML.includes('执行计划未完成'), '旧消息投影不得覆盖 canonical 完成态');
+
+    const waiting = bootstrap({
+      threads: [{
+        id: 't1', title: '待确认会话', engine: 'gpt', status: 'done',
+        turn_outcome: { outcome: 'waiting', is_effective_done: false, inbox_kind: 'needs_confirm' }
+      }],
+      messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'done', content: '请确认' }]
+    });
+    waiting.MB.open();
+    await TICK();
+    eq(waiting.cardOf('t1').querySelector('.mcb-live-pill').textContent, '待确认', 'waiting + needs_confirm 显示待确认');
+
+    // 刷新接口仅在 panel.thread 带回 canonical 时，同样覆盖宿主旧状态与消息投影。
+    const panelPlans = [{ detail: { steps: [{ status: 'done' }, { status: 'in_progress' }] } }];
+    const panel = bootstrap({
+      threads: [{ id: 't1', title: '刷新会话', engine: 'gpt', status: 'streaming', running: true }],
+      messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'streaming', content: '生成中' }],
+      streamProjection: makeTestProjection([], testEffectiveOutcome)
+    });
+    panel.MB.open();
+    await TICK();
+    panel.sandbox.apiFetch = async () => ({
+      thread: { id: 't1', title: '刷新会话', engine: 'gpt', status: 'done', turn_outcome: 'done' },
+      messages: [{ id: 'a1', role: 'assistant', status: 'done', content: '短', stored_plans: panelPlans }]
+    });
+    panel.cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    const refreshedCard = panel.cardOf('t1');
+    eq(refreshedCard.querySelector('.mcb-live-pill').dataset.mcbOutcome, 'done', 'panel.thread.turn_outcome 驱动刷新后的徽章');
+    ok(!refreshedCard.classList.contains('is-running'), '面板 canonical 完成态覆盖宿主残留 running');
+    ok(!refreshedCard.querySelector('.mcb-body').innerHTML.includes('执行计划未完成'), '面板 canonical 完成态同步覆盖消息投影');
+  }
+
+  // 29. 缺失 turn_outcome 的基础 status 映射
+  {
+    const { MB } = bootstrap({ threads: [] });
+    const cases = [
+      ['done', 'done'], ['interrupted', 'interrupted'], ['error', 'error'],
+      ['waiting', 'waiting'], ['running', 'running'], ['idle', 'idle']
+    ];
+    for (const [status, canonical] of cases) {
+      eq(MB.__test.fallbackTurnOutcome({ status }, {}).canonicalOutcome, canonical, status + ' 基础兜底映射正确');
+    }
+  }
+
+  // 30. 纯图标刷新反馈统一委托共享 IconButtonFeedback
+  {
+    const { MB, cardOf, iconFeedbackCalls, toasts, sandbox } = bootstrap();
+    ok(!SRC.includes('panelRefreshDoneTimers') && !SRC.includes('refreshDoneIconSvg'), '看板不再维护重复绿勾 SVG 与计时器');
+    ok(SRC.includes('globalThis.IconButtonFeedback'), '看板从 globalThis 读取共享反馈工具');
+    MB.open();
+    await TICK();
+    iconFeedbackCalls.length = 0;
+    const btn = cardOf('t1').querySelector('.mcb-refresh');
+    btn.click();
+    eq(iconFeedbackCalls[0] && iconFeedbackCalls[0].action, 'setBusy', '刷新开始委托 setBusy');
+    await TICK();
+    eq(iconFeedbackCalls[1] && iconFeedbackCalls[1].action, 'setDone', '刷新成功委托 setDone');
+    eq(iconFeedbackCalls[1].options.duration, 1200, '绿勾反馈保持 1200ms 窗口');
+    eq(iconFeedbackCalls[1].options.key, 'mcb-refresh:t1', '绿勾反馈按面板 key 保活');
+    eq(btn.textContent, '', '刷新按钮反馈保持零文字写入');
+    MB.removeThread('t1');
+    eq(iconFeedbackCalls[2] && iconFeedbackCalls[2].action, 'restore', '面板销毁委托 restore 清理反馈');
+
+    const failed = bootstrap();
+    failed.MB.open();
+    await TICK();
+    failed.iconFeedbackCalls.length = 0;
+    failed.sandbox.apiFetch = async () => { throw new Error('boom'); };
+    failed.cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    eq(failed.iconFeedbackCalls[1] && failed.iconFeedbackCalls[1].action, 'setError', '刷新失败委托 setError');
+    ok(failed.toasts.some((text) => text.includes('boom')), '刷新失败仍保留错误提示');
   }
 
   console.log('multi_chat_board_ui: 全部通过，共 ' + passed + ' 条断言');

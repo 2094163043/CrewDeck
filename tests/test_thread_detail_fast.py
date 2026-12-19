@@ -30,7 +30,7 @@ def hub(tmp_path, monkeypatch):
     with TestClient(
         build_api_app(db, router, runner, pc_bridge=pc),
         client=('127.0.0.1', 50000),
-        headers={'X-Real-IP': '100.64.0.0', 'X-TailAI-Admin-Node': '1'},
+        headers={'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'},
     ) as client:
         yield client, db, runner, pc
     db.close()
@@ -76,7 +76,7 @@ def test_slim_subagent_run_and_message_immutability():
         'model': 'gpt-5',
         'effort': 'high',
         'permission_mode': 'auto',
-        'exit_id': 'cloud_sg',
+        'exit_id': 'direct',
         'status': 'done',
         'round_index': 2,
         'max_rounds': 3,

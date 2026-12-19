@@ -32,6 +32,58 @@ def _insert_assistant(
         )
 
 
+def test_workbuddy_international_period_quota_label_and_modes(tmp_path):
+    db = HubDatabase(tmp_path / "hub.db")
+    try:
+        quota = {
+            "engine": "workbuddy_intl", "name": "WorkBuddy 国际", "logged_in": True,
+            "account_id": "d" * 32, "account": "国际号",
+            "site": "International", "display_mode": "free_quota",
+            "billing_mode": "free_quota", "quota_known": True,
+            "limit_used_pct": 40.0, "reset_at_iso": "2026-12-20T00:00:00Z",
+            "windows": [{
+                "label": "Free", "kind": "free_quota", "used_pct": 40.0,
+                "reset_at_iso": "2026-12-20T00:00:00Z",
+            }],
+        }
+        enriched, summary = attach_quota_forecasts(db, [quota], now_ts=1_797_000_000.0)
+        assert enriched[0]["display_mode"] == "free_quota"
+        assert enriched[0]["billing_mode"] == "free_quota"
+        row = enriched[0]["forecasts"][0]
+        assert row["label"] == "周期额度" and row["raw_label"] == "周期额度"
+        assert row["display_mode"] == "free_quota" and row["kind"] == "free_quota"
+        assert "\u7528\u91cf\u514d\u8d39" not in str(row) and "\u514d\u8d39\u9650\u989d" not in str(row)
+        assert summary and summary[0]["label"] == "周期额度"
+    finally:
+        db.close()
+
+
+def test_workbuddy_international_credits_mode_skips_period_forecast(tmp_path):
+    db = HubDatabase(tmp_path / "hub.db")
+    try:
+        credits = {
+            "engine": "workbuddy_intl", "name": "WorkBuddy 国际", "logged_in": True,
+            "account_id": "e" * 32, "account": "国际积分号",
+            "site": "International", "display_mode": "credits", "billing_mode": "credits",
+            "credits_total": 350.0, "quota_known": True,
+            "credit_groups": [
+                {"name": "套餐基础积分", "kind": "plan_base", "remain": "100", "total": "100"},
+                {"name": "平台奖励积分", "kind": "benefit", "remain": "250", "total": "250"},
+            ],
+            "credit_expiries": [
+                {"expires_at_iso": "2026-12-30T08:10:48Z", "group": "平台奖励积分", "package": "奖励积分包", "remain": 250.0},
+            ],
+            "windows": [{"label": "总可用积分 (Credits)", "used_pct": 0.0, "is_primary": True}],
+        }
+        enriched, summary = attach_quota_forecasts(db, [credits], now_ts=1_797_000_000.0)
+        assert enriched[0]["display_mode"] == "credits"
+        assert enriched[0]["billing_mode"] == "credits"
+        assert enriched[0]["forecasts"] == []
+        assert summary == []
+    finally:
+        db.close()
+
+
 def test_window_and_delta_forecast_with_model_group(tmp_path):
     db = HubDatabase(tmp_path / "hub.db")
     t = db.create_thread("测试会话", str(tmp_path), "agy", "gemini-4-neon-xhigh")

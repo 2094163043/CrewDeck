@@ -21,7 +21,7 @@ from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
 
 # 命中内网白名单的测试请求头（与既有路由测试保持一致）
-HEADERS = {'X-Real-IP': "100." + "64.0.9"}
+HEADERS = {'X-Real-IP': '100.127.255.255'}
 
 HOST_METRICS_REQUIRED_KEYS = {
     'ts', 'cpu_count', 'load_1m', 'load_5m', 'load_15m', 'load_ratio',

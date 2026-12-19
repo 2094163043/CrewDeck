@@ -24,13 +24,12 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY app.py router.py /app/
+COPY app.py /app/
 COPY bin /app/bin
 COPY modules /app/modules
 COPY static /app/static
 COPY scripts /app/scripts
 COPY skills /app/skills
-COPY deploy /app/deploy
 
 RUN useradd --create-home --home-dir /app/home --uid 1000 --shell /bin/bash crewdeck \
     && mkdir -p /app/data /app/logs /app/workspaces/default /app/home \

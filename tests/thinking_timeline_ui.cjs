@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const root = path.join(__dirname, '..');
-const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '30_usage_analytics',
+const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '21_thinking_view', '30_usage_analytics',
   '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap', '90_events_init'];
 const source = "(() => {\n'use strict';\n" + modules
   .map(name => fs.readFileSync(path.join(root, 'static/src', name + '.js'), 'utf8')).join('') +
@@ -39,10 +39,10 @@ function element() {
 function boot(initialPrefs, remote = {}) {
   const calls = [];
   const ctx = {
-    window: {}, navigator: {}, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, localStorage: storage(initialPrefs), innerWidth: 1280, innerHeight: 800,
+    window: { addEventListener() {} }, navigator: {}, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, localStorage: storage(initialPrefs), innerWidth: 1280, innerHeight: 800,
     location: { protocol: 'https:', host: 'example.test' },
-    document: { hidden: false, documentElement: { dataset: {}, style: { setProperty() {} }, getAttribute() { return null; } }, getElementById: () => element(), querySelector: () => null, querySelectorAll: () => [], createElement: () => element() },
-    console, setTimeout, clearTimeout, performance: { now: () => 0 },
+    document: { hidden: false, addEventListener() {}, documentElement: { dataset: {}, style: { setProperty() {} }, getAttribute() { return null; } }, getElementById: () => element(), querySelector: () => null, querySelectorAll: () => [], createElement: () => element() },
+    console, setTimeout, clearTimeout, requestAnimationFrame: () => 0, queueMicrotask: fn => Promise.resolve().then(fn), performance: { now: () => 0 },
     __remote: remote,
     __apiFetch: async (url, options = {}) => {
       calls.push({ url, body: options.body ? JSON.parse(options.body) : null });
@@ -136,7 +136,7 @@ async function main() {
   assert.equal(tools.fmtDuration(3720000), '1h 2m');
   assert.equal(tools.fmtDuration(3725000), '1h 2m 5s');
 
-  // 3. 四档模式：流式自动展开、完成后收起；展开模式始终展开；紧凑与隐藏保留阶段汇报。
+  // 3. 四档模式：流式自动展开且带正文不提前收起、完成后收起；展开模式始终展开；紧凑与隐藏保留阶段汇报。
   const live = message();
   const expectedOpen = { auto: true, expanded: true, compact: false, hidden: false };
   for (const mode of Object.keys(expectedOpen)) {
@@ -149,7 +149,7 @@ async function main() {
     assert.equal(thinkDetails(done).includes(' open>'), mode === 'expanded', mode + ' 完成展开状态');
   }
   tools.state.uiPrefs.thinking_display = 'auto';
-  assert.equal(thinkDetails(tools.renderCard({ ...live, content: '最终正文' }, 0)).includes(' open>'), false);
+  assert.equal(thinkDetails(tools.renderCard({ ...live, content: '最终正文' }, 0)).includes(' open>'), true, '流式带正文时不得提前收起');
   assert.equal(thinkDetails(tools.renderCard(traceMessage(), 0)).includes(' open>'), true, '工具交错期间自动模式保持展开');
   tools.state.uiPrefs.thinking_display = 'hidden';
   assert.match(tools.renderCard(traceMessage({ status: 'done' }), 0), /worklog-compact-feed[\s\S]*is-tool-seg/, '隐藏模式仍展示工具步骤');
@@ -169,7 +169,7 @@ async function main() {
   assert.ok(html.indexOf('Second thought.') > html.indexOf('正在读取项目配置'));
   assert.doesNotMatch(html, /class="trace-item timeline"/, '内联工具后不得重复 timeline');
   // 无插话时优先使用阶段总时长，避免漏算最后一步工具的运行时间。
-  assert.match(html, /<span class="worklog-sum-label">用时 2\.5 秒<\/span>/);
+  assert.match(html, /<span class="worklog-sum-label trace-turn-summary">已处理 2\.5 秒 · 2 个工具<\/span>/);
   assert.doesNotMatch(html, /2\.5 秒 · 工具 2 步 · 1 条进展 · 检查接口/);
   assert.match(html, /turn-report[\s\S]*is-stages[\s\S]*is-exec-timeline/, '底部报告保留阶段与执行信息');
   const extra = traceMessage({ tool_events: [...traced.tool_events, { id: 't3', title: 'grep', status: 'done', detail: '{"pattern":"x"}', output: '' }] });
@@ -178,7 +178,7 @@ async function main() {
   // 5. 工具运行中绝不误报“正在思考”，连接、思考、正文阶段可区分。
   const running = tools.renderCard(traceMessage(), 0);
   assert.match(running, /thinking-dot is-tool/);
-  assert.match(running, /正在执行工具（2 步） · 2\.5 秒/);
+  assert.match(running, /正在执行工具（2 步）<\/span><\/span><span class="worklog-sum-timer"[^>]*>2 秒<\/span>/);
   assert.doesNotMatch(running, /正在执行工具（2 步） · 已思考/);
   assert.doesNotMatch(running, /正在思考…/);
   assert.equal(tools.liveThinkingPhase(traceMessage(), traced.stage_metrics, ''), 'tools');
@@ -191,10 +191,10 @@ async function main() {
   assert.match(legacy, /codex-worklog/);
   assert.equal((legacy.match(/worklog-step is-thinking-seg/g) || []).length, 0);
   assert.match(legacy, /worklog-body[\s\S]*trace-content md-prose/);
-  assert.match(legacy, /<span class="worklog-sum-label">用时 800 ms<\/span>/);
+  assert.match(legacy, /<span class="worklog-sum-label trace-turn-summary">已处理 800 ms<\/span>/);
   assert.doesNotMatch(legacy, /已思考 800 ms · 检查接口/);
   const legacyLong = tools.renderCard(message({ status: 'done', stage_metrics: { thinking_ms: 2500, phases: { thinking: { duration_ms: 2500 } } } }), 0);
-  assert.match(legacyLong, /<span class="worklog-sum-label">用时 2\.5 秒<\/span>/);
+  assert.match(legacyLong, /<span class="worklog-sum-label trace-turn-summary">已处理 2\.5 秒<\/span>/);
   // 老消息即使带工具，也只渲染一份：思考块保留原文，工具仅出现在 timeline。
   const legacyToolEvents = [
     { id: 'lt1', title: 'Shell', status: 'done', detail: 'pwd', output: '/workspace' },
@@ -247,7 +247,7 @@ async function main() {
   deferred.stage_metrics = { commentary_count: 2 };
   history.state.uiPrefs.thinking_display = 'auto';
   const deferredSummary = history.renderCard(deferred, 0);
-  assert.match(deferredSummary, /<span class="worklog-sum-label">思考过程 · 工具 3 步<\/span>/);
+  assert.match(deferredSummary, /<span class="worklog-sum-label trace-turn-summary">3 个工具<\/span>/);
   assert.doesNotMatch(deferredSummary, /已思考 10 字 · 工具 3 步 · 2 条进展|已思考 0 字/);
   // 真实后端 slim 消息没有思考原文，但落库计数必须仍生成可展开的工作日志，而不是漏掉整段。
   const slimDone=message({id:15,status:'done',thinking:'',content:'完成',trace_deferred:true,has_thinking:true,thinking_chars:120});
@@ -273,7 +273,7 @@ async function main() {
   assert.equal(snap.livePhase, 'tools');
   assert.equal(snap.displayMode, 'auto');
   assert.match(snap.traceStreamSig, /^5:tool:0:2500$/);
-  assert.match(snap.meta, /tools/);
+  assert.match(snap.meta, /5:tool:0:2500/);
   assert.match(snap.meta, /auto/);
   const general = tools.settingsContent('general');
   for (const [value, label] of [['auto', '自动收起'], ['expanded', '默认展开'], ['compact', '紧凑阶段'], ['hidden', '隐藏']]) {
@@ -284,10 +284,10 @@ async function main() {
   assert.match(settingsSource, /saveUiPrefs\(\{thinking_display:value,hide_thinking:value==='hidden'\}\);[\s\S]*?for\(const key of state\.traceOpenOverrides\.keys\(\)\)if\(key\.endsWith\(':think'\)\)state\.traceOpenOverrides\.delete\(key\);[\s\S]*?renderStream\(\)/);
   assert.match(settingsSource, /for\(const key of state\.traceOpenOverrides\.keys\(\)\)if\(key\.endsWith\(':think'\)\)state\.traceOpenOverrides\.delete\(key\);\n        for\(const key of state\.traceOpenOverrides\.keys\(\)\)if\(\/:think_\\d\+\$\/\.test\(key\)\)state\.traceOpenOverrides\.delete\(key\);\n        for\(const key of state\.traceOpenOverrides\.keys\(\)\)if\(\/:\(\?:plan\|subagents\(\?:_\\d\+\)\?\)\$\/\.test\(key\)\)state\.traceOpenOverrides\.delete\(key\);/);
   const cowork = tools.renderCoworkSettingsCards();
-  assert.match(cowork, /原生插件中心[\s\S]*data-open-ext-hub="skills"/);
+  assert.match(cowork, /扩展中心（Skill · 市场 · MCP · 插件）[\s\S]*data-open-ext-hub="skills"/);
   const events = fs.readFileSync(path.join(root, 'static/src/90_events_init.js'), 'utf8');
   assert.match(events, /coworkOpen === 'plugins' && typeof openPluginsCenterSheet === 'function'\) openPluginsCenterSheet\(\)/);
-  assert.match(events, /setBoundedMap\(state\.traceOpenOverrides, tkey, opening, 300\)/);
+  assert.match(events, /setBoundedMap\(view\.traceOpenOverrides, tkey, opening, 300\)/);
 
   // 10. streaming 消息首次 updateCard 不得引用块外 snap，且必须缓存快速路径签名。
   const streaming = boot();
@@ -601,7 +601,7 @@ async function main() {
     assert.match(liveWorklogs.at(-1) || '', / open>/, '含交错过程时阶段汇报不得收起活跃思考');
     assert.doesNotMatch(doneWorklogs.at(-1) || '', / open>/, '整轮完成后活跃思考自动收起');
   }
-  assert.doesNotMatch(thinkDetails(interleaved.renderCard(message({ content: stageReport }), 0)), / open>/, '纯单步问答出现正文后仍自动收起');
+  assert.match(thinkDetails(interleaved.renderCard(message({ content: stageReport }), 0)), / open>/, '运行中出现正文后仍保持展开');
 
   // 21. 步骤与思考解耦：流式有步骤时以执行步骤为主默认展开，思考收起为单行动态摘要，结束后双收起。
   const stepsRuntime = boot();
@@ -623,7 +623,7 @@ async function main() {
     assert.equal((liveStepsHtml.match(/class="worklog-plan-list"/g) || []).length, 1, '步骤列表不得重复');
     assert.doesNotMatch(liveStepsHtml, /steps-card/, '底部报告不得重复渲染步骤卡');
     assert.ok(liveStepsHtml.indexOf('codex-steps-worklog') > liveStepsHtml.indexOf('codex-worklog'));
-    assert.ok(liveStepsHtml.indexOf('class="md-prose" data-prose-idx') > liveStepsHtml.indexOf('codex-steps-worklog'), '步骤块位于思考之后、正文之前');
+    assert.ok(liveStepsHtml.indexOf('data-prose-idx') > liveStepsHtml.indexOf('codex-steps-worklog'), '步骤块位于思考之后、正文之前');
     const doneSteps = stepsRuntime.renderCard({ ...stepMsg, status: 'done' }, 0).match(/<details class="trace-item is-steps-worklog codex-steps-worklog"[^>]*>[\s\S]*?<\/details>/)?.[0] || '';
     assert.doesNotMatch(doneSteps, / open>/, '自动模式整轮结束后步骤块收起');
     assert.match(doneSteps, /执行步骤 · 已完成 2\/2/, '结束后显示完成摘要');
@@ -670,9 +670,10 @@ async function main() {
   const closedBatch = batchStart(batches.renderCard(doneBatchMsg, 0));
   assert.doesNotMatch(closedBatch, / open>/, '整批正常完成后自动折叠');
   assert.match(batches.renderCard(doneBatchMsg, 0), /已完成 2 个子代理（子代理1–子代理2） · 5 步工具 · 2\.1 秒/, '批次摘要汇总工具数与同批墙钟耗时');
-  const oldBatchMeta = batches.streamCardMeta(doneBatchMsg, { thinking: '', content: '' }, true, 0).fastMeta;
+  const oldBatchMeta = batches.streamCardMeta(doneBatchMsg, { thinking: '', content: '' }, true, 0);
   doneBatchMsg.subagent_runs[0].stage_metrics = { replan: { needed: true } };
-  assert.notEqual(batches.streamCardMeta(doneBatchMsg, { thinking: '', content: '' }, true, 0).fastMeta, oldBatchMeta, '回交标记必须进入快速签名');
+  const newBatchMeta = batches.streamCardMeta(doneBatchMsg, { thinking: '', content: '' }, true, 0);
+  assert.notEqual(newBatchMeta.thinkSig, oldBatchMeta.thinkSig, '回交标记必须进入局部思考签名');
   batches.state.uiPrefs.thinking_display = 'expanded';
   assert.match(batchStart(batches.renderCard(message({ subagent_runs: [subagentRun('sa_done')] }), 0)), / open>/, '展开模式完成后仍保持子代理展开');
   batches.state.uiPrefs.thinking_display = 'auto';

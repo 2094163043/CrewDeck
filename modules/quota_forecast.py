@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 from . import engine_accounts as ea
+from .agy_quota_probe import classify_agy_account_tier
 
 SAMPLE_SETTING_KEY = "quota_forecast_samples_v1"
 # v2 样本只包含非失败状态记录。首次升级时丢弃旧版无版本样本，避免历史
@@ -22,10 +23,15 @@ WINDOW_DURATIONS = {
     "weekly": 7 * 86400,
     "monthly": 30 * 86400,
 }
-WINDOW_ORDER = {"5h": 0, "weekly": 1, "monthly": 2}
+WINDOW_ORDER = {"5h": 0, "weekly": 1, "monthly": 2, "teams_quota": 3, "ai_credits": 4}
 FIVE_HOUR_RE = re.compile(r"(?:^|\b)5\s*(?:h|hr|hrs|hour|hours|小时)\b|5\s*小时|five_hour", re.I)
 WEEKLY_RE = re.compile(r"\b(?:weekly|week|7\s*d)\b|7\s*天|周限额|周额度|周", re.I)
 MONTHLY_RE = re.compile(r"月度|月配额|月额度|monthly|month", re.I)
+WORKSPACE_TEAMS_RE = re.compile(r"teams?\s*quota|workspace\s*pool|workspace\s*quota|团队配额", re.I)
+WORKSPACE_AI_CREDITS_RE = re.compile(
+    r"(?:workspace\s+)?ai\s*credits?|workspace\s*credits?", re.I
+)
+WORKSPACE_KINDS = ("teams_quota", "workspace_pool", "ai_credits")
 MIN_DELTA_PCT = 0.5
 # 样本覆盖度门槛：本机记录跨度占窗口时长低于该比例时，外推上限不可信，不给出估算。
 MIN_SAMPLE_COVERAGE = 0.25
@@ -95,15 +101,23 @@ def _parse_reset_ts(win: dict[str, Any]) -> float | None:
 
 
 def classify_window(win: dict[str, Any]) -> str:
-    """识别配额窗口类型，支持 5h、weekly 与 monthly。"""
+    """识别配额窗口类型，支持 5h、weekly、monthly 与 AGY Workspace 配额窗口。"""
     if not isinstance(win, dict):
         return ""
     explicit = str(win.get("window") or "").strip().lower()
     if explicit in WINDOW_DURATIONS:
         return explicit
+    if explicit in ("teams_quota", "workspace_pool", "workspace_teams_quota"):
+        return "teams_quota" if explicit != "workspace_pool" else "workspace_pool"
+    if explicit in ("ai_credits", "workspace_ai_credits", "workspace_credits", "credits"):
+        return "ai_credits"
     label = str(win.get("label") or "").strip()
     if not label:
         return ""
+    if WORKSPACE_TEAMS_RE.search(label):
+        return "teams_quota"
+    if WORKSPACE_AI_CREDITS_RE.search(label):
+        return "ai_credits"
     if MONTHLY_RE.search(label):
         return "monthly"
     if FIVE_HOUR_RE.search(label):
@@ -115,12 +129,80 @@ def classify_window(win: dict[str, Any]) -> str:
 
 def _window_title(kind: str) -> str:
     """窗口类型对应的展示名。"""
-    return {"5h": "5 小时", "weekly": "周限额", "monthly": "月限额"}.get(kind, "周限额")
+    return {
+        "5h": "5 小时", "weekly": "周限额", "monthly": "月限额",
+        "teams_quota": "Teams Quota", "workspace_pool": "Workspace Teams Quota",
+        "ai_credits": "Workspace AI Credits",
+    }.get(kind, "周限额")
 
 
 def _window_span_text(kind: str) -> str:
     """未对齐窗口时用于说明的近似跨度。"""
-    return {"5h": "5 小时", "weekly": "7 天", "monthly": "30 天"}.get(kind, "7 天")
+    return {
+        "5h": "5 小时", "weekly": "7 天", "monthly": "30 天",
+        "teams_quota": "Teams Quota 周期", "workspace_pool": "Workspace 配额周期",
+        "ai_credits": "Workspace AI Credits 周期",
+    }.get(kind, "7 天")
+
+
+def _agy_workspace_tier(quota: dict[str, Any]) -> str:
+    """仅对 AGY 账号解析 workspace/enterprise tier；其他引擎返回空串保持原逻辑。"""
+    if str(quota.get("engine") or "") != "agy":
+        return ""
+    raw_tier = str(quota.get("tier") or "").strip().lower()
+    if raw_tier in ("workspace", "enterprise"):
+        return raw_tier
+    plan_name = str(quota.get("plan_name") or "").strip()
+    info = classify_agy_account_tier(plan_name or quota.get("plan"), {
+        "tier": raw_tier,
+        "plan": quota.get("plan") or plan_name,
+        "plan_name": plan_name,
+        "teams_quota": quota.get("teams_quota"),
+        "ai_credits": quota.get("ai_credits"),
+        "bucketless": quota.get("bucketless"),
+        "windows": quota.get("windows"),
+    }, "")
+    return info.get("tier") or "personal"
+
+
+def _workspace_windows_from_quota(quota: dict[str, Any]) -> list[dict[str, Any]]:
+    """为仅带 Teams Quota / AI Credits 字段的 workspace 卡片补出预测窗口。"""
+    windows: list[dict[str, Any]] = []
+    for field, kind, default_label in (
+        ("teams_quota", "teams_quota", "Teams Quota"),
+        ("ai_credits", "ai_credits", "Workspace AI Credits"),
+    ):
+        info = quota.get(field)
+        if not isinstance(info, dict):
+            continue
+        used_pct = _safe_float(info.get("used_pct"))
+        if used_pct is None:
+            used = _safe_float(info.get("used"))
+            remaining = _safe_float(info.get("remaining"))
+            total = _safe_float(info.get("total"))
+            if total is not None and total > 0:
+                if used is not None:
+                    used_pct = used * 100.0 / total
+                elif remaining is not None:
+                    used_pct = (total - remaining) * 100.0 / total
+            elif used is not None and remaining is not None and used + remaining > 0:
+                used_pct = used * 100.0 / (used + remaining)
+            elif remaining is not None:
+                used_pct = 0.0
+        if used_pct is None:
+            used_pct = 0.0
+        used_pct = min(100.0, max(0.0, round(float(used_pct), 2)))
+        row = {
+            "label": str(info.get("label") or default_label),
+            "window": kind,
+            "used_pct": used_pct,
+            "remaining_pct": round(max(0.0, 100.0 - used_pct), 2),
+        }
+        for key in ("used", "remaining", "total", "value_text", "reset_at", "reset_at_iso", "reset_text"):
+            if info.get(key) is not None:
+                row[key] = info[key]
+        windows.append(row)
+    return windows
 
 
 def _model_group_for_window(engine: str, label: str) -> tuple[str, str]:
@@ -270,6 +352,90 @@ def _sample_coverage(usage: dict[str, Any], window_start: float, observed_at: fl
     return min(1.0, span / total)
 
 
+def _build_workspace_forecast(
+    quota: dict[str, Any],
+    win: dict[str, Any],
+    *,
+    kind: str,
+    acct_id: str,
+    acct_label: str,
+    now_ts: float,
+    tier: str,
+) -> dict[str, Any]:
+    """构建 AGY workspace/enterprise 的 Teams Quota / AI Credits 预测条目。"""
+    raw_label = str(win.get("label") or "").strip()
+    is_ai = kind == "ai_credits"
+    default_label = "Workspace AI Credits" if is_ai else "Workspace Teams Quota"
+    label = raw_label or default_label
+    used_raw = _safe_float(win.get("used_pct"))
+    used_pct = min(100.0, max(0.0, round(used_raw or 0.0, 2)))
+    remaining_raw = _safe_float(win.get("remaining_pct"))
+    remaining_pct = min(100.0, max(0.0, round(
+        remaining_raw if remaining_raw is not None else 100.0 - used_pct, 2,
+    )))
+    observed_at = _observed_timestamp(quota, now_ts)
+    plan_name = str(quota.get("plan_name") or quota.get("plan") or "").strip()
+    if not plan_name or "ultra" in plan_name.lower() or "antigravity" in plan_name.lower():
+        plan_name = "Google Workspace" if tier == "workspace" else "Enterprise"
+    quota_kind_text = "Workspace AI Credits" if is_ai else "Workspace Teams Quota"
+    note = (
+        f"{plan_name} · {quota_kind_text}：当前剩余 {remaining_pct:g}%"
+        f"（已用 {used_pct:g}%），直接读取官方余量，不套用 5h 窗口或消费级个人倍率假设"
+    )
+    entry: dict[str, Any] = {
+        "engine": "agy",
+        "engine_name": str(quota.get("name") or "agy"),
+        "account_id": acct_id,
+        "account": acct_label,
+        "window": kind,
+        "label": label,
+        "raw_label": raw_label or label,
+        "group": "",
+        "model_group": "",
+        "used_pct": used_pct,
+        "remaining_pct": remaining_pct,
+        "window_aligned": False,
+        "window_start": round(observed_at, 1),
+        "observed_at": round(observed_at, 1),
+        "sample_coverage": 0.0,
+        "min_sample_coverage": MIN_SAMPLE_COVERAGE,
+        "reset_at": int(_parse_reset_ts(win) or 0),
+        "reset_at_iso": str(win.get("reset_at_iso") or ""),
+        "window_tokens": 0,
+        "window_priced_tokens": 0,
+        "window_unpriced_tokens": 0,
+        "window_input_tokens": 0,
+        "window_cached_tokens": 0,
+        "window_output_tokens": 0,
+        "window_cost_usd": 0.0,
+        "window_turns": 0,
+        "sample_tokens": 0,
+        "sample_priced_tokens": 0,
+        "sample_unpriced_tokens": 0,
+        "sample_cost_usd": 0.0,
+        "sample_turns": 0,
+        "sample_pct": used_pct,
+        "cost_known": False,
+        "mixed_models": False,
+        "model_breakdown": [],
+        "est_limit_tokens": None,
+        "est_remaining_tokens": None,
+        "est_limit_cost_usd": None,
+        "est_remaining_cost_usd": None,
+        "method": "direct",
+        "confidence": "high" if used_raw is not None else "none",
+        "note": note,
+        "tier": tier,
+        "plan_name": plan_name,
+        "multiplier": None,
+        "quota_multiplier": 1.0,
+        "personal_ultra_assumption": False,
+    }
+    if win.get("value_text") is not None:
+        entry["value_text"] = str(win["value_text"])
+    return entry
+
+
 def _build_window_forecast(
     db: Any,
     quota: dict[str, Any],
@@ -283,6 +449,12 @@ def _build_window_forecast(
 ) -> tuple[dict[str, Any], bool]:
     engine = str(quota.get("engine") or "")
     raw_label = str(win.get("label") or _window_title(kind))
+    agy_tier = _agy_workspace_tier(quota) if engine == "agy" else ""
+    if kind in WORKSPACE_KINDS:
+        return _build_workspace_forecast(
+            quota, win, kind=kind, acct_id=acct_id, acct_label=acct_label,
+            now_ts=now_ts, tier=agy_tier if agy_tier in ("workspace", "enterprise") else "workspace",
+        ), False
     model_group, group_label = _model_group_for_window(engine, raw_label)
     used_pct_raw = _safe_float(win.get("used_pct"))
     used_pct = min(100.0, max(0.0, round(used_pct_raw or 0.0, 2)))
@@ -491,6 +663,17 @@ def _build_window_forecast(
         "confidence": confidence,
         "note": note,
     }
+    if engine == "agy" and agy_tier in ("workspace", "enterprise"):
+        plan_name = str(quota.get("plan_name") or quota.get("plan") or "").strip()
+        if not plan_name or "ultra" in plan_name.lower() or "antigravity" in plan_name.lower():
+            plan_name = "Google Workspace" if agy_tier == "workspace" else "Enterprise"
+        entry.update(
+            tier=agy_tier,
+            plan_name=plan_name,
+            multiplier=None,
+            quota_multiplier=1.0,
+            personal_ultra_assumption=False,
+        )
     return entry, dirty
 
 
@@ -732,9 +915,29 @@ def attach_quota_forecasts(
             enriched.append(q_copy)
             summary_rows.extend(free_rows)
             continue
+        if engine == "agy":
+            agy_tier = _agy_workspace_tier(q_copy)
+            if agy_tier in ("workspace", "enterprise"):
+                # 屏蔽消费级个人 Ultra 的 5x/20x 倍率假定，并保留 workspace 套餐展示名。
+                q_copy["tier"] = agy_tier
+                q_copy["multiplier"] = None
+                q_copy["quota_multiplier"] = 1.0
+                q_copy["personal_ultra_assumption"] = False
+                plan_name = str(q_copy.get("plan_name") or q_copy.get("plan") or "").strip()
+                if not plan_name or "ultra" in plan_name.lower() or "antigravity" in plan_name.lower():
+                    plan_name = "Google Workspace" if agy_tier == "workspace" else "Enterprise"
+                q_copy["plan_name"] = plan_name
+                q_copy["plan"] = plan_name
+                if not isinstance(windows, list) or not windows:
+                    synthesized = _workspace_windows_from_quota(q_copy)
+                    if synthesized:
+                        windows = synthesized
+                        q_copy["windows"] = windows
         if (
             not q_copy.get("logged_in")
-            or display_mode == "credits"
+            or (display_mode == "credits" and not (
+                engine == "agy" and _agy_workspace_tier(q_copy) in ("workspace", "enterprise")
+            ))
             or not isinstance(windows, list)
             or not windows
         ):
@@ -781,6 +984,10 @@ def attach_quota_forecasts(
         for win in windows:
             kind = classify_window(win)
             if not kind or win.get("used_pct") is None:
+                continue
+            if kind in WORKSPACE_KINDS and not (
+                engine == "agy" and _agy_workspace_tier(q_copy) in ("workspace", "enterprise")
+            ):
                 continue
             model_group, group_label = _model_group_for_window(engine, str(win.get("label") or ""))
             dedupe = (group_label or model_group, kind)

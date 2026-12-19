@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 from collections import deque
 from contextlib import closing
+import hashlib
 import json
 import copy
 import logging
@@ -245,6 +246,11 @@ _CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
 def _app_tz():
     return config.get_timezone()
+
+
+def _usage_day_key(ts: float, tz) -> str:
+    """把 Unix 时间戳转换为应用时区下的 YYYY-MM-DD 日期键。"""
+    return datetime.datetime.fromtimestamp(ts, tz).strftime('%Y-%m-%d')
 _SUBAGENT_USAGE_FIELDS = (*_USAGE_TOKEN_FIELDS, 'cost_usd')
 # 消息终态集合：阻止已结束消息继续派生子代理或恢复运行态。
 _TERMINAL_MESSAGE_STATUSES = frozenset({'done', 'error', 'cancelled', 'interrupted', 'failed'})
@@ -889,6 +895,7 @@ class HubDatabase:
     def _new_reader(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.create_function('plan_summary', 1, plan_summary)
         self._apply_pragmas(conn, read_only=True)
         return conn
 
@@ -1444,7 +1451,7 @@ class HubDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_space_threads_thread ON space_threads(thread_id);
 
-                -- 事件触发器：poll 轮询型触发器带租约字段，支持蓝绿双槽原子领取。
+                -- 事件触发器：poll 轮询型触发器带租约字段，支持多实例原子领取。
                 CREATE TABLE IF NOT EXISTS event_triggers (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -1527,7 +1534,7 @@ class HubDatabase:
                     'snooze_until': 'REAL NOT NULL DEFAULT 0',
                     'engine_history_json': "TEXT NOT NULL DEFAULT '[]'",
                     'last_turn_changed_files_json': "TEXT NOT NULL DEFAULT '[]'",
-                    # 网页会话的 IM 来源元数据；空串兼容蓝绿双槽与存量会话。
+                    # 网页会话的 IM 来源元数据；空串兼容多实例与存量会话。
                     'im_source_json': "TEXT NOT NULL DEFAULT ''"}.items():
                 if name not in thread_cols:
                     conn.execute(f'ALTER TABLE threads ADD COLUMN {name} {definition}')
@@ -1972,7 +1979,7 @@ class HubDatabase:
                 conn.execute(f"""INSERT INTO messages(thread_id,inherited,status,{fields})
                     SELECT ?,1,CASE WHEN status='streaming' THEN 'interrupted' ELSE status END,{fields}
                     FROM messages WHERE thread_id=? AND id<=? ORDER BY id""", (child, parent_id, anchor))
-                forked = self.get_thread(child)
+                forked = self._thread_from_conn(conn, child)
             self._after_write(thread_id=child, affects_list=True, usage_mutation=('ambiguous',))
             return forked
 
@@ -2182,10 +2189,13 @@ class HubDatabase:
         threads, _ = self.list_threads_with_last_messages(limit=limit)
         return threads
 
+    def _thread_from_conn(self, conn, thread_id: str) -> dict[str, Any] | None:
+        row = conn.execute(self._thread_query + " WHERE t.id = ?", (thread_id,)).fetchone()
+        return self._row_to_thread(row) if row else None
+
     def get_thread(self, thread_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(self._thread_query + " WHERE t.id = ?", (thread_id,)).fetchone()
-            return self._row_to_thread(row) if row else None
+        with closing(self._reader()) as conn:
+            return self._thread_from_conn(conn, thread_id)
 
     @staticmethod
     def _serialize_im_source(im_source: dict | None) -> str:
@@ -2237,7 +2247,7 @@ class HubDatabase:
                 if values:
                     assignments = ', '.join(f'{key}=?' for key in values)
                     conn.execute(f'UPDATE threads SET {assignments} WHERE id=?', (*values.values(), thread_id))
-                result = self.get_thread(thread_id)
+                result = self._thread_from_conn(conn, thread_id)
             if values:
                 self._after_write(thread_id=thread_id, affects_list=True)
             return result
@@ -2441,7 +2451,7 @@ class HubDatabase:
             safe_limit = max(1, min(int(limit), 400))
         except (TypeError, ValueError, OverflowError):
             safe_limit = 80
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             rows = conn.execute("""
                 SELECT id, message_id, parent_run_id, root_run_id, depth, round_index, max_rounds,
                        task_kind, harness, harness_name, model, effort, status, task, routing_reason,
@@ -2543,7 +2553,7 @@ class HubDatabase:
         users = [msg for msg in messages if msg['role'] == 'user']
         if not users:
             return messages
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             rows = conn.execute('SELECT c.message_id,c.repo,c.tracked,t.workspace_dir FROM message_checkpoints c '
                                 'JOIN messages m ON m.id=c.message_id JOIN threads t ON t.id=m.thread_id '
                                 'WHERE t.id=? AND m.id BETWEEN ? AND ?', (thread_id, users[0]['id'], users[-1]['id'])).fetchall()
@@ -2589,8 +2599,16 @@ class HubDatabase:
                substr(r.content, -240) AS _act_content_tail,
                r.changed_files_json AS _act_changed_files_json,
                r.change_summary AS _act_change_summary,
-               (SELECT count(*) FROM subagent_runs c WHERE c.parent_run_id=r.id) AS child_count,
                r.created_at, r.updated_at, r.finished_at FROM subagent_runs r
+    """
+    # 详情版本指纹仅读取 subagent_runs 主表标量与子记录计数/更新时间，不 JOIN 冷表、不反序列化大 JSON。
+    _run_version_sql = """
+        SELECT r.updated_at, r.status, r.tool_count, r.finished_at, r.duration_ms,
+               r.thinking_len, length(r.content) AS _ver_content_len,
+               r.input_tokens, r.output_tokens, r.cost_usd,
+               (SELECT COUNT(*) FROM subagent_runs c WHERE c.parent_run_id=r.id) AS _ver_child_count,
+               (SELECT COALESCE(MAX(c.updated_at), 0.0) FROM subagent_runs c WHERE c.parent_run_id=r.id) AS _ver_child_updated_at
+        FROM subagent_runs r
     """
     # 详情读取保留主表全部原列，冷表值用内部别名带回，避免同名列覆盖与新增列泄漏到接口。
     _run_detail_sql = """
@@ -2815,7 +2833,38 @@ class HubDatabase:
             return changed
 
     @staticmethod
-    def _run_record(row, include_internal=False):
+    def _format_subagent_run_version(
+        updated_at,
+        status,
+        tool_count,
+        finished_at,
+        duration_ms,
+        thinking_len,
+        content_len,
+        input_tokens,
+        output_tokens,
+        cost_usd,
+        child_count,
+        child_updated_at,
+    ) -> str:
+        raw = '|'.join((
+            repr(float(updated_at or 0.0)),
+            str(status or ''),
+            str(int(tool_count or 0)),
+            repr(float(finished_at or 0.0)),
+            str(int(duration_ms or 0)),
+            str(int(thinking_len or 0)),
+            str(int(content_len or 0)),
+            str(int(input_tokens or 0)),
+            str(int(output_tokens or 0)),
+            repr(float(cost_usd or 0.0)),
+            str(int(child_count or 0)),
+            repr(float(child_updated_at or 0.0)),
+        ))
+        return hashlib.sha256(raw.encode('utf-8', 'surrogatepass')).hexdigest()[:24]
+
+    @staticmethod
+    def _run_record(row, include_internal=False, *, include_diff: bool = True):
         # 先合并冷表再生成活动摘要，确保终态主表瘦身后详情与轻量列表口径一致。
         merged = dict(row)
         for key in ('thinking', 'tool_events_json', 'file_changes_json', 'resume_context_json'):
@@ -2830,12 +2879,23 @@ class HubDatabase:
         context = run.pop('resume_context_json')
         if include_internal:
             run['resume_context'] = json.loads(context)
-        else:
+        if not include_internal or not include_diff:
             public_changes = []
             for item in run['file_changes']:
+                if not isinstance(item, dict):
+                    public_changes.append(item)
+                    continue
                 public = item.copy()
-                public.pop('pre_snap_file', None)
-                public['can_revert'] = bool(not item.get('reverted') and (not item.get('pre_exists') or item.get('pre_snap_file')))
+                if not include_internal:
+                    public.pop('pre_snap_file', None)
+                    public['can_revert'] = bool(not item.get('reverted') and (not item.get('pre_exists') or item.get('pre_snap_file')))
+                if not include_diff:
+                    raw_diff = public.get('diff_text')
+                    diff_str = raw_diff if isinstance(raw_diff, str) else ''
+                    public['has_diff'] = bool(diff_str)
+                    if 'diff_lines' not in public:
+                        public['diff_lines'] = len(diff_str.splitlines()) if diff_str else 0
+                    public['diff_text'] = ''
                 public_changes.append(public)
             run['file_changes'] = public_changes
         return run
@@ -2931,8 +2991,30 @@ class HubDatabase:
         return run
 
     def _run_summaries(self, conn, condition, args):
-        return [self._run_usage_record(row) for row in conn.execute(self._run_summary_sql + ' WHERE ' + condition +
-                                                                    ' ORDER BY r.created_at ASC, r.id', args)]
+        rows = conn.execute(
+            self._run_summary_sql + ' WHERE ' + condition + ' ORDER BY r.created_at ASC, r.id',
+            args,
+        ).fetchall()
+        if not rows:
+            return []
+        run_ids = [row['id'] for row in rows]
+        child_counts: dict[str, int] = {}
+        # 单次/分批 IN (...) GROUP BY 统计子代理数量，消除逐行相关子查询。
+        for start in range(0, len(run_ids), 500):
+            batch = run_ids[start:start + 500]
+            marks = ','.join('?' for _ in batch)
+            for parent_id, cnt in conn.execute(
+                f'SELECT parent_run_id, COUNT(*) FROM subagent_runs '
+                f'WHERE parent_run_id IN ({marks}) GROUP BY parent_run_id',
+                batch,
+            ):
+                child_counts[parent_id] = int(cnt)
+        summaries = []
+        for row in rows:
+            record = self._run_usage_record(row)
+            record['child_count'] = child_counts.get(row['id'], 0)
+            summaries.append(record)
+        return summaries
 
     def get_subagent_progress_summary(self, thread_id: str, message_id: int) -> dict[str, Any]:
         """只读汇总单条主消息关联的子代理用量，供实时进度高频复用。"""
@@ -3051,12 +3133,12 @@ class HubDatabase:
         return result
 
     def list_subagent_runs_for_message(self, thread_id: str, message_id: int) -> list[dict]:
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             return self._run_summaries(conn, 'r.thread_id=? AND r.message_id=?', (thread_id, message_id))
 
     def list_running_subagent_runs_for_message(self, thread_id: str, message_id: int) -> list[dict]:
         """查询指定消息下仍在运行的子代理，并复用摘要反序列化逻辑。"""
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             return self._run_summaries(
                 conn,
                 'r.thread_id=? AND r.message_id=? AND r.status=?',
@@ -3065,7 +3147,7 @@ class HubDatabase:
 
     def list_running_subagent_runs_for_thread(self, thread_id: str) -> list[dict]:
         """查询指定线程下仍在运行的子代理，并复用摘要反序列化逻辑。"""
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             return self._run_summaries(
                 conn,
                 'r.thread_id=? AND r.status=?',
@@ -3074,7 +3156,7 @@ class HubDatabase:
 
     def list_running_subagent_runs_from_message(self, thread_id: str, cutoff_message_id: int) -> list[dict]:
         """查询指定线程从某条消息起仍在运行的子代理。"""
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             return self._run_summaries(
                 conn,
                 'r.thread_id=? AND r.message_id>=? AND r.status=?',
@@ -3088,7 +3170,7 @@ class HubDatabase:
         if not normalized_thread_id or normalized_message_id <= 0:
             return False, ''
         normalized_run_id = str(run_id or '').strip()
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             message = conn.execute(
                 'SELECT status FROM messages WHERE id=? AND thread_id=?',
                 (normalized_message_id, normalized_thread_id),
@@ -3110,13 +3192,151 @@ class HubDatabase:
                     return True, f'run_{run_status}'
         return False, ''
 
-    def get_subagent_run(self, run_id: str, *, include_internal: bool = False) -> dict | None:
-        with self._lock, self._connect() as conn:
+    def get_subagent_run_version(self, run_id: str) -> str | None:
+        """轻量读取子代理版本指纹：只查 subagent_runs 标量与子数量/更新时间，不 JOIN 冷表、不反序列化 JSON。"""
+        with closing(self._reader()) as conn:
+            row = conn.execute(self._run_version_sql + ' WHERE r.id=?', (run_id,)).fetchone()
+        if not row:
+            return None
+        return self._format_subagent_run_version(
+            row['updated_at'], row['status'], row['tool_count'], row['finished_at'],
+            row['duration_ms'], row['thinking_len'], row['_ver_content_len'],
+            row['input_tokens'], row['output_tokens'], row['cost_usd'],
+            row['_ver_child_count'], row['_ver_child_updated_at'],
+        )
+
+    def get_subagent_run_diff(self, run_id: str, path: str = '') -> dict | None:
+        """只读获取子代理 diff：仅查 file_changes_json 与 diff_excerpt，跳过无关大字段及树查询。"""
+        with closing(self._reader()) as conn:
+            row = conn.execute(
+                'SELECT r.file_changes_json, b.file_changes_json AS _blob_file_changes_json, r.diff_excerpt '
+                'FROM subagent_runs r LEFT JOIN subagent_run_blobs b ON b.run_id=r.id '
+                'WHERE r.id=?',
+                (run_id,),
+            ).fetchone()
+        if not row:
+            return None
+        blob_changes = row['_blob_file_changes_json']
+        if blob_changes is not None and blob_changes not in ('', '[]'):
+            changes_json = blob_changes
+        else:
+            changes_json = row['file_changes_json'] or '[]'
+        changes = _json_value(changes_json, [])
+        if isinstance(changes, list) and changes:
+            from . import subagent_snapshot
+            diff_text = subagent_snapshot.inspect_run_change(changes, path)
+        else:
+            diff_text = row['diff_excerpt'] or ''
+        return dict(run_id=run_id, path=path, diff=diff_text)
+
+    def list_subagent_run_details_for_message(
+        self,
+        thread_id: str,
+        message_id: int,
+        *,
+        include_internal: bool = False,
+        include_diff: bool = True,
+    ) -> list[dict]:
+        """批量只读获取消息关联的子代理详情（含 children/ancestors/version），消除 N+1 与写锁争用。"""
+        with closing(self._reader()) as conn:
+            rows = conn.execute(
+                self._run_detail_sql + ' WHERE r.thread_id=? AND r.message_id=? ORDER BY r.created_at ASC, r.id',
+                (thread_id, message_id),
+            ).fetchall()
+            if not rows:
+                return []
+            run_ids = [row['id'] for row in rows]
+            children_by_parent: dict[str, list[dict]] = {}
+            for start in range(0, len(run_ids), 500):
+                batch = run_ids[start:start + 500]
+                marks = ','.join('?' for _ in batch)
+                for child in self._run_summaries(conn, f'r.parent_run_id IN ({marks})', tuple(batch)):
+                    children_by_parent.setdefault(child['parent_run_id'], []).append(child)
+
+            ancestor_nodes: dict[str, dict] = {
+                row['id']: {
+                    'id': row['id'],
+                    'parent_run_id': row['parent_run_id'] or '',
+                    'depth': row['depth'],
+                    'harness': row['harness'],
+                    'harness_name': row['harness_name'],
+                    'model': row['model'],
+                    'status': row['status'],
+                    'task_preview': (row['task'] or '')[:160],
+                }
+                for row in rows
+            }
+            missing_parents = list(dict.fromkeys(
+                node['parent_run_id']
+                for node in ancestor_nodes.values()
+                if node['parent_run_id'] and node['parent_run_id'] not in ancestor_nodes
+            ))
+            for start in range(0, len(missing_parents), 500):
+                batch = missing_parents[start:start + 500]
+                marks = ','.join('?' for _ in batch)
+                extra_rows = conn.execute(
+                    f"""
+                    WITH RECURSIVE chain(id, parent_run_id) AS (
+                        SELECT id, parent_run_id FROM subagent_runs WHERE id IN ({marks})
+                        UNION SELECT r.id, r.parent_run_id FROM subagent_runs r JOIN chain ON r.id=chain.parent_run_id
+                    )
+                    SELECT r.id, r.parent_run_id, r.depth, r.harness, r.harness_name, r.model, r.status,
+                           substr(r.task, 1, 160) AS task_preview
+                    FROM chain JOIN subagent_runs r USING(id)
+                    """,
+                    batch,
+                ).fetchall()
+                for item in extra_rows:
+                    ancestor_nodes[item['id']] = {
+                        'id': item['id'],
+                        'parent_run_id': item['parent_run_id'] or '',
+                        'depth': item['depth'],
+                        'harness': item['harness'],
+                        'harness_name': item['harness_name'],
+                        'model': item['model'],
+                        'status': item['status'],
+                        'task_preview': item['task_preview'],
+                    }
+
+        runs = []
+        for row in rows:
+            run = self._run_record(row, include_internal=include_internal, include_diff=include_diff)
+            children = children_by_parent.get(row['id'], [])
+            run['children'] = children
+            ancestors = []
+            cur_id = row['id']
+            visited: set[str] = set()
+            while cur_id and cur_id not in visited:
+                visited.add(cur_id)
+                node = ancestor_nodes.get(cur_id)
+                if node is None:
+                    break
+                ancestors.append({k: v for k, v in node.items() if k != 'parent_run_id'})
+                cur_id = node['parent_run_id']
+            ancestors.sort(key=lambda item: item['depth'])
+            run['ancestors'] = ancestors
+            child_updated_at = max((float(c.get('updated_at') or 0.0) for c in children), default=0.0)
+            run['version'] = self._format_subagent_run_version(
+                row['updated_at'], row['status'], row['tool_count'], row['finished_at'],
+                row['duration_ms'], row['thinking_len'], len(row['content'] or ''),
+                row['input_tokens'], row['output_tokens'], row['cost_usd'],
+                len(children), child_updated_at,
+            )
+            runs.append(run)
+        return runs
+
+    def get_subagent_run(
+        self,
+        run_id: str,
+        *,
+        include_internal: bool = False,
+        include_diff: bool = True,
+    ) -> dict | None:
+        with closing(self._reader()) as conn:
             row = conn.execute(self._run_detail_sql + ' WHERE r.id=?', (run_id,)).fetchone()
             if not row:
                 return None
-            run = self._run_record(row, include_internal=include_internal)
-            run['children'] = self._run_summaries(conn, 'r.parent_run_id=?', (run_id,))
+            children = self._run_summaries(conn, 'r.parent_run_id=?', (run_id,))
             ancestors = conn.execute("""
                 WITH RECURSIVE chain(id, parent_run_id) AS (
                     SELECT id,parent_run_id FROM subagent_runs WHERE id=?
@@ -3124,9 +3344,18 @@ class HubDatabase:
                 )
                 SELECT r.id,r.depth,r.harness,r.harness_name,r.model,r.status,substr(r.task,1,160) AS task_preview
                 FROM chain JOIN subagent_runs r USING(id) ORDER BY r.depth
-            """, (run_id,))
-            run['ancestors'] = [dict(item) for item in ancestors]
-            return run
+            """, (run_id,)).fetchall()
+        run = self._run_record(row, include_internal=include_internal, include_diff=include_diff)
+        run['children'] = children
+        run['ancestors'] = [dict(item) for item in ancestors]
+        child_updated_at = max((float(c.get('updated_at') or 0.0) for c in children), default=0.0)
+        run['version'] = self._format_subagent_run_version(
+            row['updated_at'], row['status'], row['tool_count'], row['finished_at'],
+            row['duration_ms'], row['thinking_len'], len(row['content'] or ''),
+            row['input_tokens'], row['output_tokens'], row['cost_usd'],
+            len(children), child_updated_at,
+        )
+        return run
 
     def _messages_with_runs(self, thread_id, rows):
         messages = [self._row_to_message(row) for row in rows]
@@ -3150,7 +3379,7 @@ class HubDatabase:
         assistants = [msg for msg in messages if msg['role'] == 'assistant']
         if assistants:
             grouped = {}
-            with self._lock, self._connect() as conn:
+            with closing(self._reader()) as conn:
                 for run in self._run_summaries(conn, 'r.thread_id=? AND r.message_id BETWEEN ? AND ?',
                                                (thread_id, assistants[0]['id'], assistants[-1]['id'])):
                     grouped.setdefault(run['message_id'], []).append(run)
@@ -3159,12 +3388,12 @@ class HubDatabase:
         return self._restore_flags(thread_id, messages)
 
     def message_exists(self, thread_id, message_id):
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             return conn.execute('SELECT 1 FROM messages WHERE thread_id=? AND id=?',
                                 (thread_id, message_id)).fetchone() is not None
 
     def list_messages(self, thread_id: str, *, slim=False) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             rows = conn.execute(
                 f"SELECT {SLIM_COLUMNS if slim else '*'} FROM messages WHERE thread_id = ? ORDER BY id ASC",
                 (thread_id,),
@@ -3172,13 +3401,13 @@ class HubDatabase:
         return self._messages_with_runs(thread_id, rows)
 
     def has_multiple_completed_replies(self, thread_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             return conn.execute("""SELECT 1 FROM messages WHERE thread_id=? AND role='assistant'
                 AND status='done' LIMIT 1 OFFSET 1""", (thread_id,)).fetchone() is not None
 
     def list_title_messages(self, thread_id: str) -> list[dict]:
         # 只取首轮与最新一轮的可见内容，不加载思考、工具记录和子代理历史。
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             rows = conn.execute("""WITH bounds AS (
                 SELECT (SELECT id FROM messages WHERE thread_id=:tid AND role='user'
                         ORDER BY id LIMIT 1 OFFSET 1) AS second_user,
@@ -3191,12 +3420,12 @@ class HubDatabase:
                 for r in rows]
 
     def instruction_receipt(self, thread_id, mid, key):
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             row = conn.execute('SELECT instructions_json FROM messages WHERE id=? AND thread_id=?', (mid,thread_id)).fetchone()
         return next((i for i in json.loads(row[0]) if i['id']==key), None) if row else None
 
     def message_trace(self, thread_id: str, message_id: int) -> dict | None:
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             row = conn.execute('SELECT id, thinking, tool_events_json, stage_metrics_json '
                                'FROM messages WHERE thread_id=? AND id=?', (thread_id, message_id)).fetchone()
         if row is None:
@@ -3208,7 +3437,7 @@ class HubDatabase:
     def message_page(self, thread_id: str, before: int | None = None, *, slim=False) -> dict:
         cutoff = " AND id < ?" if before is not None else ""
         args = (thread_id, before) if cutoff else (thread_id,)
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             rows = conn.execute(f"SELECT {SLIM_COLUMNS if slim else '*'} FROM messages WHERE thread_id = ?" + cutoff +
                                 " ORDER BY id DESC LIMIT 17", args).fetchall()
         messages = self._messages_with_runs(thread_id, reversed(rows[:16]))
@@ -3402,7 +3631,7 @@ class HubDatabase:
         with self._lock:
             self._before_write()
             with self._connect() as conn:
-                sessions = self.get_thread(thread_id)['engine_sessions']
+                sessions = self._thread_from_conn(conn, thread_id)['engine_sessions']
                 sessions = {key: val for key, val in sessions.items() if val.get('synced_msg_id', 0) < cutoff}
                 conn.execute('DELETE FROM compact_context WHERE thread_id=? AND cutoff>=?', (thread_id, cutoff))
                 conn.execute('DELETE FROM compact_events WHERE thread_id=? AND after_msg_id>=?', (thread_id, cutoff))
@@ -3698,7 +3927,9 @@ class HubDatabase:
         historical_name = ''
         for field in ('account_label', 'account_name', 'billing_provider_name'):
             candidate = str(row[field] or '').strip()
-            if (candidate and candidate != '__untracked__' and candidate != account_id
+            if (candidate and candidate != '__untracked__'
+                    and candidate.lower() != 'default'
+                    and candidate != account_id
                     and not re.fullmatch(r'[0-9a-fA-F]{32}', candidate)):
                 historical_name = candidate
                 break
@@ -3961,8 +4192,13 @@ class HubDatabase:
                 return cached[2]
         result = self._read_usage(days, rev)
         result["by_account"] = self.query_account_model_usage(days)
-        start_dt = (datetime.datetime(day.year, day.month, day.day, tzinfo=_app_tz())
+        app_tz = _app_tz()
+        start_dt = (datetime.datetime(day.year, day.month, day.day, tzinfo=app_tz)
                     - datetime.timedelta(days=days - 1))
+        # 先用 Unix 秒数值界定东八区日窗口 [start_ts, end_ts)，再做日期格式化，
+        # 避免对窗口外全部历史记录执行 fromtimestamp/strftime。
+        start_ts = start_dt.timestamp()
+        end_ts = (start_dt + datetime.timedelta(days=days)).timestamp()
         with self._usage_cache_lock:
             # 与账号总量共用逐行缓存；每行只扫描一次，再按东八区日期聚合。
             state = self._account_usage_state
@@ -3974,8 +4210,10 @@ class HubDatabase:
             for record_kind in ('msg_records', 'run_records'):
                 for row_id, rec in state[record_kind].items():
                     try:
-                        date_key = datetime.datetime.fromtimestamp(
-                            float(rec['created_at']), _app_tz()).strftime('%Y-%m-%d')
+                        cts = float(rec['created_at'])
+                        if not math.isfinite(cts) or cts < start_ts or cts >= end_ts:
+                            continue
+                        date_key = _usage_day_key(cts, app_tz)
                     except (TypeError, ValueError, OSError, OverflowError):
                         continue
                     records = records_by_date.get(date_key)
@@ -4499,7 +4737,7 @@ class HubDatabase:
             return conn.execute('SELECT engine, model, tokens FROM reported_context_windows').fetchall()
 
     def get_setting(self, key: str, default: Any = None) -> Any:
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
             if not row:
                 return default
@@ -4510,7 +4748,7 @@ class HubDatabase:
 
     def get_setting_with_meta(self, key: str, default: Any = None) -> tuple[Any, float]:
         """返回设置值及更新时间；缺失或损坏时回退 default 与 0。"""
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             row = conn.execute("SELECT value_json, updated_at FROM settings WHERE key = ?", (key,)).fetchone()
             if not row:
                 return default, 0.0
@@ -4635,7 +4873,7 @@ class HubDatabase:
     def mutate_settings_json(self, keys, mutator):
         """在 BEGIN IMMEDIATE 事务中读取、修改并写回指定 settings JSON 键。
 
-        mutator 接收键到已解码值的映射；仅发生实际变化的键会写回，避免蓝绿双槽
+        mutator 接收键到已解码值的映射；仅发生实际变化的键会写回，避免多实例
         各自基于旧快照覆盖对方刚清理的冷却记录。
         """
         key_list = list(dict.fromkeys(keys))
@@ -5587,7 +5825,7 @@ class HubDatabase:
         lease_sec: float = 120.0,
         now_ts: float | None = None,
     ) -> dict[str, Any] | None:
-        """原子领取一条 waiting 接力规则：条件 UPDATE 写租约，防蓝绿双槽重复触发。
+        """原子领取一条 waiting 接力规则：条件 UPDATE 写租约，防多实例重复触发。
 
         仅当已齐活、无运行中上游、无有效运行租约且规则可领取时写入租约。
         """
@@ -6784,7 +7022,7 @@ class HubDatabase:
         lease_sec: float = 900.0,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """原子领取到期的 enabled 轮询触发器，写入租约防蓝绿双槽重复触发。
+        """原子领取到期的 enabled 轮询触发器，写入租约防多实例重复触发。
 
         到期判定：lease_until <= now 且 last_checked_at + poll_interval_sec <= now。
         轮询型类型覆盖 'poll'（既有约定）与 'email_imap' / 'web_watch'
