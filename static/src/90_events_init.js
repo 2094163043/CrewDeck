@@ -199,6 +199,10 @@
         const res=await apiFetch('/api/gateways/bind-cli',{method:'POST',body:JSON.stringify({
           engine,provider_id:saved.id,name,activate
         })});
+        // 用户明确勾选「立即激活」挂载新渠道时，解除该引擎旧的固定账号锁，让底栏与模型目录同步切到新激活渠道。
+        if(activate && state.selectedEngine===engine && state.selectedAccountMode==='fixed' && typeof rememberMainAccount==='function'){
+          rememberMainAccount(engine,'auto','');
+        }
         applyGatewayResult(res);
       }
       if(form.isConnected){
@@ -238,7 +242,13 @@
     let clearKey = false;
     try {
       const res = await apiFetch('/api/gateways/' + path, {method, body: body ? JSON.stringify(body) : undefined});
-      if (path === 'bind-cli' || path === 'rebind-cli') state.gatewayBindModal = null;
+      if (path === 'bind-cli' || path === 'rebind-cli') {
+        state.gatewayBindModal = null;
+        // 显式勾选立即激活新绑定账号时，解除同引擎旧固定锁，避免底栏文案与新激活目录割裂。
+        if (body?.activate && body?.engine && state.selectedEngine === body.engine && state.selectedAccountMode === 'fixed' && typeof rememberMainAccount === 'function') {
+          rememberMainAccount(body.engine, 'auto', '');
+        }
+      }
       applyGatewayResult(res);
       clearKey = body?.source === 'sub2api';
       state.gatewayError = res.warning || '';
@@ -1718,6 +1728,17 @@
       else if(state.permissionMode==='delegate' ? modelMenu.tab==='main' : modelMenu.openedBy!=='mode')closeModelMenu(true);
       else{modelMenu.openedBy='model';switchModelPopoverTab('main');}
     });
+    // 手机顶栏极简模型胶囊：行为对齐输入框模型入口，直接打开/切换模型底部抽屉。
+    $('mobileTopModelBtn')?.addEventListener('click', () => {
+      if(!modelMenu)openModelSheet(undefined,false,'main','mobileTopModelBtn');
+      else if(state.permissionMode==='delegate' ? modelMenu.tab==='main' : modelMenu.openedBy!=='mode')closeModelMenu(true);
+      else{modelMenu.openedBy='mobileTopModelBtn';switchModelPopoverTab('main');}
+    });
+    // 手机输入框「+」：打开聚合附件、暂存、模型/模式、AI 出口与实时用量的底部抽屉。
+    $('mobileComposerPlusBtn')?.addEventListener('click', () => {
+      if(typeof openMobileComposerSheet==='function') openMobileComposerSheet();
+      else window.TailAIComposerHooks?.openMobileComposerSheet?.();
+    });
     $('exitChipBtn').addEventListener('click', () => openExitSheet(false));
     $('workspaceBtn').addEventListener('click', () => openWorkspaceSheet());
     bindMeters();
@@ -1785,6 +1806,8 @@
     let draftSaveTimer = null, resizeRaf = 0;
     const flushDraftSave = () => { if (draftSaveTimer) { clearTimeout(draftSaveTimer); draftSaveTimer = null; storeDraft(); } };
     const scheduleDraftSave = () => { clearTimeout(draftSaveTimer); draftSaveTimer = setTimeout(() => { draftSaveTimer = null; storeDraft(); }, 220); };
+    // 手机端单行输入框限制自动增高上限，桌面/平板保持原有 210px 上限。
+    const composerAutoMaxHeight = () => (window.matchMedia?.('(max-width: 640px)').matches ? 136 : 210);
     ta.addEventListener('input', event => {
       if(event.isComposing) hideSlashMenu(); else showSlashMenu();
       syncComposerActions();
@@ -1793,7 +1816,7 @@
         resizeRaf = requestAnimationFrame(() => {
           resizeRaf = 0;
           ta.style.height = 'auto';
-          ta.style.height = Math.min(ta.scrollHeight, 210) + 'px';
+          ta.style.height = Math.min(ta.scrollHeight, composerAutoMaxHeight()) + 'px';
         });
       }
     });
@@ -2921,9 +2944,19 @@
 
       const sexit = e.target.closest('[data-set-exit]');
       if (sexit) {
+        // 先核对固定接管态：已被本机网关/渠道默认/账号固定出口接管时，严禁弹误导性的「已切换」提示。
+        const effective = typeof resolveEffectiveExitInfo === 'function' ? resolveEffectiveExitInfo() : null;
+        const lockState = typeof exitEffectiveLockState === 'function'
+          ? exitEffectiveLockState(effective)
+          : { locked: Boolean(effective?.locked), lockHint: effective?.lockHint || '' };
+        if (lockState.locked) {
+          showToast(lockState.lockHint || effective?.lockHint || '当前出口已被固定接管，无法临时切换', 3200);
+          return;
+        }
         state.selectedExit = sexit.getAttribute('data-set-exit');
         rememberModelChoice();
         syncControlsUI();
+        if (typeof syncModelPopoverEgress === 'function') syncModelPopoverEgress();
         if ($('settingsPane')?.dataset.tab === 'network') {
           openSettingsSheet('network');
           showToast('已切换当前对话出口');

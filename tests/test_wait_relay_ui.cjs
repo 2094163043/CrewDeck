@@ -807,7 +807,7 @@ async function testRelayModalFromUpstreamCreateTarget() {
   assert.equal(mask.querySelector('.wr-modal-sub').textContent,
     '上游结束后自动新建下游会话并发送指令；等待期间不消耗额度。');
   assert.equal(mask.querySelector('.wr-prompt').placeholder,
-    '前置结束后要发送的指令，例如：继续完成下一步，或检查是否有遗漏更新…');
+    '输入前置结束后要发送的指令…');
   assertHandoffOptions(mask);
 
   // 候选排序：运行中的排前面；当前上游预选并锁定。

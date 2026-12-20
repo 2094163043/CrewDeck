@@ -135,6 +135,47 @@ for (const version of [undefined, 0, 1, 3, '2']) {
     assert.match(turns, /#3[\s\S]*bill-interrupted/);
     assert.equal(turns.includes('#4'), false);
   }
+
+// 当前会话账单：有效子代理进入主/子拆分与子代理模型账单，失败子代理（含大小写）全部排除。
+{
+  const {ctx, node} = fixture();
+  let opened = '';
+  ctx.setOpenedSheet((_title, html) => { opened = html; });
+  const message = (id, status, model, input, cached, output, cost, subagent_runs) => ({id, role: 'assistant', status,
+    engine: 'pi', model, content: '', input_tokens: input, cached_tokens: cached, output_tokens: output,
+    cost_usd: cost, created_at: 1796600000 + id, duration_ms: 1000,
+    stage_metrics: {input_tokens: input, cached_tokens: cached, output_tokens: output, cost_usd: cost,
+      cost_known: true, exact_usage: true, pricing: {pricing_known: true, multiplier: 1,
+        in_per_1m: 1, cache_per_1m: 0.1, out_per_1m: 2}},
+    subagent_runs});
+  ctx.state.messages = [
+    {id: 11, role: 'user', content: '子代理账单测试'},
+    message(12, 'done', 'bill-main', 100, 10, 20, 0.11, [
+      {status: 'done', harness: 'pi', model: 'bill-sub-ok', input_tokens: 200, cached_tokens: 20, output_tokens: 40, cost_usd: 0.05},
+      {status: 'failed', harness: 'pi', model: 'bill-sub-failed', input_tokens: 900, cached_tokens: 90, output_tokens: 900, cost_usd: 9.99},
+      {status: 'ERROR', harness: 'pi', model: 'bill-sub-error', input_tokens: 800, cached_tokens: 80, output_tokens: 800, cost_usd: 8.88},
+    ]),
+  ];
+  ctx.state.activeThreadId = 'thread';
+  ctx.state.activeThread = null;
+  ctx.state.modelPricing = {};
+  ctx.state.modelMetadataOverrides = {};
+  await ctx.openContextBreakdownSheet();
+  assert.match(opened, /class="session-token-split-bar/);
+  assert.match(opened, /class="tok-badge is-main"><b>主模型<\/b> 120 tok<\/span>/);
+  assert.match(opened, /class="tok-badge is-sub"><b>子代理<\/b> 240 tok · 1 次<\/span>/);
+  assert.match(opened, /合计 360 tok/);
+  assert.match(opened, /按模型分类计费账单（主模型）/);
+  assert.match(opened, /子代理按模型计费账单/);
+  assert.match(opened, /bill-sub-ok/);
+  assert.match(opened, /≈ \$0\.16/);
+  assert.match(opened, /<small class="bill-turn-sub">子代理\(1\) \+240<\/small>/);
+  for (const failed of ['bill-sub-failed', 'bill-sub-error', '$9.99', '$8.88'])
+    assert.equal(opened.includes(failed), false, '失败子代理混入账单：' + failed);
+  assert.equal((opened.match(/class="bill-no"/g) || []).length, 1, '逐轮明细仅保留一轮');
+  const turns = opened.split('逐轮阶段明细')[1];
+  assert.match(turns, /<td class="bill-model"><strong data-no="#1">bill-main<\/strong>[^]*?<small class="bill-turn-sub">子代理\(1\) \+240<\/small><\/td>/);
+}
 })().then(() => {
   console.log('失败用量前端单测通过：状态过滤、当前会话账单、usageCache v2 迁移与命中');
 }).catch(error => { console.error(error); process.exitCode = 1; });

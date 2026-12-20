@@ -1786,11 +1786,11 @@
     const options = [['github_mirror', '服务端镜像加速'], ['github_redirect', 'GitHub 重定向'], ['local', '仅本地']]
       .map(([value, label]) => `<option value="${value}"${config.mirror_mode === value ? ' selected' : ''}>${label}</option>`).join('');
     return `<details id="clientSyncFold" class="setting-fold client-sync-fold"${clientStore().clientAppsFoldOpen ? ' open' : ''}><summary>下载源与镜像（高级）</summary><div class="setting-fold-body"><form class="client-apps-form" data-client-config-form>
-      <label class="client-apps-field is-wide"><span>GitHub 仓库</span><input class="soft-input mono" name="github_repo" value="${clientEscape(config.github_repo)}" placeholder="owner/repo" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" autocomplete="off" /></label>
+      <label class="client-apps-field is-wide"><span>GitHub 仓库</span><input class="soft-input mono" name="github_repo" value="${clientEscape(config.github_repo)}" placeholder="输入仓库（owner/repo）" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" autocomplete="off" /></label>
       <label class="client-apps-field"><span>镜像模式</span><select class="soft-input" name="mirror_mode">${options}</select></label>
       <label class="client-apps-check"><input type="checkbox" name="auto_sync_assets"${config.auto_sync_assets ? ' checked' : ''} /><span>检查更新时自动下载安装包</span></label>
-      <label class="client-apps-field is-wide"><span>iOS TestFlight 地址</span><input class="soft-input mono" type="url" name="ios_testflight_url" value="${clientEscape(config.ios_testflight_url)}" placeholder="https://testflight.apple.com/..." autocomplete="off" /></label>
-      <label class="client-apps-field is-wide"><span>鸿蒙商店地址</span><input class="soft-input mono" type="url" name="harmony_store_url" value="${clientEscape(config.harmony_store_url)}" placeholder="https://appgallery.huawei.com/..." autocomplete="off" /></label>
+      <label class="client-apps-field is-wide"><span>iOS TestFlight 地址</span><input class="soft-input mono" type="url" name="ios_testflight_url" value="${clientEscape(config.ios_testflight_url)}" placeholder="输入 iOS 下载链接" autocomplete="off" /></label>
+      <label class="client-apps-field is-wide"><span>鸿蒙商店地址</span><input class="soft-input mono" type="url" name="harmony_store_url" value="${clientEscape(config.harmony_store_url)}" placeholder="输入鸿蒙下载链接" autocomplete="off" /></label>
       <div class="client-apps-form-actions"><button type="submit" class="soft-btn is-accent">保存配置</button><button type="button" class="soft-btn" data-client-action="sync-github">立即检查更新</button></div>
       ${errors.config ? `<p class="client-apps-error is-wide" role="status">配置加载失败：${clientEscape(errors.config)}</p>` : ''}
     </form></div></details>`;
@@ -2339,8 +2339,19 @@
     });
   }
 
+  // 原生桌面壳标记：检测到 window.TailAINative 时在根节点标记桌面外壳身份，供四端差异化样式识别。
+  function syncNativeDesktopAttrs() {
+    try {
+      if (typeof document === 'undefined' || !document.documentElement) return;
+      if (typeof window === 'undefined' || !window || !window.TailAINative) return;
+      document.documentElement.classList.add('is-native-desktop');
+      document.documentElement.setAttribute('data-client-shell', 'desktop');
+    } catch (_) {}
+  }
+
   // 原生壳身份变化才执行首次检查；重复 native-ready 不重复请求。
   async function activateNativeShell(forceCheck) {
+    syncNativeDesktopAttrs();
     const shell = getNativeShell();
     const store = clientStore();
     if (!shell.active || !shell.platform || !shell.version) {
@@ -2366,6 +2377,7 @@
 
   // 初始化只同步主题、注册回调和检查更新，不修改现有页面结构。
   async function initNativeClientBridge() {
+    syncNativeDesktopAttrs();
     registerNativeCallbacks();
     bindClientAppsEvents();
     bindClientUpdateBannerEvents();
@@ -2386,6 +2398,7 @@
   function mountNativeBridgeExports() {
     try {
       if (typeof window === 'undefined' || !window) return;
+      syncNativeDesktopAttrs();
       const previous = window.TailAINativeBridge && typeof window.TailAINativeBridge === 'object'
         ? window.TailAINativeBridge : {};
       window.TailAINativeBridge = Object.assign(previous, {

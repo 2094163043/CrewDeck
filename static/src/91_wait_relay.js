@@ -1810,7 +1810,7 @@ function initWaitRelay() {
     const fieldPrompt = makeElement('div', 'wr-field');
     fieldPrompt.appendChild(makeElement('span', 'wr-field-label', '接力指令'));
     const prompt = makeElement('textarea', 'wr-prompt');
-    prompt.placeholder = '前置结束后要发送的指令，例如：继续完成下一步，或检查是否有遗漏更新…';
+    prompt.placeholder = '输入前置结束后要发送的指令…';
     prompt.setAttribute('aria-label', '接力指令');
     prompt.spellcheck = false;
     // 编辑模式预填规则里的既有指令，避免用户从零重写。

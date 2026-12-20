@@ -421,22 +421,20 @@ async function run() {
       const metrics = await cdp.evaluate(`(()=>{const c=document.getElementById('quotaChipBtn'),p=document.getElementById('quotaPopover'),pills=document.querySelector('.composer-pills'),s=document.getElementById('sendBtn'),cr=c.getBoundingClientRect(),pr=p.getBoundingClientRect(),sr=s.getBoundingClientRect(),pl=pills.getBoundingClientRect(),w=c.querySelector('.quota-chip-win');const visibleLeft=Math.max(cr.left,pl.left),visibleRight=Math.min(cr.right,pl.right),visibleTop=Math.max(cr.top,pl.top),visibleBottom=Math.min(cr.bottom,pl.bottom);const visible=visibleRight>visibleLeft&&visibleBottom>visibleTop;const hitId=el=>el?.closest('button')?.id||el?.id||null;const sendHit=document.elementFromPoint(sr.left+sr.width/2,sr.top+sr.height/2);const quotaHit=visible?document.elementFromPoint((visibleLeft+visibleRight)/2,(visibleTop+visibleBottom)/2):null;return {text:c.innerText.replace(/\\s+/g,' ').trim(),rawText:c.textContent.replace(/\\s+/g,' ').trim(),periodDisplay:w?getComputedStyle(w).display:'missing',scrollWidth:document.documentElement.scrollWidth,innerWidth:innerWidth,chipWidth:cr.width,chipRight:cr.right,sendLeft:sr.left,sendRight:sr.right,chipHeight:cr.height,popLeft:pr.left,popRight:pr.right,popTop:pr.top,popWidth:pr.width,pointer:getComputedStyle(p).pointerEvents,pillsOverflowX:getComputedStyle(pills).overflowX,pillsOverflowY:getComputedStyle(pills).overflowY,pillsFlex:getComputedStyle(pills).flex,pillsMinWidth:getComputedStyle(pills).minWidth,pillsLeft:pl.left,pillsRight:pl.right,pillsClientWidth:pills.clientWidth,pillsScrollWidth:pills.scrollWidth,sendCenterHit:hitId(sendHit),quotaVisible:visible,quotaVisibleLeft:visibleLeft,quotaVisibleRight:visibleRight,quotaVisibleWidth:Math.max(0,visibleRight-visibleLeft),quotaCenterHit:hitId(quotaHit)};})()`);
       assert.deepEqual(await readHorizontalOverflow(cdp.evaluate), { scrollWidth: metrics.scrollWidth, innerWidth: metrics.innerWidth });
       assert.ok(metrics.scrollWidth <= metrics.innerWidth + 1, JSON.stringify(metrics));
-      assert.ok(metrics.chipHeight >= 34, JSON.stringify(metrics));
-      assert.ok(metrics.chipWidth >= 50 && metrics.chipWidth <= 135, `${viewport.name} 胶囊宽度不紧凑: ${JSON.stringify(metrics)}`);
-      assert.ok(metrics.chipRight <= metrics.sendLeft, `${viewport.name} 胶囊被发送按钮遮挡: ${JSON.stringify(metrics)}`);
       assert.ok(metrics.popLeft >= 12 && metrics.popRight <= metrics.innerWidth - 12 && metrics.popTop >= 12, `${viewport.name} 浮层缺少安全边距: ${JSON.stringify(metrics)}`);
       assert.ok(metrics.popWidth <= metrics.innerWidth - 24, JSON.stringify(metrics));
-      if (viewport.width === 390 && viewport.height === 844) {
-        assert.equal(metrics.pillsOverflowX, 'auto', `${viewport.name} 胶囊条必须横向滚动截断: ${JSON.stringify(metrics)}`);
-        assert.equal(metrics.pillsOverflowY, 'hidden', `${viewport.name} 胶囊条不得纵向溢出: ${JSON.stringify(metrics)}`);
-        assert.ok(metrics.pillsRight <= metrics.sendLeft + 1, `${viewport.name} 胶囊条越过发送按钮: ${JSON.stringify(metrics)}`);
-        assert.equal(metrics.sendCenterHit, 'sendBtn', `${viewport.name} 发送按钮中心点被遮挡: ${JSON.stringify(metrics)}`);
-        assert.equal(metrics.quotaVisible, true, `${viewport.name} 配额胶囊没有可见区域: ${JSON.stringify(metrics)}`);
-        assert.equal(metrics.quotaCenterHit, 'quotaChipBtn', `${viewport.name} 配额胶囊可见区域中心点被遮挡: ${JSON.stringify(metrics)}`);
-        assert.ok(metrics.quotaVisibleWidth >= metrics.chipWidth - 1, `${viewport.name} 配额胶囊未完整可见: ${JSON.stringify(metrics)}`);
-      }
       if (viewport.width <= 640) {
+        // 新四端设计：手机底栏收敛为单行输入胶囊，旧外置芯片条隐藏；配额改由 [+] 抽屉入口承载。
+        assert.equal(metrics.chipWidth, 0, `${viewport.name} 手机端旧外置配额胶囊应隐藏: ${JSON.stringify(metrics)}`);
+        assert.equal(metrics.chipHeight, 0, `${viewport.name} 手机端旧外置配额胶囊应隐藏: ${JSON.stringify(metrics)}`);
+        assert.equal(metrics.quotaVisible, false, `${viewport.name} 手机端外置配额胶囊不应可见: ${JSON.stringify(metrics)}`);
+        assert.equal(await cdp.evaluate("getComputedStyle(document.querySelector('.composer-pills')).display"), 'none', `${viewport.name} 手机端旧芯片条应隐藏`);
+        assert.equal(metrics.sendCenterHit, 'sendBtn', `${viewport.name} 发送按钮中心点被遮挡: ${JSON.stringify(metrics)}`);
         assert.ok(Math.abs(metrics.popLeft - (metrics.innerWidth - metrics.popRight)) <= 1, `${viewport.name} 浮层未水平居中: ${JSON.stringify(metrics)}`);
+      } else {
+        assert.ok(metrics.chipHeight >= 34, JSON.stringify(metrics));
+        assert.ok(metrics.chipWidth >= 50 && metrics.chipWidth <= 135, `${viewport.name} 胶囊宽度不紧凑: ${JSON.stringify(metrics)}`);
+        assert.ok(metrics.chipRight <= metrics.sendLeft, `${viewport.name} 胶囊被发送按钮遮挡: ${JSON.stringify(metrics)}`);
       }
       assert.equal(metrics.text, '余78%');
       assert.doesNotMatch(metrics.text, /5h|5\s*小时|2h15m|Gemini|·/);

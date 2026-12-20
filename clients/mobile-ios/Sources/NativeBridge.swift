@@ -18,7 +18,7 @@ final class NativeBridge: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     static func currentVersion() -> String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.1"
     }
 
     static var scriptSource: String {

@@ -1301,7 +1301,7 @@ async function main() {
             tc.name + '：默认提示为仅发指令', probe.handoffHint);
           must(probe.subText === '保存后将自动新建会话并切入，待所选前置结束后自动接力。' && !probe.subText.includes('注入指令'),
             tc.name + '：blankTarget 副标题使用自然的发送指令文案', probe.subText);
-          must(probe.promptPlaceholder === '前置结束后要发送的指令，例如：继续完成下一步，或检查是否有遗漏更新…',
+          must(probe.promptPlaceholder === '输入前置结束后要发送的指令…',
             tc.name + '：指令框占位文案符合接力场景', probe.promptPlaceholder);
           // 两项按钮不得横向溢出或折行，并全部落在弹窗可视区域内。
           const modalRect = await evalJs(`(() => {

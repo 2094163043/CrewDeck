@@ -38,6 +38,7 @@
   let lastPopupSignature = '';
   let current = null;
   let wrappedHandler = null;
+  let returnToMobileComposer = false;
 
   function domDocument() {
     return (root && root.document) || (typeof document !== 'undefined' ? document : null);
@@ -432,7 +433,7 @@
   function popoverHtml(ctx, now = Date.now()) {
     const names = ctx.windows.map(win => `${win.label}:${win.used_pct}:${win.reset_at}:${win.reset_at_iso}`).join('|');
     const remote = ctx.remote ? JSON.stringify([ctx.remote.remaining_text, ctx.remote.remaining, ctx.remote.used_text, ctx.remote.total_text, ctx.remote.unlimited, ctx.remote.updated_at, ctx.remote.provider_id]) : '';
-    const signature = JSON.stringify([ctx.engine, ctx.accountName, ctx.groupLabel, names, remote, ctx.cooldown?.until || ctx.cooldown?.raw?.model || 'cd', ctx.card?.stale, ctx.card?.error, busy]);
+    const signature = JSON.stringify([ctx.engine, ctx.accountName, ctx.groupLabel, names, remote, ctx.cooldown?.until || ctx.cooldown?.raw?.model || 'cd', ctx.card?.stale, ctx.card?.error, busy, returnToMobileComposer]);
     const pop = byId('quotaPopover');
     if (pop && lastPopupSignature === signature && pop.childElementCount) { position(); return; }
     lastPopupSignature = signature;
@@ -442,7 +443,13 @@
     const empty = !ctx.windows.length && !ctx.remote ? '<div class="quota-detail-empty">暂无可展示的配额窗口。点击下方按钮查询最新用量。</div>' : '';
     const model = ctx.model ? `<div class="quota-detail-context">模型 ${escapeHtml(ctx.model)}${ctx.groupLabel ? ` · ${escapeHtml(ctx.groupLabel)}` : ''}</div>` : (ctx.groupLabel ? `<div class="quota-detail-context">${escapeHtml(ctx.groupLabel)}</div>` : '');
     const refreshLabel = ctx.capabilities?.quota_display_mode === 'remote_balance' ? '刷新余额' : '刷新配额';
-    const html = `<header class="quota-detail-head"><div><strong>${escapeHtml(engineLabel(ctx))}</strong><span>${escapeHtml(ctx.accountName)}</span></div><span class="quota-detail-live${ctx.card?.stale ? ' is-stale' : ''}">${ctx.remote ? '渠道余额' : ctx.card?.stale ? '历史快照' : ctx.card ? '配额快照' : '待探测'}</span></header>
+    const liveHtml = `<span class="quota-detail-live${ctx.card?.stale ? ' is-stale' : ''}">${ctx.remote ? '渠道余额' : ctx.card?.stale ? '历史快照' : ctx.card ? '配额快照' : '待探测'}</span>`;
+    const closeBtn = '<button type="button" class="overlay-close-btn dialog-close-btn" data-quota-close="1" aria-label="关闭">✕</button>';
+    const navHtml = returnToMobileComposer
+      ? `<div class="quota-detail-nav"><button type="button" class="overlay-back-btn" data-quota-back="1" aria-label="返回输入与工具">← 返回</button>${closeBtn}</div>`
+      : '';
+    const headRight = returnToMobileComposer ? liveHtml : `<div class="quota-detail-head-right">${liveHtml}${closeBtn}</div>`;
+    const html = `${navHtml}<header class="quota-detail-head"><div><strong>${escapeHtml(engineLabel(ctx))}</strong><span>${escapeHtml(ctx.accountName)}</span></div>${headRight}</header>
       ${model}${cooldown}${stale}${error}${empty}<div class="quota-detail-windows">${remoteBalanceHtml(ctx)}${ctx.windows.map(win => windowHtml(win, now)).join('')}</div>
       <div class="quota-detail-actions"><button type="button" class="quota-detail-refresh" data-quota-refresh${busy ? ' disabled aria-busy="true"' : ''}>${busy ? '查询中…' : ctx.card || ctx.remote ? refreshLabel : '查询配额'}</button><button type="button" class="quota-detail-panel" data-quota-open-panel>打开用量面板</button></div>`;
     if (pop) pop.innerHTML = html;
@@ -452,7 +459,16 @@
   function position() {
     const pop = byId('quotaPopover'), chip = byId('quotaChipBtn');
     if (!pop || pop.hidden || !chip?.getBoundingClientRect) return;
-    const rect = chip.getBoundingClientRect(), vw = root.visualViewport?.width || root.innerWidth || 390, vh = root.visualViewport?.height || root.innerHeight || 844;
+    const doc = domDocument();
+    const rect = chip.getBoundingClientRect();
+    const vw = root.visualViewport?.width || root.innerWidth || 390, vh = root.visualViewport?.height || root.innerHeight || 844;
+    const chipHidden = (Number(rect.width) || 0) === 0 && (Number(rect.height) || 0) === 0;
+    // 配额胶囊在手机单行输入框中被收起时，改用输入岛或可视视口底部作为安全锚点，绝不把浮层甩到 top:12px 挡住顶栏。
+    const island = chipHidden ? doc?.querySelector?.('.composer-island') : null;
+    const islandRect = island?.getBoundingClientRect?.();
+    const islandUsable = islandRect && ((Number(islandRect.width) || 0) > 0 || (Number(islandRect.height) || 0) > 0);
+    const anchorTop = chipHidden ? (islandUsable ? islandRect.top : vh - 72) : rect.top;
+    const anchorBottom = chipHidden ? (islandUsable ? islandRect.bottom : vh - 12) : rect.bottom;
     const pad = 12, gap = 7, width = Math.min(pop.offsetWidth || 340, Math.max(0, vw - pad * 2));
     const maxLeft = Math.max(pad, vw - width - pad);
     const left = vw <= 640 ? Math.max(pad, Math.round((vw - width) / 2)) : Math.max(pad, Math.min(rect.right - width, maxLeft));
@@ -461,12 +477,12 @@
     pop.style.maxWidth = 'calc(100vw - 24px)';
     pop.style.maxHeight = `${maxHeight}px`;
     const height = Math.min(pop.offsetHeight || 300, maxHeight);
-    let top = rect.top - height - gap;
-    if (top < pad) top = rect.bottom + gap;
+    let top = anchorTop - height - gap;
+    if (top < pad) top = chipHidden ? Math.max(pad, anchorTop - height - gap) : anchorBottom + gap;
     top = Math.max(pad, Math.min(top, Math.max(pad, vh - height - pad)));
     pop.style.left = `${Math.round((root.visualViewport?.offsetLeft || 0) + left)}px`;
     pop.style.top = `${Math.round(top)}px`;
-    pop.style.transformOrigin = top < rect.top ? 'center bottom' : 'center top';
+    pop.style.transformOrigin = top < anchorTop ? 'center bottom' : 'center top';
   }
   function renderChipText(el, copy) {
     const prefix = copy.period ? `${copy.period} ` : '';
@@ -516,7 +532,8 @@
         typeof state !== 'undefined' ? state.activeThreadId : '', typeof state !== 'undefined' ? state.activePcSessionId : '', typeof state !== 'undefined' ? state.usageCache?.quotas?.length : 0,
         typeof state !== 'undefined' ? state.providerQuotaLive : null]);
       // 只响应上下文或快照变化，不观察自己渲染出的 DOM，彻底避免观察器自触发。
-      if (!force && next === lastObserved) return;
+      // MutationObserver 回调首参为变更记录数组（恒真），仅显式 true 才视为强制刷新，避免自触发渲染死循环。
+      if (force !== true && next === lastObserved) return;
       lastObserved = next;
       render();
       if (!byId('quotaPopover')?.hidden) popoverHtml(current);
@@ -529,7 +546,13 @@
     observer = new root.MutationObserver(syncSoon);
     observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-pc-eng', 'data-pty-login'] });
   }
-  function close(immediate) {
+  function close(immediate, opts = null) {
+    const wasReturn = returnToMobileComposer;
+    returnToMobileComposer = false;
+    if (!opts?.fromPop && !opts?.keepOverlayStack) {
+      if (wasReturn) root.CrewDeckOverlayNav?.remove?.('mobile-composer');
+      else root.CrewDeckOverlayNav?.remove?.('quota-popover');
+    }
     const pop = byId('quotaPopover'), chip = byId('quotaChipBtn');
     if (pop) {
       if (!immediate && pop.classList?.contains?.('is-open') && typeof pop.classList.remove === 'function') {
@@ -541,15 +564,19 @@
         return;
       }
       pop.hidden = true;
-      pop.classList.remove('is-open', 'is-closing');
-      pop.style.pointerEvents = '';
+      pop.classList?.remove?.('is-open', 'is-closing');
+      if (pop.style) pop.style.pointerEvents = '';
     }
-    if (chip) chip.setAttribute('aria-expanded', 'false');
+    if (chip && typeof chip.setAttribute === 'function') chip.setAttribute('aria-expanded', 'false');
     lastPopupSignature = '';
   }
-  function open() {
+  function open(opts = null) {
+    returnToMobileComposer = Boolean(opts?.returnToMobileComposer);
     const pop = byId('quotaPopover'), chip = byId('quotaChipBtn');
-    if (!pop || !chip || !current?.visible) return;
+    if (!pop || !chip) return;
+    // 手机「+」抽屉触发时配额胶囊可能被收起，允许按最新解析结果打开浮层。
+    if (!current) current = resolve();
+    if (!current) return;
     pop.hidden = false;
     pop.classList.remove('is-closing');
     pop.classList.add('is-open');
@@ -557,6 +584,15 @@
     chip.setAttribute('aria-expanded', 'true');
     popoverHtml(current);
     if (typeof root.closeMeter === 'function') root.closeMeter();
+    const fromMobileComposer = returnToMobileComposer;
+    root.CrewDeckOverlayNav?.push?.('quota-popover', () => {
+      if (fromMobileComposer) {
+        close(true, { fromPop: true });
+        root.openMobileComposerSheet?.({ fromPop: true });
+      } else {
+        close(true, { fromPop: true });
+      }
+    });
   }
   function toggle() {
     if (byId('quotaPopover')?.hidden) open(); else close();
@@ -634,6 +670,18 @@
     if (doc.hidden) stopTimer(); else { render(); startTimer(); }
   }
   function onClick(event) {
+    if (event.target.closest('[data-quota-back]')) {
+      event.preventDefault();
+      root.CrewDeckOverlayNav?.removeTopIf?.('quota-popover');
+      close(true, { keepOverlayStack: true });
+      root.openMobileComposerSheet?.({ fromBack: true });
+      return;
+    }
+    if (event.target.closest('[data-quota-close]')) {
+      event.preventDefault();
+      close();
+      return;
+    }
     if (event.target.closest('[data-quota-refresh]')) { event.preventDefault(); void refresh(); return; }
     if (event.target.closest('[data-quota-open-panel]')) {
       event.preventDefault();
@@ -695,8 +743,8 @@
     pendingSync = null;
     observer?.disconnect();
     observer = null;
-    byId('quotaChipBtn')?.removeEventListener('click', toggle);
-    byId('quotaPopover')?.removeEventListener('click', onClick);
+    byId('quotaChipBtn')?.removeEventListener?.('click', toggle);
+    byId('quotaPopover')?.removeEventListener?.('click', onClick);
     doc?.removeEventListener?.('pointerdown', onPointer, true);
     doc?.removeEventListener?.('keydown', onKey, true);
     doc?.removeEventListener?.('visibilitychange', onVisibility);

@@ -111,11 +111,11 @@
   </script>
   <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/static/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="/static/app.css?v=53ef4ee407" />
+  <link rel="stylesheet" href="/static/app.css?v=f25c72c08f" />
   <link rel="stylesheet" href="/static/styles.css?v=20261219-auth" />
   <link rel="preload" href="/static/vendor/markdown-it.min.js?v=20261206-perf" as="script" />
   <link rel="preload" href="/static/vendor/purify.min.js?v=20261206-perf" as="script" />
-  <script defer src="/static/app.js?v=1f5ef1d6c0"></script>
+  <script defer src="/static/app.js?v=ac760fb3a1"></script>
 </head>
 <body>
   <div id="loadBar" aria-hidden="true"></div>
@@ -216,6 +216,7 @@
             <span id="workspaceName">默认远程 AI 空间</span>
             <span class="chevron" data-ic="chevronDown"></span>
           </button>
+          <button id="mobileTopModelBtn" class="mobile-top-model-btn" type="button" aria-expanded="false" aria-controls="modelPopover" aria-haspopup="dialog" title="切换引擎、模型与执行模式"><span id="mobileTopModelDot" class="provider-dot" aria-hidden="true"></span><span id="mobileTopModelLabel">Antigravity</span><span class="chevron" data-ic="chevronDown" aria-hidden="true"></span></button>
         </div>
 
         <div class="fh-right">
@@ -346,58 +347,60 @@
             <!-- 本机会话转云端时的附件随行提示：仅模式 A 展示，内容由 10_shell_threads.js 按服务端字段渲染。 -->
             <div id="pcHandoffFileHint" class="pc-handoff-file-hint" hidden aria-live="polite"></div>
             <div id="composerSuggest" hidden><div id="slashMenu" role="listbox" aria-label="命令、子代理和工作区文件" hidden></div></div>
-            <div class="composer-text-row">
-            <textarea
-              aria-controls="slashMenu" aria-autocomplete="list" id="promptInput"
-              class="composer-textarea"
-              rows="1"
-              placeholder="输入任务或提问…（选中回复文字可「引用追问」，输入 /usage 查配额）"
-            ></textarea>
-            <button type="button" id="clearDraftText" aria-label="清空输入文字" title="清空输入文字">×</button>
-            </div>
-
             <div id="attachmentList" aria-live="polite"></div>
             <input id="attachmentPicker" type="file" multiple hidden>
-            <div class="composer-bar">
-              <div class="composer-pills">
-                <button id="attachBtn" type="button" class="pill-trigger" title="添加附件或粘贴图片" aria-label="添加附件或粘贴图片"><span data-ic="plus"></span></button>
-                <div id="modelModeCombo" class="model-mode-combo">
-                  <button id="modelChipBtn" class="pill-trigger is-model" type="button" aria-expanded="false" aria-controls="modelPopover" aria-haspopup="dialog" title="切换引擎与模型">
-                    <span id="modelChipIcon" class="provider-dot"></span>
-                    <span id="modelChipLabel">Antigravity</span>
-                    <span id="modelChipDepth" hidden></span>
+            <div class="composer-input-shell">
+              <div class="composer-text-row">
+                <button id="mobileComposerPlusBtn" class="mobile-composer-plus-btn" type="button" aria-label="打开附件、出口与工具菜单" title="附件、出口、用量与工具"><span data-ic="plus"></span></button>
+                <textarea
+                  aria-controls="slashMenu" aria-autocomplete="list" id="promptInput"
+                  class="composer-textarea"
+                  rows="1"
+                  placeholder="输入任务或提问…"
+                ></textarea>
+                <button type="button" id="clearDraftText" aria-label="清空输入文字" title="清空输入文字">×</button>
+              </div>
+              <div class="composer-bar">
+                <div class="composer-pills">
+                  <button id="attachBtn" type="button" class="pill-trigger" title="添加附件或粘贴图片" aria-label="添加附件或粘贴图片"><span data-ic="plus"></span></button>
+                  <div id="modelModeCombo" class="model-mode-combo">
+                    <button id="modelChipBtn" class="pill-trigger is-model" type="button" aria-expanded="false" aria-controls="modelPopover" aria-haspopup="dialog" title="切换引擎与模型">
+                      <span id="modelChipIcon" class="provider-dot"></span>
+                      <span id="modelChipLabel">Antigravity</span>
+                      <span id="modelChipDepth" hidden></span>
+                    </button>
+                    <button id="modeChipBtn" aria-expanded="false" aria-controls="modelPopover" class="pill-trigger is-subtle" type="button" aria-haspopup="dialog" title="切换执行模式">
+                      <span class="mode-chip-ic" data-ic="layers" aria-hidden="true"></span><span id="modeChipText">读写执行</span><span class="chevron" data-ic="chevronDown" aria-hidden="true"></span>
+                    </button>
+                  </div>
+                  <button id="contextChipBtn" aria-expanded="false" aria-controls="contextPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前会话上下文窗口拆解 (/context)" hidden>
+                      <span id="contextChipText">已用 0</span>
+                      <span id="contextChipExtra" class="ctx-extra" aria-hidden="true"></span>
                   </button>
-                  <button id="modeChipBtn" aria-expanded="false" aria-controls="modelPopover" class="pill-trigger is-subtle" type="button" aria-haspopup="dialog" title="切换执行模式">
-                    <span class="mode-chip-ic" data-ic="layers" aria-hidden="true"></span><span id="modeChipText">读写执行</span><span class="chevron" data-ic="chevronDown" aria-hidden="true"></span>
+                  <button id="quotaChipBtn" aria-expanded="false" aria-controls="quotaPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前引擎配额" hidden>
+                      <svg class="quota-ring" viewBox="0 0 18 18" width="13" height="13" aria-hidden="true">
+                          <circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="2.2"/>
+                          <circle id="quotaRingArc" cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="0 41" transform="rotate(-90 9 9)"/>
+                      </svg>
+                      <span id="quotaChipText">查配额</span>
+                      <span id="quotaChipReset" class="quota-chip-reset" hidden></span>
+                  </button>
+                  <button id="speedChip" class="pill-trigger is-subtle mono speed-chip-btn" type="button" aria-expanded="false" aria-controls="statsPopover" aria-haspopup="dialog" title="查看当前会话统计" hidden><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 17a9 9 0 1 1 18 0M12 15l5-6"/></svg><span></span></button>
+                </div>
+                <button type="button" id="composerMoreBtn" class="pill-trigger is-subtle composer-more-btn" aria-expanded="false" aria-controls="composerMoreTools">更多 <span class="chevron" data-ic="chevronDown"></span></button>
+                <div id="composerMoreTools" class="composer-more-tools is-collapsed">
+                  <button id="exitChipBtn" class="pill-trigger" type="button" title="切换进程级防裸连 AI 出口">
+                    <span id="exitChipDot" class="live-dot is-ok"></span>
+                    <span id="exitChipLabel">新加坡直出</span>
+                    <span class="chevron" data-ic="chevronDown"></span>
                   </button>
                 </div>
-                <button id="contextChipBtn" aria-expanded="false" aria-controls="contextPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前会话上下文窗口拆解 (/context)" hidden>
-                    <span id="contextChipText">已用 0</span>
-                    <span id="contextChipExtra" class="ctx-extra" aria-hidden="true"></span>
-                </button>
-                <button id="quotaChipBtn" aria-expanded="false" aria-controls="quotaPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前引擎配额" hidden>
-                    <svg class="quota-ring" viewBox="0 0 18 18" width="13" height="13" aria-hidden="true">
-                        <circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="2.2"/>
-                        <circle id="quotaRingArc" cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="0 41" transform="rotate(-90 9 9)"/>
-                    </svg>
-                    <span id="quotaChipText">查配额</span>
-                    <span id="quotaChipReset" class="quota-chip-reset" hidden></span>
-                </button>
-                <button id="speedChip" class="pill-trigger is-subtle mono speed-chip-btn" type="button" aria-expanded="false" aria-controls="statsPopover" aria-haspopup="dialog" title="查看当前会话统计" hidden><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 17a9 9 0 1 1 18 0M12 15l5-6"/></svg><span></span></button>
-              </div>
-              <button type="button" id="composerMoreBtn" class="pill-trigger is-subtle composer-more-btn" aria-expanded="false" aria-controls="composerMoreTools">更多 <span class="chevron" data-ic="chevronDown"></span></button>
-              <div id="composerMoreTools" class="composer-more-tools is-collapsed">
-                <button id="exitChipBtn" class="pill-trigger" type="button" title="切换进程级防裸连 AI 出口">
-                  <span id="exitChipDot" class="live-dot is-ok"></span>
-                  <span id="exitChipLabel">新加坡直出</span>
-                  <span class="chevron" data-ic="chevronDown"></span>
-                </button>
-              </div>
-              <span class="composer-bar-break" aria-hidden="true"></span>
-              <div class="composer-actions">
-                <button id="queueBtn" class="composer-steer-btn" type="button" hidden title="当前轮结束后按顺序发送 (Tab)">排队发送</button>
-                <button id="stopBtn" class="send-orb is-stop" type="button" hidden aria-label="停止生成" title="停止当前运行"><span id="stopBtnIcon" data-ic="stop"></span></button>
-                <button id="sendBtn" class="send-orb" type="button" aria-label="发送" title="发送消息 (Enter)"><span id="sendBtnIcon" data-ic="arrowUp"></span></button>
+                <span class="composer-bar-break" aria-hidden="true"></span>
+                <div class="composer-actions">
+                  <button id="queueBtn" class="composer-steer-btn" type="button" hidden title="当前轮结束后按顺序发送 (Tab)">排队发送</button>
+                  <button id="stopBtn" class="send-orb is-stop" type="button" hidden aria-label="停止生成" title="停止当前运行"><span id="stopBtnIcon" data-ic="stop"></span></button>
+                  <button id="sendBtn" class="send-orb" type="button" aria-label="发送" title="发送消息 (Enter)"><span id="sendBtnIcon" data-ic="arrowUp"></span></button>
+                </div>
               </div>
             </div>
           </div>
@@ -451,7 +454,10 @@
     <div id="sheetPanel" class="sheet-panel" role="dialog" aria-modal="true">
       <div class="sheet-drag-handle"></div>
       <div class="sheet-header">
-        <h3 id="sheetTitle" class="sheet-title">选择</h3>
+        <div class="sheet-header-lead">
+          <button id="sheetBackBtn" class="sheet-back-btn" type="button" aria-label="返回上一级" hidden><span class="sheet-back-arrow" aria-hidden="true">←</span><span>返回</span></button>
+          <h3 id="sheetTitle" class="sheet-title">选择</h3>
+        </div>
         <button id="sheetCloseBtn" class="ghost-icon-btn dialog-close-btn" type="button" aria-label="关闭">✕</button>
       </div>
       <div id="sheetBody" class="sheet-body"></div>
@@ -534,8 +540,8 @@
       </div>
 
       <form id="ptyQuickForm" class="pty-quick-form" hidden>
-        <input id="ptyCmdLabelInp" type="text" class="pty-q-inp is-label" maxlength="24" aria-label="按钮名称" placeholder="按钮名称（如：看日志）" required autocomplete="off" />
-        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="命令内容（如：journalctl -u crewdeck-hub -n 40）" required autocomplete="off" spellcheck="false" />
+        <input id="ptyCmdLabelInp" type="text" class="pty-q-inp is-label" maxlength="24" aria-label="按钮名称" placeholder="输入按钮名称" required autocomplete="off" />
+        <input id="ptyCmdTextInp" type="text" class="pty-q-inp is-cmd mono" maxlength="240" aria-label="命令内容" placeholder="输入命令内容" required autocomplete="off" spellcheck="false" />
         <div class="pty-quick-actions">
           <label class="pty-q-check" title="勾选后点击只输入命令，不自动按回车执行"><input type="checkbox" id="ptyCmdFillOnly" /><span>仅填入</span></label>
           <button type="submit" class="pty-pill is-highlight">保存</button>

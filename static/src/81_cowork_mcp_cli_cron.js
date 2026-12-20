@@ -489,7 +489,7 @@
       wrap.appendChild(el('h4', '', ui.formEditing ? '编辑 MCP' : '新建 MCP'));
 
       const idI = el('input', 'soft-input');
-      idI.placeholder = '唯一标识（如 filesystem）';
+      idI.placeholder = '输入唯一标识';
       idI.value = source.id || '';
       idI.style.fontSize = '16px';
       const nameI = el('input', 'soft-input');
@@ -509,12 +509,12 @@
         transI.appendChild(option);
       });
       const cmdI = el('input', 'soft-input');
-      cmdI.placeholder = '命令（stdio 时填写，如 npx）';
+      cmdI.placeholder = '输入启动命令（stdio 模式）';
       cmdI.value = source.command || '';
       cmdI.style.fontSize = '16px';
       const argsI = el('textarea', 'soft-input mcp-args-input');
       argsI.rows = 2;
-      argsI.placeholder = '参数（每行一个或空格分隔，如 -y @modelcontextprotocol/server-filesystem /tmp）';
+      argsI.placeholder = '输入启动参数（每行一个或空格分隔）';
       argsI.value = Array.isArray(source.args) ? source.args.join('\n') : (source.args || '');
       argsI.style.fontSize = '16px';
       const urlI = el('input', 'soft-input');
@@ -774,7 +774,7 @@
       keyI.type = 'password';
       keyI.style.fontSize = '16px';
       const modelI = el('input', 'soft-input');
-      modelI.placeholder = '模型名（可选，如 gpt-5.4）';
+      modelI.placeholder = '输入模型名（可选）';
       modelI.value = builtin.model || '';
       modelI.style.fontSize = '16px';
       const baseI = el('input', 'soft-input');
@@ -1028,13 +1028,13 @@
         wrap.id = 'cliCustomForm';
 
         const idI = el('input', 'soft-input');
-        idI.placeholder = '唯一标识（小写字母/数字/连字符，如 my-cli）';
+        idI.placeholder = '唯一标识（小写字母、数字或连字符）';
         idI.style.fontSize = '16px';
         const nameI = el('input', 'soft-input');
         nameI.placeholder = 'CLI 名称';
         nameI.style.fontSize = '16px';
         const pathI = el('input', 'soft-input');
-        pathI.placeholder = '可执行路径（如 /usr/local/bin/my-cli）';
+        pathI.placeholder = '输入可执行文件绝对路径';
         pathI.style.fontSize = '16px';
 
         const customGrid = makeFormGrid('mcp-form-grid');
@@ -1099,15 +1099,15 @@
 
     // 三个输入控件保持固定创建顺序：自然语言、Cron 表达式、任务目标
     const nlInput = el('input', 'soft-input');
-    nlInput.placeholder = '用自然语言描述，如「每周一上午9点」「每30分钟」';
+    nlInput.placeholder = '用自然语言描述执行频率';
     nlInput.style.fontSize = '16px';
 
     const cronInput = el('input', 'soft-input');
-    cronInput.placeholder = 'Cron 表达式（如 0 9 * * 1）';
+    cronInput.placeholder = 'Cron 表达式（分 时 日 月 周）';
     cronInput.style.fontSize = '16px';
 
     const goalInput = el('input', 'soft-input');
-    goalInput.placeholder = '任务目标（如「定时备份数据库」）';
+    goalInput.placeholder = '输入任务目标';
     goalInput.style.fontSize = '16px';
 
     const previewBox = el('div', 'preview-box');

@@ -59,9 +59,9 @@ async function* scenario() {
     { id: 'filesystem', name: '文件系统 MCP', transport: 'stdio', command: 'npx', args: ['-y', 'server-filesystem', '/tmp'], target_cli: 'Claude', enabled: true, env: { ROOT: '/tmp' }, targets: ['claude', 'gemini'] }
   ];
   const detectedMcp = {
-    claude: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], description: 'Colab MCP', source_path: '/home/mock/.claude.json' }],  // privacy-audit: ignore
-    codex: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], source_path: '/home/mock/.codex/config.toml' }],  // privacy-audit: ignore
-    gemini: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], source_path: '/home/mock/.gemini/settings.json' }],  // privacy-audit: ignore
+    claude: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], description: 'Colab MCP', source_path: '/home/mock/.claude.json' }]  // privacy-audit: ignore,
+    codex: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], source_path: '/home/mock/.codex/config.toml' }]  // privacy-audit: ignore,
+    gemini: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], source_path: '/home/mock/.gemini/settings.json' }]  // privacy-audit: ignore,
     droid: [{ id: 'droid-extra', name: 'Droid 扩展', transport: 'http', url: 'https://example.test/mcp', targets: ['droid'] }]
   };
   const fileData = {
@@ -78,6 +78,7 @@ async function* scenario() {
     if (!url.startsWith('/api/')) return realFetch(input, opts);
     calls.push({ url, method, body });
     const json = data => Response.json(data);
+    if (url === '/api/auth/status') return json({ unlocked: true, has_password: false, has_passcode: false, admin_node_bypass: false, username: '' });
     if (url === '/api/assistants') return json({ assistants });
     if (url.startsWith('/api/skills?')) return json({ skills });
     if (/^\/api\/skills\/[^/?]+(?:\?|$)/.test(url)) {
@@ -190,12 +191,19 @@ async function* scenario() {
     overflow(document.documentElement, width + ' 首页');
 
     // 输入栏已移除技能按钮，更多弹层仅保留出口切换；设置页入口另行验收。
-    check(!document.querySelector('#coworkChipBtn'), width + ' 输入栏仍存在 coworkChipBtn');
+    // 新四端设计：技能入口已上移到顶栏/更多抽屉，输入栏内不再保留重复的 coworkChipBtn。
+    check(!document.querySelector('.composer-island #coworkChipBtn, .composer-bar #coworkChipBtn, .composer-input-shell #coworkChipBtn'), width + ' 输入栏仍存在 coworkChipBtn');
     one(document, '#exitChipBtn');
     one(document, '#composerMoreBtn');
 
     // 右侧抽屉：实时预览。
-    await tapSel('#toggleDrawerBtn', width + ' 打开概览抽屉');
+    if (width <= 640) {
+      await tapSel('#topMoreBtn', width + ' 打开更多抽屉');
+      await until(() => sheetOpen() && sheetBody().querySelector('.top-more-sheet'), width + ' 更多抽屉未打开');
+      await tapSel('[data-more-proxy="toggleDrawerBtn"]', width + ' 更多抽屉-工作台概览', sheetBody());
+    } else {
+      await tapSel('#toggleDrawerBtn', width + ' 打开概览抽屉');
+    }
     await until(() => !$('overviewDrawer').hidden, width + ' 概览抽屉未打开');
     overflow($('overviewDrawer'), width + ' 概览抽屉');
     await tapSel('[data-drawer-tool="preview"]', width + ' 实时预览入口', $('overviewDrawer'));
@@ -242,7 +250,7 @@ async function* scenario() {
     check(all(sheetBody(), '[data-cowork-open]').map(el => el.dataset.coworkOpen).join('|') === 'cli|cron', width + ' 扩展自动化入口应为 cli|cron');
     check(!sheetBody().querySelector('[data-cowork-open="mcp"], [data-cowork-open="skills"], [data-cowork-open="plugins"]'), width + ' 仍渲染重复的 mcp/skills/plugins 卡');
     const hubBanner = one(sheetBody(), '.ext-hub-banner');
-    check(all(hubBanner, '[data-open-ext-hub]').map(el => el.dataset.openExtHub).join('|') === 'skills|skill-market|mcp-market', width + ' 扩展中心横幅快捷入口不完整');
+    check(all(hubBanner, '[data-open-ext-hub]').map(el => el.dataset.openExtHub).join('|') === 'skills', width + ' 扩展中心横幅快捷入口不完整');
 
     // 助手与 Skills：从顶部扩展中心汇总入口进入，验证对象解包、图层计数、筛选、启停、详情与搜索。
     await tapSel('.ext-hub-banner [data-open-ext-hub="skills"]', width + ' 扩展中心横幅进入助手与 Skills', sheetBody());
@@ -428,6 +436,8 @@ const coworkConsoleError=console.error.bind(console);console.error=(...args)=>{w
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
   if (url === '/') res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page);
+  else if (url === '/api/auth/status') res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({unlocked:true,has_password:false,has_passcode:false,admin_node_bypass:false,username:''}));
+  else if (url === '/api/bootstrap') res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({runtime:{profile:'local'},ui_prefs:{}}));
   else if (url === '/static/app.js') res.writeHead(200, { 'content-type': 'application/javascript' }).end(script);
   else if (url === '/static/app.css') res.writeHead(200, { 'content-type': 'text/css' }).end(fs.readFileSync(path.join(root, 'app.css')));
   else res.writeHead(404).end();

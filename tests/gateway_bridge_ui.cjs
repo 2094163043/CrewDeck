@@ -13,7 +13,7 @@ assert.doesNotMatch(index, /<select\b/i);
 for (const file of ['css', 'js']) assert.match(index, new RegExp('/static/app\\.' + file + '\\?v=[0-9a-f]{10}'));
 
 const nodes = {sheetOverlay:{hidden:false}, sheetTitle:{textContent:'用量与配额'}, sheetBody:{}, independentApiSection:{open:false}};
-const ctx = {navigator: {}, window: {}, setTimeout() { return 0; }, clearTimeout() {}, document: {readyState: 'loading', addEventListener() {}, getElementById(id) { return nodes[id]; }}, localStorage: {getItem() { return null; }}};
+const ctx = {navigator: {}, window: {}, setTimeout() { return 0; }, clearTimeout() {}, document: {readyState: 'loading', documentElement: {getAttribute() { return null; }}, addEventListener() {}, getElementById(id) { return nodes[id]; }}, localStorage: {getItem() { return null; }}};
 const calls = [], notices = [];
 const p = {id: 'custom_gw', name: '测试<&>', models: ['m1'], default_model: 'm1', source: 'magpie', has_key: true};
 const ordinary = {id: 'custom_other', name: '普通渠道', models: [], has_key: true};
@@ -28,6 +28,8 @@ const gateways = {
     {id: 'o', name: '分组二', platform: 'openai'}], users: [user, {...user, name:'thirteenthhelen'}, {...user, name:'55ss'}], today: {cost:.002501, requests: 0}, imported_count: 2}
 };
 ctx.mockApi = async (path, opts) => {
+  // 网关变更会触发用量快照后台刷新；本用例只校验网关请求序列，隔离该异步副作用。
+  if (path.startsWith('/api/usage/summary')) return new Promise(() => {});
   calls.push({path, method: opts.method, body: opts.body && JSON.parse(opts.body)});
   if (path.startsWith('/api/gateways/discover')) return {...gateways, gateway_bindings: bindings};
   return {gateway_bindings: bindings, engine_accounts: {pi: group}, custom_providers: [p, ordinary], engines: [],
@@ -224,14 +226,13 @@ async function run() {
   ctx.setGatewayDetailOpen(false);
   ctx.state.usageCache.quotas = [{engine: 'codex', logged_in: true}, {engine: 'claude', logged_in: false}];
   html = ctx.renderUsageSheetContent();
-  // 旧汇总标题已由用量页签与摘要条取代。
-  assert.match(html, /data-usage-tab="quotas">额度与余额<\/button>/);
-  assert.match(html, /data-usage-tab="analytics">消耗统计<\/button>/);
-  // 未登录引擎改为折叠的「未登录服务」详情组。
-  assert.match(html, /class="usage-unauth-group"/);
+  // 新工作台以主从骨架替代旧顶部双 Tab；未登录引擎收进左侧可折叠的「未登录服务」分组。
+  assert.match(html, /data-usage-workbench/);
+  assert.match(html, /data-usage-select="overview"/);
+  assert.match(html, /class="usage-unauth-nav"/);
   assert.match(html, /未登录服务/);
   ctx.state.usageTab = 'analytics';
-  assert.match(ctx.renderUsageSheetContent(), /模型服务消耗分布/);
+  assert.match(ctx.renderUsageSheetContent(), /usage-ranking-card/);
   console.log('网关发现与刷新、导入与凭据边界、同步及 CLI 挂载解绑、账号徽标、双网关配额及静态结构通过');
 }
 run().catch(err => { console.error(err); process.exitCode = 1; });

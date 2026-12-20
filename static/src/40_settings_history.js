@@ -267,6 +267,12 @@
     });
   }
   let modelMenu=null;
+  // 手机或平板竖屏底部抽屉态：浮层脱离锚点贴底展示，避免隐藏的锚点矩形把弹窗甩到左上角。
+  function isModelSheetViewport(){
+    if(typeof window==='undefined')return false;
+    const w=Number(window.innerWidth)||0,h=Number(window.innerHeight)||0;
+    return w<=640 || (w<=860 && h>w);
+  }
   // 常规视口保持头尾固定、模型列表独立滚动；仅在主页签空间不足或子代理正文被压到不足 140px 时启用外层兜底滚动。
   function syncModelPopoverScroll(){
     const pop=$('modelPopover');
@@ -275,28 +281,118 @@
     const list=pop.querySelector?.('.model-pop-list')||pop.querySelector?.('.mode-models');
     const manualOpen=Boolean(pop.querySelector?.('.manual-model')?.open||pop.querySelector?.('.mode-manual')?.open);
     const body=pop.querySelector?.('.model-mode-body');
+    // 出口固定栏位于 body 与 footer 之间：计算列表可用高度时必须扣减其真实占位，避免手机矮屏多线路裁切。
+    const egress=pop.querySelector?.('.mp-egress-section');
+    let egressHeight=0;
+    if(egress && pop.dataset.popoverTab==='main'){
+      const style=typeof getComputedStyle==='function'?getComputedStyle(egress):null;
+      const visible=style?(style.display!=='none' && style.visibility!=='hidden'):(egress.offsetHeight>0);
+      if(visible && egress.offsetHeight>0){
+        const px=name=>parseFloat(style?.[name])||0;
+        // offsetHeight 已包含上下 border，额外计入 margin 与 border 作为安全扣减，确保固定栏零裁切。
+        egressHeight=egress.offsetHeight+px('marginTop')+px('marginBottom')+px('borderTopWidth')+px('borderBottomWidth');
+      }
+    }
+    if(pop.style?.setProperty)pop.style.setProperty('--mp-egress-height',`${Math.max(0,Math.round(egressHeight))}px`);
+    // 先恢复列表的样式上限再测量，避免上一轮内联高度干扰判定。
+    if(list)list.style.removeProperty?.('max-height');
+    let listAvailable=0;
+    if(egressHeight>0 && list && body){
+      const popMax=parseFloat(pop.style.maxHeight)||pop.clientHeight||((window.visualViewport?.height||window.innerHeight||0)-16);
+      const popStyle=typeof getComputedStyle==='function'?getComputedStyle(pop):null;
+      const bodyStyle=typeof getComputedStyle==='function'?getComputedStyle(body):null;
+      const head=pop.querySelector?.('.model-mode-head'),footer=pop.querySelector?.('footer');
+      const bodyChildren=body.children?[...body.children]:[];
+      const otherChildren=bodyChildren.filter(child=>child!==list && !child.contains(list));
+      const otherHeight=otherChildren.reduce((sum,child)=>{
+        const style=typeof getComputedStyle==='function'?getComputedStyle(child):null;
+        const mt=parseFloat(style?.marginTop)||0,mb=parseFloat(style?.marginBottom)||0;
+        return sum+(child.offsetHeight||0)+mt+mb;
+      },0);
+      const bodyGap=parseFloat(bodyStyle?.rowGap||bodyStyle?.gap)||0;
+      const popGap=parseFloat(popStyle?.rowGap||popStyle?.gap)||0;
+      const popPad=(parseFloat(popStyle?.paddingTop)||0)+(parseFloat(popStyle?.paddingBottom)||0)
+        +(parseFloat(popStyle?.borderTopWidth)||0)+(parseFloat(popStyle?.borderBottomWidth)||0);
+      const bodyPad=(parseFloat(bodyStyle?.paddingTop)||0)+(parseFloat(bodyStyle?.paddingBottom)||0);
+      const fixedH=popPad+(head?.offsetHeight||0)+(footer?.offsetHeight||0)+egressHeight+bodyPad+otherHeight
+        +Math.max(0,bodyChildren.length-1)*bodyGap+popGap*3;
+      listAvailable=Math.max(0,Math.floor(popMax-fixedH));
+    }
     const needCompact=pop.dataset.popoverTab==='subagent'
       ? Boolean(body && body.clientHeight<140)
       : Boolean((list && list.clientHeight<128 && list.scrollHeight>list.clientHeight+1)
+        || (egressHeight>0 && list && listAvailable<128 && list.scrollHeight>listAvailable+1)
         || (manualOpen && (body?.scrollHeight>body?.clientHeight+1||pop.scrollHeight>pop.clientHeight+1))
         || (body && body.clientHeight<140));
-    if(needCompact)pop.classList?.toggle?.('is-compact-scroll',true);
+    if(needCompact){
+      pop.classList?.toggle?.('is-compact-scroll',true);
+      if(list)list.style.removeProperty?.('max-height');
+    }else if(egressHeight>0 && list && listAvailable>0){
+      // 主模型页签列表上限同时受 CSS 的 min(44dvh,310px) 约束，扣减出口栏后取更小值。
+      const viewH=window.visualViewport?.height||window.innerHeight||0;
+      const sheetMode=pop.classList?.contains?.('is-mobile-sheet')||(typeof isModelSheetViewport==='function'&&isModelSheetViewport());
+      const cssCap=pop.dataset.popoverTab==='main'
+        ? (sheetMode?Math.min(viewH*0.36,240):Math.min(viewH*0.44,310))
+        : Math.min(viewH*0.56,360);
+      list.style.maxHeight=`${Math.max(120,Math.min(listAvailable,cssCap))}px`;
+    }else if(list){
+      list.style.removeProperty?.('max-height');
+    }
   }
   function positionModelMenu(){
     if(!modelMenu)return;
+    const pop=$('modelPopover');if(!pop)return;
+    // 手机或平板竖屏底部抽屉态：直接贴底展示，不依赖可能隐藏的 #modelModeCombo rect。
+    if(isModelSheetViewport()){
+      pop.classList.add('is-mobile-sheet');
+      const viewH=window.visualViewport?.height||window.innerHeight||0;
+      Object.assign(pop.style,{
+        left:'0px',right:'0px',bottom:'0px',top:'auto',width:'auto',maxWidth:'none',
+        borderRadius:'16px 16px 0 0',maxHeight:Math.round(viewH*0.86)+'px'
+      });
+      pop.style.removeProperty?.('--model-top');
+      pop.style.removeProperty?.('--model-bottom');
+      syncModelPopoverScroll();
+      return;
+    }
+    pop.classList.remove('is-mobile-sheet');
+    ['right','width','maxWidth','borderRadius'].forEach(prop=>pop.style.removeProperty?.(prop));
     const combo=$('modelModeCombo')||$('modelChipBtn'),anchor=document.querySelector?.('.composer-island');
+    const mobileTop=$('mobileTopModelBtn');
+    const visible=el=>Boolean(el && (el.offsetParent!==null || el.getClientRects?.().length));
+    // 锚点为 #mobileTopModelBtn 且处于桌面/平板宽屏时，按该顶栏按钮正常锚定；否则回落到输入框旁入口。
+    if(mobileTop && visible(mobileTop) && (!visible(combo) || modelMenu.openedBy==='mobileTop' || modelMenu.openedBy==='mobileTopModelBtn')){
+      const rect=mobileTop.getBoundingClientRect();
+      if(typeof placeComposerPopover==='function')placeComposerPopover(pop,rect,rect);
+      syncModelPopoverScroll();
+      return;
+    }
     if(!combo||!anchor||typeof placeComposerPopover!=='function')return;
-    placeComposerPopover($('modelPopover'),combo.getBoundingClientRect(),anchor.getBoundingClientRect());
+    placeComposerPopover(pop,combo.getBoundingClientRect(),anchor.getBoundingClientRect());
     syncModelPopoverScroll();
   }
-  function closeModelMenu(focus=false){
+  function closeModelMenu(opts = null){
     if(!modelMenu)return;
+    const focus = opts === true;
+    const popOpts = opts && typeof opts === 'object' ? opts : null;
+    const wasFromMobileComposer = modelMenu?.openedBy === 'mobileComposerSheet';
+    if(!popOpts?.fromPop && !popOpts?.keepOverlayStack){
+      if(wasFromMobileComposer)window.CrewDeckOverlayNav?.remove?.('mobile-composer');
+      else window.CrewDeckOverlayNav?.remove?.('model-popover');
+    }
     const focusMode=modelMenu.tab==='subagent' || modelMenu.openedBy==='mode';
     modelMenu=null;modeMenu=null;
-    const pop=$('modelPopover');if(pop){pop.hidden=true;pop.setAttribute('aria-hidden','true');}
+    const pop=$('modelPopover');
+    if(pop){
+      pop.hidden=true;pop.setAttribute('aria-hidden','true');
+      pop.classList.remove('is-mobile-sheet');
+      ['left','right','bottom','top','width','maxWidth','borderRadius','maxHeight'].forEach(prop=>pop.style.removeProperty?.(prop));
+      pop.querySelector('.mp-egress-section')?.remove();
+    }
     $('modePopover')?.setAttribute('hidden','');
     $('modelChipBtn')?.setAttribute('aria-expanded','false');
     $('modeChipBtn')?.setAttribute('aria-expanded','false');
+    $('mobileTopModelBtn')?.setAttribute('aria-expanded','false');
     if(focus)$(focusMode?'modeChipBtn':'modelChipBtn')?.focus();
   }
   function commitModel(engine,model,effort,accountMode=modelMenu?.accountMode || 'auto',account=modelMenu?.account || ''){
@@ -351,9 +447,14 @@
     const meta=defaultAccountMeta(engine);
     // C 路能力以 typeof 守卫按需取用，保证局部单测环境不抛 ReferenceError。
     const subagentSummary=typeof subagentShortSummary==='function'?subagentShortSummary():'';
+    // 临时出口选择或固定接管态变化时，出口固定栏必须同步失效重绘。
+    const effectiveExit=typeof resolveEffectiveExitInfo==='function'
+      ? resolveEffectiveExitInfo(engine || state.selectedEngine,state.selectedExit)
+      : null;
     return JSON.stringify([
       state.selectedEngine,state.selectedModel,state.selectedEffort,state.selectedAccountMode,state.selectedAccount,state.uiPrefs.show_unauth_engines,
       state.permissionMode || 'auto',subagentSummary,
+      state.selectedExit || 'auto',effectiveExit?.id || '',effectiveExit?.locked === true,
       // 原生直通开关或目标主模型变化时，让模型浮层摘要立即失效重绘。
       state.uiPrefs.agy_native_orchestrator!==false,
       typeof agyNativeOrchestratorTarget==='function'?agyNativeOrchestratorTarget()?.model || '':'',
@@ -367,6 +468,14 @@
       lockedMainAccount(engine),state.gatewayModelEfforts?.[engine],
       Boolean(modelMenu?.accountPickerOpen && (modelMenu?.tab==='subagent' || modelMenu?.engId === engine))
     ]);
+  }
+
+  // 模型与执行模式浮层共享导航头：仅从手机「输入与工具」进入时展示 ← 返回，始终保留明确关闭按钮。
+  function renderModelSheetNavHtml() {
+    if (modelMenu?.openedBy === 'mobileComposerSheet') {
+      return `<div class="model-sheet-nav"><div class="model-sheet-nav-lead"><button type="button" class="overlay-back-btn" data-model-back="1" aria-label="返回输入与工具">← 返回</button><span class="model-sheet-nav-title">模型与执行模式</span></div><button type="button" class="overlay-close-btn dialog-close-btn" data-model-close="1" aria-label="关闭">✕</button></div>`;
+    }
+    return `<div class="model-sheet-nav"><div class="model-sheet-nav-lead"><span class="model-sheet-nav-title">模型与执行模式</span></div><button type="button" class="overlay-close-btn dialog-close-btn" data-model-close="1" aria-label="关闭">✕</button></div>`;
   }
 
   // 两个入口共用同一浮层：顶部执行模式固定；仅主审子做展示双角色页签，其余模式直接展示单页主模型列表。
@@ -405,11 +514,15 @@
     }else if(descs[mode]){
       roleHeaderHtml=`<p class="mode-description mode-head-desc">${escapeHtml(descs[mode])}</p>`;
     }
-    pop.innerHTML=`<div class="model-mode-head is-tight-header"><div class="mode-segments" role="group" aria-label="执行模式">${Object.entries(labels).map(([key,title])=>`<button type="button" data-mode="${key}" aria-pressed="${key===mode}">${title}</button>`).join('')}</div>${roleHeaderHtml}</div><div class="model-mode-body" data-popover-panel="${activeTab}">${bodyHtml}</div>${footerHtml}`;
+    pop.innerHTML=`<div class="model-mode-head is-tight-header">${renderModelSheetNavHtml()}<div class="mode-segments" role="group" aria-label="执行模式">${Object.entries(labels).map(([key,title])=>`<button type="button" data-mode="${key}" aria-pressed="${key===mode}">${title}</button>`).join('')}</div>${roleHeaderHtml}</div><div class="model-mode-body" data-popover-panel="${activeTab}">${bodyHtml}</div>${footerHtml}`;
     pop.dataset.popoverTab=activeTab;pop.hidden=false;pop.setAttribute('aria-hidden','false');$('modePopover')?.setAttribute('hidden','');
-    const expandMode=isDelegate ? activeTab==='subagent' : modelMenu?.openedBy==='mode';
+    // 非主模型页签（含子代理）重绘时清理主对话出口固定栏，避免误挂残留。
+    if(activeTab!=='main')pop.querySelector('.mp-egress-section')?.remove();
+    // 手机顶栏模型入口沿用模式胶囊的展开态口径，保证移动端入口高亮与桌面一致。
+    const expandMode=isDelegate ? activeTab==='subagent' : (modelMenu?.openedBy==='mode' || modelMenu?.openedBy==='mobileTopModelBtn' || modelMenu?.openedBy==='mobileTop');
     $('modelChipBtn')?.setAttribute('aria-expanded',String(!expandMode));
     $('modeChipBtn')?.setAttribute('aria-expanded',String(expandMode));
+    $('mobileTopModelBtn')?.setAttribute('aria-expanded','true');
     positionModelMenu();
     syncModelPopoverScroll();
     const body=pop.querySelector('.model-mode-body');
@@ -421,8 +534,11 @@
     if(!modelMenu){openModelSheet(state.selectedEngine,false,nextTab);return;}
     if(nextTab==='subagent'){
       // 从主模型页签切入执行子代理页签时默认直接外露账号胶囊；已在本页签内保留用户收起/展开态。
-      if(modelMenu.tab!=='subagent')modelMenu.accountPickerOpen=true;
+      // 由主模型入口（而非模式入口）打开时沿用主账号面板的收起态，避免切号后子代理账号排突然弹开。
+      if(modelMenu.tab!=='subagent' && !modelMenu.openedFromModel)modelMenu.accountPickerOpen=true;
       modelMenu.tab='subagent';modeMenu=modelMenu;
+      // 切到子代理页签立即清理主对话出口固定栏，子代理仅保留只读「子代理出口」信息。
+      $('modelPopover')?.querySelector('.mp-egress-section')?.remove();
       if(!modeMenu.rows)loadModeHarnesses(modeMenu);
       renderModePopover();
     }else{
@@ -448,6 +564,8 @@
     const intlModels=workbuddyInternationalModelList(engId,account,spec,models);
     if(intlModels)models=intlModels;
     const nextTab=state.permissionMode==='delegate' && tab==='subagent' ? 'subagent' : 'main';
+    // 记录本次浮层是否由模型入口打开：模式入口默认外露子代理账号排，模型入口保持收起态。
+    const openedFromModel=openedBy==='mode'?Boolean(modelMenu?.openedFromModel):true;
     // 子代理页签默认展开账号选择器并保留当前展开态；主模型页签维持默认折叠与换引擎重置。
     const accountPickerOpen=nextTab==='subagent'
       ? (modelMenu?.engId===engId ? modelMenu?.accountPickerOpen!==false : true)
@@ -483,7 +601,7 @@
     const activeIdx=Math.max(0,groups.findIndex(group=>group.id===selected || group.options.some(option=>option.id===selected)));
     const activeGroup=groups[activeIdx];
     const activeLevel=activeGroup?.current?.level || saved.effort || '';
-    modelMenu={engId,account,accountMode,groups,all,recent,activeLevel,effortOnly:Boolean(expand),accountPickerOpen,openedBy,tab:nextTab,snapshot:''};
+    modelMenu={engId,account,accountMode,groups,all,recent,activeLevel,effortOnly:Boolean(expand),accountPickerOpen,openedBy,openedFromModel,tab:nextTab,snapshot:''};
     modelMenu.snapshot=modelMenuSnapshot(engId);
     const tabs=engines.map(engine=>`<button type="button" data-model-tab="${escapeHtml(engine.id)}" aria-pressed="${engine.id===engId}"><i class="live-dot ${engine.logged_in?'is-ok':'is-warn'}"></i>${escapeHtml(shortTabTitle(engine.id))}</button>`).join('');
     const accounts=renderCliAccountChoices(engId,account,'model-account',{expanded:accountPickerOpen,lockedAccount,lockSource:lockedAccount?'main':''});
@@ -502,12 +620,21 @@
     }).join('')}</div>`:''}${!spec.logged_in?`<div class="model-auth">尚未授权 <button type="button" data-auth-action="${escapeHtml(engId)}">去授权</button></div>`:''}${groups.length>6?'<input id="modelFilterInp" class="clean-input" type="search" autocomplete="off" spellcheck="false" placeholder="搜索模型" aria-label="搜索模型">':''}<div class="model-pop-list">${rows}<div class="model-empty-hint" hidden>无匹配模型</div></div><details class="manual-model"><summary>输入模型 ID</summary><form id="customModelForm"><input id="customModelInp" required class="clean-input" aria-label="模型 ID" placeholder="模型 ID"><button data-custom-eng="${escapeHtml(engId)}">使用</button></form></details>`;
     modelMenu.hiddenCount=hiddenCount;
     closeSheet();
+    const pushModelOverlay = () => {
+      const fromMobileComposer = modelMenu?.openedBy === 'mobileComposerSheet';
+      window.CrewDeckOverlayNav?.push?.('model-popover', () => {
+        closeModelMenu({ fromPop: true });
+        if (fromMobileComposer && typeof openMobileComposerSheet === 'function') openMobileComposerSheet({ fromPop: true });
+      });
+    };
     if(nextTab==='subagent'){
       modelMenu.tab='subagent';modeMenu=modelMenu;modelMenu.rows ||= harnessRows;
       renderModePopover();loadModeHarnesses(modelMenu);
+      pushModelOverlay();
       return;
     }
     modelMenu.tab='main';modeMenu=null;renderUnifiedModelPopover('main',bodyHtml,footerHtml);
+    pushModelOverlay();
     if(modelAccountSwitch?.engine===engId)setModelAccountBusy(pop,true);
     pop.querySelector('.model-tabs [aria-pressed="true"]')?.scrollIntoView({block:'nearest',inline:'nearest'});
     const filterInp=pop.querySelector('#modelFilterInp'),row=pop.querySelector('[aria-current="true"]'),depthBtn=pop.querySelector('.model-depth-pill[aria-pressed="true"]');
@@ -630,6 +757,20 @@
   function bindModelMenu(){
     const pop=$('modelPopover');
     pop.addEventListener('click',event=>{
+      const backButton=event.target.closest('[data-model-back]');
+      if(backButton){
+        event.preventDefault();
+        window.CrewDeckOverlayNav?.removeTopIf?.('model-popover');
+        closeModelMenu({ keepOverlayStack: true });
+        if (typeof openMobileComposerSheet === 'function') openMobileComposerSheet({ fromBack: true });
+        return;
+      }
+      const closeButton=event.target.closest('[data-model-close]');
+      if(closeButton){
+        event.preventDefault();
+        closeModelMenu();
+        return;
+      }
       const button=event.target.closest('button');if(!button)return;
       // 顶部执行模式与角色页签由统一浮层监听处理，避免模型监听器提前关闭弹窗。
       if(button.closest('.model-mode-head')||modelMenu?.tab==='subagent')return;
@@ -666,20 +807,37 @@
     });
     // 输入筛选与 Enter 快捷选模统一在 90_events_init.js 的委托监听中处理，避免重复绑定。
     pop.addEventListener('toggle',syncModelPopoverScroll,true);
-    document.addEventListener('pointerdown',event=>{if(!pop.contains(event.target)&&!$('modelModeCombo').contains(event.target))closeModelMenu();});
+    document.addEventListener('pointerdown',event=>{
+      const target=event.target;
+      // 顶栏模型按钮与输入框入口均在白名单内，避免点击入口先被外点关闭再触发切换。
+      const keepOpen=pop.contains(target)
+        || $('modelModeCombo')?.contains(target)
+        || $('modelChipBtn')?.contains(target)
+        || $('modeChipBtn')?.contains(target)
+        || $('mobileTopModelBtn')?.contains(target);
+      if(!keepOpen)closeModelMenu();
+    });
     document.addEventListener('keydown',event=>{if(modelMenu&&event.key==='Escape'){event.stopImmediatePropagation();closeModelMenu(true);}},true);
     window.addEventListener('resize',()=>{if(modelMenu)positionModelMenu();});
+    // 手机顶栏模型入口与出口接管拦截统一由 90_events_init.js 的单一权威监听处理，避免重复绑定导致双触发/双 toast。
   }
 
   function exitContent(forPty = false) {
     const items = forPty ? state.exits.filter((x) => x.id !== 'auto') : state.exits;
-    const currentId = forPty ? state.ptyExitId : state.selectedExit;
     const directId = typeof defaultDirectExitId === 'function' ? defaultDirectExitId() : 'direct';
+    // 非终端面板严格按真实生效出口展示高亮，并读取固定接管态用于顶部提示与点击拦截标记。
+    const effective = forPty
+      ? null
+      : (typeof resolveEffectiveExitInfo === 'function'
+        ? resolveEffectiveExitInfo(state.selectedEngine || '', state.selectedExit)
+        : null);
+    const currentId = forPty ? state.ptyExitId : (effective?.id || state.selectedExit);
     const currentInfo = forPty
       ? { id: currentId, exit: state.exits.find((x) => x.id === currentId) || null }
-      : (typeof resolveEffectiveExitInfo === 'function' ? resolveEffectiveExitInfo() : { id: currentId, exit: state.exits.find((x) => x.id === currentId) || null });
+      : (effective || { id: currentId, exit: state.exits.find((x) => x.id === currentId) || null });
     const currentExit = currentInfo?.exit || null;
     const currentIsDirect = currentExit ? currentExit.mode === 'direct' : currentInfo?.id === directId;
+    const locked = !forPty && effective?.locked === true;
     const scopeHint = forPty
       ? '对新建终端连接生效；已建立的终端会话不会被重路由'
       : '仅对当前对话生效（新对话默认沿用上次选择）';
@@ -689,6 +847,7 @@
 
     const listHtml = items.map((ex) => {
       const sel = currentId === ex.id;
+      const overridden = locked && !sel;
       const dotCls = typeof exitProbeDotClass === 'function' ? exitProbeDotClass(ex) : 'live-dot';
       const displayName = typeof exitDisplayName === 'function'
         ? exitDisplayName(ex)
@@ -701,18 +860,22 @@
         sub = typeof exitProbeText === 'function' ? exitProbeText(ex) : '待检测';
       }
       const attr = forPty ? `data-set-pty-exit="${escapeHtml(ex.id)}"` : `data-set-exit="${escapeHtml(ex.id)}"`;
+      const lockAttrs = overridden ? ' data-exit-locked="1"' : '';
       return `
-        <button type="button" class="option-row ${sel ? 'is-selected' : ''}" ${attr}>
+        <button type="button" class="option-row ${sel ? 'is-selected is-active' : ''}${overridden ? ' is-overridden' : ''}" ${attr}${lockAttrs}>
           <div class="opt-main">
             <div class="opt-title"><span class="${dotCls}"></span><span>${escapeHtml(displayName)}</span></div>
             <div class="opt-sub mono">${escapeHtml(sub)}</div>
           </div>
-          ${sel ? '<span class="opt-check">✓</span>' : ''}
+          ${sel ? `<span class="opt-check">${locked ? '当前生效 ✓' : '✓'}</span>` : ''}
         </button>
       `;
     }).join('');
 
-    return `<div class="quota-note" data-exit-scope-hint="1">${scopeHint}</div>
+    const lockBanner = locked
+      ? `<div class="exit-lock-banner" data-exit-lock-banner="1"><strong>当前实际生效：${escapeHtml(currentInfo?.name || currentId || '待确认')}</strong><span>接管原因：${escapeHtml(effective?.reason || '')}；${escapeHtml(effective?.lockHint || '')}</span></div>`
+      : '';
+    return `${lockBanner}<div class="quota-note" data-exit-scope-hint="1">${scopeHint}</div>
        <div class="sheet-sec-bar">
          <span class="sheet-sec-hint">${protectionHint}</span>
          <button type="button" class="soft-btn is-sm" id="reprobeBtn"><span class="btn-ic">${ICONS.refresh}</span><span>检测连通性</span></button>
@@ -774,7 +937,7 @@
           <div class="gen-kv-list">${ruleHtml}</div>
         </section>
       </div>
-      <div class="quota-note">如需在某次对话临时切线，请点击对话输入框旁的出口按钮。</div>
+      <div class="quota-note">如需在某次对话临时切线，桌面/平板可点击输入框旁出口按钮，手机可在顶栏「更多」、输入框「+」或模型抽屉中切换。</div>
     </section>`;
   }
 
@@ -1016,7 +1179,7 @@
          <div class="ws-add-fields form-grid-2">
            <div>
              <label class="field-label" for="wsNameInp">文件夹显示名称（可选）</label>
-             <input id="wsNameInp" class="clean-input" placeholder="如：前端重构 / 算法实验" autocomplete="off" />
+             <input id="wsNameInp" class="clean-input" placeholder="输入工作区名称" autocomplete="off" />
            </div>
            <div>
              <label class="field-label" for="wsPathInp">文件夹名或绝对路径</label>
@@ -1148,7 +1311,7 @@
   function renderAgyAutoCompactSetting(){
     const current=getAgyAutoCompactTokens(),isPreset=AGY_AUTO_COMPACT_PRESETS.some(([value])=>value===current);
     const picks=AGY_AUTO_COMPACT_PRESETS.map(([value,label])=>{const isDef=value===AGY_DEFAULT_AUTO_COMPACT_TOKENS;return `<button type="button" class="ctx-preset-btn${isDef?' is-default':''}" data-agy-setting-preset="${value}" aria-pressed="${current===value}"><span>${label}</span>${isDef?'<em class="ctx-default-tag">默认</em>':''}</button>`;}).join('');
-    return `<div class="setting-choice is-agy-window"><div class="setting-copy"><strong>Antigravity 自动压缩窗口</strong><small>约 512K 自动压缩，模型上限约 1.05M</small></div><div class="agy-window-controls"><div class="ctx-preset-seg is-settings" role="group" aria-label="Antigravity 自动压缩窗口档位">${picks}</div><div class="ctx-custom-field is-settings"><input type="text" class="ctx-custom-input" data-agy-setting-input="1" data-settings-ignore-dirty="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(current))}" placeholder="自定义，如 640k" aria-label="自定义 Antigravity 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-setting-apply="1">应用</button></div></div></div>`;
+    return `<div class="setting-choice is-agy-window"><div class="setting-copy"><strong>Antigravity 自动压缩窗口</strong><small>约 512k 自动压缩，模型上限约 1.05M</small></div><div class="agy-window-controls"><div class="ctx-preset-seg is-settings" role="group" aria-label="Antigravity 自动压缩窗口档位">${picks}</div><div class="ctx-custom-field is-settings"><input type="text" class="ctx-custom-input" data-agy-setting-input="1" data-settings-ignore-dirty="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(current))}" placeholder="输入自定义窗口" aria-label="自定义 Antigravity 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-setting-apply="1">应用</button></div></div></div>`;
   }
   function saveAgyAutoCompactSetting(raw){
     const res=applyAgyAutoCompactTokens(raw);
@@ -1224,11 +1387,11 @@
       <div class="setting-fold-body">
         ${list}
         <form class="gen-form-grid" data-custom-exit-form>
-          <label class="gen-field"><span class="field-label">出口 ID</span><input class="clean-input mono" name="id" placeholder="如 us_socks" pattern="[A-Za-z0-9_-]{1,32}" required autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="如 美国住宅代理" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">出口 ID</span><input class="clean-input mono" name="id" placeholder="输入出口标识" pattern="[A-Za-z0-9_-]{1,32}" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="输入出口名称" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">模式</span><select class="clean-input" name="mode"><option value="socks5">socks5</option><option value="http">http</option><option value="direct">direct</option></select></label>
-          <label class="gen-field"><span class="field-label">代理主机</span><input class="clean-input mono" name="upstream_host" placeholder="127.0.0.1" autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">端口</span><input class="clean-input mono" name="upstream_port" type="number" min="1" max="65535" placeholder="1080" /></label>
+          <label class="gen-field"><span class="field-label">代理主机</span><input class="clean-input mono" name="upstream_host" placeholder="主机地址" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">端口</span><input class="clean-input mono" name="upstream_port" type="number" min="1" max="65535" placeholder="端口号" /></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存出口</button><span class="quota-note">内置线路不可覆盖；同一标识会更新现有线路，直连无需填写主机与端口。</span></div>
         </form>
       </div>
@@ -1249,12 +1412,12 @@
       <div class="setting-fold-body">
         ${list}
         <form class="gen-form-grid" data-model-meta-form>
-          <label class="gen-field is-wide"><span class="field-label">模型 ID</span><input class="clean-input mono" name="model_id" placeholder="如 gpt-6.2-astra" required autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">上下文窗口</span><input class="clean-input mono" name="context_window" type="number" min="1" placeholder="272000" /></label>
-          <label class="gen-field"><span class="field-label">最大输出</span><input class="clean-input mono" name="max_tokens" type="number" min="1" placeholder="65536" /></label>
-          <label class="gen-field"><span class="field-label">输入 $/1M</span><input class="clean-input mono" name="in_per_1m" type="number" min="0" step="0.0001" placeholder="3" /></label>
-          <label class="gen-field"><span class="field-label">缓存 $/1M</span><input class="clean-input mono" name="cache_per_1m" type="number" min="0" step="0.0001" placeholder="0.3" /></label>
-          <label class="gen-field"><span class="field-label">输出 $/1M</span><input class="clean-input mono" name="out_per_1m" type="number" min="0" step="0.0001" placeholder="15" /></label>
+          <label class="gen-field is-wide"><span class="field-label">模型 ID</span><input class="clean-input mono" name="model_id" placeholder="输入模型 ID" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">上下文窗口</span><input class="clean-input mono" name="context_window" type="number" min="1" placeholder="输入 token 数" /></label>
+          <label class="gen-field"><span class="field-label">最大输出</span><input class="clean-input mono" name="max_tokens" type="number" min="1" placeholder="输入 token 数" /></label>
+          <label class="gen-field"><span class="field-label">输入 $/1M</span><input class="clean-input mono" name="in_per_1m" type="number" min="0" step="0.0001" placeholder="输入单价" /></label>
+          <label class="gen-field"><span class="field-label">缓存 $/1M</span><input class="clean-input mono" name="cache_per_1m" type="number" min="0" step="0.0001" placeholder="输入单价" /></label>
+          <label class="gen-field"><span class="field-label">输出 $/1M</span><input class="clean-input mono" name="out_per_1m" type="number" min="0" step="0.0001" placeholder="输入单价" /></label>
           <div class="gen-field is-wide"><span class="field-label">能力</span><div class="gen-check-row"><label><input type="checkbox" name="reasoning" /> 支持思考</label><label><input type="checkbox" name="image" /> 支持图片</label></div></div>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存覆盖</button><span class="quota-note">留空的字段保持原值；单价按每百万 Token 计。</span></div>
         </form>
@@ -1272,14 +1435,14 @@
       <div class="setting-fold-body">
         ${list}
         <form class="gen-form-grid" data-local-gw-form>
-          <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="如 本机 Ollama" autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">地址</span><input class="clean-input mono" name="url" placeholder="http://127.0.0.1:11434/v1" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="输入网关名称" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">地址</span><input class="clean-input mono" name="url" placeholder="输入接口地址" required autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">协议</span><select class="clean-input" name="protocol"><option value="openai">openai</option><option value="openai-responses">openai-responses</option><option value="anthropic">anthropic</option></select></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">添加本机网关</button><span class="quota-note">仅支持本机地址（127.0.0.1）。</span></div>
         </form>
         <form class="gen-form-grid gen-plugin-form" data-gw-plugin-form>
-          <label class="gen-field"><span class="field-label">面板地址</span><input class="clean-input mono" name="panel_url" value="${escapeHtml(plugin.panel_url || '')}" placeholder="http://127.0.0.1:18788" autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">面板 Host</span><input class="clean-input mono" name="panel_host" value="${escapeHtml(plugin.panel_host || '')}" placeholder="panel.example.com" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">面板地址</span><input class="clean-input mono" name="panel_url" value="${escapeHtml(plugin.panel_url || '')}" placeholder="输入服务地址" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">面板 Host</span><input class="clean-input mono" name="panel_host" value="${escapeHtml(plugin.panel_host || '')}" placeholder="输入域名" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">Sub2API 关注用户名</span><input class="clean-input mono" name="sub2api_admin_user" value="${escapeHtml(plugin.sub2api_admin_user || '')}" placeholder="留空或 * 显示全部" autocomplete="off" /></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn">保存插件配置</button></div>
         </form>
@@ -1301,17 +1464,17 @@
       <div class="setting-fold-body">
         <form class="gen-form-grid" data-wb-custom-form>
           ${showAdminUrl ? `<label class="gen-field is-wide"><span class="field-label">管理台外链 URL</span><input class="clean-input mono" name="admin_panel_url" value="${escapeHtml(state.adminPanelUrl || wc.admin_panel_url || '')}" placeholder="留空则隐藏管理工作台入口" autocomplete="off" /></label>` : `<input type="hidden" name="admin_panel_url" value="${escapeHtml(state.adminPanelUrl || wc.admin_panel_url || '')}" />`}
-          <label class="gen-field is-wide"><span class="field-label">受信任外部技能目录（每行 name=rel_path）</span><textarea class="clean-input mono gen-textarea" name="extra_skill_dirs" rows="3" placeholder="kdocs=.local/share/kdocs-skill">${escapeHtml(skillLines)}</textarea></label>
-          <label class="gen-field is-wide"><span class="field-label">终端登录授权域名（逗号分隔）</span><input class="clean-input mono" name="extra_auth_domains" value="${escapeHtml(domains)}" placeholder="auth.example.com, login.example.com" autocomplete="off" /></label>
-          <label class="gen-field is-wide"><span class="field-label">子代理自定义别名（每行 alias=engine[:model]）</span><textarea class="clean-input mono gen-textarea" name="subagent_aliases" rows="3" placeholder="fast=codex:gpt-6.2-astra">${escapeHtml(aliasLines)}</textarea></label>
+          <label class="gen-field is-wide"><span class="field-label">受信任外部技能目录（每行 name=rel_path）</span><textarea class="clean-input mono gen-textarea" name="extra_skill_dirs" rows="3" placeholder="名称=相对路径（每行一条）">${escapeHtml(skillLines)}</textarea></label>
+          <label class="gen-field is-wide"><span class="field-label">终端登录授权域名（逗号分隔）</span><input class="clean-input mono" name="extra_auth_domains" value="${escapeHtml(domains)}" placeholder="输入域名，逗号分隔" autocomplete="off" /></label>
+          <label class="gen-field is-wide"><span class="field-label">子代理自定义别名（每行 alias=engine[:model]）</span><textarea class="clean-input mono gen-textarea" name="subagent_aliases" rows="3" placeholder="别名=引擎:模型（每行一条）">${escapeHtml(aliasLines)}</textarea></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存高级配置</button></div>
         </form>
         <div class="gen-subhead">自定义终端快捷登录</div>
         ${loginList}
         <form class="gen-form-grid" data-pty-login-form>
-          <label class="gen-field"><span class="field-label">ID</span><input class="clean-input mono" name="id" placeholder="如 kdocs" pattern="[A-Za-z0-9_-]{1,32}" required autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">按钮名</span><input class="clean-input" name="label" placeholder="如 登知识库" maxlength="32" required autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">登录命令</span><input class="clean-input mono" name="cmd" placeholder="如 kdocs-cli login" maxlength="200" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">ID</span><input class="clean-input mono" name="id" placeholder="输入标识" pattern="[A-Za-z0-9_-]{1,32}" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">按钮名</span><input class="clean-input" name="label" placeholder="输入按钮名称" maxlength="32" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">登录命令</span><input class="clean-input mono" name="cmd" placeholder="输入执行命令" maxlength="200" required autocomplete="off" /></label>
           ${showExit ? `<label class="gen-field"><span class="field-label">出口</span><select class="clean-input" name="exit_id">${settingsExitOptions(settingsDirectExitId(), null)}</select></label>` : `<input type="hidden" name="exit_id" value="${escapeHtml(settingsDirectExitId())}" />`}
           <div class="gen-form-actions"><button type="submit" class="soft-btn">添加登录按钮</button><span class="quota-note">保存后立即刷新终端登录菜单。</span></div>
         </form>
@@ -1463,12 +1626,12 @@
       <details class="settings-fold-card" id="pushEventScopeFold"><summary>${pushEventScopeSummary(config)}</summary><div class="push-event-section"><div class="push-event-pills" id="pushEventPills" role="group" aria-label="推送事件范围">${eventButtons}</div></div></details>
       ${devices}
       <details id="pushExternalChannels" class="setting-fold push-external-fold"><summary>Bark 与 Webhook</summary><div class="setting-fold-body push-external-body">
-        <form class="push-form push-base-form" data-push-form="base"><label class="push-field push-field-wide"><span>通知点击跳转地址</span><input class="clean-input" id="pushPublicBaseUrl" name="public_base_url" type="url" inputmode="url" value="${escapeHtml(baseUrl)}" placeholder="https://ai.example.com" autocomplete="url" /><small class="push-field-hint">网页推送与 IM 聊天通道（微信/飞书/Telegram）共用此跳转地址</small></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBaseBtn">保存基础网址</button></div></form>
+        <form class="push-form push-base-form" data-push-form="base"><label class="push-field push-field-wide"><span>通知点击跳转地址</span><input class="clean-input" id="pushPublicBaseUrl" name="public_base_url" type="url" inputmode="url" value="${escapeHtml(baseUrl)}" placeholder="输入公网访问地址" autocomplete="url" /><small class="push-field-hint">网页推送与 IM 聊天通道（微信/飞书/Telegram）共用此跳转地址</small></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBaseBtn">保存基础网址</button></div></form>
         <details class="settings-fold-card push-channel-fold" id="pushBarkFold"><summary>Bark 配置</summary><section class="push-channel-card" aria-labelledby="pushBarkTitle"><div class="push-channel-head"><h5 id="pushBarkTitle">Bark</h5><button type="button" class="setting-switch" role="switch" aria-checked="${Boolean(bark.enabled)}" aria-label="启用 Bark" data-push-toggle="bark" data-value="${!bark.enabled}"><span class="switch-thumb"></span></button></div>
-          <form class="push-form" data-push-form="bark"><label class="push-field push-field-wide"><span>Bark 推送地址</span><input class="clean-input" id="pushBarkUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(barkConfigured?bark.url_masked || '已配置，留空保持不变':'https://api.day.app/你的密钥')}" /><button type="button" class="push-clear-btn" data-push-clear="bark"${barkConfigured?'':' disabled'}>清空</button></label><label class="push-field"><span>分组</span><input class="clean-input" id="pushBarkGroup" name="group" value="${escapeHtml(bark.group || '')}" placeholder="CrewDeck" autocomplete="off" /></label><label class="push-field"><span>级别</span><select class="clean-input" id="pushBarkLevel" name="level"><option value="timeSensitive"${bark.level==='timeSensitive'?' selected':''}>时效性 · 可穿透专注模式</option><option value="active"${bark.level!=='timeSensitive' && bark.level!=='passive'?' selected':''}>默认</option><option value="passive"${bark.level==='passive'?' selected':''}>静默</option></select></label><label class="push-field push-field-wide"><span>铃声 <small>可选</small></span><input class="clean-input" id="pushBarkSound" name="sound" value="${escapeHtml(bark.sound || '')}" placeholder="留空使用 Bark 默认铃声" autocomplete="off" /></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBarkBtn">保存 Bark</button><button type="button" class="soft-btn is-sm" id="pushTestBarkBtn" data-push-action="test" data-channel="bark"${barkConfigured?'':' disabled'}>测试 Bark</button></div></form>
+          <form class="push-form" data-push-form="bark"><label class="push-field push-field-wide"><span>Bark 推送地址</span><input class="clean-input" id="pushBarkUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(barkConfigured?bark.url_masked || '已配置，留空保持不变':'输入 Bark 推送地址')}" /><button type="button" class="push-clear-btn" data-push-clear="bark"${barkConfigured?'':' disabled'}>清空</button></label><label class="push-field"><span>分组</span><input class="clean-input" id="pushBarkGroup" name="group" value="${escapeHtml(bark.group || '')}" placeholder="输入推送分组" autocomplete="off" /></label><label class="push-field"><span>级别</span><select class="clean-input" id="pushBarkLevel" name="level"><option value="timeSensitive"${bark.level==='timeSensitive'?' selected':''}>时效性 · 可穿透专注模式</option><option value="active"${bark.level!=='timeSensitive' && bark.level!=='passive'?' selected':''}>默认</option><option value="passive"${bark.level==='passive'?' selected':''}>静默</option></select></label><label class="push-field push-field-wide"><span>铃声 <small>可选</small></span><input class="clean-input" id="pushBarkSound" name="sound" value="${escapeHtml(bark.sound || '')}" placeholder="留空使用 Bark 默认铃声" autocomplete="off" /></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBarkBtn">保存 Bark</button><button type="button" class="soft-btn is-sm" id="pushTestBarkBtn" data-push-action="test" data-channel="bark"${barkConfigured?'':' disabled'}>测试 Bark</button></div></form>
         </section></details>
         <details class="settings-fold-card push-channel-fold" id="pushWebhookFold"><summary>Webhook 配置</summary><section class="push-channel-card" aria-labelledby="pushWebhookTitle"><div class="push-channel-head"><h5 id="pushWebhookTitle">Webhook</h5><button type="button" class="setting-switch" role="switch" aria-checked="${Boolean(webhook.enabled)}" aria-label="启用 Webhook" data-push-toggle="webhook" data-value="${!webhook.enabled}"><span class="switch-thumb"></span></button></div>
-          <form class="push-form" data-push-form="webhook"><label class="push-field"><span>格式</span><select class="clean-input" id="pushWebhookFormat" name="format"><option value="generic"${webhook.format!=='ntfy' && webhook.format!=='feishu'?' selected':''}>通用 JSON</option><option value="ntfy"${webhook.format==='ntfy'?' selected':''}>ntfy</option><option value="feishu"${webhook.format==='feishu'?' selected':''}>飞书</option></select></label><label class="push-field"><span>密钥 Secret <small>可选</small></span><input class="clean-input" id="pushWebhookSecret" name="secret" type="password" autocomplete="new-password" placeholder="${webhook.secret_configured?'已配置，留空保持不变':'可选'}" /></label><label class="push-field push-field-wide"><span>Webhook 地址</span><input class="clean-input" id="pushWebhookUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(webhookConfigured?webhook.url_masked || '已配置，留空保持不变':'https://example.com/push')}" /><button type="button" class="push-clear-btn" data-push-clear="webhook"${webhookConfigured?'':' disabled'}>清空</button></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveWebhookBtn">保存 Webhook</button><button type="button" class="soft-btn is-sm" id="pushTestWebhookBtn" data-push-action="test" data-channel="webhook"${webhookConfigured?'':' disabled'}>测试 Webhook</button></div></form>
+          <form class="push-form" data-push-form="webhook"><label class="push-field"><span>格式</span><select class="clean-input" id="pushWebhookFormat" name="format"><option value="generic"${webhook.format!=='ntfy' && webhook.format!=='feishu'?' selected':''}>通用 JSON</option><option value="ntfy"${webhook.format==='ntfy'?' selected':''}>ntfy</option><option value="feishu"${webhook.format==='feishu'?' selected':''}>飞书</option></select></label><label class="push-field"><span>密钥 Secret <small>可选</small></span><input class="clean-input" id="pushWebhookSecret" name="secret" type="password" autocomplete="new-password" placeholder="${webhook.secret_configured?'已配置，留空保持不变':'可选'}" /></label><label class="push-field push-field-wide"><span>Webhook 地址</span><input class="clean-input" id="pushWebhookUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(webhookConfigured?webhook.url_masked || '已配置，留空保持不变':'输入 Webhook 地址')}" /><button type="button" class="push-clear-btn" data-push-clear="webhook"${webhookConfigured?'':' disabled'}>清空</button></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveWebhookBtn">保存 Webhook</button><button type="button" class="soft-btn is-sm" id="pushTestWebhookBtn" data-push-action="test" data-channel="webhook"${webhookConfigured?'':' disabled'}>测试 Webhook</button></div></form>
         </section></details>
       </div></details>
     </section>`;
@@ -1754,8 +1917,8 @@
     const meta=providerDualMetadata(model,providerDualSavedProvider(draft)),efforts=new Set(providerDualEffortSet(meta)),image=Array.isArray(meta.input)&&meta.input.includes('image');
     return `<div class="provider-model-params-head"><strong class="mono" data-provider-param-model>${escapeHtml(model)}</strong><small>参数通过现有模型元数据接口保存，不改变渠道 JSON 必填字段。</small></div>
       <div class="provider-model-param-grid" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
-        <label><span class="field-label">上下文窗口</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-context value="${escapeHtml(meta.context_window??'')}" placeholder="如 272000" /></label>
-        <label><span class="field-label">最大输出</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-max-output value="${escapeHtml(meta.max_tokens??'')}" placeholder="如 65536" /></label>
+        <label><span class="field-label">上下文窗口</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-context value="${escapeHtml(meta.context_window??'')}" placeholder="输入上下文上限" /></label>
+        <label><span class="field-label">最大输出</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-max-output value="${escapeHtml(meta.max_tokens??'')}" placeholder="输入输出上限" /></label>
       </div>
       <div class="provider-model-effort"><span class="field-label">思考等级</span><div class="effort-pills" role="group" aria-label="模型思考等级">${providerThinkingLevels.map(level=>`<button type="button" class="mini-seg${efforts.has(level)?' is-active':''}" data-provider-effort="${level}" aria-pressed="${efforts.has(level)}">${level}</button>`).join('')}</div></div>
       <label class="provider-model-attachment" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-provider-attachment ${image?'checked':''} /> 支持图片附件</label>
@@ -1820,13 +1983,13 @@
     const head=`<div class="channel-form-head"><strong>${!draft.id?'新增 API 渠道':(preset?'编辑渠道：OpenAI 官方 API':'编辑渠道：'+escapeHtml(draft.name))}</strong><div class="quota-actions">${draft.id?'<button type="button" class="soft-btn is-sm" id="resetCustomDraftBtn">切换新建</button>':''}${state.customProviders.length>0?'<button type="button" class="soft-btn is-sm" id="closeCustomFormBtn">收起</button>':''}</div></div>${presetBar}`;
     if(preset)return `<form id="customProviderForm" class="custom-form-box provider-dual-modal" data-official="true">${head}
       <label><span class="field-label">Base URL（官方地址）</span><input class="clean-input mono" value="${openAIBase}" readonly></label>
-      <label for="cpKeyInp"><span class="field-label">${official?'OpenAI API Key（留空同步模型，输入新 Key 可替换）':'OpenAI API Key'}</span><input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="sk-…" value="${escapeHtml(draft.api_key)}" ${official?'':'required'}></label>
+      <label for="cpKeyInp"><span class="field-label">${official?'OpenAI API Key（留空同步模型，输入新 Key 可替换）':'OpenAI API Key'}</span><input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="输入 API Key" value="${escapeHtml(draft.api_key)}" ${official?'':'required'}></label>
       <div><span class="field-label">默认出口线路</span><div class="effort-pills">${exitPills}</div></div>${limits}${remoteConfig}${renderProviderMountFields(protocol,draft)}
       <div class="quota-actions"><button type="submit" class="solid-btn btn-mono-primary">${draft.mount_pending?'重试挂载':'保存并同步模型'}</button></div><div class="quota-note" role="status" id="officialKeyStatus">${escapeHtml(draft.mount_status||'')}</div></form>`;
     return `<form id="customProviderForm" class="custom-form-box provider-dual-modal" data-official="false">${head}
       <div class="provider-dual-basics" style="display:grid;gap:10px">
-        <div class="form-grid-2"><div><label class="field-label">渠道名称</label><input id="cpNameInp" class="clean-input" placeholder="如：DeepSeek / OpenRouter / 自建中转" value="${escapeHtml(draft.name)}" required /></div><div><label class="field-label">Base URL（自动兼容末尾有无 /v1）</label><input id="cpUrlInp" class="clean-input mono" placeholder="https://api.example.com/v1" value="${escapeHtml(draft.base_url)}" required /></div></div>
-        <div><label class="field-label">API Key${draft.id?'（留空则保持原已存密钥不变）':''}</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${draft.id?'已加密保存，如需更换请输入新 Key':'sk-...'}" value="${escapeHtml(draft.api_key)}" ${draft.id?'':'required'} /><button type="button" class="soft-btn" id="fetchDraftModelsBtn">获取模型</button></div></div>
+        <div class="form-grid-2"><div><label class="field-label">渠道名称</label><input id="cpNameInp" class="clean-input" placeholder="输入渠道名称" value="${escapeHtml(draft.name)}" required /></div><div><label class="field-label">Base URL（自动兼容末尾有无 /v1）</label><input id="cpUrlInp" class="clean-input mono" placeholder="输入接口地址" value="${escapeHtml(draft.base_url)}" required /></div></div>
+        <div><label class="field-label">API Key${draft.id?'（留空则保持原已存密钥不变）':''}</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${draft.id?'已加密保存，如需更换请输入新 Key':'输入 API Key'}" value="${escapeHtml(draft.api_key)}" ${draft.id?'':'required'} /><button type="button" class="soft-btn" id="fetchDraftModelsBtn">获取模型</button></div></div>
         <div><span class="field-label">协议格式</span><div class="effort-pills">${protoPills}</div></div>
         <div><span class="field-label">默认出口线路</span><div class="effort-pills">${exitPills}</div></div>
         <div id="cpFetchMsg" class="quota-note" hidden></div>
@@ -2068,7 +2231,7 @@
       <div class="option-list">${rows}</div>
       <div class="setting-group" style="min-width:0">
         <label class="field-label" for="firstRunWsInput">本机目录路径</label>
-        <input id="firstRunWsInput" class="clean-input mono" type="text" data-firstrun-ws-input value="${escapeHtml(selectedPath)}" placeholder="/Users/user/project 或 /home/user/project" autocomplete="off" spellcheck="false" style="width:100%;min-width:0;max-width:100%;overflow-wrap:anywhere" />
+        <input id="firstRunWsInput" class="clean-input mono" type="text" data-firstrun-ws-input value="${escapeHtml(selectedPath)}" placeholder="输入本地目录路径" autocomplete="off" spellcheck="false" style="width:100%;min-width:0;max-width:100%;overflow-wrap:anywhere" />
         <div class="ws-browse-actions" style="display:flex;flex-wrap:wrap;gap:8px;min-width:0">
           ${canPick ? '<button type="button" class="soft-btn" data-firstrun-pick-folder style="white-space:nowrap">选择文件夹</button>' : ''}
           <button type="button" class="soft-btn is-accent" data-firstrun-add-ws ${firstRunDraft.busy ? 'disabled' : ''} style="white-space:nowrap">添加并选用此目录</button>
@@ -3519,7 +3682,7 @@
   }
   function openAuthSheet(){openSettingsSheet('auth');}
   function openCustomManagerSheet(){openSettingsSheet('custom');}
-  function openExitSheet(forPty=false){openSheet(forPty?'切换终端默认出口（对新建终端连接生效）':'选择 AI 出口路由',exitContent(forPty));}
+  function openExitSheet(forPty=false,opts=null){openSheet(forPty?'切换终端默认出口（对新建终端连接生效）':'选择 AI 出口路由',exitContent(forPty),false,opts);}
   function openPcControlSheet(wantUnlockB=false){openSettingsSheet('network');if(wantUnlockB)$('pcPinInp')?.focus();}
 
   function overviewProgress(message){
@@ -4552,7 +4715,7 @@
     const exitSelect = canBindExit
       ? `<div style="margin-top:8px"><span class="field-label">固定出口 IP${exitLimit?`（单 IP 最多 ${exitLimit} 个账号${sharedExit?'，同组合并计数':''}）`:''}</span><div data-account-exit-slot>${accountExitSelectorHtml(engine,'', {allowAuto:!exitPolicy.enabled})}</div></div>`
       : '';
-    const add=`<form id="accountAddForm" class="custom-form-box"><label class="field-label" for="accountLabel">新账号备注</label><div class="inline-form-row"><input id="accountLabel" name="account_label" class="clean-input" maxlength="48" required placeholder="${settingsUiWorkbuddyIntl(engine)?'例如：国际号 4':'例如：工作账号'}" autocomplete="off"><button type="submit" class="solid-btn">${method==='key'?'+ 添加并配置 Key':'+ 添加账号'}</button></div>${exitSelect}</form>`;
+    const add=`<form id="accountAddForm" class="custom-form-box"><label class="field-label" for="accountLabel">新账号备注</label><div class="inline-form-row"><input id="accountLabel" name="account_label" class="clean-input" maxlength="48" required placeholder="输入账号备注" autocomplete="off"><button type="submit" class="solid-btn">${method==='key'?'+ 添加并配置 Key':'+ 添加账号'}</button></div>${exitSelect}</form>`;
     // 自动切号提示与模型与账号页开关同源，避免旧键残留导致状态不一致。
     let accountNote=state.uiPrefs.auto_switch_account!==false?'已开启额度用尽自动切号；手动切换账号仅对工作台的新任务生效。':'切换账号仅对工作台的新任务生效。';
     // 积分制引擎（如 WorkBuddy 国内）且两个开关均开启时，补充即将到期积分优先说明。
@@ -5298,7 +5461,7 @@
         <div data-account-provider-choices>${renderAccountProviderChoices(providers,first?.id)}</div><div data-account-gateway-model>${renderAccountGatewayModel(first)}</div>
       </fieldset>
       <fieldset class="account-gateway-fields" data-account-gateway="new" ${first?'hidden disabled':''}>
-        <label><span class="field-label">Base URL</span><input name="base_url" class="clean-input mono" type="url" required placeholder="https://api.example.com/v1"></label>
+        <label><span class="field-label">Base URL</span><input name="base_url" class="clean-input mono" type="url" required placeholder="输入接口地址"></label>
         ${engine==='codex'?`<div class="effort-pills"><button type="button" class="mini-seg" data-account-openai="1">填入 OpenAI 官方地址</button></div>`:''}
         <label><span class="field-label">API Key</span><input name="api_key" class="clean-input mono" type="password" required autocomplete="new-password"></label>
         ${gatewayChoices('协议','protocol',gatewayProtocols.filter(([protocol])=>compatibleGatewayEngines(protocol).some(([id])=>id===engine)),defaultProtocol)}
@@ -5387,6 +5550,13 @@
     const previousSpec=state.engines.find(row=>row.id===engine);
     const previous=previousSpec?.gateway_binding?.account_id || engineGroup(engine).active;
     state.engineAccounts ||= {};state.engineAccounts[engine]=group;
+    // 切号请求尚在途中时，WebSocket 广播可能先于 HTTP 响应到达；若广播目标正是当前锁定切换目标，
+    // 先对齐本地固定账号，避免随后的 syncControlsUI/openModelSheet 复用旧 accountLabel。
+    if(modelAccountSwitch && modelAccountSwitch.engine===engine && group.active===modelAccountSwitch.account){
+      rememberMainAccount(engine,'fixed',modelAccountSwitch.account);
+      // 切号目标已生效时同步收起账号按钮排，避免 WebSocket 先于 HTTP 响应时短暂停留展开态。
+      if(modelMenu?.engId===engine)modelMenu.accountPickerOpen=false;
+    }
     // 本地多账号配额缓存就地同步活跃标记：仅改 is_active，不动 accountQuotaRevision，
     // 避免覆盖随后由 /api/usage/summary 拉回的新数据；无论从模型选择器、子代理浮层、
     // 账号管理面板还是 WebSocket engine_account_changed 切号，当前使用标记都即时对齐。

@@ -2,6 +2,20 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## [v1.4.1] - 2026-12-20
+
+### Conversation-level token & cost split
+
+- **Main / subagent token and cost split**: thread summaries and snapshot versions now carry `main_tokens`, `subagent_tokens`, `subagent_count`, `main_cost_usd`, and `subagent_cost_usd`, excluding failed subagent runs and keeping main and subagent usage clearly separated in thread lists, chat telemetry, and billing breakdowns.
+- **Consistent split badges**: thread rows, streaming telemetry, combined turn totals, and the session billing sheet share one main/subagent breakdown format, while pure heartbeat updates no longer bump the sidebar list version unnecessarily.
+
+### Mobile composer & navigation polish
+
+- **26px mobile status strip**: the mobile composer collapses to a single-line input with a compact 26px context / quota / speed status strip, and a `+` entry opens a unified sheet for attachments, slash commands, stash, model/mode, egress, and live usage.
+- **Five sub-overlays with layered back**: egress, model, context, quota, and stats sub-overlays support an explicit back button plus system back-gesture/`popstate` navigation that returns layer by layer to the composer sheet without losing state.
+- **Short-viewport model sheet**: the model picker drawer now fits short mobile viewports and tablet portrait layouts, keeps locked egress state visible, and prevents misleading exit switches when a local gateway, channel default, or fixed account takes over.
+- **Six clients synced to v1.4.1**: desktop, Android (`versionCode` 1040199), iOS (build 8), and HarmonyOS (`versionCode` 1040199) manifests, bridge fallbacks, connection assets, release workflow defaults, and docs are aligned to v1.4.1.
+
 ## [v1.4.0] - 2026-12-19
 
 ### Architecture convergence: single instance, dual modes

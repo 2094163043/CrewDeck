@@ -897,7 +897,7 @@
     const budget = /可在用量与配额中调整限额/.test(raw);
     const parsed = budget ? null : parseReplyError(raw);
     const auth = /未登录|授权|鉴权|密钥|unauthorized|authentication|api[ _-]?key|401/i.test(raw);
-    const retry = cloud && view.capabilities.regen ? action('regen', '↻ 重试') : '';
+    const retry = cloud && view.capabilities.regen ? action('regen', '重试') : '';
     const authBtn = auth && view.capabilities.auth ? `<button type="button" class="err-act" data-auth-action="${escapeHtml(msg.engine)}">检查授权</button>` : '';
     // 内置引擎遇到 429/额度限制时，提供一键切换备用账号；自定义渠道无账号池。
     const switchBtn = parsed && view.capabilities.switchAccount && !String(msg.engine || '').startsWith('custom_')
@@ -1284,7 +1284,7 @@
       segment.status = 'streaming';
       segment.turnId = turnId;
     }
-    if (normBriefText(resolved).length >= PROVISIONAL_BODY_PROMOTE_CHARS) segment.promoted = true;
+    if (normBriefText(resolved).length >= PROVISIONAL_BODY_PROMOTE_CHARS || /^\s*```/.test(resolved)) segment.promoted = true;
     return {
       body: segment.promoted ? resolved : '',
       provisionalBody: segment.promoted ? '' : resolved,
@@ -2698,7 +2698,7 @@
     const key = escapeHtml(msg.id), engine = escapeHtml(cleanEngineTitle(msg.engine));
     const cloud = !view.sessionId && !String(msg.id).startsWith('tmp');
     const action = (attr, label) => view.capabilities[{'copy-msg':'copy','quote-msg':'quote',regen:'regen',edit:'edit'}[attr]]
-      ? `<button class="turn-act-btn" data-${attr}="${index}">${label.startsWith('↻')?'':ICONS[{'copy-msg':'copy','quote-msg':'quote',regen:'retry',edit:'edit'}[attr]]}<span>${label}</span></button>` : '';
+      ? `<button class="turn-act-btn" data-${attr}="${index}">${ICONS[{'copy-msg':'copy','quote-msg':'quote',regen:'retry',edit:'edit'}[attr]]}<span>${label}</span></button>` : '';
     const forkIcon = '<svg class="turn-act-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="6.5" r="1.5"/><path d="M4.5 5v6M4.5 9c0-1.9 2.1-2.5 5.5-2.5"/></svg>';
     const fork = cloud && view.capabilities.fork && Number.isInteger(msg.id) && view.thread && 'parent_thread_id' in view.thread && msg.status!=='streaming'
       ? `<button class="turn-act-btn" data-fork="${key}">${forkIcon}<span>从这里开侧边对话</span></button>` : '';
@@ -2799,7 +2799,7 @@
     const liveStatusHtml = renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ, view);
     const renderedProse = proseHtml ?? renderMarkdown(body,msg.id);
     const emptyBody = !String(body || '').trim() && (proseHtml === undefined || String(proseHtml || '') === '');
-    const html=`<article class="turn-assistant" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">↻ 接着继续</button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','↻ 重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
+    const html=`<article class="turn-assistant" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">${ICONS.retry}<span>接着继续</span></button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
     // 完成且思考块处于展开态时自动翻译；请求内部按译文缓存与中文占比去重。
     if (shouldAutoTranslateOpen(msg, scope, view, context)) maybeAutoTranslateThink(msg,view);
     return html;
@@ -5117,7 +5117,7 @@
     const threadScope=typeof hasThreadSubagentOverride==='function'&&hasThreadSubagentOverride();
     chip?.classList.toggle('is-plan-mode',mode==='plan');chip?.classList.toggle('is-delegate-mode',mode==='delegate');
     chip?.classList.toggle('is-managed-auto-mode',mode==='managed_auto');
-    if(chip){
+    if(chip && chip.style){
       // 托管自动胶囊用柔和中性色，沿用宿主变量随浅/深色切换；其他模式恢复原样式。
       if(mode==='managed_auto'){
         chip.style.color='var(--ink-2,#5b6472)';
@@ -5142,8 +5142,12 @@
       }
       return agentName(id);
     };
+    // 同引擎自动态用紧凑短标签；跨引擎或显式锁定账号时保留完整摘要，便于确认引擎、模型与锁定归属。
+    const sameEngineSub=Boolean(id && state.selectedEngine && id===state.selectedEngine);
     if(modeChipText)modeChipText.textContent=mode==='delegate'
-      ? (nativeOrch?'原生编排 · '+nativeOrch.short+(threadScope?' · 本会话':''):'主审 · '+shortSubagent()+(threadScope?' · 本会话':''))
+      ? (nativeOrch?'原生编排 · '+nativeOrch.short+(threadScope?' · 本会话':'')
+        :(accountLocked || !sameEngineSub)?`${parts.join(' · ')}${threadScope?' · 本会话':''}`
+        :'主审 · '+shortSubagent()+(threadScope?' · 本会话':''))
       : mode==='plan'?'只读规划':mode==='managed_auto'?'托管自动':'读写执行';
     // 局部单测环境可能未加载 engineGroup；主审未选引擎时不输出主审前缀。
     const activeAccount=eng=>(typeof engineGroup==='function' ? engineGroup(eng)?.active : '') || '';
@@ -5329,49 +5333,104 @@
     const base=renderUnifiedModelPopover;
     renderUnifiedModelPopover=function(tab,bodyHtml,footerHtml){
       base(tab,bodyHtml,footerHtml);
-      if(tab==='main')renderModelPopoverEgress();
+      const pop=$('modelPopover');
+      // 仅主模型页签挂载出口固定栏；切到子代理页签时立即清理残留节点。
+      if(tab==='main' && pop?.getAttribute('data-popover-tab')==='main')renderModelPopoverEgress();
+      else pop?.querySelector('.mp-egress-section')?.remove();
     };
     modelPopoverEgressHooked=true;
+  }
+  // 统一读取主对话当前引擎的真实生效出口，避免高亮仍停留在失效的临时选择上。
+  function resolveModelPopoverEgressInfo(){
+    const engineId=state.selectedEngine || '';
+    return typeof resolveEffectiveExitInfo==='function'
+      ? resolveEffectiveExitInfo(engineId, state.selectedExit)
+      : null;
   }
   // 模型/模式弹窗内的出口线路区：直接复用出口状态与切换逻辑，避免手机端再套一层线路弹窗。
   function syncModelPopoverEgress(){
     const pop=$('modelPopover'),section=pop?.querySelector('.mp-egress-section');
     if(!pop||!section)return;
-    const info=typeof resolveEffectiveExitInfo==='function'?resolveEffectiveExitInfo():null;
-    const currentExit=info?.exit || state.exits.find(item=>item.id===info?.id) || null;
-    const currentName=info?.shortName || info?.name || (typeof exitDisplayShortName==='function'&&currentExit?exitDisplayShortName(currentExit):'') || info?.id || '待确认';
+    // 子代理页签绝不展示主对话出口区。
+    if(pop.getAttribute('data-popover-tab')!=='main'){
+      section.remove();
+      return;
+    }
+    const effective=resolveModelPopoverEgressInfo();
+    const currentExit=effective?.exit || state.exits?.find?.(item=>item.id===effective?.id) || null;
+    const currentName=effective?.shortName || effective?.name || (typeof exitDisplayShortName==='function'&&currentExit?exitDisplayShortName(currentExit):'') || effective?.id || '待确认';
     const dot=section.querySelector('.mp-egress-current-dot'),label=section.querySelector('.mp-egress-current-name');
     if(dot){
       dot.classList.remove('is-ok','is-err');
       const dotClass=typeof exitProbeDotClass==='function'?exitProbeDotClass(currentExit):'live-dot';
       dotClass.split(/\s+/).filter(Boolean).forEach(name=>dot.classList.add(name));
     }
-    if(label)label.textContent=currentName;
-    const selected=String(state.selectedExit||'auto');
+    if(label){
+      label.textContent=currentName;
+      label.parentElement?.setAttribute?.('title',effective?.reason||'');
+    }
+    const activeId=String(effective?.id || '');
+    const locked=effective?.locked === true;
     section.querySelectorAll('[data-mp-egress-id]').forEach(button=>{
-      const active=button.dataset.mpEgressId===selected;
+      const active=button.dataset.mpEgressId===activeId;
+      const overridden=locked && !active;
       button.classList.toggle('is-active',active);
+      button.classList.toggle('is-overridden',overridden);
       button.setAttribute('aria-pressed',String(active));
+      if(overridden)button.setAttribute('data-exit-locked','1');
+      else button.removeAttribute('data-exit-locked');
     });
+    // 固定接管时展示原因与修改入口，并保持高亮停在真实生效线路上。
+    let note=section.querySelector('.mp-egress-lock-note');
+    if(locked){
+      if(!note){
+        note=document.createElement('div');
+        note.className='mp-egress-lock-note';
+        const list=section.querySelector('.mp-egress-list');
+        if(list)section.insertBefore(note,list);
+        else section.append(note);
+      }
+      note.textContent=effective?.lockHint || effective?.reason || '';
+    }else if(note){
+      note.remove();
+    }
+    if(typeof syncModelPopoverScroll==='function')syncModelPopoverScroll();
   }
   function renderModelPopoverEgress(){
     const pop=$('modelPopover');if(!pop)return;
     pop.querySelector('.mp-egress-section')?.remove();
-    const info=typeof resolveEffectiveExitInfo==='function'?resolveEffectiveExitInfo():null;
-    const currentExit=info?.exit || state.exits.find(item=>item.id===info?.id) || null;
-    const currentName=info?.shortName || info?.name || (typeof exitDisplayShortName==='function'&&currentExit?exitDisplayShortName(currentExit):'') || info?.id || '待确认';
+    // 只在主模型页签渲染，子代理页签保留其自身的只读「子代理出口」信息。
+    if(pop.getAttribute('data-popover-tab')!=='main')return;
+    const effective=resolveModelPopoverEgressInfo();
+    const currentExit=effective?.exit || state.exits?.find?.(item=>item.id===effective?.id) || null;
+    const currentName=effective?.shortName || effective?.name || (typeof exitDisplayShortName==='function'&&currentExit?exitDisplayShortName(currentExit):'') || effective?.id || '待确认';
     const dotClass=typeof exitProbeDotClass==='function'?exitProbeDotClass(currentExit):'live-dot';
-    const selected=String(state.selectedExit||'auto');
+    const activeId=String(effective?.id || '');
+    const locked=effective?.locked === true;
     const pills=state.exits.filter(exit=>exit&&exit.id).map(exit=>{
-      const active=exit.id===selected,dot=typeof exitProbeDotClass==='function'?exitProbeDotClass(exit):'live-dot';
+      const active=exit.id===activeId,overridden=locked&&!active,dot=typeof exitProbeDotClass==='function'?exitProbeDotClass(exit):'live-dot';
       const name=typeof exitDisplayShortName==='function'?exitDisplayShortName(exit):(exit.short_name||exit.name||exit.id);
-      return `<button type="button" class="mp-egress-pill${active?' is-active':''}" data-mp-egress-id="${escapeHtml(exit.id)}" aria-pressed="${active}" title="${escapeHtml(typeof exitDisplayName==='function'?exitDisplayName(exit):name)}"><i class="${dot}"></i><span>${escapeHtml(name)}</span></button>`;
+      return `<button type="button" class="mp-egress-pill${active?' is-active':''}${overridden?' is-overridden':''}" data-mp-egress-id="${escapeHtml(exit.id)}"${overridden?' data-exit-locked="1"':''} aria-pressed="${active}" title="${escapeHtml(typeof exitDisplayName==='function'?exitDisplayName(exit):name)}"><i class="${dot}"></i><span>${escapeHtml(name)}</span></button>`;
     }).join('');
+    const lockNote=locked
+      ? `<div class="mp-egress-lock-note">${escapeHtml(effective?.lockHint || effective?.reason || '')}</div>`
+      : '';
     const section=document.createElement('div');
     section.className='mp-egress-section';
-    section.innerHTML=`<div class="mp-egress-head"><span>出口线路</span><small title="${escapeHtml(info?.reason||'')}"><i class="mp-egress-current-dot ${dotClass}"></i><b class="mp-egress-current-name">${escapeHtml(currentName)}</b></small></div><div class="mp-egress-list" role="group" aria-label="出口线路">${pills||`<button type="button" class="mp-egress-pill" data-mp-open-egress>选择出口线路</button>`}</div>`;
-    pop.querySelector('.model-mode-body')?.append(section);
+    // 独立固定栏：直接挂在 #modelPopover 内 .model-mode-body 之后、footer 之前。
+    section.style.flex='none';
+    section.style.flexShrink='0';
+    section.innerHTML=`<div class="mp-egress-head"><span>出口线路</span><small title="${escapeHtml(effective?.reason||'')}"><i class="mp-egress-current-dot ${dotClass}"></i><b class="mp-egress-current-name">${escapeHtml(currentName)}</b></small></div>${lockNote}<div class="mp-egress-list" role="group" aria-label="出口线路">${pills||`<button type="button" class="mp-egress-pill" data-mp-open-egress>选择出口线路</button>`}</div>`;
+    const body=pop.querySelector('.model-mode-body');
+    const footer=pop.querySelector('footer');
+    if(body && body.parentElement===pop)body.insertAdjacentElement('afterend',section);
+    else if(footer)pop.insertBefore(section,footer);
+    else pop.append(section);
+    if(typeof syncModelPopoverScroll==='function')syncModelPopoverScroll();
   }
+  // 供其他模块与事件层以 typeof 安全探测调用。
+  if(typeof globalThis!=='undefined')globalThis.syncModelPopoverEgress=syncModelPopoverEgress;
+  if(typeof window!=='undefined')window.syncModelPopoverEgress=syncModelPopoverEgress;
   function renderModePopover(){
     // 非主审子做模式（auto / plan / managed_auto）不展示子代理页签，统一收敛回主模型视图。
     if(state.permissionMode!=='delegate'){
@@ -5475,14 +5534,14 @@
     const footerHtml=hiddenCount
       ? `<footer><span>已隐藏 ${hiddenCount} 个未登录项</span><button type="button" data-all>临时展开</button><button type="button" data-settings="auth">去授权</button></footer>`
       : `<footer><button type="button" class="is-full" data-settings="auth">管理模型与账号 →</button></footer>`;
-    const headerState=JSON.stringify([mode,state.selectedEngine,state.selectedModel,state.selectedEffort,subagentSummary,threadScoped,nativeOrch?.label||'']);
+    const headerState=JSON.stringify([mode,state.selectedEngine,state.selectedModel,state.selectedEffort,subagentSummary,threadScoped,nativeOrch?.label||'',modelMenu?.openedBy||'']);
     const markup=`<div class="mode-subagent-content">
       <div class="mode-scope-row"><span class="mode-scope-lbl">生效范围</span><div class="mode-scope-bar" data-mc-slider-key="subagent-scope" role="group" aria-label="子代理作用域">${btn('subagent-scope','global','全局默认',scope==='global')}${btn('subagent-scope','thread','仅本会话',scope==='thread')}</div>${threadScoped?'<button type="button" class="mode-scope-reset" data-clear-thread-subagent>恢复默认</button>':''}</div><div class="model-tabs" data-mc-slider-key="subagent-harness-tabs">${visible.map(item=>btn('harness',item.id,`<i class="live-dot ${ready(item)?'is-ok':'is-warn'}"></i>${escapeHtml(agentName(item.id))}`,item.id===id)).join('')}</div>
       ${accounts}
       ${!ready(selected) && !gatewayAccountBinding(id,effectiveAccount)?'<p>尚未授权或配置密钥 <button type="button" data-settings="auth">去授权</button></p>':''}
       <div class="model-depth-bar mode-depth-bar" role="group" aria-label="思考深度"><span class="model-depth-lbl">思考</span>${group?.options.some(opt=>opt.level)?`<div class="mode-efforts" data-mc-slider-key="subagent-depth">${group.options.map((opt,index)=>btn('level',index,depthName(opt.level)||'默认',group.grouped?opt.id===model:opt.level===effort)).join('')}</div>`:'<small class="mode-depth-fixed">该模型固定深度</small>'}</div>
       ${groups.length>8?'<input class="clean-input" data-filter aria-label="搜索子代理模型" placeholder="搜索模型">':''}<div class="mode-models">${groups.map((item,index)=>{const badges=modelBadges(item),title=String(item.tag||item.id||'');return `<button type="button" data-model="${index}" aria-pressed="${item===group}"${title?` title="${escapeHtml(title)}"`:''}><span>${escapeHtml(item.label)}${badges?' '+badges:''}</span><b>${item===group?'✓':''}</b></button>`;}).join('')}</div>
-      <details class="mode-manual"><summary>手动输入模型 ID</summary><form><input class="clean-input" name="model" maxlength="160" required placeholder="例如 gpt-5.4 / gemini-2.5-pro" aria-label="模型 ID"><button type="submit">使用</button></form></details>
+      <details class="mode-manual"><summary>手动输入模型 ID</summary><form><input class="clean-input" name="model" maxlength="160" required placeholder="输入模型 ID" aria-label="模型 ID"><button type="submit">使用</button></form></details>
       <div class="mode-runtime-grid"><div class="mode-runtime is-wide"><strong>单步超时</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-step-timeout">${[60,120,180,300,600].map(sec=>btn('step-timeout',sec,sec/60+'m',stepTimeout===sec)).join('')}</div></div>
       <div class="mode-runtime is-wide"><strong>整单上限</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-timeout">${[300,600,900,1200,1500,1800].map(sec=>btn('timeout',sec,sec/60+'m',timeout===sec)).join('')}</div></div>
       <div class="mode-runtime"><strong>验收复审</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-verify-rounds">${[[0,'关'],[1,'1 轮'],[2,'2 轮'],[3,'3 轮']].map(([n,label])=>btn('verify-rounds',n,label,verifyRounds===n)).join('')}</div></div>
@@ -5498,10 +5557,15 @@
         <p>有输出或工具完成即重置单步计时，仅当某步或运行中工具静默超过单步超时、或总耗时达到整单上限时终止。附带验收条件时，交卷后自动执行客观命令与同侧只读盲审，未通过则在子代理侧原地整改并按需升档。Antigravity 同账号 Neon/Carbon + Hydrogen 自动直通原生 Orchestrator。</p>
         <button type="button" class="mode-runtime-reset" data-runtime-reset${customized?'':' disabled'}>恢复默认</button></details>
       <dl class="mode-meta"><div class="mode-meta-row"><dt>子代理出口</dt><dd title="${escapeHtml(subagentExitInfo?.reason || '')}">${escapeHtml(subagentExitName || '待确认')}</dd></div><div class="mode-meta-row"><dt>安全边界</dt><dd>最多嵌套 2 层 · 强制客观审查 · 规划锁继承</dd></div></dl></div>`;
-    if(modeMenu.markup===markup&&modeMenu.headerState===headerState&&pop.dataset.popoverTab==='subagent')return;
+    if(modeMenu.markup===markup&&modeMenu.headerState===headerState&&pop.dataset.popoverTab==='subagent'){
+      // 子代理页签重绘命中缓存时同样确保不残留主对话出口固定栏。
+      pop.querySelector('.mp-egress-section')?.remove();
+      return;
+    }
     modeMenu.markup=markup;modeMenu.headerState=headerState;
     renderUnifiedModelPopover('subagent',markup,footerHtml);
-    renderModelPopoverEgress();
+    // 子代理页签只展示自身只读「子代理出口」，绝不挂载主对话出口区。
+    pop.querySelector('.mp-egress-section')?.remove();
     const body=pop.querySelector('.model-mode-body');
     pop.scrollTop=popScroll;
     if(body)body.scrollTop=bodyScroll;
@@ -5569,6 +5633,13 @@
       const button=event.target.closest('button');if(!button)return;
       if(button.dataset.mpEgressId!==undefined){
         event.preventDefault();event.stopPropagation();
+        const effective=resolveModelPopoverEgressInfo();
+        // 已被固定出口接管时严禁假装切换生效或弹“已切换”，只提示接管原因与修改入口。
+        if(effective?.locked===true){
+          showToast(effective.lockHint || effective.reason || '当前出口已被固定接管');
+          syncModelPopoverEgress();
+          return;
+        }
         state.selectedExit=button.dataset.mpEgressId;
         rememberModelChoice();syncControlsUI();syncModelPopoverEgress();
         showToast('已切换当前对话出口');
@@ -5590,20 +5661,20 @@
       // 「恢复自动」与显式点「自动（推荐）」等价：清除子代理锁并回到自动选号，仍保持账号胶囊外露。
       else if(data.accountUnlock==='subagent-account' || data.subagentAccount==='__auto__'){
         const choice=subagentSelection(id,'__auto__');
-        modeMenu.accountPickerOpen=true;
+        modeMenu.accountPickerOpen=!modeMenu.openedFromModel;
         commitSubagent(id,choice.model,choice.effort,'',{locked:false});
         showToast('子代理已恢复自动选号');
       }
       // 点击具体账号：锁定该账号，并在全局作用域按需同步该引擎的全局默认账号；保持外露便于继续切换。
       else if(data.subagentAccount){
         const choice=subagentSelection(id,data.subagentAccount);
-        modeMenu.accountPickerOpen=true;
+        modeMenu.accountPickerOpen=!modeMenu.openedFromModel;
         commitSubagent(id,choice.model,choice.effort,choice.account,{locked:true,syncGlobalAccount:true});
         showToast('子代理已锁定账号「'+accountName(id,choice.account)+'」');
       }
       else if(data.harness || data.subagentScope){
-        // 切换引擎或作用域时保持账号选择器展开，直接展示新目标下的可选账号胶囊。
-        modeMenu.accountPickerOpen=true;
+        // 切换引擎或作用域时保持账号选择器展开，直接展示新目标下的可选账号胶囊；模型入口打开时沿用收起态。
+        if(!modeMenu.openedFromModel)modeMenu.accountPickerOpen=true;
         if(data.harness){
           const engine=data.harness,choice=subagentSelection(engine);
           // 不传 locked：保持新引擎当前的锁定/自动状态。
@@ -5613,7 +5684,7 @@
           modeMenu.scope=data.subagentScope==='thread'?'thread':'global';renderModePopover();
         }
       }
-      else if(data.clearThreadSubagent!==undefined){modeMenu.accountPickerOpen=true;clearThreadSubagentOverride();modeMenu.scope='global';syncModeChip();renderModePopover();showToast('已恢复全局默认子代理');}
+      else if(data.clearThreadSubagent!==undefined){if(!modeMenu.openedFromModel)modeMenu.accountPickerOpen=true;clearThreadSubagentOverride();modeMenu.scope='global';syncModeChip();renderModePopover();showToast('已恢复全局默认子代理');}
       else if(data.mode){
         const prevMode=state.permissionMode,nextMode=data.mode;
         if(!VALID_PERMISSION_MODES.includes(nextMode))return;
@@ -5698,8 +5769,77 @@
     // 统一浮层的外点与 Escape 关闭由模型控制器负责，这里仅桥接窗口尺寸变化。
     window.addEventListener('resize',positionModePopover);
   }
+  // 轻量浮层历史栈：统一接管手机返回手势，逐层退回并避免与 hash 路由互相干扰。
+  const overlayNav = (() => {
+    const stack = [];
+    let seq = 0;
+    let suppressPopCount = 0;
+    let handlingPop = false;
+    const canUseHistory = () => typeof window !== 'undefined'
+      && typeof history !== 'undefined'
+      && typeof history.pushState === 'function'
+      && typeof location !== 'undefined';
+    function onPopState() {
+      if (suppressPopCount > 0) { suppressPopCount--; return; }
+      if (!stack.length) return;
+      const top = stack.pop();
+      handlingPop = true;
+      try {
+        if (typeof top.closeFromPop === 'function') top.closeFromPop();
+      } finally {
+        handlingPop = false;
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('popstate', onPopState);
+    }
+    function push(id, closeFromPop) {
+      if (!id) return;
+      const top = stack[stack.length - 1];
+      if (top && top.id === id) {
+        top.closeFromPop = closeFromPop;
+        return;
+      }
+      const entry = { id, closeFromPop, hasHistory: false };
+      stack.push(entry);
+      if (canUseHistory()) {
+        try {
+          history.pushState({ __cdOverlay: id, __cdSeq: ++seq }, '', location.href);
+          entry.hasHistory = true;
+        } catch (_) {}
+      }
+    }
+    function remove(id) {
+      const index = stack.findIndex(item => item.id === id);
+      if (index < 0) return;
+      const removed = stack.splice(index);
+      const removedHistoryCount = removed.filter(item => item.hasHistory).length;
+      if (!handlingPop && removedHistoryCount > 0) {
+        // history.go(-N) 跨多级回退只触发一次 popstate，抑制计数按一次遍历记，避免残留吞掉后续系统返回。
+        suppressPopCount += 1;
+        try { history.go(-removedHistoryCount); } catch (_) {}
+      }
+    }
+    function removeTopIf(id) {
+      const top = stack[stack.length - 1];
+      if (!top || top.id !== id) return;
+      stack.pop();
+      if (!handlingPop && top.hasHistory) {
+        suppressPopCount += 1;
+        try { history.back(); } catch (_) {}
+      }
+    }
+    function isHandlingPop() { return handlingPop; }
+    function stackIds() { return stack.map(item => item.id); }
+    return { push, remove, removeTopIf, isHandlingPop, stackIds };
+  })();
+  if (typeof globalThis !== 'undefined') globalThis.CrewDeckOverlayNav = overlayNav;
+  if (typeof window !== 'undefined') window.CrewDeckOverlayNav = overlayNav;
   let sheetFocusReturn = null;
-  function openSheet(title, html, wide = false) {
+  let sheetBackHandler = null;
+  let sheetOverlayId = '';
+  let sheetBackClickBound = false;
+  function openSheet(title, html, wide = false, opts = null) {
     const wasClosed = Boolean($('sheetOverlay')?.hidden);
     const wasOpen = !wasClosed;
     closeMeter();
@@ -5711,6 +5851,27 @@
     $('sheetPanel').classList.toggle('is-wide', Boolean(wide));
     $('sheetBody').innerHTML = html;
     $('sheetOverlay').hidden = false;
+    sheetOverlayId = opts?.overlayId || '';
+    const backBtn = $('sheetBackBtn');
+    if (typeof opts?.onBack === 'function') {
+      sheetBackHandler = opts.onBack;
+      if (backBtn) {
+        backBtn.hidden = false;
+        if (opts.backLabel) {
+          const lbl = backBtn.querySelector('span:last-child');
+          if (lbl) lbl.textContent = opts.backLabel;
+        }
+      }
+    } else {
+      sheetBackHandler = null;
+      if (backBtn) backBtn.hidden = true;
+    }
+    if (backBtn && !sheetBackClickBound) {
+      sheetBackClickBound = true;
+      backBtn.addEventListener('click', () => {
+        if (typeof sheetBackHandler === 'function') sheetBackHandler();
+      });
+    }
     // 弹窗状态变化与新内容滑块发现必须同帧联动，精简环境缺失底座时静默降级。
     window.TailMotion?.onSheetStateChange?.(true,{wasClosed});
     window.TailMotion?.syncSliders?.(true);
@@ -5725,7 +5886,16 @@
     });
   }
 
-  function closeSheet() {
+  function closeSheet(opts = null) {
+    const closingId = sheetOverlayId;
+    sheetBackHandler = null;
+    sheetOverlayId = '';
+    const backBtn = $('sheetBackBtn');
+    if (backBtn) backBtn.hidden = true;
+    if (!opts?.fromPop && !opts?.keepOverlayStack && closingId) {
+      if (closingId === 'mobile-exit') overlayNav.remove('mobile-composer');
+      else overlayNav.remove(closingId);
+    }
     const wasOpen = !$('sheetOverlay').hidden;
     // 关闭面板时同步移除未保存确认层
     $('settingsUnsavedDialog')?.remove();

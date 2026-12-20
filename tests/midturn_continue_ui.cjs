@@ -36,6 +36,7 @@ function node(id) {
       getAttribute(name) { return this[name] == null ? null : String(this[name]); },
       setAttribute(name, value) { this[name] = value; },
       removeAttribute(name) { delete this[name]; },
+      append(...children) { for (const child of children) this.appendChild(child); },
       appendChild(child) {
         if (child.parentElement && typeof child.parentElement.removeChild === 'function') child.parentElement.removeChild(child);
         this.children.push(child); child.parentElement = this; child.isConnected = true; return child;
@@ -315,9 +316,9 @@ async function main() {
   ctx.openBranch(child);
   const branchWs = sockets.at(-1);
   for (const [mode, label, hint, placeholder] of [
-    ['steer', '追加到当前轮', 'Enter 追加到当前轮 · Tab 排队发送', '补充或修正指令…（Enter 追加到当前轮）'],
-    ['interrupt', '打断并续聊', 'Enter 打断当前轮并续聊 · Tab 排队发送', '输入新指令打断并继续…（Enter 打断并续聊）'],
-    ['queue', '排队发送', '当前对话暂不支持同轮追加，将排队发送', '补充或修正指令…（Enter 排队发送）'],
+    ['steer', '追加到当前轮', 'Enter 追加到当前轮 · Tab 排队发送', '补充或修正指令…'],
+    ['interrupt', '打断并续聊', 'Enter 打断当前轮并续聊 · Tab 排队发送', '输入新指令打断并继续…'],
+    ['queue', '排队发送', '当前对话暂不支持同轮追加，将排队发送', '补充或修正指令…'],
   ]) {
     if (mode === 'steer') {
       await mainWs.emit({ type: 'snapshot', thread: row(parent, mode, 1), messages: [message(1)] });

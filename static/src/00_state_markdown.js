@@ -891,12 +891,21 @@
       if (row && row.mode === 'auto') return '';
       return id;
     };
-    const buildInfo = (id, reason) => {
+    // 固定接管态元数据：本机网关 / 渠道默认 / 账号固定出口会屏蔽本对话临时出口。
+    const buildInfo = (id, reason, lockScope = null) => {
       const exitId = id || directId;
       const exit = byId.get(exitId) || null;
       const name = exit ? exitDisplayName(exit) : exitFallbackLabel(exitId);
       const shortName = exit ? exitDisplayShortName(exit) : exitFallbackLabel(exitId, true);
       const mode = exit ? exit.mode : (exitId === directId ? 'direct' : '');
+      const scope = lockScope === 'local_gateway' || lockScope === 'channel' || lockScope === 'account' ? lockScope : null;
+      const lockHint = scope === 'local_gateway'
+        ? '由本机网关直连接管，无法临时切线'
+        : scope === 'channel'
+          ? '由当前渠道默认出口接管，请前往设置 → 模型渠道修改'
+          : scope === 'account'
+            ? '由当前账号固定出口接管，请前往设置 → 账号管理修改'
+            : '';
       return {
         id: exitId,
         exit,
@@ -905,7 +914,10 @@
         short_name: shortName,
         reason,
         mode,
-        isDirect: mode === 'direct' || exitId === directId
+        isDirect: mode === 'direct' || exitId === directId,
+        locked: Boolean(scope),
+        lockScope: scope,
+        lockHint
       };
     };
     // 账号取当前显式固定账号，否则取该工具当前活跃账号。
@@ -942,7 +954,7 @@
     const trustedLoopback = /^http:\/\/(?:127\.0\.0\.1:(?:3430|8080))(?:[/?#]|$)/i.test(baseUrl);
     // a) 命中本机网关：固定走默认直连出口。
     if (channel && (channel.source === 'local_gateway' || configuredLocal || trustedLoopback)) {
-      return buildInfo(directId, '本机网关直连');
+      return buildInfo(directId, '本机网关直连', 'local_gateway');
     }
     // b) 渠道/网关绑定出口优先于账号固定出口。
     if (channel) {
@@ -950,13 +962,13 @@
       const directHost = isDirectGatewayHost(host);
       const channelRow = channelDefault ? byId.get(channelDefault) : null;
       const forcedProxy = Boolean(channelRow && channelRow.mode && channelRow.mode !== 'direct' && channelRow.mode !== 'auto');
-      if (directHost && !forcedProxy) return buildInfo(directId, '跟随渠道默认');
-      if (channelDefault) return buildInfo(channelDefault, '跟随渠道默认');
+      if (directHost && !forcedProxy) return buildInfo(directId, '跟随渠道默认', 'channel');
+      if (channelDefault) return buildInfo(channelDefault, '跟随渠道默认', 'channel');
       if (engine === 'custom_openai_official') {
         const hasproxy_legacy = byId.has('proxy_a') || !byId.size;
-        return buildInfo(hasproxy_legacy ? 'proxy_a' : directId, '跟随渠道默认');
+        return buildInfo(hasproxy_legacy ? 'proxy_a' : directId, '跟随渠道默认', 'channel');
       }
-      if (isCustomEngine) return buildInfo(directId, '跟随渠道默认');
+      if (isCustomEngine) return buildInfo(directId, '跟随渠道默认', 'channel');
     }
     // c) 未绑定渠道时，任意引擎按策略/账号行复用固定出口；渠道出口绝不被账号出口覆盖。
     if (!channel) {
@@ -967,7 +979,7 @@
       const pinnedExit = concrete(acctRow?.exit_id || acctRow?.fixed_exit_id);
       if (pinnedExit) {
         const capacity = Number(policy.capacity) > 0 ? `（单 IP ≤ ${Number(policy.capacity)} 防风控）` : '（防风控）';
-        return buildInfo(pinnedExit, `账号固定出口${capacity}`);
+        return buildInfo(pinnedExit, `账号固定出口${capacity}`, 'account');
       }
     }
     // d) 未固定出口时，才允许本对话临时出口覆盖引擎默认出口。
@@ -3028,7 +3040,10 @@
   }
   function updateHistoryLocation(id) {
     if(!state.threadHistoryEnabled || typeof history==='undefined')return;
-    if(id || location.hash.startsWith('#thread='))history.replaceState(null,'',location.pathname+location.search+(id?'#thread='+id:''));
+    if(id || location.hash.startsWith('#thread=')){
+      const curState=(typeof history!=='undefined'&&history.state&&typeof history.state==='object')?history.state:null;
+      history.replaceState(curState,'',location.pathname+location.search+(id?'#thread='+id:''));
+    }
   }
 
   function renderQuoteTray() {

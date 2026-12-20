@@ -479,6 +479,26 @@
     return { text: '连接中…', cls: '' };
   }
 
+  // 四端语义标记：把当前视口层级、平板朝向与客户端外壳写到根节点，供响应式样式与弹窗定位复用。
+  function syncDeviceTierAttrs() {
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    const root = document.documentElement;
+    const w = Number(window.innerWidth) || 0;
+    const h = Number(window.innerHeight) || 0;
+    const tier = w <= 640 ? 'phone' : (w <= 1120 ? 'tablet' : 'desktop');
+    const orient = h >= w ? 'portrait' : 'landscape';
+    if (root.getAttribute('data-device-tier') !== tier) root.setAttribute('data-device-tier', tier);
+    if (root.getAttribute('data-tablet-orient') !== orient) root.setAttribute('data-tablet-orient', orient);
+    const existingShell = root.getAttribute('data-client-shell') || '';
+    // 原生桌面壳已声明 desktop/native 时保留，其余按是否独立 PWA 标记 pwa / web。
+    if (existingShell !== 'native' && existingShell !== 'desktop') {
+      const standalone = (typeof navigator !== 'undefined' && navigator.standalone === true)
+        || (typeof matchMedia === 'function' && matchMedia('(display-mode: standalone)').matches);
+      const shell = standalone ? 'pwa' : 'web';
+      if (existingShell !== shell) root.setAttribute('data-client-shell', shell);
+    }
+  }
+
   function syncPtyHeaderForEntry(entry) {
     const overlay = $('ptyOverlay');
     const titleEl = overlay?.querySelector?.('.pty-heading');
@@ -499,7 +519,14 @@
     if (exitLabel && Array.isArray(state.exits)) {
       const targetExit = entry?.exitId || ptyDefaultExitId();
       const matched = state.exits.find(x => x.id === targetExit);
-      if (matched) exitLabel.textContent = typeof exitDisplayShortName === 'function' ? exitDisplayShortName(matched) : matched.short_name;
+      if (matched) {
+        const fullName = typeof exitDisplayShortName === 'function' ? exitDisplayShortName(matched) : matched.short_name;
+        const text = String(fullName || '');
+        // 窄屏（375px）下终端顶栏出口胶囊保持紧凑短名，完整线路名放入 title 兜底。
+        exitLabel.textContent = text.length > 8 ? text.slice(0, 7) + '…' : text;
+        exitLabel.title = text;
+        $('ptyExitBtn')?.setAttribute?.('title', `切换终端实时代理出口（当前：${text}）`);
+      }
     }
     const conn = $('ptyConnState');
     if (conn) {
@@ -1696,7 +1723,7 @@
     whenIdle(()=>{try{
       const {engines,workspaces,exits}=data;
       const builtinAgent = data.builtin_agent;
-      const fields='id title workspace_dir parent_thread_id pinned queued_count running unread_done last_started_at last_done_at last_duration_ms total_tokens updated_at created_at'.split(' ');
+      const fields='id title workspace_dir parent_thread_id pinned queued_count running unread_done last_started_at last_done_at last_duration_ms total_tokens main_tokens subagent_tokens subagent_count updated_at created_at'.split(' ');
       const threads=(data.threads||[]).slice(0,40).map(row=>Object.fromEntries(fields.map(key=>[key,row[key]])));
       localStorage.setItem('tailai:shell:v17',JSON.stringify({engines,workspaces,exits,threads,builtinAgent:builtinAgent||null,discoveredEngines,installedDiscoveredClis}));
     }catch(_){}});
@@ -1923,7 +1950,23 @@
     const place = () => {
       if (pop.hidden) return;
       const bounds = popoverBounds(), rect = island.getBoundingClientRect();
-      const phone = innerWidth <= 640;
+      const w = Number(innerWidth) || 0, h = Number(innerHeight) || 0;
+      const phone = w <= 640;
+      // 手机与平板竖屏底部抽屉态：按 visualViewport 写入可用高度与底部偏移，不依赖隐藏的 #modelModeCombo 矩形。
+      const sheetViewport = phone || (typeof isModelSheetViewport === 'function' ? isModelSheetViewport() : (w <= 860 && h > w));
+      if (sheetViewport) {
+        const view = window.visualViewport;
+        const vh = view?.height || h || 844;
+        const vTop = view?.offsetTop || 0;
+        const bottomOffset = Math.max(0, Math.round((h || 0) - (vTop + vh)));
+        const room = Math.max(220, Math.round(vh * 0.86));
+        pop.setAttribute('data-responsive-placement', '');
+        pop.style.setProperty('--model-top', 'auto');
+        pop.style.setProperty('--model-bottom', `${bottomOffset}px`);
+        pop.style.setProperty('--model-room', `${room}px`);
+        if (typeof syncModelPopoverScroll === 'function') syncModelPopoverScroll();
+        return;
+      }
       const below = rect.bottom + 8, above = Math.min(bounds.bottom, rect.top - 8);
       // 空白页仅当下方空间真正充足（>=320px 或不小于上方可用高度）时才放下方，否则回退上方。
       const spaceBelow = bounds.bottom - below, spaceAbove = above - bounds.top;
@@ -2157,13 +2200,18 @@
     const isStandalonePwa=()=>(typeof navigator!=='undefined'&&navigator.standalone===true)||(typeof matchMedia==='function'&&matchMedia('(display-mode: standalone)').matches);
     // iPad 主屏独立 PWA 在冷启动、唤醒或旋转后可能被 WebKit 视口控制器卡在放大态，这里节流且限量重试地复位。
     // 声明置于 fitViewport 之前，避免前向引用造成暂时性死区，也便于单测直接提取本段独立运行。
-    let zoomResetLast=0,zoomResetRetries=0;
+    let zoomResetLast=0,zoomResetRetries=0,zoomRestoreTimer=0,pendingZoomRestore=null;
     const resetStandaloneZoom=()=>{
       if(!(isStandalonePwa()&&isAppleTouch))return;
       const view=window.visualViewport;
       // 仅当可视视口真实放大（scale>1.01）才复位；截图/旋屏瞬间 scale≈1 的宽度瞬态差不覆写 viewport meta。
       const zoomed=Number(view?.scale||1)>1.01;
-      if(!zoomed){zoomResetRetries=0;return;}
+      if(!zoomed){
+        // 缩放已归位：清零重试计数，并立刻释放此前挂起的瞬时钳位，恢复不含 maximum-scale 的干净基线。
+        zoomResetRetries=0;
+        if(pendingZoomRestore)pendingZoomRestore();
+        return;
+      }
       const now=Date.now();
       // 距上次复位超过 5 秒视为新一次唤醒/旋屏周期，重新发放 3 次尝试额度，避免计数永久锁死。
       if(now-zoomResetLast>5000)zoomResetRetries=0;
@@ -2172,7 +2220,7 @@
       zoomResetLast=now;zoomResetRetries++;
       const meta=document.querySelector('meta[name="viewport"]');
       if(!meta)return;
-      // 从当前 meta 剥离 maximum-scale/user-scalable，绝不重新锁死 iPadOS 横屏短边宽度。
+      // 从当前 meta 严格剥离 maximum-scale/user-scalable/initial-scale，拼出不含缩放锁的干净基线与瞬时钳位。
       const current=typeof meta.getAttribute==='function'?meta.getAttribute('content'):meta.content;
       const stripped=String(current||'')
         .split(',')
@@ -2182,17 +2230,32 @@
       const fitPart=stripped.find(part=>/^viewport-fit\s*=/i.test(part))||'viewport-fit=cover';
       const extras=stripped.filter(part=>!/^width\s*=/i.test(part)&&!/^viewport-fit\s*=/i.test(part));
       const clean=[widthPart,'initial-scale=1.0',...extras,fitPart].join(', ');
-      const temp=[widthPart,'initial-scale=1.0001',...extras,fitPart].join(', ');
-      // 先切到 1.0001 迫使 WebKit 丢掉放大态，下一帧恢复无缩放锁的干净基线。
-      meta.setAttribute('content',temp);
+      // 瞬时钳位仅写 maximum-scale=1.0（绝不写 user-scalable=no），逼 WebKit 丢弃已发生的放大态。
+      const clamp=[widthPart,'initial-scale=1.0','maximum-scale=1.0',...extras,fitPart].join(', ');
+      // 新一轮钳位前清除旧兜底定时器与旧挂起回调，避免旧闭包回写干净基线时干扰本轮。
+      if(zoomRestoreTimer){clearTimeout(zoomRestoreTimer);zoomRestoreTimer=0;}
+      pendingZoomRestore=null;
+      meta.setAttribute('content',clamp);
+      // 幂等还原：清除定时器、解除挂起标记、恢复干净基线并归零滚动偏移。
       const restore=()=>{
+        if(pendingZoomRestore!==restore)return;
+        pendingZoomRestore=null;
+        if(zoomRestoreTimer){clearTimeout(zoomRestoreTimer);zoomRestoreTimer=0;}
         meta.setAttribute('content',clean);
         try{window.scrollTo(0,0);}catch(_){}
       };
-      // 下一帧恢复干净基线；无 requestAnimationFrame 时用 16ms 兜底。
-      if(typeof requestAnimationFrame==='function')requestAnimationFrame(restore);else setTimeout(restore,16);
+      pendingZoomRestore=restore;
+      // 下一帧若 WebKit 已归位（scale<=1.01）立刻还原；否则挂 80ms 兜底定时器强制释放钳位。
+      const checkRestore=()=>{
+        if(pendingZoomRestore!==restore)return;
+        if(Number(window.visualViewport?.scale||1)<=1.01){restore();return;}
+        zoomRestoreTimer=setTimeout(restore,80);
+      };
+      if(typeof requestAnimationFrame==='function')requestAnimationFrame(checkRestore);
+      else zoomRestoreTimer=setTimeout(restore,16);
     };
     const fitViewport=()=>{
+      syncDeviceTierAttrs();
       const view=window.visualViewport;
       // 只用浏览器自身只读的 innerHeight 作基准：clientHeight 会被 --standalone-height 等 CSS 高度反向影响，
       // 一旦参与计算会让 deficit 在下次调用时归零，导致 --standalone-height 被反复写入又删除而抖动。
@@ -2267,14 +2330,17 @@
       if((contextPop&&!contextPop.hidden)||(statsPop&&!statsPop.hidden))positionMeter();
       clearTimeout(fitTimer);if(!$('ptyOverlay').hidden)fitTimer=setTimeout(refitPty,80);
     };
-    // 旋转与软键盘收起后 WebKit 的视口数据要延迟若干帧才稳定，用双档延时统一兜底回弹。
-    let syncTimerShort=0,syncTimerLong=0;
+    // 旋转与软键盘收起后 WebKit 的视口数据要延迟若干帧才稳定，用三档延时统一兜底回弹。
+    let syncTimerShort=0,syncTimerLong=0,syncTimerSlow=0;
     const scheduleViewportSync=()=>{
-      clearTimeout(syncTimerShort);clearTimeout(syncTimerLong);
+      clearTimeout(syncTimerShort);clearTimeout(syncTimerLong);clearTimeout(syncTimerSlow);
       syncTimerShort=setTimeout(fitViewport,120);
       syncTimerLong=setTimeout(fitViewport,350);
+      syncTimerSlow=setTimeout(fitViewport,700);
     };
-    window.addEventListener('resize',()=>{if(!floatingSidebar())toggleMobileSidebar(false);syncSidebarToggleAria();fitViewport();});
+    // 暴露给解锁流程的轻量钩子：仅苹果触控独立 PWA 触发三档视口复检，避免过锁屏进入工作台残留放大或偏移。
+    window.__tailaiScheduleViewportSync=()=>{if(isAppleTouch&&isStandalonePwa())scheduleViewportSync();};
+    window.addEventListener('resize',()=>{syncDeviceTierAttrs();if(!floatingSidebar())toggleMobileSidebar(false);syncSidebarToggleAria();fitViewport();});
     window.addEventListener('orientationchange',scheduleViewportSync);
     // 文本输入类控件判定：软键盘只可能由这些控件唤起；checkbox/radio/button 等选择与按钮型 INPUT 不算。
     const isTextInputTarget=(el)=>{
@@ -2293,7 +2359,8 @@
     // 主屏 PWA 冷启动或从后台热唤醒时不一定触发 resize，靠 pageshow 与回到前台补齐视口校验。
     window.addEventListener('pageshow',()=>{if(isAppleTouch&&isStandalonePwa())scheduleViewportSync();});
     document.addEventListener('visibilitychange',()=>{if(!document.hidden&&isAppleTouch&&isStandalonePwa())scheduleViewportSync();});
-    window.visualViewport?.addEventListener('resize',fitViewport);window.visualViewport?.addEventListener('scroll',fitViewport);fitViewport();
+    // 主屏独立 PWA 冷启动时首次布局后可能慢一拍才进入放大态，额外调度三档复检兜底。
+    window.visualViewport?.addEventListener('resize',()=>{syncDeviceTierAttrs();fitViewport();});window.visualViewport?.addEventListener('scroll',fitViewport);syncDeviceTierAttrs();fitViewport();if(isAppleTouch&&isStandalonePwa())scheduleViewportSync();
     for(const handle of document.querySelectorAll('.sheet-drag-handle')){
       let start=null;handle.onpointerdown=e=>{start=e.clientY;handle.setPointerCapture(e.pointerId);};handle.onpointercancel=()=>{start=null;};
       // 终端窗口下滑手柄默认隐藏到侧边并保活，避免手机误滑销毁后台进程。

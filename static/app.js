@@ -799,12 +799,20 @@
       if (row && row.mode === 'auto') return '';
       return id;
     };
-    const buildInfo = (id, reason) => {
+    const buildInfo = (id, reason, lockScope = null) => {
       const exitId = id || directId;
       const exit = byId.get(exitId) || null;
       const name = exit ? exitDisplayName(exit) : exitFallbackLabel(exitId);
       const shortName = exit ? exitDisplayShortName(exit) : exitFallbackLabel(exitId, true);
       const mode = exit ? exit.mode : (exitId === directId ? 'direct' : '');
+      const scope = lockScope === 'local_gateway' || lockScope === 'channel' || lockScope === 'account' ? lockScope : null;
+      const lockHint = scope === 'local_gateway'
+        ? '由本机网关直连接管，无法临时切线'
+        : scope === 'channel'
+          ? '由当前渠道默认出口接管，请前往设置 → 模型渠道修改'
+          : scope === 'account'
+            ? '由当前账号固定出口接管，请前往设置 → 账号管理修改'
+            : '';
       return {
         id: exitId,
         exit,
@@ -813,7 +821,10 @@
         short_name: shortName,
         reason,
         mode,
-        isDirect: mode === 'direct' || exitId === directId
+        isDirect: mode === 'direct' || exitId === directId,
+        locked: Boolean(scope),
+        lockScope: scope,
+        lockHint
       };
     };
     let account = String(accountOverride || '').trim();
@@ -847,20 +858,20 @@
       .some(row => row && String(row.url || '').trim() && String(row.url || '').trim() === baseUrl);
     const trustedLoopback = /^http:\/\/(?:127\.0\.0\.1:(?:3430|8080))(?:[/?#]|$)/i.test(baseUrl);
     if (channel && (channel.source === 'local_gateway' || configuredLocal || trustedLoopback)) {
-      return buildInfo(directId, '本机网关直连');
+      return buildInfo(directId, '本机网关直连', 'local_gateway');
     }
     if (channel) {
       const channelDefault = concrete(channel.default_exit);
       const directHost = isDirectGatewayHost(host);
       const channelRow = channelDefault ? byId.get(channelDefault) : null;
       const forcedProxy = Boolean(channelRow && channelRow.mode && channelRow.mode !== 'direct' && channelRow.mode !== 'auto');
-      if (directHost && !forcedProxy) return buildInfo(directId, '跟随渠道默认');
-      if (channelDefault) return buildInfo(channelDefault, '跟随渠道默认');
+      if (directHost && !forcedProxy) return buildInfo(directId, '跟随渠道默认', 'channel');
+      if (channelDefault) return buildInfo(channelDefault, '跟随渠道默认', 'channel');
       if (engine === 'custom_openai_official') {
         const hasproxy_legacy = byId.has('proxy_a') || !byId.size;
-        return buildInfo(hasproxy_legacy ? 'proxy_a' : directId, '跟随渠道默认');
+        return buildInfo(hasproxy_legacy ? 'proxy_a' : directId, '跟随渠道默认', 'channel');
       }
-      if (isCustomEngine) return buildInfo(directId, '跟随渠道默认');
+      if (isCustomEngine) return buildInfo(directId, '跟随渠道默认', 'channel');
     }
     if (!channel) {
       const grp = typeof engineGroup === 'function' ? engineGroup(engine) : state.engineAccounts?.[engine];
@@ -869,7 +880,7 @@
       const pinnedExit = concrete(acctRow?.exit_id || acctRow?.fixed_exit_id);
       if (pinnedExit) {
         const capacity = Number(policy.capacity) > 0 ? `（单 IP ≤ ${Number(policy.capacity)} 防风控）` : '（防风控）';
-        return buildInfo(pinnedExit, `账号固定出口${capacity}`);
+        return buildInfo(pinnedExit, `账号固定出口${capacity}`, 'account');
       }
     }
     const chosen = concrete(choice);
@@ -2811,7 +2822,10 @@
   }
   function updateHistoryLocation(id) {
     if(!state.threadHistoryEnabled || typeof history==='undefined')return;
-    if(id || location.hash.startsWith('#thread='))history.replaceState(null,'',location.pathname+location.search+(id?'#thread='+id:''));
+    if(id || location.hash.startsWith('#thread=')){
+      const curState=(typeof history!=='undefined'&&history.state&&typeof history.state==='object')?history.state:null;
+      history.replaceState(curState,'',location.pathname+location.search+(id?'#thread='+id:''));
+    }
   }
 
   function renderQuoteTray() {
@@ -3142,6 +3156,9 @@
   if (typeof globalThis !== 'undefined') globalThis.IconButtonFeedback = IconButtonFeedback;
   if (typeof window !== 'undefined') window.IconButtonFeedback = IconButtonFeedback;
 
+  if (typeof globalThis !== 'undefined' && typeof globalThis.queueMicrotask !== 'function') {
+    globalThis.queueMicrotask = callback => Promise.resolve().then(callback);
+  }
   function mergeThreadKeepingTurnControl(prev, update) {
     const keepTurnControl = prev && update && update.running && !update.compacting && prev.active_turn_id != null && update.active_turn_id == null;
     const merged = {...prev, ...update};
@@ -3477,6 +3494,7 @@
       if (status && typeof status === 'object') applyAuthStatus(status);
       setAuthLockedAttribute(false);
       try { if (typeof window !== 'undefined') window.scrollTo?.(0, 0); } catch (_) {}
+      try { if (typeof window !== 'undefined' && typeof window.__tailaiScheduleViewportSync === 'function') window.__tailaiScheduleViewportSync(); } catch (_) {}
       clearAuthRetry();
       resetUnlockProbeUi();
       const pwdInp = $('unlockInput');
@@ -4040,11 +4058,29 @@
     const right=left+(view?.width||innerWidth),bottom=top+(view?.height||innerHeight);
     return {left:left+8,right:right-8,top:Math.min(bottom-8,Math.max(top,document.querySelector?.('.floating-header')?.getBoundingClientRect().bottom||0)+8),bottom:bottom-8};
   }
+  function isZeroRect(rect){return !rect || ((Number(rect.width)||0)===0 && (Number(rect.height)||0)===0);}
+  function placeHiddenAnchorPopover(pop,dock=false){
+    const bounds=popoverBounds(),view=window.visualViewport;
+    const vw=view?.width||innerWidth||document.documentElement?.clientWidth||390;
+    const vh=view?.height||innerHeight||document.documentElement?.clientHeight||844;
+    const vLeft=view?.offsetLeft||0,vTop=view?.offsetTop||0;
+    const island=document.querySelector?.('.composer-island')?.getBoundingClientRect?.();
+    const hasIsland=island && !isZeroRect(island);
+    const safeBottom=Math.max(bounds.top+120,Math.min(bounds.bottom,hasIsland?island.top-8:vTop+vh-12));
+    const height=Math.max(120,Math.min(Math.round((dock?vh*.78:vh*.72)),Math.round(safeBottom-bounds.top)));
+    const width=Math.min(pop.offsetWidth||Math.min(360,Math.max(0,vw-16)),Math.max(0,vw-16));
+    const left=Math.max(bounds.left,Math.round(vLeft+Math.max(8,(vw-width)/2)));
+    const bottom=Math.max(8,Math.round((innerHeight||vh)-safeBottom));
+    Object.assign(pop.style,{left:left+'px',maxHeight:height+'px',top:'auto',bottom:bottom+'px'});
+  }
   function placeComposerPopover(pop,button,anchor=button,dock=false){
-    const bounds=popoverBounds(), edge=Math.min(bounds.bottom,anchor.top-8), start=Math.max(bounds.top,(button.bottom??button.top)+8);
+    const buttonRect=button && typeof button.getBoundingClientRect==='function'?button.getBoundingClientRect():button;
+    const anchorRect=anchor && typeof anchor.getBoundingClientRect==='function'?anchor.getBoundingClientRect():anchor;
+    if(isZeroRect(buttonRect)||isZeroRect(anchorRect)){placeHiddenAnchorPopover(pop,dock);return;}
+    const bounds=popoverBounds(), edge=Math.min(bounds.bottom,anchorRect.top-8), start=Math.max(bounds.top,(buttonRect.bottom??buttonRect.top)+8);
     const above=edge-bounds.top, below=bounds.bottom-start, up=dock||above>=below;
     const height=Math.max(0,dock?Math.min(Math.round((window.visualViewport?.height||innerHeight)*.78),bounds.bottom-bounds.top):up?above:below);
-    Object.assign(pop.style,{left:Math.max(bounds.left,Math.min(bounds.right-pop.offsetWidth,button.left))+'px',maxHeight:height+'px',bottom:'auto'});
+    Object.assign(pop.style,{left:Math.max(bounds.left,Math.min(bounds.right-pop.offsetWidth,buttonRect.left))+'px',maxHeight:height+'px',bottom:'auto'});
     pop.style.top=up?'auto':start+'px';
     pop.style.bottom=up?(innerHeight-(dock?bounds.bottom:edge))+'px':'auto';
   }
@@ -4425,7 +4461,7 @@
     }
   }
   function initRightDockController() {
-    if (typeof document === 'undefined' || rightDockInitialized) return;
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function' || typeof document.querySelectorAll !== 'function' || !document.body || typeof document.body.classList?.toggle !== 'function' || rightDockInitialized) return;
     rightDockInitialized = true;
     rightDockPinned = readRightDockPinned();
     initShellOverlayStateObserver();
@@ -4557,6 +4593,17 @@
       tid = getEngineSpec(state.selectedEngine).default_exit || 'direct';
     }
     return state.exits.find((x) => x.id === tid) || state.exits[0];
+  }
+  function exitEffectiveLockState(info) {
+    const src = info && typeof info === 'object' ? info : {};
+    const reason = String(src.reason || src.lockHint || src.lock_hint || '');
+    const locked = src.locked === true || src.exit?.locked === true || /本机网关直连|跟随渠道默认|账号固定出口/.test(reason);
+    if (!locked) return { locked: false, lockHint: '', reason };
+    const shortName = src.shortName || src.short_name || src.name || src.exit?.short_name || src.exit?.name || src.id || '当前出口';
+    const lockHint = String(src.lockHint || src.lock_hint || (reason
+      ? `当前出口已被${reason}接管（${shortName}），无法临时切换`
+      : `当前出口已被接管（${shortName}），无法临时切换`));
+    return { locked: true, lockHint, reason, shortName };
   }
   const FRONTEND_MODEL_PRICING = {
     "gpt-5.4": [2.5, 0.25, 15.0],
@@ -4717,6 +4764,23 @@
     return sm.exact_usage?'接口实报':sm.usage_source==='mixed'?'部分实报，其余估算':'本地估算';
   }
   function costLabel(cost,known=true) { return known?'≈ '+fmtUsd(cost):'费用未知'; }
+  function formatMainSubTokens(mainTokens, subTokens, opts) {
+    const unit = opts?.unit ? ' ' + opts.unit : '';
+    return subTokens > 0
+      ? '主 ' + fmtTokens(mainTokens) + ' + 子 ' + fmtTokens(subTokens) + unit
+      : fmtTokens(mainTokens) + unit;
+  }
+  function renderMainSubBadgesHtml(mainTokens, subTokens, opts) {
+    const main = Number(mainTokens) || 0;
+    const sub = Number(subTokens) || 0;
+    if (sub > 0) {
+      return `<span class="tok-badge is-main"><b>主</b> ${fmtTokens(main)}</span><span class="tok-badge is-sub"><b>子</b> ${fmtTokens(sub)}</span>`;
+    }
+    if (main > 0 && opts?.singleBadge) {
+      return `<span class="tok-badge is-solo">${fmtTokens(main)}${opts?.unit ? ' ' + opts.unit : ''}</span>`;
+    }
+    return fmtTokens(main) + (opts?.unit ? ' ' + opts.unit : '');
+  }
   function computeTurnCombinedUsage(msg, sm) {
     const mainTokens = Number(sm?.total_tokens) || 0;
     const mainCost = Number(sm?.cost_usd) || 0;
@@ -4724,6 +4788,7 @@
     const mainLimitedFree = isWorkbuddyLimitedFree(msg, sm);
     let subTokens = 0, subCost = 0, subCount = 0;
     for (const run of Array.isArray(msg?.subagent_runs) ? msg.subagent_runs : []) {
+      if (typeof isFailedUsageStatus === 'function' ? isFailedUsageStatus(run?.status) : ['error','failed'].includes(String(run?.status || '').trim().toLowerCase())) continue;
       subCount++;
       subTokens += Math.max((Number(run?.input_tokens) || 0) + (Number(run?.output_tokens) || 0), Number(run?.stage_metrics?.total_tokens) || 0);
       subCost += Number(run?.cost_usd) || 0;
@@ -4739,8 +4804,11 @@
     const totalCost = mainCost + subCost;
     let tokenHtml = `<span data-tel-key="usage-token">${fmtTokens(totalTokens)} tok</span>`;
     if (hasSubUsage) {
-      const detail = `总计 ${fmtTokens(totalTokens)} tok（主代理 ${fmtTokens(mainTokens)} + ${subCount} 个子代理 ${fmtTokens(subTokens)}）`;
-      tokenHtml = `<span class="msg-tok-combined" data-tel-key="usage-token" title="${escapeHtml(detail)}">${fmtTokens(totalTokens)} tok（含 ${subCount} 子代理）</span>`;
+      const detail = `总计 ${fmtTokens(totalTokens)} tok（主模型 ${fmtTokens(mainTokens)} + ${subCount} 个子代理 ${fmtTokens(subTokens)}）`;
+      const inner = subTokens > 0
+        ? renderMainSubBadgesHtml(mainTokens, subTokens)
+        : formatMainSubTokens(mainTokens, subTokens, {unit: 'tok'});
+      tokenHtml = `<span class="msg-tok-combined" data-tel-key="usage-token" title="${escapeHtml(detail)}">${inner}</span>`;
     }
     let costHtml = '';
     if (hasSubUsage) {
@@ -4943,7 +5011,7 @@
       `<div>回执 ${index+1} · 输入 ${fmtTokens(item.input_tokens)} / 缓存 ${fmtTokens(item.cached_tokens)} / 输出 ${fmtTokens(item.output_tokens)}</div>`).join(''):'';
     const wbIntlTurn = isWorkbuddyLimitedFree(msg, sm);
     const combined = computeTurnCombinedUsage(msg, sm);
-    const combinedRow = combined.hasSubUsage ? `<div class="stage-subagent-total">含 ${combined.subCount} 个子代理合计 · ${fmtTokens(combined.subTokens)} tok${combined.subCost > 0 ? ' · ≈ ' + fmtUsd(combined.subCost) : ''}</div>` : '';
+    const combinedRow = combined.hasSubUsage ? `<div class="stage-subagent-total">主模型 ${fmtTokens(combined.mainTokens)} tok · ${combined.subCount} 个子代理合计 ${fmtTokens(combined.subTokens)} tok${combined.subCost > 0 ? ' · ≈ ' + fmtUsd(combined.subCost) : ''}</div>` : '';
     return `<div class="stage-breakdown-box"><div class="stage-meta">${[msg.exit_ip,`${fmtTokens(sm.input_tokens)} in / ${fmtTokens(sm.output_tokens)} out`,usageLabel(sm),wbIntlTurn?'0× 限免':(sm.cost_known?'参考费率估算':'费用未知'),msg.engine==='workbuddy' && !wbIntlTurn && Number.isFinite(sm.workbuddy_credits)?`本轮消耗 ${sm.workbuddy_credits} 积分`:''].filter(Boolean).map(escapeHtml).join(' · ')}</div>${stageGrid(phases,sm.cost_known,wbIntlTurn)}${steps.length?`<div>工具返回约 ${fmtTokens(phases.tools.result_tokens)} tok，本轮归入工具输入 ${fmtTokens(phases.tools.feed_input_tokens)} tok</div>`:''}${steps.length?'<strong>各步工具消耗估算</strong>':''}${steps.map((step,index)=>`<div>#${index+1} ${escapeHtml(step.title)} · 参数 ${fmtTokens(step.arg_tokens)} / 返回 ${fmtTokens(step.output_tokens)} tok · ${fmtDuration(step.duration_ms)} · ${wbIntlTurn?'0× 限免':costLabel(step.cost_usd,sm.cost_known)}</div>`).join('')}${api.length>1?'<strong>多步模型请求账单</strong>'+api.map((step,index)=>`<div>第 ${index+1} 步 · 输入 ${fmtTokens(step.input_tokens)} / 缓存 ${fmtTokens(step.cached_tokens)} / 输出 ${fmtTokens(step.output_tokens)} · ${step.exact_usage?'接口实报':'本地估算'}</div>`).join(''):''}${receiptRows}${combinedRow}<small>${wbIntlTurn?'':(!sm.cost_known?'费用未知：没有该模型的参考费率':`按该模型参考费率估算：${escapeHtml(pricing.matched_model)}（输入 $${positive(pricing.in_per_1m)}/M · 缓存 $${positive(pricing.cache_per_1m)}/M · 输出 $${positive(pricing.out_per_1m)}/M，约合 ¥${(sm.cost_usd*positive(pricing.usd_to_cny)).toFixed(4)}）`)}</small></div>`;
   }
   function lastUsage(message){
@@ -5110,7 +5178,7 @@
   const contextWarnings={warn:'已达 70%+，长对话可考虑适时压缩',danger:'已达 85%+，建议执行 /compact 压缩较早对话',critical:'已达 95%+ 临界上限，强烈建议立即压缩避免截断'};
   function contextWarningLevel(pct){return pct>=95?'critical':pct>=85?'danger':pct>=70?'warn':'';}
   const compactReason=()=>slashReason({name:'/compact',execution:'native_compact'});
-  function contextCard(messages,partial=false){
+  function contextCard(messages,partial=false,opts=null){
     const ctx=computeActiveContextStats(messages),sample=ctx.contextSample;
     const values=[0,0,0,0];
     for(const msg of activeContextMessages(messages,partial)){
@@ -5134,8 +5202,9 @@
       `<div class="ctx-heading"><strong>已使用 ${ctx.ctxLimit?ctx.pct.toFixed(1)+'%':statsTokens(used)}</strong><small>${windowSummary}</small></div>${bar(values,base,[0,1,2,3,4,5])}${values.map((n,i)=>row(labels[i],n,base,i)).join('')}<small>消息分项为估算${scaled?(ctx.contextSource==='agy_acp'?'，按上报占用等比分摊':'，按末步占用等比分摊'):''}</small>${sample?`<hr><strong>缓存复用上下文 vs 本步新增输入</strong>${bar([sample.cached,sample.input-sample.cached],sample.input,[0,6])}${row('缓存复用上下文',sample.cached,sample.input,0)}${row('本步新增输入',sample.input-sample.cached,sample.input,6)}`:''}`;
     const curAgyLimit=getAgyAutoCompactTokens(),isPreset=AGY_AUTO_COMPACT_PRESETS.some(([v])=>v===curAgyLimit);
     const theoLabel=fmtWindowTokens(positive(ctx.win?.theoreticalTokens)||AGY_THEORETICAL_MAX_TOKENS);
-    const agyPicker=(state.selectedEngine==='agy'||messages.at(-1)?.engine==='agy')?`<hr><div class="ctx-agy-window" data-agy-window-box="1"><div class="ctx-heading"><strong>自动压缩窗口</strong><small class="ctx-theo-pill">理论容量 ${theoLabel}</small></div><div class="ctx-preset-seg" role="group" aria-label="Antigravity 自动压缩窗口档位">${AGY_AUTO_COMPACT_PRESETS.map(([val,label])=>{const isDef=val===AGY_DEFAULT_AUTO_COMPACT_TOKENS;return `<button type="button" class="ctx-preset-btn${isDef?' is-default':''}" data-agy-compact-preset="${val}" aria-pressed="${curAgyLimit===val}"><span>${label}</span>${isDef?'<em class="ctx-default-tag">默认</em>':''}</button>`;}).join('')}</div><div class="ctx-custom-field"><input type="text" class="ctx-custom-input" data-agy-compact-input="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(curAgyLimit))}" placeholder="自定义，如 640k" aria-label="自定义 Antigravity 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-compact-apply="1">应用</button></div></div>`:'';
-    return `<header>上下文窗口</header>${level?`<p class="ctx-alert ${level}">${contextWarnings[level]}</p>`:''}${breakdown}${agyPicker}`;
+    const agyPicker=(state.selectedEngine==='agy'||messages.at(-1)?.engine==='agy')?`<hr><div class="ctx-agy-window" data-agy-window-box="1"><div class="ctx-heading"><strong>自动压缩窗口</strong><small class="ctx-theo-pill">理论容量 ${theoLabel}</small></div><div class="ctx-preset-seg" role="group" aria-label="Antigravity 自动压缩窗口档位">${AGY_AUTO_COMPACT_PRESETS.map(([val,label])=>{const isDef=val===AGY_DEFAULT_AUTO_COMPACT_TOKENS;return `<button type="button" class="ctx-preset-btn${isDef?' is-default':''}" data-agy-compact-preset="${val}" aria-pressed="${curAgyLimit===val}"><span>${label}</span>${isDef?'<em class="ctx-default-tag">默认</em>':''}</button>`;}).join('')}</div><div class="ctx-custom-field"><input type="text" class="ctx-custom-input" data-agy-compact-input="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(curAgyLimit))}" placeholder="输入自定义窗口" aria-label="自定义 Antigravity 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-compact-apply="1">应用</button></div></div>`:'';
+    const header=`<header class="meter-pop-head"><div class="meter-pop-lead">${opts?.returnToMobileComposer ? '<button type="button" class="overlay-back-btn" data-meter-back="1" aria-label="返回输入与工具">← 返回</button>' : ''}<strong>上下文窗口</strong></div><button type="button" class="overlay-close-btn dialog-close-btn" data-meter-close="1" aria-label="关闭">✕</button></header>`;
+    return `${header}${level?`<p class="ctx-alert ${level}">${contextWarnings[level]}</p>`:''}${breakdown}${agyPicker}`;
   }
   function speedChart(points){
     const recent=points.slice(-18),count=recent.length,mean=recent.reduce((sum,p)=>sum+p.speed,0)/(count||1),top=Math.max(1,...recent.map(p=>p.speed));
@@ -5146,7 +5215,7 @@
     return `<div class="stats-chart"><div class="ctx-heading"><strong>近期吞吐与缓存</strong><small data-caption="${caption}">${caption}</small></div>${last?`<svg viewBox="0 0 300 85" role="group" aria-label="近期速度与缓存折线图"><defs><linearGradient id="ctxSpeedFill" x2="0" y2="1"><stop stop-color="var(--ctx-0)" stop-opacity=".32"/><stop offset="1" stop-color="var(--ctx-0)" stop-opacity="0"/></linearGradient></defs>${count>1?`<path d="${path} L${last.x},78 L${xy[0].x},78 Z" fill="url(#ctxSpeedFill)"/>`:''}<path d="M6,${78-68*mean/top}h288" stroke="var(--ctx-0)" stroke-dasharray="3 4" opacity=".5"/>${count>1?`<path d="${path}" fill="none" stroke="var(--ctx-0)" stroke-width="2"/>`:''}${count>1&&green.trim()?`<path d="${green}" fill="none" stroke="var(--ctx-1)" stroke-width="2"/>`:''}<circle cx="${last.x}" cy="${last.y}" r="3" fill="var(--ctx-0)"/>${xy.map(p=>`${p.cache==null?'':`<circle cx="${p.x}" cy="${78-.68*p.cache}" r="2" fill="var(--ctx-1)"/>`}<rect data-chart-hit tabindex="0" aria-label="第 ${p.turn} 轮 · ${p.speed.toFixed(1)} tok/s · ${p.cache==null?'未上报缓存':p.cache.toFixed(1)+'% 缓存'}" x="${count===1?0:p.x-7}" width="${count===1?300:14}" height="85" fill="transparent"><title>第 ${p.turn} 轮 · ${p.speed.toFixed(1)} tok/s · ${p.cache==null?'未上报缓存':p.cache.toFixed(1)+'% 缓存'}</title></rect>`).join('')}</svg>`:'<p>暂无速度采样</p>'}<small><i>●</i> 速度 (tok/s)　<em>●</em> 缓存命中率 (%)${xy.some(p=>p.cache!=null)?'':' · 无缓存数据'}</small></div>`;
   }
   function latestSpeed(messages){return messages.findLast(message=>message.role==='assistant' && positive(message.stage_metrics?.estimated_body_tps)>0)?.stage_metrics.estimated_body_tps;}
-  function statsCard(messages,more){
+  function statsCard(messages,more,opts=null){
     const turns=messages.filter(m=>m.role==='assistant'),points=[];
     let steps=0,tokens=0,cost=0,known=true,duration=0,tools=0,ttft=null,inputs=0,cached=0,stepsKnown=true;
     turns.forEach((msg,index)=>{const sm=ensureStageMetrics(msg),raw=msg.stage_metrics||{},brief=raw.ctx_stats,aggregate=agyPromptUsage(msg);
@@ -5158,11 +5227,25 @@
       ttft=raw.ttft_ms??raw.first_body_ms??ttft;if(sample){inputs+=sample.input;cached+=sample.cached;}
       if(positive(raw.estimated_body_tps))points.push({turn:index+1,speed:positive(raw.estimated_body_tps),cache:sample?.pct});});
     const speeds=points.map(p=>p.speed),rate=n=>n==null?'未记录':n.toFixed(1)+' tok/s';
-    return `<header>会话统计</header>${statsPair('轮次 / 步数',turns.length+' / '+(stepsKnown?steps:'未完整上报'))}${statsPair('累计 Token',statsTokens(tokens))}${statsPair('API 参考费用',turns.length&&known?'$'+cost.toFixed(2):cost>0?'$'+cost.toFixed(2)+'（含未知）':'未知')}${statsPair('平均速度',rate(speeds.length?speeds.reduce((a,b)=>a+b,0)/speeds.length:null))}${statsPair('峰值速度',rate(speeds.length?speeds.reduce((a,b)=>Math.max(a,b),0):null))}${statsPair('最近速度',rate(speeds.at(-1)))}${speedChart(points)}${statsPair('缓存命中',inputs?(100*cached/inputs).toFixed(1)+'%':'未上报')}<button data-more aria-expanded="${more}">更多统计 ${more?'⌄':'›'}</button><div class="stats-more" ${more?'':'hidden'}>${statsPair('模型用时',statsTime(Math.max(0,duration-tools)))}${statsPair('工具用时',statsTime(tools))}${statsPair('首 Token 延迟',ttft==null?'未记录':statsTime(positive(ttft)))}</div><button type="button" class="soft-btn is-sm diag-open-btn" data-cli-diag="1">CLI 逐跳监控与异常诊断 ↗</button>`;
+    const header=`<header class="meter-pop-head"><div class="meter-pop-lead">${opts?.returnToMobileComposer ? '<button type="button" class="overlay-back-btn" data-meter-back="1" aria-label="返回输入与工具">← 返回</button>' : ''}<strong>会话统计</strong></div><button type="button" class="overlay-close-btn dialog-close-btn" data-meter-close="1" aria-label="关闭">✕</button></header>`;
+    return `${header}${statsPair('轮次 / 步数',turns.length+' / '+(stepsKnown?steps:'未完整上报'))}${statsPair('累计 Token',statsTokens(tokens))}${statsPair('API 参考费用',turns.length&&known?'$'+cost.toFixed(2):cost>0?'$'+cost.toFixed(2)+'（含未知）':'未知')}${statsPair('平均速度',rate(speeds.length?speeds.reduce((a,b)=>a+b,0)/speeds.length:null))}${statsPair('峰值速度',rate(speeds.length?speeds.reduce((a,b)=>Math.max(a,b),0):null))}${statsPair('最近速度',rate(speeds.at(-1)))}${speedChart(points)}${statsPair('缓存命中',inputs?(100*cached/inputs).toFixed(1)+'%':'未上报')}<button data-more aria-expanded="${more}">更多统计 ${more?'⌄':'›'}</button><div class="stats-more" ${more?'':'hidden'}>${statsPair('模型用时',statsTime(Math.max(0,duration-tools)))}${statsPair('工具用时',statsTime(tools))}${statsPair('首 Token 延迟',ttft==null?'未记录':statsTime(positive(ttft)))}</div><button type="button" class="soft-btn is-sm diag-open-btn" data-cli-diag="1">CLI 逐跳监控与异常诊断 ↗</button>`;
   }
   let meterMenu=null;
-  function closeMeter(){if(!meterMenu)return;const {pop,chip}=meterMenu;meterMenu=null;blurPopoverChip();pop.hidden=true;chip.setAttribute('aria-expanded','false');}
-  function positionMeter(){if(meterMenu)placeComposerPopover(meterMenu.pop,meterMenu.chip.getBoundingClientRect());}
+  function closeMeter(opts=null){
+    if(!meterMenu)return;
+    const wasReturn=Boolean(meterMenu?.returnToMobileComposer);
+    if(!opts?.fromPop && !opts?.keepOverlayStack){
+      if(wasReturn)window.CrewDeckOverlayNav?.remove?.('mobile-composer');
+      else window.CrewDeckOverlayNav?.remove?.('meter-popover');
+    }
+    const {pop,chip}=meterMenu;meterMenu=null;blurPopoverChip();pop.hidden=true;chip.setAttribute('aria-expanded','false');
+  }
+  function positionMeter(){
+    if(!meterMenu)return;
+    const rect=meterMenu.chip?.getBoundingClientRect?.();
+    if(isZeroRect(rect)){placeHiddenAnchorPopover(meterMenu.pop,false);return;}
+    placeComposerPopover(meterMenu.pop,rect);
+  }
   function refreshOpenContextMeter(){if(meterMenu&&meterMenu.kind==='context'){meterMenu.html=null;drawMeter(meterMenu);}}
   function isAwaitingCompactRefresh(messages=state.messages){
     const status=state.compactionStatus;
@@ -5192,7 +5275,8 @@
     return `<p class="ctx-compact-note">最近压缩：${parts.join(' · ')}${waiting?'；下轮对话后刷新上下文占比。':''}</p>`;
   }
   function drawMeter(menu){
-    const html=menu.kind==='context'?contextCard(menu.messages,menu.partial)+compactMeterNote(menu.messages):statsCard(menu.messages,menu.more);
+    const meterOpts={ returnToMobileComposer: Boolean(menu?.returnToMobileComposer) };
+    const html=menu.kind==='context'?contextCard(menu.messages,menu.partial,meterOpts)+compactMeterNote(menu.messages):statsCard(menu.messages,menu.more,meterOpts);
     if(menu.html!==html){menu.html=html;const top=menu.pop.scrollTop;menu.pop.innerHTML=html;menu.pop.scrollTop=top;}
     positionMeter();
   }
@@ -5201,9 +5285,18 @@
     if(Array.isArray(data.compact_events))state.compactEvents=data.compact_events;
     return mergeLiveMessages(data.messages||state.messages);
   }
-  async function toggleMeter(kind){const same=meterMenu?.kind===kind;closeMeter();if(same)return;
+  async function toggleMeter(kind,opts=null){const same=meterMenu?.kind===kind;closeMeter();if(same)return;
     closeModelMenu();closeModePopover();const chip=$(kind==='context'?'contextChipBtn':'speedChip'),pop=$(kind+'Popover');
-    const menu=meterMenu={kind,chip,pop,messages:state.messages,partial:historyPage.before!=null,more:false};pop.hidden=false;chip.setAttribute('aria-expanded','true');drawMeter(menu);pop.tabIndex=-1;pop.focus();
+    const returnToMobileComposer=Boolean(opts?.returnToMobileComposer);
+    const menu=meterMenu={kind,chip,pop,messages:state.messages,partial:historyPage.before!=null,more:false,returnToMobileComposer};pop.hidden=false;chip.setAttribute('aria-expanded','true');drawMeter(menu);pop.tabIndex=-1;pop.focus();
+    window.CrewDeckOverlayNav?.push?.('meter-popover', () => {
+      if(returnToMobileComposer){
+        closeMeter({ fromPop: true });
+        if(typeof openMobileComposerSheet==='function') openMobileComposerSheet({ fromPop: true });
+      }else{
+        closeMeter({ fromPop: true });
+      }
+    });
     if(menu.partial || state.messages.some(m=>m.trace_deferred&&!m.stage_metrics?.ctx_stats) || (kind==='context'&&state.activeThreadId)){
       const epoch=navigation,path=historyPath(),full=menu.partial||state.messages.some(m=>legacySlimAgyMulti(m)||(m.trace_deferred&&!m.stage_metrics?.ctx_stats));
       try {
@@ -5215,6 +5308,17 @@
   }
   function bindMeters(){for(const [kind,id] of [['context','contextChipBtn'],['stats','speedChip']]){
     const chip=$(id);if(chip)chip.addEventListener('click',()=>toggleMeter(kind));$(kind+'Popover').addEventListener('click',event=>{
+      if(event.target.closest?.('[data-meter-back]')){
+        const back=Boolean(meterMenu?.returnToMobileComposer);
+        window.CrewDeckOverlayNav?.removeTopIf?.('meter-popover');
+        closeMeter({ keepOverlayStack: true });
+        if(back && typeof openMobileComposerSheet==='function') openMobileComposerSheet({ fromBack: true });
+        return;
+      }
+      if(event.target.closest?.('[data-meter-close]')){
+        closeMeter();
+        return;
+      }
       const preset=event.target.closest('[data-agy-compact-preset]');
       if(preset){applyAgyAutoCompactTokens(Number(preset.dataset.agyCompactPreset));return;}
       const applyBtn=event.target.closest('[data-agy-compact-apply]');
@@ -5334,7 +5438,7 @@
       <div class="kpi-box is-alert"><div class="kpi-label">异常诊断</div><div class="kpi-val is-compact mono">${anomalyCount} 处</div><small>${escapeHtml(win.model||'')}</small></div></div>
       <div class="cli-diag-command"><code>${escapeHtml(cmd)}</code><button type="button" class="soft-btn is-sm" data-diag-copy="${escapeHtml(cmd)}">复制命令</button></div>`;
     return `<div class="cli-diag" data-diag-scope="${st.isPc?'pc':'cloud'}">${cards}
-      <div class="cli-diag-filterbar">${renderCliDiagFilters(report,st.filter)}<button type="button" class="soft-btn is-sm" data-diag-refresh="1">↻ 刷新</button></div>
+      <div class="cli-diag-filterbar">${renderCliDiagFilters(report,st.filter)}<button type="button" class="soft-btn is-sm" data-diag-refresh="1"><span data-ic>${ICONS.retry}</span><span>刷新</span></button></div>
       <section class="chart-card"><h4>分模型吞吐与费用</h4>${renderCliDiagModelTable(report)}</section>
       <section class="chart-card"><h4>逐跳明细 <small id="cliDiagVisibleCount">${cliDiagFilterSteps(report,st.filter).length} / ${report.steps?.length||0} 步</small></h4>
         <div class="cli-diag-table-wrap"><table class="cli-diag-table is-steps"><thead><tr><th>步号</th><th>来源</th><th>模型</th><th>输入 / 缓存 / +Δ / 输出</th><th>命中率</th><th>耗时 / TTFT / TPS</th><th>工具与异常</th></tr></thead>
@@ -5353,7 +5457,7 @@
       if(sameView)body.scrollTop=prevScrollTop;
     }catch(err){
       if(st!==cliDiagState||$('sheetOverlay').hidden)return;
-      body.innerHTML=`<div class="cli-diag"><p class="cli-diag-empty">读取逐跳数据失败：${escapeHtml(err.message||'未知错误')}</p><button type="button" class="soft-btn is-sm" data-diag-refresh="1">↻ 重试</button></div>`;
+      body.innerHTML=`<div class="cli-diag"><p class="cli-diag-empty">读取逐跳数据失败：${escapeHtml(err.message||'未知错误')}</p><button type="button" class="soft-btn is-sm" data-diag-refresh="1"><span data-ic>${ICONS.retry}</span><span>重试</span></button></div>`;
       if(sameView)body.scrollTop=prevScrollTop;
     }
   }
@@ -5502,7 +5606,7 @@
       else if(wideWindow&&pct>0)pctText=pct.toFixed(1);
       else pctText=String(Math.round(pct));
     }
-    $('contextChipText').textContent=`已用 ${used}`;
+    $('contextChipText').textContent=pct!=null?`已用 ${used} · ${pctText}%`:`已用 ${used}`;
     const extras=[];
     if(caps.has('delta') && ctx.deltaTokens)extras.push(`${ctx.deltaTokens>0?'+':'−'}${ctx.deltaEstimated?'~':''}${fmtTokens(Math.abs(ctx.deltaTokens))}`);
     if(caps.has('cache') && ctx.cacheHitPct!=null)extras.push(`缓 ${Math.round(ctx.cacheHitPct)}%`);
@@ -5711,6 +5815,25 @@
     if(state.permissionMode==='delegate' && typeof subagentShortSummary==='function')modelBtnTitle=`${modelTitle} · 主审子做 → ${subagentShortSummary()}`;
     $('modelChipBtn').title=modelBtnTitle;
     $('modelChipBtn').setAttribute('aria-label',modelTitle);
+    const mobileModelBtn=$('mobileTopModelBtn'),mobileModelLabel=$('mobileTopModelLabel'),mobileModelDot=$('mobileTopModelDot');
+    if(mobileModelLabel){
+      const rawLabel=accountLabel || modelLabel || cleanEngineTitle(state.selectedEngine) || '模型';
+      const compactLabel=rawLabel.length>12?rawLabel.slice(0,11).trimEnd()+'…':rawLabel;
+      mobileModelLabel.textContent=compactLabel;
+    }
+    if(mobileModelDot){
+      const dotClass=chipIc?.className || 'provider-dot';
+      const dotHtml=chipIc?.innerHTML || (typeof iconForEngine==='function'?iconForEngine(state.selectedEngine):'');
+      if(mobileModelDot.className!==dotClass) mobileModelDot.className=dotClass;
+      if(mobileModelDot.innerHTML!==dotHtml) mobileModelDot.innerHTML=dotHtml;
+      if(chipIc?.dataset?.icEngine && mobileModelDot.dataset) mobileModelDot.dataset.icEngine=chipIc.dataset.icEngine;
+    }
+    if(mobileModelBtn){
+      const modeLabel=typeof modeLabels!=='undefined'?(modeLabels[state.permissionMode]||state.permissionMode||''):({auto:'读写执行',plan:'只读规划',delegate:'主审子做'}[state.permissionMode]||state.permissionMode||'');
+      const mobileTitle=`当前模型：${modelTitle}${modeLabel?` · 模式：${modeLabel}`:''}`;
+      mobileModelBtn.title=mobileTitle;
+      mobileModelBtn.setAttribute('aria-label',mobileTitle);
+    }
     const exitInfo = typeof resolveEffectiveExitInfo === 'function'
       ? resolveEffectiveExitInfo()
       : { exit: resolveEffectiveExit(), name: '', shortName: '', reason: '' };
@@ -5726,6 +5849,7 @@
       const titleParts = [exitInfo?.name || effExit?.name || shortName, pr.ip ? `(${pr.ip})` : '', exitInfo?.reason ? `· ${exitInfo.reason}` : ''].filter(Boolean);
       $('exitChipBtn').title = titleParts.join(' ');
     }
+    if (typeof syncModelPopoverEgress === 'function') syncModelPopoverEgress();
     syncModeChip();
     const curWs = state.workspaces.find((w) => w.path === state.workspaceDir) || state.workspaces[0];
     if (curWs) {
@@ -6406,6 +6530,9 @@
         if(state.activeThread?.id===msg.thread_id)syncComposerActions();
       }
       if(visiblePage())for(const clock of document.querySelectorAll('[data-run-clock]'))if(clock.dataset.runClock===msg.thread_id)updateClock(clock);
+      if(visiblePage()&&typeof document.querySelectorAll==='function'){
+        for(const tokenRow of document.querySelectorAll('[data-run-token-row]'))if(tokenRow.dataset?.runTokenRow===msg.thread_id)syncLiveTokenRow(tokenRow,msg.thread_id);
+      }
       return;
     }
     if(msg.type==='events_snapshot'){state.threadsVersion=msg.version||state.threadsVersion;if(msg.unchanged)return;}
@@ -6533,7 +6660,7 @@
     const rows=items.filter(item=>inboxFilter==='all'||item.kind===inboxFilter).map(item=>{
       const action=(key,label)=>inboxButton(`data-inbox-action="${key}"`,label);
       const manual=Boolean(item.manual_confirm);
-      const actions=manual?action('open','打开')+action('unconfirm','取消待确认'):`${item.kind==='unread_done'?'':action('run',item.kind==='needs_confirm'?'✓ 确认执行':'↻ 继续推进')}${action('open',item.kind==='unread_done'?'查看':'打开')}${action('ignore','忽略')}`;
+      const actions=manual?action('open','打开')+action('unconfirm','取消待确认'):`${item.kind==='unread_done'?'':action('run',item.kind==='needs_confirm'?'✓ 确认执行':`<span data-ic>${ICONS.retry}</span><span>继续推进</span>`)}${action('open',item.kind==='unread_done'?'查看':'打开')}${action('ignore','忽略')}`;
       return `<article class="inbox-card is-${item.kind}" data-inbox-id="${escapeHtml(item.thread_id)}" tabindex="0"><div class="inbox-card-head"><small class="inbox-tag ${item.kind}">${inboxLabels[item.kind]}</small><strong>${escapeHtml(item.title||'未命名会话')}</strong></div><p class="inbox-meta mono">${manual?'手动标记 · ':''}${escapeHtml(fmtFullTime(item.updated_at))} · ${escapeHtml(item.workspace_dir||'默认工作区')}</p><p class="inbox-excerpt">${escapeHtml(item.excerpt||'暂无摘要')}</p><div class="inbox-tools inbox-card-actions">${actions}</div></article>`;
     }).join('');
     return `<div class="inbox-bar"><div class="inbox-tools inbox-filters">${filters}</div><div class="inbox-tools inbox-options">${buttons}</div></div>${rows||'<div class="inbox-empty">暂无此类待办</div>'}`;
@@ -6947,25 +7074,25 @@
   const DOTS_SCHED_META = {
     interval: {
       label: '固定间隔',
-      placeholder: '间隔分钟（5~10080），如 60m',
+      placeholder: '间隔分钟（5~10080）',
       defaultExpr: '60m',
       quick: ['15m', '30m', '60m', '360m', '1440m']
     },
     daily: {
       label: '每日定时',
-      placeholder: '24 小时制 HH:MM，如 09:30',
+      placeholder: '24 小时制 HH:MM',
       defaultExpr: '09:00',
       quick: ['09:00', '09:30', '12:30', '21:00']
     },
     cron: {
       label: '定时表达式',
-      placeholder: '5 段 Cron（分 时 日 月 周），如 0 */2 * * *',
+      placeholder: '5 段 Cron（分 时 日 月 周）',
       defaultExpr: '0 */2 * * *',
       quick: ['0 */2 * * *', '0 9 * * 1-5']
     },
     once: {
       label: '单次延时',
-      placeholder: '相对延时 +Nm，如 +15m',
+      placeholder: '相对延时 +Nm',
       defaultExpr: '+15m',
       quick: ['+15m', '+60m']
     }
@@ -7122,7 +7249,7 @@
         <div class="dots-summary-text" style="font-size:12.6px;color:var(--ink-2);font-weight:530;">${escapeHtml(statsText)}</div>
         <div class="inbox-tools">
           <button type="button" class="soft-btn is-sm" data-cowork-open="cron">Cron 自然语言速填</button>
-          <button type="button" class="soft-btn is-sm" data-dots-action="refresh">↻ 刷新</button>
+          <button type="button" class="soft-btn is-sm" data-dots-action="refresh"><span data-ic>${ICONS.retry}</span><span>刷新</span></button>
           <button type="button" class="solid-btn" style="height:30px;padding:0 12px;font-size:12.3px;" data-dots-action="new">+ 新建常驻任务</button>
         </div>
       </div>
@@ -7226,7 +7353,7 @@
         </div>
         <div>
           <label class="field-label" for="dotsTitleInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">任务名称</label>
-          <input id="dotsTitleInp" class="clean-input" style="font-size:16px;" maxlength="80" required placeholder="例如：四机节点与服务巡检" value="${escapeHtml(d.title || '')}" autocomplete="off">
+          <input id="dotsTitleInp" class="clean-input" style="font-size:16px;" maxlength="80" required placeholder="输入任务名称" value="${escapeHtml(d.title || '')}" autocomplete="off">
         </div>
         <div>
           <label class="field-label" for="dotsGoalInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">持续目标与检查指令</label>
@@ -7807,15 +7934,63 @@
     const progress=state.liveProgress.get(key);
     const thread=state.activeThread?.id===key?state.activeThread:state.threads?.find(item=>item.id===key);
     const phase=opts.phase||(thread?.awaiting_input||thread?.pending_question)?'待回答':({thinking:'思考中',tools:'工具中',answer:'回复中',connecting:'思考中',awaiting:'待回答'})[progress?.phase]||'运行中';
-    const tokens=Number(progress?.tokens)||(Number(progress?.mainTokens)||0)+(Number(progress?.subagentTokens)||0);
+    const mainTokens=Number(progress?.mainTokens)||0;
+    const subTokens=Number(progress?.subagentTokens)||0;
+    const tokens=Number(progress?.tokens)||mainTokens+subTokens;
     const elapsed=fmtDuration(Date.now()-(progress?.startedAtMs||start||Date.now()));
-    const tokenText=tokens?' · ≈'+(opts.full?' '+fmtTokens(tokens)+' tok':fmtTokens(tokens)):'';
+    const tokenText=opts.full
+      ? (tokens?' · ≈ '+fmtTokens(tokens)+' tok':'')
+      : (opts.includeTokens
+        ? (subTokens>0
+          ? ' · 主 '+fmtTokens(mainTokens)+'+子 '+fmtTokens(subTokens)
+          : (tokens?' · ≈'+fmtTokens(tokens):''))
+        : '');
     const phaseText=opts.omitPhase?'':phase+' · ';
-    const breakdown=progress&&(progress.mainTokens!=null||progress.subagentTokens!=null)?` · 主代理 ${fmtTokens(progress.mainTokens||0)} tok + 子代理 ${fmtTokens(progress.subagentTokens||0)} tok（${progress.subagentCount||0} 个）`:'';
+    const breakdown=progress&&(progress.mainTokens!=null||progress.subagentTokens!=null)?` · 主代理 ${fmtTokens(mainTokens)} tok + 子代理 ${fmtTokens(subTokens)} tok（${progress.subagentCount||0} 个）`:'';
     return phaseText+elapsed+tokenText+(opts.full?breakdown:'');
   }
   function runTitle(key,start,phase) {
     return runText(key,start,{full:true,phase});
+  }
+  function formatLiveTokenTitle(key) {
+    const progress=state.liveProgress.get(key);
+    if(!progress)return '';
+    const mainTokens=Number(progress.mainTokens)||0;
+    const subTokens=Number(progress.subagentTokens)||0;
+    const subCount=Number(progress.subagentCount)||0;
+    const tokens=Number(progress.tokens)||mainTokens+subTokens;
+    if(subTokens>0){
+      return `总计 ${fmtTokens(tokens)} tok（主模型 ${fmtTokens(mainTokens)} + ${subCount>0?subCount+' 个子代理 ':'子代理 '}${fmtTokens(subTokens)}）`;
+    }
+    return tokens>0?`≈ ${fmtTokens(tokens)} tok`:'';
+  }
+  function renderLiveTokenRowHtml(key) {
+    const progress=state.liveProgress.get(key);
+    if(!progress)return '';
+    const mainTokens=Number(progress.mainTokens)||0;
+    const subTokens=Number(progress.subagentTokens)||0;
+    const tokens=Number(progress.tokens)||mainTokens+subTokens;
+    if(tokens<=0 && subTokens<=0)return '';
+    const total=tokens>0?tokens:subTokens;
+    return `≈ ${fmtTokens(total)}${subTokens>0?'<i class="row-tok-sub-tag">子</i>':''}`;
+  }
+  function formatInlineTokenTitle(mainTokens,subTokens,subCount=0) {
+    const total=mainTokens+subTokens;
+    if(subTokens>0){
+      return `总计 ${fmtTokens(total)} tok（主模型 ${fmtTokens(mainTokens)} + ${subCount>0?subCount+' 个子代理 ':'子代理 '}${fmtTokens(subTokens)}）`;
+    }
+    return `总计 ${fmtTokens(total)} tok（主模型 ${fmtTokens(mainTokens)}）`;
+  }
+  function syncLiveTokenRow(el,key) {
+    if(!el)return;
+    const html=renderLiveTokenRowHtml(key);
+    const title=formatLiveTokenTitle(key);
+    if(el.innerHTML!==html)el.innerHTML=html;
+    if(typeof el.getAttribute==='function'&&el.getAttribute('title')!==title)el.setAttribute?.('title',title);
+    const hasSub=(Number(state.liveProgress.get(key)?.subagentTokens)||0)>0;
+    if(el.classList?.toggle)el.classList.toggle('has-sub',hasSub);
+    const hidden=!html;
+    if(Boolean(el.hidden)!==hidden)el.hidden=hidden;
   }
   const liveWidthHolds=new Map();
   function holdLiveWidth(el,key){
@@ -7841,6 +8016,8 @@
     else clock.textContent=runText(clock.dataset.runClock,Number(clock.dataset.start),{omitPhase:clock.dataset.omitPhase==='1'});
     const title=runTitle(clock.dataset.runClock,Number(clock.dataset.start),clock.dataset.phaseLabel||undefined);
     if(clock.getAttribute?.('title')!==title)clock.setAttribute?.('title',title);
+    const tokenRow=clock.closest?.('.thread-row')?.querySelector?.('[data-run-token-row]');
+    if(tokenRow)syncLiveTokenRow(tokenRow,clock.dataset.runClock);
   }
   let sidebarTimeTimer=null;
   function clearSidebarTimeTimer(){
@@ -8253,7 +8430,26 @@
     const retainedStatus = (!item.running && !unread && isUnsuccessful(item)) || (runningOnly && runningViewOrder.get(key) === false && isUnsuccessful(item))
       ? `<span class="err-unread-pill">${item.last_status === 'cancelled' ? '已取消' : (item.last_status === 'error' || item.last_status === 'failed') ? '执行异常' : '已中断'}${duration}</span>` : '';
     const label=awaiting?awaitingPill+(item.running?pill:''):finished?`<span class="${unread?'done-unread-pill':'row-finished'}">完成 ${fmtFullTime(item.last_done_at).slice(11,16)}${duration}</span>`:pill||retainedStatus||(!item.running?duration.slice(3):'');
-    return `<div class="thread-row-sub mono">${pc?'':rowTime(item)}${imSource}${snoozePillHtml(item)}${label}${wrSidebarBadgeHtml(item)}${!item.running&&item.total_tokens?`<span>${fmtTokens(item.total_tokens)}</span>`:''}</div>`;
+    const mainTokens=Number(item.main_tokens??item.total_tokens)||0;
+    const subTokens=Number(item.subagent_tokens)||0;
+    const subCount=Number(item.subagent_count)||0;
+    let tokenHtml='';
+    if(item.running){
+      const liveInner=renderLiveTokenRowHtml(key);
+      const liveTitle=formatLiveTokenTitle(key);
+      const liveHasSub=(Number(state.liveProgress.get(key)?.subagentTokens)||0)>0;
+      tokenHtml=`<span class="row-tok-inline${liveHasSub?' has-sub':''}" data-run-token-inline data-run-token-row="${escapeHtml(key)}" title="${escapeHtml(liveTitle)}"${liveInner?'':' hidden'}>${liveInner}</span>`;
+    }else{
+      const total=mainTokens+subTokens;
+      if(total>0){
+        const hasSub=subTokens>0;
+        tokenHtml=`<span class="row-tok-inline${hasSub?' has-sub':''}" title="${escapeHtml(formatInlineTokenTitle(mainTokens,subTokens,subCount))}">${fmtTokens(total)}${hasSub?'<i class="row-tok-sub-tag">子</i>':''}</span>`;
+      }
+    }
+    return `<div class="thread-row-sub mono">${pc?'':rowTime(item)}${imSource}${snoozePillHtml(item)}${label}${wrSidebarBadgeHtml(item)}${tokenHtml}</div>`;
+  }
+  function rowTokensHtml(item,pc=false){
+    return '';
   }
   function normFolderKey(key) {
     const path = String(key || '').trim();
@@ -8504,7 +8700,7 @@
     const subFlags = rowSubBadgeFlags(subHtml);
     return `<div class="thread-row is-pc-row ${active} ${extraClass} ${runningRow} ${subFlags.live ? 'has-live-badge' : ''} ${subFlags.subBadge ? 'has-sub-badge' : ''}" data-pcsid="${escapeHtml(s.id)}" role="button" tabindex="0" ${active ? 'aria-current="true"' : ''} title="${escapeHtml(s.workspace_dir || title)}">
       <div class="pc-row-top"><span class="pc-row-ic">${renderEngineIconStack(s)}</span>${rowState(s,true)}<span class="thread-row-title">${escapeHtml(title)}</span>${rowTime(s,true)}</div>
-      ${subHtml}<div class="pc-row-sub" hidden><span class="pc-row-ws mono">${escapeHtml(showWs ? wsShort : cleanEngineTitle(s.engine))}</span><span class="mono">${Number(s.message_count || 0)} 条</span></div>
+      ${subHtml}${rowTokensHtml(s, true)}<div class="pc-row-sub" hidden><span class="pc-row-ws mono">${escapeHtml(showWs ? wsShort : cleanEngineTitle(s.engine))}</span><span class="mono">${Number(s.message_count || 0)} 条</span></div>
     </div>`;
   }
   function statusSidebarHtml(items, pc, children, collapsedSet, row) {
@@ -8631,12 +8827,13 @@
       const dir = groupBy === 'repo' && !runningOnly && !inboxOnly && !doneOnly ? basenamePath(t.workspace_dir) : '';
       const runningRow = isThreadRunning(t,false) && !t.waiting_lock ? 'is-running-row' : '';
       const subHtml = rowSub(t);
+      const tokensHtml = rowTokensHtml(t);
       const subFlags = rowSubBadgeFlags(subHtml);
       return `
         <div class="thread-row ${active} ${extraClass} ${side?.thread.id===t.id?'branch-current':''} ${(t.awaiting_input||t.pending_question)?'is-awaiting-row':''} ${snoozed?'is-snoozed-row':''} ${runningRow} ${subFlags.live ? 'has-live-badge' : ''} ${subFlags.subBadge ? 'has-sub-badge' : ''}" style="margin-inline-start:${Math.min(depth,4)*10}px" data-tid="${escapeHtml(t.id)}" role="button" tabindex="0" ${active ? 'aria-current="true"' : ''} title="${title}">
           <div class="thread-row-top"><span class="pc-row-ic">${renderEngineIconStack(t)}</span>${rowState(t)}${inboxSideBadge(t)}<span class="thread-row-title">${prefix}<span data-thread-title-text>${title}</span></span>${t.queued_count > 0 ? `<span class="queue-badge">⏳${Number(t.queued_count)}</span>` : ''}<span class="thread-actions">
           <button type="button" class="thread-del history-more" data-history-menu="${escapeHtml(t.id)}" aria-label="对话操作" title="对话操作">⋯</button><button type="button" class="thread-del" data-archive-tid="${escapeHtml(t.id)}" aria-label="${archiveLabel}" title="${archiveLabel}">${ICONS.archive}</button><button class="thread-del" data-pin="${escapeHtml(t.id)}" title="${t.pinned?'取消置顶':'置顶'}">${ICONS.pin}</button><button type="button" class="thread-del ${manual?'is-manual-confirm':''}" data-manual-confirm="${escapeHtml(t.id)}" aria-label="${manual?'取消待确认':'设为待确认'}" title="${manual?'取消待确认':'设为待确认'}">${ICONS.flag}</button><button class="thread-del" data-name="${escapeHtml(t.id)}" title="重命名">${ICONS.edit}</button>
-          <button type="button" class="thread-del" data-del-tid="${escapeHtml(t.id)}" title="删除">${ICONS.trash}</button></span></div>${dir ? `<span class="thread-repo-context" title="${escapeHtml(t.workspace_dir)}">${escapeHtml(dir)}</span>` : ''}${subHtml}
+          <button type="button" class="thread-del" data-del-tid="${escapeHtml(t.id)}" title="删除">${ICONS.trash}</button></span></div>${dir ? `<span class="thread-repo-context" title="${escapeHtml(t.workspace_dir)}">${escapeHtml(dir)}</span>` : ''}${subHtml}${tokensHtml}
         </div>
       `;
     };
@@ -8807,7 +9004,7 @@
       scheduleSidebarTimeRefresh();
     }
   }
-  const MORE_WHITELIST = new Set(['topInboxBtn', 'topRefreshBtn', 'newChatTopBtn', 'toggleDrawerBtn', 'topMoreBtn']);
+  const MORE_WHITELIST = new Set(['newChatTopBtn', 'topMoreBtn']);
   const MORE_ITEM_META = [
     { id: 'newChatTopBtn', icon: 'plus', label: '新建对话', desc: '开启新的会话', group: 'session' },
     { id: 'topMultiChatBtn', icon: 'columns', label: '并排多聊', desc: '并排看板', group: 'session' },
@@ -8819,6 +9016,7 @@
     { id: 'coworkChipBtn', icon: 'sparkles', label: '技能 / 协作', desc: '助手预设与 Skills', group: 'resource' },
     { id: 'topUsageBtn', icon: 'chart', label: '用量统计', desc: '额度与统计', group: 'resource' },
     { id: 'topPtyBtn', icon: 'terminal', label: '网页终端', desc: '原生 PTY 终端', group: 'resource' },
+    { id: 'topExitBtn', icon: 'swap', label: 'AI 出口', desc: '当前生效出口', group: 'resource', external: true },
     { id: 'topPcCombo', icon: 'monitor', label: '本机状态与同步卡', desc: '本机会话同步', group: 'resource' },
     { id: 'topPcModeBtn', icon: 'monitor', label: '本机状态', desc: '本机会话同步状态', group: 'resource' },
     { id: 'topPcPullBtn', icon: 'download', label: '拉取本机', desc: '同步本机会话', group: 'resource' },
@@ -8832,7 +9030,7 @@
     { id: 'resource', label: '模型与资源' },
     { id: 'system', label: '系统与外观' }
   ];
-  const MORE_SHEET_REUSE_IDS = new Set(['topUsageBtn', 'topPcModeBtn']);
+  const MORE_SHEET_REUSE_IDS = new Set(['topUsageBtn', 'topPcModeBtn', 'topExitBtn']);
   const MORE_ANON_SOURCES = new WeakMap();
   let moreAnonSeq = 0;
   function ensureTopMoreStyles() {
@@ -8852,7 +9050,18 @@
 .top-more-group{display:flex;flex-direction:column;gap:8px;min-width:0}
 .top-more-group-title{margin:0;padding:0 2px;color:var(--ink-3);font-size:11px;font-weight:600;letter-spacing:.06em;line-height:1.5}
 .top-more-empty{padding:18px 10px;color:var(--ink-3);font-size:13px;text-align:center}
+.top-more-item-tag{flex:none;padding:1px 6px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-size:10px;font-style:normal;font-weight:600;line-height:1.5;white-space:nowrap}
 @media(max-width:640px){#sheetPanel:has(.top-more-sheet){width:calc(100vw - 16px)!important;max-width:calc(100vw - 16px)!important;max-height:calc(100dvh - 12px)!important}}
+/* 手机端仅放行「新建对话」与「更多」，其余顶栏图标全部收进更多抽屉；桌面/平板不受影响。 */
+@media(max-width:640px){.floating-header .fh-right > :not(#newChatTopBtn):not(#topMoreBtn){display:none!important}}
+/* 手机端极简模型入口：顶栏左侧紧凑胶囊，平板/桌面隐藏。 */
+.mobile-top-model-btn{display:none}
+@media(max-width:640px){
+.mobile-top-model-btn{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:38vw;height:30px;padding:0 7px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink);font-size:11.5px;font-weight:500;line-height:1;white-space:nowrap;overflow:hidden;flex:0 1 auto}
+.mobile-top-model-btn #mobileTopModelLabel{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mobile-top-model-btn .chevron{width:11px;height:11px;flex:none;opacity:.65}
+.mobile-top-model-btn .provider-dot{width:14px;height:14px;flex:none}
+}
 `;
       (document.head || document.documentElement).appendChild(style);
     }
@@ -8899,6 +9108,25 @@
     }
     return { count, attention };
   }
+  function shouldCollectTopExitEntry() {
+    const width = (typeof window !== 'undefined' && window.innerWidth) || document.documentElement?.clientWidth || 1280;
+    if (width <= 1120) return true;
+    const exitBtn = $('exitChipBtn');
+    return !exitBtn || isMoreEntryHidden(exitBtn);
+  }
+  function buildTopExitMoreEntry(base) {
+    const info = typeof resolveEffectiveExitInfo === 'function' ? resolveEffectiveExitInfo() : null;
+    const lock = typeof exitEffectiveLockState === 'function'
+      ? exitEffectiveLockState(info)
+      : { locked: Boolean(info?.locked), lockHint: info?.lockHint || '' };
+    const effExit = info?.exit || (state.exits || []).find(item => item?.id === info?.id) || null;
+    const shortName = info?.shortName || info?.short_name
+      || (effExit && typeof exitDisplayShortName === 'function' ? exitDisplayShortName(effExit) : effExit?.short_name)
+      || info?.id || '智能分流';
+    const reason = String(info?.reason || '').trim();
+    const desc = lock.locked ? shortName : (reason ? `${shortName} · ${reason}` : shortName);
+    return { ...base, desc, tag: lock.locked ? '已接管' : '', locked: lock.locked, lockHint: lock.lockHint || '' };
+  }
   function collectMoreEntries() {
     const dock = document.querySelector('.floating-header .fh-right');
     const entries = [];
@@ -8906,6 +9134,10 @@
     const add = (meta, btn) => entries.push({ ...meta, btn });
     if (dock) {
       for (const meta of MORE_ITEM_META) {
+        if (meta.id === 'topExitBtn') {
+          if (shouldCollectTopExitEntry()) add(buildTopExitMoreEntry(meta), null);
+          continue;
+        }
         if (meta.external) { add(meta, null); continue; }
         const btn = meta.selector ? dock.querySelector(meta.selector) : dock.querySelector('#' + meta.id);
         const combo = $('topPcCombo');
@@ -8931,7 +9163,10 @@
         add({ id: key, icon: 'more', label: label.slice(0, 24), desc: '扩展功能', group }, el);
       }
     } else {
-      for (const meta of MORE_ITEM_META) if (meta.external) add(meta, null);
+      for (const meta of MORE_ITEM_META) if (meta.external) {
+        if (meta.id === 'topExitBtn') { if (shouldCollectTopExitEntry()) add(buildTopExitMoreEntry(meta), null); }
+        else add(meta, null);
+      }
     }
     return entries;
   }
@@ -9003,10 +9238,11 @@
     const active = btn?.classList.contains('is-active') ? ' is-active' : '';
     const info = readMoreBadge(btn);
     const badge = '<b class="top-more-item-badge' + (info.attention ? ' has-attention' : '') + '" data-more-badge="' + escapeHtml(id) + '" data-dot="' + (info.count > 0 ? '0' : '1') + '"' + (info.attention ? '' : ' hidden') + '>' + (info.count > 0 ? info.count : '•') + '</b>';
+    const tag = entry.tag ? '<em class="top-more-item-tag">' + escapeHtml(entry.tag) + '</em>' : '';
     return '<button type="button" class="top-more-item' + active + '" data-more-proxy="' + escapeHtml(id) + '">'
       + '<span class="top-more-item-ic" aria-hidden="true">' + svg + '</span>'
       + '<span class="top-more-item-txt"><b>' + escapeHtml(entry.label) + '</b><small>' + escapeHtml(entry.desc) + '</small></span>'
-      + badge + '</button>';
+      + tag + badge + '</button>';
   }
   function moreSheetSignature(html) {
     return html.replace(/<b class="top-more-item-badge[\s\S]*?<\/b>/g, '')
@@ -9056,6 +9292,11 @@
       closeSheet();
       syncTopMoreExpanded();
       window.open('/monitor', '_blank', 'noopener');
+      return;
+    }
+    if (id === 'topExitBtn') {
+      if (typeof openExitSheet === 'function') openExitSheet(false);
+      syncTopMoreExpanded();
       return;
     }
     const target = moreSourceById(id);
@@ -9156,6 +9397,21 @@
   })();
   if (typeof window !== 'undefined') {
     window.TailAISidebarTriage = { isThreadSnoozed, snoozeThread, getNextPendingTriageThread, jumpToNextPendingTriage, renderEngineIconStack };
+  }
+  if (typeof updateStreamingHeadTelemetry === 'function' && !updateStreamingHeadTelemetry.__tokBadgeSafe) {
+    const originalUpdateStreamingHeadTelemetry = updateStreamingHeadTelemetry;
+    updateStreamingHeadTelemetry = function(node, msg, view) {
+      originalUpdateStreamingHeadTelemetry(node, msg, view);
+      const tel = node?.querySelector?.('.asst-head .asst-telemetry');
+      const item = tel?.querySelector?.('[data-tel-key="usage-token"].msg-tok-combined');
+      if (!item) return;
+      const sm = ensureStageMetrics(msg);
+      const usage = computeTurnCombinedUsage(msg, sm);
+      if (!(usage.hasSubUsage && usage.subTokens > 0)) return;
+      const html = renderMainSubBadgesHtml(usage.mainTokens, usage.subTokens);
+      if (item.innerHTML !== html) item.innerHTML = html;
+    };
+    updateStreamingHeadTelemetry.__tokBadgeSafe = true;
   }
   const threadLocalFilesCache = new Map();
   const threadLocalFilesView = new Map();
@@ -10904,7 +11160,7 @@
     const budget = /可在用量与配额中调整限额/.test(raw);
     const parsed = budget ? null : parseReplyError(raw);
     const auth = /未登录|授权|鉴权|密钥|unauthorized|authentication|api[ _-]?key|401/i.test(raw);
-    const retry = cloud && view.capabilities.regen ? action('regen', '↻ 重试') : '';
+    const retry = cloud && view.capabilities.regen ? action('regen', '重试') : '';
     const authBtn = auth && view.capabilities.auth ? `<button type="button" class="err-act" data-auth-action="${escapeHtml(msg.engine)}">检查授权</button>` : '';
     const switchBtn = parsed && view.capabilities.switchAccount && !String(msg.engine || '').startsWith('custom_')
       ? `<button type="button" class="err-act is-accent" data-switch-next-acct="${escapeHtml(msg.engine)}" data-regen-idx="${cloud && view.capabilities.regen && Number.isInteger(index) && index >= 0 ? index : ''}">⇄ 切备用号${cloud && view.capabilities.regen ? '并重试' : ''}</button>` : '';
@@ -11266,7 +11522,7 @@
       segment.status = 'streaming';
       segment.turnId = turnId;
     }
-    if (normBriefText(resolved).length >= PROVISIONAL_BODY_PROMOTE_CHARS) segment.promoted = true;
+    if (normBriefText(resolved).length >= PROVISIONAL_BODY_PROMOTE_CHARS || /^\s*```/.test(resolved)) segment.promoted = true;
     return {
       body: segment.promoted ? resolved : '',
       provisionalBody: segment.promoted ? '' : resolved,
@@ -11282,6 +11538,7 @@
     return streamBodyState(msg, sm, rawBody, index).provisionalBody;
   }
   function latestProvisionalSentence(text) {
+    // 摘要按纯文本显示：先把链接（含尚未写完的）收成标签，去掉行首块标记与强调符号，避免露出 Markdown 原文。
     const source = String(text || '')
       .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)?/g, '$1')
       .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/gm, '')
@@ -11295,6 +11552,9 @@
   function renderWorklogCommentaryRow(text, cacheKey, live, provisional, view = mainMessageView) {
     return `<div class="worklog-step is-commentary" data-worklog-kind="commentary"${provisional ? ' data-provisional-commentary="1"' : ''}><div class="worklog-commentary-text md-prose">${worklogRenderMd(String(text || ''), cacheKey, live, view)}</div></div>`;
   }
+  // 轨迹内容签名只描述条目与文本；对外 traceStreamSig 另保留耗时契约。
+  // 流式帧通常复用同一 trace 数组与条目对象：数组级 WeakMap 短路重复哈希/JSON 序列化，
+  // 条目级缓存供新数组复用旧条目；仍逐项核对 id/kind/text，保留中段改写检测能力。
   const thinkingTraceArrayCache = new WeakMap();
   const thinkingTraceEntryCache = new WeakMap();
   function thinkingTraceContentSignature(sm) {
@@ -11338,17 +11598,21 @@
     thinkingTraceArrayCache.set(trace, {length: trace.length, entries, signature});
     return signature;
   }
+  // 兼容既有调用/测试：完整轨迹签名仍感知耗时；thinkSig 只使用上面的无耗时内容签名。
   function thinkingTraceSignature(sm) {
     return `${thinkingDurationMs(null, sm)}:${thinkingTraceContentSignature(sm)}`;
   }
+  // streamCardMeta 的对外字段保留旧版“长度:尾类型:尾文本长度:耗时”契约。
   function thinkingTraceStreamSignature(sm) {
     const trace = thinkingTraceItems(sm), tail = trace.at(-1);
     return `${trace.length}:${tail?.kind || ''}:${String(tail?.text || '').length}:${thinkingDurationMs(null, sm)}`;
   }
   function liveThinkingPhase(msg, sm, body, tools = msg.tool_events || [], view = mainMessageView) {
     const events = tools.map(item => item.tool || item);
+    // 运行中工具优先级最高，避免工具输出阶段仍显示“正在思考”。
     if (events.some(tool => tool.status === 'running')) return 'tools';
     const phase = msg._livePhase || sm?.current_phase;
+    // 服务端可能先把阶段汇报标成 answer/connecting；只要正文尚未晋升，就仍按思考/汇报阶段处理。
     const provisional = !String(body || '').trim() && msg?.status === 'streaming'
       ? provisionalStreamBody(msg, sm, extractInlineThink(msg.content, msg.thinking).content, view.messages.indexOf(msg)) : '';
     if (provisional && phase !== 'tools') return 'thinking';
@@ -11371,6 +11635,7 @@
       (Array.isArray(msg?.subagent_runs) && msg.subagent_runs.length > 0) ||
       segmentTraceItems(sm).some(item => item.kind === 'tool' || item.kind === 'commentary' || item.kind === 'steer'));
   }
+  // 每个消息视图懒持有一个折叠控制器；模块求值早于 21 号状态源，不能在视图创建时提前访问其注册表。
   function thinkingFoldControllerFor(view = mainMessageView) {
     if (!view.thinkingFoldController) {
       view.thinkingFoldController = createThinkingFoldController({
@@ -11399,6 +11664,7 @@
       segPending: pendingQuestion,
       pendingQuestion,
       awaiting: isMessageAwaitingInput(msg, index, view),
+      // 已归档提问且仍只有临时汇报时让位；正式正文或真实工具到达后恢复旧展开规则。
       answeredQuestionOnly: inlineAnsweredQuestionItems(msg).length > 0 &&
         !hasInterleavedProcess(msg, sm) && !String(body || '').trim(),
       hasRunningSubagent: hasRunningSubagent(msg),
@@ -11412,6 +11678,7 @@
       foldCommitted: thinkingFoldControllerFor(view).hasCommitted(traceKey, roundKey),
     });
   }
+  // 同一帧内每个思考段只调用一次状态源；整卡、局部槽与折叠入口共享这份结果。
   function buildThinkingViewContext(msg, sm, parsed, index, view = mainMessageView, bodyState = null) {
     const resolvedBodyState = bodyState || streamBodyState(msg, sm, parsed.content, index);
     const segments = buildTurnSegments(msg, sm, parsed, view);
@@ -11423,11 +11690,13 @@
     return {bodyState: resolvedBodyState, segments, states};
   }
   function hasLiveSubagentViewportExclusion(msg, seg) {
+    // 子代理拓扑必须自然舒展；工具已发起但 run 尚未回填时也不能短暂闪回内滚动视窗。
     return Boolean((Array.isArray(msg?.subagent_runs) && msg.subagent_runs.length > 0) || seg?.inlineSubagentBatches?.length ||
       (msg?.tool_events || []).some(item => { const tool = item?.tool || item; return tool && isSubagentTool(tool); }));
   }
   function thinkingHeadline(msg, sm, parsed) {
     const source = parsed?.thinking || msg.thinking || thinkingTraceItems(sm).filter(item => item.kind === 'thinking').map(item => item.text).join('\n');
+    // 流式摘要不采用服务端动态 headline，避免普通尾行随吐字撑宽又闪退。
     if (msg.status === 'streaming') return extractThinkingHeadline(source, true);
     return cleanThinkingHeadline(sm?.thinking_headline) || extractThinkingHeadline(source);
   }
@@ -11437,11 +11706,14 @@
   }
   function worklogSpanMs(msg, sm, seg) {
     const items=seg?.items||[];
+    // 封口段使用 steer 的物理时刻收边，避免把后续插话时长算入前一段。
     if(Number.isFinite(seg?.endMs) && Number.isFinite(seg?.startMs) && seg.endMs>seg.startMs)return seg.endMs-seg.startMs;
+    // 插话或子代理封口后的尾段没有阶段总时长，必须把末步事件自身的运行时长计入结束时刻。
     if((seg?.segIndex > 0 || seg?.afterSubagent) && Number.isFinite(seg?.startMs)){
       const endMs=Math.max(seg.closedBySteer || seg.closedBySubagent ? 0 : (positive(sm?.first_body_ms) || positive(msg.duration_ms)),...items.map(item=>positive(item.ts_ms)+positive(item.duration_ms)));
       if(endMs>seg.startMs)return endMs-seg.startMs;
     }
+    // 仅未切分的单段思考优先采用整轮阶段总时长，避免漏算末步工具运行时间；切分段只计本段耗时。
     if (!seg?.segIndex && !seg?.closedBySteer && !seg?.closedBySubagent && !seg?.afterSubagent) {
       const total = positive(thinkingDurationMs(msg, sm) + positive(sm?.phases?.tools?.duration_ms))
         || positive(sm?.first_body_ms) || positive(msg.duration_ms);
@@ -11454,6 +11726,7 @@
     if(span)return span;
     return 0;
   }
+  // 已完成轮次把过程噪声压成单行；流式与待回答轮次绝不走此分支，实时状态栏仍可见。
   function completedTraceTurnSummary(msg, sm, parsed, seg = {}, view = mainMessageView) {
     if (msg?.status !== 'done' || inlinePendingQuestionForMessage(msg, undefined, view)) return '';
     const trace = seg.items || segmentTraceItems(sm);
@@ -11551,6 +11824,7 @@
     writeThinkClock(timer, model.text);
   }
   const worklogMdCache=new Map();
+  // 活跃思考按会话与槽位复用稳定前缀，只重解析尚未闭合的尾部。
   const thinkingStreamMdCache=new Map();
   function worklogRenderMd(text,cacheSlotKey,live=false,view=mainMessageView){
     const raw=String(text??'');
@@ -11563,6 +11837,7 @@
       return parts.stable+parts.tail;
     }
     thinkingStreamMdCache.delete(sessionKey);
+    // 会话、槽位与原文共同组成缓存键，流式文本增长与跨会话同 ID 都不会误命中旧帧。
     const key=`${sessionKey}\0${raw}`;
     if(worklogMdCache.has(key))return worklogMdCache.get(key);
     return setBoundedMap(worklogMdCache,key,renderMarkdown(raw,cacheSlotKey),400);
@@ -11572,14 +11847,17 @@
     const bodyState = streamBodyState(msg, sm, parsed.content, index ?? view.messages.indexOf(msg));
     const { events } = splitTraceTools(tools), roots = msg.subagent_runs?.filter(run => !run.parent_run_id) || [];
     const rootOrder = new Map(roots.map((run, idx) => [String(run.id), idx + 1]));
+    // 工具事件按 ID 建索引，长轨迹逐项查找由 O(N²) 降为 O(N)。
     const eventsById=new Map(events.map(entry=>[String(entry.tool.id),entry]));
     const ids = toolRunIds(tools, roots), referenced = new Set();
+    // 工具归属以整轮轨迹为准，尾段补漏时不能再追加已由前段渲染的工具。
     const fullTrace = segmentTraceItems(sm); const allReferenced = new Set(fullTrace.filter(item => item.kind === "tool").map(item => String(item.tool_id)));
     const scope = `${view.traceScope}_${msg.id}`;
     const context={msg,scope,roots,runs:msg.subagent_runs,view};
     const pending = (seg.final ?? true) ? inlinePendingQuestionForMessage(msg, index, view) : null;
     const traceQuestionItems = fullTrace.filter(item => item?.kind === 'question');
     const isDuplicateQuestionTool = tool => traceQuestionItems.some(item => questionTraceCoversTool(item, tool));
+    // 待回答卡片锚点优先级：原生提问条目 / 当前工具 / 紧邻说明之后 / 活跃提问工具 / 思考框末尾。
     const placement = { kind: 'end', value: null };
     if (pending) {
       const pendingToolId = String(pending.tool_id ?? '').trim();
@@ -11624,6 +11902,7 @@
     }).join('');
     const rows = [];
     const pushRow = html => { if (html) rows.push(html); };
+    // 无结构化轨迹的老消息先渲染思考正文，再在其后衔接待回答卡片/子代理等内联条目。
     if (!fullTrace.length && String(parsed.thinking || '').trim()) {
       pushRow(`<div class="worklog-think-prose trace-content md-prose">${worklogRenderMd(parsed.thinking, segIdx ? `think_${msg.id}_${segIdx}` : `think_${msg.id}`, msg.status === 'streaming', view)}</div>`);
     }
@@ -11636,6 +11915,7 @@
         continue;
       }
       if (item.kind === 'commentary') {
+        // 轨迹内汇报在流式期间仍可能被追加（如 Codex 按 item 续写），与思考段一样走流式尾段渲染，半截链接不会先撑高再回缩。
         pushRow(renderWorklogCommentaryRow(String(item.text || ''), `comm_${msg.id}_${segIdx}_${itemIndex}`, msg.status === 'streaming', false, view));
         if (placement.kind === 'after-commentary' && String(item.id ?? '') === placement.value) pushRow(renderPendingRow());
         continue;
@@ -11657,15 +11937,18 @@
         continue;
       }
       if (isQuestionToolEvent(event.tool)) {
+        // pending 已由原生轨迹或 commentary 锚点承载时，同一当前提问工具不再另画一张已答卡。
         if (pending && questionToolMatchesPending(event.tool, pending)) continue;
         if (!isDuplicateQuestionTool(event.tool)) pushRow(`<div class="worklog-step is-tool-seg is-question-tool" data-worklog-kind="tool">${renderAnsweredQuestionCardHtml(event.tool, msg)}</div>`);
         continue;
       }
       pushRow(`<div class="worklog-step is-tool-seg" data-worklog-kind="tool">${renderToolStep(event, details, ids[event.index], context)}</div>`);
     }
+    // provisional 与归档 commentary 共用模板和稳定 cache key；放在尾段补漏工具之前，归档时原位转正。
     if ((seg.final ?? true) && bodyState.provisionalBody) {
       pushRow(renderWorklogCommentaryRow(bodyState.provisionalBody, `comm_${msg.id}_${segIdx}_${trace.length}`, msg.status === 'streaming', true, view));
     }
+    // 尾段补漏：提问类工具始终以卡片归档；普通未引用工具仅在存在结构化轨迹时补齐。
     if (seg.final ?? true) for (const event of events) {
       const toolId = String(event.tool.id);
       if (referenced.has(event.tool.id) || allReferenced.has(toolId)) continue;
@@ -11683,13 +11966,16 @@
       pushRow(`<div class="worklog-step is-question-seg" data-worklog-kind="question">${renderAnsweredQuestionCardHtml(item, msg)}</div>`);
     }
     pushRow(renderPendingRow());
+    // 存在结构化轨迹时不回退渲染 parsed.thinking，避免重复复现已归档内容；仅无轨迹老消息已在上方回退。
     const body = rows.length ? rows.join('') : '';
     const thinkingText=trace.filter(item=>item.kind==='thinking').map(item=>String(item.text||'')).join('\n') || (!trace.length?parsed.thinking:'');
     const han=(thinkingText.match(/[\u4e00-\u9fff]/g)||[]).length;
+    // 流式期工具栏存在性只随译文变化，避免中英占比跨越 25% 时反复插拔。
     const showToolbar=thinkingText.trim() && (trans?.text || (msg.status !== 'streaming' && han/Math.max(1,thinkingText.length)<=0.25));
     const toolbar=showToolbar
       ? `<header class="think-toolbar"><button type="button" class="think-translate-link" data-translate-think="${escapeHtml(msg.id)}">${trans?.text ? (trans.show ? '收起译文' : '显示中文译文') : '译为中文对照'}</button></header>` : '';
     if(!body&&!toolbar&&!(trans?.text&&trans.show))return '';
+    // 统一折叠内容容器，点击展开动画与样式过渡均作用于整块面板。
     return `<div class="worklog-panel">${toolbar}<div class="worklog-body">${body}</div>${trans?.text && trans.show ? `<div class="think-translation-box md-prose">${worklogRenderMd(trans.text, `think_zh_${msg.id}_${segIdx}`, false, view)}</div>` : ''}</div>`;
   }
   function renderThinkingCompactFeed(msg, sm, details, seg={}, index, view = mainMessageView) {
@@ -11702,6 +11988,7 @@
     let hasPhaseTrigger=false;
     const roots = msg.subagent_runs?.filter(run => !run.parent_run_id) || [], ids = toolRunIds(msg.tool_events || [], roots);
     const rootOrder = new Map(roots.map((run, idx) => [String(run.id), idx + 1]));
+    // 整轮已归属工具集用于尾段补漏；各段只渲染自己的工具，避免插话后重复追加前段工具。
     const fullTrace = thinkingTraceItems(sm); const allReferenced = new Set(fullTrace.filter(item => item.kind === "tool").map(item => String(item.tool_id)));
     const scope = `${view.traceScope}_${msg.id}`;
     const context={msg,scope,roots,runs:msg.subagent_runs,view};
@@ -11752,6 +12039,7 @@
     for (const event of splitTraceTools(msg.tool_events || []).events) {
       const toolId=String(event.tool.id);
       if (renderedToolIds.has(toolId)) continue;
+      // 当前段仅渲染本段工具；只有尾段可补整轮均未引用的孤儿工具。
       if (!segReferenced.has(toolId) && !((seg.final??true) && !allReferenced.has(toolId))) continue;
       if (segReferenced.has(toolId)) continue;
       if (mode !== 'hidden' && event.tool.status !== 'running' && !isQuestionToolEvent(event.tool)) continue;
@@ -11759,6 +12047,7 @@
       renderedToolIds.add(toolId);
       push(`<div class="worklog-compact-item is-tool-seg">${renderToolStep(event, details, ids[event.index], context)}</div>`);
     }
+    // 老消息没有交错轨迹时，也保留一行实时阶段状态，避免紧凑模式只剩空白。
     if (!rows.length && msg.status === 'streaming') {
       const phaseSummary=thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index},view,true);
       if(mode==='hidden'&&!userOpened){
@@ -11772,6 +12061,7 @@
     if(mode==='hidden'&&hasThinking&&!userOpened&&!hasPhaseTrigger){
       rows.unshift(`<button type="button" class="worklog-hidden-think-toggle" data-open-trace-key="${escapeHtml(traceKey)}" aria-label="查看思考过程">查看思考过程 ›</button>`);
     }
+    // 隐藏模式保留空feed，手动展开再收起时才能原地补回入口。
     if (!rows.length) return mode==='hidden'?'<div class="worklog-compact-feed" data-worklog-compact="1"></div>':'';
     return `<div class="worklog-compact-feed" data-worklog-compact="1">${rows.join('')}</div>`;
   }
@@ -11787,12 +12077,16 @@
     return false;
   }
   function shouldReadDeferredTrace(msg, index, view = mainMessageView) {
+    // 每条历史消息最多预取一次；显式展开不受末尾三条限制，避免加载态卡死。
     if(typeof view.readTrace!=='function'||msg._traceReadRequested)return false;
     const explicit=hasExplicitOpenTrace(msg,view),expanded=getThinkingDisplayMode()==='expanded';
     return Boolean((msg.trace_deferred&&((expanded&&index>=view.messages.length-3)||explicit))||
       (msg._traceNeedsFullUpgrade&&(expanded||explicit)));
   }
+
+  // 无时间戳的旧插话以首次观测位置为锚，后续轨迹自然出现在气泡下方。
   const steerTraceAnchors = new Map();
+  // 子代理按启动时刻原位切入思考流，无时间戳的流式记录使用首次观测位置锚点。
   const subagentTraceAnchors = new Map();
   function subagentTimestamp(run, msg) {
     if (Number.isFinite(run?.ts_ms)) return Math.max(0, run.ts_ms);
@@ -11847,6 +12141,7 @@
         if(!steerTraceAnchors.has(anchorKey))steerTraceAnchors.set(anchorKey,traceItems.length);
         at(Math.min(traceItems.length,steerTraceAnchors.get(anchorKey)),inst);
       }else{
+        // 已完成的老消息没有可靠时刻，放在首个思考项之后、最终正文之前。
         const firstThinking=traceItems.findIndex(item=>item.kind==='thinking');
         at(firstThinking<0?traceItems.length:firstThinking+1,inst);
       }
@@ -11857,6 +12152,7 @@
       const rootById = new Map(roots.map(r => [String(r.id), r]));
       const toolsById = new Map(tools.filter(tool=>tool.id!=null).map(tool=>[String(tool.id),tool]));
       const claimed = new Set(); const toolToRuns = new Map();
+      // 先按工具输出里的会话编号精确认领，支持单工具一对多与多工具并行。
       for(const tool of tools){
         if(tool.id==null)continue;
         const key=String(tool.id), ids=[[tool.run_id]];
@@ -11874,6 +12170,7 @@
         }
         if(runs.length)toolToRuns.set(key,runs);
       }
+      // 再用任务文本配对剩余记录，避免骨架或精简输出丢失会话编号时漏掉卡片。
       toolRunIds(tools, roots.filter(r => !claimed.has(String(r.id)))).forEach((id,ti)=>{
         const tool=tools[ti],run=rootById.get(String(id));
         if(tool?.id==null||!run||claimed.has(String(run.id)))return;
@@ -11882,6 +12179,7 @@
         toolToRuns.get(key).push(run);claimed.add(String(run.id));
       });
       const isSubTraceTool=idx=>traceItems[idx]?.kind === 'tool' && (Boolean(toolToRuns.get(String(traceItems[idx].tool_id))?.length) || Boolean(toolsById.get(String(traceItems[idx].tool_id)) && isSubagentTool(toolsById.get(String(traceItems[idx].tool_id)))));
+      // 同一次思考末尾连续发出的并行派单工具归并到同一时间线位置，避免空碎片卡片。
       const advanceContiguousSubTools=pos=>{
         while(pos<traceItems.length && isSubTraceTool(pos))pos++;
         return pos;
@@ -11899,6 +12197,7 @@
           let idx=traceItems.findIndex(item=>Number.isFinite(item.ts_ms)&&item.ts_ms>ts);
           if(idx<0)idx=traceItems.length;
           const runEnd=subagentEndTimestamp(run,msg,ts) ?? ts;
+          // 骨架可能省略工具事件；同一批并行派单时间略晚于首个启动时刻时继续归并。
           while(idx<traceItems.length && traceItems[idx].kind==='tool' && (isSubTraceTool(idx) || (!tools.length && Number.isFinite(traceItems[idx].ts_ms) && traceItems[idx].ts_ms<=Math.max(ts+15000,runEnd))))idx++;
           idx=advanceContiguousSubTools(idx);
           atSubagent(idx,[run]);
@@ -11907,10 +12206,12 @@
           if(!subagentTraceAnchors.has(anchorKey))subagentTraceAnchors.set(anchorKey,traceItems.length);
           atSubagent(Math.min(traceItems.length,subagentTraceAnchors.get(anchorKey)),[run]);
         }else{
+          // 已完成的无时间戳老记录只能安全放在最终正文之前。
           atSubagent(traceItems.length,[run]);
         }
         claimed.add(String(run.id));
       }
+      // 同批卡片稳定遵循全消息顶层子代理的原始顺序，并去除工具重叠认领。
       for(const [pos,runs] of subagentBoundaries){
         const unique=[...new Map(runs.map(run=>[String(run.id),run])).values()];
         unique.sort((a,b)=>rootOrder.get(String(a.id))-rootOrder.get(String(b.id)));
@@ -11931,6 +12232,7 @@
         segments.push(current);
         current={type:'worklog',items:[],inlineSubagentBatches:[],segIndex:segments.filter(seg=>seg.type==='worklog').length};
       }
+      // 即使 steer 前没有思考项，后段仍须继承该插话的有效时刻作为起点。
       if(closedBySteer)currentStartMs=steerMs;
     };
     if(traceItems.length){
@@ -11940,6 +12242,7 @@
           current.inlineSubagentBatches.push({offset:current.items.length, runs:batchRuns});
         }
         for(const inst of boundaries.get(index)||[]){
+          // 同一条 steer 的轨迹时间戳优先于创建时间，确保前后段边界严格一致。
           const traceMs=Number.isFinite(traceItems[index]?.ts_ms)?Math.max(0,traceItems[index].ts_ms):null;
           seal(traceMs??instructionTimestamp(inst,msg));
           segments.push({type:'steer',inst});
@@ -11983,6 +12286,7 @@
     if(!feed)return;
     const triggers=[...feed.querySelectorAll('[data-open-trace-key]')].filter(button=>button.getAttribute?.('data-open-trace-key')===tkey);
     for(const trigger of triggers)trigger.hidden=Boolean(opening);
+    // 手动展开后的整卡渲染不生成入口；收起时须在原地补回，不能等下一帧。
     if(!opening&&!triggers.length&&typeof document?.createElement==='function'){
       const button=document.createElement('button');
       button.type='button';button.className='worklog-hidden-think-toggle';
@@ -11998,15 +12302,18 @@
     }
     syncHiddenThinkingTriggers(det,msg,index,tkey,opening);
     if(!opening)flattenStreamTokens(det);
+    // Node 轻量沙箱没有真实子树能力，保留 updateCard 回退，避免把占位元素误判为浏览器 DOM。
     if(typeof det?.querySelector!=='function'||(!Array.isArray(det.childNodes)&&typeof det.childNodes?.length!=='number')||
       (!det.replaceChildren&&!det.insertAdjacentHTML))return false;
     const summary=det.querySelector(':scope > summary');
     if(!summary)return false;
+    // 独立步骤与子代理批次的子树始终保留，点击只同步开关，不重绘整卡。
     if(det.classList?.contains('codex-steps-worklog')||det.classList?.contains('codex-subagent-group')){
       det.open=opening;
       if(opening){det.setAttribute?.('open','');animateTracePanel(det);}else det.removeAttribute?.('open');
       return true;
     }
+    // 收起只翻开关，完整保留已渲染子树，二次展开不再计算任何 Markdown。
     if(!opening){det.open=false;det.removeAttribute?.('open');return true;}
     const match=/:think(?:_(\d+))?$/.exec(tkey);
     if(!det.classList?.contains('codex-worklog')||!match||!msg)return false;
@@ -12037,6 +12344,7 @@
     if(label)syncThinkingSummaryText(label,thinkingSummary(msg,sm,parsed,{...seg,msgIndex:index},view));
     const timer=summaryNode?.querySelector(':scope > .worklog-sum-timer');
     if(timer)syncThinkingSummaryTimer(timer,msg,sm,seg);
+    // 只替换正文子树，摘要及其计时槽始终保持原节点身份。
     for(const child of [...det.childNodes])if(child!==summaryNode)child.remove();
     det.append(template.content);
     det.open=true;det.setAttribute?.('open','');
@@ -12051,6 +12359,7 @@
     return (attachments||[]).map(file => {
       const name = String(file.name || file.rel_path || '附件').split(/[\\/]/).pop() || '附件';
       const rawSrc = file.preview || (file.rel_path ? `/api/threads/${encodeURIComponent(view.threadId)}/uploads/${String(file.rel_path).split('/').map(encodeURIComponent).join('/')}` : '');
+      // 优先复用上传模块的 File 判定；历史/只读附件再按 MIME、扩展名等元数据兜底。
       const isVideo = (typeof isVideoAttachment === 'function' && isVideoAttachment(file)) || isMessageVideoAttachment(file);
       if (isVideo && rawSrc) {
         const size = Number(file.size);
@@ -12059,6 +12368,7 @@
         const safeName = escapeHtml(name), safeSrc = escapeHtml(rawSrc);
         return `<div class="attach-video-card"><video class="attach-video-player" controls playsinline preload="metadata" src="${safeSrc}" aria-label="视频附件：${safeName}"></video><div class="attach-video-meta"><svg class="attach-video-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="m10 9 5 3-5 3Z"></path></svg><span class="attach-video-name" title="${safeName}">${safeName}</span>${sizeText}<a class="attach-video-download" href="${safeSrc}" download="${safeName}" title="下载 ${safeName}" aria-label="下载 ${safeName}">下载</a></div></div>`;
       }
+      // 上传附件缩略图默认 480 宽，按钮上保留高清与原图地址供灯箱升清；data: 预览图保持原样。
       const thumbSrc = file.preview ? rawSrc : (typeof withImageWidth === 'function' ? withImageWidth(rawSrc, 480) : rawSrc);
       const hdSrc = file.preview ? '' : (typeof withImageWidth === 'function' ? withImageWidth(rawSrc, 1600) : '');
       const extra = (!file.preview && thumbSrc !== rawSrc) ? ` data-full-src="${escapeHtml(rawSrc)}" data-hd-src="${escapeHtml(hdSrc)}"` : '';
@@ -12121,6 +12431,7 @@
       get traceScope(){return Object.hasOwn(opts,'traceScope')?messageViewOption(opts.traceScope):`${this.sessionId||this.threadId}`;},
       get cacheScope(){return Object.hasOwn(opts,'cacheScope')?messageViewOption(opts.cacheScope):(this.traceScope||'');},
       cards:opts.cards||new Map(),
+      // 单一脏消息集合 + 单一帧句柄：同一 view 的流式增量不再各自 setTimeout。
       pendingTurns:opts.pendingTurns||new Map(),
       streamFrame:0,
       streamFrameUsesRaf:false,
@@ -12153,6 +12464,7 @@
     capabilities:{fork:true,regen:true,edit:true,approve:true,resume:true,quote:true,copy:true,learn:true,recover:true,bypassLock:true,stop:true,switchAccount:true,auth:true,usage:true,model:true,locateQuestions:true},
   });
   let follow = true;
+  // 侧边分支小抽屉仍使用旧回执入口；主对话插话继续使用 thinkingFlow 内的原位气泡。
   function renderReceipts(msg, recoverable = true, view = mainMessageView) {
     return (msg.instructions||[]).map(i=>`<div class="turn-input-receipt"><strong>${({waiting:'等待接收',accepted:'已追加到当前轮',failed:'发送失败'})[i.status]}</strong> · ${escapeHtml(i.text)} ${escapeHtml((i.attachments||[]).map(a=>a.name).join('、'))}${i.error?' · '+escapeHtml(i.error):''}${i.status==='failed'&&recoverable&&view.capabilities.recover?` <button class="soft-btn" type="button" data-recover-input="${escapeHtml(i.id)}" data-turn="${Number(msg.id)}">取回文本</button>`:''}</div>`).join('');
   }
@@ -12172,6 +12484,7 @@
     const events=msg.tool_events||[], roots=msg.subagent_runs?.filter(run=>!run.parent_run_id);
     const ids=toolRunIds(events.length?events:steps,roots);
     const children=(steps.length?steps:events).flatMap((step,index)=>{
+      // 遥测只保留末尾几步，按工具编号取完整列表的配对结果。
       const eventIndex=step.id && events[index]?.id!==step.id?events.findIndex(event=>event.id===step.id):
         Number.isInteger(step.index)?step.index-1:index;
       const event=events[eventIndex];
@@ -12195,6 +12508,7 @@
     const start=positive(msg.created_at);
     return positive(msg.done_at)||(start?start+positive(msg.duration_ms)/1000:0);
   }
+  // 右侧轮次导航条仅长对话展示：少于该条数（约 3 轮）时完全隐藏，避免短对话被悬浮条推歪
   const MSG_NAV_MIN_MESSAGES=6;
   const msgNavState={bound:false,scope:null,rows:[],filter:'all',query:'',current:-1,dirty:false,layoutDirty:true,cachedTop:0,frame:0,lock:null};
   function scheduleMsgNav(dirty=false, relayout=false){
@@ -12212,11 +12526,13 @@
     msgNavState.cachedTop=top;
     return top;
   }
+  // 仅在布局脏标记（resize / ResizeObserver / 初始显示）时测量与回写，消除滚屏每帧 Forced Synchronous Layout。
   function navLayout(force=false){
     if(!force && !msgNavState.layoutDirty)return;
     msgNavState.layoutDirty=false;
     const root=$('msgNav'),stageEl=$('mainStage'),sc=$('chatScroll'),header=document.querySelector('.floating-header'),composer=document.querySelector('.composer-stage');
     if(!root||!stageEl||!sc||!composer)return;
+    // 读阶段：集中读取几何尺寸，避免读写交错
     const stage=stageEl.getBoundingClientRect();
     const scTop=sc.getBoundingClientRect().top;
     const headBottom=header?header.getBoundingClientRect().bottom:0;
@@ -12224,6 +12540,7 @@
     const top=Math.max(scTop,headBottom)+10;
     const bottom=Math.min(stage.bottom,composerTop)-8;
     msgNavState.cachedTop=top;
+    // 写阶段：统一应用样式
     root.style.top=`${(top+bottom)/2-stage.top}px`;
     root.style.setProperty('--nav-room',`${Math.max(0,bottom-top)}px`);
     root.style.visibility=bottom-top<96?'hidden':'';
@@ -12249,6 +12566,7 @@
   function navSelection(pos){
     const nav=msgNavState,root=$('msgNav');nav.current=pos;
     const track=$('msgNavTrack'),list=$('msgNavList'),panelHidden=$('msgNavPanel').hidden;
+    // 读阶段：先计算需要滚动对齐的偏移量，避免在写入 DOM 属性后再触发同步重排
     const scrollAdjust=[];
     for(const container of [track,list]){
       if(container===list&&panelHidden)continue;
@@ -12260,6 +12578,7 @@
       else if(item.top<box.top)delta=item.top-box.top;
       if(delta)scrollAdjust.push([container,delta]);
     }
+    // 写阶段：集中批量写入属性与滚动偏移
     if(track._focus!==pos||track._length!==track.children.length){
       for(const near of track._near||[])delete near.dataset.near;
       track._near=[];track._focus=pos;track._length=track.children.length;
@@ -12284,6 +12603,7 @@
     const scope=JSON.stringify([state.activeThreadId,state.activePcSessionId]);
     const tooShort=state.messages.length<MSG_NAV_MIN_MESSAGES;
     if(nav.scope!==scope||!state.messages.length||tooShort){nav.scope=scope;nav.filter='all';nav.query=$('msgNavSearch').value='';panel.hidden=true;nav.lock=null;nav.dirty=true;nav.layoutDirty=true;}
+    // 隐藏与否只看会话总消息数；「仅看我」或搜索过滤导致行数变少不影响导航条显示
     const shouldHide=tooShort;
     if(root.hidden!==shouldHide){root.hidden=shouldHide;if(!shouldHide)nav.layoutDirty=true;}
     if(shouldHide){nav.rows=[];nav.current=-1;navPreview(null);}
@@ -12309,6 +12629,7 @@
     }
     const olderHidden=$('olderMessages').hidden;
     if($('msgNavOlder').hidden!==olderHidden)$('msgNavOlder').hidden=olderHidden;
+    // 读阶段：若需更新轨道位置先同步一次几何缓存，随后连续完成滚动定位测量
     if(nav.layoutDirty)navLayout(true);
     const rows=nav.rows,top=navTop();let pos=rows.length?0:-1;
     if(nav.lock!==null){const picked=rows.findIndex(row=>row.id===nav.lock);if(picked>=0){navSelection(picked);return;}nav.lock=null;}
@@ -12324,6 +12645,7 @@
     if(highlight){node.classList.remove('is-nav-target');void node.offsetWidth;node.classList.add('is-nav-target');clearTimeout(node._navPulse);node._navPulse=setTimeout(()=>node.classList.remove('is-nav-target'),1350);}
   }
   function navClock(ts){const full=fmtFullTime(ts);return full.slice(full.slice(0,10)===fmtFullTime(Date.now()/1000).slice(0,10)?11:5);}
+  // 推导流式消息最近一次真实进展的毫秒时间戳，兼容实时推送与刷新重入两种场景。
   function messageLastProgressAt(msg, sm) {
     const now = Date.now();
     let best = positive(msg?._lastProgressAt);
@@ -12420,11 +12742,13 @@
     const hasBody = Boolean(String(body || '').trim());
     const bodyGrowAt = positive(msg._lastBodyGrowAt);
     const bodyJustGrew = hasBody && (bodyGrowAt > 0 ? (now - bodyGrowAt < 8000) : (!events.length && !segmentTraceItems(sm).length && (lastProgressAt > 0 ? now - lastProgressAt < 8000 : true)));
+    // 静默残留双保险：后端 silence_watchdog 警示，或正文已输出且前端自计 idle 达 3 分钟（复用 1s 心跳实时条路径，不新增定时器）。
     const sw = msg.stage_metrics?.silence_watchdog ?? sm?.silence_watchdog;
     const swState = String(sw?.state || '');
     const idleMs = lastProgressAt > 0 ? Math.max(0, now - lastProgressAt) : 0;
     const serverIdleMs = sw?.idle_sec ? Number(sw.idle_sec) * 1000 : 0;
     const lastSilenceTool = events.at(-1)?.tool;
+    // schedule 定时等待豁免：最新工具为 schedule 类且正在等待或刚触发定时休眠，不算残留。
     const scheduleWaiting = Boolean(lastSilenceTool && /schedule/i.test(toolName(lastSilenceTool)) && (lastSilenceTool.status === 'running' || /wait|sleep|timer|等待|休眠|定时/i.test(`${toolText(lastSilenceTool.detail)} ${toolResult(lastSilenceTool.output)}`)));
     const silenceFront = hasBody && !bodyJustGrew && !scheduleWaiting && idleMs >= 180000;
     if (!scheduleWaiting && (swState === 'warning' || silenceFront)) {
@@ -12523,6 +12847,8 @@
     };
   }
   function liveStatusSignature(model) {
+    // silence 分钟数变化体现在 label；showStopAction 变化（如进入 PC 会话）也必须实时刷新 DOM。
+    // 首字等待秒数由 1s 心跳原位刷新，不进入签名避免每次事件跨秒都触发整槽 morph。
     const label = model?.thinkingWait
       ? String(model.label || '').replace(/^思考中，已 \d+ 秒/, '思考中，已 … 秒')
       : model?.label;
@@ -12531,6 +12857,7 @@
   function renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ, view = mainMessageView) {
     if (msg.status !== 'streaming') return '';
     const awaiting = isMessageAwaitingInput(msg, index, view);
+    // 无正文无思考且非待回答时沿用既有 pulse-wait 容器；等锁保留静态队列提示，其余统一展示「思考中，已 xx 秒」。
     if (!body && !thinkingFlow && !awaiting) {
       if (rawLockQ?.waiting) {
         return `<div class="pulse-wait"><i class="pulse-orb is-queued"></i>${engine} ${waitLabel} · <time>${elapsed}</time></div>`;
@@ -12541,6 +12868,7 @@
         return `<div class="pulse-wait" role="status" aria-live="polite" data-thinking-wait="1"><i class="pulse-orb"></i><span class="pulse-wait-label">${formatThinkingWaitingHtml(waitingElapsed)}</span></div>`;
       }
     }
+    // 卡片顶部已有醒目的等锁横条与「立即开始」按钮，底部不再重复渲染等锁条，避免超窄屏挤占。
     if (rawLockQ?.waiting) return '';
     const model = computeLiveStatusModel(msg, sm, parsed, body, index, view);
     const now = Date.now();
@@ -12549,6 +12877,7 @@
     const idleSec = model.showIdle && model.lastProgressAt > 0 ? Math.max(0, Math.floor((now - model.lastProgressAt) / 1000)) : 0;
     const threshold = model.idleThresholdSec || 10;
     const idleText = idleSec >= threshold ? `距上次进展 ${fmtZhDuration(idleSec * 1000, { integerUnderMin: true })}` : '';
+    // 静默残留告警附带快捷「结束本轮」按钮，复用既有 stopActiveRun 委托。
     const stopBtn = model.showStopAction ? `<button type="button" class="turn-live-stop-btn" data-stop-silence="1">结束本轮</button>` : '';
     return `<div class="turn-live-bar is-${escapeHtml(model.tone)}" role="status" aria-live="polite" data-live-status-bar="1" data-live-tone="${escapeHtml(model.tone)}" data-live-started="${model.startedAtMs || ''}" data-live-progress="${model.lastProgressAt || ''}" data-live-show-idle="${model.showIdle ? '1' : '0'}" data-live-idle-threshold="${threshold}"${model.thinkingWait ? ' data-live-thinking-wait="1"' : ''}><i class="turn-live-dot" aria-hidden="true"></i><span class="turn-live-label" title="${escapeHtml(model.label)}">${escapeHtml(model.label)}</span><span class="turn-live-meta mono"><span class="turn-live-elapsed" data-live-bar-elapsed="1">已用 ${escapeHtml(elapsedZh)}</span><span class="turn-live-idle" data-live-bar-idle="1"${idleText ? '' : ' hidden'}>${idleText ? escapeHtml(idleText) : ''}</span></span>${stopBtn}</div>`;
   }
@@ -12566,6 +12895,8 @@
     tpl.innerHTML = `<div class="turn-live-slot" data-live-status-slot="1">${nextHtml}</div>`;
     if (tpl.content.firstElementChild) morph(slot, tpl.content.firstElementChild);
   }
+  // 看板/分支侧栏共享的流式投影：只组合纯解析与正文状态，不读写 DOM、不拉取详情。
+  // 调用方须传 index（消息在列表中的下标）与 thread（当前会话快照）；缺省 index=0、thread=null。
   function projectStreamMessage(msg, opts = {}, view = mainMessageView) {
     const source = msg && typeof msg === 'object' ? msg : {};
     const options = opts || {};
@@ -12588,6 +12919,7 @@
     };
   }
   if (typeof window !== 'undefined') window.TailAIStreamProjection = Object.freeze({projectStreamMessage});
+
   function headTelemetryParts(msg, sm, view, hasUsage, elapsed, live) {
     const exitRow = view.exits.find(exit => exit.id === msg.exit_id);
     const exitLabel = exitRow ? (typeof exitDisplayShortName === 'function' ? exitDisplayShortName(exitRow) : exitRow.short_name) : '';
@@ -12604,7 +12936,7 @@
     const key = escapeHtml(msg.id), engine = escapeHtml(cleanEngineTitle(msg.engine));
     const cloud = !view.sessionId && !String(msg.id).startsWith('tmp');
     const action = (attr, label) => view.capabilities[{'copy-msg':'copy','quote-msg':'quote',regen:'regen',edit:'edit'}[attr]]
-      ? `<button class="turn-act-btn" data-${attr}="${index}">${label.startsWith('↻')?'':ICONS[{'copy-msg':'copy','quote-msg':'quote',regen:'retry',edit:'edit'}[attr]]}<span>${label}</span></button>` : '';
+      ? `<button class="turn-act-btn" data-${attr}="${index}">${ICONS[{'copy-msg':'copy','quote-msg':'quote',regen:'retry',edit:'edit'}[attr]]}<span>${label}</span></button>` : '';
     const forkIcon = '<svg class="turn-act-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="6.5" r="1.5"/><path d="M4.5 5v6M4.5 9c0-1.9 2.1-2.5 5.5-2.5"/></svg>';
     const fork = cloud && view.capabilities.fork && Number.isInteger(msg.id) && view.thread && 'parent_thread_id' in view.thread && msg.status!=='streaming'
       ? `<button class="turn-act-btn" data-fork="${key}">${forkIcon}<span>从这里开侧边对话</span></button>` : '';
@@ -12624,11 +12956,13 @@
       const compactSummary = id === 'tools' ? completedTraceTurnSummary(msg, sm, extractInlineThink(msg.content, msg.thinking), {}, view) : '';
       return `<details class="trace-item ${cls}${compactSummary ? ' is-compact-trace' : ''}" data-trace-key="${escapeHtml(traceKey)}" ${open?'open':''}><summary><span class="trace-caret" aria-hidden="true">▸</span>${compactSummary || summary}</summary>${content}</details>`;
     };
+    // 等锁状态优先读原始指标，避免阶段统计加工时丢失释放等待信息。
     const rawLockQ = msg.stage_metrics?.lock_queue ?? sm.lock_queue;
     const displayMode=getThinkingDisplayMode(), traceItems=segmentTraceItems(sm);
     const thinkingChars=msg.trace_deferred?msg.thinking_chars||parsed.thinking.length:parsed.thinking.length;
     const {plan,events}=splitTraceTools(tools);
     const hasThinking=Boolean(thinkingChars||traceItems.length||(msg.status==='streaming' && (events.length||bodyState.provisionalBody)));
+    // 译文工具栏与轨迹正文放在展开体内，避免与折叠点击互相干扰。
     const thinkKey=thinkTranslationKey(msg,view),trans=state.thinkTranslations.get(thinkKey);
     const context=thinkingContext||buildThinkingViewContext(msg,sm,hasThinking?parsed:{...parsed,thinking:''},index,view,bodyState);
     const segments=context.segments;
@@ -12642,18 +12976,22 @@
       const viewState=context.states.get(seg.segIndex);
       const open=viewState.open;
       const deferredHtml='<div role="status">正在读取明细…</div>';
+      // 收起时不生成内部重 DOM；历史明细尚未拉回时只保留轻量加载态，待回答卡片仍先原位渲染。
       const bodyHtml = !open ? "" : (msg.trace_deferred ? (segPending ? deferredHtml+renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index, view) : deferredHtml) : renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index, view));
       const userOpened=view.traceOpenOverrides.get(traceKey)===true;
       const turnSummary = completedTraceTurnSummary(msg, sm, parsed, {...seg,msgIndex:index}, view);
       const summaryHtml=turnSummary||renderThinkingSummarySlot(msg,sm,parsed,seg,index,view);
       const html=`<details class="trace-item is-thinking is-worklog codex-worklog${segmentTraceItems(sm).length ? ' has-trace-stream' : ''}${userOpened?' is-user-opened':''}${segPending?' is-awaiting-question':''}${turnSummary?' is-compact-trace':''}" data-trace-key="${escapeHtml(traceKey)}"${open?' open':''}><summary>${summaryHtml}<span class="trace-caret" aria-hidden="true">›</span></summary>${bodyHtml}</details>`;
       let compact=['compact','hidden'].includes(displayMode)?renderThinkingCompactFeed(msg,sm,details,seg,index,view):'';
+      // 子代理运行或待回答期间保留紧凑 feed 节点并仅隐藏，条件解除后可原地复用既有胶囊与卡片。
       if(compact&&(segPending||hasRunningSubagent(msg)))compact=compact.replace('<div class="worklog-compact-feed"','<div class="worklog-compact-feed" hidden');
       return html+compact;
     }).join('')+stepsWorklog);
     const stepsCard='';
     const toolCount=msg.trace_deferred?msg.tool_count:events.length;
+    // 提问工具已在思考框内以卡片归档，普通工具在无轨迹老消息中仍由 timeline 渲染。
     const timelineEvents=events.filter(event=>!isQuestionToolEvent(event.tool));
+    // 轨迹内已内联工具时不再重复渲染 timeline，计划与阶段估算仍保留在底部报告。
     const timeline=!traceItems.length && timelineEvents.length ? details('tools','timeline',`已调用 ${timelineEvents.length} 步工具${timelineEvents.some(({tool})=>tool.status==='running')?' · 执行中':''}`,()=>{
       const ids=toolRunIds(tools,roots);
       return timelineEvents.map(event=>renderToolStep(event,details,ids[event.index],{msg,scope,roots,runs:msg.subagent_runs,view})).join('');
@@ -12663,6 +13001,7 @@
     const stages=hasUsage?details('stages','is-stages',`<svg class="trace-item-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>阶段估算`,()=>stageDetail(sm,msg)):'';
     const elapsed=fmtDuration(msg.created_at?Date.now()-msg.created_at*1000:msg.duration_ms);
     const info=headTelemetryParts(msg,sm,view,hasUsage,elapsed,msg.status==='streaming');
+    // 首字前统一展示「思考中，已 xx 秒」，等锁场景保留静态队列提示。
     const waitLabel = rawLockQ?.waiting ? '已暂停等锁（零词元消耗）' : formatThinkingWaitingText(thinkingWaitingElapsedMs(msg, sm));
     const live=msg.status==='streaming';
     const doneAt=messageDoneAt(msg, index===view.messages.length-1?view.thread:null);
@@ -12673,13 +13012,16 @@
     if(toolCount)summary.push(`工具 ${toolCount} 次`);
     if(!live && msg.duration_ms>0)summary.push(`总耗时 ${fmtZhDuration(msg.duration_ms)}`);
     const execution=hasUsage||positive(msg.duration_ms)>0||toolCount>0?details('timeline_exec','is-exec-timeline',`<svg class="trace-item-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>执行时间线`,()=>renderTurnTimeline(sm,msg)):'';
+    // 流式期间只保留必要的工具降级层，阶段估算与执行时间线完成后收入底部报告。
     const trace=`<div class="trace-block ${timeline||stepsCard?'':'is-only-thinking'}">${live?(traceItems.length?'':stepsCard+timeline):`${stepsCard}${timeline}${stages}${execution}`}</div>`;
     const hasWorklog = segments.some(seg => seg.type === 'worklog');
     const folded=msg.status==='done' && Boolean(stages||hasWorklog||timeline||stepsCard||execution);
+    // 自动切号提示条：优先读原始 stage_metrics，避免裁剪后的阶段指标丢失切号记录
     const rawSwitches=msg.stage_metrics?.account_switches??sm.account_switches;
     const switches=Array.isArray(rawSwitches)?rawSwitches:[];
     const lastSw=switches[switches.length-1];
     const switchBanner=switches.length?`<div class="account-switch-divider" data-account-switch-banner="1"><span>${lastSw.trigger==='expiring_credits'?`⇄ 优先消耗即将到期积分，已由「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:lastSw.trigger==='agy_verification_required'?`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」触发二次核验拦截，已自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`:`⇄ 原账号「${escapeHtml(lastSw.from_label||lastSw.from_account||'原账号')}」额度已用完，已自动切至「${escapeHtml(lastSw.to_label||lastSw.to_account||'备用账号')}」按原模型继续`}${switches.length>1?`（共切换 ${switches.length} 次）`:''}</span></div>`:'';
+    // 引擎压档/调整思考深度提示：底层实际生效深度与请求不一致时给出轻提示，避免静默降级不可见。
     const rawEffAdj=msg.stage_metrics?.effort_adjustment??sm.effort_adjustment;
     const effortAdjustBanner=(rawEffAdj && rawEffAdj.requested && rawEffAdj.effective && rawEffAdj.requested!==rawEffAdj.effective)
       ? `<div class="account-switch-divider is-effort-adjust" data-effort-adjust-banner="1"><span>思考深度已由引擎调整：${escapeHtml(effortLabelText(rawEffAdj.requested))} → ${escapeHtml(effortLabelText(rawEffAdj.effective))}</span></div>`
@@ -12695,10 +13037,12 @@
     const liveStatusHtml = renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ, view);
     const renderedProse = proseHtml ?? renderMarkdown(body,msg.id);
     const emptyBody = !String(body || '').trim() && (proseHtml === undefined || String(proseHtml || '') === '');
-    const html=`<article class="turn-assistant" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">↻ 接着继续</button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','↻ 重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
+    const html=`<article class="turn-assistant" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">${ICONS.retry}<span>接着继续</span></button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
+    // 完成且思考块处于展开态时自动翻译；请求内部按译文缓存与中文占比去重。
     if (shouldAutoTranslateOpen(msg, scope, view, context)) maybeAutoTranslateThink(msg,view);
     return html;
   }
+
   const traceRequests=new Map();
   async function readTrace(msg,view=mainMessageView){
     const path=view===mainMessageView?historyPath():view.tracePath;
@@ -12715,14 +13059,17 @@
       Object.assign(msg,{thinking:data.thinking,tool_events:data.tool_events,stage_metrics,trace_deferred:false,_traceNeedsFullUpgrade:false});
       if(data.subagent_runs)msg.subagent_runs=data.subagent_runs;
       stageCache.delete(msg);
+      // 明细拉回后，仅展开中的已完成思考块自动补译，缓存不会重复请求。
       if (shouldAutoTranslateOpen(msg, `${view.traceScope}_${msg.id}`,view)) maybeAutoTranslateThink(msg,view);
     }catch(error){if(path===view.tracePath && view.messages.includes(msg)){
       showToast(error.message);
       const scope=`${view.traceScope}_${msg.id}:`;
+      // 失败回退须覆盖所有思考分段，否则 :think_1 等显式展开态会继续显示永久加载态。
       for(const key of Array.from(view.traceOpenOverrides.keys()))if(key.startsWith(scope)&&/^(think(?:_\d+)?|tools|stages|report|timeline_exec)$/.test(key.slice(scope.length)))setBoundedMap(view.traceOpenOverrides,key,false,300);
     }}
     const index=view.messages.indexOf(msg),card=view.cards.get(msg.id);
     if(path===view.tracePath && index>=0 && card){card.sig=null;updateCard(msg,index,null,view);
+      // 轨迹延迟加载补齐真实工具后，若当前提问仍归属该消息且尚未定位成功，则补跑一次自动定位。
       const pending=activeThreadForInlineQuestions(view)?.pending_question;
       if(pending && inlinePendingQuestionForMessage(msg,index,view))scheduleAutoLocatePendingQuestion(view.threadId,pending,view);
     }
@@ -12734,6 +13081,7 @@
     const now = typeof readingNow === 'function' ? readingNow() : (typeof performance !== 'undefined' ? performance.now() : Date.now());
     inlineQuestionInteractionUntil = Math.max(inlineQuestionInteractionUntil, now + ms);
     if (typeof markChatScrollIntent === 'function') markChatScrollIntent(900);
+    // 交互期间暂停自动贴底跟随，避免流式重排或留白收缩把提问卡片拽离视口。
     if (follow) {
       follow = false;
       if (typeof syncBackBottomButton === 'function') syncBackBottomButton(typeof $ === 'function' ? $('chatScroll') : null);
@@ -12751,9 +13099,11 @@
       if (!card) return;
       noteInlineQuestionInteraction(1200);
     };
+    // 捕获阶段先同步滚动意图，确保后续卡片重绘或焦点切换不会触发意外跳滚。
     for (const type of ['pointerdown', 'click', 'focusin', 'input']) document.addEventListener(type, onInteract, true);
   }
   if (typeof document !== 'undefined') bindInlineQuestionInteractionGuards();
+  // 复合键区分同一消息中的多个提问，避免自动定位机会被彼此抢占。
   function inlinePendingAutoLocateKey(threadId, pending) {
     const firstQuestion = Array.isArray(pending?.questions) ? pending.questions[0] : null;
     const text = String(firstQuestion?.question || firstQuestion?.title || firstQuestion?.prompt || firstQuestion?.label || pending?.question || '').replace(/\s+/g, ' ').trim().slice(0, 48);
@@ -12766,6 +13116,7 @@
     const target = String(questionId ?? '');
     for (const card of root.querySelectorAll('.inline-question-card.is-pending')) {
       if (String(card?.dataset?.inlineQuestionId ?? card?.getAttribute?.('data-inline-question-id') ?? '') !== target) continue;
+      // 同一提问标识重复时仍要求卡片位于真实归属消息内，避免误定位旧轮次。
       if (ownerMessageId != null && card.closest) {
         const owner = card.closest('[data-msg-id]');
         if (owner && String(owner.getAttribute?.('data-msg-id') ?? owner.dataset?.msgId ?? '') !== String(ownerMessageId)) continue;
@@ -12790,6 +13141,7 @@
     const scroller = mainView ? (typeof $ === 'function' ? $('chatScroll') : null) : view.scroller;
     if (mainView) {
       const now = typeof readingNow === 'function' ? readingNow() : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      // 定位窗口内保持阅读锚点，避免流式重绘把提问卡片拽离视口。
       inlineQuestionInteractionUntil = Math.max(inlineQuestionInteractionUntil, now + (instant ? 300 : 900));
     }
     let targetTop = scroller?.scrollTop || 0;
@@ -12811,15 +13163,19 @@
           const maxScrollTop = typeof effectiveChatMaxScrollTop === 'function'
             ? effectiveChatMaxScrollTop(scroller)
             : Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+          // 真实内容可滚动上限用于兜底定位，禁止把提问卡片滚出内容边界。
           const clampedTop = Math.max(0, Math.min(targetTop, maxScrollTop));
           if (usedRectScroll) scroller.scrollTo({ top: clampedTop, behavior: instant ? 'auto' : 'smooth' });
+          // 只有真实 smooth 动画需要保护；同步落位立即交还用户滚动控制权。
           if (!instant) programmaticScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 480;
           else programmaticScrollUntil = 0;
+          // 用真实内容底边间隙判断 nearBottom，避免把远离底部的提问卡片误判为跟随态。
           const baseGap = typeof effectiveChatContentBottomGap === 'function'
             ? effectiveChatContentBottomGap(scroller)
             : (scroller.scrollHeight - (Number(scroller.scrollTop) || 0) - scroller.clientHeight);
           const contentGap = baseGap + ((Number(scroller.scrollTop) || 0) - clampedTop);
           const nearBottom = contentGap >= -2 && contentGap < 90;
+          // 问题卡片在底部附近时保持流式跟随，否则交还用户滚动控制权。
           follow = nearBottom;
           if (typeof syncBackBottomButton === 'function') syncBackBottomButton(scroller);
           else {
@@ -12863,10 +13219,12 @@
     let attempts = Number(opts.attempts || 0);
     const done = success => { try { opts.onComplete?.(Boolean(success)); } catch (_) {} };
     const messages = view.messages || [];
+    // 显式标识未命中时立即退出，绝不展开旧消息思考框或改写其 traceOpenOverrides。
     const msgIndex = inlinePendingOwnerIndex(messages, pending);
     if (msgIndex < 0) { done(false); return false; }
     const msg = messages[msgIndex];
     if (msg.trace_deferred) {
+      // 工具明细未到齐时先等待轨迹，拿到真实归属工具后再查找并展开问题卡片。
       if (!msg._pendingTraceReadRequested) {
         msg._pendingTraceReadRequested = true;
         msg._traceReadRequested = true;
@@ -12927,11 +13285,13 @@
     done(success);
     return success;
   }
+  // 同一会话同一提问只自动定位滚动一次；仅真实卡片定位成功后才记账。
   function scheduleAutoLocatePendingQuestion(threadId, pending, view = mainMessageView) {
     if (!pending || !view.capabilities.locateQuestions) return;
     const key = inlinePendingAutoLocateKey(threadId ?? view.threadId, pending);
     if (autoLocatedInlineQuestions.has(key) || locatingInlineQuestions.has(key)) return;
     locatingInlineQuestions.add(key);
+    // 首屏护盾内发起的定位即使显影帧先退出护盾，也须保持无动画落位，避免与问题卡片抢滚动。
     const instant = Boolean(scrollPositioning);
     const attempt = () => {
       if (!inlinePendingStillActive(pending,view)) { locatingInlineQuestions.delete(key); return; }
@@ -12960,6 +13320,7 @@
       scheduleAutoLocatePendingQuestion(view.threadId, pending, view);
     }
   }
+  // 供底部定位胶囊调用：展开思考框并滚到内联提问卡片，聚焦首个可交互控件。
   function locateInlineQuestion(questionId, opts = {}, view = mainMessageView) {
     const thread = activeThreadForInlineQuestions(view);
     const pending = opts.pending || thread?.pending_question || null;
@@ -12970,6 +13331,7 @@
     }
     return locateInlinePendingQuestion(pending, { focus: opts.focus !== false, maxAttempts: 8, attempts: 0 }, view);
   }
+  // 本地回答成功后立即归档卡片并解除待回答强制展开；view 必须与 threadId 同属目标视图。
   function finalizeAnsweredQuestionUI(threadId, pending, action, payload, view = null) {
     if (!pending) return;
     const targetView = view && messageViews.has(view) ? view
@@ -12990,9 +13352,11 @@
     if (msg) {
       const resolution = resolveQuestionResolution(pending, {action, payload});
       applyQuestionResolutionToMessage(msg, pending, resolution);
+      // 线程态已清除时，消息上的旧 pending 字段不能再被内联卡片回退复用。
       msg.awaiting_input = false;
       msg.pending_question = null;
       msg.pending_question_count = 0;
+      // 提问归档后清除定位阶段写入的强制展开覆盖，让已答卡片随思考框按当前显示模式收起。
       const traceScope = `${targetView.traceScope}_${msg.id}`;
       for (const key of Array.from(targetView.traceOpenOverrides.keys())) {
         if (key === `${traceScope}:think` || key.startsWith(`${traceScope}:think_`)) targetView.traceOpenOverrides.delete(key);
@@ -13008,10 +13372,12 @@
   function selectionProtects(node) {
     const selection=typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
     if(!node || !selection?.rangeCount || selection.isCollapsed || !selection.getRangeAt(0).intersectsNode(node))return false;
+    // 仅主视图选区释放后触发主对话补渲，侧边视图不能污染主渲染调度。
     if(messageViewForNode(node)===mainMessageView)deferredSelection=true;
     return true;
   }
   const streamTokenTimers = new WeakMap();
+  // 解包单片并仅合并相邻纯文本，保留其余仍在播放的柔焦片。
   function unwrapStreamTokenSpan(span) {
     clearTimeout(streamTokenTimers.get(span));
     streamTokenTimers.delete(span);
@@ -13038,9 +13404,11 @@
       span.replaceWith(text);
       if (!selectionProtects(parent)) mergeStreamText(parent);
     };
+    // 单片动画结束立即回收；兜底定时器须覆盖错峰延迟与 300ms 动画时长。
     span.addEventListener?.('animationend', unwrap, { once: true });
     streamTokenTimers.set(span, setTimeout(unwrap, 480+delayMs));
   }
+  // 按自然词与中文短语切出最多四片，逐字拼接保持原增量完全一致。
   function splitStreamWave(delta) {
     const text=String(delta||'');
     if(text.length<=6)return text?[text]:[];
@@ -13064,6 +13432,7 @@
         if(units.length&&!units.at(-1).endsWith(' '))units[units.length-1]+=space;else units.push(space);
       }else units.push(graphemes[i++]);
     }
+    // 空白没有可渐显的字形：开头的空白并入下一片，避免生成纯空白柔焦片。
     if(units.length>1&&!/\S/.test(units[0]))units.splice(0,2,units[0]+units[1]);
     if(!units.length)return [text];
     if(units.length<=4)return units;
@@ -13076,6 +13445,7 @@
     return waves;
   }
   function mergeStreamText(node) {
+    // 手动合并相邻纯文本，避免 normalize 扰动用户正在建立的选区。
     for (let index = node.childNodes.length - 1; index > 0; index--) {
       const current = node.childNodes[index], previous = node.childNodes[index - 1];
       if (!current || !previous || current.nodeType !== Node.TEXT_NODE || previous.nodeType !== Node.TEXT_NODE) continue;
@@ -13095,6 +13465,7 @@
   }
   const streamTokenForbiddenTags = new Set(['PRE', 'CODE', 'A', 'BUTTON', 'SCRIPT', 'STYLE', 'TEXTAREA', 'SVG']);
   const streamTokenForbiddenSelector = '.math-tex,.mermaid-stage,.code-card,.md-file-chip,.file-chip,.command-chip';
+  // 待回答卡片自身或其直接承载行携带同一稳定 ID，位置变化时先移动旧节点再对齐。
   function inlinePendingCardId(child) {
     const card = child?.matches?.('.inline-question-card.is-pending') ? child : child?.querySelector?.(':scope > .inline-question-card.is-pending');
     const id = card?.dataset?.inlineQuestionId ?? card?.getAttribute?.('data-inline-question-id');
@@ -13103,6 +13474,7 @@
   function morph(node, next, opts = {}) {
     if (!node || node.nodeName !== next.nodeName) { if(!selectionProtects(node))node?.replaceWith(next);return; }
     let streamToken = Boolean(opts.streamToken), passStream = streamToken;
+    // 祖先容器只负责透传，当前节点是否插入柔焦由目标选择器单独决定。
     let applyStreamToken = streamToken && (!opts.streamTokenTarget || node === opts.streamTokenRoot || Boolean(node.closest?.(opts.streamTokenTarget)));
     if (streamToken && (motionReduced() || document.hidden || document.documentElement?.classList?.contains?.('mc-paused') || selectionProtects(node))) {
       if (node.nodeType === Node.ELEMENT_NODE) flattenStreamTokens(node);
@@ -13117,6 +13489,7 @@
       if (node.nodeValue !== next.nodeValue) node.nodeValue = next.nodeValue;
       return;
     }
+    // 待回答内联卡片在重绘/morph 时复用原 DOM 节点，避免输入草稿丢失与焦点跳走。
     if (node.classList?.contains?.('inline-question-card') && next.classList?.contains?.('inline-question-card')
       && node.classList.contains('is-pending') && next.classList.contains('is-pending')) {
       const nid = node.dataset?.inlineQuestionId ?? node.getAttribute?.('data-inline-question-id');
@@ -13133,6 +13506,7 @@
     if (streamTokenForbiddenTags.has(node.nodeName) || node.matches?.(streamTokenForbiddenSelector)) {
       streamToken = passStream = applyStreamToken = false;
     }
+    // 思考摘要按稳定角色 key 对齐：阶段切换只更新 label 内容，caret 不拆建、不错位。
     if (node.nodeName === 'SUMMARY' && next.nodeName === 'SUMMARY' && node.parentElement?.classList?.contains?.('codex-worklog')) {
       const keyOf = child => child?.nodeType === Node.ELEMENT_NODE
         ? (child.classList.contains('worklog-sum-label') ? 'label' : child.classList.contains('worklog-sum-timer') ? 'timer' : child.classList.contains('trace-caret') ? 'caret' : '')
@@ -13151,11 +13525,14 @@
       while (node.childNodes.length > oldIndex) { if (selectionProtects(node.lastChild)) break; node.lastChild.remove(); }
       return;
     }
+    // 长正文内容签名未变时整棵跳过，避免工具或折叠状态重绘击穿正文子树。
     if(node.hasAttribute?.('data-prose-idx')&&next.hasAttribute?.('data-prose-idx')&&node._proseBody!==undefined&&node._proseBody===next._proseBody)return;
     if(next.matches('.math-tex') && node.dataset.tex===next.dataset.tex && node.dataset.display===next.dataset.display && node.querySelector('.katex'))return;
     if(next.matches('.mermaid-stage') && node.dataset.mermaidSrc===next.dataset.mermaidSrc && node.querySelector('svg'))return;
+    // 仅对小型浅层子树做 isEqualNode 短路，避免在大型容器每一层都重复全子树 O(N*depth) 递归比对。
     if (node.childNodes.length === next.childNodes.length && node.childElementCount <= 4 && node.attributes.length === next.attributes.length && node.isEqualNode(next)) return;
     const traceFollow=node.classList.contains('trace-content') && node.scrollHeight-node.scrollTop-node.clientHeight<28;
+    // 属性同步前截留活跃动效类；class 必须合并后一次比对/写入，不能先删除再加回。
     const activeMotion = preservedMotionClasses.filter(name => node.classList.contains(name));
     for (const attr of [...node.attributes]) {
       if (!next.hasAttribute(attr.name) && !(attr.name === 'class' && activeMotion.length)) node.removeAttribute(attr.name);
@@ -13170,25 +13547,31 @@
       if (attr.name === 'class') {
         const currentClasses = new Set((node.getAttribute('class') || '').split(/\s+/).filter(Boolean));
         const targetClasses = new Set(`${value} ${activeMotion.join(' ')}`.split(/\s+/).filter(Boolean));
+        // 仅类名顺序不同也视为等价，避免无意义重设 class 触发动画重播。
         if (currentClasses.size === targetClasses.size && [...targetClasses].every(name => currentClasses.has(name))) continue;
         value = [...targetClasses].join(' ');
       }
       if (node.getAttribute(attr.name)!==value) node.setAttribute(attr.name,value);
     }
+    // 工具栏改为 header 后，首个子节点增删必须精确对齐，不能把旧正文错位 morph 成工具栏。
     let nodeIdx = 0, nextIdx = 0;
     if (node.classList?.contains?.('worklog-panel') && next.classList?.contains?.('worklog-panel')) {
       const oldFirst=node.firstChild, nextFirst=next.firstChild;
       const isToolbar=child=>child?.nodeType===Node.ELEMENT_NODE&&child.classList?.contains?.('think-toolbar');
       if (isToolbar(nextFirst) && !isToolbar(oldFirst)) {
+        // header 已从目标移入旧节点，后续快照不再包含它；旧节点索引须跳过新 header。
         if (!selectionProtects(node)) { node.insertBefore(nextFirst,oldFirst||null); nodeIdx++; }
       } else if (!isToolbar(nextFirst) && isToolbar(oldFirst) && !selectionProtects(oldFirst)) oldFirst.remove();
     }
+    // 目标子树会被 replaceWith/append 原地移走节点，先做静态快照避免 LIVE NodeList 缩短后吞掉兄弟节点。
     const nextChildren = [...next.childNodes];
     while (nextIdx < nextChildren.length) {
       const nextChild = nextChildren[nextIdx];
       const nextPendingId = inlinePendingCardId(nextChild);
       const currentChild = node.childNodes[nodeIdx];
       const currentPendingId = inlinePendingCardId(currentChild);
+      // 当前旧节点是 pending 且与目标角色不符时，绝不能先按位置 morph 它；
+      // 优先把后面的同角色旧节点/普通节点换到前面，否则把新节点插在 pending 之前。
       if (currentPendingId && currentPendingId !== nextPendingId) {
         if (selectionProtects(currentChild)) return;
         const candidate = [...node.childNodes].slice(nodeIdx + 1).find(child => nextPendingId
@@ -13204,6 +13587,7 @@
           continue;
         }
       }
+      // 前置思考/工具节点增删不能把旧提问卡片按位置替换掉；按 ID 原地对齐可保住焦点、IME 与动画。
       if (nextPendingId) {
         const oldPendingChild = [...node.childNodes].find(child => inlinePendingCardId(child) === nextPendingId);
         if (oldPendingChild && oldPendingChild !== node.childNodes[nodeIdx] && !selectionProtects(oldPendingChild)) {
@@ -13211,13 +13595,17 @@
         }
       }
       if (applyStreamToken && nextChild.nodeType === Node.TEXT_NODE) {
+        // 双指针按逻辑文本组对齐，节点列表只读快照，不能在遍历中直接切片。
         let groupEnd = nodeIdx;
         while (groupEnd < node.childNodes.length && (node.childNodes[groupEnd].nodeType === Node.TEXT_NODE || node.childNodes[groupEnd].matches?.('span.mc-tok'))) groupEnd++;
         const group = Array.prototype.slice.call(node.childNodes, nodeIdx, groupEnd);
         const logical = group.map(part => part.nodeType === Node.TEXT_NODE ? part.data : part.textContent).join('');
+        // 空组同样走波浪插入，补齐行内代码、加粗之后刚吐出的第一段新文本。
         if (nextChild.data.startsWith(logical)) {
           const delta = nextChild.data.slice(logical.length);
           if (delta && !/\S/.test(delta)) {
+            // 纯空白增量（如块级段落之间的换行）没有可渐显的字形；包成 span 会让前一段失去 :last-child，
+            // 多出的段落下边距在拆包时回落，贴底时整片内容随之下跳。直接并入纯文本，保持元素结构不变。
             const tail = groupEnd > nodeIdx ? node.childNodes[groupEnd - 1] : null;
             if (tail?.nodeType === Node.TEXT_NODE) tail.appendData(delta);
             else node.insertBefore(document.createTextNode(delta), node.childNodes[groupEnd] || null);
@@ -13231,11 +13619,13 @@
               while(curEnd<node.childNodes.length&&(node.childNodes[curEnd].nodeType===Node.TEXT_NODE||node.childNodes[curEnd].matches?.('span.mc-tok')))curEnd++;
               const activeSpans=Array.prototype.slice.call(node.childNodes,groupStart,curEnd)
                 .filter(part=>part.matches?.('span.mc-tok'));
+              // 上限八片，超限仅按先进先出解包组内最早一片，后续显影片全部保留。
               while(activeSpans.length>=8){
                 const oldest=activeSpans.shift();
                 if(selectionProtects(oldest))break;
                 unwrapStreamTokenSpan(oldest);
               }
+              // 解包会缩短节点列表，重新扫描组尾后追加，确保新片永远排在旧文本之后。
               curEnd = groupStart;
               while(curEnd<node.childNodes.length&&(node.childNodes[curEnd].nodeType===Node.TEXT_NODE||node.childNodes[curEnd].matches?.('span.mc-tok')))curEnd++;
               appendStreamToken(node,piece,node.childNodes[curEnd]||null,idx*28);
@@ -13247,12 +13637,14 @@
           nextIdx++;
           continue;
         }
+        // Markdown 回溯修正：只摊平当前逻辑组，再执行常规文本 morph。
         if (group.some(part => part.matches?.('span.mc-tok')) && !selectionProtects(node)) {
           for (const span of group.filter(part => part.matches?.('span.mc-tok'))) unwrapStreamTokenSpan(span);
           mergeStreamText(node);
           nodeIdx = Math.min(nodeIdx, node.childNodes.length - 1);
         }
       } else if (applyStreamToken && node.childNodes[nodeIdx]?.matches?.('span.mc-tok')) {
+        // 跨帧闭合为 strong / a 等元素前先摊平连续文本组，避免跳入 span 子节点。
         if (!selectionProtects(node)) {
           let groupEnd = nodeIdx;
           while (groupEnd < node.childNodes.length && (node.childNodes[groupEnd].nodeType === Node.TEXT_NODE || node.childNodes[groupEnd].matches?.('span.mc-tok'))) {
@@ -13271,9 +13663,11 @@
       nodeIdx++;
       nextIdx++;
     }
+    // 必须按全部子节点计数，合法 span.mc-tok 不能被元素计数漏删。
     while (node.childNodes.length > nodeIdx) { if (selectionProtects(node.lastChild)) break; node.lastChild.remove(); }
     if(traceFollow)node.scrollTop=node.scrollHeight;
   }
+  // 记录待回答卡片节点与焦点，重绘前后复用原节点，避免草稿丢失或输入焦点跳走。
   function captureInlinePendingCardState(root) {
     if (!root || typeof root.querySelectorAll !== 'function') return [];
     const active = typeof document !== 'undefined' ? document.activeElement : null;
@@ -13315,6 +13709,7 @@
       }
     }
   }
+  // 构造流式阶段轻量拓扑指纹，将 thinking / tool_events 文本变化拆出走局部槽位增量更新，不再每 100ms 击穿整卡重渲。
   function streamCardMeta(msg, parsed, last, index, view = mainMessageView) {
     const tools = msg.tool_events || [];
     const { plan, events } = splitTraceTools(tools);
@@ -13323,6 +13718,7 @@
     const toolSig = events.length ? `${events.length}:${events.some(({tool})=>tool.status==='running')?1:0}:${tailEvent?.status || ''}:${String(tailEvent?.output || '').length}:${String(tailEvent?.detail || '').length}` : '0';
     const sm = ensureStageMetrics(msg), traceContentSig = thinkingTraceContentSignature(sm), traceStreamSig = thinkingTraceStreamSignature(sm);
     const rawLockQ = msg.stage_metrics?.lock_queue ?? sm?.lock_queue;
+    // 等锁展示只关心阈值是否达到，原始毫秒心跳不得反复改变正文快速签名。
     const lockQueueSig = rawLockQ ? `${Boolean(rawLockQ.waiting)}:${Boolean(rawLockQ.concurrent)}:${rawLockQ.holders || ''}:${rawLockQ.overlaps || ''}:${Boolean(Number(rawLockQ.waited_ms || 0)>=500)}:${Boolean(rawLockQ.bypassed)}` : '';
     const bodyState = streamBodyState(msg, sm, parsed.content, index);
     const thinkingContext = buildThinkingViewContext(msg, sm, parsed, index, view, bodyState);
@@ -13331,18 +13727,23 @@
     const displayMode = getThinkingDisplayMode();
     const summarySeg = thinkingContext.segments.filter(s => s.type === 'worklog').at(-1);
     const livePhase = summarySeg ? thinkingContext.states.get(summarySeg.segIndex).phase : liveThinkingPhase(msg, sm, effectiveBody, tools, view);
+    // 首字前分发状态独立入签名，确保连接提示能立即切为等待模型首字。
     const promptDispatched = Boolean(msg._promptDispatched || sm?.prompt_dispatched);
     const awaitingInput=isMessageAwaitingInput(msg,index,view);
     const questionRunning=tools.some(item=>{const tool=item.tool||item;return tool.status==='running'&&isQuestionToolEvent(tool);});
+    // 签名必须感知 question_brief 变化与待回答提问进退，确保思考槽及时原位刷新。
     const briefs=collectQuestionBriefCommentaries(msg,sm);
     const briefSig=briefs.length?briefs.map(entry=>`${entry.item?.id??''}:${String(entry.text).length}:${String(entry.text).slice(-24)}`).join('|'):'-';
     const pendingQ=inlinePendingQuestionForMessage(msg,index,view);
     const pendingSig=pendingQ?`${pendingQ.id??pendingQ.question_id??''}:${pendingQ.tool_id??''}:${pendingQ.anchor_trace_id??''}:${inlineQuestionCount(pendingQ)}`:'-';
+    // 快速签名只保留拓扑和大状态；计数、活动文案与 livePhase 都交给 thinkSig 局部刷新。
     const runTopoSig = (msg.subagent_runs || []).map(run => [run.id, Boolean(run.parent_run_id), visualRunStatus(run)]);
     const runLiveSig = (msg.subagent_runs || []).map(run => {
       const status=visualRunStatus(run);
+      // 纯计时秒数交给头部普通刷新，留在快速签名里会每秒击穿正文柔焦。
       const elapsed=null;
       const statusDetail=isFailureRunStatus(status)?(run.error_text||''):queuedRunHint(run,status);
+      // 账户解析结果与落库字段一并入签名，自动切号或账户回填时触发卡片头部增量刷新。
       const acct=subagentAccountInfo(run);
       return [run.id, run.model, status, run.tool_count, run.child_count, run.round_index, run.task_kind, statusDetail, elapsed, run.activity_kind || '', run.activity_text || '',
         acct?.id || '', acct?.label || '', run.stage_metrics?.account_id || '', run.stage_metrics?.account_label || '',
@@ -13366,6 +13767,7 @@
       displayMode, promptDispatched, lockQueueSig,
       view.permissionMode, last, index, view.sessionId, view.threadId
     ];
+    // 完整签名覆盖阶段、轨迹与耗时；快速路径仅排除可由局部槽位接手的轨迹/耗时变化。
     const liveBarSig = liveStatusSignature(computeLiveStatusModel(msg, sm, parsed, effectiveBody, index, view));
     const meta = JSON.stringify([...baseMeta, planSig, traceStreamSig, thinkingDurationMs(msg, sm)]);
     const fastMeta = JSON.stringify(baseMeta);
@@ -13382,6 +13784,7 @@
     try{await apiFetch('/api/threads/' + encodeURIComponent(tid) + '/bypass-lock', { method: 'POST' });}
     catch(err){button.disabled=false;showToast(err.message);}
   });
+  // 思考稳定前缀晋升后按元素节点回收柔焦片，避免误伤尾部仍在播放的片段。
   function flattenStableThinkingTokens(det,msg,sm,parsed,seg,view=mainMessageView) {
     if (!det?.querySelectorAll || !parsed) return;
     const trace=seg.items||thinkingTraceItems(sm), segIdx=seg.segIndex??0;
@@ -13399,12 +13802,14 @@
       for(let index=0;index<count&&index<root.children.length;index++)flattenStreamTokens(root.children[index]);
     });
   }
+  // follow=false 时仅复用具名业务节点补偿阅读锚点，程序滚动保护避免误判用户滚动。
   let scrollAnchorDepth = 0;
   let cardBatchDepth = 0;
   function chatScrollAnchorKey(node) {
     const id=node?.dataset?.subagentId, trace=node?.dataset?.traceKey, message=node?.dataset?.msgId;
     return id ? `subagent:${id}` : trace ? `trace:${trace}` : message != null ? `message:${message}` : '';
   }
+  // 只读取视口附近的少量顶层块，避免对全表节点逐个 getBoundingClientRect / getComputedStyle。
   function captureChatScrollAnchor() {
     if (typeof document === 'undefined' || follow !== false || scrollPositioning || scrollAnchorDepth) return null;
     const sc = $('chatScroll');
@@ -13417,6 +13822,7 @@
     const target = viewport.top + 8;
     const topLevel = stream.children;
     if (!topLevel?.length) return null;
+    // 顶层消息块按文档顺序排列，二分找到首个与视口相交的块，不再扫描整张列表。
     let lo = 0, hi = topLevel.length - 1, start = hi;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
@@ -13454,11 +13860,13 @@
     const sc = anchor.sc;
     if (scrollAnchorDepth || follow !== false || scrollPositioning || !anchor.node.isConnected ||
       chatScrollAnchorKey(anchor.node) !== anchor.anchorKey || sc.classList.contains('is-positioning')) return;
+    // 先读完所有几何量，再统一写 scrollTop，避免写后回读触发强制回流。
     const currentTop = sc.scrollTop;
     if (currentTop !== anchor.beforeTop) return;
     const delta = anchor.node.getBoundingClientRect().top - anchor.oldTop;
     if (!Number.isFinite(delta) || Math.abs(delta) < 0.5) return;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // 大块子代理或长思考展开常超过一屏；只做有限值与滚动边界保护，不能再按屏高放弃补偿。
     const maxScrollTop = Math.max(0, anchor.sc.scrollHeight - anchor.sc.clientHeight);
     const nextTop = Math.max(0, Math.min(maxScrollTop, currentTop + delta));
     if (!Number.isFinite(nextTop) || !Number.isFinite(maxScrollTop)) return;
@@ -13466,8 +13874,14 @@
     sc.scrollTop = nextTop;
     lastTrackedScrollTop = nextTop;
   }
+  // 阅读位置保持层：follow=false 时以视口顶部最深的可见阅读块为锚点，按其内容坐标位移校正 scrollTop。
+  // .chat-scroll 关闭了 overflow-anchor，iPad Safari 也不支持滚动锚定；上方流式增量、自动折叠、
+  // 子代理面板伸缩以及下方内容收缩导致的 scrollTop 钳制都只能在这里统一抵消。
+  // 锚点内容坐标未变的滚动（用户手势、查找、程序跳转）一律视为有意滚动，只重选锚点不回写。
   const READING_LEAF_SELECTOR = 'p,li,pre,blockquote,table,h1,h2,h3,h4,h5,h6,summary,hr,img,svg,video,canvas,.asst-head,.user-pill,.compact-divider,.compact-pending';
+  // 垫高后至少留出的底部余量须大于滚动监听回到跟随态的 90px 阈值，否则恢复位置后会被翻回跟随并贴底。
   const READING_FLOOR_GAP = 96;
+  // 状态挂在函数属性上，避免 renderStream 首帧早于本段 let 初始化时触发暂时性死区。
   function readingKeeperState() {
     return readingKeeperState.s || (readingKeeperState.s = {
       bound: false, anchor: null, raf: 0, settleUntil: 0, touchAt: 0, dragAt: 0,
@@ -13475,6 +13889,7 @@
     });
   }
   const readingNow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  // 等待秒表原位刷新：仅改写文本节点数据，保留思考摘要子树节点身份（避免 textContent 整段重建）。
   if (typeof updateThinkingWaitingClocks === 'function') {
     const setTextPreserveNode = (el, text) => {
       if (!el) return;
@@ -13501,14 +13916,17 @@
       for (const el of article.querySelectorAll?.('.worklog-sum-label .worklog-sum-text') || []) replaceWaitingPrefix(el);
     };
   }
+  // 记录用户滚动意图与最近一次上滑时间，供零死区脱锁和主动下滑恢复跟随判定使用。
   let lastUserScrollIntentAt = -1e9;
   let lastUserUpIntentAt = -1e9;
+  // 程序主动跳转（导航、问题卡定位、诊断跳转等）前调用，期间不回写 scrollTop，以免打断平滑滚动。
   function markChatScrollIntent(ms = 900) {
     const k = readingKeeperState();
     k.intentUntil = Math.max(k.intentUntil, readingNow() + ms);
     k.anchor = null;
   }
   function readingGestureActive(k, now) {
+    // 触摸或拖动滚动条最多按 10 秒计，防止丢失结束事件后永久停止保持。
     return (k.touchAt && now - k.touchAt < 10000) || (k.dragAt && now - k.dragAt < 10000) ||
       now < k.gestureUntil || now < k.intentUntil || now - k.lastIntentScrollAt < 160;
   }
@@ -13518,6 +13936,7 @@
     k.anchor = null;
     if (k.floor && k.floorPx) { k.floorPx = 0; k.floor.style.height = '0px'; }
   }
+  // 用布局偏移累加内容坐标，不受 transform 入场动画与当前 scrollTop 影响。
   function readingContentTop(el, sc) {
     let top = 0, node = el;
     while (node && node !== sc) { top += node.offsetTop || 0; node = node.offsetParent; }
@@ -13534,6 +13953,7 @@
         const el = kids[i], r = el.getBoundingClientRect();
         if ((!r.height && !r.width) || r.bottom <= line || r.top >= scRect.bottom) continue;
         const cs = getComputedStyle(el);
+        // 悬浮、粘顶元素的位置随滚动变化，不能作为内容锚点。
         if (cs.position === 'absolute' || cs.position === 'fixed' || cs.position === 'sticky') continue;
         if (r.top <= line) { picked = el; index = i; pickedStyle = cs; break; }
         if (!below) { below = el; belowIndex = i; belowStyle = cs; }
@@ -13543,6 +13963,7 @@
       nodes.push(picked);
       path.push({i: index, tag: picked.tagName, pos: readingContentTop(picked, sc)});
       if (picked.matches?.(READING_LEAF_SELECTOR) || !picked.firstElementChild) break;
+      // 内部滚动容器自带滚动位置，锚点停在容器本身。
       if (/(auto|scroll)/.test(pickedStyle.overflowY) && picked.scrollHeight > picked.clientHeight + 1) break;
       parent = picked;
     }
@@ -13552,6 +13973,7 @@
       : root.dataset?.compactId != null ? ['data-compact-id', root.dataset.compactId] : null;
     return {nodes, path, key, sig: String(nodes.at(-1).textContent || '').trim().slice(0, 64)};
   }
+  // 视口内取多条探测线各选一个锚点：整段重绘替换掉顶部锚点时，下方仍存活的节点依然能给出精确位移。
   function pickReadingAnchor(sc, stream) {
     const scRect = sc.getBoundingClientRect();
     if (!scRect.height) return null;
@@ -13571,6 +13993,7 @@
       const leaf = item.nodes.at(-1);
       if (readingVisible(leaf, stream)) return {el: leaf, pos: item.path.at(-1).pos};
     }
+    // 锚点全被替换：在最深的存活祖先内按同标签与文本前缀找回同一段内容，取离原位置最近者。
     for (const item of a.list) {
       if (item.sig.length < 6) continue;
       let scope = stream;
@@ -13585,6 +14008,7 @@
       }
       if (best) return {el: best, pos};
     }
+    // 最后退回按下标与标签逐层找回首个锚点。
     const first = a.list[0];
     let depth = -1, el = null;
     for (let d = first.nodes.length - 1; d >= 0; d--) if (readingVisible(first.nodes[d], stream)) { depth = d; el = first.nodes[d]; break; }
@@ -13614,6 +14038,7 @@
     return k.floor;
   }
   function applyReadingTarget(k, sc, target, allowFloor) {
+    // 读阶段：一次性取齐几何量，写 floor/style 后绝不再回读 scrollHeight。
     const ch = sc.clientHeight, scrollHeight = sc.scrollHeight, currentTop = sc.scrollTop;
     const oldFloorPx = k.floorPx || 0, contentH = Math.max(0, scrollHeight - oldFloorPx);
     let nextFloorPx = oldFloorPx, max = Math.max(0, scrollHeight - ch);
@@ -13626,6 +14051,7 @@
       target = Math.min(target, max);
     }
     target = Math.max(0, target);
+    // 写阶段：先写垫块高度，再写 scrollTop，不读回任何布局属性。
     if (nextFloorPx !== oldFloorPx) {
       if (nextFloorPx > 0) {
         const floor = readingFloor(sc);
@@ -13640,8 +14066,10 @@
     sc.scrollTop = target;
     lastTrackedScrollTop = target;
   }
+  // 垫高只保证当前视口不被钳制并留出余量，随下方内容增长或用户上移逐步收回。
   function shrinkReadingFloor(k, sc) {
     if (!k.floorPx || !k.floor) return;
+    // 读阶段完成后只写一次高度。
     const ch = sc.clientHeight, scrollHeight = sc.scrollHeight, scrollTop = sc.scrollTop;
     const contentH = Math.max(0, scrollHeight - k.floorPx);
     const keep = Math.max(0, Math.ceil(scrollTop + ch + READING_FLOOR_GAP - contentH));
@@ -13654,6 +14082,7 @@
     const active = follow === false && !scrollPositioning && state.messages.length > 0 &&
       !sc.classList.contains('is-positioning');
     if (!active) { releaseReadingFloor(); return; }
+    // ===== 读阶段：先取齐滚动几何，再定位锚点与采集下一帧锚点，期间不写样式/scrollTop =====
     const st = sc.scrollTop, ch = sc.clientHeight, scrollHeight = sc.scrollHeight;
     if (!ch) { releaseReadingFloor(); return; }
     const now = readingNow(), a = k.anchor;
@@ -13664,11 +14093,15 @@
       if (hit) {
         const shift = readingContentTop(hit.el, sc) - hit.pos;
         const toggling = now < k.toggleUntil;
+        // 上方自然增长只推动阅读内容，不撑垫块；只有内容收缩导致的钳制才允许垫高。
         if (Math.abs(shift) >= 1) { target = a.st + shift; allowFloor = !toggling && shift < 0; }
+        // 锚点没动但 scrollTop 变小：要么正被压在新的最大值（下方收缩），要么是重绘中途先删后加、
+        // 被中间态钳低后内容又长回来（无任何脚本滚动调用）。两者都不是用户滚动，垫高后恢复原位。
         else if (!toggling && st < a.st - 1 && (k.dirty || st >= scrollHeight - ch - 1)) { target = a.st; allowFloor = true; }
       }
     }
     const nextAnchor = pickReadingAnchor(sc, stream);
+    // ===== 计算阶段：基于同一份只读几何快照推导垫块与目标滚动位置 =====
     const oldFloorPx = k.floorPx || 0, contentH = Math.max(0, scrollHeight - oldFloorPx);
     let nextFloorPx = oldFloorPx, targetTop = st;
     if (target != null) {
@@ -13688,6 +14121,7 @@
     if (keep < nextFloorPx) nextFloorPx = keep;
     const maxFinal = Math.max(0, contentH + nextFloorPx - ch);
     if (targetTop > maxFinal) targetTop = maxFinal;
+    // ===== 写阶段：统一提交垫块高度与 scrollTop，写后不再读取布局 =====
     if (nextFloorPx !== oldFloorPx) {
       if (nextFloorPx > 0) {
         const floor = readingFloor(sc);
@@ -13707,6 +14141,7 @@
     if (nextAnchor) { nextAnchor.st = moved ? targetTop : st; k.anchor = nextAnchor; }
     else k.anchor = null;
   }
+  // 非跟随态整卡重绘期间锁住消息流高度，避免先删后加的中间态把 scrollTop 钳低。
   function freezeReadingHeight() {
     if (typeof document === 'undefined' || follow !== false || scrollPositioning) return false;
     const k = readingKeeperState(), stream = $('chatStream');
@@ -13731,6 +14166,7 @@
     if (!sc || !stream || typeof sc.addEventListener !== 'function') return;
     k.bound = true;
     const passive = {passive: true}, capture = {passive: true, capture: true};
+    // ResizeObserver / scroll / MutationObserver 统一合批到单帧 rAF，避免同帧多次重入与读写交错。
     const settle = () => {
       if (k.raf) return;
       k.raf = requestAnimationFrame(() => {
@@ -13742,6 +14178,7 @@
     sc.addEventListener('scroll', () => {
       const now = readingNow();
       if (readingGestureActive(k, now)) { k.lastIntentScrollAt = now; settle(); return; }
+      // 非手势滚动也走单帧 rAF 合批，避免滚动事件同帧反复进入阅读位置保持层。
       settle();
     }, passive);
     sc.addEventListener('wheel', () => { k.gestureUntil = Math.max(k.gestureUntil, readingNow() + 220); }, passive);
@@ -13778,6 +14215,7 @@
     if (typeof MutationObserver === 'function') {
       new MutationObserver(records => {
         if (follow !== false) return;
+        // 计时器只替换文本节点，不会让内容先变短；元素删除与属性切换才可能触发中间态钳制。
         if (!k.dirty) k.dirty = records.some(record => record.type === 'attributes' ||
           (record.type === 'childList' && [...record.removedNodes].some(node => node.nodeType === 1)));
         k.settleUntil = readingNow() + 300;
@@ -13807,20 +14245,24 @@
     const segPending=Boolean(pendingForMsg)&&(seg.final??true);
     const traceKey = det.dataset?.traceKey || worklogTraceScope(msg, seg.segIndex, view);
     const viewState = context.states.get(seg.segIndex) || computeThinkingViewState(msg, sm, context.bodyState.body, seg, index, view, context.bodyState.roundKey);
+    // 收起、自动收拢或终态都立即摊平，保证思考区不遗留柔焦片。
     if(msg.status!=='streaming'||!det.open||!viewState.open)flattenStreamTokens(det);
     const next = document.createElement('template');
     const deferredHtml='<div role="status">正在读取明细…</div>';
     const slotBody = viewState.open ? (msg.trace_deferred ? (segPending ? deferredHtml+renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index, view) : deferredHtml) : renderThinkingWorklog(msg, sm, parsed, details, trans, seg, index, view)) : '';
     next.innerHTML = `<details class="trace-item is-thinking is-worklog codex-worklog${seg.items?.length?' has-trace-stream':''}${viewState.open&&view.traceOpenOverrides.get(traceKey)===true?' is-user-opened':''}${segPending?' is-awaiting-question':''}" data-trace-key="${escapeHtml(traceKey)}" ${viewState.open ? 'open' : ''}><summary>${renderThinkingSummarySlot(msg,sm,parsed,seg,index,view)}<span class="trace-caret" aria-hidden="true">›</span></summary>${slotBody}</details>`;
+    // 只更新最后一段思考槽位，并仅让最后一条活跃文字段增量吐字。
     const savedPendingCards = captureInlinePendingCardState(det);
     const target='.worklog-body > .worklog-think-prose, .worklog-step:last-child > .worklog-think-prose, .worklog-step:last-child > .worklog-commentary-text';
     morph(det,next.content.firstElementChild,{msg,pending:pendingForMsg,view,streamToken:msg.status==='streaming'&&det.open&&viewState.open,streamTokenTarget:target,streamTokenRoot:det});
+    // morph 可能给刚晋升的稳定段补了尾字柔焦；必须在动画落地后立即摊平。
     if(msg.status==='streaming'&&viewState.open)flattenStableThinkingTokens(det,msg,sm,parsed,seg,view);
     restoreInlinePendingCardState(det, savedPendingCards);
     syncInlineQuestionsForCard(node, msg, index, view);
     const compact = det.nextElementSibling?.matches?.('.worklog-compact-feed')?det.nextElementSibling:null;
     if (compact) {
       if (segPending || hasRunningSubagent(msg)) {
+        // 子代理运行或待回答期间只隐藏紧凑 feed，保留节点供条件解除后原地复用，避免销毁重建造成闪烁。
         compact.hidden = true;
         return;
       }
@@ -13845,10 +14287,12 @@
     if (existing) morph(existing, next);
     else if (prose?.before) prose.before(next);
     else node?.append?.(next);
+    // 完成项反馈只走节点去重标记，不依赖原生 toggle 或全局完成态观察器。
     markStreamingMotion(node?.querySelector?.('details.codex-steps-worklog') || node);
   }
   function updateStreamingToolsSlot(node, msg, tools, events, index, view = mainMessageView) {
     const det = node?.querySelector?.('details.trace-item.timeline');
+    // Codex 轨迹已内联工具时，工具增量交给思考槽位中的 worklog 原地更新。
     if (!det) {
       if (node?.querySelector?.('details.trace-item.is-thinking.is-worklog')) updateStreamingThinkingSlot(node, msg, extractInlineThink(msg.content, msg.thinking), index, view);
       return;
@@ -13873,10 +14317,12 @@
     const tpl = document.createElement('template');
     tpl.innerHTML = events.map(event => renderToolStep(event, details, ids[event.index], {msg,scope,roots,runs:msg.subagent_runs,view})).join('');
     const nextSteps = [...tpl.content.childNodes];
+    // 跳过 det.childNodes[0]（即 summary），原地增量 morph 工具步骤节点
     for (let i = 0; i < nextSteps.length; i++) {
       let existing = det.childNodes[i + 1];
       const nextPendingId = inlinePendingCardId(nextSteps[i]);
       const currentPendingId = inlinePendingCardId(existing);
+      // 与 worklog 一致：旧 pending 不得先被非匹配步骤按位置 morph/替换。
       if (currentPendingId && currentPendingId !== nextPendingId) {
         if (selectionProtects(existing)) return;
         const candidate = [...det.childNodes].slice(i + 2).find(child => nextPendingId
@@ -13909,6 +14355,7 @@
     const current=[...tel.querySelectorAll('[data-tel-key]')];
     const sameKeys=targets.length===current.length&&targets.every((item,index)=>item.dataset.telKey===current[index]?.dataset.telKey);
     if(!sameKeys){
+      // 仅在遥测拓扑变化时重建子项；普通秒表与用量刷新一律按 key 原位写文本。
       tel.replaceChildren(...template.content.childNodes);
       return;
     }
@@ -13928,6 +14375,7 @@
     });
   }
   function updateStreamingSubagentStats(node, msg) {
+    // 秒表与活动指纹解耦：仅原位刷新统计文本，不重建卡片或等锁提示。
     for (const run of msg.subagent_runs || []) {
       const card = [...(node?.querySelectorAll?.('.subagent-card[data-subagent-id]') || [])]
         .find(item => item.dataset.subagentId === String(run.id));
@@ -13937,6 +14385,7 @@
       const durationText = timelineTime(positive(run.duration_ms));
       const html = `${toolCount} 步工具 <i aria-hidden="true">·</i> ${durationText}${childCount?` <i aria-hidden="true">·</i> 含 ${childCount} 个下属子代理`:''}`;
       if (stats.innerHTML === html) continue;
+      // 秒表跳动只改文本节点，保留分隔符与卡片结构，避免无意义的 DOM 重建。
       const textParts = [`${toolCount} 步工具 `, ` ${durationText}`];
       if (childCount) textParts.push(' ', ` 含 ${childCount} 个下属子代理`);
       const textNodes = [...stats.childNodes].filter(part => part.nodeType === 3);
@@ -13947,6 +14396,7 @@
       }
     }
   }
+  // 摘要耗时只改文本节点；结构或角色变化仍交给 thinkSig 触发的正常 morph。
   function syncThinkingSummaryText(root, nextHtml) {
     if (!root || !nextHtml || selectionProtects(root)) return;
     const template = document.createElement('template');
@@ -13967,6 +14417,7 @@
       }
       if (node.nodeType !== Node.ELEMENT_NODE || target.nodeType !== Node.ELEMENT_NODE
         || node.nodeName !== target.nodeName) return false;
+      // 角色类名与数据属性可原位同步；节点身份不变，避免摘要图标切换时重建。
       if (node.className !== target.className) node.className = target.className;
       for (const attr of [...target.attributes]) {
         if (attr.name === 'class') continue;
@@ -13987,13 +14438,16 @@
     if(msg.status!=='streaming')cancelTurn(msg,view);
     if (prev?.cardMode===view.permissionMode && prev.thinkingDisplay===displayMode && prev.last===(index===view.messages.length-1) && prev?.sig===sig && prev.status===msg.status && prev.index===index && msg.status!=='streaming' && !String(msg.id).startsWith('tmp')) return;
     const batchManaged = cardBatchDepth > 0;
+    // 整批渲染由外层 runCardBatch 统一采集/恢复一次锚点与冻结高度，逐卡不再触发布局读写。
     const scrollAnchor = view === mainMessageView && !batchManaged ? captureChatScrollAnchor() : null;
+    // 流式更新只做原位增量 morph，不锁 min-height，避免每次事件触发高度往返。
     const readingFrozen = !batchManaged && view === mainMessageView && msg.status !== 'streaming' && freezeReadingHeight();
     try {
     const cardPendingForMsg = inlinePendingQuestionForMessage(msg, index, view);
     const last=index===view.messages.length-1;
     let parts,meta,fastMeta,planSig='',body,thinkSig='',toolSig='',liveBarSig='',thinkingContext=null;
     if(msg.role==='assistant' && msg.status==='streaming'){
+      // 遥测每帧更新，先失效阶段缓存再计算摘要与轨迹签名。
       stageCache.delete(msg);
       const parsed=extractInlineThink(msg.content,msg.thinking);
       const snap=streamCardMeta(msg,parsed,last,index,view);
@@ -14015,6 +14469,7 @@
           const nextStable = prev.stableNodes + promoted;
           let offset=prev.stableNodes;
           for(const child of [...fresh.content.childNodes]){
+            // 刚晋升为稳定段的旧节点立即回收柔焦片，仅尾部继续逐片播放。
             const isTail = offset >= nextStable;
             const existing = prose.childNodes[offset];
             if (!isTail && existing) flattenStreamTokens(existing);
@@ -14036,6 +14491,7 @@
           markStreamingMotion(prev.node);
           prev.thinkSig = thinkSig;
         }
+        // 秒级计时不进入签名；逐段原位同步摘要与独立计时槽，保留整个 summary 子树。
         const sm=ensureStageMetrics(msg);
         for(const det of prev.node.querySelectorAll?.('details.codex-worklog.is-thinking')||[]){
           const segIndex=Number(/:think(?:_(\d+))?$/.exec(det.dataset?.traceKey||'')?.[1]||0);
@@ -14060,6 +14516,7 @@
         if (bodyGrew) markStreamingMotion(prev.node, {body:true});
         updateStreamingSubagentStats(prev.node, msg);
         updateStreamingHeadTelemetry(prev.node, msg, view);
+        // 正文增量与工具插入同帧落底，不能等下一帧再发现高度变化；已贴底时不再冗余提交。
         if (view === mainMessageView && follow && !scrollPositioning) {
           const sc = view.scroller || $('chatScroll');
           if (sc && effectiveChatBottomGap(sc) > 1) commitScrollBottomNow();
@@ -14075,9 +14532,11 @@
     if(parsedBody!==undefined&&next)next._proseBody=parsedBody;
     const nextProse=next?.querySelector?.('[data-prose-idx]');
     if(nextProse)nextProse._proseBody=parsedBody;
+    // 流式结束时先回收正文柔焦片；选区未释放则交给 deferredSelection 补渲。
     if (prev?.node && msg.status !== 'streaming') {
       for (const root of prev.node.querySelectorAll?.('[data-prose-idx], details.codex-worklog') || []) flattenStreamTokens(root);
     }
+    // 新建卡片且指定了离线父容器时直接挂入片段，避免先进实时 DOM 再抽离引发滚动抖动。
     if(prev) {
       const savedPendingCards = captureInlinePendingCardState(prev.node);
       morph(node,next,{msg,pending:cardPendingForMsg,view});
@@ -14088,13 +14547,16 @@
     if (msg.status === 'streaming') markStreamingMotion(node, {body:true});
     if(parsedBody!==undefined&&!msg.trace_deferred){
       const trans=state.thinkTranslations.get(thinkTranslationKey(msg,view)),transSig=trans?JSON.stringify(trans):'';
+      // 整卡刷新后同步复用签名，先收起再展开也能直接复用已渲染的思考子树。
       for(const det of node?.querySelectorAll?.('details.codex-worklog[open]')||[])if(det.querySelector?.('.worklog-body')){
         det._renderedMsg=msg;det._renderedTransSig=transSig;det._renderedUpgrade=Boolean(msg._traceNeedsFullUpgrade);
       }
     }
+    // 仅当前真实选区保护整卡时失效签名；已释放的历史标记不得锁死快速路径。
     const cardProtected = selectionProtects(node);
     view.cards.set(msg.id,{node,index,cardMode:view.permissionMode,thinkingDisplay:displayMode,last:index===view.messages.length-1,status:msg.status,sig:cardProtected?null:sig,since:prev?.since||performance.now(),renderedBody:parsedBody,proseHtml:nextProseHtml});
     if(parts){template.innerHTML=parts.stable;Object.assign(view.cards.get(msg.id),{meta,fastMeta,planSig,thinkSig,toolSig,liveBarSig,hasSteps:Boolean(planSig!=='0'),body,parts,stableNodes:template.content.childNodes.length});}
+    // 默认展开的历史明细只预取列表末尾三条，避免长对话同时触发大量请求。
     if(shouldReadDeferredTrace(msg,index,view)){
       msg._traceReadRequested=true;
       if(view.readTrace)void view.readTrace(msg,view);
@@ -14127,7 +14589,9 @@
     }
     if(meta){const node=document.createElement('section');node.className='compact-pending';node.innerHTML=`<i class="spin-ring"></i> <strong>正在压缩上下文</strong> · ${escapeHtml(agentName(meta.engine)||'—')} · ${escapeHtml(meta.phase||'正在准备压缩')} · <span data-compact-clock>${compactElapsed(meta)}</span> <button type="button" data-stop-compact>停止压缩</button>`;stream.append(node);}
   }
+  // 超长首屏异步补帧状态须在函数调用前完成初始化，避免首帧同步进入时触发暂时性死区。
   let initialPrependPending = false;
+  // 整批卡片渲染外层：整批前单次读锚点，整批写 DOM 后单次校正，避免 O(卡片数 × 候选数) 回流。
   function runCardBatch(render) {
     if (cardBatchDepth > 0) return render();
     const anchor = captureChatScrollAnchor();
@@ -14144,6 +14608,7 @@
     try { bindReadingKeeper(); } catch (_) {}
     renderStreamNow();
   }
+  // 无新鲜缓存的冷切换：只做轻量清场并立即显示骨架屏，避免先跑一遍空态 renderStream 再被覆盖。
   function renderConversationSkeleton() {
     scheduleMsgNav(true);
     refreshOverview();
@@ -14182,9 +14647,11 @@
       if(frag)stream.append(frag);
       else if(list.some((m,i)=>cards.get(m.id).node!==stream.children[i]))for(const m of list)stream.append(cards.get(m.id).node);
       layoutCompactCards(stream,events,meta,opened);
+      // 已有卡片重排会打乱滚动位置，已贴底且不在定位态时立即贴回底部；loadOlder 期间 follow 为 false 不受影响。
       if(hadCards && follow && !scrollPositioning)commitScrollBottomNow();
       return;
     }
+    // 后端单页最多 20 条；超长首屏先同步渲染末 20 条，剩余历史在定位护盾内静默补齐。
     let end=list.length-20;
     const initialFrag=document.createDocumentFragment();
     for(let i=end;i<list.length;i++){updateCard(list[i],i,initialFrag);initialFrag.append(cards.get(list[i].id).node);}
@@ -14196,10 +14663,12 @@
       if(state.messages!==list || end<=0 || cards.size===list.length){initialPrependPending=false;return;}
       const sc=$('chatScroll'),anchor=stream.firstElementChild,top=anchor?.getBoundingClientRect().top;
       const start=Math.max(0,end-8),frag=document.createDocumentFragment();
+      // 历史补帧也按整批渲染处理，避免逐卡采集锚点与冻结高度。
       runCardBatch(() => {
         for(let i=start;i<end;i++){updateCard(list[i],i,frag);frag.append(cards.get(list[i].id).node);}
       });
       stream.prepend(frag);
+      // 护盾内补帧后同步刷新程序滚动窗口并贴底，完成前不提前显影。
       if(follow){if(scrollPositioning)commitScrollBottomNow();else scrollBottom();}
       else if(anchor){sc.scrollTop+=anchor.getBoundingClientRect().top-top;lastTrackedScrollTop=sc.scrollTop;}
       end=start;
@@ -14232,6 +14701,7 @@
     view.pendingTurns.clear();
     if (!queued.length) return;
     const sc = view === mainMessageView && typeof document !== 'undefined' ? $('chatScroll') : null;
+    // 先读完旧滚动范围，再批量写 DOM；写完后只走一次统一贴底提交。
     const prevMaxTop = sc ? effectiveChatMaxScrollTop(sc) : -1;
     const painted = [];
     let hadStreaming = false;
@@ -14250,6 +14720,7 @@
         const epoch = navigation;
         commitScrollBottomNow();
         const nextMaxTop = sc ? effectiveChatMaxScrollTop(sc) : -1;
+        // 与旧单消息路径一致：滚动范围未变且已在底部容差内时不额外排贴底帧。
         if (!sc || !hadStreaming || nextMaxTop !== prevMaxTop || Math.abs(nextMaxTop - (Number(sc.scrollTop) || 0)) > 1) {
           scheduleFollowScrollBottom();
         }
@@ -14280,6 +14751,7 @@
       view.streamFrame = raf.call(typeof window !== 'undefined' ? window : globalThis, tick);
       return;
     }
+    // 无 rAF 的 VM/单测环境保留定时器降级，首个窗口与旧行为一致等待 50ms。
     const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
     const delay = force ? 0 : view.streamHasFlushed
       ? Math.max(0, STREAM_RENDER_INTERVAL_MS - (now - view.streamLastFlushAt))
@@ -14300,6 +14772,7 @@
     const sc=view===mainMessageView&&typeof document!=='undefined'?$('chatScroll'):null;
     const prevMaxTop=sc?effectiveChatMaxScrollTop(sc):-1;
     updateCard(msg,index,null,view);
+    // 所有 WS 绘制入口（首帧、晋升、正文增量、终态）都在 DOM 提交后同任务落底。
     if(view===mainMessageView){
       const epoch=navigation;
       if(follow&&!scrollPositioning){
@@ -14327,9 +14800,11 @@
         for (const view of messageViews) cancelScheduledStreamFrame(view);
         return;
       }
+      // 回前台后立即在下一帧补齐脏队列，不受后台停留时长影响。
       for (const view of messageViews) if (view.pendingTurns.size) requestStreamFrame(view, true);
     });
   }
+  // 滚动定位状态：切换会话首帧先隐藏消息流，贴底完成后再显影，避免先露顶部再跳到底部的闪现。
   let scrollBottomRaf = 0;
   let followScrollRaf = 0;
   let scrollPositioning = false;
@@ -14337,6 +14812,8 @@
   let scrollRevealFallbackTimer = 0;
   let programmaticScrollUntil = 0;
   let lastTrackedScrollTop = 0;
+  // iPadOS Safari 跨进程滚动层（WKChildScrollView）在特定视口下可能将最大滚动偏移钳在 rawMaxTop - slack（<=80px）；
+  // 按视口尺寸与滚动区 clientHeight 记忆零用户手势下的原生回钳余量，既阻断流式增长期往复拉扯，也覆盖输入台横条伸缩恢复。
   const nativeBottomClampByCh = new Map();
   let nativeBottomClampViewportKey = '';
   let lastBottomCommitMeta = null;
@@ -14373,6 +14850,7 @@
     if (!sc) return 0;
     return effectiveChatMaxScrollTop(sc) - (Number(sc.scrollTop) || 0);
   }
+  // 真实内容底边间隙：只扣除阅读垫块，反映实际消息内容到视口底边的距离。
   function effectiveChatContentBottomGap(sc) {
     if (!sc) return 0;
     const k = readingKeeperState.s;
@@ -14395,6 +14873,7 @@
     if (!sc && typeof $ === 'function') sc = $('chatScroll');
     const now = readingNow();
     follow = false;
+    // 脱锁后短暂标记阅读意图并清空旧锚点，防止真实上滑被阅读保持层回写旧底部；停稳后再采集新锚点。
     markChatScrollIntent(220);
     if (scrollBottomRaf) { cancelAnimationFrame(scrollBottomRaf); scrollBottomRaf = 0; }
     if (followScrollRaf) { cancelAnimationFrame(followScrollRaf); followScrollRaf = 0; }
@@ -14403,10 +14882,12 @@
     if (sc) syncBackBottomButton(sc);
   }
   function noteNativeChatScrollClamp(sc) {
+    // 仅 Apple 触屏环境学习原生回钳，避免桌面浏览器把用户小幅上滑误判为 iPadOS 回钳。
     if (typeof document !== 'undefined' && !document.documentElement?.classList?.contains?.('is-apple-touch')) return false;
     if (!sc || !follow || !lastBottomCommitMeta) return false;
     const now = readingNow();
     const committedAt = Number(lastBottomCommitMeta.at);
+    // 仅最近一次贴底提交后的短暂窗口内，且用户超过 600ms 无任何滚动意图/手势时，才可能是 Safari 原生回钳。
     if (!Number.isFinite(committedAt) || now - committedAt > 180) return false;
     if (now - lastUserScrollIntentAt <= 600) return false;
     const k = readingKeeperState.s;
@@ -14414,6 +14895,7 @@
     syncNativeBottomClampViewport();
     const scrollH = Number(sc.scrollHeight) || 0, clientH = Number(sc.clientHeight) || 0;
     if (!(scrollH > 0 && clientH > 0)) return false;
+    // 仅排除内容变矮导致的正常钳制；放行首帧护盾期内及输入区增高（如 529->504->446）后的原生回钳。
     if (scrollH < lastBottomCommitMeta.sh - 1) return false;
     const rawMaxTop = Math.max(0, scrollH - clientH);
     const currentTop = Number(sc.scrollTop) || 0;
@@ -14432,31 +14914,38 @@
     }
     return false;
   }
+  // 进入定位态：隐藏消息流并取消所有待执行的补帧，等待贴底稳定后再显影。
   function beginScrollPositioning() {
     if (scrollRevealRaf) { cancelAnimationFrame(scrollRevealRaf); scrollRevealRaf = 0; }
     if (scrollRevealFallbackTimer) { clearTimeout(scrollRevealFallbackTimer); scrollRevealFallbackTimer = 0; }
     if (scrollBottomRaf) { cancelAnimationFrame(scrollBottomRaf); scrollBottomRaf = 0; }
     if (followScrollRaf) { cancelAnimationFrame(followScrollRaf); followScrollRaf = 0; }
     resetNativeBottomClampSlack();
+    // 无 document 的 VM 沙箱直接返回，避免后续 DOM 查询触发 ReferenceError
     if (typeof document === 'undefined') return;
     releaseReadingFloor();
     scrollPositioning = true; follow = true;
     const btn = $('backBottom'); if (btn) btn.hidden = true;
     const sc = $('chatScroll'); if (sc) sc.classList.add('is-positioning');
   }
+  // 退出定位态：显影消息流并清理待执行的显影帧与兜底定时器。
   function clearScrollPositioning() {
     if (scrollRevealRaf) { cancelAnimationFrame(scrollRevealRaf); scrollRevealRaf = 0; }
     if (scrollRevealFallbackTimer) { clearTimeout(scrollRevealFallbackTimer); scrollRevealFallbackTimer = 0; }
+    // 无 document 的 VM 沙箱直接返回，避免访问 chatScroll 触发 ReferenceError
     if (typeof document === 'undefined') return;
     scrollPositioning = false;
     const sc = $('chatScroll'); if (sc) sc.classList.remove('is-positioning');
   }
+  // 同步贴底一次，返回是否已真正落到最底部，供显影判定异步高度是否稳定。
   function commitScrollBottomNow() {
+    // 无 document 的 VM 沙箱直接返回 false，供调用方跳过后续显影判定
     if (typeof document === 'undefined') return false;
     const sc = $('chatScroll'), button = $('backBottom');
     if (!sc) return false;
     if (!readingKeeperState.s?.bound) { try { bindReadingKeeper(); } catch (_) {} }
     releaseReadingFloor();
+    // 计算扣除原生回钳余量后的有效最大滚动偏移；已在 1px 容差内时不再重复触发 setter 写入。
     const scrollH = Number(sc.scrollHeight) || 0, clientH = Number(sc.clientHeight) || 0;
     const targetTop = effectiveChatMaxScrollTop(sc);
     if (!Number.isFinite(sc.scrollTop) || Math.abs(targetTop - sc.scrollTop) > 1) {
@@ -14467,14 +14956,19 @@
     if (button) button.hidden = true;
     return Math.abs(effectiveChatMaxScrollTop(sc) - sc.scrollTop) <= 2;
   }
+  // 首帧落底：连续两帧确认贴底后显影，rAF 被系统暂停时用短定时器兜底。
   function settleScrollReveal(epoch = navigation) {
+    // 无 document 的 VM 沙箱直接返回，避免提交贴底与显影时访问 DOM
     if (typeof document === 'undefined') return;
+    // 首帧已把待回答卡片精准定位到非底部时，显影不得再执行贴底把视图拉离问题。
     if (scrollPositioning && activeThreadForInlineQuestions()?.pending_question && !follow) {
       clearScrollPositioning();
       return;
     }
+    // 超长首屏仍在补帧时保持护盾，避免末段先显影后 prepend 造成二次回跳。
     if(initialPrependPending){if(scrollPositioning)return;initialPrependPending=false;}
     const locatingPending=Boolean(scrollPositioning&&activeThreadForInlineQuestions()?.pending_question&&follow);
+    // 待回答首帧先让自动定位落位；若定位未成功，后续显影判定仍会贴底并解除护盾。
     if(!locatingPending)commitScrollBottomNow();
     if (!scrollPositioning) return;
     if (scrollRevealRaf) cancelAnimationFrame(scrollRevealRaf);
@@ -14492,6 +14986,7 @@
       scrollRevealRaf = requestAnimationFrame(step);
     };
     scrollRevealRaf = requestAnimationFrame(step);
+    // 兜底定时器：防止切后台 rAF 暂停时消息流停留在隐藏态。
     scrollRevealFallbackTimer = setTimeout(() => {
       scrollRevealFallbackTimer = 0;
       if (epoch !== navigation || !scrollPositioning) return;
@@ -14499,6 +14994,7 @@
       clearScrollPositioning();
     }, 120);
   }
+  // 非强制贴底合帧：同一帧内渲染与观察器重复请求只提交一次，无 rAF 沙箱保持同步兼容。
   function scheduleFollowScrollBottom() {
     if (!follow || typeof document === 'undefined') return;
     if (typeof requestAnimationFrame !== 'function') { commitScrollBottomNow(); return; }
@@ -14510,6 +15006,7 @@
     });
   }
   function scrollBottom(force = false) {
+    // 无 document 的 VM 沙箱直接返回，避免查询 chatScroll 触发 ReferenceError
     if (typeof document === 'undefined') return;
     const sc = $('chatScroll'), epoch = navigation;
     if (!sc) return;
@@ -14520,6 +15017,7 @@
         settleScrollReveal(epoch);
         return;
       }
+      // 合并强制贴底请求，仅在同一会话且用户未上滑时执行单帧保底。
       if (scrollBottomRaf) cancelAnimationFrame(scrollBottomRaf);
       scrollBottomRaf = requestAnimationFrame(() => {
         scrollBottomRaf = 0;
@@ -14530,7 +15028,9 @@
       scheduleFollowScrollBottom();
     }
   }
+
   const subagentLabels = {codex:'Codex', claude:'Claude', agy:'Antigravity', droid:'Droid', kimi:'Kimi', glm:'GLM', workbuddy:'WB国内', workbuddy_intl:'WB国际', muse:'Muse', pi:'Pi', openclaw:'OpenClaw'};
+  // 执行模式白名单与中文文案：managed_auto 为托管自动，常规读写放行，越界/高危弹卡审批。
   const modeLabels = {auto:'读写执行', plan:'只读规划', delegate:'主审子做', managed_auto:'托管自动'};
   const modeDescriptions = {
     auto:'当前主模型直接读写工作区并执行命令',
@@ -14539,6 +15039,7 @@
     managed_auto:'常规读写放行，删改越界与高危命令弹卡审批'
   };
   const VALID_PERMISSION_MODES = Object.freeze(['auto','plan','delegate','managed_auto']);
+  // 模式选项悬停说明：统一从 labels/descs 取值，避免与菜单渲染漂移。
   function applyModeButtonHints(root){
     if(!root || typeof root.querySelectorAll!=='function')return;
     root.querySelectorAll('.mode-segments [data-mode]').forEach(btn=>{
@@ -14549,8 +15050,10 @@
       btn.setAttribute?.('aria-label',desc ? `${label}：${desc}` : label);
     });
   }
+
   let modeMenu = null;
   const nativeAccountCatalogs = new Map();
+  // 旧 Droid 选择存了 CLI 序号，仅用对应账号已安装目录还原。本次选择与提交均保留稳定模型名。
   function stableDroidModel(engine,account,model){
     if(engine!=='droid')return model;
     const sequence=/^custom:TailAI-Gateway-(\d+)$/.exec(model||'');
@@ -14585,6 +15088,7 @@
     const presets=spec.native_preset_models;
     return {...spec,gateway_binding:null,default_model:'',preset_models:Array.isArray(presets)?presets:[]};
   }
+  // 按模型反查其所属的自定义网关账号；同名模型按用户当前账号优先，避免默认账号误承接网关模型。
   function gatewayAccountSupportsModel(engine,account,model){
     if(!gatewayAccountBinding(engine,account))return false;
     const id=String(model||'').trim();
@@ -14604,6 +15108,7 @@
     if(/^(?:tailai_gateway\/|custom:TailAI-Gateway-)/.test(id))return true;
     return Boolean(matchingGatewayAccount(engine,id));
   }
+  // 异构渠道即使旧数据没有锁表，也要把合法网关账号带给发送链路；纯同渠道引擎始终回空保持自动。
   function implicitGatewaySubagentAccount(engine,model,account=''){
     if(!hasHeterogeneousGatewayAccounts(engine))return '';
     const requested=canonicalCliAccount(engine,String(account||'').trim());
@@ -14611,6 +15116,8 @@
     if(matched)return matched;
     return gatewayAccountBinding(engine,requested)?requested:'';
   }
+  // 子代理账号选择：'__auto__' 显式回到自动；未传时按锁定态（独立锁优先、异引擎可跟随主锁）；
+  // 传入具体账号时视为显式锁定。自动态仍按当前生效账号解析模型目录，保证模型/深度完整可用。
   function subagentSelection(engine, requestedAccount, mainEngine=state.selectedEngine){
     const prefs=state.uiPrefs, saved=prefs.subagent_models?.[engine], isDefault=engine===prefs.default_subagent;
     const group=engineGroup(engine),heterogeneous=hasHeterogeneousGatewayAccounts(engine);
@@ -14621,11 +15128,14 @@
     const autoMode=requestedAccount==='__auto__';
     let account='', locked=false;
     if(autoMode){
+      // 显式恢复自动：账号置空，模型目录继续沿用当前生效账号。
       account='';locked=false;
     }else if(requestedAccount){
+      // 显式指定具体账号：校验存在后视为锁定，缺失时回落到当前生效账号。
       account=exists(requestedAccount)?requestedAccount:fallbackAccount();
       locked=Boolean(account);
     }else{
+      // 未显式传入：优先独立子代理锁，异引擎时可参考该引擎的主账号锁；同引擎主锁不替子代理上锁。
       const subLock=canonicalCliAccount(engine,String(prefs.subagent_account_locks?.[engine] || '').trim());
       if(exists(subLock)){
         account=subLock;locked=true;
@@ -14633,6 +15143,7 @@
         const mainLock=String(lockedMainAccount(engine) || '').trim();
         if(exists(mainLock)){account=mainLock;locked=true;}
       }
+      // 旧偏好可能只存了网关模型而丢失账号：按模型反查归属，避免把 tailai_gateway 模型塞给默认原生账号。
       if(!account&&heterogeneous){
         const savedModel=saved?.model||(isDefault&&prefs.default_subagent_model)||'';
         if(exists(storedAccount)&&gatewayAccountBinding(engine,storedAccount)&&
@@ -14640,8 +15151,10 @@
         else account=matchingGatewayAccount(engine,savedModel,[storedAccount,activeAccount]);
       }
     }
+    // 模型目录按目标账号解析；自动态回落到当前生效账号，确保模型列表与深度选项完整。
     const specAccount=autoMode ? (heterogeneous?fallbackAccount():(group.active || '')) : (account || fallbackAccount());
     let spec=subagentAccountSpec(engine,specAccount);
+    // WorkBuddy 国际站账号优先使用站点模型目录，并过滤中国站专属模型，防止子代理跨站错配。
     const wbIntlModels=typeof workbuddyInternationalModelList==='function'
       ? workbuddyInternationalModelList(engine,specAccount,spec,spec.preset_models) : null;
     if((engine==='workbuddy'||engine==='workbuddy_intl') && wbIntlModels){
@@ -14649,6 +15162,7 @@
         ? workbuddyCompatibleDefaultModel(engine,specAccount,spec) : (spec.default_model || '');
       spec={...spec,preset_models:wbIntlModels,default_model:compatibleDefault || spec.default_model || ''};
     }
+    // 自动态即使账号为空也从当前生效账号延续合法的模型/深度；显式换号时按目标目录重算。
     const keepChoice=autoMode || !requestedAccount || account===(storedAccount || activeAccount);
     let savedModel=keepChoice?stableDroidModel(engine,specAccount,saved?.model || (isDefault&&prefs.default_subagent_model) || ''):'';
     if((engine==='workbuddy'||engine==='workbuddy_intl') && specAccount && typeof workbuddyAccountSite==='function'
@@ -14664,6 +15178,7 @@
       effort=keepChoice&&match?(saved?.effort || (isDefault&&prefs.default_subagent_effort) || ''):'';
     }else if(heterogeneous&&savedModel&&!spec.preset_models?.some(row=>row.id===savedModel||row.label===savedModel)&&
       isForeignGatewayModel(engine,specAccount,savedModel)){
+      // 当前账号目录不兼容的网关模型只作失效数据处理，不能跨账号冒充已选。
       model=spec.default_model||'';effort='';
     }else{
       model=savedModel || spec.default_model || '';
@@ -14671,6 +15186,7 @@
     }
     return {account,locked,spec,model,effort,effectiveAccount:specAccount};
   }
+  // AGY 同账号原生编排仅放行配置中的主模型与子模型，跨账号或网关绑定均回退子进程。
   function agyNativeOrchestratorTarget(){
     if(state.permissionMode!=='delegate' || state.uiPrefs?.agy_native_orchestrator===false)return null;
     const fallback={
@@ -14705,14 +15221,18 @@
     }
     return targets[main.baseModel] || null;
   }
+  // 当前会话是否启用了独立的子代理覆盖。
   function hasThreadSubagentOverride(){
     return Boolean(typeof getThreadSubagentOverride==='function' && getThreadSubagentOverride());
   }
+  // 子代理摘要：引擎/账号 + 模型，胶囊与悬浮提示共用同一口径。
+  // 自动态不展示账号名；锁定时以「锁:账号」明确标注，避免两种状态混淆。
   function subagentShortSummary(){
     const opt=subagentOptions();
     return [...subagentDisplay(opt.default_subagent,opt.default_subagent_account,{locked:opt.default_subagent_account_locked}),
       opt.default_subagent_model || '默认模型'].join(' · ');
   }
+  // 统一主审与子代理的比较口径：agy 的深度编码在模型名后缀里，需要剥离后再比较。
   function normalizedModelAndDepth(engine,model,effort){
     const id=String(engine||'').toLowerCase(),rawModel=String(model||'');
     const baseModel=(id==='agy' ? rawModel.replace(depthSuffix,'') : rawModel).trim().toLowerCase();
@@ -14720,20 +15240,25 @@
     const level=String(effort||'').trim().toLowerCase();
     return {engine:id,baseModel,depth:suffix || (level==='default' ? '' : level)};
   }
+  // 主审与执行子代理同引擎、同基模型、同有效深度且账号不冲突时判定为同源。
   function isSameReviewerExecutor(){
     const opt=subagentOptions();
     if(!opt.default_subagent || !state.selectedEngine)return false;
+    // 主模型缺省时回落到引擎默认模型，避免空字符串被当成“同源”。
     const mainSpec=typeof getEngineSpec==='function' ? getEngineSpec(state.selectedEngine) : null;
     const mainModel=state.selectedModel || mainSpec?.default_model || '';
     const main=normalizedModelAndDepth(state.selectedEngine,mainModel,state.selectedEffort);
     const sub=normalizedModelAndDepth(opt.default_subagent,opt.default_subagent_model,opt.default_subagent_effort);
+    // 两侧都没有明确模型时不做同源判定，避免极简空配置误报。
     if(!main.baseModel && !sub.baseModel)return false;
     if(main.engine!==sub.engine || main.baseModel!==sub.baseModel || main.depth!==sub.depth)return false;
+    // 局部单测环境可能未加载 engineGroup，缺失时按无账号处理。
     const activeAccount=eng=>(typeof engineGroup==='function' ? engineGroup(eng)?.active : '') || '';
     const mainAccount=state.selectedAccountMode==='fixed'?state.selectedAccount:activeAccount(state.selectedEngine);
     const subAccount=opt.default_subagent_account || activeAccount(opt.default_subagent);
     return !mainAccount || !subAccount || mainAccount===subAccount;
   }
+  // 首轮默认升一档：开启返工升档且分组同时具备 high 与更高档时，优先落到 high。
   function recommendedInitialEffort(group){
     if(state.uiPrefs?.subagent_escalate_effort===false)return null;
     const opts=group?.options || [];
@@ -14741,6 +15266,7 @@
     if(!opts.some(opt=>['xhigh','max','ultra'].includes(opt.level)))return null;
     return opts.find(opt=>opt.level==='high') || null;
   }
+  // ignoreThreadOverride 为 true 时忽略本会话临时覆盖，返回全局默认配置（供「全局默认」页签编辑）。
   function subagentOptions({ignoreThreadOverride=false,thread=state.activeThread}={}) {
     const prefs=state.uiPrefs, legacy=isLegacyProvider(state.defaultSubagent);
     const target=legacy&&legacyCliTarget(state.defaultSubagent);
@@ -14748,13 +15274,17 @@
     const mainEngine=thread && thread.id!==state.activeThreadId ? thread.preferred_engine : state.selectedEngine;
     const selection=subagentSelection(id,target?.account,mainEngine);
     const {model,effort}=selection;
+    // 读取「全局默认」锁定态：只有独立子代理锁，或异引擎沿用主账号锁时，才算明确锁定。
+    // 同引擎仅主模型锁定时子代理仍按自动模式处理，避免两套锁互相绑死。
     const lockInfo=typeof lockedSubagentAccount==='function'
       ? lockedSubagentAccount(id,{ignoreThreadOverride:true})
       : {account:String(state.uiPrefs?.subagent_account_locks?.[id] || '').trim(),source:String(state.uiPrefs?.subagent_account_locks?.[id] || '').trim()?'subagent':''};
     const accountLocked=Boolean(lockInfo?.account)&&(lockInfo.source==='subagent' || (lockInfo.source==='engine' && id!==mainEngine));
+    // 旧版 provider 自带账号时沿用其显式选择；异构网关账号即使没有锁表也必须随发送选项保留。
     const implicitAccount=implicitGatewaySubagentAccount(id,selection.model,selection.effectiveAccount);
     const account=accountLocked ? lockInfo.account : (target?.account ? selection.account : implicitAccount);
     const options={subagent_escalate_effort:prefs.subagent_escalate_effort,
+      // 该开关同时供执行链路读取，缺省视为开启。
       agy_native_orchestrator:prefs.agy_native_orchestrator!==false,
       default_subagent:id,default_subagent_model:model,default_subagent_effort:effort,default_subagent_account:account,
       default_subagent_account_locked:accountLocked || Boolean(target?.account),
@@ -14762,10 +15292,14 @@
       subagent_account_max_concurrency:subagentAccountConcurrency(prefs.subagent_account_max_concurrency),
       subagent_step_timeout:runtimePref('subagent_step_timeout'),subagent_verify_rounds:runtimePref('subagent_verify_rounds'),
       delegate_review_rounds:runtimePref('delegate_review_rounds'),default_subagent_timeout:runtimePref('default_subagent_timeout'),
+      // 高门槛顾问位：随发送选项整包透传，后端 _sanitize_ui_prefs 按同名键接线。
+      // 顾问位缺省关闭、引擎缺省随推荐（空串）。
       advisor_enabled:prefs.advisor_enabled===true,
       advisor_harness:String(prefs.advisor_harness||''),advisor_gate_limit:advisorGateLimit(prefs.advisor_gate_limit)};
+    // 本会话覆盖优先于全局默认，且只影响选项计算，不回写 state.uiPrefs。
     const ov=!ignoreThreadOverride && typeof getThreadSubagentOverride==='function'?getThreadSubagentOverride(thread?.id || activeThreadOverrideKey(), thread):null;
     if(ov?.harness){
+      // 本会话显式锁定且账号非空时保留账号；否则按显式自动处理，清空账号并同步锁定标记。
       const threadLocked=Boolean(ov.account_locked && ov.account);
       Object.assign(options,{default_subagent:ov.harness,default_subagent_model:ov.model,
         default_subagent_effort:ov.effort,default_subagent_account:threadLocked?ov.account:'',
@@ -14781,8 +15315,10 @@
     return id==='codex'?'Codex':subagentLabels[id] || state.engines.find(item=>item.id===id)?.name ||
       harnessRows?.find(item=>item.id===id)?.name || (isLegacyProvider(id)?legacyProviderName(id):id);
   }
+  // 子代理展示名：显式锁定时在账号名前标注「锁:」，与自动跟随账号区分。
   function subagentDisplay(id,account,opts={}){
     const rawName=account?accountName(id,account):'';
+    // WorkBuddy 账号追加站点标识，便于主审与子代理确认当前槽位归属站点。
     const siteName=rawName && id==='workbuddy' && typeof workbuddyAccountSite==='function' && typeof workbuddySiteText==='function'
       ? workbuddySiteText(workbuddyAccountSite(id,account)) : '';
     const name=rawName && siteName ? `${rawName} · ${siteName}` : rawName;
@@ -14799,10 +15335,12 @@
     return n<=1?1:n===2?2:n<=4?4:n<=6?6:8;
   }
   function subagentLockWait(value){return Math.max(30,Math.min(300,runtimeInteger(value,180)));}
+  // 单账号并发上限：仅接受设置面板提供的档位，0 表示不限，缺省或非法值回退默认 2 路。
   function subagentAccountConcurrency(value){
     const n=runtimeInteger(value,2);
     return [0,1,2,3,4,6].includes(n)?n:2;
   }
+  // 高门槛顾问位 5 小时自动关口上限：缺省 3 次，非整数或越界一律收敛回 1~10。
   function advisorGateLimit(value){return Math.max(1,Math.min(10,runtimeInteger(value,3)));}
   function syncModeChip() {
     const mode=state.permissionMode, chip=$('modeChipBtn');
@@ -14812,11 +15350,13 @@
       default_subagent_timeout:timeout,delegate_review_rounds:rounds,subagent_lock_wait_sec:lockWait,delegate_max_parallel:parallel,
       subagent_account_max_concurrency:accountConcurrency}=subagentOptions();
     const depth=displayedDepth(id,model,effort);
+    // 仅锁定时展示账号名（带「锁:」前缀），自动态保持引擎 · 模型 · 深度的清爽摘要。
     const parts=[...subagentDisplay(id,account,{locked:accountLocked}),model||'默认模型',depth||'默认'];
     const threadScope=typeof hasThreadSubagentOverride==='function'&&hasThreadSubagentOverride();
     chip?.classList.toggle('is-plan-mode',mode==='plan');chip?.classList.toggle('is-delegate-mode',mode==='delegate');
     chip?.classList.toggle('is-managed-auto-mode',mode==='managed_auto');
-    if(chip){
+    if(chip && chip.style){
+      // 托管自动胶囊用柔和中性色，沿用宿主变量随浅/深色切换；其他模式恢复原样式。
       if(mode==='managed_auto'){
         chip.style.color='var(--ink-2,#5b6472)';
         chip.style.backgroundColor='var(--surface-soft,#f3f5f9)';
@@ -14829,7 +15369,9 @@
     $('modelModeCombo')?.classList.toggle('is-delegate-mode',mode==='delegate');
     $('modelModeCombo')?.classList.toggle('is-managed-auto-mode',mode==='managed_auto');
     const nativeOrch=mode==='delegate'&&typeof agyNativeOrchestratorTarget==='function'?agyNativeOrchestratorTarget():null;
+    // 命中原生直通时突出主模型；未命中时完整保留原有子代理摘要与作用域文案。
     const modeChipText=$('modeChipText');
+    // 委派模式底栏只展示紧凑短标签（如「主审 · WB国际」），完整明细保留在 chip.title 与模型弹窗中。
     const shortSubagent=()=>{
       if(id==='workbuddy_intl')return 'WB国际';
       if(id==='workbuddy'){
@@ -14838,9 +15380,14 @@
       }
       return agentName(id);
     };
+    // 同引擎自动态用紧凑短标签；跨引擎或显式锁定账号时保留完整摘要，便于确认引擎、模型与锁定归属。
+    const sameEngineSub=Boolean(id && state.selectedEngine && id===state.selectedEngine);
     if(modeChipText)modeChipText.textContent=mode==='delegate'
-      ? (nativeOrch?'原生编排 · '+nativeOrch.short+(threadScope?' · 本会话':''):'主审 · '+shortSubagent()+(threadScope?' · 本会话':''))
+      ? (nativeOrch?'原生编排 · '+nativeOrch.short+(threadScope?' · 本会话':'')
+        :(accountLocked || !sameEngineSub)?`${parts.join(' · ')}${threadScope?' · 本会话':''}`
+        :'主审 · '+shortSubagent()+(threadScope?' · 本会话':''))
       : mode==='plan'?'只读规划':mode==='managed_auto'?'托管自动':'读写执行';
+    // 局部单测环境可能未加载 engineGroup；主审未选引擎时不输出主审前缀。
     const activeAccount=eng=>(typeof engineGroup==='function' ? engineGroup(eng)?.active : '') || '';
     const reviewerAccount=state.selectedAccountMode==='fixed'?state.selectedAccount:activeAccount(state.selectedEngine);
     const reviewer=state.selectedEngine?[...subagentDisplay(state.selectedEngine,reviewerAccount),state.selectedModel||'默认模型'].join(' · '):'';
@@ -14852,6 +15399,7 @@
       : `${labels[mode]} · ${descs[mode]||''}`;
   }
   function setPermissionMode(mode,silent=false,syncGlobalMode=true){
+    // 模式校验白名单：仅接受 auto / plan / delegate / managed_auto，未知值静默拒绝。
     if(typeof modeLabels==='undefined'||!VALID_PERMISSION_MODES.includes(mode)||!Object.hasOwn(modeLabels,mode))return;
     state.permissionMode=mode;rememberModelChoice(true,syncGlobalMode);syncControlsUI();renderStream();
     if(!silent)showToast(`已选择${modeLabels[mode]}${mode==='delegate'?' · '+agentName(subagentOptions().default_subagent):''}`);
@@ -14881,48 +15429,68 @@
     if(active?.matches?.('#contextChipBtn, #speedChip, #modeChipBtn'))active.blur();
   }
   function closeModePopover(focus=false){
+    // 兼容旧调用：子代理页签就是统一浮层，不再操作隐藏占位。
     if(modelMenu?.tab==='subagent'){closeModelMenu(focus);return;}
     modeMenu=null;const placeholder=$('modePopover');if(placeholder)placeholder.hidden=true;
   }
   function positionModePopover(){
     if(modelMenu?.tab==='subagent')positionModelMenu();
   }
+  // 全局作用域显式切换子代理账号时，同步把该账号设为对应引擎的全局默认账号，
+  // 避免「子代理已用小号、用量页仍显示旧全局账号」的割裂。
   function syncGlobalAccountForSubagent(engine,account,opts={}){
+    // 同引擎共用账号（主审/子代理同号）、未选引擎或仅本会话作用域一律不切全局账号。
     if(!engine || !account || modeMenu?.scope==='thread')return;
     if(!state.selectedEngine || engine===state.selectedEngine)return;
+    // 沙盒或局部单测环境可能未加载账号相关工具函数，缺失时不做任何同步。
     if(typeof engineGroup!=='function' || typeof accountUrl!=='function' || typeof apiFetch!=='function')return;
     const grp=engineGroup(engine);
     if(!grp || !Array.isArray(grp.items))return;
     if(!grp.items.some(row=>row.id===account) || grp.active===account)return;
+    // 显式锁定时携带 lock 意图，交由后端同步维护主子账号锁；未指定时不传该字段。
     const body={account, main_engine: state.selectedEngine || "", sync_subagent: false};
     if(typeof opts?.lock==='boolean')body.lock=opts.lock;
     apiFetch(accountUrl(engine)+'/switch',{method:'POST',silent:true,body:JSON.stringify(body)}).then(res=>{
+      // 仅在返回结构可识别时回填账号组；网络失败或桩返回其他结构时静默兜底，不影响子代理偏好保存。
       const next=Array.isArray(res?.group?.items)?res.group:(Array.isArray(res?.items)?res:null);
       if(!next)return;
+      // 账号回填函数缺失时跳过更新，但仍执行后续安全重绘。
       if(typeof accountChanged==='function')return Promise.resolve(accountChanged(engine,next,{preserveModel:true})).then(()=>{
+        // 同步完成后刷新用量页，「子代理在用」标签即时跟随新账号。
         if(typeof usageVisible==='function' && usageVisible() && typeof redrawUsageView==='function')redrawUsageView();
       });
       if(typeof usageVisible==='function' && usageVisible() && typeof redrawUsageView==='function')redrawUsageView();
     }).catch(()=>{});
   }
+  // 全局切号后反向同步子代理账号：把仍指向旧账号的子代理偏好改绑到新账号，
+  // 已显式锁定的子代理配置保持用户意图，避免覆盖用户自己的选择。
   function syncSubagentAccountForGlobalSwitch(engine,account,previousAccount="",opts={}){
     if(!engine || !state?.uiPrefs)return false;
     const target=String(account||"").trim(), prev=String(previousAccount||"").trim();
     const removed=String(opts?.removedAccount||"").trim(), mainEng=String(state.selectedEngine||"").trim();
+    // 切到空账号只在本次确实删除了某个账号时才有同步意义。
     if(!target && !removed)return false;
     const prefs=state.uiPrefs, saved=prefs.subagent_models?.[engine], patch={};
     const subLock=String(prefs.subagent_account_locks?.[engine] || "").trim();
+    // 被删除账号正是该引擎的独立子代理锁时先清锁，避免锁指向已不存在的账号。
     const removedLock=Boolean(removed)&&subLock===removed;
     if(removedLock)patch.subagent_account_locks={[engine]:""};
+    // 清锁后该引擎回到自动模式，其余情形仍以独立子代理锁为准。
     const independentLock=Boolean(subLock)&&!removedLock;
+    // 同引擎分号且存在独立子代理锁：这是用户显式选择，除删号清锁外绝不覆盖账号绑定。
     if(!independentLock){
+      // 自动模式：不写 default_subagent_account，也不给该引擎上锁；只同步模型条目的账号引用，
+      // 保持模型/深度在后续显式选号时仍可延续。
       if(saved && typeof saved==='object' && String(saved.account||"").trim()!==target){
         patch.subagent_models={[engine]:{...saved,account:target}};
       }
     }else if(engine!==mainEng){
+      // 异引擎存在独立子代理锁且目标变更：锁表与账号绑定一并跟随新账号。
       if(target!==subLock)patch.subagent_account_locks={[engine]:target};
+      // 该引擎正是当前生效的默认子代理时，同步顶层账号并保留/重算模型与深度。
       if((state.defaultSubagent || prefs.default_subagent)===engine){
         patch.default_subagent_account=target;
+        // 目标账号绑定了不兼容网关时按该账号的可用预设重算模型/深度，否则沿用原选择。
         const choice=gatewayAccountBinding(engine,target) ? subagentSelection(engine,target) : null;
         const model=choice ? choice.model : (saved?.model || prefs.default_subagent_model || "");
         const effort=choice ? choice.effort : (saved?.effort || prefs.default_subagent_effort || "");
@@ -14938,14 +15506,19 @@
     try { if(typeof usageVisible==='function' && usageVisible() && typeof redrawUsageView==='function') redrawUsageView(); } catch (_) {}
     return true;
   }
+  // 提交子代理选择：locked 为 true/false 时显式锁定/解锁，缺省时仅切引擎/模型/深度并保留现有锁态。
   function commitSubagent(id,model,effort,account=subagentOptions().default_subagent_account,opts={}){
+    // 已保存会话写入云端覆盖，草稿在首次发送时一同保存。
     if(modeMenu?.scope==='thread' && typeof setThreadSubagentOverride==='function'){
       let nextAccount='',nextLocked=false;
       if(opts?.locked===true){
+        // 显式锁定：账号非空才算真正锁定。
         nextAccount=String(account||'');nextLocked=Boolean(nextAccount);
       }else if(opts?.locked===false){
+        // 显式解锁：回到自动，账号一并清空。
         nextAccount='';nextLocked=false;
       }else{
+        // 未指定锁定态：沿用当前本会话/有效锁定态，绝不把自动误写成锁定或反向清锁。
         const lockInfo=typeof lockedSubagentAccount==='function'
           ? lockedSubagentAccount(id,{ignoreThreadOverride:false})
           : {account:'',source:''};
@@ -14955,106 +15528,180 @@
       }
       setThreadSubagentOverride(activeThreadOverrideKey(),{harness:id,model,effort,account:nextAccount,account_locked:nextLocked});
       syncModeChip();renderModePopover();
+      // 本会话覆盖虽不发切号请求，打开中的用量页仍需立即刷新「子代理在用」标识。
       if(typeof usageVisible==='function' && usageVisible() && typeof redrawUsageView==='function')redrawUsageView();
       return;
     }
     state.defaultSubagent=id;
     const patch={default_subagent:id,default_subagent_model:model,default_subagent_effort:effort};
     if(opts?.locked===true){
+      // 显式锁定：写入独立子代理锁，并在异引擎时同步该引擎的主审锁与全局活跃账号。
       Object.assign(patch,{default_subagent_account:account,subagent_account_locks:{[id]:account},
         subagent_models:{[id]:{model,effort,account}}});
       if(id!==state.selectedEngine && account)patch.account_locks={[id]:account};
     }else if(opts?.locked===false){
+      // 显式解锁：清除独立子代理锁并回空账号；异引擎若存在主审锁也一并解除。
       Object.assign(patch,{default_subagent_account:'',subagent_account_locks:{[id]:''},
         subagent_models:{[id]:{model,effort,account:''}}});
       if(id!==state.selectedEngine && typeof lockedMainAccount==='function' && lockedMainAccount(id))patch.account_locks={[id]:''};
     }else{
+      // 未指定锁定态：只保存引擎/模型/深度，完全不动 account_locks 与 subagent_account_locks。
       const currentLocked=typeof lockedSubagentAccount==='function'
         ? lockedSubagentAccount(id,{ignoreThreadOverride:true}) : null;
       const keepLock=Boolean(currentLocked)&&(currentLocked.source==='subagent'||
         (currentLocked.source==='engine'&&id!==state.selectedEngine));
       const keptAccount=keepLock?String(currentLocked.account||''):'';
+      // 改深度/切模型不再清空异构渠道账号：显式锁优先，否则保留传入或按模型反查得到的网关账号。
       const effectiveAccount=keptAccount||implicitGatewaySubagentAccount(id,model,account);
       Object.assign(patch,{default_subagent_account:effectiveAccount,subagent_models:{[id]:{model,effort,account:effectiveAccount}}});
     }
+    // 只提交本次改动的单个子代理条目，由 saveUiPrefs 在本地与远端分别按键浅合并。
     saveUiPrefs(patch);
+    // 异引擎显式锁定时同步全局默认账号；其余显式 syncGlobalAccount 调用保持兼容。
     if(opts?.locked===true && id!==state.selectedEngine)syncGlobalAccountForSubagent(id,account,{lock:true});
     else if(opts?.syncGlobalAccount)syncGlobalAccountForSubagent(id,account,typeof opts.locked==='boolean'?{lock:opts.locked}:{});
     syncModeChip();renderModePopover();
+    // 同引擎分号切换（不触发切号请求）时同样刷新用量页的「子代理在用」标识。
     if(typeof usageVisible==='function' && usageVisible() && typeof redrawUsageView==='function')redrawUsageView();
   }
+  // 主模型页签由统一浮层控制器绘制；初始化绑定后挂接出口区，两个页签都落在同一弹窗内。
   let modelPopoverEgressHooked=false;
   function hookModelPopoverEgress(){
     if(modelPopoverEgressHooked)return;
     const base=renderUnifiedModelPopover;
     renderUnifiedModelPopover=function(tab,bodyHtml,footerHtml){
       base(tab,bodyHtml,footerHtml);
-      if(tab==='main')renderModelPopoverEgress();
+      const pop=$('modelPopover');
+      // 仅主模型页签挂载出口固定栏；切到子代理页签时立即清理残留节点。
+      if(tab==='main' && pop?.getAttribute('data-popover-tab')==='main')renderModelPopoverEgress();
+      else pop?.querySelector('.mp-egress-section')?.remove();
     };
     modelPopoverEgressHooked=true;
   }
+  // 统一读取主对话当前引擎的真实生效出口，避免高亮仍停留在失效的临时选择上。
+  function resolveModelPopoverEgressInfo(){
+    const engineId=state.selectedEngine || '';
+    return typeof resolveEffectiveExitInfo==='function'
+      ? resolveEffectiveExitInfo(engineId, state.selectedExit)
+      : null;
+  }
+  // 模型/模式弹窗内的出口线路区：直接复用出口状态与切换逻辑，避免手机端再套一层线路弹窗。
   function syncModelPopoverEgress(){
     const pop=$('modelPopover'),section=pop?.querySelector('.mp-egress-section');
     if(!pop||!section)return;
-    const info=typeof resolveEffectiveExitInfo==='function'?resolveEffectiveExitInfo():null;
-    const currentExit=info?.exit || state.exits.find(item=>item.id===info?.id) || null;
-    const currentName=info?.shortName || info?.name || (typeof exitDisplayShortName==='function'&&currentExit?exitDisplayShortName(currentExit):'') || info?.id || '待确认';
+    // 子代理页签绝不展示主对话出口区。
+    if(pop.getAttribute('data-popover-tab')!=='main'){
+      section.remove();
+      return;
+    }
+    const effective=resolveModelPopoverEgressInfo();
+    const currentExit=effective?.exit || state.exits?.find?.(item=>item.id===effective?.id) || null;
+    const currentName=effective?.shortName || effective?.name || (typeof exitDisplayShortName==='function'&&currentExit?exitDisplayShortName(currentExit):'') || effective?.id || '待确认';
     const dot=section.querySelector('.mp-egress-current-dot'),label=section.querySelector('.mp-egress-current-name');
     if(dot){
       dot.classList.remove('is-ok','is-err');
       const dotClass=typeof exitProbeDotClass==='function'?exitProbeDotClass(currentExit):'live-dot';
       dotClass.split(/\s+/).filter(Boolean).forEach(name=>dot.classList.add(name));
     }
-    if(label)label.textContent=currentName;
-    const selected=String(state.selectedExit||'auto');
+    if(label){
+      label.textContent=currentName;
+      label.parentElement?.setAttribute?.('title',effective?.reason||'');
+    }
+    const activeId=String(effective?.id || '');
+    const locked=effective?.locked === true;
     section.querySelectorAll('[data-mp-egress-id]').forEach(button=>{
-      const active=button.dataset.mpEgressId===selected;
+      const active=button.dataset.mpEgressId===activeId;
+      const overridden=locked && !active;
       button.classList.toggle('is-active',active);
+      button.classList.toggle('is-overridden',overridden);
       button.setAttribute('aria-pressed',String(active));
+      if(overridden)button.setAttribute('data-exit-locked','1');
+      else button.removeAttribute('data-exit-locked');
     });
+    // 固定接管时展示原因与修改入口，并保持高亮停在真实生效线路上。
+    let note=section.querySelector('.mp-egress-lock-note');
+    if(locked){
+      if(!note){
+        note=document.createElement('div');
+        note.className='mp-egress-lock-note';
+        const list=section.querySelector('.mp-egress-list');
+        if(list)section.insertBefore(note,list);
+        else section.append(note);
+      }
+      note.textContent=effective?.lockHint || effective?.reason || '';
+    }else if(note){
+      note.remove();
+    }
+    if(typeof syncModelPopoverScroll==='function')syncModelPopoverScroll();
   }
   function renderModelPopoverEgress(){
     const pop=$('modelPopover');if(!pop)return;
     pop.querySelector('.mp-egress-section')?.remove();
-    const info=typeof resolveEffectiveExitInfo==='function'?resolveEffectiveExitInfo():null;
-    const currentExit=info?.exit || state.exits.find(item=>item.id===info?.id) || null;
-    const currentName=info?.shortName || info?.name || (typeof exitDisplayShortName==='function'&&currentExit?exitDisplayShortName(currentExit):'') || info?.id || '待确认';
+    // 只在主模型页签渲染，子代理页签保留其自身的只读「子代理出口」信息。
+    if(pop.getAttribute('data-popover-tab')!=='main')return;
+    const effective=resolveModelPopoverEgressInfo();
+    const currentExit=effective?.exit || state.exits?.find?.(item=>item.id===effective?.id) || null;
+    const currentName=effective?.shortName || effective?.name || (typeof exitDisplayShortName==='function'&&currentExit?exitDisplayShortName(currentExit):'') || effective?.id || '待确认';
     const dotClass=typeof exitProbeDotClass==='function'?exitProbeDotClass(currentExit):'live-dot';
-    const selected=String(state.selectedExit||'auto');
+    const activeId=String(effective?.id || '');
+    const locked=effective?.locked === true;
     const pills=state.exits.filter(exit=>exit&&exit.id).map(exit=>{
-      const active=exit.id===selected,dot=typeof exitProbeDotClass==='function'?exitProbeDotClass(exit):'live-dot';
+      const active=exit.id===activeId,overridden=locked&&!active,dot=typeof exitProbeDotClass==='function'?exitProbeDotClass(exit):'live-dot';
       const name=typeof exitDisplayShortName==='function'?exitDisplayShortName(exit):(exit.short_name||exit.name||exit.id);
-      return `<button type="button" class="mp-egress-pill${active?' is-active':''}" data-mp-egress-id="${escapeHtml(exit.id)}" aria-pressed="${active}" title="${escapeHtml(typeof exitDisplayName==='function'?exitDisplayName(exit):name)}"><i class="${dot}"></i><span>${escapeHtml(name)}</span></button>`;
+      return `<button type="button" class="mp-egress-pill${active?' is-active':''}${overridden?' is-overridden':''}" data-mp-egress-id="${escapeHtml(exit.id)}"${overridden?' data-exit-locked="1"':''} aria-pressed="${active}" title="${escapeHtml(typeof exitDisplayName==='function'?exitDisplayName(exit):name)}"><i class="${dot}"></i><span>${escapeHtml(name)}</span></button>`;
     }).join('');
+    const lockNote=locked
+      ? `<div class="mp-egress-lock-note">${escapeHtml(effective?.lockHint || effective?.reason || '')}</div>`
+      : '';
     const section=document.createElement('div');
     section.className='mp-egress-section';
-    section.innerHTML=`<div class="mp-egress-head"><span>出口线路</span><small title="${escapeHtml(info?.reason||'')}"><i class="mp-egress-current-dot ${dotClass}"></i><b class="mp-egress-current-name">${escapeHtml(currentName)}</b></small></div><div class="mp-egress-list" role="group" aria-label="出口线路">${pills||`<button type="button" class="mp-egress-pill" data-mp-open-egress>选择出口线路</button>`}</div>`;
-    pop.querySelector('.model-mode-body')?.append(section);
+    // 独立固定栏：直接挂在 #modelPopover 内 .model-mode-body 之后、footer 之前。
+    section.style.flex='none';
+    section.style.flexShrink='0';
+    section.innerHTML=`<div class="mp-egress-head"><span>出口线路</span><small title="${escapeHtml(effective?.reason||'')}"><i class="mp-egress-current-dot ${dotClass}"></i><b class="mp-egress-current-name">${escapeHtml(currentName)}</b></small></div>${lockNote}<div class="mp-egress-list" role="group" aria-label="出口线路">${pills||`<button type="button" class="mp-egress-pill" data-mp-open-egress>选择出口线路</button>`}</div>`;
+    const body=pop.querySelector('.model-mode-body');
+    const footer=pop.querySelector('footer');
+    if(body && body.parentElement===pop)body.insertAdjacentElement('afterend',section);
+    else if(footer)pop.insertBefore(section,footer);
+    else pop.append(section);
+    if(typeof syncModelPopoverScroll==='function')syncModelPopoverScroll();
   }
+  // 供其他模块与事件层以 typeof 安全探测调用。
+  if(typeof globalThis!=='undefined')globalThis.syncModelPopoverEgress=syncModelPopoverEgress;
+  if(typeof window!=='undefined')window.syncModelPopoverEgress=syncModelPopoverEgress;
   function renderModePopover(){
+    // 非主审子做模式（auto / plan / managed_auto）不展示子代理页签，统一收敛回主模型视图。
     if(state.permissionMode!=='delegate'){
       if(modelMenu)openModelSheet(modelMenu.engId,false,'main',modelMenu.openedBy);
       applyModeButtonHints($('modelPopover'));
       return;
     }
+    // 旧联动在主模型页签调用时同样刷新统一顶部摘要与主体。
     if(modelMenu?.tab==='main'){openModelSheet(modelMenu.engId,false,'main',modelMenu.openedBy);return;}
     if(!modeMenu)return;
     const pop=$('modelPopover'),mode=state.permissionMode,sameTab=pop.dataset.popoverTab==='subagent';
+    // 同页签重绘前同时保存外层与正文滚位，切换页签时则统一回到顶部。
     const popScroll=sameTab?pop.scrollTop:0;
     const bodyScroll=sameTab?(pop.querySelector('.model-mode-body')?.scrollTop ?? 0):0;
     const nativeOrch=mode==='delegate'&&typeof agyNativeOrchestratorTarget==='function'?agyNativeOrchestratorTarget():null;
     const threadScoped=typeof hasThreadSubagentOverride==='function'&&hasThreadSubagentOverride();
+    // 作用域默认全局；已有本会话覆盖时回落到 thread，与当前生效配置保持一致。
     const scope=modeMenu.scope || (threadScoped ? 'thread' : 'global');
     modeMenu.scope=scope;
+    // 编辑控件跟随当前页签作用域：全局页签忽略本会话覆盖，本会话页签读生效配置。
     const effective=subagentOptions(),editing=subagentOptions({ignoreThreadOverride:scope==='global'});
     let {default_subagent:id,default_subagent_model:model,default_subagent_effort:effort,
       default_subagent_timeout:timeout,delegate_review_rounds:rounds,subagent_lock_wait_sec:lockWait,delegate_max_parallel:parallel,
       subagent_account_max_concurrency:accountConcurrency}=editing;
+    // 账号选择器展开态在浮层会话内保留；子代理页签默认直接外露，仅用户显式收起时折叠。
     modeMenu.accountPickerOpen=modeMenu.accountPickerOpen!==false;
+    // 按编辑作用域读取锁定信息：全局页签忽略本会话覆盖，本会话页签读生效锁定。
     const lockInfo=typeof lockedSubagentAccount==='function'
       ? lockedSubagentAccount(id,{ignoreThreadOverride:scope==='global'})
       : {account:editing.default_subagent_account||'',source:editing.default_subagent_account_locked?'subagent':''};
+    // 账号选择与模型目录统一按「锁定账号优先，其次子代理有效网关账号，最后引擎当前活跃账号」解析。
     const effectiveAccount=lockInfo.account || editing.default_subagent_account || (typeof engineGroup==='function' ? engineGroup(id).active : '') || '';
+    // 上方摘要始终展示实际生效的子代理配置；锁定时带「锁:」前缀，自动态只显示引擎与模型。
     const effectiveLevel=displayedDepth(effective.default_subagent,effective.default_subagent_model,effective.default_subagent_effort);
     const subagentSummary=[...subagentDisplay(effective.default_subagent,effective.default_subagent_account,{locked:effective.default_subagent_account_locked}),effective.default_subagent_model||'默认模型',effectiveLevel||'默认'].join(' · ');
     const baseSpec=subagentAccountSpec(id,effectiveAccount);
@@ -15066,9 +15713,11 @@
       ? {...baseSpec,preset_models:wbIntlModels,default_model:compatibleDefault || baseSpec.default_model || ''}
       : baseSpec;
     const models=[...(spec.preset_models||[])];
+    // 仅国际站子代理账号才回退中国站专属模型；中国站账号保持原有已选国内模型。
     if((id==='workbuddy'||id==='workbuddy_intl') && Boolean(wbIntlModels) && typeof isWorkbuddyChinaOnlyModel==='function' && isWorkbuddyChinaOnlyModel(model)){
       model=spec.default_model || models.find(item=>!isWorkbuddyChinaOnlyModel(item.id))?.id || '';
     }
+    // 手动模型 ID 仍可追加，但跨账号的网关模型不能硬塞进当前目录冒充已选。
     if(model&&!models.some(item=>item.id===model)&&
       !(!spec.preset_models?.some(item=>item.id===model||item.label===model)&&isForeignGatewayModel(id,effectiveAccount,model))){
       models.unshift({id:model,label:model||'默认模型'});
@@ -15091,14 +15740,17 @@
       return exit ? (typeof exitDisplayName==='function'?exitDisplayName(exit):exit.name) : (selected.default_exit||spec.default_exit||'待确认');
     })();
     const accounts=renderCliAccountChoices(id,effectiveAccount,'subagent-account',{expanded:Boolean(modeMenu.accountPickerOpen),lockedAccount:lockInfo.account,lockSource:lockInfo.source});
+    // title 为可选说明文案：eco-box 新开关用它承载配额联动/顾问位语义，不新增样式类。
     const btn=(key,value,text,on,title)=>`<button type="button" data-${key}="${escapeHtml(String(value))}" aria-pressed="${!!on}"${title?` title="${escapeHtml(title)}"`:''}>${text}</button>`;
     const summary=(label,value)=>`<div><span>${label}</span><b title="${escapeHtml(value)}">${escapeHtml(value)}</b></div>`;
+    // WorkBuddy 的 tag 本身就是倍率文案，与提取出的 rate 重复时只保留一条倍率。
     const modelBadges=item=>{
       const tag=String(item.tag||''),rate=String(item.rate||'');
       const rateTag=Boolean(rate) && (tag===rate || /^(目录|参考)倍率 \S+×$/.test(tag));
       return `${!rateTag&&tag?`<small>${escapeHtml(tag)}</small> `:''}${rate?`<small class="mono">${escapeHtml(rate)}</small>`:''}`.trim();
     };
     const prefs=state.uiPrefs,ecoOpen=pop.querySelector('.mode-eco-box')?.open;
+    // 开关默认值语义：defaultsOn 的键缺省视为开（仅显式 false 为关）；默认关闭的高门槛顾问位仅显式 true 视为开。
     const toggle=(key,label,desc,defaultsOn=true)=>{const on=defaultsOn?prefs[key]!==false:prefs[key]===true;
       return btn('toggle-pref',key,(on?'✓ ':'')+label,on,desc);};
     const stepTimeout=runtimePref('subagent_step_timeout'),verifyRounds=runtimePref('subagent_verify_rounds'),directFiles=runtimePref('delegate_direct_max_files');
@@ -15106,24 +15758,28 @@
       const [low,high]=state.subagentRuntimeLimits?.[key] || (key==='default_subagent_timeout'?[180,1800]:[60,600]);const value=runtimePref(key);
       return `<label class="mode-runtime-input"><span>${label}</span><input class="clean-input" type="number" inputmode="numeric" min="${low}" max="${high}" step="10" data-runtime-input="${key}" value="${value??''}" aria-label="${label}"><small>${unit}</small></label>`;
     };
+    // 高门槛顾问位配置行：advisor_harness 空串表示未指定、随推荐引擎；5h 关口上限缺省 3 次、范围 1~10。
+    // 仅在 advisor_enabled 开启时渲染，且整体位于默认折叠的 eco-box 内，不增加浮层初始高度。
     const advisorEnabled=prefs.advisor_enabled===true,advisorHarness=String(prefs.advisor_harness||''),advisorGate=advisorGateLimit(prefs.advisor_gate_limit);
     const advisorHarnessOptions=[['','随推荐'],['claude','Claude'],['agy','Antigravity'],['codex','Codex'],['droid','Droid'],['pi','Pi'],['custom','自定义']];
+    // 顾问引擎胶囊组沿用 mode-efforts 单选样式（测试契约钉死该模板前缀）；外层在渲染时包 mode-advisor-box 分层收纳胶囊组与 5h 关口上限。
     const advisorRow=advisorEnabled?`<div class="mode-efforts">${advisorHarnessOptions.map(([value,text])=>btn('advisor-harness',value,text,advisorHarness===value)).join('')}</div>`:'';
     const customized=SUBAGENT_RUNTIME_KEYS.some(key=>Number.isInteger(prefs[key]))||prefs.subagent_escalate_effort===false
+      // 新偏好偏离出厂默认同样点亮「恢复默认」。
       ||prefs.advisor_enabled===true||Boolean(prefs.advisor_harness)
       ||(Number.isInteger(prefs.advisor_gate_limit)&&prefs.advisor_gate_limit!==3);
     modeMenu.renderedMode=mode;modeMenu.groups=groups;modeMenu.group=group;modeMenu.tab='subagent';
     const footerHtml=hiddenCount
       ? `<footer><span>已隐藏 ${hiddenCount} 个未登录项</span><button type="button" data-all>临时展开</button><button type="button" data-settings="auth">去授权</button></footer>`
       : `<footer><button type="button" class="is-full" data-settings="auth">管理模型与账号 →</button></footer>`;
-    const headerState=JSON.stringify([mode,state.selectedEngine,state.selectedModel,state.selectedEffort,subagentSummary,threadScoped,nativeOrch?.label||'']);
+    const headerState=JSON.stringify([mode,state.selectedEngine,state.selectedModel,state.selectedEffort,subagentSummary,threadScoped,nativeOrch?.label||'',modelMenu?.openedBy||'']);
     const markup=`<div class="mode-subagent-content">
       <div class="mode-scope-row"><span class="mode-scope-lbl">生效范围</span><div class="mode-scope-bar" data-mc-slider-key="subagent-scope" role="group" aria-label="子代理作用域">${btn('subagent-scope','global','全局默认',scope==='global')}${btn('subagent-scope','thread','仅本会话',scope==='thread')}</div>${threadScoped?'<button type="button" class="mode-scope-reset" data-clear-thread-subagent>恢复默认</button>':''}</div><div class="model-tabs" data-mc-slider-key="subagent-harness-tabs">${visible.map(item=>btn('harness',item.id,`<i class="live-dot ${ready(item)?'is-ok':'is-warn'}"></i>${escapeHtml(agentName(item.id))}`,item.id===id)).join('')}</div>
       ${accounts}
       ${!ready(selected) && !gatewayAccountBinding(id,effectiveAccount)?'<p>尚未授权或配置密钥 <button type="button" data-settings="auth">去授权</button></p>':''}
       <div class="model-depth-bar mode-depth-bar" role="group" aria-label="思考深度"><span class="model-depth-lbl">思考</span>${group?.options.some(opt=>opt.level)?`<div class="mode-efforts" data-mc-slider-key="subagent-depth">${group.options.map((opt,index)=>btn('level',index,depthName(opt.level)||'默认',group.grouped?opt.id===model:opt.level===effort)).join('')}</div>`:'<small class="mode-depth-fixed">该模型固定深度</small>'}</div>
       ${groups.length>8?'<input class="clean-input" data-filter aria-label="搜索子代理模型" placeholder="搜索模型">':''}<div class="mode-models">${groups.map((item,index)=>{const badges=modelBadges(item),title=String(item.tag||item.id||'');return `<button type="button" data-model="${index}" aria-pressed="${item===group}"${title?` title="${escapeHtml(title)}"`:''}><span>${escapeHtml(item.label)}${badges?' '+badges:''}</span><b>${item===group?'✓':''}</b></button>`;}).join('')}</div>
-      <details class="mode-manual"><summary>手动输入模型 ID</summary><form><input class="clean-input" name="model" maxlength="160" required placeholder="例如 gpt-5.4 / gemini-2.5-pro" aria-label="模型 ID"><button type="submit">使用</button></form></details>
+      <details class="mode-manual"><summary>手动输入模型 ID</summary><form><input class="clean-input" name="model" maxlength="160" required placeholder="输入模型 ID" aria-label="模型 ID"><button type="submit">使用</button></form></details>
       <div class="mode-runtime-grid"><div class="mode-runtime is-wide"><strong>单步超时</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-step-timeout">${[60,120,180,300,600].map(sec=>btn('step-timeout',sec,sec/60+'m',stepTimeout===sec)).join('')}</div></div>
       <div class="mode-runtime is-wide"><strong>整单上限</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-timeout">${[300,600,900,1200,1500,1800].map(sec=>btn('timeout',sec,sec/60+'m',timeout===sec)).join('')}</div></div>
       <div class="mode-runtime"><strong>验收复审</strong><div class="mode-timeout-group" data-mc-slider-key="subagent-verify-rounds">${[[0,'关'],[1,'1 轮'],[2,'2 轮'],[3,'3 轮']].map(([n,label])=>btn('verify-rounds',n,label,verifyRounds===n)).join('')}</div></div>
@@ -15139,13 +15795,19 @@
         <p>有输出或工具完成即重置单步计时，仅当某步或运行中工具静默超过单步超时、或总耗时达到整单上限时终止。附带验收条件时，交卷后自动执行客观命令与同侧只读盲审，未通过则在子代理侧原地整改并按需升档。Antigravity 同账号 Neon/Carbon + Hydrogen 自动直通原生 Orchestrator。</p>
         <button type="button" class="mode-runtime-reset" data-runtime-reset${customized?'':' disabled'}>恢复默认</button></details>
       <dl class="mode-meta"><div class="mode-meta-row"><dt>子代理出口</dt><dd title="${escapeHtml(subagentExitInfo?.reason || '')}">${escapeHtml(subagentExitName || '待确认')}</dd></div><div class="mode-meta-row"><dt>安全边界</dt><dd>最多嵌套 2 层 · 强制客观审查 · 规划锁继承</dd></div></dl></div>`;
-    if(modeMenu.markup===markup&&modeMenu.headerState===headerState&&pop.dataset.popoverTab==='subagent')return;
+    if(modeMenu.markup===markup&&modeMenu.headerState===headerState&&pop.dataset.popoverTab==='subagent'){
+      // 子代理页签重绘命中缓存时同样确保不残留主对话出口固定栏。
+      pop.querySelector('.mp-egress-section')?.remove();
+      return;
+    }
     modeMenu.markup=markup;modeMenu.headerState=headerState;
     renderUnifiedModelPopover('subagent',markup,footerHtml);
-    renderModelPopoverEgress();
+    // 子代理页签只展示自身只读「子代理出口」，绝不挂载主对话出口区。
+    pop.querySelector('.mp-egress-section')?.remove();
     const body=pop.querySelector('.model-mode-body');
     pop.scrollTop=popScroll;
     if(body)body.scrollTop=bodyScroll;
+    // 重绘只滚动标签栏与模型列表自身，选中项可见但不牵动外层浮层位置。
     const tabs=pop.querySelector('.model-tabs'),activeTab=tabs?.querySelector('[data-harness][aria-pressed="true"]');
     if(tabs&&activeTab&&activeTab.offsetParent){
       const box=tabs.getBoundingClientRect(),item=activeTab.getBoundingClientRect();
@@ -15163,6 +15825,7 @@
   }
   function toggleModePopover(){
     closeMeter();
+    // 读写执行与只读规划模式下无子代理页签：已由模式胶囊展开则收起，否则激活模式胶囊展开态。
     if(state.permissionMode!=='delegate'){
       if(modelMenu){
         if(modelMenu.openedBy==='mode'){closeModelMenu(true);return;}
@@ -15182,6 +15845,7 @@
   }
   function bindModePopover(){
     hookModelPopoverEgress();
+    // 模式选择器每轮重绘后补齐悬停说明，managed_auto 与既有模式共用同一套提示。
     if(typeof renderUnifiedModelPopover==='function' && !bindModePopover.hintsHooked){
       const baseRender=renderUnifiedModelPopover;
       renderUnifiedModelPopover=function(tab,bodyHtml,footerHtml){
@@ -15202,10 +15866,18 @@
       saveUiPrefs(patch);syncModeChip();renderModePopover();
       pop.querySelector(`[data-${attribute}][aria-pressed="true"]`)?.focus({preventScroll:true});
     }
+    // 捕获阶段先处理出口胶囊，避免主模型页签的通用委托随后收起浮层。
     pop.addEventListener('click',event=>{
       const button=event.target.closest('button');if(!button)return;
       if(button.dataset.mpEgressId!==undefined){
         event.preventDefault();event.stopPropagation();
+        const effective=resolveModelPopoverEgressInfo();
+        // 已被固定出口接管时严禁假装切换生效或弹“已切换”，只提示接管原因与修改入口。
+        if(effective?.locked===true){
+          showToast(effective.lockHint || effective.reason || '当前出口已被固定接管');
+          syncModelPopoverEgress();
+          return;
+        }
         state.selectedExit=button.dataset.mpEgressId;
         rememberModelChoice();syncControlsUI();syncModelPopoverEgress();
         showToast('已切换当前对话出口');
@@ -15215,41 +15887,48 @@
     },true);
     pop.addEventListener('click',event=>{
       const button=event.target.closest('button');if(!button||(!modeMenu&&!button.closest('.model-mode-head')))return;
+      // 按当前页签作用域读取配置，避免「全局默认」与「仅本会话」互相串写。
       const data=button.dataset,currentOpt=subagentOptions({ignoreThreadOverride:modeMenu?.scope==='global'}),id=currentOpt.default_subagent;
       if(data.popoverTab!==undefined){switchModelPopoverTab(data.popoverTab);return;}
       if(data.disableNativeOrch!==undefined){saveUiPrefs({agy_native_orchestrator:false});syncModeChip();renderModePopover();showToast('已改为子进程主审子做');}
       else if(data.switchAuto!==undefined){setPermissionMode('auto',false);switchModelPopoverTab('main');pop.querySelector('[data-mode="auto"]')?.focus({preventScroll:true});}
+      // 账号状态条的「锁定 / 更换」只切换选择器展开态，不改变锁定与自动状态。
       else if(data.accountPickerToggle==='subagent-account'){
         modeMenu.accountPickerOpen=!modeMenu.accountPickerOpen;renderModePopover();
       }
+      // 「恢复自动」与显式点「自动（推荐）」等价：清除子代理锁并回到自动选号，仍保持账号胶囊外露。
       else if(data.accountUnlock==='subagent-account' || data.subagentAccount==='__auto__'){
         const choice=subagentSelection(id,'__auto__');
-        modeMenu.accountPickerOpen=true;
+        modeMenu.accountPickerOpen=!modeMenu.openedFromModel;
         commitSubagent(id,choice.model,choice.effort,'',{locked:false});
         showToast('子代理已恢复自动选号');
       }
+      // 点击具体账号：锁定该账号，并在全局作用域按需同步该引擎的全局默认账号；保持外露便于继续切换。
       else if(data.subagentAccount){
         const choice=subagentSelection(id,data.subagentAccount);
-        modeMenu.accountPickerOpen=true;
+        modeMenu.accountPickerOpen=!modeMenu.openedFromModel;
         commitSubagent(id,choice.model,choice.effort,choice.account,{locked:true,syncGlobalAccount:true});
         showToast('子代理已锁定账号「'+accountName(id,choice.account)+'」');
       }
       else if(data.harness || data.subagentScope){
-        modeMenu.accountPickerOpen=true;
+        // 切换引擎或作用域时保持账号选择器展开，直接展示新目标下的可选账号胶囊；模型入口打开时沿用收起态。
+        if(!modeMenu.openedFromModel)modeMenu.accountPickerOpen=true;
         if(data.harness){
           const engine=data.harness,choice=subagentSelection(engine);
+          // 不传 locked：保持新引擎当前的锁定/自动状态。
           commitSubagent(engine,choice.model,choice.effort,choice.account);
           pop.querySelector('[data-harness][aria-pressed="true"]')?.focus({preventScroll:true});
         }else{
           modeMenu.scope=data.subagentScope==='thread'?'thread':'global';renderModePopover();
         }
       }
-      else if(data.clearThreadSubagent!==undefined){modeMenu.accountPickerOpen=true;clearThreadSubagentOverride();modeMenu.scope='global';syncModeChip();renderModePopover();showToast('已恢复全局默认子代理');}
+      else if(data.clearThreadSubagent!==undefined){if(!modeMenu.openedFromModel)modeMenu.accountPickerOpen=true;clearThreadSubagentOverride();modeMenu.scope='global';syncModeChip();renderModePopover();showToast('已恢复全局默认子代理');}
       else if(data.mode){
         const prevMode=state.permissionMode,nextMode=data.mode;
         if(!VALID_PERMISSION_MODES.includes(nextMode))return;
         setPermissionMode(nextMode,true);
         if(nextMode==='delegate'){
+          // 从非主审子做切入主审子做时直接展开执行子代理页签；已在主审子做内重复点击则保持当前页签。
           if(prevMode!=='delegate' || modelMenu?.tab==='subagent'){
             switchModelPopoverTab('subagent');
             requestHarnesses();
@@ -15257,28 +15936,35 @@
             renderModePopover();
           }
         }else{
+          // 切回读写执行或只读规划时收起子代理面板，回到单页主模型视图。
           switchModelPopoverTab('main');
         }
         pop.querySelector('[data-mode][aria-pressed="true"]')?.focus({preventScroll:true});
       }
       else if(data.model!==undefined){
+        // 就近保留当前思考深度，分组模型（如 AGY）取最接近的变体。
         const target=modeMenu.groups[Number(data.model)];if(!target)return;
         const currentLevel=currentOpt.default_subagent_effort || (id==='agy' && currentOpt.default_subagent_model?.match(depthSuffix)?.[1]?.toLowerCase()) || '';
+        // 首轮未定深度时优先推荐高一档，给打回自动升档留出余量。
         const initial=currentLevel?null:recommendedInitialEffort(target);
         const opt=initial || pickGroupOption(target,currentLevel);
         commitSubagent(id,target.grouped?opt.id:target.id,target.grouped?'':(opt.level||''),currentOpt.default_subagent_account);
       }
       else if(data.level!==undefined){
+        // 空值保护后再提交，重绘后把焦点留在新的选中档位，避免滚动跳动。
         const group=modeMenu.group,opt=group?.options?.[Number(data.level)];if(!group||!opt)return;
         commitSubagent(id,opt.id,group.grouped?'':opt.level,currentOpt.default_subagent_account);
         pop.querySelector('[data-level][aria-pressed="true"]')?.focus?.({preventScroll:true});
       }
       else if(['subagent_escalate_effort','agy_native_orchestrator','advisor_enabled'].includes(data.togglePref)){
+        // 打回升档与原生编排默认开启，沿用「仅显式 false 为关」翻转；高门槛顾问位默认关闭，按「仅显式 true 为开」翻转。
         const on=data.togglePref==='advisor_enabled'?state.uiPrefs[data.togglePref]!==true:state.uiPrefs[data.togglePref]===false;
         saveUiPrefs({[data.togglePref]:on});syncModeChip();renderModePopover();
       }else if(data.advisorHarness!==undefined){
+        // 顾问引擎胶囊：点击即切换目标引擎，选回「随推荐」清空为未指定（advisor_harness 默认 ''）。
         setRuntimePref({advisor_harness:String(data.advisorHarness||'')},'advisor-harness');
       }else if(data.runtimeReset!==undefined){
+        // 置 null 交给后端删除对应键，回落出厂默认值；升档默认开启，顾问位默认关闭、引擎随推荐、关口上限 3。
         setRuntimePref({...Object.fromEntries(SUBAGENT_RUNTIME_KEYS.map(key=>[key,null])),subagent_escalate_effort:true,
           advisor_enabled:false,advisor_harness:null,advisor_gate_limit:null},'step-timeout');
         showToast('子代理运行参数已恢复默认');
@@ -15295,6 +15981,7 @@
       else if(data.settings){closeModePopover();openSettingsSheet(data.settings);}
     });
     pop.addEventListener('change',event=>{
+      // 高门槛顾问位 5h 关口上限：1~10 越界收敛，空值/非法输入置 null 回落默认 3（由后端删键）。
       if(modeMenu && event.target?.dataset?.advisorGateInput!==undefined){
         const raw=String(event.target.value).trim(),value=Math.round(Number(raw));
         saveUiPrefs({advisor_gate_limit:raw&&Number.isFinite(value)?Math.max(1,Math.min(10,value)):null});
@@ -15317,13 +16004,84 @@
       if(!model)return;const currentOpt=subagentOptions({ignoreThreadOverride:modeMenu?.scope==='global'});
       commitSubagent(currentOpt.default_subagent,model,'',currentOpt.default_subagent_account);
     });
+    // 统一浮层的外点与 Escape 关闭由模型控制器负责，这里仅桥接窗口尺寸变化。
     window.addEventListener('resize',positionModePopover);
   }
+  // 轻量浮层历史栈：统一接管手机返回手势，逐层退回并避免与 hash 路由互相干扰。
+  const overlayNav = (() => {
+    const stack = [];
+    let seq = 0;
+    let suppressPopCount = 0;
+    let handlingPop = false;
+    const canUseHistory = () => typeof window !== 'undefined'
+      && typeof history !== 'undefined'
+      && typeof history.pushState === 'function'
+      && typeof location !== 'undefined';
+    function onPopState() {
+      if (suppressPopCount > 0) { suppressPopCount--; return; }
+      if (!stack.length) return;
+      const top = stack.pop();
+      handlingPop = true;
+      try {
+        if (typeof top.closeFromPop === 'function') top.closeFromPop();
+      } finally {
+        handlingPop = false;
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('popstate', onPopState);
+    }
+    function push(id, closeFromPop) {
+      if (!id) return;
+      const top = stack[stack.length - 1];
+      if (top && top.id === id) {
+        top.closeFromPop = closeFromPop;
+        return;
+      }
+      const entry = { id, closeFromPop, hasHistory: false };
+      stack.push(entry);
+      if (canUseHistory()) {
+        try {
+          history.pushState({ __cdOverlay: id, __cdSeq: ++seq }, '', location.href);
+          entry.hasHistory = true;
+        } catch (_) {}
+      }
+    }
+    function remove(id) {
+      const index = stack.findIndex(item => item.id === id);
+      if (index < 0) return;
+      const removed = stack.splice(index);
+      const removedHistoryCount = removed.filter(item => item.hasHistory).length;
+      if (!handlingPop && removedHistoryCount > 0) {
+        // history.go(-N) 跨多级回退只触发一次 popstate，抑制计数按一次遍历记，避免残留吞掉后续系统返回。
+        suppressPopCount += 1;
+        try { history.go(-removedHistoryCount); } catch (_) {}
+      }
+    }
+    function removeTopIf(id) {
+      const top = stack[stack.length - 1];
+      if (!top || top.id !== id) return;
+      stack.pop();
+      if (!handlingPop && top.hasHistory) {
+        suppressPopCount += 1;
+        try { history.back(); } catch (_) {}
+      }
+    }
+    function isHandlingPop() { return handlingPop; }
+    function stackIds() { return stack.map(item => item.id); }
+    return { push, remove, removeTopIf, isHandlingPop, stackIds };
+  })();
+  if (typeof globalThis !== 'undefined') globalThis.CrewDeckOverlayNav = overlayNav;
+  if (typeof window !== 'undefined') window.CrewDeckOverlayNav = overlayNav;
   let sheetFocusReturn = null;
-  function openSheet(title, html, wide = false) {
+  let sheetBackHandler = null;
+  let sheetOverlayId = '';
+  let sheetBackClickBound = false;
+  function openSheet(title, html, wide = false, opts = null) {
     const wasClosed = Boolean($('sheetOverlay')?.hidden);
     const wasOpen = !wasClosed;
     closeMeter();
+    // 打开新面板前清理可能残留的未保存确认层，避免遮挡新内容
     $('settingsUnsavedDialog')?.remove();
     if ($('sheetOverlay').hidden) sheetFocusReturn = document.activeElement;
     $('sheetTitle').textContent = title;
@@ -15331,10 +16089,33 @@
     $('sheetPanel').classList.toggle('is-wide', Boolean(wide));
     $('sheetBody').innerHTML = html;
     $('sheetOverlay').hidden = false;
+    sheetOverlayId = opts?.overlayId || '';
+    const backBtn = $('sheetBackBtn');
+    if (typeof opts?.onBack === 'function') {
+      sheetBackHandler = opts.onBack;
+      if (backBtn) {
+        backBtn.hidden = false;
+        if (opts.backLabel) {
+          const lbl = backBtn.querySelector('span:last-child');
+          if (lbl) lbl.textContent = opts.backLabel;
+        }
+      }
+    } else {
+      sheetBackHandler = null;
+      if (backBtn) backBtn.hidden = true;
+    }
+    if (backBtn && !sheetBackClickBound) {
+      sheetBackClickBound = true;
+      backBtn.addEventListener('click', () => {
+        if (typeof sheetBackHandler === 'function') sheetBackHandler();
+      });
+    }
+    // 弹窗状态变化与新内容滑块发现必须同帧联动，精简环境缺失底座时静默降级。
     window.TailMotion?.onSheetStateChange?.(true,{wasClosed});
     window.TailMotion?.syncSliders?.(true);
     $('sheetBody').scrollTop = 0;
     requestAnimationFrame(() => {
+      // 将初始焦点交给面板容器本身，避免右上角关闭按钮 × 被套上刺眼的蓝色焦点框。
       const panel = $('sheetPanel');
       if (!$('sheetOverlay').hidden && panel && !panel.contains(document.activeElement)) {
         if (!panel.hasAttribute('tabindex')) panel.setAttribute('tabindex', '-1');
@@ -15342,8 +16123,19 @@
       }
     });
   }
-  function closeSheet() {
+
+  function closeSheet(opts = null) {
+    const closingId = sheetOverlayId;
+    sheetBackHandler = null;
+    sheetOverlayId = '';
+    const backBtn = $('sheetBackBtn');
+    if (backBtn) backBtn.hidden = true;
+    if (!opts?.fromPop && !opts?.keepOverlayStack && closingId) {
+      if (closingId === 'mobile-exit') overlayNav.remove('mobile-composer');
+      else overlayNav.remove(closingId);
+    }
     const wasOpen = !$('sheetOverlay').hidden;
+    // 关闭面板时同步移除未保存确认层
     $('settingsUnsavedDialog')?.remove();
     $('sheetOverlay').hidden = true;
     window.TailMotion?.onSheetStateChange?.(false);
@@ -15353,6 +16145,8 @@
     if (wasOpen && sheetFocusReturn && sheetFocusReturn.isConnected) { markChatScrollIntent(400); sheetFocusReturn.focus(); }
     sheetFocusReturn = null;
   }
+
+  // 统一关闭入口：已有未保存确认层时只做消隐，绝不叠加第二层
   function requestCloseSheet(onBeforeClose) {
     if ($('settingsUnsavedDialog')) {
       dismissSettingsUnsavedDialog?.();
@@ -15361,6 +16155,7 @@
     if (typeof hasSettingsDirtyChanges === 'function'
       && hasSettingsDirtyChanges()
       && typeof guardSettingsLeave === 'function') {
+      // 存在未保存表单改动时先弹确认层，用户确认后才真正关闭
       guardSettingsLeave('关闭', () => { onBeforeClose?.(); closeSheet(); });
       return false;
     }
@@ -15368,6 +16163,7 @@
     closeSheet();
     return true;
   }
+
 function thinkingViewState(input = {}) {
   const status = input.status;
   const displayMode = input.displayMode;
@@ -16810,7 +17606,7 @@ function thinkingFoldIsFollowing(isFollowing) {
           return `<label class="gw-window"><span>${period} · ${usageMoney(w.used)} / ${usageMoney(w.limit, budgetLimit)}</span><progress max="${w.limit}" value="${Math.max(0, Math.min(w.used, w.limit))}"></progress></label>`;
         })).join('')}</div>`).join('');
     const usersFold = userRows
-      ? `<details class="gw-detail-fold"><summary>账号与窗口（${subUsers.length}）</summary><div class="gw-user-list">${userRows}</div></details>`
+      ? `<div class="gw-users-block"><small class="gw-users-title">账号与窗口（${subUsers.length}）</small><div class="gw-user-list">${userRows}</div></div>`
       : '';
     const parts = [['输入', mt.input_tokens], ['输出', mt.output_tokens], ['缓存', mt.cache_tokens], ['推理', mt.reasoning_tokens]];
     const total = parts.some(([, n]) => Number.isFinite(n)) ? parts.reduce((sum, [, n]) => sum + positive(n), 0) : null;
@@ -17338,7 +18134,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       const label = remoteQuotaPresetOptions().find(x => x.id === cfg.preset)?.name || cfg.preset || '自定义';
       return {enabled: true, auto: false, preset: presetId, label};
     }
-    if (/co\.provider\\.example/i.test(String(p?.base_url || ''))) {
+    if (/co\.air-outer\.com/i.test(String(p?.base_url || ''))) {
       return {enabled: true, auto: true, preset: 'air_outer', label: 'Air Outer'};
     }
     return {enabled: false, auto: false, preset: '', label: ''};
@@ -17543,7 +18339,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     const scale = config?.scale ?? config?.mapping?.scale ?? 1;
     const prefix = config?.auth_prefix ?? (authType === 'bearer' ? 'Bearer ' : '');
     const mapping = config?.mapping || {};
-    const urlHint = preset === 'custom' ? 'https://api.example.com/balance' :
+    const urlHint = preset === 'custom' ? '输入余额查询地址' :
       `留空使用预设默认地址${meta?.default_path ? '（' + meta.default_path + '）' : ''}`;
     const mappingInput = (id, name, label, key, placeholder) => `<label>
       <span class="field-label">${label}</span>
@@ -17566,21 +18362,21 @@ function thinkingFoldIsFollowing(isFollowing) {
             <option value="header"${authType === 'header' ? ' selected' : ''}>自定义请求头</option>
           </select></label>
         <label${authType === 'header' ? '' : ' hidden'}><span class="field-label">自定义头名</span>
-          <input id="cpRqAuthHeaderInp" name="rq_auth_header" class="clean-input mono" placeholder="如 X-API-Key" value="${escapeHtml(config?.auth_header || '')}"></label>
+          <input id="cpRqAuthHeaderInp" name="rq_auth_header" class="clean-input mono" placeholder="输入请求头名称" value="${escapeHtml(config?.auth_header || '')}"></label>
         <label><span class="field-label">鉴权前缀</span>
-          <input id="cpRqAuthPrefixInp" name="rq_auth_prefix" class="clean-input mono" placeholder="Bearer " value="${escapeHtml(prefix)}"></label>
+          <input id="cpRqAuthPrefixInp" name="rq_auth_prefix" class="clean-input mono" placeholder="输入认证前缀（可选）" value="${escapeHtml(prefix)}"></label>
         <label><span class="field-label">币种</span>
-          <input id="cpRqCurrencyInp" name="rq_currency" class="clean-input mono" placeholder="如 USD / CNY" value="${escapeHtml(config?.currency || '')}"></label>
+          <input id="cpRqCurrencyInp" name="rq_currency" class="clean-input mono" placeholder="输入货币代码" value="${escapeHtml(config?.currency || '')}"></label>
         <label><span class="field-label">数值倍率</span>
           <input id="cpRqScaleInp" name="rq_scale" class="clean-input mono" type="number" inputmode="decimal" min="0" step="any" placeholder="1" value="${escapeHtml(String(scale))}"></label>
       </div>
       ${preset === 'custom' ? `<div class="form-grid-2 remote-quota-mapping">
-        ${mappingInput('cpRqTotalPathInp', 'rq_total_path', '总额字段路径', 'total_path', 'data.total')}
-        ${mappingInput('cpRqUsedPathInp', 'rq_used_path', '已用字段路径', 'used_path', 'data.used')}
-        ${mappingInput('cpRqRemainingPathInp', 'rq_remaining_path', '剩余字段路径', 'remaining_path', 'data.balance')}
-        ${mappingInput('cpRqUnlimitedPathInp', 'rq_unlimited_path', '不限额字段路径', 'unlimited_path', 'data.unlimited')}
-        ${mappingInput('cpRqCurrencyPathInp', 'rq_currency_path', '币种字段路径', 'currency_path', 'data.currency')}
-        ${mappingInput('cpRqPeriodPathInp', 'rq_period_path', '周期字段路径', 'period_path', 'data.period')}
+        ${mappingInput('cpRqTotalPathInp', 'rq_total_path', '总额字段路径', 'total_path', '输入总额字段路径')}
+        ${mappingInput('cpRqUsedPathInp', 'rq_used_path', '已用字段路径', 'used_path', '输入已用字段路径')}
+        ${mappingInput('cpRqRemainingPathInp', 'rq_remaining_path', '剩余字段路径', 'remaining_path', '输入剩余字段路径')}
+        ${mappingInput('cpRqUnlimitedPathInp', 'rq_unlimited_path', '不限额字段路径', 'unlimited_path', '输入不限额字段路径')}
+        ${mappingInput('cpRqCurrencyPathInp', 'rq_currency_path', '币种字段路径', 'currency_path', '输入币种字段路径')}
+        ${mappingInput('cpRqPeriodPathInp', 'rq_period_path', '周期字段路径', 'period_path', '输入周期字段路径')}
       </div>` : ''}
       <div class="quota-actions"><button type="button" class="soft-btn is-sm" id="testRemoteQuotaBtn">测试余额查询</button><span class="quota-note">仅做只读查询，不会保存配置</span></div>
       <div id="cpRqTestResult" role="status">${testPreview}</div>
@@ -17660,7 +18456,7 @@ function thinkingFoldIsFollowing(isFollowing) {
         ${presetBar}
         ${preset ? `<label><span class="field-label">Base URL（官方地址）</span><input class="clean-input mono" value="${openAIBase}" readonly></label>
           <label for="cpKeyInp"><span class="field-label">${official ? 'OpenAI API Key（留空同步模型，输入新 Key 可替换）' : 'OpenAI API Key'}</span>
-            <input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="sk-…" value="${escapeHtml(d.api_key)}" ${official ? '' : 'required'}></label>
+            <input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="输入 API Key" value="${escapeHtml(d.api_key)}" ${official ? '' : 'required'}></label>
           <div><span class="field-label">默认出口线路</span><div class="effort-pills">${exitPills}</div></div>
           ${limits}
           ${remoteConfig}
@@ -17670,17 +18466,17 @@ function thinkingFoldIsFollowing(isFollowing) {
         <div class="form-grid-2">
           <div>
             <label class="field-label">渠道名称</label>
-            <input id="cpNameInp" class="clean-input" placeholder="如：DeepSeek / OpenRouter / 自建中转" value="${escapeHtml(d.name)}" required />
+            <input id="cpNameInp" class="clean-input" placeholder="输入渠道名称" value="${escapeHtml(d.name)}" required />
           </div>
           <div>
             <label class="field-label">Base URL（自动兼容末尾有无 /v1）</label>
-            <input id="cpUrlInp" class="clean-input mono" placeholder="https://api.example.com/v1" value="${escapeHtml(d.base_url)}" required />
+            <input id="cpUrlInp" class="clean-input mono" placeholder="输入接口地址" value="${escapeHtml(d.base_url)}" required />
           </div>
         </div>
         <div>
           <label class="field-label">API Key${d.id ? '（留空则保持原已存密钥不变）' : ''}</label>
           <div style="display:flex;gap:8px;">
-            <input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${d.id ? '已加密保存，如需更换请输入新 Key' : 'sk-...'}" value="${escapeHtml(d.api_key)}" ${d.id ? '' : 'required'} />
+            <input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${d.id ? '已加密保存，如需更换请输入新 Key' : '输入 API Key'}" value="${escapeHtml(d.api_key)}" ${d.id ? '' : 'required'} />
             <button type="button" class="soft-btn" id="fetchDraftModelsBtn">获取模型</button>
           </div>
         </div>
@@ -22318,7 +23114,9 @@ function thinkingFoldIsFollowing(isFollowing) {
     <div class="usage-lower-panel" data-usage-lower-panel>
       <div class="usage-lower-hint">点击左侧任意账号可看该账号专属趋势图</div>
       <div id="usageAnalyticsPane">${renderUsageAnalyticsPane(data)}</div>
-    </div>`;
+    </div>
+    ${renderProviderBudgets(data.custom_providers || state.customProviders || [], '', null)}
+    ${renderGatewayUsageCards(data?.gateways)}`;
   }
   function renderUsageProviderDetail(data, providerId, model) {
     const providers = model?.providers || getWorkbenchProviders(data);
@@ -23110,7 +23908,7 @@ function thinkingFoldIsFollowing(isFollowing) {
          <button type="button" class="soft-btn is-accent" data-login-engine="kimi">打开内置终端扫码 (kimi login)</button>
        </div>
        <form id="kimiKeyForm" style="display:flex;flex-direction:column;gap:10px;padding-top:6px;border-top:1px solid var(--line);">
-         <input id="kimiKeyInp" type="password" class="clean-input mono" placeholder="${config.has_key ? '当前已配置 ' + escapeHtml(config.masked_key) + '（输入新 Key 覆盖）' : '或粘贴 sk-kimi-... 专属密钥'}" />
+         <input id="kimiKeyInp" type="password" class="clean-input mono" placeholder="${config.has_key ? '当前已配置 ' + escapeHtml(config.masked_key) + '（输入新 Key 覆盖）' : '或粘贴专属 API Key'}" />
          <div style="display:flex;justify-content:space-between;gap:8px;">
            ${config.has_key ? `<button type="button" class="soft-btn is-danger" id="clearKimiKeyBtn">清除密钥</button>` : `<span></span>`}
            <button type="submit" class="solid-btn">保存密钥</button>
@@ -23128,7 +23926,9 @@ function thinkingFoldIsFollowing(isFollowing) {
         return `<td class="bill-phase${tokens ? '' : ' is-zero'}" data-label="${escapeHtml(head[index + 2])}"><span class="bill-dot stage-${key}" aria-hidden="true"></span>${fmtTokens(tokens)}</td>`;
       }).join('');
       const empty = phaseKeys.every(key => !positive(turn.phases[key]?.tokens));
-      return `<tr${empty ? ' class="is-empty"' : ''}><td class="bill-no">#${turn.no}</td><td class="bill-model"><strong data-no="#${turn.no}">${escapeHtml(turn.model)}</strong>${meta ? `<small>${escapeHtml(meta)}</small>` : ''}</td>${phases}<td class="bill-cost${turn.known ? '' : ' is-unknown'}">${escapeHtml(costLabel(turn.cost, turn.known))}</td></tr>`;
+      const subLine = turn.subCount > 0 && turn.subTokens > 0
+        ? `<small class="bill-turn-sub">子代理(${turn.subCount}) +${fmtTokens(turn.subTokens)}</small>` : '';
+      return `<tr${empty ? ' class="is-empty"' : ''}><td class="bill-no">#${turn.no}</td><td class="bill-model"><strong data-no="#${turn.no}">${escapeHtml(turn.model)}</strong>${meta ? `<small>${escapeHtml(meta)}</small>` : ''}${subLine}</td>${phases}<td class="bill-cost${turn.known ? '' : ' is-unknown'}">${escapeHtml(costLabel(turn.cost, turn.known))}</td></tr>`;
     }).join('');
     return `<div class="bill-scroll is-model-bill is-turn-bill"><table class="bill-table"><thead><tr>${head.map(label => `<th>${escapeHtml(label)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
   }
@@ -23175,21 +23975,54 @@ function thinkingFoldIsFollowing(isFollowing) {
       try {const data=await apiFetch(path+'?peek=1');if(epoch!==navigation || path!==historyPath())return;messages=mergeMeterDetail(data);}
       catch(err){showToast(err.message);return;}
     }
-    const ctx=computeActiveContextStats(messages), groups=new Map();
+    const ctx=computeActiveContextStats(messages), groups=new Map(), subGroups=new Map();
     const billMessages=messages.filter(m=>m.role==='assistant'&&!isFailedUsageStatus(m.status));
-    let billCost=0,billCostKnown=true;
+    let billCost=0,billCostKnown=true,mainTotalTokens=0;
+    let subTotalTokens=0,subRunCount=0,subTotalCost=0;
     const phases=Object.fromEntries(phaseKeys.map(key=>[key,{tokens:0,cost_usd:0,estimated:false}]));
     const turns=billMessages.map((m,index)=>{
       const sm=ensureStageMetrics(m),key=JSON.stringify([m.engine,m.model]);
       billCost+=sm.cost_usd;billCostKnown &&= sm.cost_known;
+      mainTotalTokens+=positive(sm.total_tokens);
       for(const phase of phaseKeys){const total=phases[phase],part=sm.phases[phase];total.tokens+=part.tokens;total.cost_usd+=part.cost_usd;total.estimated ||= part.estimated;}
       if(!groups.has(key))groups.set(key,{engine:m.engine,model:m.model,pricing:sm.pricing,cost_known:true,turns:0,input_tokens:0,cached_tokens:0,output_tokens:0,cost_usd:0});
       const group=groups.get(key); group.turns++;group.cost_known &&= sm.cost_known;
       for(const field of ['input_tokens','cached_tokens','output_tokens','cost_usd'])group[field]+=sm[field];
-      return {no:index+1,time:fmtMsgTime(m.created_at),model:m.model||cleanEngineTitle(m.engine)||'默认',duration:m.duration_ms?fmtDuration(m.duration_ms):'',source:usageLabel(sm),phases:sm.phases,cost:sm.cost_usd,known:sm.cost_known};
+      let turnSubTokens=0,turnSubCount=0,turnSubCost=0;
+      for(const run of Array.isArray(m.subagent_runs)?m.subagent_runs:[]){
+        if(isFailedUsageStatus(run?.status))continue;
+        const input=positive(run?.input_tokens),cached=Math.min(input,positive(run?.cached_tokens)),output=positive(run?.output_tokens);
+        const tokens=Math.max(input+output,positive(run?.stage_metrics?.total_tokens));
+        const cost=positive(run?.cost_usd),runKnown=run?.stage_metrics?.cost_known!==false;
+        turnSubTokens+=tokens;turnSubCount++;turnSubCost+=cost;
+        subTotalTokens+=tokens;subRunCount++;subTotalCost+=cost;
+        const engine=run?.harness||run?.engine||'subagent',model=run?.model||'默认';
+        const subKey=JSON.stringify([engine,model]);
+        if(!subGroups.has(subKey))subGroups.set(subKey,{engine,model,cost_known:true,turns:0,input_tokens:0,cached_tokens:0,output_tokens:0,cost_usd:0});
+        const subGroup=subGroups.get(subKey);
+        subGroup.turns++;subGroup.cost_known &&= runKnown;
+        subGroup.input_tokens+=input;subGroup.cached_tokens+=cached;subGroup.output_tokens+=output;subGroup.cost_usd+=cost;
+      }
+      return {no:index+1,time:fmtMsgTime(m.created_at),model:m.model||cleanEngineTitle(m.engine)||'默认',duration:m.duration_ms?fmtDuration(m.duration_ms):'',source:usageLabel(sm),phases:sm.phases,cost:sm.cost_usd,known:sm.cost_known,subTokens:turnSubTokens,subCount:turnSubCount,subCost:turnSubCost};
     });
+    const hasSubRuns=subRunCount>0;
+    const combinedBillCost=billCost+subTotalCost;
+    const combinedBillCostKnown=billCostKnown||subTotalCost>0;
+    const kpiRows=[
+      ['当前上下文',ctx.activeUsed==null?'占用未知':fmtTokens(ctx.activeUsed)+(ctx.win.known?' / '+fmtWindowTokens(ctx.ctxLimit):'')+' · '+ctx.win.label,'',''],
+      ['窗口占用比',ctx.pct==null?'未知':ctx.pct.toFixed(1)+'%','',''],
+      ['本会话费用（参考费率估算）',costLabel(combinedBillCost,combinedBillCostKnown),
+        subTotalCost>0?`主 ${costLabel(billCost,billCostKnown)} + 子 ≈ ${fmtUsd(subTotalCost)}`:'',
+        subTotalCost>0?`主模型 ${costLabel(billCost,billCostKnown)} + 子代理 ≈ ${fmtUsd(subTotalCost)}`:''],
+    ];
+    const totalTokens=mainTotalTokens+subTotalTokens;
+    const splitBar=hasSubRuns
+      ? `<div class="session-token-split-bar mono"><span class="tok-badge is-main"><b>主模型</b> ${fmtTokens(mainTotalTokens)} tok</span><span class="tok-badge is-sub"><b>子代理</b> ${fmtTokens(subTotalTokens)} tok · ${subRunCount} 次</span><span class="session-token-split-total">合计 ${fmtTokens(totalTokens)} tok${subTotalCost>0?` · 主 ${costLabel(billCost,billCostKnown)} + 子 ≈ ${fmtUsd(subTotalCost)}`:''}</span></div>`
+      : mainTotalTokens>0?`<div class="session-token-split-bar mono">全会话累计 ${fmtTokens(mainTotalTokens)} tok（仅主模型）</div>`:'';
     const panel=(title,html)=>`<section class="chart-card"><h4>${title}</h4>${html}</section>`;
-    openSheet('当前会话上下文与账单',`<div class="kpi-grid-3">${[['当前上下文',ctx.activeUsed==null?'占用未知':fmtTokens(ctx.activeUsed)+(ctx.win.known?' / '+fmtWindowTokens(ctx.ctxLimit):'')+' · '+ctx.win.label],['窗口占用比',ctx.pct==null?'未知':ctx.pct.toFixed(1)+'%'],['本会话费用（参考费率估算）',costLabel(billCost,billCostKnown)]].map(([label,value])=>`<div class="kpi-box"><div class="kpi-label">${label}</div><div class="kpi-val is-compact mono">${value}</div></div>`).join('')}</div><p class="quota-note">当前上下文优先按末步请求计算；下方为全会话累计消耗。</p>${panel('四阶段累计用量与费用',stageGrid(phases,billCostKnown))}${panel('按模型分类计费账单',modelBill(groups.values()))}${panel('逐轮阶段明细',turnBill(turns))}`,true);
+    const modelBillTitle=hasSubRuns?'按模型分类计费账单（主模型）':'按模型分类计费账单';
+    const subModelBill=hasSubRuns?panel('子代理按模型计费账单',modelBill(subGroups.values())):'';
+    openSheet('当前会话上下文与账单',`<div class="kpi-grid-3">${kpiRows.map(([label,value,sub,title])=>`<div class="kpi-box"${title?` title="${escapeHtml(title)}"`:''}><div class="kpi-label">${label}</div><div class="kpi-val is-compact mono">${value}</div>${sub?`<div class="kpi-sub">${escapeHtml(sub)}</div>`:''}</div>`).join('')}</div>${splitBar}<p class="quota-note">当前上下文优先按末步请求计算；下方为全会话累计消耗。</p>${panel('四阶段累计用量与费用',stageGrid(phases,billCostKnown))}${panel(modelBillTitle,modelBill(groups.values()))}${subModelBill}${panel('逐轮阶段明细',turnBill(turns))}`,true);
   }
   const factoryCatalogRates = new Map(Object.entries({
     "claude-fable-5.2": 3.2,
@@ -23527,6 +24360,11 @@ function thinkingFoldIsFollowing(isFollowing) {
     });
   }
   let modelMenu=null;
+  function isModelSheetViewport(){
+    if(typeof window==='undefined')return false;
+    const w=Number(window.innerWidth)||0,h=Number(window.innerHeight)||0;
+    return w<=640 || (w<=860 && h>w);
+  }
   function syncModelPopoverScroll(){
     const pop=$('modelPopover');
     if(!pop || pop.hidden)return;
@@ -23534,28 +24372,112 @@ function thinkingFoldIsFollowing(isFollowing) {
     const list=pop.querySelector?.('.model-pop-list')||pop.querySelector?.('.mode-models');
     const manualOpen=Boolean(pop.querySelector?.('.manual-model')?.open||pop.querySelector?.('.mode-manual')?.open);
     const body=pop.querySelector?.('.model-mode-body');
+    const egress=pop.querySelector?.('.mp-egress-section');
+    let egressHeight=0;
+    if(egress && pop.dataset.popoverTab==='main'){
+      const style=typeof getComputedStyle==='function'?getComputedStyle(egress):null;
+      const visible=style?(style.display!=='none' && style.visibility!=='hidden'):(egress.offsetHeight>0);
+      if(visible && egress.offsetHeight>0){
+        const px=name=>parseFloat(style?.[name])||0;
+        egressHeight=egress.offsetHeight+px('marginTop')+px('marginBottom')+px('borderTopWidth')+px('borderBottomWidth');
+      }
+    }
+    if(pop.style?.setProperty)pop.style.setProperty('--mp-egress-height',`${Math.max(0,Math.round(egressHeight))}px`);
+    if(list)list.style.removeProperty?.('max-height');
+    let listAvailable=0;
+    if(egressHeight>0 && list && body){
+      const popMax=parseFloat(pop.style.maxHeight)||pop.clientHeight||((window.visualViewport?.height||window.innerHeight||0)-16);
+      const popStyle=typeof getComputedStyle==='function'?getComputedStyle(pop):null;
+      const bodyStyle=typeof getComputedStyle==='function'?getComputedStyle(body):null;
+      const head=pop.querySelector?.('.model-mode-head'),footer=pop.querySelector?.('footer');
+      const bodyChildren=body.children?[...body.children]:[];
+      const otherChildren=bodyChildren.filter(child=>child!==list && !child.contains(list));
+      const otherHeight=otherChildren.reduce((sum,child)=>{
+        const style=typeof getComputedStyle==='function'?getComputedStyle(child):null;
+        const mt=parseFloat(style?.marginTop)||0,mb=parseFloat(style?.marginBottom)||0;
+        return sum+(child.offsetHeight||0)+mt+mb;
+      },0);
+      const bodyGap=parseFloat(bodyStyle?.rowGap||bodyStyle?.gap)||0;
+      const popGap=parseFloat(popStyle?.rowGap||popStyle?.gap)||0;
+      const popPad=(parseFloat(popStyle?.paddingTop)||0)+(parseFloat(popStyle?.paddingBottom)||0)
+        +(parseFloat(popStyle?.borderTopWidth)||0)+(parseFloat(popStyle?.borderBottomWidth)||0);
+      const bodyPad=(parseFloat(bodyStyle?.paddingTop)||0)+(parseFloat(bodyStyle?.paddingBottom)||0);
+      const fixedH=popPad+(head?.offsetHeight||0)+(footer?.offsetHeight||0)+egressHeight+bodyPad+otherHeight
+        +Math.max(0,bodyChildren.length-1)*bodyGap+popGap*3;
+      listAvailable=Math.max(0,Math.floor(popMax-fixedH));
+    }
     const needCompact=pop.dataset.popoverTab==='subagent'
       ? Boolean(body && body.clientHeight<140)
       : Boolean((list && list.clientHeight<128 && list.scrollHeight>list.clientHeight+1)
+        || (egressHeight>0 && list && listAvailable<128 && list.scrollHeight>listAvailable+1)
         || (manualOpen && (body?.scrollHeight>body?.clientHeight+1||pop.scrollHeight>pop.clientHeight+1))
         || (body && body.clientHeight<140));
-    if(needCompact)pop.classList?.toggle?.('is-compact-scroll',true);
+    if(needCompact){
+      pop.classList?.toggle?.('is-compact-scroll',true);
+      if(list)list.style.removeProperty?.('max-height');
+    }else if(egressHeight>0 && list && listAvailable>0){
+      const viewH=window.visualViewport?.height||window.innerHeight||0;
+      const sheetMode=pop.classList?.contains?.('is-mobile-sheet')||(typeof isModelSheetViewport==='function'&&isModelSheetViewport());
+      const cssCap=pop.dataset.popoverTab==='main'
+        ? (sheetMode?Math.min(viewH*0.36,240):Math.min(viewH*0.44,310))
+        : Math.min(viewH*0.56,360);
+      list.style.maxHeight=`${Math.max(120,Math.min(listAvailable,cssCap))}px`;
+    }else if(list){
+      list.style.removeProperty?.('max-height');
+    }
   }
   function positionModelMenu(){
     if(!modelMenu)return;
+    const pop=$('modelPopover');if(!pop)return;
+    if(isModelSheetViewport()){
+      pop.classList.add('is-mobile-sheet');
+      const viewH=window.visualViewport?.height||window.innerHeight||0;
+      Object.assign(pop.style,{
+        left:'0px',right:'0px',bottom:'0px',top:'auto',width:'auto',maxWidth:'none',
+        borderRadius:'16px 16px 0 0',maxHeight:Math.round(viewH*0.86)+'px'
+      });
+      pop.style.removeProperty?.('--model-top');
+      pop.style.removeProperty?.('--model-bottom');
+      syncModelPopoverScroll();
+      return;
+    }
+    pop.classList.remove('is-mobile-sheet');
+    ['right','width','maxWidth','borderRadius'].forEach(prop=>pop.style.removeProperty?.(prop));
     const combo=$('modelModeCombo')||$('modelChipBtn'),anchor=document.querySelector?.('.composer-island');
+    const mobileTop=$('mobileTopModelBtn');
+    const visible=el=>Boolean(el && (el.offsetParent!==null || el.getClientRects?.().length));
+    if(mobileTop && visible(mobileTop) && (!visible(combo) || modelMenu.openedBy==='mobileTop' || modelMenu.openedBy==='mobileTopModelBtn')){
+      const rect=mobileTop.getBoundingClientRect();
+      if(typeof placeComposerPopover==='function')placeComposerPopover(pop,rect,rect);
+      syncModelPopoverScroll();
+      return;
+    }
     if(!combo||!anchor||typeof placeComposerPopover!=='function')return;
-    placeComposerPopover($('modelPopover'),combo.getBoundingClientRect(),anchor.getBoundingClientRect());
+    placeComposerPopover(pop,combo.getBoundingClientRect(),anchor.getBoundingClientRect());
     syncModelPopoverScroll();
   }
-  function closeModelMenu(focus=false){
+  function closeModelMenu(opts = null){
     if(!modelMenu)return;
+    const focus = opts === true;
+    const popOpts = opts && typeof opts === 'object' ? opts : null;
+    const wasFromMobileComposer = modelMenu?.openedBy === 'mobileComposerSheet';
+    if(!popOpts?.fromPop && !popOpts?.keepOverlayStack){
+      if(wasFromMobileComposer)window.CrewDeckOverlayNav?.remove?.('mobile-composer');
+      else window.CrewDeckOverlayNav?.remove?.('model-popover');
+    }
     const focusMode=modelMenu.tab==='subagent' || modelMenu.openedBy==='mode';
     modelMenu=null;modeMenu=null;
-    const pop=$('modelPopover');if(pop){pop.hidden=true;pop.setAttribute('aria-hidden','true');}
+    const pop=$('modelPopover');
+    if(pop){
+      pop.hidden=true;pop.setAttribute('aria-hidden','true');
+      pop.classList.remove('is-mobile-sheet');
+      ['left','right','bottom','top','width','maxWidth','borderRadius','maxHeight'].forEach(prop=>pop.style.removeProperty?.(prop));
+      pop.querySelector('.mp-egress-section')?.remove();
+    }
     $('modePopover')?.setAttribute('hidden','');
     $('modelChipBtn')?.setAttribute('aria-expanded','false');
     $('modeChipBtn')?.setAttribute('aria-expanded','false');
+    $('mobileTopModelBtn')?.setAttribute('aria-expanded','false');
     if(focus)$(focusMode?'modeChipBtn':'modelChipBtn')?.focus();
   }
   function commitModel(engine,model,effort,accountMode=modelMenu?.accountMode || 'auto',account=modelMenu?.account || ''){
@@ -23606,9 +24528,13 @@ function thinkingFoldIsFollowing(isFollowing) {
     const spec=coworkEngineSpecs().find(row=>row.id===engine) || state.engines.find(row=>row.id===engine), group=engineGroup(engine);
     const meta=defaultAccountMeta(engine);
     const subagentSummary=typeof subagentShortSummary==='function'?subagentShortSummary():'';
+    const effectiveExit=typeof resolveEffectiveExitInfo==='function'
+      ? resolveEffectiveExitInfo(engine || state.selectedEngine,state.selectedExit)
+      : null;
     return JSON.stringify([
       state.selectedEngine,state.selectedModel,state.selectedEffort,state.selectedAccountMode,state.selectedAccount,state.uiPrefs.show_unauth_engines,
       state.permissionMode || 'auto',subagentSummary,
+      state.selectedExit || 'auto',effectiveExit?.id || '',effectiveExit?.locked === true,
       state.uiPrefs.agy_native_orchestrator!==false,
       typeof agyNativeOrchestratorTarget==='function'?agyNativeOrchestratorTarget()?.model || '':'',
       nativeCliEngines().map(row=>[row.id,row.logged_in]),group.active,group.active_site,
@@ -23620,6 +24546,12 @@ function thinkingFoldIsFollowing(isFollowing) {
       lockedMainAccount(engine),state.gatewayModelEfforts?.[engine],
       Boolean(modelMenu?.accountPickerOpen && (modelMenu?.tab==='subagent' || modelMenu?.engId === engine))
     ]);
+  }
+  function renderModelSheetNavHtml() {
+    if (modelMenu?.openedBy === 'mobileComposerSheet') {
+      return `<div class="model-sheet-nav"><div class="model-sheet-nav-lead"><button type="button" class="overlay-back-btn" data-model-back="1" aria-label="返回输入与工具">← 返回</button><span class="model-sheet-nav-title">模型与执行模式</span></div><button type="button" class="overlay-close-btn dialog-close-btn" data-model-close="1" aria-label="关闭">✕</button></div>`;
+    }
+    return `<div class="model-sheet-nav"><div class="model-sheet-nav-lead"><span class="model-sheet-nav-title">模型与执行模式</span></div><button type="button" class="overlay-close-btn dialog-close-btn" data-model-close="1" aria-label="关闭">✕</button></div>`;
   }
   function renderUnifiedModelPopover(tab,bodyHtml,footerHtml){
     const pop=$('modelPopover'),isDelegate=state.permissionMode==='delegate';
@@ -23655,11 +24587,13 @@ function thinkingFoldIsFollowing(isFollowing) {
     }else if(descs[mode]){
       roleHeaderHtml=`<p class="mode-description mode-head-desc">${escapeHtml(descs[mode])}</p>`;
     }
-    pop.innerHTML=`<div class="model-mode-head is-tight-header"><div class="mode-segments" role="group" aria-label="执行模式">${Object.entries(labels).map(([key,title])=>`<button type="button" data-mode="${key}" aria-pressed="${key===mode}">${title}</button>`).join('')}</div>${roleHeaderHtml}</div><div class="model-mode-body" data-popover-panel="${activeTab}">${bodyHtml}</div>${footerHtml}`;
+    pop.innerHTML=`<div class="model-mode-head is-tight-header">${renderModelSheetNavHtml()}<div class="mode-segments" role="group" aria-label="执行模式">${Object.entries(labels).map(([key,title])=>`<button type="button" data-mode="${key}" aria-pressed="${key===mode}">${title}</button>`).join('')}</div>${roleHeaderHtml}</div><div class="model-mode-body" data-popover-panel="${activeTab}">${bodyHtml}</div>${footerHtml}`;
     pop.dataset.popoverTab=activeTab;pop.hidden=false;pop.setAttribute('aria-hidden','false');$('modePopover')?.setAttribute('hidden','');
-    const expandMode=isDelegate ? activeTab==='subagent' : modelMenu?.openedBy==='mode';
+    if(activeTab!=='main')pop.querySelector('.mp-egress-section')?.remove();
+    const expandMode=isDelegate ? activeTab==='subagent' : (modelMenu?.openedBy==='mode' || modelMenu?.openedBy==='mobileTopModelBtn' || modelMenu?.openedBy==='mobileTop');
     $('modelChipBtn')?.setAttribute('aria-expanded',String(!expandMode));
     $('modeChipBtn')?.setAttribute('aria-expanded',String(expandMode));
+    $('mobileTopModelBtn')?.setAttribute('aria-expanded','true');
     positionModelMenu();
     syncModelPopoverScroll();
     const body=pop.querySelector('.model-mode-body');
@@ -23670,8 +24604,9 @@ function thinkingFoldIsFollowing(isFollowing) {
     const nextTab=state.permissionMode==='delegate' && tab==='subagent' ? 'subagent' : 'main';
     if(!modelMenu){openModelSheet(state.selectedEngine,false,nextTab);return;}
     if(nextTab==='subagent'){
-      if(modelMenu.tab!=='subagent')modelMenu.accountPickerOpen=true;
+      if(modelMenu.tab!=='subagent' && !modelMenu.openedFromModel)modelMenu.accountPickerOpen=true;
       modelMenu.tab='subagent';modeMenu=modelMenu;
+      $('modelPopover')?.querySelector('.mp-egress-section')?.remove();
       if(!modeMenu.rows)loadModeHarnesses(modeMenu);
       renderModePopover();
     }else{
@@ -23695,6 +24630,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     const intlModels=workbuddyInternationalModelList(engId,account,spec,models);
     if(intlModels)models=intlModels;
     const nextTab=state.permissionMode==='delegate' && tab==='subagent' ? 'subagent' : 'main';
+    const openedFromModel=openedBy==='mode'?Boolean(modelMenu?.openedFromModel):true;
     const accountPickerOpen=nextTab==='subagent'
       ? (modelMenu?.engId===engId ? modelMenu?.accountPickerOpen!==false : true)
       : Boolean(modelMenu?.tab==='main'&&modelMenu?.accountPickerOpen && modelMenu?.engId===engId);
@@ -23728,7 +24664,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     const activeIdx=Math.max(0,groups.findIndex(group=>group.id===selected || group.options.some(option=>option.id===selected)));
     const activeGroup=groups[activeIdx];
     const activeLevel=activeGroup?.current?.level || saved.effort || '';
-    modelMenu={engId,account,accountMode,groups,all,recent,activeLevel,effortOnly:Boolean(expand),accountPickerOpen,openedBy,tab:nextTab,snapshot:''};
+    modelMenu={engId,account,accountMode,groups,all,recent,activeLevel,effortOnly:Boolean(expand),accountPickerOpen,openedBy,openedFromModel,tab:nextTab,snapshot:''};
     modelMenu.snapshot=modelMenuSnapshot(engId);
     const tabs=engines.map(engine=>`<button type="button" data-model-tab="${escapeHtml(engine.id)}" aria-pressed="${engine.id===engId}"><i class="live-dot ${engine.logged_in?'is-ok':'is-warn'}"></i>${escapeHtml(shortTabTitle(engine.id))}</button>`).join('');
     const accounts=renderCliAccountChoices(engId,account,'model-account',{expanded:accountPickerOpen,lockedAccount,lockSource:lockedAccount?'main':''});
@@ -23746,12 +24682,21 @@ function thinkingFoldIsFollowing(isFollowing) {
     }).join('')}</div>`:''}${!spec.logged_in?`<div class="model-auth">尚未授权 <button type="button" data-auth-action="${escapeHtml(engId)}">去授权</button></div>`:''}${groups.length>6?'<input id="modelFilterInp" class="clean-input" type="search" autocomplete="off" spellcheck="false" placeholder="搜索模型" aria-label="搜索模型">':''}<div class="model-pop-list">${rows}<div class="model-empty-hint" hidden>无匹配模型</div></div><details class="manual-model"><summary>输入模型 ID</summary><form id="customModelForm"><input id="customModelInp" required class="clean-input" aria-label="模型 ID" placeholder="模型 ID"><button data-custom-eng="${escapeHtml(engId)}">使用</button></form></details>`;
     modelMenu.hiddenCount=hiddenCount;
     closeSheet();
+    const pushModelOverlay = () => {
+      const fromMobileComposer = modelMenu?.openedBy === 'mobileComposerSheet';
+      window.CrewDeckOverlayNav?.push?.('model-popover', () => {
+        closeModelMenu({ fromPop: true });
+        if (fromMobileComposer && typeof openMobileComposerSheet === 'function') openMobileComposerSheet({ fromPop: true });
+      });
+    };
     if(nextTab==='subagent'){
       modelMenu.tab='subagent';modeMenu=modelMenu;modelMenu.rows ||= harnessRows;
       renderModePopover();loadModeHarnesses(modelMenu);
+      pushModelOverlay();
       return;
     }
     modelMenu.tab='main';modeMenu=null;renderUnifiedModelPopover('main',bodyHtml,footerHtml);
+    pushModelOverlay();
     if(modelAccountSwitch?.engine===engId)setModelAccountBusy(pop,true);
     pop.querySelector('.model-tabs [aria-pressed="true"]')?.scrollIntoView({block:'nearest',inline:'nearest'});
     const filterInp=pop.querySelector('#modelFilterInp'),row=pop.querySelector('[aria-current="true"]'),depthBtn=pop.querySelector('.model-depth-pill[aria-pressed="true"]');
@@ -23862,6 +24807,20 @@ function thinkingFoldIsFollowing(isFollowing) {
   function bindModelMenu(){
     const pop=$('modelPopover');
     pop.addEventListener('click',event=>{
+      const backButton=event.target.closest('[data-model-back]');
+      if(backButton){
+        event.preventDefault();
+        window.CrewDeckOverlayNav?.removeTopIf?.('model-popover');
+        closeModelMenu({ keepOverlayStack: true });
+        if (typeof openMobileComposerSheet === 'function') openMobileComposerSheet({ fromBack: true });
+        return;
+      }
+      const closeButton=event.target.closest('[data-model-close]');
+      if(closeButton){
+        event.preventDefault();
+        closeModelMenu();
+        return;
+      }
       const button=event.target.closest('button');if(!button)return;
       if(button.closest('.model-mode-head')||modelMenu?.tab==='subagent')return;
       const {modelTab,modelAccount,group,level,parent}=button.dataset;
@@ -23894,19 +24853,33 @@ function thinkingFoldIsFollowing(isFollowing) {
       if(!button.closest('form'))closeModelMenu();
     });
     pop.addEventListener('toggle',syncModelPopoverScroll,true);
-    document.addEventListener('pointerdown',event=>{if(!pop.contains(event.target)&&!$('modelModeCombo').contains(event.target))closeModelMenu();});
+    document.addEventListener('pointerdown',event=>{
+      const target=event.target;
+      const keepOpen=pop.contains(target)
+        || $('modelModeCombo')?.contains(target)
+        || $('modelChipBtn')?.contains(target)
+        || $('modeChipBtn')?.contains(target)
+        || $('mobileTopModelBtn')?.contains(target);
+      if(!keepOpen)closeModelMenu();
+    });
     document.addEventListener('keydown',event=>{if(modelMenu&&event.key==='Escape'){event.stopImmediatePropagation();closeModelMenu(true);}},true);
     window.addEventListener('resize',()=>{if(modelMenu)positionModelMenu();});
   }
   function exitContent(forPty = false) {
     const items = forPty ? state.exits.filter((x) => x.id !== 'auto') : state.exits;
-    const currentId = forPty ? state.ptyExitId : state.selectedExit;
     const directId = typeof defaultDirectExitId === 'function' ? defaultDirectExitId() : 'direct';
+    const effective = forPty
+      ? null
+      : (typeof resolveEffectiveExitInfo === 'function'
+        ? resolveEffectiveExitInfo(state.selectedEngine || '', state.selectedExit)
+        : null);
+    const currentId = forPty ? state.ptyExitId : (effective?.id || state.selectedExit);
     const currentInfo = forPty
       ? { id: currentId, exit: state.exits.find((x) => x.id === currentId) || null }
-      : (typeof resolveEffectiveExitInfo === 'function' ? resolveEffectiveExitInfo() : { id: currentId, exit: state.exits.find((x) => x.id === currentId) || null });
+      : (effective || { id: currentId, exit: state.exits.find((x) => x.id === currentId) || null });
     const currentExit = currentInfo?.exit || null;
     const currentIsDirect = currentExit ? currentExit.mode === 'direct' : currentInfo?.id === directId;
+    const locked = !forPty && effective?.locked === true;
     const scopeHint = forPty
       ? '对新建终端连接生效；已建立的终端会话不会被重路由'
       : '仅对当前对话生效（新对话默认沿用上次选择）';
@@ -23915,6 +24888,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       : '代理保护已启用，线路异常时自动阻断连接以防直连泄露';
     const listHtml = items.map((ex) => {
       const sel = currentId === ex.id;
+      const overridden = locked && !sel;
       const dotCls = typeof exitProbeDotClass === 'function' ? exitProbeDotClass(ex) : 'live-dot';
       const displayName = typeof exitDisplayName === 'function'
         ? exitDisplayName(ex)
@@ -23927,17 +24901,21 @@ function thinkingFoldIsFollowing(isFollowing) {
         sub = typeof exitProbeText === 'function' ? exitProbeText(ex) : '待检测';
       }
       const attr = forPty ? `data-set-pty-exit="${escapeHtml(ex.id)}"` : `data-set-exit="${escapeHtml(ex.id)}"`;
+      const lockAttrs = overridden ? ' data-exit-locked="1"' : '';
       return `
-        <button type="button" class="option-row ${sel ? 'is-selected' : ''}" ${attr}>
+        <button type="button" class="option-row ${sel ? 'is-selected is-active' : ''}${overridden ? ' is-overridden' : ''}" ${attr}${lockAttrs}>
           <div class="opt-main">
             <div class="opt-title"><span class="${dotCls}"></span><span>${escapeHtml(displayName)}</span></div>
             <div class="opt-sub mono">${escapeHtml(sub)}</div>
           </div>
-          ${sel ? '<span class="opt-check">✓</span>' : ''}
+          ${sel ? `<span class="opt-check">${locked ? '当前生效 ✓' : '✓'}</span>` : ''}
         </button>
       `;
     }).join('');
-    return `<div class="quota-note" data-exit-scope-hint="1">${scopeHint}</div>
+    const lockBanner = locked
+      ? `<div class="exit-lock-banner" data-exit-lock-banner="1"><strong>当前实际生效：${escapeHtml(currentInfo?.name || currentId || '待确认')}</strong><span>接管原因：${escapeHtml(effective?.reason || '')}；${escapeHtml(effective?.lockHint || '')}</span></div>`
+      : '';
+    return `${lockBanner}<div class="quota-note" data-exit-scope-hint="1">${scopeHint}</div>
        <div class="sheet-sec-bar">
          <span class="sheet-sec-hint">${protectionHint}</span>
          <button type="button" class="soft-btn is-sm" id="reprobeBtn"><span class="btn-ic">${ICONS.refresh}</span><span>检测连通性</span></button>
@@ -23997,7 +24975,7 @@ function thinkingFoldIsFollowing(isFollowing) {
           <div class="gen-kv-list">${ruleHtml}</div>
         </section>
       </div>
-      <div class="quota-note">如需在某次对话临时切线，请点击对话输入框旁的出口按钮。</div>
+      <div class="quota-note">如需在某次对话临时切线，桌面/平板可点击输入框旁出口按钮，手机可在顶栏「更多」、输入框「+」或模型抽屉中切换。</div>
     </section>`;
   }
   function pinFolderToSidebar(wsPath) {
@@ -24218,7 +25196,7 @@ function thinkingFoldIsFollowing(isFollowing) {
          <div class="ws-add-fields form-grid-2">
            <div>
              <label class="field-label" for="wsNameInp">文件夹显示名称（可选）</label>
-             <input id="wsNameInp" class="clean-input" placeholder="如：前端重构 / 算法实验" autocomplete="off" />
+             <input id="wsNameInp" class="clean-input" placeholder="输入工作区名称" autocomplete="off" />
            </div>
            <div>
              <label class="field-label" for="wsPathInp">文件夹名或绝对路径</label>
@@ -24342,7 +25320,7 @@ function thinkingFoldIsFollowing(isFollowing) {
   function renderAgyAutoCompactSetting(){
     const current=getAgyAutoCompactTokens(),isPreset=AGY_AUTO_COMPACT_PRESETS.some(([value])=>value===current);
     const picks=AGY_AUTO_COMPACT_PRESETS.map(([value,label])=>{const isDef=value===AGY_DEFAULT_AUTO_COMPACT_TOKENS;return `<button type="button" class="ctx-preset-btn${isDef?' is-default':''}" data-agy-setting-preset="${value}" aria-pressed="${current===value}"><span>${label}</span>${isDef?'<em class="ctx-default-tag">默认</em>':''}</button>`;}).join('');
-    return `<div class="setting-choice is-agy-window"><div class="setting-copy"><strong>Antigravity 自动压缩窗口</strong><small>约 512K 自动压缩，模型上限约 1.05M</small></div><div class="agy-window-controls"><div class="ctx-preset-seg is-settings" role="group" aria-label="Antigravity 自动压缩窗口档位">${picks}</div><div class="ctx-custom-field is-settings"><input type="text" class="ctx-custom-input" data-agy-setting-input="1" data-settings-ignore-dirty="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(current))}" placeholder="自定义，如 640k" aria-label="自定义 Antigravity 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-setting-apply="1">应用</button></div></div></div>`;
+    return `<div class="setting-choice is-agy-window"><div class="setting-copy"><strong>Antigravity 自动压缩窗口</strong><small>约 512k 自动压缩，模型上限约 1.05M</small></div><div class="agy-window-controls"><div class="ctx-preset-seg is-settings" role="group" aria-label="Antigravity 自动压缩窗口档位">${picks}</div><div class="ctx-custom-field is-settings"><input type="text" class="ctx-custom-input" data-agy-setting-input="1" data-settings-ignore-dirty="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(current))}" placeholder="输入自定义窗口" aria-label="自定义 Antigravity 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-setting-apply="1">应用</button></div></div></div>`;
   }
   function saveAgyAutoCompactSetting(raw){
     const res=applyAgyAutoCompactTokens(raw);
@@ -24416,11 +25394,11 @@ function thinkingFoldIsFollowing(isFollowing) {
       <div class="setting-fold-body">
         ${list}
         <form class="gen-form-grid" data-custom-exit-form>
-          <label class="gen-field"><span class="field-label">出口 ID</span><input class="clean-input mono" name="id" placeholder="如 us_socks" pattern="[A-Za-z0-9_-]{1,32}" required autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="如 美国住宅代理" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">出口 ID</span><input class="clean-input mono" name="id" placeholder="输入出口标识" pattern="[A-Za-z0-9_-]{1,32}" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="输入出口名称" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">模式</span><select class="clean-input" name="mode"><option value="socks5">socks5</option><option value="http">http</option><option value="direct">direct</option></select></label>
-          <label class="gen-field"><span class="field-label">代理主机</span><input class="clean-input mono" name="upstream_host" placeholder="127.0.0.1" autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">端口</span><input class="clean-input mono" name="upstream_port" type="number" min="1" max="65535" placeholder="1080" /></label>
+          <label class="gen-field"><span class="field-label">代理主机</span><input class="clean-input mono" name="upstream_host" placeholder="主机地址" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">端口</span><input class="clean-input mono" name="upstream_port" type="number" min="1" max="65535" placeholder="端口号" /></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存出口</button><span class="quota-note">内置线路不可覆盖；同一标识会更新现有线路，直连无需填写主机与端口。</span></div>
         </form>
       </div>
@@ -24441,12 +25419,12 @@ function thinkingFoldIsFollowing(isFollowing) {
       <div class="setting-fold-body">
         ${list}
         <form class="gen-form-grid" data-model-meta-form>
-          <label class="gen-field is-wide"><span class="field-label">模型 ID</span><input class="clean-input mono" name="model_id" placeholder="如 gpt-6.2-astra" required autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">上下文窗口</span><input class="clean-input mono" name="context_window" type="number" min="1" placeholder="272000" /></label>
-          <label class="gen-field"><span class="field-label">最大输出</span><input class="clean-input mono" name="max_tokens" type="number" min="1" placeholder="65536" /></label>
-          <label class="gen-field"><span class="field-label">输入 $/1M</span><input class="clean-input mono" name="in_per_1m" type="number" min="0" step="0.0001" placeholder="3" /></label>
-          <label class="gen-field"><span class="field-label">缓存 $/1M</span><input class="clean-input mono" name="cache_per_1m" type="number" min="0" step="0.0001" placeholder="0.3" /></label>
-          <label class="gen-field"><span class="field-label">输出 $/1M</span><input class="clean-input mono" name="out_per_1m" type="number" min="0" step="0.0001" placeholder="15" /></label>
+          <label class="gen-field is-wide"><span class="field-label">模型 ID</span><input class="clean-input mono" name="model_id" placeholder="输入模型 ID" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">上下文窗口</span><input class="clean-input mono" name="context_window" type="number" min="1" placeholder="输入 token 数" /></label>
+          <label class="gen-field"><span class="field-label">最大输出</span><input class="clean-input mono" name="max_tokens" type="number" min="1" placeholder="输入 token 数" /></label>
+          <label class="gen-field"><span class="field-label">输入 $/1M</span><input class="clean-input mono" name="in_per_1m" type="number" min="0" step="0.0001" placeholder="输入单价" /></label>
+          <label class="gen-field"><span class="field-label">缓存 $/1M</span><input class="clean-input mono" name="cache_per_1m" type="number" min="0" step="0.0001" placeholder="输入单价" /></label>
+          <label class="gen-field"><span class="field-label">输出 $/1M</span><input class="clean-input mono" name="out_per_1m" type="number" min="0" step="0.0001" placeholder="输入单价" /></label>
           <div class="gen-field is-wide"><span class="field-label">能力</span><div class="gen-check-row"><label><input type="checkbox" name="reasoning" /> 支持思考</label><label><input type="checkbox" name="image" /> 支持图片</label></div></div>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存覆盖</button><span class="quota-note">留空的字段保持原值；单价按每百万 Token 计。</span></div>
         </form>
@@ -24464,14 +25442,14 @@ function thinkingFoldIsFollowing(isFollowing) {
       <div class="setting-fold-body">
         ${list}
         <form class="gen-form-grid" data-local-gw-form>
-          <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="如 本机 Ollama" autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">地址</span><input class="clean-input mono" name="url" placeholder="http://127.0.0.1:11434/v1" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">名称</span><input class="clean-input" name="name" placeholder="输入网关名称" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">地址</span><input class="clean-input mono" name="url" placeholder="输入接口地址" required autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">协议</span><select class="clean-input" name="protocol"><option value="openai">openai</option><option value="openai-responses">openai-responses</option><option value="anthropic">anthropic</option></select></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">添加本机网关</button><span class="quota-note">仅支持本机地址（127.0.0.1）。</span></div>
         </form>
         <form class="gen-form-grid gen-plugin-form" data-gw-plugin-form>
-          <label class="gen-field"><span class="field-label">面板地址</span><input class="clean-input mono" name="panel_url" value="${escapeHtml(plugin.panel_url || '')}" placeholder="http://127.0.0.1:18788" autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">面板 Host</span><input class="clean-input mono" name="panel_host" value="${escapeHtml(plugin.panel_host || '')}" placeholder="panel.example.com" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">面板地址</span><input class="clean-input mono" name="panel_url" value="${escapeHtml(plugin.panel_url || '')}" placeholder="输入服务地址" autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">面板 Host</span><input class="clean-input mono" name="panel_host" value="${escapeHtml(plugin.panel_host || '')}" placeholder="输入域名" autocomplete="off" /></label>
           <label class="gen-field"><span class="field-label">Sub2API 关注用户名</span><input class="clean-input mono" name="sub2api_admin_user" value="${escapeHtml(plugin.sub2api_admin_user || '')}" placeholder="留空或 * 显示全部" autocomplete="off" /></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn">保存插件配置</button></div>
         </form>
@@ -24493,17 +25471,17 @@ function thinkingFoldIsFollowing(isFollowing) {
       <div class="setting-fold-body">
         <form class="gen-form-grid" data-wb-custom-form>
           ${showAdminUrl ? `<label class="gen-field is-wide"><span class="field-label">管理台外链 URL</span><input class="clean-input mono" name="admin_panel_url" value="${escapeHtml(state.adminPanelUrl || wc.admin_panel_url || '')}" placeholder="留空则隐藏管理工作台入口" autocomplete="off" /></label>` : `<input type="hidden" name="admin_panel_url" value="${escapeHtml(state.adminPanelUrl || wc.admin_panel_url || '')}" />`}
-          <label class="gen-field is-wide"><span class="field-label">受信任外部技能目录（每行 name=rel_path）</span><textarea class="clean-input mono gen-textarea" name="extra_skill_dirs" rows="3" placeholder="kdocs=.local/share/kdocs-skill">${escapeHtml(skillLines)}</textarea></label>
-          <label class="gen-field is-wide"><span class="field-label">终端登录授权域名（逗号分隔）</span><input class="clean-input mono" name="extra_auth_domains" value="${escapeHtml(domains)}" placeholder="auth.example.com, login.example.com" autocomplete="off" /></label>
-          <label class="gen-field is-wide"><span class="field-label">子代理自定义别名（每行 alias=engine[:model]）</span><textarea class="clean-input mono gen-textarea" name="subagent_aliases" rows="3" placeholder="fast=codex:gpt-6.2-astra">${escapeHtml(aliasLines)}</textarea></label>
+          <label class="gen-field is-wide"><span class="field-label">受信任外部技能目录（每行 name=rel_path）</span><textarea class="clean-input mono gen-textarea" name="extra_skill_dirs" rows="3" placeholder="名称=相对路径（每行一条）">${escapeHtml(skillLines)}</textarea></label>
+          <label class="gen-field is-wide"><span class="field-label">终端登录授权域名（逗号分隔）</span><input class="clean-input mono" name="extra_auth_domains" value="${escapeHtml(domains)}" placeholder="输入域名，逗号分隔" autocomplete="off" /></label>
+          <label class="gen-field is-wide"><span class="field-label">子代理自定义别名（每行 alias=engine[:model]）</span><textarea class="clean-input mono gen-textarea" name="subagent_aliases" rows="3" placeholder="别名=引擎:模型（每行一条）">${escapeHtml(aliasLines)}</textarea></label>
           <div class="gen-form-actions"><button type="submit" class="soft-btn is-accent">保存高级配置</button></div>
         </form>
         <div class="gen-subhead">自定义终端快捷登录</div>
         ${loginList}
         <form class="gen-form-grid" data-pty-login-form>
-          <label class="gen-field"><span class="field-label">ID</span><input class="clean-input mono" name="id" placeholder="如 kdocs" pattern="[A-Za-z0-9_-]{1,32}" required autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">按钮名</span><input class="clean-input" name="label" placeholder="如 登知识库" maxlength="32" required autocomplete="off" /></label>
-          <label class="gen-field"><span class="field-label">登录命令</span><input class="clean-input mono" name="cmd" placeholder="如 kdocs-cli login" maxlength="200" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">ID</span><input class="clean-input mono" name="id" placeholder="输入标识" pattern="[A-Za-z0-9_-]{1,32}" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">按钮名</span><input class="clean-input" name="label" placeholder="输入按钮名称" maxlength="32" required autocomplete="off" /></label>
+          <label class="gen-field"><span class="field-label">登录命令</span><input class="clean-input mono" name="cmd" placeholder="输入执行命令" maxlength="200" required autocomplete="off" /></label>
           ${showExit ? `<label class="gen-field"><span class="field-label">出口</span><select class="clean-input" name="exit_id">${settingsExitOptions(settingsDirectExitId(), null)}</select></label>` : `<input type="hidden" name="exit_id" value="${escapeHtml(settingsDirectExitId())}" />`}
           <div class="gen-form-actions"><button type="submit" class="soft-btn">添加登录按钮</button><span class="quota-note">保存后立即刷新终端登录菜单。</span></div>
         </form>
@@ -24650,12 +25628,12 @@ function thinkingFoldIsFollowing(isFollowing) {
       <details class="settings-fold-card" id="pushEventScopeFold"><summary>${pushEventScopeSummary(config)}</summary><div class="push-event-section"><div class="push-event-pills" id="pushEventPills" role="group" aria-label="推送事件范围">${eventButtons}</div></div></details>
       ${devices}
       <details id="pushExternalChannels" class="setting-fold push-external-fold"><summary>Bark 与 Webhook</summary><div class="setting-fold-body push-external-body">
-        <form class="push-form push-base-form" data-push-form="base"><label class="push-field push-field-wide"><span>通知点击跳转地址</span><input class="clean-input" id="pushPublicBaseUrl" name="public_base_url" type="url" inputmode="url" value="${escapeHtml(baseUrl)}" placeholder="https://ai.example.com" autocomplete="url" /><small class="push-field-hint">网页推送与 IM 聊天通道（微信/飞书/Telegram）共用此跳转地址</small></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBaseBtn">保存基础网址</button></div></form>
+        <form class="push-form push-base-form" data-push-form="base"><label class="push-field push-field-wide"><span>通知点击跳转地址</span><input class="clean-input" id="pushPublicBaseUrl" name="public_base_url" type="url" inputmode="url" value="${escapeHtml(baseUrl)}" placeholder="输入公网访问地址" autocomplete="url" /><small class="push-field-hint">网页推送与 IM 聊天通道（微信/飞书/Telegram）共用此跳转地址</small></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBaseBtn">保存基础网址</button></div></form>
         <details class="settings-fold-card push-channel-fold" id="pushBarkFold"><summary>Bark 配置</summary><section class="push-channel-card" aria-labelledby="pushBarkTitle"><div class="push-channel-head"><h5 id="pushBarkTitle">Bark</h5><button type="button" class="setting-switch" role="switch" aria-checked="${Boolean(bark.enabled)}" aria-label="启用 Bark" data-push-toggle="bark" data-value="${!bark.enabled}"><span class="switch-thumb"></span></button></div>
-          <form class="push-form" data-push-form="bark"><label class="push-field push-field-wide"><span>Bark 推送地址</span><input class="clean-input" id="pushBarkUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(barkConfigured?bark.url_masked || '已配置，留空保持不变':'https://api.day.app/你的密钥')}" /><button type="button" class="push-clear-btn" data-push-clear="bark"${barkConfigured?'':' disabled'}>清空</button></label><label class="push-field"><span>分组</span><input class="clean-input" id="pushBarkGroup" name="group" value="${escapeHtml(bark.group || '')}" placeholder="CrewDeck" autocomplete="off" /></label><label class="push-field"><span>级别</span><select class="clean-input" id="pushBarkLevel" name="level"><option value="timeSensitive"${bark.level==='timeSensitive'?' selected':''}>时效性 · 可穿透专注模式</option><option value="active"${bark.level!=='timeSensitive' && bark.level!=='passive'?' selected':''}>默认</option><option value="passive"${bark.level==='passive'?' selected':''}>静默</option></select></label><label class="push-field push-field-wide"><span>铃声 <small>可选</small></span><input class="clean-input" id="pushBarkSound" name="sound" value="${escapeHtml(bark.sound || '')}" placeholder="留空使用 Bark 默认铃声" autocomplete="off" /></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBarkBtn">保存 Bark</button><button type="button" class="soft-btn is-sm" id="pushTestBarkBtn" data-push-action="test" data-channel="bark"${barkConfigured?'':' disabled'}>测试 Bark</button></div></form>
+          <form class="push-form" data-push-form="bark"><label class="push-field push-field-wide"><span>Bark 推送地址</span><input class="clean-input" id="pushBarkUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(barkConfigured?bark.url_masked || '已配置，留空保持不变':'输入 Bark 推送地址')}" /><button type="button" class="push-clear-btn" data-push-clear="bark"${barkConfigured?'':' disabled'}>清空</button></label><label class="push-field"><span>分组</span><input class="clean-input" id="pushBarkGroup" name="group" value="${escapeHtml(bark.group || '')}" placeholder="输入推送分组" autocomplete="off" /></label><label class="push-field"><span>级别</span><select class="clean-input" id="pushBarkLevel" name="level"><option value="timeSensitive"${bark.level==='timeSensitive'?' selected':''}>时效性 · 可穿透专注模式</option><option value="active"${bark.level!=='timeSensitive' && bark.level!=='passive'?' selected':''}>默认</option><option value="passive"${bark.level==='passive'?' selected':''}>静默</option></select></label><label class="push-field push-field-wide"><span>铃声 <small>可选</small></span><input class="clean-input" id="pushBarkSound" name="sound" value="${escapeHtml(bark.sound || '')}" placeholder="留空使用 Bark 默认铃声" autocomplete="off" /></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveBarkBtn">保存 Bark</button><button type="button" class="soft-btn is-sm" id="pushTestBarkBtn" data-push-action="test" data-channel="bark"${barkConfigured?'':' disabled'}>测试 Bark</button></div></form>
         </section></details>
         <details class="settings-fold-card push-channel-fold" id="pushWebhookFold"><summary>Webhook 配置</summary><section class="push-channel-card" aria-labelledby="pushWebhookTitle"><div class="push-channel-head"><h5 id="pushWebhookTitle">Webhook</h5><button type="button" class="setting-switch" role="switch" aria-checked="${Boolean(webhook.enabled)}" aria-label="启用 Webhook" data-push-toggle="webhook" data-value="${!webhook.enabled}"><span class="switch-thumb"></span></button></div>
-          <form class="push-form" data-push-form="webhook"><label class="push-field"><span>格式</span><select class="clean-input" id="pushWebhookFormat" name="format"><option value="generic"${webhook.format!=='ntfy' && webhook.format!=='feishu'?' selected':''}>通用 JSON</option><option value="ntfy"${webhook.format==='ntfy'?' selected':''}>ntfy</option><option value="feishu"${webhook.format==='feishu'?' selected':''}>飞书</option></select></label><label class="push-field"><span>密钥 Secret <small>可选</small></span><input class="clean-input" id="pushWebhookSecret" name="secret" type="password" autocomplete="new-password" placeholder="${webhook.secret_configured?'已配置，留空保持不变':'可选'}" /></label><label class="push-field push-field-wide"><span>Webhook 地址</span><input class="clean-input" id="pushWebhookUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(webhookConfigured?webhook.url_masked || '已配置，留空保持不变':'https://example.com/push')}" /><button type="button" class="push-clear-btn" data-push-clear="webhook"${webhookConfigured?'':' disabled'}>清空</button></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveWebhookBtn">保存 Webhook</button><button type="button" class="soft-btn is-sm" id="pushTestWebhookBtn" data-push-action="test" data-channel="webhook"${webhookConfigured?'':' disabled'}>测试 Webhook</button></div></form>
+          <form class="push-form" data-push-form="webhook"><label class="push-field"><span>格式</span><select class="clean-input" id="pushWebhookFormat" name="format"><option value="generic"${webhook.format!=='ntfy' && webhook.format!=='feishu'?' selected':''}>通用 JSON</option><option value="ntfy"${webhook.format==='ntfy'?' selected':''}>ntfy</option><option value="feishu"${webhook.format==='feishu'?' selected':''}>飞书</option></select></label><label class="push-field"><span>密钥 Secret <small>可选</small></span><input class="clean-input" id="pushWebhookSecret" name="secret" type="password" autocomplete="new-password" placeholder="${webhook.secret_configured?'已配置，留空保持不变':'可选'}" /></label><label class="push-field push-field-wide"><span>Webhook 地址</span><input class="clean-input" id="pushWebhookUrl" name="url" type="url" inputmode="url" autocomplete="off" placeholder="${escapeHtml(webhookConfigured?webhook.url_masked || '已配置，留空保持不变':'输入 Webhook 地址')}" /><button type="button" class="push-clear-btn" data-push-clear="webhook"${webhookConfigured?'':' disabled'}>清空</button></label><div class="push-form-actions"><button type="submit" class="soft-btn is-sm" id="pushSaveWebhookBtn">保存 Webhook</button><button type="button" class="soft-btn is-sm" id="pushTestWebhookBtn" data-push-action="test" data-channel="webhook"${webhookConfigured?'':' disabled'}>测试 Webhook</button></div></form>
         </section></details>
       </div></details>
     </section>`;
@@ -24933,8 +25911,8 @@ function thinkingFoldIsFollowing(isFollowing) {
     const meta=providerDualMetadata(model,providerDualSavedProvider(draft)),efforts=new Set(providerDualEffortSet(meta)),image=Array.isArray(meta.input)&&meta.input.includes('image');
     return `<div class="provider-model-params-head"><strong class="mono" data-provider-param-model>${escapeHtml(model)}</strong><small>参数通过现有模型元数据接口保存，不改变渠道 JSON 必填字段。</small></div>
       <div class="provider-model-param-grid" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
-        <label><span class="field-label">上下文窗口</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-context value="${escapeHtml(meta.context_window??'')}" placeholder="如 272000" /></label>
-        <label><span class="field-label">最大输出</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-max-output value="${escapeHtml(meta.max_tokens??'')}" placeholder="如 65536" /></label>
+        <label><span class="field-label">上下文窗口</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-context value="${escapeHtml(meta.context_window??'')}" placeholder="输入上下文上限" /></label>
+        <label><span class="field-label">最大输出</span><input class="clean-input mono" type="number" min="1" step="1" data-provider-max-output value="${escapeHtml(meta.max_tokens??'')}" placeholder="输入输出上限" /></label>
       </div>
       <div class="provider-model-effort"><span class="field-label">思考等级</span><div class="effort-pills" role="group" aria-label="模型思考等级">${providerThinkingLevels.map(level=>`<button type="button" class="mini-seg${efforts.has(level)?' is-active':''}" data-provider-effort="${level}" aria-pressed="${efforts.has(level)}">${level}</button>`).join('')}</div></div>
       <label class="provider-model-attachment" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-provider-attachment ${image?'checked':''} /> 支持图片附件</label>
@@ -24996,13 +25974,13 @@ function thinkingFoldIsFollowing(isFollowing) {
     const head=`<div class="channel-form-head"><strong>${!draft.id?'新增 API 渠道':(preset?'编辑渠道：OpenAI 官方 API':'编辑渠道：'+escapeHtml(draft.name))}</strong><div class="quota-actions">${draft.id?'<button type="button" class="soft-btn is-sm" id="resetCustomDraftBtn">切换新建</button>':''}${state.customProviders.length>0?'<button type="button" class="soft-btn is-sm" id="closeCustomFormBtn">收起</button>':''}</div></div>${presetBar}`;
     if(preset)return `<form id="customProviderForm" class="custom-form-box provider-dual-modal" data-official="true">${head}
       <label><span class="field-label">Base URL（官方地址）</span><input class="clean-input mono" value="${openAIBase}" readonly></label>
-      <label for="cpKeyInp"><span class="field-label">${official?'OpenAI API Key（留空同步模型，输入新 Key 可替换）':'OpenAI API Key'}</span><input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="sk-…" value="${escapeHtml(draft.api_key)}" ${official?'':'required'}></label>
+      <label for="cpKeyInp"><span class="field-label">${official?'OpenAI API Key（留空同步模型，输入新 Key 可替换）':'OpenAI API Key'}</span><input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="输入 API Key" value="${escapeHtml(draft.api_key)}" ${official?'':'required'}></label>
       <div><span class="field-label">默认出口线路</span><div class="effort-pills">${exitPills}</div></div>${limits}${remoteConfig}${renderProviderMountFields(protocol,draft)}
       <div class="quota-actions"><button type="submit" class="solid-btn btn-mono-primary">${draft.mount_pending?'重试挂载':'保存并同步模型'}</button></div><div class="quota-note" role="status" id="officialKeyStatus">${escapeHtml(draft.mount_status||'')}</div></form>`;
     return `<form id="customProviderForm" class="custom-form-box provider-dual-modal" data-official="false">${head}
       <div class="provider-dual-basics" style="display:grid;gap:10px">
-        <div class="form-grid-2"><div><label class="field-label">渠道名称</label><input id="cpNameInp" class="clean-input" placeholder="如：DeepSeek / OpenRouter / 自建中转" value="${escapeHtml(draft.name)}" required /></div><div><label class="field-label">Base URL（自动兼容末尾有无 /v1）</label><input id="cpUrlInp" class="clean-input mono" placeholder="https://api.example.com/v1" value="${escapeHtml(draft.base_url)}" required /></div></div>
-        <div><label class="field-label">API Key${draft.id?'（留空则保持原已存密钥不变）':''}</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${draft.id?'已加密保存，如需更换请输入新 Key':'sk-...'}" value="${escapeHtml(draft.api_key)}" ${draft.id?'':'required'} /><button type="button" class="soft-btn" id="fetchDraftModelsBtn">获取模型</button></div></div>
+        <div class="form-grid-2"><div><label class="field-label">渠道名称</label><input id="cpNameInp" class="clean-input" placeholder="输入渠道名称" value="${escapeHtml(draft.name)}" required /></div><div><label class="field-label">Base URL（自动兼容末尾有无 /v1）</label><input id="cpUrlInp" class="clean-input mono" placeholder="输入接口地址" value="${escapeHtml(draft.base_url)}" required /></div></div>
+        <div><label class="field-label">API Key${draft.id?'（留空则保持原已存密钥不变）':''}</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${draft.id?'已加密保存，如需更换请输入新 Key':'输入 API Key'}" value="${escapeHtml(draft.api_key)}" ${draft.id?'':'required'} /><button type="button" class="soft-btn" id="fetchDraftModelsBtn">获取模型</button></div></div>
         <div><span class="field-label">协议格式</span><div class="effort-pills">${protoPills}</div></div>
         <div><span class="field-label">默认出口线路</span><div class="effort-pills">${exitPills}</div></div>
         <div id="cpFetchMsg" class="quota-note" hidden></div>
@@ -25235,7 +26213,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       <div class="option-list">${rows}</div>
       <div class="setting-group" style="min-width:0">
         <label class="field-label" for="firstRunWsInput">本机目录路径</label>
-        <input id="firstRunWsInput" class="clean-input mono" type="text" data-firstrun-ws-input value="${escapeHtml(selectedPath)}" placeholder="/Users/user/project 或 /home/user/project" autocomplete="off" spellcheck="false" style="width:100%;min-width:0;max-width:100%;overflow-wrap:anywhere" />
+        <input id="firstRunWsInput" class="clean-input mono" type="text" data-firstrun-ws-input value="${escapeHtml(selectedPath)}" placeholder="输入本地目录路径" autocomplete="off" spellcheck="false" style="width:100%;min-width:0;max-width:100%;overflow-wrap:anywhere" />
         <div class="ws-browse-actions" style="display:flex;flex-wrap:wrap;gap:8px;min-width:0">
           ${canPick ? '<button type="button" class="soft-btn" data-firstrun-pick-folder style="white-space:nowrap">选择文件夹</button>' : ''}
           <button type="button" class="soft-btn is-accent" data-firstrun-add-ws ${firstRunDraft.busy ? 'disabled' : ''} style="white-space:nowrap">添加并选用此目录</button>
@@ -26645,7 +27623,7 @@ function thinkingFoldIsFollowing(isFollowing) {
   }
   function openAuthSheet(){openSettingsSheet('auth');}
   function openCustomManagerSheet(){openSettingsSheet('custom');}
-  function openExitSheet(forPty=false){openSheet(forPty?'切换终端默认出口（对新建终端连接生效）':'选择 AI 出口路由',exitContent(forPty));}
+  function openExitSheet(forPty=false,opts=null){openSheet(forPty?'切换终端默认出口（对新建终端连接生效）':'选择 AI 出口路由',exitContent(forPty),false,opts);}
   function openPcControlSheet(wantUnlockB=false){openSettingsSheet('network');if(wantUnlockB)$('pcPinInp')?.focus();}
   function overviewProgress(message){
     const tools=message?.tool_events||[], {plan}=splitTraceTools(tools), closed=plan.filter(item=>item.status==='done'||item.status==='skipped').length;
@@ -27601,7 +28579,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     const exitSelect = canBindExit
       ? `<div style="margin-top:8px"><span class="field-label">固定出口 IP${exitLimit?`（单 IP 最多 ${exitLimit} 个账号${sharedExit?'，同组合并计数':''}）`:''}</span><div data-account-exit-slot>${accountExitSelectorHtml(engine,'', {allowAuto:!exitPolicy.enabled})}</div></div>`
       : '';
-    const add=`<form id="accountAddForm" class="custom-form-box"><label class="field-label" for="accountLabel">新账号备注</label><div class="inline-form-row"><input id="accountLabel" name="account_label" class="clean-input" maxlength="48" required placeholder="${settingsUiWorkbuddyIntl(engine)?'例如：国际号 4':'例如：工作账号'}" autocomplete="off"><button type="submit" class="solid-btn">${method==='key'?'+ 添加并配置 Key':'+ 添加账号'}</button></div>${exitSelect}</form>`;
+    const add=`<form id="accountAddForm" class="custom-form-box"><label class="field-label" for="accountLabel">新账号备注</label><div class="inline-form-row"><input id="accountLabel" name="account_label" class="clean-input" maxlength="48" required placeholder="输入账号备注" autocomplete="off"><button type="submit" class="solid-btn">${method==='key'?'+ 添加并配置 Key':'+ 添加账号'}</button></div>${exitSelect}</form>`;
     let accountNote=state.uiPrefs.auto_switch_account!==false?'已开启额度用尽自动切号；手动切换账号仅对工作台的新任务生效。':'切换账号仅对工作台的新任务生效。';
     const acctCards=state.accountQuotas?.[engine]?.accounts||[];
     const creditsEngine=engine==='workbuddy'
@@ -28303,7 +29281,7 @@ function thinkingFoldIsFollowing(isFollowing) {
         <div data-account-provider-choices>${renderAccountProviderChoices(providers,first?.id)}</div><div data-account-gateway-model>${renderAccountGatewayModel(first)}</div>
       </fieldset>
       <fieldset class="account-gateway-fields" data-account-gateway="new" ${first?'hidden disabled':''}>
-        <label><span class="field-label">Base URL</span><input name="base_url" class="clean-input mono" type="url" required placeholder="https://api.example.com/v1"></label>
+        <label><span class="field-label">Base URL</span><input name="base_url" class="clean-input mono" type="url" required placeholder="输入接口地址"></label>
         ${engine==='codex'?`<div class="effort-pills"><button type="button" class="mini-seg" data-account-openai="1">填入 OpenAI 官方地址</button></div>`:''}
         <label><span class="field-label">API Key</span><input name="api_key" class="clean-input mono" type="password" required autocomplete="new-password"></label>
         ${gatewayChoices('协议','protocol',gatewayProtocols.filter(([protocol])=>compatibleGatewayEngines(protocol).some(([id])=>id===engine)),defaultProtocol)}
@@ -28389,6 +29367,10 @@ function thinkingFoldIsFollowing(isFollowing) {
     const previousSpec=state.engines.find(row=>row.id===engine);
     const previous=previousSpec?.gateway_binding?.account_id || engineGroup(engine).active;
     state.engineAccounts ||= {};state.engineAccounts[engine]=group;
+    if(modelAccountSwitch && modelAccountSwitch.engine===engine && group.active===modelAccountSwitch.account){
+      rememberMainAccount(engine,'fixed',modelAccountSwitch.account);
+      if(modelMenu?.engId===engine)modelMenu.accountPickerOpen=false;
+    }
     const quotaAccounts=state.accountQuotas?.[engine]?.accounts;
     if(Array.isArray(quotaAccounts))quotaAccounts.forEach(a=>{a.is_active=a.account_id===group.active;});
     if(syncedPrefs){
@@ -30510,7 +31492,10 @@ function thinkingFoldIsFollowing(isFollowing) {
     if (typeof FormData === 'undefined') throw new Error('当前浏览器不支持附件上传');
     const body = new FormData();
     body.append('payload', JSON.stringify(payload));
-    for (const file of batch) body.append('files', file, file.name || 'attachment');
+    for (const file of batch) {
+      if (typeof File !== 'undefined' && file instanceof File && file.name) body.append('files', file);
+      else body.append('files', file, file.name || 'attachment');
+    }
     return body;
   }
   function setAttachmentUploadStatus(active, batch = []) {
@@ -30520,13 +31505,13 @@ function thinkingFoldIsFollowing(isFollowing) {
       attachmentUploadLabel = `正在上传 ${batch.length} 个附件（${formatComposerAttachmentSize(total)}），请稍候…`;
       attachmentUploadInFlight = true;
       if (send) {
-        if (send.dataset.attachmentUploadBusy !== '1') send.dataset.attachmentUploadWasDisabled = send.disabled ? '1' : '0';
-        send.dataset.attachmentUploadBusy = '1';
+        if (send.dataset && send.dataset.attachmentUploadBusy !== '1') send.dataset.attachmentUploadWasDisabled = send.disabled ? '1' : '0';
+        if (send.dataset) send.dataset.attachmentUploadBusy = '1';
         send.disabled = true;
-        send.classList.add('is-uploading');
-        send.setAttribute('aria-busy', 'true');
+        send.classList?.add?.('is-uploading');
+        send.setAttribute?.('aria-busy', 'true');
         send.title = attachmentUploadLabel;
-        send.setAttribute('aria-label', attachmentUploadLabel);
+        send.setAttribute?.('aria-label', attachmentUploadLabel);
       }
       showToast(attachmentUploadLabel, 600000);
       return;
@@ -30536,8 +31521,8 @@ function thinkingFoldIsFollowing(isFollowing) {
       delete send.dataset.attachmentUploadBusy;
       send.disabled = send.dataset.attachmentUploadWasDisabled === '1';
       delete send.dataset.attachmentUploadWasDisabled;
-      send.classList.remove('is-uploading');
-      send.removeAttribute('aria-busy');
+      send.classList?.remove?.('is-uploading');
+      send.removeAttribute?.('aria-busy');
     }
     const toast = $('uxToast');
     if (toast && attachmentUploadLabel && toast.textContent === attachmentUploadLabel) toast.hidden = true;
@@ -30676,6 +31661,17 @@ function thinkingFoldIsFollowing(isFollowing) {
     showToast('草稿已暂存，可点「草稿栈」恢复');
     ta.focus?.();
   }
+  function applyStashEntry(entry){
+    if(!entry) return;
+    const ta=$('promptInput');
+    for(const f of files){ releaseAttachmentPreview(f); encodedFiles.delete(f); }
+    files=Array.isArray(entry.files)?entry.files.slice():[];
+    state.quotes=Array.isArray(entry.quotes)?cloneQuotes(entry.quotes):[];
+    if(ta){ ta.value=typeof entry.text==='string'?entry.text:''; ta.style.height='auto'; }
+    storeDraft();renderFiles();renderQuoteTray();syncComposerActions();
+    showToast('草稿已恢复');
+    ta?.focus?.();
+  }
   function openStashPopover(anchor){
     const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
     const ta=$('promptInput');
@@ -30683,16 +31679,164 @@ function thinkingFoldIsFollowing(isFollowing) {
     enh.renderStashPopover(anchor, {
       scopeKey: stashScopeKey(),
       getCurrentDraft: ()=> (ta?.value || ''),
-      onRestore: entry => {
-        if(!entry) return;
-        for(const f of files){ releaseAttachmentPreview(f); encodedFiles.delete(f); }
-        files=Array.isArray(entry.files)?entry.files.slice():[];
-        state.quotes=Array.isArray(entry.quotes)?cloneQuotes(entry.quotes):[];
-        if(ta){ ta.value=typeof entry.text==='string'?entry.text:''; ta.style.height='auto'; }
-        storeDraft();renderFiles();renderQuoteTray();syncComposerActions();
-        showToast('草稿已恢复');
-        ta?.focus?.();
-      },
+      onRestore: entry => applyStashEntry(entry),
+    });
+  }
+  function openMobileComposerSheet(opts = null){
+    if(typeof document==='undefined' || typeof openSheet!=='function') return;
+    if(typeof window!=='undefined') window.openMobileComposerSheet=openMobileComposerSheet;
+    if(typeof window!=='undefined') window.CrewDeckComposerQuota?.close?.(true);
+    const esc=typeof escapeHtml==='function'
+      ? escapeHtml
+      : value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    const modelLabel=String($('modelChipLabel')?.textContent||'').trim()||'当前模型';
+    const modeLabel=String($('modeChipText')?.textContent||'').trim()
+      ||({auto:'读写执行',plan:'只读规划',delegate:'主审子做'}[state.permissionMode]||'读写执行');
+    const exitInfo=typeof resolveEffectiveExitInfo==='function'?resolveEffectiveExitInfo():null;
+    const exitState=typeof exitEffectiveLockState==='function'
+      ? exitEffectiveLockState(exitInfo)
+      : {locked:Boolean(exitInfo?.locked),lockHint:exitInfo?.lockHint||''};
+    const exitLocked=Boolean(exitState?.locked);
+    const exitName=exitInfo?.shortName||exitInfo?.short_name||'智能';
+    const exitReason=exitInfo?.reason||'';
+    const exitDotClass=String($('exitChipDot')?.className||'').trim()
+      ||(typeof exitProbeDotClass==='function'?exitProbeDotClass(exitInfo?.exit):'live-dot');
+    const ctxText=String($('contextChipText')?.textContent||'').trim()||'暂无数据';
+    const quotaText=String($('quotaChipText')?.textContent||'').trim()||'查配额';
+    const speedText=String($('speedChip')?.querySelector?.('span')?.textContent||$('speedChip')?.textContent||'').trim()||'暂无速率';
+    const pcModeB=Boolean(state.activePcSessionId && state.pcTargetMode==='B');
+    const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
+    const stashList=enh?.listStashes?enh.listStashes(stashScopeKey()):[];
+    const stashCount=Array.isArray(stashList)?stashList.length:0;
+    const hasDraft=typeof hasComposerDraft==='function'?hasComposerDraft():false;
+    const attachSub=pcModeB?'本机模式 B 暂不支持附件':'图片、文件与大文本附件';
+    const stashSub=hasDraft?'保存当前草稿到草稿栈':'当前输入区暂无可暂存内容';
+    const exitBadge=exitLocked
+      ? '<span class="mcs-badge is-locked">已接管</span>'
+      : `<span class="mcs-badge">${esc(exitReason||'可用')}</span>`;
+    const html=`
+      <div class="mobile-composer-sheet" data-mobile-composer-sheet="1">
+        <section class="mcs-section">
+          <div class="mcs-grid">
+            <button type="button" class="mcs-card" data-mcs-action="attach"${pcModeB?' aria-disabled="true"':''}>
+              <span data-ic="paperclip" aria-hidden="true"></span>
+              <span class="mcs-card-title">添加附件</span>
+              <span class="mcs-card-sub">${esc(attachSub)}</span>
+            </button>
+            <button type="button" class="mcs-card" data-mcs-action="slash">
+              <span data-ic="terminal" aria-hidden="true"></span>
+              <span class="mcs-card-title">斜杠命令</span>
+              <span class="mcs-card-sub">输入 / 调起命令与技能</span>
+            </button>
+            <button type="button" class="mcs-card" data-mcs-action="stash">
+              <span data-ic="archive" aria-hidden="true"></span>
+              <span class="mcs-card-title">暂存草稿</span>
+              <span class="mcs-card-sub">${esc(stashSub)}</span>
+            </button>
+            <button type="button" class="mcs-card" data-mcs-action="stash-restore"${stashCount?'':' aria-disabled="true"'}>
+              <span data-ic="layers" aria-hidden="true"></span>
+              <span class="mcs-card-title">恢复草稿${stashCount?` · ${stashCount}`:''}</span>
+              <span class="mcs-card-sub">${stashCount?`恢复最近暂存（共 ${stashCount} 条）`:'草稿栈为空'}</span>
+            </button>
+          </div>
+        </section>
+        <section class="mcs-section">
+          <div class="mcs-action-list">
+            <button type="button" class="mcs-action-row" data-mcs-action="model">
+              <span data-ic="layers" aria-hidden="true"></span>
+              <span>模型与执行模式 · ${esc(modelLabel)} · ${esc(modeLabel)}</span>
+            </button>
+            <button type="button" class="mcs-action-row" data-mcs-action="exit">
+              <span data-ic="swap" aria-hidden="true"></span>
+              <span><i class="${esc(exitDotClass)}" aria-hidden="true"></i> AI 出口线路 · ${esc(exitName)}${exitReason?` · ${esc(exitReason)}`:''}</span>
+              ${exitBadge}
+            </button>
+          </div>
+        </section>
+        <section class="mcs-section">
+          <div class="mcs-metrics-row">
+            <button type="button" class="mcs-metric-pill" data-mcs-action="context"><span>上下文</span><strong>${esc(ctxText)}</strong></button>
+            <button type="button" class="mcs-metric-pill" data-mcs-action="quota"><span>配额</span><strong>${esc(quotaText)}</strong></button>
+            <button type="button" class="mcs-metric-pill" data-mcs-action="stats"><span>速率</span><strong>${esc(speedText)}</strong></button>
+          </div>
+        </section>
+      </div>`;
+    openSheet('输入与工具', html, false, { overlayId: 'mobile-composer' });
+    window.CrewDeckOverlayNav?.push?.('mobile-composer', () => { closeSheet({ fromPop: true }); });
+    const body=$('sheetBody');
+    if(!body) return;
+    if(typeof injectIcons==='function') injectIcons(body);
+    const root=body.querySelector('.mobile-composer-sheet');
+    if(!root) return;
+    root.addEventListener('click', event=>{
+      const btn=event.target.closest?.('[data-mcs-action]');
+      if(!btn) return;
+      const action=btn.getAttribute('data-mcs-action');
+      if(action==='attach'){
+        if(pcModeB){ showToast('本机模式 B 暂不支持附件，请切回模式 A 或先移除附件'); return; }
+        closeSheet();
+        $('attachmentPicker')?.click();
+        return;
+      }
+      if(action==='slash'){
+        closeSheet();
+        const ta=$('promptInput');
+        if(ta){
+          const val=String(ta.value||'');
+          if(!val.startsWith('/')) ta.value='/'+val;
+          ta.focus?.();
+          try{ ta.setSelectionRange?.(ta.value.length, ta.value.length); }catch(_){}
+          try{ ta.dispatchEvent(new Event('input',{bubbles:true})); }catch(_){}
+          if(typeof showSlashMenu==='function') showSlashMenu(true);
+        }
+        return;
+      }
+      if(action==='stash'){
+        closeSheet();
+        stashCurrentDraft();
+        return;
+      }
+      if(action==='stash-restore'){
+        if(!stashCount){ showToast('草稿栈为空'); return; }
+        const latest=stashList[stashList.length-1];
+        const ta=$('promptInput');
+        const entry=enh?.popStash?enh.popStash(latest.id, ta?.value||''):null;
+        closeSheet();
+        if(entry) applyStashEntry(entry);
+        return;
+      }
+      if(action==='model'){
+        closeSheet({ keepOverlayStack: true });
+        if(typeof openModelSheet==='function') openModelSheet(undefined,false,'main','mobileComposerSheet');
+        return;
+      }
+      if(action==='exit'){
+        if(typeof openExitSheet==='function'){
+          openExitSheet(false, {
+            overlayId: 'mobile-exit',
+            onBack: () => {
+              window.CrewDeckOverlayNav?.removeTopIf?.('mobile-exit');
+              openMobileComposerSheet({ fromBack: true });
+            }
+          });
+          window.CrewDeckOverlayNav?.push?.('mobile-exit', () => {
+            openMobileComposerSheet({ fromPop: true });
+          });
+        }
+        return;
+      }
+      if(action==='context' || action==='stats'){
+        closeSheet({ keepOverlayStack: true });
+        if(typeof toggleMeter==='function') toggleMeter(action==='context'?'context':'stats', { returnToMobileComposer: true });
+        return;
+      }
+      if(action==='quota'){
+        closeSheet({ keepOverlayStack: true });
+        const quota=typeof window!=='undefined'?window.CrewDeckComposerQuota:null;
+        if(quota?.open) quota.open({ returnToMobileComposer: true });
+        else showToast('当前引擎暂不支持配额展示');
+        return;
+      }
     });
   }
   function queueFiles(added) {
@@ -30976,9 +32120,9 @@ function thinkingFoldIsFollowing(isFollowing) {
     if (typeof scrollBottom === 'function') scrollBottom(true);
   }
   const runningInputCopy={
-    steer:{label:'追加到当前轮',hint:'Enter 追加到当前轮 · Tab 排队发送',mobileHint:'运行中 · 点发送追加到当前轮',placeholder:'补充或修正指令…（Enter 追加到当前轮）'},
-    interrupt:{label:'打断并续聊',hint:'Enter 打断当前轮并续聊 · Tab 排队发送',mobileHint:'运行中 · 点发送打断并续聊',placeholder:'输入新指令打断并继续…（Enter 打断并续聊）'},
-    queue:{label:'排队发送',hint:'当前对话暂不支持同轮追加，将排队发送',mobileHint:'当前对话暂不支持同轮追加，将排队发送',placeholder:'补充或修正指令…（Enter 排队发送）'}
+    steer:{label:'追加到当前轮',hint:'Enter 追加到当前轮 · Tab 排队发送',mobileHint:'运行中 · 点发送追加到当前轮',placeholder:'补充或修正指令…'},
+    interrupt:{label:'打断并续聊',hint:'Enter 打断当前轮并续聊 · Tab 排队发送',mobileHint:'运行中 · 点发送打断并续聊',placeholder:'输入新指令打断并继续…'},
+    queue:{label:'排队发送',hint:'当前对话暂不支持同轮追加，将排队发送',mobileHint:'当前对话暂不支持同轮追加，将排队发送',placeholder:'补充或修正指令…'}
   };
   function syncInteractiveQuestionDock() {
     const iq = typeof window !== 'undefined' ? window.TailAIInteractiveQuestions : null;
@@ -31050,18 +32194,20 @@ function thinkingFoldIsFollowing(isFollowing) {
     showToast('已切换至本机模式 B：输入框中的附件不会随本机执行发送，请切回模式 A 转云端或先移除附件', 3600);
   }
   function ensurePiComposerIsland() {
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
     const island = document.querySelector('.composer-island');
     island?.classList.add('is-pi-composer-island');
     if (document.getElementById('tailai-pi-composer-style')) return;
     const style = document.createElement('style');
     style.id = 'tailai-pi-composer-style';
     style.textContent = [
+      '@media(min-width:641px){',
       '.composer-island.is-pi-composer-island{gap:6px;padding:8px 9px 7px 12px;border-radius:18px}',
       '.is-pi-composer-island .composer-textarea{min-height:34px;padding:2px 2px 4px;line-height:1.35}',
       '.is-pi-composer-island .composer-textarea:placeholder-shown{min-height:36px}',
       '.is-pi-composer-island .composer-bar{min-height:32px}',
       '.is-pi-composer-island #contextChipBtn{gap:4px;padding-inline:6px}',
+      '}',
       '#attachmentList .attachment-file{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:min(100%,280px);padding:4px 7px;white-space:normal;text-overflow:clip;text-align:left}',
       '#attachmentList .attachment-thumb{position:relative;display:inline-flex;flex:none;min-width:0}',
       '#attachmentList .attachment-info{display:flex;flex-direction:column;align-items:flex-start;min-width:0;line-height:1.25}',
@@ -31092,6 +32238,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     const sendNextMode=pendingCloudIdle?readSendNextMode():'off';
     const send=$('sendBtn'), queue=$('queueBtn'), stop=$('stopBtn'), input=$('promptInput'), hint=$('turnHint');
     const runningRow=$('composerRunningRow'), mobileQueue=$('queueBtnMobile');
+    const compactMobile=isCompactMobileComposer();
     const uploadBusy=attachmentUploadInFlight || send?.dataset?.attachmentUploadBusy==='1';
     const action=runningAction(), copy=runningInputCopy[action], label=pcCloudMode?'转至云端发送':copy.label;
     if(stop) stop.hidden=!running;
@@ -31101,8 +32248,9 @@ function thinkingFoldIsFollowing(isFollowing) {
     if(hint){hint.hidden=!running&&!awaiting;hint.textContent=awaiting?(running
       ?'待回答 · 请在上方选择栏作答并点击「提交并继续」，提交后原轮自动继续'
       :'待回答 · 请在上方选择栏选择或填写自定义回复，提交后自动继续')
-      :pcCloudMode?'本机正在运行 · 发送消息或点「立即转云端继续 (A)」将直接接管到云端':!state.turnControls?'运行中发送需要服务升级，草稿会保留':(running && isCompactMobileComposer()?(copy.mobileHint || copy.hint):copy.hint);}
-    if(runningRow) runningRow.hidden=Boolean((!hint || hint.hidden) && (!mobileQueue || mobileQueue.hidden));
+      :pcCloudMode?'本机正在运行 · 发送消息或点「立即转云端继续 (A)」将直接接管到云端':!state.turnControls?'运行中发送需要服务升级，草稿会保留':(running && compactMobile?(copy.mobileHint || copy.hint):copy.hint);}
+    const hideMobileRunningRow=compactMobile && running && !draft && !awaiting;
+    if(runningRow) runningRow.hidden=hideMobileRunningRow?true:Boolean((!hint || hint.hidden) && (!mobileQueue || mobileQueue.hidden));
     if(send){
       send.hidden=running && (!draft || awaiting);
       send.classList?.toggle('is-queue',running && !pcCloudMode && action==='queue');
@@ -31111,8 +32259,14 @@ function thinkingFoldIsFollowing(isFollowing) {
       send.setAttribute?.('aria-label',attachmentUploadInFlight?attachmentUploadLabel:running?label:'发送');
     }
     const icon=$('sendBtnIcon'); if(icon && icon.innerHTML!==ICONS.arrowUp) icon.innerHTML=ICONS.arrowUp;
-    if(input) input.placeholder=running?(pcCloudMode?'输入补充指令并直接转云端继续…（Enter 发送）':copy.placeholder):state.activePcSession ?
-      (state.pcTargetMode==='B'?`直接在本机 (${state.activePcSession.workspace_dir || '原目录'}) 运行 Agent 读写代码…`:'输入问题发送，或点上方「立即云端接力 (A)」直接转入云端…'):sendNextMode==='enter'?'输入回复…（Enter 发送并切下一条，Shift+Enter 换行）':sendNextMode==='ctrl_enter'?'输入回复…（Enter 发送，Ctrl+Enter 发送并切下一条）':'输入任务或提问…（输入 / 查看命令）';
+    if(input){
+      const mobileRunningPlaceholder=pcCloudMode?'运行中，输入补充指令…'
+        :action==='interrupt'?'运行中，输入可打断并续聊…'
+          :action==='queue'?'运行中，输入可排队发送…'
+            :'运行中，输入可追加到当前轮…';
+      input.placeholder=running?(compactMobile?mobileRunningPlaceholder:(pcCloudMode?'输入补充指令…':copy.placeholder)):state.activePcSession ?
+        (state.pcTargetMode==='B'?'输入指令在本机运行…':'输入问题发送…'):(sendNextMode==='enter'||sendNextMode==='ctrl_enter')?'输入回复…':'输入任务或提问…';
+    }
     if (typeof renderContextAlertBanner === 'function') renderContextAlertBanner();
     syncPcModeBFileWarning();
     syncInteractiveQuestionDock();
@@ -31760,7 +32914,7 @@ function thinkingFoldIsFollowing(isFollowing) {
   function openWorktree(){
     ensureComposerCmdStyles();
     const dir=state.workspaceDir;
-    openSheet('新建隔离分支对话 (Worktree)',`<form id="worktreeCreateForm" class="custom-form-box"><div class="wt-intro-card">${WORKTREE_INTRO_ICON}<p>在独立 Git Worktree 目录中新建分支会话，与当前工作区改动完全隔离，互不污染。</p></div><label class="field-label" for="worktreeLabelInp">分支简短标识（可选，留空自动命名）</label><div class="wt-input-wrap"><span class="wt-input-prefix mono" aria-hidden="true">分支</span><input id="worktreeLabelInp" class="clean-input mono" maxlength="48" placeholder="例如：feat-cache / fix-ui" autocomplete="off"></div><div class="wt-prefix-chips" role="group" aria-label="常用分支前缀"><button type="button" class="wt-chip mono" data-wt-prefix="feat-">feat-</button><button type="button" class="wt-chip mono" data-wt-prefix="fix-">fix-</button><button type="button" class="wt-chip mono" data-wt-prefix="chore-">chore-</button></div><div class="quota-actions"><button type="button" class="soft-btn" id="worktreeCancelBtn">取消</button><button type="submit" class="solid-btn" id="worktreeSubmitBtn">创建并进入对话</button></div></form>`);
+    openSheet('新建隔离分支对话 (Worktree)',`<form id="worktreeCreateForm" class="custom-form-box"><div class="wt-intro-card">${WORKTREE_INTRO_ICON}<p>在独立 Git Worktree 目录中新建分支会话，与当前工作区改动完全隔离，互不污染。</p></div><label class="field-label" for="worktreeLabelInp">分支简短标识（可选，留空自动命名）</label><div class="wt-input-wrap"><span class="wt-input-prefix mono" aria-hidden="true">分支</span><input id="worktreeLabelInp" class="clean-input mono" maxlength="48" placeholder="输入分支名称" autocomplete="off"></div><div class="wt-prefix-chips" role="group" aria-label="常用分支前缀"><button type="button" class="wt-chip mono" data-wt-prefix="feat-">feat-</button><button type="button" class="wt-chip mono" data-wt-prefix="fix-">fix-</button><button type="button" class="wt-chip mono" data-wt-prefix="chore-">chore-</button></div><div class="quota-actions"><button type="button" class="soft-btn" id="worktreeCancelBtn">取消</button><button type="submit" class="solid-btn" id="worktreeSubmitBtn">创建并进入对话</button></div></form>`);
     const form=$('worktreeCreateForm'), input=$('worktreeLabelInp'), cancel=$('worktreeCancelBtn'), submit=$('worktreeSubmitBtn');
     for(const chip of (form?.querySelectorAll('[data-wt-prefix]')||[])){
       chip.onclick=()=>{
@@ -32035,6 +33189,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     openSheet('官方上游命令与技能',`<p>${escapeHtml(label)} · 当前引擎的官方上游命令与技能</p><section class="quota-card"><ul>${items||'<li>暂无官方上游命令与技能</li>'}</ul></section>`);
   }
   let slashIndex = 0, slashItems = [];
+  let slashRenderSig = '', slashQueryKey = null;
   let mentionKey='', mentionTimer, mentionVersion=0, harnessRequest, harnessRows;
   function mentionAt(input){
     if(!input || state.activePcSessionId) return null;
@@ -32082,9 +33237,18 @@ function thinkingFoldIsFollowing(isFollowing) {
     const paths=slashIconPaths[key]||slashIconPaths[key==='security-review'?key:'default'];
     return `<i class="slash-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${paths}</svg></i>`;
   }
-  function drawSuggestions(){
+  function drawSuggestions(opts={}){
     const input=$('promptInput'), menu=$('slashMenu');if(!menu || !input)return;
     setSuggestVisible(Boolean(slashItems.length));
+    const listSig=JSON.stringify([mentionKey?'mention':'slash',slashItems.map(row=>[row[0],row[1],row[2],row[3]])]);
+    const existing=menu.querySelectorAll?.('[data-slash]');
+    if(existing && listSig===slashRenderSig && existing.length===slashItems.length){
+      for(let index=0;index<existing.length;index++)existing[index].setAttribute?.('aria-selected',index===slashIndex?'true':'false');
+      if(slashItems.length)input.setAttribute?.('aria-activedescendant',`slash-opt-${slashIndex}`);
+      else input.removeAttribute?.('aria-activedescendant');
+      return;
+    }
+    const prevScrollTop=typeof menu.scrollTop==='number'?menu.scrollTop:0;
     if(mentionKey){
       menu.innerHTML=slashItems.map(([name,hint,,completion],index)=>`<button type="button" tabindex="-1" role="option" id="slash-opt-${index}" data-slash="${escapeHtml(name)}" aria-selected="${index===slashIndex}"><strong>${escapeHtml(name)}</strong><span>${escapeHtml(hint+(completion?' · '+completion:''))}</span></button>`).join('');
     }else{
@@ -32094,12 +33258,14 @@ function thinkingFoldIsFollowing(isFollowing) {
       }).join('');
       for(const button of menu.querySelectorAll?.('[data-slash]')||[])button.onclick=event=>{event.stopPropagation();acceptSlash(button.dataset.slash,false,true);};
     }
+    slashRenderSig=listSig;
+    if(typeof menu.scrollTop==='number')menu.scrollTop=opts.preserveScroll?prevScrollTop:0;
     if(slashItems.length)input.setAttribute?.('aria-activedescendant',`slash-opt-${slashIndex}`);
     else input.removeAttribute?.('aria-activedescendant');
   }
   function showMentions(input,token){
     const value=input.value, key=JSON.stringify([state.workspaceDir,navigation,value,token.end]);if(key===mentionKey)return;
-    clearMention();mentionKey=key;slashItems=[];slashIndex=0;
+    clearMention();mentionKey=key;slashItems=[];slashIndex=0;slashQueryKey=null;
     const version=mentionVersion, dir=state.workspaceDir, epoch=navigation;
     const current=()=>version===mentionVersion && epoch===navigation && state.workspaceDir===dir && mentionAt(input)?.end===token.end && input.value===value;
     const query=token.query.toLowerCase();
@@ -32111,7 +33277,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       return [[name,'🤖 '+title+' Harness',name+' ']];
     });
     let agents=harnessRows?agentChoices(harnessRows):[], paths=[];
-    const draw=()=>{if(current()){const selected=slashItems[slashIndex]?.[0];slashItems=[...agents,...paths];slashIndex=Math.max(0,slashItems.findIndex(row=>row[0]===selected));drawSuggestions();}};
+    const draw=()=>{if(current()){const selected=slashItems[slashIndex]?.[0];slashItems=[...agents,...paths];slashIndex=Math.max(0,slashItems.findIndex(row=>row[0]===selected));drawSuggestions(slashRenderSig?{preserveScroll:true}:undefined);}};
     draw();
     if(!harnessRows)requestHarnesses().then(rows=>{agents=agentChoices(rows);draw();});
     if(token.subagent)return;
@@ -32121,7 +33287,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     },120);
   }
   function hideSlashMenu(){
-    clearMention();slashItems=[];slashIndex=0;setSuggestVisible(false);
+    clearMention();slashItems=[];slashIndex=0;slashRenderSig='';slashQueryKey=null;setSuggestVisible(false);
     $('promptInput')?.removeAttribute?.('aria-activedescendant');
   }
   function showSlashMenu(reset=true){
@@ -32137,9 +33303,13 @@ function thinkingFoldIsFollowing(isFollowing) {
       return [[match,(match!==row.name?row.name+' · ':'')+row.description,null,row.source,null,rank]];
     }).sort((left,right)=>keyword?left[5]-right[5]:0);
     if(!slashItems.length) return hideSlashMenu();
-    if(reset || slashIndex>=slashItems.length) slashIndex=0;
-    drawSuggestions();
-    if(!reset && document.activeElement===input) document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});
+    const nextQueryKey=JSON.stringify([state.selectedEngine,state.workspaceDir,slashToken.start,keyword]);
+    const wasOpen=slashQueryKey!==null;
+    const shouldReset=reset && (!wasOpen || slashQueryKey!==nextQueryKey);
+    slashQueryKey=nextQueryKey;
+    if(shouldReset) slashIndex=0;
+    else if(slashIndex>=slashItems.length || slashIndex<0) slashIndex=0;
+    drawSuggestions({preserveScroll:!shouldReset});
   }
   function acceptSlash(name,fromEnter=false,viaClick=false){
     const input=$('promptInput');if(!input)return;
@@ -32184,7 +33354,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     event.preventDefault(); event.stopPropagation?.();
     if(event.key==='Escape') hideSlashMenu();
     else if(event.key==='Tab' || event.key==='Enter') acceptSlash(slashItems[slashIndex][0],event.key==='Enter');
-    else {slashIndex=(slashIndex+slashItems.length+(event.key==='ArrowDown'?1:-1))%slashItems.length;drawSuggestions();document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});}
+    else {slashIndex=(slashIndex+slashItems.length+(event.key==='ArrowDown'?1:-1))%slashItems.length;drawSuggestions({preserveScroll:true});document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});}
     return true;
   }
   const compactRequests=new Set(), compactNotices=new Map();
@@ -32515,7 +33685,6 @@ function thinkingFoldIsFollowing(isFollowing) {
           stopWarning,
           notify: Boolean(stopWarning || pcWasRunning)
         });
-        batch.forEach(releaseAttachmentPreview);
         return true;
       }
       const res = await apiFetch(`/api/threads/${encodeURIComponent(target)}/${batch.length ? 'send-with-files' : 'send'}`, {
@@ -32540,10 +33709,12 @@ function thinkingFoldIsFollowing(isFollowing) {
       });
       accepted=true;
       if(mode){
-        batch.forEach(releaseAttachmentPreview);
         if(mode==='steer'){
           const item=res.instruction;
           if(item){
+            if(steerTargetMsg && Array.isArray(steerTargetMsg.instructions) && String(item.id)!==String(requestId)){
+              steerTargetMsg.instructions=steerTargetMsg.instructions.filter(inst=>!(inst?.optimistic && String(inst?.id)===String(requestId)));
+            }
             const status=applySteerInstructionReceipt(target,turnId,item,steerTargetMsg,true);
             if(status==='waiting' && origin===draftKey())startSteerReceiptPolling(target,turnId,item,steerTargetMsg);
           }
@@ -32571,16 +33742,15 @@ function thinkingFoldIsFollowing(isFollowing) {
         confirmThreadSubagentOverride(res.thread);
         const stillOnThisNewThread = (epoch === navigation) || state.activeThreadId === clientThreadId;
         if (!stillOnThisNewThread) {
-          batch.forEach(releaseAttachmentPreview); renderThreads(new Set([res.thread.id])); return true;
+          renderThreads(new Set([res.thread.id])); return true;
         }
         state.activeThreadId = res.thread.id; state.activeThread = realThread;
         updateHistoryLocation(res.thread.id); bindPair(pair, res);
         connectThreadWs(res.thread.id);
-        batch.forEach(releaseAttachmentPreview);
         renderThreads(new Set([res.thread.id])); renderStream(); syncControlsUI(); scrollBottom(false);
         return true;
       }
-      if(epoch!==navigation){batch.forEach(releaseAttachmentPreview);return true;}
+      if(epoch!==navigation){return true;}
       if(state.activeThreadId!==res.thread.id){state.compactEvents=[];state.compactionStatus=null;}
       state.activeThreadId=res.thread.id;updateHistoryLocation(res.thread.id);
       if(typeof migrateDraftSubagentOverride==='function')migrateDraftSubagentOverride(res.thread.id);
@@ -32588,7 +33758,6 @@ function thinkingFoldIsFollowing(isFollowing) {
       state.threads=[state.activeThread,...state.threads.filter(thread=>thread.id!==res.thread.id)];
       bindPair(pair,res);
       if (!(reuseOpenThreadWs && state.threadWs && state.threadWs.readyState === 1 && res.thread.id === target)) connectThreadWs(res.thread.id);
-      batch.forEach(releaseAttachmentPreview);
       renderThreads(new Set([res.thread.id]));
       renderStream();
       syncControlsUI();
@@ -32659,7 +33828,11 @@ function thinkingFoldIsFollowing(isFollowing) {
     window.TailAIComposerHooks=Object.assign(window.TailAIComposerHooks||{},{
       handleComposerPasteEnhancement,
       syncComposerStashControls,
+      stashCurrentDraft,
+      applyStashEntry,
+      openMobileComposerSheet,
     });
+    window.openMobileComposerSheet=openMobileComposerSheet;
   }
   if(typeof document!=='undefined'){
     const composerStream=$('chatStream');
@@ -33104,6 +34277,23 @@ function thinkingFoldIsFollowing(isFollowing) {
     if (entry.connState === 'offline') return { text: '已断开', cls: 'is-offline' };
     return { text: '连接中…', cls: '' };
   }
+  function syncDeviceTierAttrs() {
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    const root = document.documentElement;
+    const w = Number(window.innerWidth) || 0;
+    const h = Number(window.innerHeight) || 0;
+    const tier = w <= 640 ? 'phone' : (w <= 1120 ? 'tablet' : 'desktop');
+    const orient = h >= w ? 'portrait' : 'landscape';
+    if (root.getAttribute('data-device-tier') !== tier) root.setAttribute('data-device-tier', tier);
+    if (root.getAttribute('data-tablet-orient') !== orient) root.setAttribute('data-tablet-orient', orient);
+    const existingShell = root.getAttribute('data-client-shell') || '';
+    if (existingShell !== 'native' && existingShell !== 'desktop') {
+      const standalone = (typeof navigator !== 'undefined' && navigator.standalone === true)
+        || (typeof matchMedia === 'function' && matchMedia('(display-mode: standalone)').matches);
+      const shell = standalone ? 'pwa' : 'web';
+      if (existingShell !== shell) root.setAttribute('data-client-shell', shell);
+    }
+  }
   function syncPtyHeaderForEntry(entry) {
     const overlay = $('ptyOverlay');
     const titleEl = overlay?.querySelector?.('.pty-heading');
@@ -33124,7 +34314,13 @@ function thinkingFoldIsFollowing(isFollowing) {
     if (exitLabel && Array.isArray(state.exits)) {
       const targetExit = entry?.exitId || ptyDefaultExitId();
       const matched = state.exits.find(x => x.id === targetExit);
-      if (matched) exitLabel.textContent = typeof exitDisplayShortName === 'function' ? exitDisplayShortName(matched) : matched.short_name;
+      if (matched) {
+        const fullName = typeof exitDisplayShortName === 'function' ? exitDisplayShortName(matched) : matched.short_name;
+        const text = String(fullName || '');
+        exitLabel.textContent = text.length > 8 ? text.slice(0, 7) + '…' : text;
+        exitLabel.title = text;
+        $('ptyExitBtn')?.setAttribute?.('title', `切换终端实时代理出口（当前：${text}）`);
+      }
     }
     const conn = $('ptyConnState');
     if (conn) {
@@ -34253,7 +35449,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     whenIdle(()=>{try{
       const {engines,workspaces,exits}=data;
       const builtinAgent = data.builtin_agent;
-      const fields='id title workspace_dir parent_thread_id pinned queued_count running unread_done last_started_at last_done_at last_duration_ms total_tokens updated_at created_at'.split(' ');
+      const fields='id title workspace_dir parent_thread_id pinned queued_count running unread_done last_started_at last_done_at last_duration_ms total_tokens main_tokens subagent_tokens subagent_count updated_at created_at'.split(' ');
       const threads=(data.threads||[]).slice(0,40).map(row=>Object.fromEntries(fields.map(key=>[key,row[key]])));
       localStorage.setItem('tailai:shell:v17',JSON.stringify({engines,workspaces,exits,threads,builtinAgent:builtinAgent||null,discoveredEngines,installedDiscoveredClis}));
     }catch(_){}});
@@ -34480,7 +35676,23 @@ function thinkingFoldIsFollowing(isFollowing) {
     const place = () => {
       if (pop.hidden) return;
       const bounds = popoverBounds(), rect = island.getBoundingClientRect();
-      const phone = innerWidth <= 640;
+      const w = Number(innerWidth) || 0, h = Number(innerHeight) || 0;
+      const phone = w <= 640;
+      // 手机与平板竖屏底部抽屉态：按 visualViewport 写入可用高度与底部偏移，不依赖隐藏的 #modelModeCombo 矩形。
+      const sheetViewport = phone || (typeof isModelSheetViewport === 'function' ? isModelSheetViewport() : (w <= 860 && h > w));
+      if (sheetViewport) {
+        const view = window.visualViewport;
+        const vh = view?.height || h || 844;
+        const vTop = view?.offsetTop || 0;
+        const bottomOffset = Math.max(0, Math.round((h || 0) - (vTop + vh)));
+        const room = Math.max(220, Math.round(vh * 0.86));
+        pop.setAttribute('data-responsive-placement', '');
+        pop.style.setProperty('--model-top', 'auto');
+        pop.style.setProperty('--model-bottom', `${bottomOffset}px`);
+        pop.style.setProperty('--model-room', `${room}px`);
+        if (typeof syncModelPopoverScroll === 'function') syncModelPopoverScroll();
+        return;
+      }
       const below = rect.bottom + 8, above = Math.min(bounds.bottom, rect.top - 8);
       // 空白页仅当下方空间真正充足（>=320px 或不小于上方可用高度）时才放下方，否则回退上方。
       const spaceBelow = bounds.bottom - below, spaceAbove = above - bounds.top;
@@ -34714,13 +35926,18 @@ function thinkingFoldIsFollowing(isFollowing) {
     const isStandalonePwa=()=>(typeof navigator!=='undefined'&&navigator.standalone===true)||(typeof matchMedia==='function'&&matchMedia('(display-mode: standalone)').matches);
     // iPad 主屏独立 PWA 在冷启动、唤醒或旋转后可能被 WebKit 视口控制器卡在放大态，这里节流且限量重试地复位。
     // 声明置于 fitViewport 之前，避免前向引用造成暂时性死区，也便于单测直接提取本段独立运行。
-    let zoomResetLast=0,zoomResetRetries=0;
+    let zoomResetLast=0,zoomResetRetries=0,zoomRestoreTimer=0,pendingZoomRestore=null;
     const resetStandaloneZoom=()=>{
       if(!(isStandalonePwa()&&isAppleTouch))return;
       const view=window.visualViewport;
       // 仅当可视视口真实放大（scale>1.01）才复位；截图/旋屏瞬间 scale≈1 的宽度瞬态差不覆写 viewport meta。
       const zoomed=Number(view?.scale||1)>1.01;
-      if(!zoomed){zoomResetRetries=0;return;}
+      if(!zoomed){
+        // 缩放已归位：清零重试计数，并立刻释放此前挂起的瞬时钳位，恢复不含 maximum-scale 的干净基线。
+        zoomResetRetries=0;
+        if(pendingZoomRestore)pendingZoomRestore();
+        return;
+      }
       const now=Date.now();
       // 距上次复位超过 5 秒视为新一次唤醒/旋屏周期，重新发放 3 次尝试额度，避免计数永久锁死。
       if(now-zoomResetLast>5000)zoomResetRetries=0;
@@ -34729,7 +35946,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       zoomResetLast=now;zoomResetRetries++;
       const meta=document.querySelector('meta[name="viewport"]');
       if(!meta)return;
-      // 从当前 meta 剥离 maximum-scale/user-scalable，绝不重新锁死 iPadOS 横屏短边宽度。
+      // 从当前 meta 严格剥离 maximum-scale/user-scalable/initial-scale，拼出不含缩放锁的干净基线与瞬时钳位。
       const current=typeof meta.getAttribute==='function'?meta.getAttribute('content'):meta.content;
       const stripped=String(current||'')
         .split(',')
@@ -34739,17 +35956,32 @@ function thinkingFoldIsFollowing(isFollowing) {
       const fitPart=stripped.find(part=>/^viewport-fit\s*=/i.test(part))||'viewport-fit=cover';
       const extras=stripped.filter(part=>!/^width\s*=/i.test(part)&&!/^viewport-fit\s*=/i.test(part));
       const clean=[widthPart,'initial-scale=1.0',...extras,fitPart].join(', ');
-      const temp=[widthPart,'initial-scale=1.0001',...extras,fitPart].join(', ');
-      // 先切到 1.0001 迫使 WebKit 丢掉放大态，下一帧恢复无缩放锁的干净基线。
-      meta.setAttribute('content',temp);
+      // 瞬时钳位仅写 maximum-scale=1.0（绝不写 user-scalable=no），逼 WebKit 丢弃已发生的放大态。
+      const clamp=[widthPart,'initial-scale=1.0','maximum-scale=1.0',...extras,fitPart].join(', ');
+      // 新一轮钳位前清除旧兜底定时器与旧挂起回调，避免旧闭包回写干净基线时干扰本轮。
+      if(zoomRestoreTimer){clearTimeout(zoomRestoreTimer);zoomRestoreTimer=0;}
+      pendingZoomRestore=null;
+      meta.setAttribute('content',clamp);
+      // 幂等还原：清除定时器、解除挂起标记、恢复干净基线并归零滚动偏移。
       const restore=()=>{
+        if(pendingZoomRestore!==restore)return;
+        pendingZoomRestore=null;
+        if(zoomRestoreTimer){clearTimeout(zoomRestoreTimer);zoomRestoreTimer=0;}
         meta.setAttribute('content',clean);
         try{window.scrollTo(0,0);}catch(_){}
       };
-      // 下一帧恢复干净基线；无 requestAnimationFrame 时用 16ms 兜底。
-      if(typeof requestAnimationFrame==='function')requestAnimationFrame(restore);else setTimeout(restore,16);
+      pendingZoomRestore=restore;
+      // 下一帧若 WebKit 已归位（scale<=1.01）立刻还原；否则挂 80ms 兜底定时器强制释放钳位。
+      const checkRestore=()=>{
+        if(pendingZoomRestore!==restore)return;
+        if(Number(window.visualViewport?.scale||1)<=1.01){restore();return;}
+        zoomRestoreTimer=setTimeout(restore,80);
+      };
+      if(typeof requestAnimationFrame==='function')requestAnimationFrame(checkRestore);
+      else zoomRestoreTimer=setTimeout(restore,16);
     };
     const fitViewport=()=>{
+      syncDeviceTierAttrs();
       const view=window.visualViewport;
       // 只用浏览器自身只读的 innerHeight 作基准：clientHeight 会被 --standalone-height 等 CSS 高度反向影响，
       // 一旦参与计算会让 deficit 在下次调用时归零，导致 --standalone-height 被反复写入又删除而抖动。
@@ -34824,14 +36056,17 @@ function thinkingFoldIsFollowing(isFollowing) {
       if((contextPop&&!contextPop.hidden)||(statsPop&&!statsPop.hidden))positionMeter();
       clearTimeout(fitTimer);if(!$('ptyOverlay').hidden)fitTimer=setTimeout(refitPty,80);
     };
-    // 旋转与软键盘收起后 WebKit 的视口数据要延迟若干帧才稳定，用双档延时统一兜底回弹。
-    let syncTimerShort=0,syncTimerLong=0;
+    // 旋转与软键盘收起后 WebKit 的视口数据要延迟若干帧才稳定，用三档延时统一兜底回弹。
+    let syncTimerShort=0,syncTimerLong=0,syncTimerSlow=0;
     const scheduleViewportSync=()=>{
-      clearTimeout(syncTimerShort);clearTimeout(syncTimerLong);
+      clearTimeout(syncTimerShort);clearTimeout(syncTimerLong);clearTimeout(syncTimerSlow);
       syncTimerShort=setTimeout(fitViewport,120);
       syncTimerLong=setTimeout(fitViewport,350);
+      syncTimerSlow=setTimeout(fitViewport,700);
     };
-    window.addEventListener('resize',()=>{if(!floatingSidebar())toggleMobileSidebar(false);syncSidebarToggleAria();fitViewport();});
+    // 暴露给解锁流程的轻量钩子：仅苹果触控独立 PWA 触发三档视口复检，避免过锁屏进入工作台残留放大或偏移。
+    window.__tailaiScheduleViewportSync=()=>{if(isAppleTouch&&isStandalonePwa())scheduleViewportSync();};
+    window.addEventListener('resize',()=>{syncDeviceTierAttrs();if(!floatingSidebar())toggleMobileSidebar(false);syncSidebarToggleAria();fitViewport();});
     window.addEventListener('orientationchange',scheduleViewportSync);
     // 文本输入类控件判定：软键盘只可能由这些控件唤起；checkbox/radio/button 等选择与按钮型 INPUT 不算。
     const isTextInputTarget=(el)=>{
@@ -34850,7 +36085,8 @@ function thinkingFoldIsFollowing(isFollowing) {
     // 主屏 PWA 冷启动或从后台热唤醒时不一定触发 resize，靠 pageshow 与回到前台补齐视口校验。
     window.addEventListener('pageshow',()=>{if(isAppleTouch&&isStandalonePwa())scheduleViewportSync();});
     document.addEventListener('visibilitychange',()=>{if(!document.hidden&&isAppleTouch&&isStandalonePwa())scheduleViewportSync();});
-    window.visualViewport?.addEventListener('resize',fitViewport);window.visualViewport?.addEventListener('scroll',fitViewport);fitViewport();
+    // 主屏独立 PWA 冷启动时首次布局后可能慢一拍才进入放大态，额外调度三档复检兜底。
+    window.visualViewport?.addEventListener('resize',()=>{syncDeviceTierAttrs();fitViewport();});window.visualViewport?.addEventListener('scroll',fitViewport);syncDeviceTierAttrs();fitViewport();if(isAppleTouch&&isStandalonePwa())scheduleViewportSync();
     for(const handle of document.querySelectorAll('.sheet-drag-handle')){
       let start=null;handle.onpointerdown=e=>{start=e.clientY;handle.setPointerCapture(e.pointerId);};handle.onpointercancel=()=>{start=null;};
       // 终端窗口下滑手柄默认隐藏到侧边并保活，避免手机误滑销毁后台进程。
@@ -35381,7 +36617,7 @@ function thinkingFoldIsFollowing(isFollowing) {
         '<label>标识 Slug<input id="skillEdSlug" class="soft-input" type="text" required value="' + esc(editor.slug || '') + '" placeholder="小写字母、数字或短横线"' +
         (editing ? ' readonly' : '') + ' style="font-size:16px"></label>' +
         '<label>简介<input id="skillEdDesc" class="soft-input" type="text" value="' + esc(editor.description || '') + '" placeholder="一句话说明技能用途" style="font-size:16px"></label>' +
-        '<label>标签<input id="skillEdTags" class="soft-input" type="text" value="' + esc(tags) + '" placeholder="逗号分隔，如 写作, 效率" style="font-size:16px"></label>' +
+        '<label>标签<input id="skillEdTags" class="soft-input" type="text" value="' + esc(tags) + '" placeholder="输入标签，逗号分隔" style="font-size:16px"></label>' +
         '<label>正文 Markdown<textarea id="skillEdBody" class="soft-input" rows="8" placeholder="填写技能说明与执行指令…" style="font-size:16px">' + esc(editor.body || '') + '</textarea></label>' +
         '<div class="mcp-block"><span class="field-label">同步到 CLI 目标</span>' + targetChooser(editor.syncTargets, 'editor') + '</div>' +
         '<div class="card-actions"><button type="submit" id="skillEdSaveBtn" class="solid-btn">保存</button>' +
@@ -35885,7 +37121,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     const toggle = tab ? '' : renderAnnotateToggleButton(tab);
     return '<div class="pv-dev-bar" id="pvDevBar">' +
       '<span class="pv-dev-label">本机开发预览</span>' +
-      '<input type="text" id="pvDevUrl" class="soft-input pv-dev-input" placeholder="http://127.0.0.1:5173" value="' + esc(devUrl) + '" aria-label="本机开发预览地址">' +
+      '<input type="text" id="pvDevUrl" class="soft-input pv-dev-input" placeholder="输入本地预览地址" value="' + esc(devUrl) + '" aria-label="本机开发预览地址">' +
       '<button type="button" id="pvDevLoad" class="pv-op-btn" title="加载本机开发服务">加载</button>' +
       (devUrl ? '<button type="button" id="pvDevExit" class="pv-op-btn" title="关闭本机预览并回到文件预览">返回文件</button>' : '') +
       toggle + '</div>';
@@ -36169,7 +37405,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       '<div class="pv-annot-fallback-hint">' + esc(reason || '跨端口 / 跨域 iframe 无法直接注入点选脚本') +
       '。请在开发者工具复制 CSS 选择器后粘贴到下方，或填写元素坐标与批注（视口 ' + viewport.width + 'x' + viewport.height + '）。</div>' +
       '<div class="pv-annot-fallback-grid">' +
-      '<input type="text" id="pvFallbackSelector" class="pv-annot-input" placeholder="CSS 选择器，如 .btn-primary" autocomplete="off">' +
+      '<input type="text" id="pvFallbackSelector" class="pv-annot-input" placeholder="输入 CSS 选择器" autocomplete="off">' +
       '<input type="text" id="pvFallbackText" class="pv-annot-input" placeholder="元素文本摘要（可选）" autocomplete="off">' +
       '<input type="text" id="pvFallbackRect" class="pv-annot-input" placeholder="坐标 x,y,w,h（可选）" autocomplete="off">' +
       '<input type="text" id="pvFallbackNote" class="pv-annot-input" placeholder="批注说明，Enter 提交" autocomplete="off">' +
@@ -37169,7 +38405,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       }
       wrap.appendChild(el('h4', '', ui.formEditing ? '编辑 MCP' : '新建 MCP'));
       const idI = el('input', 'soft-input');
-      idI.placeholder = '唯一标识（如 filesystem）';
+      idI.placeholder = '输入唯一标识';
       idI.value = source.id || '';
       idI.style.fontSize = '16px';
       const nameI = el('input', 'soft-input');
@@ -37189,12 +38425,12 @@ function thinkingFoldIsFollowing(isFollowing) {
         transI.appendChild(option);
       });
       const cmdI = el('input', 'soft-input');
-      cmdI.placeholder = '命令（stdio 时填写，如 npx）';
+      cmdI.placeholder = '输入启动命令（stdio 模式）';
       cmdI.value = source.command || '';
       cmdI.style.fontSize = '16px';
       const argsI = el('textarea', 'soft-input mcp-args-input');
       argsI.rows = 2;
-      argsI.placeholder = '参数（每行一个或空格分隔，如 -y @modelcontextprotocol/server-filesystem /tmp）';
+      argsI.placeholder = '输入启动参数（每行一个或空格分隔）';
       argsI.value = Array.isArray(source.args) ? source.args.join('\n') : (source.args || '');
       argsI.style.fontSize = '16px';
       const urlI = el('input', 'soft-input');
@@ -37426,7 +38662,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       keyI.type = 'password';
       keyI.style.fontSize = '16px';
       const modelI = el('input', 'soft-input');
-      modelI.placeholder = '模型名（可选，如 gpt-5.4）';
+      modelI.placeholder = '输入模型名（可选）';
       modelI.value = builtin.model || '';
       modelI.style.fontSize = '16px';
       const baseI = el('input', 'soft-input');
@@ -37664,13 +38900,13 @@ function thinkingFoldIsFollowing(isFollowing) {
         const wrap = el('div', 'form-wrap');
         wrap.id = 'cliCustomForm';
         const idI = el('input', 'soft-input');
-        idI.placeholder = '唯一标识（小写字母/数字/连字符，如 my-cli）';
+        idI.placeholder = '唯一标识（小写字母、数字或连字符）';
         idI.style.fontSize = '16px';
         const nameI = el('input', 'soft-input');
         nameI.placeholder = 'CLI 名称';
         nameI.style.fontSize = '16px';
         const pathI = el('input', 'soft-input');
-        pathI.placeholder = '可执行路径（如 /usr/local/bin/my-cli）';
+        pathI.placeholder = '输入可执行文件绝对路径';
         pathI.style.fontSize = '16px';
         const customGrid = makeFormGrid('mcp-form-grid');
         customGrid.append(
@@ -37722,13 +38958,13 @@ function thinkingFoldIsFollowing(isFollowing) {
     body.innerHTML = '';
     body.appendChild(makeBackBar('自然语言转 Cron 表达式并试算触发时间'));
     const nlInput = el('input', 'soft-input');
-    nlInput.placeholder = '用自然语言描述，如「每周一上午9点」「每30分钟」';
+    nlInput.placeholder = '用自然语言描述执行频率';
     nlInput.style.fontSize = '16px';
     const cronInput = el('input', 'soft-input');
-    cronInput.placeholder = 'Cron 表达式（如 0 9 * * 1）';
+    cronInput.placeholder = 'Cron 表达式（分 时 日 月 周）';
     cronInput.style.fontSize = '16px';
     const goalInput = el('input', 'soft-input');
-    goalInput.placeholder = '任务目标（如「定时备份数据库」）';
+    goalInput.placeholder = '输入任务目标';
     goalInput.style.fontSize = '16px';
     const previewBox = el('div', 'preview-box');
     previewBox.hidden = true;
@@ -39533,11 +40769,11 @@ function thinkingFoldIsFollowing(isFollowing) {
     const options = [['github_mirror', '服务端镜像加速'], ['github_redirect', 'GitHub 重定向'], ['local', '仅本地']]
       .map(([value, label]) => `<option value="${value}"${config.mirror_mode === value ? ' selected' : ''}>${label}</option>`).join('');
     return `<details id="clientSyncFold" class="setting-fold client-sync-fold"${clientStore().clientAppsFoldOpen ? ' open' : ''}><summary>下载源与镜像（高级）</summary><div class="setting-fold-body"><form class="client-apps-form" data-client-config-form>
-      <label class="client-apps-field is-wide"><span>GitHub 仓库</span><input class="soft-input mono" name="github_repo" value="${clientEscape(config.github_repo)}" placeholder="owner/repo" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" autocomplete="off" /></label>
+      <label class="client-apps-field is-wide"><span>GitHub 仓库</span><input class="soft-input mono" name="github_repo" value="${clientEscape(config.github_repo)}" placeholder="输入仓库（owner/repo）" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" autocomplete="off" /></label>
       <label class="client-apps-field"><span>镜像模式</span><select class="soft-input" name="mirror_mode">${options}</select></label>
       <label class="client-apps-check"><input type="checkbox" name="auto_sync_assets"${config.auto_sync_assets ? ' checked' : ''} /><span>检查更新时自动下载安装包</span></label>
-      <label class="client-apps-field is-wide"><span>iOS TestFlight 地址</span><input class="soft-input mono" type="url" name="ios_testflight_url" value="${clientEscape(config.ios_testflight_url)}" placeholder="https://testflight.apple.com/..." autocomplete="off" /></label>
-      <label class="client-apps-field is-wide"><span>鸿蒙商店地址</span><input class="soft-input mono" type="url" name="harmony_store_url" value="${clientEscape(config.harmony_store_url)}" placeholder="https://appgallery.huawei.com/..." autocomplete="off" /></label>
+      <label class="client-apps-field is-wide"><span>iOS TestFlight 地址</span><input class="soft-input mono" type="url" name="ios_testflight_url" value="${clientEscape(config.ios_testflight_url)}" placeholder="输入 iOS 下载链接" autocomplete="off" /></label>
+      <label class="client-apps-field is-wide"><span>鸿蒙商店地址</span><input class="soft-input mono" type="url" name="harmony_store_url" value="${clientEscape(config.harmony_store_url)}" placeholder="输入鸿蒙下载链接" autocomplete="off" /></label>
       <div class="client-apps-form-actions"><button type="submit" class="soft-btn is-accent">保存配置</button><button type="button" class="soft-btn" data-client-action="sync-github">立即检查更新</button></div>
       ${errors.config ? `<p class="client-apps-error is-wide" role="status">配置加载失败：${clientEscape(errors.config)}</p>` : ''}
     </form></div></details>`;
@@ -40086,8 +41322,19 @@ function thinkingFoldIsFollowing(isFollowing) {
     });
   }
 
+  // 原生桌面壳标记：检测到 window.TailAINative 时在根节点标记桌面外壳身份，供四端差异化样式识别。
+  function syncNativeDesktopAttrs() {
+    try {
+      if (typeof document === 'undefined' || !document.documentElement) return;
+      if (typeof window === 'undefined' || !window || !window.TailAINative) return;
+      document.documentElement.classList.add('is-native-desktop');
+      document.documentElement.setAttribute('data-client-shell', 'desktop');
+    } catch (_) {}
+  }
+
   // 原生壳身份变化才执行首次检查；重复 native-ready 不重复请求。
   async function activateNativeShell(forceCheck) {
+    syncNativeDesktopAttrs();
     const shell = getNativeShell();
     const store = clientStore();
     if (!shell.active || !shell.platform || !shell.version) {
@@ -40113,6 +41360,7 @@ function thinkingFoldIsFollowing(isFollowing) {
 
   // 初始化只同步主题、注册回调和检查更新，不修改现有页面结构。
   async function initNativeClientBridge() {
+    syncNativeDesktopAttrs();
     registerNativeCallbacks();
     bindClientAppsEvents();
     bindClientUpdateBannerEvents();
@@ -40133,6 +41381,7 @@ function thinkingFoldIsFollowing(isFollowing) {
   function mountNativeBridgeExports() {
     try {
       if (typeof window === 'undefined' || !window) return;
+      syncNativeDesktopAttrs();
       const previous = window.TailAINativeBridge && typeof window.TailAINativeBridge === 'object'
         ? window.TailAINativeBridge : {};
       window.TailAINativeBridge = Object.assign(previous, {
@@ -40416,10 +41665,10 @@ function thinkingFoldIsFollowing(isFollowing) {
       return `<div class="im-form-grid"><div class="im-field"><span class="im-field-label">服务区域</span><input type="hidden" name="domain" value="${domain}" data-im-input="domain" /><div class="setting-seg im-domain-seg">${[['feishu', '飞书中国版'], ['lark', 'Lark 国际版']].map(([value, label]) => `<button type="button" data-im-domain="${value}" aria-pressed="${domain === value}">${label}</button>`).join('')}</div></div><label class="im-field"><span class="im-field-label">App ID</span><input class="clean-input" name="app_id"${!imConfig().multi_instance && instance.type === 'feishu' ? ' id="imFeishuAppId"' : ''} value="${imEscape(instance.app_id || '')}" autocomplete="off" data-im-input="app_id" /></label><label class="im-field im-field-wide"><span class="im-field-label">App Secret</span><input class="clean-input" name="app_secret" type="password" autocomplete="new-password" placeholder="${imEscape(flagged ? '保存后清除' : secret ? '已配置，留空保持不变' : '填写应用密钥')}" data-im-input="app_secret" /></label><label class="im-field im-field-wide"><span class="im-field-label">白名单</span><textarea class="clean-input" name="allow_users" rows="2" placeholder="open_id 或 chat_id，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(instance))}</textarea></label><label class="im-field"><span class="im-field-label">推送目标 ID</span><input class="clean-input" name="push_target" value="${imEscape(instance.push_target || '')}" data-im-input="push_target" /></label><label class="im-field"><span class="im-field-label">目标类型</span><select class="clean-input" name="push_target_type" data-im-input="push_target_type">${imOptions([['open_id', 'open_id（用户）'], ['chat_id', 'chat_id（群组）']], instance.push_target_type)}</select></label></div><div class="im-form-actions"><button type="button" class="soft-btn is-sm" data-im-action="verify">验证凭据</button>${secret ? `<button type="button" class="soft-btn is-sm" data-im-action="clear-secret">清除密钥</button>` : ''}</div>`;
     }
     const token = Boolean(instance.bot_token_configured);
-    return `<div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">Bot Token</span><input class="clean-input" name="bot_token" type="password" autocomplete="new-password" placeholder="${imEscape(flagged ? '保存后清除' : token ? '已配置，留空保持不变' : '填写 Bot Token')}" data-im-input="bot_token" /></label><label class="im-field im-field-wide"><span class="im-field-label">白名单</span><textarea class="clean-input" name="allow_users" rows="2" placeholder="chat_id 或 user_id，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(instance))}</textarea></label><label class="im-field"><span class="im-field-label">默认推送 chat_id</span><input class="clean-input" name="push_target" value="${imEscape(instance.push_target || '')}" data-im-input="push_target" /></label><label class="im-field"><span class="im-field-label">代理地址</span><input class="clean-input" name="proxy_url" type="url" inputmode="url" value="${imEscape(instance.proxy_url || '')}" placeholder="http://127.0.0.1:7890" data-im-input="proxy_url" /></label></div><div class="im-form-actions"><button type="button" class="soft-btn is-sm" data-im-action="verify">验证 Token</button>${token ? `<button type="button" class="soft-btn is-sm" data-im-action="clear-secret">清除 Token</button>` : ''}</div>`;
+    return `<div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">Bot Token</span><input class="clean-input" name="bot_token" type="password" autocomplete="new-password" placeholder="${imEscape(flagged ? '保存后清除' : token ? '已配置，留空保持不变' : '填写 Bot Token')}" data-im-input="bot_token" /></label><label class="im-field im-field-wide"><span class="im-field-label">白名单</span><textarea class="clean-input" name="allow_users" rows="2" placeholder="chat_id 或 user_id，逗号或换行分隔" data-im-input="allow_users">${imEscape(imAllowUsers(instance))}</textarea></label><label class="im-field"><span class="im-field-label">默认推送 chat_id</span><input class="clean-input" name="push_target" value="${imEscape(instance.push_target || '')}" data-im-input="push_target" /></label><label class="im-field"><span class="im-field-label">代理地址</span><input class="clean-input" name="proxy_url" type="url" inputmode="url" value="${imEscape(instance.proxy_url || '')}" placeholder="输入代理地址（可选）" data-im-input="proxy_url" /></label></div><div class="im-form-actions"><button type="button" class="soft-btn is-sm" data-im-action="verify">验证 Token</button>${token ? `<button type="button" class="soft-btn is-sm" data-im-action="clear-secret">清除 Token</button>` : ''}</div>`;
   }
   function renderImInstancePanel(instance) {
-    return `<div class="im-channel-panel" role="tabpanel" data-im-panel="${imEscape(instance.id)}" aria-labelledby="${imTitleId(instance.id)}"><div class="im-panel-head"><div class="im-panel-brand"><span class="im-channel-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><div><h5 id="${imTitleId(instance.id)}">${imEscape(instance.name || imChannelNames[instance.type])}</h5><p>${imEscape(imChannelMeta[instance.type].subtitle)}</p></div></div><div class="im-panel-head-actions">${imSwitch(instance, 'enabled', '启用此实例')}</div></div><form class="im-form" data-im-form="${imEscape(instance.id)}"><div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">实例备注名</span><input class="clean-input" name="name" value="${imEscape(instance.name || '')}" placeholder="例如：工作微信" autocomplete="off" data-im-input="name" /></label></div><div class="im-cap-row">${imSwitch(instance, 'chat_enabled', '允许双向对话')}</div>${renderImScope(instance)}${renderImCredentials(instance)}${renderImRoute(instance)}<div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="${imEscape(instance.id)}">保存此实例</button><button type="button" class="soft-btn is-sm" data-im-action="test">发送测试</button>${instance.type !== 'wechat' ? '<button type="button" class="soft-btn is-sm" data-im-action="verify">验证</button>' : ''}<button type="button" class="soft-btn is-sm is-danger" data-im-action="delete">删除实例</button></div></form>${renderImPairing(instance)}${imRuntimeNote(instance)}</div>`;
+    return `<div class="im-channel-panel" role="tabpanel" data-im-panel="${imEscape(instance.id)}" aria-labelledby="${imTitleId(instance.id)}"><div class="im-panel-head"><div class="im-panel-brand"><span class="im-channel-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><div><h5 id="${imTitleId(instance.id)}">${imEscape(instance.name || imChannelNames[instance.type])}</h5><p>${imEscape(imChannelMeta[instance.type].subtitle)}</p></div></div><div class="im-panel-head-actions">${imSwitch(instance, 'enabled', '启用此实例')}</div></div><form class="im-form" data-im-form="${imEscape(instance.id)}"><div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">实例备注名</span><input class="clean-input" name="name" value="${imEscape(instance.name || '')}" placeholder="输入通道名称" autocomplete="off" data-im-input="name" /></label></div><div class="im-cap-row">${imSwitch(instance, 'chat_enabled', '允许双向对话')}</div>${renderImScope(instance)}${renderImCredentials(instance)}${renderImRoute(instance)}<div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="${imEscape(instance.id)}">保存此实例</button><button type="button" class="soft-btn is-sm" data-im-action="test">发送测试</button>${instance.type !== 'wechat' ? '<button type="button" class="soft-btn is-sm" data-im-action="verify">验证</button>' : ''}<button type="button" class="soft-btn is-sm is-danger" data-im-action="delete">删除实例</button></div></form>${renderImPairing(instance)}${imRuntimeNote(instance)}</div>`;
   }
   function renderImDefaultsForm() {
     const defaults = imConfig().defaults, engine = String(defaults.engine || 'auto');
@@ -46588,6 +47837,7 @@ function initMotionCraft() {
       '.tailai-stash-icon-btn svg{display:block}',
       '.tailai-stash-badge{position:absolute;top:1px;right:0;min-width:14px;height:14px;padding:0 3px;border-radius:7px;background:var(--accent,#4c7dff);color:#fff;font-size:10px;font-weight:600;line-height:14px;text-align:center;pointer-events:none}',
       '.tailai-stash-badge[hidden]{display:none}',
+      '@media (max-width:640px){.tailai-stash-bar.is-inline-icons,#composerStashBar{display:none!important}}',
       '#' + TOAST_ID + '{position:fixed;left:50%;bottom:30px;z-index:99999;background:var(--ink,#2c333d);color:var(--bg,#fff);padding:7px 16px;border-radius:18px;font-size:12px;opacity:0;pointer-events:none;transform:translate(-50%,10px);transition:opacity .22s ease,transform .22s ease}',
       '#' + TOAST_ID + '.tailai-toast-show{opacity:1;transform:translate(-50%,0)}',
       '@media (prefers-reduced-motion:reduce){#' + MASK_ID + ',.tailai-annot-dialog,#' + POP_ID + ',#' + TOAST_ID + ',.tailai-annot-btn,.tailai-annot-swatch,.tailai-stash-item,.tailai-stash-btn,.tailai-stash-bar.is-inline-icons,.tailai-stash-icon-btn{transition:none!important}}'
@@ -47225,6 +48475,7 @@ function initMotionCraft() {
   let lastPopupSignature = '';
   let current = null;
   let wrappedHandler = null;
+  let returnToMobileComposer = false;
   function domDocument() {
     return (root && root.document) || (typeof document !== 'undefined' ? document : null);
   }
@@ -47609,7 +48860,7 @@ function initMotionCraft() {
   function popoverHtml(ctx, now = Date.now()) {
     const names = ctx.windows.map(win => `${win.label}:${win.used_pct}:${win.reset_at}:${win.reset_at_iso}`).join('|');
     const remote = ctx.remote ? JSON.stringify([ctx.remote.remaining_text, ctx.remote.remaining, ctx.remote.used_text, ctx.remote.total_text, ctx.remote.unlimited, ctx.remote.updated_at, ctx.remote.provider_id]) : '';
-    const signature = JSON.stringify([ctx.engine, ctx.accountName, ctx.groupLabel, names, remote, ctx.cooldown?.until || ctx.cooldown?.raw?.model || 'cd', ctx.card?.stale, ctx.card?.error, busy]);
+    const signature = JSON.stringify([ctx.engine, ctx.accountName, ctx.groupLabel, names, remote, ctx.cooldown?.until || ctx.cooldown?.raw?.model || 'cd', ctx.card?.stale, ctx.card?.error, busy, returnToMobileComposer]);
     const pop = byId('quotaPopover');
     if (pop && lastPopupSignature === signature && pop.childElementCount) { position(); return; }
     lastPopupSignature = signature;
@@ -47619,7 +48870,13 @@ function initMotionCraft() {
     const empty = !ctx.windows.length && !ctx.remote ? '<div class="quota-detail-empty">暂无可展示的配额窗口。点击下方按钮查询最新用量。</div>' : '';
     const model = ctx.model ? `<div class="quota-detail-context">模型 ${escapeHtml(ctx.model)}${ctx.groupLabel ? ` · ${escapeHtml(ctx.groupLabel)}` : ''}</div>` : (ctx.groupLabel ? `<div class="quota-detail-context">${escapeHtml(ctx.groupLabel)}</div>` : '');
     const refreshLabel = ctx.capabilities?.quota_display_mode === 'remote_balance' ? '刷新余额' : '刷新配额';
-    const html = `<header class="quota-detail-head"><div><strong>${escapeHtml(engineLabel(ctx))}</strong><span>${escapeHtml(ctx.accountName)}</span></div><span class="quota-detail-live${ctx.card?.stale ? ' is-stale' : ''}">${ctx.remote ? '渠道余额' : ctx.card?.stale ? '历史快照' : ctx.card ? '配额快照' : '待探测'}</span></header>
+    const liveHtml = `<span class="quota-detail-live${ctx.card?.stale ? ' is-stale' : ''}">${ctx.remote ? '渠道余额' : ctx.card?.stale ? '历史快照' : ctx.card ? '配额快照' : '待探测'}</span>`;
+    const closeBtn = '<button type="button" class="overlay-close-btn dialog-close-btn" data-quota-close="1" aria-label="关闭">✕</button>';
+    const navHtml = returnToMobileComposer
+      ? `<div class="quota-detail-nav"><button type="button" class="overlay-back-btn" data-quota-back="1" aria-label="返回输入与工具">← 返回</button>${closeBtn}</div>`
+      : '';
+    const headRight = returnToMobileComposer ? liveHtml : `<div class="quota-detail-head-right">${liveHtml}${closeBtn}</div>`;
+    const html = `${navHtml}<header class="quota-detail-head"><div><strong>${escapeHtml(engineLabel(ctx))}</strong><span>${escapeHtml(ctx.accountName)}</span></div>${headRight}</header>
       ${model}${cooldown}${stale}${error}${empty}<div class="quota-detail-windows">${remoteBalanceHtml(ctx)}${ctx.windows.map(win => windowHtml(win, now)).join('')}</div>
       <div class="quota-detail-actions"><button type="button" class="quota-detail-refresh" data-quota-refresh${busy ? ' disabled aria-busy="true"' : ''}>${busy ? '查询中…' : ctx.card || ctx.remote ? refreshLabel : '查询配额'}</button><button type="button" class="quota-detail-panel" data-quota-open-panel>打开用量面板</button></div>`;
     if (pop) pop.innerHTML = html;
@@ -47629,7 +48886,15 @@ function initMotionCraft() {
   function position() {
     const pop = byId('quotaPopover'), chip = byId('quotaChipBtn');
     if (!pop || pop.hidden || !chip?.getBoundingClientRect) return;
-    const rect = chip.getBoundingClientRect(), vw = root.visualViewport?.width || root.innerWidth || 390, vh = root.visualViewport?.height || root.innerHeight || 844;
+    const doc = domDocument();
+    const rect = chip.getBoundingClientRect();
+    const vw = root.visualViewport?.width || root.innerWidth || 390, vh = root.visualViewport?.height || root.innerHeight || 844;
+    const chipHidden = (Number(rect.width) || 0) === 0 && (Number(rect.height) || 0) === 0;
+    const island = chipHidden ? doc?.querySelector?.('.composer-island') : null;
+    const islandRect = island?.getBoundingClientRect?.();
+    const islandUsable = islandRect && ((Number(islandRect.width) || 0) > 0 || (Number(islandRect.height) || 0) > 0);
+    const anchorTop = chipHidden ? (islandUsable ? islandRect.top : vh - 72) : rect.top;
+    const anchorBottom = chipHidden ? (islandUsable ? islandRect.bottom : vh - 12) : rect.bottom;
     const pad = 12, gap = 7, width = Math.min(pop.offsetWidth || 340, Math.max(0, vw - pad * 2));
     const maxLeft = Math.max(pad, vw - width - pad);
     const left = vw <= 640 ? Math.max(pad, Math.round((vw - width) / 2)) : Math.max(pad, Math.min(rect.right - width, maxLeft));
@@ -47638,12 +48903,12 @@ function initMotionCraft() {
     pop.style.maxWidth = 'calc(100vw - 24px)';
     pop.style.maxHeight = `${maxHeight}px`;
     const height = Math.min(pop.offsetHeight || 300, maxHeight);
-    let top = rect.top - height - gap;
-    if (top < pad) top = rect.bottom + gap;
+    let top = anchorTop - height - gap;
+    if (top < pad) top = chipHidden ? Math.max(pad, anchorTop - height - gap) : anchorBottom + gap;
     top = Math.max(pad, Math.min(top, Math.max(pad, vh - height - pad)));
     pop.style.left = `${Math.round((root.visualViewport?.offsetLeft || 0) + left)}px`;
     pop.style.top = `${Math.round(top)}px`;
-    pop.style.transformOrigin = top < rect.top ? 'center bottom' : 'center top';
+    pop.style.transformOrigin = top < anchorTop ? 'center bottom' : 'center top';
   }
   function renderChipText(el, copy) {
     const prefix = copy.period ? `${copy.period} ` : '';
@@ -47691,7 +48956,7 @@ function initMotionCraft() {
       const next = JSON.stringify([typeof state !== 'undefined' ? state.selectedEngine : '', typeof state !== 'undefined' ? state.selectedModel : '', typeof state !== 'undefined' ? state.selectedAccount : '',
         typeof state !== 'undefined' ? state.activeThreadId : '', typeof state !== 'undefined' ? state.activePcSessionId : '', typeof state !== 'undefined' ? state.usageCache?.quotas?.length : 0,
         typeof state !== 'undefined' ? state.providerQuotaLive : null]);
-      if (!force && next === lastObserved) return;
+      if (force !== true && next === lastObserved) return;
       lastObserved = next;
       render();
       if (!byId('quotaPopover')?.hidden) popoverHtml(current);
@@ -47704,7 +48969,13 @@ function initMotionCraft() {
     observer = new root.MutationObserver(syncSoon);
     observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-pc-eng', 'data-pty-login'] });
   }
-  function close(immediate) {
+  function close(immediate, opts = null) {
+    const wasReturn = returnToMobileComposer;
+    returnToMobileComposer = false;
+    if (!opts?.fromPop && !opts?.keepOverlayStack) {
+      if (wasReturn) root.CrewDeckOverlayNav?.remove?.('mobile-composer');
+      else root.CrewDeckOverlayNav?.remove?.('quota-popover');
+    }
     const pop = byId('quotaPopover'), chip = byId('quotaChipBtn');
     if (pop) {
       if (!immediate && pop.classList?.contains?.('is-open') && typeof pop.classList.remove === 'function') {
@@ -47716,15 +48987,18 @@ function initMotionCraft() {
         return;
       }
       pop.hidden = true;
-      pop.classList.remove('is-open', 'is-closing');
-      pop.style.pointerEvents = '';
+      pop.classList?.remove?.('is-open', 'is-closing');
+      if (pop.style) pop.style.pointerEvents = '';
     }
-    if (chip) chip.setAttribute('aria-expanded', 'false');
+    if (chip && typeof chip.setAttribute === 'function') chip.setAttribute('aria-expanded', 'false');
     lastPopupSignature = '';
   }
-  function open() {
+  function open(opts = null) {
+    returnToMobileComposer = Boolean(opts?.returnToMobileComposer);
     const pop = byId('quotaPopover'), chip = byId('quotaChipBtn');
-    if (!pop || !chip || !current?.visible) return;
+    if (!pop || !chip) return;
+    if (!current) current = resolve();
+    if (!current) return;
     pop.hidden = false;
     pop.classList.remove('is-closing');
     pop.classList.add('is-open');
@@ -47732,6 +49006,15 @@ function initMotionCraft() {
     chip.setAttribute('aria-expanded', 'true');
     popoverHtml(current);
     if (typeof root.closeMeter === 'function') root.closeMeter();
+    const fromMobileComposer = returnToMobileComposer;
+    root.CrewDeckOverlayNav?.push?.('quota-popover', () => {
+      if (fromMobileComposer) {
+        close(true, { fromPop: true });
+        root.openMobileComposerSheet?.({ fromPop: true });
+      } else {
+        close(true, { fromPop: true });
+      }
+    });
   }
   function toggle() {
     if (byId('quotaPopover')?.hidden) open(); else close();
@@ -47807,6 +49090,18 @@ function initMotionCraft() {
     if (doc.hidden) stopTimer(); else { render(); startTimer(); }
   }
   function onClick(event) {
+    if (event.target.closest('[data-quota-back]')) {
+      event.preventDefault();
+      root.CrewDeckOverlayNav?.removeTopIf?.('quota-popover');
+      close(true, { keepOverlayStack: true });
+      root.openMobileComposerSheet?.({ fromBack: true });
+      return;
+    }
+    if (event.target.closest('[data-quota-close]')) {
+      event.preventDefault();
+      close();
+      return;
+    }
     if (event.target.closest('[data-quota-refresh]')) { event.preventDefault(); void refresh(); return; }
     if (event.target.closest('[data-quota-open-panel]')) {
       event.preventDefault();
@@ -47867,8 +49162,8 @@ function initMotionCraft() {
     pendingSync = null;
     observer?.disconnect();
     observer = null;
-    byId('quotaChipBtn')?.removeEventListener('click', toggle);
-    byId('quotaPopover')?.removeEventListener('click', onClick);
+    byId('quotaChipBtn')?.removeEventListener?.('click', toggle);
+    byId('quotaPopover')?.removeEventListener?.('click', onClick);
     doc?.removeEventListener?.('pointerdown', onPointer, true);
     doc?.removeEventListener?.('keydown', onKey, true);
     doc?.removeEventListener?.('visibilitychange', onVisibility);
@@ -48239,7 +49534,7 @@ function initMotionCraft() {
     repoLabel.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg><span>从仓库导入</span>';
     const repoInput = el('input', 'soft-input');
     repoInput.type = 'text';
-    repoInput.placeholder = '输入 GitHub 仓库或目录，如 anthropics/skills 或 https://github.com/...';
+    repoInput.placeholder = '输入 GitHub 仓库路径或链接';
     repoInput.style.fontSize = '16px';
     const scanBtn = btn('扫描仓库', 'soft-btn', () => void scanRepo());
     const clearRepoBtn = btn('清空扫描结果', 'soft-btn', () => {
@@ -50708,6 +52003,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const res=await apiFetch('/api/gateways/bind-cli',{method:'POST',body:JSON.stringify({
           engine,provider_id:saved.id,name,activate
         })});
+        if(activate && state.selectedEngine===engine && state.selectedAccountMode==='fixed' && typeof rememberMainAccount==='function'){
+          rememberMainAccount(engine,'auto','');
+        }
         applyGatewayResult(res);
       }
       if(form.isConnected){
@@ -50743,7 +52041,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let clearKey = false;
     try {
       const res = await apiFetch('/api/gateways/' + path, {method, body: body ? JSON.stringify(body) : undefined});
-      if (path === 'bind-cli' || path === 'rebind-cli') state.gatewayBindModal = null;
+      if (path === 'bind-cli' || path === 'rebind-cli') {
+        state.gatewayBindModal = null;
+        if (body?.activate && body?.engine && state.selectedEngine === body.engine && state.selectedAccountMode === 'fixed' && typeof rememberMainAccount === 'function') {
+          rememberMainAccount(body.engine, 'auto', '');
+        }
+      }
       applyGatewayResult(res);
       clearKey = body?.source === 'sub2api';
       state.gatewayError = res.warning || '';
@@ -52131,6 +53434,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       else if(state.permissionMode==='delegate' ? modelMenu.tab==='main' : modelMenu.openedBy!=='mode')closeModelMenu(true);
       else{modelMenu.openedBy='model';switchModelPopoverTab('main');}
     });
+    $('mobileTopModelBtn')?.addEventListener('click', () => {
+      if(!modelMenu)openModelSheet(undefined,false,'main','mobileTopModelBtn');
+      else if(state.permissionMode==='delegate' ? modelMenu.tab==='main' : modelMenu.openedBy!=='mode')closeModelMenu(true);
+      else{modelMenu.openedBy='mobileTopModelBtn';switchModelPopoverTab('main');}
+    });
+    $('mobileComposerPlusBtn')?.addEventListener('click', () => {
+      if(typeof openMobileComposerSheet==='function') openMobileComposerSheet();
+      else window.TailAIComposerHooks?.openMobileComposerSheet?.();
+    });
     $('exitChipBtn').addEventListener('click', () => openExitSheet(false));
     $('workspaceBtn').addEventListener('click', () => openWorkspaceSheet());
     bindMeters();
@@ -52190,6 +53502,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let draftSaveTimer = null, resizeRaf = 0;
     const flushDraftSave = () => { if (draftSaveTimer) { clearTimeout(draftSaveTimer); draftSaveTimer = null; storeDraft(); } };
     const scheduleDraftSave = () => { clearTimeout(draftSaveTimer); draftSaveTimer = setTimeout(() => { draftSaveTimer = null; storeDraft(); }, 220); };
+    const composerAutoMaxHeight = () => (window.matchMedia?.('(max-width: 640px)').matches ? 136 : 210);
     ta.addEventListener('input', event => {
       if(event.isComposing) hideSlashMenu(); else showSlashMenu();
       syncComposerActions();
@@ -52198,7 +53511,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         resizeRaf = requestAnimationFrame(() => {
           resizeRaf = 0;
           ta.style.height = 'auto';
-          ta.style.height = Math.min(ta.scrollHeight, 210) + 'px';
+          ta.style.height = Math.min(ta.scrollHeight, composerAutoMaxHeight()) + 'px';
         });
       }
     });
@@ -53230,9 +54543,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       const sexit = e.target.closest('[data-set-exit]');
       if (sexit) {
+        const effective = typeof resolveEffectiveExitInfo === 'function' ? resolveEffectiveExitInfo() : null;
+        const lockState = typeof exitEffectiveLockState === 'function'
+          ? exitEffectiveLockState(effective)
+          : { locked: Boolean(effective?.locked), lockHint: effective?.lockHint || '' };
+        if (lockState.locked) {
+          showToast(lockState.lockHint || effective?.lockHint || '当前出口已被固定接管，无法临时切换', 3200);
+          return;
+        }
         state.selectedExit = sexit.getAttribute('data-set-exit');
         rememberModelChoice();
         syncControlsUI();
+        if (typeof syncModelPopoverEgress === 'function') syncModelPopoverEgress();
         if ($('settingsPane')?.dataset.tab === 'network') {
           openSettingsSheet('network');
           showToast('已切换当前对话出口');
@@ -57061,7 +58383,7 @@ function initWaitRelay() {
     const fieldPrompt = makeElement('div', 'wr-field');
     fieldPrompt.appendChild(makeElement('span', 'wr-field-label', '接力指令'));
     const prompt = makeElement('textarea', 'wr-prompt');
-    prompt.placeholder = '前置结束后要发送的指令，例如：继续完成下一步，或检查是否有遗漏更新…';
+    prompt.placeholder = '输入前置结束后要发送的指令…';
     prompt.setAttribute('aria-label', '接力指令');
     prompt.spellcheck = false;
     prompt.value = mode === 'edit' && relay ? String(relay.prompt || '') : '';
@@ -58453,7 +59775,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     if (!box) return;
     if (!state.memFormOpen) { box.innerHTML = ''; return; }
     box.innerHTML = '<form class="tma-form" data-tma-form="new">'
-      + '<input name="title" placeholder="标题（例如：偏好用中文回复）">'
+      + '<input name="title" placeholder="输入记忆标题">'
       + '<textarea name="content" placeholder="内容（将跨会话注入上下文）"></textarea>'
       + '<div class="tma-form-row">'
       + '<select name="scope">' + SCOPES.filter(([k]) => k !== 'all')
@@ -59719,8 +61041,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
   function openSpaceWizard() {
     const mask = openModal(svgIcon('spaces', 16) + '新建项目空间', [
-      '<label><span>空间名称</span><input type="text" id="spwsNsName" placeholder="例如：官网改版" maxlength="60"></label>',
-      '<label><span>一句话目标</span><input type="text" id="spwsNsGoal" placeholder="例如：两周内上线新版官网并完成迁移" maxlength="120"></label>',
+      '<label><span>空间名称</span><input type="text" id="spwsNsName" placeholder="输入空间名称" maxlength="60"></label>',
+      '<label><span>一句话目标</span><input type="text" id="spwsNsGoal" placeholder="输入空间目标" maxlength="120"></label>',
       '<label class="spws-check-inline"><input type="checkbox" id="spwsNsAuto" checked><span>按目标自动生成初始卡片</span></label>',
       '<div class="spws-modal-acts"><button type="button" class="spws-btn" data-spws-modal-cancel>取消</button>' +
         '<button type="button" class="spws-btn is-primary" id="spwsNsGo">创建空间</button></div>'
@@ -59822,7 +61144,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     box.cardModalType = curType;
     const mask = openModal(svgIcon('edit', 15) + (editing ? '编辑卡片' : '新建卡片'), [
       editing ? '' : '<div class="spws-type-pick" id="spwsTypePick"></div>',
-      '<label><span>卡片标题</span><input type="text" id="spwsCardTitle" value="' + escapeHtml(exist ? exist.title || '' : '') + '" placeholder="例如：构建状态"></label>',
+      '<label><span>卡片标题</span><input type="text" id="spwsCardTitle" value="' + escapeHtml(exist ? exist.title || '' : '') + '" placeholder="输入卡片标题"></label>',
       '<div id="spwsCardFields"></div>',
       editing ? '<p class="spws-hint">编辑保持原卡片类型，PATCH 仅更新标题与数据</p>' : '<p class="spws-hint">不同类型呈现不同字段</p>',
       '<div class="spws-modal-acts">' + (editing ? '<button type="button" class="spws-btn spws-danger" id="spwsCardDel">' + svgIcon('trash', 13) + '删除</button>' : '') +
@@ -60367,7 +61689,7 @@ function initTailAIEventsConnectors() {
     const nameInp = makeElement('input', 'ec-input');
     nameInp.type = 'text';
     nameInp.setAttribute('data-ec-field', 'name');
-    nameInp.placeholder = '例如：支付回调监听 / 价格页盯守';
+    nameInp.placeholder = '输入规则名称';
     nameInp.maxLength = 80;
     nameInp.value = String((trigger && trigger.name) || '');
     fieldName.appendChild(nameInp);
@@ -60411,7 +61733,7 @@ function initTailAIEventsConnectors() {
       urlInp = makeElement('input', 'ec-input');
       urlInp.type = 'url';
       urlInp.setAttribute('data-ec-field', 'url');
-      urlInp.placeholder = 'https://example.com/pricing';
+      urlInp.placeholder = '输入监听地址';
       urlInp.value = String((existing && existing.url) || '');
       fUrl.appendChild(urlInp);
       typeBox.appendChild(fUrl);
@@ -60446,7 +61768,7 @@ function initTailAIEventsConnectors() {
         f.appendChild(inp);
         grid.appendChild(f);
       };
-      mk('IMAP 主机', 'host', 'imap.example.com', existing && existing.host);
+      mk('IMAP 主机', 'host', '输入 IMAP 主机地址', existing && existing.host);
       mk('端口', 'port', '993', (existing && existing.port) || 993, 'number');
       const fSpan = makeElement('div', 'ec-field ec-span2');
       fSpan.appendChild(makeElement('span', 'ec-label', '邮箱文件夹'));
@@ -60873,7 +62195,7 @@ function initTailAIEventsConnectors() {
       const toInp = makeElement('input', 'ec-input');
       toInp.type = 'email';
       toInp.setAttribute('data-ec-field', 'send_to');
-      toInp.placeholder = '收件人邮箱，如 ops@example.com';
+      toInp.placeholder = '输入收件人邮箱';
       const toField = makeElement('div', 'ec-field');
       toField.appendChild(makeElement('span', 'ec-label', '收件人'));
       toField.appendChild(toInp);

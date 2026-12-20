@@ -189,6 +189,16 @@ async function run() {
           await s('Input.dispatchMouseEvent', { type: 'mouseReleased', x: hit.x, y: hit.y, button: 'left', clickCount: 1 });
           await sleep(70);
         };
+        const bottomSheet = vp.w <= 640 || (vp.w <= 900 && vp.h > vp.w);
+        const mobileUi = vp.w <= 640;
+        const modelTrigger = mobileUi ? '#mobileTopModelBtn' : '#modelChipBtn';
+        // 手机/平板竖屏为贴底抽屉，会覆盖底栏入口；关闭改用真实 Esc 键，桌面/平板横屏仍严格点胶囊切换。
+        const closePopover = async selector => {
+          if (!bottomSheet) { await click(selector); return; }
+          await s('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+          await s('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+          await sleep(70);
+        };
         const popMetrics = async tab => ev(`(() => { const p=document.querySelector('#modelPopover'),r=p.getBoundingClientRect(),body=p.querySelector('.model-mode-body'),list=p.querySelector('.model-pop-list')||p.querySelector('.mode-models'); const all=[...p.querySelectorAll('*')]; return {open:!p.hidden,tab:p.dataset.popoverTab,x:r.x,y:r.y,w:r.width,h:r.height,right:r.right,bottom:r.bottom,inView:r.left>=-.5&&r.right<=innerWidth+.5&&r.top>=-.5&&r.bottom<=innerHeight+.5,overflow:document.documentElement.scrollWidth-innerWidth,popOverflow:p.scrollWidth-p.clientWidth,bodyH:body?.clientHeight||0,bodyScrollH:body?.scrollHeight||0,listH:list?.clientHeight||0,fonts:[...p.querySelectorAll('input')].map(i=>parseFloat(getComputedStyle(i).fontSize)),bad:all.filter(e=>e.scrollWidth>e.clientWidth+2).map(e=>({tag:e.tagName,id:e.id,cls:String(e.className),sw:e.scrollWidth,cw:e.clientWidth})).slice(0,15)}; })()`);
         const checkPop = async tab => {
           const m = await popMetrics(tab); assert.equal(m.open, true, `[${label}] ${tab} 浮层关闭`); assert.equal(m.tab, tab, `[${label}] 页签错误`);
@@ -218,30 +228,41 @@ async function run() {
           return styles;
         };
 
-        // 旧「更多」入口已由左侧 + 工具按钮取代，两个模型/模式入口必须直接可见且不重叠。
+        // 旧「更多」入口已由左侧 + 工具按钮取代；桌面/平板保留外置胶囊严格断言，手机改为顶栏模型入口 + 底栏 + 入口。
         const more = await rectInfo('#composerMoreBtn');
         assert.equal(more.display, 'none', `[${label}] 旧更多按钮应保持隐藏 ${JSON.stringify(more)}`);
-        const combo = await ev(`(() => { const ids=['modelModeCombo','modelChipBtn','modeChipBtn']; const rs=ids.map(id=>document.getElementById(id).getBoundingClientRect()); return {rs:rs.map(r=>({x:r.x,y:r.y,w:r.width,h:r.height,right:r.right,bottom:r.bottom})),overflow:document.documentElement.scrollWidth-innerWidth,overlap:!(rs[1].right<=rs[2].left+.5||rs[2].right<=rs[1].left+.5||rs[1].bottom<=rs[2].top+.5||rs[2].bottom<=rs[1].top+.5),modeHidden:document.querySelector('#modePopover').hidden}; })()`);
-        assert.equal(combo.overflow, 0, `[${label}] 合体胶囊页面横向溢出 ${JSON.stringify(combo)}`);
-        assert.equal(combo.overlap, false, `[${label}] 两个胶囊按钮重叠 ${JSON.stringify(combo)}`);
-        for (const r of combo.rs) assert.ok(r.x >= -.5 && r.right <= vp.w + .5 && r.y >= -.5 && r.bottom <= vp.h + .5 && r.w > 0 && r.h > 0, `[${label}] 入口未直接可见 ${JSON.stringify(r)}`);
-        assert.equal(combo.modeHidden, true, `[${label}] 旧 modePopover 应始终 hidden`);
-        assert.equal(await ev("document.querySelector('#modeChipText').textContent.trim()"), '读写执行', `[${label}] 默认模式文案应为读写执行`);
+        if (mobileUi) {
+          const topEntry = await rectInfo('#mobileTopModelBtn');
+          assert.ok(topEntry && topEntry.display !== 'none' && topEntry.visibility !== 'hidden' && topEntry.w > 0 && topEntry.h > 0 && topEntry.x >= -.5 && topEntry.right <= vp.w + .5, `[${label}] 手机顶栏模型入口不可见 ${JSON.stringify(topEntry)}`);
+          const plusEntry = await rectInfo('#mobileComposerPlusBtn');
+          assert.ok(plusEntry && plusEntry.display !== 'none' && plusEntry.w > 0 && plusEntry.h > 0 && plusEntry.x >= -.5 && plusEntry.right <= vp.w + .5, `[${label}] 手机底栏 + 入口不可见 ${JSON.stringify(plusEntry)}`);
+          const hiddenChips = await ev(`['modelModeCombo','modelChipBtn','modeChipBtn'].map(id=>{const r=document.getElementById(id).getBoundingClientRect();return r.width>0&&r.height>0;})`);
+          assert.deepEqual(hiddenChips, [false, false, false], `[${label}] 手机旧外置模型/模式胶囊应隐藏`);
+          assert.equal(await ev('document.documentElement.scrollWidth-innerWidth'), 0, `[${label}] 手机顶栏/底栏入口导致横向溢出`);
+          assert.equal(await ev("document.querySelector('#modePopover').hidden"), true, `[${label}] 旧 modePopover 应始终 hidden`);
+        } else {
+          const combo = await ev(`(() => { const ids=['modelModeCombo','modelChipBtn','modeChipBtn']; const rs=ids.map(id=>document.getElementById(id).getBoundingClientRect()); return {rs:rs.map(r=>({x:r.x,y:r.y,w:r.width,h:r.height,right:r.right,bottom:r.bottom})),overflow:document.documentElement.scrollWidth-innerWidth,overlap:!(rs[1].right<=rs[2].left+.5||rs[2].right<=rs[1].left+.5||rs[1].bottom<=rs[2].top+.5||rs[2].bottom<=rs[1].top+.5),modeHidden:document.querySelector('#modePopover').hidden}; })()`);
+          assert.equal(combo.overflow, 0, `[${label}] 合体胶囊页面横向溢出 ${JSON.stringify(combo)}`);
+          assert.equal(combo.overlap, false, `[${label}] 两个胶囊按钮重叠 ${JSON.stringify(combo)}`);
+          for (const r of combo.rs) assert.ok(r.x >= -.5 && r.right <= vp.w + .5 && r.y >= -.5 && r.bottom <= vp.h + .5 && r.w > 0 && r.h > 0, `[${label}] 入口未直接可见 ${JSON.stringify(r)}`);
+          assert.equal(combo.modeHidden, true, `[${label}] 旧 modePopover 应始终 hidden`);
+          assert.equal(await ev("document.querySelector('#modeChipText').textContent.trim()"), '读写执行', `[${label}] 默认模式文案应为读写执行`);
+        }
 
-        // 读写执行默认态：点模式胶囊直接打开单页主模型浮层，不渲染双角色栏或子代理面板。
-        await click('#modeChipBtn'); await until(() => ev("!document.querySelector('#modelPopover').hidden"), 'mode 触发打开'); await checkPop('main');
+        // 读写执行默认态：打开主模型浮层，不渲染双角色栏或子代理面板。
+        await click(mobileUi ? modelTrigger : '#modeChipBtn'); await until(() => ev("!document.querySelector('#modelPopover').hidden"), 'mode 触发打开'); await checkPop('main');
         const rwOpen = await ev(`({roleTabs:!!document.querySelector('#modelPopover .model-role-tabs'),subBody:!!document.querySelector('#modelPopover .mode-subagent-content'),autoLabel:document.querySelector('[data-mode="auto"]')?.innerText?.trim(),modeExpanded:document.querySelector('#modeChipBtn').getAttribute('aria-expanded'),modelExpanded:document.querySelector('#modelChipBtn').getAttribute('aria-expanded')})`);
         assert.deepEqual(rwOpen, { roleTabs: false, subBody: false, autoLabel: '读写执行', modeExpanded: 'true', modelExpanded: 'false' }, `[${label}] 读写执行态不应展示子代理角色栏 ${JSON.stringify(rwOpen)}`);
         if (['desktop-light', 'desktop-dark', 'ipad-landscape', 'ipad-portrait', 'mobile-390', 'mobile-320'].includes(vp.name)) await shot(`${vp.name}-rw-mode.png`, rwShotDir);
-        await click('#modeChipBtn'); await assertCleanClosedBar('auto');
+        await closePopover('#modeChipBtn'); await assertCleanClosedBar('auto');
 
-        await click('#modelChipBtn'); await until(() => ev("!document.querySelector('#modelPopover').hidden"), 'main 打开'); await checkPop('main');
+        await click(modelTrigger); await until(() => ev("!document.querySelector('#modelPopover').hidden"), 'main 打开'); await checkPop('main');
 
         // 只读规划同样不渲染双角色栏；切入主审子做后立即展开双角色栏与执行子代理页签，切回读写执行立即收起。
         await click('[data-mode="plan"]'); await checkPop('main');
         assert.deepEqual(await ev(`({pressed:document.querySelector('[data-mode="plan"]').getAttribute('aria-pressed'),chip:document.querySelector('#modeChipText').textContent.trim(),roleTabs:!!document.querySelector('#modelPopover .model-role-tabs')})`), { pressed: 'true', chip: '只读规划', roleTabs: false }, `[${label}] 只读规划状态异常`);
-        await click('#modelChipBtn'); await assertCleanClosedBar('plan');
-        await click('#modelChipBtn'); await checkPop('main');
+        await closePopover('#modelChipBtn'); await assertCleanClosedBar('plan');
+        await click(modelTrigger); await checkPop('main');
 
         await click('[data-mode="delegate"]'); await checkPop('subagent');
         const delSt = await ev(`({pressed:document.querySelector('[data-mode="delegate"]').getAttribute('aria-pressed'),main:document.querySelector('.model-role-tabs [data-popover-tab="main"] span').innerText,sub:document.querySelector('.model-role-tabs [data-popover-tab="subagent"] span').innerText,open:!document.querySelector('#modelPopover').hidden})`);
@@ -250,14 +271,14 @@ async function run() {
         // 主审子做内原地切页签：浮层不关闭、左边与宽度不跳位。
         const subBefore = await popMetrics(); await click('[data-popover-tab="main"]'); await checkPop('main');
         const mainAfter = await popMetrics(); assert.ok(Math.abs(mainAfter.x - subBefore.x) <= 1 && Math.abs(mainAfter.w - subBefore.w) <= 1, `[${label}] 切页签跳位 ${JSON.stringify({ subBefore, mainAfter })}`);
-        await click('#modelChipBtn'); await assertCleanClosedBar('delegate');
+        await closePopover('#modelChipBtn'); await assertCleanClosedBar('delegate');
         if (vp.name === 'desktop-light') await shot('desktop-light-delegate-bar.png', polishShotDir);
-        await click('#modelChipBtn'); await checkPop('main');
+        await click(modelTrigger); await checkPop('main');
 
         await click('[data-mode="auto"]'); await checkPop('main');
         assert.deepEqual(await ev(`({pressed:document.querySelector('[data-mode="auto"]').getAttribute('aria-pressed'),chip:document.querySelector('#modeChipText').textContent.trim(),roleTabs:!!document.querySelector('#modelPopover .model-role-tabs')})`), { pressed: 'true', chip: '读写执行', roleTabs: false }, `[${label}] 切回读写执行未收起角色栏`);
-        await click('#modelChipBtn'); await assertCleanClosedBar('auto');
-        await click('#modelChipBtn'); await checkPop('main');
+        await closePopover('#modelChipBtn'); await assertCleanClosedBar('auto');
+        await click(modelTrigger); await checkPop('main');
 
         // 回到主审子做状态，先留存干净的浮层实拍，再继续原有深层交互。
         await click('[data-mode="delegate"]'); await checkPop('subagent');
@@ -274,7 +295,7 @@ async function run() {
         await ev(`(() => { const i=document.querySelector('#modelFilterInp'); i.value='GPT-5.4'; i.dispatchEvent(new Event('input',{bubbles:true})); })()`);
         assert.equal(await ev("[...document.querySelectorAll('.model-opt-row')].filter(r=>!r.hidden).length"), 1, `[${label}] 搜索筛选失败`);
         await ev(`document.querySelector('#modelFilterInp').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))`);
-        await until(() => ev("document.querySelector('#modelPopover').hidden"), '搜索 Enter 选中'); await click('#modelChipBtn'); await checkPop('main');
+        await until(() => ev("document.querySelector('#modelPopover').hidden"), '搜索 Enter 选中'); await click(modelTrigger); await checkPop('main');
         await ev(`(() => { const d=document.querySelector('.manual-model'); d.open=true; d.dispatchEvent(new Event('toggle')); })()`); await sleep(80); await checkPop('main');
         assert.equal(await ev("document.querySelector('#customModelInp')?.getBoundingClientRect().width>0"), true, `[${label}] 手动模型 ID 未展开`);
         if (vp.name === 'desktop-light') await shot('desktop-light-main.png');

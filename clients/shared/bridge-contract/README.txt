@@ -4,7 +4,7 @@
 
 ## 元信息
 
-- `version`：字符串应用壳版本号，如 `1.4.0`。桌面读取 Cargo 包版本，Android 读取 VERSION_NAME，iOS 读取 CFBundleShortVersionString，HarmonyOS 读取 APP_VERSION。
+- `version`：字符串应用壳版本号，如 `1.4.1`。桌面读取 Cargo 包版本，Android 读取 VERSION_NAME，iOS 读取 CFBundleShortVersionString，HarmonyOS 读取 APP_VERSION。
 - `protocolVersion`：数字协议版本，当前固定为 `1`；判断协议兼容性使用此字段，不再使用 version。
 - `platform`：严格限定为 `windows`、`macos`、`linux`、`android`、`ios`、`harmony`。
 - `arch`：`x64`、`arm64`、`x86`、`unknown`。

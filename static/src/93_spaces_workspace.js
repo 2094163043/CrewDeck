@@ -1087,8 +1087,8 @@
 
   function openSpaceWizard() {
     const mask = openModal(svgIcon('spaces', 16) + '新建项目空间', [
-      '<label><span>空间名称</span><input type="text" id="spwsNsName" placeholder="例如：官网改版" maxlength="60"></label>',
-      '<label><span>一句话目标</span><input type="text" id="spwsNsGoal" placeholder="例如：两周内上线新版官网并完成迁移" maxlength="120"></label>',
+      '<label><span>空间名称</span><input type="text" id="spwsNsName" placeholder="输入空间名称" maxlength="60"></label>',
+      '<label><span>一句话目标</span><input type="text" id="spwsNsGoal" placeholder="输入空间目标" maxlength="120"></label>',
       '<label class="spws-check-inline"><input type="checkbox" id="spwsNsAuto" checked><span>按目标自动生成初始卡片</span></label>',
       '<div class="spws-modal-acts"><button type="button" class="spws-btn" data-spws-modal-cancel>取消</button>' +
         '<button type="button" class="spws-btn is-primary" id="spwsNsGo">创建空间</button></div>'
@@ -1202,7 +1202,7 @@
 
     const mask = openModal(svgIcon('edit', 15) + (editing ? '编辑卡片' : '新建卡片'), [
       editing ? '' : '<div class="spws-type-pick" id="spwsTypePick"></div>',
-      '<label><span>卡片标题</span><input type="text" id="spwsCardTitle" value="' + escapeHtml(exist ? exist.title || '' : '') + '" placeholder="例如：构建状态"></label>',
+      '<label><span>卡片标题</span><input type="text" id="spwsCardTitle" value="' + escapeHtml(exist ? exist.title || '' : '') + '" placeholder="输入卡片标题"></label>',
       '<div id="spwsCardFields"></div>',
       editing ? '<p class="spws-hint">编辑保持原卡片类型，PATCH 仅更新标题与数据</p>' : '<p class="spws-hint">不同类型呈现不同字段</p>',
       '<div class="spws-modal-acts">' + (editing ? '<button type="button" class="spws-btn spws-danger" id="spwsCardDel">' + svgIcon('trash', 13) + '删除</button>' : '') +

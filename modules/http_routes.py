@@ -202,6 +202,7 @@ def _digest(value):
 def _threads_snapshot_version(threads, context_windows) -> str:
     keys = ('id', 'updated_at', 'pinned', 'running', 'last_status', 'unread_done', 'queued_count',
             'queue_paused', 'message_count', 'title', 'title_source', 'last_model', 'last_duration_ms', 'total_tokens', 'total_cost_usd',
+            'main_tokens', 'subagent_tokens', 'subagent_count', 'main_cost_usd', 'subagent_cost_usd',
             'inbox_kind', 'inbox_manual', 'last_msg_id', 'awaiting_input',
             'pending_question_count', 'pending_question_mode','preferred_engine','preferred_model','preferred_effort',
             'preferred_account_mode','preferred_account','subagent_override','im_source',

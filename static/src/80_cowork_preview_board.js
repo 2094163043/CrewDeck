@@ -188,7 +188,7 @@
         '<label>标识 Slug<input id="skillEdSlug" class="soft-input" type="text" required value="' + esc(editor.slug || '') + '" placeholder="小写字母、数字或短横线"' +
         (editing ? ' readonly' : '') + ' style="font-size:16px"></label>' +
         '<label>简介<input id="skillEdDesc" class="soft-input" type="text" value="' + esc(editor.description || '') + '" placeholder="一句话说明技能用途" style="font-size:16px"></label>' +
-        '<label>标签<input id="skillEdTags" class="soft-input" type="text" value="' + esc(tags) + '" placeholder="逗号分隔，如 写作, 效率" style="font-size:16px"></label>' +
+        '<label>标签<input id="skillEdTags" class="soft-input" type="text" value="' + esc(tags) + '" placeholder="输入标签，逗号分隔" style="font-size:16px"></label>' +
         '<label>正文 Markdown<textarea id="skillEdBody" class="soft-input" rows="8" placeholder="填写技能说明与执行指令…" style="font-size:16px">' + esc(editor.body || '') + '</textarea></label>' +
         '<div class="mcp-block"><span class="field-label">同步到 CLI 目标</span>' + targetChooser(editor.syncTargets, 'editor') + '</div>' +
         '<div class="card-actions"><button type="submit" id="skillEdSaveBtn" class="solid-btn">保存</button>' +
@@ -750,7 +750,7 @@
     const toggle = tab ? '' : renderAnnotateToggleButton(tab);
     return '<div class="pv-dev-bar" id="pvDevBar">' +
       '<span class="pv-dev-label">本机开发预览</span>' +
-      '<input type="text" id="pvDevUrl" class="soft-input pv-dev-input" placeholder="http://127.0.0.1:5173" value="' + esc(devUrl) + '" aria-label="本机开发预览地址">' +
+      '<input type="text" id="pvDevUrl" class="soft-input pv-dev-input" placeholder="输入本地预览地址" value="' + esc(devUrl) + '" aria-label="本机开发预览地址">' +
       '<button type="button" id="pvDevLoad" class="pv-op-btn" title="加载本机开发服务">加载</button>' +
       (devUrl ? '<button type="button" id="pvDevExit" class="pv-op-btn" title="关闭本机预览并回到文件预览">返回文件</button>' : '') +
       toggle + '</div>';
@@ -1057,7 +1057,7 @@
       '<div class="pv-annot-fallback-hint">' + esc(reason || '跨端口 / 跨域 iframe 无法直接注入点选脚本') +
       '。请在开发者工具复制 CSS 选择器后粘贴到下方，或填写元素坐标与批注（视口 ' + viewport.width + 'x' + viewport.height + '）。</div>' +
       '<div class="pv-annot-fallback-grid">' +
-      '<input type="text" id="pvFallbackSelector" class="pv-annot-input" placeholder="CSS 选择器，如 .btn-primary" autocomplete="off">' +
+      '<input type="text" id="pvFallbackSelector" class="pv-annot-input" placeholder="输入 CSS 选择器" autocomplete="off">' +
       '<input type="text" id="pvFallbackText" class="pv-annot-input" placeholder="元素文本摘要（可选）" autocomplete="off">' +
       '<input type="text" id="pvFallbackRect" class="pv-annot-input" placeholder="坐标 x,y,w,h（可选）" autocomplete="off">' +
       '<input type="text" id="pvFallbackNote" class="pv-annot-input" placeholder="批注说明，Enter 提交" autocomplete="off">' +

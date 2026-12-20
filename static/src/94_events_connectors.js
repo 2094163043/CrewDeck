@@ -446,7 +446,7 @@ function initTailAIEventsConnectors() {
     const nameInp = makeElement('input', 'ec-input');
     nameInp.type = 'text';
     nameInp.setAttribute('data-ec-field', 'name');
-    nameInp.placeholder = '例如：支付回调监听 / 价格页盯守';
+    nameInp.placeholder = '输入规则名称';
     nameInp.maxLength = 80;
     nameInp.value = String((trigger && trigger.name) || '');
     fieldName.appendChild(nameInp);
@@ -496,7 +496,7 @@ function initTailAIEventsConnectors() {
       urlInp = makeElement('input', 'ec-input');
       urlInp.type = 'url';
       urlInp.setAttribute('data-ec-field', 'url');
-      urlInp.placeholder = 'https://example.com/pricing';
+      urlInp.placeholder = '输入监听地址';
       urlInp.value = String((existing && existing.url) || '');
       fUrl.appendChild(urlInp);
       typeBox.appendChild(fUrl);
@@ -533,7 +533,7 @@ function initTailAIEventsConnectors() {
         f.appendChild(inp);
         grid.appendChild(f);
       };
-      mk('IMAP 主机', 'host', 'imap.example.com', existing && existing.host);
+      mk('IMAP 主机', 'host', '输入 IMAP 主机地址', existing && existing.host);
       mk('端口', 'port', '993', (existing && existing.port) || 993, 'number');
       const fSpan = makeElement('div', 'ec-field ec-span2');
       fSpan.appendChild(makeElement('span', 'ec-label', '邮箱文件夹'));
@@ -998,7 +998,7 @@ function initTailAIEventsConnectors() {
       const toInp = makeElement('input', 'ec-input');
       toInp.type = 'email';
       toInp.setAttribute('data-ec-field', 'send_to');
-      toInp.placeholder = '收件人邮箱，如 ops@example.com';
+      toInp.placeholder = '输入收件人邮箱';
       const toField = makeElement('div', 'ec-field');
       toField.appendChild(makeElement('span', 'ec-label', '收件人'));
       toField.appendChild(toInp);

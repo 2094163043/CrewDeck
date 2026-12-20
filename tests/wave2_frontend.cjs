@@ -206,7 +206,7 @@ for(const fragment of ['<strong>重点</strong>','<ul><li>列表','&lt;script&gt
 assert.ok(!dual.includes('<script>'));
 message.content='partial';message.status='error';message.error_text='network error';
 const error=renderCard(message,1);
-for(const text of ['partial','network error','↻ 重试','↻ 重新生成'])assert.ok(error.includes(text));
+for(const text of ['partial','network error','重试','重新生成'])assert.ok(error.includes(text));assert.ok(!error.includes('↻'));
 assert.ok(!error.includes('thread_20:think" open'));
 state.traceOpenOverrides.set('thread_20:think',true);
 assert.match(renderCard(message,1),/thread_20:think" open/);

@@ -51,6 +51,8 @@ official = ['gpt-4.1-mini'] + [f'gpt-demo-{i:02}' for i in range(2, 46)]
 async def remote_models(base_url, *args, **kwargs):
     if base_url == cp.OFFICIAL_BASE:
         return official
+    if 'npu.example.test' in base_url:
+        return npu
     if 'example.test' in base_url:
         return ['claude-demo-main', 'claude-demo-spare']
     raise AssertionError('意外的模型目录请求')
@@ -172,6 +174,8 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     return response.result.value;
   }
   const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
+  const mobileUi = width <= 640;
+  const modelEntry = mobileUi ? '#mobileTopModelBtn' : '#modelChipBtn';
   const textOf = selector => evaluate(`${q(selector)}?.textContent || ''`);
   const count = selector => evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
   const visible = selector => evaluate(`Boolean(${q(selector)}?.getClientRects().length)`);
@@ -231,7 +235,7 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     for (const domain of ['Page','Runtime','Log','Network']) await dev(domain+'.enable');
     await dev('Emulation.setDeviceMetricsOverride', {width,height,mobile:touch,deviceScaleFactor:1});
     await dev('Emulation.setTouchEmulationEnabled', {enabled:touch, maxTouchPoints:1});
-    await dev('Page.addScriptToEvaluateOnNewDocument', {source:`localStorage.setItem('tailai_theme',${JSON.stringify(theme)});`});
+    await dev('Page.addScriptToEvaluateOnNewDocument', {source:`localStorage.setItem('tailai_theme',${JSON.stringify(theme)});localStorage.setItem('tailai:onboarding:v1',JSON.stringify({status:'skipped',local_onboarding_done:true}));`});
     await dev('Page.navigate', {url:origin+'/#thread='+fixture.legacy});
     await until(() => evaluate("document.querySelector('#chatStream')?.textContent.includes('旧渠道的历史回复')"), '旧会话加载');
     assert.equal(await evaluate('innerWidth'), width);
@@ -241,7 +245,7 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     assert.match(await textOf('#modelChipLabel'), /Codex · example/);
 
     stage = '主账号与模型目录';
-    await click('#modelChipBtn');
+    await click(modelEntry);
     const main = '#modelPopover';
     const npu = '[data-model-account="'+fixture.npu+'"]';
     const official = '[data-model-account="'+fixture.official+'"]';
@@ -263,10 +267,10 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     assert.match(await textOf(main+' .cli-account-bar'),/已锁定 · OpenAI 官方 API · Key/);
     assert.equal(await evaluate(`${q(main+' [data-account-picker-toggle="model-account"]')}.getAttribute('aria-expanded')`),'false','主账号切号后应收起');
     assert.match(await textOf('#modelChipLabel'),/Codex · OpenAI 官方 API/);
-    if(width<=640)assert.deepEqual(await evaluate(`(() => {
-      const label=document.querySelector('#modelChipLabel');
-      return [label.scrollWidth>label.clientWidth,getComputedStyle(label).textOverflow];
-    })()`),[true,'ellipsis'],'手机长账号名应省略');
+    if(width<=640)assert.equal(await evaluate(`(() => {
+      const label=document.querySelector('#mobileTopModelLabel');
+      return Boolean(label) && getComputedStyle(label).textOverflow === 'ellipsis';
+    })()`),true,'手机顶栏模型短名应支持单行省略');
     assert.equal(await visible(main),true,'账号切换后浮层持续打开');
     await click(main+' [data-account-picker-toggle="model-account"]');
     await until(async () => await count(main+' '+npu) > 0,'二次切换前展开主账号按钮排');
@@ -277,22 +281,28 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     stage = '执行模式与独立账号';
     // 手机端模式入口固定在左下角组合控件内，不再藏在更多工具中。
     if(width<=640){
-      assert.equal(await visible('#modelModeCombo #modeChipBtn'),true,'手机模式入口应固定在左下角组合控件');
-      assert.equal(await evaluate(`document.querySelector('#modeChipBtn').closest('.model-mode-combo')?.id`),'modelModeCombo','模式入口应归属一体化组合控件');
-      if (!await visible(main)) await click('#modelChipBtn');
+      assert.equal(await visible('#mobileTopModelBtn'),true,'手机顶栏模型入口应可见');
+      assert.equal(await visible('#mobileComposerPlusBtn'),true,'手机底栏 + 入口应可见');
+      assert.equal(await visible('#modelModeCombo #modeChipBtn'),false,'手机旧外置模型/模式胶囊应隐藏');
+      if (!await visible(main)) await click(modelEntry);
       await until(() => visible(main),'手机打开主选模');
       await layout('手机输入底栏',['.composer-bar',main],['.composer-bar'],['#promptInput']);
       assert.equal(await evaluate(`(() => {
-        const pop=document.querySelector('#modelPopover').getBoundingClientRect();
-        const combo=document.querySelector('.model-mode-combo').getBoundingClientRect();
-        return pop.bottom<=combo.top;
-      })()`),true,'手机选模浮层应在左下角组合控件上方');
+        const pop=document.querySelector('#modelPopover');
+        const r=pop.getBoundingClientRect();
+        return pop.classList.contains('is-mobile-sheet') && r.left>=-1 && r.right<=innerWidth+1 && r.top>=-1 && r.bottom<=innerHeight+1;
+      })()`),true,'手机选模浮层应为视口内底部抽屉');
+    } else if (!await evaluate("document.querySelector('#modelPopover')?.classList.contains('is-mobile-sheet')")) {
+      await click('#modeChipBtn');
     }
-    await click('#modeChipBtn');
     const mode = '#modelPopover';
     await click(mode+' [data-mode="delegate"]');
+    if (await evaluate(`document.querySelector('${mode}')?.dataset.popoverTab !== 'subagent'`) && await visible(mode+' button[data-popover-tab="subagent"]')) {
+      await click(mode+' button[data-popover-tab="subagent"]');
+    }
     await until(async () => await evaluate(`document.querySelector('${mode}')?.dataset.popoverTab==='subagent'`), '切入主审子做展开子代理页签');
     await click(mode+' [data-harness="codex"]');
+    await until(async () => await count(mode+' [data-model]') === 26, '等待子代理切到 Codex 并加载 26 个模型');
     // 未登录默认账号已剔除，子代理账号列表只保留已绑定的 example 与官方 Key；当前默认落在 example。
     assert.equal(await count(mode+' [data-subagent-account="default"]'),0,'未登录默认账号不应出现');
     assert.equal(await count(mode+' [data-model]'),26,'example 账号的原生预设模型数');
@@ -326,7 +336,12 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     assert.equal(stored.subagent_models.codex.account,fixture.npu);
     assert.equal(stored.subagent_models.codex.model,'gpt-6.2-sol');
     assert.equal(requests.filter(request => request.path==='/api/engine-accounts/codex/switch').length,2);
-    if(width>640)await click('#modeChipBtn');
+    if(width>640 && !await evaluate("document.querySelector('#modelPopover')?.classList.contains('is-mobile-sheet')")) await click('#modeChipBtn');
+    else {
+      await dev('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27,nativeVirtualKeyCode:27});
+      await dev('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27,nativeVirtualKeyCode:27});
+      await until(async () => !(await visible(main)), '底部抽屉关闭选模浮层');
+    }
 
     stage = 'CLI 账号管理';
     if (!await visible('#sideSettingsBtn') || !await evaluate("document.querySelector('#sidebar').getBoundingClientRect().right > 0"))
@@ -335,6 +350,11 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     await click('#sheetBody [data-settings-tab="auth"]');
     await click('#settingsPane [data-manage-accounts="codex"]');
     await click('#accountPanel [data-account-mode="key"]');
+    await until(async () => {
+      if (await evaluate("document.querySelector('#accountPanel')?.dataset?.mode === 'key'")) return true;
+      await click('#accountPanel [data-account-mode="key"]');
+      return false;
+    }, '等待切换至 API Key / 网关接入分段');
     assert.equal(await count('#accountGatewayForm input[name="provider_id"][value="custom_openai_official"]'),1);
     assert.equal(await count('#accountGatewayForm input[name="provider_id"][value="custom_npu"]'),1);
     assert.equal(await evaluate(`${q('#accountGatewayForm [name=reuse_model]')}.required`),false);
@@ -405,7 +425,7 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     // 关闭设置时若仍有未保存守卫，先明确放弃，再关闭平板侧栏遮罩。
     if (await visible('#settingsGuardDiscardBtn')) await click('#settingsGuardDiscardBtn');
     if (await evaluate("document.querySelector('#sidebar').classList.contains('is-mobile-open')")) await click('#sidebarBackdrop',true);
-    await click('#modelChipBtn');
+    await click(modelEntry);
     await until(async () => await modelCount()===45,'官方挂载后立即激活');
     assert.match(await textOf('#modelChipLabel'),/OpenAI 官方 API/);
     await click(main+' [data-account-picker-toggle="model-account"]');
@@ -413,7 +433,13 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     await click(main+' '+npu);
     await until(async () => await modelCount()===26,'恢复 example 活跃账号');
     assert.match(await textOf(main+' .cli-account-bar'),/已锁定 · example · Key/);
-    await click('#modelChipBtn');
+    if (width > 640 && !await evaluate("document.querySelector('#modelPopover')?.classList.contains('is-mobile-sheet')")) {
+      await click(modelEntry);
+    } else {
+      await dev('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27,nativeVirtualKeyCode:27});
+      await dev('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27,nativeVirtualKeyCode:27});
+      await until(async () => !(await visible(main)), '关闭选模底部抽屉');
+    }
 
     if (index===0) {
       stage = '@sub 和常驻任务';
@@ -454,7 +480,7 @@ async function main() {
     await files.mkdir(home, {recursive:true});
     await files.symlink(path.join(project,'static'),path.join(root,'static'),'dir');
     const env = {...process.env, HOME:home, HUB_APP_ROOT:root, HUB_RUNTIME_DIR:path.join(root,'runtime'),
-      HUB_SLOT:'wave2b-test', PYTHONDONTWRITEBYTECODE:'1'};
+      HUB_RUNTIME_PROFILE:'local', HUB_SLOT:'wave2b-test', PYTHONDONTWRITEBYTECODE:'1'};
     delete env.TAILAI_ENGINE_ACCOUNTS;
     backend = startProcess(python, ['-c',isolate], {cwd:project,env});
     const {origin, fixture} = await until(() => {

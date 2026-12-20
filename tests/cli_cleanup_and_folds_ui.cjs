@@ -272,7 +272,7 @@ async function main() {
         `${width}×${height} 凭据池高度 ${hApi} 与下方两卡 (${hMeta}/${hGw}) 不一致`);
       assert.ok(Math.abs(settingsCheck.folds.independentApiSection.topGap - settingsCheck.folds.independentApiSection.bottomGap) <= 1,
         `${width}×${height} 凭据池上下留白不对称: ${JSON.stringify(settingsCheck.folds.independentApiSection)}`);
-      assert.equal(settingsCheck.folds.independentApiSection.afterContent, '"+"', '凭据池缺少右侧 + 展开符');
+      assert.equal(settingsCheck.folds.independentApiSection.afterContent, '"›"', '凭据池缺少右侧 › 展开符');
       assert.equal(settingsCheck.unauthOpenBefore, false, '未登录已安装服务默认应折叠');
       assert.match(settingsCheck.mainText, /AGY/, '已登录 AGY 缺失');
       assert.doesNotMatch(settingsCheck.mainText, /Kimi/, '未登录 Kimi 不应平铺在主列表');

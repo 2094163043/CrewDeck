@@ -4,14 +4,65 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(require.resolve('../static/app.js'), 'utf8');
 const context = {navigator:{}, window:{}, localStorage:{getItem:()=>null}};
-vm.runInNewContext(source.replace('  init();', '  Object.assign(globalThis,{rowState,rowTime,rowSub,folderBadges,pricingFor,calcModelCostUsd,renderCard,renderSubagentDetail,ensureStageMetrics,groupEngineModels,state,computeTurnCombinedUsage,updateStreamingHeadTelemetry});'),context);
+vm.runInNewContext(source.replace('  init();', '  Object.assign(globalThis,{rowState,rowTime,rowSub,rowTokensHtml,renderMainSubBadgesHtml,renderLiveTokenRowHtml,formatLiveTokenTitle,updateClock,folderBadges,pricingFor,calcModelCostUsd,renderCard,renderSubagentDetail,ensureStageMetrics,groupEngineModels,state,computeTurnCombinedUsage,updateStreamingHeadTelemetry,runText,runTitle});'),context);
+// 流式顶栏更新依赖 template 元素解析遥测节点，这里注入最小模板桩仅在调用时生效。
+context.document={createElement(){
+  return {_html:'',get innerHTML(){return this._html;},set innerHTML(v){this._html=v;this.content.childNodes=[{__html:v}];},
+    content:{childNodes:[],querySelectorAll(){return [];}}};
+}};
 assert.match(context.rowState({running:true}), /spin-ring/);
 assert.match(context.rowState({unread_done:1}), /is-done-unread/);
 assert.match(context.rowState({unread_done:2}), /is-err-unread/);
 assert.equal(context.rowState({unread_done:0}), '');
-assert.match(context.folderBadges([{unread_done:2}]), /folder-unread-badge/);
+assert.match(context.folderBadges([{unread_done:1}]), /folder-unread-badge/);
 assert.match(context.rowTime({updated_at:100}), /<time/);
 assert.match(context.rowSub({updated_at:100,total_tokens:123,total_cost_usd:1}), /123/);
+// 侧边栏彻底回归紧凑 2 行：不再渲染独立第 3 行 Token 行，第 2 行末尾展示紧凑总量 + 含子轻标并保留完整悬停拆分。
+const splitItem={updated_at:100,main_tokens:12000,subagent_tokens:45000,subagent_count:3};
+const splitSubHtml=context.rowSub(splitItem);
+assert.doesNotMatch(splitSubHtml,/thread-row-tokens|thread-tok-split|tok-badge/);
+assert.match(splitSubHtml,/<span class="row-tok-inline has-sub" title="总计 57\.0k tok（主模型 12\.0k \+ 3 个子代理 45\.0k）">57\.0k<i class="row-tok-sub-tag">子<\/i><\/span>/);
+assert.equal(context.rowTokensHtml(splitItem),'');
+const singleItem={updated_at:100,total_tokens:123};
+const singleSubHtml=context.rowSub(singleItem);
+assert.doesNotMatch(singleSubHtml,/thread-row-tokens|thread-tok-split|tok-badge/);
+assert.match(singleSubHtml,/<span class="row-tok-inline" title="总计 123 tok（主模型 123）">123<\/span>/);
+assert.equal(context.rowTokensHtml(singleItem),'');
+// 运行中第 2 行内联 Token 摘要：≈ 总量 + 含子轻标，原位心跳刷新，无消耗时隐藏。
+context.state.liveProgress.set('split-run',{mainTokens:12000,subagentTokens:45000,subagentCount:3,tokens:57000,startedAtMs:Date.now(),phase:'thinking'});
+const splitRunRow=context.rowSub({id:'split-run',running:true,updated_at:100});
+assert.match(splitRunRow,/data-run-token-inline data-run-token-row="split-run" title="总计 57\.0k tok（主模型 12\.0k \+ 3 个子代理 45\.0k）">≈ 57\.0k<i class="row-tok-sub-tag">子<\/i><\/span>/);
+assert.equal(context.rowTokensHtml({id:'split-run',running:true}),'');
+// 侧栏运行胶囊正文默认只显示阶段与耗时，不再拼入 Token；显式 includeTokens 时才拼回。
+const compactRunText=context.runText('split-run',Date.now());
+assert.doesNotMatch(compactRunText,/主 12\.0k|≈/);
+const includeRunText=context.runText('split-run',Date.now(),{includeTokens:true});
+assert.match(includeRunText,/主 12\.0k\+子 45\.0k/);
+assert.doesNotMatch(includeRunText,/主代理/);
+const fullRunTitle=context.runTitle('split-run',Date.now());
+assert.match(fullRunTitle,/≈ 57\.0k tok/);
+assert.match(fullRunTitle,/主代理 12\.0k tok \+ 子代理 45\.0k tok（3 个）/);
+context.state.liveProgress.set('main-run',{mainTokens:12000,subagentTokens:0,subagentCount:0,tokens:12000,startedAtMs:Date.now(),phase:'answer'});
+const mainRunRow=context.rowSub({id:'main-run',running:true,updated_at:100});
+assert.match(mainRunRow,/data-run-token-inline data-run-token-row="main-run" title="≈ 12\.0k tok">≈ 12\.0k<\/span>/);
+const plainRunText=context.runText('main-run',Date.now());
+assert.match(plainRunText,/回复中 · \d+s$/);
+assert.doesNotMatch(plainRunText,/主 12\.0k\+子|主代理|≈/);
+const plainRunTitle=context.runTitle('main-run',Date.now());
+assert.match(plainRunTitle,/主代理 12\.0k tok \+ 子代理 0 tok（0 个）/);
+const emptyRunRow=context.rowSub({id:'no-progress-run',running:true,updated_at:100});
+assert.match(emptyRunRow,/data-run-token-inline data-run-token-row="no-progress-run" title="" hidden><\/span>/);
+assert.equal(context.rowTokensHtml({id:'no-progress-run',running:true}),'');
+// 实时计时心跳会原位更新独立 Token 行并同步 hidden 状态。
+const liveTokenRow={innerHTML:'',hidden:true,title:'',getAttribute(name){return name==='title'?this.title:null;},setAttribute(name,value){if(name==='title')this.title=value;}};
+const liveTextNode={textContent:''};
+const liveClock={dataset:{runClock:'split-run',start:String(Date.now()),omitPhase:'1'},querySelector(sel){return sel==='[data-run-clock-text]'?liveTextNode:null;},getAttribute(){return '';},setAttribute(){},closest(){return {querySelector(){return liveTokenRow;}};}};
+context.updateClock(liveClock);
+assert.match(liveTokenRow.innerHTML,/≈ 57\.0k/);
+assert.match(liveTokenRow.innerHTML,/row-tok-sub-tag/);
+assert.doesNotMatch(liveTokenRow.innerHTML,/tok-badge/);
+assert.equal(liveTokenRow.hidden,false);
+assert.match(liveTokenRow.title,/总计 57\.0k tok/);
 const rates = ({in_per_1m,cache_per_1m,out_per_1m}) => [in_per_1m,cache_per_1m,out_per_1m];
 for (const [model,expected] of Object.entries({
   'gpt-6.2-astra': [8,.4,40],
@@ -75,41 +126,55 @@ assert.equal(combined.mainTokens,1560000);
 assert.equal(combined.subCount,3);
 assert.equal(combined.subTokens,4200300);
 assert.ok(Math.abs(combined.subCost-.3)<1e-12);
+// 合并用量跳过失败态子代理，保留 done 与缺失 status 的旧数据。
+const statusFilteredMsg={...combinedMsg,subagent_runs:[
+  {status:'error',input_tokens:900,output_tokens:900,cost_usd:9},
+  {status:'failed',input_tokens:800,output_tokens:800,cost_usd:8},
+  {status:'done',input_tokens:100,output_tokens:50,cost_usd:.1},
+  {input_tokens:20,output_tokens:30,cost_usd:.2},
+]};
+const statusFiltered=context.computeTurnCombinedUsage(statusFilteredMsg,context.ensureStageMetrics(statusFilteredMsg));
+assert.equal(statusFiltered.subCount,2);
+assert.equal(statusFiltered.subTokens,200);
+assert.ok(Math.abs(statusFiltered.subCost-.3)<1e-12);
+assert.equal(statusFiltered.hasSubUsage,true);
 const combinedHtml=context.renderCard(combinedMsg,1);
-assert.match(combinedHtml,/class="msg-tok-combined" title="总计 5\.76M tok（主代理 1\.56M \+ 3 个子代理 4\.20M）"/);
-assert.match(combinedHtml,/5\.76M tok（含 3 子代理）/);
-assert.match(combinedHtml,/class="msg-cost-combined" title="总计 ≈ \$12\.78（主代理 ≈ \$12\.48 \+ 子代理 ≈ \$0\.30）"/);
+assert.match(combinedHtml,/class="msg-tok-combined"[^>]*title="总计 5\.76M tok（主模型 1\.56M \+ 3 个子代理 4\.20M）"[^>]*><span class="tok-badge is-main"><b>主<\/b> 1\.56M<\/span><span class="tok-badge is-sub"><b>子<\/b> 4\.20M<\/span><\/span>/);
+assert.match(combinedHtml,/class="msg-cost-combined"[^>]*title="总计 ≈ \$12\.78（主代理 ≈ \$12\.48 \+ 子代理 ≈ \$0\.30）"/);
 context.state.traceOpenOverrides.set('null_9:stages',true);
-assert.match(context.renderCard(combinedMsg,1),/含 3 个子代理合计 · 4\.20M tok · ≈ \$0\.30/);
+assert.match(context.renderCard(combinedMsg,1),/主模型 1\.56M tok · 3 个子代理合计 4\.20M tok · ≈ \$0\.30/);
 context.state.traceOpenOverrides.delete('null_9:report');context.state.traceOpenOverrides.delete('null_9:stages');
-const tel={innerHTML:'',_telHtml:''};
+const streamTel=()=>({innerHTML:'',querySelectorAll:()=>[{dataset:{telKey:'__stale'}}],
+  replaceChildren(...nodes){this.innerHTML=nodes.map(node=>node.__html||'').join('');}});
+const tel=streamTel();
 context.updateStreamingHeadTelemetry({querySelector:()=>tel},{...combinedMsg,status:'streaming'});
-assert.match(tel.innerHTML,/5\.76M tok（含 3 子代理）/);
-assert.match(tel.innerHTML,/主代理 1\.56M/);
+assert.match(tel.innerHTML,/class="tok-badge is-main"><b>主<\/b> 1\.56M/);
+assert.match(tel.innerHTML,/class="tok-badge is-sub"><b>子<\/b> 4\.20M/);
+assert.match(tel.innerHTML,/主模型 1\.56M \+ 3 个子代理 4\.20M/);
 // 主消息 WorkBuddy 限免不吞子代理费用。
 const limitedMsg={...combinedMsg,engine:'workbuddy',stage_metrics:{...combinedMsg.stage_metrics,workbuddy_limited_free:true}};
 const limitedHtml=context.renderCard(limitedMsg,1);
 assert.match(limitedHtml,/主 0× 限免 \+ 子 ≈ \$0\.30/);
 assert.match(limitedHtml,/主代理 0× 限免/);
 const freeSubMsg={...limitedMsg,subagent_runs:[{input_tokens:10,output_tokens:20}]};
-assert.match(context.renderCard(freeSubMsg,1),/· 0× 限免 ·/);
+assert.match(context.renderCard(freeSubMsg,1),/data-tel-key="usage-cost">0× 限免<\/span> ·/);
 const noSubMsg={...limitedMsg,subagent_runs:[]};
 const noSubHtml=context.renderCard(noSubMsg,1);
 assert.doesNotMatch(noSubHtml,/msg-tok-combined|msg-cost-combined|含 0 子代理/);
-assert.match(noSubHtml,/1\.56M tok · 0× 限免/);
+assert.match(noSubHtml,/1\.56M tok<\/span> · <span[^>]*>0× 限免<\/span>/);
 // 主代理零消耗、子代理有消耗时，静态与流式顶栏都必须展示合并用量。
 const subOnlyMsg={...message,status:'done',content:'',input_tokens:0,output_tokens:0,cost_usd:0,
   stage_metrics:{exact_usage:true,total_tokens:0,cost_usd:0,cost_known:false},
   subagent_runs:[{input_tokens:20,output_tokens:10,stage_metrics:{total_tokens:100},cost_usd:.45}]};
 const subOnlyHtml=context.renderCard(subOnlyMsg,1);
-assert.match(subOnlyHtml,/class="msg-tok-combined" title="总计 100 tok（主代理 0 \+ 1 个子代理 100）"/);
-assert.match(subOnlyHtml,/100 tok（含 1 子代理）/);
-assert.match(subOnlyHtml,/class="msg-cost-combined" title="总计 ≈ \$0\.45（主代理 ≈ \$0\.00 \+ 子代理 ≈ \$0\.45）"/);
+assert.match(subOnlyHtml,/class="msg-tok-combined"[^>]*title="总计 100 tok（主模型 0 \+ 1 个子代理 100）"[^>]*><span class="tok-badge is-main"><b>主<\/b> 0<\/span><span class="tok-badge is-sub"><b>子<\/b> 100<\/span><\/span>/);
+assert.match(subOnlyHtml,/class="msg-cost-combined"[^>]*title="总计 ≈ \$0\.45（主代理 ≈ \$0\.00 \+ 子代理 ≈ \$0\.45）"/);
 assert.match(subOnlyHtml,/≈ \$0\.45/);
-const subOnlyTel={innerHTML:'',_telHtml:''};
+const subOnlyTel=streamTel();
 context.updateStreamingHeadTelemetry({querySelector:()=>subOnlyTel},{...subOnlyMsg,status:'streaming'});
-assert.match(subOnlyTel.innerHTML,/100 tok（含 1 子代理）/);
-assert.match(subOnlyTel.innerHTML,/主代理 0 \+ 1 个子代理 100/);
+assert.match(subOnlyTel.innerHTML,/class="tok-badge is-main"><b>主<\/b> 0/);
+assert.match(subOnlyTel.innerHTML,/class="tok-badge is-sub"><b>子<\/b> 100/);
+assert.match(subOnlyTel.innerHTML,/主模型 0 \+ 1 个子代理 100/);
 assert.match(subOnlyTel.innerHTML,/≈ \$0\.45/);
 const exactZero = context.ensureStageMetrics({...message,input_tokens:0,output_tokens:0,cost_usd:9,stage_metrics:{exact_usage:true}});
 assert.equal(exactZero.total_tokens,0);
@@ -119,7 +184,7 @@ const legacy={...message,id:9,status:'done',input_tokens:100,output_tokens:10,st
 const sm=context.ensureStageMetrics(legacy);
 assert.equal(Object.values(sm.phases).reduce((n,p)=>n+p.tokens,0),110);
 assert.equal(sm.phases.tools.result_tokens,1000);
-assert.match(context.renderCard(legacy,1),/110 tok · ≈ \$/);
+assert.match(context.renderCard(legacy,1),/110 tok<\/span> · <span[^>]*>≈ \$/);
 context.state.traceOpenOverrides.set('null_9:report',true);
 const stageKey=context.renderCard(legacy,1).match(/data-trace-key="([^"]+:stages)"/)[1];
 context.state.traceOpenOverrides.set(stageKey,true);
@@ -194,11 +259,11 @@ const closed=context.renderCard(done,1);
 assert.match(closed,/正文[\s\S]*首字 1.2 秒 · ≈32.5 tok\/s · 工具 1 次 · 总耗时 18.0 秒/);
 assert.doesNotMatch(closed,/class="trace-block/);
 context.state.traceOpenOverrides.set(closed.match(/data-trace-key="([^"]+:report)"/)[1],true);
-assert.match(context.renderCard(done,1),/已调用 1 步工具/);
+assert.match(context.renderCard(done,1),/已处理 1\.2 秒 · 1 个工具/);
 assert.doesNotMatch(context.renderCard({...done,stage_metrics:{}},1),/首字|tok\/s/);
 const plainError = context.renderCard({...message,status:'error',error_text:'network error'},1);
 assert.match(plainError,/network error/);
-assert.match(plainError,/↻ 重试/);
+assert.match(plainError,/<button[^>]*data-regen="1"[^>]*>[\s\S]*?<span>重试<\/span>/);
 assert.doesNotMatch(plainError,/查看技术详情/);
 const quotaText = '进程退出码 3： Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h22m40s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h22m40s.","status":"RESOURCE_EXHAUSTED","error_code":429}';
 const quotaError = context.renderCard({...message,status:'error',error_text:quotaText},1);
@@ -215,7 +280,7 @@ assert.match(html, /id="scopePcTab"[^>]*role="tab"[^>]*aria-selected="false"/);
 assert.match(source, /syncSidebarToggleAria/);
 assert.match(source, /aria-current="true"/);
 const thoughtDone = context.renderCard({...message, id:99, status:'done', thinking:'**重点分析**\n- 第一点', content:'最终答复'}, 1);
-assert.match(thoughtDone, /思考过程 · 14 字<\/span><span class="trace-caret"[^>]*>›<\/span><\/summary><\/details><div class="md-prose"[^>]*><p>最终答复<\/p>/);
+assert.match(thoughtDone, /思考过程 · 14 字[\s\S]*?<span class="trace-caret"[^>]*>›<\/span><\/summary><\/details><div class="md-prose"[^>]*><p>最终答复<\/p>/);
 assert.doesNotMatch(thoughtDone,/重点分析/);
 const slim={...message,id:100,status:'done',trace_deferred:true,thinking_chars:1400,tool_count:4,has_stage_detail:true};
 assert.match(context.renderCard(slim,1),/工具 4 次/);
@@ -236,3 +301,9 @@ assert.deepEqual([...grouped[0].options.map(o => o.level)], ['low', 'medium', 'h
 assert.equal(grouped[1].grouped, false);
 const css = fs.readFileSync(require.resolve('../static/app.css'), 'utf8');
 assert.match(css, /\.composer-textarea:focus-visible\s*\{\s*outline:\s*none/);
+assert.match(css, /\.row-tok-inline\s*\{[^}]*white-space:\s*nowrap/);
+assert.match(css, /\.row-tok-inline\[hidden\]\s*\{\s*display:\s*none\s*!important/);
+assert.match(css, /\.row-tok-sub-tag\s*\{[^}]*font-style:\s*normal/);
+assert.match(css, /\.tok-badge\.is-main\s*\{[^}]*color-mix/);
+assert.match(css, /\.tok-badge\.is-sub\s*\{[^}]*var\(--accent\)/);
+assert.match(css, /\.msg-tok-combined\s*\{[^}]*display:\s*inline-flex/);

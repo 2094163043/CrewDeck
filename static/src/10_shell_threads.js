@@ -1,3 +1,7 @@
+  // 部分无浏览器环境的测试沙箱未注入 queueMicrotask；仅在缺失时提供最小兜底，浏览器原生实现保持优先。
+  if (typeof globalThis !== 'undefined' && typeof globalThis.queueMicrotask !== 'function') {
+    globalThis.queueMicrotask = callback => Promise.resolve().then(callback);
+  }
   // 跨槽快照缺少轮次字段时，保留当前运行轮已知的同轮追加控制态。
   function mergeThreadKeepingTurnControl(prev, update) {
     const keepTurnControl = prev && update && update.running && !update.compacting && prev.active_turn_id != null && update.active_turn_id == null;
@@ -372,6 +376,8 @@
       if (status && typeof status === 'object') applyAuthStatus(status);
       setAuthLockedAttribute(false);
       try { if (typeof window !== 'undefined') window.scrollTo?.(0, 0); } catch (_) {}
+      // 解锁进入工作台后触发一次安全视口同步（仅独立 PWA 苹果触控设备生效），防止残留放大或偏移。
+      try { if (typeof window !== 'undefined' && typeof window.__tailaiScheduleViewportSync === 'function') window.__tailaiScheduleViewportSync(); } catch (_) {}
       clearAuthRetry();
       resetUnlockProbeUi();
       const pwdInp = $('unlockInput');
@@ -998,11 +1004,30 @@
     const right=left+(view?.width||innerWidth),bottom=top+(view?.height||innerHeight);
     return {left:left+8,right:right-8,top:Math.min(bottom-8,Math.max(top,document.querySelector?.('.floating-header')?.getBoundingClientRect().bottom||0)+8),bottom:bottom-8};
   }
+  function isZeroRect(rect){return !rect || ((Number(rect.width)||0)===0 && (Number(rect.height)||0)===0);}
+  // 隐藏锚点兜底：锚点按钮被响应式样式收起时，按可视视口居中并贴近输入岛上方安全定位，绝不落到左上角。
+  function placeHiddenAnchorPopover(pop,dock=false){
+    const bounds=popoverBounds(),view=window.visualViewport;
+    const vw=view?.width||innerWidth||document.documentElement?.clientWidth||390;
+    const vh=view?.height||innerHeight||document.documentElement?.clientHeight||844;
+    const vLeft=view?.offsetLeft||0,vTop=view?.offsetTop||0;
+    const island=document.querySelector?.('.composer-island')?.getBoundingClientRect?.();
+    const hasIsland=island && !isZeroRect(island);
+    const safeBottom=Math.max(bounds.top+120,Math.min(bounds.bottom,hasIsland?island.top-8:vTop+vh-12));
+    const height=Math.max(120,Math.min(Math.round((dock?vh*.78:vh*.72)),Math.round(safeBottom-bounds.top)));
+    const width=Math.min(pop.offsetWidth||Math.min(360,Math.max(0,vw-16)),Math.max(0,vw-16));
+    const left=Math.max(bounds.left,Math.round(vLeft+Math.max(8,(vw-width)/2)));
+    const bottom=Math.max(8,Math.round((innerHeight||vh)-safeBottom));
+    Object.assign(pop.style,{left:left+'px',maxHeight:height+'px',top:'auto',bottom:bottom+'px'});
+  }
   function placeComposerPopover(pop,button,anchor=button,dock=false){
-    const bounds=popoverBounds(), edge=Math.min(bounds.bottom,anchor.top-8), start=Math.max(bounds.top,(button.bottom??button.top)+8);
+    const buttonRect=button && typeof button.getBoundingClientRect==='function'?button.getBoundingClientRect():button;
+    const anchorRect=anchor && typeof anchor.getBoundingClientRect==='function'?anchor.getBoundingClientRect():anchor;
+    if(isZeroRect(buttonRect)||isZeroRect(anchorRect)){placeHiddenAnchorPopover(pop,dock);return;}
+    const bounds=popoverBounds(), edge=Math.min(bounds.bottom,anchorRect.top-8), start=Math.max(bounds.top,(buttonRect.bottom??buttonRect.top)+8);
     const above=edge-bounds.top, below=bounds.bottom-start, up=dock||above>=below;
     const height=Math.max(0,dock?Math.min(Math.round((window.visualViewport?.height||innerHeight)*.78),bounds.bottom-bounds.top):up?above:below);
-    Object.assign(pop.style,{left:Math.max(bounds.left,Math.min(bounds.right-pop.offsetWidth,button.left))+'px',maxHeight:height+'px',bottom:'auto'});
+    Object.assign(pop.style,{left:Math.max(bounds.left,Math.min(bounds.right-pop.offsetWidth,buttonRect.left))+'px',maxHeight:height+'px',bottom:'auto'});
     pop.style.top=up?'auto':start+'px';
     pop.style.bottom=up?(innerHeight-(dock?bounds.bottom:edge))+'px':'auto';
   }
@@ -1416,7 +1441,8 @@
   }
 
   function initRightDockController() {
-    if (typeof document === 'undefined' || rightDockInitialized) return;
+    // 最小测试沙箱可能缺少 createElement/body/querySelectorAll，此时跳过右侧工作台挂载，避免微任务抛错中断单测。
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function' || typeof document.querySelectorAll !== 'function' || !document.body || typeof document.body.classList?.toggle !== 'function' || rightDockInitialized) return;
     rightDockInitialized = true;
     rightDockPinned = readRightDockPinned();
     initShellOverlayStateObserver();
@@ -1565,6 +1591,19 @@
       tid = getEngineSpec(state.selectedEngine).default_exit || 'direct';
     }
     return state.exits.find((x) => x.id === tid) || state.exits[0];
+  }
+
+  // 统一解析出口接管态：本机网关直连、渠道绑定出口与账号固定出口均不允许临时切换。
+  function exitEffectiveLockState(info) {
+    const src = info && typeof info === 'object' ? info : {};
+    const reason = String(src.reason || src.lockHint || src.lock_hint || '');
+    const locked = src.locked === true || src.exit?.locked === true || /本机网关直连|跟随渠道默认|账号固定出口/.test(reason);
+    if (!locked) return { locked: false, lockHint: '', reason };
+    const shortName = src.shortName || src.short_name || src.name || src.exit?.short_name || src.exit?.name || src.id || '当前出口';
+    const lockHint = String(src.lockHint || src.lock_hint || (reason
+      ? `当前出口已被${reason}接管（${shortName}），无法临时切换`
+      : `当前出口已被接管（${shortName}），无法临时切换`));
+    return { locked: true, lockHint, reason, shortName };
   }
 
   const FRONTEND_MODEL_PRICING = {
@@ -1728,6 +1767,25 @@
   }
   function costLabel(cost,known=true) { return known?'≈ '+fmtUsd(cost):'费用未知'; }
   // 主/子代理合并口径统一用于静态顶栏、流式顶栏和展开报告，避免重复统计或漏算。
+  // 统一的主/子代理 Token 紧凑拆分格式：有子代理消耗时拆分展示，否则保持单数字。
+  function formatMainSubTokens(mainTokens, subTokens, opts) {
+    const unit = opts?.unit ? ' ' + opts.unit : '';
+    return subTokens > 0
+      ? '主 ' + fmtTokens(mainTokens) + ' + 子 ' + fmtTokens(subTokens) + unit
+      : fmtTokens(mainTokens) + unit;
+  }
+  // 全站统一的双色 Token 微胶囊：有子代理消耗时并排展示主/子两枚胶囊，否则按需回落单胶囊或纯文本。
+  function renderMainSubBadgesHtml(mainTokens, subTokens, opts) {
+    const main = Number(mainTokens) || 0;
+    const sub = Number(subTokens) || 0;
+    if (sub > 0) {
+      return `<span class="tok-badge is-main"><b>主</b> ${fmtTokens(main)}</span><span class="tok-badge is-sub"><b>子</b> ${fmtTokens(sub)}</span>`;
+    }
+    if (main > 0 && opts?.singleBadge) {
+      return `<span class="tok-badge is-solo">${fmtTokens(main)}${opts?.unit ? ' ' + opts.unit : ''}</span>`;
+    }
+    return fmtTokens(main) + (opts?.unit ? ' ' + opts.unit : '');
+  }
   function computeTurnCombinedUsage(msg, sm) {
     const mainTokens = Number(sm?.total_tokens) || 0;
     const mainCost = Number(sm?.cost_usd) || 0;
@@ -1735,6 +1793,9 @@
     const mainLimitedFree = isWorkbuddyLimitedFree(msg, sm);
     let subTokens = 0, subCost = 0, subCount = 0;
     for (const run of Array.isArray(msg?.subagent_runs) ? msg.subagent_runs : []) {
+      // 失败态子代理不纳入有效消耗；缺失 status 的旧数据按有效处理。
+      // 部分只加载源码分片的测试环境不含 30_usage_analytics.js，此处安全兜底避免 ReferenceError。
+      if (typeof isFailedUsageStatus === 'function' ? isFailedUsageStatus(run?.status) : ['error','failed'].includes(String(run?.status || '').trim().toLowerCase())) continue;
       subCount++;
       subTokens += Math.max((Number(run?.input_tokens) || 0) + (Number(run?.output_tokens) || 0), Number(run?.stage_metrics?.total_tokens) || 0);
       subCost += Number(run?.cost_usd) || 0;
@@ -1750,8 +1811,12 @@
     const totalCost = mainCost + subCost;
     let tokenHtml = `<span data-tel-key="usage-token">${fmtTokens(totalTokens)} tok</span>`;
     if (hasSubUsage) {
-      const detail = `总计 ${fmtTokens(totalTokens)} tok（主代理 ${fmtTokens(mainTokens)} + ${subCount} 个子代理 ${fmtTokens(subTokens)}）`;
-      tokenHtml = `<span class="msg-tok-combined" data-tel-key="usage-token" title="${escapeHtml(detail)}">${fmtTokens(totalTokens)} tok（含 ${subCount} 子代理）</span>`;
+      const detail = `总计 ${fmtTokens(totalTokens)} tok（主模型 ${fmtTokens(mainTokens)} + ${subCount} 个子代理 ${fmtTokens(subTokens)}）`;
+      // 有子代理 Token 时用双色微胶囊保持外层单 span，兼容流式顶栏按 data-tel-key 原位刷新。
+      const inner = subTokens > 0
+        ? renderMainSubBadgesHtml(mainTokens, subTokens)
+        : formatMainSubTokens(mainTokens, subTokens, {unit: 'tok'});
+      tokenHtml = `<span class="msg-tok-combined" data-tel-key="usage-token" title="${escapeHtml(detail)}">${inner}</span>`;
     }
     let costHtml = '';
     if (hasSubUsage) {
@@ -1967,7 +2032,7 @@
       `<div>回执 ${index+1} · 输入 ${fmtTokens(item.input_tokens)} / 缓存 ${fmtTokens(item.cached_tokens)} / 输出 ${fmtTokens(item.output_tokens)}</div>`).join(''):'';
     const wbIntlTurn = isWorkbuddyLimitedFree(msg, sm);
     const combined = computeTurnCombinedUsage(msg, sm);
-    const combinedRow = combined.hasSubUsage ? `<div class="stage-subagent-total">含 ${combined.subCount} 个子代理合计 · ${fmtTokens(combined.subTokens)} tok${combined.subCost > 0 ? ' · ≈ ' + fmtUsd(combined.subCost) : ''}</div>` : '';
+    const combinedRow = combined.hasSubUsage ? `<div class="stage-subagent-total">主模型 ${fmtTokens(combined.mainTokens)} tok · ${combined.subCount} 个子代理合计 ${fmtTokens(combined.subTokens)} tok${combined.subCost > 0 ? ' · ≈ ' + fmtUsd(combined.subCost) : ''}</div>` : '';
     return `<div class="stage-breakdown-box"><div class="stage-meta">${[msg.exit_ip,`${fmtTokens(sm.input_tokens)} in / ${fmtTokens(sm.output_tokens)} out`,usageLabel(sm),wbIntlTurn?'0× 限免':(sm.cost_known?'参考费率估算':'费用未知'),msg.engine==='workbuddy' && !wbIntlTurn && Number.isFinite(sm.workbuddy_credits)?`本轮消耗 ${sm.workbuddy_credits} 积分`:''].filter(Boolean).map(escapeHtml).join(' · ')}</div>${stageGrid(phases,sm.cost_known,wbIntlTurn)}${steps.length?`<div>工具返回约 ${fmtTokens(phases.tools.result_tokens)} tok，本轮归入工具输入 ${fmtTokens(phases.tools.feed_input_tokens)} tok</div>`:''}${steps.length?'<strong>各步工具消耗估算</strong>':''}${steps.map((step,index)=>`<div>#${index+1} ${escapeHtml(step.title)} · 参数 ${fmtTokens(step.arg_tokens)} / 返回 ${fmtTokens(step.output_tokens)} tok · ${fmtDuration(step.duration_ms)} · ${wbIntlTurn?'0× 限免':costLabel(step.cost_usd,sm.cost_known)}</div>`).join('')}${api.length>1?'<strong>多步模型请求账单</strong>'+api.map((step,index)=>`<div>第 ${index+1} 步 · 输入 ${fmtTokens(step.input_tokens)} / 缓存 ${fmtTokens(step.cached_tokens)} / 输出 ${fmtTokens(step.output_tokens)} · ${step.exact_usage?'接口实报':'本地估算'}</div>`).join(''):''}${receiptRows}${combinedRow}<small>${wbIntlTurn?'':(!sm.cost_known?'费用未知：没有该模型的参考费率':`按该模型参考费率估算：${escapeHtml(pricing.matched_model)}（输入 $${positive(pricing.in_per_1m)}/M · 缓存 $${positive(pricing.cache_per_1m)}/M · 输出 $${positive(pricing.out_per_1m)}/M，约合 ¥${(sm.cost_usd*positive(pricing.usd_to_cny)).toFixed(4)}）`)}</small></div>`;
   }
   function lastUsage(message){
@@ -2146,7 +2211,7 @@
   const contextWarnings={warn:'已达 70%+，长对话可考虑适时压缩',danger:'已达 85%+，建议执行 /compact 压缩较早对话',critical:'已达 95%+ 临界上限，强烈建议立即压缩避免截断'};
   function contextWarningLevel(pct){return pct>=95?'critical':pct>=85?'danger':pct>=70?'warn':'';}
   const compactReason=()=>slashReason({name:'/compact',execution:'native_compact'});
-  function contextCard(messages,partial=false){
+  function contextCard(messages,partial=false,opts=null){
     const ctx=computeActiveContextStats(messages),sample=ctx.contextSample;
     const values=[0,0,0,0];
     for(const msg of activeContextMessages(messages,partial)){
@@ -2170,8 +2235,9 @@
       `<div class="ctx-heading"><strong>已使用 ${ctx.ctxLimit?ctx.pct.toFixed(1)+'%':statsTokens(used)}</strong><small>${windowSummary}</small></div>${bar(values,base,[0,1,2,3,4,5])}${values.map((n,i)=>row(labels[i],n,base,i)).join('')}<small>消息分项为估算${scaled?(ctx.contextSource==='agy_acp'?'，按上报占用等比分摊':'，按末步占用等比分摊'):''}</small>${sample?`<hr><strong>缓存复用上下文 vs 本步新增输入</strong>${bar([sample.cached,sample.input-sample.cached],sample.input,[0,6])}${row('缓存复用上下文',sample.cached,sample.input,0)}${row('本步新增输入',sample.input-sample.cached,sample.input,6)}`:''}`;
     const curAgyLimit=getAgyAutoCompactTokens(),isPreset=AGY_AUTO_COMPACT_PRESETS.some(([v])=>v===curAgyLimit);
     const theoLabel=fmtWindowTokens(positive(ctx.win?.theoreticalTokens)||AGY_THEORETICAL_MAX_TOKENS);
-    const agyPicker=(state.selectedEngine==='agy'||messages.at(-1)?.engine==='agy')?`<hr><div class="ctx-agy-window" data-agy-window-box="1"><div class="ctx-heading"><strong>自动压缩窗口</strong><small class="ctx-theo-pill">理论容量 ${theoLabel}</small></div><div class="ctx-preset-seg" role="group" aria-label="Antigravity 自动压缩窗口档位">${AGY_AUTO_COMPACT_PRESETS.map(([val,label])=>{const isDef=val===AGY_DEFAULT_AUTO_COMPACT_TOKENS;return `<button type="button" class="ctx-preset-btn${isDef?' is-default':''}" data-agy-compact-preset="${val}" aria-pressed="${curAgyLimit===val}"><span>${label}</span>${isDef?'<em class="ctx-default-tag">默认</em>':''}</button>`;}).join('')}</div><div class="ctx-custom-field"><input type="text" class="ctx-custom-input" data-agy-compact-input="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(curAgyLimit))}" placeholder="自定义，如 640k" aria-label="自定义 Antigravity 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-compact-apply="1">应用</button></div></div>`:'';
-    return `<header>上下文窗口</header>${level?`<p class="ctx-alert ${level}">${contextWarnings[level]}</p>`:''}${breakdown}${agyPicker}`;
+    const agyPicker=(state.selectedEngine==='agy'||messages.at(-1)?.engine==='agy')?`<hr><div class="ctx-agy-window" data-agy-window-box="1"><div class="ctx-heading"><strong>自动压缩窗口</strong><small class="ctx-theo-pill">理论容量 ${theoLabel}</small></div><div class="ctx-preset-seg" role="group" aria-label="Antigravity 自动压缩窗口档位">${AGY_AUTO_COMPACT_PRESETS.map(([val,label])=>{const isDef=val===AGY_DEFAULT_AUTO_COMPACT_TOKENS;return `<button type="button" class="ctx-preset-btn${isDef?' is-default':''}" data-agy-compact-preset="${val}" aria-pressed="${curAgyLimit===val}"><span>${label}</span>${isDef?'<em class="ctx-default-tag">默认</em>':''}</button>`;}).join('')}</div><div class="ctx-custom-field"><input type="text" class="ctx-custom-input" data-agy-compact-input="1" value="${isPreset?'':escapeHtml(fmtWindowTokens(curAgyLimit))}" placeholder="输入自定义窗口" aria-label="自定义 Antigravity 自动压缩窗口" autocomplete="off" spellcheck="false" /><button type="button" class="ctx-apply-btn" data-agy-compact-apply="1">应用</button></div></div>`:'';
+    const header=`<header class="meter-pop-head"><div class="meter-pop-lead">${opts?.returnToMobileComposer ? '<button type="button" class="overlay-back-btn" data-meter-back="1" aria-label="返回输入与工具">← 返回</button>' : ''}<strong>上下文窗口</strong></div><button type="button" class="overlay-close-btn dialog-close-btn" data-meter-close="1" aria-label="关闭">✕</button></header>`;
+    return `${header}${level?`<p class="ctx-alert ${level}">${contextWarnings[level]}</p>`:''}${breakdown}${agyPicker}`;
   }
   function speedChart(points){
     const recent=points.slice(-18),count=recent.length,mean=recent.reduce((sum,p)=>sum+p.speed,0)/(count||1),top=Math.max(1,...recent.map(p=>p.speed));
@@ -2182,7 +2248,7 @@
     return `<div class="stats-chart"><div class="ctx-heading"><strong>近期吞吐与缓存</strong><small data-caption="${caption}">${caption}</small></div>${last?`<svg viewBox="0 0 300 85" role="group" aria-label="近期速度与缓存折线图"><defs><linearGradient id="ctxSpeedFill" x2="0" y2="1"><stop stop-color="var(--ctx-0)" stop-opacity=".32"/><stop offset="1" stop-color="var(--ctx-0)" stop-opacity="0"/></linearGradient></defs>${count>1?`<path d="${path} L${last.x},78 L${xy[0].x},78 Z" fill="url(#ctxSpeedFill)"/>`:''}<path d="M6,${78-68*mean/top}h288" stroke="var(--ctx-0)" stroke-dasharray="3 4" opacity=".5"/>${count>1?`<path d="${path}" fill="none" stroke="var(--ctx-0)" stroke-width="2"/>`:''}${count>1&&green.trim()?`<path d="${green}" fill="none" stroke="var(--ctx-1)" stroke-width="2"/>`:''}<circle cx="${last.x}" cy="${last.y}" r="3" fill="var(--ctx-0)"/>${xy.map(p=>`${p.cache==null?'':`<circle cx="${p.x}" cy="${78-.68*p.cache}" r="2" fill="var(--ctx-1)"/>`}<rect data-chart-hit tabindex="0" aria-label="第 ${p.turn} 轮 · ${p.speed.toFixed(1)} tok/s · ${p.cache==null?'未上报缓存':p.cache.toFixed(1)+'% 缓存'}" x="${count===1?0:p.x-7}" width="${count===1?300:14}" height="85" fill="transparent"><title>第 ${p.turn} 轮 · ${p.speed.toFixed(1)} tok/s · ${p.cache==null?'未上报缓存':p.cache.toFixed(1)+'% 缓存'}</title></rect>`).join('')}</svg>`:'<p>暂无速度采样</p>'}<small><i>●</i> 速度 (tok/s)　<em>●</em> 缓存命中率 (%)${xy.some(p=>p.cache!=null)?'':' · 无缓存数据'}</small></div>`;
   }
   function latestSpeed(messages){return messages.findLast(message=>message.role==='assistant' && positive(message.stage_metrics?.estimated_body_tps)>0)?.stage_metrics.estimated_body_tps;}
-  function statsCard(messages,more){
+  function statsCard(messages,more,opts=null){
     const turns=messages.filter(m=>m.role==='assistant'),points=[];
     let steps=0,tokens=0,cost=0,known=true,duration=0,tools=0,ttft=null,inputs=0,cached=0,stepsKnown=true;
     turns.forEach((msg,index)=>{const sm=ensureStageMetrics(msg),raw=msg.stage_metrics||{},brief=raw.ctx_stats,aggregate=agyPromptUsage(msg);
@@ -2194,11 +2260,25 @@
       ttft=raw.ttft_ms??raw.first_body_ms??ttft;if(sample){inputs+=sample.input;cached+=sample.cached;}
       if(positive(raw.estimated_body_tps))points.push({turn:index+1,speed:positive(raw.estimated_body_tps),cache:sample?.pct});});
     const speeds=points.map(p=>p.speed),rate=n=>n==null?'未记录':n.toFixed(1)+' tok/s';
-    return `<header>会话统计</header>${statsPair('轮次 / 步数',turns.length+' / '+(stepsKnown?steps:'未完整上报'))}${statsPair('累计 Token',statsTokens(tokens))}${statsPair('API 参考费用',turns.length&&known?'$'+cost.toFixed(2):cost>0?'$'+cost.toFixed(2)+'（含未知）':'未知')}${statsPair('平均速度',rate(speeds.length?speeds.reduce((a,b)=>a+b,0)/speeds.length:null))}${statsPair('峰值速度',rate(speeds.length?speeds.reduce((a,b)=>Math.max(a,b),0):null))}${statsPair('最近速度',rate(speeds.at(-1)))}${speedChart(points)}${statsPair('缓存命中',inputs?(100*cached/inputs).toFixed(1)+'%':'未上报')}<button data-more aria-expanded="${more}">更多统计 ${more?'⌄':'›'}</button><div class="stats-more" ${more?'':'hidden'}>${statsPair('模型用时',statsTime(Math.max(0,duration-tools)))}${statsPair('工具用时',statsTime(tools))}${statsPair('首 Token 延迟',ttft==null?'未记录':statsTime(positive(ttft)))}</div><button type="button" class="soft-btn is-sm diag-open-btn" data-cli-diag="1">CLI 逐跳监控与异常诊断 ↗</button>`;
+    const header=`<header class="meter-pop-head"><div class="meter-pop-lead">${opts?.returnToMobileComposer ? '<button type="button" class="overlay-back-btn" data-meter-back="1" aria-label="返回输入与工具">← 返回</button>' : ''}<strong>会话统计</strong></div><button type="button" class="overlay-close-btn dialog-close-btn" data-meter-close="1" aria-label="关闭">✕</button></header>`;
+    return `${header}${statsPair('轮次 / 步数',turns.length+' / '+(stepsKnown?steps:'未完整上报'))}${statsPair('累计 Token',statsTokens(tokens))}${statsPair('API 参考费用',turns.length&&known?'$'+cost.toFixed(2):cost>0?'$'+cost.toFixed(2)+'（含未知）':'未知')}${statsPair('平均速度',rate(speeds.length?speeds.reduce((a,b)=>a+b,0)/speeds.length:null))}${statsPair('峰值速度',rate(speeds.length?speeds.reduce((a,b)=>Math.max(a,b),0):null))}${statsPair('最近速度',rate(speeds.at(-1)))}${speedChart(points)}${statsPair('缓存命中',inputs?(100*cached/inputs).toFixed(1)+'%':'未上报')}<button data-more aria-expanded="${more}">更多统计 ${more?'⌄':'›'}</button><div class="stats-more" ${more?'':'hidden'}>${statsPair('模型用时',statsTime(Math.max(0,duration-tools)))}${statsPair('工具用时',statsTime(tools))}${statsPair('首 Token 延迟',ttft==null?'未记录':statsTime(positive(ttft)))}</div><button type="button" class="soft-btn is-sm diag-open-btn" data-cli-diag="1">CLI 逐跳监控与异常诊断 ↗</button>`;
   }
   let meterMenu=null;
-  function closeMeter(){if(!meterMenu)return;const {pop,chip}=meterMenu;meterMenu=null;blurPopoverChip();pop.hidden=true;chip.setAttribute('aria-expanded','false');}
-  function positionMeter(){if(meterMenu)placeComposerPopover(meterMenu.pop,meterMenu.chip.getBoundingClientRect());}
+  function closeMeter(opts=null){
+    if(!meterMenu)return;
+    const wasReturn=Boolean(meterMenu?.returnToMobileComposer);
+    if(!opts?.fromPop && !opts?.keepOverlayStack){
+      if(wasReturn)window.CrewDeckOverlayNav?.remove?.('mobile-composer');
+      else window.CrewDeckOverlayNav?.remove?.('meter-popover');
+    }
+    const {pop,chip}=meterMenu;meterMenu=null;blurPopoverChip();pop.hidden=true;chip.setAttribute('aria-expanded','false');
+  }
+  function positionMeter(){
+    if(!meterMenu)return;
+    const rect=meterMenu.chip?.getBoundingClientRect?.();
+    if(isZeroRect(rect)){placeHiddenAnchorPopover(meterMenu.pop,false);return;}
+    placeComposerPopover(meterMenu.pop,rect);
+  }
   // 档位即时保存后重绘已打开的上下文气泡，不改变其展开状态。
   function refreshOpenContextMeter(){if(meterMenu&&meterMenu.kind==='context'){meterMenu.html=null;drawMeter(meterMenu);}}
   // 压缩后是否仍在等待新一轮实报刷新：上下文占比条与高占用提示条共用同一判定口径。
@@ -2230,7 +2310,8 @@
     return `<p class="ctx-compact-note">最近压缩：${parts.join(' · ')}${waiting?'；下轮对话后刷新上下文占比。':''}</p>`;
   }
   function drawMeter(menu){
-    const html=menu.kind==='context'?contextCard(menu.messages,menu.partial)+compactMeterNote(menu.messages):statsCard(menu.messages,menu.more);
+    const meterOpts={ returnToMobileComposer: Boolean(menu?.returnToMobileComposer) };
+    const html=menu.kind==='context'?contextCard(menu.messages,menu.partial,meterOpts)+compactMeterNote(menu.messages):statsCard(menu.messages,menu.more,meterOpts);
     if(menu.html!==html){menu.html=html;const top=menu.pop.scrollTop;menu.pop.innerHTML=html;menu.pop.scrollTop=top;}
     positionMeter();
   }
@@ -2239,9 +2320,18 @@
     if(Array.isArray(data.compact_events))state.compactEvents=data.compact_events;
     return mergeLiveMessages(data.messages||state.messages);
   }
-  async function toggleMeter(kind){const same=meterMenu?.kind===kind;closeMeter();if(same)return;
+  async function toggleMeter(kind,opts=null){const same=meterMenu?.kind===kind;closeMeter();if(same)return;
     closeModelMenu();closeModePopover();const chip=$(kind==='context'?'contextChipBtn':'speedChip'),pop=$(kind+'Popover');
-    const menu=meterMenu={kind,chip,pop,messages:state.messages,partial:historyPage.before!=null,more:false};pop.hidden=false;chip.setAttribute('aria-expanded','true');drawMeter(menu);pop.tabIndex=-1;pop.focus();
+    const returnToMobileComposer=Boolean(opts?.returnToMobileComposer);
+    const menu=meterMenu={kind,chip,pop,messages:state.messages,partial:historyPage.before!=null,more:false,returnToMobileComposer};pop.hidden=false;chip.setAttribute('aria-expanded','true');drawMeter(menu);pop.tabIndex=-1;pop.focus();
+    window.CrewDeckOverlayNav?.push?.('meter-popover', () => {
+      if(returnToMobileComposer){
+        closeMeter({ fromPop: true });
+        if(typeof openMobileComposerSheet==='function') openMobileComposerSheet({ fromPop: true });
+      }else{
+        closeMeter({ fromPop: true });
+      }
+    });
     if(menu.partial || state.messages.some(m=>m.trace_deferred&&!m.stage_metrics?.ctx_stats) || (kind==='context'&&state.activeThreadId)){
       const epoch=navigation,path=historyPath(),full=menu.partial||state.messages.some(m=>legacySlimAgyMulti(m)||(m.trace_deferred&&!m.stage_metrics?.ctx_stats));
       try {
@@ -2253,6 +2343,17 @@
   }
   function bindMeters(){for(const [kind,id] of [['context','contextChipBtn'],['stats','speedChip']]){
     const chip=$(id);if(chip)chip.addEventListener('click',()=>toggleMeter(kind));$(kind+'Popover').addEventListener('click',event=>{
+      if(event.target.closest?.('[data-meter-back]')){
+        const back=Boolean(meterMenu?.returnToMobileComposer);
+        window.CrewDeckOverlayNav?.removeTopIf?.('meter-popover');
+        closeMeter({ keepOverlayStack: true });
+        if(back && typeof openMobileComposerSheet==='function') openMobileComposerSheet({ fromBack: true });
+        return;
+      }
+      if(event.target.closest?.('[data-meter-close]')){
+        closeMeter();
+        return;
+      }
       const preset=event.target.closest('[data-agy-compact-preset]');
       if(preset){applyAgyAutoCompactTokens(Number(preset.dataset.agyCompactPreset));return;}
       const applyBtn=event.target.closest('[data-agy-compact-apply]');
@@ -2377,7 +2478,7 @@
       <div class="kpi-box is-alert"><div class="kpi-label">异常诊断</div><div class="kpi-val is-compact mono">${anomalyCount} 处</div><small>${escapeHtml(win.model||'')}</small></div></div>
       <div class="cli-diag-command"><code>${escapeHtml(cmd)}</code><button type="button" class="soft-btn is-sm" data-diag-copy="${escapeHtml(cmd)}">复制命令</button></div>`;
     return `<div class="cli-diag" data-diag-scope="${st.isPc?'pc':'cloud'}">${cards}
-      <div class="cli-diag-filterbar">${renderCliDiagFilters(report,st.filter)}<button type="button" class="soft-btn is-sm" data-diag-refresh="1">↻ 刷新</button></div>
+      <div class="cli-diag-filterbar">${renderCliDiagFilters(report,st.filter)}<button type="button" class="soft-btn is-sm" data-diag-refresh="1"><span data-ic>${ICONS.retry}</span><span>刷新</span></button></div>
       <section class="chart-card"><h4>分模型吞吐与费用</h4>${renderCliDiagModelTable(report)}</section>
       <section class="chart-card"><h4>逐跳明细 <small id="cliDiagVisibleCount">${cliDiagFilterSteps(report,st.filter).length} / ${report.steps?.length||0} 步</small></h4>
         <div class="cli-diag-table-wrap"><table class="cli-diag-table is-steps"><thead><tr><th>步号</th><th>来源</th><th>模型</th><th>输入 / 缓存 / +Δ / 输出</th><th>命中率</th><th>耗时 / TTFT / TPS</th><th>工具与异常</th></tr></thead>
@@ -2397,7 +2498,7 @@
       if(sameView)body.scrollTop=prevScrollTop;
     }catch(err){
       if(st!==cliDiagState||$('sheetOverlay').hidden)return;
-      body.innerHTML=`<div class="cli-diag"><p class="cli-diag-empty">读取逐跳数据失败：${escapeHtml(err.message||'未知错误')}</p><button type="button" class="soft-btn is-sm" data-diag-refresh="1">↻ 重试</button></div>`;
+      body.innerHTML=`<div class="cli-diag"><p class="cli-diag-empty">读取逐跳数据失败：${escapeHtml(err.message||'未知错误')}</p><button type="button" class="soft-btn is-sm" data-diag-refresh="1"><span data-ic>${ICONS.retry}</span><span>重试</span></button></div>`;
       if(sameView)body.scrollTop=prevScrollTop;
     }
   }
@@ -2561,8 +2662,8 @@
       else if(wideWindow&&pct>0)pctText=pct.toFixed(1);
       else pctText=String(Math.round(pct));
     }
-    // 底栏直接显示已用上下文用量（如 已用 76.8k / 已用 133k），与限额圆环区分。
-    $('contextChipText').textContent=`已用 ${used}`;
+    // 底栏保留已用上下文用量主文案，并在有占比时追加百分比，兼顾既有胶囊单测与紧凑展示。
+    $('contextChipText').textContent=pct!=null?`已用 ${used} · ${pctText}%`:`已用 ${used}`;
     // 增量与缓存率只保留在 title 明细中；#contextChipExtra 始终置空隐藏，不在底栏追加尾巴。
     const extras=[];
     if(caps.has('delta') && ctx.deltaTokens)extras.push(`${ctx.deltaTokens>0?'+':'−'}${ctx.deltaEstimated?'~':''}${fmtTokens(Math.abs(ctx.deltaTokens))}`);
@@ -2799,6 +2900,27 @@
     $('modelChipBtn').title=modelBtnTitle;
     $('modelChipBtn').setAttribute('aria-label',modelTitle);
 
+    // 手机顶栏极简模型入口：同步紧凑短名、引擎圆点与当前模型+模式提示。
+    const mobileModelBtn=$('mobileTopModelBtn'),mobileModelLabel=$('mobileTopModelLabel'),mobileModelDot=$('mobileTopModelDot');
+    if(mobileModelLabel){
+      const rawLabel=accountLabel || modelLabel || cleanEngineTitle(state.selectedEngine) || '模型';
+      const compactLabel=rawLabel.length>12?rawLabel.slice(0,11).trimEnd()+'…':rawLabel;
+      mobileModelLabel.textContent=compactLabel;
+    }
+    if(mobileModelDot){
+      const dotClass=chipIc?.className || 'provider-dot';
+      const dotHtml=chipIc?.innerHTML || (typeof iconForEngine==='function'?iconForEngine(state.selectedEngine):'');
+      if(mobileModelDot.className!==dotClass) mobileModelDot.className=dotClass;
+      if(mobileModelDot.innerHTML!==dotHtml) mobileModelDot.innerHTML=dotHtml;
+      if(chipIc?.dataset?.icEngine && mobileModelDot.dataset) mobileModelDot.dataset.icEngine=chipIc.dataset.icEngine;
+    }
+    if(mobileModelBtn){
+      const modeLabel=typeof modeLabels!=='undefined'?(modeLabels[state.permissionMode]||state.permissionMode||''):({auto:'读写执行',plan:'只读规划',delegate:'主审子做'}[state.permissionMode]||state.permissionMode||'');
+      const mobileTitle=`当前模型：${modelTitle}${modeLabel?` · 模式：${modeLabel}`:''}`;
+      mobileModelBtn.title=mobileTitle;
+      mobileModelBtn.setAttribute('aria-label',mobileTitle);
+    }
+
     const exitInfo = typeof resolveEffectiveExitInfo === 'function'
       ? resolveEffectiveExitInfo()
       : { exit: resolveEffectiveExit(), name: '', shortName: '', reason: '' };
@@ -2814,6 +2936,7 @@
       const titleParts = [exitInfo?.name || effExit?.name || shortName, pr.ip ? `(${pr.ip})` : '', exitInfo?.reason ? `· ${exitInfo.reason}` : ''].filter(Boolean);
       $('exitChipBtn').title = titleParts.join(' ');
     }
+    if (typeof syncModelPopoverEgress === 'function') syncModelPopoverEgress();
 
     syncModeChip();
 
@@ -3553,6 +3676,10 @@
         if(state.activeThread?.id===msg.thread_id)syncComposerActions();
       }
       if(visiblePage())for(const clock of document.querySelectorAll('[data-run-clock]'))if(clock.dataset.runClock===msg.thread_id)updateClock(clock);
+      // 进度心跳可能早于时钟节点挂载：兜底按行同步独立 Token 行，保持隐藏态与胶囊数字一致。
+      if(visiblePage()&&typeof document.querySelectorAll==='function'){
+        for(const tokenRow of document.querySelectorAll('[data-run-token-row]'))if(tokenRow.dataset?.runTokenRow===msg.thread_id)syncLiveTokenRow(tokenRow,msg.thread_id);
+      }
       return;
     }
     if(msg.type==='events_snapshot'){state.threadsVersion=msg.version||state.threadsVersion;if(msg.unchanged)return;}
@@ -3687,7 +3814,7 @@
     const rows=items.filter(item=>inboxFilter==='all'||item.kind===inboxFilter).map(item=>{
       const action=(key,label)=>inboxButton(`data-inbox-action="${key}"`,label);
       const manual=Boolean(item.manual_confirm);
-      const actions=manual?action('open','打开')+action('unconfirm','取消待确认'):`${item.kind==='unread_done'?'':action('run',item.kind==='needs_confirm'?'✓ 确认执行':'↻ 继续推进')}${action('open',item.kind==='unread_done'?'查看':'打开')}${action('ignore','忽略')}`;
+      const actions=manual?action('open','打开')+action('unconfirm','取消待确认'):`${item.kind==='unread_done'?'':action('run',item.kind==='needs_confirm'?'✓ 确认执行':`<span data-ic>${ICONS.retry}</span><span>继续推进</span>`)}${action('open',item.kind==='unread_done'?'查看':'打开')}${action('ignore','忽略')}`;
       return `<article class="inbox-card is-${item.kind}" data-inbox-id="${escapeHtml(item.thread_id)}" tabindex="0"><div class="inbox-card-head"><small class="inbox-tag ${item.kind}">${inboxLabels[item.kind]}</small><strong>${escapeHtml(item.title||'未命名会话')}</strong></div><p class="inbox-meta mono">${manual?'手动标记 · ':''}${escapeHtml(fmtFullTime(item.updated_at))} · ${escapeHtml(item.workspace_dir||'默认工作区')}</p><p class="inbox-excerpt">${escapeHtml(item.excerpt||'暂无摘要')}</p><div class="inbox-tools inbox-card-actions">${actions}</div></article>`;
     }).join('');
     return `<div class="inbox-bar"><div class="inbox-tools inbox-filters">${filters}</div><div class="inbox-tools inbox-options">${buttons}</div></div>${rows||'<div class="inbox-empty">暂无此类待办</div>'}`;
@@ -4135,25 +4262,25 @@
   const DOTS_SCHED_META = {
     interval: {
       label: '固定间隔',
-      placeholder: '间隔分钟（5~10080），如 60m',
+      placeholder: '间隔分钟（5~10080）',
       defaultExpr: '60m',
       quick: ['15m', '30m', '60m', '360m', '1440m']
     },
     daily: {
       label: '每日定时',
-      placeholder: '24 小时制 HH:MM，如 09:30',
+      placeholder: '24 小时制 HH:MM',
       defaultExpr: '09:00',
       quick: ['09:00', '09:30', '12:30', '21:00']
     },
     cron: {
       label: '定时表达式',
-      placeholder: '5 段 Cron（分 时 日 月 周），如 0 */2 * * *',
+      placeholder: '5 段 Cron（分 时 日 月 周）',
       defaultExpr: '0 */2 * * *',
       quick: ['0 */2 * * *', '0 9 * * 1-5']
     },
     once: {
       label: '单次延时',
-      placeholder: '相对延时 +Nm，如 +15m',
+      placeholder: '相对延时 +Nm',
       defaultExpr: '+15m',
       quick: ['+15m', '+60m']
     }
@@ -4325,7 +4452,7 @@
         <div class="dots-summary-text" style="font-size:12.6px;color:var(--ink-2);font-weight:530;">${escapeHtml(statsText)}</div>
         <div class="inbox-tools">
           <button type="button" class="soft-btn is-sm" data-cowork-open="cron">Cron 自然语言速填</button>
-          <button type="button" class="soft-btn is-sm" data-dots-action="refresh">↻ 刷新</button>
+          <button type="button" class="soft-btn is-sm" data-dots-action="refresh"><span data-ic>${ICONS.retry}</span><span>刷新</span></button>
           <button type="button" class="solid-btn" style="height:30px;padding:0 12px;font-size:12.3px;" data-dots-action="new">+ 新建常驻任务</button>
         </div>
       </div>
@@ -4445,7 +4572,7 @@
         </div>
         <div>
           <label class="field-label" for="dotsTitleInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">任务名称</label>
-          <input id="dotsTitleInp" class="clean-input" style="font-size:16px;" maxlength="80" required placeholder="例如：四机节点与服务巡检" value="${escapeHtml(d.title || '')}" autocomplete="off">
+          <input id="dotsTitleInp" class="clean-input" style="font-size:16px;" maxlength="80" required placeholder="输入任务名称" value="${escapeHtml(d.title || '')}" autocomplete="off">
         </div>
         <div>
           <label class="field-label" for="dotsGoalInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">持续目标与检查指令</label>
@@ -5055,16 +5182,69 @@
     const progress=state.liveProgress.get(key);
     const thread=state.activeThread?.id===key?state.activeThread:state.threads?.find(item=>item.id===key);
     const phase=opts.phase||(thread?.awaiting_input||thread?.pending_question)?'待回答':({thinking:'思考中',tools:'工具中',answer:'回复中',connecting:'思考中',awaiting:'待回答'})[progress?.phase]||'运行中';
-    const tokens=Number(progress?.tokens)||(Number(progress?.mainTokens)||0)+(Number(progress?.subagentTokens)||0);
+    const mainTokens=Number(progress?.mainTokens)||0;
+    const subTokens=Number(progress?.subagentTokens)||0;
+    const tokens=Number(progress?.tokens)||mainTokens+subTokens;
     const elapsed=fmtDuration(Date.now()-(progress?.startedAtMs||start||Date.now()));
-    const tokenText=tokens?' · ≈'+(opts.full?' '+fmtTokens(tokens)+' tok':fmtTokens(tokens)):'';
+    // 侧栏运行胶囊正文默认只保留阶段与耗时，Token 拆到独立双色微胶囊行；仅显式要求时才拼进正文。
+    const tokenText=opts.full
+      ? (tokens?' · ≈ '+fmtTokens(tokens)+' tok':'')
+      : (opts.includeTokens
+        ? (subTokens>0
+          ? ' · 主 '+fmtTokens(mainTokens)+'+子 '+fmtTokens(subTokens)
+          : (tokens?' · ≈'+fmtTokens(tokens):''))
+        : '');
     const phaseText=opts.omitPhase?'':phase+' · ';
-    const breakdown=progress&&(progress.mainTokens!=null||progress.subagentTokens!=null)?` · 主代理 ${fmtTokens(progress.mainTokens||0)} tok + 子代理 ${fmtTokens(progress.subagentTokens||0)} tok（${progress.subagentCount||0} 个）`:'';
+    const breakdown=progress&&(progress.mainTokens!=null||progress.subagentTokens!=null)?` · 主代理 ${fmtTokens(mainTokens)} tok + 子代理 ${fmtTokens(subTokens)} tok（${progress.subagentCount||0} 个）`:'';
     return phaseText+elapsed+tokenText+(opts.full?breakdown:'');
   }
   // 正文可按待回答场景省略阶段，悬停标题始终保留完整阶段。
   function runTitle(key,start,phase) {
     return runText(key,start,{full:true,phase});
+  }
+  // 运行中独立 Token 行的悬停说明：有子代理时给出总计与主/子完整拆分，否则仅展示当前近似总量。
+  function formatLiveTokenTitle(key) {
+    const progress=state.liveProgress.get(key);
+    if(!progress)return '';
+    const mainTokens=Number(progress.mainTokens)||0;
+    const subTokens=Number(progress.subagentTokens)||0;
+    const subCount=Number(progress.subagentCount)||0;
+    const tokens=Number(progress.tokens)||mainTokens+subTokens;
+    if(subTokens>0){
+      return `总计 ${fmtTokens(tokens)} tok（主模型 ${fmtTokens(mainTokens)} + ${subCount>0?subCount+' 个子代理 ':'子代理 '}${fmtTokens(subTokens)}）`;
+    }
+    return tokens>0?`≈ ${fmtTokens(tokens)} tok`:'';
+  }
+  // 运行中第 2 行内联 Token 摘要内容：紧凑总量（≈ 57.0k）并在有子代理时附轻量子标，均为 0 时返回空串隐藏。
+  function renderLiveTokenRowHtml(key) {
+    const progress=state.liveProgress.get(key);
+    if(!progress)return '';
+    const mainTokens=Number(progress.mainTokens)||0;
+    const subTokens=Number(progress.subagentTokens)||0;
+    const tokens=Number(progress.tokens)||mainTokens+subTokens;
+    if(tokens<=0 && subTokens<=0)return '';
+    const total=tokens>0?tokens:subTokens;
+    return `≈ ${fmtTokens(total)}${subTokens>0?'<i class="row-tok-sub-tag">子</i>':''}`;
+  }
+  // 历史会话第 2 行内联 Token 摘要的完整悬停说明：保留主/子完整拆分。
+  function formatInlineTokenTitle(mainTokens,subTokens,subCount=0) {
+    const total=mainTokens+subTokens;
+    if(subTokens>0){
+      return `总计 ${fmtTokens(total)} tok（主模型 ${fmtTokens(mainTokens)} + ${subCount>0?subCount+' 个子代理 ':'子代理 '}${fmtTokens(subTokens)}）`;
+    }
+    return `总计 ${fmtTokens(total)} tok（主模型 ${fmtTokens(mainTokens)}）`;
+  }
+  // 运行 Token 内联节点原位刷新：仅在内容、标题或隐藏态真正变化时写入 DOM，避免心跳触发无效重排。
+  function syncLiveTokenRow(el,key) {
+    if(!el)return;
+    const html=renderLiveTokenRowHtml(key);
+    const title=formatLiveTokenTitle(key);
+    if(el.innerHTML!==html)el.innerHTML=html;
+    if(typeof el.getAttribute==='function'&&el.getAttribute('title')!==title)el.setAttribute?.('title',title);
+    const hasSub=(Number(state.liveProgress.get(key)?.subagentTokens)||0)>0;
+    if(el.classList?.toggle)el.classList.toggle('has-sub',hasSub);
+    const hidden=!html;
+    if(Boolean(el.hidden)!==hidden)el.hidden=hidden;
   }
   // 运行中计时文案的宽度只增不减：秒数在一位与两位之间来回切换时，胶囊和同一行的相邻元素不再左右挪动。
   // 侧栏行会整段重渲染，所以锁定宽度按键记在模块内，由 rowSub 写回；本轮结束后释放。
@@ -5093,6 +5273,9 @@
     else clock.textContent=runText(clock.dataset.runClock,Number(clock.dataset.start),{omitPhase:clock.dataset.omitPhase==='1'});
     const title=runTitle(clock.dataset.runClock,Number(clock.dataset.start),clock.dataset.phaseLabel||undefined);
     if(clock.getAttribute?.('title')!==title)clock.setAttribute?.('title',title);
+    // 同步刷新同一侧栏行内的独立 Token 行，让主/子微胶囊数字随心跳实时增长。
+    const tokenRow=clock.closest?.('.thread-row')?.querySelector?.('[data-run-token-row]');
+    if(tokenRow)syncLiveTokenRow(tokenRow,clock.dataset.runClock);
   }
   // 侧栏时间就地刷新：无变化的行不重建 DOM，空闲时只在次日零点后补刷一次。
   let sidebarTimeTimer=null;
@@ -5533,7 +5716,28 @@
     const retainedStatus = (!item.running && !unread && isUnsuccessful(item)) || (runningOnly && runningViewOrder.get(key) === false && isUnsuccessful(item))
       ? `<span class="err-unread-pill">${item.last_status === 'cancelled' ? '已取消' : (item.last_status === 'error' || item.last_status === 'failed') ? '执行异常' : '已中断'}${duration}</span>` : '';
     const label=awaiting?awaitingPill+(item.running?pill:''):finished?`<span class="${unread?'done-unread-pill':'row-finished'}">完成 ${fmtFullTime(item.last_done_at).slice(11,16)}${duration}</span>`:pill||retainedStatus||(!item.running?duration.slice(3):'');
-    return `<div class="thread-row-sub mono">${pc?'':rowTime(item)}${imSource}${snoozePillHtml(item)}${label}${wrSidebarBadgeHtml(item)}${!item.running&&item.total_tokens?`<span>${fmtTokens(item.total_tokens)}</span>`:''}</div>`;
+    const mainTokens=Number(item.main_tokens??item.total_tokens)||0;
+    const subTokens=Number(item.subagent_tokens)||0;
+    const subCount=Number(item.subagent_count)||0;
+    // 第 2 行末尾极紧凑内联 Token 摘要：历史会话展示总量+含子轻标；运行中挂心跳原位刷新节点，零消耗时隐藏。
+    let tokenHtml='';
+    if(item.running){
+      const liveInner=renderLiveTokenRowHtml(key);
+      const liveTitle=formatLiveTokenTitle(key);
+      const liveHasSub=(Number(state.liveProgress.get(key)?.subagentTokens)||0)>0;
+      tokenHtml=`<span class="row-tok-inline${liveHasSub?' has-sub':''}" data-run-token-inline data-run-token-row="${escapeHtml(key)}" title="${escapeHtml(liveTitle)}"${liveInner?'':' hidden'}>${liveInner}</span>`;
+    }else{
+      const total=mainTokens+subTokens;
+      if(total>0){
+        const hasSub=subTokens>0;
+        tokenHtml=`<span class="row-tok-inline${hasSub?' has-sub':''}" title="${escapeHtml(formatInlineTokenTitle(mainTokens,subTokens,subCount))}">${fmtTokens(total)}${hasSub?'<i class="row-tok-sub-tag">子</i>':''}</span>`;
+      }
+    }
+    return `<div class="thread-row-sub mono">${pc?'':rowTime(item)}${imSource}${snoozePillHtml(item)}${label}${wrSidebarBadgeHtml(item)}${tokenHtml}</div>`;
+  }
+  // 侧栏已彻底回归紧凑 2 行：不再渲染独立第 3 行 Token 行，Token 摘要统一并入 rowSub 第 2 行末尾。
+  function rowTokensHtml(item,pc=false){
+    return '';
   }
   function normFolderKey(key) {
     const path = String(key || '').trim();
@@ -5803,7 +6007,7 @@
     const subFlags = rowSubBadgeFlags(subHtml);
     return `<div class="thread-row is-pc-row ${active} ${extraClass} ${runningRow} ${subFlags.live ? 'has-live-badge' : ''} ${subFlags.subBadge ? 'has-sub-badge' : ''}" data-pcsid="${escapeHtml(s.id)}" role="button" tabindex="0" ${active ? 'aria-current="true"' : ''} title="${escapeHtml(s.workspace_dir || title)}">
       <div class="pc-row-top"><span class="pc-row-ic">${renderEngineIconStack(s)}</span>${rowState(s,true)}<span class="thread-row-title">${escapeHtml(title)}</span>${rowTime(s,true)}</div>
-      ${subHtml}<div class="pc-row-sub" hidden><span class="pc-row-ws mono">${escapeHtml(showWs ? wsShort : cleanEngineTitle(s.engine))}</span><span class="mono">${Number(s.message_count || 0)} 条</span></div>
+      ${subHtml}${rowTokensHtml(s, true)}<div class="pc-row-sub" hidden><span class="pc-row-ws mono">${escapeHtml(showWs ? wsShort : cleanEngineTitle(s.engine))}</span><span class="mono">${Number(s.message_count || 0)} 条</span></div>
     </div>`;
   }
   function statusSidebarHtml(items, pc, children, collapsedSet, row) {
@@ -5942,12 +6146,13 @@
       // 做法A：运行中行加 is-running-row，行首主位让给高对比转圈（引擎图标退居副行微标）；排队等锁的不算。
       const runningRow = isThreadRunning(t,false) && !t.waiting_lock ? 'is-running-row' : '';
       const subHtml = rowSub(t);
+      const tokensHtml = rowTokensHtml(t);
       const subFlags = rowSubBadgeFlags(subHtml);
       return `
         <div class="thread-row ${active} ${extraClass} ${side?.thread.id===t.id?'branch-current':''} ${(t.awaiting_input||t.pending_question)?'is-awaiting-row':''} ${snoozed?'is-snoozed-row':''} ${runningRow} ${subFlags.live ? 'has-live-badge' : ''} ${subFlags.subBadge ? 'has-sub-badge' : ''}" style="margin-inline-start:${Math.min(depth,4)*10}px" data-tid="${escapeHtml(t.id)}" role="button" tabindex="0" ${active ? 'aria-current="true"' : ''} title="${title}">
           <div class="thread-row-top"><span class="pc-row-ic">${renderEngineIconStack(t)}</span>${rowState(t)}${inboxSideBadge(t)}<span class="thread-row-title">${prefix}<span data-thread-title-text>${title}</span></span>${t.queued_count > 0 ? `<span class="queue-badge">⏳${Number(t.queued_count)}</span>` : ''}<span class="thread-actions">
           <button type="button" class="thread-del history-more" data-history-menu="${escapeHtml(t.id)}" aria-label="对话操作" title="对话操作">⋯</button><button type="button" class="thread-del" data-archive-tid="${escapeHtml(t.id)}" aria-label="${archiveLabel}" title="${archiveLabel}">${ICONS.archive}</button><button class="thread-del" data-pin="${escapeHtml(t.id)}" title="${t.pinned?'取消置顶':'置顶'}">${ICONS.pin}</button><button type="button" class="thread-del ${manual?'is-manual-confirm':''}" data-manual-confirm="${escapeHtml(t.id)}" aria-label="${manual?'取消待确认':'设为待确认'}" title="${manual?'取消待确认':'设为待确认'}">${ICONS.flag}</button><button class="thread-del" data-name="${escapeHtml(t.id)}" title="重命名">${ICONS.edit}</button>
-          <button type="button" class="thread-del" data-del-tid="${escapeHtml(t.id)}" title="删除">${ICONS.trash}</button></span></div>${dir ? `<span class="thread-repo-context" title="${escapeHtml(t.workspace_dir)}">${escapeHtml(dir)}</span>` : ''}${subHtml}
+          <button type="button" class="thread-del" data-del-tid="${escapeHtml(t.id)}" title="删除">${ICONS.trash}</button></span></div>${dir ? `<span class="thread-repo-context" title="${escapeHtml(t.workspace_dir)}">${escapeHtml(dir)}</span>` : ''}${subHtml}${tokensHtml}
         </div>
       `;
     };
@@ -6136,8 +6341,8 @@
 
   // ==================== 三端顶栏「更多」控制器 ====================
   // 三端统一由本控制器显示 #topMoreBtn（app.css 的桌面隐藏规则在运行时覆盖）。
-  // 仅手机端这 4 枚按钮常驻；其他端以真实 CSS 可见性为准，已直出的入口绝不重复收录。
-  const MORE_WHITELIST = new Set(['topInboxBtn', 'topRefreshBtn', 'newChatTopBtn', 'toggleDrawerBtn', 'topMoreBtn']);
+  // 手机端顶栏仅保留「新建对话」与「更多」两枚图标，其余入口收进「更多」抽屉。
+  const MORE_WHITELIST = new Set(['newChatTopBtn', 'topMoreBtn']);
   // 已知入口的分组、顺序、图标和文案；未知动态按钮统一进入「系统与外观」。
   const MORE_ITEM_META = [
     { id: 'newChatTopBtn', icon: 'plus', label: '新建对话', desc: '开启新的会话', group: 'session' },
@@ -6150,6 +6355,7 @@
     { id: 'coworkChipBtn', icon: 'sparkles', label: '技能 / 协作', desc: '助手预设与 Skills', group: 'resource' },
     { id: 'topUsageBtn', icon: 'chart', label: '用量统计', desc: '额度与统计', group: 'resource' },
     { id: 'topPtyBtn', icon: 'terminal', label: '网页终端', desc: '原生 PTY 终端', group: 'resource' },
+    { id: 'topExitBtn', icon: 'swap', label: 'AI 出口', desc: '当前生效出口', group: 'resource', external: true },
     { id: 'topPcCombo', icon: 'monitor', label: '本机状态与同步卡', desc: '本机会话同步', group: 'resource' },
     { id: 'topPcModeBtn', icon: 'monitor', label: '本机状态', desc: '本机会话同步状态', group: 'resource' },
     { id: 'topPcPullBtn', icon: 'download', label: '拉取本机', desc: '同步本机会话', group: 'resource' },
@@ -6164,7 +6370,7 @@
     { id: 'resource', label: '模型与资源' },
     { id: 'system', label: '系统与外观' }
   ];
-  const MORE_SHEET_REUSE_IDS = new Set(['topUsageBtn', 'topPcModeBtn']);
+  const MORE_SHEET_REUSE_IDS = new Set(['topUsageBtn', 'topPcModeBtn', 'topExitBtn']);
   // 无 id 的未来动态按钮也分配稳定代理键，保证零入口丢失。
   const MORE_ANON_SOURCES = new WeakMap();
   let moreAnonSeq = 0;
@@ -6187,7 +6393,18 @@
 .top-more-group{display:flex;flex-direction:column;gap:8px;min-width:0}
 .top-more-group-title{margin:0;padding:0 2px;color:var(--ink-3);font-size:11px;font-weight:600;letter-spacing:.06em;line-height:1.5}
 .top-more-empty{padding:18px 10px;color:var(--ink-3);font-size:13px;text-align:center}
+.top-more-item-tag{flex:none;padding:1px 6px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-size:10px;font-style:normal;font-weight:600;line-height:1.5;white-space:nowrap}
 @media(max-width:640px){#sheetPanel:has(.top-more-sheet){width:calc(100vw - 16px)!important;max-width:calc(100vw - 16px)!important;max-height:calc(100dvh - 12px)!important}}
+/* 手机端仅放行「新建对话」与「更多」，其余顶栏图标全部收进更多抽屉；桌面/平板不受影响。 */
+@media(max-width:640px){.floating-header .fh-right > :not(#newChatTopBtn):not(#topMoreBtn){display:none!important}}
+/* 手机端极简模型入口：顶栏左侧紧凑胶囊，平板/桌面隐藏。 */
+.mobile-top-model-btn{display:none}
+@media(max-width:640px){
+.mobile-top-model-btn{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:38vw;height:30px;padding:0 7px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink);font-size:11.5px;font-weight:500;line-height:1;white-space:nowrap;overflow:hidden;flex:0 1 auto}
+.mobile-top-model-btn #mobileTopModelLabel{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mobile-top-model-btn .chevron{width:11px;height:11px;flex:none;opacity:.65}
+.mobile-top-model-btn .provider-dot{width:14px;height:14px;flex:none}
+}
 `;
       (document.head || document.documentElement).appendChild(style);
     }
@@ -6245,6 +6462,29 @@
     return { count, attention };
   }
 
+  // 手机/平板或出口胶囊被收起时，在「更多」抽屉收录 AI 出口入口。
+  function shouldCollectTopExitEntry() {
+    const width = (typeof window !== 'undefined' && window.innerWidth) || document.documentElement?.clientWidth || 1280;
+    if (width <= 1120) return true;
+    const exitBtn = $('exitChipBtn');
+    return !exitBtn || isMoreEntryHidden(exitBtn);
+  }
+
+  // 动态生成 AI 出口抽屉条目：展示当前生效短名，并把接管态写进副文案与徽章。
+  function buildTopExitMoreEntry(base) {
+    const info = typeof resolveEffectiveExitInfo === 'function' ? resolveEffectiveExitInfo() : null;
+    const lock = typeof exitEffectiveLockState === 'function'
+      ? exitEffectiveLockState(info)
+      : { locked: Boolean(info?.locked), lockHint: info?.lockHint || '' };
+    const effExit = info?.exit || (state.exits || []).find(item => item?.id === info?.id) || null;
+    const shortName = info?.shortName || info?.short_name
+      || (effExit && typeof exitDisplayShortName === 'function' ? exitDisplayShortName(effExit) : effExit?.short_name)
+      || info?.id || '智能分流';
+    const reason = String(info?.reason || '').trim();
+    const desc = lock.locked ? shortName : (reason ? `${shortName} · ${reason}` : shortName);
+    return { ...base, desc, tag: lock.locked ? '已接管' : '', locked: lock.locked, lockHint: lock.lockHint || '' };
+  }
+
   // 自动收集当前视口隐藏入口：预设按钮 + 所有动态按钮；顶栏可见项不重复收录。
   function collectMoreEntries() {
     const dock = document.querySelector('.floating-header .fh-right');
@@ -6253,6 +6493,10 @@
     const add = (meta, btn) => entries.push({ ...meta, btn });
     if (dock) {
       for (const meta of MORE_ITEM_META) {
+        if (meta.id === 'topExitBtn') {
+          if (shouldCollectTopExitEntry()) add(buildTopExitMoreEntry(meta), null);
+          continue;
+        }
         if (meta.external) { add(meta, null); continue; }
         const btn = meta.selector ? dock.querySelector(meta.selector) : dock.querySelector('#' + meta.id);
         const combo = $('topPcCombo');
@@ -6279,7 +6523,10 @@
       }
     } else {
       // 顶栏缺失时至少保留原有副屏监工入口。
-      for (const meta of MORE_ITEM_META) if (meta.external) add(meta, null);
+      for (const meta of MORE_ITEM_META) if (meta.external) {
+        if (meta.id === 'topExitBtn') { if (shouldCollectTopExitEntry()) add(buildTopExitMoreEntry(meta), null); }
+        else add(meta, null);
+      }
     }
     return entries;
   }
@@ -6359,10 +6606,11 @@
     const active = btn?.classList.contains('is-active') ? ' is-active' : '';
     const info = readMoreBadge(btn);
     const badge = '<b class="top-more-item-badge' + (info.attention ? ' has-attention' : '') + '" data-more-badge="' + escapeHtml(id) + '" data-dot="' + (info.count > 0 ? '0' : '1') + '"' + (info.attention ? '' : ' hidden') + '>' + (info.count > 0 ? info.count : '•') + '</b>';
+    const tag = entry.tag ? '<em class="top-more-item-tag">' + escapeHtml(entry.tag) + '</em>' : '';
     return '<button type="button" class="top-more-item' + active + '" data-more-proxy="' + escapeHtml(id) + '">'
       + '<span class="top-more-item-ic" aria-hidden="true">' + svg + '</span>'
       + '<span class="top-more-item-txt"><b>' + escapeHtml(entry.label) + '</b><small>' + escapeHtml(entry.desc) + '</small></span>'
-      + badge + '</button>';
+      + tag + badge + '</button>';
   }
 
   function moreSheetSignature(html) {
@@ -6420,6 +6668,12 @@
       closeSheet();
       syncTopMoreExpanded();
       window.open('/monitor', '_blank', 'noopener');
+      return;
+    }
+    if (id === 'topExitBtn') {
+      // 复用宿主 openSheet 原子替换内容，直接打开出口线路抽屉，不先关闭当前抽屉避免闪烁。
+      if (typeof openExitSheet === 'function') openExitSheet(false);
+      syncTopMoreExpanded();
       return;
     }
     const target = moreSourceById(id);
@@ -6532,4 +6786,20 @@
   // 侧栏批复流统一出口：供其他模块、命令面板与单测调用。
   if (typeof window !== 'undefined') {
     window.TailAISidebarTriage = { isThreadSnoozed, snoozeThread, getNextPendingTriageThread, jumpToNextPendingTriage, renderEngineIconStack };
+  }
+  // 流式顶栏原位刷新兼容：双色胶囊场景按内部 HTML 同步，避免 textContent 赋值冲掉徽章结构。
+  if (typeof updateStreamingHeadTelemetry === 'function' && !updateStreamingHeadTelemetry.__tokBadgeSafe) {
+    const originalUpdateStreamingHeadTelemetry = updateStreamingHeadTelemetry;
+    updateStreamingHeadTelemetry = function(node, msg, view) {
+      originalUpdateStreamingHeadTelemetry(node, msg, view);
+      const tel = node?.querySelector?.('.asst-head .asst-telemetry');
+      const item = tel?.querySelector?.('[data-tel-key="usage-token"].msg-tok-combined');
+      if (!item) return;
+      const sm = ensureStageMetrics(msg);
+      const usage = computeTurnCombinedUsage(msg, sm);
+      if (!(usage.hasSubUsage && usage.subTokens > 0)) return;
+      const html = renderMainSubBadgesHtml(usage.mainTokens, usage.subTokens);
+      if (item.innerHTML !== html) item.innerHTML = html;
+    };
+    updateStreamingHeadTelemetry.__tokBadgeSafe = true;
   }

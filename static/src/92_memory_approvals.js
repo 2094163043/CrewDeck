@@ -828,7 +828,7 @@
     if (!box) return;
     if (!state.memFormOpen) { box.innerHTML = ''; return; }
     box.innerHTML = '<form class="tma-form" data-tma-form="new">'
-      + '<input name="title" placeholder="标题（例如：偏好用中文回复）">'
+      + '<input name="title" placeholder="输入记忆标题">'
       + '<textarea name="content" placeholder="内容（将跨会话注入上下文）"></textarea>'
       + '<div class="tma-form-row">'
       + '<select name="scope">' + SCOPES.filter(([k]) => k !== 'all')

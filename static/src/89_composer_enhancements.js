@@ -79,6 +79,8 @@
       '.tailai-stash-icon-btn svg{display:block}',
       '.tailai-stash-badge{position:absolute;top:1px;right:0;min-width:14px;height:14px;padding:0 3px;border-radius:7px;background:var(--accent,#4c7dff);color:#fff;font-size:10px;font-weight:600;line-height:14px;text-align:center;pointer-events:none}',
       '.tailai-stash-badge[hidden]{display:none}',
+      // 手机端单行输入框不展示内联暂存微图标簇，改由底部「+」抽屉提供暂存/恢复入口，避免挤占输入宽度。
+      '@media (max-width:640px){.tailai-stash-bar.is-inline-icons,#composerStashBar{display:none!important}}',
       '#' + TOAST_ID + '{position:fixed;left:50%;bottom:30px;z-index:99999;background:var(--ink,#2c333d);color:var(--bg,#fff);padding:7px 16px;border-radius:18px;font-size:12px;opacity:0;pointer-events:none;transform:translate(-50%,10px);transition:opacity .22s ease,transform .22s ease}',
       '#' + TOAST_ID + '.tailai-toast-show{opacity:1;transform:translate(-50%,0)}',
       // 无障碍：偏好减少动效时关闭全部过渡

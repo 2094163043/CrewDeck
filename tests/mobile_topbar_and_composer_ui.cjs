@@ -22,13 +22,14 @@ const chromium = process.env.CHROMIUM_BIN
 
 // 与 scripts/build_app_js.mjs 完全一致的模块清单与拼接顺序。
 const modules = [
-  '00_state_markdown', '10_shell_threads', '20_messages_modes', '30_usage_analytics',
+  '00_state_markdown', '10_shell_threads', '15_pc_local_files', '20_messages_modes', '21_thinking_view', '30_usage_analytics',
   '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',
   '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge',
   '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board',
-  '87_plugins_center', '88_motion_craft', '89_composer_enhancements', '89_extensions_hub',
-  '89_interactive_questions', '90_events_init', '91_wait_relay', '92_memory_approvals',
-  '93_spaces_workspace', '94_events_connectors',
+  '87_plugins_center', '88_motion_craft', '89_composer_enhancements', '89_composer_quota',
+  '89_extensions_hub', '89_interactive_questions', '90_events_init', '91_wait_relay',
+  '92_memory_approvals', '93_spaces_workspace', '94_events_connectors',
+  '95_branch_view', '96_jump_probe', '97_browser_preview_panel',
 ];
 const runtime = "(() => {\n'use strict';\n" + modules.map(name => {
   const source = fs.readFileSync(path.join(staticDir, 'src', name + '.js'), 'utf8');
@@ -152,19 +153,39 @@ const HEADER_GEO = `(() => {
     inboxBg: getComputedStyle(document.getElementById('topInboxBtn')).backgroundColor};
 })()`;
 
-// 运行态输入区指标：底栏高度、芯片高度/宽度、输入卡片总高、横向溢出。
+// 运行态输入区指标：顶部状态细条、三枚芯片单行、输入行 [+][input][send]、溢出。
 const COMPOSER_METRICS = `(() => {
   const bar = document.querySelector('.composer-bar');
   const island = document.querySelector('.composer-island');
+  const pills = document.querySelector('.composer-pills');
   const speed = document.getElementById('speedChip');
   const ctx = document.getElementById('contextChipBtn');
-  const s = speed.getBoundingClientRect(), c = ctx.getBoundingClientRect();
+  const quota = document.getElementById('quotaChipBtn');
+  const s = speed.getBoundingClientRect(), c = ctx.getBoundingClientRect(), q = quota.getBoundingClientRect();
+  const pr = pills.getBoundingClientRect();
+  const chipInfo = el => {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    return {visible: el.getClientRects().length > 0, hidden: el.hidden, x: r.x, y: r.y, w: r.width, h: r.height,
+      cy: r.y + r.height / 2, whiteSpace: getComputedStyle(el).whiteSpace,
+      hit: !!(hit && (hit === el || el.contains(hit)))};
+  };
+  const row = [document.getElementById('mobileComposerPlusBtn'), document.getElementById('promptInput'), document.getElementById('sendBtn')].map(el => {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    return {id: el.id, x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width / 2, cy: r.y + r.height / 2,
+      visible: el.getClientRects().length > 0, hit: !!(hit && (hit === el || el.contains(hit)))};
+  });
   return {barH: bar.getBoundingClientRect().height, islandH: island.getBoundingClientRect().height,
-    speedH: s.height, speedW: s.width, ctxH: c.height, ctxW: c.width,
+    speedH: s.height, speedW: s.width, ctxH: c.height, ctxW: c.width, quotaH: q.height, quotaW: q.width,
+    pillsH: pr.height, pillsW: pr.width, pillsLeft: pr.left, pillsRight: pr.right, pillsTop: pr.top, pillsBottom: pr.bottom,
+    pillsDisplay: getComputedStyle(pills).display, pillsRects: pills.getClientRects().length,
+    pillsScrollW: pills.scrollWidth, pillsClientW: pills.clientWidth,
+    ctx: chipInfo(ctx), quota: chipInfo(quota), speed: chipInfo(speed), row,
     overflow: document.documentElement.scrollWidth - innerWidth};
 })()`;
 
-// 运行态 DOM 播种：非空会话 + 上下文/速度芯片 + 停止按钮。
+// 运行态 DOM 播种：非空会话 + 上下文/配额/速度芯片 + 停止按钮。
 const SEED_RUNNING = `(() => {
   document.getElementById('mainStage').classList.remove('is-empty');
   const hint = document.getElementById('turnHint');
@@ -173,6 +194,9 @@ const SEED_RUNNING = `(() => {
   document.getElementById('modeChipText').textContent = 'WorkBuddy · 小号';
   document.getElementById('contextChipBtn').hidden = false;
   document.getElementById('contextChipText').textContent = '128k / 1M (13%)';
+  const quota = document.getElementById('quotaChipBtn');
+  quota.hidden = false;
+  document.getElementById('quotaChipText').textContent = '余78%';
   const speed = document.getElementById('speedChip');
   speed.hidden = false;
   speed.querySelector('span').textContent = '首字 14.8 秒 · ≈1.8 tok/s · 工具 21 次';
@@ -279,8 +303,8 @@ async function main() {
         const geo = await evaluate(HEADER_GEO);
 
         if (vp.phone) {
-          // a) 白名单恒定 4 按钮（顶栏精简后手机端保留待办/新建/概览/更多）、零重叠、单行、零溢出。
-          assert.deepEqual([...geo.ids].sort(), ['newChatTopBtn', 'toggleDrawerBtn', 'topInboxBtn', 'topMoreBtn'],
+          // a) 新四端手机顶栏极简：右侧仅保留「新建对话」与「更多」两枚图标，其余入口全部收进更多抽屉。
+          assert.deepEqual([...geo.ids].sort(), ['newChatTopBtn', 'topMoreBtn'],
             vp.label + ' 顶栏可见按钮异常：' + geo.ids.join(','));
           assert.deepEqual(geo.overlap, [], vp.label + ' 顶栏按钮重叠：' + JSON.stringify(geo.overlap));
           assert.ok(geo.singleRow, vp.label + ' 顶栏按钮未单行排列');
@@ -298,15 +322,43 @@ async function main() {
             assert.equal(badge, '2');
           }
 
-          // ===== g) 输入框底栏反大空白铁血断言（运行态） =====
+          // ===== g) 手机输入框：空态零占位 + 数据态 26px 状态细条 + 单行输入 =====
+          // 空会话三项指标均无数据：显式保持三枚胶囊 hidden，校验状态细条彻底零占位。
+          await evaluate(`(() => { for (const id of ['contextChipBtn', 'quotaChipBtn', 'speedChip']) document.getElementById(id).hidden = true; return true; })()`);
+          await pause(30);
+          const emptyMetrics = await evaluate(COMPOSER_METRICS);
+          assert.equal(emptyMetrics.pillsDisplay, 'none', vp.label + ' 空态状态细条应隐藏（零占位） chips=' + JSON.stringify({ctx: emptyMetrics.ctx, quota: emptyMetrics.quota, speed: emptyMetrics.speed}));
+          assert.equal(emptyMetrics.pillsRects, 0, vp.label + ' 空态状态细条不应有可见矩形');
+          assert.equal(emptyMetrics.pillsH, 0, vp.label + ' 空态状态细条高度应为 0');
+          assert.ok(emptyMetrics.islandH <= 54, vp.label + ' 空态输入胶囊高度异常：' + emptyMetrics.islandH);
+          assert.ok(emptyMetrics.overflow <= 1, vp.label + ' 空态横向溢出 ' + emptyMetrics.overflow);
           await evaluate(SEED_RUNNING);
           await pause(120);
           metrics.composer = await evaluate(COMPOSER_METRICS);
-          assert.ok(metrics.composer.barH <= 64, vp.label + ' .composer-bar 高度超标：' + metrics.composer.barH);
-          assert.ok(metrics.composer.islandH <= 165, vp.label + ' .composer-island 高度超标：' + metrics.composer.islandH);
-          assert.ok(metrics.composer.speedH <= 40 && metrics.composer.speedW >= 40, vp.label + ' #speedChip 尺寸异常：' + metrics.composer.speedW + 'x' + metrics.composer.speedH);
-          assert.ok(metrics.composer.ctxH <= 40 && metrics.composer.ctxW >= 36, vp.label + ' #contextChipBtn 尺寸异常：' + metrics.composer.ctxW + 'x' + metrics.composer.ctxH);
-          assert.ok(metrics.composer.overflow <= 1, vp.label + ' 运行态横向溢出 ' + metrics.composer.overflow);
+          const promptFont = await evaluate("parseFloat(getComputedStyle(document.querySelector('#promptInput')).fontSize)");
+          assert.ok(promptFont >= 16, vp.label + ' 手机输入框字号不足 16px：' + promptFont);
+          const mc = metrics.composer;
+          assert.ok(mc.islandH <= 84, vp.label + ' 手机单行输入胶囊高度超标：' + mc.islandH);
+          assert.equal(mc.pillsDisplay, 'flex', vp.label + ' 状态细条未显示');
+          assert.ok(mc.pillsRects > 0 && mc.pillsW > 0, vp.label + ' 状态细条无可见矩形');
+          assert.ok(Math.abs(mc.pillsH - 26) <= 1.5, vp.label + ' 状态细条高度应约 26px，实际 ' + mc.pillsH);
+          assert.ok(mc.pillsScrollW <= mc.pillsClientW + 1, vp.label + ' 状态细条横向溢出 ' + mc.pillsScrollW + '>' + mc.pillsClientW);
+          const chips = [mc.ctx, mc.quota, mc.speed];
+          for (const [idx, chip] of chips.entries()) {
+            assert.ok(chip.visible && !chip.hidden, vp.label + ' 状态细条芯片不可见：' + idx);
+            assert.ok(chip.h > 0 && chip.h <= 26.5, vp.label + ' 状态细条芯片高度异常：' + idx + ' ' + chip.h);
+            assert.equal(chip.whiteSpace, 'nowrap', vp.label + ' 状态细条芯片换行：' + idx);
+            assert.ok(chip.hit, vp.label + ' 状态细条芯片不可点击：' + idx);
+            assert.ok(chip.x >= mc.pillsLeft - 0.5 && chip.x + chip.w <= mc.pillsRight + 0.5, vp.label + ' 状态细条芯片越界：' + idx);
+          }
+          assert.ok(Math.max(...chips.map(c => c.cy)) - Math.min(...chips.map(c => c.cy)) < 2, vp.label + ' 状态细条芯片未单行排列');
+          const [plusRow, inputRow, sendRow] = mc.row;
+          assert.ok(plusRow.visible && inputRow.visible && sendRow.visible, vp.label + ' 输入行按钮不完整：' + JSON.stringify(mc.row.map(r => [r.id, r.visible])));
+          assert.ok(plusRow.cx < inputRow.cx && inputRow.cx < sendRow.cx, vp.label + ' 输入行顺序异常');
+          assert.ok(Math.max(plusRow.cy, inputRow.cy, sendRow.cy) - Math.min(plusRow.cy, inputRow.cy, sendRow.cy) < 3, vp.label + ' 输入行未单行排列');
+          assert.ok(plusRow.hit && inputRow.hit && sendRow.hit, vp.label + ' 输入行关键控件被遮挡');
+          assert.ok(Math.min(plusRow.y, inputRow.y, sendRow.y) >= mc.pillsBottom - 1, vp.label + ' 输入行未位于状态细条下方');
+          assert.ok(mc.overflow <= 1, vp.label + ' 运行态横向溢出 ' + mc.overflow);
           if (vp.shots?.[0]) {
             // 把芯片行滚到最右，让 #speedChip 单行横排完整入镜（目视核验反竖折修复效果）。
             await evaluate(`(() => { const p = document.querySelector('.composer-pills'); p.scrollLeft = p.scrollWidth; return p.scrollLeft >= 0; })()`);
@@ -329,7 +381,7 @@ async function main() {
           })()`);
           assert.equal(sheet.title, '更多功能', vp.label + ' 抽屉标题异常：' + sheet.title);
           // 副屏监工入口由「更多」抽屉承载；顶栏精简后隐藏入口按实际宫格顺序收录。
-          assert.deepEqual(sheet.items, ['topMultiChatBtn', 'spwsTopBtn', 'tmaApprovalsBtn', 'tmaMemoryBtn', 'topRefreshBtn', 'coworkChipBtn', 'topUsageBtn', 'topPtyBtn', 'piDockPinBtn', 'topMonitorBtn'],
+          assert.deepEqual(sheet.items, ['topMultiChatBtn', 'spwsTopBtn', 'tmaApprovalsBtn', 'tmaMemoryBtn', 'topRefreshBtn', 'topInboxBtn', 'coworkChipBtn', 'topUsageBtn', 'topPtyBtn', 'topExitBtn', 'piDockPinBtn', 'toggleDrawerBtn', 'topMonitorBtn'],
             vp.label + ' 抽屉宫格异常：' + sheet.items.join(','));
           assert.equal(sheet.pcShown, true, vp.label + ' 本机同步卡片应始终在「更多」抽屉展示');
           assert.equal(sheet.pcBtns, true, vp.label + ' 本机同步卡片按钮缺失');
@@ -393,12 +445,14 @@ async function main() {
           assert.ok(metrics.composer.islandH <= 170, vp.label + ' .composer-island 高度超标：' + metrics.composer.islandH);
           assert.ok(metrics.composer.speedH <= 40, vp.label + ' #speedChip 高度超标：' + metrics.composer.speedH);
           assert.ok(metrics.composer.ctxH <= 40, vp.label + ' #contextChipBtn 高度超标：' + metrics.composer.ctxH);
+          assert.ok(metrics.composer.quotaH <= 40, vp.label + ' #quotaChipBtn 高度超标：' + metrics.composer.quotaH);
           assert.ok(metrics.composer.overflow <= 1, vp.label + ' 运行态横向溢出 ' + metrics.composer.overflow);
           if (vp.desktop) await screenshot(vp.shots[0]);
         }
         assert.deepEqual(errors, [], vp.label + ' 控制台/页面错误：' + errors.join(' | '));
         console.log(`专项通过 ${vp.label}：顶栏[${geo.ids.join(',')}] wsBtn=${Math.round(geo.wsWidth)}px`
           + ` composer-bar=${metrics.composer.barH}px island=${metrics.composer.islandH}px`
+          + ` pills=${metrics.composer.pillsW}x${metrics.composer.pillsH}`
           + ` speedChip=${metrics.composer.speedW}x${metrics.composer.speedH} 0重叠0溢出0报错`);
       } finally { await call('Target.disposeBrowserContext', {browserContextId}); }
     }

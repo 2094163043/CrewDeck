@@ -121,9 +121,21 @@ function createFixture() {
       items: [
         { id: 'default', name: '默认账号' },
         { id: 'example', name: 'example · Key' },
+        // 固定出口账号：用于验证账号固定出口接管态的透明提示与防误切。
+        { id: 'fixed_l2', name: '固定 L2 · Key', fixed_exit_id: 'proxy_l2' },
       ],
     },
   };
+
+  // 6 条物理出口线路夹具：覆盖智能分流、新加坡直连、美国 L3/L2、静态家宽与日本优化。
+  const exits = [
+    { id: 'auto', name: '智能分流', short_name: '智能分流', description: '按模型自动分流：默认走甲骨文直出，仅 Claude 走家宽，OpenAI 官方 API 走 PROXY_LEGACY L2', probe: { ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 12 } },
+    { id: 'direct', name: '新加坡直连', short_name: '新加坡直连', mode: 'direct', probe: { ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 18 } },
+    { id: 'proxy_a', name: '美国 L3', short_name: '美国 L3', mode: 'socks5', probe: { ok: true, ip: '203.0.113.21', loc: 'US', latency_ms: 138 } },
+    { id: 'proxy_l2', name: '美国 L2', short_name: '美国 L2', mode: 'socks5', probe: { ok: true, ip: '203.0.113.22', loc: 'US', latency_ms: 152 } },
+    { id: 'nat_ai', name: '静态家宽', short_name: '静态家宽', mode: 'socks5', probe: { ok: true, ip: '203.0.113.23', loc: 'US', latency_ms: 166 } },
+    { id: 'jp_node', name: '日本优化', short_name: '日本优化', mode: 'socks5', probe: { ok: true, ip: '203.0.113.24', loc: 'JP', latency_ms: 64 } },
+  ];
 
   const uiPrefs = {
     selected_engine: 'agy',
@@ -160,7 +172,7 @@ function createFixture() {
     ],
     has_more_messages: false, oldest_message_id: 1, total_messages: 2, queued_prompts: [],
   };
-  return { engines, engineAccounts, uiPrefs, tid, thread, detail };
+  return { engines, engineAccounts, exits, uiPrefs, tid, thread, detail };
 }
 
 async function run() {
@@ -189,6 +201,9 @@ async function run() {
     const url = new URL(req.url, 'http://localhost');
     const json = (body) => res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
 
+    if (url.pathname === '/api/auth/status') {
+      return json({ unlocked: true, has_password: false, has_passcode: false, admin_node_bypass: false, username: '' });
+    }
     if (req.method === 'POST' && url.pathname === '/api/ui-prefs') {
       let raw = '';
       req.on('data', (chunk) => { raw += chunk; });
@@ -214,7 +229,7 @@ async function run() {
         ok: true, app_title: 'TailAI', auth_required: false, authenticated: true, tailnet_only: true,
         default_workspace: '/workspace/demo',
         workspaces: [{ name: '默认远程 Agent', path: '/workspace/demo' }],
-        exits: [{ id: 'auto', name: '智能分流', short_name: '智能分流', probe: { ok: true, ip: '192.0.2.1', loc: 'SG', latency_ms: 12 } }],
+        exits: stateRef.exits,
         engines: stateRef.engines,
         engine_accounts: stateRef.engineAccounts,
         custom_providers: [],
@@ -226,6 +241,14 @@ async function run() {
     if (url.pathname === '/api/inbox') return json({ ok: true, items: [], unread_count: 0 });
     if (url.pathname === '/api/dots/overview') return json({ ok: true, tasks: [], recent_runs: [] });
     if (url.pathname === '/api/usage') return json({ ok: true, quotas: [], analytics: { days: 7, totals: {}, daily: [], by_engine: [], by_model: [], recent_calls: [] } });
+    // 终端会话池桩：GET 返回空列表，POST 返回可用会话，支撑 375px 终端抽屉几何验收。
+    if (url.pathname === '/api/pty/sessions') {
+      if (req.method === 'GET') return json({ ok: true, sessions: [] });
+      if (req.method === 'POST') return json({
+        ok: true,
+        session: { session_id: 'pty-mobile-verify', title: '原生终端', cwd: '/workspace/demo', exit_id: 'direct', alive: true },
+      });
+    }
     if (url.pathname.startsWith('/api/')) return json({ ok: true });
     if (url.pathname === '/fixture-storage') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<!doctype html><title>fixture</title>');
     if (url.pathname === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(html);
@@ -292,21 +315,25 @@ async function run() {
     });
 
     const origin = `http://127.0.0.1:${server.address().port}`;
-    // 覆盖桌面浅深色、iPad 横屏与竖屏、手机常见屏与用户截图同款屏（360×660 空白页/对话页）、320×640 极窄屏、390×420 软键盘矮屏
+    // 覆盖桌面浅深色、iPad 横屏与竖屏、手机常见屏与用户截图同款屏（360×660 空白页/对话页）、
+    // 320×640 极窄屏、390×420 软键盘矮屏，以及 375/390/414/430px 四个手机专项视口。
     const viewports = [
       [1440, 900, 'light', 'blank'],
       [1440, 900, 'dark', 'thread'],
       [1180, 820, 'light', 'thread'],
       [820, 1180, 'light', 'blank'],
-      [390, 844, 'light', 'blank'],
+      [390, 844, 'light', 'blank', true],
       [390, 844, 'dark', 'thread'],
       [360, 660, 'light', 'blank'],
       [360, 660, 'light', 'thread'],
       [320, 640, 'light', 'blank'],
       [390, 420, 'light', 'thread'],
+      [375, 667, 'light', 'blank', true],
+      [414, 896, 'light', 'thread', true],
+      [430, 932, 'light', 'blank', true],
     ];
 
-    for (const [width, height, theme, kind] of viewports) {
+    for (const [width, height, theme, kind, mobileSuite] of viewports) {
       scenario = kind;
       stateRef = createFixture();
       const touch = width <= 860;
@@ -470,6 +497,331 @@ async function run() {
         assert.ok(extreme.listH >= 120, `[${label}] 10 引擎 + 展开手动输入极端场景列表仍须保底 >= 120px，实际：${extreme.listH}px`);
         if (width <= 640) assert.ok(extreme.customFont >= 16, `[${label}] 手动模型输入框字号须 >= 16px`);
         assert.equal(extreme.overflow, 0, `[${label}] 极端展开场景零横向溢出`);
+
+        // ==================== 手机专项：顶栏精简 / 多出口抽屉 / 双入口 / 固定接管 / 终端防裁切 ====================
+        if (mobileSuite) {
+          const mobileLabel = `[${label}] 手机专项`;
+          const expectedExitIds = ['auto', 'direct', 'proxy_a', 'proxy_l2', 'nat_ai', 'jp_node'];
+
+          // 既有流程结束时可能仍停留在极端展开的选模浮层，先关闭恢复默认空/非运行态。
+          if (await evaluate("!document.querySelector('#modelPopover').hidden")) {
+            await evaluate("document.querySelector('#modelChipBtn')?.click()");
+            await until(() => evaluate("document.querySelector('#modelPopover').hidden"), '关闭遗留选模浮层');
+          }
+          if (!(await evaluate("document.querySelector('#sheetOverlay').hidden"))) {
+            await evaluate("document.querySelector('#sheetCloseBtn')?.click()");
+            await until(() => evaluate("document.querySelector('#sheetOverlay').hidden"), '关闭遗留底部抽屉');
+          }
+
+          // a) 手机单行输入胶囊 + 顶栏精简。
+          await until(() => evaluate("(() => { const b = document.querySelector('#topMoreBtn'); return !!b && b.getClientRects().length > 0; })()"), '顶栏更多按钮挂载');
+          const mobileTopMetrics = await evaluate(`(() => {
+            const visible = (el) => {
+              if (!el) return false;
+              const style = getComputedStyle(el);
+              if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+              const rect = el.getBoundingClientRect();
+              return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0;
+            };
+            const rightButtons = [...document.querySelectorAll('.floating-header .fh-right button')]
+              .filter(visible)
+              .map((btn) => btn.id || btn.getAttribute('data-dock-pin-btn') || String(btn.className || ''));
+            const modelBtn = document.querySelector('#mobileTopModelBtn');
+            const modelRect = modelBtn ? modelBtn.getBoundingClientRect() : null;
+            const modelHit = modelBtn && modelRect
+              ? document.elementFromPoint(modelRect.left + modelRect.width / 2, modelRect.top + modelRect.height / 2)
+              : null;
+            const island = document.querySelector('.composer-island');
+            const islandRect = island ? island.getBoundingClientRect() : null;
+            const prompt = document.querySelector('#promptInput');
+            const plusBtn = document.querySelector('#mobileComposerPlusBtn');
+            const plusRect = plusBtn ? plusBtn.getBoundingClientRect() : null;
+            const plusHit = plusBtn && plusRect
+              ? document.elementFromPoint(plusRect.left + plusRect.width / 2, plusRect.top + plusRect.height / 2)
+              : null;
+            const header = document.querySelector('.floating-header');
+            return {
+              rightButtons,
+              modelVisible: Boolean(modelBtn && visible(modelBtn)),
+              modelHit: Boolean(modelHit && (modelHit === modelBtn || modelBtn.contains(modelHit))),
+              modelRectInView: Boolean(modelRect && modelRect.left >= -0.5 && modelRect.right <= window.innerWidth + 0.5),
+              docOverflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+              headerOverflow: header ? Math.max(0, header.scrollWidth - header.clientWidth) : 0,
+              islandHeight: islandRect ? islandRect.height : 999,
+              promptFont: prompt ? parseFloat(getComputedStyle(prompt).fontSize) : 0,
+              plusVisible: Boolean(plusBtn && visible(plusBtn)),
+              plusHit: Boolean(plusHit && (plusHit === plusBtn || plusBtn.contains(plusHit))),
+            };
+          })()`);
+          assert.deepEqual([...mobileTopMetrics.rightButtons].sort(), ['newChatTopBtn', 'topMoreBtn'], `${mobileLabel} 顶栏右侧可见按钮仅保留新建对话与更多`);
+          assert.equal(mobileTopMetrics.modelVisible, true, `${mobileLabel} 顶栏 #mobileTopModelBtn 必须可见`);
+          assert.equal(mobileTopMetrics.modelHit, true, `${mobileLabel} 顶栏 #mobileTopModelBtn 必须可点（elementFromPoint 命中）`);
+          assert.equal(mobileTopMetrics.modelRectInView, true, `${mobileLabel} 顶栏 #mobileTopModelBtn 超出视口`);
+          assert.equal(mobileTopMetrics.docOverflow, 0, `${mobileLabel} 页面存在横向溢出`);
+          assert.ok(mobileTopMetrics.headerOverflow <= 1, `${mobileLabel} 顶栏存在横向溢出：${mobileTopMetrics.headerOverflow}px`);
+          assert.ok(mobileTopMetrics.islandHeight <= 72, `${mobileLabel} 默认空/非运行态输入胶囊高度应 <= 72px，实际 ${mobileTopMetrics.islandHeight}px`);
+          assert.ok(mobileTopMetrics.promptFont >= 16, `${mobileLabel} #promptInput 字号须 >= 16px，实际 ${mobileTopMetrics.promptFont}px`);
+          assert.equal(mobileTopMetrics.plusVisible, true, `${mobileLabel} #mobileComposerPlusBtn 必须可见`);
+          assert.equal(mobileTopMetrics.plusHit, true, `${mobileLabel} #mobileComposerPlusBtn 必须可点（elementFromPoint 命中）`);
+
+          // b) 模型底部抽屉多出口零裁切 + 子代理去误挂。
+          await evaluate("document.querySelector('#mobileTopModelBtn').click()");
+          await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); return !!p && !p.hidden && p.classList.contains('is-mobile-sheet'); })()"), '手机模型底部抽屉打开');
+          const mobileSheetMetrics = await evaluate(`(() => {
+            const pop = document.querySelector('#modelPopover');
+            const egress = pop.querySelector('.mp-egress-section');
+            const body = pop.querySelector('.model-mode-body');
+            const footer = pop.querySelector('footer');
+            const list = pop.querySelector('.model-pop-list');
+            if (!egress || !body || !list) return { missing: true };
+            const er = egress.getBoundingClientRect();
+            const pr = pop.getBoundingClientRect();
+            const style = getComputedStyle(egress);
+            const prevScroll = list.scrollTop;
+            list.scrollTop = 80;
+            const scrolledList = list.scrollTop;
+            list.scrollTop = prevScroll;
+            return {
+              missing: false,
+              outsideBody: !body.contains(egress) && egress.closest('.model-mode-body') === null,
+              betweenBodyFooter: body.nextElementSibling === egress && (!footer || egress.nextElementSibling === footer),
+              parentIsPop: egress.parentElement === pop,
+              flexShrink: style.flexShrink,
+              display: style.display,
+              rect: { top: er.top, left: er.left, right: er.right, bottom: er.bottom, width: er.width, height: er.height },
+              inViewport: er.top >= -1 && er.left >= -1 && er.right <= window.innerWidth + 1 && er.bottom <= window.innerHeight + 1,
+              zeroClip: er.top >= pr.top - 1 && er.bottom <= pr.bottom + 1 && er.left >= pr.left - 1 && er.right <= pr.right + 1
+                && egress.scrollHeight <= egress.clientHeight + 1,
+              viewportHeight: window.innerHeight,
+              listHeight: list.clientHeight,
+              listScrollHeight: list.scrollHeight,
+              scrolledList,
+              pills: [...egress.querySelectorAll('[data-mp-egress-id]')].map((btn) => btn.dataset.mpEgressId),
+            };
+          })()`);
+          assert.equal(mobileSheetMetrics.missing, false, `${mobileLabel} 模型抽屉缺少出口区或模型列表`);
+          assert.equal(mobileSheetMetrics.outsideBody, true, `${mobileLabel} .mp-egress-section 必须挂载在 .model-mode-body 外部`);
+          assert.equal(mobileSheetMetrics.betweenBodyFooter, true, `${mobileLabel} .mp-egress-section 必须位于 .model-mode-body 与 footer 之间`);
+          assert.equal(mobileSheetMetrics.parentIsPop, true, `${mobileLabel} .mp-egress-section 必须直接挂载在 #modelPopover 下`);
+          assert.equal(mobileSheetMetrics.flexShrink, '0', `${mobileLabel} .mp-egress-section flex-shrink 必须为 0`);
+          assert.notEqual(mobileSheetMetrics.display, 'none', `${mobileLabel} .mp-egress-section 不得被隐藏`);
+          assert.equal(mobileSheetMetrics.inViewport, true, `${mobileLabel} .mp-egress-section 超出视口：${JSON.stringify(mobileSheetMetrics.rect)}`);
+          assert.ok(mobileSheetMetrics.rect.bottom <= mobileSheetMetrics.viewportHeight + 1, `${mobileLabel} .mp-egress-section 底部被视口裁切：${mobileSheetMetrics.rect.bottom} > ${mobileSheetMetrics.viewportHeight}`);
+          assert.equal(mobileSheetMetrics.zeroClip, true, `${mobileLabel} .mp-egress-section 存在裁切`);
+          assert.deepEqual(mobileSheetMetrics.pills, expectedExitIds, `${mobileLabel} 模型抽屉应展示全部 6 条出口线路`);
+          assert.ok(mobileSheetMetrics.listHeight >= 120, `${mobileLabel} 模型列表可视高度不足：${mobileSheetMetrics.listHeight}px`);
+          assert.ok(mobileSheetMetrics.listScrollHeight > mobileSheetMetrics.listHeight, `${mobileLabel} 模型列表应可纵向滚动`);
+          assert.ok(mobileSheetMetrics.scrolledList > 0, `${mobileLabel} 模型列表无法滚动`);
+
+          // 切到主审子做并确认停留在 subagent 子代理页签：绝不误挂主对话出口。
+          await evaluate("document.querySelector('#modelPopover [data-mode=\"delegate\"]').click()");
+          await until(() => evaluate("document.querySelector('#modelPopover')?.dataset.popoverTab === 'subagent'"), '切到主审子做子代理页签');
+          await evaluate("document.querySelector('#modelPopover [data-popover-tab=\"subagent\"]')?.click()");
+          await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); return p && p.dataset.popoverTab === 'subagent'; })()"), '确认子代理页签');
+          const subagentEgress = await evaluate(`(() => {
+            const pop = document.querySelector('#modelPopover');
+            const sections = [...pop.querySelectorAll('.mp-egress-section')];
+            const visibleSection = sections.some((section) => {
+              const style = getComputedStyle(section);
+              const rect = section.getBoundingClientRect();
+              return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+            });
+            return { tab: pop.dataset.popoverTab, count: sections.length, visible: visibleSection };
+          })()`);
+          assert.equal(subagentEgress.tab, 'subagent', `${mobileLabel} 应处于 subagent 子代理页签`);
+          assert.equal(subagentEgress.visible, false, `${mobileLabel} 子代理页签不得出现可见的 .mp-egress-section（count=${subagentEgress.count}）`);
+          // 切回读写执行并关闭模型抽屉，供后续双入口与接管态用例使用。
+          await evaluate("document.querySelector('#modelPopover [data-mode=\"auto\"]').click()");
+          await until(() => evaluate("document.querySelector('#modelPopover')?.dataset.popoverTab === 'main'"), '切回主模型页签');
+          await evaluate("document.querySelector('#mobileTopModelBtn').click()");
+          await until(() => evaluate("document.querySelector('#modelPopover').hidden"), '关闭手机模型抽屉');
+
+          // c) 手机双入口出口选择：顶栏「更多」与底栏「+」。
+          await evaluate("document.querySelector('#topMoreBtn').click()");
+          await until(() => evaluate("(() => { const o = document.querySelector('#sheetOverlay'); return !!o && !o.hidden && !!document.querySelector('#sheetBody .top-more-sheet'); })()"), '顶栏更多抽屉打开');
+          const topMoreExit = await evaluate(`(() => {
+            const item = document.querySelector('#sheetBody [data-more-proxy="topExitBtn"]');
+            return { exists: !!item, text: item ? item.textContent.trim() : '' };
+          })()`);
+          assert.equal(topMoreExit.exists, true, `${mobileLabel} 顶栏更多抽屉缺少 [data-more-proxy="topExitBtn"]`);
+          assert.ok(topMoreExit.text.includes('新加坡直连'), `${mobileLabel} 顶栏更多出口入口应展示当前生效短名，实际：${topMoreExit.text}`);
+          await evaluate("document.querySelector('#sheetBody [data-more-proxy=\"topExitBtn\"]').click()");
+          await until(() => evaluate("(() => { const o = document.querySelector('#sheetOverlay'); const b = document.querySelector('#sheetBody'); return !!o && !o.hidden && !!b && !b.querySelector('.top-more-sheet') && b.querySelectorAll('[data-set-exit]').length >= 6; })()"), '顶栏更多直达出口抽屉');
+          const moreExitIds = await evaluate("[...document.querySelectorAll('#sheetBody [data-set-exit]')].map((btn) => btn.getAttribute('data-set-exit'))");
+          assert.deepEqual([...moreExitIds].sort(), [...expectedExitIds].sort(), `${mobileLabel} 顶栏更多直达出口抽屉应包含 6 条线路`);
+          await evaluate("document.querySelector('#sheetCloseBtn').click()");
+          await until(() => evaluate("document.querySelector('#sheetOverlay').hidden"), '关闭出口抽屉');
+
+          await evaluate("document.querySelector('#mobileComposerPlusBtn').click()");
+          await until(() => evaluate("(() => { const o = document.querySelector('#sheetOverlay'); return !!o && !o.hidden && !!document.querySelector('#sheetBody .mobile-composer-sheet'); })()"), '底栏+抽屉打开');
+          const plusSheet = await evaluate(`(() => {
+            const root = document.querySelector('#sheetBody .mobile-composer-sheet');
+            if (!root) return { missing: true };
+            const exitRow = root.querySelector('[data-mcs-action="exit"]');
+            const text = root.textContent || '';
+            return {
+              missing: false,
+              hasAttach: !!root.querySelector('[data-mcs-action="attach"]'),
+              hasModel: !!root.querySelector('[data-mcs-action="model"]'),
+              hasExit: !!exitRow,
+              exitText: exitRow ? exitRow.textContent.trim() : '',
+              hasContext: !!root.querySelector('[data-mcs-action="context"]'),
+              hasQuota: !!root.querySelector('[data-mcs-action="quota"]'),
+              hasStats: !!root.querySelector('[data-mcs-action="stats"]'),
+              hasContextText: text.includes('上下文'),
+              hasQuotaText: text.includes('配额'),
+              hasStatsText: text.includes('速率'),
+            };
+          })()`);
+          assert.equal(plusSheet.missing, false, `${mobileLabel} 底栏+抽屉缺少 .mobile-composer-sheet`);
+          assert.equal(plusSheet.hasAttach, true, `${mobileLabel} 底栏+抽屉缺少附件项`);
+          assert.equal(plusSheet.hasModel, true, `${mobileLabel} 底栏+抽屉缺少模型项`);
+          assert.equal(plusSheet.hasExit, true, `${mobileLabel} 底栏+抽屉缺少 AI 出口项`);
+          assert.ok(plusSheet.exitText.includes('AI 出口'), `${mobileLabel} 底栏+抽屉出口项缺少 AI 出口文案：${plusSheet.exitText}`);
+          assert.ok(plusSheet.exitText.includes('新加坡直连'), `${mobileLabel} 底栏+抽屉出口项未展示当前生效短名：${plusSheet.exitText}`);
+          assert.equal(plusSheet.hasContext, true, `${mobileLabel} 底栏+抽屉缺少上下文项`);
+          assert.equal(plusSheet.hasQuota, true, `${mobileLabel} 底栏+抽屉缺少配额项`);
+          assert.equal(plusSheet.hasStats, true, `${mobileLabel} 底栏+抽屉缺少速率项`);
+          assert.equal(plusSheet.hasContextText && plusSheet.hasQuotaText && plusSheet.hasStatsText, true, `${mobileLabel} 底栏+抽屉指标文案不完整`);
+          await evaluate("document.querySelector('#sheetBody [data-mcs-action=\"exit\"]').click()");
+          await until(() => evaluate("(() => { const o = document.querySelector('#sheetOverlay'); const b = document.querySelector('#sheetBody'); return !!o && !o.hidden && !!b && !b.querySelector('.mobile-composer-sheet') && b.querySelectorAll('[data-set-exit]').length >= 6; })()"), '底栏+直达出口抽屉');
+          const plusExitIds = await evaluate("[...document.querySelectorAll('#sheetBody [data-set-exit]')].map((btn) => btn.getAttribute('data-set-exit'))");
+          assert.deepEqual([...plusExitIds].sort(), [...expectedExitIds].sort(), `${mobileLabel} 底栏+直达出口抽屉应包含 6 条线路`);
+          await evaluate("document.querySelector('#sheetCloseBtn').click()");
+          await until(() => evaluate("document.querySelector('#sheetOverlay').hidden"), '关闭底栏出口抽屉');
+
+          // d) 固定出口接管态透明度：390×844 必测。
+          if (width === 390 && height === 844) {
+            await evaluate("document.querySelector('#mobileTopModelBtn').click()");
+            await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); return !!p && !p.hidden && p.dataset.popoverTab === 'main'; })()"), '固定接管测试打开模型抽屉');
+            // 既有流程已切到 Codex；若未选中则显式切回 Codex 页签再选择固定出口账号。
+            if (!(await evaluate("document.querySelector('#modelPopover [data-model-tab=\"codex\"]')?.getAttribute('aria-pressed') === 'true'"))) {
+              await evaluate("document.querySelector('#modelPopover [data-model-tab=\"codex\"]').click()");
+              await until(() => evaluate("document.querySelector('#modelPopover [data-model-tab=\"codex\"]')?.getAttribute('aria-pressed') === 'true'"), '固定接管测试切到 Codex');
+            }
+            await evaluate("document.querySelector('#modelPopover [data-account-picker-toggle=\"model-account\"]')?.click()");
+            await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); return !!p.querySelector('.cli-account-choices') && !!p.querySelector('[data-model-account=\"fixed_l2\"]'); })()"), '展开固定出口账号列表');
+            await evaluate("document.querySelector('#modelPopover [data-model-account=\"fixed_l2\"]').click()");
+            await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); const sec = p.querySelector('.mp-egress-section'); if (!sec) return false; const active = sec.querySelector('.mp-egress-pill.is-active'); return !!active && active.dataset.mpEgressId === 'proxy_l2' && !!sec.querySelector('.mp-egress-lock-note'); })()"), '切换到固定出口账号并呈现接管说明');
+            const fixedModelState = await evaluate(`(() => {
+              const pop = document.querySelector('#modelPopover');
+              const section = pop.querySelector('.mp-egress-section');
+              const note = section ? section.querySelector('.mp-egress-lock-note') : null;
+              const noteStyle = note ? getComputedStyle(note) : null;
+              const noteRect = note ? note.getBoundingClientRect() : null;
+              return {
+                active: section ? [...section.querySelectorAll('.mp-egress-pill.is-active')].map((btn) => btn.dataset.mpEgressId) : [],
+                pressed: section ? [...section.querySelectorAll('.mp-egress-pill[aria-pressed="true"]')].map((btn) => btn.dataset.mpEgressId) : [],
+                noteExists: !!note,
+                noteVisible: Boolean(note && noteStyle.display !== 'none' && noteStyle.visibility !== 'hidden' && noteRect.width > 0 && noteRect.height > 0),
+                noteText: note ? note.textContent.trim() : '',
+              };
+            })()`);
+            assert.deepEqual(fixedModelState.active, ['proxy_l2'], `${mobileLabel} 模型抽屉应高亮实际生效线路 proxy_l2`);
+            assert.deepEqual(fixedModelState.pressed, ['proxy_l2'], `${mobileLabel} 模型抽屉 aria-pressed 应停在 proxy_l2`);
+            assert.equal(fixedModelState.noteExists, true, `${mobileLabel} 模型抽屉缺少 .mp-egress-lock-note 接管说明`);
+            assert.equal(fixedModelState.noteVisible, true, `${mobileLabel} 模型抽屉接管说明不可见`);
+            assert.match(fixedModelState.noteText, /接管/, `${mobileLabel} 模型抽屉接管说明缺少接管文案：${fixedModelState.noteText}`);
+            assert.match(fixedModelState.noteText, /固定出口/, `${mobileLabel} 模型抽屉接管说明未标明账号固定出口：${fixedModelState.noteText}`);
+            const fixedModelClick = await evaluate(`(() => {
+              const pop = document.querySelector('#modelPopover');
+              const btn = pop.querySelector('.mp-egress-pill[data-mp-egress-id="direct"]');
+              if (!btn) return { missing: true };
+              btn.click();
+              const toast = document.querySelector('#uxToast');
+              const section = pop.querySelector('.mp-egress-section');
+              return {
+                missing: false,
+                toastHidden: toast ? toast.hidden : true,
+                toastText: toast ? toast.textContent.trim() : '',
+                active: section ? [...section.querySelectorAll('.mp-egress-pill.is-active')].map((item) => item.dataset.mpEgressId) : [],
+                pressed: section ? [...section.querySelectorAll('.mp-egress-pill[aria-pressed="true"]')].map((item) => item.dataset.mpEgressId) : [],
+              };
+            })()`);
+            assert.equal(fixedModelClick.missing, false, `${mobileLabel} 模型抽屉缺少 direct 线路按钮`);
+            assert.equal(fixedModelClick.toastHidden, false, `${mobileLabel} 点击未生效线路应弹出接管 toast`);
+            assert.match(fixedModelClick.toastText, /接管/, `${mobileLabel} 接管 toast 缺少接管说明：${fixedModelClick.toastText}`);
+            assert.ok(!fixedModelClick.toastText.includes('已切换'), `${mobileLabel} 接管态不得弹出误导性的「已切换」：${fixedModelClick.toastText}`);
+            assert.deepEqual(fixedModelClick.active, ['proxy_l2'], `${mobileLabel} 接管态点击其他线路后高亮仍须停在 proxy_l2`);
+            assert.deepEqual(fixedModelClick.pressed, ['proxy_l2'], `${mobileLabel} 接管态点击其他线路后 aria-pressed 仍须停在 proxy_l2`);
+            await evaluate("document.querySelector('#mobileTopModelBtn').click()");
+            await until(() => evaluate("document.querySelector('#modelPopover').hidden"), '关闭固定接管模型抽屉');
+
+            // 独立出口抽屉：同样展示接管横幅、高亮 proxy_l2 并拦截误切换。
+            await evaluate("document.querySelector('#topMoreBtn').click()");
+            await until(() => evaluate("(() => { const o = document.querySelector('#sheetOverlay'); return !!o && !o.hidden && !!document.querySelector('#sheetBody .top-more-sheet'); })()"), '固定接管顶栏更多打开');
+            await evaluate("document.querySelector('#sheetBody [data-more-proxy=\"topExitBtn\"]').click()");
+            await until(() => evaluate("(() => { const o = document.querySelector('#sheetOverlay'); const b = document.querySelector('#sheetBody'); return !!o && !o.hidden && !!b && !b.querySelector('.top-more-sheet') && !!b.querySelector('.exit-lock-banner') && b.querySelectorAll('[data-set-exit]').length >= 6; })()"), '固定接管独立出口抽屉打开');
+            const fixedExitSheet = await evaluate(`(() => {
+              const body = document.querySelector('#sheetBody');
+              const banner = body.querySelector('.exit-lock-banner');
+              const style = banner ? getComputedStyle(banner) : null;
+              const rect = banner ? banner.getBoundingClientRect() : null;
+              return {
+                bannerExists: !!banner,
+                bannerVisible: Boolean(banner && style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0),
+                bannerText: banner ? banner.textContent.trim() : '',
+                selected: [...body.querySelectorAll('[data-set-exit].is-selected')].map((btn) => btn.getAttribute('data-set-exit')),
+                active: [...body.querySelectorAll('[data-set-exit].is-active')].map((btn) => btn.getAttribute('data-set-exit')),
+                lockedCount: body.querySelectorAll('[data-set-exit][data-exit-locked="1"]').length,
+              };
+            })()`);
+            assert.equal(fixedExitSheet.bannerExists, true, `${mobileLabel} 独立出口抽屉缺少 .exit-lock-banner 接管横幅`);
+            assert.equal(fixedExitSheet.bannerVisible, true, `${mobileLabel} 独立出口抽屉接管横幅不可见`);
+            assert.match(fixedExitSheet.bannerText, /当前实际生效/, `${mobileLabel} 接管横幅缺少当前实际生效说明：${fixedExitSheet.bannerText}`);
+            assert.match(fixedExitSheet.bannerText, /接管原因/, `${mobileLabel} 接管横幅缺少接管原因说明：${fixedExitSheet.bannerText}`);
+            assert.match(fixedExitSheet.bannerText, /接管/, `${mobileLabel} 接管横幅缺少接管文案：${fixedExitSheet.bannerText}`);
+            assert.deepEqual(fixedExitSheet.selected, ['proxy_l2'], `${mobileLabel} 独立出口抽屉选中态应停在 proxy_l2`);
+            assert.deepEqual(fixedExitSheet.active, ['proxy_l2'], `${mobileLabel} 独立出口抽屉激活态应停在 proxy_l2`);
+            assert.ok(fixedExitSheet.lockedCount >= 1, `${mobileLabel} 独立出口抽屉应对未生效线路标记锁定`);
+            const fixedExitClick = await evaluate(`(() => {
+              const btn = document.querySelector('#sheetBody [data-set-exit="direct"]');
+              if (!btn) return { missing: true };
+              btn.click();
+              const toast = document.querySelector('#uxToast');
+              const body = document.querySelector('#sheetBody');
+              return {
+                missing: false,
+                toastHidden: toast ? toast.hidden : true,
+                toastText: toast ? toast.textContent.trim() : '',
+                selected: [...body.querySelectorAll('[data-set-exit].is-selected')].map((item) => item.getAttribute('data-set-exit')),
+              };
+            })()`);
+            assert.equal(fixedExitClick.missing, false, `${mobileLabel} 独立出口抽屉缺少 direct 线路按钮`);
+            assert.equal(fixedExitClick.toastHidden, false, `${mobileLabel} 独立出口抽屉点击未生效线路应弹出接管 toast`);
+            assert.match(fixedExitClick.toastText, /接管/, `${mobileLabel} 独立出口抽屉接管 toast 缺少接管说明：${fixedExitClick.toastText}`);
+            assert.ok(!fixedExitClick.toastText.includes('已切换'), `${mobileLabel} 独立出口抽屉接管态不得弹出误导性的「已切换」：${fixedExitClick.toastText}`);
+            assert.deepEqual(fixedExitClick.selected, ['proxy_l2'], `${mobileLabel} 独立出口抽屉接管态点击其他线路后选中态仍须停在 proxy_l2`);
+            await evaluate("document.querySelector('#sheetCloseBtn').click()");
+            await until(() => evaluate("document.querySelector('#sheetOverlay').hidden"), '关闭固定接管出口抽屉');
+          }
+
+          // e) 375px 终端出口按钮防裁切。
+          if (width === 375 && height === 667) {
+            await evaluate("document.querySelector('#topMoreBtn').click()");
+            await until(() => evaluate("(() => { const o = document.querySelector('#sheetOverlay'); return !!o && !o.hidden && !!document.querySelector('#sheetBody .top-more-sheet'); })()"), '终端测试顶栏更多打开');
+            await evaluate("document.querySelector('#sheetBody [data-more-proxy=\"topPtyBtn\"]').click()");
+            await until(() => evaluate("(() => { const o = document.querySelector('#ptyOverlay'); if (!o || o.hidden) return false; const b = document.querySelector('#ptyExitBtn'); const r = b ? b.getBoundingClientRect() : null; return !!r && r.width > 0 && r.height > 0; })()"), '终端抽屉打开');
+            const ptyMetrics = await evaluate(`(() => {
+              const overlay = document.querySelector('#ptyOverlay');
+              const btn = document.querySelector('#ptyExitBtn');
+              const rect = btn.getBoundingClientRect();
+              return {
+                overlayVisible: !overlay.hidden && getComputedStyle(overlay).display !== 'none',
+                left: rect.left,
+                right: rect.right,
+                width: rect.width,
+                viewportWidth: window.innerWidth,
+              };
+            })()`);
+            assert.equal(ptyMetrics.overlayVisible, true, `${mobileLabel} #ptyOverlay 未显示`);
+            assert.ok(ptyMetrics.left >= 0, `${mobileLabel} #ptyExitBtn 左侧被裁切：left=${ptyMetrics.left}`);
+            assert.ok(ptyMetrics.right <= ptyMetrics.viewportWidth + 1, `${mobileLabel} #ptyExitBtn 右侧被裁切：right=${ptyMetrics.right} > ${ptyMetrics.viewportWidth + 1}`);
+            assert.ok(ptyMetrics.width >= 48, `${mobileLabel} #ptyExitBtn 宽度不足 48px：width=${ptyMetrics.width}`);
+          }
+
+          console.log(`PASS ${mobileLabel} 顶栏/胶囊/多出口/双入口/接管/终端断言通过`);
+        }
 
         const errs = await evaluate('window.__uncaughtErrors || []');
         assert.equal(pageErrors.length, 0, `[${label}] CDP 异常：${pageErrors.join('; ')}`);

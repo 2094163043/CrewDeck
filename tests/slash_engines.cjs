@@ -1,7 +1,18 @@
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(require('node:path').join(__dirname,'../static/app.js'),'utf8');
-const input={value:'',selectionStart:0,selectionEnd:0,style:{},focus(){},setAttribute(){},removeAttribute(){},setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}}, menu={hidden:true}, popup={hidden:true};
+const input={value:'',selectionStart:0,selectionEnd:0,style:{},attrs:{},focus(){},setAttribute(name,value){this.attrs[name]=String(value);},removeAttribute(name){delete this.attrs[name];},setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}};
+const menu={hidden:true,scrollTop:0,rebuilds:0,scrollIntoViewCalls:[],options:new Map(),html:''};
+Object.defineProperty(menu,'innerHTML',{get(){return menu.html;},set(value){
+  menu.html=String(value);menu.rebuilds++;menu.options.clear();
+  for(const match of menu.html.matchAll(/<button\b[^>]*\bid="([^"]+)"[^>]*\bdata-slash="([^"]*)"[^>]*\baria-selected="([^"]*)"/g)){
+    const attrs={id:match[1],'data-slash':match[2],'aria-selected':match[3]};
+    const el={id:match[1],dataset:{slash:match[2]},attrs,setAttribute(name,value){attrs[name]=String(value);},getAttribute(name){return attrs[name];},scrollIntoView(opts){menu.scrollIntoViewCalls.push({id:el.id,opts});}};
+    menu.options.set(el.id,el);
+  }
+}});
+menu.querySelectorAll=selector=>selector==='[data-slash]'?[...menu.options.values()]:[];
+const popup={hidden:true};
 const calls=[],toasts=[],sheets=[];
 let offline=false,compactResult={mode:'native',engine:'agy',summary:'保留结论'};
 const officialAgy=[
@@ -26,7 +37,7 @@ const liveCommands=[
   {name:'/diff',source:'web',execution:'web_action',description:'网页差异'},
   {name:'/fork',source:'terminal',execution:'terminal_only',description:'终端占位'}
 ];
-const ctx={performance,setInterval,clearInterval,setTimeout:fn=>fn(),Blob,URL,navigator:{},window:{addEventListener(){}},localStorage:{getItem:()=>null},document:{addEventListener(){},head:{append(){},appendChild(){}},querySelector:()=>null,querySelectorAll:()=>[],body:{appendChild(){}},createElement:()=>({dataset:{},style:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){},removeAttribute(){},addEventListener(){},appendChild(){},querySelector:()=>null,querySelectorAll:()=>[],click(){},remove(){}}),getElementById:id=>({promptInput:input,slashMenu:menu,composerSuggest:popup})[id]||null},toasts,sheets,
+const ctx={performance,setInterval,clearInterval,setTimeout:fn=>fn(),Blob,URL,navigator:{},window:{addEventListener(){}},localStorage:{getItem:()=>null},document:{addEventListener(){},head:{append(){},appendChild(){}},querySelector:()=>null,querySelectorAll:()=>[],body:{classList:{toggle(){},add(){},remove(){}},dataset:{},appendChild(){}},createElement:()=>({dataset:{},style:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){},removeAttribute(){},addEventListener(){},appendChild(){},querySelector:()=>null,querySelectorAll:()=>[],click(){},remove(){}}),getElementById:id=>({promptInput:input,slashMenu:menu,composerSuggest:popup})[id]||menu.options.get(id)||null},toasts,sheets,
   async request(path,opts={}){
     calls.push({path,method:opts.method,body:opts.body && JSON.parse(opts.body),silent:opts.silent});
     if(path.startsWith('/api/slash-commands')){
@@ -168,5 +179,52 @@ async function sent(value,canonical=value){await submit(value);const call=calls.
 
   // codex 离线目录仍可识别中文标点后的 /review。
   state.selectedEngine='codex';offline=true;await ctx.refreshSlashDirectory(true);type('这段代码，/rev');assert.equal(menu.hidden,false);key('Enter');assert.equal(input.value,'这段代码，/review ');
-  console.log('官方上游目录、干净渲染、补全直传、动态发现、离线回退、压缩、全局动作及文中斜杠补全均通过');
+  // 斜杠候选菜单滚动保持：轮询/同查询刷新/异步目录返回均不得重建 DOM 或把 scrollTop 弹回顶部。
+  offline=false;state.selectedEngine='agy';await ctx.refreshSlashDirectory(true);
+  ctx.document.activeElement=input;
+  type('/');menu.scrollTop=180;
+  const rebuildsBefore=menu.rebuilds, htmlBefore=menu.innerHTML;
+  menu.scrollIntoViewCalls.length=0;
+  ctx.showSlashMenu(false);
+  assert.equal(menu.rebuilds,rebuildsBefore,'showSlashMenu(false) 不应重建相同 DOM');
+  assert.equal(menu.innerHTML,htmlBefore);
+  assert.equal(menu.scrollTop,180,'showSlashMenu(false) 不应重置 scrollTop');
+  assert.equal(menu.scrollIntoViewCalls.length,0,'被动刷新不应触发 scrollIntoView');
+  ctx.showSlashMenu(true);
+  assert.equal(menu.rebuilds,rebuildsBefore,'同查询 showSlashMenu(true) 不应重建 DOM');
+  assert.equal(menu.scrollTop,180,'同查询 showSlashMenu(true) 不应重置 scrollTop');
+  assert.equal(menu.scrollIntoViewCalls.length,0);
+  await ctx.refreshSlashDirectory(true);
+  assert.equal(menu.rebuilds,rebuildsBefore,'异步 refreshSlashDirectory 不应重建相同 DOM');
+  assert.equal(menu.scrollTop,180,'异步 refreshSlashDirectory 不应重置 scrollTop');
+  assert.equal(menu.scrollIntoViewCalls.length,0,'异步目录返回不应触发 scrollIntoView');
+
+  // 键盘导航：原地更新 aria-selected 并滚动到目标项，但不重置列表 scrollTop。
+  key('ArrowDown');
+  assert.equal(menu.rebuilds,rebuildsBefore,'ArrowDown 应原地更新而非重建 DOM');
+  assert.equal(menu.scrollTop,180,'ArrowDown 不应重置 scrollTop');
+  assert.equal(menu.options.get('slash-opt-0').getAttribute('aria-selected'),'false');
+  assert.equal(menu.options.get('slash-opt-1').getAttribute('aria-selected'),'true');
+  assert.equal(input.attrs['aria-activedescendant'],'slash-opt-1');
+  assert.deepEqual(menu.scrollIntoViewCalls.map(call=>call.id),['slash-opt-1']);
+  assert.equal(menu.scrollIntoViewCalls[0].opts.block,'nearest');
+  menu.scrollIntoViewCalls.length=0;
+  key('ArrowUp');
+  assert.equal(menu.rebuilds,rebuildsBefore,'ArrowUp 应原地更新而非重建 DOM');
+  assert.equal(menu.scrollTop,180,'ArrowUp 不应重置 scrollTop');
+  assert.equal(menu.options.get('slash-opt-0').getAttribute('aria-selected'),'true');
+  assert.equal(menu.options.get('slash-opt-1').getAttribute('aria-selected'),'false');
+  assert.equal(input.attrs['aria-activedescendant'],'slash-opt-0');
+  assert.deepEqual(menu.scrollIntoViewCalls.map(call=>call.id),['slash-opt-0']);
+
+  // 输入新的过滤词属于查询变化：重置选中项与滚动位置。
+  const rebuildsBeforeFilter=menu.rebuilds;
+  const filtered=type('/co');
+  assert.match(filtered,/data-slash="\/compact"/);
+  assert.equal(menu.rebuilds,rebuildsBeforeFilter+1,'查询变化应重建候选列表');
+  assert.equal(menu.scrollTop,0,'查询变化应重置 scrollTop');
+  assert.equal(menu.options.get('slash-opt-0').getAttribute('aria-selected'),'true');
+  assert.equal(input.attrs['aria-activedescendant'],'slash-opt-0');
+
+  console.log('官方上游目录、干净渲染、补全直传、动态发现、离线回退、压缩、全局动作、文中斜杠补全及候选菜单滚动保持均通过');
 })().catch(error=>{console.error(error);process.exitCode=1;});

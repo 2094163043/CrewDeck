@@ -30,7 +30,8 @@ const exported = source.replace(initCall, `Object.assign(globalThis, {
 });
 injectIcons();
 bindEvents();
-globalThis.__uiReady = true;`);
+globalThis.__uiReady = true;
+function initWaitRelay() {`);
 const index = fs.readFileSync(require.resolve('../static/index.html'), 'utf8');
 const css = fs.readFileSync(require.resolve('../static/app.css'), 'utf8');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
@@ -59,6 +60,9 @@ const server = http.createServer((req, res) => {
   } else if (pathname === '/static/app.css') {
     res.setHeader('Content-Type', 'text/css; charset=utf-8');
     res.end(css);
+  } else if (pathname === '/api/auth/status') {
+    res.setHeader('Content-Type', 'application/json');
+    res.end('{"unlocked":true,"has_password":false,"has_passcode":false,"admin_node_bypass":false,"username":""}');
   } else if (pathname === '/api/ui-prefs') {
     res.setHeader('Content-Type', 'application/json');
     res.end('{"ui_prefs":{}}');
@@ -237,11 +241,12 @@ server.listen(0, '127.0.0.1', async () => {
       await evalPage(`(() => {
         window.__apiCalls = [];
         setApiFetch((url, options = {}) => {
-          const call = {url, options};
-          window.__apiCalls.push(call);
           if (url === '/api/threads/t1/send' || url === '/api/threads/t1/send-with-files') {
+            const call = {url, options};
+            window.__apiCalls.push(call);
             return new Promise(resolve => { call.resolve = resolve; });
           }
+          // 其他后台请求（如 pc-capsule 能力探测）立即返回，不计入发送请求序列。
           return Promise.resolve({});
         });
       })()`);
@@ -322,11 +327,11 @@ server.listen(0, '127.0.0.1', async () => {
       assert.equal(await evalPage('__wsList.length'), 1, label + ' 场景 A HTTP 未返回时不得新建连接');
       assert.equal(await evalPage('__wsClosedCount'), 0, label + ' 场景 A HTTP 未返回时不得关闭连接');
       assert.ok(await evalPage("document.querySelector('#chatStream').textContent.includes('测试发送不重连')"), label + ' 场景 A 乐观用户气泡');
-      assert.ok(await evalPage("document.querySelector('#chatStream').textContent.includes('正在连接…')"), label + ' 场景 A 乐观助手卡片');
+      assert.ok(await evalPage("document.querySelector('#chatStream').textContent.includes('思考中，已')"), label + ' 场景 A 乐观助手卡片');
 
       await wsMessage({type:'turn_started', thread_id:'t1', message_id:102});
       await wsMessage({type:'turn_update', thread_id:'t1', message_id:102, telemetry:{current_phase:'connecting', prompt_dispatched:true, agy_usage_scope:'prompt'}});
-      await until(() => evalPage("document.querySelector('#chatStream').textContent.includes('已发送 · 等待模型首字…')"), label + ' 场景 A 首字提示');
+      await until(() => evalPage("document.querySelector('#chatStream').textContent.includes('思考中，已')"), label + ' 场景 A 首字提示');
       await wsMessage({type:'turn_update', thread_id:'t1', message_id:102, thinking:'先做只读检查', content:'首字已到达'});
       await until(() => evalPage("document.querySelector('#chatStream').textContent.includes('首字已到达')"), label + ' 场景 A 流式首字');
       await evalPage(`__apiCalls[0].resolve(${JSON.stringify({
@@ -388,9 +393,9 @@ server.listen(0, '127.0.0.1', async () => {
       assert.equal(sentAttachment.sameFile, true, label + ' FormData 必须提交原始 File');
       assert.equal(await evalPage("document.querySelector('#attachmentList').textContent.includes('note.txt')"), false, label + ' 发送后附件队列清空');
       assert.ok(await evalPage("document.querySelector('#chatStream').textContent.includes('note.txt')"), label + ' 发送乐观气泡立即显示附件');
-      assert.ok(await evalPage("document.querySelector('#chatStream').textContent.includes('正在连接…')"), label + ' 发送后立即显示首字前占位');
+      assert.ok(await evalPage("document.querySelector('#chatStream').textContent.includes('思考中，已')"), label + ' 发送后立即显示首字前占位');
       await wsMessage({type:'turn_update', thread_id:'t1', message_id:104, telemetry:{current_phase:'connecting', prompt_dispatched:true, agy_usage_scope:'prompt'}});
-      await until(() => evalPage("document.querySelector('#chatStream').textContent.includes('已发送 · 等待模型首字…')"), label + ' 附件发送分发后等待首字');
+      await until(() => evalPage("document.querySelector('#chatStream').textContent.includes('思考中，已')"), label + ' 附件发送分发后等待首字');
       await evalPage(`__apiCalls[0].resolve(${JSON.stringify({
         thread:{id:'t1', title:'实测会话', running:true, active_turn_id:103},
         user_message:{id:103, role:'user', content:'附件发送零阻塞'},
@@ -413,8 +418,9 @@ server.listen(0, '127.0.0.1', async () => {
         syncComposerActions();
       })()`);
       await fillPrompt('排队任务一');
-      await until(() => evalPage("!document.querySelector('#queueBtn').hidden"), label + ' 场景 B 排队按钮出现');
-      await click('#queueBtn');
+      const queueTrigger = width <= 640 ? '#queueBtnMobile' : '#queueBtn';
+      await until(() => evalPage(`!document.querySelector(${JSON.stringify(queueTrigger)}).hidden`), label + ' 场景 B 排队按钮出现');
+      await click(queueTrigger);
       await until(() => evalPage('__apiCalls.length === 1'), label + ' 场景 B 排队请求');
       assert.equal(await evalPage("document.querySelector('#queueTray').hidden"), false, label + ' 场景 B 排队托盘立即显示');
       assert.ok(await evalPage("document.querySelector('#queueTray').textContent.includes('排队任务一')"), label + ' 场景 B 排队乐观上屏');
@@ -440,11 +446,14 @@ server.listen(0, '127.0.0.1', async () => {
       console.log('通过 场景 B｜' + label);
 
       // 场景 C：真实点击选模、上下文与设置深层弹层，并检查移动端防误触布局。
-      const buttons = await visibleRects('#attachBtn,#modelChipBtn,#contextChipBtn,#composerMoreBtn,#queueBtn,#sendBtn,#stopBtn');
+      const toolbarSelector = width <= 640
+        ? '#mobileComposerPlusBtn,#mobileTopModelBtn,#sendBtn,#stopBtn'
+        : '#attachBtn,#modelChipBtn,#contextChipBtn,#composerMoreBtn,#queueBtn,#sendBtn,#stopBtn';
+      const buttons = await visibleRects(toolbarSelector);
       assert.ok(buttons.length >= 2, label + ' 底部可见按钮不足：' + JSON.stringify(buttons));
       assertNoOverlap(buttons, label + ' 底部操作区');
 
-      await click('#modelChipBtn');
+      await click(width <= 640 ? '#mobileTopModelBtn' : '#modelChipBtn');
       await until(() => evalPage("!document.querySelector('#modelPopover').hidden"), label + ' 选模弹层打开');
       await assertNoOverflow('#modelPopover', label + ' 选模弹层');
       await escape();
@@ -472,7 +481,13 @@ server.listen(0, '127.0.0.1', async () => {
         syncControlsUI();
         document.querySelector('#contextChipBtn').hidden = false;
       })()`);
-      await click('#contextChipBtn');
+      if (width <= 640) {
+        await click('#mobileComposerPlusBtn');
+        await until(() => evalPage("!!document.querySelector('[data-mcs-action=\"context\"]')"), label + ' 手机工具抽屉打开');
+        await click('[data-mcs-action="context"]');
+      } else {
+        await click('#contextChipBtn');
+      }
       await until(() => evalPage("!document.querySelector('#contextPopover').hidden"), label + ' 上下文弹层打开');
       await assertNoOverflow('#contextPopover', label + ' 上下文弹层');
       await escape();

@@ -1381,7 +1381,7 @@
           return `<label class="gw-window"><span>${period} · ${usageMoney(w.used)} / ${usageMoney(w.limit, budgetLimit)}</span><progress max="${w.limit}" value="${Math.max(0, Math.min(w.used, w.limit))}"></progress></label>`;
         })).join('')}</div>`).join('');
     const usersFold = userRows
-      ? `<details class="gw-detail-fold"><summary>账号与窗口（${subUsers.length}）</summary><div class="gw-user-list">${userRows}</div></details>`
+      ? `<div class="gw-users-block"><small class="gw-users-title">账号与窗口（${subUsers.length}）</small><div class="gw-user-list">${userRows}</div></div>`
       : '';
     const parts = [['输入', mt.input_tokens], ['输出', mt.output_tokens], ['缓存', mt.cache_tokens], ['推理', mt.reasoning_tokens]];
     const total = parts.some(([, n]) => Number.isFinite(n)) ? parts.reduce((sum, [, n]) => sum + positive(n), 0) : null;
@@ -1936,7 +1936,7 @@
       const label = remoteQuotaPresetOptions().find(x => x.id === cfg.preset)?.name || cfg.preset || '自定义';
       return {enabled: true, auto: false, preset: presetId, label};
     }
-    if (/co\.provider\\.example/i.test(String(p?.base_url || ''))) {
+    if (/co\.air-outer\.com/i.test(String(p?.base_url || ''))) {
       return {enabled: true, auto: true, preset: 'air_outer', label: 'Air Outer'};
     }
     return {enabled: false, auto: false, preset: '', label: ''};
@@ -2157,7 +2157,7 @@
     const scale = config?.scale ?? config?.mapping?.scale ?? 1;
     const prefix = config?.auth_prefix ?? (authType === 'bearer' ? 'Bearer ' : '');
     const mapping = config?.mapping || {};
-    const urlHint = preset === 'custom' ? 'https://api.example.com/balance' :
+    const urlHint = preset === 'custom' ? '输入余额查询地址' :
       `留空使用预设默认地址${meta?.default_path ? '（' + meta.default_path + '）' : ''}`;
     const mappingInput = (id, name, label, key, placeholder) => `<label>
       <span class="field-label">${label}</span>
@@ -2180,21 +2180,21 @@
             <option value="header"${authType === 'header' ? ' selected' : ''}>自定义请求头</option>
           </select></label>
         <label${authType === 'header' ? '' : ' hidden'}><span class="field-label">自定义头名</span>
-          <input id="cpRqAuthHeaderInp" name="rq_auth_header" class="clean-input mono" placeholder="如 X-API-Key" value="${escapeHtml(config?.auth_header || '')}"></label>
+          <input id="cpRqAuthHeaderInp" name="rq_auth_header" class="clean-input mono" placeholder="输入请求头名称" value="${escapeHtml(config?.auth_header || '')}"></label>
         <label><span class="field-label">鉴权前缀</span>
-          <input id="cpRqAuthPrefixInp" name="rq_auth_prefix" class="clean-input mono" placeholder="Bearer " value="${escapeHtml(prefix)}"></label>
+          <input id="cpRqAuthPrefixInp" name="rq_auth_prefix" class="clean-input mono" placeholder="输入认证前缀（可选）" value="${escapeHtml(prefix)}"></label>
         <label><span class="field-label">币种</span>
-          <input id="cpRqCurrencyInp" name="rq_currency" class="clean-input mono" placeholder="如 USD / CNY" value="${escapeHtml(config?.currency || '')}"></label>
+          <input id="cpRqCurrencyInp" name="rq_currency" class="clean-input mono" placeholder="输入货币代码" value="${escapeHtml(config?.currency || '')}"></label>
         <label><span class="field-label">数值倍率</span>
           <input id="cpRqScaleInp" name="rq_scale" class="clean-input mono" type="number" inputmode="decimal" min="0" step="any" placeholder="1" value="${escapeHtml(String(scale))}"></label>
       </div>
       ${preset === 'custom' ? `<div class="form-grid-2 remote-quota-mapping">
-        ${mappingInput('cpRqTotalPathInp', 'rq_total_path', '总额字段路径', 'total_path', 'data.total')}
-        ${mappingInput('cpRqUsedPathInp', 'rq_used_path', '已用字段路径', 'used_path', 'data.used')}
-        ${mappingInput('cpRqRemainingPathInp', 'rq_remaining_path', '剩余字段路径', 'remaining_path', 'data.balance')}
-        ${mappingInput('cpRqUnlimitedPathInp', 'rq_unlimited_path', '不限额字段路径', 'unlimited_path', 'data.unlimited')}
-        ${mappingInput('cpRqCurrencyPathInp', 'rq_currency_path', '币种字段路径', 'currency_path', 'data.currency')}
-        ${mappingInput('cpRqPeriodPathInp', 'rq_period_path', '周期字段路径', 'period_path', 'data.period')}
+        ${mappingInput('cpRqTotalPathInp', 'rq_total_path', '总额字段路径', 'total_path', '输入总额字段路径')}
+        ${mappingInput('cpRqUsedPathInp', 'rq_used_path', '已用字段路径', 'used_path', '输入已用字段路径')}
+        ${mappingInput('cpRqRemainingPathInp', 'rq_remaining_path', '剩余字段路径', 'remaining_path', '输入剩余字段路径')}
+        ${mappingInput('cpRqUnlimitedPathInp', 'rq_unlimited_path', '不限额字段路径', 'unlimited_path', '输入不限额字段路径')}
+        ${mappingInput('cpRqCurrencyPathInp', 'rq_currency_path', '币种字段路径', 'currency_path', '输入币种字段路径')}
+        ${mappingInput('cpRqPeriodPathInp', 'rq_period_path', '周期字段路径', 'period_path', '输入周期字段路径')}
       </div>` : ''}
       <div class="quota-actions"><button type="button" class="soft-btn is-sm" id="testRemoteQuotaBtn">测试余额查询</button><span class="quota-note">仅做只读查询，不会保存配置</span></div>
       <div id="cpRqTestResult" role="status">${testPreview}</div>
@@ -2282,7 +2282,7 @@
         ${presetBar}
         ${preset ? `<label><span class="field-label">Base URL（官方地址）</span><input class="clean-input mono" value="${openAIBase}" readonly></label>
           <label for="cpKeyInp"><span class="field-label">${official ? 'OpenAI API Key（留空同步模型，输入新 Key 可替换）' : 'OpenAI API Key'}</span>
-            <input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="sk-…" value="${escapeHtml(d.api_key)}" ${official ? '' : 'required'}></label>
+            <input id="cpKeyInp" class="clean-input mono" type="password" autocomplete="new-password" placeholder="输入 API Key" value="${escapeHtml(d.api_key)}" ${official ? '' : 'required'}></label>
           <div><span class="field-label">默认出口线路</span><div class="effort-pills">${exitPills}</div></div>
           ${limits}
           ${remoteConfig}
@@ -2292,17 +2292,17 @@
         <div class="form-grid-2">
           <div>
             <label class="field-label">渠道名称</label>
-            <input id="cpNameInp" class="clean-input" placeholder="如：DeepSeek / OpenRouter / 自建中转" value="${escapeHtml(d.name)}" required />
+            <input id="cpNameInp" class="clean-input" placeholder="输入渠道名称" value="${escapeHtml(d.name)}" required />
           </div>
           <div>
             <label class="field-label">Base URL（自动兼容末尾有无 /v1）</label>
-            <input id="cpUrlInp" class="clean-input mono" placeholder="https://api.example.com/v1" value="${escapeHtml(d.base_url)}" required />
+            <input id="cpUrlInp" class="clean-input mono" placeholder="输入接口地址" value="${escapeHtml(d.base_url)}" required />
           </div>
         </div>
         <div>
           <label class="field-label">API Key${d.id ? '（留空则保持原已存密钥不变）' : ''}</label>
           <div style="display:flex;gap:8px;">
-            <input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${d.id ? '已加密保存，如需更换请输入新 Key' : 'sk-...'}" value="${escapeHtml(d.api_key)}" ${d.id ? '' : 'required'} />
+            <input id="cpKeyInp" type="password" class="clean-input mono" placeholder="${d.id ? '已加密保存，如需更换请输入新 Key' : '输入 API Key'}" value="${escapeHtml(d.api_key)}" ${d.id ? '' : 'required'} />
             <button type="button" class="soft-btn" id="fetchDraftModelsBtn">获取模型</button>
           </div>
         </div>
@@ -7224,7 +7224,9 @@
     <div class="usage-lower-panel" data-usage-lower-panel>
       <div class="usage-lower-hint">点击左侧任意账号可看该账号专属趋势图</div>
       <div id="usageAnalyticsPane">${renderUsageAnalyticsPane(data)}</div>
-    </div>`;
+    </div>
+    ${renderProviderBudgets(data.custom_providers || state.customProviders || [], '', null)}
+    ${renderGatewayUsageCards(data?.gateways)}`;
   }
   function renderUsageProviderDetail(data, providerId, model) {
     const providers = model?.providers || getWorkbenchProviders(data);
@@ -8058,7 +8060,7 @@
          <button type="button" class="soft-btn is-accent" data-login-engine="kimi">打开内置终端扫码 (kimi login)</button>
        </div>
        <form id="kimiKeyForm" style="display:flex;flex-direction:column;gap:10px;padding-top:6px;border-top:1px solid var(--line);">
-         <input id="kimiKeyInp" type="password" class="clean-input mono" placeholder="${config.has_key ? '当前已配置 ' + escapeHtml(config.masked_key) + '（输入新 Key 覆盖）' : '或粘贴 sk-kimi-... 专属密钥'}" />
+         <input id="kimiKeyInp" type="password" class="clean-input mono" placeholder="${config.has_key ? '当前已配置 ' + escapeHtml(config.masked_key) + '（输入新 Key 覆盖）' : '或粘贴专属 API Key'}" />
          <div style="display:flex;justify-content:space-between;gap:8px;">
            ${config.has_key ? `<button type="button" class="soft-btn is-danger" id="clearKimiKeyBtn">清除密钥</button>` : `<span></span>`}
            <button type="submit" class="solid-btn">保存密钥</button>
@@ -8077,7 +8079,10 @@
         return `<td class="bill-phase${tokens ? '' : ' is-zero'}" data-label="${escapeHtml(head[index + 2])}"><span class="bill-dot stage-${key}" aria-hidden="true"></span>${fmtTokens(tokens)}</td>`;
       }).join('');
       const empty = phaseKeys.every(key => !positive(turn.phases[key]?.tokens));
-      return `<tr${empty ? ' class="is-empty"' : ''}><td class="bill-no">#${turn.no}</td><td class="bill-model"><strong data-no="#${turn.no}">${escapeHtml(turn.model)}</strong>${meta ? `<small>${escapeHtml(meta)}</small>` : ''}</td>${phases}<td class="bill-cost${turn.known ? '' : ' is-unknown'}">${escapeHtml(costLabel(turn.cost, turn.known))}</td></tr>`;
+      // 仅当轮存在有效子代理消耗时在模型单元格内追加紧凑小行，不新增表格列。
+      const subLine = turn.subCount > 0 && turn.subTokens > 0
+        ? `<small class="bill-turn-sub">子代理(${turn.subCount}) +${fmtTokens(turn.subTokens)}</small>` : '';
+      return `<tr${empty ? ' class="is-empty"' : ''}><td class="bill-no">#${turn.no}</td><td class="bill-model"><strong data-no="#${turn.no}">${escapeHtml(turn.model)}</strong>${meta ? `<small>${escapeHtml(meta)}</small>` : ''}${subLine}</td>${phases}<td class="bill-cost${turn.known ? '' : ' is-unknown'}">${escapeHtml(costLabel(turn.cost, turn.known))}</td></tr>`;
     }).join('');
     return `<div class="bill-scroll is-model-bill is-turn-bill"><table class="bill-table"><thead><tr>${head.map(label => `<th>${escapeHtml(label)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
   }
@@ -8125,22 +8130,57 @@
       try {const data=await apiFetch(path+'?peek=1');if(epoch!==navigation || path!==historyPath())return;messages=mergeMeterDetail(data);}
       catch(err){showToast(err.message);return;}
     }
-    const ctx=computeActiveContextStats(messages), groups=new Map();
+    const ctx=computeActiveContextStats(messages), groups=new Map(), subGroups=new Map();
     // 当前上下文仍按完整会话计算；账单仅累加非失败助手消息，cancelled / interrupted 保留。
     const billMessages=messages.filter(m=>m.role==='assistant'&&!isFailedUsageStatus(m.status));
-    let billCost=0,billCostKnown=true;
+    let billCost=0,billCostKnown=true,mainTotalTokens=0;
+    let subTotalTokens=0,subRunCount=0,subTotalCost=0;
     const phases=Object.fromEntries(phaseKeys.map(key=>[key,{tokens:0,cost_usd:0,estimated:false}]));
     const turns=billMessages.map((m,index)=>{
       const sm=ensureStageMetrics(m),key=JSON.stringify([m.engine,m.model]);
       billCost+=sm.cost_usd;billCostKnown &&= sm.cost_known;
+      mainTotalTokens+=positive(sm.total_tokens);
       for(const phase of phaseKeys){const total=phases[phase],part=sm.phases[phase];total.tokens+=part.tokens;total.cost_usd+=part.cost_usd;total.estimated ||= part.estimated;}
       if(!groups.has(key))groups.set(key,{engine:m.engine,model:m.model,pricing:sm.pricing,cost_known:true,turns:0,input_tokens:0,cached_tokens:0,output_tokens:0,cost_usd:0});
       const group=groups.get(key); group.turns++;group.cost_known &&= sm.cost_known;
       for(const field of ['input_tokens','cached_tokens','output_tokens','cost_usd'])group[field]+=sm[field];
-      return {no:index+1,time:fmtMsgTime(m.created_at),model:m.model||cleanEngineTitle(m.engine)||'默认',duration:m.duration_ms?fmtDuration(m.duration_ms):'',source:usageLabel(sm),phases:sm.phases,cost:sm.cost_usd,known:sm.cost_known};
+      // 同步汇总本轮及全会话有效子代理消耗；失败态子代理不进入账单与分组。
+      let turnSubTokens=0,turnSubCount=0,turnSubCost=0;
+      for(const run of Array.isArray(m.subagent_runs)?m.subagent_runs:[]){
+        if(isFailedUsageStatus(run?.status))continue;
+        const input=positive(run?.input_tokens),cached=Math.min(input,positive(run?.cached_tokens)),output=positive(run?.output_tokens);
+        const tokens=Math.max(input+output,positive(run?.stage_metrics?.total_tokens));
+        const cost=positive(run?.cost_usd),runKnown=run?.stage_metrics?.cost_known!==false;
+        turnSubTokens+=tokens;turnSubCount++;turnSubCost+=cost;
+        subTotalTokens+=tokens;subRunCount++;subTotalCost+=cost;
+        const engine=run?.harness||run?.engine||'subagent',model=run?.model||'默认';
+        const subKey=JSON.stringify([engine,model]);
+        if(!subGroups.has(subKey))subGroups.set(subKey,{engine,model,cost_known:true,turns:0,input_tokens:0,cached_tokens:0,output_tokens:0,cost_usd:0});
+        const subGroup=subGroups.get(subKey);
+        subGroup.turns++;subGroup.cost_known &&= runKnown;
+        subGroup.input_tokens+=input;subGroup.cached_tokens+=cached;subGroup.output_tokens+=output;subGroup.cost_usd+=cost;
+      }
+      return {no:index+1,time:fmtMsgTime(m.created_at),model:m.model||cleanEngineTitle(m.engine)||'默认',duration:m.duration_ms?fmtDuration(m.duration_ms):'',source:usageLabel(sm),phases:sm.phases,cost:sm.cost_usd,known:sm.cost_known,subTokens:turnSubTokens,subCount:turnSubCount,subCost:turnSubCost};
     });
+    const hasSubRuns=subRunCount>0;
+    const combinedBillCost=billCost+subTotalCost;
+    const combinedBillCostKnown=billCostKnown||subTotalCost>0;
+    const kpiRows=[
+      ['当前上下文',ctx.activeUsed==null?'占用未知':fmtTokens(ctx.activeUsed)+(ctx.win.known?' / '+fmtWindowTokens(ctx.ctxLimit):'')+' · '+ctx.win.label,'',''],
+      ['窗口占用比',ctx.pct==null?'未知':ctx.pct.toFixed(1)+'%','',''],
+      ['本会话费用（参考费率估算）',costLabel(combinedBillCost,combinedBillCostKnown),
+        subTotalCost>0?`主 ${costLabel(billCost,billCostKnown)} + 子 ≈ ${fmtUsd(subTotalCost)}`:'',
+        subTotalCost>0?`主模型 ${costLabel(billCost,billCostKnown)} + 子代理 ≈ ${fmtUsd(subTotalCost)}`:''],
+    ];
+    const totalTokens=mainTotalTokens+subTotalTokens;
+    // 会话账单汇总条与单条遥测统一使用主/子双色微胶囊，手机端可自然换行且层级分明。
+    const splitBar=hasSubRuns
+      ? `<div class="session-token-split-bar mono"><span class="tok-badge is-main"><b>主模型</b> ${fmtTokens(mainTotalTokens)} tok</span><span class="tok-badge is-sub"><b>子代理</b> ${fmtTokens(subTotalTokens)} tok · ${subRunCount} 次</span><span class="session-token-split-total">合计 ${fmtTokens(totalTokens)} tok${subTotalCost>0?` · 主 ${costLabel(billCost,billCostKnown)} + 子 ≈ ${fmtUsd(subTotalCost)}`:''}</span></div>`
+      : mainTotalTokens>0?`<div class="session-token-split-bar mono">全会话累计 ${fmtTokens(mainTotalTokens)} tok（仅主模型）</div>`:'';
     const panel=(title,html)=>`<section class="chart-card"><h4>${title}</h4>${html}</section>`;
-    openSheet('当前会话上下文与账单',`<div class="kpi-grid-3">${[['当前上下文',ctx.activeUsed==null?'占用未知':fmtTokens(ctx.activeUsed)+(ctx.win.known?' / '+fmtWindowTokens(ctx.ctxLimit):'')+' · '+ctx.win.label],['窗口占用比',ctx.pct==null?'未知':ctx.pct.toFixed(1)+'%'],['本会话费用（参考费率估算）',costLabel(billCost,billCostKnown)]].map(([label,value])=>`<div class="kpi-box"><div class="kpi-label">${label}</div><div class="kpi-val is-compact mono">${value}</div></div>`).join('')}</div><p class="quota-note">当前上下文优先按末步请求计算；下方为全会话累计消耗。</p>${panel('四阶段累计用量与费用',stageGrid(phases,billCostKnown))}${panel('按模型分类计费账单',modelBill(groups.values()))}${panel('逐轮阶段明细',turnBill(turns))}`,true);
+    const modelBillTitle=hasSubRuns?'按模型分类计费账单（主模型）':'按模型分类计费账单';
+    const subModelBill=hasSubRuns?panel('子代理按模型计费账单',modelBill(subGroups.values())):'';
+    openSheet('当前会话上下文与账单',`<div class="kpi-grid-3">${kpiRows.map(([label,value,sub,title])=>`<div class="kpi-box"${title?` title="${escapeHtml(title)}"`:''}><div class="kpi-label">${label}</div><div class="kpi-val is-compact mono">${value}</div>${sub?`<div class="kpi-sub">${escapeHtml(sub)}</div>`:''}</div>`).join('')}</div>${splitBar}<p class="quota-note">当前上下文优先按末步请求计算；下方为全会话累计消耗。</p>${panel('四阶段累计用量与费用',stageGrid(phases,billCostKnown))}${panel(modelBillTitle,modelBill(groups.values()))}${subModelBill}${panel('逐轮阶段明细',turnBill(turns))}`,true);
   }
 
   // Factory 官方目录快照，仅用于选模展示；普通版与快速版按完整 ID 分开。

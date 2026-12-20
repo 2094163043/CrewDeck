@@ -63,7 +63,11 @@
     if (typeof FormData === 'undefined') throw new Error('当前浏览器不支持附件上传');
     const body = new FormData();
     body.append('payload', JSON.stringify(payload));
-    for (const file of batch) body.append('files', file, file.name || 'attachment');
+    for (const file of batch) {
+      // 传入第三个参数会让浏览器克隆出新的 File 对象；原始 File 直接 append 以保留对象身份与元数据。
+      if (typeof File !== 'undefined' && file instanceof File && file.name) body.append('files', file);
+      else body.append('files', file, file.name || 'attachment');
+    }
     return body;
   }
   function setAttachmentUploadStatus(active, batch = []) {
@@ -73,13 +77,13 @@
       attachmentUploadLabel = `正在上传 ${batch.length} 个附件（${formatComposerAttachmentSize(total)}），请稍候…`;
       attachmentUploadInFlight = true;
       if (send) {
-        if (send.dataset.attachmentUploadBusy !== '1') send.dataset.attachmentUploadWasDisabled = send.disabled ? '1' : '0';
-        send.dataset.attachmentUploadBusy = '1';
+        if (send.dataset && send.dataset.attachmentUploadBusy !== '1') send.dataset.attachmentUploadWasDisabled = send.disabled ? '1' : '0';
+        if (send.dataset) send.dataset.attachmentUploadBusy = '1';
         send.disabled = true;
-        send.classList.add('is-uploading');
-        send.setAttribute('aria-busy', 'true');
+        send.classList?.add?.('is-uploading');
+        send.setAttribute?.('aria-busy', 'true');
         send.title = attachmentUploadLabel;
-        send.setAttribute('aria-label', attachmentUploadLabel);
+        send.setAttribute?.('aria-label', attachmentUploadLabel);
       }
       showToast(attachmentUploadLabel, 600000);
       return;
@@ -89,8 +93,8 @@
       delete send.dataset.attachmentUploadBusy;
       send.disabled = send.dataset.attachmentUploadWasDisabled === '1';
       delete send.dataset.attachmentUploadWasDisabled;
-      send.classList.remove('is-uploading');
-      send.removeAttribute('aria-busy');
+      send.classList?.remove?.('is-uploading');
+      send.removeAttribute?.('aria-busy');
     }
     const toast = $('uxToast');
     if (toast && attachmentUploadLabel && toast.textContent === attachmentUploadLabel) toast.hidden = true;
@@ -246,6 +250,19 @@
     ta.focus?.();
   }
 
+  // 把暂存条目无损回填到输入区：附件、引用与文本一起恢复。
+  function applyStashEntry(entry){
+    if(!entry) return;
+    const ta=$('promptInput');
+    for(const f of files){ releaseAttachmentPreview(f); encodedFiles.delete(f); }
+    files=Array.isArray(entry.files)?entry.files.slice():[];
+    state.quotes=Array.isArray(entry.quotes)?cloneQuotes(entry.quotes):[];
+    if(ta){ ta.value=typeof entry.text==='string'?entry.text:''; ta.style.height='auto'; }
+    storeDraft();renderFiles();renderQuoteTray();syncComposerActions();
+    showToast('草稿已恢复');
+    ta?.focus?.();
+  }
+
   // 打开草稿栈浮层：当前非空草稿由 popStash 无损压回栈顶，再回填所选条目。
   function openStashPopover(anchor){
     const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
@@ -254,16 +271,168 @@
     enh.renderStashPopover(anchor, {
       scopeKey: stashScopeKey(),
       getCurrentDraft: ()=> (ta?.value || ''),
-      onRestore: entry => {
-        if(!entry) return;
-        for(const f of files){ releaseAttachmentPreview(f); encodedFiles.delete(f); }
-        files=Array.isArray(entry.files)?entry.files.slice():[];
-        state.quotes=Array.isArray(entry.quotes)?cloneQuotes(entry.quotes):[];
-        if(ta){ ta.value=typeof entry.text==='string'?entry.text:''; ta.style.height='auto'; }
-        storeDraft();renderFiles();renderQuoteTray();syncComposerActions();
-        showToast('草稿已恢复');
-        ta?.focus?.();
-      },
+      onRestore: entry => applyStashEntry(entry),
+    });
+  }
+
+  // 手机输入框「+」底部抽屉：聚合附件、斜杠、暂存、模型/模式、AI 出口与实时用量入口。
+  function openMobileComposerSheet(opts = null){
+    if(typeof document==='undefined' || typeof openSheet!=='function') return;
+    if(typeof window!=='undefined') window.openMobileComposerSheet=openMobileComposerSheet;
+    // 抽屉打开前收起可能残留的配额浮层，避免两层浮层叠放。
+    if(typeof window!=='undefined') window.CrewDeckComposerQuota?.close?.(true);
+    const esc=typeof escapeHtml==='function'
+      ? escapeHtml
+      : value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    const modelLabel=String($('modelChipLabel')?.textContent||'').trim()||'当前模型';
+    const modeLabel=String($('modeChipText')?.textContent||'').trim()
+      ||({auto:'读写执行',plan:'只读规划',delegate:'主审子做'}[state.permissionMode]||'读写执行');
+    const exitInfo=typeof resolveEffectiveExitInfo==='function'?resolveEffectiveExitInfo():null;
+    const exitState=typeof exitEffectiveLockState==='function'
+      ? exitEffectiveLockState(exitInfo)
+      : {locked:Boolean(exitInfo?.locked),lockHint:exitInfo?.lockHint||''};
+    const exitLocked=Boolean(exitState?.locked);
+    const exitName=exitInfo?.shortName||exitInfo?.short_name||'智能';
+    const exitReason=exitInfo?.reason||'';
+    const exitDotClass=String($('exitChipDot')?.className||'').trim()
+      ||(typeof exitProbeDotClass==='function'?exitProbeDotClass(exitInfo?.exit):'live-dot');
+    const ctxText=String($('contextChipText')?.textContent||'').trim()||'暂无数据';
+    const quotaText=String($('quotaChipText')?.textContent||'').trim()||'查配额';
+    const speedText=String($('speedChip')?.querySelector?.('span')?.textContent||$('speedChip')?.textContent||'').trim()||'暂无速率';
+    const pcModeB=Boolean(state.activePcSessionId && state.pcTargetMode==='B');
+    const enh=typeof window!=='undefined'?window.TailAIComposerEnhancements:null;
+    const stashList=enh?.listStashes?enh.listStashes(stashScopeKey()):[];
+    const stashCount=Array.isArray(stashList)?stashList.length:0;
+    const hasDraft=typeof hasComposerDraft==='function'?hasComposerDraft():false;
+    const attachSub=pcModeB?'本机模式 B 暂不支持附件':'图片、文件与大文本附件';
+    const stashSub=hasDraft?'保存当前草稿到草稿栈':'当前输入区暂无可暂存内容';
+    const exitBadge=exitLocked
+      ? '<span class="mcs-badge is-locked">已接管</span>'
+      : `<span class="mcs-badge">${esc(exitReason||'可用')}</span>`;
+    const html=`
+      <div class="mobile-composer-sheet" data-mobile-composer-sheet="1">
+        <section class="mcs-section">
+          <div class="mcs-grid">
+            <button type="button" class="mcs-card" data-mcs-action="attach"${pcModeB?' aria-disabled="true"':''}>
+              <span data-ic="paperclip" aria-hidden="true"></span>
+              <span class="mcs-card-title">添加附件</span>
+              <span class="mcs-card-sub">${esc(attachSub)}</span>
+            </button>
+            <button type="button" class="mcs-card" data-mcs-action="slash">
+              <span data-ic="terminal" aria-hidden="true"></span>
+              <span class="mcs-card-title">斜杠命令</span>
+              <span class="mcs-card-sub">输入 / 调起命令与技能</span>
+            </button>
+            <button type="button" class="mcs-card" data-mcs-action="stash">
+              <span data-ic="archive" aria-hidden="true"></span>
+              <span class="mcs-card-title">暂存草稿</span>
+              <span class="mcs-card-sub">${esc(stashSub)}</span>
+            </button>
+            <button type="button" class="mcs-card" data-mcs-action="stash-restore"${stashCount?'':' aria-disabled="true"'}>
+              <span data-ic="layers" aria-hidden="true"></span>
+              <span class="mcs-card-title">恢复草稿${stashCount?` · ${stashCount}`:''}</span>
+              <span class="mcs-card-sub">${stashCount?`恢复最近暂存（共 ${stashCount} 条）`:'草稿栈为空'}</span>
+            </button>
+          </div>
+        </section>
+        <section class="mcs-section">
+          <div class="mcs-action-list">
+            <button type="button" class="mcs-action-row" data-mcs-action="model">
+              <span data-ic="layers" aria-hidden="true"></span>
+              <span>模型与执行模式 · ${esc(modelLabel)} · ${esc(modeLabel)}</span>
+            </button>
+            <button type="button" class="mcs-action-row" data-mcs-action="exit">
+              <span data-ic="swap" aria-hidden="true"></span>
+              <span><i class="${esc(exitDotClass)}" aria-hidden="true"></i> AI 出口线路 · ${esc(exitName)}${exitReason?` · ${esc(exitReason)}`:''}</span>
+              ${exitBadge}
+            </button>
+          </div>
+        </section>
+        <section class="mcs-section">
+          <div class="mcs-metrics-row">
+            <button type="button" class="mcs-metric-pill" data-mcs-action="context"><span>上下文</span><strong>${esc(ctxText)}</strong></button>
+            <button type="button" class="mcs-metric-pill" data-mcs-action="quota"><span>配额</span><strong>${esc(quotaText)}</strong></button>
+            <button type="button" class="mcs-metric-pill" data-mcs-action="stats"><span>速率</span><strong>${esc(speedText)}</strong></button>
+          </div>
+        </section>
+      </div>`;
+    openSheet('输入与工具', html, false, { overlayId: 'mobile-composer' });
+    window.CrewDeckOverlayNav?.push?.('mobile-composer', () => { closeSheet({ fromPop: true }); });
+    const body=$('sheetBody');
+    if(!body) return;
+    if(typeof injectIcons==='function') injectIcons(body);
+    const root=body.querySelector('.mobile-composer-sheet');
+    if(!root) return;
+    root.addEventListener('click', event=>{
+      const btn=event.target.closest?.('[data-mcs-action]');
+      if(!btn) return;
+      const action=btn.getAttribute('data-mcs-action');
+      if(action==='attach'){
+        if(pcModeB){ showToast('本机模式 B 暂不支持附件，请切回模式 A 或先移除附件'); return; }
+        closeSheet();
+        $('attachmentPicker')?.click();
+        return;
+      }
+      if(action==='slash'){
+        closeSheet();
+        const ta=$('promptInput');
+        if(ta){
+          const val=String(ta.value||'');
+          if(!val.startsWith('/')) ta.value='/'+val;
+          ta.focus?.();
+          try{ ta.setSelectionRange?.(ta.value.length, ta.value.length); }catch(_){}
+          try{ ta.dispatchEvent(new Event('input',{bubbles:true})); }catch(_){}
+          if(typeof showSlashMenu==='function') showSlashMenu(true);
+        }
+        return;
+      }
+      if(action==='stash'){
+        closeSheet();
+        stashCurrentDraft();
+        return;
+      }
+      if(action==='stash-restore'){
+        if(!stashCount){ showToast('草稿栈为空'); return; }
+        const latest=stashList[stashList.length-1];
+        const ta=$('promptInput');
+        const entry=enh?.popStash?enh.popStash(latest.id, ta?.value||''):null;
+        closeSheet();
+        if(entry) applyStashEntry(entry);
+        return;
+      }
+      if(action==='model'){
+        closeSheet({ keepOverlayStack: true });
+        if(typeof openModelSheet==='function') openModelSheet(undefined,false,'main','mobileComposerSheet');
+        return;
+      }
+      if(action==='exit'){
+        // 复用同一底部抽屉容器重绘出口列表，不先关闭以避免闪烁。
+        if(typeof openExitSheet==='function'){
+          openExitSheet(false, {
+            overlayId: 'mobile-exit',
+            onBack: () => {
+              window.CrewDeckOverlayNav?.removeTopIf?.('mobile-exit');
+              openMobileComposerSheet({ fromBack: true });
+            }
+          });
+          window.CrewDeckOverlayNav?.push?.('mobile-exit', () => {
+            openMobileComposerSheet({ fromPop: true });
+          });
+        }
+        return;
+      }
+      if(action==='context' || action==='stats'){
+        closeSheet({ keepOverlayStack: true });
+        if(typeof toggleMeter==='function') toggleMeter(action==='context'?'context':'stats', { returnToMobileComposer: true });
+        return;
+      }
+      if(action==='quota'){
+        closeSheet({ keepOverlayStack: true });
+        const quota=typeof window!=='undefined'?window.CrewDeckComposerQuota:null;
+        if(quota?.open) quota.open({ returnToMobileComposer: true });
+        else showToast('当前引擎暂不支持配额展示');
+        return;
+      }
     });
   }
   function queueFiles(added) {
@@ -558,9 +727,9 @@
     if (typeof scrollBottom === 'function') scrollBottom(true);
   }
   const runningInputCopy={
-    steer:{label:'追加到当前轮',hint:'Enter 追加到当前轮 · Tab 排队发送',mobileHint:'运行中 · 点发送追加到当前轮',placeholder:'补充或修正指令…（Enter 追加到当前轮）'},
-    interrupt:{label:'打断并续聊',hint:'Enter 打断当前轮并续聊 · Tab 排队发送',mobileHint:'运行中 · 点发送打断并续聊',placeholder:'输入新指令打断并继续…（Enter 打断并续聊）'},
-    queue:{label:'排队发送',hint:'当前对话暂不支持同轮追加，将排队发送',mobileHint:'当前对话暂不支持同轮追加，将排队发送',placeholder:'补充或修正指令…（Enter 排队发送）'}
+    steer:{label:'追加到当前轮',hint:'Enter 追加到当前轮 · Tab 排队发送',mobileHint:'运行中 · 点发送追加到当前轮',placeholder:'补充或修正指令…'},
+    interrupt:{label:'打断并续聊',hint:'Enter 打断当前轮并续聊 · Tab 排队发送',mobileHint:'运行中 · 点发送打断并续聊',placeholder:'输入新指令打断并继续…'},
+    queue:{label:'排队发送',hint:'当前对话暂不支持同轮追加，将排队发送',mobileHint:'当前对话暂不支持同轮追加，将排队发送',placeholder:'补充或修正指令…'}
   };
   // 选择栏回调只注册一次；所有后续动作先按 threadId 分流到主线、侧边分支或后台线程。
   function syncInteractiveQuestionDock() {
@@ -643,18 +812,21 @@
 
   // 底部输入岛与上下文环的轻量视觉状态：只补 class 与 SVG 合约，不改附件、斜杠、队列逻辑。
   function ensurePiComposerIsland() {
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
     const island = document.querySelector('.composer-island');
     island?.classList.add('is-pi-composer-island');
     if (document.getElementById('tailai-pi-composer-style')) return;
     const style = document.createElement('style');
     style.id = 'tailai-pi-composer-style';
     style.textContent = [
+      // 手机端极致单行胶囊由 app.css 统一接管；这里的紧凑内边距/最小高度只作用于平板与桌面，避免压垮手机单行样式。
+      '@media(min-width:641px){',
       '.composer-island.is-pi-composer-island{gap:6px;padding:8px 9px 7px 12px;border-radius:18px}',
       '.is-pi-composer-island .composer-textarea{min-height:34px;padding:2px 2px 4px;line-height:1.35}',
       '.is-pi-composer-island .composer-textarea:placeholder-shown{min-height:36px}',
       '.is-pi-composer-island .composer-bar{min-height:32px}',
       '.is-pi-composer-island #contextChipBtn{gap:4px;padding-inline:6px}',
+      '}',
       '#attachmentList .attachment-file{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:min(100%,280px);padding:4px 7px;white-space:normal;text-overflow:clip;text-align:left}',
       '#attachmentList .attachment-thumb{position:relative;display:inline-flex;flex:none;min-width:0}',
       '#attachmentList .attachment-info{display:flex;flex-direction:column;align-items:flex-start;min-width:0;line-height:1.25}',
@@ -687,6 +859,7 @@
     const sendNextMode=pendingCloudIdle?readSendNextMode():'off';
     const send=$('sendBtn'), queue=$('queueBtn'), stop=$('stopBtn'), input=$('promptInput'), hint=$('turnHint');
     const runningRow=$('composerRunningRow'), mobileQueue=$('queueBtnMobile');
+    const compactMobile=isCompactMobileComposer();
     const uploadBusy=attachmentUploadInFlight || send?.dataset?.attachmentUploadBusy==='1';
     const action=runningAction(), copy=runningInputCopy[action], label=pcCloudMode?'转至云端发送':copy.label;
     if(stop) stop.hidden=!running;
@@ -696,8 +869,11 @@
     if(hint){hint.hidden=!running&&!awaiting;hint.textContent=awaiting?(running
       ?'待回答 · 请在上方选择栏作答并点击「提交并继续」，提交后原轮自动继续'
       :'待回答 · 请在上方选择栏选择或填写自定义回复，提交后自动继续')
-      :pcCloudMode?'本机正在运行 · 发送消息或点「立即转云端继续 (A)」将直接接管到云端':!state.turnControls?'运行中发送需要服务升级，草稿会保留':(running && isCompactMobileComposer()?(copy.mobileHint || copy.hint):copy.hint);}
-    if(runningRow) runningRow.hidden=Boolean((!hint || hint.hidden) && (!mobileQueue || mobileQueue.hidden));
+      :pcCloudMode?'本机正在运行 · 发送消息或点「立即转云端继续 (A)」将直接接管到云端':!state.turnControls?'运行中发送需要服务升级，草稿会保留':(running && compactMobile?(copy.mobileHint || copy.hint):copy.hint);}
+    // 手机端极致单行：运行中且无草稿时收起运行提示行，把轻量状态放进输入框 placeholder；
+    // 仅运行中已有草稿（需选择追加/排队）或待回答需显式提示时才展示紧凑运行行。
+    const hideMobileRunningRow=compactMobile && running && !draft && !awaiting;
+    if(runningRow) runningRow.hidden=hideMobileRunningRow?true:Boolean((!hint || hint.hidden) && (!mobileQueue || mobileQueue.hidden));
     if(send){
       send.hidden=running && (!draft || awaiting);
       send.classList?.toggle('is-queue',running && !pcCloudMode && action==='queue');
@@ -707,8 +883,14 @@
       send.setAttribute?.('aria-label',attachmentUploadInFlight?attachmentUploadLabel:running?label:'发送');
     }
     const icon=$('sendBtnIcon'); if(icon && icon.innerHTML!==ICONS.arrowUp) icon.innerHTML=ICONS.arrowUp;
-    if(input) input.placeholder=running?(pcCloudMode?'输入补充指令并直接转云端继续…（Enter 发送）':copy.placeholder):state.activePcSession ?
-      (state.pcTargetMode==='B'?`直接在本机 (${state.activePcSession.workspace_dir || '原目录'}) 运行 Agent 读写代码…`:'输入问题发送，或点上方「立即云端接力 (A)」直接转入云端…'):sendNextMode==='enter'?'输入回复…（Enter 发送并切下一条，Shift+Enter 换行）':sendNextMode==='ctrl_enter'?'输入回复…（Enter 发送，Ctrl+Enter 发送并切下一条）':'输入任务或提问…（输入 / 查看命令）';
+    if(input){
+      const mobileRunningPlaceholder=pcCloudMode?'运行中，输入补充指令…'
+        :action==='interrupt'?'运行中，输入可打断并续聊…'
+          :action==='queue'?'运行中，输入可排队发送…'
+            :'运行中，输入可追加到当前轮…';
+      input.placeholder=running?(compactMobile?mobileRunningPlaceholder:(pcCloudMode?'输入补充指令…':copy.placeholder)):state.activePcSession ?
+        (state.pcTargetMode==='B'?'输入指令在本机运行…':'输入问题发送…'):(sendNextMode==='enter'||sendNextMode==='ctrl_enter')?'输入回复…':'输入任务或提问…';
+    }
     // 运行结束或压缩状态变化时立即重算提示条，让按钮在「结束后可压缩」与可点击之间即时切换。
     if (typeof renderContextAlertBanner === 'function') renderContextAlertBanner();
     syncPcModeBFileWarning();
@@ -1403,7 +1585,7 @@
   function openWorktree(){
     ensureComposerCmdStyles();
     const dir=state.workspaceDir;
-    openSheet('新建隔离分支对话 (Worktree)',`<form id="worktreeCreateForm" class="custom-form-box"><div class="wt-intro-card">${WORKTREE_INTRO_ICON}<p>在独立 Git Worktree 目录中新建分支会话，与当前工作区改动完全隔离，互不污染。</p></div><label class="field-label" for="worktreeLabelInp">分支简短标识（可选，留空自动命名）</label><div class="wt-input-wrap"><span class="wt-input-prefix mono" aria-hidden="true">分支</span><input id="worktreeLabelInp" class="clean-input mono" maxlength="48" placeholder="例如：feat-cache / fix-ui" autocomplete="off"></div><div class="wt-prefix-chips" role="group" aria-label="常用分支前缀"><button type="button" class="wt-chip mono" data-wt-prefix="feat-">feat-</button><button type="button" class="wt-chip mono" data-wt-prefix="fix-">fix-</button><button type="button" class="wt-chip mono" data-wt-prefix="chore-">chore-</button></div><div class="quota-actions"><button type="button" class="soft-btn" id="worktreeCancelBtn">取消</button><button type="submit" class="solid-btn" id="worktreeSubmitBtn">创建并进入对话</button></div></form>`);
+    openSheet('新建隔离分支对话 (Worktree)',`<form id="worktreeCreateForm" class="custom-form-box"><div class="wt-intro-card">${WORKTREE_INTRO_ICON}<p>在独立 Git Worktree 目录中新建分支会话，与当前工作区改动完全隔离，互不污染。</p></div><label class="field-label" for="worktreeLabelInp">分支简短标识（可选，留空自动命名）</label><div class="wt-input-wrap"><span class="wt-input-prefix mono" aria-hidden="true">分支</span><input id="worktreeLabelInp" class="clean-input mono" maxlength="48" placeholder="输入分支名称" autocomplete="off"></div><div class="wt-prefix-chips" role="group" aria-label="常用分支前缀"><button type="button" class="wt-chip mono" data-wt-prefix="feat-">feat-</button><button type="button" class="wt-chip mono" data-wt-prefix="fix-">fix-</button><button type="button" class="wt-chip mono" data-wt-prefix="chore-">chore-</button></div><div class="quota-actions"><button type="button" class="soft-btn" id="worktreeCancelBtn">取消</button><button type="submit" class="solid-btn" id="worktreeSubmitBtn">创建并进入对话</button></div></form>`);
     const form=$('worktreeCreateForm'), input=$('worktreeLabelInp'), cancel=$('worktreeCancelBtn'), submit=$('worktreeSubmitBtn');
     // 常用前缀微胶囊：点击把前缀填入输入框并聚焦；已输入的正文保留，仅替换旧前缀。
     for(const chip of (form?.querySelectorAll('[data-wt-prefix]')||[])){
@@ -1701,6 +1883,7 @@
     openSheet('官方上游命令与技能',`<p>${escapeHtml(label)} · 当前引擎的官方上游命令与技能</p><section class="quota-card"><ul>${items||'<li>暂无官方上游命令与技能</li>'}</ul></section>`);
   }
   let slashIndex = 0, slashItems = [];
+  let slashRenderSig = '', slashQueryKey = null;
   let mentionKey='', mentionTimer, mentionVersion=0, harnessRequest, harnessRows;
   function mentionAt(input){
     if(!input || state.activePcSessionId) return null;
@@ -1751,9 +1934,19 @@
     const paths=slashIconPaths[key]||slashIconPaths[key==='security-review'?key:'default'];
     return `<i class="slash-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${paths}</svg></i>`;
   }
-  function drawSuggestions(){
+  function drawSuggestions(opts={}){
     const input=$('promptInput'), menu=$('slashMenu');if(!menu || !input)return;
     setSuggestVisible(Boolean(slashItems.length));
+    // 内容签名只依赖候选列表与模式，不依赖选中下标，用于判断能否原地刷新。
+    const listSig=JSON.stringify([mentionKey?'mention':'slash',slashItems.map(row=>[row[0],row[1],row[2],row[3]])]);
+    const existing=menu.querySelectorAll?.('[data-slash]');
+    if(existing && listSig===slashRenderSig && existing.length===slashItems.length){
+      for(let index=0;index<existing.length;index++)existing[index].setAttribute?.('aria-selected',index===slashIndex?'true':'false');
+      if(slashItems.length)input.setAttribute?.('aria-activedescendant',`slash-opt-${slashIndex}`);
+      else input.removeAttribute?.('aria-activedescendant');
+      return;
+    }
+    const prevScrollTop=typeof menu.scrollTop==='number'?menu.scrollTop:0;
     if(mentionKey){
       // @sub 与 @文件提及沿用原结构，确保选择器及补全行为完全兼容。
       menu.innerHTML=slashItems.map(([name,hint,,completion],index)=>`<button type="button" tabindex="-1" role="option" id="slash-opt-${index}" data-slash="${escapeHtml(name)}" aria-selected="${index===slashIndex}"><strong>${escapeHtml(name)}</strong><span>${escapeHtml(hint+(completion?' · '+completion:''))}</span></button>`).join('');
@@ -1766,12 +1959,14 @@
       // 阻止冒泡以兼容旧菜单监听器传入的 Enter 语义。
       for(const button of menu.querySelectorAll?.('[data-slash]')||[])button.onclick=event=>{event.stopPropagation();acceptSlash(button.dataset.slash,false,true);};
     }
+    slashRenderSig=listSig;
+    if(typeof menu.scrollTop==='number')menu.scrollTop=opts.preserveScroll?prevScrollTop:0;
     if(slashItems.length)input.setAttribute?.('aria-activedescendant',`slash-opt-${slashIndex}`);
     else input.removeAttribute?.('aria-activedescendant');
   }
   function showMentions(input,token){
     const value=input.value, key=JSON.stringify([state.workspaceDir,navigation,value,token.end]);if(key===mentionKey)return;
-    clearMention();mentionKey=key;slashItems=[];slashIndex=0;
+    clearMention();mentionKey=key;slashItems=[];slashIndex=0;slashQueryKey=null;
     const version=mentionVersion, dir=state.workspaceDir, epoch=navigation;
     const current=()=>version===mentionVersion && epoch===navigation && state.workspaceDir===dir && mentionAt(input)?.end===token.end && input.value===value;
     const query=token.query.toLowerCase();
@@ -1783,7 +1978,7 @@
       return [[name,'🤖 '+title+' Harness',name+' ']];
     });
     let agents=harnessRows?agentChoices(harnessRows):[], paths=[];
-    const draw=()=>{if(current()){const selected=slashItems[slashIndex]?.[0];slashItems=[...agents,...paths];slashIndex=Math.max(0,slashItems.findIndex(row=>row[0]===selected));drawSuggestions();}};
+    const draw=()=>{if(current()){const selected=slashItems[slashIndex]?.[0];slashItems=[...agents,...paths];slashIndex=Math.max(0,slashItems.findIndex(row=>row[0]===selected));drawSuggestions(slashRenderSig?{preserveScroll:true}:undefined);}};
     draw();
     if(!harnessRows)requestHarnesses().then(rows=>{agents=agentChoices(rows);draw();});
     if(token.subagent)return;
@@ -1793,7 +1988,7 @@
     },120);
   }
   function hideSlashMenu(){
-    clearMention();slashItems=[];slashIndex=0;setSuggestVisible(false);
+    clearMention();slashItems=[];slashIndex=0;slashRenderSig='';slashQueryKey=null;setSuggestVisible(false);
     $('promptInput')?.removeAttribute?.('aria-activedescendant');
   }
   function showSlashMenu(reset=true){
@@ -1810,9 +2005,13 @@
       return [[match,(match!==row.name?row.name+' · ':'')+row.description,null,row.source,null,rank]];
     }).sort((left,right)=>keyword?left[5]-right[5]:0);
     if(!slashItems.length) return hideSlashMenu();
-    if(reset || slashIndex>=slashItems.length) slashIndex=0;
-    drawSuggestions();
-    if(!reset && document.activeElement===input) document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});
+    const nextQueryKey=JSON.stringify([state.selectedEngine,state.workspaceDir,slashToken.start,keyword]);
+    const wasOpen=slashQueryKey!==null;
+    const shouldReset=reset && (!wasOpen || slashQueryKey!==nextQueryKey);
+    slashQueryKey=nextQueryKey;
+    if(shouldReset) slashIndex=0;
+    else if(slashIndex>=slashItems.length || slashIndex<0) slashIndex=0;
+    drawSuggestions({preserveScroll:!shouldReset});
   }
   function acceptSlash(name,fromEnter=false,viaClick=false){
     const input=$('promptInput');if(!input)return;
@@ -1859,7 +2058,7 @@
     event.preventDefault(); event.stopPropagation?.();
     if(event.key==='Escape') hideSlashMenu();
     else if(event.key==='Tab' || event.key==='Enter') acceptSlash(slashItems[slashIndex][0],event.key==='Enter');
-    else {slashIndex=(slashIndex+slashItems.length+(event.key==='ArrowDown'?1:-1))%slashItems.length;drawSuggestions();document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});}
+    else {slashIndex=(slashIndex+slashItems.length+(event.key==='ArrowDown'?1:-1))%slashItems.length;drawSuggestions({preserveScroll:true});document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});}
     return true;
   }
 
@@ -2221,7 +2420,6 @@
           stopWarning,
           notify: Boolean(stopWarning || pcWasRunning)
         });
-        batch.forEach(releaseAttachmentPreview);
         return true;
       }
 
@@ -2247,10 +2445,13 @@
       });
       accepted=true;
       if(mode){
-        batch.forEach(releaseAttachmentPreview);
         if(mode==='steer'){
           const item=res.instruction;
           if(item){
+            // 服务端确认后返回正式 instruction id 时，移除同请求的乐观占位，避免同轮出现重复追加。
+            if(steerTargetMsg && Array.isArray(steerTargetMsg.instructions) && String(item.id)!==String(requestId)){
+              steerTargetMsg.instructions=steerTargetMsg.instructions.filter(inst=>!(inst?.optimistic && String(inst?.id)===String(requestId)));
+            }
             const status=applySteerInstructionReceipt(target,turnId,item,steerTargetMsg,true);
             if(status==='waiting' && origin===draftKey())startSteerReceiptPolling(target,turnId,item,steerTargetMsg);
           }
@@ -2280,16 +2481,15 @@
         confirmThreadSubagentOverride(res.thread);
         const stillOnThisNewThread = (epoch === navigation) || state.activeThreadId === clientThreadId;
         if (!stillOnThisNewThread) {
-          batch.forEach(releaseAttachmentPreview); renderThreads(new Set([res.thread.id])); return true;
+          renderThreads(new Set([res.thread.id])); return true;
         }
         state.activeThreadId = res.thread.id; state.activeThread = realThread;
         updateHistoryLocation(res.thread.id); bindPair(pair, res);
         connectThreadWs(res.thread.id);
-        batch.forEach(releaseAttachmentPreview);
         renderThreads(new Set([res.thread.id])); renderStream(); syncControlsUI(); scrollBottom(false);
         return true;
       }
-      if(epoch!==navigation){batch.forEach(releaseAttachmentPreview);return true;}
+      if(epoch!==navigation){return true;}
       if(state.activeThreadId!==res.thread.id){state.compactEvents=[];state.compactionStatus=null;}
       state.activeThreadId=res.thread.id;updateHistoryLocation(res.thread.id);
       if(typeof migrateDraftSubagentOverride==='function')migrateDraftSubagentOverride(res.thread.id);
@@ -2297,7 +2497,6 @@
       state.threads=[state.activeThread,...state.threads.filter(thread=>thread.id!==res.thread.id)];
       bindPair(pair,res);
       if (!(reuseOpenThreadWs && state.threadWs && state.threadWs.readyState === 1 && res.thread.id === target)) connectThreadWs(res.thread.id);
-      batch.forEach(releaseAttachmentPreview);
       renderThreads(new Set([res.thread.id]));
       renderStream();
       syncControlsUI();
@@ -2374,7 +2573,12 @@
     window.TailAIComposerHooks=Object.assign(window.TailAIComposerHooks||{},{
       handleComposerPasteEnhancement,
       syncComposerStashControls,
+      stashCurrentDraft,
+      applyStashEntry,
+      openMobileComposerSheet,
     });
+    // 共享作用域挂一份，供 90_events_init.js 等模块直接调用手机「+」抽屉。
+    window.openMobileComposerSheet=openMobileComposerSheet;
   }
   // 首帧渲染后幂等补挂暂存控件，不依赖附件入队时机。
   if(typeof document!=='undefined'){

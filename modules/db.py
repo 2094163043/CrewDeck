@@ -1988,7 +1988,12 @@ class HubDatabase:
                        (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id) AS message_count,
                 (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS turn_count,
                 (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS total_tokens,
+                (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS main_tokens,
                 (SELECT ROUND(COALESCE(SUM(cost_usd),0),6) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS total_cost_usd,
+                (SELECT ROUND(COALESCE(SUM(cost_usd),0),6) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS main_cost_usd,
+                (SELECT COALESCE(SUM(r.input_tokens+r.output_tokens),0) FROM subagent_runs r WHERE r.thread_id=t.id AND LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed')) AS subagent_tokens,
+                (SELECT COUNT(*) FROM subagent_runs r WHERE r.thread_id=t.id AND LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') AND (r.input_tokens+r.output_tokens > 0 OR r.cost_usd > 0)) AS subagent_count,
+                (SELECT ROUND(COALESCE(SUM(r.cost_usd),0),6) FROM subagent_runs r WHERE r.thread_id=t.id AND LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed')) AS subagent_cost_usd,
                 (SELECT model FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' ORDER BY id DESC LIMIT 1) AS last_model
                 FROM threads t LEFT JOIN settings c ON c.key='thread_model_choice:'||t.id"""
 
@@ -2093,10 +2098,20 @@ class HubDatabase:
             SELECT m.thread_id,
                    COUNT(*) AS message_count,
                    COALESCE(SUM(CASE WHEN m.inherited=0 AND m.role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed') THEN m.input_tokens + m.output_tokens ELSE 0 END), 0) AS total_tokens,
+                   ROUND(COALESCE(SUM(CASE WHEN m.inherited=0 AND m.role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed') THEN m.cost_usd ELSE 0 END), 0), 6) AS main_cost_usd,
                    MAX(m.id) AS last_msg_id
             FROM messages m
             INNER JOIN top_threads tt ON tt.id = m.thread_id
             GROUP BY m.thread_id
+        ),
+        sub_stats AS (
+            SELECT r.thread_id,
+                   COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') THEN r.input_tokens + r.output_tokens ELSE 0 END), 0) AS subagent_tokens,
+                   COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') AND (r.input_tokens + r.output_tokens > 0 OR r.cost_usd > 0) THEN 1 ELSE 0 END), 0) AS subagent_count,
+                   ROUND(COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') THEN r.cost_usd ELSE 0 END), 0), 6) AS subagent_cost_usd
+            FROM top_threads tt
+            CROSS JOIN subagent_runs r ON r.thread_id = tt.id
+            GROUP BY r.thread_id
         ),
         -- 首条用户消息：候选列表前置“工作摘要”取材。单条聚合 SQL 复用
         -- idx_messages_thread_id(thread_id, id)，MIN(id) 走索引无 N+1 回表。
@@ -2110,6 +2125,11 @@ class HubDatabase:
         SELECT tt.*, c.value_json AS _model_choice,
                COALESCE(ms.message_count, 0) AS message_count,
                COALESCE(ms.total_tokens, 0) AS total_tokens,
+               COALESCE(ms.total_tokens, 0) AS main_tokens,
+               COALESCE(ss.subagent_tokens, 0) AS subagent_tokens,
+               COALESCE(ss.subagent_count, 0) AS subagent_count,
+               COALESCE(ms.main_cost_usd, 0.0) AS main_cost_usd,
+               COALESCE(ss.subagent_cost_usd, 0.0) AS subagent_cost_usd,
                ms.last_msg_id AS _lm_id,
                lm.role AS _lm_role,
                lm.status AS _lm_status,
@@ -2124,6 +2144,7 @@ class HubDatabase:
         FROM top_threads tt
         LEFT JOIN settings c ON c.key='thread_model_choice:'||tt.id
         LEFT JOIN msg_stats ms ON ms.thread_id = tt.id
+        LEFT JOIN sub_stats ss ON ss.thread_id = tt.id
         LEFT JOIN messages lm ON lm.id = ms.last_msg_id
         LEFT JOIN first_user fu ON fu.thread_id = tt.id
         LEFT JOIN messages fum ON fum.id = fu.first_user_msg_id
@@ -2764,7 +2785,21 @@ class HubDatabase:
             if 'status' in values:
                 affects_usage = affects_usage or (
                     _is_failed_usage_status(current_status) != _is_failed_usage_status(values['status']))
+            # 侧栏对话级聚合依赖 token/cost 与终态状态；纯心跳未改变这些列时不推进列表版本。
+            usage_changed = any(
+                key in values
+                and values[key] != current[key]
+                and ((values[key] or 0) != 0 or (current[key] or 0) != 0)
+                for key in ('input_tokens', 'output_tokens', 'cost_usd')
+            )
+            terminal_status_changed = (
+                'status' in values
+                and (values.get('status') or '') != current_status
+                and str(values.get('status') or '').lower() in _TERMINAL_MESSAGE_STATUSES
+            )
+            affects_list = usage_changed or terminal_status_changed
             self._after_write(thread_id=row['thread_id'], affects_usage=affects_usage,
+                              affects_list=affects_list,
                               usage_mutation=('run_update', str(run_id)))
             return self._run_record(row)
 
