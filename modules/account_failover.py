@@ -1287,7 +1287,7 @@ def _remove_entries(values: dict, engine: str, account_id: str,
     if not isinstance(entries, dict):
         return 0
     aliases = _alias_engines(engine)
-    target = f'{model_bucket(engine, model or '')}' if model is not None else None
+    target = str(model_bucket(engine, model or '')) if model is not None else None
     removed = 0
     for key, entry in list(entries.items()):
         if not isinstance(entry, dict):
