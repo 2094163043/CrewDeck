@@ -27,6 +27,7 @@ TURN_CTX_ENV_KEYS = (
     'TAILAI_SUBAGENT_STEP_TIMEOUT', 'TAILAI_SUBAGENT_VERIFY_ROUNDS',
     'TAILAI_DELEGATE_REVIEW_ROUNDS', 'TAILAI_DELEGATE_MAX_PARALLEL', 'TAILAI_SUBAGENT_LOCK_WAIT_SEC',
     'TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY',
+    'TAILAI_SUBAGENT_ACCOUNT_CONCURRENCY_FLOOR',
 )
 
 
@@ -173,7 +174,8 @@ def is_standalone_subagent_pid(pid: int, *, expected_start_ticks: int | None = N
         cmdline = _read_linux_proc_cmdline(pid)
         if not cmdline:
             return False
-        if 'app.py' in cmdline and 'subagent_harness' not in cmdline:
+        if (('app.py' in cmdline or 'router.py' in cmdline)
+                and 'subagent_harness' not in cmdline):
             return False
         tokens = tuple(token for token in allow_cmdline_tokens if isinstance(token, str) and token)
         return any(token in cmdline for token in tokens)

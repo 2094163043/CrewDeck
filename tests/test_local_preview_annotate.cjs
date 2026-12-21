@@ -105,7 +105,7 @@ test('地址校验：放行 localhost / 127.0.0.1 / [::1] / 同源相对路径',
 test('地址校验：拦截外网、危险协议、协议相对与非法端口', function () {
   const { api } = loadAnnotateModule();
   [
-    'https://example.com', 'http://example.com/app', 'http://192.168.1.20:5173',  // privacy-audit: ignore
+    'https://example.com', 'http://example.com/app', 'http://192.168.1.20:5173',
     'http://localhost.evil.com:5173', 'http://127.0.0.1.evil.com:5173',
     'http://localhost@evil.com', 'https://localhost:5173',
     'javascript:alert(1)', 'JavaScript:alert(1)', 'file:///etc/passwd',

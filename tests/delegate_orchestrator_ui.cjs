@@ -183,7 +183,7 @@ async function runBrowser(origin) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-orch-'));
   const bin = process.env.CHROMIUM_BIN || [
     '/usr/bin/chromium', '/usr/bin/chromium-browser', '/tmp/chromium',
-    '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
+    '/data/apps/tail-ai-hub/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
   ].find(fs.existsSync) || 'chromium';
   const browser = spawn(bin, [
     '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking',

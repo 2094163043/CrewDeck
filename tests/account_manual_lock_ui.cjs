@@ -109,23 +109,23 @@ function engineRows() {
   return [
     {
       id: 'agy', name: 'AGY (Gemini)', logged_in: true, installed: true,
-      default_model: 'gemini-4-neon', default_exit: 'direct',
+      default_model: 'gemini-4-neon', default_exit: 'oracle_sg',
       preset_models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }, { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon' }],
       efforts: ['', 'low', 'medium', 'high', 'xhigh'],
     },
     {
       id: 'workbuddy', name: 'WorkBuddy', logged_in: true, installed: true,
-      default_model: 'wb-model', default_exit: 'direct',
+      default_model: 'wb-model', default_exit: 'oracle_sg',
       preset_models: [{ id: 'wb-model', label: 'WorkBuddy 模型' }], efforts: [''],
     },
     {
       id: 'codex', name: 'Codex', logged_in: true, installed: true,
-      default_model: 'gpt-5', default_exit: 'direct',
+      default_model: 'gpt-5', default_exit: 'oracle_sg',
       preset_models: [{ id: 'gpt-5', label: 'GPT-5' }], efforts: [''],
     },
     {
       id: 'claude', name: 'Claude', logged_in: true, installed: true,
-      default_model: 'claude-sonnet', default_exit: 'direct',
+      default_model: 'claude-sonnet', default_exit: 'oracle_sg',
       preset_models: [{ id: 'claude-sonnet', label: 'Claude Sonnet' }], efforts: [''],
     },
   ];
@@ -147,7 +147,7 @@ function createMock() {
       codex: {
         bound: {
           provider_name: '绑定渠道', provider_id: 'custom_bound', account_id: 'bound',
-          default_exit: 'direct', name: '绑定渠道',
+          default_exit: 'oracle_sg', name: '绑定渠道',
         },
       },
     },
@@ -156,7 +156,7 @@ function createMock() {
       last_model: 'gemini-4-neon',
       last_effort: 'xhigh',
       last_permission_mode: 'auto',
-      last_exit: 'direct',
+      last_exit: 'oracle_sg',
       default_subagent: 'workbuddy',
       default_subagent_model: '',
       default_subagent_effort: '',
@@ -259,7 +259,7 @@ const server = http.createServer(async (req, res) => {
       threads: [],
       thread_history_enabled: true,
       workspaces: [{ id: 'demo', name: '测试项目', path: '/test/demo' }],
-      exits: [{ id: 'direct', name: '新加坡直出', short_name: '新加坡直出', mode: 'direct', active: true, ok: true }],
+      exits: [{ id: 'oracle_sg', name: '新加坡直出', short_name: '新加坡直出', mode: 'direct', active: true, ok: true }],
       custom_providers: [],
       gateway_bindings: mock.gatewayBindings,
       default_account_meta: {},

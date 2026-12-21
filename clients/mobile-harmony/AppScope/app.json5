@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "dev.tailai.client",
     "vendor": "tailai",
-    "versionCode": 1040299,
-    "versionName": "1.4.2",
+    "versionCode": 1040399,
+    "versionName": "1.4.3",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

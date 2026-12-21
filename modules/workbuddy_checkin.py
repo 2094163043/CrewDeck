@@ -202,7 +202,7 @@ def _get_tailai_home() -> Path:
             resolved = hub_config.get_default_cli_home()
         else:
             try:
-                resolved = Path(pwd.getpwnam("crewdeck").pw_dir)
+                resolved = Path(pwd.getpwnam("tailai").pw_dir)
             except (KeyError, OSError):
                 resolved = HOME_DIR
         _TAILAI_HOME_CACHE[key] = resolved
@@ -346,12 +346,12 @@ class WorkBuddyCheckinManager:
                 return str(exit_id)
         except Exception:
             pass
-        return "proxy_a" if eng == "workbuddy_intl" else "direct"
+        return "vmrack_us" if eng == "workbuddy_intl" else "oracle_sg"
 
-    def _checkin_client(self, exit_id: str = "direct") -> httpx.AsyncClient:
+    def _checkin_client(self, exit_id: str = "oracle_sg") -> httpx.AsyncClient:
         """按事件循环与出口代理复用签到长连接池，连接池内不保留任何上游 Cookie。"""
         loop = asyncio.get_running_loop()
-        proxy = self.exit_router.proxy_url_for(exit_id or "direct")
+        proxy = self.exit_router.proxy_url_for(exit_id or "oracle_sg")
         key = (loop, proxy)
         # 已关闭的事件循环不能复用旧传输层，顺手清理其缓存条目。
         for old in list(self._clients):

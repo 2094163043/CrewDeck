@@ -348,11 +348,11 @@ def test_rest_api_crud_validation_exit_priority_and_capacity(hub, monkeypatch):
     # 为 workbuddy 构造可用出口并设定账号固定出口，确认其优先级高于请求体临时 exit_id。
     hub.router.exits = {
         "auto": {"mode": "auto"},
-        "direct": {"mode": "fixed"},
+        "oracle_sg": {"mode": "fixed"},
         "us_lax": {"mode": "fixed"},
         "jp_tyo": {"mode": "fixed"},
     }
-    hub.router.pty_exit_id = "direct"
+    hub.router.pty_exit_id = "oracle_sg"
     monkeypatch.setattr(ea, "accounts", lambda db, eng: {"active": "acc1", "items": [{"id": "acc1"}]})
     monkeypatch.setattr(ea, "choose", lambda db, eng, req, allow_initial_default=False: req)
     monkeypatch.setattr(ea, "account_exit_id", lambda db, eng, acc: "us_lax" if eng == "codex" else "")

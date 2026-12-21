@@ -110,7 +110,7 @@ function createFixtureState() {
     last_status: 'done',
     preferred_engine: 'agy',
     preferred_model: 'gemini-2.5-pro',
-    workspace_dir: '/opt/crewdeck/workspaces/default',
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
     created_at: nowSec - 300,
     updated_at: nowSec - 30,
   };
@@ -120,7 +120,7 @@ function createFixtureState() {
     running: false,
     last_status: 'done',
     preferred_engine: 'agy',
-    workspace_dir: '/opt/crewdeck/workspaces/default',
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
     created_at: nowSec - 240,
     updated_at: nowSec - 90,
   };
@@ -135,7 +135,7 @@ function createFixtureState() {
       id: 'sp_seed',
       name: '官网改版',
       goal: '两周内上线新版官网并完成静态资源迁移',
-      workspace_dir: '/opt/crewdeck/workspaces/default',
+      workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
       pending_approvals: 0,
       created_at: nowSec - 86400,
       updated_at: nowSec - 600,
@@ -254,12 +254,12 @@ async function runBrowserMatrix() {
       return json({
         threads: [stateRef.thread, stateRef.thread2],
         thread_history_enabled: true,
-        workspaces: [{ path: '/opt/crewdeck/workspaces/default', name: '默认工作区' }],
+        workspaces: [{ path: '/data/apps/tail-ai-hub/workspaces/default', name: '默认工作区' }],
         engines: [
           { id: 'agy', name: 'AGY (Gemini)', logged_in: true, models: ['gemini-2.5-pro'], default_model: 'gemini-2.5-pro', auth_detail: '已授权官方账号' },
         ],
         engine_accounts: { agy: { active: 'default', items: [{ id: 'default', name: '默认账号' }] } },
-        exits: [{ id: 'residential', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }],
+        exits: [{ id: 'home_att', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }],
         context_windows: {},
       });
     }
@@ -291,7 +291,7 @@ async function runBrowserMatrix() {
         id: stateRef.nextSpaceId(),
         name: body.name || '未命名空间',
         goal: body.goal || '',
-        workspace_dir: '/opt/crewdeck/workspaces/default',
+        workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
         pending_approvals: 0,
         created_at: Math.floor(Date.now() / 1000),
         updated_at: Math.floor(Date.now() / 1000),

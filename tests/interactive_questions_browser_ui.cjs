@@ -18,7 +18,7 @@ const CHROMIUM = process.env.CHROMIUM_BIN || '/tmp/chromium';
 const LOAD_FROM_SOURCE = process.env.IQ_LOAD_FROM_SRC === '1';
 const SHOT_DIR = (process.env.IQ_SHOT_DIR || '').trim();
 const THREAD_ID = 'a1b2c3d4e5f6';
-const WORKSPACE = '/opt/crewdeck/workspaces/default';
+const WORKSPACE = '/data/apps/tail-ai-hub/workspaces/default';
 const INITIAL_QUESTION_ID = 'iq-live-three-questions';
 const FOLLOWUP_QUESTION_ID = 'iq-followup-websocket-question';
 const MULTI_FIRST_QUESTION_ID = 'iq-multi-stream-first';

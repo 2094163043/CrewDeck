@@ -144,20 +144,135 @@ def rewrite_workbuddy_auth_url(url: str, engine: str = "") -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
+def _ext_login_policy(engine: str) -> dict[str, Any]:
+    """读取 ext:<slug> 外部 CLI 的已发现可执行文件与登录白名单元数据。"""
+    cli_id = engine.split(':', 1)[1]
+    row: dict[str, Any] | None = None
+    try:
+        from . import cli_discovery as cd
+        try:
+            result = cd.scan_discovered_clis(None)
+            for item in result.get("items", []) + result.get("custom_clis", []):
+                if item.get("id") == cli_id:
+                    row = dict(item)
+                    break
+        except Exception:
+            row = None
+        if row is None:
+            row = next((dict(item) for item in cd.CLI_CATALOG if item.get("id") == cli_id), None)
+            if row is not None:
+                for name in row.get("binaries") or []:
+                    resolved = cd._resolve_binary(name, cd._search_dirs(None))
+                    if resolved:
+                        row["binary_path"] = resolved
+                        break
+    except Exception:
+        row = None
+    if row is None:
+        return {}
+    raw_login = row.get("login_args", row.get("login_cmd"))
+    if isinstance(raw_login, (list, tuple)):
+        login_args = [str(x) for x in raw_login]
+    elif isinstance(raw_login, str) and raw_login.strip():
+        try:
+            tokens = shlex.split(raw_login)
+        except ValueError:
+            return {}
+        login_args = tokens[1:] if len(tokens) > 1 else []
+    else:
+        login_args = []
+    raw_status = row.get("status_args", row.get("status_cmd"))
+    if isinstance(raw_status, (list, tuple)):
+        status_args = [str(x) for x in raw_status]
+    elif isinstance(raw_status, str) and raw_status.strip():
+        try:
+            status_args = shlex.split(raw_status)
+        except ValueError:
+            status_args = raw_status.split()
+    else:
+        status_args = []
+    names: set[str] = set()
+    binary = str(row.get("binary_path") or row.get("binary") or "").strip()
+    if binary:
+        names.add(binary)
+        names.add(os.path.basename(binary))
+        try:
+            real = os.path.realpath(binary)
+            names.add(real)
+            names.add(os.path.basename(real))
+        except OSError:
+            pass
+    for candidate in row.get("binaries") or []:
+        text = str(candidate or "").strip()
+        if text:
+            names.add(text)
+            names.add(os.path.basename(text))
+    return {
+        "names": names,
+        "login_args": login_args,
+        "status_args": status_args,
+        "config_dir_flag": str(row.get("config_dir_flag") or "").strip(),
+    }
+
+
+def _ext_command_args_allowed(args: list[str], policy: dict[str, Any]) -> bool:
+    """校验外部 CLI 登录参数仅命中声明的 login/status/--config-dir 白名单。"""
+    if not args:
+        return True
+    login_args = policy.get("login_args") or []
+    status_args = policy.get("status_args") or []
+    if login_args and args == login_args:
+        return True
+    if status_args and args == status_args:
+        return True
+    flag = str(policy.get("config_dir_flag") or "").strip()
+    if flag:
+        if args[0] == flag and len(args) >= 2:
+            value = args[1]
+            rest = args[2:]
+            if value and not value.startswith("-") and (
+                not rest or (login_args and rest == login_args) or (status_args and rest == status_args)
+            ):
+                return True
+        if args[0].startswith(flag + "="):
+            value = args[0][len(flag) + 1:]
+            rest = args[1:]
+            if value and (
+                not rest or (login_args and rest == login_args) or (status_args and rest == status_args)
+            ):
+                return True
+    return False
+
+
 def valid_embedded_login(engine, command):
-    """校验内嵌终端初始命令：放行各引擎 ENGINE_SPECS 声明的登录与查额度命令，拒绝任意注入。"""
+    """校验内嵌终端初始命令：放行各引擎声明的登录与查额度命令，拒绝任意注入。"""
     command = str(command or '').strip()
     if engine == 'deepseek':
         # DeepSeek Harness 仅放行专用凭据配置脚本与只读诊断命令。
-        return command in ('/opt/crewdeck/bin/dsh-auth', '/opt/crewdeck/bin/dsh-auth', 'dsh --version', 'dsh web --no-open')
+        return command in ('/data/apps/crewdeck-hub/bin/dsh-auth', '/data/apps/tail-ai-hub/bin/dsh-auth', 'dsh --version', 'dsh web --no-open')
     if engine == 'pi':
         return command in ('pi', 'pi --list-models') or bool(re.fullmatch(r'pi auth login [a-zA-Z0-9][a-zA-Z0-9._-]*', command))
-    if engine == 'openclaw':
-        return command in ('openclaw configure', 'openclaw onboard',
-                           'openclaw models status', 'openclaw models list')
+    if isinstance(engine, str) and engine.startswith('ext:'):
+        if not ea.is_discovered_engine(engine):
+            return False
+        # 拒绝管道、分号、重定向、命令替换等 shell 元字符。
+        if re.search(r"[|;&><`\n\r\x00]", command) or '$(' in command or '${' in command:
+            return False
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            return False
+        if not tokens:
+            return True
+        policy = _ext_login_policy(engine)
+        names = policy.get("names") or set()
+        first = tokens[0]
+        if first not in names and os.path.basename(first) not in names:
+            return False
+        return _ext_command_args_allowed(tokens[1:], policy)
     spec = ENGINE_SPECS.get(engine)
     if not isinstance(spec, dict):
-        # 未指定引擎或扩展引擎保持原有宽松放行，避免破坏通用终端与自定义入口。
+        # 未指定引擎保持原有宽松放行，避免破坏通用终端与自定义入口。
         return True
     if not command:
         return True
@@ -250,15 +365,13 @@ class InteractivePtySession:
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["LANG"] = "en_US.UTF-8"
-        env["MUSE_NO_AUTO_UPDATE"] = "1"
-        # 无桌面服务器环境下阻止 muse login 按回车尝试调用本地浏览器报错
         env.setdefault("BROWSER", "/bin/true")
         env = self._build_cli_env(env)
 
         target_uid: int | None = None
         target_gid: int | None = None
         try:
-            pw = pwd.getpwnam("crewdeck")
+            pw = pwd.getpwnam("tailai")
             env["HOME"] = pw.pw_dir
             env["USER"] = pw.pw_name
             env["LOGNAME"] = pw.pw_name
@@ -295,7 +408,7 @@ class InteractivePtySession:
 
         os.close(slave_fd)
         fl = fcntl.fcntl(master_fd, fcntl.F_GETFL)
-        fcntl.fcntl(master_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        fcntl.fcntl(master_fd, fcntl.F_SETFL, fl | getattr(os, 'O_NONBLOCK', 0))
         self.master_fd = master_fd
         self.pid = pid
 
@@ -316,7 +429,7 @@ class InteractivePtySession:
         env = cli_platform.ensure_runner_env(
             os.environ.copy(), default_home=ea._default_home(self.engine),
         )
-        env.update(TERM="xterm-256color", COLORTERM="truecolor", MUSE_NO_AUTO_UPDATE="1")
+        env.update(TERM="xterm-256color", COLORTERM="truecolor")
         env = self._build_cli_env(env)
         return ea.environment(env, self.engine, self.account)
 

@@ -928,10 +928,10 @@ def test_claim_lease_mutex_prevents_double_send(db):
     service_b = ThreadRelayService(db, runner_b, instance_id='slot-green')
     relay_dict = db.get_thread_relay(relay['id'])
     finish_thread(db, upstream['id'])
-    # 模拟已登记齐活后的陈旧快照被多实例并发消费。
+    # 模拟已登记齐活后的陈旧快照被蓝绿双槽并发消费。
     relay_dict = db.record_relay_upstream_outcome(upstream['id'], 'done')[0]
 
-    # 模拟同一齐活事件被多实例并发消费。
+    # 模拟同一齐活事件被蓝绿双槽并发消费。
     async def both():
         return await asyncio.gather(
             service_a._execute_relay(relay_dict), service_b._execute_relay(relay_dict))

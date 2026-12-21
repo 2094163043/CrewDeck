@@ -249,7 +249,7 @@ def test_subagent_lock_stays_enforced_while_main_turn_stays_nonblocking(manager,
         sa_result = asyncio.run(harness.run_harness_subagent(
             'codex', '并发子代理写冲突', str(workspace), db=db, timeout_sec=30,
             run_id='sa_waiter_2', subagent_depth=0, allowed_paths=['src/a'],
-            thread_id=other_sa_thread['id'], lock_wait_sec=0))
+            thread_id=other_sa_thread['id'], lock_wait_sec=0, isolation_mode='off'))
         assert not sa_result['ok'] and '等待工作区写锁超时' in sa_result['error']
         assert '「子代理宿主」子代理2' in sa_result['error']
 

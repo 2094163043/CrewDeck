@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from modules import auth_core, config as hub_config
 from modules.cli_runners import ThreadRunManager
 from modules.db import HubDatabase
+from modules.edge_router import create_router, forward_headers
 from modules.event_connectors import EventTriggerManager
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
@@ -64,14 +65,14 @@ def test_network_access_modes_and_lan_cidrs(monkeypatch):
     monkeypatch.delenv("HUB_ALLOWED_CIDRS", raising=False)
     assert hub_config.get_access_mode() == "private"
     assert hub_config.is_network_access_allowed("127.0.0.1") is True
-    assert hub_config.is_network_access_allowed("100." + "64.0.9") is True
-    assert hub_config.is_network_access_allowed("192.168.1.25") is False  # privacy-audit: ignore
+    assert hub_config.is_network_access_allowed("192.0.2.1") is True
+    assert hub_config.is_network_access_allowed("192.168.1.25") is False
     assert hub_config.is_network_access_allowed("203.0.113.10") is False
 
     # 追加局域网段后放行对应内网，仍拒绝公网。
     monkeypatch.setenv("HUB_ALLOWED_CIDRS", "192.168.0.0/16, 10.0.0.0/8, invalid-cidr")
-    assert hub_config.is_network_access_allowed("192.168.1.25") is True  # privacy-audit: ignore
-    assert hub_config.is_network_access_allowed("127.0.0.1", x_real_ip="10.20.30.40") is True  # privacy-audit: ignore
+    assert hub_config.is_network_access_allowed("192.168.1.25") is True
+    assert hub_config.is_network_access_allowed("127.0.0.1", x_real_ip="10.20.30.40") is True
     assert hub_config.is_network_access_allowed("127.0.0.1", x_real_ip="203.0.113.10") is False
 
     # password 模式网络层放行，交由应用层账号密码强制拦住。
@@ -257,6 +258,15 @@ def test_cli_reset_password_invalidates_old_cookie(tmp_path):
     assert int(db.get_setting("access_auth_version")) >= 2
 
 
+def test_edge_router_respects_access_mode_and_keeps_internal_local(monkeypatch):
+    router = create_router()
+    monkeypatch.setenv("HUB_ACCESS_MODE", "password")
+    with TestClient(router) as client:
+        # 内部控制面即便在 password 模式下也绝不放行公网转发头或外部控制请求。
+        r_int = client.get("/internal/runtime-status", headers={"X-Forwarded-For": "203.0.113.8"})
+        assert r_int.status_code == 403
+
+
 def _make_password_app(tmp_path, monkeypatch):
     return _make_app(
         tmp_path,
@@ -415,6 +425,34 @@ def test_admin_node_ws_bypass_survives_public_session_revocation(tmp_path, monke
             assert closed.value.code == 4401
             admin_ws.send_text("ping")
             assert admin_ws.receive_json() == {"type": "pong"}
+
+
+def test_edge_router_strips_spoofed_headers_from_non_loopback_and_preserves_loopback_proxy():
+    spoofed = [
+        (b"X-TailAI-Admin-Node", b"1"),
+        (b"x-tailai-admin-node-token", b"node-secret"),
+        (b"X-Real-IP", b"127.0.0.1"),
+        (b"X-Forwarded-For", b"127.0.0.1"),
+        (b"X-Forwarded-Proto", b"https"),
+        (b"host", b"example.com"),
+    ]
+    forwarded = forward_headers({"headers": spoofed, "client": ("203.0.113.9", 50000)})
+    forwarded_map = dict(forwarded)
+    assert b"x-tailai-admin-node" not in forwarded_map
+    assert b"x-tailai-admin-node-token" not in forwarded_map
+    assert b"x-forwarded-proto" not in forwarded_map
+    assert forwarded_map[b"x-forwarded-for"] == b"203.0.113.9"
+    assert forwarded_map[b"x-real-ip"] == b"203.0.113.9"
+    assert forwarded_map[b"host"] == b"example.com"
+
+    trusted = forward_headers({"headers": spoofed, "client": ("127.0.0.1", 50000)})
+    assert (b"x-tailai-admin-node", b"1") in trusted
+    assert (b"x-tailai-admin-node-token", b"node-secret") in trusted
+    assert (b"x-real-ip", b"127.0.0.1") in trusted
+    assert (b"x-forwarded-for", b"127.0.0.1") in trusted
+    assert (b"x-forwarded-proto", b"https") in trusted
+    fallback = forward_headers({"headers": [], "client": ("::1", 50000)})
+    assert fallback == [(b"x-forwarded-for", b"::1")]
 
 
 def test_password_mode_rate_limit_uses_independent_real_forwarded_ips(tmp_path, monkeypatch):

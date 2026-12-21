@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
+from modules import account_failover as af
 from modules import auth_core
 from modules import engine_accounts as ea
 from modules import gateway_bridge as gb
@@ -236,3 +238,105 @@ def test_turn_outcome_complete_in_threads_bootstrap_and_thread_state(api, monkey
     assert changed.status_code == 200, changed.text
     state = next(event for event in events if event.get("type") == "thread_state")
     assert state["thread"]["turn_outcome"] == expected[state["thread"]["id"]]
+
+
+def _decorated_analytics_fixture(days=7):
+    analytics = _analytics(days)
+    analytics["by_account"] = [{
+        "engine": "codex",
+        "account_id": "acct-a1",
+        "account_name": "acct-a1",
+        "historical_account_name": "",
+        "input_tokens": 100,
+        "cached_tokens": 10,
+        "output_tokens": 20,
+        "reasoning_tokens": 5,
+        "total_tokens": 120,
+        "calls": 1,
+        "cost_usd": 0.01,
+        "last_used_at": 1.0,
+        "models": [],
+    }]
+    return analytics
+
+
+@pytest.mark.parametrize("flag", ["0", "false"])
+def test_analytics_only_include_cycles_zero_skips_cooldowns_and_window_usage(api, monkeypatch, flag):
+    db, app = api
+    analytics = _decorated_analytics_fixture(7)
+    query = Mock(return_value=analytics)
+    monkeypatch.setattr(db, "query_usage_analytics", query)
+    monkeypatch.setattr(
+        ea, "accounts",
+        lambda _db, engine: (
+            {"active": "acct-a1", "items": [{"id": "acct-a1", "name": "主账号"}]}
+            if engine == "codex" else {"active": "", "items": []}
+        ),
+    )
+    monkeypatch.setattr(ea, "all_workbuddy_accounts", lambda _db: {"items": []})
+    cooldowns = Mock(side_effect=AssertionError("include_cycles=0 不应查询冷却"))
+    monkeypatch.setattr(af, "list_active_cooldowns", cooldowns)
+    window_usage = Mock(side_effect=AssertionError("include_cycles=0 不应重算周期"))
+    monkeypatch.setattr(db, "query_account_window_usage", window_usage)
+
+    response = _get(app, f"/api/usage/summary?days=7&analytics_only=1&include_cycles={flag}")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["days"] == 7
+    assert payload["analytics_only"] is True
+    assert payload["include_cycles"] is False
+    assert payload["analytics"] == payload["usage"]
+    assert payload["analytics"]["by_account"][0]["account_name"] == "主账号"
+    assert "account_cycles" not in payload
+    query.assert_called_once_with(days=7)
+    cooldowns.assert_not_called()
+    window_usage.assert_not_called()
+
+
+def test_analytics_only_default_include_cycles_keeps_cycles_and_single_group_scan(api, monkeypatch):
+    db, app = api
+    analytics = _decorated_analytics_fixture(7)
+    monkeypatch.setattr(db, "query_usage_analytics", Mock(return_value=analytics))
+    scanned_engines = []
+
+    def fake_accounts(_db, engine):
+        scanned_engines.append(engine)
+        if engine == "codex":
+            return {"active": "acct-a1", "items": [{"id": "acct-a1", "name": "主账号"}]}
+        return {"active": "", "items": []}
+
+    monkeypatch.setattr(ea, "accounts", fake_accounts)
+    now = time.time()
+    cooldown_rows = [{
+        "engine": "codex",
+        "account_id": "acct-a1",
+        "account_name": "主账号",
+        "until": now + 3600,
+        "scope": "account",
+        "bucket": "all",
+        "model": "",
+        "kind": "rate_limit",
+        "is_429": True,
+    }]
+    cooldowns = Mock(return_value=cooldown_rows)
+    monkeypatch.setattr(af, "list_active_cooldowns", cooldowns)
+    window_usage = Mock(return_value={})
+    monkeypatch.setattr(db, "query_account_window_usage", window_usage)
+
+    response = _get(app, "/api/usage/summary?days=7&analytics_only=1")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["analytics_only"] is True
+    assert "include_cycles" not in payload
+    assert payload["analytics"]["by_account"][0]["account_name"] == "主账号"
+    entries = payload.get("account_cycles")
+    assert isinstance(entries, list) and entries
+    entry = entries[0]
+    assert entry["engine"] == "codex"
+    assert entry["account_id"] == "acct-a1"
+    assert entry["cooldowns"] and entry["cooldowns"][0]["cycle_usage"]["scope"] == "account"
+    cooldowns.assert_called_once()
+    window_usage.assert_called_once()
+    # 同一请求内各引擎账号组只允许扫描一次。
+    assert len(scanned_engines) == len(set(scanned_engines))

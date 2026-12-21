@@ -32,7 +32,7 @@ def db(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(('TAILAI_DEFAULT_SUBAGENT', 'TAILAI_PARENT_', 'TAILAI_DELEGATE_', 'TAILAI_SUBAGENT_')):
             monkeypatch.delenv(key)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setattr(ea, 'HOME_DIR', home)
@@ -491,7 +491,7 @@ def test_acceptance_cmd_and_blind_review_fail_then_pass(db, work, monkeypatch):
 def test_acceptance_exhausts_rounds_marks_failed_and_persists(db, work, monkeypatch):
     db.create_subagent_run('sa_fail_2', thread_id='t1', message_id=1, parent_run_id='', depth=1,
                            harness='codex', harness_name='Codex', model='m', effort='high',
-                           permission_mode='auto', exit_id='direct', workspace_dir=str(work), task='t')
+                           permission_mode='auto', exit_id='oracle_sg', workspace_dir=str(work), task='t')
     once = AsyncMock(side_effect=[_exec_res('sa_fail_1', files=['a.py']), _exec_res('sa_fail_2', files=['a.py'])])
     monkeypatch.setattr(harness, '_run_harness_subagent_once', once)
     bad_cmd = f'{sys.executable} -c "import sys; print(\'boom\'); sys.exit(2)"'

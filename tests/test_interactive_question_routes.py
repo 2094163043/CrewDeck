@@ -190,13 +190,13 @@ async def test_live_question_full_chain_state_snapshot_ws_and_response(hub, monk
         response = await hub.client.post(hub.url + '/question-response', json={
             'question_id': pending['id'],
             'answers': {'scope': {'selected': ['all'], 'other_text': '先保留回归测试'}},
-            'note': '注意兼容多实例',
+            'note': '注意兼容蓝绿双槽',
         })
         assert response.status_code == 200, response.text
         assert response.json()['summary'] == '已提交 1 题回答'
         assert live.future.done()
         assert live.future.result()['answers']['scope']['other_text'] == '先保留回归测试'
-        assert live.future.result()['note'] == '注意兼容多实例'
+        assert live.future.result()['note'] == '注意兼容蓝绿双槽'
         assert live.responses[0]['action'] == 'submit'
         restored = hub.runner.enrich_thread_state(hub.db.get_thread(hub.tid))
         assert restored['awaiting_input'] is False

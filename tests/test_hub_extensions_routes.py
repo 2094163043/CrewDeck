@@ -317,12 +317,12 @@ class TestCliDiscovery:
         assert resp.json()["scan"]["acp_registry"]["extension_count"] == 36
         assert sync.call_args.kwargs == {"proxy_url": None}
         scan.assert_called_once()
-        with_json = client.post("/api/cli-discovery/sync-registry", json={"exit_id": "direct"})
+        with_json = client.post("/api/cli-discovery/sync-registry", json={"exit_id": "oracle_sg"})
         assert with_json.status_code == 200, with_json.text
         assert with_json.json()["ok"] is True
         assert scan.call_count == 2
         sync.side_effect = RuntimeError("ACP 官方目录同步失败，已保留原有缓存")
-        failed = client.post("/api/cli-discovery/sync-registry", json={"exit_id": "direct"})
+        failed = client.post("/api/cli-discovery/sync-registry", json={"exit_id": "oracle_sg"})
         assert failed.status_code == 502
         assert "保留原有缓存" in failed.json()["detail"]
         assert scan.call_count == 2

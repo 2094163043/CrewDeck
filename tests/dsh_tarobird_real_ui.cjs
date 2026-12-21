@@ -17,7 +17,7 @@ const {setTimeout: pause} = require('node:timers/promises');
 
 const staticRoot = path.resolve(__dirname, '../static');
 const shots = '/tmp/dsh-tarobird-verify';
-const wsDir = '/opt/crewdeck';
+const wsDir = '/data/apps/tail-ai-hub';
 const viewports = [[1440, 900], [1024, 768], [820, 1180], [390, 844]];
 const themes = ['light', 'dark'];
 

@@ -353,7 +353,7 @@ def test_capture_creates_new_memories():
 def test_capture_scope_attribution():
     db = FakeMemoryDB()
     capture_explicit_memories(db, '记住：项目X截止周五', space_id='sp1')
-    capture_explicit_memories(db, '记住：本地端口 18889', workspace_dir='/w1')
+    capture_explicit_memories(db, '记住：本地端口 18881', workspace_dir='/w1')
     capture_explicit_memories(db, '记住：我的名字叫小明')
     items = db.list_user_memories(enabled_only=True)
     by_scope = {it['scope'] for it in items}

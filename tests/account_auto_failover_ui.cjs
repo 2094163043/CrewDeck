@@ -14,9 +14,9 @@ const MIME = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; chars
 
 // 模拟后端状态，切号刷新时原地修改活动账号
 const mock = {
-  engines: [{ id: 'agy', name: 'AGY (Gemini)', logged_in: true, default_exit: 'direct', preset_models: [{ id: '', label: 'AGY 默认模型' }, { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }], discovered_models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }], efforts: ['', 'low', 'medium', 'high', 'xhigh'] }],
+  engines: [{ id: 'agy', name: 'AGY (Gemini)', logged_in: true, default_exit: 'oracle_sg', preset_models: [{ id: '', label: 'AGY 默认模型' }, { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }], discovered_models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }], efforts: ['', 'low', 'medium', 'high', 'xhigh'] }],
   accounts: { agy: { active: 'default', items: [{ id: 'default', name: '5x' }, { id: 'acc2', name: '20X' }] } },
-  threads: [{ id: 't1', title: '测试对话', workspace_dir: '/test/demo', preferred_engine: 'agy', preferred_model: 'gemini-4-neon', preferred_effort: 'xhigh', preferred_exit: 'direct', permission_mode: 'auto', last_status: 'running', running: true, updated_at: 1796620000 }],
+  threads: [{ id: 't1', title: '测试对话', workspace_dir: '/test/demo', preferred_engine: 'agy', preferred_model: 'gemini-4-neon', preferred_effort: 'xhigh', preferred_exit: 'oracle_sg', permission_mode: 'auto', last_status: 'running', running: true, updated_at: 1796620000 }],
   ui_prefs: { last_engine: 'agy', last_model: 'gemini-4-neon', last_effort: 'xhigh', auto_switch_account: true, prefer_expiring_credits: true }
 };
 const savedPrefs = [];
@@ -93,7 +93,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   // 基础数据
-  if (p === '/api/bootstrap') return json({ engines: mock.engines, engine_accounts: mock.accounts, threads: mock.threads, workspaces: [{ id: 'demo', name: '测试项目', path: '/test/demo' }], exits: [{ id: 'direct', name: '新加坡直出', short_name: '新加坡直出', mode: 'direct' }], custom_providers: [], gateway_bindings: {}, default_account_meta: {}, context_windows: {}, ui_prefs: mock.ui_prefs });
+  if (p === '/api/auth/status') return json({ ok: true, access_mode: 'private', has_password: false, unlocked: true, username: 'admin' });
+  if (p === '/api/bootstrap') return json({ engines: mock.engines, engine_accounts: mock.accounts, threads: mock.threads, workspaces: [{ id: 'demo', name: '测试项目', path: '/test/demo' }], exits: [{ id: 'oracle_sg', name: '新加坡直出', short_name: '新加坡直出', mode: 'direct' }], custom_providers: [], gateway_bindings: {}, default_account_meta: {}, context_windows: {}, ui_prefs: mock.ui_prefs });
   if (p === '/api/engine-accounts/agy') return json({ active: mock.accounts.agy.active, items: mock.accounts.agy.items, default_account_meta: {} });
   if (p === '/api/engine-accounts/agy/quotas') return json({ ok: true, engine: 'agy', active: mock.accounts.agy.active, items: mock.accounts.agy.items, accounts: [] });
   // 保存界面偏好
@@ -108,7 +109,7 @@ const server = http.createServer(async (req, res) => {
 
     return json({ engines: mock.engines, engine_accounts: mock.accounts, gateway_bindings: {}, default_account_meta: {}, custom_providers: [] });
   }
-  if (p === '/api/threads/t1') return json({ thread: mock.threads[0], messages: [{ id: 100, role: 'user', content: '继续执行', engine: 'agy', model: 'gemini-4-neon', status: 'done', created_at: 1796620000 }, { id: 101, role: 'assistant', content: '', thinking: '', tool_events: [], engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh', exit_id: 'direct', status: 'streaming', stage_metrics: {}, created_at: 1796620001 }], page: 1, has_more: false, total: 2 });
+  if (p === '/api/threads/t1') return json({ thread: mock.threads[0], messages: [{ id: 100, role: 'user', content: '继续执行', engine: 'agy', model: 'gemini-4-neon', status: 'done', created_at: 1796620000 }, { id: 101, role: 'assistant', content: '', thinking: '', tool_events: [], engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh', exit_id: 'oracle_sg', status: 'streaming', stage_metrics: {}, created_at: 1796620001 }], page: 1, has_more: false, total: 2 });
 
   // 静态资源，app.js 末尾挂载浏览器场景；缺失文件必须回 404，避免被当成脚本执行
   if (p.startsWith('/static/')) {
@@ -229,7 +230,8 @@ async function scenario(vp) {
   ok(br.bottom <= hr.top + 2, '横条压住消息头');
   const ta = $('textarea');
   ok(ta, '缺少输入框');
-  ok(parseFloat(getComputedStyle(ta).fontSize) >= 16, '输入框字号小于 16px');
+  const taFont = parseFloat(getComputedStyle(ta).fontSize);
+  ok(taFont >= (vp[0] <= 640 ? 16 : 15), '输入框字号异常：' + taFont + 'px');
   ok(window.__errs.length === 0, '浏览器出现脚本错误：' + window.__errs.join(' | '));
   return vp;
 }

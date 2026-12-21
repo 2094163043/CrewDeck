@@ -261,6 +261,24 @@ async def test_pi_session_name_at_bind_and_turn_end(monkeypatch):
     assert acc.native_title == 'Pi 更新标题'
 
 
+def test_title_prompts_forbid_fixed_project_prefix():
+    for prompt in (titles._SYSTEM_PROMPT, titles._LOCAL_SYSTEM_PROMPT):
+        assert '不要在标题开头添加' in prompt
+        assert 'CrewDeck Hub' in prompt and '当前项目' in prompt
+
+
+@pytest.mark.anyio
+async def test_apply_native_cli_title_strips_redundant_prefix(db, runner):
+    tid = db.create_thread()['id']
+    db.update_thread(tid, title='旧标题', title_source='heuristic')
+    assert titles.apply_native_cli_title(db, runner, tid, 'CrewDeck Hub：修复附件预览') == '修复附件预览'
+    assert db.get_thread(tid)['title'] == '修复附件预览'
+    manual = db.create_thread()['id']
+    db.update_thread(manual, title='手动标题', title_source='manual')
+    assert titles.apply_native_cli_title(db, runner, manual, 'CrewDeck Hub：修复附件预览') == ''
+    assert db.get_thread(manual)['title'] == '手动标题'
+
+
 @pytest.mark.anyio
 async def test_native_title_callback_writes_cli_and_skips_auto(db, runner):
     tid = db.create_thread()['id']
@@ -283,7 +301,6 @@ async def test_native_title_callback_writes_cli_and_skips_auto(db, runner):
 
 def test_manual_rename_broadcast_and_codex_writeback(db, runner, monkeypatch):
     from modules import http_routes
-    monkeypatch.setattr(http_routes, 'inspect_muse_account_config', lambda *_: {})
     monkeypatch.setattr(runner, 'inspect_engines_status', AsyncMock(return_value={}))
     monkeypatch.setattr(runner.exit_router, 'list_exits_with_status', AsyncMock(return_value=[]))
     sync = Mock()
@@ -299,6 +316,82 @@ def test_manual_rename_broadcast_and_codex_writeback(db, runner, monkeypatch):
     event = events.get_nowait()
     assert event['type'] == 'thread_state' and event['title_updated'] is True
     assert event['thread']['title'] == '手动新标题'
+
+
+@pytest.mark.anyio
+async def test_ai_title_not_overwritten_by_native_cli(db, runner):
+    tid = db.create_thread()['id']
+    db.add_message(tid, 'user', '修复附件预览')
+    db.update_thread(tid, title='中文 AI 标题', title_source='ai')
+    assert titles.apply_native_cli_title(db, runner, tid, 'AI 摘要', engine='codex') == ''
+    assert titles.apply_native_cli_title(db, runner, tid, 'New English Title', engine='agy') == ''
+    thread = db.get_thread(tid)
+    assert thread['title'] == '中文 AI 标题' and thread['title_source'] == 'ai'
+
+
+@pytest.mark.anyio
+async def test_agy_english_native_title_keeps_chinese_heuristic_title(db, runner):
+    tid = db.create_thread()['id']
+    db.add_message(tid, 'user', '排查接口 429 限流')
+    db.update_thread(tid, title='排查接口限流原因', title_source='heuristic')
+    assert titles.apply_native_cli_title(db, runner, tid, '429 Rate Limit', engine='agy',
+                                         user_prompt='排查接口 429 限流') == ''
+    thread = db.get_thread(tid)
+    assert thread['title'] == '排查接口限流原因' and thread['title_source'] == 'heuristic'
+
+
+@pytest.mark.anyio
+async def test_agy_duplicate_native_title_keeps_chinese_heuristic_title(db, runner):
+    other = db.create_thread()['id']
+    db.update_thread(other, title='429 Rate Limit', title_source='cli')
+    tid = db.create_thread()['id']
+    db.add_message(tid, 'user', '排查接口限流')
+    db.update_thread(tid, title='排查接口限流原因', title_source='heuristic')
+    assert titles.apply_native_cli_title(db, runner, tid, '429 Rate Limit', engine='agy',
+                                         user_prompt='排查接口限流') == ''
+    thread = db.get_thread(tid)
+    assert thread['title'] == '排查接口限流原因' and thread['title_source'] == 'heuristic'
+
+
+@pytest.mark.anyio
+async def test_auto_title_upgrades_agy_english_and_duplicate_cli_titles(db, runner, monkeypatch):
+    calls = []
+
+    async def fake_generate(db_, exit_router, messages, **kwargs):
+        calls.append(kwargs)
+        return dict(title='中文升级标题%d' % len(calls), provider='custom_main',
+                    provider_name='内网渠道', model='gpt-6-luna', fallback_used=False)
+
+    monkeypatch.setattr(titles, 'generate_thread_title', fake_generate)
+    english = db.create_thread()['id']
+    db.add_message(english, 'user', '修复 429 限流')
+    db.add_message(english, 'assistant', '已完成')
+    db.update_thread(english, title='429 Rate Limit', title_source='cli')
+    assert titles._needs_agy_cli_upgrade(db, db.get_thread(english)) is True
+    task = titles.schedule_auto_title(db, runner.exit_router, runner, english)
+    assert task is not None
+    await task
+    thread = db.get_thread(english)
+    assert thread['title_source'] == 'ai' and thread['title'].startswith('中文升级标题')
+
+    duplicate = db.create_thread()['id']
+    db.add_message(duplicate, 'user', '重复标题场景')
+    db.add_message(duplicate, 'assistant', '已完成')
+    db.update_thread(duplicate, title='通用标题', title_source='cli')
+    other = db.create_thread()['id']
+    db.update_thread(other, title='通用标题', title_source='cli')
+    assert titles._needs_agy_cli_upgrade(db, db.get_thread(duplicate)) is True
+    task = titles.schedule_auto_title(db, runner.exit_router, runner, duplicate)
+    assert task is not None
+    await task
+    assert db.get_thread(duplicate)['title_source'] == 'ai'
+
+    # 普通不重名的中文原生标题仍跳过自动重生成。
+    codex = db.create_thread()['id']
+    db.add_message(codex, 'user', '修复附件预览')
+    db.update_thread(codex, title='CLI 标题', title_source='cli', preferred_engine='codex')
+    assert titles._needs_agy_cli_upgrade(db, db.get_thread(codex)) is False
+    assert titles.schedule_auto_title(db, runner.exit_router, runner, codex) is None
 
 
 def test_relay_and_history_render_escape_without_mutating(db):

@@ -279,7 +279,7 @@ function findChromium() {
     process.env.CHROMIUM_BIN,
     process.env.TAILAI_CHROMIUM,
     '/tmp/chromium',
-    '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
+    '/data/apps/tail-ai-hub/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
   ].find(file => file && fs.existsSync(file));

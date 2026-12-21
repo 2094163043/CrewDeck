@@ -22,7 +22,7 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -35,11 +35,20 @@ __all__ = [
     'stat_preview_file', 'read_preview_file', 'save_preview_file',
     'render_office_to_pdf', 'list_file_git_history', 'read_file_git_revision',
     'get_office_tools_status', 'build_download_headers', 'resolve_file_within_workspace',
+    'ARTIFACT_WORKSPACE_TOKEN', 'GLOBAL_READONLY_WORKSPACE_TOKEN',
+    'split_path_line_anchor', 'resolve_artifact_file',
+    'resolve_global_readonly_file', 'resolve_preview_location',
+    'resolve_authorized_readonly_file',
+    'normalize_local_file_input',
     'BrowserPreviewStore', 'register_browser_preview_routes',
     'BROWSER_PREVIEW_MAX_SNAPSHOTS', 'BROWSER_PREVIEW_MAX_CONSOLE_ITEMS',
     'BROWSER_PREVIEW_MAX_NETWORK_ITEMS',
 ]
 
+# 受控只读产物工作区哨兵值：仅允许 HOME_DIR 下白名单产物目录
+ARTIFACT_WORKSPACE_TOKEN = '__artifact__'
+# 全局普通文件只读预览哨兵值：仅允许工作区外非敏感普通文件只读预览
+GLOBAL_READONLY_WORKSPACE_TOKEN = '__global_readonly__'
 MAX_TEXT_BYTES = 1024 * 1024
 CACHE_MAX_FILES = 50
 CACHE_MAX_BYTES = 200 * 1024 * 1024
@@ -48,6 +57,10 @@ GIT_BLOB_LIMIT = 4 * 1024 * 1024
 DIFF_MAX_CHARS = 256 * 1024
 SOFFICE_PATH = Path('/usr/local/bin/soffice')
 _REV_RE = re.compile(r'^[a-zA-Z0-9._~^/]{1,64}$')
+_HASH_LINE_ANCHOR_RE = re.compile(
+    r'^(?P<base>.+?)#L(?P<start>\d+)(?:-L?(?P<end>\d+))?$', re.IGNORECASE)
+_COLON_LINE_ANCHOR_RE = re.compile(
+    r'^(?P<base>.+?):(?P<start>\d+)(?:-(?P<end>\d+))?(?::(?P<col>\d+))?$')
 
 # 敏感文件名：命中即拒绝读取、保存、列举与历史查看
 _SENSITIVE_NAMES = frozenset({'credentials.json', 'auth.json', 'id_rsa', 'id_ed25519'})
@@ -59,6 +72,36 @@ _IGNORED_DIRS = frozenset({
     '.ssh', '.gnupg', '.aws', '.kube', '.docker',
 })
 _SYSTEM_ROOTS = tuple(Path(item) for item in ('/etc', '/proc', '/sys', '/dev', '/boot', '/root'))
+
+# 全局只读预览额外敏感根：系统运行态、日志与备份目录
+_GLOBAL_SYSTEM_ROOTS = tuple(Path(item) for item in (
+    '/etc', '/proc', '/sys', '/dev', '/boot', '/root', '/run', '/var/run',
+    '/lost+found', '/var/lib', '/var/spool', '/var/mail', '/var/backups',
+))
+# 全局只读预览任意层级禁止出现的敏感目录/文件名（大小写不敏感）
+_GLOBAL_DENIED_PARTS = frozenset({
+    '.git', '.ssh', '.gnupg', '.aws', '.kube', '.docker', '.codex', '.gemini',
+    '.claude', '.engine-accounts', '.codebuddy', '.workbuddy', '.kimi-code',
+    '.kimi', '.netrc',
+})
+# 全局只读预览敏感文件名（大小写不敏感）
+_GLOBAL_SENSITIVE_NAMES = frozenset({
+    'credentials.json', 'auth.json', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
+    'authorized_keys', 'known_hosts', '.netrc', '.npmrc', '.pypirc', 'shadow',
+    'gshadow', 'sudoers', 'secrets.toml', 'secret.toml', 'secrets.json',
+    'secrets.yaml', 'secrets.yml',
+})
+# 全局只读预览敏感后缀：密钥、证书与全部常见数据库文件
+_GLOBAL_SENSITIVE_SUFFIXES = (
+    '.env', '.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.kdbx',
+    '.db', '.sqlite', '.sqlite3', '.db-wal', '.db-shm', '.db-journal',
+    '.sqlite-wal', '.sqlite-shm',
+)
+# 全局只读预览敏感关键词（大小写不敏感）
+_GLOBAL_SENSITIVE_KEYWORDS = (
+    'oauth-token', 'secret', 'private_key', 'apikey', 'api_key',
+    'access_token', 'refresh_token',
+)
 
 _TEXT_KINDS = frozenset({'code', 'markdown', 'html', 'diff', 'csv'})
 _SAVE_KINDS = frozenset({'code', 'markdown', 'html', 'csv'})
@@ -131,6 +174,97 @@ def _inside(path: Path, root: Path) -> bool:
     return path == root or path.is_relative_to(root)
 
 
+def _root_variants(root: Any) -> list[Path]:
+    """返回路径根的原始写法与 resolve 后写法，用于双重边界校验。"""
+    variants: list[Path] = []
+    try:
+        base = Path(root)
+    except (TypeError, ValueError):
+        return variants
+    variants.append(base)
+    try:
+        resolved = base.resolve()
+    except (OSError, RuntimeError):
+        return variants
+    if resolved != base:
+        variants.append(resolved)
+    return variants
+
+
+def _under_roots(path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if path == root or path.is_relative_to(root):
+            return True
+    return False
+
+
+def _home_path_roots() -> list[Path]:
+    return _root_variants(HOME_DIR)
+
+
+def _data_path_roots() -> list[Path]:
+    return _root_variants(DATA_DIR)
+
+
+def _global_sensitive_name(name: str) -> bool:
+    """判断文件名是否命中全局只读预览敏感规则（大小写不敏感）。"""
+    low = name.lower()
+    if not low:
+        return False
+    if _sensitive_name(low):
+        return True
+    if low in _GLOBAL_SENSITIVE_NAMES:
+        return True
+    if low.startswith('.env'):
+        return True
+    if low.endswith(_GLOBAL_SENSITIVE_SUFFIXES):
+        return True
+    return any(keyword in low for keyword in _GLOBAL_SENSITIVE_KEYWORDS)
+
+
+def _global_path_denied(path: Path) -> bool:
+    """校验单个词法或真实路径是否命中全局只读敏感黑名单。"""
+    if path == Path('/'):
+        return True
+    if _under_roots(path, _home_path_roots()):
+        return True
+    if _under_roots(path, _data_path_roots()):
+        return True
+    for root in _GLOBAL_SYSTEM_ROOTS:
+        if path == root or path.is_relative_to(root):
+            return True
+    for part in path.parts:
+        if part.lower() in _GLOBAL_DENIED_PARTS:
+            return True
+    return False
+
+
+def _global_input_probe(raw_path: str) -> tuple[Path, Path]:
+    """把输入路径整理为绝对词法路径并解析真实路径，拒绝盘符与 .. 穿越。"""
+    if not isinstance(raw_path, str):
+        raise ValueError('路径参数必须是字符串')
+    text = raw_path.strip()
+    if not text:
+        raise ValueError('路径不能为空')
+    if '\x00' in text or len(text) > 4096:
+        raise ValueError('路径不合法')
+    text = text.replace('\\', '/')
+    if re.match(r'^[A-Za-z]:', text):
+        raise PermissionError('路径不允许使用盘符')
+    if not text.startswith('/'):
+        text = '/' + text
+    else:
+        text = '/' + text.lstrip('/')
+    if any(part == '..' for part in text.split('/')):
+        raise PermissionError('路径不允许包含 ..')
+    try:
+        lexical = Path(text)
+        real = lexical.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError('路径解析失败') from exc
+    return lexical, real
+
+
 def _norm_rel(raw: Any, *, allow_empty: bool) -> str:
     """规范化相对路径：拒绝绝对路径、盘符、空字节与 .. 片段。"""
     if raw is None:
@@ -187,20 +321,368 @@ def classify_preview_kind(path: Path) -> tuple[str, str]:
     return 'binary', ''
 
 
+def _line_anchor_range(start_raw: Any, end_raw: Any) -> tuple[int, int]:
+    try:
+        start = int(start_raw)
+    except (TypeError, ValueError):
+        start = 1
+    start = max(1, start)
+    if end_raw is None or end_raw == '':
+        return start, start
+    try:
+        end = int(end_raw)
+    except (TypeError, ValueError):
+        end = start
+    end = max(1, end)
+    if end < start:
+        start, end = end, start
+    return start, end
+
+
+def split_path_line_anchor(path: Any) -> tuple[str, int | None, int | None]:
+    """剥离路径末尾的行号锚点，返回 (纯路径, line_start, line_end)。
+
+    支持 path:12、path:12-34、path:12:5、path#L12、path#L12-L34、path#L12-34；
+    不会误伤 Windows 盘符（如 C:\\work\\a.py 或 C:/work/a.py）。
+    """
+    text = path if isinstance(path, str) else ('' if path is None else str(path))
+    if not text:
+        return text, None, None
+    hash_match = _HASH_LINE_ANCHOR_RE.match(text)
+    if hash_match and hash_match.group('base'):
+        start, end = _line_anchor_range(hash_match.group('start'), hash_match.group('end'))
+        return hash_match.group('base'), start, end
+    colon_match = _COLON_LINE_ANCHOR_RE.match(text)
+    if colon_match:
+        base = colon_match.group('base')
+        # 单独的盘符（如 C:12）不是行号锚点。
+        if base and not re.fullmatch(r'[A-Za-z]', base):
+            start, end = _line_anchor_range(colon_match.group('start'), colon_match.group('end'))
+            return base, start, end
+    return text, None, None
+
+
+def _validate_artifact_parts(parts: list[str]) -> None:
+    """校验 HOME 相对路径是否命中只读产物白名单，并拒绝隐藏路径段。"""
+    if not parts or any(part in ('', '.', '..') for part in parts):
+        raise PermissionError('产物路径不合法')
+    hidden_indexes: list[int]
+    if (len(parts) >= 7 and parts[0] == '.engine-accounts' and parts[1] == 'agy'
+            and parts[3] == '.gemini' and parts[4] == 'antigravity-cli' and parts[5] == 'brain'):
+        hidden_indexes = [2, *range(6, len(parts))]
+    elif (len(parts) >= 4 and parts[0] == '.gemini'
+          and parts[1] == 'antigravity-cli' and parts[2] == 'brain'):
+        hidden_indexes = list(range(3, len(parts)))
+    elif (len(parts) >= 5 and parts[0] == '.engine-accounts'
+          and parts[3] in ('artifacts', 'screenshots')):
+        hidden_indexes = [1, 2, *range(4, len(parts))]
+    else:
+        raise PermissionError('产物路径不在允许的只读白名单内')
+    for index in hidden_indexes:
+        if parts[index].startswith('.'):
+            raise PermissionError('产物路径不允许包含隐藏文件或目录')
+
+
+def resolve_artifact_file(rel_path: str) -> tuple[Path, str]:
+    """严格校验 HOME_DIR 下只读产物白名单，返回 (real_target, HOME 相对 POSIX 路径)。
+
+    仅允许 AGY brain 与引擎 artifacts/screenshots 白名单目录内的普通文件；
+    隐藏路径段、'..'、敏感文件、软链逃逸与目录/缺失目标均被明确区分。
+    """
+    if not isinstance(rel_path, str):
+        raise ValueError('路径参数必须是字符串')
+    text = rel_path.strip()
+    if not text or '\x00' in text or len(text) > 4096:
+        raise ValueError('路径不合法')
+    text = text.replace('\\', '/')
+    home = Path(HOME_DIR)
+    try:
+        real_home = home.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise PermissionError('产物根目录不可用') from exc
+
+    raw_name = ''
+    if text.startswith('/'):
+        raw_path = Path(text)
+        if any(part == '..' for part in raw_path.parts):
+            raise PermissionError('产物路径不允许包含 ..')
+        lexical_parts: list[str] | None = None
+        for root in (home, real_home):
+            try:
+                lexical_parts = list(raw_path.relative_to(root).parts)
+                break
+            except ValueError:
+                continue
+        if lexical_parts is not None:
+            _validate_artifact_parts(lexical_parts)
+        try:
+            target = raw_path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise PermissionError('产物路径解析失败') from exc
+        raw_name = raw_path.name
+    else:
+        if re.match(r'^[A-Za-z]:', text):
+            raise PermissionError('产物路径不允许使用盘符')
+        parts: list[str] = []
+        for part in text.split('/'):
+            if part in ('', '.'):
+                continue
+            if part == '..':
+                raise PermissionError('产物路径不允许包含 ..')
+            parts.append(part)
+        if not parts:
+            raise ValueError('路径不能为空')
+        _validate_artifact_parts(parts)
+        raw_name = parts[-1]
+        try:
+            target = real_home.joinpath(*parts).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise PermissionError('产物路径解析失败') from exc
+
+    try:
+        rel_parts = list(target.relative_to(real_home).parts)
+    except ValueError as exc:
+        raise PermissionError('产物路径越界，不在只读白名单内') from exc
+    _validate_artifact_parts(rel_parts)
+    if _sensitive_name(raw_name) or _sensitive_name(target.name):
+        raise PermissionError('该文件属于敏感文件，禁止访问')
+    if target.is_dir():
+        raise ValueError('目标路径是目录，无法在线预览')
+    if not target.exists():
+        raise FileNotFoundError('文件不存在')
+    if not target.is_file():
+        raise PermissionError('目标不是普通文件，禁止访问')
+    rel_posix = target.relative_to(real_home).as_posix()
+    return target, rel_posix
+
+
+def resolve_global_readonly_file(raw_path: str, *, require_exists: bool = True) -> tuple[Path, str]:
+    """校验工作区外普通非敏感文件，返回 (real_target, 绝对 POSIX 路径)。
+
+    词法路径与 resolve() 真实路径做双重敏感黑名单校验：拒绝根目录、系统与数据
+    敏感根、HOME_DIR、任意层级敏感目录段、密钥/.env/数据库等敏感文件名；软链
+    逃逸到敏感目标同样被拒绝。目录抛 ValueError，缺失抛 FileNotFoundError，
+    非普通文件与越权/敏感命中抛 PermissionError。
+    """
+    lexical, target = _global_input_probe(raw_path)
+    if _global_path_denied(lexical) or _global_path_denied(target):
+        raise PermissionError('该路径属于敏感路径或目录，禁止访问')
+    if _global_sensitive_name(lexical.name) or _global_sensitive_name(target.name):
+        raise PermissionError('该文件属于敏感文件，禁止访问')
+    if target.is_dir():
+        raise ValueError('目标路径是目录，无法在线预览')
+    if require_exists:
+        if not target.exists():
+            raise FileNotFoundError('文件不存在')
+        if not target.is_file():
+            raise PermissionError('目标不是普通文件，禁止访问')
+    return target, target.as_posix()
+
+
+def _global_readonly_location(base_path: str, line_start: int | None,
+                              line_end: int | None,
+                              require_exists: bool = True) -> dict[str, Any]:
+    target, rel = resolve_global_readonly_file(base_path, require_exists=require_exists)
+    return {
+        'scope': 'global_readonly', 'readonly': True, 'workspace_root': None,
+        'workspace_dir': GLOBAL_READONLY_WORKSPACE_TOKEN, 'target': target,
+        'rel_path': rel, 'full_path': str(target), 'name': target.name,
+        'is_dir': False, 'line_start': line_start, 'line_end': line_end,
+    }
+
+
+def _artifact_location(base_path: str, line_start: int | None,
+                       line_end: int | None) -> dict[str, Any]:
+    target, rel = resolve_artifact_file(base_path)
+    return {
+        'scope': 'artifact', 'readonly': True, 'workspace_root': None,
+        'workspace_dir': ARTIFACT_WORKSPACE_TOKEN, 'target': target,
+        'rel_path': rel, 'full_path': str(target), 'name': target.name,
+        'is_dir': False, 'line_start': line_start, 'line_end': line_end,
+    }
+
+
+def _workspace_location(ws: Path, target: Path, rel: str, scope: str,
+                        line_start: int | None, line_end: int | None) -> dict[str, Any]:
+    return {
+        'scope': scope, 'readonly': False, 'workspace_root': ws,
+        'workspace_dir': str(ws), 'target': target, 'rel_path': rel,
+        'full_path': str(target), 'name': target.name, 'is_dir': False,
+        'line_start': line_start, 'line_end': line_end,
+    }
+
+
+def normalize_local_file_input(raw_path: Any) -> str:
+    """规范化本地图片/文件输入：剥离 <>、file:// 前缀与 #fragment。"""
+    text = raw_path if isinstance(raw_path, str) else ('' if raw_path is None else str(raw_path))
+    text = text.strip().strip('<>').strip()
+    if text.lower().startswith('file://'):
+        text = unquote(text[len('file://'):])
+    return text.split('#', 1)[0].strip()
+
+
+def resolve_authorized_readonly_file(
+    raw_path: str,
+    workspace_dir: str | None,
+    allowed_workspaces: list[dict[str, Any]] | None,
+    require_exists: bool = True,
+    *,
+    strict: bool = True,
+    allow_artifact: bool = True,
+    allow_global_readonly: bool = True,
+) -> dict[str, Any]:
+    """统一只读文件授权解析入口。
+
+    依次处理：当前工作区绝对/相对路径 -> 跨已授权工作区只读兜底 ->
+    __artifact__（HOME_DIR 下 brain/artifacts/screenshots）只读白名单 ->
+    __global_readonly__（工作区外普通非敏感文件）全局只读。
+    所有分支均做 realpath 边界复核，拒绝目录穿越、软链逃逸、敏感文件/目录；
+    HOME_DIR 下目标只走产物白名单，绝不跌落到全局只读通道；
+    越权/敏感抛 PermissionError，缺失抛 FileNotFoundError，目录抛 ValueError。
+    """
+    allowed_workspaces = allowed_workspaces or ()
+    base_path, line_start, line_end = split_path_line_anchor(raw_path)
+    if workspace_dir == ARTIFACT_WORKSPACE_TOKEN:
+        if not allow_artifact:
+            raise PermissionError('产物路径不在允许的只读白名单内')
+        return _artifact_location(base_path, line_start, line_end)
+    if workspace_dir == GLOBAL_READONLY_WORKSPACE_TOKEN:
+        if not allow_global_readonly:
+            raise PermissionError('全局只读预览未开启')
+        lexical, real = _global_input_probe(base_path)
+        if (_under_roots(lexical, _home_path_roots())
+                or _under_roots(real, _home_path_roots())):
+            if not allow_artifact:
+                raise PermissionError('产物路径不在允许的只读白名单内')
+            return _artifact_location(base_path, line_start, line_end)
+        return _global_readonly_location(
+            base_path, line_start, line_end, require_exists=require_exists,
+        )
+    if not isinstance(base_path, str):
+        raise ValueError('路径参数必须是字符串')
+    ws = resolve_allowed_workspace(workspace_dir, allowed_workspaces)
+
+    if base_path.startswith('/'):
+        try:
+            real = Path(base_path).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError('路径解析失败') from exc
+        candidates: list[Path] = [ws]
+        others: list[Path] = []
+        for item in allowed_workspaces or ():
+            raw = item.get('path') if isinstance(item, dict) else item
+            if not raw:
+                continue
+            try:
+                other = resolve_allowed_workspace(str(raw), allowed_workspaces or ())
+            except Exception:
+                continue
+            if other != ws and other not in others:
+                others.append(other)
+        others.sort(key=lambda path: len(path.parts), reverse=True)
+        candidates.extend(others)
+        matched_ws: Path | None = None
+        for candidate in candidates:
+            if _inside(real, candidate):
+                matched_ws = candidate
+                break
+        if matched_ws is None:
+            lexical = Path(base_path)
+            if (_under_roots(lexical, _home_path_roots())
+                    or _under_roots(real, _home_path_roots())):
+                # HOME_DIR 下目标只能命中产物白名单，未命中一律按越权拒绝
+                if not allow_artifact:
+                    raise PermissionError('产物路径不在允许的只读白名单内')
+                return _artifact_location(base_path, line_start, line_end)
+            # 词法路径仍在已授权工作区内但真实路径已逃逸，按软链逃逸直接拒绝
+            if any(_inside(lexical, candidate) for candidate in candidates):
+                raise PermissionError('路径越界或指向工作区外')
+            if allow_global_readonly:
+                return _global_readonly_location(
+                    base_path, line_start, line_end, require_exists=require_exists,
+                )
+            if strict:
+                raise PermissionError('路径越界或指向工作区外')
+            raise ValueError('路径越界或指向工作区外')
+        ws = matched_ws
+        try:
+            rel = real.relative_to(ws).as_posix()
+        except ValueError as exc:
+            raise ValueError('路径越界或指向工作区外') from exc
+        if rel == '':
+            if real.is_dir():
+                raise ValueError('目标路径是目录，无法在线预览')
+            if strict:
+                raise PermissionError('路径越界或指向工作区外')
+            raise ValueError('路径越界或指向工作区外')
+        try:
+            rel = _norm_rel(rel, allow_empty=False)
+        except ValueError as exc:
+            if strict:
+                raise PermissionError(str(exc)) from exc
+            raise
+        target = real
+        if (_sensitive_name(PurePosixPath(rel).name) or _sensitive_name(target.name)
+                or _sensitive_path(target)):
+            message = '该文件属于敏感文件，禁止访问'
+            if strict:
+                raise PermissionError(message)
+            raise ValueError(message)
+        scope = 'workspace'
+    else:
+        try:
+            rel = _norm_rel(base_path, allow_empty=False)
+            target = _resolve_rel(ws, rel)
+        except ValueError as exc:
+            if strict:
+                message = str(exc)
+                if '不能为空' in message or '必须是字符串' in message:
+                    raise
+                raise PermissionError(message) from exc
+            raise
+        if _sensitive_name(PurePosixPath(rel).name) or _sensitive_name(target.name):
+            message = '该文件属于敏感文件，禁止访问'
+            if strict:
+                raise PermissionError(message)
+            raise ValueError(message)
+        scope = 'workspace'
+
+    if target.is_dir():
+        raise ValueError('目标路径是目录，无法在线预览')
+    if require_exists and not target.is_file():
+        raise FileNotFoundError('文件不存在')
+    return _workspace_location(ws, target, rel, scope, line_start, line_end)
+
+
+def resolve_preview_location(raw_workspace: str | None, raw_path: str,
+                             allowed_workspaces: list[dict[str, Any]],
+                             require_exists: bool = True) -> dict[str, Any]:
+    """三层解析预览目标：当前工作区 -> 跨已授权工作区兜底 -> 只读产物白名单。
+
+    返回包含 scope/readonly/workspace_dir/rel_path/full_path/line_start/line_end 的定位信息。
+    越界/敏感/隐藏路径抛 PermissionError，缺失抛 FileNotFoundError，目录抛 ValueError。
+    """
+    return resolve_authorized_readonly_file(
+        raw_path, raw_workspace, allowed_workspaces,
+        require_exists=require_exists, strict=True,
+    )
+
+
 def resolve_preview_target(raw_workspace: str | None, rel_path: str,
                            allowed_workspaces: list[dict[str, Any]],
                            require_exists: bool = True) -> tuple[Path, Path, str]:
-    """校验工作区与相对路径，返回 (workspace_root, target_path, normalized_rel_path)。"""
-    ws = resolve_allowed_workspace(raw_workspace, allowed_workspaces or ())
-    rel = _norm_rel(rel_path, allow_empty=False)
-    target = _resolve_rel(ws, rel)
-    if _sensitive_name(PurePosixPath(rel).name) or _sensitive_name(target.name):
-        raise ValueError('该文件属于敏感文件，禁止访问')
-    if target.is_dir():
-        raise ValueError('目标路径是目录')
-    if require_exists and not target.is_file():
-        raise ValueError('文件不存在或不是普通文件')
-    return ws, target, rel
+    """校验工作区与路径（含只读产物作用域），返回 (workspace_root, target_path, rel_path)。"""
+    info = resolve_authorized_readonly_file(
+        rel_path, raw_workspace, allowed_workspaces,
+        require_exists=require_exists, strict=False,
+    )
+    ws_root = info['workspace_root']
+    if ws_root is None:
+        if info.get('scope') == 'global_readonly':
+            ws_root = info['target'].parent
+        else:
+            ws_root = Path(HOME_DIR).resolve()
+    return ws_root, info['target'], info['rel_path']
 
 
 def build_download_headers(path: Path) -> dict[str, str]:
@@ -345,6 +827,9 @@ def _list_dir(ws: Path, directory: Path, rel_prefix: str, level: int, max_depth:
 def list_workspace_tree(raw_workspace: str | None, allowed_workspaces: list[dict[str, Any]],
                         rel_dir: str = '', max_depth: int = 2, limit: int = 250) -> dict[str, Any]:
     """列出工作区目录树，跳过依赖/缓存/版本库等噪声目录。"""
+    # 虚拟只读作用域不允许枚举目录树，只支持已注册工作区
+    if raw_workspace in (ARTIFACT_WORKSPACE_TOKEN, GLOBAL_READONLY_WORKSPACE_TOKEN):
+        raise PermissionError('只读作用域不允许浏览目录树')
     ws = resolve_allowed_workspace(raw_workspace, allowed_workspaces or ())
     rel = _norm_rel(rel_dir, allow_empty=True)
     base = _resolve_rel(ws, rel)
@@ -361,9 +846,17 @@ def list_workspace_tree(raw_workspace: str | None, allowed_workspaces: list[dict
 def stat_preview_file(raw_workspace: str | None, rel_path: str,
                       allowed_workspaces: list[dict[str, Any]]) -> dict[str, Any]:
     """返回文件轻量指纹，不读取正文。"""
-    _, target, rel = resolve_preview_target(raw_workspace, rel_path, allowed_workspaces)
+    info = resolve_authorized_readonly_file(rel_path, raw_workspace, allowed_workspaces, strict=False)
+    target, rel = info['target'], info['rel_path']
     kind, language = classify_preview_kind(target)
-    return _fingerprint(target, rel, kind, language)
+    result = _fingerprint(target, rel, kind, language)
+    result.update(
+        readonly=info['readonly'], scope=info['scope'], full_path=info['full_path'],
+        line_start=info['line_start'], line_end=info['line_end'],
+    )
+    if info['readonly']:
+        result['editable'] = False
+    return result
 
 
 def _csv_preview(text: str, suffix: str) -> tuple[list[str], list[list[str]], bool]:
@@ -389,13 +882,17 @@ def read_preview_file(raw_workspace: str | None, rel_path: str,
                       allowed_workspaces: list[dict[str, Any]],
                       max_bytes: int = MAX_TEXT_BYTES) -> dict[str, Any]:
     """读取文本预览；二进制类型只返回元数据。"""
-    _, target, rel = resolve_preview_target(raw_workspace, rel_path, allowed_workspaces)
+    info = resolve_authorized_readonly_file(rel_path, raw_workspace, allowed_workspaces, strict=False)
+    target, rel = info['target'], info['rel_path']
     kind, language = classify_preview_kind(target)
     st = target.stat()
     result: dict[str, Any] = {
         'rel_path': rel, 'name': PurePosixPath(rel).name, 'kind': kind,
         'language': language, 'size': st.st_size, 'mtime_ns': st.st_mtime_ns,
-        'etag': _etag(rel, st),
+        'etag': _etag(rel, st), 'readonly': info['readonly'], 'scope': info['scope'],
+        'full_path': info['full_path'],
+        'editable': (not info['readonly']) and kind in _SAVE_KINDS,
+        'line_start': info['line_start'], 'line_end': info['line_end'],
     }
     if kind not in _TEXT_KINDS:
         result.update(content=None, truncated=False, line_count=0)
@@ -431,7 +928,12 @@ def save_preview_file(raw_workspace: str | None, rel_path: str, content: str,
                       allowed_workspaces: list[dict[str, Any]],
                       expected_mtime_ns: int | None = None) -> dict[str, Any]:
     """以同目录临时文件 + os.replace 原子保存文本文件，返回新指纹。"""
-    _, target, rel = resolve_preview_target(raw_workspace, rel_path, allowed_workspaces)
+    if raw_workspace in (ARTIFACT_WORKSPACE_TOKEN, GLOBAL_READONLY_WORKSPACE_TOKEN):
+        raise PermissionError('只读文件禁止修改')
+    info = resolve_authorized_readonly_file(rel_path, raw_workspace, allowed_workspaces, strict=False)
+    if info['readonly']:
+        raise PermissionError('只读文件禁止修改')
+    target, rel = info['target'], info['rel_path']
     kind, language = classify_preview_kind(target)
     if kind not in _SAVE_KINDS:
         raise ValueError('该文件类型不支持在线保存')
@@ -509,7 +1011,8 @@ def render_office_to_pdf(raw_workspace: str | None, rel_path: str,
                          cache_dir: str | Path | None = None,
                          timeout: int = 35) -> Path:
     """调用 LibreOffice 将 Office 文档转为 PDF，并按内容指纹缓存。"""
-    _, target, _ = resolve_preview_target(raw_workspace, rel_path, allowed_workspaces)
+    info = resolve_authorized_readonly_file(rel_path, raw_workspace, allowed_workspaces, strict=False)
+    target = info['target']
     kind, _ = classify_preview_kind(target)
     if kind != 'office':
         raise ValueError('仅支持 Office 文档转换')
@@ -601,7 +1104,12 @@ def list_file_git_history(raw_workspace: str | None, rel_path: str,
                           allowed_workspaces: list[dict[str, Any]],
                           limit: int = 20) -> dict[str, Any]:
     """返回文件最近的 git 提交列表。"""
-    ws, target, rel = resolve_preview_target(raw_workspace, rel_path, allowed_workspaces)
+    if raw_workspace in (ARTIFACT_WORKSPACE_TOKEN, GLOBAL_READONLY_WORKSPACE_TOKEN):
+        return {'commits': [], 'readonly': True}
+    info = resolve_authorized_readonly_file(rel_path, raw_workspace, allowed_workspaces, strict=False)
+    if info['readonly']:
+        return {'commits': [], 'readonly': True}
+    ws, target, rel = info['workspace_root'], info['target'], info['rel_path']
     _, ws_rel = _git_context(ws, target)
     count = _safe_int(limit, 20, 1, 100)
     fmt = '--pretty=format:%H%x1f%h%x1f%an%x1f%ad%x1f%s%x1e'
@@ -623,7 +1131,12 @@ def read_file_git_revision(raw_workspace: str | None, rel_path: str, rev: str,
                            allowed_workspaces: list[dict[str, Any]],
                            max_bytes: int = 512 * 1024) -> dict[str, Any]:
     """读取指定历史版本内容，并与当前磁盘内容生成 unified diff。"""
-    ws, target, rel = resolve_preview_target(raw_workspace, rel_path, allowed_workspaces)
+    if raw_workspace in (ARTIFACT_WORKSPACE_TOKEN, GLOBAL_READONLY_WORKSPACE_TOKEN):
+        raise PermissionError('只读文件不支持查看历史版本')
+    info = resolve_authorized_readonly_file(rel_path, raw_workspace, allowed_workspaces, strict=False)
+    if info['readonly']:
+        raise PermissionError('只读文件不支持查看历史版本')
+    ws, target, rel = info['workspace_root'], info['target'], info['rel_path']
     if not isinstance(rev, str) or rev.startswith('-') or not _REV_RE.fullmatch(rev):
         raise ValueError('非法的版本标识')
     repo_rel, _ = _git_context(ws, target)

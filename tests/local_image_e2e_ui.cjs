@@ -23,7 +23,7 @@ const { setTimeout: pause } = require('node:timers/promises');
 // ===== 可配置常量（均支持环境变量覆盖） =====
 const CHROMIUM_BIN = process.env.CHROMIUM_BIN || '/tmp/chromium';
 const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:18880';
-const SHOT_DIR = process.env.SHOT_DIR || '/opt/crewdeck/home/.gemini/antigravity-cli/brain/5a614881-1684-4046-9440-fa0fa5480066/scratch/e2e-shots';  // privacy-audit: ignore
+const SHOT_DIR = process.env.SHOT_DIR || '/data/apps/tail-ai-hub/home/.gemini/antigravity-cli/brain/5a614881-1684-4046-9440-fa0fa5480066/scratch/e2e-shots';  // privacy-audit: ignore
 
 // 验收涉及的四个历史会话
 const THREAD_IMAGE_CARDS = 'f6ee6b3ac1d4'; // 背面空空的（普通图片卡片 + 内联链接卡片）

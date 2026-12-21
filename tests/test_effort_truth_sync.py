@@ -174,7 +174,7 @@ def test_gateway_bridge_public_bindings_and_engine_status_include_efforts(tmp_pa
     try:
         provider = cp.upsert_custom_provider(
             db, 'STEP', 'https://example.test/v1', 'sk-test-secret', 'openai',
-            'direct', ['step-5', 'step-5-preview'], 'step-5', provider_id='gw_step',
+            'oracle_sg', ['step-5', 'step-5-preview'], 'step-5', provider_id='gw_step',
         )
         pi_acc = gb.bind_cli(db, dict(engine='pi', provider_id=provider['id'], name='STEP-Pi', model='step-5', activate=True))
         droid_acc = gb.bind_cli(db, dict(engine='droid', provider_id=provider['id'], name='STEP-Droid', model='step-5', activate=True))

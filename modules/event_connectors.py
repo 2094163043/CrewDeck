@@ -57,7 +57,7 @@ _FORBIDDEN_V6_NETS = (
     ip_network('::ffff:0:0/96'),           # IPv4 映射地址
     ip_network('fe80::/10'),               # IPv6 链路本地
     ip_network('fc00::/7'),                # IPv6 私网
-    ip_network('fd00::/8'),                # IPv6 唯一本地地址
+    ip_network('fd7a:115c:a1e0::/48'),     # Tailscale ULA
     ip_network('ff00::/8'),                # IPv6 组播
 )
 

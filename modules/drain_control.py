@@ -57,9 +57,9 @@ CONTROL_TOKEN_ALT_HEADER = 'x-crewdeck-control-token'
 # 主任务租约必须独立于界面/跨槽刷新，默认每 20 秒续租一次。
 LEASE_HEARTBEAT_INTERVAL_SEC = 20.0
 DENIED_CONTROL_CGROUPS = (
-    'tailscaled.service', 'caddy.service',
+    'tailscaled.service', 'oracle-caddy.service', 'caddy.service',
     'podman-', 'libpod-', 'example-', 'roundcube.service',
-    'schematic-review-' + 'next.service', 'magpie.service', 'sub2api-',
+    'schematic-review-', 'magpie.service', 'sub2api-',
 )
 
 

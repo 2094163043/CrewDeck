@@ -236,19 +236,19 @@ def test_workbuddy_site_isolation_and_credits_all_bucket(db, monkeypatch):
     assert af.account_supports_model(db, 'workbuddy', A1, 'default') is True
     assert af.account_supports_model(db, 'workbuddy', A1, '') is True
 
-    # 双站积分/额度耗尽仍强制 all 桶，覆盖全部模型。
+    # 双站积分/额度耗尽写入独立 credits 桶，覆盖全部付费模型但不占用整号 all 桶。
     af.mark_account_exhausted(
         db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash',
         reason='Insufficient credits. Please upgrade to Pro to continue.', now=BASE_TS,
     )
     all_hit = af.get_account_cooldown(db, 'workbuddy_intl', A2, 'glm-5.3-flash', now=BASE_TS + 1)
-    assert all_hit and all_hit['bucket'] == 'all'
+    assert all_hit and all_hit['bucket'] == '__credits__'
     af.mark_account_exhausted(
         db, 'workbuddy', A1, 'glm-5.3-flash',
         reason='积分已用尽', now=BASE_TS,
     )
     china_all = af.get_account_cooldown(db, 'workbuddy', A1, 'deepseek-v4.1-flash', now=BASE_TS + 1)
-    assert china_all and china_all['bucket'] == 'all'
+    assert china_all and china_all['bucket'] == '__credits__'
 
     # 单模型频控仍按完整模型名分桶，不影响其他模型。
     af.clear_account_cooldown(db, 'workbuddy', A1)
@@ -258,6 +258,212 @@ def test_workbuddy_site_isolation_and_credits_all_bucket(db, monkeypatch):
     )
     assert af.get_account_cooldown(db, 'workbuddy', A1, 'glm-5.3-flash', now=BASE_TS + 1)
     assert af.get_account_cooldown(db, 'workbuddy', A1, 'deepseek-v4.1-flash', now=BASE_TS + 1) is None
+
+
+def test_workbuddy_intl_single_model_429_does_not_block_paid_model(db, monkeypatch):
+    """国际站单模型 429 按模型独立冷却不连坐付费模型，并兼容历史误记入 all 桶的旧记录。"""
+    monkeypatch.setattr(
+        ea, 'accounts',
+        lambda _db, eng: {'active': A2, 'items': [{'id': A2, 'name': '国际站账号', 'site': 'International'}]}
+        if eng == 'workbuddy_intl' else {'active': '', 'items': []},
+    )
+    monkeypatch.setattr(
+        usage_core, 'inspect_workbuddy_local_auth',
+        lambda home: dict(logged_in=True, site='International') if home.name == A2 else dict(logged_in=False, site=''),
+    )
+    monkeypatch.setattr(
+        workbuddy_models, 'catalog',
+        lambda home, binary: [dict(id='deepseek-v4.1-flash'), dict(id='deepseek-v4.1-flash-sg')],
+    )
+    monkeypatch.setattr(af, 'is_account_ready', lambda _db, _eng, aid: aid == A2)
+    monkeypatch.setattr(af, '_workbuddy_native_site', lambda _db, aid: 'International' if aid == A2 else '')
+
+    # 1. 新写入的国际站单模型 429：只冷却原模型且解析上游重置时间，不连坐付费模型。
+    rate_reason = (
+        "429 usage exceeds frequency limit, but don't worry, your usage will reset at "
+        "2026-12-22 11:17:20 UTC+8, alternatively, you can switch to the other models to continue using it."
+    )
+    now_ts = 1797826000.0  # 2026-12-21 12:06:40 UTC+8
+    entry = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash', reason=rate_reason, now=now_ts,
+    )
+    assert entry['bucket'] == 'deepseek-v4.1-flash'
+    assert entry['until'] > now_ts + 3600
+    assert af.get_account_cooldown(db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash', now=now_ts + 1) is not None
+    assert af.get_account_cooldown(db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash-sg', now=now_ts + 1) is None
+    eligible_paid = af.list_eligible_accounts(
+        db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash-sg', now=now_ts + 1,
+    )
+    assert [row['account_id'] for row in eligible_paid] == [A2]
+    eligible_free = af.list_eligible_accounts(
+        db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash', now=now_ts + 1,
+    )
+    assert eligible_free == []
+
+    # 2. 兼容历史数据库里已写入的旧版 all 桶单模型频控记录：仅阻断原触发模型，不连坐付费模型。
+    af.clear_account_cooldown(db, 'workbuddy_intl', A2)
+    db.set_setting(af.EXHAUSTED_SETTING_KEY, {
+        f'workbuddy_intl:{A2}:all': {
+            'engine': 'workbuddy_intl',
+            'account_id': A2,
+            'model': 'deepseek-v4.1-flash',
+            'bucket': 'all',
+            'until': now_ts + 36000,
+            'marked_at': now_ts,
+            'reason': rate_reason,
+            'kind': 'exhausted',
+        },
+    })
+    assert af.get_account_cooldown(db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash', now=now_ts + 1) is not None
+    assert af.get_account_cooldown(db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash-sg', now=now_ts + 1) is None
+    # 读取路径已主动归位：历史 all 桶单模型 429 迁移到专属模型桶并删除原 :all 键。
+    persisted = db.get_setting(af.EXHAUSTED_SETTING_KEY) or {}
+    assert f'workbuddy_intl:{A2}:all' not in persisted
+    migrated = persisted.get(f'workbuddy_intl:{A2}:deepseek-v4.1-flash')
+    assert migrated and migrated['bucket'] == 'deepseek-v4.1-flash'
+    assert migrated['scope'] == 'model'
+
+    # 3. 真正积分/余额耗尽写入独立 credits 桶，对付费模型同样生效且不占用 all 桶。
+    af.mark_account_exhausted(
+        db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash',
+        reason='Insufficient credits. Please upgrade to Pro to continue.', now=now_ts + 10,
+    )
+    paid_hit = af.get_account_cooldown(db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash-sg', now=now_ts + 11)
+    assert paid_hit and paid_hit['bucket'] == '__credits__'
+
+
+def _seed_all_bucket(db, engine, account, model, reason, *, scope=None):
+    entry = {
+        'engine': engine,
+        'account_id': account,
+        'model': model,
+        'bucket': 'all',
+        'until': BASE_TS + 36000,
+        'marked_at': BASE_TS,
+        'reason': reason,
+        'kind': 'rate_limit',
+    }
+    if scope is not None:
+        entry['scope'] = scope
+    db.set_setting(af.EXHAUSTED_SETTING_KEY, {f'{engine}:{account}:all': entry})
+
+
+def test_multimodel_engines_generic_all_bucket_isolation_and_escalation(db):
+    """非 WorkBuddy 多模型引擎同样按策略隔离单模型误记 all 桶，并保留账户级升格。"""
+    cases = [
+        ('droid', 'claude-opus-4-6', 'gpt-5.4'),
+        ('codex', 'gpt-5.4', 'o3'),
+        ('pi', 'provider/model-a', 'provider/model-b'),
+        ('claude', 'claude-opus-4-6', 'claude-sonnet-4-6'),
+        ('agy', 'gemini-4-neon', 'claude-sonnet-4-6'),
+    ]
+    now = BASE_TS
+    for engine, model_a, model_b in cases:
+        policy = af.get_engine_cooldown_policy(engine)
+        assert policy['bucket_mode'] != 'account'
+        assert policy.get('account_wide_error_re') is not None
+        assert af.model_bucket(engine, model_a) != af.model_bucket(engine, model_b)
+
+        # 1. 历史误落入 all 桶的单模型频控：仅影响原模型/同模型桶，不连坐其他模型。
+        _seed_all_bucket(db, engine, A3, model_a, 'HTTP 429 usage exceeds frequency limit')
+        assert af.get_account_cooldown(db, engine, A3, model_a, now=now + 1) is not None
+        assert af.get_account_cooldown(db, engine, A3, model_b, now=now + 1) is None
+
+        # 2. 账户级余额/套餐耗尽：all 桶覆盖该账号全部模型。
+        _seed_all_bucket(
+            db, engine, A3, model_a, 'Insufficient credits. Please upgrade to Pro to continue.',
+        )
+        assert af.get_account_cooldown(db, engine, A3, model_a, now=now + 1) is not None
+        assert af.get_account_cooldown(db, engine, A3, model_b, now=now + 1) is not None
+
+        # 3. 显式 scope=='account' 的 all 桶同样覆盖全账号。
+        _seed_all_bucket(db, engine, A3, model_a, 'HTTP 429 rate limit', scope='account')
+        assert af.get_account_cooldown(db, engine, A3, model_a, now=now + 1) is not None
+        assert af.get_account_cooldown(db, engine, A3, model_b, now=now + 1) is not None
+
+        # 4. 新写入路径：普通 429 按模型分桶；账户级耗尽才升格为 all 桶。
+        af.clear_account_cooldown(db, engine, A4)
+        entry = af.mark_account_exhausted(
+            db, engine, A4, model_a, reason='HTTP 429 rate limit', now=now,
+        )
+        assert entry['bucket'] == af.model_bucket(engine, model_a)
+        assert af.get_account_cooldown(db, engine, A4, model_b, now=now + 1) is None
+
+        af.clear_account_cooldown(db, engine, A4)
+        entry = af.mark_account_exhausted(
+            db, engine, A4, model_a,
+            reason='Insufficient credits. Please upgrade to Pro to continue.', now=now,
+        )
+        assert entry['bucket'] == 'all'
+        assert af.get_account_cooldown(db, engine, A4, model_b, now=now + 1) is not None
+
+
+def test_claude_haiku_all_bucket_single_model_429_isolated(db):
+    """Claude 落入 all 桶的普通模型（haiku）单模型 429 不连坐 opus/sonnet，账户级耗尽仍覆盖全账号。"""
+    assert af.model_bucket('claude', 'claude-haiku-4-5') == 'all'
+    entry = af.mark_account_exhausted(
+        db, 'claude', A1, 'claude-haiku-4-5', reason='HTTP 429 rate limit', now=BASE_TS,
+    )
+    assert entry['bucket'] == 'all'
+    assert entry['scope'] == 'model'
+    assert af.get_account_cooldown(db, 'claude', A1, 'claude-haiku-4-5', now=BASE_TS + 1) is not None
+    assert af.get_account_cooldown(db, 'claude', A1, 'claude-opus-4-6', now=BASE_TS + 1) is None
+    assert af.get_account_cooldown(db, 'claude', A1, 'claude-sonnet-4-6', now=BASE_TS + 1) is None
+
+    af.clear_account_cooldown(db, 'claude', A1)
+    entry = af.mark_account_exhausted(
+        db, 'claude', A1, 'claude-haiku-4-5',
+        reason='Insufficient credits. Please upgrade to Pro to continue.', now=BASE_TS,
+    )
+    assert entry['bucket'] == 'all'
+    assert entry['scope'] == 'account'
+    for model in ('claude-haiku-4-5', 'claude-opus-4-6', 'claude-sonnet-4-6'):
+        assert af.get_account_cooldown(db, 'claude', A1, model, now=BASE_TS + 1) is not None
+
+
+def test_agy_ungrouped_model_all_bucket_single_model_429_isolated(db):
+    """AGY 未命中双组的模型（qwen-max）落入 all 桶，单模型 429 不连坐 gemini/claude，账户级耗尽仍覆盖全账号。"""
+    assert af.model_bucket('agy', 'qwen-max') == 'all'
+    entry = af.mark_account_exhausted(
+        db, 'agy', A2, 'qwen-max', reason='HTTP 429 rate limit', now=BASE_TS,
+    )
+    assert entry['bucket'] == 'all'
+    assert entry['scope'] == 'model'
+    assert af.get_account_cooldown(db, 'agy', A2, 'qwen-max', now=BASE_TS + 1) is not None
+    assert af.get_account_cooldown(db, 'agy', A2, 'gemini-4-neon', now=BASE_TS + 1) is None
+    assert af.get_account_cooldown(db, 'agy', A2, 'claude-sonnet-4-6', now=BASE_TS + 1) is None
+
+    af.clear_account_cooldown(db, 'agy', A2)
+    entry = af.mark_account_exhausted(
+        db, 'agy', A2, 'qwen-max', reason='套餐已用尽，请升级套餐', now=BASE_TS,
+    )
+    assert entry['bucket'] == 'all'
+    assert entry['scope'] == 'account'
+    for model in ('qwen-max', 'gemini-4-neon', 'claude-sonnet-4-6'):
+        assert af.get_account_cooldown(db, 'agy', A2, model, now=BASE_TS + 1) is not None
+
+
+def test_multimodel_engines_parse_upstream_reset_without_workbuddy_special_case(db):
+    """非 WorkBuddy 多模型引擎的非瞬时频控同样解析上游重置时间且不连坐其他模型。"""
+    now_ts = 1797826000.0
+    reason = (
+        "429 usage exceeds frequency limit, but don't worry, your usage will reset at "
+        "2026-12-22 11:17:20 UTC+8, alternatively, you can switch to the other models to continue using it."
+    )
+    cases = [
+        ('droid', 'gpt-5.4', 'o3'),
+        ('codex', 'gpt-5.4', 'o3'),
+        ('claude', 'claude-sonnet-4-6', 'claude-opus-4-6'),
+        ('agy', 'gemini-4-neon', 'claude-sonnet-4-6'),
+        ('pi', 'provider/model-a', 'provider/model-b'),
+    ]
+    for engine, model, other in cases:
+        af.clear_account_cooldown(db, engine, A1)
+        entry = af.mark_account_exhausted(db, engine, A1, model, reason=reason, now=now_ts)
+        assert entry['bucket'] == af.model_bucket(engine, model)
+        assert entry['until'] > now_ts + 3600
+        assert af.get_account_cooldown(db, engine, A1, model, now=now_ts + 1) is not None
+        assert af.get_account_cooldown(db, engine, A1, other, now=now_ts + 1) is None
 
 
 def test_generic_catalog_billing_policy_is_explicit_and_fail_closed(db):
@@ -345,3 +551,176 @@ def test_cli_switch_reuses_generic_catalog_billing_policy(db, monkeypatch):
     assert result['ok'] is True and result['switched'] is True
     # 通用免费模型跳过到期积分排序，按正常分数选择高分号。
     assert result['active_account'] == account_ids[1]
+
+
+def test_workbuddy_credits_bucket_isolated_from_all_and_model_buckets(db, monkeypatch):
+    """WorkBuddy 积分耗尽写入 __credits__ 桶，不覆盖 all 桶与模型桶，且付费阻断/限免放行/不透明为 429。"""
+    now = BASE_TS
+    # 账号 A1：预先存在整号 all 桶与模型桶 429，再写入积分耗尽，三者必须互不覆盖。
+    db.set_setting(af.EXHAUSTED_SETTING_KEY, {
+        f'workbuddy_intl:{A1}:all': {
+            'engine': 'workbuddy_intl', 'account_id': A1, 'model': '',
+            'bucket': 'all', 'scope': 'account',
+            'until': now + 7200, 'marked_at': now,
+            'reason': 'HTTP 429 rate limit', 'kind': 'exhausted',
+        },
+        f'workbuddy_intl:{A1}:glm-5.3-flash': {
+            'engine': 'workbuddy_intl', 'account_id': A1, 'model': 'glm-5.3-flash',
+            'bucket': 'glm-5.3-flash', 'scope': 'model',
+            'until': now + 6000, 'marked_at': now,
+            'reason': 'HTTP 429 rate limit', 'kind': 'exhausted',
+        },
+    })
+    credits_entry = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A1, 'deepseek-v4.1-flash',
+        reason='积分已用尽', reset_at=now + 1800, now=now + 10,
+    )
+    assert credits_entry['bucket'] == '__credits__'
+    assert credits_entry['scope'] == 'credits'
+    persisted = db.get_setting(af.EXHAUSTED_SETTING_KEY) or {}
+    assert persisted[f'workbuddy_intl:{A1}:all']['until'] == pytest.approx(now + 7200)
+    assert persisted[f'workbuddy_intl:{A1}:all']['bucket'] == 'all'
+    assert persisted[f'workbuddy_intl:{A1}:glm-5.3-flash']['until'] == pytest.approx(now + 6000)
+    assert persisted[f'workbuddy_intl:{A1}:__credits__']['bucket'] == '__credits__'
+    assert persisted[f'workbuddy_intl:{A1}:__credits__']['scope'] == 'credits'
+
+    # 账号 A2：模型桶 429 与积分耗尽共存，付费模型命中积分阻断、0x 限免模型放行、列表不透明。
+    model_entry = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A2, 'model-x',
+        reason='HTTP 429 rate limit', reset_at=now + 5000, now=now,
+    )
+    assert model_entry['bucket'] == 'model-x'
+    credits_only = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash',
+        reason='积分已用尽', reset_at=now + 1000, now=now + 10,
+    )
+    assert credits_only['bucket'] == '__credits__'
+    persisted_a2 = db.get_setting(af.EXHAUSTED_SETTING_KEY) or {}
+    assert persisted_a2[f'workbuddy_intl:{A2}:model-x']['until'] == pytest.approx(now + 5000)
+    assert persisted_a2[f'workbuddy_intl:{A2}:__credits__']['until'] == pytest.approx(now + 1000)
+    monkeypatch.setattr(
+        af, 'is_zero_rate_model',
+        lambda _db, _eng, _aid, model: model == 'free-model',
+    )
+    assert af.get_account_cooldown(db, 'workbuddy_intl', A2, 'paid-model', now=now + 11) is not None
+    assert af.get_account_cooldown(db, 'workbuddy_intl', A2, 'free-model', now=now + 11) is None
+    rows = af.list_active_cooldowns(db, engine='workbuddy_intl', account_id=A2)
+    assert [row['bucket'] for row in rows] == ['model-x']
+    assert all(row['scope'] != 'credits' for row in rows)
+
+
+def test_mark_account_exhausted_monotonic_until_and_kind_protection(db, monkeypatch):
+    """同桶 until 单调不缩短，长周期 exhausted 不被 45s rate_limit 或 300s 默认冷却冲掉。"""
+    monkeypatch.setattr(ea, 'account_identity', lambda *_args: ('account', 'a' * 64))
+    long_entry = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A1, 'model-a',
+        reason='HTTP 429 quota exhausted', reset_at=BASE_TS + 3600, now=BASE_TS,
+    )
+    assert long_entry['kind'] == 'exhausted'
+    assert long_entry['until'] == pytest.approx(BASE_TS + 3600)
+
+    # 45 秒瞬时 rate_limit 不得缩短 until，也不得把 exhausted 降级为 rate_limit。
+    short = af.mark_account_rate_limited(
+        db, 'workbuddy_intl', A1, 'model-a', reason='HTTP 429 rate limit', now=BASE_TS + 10,
+    )
+    assert short['until'] == pytest.approx(BASE_TS + 3600)
+    assert short['kind'] == 'exhausted'
+    hit = af.get_account_cooldown(db, 'workbuddy_intl', A1, 'model-a', now=BASE_TS + 11)
+    assert hit and hit['until'] == pytest.approx(BASE_TS + 3600) and hit['kind'] == 'exhausted'
+
+    # 300 秒无重置时间默认冷却同样不得缩短已有长周期 exhausted。
+    default_cd = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A1, 'model-a', reason='upstream busy', now=BASE_TS + 20,
+    )
+    assert default_cd['until'] == pytest.approx(BASE_TS + 3600)
+    assert default_cd['kind'] == 'exhausted'
+
+    # 身份指纹明确变化后允许写入新的短冷却。
+    monkeypatch.setattr(ea, 'account_identity', lambda *_args: ('account', 'b' * 64))
+    changed = af.mark_account_rate_limited(
+        db, 'workbuddy_intl', A1, 'model-a', reason='HTTP 429 rate limit', now=BASE_TS + 30,
+    )
+    assert changed['kind'] == 'rate_limit'
+    assert changed['until'] == pytest.approx(BASE_TS + 30 + 45.0)
+
+    # 无 DB 的进程内表同样遵守单调不缩短保护。
+    af._MEM_EXHAUSTED.clear()
+    mem_long = af.mark_account_exhausted(
+        None, 'workbuddy_intl', A2, 'model-b',
+        reason='HTTP 429 quota exhausted', reset_at=BASE_TS + 3600, now=BASE_TS,
+    )
+    assert mem_long['until'] == pytest.approx(BASE_TS + 3600)
+    mem_short = af.mark_account_rate_limited(
+        None, 'workbuddy_intl', A2, 'model-b', reason='HTTP 429 rate limit', now=BASE_TS + 10,
+    )
+    assert mem_short['until'] == pytest.approx(BASE_TS + 3600)
+    assert mem_short['kind'] == 'exhausted'
+
+
+def test_reconcile_persists_legacy_all_bucket_migration(db):
+    """reconcile 将存量 all 桶单模型 429 与 WorkBuddy 积分耗尽分别迁回专属桶并删除原 :all 键。"""
+    now = BASE_TS
+    db.set_setting(af.EXHAUSTED_SETTING_KEY, {
+        f'workbuddy_intl:{A1}:all': {
+            'engine': 'workbuddy_intl', 'account_id': A1,
+            'model': 'deepseek-v4.1-flash', 'bucket': 'all',
+            'until': now + 36000, 'marked_at': now,
+            'reason': 'HTTP 429 usage exceeds frequency limit', 'kind': 'exhausted',
+        },
+        f'workbuddy:{A2}:all': {
+            'engine': 'workbuddy', 'account_id': A2,
+            'model': 'glm-5.3-flash', 'bucket': 'all',
+            'until': now + 18000, 'marked_at': now,
+            'reason': '积分已用尽', 'kind': 'exhausted',
+        },
+    })
+    af.reconcile_account_cooldowns(db, active_only=True)
+    persisted = db.get_setting(af.EXHAUSTED_SETTING_KEY) or {}
+    assert f'workbuddy_intl:{A1}:all' not in persisted
+    migrated = persisted[f'workbuddy_intl:{A1}:deepseek-v4.1-flash']
+    assert migrated['bucket'] == 'deepseek-v4.1-flash'
+    assert migrated['scope'] == 'model'
+    assert f'workbuddy:{A2}:all' not in persisted
+    credits = persisted[f'workbuddy:{A2}:__credits__']
+    assert credits['bucket'] == '__credits__'
+    assert credits['scope'] == 'credits'
+    rows = af.list_active_cooldowns(db, engine='workbuddy', account_id=A1)
+    assert len(rows) == 1 and rows[0]['bucket'] == 'deepseek-v4.1-flash'
+    assert af.list_active_cooldowns(db, engine='workbuddy', account_id=A2) == []
+
+
+def test_workbuddy_dual_alias_read_write_merge_and_dedupe(db, monkeypatch):
+    """workbuddy 与 workbuddy_intl 双别名互相读写命中、同桶合并保留最大 until 且列表零重复。"""
+    monkeypatch.setattr(af, '_workbuddy_native_site', lambda _db, _aid: 'China')
+    first = af.mark_account_exhausted(
+        db, 'workbuddy', A1, 'glm-5.3-flash',
+        reason='HTTP 429 rate limit', reset_at=BASE_TS + 1000, now=BASE_TS,
+    )
+    assert first['engine'] == 'workbuddy'
+    # 用另一别名读取应同样命中。
+    via_intl = af.get_account_cooldown(
+        db, 'workbuddy_intl', A1, 'glm-5.3-flash', now=BASE_TS + 1,
+    )
+    assert via_intl and via_intl['until'] == pytest.approx(BASE_TS + 1000)
+
+    # 另一别名写入更短 until：合并保留更大 until，并保留调用方传入的 engine。
+    second = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A1, 'glm-5.3-flash',
+        reason='HTTP 429 rate limit', reset_at=BASE_TS + 500, now=BASE_TS + 10,
+    )
+    assert second['engine'] == 'workbuddy_intl'
+    assert second['until'] == pytest.approx(BASE_TS + 1000)
+    persisted = db.get_setting(af.EXHAUSTED_SETTING_KEY) or {}
+    bucket_keys = [
+        key for key, entry in persisted.items()
+        if isinstance(entry, dict)
+        and entry.get('account_id') == A1
+        and entry.get('bucket') == 'glm-5.3-flash'
+    ]
+    assert len(bucket_keys) == 1
+    assert af.get_account_cooldown(db, 'workbuddy', A1, 'glm-5.3-flash', now=BASE_TS + 11) is not None
+    rows_workbuddy = af.list_active_cooldowns(db, engine='workbuddy', account_id=A1)
+    rows_intl = af.list_active_cooldowns(db, engine='workbuddy_intl', account_id=A1)
+    assert len(rows_workbuddy) == 1
+    assert len(rows_intl) == 1
+    assert rows_workbuddy[0]['bucket'] == 'glm-5.3-flash'

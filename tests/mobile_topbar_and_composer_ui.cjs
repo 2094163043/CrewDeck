@@ -17,7 +17,7 @@ const staticDir = path.join(root, 'static');
 const shotDir = '/tmp/mobile-topbar-composer-verify';
 // Chromium 自动探测：优先环境变量，其次仓库内 bin，最后 /tmp。
 const chromium = process.env.CHROMIUM_BIN
-  || ['/opt/crewdeck/bin/chromium', '/tmp/chromium'].find(p => fs.existsSync(p))
+  || ['/data/apps/tail-ai-hub/bin/chromium', '/tmp/chromium'].find(p => fs.existsSync(p))
   || '/tmp/chromium';
 
 // 与 scripts/build_app_js.mjs 完全一致的模块清单与拼接顺序。
@@ -196,7 +196,11 @@ const SEED_RUNNING = `(() => {
   document.getElementById('contextChipText').textContent = '128k / 1M (13%)';
   const quota = document.getElementById('quotaChipBtn');
   quota.hidden = false;
-  document.getElementById('quotaChipText').textContent = '余78%';
+  document.getElementById('quotaChipText').textContent = '78%';
+  // 同步播种新电池电芯宽度与百分比标记，保证目视检查看到真实电量。
+  const batteryFill = document.getElementById('quotaBatteryFill');
+  if (batteryFill) batteryFill.setAttribute('width', '8.5');
+  quota.setAttribute('data-battery-pct', '78');
   const speed = document.getElementById('speedChip');
   speed.hidden = false;
   speed.querySelector('span').textContent = '首字 14.8 秒 · ≈1.8 tok/s · 工具 21 次';

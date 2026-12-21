@@ -9,14 +9,14 @@ const http = require('node:http');
 const path = require('node:path');
 const {setTimeout: pause} = require('node:timers/promises');
 const {WebSocketServer, WebSocket} = require(process.env.GEOMETRY_WS_MODULE
-  || '/opt/crewdeck/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/ws');
+  || '/data/apps/crewdeck-hub/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/ws');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE
-  || '/opt/crewdeck/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
+  || '/data/apps/crewdeck-hub/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
 
 const ROOT = path.resolve(__dirname, '..');
 const DEFAULT_STATIC_DIR = path.join(ROOT, 'static');
 const STATIC_DIR = path.resolve(ROOT, process.env.APP_STATIC_DIR || 'static');
-const CHROMIUM = process.env.CHROMIUM_BIN || '/opt/crewdeck/bin/chromium';
+const CHROMIUM = process.env.CHROMIUM_BIN || '/data/apps/crewdeck-hub/bin/chromium';
 const SHOT_DIR = path.join(ROOT, 'qa-thinking-codex-flow');
 const FOLLOW_DIR = path.join(SHOT_DIR, 'follow');
 const MAIN_ID = 'a1b2c3d4e5f6';

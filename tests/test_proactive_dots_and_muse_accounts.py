@@ -25,11 +25,9 @@ from modules.cli_runners import ThreadRunManager
 from modules.db import HubDatabase
 from modules.drain_control import DrainControl, DrainOptions
 from modules.exit_proxy import LocalExitProxyRouter
-from modules.http_routes import build_api_app, inspect_muse_account_config
+from modules.http_routes import build_api_app
 from modules.pc_bridge import PCBridgeManager
 from modules.proactive_dots import ProactiveDotsManager, validate_and_compute_next_run
-from modules.pty_manager import InteractivePtySession
-from modules.usage_core import inspect_muse_local_auth, parse_muse_usage_payload
 from modules.workbuddy_checkin import WorkBuddyCheckinManager
 
 
@@ -40,6 +38,7 @@ TAILNET_HEADERS = {"X-Real-IP": "100.127.255.255"}
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """构造完全隔离于生产环境的临时 SQLite、HOME_DIR、ea.ROOT 与工作区。"""
     monkeypatch.delenv("TAILAI_ENGINE_ACCOUNTS", raising=False)
+    monkeypatch.delenv("HUB_ACCESS_MODE", raising=False)
     monkeypatch.setattr(proactive_dots, "HUB_SLOT", "single")
 
     home_dir = tmp_path / "home"
@@ -94,505 +93,6 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         }
     finally:
         db.close()
-
-
-# ============================================================================
-# 测试 1：Muse 真实 SubscriptionUsageSnapshot 解析与本地凭据无明文泄露校验
-# ============================================================================
-
-
-def test_muse_subscription_usage_snapshot_parsing() -> None:
-    """验证 SubscriptionUsageSnapshot 窗口映射、毫秒级 resetsAtMs 转换与各无窗口状态说明。"""
-    win_reset_ms = 1796337600_750
-    wk_reset_ms = 1796856000_900
-    snapshot = {
-        "subsTierName": "Muse Pro",
-        "userEmail": "researcher@meta.com",
-        "allowance": {
-            "window": {
-                "windowDurationMins": 300,
-                "usedPercent": 32.44,
-                "resetsAtMs": win_reset_ms,
-            },
-            "weekly": {
-                "usedPercent": 61.86,
-                "resetsAtMs": wk_reset_ms,
-            },
-        },
-    }
-    parsed = parse_muse_usage_payload(snapshot, {"logged_in": True, "auth_mode": "oauth"}, returncode=0)
-    assert parsed["logged_in"] is True
-    assert parsed["plan"] == "Muse Pro"
-    assert parsed["account"] == "researcher@meta.com"
-    assert parsed["source"] == "官方 muse usage"
-    assert parsed["note"] == ""
-    assert parsed["windows"] == [
-        {
-            "label": "5 小时窗口",
-            "window": "5h",
-            "used_pct": 32.4,
-            "reset_at": 1796337600,
-        },
-        {
-            "label": "7 天周限额",
-            "window": "weekly",
-            "used_pct": 61.9,
-            "reset_at": 1796856000,
-        },
-    ]
-
-    # server_sent_no_usage 与 no_allowance 状态说明
-    no_usage_res = parse_muse_usage_payload(
-        {"status": "server_sent_no_usage"},
-        {"logged_in": True, "auth_mode": "oauth", "plan": "Muse Plus", "account": "idle@meta.com"},
-        raw_txt="The server sent no usage data",
-        returncode=0,
-    )
-    assert no_usage_res["logged_in"] is True
-    assert no_usage_res["plan"] == "Muse Plus"
-    assert no_usage_res["windows"] == []
-    assert no_usage_res["source"] == "CLI 已授权"
-    assert no_usage_res["note"] == "已授权就绪，当前周期尚未产生订阅消耗记录"
-
-    no_allowance_res = parse_muse_usage_payload(
-        {"allowance": None, "status": "no_allowance"},
-        {"logged_in": True, "auth_mode": "oauth"},
-        returncode=0,
-    )
-    assert no_allowance_res["logged_in"] is True
-    assert no_allowance_res["windows"] == []
-    assert no_allowance_res["source"] == "CLI 已授权"
-    assert no_allowance_res["note"] == "已授权就绪，当前周期尚未产生订阅消耗记录"
-
-    # API Key 模式状态说明
-    api_key_res = parse_muse_usage_payload(
-        None,
-        {"logged_in": True, "auth_mode": "api_key"},
-        raw_txt="",
-    )
-    assert api_key_res["logged_in"] is True
-    assert api_key_res["plan"] == "API Key"
-    assert api_key_res["windows"] == []
-    assert api_key_res["source"] == "API Key"
-    assert api_key_res["note"] == "API Key 模式已就绪（无订阅限额窗口）"
-
-
-def test_inspect_muse_local_auth_modes_and_no_secret_leak(isolated_env: dict[str, Any]) -> None:
-    """验证 inspect_muse_local_auth 对 oauth / api_key / MintedKey 的解析，并确保绝不泄露任何明文密钥。"""
-    db = isolated_env["db"]
-    tmp_path = isolated_env["tmp_path"]
-
-    # 1) providers.meta.oauth + subs_usage 内嵌敏感字段清洗校验
-    oauth_home = tmp_path / "muse_oauth_home"
-    oauth_file = oauth_home / ".config" / "muse" / "auth.json"
-    oauth_file.parent.mkdir(parents=True, exist_ok=True)
-    oauth_secret_access = "meta_oauth_access_tok_SECRET_111"
-    oauth_secret_refresh = "meta_oauth_refresh_tok_SECRET_222"
-    nested_secret_key = "nested_subs_secret_KEY_333"
-    oauth_file.write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "meta": {
-                        "mechanism": "oauth",
-                        "access_token": oauth_secret_access,
-                        "refresh_token": oauth_secret_refresh,
-                        "user_email": "oauth-dev@meta.com",
-                        "subs_tier_name": "Muse Max",
-                        "subs_usage": {
-                            "access_token": oauth_secret_access,
-                            "api_key": nested_secret_key,
-                            "key": nested_secret_key,
-                            "allowance": {
-                                "window": {"windowDurationMins": 300, "usedPercent": 12.5, "resetsAtMs": 1796337600000}
-                            },
-                        },
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    oauth_info = inspect_muse_local_auth(oauth_home)
-    assert oauth_info["logged_in"] is True
-    assert oauth_info["auth_mode"] == "oauth"
-    assert oauth_info["account"] == "oauth-dev@meta.com"
-    assert oauth_info["plan"] == "Muse Max"
-    assert oauth_info["subs_usage"] == {
-        "allowance": {
-            "window": {"windowDurationMins": 300, "usedPercent": 12.5, "resetsAtMs": 1796337600000}
-        }
-    }
-    dumped_oauth = json.dumps(oauth_info, ensure_ascii=False)
-    for secret in (oauth_secret_access, oauth_secret_refresh, nested_secret_key):
-        assert secret not in dumped_oauth
-
-    # 2) providers.meta.api_key 模式与 inspect_muse_account_config 脱敏校验
-    default_home = isolated_env["home_dir"]
-    key_file = default_home / ".config" / "muse" / "auth.json"
-    key_file.parent.mkdir(parents=True, exist_ok=True)
-    plain_api_key = "sk-REDACTED"
-    key_file.write_text(
-        json.dumps({"providers": {"meta": {"mechanism": "api_key", "api_key": plain_api_key}}}),
-        encoding="utf-8",
-    )
-    key_info = inspect_muse_local_auth(default_home)
-    assert key_info["logged_in"] is True
-    assert key_info["auth_mode"] == "api_key"
-    assert plain_api_key not in json.dumps(key_info, ensure_ascii=False)
-
-    cfg_info = inspect_muse_account_config(db, "default")
-    assert cfg_info["has_auth"] is True
-    assert cfg_info["has_key"] is True
-    assert cfg_info["logged_in"] is True
-    assert cfg_info["auth_mode"] == "api_key"
-    assert plain_api_key not in json.dumps(cfg_info, ensure_ascii=False)
-
-    # 3) MintedKey 结构解析与无明文泄露校验
-    minted_home = tmp_path / "muse_minted_home"
-    minted_file = minted_home / ".muse" / "auth.json"
-    minted_file.parent.mkdir(parents=True, exist_ok=True)
-    minted_secret = "minted_raw_secret_TOKEN_777"
-    minted_file.write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "meta": {
-                        "MintedKey": {
-                            "key": minted_secret,
-                            "userEmail": "minted-user@meta.com",
-                            "subsTierName": "Muse Enterprise",
-                        }
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    minted_info = inspect_muse_local_auth(minted_home)
-    assert minted_info["logged_in"] is True
-    assert minted_info["auth_mode"] == "api_key"
-    assert minted_info["account"] == "minted-user@meta.com"
-    assert minted_info["plan"] == "Muse Enterprise"
-    assert minted_secret not in json.dumps(minted_info, ensure_ascii=False)
-
-
-# ============================================================================
-# 测试 2：Muse 多账号生命周期、__CLEAR__ 归档与分账号配额/容量预测接口
-# ============================================================================
-
-
-def test_muse_multi_account_lifecycle_key_archive_and_quotas(
-    isolated_env: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """全链路验证 Muse 多账号 add/rename/switch、muse-key 写入与 __CLEAR__ 归档、分账号 quotas/forecasts 与 remove 回退。"""
-    db: HubDatabase = isolated_env["db"]
-    runner: ThreadRunManager = isolated_env["runner"]
-    home_dir: Path = isolated_env["home_dir"]
-    accounts_root: Path = isolated_env["accounts_root"]
-
-    now_ts = time.time()
-    reset_5h_ms = int((now_ts + 7200) * 1000)
-    reset_wk_ms = int((now_ts + 3 * 86400) * 1000)
-
-    # 为 default 账号预置 OAuth 登录凭据，并在数据库中写入本窗口内 50,000 Token 的 Muse 消耗记录以供 forecasts 推算
-    default_auth = home_dir / ".config" / "muse" / "auth.json"
-    default_auth.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    default_auth.write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "meta": {
-                        "mechanism": "oauth",
-                        "access_token": "tok_default_oauth_secret",
-                        "user_email": "default@meta.com",
-                        "subs_tier_name": "Muse Pro",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    usage_tid = db.create_thread(
-        title="Muse 用量采样会话",
-        workspace_dir=str(isolated_env["workspace_dir"]),
-        preferred_engine="muse",
-    )["id"]
-    usage_msg = db.add_message(
-        thread_id=usage_tid,
-        role="assistant",
-        content="已完成代码重构",
-        engine="muse",
-        model="muse-spark-1.3",
-        exit_id="residential",
-        status="done",
-    )
-    db.update_message(
-        int(usage_msg["id"]),
-        input_tokens=40_000,
-        output_tokens=10_000,
-        cached_tokens=0,
-        cost_usd=0.25,
-        status="done",
-    )
-
-    usage_payloads_by_home: dict[str, tuple[int, str]] = {
-        str(home_dir): (
-            0,
-            json.dumps(
-                {
-                    "subsTierName": "Muse Pro",
-                    "userEmail": "default@meta.com",
-                    "allowance": {
-                        "window": {"windowDurationMins": 300, "usedPercent": 25.0, "resetsAtMs": reset_5h_ms},
-                        "weekly": {"usedPercent": 10.0, "resetsAtMs": reset_wk_ms},
-                    },
-                }
-            ),
-        ),
-    }
-
-    class _FakeProc:
-        def __init__(self, returncode: int, stdout_bytes: bytes = b"") -> None:
-            self.returncode = returncode
-            self._stdout = stdout_bytes
-
-        async def communicate(self, input_bytes: bytes | None = None) -> tuple[bytes, bytes]:
-            return self._stdout, b""
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-        async def wait(self) -> int:
-            return self.returncode
-
-    async def _fake_subprocess_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
-        # muse auth set 模拟离线回退，以检验 http_routes 原生 0600 原子落盘逻辑
-        if len(cmd) >= 3 and cmd[1:3] == ("auth", "set"):
-            return _FakeProc(returncode=1)
-        if len(cmd) >= 2 and cmd[1] == "usage":
-            sub_home = str((kwargs.get("env") or {}).get("HOME") or "")
-            rc, out_str = usage_payloads_by_home.get(sub_home, (1, "Not logged in"))
-            return _FakeProc(returncode=rc, stdout_bytes=out_str.encode("utf-8"))
-        return _FakeProc(returncode=1)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_subprocess_exec)
-    app = build_api_app(db, runner.exit_router, runner)
-
-    async def _scenario() -> None:
-        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50001))
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://testserver",
-            headers=TAILNET_HEADERS,
-        ) as client:
-            # 1) add 新增两个子账号（acct2 与 acct3）
-            r_add2 = await client.post("/api/engine-accounts/muse/add", json={"name": "测试二号"})
-            assert r_add2.status_code == 200, r_add2.text
-            acct2 = r_add2.json()["items"][-1]["id"]
-            acct2_home = accounts_root / "muse" / acct2
-            assert acct2_home.is_dir()
-
-            r_add3 = await client.post("/api/engine-accounts/muse/add", json={"name": "团队三号"})
-            assert r_add3.status_code == 200, r_add3.text
-            acct3 = r_add3.json()["items"][-1]["id"]
-            acct3_home = accounts_root / "muse" / acct3
-            assert acct3_home.is_dir()
-
-            # 2) rename 改名 acct2
-            r_ren = await client.post(
-                "/api/engine-accounts/muse/rename",
-                json={"account": acct2, "name": "主力 API 账号"},
-            )
-            assert r_ren.status_code == 200, r_ren.text
-            assert any(it["id"] == acct2 and it["name"] == "主力 API 账号" for it in r_ren.json()["items"])
-
-            # 3) switch 切换当前活跃账号为 acct2
-            r_sw = await client.post("/api/engine-accounts/muse/switch", json={"account": acct2})
-            assert r_sw.status_code == 200
-            assert r_sw.json()["active"] == acct2
-
-            # 4) POST /api/providers/muse-key 写入密钥
-            secret_key = "sk-REDACTED"
-            r_save = await client.post(
-                "/api/providers/muse-key",
-                json={"account": acct2, "api_key": secret_key},
-            )
-            assert r_save.status_code == 200, r_save.text
-            save_json = r_save.json()
-            assert secret_key not in r_save.text
-            assert save_json["ok"] is True
-            assert save_json["account"] == acct2
-            assert save_json["muse_auth"]["logged_in"] is True
-            assert save_json["muse_auth"]["auth_mode"] == "api_key"
-            assert save_json["muse_config"]["account"] == acct2
-            assert save_json["muse_config"]["has_auth"] is True
-            assert save_json["muse_config"]["has_key"] is True
-            assert save_json["muse_config"]["logged_in"] is True
-            assert save_json["muse_config"]["auth_mode"] == "api_key"
-
-            acct2_auth_file = acct2_home / ".config" / "muse" / "auth.json"
-            assert acct2_auth_file.is_file()
-            assert (acct2_auth_file.stat().st_mode & 0o777) == 0o600
-            saved_disk = json.loads(acct2_auth_file.read_text(encoding="utf-8"))
-            assert saved_disk["providers"]["meta"]["api_key"] == secret_key
-
-            # key-config 亦严禁泄露明文
-            r_kcfg = await client.get(f"/api/engine-accounts/muse/{acct2}/key-config")
-            assert r_kcfg.status_code == 200
-            assert r_kcfg.json()["has_key"] is True
-            assert secret_key not in r_kcfg.text
-
-            # 5) POST /api/providers/muse-key 发送 "__CLEAR__" 清除密钥并安全归档至 .engine-accounts-trash/muse
-            r_clear = await client.post(
-                "/api/providers/muse-key",
-                json={"account": acct2, "api_key": "__CLEAR__"},
-            )
-            assert r_clear.status_code == 200, r_clear.text
-            clear_json = r_clear.json()
-            assert not acct2_auth_file.exists(), "清除后原路径不应残留 auth.json 或将 __CLEAR__ 落盘"
-            assert clear_json["muse_auth"]["logged_in"] is False
-            assert clear_json["muse_auth"]["auth_mode"] == ""
-            assert clear_json["muse_config"]["account"] == acct2
-            assert clear_json["muse_config"]["has_auth"] is False
-            assert clear_json["muse_config"]["has_key"] is False
-            assert clear_json["muse_config"]["logged_in"] is False
-            assert clear_json["muse_config"]["auth_mode"] == ""
-
-            key_trash_dir = home_dir / ".engine-accounts-trash" / "muse"
-            archived_keys = list(key_trash_dir.glob(f"{acct2}-*-auth.json"))
-            assert len(archived_keys) == 1
-            archived_payload = json.loads(archived_keys[0].read_text(encoding="utf-8"))
-            assert archived_payload["providers"]["meta"]["api_key"] == secret_key
-            assert "__CLEAR__" not in archived_keys[0].read_text(encoding="utf-8")
-
-            # 6) 为 acct3 写入独立 OAuth 凭据并配置不同窗口百分比，验证 /api/engine-accounts/muse/quotas
-            acct3_auth = acct3_home / ".config" / "muse" / "auth.json"
-            acct3_auth.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            acct3_auth.write_text(
-                json.dumps(
-                    {
-                        "providers": {
-                            "meta": {
-                                "mechanism": "oauth",
-                                "access_token": "tok_acct3_oauth_secret",
-                                "user_email": "team3@meta.com",
-                                "subs_tier_name": "Muse Team",
-                            }
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            usage_payloads_by_home[str(acct3_home)] = (
-                0,
-                json.dumps(
-                    {
-                        "subsTierName": "Muse Team",
-                        "userEmail": "team3@meta.com",
-                        "allowance": {
-                            "window": {"windowDurationMins": 300, "usedPercent": 50.0, "resetsAtMs": reset_5h_ms},
-                            "weekly": {"usedPercent": 20.0, "resetsAtMs": reset_wk_ms},
-                        },
-                    }
-                ),
-            )
-
-            r_quotas = await client.get("/api/engine-accounts/muse/quotas?force=true")
-            assert r_quotas.status_code == 200, r_quotas.text
-            q_data = r_quotas.json()
-            assert q_data["ok"] is True
-            assert q_data["engine"] == "muse"
-            assert q_data["active"] == acct2
-            cards_by_id = {c["account_id"]: c for c in q_data["accounts"]}
-            assert set(cards_by_id.keys()) == {"default", acct2, acct3}
-
-            # default: 已登录，5h 已用 25%；单条消耗样本覆盖不足，按新门槛拒绝外推上限
-            c_def = cards_by_id["default"]
-            assert c_def["logged_in"] is True
-            assert c_def["is_active"] is False
-            assert c_def["account"] == "default@meta.com"
-            assert [w["used_pct"] for w in c_def["windows"]] == [25.0, 10.0]
-            def_5h_fc = next(f for f in c_def["forecasts"] if f["window"] == "5h")
-            assert def_5h_fc["account_id"] == "default"
-            assert def_5h_fc["method"] == "insufficient"
-            assert def_5h_fc["est_limit_tokens"] is None
-            assert def_5h_fc["sample_coverage"] < def_5h_fc["min_sample_coverage"]
-            assert "样本不足" in def_5h_fc["note"]
-
-            # acct2: 已清除密钥处于未登录态，且当前为 active
-            c_acct2 = cards_by_id[acct2]
-            assert c_acct2["logged_in"] is False
-            assert c_acct2["is_active"] is True
-            assert c_acct2["account_label"] == "主力 API 账号"
-            assert c_acct2["windows"] == []
-            assert c_acct2["forecasts"] == []
-
-            # acct3: 已登录，5h 已用 50%；同样因样本覆盖不足不外推上限
-            c_acct3 = cards_by_id[acct3]
-            assert c_acct3["logged_in"] is True
-            assert c_acct3["is_active"] is False
-            assert c_acct3["account"] == "team3@meta.com"
-            assert [w["used_pct"] for w in c_acct3["windows"]] == [50.0, 20.0]
-            acct3_5h_fc = next(f for f in c_acct3["forecasts"] if f["window"] == "5h")
-            assert acct3_5h_fc["account_id"] == acct3
-            assert acct3_5h_fc["method"] == "insufficient"
-            assert acct3_5h_fc["est_limit_tokens"] is None
-
-            # 7) remove 移除当前活跃的 acct2：安全归档目录至 .engine-accounts-trash 并自动回退 active='default'
-            (acct2_home / "marker.txt").write_text("keep-safe-in-trash", encoding="utf-8")
-            r_rm = await client.post("/api/engine-accounts/muse/remove", json={"account": acct2})
-            assert r_rm.status_code == 200, r_rm.text
-            rm_json = r_rm.json()
-            assert rm_json["active"] == "default"
-            assert all(it["id"] != acct2 for it in rm_json["items"])
-            assert not acct2_home.exists()
-
-            archived_dirs = list((home_dir / ".engine-accounts-trash").glob(f"muse-{acct2}-*"))
-            assert len(archived_dirs) == 1
-            assert (archived_dirs[0] / "marker.txt").read_text(encoding="utf-8") == "keep-safe-in-trash"
-
-    asyncio.run(_scenario())
-
-
-# ============================================================================
-# 测试 3：pty_manager 提取 muse login 授权链接与设备码（含 tput sgr0 \x1b(B）
-# ============================================================================
-
-
-def test_pty_manager_extracts_muse_login_url_and_device_codes(isolated_env: dict[str, Any]) -> None:
-    """验证 muse login 输出的 auth.meta.com 授权链接与无连字符/有连字符设备码提取（含 \\x1b(B 转义序列）。"""
-    exit_router = isolated_env["exit_router"]
-
-    # 1) 单行提示 + 无连字符 8 位设备码 + tput bold (\x1b[1m) 与 tput sgr0 (\x1b(B\x1b[m)
-    sess_inline = InteractivePtySession(exit_router, cwd=str(isolated_env["workspace_dir"]), engine="muse")
-    muse_url_1 = "https://auth.meta.com/oidc/device/?user_code=ABCD1234"
-    pty_out_1 = (
-        f"\r\nOpen this page to sign in:\r\n"
-        f"  {muse_url_1}\r\n"
-        f"Confirm this code matches: \x1b[1mABCD1234\x1b(B\x1b[m\r\n"
-    )
-    hints_1 = sess_inline.extract_auth_hints(pty_out_1)
-    assert hints_1 == {"url": muse_url_1, "code": "ABCD1234"}
-
-    # 2) 真实启动器双行输出（Confirm this code matches:\n  <bold>CODE<sgr0>）且跨 PTY 分片读取
-    sess_multiline = InteractivePtySession(exit_router, cwd=str(isolated_env["workspace_dir"]), engine="muse")
-    muse_url_2 = "https://auth.meta.com/device/verify?client_id=1031625952748946"
-    h_url = sess_multiline.extract_auth_hints(f"Open this page to sign in:\r\n  {muse_url_2}\r\nConfirm this code matches:\r\n")
-    assert h_url == {"url": muse_url_2}
-    h_code = sess_multiline.extract_auth_hints("  \x1b[1mMUSE9876\x1b(B\x1b[m\r\nWaiting for approval... ")
-    assert h_code == {"url": muse_url_2, "code": "MUSE9876"}
-
-    # 3) 带连字符设备码 + tput sgr0 \x1b(B\x1b[m
-    sess_hyphen = InteractivePtySession(exit_router, cwd=str(isolated_env["workspace_dir"]), engine="muse")
-    muse_url_3 = "https://auth.meta.com/oidc/device/?code=WXYZ-5678"
-    pty_out_3 = (
-        f"Open this page to sign in:\r\n  {muse_url_3}\r\n"
-        f"Confirm this code matches:\r\n  \x1b[1mWXYZ-5678\x1b(B\x1b[m\r\n"
-    )
-    hints_3 = sess_hyphen.extract_auth_hints(pty_out_3)
-    assert hints_3 == {"url": muse_url_3, "code": "WXYZ-5678"}
 
 
 # ============================================================================
@@ -764,15 +264,15 @@ def test_dots_three_outcomes_and_non_default_account_isolation(
     runner: ThreadRunManager = isolated_env["runner"]
     ws_dir = str(isolated_env["workspace_dir"])
 
-    # 先让 muse 默认账号处于已登录状态，再添加非默认账号，验证不会覆盖全局活跃账号 'default'
-    muse_auth_dir = isolated_env["home_dir"] / ".config" / "muse"
-    muse_auth_dir.mkdir(parents=True, exist_ok=True)
-    (muse_auth_dir / "auth.json").write_text(
-        '{"providers":{"meta":{"mechanism":"api_key","api_key":"test-default-key"}}}\n',
+    # 先让 codex 默认账号处于已登录状态，再添加非默认账号，验证不会覆盖全局活跃账号 'default'
+    codex_auth_dir = isolated_env["home_dir"] / ".codex"
+    codex_auth_dir.mkdir(parents=True, exist_ok=True)
+    (codex_auth_dir / "auth.json").write_text(
+        '{"access_token":"test-default-token"}\n',
         encoding="utf-8",
     )
-    alt_acct = ea.change(db, "muse", name="常驻后台巡检专用号")["items"][-1]["id"]
-    assert ea.active(db, "muse") == "default"
+    alt_acct = ea.change(db, "codex", name="常驻后台巡检专用号")["items"][-1]["id"]
+    assert ea.active(db, "codex") == "default"
 
     scripted_reply = ""
     observed_turn_accounts: list[tuple[str, str]] = []
@@ -796,7 +296,7 @@ def test_dots_three_outcomes_and_non_default_account_isolation(
             base_url="http://testserver",
             headers=TAILNET_HEADERS,
         ) as client:
-            # 创建绑定非默认 Muse 账号 alt_acct 的常驻任务
+            # 创建绑定非默认 Codex 账号 alt_acct 的常驻任务
             r_create = await client.post(
                 "/api/dots",
                 json={
@@ -805,7 +305,7 @@ def test_dots_three_outcomes_and_non_default_account_isolation(
                     "workspace_dir": ws_dir,
                     "schedule_kind": "interval",
                     "schedule_expr": "60m",
-                    "engine": "muse",
+                    "engine": "codex",
                     "account_id": alt_acct,
                     "permission_mode": "delegate",
                     "notify_policy": "important",
@@ -814,7 +314,7 @@ def test_dots_three_outcomes_and_non_default_account_isolation(
             )
             assert r_create.status_code == 200, r_create.text
             task_id = r_create.json()["task"]["id"]
-            assert ea.active(db, "muse") == "default"
+            assert ea.active(db, "codex") == "default"
 
             # --- 状态 1：[静默巡检正常] -> 自动 mark_thread_read (unread_done == 0)，outcome == 'silent' ---
             scripted_reply = "[静默巡检正常] 所有磁盘分区使用率低于 55%，隧道延迟稳定。"
@@ -876,12 +376,12 @@ def test_dots_three_outcomes_and_non_default_account_isolation(
 
             # --- 验证非默认 account_id 隔离性：三轮执行内部均为 alt_acct，而全局默认账号始终保持 'default' ---
             assert observed_turn_accounts == [
-                ("muse", alt_acct),
-                ("muse", alt_acct),
-                ("muse", alt_acct),
+                ("codex", alt_acct),
+                ("codex", alt_acct),
+                ("codex", alt_acct),
             ]
-            assert ea.active(db, "muse") == "default"
-            r_accts = await client.get("/api/engine-accounts/muse")
+            assert ea.active(db, "codex") == "default"
+            r_accts = await client.get("/api/engine-accounts/codex")
             assert r_accts.status_code == 200
             assert r_accts.json()["active"] == "default"
 

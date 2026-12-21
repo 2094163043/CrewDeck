@@ -52,6 +52,57 @@
     } catch (err) { return null; }
   };
   const hostToast = (msg) => { if (typeof showToast === 'function') { try { showToast(msg); } catch (err) {} } };
+  // 流式尾段清洗：仅在 streaming/live 态调用，终态整篇渲染不经过，避免半截链接/列表撑高回跳。
+  const hostTrimStreamTail = (text) => {
+    if (typeof trimStreamTail !== 'function') return String(text == null ? '' : text);
+    try { return trimStreamTail(String(text == null ? '' : text)); } catch (err) { return String(text == null ? '' : text); }
+  };
+  // 标题清洗：与主对话共用 cleanSessionTitle，剥离冗余品牌前缀；宿主未注入时原样返回。
+  const hostCleanTitle = (title, thread) => {
+    const raw = title == null ? '' : String(title);
+    if (typeof cleanSessionTitle !== 'function') return raw;
+    try {
+      const input = raw.trim() ? raw : '未命名会话';
+      const options = thread && typeof thread === 'object' && thread.title_source
+        ? { titleSource: thread.title_source } : null;
+      const cleaned = cleanSessionTitle(
+        input,
+        '未命名会话',
+        options || (thread && typeof thread === 'object' ? { titleSource: thread.title_source } : {})
+      );
+      return cleaned == null ? raw : String(cleaned);
+    } catch (err) { return raw; }
+  };
+  const hostPreviewBridge = () => {
+    if (typeof window !== 'undefined' && window.TailAIPreviewBridge) return window.TailAIPreviewBridge;
+    if (typeof TailAIPreviewBridge !== 'undefined' && TailAIPreviewBridge) return TailAIPreviewBridge;
+    return null;
+  };
+  const hostCopyText = async (text) => {
+    if (typeof copyTextSafe === 'function') {
+      try { return Boolean(await copyTextSafe(text)); } catch (err) { /* 继续尝试降级复制 */ }
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(String(text || ''));
+        return true;
+      }
+    } catch (err) { /* 无剪贴板权限时返回失败 */ }
+    return false;
+  };
+  const hostOpenPreviewNewTab = (filePath, workspaceDir) => {
+    const bridge = hostPreviewBridge();
+    if (bridge && typeof bridge.openPreviewInNewTab === 'function') {
+      try { bridge.openPreviewInNewTab(filePath, workspaceDir); return; } catch (err) { /* 降级直开 URL */ }
+    }
+    const url = '/file-preview?raw=' + encodeURIComponent(String(filePath || '')) +
+      '&workspace=' + encodeURIComponent(String(workspaceDir || ''));
+    try {
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) { /* 弹窗被拦截时静默 */ }
+  };
   const hostJump = (id) => { if (typeof selectThread === 'function') { try { selectThread(id); } catch (err) {} } };
   const hostIcon = (engine) => {
     if (typeof iconForEngine !== 'function') return '';
@@ -373,7 +424,7 @@
     if (!mobile || !board.threadIds.length) { board.tabs.innerHTML = ''; return; }
     board.tabs.innerHTML = board.threadIds.map((id) => {
       const th = threadOf(id);
-      const title = th.title || id;
+      const title = hostCleanTitle(th.title || id, th) || id;
       const on = id === board.mobileActiveId;
       const running = isThreadRunning(th) || Boolean(board.panels.get(id) && board.panels.get(id).sending);
       return '<button type="button" class="mcb-tab' + (on ? ' is-active' : '') + '" data-tab="' +
@@ -402,6 +453,12 @@
     card.dataset.threadId = id;
     card.innerHTML = cardMarkup(id);
     board.grid.appendChild(card);
+
+    const messageBody = card.querySelector('.mcb-body');
+    if (messageBody && messageBody.addEventListener) {
+      messageBody.addEventListener('click', (ev) => { handleFileChipActivation(ev, id); });
+      messageBody.addEventListener('auxclick', (ev) => { handleFileChipActivation(ev, id); });
+    }
 
     const panel = { id, card, thread: threadOf(id), messages: [], failedDrafts: [], loading: false, sending: false, error: '', painted: false, messageStates: new Map() };
     board.panels.set(id, panel);
@@ -443,9 +500,69 @@
     syncHead(id);
   }
 
+  // 看板文件胶囊事件委托：与主对话 90_events_init.js 行为一致（预览直达 / 修饰键新标签 / 复制降级）。
+  async function handleFileChipActivation(ev, id) {
+    if (!ev) return;
+    const isAux = ev.type === 'auxclick';
+    if (isAux && ev.button !== 1) return;
+    const target = ev.target;
+    const chip = target && target.closest ? target.closest('.md-file-chip, .file-badge') : null;
+    if (!chip) return;
+    const data = chip.dataset || {};
+    const badgePath = data.copyPath || '';
+    // conversation:// 等非文件胶囊没有 copy-path，保持原有行为不拦截。
+    if (!badgePath) return;
+    // 阻断冒泡，避免主工作台 document.body 上的全局 [data-copy-path] 委托重复处理。
+    if (ev.stopPropagation) ev.stopPropagation();
+    if (ev.preventDefault) ev.preventDefault();
+    const cls = chip.classList;
+    const hasClass = (name) => Boolean(cls && typeof cls.contains === 'function' && cls.contains(name));
+    // 目录胶囊直接复制并明确提示目录路径，不进入预览。
+    if (hasClass('is-dir') || data.fileKind === 'dir') {
+      hostToast(await hostCopyText(badgePath) ? '已复制目录路径' : '复制失败');
+      return;
+    }
+    // 本地未同步 Windows 图片不可预览：保持复制并提示。
+    if (hasClass('is-local-win-img')) {
+      hostToast(await hostCopyText(badgePath) ? '已复制文件路径' : '复制失败');
+      return;
+    }
+    // Shift/Alt 强复制修饰键：直接复制文件路径。
+    if (ev.shiftKey || ev.altKey) {
+      hostToast(await hostCopyText(badgePath) ? '已复制文件路径' : '复制失败');
+      return;
+    }
+    const panel = board.panels.get(id);
+    const thread = (panel && panel.thread) || threadOf(id);
+    const fallbackThread = threadOf(id);
+    const workspaceDir = String((thread && thread.workspace_dir) || (fallbackThread && fallbackThread.workspace_dir) || '');
+    // Ctrl/Cmd+点击或中键：在浏览器新标签页打开独立 /file-preview?raw=...
+    if (ev.ctrlKey || ev.metaKey || isAux) {
+      hostOpenPreviewNewTab(badgePath, workspaceDir);
+      return;
+    }
+    // 普通左键：预览面板直达该文件，失败时降级复制并给出具体原因。
+    const bridge = hostPreviewBridge();
+    if (bridge && typeof bridge.openPreviewByPath === 'function') {
+      try {
+        const res = await bridge.openPreviewByPath(badgePath, workspaceDir);
+        if (res && res.ok === true) return;
+        const copied = await hostCopyText(badgePath);
+        const reason = res && res.reason ? String(res.reason) : '';
+        if (copied) hostToast(reason ? reason + '，已复制路径' : '无法预览，已复制文件路径');
+        else hostToast(reason ? reason + '，复制失败' : '无法预览，复制失败');
+        return;
+      } catch (err) { /* 预览异常时走下方降级复制 */ }
+    }
+    const copiedFallback = await hostCopyText(badgePath);
+    hostToast(copiedFallback
+      ? (bridge && typeof bridge.openPreviewByPath === 'function' ? '无法预览，已复制文件路径' : '已复制文件路径')
+      : '复制失败');
+  }
+
   function cardMarkup(id) {
     const th = threadOf(id);
-    const title = th.title || id;
+    const title = hostCleanTitle(th.title || id, th) || id;
     return [
       '<div class="mcb-head">',
       '<span class="mcb-engine">' + hostIcon(th.engine) + '</span>',
@@ -597,7 +714,7 @@
     const outcome = threadOutcome(panel, th);
     const abnormal = outcome.isInterrupted || outcome.isFailed || outcome.isAwaitingInput;
     const card = panel.card;
-    const title = String(th.title || '').trim() || '未命名会话';
+    const title = hostCleanTitle(String(th.title || '').trim() || '未命名会话', th);
     const titleEl = card.querySelector('.mcb-title');
     if (titleEl) {
       titleEl.textContent = title;
@@ -786,18 +903,22 @@
       const thinking = String(parsed.thinking || '');
       const body = projected ? String(projected.body || '') : text;
       const provisionalBody = projected ? String(projected.provisionalBody || '') : '';
+      const streaming = role !== 'user' && Boolean((projected && projected.isStreaming) || item.status === 'streaming');
+      const thoughtText = streaming ? hostTrimStreamTail(thinking) : thinking;
+      const bodyText = streaming ? hostTrimStreamTail(body) : body;
+      const provisionalText = provisionalBody ? hostTrimStreamTail(provisionalBody) : '';
       lastRole = role;
-      lastText = role === 'assistant' ? body : '';
+      lastText = role === 'assistant' ? bodyText : '';
       const parts = [];
       if (role === 'user') {
         if (text) parts.push({ kind: 'user', html: hostRenderMd(text, id, 'mcb_' + key) });
       } else {
-        if (thinking) parts.push({ kind: 'thought', html: hostRenderMd(thinking, id, 'mcb_' + key) });
+        if (thoughtText) parts.push({ kind: 'thought', html: hostRenderMd(thoughtText, id, 'mcb_' + key) });
         const chip = toolChipMarkup(item);
         if (chip) parts.push({ kind: 'chip', html: chip });
         // 未晋升的过程文本只进入过程区，绝不占用正式 .mcb-md 正文节点。
-        if (provisionalBody) parts.push({ kind: 'provisional', html: hostRenderMd(provisionalBody, id, 'mcb_' + key), body: provisionalBody, cacheKey: 'mcb_' + key, stream: true });
-        if (body) parts.push({ kind: 'md', html: hostRenderMd(body, id, 'mcb_' + key), body, cacheKey: 'mcb_' + key, stream: Boolean(projected && projected.isStreaming) });
+        if (provisionalText) parts.push({ kind: 'provisional', html: hostRenderMd(provisionalText, id, 'mcb_' + key), body: provisionalText, cacheKey: 'mcb_' + key, stream: true });
+        if (bodyText) parts.push({ kind: 'md', html: hostRenderMd(bodyText, id, 'mcb_' + key), body: bodyText, cacheKey: 'mcb_' + key, stream: streaming });
         if (projected && (projected.outcome.isInterrupted || projected.outcome.isFailed || projected.outcome.isAwaitingInput)) {
           parts.push(outcomeStatusPart(projected.outcome));
         }
@@ -953,8 +1074,10 @@
     const content = rendered.content;
     const previous = content.__mcbProse;
     if (content.__mcbHtml === part.html && Boolean(previous) === Boolean(part.stream)) return;
-    const reusable = part.stream && previous && part.body.startsWith(previous.body);
-    const parts = part.stream ? hostStreamParts(part.body, part.cacheKey, reusable ? previous.parts : null) : null;
+    // 流式态交给 streamParts 前同样先清洗尾段，宿主未提供 streamParts 时也与 part.html 保持一致。
+    const body = part.stream ? hostTrimStreamTail(part.body) : part.body;
+    const reusable = part.stream && previous && body.startsWith(previous.body);
+    const parts = part.stream ? hostStreamParts(body, part.cacheKey, reusable ? previous.parts : null) : null;
     if (parts && reusable && content.childNodes.length >= previous.stableNodes) {
       const added = htmlFragment(parts.added);
       const tail = htmlFragment(parts.tail);
@@ -964,14 +1087,14 @@
         for (const child of added) content.appendChild(child);
         for (const child of tail) content.appendChild(child);
         content.__mcbHtml = parts.stable + parts.tail;
-        content.__mcbProse = { body: part.body, parts, stableNodes: offset + added.length };
+        content.__mcbProse = { body, parts, stableNodes: offset + added.length };
         return;
       }
     }
     const html = parts ? parts.stable + parts.tail : part.html;
     replaceContentHtml(content, html);
     const stable = parts ? htmlFragment(parts.stable) : null;
-    content.__mcbProse = parts ? { body: part.body, parts, stableNodes: stable ? stable.length : 0 } : null;
+    content.__mcbProse = parts ? { body, parts, stableNodes: stable ? stable.length : 0 } : null;
   }
 
   function updateMessagePart(rendered, part) {
@@ -1268,9 +1391,10 @@
       ? '<span class="mcb-run-slot" title="正在运行"><i class="spin-ring"></i></span>'
       : '<span class="mcb-row-engine">' + hostIcon(th.engine) + '</span>';
     const engMini = running ? '<span class="mcb-row-engine is-mini">' + hostIcon(th.engine) + '</span>' : '';
+    const title = hostCleanTitle(th.title || th.id, th) || th.id;
     return '<button type="button" class="mcb-ghost-item" data-ghost-add="' + hostEscape(th.id) + '">' +
       lead +
-      '<span class="mcb-ghost-title">' + hostEscape(th.title || th.id) + '</span>' +
+      '<span class="mcb-ghost-title">' + hostEscape(title) + '</span>' +
       engMini +
       '<span class="mcb-ghost-tag' + (running ? ' is-running' : '') + '">' + (running ? '运行中' : '加入') + '</span>' +
       '</button>';
@@ -1367,7 +1491,8 @@
       if (!th || !th.id) return false;
       if (board.threadIds.includes(String(th.id))) return false;
       if (!kw) return true;
-      return String(th.title || '').toLowerCase().includes(kw);
+      const displayTitle = hostCleanTitle(th.title || '', th);
+      return String(th.title || '').toLowerCase().includes(kw) || String(displayTitle).toLowerCase().includes(kw);
     });
     if (!rows.length) {
       listEl.innerHTML = '<div class="mcb-wait">没有可添加的会话</div>';
@@ -1376,10 +1501,11 @@
     }
     listEl.innerHTML = rows.map((th) => {
       const running = isThreadRunning(th);
+      const title = hostCleanTitle(th.title || th.id, th) || th.id;
       return '<button type="button" class="mcb-add-row" data-add="' + hostEscape(th.id) + '">' +
         '<span class="mcb-row-dot' + (running ? ' is-running' : '') + '"></span>' +
         '<span class="mcb-row-engine">' + hostIcon(th.engine) + '</span>' +
-        '<span class="mcb-row-title">' + hostEscape(th.title || th.id) + '</span>' +
+        '<span class="mcb-row-title">' + hostEscape(title) + '</span>' +
         (running ? '<span class="mcb-row-tag">运行中</span>' : '') +
         '</button>';
     }).join('');

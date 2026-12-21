@@ -112,7 +112,7 @@ async def _run_turn(runner, ws, tid, engine='workbuddy', account=''):
     extra = {'account': account} if account else {}
     await runner.start_turn(
         tid, '你好', engine, model=MODEL, effort='xhigh',
-        exit_choice='direct', permission_mode='auto', workspace_dir=str(ws), **extra)
+        exit_choice='oracle_sg', permission_mode='auto', workspace_dir=str(ws), **extra)
     task = runner._active_tasks.get(tid)
     if task is not None:
         await task

@@ -58,10 +58,11 @@ def move_account_dir_to_trash(engine, acct_id):
     trash_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     trash_dir.chmod(0o700)
     timestamp = int(time.time())
-    destination = trash_dir / f'{engine}-{acct_id}-{timestamp}'
+    prefix = _storage_engine(engine)
+    destination = trash_dir / f'{prefix}-{acct_id}-{timestamp}'
     sequence = 1
     while destination.exists() or destination.is_symlink():
-        destination = trash_dir / f'{engine}-{acct_id}-{timestamp}-{sequence}'
+        destination = trash_dir / f'{prefix}-{acct_id}-{timestamp}-{sequence}'
         sequence += 1
     shutil.move(str(directory), str(destination))
     if destination.is_dir() and not destination.is_symlink():
@@ -99,9 +100,49 @@ def _default_home(engine: str) -> Path:
     return Path(_cfg.get_default_cli_home())
 
 
+_EXT_ENGINE_RE = re.compile(r'^ext:([a-z0-9][a-z0-9_-]{0,47})$')
+
+
+def is_discovered_engine(engine: Any) -> bool:
+    """严格校验外部发现引擎标识，仅接受 ext:<slug> 且 slug 符合目录命名约束。"""
+    return isinstance(engine, str) and bool(_EXT_ENGINE_RE.fullmatch(engine))
+
+
+def _is_known_engine(engine: Any) -> bool:
+    """判断引擎是否属于内置 ENGINE_SPECS 或合法 ext:<slug> 外部引擎。"""
+    return isinstance(engine, str) and (engine in ENGINE_SPECS or is_discovered_engine(engine))
+
+
+def _discovered_cli_id(engine: str) -> str:
+    """从合法 ext:<slug> 中提取外部 CLI 标识。"""
+    match = _EXT_ENGINE_RE.fullmatch(engine) if isinstance(engine, str) else None
+    return match.group(1) if match else ''
+
+
 def _storage_engine(engine: str) -> str:
-    """将 WorkBuddy 国内/国际逻辑引擎映射到共享的底层存储键 workbuddy。"""
-    return 'workbuddy' if is_workbuddy_engine(engine) else str(engine or '')
+    """映射底层存储目录键：WorkBuddy 共享 workbuddy，外部引擎避免路径含冒号。"""
+    if is_workbuddy_engine(engine):
+        return 'workbuddy'
+    if is_discovered_engine(engine):
+        return 'ext_' + _discovered_cli_id(engine)
+    return str(engine or '')
+
+
+def _registry_key(engine: str) -> str:
+    """映射账号索引中的对外键：WorkBuddy 共享 workbuddy，其余保持原引擎标识。"""
+    if is_workbuddy_engine(engine):
+        return 'workbuddy'
+    return str(engine or '')
+
+
+def _raw_group(raw: dict, engine: str):
+    """读取账号组，兼容外部引擎历史 ext_<slug> 内部键回退。"""
+    if is_workbuddy_engine(engine):
+        return raw.get('workbuddy')
+    group = raw.get(engine)
+    if group is None and is_discovered_engine(engine):
+        group = raw.get(_storage_engine(engine))
+    return group
 
 
 def _load_effective_exits(db, exits: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
@@ -170,7 +211,7 @@ def _assign_missing_workbuddy_exits(
                 changed = True
             pending.append(row)
     capacity = max(1, int(get_account_exit_policy('workbuddy').get('capacity') or 1))
-    # 先按站点顺序分配：国内优先新加坡→家人云→PROXY_LEGACY，国际优先 PROXY_LEGACY→家人云→新加坡。
+    # 先按站点顺序分配：国内优先新加坡→家人云→VMRACK，国际优先 VMRACK→家人云→新加坡。
     for row in pending:
         site = _workbuddy_row_site(row)
         candidates = _workbuddy_pool_candidates(site, exits_map)
@@ -178,7 +219,7 @@ def _assign_missing_workbuddy_exits(
         if not chosen:
             # 兜底：历史存量超 15 个且无新增出口时，挑选当前人数最少的候选出口，避免读取阶段崩溃。
             chosen = min(candidates, key=lambda eid: counts.get(eid, 0)) if candidates else (
-                'proxy_a' if site == 'International' else 'direct'
+                'vmrack_us' if site == 'International' else 'oracle_sg'
             )
         row['exit_id'] = chosen
         counts[chosen] = counts.get(chosen, 0) + 1
@@ -186,15 +227,42 @@ def _assign_missing_workbuddy_exits(
     return counts, changed
 
 
+def _discovered_spec(db, engine: str) -> dict[str, Any]:
+    """按外部引擎标识解析已发现 CLI 规格，供登录态探活使用。"""
+    cli_id = _discovered_cli_id(engine)
+    if not cli_id:
+        return {}
+    try:
+        from . import cli_discovery as cd
+        result = cd.scan_discovered_clis(db) if db is not None else cd.scan_discovered_clis(None)
+        for row in result.get('items', []) + result.get('custom_clis', []):
+            if row.get('id') == cli_id:
+                return dict(row)
+        for item in cd.CLI_CATALOG:
+            if item.get('id') == cli_id:
+                return dict(item)
+    except Exception:
+        pass
+    return {'id': cli_id, 'binary': cli_id, 'binaries': [cli_id]}
+
+
 def default_account_logged_in(db, engine: str, *, home: Path | None = None) -> bool:
-    """判断内置引擎的默认槽位（共享 HOME_DIR）是否已登录。
+    """判断内置或外部引擎的默认槽位（共享 HOME_DIR）是否已登录。
 
     Codex 与 usage_core.has_local_auth 一致，仅非空官方 auth.json 才算默认账号已登录；
     本地 config.toml provider 可用于默认渠道展示与计费，但不构成账号登录态。
     """
-    if engine not in ENGINE_SPECS:
+    if not _is_known_engine(engine):
         return False
     target_home = Path(home) if home is not None else _default_home(engine)
+    if is_discovered_engine(engine):
+        from . import cli_discovery as cd
+        spec = _discovered_spec(db, engine)
+        try:
+            result = cd.inspect_discovered_cli_auth(spec, home_dir=target_home)
+        except Exception:
+            return False
+        return bool(result.get('logged_in'))
     if engine == 'glm':
         if db is None:
             return False
@@ -220,9 +288,6 @@ def default_account_logged_in(db, engine: str, *, home: Path | None = None) -> b
         if engine == 'workbuddy_intl':
             return site == 'International'
         return site != 'International'
-    if engine == 'muse':
-        from .usage_core import inspect_muse_local_auth
-        return bool(inspect_muse_local_auth(target_home).get('logged_in'))
     from .usage_core import has_local_auth
     return bool(has_local_auth(target_home, engine))
 
@@ -611,9 +676,15 @@ def engine_exit_counts(
     counts: dict[str, int] = {}
     excluded = str(exclude_account or '').strip()
     # 同一 group 可能包含多个逻辑引擎，但它们未必对应不同底层存储；先按存储键去重再计数。
-    storage_keys = {_storage_engine(name) for name in group_engines if name}
-    for storage_key in storage_keys:
-        storage = raw.get(storage_key) or {}
+    seen_storage: set[str] = set()
+    for name in group_engines:
+        if not name:
+            continue
+        storage_key = _storage_engine(name)
+        if storage_key in seen_storage:
+            continue
+        seen_storage.add(storage_key)
+        storage = _raw_group(raw, name) or {}
         for row in (storage.get('items') or []) if isinstance(storage, dict) else []:
             if not isinstance(row, dict) or (excluded and str(row.get('id') or '') == excluded):
                 continue
@@ -693,8 +764,8 @@ def validate_account_exit_assignment(
 def _persist_lazy_account_exit(db, engine: str, account_id: str, eid: str) -> None:
     """仅强制自动分配引擎可调用：将懒分配结果写回原账号行。"""
     raw = _raw_registry(db)
-    key = _storage_engine(engine)
-    group = raw.get(key)
+    key = _registry_key(engine)
+    group = _raw_group(raw, engine)
     if not isinstance(group, dict):
         return
     for row in group.get('items') or []:
@@ -740,8 +811,8 @@ def account_exit_id(
             return chosen
         except ValueError:
             pass
-    fallback = str((ENGINE_SPECS.get(engine) or {}).get('default_exit') or 'direct')
-    return _valid_concrete_exit_id(exits_map, fallback) or 'direct'
+    fallback = str((ENGINE_SPECS.get(engine) or {}).get('default_exit') or 'oracle_sg')
+    return _valid_concrete_exit_id(exits_map, fallback) or 'oracle_sg'
 
 
 def ensure_account_exits(
@@ -762,7 +833,7 @@ def ensure_account_exits(
         policy = get_account_exit_policy(engine)
         if not policy.get('enabled') or is_workbuddy_engine(engine):
             continue
-        group = raw.get(_storage_engine(engine))
+        group = _raw_group(raw, engine)
         if not isinstance(group, dict):
             continue
         rows = [dict(row) for row in (group.get('items') or []) if isinstance(row, dict)]
@@ -780,9 +851,9 @@ def ensure_account_exits(
                 changed = True
             # 历史超容量数据保留原值，避免启动读取崩溃；后续显式写入仍会硬拦截。
         if changed:
-            raw[_storage_engine(engine)] = {**group, 'items': rows}
+            raw[_registry_key(engine)] = {**group, 'items': rows}
             db.set_setting(INDEX, raw)
-            group = raw[_storage_engine(engine)]
+            group = raw[_registry_key(engine)]
         result[engine] = group
     return result
 
@@ -1290,22 +1361,6 @@ def _clean_pi_models(data: dict) -> bool:
     return changed
 
 
-def _clean_openclaw_config(data: dict) -> bool:
-    changed = False
-    auth = data.get('auth')
-    if isinstance(auth, dict) and auth.get('profiles'):
-        auth.pop('profiles', None)
-        changed = True
-    env = data.get('env')
-    if isinstance(env, dict):
-        for key in list(env):
-            if isinstance(key, str) and (key.endswith('_API_KEY') or key.endswith('_TOKEN')):
-                if str(env.get(key) or '').strip():
-                    del env[key]
-                    changed = True
-    return changed
-
-
 def _kimi_db_has_api_key(db, account_id: str) -> bool:
     """检测该账号在 Hub DB 中是否仍配置专属 kimi_config api_key。"""
     if db is None or not callable(getattr(db, 'get_setting', None)):
@@ -1319,23 +1374,6 @@ def _kimi_db_has_api_key(db, account_id: str) -> bool:
     except Exception:
         return False
     return isinstance(raw, dict) and bool(str(raw.get('api_key') or '').strip())
-
-
-def _muse_db_has_api_key(db, account_id: str) -> bool:
-    """检测该账号在 Hub DB 中是否仍配置专属 muse key。"""
-    if db is None or not callable(getattr(db, 'get_setting', None)):
-        return False
-    for key in ('muse_coding_config', 'muse_config', 'muse_key', 'muse_api_key'):
-        try:
-            raw = db.get_setting(scoped(key, account_id))
-        except Exception:
-            continue
-        if isinstance(raw, dict):
-            if str(raw.get('api_key') or raw.get('apiKey') or raw.get('key') or '').strip():
-                return True
-        elif isinstance(raw, str) and raw.strip():
-            return True
-    return False
 
 
 def _resolve_logout_slot(db, engine: str, account_id: str) -> tuple[str, Path]:
@@ -1365,12 +1403,11 @@ def _resolve_logout_slot(db, engine: str, account_id: str) -> tuple[str, Path]:
 
 def logout_engine_account(db, engine: str, account_id: str) -> dict:
     """将指定槽位本地登录凭据安全归档到回收站并做混合配置字段级清理，保留账号槽位。"""
-    if engine not in ENGINE_SPECS:
-        raise ValueError('仅内置引擎支持账号切换')
+    if not _is_known_engine(engine):
+        raise ValueError('仅内置或外部发现引擎支持账号切换')
     if engine == 'glm':
         raise ValueError('智谱使用专属 API Key 认证，请在 API Key 配置中清除密钥')
     acct_id, slot_home = _resolve_logout_slot(db, engine, account_id)
-    # Muse 的 Key 可能仅存在于授权文件，必须在归档前统一检测；兼容层异常时回退旧数据库检测。
     try:
         from .account_keys import account_has_stored_key
         has_api_key = bool(account_has_stored_key(db, engine, acct_id))
@@ -1378,8 +1415,6 @@ def logout_engine_account(db, engine: str, account_id: str) -> dict:
         has_api_key = False
     if engine == 'kimi':
         has_api_key = has_api_key or _kimi_db_has_api_key(db, acct_id)
-    elif engine == 'muse':
-        has_api_key = has_api_key or _muse_db_has_api_key(db, acct_id)
     archive = _LogoutArchive(engine, acct_id, slot_home)
 
     if engine == 'codex':
@@ -1426,12 +1461,6 @@ def logout_engine_account(db, engine: str, account_id: str) -> dict:
                         parsed, ('access_token', 'accessToken', 'api_key', 'token')):
                     archive.archive_rel(rel)
         archive.backup_and_rewrite('.kimi-code/config.toml', _strip_api_key_toml_lines)
-    elif engine == 'muse':
-        archive.archive_rels((
-            '.config/muse/auth.json',
-            '.muse/auth.json',
-            '.local/share/muse/auth.json',
-        ))
     elif is_workbuddy_engine(engine):
         for fp in _collect_workbuddy_auth_files(slot_home):
             try:
@@ -1453,11 +1482,19 @@ def logout_engine_account(db, engine: str, account_id: str) -> dict:
     elif engine == 'pi':
         archive.archive_rel('.pi/agent/auth.json')
         archive.backup_and_rewrite('.pi/agent/models.json', _json_clean_transform(_clean_pi_models))
-    elif engine == 'openclaw':
-        archive.archive_rel('.openclaw/auth-profiles.json')
-        archive.archive_glob('.openclaw/agents', '*/agent/auth-profiles.json')
-        archive.backup_and_rewrite(
-            '.openclaw/openclaw.json', _json_clean_transform(_clean_openclaw_config))
+    elif is_discovered_engine(engine):
+        cli_id = _discovered_cli_id(engine)
+        archive.archive_rels((
+            f'.{cli_id}/auth.json', f'.{cli_id}/credentials.json', f'.{cli_id}/token',
+            f'.{cli_id}/token.json', f'.{cli_id}/oauth_creds.json', f'.{cli_id}/session.json',
+            f'.config/{cli_id}/auth.json', f'.config/{cli_id}/credentials.json',
+            f'.config/{cli_id}/token', f'.config/{cli_id}/oauth_creds.json',
+            f'.local/share/{cli_id}/auth.json', f'.local/share/{cli_id}/credentials.json',
+            f'.local/share/{cli_id}/token',
+        ))
+        for rel_dir in (f'.{cli_id}', f'.config/{cli_id}', f'.local/share/{cli_id}'):
+            for pattern in ('*auth*', '*cred*', '*token*', '*session*'):
+                archive.archive_glob(rel_dir, pattern)
 
     logged_out = bool(archive.moved or archive.cleaned)
     if logged_out:
@@ -1631,7 +1668,7 @@ def account_identity(db, engine: str, account_id: str) -> tuple[str, str]:
     """
     try:
         engine_name = str(engine or '').strip()
-        if engine_name not in ENGINE_SPECS:
+        if not _is_known_engine(engine_name) or is_discovered_engine(engine_name):
             return '', ''
         slot_home = _identity_slot_home(engine_name, account_id)
         if slot_home is None:
@@ -1762,35 +1799,6 @@ def account_identity(db, engine: str, account_id: str) -> tuple[str, str]:
                 return _identity_digest('kimi', 'oauth_token', token_value)
             return '', ''
 
-        if engine_name == 'muse':
-            from .usage_core import inspect_muse_local_auth
-            auth = inspect_muse_local_auth(slot_home)
-            if not auth.get('logged_in'):
-                return '', ''
-            mode = str(auth.get('auth_mode') or '').strip().lower()
-            account = str(auth.get('account') or '').strip()
-            api_key = ''
-            token_value = ''
-            for rel in ('.config/muse/auth.json', '.muse/auth.json', '.local/share/muse/auth.json'):
-                data = _identity_json(slot_home, rel)
-                if not data:
-                    continue
-                if not api_key:
-                    api_key = _find_json_string(data, ('api_key', 'apiKey'))
-                if not token_value:
-                    token_value = _find_json_string(data, ('access_token', 'accessToken', 'refresh_token', 'refreshToken'))
-                if api_key or token_value:
-                    break
-            if mode == 'api_key' and api_key:
-                return _identity_digest('muse', 'apikey', api_key)
-            if account:
-                return _identity_digest('muse', 'account', account, lower=True)
-            if api_key:
-                return _identity_digest('muse', 'apikey', api_key)
-            if token_value:
-                return _identity_from_token('muse', token_value)
-            return '', ''
-
         if engine_name == 'droid':
             data = _identity_json(slot_home, '.factory/auth.json') or _identity_json(
                 slot_home, '.factory/credentials.json')
@@ -1859,8 +1867,8 @@ def clear_account_cooldown(db, engine: str, account_id: str, *,
 
 def rebind_engine_account(db, engine: str, account_id: str) -> dict:
     """一步换绑：清理指定槽位旧登录凭据并返回统一结果，供前端随后弹出登录终端。"""
-    if engine not in ENGINE_SPECS:
-        raise ValueError('仅内置引擎支持账号切换')
+    if not _is_known_engine(engine):
+        raise ValueError('仅内置或外部发现引擎支持账号切换')
     if engine == 'glm':
         raise ValueError('智谱使用专属 API Key 认证，请在 API Key 配置中清除密钥')
     spec = ENGINE_SPECS.get(engine) or {}
@@ -2001,23 +2009,51 @@ def registry(db):
     return all_accounts(db)
 
 
+def _ext_engine_ids(db, raw: dict) -> list[str]:
+    """汇总当前已安装且已启用的外部引擎，以及 DB 中已有记录的 ext:* 引擎。"""
+    ids: list[str] = []
+    try:
+        from . import cli_discovery as cd
+        for spec in cd.get_enabled_discovered_engines(db):
+            engine = str(spec.get('engine_id') or '')
+            if is_discovered_engine(engine) and engine not in ids:
+                ids.append(engine)
+    except Exception:
+        pass
+    for key in raw:
+        if not isinstance(key, str):
+            continue
+        engine = key if is_discovered_engine(key) else ''
+        if not engine and key.startswith('ext_'):
+            candidate = 'ext:' + key[4:]
+            if is_discovered_engine(candidate):
+                engine = candidate
+        if engine and engine not in ids:
+            ids.append(engine)
+    return ids
+
+
 def all_accounts(db):
-    """返回全部内置引擎规范化后的账号组（含空列表与已自动剔除未登录默认项的状态）。"""
+    """返回全部内置及外部发现引擎规范化后的账号组（含已自动剔除未登录默认项的状态）。"""
     raw = _raw_registry(db)
     wb_storage = _normalize_workbuddy_storage(db, raw.get('workbuddy'))
     out = {}
-    for engine in ENGINE_SPECS:
+    engine_ids = list(ENGINE_SPECS)
+    for engine in _ext_engine_ids(db, raw):
+        if engine not in out and engine not in engine_ids:
+            engine_ids.append(engine)
+    for engine in engine_ids:
         if is_workbuddy_engine(engine):
             out[engine] = _workbuddy_engine_view(db, engine, wb_storage)
         else:
-            out[engine] = _normalize_group(db, engine, raw.get(engine))
+            out[engine] = _normalize_group(db, engine, _raw_group(raw, engine))
     return out
 
 
 def sync_engine(db, engine: str):
     """按当前真实登录态同步并持久化单个引擎的已存储账号组。"""
-    if engine not in ENGINE_SPECS:
-        raise ValueError('仅内置引擎支持账号切换')
+    if not _is_known_engine(engine):
+        raise ValueError('仅内置或外部发现引擎支持账号切换')
     raw = _raw_registry(db)
     if is_workbuddy_engine(engine):
         storage = _normalize_workbuddy_storage(db, raw.get('workbuddy'))
@@ -2030,9 +2066,10 @@ def sync_engine(db, engine: str):
             raw['workbuddy'] = persisted
             db.set_setting(INDEX, raw)
         return _workbuddy_engine_view(db, engine, storage)
-    group = _normalize_group(db, engine, raw.get(engine))
-    if db is not None and engine in raw and raw[engine] != group:
-        raw[engine] = group
+    group = _normalize_group(db, engine, _raw_group(raw, engine))
+    raw_key = _registry_key(engine)
+    if db is not None and raw_key in raw and raw[raw_key] != group:
+        raw[raw_key] = group
         db.set_setting(INDEX, raw)
     return group
 
@@ -2042,7 +2079,7 @@ def prune_unlogged_defaults(db):
     raw = _raw_registry(db)
     changed = False
     for engine in list(raw):
-        if engine not in ENGINE_SPECS:
+        if not _is_known_engine(engine):
             continue
         if is_workbuddy_engine(engine):
             if engine == 'workbuddy_intl':
@@ -2069,7 +2106,7 @@ def prune_unlogged_defaults(db):
                 raw['workbuddy'] = persisted
                 changed = True
             continue
-        normalized = _normalize_group(db, engine, raw[engine])
+        normalized = _normalize_group(db, engine, _raw_group(raw, engine))
         if normalized != raw[engine]:
             raw[engine] = normalized
             changed = True
@@ -2085,13 +2122,13 @@ def prune_unlogged_defaults(db):
 
 
 def accounts(db, engine):
-    if engine not in ENGINE_SPECS:
-        raise ValueError('仅内置引擎支持账号切换')
+    if not _is_known_engine(engine):
+        raise ValueError('仅内置或外部发现引擎支持账号切换')
     raw = _raw_registry(db)
     if is_workbuddy_engine(engine):
         storage = _normalize_workbuddy_storage(db, raw.get('workbuddy'))
         return _workbuddy_engine_view(db, engine, storage)
-    return _normalize_group(db, engine, raw.get(engine))
+    return _normalize_group(db, engine, _raw_group(raw, engine))
 
 
 def choose(db, engine, account, *, allow_initial_default=False):
@@ -2138,8 +2175,8 @@ def change(
     set_site=None,
 ):
     # 路由在单工作进程内同步完成读改写，中间不让出事件循环。
-    if engine not in ENGINE_SPECS:
-        raise ValueError('仅内置引擎支持账号切换')
+    if not _is_known_engine(engine):
+        raise ValueError('仅内置或外部发现引擎支持账号切换')
     index = _raw_registry(db)
     wb_mode = is_workbuddy_engine(engine)
     group = all_workbuddy_accounts(db) if wb_mode else accounts(db, engine)
@@ -2238,7 +2275,7 @@ def change(
                 allow_empty=not get_account_exit_policy(engine).get('enabled'),
             )
         gw_meta = (db.get_setting('engine_account_gateway_bindings_v1') or {}) if db else {}
-        store_key = _storage_engine(engine)
+        store_key = _registry_key(engine)
         if isinstance(gw_meta, dict) and acct_id in (gw_meta.get(store_key) or {}):
             gw_meta[store_key][acct_id]['name'] = clean_name
             db.set_setting('engine_account_gateway_bindings_v1', gw_meta)
@@ -2319,7 +2356,7 @@ def change(
                 allow_empty=not get_account_exit_policy(engine).get('enabled'),
             )
         gw_meta = (db.get_setting('engine_account_gateway_bindings_v1') or {}) if db else {}
-        store_key = _storage_engine(engine)
+        store_key = _registry_key(engine)
         if isinstance(gw_meta, dict) and acct_id in (gw_meta.get(store_key) or {}):
             gw_meta[store_key][acct_id]['name'] = clean_name
             db.set_setting('engine_account_gateway_bindings_v1', gw_meta)
@@ -2337,12 +2374,12 @@ def change(
         else:
             acct_id = _resolve_wb_target(remove) if wb_mode else choose(db, engine, remove)
             cooldown_cleanup.add(acct_id)
-            move_account_dir_to_trash(_storage_engine(engine), acct_id)
+            move_account_dir_to_trash(engine, acct_id)
             group['items'] = [row for row in group['items'] if row['id'] != acct_id]
             if group.get('active') == acct_id:
                 group['active'] = group['items'][0]['id'] if group['items'] else ''
             gw_meta = (db.get_setting('engine_account_gateway_bindings_v1') or {}) if db else {}
-            store_key = _storage_engine(engine)
+            store_key = _registry_key(engine)
             if isinstance(gw_meta, dict) and acct_id in (gw_meta.get(store_key) or {}):
                 gw_meta[store_key].pop(acct_id, None)
                 db.set_setting('engine_account_gateway_bindings_v1', gw_meta)
@@ -2387,6 +2424,8 @@ def change(
         invalidate_workbuddy_site_cache()
         return result
     index[engine] = group
+    if is_discovered_engine(engine):
+        index.pop(_storage_engine(engine), None)
     db.set_setting(INDEX, index)
     for acct_id in cooldown_cleanup:
         clear_account_cooldown(db, engine, acct_id)
@@ -2557,8 +2596,8 @@ def active(db, engine):
     selection = _selection.get()
     if selection is not None and engine in selection:
         return selection.get(engine) or DEFAULT
-    # 外部发现引擎与默认占位作用域不走内置多账号表。
-    if engine not in ENGINE_SPECS:
+    # 未知引擎保持默认占位作用域；内置与合法 ext:* 引擎统一走多账号表。
+    if not _is_known_engine(engine):
         return DEFAULT
     return accounts(db, engine).get('active') or DEFAULT
 
@@ -2570,7 +2609,7 @@ def scoped(key, account):
 def home(engine, account, legacy):
     if not account or account == DEFAULT:
         return Path(legacy)
-    if engine not in ENGINE_SPECS or not isinstance(account, str) or not re.fullmatch('[0-9a-f]{32}', account):
+    if not _is_known_engine(engine) or not isinstance(account, str) or not re.fullmatch('[0-9a-f]{32}', account):
         raise ValueError('无效的引擎账号')
     return ROOT / _storage_engine(engine) / account
 
@@ -2592,7 +2631,7 @@ def inherited(db, env):
                 raise ValueError('子任务账号选择无效')
             selected = {}
             for engine, account in ids.items():
-                if engine not in ENGINE_SPECS:
+                if not _is_known_engine(engine):
                     continue
                 try:
                     selected[engine] = choose(db, engine, account, allow_initial_default=True)
@@ -2666,25 +2705,68 @@ def _inherit_host_git_gh_env(
                 break
 
 
+_DISCOVERED_AUTH_OVERRIDE_KEYS = frozenset({
+    'QODER_PERSONAL_ACCESS_TOKEN', 'QODER_API_KEY', 'QODER_TOKEN',
+    'QWEN_API_KEY', 'QWEN_ACCESS_TOKEN', 'DASHSCOPE_API_KEY',
+    'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS',
+    'COPILOT_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'CURSOR_API_KEY',
+    'AUGMENT_SESSION_AUTH', 'AUGMENT_API_TOKEN', 'AUGGIE_API_KEY', 'AMP_API_KEY',
+    'CLINE_API_KEY', 'KIRO_API_KEY', 'OPENCODE_API_KEY', 'MISTRAL_API_KEY',
+    'GOOSE_API_KEY', 'HERMES_API_KEY', 'AIDER_API_KEY',
+    'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID',
+    'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+    'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CODEX_API_KEY',
+    'KIMI_SHARE_DIR', 'KIMI_CONFIG_FILE', 'KIMI_CODE_HOME', 'MOONSHOT_API_KEY',
+    'PI_CODING_AGENT_DIR', 'OPENCLAW_STATE_DIR', 'OPENCLAW_CONFIG_PATH',
+})
+
+
+def _isolate_discovered_environment(env, engine, account, default_home, original_home):
+    """外部发现引擎环境隔离：非默认账号注入独立 HOME 与 XDG_* 并清理串号认证变量。"""
+    env.setdefault('HOME', str(default_home))
+    if account == DEFAULT:
+        _inherit_host_git_gh_env(env, Path(env['HOME']), original_home, default_home)
+        return env
+    target = home(engine, account, env['HOME'])
+    if not target.is_dir():
+        raise ValueError('账号目录不存在，请检查服务端账号存储')
+    for key in list(env):
+        upper = str(key).upper()
+        if (upper.startswith('XDG_') or upper in _DISCOVERED_AUTH_OVERRIDE_KEYS
+                or upper.endswith(('_API_KEY', '_ACCESS_TOKEN', '_AUTH_TOKEN',
+                                   '_PERSONAL_ACCESS_TOKEN', '_CREDENTIALS'))):
+            env.pop(key, None)
+    env.update(
+        HOME=str(target),
+        XDG_CONFIG_HOME=str(target / '.config'),
+        XDG_DATA_HOME=str(target / '.local' / 'share'),
+        XDG_CACHE_HOME=str(target / '.cache'),
+        XDG_STATE_HOME=str(target / '.local' / 'state'),
+        NODE_USE_ENV_PROXY='1',
+    )
+    _inherit_host_git_gh_env(env, target, original_home, default_home)
+    if cli_platform.is_windows_platform():
+        env['USERPROFILE'] = str(target)
+    return env
+
+
 def environment(env, engine, account):
     default_home = _default_home(engine)
     original_home = env.get('HOME')
+    if is_discovered_engine(engine):
+        return _isolate_discovered_environment(env, engine, account, default_home, original_home)
     env.setdefault('HOME', str(default_home))
-    if engine in ('pi', 'openclaw'):
+    if engine == 'pi':
         target = home(engine, account, env['HOME'])
         if account != DEFAULT and not target.is_dir():
             raise ValueError('账号目录不存在')
         if account != DEFAULT:
             for key in list(env):
-                if key.startswith(('PI_', 'OPENCLAW_', 'XDG_')) or key.endswith(('_API_KEY', '_TOKEN', '_CREDENTIALS', '_BASE_URL')):
+                if key.startswith(('PI_', 'XDG_')) or key.endswith(('_API_KEY', '_TOKEN', '_CREDENTIALS', '_BASE_URL')):
                     env.pop(key, None)
         env.update(HOME=str(target), NODE_USE_ENV_PROXY='1')
         _inherit_host_git_gh_env(env, target, original_home, default_home)
-        if engine == 'pi':
-            env.setdefault('PI_CODING_AGENT_DIR', str(target / '.pi/agent'))
-        else:
-            state = env.setdefault('OPENCLAW_STATE_DIR', str(target / '.openclaw'))
-            env.setdefault('OPENCLAW_CONFIG_PATH', str(Path(state) / 'openclaw.json'))
+        env.setdefault('PI_CODING_AGENT_DIR', str(target / '.pi/agent'))
         return env
     if account == DEFAULT:
         if engine == 'kimi':
@@ -2708,11 +2790,11 @@ def environment(env, engine, account):
                  'KIMI_MODEL_REASONING_KEY '
                  'GEMINI_CLI_HOME GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS '
                  'FACTORY_API_KEY FACTORY_CONFIG_DIR CODEBUDDY_API_KEY CODEBUDDY_AUTH_TOKEN '
-                 'CODEBUDDY_CONFIG_DIR WORKBUDDY_CONFIG_DIR MUSE_AUTH_PATH MUSE_API_KEY META_API_KEY '
+                 'CODEBUDDY_CONFIG_DIR WORKBUDDY_CONFIG_DIR '
                  'DSH_HOME DEEPSEEK_API_KEY')
     for name in overrides.split():
         env.pop(name, None)
-    env.update(HOME=str(target), MUSE_NO_AUTO_UPDATE='1')
+    env.update(HOME=str(target))
     _inherit_host_git_gh_env(env, target, original_home, default_home)
     if cli_platform.is_windows_platform():
         env['USERPROFILE'] = str(target)

@@ -27,7 +27,7 @@ for (const sandbox of quotaSandboxes) {
 
 const js = fs.readFileSync(require.resolve('../static/app.js'),'utf8');
 const exported = js.replace('  init();',
-  'Object.assign(globalThis,{state,bindMeters,bindOverview,contextCard,computeActiveContextStats,stageDetail,ensureStageMetrics,usageLabel,mergeLiveMessages,mergeAgyWindowMetrics,agyPromptUsage,legacySlimAgyMulti,renderContextChip,applyAgyAutoCompactTokens,getAgyAutoCompactTokens,parseAgyAutoCompactTokens,selectedWindow,openSettingsSheet,applyTheme,closeMeter,openContextBreakdownSheet});');
+  'Object.assign(globalThis,{state,bindMeters,bindOverview,contextCard,computeActiveContextStats,stageDetail,ensureStageMetrics,usageLabel,mergeLiveMessages,mergeAgyWindowMetrics,agyPromptUsage,legacySlimAgyMulti,renderContextChip,refreshOpenContextMeter,applyAgyAutoCompactTokens,getAgyAutoCompactTokens,parseAgyAutoCompactTokens,applyAutoCompactThresholdPct,getAutoCompactThresholdPct,parseAutoCompactThresholdPct,describeAutoCompactThreshold,selectedWindow,openSettingsSheet,applyTheme,closeMeter,openContextBreakdownSheet});');
 const model='gemini-4-neon-xhigh', size=1048576;
 const bill={input_tokens:1829272,output_tokens:6428,cached_tokens:1761647,exact_usage:true,cache_reported:true};
 const prompt={role:'assistant',id:1357,engine:'agy',model,status:'done',context_window:size,duration_ms:327254,
@@ -50,7 +50,7 @@ const liveEnv={applyThreadEvent(){},state:{},console};
 vm.runInNewContext(liveSource+'\nObject.assign(globalThis,{bindPair,preserveTraceStreamFullText,connectThreadWs,connectPcSessionWs,isTerminalMessageStatus});',liveEnv);
 env.preserveTraceStreamFullText=liveEnv.preserveTraceStreamFullText;
 vm.runInContext(shellSource.slice(mergeStart,mergeEnd)+'\nglobalThis.mergeLiveMessages=mergeLiveMessages;',context);
-const {state,contextCard,computeActiveContextStats:stats,applyAgyAutoCompactTokens,getAgyAutoCompactTokens,parseAgyAutoCompactTokens,selectedWindow}=env;
+const {state,contextCard,computeActiveContextStats:stats,applyAgyAutoCompactTokens,getAgyAutoCompactTokens,parseAgyAutoCompactTokens,applyAutoCompactThresholdPct,getAutoCompactThresholdPct,parseAutoCompactThresholdPct,selectedWindow}=env;
 Object.assign(state,{selectedEngine:'agy',selectedModel:model,contextWindows:{models:{agy:{[model]:{tokens:size,source:'reported'}}}}});
 assert.equal(getAgyAutoCompactTokens(),512000);
 assert.equal(selectedWindow().tokens,512000);
@@ -62,9 +62,31 @@ assert.equal(parseAgyAutoCompactTokens('乱码'),null);
 assert.equal(stats([known]).ctxLimit,512000);
 assert.equal(stats([known]).win.theoreticalTokens,1048576);
 assert.equal(stats([known]).pct,205292*100/512000);
+// 多引擎通用自动压缩阈值：解析边界、百分比折算与单行分段胶囊默认态。
+assert.equal(getAutoCompactThresholdPct(),0);
+assert.equal(parseAutoCompactThresholdPct('75'),75);
+assert.equal(parseAutoCompactThresholdPct('85%'),85);
+assert.equal(parseAutoCompactThresholdPct('default'),0);
+assert.equal(parseAutoCompactThresholdPct('auto'),0);
+assert.equal(parseAutoCompactThresholdPct(24),null);
+assert.equal(parseAutoCompactThresholdPct('乱码'),null);
+assert.equal(parseAutoCompactThresholdPct(true),null);
+assert.equal(applyAutoCompactThresholdPct(75,{silent:true}),75);
+assert.equal(getAutoCompactThresholdPct(),75);
+assert.equal(getAgyAutoCompactTokens(),786432);
+assert.equal(stats([known]).ctxLimit,786432);
+assert.match(contextCard([known]),/data-auto-compact-scope="popover"/);
+assert.match(contextCard([known]),/data-auto-compact-pct="75"[^>]*aria-pressed="true"/);
+assert.match(contextCard([known]),/data-auto-compact-editor="1" hidden/);
+assert.doesNotMatch(contextCard([known]),/data-agy-compact-preset/);
+assert.equal(applyAutoCompactThresholdPct(0,{silent:true}),0);
+assert.equal(getAutoCompactThresholdPct(),0);
+assert.equal(getAgyAutoCompactTokens(),512000);
 assert.match(contextCard([known]),/512k/);
 assert.match(contextCard([known]),/理论容量 1\.05M/);
-assert.match(contextCard([known]),/data-agy-compact-preset="512000"/);
+assert.match(contextCard([known]),/data-auto-compact-pct="0"[^>]*aria-pressed="true"/);
+assert.equal((contextCard([known]).match(/data-auto-compact-pct="/g)||[]).length,5);
+assert.match(contextCard([known]),/data-auto-compact-custom-open="1"/);
 assert.equal(stats([known]).activeUsed,205292);
 assert.equal(stats([known]).cacheHitPct,null);
 assert.equal(stats([known]).deltaTokens,null);
@@ -278,7 +300,7 @@ const server=http.createServer((req,res)=>{
 });
 async function until(check){
   for(let i=0;i<80;i++){const value=await check();if(value)return value;await delay(40);}
-  throw Error('等待 Chromium 状态超时');
+  throw Error('等待 Chromium 状态超时：'+String(check).slice(0,260));
 }
 server.listen(0,'127.0.0.1',async()=>{
   const profile=fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(),'agy-context-ui-'));
@@ -323,59 +345,125 @@ server.listen(0,'127.0.0.1',async()=>{
         assert.ok(overlapX<=0.01||overlapY<=0.01,label+' 预设按钮矩形重叠：'+JSON.stringify({a,b,overlapX,overlapY}));
       }
     }
+    // 自动压缩阈值控件快照：统一读取分段胶囊、原地内联编辑条与容器溢出指标。
+    async function inspectAutoCompact(scopeSelector){
+      return evalPage(`(()=>{const scope=document.querySelector(${JSON.stringify(scopeSelector)});if(!scope)return {missing:true};
+        const seg=scope.querySelector('.is-auto-compact-seg'),editor=scope.querySelector('[data-auto-compact-editor]'),input=scope.querySelector('[data-auto-compact-input]'),control=scope.matches('.auto-compact-control')?scope:scope.querySelector('.auto-compact-control'),card=scope.closest('[data-setting-row-card]'),summary=card?card.querySelector('[data-auto-compact-summary="settings"]'):scope.querySelector('[data-auto-compact-summary="popover"]');if(!seg||!editor||!input||!control)return {missing:true,debug:{seg:Boolean(seg),editor:Boolean(editor),input:Boolean(input),control:Boolean(control)}};
+        const btns=Array.from(seg.querySelectorAll('button'),el=>{const b=el.getBoundingClientRect();return {text:el.textContent.trim(),pct:el.dataset.autoCompactPct??null,custom:el.hasAttribute('data-auto-compact-custom-open'),pressed:el.getAttribute('aria-pressed'),left:b.left,right:b.right,top:b.top,bottom:b.bottom,width:b.width,height:b.height};});
+        const p=document.querySelector('#contextPopover'),pane=document.getElementById('settingsPane'),panel=document.getElementById('sheetPanel'),bar=document.getElementById('settingsSaveBar');
+        return {missing:false,segVisible:!seg.hidden&&getComputedStyle(seg).display!=='none',editorVisible:!editor.hidden&&getComputedStyle(editor).display!=='none',editorHeight:editor.getBoundingClientRect().height,controlHeight:control.getBoundingClientRect().height,cardHeight:card?card.getBoundingClientRect().height:null,fontSize:parseFloat(getComputedStyle(input).fontSize),placeholderFontSize:getComputedStyle(input,'::placeholder').fontSize,summary:summary?.textContent||'',btns,overflowPopover:p?p.scrollWidth>p.clientWidth+1:false,popRect:p?{left:p.getBoundingClientRect().left,right:p.getBoundingClientRect().right}:null,paneOverflow:pane?pane.scrollWidth>pane.clientWidth+1:false,panelOverflow:panel?panel.scrollWidth>panel.clientWidth+1:false,barHidden:!bar||bar.hidden,dirty:bar?.dataset.dirty??null,saveDisabled:document.getElementById('settingsSaveBtn')?.disabled??null};})()`);
+    }
+    function assertCapsule(info,label){
+      assert.ok(!info.missing,label+' 缺少自动压缩阈值控件 '+JSON.stringify(info.debug||null));
+      assert.ok(info.segVisible&&!info.editorVisible,label+' 默认应仅单行展示分段胶囊');
+      assert.equal(info.btns.length,6,label+' 胶囊按钮数量应为 6');
+      assert.deepEqual(info.btns.map(b=>b.text),['默认','50%','75%','85%','95%','自定义'],label+' 胶囊档位错误');
+      assert.equal(info.btns.filter(b=>b.custom).length,1,label+' 缺少自定义入口');
+      assert.equal(info.btns.find(b=>b.pct==='0')?.pressed,'true',label+' 默认档位未选中');
+      assert.ok(info.btns.every(b=>b.width>0&&b.height>0),label+' 胶囊按钮存在空矩形');
+      const tops=info.btns.map(b=>Math.round(b.top));
+      assert.ok(Math.max(...tops)-Math.min(...tops)<=1,label+' 胶囊未保持单行 '+JSON.stringify(tops));
+      assertNoOverlap(info.btns.map(b=>({left:b.left,right:b.right,top:b.top,bottom:b.bottom})),label+' 胶囊按钮');
+    }
+    async function exerciseAutoCompact(scopeSelector,label){
+      const before=await inspectAutoCompact(scopeSelector);
+      assertCapsule(before,label);
+      const isSettings=scopeSelector.includes('settings');
+      await click(scopeSelector+' [data-auto-compact-pct="75"]');
+      await until(()=>evalPage(`getAutoCompactThresholdPct()===75&&getAgyAutoCompactTokens()===786432&&document.querySelector(${JSON.stringify(scopeSelector+' [data-auto-compact-pct="75"]')})?.getAttribute('aria-pressed')==='true'`));
+      let info=await inspectAutoCompact(scopeSelector);
+      assert.ok(isSettings?info.summary.includes('75%'):info.summary.includes('786.4k'),label+' 75% 摘要未刷新 '+info.summary);
+      if(isSettings) assert.ok(info.barHidden||info.dirty==='false',label+' 75% 即时保存触发脏表单');
+      await click(scopeSelector+' [data-auto-compact-pct="0"]');
+      await until(()=>evalPage(`getAutoCompactThresholdPct()===0&&getAgyAutoCompactTokens()===512000&&document.querySelector(${JSON.stringify(scopeSelector+' [data-auto-compact-pct="0"]')})?.getAttribute('aria-pressed')==='true'`));
+      await click(scopeSelector+' [data-auto-compact-custom-open="1"]');
+      await until(()=>evalPage(`(()=>{const s=document.querySelector(${JSON.stringify(scopeSelector)}),e=s.querySelector('[data-auto-compact-editor]'),g=s.querySelector('.is-auto-compact-seg');return !e.hidden&&getComputedStyle(e).display!=='none'&&g.hidden&&getComputedStyle(g).display==='none';})()`));
+      const opened=await inspectAutoCompact(scopeSelector);
+      assert.ok(opened.editorVisible&&!opened.segVisible,label+' 自定义未原地切换为内联编辑条');
+      assert.ok(Math.abs(opened.controlHeight-before.controlHeight)<=1,label+' 内联编辑条行高突变 '+JSON.stringify({before:before.controlHeight,opened:opened.controlHeight}));
+      if(before.cardHeight!=null) assert.ok(Math.abs(opened.cardHeight-before.cardHeight)<=1,label+' 设置行卡高度突变 '+JSON.stringify({before:before.cardHeight,opened:opened.cardHeight}));
+      assert.ok(opened.editorHeight<=42,label+' 编辑条出现双层纵向堆叠 '+opened.editorHeight);
+      assert.ok(opened.fontSize>=16,label+' 输入框字号不足 16px '+opened.fontSize);
+      assert.ok(!opened.overflowPopover&&!opened.paneOverflow&&!opened.panelOverflow,label+' 编辑态横向溢出');
+      await evalPage(`(()=>{const el=document.querySelector(${JSON.stringify(scopeSelector+' [data-auto-compact-input]')});el.value='80';el.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+      await click(scopeSelector+' [data-auto-compact-apply="1"]');
+      await until(()=>evalPage(`getAutoCompactThresholdPct()===80&&getAgyAutoCompactTokens()===838861&&document.querySelector(${JSON.stringify(scopeSelector+' [data-auto-compact-editor]')}).hidden&&!document.querySelector(${JSON.stringify(scopeSelector+' .is-auto-compact-seg')}).hidden&&document.querySelector(${JSON.stringify(scopeSelector+' [data-auto-compact-custom-open]')}).textContent.trim()==='80%'`));
+      info=await inspectAutoCompact(scopeSelector);
+      assert.ok(info.segVisible&&!info.editorVisible,label+' 应用自定义后未返回分段胶囊');
+      assert.equal(info.btns.find(b=>b.custom)?.pressed,'true',label+' 自定义项未选中');
+      assert.ok(isSettings?info.summary.includes('80%'):info.summary.includes('838.9k'),label+' 80% 摘要未刷新 '+info.summary);
+      if(isSettings) assert.ok(info.barHidden||info.dirty==='false',label+' 80% 即时保存触发脏表单');
+      await click(scopeSelector+' [data-auto-compact-custom-open="1"]');
+      await until(()=>evalPage(`(()=>{const s=document.querySelector(${JSON.stringify(scopeSelector)}),e=s.querySelector('[data-auto-compact-editor]');return !e.hidden&&getComputedStyle(e).display!=='none';})()`));
+      await click(scopeSelector+' [data-auto-compact-cancel="1"]');
+      await until(()=>evalPage(`(()=>{const s=document.querySelector(${JSON.stringify(scopeSelector)}),e=s.querySelector('[data-auto-compact-editor]'),g=s.querySelector('.is-auto-compact-seg');return e.hidden&&getComputedStyle(e).display==='none'&&!g.hidden&&getComputedStyle(g).display!=='none';})()`));
+      assert.equal(await evalPage('getAutoCompactThresholdPct()'),80,label+' 取消编辑不得改动阈值');
+      await click(scopeSelector+' [data-auto-compact-pct="0"]');
+      await until(()=>evalPage('getAutoCompactThresholdPct()===0&&getAgyAutoCompactTokens()===512000'));
+    }
     for(const [width,height,theme] of viewports){
       await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
       await send('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/?w='+width+'&t='+theme});
       await until(()=>evalPage('typeof bindMeters==="function" && document.readyState==="complete" && location.search==="?w='+width+'&t='+theme+'"'));
       await evalPage('applyTheme('+JSON.stringify(theme)+')');
       assert.equal(await evalPage('document.documentElement.dataset.theme'),theme);
-      await evalPage('Object.assign(state,'+JSON.stringify({selectedEngine:'agy',selectedModel:model,messages:[native]})+');for(let el=document.getElementById("contextChipBtn");el;el=el.parentElement){el.hidden=false;if(getComputedStyle(el).display==="none")el.style.display="block";}bindOverview();bindMeters();renderContextChip(computeActiveContextStats())');
+      await evalPage('try{localStorage.removeItem("crewdeck_settings_legacy_v1");localStorage.removeItem("crewdeck_lab_settings_v2");}catch(_){};Object.assign(state,'+JSON.stringify({selectedEngine:'agy',selectedModel:model,messages:[native]})+');state.uiPrefs.auto_compact_threshold_pct=0;state.uiPrefs.agy_auto_compact_tokens=512000;for(let el=document.getElementById("contextChipBtn");el;el=el.parentElement){el.hidden=false;if(getComputedStyle(el).display==="none")el.style.display="block";}document.querySelector(".main-stage")?.classList.remove("is-empty");bindOverview();bindMeters();renderContextChip(computeActiveContextStats())');
       await click('#contextChipBtn');
-      const data=await evalPage(`(()=>{const p=document.querySelector('#contextPopover'),r=p.getBoundingClientRect(),input=p.querySelector('[data-agy-compact-input]');
+      const data=await evalPage(`(()=>{const p=document.querySelector('#contextPopover'),r=p.getBoundingClientRect(),input=p.querySelector('[data-auto-compact-input]');
         return {open:!p.hidden,text:p.textContent,left:r.left,right:r.right,width:innerWidth,fontSize:parseFloat(getComputedStyle(input).fontSize),overflow:p.scrollWidth>p.clientWidth+1};})()`);
       assert.ok(data.open&&data.text.includes('40.1%')&&data.text.includes('91.3%')&&data.text.includes('理论容量 1.05M'),JSON.stringify(data));
       assert.ok((await evalPage('document.querySelector("#contextChipBtn").title')).includes('理论容量 1.05M'));
       assert.ok(data.fontSize>=16&&!data.overflow,JSON.stringify(data));
       assert.ok(data.left>=-1&&data.right<=width+1&&data.width===width,JSON.stringify(data));
-      assertNoOverlap(await rects('#contextPopover [data-agy-compact-preset]'),'上下文弹层 '+width+'×'+height+' '+theme);
-      await click('#contextPopover [data-agy-compact-preset="1048576"]');
-      await until(()=>evalPage('!document.querySelector("#contextPopover").hidden&&document.querySelector("#contextPopover").textContent.includes("19.6%")&&getAgyAutoCompactTokens()===1048576'));
-      await click('#contextPopover [data-agy-compact-preset="512000"]');
-      await until(()=>evalPage('!document.querySelector("#contextPopover").hidden&&document.querySelector("#contextPopover").textContent.includes("40.1%")&&getAgyAutoCompactTokens()===512000'));
-      await evalPage("(()=>{const el=document.querySelector('#contextPopover [data-agy-compact-input]');el.value='640k';el.dispatchEvent(new Event('input',{bubbles:true}));})()");
-      await click('#contextPopover [data-agy-compact-apply]');
-      await until(()=>evalPage('!document.querySelector("#contextPopover").hidden&&document.querySelector("#contextPopover").textContent.includes("32.1%")&&getAgyAutoCompactTokens()===640000'));
-      await click('#contextPopover [data-agy-compact-preset="512000"]');
-      await until(()=>evalPage('!document.querySelector("#contextPopover").hidden&&document.querySelector("#contextPopover").textContent.includes("40.1%")&&getAgyAutoCompactTokens()===512000'));
-      await evalPage("(()=>{const el=document.querySelector('#contextPopover [data-agy-compact-input]');el.value='';el.dispatchEvent(new Event('input',{bubbles:true}));})()");
-      await click('#contextPopover [data-agy-compact-apply]');
-      assert.equal(await evalPage('getAgyAutoCompactTokens()'),512000,'上下文空自定义值不得重置已选预设');
+      assert.equal(await evalPage('Boolean(document.querySelector("#contextPopover [data-agy-compact-preset]"))'),false,'旧 AGY 预设选择器应已移除');
+      await exerciseAutoCompact('#contextPopover [data-auto-compact-scope="popover"]','上下文弹层 '+width+'×'+height+' '+theme);
+      const popAfter=await inspectAutoCompact('#contextPopover [data-auto-compact-scope="popover"]');
+      assert.ok(popAfter.popRect.left>=-1&&popAfter.popRect.right<=width+1,'上下文弹层越界 '+JSON.stringify(popAfter.popRect));
       assert.equal(await evalPage('Boolean(document.querySelector("#contextPopover .ctx-actions,#contextPopover [data-bill]"))'), false);
+      // 非 AGY 引擎（codex / claude）共用同一单行自动压缩阈值胶囊，按各自窗口生成摘要。
+      for(const [engine,engModel,win,defaultSummary,triggerSummary] of [
+        ['codex','gpt-5.4',272000,'跟随引擎默认 · 上限 272k','约 204k 触发 · 上限 272k'],
+        ['claude','claude-sonnet-4-5',200000,'跟随引擎默认 · 上限 200k','约 150k 触发 · 上限 200k'],
+      ]){
+        await evalPage(`(()=>{state.contextWindows=state.contextWindows||{};state.contextWindows.models=state.contextWindows.models||{};state.contextWindows.models[${JSON.stringify(engine)}]={[${JSON.stringify(engModel)}]:{tokens:${win},source:'reported'}};state.selectedEngine=${JSON.stringify(engine)};state.selectedModel=${JSON.stringify(engModel)};state.messages=[];state.uiPrefs.auto_compact_threshold_pct=0;renderContextChip(computeActiveContextStats());refreshOpenContextMeter();})()`);
+        await until(()=>evalPage('!document.querySelector("#contextPopover").hidden&&document.querySelector("#contextPopover").textContent.includes('+JSON.stringify(defaultSummary)+')'));
+        const nonAgy=await inspectAutoCompact('#contextPopover [data-auto-compact-scope="popover"]');
+        assertCapsule(nonAgy,'上下文弹层 '+engine+' '+width+'×'+height+' '+theme);
+        assert.ok(nonAgy.summary.includes(defaultSummary),'非 AGY 摘要错误 '+engine+' '+nonAgy.summary);
+        assert.ok(!nonAgy.overflowPopover&&!nonAgy.paneOverflow&&!nonAgy.panelOverflow,'非 AGY 横向溢出 '+engine);
+        assert.ok(nonAgy.popRect.left>=-1&&nonAgy.popRect.right<=width+1,'非 AGY 浮层越界 '+engine+' '+JSON.stringify(nonAgy.popRect));
+        await click('#contextPopover [data-auto-compact-pct="75"]');
+        await until(()=>evalPage('getAutoCompactThresholdPct()===75&&document.querySelector("#contextPopover").textContent.includes('+JSON.stringify(triggerSummary)+')'));
+        await click('#contextPopover [data-auto-compact-pct="0"]');
+        await until(()=>evalPage('getAutoCompactThresholdPct()===0'));
+      }
+      await evalPage(`(()=>{state.selectedEngine='agy';state.selectedModel=${JSON.stringify(model)};state.messages=${JSON.stringify([native])};state.uiPrefs.auto_compact_threshold_pct=0;state.uiPrefs.agy_auto_compact_tokens=512000;renderContextChip(computeActiveContextStats());})()`);
       await evalPage('closeMeter();openContextBreakdownSheet()');
       await until(()=>evalPage('document.querySelector("#contextPopover").hidden&&document.body.textContent.includes("本轮回执实报")'));
-      await evalPage("openSettingsSheet('general')");
-      await until(()=>evalPage('!document.getElementById("sheetOverlay").hidden&&document.getElementById("settingsPane")?.dataset.tab==="general"&&Boolean(document.querySelector("[data-agy-setting-preset]"))'));
+      // 经典设置：设置 -> 通用 -> 高级上下文配置内的单行自动压缩阈值。
+      await evalPage("openSettingsSheet('general',{forceLegacy:true})");
+      await until(()=>evalPage('!document.getElementById("sheetOverlay").hidden&&document.getElementById("settingsPane")?.dataset.tab==="general"&&Boolean(document.querySelector("#settingsPane [data-auto-compact-scope=\\"settings\\"]"))'));
       if(await evalPage('Boolean(document.getElementById("advancedContextFold"))&&!document.getElementById("advancedContextFold").open')){
         await click('#advancedContextFold > summary');
         await until(()=>evalPage('document.getElementById("advancedContextFold").open===true'));
       }
-      const settings=await evalPage(`(()=>{const pane=document.getElementById('settingsPane'),input=pane.querySelector('[data-agy-setting-input]'),bar=document.getElementById('settingsSaveBar');
-        return {text:pane.textContent,fontSize:parseFloat(getComputedStyle(input).fontSize),overflow:pane.scrollWidth>pane.clientWidth+1,scrollWidth:pane.scrollWidth,clientWidth:pane.clientWidth,
-          barHidden:!bar||bar.hidden,dirty:bar?.dataset.dirty??null,saveDisabled:document.getElementById('settingsSaveBtn')?.disabled??null};})()`);
-      assert.ok(settings.text.includes('Antigravity 自动压缩窗口'),JSON.stringify(settings));
-      assert.ok(settings.fontSize>=16&&!settings.overflow,JSON.stringify(settings));
+      const settings=await evalPage(`(()=>{const pane=document.getElementById('settingsPane'),scope=pane.querySelector('[data-auto-compact-scope="settings"]'),card=scope.closest('[data-setting-row-card]'),bar=document.getElementById('settingsSaveBar');
+        return {text:card.textContent,title:card.querySelector('.setting-copy strong')?.textContent||'',overflow:pane.scrollWidth>pane.clientWidth+1,panelOverflow:document.getElementById('sheetPanel').scrollWidth>document.getElementById('sheetPanel').clientWidth+1,
+          barHidden:!bar||bar.hidden,dirty:bar?.dataset.dirty??null,saveDisabled:document.getElementById('settingsSaveBtn')?.disabled??null,oldCount:document.querySelectorAll('[data-agy-setting-preset]').length};})()`);
+      assert.equal(settings.title,'自动压缩阈值','经典设置标题错误 '+JSON.stringify(settings));
+      assert.ok(settings.text.includes('跟随各引擎默认策略'),'经典设置摘要缺失 '+JSON.stringify(settings));
+      assert.ok(!settings.overflow&&!settings.panelOverflow,JSON.stringify(settings));
       assert.ok(settings.barHidden||settings.dirty==='false',JSON.stringify(settings));
-      assertNoOverlap(await rects('#settingsPane [data-agy-setting-preset]'),'设置弹窗 '+width+'×'+height+' '+theme);
-      await click('#settingsPane [data-agy-setting-preset="768000"]');
-      await until(()=>evalPage(`getAgyAutoCompactTokens()===768000&&document.querySelector('[data-agy-setting-preset="768000"]')?.getAttribute('aria-pressed')==='true'`));
-      let clean=await evalPage('(()=>{const bar=document.getElementById("settingsSaveBar");return !bar||bar.hidden||bar.dataset.dirty==="false";})()');
-      assert.ok(clean,'设置 768k 即时保存不得触发未保存脏表单');
-      await click('#settingsPane [data-agy-setting-preset="512000"]');
-      await until(()=>evalPage(`getAgyAutoCompactTokens()===512000&&document.querySelector('[data-agy-setting-preset="512000"]')?.getAttribute('aria-pressed')==='true'`));
-      await evalPage("(()=>{const el=document.querySelector('#settingsPane [data-agy-setting-input]');el.value='';el.dispatchEvent(new Event('input',{bubbles:true}));})()");
-      await click('#settingsPane [data-agy-setting-apply]');
-      clean=await evalPage('(()=>{const bar=document.getElementById("settingsSaveBar");return getAgyAutoCompactTokens()===512000&&(!bar||bar.hidden||bar.dataset.dirty==="false");})()');
-      assert.ok(clean,'设置空自定义值不得重置预设或触发脏表单');
+      assert.equal(settings.oldCount,0,'旧 AGY 设置预设选择器应已移除');
+      await exerciseAutoCompact('#settingsPane [data-auto-compact-scope="settings"]','经典设置 '+width+'×'+height+' '+theme);
+      // V2 设置：设置 -> 对话子页内的同源单行自动压缩阈值。
+      await evalPage("try{localStorage.setItem('crewdeck_lab_settings_v2','1');}catch(_){};openSettingsSheet('dialog',{discardDirty:true})");
+      await until(()=>evalPage('!document.getElementById("sheetOverlay").hidden&&document.getElementById("sheetPanel")?.classList.contains("is-settings-v2")&&document.getElementById("settingsPane")?.dataset.tab==="dialog"&&Boolean(document.querySelector("#settingsPane [data-v2-anchor=\\"agy_auto_compact\\"] [data-auto-compact-scope=\\"settings\\"]"))'));
+      const v2=await inspectAutoCompact('#settingsPane [data-v2-anchor="agy_auto_compact"] [data-auto-compact-scope="settings"]');
+      assertCapsule(v2,'V2 设置 '+width+'×'+height+' '+theme);
+      assert.ok(!v2.paneOverflow&&!v2.panelOverflow,'V2 设置横向溢出 '+JSON.stringify(v2));
+      await exerciseAutoCompact('#settingsPane [data-v2-anchor="agy_auto_compact"] [data-auto-compact-scope="settings"]','V2 设置 '+width+'×'+height+' '+theme);
+      await evalPage('try{localStorage.removeItem("crewdeck_lab_settings_v2");}catch(_){}');
       console.log('Chromium 上下文与设置深层入口通过｜'+width+'×'+height+'｜'+theme);
     }
   }catch(error){console.error(error.message);process.exitCode=1;}

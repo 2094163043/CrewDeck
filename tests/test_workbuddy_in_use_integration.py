@@ -38,7 +38,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(gb, 'HOME_DIR', home)
     monkeypatch.setattr(harness, 'HOME_DIR', home)
     # 子代理出口统一解析为直连，避免构造期探测外部出口。
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'oracle_sg')
     work = tmp_path / 'workspace'
     work.mkdir()
     database = HubDatabase(tmp_path / 'data' / 'hub.db')
@@ -96,7 +96,7 @@ def _run_main_once(manager, sandbox, *, engine: str = 'workbuddy'):
     return asyncio.run(manager._execute_cli_once(
         thread_id='thread-wb-in-use', assistant_msg_id=None, engine=engine,
         prompt_to_send='核对 WorkBuddy 使用中签到接入', workspace_dir=str(sandbox.work),
-        model='', effort='', permission_mode='auto', effective_exit='direct',
+        model='', effort='', permission_mode='auto', effective_exit='oracle_sg',
         resume_session_id=None, exit_ip='', progress=lambda: None,
     ))
 
@@ -238,7 +238,7 @@ def test_subagent_skips_usage_record_when_gateway_bound(sandbox, monkeypatch, mo
         monkeypatch.setattr(harness.gb, 'cli_model', lambda engine, row, raw: raw)
         monkeypatch.setattr(harness.gb, 'binding', lambda *args, **kwargs: {'name': '测试网关'})
         monkeypatch.setattr(harness.gb, 'billing_fields', lambda *args, **kwargs: {'billing_provider_id': 'prov-test'})
-        monkeypatch.setattr(harness.gb, 'effective_exit', lambda *args, **kwargs: 'direct')
+        monkeypatch.setattr(harness.gb, 'effective_exit', lambda *args, **kwargs: 'oracle_sg')
     elif mode == 'local':
         monkeypatch.setattr(harness.gb, 'local_gateway', lambda *args, **kwargs: True)
     else:

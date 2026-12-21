@@ -148,7 +148,7 @@ def test_provider_presets_registry():
     assert by_id['glm_cn']['base_url'] == 'https://open.bigmodel.cn/api/anthropic'
     assert by_id['glm_intl']['base_url'] == 'https://api.z.ai/api/anthropic'
     assert by_id['kimi_coding']['base_url'] == 'https://api.kimi.com/coding'
-    assert by_id['air_outer']['base_url'] == 'https://co.provider.example/v1'
+    assert by_id['air_outer']['base_url'] == 'https://co.air-outer.com/v1'
     assert by_id['one_api']['remote_quota_preset'] == 'openai_billing'
     # OpenAI 协议预设只能建议 Codex/Pi，Claude Code 仅支持 Anthropic 协议。
     assert all(p['suggested_cli'] in ('codex', 'pi') for p in cp.PROVIDER_PRESETS if p['protocol'] == 'openai')
@@ -234,8 +234,8 @@ def test_list_custom_providers_remote_quota_effective_air_outer(tmp_path, monkey
     # 域名离线解析，避免用例依赖真实 DNS。
     monkeypatch.setattr(cp.socket, 'getaddrinfo', lambda *args, **kwargs: [])
     db = HubDatabase(tmp_path / 'test.db')
-    saved = cp.upsert_custom_provider(db, 'Air Outer 渠道', 'https://co.provider.example/v1',
-                                      'test-only-provider-key', provider_id='air_outer_auto')
+    saved = cp.upsert_custom_provider(db, 'Air Outer 渠道', 'https://co.air-outer.com/v1',
+                                      'test-only-air-outer-key', provider_id='air_outer_auto')
     # 未保存显式配置时，按 base_url 自动识别为 Air Outer。
     assert saved['remote_quota_config'] is None
     assert saved['remote_quota_effective'] == {
@@ -243,7 +243,7 @@ def test_list_custom_providers_remote_quota_effective_air_outer(tmp_path, monkey
     assert 'remote_quota' not in saved
 
     # 显式禁用必须保留，用于压过 Air Outer 的自动识别。
-    cp.upsert_custom_provider(db, 'Air Outer 渠道', 'https://co.provider.example/v1', '', provider_id='air_outer_auto',
+    cp.upsert_custom_provider(db, 'Air Outer 渠道', 'https://co.air-outer.com/v1', '', provider_id='air_outer_auto',
                               remote_quota={'enabled': False})
     listed, = cp.list_custom_providers(db)
     assert listed['remote_quota_config'] == {'enabled': False}
@@ -295,13 +295,13 @@ def test_trusted_local_gateway_dynamic_extension(monkeypatch):
 
         registered = cp.set_trusted_local_gateway_urls([
             'http://127.0.0.1:39090', '127.0.0.1:39091/v1', 'http://127.0.0.1:18788',
-            'http://localhost:39092', 'http://[::1]:39093', 'https://127.0.0.1:39094', 'http://10.0.0.1:39095'])  # privacy-audit: ignore
+            'http://localhost:39092', 'http://[::1]:39093', 'https://127.0.0.1:39094', 'http://10.0.0.1:39095'])
         assert registered == ('127.0.0.1:39090', '127.0.0.1:39091')
         assert cp.is_trusted_local_gateway_url('http://127.0.0.1:39090/v1')
         assert cp.validate_public_base_url('http://127.0.0.1:39091/v1') == 'http://127.0.0.1:39091/v1'
         for url in ('http://127.0.0.1:18788', 'http://localhost:39090', 'http://[::1]:39090',
                     'http://127.0.0.1:39090/admin', 'http://127.0.0.1:39090?redirect=1',
-                    'ignored@127.0.0.1:39090', 'http://10.0.0.1:39090', 'http://127.0.0.1:22'):  # privacy-audit: ignore
+                    'ignored@127.0.0.1:39090', 'http://10.0.0.1:39090', 'http://127.0.0.1:22'):
             assert not cp.is_trusted_local_gateway_url(url)
 
         # 环境变量支持逗号/空白分隔，敏感管理端口仍被排除。
@@ -313,9 +313,9 @@ def test_trusted_local_gateway_dynamic_extension(monkeypatch):
             {'name': 'Ollama', 'url': 'http://127.0.0.1:39097/v1'}, 'ollama=http://127.0.0.1:39098/v1']))
         assert cp.is_trusted_local_gateway_url('http://127.0.0.1:39097/v1')
         assert cp.is_trusted_local_gateway_url('http://127.0.0.1:39098/v1')
-        monkeypatch.setenv('HUB_LOCAL_GATEWAYS', 'ollama=http://127.0.0.1:39099/v1,http://127.0.0.1:18891')
+        monkeypatch.setenv('HUB_LOCAL_GATEWAYS', 'ollama=http://127.0.0.1:39099/v1,http://127.0.0.1:18881')
         assert cp.is_trusted_local_gateway_url('http://127.0.0.1:39099/v1')
-        assert not cp.is_trusted_local_gateway_url('http://127.0.0.1:18891')
+        assert not cp.is_trusted_local_gateway_url('http://127.0.0.1:18881')
     finally:
         cp.set_trusted_local_gateway_urls(())
 
@@ -329,4 +329,4 @@ def test_upsert_accepts_dynamic_exit(tmp_path, monkeypatch):
     assert saved['default_exit'] == 'custom_sg'
     fallback = cp.upsert_custom_provider(db, '动态出口', 'https://relay.example.com/v1', '', provider_id=saved['id'],
                                          default_exit='missing')
-    assert fallback['default_exit'] == cp.get_default_direct_exit_id() == 'direct'
+    assert fallback['default_exit'] == cp.get_default_direct_exit_id() == 'oracle_sg'

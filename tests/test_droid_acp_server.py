@@ -351,7 +351,7 @@ async def test_two_turns_same_thread_reuse_pid_and_stream_chunks(tmp_path):
         assert acc1.thinking == '思考中'
         assert acc1.context_window == 250000
 
-        env2 = dict(env, TAILAI_TURN_TOKEN='tok-reuse-2')  # privacy-audit: ignore
+        env2 = dict(env, TAILAI_TURN_TOKEN='tok-reuse-2')
         acc2 = StreamTurnAccumulator('droid')
         _, rc2, err2 = await droid_acp_server.run_droid_acp_server(
             binary=str(binary), env=env2, preexec=None, workspace=str(workspace),
@@ -686,7 +686,7 @@ async def test_handshake_failure_falls_back_to_droid_exec_and_keeps_permission_m
         acc, rc, err = await manager._execute_cli_once(
             thread_id=thread['id'], assistant_msg_id=None, engine='droid',
             prompt_to_send='检查一下', workspace_dir=str(ws), model='claude-opus-5-5',
-            effort='high', permission_mode=permission_mode, effective_exit='direct',
+            effort='high', permission_mode=permission_mode, effective_exit='oracle_sg',
             resume_session_id=None, exit_ip='', progress=lambda: None)
         assert (rc, err) == (0, ''), (permission_mode, rc, err)
         # 每次先尝试 ACP 握手，失败后回退到 droid exec。
@@ -704,7 +704,7 @@ async def test_handshake_failure_falls_back_to_droid_exec_and_keeps_permission_m
     acc, rc, err = await manager._execute_cli_once(
         thread_id=thread['id'], assistant_msg_id=None, engine='droid',
         prompt_to_send='/compact', workspace_dir=str(ws), model='claude-opus-5-5',
-        effort='high', permission_mode='plan', effective_exit='direct',
+        effort='high', permission_mode='plan', effective_exit='oracle_sg',
         resume_session_id=None, exit_ip='', progress=lambda: None, native_slash=True)
     assert (rc, err) == (0, ''), (rc, err)
     assert len(spawned) == before + 1

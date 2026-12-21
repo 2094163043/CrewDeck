@@ -40,7 +40,7 @@ def test_threads_migration_is_idempotent(tmp_path):
     assert columns['snooze_until'] == '0'
     assert columns['engine_history_json'] == "'[]'"
     assert columns['last_turn_changed_files_json'] == "'[]'"
-    # 重复初始化不得报错，默认值保持稳定（多实例同时启动的安全前提）。
+    # 重复初始化不得报错，默认值保持稳定（蓝绿双槽同时启动的安全前提）。
     HubDatabase(db.db_path)
     HubDatabase(db.db_path)
     assert _thread_columns(db.db_path) == columns

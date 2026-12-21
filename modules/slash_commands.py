@@ -41,7 +41,7 @@ UPSTREAM_COMMANDS = {
             ('web', 'native'), ('desktop', 'native'), ('remote-control', 'native'), ('exit', 'native'),
             ('version', 'native')],
     'droid': [('review', 'native'), ('compact', 'native')],
-    'pi': [], 'deepseek': [], 'muse': [], 'openclaw': [],
+    'pi': [], 'deepseek': [],
 }
 UPSTREAM_ZH_DESCRIPTIONS = {
     'goal': '持续执行，直到指定目标完全达成。',
@@ -107,15 +107,15 @@ UPSTREAM_ZH_DESCRIPTIONS = {
 # 兼容旧调用方；目录与直通判断只使用 UPSTREAM_COMMANDS。
 NATIVE = {driver: ' '.join(name for name, _ in rows) for driver, rows in UPSTREAM_COMMANDS.items()}
 TERMINAL = dict(codex='logout keymap', claude='login logout terminal-setup tui', kimi='editor logout',
-                agy='keybindings logout', workbuddy='login logout terminal-setup', droid='vim tui login logout terminal-setup', muse='login logout')
+                agy='keybindings logout', workbuddy='login logout terminal-setup', droid='vim tui login logout terminal-setup')
 LAYOUT = dict(codex=('.codex/skills .codex/prompts .agents/skills', '.codex/skills .agents/skills'),
               claude=('.claude/commands .claude/skills .agents/skills', '.claude/commands .claude/skills'),
               agy=('.gemini/antigravity-cli/skills .gemini/antigravity-cli/commands', '.agent/skills .gemini/skills'),
               kimi=('.kimi-code/skills .kimi/skills .agents/skills', '.kimi-code/skills .kimi/skills'), workbuddy=('.codebuddy/commands .codebuddy/skills', '.codebuddy/commands .codebuddy/skills'),
-              droid=('.factory/commands .factory/skills', '.factory/commands'), muse=('.agents/skills', '.agents/skills'),
+              droid=('.factory/commands .factory/skills', '.factory/commands'),
               deepseek=('.dsh/skills', '.dsh/skills .agents/skills'))
 VALID = re.compile(r'[a-zA-Z0-9][\w:-]{0,95}\Z')
-TERMINAL.update(pi='login logout settings', openclaw='config', deepseek='login logout')
+TERMINAL.update(pi='login logout settings', deepseek='login logout')
 LAYOUT['pi'] = ('.pi/agent/skills', '.pi/skills')
 _runtime = {}
 DESCRIPTIONS = dict(UPSTREAM_ZH_DESCRIPTIONS)
@@ -135,8 +135,6 @@ CLI_DIRECT_COMMANDS = {
     'droid': frozenset('model vim tui login logout terminal-setup help status'.split()),
     'pi': frozenset('model settings login logout help status'.split()),
     'deepseek': frozenset('model login logout help status'.split()),
-    'muse': frozenset('model login logout help status'.split()),
-    'openclaw': frozenset('config help status'.split()),
 }
 # 识别上游常见英文默认描述；自定义描述（包括技能说明）始终原样保留。
 _EN_DEFAULT_HINTS = {
@@ -284,7 +282,7 @@ def _is_trusted_skill_link(root, relative, name, resolved: Path) -> bool:
 
 def _read_external_skill(target: Path) -> str | None:
     """在受信任外部技能目录内只读取顶层 SKILL.md，逐级 O_NOFOLLOW，绝不跟随软链。"""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     fd = None
     try:
         fd = os.open('/', flags)
@@ -294,7 +292,7 @@ def _read_external_skill(target: Path) -> str | None:
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-        stream = os.fdopen(os.open('SKILL.md', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb')
+        stream = os.fdopen(os.open('SKILL.md', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0), dir_fd=fd), 'rb')
         with stream:
             meta = os.fstat(stream.fileno())
             if not stat.S_ISREG(meta.st_mode):
@@ -372,7 +370,7 @@ def record(key, frame):
 
 
 def _files(root, relative, *, shared=False, extra_dirs=None):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     skill = relative == 'skills' or relative.endswith('/skills')
     # 仅共享（账号主目录）技能目录允许跟随指向受信任外部技能目录的软链。
     trusted = _trusted_extra_targets(extra_dirs) if shared and skill else {}
@@ -390,7 +388,7 @@ def _files(root, relative, *, shared=False, extra_dirs=None):
                 continue
             if (name == 'SKILL.md' and len(path)==2 if skill else name.endswith('.md')):
                 try:
-                    with os.fdopen(os.open(name, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK, dir_fd=fd),'rb') as stream:
+                    with os.fdopen(os.open(name, os.O_RDONLY|getattr(os, 'O_NOFOLLOW', 0)|getattr(os, 'O_NONBLOCK', 0), dir_fd=fd),'rb') as stream:
                         meta = os.fstat(stream.fileno())
                         if stat.S_ISREG(meta.st_mode):
                             yield (parts[0] if skill else ':'.join((*parts,name[:-3]))), stream.read(8192).decode(errors='replace')
@@ -678,7 +676,7 @@ async def compact(db, runner, tid, options):
     try:
         runner._broadcast(tid, dict(type='compact_started', thread_id=tid, compacting_meta=meta))
         runner.broadcast_global(dict(type='thread_state', thread=runner.enrich_thread_state(thread)))
-        if engine in ('pi', 'openclaw'):
+        if engine == 'pi':
             reason = '嵌入式单轮入口不提供原生压缩确认'
         elif str(engine).startswith('custom_'):
             reason = '自定义 API 没有原生压缩接口'

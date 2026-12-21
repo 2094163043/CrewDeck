@@ -153,7 +153,7 @@ async function run() {
   assert.equal(calls.at(-1).path, '/api/gateways/bind-cli/pi/acc');
   assert.equal(calls.at(-1).method, 'DELETE');
 
-  const official = {id: 'custom_openai_official', name: 'OpenAI 官方 API', has_key: true, models: ['gpt'], default_exit: 'residential'};
+  const official = {id: 'custom_openai_official', name: 'OpenAI 官方 API', has_key: true, models: ['gpt'], default_exit: 'home_att'};
   ctx.state.customProviders.push(official);
   ctx.loadCustomDraftFromId(official.id);
   html = ctx.renderCustomProvidersPane();
@@ -163,7 +163,7 @@ async function run() {
   assert.doesNotMatch(html, /data-use-custom|选模使用|data-draft-proto="codex"/);
   // 官方预设改为统一渠道表单：标题展示「编辑渠道：OpenAI 官方 API」，出口与模型数由独立控件承载。
   assert.match(html, /id="customProviderForm"[^>]*data-official="true"[\s\S]*编辑渠道：OpenAI 官方 API[\s\S]*data-provider-preset="openai_official"[\s\S]*value="https:\/\/api\.openai\.com\/v1" readonly/);
-  assert.match(html, /class="mini-seg is-active" data-draft-exit="residential"/);
+  assert.match(html, /class="mini-seg is-active" data-draft-exit="home_att"/);
   assert.match(html, /class="subtle-tag is-ok mono">1 模型/);
   assert.match(html, /name="bind_engine" value="codex" checked/);
   ctx.state.usageTab = 'quotas';
@@ -239,32 +239,32 @@ run().catch(err => { console.error(err); process.exitCode = 1; });
 async function runExitChecks() {
   const exits = [
     { id: 'auto', name: '智能分流', short_name: '智能分流', mode: 'auto', description: '默认走甲骨文新加坡直出，自建与国内渠道自动直连。' },
-    { id: 'direct', name: '甲骨文新加坡直出', short_name: '新加坡直出', mode: 'direct',
+    { id: 'oracle_sg', name: '甲骨文新加坡直出', short_name: '新加坡直出', mode: 'direct',
       probe: { ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 18 } },
-    { id: 'residential', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', mode: 'socks5',
+    { id: 'home_att', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', mode: 'socks5',
       probe: { ok: true, ip: '203.0.113.20', loc: 'US', latency_ms: 160 } },
-    { id: 'proxy_a', name: 'PROXY_LEGACY L2 美国', short_name: 'PROXY_LEGACY L2', mode: 'socks5',
+    { id: 'vmrack_us', name: 'VMRACK L2 美国', short_name: 'VMRACK L2', mode: 'socks5',
       probe: { ok: false, error: '不可达' } },
-    { id: 'proxy_c', name: '家人云美国出口', short_name: '家人云出口', mode: 'socks5',
+    { id: 'jiaren_us', name: '家人云美国出口', short_name: '家人云出口', mode: 'socks5',
       probe: { ok: true, ip: '203.0.113.30', loc: 'US', latency_ms: 150 } },
   ];
-  const npu = { id: 'custom_selfhost', name: '自建渠道', base_url: 'https://api.example.com/v1', default_exit: 'direct', models: ['m1'] };
-  const external = { id: 'custom_ext', name: '外部渠道', base_url: 'https://api.example.com/v1', default_exit: 'residential', models: ['m2'] };
-  const official = { id: 'custom_openai_official', name: 'OpenAI 官方 API', base_url: 'https://api.openai.com/v1', default_exit: 'proxy_a', models: ['gpt'] };
+  const npu = { id: 'custom_selfhost', name: '自建渠道', base_url: 'https://api.example.com/v1', default_exit: 'oracle_sg', models: ['m1'] };
+  const external = { id: 'custom_ext', name: '外部渠道', base_url: 'https://api.example.com/v1', default_exit: 'home_att', models: ['m2'] };
+  const official = { id: 'custom_openai_official', name: 'OpenAI 官方 API', base_url: 'https://api.openai.com/v1', default_exit: 'vmrack_us', models: ['gpt'] };
   ctx.state.exits = exits;
   ctx.state.customProviders = [npu, external, official];
   ctx.state.engines = [
-    { id: 'agy', name: 'Antigravity', default_exit: 'direct', logged_in: true },
-    { id: 'claude', name: 'Claude', default_exit: 'residential', logged_in: true },
-    { id: 'codex', name: 'Codex', default_exit: 'direct', logged_in: true },
-    { id: 'custom_openai_official', name: 'OpenAI 官方 API', default_exit: 'proxy_a', logged_in: true },
+    { id: 'agy', name: 'Antigravity', default_exit: 'oracle_sg', logged_in: true },
+    { id: 'claude', name: 'Claude', default_exit: 'home_att', logged_in: true },
+    { id: 'codex', name: 'Codex', default_exit: 'oracle_sg', logged_in: true },
+    { id: 'custom_openai_official', name: 'OpenAI 官方 API', default_exit: 'vmrack_us', logged_in: true },
   ];
   ctx.state.engineAccounts = { codex: { active: 'acc', items: [
     { id: 'default', name: '默认账号' }, { id: 'acc', name: '自建账号' }, { id: 'ext', name: '外部账号' },
   ] } };
   ctx.state.gatewayBindings = { codex: {
-    acc: { provider_id: 'custom_selfhost', base_url: 'https://api.example.com/v1', default_exit: 'direct', name: '自建账号' },
-    ext: { provider_id: 'custom_ext', base_url: 'https://api.example.com/v1', default_exit: 'residential', name: '外部账号' },
+    acc: { provider_id: 'custom_selfhost', base_url: 'https://api.example.com/v1', default_exit: 'oracle_sg', name: '自建账号' },
+    ext: { provider_id: 'custom_ext', base_url: 'https://api.example.com/v1', default_exit: 'home_att', name: '外部账号' },
   } };
   ctx.state.localGateways = [];
   ctx.state.selectedEngine = 'codex';
@@ -272,53 +272,61 @@ async function runExitChecks() {
   ctx.state.selectedAccountMode = 'auto';
   ctx.state.selectedAccount = '';
 
-  assert.equal(ctx.defaultDirectExitId(), 'direct');
-  assert.equal(ctx.exitDisplayShortName(exits[3]), 'PROXY_LEGACY L2');
+  assert.equal(ctx.defaultDirectExitId(), 'oracle_sg');
+  assert.equal(ctx.exitDisplayShortName(exits[3]), 'VMRACK L2');
   assert.equal(ctx.exitDisplayName(exits[0]), '智能分流');
 
-  // auto 默认分流：普通工具跟随自身默认出口，OpenAI 官方 API 默认走 PROXY_LEGACY L2。
+  // auto 默认分流：普通工具跟随自身默认出口，OpenAI 官方 API 默认走 VMRACK L2。
   const agyAuto = ctx.resolveEffectiveExitInfo('agy', 'auto');
-  assert.equal(agyAuto.id, 'direct');
+  assert.equal(agyAuto.id, 'oracle_sg');
   assert.equal(agyAuto.reason, '智能分流');
   assert.equal(agyAuto.isDirect, true);
   const claudeAuto = ctx.resolveEffectiveExitInfo('claude', 'auto');
-  assert.equal(claudeAuto.id, 'residential');
+  assert.equal(claudeAuto.id, 'home_att');
   assert.equal(claudeAuto.shortName, 'AT&T 家宽');
   assert.equal(claudeAuto.isDirect, false);
   const officialAuto = ctx.resolveEffectiveExitInfo('custom_openai_official', 'auto');
-  assert.equal(officialAuto.id, 'proxy_a');
-  assert.equal(officialAuto.name, 'PROXY_LEGACY L2 美国');
+  assert.equal(officialAuto.id, 'vmrack_us');
+  assert.equal(officialAuto.name, 'VMRACK L2 美国');
 
   // 渠道绑定：自建域名 api.example.com 在 auto 下自动直连，普通外部渠道跟随渠道默认出口。
   const selfHosted = ctx.resolveEffectiveExitInfo('codex', 'auto', 'acc');
-  assert.equal(selfHosted.id, 'direct');
+  assert.equal(selfHosted.id, 'oracle_sg');
   assert.equal(selfHosted.reason, '跟随渠道默认');
   assert.equal(selfHosted.name, '甲骨文新加坡直出');
   assert.equal(selfHosted.isDirect, true);
   const externalBound = ctx.resolveEffectiveExitInfo('codex', 'auto', 'ext');
-  assert.equal(externalBound.id, 'residential');
+  assert.equal(externalBound.id, 'home_att');
   assert.equal(externalBound.reason, '跟随渠道默认');
 
   // 本对话临时指定具体出口时优先于自动分流。
-  const specified = ctx.resolveEffectiveExitInfo('claude', 'proxy_a');
-  assert.equal(specified.id, 'proxy_a');
+  const specified = ctx.resolveEffectiveExitInfo('claude', 'vmrack_us');
+  assert.equal(specified.id, 'vmrack_us');
   assert.equal(specified.reason, '本对话临时指定');
-  assert.equal(specified.shortName, 'PROXY_LEGACY L2');
+  assert.equal(specified.shortName, 'VMRACK L2');
 
   // 设置 -> 网络线路实况卡片：展示物理线路、探针状态与默认分流规则，不再重复临时出口按钮。
   const card = ctx.renderExitNetworkCard();
   for (const label of ['exitNetworkCard', '出口线路实况与默认分流规则', '物理线路', '默认分流规则',
+    'network-route-stack', 'network-line-row', 'network-rule-row',
     '甲骨文新加坡直出', '新加坡直出', '203.0.113.10 · SG · 18 ms', '探测异常（不可达）',
-    'Claude 官方 → 美国 AT&amp;T 家宽', 'OpenAI 官方 API → PROXY_LEGACY L2 美国',
-    'Antigravity / WorkBuddy / 自建与国内渠道 / 思考翻译 → 甲骨文新加坡直出',
-    '自建渠道 → 甲骨文新加坡直出', '外部渠道 → 美国 AT&amp;T 家宽']) {
+    'Claude 官方', 'OpenAI 官方 API', 'Antigravity / WorkBuddy / 自建与国内渠道 / 思考翻译',
+    '美国 AT&amp;T 家宽', 'VMRACK L2 美国', '自建渠道', '外部渠道']) {
     assert.ok(card.includes(label), '网络线路卡片缺少：' + label);
   }
+  // 结构化分流规则：左侧源对象与右侧带状态点的目标出口胶囊逐行对应。
+  assert.match(card, /<span class="network-rule-source">Claude 官方<\/span>[\s\S]*?<span class="network-exit-pill"[^>]*><span class="live-dot[^"]*" aria-hidden="true"><\/span><span>美国 AT&amp;T 家宽<\/span><\/span>/);
+  assert.match(card, /<span class="network-rule-source">OpenAI 官方 API<\/span>[\s\S]*?<span class="network-exit-pill"[^>]*><span class="live-dot[^"]*" aria-hidden="true"><\/span><span>VMRACK L2 美国<\/span><\/span>/);
+  assert.match(card, /<span class="network-rule-source">Antigravity \/ WorkBuddy \/ 自建与国内渠道 \/ 思考翻译<\/span>[\s\S]*?<span class="network-exit-pill"[^>]*><span class="live-dot[^"]*" aria-hidden="true"><\/span><span>甲骨文新加坡直出<\/span><\/span>/);
+  assert.match(card, /<span class="network-rule-source">自建渠道<\/span>[\s\S]*?<span class="network-exit-pill"[^>]*><span class="live-dot[^"]*" aria-hidden="true"><\/span><span>甲骨文新加坡直出<\/span><\/span>/);
+  assert.match(card, /<span class="network-rule-source">外部渠道<\/span>[\s\S]*?<span class="network-exit-pill"[^>]*><span class="live-dot[^"]*" aria-hidden="true"><\/span><span>美国 AT&amp;T 家宽<\/span><\/span>/);
+  assert.match(card, /data-probe-state="err"/);
+  assert.match(card, /data-probe-state="ok"/);
   assert.doesNotMatch(card, /data-set-exit|智能跟随引擎|引擎/);
   // 输入框旁的临时出口面板仍保留 data-set-exit 切换按钮，并按真实生效出口展示直连保护提示。
   const sheet = ctx.exitContent(false);
   assert.match(sheet, /data-set-exit="auto"/);
-  assert.match(sheet, /data-set-exit="proxy_a"/);
+  assert.match(sheet, /data-set-exit="vmrack_us"/);
   assert.match(sheet, /当前为本机直连出网/);
   assert.doesNotMatch(sheet, /智能跟随引擎/);
   console.log('出口解析（auto/渠道绑定/本对话指定）与设置网络线路实况卡片测试通过');

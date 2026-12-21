@@ -5,9 +5,11 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-DEFAULT = {'id': '', 'label': 'WorkBuddy 默认模型'}
+DEFAULT = {'id': '', 'label': '默认模型', 'tag': '默认'}
 CACHE = '.codebuddy/local_storage/entry_d43e96994f944cfb77961c2ea7d04605.info'
 ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}')
+# 中国站已知零费率模型，参考表未收录时兜底为 0× 免费。
+_KNOWN_CHINA_FREE_MODELS = frozenset({'hy4flash-free'})
 
 
 _JSON_CACHE: dict[str, tuple[int, int, object]] = {}
@@ -456,6 +458,118 @@ def model_rate(home, binary, model_id, site=None, domain=''):
     return None
 
 
+_REFERENCE_INDEX_CACHE: dict[tuple[str, str], tuple[tuple, tuple[dict, ...]]] = {}
+_REFERENCE_INDEX_CACHE_MAX = 16
+
+
+def _bundled_reference_indexes(binary, site):
+    """按站点读取并缓存捆绑参考表索引（中国站内部表优先于公共表）。"""
+    text = str(binary or '').strip()
+    if not text:
+        return ()
+    try:
+        package = Path(text).resolve().parent.parent
+    except OSError:
+        return ()
+    names = ('product.json', 'product.internal.json') if site == 'China' else ('product.json',)
+    signature = []
+    for name in names:
+        path = package / name
+        try:
+            st = path.stat()
+            signature.append((name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            signature.append((name, None, None))
+    key = (str(package), site)
+    cached = _REFERENCE_INDEX_CACHE.get(key)
+    if cached is not None and cached[0] == tuple(signature):
+        return cached[1]
+    indexes = []
+    if site == 'China':
+        internal = read_json(package / 'product.internal.json')
+        if isinstance(internal, dict):
+            indexes.append(_index(internal))
+    public = read_json(package / 'product.json')
+    if isinstance(public, dict):
+        indexes.append(_index(public))
+    result = tuple(indexes)
+    if len(_REFERENCE_INDEX_CACHE) >= _REFERENCE_INDEX_CACHE_MAX and key not in _REFERENCE_INDEX_CACHE:
+        _REFERENCE_INDEX_CACHE.pop(next(iter(_REFERENCE_INDEX_CACHE)))
+    _REFERENCE_INDEX_CACHE[key] = (tuple(signature), result)
+    return result
+
+
+def _normalize_site(site):
+    text = str(site or '').strip().lower()
+    if text in ('international', 'intl', 'global', '国际', '国际站'):
+        return 'International'
+    if text in ('china', 'cn', '国内', '中国', '中国站'):
+        return 'China'
+    return ''
+
+
+def _billing_fields(rate, auto_route=False):
+    limited_free = bool(rate is not None and abs(float(rate)) < 1e-9)
+    if limited_free:
+        billing = 'free'
+    elif rate is not None and float(rate) > 0:
+        billing = 'paid'
+    elif auto_route:
+        billing = 'auto'
+    else:
+        billing = ''
+    tag = format_rate_tag(rate)
+    if rate is None and auto_route:
+        tag = '自动路由'
+    return {'billing': billing, 'limited_free': limited_free, 'rate_tag': tag}
+
+
+def _known_china_free_rate(key, site, rate):
+    if rate is None and site == 'China' and _normalize_model_id(key) in _KNOWN_CHINA_FREE_MODELS:
+        return 0.0
+    return rate
+
+
+def resolve_model_billing_meta(model_id, site='', home='', binary=''):
+    """解析指定 WorkBuddy 模型的计费元数据（账号缓存优先，回退站点参考表）。"""
+    key = str(model_id or '').strip()
+    if not key:
+        return None
+    site_name = _normalize_site(site)
+    if not site_name:
+        if home:
+            try:
+                site_name, _ = _account_context(Path(home), None, '')
+            except Exception:
+                site_name = ''
+        site_name = _normalize_site(site_name) or 'China'
+    current_row = None
+    if home:
+        try:
+            current_row = _lookup_model(_index(_account_data(Path(home), site_name)), key)
+        except Exception:
+            current_row = None
+    rows = [current_row] if isinstance(current_row, dict) else []
+    for index in _bundled_reference_indexes(binary, site_name):
+        row = _lookup_model(index, key)
+        if isinstance(row, dict):
+            rows.append(row)
+    rate = None
+    for row in rows:
+        rate = _rate_from_row(row)
+        if rate is not None:
+            break
+    rate = _known_china_free_rate(key, site_name, rate)
+    auto_route = rate is None and _is_auto_route_model(key, *rows)
+    meta = _billing_fields(rate, auto_route)
+    return {
+        'rate': rate,
+        'limited_free': meta['limited_free'],
+        'billing': meta['billing'],
+        'rate_tag': meta['rate_tag'],
+    }
+
+
 def catalog(home, binary, help_text='', site=None, domain=''):
     site, domain = _account_context(home, site, domain)
     data = _account_data(home, site, domain)
@@ -474,11 +588,12 @@ def catalog(home, binary, help_text='', site=None, domain=''):
         rate = _rate_from_row(m)
         if rate is None:
             rate = _rate_from_row(ref)
-        tag = format_rate_tag(rate)
-        if rate is None and _is_auto_route_model(key, m, ref):
-            tag = '自动路由'
-        item = dict(id=key, label=m.get('name') or ref.get('name') or key, tag=tag,
-                    rate=rate, limited_free=bool(rate is not None and abs(rate) < 1e-9))
+        rate = _known_china_free_rate(key, site, rate)
+        auto_route = rate is None and _is_auto_route_model(key, m, ref)
+        meta = _billing_fields(rate, auto_route)
+        item = dict(id=key, label=key, upstream_name=m.get('name') or ref.get('name') or key,
+                    tag=meta['rate_tag'], rate=rate, limited_free=meta['limited_free'],
+                    billing=meta['billing'])
         efforts = _extract_model_efforts(m, ref)
         if efforts is not None:
             item['efforts'] = efforts

@@ -1,7 +1,12 @@
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const read=file=>fs.readFileSync(require.resolve('../static/'+file),'utf8');
+const buildSrc=fs.readFileSync(require.resolve('../scripts/build_app_js.mjs'),'utf8');
+const FRONTEND_MODULES=[...buildSrc.match(/const modules = \[([\s\S]*?)\]\.map/)[1].matchAll(/'([^']+)'/g)].map(m=>m[1]+'.js');
+const appSource=()=>FRONTEND_MODULES.map(f=>read('src/'+f)).join('\n');
 assert.match(read('index.html'),/<nav id="msgNav"[^>]* hidden>/);
+for(const id of ['backBottom','questionQuickBackdrop','questionQuickSheet','questionQuickCount','questionQuickList','questionQuickClose'])assert.ok(read('index.html').includes(`id="${id}"`),id);
+for(const stale of ['chatJumpBar','jumpQuestionGroup','jumpQuestionBtn','jumpQuestionListBtn'])assert.ok(!read('index.html').includes(stale),stale);
 const nodes=new Map(),queue=[];
 function node(id){
   if(!nodes.has(id))nodes.set(id,{id,hidden:false,classList:new Set(),dataset:{},value:'',children:[],style:{setProperty(){}},contains(){return false;},
@@ -15,17 +20,18 @@ const document=Object.assign(node('document'),{getElementById:node,createElement
 let clock=0,timer=0;const timers=new Map();
 function advance(ms){const end=clock+ms;while(true){const next=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];if(!next||next[1].at>end)break;timers.delete(next[0]);clock=next[1].at;next[1].fn();}clock=end;}
 const ctx={document,navigator:{},localStorage:{getItem:()=>null},window:node('window'),requestAnimationFrame:fn=>queue.push(fn),cancelAnimationFrame(){},setTimeout(fn,ms){timers.set(++timer,{fn,at:clock+ms});return timer;},clearTimeout(id){timers.delete(id);}};
-vm.runInNewContext(read('app.js').replace('  init();','Object.assign(globalThis,{state,cards,bindMsgNav,scheduleMsgNav,rowSub,renderCard,messageDoneAt,fmtFullTime});'),ctx);
+vm.runInNewContext(appSource().replace('  init();','Object.assign(globalThis,{state,cards,bindMsgNav,scheduleMsgNav,syncHeaderQuestionTrigger,rowSub,renderCard,messageDoneAt,fmtFullTime});'),ctx);
 const flush=()=>{while(queue.length)queue.shift()();},sc=node('chatScroll'),root=node('msgNav'),count=node('msgNavCount');
 const click=(nav,index)=>{root.click({target:{closest:()=>({dataset:index==null?{nav}:{navIndex:String(index)}})}});flush();};
 const key=(key,editing=false)=>{let used=false;document.keydown({key,altKey:true,target:{closest:()=>editing},preventDefault(){used=true;}});return used;};
 const now=Math.floor(Date.now()/1000),reply={id:2,engine:'codex',role:'assistant',status:'done',content:'**结果**',created_at:now-9,duration_ms:2250,done_at:now};
 assert.equal(ctx.messageDoneAt(reply),now);assert.equal(ctx.messageDoneAt({...reply,done_at:0}),now-6.75);assert.equal(ctx.messageDoneAt({...reply,done_at:0,duration_ms:0}),now-9);
-const card=ctx.renderCard(reply,1);assert.ok(card.includes(`title="完成于 ${ctx.fmtFullTime(now)}"`));assert.match(card,/总耗时 2\.3 秒/);assert.match(ctx.rowSub({id:'t',last_done_at:now}),/row-finished[^>]*>完成 \d\d:\d\d/);
+const card=ctx.renderCard(reply,1);assert.ok(card.includes(`title="完成于 ${ctx.fmtFullTime(now)}"`));assert.match(card,/总耗时 2\.3 秒/);assert.match(ctx.rowSub({id:'t',last_status:'done',last_done_at:now}),/row-finished[^>]*>完成 \d\d:\d\d/);
 assert.match(ctx.renderCard({...reply,done_at:now-172800},1),/>完成于 \d\d-\d\d \d\d:\d\d:\d\d</);
 ctx.bindMsgNav();flush();assert.ok(root.hidden);
 // 短对话阈值：< 6 条消息（2 条、5 条）时右侧轮次导航条完全隐藏
 const cardOf=(msg,index)=>{const el=node('card'+index);el.classList.remove=el.classList.delete;el.getBoundingClientRect=()=>({top:10+index*220-sc.scrollTop});ctx.cards.set(msg.id,{node:el});};
+sc.scrollTop=0;sc.clientHeight=500;sc.scrollHeight=1200;
 ctx.state.messages=[{id:1,role:'user',content:'# 甲'},reply];
 ctx.state.messages.forEach(cardOf);ctx.scheduleMsgNav(true);flush();assert.ok(root.hidden);
 ctx.state.messages=[{id:1,role:'user',content:'# 甲'},reply,{id:3,role:'user',content:'**乙**'},reply,{id:5,role:'user',content:'丙'}];
@@ -53,7 +59,40 @@ for(const pc of [false,true]){
   const wheel=(time,shift=false)=>{let used=false;root.wheel({timeStamp:clock+time,target:track.children[1],deltaY:-10,shiftKey:shift,preventDefault(){used=true;},stopPropagation(){}});return used;};
   track.contains=el=>track.children.includes(el);track.clientHeight=track.scrollHeight=50;assert.ok(wheel(1));assert.equal(count.textContent,'2 / 6');wheel(15);assert.equal(count.textContent,'2 / 6');track.scrollHeight=250;assert.ok(!wheel(200));assert.ok(wheel(210,true));assert.equal(count.textContent,'1 / 6');
 }
-ctx.state.messages=[];ctx.scheduleMsgNav(true);flush();assert.ok(root.hidden);console.log('完成时间及云端、本机导航交互通过');
+// 2 条消息超长对话：导航条仍隐藏；顶栏会话标题升级为「本对话提问」触发入口
+ctx.state.activeThreadId='t';ctx.state.activePcSessionId=null;
+sc.clientHeight=500;sc.scrollHeight=1200;sc.scrollTop=0;
+const tallUser={id:201,role:'user',content:'一个对话太长了，我想滑上去看问题都很麻烦'},tallReply={...reply,id:202,content:'很长的回复'};
+ctx.state.messages=[tallUser,tallReply];
+ctx.state.messages.forEach((m,i)=>{const el=node('tallcard'+i);el.classList.remove=el.classList.delete;el.getBoundingClientRect=()=>({top:10+i*220-sc.scrollTop});ctx.cards.set(m.id,{node:el});});
+root.hidden=true;ctx.scheduleMsgNav(true);flush();assert.ok(root.hidden);
+const title=node('activeThreadTitle'),sheet=node('questionQuickSheet'),backdrop=node('questionQuickBackdrop'),quickList=node('questionQuickList'),quickCount=node('questionQuickCount');
+sheet.hidden=true;backdrop.hidden=true;
+assert.equal(title.dataset.hasQuestions,'true');assert.equal(title.role,'button');assert.equal(title['aria-haspopup'],'dialog');assert.equal(title['aria-controls'],'questionQuickSheet');
+// 4 条消息（2 轮提问）：点击顶栏标题展开目录、渲染 2 条提问、点击第 1 条平滑跳回顶部并收起
+sc.clientHeight=500;sc.scrollHeight=1200;sc.scrollTop=0;
+const u1={id:401,role:'user',content:'第一个问题'},a1={...reply,id:402,content:'答一'},u2={id:403,role:'user',content:'第二个问题'},a2={...reply,id:404,content:'答二'};
+ctx.state.messages=[u1,a1,u2,a2];
+ctx.state.messages.forEach((m,i)=>{const el=node('qcard'+i);el.classList.remove=el.classList.delete;el.getBoundingClientRect=()=>({top:10+i*220-sc.scrollTop});ctx.cards.set(m.id,{node:el});});
+ctx.scheduleMsgNav(true);flush();assert.ok(root.hidden);assert.equal(title.dataset.hasQuestions,'true');assert.equal(title['aria-expanded'],'false');
+sc.scrollTop=600;sc.scroll();flush();
+document.click({target:{closest:sel=>sel==='#activeThreadTitle'?title:null}});flush();
+assert.ok(!sheet.hidden);assert.equal(title['aria-expanded'],'true');assert.ok(backdrop.hidden);assert.equal(quickCount.textContent,'2 条');assert.equal(quickList.children.length,2);
+assert.match(quickList.children[0].children[1].textContent,/第一个问题/);assert.match(quickList.children[1].children[1].textContent,/第二个问题/);
+assert.equal(quickList.children[0]['aria-current'],undefined);assert.equal(quickList.children[1]['aria-current'],'true');
+quickList.click({target:{closest:()=>quickList.children[0]}});flush();
+assert.equal(sc.scrollTop,0);assert.equal(sc.behavior,'smooth');assert.ok(node('qcard0').classList.has('is-nav-target'));assert.ok(sheet.hidden);assert.equal(title['aria-expanded'],'false');
+// 键盘 Enter 同样可切换目录；无提问时移除触发态
+let keyUsed=false;document.keydown({key:'Enter',target:{closest:sel=>sel==='#activeThreadTitle'?title:null},preventDefault(){keyUsed=true;}});flush();
+assert.ok(keyUsed);assert.ok(!sheet.hidden);document.keydown({key:'Escape',target:{closest:()=>false},preventDefault(){}});flush();assert.ok(sheet.hidden);
+// CSS 双色刻度与零 chatStream ResizeObserver 静态校验
+const css=read('app.css'),src=appSource();
+assert.match(css,/#msgNavTrack \[data-role="user"\]\[aria-current\]::after[^}]*--nav-user/);
+assert.match(css,/#msgNavTrack \[data-role="assistant"\]\[aria-current\]::after[^}]*--nav-reply/);
+assert.ok(!/streamObserver|new ResizeObserver[^\n]*chatStream/.test(src));
+assert.ok(!css.includes('.chat-jump-bar')&&!css.includes('.jump-q-group'));
+assert.ok(css.includes('--nav-user')&&css.includes('--nav-reply')&&css.includes('.q-quick-sheet')&&css.includes('data-has-questions')&&css.includes('#backBottom'));
+ctx.state.messages=[];ctx.scheduleMsgNav(true);flush();assert.ok(root.hidden);assert.equal(title.dataset.hasQuestions,undefined);console.log('完成时间及云端、本机导航交互通过');
 
 async function checkBrowser(){
   const browser=await require(process.env.MSGNAV_PUPPETEER).launch({executablePath:process.env.MSGNAV_CHROMIUM,headless:true,args:['--no-sandbox','--disable-gpu']});
@@ -63,7 +102,7 @@ async function checkBrowser(){
     page.on('request',req=>req.isNavigationRequest()?req.respond({contentType:'text/html; charset=utf-8',body:read('index.html').replace(/<script\b[^>]*>[\s\S]*?<\/script>|<link\b[^>]*>/gi,'')}):req.abort());
     await page.goto('http://msgnav.test/',{timeout:4000});await page.addStyleTag({content:read('app.css')});
     await page.evaluate(theme=>document.documentElement.setAttribute('data-theme',theme),theme);
-    await page.addScriptTag({content:read('app.js').replace('  init();',`$('mainStage').classList.remove('is-empty');$('backBottom').hidden=false;
+    await page.addScriptTag({content:appSource().replace('  init();',`$('mainStage').classList.remove('is-empty');$('backBottom').hidden=false;
       state.messages=Array.from({length:100},(_,id)=>{const node=document.createElement('article');node.style.height='120px';$('chatStream').appendChild(node);cards.set(id,{node});return {id,role:id%2?'assistant':'user',content:'测试消息'+id};});bindMsgNav();`)});
     await page.waitForSelector('#msgNavTrack button',{visible:true,timeout:3000});
     const bounds=await page.evaluate(()=>{

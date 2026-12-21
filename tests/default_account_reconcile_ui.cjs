@@ -38,12 +38,12 @@ function fixture() {
     }};
   script.runInNewContext(ui);
   const group = {active: 'acct_npu', items: [
-    {id: 'default', name: '默认账号'}, {id: 'acct_npu', name: 'example'}, {id: 'acct_openai', name: 'OpenAI 官方 API'}
+    {id: 'default', name: '默认账号'}, {id: 'acct_npu', name: 'NPU365'}, {id: 'acct_openai', name: 'OpenAI 官方 API'}
   ]};
-  const local = {native_logged_in: false, provider_id: 'custom_npu', provider_name: 'example',
-    base_url: 'https://example.test/v1', duplicate_of: 'acct_npu', duplicate_name: 'example', display_label: 'example · 本地'};
+  const local = {native_logged_in: false, provider_id: 'custom_npu', provider_name: 'NPU365',
+    base_url: 'https://example.test/v1', duplicate_of: 'acct_npu', duplicate_name: 'NPU365', display_label: 'NPU365 · 本地'};
   const bindings = {codex: {
-    acct_npu: {provider_id: 'custom_npu', provider_name: 'example', models: ['npu-model', 'npu-other']},
+    acct_npu: {provider_id: 'custom_npu', provider_name: 'NPU365', models: ['npu-model', 'npu-other']},
     acct_openai: {provider_id: 'custom_openai', provider_name: 'OpenAI 官方 API', models: ['openai-model']}
   }};
   Object.assign(ui.state, {
@@ -58,14 +58,14 @@ function fixture() {
 
 test('选模仅列出两个独立桥接账号，显式选中默认项时仍可见', () => {
   const {ui} = fixture();
-  assert.equal(ui.accountName('codex', 'default'), 'example · 本地');
+  assert.equal(ui.accountName('codex', 'default'), 'NPU365 · 本地');
   const buttons = ui.renderCliAccountChoices('codex', 'acct_npu', 'model-account');
   assert.equal((buttons.match(/<button /g) || []).length, 2);
   assert.doesNotMatch(buttons, /data-model-account="default"/);
-  assert.match(buttons, /data-model-account="acct_npu" aria-pressed="true">example · Key</);
+  assert.match(buttons, /data-model-account="acct_npu" aria-pressed="true">NPU365 · Key</);
   assert.match(buttons, /data-model-account="acct_openai" aria-pressed="false">OpenAI 官方 API · Key</);
   assert.match(ui.renderCliAccountChoices('codex', 'default', 'model-account'),
-    /data-model-account="default" aria-pressed="true">example · 本地</);
+    /data-model-account="default" aria-pressed="true">NPU365 · 本地</);
 });
 
 test('自定义备注优先，常驻任务展示实际账号并保留历史账号标识', () => {
@@ -75,7 +75,7 @@ test('自定义备注优先，常驻任务展示实际账号并保留历史账�
     ui.state.defaultAccountMeta[engine] = {...local, duplicate_of: ''};
     assert.equal(ui.accountName(engine, 'default'), name);
   }
-  assert.equal(ui.formatDotsEngineAccount('codex', 'default'), 'Codex · example · 本地');
+  assert.equal(ui.formatDotsEngineAccount('codex', 'default'), 'Codex · NPU365 · 本地');
   assert.equal(ui.formatDotsEngineAccount('workbuddy'), 'WorkBuddy · htw');
   assert.equal(ui.formatDotsEngineAccount('codex', 'removed'), 'Codex · removed');
 });
@@ -108,10 +108,10 @@ test('主审子做的历史偏好和活动默认账号收口至桥接模型目�
   assert.deepEqual(Array.from(selected.spec.preset_models, row => row.id), ['npu-model', 'npu-other']);
   assert.equal(ui.subagentSelection('codex', 'default').account, 'default');
   ui.syncModeChip();
-  assert.match(nodes.modeChipText.textContent, /Codex · example · npu-model/);
+  assert.match(nodes.modeChipText.textContent, /Codex · NPU365 · npu-model/);
   ui.toggleModePopover();
-  assert.match(nodes.modePopover.innerHTML, /Codex · example · npu-model/);
-  assert.match(nodes.modePopover.innerHTML, /data-subagent-account="acct_npu" aria-pressed="true">example · Key</);
+  assert.match(nodes.modePopover.innerHTML, /Codex · NPU365 · npu-model/);
+  assert.match(nodes.modePopover.innerHTML, /data-subagent-account="acct_npu" aria-pressed="true">NPU365 · Key</);
   assert.doesNotMatch(nodes.modePopover.innerHTML, /data-subagent-account="default"|native-model/);
   ui.state.uiPrefs.subagent_models.codex.model = 'npu-other';
   const compatible = ui.subagentSelection('codex');
@@ -125,7 +125,7 @@ test('主审子做的历史偏好和活动默认账号收口至桥接模型目�
 test('账号管理保留默认行与登录入口，改名输入框使用原备注', async () => {
   const {ui, group, local} = fixture();
   const html = ui.renderAccountRows('codex', group, 'official');
-  assert.match(html, /<strong>example · 本地<\/strong>\s*<span class="subtle-tag">已收口至 example<\/span>/);
+  assert.match(html, /<strong>NPU365 · 本地<\/strong>\s*<span class="subtle-tag">已收口至 NPU365<\/span>/);
   assert.match(html, /data-account-action="login" data-account-id="default"/);
   assert.match(html, /data-account-action="rename" data-account-id="default"/);
   const slot = {querySelector: () => ({focus() {}})};
@@ -133,9 +133,9 @@ test('账号管理保留默认行与登录入口，改名输入框使用原备�
     {dataset: {accountId: 'default', accountAction: 'rename'}});
   assert.match(slot.innerHTML, /name="account_label"[^>]*value="默认账号"/);
   local.duplicate_name = '';
-  assert.match(ui.renderAccountRows('codex', group, 'official'), /已收口至 example</);
+  assert.match(ui.renderAccountRows('codex', group, 'official'), /已收口至 NPU365</);
   Object.assign(local, {duplicate_of: '', display_label: ''});
-  assert.equal(ui.accountName('codex', 'default'), 'example · 本地');
+  assert.equal(ui.accountName('codex', 'default'), 'NPU365 · 本地');
   assert.match(ui.renderAccountRows('codex', group, 'official'), />本地配置</);
 });
 

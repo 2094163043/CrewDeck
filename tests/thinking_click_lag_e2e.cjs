@@ -15,7 +15,7 @@ const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
 const shotDir = process.env.SHOT_DIR || '';
 const threadId = 't_lag';
 const prefsKey = 'tailai_ui_prefs_v1';
-const workspace = '/opt/crewdeck/workspaces/default';
+const workspace = '/data/apps/tail-ai-hub/workspaces/default';
 const contentTypes = {
   '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',

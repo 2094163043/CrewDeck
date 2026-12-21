@@ -110,8 +110,8 @@ def test_custom_provider_remote_quota_and_model_metadata(client, monkeypatch):
 def test_test_remote_quota_auto_detects_air_outer(client, hub, monkeypatch):
     """仅传 provider_id 时，Air Outer 渠道依赖自动识别发起只读查询。"""
     monkeypatch.setattr(cp.socket, 'getaddrinfo', lambda *args, **kwargs: [])
-    secret = 'test-only-provider-secret'
-    provider = cp.upsert_custom_provider(hub.db, 'Air Outer 渠道', 'https://co.provider.example/v1', secret,
+    secret = 'test-only-air-outer-secret'
+    provider = cp.upsert_custom_provider(hub.db, 'Air Outer 渠道', 'https://co.air-outer.com/v1', secret,
                                          provider_id='air_outer_auto')
     assert 'remote_quota' not in provider
 
@@ -212,7 +212,7 @@ def test_openai_official_route_passes_remote_quota(client, hub, monkeypatch):
 
 def test_custom_exit_hot_reload_and_delete(client, hub):
     data = client.get('/api/settings/exits').json()
-    assert data['default_direct_exit'] == 'direct' and data['custom_exits'] == {}
+    assert data['default_direct_exit'] == 'oracle_sg' and data['custom_exits'] == {}
 
     res = client.post('/api/settings/exits', json=dict(
         id='corp_http', name='公司 HTTP 出口', mode='http',
@@ -225,19 +225,19 @@ def test_custom_exit_hot_reload_and_delete(client, hub):
     res = client.delete('/api/settings/exits/corp_http')
     assert res.status_code == 200
     assert 'corp_http' not in hub.router.exits and res.json()['custom_exits'] == {}
-    assert client.delete('/api/settings/exits/direct').status_code == 400
+    assert client.delete('/api/settings/exits/oracle_sg').status_code == 400
 
     # 保留字 auto 不可作为自定义出口保存。
     res = client.post('/api/settings/exits', json=dict(id='auto', mode='direct'))
     assert res.status_code == 400 and 'auto' in res.json()['detail']
     res = client.post('/api/settings/exits', json={'custom_exits': {'auto': {'mode': 'direct'}}})
     assert res.status_code == 400 and 'auto' in res.json()['detail']
-    # 默认直连出口 direct 仅支持 direct 模式，不可被覆盖成代理出口。
+    # 默认直连出口 oracle_sg 仅支持 direct 模式，不可被覆盖成代理出口。
     res = client.post('/api/settings/exits', json=dict(
-        id='direct', name='甲骨文新加坡直出', mode='socks5',
+        id='oracle_sg', name='甲骨文新加坡直出', mode='socks5',
         upstream_host='127.0.0.1', upstream_port=1080))
     assert res.status_code == 400 and '仅支持 direct' in res.json()['detail']
-    assert hub.router.exits['direct']['mode'] == 'direct'
+    assert hub.router.exits['oracle_sg']['mode'] == 'direct'
 
 
 def test_model_metadata_hot_reload(client, hub, monkeypatch):
@@ -315,7 +315,7 @@ def test_local_gateways_save_and_reject_non_loopback(client, hub):
     assert body['gateway_plugin_config']['panel_url'] == 'http://127.0.0.1:19888'
 
     res = client.post('/api/settings/local-gateways', json=dict(
-        local_gateways=[dict(id='remote', url='http://10.0.0.5:8000')]))  # privacy-audit: ignore
+        local_gateways=[dict(id='remote', url='http://10.0.0.5:8000')]))
     assert res.status_code == 400
     assert [row['id'] for row in gb.list_local_gateways(hub.db)] == ['ollama']
 
@@ -340,17 +340,17 @@ def test_workspace_rule_lock_toggle(client, tmp_path, monkeypatch):
 
 def test_workbench_customization_partial_update(client, hub):
     res = client.post('/api/settings/workbench-customization', json=dict(
-        translate_mode='google', translate_provider='direct', translate_model='gpt-translate',
-        translate_exit='direct', admin_panel_url='https://panel.example.test/',
+        translate_mode='google', translate_provider='oracle_sg', translate_model='gpt-translate',
+        translate_exit='oracle_sg', admin_panel_url='https://panel.example.test/',
         extra_skill_dirs={'demo_skills': 'skills/demo'},
         extra_auth_domains=['Example.TEST'],
         subagent_aliases={'Fast': 'codex'},
-        custom_pty_logins=[dict(id='ops', label='运维', cmd='bash -l', exit_id='direct')],
+        custom_pty_logins=[dict(id='ops', label='运维', cmd='bash -l', exit_id='oracle_sg')],
     ))
     assert res.status_code == 200
     data = res.json()['workbench_customization']
     assert (data['translate_mode'], data['translate_provider'], data['translate_model']) == (
-        'google', 'direct', 'gpt-translate')
+        'google', 'oracle_sg', 'gpt-translate')
     assert data['admin_panel_url'] == 'https://panel.example.test/'
     assert data['extra_skill_dirs']['demo_skills'] == 'skills/demo'
     assert data['extra_auth_domains'] == ['example.test']

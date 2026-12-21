@@ -514,7 +514,7 @@ function createFixture() {
   const thread = {
     id: tid, title: 'WorkBuddy 选模与签到验收', running: false, last_status: 'done',
     preferred_engine: 'workbuddy', preferred_model: 'wb-model-01',
-    workspace_dir: '/opt/crewdeck/workspaces/default', created_at: nowSec - 120, updated_at: nowSec - 30,
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default', created_at: nowSec - 120, updated_at: nowSec - 30,
   };
   const messages = [
     { id: 1, role: 'user', content: '检查选模浮层与多账号签到。', created_at: nowSec - 60 },
@@ -574,13 +574,13 @@ async function runBrowserMatrix() {
       return json({
         threads: scenario === 'thread' ? [stateRef.thread] : [],
         thread_history_enabled: true,
-        workspaces: [{ path: '/opt/crewdeck/workspaces/default', name: '默认工作区' }],
+        workspaces: [{ path: '/data/apps/tail-ai-hub/workspaces/default', name: '默认工作区' }],
         engines: stateRef.engines,
         engine_accounts: {
           workbuddy: stateRef.wbGroup,
           codex: { active: 'default', items: [{ id: 'default', name: '默认账号' }] },
         },
-        exits: [{ id: 'residential', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }],
+        exits: [{ id: 'home_att', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }],
         context_windows: {},
         ui_prefs: {},
       });

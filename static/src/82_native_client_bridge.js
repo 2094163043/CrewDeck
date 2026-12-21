@@ -632,7 +632,7 @@
     if (!text) return '';
     // 仅在 * 后不是另一颗星号时才当作项目符号，避免吃掉 **粗体** 的首星。
     text = text.replace(/^\s*(?:[-•·]\s*|\*(?!\*)\s*|\d+[.、)）]\s*)/, '').trim();
-    text = text.replace(/`+/g, '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*\*/g, '');
+    text = text.replace(/\x60+/g, '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*\*/g, '');
     const heading = text.match(/^#{1,6}\s+(.*)$/);
     if (heading) {
       const title = heading[1].replace(/\s+#+\s*$/, '').trim();
@@ -2416,7 +2416,31 @@
     } catch (_) {}
   }
 
+  // 桌面原生壳外链点击代理：仅拦截无修饰键的普通左键外链，浏览器/PWA 环境零干预。
+  function bindNativeExternalLinkClicks() {
+    try {
+      if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return;
+      if (document.documentElement && document.documentElement.dataset.nativeExternalLinkBound === 'true') return;
+      if (document.documentElement) document.documentElement.dataset.nativeExternalLinkBound = 'true';
+      document.addEventListener('click', event => {
+        try {
+          if (!event || event.defaultPrevented) return;
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          const shell = getNativeShell();
+          if (!shell.active || typeof window === 'undefined' || typeof window.TailAINative?.openExternal !== 'function') return;
+          const anchor = event.target && typeof event.target.closest === 'function' ? event.target.closest('a[href]') : null;
+          if (!anchor) return;
+          const href = String(anchor.getAttribute('href') || '').trim();
+          if (!/^https?:\/\//i.test(href)) return;
+          event.preventDefault();
+          void openClientUrl(href);
+        } catch (_) {}
+      });
+    } catch (_) {}
+  }
+
   // 脚本加载即挂载导出，浏览器环境无 window.TailAINative 时所有方法安全降级。
   mountNativeBridgeExports();
+  bindNativeExternalLinkClicks();
 
   // 后续薄挂载通过作用域内函数名调用，不向 window 暴露额外业务入口。

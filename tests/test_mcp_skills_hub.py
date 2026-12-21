@@ -957,7 +957,7 @@ def test_dry_run_probe_is_opt_in_uses_four_seconds_and_never_follows_redirects(m
     "http://localhost/mcp",
     "http://127.0.0.1/mcp",
     "http://[::1]/mcp",
-    "http://10.0.0.1/mcp",  # privacy-audit: ignore
+    "http://10.0.0.1/mcp",
     "http://169.254.169.254/mcp",
     "http://100.64.0.1/mcp",  # privacy-audit: ignore
 ])
@@ -975,7 +975,7 @@ def test_dry_run_probe_rejects_local_and_private_addresses(url, monkeypatch):
 
 
 def test_dry_run_probe_rejects_private_dns_answer(monkeypatch):
-    monkeypatch.setattr(hub.socket, "getaddrinfo", lambda *args, **kwargs: [(2, 1, 6, "", ("10.1.2.3", 0))])  # privacy-audit: ignore
+    monkeypatch.setattr(hub.socket, "getaddrinfo", lambda *args, **kwargs: [(2, 1, 6, "", ("10.1.2.3", 0))])
     monkeypatch.setattr(hub.urllib.request, "build_opener", lambda *args: (_ for _ in ()).throw(AssertionError("不应发起请求")))
     preview = hub.dry_run_mcp_server({
         "id": "blocked-dns", "name": "阻断", "transport": "sse", "url": "https://example.com/sse",

@@ -326,7 +326,7 @@ class TestGuardViaHttp:
     def test_lan_env_blocked_via_http(self, tmp_path, monkeypatch):
         monkeypatch.setenv('TAILAI_MONITOR_READONLY_LAN', '1')
         app = _make_app(FakeDb(), static_dir=tmp_path)
-        client = TestClient(app, client=('10.1.2.3', 50000))  # privacy-audit: ignore
+        client = TestClient(app, client=('10.1.2.3', 50000))
         for method in ('POST', 'PUT', 'DELETE'):
             resp = client.request(method, '/api/probe-write')
             assert resp.status_code == 403

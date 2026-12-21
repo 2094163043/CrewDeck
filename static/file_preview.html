@@ -1,0 +1,1301 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>文件预览</title>
+<script>
+(function () {
+  function resolveTheme() {
+    try {
+      var saved = localStorage.getItem('tailai_theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch (e) {}
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark';
+    } catch (e) {}
+    return 'light';
+  }
+  document.documentElement.setAttribute('data-theme', resolveTheme());
+})();
+</script>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f6f7fa;
+    --surface: #ffffff;
+    --surface-2: #f1f3f6;
+    --hover: #e9edf3;
+    --text: #1a1d24;
+    --muted: #667085;
+    --border: #e2e6ec;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --success: #15803d;
+    --success-bg: #ecfdf3;
+    --danger: #b91c1c;
+    --danger-bg: #fef2f2;
+    --danger-border: #fecaca;
+    --warn: #92400e;
+    --warn-bg: #fffbeb;
+    --warn-border: #fde68a;
+    --code-bg: #ffffff;
+    --code-text: #1f2937;
+    --ln-bg: #f7f8fa;
+    --line-hl: #fff7cc;
+    --line-hl-border: #d97706;
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #14161b;
+    --surface: #1b1e25;
+    --surface-2: #22262f;
+    --hover: #2a2f3a;
+    --text: #e6e8ee;
+    --muted: #9aa3b2;
+    --border: #2c313c;
+    --accent: #60a5fa;
+    --accent-soft: #172554;
+    --success: #4ade80;
+    --success-bg: #14261a;
+    --danger: #f87171;
+    --danger-bg: #2a1616;
+    --danger-border: #5b2626;
+    --warn: #fbbf24;
+    --warn-bg: #2b2410;
+    --warn-border: #5a4718;
+    --code-bg: #171a21;
+    --code-text: #dbe2ee;
+    --ln-bg: #1b1e25;
+    --line-hl: #3a3320;
+    --line-hl-border: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; padding: 0; max-width: 100%; overflow-x: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-text-size-adjust: 100%;
+  }
+  button { font: inherit; }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    width: 100%;
+    max-width: 100%;
+    padding: 10px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .title-block {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1 1 240px;
+    min-width: 0;
+  }
+  .file-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .file-name {
+    font-weight: 600;
+    font-size: 15px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow-wrap: anywhere;
+  }
+  .sub-path {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .meta-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .badge-readonly {
+    background: var(--warn-bg);
+    color: var(--warn);
+    border-color: var(--warn-border);
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    min-width: 0;
+  }
+  .action-btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 13px;
+    line-height: 1.4;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+  .action-btn:hover:not(:disabled) { background: var(--hover); }
+  .action-btn:disabled { opacity: .5; cursor: not-allowed; }
+  .copy-btn {
+    width: 108px;
+    min-width: 108px;
+    text-align: center;
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+  .copy-btn.copied {
+    color: var(--success);
+    border-color: var(--success);
+    background: var(--success-bg);
+  }
+  .copy-btn.copy-failed {
+    color: var(--danger);
+    border-color: var(--danger);
+    background: var(--danger-bg);
+  }
+  .view {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    padding: 14px 16px 28px;
+  }
+  .loading, .empty-note {
+    padding: 40px 16px;
+    text-align: center;
+    color: var(--muted);
+  }
+  .notice {
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .code-wrap { width: 100%; max-width: 100%; min-width: 0; }
+  .code-scroll {
+    width: 100%;
+    max-width: 100%;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--code-bg);
+    -webkit-overflow-scrolling: touch;
+  }
+  .code-lines { width: max-content; min-width: 100%; padding: 8px 0; }
+  .code-line {
+    display: flex;
+    align-items: stretch;
+    min-height: 1.55em;
+    line-height: 1.55;
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: 13px;
+  }
+  .line-no {
+    flex: 0 0 auto;
+    min-width: 3.6em;
+    padding: 0 12px 0 8px;
+    text-align: right;
+    color: var(--muted);
+    background: var(--ln-bg);
+    border-right: 1px solid var(--border);
+    user-select: none;
+    position: sticky;
+    left: 0;
+  }
+  .line-code {
+    white-space: pre;
+    padding: 0 24px 0 12px;
+    color: var(--code-text);
+  }
+  .code-line.target-line {
+    background: var(--line-hl);
+    box-shadow: inset 3px 0 0 var(--line-hl-border);
+  }
+  .code-line.target-line .line-no {
+    background: var(--line-hl);
+    color: var(--accent);
+    font-weight: 600;
+    border-right-color: var(--line-hl-border);
+  }
+  .markdown-wrap { width: 100%; max-width: 960px; min-width: 0; margin: 0 auto; }
+  .markdown-body {
+    font-size: 15px;
+    line-height: 1.75;
+    color: var(--text);
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .markdown-body h1, .markdown-body h2, .markdown-body h3,
+  .markdown-body h4, .markdown-body h5, .markdown-body h6 {
+    line-height: 1.35;
+    margin: 1.2em 0 .6em;
+  }
+  .markdown-body h1 { font-size: 1.6em; }
+  .markdown-body h2 { font-size: 1.35em; }
+  .markdown-body h3 { font-size: 1.15em; }
+  .markdown-body p, .markdown-body ul, .markdown-body ol { margin: .7em 0; }
+  .markdown-body pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    overflow-x: auto;
+    max-width: 100%;
+  }
+  .markdown-body pre code {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    white-space: pre;
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: 13px;
+  }
+  .markdown-body code {
+    background: var(--surface-2);
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: .92em;
+  }
+  .markdown-body table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+  }
+  .markdown-body th, .markdown-body td {
+    border: 1px solid var(--border);
+    padding: 6px 10px;
+    text-align: left;
+  }
+  .markdown-body img { max-width: 100%; height: auto; }
+  .markdown-body blockquote {
+    margin: .8em 0;
+    padding-left: 12px;
+    border-left: 3px solid var(--border);
+    color: var(--muted);
+  }
+  .markdown-body a { color: var(--accent); }
+  .markdown-body hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }
+  .csv-wrap { width: 100%; max-width: 100%; min-width: 0; }
+  .table-scroll {
+    width: 100%;
+    max-width: 100%;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    -webkit-overflow-scrolling: touch;
+  }
+  .csv-table {
+    border-collapse: collapse;
+    width: max-content;
+    min-width: 100%;
+    font-size: 13px;
+  }
+  .csv-table th, .csv-table td {
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    padding: 7px 10px;
+    text-align: left;
+    vertical-align: top;
+    white-space: pre;
+    max-width: 420px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .csv-table th {
+    background: var(--surface-2);
+    font-weight: 600;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+  .csv-table tr:last-child td { border-bottom: 0; }
+  .csv-table th:last-child, .csv-table td:last-child { border-right: 0; }
+  .media-wrap { width: 100%; max-width: 100%; min-width: 0; }
+  .image-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 200px;
+    padding: 8px;
+  }
+  .preview-image {
+    max-width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 8px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .12);
+  }
+  .frame-wrap {
+    height: calc(100vh - 150px);
+    min-height: 360px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--surface);
+  }
+  .preview-frame {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: block;
+    background: var(--surface);
+  }
+  .error-card {
+    max-width: 560px;
+    margin: 48px auto;
+    padding: 22px;
+    text-align: center;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .error-code {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 48px;
+    height: 48px;
+    padding: 0 10px;
+    margin-bottom: 10px;
+    border-radius: 50%;
+    background: var(--danger-bg);
+    color: var(--danger);
+    border: 1px solid var(--danger-border);
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .error-card h2 { margin: 0 0 8px; font-size: 18px; }
+  .error-detail {
+    margin: 0 0 12px;
+    color: var(--muted);
+    line-height: 1.6;
+    word-break: break-word;
+  }
+  .error-path {
+    margin: 0 0 14px;
+    padding: 8px 10px;
+    text-align: left;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: 12px;
+    word-break: break-all;
+  }
+  .error-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+  .binary-card {
+    max-width: 640px;
+    margin: 32px auto;
+    padding: 20px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .binary-title {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+    min-width: 0;
+  }
+  .binary-ext {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    min-width: 48px;
+    height: 48px;
+    padding: 0 8px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+  }
+  .binary-name { font-size: 16px; font-weight: 600; word-break: break-word; min-width: 0; }
+  .binary-meta {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 6px 12px;
+    margin: 12px 0;
+    font-size: 13px;
+  }
+  .binary-meta dt { color: var(--muted); }
+  .binary-meta dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .binary-note { margin: 10px 0 14px; color: var(--muted); line-height: 1.6; }
+  @media (max-width: 900px) {
+    .actions { margin-left: 0; }
+  }
+  @media (max-width: 640px) {
+    .topbar { padding: 8px 10px; gap: 8px; }
+    .title-block { flex-basis: 100%; min-width: 0; max-width: 100%; }
+    .file-line { min-width: 0; max-width: 100%; }
+    .file-name { overflow-wrap: anywhere; word-break: break-word; }
+    /* 手机窄屏长绝对路径允许折行，避免撑出横向滚动条 */
+    .sub-path { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+    .meta-badges { order: 2; max-width: 100%; }
+    .actions { order: 3; width: 100%; margin-left: 0; justify-content: flex-start; }
+    .action-btn { flex: 1 1 auto; min-width: 0; padding: 7px 8px; }
+    .copy-btn { flex: 0 0 108px; width: 108px; min-width: 108px; }
+    .view { padding: 10px 10px 20px; }
+    .markdown-body { font-size: 14px; }
+    .frame-wrap { height: calc(100vh - 180px); min-height: 300px; }
+    .code-line { font-size: 12px; }
+    .error-card { margin: 24px auto; padding: 16px; }
+  }
+  @media (max-width: 380px) {
+    .action-btn { font-size: 12px; }
+    .file-name { font-size: 14px; }
+  }
+  @media (min-width: 1400px) {
+    .view { padding-left: 24px; padding-right: 24px; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="title-block">
+    <div class="file-line">
+      <span id="fileName" class="file-name">加载中…</span>
+      <span id="artifactBadge" class="badge badge-readonly" hidden>只读产物</span>
+    </div>
+    <div id="subPath" class="sub-path"></div>
+  </div>
+  <div id="metaBadges" class="meta-badges"></div>
+  <div class="actions">
+    <button id="mdToggle" class="action-btn" type="button" hidden>源码</button>
+    <button id="copyPathBtn" class="action-btn copy-btn" type="button">复制路径</button>
+    <button id="downloadBtn" class="action-btn" type="button" disabled>下载</button>
+    <button id="refreshBtn" class="action-btn" type="button">刷新</button>
+  </div>
+</header>
+<main id="view" class="view">
+  <div class="loading">正在加载…</div>
+</main>
+<script src="/static/vendor/markdown-it.min.js"></script>
+<script src="/static/vendor/purify.min.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var state = {
+    workspace: '',
+    path: '',
+    relPath: '',
+    fullPath: '',
+    name: '',
+    raw: '',
+    scope: 'workspace',
+    readonly: false,
+    lineStart: null,
+    lineEnd: null,
+    markdownMode: 'read',
+    info: null,
+    objectUrl: ''
+  };
+
+  var els = {
+    fileName: document.getElementById('fileName'),
+    artifactBadge: document.getElementById('artifactBadge'),
+    subPath: document.getElementById('subPath'),
+    metaBadges: document.getElementById('metaBadges'),
+    mdToggle: document.getElementById('mdToggle'),
+    copyPathBtn: document.getElementById('copyPathBtn'),
+    downloadBtn: document.getElementById('downloadBtn'),
+    refreshBtn: document.getElementById('refreshBtn'),
+    view: document.getElementById('view')
+  };
+
+  // 虚拟只读工作区哨兵：只读产物与全局只读预览
+  var ARTIFACT_WORKSPACE_TOKEN = '__artifact__';
+  var GLOBAL_READONLY_WORKSPACE_TOKEN = '__global_readonly__';
+
+  function isVirtualReadonlyWorkspace(workspace) {
+    return workspace === ARTIFACT_WORKSPACE_TOKEN || workspace === GLOBAL_READONLY_WORKSPACE_TOKEN;
+  }
+
+  // 统一归一作用域：兼容 scope 参数与 workspace 哨兵两种来源
+  function normalizeScope(scope, workspace) {
+    var sc = String(scope || '');
+    var ws = String(workspace || '');
+    if (sc === 'global_readonly' || sc === GLOBAL_READONLY_WORKSPACE_TOKEN || ws === GLOBAL_READONLY_WORKSPACE_TOKEN) {
+      return 'global_readonly';
+    }
+    if (sc === 'artifact' || sc === ARTIFACT_WORKSPACE_TOKEN || ws === ARTIFACT_WORKSPACE_TOKEN) {
+      return 'artifact';
+    }
+    return sc || 'workspace';
+  }
+
+  // 折叠绝对路径重复前导斜杠，避免 rel_path 被拼成 //data/...
+  function normalizePathText(value) {
+    var text = String(value === null || value === undefined ? '' : value);
+    if (text.charAt(0) === '/') return '/' + text.replace(/^\/+/, '');
+    return text;
+  }
+
+  // 当前生效工作区：虚拟只读固定使用哨兵，绝不回落普通工作区
+  function effectiveWorkspace() {
+    if (state.scope === 'global_readonly') return GLOBAL_READONLY_WORKSPACE_TOKEN;
+    if (state.scope === 'artifact') return ARTIFACT_WORKSPACE_TOKEN;
+    return state.workspace || '';
+  }
+
+  // 将后端/URL 返回的作用域与只读字段统一写回 state
+  function applyScopeFields(data, fallbackWorkspaceDir) {
+    var d = data || {};
+    var workspaceDir = d.workspace_dir || state.workspace || fallbackWorkspaceDir || '';
+    var scope = normalizeScope(d.scope || state.scope, workspaceDir);
+    state.scope = scope;
+    if (scope === 'global_readonly') state.workspace = GLOBAL_READONLY_WORKSPACE_TOKEN;
+    else if (scope === 'artifact') state.workspace = ARTIFACT_WORKSPACE_TOKEN;
+    else if (d.workspace_dir) state.workspace = d.workspace_dir;
+    else if (!state.workspace) state.workspace = workspaceDir;
+    if (typeof d.readonly === 'boolean') state.readonly = d.readonly;
+    if (d.editable === false) state.readonly = true;
+    if (scope === 'global_readonly' || scope === 'artifact') state.readonly = true;
+    return scope;
+  }
+
+  function parsePositiveInt(value) {
+    if (value === null || value === undefined || value === '') return null;
+    var n = Number(value);
+    if (!isFinite(n) || Math.floor(n) !== n || n < 1) return null;
+    return n;
+  }
+
+  function normalizeLineRange() {
+    if (state.lineStart !== null && state.lineEnd === null) state.lineEnd = state.lineStart;
+    if (state.lineEnd !== null && state.lineStart === null) state.lineStart = state.lineEnd;
+    if (state.lineStart !== null && state.lineEnd !== null && state.lineEnd < state.lineStart) {
+      var tmp = state.lineStart;
+      state.lineStart = state.lineEnd;
+      state.lineEnd = tmp;
+    }
+  }
+
+  function basename(path) {
+    var text = String(path || '');
+    var parts = text.split(/[\\/]+/);
+    return parts[parts.length - 1] || text;
+  }
+
+  function extensionOf(name) {
+    var text = String(name || '');
+    var base = basename(text);
+    var index = base.lastIndexOf('.');
+    if (index <= 0 || index === base.length - 1) return '';
+    return base.slice(index + 1);
+  }
+
+  function formatSize(value) {
+    var n = Number(value);
+    if (!isFinite(n) || n < 0) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(/\.0$/, '') + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '') + ' MB';
+    return (n / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '') + ' GB';
+  }
+
+  function currentPathText() {
+    return normalizePathText(state.fullPath || state.relPath || state.path || state.raw || '');
+  }
+
+  function buildQuery(includeDownload) {
+    var q = new URLSearchParams();
+    q.set('workspace', effectiveWorkspace());
+    q.set('path', normalizePathText(state.path || ''));
+    if (includeDownload) q.set('download', '1');
+    return q.toString();
+  }
+
+  function rawUrl(download) {
+    return '/api/preview/raw?' + buildQuery(!!download);
+  }
+
+  function officeUrl() {
+    return '/api/preview/office-pdf?' + buildQuery(false);
+  }
+
+  function fileUrl() {
+    return '/api/preview/file?' + buildQuery(false);
+  }
+
+  function readJsonSafe(response) {
+    return response.json().then(function (data) { return data; }).catch(function () { return null; });
+  }
+
+  function defaultErrorDetail(status) {
+    if (status === 403) return '该路径不在允许访问的范围内，或属于敏感/隐藏文件。';
+    if (status === 404) return '目标文件不存在或已被移动。';
+    if (status === 400) return '请求参数无效，无法解析目标文件。';
+    if (status >= 500) return '预览服务暂时不可用，请稍后重试。';
+    return '无法加载该文件。';
+  }
+
+  function revokeObjectUrl() {
+    if (state.objectUrl) {
+      try { URL.revokeObjectURL(state.objectUrl); } catch (e) {}
+      state.objectUrl = '';
+    }
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(function () { return true; }).catch(function () { return fallbackCopy(text); });
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.top = '-1000px';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    area.remove();
+    return ok;
+  }
+
+  function flashCopy(btn, ok) {
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent || '复制路径';
+    if (btn._copyTimer) clearTimeout(btn._copyTimer);
+    btn.textContent = ok ? '✓ 已复制' : '复制失败';
+    btn.classList.toggle('copied', ok);
+    btn.classList.toggle('copy-failed', !ok);
+    btn._copyTimer = setTimeout(function () {
+      btn.textContent = btn.dataset.label || '复制路径';
+      btn.classList.remove('copied', 'copy-failed');
+      btn._copyTimer = null;
+    }, 1600);
+  }
+
+  function bindCopy(btn, getText) {
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      var text = String(getText() || '');
+      if (!text) { flashCopy(btn, false); return; }
+      copyText(text).then(function (ok) { flashCopy(btn, !!ok); });
+    });
+  }
+
+  function addBadge(text) {
+    if (!text) return;
+    var span = document.createElement('span');
+    span.className = 'badge';
+    span.textContent = text;
+    els.metaBadges.appendChild(span);
+  }
+
+  function makeNotice(text) {
+    var div = document.createElement('div');
+    div.className = 'notice';
+    div.textContent = text;
+    return div;
+  }
+
+  function setViewNode(node) {
+    els.view.textContent = '';
+    els.view.appendChild(node);
+  }
+
+  function showLoading(text) {
+    var div = document.createElement('div');
+    div.className = 'loading';
+    div.textContent = text || '正在加载…';
+    setViewNode(div);
+  }
+
+  function renderHeader(data) {
+    var d = data || {};
+    var scope = normalizeScope(state.scope || d.scope, state.workspace || d.workspace_dir || '');
+    state.scope = scope;
+    var isArtifact = scope === 'artifact';
+    var isGlobal = scope === 'global_readonly';
+    var isReadonly = isGlobal || isArtifact || state.readonly === true || d.readonly === true || d.editable === false;
+    state.readonly = isReadonly;
+    var name = d.name || state.name || basename(state.path || state.fullPath);
+    state.name = name;
+    document.title = name + ' · 文件预览';
+    els.fileName.textContent = name;
+    var relText = normalizePathText(d.rel_path || state.relPath || state.path || '');
+    var fullText = normalizePathText(state.fullPath || d.full_path || '');
+    els.fileName.title = fullText || relText;
+    // 顶部只读徽标区分只读产物与全局只读预览，样式复用 badge-readonly
+    els.artifactBadge.textContent = isGlobal ? '只读预览' : '只读产物';
+    els.artifactBadge.hidden = !isReadonly;
+    els.subPath.textContent = relText;
+    els.subPath.title = fullText || relText;
+    els.metaBadges.textContent = '';
+    var ext = extensionOf(name);
+    addBadge(ext ? ext.toLowerCase() : '无扩展名');
+    if (typeof data.size === 'number') addBadge(formatSize(data.size));
+    var kind = data.kind || '';
+    if (typeof data.line_count === 'number' && data.line_count > 0 &&
+        kind !== 'image' && kind !== 'pdf' && kind !== 'office' && kind !== 'binary') {
+      addBadge(data.line_count + ' 行');
+    }
+    if (kind === 'markdown') {
+      els.mdToggle.hidden = false;
+      els.mdToggle.textContent = state.markdownMode === 'read' ? '源码' : '阅读';
+      els.mdToggle.setAttribute('aria-label', state.markdownMode === 'read' ? '切换到源码' : '切换到阅读');
+    } else {
+      els.mdToggle.hidden = true;
+    }
+    els.downloadBtn.disabled = false;
+  }
+
+  function showError(status, detail, pathForCopy) {
+    revokeObjectUrl();
+    var text = String(detail || '');
+    var title = '加载失败';
+    if (status === 403) title = '没有访问权限';
+    else if (status === 404) title = '文件不存在';
+    else if (status === 400) title = '请求参数无效';
+    else if (status >= 500) title = '预览服务暂不可用';
+    var copyPath = String(pathForCopy || currentPathText() || '');
+    var name = basename(copyPath) || '文件预览';
+    document.title = title + ' · 文件预览';
+    els.fileName.textContent = name;
+    els.fileName.title = copyPath;
+    els.artifactBadge.hidden = true;
+    els.subPath.textContent = copyPath;
+    els.subPath.title = copyPath;
+    els.metaBadges.textContent = '';
+    els.mdToggle.hidden = true;
+    els.downloadBtn.disabled = true;
+
+    var card = document.createElement('div');
+    card.className = 'error-card';
+    var code = document.createElement('div');
+    code.className = 'error-code';
+    code.textContent = status ? String(status) : '!';
+    card.appendChild(code);
+    var heading = document.createElement('h2');
+    heading.textContent = title;
+    card.appendChild(heading);
+    var detailEl = document.createElement('p');
+    detailEl.className = 'error-detail';
+    detailEl.textContent = text || defaultErrorDetail(status);
+    card.appendChild(detailEl);
+    if (copyPath) {
+      var pathEl = document.createElement('pre');
+      pathEl.className = 'error-path';
+      pathEl.textContent = copyPath;
+      card.appendChild(pathEl);
+    }
+    var actions = document.createElement('div');
+    actions.className = 'error-actions';
+    var copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'action-btn copy-btn';
+    copyBtn.textContent = '复制路径';
+    bindCopy(copyBtn, function () { return copyPath || currentPathText(); });
+    actions.appendChild(copyBtn);
+    if (state.path || state.fullPath) {
+      var retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'action-btn';
+      retryBtn.textContent = '重试';
+      retryBtn.addEventListener('click', function () { loadFile(); });
+      actions.appendChild(retryBtn);
+    }
+    card.appendChild(actions);
+    setViewNode(card);
+  }
+
+  function renderCode(text, meta, isMarkdownSource) {
+    revokeObjectUrl();
+    var wrap = document.createElement('div');
+    wrap.className = 'code-wrap';
+    if (meta && meta.truncated) wrap.appendChild(makeNotice('内容超过 1 MiB，已截断显示。'));
+    var content = text === null || text === undefined ? '' : String(text);
+    var display = content;
+    if (display.charAt(display.length - 1) === '\n') display = display.slice(0, -1);
+    var lines = [];
+    if (display !== '') lines = display.split('\n');
+    else if (content.length > 0) lines = [''];
+    if (!lines.length) {
+      var empty = document.createElement('div');
+      empty.className = 'empty-note';
+      empty.textContent = '（空文件）';
+      wrap.appendChild(empty);
+      setViewNode(wrap);
+      return;
+    }
+    var scroll = document.createElement('div');
+    scroll.className = 'code-scroll';
+    var inner = document.createElement('div');
+    inner.className = 'code-lines';
+    var frag = document.createDocumentFragment();
+    var start = state.lineStart;
+    var end = state.lineEnd;
+    for (var i = 0; i < lines.length; i += 1) {
+      var lineNo = i + 1;
+      var row = document.createElement('div');
+      row.className = 'code-line';
+      row.dataset.line = String(lineNo);
+      if (start !== null && end !== null && lineNo >= start && lineNo <= end) {
+        row.classList.add('target-line');
+      }
+      var ln = document.createElement('span');
+      ln.className = 'line-no';
+      ln.textContent = String(lineNo);
+      var lc = document.createElement('span');
+      lc.className = 'line-code';
+      lc.textContent = lines[i];
+      row.appendChild(ln);
+      row.appendChild(lc);
+      frag.appendChild(row);
+    }
+    inner.appendChild(frag);
+    scroll.appendChild(inner);
+    wrap.appendChild(scroll);
+    setViewNode(wrap);
+    if (start !== null && end !== null) {
+      window.requestAnimationFrame(function () {
+        var target = scroll.querySelector('.code-line.target-line');
+        if (target && typeof target.scrollIntoView === 'function') {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+        }
+      });
+    }
+  }
+
+  function renderMarkdown(text, meta) {
+    revokeObjectUrl();
+    if (typeof window.markdownit !== 'function' || !window.DOMPurify) {
+      renderCode(text, meta, true);
+      return;
+    }
+    var wrap = document.createElement('div');
+    wrap.className = 'markdown-wrap';
+    if (meta && meta.truncated) wrap.appendChild(makeNotice('内容超过 1 MiB，已截断显示。'));
+    var content = text === null || text === undefined ? '' : String(text);
+    var body = document.createElement('div');
+    body.className = 'markdown-body';
+    if (!content) {
+      var empty = document.createElement('div');
+      empty.className = 'empty-note';
+      empty.textContent = '（空文件）';
+      body.appendChild(empty);
+    } else {
+      var md = window.markdownit({ html: false, linkify: true, breaks: false, typographer: false });
+      var rendered = md.render(content);
+      var clean = window.DOMPurify.sanitize(rendered, {
+        USE_PROFILES: { html: true },
+        ADD_ATTR: ['target', 'rel']
+      });
+      body.innerHTML = clean;
+      var links = body.querySelectorAll('a');
+      for (var i = 0; i < links.length; i += 1) {
+        links[i].setAttribute('target', '_blank');
+        links[i].setAttribute('rel', 'noopener noreferrer');
+      }
+    }
+    wrap.appendChild(body);
+    setViewNode(wrap);
+  }
+
+  function renderCsv(data) {
+    revokeObjectUrl();
+    var header = Array.isArray(data.csv_header) ? data.csv_header : [];
+    var rows = Array.isArray(data.csv_rows) ? data.csv_rows : [];
+    if (!header.length && !rows.length) {
+      renderCode(data.content || '', data, false);
+      return;
+    }
+    var wrap = document.createElement('div');
+    wrap.className = 'csv-wrap';
+    if (data.truncated) wrap.appendChild(makeNotice('内容超过 1 MiB，已截断显示。'));
+    if (data.csv_truncated) wrap.appendChild(makeNotice('仅显示前 200 行数据。'));
+    var scroll = document.createElement('div');
+    scroll.className = 'table-scroll';
+    var table = document.createElement('table');
+    table.className = 'csv-table';
+    var thead = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    var cols = Math.max(header.length, rows.reduce(function (max, row) {
+      return Math.max(max, Array.isArray(row) ? row.length : 0);
+    }, 0));
+    for (var c = 0; c < cols; c += 1) {
+      var th = document.createElement('th');
+      th.textContent = c < header.length && header[c] !== undefined && header[c] !== null && header[c] !== ''
+        ? String(header[c]) : ('列 ' + (c + 1));
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    var tbody = document.createElement('tbody');
+    for (var r = 0; r < rows.length; r += 1) {
+      var row = Array.isArray(rows[r]) ? rows[r] : [rows[r]];
+      var tr = document.createElement('tr');
+      for (var j = 0; j < cols; j += 1) {
+        var td = document.createElement('td');
+        var value = j < row.length && row[j] !== undefined && row[j] !== null ? row[j] : '';
+        td.textContent = String(value);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    scroll.appendChild(table);
+    wrap.appendChild(scroll);
+    setViewNode(wrap);
+  }
+
+  function renderImage(data) {
+    revokeObjectUrl();
+    var wrap = document.createElement('div');
+    wrap.className = 'media-wrap image-wrap';
+    var img = document.createElement('img');
+    img.className = 'preview-image';
+    img.alt = data.name || state.name || '图片预览';
+    img.src = rawUrl(false);
+    img.addEventListener('error', function () {
+      showError(404, '图片加载失败或文件不存在。', state.fullPath || state.path);
+    });
+    wrap.appendChild(img);
+    setViewNode(wrap);
+  }
+
+  function renderPdf(data) {
+    revokeObjectUrl();
+    var wrap = document.createElement('div');
+    wrap.className = 'media-wrap frame-wrap';
+    var frame = document.createElement('iframe');
+    frame.className = 'preview-frame';
+    frame.title = data.name || state.name || 'PDF 预览';
+    frame.src = rawUrl(false);
+    wrap.appendChild(frame);
+    setViewNode(wrap);
+  }
+
+  function renderHtml(data) {
+    revokeObjectUrl();
+    var wrap = document.createElement('div');
+    wrap.className = 'media-wrap frame-wrap';
+    var frame = document.createElement('iframe');
+    frame.className = 'preview-frame';
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.title = data.name || state.name || 'HTML 预览';
+    frame.src = rawUrl(false);
+    wrap.appendChild(frame);
+    setViewNode(wrap);
+  }
+
+  function renderOffice(data) {
+    revokeObjectUrl();
+    showLoading('正在转换 Office 文档…');
+    return fetch(officeUrl(), { headers: { 'Accept': 'application/pdf' } }).then(function (res) {
+      if (!res.ok) {
+        return readJsonSafe(res).then(function (body) {
+          var detail = body && (body.detail || body.error);
+          showError(res.status, typeof detail === 'string' ? detail : defaultErrorDetail(res.status),
+            state.fullPath || state.path);
+        });
+      }
+      return res.blob().then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        state.objectUrl = url;
+        var wrap = document.createElement('div');
+        wrap.className = 'media-wrap frame-wrap';
+        var frame = document.createElement('iframe');
+        frame.className = 'preview-frame';
+        frame.title = data.name || state.name || 'Office 预览';
+        frame.src = url;
+        wrap.appendChild(frame);
+        setViewNode(wrap);
+      });
+    }).catch(function (err) {
+      showError(0, 'Office 文档转换失败：' + (err && err.message ? err.message : '网络错误'),
+        state.fullPath || state.path);
+    });
+  }
+
+  function renderBinary(data) {
+    revokeObjectUrl();
+    var card = document.createElement('div');
+    card.className = 'binary-card';
+    var title = document.createElement('div');
+    title.className = 'binary-title';
+    var ext = document.createElement('span');
+    ext.className = 'binary-ext';
+    ext.textContent = extensionOf(data.name || state.name) || 'BIN';
+    var name = document.createElement('div');
+    name.className = 'binary-name';
+    name.textContent = data.name || state.name || basename(state.path);
+    title.appendChild(ext);
+    title.appendChild(name);
+    card.appendChild(title);
+    var meta = document.createElement('dl');
+    meta.className = 'binary-meta';
+    function addRow(label, value) {
+      var dt = document.createElement('dt');
+      dt.textContent = label;
+      var dd = document.createElement('dd');
+      dd.textContent = value;
+      meta.appendChild(dt);
+      meta.appendChild(dd);
+    }
+    addRow('文件名', data.name || state.name || basename(state.path));
+    addRow('大小', formatSize(data.size || 0) || '未知');
+    addRow('类型', data.kind || 'binary');
+    addRow('完整路径', state.fullPath || data.full_path || data.rel_path || state.path || '');
+    card.appendChild(meta);
+    var note = document.createElement('p');
+    note.className = 'binary-note';
+    note.textContent = '该文件为二进制类型，暂不支持在线预览，可下载后查看。';
+    card.appendChild(note);
+    var actions = document.createElement('div');
+    actions.className = 'error-actions';
+    var copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'action-btn copy-btn';
+    copyBtn.textContent = '复制路径';
+    bindCopy(copyBtn, currentPathText);
+    actions.appendChild(copyBtn);
+    card.appendChild(actions);
+    setViewNode(card);
+  }
+
+  function renderContent(data) {
+    var kind = data.kind || 'binary';
+    if (kind === 'markdown') {
+      if (state.markdownMode === 'source') renderCode(data.content || '', data, true);
+      else renderMarkdown(data.content || '', data);
+      return Promise.resolve();
+    }
+    if (kind === 'csv') { renderCsv(data); return Promise.resolve(); }
+    if (kind === 'image') { renderImage(data); return Promise.resolve(); }
+    if (kind === 'pdf') { renderPdf(data); return Promise.resolve(); }
+    if (kind === 'office') return renderOffice(data);
+    if (kind === 'html') { renderHtml(data); return Promise.resolve(); }
+    if (kind === 'code' || kind === 'diff' || (data.content !== null && data.content !== undefined)) {
+      renderCode(data.content || '', data, false);
+      return Promise.resolve();
+    }
+    renderBinary(data);
+    return Promise.resolve();
+  }
+
+  function loadFile() {
+    if (!state.path && !state.fullPath) {
+      showError(400, '缺少文件路径参数，请使用 ?raw=... 或 ?workspace=...&path=...', state.raw);
+      return Promise.resolve();
+    }
+    showLoading('正在加载…');
+    els.mdToggle.hidden = true;
+    els.downloadBtn.disabled = true;
+    return fetch(fileUrl(), { headers: { 'Accept': 'application/json' } }).then(function (res) {
+      return readJsonSafe(res).then(function (data) {
+        if (!res.ok) {
+          var detail = data && (data.detail || data.error);
+          showError(res.status, typeof detail === 'string' ? detail : defaultErrorDetail(res.status),
+            state.fullPath || state.path || state.raw);
+          return;
+        }
+        state.info = data;
+        // 作用域归一：补用后端 workspace_dir，并把虚拟只读固定到哨兵与强制只读
+        var scope = applyScopeFields(data);
+        if (data.full_path) state.fullPath = normalizePathText(data.full_path);
+        if (data.rel_path) {
+          var normalizedRel = normalizePathText(data.rel_path);
+          state.relPath = normalizedRel;
+          if (scope === 'global_readonly' || !state.path) state.path = normalizedRel;
+        }
+        if (data.name) state.name = data.name;
+        if (data.line_start !== null && data.line_start !== undefined) state.lineStart = data.line_start;
+        if (data.line_end !== null && data.line_end !== undefined) state.lineEnd = data.line_end;
+        normalizeLineRange();
+        renderHeader(data);
+        return renderContent(data);
+      });
+    }).catch(function (err) {
+      showError(0, '加载失败：' + (err && err.message ? err.message : '网络错误'),
+        state.fullPath || state.path || state.raw);
+    });
+  }
+
+  function resolveRaw() {
+    var qs = new URLSearchParams();
+    qs.set('workspace_dir', state.workspace || '');
+    qs.set('path', state.raw);
+    showLoading('正在解析路径…');
+    return fetch('/api/preview/resolve?' + qs.toString(), {
+      headers: { 'Accept': 'application/json' }
+    }).then(function (res) {
+      return readJsonSafe(res).then(function (data) {
+        if (!res.ok) {
+          var detail = data && (data.detail || data.error);
+          showError(res.status, typeof detail === 'string' ? detail : defaultErrorDetail(res.status), state.raw);
+          return false;
+        }
+        // 作用域归一：workspace_dir 哨兵与 scope 双向识别，全局只读固定保留绝对路径
+        var scope = applyScopeFields(data);
+        state.path = normalizePathText(data.rel_path || '');
+        state.relPath = state.path;
+        state.fullPath = normalizePathText(data.full_path || state.fullPath || '');
+        state.name = data.name || state.name;
+        if (data.line_start !== null && data.line_start !== undefined) state.lineStart = data.line_start;
+        if (data.line_end !== null && data.line_end !== undefined) state.lineEnd = data.line_end;
+        normalizeLineRange();
+        var next = new URLSearchParams();
+        next.set('workspace', effectiveWorkspace());
+        next.set('path', state.path);
+        next.set('scope', scope || 'workspace');
+        if (state.lineStart !== null) next.set('line_start', String(state.lineStart));
+        if (state.lineEnd !== null) next.set('line_end', String(state.lineEnd));
+        if (state.fullPath) next.set('full_path', state.fullPath);
+        try {
+          window.history.replaceState(null, '', window.location.pathname + '?' + next.toString());
+        } catch (e) {}
+        return true;
+      });
+    }).catch(function (err) {
+      showError(0, '路径解析失败：' + (err && err.message ? err.message : '网络错误'), state.raw);
+      return false;
+    });
+  }
+
+  function applyTheme() {
+    var theme = 'light';
+    try {
+      var saved = localStorage.getItem('tailai_theme');
+      if (saved === 'dark' || saved === 'light') theme = saved;
+      else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) theme = 'dark';
+    } catch (e) {
+      if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) theme = 'dark';
+    }
+    document.documentElement.setAttribute('data-theme', theme);
+  }
+
+  function init() {
+    var params = new URLSearchParams(window.location.search);
+    state.raw = params.get('raw') || '';
+    state.workspace = params.get('workspace') || '';
+    state.path = normalizePathText(params.get('path') || '');
+    state.relPath = state.path;
+    state.fullPath = normalizePathText(params.get('full_path') || '');
+    // URL 参数初始化同样识别 scope 与 workspace 哨兵，直接刷新结构化地址即可只读渲染
+    state.scope = normalizeScope(params.get('scope') || '', state.workspace);
+    if (state.scope === 'global_readonly') state.workspace = GLOBAL_READONLY_WORKSPACE_TOKEN;
+    else if (state.scope === 'artifact') state.workspace = ARTIFACT_WORKSPACE_TOKEN;
+    state.readonly = state.scope === 'global_readonly' || state.scope === 'artifact' || isVirtualReadonlyWorkspace(state.workspace);
+    state.lineStart = parsePositiveInt(params.get('line_start'));
+    state.lineEnd = parsePositiveInt(params.get('line_end'));
+    normalizeLineRange();
+
+    bindCopy(els.copyPathBtn, currentPathText);
+    els.downloadBtn.addEventListener('click', function () {
+      if (!state.path) return;
+      var link = document.createElement('a');
+      link.href = rawUrl(true);
+      link.rel = 'noopener';
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    });
+    els.refreshBtn.addEventListener('click', function () { window.location.reload(); });
+    els.mdToggle.addEventListener('click', function () {
+      if (!state.info || state.info.kind !== 'markdown') return;
+      state.markdownMode = state.markdownMode === 'read' ? 'source' : 'read';
+      els.mdToggle.textContent = state.markdownMode === 'read' ? '源码' : '阅读';
+      els.mdToggle.setAttribute('aria-label', state.markdownMode === 'read' ? '切换到源码' : '切换到阅读');
+      if (state.markdownMode === 'source') renderCode(state.info.content || '', state.info, true);
+      else renderMarkdown(state.info.content || '', state.info);
+    });
+
+    var media = null;
+    try { media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null; } catch (e) {}
+    window.addEventListener('storage', function (event) {
+      if (!event || event.key === null || event.key === 'tailai_theme') applyTheme();
+    });
+    if (media) {
+      if (typeof media.addEventListener === 'function') media.addEventListener('change', applyTheme);
+      else if (typeof media.addListener === 'function') media.addListener(applyTheme);
+    }
+    applyTheme();
+
+    if (state.raw) {
+      resolveRaw().then(function (ok) { if (ok) loadFile(); });
+      return;
+    }
+    if (!state.path && !state.fullPath) {
+      showError(400, '缺少文件路径参数，请使用 ?raw=... 或 ?workspace=...&path=...', '');
+      return;
+    }
+    loadFile();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

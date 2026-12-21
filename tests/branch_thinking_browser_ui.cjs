@@ -14,7 +14,7 @@ const {setTimeout: pause} = require('node:timers/promises');
 
 const ROOT = path.resolve(__dirname, '..');
 const STATIC_DIR = path.join(ROOT, 'static');
-const CHROMIUM = process.env.CHROMIUM_BIN || '/opt/crewdeck/bin/chromium';
+const CHROMIUM = process.env.CHROMIUM_BIN || '/data/apps/crewdeck-hub/bin/chromium';
 const SHOT_DIR = (process.env.SCREENSHOT_DIR || '').trim()
   || path.join(ROOT, 'backups/branch-view-refactor-20261218/qa');
 const MAIN_ID = 'a1b2c3d4e5f6';

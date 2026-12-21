@@ -20,7 +20,7 @@ function section(source, start, end) {
 }
 
 async function main() {
-  // 1. Push settings: all nine events render, defaults are on, false is respected,
+  // 1. Push settings: all ten events render, defaults are on, false is respected,
   // and the saved JSON carries the complete event set.
   const pushCode = [
     section(settings, '  const pushEventOptions = [', '  let pushActionNotice='),
@@ -40,7 +40,7 @@ async function main() {
   vm.createContext(pushContext);
   vm.runInContext(pushCode + '\nthis.pushApi = {renderPushSettingsBlock, pushEventSettingsSnapshot, savePushSettings, pushEventOptions};', pushContext);
   const push = pushContext.pushApi;
-  const requiredEvents = ['remind', 'relay', 'action_approval', 'event_trigger'];
+  const requiredEvents = ['remind', 'question_remind', 'relay', 'action_approval', 'event_trigger'];
   for (const key of requiredEvents) assert.ok(push.pushEventOptions.some(([name]) => name === key), `missing push event ${key}`);
   const rendered = push.renderPushSettingsBlock();
   for (const key of requiredEvents) {
@@ -50,7 +50,7 @@ async function main() {
   const normalized = push.pushEventSettingsSnapshot();
   assert.deepEqual(JSON.parse(JSON.stringify(normalized)), {
     done: true, needs_confirm: true, error: true, dots: true, pc_done: true,
-    remind: false, relay: true, action_approval: true, event_trigger: true,
+    remind: false, question_remind: true, relay: true, action_approval: true, event_trigger: true,
   });
   normalized.remind = true;
   await push.savePushSettings({ events: normalized });
@@ -59,7 +59,7 @@ async function main() {
   assert.equal(pushCalls[0].options.method, 'POST');
   assert.deepEqual(JSON.parse(pushCalls[0].options.body).events, {
     done: true, needs_confirm: true, error: true, dots: true, pc_done: true,
-    remind: true, relay: true, action_approval: true, event_trigger: true,
+    remind: true, question_remind: true, relay: true, action_approval: true, event_trigger: true,
   });
 
   // 2. Sidebar/header badges: valid sources only, monochrome inline SVG, escaped

@@ -82,6 +82,7 @@ async function main() {
       return res.writeHead(200, {'Content-Type': 'application/javascript', 'Cache-Control': 'no-store'})
         .end(sourceScript);
     }
+    if (url.pathname === '/api/auth/status') return json({unlocked: true, has_password: false, has_passcode: false, admin_node_bypass: false, username: 'admin'});
     if (url.pathname === '/api/bootstrap') return json(bootstrap);
     if (url.pathname === `/api/threads/${tid}`) return json({thread, messages: [message]});
     if (url.pathname === `/api/threads/${tid}/bypass-lock`) {

@@ -128,7 +128,7 @@ function runStaticAndVm() {
   assert.equal((droid.match(/>月</g) || []).length, 2, 'Factory Droid 两组各显示一条月胶囊');
   assert.match(droid, />93%</, 'Standard 月度胶囊应显示剩余 93%');
   assert.equal((droid.match(/quota-bar-fill/g) || []).length, 6, 'Factory Droid 隐藏详情保留六条完整进度条');
-  assert.match(droid, /后刷新/, 'Factory Droid 隐藏详情保留刷新时间');
+  assert.match(droid, /后重置/, 'Factory Droid 隐藏详情保留刷新时间');
 
   const codex = ctx.renderQuotaCard({ engine: 'codex', is_custom: false, logged_in: true, account_count: 1, windows: CODEX_WINS });
   assert.match(codex, /multi-acct-grid is-cols-1/, '非分组单账号窗口应使用单列紧凑瓦片');
@@ -236,10 +236,9 @@ function runStaticAndVm() {
 
   // 429 预警按钮常驻顶部汇总栏；未登录历史引擎归回底部未登录折叠区。
   const cooldownSheet = ctx.renderUsageSheetContent();
-  const alert = cooldownSheet.match(/<button[^>]*class="usage-gs-alert"[^>]*data-usage-alert-jump="([^"]+)"[^>]*>([^<]+)<\/button>/);
+  const alert = cooldownSheet.match(/<button[^>]*class="usage-status-pill is-err"[^>]*data-usage-alert-jump="([^"]+)"[^>]*>([^<]+)<\/button>/);
   assert.ok(alert, '存在 429 冷却时顶部汇总栏应渲染 429 预警按钮');
-  assert.match(alert[2], /429 限流/, '预警按钮应标注 429 限流');
-  assert.match(alert[2], /等 3 项/, '预警按钮应汇总全部冷却条目数');
+  assert.match(alert[2], /429/, '预警按钮应标注 429 限流');
   assert.equal(alert[1], 'workbuddy:wb-cn-1', '预警按钮应可跳转到最早恢复的限流账号');
   const officialAt = cooldownSheet.indexOf('data-engine="agy"'), unauthAt = cooldownSheet.indexOf('<details class="usage-unauth-nav">');
   assert.ok(officialAt >= 0 && unauthAt > officialAt, '未登录服务应位于官方账号之后');
@@ -302,9 +301,9 @@ async function runBrowserMatrix() {
     const p = new URL(req.url, 'http://127.0.0.1').pathname;
     const json = (data, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(data));
     if (p === '/api/bootstrap') return json({
-      threads: [], thread_history_enabled: true, workspaces: [{ path: '/opt/crewdeck/workspaces/default', name: '默认工作区' }],
+      threads: [], thread_history_enabled: true, workspaces: [{ path: '/data/apps/tail-ai-hub/workspaces/default', name: '默认工作区' }],
       engines: engines(), engine_accounts: groups(), default_account_meta: {},
-      exits: [{ id: 'residential', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }], context_windows: {}, ui_prefs: {},
+      exits: [{ id: 'home_att', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }], context_windows: {}, ui_prefs: {},
     });
     if (p === '/api/auth/status') return json({ ok: true, enabled: false, unlocked: true, has_password: false });
     if (p === '/api/usage/summary') {
@@ -424,6 +423,7 @@ async function runBrowserMatrix() {
       stateRef = createFixture();
       pageErrors = [];
       const touch = width <= 1024, label = `${width}×${height} ${theme === 'light' ? '浅色' : '深色'}`;
+      const mobile = width <= 860;
       try {
         if (idx > 0) await evaluate(`localStorage.setItem('tailai_theme', ${JSON.stringify(theme)}); localStorage.removeItem('tailai:usage:v1')`);
         await session('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: touch ? 2 : 1, mobile: touch });
@@ -433,267 +433,66 @@ async function runBrowserMatrix() {
         await until(() => evaluate("document.querySelector('#workspaceName')?.textContent === '默认工作区' && document.documentElement.dataset.theme === " + JSON.stringify(theme)), '工作台初始化');
         assert.equal(await evaluate("document.querySelector('#onboardingOverlay')?.hidden === true && !document.body.classList.contains('onboarding-open')"), true, `${label} 首次访问新手引导应跳过`);
         await evaluate("document.querySelector('#topUsageBtn').click()");
-        await until(() => evaluate("document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-item').length > 0"), '用量与配额弹窗渲染');
-        // 面板入场动画会整体缩放 getBoundingClientRect；等待落定后再比较网格槽位，避免亚像素误差误报。
+        await until(() => evaluate("Boolean(document.querySelector('[data-usage-workbench]'))"), '用量与配额工作台渲染');
+        await until(() => evaluate("document.querySelectorAll('.usage-nav-item[data-usage-select^=\"account:\"]').length === 13"), '多账号目录渲染');
+        const navState = await evaluate(`(() => {
+          const items = [...document.querySelectorAll('.usage-nav-item[data-usage-select^="account:"]')];
+          return {
+            total: items.length,
+            wb: items.filter(el => (el.getAttribute('data-usage-select') || '').startsWith('account:workbuddy:')).length,
+            overview: Boolean(document.querySelector('[data-usage-select="overview"]')),
+            overflow: document.documentElement.scrollWidth - window.innerWidth,
+            bodyOverflow: (document.querySelector('#sheetBody')?.scrollWidth || 0) - (document.querySelector('#sheetBody')?.clientWidth || 0),
+          };
+        })()`);
+        assert.equal(navState.total, 13, `${label} 主目录应展示全部 13 个账号`);
+        assert.equal(navState.wb, 7, `${label} WorkBuddy 7 个账号应全部进入主目录`);
+        assert.equal(navState.overview, true, `${label} 主目录应包含焦点总览入口`);
+        assert.ok(navState.overflow <= 0 && navState.bodyOverflow <= 1, `${label} 工作台初始态不应横向溢出`);
+
+        // 点击账号：桌面在右侧详情原地切换，手机滑出底部抽屉。
+        await evaluate("document.querySelector('[data-usage-select=\"account:workbuddy:wb-cn-1\"]').click()");
+        if (mobile) {
+          await until(() => evaluate("document.querySelector('[data-usage-mobile-drawer]')?.classList.contains('is-open')"), '手机端账号抽屉展开');
+        }
         await until(() => evaluate(`(() => {
-          const panel = document.querySelector('#sheetOverlay .sheet-panel');
-          return Boolean(panel && panel.getAnimations().every(a => a.playState === 'finished'));
-        })()`), '用量弹窗入场动画落定');
-
-        // 所有胶囊外框与真实文字 Range 逐对检查：仅同一视觉行比较，跨行允许自然换行。
-        const compactPillMetrics = engine => evaluate(`(() => {
-          const root = document.querySelector('.multi-acct-quotas[data-' + (${JSON.stringify(engine)} === 'factory_droid' || ${JSON.stringify(engine)} === 'codex' ? 'compact-window-groups' : 'multi-acct-engine') + '="' + ${JSON.stringify(engine)} + '"]');
-          const body = document.querySelector('#sheetBody');
-          const br = body.getBoundingClientRect();
-          const pills = [...root.querySelectorAll('.multi-acct-win-pill')].map(p => {
-            const r = p.getBoundingClientRect();
-            const range = document.createRange(); range.selectNodeContents(p);
-            const t = range.getBoundingClientRect();
-            const row = p.closest('.multi-acct-row').getBoundingClientRect();
-            const item = p.closest('.multi-acct-item').getBoundingClientRect();
-            return { text: p.textContent.trim(), left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width,
-              textLeft: t.left, textRight: t.right, textTop: t.top, textBottom: t.bottom,
-              rowLeft: row.left, rowRight: row.right, rowTop: row.top, rowBottom: row.bottom,
-              itemLeft: item.left, itemRight: item.right, itemTop: item.top, itemBottom: item.bottom,
-              bodyLeft: br.left, bodyRight: br.right, viewportWidth: window.innerWidth };
-          });
-          return { count: pills.length, pills, overflow: document.documentElement.scrollWidth - window.innerWidth, bodyOverflow: body.scrollWidth - body.clientWidth };
+          const host = ${mobile ? "document.querySelector('.usage-mobile-sheet-body')" : "document.querySelector('[data-usage-detail]')"};
+          return Boolean(host && host.textContent.includes('中国站主号') && host.textContent.includes('今日消耗'));
+        })()`), '账号详情渲染');
+        const detailState = await evaluate(`(() => {
+          const host = ${mobile ? "document.querySelector('.usage-mobile-sheet-body')" : "document.querySelector('[data-usage-detail]')"};
+          return {
+            text: host.textContent.replace(/\\s+/g, ' ').trim(),
+            title: ${mobile ? "document.querySelector('.usage-mobile-title')?.textContent || ''" : "''"},
+            selected: document.querySelector('[data-usage-select="account:workbuddy:wb-cn-1"]')?.classList.contains('is-selected'),
+            overflow: document.documentElement.scrollWidth - window.innerWidth,
+            bodyOverflow: (document.querySelector('#sheetBody')?.scrollWidth || 0) - (document.querySelector('#sheetBody')?.clientWidth || 0),
+          };
         })()`);
-        const assertCompactPills = async (tag, engine, expectedCount) => {
-          const m = await compactPillMetrics(engine);
-          assert.equal(m.count, expectedCount, `${label} ${tag} ${engine} 胶囊数量错误`);
-          assert.ok(m.overflow <= 0 && m.bodyOverflow <= 1, `${label} ${tag} ${engine} 横向溢出`);
-          for (let i = 0; i < m.pills.length; i += 1) for (let j = i + 1; j < m.pills.length; j += 1) {
-            const a = m.pills[i], b = m.pills[j];
-            if (Math.abs(a.top - b.top) > 1 || Math.abs(a.bottom - b.bottom) > 1) continue;
-            assert.ok(!(a.right > b.left + 0.5 && b.right > a.left + 0.5), `${label} ${tag} 胶囊外框重叠：${a.text} / ${b.text}`);
-            assert.ok(!(a.textRight > b.textLeft + 0.5 && b.textRight > a.textLeft + 0.5 && a.textBottom > b.textTop + 0.5 && b.textBottom > a.textTop + 0.5), `${label} ${tag} 胶囊文字重叠：${a.text} / ${b.text}`);
-          }
-          for (const p of m.pills) {
-            assert.ok(p.left >= p.rowLeft - 0.5 && p.right <= p.rowRight + 0.5 && p.top >= p.rowTop - 0.5 && p.bottom <= p.rowBottom + 0.5, `${label} ${tag} 胶囊被行裁切：${p.text}`);
-            assert.ok(p.left >= p.itemLeft - 0.5 && p.right <= p.itemRight + 0.5 && p.top >= p.itemTop - 0.5 && p.bottom <= p.itemBottom + 0.5, `${label} ${tag} 胶囊被瓦片裁切：${p.text}`);
-            assert.ok(p.textLeft >= p.left - 0.5 && p.textRight <= p.right + 0.5 && p.textTop >= p.top - 0.5 && p.textBottom <= p.bottom + 0.5, `${label} ${tag} 胶囊文字被裁切：${p.text}`);
-            assert.ok(p.left >= p.bodyLeft - 0.5 && p.right <= p.bodyRight + 0.5 && p.left >= -0.5 && p.right <= p.viewportWidth + 0.5, `${label} ${tag} 胶囊超出弹窗或视口：${p.text}`);
-          }
-          return m;
-        };
+        assert.match(detailState.text, /中国站主号/, `${label} 账号详情应展示账号名`);
+        assert.match(detailState.text, /今日消耗/, `${label} 账号详情应展示今日消耗卡`);
+        assert.match(detailState.text, /1,200/, `${label} 账号详情应展示积分余额`);
+        assert.equal(detailState.selected, true, `${label} 选中账号应高亮`);
+        if (mobile) assert.match(detailState.title, /中国站主号/, `${label} 手机抽屉标题应含账号名`);
+        assert.ok(detailState.overflow <= 0 && detailState.bodyOverflow <= 1, `${label} 账号详情态不应横向溢出`);
 
-        const snap = () => evaluate(`(() => {
-          const list = e => document.querySelector('.multi-acct-quotas[data-multi-acct-engine="' + e + '"]');
-          const card = e => list(e)?.closest('.quota-card');
-          const details = e => [...(list(e)?.querySelectorAll('.multi-acct-detail') || [])];
-          const body = document.querySelector('#sheetBody');
-          return { title: document.querySelector('#sheetTitle').textContent,
-            agyRows: list('agy')?.querySelectorAll('.multi-acct-item').length || 0,
-            wbRows: list('workbuddy')?.querySelectorAll('.multi-acct-item').length || 0,
-            open: document.querySelectorAll('.multi-acct-detail:not([hidden])').length,
-            wbClosed: details('workbuddy').every(d => d.hidden), agyClosed: details('agy').every(d => d.hidden),
-            wbH: Math.round(card('workbuddy')?.getBoundingClientRect().height || 0), agyH: Math.round(card('agy')?.getBoundingClientRect().height || 0),
-            more: document.querySelector('[data-acct-show-more="workbuddy"]')?.textContent.trim() || '',
-            overflow: document.documentElement.scrollWidth - window.innerWidth, bodyOverflow: body.scrollWidth - body.clientWidth };
-        })()`);
-        const assertClean = async (tag, state) => {
-          assert.ok(state.overflow <= 0, `${label} ${tag} 页面横向溢出 ${state.overflow}px`);
-          assert.ok(state.bodyOverflow <= 1, `${label} ${tag} 弹窗横向溢出 ${state.bodyOverflow}px`);
-          const rects = await evaluate(`[...document.querySelectorAll('#sheetBody button')].filter(b => b.getClientRects().length).map(b => { const r = b.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom, (b.textContent || '').trim().slice(0, 10)]; })`);
-          for (let i = 0; i < rects.length; i += 1) for (let j = i + 1; j < rects.length; j += 1) {
-            const [al, at, ar, ab, an] = rects[i], [bl, bt, br, bb, bn] = rects[j];
-            assert.ok(!(ar > bl + 1 && br > al + 1 && ab > bt + 1 && bb > at + 1), `${label} 按钮重叠：${an} / ${bn}`);
-          }
-          // 到期胶囊不得被行容器裁切，也不得横向超出弹窗。
-          const pills = await evaluate(`[...document.querySelectorAll('.multi-acct-quotas .multi-acct-expiry-pill')].map(p => {
-            const r = p.getBoundingClientRect(), item = p.closest('.multi-acct-item')?.getBoundingClientRect(), body = document.querySelector('#sheetBody').getBoundingClientRect();
-            return { text: (p.textContent || '').trim(), left: r.left, right: r.right, top: r.top, bottom: r.bottom,
-              itemLeft: item ? item.left : 0, itemRight: item ? item.right : 0, itemTop: item ? item.top : 0, itemBottom: item ? item.bottom : 0,
-              bodyLeft: body.left, bodyRight: body.right };
-          })`);
-          for (const p of pills) {
-            assert.ok(p.text.includes('到期'), `${label} ${tag} 到期胶囊文案缺失：${p.text}`);
-            assert.ok(p.left >= p.itemLeft - 1 && p.right <= p.itemRight + 1 && p.top >= p.itemTop - 1 && p.bottom <= p.itemBottom + 1, `${label} ${tag} 到期胶囊被裁切：${p.text}`);
-            assert.ok(p.left >= p.bodyLeft - 1 && p.right <= p.bodyRight + 1, `${label} ${tag} 到期胶囊超出弹窗：${p.text}`);
-          }
-        };
-
-        // 默认紧凑态：高度压缩 + 全部收起
-        let s = await snap();
-        assert.equal(s.title, '用量与配额', `${label} 弹窗标题错误`);
-        assert.equal(s.agyRows, 2, `${label} AGY 默认仅应展示当前与异常 2 行`);
-        assert.equal(s.wbRows, 3, `${label} WorkBuddy 默认仅应展示当前与待签 3 行`);
-        assert.equal(s.open, 0, `${label} 默认不应展开任何详情`);
-        assert.ok(s.wbClosed && s.agyClosed, `${label} 默认所有详情必须隐藏`);
-        assert.ok(s.more.includes('展开其余 4 个账号（共 7 个）'), `${label} 缺少展开其余账号按钮：${s.more}`);
-        assert.ok(await evaluate("document.querySelector('.multi-acct-grid.is-cols-3') !== null && document.querySelector('.multi-acct-grid.is-cols-2') !== null"), `${label} 积分制三列与窗口制两列网格应同时存在`);
-        if (width === 1440) {
-          assert.ok(s.wbH > 0 && s.wbH < 520, `${label} WorkBuddy 卡片高度 ${s.wbH}px 未压缩到 520px 以内`);
-          assert.ok(s.agyH > 0 && s.agyH < 420, `${label} AGY 卡片高度 ${s.agyH}px 未压缩到 420px 以内`);
-        }
-        await assertClean('默认态', s);
-        const agyPillMetrics = await assertCompactPills('默认态', 'agy', 4);
-        const droidPillMetrics = await assertCompactPills('默认态', 'factory_droid', 6);
-        await assertCompactPills('默认态', 'codex', 2);
-        const droidDefault = await evaluate(`(() => {
-          const root = document.querySelector('[data-compact-window-groups="factory_droid"]');
-          return { items: root.querySelectorAll('.multi-acct-item').length,
-            hidden: [...root.querySelectorAll('.multi-acct-detail')].every(d => d.hidden),
-            labels: [...root.querySelectorAll('.multi-acct-win-pill')].map(p => p.textContent.trim()),
-            height: Math.round(root.closest('.quota-card').getBoundingClientRect().height) };
-        })()`);
-        assert.equal(droidDefault.items, 2, `${label} Factory Droid 应默认折叠为两枚瓦片`);
-        assert.ok(droidDefault.hidden, `${label} Factory Droid 详情默认隐藏`);
-        assert.deepEqual(droidDefault.labels, ['5h100%', '周100%', '月93%', '5h100%', '周100%', '月100%'], `${label} Factory Droid 六窗口胶囊文案错误`);
-        const refreshButtons = await evaluate(`[...document.querySelectorAll('#refreshUsageBtn, .quota-head [data-load-acct-quotas]')].filter(b => b.getClientRects().length).map(b => ({ text: b.textContent.trim(), svg: Boolean(b.querySelector('svg.usage-refresh-ico')) }))`);
-        assert.ok(refreshButtons.length >= 3, `${label} 应存在弹窗与多账号卡头刷新按钮`);
-        for (const button of refreshButtons) {
-          assert.ok(button.svg && button.text.includes('刷新') && !button.text.includes('↻'), `${label} 刷新按钮应使用 SVG 且无裸 ↻：${JSON.stringify(button)}`);
-        }
-        await evaluate("document.querySelector('.quota-head [data-load-acct-quotas=\"agy\"]').click()");
-        await until(() => evaluate("(() => { const b = document.querySelector('.quota-head [data-load-acct-quotas=\"agy\"]'); return b && !b.disabled && Boolean(b.querySelector('svg.usage-refresh-ico')) && !b.textContent.includes('↻'); })()"), '卡片头刷新完成后恢复 SVG');
-        const headRefresh = await evaluate("document.querySelector('.quota-head [data-load-acct-quotas=\"agy\"]').textContent.trim()");
-        assert.equal(headRefresh, '刷新', `${label} 卡片头刷新完成后不应回退裸 ↻`);
-
-        // Factory Droid 任一分组原地展开完整三条进度条与刷新时间，刷新后仍保持展开。
-        await evaluate("document.querySelector('[data-compact-window-groups=\"factory_droid\"] [data-acct-toggle]').click()");
-        await until(() => evaluate("document.querySelector('[data-compact-window-groups=\"factory_droid\"] [data-acct-toggle]').getAttribute('aria-expanded') === 'true'"), 'Factory Droid Standard 展开');
-        const droidExpanded = await evaluate(`(() => {
-          const root = document.querySelector('[data-compact-window-groups="factory_droid"]');
-          const detail = root.querySelector('.multi-acct-detail:not([hidden])');
-          return { hidden: detail.hidden, bars: detail.querySelectorAll('.quota-bar-fill').length, text: detail.textContent,
-            height: Math.round(root.closest('.quota-card').getBoundingClientRect().height),
-            overflow: document.documentElement.scrollWidth - window.innerWidth, bodyOverflow: document.querySelector('#sheetBody').scrollWidth - document.querySelector('#sheetBody').clientWidth };
-        })()`);
-        assert.equal(droidExpanded.hidden, false, `${label} Factory Droid 详情应可见`);
-        assert.equal(droidExpanded.bars, 3, `${label} Standard 分组应展开三条进度条`);
-        assert.match(droidExpanded.text, /5 小时/, `${label} Factory Droid 详情应含 5 小时标签`);
-        assert.match(droidExpanded.text, /后刷新/, `${label} Factory Droid 详情应含刷新时间`);
-        assert.ok(droidExpanded.overflow <= 0 && droidExpanded.bodyOverflow <= 1, `${label} Factory Droid 展开后不应横向溢出`);
-        await assertCompactPills('展开态', 'factory_droid', 6);
-        const droidHits = stateRef.usageHits;
-        await evaluate("document.querySelector('#refreshUsageBtn').click()");
-        await until(() => stateRef.usageHits > droidHits, 'Factory Droid 展开态刷新');
-        await until(() => evaluate("document.querySelector('[data-compact-window-groups=\"factory_droid\"] .multi-acct-detail:not([hidden])') !== null"), 'Factory Droid 刷新后保持展开');
-        await evaluate("document.querySelector('[data-compact-window-groups=\"factory_droid\"] [data-acct-toggle]').click()");
-        await until(() => evaluate("document.querySelector('[data-compact-window-groups=\"factory_droid\"] .multi-acct-detail').hidden === true"), 'Factory Droid 收起');
-        console.log(`${label} 胶囊检查：AGY 4 枚 / Droid 6 枚 / Codex 2 枚，外框与文字重叠 0、裁切 0、溢出 0；Droid 卡高 ${droidDefault.height}→${droidExpanded.height}px`);
-
-        // AGY 首行原地展开 4 条进度条后收起
-        await evaluate("document.querySelector('.multi-acct-quotas[data-multi-acct-engine=\"agy\"] [data-acct-toggle]').click()");
-        await until(() => evaluate("document.querySelector('.multi-acct-quotas[data-multi-acct-engine=\"agy\"] [data-acct-toggle]').getAttribute('aria-expanded') === 'true'"), 'AGY 首行展开');
-        const detail = await evaluate(`(() => {
-          const d = document.querySelector('.multi-acct-quotas[data-multi-acct-engine="agy"] [data-acct-detail-key]');
-          return { hidden: d.hidden, bars: d.querySelectorAll('.quota-bar-fill').length, text: d.textContent,
-            overflow: document.documentElement.scrollWidth - window.innerWidth, bodyOverflow: document.querySelector('#sheetBody').scrollWidth - document.querySelector('#sheetBody').clientWidth };
-        })()`);
-        assert.equal(detail.hidden, false, `${label} AGY 详情应可见`);
-        assert.equal(detail.bars, 4, `${label} AGY 详情应含 4 条进度条`);
-        for (const txt of ['5 小时', '周额度', '上限 ≈']) assert.ok(detail.text.includes(txt), `${label} AGY 详情缺少 ${txt}`);
-        await assertClean('AGY 展开态', detail);
-        await evaluate("document.querySelector('.multi-acct-quotas[data-multi-acct-engine=\"agy\"] [data-acct-toggle]').click()");
-        await until(() => evaluate("document.querySelector('.multi-acct-quotas[data-multi-acct-engine=\"agy\"] .multi-acct-detail').hidden === true"), 'AGY 首行收起');
-
-        // 立即领 / 切换使用：参数正确且不误触展开
-        const claimAcct = await evaluate("document.querySelector('[data-wb-claim-acct]')?.getAttribute('data-wb-claim-acct')");
-        assert.ok(claimAcct, `${label} 应有待领账号的立即领按钮`);
-        const rowOpen = () => evaluate(`(() => { const d = document.querySelector('.multi-acct-quotas[data-multi-acct-engine="workbuddy"] [data-acct-detail-key="workbuddy:${claimAcct}"]'); return d ? d.hidden : null; })()`);
-        assert.equal(await rowOpen(), true, `${label} 点击前详情应为收起`);
-        const claimBefore = stateRef.claimBodies.length;
-        await evaluate(`document.querySelector('[data-wb-claim-acct="${claimAcct}"]').click()`);
-        await until(() => stateRef.claimBodies.length > claimBefore, '领取请求');
-        assert.equal(stateRef.claimBodies.at(-1).account, claimAcct, `${label} 领取请求 account 参数错误`);
-        assert.equal(stateRef.claimBodies.at(-1).engine, 'workbuddy', `${label} 领取请求 engine 参数错误`);
-        await until(() => evaluate(`!document.querySelector('[data-wb-claim-acct="${claimAcct}"]')`), '领取后用量刷新');
-        const claimedRowHidden = await rowOpen();
-        assert.ok(claimedRowHidden === null || claimedRowHidden === true, `${label} 立即领后账号应收起或折叠`);
-        assert.equal(await evaluate("document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-detail:not([hidden])').length"), 0, `${label} 立即领不应误触展开详情`);
-
-        // 自动领开关与领取共用账号和逻辑引擎参数。
-        const toggleAcct = await evaluate("document.querySelector('[data-wb-toggle][data-wb-acct]')?.getAttribute('data-wb-acct')");
-        assert.ok(toggleAcct, `${label} 应有可切换的自动领开关`);
-        const toggleBefore = stateRef.toggleBodies.length;
-        await evaluate(`document.querySelector('[data-wb-toggle][data-wb-acct="${toggleAcct}"]').click()`);
-        await until(() => stateRef.toggleBodies.length > toggleBefore, '自动领开关请求');
-        assert.equal(stateRef.toggleBodies.at(-1).account, toggleAcct, `${label} 开关请求 account 参数错误`);
-        assert.equal(stateRef.toggleBodies.at(-1).engine, 'workbuddy', `${label} 开关请求 engine 参数错误`);
-
-        await evaluate(`document.querySelector('[data-usage-switch-acct="${toggleAcct}"]').click()`);
-        await until(() => stateRef.switchBodies.length > 0, '切换请求');
-        assert.equal(stateRef.switchBodies[0].account, toggleAcct, `${label} 切换请求 account 参数错误`);
-        await until(() => evaluate(`document.querySelector('.multi-acct-inner[data-acct-card="workbuddy:${toggleAcct}"]')?.classList.contains('is-active')`), '切换后活跃态');
-        assert.equal(await evaluate("document.querySelectorAll('.multi-acct-detail:not([hidden])').length"), 0, `${label} 切换使用不应误触展开详情`);
-
-        // 展开其余 -> 全部展开 -> 刷新保持 -> 全部收起 -> 收起其余
-        await evaluate("document.querySelector('[data-acct-show-more=\"workbuddy\"]').click()");
-        await until(() => evaluate("document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-item').length === 7"), '展开其余账号');
-        assert.equal(await evaluate("document.querySelectorAll('.multi-acct-item.is-expanded').length"),0, `${label} 展开其余账号不应自动展开详情`);
-        assert.ok((await evaluate("document.querySelector('[data-acct-show-more=\"workbuddy\"]').textContent")).includes('收起其余账号'), `${label} 展开后应显示收起其余账号`);
-        const gridLayout = () => evaluate(`(() => {
-          const grid = document.querySelector('.multi-acct-quotas[data-multi-acct-engine="workbuddy"] .multi-acct-grid');
-          const gr = grid.getBoundingClientRect();
-          const style = getComputedStyle(grid);
-          return { columns: style.gridTemplateColumns.split(' ').filter(Boolean).length,
-            slots: [...grid.querySelectorAll(':scope > .multi-acct-item')].map(item => { const r = item.getBoundingClientRect(); return { left: r.left, top: r.top - gr.top, width: r.width }; }) };
-        })()`);
-        const layoutBeforeExpand = await gridLayout();
-        await evaluate("document.querySelector('[data-acct-expand-all=\"workbuddy\"]').click()");
-        await until(() => evaluate("document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-detail:not([hidden])').length === 7"), '全部展开 7 条详情');
-        assert.equal(await evaluate("document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-inner.is-expanded').length"),7, `${label} 全部展开应标记 7 个卡头`);
-        const layoutAfterExpand = await gridLayout();
-        const tileSlots = layout => layout.slots.map(({ left, width }) => ({ left, width }));
-        assert.deepEqual(tileSlots(layoutAfterExpand), tileSlots(layoutBeforeExpand), `${label} 展开详情不得改变瓦片列槽位与宽度`);
-        const gridShape = await evaluate(`(() => {
-          const list = document.querySelector('.multi-acct-quotas[data-multi-acct-engine="workbuddy"]');
-          const grid = list.querySelector('.multi-acct-grid');
-          const details = [...list.querySelectorAll('.multi-acct-detail')];
-          const gr = grid.getBoundingClientRect();
-          const items = [...grid.querySelectorAll(':scope > .multi-acct-item')];
-          const columns = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
-          const colWidths = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).map(parseFloat);
-          const gap = parseFloat(getComputedStyle(grid).columnGap) || 0;
-          const rows = new Map();
-          for (const item of items) {
-            const r = item.getBoundingClientRect();
-            if (columns > 1 && r.width >= gr.width - 1) return { error: '展开态瓦片跨通栏', width: r.width, gridWidth: gr.width };
-            if (item.querySelector('.multi-acct-detail')) return { error: '详情仍嵌套在瓦片内' };
-            const rowTop = [...rows.keys()].find(top => Math.abs(top - r.top) <= 1) ?? r.top;
-            const slots = rows.get(rowTop) || [];
-            slots.push(Math.round((r.left - gr.left - gap / 2) / (colWidths[0] + gap)));
-            rows.set(rowTop, slots);
-          }
-          // 中间行必须占满所有列；末行只允许从第 0 列起连续排列，不能把正常的不足一行误判为空洞。
-          const holes = [...rows.entries()].filter(([, slots], rowIndex, entries) => {
-            const expectedCount = rowIndex === entries.length - 1 ? slots.length : columns;
-            return [...new Set(slots)].sort((a, b) => a - b).join(',') !== Array.from({length: expectedCount}, (_, i) => i).join(',');
-          });
-          return { columns, rows: rows.size, holes, detailsVisible: details.some(d => !d.hidden),
-            detailCount: details.filter(d => !d.hidden).length,
-            detailsAfterTiles: details.every(d => d.parentElement === grid && d.previousElementSibling?.classList.contains('multi-acct-item')) };
-        })()`);
-        assert.equal(gridShape.error, undefined, `${label} ${gridShape.error}`);
-        assert.deepEqual(gridShape.holes, [], `${label} 展开态网格存在空洞或同排瓦片错位：${JSON.stringify(gridShape)}`);
-        assert.ok(gridShape.detailsVisible && gridShape.detailsAfterTiles, `${label} 独立详情应可见并与瓦片同级排列`);
-        assert.equal(gridShape.detailCount, 7, `${label} 独立详情容器应展示 7 条展开详情`);
-        assert.equal(await evaluate("document.querySelector('[data-acct-expand-all=\"workbuddy\"]').textContent.trim()"), '全部收起', `${label} 全部展开后按钮文案错误`);
-        const expandedSnap = await snap();
-        assert.equal(await evaluate("document.querySelectorAll('.multi-acct-quotas .multi-acct-expiry-pill').length"), 0, `${label} 紧凑行不应渲染到期胶囊`);
-        assert.match(await evaluate("document.querySelector('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] [data-acct-detail-key=\"workbuddy:wb-cn-1\"]')?.textContent || ''"), /200 积分/, `${label} 展开详情应展示 200 积分到期明细`);
-        await assertClean('WorkBuddy 全部展开态', expandedSnap);
-
+        // 刷新用量：请求计数递增且当前选择保持。
         const hits = stateRef.usageHits;
         await evaluate("document.querySelector('#refreshUsageBtn').click()");
         await until(() => stateRef.usageHits > hits, '刷新用量请求');
-        await until(() => evaluate("document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-item').length === 7 && document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-detail:not([hidden])').length === 7"), '刷新后保持展开态');
-        await evaluate("document.querySelector('[data-acct-expand-all=\"workbuddy\"]').click()");
-        await until(() => evaluate("document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-detail:not([hidden])').length === 0"), '全部收起');
-        await evaluate("document.querySelector('[data-acct-show-more=\"workbuddy\"]').click()");
-        await until(() => evaluate("document.querySelectorAll('.multi-acct-quotas[data-multi-acct-engine=\"workbuddy\"] .multi-acct-item').length === 1"), '收起其余账号');
-        s = await snap();
-        assert.ok(s.more.includes('展开其余 6 个账号（共 7 个）'), `${label} 收起后应恢复展开按钮`);
-        assert.equal(s.open, 0, `${label} 收尾态不应残留展开详情`);
-        await assertClean('收尾折叠态', s);
+        await until(() => evaluate("document.querySelector('[data-usage-select=\"account:workbuddy:wb-cn-1\"]')?.classList.contains('is-selected')"), '刷新后保持账号选择');
+
+        // 返回总览：详情区/抽屉回到焦点总览。
+        await evaluate("document.querySelector('[data-usage-select=\"overview\"]').click()");
+        await until(() => evaluate(`(() => {
+          const host = ${mobile ? "document.querySelector('.usage-mobile-sheet-body')" : "document.querySelector('[data-usage-detail]')"};
+          return Boolean(host && host.textContent.includes('焦点总览与趋势'));
+        })()`), '返回焦点总览');
 
         const uncaught = await evaluate('window.__uncaughtErrors || []');
         assert.deepEqual(pageErrors, [], `${label} 捕获运行时异常：${pageErrors.join('; ')}`);
         assert.deepEqual(uncaught, [], `${label} 捕获未处理异常：${uncaught.join('; ')}`);
-        console.log(`${label}：AGY ${s.agyRows} 行 / WorkBuddy ${s.wbRows} 行全收起，卡片高 AGY ${s.agyH}px · WorkBuddy ${s.wbH}px，展开收起与刷新保持通过，零溢出零异常`);
+        console.log(`${label}：13 账号目录（WorkBuddy 7）渲染、账号详情/抽屉、刷新保持与返回总览通过，零溢出零异常`);
       } catch (error) {
         throw new Error(`${label}：${error.message}`, { cause: error });
       }

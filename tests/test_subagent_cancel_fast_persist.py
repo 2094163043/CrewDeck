@@ -35,7 +35,7 @@ def db(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(('TAILAI_DEFAULT_SUBAGENT', 'TAILAI_PARENT_', 'TAILAI_DELEGATE_', 'TAILAI_SUBAGENT_')):
             monkeypatch.delenv(key)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setattr(harness, 'HOME_DIR', home)

@@ -204,12 +204,12 @@ async function main() {
   api.rememberDismissedClientVersion('1.1.0', { version: '1.1.0', channel: 'stable', force_update: true });
   assert.equal(pure.storage.has(stableKey), false, '强制更新不可记录跳过');
 
-  for (const ip of ['100.64.0.1', '100.64.0.20', '100.64.0.254']) assert.equal(api.isTailscaleIpv4(ip), true, `Tailscale ${ip}`);  // privacy-audit: ignore
+  for (const ip of ['100.64.0.1', '100.100.10.20', '100.127.255.254']) assert.equal(api.isTailscaleIpv4(ip), true, `Tailscale ${ip}`);  // privacy-audit: ignore
   for (const ip of ['100.63.255.255', '100.128.0.1', '100.64.0.256', '100.64.256.1', '101.64.0.1', '192.168.1.2', '100.064.0.1', '100.64.00.1']) assert.equal(api.isTailscaleIpv4(ip), false, `拒绝 ${ip}`);  // privacy-audit: ignore
-  assert.equal(api.safeClientUrl('http://100.64.0.12:8080/api/client/download/android/a.apk'), 'http://100.64.0.12:8080/api/client/download/android/a.apk');  // privacy-audit: ignore
+  assert.equal(api.safeClientUrl('http://100.64.12.3:8080/api/client/download/android/a.apk'), 'http://100.64.12.3:8080/api/client/download/android/a.apk');  // privacy-audit: ignore
   assert.equal(api.safeClientUrl('http://100.128.0.1/a.apk'), '');
   assert.equal(api.safeClientUrl('http://127.0.0.1:8080/a.apk'), 'http://127.0.0.1:8080/a.apk');
-  assert.equal(api.safeClientUrl('http://192.168.1.2/a.apk'), '');  // privacy-audit: ignore
+  assert.equal(api.safeClientUrl('http://192.168.1.2/a.apk'), '');
   assert.equal(api.safeClientUrl('javascript:alert(1)'), '');
   assert.equal(api.safeClientUrl('https://github.com/a.apk'), 'https://github.com/a.apk');
 

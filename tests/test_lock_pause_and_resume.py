@@ -27,7 +27,7 @@ def lock_env(tmp_path, monkeypatch):
     workspace.mkdir()
     with closing(HubDatabase(tmp_path / 'data' / 'hub.db')) as db:
         monkeypatch.setattr(harness, 'DB_PATH', db.db_path)
-        monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+        monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'oracle_sg')
         monkeypatch.setattr(harness.cli, 'local_rules_text', lambda *_: '')
         yield workspace, db
 
@@ -109,7 +109,8 @@ def test_active_holder_extends_wait_without_starting_model(lock_env, monkeypatch
         result = asyncio.run(harness.run_harness_subagent(
             'codex', '修改目标文件', str(workspace), db=db, timeout_sec=30, run_id='lock-waiter',
             subagent_depth=0, allowed_paths=['src/a'], thread_id=thread_id,
-            routing_reason='主力槽', on_progress=events.append, lock_wait_sec=budget))
+            routing_reason='主力槽', on_progress=events.append, lock_wait_sec=budget,
+            isolation_mode='off'))
     finally:
         if not released:
             holder.__exit__(None, None, None)
@@ -164,7 +165,8 @@ def test_same_thread_main_turn_lock_is_exempt_for_descendant(lock_env, monkeypat
             holder_kind='main_turn', title='同会话主对话'):
         result = asyncio.run(harness.run_harness_subagent(
             'codex', '同会话派生任务', str(workspace), db=db, timeout_sec=30, run_id='descendant',
-            subagent_depth=0, allowed_paths=['src/a'], thread_id=thread_id, lock_wait_sec=0))
+            subagent_depth=0, allowed_paths=['src/a'], thread_id=thread_id, lock_wait_sec=0,
+            isolation_mode='off'))
     assert result['ok'], result
     assert len(spawn_times) == 1
     assert '【锁释放通知】' not in prompts[0]
@@ -184,7 +186,7 @@ def test_other_thread_main_turn_lock_queues_with_title(lock_env, monkeypatch):
         result = asyncio.run(harness.run_harness_subagent(
             'codex', '跨会话任务', str(workspace), db=db, timeout_sec=30, run_id='cross-thread',
             subagent_depth=0, allowed_paths=['src/a'], thread_id=waiter_thread,
-            on_progress=events.append, lock_wait_sec=0))
+            on_progress=events.append, lock_wait_sec=0, isolation_mode='off'))
     assert not result['ok'] and '等待工作区写锁超时' in result['error']
     assert '会话「标题」' in result['error']
     queued = [event for event in events if event.get('status') == 'queued']

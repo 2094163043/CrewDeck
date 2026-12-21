@@ -19,7 +19,7 @@ const thread = {id: 'aabbccddeeff', title: 'StepFun 计费验收', preferred_eng
   preferred_model: 'tailai_gateway/step-5', workspace_dir: '/test/demo', running: false,
   created_at: 1796600000, updated_at: 1796600000};
 const provider = {id: 'custom_e76ed0e1', name: 'STEP', has_key: true,
-  base_url: 'https://co.provider.example/v1', masked_key: '已保存', protocol: 'openai',
+  base_url: 'https://co.air-outer.com/v1', masked_key: '已保存', protocol: 'openai',
   models: ['step-5'], default_model: 'step-5', today_cost_usd: 0.55, total_cost_usd: 12.34,
   today_tokens: 1100000, total_tokens: 22000000};
 const subagent = {id: 'sa_step', parent_run_id: null, depth: 1, status: 'done',

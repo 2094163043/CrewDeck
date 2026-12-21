@@ -2,7 +2,7 @@
 
 支持范围：
 - 网关/API 渠道挂载账号（OpenAI 官方 API、Sub2API/Magpie/本机网关、自定义 URL+Key 渠道）
-- 支持动态模型探测的原生 CLI 账号（AGY、Codex、Pi、OpenClaw、Droid、WorkBuddy 中国/国际站）
+- 支持动态模型探测的原生 CLI 账号（AGY、Codex、Pi、Droid、WorkBuddy 中国/国际站）
 
 设计要点：
 - 按应用配置时区的自然日记录每个 (engine, account_id) 的最近一次成功拉取日期；
@@ -149,16 +149,6 @@ NATIVE_MODEL_PROBE_SPECS: dict[str, ModelProbeSpec] = {
         enrich=_enrich_pi_probe_models,
         failure_message='pi 拉取模型失败',
         empty_message='pi 未返回可用模型列表',
-    ),
-    'openclaw': ModelProbeSpec(
-        command=('models', 'list', '--json'),
-        timeout=12.0,
-        parser=embedded_engines.parse_openclaw_models,
-        cache_key='openclaw_last_discovered_models',
-        stderr_policy='capture',
-        auth_check=_embedded_auth_check,
-        failure_message='openclaw 拉取模型失败',
-        empty_message='openclaw 未返回可用模型列表',
     ),
     'droid': ModelProbeSpec(
         command=('exec', '--help'),
@@ -511,7 +501,7 @@ async def _sync_custom_provider(db, exit_router, provider_id: str) -> tuple[list
         raise ValueError('找不到绑定的自定义渠道')
     base_url = str(existing.get('base_url') or '').strip()
     api_key = str(existing.get('api_key') or '').strip()
-    exit_id = str(existing.get('default_exit') or 'direct').strip() or 'direct'
+    exit_id = str(existing.get('default_exit') or 'oracle_sg').strip() or 'oracle_sg'
     prev_models = _extract_model_ids(existing.get('models'))
     cp.check_gateway_destination(db, provider_id, base_url)
     try:

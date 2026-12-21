@@ -49,7 +49,7 @@ function pageHead() {
       subagent_runtime_defaults:{}, subagent_runtime_limits:{}, timezone:{},
       dots_enabled:false, dots_summary:{total:0,enabled:0,running:0,needs_confirm:0,notified_today:0,silent_today:0},
       pc_status:{hosts:[],sessions:[],session_count:0,sessions_deferred:false,sessions_loaded:true}, pty_exit_id:'direct',
-      peer:{ip:'127.0.0.1',node:'本机',user:'admin'}, has_passcode:false, auth:{access_mode:'private',has_password:false,username:'admin'},
+      peer:{ip:'127.0.0.1',node:'本机',user:'admin'}, has_passcode:false, auth:{access_mode:'private',has_password:false,unlocked:true,username:'admin'},
       remote_quota_presets:[], provider_presets:[], local_title_models:[], model_metadata_overrides:{}, model_pricing:{},
       local_gateways:[], gateway_plugin_config:{}, custom_exits:{}, admin_panel_url:'', workbench_customization:{},
       ui_prefs:{show_unauth_engines:false,show_local_gateways:false,drawer_open:false,drawer_pinned:false},
@@ -83,7 +83,7 @@ function pageHead() {
       if(url==='/api/usage/summary') return json({quotas:[],exit_traffic:[],analytics:{days:7,totals:{},daily:[],by_engine:[],by_model:[],all_time_by_engine:[]}});
       if(url==='/api/subagents/harnesses') return json({harnesses:${JSON.stringify(engines)}});
       if(url==='/api/ui-prefs') return json({ui_prefs:{}});
-      if(url==='/api/auth/status') return json({access_mode:'private',has_password:false,username:'admin'});
+      if(url==='/api/auth/status') return json({access_mode:'private',has_password:false,unlocked:true,username:'admin'});
       if(url==='/api/inbox') return json({items:[],pending_count:0});
       if(url==='/api/pc/sessions') return json({sessions:[]});
       return json({ok:true});

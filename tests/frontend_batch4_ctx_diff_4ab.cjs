@@ -4,8 +4,9 @@ const read=name=>fs.readFileSync(require.resolve('../static/'+name),'utf8');
 // 不生成构建产物，直接拼接待验源码模块，确保专项测试覆盖尚未打包的编辑附件实现。
 const source70=read('src/70_pty_bootstrap.js'),bundled=read('app.js');
 const replaceEditModule=script=>{
-  const start=script.indexOf('  // 文件还原仅适用于'),end=script.indexOf("  let pointerKind=",start);
-  const sourceStart=source70.indexOf('  // 文件还原仅适用于'),sourceEnd=source70.indexOf("  let pointerKind=",sourceStart);
+  // 构建产物会剔除纯注释行，改用函数定义与变量声明作为源码边界标记。
+  const start=script.indexOf('  function restoreOption(available, options = {}){'),end=script.indexOf("  let pointerKind=",start);
+  const sourceStart=source70.indexOf('  function restoreOption(available, options = {}){'),sourceEnd=source70.indexOf("  let pointerKind=",sourceStart);
   if(start<0||end<0||sourceStart<0||sourceEnd<0)throw Error('未找到编辑重发源码边界');
   return script.slice(0,start)+source70.slice(sourceStart,sourceEnd)+script.slice(end);
 };
@@ -66,7 +67,10 @@ async function quota(){
     Object.assign(state,{selectedEngine:engine,selectedModel:selected});response={ok:true,quota:{windows,queried_model:modelFields.quotaModel},queried_model:modelFields.queried_model};
     await env.queryAgyQuota();const [url,opts]=calls.at(-1);assert.equal(url,'/api/usage/agy/quota-query');assert.equal(opts.method,'POST');assert.equal(opts.body,expected?JSON.stringify({model:expected}):undefined);
     for(const html of [env.renderQuotaCard(card)]){
-      for(const win of windows)assert.ok(html.includes(env.fmtResetTime(win)));if(expected)assert.ok(html.includes('查询模型：'+(modelFields.queried_model||modelFields.quotaModel)));else assert.doesNotMatch(html,/查询模型/);
+      // 紧凑窗口胶囊应真实渲染两个窗口的剩余占比，并保留重置倒计时摘要。
+      assert.ok(html.includes('剩余 90%')&&html.includes('剩余 80%'),'查询结果窗口未写入卡片');
+      assert.match(html,/后重置 · \d{2}-\d{2} \d{2}:\d{2}/);
+      if(expected)assert.ok(html.includes('查询模型：'+(modelFields.queried_model||modelFields.quotaModel)));else assert.doesNotMatch(html,/查询模型/);
     }
   }
 }

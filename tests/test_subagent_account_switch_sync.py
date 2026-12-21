@@ -120,7 +120,7 @@ def _gateway_prefs(db, engine, account, model):
 def _step_provider(db):
     return cp.upsert_custom_provider(
         db, 'STEP', 'https://example.test/v1', 'test-only-gateway-secret', 'openai',
-        'direct', ['step-5'], 'step-5', provider_id='step_gateway',
+        'oracle_sg', ['step-5'], 'step-5', provider_id='step_gateway',
     )
 
 
@@ -172,7 +172,7 @@ def test_rebind_cli_protocol_failure_keeps_source_intact(hub, monkeypatch):
     db, runner = hub
     provider = cp.upsert_custom_provider(
         db, 'ANTHROPIC', 'https://example.test/v1', 'test-only-anthropic-secret', 'anthropic',
-        'direct', ['step-5'], 'step-5', provider_id='anthropic_gateway',
+        'oracle_sg', ['step-5'], 'step-5', provider_id='anthropic_gateway',
     )
     pi_account = gb.bind_cli(db, dict(engine='pi', provider_id=provider['id'], name='STEP', activate=True))
     _gateway_prefs(db, 'pi', pi_account, 'tailai_gateway/step-5')
@@ -203,7 +203,7 @@ def test_rebind_cli_name_conflict_keeps_both_accounts_intact(hub, monkeypatch):
     source_provider = _step_provider(db)
     target_provider = cp.upsert_custom_provider(
         db, 'OTHER', 'https://other.example.test/v1', 'test-only-other-secret', 'openai',
-        'direct', ['other-model'], 'other-model', provider_id='other_gateway',
+        'oracle_sg', ['other-model'], 'other-model', provider_id='other_gateway',
     )
     pi_account = gb.bind_cli(db, dict(engine='pi', provider_id=source_provider['id'], name='STEP', activate=True))
     codex_account = gb.bind_cli(

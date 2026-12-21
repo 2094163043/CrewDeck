@@ -316,10 +316,10 @@ def test_find_rejects_hidden_and_attached_write_actions(command):
 
 @pytest.mark.parametrize('command', [
     "sed -n '1,5p' README.md", "sed -n '1,10 p' README.md",
-    "sed -n '5p' README.md", "sed -n '/root/p' /etc/hosts",  # privacy-audit: ignore
+    "sed -n '5p' README.md", "sed -n '/root/p' /etc/hosts",
     "sed -n -e '1p' -e '5p' README.md", "sed -ne '1,3p' README.md",
     "sed -n -e'2p' README.md", "sed --quiet --expression='2p' README.md",
-    "sed -nE '/root/p' /etc/hosts", "sed -n '=' README.md",  # privacy-audit: ignore
+    "sed -nE '/root/p' /etc/hosts", "sed -n '=' README.md",
     "sed -n '1p' README.md other.md", "sed -n '1p' -- -leading-name",
 ])
 def test_sed_readonly_print_forms(command):

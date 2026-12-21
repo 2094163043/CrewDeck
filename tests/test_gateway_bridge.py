@@ -67,7 +67,7 @@ def test_rebind_cli_same_engine_updates_in_place_and_activates(hub):
     """同引擎换绑原地更新配置，默认重新激活且不删除重建账号目录。"""
     provider = cp.upsert_custom_provider(
         hub.db, 'STEP', 'https://example.test/v1', 'test-only-gateway-secret', 'openai',
-        'direct', ['step-4', 'step-5'], 'step-4', provider_id='rebind_gateway',
+        'oracle_sg', ['step-4', 'step-5'], 'step-4', provider_id='rebind_gateway',
     )
     account = gb.bind_cli(
         hub.db, dict(engine='pi', provider_id=provider['id'], name='STEP', model='step-4', activate=True),
@@ -368,7 +368,7 @@ def test_account_note_dedup_and_local_card_binding_fields(hub):
     """账号备注按同名去重，本机卡片必须带渠道标识与网关绑定标记。"""
     secret = uuid.uuid4().hex
     provider = cp.upsert_custom_provider(hub.db, '同名渠道', 'https://example.test/v1', secret,
-                                         'openai', 'direct', ['model-one'], provider_id='same_name')
+                                         'openai', 'oracle_sg', ['model-one'], provider_id='same_name')
     gb.bind_cli(hub.db, dict(engine='codex', provider_id=provider['id'], activate=True, name='同名渠道'))
     row = gb.binding(hub.db, 'codex')
     assert (row['provider_name'], row['name']) == ('同名渠道', '同名渠道')
@@ -385,8 +385,8 @@ def test_account_note_dedup_and_local_card_binding_fields(hub):
     assert (card['plan'], card['account'], card['note']) == ('同名渠道', '同名渠道', gb.account_note(row))
 
 
-PI_NODE = Path('/opt/crewdeck/.node24/bin/node')
-PI_RUNTIME_ROOT = Path('/opt/crewdeck/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent')
+PI_NODE = Path('/data/apps/tail-ai-hub/.node24/bin/node')
+PI_RUNTIME_ROOT = Path('/data/apps/tail-ai-hub/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent')
 PI_RESOLVE_CONFIG_VALUE = PI_RUNTIME_ROOT / 'dist/core/resolve-config-value.js'
 PI_MODEL_CONFIG = PI_RUNTIME_ROOT / 'dist/core/model-config.js'
 PI_PROVIDER_COMPOSER = PI_RUNTIME_ROOT / 'dist/core/provider-composer.js'
@@ -400,7 +400,7 @@ def _bind_pi(hub, provider_id):
 def _bind_pi_models(hub, models, provider_id):
     secret = uuid.uuid4().hex
     provider = cp.upsert_custom_provider(hub.db, 'Pi 测试账号', 'https://example.test/v1', secret,
-                                         'openai', 'direct', models, provider_id=provider_id)
+                                         'openai', 'oracle_sg', models, provider_id=provider_id)
     account = gb.bind_cli(hub.db, dict(engine='pi', provider_id=provider['id'], activate=True))
     return provider, secret, account, ea.home('pi', account, hub.home)
 
@@ -1110,7 +1110,7 @@ def test_local_gateway_normalize_save_and_env(hub, monkeypatch):
                 'http://127.0.0.1:18788', 'http://user:pass@127.0.0.1:11434',
                 'http://127.0.0.1:11434?x=1', 'http://127.0.0.1:11434#x',
                 'http://127.0.0.1:11434/api', 'http://127.0.0.1:11434/v1/extra',
-                'http://10.0.0.1:11434', 'http://127.0.0.1:11434\\v1'):  # privacy-audit: ignore
+                'http://10.0.0.1:11434', 'http://127.0.0.1:11434\\v1'):
         with pytest.raises(ValueError):
             gb.normalize_local_gateway_item(dict(url=url))
     with pytest.raises(ValueError):
@@ -1258,19 +1258,19 @@ def test_self_hosted_provider_auto_exit_resolves_direct(hub):
     assert not gb.is_self_hosted_provider_url('https://api.openai.com/v1')
     provider = dict(
         id='custom_selfhost', name='自建渠道', protocol='openai', source='custom',
-        base_url='https://api.example.com/v1', default_exit='direct',
+        base_url='https://api.example.com/v1', default_exit='oracle_sg',
         models=['m1'], default_model='m1',
     )
     detail = gb.resolve_exit_detail(hub.db, 'custom_selfhost', 'auto', provider=provider)
-    assert detail == {'exit_id': 'direct', 'reason': 'self_hosted_direct'}
+    assert detail == {'exit_id': 'oracle_sg', 'reason': 'self_hosted_direct'}
     # 原生引擎绑定自建渠道时同样走直连保护。
     bound = gb.resolve_exit_detail(hub.db, 'codex', 'auto', provider=provider)
-    assert bound == {'exit_id': 'direct', 'reason': 'self_hosted_direct'}
+    assert bound == {'exit_id': 'oracle_sg', 'reason': 'self_hosted_direct'}
     # 渠道显式配置了非直连默认出口时按配置生效。
-    forced = dict(provider, default_exit='proxy_a')
+    forced = dict(provider, default_exit='vmrack_us')
     assert gb.resolve_exit_detail(hub.db, 'custom_selfhost', 'auto', provider=forced) == {
-        'exit_id': 'proxy_a', 'reason': 'self_hosted_provider_exit'}
+        'exit_id': 'vmrack_us', 'reason': 'self_hosted_provider_exit'}
     # 普通外部渠道仍按原有默认直连 / 显式配置解析。
     external = dict(provider, base_url='https://api.example.com/v1', default_exit='')
-    assert gb.resolve_exit_detail(hub.db, 'custom_external', 'auto', provider=external)['exit_id'] == 'direct'
+    assert gb.resolve_exit_detail(hub.db, 'custom_external', 'auto', provider=external)['exit_id'] == 'oracle_sg'
 

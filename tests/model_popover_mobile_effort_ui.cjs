@@ -27,7 +27,7 @@ function findBrowser() {
     process.env.CHROMIUM_BIN,
     process.env.TAILAI_CHROMIUM,
     '/tmp/chromium',
-    '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
+    '/data/apps/tail-ai-hub/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/usr/bin/google-chrome',
@@ -120,21 +120,21 @@ function createFixture() {
       active: 'default',
       items: [
         { id: 'default', name: '默认账号' },
-        { id: 'example', name: 'example · Key' },
+        { id: 'npu365', name: 'NPU365 · Key' },  // privacy-audit: ignore
         // 固定出口账号：用于验证账号固定出口接管态的透明提示与防误切。
-        { id: 'fixed_l2', name: '固定 L2 · Key', fixed_exit_id: 'proxy_l2' },
+        { id: 'fixed_l2', name: '固定 L2 · Key', fixed_exit_id: 'vmrack_l2' },
       ],
     },
   };
 
   // 6 条物理出口线路夹具：覆盖智能分流、新加坡直连、美国 L3/L2、静态家宽与日本优化。
   const exits = [
-    { id: 'auto', name: '智能分流', short_name: '智能分流', description: '按模型自动分流：默认走甲骨文直出，仅 Claude 走家宽，OpenAI 官方 API 走 PROXY_LEGACY L2', probe: { ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 12 } },
-    { id: 'direct', name: '新加坡直连', short_name: '新加坡直连', mode: 'direct', probe: { ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 18 } },
-    { id: 'proxy_a', name: '美国 L3', short_name: '美国 L3', mode: 'socks5', probe: { ok: true, ip: '203.0.113.21', loc: 'US', latency_ms: 138 } },
-    { id: 'proxy_l2', name: '美国 L2', short_name: '美国 L2', mode: 'socks5', probe: { ok: true, ip: '203.0.113.22', loc: 'US', latency_ms: 152 } },
-    { id: 'nat_ai', name: '静态家宽', short_name: '静态家宽', mode: 'socks5', probe: { ok: true, ip: '203.0.113.23', loc: 'US', latency_ms: 166 } },
-    { id: 'jp_node', name: '日本优化', short_name: '日本优化', mode: 'socks5', probe: { ok: true, ip: '203.0.113.24', loc: 'JP', latency_ms: 64 } },
+    { id: 'auto', name: '智能分流', short_name: '智能分流', description: '按模型自动分流：默认走甲骨文直出，仅 Claude 走家宽，OpenAI 官方 API 走 VMRACK L2', probe: { ok: true, ip: '192.0.2.1', loc: 'SG', latency_ms: 12 } },
+    { id: 'oracle_sg', name: '新加坡直连', short_name: '新加坡直连', mode: 'direct', probe: { ok: true, ip: '192.0.2.1', loc: 'SG', latency_ms: 18 } },
+    { id: 'vmrack_us', name: '美国 L3', short_name: '美国 L3', mode: 'socks5', probe: { ok: true, ip: '104.28.21.31', loc: 'US', latency_ms: 138 } },
+    { id: 'vmrack_l2', name: '美国 L2', short_name: '美国 L2', mode: 'socks5', probe: { ok: true, ip: '104.28.21.32', loc: 'US', latency_ms: 152 } },
+    { id: 'nat_ai', name: '静态家宽', short_name: '静态家宽', mode: 'socks5', probe: { ok: true, ip: '104.28.21.33', loc: 'US', latency_ms: 166 } },
+    { id: 'jp_node', name: '日本优化', short_name: '日本优化', mode: 'socks5', probe: { ok: true, ip: '104.28.21.34', loc: 'JP', latency_ms: 64 } },
   ];
 
   const uiPrefs = {
@@ -246,7 +246,7 @@ async function run() {
       if (req.method === 'GET') return json({ ok: true, sessions: [] });
       if (req.method === 'POST') return json({
         ok: true,
-        session: { session_id: 'pty-mobile-verify', title: '原生终端', cwd: '/workspace/demo', exit_id: 'direct', alive: true },
+        session: { session_id: 'pty-mobile-verify', title: '原生终端', cwd: '/workspace/demo', exit_id: 'oracle_sg', alive: true },
       });
     }
     if (url.pathname.startsWith('/api/')) return json({ ok: true });
@@ -501,7 +501,7 @@ async function run() {
         // ==================== 手机专项：顶栏精简 / 多出口抽屉 / 双入口 / 固定接管 / 终端防裁切 ====================
         if (mobileSuite) {
           const mobileLabel = `[${label}] 手机专项`;
-          const expectedExitIds = ['auto', 'direct', 'proxy_a', 'proxy_l2', 'nat_ai', 'jp_node'];
+          const expectedExitIds = ['auto', 'oracle_sg', 'vmrack_us', 'vmrack_l2', 'nat_ai', 'jp_node'];
 
           // 既有流程结束时可能仍停留在极端展开的选模浮层，先关闭恢复默认空/非运行态。
           if (await evaluate("!document.querySelector('#modelPopover').hidden")) {
@@ -702,7 +702,7 @@ async function run() {
             await evaluate("document.querySelector('#modelPopover [data-account-picker-toggle=\"model-account\"]')?.click()");
             await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); return !!p.querySelector('.cli-account-choices') && !!p.querySelector('[data-model-account=\"fixed_l2\"]'); })()"), '展开固定出口账号列表');
             await evaluate("document.querySelector('#modelPopover [data-model-account=\"fixed_l2\"]').click()");
-            await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); const sec = p.querySelector('.mp-egress-section'); if (!sec) return false; const active = sec.querySelector('.mp-egress-pill.is-active'); return !!active && active.dataset.mpEgressId === 'proxy_l2' && !!sec.querySelector('.mp-egress-lock-note'); })()"), '切换到固定出口账号并呈现接管说明');
+            await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); const sec = p.querySelector('.mp-egress-section'); if (!sec) return false; const active = sec.querySelector('.mp-egress-pill.is-active'); return !!active && active.dataset.mpEgressId === 'vmrack_l2' && !!sec.querySelector('.mp-egress-lock-note'); })()"), '切换到固定出口账号并呈现接管说明');
             const fixedModelState = await evaluate(`(() => {
               const pop = document.querySelector('#modelPopover');
               const section = pop.querySelector('.mp-egress-section');
@@ -717,15 +717,15 @@ async function run() {
                 noteText: note ? note.textContent.trim() : '',
               };
             })()`);
-            assert.deepEqual(fixedModelState.active, ['proxy_l2'], `${mobileLabel} 模型抽屉应高亮实际生效线路 proxy_l2`);
-            assert.deepEqual(fixedModelState.pressed, ['proxy_l2'], `${mobileLabel} 模型抽屉 aria-pressed 应停在 proxy_l2`);
+            assert.deepEqual(fixedModelState.active, ['vmrack_l2'], `${mobileLabel} 模型抽屉应高亮实际生效线路 vmrack_l2`);
+            assert.deepEqual(fixedModelState.pressed, ['vmrack_l2'], `${mobileLabel} 模型抽屉 aria-pressed 应停在 vmrack_l2`);
             assert.equal(fixedModelState.noteExists, true, `${mobileLabel} 模型抽屉缺少 .mp-egress-lock-note 接管说明`);
             assert.equal(fixedModelState.noteVisible, true, `${mobileLabel} 模型抽屉接管说明不可见`);
             assert.match(fixedModelState.noteText, /接管/, `${mobileLabel} 模型抽屉接管说明缺少接管文案：${fixedModelState.noteText}`);
             assert.match(fixedModelState.noteText, /固定出口/, `${mobileLabel} 模型抽屉接管说明未标明账号固定出口：${fixedModelState.noteText}`);
             const fixedModelClick = await evaluate(`(() => {
               const pop = document.querySelector('#modelPopover');
-              const btn = pop.querySelector('.mp-egress-pill[data-mp-egress-id="direct"]');
+              const btn = pop.querySelector('.mp-egress-pill[data-mp-egress-id="oracle_sg"]');
               if (!btn) return { missing: true };
               btn.click();
               const toast = document.querySelector('#uxToast');
@@ -738,16 +738,16 @@ async function run() {
                 pressed: section ? [...section.querySelectorAll('.mp-egress-pill[aria-pressed="true"]')].map((item) => item.dataset.mpEgressId) : [],
               };
             })()`);
-            assert.equal(fixedModelClick.missing, false, `${mobileLabel} 模型抽屉缺少 direct 线路按钮`);
+            assert.equal(fixedModelClick.missing, false, `${mobileLabel} 模型抽屉缺少 oracle_sg 线路按钮`);
             assert.equal(fixedModelClick.toastHidden, false, `${mobileLabel} 点击未生效线路应弹出接管 toast`);
             assert.match(fixedModelClick.toastText, /接管/, `${mobileLabel} 接管 toast 缺少接管说明：${fixedModelClick.toastText}`);
             assert.ok(!fixedModelClick.toastText.includes('已切换'), `${mobileLabel} 接管态不得弹出误导性的「已切换」：${fixedModelClick.toastText}`);
-            assert.deepEqual(fixedModelClick.active, ['proxy_l2'], `${mobileLabel} 接管态点击其他线路后高亮仍须停在 proxy_l2`);
-            assert.deepEqual(fixedModelClick.pressed, ['proxy_l2'], `${mobileLabel} 接管态点击其他线路后 aria-pressed 仍须停在 proxy_l2`);
+            assert.deepEqual(fixedModelClick.active, ['vmrack_l2'], `${mobileLabel} 接管态点击其他线路后高亮仍须停在 vmrack_l2`);
+            assert.deepEqual(fixedModelClick.pressed, ['vmrack_l2'], `${mobileLabel} 接管态点击其他线路后 aria-pressed 仍须停在 vmrack_l2`);
             await evaluate("document.querySelector('#mobileTopModelBtn').click()");
             await until(() => evaluate("document.querySelector('#modelPopover').hidden"), '关闭固定接管模型抽屉');
 
-            // 独立出口抽屉：同样展示接管横幅、高亮 proxy_l2 并拦截误切换。
+            // 独立出口抽屉：同样展示接管横幅、高亮 vmrack_l2 并拦截误切换。
             await evaluate("document.querySelector('#topMoreBtn').click()");
             await until(() => evaluate("(() => { const o = document.querySelector('#sheetOverlay'); return !!o && !o.hidden && !!document.querySelector('#sheetBody .top-more-sheet'); })()"), '固定接管顶栏更多打开');
             await evaluate("document.querySelector('#sheetBody [data-more-proxy=\"topExitBtn\"]').click()");
@@ -771,11 +771,11 @@ async function run() {
             assert.match(fixedExitSheet.bannerText, /当前实际生效/, `${mobileLabel} 接管横幅缺少当前实际生效说明：${fixedExitSheet.bannerText}`);
             assert.match(fixedExitSheet.bannerText, /接管原因/, `${mobileLabel} 接管横幅缺少接管原因说明：${fixedExitSheet.bannerText}`);
             assert.match(fixedExitSheet.bannerText, /接管/, `${mobileLabel} 接管横幅缺少接管文案：${fixedExitSheet.bannerText}`);
-            assert.deepEqual(fixedExitSheet.selected, ['proxy_l2'], `${mobileLabel} 独立出口抽屉选中态应停在 proxy_l2`);
-            assert.deepEqual(fixedExitSheet.active, ['proxy_l2'], `${mobileLabel} 独立出口抽屉激活态应停在 proxy_l2`);
+            assert.deepEqual(fixedExitSheet.selected, ['vmrack_l2'], `${mobileLabel} 独立出口抽屉选中态应停在 vmrack_l2`);
+            assert.deepEqual(fixedExitSheet.active, ['vmrack_l2'], `${mobileLabel} 独立出口抽屉激活态应停在 vmrack_l2`);
             assert.ok(fixedExitSheet.lockedCount >= 1, `${mobileLabel} 独立出口抽屉应对未生效线路标记锁定`);
             const fixedExitClick = await evaluate(`(() => {
-              const btn = document.querySelector('#sheetBody [data-set-exit="direct"]');
+              const btn = document.querySelector('#sheetBody [data-set-exit="oracle_sg"]');
               if (!btn) return { missing: true };
               btn.click();
               const toast = document.querySelector('#uxToast');
@@ -787,11 +787,11 @@ async function run() {
                 selected: [...body.querySelectorAll('[data-set-exit].is-selected')].map((item) => item.getAttribute('data-set-exit')),
               };
             })()`);
-            assert.equal(fixedExitClick.missing, false, `${mobileLabel} 独立出口抽屉缺少 direct 线路按钮`);
+            assert.equal(fixedExitClick.missing, false, `${mobileLabel} 独立出口抽屉缺少 oracle_sg 线路按钮`);
             assert.equal(fixedExitClick.toastHidden, false, `${mobileLabel} 独立出口抽屉点击未生效线路应弹出接管 toast`);
             assert.match(fixedExitClick.toastText, /接管/, `${mobileLabel} 独立出口抽屉接管 toast 缺少接管说明：${fixedExitClick.toastText}`);
             assert.ok(!fixedExitClick.toastText.includes('已切换'), `${mobileLabel} 独立出口抽屉接管态不得弹出误导性的「已切换」：${fixedExitClick.toastText}`);
-            assert.deepEqual(fixedExitClick.selected, ['proxy_l2'], `${mobileLabel} 独立出口抽屉接管态点击其他线路后选中态仍须停在 proxy_l2`);
+            assert.deepEqual(fixedExitClick.selected, ['vmrack_l2'], `${mobileLabel} 独立出口抽屉接管态点击其他线路后选中态仍须停在 vmrack_l2`);
             await evaluate("document.querySelector('#sheetCloseBtn').click()");
             await until(() => evaluate("document.querySelector('#sheetOverlay').hidden"), '关闭固定接管出口抽屉');
           }
@@ -827,6 +827,367 @@ async function run() {
         assert.equal(pageErrors.length, 0, `[${label}] CDP 异常：${pageErrors.join('; ')}`);
         assert.equal(errs.length, 0, `[${label}] 页面未捕获异常：${errs.join('; ')}`);
         console.log(`PASS [${label}] 列表可视高度=${metrics.listHeight}px 极端高度=${extreme.listH}px`);
+      } finally {
+        if (sessionId) sessionListeners.delete(sessionId);
+        await dev('Target.closeTarget', { targetId }).catch(() => {});
+        await dev('Target.disposeBrowserContext', { browserContextId }).catch(() => {});
+      }
+    }
+
+    // ==================== 空白首屏几何居中与打开浮层零跳动：四端六视口 ====================
+    const geometryViewports = [
+      [1646, 835, 'light'],
+      [1440, 900, 'light'],
+      [1920, 1080, 'light'],
+      [1440, 731, 'light'],
+      [1024, 768, 'light'],
+      [768, 1024, 'light'],
+      [390, 844, 'light'],
+    ];
+    for (const [width, height, theme] of geometryViewports) {
+      scenario = 'blank';
+      stateRef = createFixture();
+      const label = `${width}×${height} 空白首屏居中`;
+      const touch = width <= 860;
+      const { browserContextId } = await dev('Target.createBrowserContext');
+      const { targetId } = await dev('Target.createTarget', { url: 'about:blank', browserContextId });
+      let sessionId = null;
+      try {
+        ({ sessionId } = await dev('Target.attachToTarget', { targetId, flatten: true }));
+        const session = (method, params) => dev(method, params, sessionId);
+        await session('Runtime.enable');
+        await session('Page.enable');
+        await session('Page.addScriptToEvaluateOnNewDocument', {
+          source: `window.__uncaughtErrors=[];window.addEventListener('error',e=>window.__uncaughtErrors.push(e.message||String(e)));window.addEventListener('unhandledrejection',e=>window.__uncaughtErrors.push(String(e.reason||e)));`,
+        });
+        const evaluate = async (expression) => {
+          const result = await session('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+          if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+          return result.result.value;
+        };
+        await session('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: touch ? 2 : 1, mobile: touch });
+        await session('Emulation.setTouchEmulationEnabled', { enabled: touch, maxTouchPoints: touch ? 5 : 1 });
+        await session('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
+        await session('Page.navigate', { url: origin + '/fixture-storage' });
+        await until(() => evaluate("location.pathname === '/fixture-storage' && document.readyState === 'complete'"), '居中预置页');
+        await evaluate(`localStorage.setItem('tailai_theme', ${JSON.stringify(theme)})`);
+        await session('Page.navigate', { url: origin + '/' });
+        await until(() => evaluate("(document.querySelector('#workspaceName')?.textContent || '').includes('默认远程 Agent') && document.querySelector('#mainStage')?.classList.contains('is-empty')"), label + ' 空白首屏就绪');
+        await new Promise((resolve) => setTimeout(resolve, 220));
+
+        const collectGeometry = () => evaluate(`(() => {
+          const main = document.querySelector('#mainStage').getBoundingClientRect();
+          const hero = document.querySelector('.hero-title').getBoundingClientRect();
+          const island = document.querySelector('.composer-island').getBoundingClientRect();
+          const pop = document.querySelector('#modelPopover').getBoundingClientRect();
+          const cy = (hero.top + island.bottom) / 2;
+          const cx = (Math.min(hero.left, island.left) + Math.max(hero.right, island.right)) / 2;
+          return {
+            dx: cx - (main.left + main.width / 2),
+            dy: cy - (main.top + main.height / 2),
+            island: { left: island.left, top: island.top, right: island.right, bottom: island.bottom },
+            pop: { top: pop.top, bottom: pop.bottom, left: pop.left, right: pop.right },
+          };
+        })()`);
+
+        const before = await collectGeometry();
+        assert.ok(Math.abs(before.dx) <= 4, `[${label}] 水平中心偏差应 <=4px，实际 ${before.dx.toFixed(2)}px`);
+        assert.ok(Math.abs(before.dy) <= 12, `[${label}] 垂直中心偏差应 <=12px，实际 ${before.dy.toFixed(2)}px`);
+
+        const sheetLayout = width <= 640 || (width <= 860 && height > width);
+        await evaluate("document.querySelector('#modelChipBtn').click()");
+        await until(() => evaluate("!document.querySelector('#modelPopover').hidden"), label + ' 选模浮层打开');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const opened = await collectGeometry();
+        if (sheetLayout) {
+          assert.ok(Math.abs(opened.island.top - before.island.top) <= 1 && Math.abs(opened.island.left - before.island.left) <= 1,
+            `[${label}] 底部抽屉态打开浮层后 .composer-island 发生跳动：before=${JSON.stringify(before.island)}, after=${JSON.stringify(opened.island)}`);
+          assert.ok(Math.abs(opened.island.bottom - before.island.bottom) <= 1,
+            `[${label}] 底部抽屉态打开浮层后 .composer-island 底边发生跳动：before=${before.island.bottom}, after=${opened.island.bottom}`);
+        } else {
+          assert.ok(Math.abs(opened.island.left - before.island.left) <= 1,
+            `[${label}] 桌面/横屏打开浮层后 .composer-island 水平方向发生跳动：before=${before.island.left}, after=${opened.island.left}`);
+          assert.ok(opened.island.top >= before.island.top - 1 && opened.island.bottom >= before.island.bottom - 1,
+            `[${label}] 桌面/横屏打开浮层后 .composer-island 只允许平滑下移让位：before=${JSON.stringify(before.island)}, after=${JSON.stringify(opened.island)}`);
+          assert.ok(opened.pop.bottom <= opened.island.top - 4 && opened.pop.bottom >= opened.island.top - 20,
+            `[${label}] 浮层应完整悬于下移后输入岛正上方 8px：popBottom=${opened.pop.bottom}, islandTop=${opened.island.top}`);
+        }
+
+        await evaluate("document.querySelector('#modelChipBtn').click()");
+        await until(() => evaluate("document.querySelector('#modelPopover').hidden"), label + ' 选模浮层关闭');
+        if (!sheetLayout) {
+          await until(() => evaluate(`Math.abs(document.querySelector('.composer-island').getBoundingClientRect().top - ${before.island.top}) <= 2`), label + ' 关闭后输入岛平滑回中', 2500);
+        }
+        const errs = await evaluate('window.__uncaughtErrors || []');
+        assert.deepEqual(errs, [], `[${label}] 页面未捕获异常：${errs.join('; ')}`);
+        console.log(`PASS [${label}] 水平偏差=${before.dx.toFixed(2)}px 垂直偏差=${before.dy.toFixed(2)}px 打开零遮挡`);
+      } finally {
+        if (sessionId) sessionListeners.delete(sessionId);
+        await dev('Target.closeTarget', { targetId }).catch(() => {});
+        await dev('Target.disposeBrowserContext', { browserContextId }).catch(() => {});
+      }
+    }
+
+    // ==================== 桌面/宽屏高分屏缩放矮视口：空白首屏选模浮层必须与在用会话一致朝上展开 ====================
+    // 覆盖 1440x900、1646x835（2880x1462@175%）、1440x731 矮宽屏与 1024x768 平板横屏，验证单栏紧凑卡片贴触发胶囊上方展开。
+    const topFixViewports = [
+      [1440, 900, 'light'],
+      [1646, 835, 'light'],
+      [1440, 731, 'light'],
+      [1024, 768, 'light'],
+    ];
+    for (const [width, height, theme] of topFixViewports) {
+      scenario = 'blank';
+      stateRef = createFixture();
+      // 主审子做 + Codex 末位模型，确保选中模型行位于列表底部且需要列表自身滚动定位。
+      stateRef.uiPrefs.last_engine = 'codex';
+      stateRef.uiPrefs.last_model = 'gpt-codex-9';
+      stateRef.uiPrefs.last_effort = 'high';
+      stateRef.uiPrefs.last_permission_mode = 'delegate';
+      stateRef.uiPrefs.default_subagent = 'codex';
+      stateRef.uiPrefs.default_subagent_model = 'gpt-6.2-astra';
+      stateRef.uiPrefs.default_subagent_effort = 'high';
+      stateRef.uiPrefs.engine_models.codex = { model: 'gpt-codex-9', effort: 'high' };
+      const label = `${width}×${height} ${theme} blank-delegate`;
+      const { browserContextId } = await dev('Target.createBrowserContext');
+      const { targetId } = await dev('Target.createTarget', { url: 'about:blank', browserContextId });
+      const pageErrors = [];
+      let sessionId = null;
+      try {
+        ({ sessionId } = await dev('Target.attachToTarget', { targetId, flatten: true }));
+        sessionListeners.set(sessionId, (evt) => {
+          if (evt.method === 'Runtime.exceptionThrown') {
+            pageErrors.push(evt.params?.exceptionDetails?.exception?.description || evt.params?.exceptionDetails?.text || 'RuntimeException');
+          }
+        });
+        const session = (method, params) => dev(method, params, sessionId);
+        await session('Runtime.enable');
+        await session('Page.enable');
+        await session('Page.addScriptToEvaluateOnNewDocument', {
+          source: `window.__uncaughtErrors=[];window.addEventListener('error',e=>window.__uncaughtErrors.push(e.message||String(e)));window.addEventListener('unhandledrejection',e=>window.__uncaughtErrors.push(String(e.reason||e)));`,
+        });
+        const evaluate = async (expression) => {
+          const result = await session('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+          if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+          return result.result.value;
+        };
+        await session('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+        await session('Emulation.setTouchEmulationEnabled', { enabled: false });
+        await session('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
+
+        await session('Page.navigate', { url: origin + '/fixture-storage' });
+        await until(() => evaluate("location.pathname === '/fixture-storage' && document.readyState === 'complete'"), '预置页');
+        await evaluate(`localStorage.setItem('tailai_theme', ${JSON.stringify(theme)})`);
+        await session('Page.navigate', { url: origin + '/' });
+        await until(() => evaluate("(document.querySelector('#workspaceName')?.textContent || '').includes('默认远程 Agent') && document.documentElement.dataset.theme === " + JSON.stringify(theme)), '工作台就绪');
+        await until(() => evaluate("document.querySelector('#mainStage').classList.contains('is-empty')"), '空白首屏就绪');
+
+        // 等待空首屏让位过渡（200ms 平移 + 150ms 渐隐）稳定到目标状态，避免采集到动画中间帧。
+        const waitStageState = async (initialTop, open, labelText) => {
+          await until(() => evaluate(`(() => {
+            const st = document.querySelector('#mainStage');
+            const shift = parseFloat(st.style.getPropertyValue('--empty-popover-shift')) || 0;
+            const top = document.querySelector('.composer-island').getBoundingClientRect().top;
+            const opacity = getComputedStyle(document.querySelector('#emptyHero')).opacity;
+            if (${open}) return st.classList.contains('is-empty-popover-open') && Math.abs(top - (${initialTop} + shift)) <= 2 && opacity === '0';
+            return !st.classList.contains('is-empty-popover-open') && Math.abs(top - ${initialTop}) <= 2 && opacity === '1';
+          })()`), labelText, 2500);
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        };
+        const initialIslandTop = await evaluate("document.querySelector('.composer-island').getBoundingClientRect().top");
+
+        const collectMetrics = (withList) => evaluate(`(() => {
+          const pop = document.querySelector('#modelPopover');
+          const island = document.querySelector('.composer-island');
+          const hero = document.querySelector('#emptyHero');
+          const list = pop.querySelector('.model-pop-list');
+          const row = pop.querySelector('.model-pop-list [aria-current="true"]');
+          const pr = pop.getBoundingClientRect(), ir = island.getBoundingClientRect(), hr = hero.getBoundingClientRect();
+          const lr = list ? list.getBoundingClientRect() : null, rr = row ? row.getBoundingClientRect() : null;
+          const footer = pop.querySelector('footer');
+          const fr = footer ? footer.getBoundingClientRect() : null;
+          const footerBtn = footer ? footer.querySelector('button') : null;
+          const fbr = footerBtn ? footerBtn.getBoundingClientRect() : null;
+          const footerHitEl = fbr ? document.elementFromPoint(fbr.left + fbr.width / 2, fbr.top + fbr.height / 2) : null;
+          const combo = document.querySelector('#modelModeCombo');
+          const cr = combo ? combo.getBoundingClientRect() : null;
+          const chipHit = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return Boolean(hit && !pop.contains(hit) && (hit === el || el.contains(hit) || hit.contains(el)));
+          };
+          const hitSel = (sel) => {
+            const el = pop.querySelector(sel);
+            if (!el) return { ok: false, missing: true };
+            const r = el.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            const inPop = r.width > 0 && r.height > 0 && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1 && r.left >= pr.left - 1 && r.right <= pr.right + 1;
+            return { ok: inPop && Boolean(hit && (hit === el || el.contains(hit) || el.parentElement?.contains(hit))), inPop };
+          };
+          const recent = pop.querySelector('.model-recent');
+          const roleSmall = pop.querySelector('.model-role-tabs small');
+          const filterInp = pop.querySelector('#modelFilterInp');
+          const stage = document.querySelector('#mainStage');
+          return {
+            empty: stage.classList.contains('is-empty'),
+            stageOpen: stage.classList.contains('is-empty-popover-open'),
+            shiftVar: stage.style.getPropertyValue('--empty-popover-shift'),
+            heroOpacity: getComputedStyle(hero).opacity,
+            dir: pop.getAttribute('data-placement-dir'),
+            responsive: pop.hasAttribute('data-responsive-placement'),
+            tightSpace: pop.hasAttribute('data-tight-space'),
+            mobileSheet: pop.classList.contains('is-mobile-sheet'),
+            popTop: pr.top, popBottom: pr.bottom, popLeft: pr.left, popRight: pr.right,
+            popWidth: pr.right - pr.left,
+            comboTop: cr ? cr.top : 0,
+            islandTop: ir.top,
+            islandBottom: ir.bottom, heroBottom: hr.bottom,
+            recentVisible: recent ? getComputedStyle(recent).display !== 'none' : true,
+            roleSmallVisible: roleSmall ? getComputedStyle(roleSmall).display !== 'none' : true,
+            filterHeight: filterInp ? filterInp.getBoundingClientRect().height : null,
+            modelChipHit: chipHit('#modelChipBtn'),
+            modeChipHit: chipHit('#modeChipBtn'),
+            scrollTop: pop.scrollTop,
+            bodyHeight: pop.querySelector('.model-mode-body')?.clientHeight || 0,
+            compactScroll: pop.classList.contains('is-compact-scroll'),
+            viewportW: window.innerWidth, viewportH: window.innerHeight,
+            listHeight: list ? list.clientHeight : 0,
+            rowVisible: Boolean(lr && rr && rr.top >= lr.top - 1 && rr.bottom <= lr.bottom + 1),
+            footerInPop: Boolean(fr && fr.top >= pr.top - 1 && fr.bottom <= pr.bottom + 1),
+            footerHit: Boolean(fbr && fbr.width > 0 && fbr.height > 0 && footerHitEl && (footerHitEl === footerBtn || footerBtn.contains(footerHitEl))),
+            modeHit: hitSel('.mode-segments button[aria-pressed="true"]'),
+            roleHit: hitSel('.model-role-tabs > button[aria-selected="true"]'),
+            tabsHit: hitSel('.model-tabs button[aria-pressed="true"]'),
+            accountHit: hitSel('.cli-account-bar'),
+            depthHit: hitSel('.model-depth-bar button[aria-pressed="true"]'),
+          };
+        })()`);
+
+        await evaluate("document.querySelector('#modelChipBtn').click()");
+        await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); return !p.hidden && p.dataset.popoverTab === 'main'; })()"), '主审子做选模浮层朝上展开');
+        await waitStageState(initialIslandTop, true, label + ' 输入岛下移让位到位');
+        const mainMetrics = await collectMetrics(true);
+        assert.equal(mainMetrics.empty, true, `[${label}] 应处于空白首屏`);
+        assert.equal(mainMetrics.stageOpen, true, `[${label}] 打开浮层后 #mainStage 必须添加 is-empty-popover-open`);
+        assert.equal(mainMetrics.heroOpacity, '0', `[${label}] 打开浮层后 #emptyHero 必须柔和渐隐为 opacity:0，绝不露出半截标题`);
+        assert.equal(mainMetrics.tightSpace, false, `[${label}] 不得再出现 data-tight-space 压扁标记`);
+        assert.equal(mainMetrics.dir, null, `[${label}] 空白首屏朝上展开不得标记 data-placement-dir`);
+        assert.equal(mainMetrics.responsive, false, `[${label}] 统一单栏卡片不应标记 data-responsive-placement`);
+        assert.equal(mainMetrics.mobileSheet, false, `[${label}] 桌面/横屏不得落入底部抽屉态`);
+        assert.ok(mainMetrics.popWidth <= 440, `[${label}] 浮层应保持紧凑单栏宽度：width=${mainMetrics.popWidth}`);
+        assert.equal(mainMetrics.recentVisible, true, `[${label}] 最近常用 .model-recent 不得被隐藏`);
+        assert.equal(mainMetrics.roleSmallVisible, true, `[${label}] .model-role-tabs small 摘要不得被隐藏`);
+        assert.ok(mainMetrics.filterHeight === null || mainMetrics.filterHeight >= 32, `[${label}] 搜索框必须保持原尺寸高度 >= 32px：height=${mainMetrics.filterHeight}`);
+        assert.ok(mainMetrics.popBottom <= mainMetrics.islandTop - 4, `[${label}] 浮层底边必须位于下移后输入岛上方且不得重叠：popBottom=${mainMetrics.popBottom}, islandTop=${mainMetrics.islandTop}`);
+        assert.ok(mainMetrics.popBottom >= mainMetrics.islandTop - 20, `[${label}] 浮层应紧贴下移后输入岛正上方 8px：popBottom=${mainMetrics.popBottom}, islandTop=${mainMetrics.islandTop}`);
+        assert.ok(mainMetrics.islandTop >= initialIslandTop - 1, `[${label}] 输入岛只允许向下让位：initial=${initialIslandTop}, current=${mainMetrics.islandTop}`);
+        assert.ok(mainMetrics.popTop >= -1, `[${label}] 浮层顶部超出视口：${mainMetrics.popTop}`);
+        assert.equal(mainMetrics.modelChipHit, true, `[${label}] #modelChipBtn 不得被浮层遮挡`);
+        assert.equal(mainMetrics.modeChipHit, true, `[${label}] #modeChipBtn 不得被浮层遮挡`);
+        assert.equal(mainMetrics.scrollTop, 0, `[${label}] 打开浮层后外层 scrollTop 必须为 0，实际 ${mainMetrics.scrollTop}`);
+        for (const [key, text] of [['modeHit', '执行模式分段'], ['roleHit', '主审/子代理角色页签'], ['tabsHit', '引擎标签栏'], ['accountHit', '账号状态条'], ['depthHit', '思考深度胶囊']]) {
+          assert.equal(mainMetrics[key].ok, true, `[${label}] 顶部${text}必须完整可见且可命中：${JSON.stringify(mainMetrics[key])}`);
+        }
+        assert.ok(mainMetrics.listHeight >= 140, `[${label}] 模型列表可视高度不足：${mainMetrics.listHeight}px`);
+        assert.equal(mainMetrics.rowVisible, true, `[${label}] 偏下选中模型行必须位于列表可视区内`);
+        assert.equal(mainMetrics.compactScroll, false, `[${label}] 默认打开态不应触发 is-compact-scroll 外层滚动`);
+        assert.equal(mainMetrics.footerInPop, true, `[${label}] 底栏必须完整位于浮层可视框内：${JSON.stringify({ popTop: mainMetrics.popTop, popBottom: mainMetrics.popBottom })}`);
+        assert.equal(mainMetrics.footerHit, true, `[${label}] 底栏按钮必须可直接点中且无遮挡`);
+
+        // 切换引擎后外层滚位仍为 0，顶部固定区持续可见且浮层保持下移后输入岛正上方朝上展开。
+        await evaluate("document.querySelector('#modelPopover [data-model-tab=\"agy\"]').click()");
+        await until(() => evaluate("document.querySelector('#modelPopover [data-model-tab=\"agy\"]')?.getAttribute('aria-pressed') === 'true'"), '切到 AGY 引擎');
+        await waitStageState(initialIslandTop, true, label + ' 切引擎后输入岛让位稳定');
+        const switchedMetrics = await collectMetrics(true);
+        assert.equal(switchedMetrics.stageOpen, true, `[${label}] 切引擎后仍保持 is-empty-popover-open`);
+        assert.equal(switchedMetrics.dir, null, `[${label}] 切引擎后仍应朝上展开`);
+        assert.ok(switchedMetrics.popBottom <= switchedMetrics.islandTop - 4, `[${label}] 切引擎后浮层底边应位于下移后输入岛上方：popBottom=${switchedMetrics.popBottom}, islandTop=${switchedMetrics.islandTop}`);
+        assert.ok(switchedMetrics.popBottom >= switchedMetrics.islandTop - 20, `[${label}] 切引擎后浮层应紧贴下移后输入岛正上方 8px`);
+        assert.ok(switchedMetrics.popWidth <= 440, `[${label}] 切引擎后浮层仍应保持紧凑单栏宽度`);
+        assert.equal(switchedMetrics.modelChipHit, true, `[${label}] 切引擎后 #modelChipBtn 不得被浮层遮挡`);
+        assert.equal(switchedMetrics.modeChipHit, true, `[${label}] 切引擎后 #modeChipBtn 不得被浮层遮挡`);
+        assert.equal(switchedMetrics.scrollTop, 0, `[${label}] 切换引擎后外层 scrollTop 必须为 0，实际 ${switchedMetrics.scrollTop}`);
+        for (const [key, text] of [['modeHit', '执行模式分段'], ['roleHit', '角色页签'], ['tabsHit', '引擎标签栏'], ['accountHit', '账号状态条'], ['depthHit', '思考深度胶囊']]) {
+          assert.equal(switchedMetrics[key].ok, true, `[${label}] 切引擎后顶部${text}必须可见可命中`);
+        }
+        assert.ok(switchedMetrics.listHeight >= 140, `[${label}] 切引擎后模型列表可视高度不足：${switchedMetrics.listHeight}px`);
+
+        // 关闭后完整清理定位属性、让位状态与 CSS 变量，输入岛平滑回中且欢迎标题恢复显示。
+        await evaluate("document.querySelector('#modelChipBtn').click()");
+        await until(() => evaluate("document.querySelector('#modelPopover').hidden"), '关闭选模浮层');
+        const cleaned = await evaluate(`(() => {
+          const p = document.querySelector('#modelPopover');
+          const st = document.querySelector('#mainStage');
+          return {
+            responsive: p.hasAttribute('data-responsive-placement'),
+            dir: p.hasAttribute('data-placement-dir'),
+            tightSpace: p.hasAttribute('data-tight-space'),
+            top: p.style.getPropertyValue('--model-top'),
+            bottom: p.style.getPropertyValue('--model-bottom'),
+            room: p.style.getPropertyValue('--model-room'),
+            stageOpen: st.classList.contains('is-empty-popover-open'),
+            shiftVar: st.style.getPropertyValue('--empty-popover-shift'),
+          };
+        })()`);
+        assert.deepEqual(cleaned, { responsive: false, dir: false, tightSpace: false, top: '', bottom: '', room: '', stageOpen: false, shiftVar: '' }, `[${label}] closeModelMenu 未完整清理定位属性与让位状态：${JSON.stringify(cleaned)}`);
+        await waitStageState(initialIslandTop, false, label + ' 关闭后输入岛回中');
+        const restored = await evaluate(`({
+          islandTop: document.querySelector('.composer-island').getBoundingClientRect().top,
+          heroOpacity: getComputedStyle(document.querySelector('#emptyHero')).opacity,
+        })`);
+        assert.ok(Math.abs(restored.islandTop - initialIslandTop) <= 2, `[${label}] 关闭后输入岛未恢复初始居中位置：initial=${initialIslandTop}, restored=${restored.islandTop}`);
+        assert.equal(restored.heroOpacity, '1', `[${label}] 关闭后欢迎标题应恢复 opacity:1，实际 ${restored.heroOpacity}`);
+
+        // 模式入口打开子代理页签同样下移让位并紧贴输入岛朝上展开、顶部固定区可见且外层不滚动。
+        await evaluate("document.querySelector('#modeChipBtn').click()");
+        await until(() => evaluate("(() => { const p = document.querySelector('#modelPopover'); return !p.hidden && p.dataset.popoverTab === 'subagent'; })()"), '模式入口打开子代理页签');
+        await waitStageState(initialIslandTop, true, label + ' 模式入口打开让位到位');
+        const modeMetrics = await collectMetrics(false);
+        assert.equal(modeMetrics.stageOpen, true, `[${label}] 模式入口打开后必须添加 is-empty-popover-open`);
+        assert.equal(modeMetrics.heroOpacity, '0', `[${label}] 模式入口打开后 #emptyHero 必须渐隐为 opacity:0`);
+        assert.equal(modeMetrics.tightSpace, false, `[${label}] 模式入口打开不得出现 data-tight-space 压扁标记`);
+        assert.equal(modeMetrics.dir, null, `[${label}] 模式入口打开应朝上展开`);
+        assert.equal(modeMetrics.mobileSheet, false, `[${label}] 模式入口打开不得落入底部抽屉态`);
+        assert.ok(modeMetrics.popBottom <= modeMetrics.islandTop - 4, `[${label}] 模式入口浮层底边应位于下移后输入岛上方：popBottom=${modeMetrics.popBottom}, islandTop=${modeMetrics.islandTop}`);
+        assert.ok(modeMetrics.popBottom >= modeMetrics.islandTop - 20, `[${label}] 模式入口浮层应紧贴下移后输入岛正上方 8px`);
+        assert.ok(modeMetrics.popWidth <= 440, `[${label}] 模式入口浮层应保持紧凑单栏宽度`);
+        assert.equal(modeMetrics.modelChipHit, true, `[${label}] 模式入口打开时 #modelChipBtn 不得被浮层遮挡`);
+        assert.equal(modeMetrics.modeChipHit, true, `[${label}] 模式入口打开时 #modeChipBtn 不得被浮层遮挡`);
+        assert.equal(modeMetrics.scrollTop, 0, `[${label}] 模式入口打开外层 scrollTop 必须为 0，实际 ${modeMetrics.scrollTop}`);
+        assert.ok(modeMetrics.bodyHeight >= 140, `[${label}] 子代理页签正文可视高度不足：${modeMetrics.bodyHeight}px`);
+        assert.equal(modeMetrics.footerInPop, true, `[${label}] 子代理页签底栏必须完整位于浮层内`);
+        assert.equal(modeMetrics.footerHit, true, `[${label}] 子代理页签底栏按钮必须可直接点中`);
+        for (const [key, text] of [['modeHit', '执行模式分段'], ['roleHit', '角色页签'], ['tabsHit', '引擎标签栏'], ['accountHit', '账号状态条']]) {
+          assert.equal(modeMetrics[key].ok, true, `[${label}] 模式入口顶部${text}必须可见可命中`);
+        }
+        // 从子代理页签切回主审对话页签：顶部思考深度胶囊同样可见且外层保持 0 滚动。
+        await evaluate("document.querySelector('#modelPopover [data-popover-tab=\"main\"]').click()");
+        await until(() => evaluate("document.querySelector('#modelPopover')?.dataset.popoverTab === 'main'"), '切回主审对话页签');
+        await waitStageState(initialIslandTop, true, label + ' 切回主审页签后让位稳定');
+        const modeMainMetrics = await collectMetrics(true);
+        assert.equal(modeMainMetrics.stageOpen, true, `[${label}] 模式入口切回主审后仍保持 is-empty-popover-open`);
+        assert.equal(modeMainMetrics.dir, null, `[${label}] 模式入口切回主审仍应朝上展开`);
+        assert.ok(modeMainMetrics.popBottom <= modeMainMetrics.islandTop - 4, `[${label}] 模式入口切回主审浮层底边应位于下移后输入岛上方：popBottom=${modeMainMetrics.popBottom}, islandTop=${modeMainMetrics.islandTop}`);
+        assert.ok(modeMainMetrics.popBottom >= modeMainMetrics.islandTop - 20, `[${label}] 模式入口切回主审浮层应紧贴下移后输入岛正上方 8px`);
+        assert.ok(modeMainMetrics.popWidth <= 440, `[${label}] 模式入口切回主审浮层仍应保持紧凑单栏宽度`);
+        assert.equal(modeMainMetrics.modelChipHit, true, `[${label}] 模式入口切回主审后 #modelChipBtn 不得被浮层遮挡`);
+        assert.equal(modeMainMetrics.modeChipHit, true, `[${label}] 模式入口切回主审后 #modeChipBtn 不得被浮层遮挡`);
+        assert.equal(modeMainMetrics.scrollTop, 0, `[${label}] 模式入口切回主审外层 scrollTop 必须为 0`);
+        assert.equal(modeMainMetrics.compactScroll, false, `[${label}] 模式入口切回主审不应触发 is-compact-scroll 外层滚动`);
+        assert.ok(modeMainMetrics.listHeight >= 140, `[${label}] 模式入口切回主审模型列表可视高度不足：${modeMainMetrics.listHeight}px`);
+        for (const [key, text] of [['modeHit', '执行模式分段'], ['roleHit', '角色页签'], ['tabsHit', '引擎标签栏'], ['accountHit', '账号状态条'], ['depthHit', '思考深度胶囊']]) {
+          assert.equal(modeMainMetrics[key].ok, true, `[${label}] 模式入口主审页签顶部${text}必须可见可命中`);
+        }
+        await evaluate("document.querySelector('#modelChipBtn').click()");
+        await until(() => evaluate("document.querySelector('#modelPopover').hidden"), '关闭主审页签');
+        await waitStageState(initialIslandTop, false, label + ' 模式入口关闭后回中');
+
+        const errs = await evaluate('window.__uncaughtErrors || []');
+        assert.equal(pageErrors.length, 0, `[${label}] CDP 异常：${pageErrors.join('; ')}`);
+        assert.equal(errs.length, 0, `[${label}] 页面未捕获异常：${errs.join('; ')}`);
+        console.log(`PASS [${label}] 空白首屏浮层悬于下移后输入岛正上方 scrollTop=${mainMetrics.scrollTop} 列表高度=${mainMetrics.listHeight}px 让位=${mainMetrics.shiftVar}`);
       } finally {
         if (sessionId) sessionListeners.delete(sessionId);
         await dev('Target.closeTarget', { targetId }).catch(() => {});

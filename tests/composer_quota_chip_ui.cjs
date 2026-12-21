@@ -33,7 +33,7 @@ function harness(state = {}, options = {}) {
     nodes.set(id, el);
     return el;
   }
-  for (const id of ['quotaChipBtn', 'quotaPopover', 'quotaChipText', 'quotaChipReset', 'quotaRingArc']) node(id).hidden = false;
+  for (const id of ['quotaChipBtn', 'quotaPopover', 'quotaChipText', 'quotaChipReset', 'quotaBatteryFill']) node(id).hidden = false;
   const document = {
     readyState: 'complete', hidden: false, body: node('body'), events: {},
     getElementById: node,
@@ -64,7 +64,7 @@ async function run() {
   assert.match(html, /data-pc-eng="agy">Antigravity<\/button>/);
   assert.match(html, /data-pty-login="agy">登 Antigravity<\/button>/);
   assert.match(html, /id="modelChipLabel">Antigravity<\/span>/);
-  assert.match(html, /id="quotaChipBtn"[\s\S]*?id="quotaRingArc"/);
+  assert.match(html, /id="quotaChipBtn"[\s\S]*?class="quota-battery"[\s\S]*?id="quotaBatteryFill"/);
   assert.match(html, /id="quotaPopover" role="dialog"[^>]*hidden/);
   assert.match(build, /'89_composer_enhancements', '89_composer_quota', '89_extensions_hub'/);
   assert.doesNotMatch(css.slice(css.indexOf('/* 输入框配额胶囊')), /backdrop-filter|transition\s*:\s*all/);
@@ -90,7 +90,7 @@ async function run() {
     h.api.render();
     assert.equal(h.nodes.get('quotaChipBtn').hidden, false, engine);
     assert.equal(h.api.current.engine, engine);
-    assert.match(h.nodes.get('quotaChipText').textContent, /^余78%$/);
+    assert.match(h.nodes.get('quotaChipText').textContent, /^78%$/);
     assert.equal(h.nodes.get('quotaChipReset').textContent, '');
     assert.match(h.nodes.get('quotaChipBtn').title, /5 小时窗口/);
     assert.match(h.nodes.get('quotaChipBtn').title, /2h ?15m/);
@@ -166,14 +166,17 @@ async function run() {
   const creditEngine = harness({ selectedEngine: 'future_credits', engineMeta: { future_credits: { composer_quota_supported: true, quota_display_mode: 'credits' } },
     usageCache: { quotas: [{ engine: 'future_credits', credits_total: 750, credits_capacity: 1000 }] } });
   assert.equal(creditEngine.api.current.windows[0].kind, 'credits');
-  assert.equal(creditEngine.nodes.get('quotaChipText').textContent, '余75%');
+  assert.equal(creditEngine.nodes.get('quotaChipText').textContent, '75%');
   assert.match(creditEngine.api.popoverHtml(creditEngine.api.current), /750 积分/);
   console.log('通过：engineMeta / bootstrap / engine 对象能力优先级 / 新引擎积分与模型组');
 
-  // 正常态只保留整数余量短胶囊（如「余78%」），周期前缀与重置倒计时留在 title / popover。
+  // 正常态只保留精简整数百分比短胶囊（如「78%」），周期前缀与重置倒计时留在 title / popover。
   const desktop = harness({ selectedEngine: 'codex', selectedModel: 'gpt-5', usageCache: { quotas } }, { mobile: false, innerWidth: 1440 });
   desktop.api.render();
-  assert.equal(desktop.nodes.get('quotaChipText').textContent, '余78%');
+  assert.equal(desktop.nodes.get('quotaChipText').textContent, '78%');
+  // 新增电池电芯：78% 余量对应电芯宽度大于 8，并在胶囊上标记 data-battery-pct。
+  assert.ok(Number(desktop.nodes.get('quotaBatteryFill').width) > 8, `78% 电芯宽度应大于 8：${desktop.nodes.get('quotaBatteryFill').width}`);
+  assert.equal(desktop.nodes.get('quotaChipBtn')['data-battery-pct'], '78');
   assert.equal(desktop.nodes.get('quotaChipReset').textContent, '');
   const chipCases = [
     ['Gemini 3 Pro · 5 小时窗口', '5h'], ['Gemini 3 Pro · 5h', '5h'],
@@ -185,17 +188,23 @@ async function run() {
     const copy = desktop.api.chipCopy({ ...desktop.api.current, primary: { label, window, used_pct: 24, remaining_pct: 76, reset_at_iso: new Date(hours(2.25)).toISOString() } });
     assert.equal(copy.period, '', label);
     assert.equal(copy.reset, '', label);
-    assert.equal(copy.text, '余76%', label);
+    assert.equal(copy.text, '76%', label);
     assert.doesNotMatch(copy.text, /Gemini|Claude|GPT|5\s*小时|7\s*天|5h|2h15m/, label);
     assert.match(copy.title, /Gemini 3 Pro/, `${label} 的完整信息应留在 title`);
     assert.match(copy.title, /2h ?15m|重置/, `${label} 的倒计时应留在 title`);
   }
-  assert.equal(desktop.api.chipText(desktop.api.chipCopy(desktop.api.current)), '余78%');
+  assert.equal(desktop.api.chipText(desktop.api.chipCopy(desktop.api.current)), '78%');
   desktop.api.open();
   const desktopPopover = desktop.nodes.get('quotaPopover').innerHTML;
   assert.ok(desktopPopover.includes('5 小时窗口') && desktopPopover.includes('7 天周限额'));
   assert.match(desktopPopover, /2h ?15m/);
-  console.log('通过：胶囊整数余量短文案 / 无周期前缀与重置尾巴 / 完整 title 与 popover');
+  // 0% 余量时电芯收起为 0，data-battery-pct 标记为 0。
+  const zeroPct = harness({ selectedEngine: 'codex', usageCache: { quotas: [{ engine: 'codex', windows: [win('5 小时窗口', '5h', 100, 2)] }] } });
+  zeroPct.api.render();
+  assert.equal(zeroPct.nodes.get('quotaChipText').textContent, '0%');
+  assert.equal(zeroPct.nodes.get('quotaBatteryFill').width, '0');
+  assert.equal(zeroPct.nodes.get('quotaChipBtn')['data-battery-pct'], '0');
+  console.log('通过：胶囊精简百分比短文案 / 电池电芯宽度 / 无周期前缀与重置尾巴 / 完整 title 与 popover');
 
   // 浮层定位：手机居中，桌面与平板夹紧，所有视口保留至少 12px 安全边距。
   for (const vw of [320, 390, 640, 641, 768, 1440]) {
@@ -250,7 +259,7 @@ async function run() {
   assert.equal(a.api.current.account, 'second');
   assert.equal(a.api.current.windows.length, 1);
   assert.match(a.api.current.windows[0].label, /Gemini/);
-  assert.match(a.api.chipCopy(a.api.current).text, /余50%/);
+  assert.match(a.api.chipCopy(a.api.current).text, /^50%$/);
   a.api.open();
   assert.match(a.nodes.get('quotaPopover').innerHTML, /Antigravity/);
   assert.match(a.nodes.get('quotaPopover').innerHTML, /副号/);
@@ -266,6 +275,9 @@ async function run() {
   a.sandbox.state.usageCache.quotas = [];
   a.api.render();
   assert.equal(a.api.chipCopy(a.api.current).text, '查配额');
+  // 空态查配额时电芯宽度归零且不携带有效电量标记。
+  assert.equal(a.nodes.get('quotaBatteryFill').width, '0');
+  assert.equal(a.nodes.get('quotaChipBtn')['data-battery-pct'], '');
   a.api.open();
   assert.match(a.nodes.get('quotaPopover').innerHTML, /查询配额/);
   console.log('通过：Antigravity 模型组 / 多账号匹配 / 无快照探测引导');
@@ -282,7 +294,7 @@ async function run() {
   w.sandbox.state.usageCache.quotas = [intl];
   w.api.render();
   assert.equal(w.api.current.windows[0].kind, 'free_quota');
-  assert.match(w.api.chipCopy(w.api.current).text, /余15%/);
+  assert.match(w.api.chipCopy(w.api.current).text, /^15%$/);
   assert.equal(w.api.chipCopy(w.api.current).tone, 'is-warn');
   console.log('通过：WorkBuddy 积分 + 到期 / free_quota 周期重置');
 
@@ -400,7 +412,7 @@ async function run() {
   empty.sandbox.state.usageCache.quotas = [];
   await empty.api.ensureSummary();
   assert.equal(empty.sandbox.state.usageCache.quotas.length, 1);
-  assert.match(empty.nodes.get('quotaChipText').textContent, /余90%/);
+  assert.match(empty.nodes.get('quotaChipText').textContent, /^90%$/);
   const fail = harness({ selectedEngine: 'agy', usageCache: { quotas: [] } });
   fail.sandbox.fetch = async () => { throw new Error('offline'); };
   await fail.api.ensureSummary();
@@ -418,7 +430,7 @@ async function run() {
       await cdp.setViewport(viewport);
       await until(() => cdp.evaluate('innerWidth'), `切换到 ${viewport.name}`);
       await cdp.evaluate(`CrewDeckComposerQuota.render();CrewDeckComposerQuota.open()`);
-      const metrics = await cdp.evaluate(`(()=>{const c=document.getElementById('quotaChipBtn'),p=document.getElementById('quotaPopover'),pills=document.querySelector('.composer-pills'),s=document.getElementById('sendBtn'),cr=c.getBoundingClientRect(),pr=p.getBoundingClientRect(),sr=s.getBoundingClientRect(),pl=pills.getBoundingClientRect(),w=c.querySelector('.quota-chip-win');const visibleLeft=Math.max(cr.left,pl.left),visibleRight=Math.min(cr.right,pl.right),visibleTop=Math.max(cr.top,pl.top),visibleBottom=Math.min(cr.bottom,pl.bottom);const visible=visibleRight>visibleLeft&&visibleBottom>visibleTop;const hitId=el=>el?.closest('button')?.id||el?.id||null;const sendHit=document.elementFromPoint(sr.left+sr.width/2,sr.top+sr.height/2);const quotaHit=visible?document.elementFromPoint((visibleLeft+visibleRight)/2,(visibleTop+visibleBottom)/2):null;return {text:c.innerText.replace(/\\s+/g,' ').trim(),rawText:c.textContent.replace(/\\s+/g,' ').trim(),periodDisplay:w?getComputedStyle(w).display:'missing',scrollWidth:document.documentElement.scrollWidth,innerWidth:innerWidth,chipWidth:cr.width,chipRight:cr.right,sendLeft:sr.left,sendRight:sr.right,chipHeight:cr.height,popLeft:pr.left,popRight:pr.right,popTop:pr.top,popWidth:pr.width,pointer:getComputedStyle(p).pointerEvents,pillsOverflowX:getComputedStyle(pills).overflowX,pillsOverflowY:getComputedStyle(pills).overflowY,pillsFlex:getComputedStyle(pills).flex,pillsMinWidth:getComputedStyle(pills).minWidth,pillsLeft:pl.left,pillsRight:pl.right,pillsClientWidth:pills.clientWidth,pillsScrollWidth:pills.scrollWidth,sendCenterHit:hitId(sendHit),quotaVisible:visible,quotaVisibleLeft:visibleLeft,quotaVisibleRight:visibleRight,quotaVisibleWidth:Math.max(0,visibleRight-visibleLeft),quotaCenterHit:hitId(quotaHit)};})()`);
+      const metrics = await cdp.evaluate(`(()=>{const c=document.getElementById('quotaChipBtn'),p=document.getElementById('quotaPopover'),pills=document.querySelector('.composer-pills'),s=document.getElementById('sendBtn'),cr=c.getBoundingClientRect(),pr=p.getBoundingClientRect(),sr=s.getBoundingClientRect(),pl=pills.getBoundingClientRect(),w=c.querySelector('.quota-chip-win');const visibleLeft=Math.max(cr.left,pl.left),visibleRight=Math.min(cr.right,pl.right),visibleTop=Math.max(cr.top,pl.top),visibleBottom=Math.min(cr.bottom,pl.bottom);const visible=visibleRight>visibleLeft&&visibleBottom>visibleTop;const hitId=el=>el?.closest('button')?.id||el?.id||null;const sendHit=document.elementFromPoint(sr.left+sr.width/2,sr.top+sr.height/2);const quotaHit=visible?document.elementFromPoint((visibleLeft+visibleRight)/2,(visibleTop+visibleBottom)/2):null;return {text:c.innerText.replace(/\\s+/g,' ').trim(),rawText:c.textContent.replace(/\\s+/g,' ').trim(),periodDisplay:w?getComputedStyle(w).display:'missing',scrollWidth:document.documentElement.scrollWidth,innerWidth:innerWidth,chipWidth:cr.width,chipRight:cr.right,sendLeft:sr.left,sendRight:sr.right,chipHeight:cr.height,popLeft:pr.left,popRight:pr.right,popTop:pr.top,popWidth:pr.width,pointer:getComputedStyle(p).pointerEvents,pillsOverflowX:getComputedStyle(pills).overflowX,pillsOverflowY:getComputedStyle(pills).overflowY,pillsFlex:getComputedStyle(pills).flex,pillsMinWidth:getComputedStyle(pills).minWidth,pillsLeft:pl.left,pillsRight:pl.right,pillsClientWidth:pills.clientWidth,pillsScrollWidth:pills.scrollWidth,sendCenterHit:hitId(sendHit),quotaVisible:visible,quotaVisibleLeft:visibleLeft,quotaVisibleRight:visibleRight,quotaVisibleWidth:Math.max(0,visibleRight-visibleLeft),quotaCenterHit:hitId(quotaHit),batteryW:document.getElementById('quotaBatteryFill')?.getAttribute('width')||'',batteryPct:c.getAttribute('data-battery-pct')||''};})()`);
       assert.deepEqual(await readHorizontalOverflow(cdp.evaluate), { scrollWidth: metrics.scrollWidth, innerWidth: metrics.innerWidth });
       assert.ok(metrics.scrollWidth <= metrics.innerWidth + 1, JSON.stringify(metrics));
       assert.ok(metrics.popLeft >= 12 && metrics.popRight <= metrics.innerWidth - 12 && metrics.popTop >= 12, `${viewport.name} 浮层缺少安全边距: ${JSON.stringify(metrics)}`);
@@ -433,12 +445,15 @@ async function run() {
         assert.ok(Math.abs(metrics.popLeft - (metrics.innerWidth - metrics.popRight)) <= 1, `${viewport.name} 浮层未水平居中: ${JSON.stringify(metrics)}`);
       } else {
         assert.ok(metrics.chipHeight >= 34, JSON.stringify(metrics));
-        assert.ok(metrics.chipWidth >= 50 && metrics.chipWidth <= 135, `${viewport.name} 胶囊宽度不紧凑: ${JSON.stringify(metrics)}`);
+        assert.ok(metrics.chipWidth >= 36 && metrics.chipWidth <= 135, `${viewport.name} 胶囊宽度不紧凑: ${JSON.stringify(metrics)}`);
         assert.ok(metrics.chipRight <= metrics.sendLeft, `${viewport.name} 胶囊被发送按钮遮挡: ${JSON.stringify(metrics)}`);
       }
-      assert.equal(metrics.text, '余78%');
+      assert.equal(metrics.text, '78%');
       assert.doesNotMatch(metrics.text, /5h|5\s*小时|2h15m|Gemini|·/);
       assert.doesNotMatch(metrics.rawText, /Gemini|5\s*小时|5h\s*[·•]\s*5\s*小时/);
+      // 真实 DOM 上电芯宽度与胶囊百分比标记应随 78% 同步更新。
+      assert.ok(Number(metrics.batteryW) > 8, `${viewport.name} 78% 电芯宽度应大于 8: ${JSON.stringify(metrics)}`);
+      assert.equal(metrics.batteryPct, '78', `${viewport.name} 胶囊应标记 78% 电量`);
       assert.equal(metrics.pointer, 'auto');
       const detail = await cdp.evaluate(`document.getElementById('quotaPopover').innerHTML`);
       assert.ok(detail.includes('5 小时窗口') && detail.includes('7 天周限额'));

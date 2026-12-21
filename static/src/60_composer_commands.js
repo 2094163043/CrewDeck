@@ -1284,12 +1284,7 @@
         "Antigravity 1.5.20",
         "agents artifact btw changelog clear config context copy credits dictate diff effort exit feedback fork help hooks keybindings logout mcp model open permissions plugin projects rename resume rewind search skills statusline tasks thinking title usage"
     ],
-    "pi": ["Pi Coding Agent", "login logout settings model new resume"],
-    "openclaw": ["OpenClaw 嵌入式", "model config"],
-    "muse": [
-        "Muse 1.4.25-R9361.1",
-        "clear compact copy effort exit export feedback login logout model new permissions plan quit resume skills usage"
-    ]
+    "pi": ["Pi Coding Agent", "login logout settings model new resume"]
 };
   // 网页级斜杠命令（等待接力/提醒）：不发给上游 CLI，由 submitComposer 本地分发打开面板。
   const wrWebCommands = [
@@ -1814,7 +1809,7 @@
       ['review', '审查当前工作区的代码变更。'],
       ['compact', '立即压缩当前会话（总结历史内容以释放上下文窗口）。', 'native_compact']
     ],
-    pi: [], deepseek: [], muse: [], openclaw: []
+    pi: [], deepseek: []
   };
   const slashCache=new Map(), slashRequests=new Map();
   const slashKey=()=>JSON.stringify([state.selectedEngine,state.workspaceDir]);
@@ -2058,7 +2053,7 @@
     event.preventDefault(); event.stopPropagation?.();
     if(event.key==='Escape') hideSlashMenu();
     else if(event.key==='Tab' || event.key==='Enter') acceptSlash(slashItems[slashIndex][0],event.key==='Enter');
-    else {slashIndex=(slashIndex+slashItems.length+(event.key==='ArrowDown'?1:-1))%slashItems.length;drawSuggestions({preserveScroll:true});document.getElementById(`slash-opt-${slashIndex}`)?.scrollIntoView?.({block:'nearest'});}
+    else {slashIndex=(slashIndex+slashItems.length+(event.key==='ArrowDown'?1:-1))%slashItems.length;drawSuggestions({preserveScroll:true});const activeOpt=document.getElementById(`slash-opt-${slashIndex}`),slashMenu=document.getElementById('slashMenu');if(activeOpt&&slashMenu&&typeof scrollChildIntoContainer==='function')scrollChildIntoContainer(slashMenu,activeOpt,{block:'nearest'});}
     return true;
   }
 
@@ -2259,7 +2254,7 @@
         void compactFromComposer(args);
         return false;
       }
-      const nativeDriver=Boolean(upstreamFallback[slashDriver()]) || ['pi','deepseek','muse','openclaw'].includes(slashDriver());
+      const nativeDriver=Boolean(upstreamFallback[slashDriver()]) || ['pi','deepseek'].includes(slashDriver());
       nativeSlash=Boolean(row) || (nativeDriver && /^\/[a-zA-Z0-9][\w:-]{0,95}$/u.test(token));
       if(nativeSlash && row)draft=row.name+rawDraft.slice(token.length);
     }

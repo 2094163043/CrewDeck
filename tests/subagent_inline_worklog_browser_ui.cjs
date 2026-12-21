@@ -14,7 +14,7 @@ const {setTimeout: pause} = require('node:timers/promises');
 const staticDir = path.resolve(__dirname, '../static');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
 const shotDir = process.env.SHOT_DIR ? path.resolve(process.env.SHOT_DIR) : '';
-const WORKSPACE = '/opt/crewdeck/workspaces/default';
+const WORKSPACE = '/data/apps/tail-ai-hub/workspaces/default';
 const THREAD_ID = 't_inline';
 const PREFS_KEY = 'tailai_ui_prefs_v1';
 const DONE = '[data-msg-id="2"]';
@@ -104,7 +104,7 @@ function buildMessages() {
   const tools = [
     {
       id: 't_read1', name: 'read_file', title: 'Tool: read_file', status: 'done',
-      detail: {path: '/opt/crewdeck/http_routes.py', start_line: 1, end_line: 80},
+      detail: {path: '/data/apps/tail-ai-hub/http_routes.py', start_line: 1, end_line: 80},
       output: '读取完成',
     },
     ...[1, 2, 3].map(index => ({

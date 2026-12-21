@@ -32,7 +32,8 @@ def db(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(('TAILAI_DEFAULT_SUBAGENT', 'TAILAI_PARENT_', 'TAILAI_DELEGATE_', 'TAILAI_SUBAGENT_')):
             monkeypatch.delenv(key)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
+    monkeypatch.delenv('HUB_ACCESS_MODE', raising=False)
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setattr(ea, 'HOME_DIR', home)
@@ -68,6 +69,8 @@ def native(monkeypatch, work):
 
 
 def run(db, work, engine='', task='核验文件', **kwargs):
+    # 旧用例断言子代理直接写入主工作区，需显式关闭默认的并行隔离沙箱。
+    kwargs.setdefault('isolation_mode', 'off')
     return asyncio.run(harness.run_harness_subagent(engine, task, str(work), db=db, subagent_depth=0, **kwargs))
 
 
@@ -192,7 +195,8 @@ def test_delegate_inspects_non_git_child(db, work, native, monkeypatch, protocol
     acc = StreamTurnAccumulator('custom')
     result = asyncio.run(providers.run_openai_chat_agent_turn(
         dict(protocol=protocol, base_url='https://example.test', api_key='test'), 'test-model', '', '主审核验',
-        str(work), 'delegate', None, acc, lambda: None, lambda: False, db=db, subagent_depth=0))
+        str(work), 'delegate', None, acc, lambda: None, lambda: False, db=db, subagent_depth=0,
+        subagent_isolation_mode='off'))
     assert result == (0, '') and len(requests) == 4 and acc.content == '审查结论：通过'
     # 使用真实只读入口，并让新解释器仅能定位本例的临时库。
     script = Path(__file__).resolve().parents[1] / 'bin/tailai-subagent'

@@ -64,7 +64,7 @@ def _parse_ip(ip_str: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
         addr = ipaddress.ip_address(text)
     except ValueError:
         return None
-    # IPv4-mapped IPv6（::ffff:192.168.1.2）统一还原为 IPv4 判断。  # privacy-audit: ignore
+    # IPv4-mapped IPv6（::ffff:192.168.1.2）统一还原为 IPv4 判断。
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return addr.ipv4_mapped
     return addr
@@ -138,9 +138,9 @@ def _collect_ips_from_socket() -> list[str]:
     result: list[str] = []
     # UDP connect 只触发内核路由表查询，不会真正发送数据包。
     targets = (
-        ("192.168.1.1", 1),  # privacy-audit: ignore
-        ("10.255.255.255", 1),  # privacy-audit: ignore
-        ("172.16.0.1", 1),  # privacy-audit: ignore
+        ("192.168.1.1", 1),
+        ("10.255.255.255", 1),
+        ("172.16.0.1", 1),
         ("100.64.0.1", 1),  # privacy-audit: ignore
     )
     for target in targets:
@@ -282,7 +282,7 @@ def _build_pairing_url(host: str, port: int, token: str) -> str:
             port = parsed.port
         raw = hostname
     else:
-        # 兼容 "192.168.1.10:18880" 这种带端口的写法（IPv6 方括号除外）。  # privacy-audit: ignore
+        # 兼容 "192.168.1.10:18880" 这种带端口的写法（IPv6 方括号除外）。
         if not raw.startswith("[") and raw.count(":") == 1:
             maybe_host, maybe_port = raw.rsplit(":", 1)
             if maybe_port.isdigit():

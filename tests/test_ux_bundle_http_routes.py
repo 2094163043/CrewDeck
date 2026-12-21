@@ -356,8 +356,12 @@ def test_preview_resolve_whitelist_and_reject(hub, tmp_path):
     rel = hub.client.get('/api/preview/resolve',
                          params={'workspace_dir': str(ws), 'path': 'docs/report.md'})
     assert rel.status_code == 200, rel.text
-    assert rel.json() == {'ok': True, 'workspace_dir': str(ws), 'rel_path': 'docs/report.md',
-                          'name': 'report.md', 'is_dir': False}
+    rel_data = rel.json()
+    assert rel_data['ok'] is True and rel_data['workspace_dir'] == str(ws)
+    assert rel_data['rel_path'] == 'docs/report.md'
+    assert rel_data['name'] == 'report.md' and rel_data['is_dir'] is False
+    assert rel_data['scope'] == 'workspace' and rel_data['readonly'] is False
+    assert rel_data['full_path'] == str((ws / 'docs' / 'report.md').resolve())
 
     # 绝对路径解析：命中白名单内的真实文件
     absolute = hub.client.get('/api/preview/resolve',
@@ -365,12 +369,21 @@ def test_preview_resolve_whitelist_and_reject(hub, tmp_path):
                                       'path': str(ws / 'docs' / 'report.md')}).json()
     assert absolute['ok'] is True and absolute['rel_path'] == 'docs/report.md'
 
-    # 越界 / 敏感 / 缺失目标一律拒绝（400/403）
+    # 越界 / 敏感 / 缺失目标一律拒绝（400/403/404）；工作区外普通非敏感文件走全局只读。
     outside = tmp_path / 'outside.txt'
     outside.write_text('secret')
-    for bad in ('../outside.txt', str(outside), '/etc/passwd', '.env', 'docs/missing.md', ''):
+    global_read = hub.client.get('/api/preview/resolve',
+                                 params={'workspace_dir': str(ws), 'path': str(outside)})
+    assert global_read.status_code == 200, global_read.text
+    assert global_read.json()['scope'] == 'global_readonly'
+    assert global_read.json()['readonly'] is True
+    assert global_read.json()['workspace_dir'] == '__global_readonly__'
+    for bad, expected in (
+        ('../outside.txt', 403), ('/etc/passwd', 403), ('.env', 403),
+        ('docs/missing.md', 404), ('', 400),
+    ):
         resp = hub.client.get('/api/preview/resolve', params={'workspace_dir': str(ws), 'path': bad})
-        assert resp.status_code in (400, 403), (bad, resp.status_code, resp.text)
+        assert resp.status_code == expected, (bad, resp.status_code, resp.text)
 
     # 未登记工作区拒绝
     other = tmp_path / 'not-registered'

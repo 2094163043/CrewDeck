@@ -272,7 +272,7 @@ def test_harness_readonly_without_concurrent_lock_reports_violation(tmp_path, mo
     (ws / 'readme.txt').write_text('hello', encoding='utf-8')
     monkeypatch.setattr(harness, 'DB_PATH', tmp_path / 'unused.db')
     monkeypatch.setattr(cli, 'get_runner_user_env', lambda: ({'HOME': str(tmp_path)}, None))
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'oracle_sg')
 
     def fake_build(engine, prompt, workspace, model, effort, mode, **kwargs):
         script = 'from pathlib import Path; Path("illegal.txt").write_text("bad", encoding="utf-8"); print("done")'
@@ -294,7 +294,7 @@ def test_harness_readonly_ignores_concurrent_full_workspace_write(tmp_path, monk
     (ws / 'readme.txt').write_text('hello', encoding='utf-8')
     monkeypatch.setattr(harness, 'DB_PATH', tmp_path / 'unused.db')
     monkeypatch.setattr(cli, 'get_runner_user_env', lambda: ({'HOME': str(tmp_path)}, None))
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'oracle_sg')
 
     def fake_build(engine, prompt, workspace, model, effort, mode, **kwargs):
         script = 'from pathlib import Path; Path("external.txt").write_text("peer", encoding="utf-8"); print("done")'
@@ -317,7 +317,7 @@ def harness_db(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(('TAILAI_DEFAULT_SUBAGENT', 'TAILAI_PARENT_', 'TAILAI_DELEGATE_', 'TAILAI_SUBAGENT_')):
             monkeypatch.delenv(key)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setattr(ea, 'HOME_DIR', home)

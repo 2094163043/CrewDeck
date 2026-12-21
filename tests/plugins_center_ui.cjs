@@ -331,7 +331,7 @@ async function backendContractRegression() {
       { engine: 'agy', plugin_id: 'swarm', scope: 'builtin', display_name: 'Swarm', installed: true, enabled: true, components: { hooks: true } },
       {
         engine: 'codex', plugin_id: 'game-studio', scope: 'marketplace', display_name: 'Game Studio',
-        source: '/opt/crewdeck/home/.codex/.tmp/plugins/plugins/game-studio',  // privacy-audit: ignore
+        source: '/data/apps/tail-ai-hub/home/.codex/.tmp/plugins/plugins/game-studio',  // privacy-audit: ignore
         install_target: 'game-studio@curated', installed: false
       },
       { engine: 'agy', plugin_id: 'workspace-tools', scope: 'workspace', display_name: 'Workspace Tools', installed: true, enabled: false, hooks: true }

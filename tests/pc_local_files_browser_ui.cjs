@@ -18,7 +18,7 @@ const SHOT_DIR = (process.env.PLF_SHOT_DIR || '/tmp/pc-local-files-verify').trim
 const THREAD_IMPORTED = '84be149575a1';
 const THREAD_UPGRADE = 'a2b3c4d5e6f7';
 const THREAD_NORMAL = 'c3d4e5f6a7b8';
-const WORKSPACE = '/opt/crewdeck/workspaces/default';
+const WORKSPACE = '/data/apps/tail-ai-hub/workspaces/default';
 const ARTIFACT_NAME = '专家标书评审质询准备手册.md';
 const ARTIFACT_TEXT = [
   '# 专家标书评审质询准备手册',

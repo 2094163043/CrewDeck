@@ -666,6 +666,12 @@
         acp_args: Array.isArray(row.acp_args) ? row.acp_args : [],
         default_exit: row.default_exit || 'auto',
         custom: row.source === 'custom' || row.tier === 'custom' || row.custom === true,
+        // 保留启用状态与真实登录态元数据，避免设置页与登录终端读到旧状态。
+        enabled: row.enabled !== false,
+        logged_in: row.logged_in === true,
+        auth_detail: typeof row.auth_detail === 'string' ? row.auth_detail : '',
+        login_cmd: typeof row.login_cmd === 'string' ? row.login_cmd : '',
+        version: row.version || row.registry_version || '',
         ...(Array.isArray(row.models) ? {models: row.models} : {}),
         ...(Array.isArray(row.preset_models) ? {preset_models: row.preset_models} : {}),
         ...(row.default_model ? {default_model: row.default_model} : {}),
@@ -914,12 +920,22 @@
           const toggle = btn(c.enabled ? '已启用' : '已停用', c.enabled ? 'solid-btn is-sm small' : 'soft-btn is-sm small', async () => {
             toggle.disabled = true;
             try {
+              const cliId = c.id || c.name;
               await apiFetch(`/api/cli-discovery/toggle`, {
                 method: 'POST',
-                body: JSON.stringify({ cli_id: c.id || c.name, name: c.name, enabled: !c.enabled })
+                body: JSON.stringify({ cli_id: cliId, name: c.name, enabled: !c.enabled })
               });
               await refresh();
               await refreshExtensionState();
+              // 启停成功后同步刷新外部 CLI 账号数据并重绘可能打开的设置弹窗。
+              if (typeof refreshAuthAccounts === 'function') refreshAuthAccounts('ext:' + cliId);
+              if (typeof renderAuthServices === 'function') {
+                const authServices = typeof $ === 'function' ? $('authServices') : null;
+                if (authServices) authServices.innerHTML = renderAuthServices();
+              }
+              if (typeof refreshV2TabContent === 'function' && typeof $ === 'function' && $('settingsPane')?.dataset.tab === 'agents') {
+                refreshV2TabContent('agents');
+              }
             } catch (error) { showToast('切换失败：' + (error?.message || '未知错误')); }
             finally { toggle.disabled = false; }
           });
@@ -1113,6 +1129,14 @@
     const previewBox = el('div', 'preview-box');
     previewBox.hidden = true;
 
+    // 当前调度类型：手动输入或预设默认按 cron，自然语言解析后可切换为 daily/interval/once。
+    let currentScheduleKind = 'cron';
+
+    // 手动编辑表达式时回到 Cron 调度类型
+    cronInput.addEventListener('input', () => {
+      currentScheduleKind = 'cron';
+    });
+
     async function previewCron() {
       const expr = cronInput.value.trim();
       if (!expr) {
@@ -1120,53 +1144,122 @@
         previewBox.hidden = true;
         return;
       }
-      const res = (await apiFetch('/api/cron/preview', {
-        method: 'POST',
-        body: JSON.stringify({ expr })
-      })) || {};
+      // 按后端 /api/cron/preview 真实契约构造对应调度类型的字段
+      const kind = currentScheduleKind || 'cron';
+      const reqBody = { schedule_kind: kind };
+      if (kind === 'cron') reqBody.cron_expr = expr;
+      else if (kind === 'daily') reqBody.daily_time = expr;
+      else if (kind === 'interval') reqBody.interval_minutes = parseInt(expr, 10) || expr;
+      else if (kind === 'once') reqBody.run_at = expr;
+
       previewBox.innerHTML = '';
-      if (res.description) {
-        previewBox.appendChild(el('div', 'desc', '语义：' + escapeHtml(res.description)));
+      try {
+        const res = (await apiFetch('/api/cron/preview', {
+          method: 'POST',
+          body: JSON.stringify(reqBody)
+        })) || {};
+        const desc = res.human_desc || res.description || '';
+        // 兼容新结构 next_runs（对象数组）与旧结构 next_times（字符串数组）
+        const nextList = Array.isArray(res.next_runs)
+          ? res.next_runs.map(item => (item && typeof item === 'object') ? (item.local_text || item.iso || '') : String(item || '')).filter(Boolean)
+          : (Array.isArray(res.next_times) ? res.next_times : []);
+        if (desc) {
+          previewBox.appendChild(el('div', 'desc', '语义：' + desc));
+        }
+        if (nextList.length) {
+          const ul = el('ul', 'next-list');
+          nextList.forEach((t) => {
+            ul.appendChild(el('li', '', String(t)));
+          });
+          previewBox.appendChild(ul);
+        }
+        previewBox.hidden = false;
+      } catch (err) {
+        // 后端对非法表达式返回 400，这里温和展示校验提示而不抛出未处理异常
+        previewBox.innerHTML = '';
+        previewBox.appendChild(el('div', 'desc', '表达式校验提示：' + (err?.message || '格式无效')));
+        previewBox.hidden = false;
       }
-      if (res.next_times && res.next_times.length) {
-        const ul = el('ul', 'next-list');
-        res.next_times.forEach((t) => {
-          ul.appendChild(el('li', '', escapeHtml(t)));
-        });
-        previewBox.appendChild(ul);
-      }
-      previewBox.hidden = false;
     }
 
     const parseBtn = btn('智能解析', 'soft-btn', async () => {
-      const parsed = (await apiFetch('/api/cron/parse-natural', {
-        method: 'POST',
-        body: JSON.stringify({ text: nlInput.value.trim() })
-      })) || {};
-      if (parsed.expr) {
-        cronInput.value = parsed.expr;
-        previewCron();
-        showToast('已解析：' + parsed.expr);
-      } else {
-        showToast('解析失败：' + (parsed.error || '未知'));
+      const text = nlInput.value.trim();
+      if (!text) {
+        showToast('请先输入自然语言时间描述');
+        return;
+      }
+      try {
+        const parsed = (await apiFetch('/api/cron/parse-natural', {
+          method: 'POST',
+          body: JSON.stringify({ text })
+        })) || {};
+        // 对齐后端真实返回：schedule_kind / schedule_expr / human_desc
+        const expr = parsed.schedule_expr || parsed.expr || '';
+        if (parsed.ok !== false && expr) {
+          currentScheduleKind = parsed.schedule_kind || 'cron';
+          cronInput.value = expr;
+          await previewCron();
+          showToast('已解析：' + (parsed.human_desc || expr));
+        } else {
+          showToast('解析失败：' + (parsed.error || '未能识别该时间描述'));
+        }
+      } catch (err) {
+        showToast('解析失败：' + (err?.message || '未能识别该时间描述'));
+      }
+    });
+
+    // 在自然语言输入框按 Enter 直接触发智能解析
+    nlInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        parseBtn.click();
       }
     });
 
     const previewBtn = btn('试算', 'soft-btn', previewCron);
 
     const createBtn = btn('创建定时任务', 'solid-btn', async () => {
+      const scheduleExpr = cronInput.value.trim();
+      const goalPrompt = goalInput.value.trim();
+      if (!scheduleExpr || !goalPrompt) {
+        showToast(!scheduleExpr ? '请先填写或解析定时表达式' : '请填写任务目标');
+        return;
+      }
+      // 从任务目标自动提取 1~80 字标题
+      const cleanTitle = goalPrompt.replace(/\s+/g, ' ').trim().slice(0, 40) || '定时任务';
+      // 默认跟随当前原生 CLI 引擎与账号
+      const cli = typeof restoreCliChoice === 'function' ? restoreCliChoice(state.selectedEngine || 'agy') : { engine: 'agy' };
+      const eng = cli?.engine || 'agy';
+      const acc = (typeof engineGroup === 'function' && engineGroup(eng)?.active) || 'default';
+      // 对齐后端 POST /api/dots 真实字段契约
       const payload = {
-        schedule_kind: 'cron',
-        cron_expr: cronInput.value.trim(),
-        goal: goalInput.value.trim(),
-        workspace_dir: (state.selectedWorkspace && state.selectedWorkspace.path) || ''
+        title: cleanTitle,
+        goal_prompt: goalPrompt,
+        schedule_kind: currentScheduleKind || 'cron',
+        schedule_expr: scheduleExpr,
+        workspace_dir: state.workspaceDir || (state.selectedWorkspace && state.selectedWorkspace.path) || (state.workspaces && state.workspaces[0] && state.workspaces[0].path) || '',
+        engine: eng,
+        account_id: acc,
+        enabled: true
       };
-      const res = (await apiFetch('/api/dots', { method: 'POST', body: JSON.stringify(payload) })) || {};
-      if (res.id) {
-        showToast('创建成功');
-        createBtn.insertAdjacentElement('afterend', btn('管理全部定时任务', 'soft-btn', () => openDotsSheet()));
-      } else {
-        showToast('创建失败：' + (res.error || '未知'));
+      try {
+        const res = (await apiFetch('/api/dots', { method: 'POST', body: JSON.stringify(payload) })) || {};
+        const createdId = res?.task?.id || res?.id || '';
+        if (createdId) {
+          showToast('定时任务已创建');
+          if (typeof window.refreshV2CronTasks === 'function') void window.refreshV2CronTasks();
+          if (typeof loadDotsTasks === 'function') void loadDotsTasks(true);
+          // 当前行内已存在管理按钮时不重复插入
+          const row = createBtn.parentElement;
+          const hasManageBtn = Boolean(row && Array.from(row.querySelectorAll('button')).some(item => item.textContent === '管理全部定时任务'));
+          if (!hasManageBtn) {
+            createBtn.insertAdjacentElement('afterend', btn('管理全部定时任务', 'soft-btn', () => openDotsSheet()));
+          }
+        } else {
+          showToast('创建失败：' + (res.error || '未知'));
+        }
+      } catch (err) {
+        showToast('创建失败：' + (err?.message || '未知'));
       }
     });
 
@@ -1190,6 +1283,7 @@
         chip.className = 'solid-btn chip';
         nlInput.value = p.label;
         cronInput.value = p.expr;
+        currentScheduleKind = 'cron';
         previewCron();
       });
       presetWrap.appendChild(chip);

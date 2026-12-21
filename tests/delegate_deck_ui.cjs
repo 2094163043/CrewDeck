@@ -26,7 +26,7 @@ async function* scenario(){
     {id:'agy',name:'AGY',logged_in:true,installed:true},
     {id:'kimi',name:'Kimi',logged_in:true,installed:true},
     {id:'glm',name:'GLM',logged_in:true,installed:true},
-    {id:'custom_fb4a4a20',name:'example',logged_in:true,installed:true,is_custom:true},
+    {id:'custom_fb4a4a20',name:'NPU365',logged_in:true,installed:true,is_custom:true},
     {id:'custom_openai_official',name:'OpenAI 官方 API',logged_in:true,installed:true,is_custom:true},
     {id:'workbuddy',name:'WorkBuddy',logged_in:true,installed:true},
     {id:'droid',name:'Droid',logged_in:true,installed:true},
@@ -116,16 +116,16 @@ async function* scenario(){
     {id:'openclaw',name:'OpenClaw',logged_in:true,installed:true},
     {id:'muse',name:'Muse',logged_in:true,installed:true}];
   state.customProviders=[
-    {id:'custom_fb4a4a20',name:'example',has_key:true,models:['deepseek-v4.1-flash','kimi-k2.5'],default_model:'deepseek-v4.1-flash'},
+    {id:'custom_fb4a4a20',name:'NPU365',has_key:true,models:['deepseek-v4.1-flash','kimi-k2.5'],default_model:'deepseek-v4.1-flash'},
     {id:'custom_openai_official',name:'OpenAI 官方 API',has_key:true,models:['gpt-5.4'],default_model:'gpt-5.4'},
     {id:'custom_nokey',name:'未配密钥渠道',has_key:false,models:[],default_model:''}];
   state.engineAccounts={codex:{active:'default',items:[
-    {id:'default',name:'默认账号'},{id:'acct_1',name:'example'},{id:'acct_2',name:'OpenAI 官方 API'}]}};
+    {id:'default',name:'默认账号'},{id:'acct_1',name:'NPU365'},{id:'acct_2',name:'OpenAI 官方 API'}]}};
   state.gatewayBindings={codex:{acct_1:{provider_id:'custom_fb4a4a20'},acct_2:{provider_id:'custom_openai_official'}}};
   $('modeChipBtn').click();check(!pop.hidden&&pop.dataset.popoverTab==='subagent','模式浮层未打开子代理页签');
   // 新契约：子代理页签默认直接外露账号按钮，不再要求先点状态条展开。
   await until(()=>pop.querySelector('[data-account-picker-toggle="subagent-account"]'),'账号状态条未渲染');
-  await until(()=>pop.querySelector('[data-subagent-account="acct_1"]'),'example 子代理账号未显示');
+  await until(()=>pop.querySelector('[data-subagent-account="acct_1"]'),'NPU365 子代理账号未显示');
   // 一体化浮层不再使用旧折叠容器，改为断言子代理配置区默认实际可见。
   const subagentContent=one(pop,'.mode-subagent-content');
   check(subagentContent.getClientRects().length>0&&getComputedStyle(subagentContent).display!=='none','子代理区默认不可见');
@@ -137,7 +137,8 @@ async function* scenario(){
   function checkRuntimeLayout(){
     const bounds=pop.getBoundingClientRect(),buttons=[];
     const rows=pop.querySelectorAll('.mode-runtime');
-    check([...rows].map(row=>one(row,'strong').textContent).join(',')==='单步超时,整单上限,验收复审,小单直做,主审打回,等锁超时,并行拆分,单账号并发上限','运行设置行顺序（含既有单账号并发上限）');
+    check([...rows].map(row=>one(row,'strong').textContent).join(',')==='单步超时,整单上限,验收复审,小单直做,主审打回,等锁超时,并行拆分','运行设置行顺序（仅保留并行拆分）');
+    check(!pop.textContent.includes('单账号并发上限'),'设置面板不应再出现单账号并发上限');
     for(const row of rows){
       const title=one(row,'strong'),group=one(row,'.mode-timeout-group');
       for(const el of [row,group]){
@@ -191,7 +192,7 @@ async function* scenario(){
   }
   const waitKey='subagent_lock_wait_sec',parallelKey='delegate_max_parallel';
   const current=attr=>one(pop,`[data-${attr}][aria-pressed="true"]`);
-  for(const [attr,label,value] of [['step-timeout','3m','180'],['timeout','25m','1500'],['verify-rounds','2 轮','2'],['direct-files','2 文件','2'],['review-rounds','2 轮','2'],['lock-wait','3m','180'],['delegate-parallel','4 路','4'],['account-concurrency','2 路','2']]){
+  for(const [attr,label,value] of [['step-timeout','3m','180'],['timeout','25m','1500'],['verify-rounds','2 轮','2'],['direct-files','2 文件','2'],['review-rounds','2 轮','2'],['lock-wait','3m','180'],['delegate-parallel','4 路','4']]){
     const button=current(attr);
     check(button.textContent===label && button.getAttribute('data-'+attr)===value && getComputedStyle(button).boxShadow!=='none','默认高亮 '+label);
   }
@@ -236,7 +237,12 @@ async function* scenario(){
       yield {x,y};
       await until(()=>prefs.length>count,'实点未提交 '+attr);
       check(trusted && prefs.length===count+1 && prefs[count][key]===value,'实点或偏好载荷错误 '+attr);
-      if(attr==='delegate-parallel')check(state.uiPrefs[parallelKey]===value,'并行拆分持久化状态错误 '+value);
+      if(attr==='delegate-parallel'){
+        check(state.uiPrefs[parallelKey]===value,'并行拆分持久化状态错误 '+value);
+        // 并行拆分不再向后端发送数字单账号并发上限，并顺带清理旧值。
+        check(prefs[count].subagent_account_max_concurrency===null,'并行拆分应清理单账号并发旧值');
+        check(!String($('modeChipBtn').title||'').includes('单号并发'),'模式摘要不应再出现单号并发');
+      }
       check(current(attr)===document.activeElement && current(attr).getAttribute('data-'+attr)===String(value),'选中状态或焦点丢失 '+attr);
       if(attr==='delegate-parallel')await checkParallelSlider(value);
       check(pop.scrollTop===scroll,`点击后浮层滚位跳动 ${attr} ${viewport||''} pop=${scroll}->${pop.scrollTop} body=${pop.querySelector('.model-mode-body')?.scrollTop}`);
@@ -244,7 +250,7 @@ async function* scenario(){
     }
   }
   const npu=one(pop,'[data-subagent-account="acct_1"]');
-  check(npu.textContent.includes('example')&&!npu.textContent.includes('custom_fb4a4a20'),'example 显示裸 ID');
+  check(npu.textContent.includes('NPU365')&&!npu.textContent.includes('custom_fb4a4a20'),'NPU365 显示裸 ID');
   check(!pop.querySelector('[data-harness="pi"]'),'未登录引擎默认应折叠');
   check(!pop.querySelector('[data-harness^="custom_"]'),'出现独立渠道标签');
   check(one(pop,'footer').textContent.includes('未登录'),'隐藏文案未统计未登录引擎');
@@ -252,8 +258,8 @@ async function* scenario(){
   npu.click();
   // 锁号后按钮排保持外露，直接校验锁定态高亮。
   await until(()=>prefs.at(-1).subagent_account_locks?.codex==='acct_1','账号偏好未持久化');
-  await until(()=>pop.querySelector('[data-subagent-account="acct_1"][aria-pressed="true"]'),'example 账号未切换');
-  check(one(pop,'.mode-models').textContent.includes('deepseek-v4.1-flash'),'example 模型列表未展示');
+  await until(()=>pop.querySelector('[data-subagent-account="acct_1"][aria-pressed="true"]'),'NPU365 账号未切换');
+  check(one(pop,'.mode-models').textContent.includes('deepseek-v4.1-flash'),'NPU365 模型列表未展示');
   check(state.engineAccounts.codex.active==='default','子代理切换影响了主账号');
   check(prefs.at(-1).default_subagent_account==='acct_1','锁定账号未同步默认子代理账号');
   check(prefs.at(-1).subagent_models.codex.account==='acct_1','每引擎账号偏好缺失');
@@ -377,7 +383,7 @@ async function runBrowser(origin){
         for(const type of ['mousePressed','mouseReleased'])await dev('Input.dispatchMouseEvent',{type,...value,button:'left',clickCount:1});
       }
     }
-    console.log('Chromium 5/5 视口通过（1440×900、1024×768、820×1180、390×844、360×780） · 8 行默认高亮、80 次实点载荷、并行 1/2/4/6/8 档滑块对齐与持久化、单行无溢出、数值输入与恢复默认、焦点、滚位和布局通过');
+    console.log('Chromium 5/5 视口通过（1440×900、1024×768、820×1180、390×844、360×780） · 7 行默认高亮、80 次实点载荷、并行 1/2/4/6/8 档滑块对齐与持久化、单行无溢出、数值输入与恢复默认、焦点、滚位和布局通过');
   }finally{
     browser.kill();browser.stdio[3].destroy();browser.stdio[4].destroy();
     await closed;clearTimeout(timer);

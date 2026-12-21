@@ -860,8 +860,8 @@ assert.doesNotMatch(compact, /积分/);
 const compactUnknown = f.ctx.renderCompactAccountMetrics('workbuddy', {...base, quota_known: false, windows: []});
 assert.match(compactUnknown, /限额未知 \/ 待刷新/);
 assert.doesNotMatch(compactUnknown, /积分/);
-const rowsCn = f.ctx.renderAccountRows('workbuddy', {active: 'a', items: [{id: 'a', name: '中国号', site: 'China', exit_id: 'direct'}]}, 'official');
-const rowsIntl = f.ctx.renderAccountRows('workbuddy_intl', {active: 'b', items: [{id: 'b', name: '国际号', site: 'International', exit_id: 'proxy_a'}]}, 'official');
+const rowsCn = f.ctx.renderAccountRows('workbuddy', {active: 'a', items: [{id: 'a', name: '中国号', site: 'China', exit_id: 'oracle_sg'}]}, 'official');
+const rowsIntl = f.ctx.renderAccountRows('workbuddy_intl', {active: 'b', items: [{id: 'b', name: '国际号', site: 'International', exit_id: 'vmrack_us'}]}, 'official');
 assert.match(rowsCn, /data-account-row-site="China"/);
 assert.match(rowsIntl, /data-account-row-site="International"/);
 """)
@@ -1244,7 +1244,7 @@ def test_main_turn_workbuddy_site_resolves_same_site_account(tmp_path, monkeypat
         async def run():
             await runner.start_turn(tid, "你好", "workbuddy", model="glm-5.3",
                                     workbuddy_site="International",
-                                    exit_choice="direct", workspace_dir=str(ws))
+                                    exit_choice="oracle_sg", workspace_dir=str(ws))
             await runner._active_tasks[tid]
 
         asyncio.run(run())

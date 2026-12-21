@@ -131,7 +131,7 @@ function createFixture() {
       getTodayDateKeyCn, getAccountDayUsage, buildUsageWorkbenchModel, renderUsageAccountDetail,
       renderUsageHeroGrid, syncUsageBreakpointLayout, updateUsageDetailDom,
       renderUsageRankingContent, renderUsageFocusAlert, renderUsageMasterPaneHtml, isUsageMobileLayout,
-      renderUsageGlobalBar, renderUsageProviderDetail, renderAccountWindowMetric,
+      renderUsageGlobalBar, renderUsageProviderDetail, renderAccountWindowMetric, refreshUsageView,
       accountQuotaSnapshot, resolveUsageSelection, renderUsageDetailHtml, editProviderBudget,
       resolveLowBalanceThreshold, resolveLowCreditThreshold, balanceHealth, editLowBalanceThresholds,
       saveLowBalanceThresholdForm, syncUsageRefreshFeedback, markQuotaCardRefreshDone,
@@ -276,7 +276,7 @@ function buildUsageData() {
     },
   ];
   const activeCooldowns = [
-    { engine: 'agy', model: 'gemini-4-neon', account_id: 'agy-main', remaining_sec: 120, until_cn: '12:00', reason: '429' },
+    { engine: 'agy', scope: 'account', bucket: 'all', model: '', account_id: 'agy-main', remaining_sec: 120, until_cn: '12:00', until_iso: new Date(Date.now() + 120000).toISOString(), reason: '429' },
   ];
   return { analytics, quotas, activeCooldowns, todayKey, oldDay, modelToday, modelOld, modelOld2 };
 }
@@ -305,17 +305,19 @@ function buildUsageData() {
   const html = ctx.renderUsageSheetContent();
   assert.match(html, /class="usage-topbar"/, '缺少顶部状态栏 .usage-topbar');
   assert.match(html, /class="usage-status-pill is-err"/, '存在 429/耗尽时状态胶囊应标红');
-  assert.match(html, /class="usage-status-pill[^"]*"[^>]*>● 1 个 429 · 1 个已用完/, '状态胶囊应汇总 429 与已用完账号');
+  assert.match(html, /class="usage-status-pill[^"]*"[^>]*>● 1 个(?:整号 )?429 · 1 个已用完/, '状态胶囊应汇总 429 与已用完账号');
   assert.doesNotMatch(html, /class="usage-top-row"|data-usage-tab=|class="usage-global-bar"/, '新工作台不应再出现旧顶部双 Tab 或旧汇总条');
 
   // 2. 右侧默认总览：异常置顶告警卡 + 3 张 Hero 卡 + 下半趋势排行。
-  assert.match(html, /class="usage-focus-alert is-err"/, '默认总览缺少异常置顶告警卡');
+  assert.match(html, /class="usage-focus-alert is-err is-multiline"/, '默认总览缺少异常置顶告警卡');
   const alertHtml = (html.match(/<div class="usage-focus-alert[\s\S]*?<\/div>\s*<\/div>/) || [''])[0];
-  assert.match(html, /class="usage-ab-badge is-err">429 · 已用完</, '告警卡徽标应同时提示 429 与已用完');
-  assert.match(html, /Antigravity 主号 429/, '告警卡应列出 429 账号');
-  assert.match(html, /Codex 主号[^<]*已用完/, '告警卡应列出耗尽账号');
-  assert.match(html, /data-usage-select="account:agy:agy-main"[^>]*>查看该号<\/button>/, '告警卡应带查看该号按钮');
-  assert.match(html, /data-usage-switch-acct="agy-2"[^>]*data-engine="agy"[^>]*>切至 Antigravity 备用号<\/button>/, '告警卡应带切换可用账号按钮');
+  assert.match(html, /class="usage-ab-badge is-err">429 限流</, '告警卡应分行展示 429 限流徽标');
+  assert.match(html, /class="usage-ab-badge is-err">已用完</, '告警卡应分行展示已用完徽标');
+  assert.equal((html.match(/class="usage-ab-row"/g) || []).length, 2, '429 与已用完应拆为两行独立展示');
+  assert.match(html, /<span class="usage-ab-strong">Antigravity 主号<\/span> 429/, '告警卡应列出 429 账号');
+  assert.match(html, /<span class="usage-ab-strong">Codex 主号<\/span>[^<]*(?:<span class="usage-ab-nowrap">)?已用完/, '告警卡应列出耗尽账号');
+  assert.doesNotMatch(html, /class="usage-ab-actions"|data-usage-switch-acct|查看该号|查看 [^<]*<\/button>|切至/, '告警卡不得渲染右侧查看/切至按钮区');
+  assert.doesNotMatch(html, /等\s*\d+\s*个账号|最早剩/, '告警卡不得折叠为等 N 个账号或使用最早剩');
   assert.ok(alertHtml.length > 0);
   assert.match(html, /class="usage-hero-grid"/, '总览缺少 Hero 卡组');
   assert.equal((html.match(/class="usage-hero-card"/g) || []).length, 3, 'Hero 卡组应固定 3 张卡');
@@ -330,7 +332,7 @@ function buildUsageData() {
   assert.match(html, /class="usage-master-sticky"/, '左侧缺少总览吸顶容器');
   const criticalAgy = accountBlock(html, 'account:agy:agy-main');
   assert.match(criticalAgy, /class="usage-nav-item is-critical[^"]*"/, '429 账号应归入 is-critical');
-  assert.match(criticalAgy, /usage-tag is-err">429</, '429 账号应带 429 标签');
+  assert.match(criticalAgy, /usage-tag is-err">(?:整号 )?429</, '429 账号应带 429 标签');
   assert.match(criticalAgy, /class="usage-mini-bar"[^>]*><i class="is-err"/, 'critical 账号进度条应使用 is-err');
   assert.doesNotMatch(criticalAgy, /class="is-ok"/, 'critical 账号不得出现翠绿进度条');
   const criticalCodex = accountBlock(html, 'account:codex:codex-main');
@@ -346,6 +348,172 @@ function buildUsageData() {
   assert.match(idleAgy2, /class="usage-nav-item is-idle[^"]*"/, '无消耗非当前账号应归入 is-idle');
   assert.match(idleAgy2, /待命/, 'is-idle 账号应降噪显示待命');
   assert.ok(!idleAgy2.includes('usage-mini-bar'), 'is-idle 账号不应绘制进度条');
+
+  // 3.1 按账号排行展开的模型明细行：完整中文标签 + 语义色点 + 口径 title，且思考项仅在有值时独立并列。
+  {
+    const { ctx } = createFixture();
+    const an = {
+      days: 7, totals: {}, daily: [],
+      by_account: [{
+        engine: 'agy', account_id: 'acct-split', account_name: '拆分验收号', total_tokens: 2500, calls: 2,
+        models: [
+          { model: 'gemini-4-neon', input_tokens: 1500, cached_tokens: 300, output_tokens: 600, reasoning_tokens: 0, total_tokens: 2100, calls: 1, cost_usd: 0.5 },
+          { model: 'deepseek-v4.1-flash', input_tokens: 200, cached_tokens: 50, output_tokens: 200, reasoning_tokens: 320, total_tokens: 400, calls: 1, cost_usd: 0.1 },
+        ],
+      }],
+    };
+    ctx.state.usageRankTab = 'account';
+    ctx.state.usageCache = { cache_schema_version: 2, analytics: an, usage: an, quotas: [], custom_providers: [], gateways: [], active_cooldowns: [] };
+    const body = ctx.renderUsageRankingContent(an, [], an).bodyHtml;
+    const modelRows = body.match(/<div class="usage-by-account-model-row">[\s\S]*?<\/div>/g) || [];
+    assert.equal(modelRows.length, 2, '按账号排行展开后应渲染 2 条模型明细行');
+    const [plainRow, reasoningRow] = modelRows;
+
+    // 无思考分支：四项指标均为完整中文标签 + 语义色点 + 口径 title，不出现思考项。
+    assert.ok(plainRow.includes('<span class="usage-by-account-model-fig is-in" title="输入 Token 1.5k（含缓存命中 300）"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">输入</span> <b class="mono">1.5k</b></span>'), '输入项应带 is-in 语义类、色点、完整标签与含缓存命中口径 title');
+    assert.ok(plainRow.includes('<span class="usage-by-account-model-fig is-cache" title="缓存命中 Token 300（复用已有上下文前缀）"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">缓存</span> <b class="mono">300</b></span>'), '缓存项应带 is-cache 语义类、色点、完整标签与复用前缀口径 title');
+    assert.ok(plainRow.includes('<span class="usage-by-account-model-fig is-out" title="输出 Token 600"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">输出</span> <b class="mono">600</b></span>'), '输出项应带 is-out 语义类、色点、完整标签与独立输出口径 title');
+    assert.ok(plainRow.includes('<span class="usage-by-account-model-fig is-total" title="总 Token 2.1k（输入 + 输出，缓存命中包含在输入内）"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">总计</span> <b class="mono">2.1k</b></span>'), '总计项应带 is-total 语义类、色点、完整标签与总 Token 口径 title');
+    assert.ok(!plainRow.includes('is-think') && !plainRow.includes('>思考<'), '无 reasoning_tokens 时不应渲染思考项');
+    assert.equal((plainRow.match(/<i class="usage-io-dot" aria-hidden="true"><\/i>/g) || []).length, 4, '无思考分支应恰好渲染 4 个语义色点');
+    assert.doesNotMatch(plainRow, /<span class="usage-by-account-model-fig">(输入|缓存|输出|思考|总计) <b/, '不应残留旧版无类名、无色点、无 title 的模型明细指标项');
+
+    // 含思考分支：思考项独立并列展示，输出数值与口径不被并入思考。
+    assert.ok(reasoningRow.includes('<span class="usage-by-account-model-fig is-in" title="输入 Token 200（含缓存命中 50）"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">输入</span> <b class="mono">200</b></span>'), '含思考行输入项应带含缓存命中口径 title');
+    assert.ok(reasoningRow.includes('<span class="usage-by-account-model-fig is-cache" title="缓存命中 Token 50（复用已有上下文前缀）"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">缓存</span> <b class="mono">50</b></span>'), '含思考行缓存项应带复用前缀口径 title');
+    assert.ok(reasoningRow.includes('<span class="usage-by-account-model-fig is-out" title="输出 Token 200"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">输出</span> <b class="mono">200</b></span>'), '含思考行输出项数值与口径应保持独立');
+    assert.ok(reasoningRow.includes('<span class="usage-by-account-model-fig is-think" title="思考推理 Token 320（独立上报字段，模型思维链消耗，非输出子集）"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">思考</span> <b class="mono">320</b></span>'), '有 reasoning_tokens 时应渲染带独立上报与非输出子集口径的思考项');
+    assert.ok(reasoningRow.includes('<span class="usage-by-account-model-fig is-total" title="总 Token 400（输入 + 输出，缓存命中包含在输入内）"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">总计</span> <b class="mono">400</b></span>'), '含思考行总计项应保持总 Token 口径');
+    assert.ok(reasoningRow.indexOf('is-think') < reasoningRow.indexOf('is-total'), '思考项应位于输出之后、总计之前独立并列');
+    assert.equal((reasoningRow.match(/<i class="usage-io-dot" aria-hidden="true"><\/i>/g) || []).length, 5, '含思考分支应恰好渲染 5 个语义色点');
+    assert.ok(!reasoningRow.includes('输出 200（含思考') && !reasoningRow.includes('输出 Token 200（含思考'), '不得把思考误写成输出子集');
+  }
+
+  // 3.2 独立积分池：WorkBuddy 国内/国际与 Qoder 各自独立成卡，绝不跨池相加；真实倍率折算次数。
+  {
+    const { ctx } = createFixture();
+    ctx.state.engines = [
+      { id: 'agy', name: 'Antigravity' },
+      { id: 'workbuddy', name: 'WorkBuddy 国内' },
+      { id: 'workbuddy_intl', name: 'WorkBuddy 国际' },
+      { id: 'qoder', name: 'Qoder' },
+    ];
+    ctx.state.engineAccounts = {
+      agy: { active: 'agy-main', items: [{ id: 'agy-main', name: 'Antigravity 主号' }] },
+      workbuddy: { active: 'wb-cn', items: [{ id: 'wb-cn', name: '国内主号' }] },
+      workbuddy_intl: { active: 'wb-intl', items: [{ id: 'wb-intl', name: '国际主号' }] },
+      qoder: { active: 'qd-1', items: [{ id: 'qd-1', name: 'Qoder 主号' }] },
+    };
+    ctx.state.accountQuotas = {};
+    ctx.state.usageDays = 7;
+    ctx.state.usageSelection = { kind: 'overview' };
+    const cnHint = { model: 'deepseek-v4.1-flash', rate: 0.11, rate_tag: '0.11×' };
+    const intlHint = { model: 'deepseek-v4.1-flash-sg', rate: 0.03, rate_tag: '0.03×' };
+    const poolQuotas = [
+      {
+        engine: 'agy', name: 'Antigravity', logged_in: true, plan: 'Ultra', active_account_id: 'agy-main',
+        windows: [{ label: 'Gemini · 5h', window: '5h', used_pct: 20 }], updated_at: Date.now(),
+        accounts_quotas: [{ account_id: 'agy-main', account_label: 'Antigravity 主号', is_active: true, logged_in: true,
+          windows: [{ label: 'Gemini · 5h', window: '5h', used_pct: 20 }] }],
+      },
+      {
+        engine: 'workbuddy', name: 'WorkBuddy 国内', logged_in: true, display_mode: 'credits', active_account_id: 'wb-cn',
+        credits_total: 6015, credits_capacity: 10000, windows: [], updated_at: Date.now(), credit_rate_hint: cnHint,
+        accounts_quotas: [{ account_id: 'wb-cn', account_label: '国内主号', is_active: true, logged_in: true,
+          display_mode: 'credits', credits_total: 6015, credits_capacity: 10000, windows: [], credit_rate_hint: cnHint }],
+      },
+      {
+        engine: 'workbuddy_intl', name: 'WorkBuddy 国际', logged_in: true, display_mode: 'credits', active_account_id: 'wb-intl',
+        credits_total: 640, credits_capacity: 2000, windows: [], updated_at: Date.now(), credit_rate_hint: intlHint,
+        accounts_quotas: [{ account_id: 'wb-intl', account_label: '国际主号', is_active: true, logged_in: true,
+          display_mode: 'credits', credits_total: 640, credits_capacity: 2000, windows: [], credit_rate_hint: intlHint }],
+      },
+      {
+        engine: 'qoder', name: 'Qoder', logged_in: true, display_mode: 'credits', active_account_id: 'qd-1',
+        credits_total: 500, credits_capacity: 2000, windows: [], updated_at: Date.now(),
+        accounts_quotas: [{ account_id: 'qd-1', account_label: 'Qoder 主号', is_active: true, logged_in: true,
+          display_mode: 'credits', credits_total: 500, credits_capacity: 2000, windows: [] }],
+      },
+    ];
+    const poolAnalytics = {...data.analytics, days: 7, by_account: []};
+    const poolCache = {
+      cache_schema_version: 2, analytics: poolAnalytics, usage: poolAnalytics,
+      quotas: poolQuotas, custom_providers: [], gateways: [], active_cooldowns: [],
+    };
+    ctx.state.usageCache = poolCache;
+    const page = ctx.renderUsageSheetContent();
+    const hero = (page.match(/<div class="usage-hero-grid[^"]*">[\s\S]*?<div class="usage-lower-panel"/) || [''])[0];
+    assert.ok(hero.length > 0, '总览应渲染 Hero 卡组');
+    const poolCards = [...hero.matchAll(/data-credit-pool="([^"]+)"/g)].map(m => m[1]);
+    assert.deepEqual(poolCards, ['workbuddy', 'workbuddy_intl', 'qoder'], '三个积分引擎应各自独立成池且顺序稳定');
+    assert.equal((hero.match(/class="usage-hero-card"/g) || []).length, 5, '3 个积分池 + 订阅余量 + 今日消耗应共 5 张 Hero 卡');
+    assert.match(hero, /class="usage-hero-grid is-cols-many"/, '5 张及以上 Hero 卡应使用多列换行栅格修饰类');
+    const poolCard = key => {
+      const at = hero.indexOf(`data-credit-pool="${key}"`);
+      if (at < 0) return '';
+      const start = hero.lastIndexOf('<div class="usage-hero-card"', at);
+      const next = hero.indexOf('<div class="usage-hero-card"', at + 1);
+      return hero.slice(start, next < 0 ? undefined : next);
+    };
+    const cnCard = poolCard('workbuddy');
+    assert.match(cnCard, /title="WorkBuddy 国内剩余积分">WorkBuddy 国内 · 积分</, '国内积分池标题应写明站点');
+    assert.ok(cnCard.includes('6,015'), '国内池应只展示本池 6,015 积分');
+    assert.ok(cnCard.includes('<span class="usage-hc-rate-core">约可调 54.7k 次 · 0.11×</span>'), '国内池核心折算次数与 0.11× 倍率应前置锁定且完整展示');
+    assert.ok(cnCard.includes('<span class="usage-hc-rate-model">· DS V4.1 Flash</span>'), '国内池模型名应紧凑简写后置展示');
+    assert.ok(cnCard.includes('title="按 DeepSeek V4.1 Flash (0.11×) 折算约可调用 54,681 次"'), '国内池折算行 title 应给出完整精确次数与未缩写模型名');
+    const intlCard = poolCard('workbuddy_intl');
+    assert.match(intlCard, /title="WorkBuddy 国际剩余积分">WorkBuddy 国际 · 积分</, '国际积分池标题应写明站点');
+    assert.ok(intlCard.includes('640'), '国际池应只展示本池 640 积分');
+    assert.ok(intlCard.includes('<span class="usage-hc-rate-core">约可调 21.3k 次 · 0.03×</span>'), '国际池核心折算次数与 0.03× 倍率应前置锁定且完整展示');
+    assert.ok(intlCard.includes('<span class="usage-hc-rate-model">· DS V4.1 Flash SG</span>'), '国际池模型名应紧凑简写后置展示');
+    assert.ok(intlCard.includes('title="按 DeepSeek V4.1 Flash SG (0.03×) 折算约可调用 21,333 次"'), '国际池折算行 title 应给出完整精确次数');
+    const qoderCard = poolCard('qoder');
+    assert.match(qoderCard, /title="Qoder 剩余积分">Qoder · 积分</, 'Qoder 应自动识别为独立积分池');
+    assert.ok(qoderCard.includes('500') && qoderCard.includes('/ 2,000'), 'Qoder 池应展示 500 / 2,000 原始积分');
+    assert.ok(!qoderCard.includes('usage-hc-rate'), '无真实倍率元数据的积分池不得渲染折算行或臆造倍率');
+    assert.ok(hero.includes('Antigravity · 余量'), '订阅余量卡应保留 Antigravity');
+    assert.ok(!hero.slice(hero.indexOf('Antigravity · 余量')).includes('Qoder'), 'Qoder 积分号不得被误归入订阅余量卡');
+    assert.doesNotMatch(page, /6,655|7,155/, '桌面 Hero 与手机摘要条均不得出现跨池混加积分');
+    assert.ok(page.includes('<span class="usage-mob-kpi-label">分池积分</span>'), '三个及以上积分池手机摘要条标签应为分池积分');
+    assert.ok(page.includes('>6k / 640 / 500</span>'), '手机摘要条应紧凑分列展示各池独立数值且绝不相加');
+    assert.ok(page.includes('title="WorkBuddy 国内 6,015 · WorkBuddy 国际 640 · Qoder 500"'), '手机摘要条 title 应完整列出各池全名与精确积分');
+
+    // 仅国内 + 国际两个积分池时共 4 张卡，使用 2×2 双列栅格修饰类。
+    const twoPoolCache = {...poolCache, quotas: poolQuotas.filter(q => q.engine !== 'qoder')};
+    ctx.state.usageCache = twoPoolCache;
+    const twoPoolPage = ctx.renderUsageSheetContent();
+    const twoPoolHero = (twoPoolPage.match(/<div class="usage-hero-grid[^"]*">[\s\S]*?<div class="usage-lower-panel"/) || [''])[0];
+    assert.equal((twoPoolHero.match(/class="usage-hero-card"/g) || []).length, 4, '两个积分池 + 订阅余量 + 今日消耗应共 4 张 Hero 卡');
+    assert.match(twoPoolHero, /class="usage-hero-grid is-cols-2"/, '4 张 Hero 卡应启用 2×2 双列栅格修饰类');
+    assert.doesNotMatch(twoPoolPage, /6,655|7,155/, '双积分池场景同样不得跨池相加');
+    assert.ok(twoPoolPage.includes('>国 6k · 际 640</span>'), '双 WB 积分池手机摘要条应按国/际简称展示紧凑分池数值');
+  }
+
+  // 3.3 新工作台挂载时手动刷新必须携带 stream_multi=1。
+  {
+    const { ctx, pending } = createFixture();
+    ctx.state.engineAccounts = {
+      agy: { active: 'agy-main', items: [{ id: 'agy-main', name: 'Antigravity 主号' }, { id: 'agy-2', name: 'Antigravity 备用号' }] },
+      workbuddy: { active: 'wb-main', items: [{ id: 'wb-main', name: 'WB 主号' }] },
+    };
+    ctx.state.accountQuotas = {};
+    ctx.state.usageDays = 7;
+    ctx.state.usageTab = 'analytics';
+    const streamAnalytics = {...data.analytics, days: 7};
+    ctx.state.usageCache = {
+      cache_schema_version: 2, analytics: streamAnalytics, usage: streamAnalytics,
+      quotas: data.quotas, custom_providers: [], gateways: [], active_cooldowns: data.activeCooldowns,
+    };
+    const refreshPromise = ctx.refreshUsageView(true, true, true);
+    const summaryReq = pending.find(row => String(row.url).startsWith('/api/usage/summary'));
+    assert.ok(summaryReq, '手动刷新应发起 /api/usage/summary 请求');
+    assert.match(summaryReq.url, /[?&]stream_multi=1(?:&|$)/, '新工作台挂载时手动刷新必须携带 stream_multi=1');
+    summaryReq.resolve({
+      days: 7, analytics: streamAnalytics, usage: streamAnalytics,
+      quotas: data.quotas, custom_providers: [], gateways: [], active_cooldowns: [],
+    });
+    assert.equal(await refreshPromise, true, '携带 stream_multi=1 的手动刷新应正常完成');
+  }
 
   // 4. 点击左侧账号原地切换右侧详情，绝不叠罗汉多开。
   await ctx.openUsageSheet(false, 'analytics');
@@ -367,6 +535,16 @@ function buildUsageData() {
   // 5. 单账号右侧：同款双轴趋势卡（堆叠柱 + 等效费用折线 + 统一概览卡）与 5 列两行防叠字模型明细（含费用）。
   const detailHtml = detailEl.innerHTML;
   assert.match(detailHtml, /class="usage-quota-pair/, '单账号详情缺少 .usage-quota-pair');
+  // 单账号详情首屏置顶双栏合并：标题下方直接并排今日消耗与 429 周期卡，不再渲染独立黄/红框。
+  assert.doesNotMatch(detailHtml, /usage-detail-cooldowns/, '单账号详情不再渲染独立 429 冷却框');
+  const detailHeadIdx = detailHtml.indexOf('class="usage-detail-head"');
+  const detailStripIdx = detailHtml.indexOf('<div class="usage-acct-consumption-strip');
+  const detailQuotaIdx = detailHtml.indexOf('<div class="usage-quota-pair');
+  assert.ok(detailHeadIdx >= 0 && detailStripIdx > detailHeadIdx && detailQuotaIdx > detailStripIdx, '双栏消耗条应置顶在账号标题下方、配额/积分区上方');
+  assert.match(detailHtml, /class="usage-consume-card is-cycle is-exact is-rate-limited is-err" role="status"/, '整号 429 右卡应始终渲染并带 is-err 状态类');
+  assert.match(detailHtml, /整号 429 · 本周期消耗/, '右卡标题应融合整号 429 与本周期消耗');
+  assert.match(detailHtml, /usage-consume-tag is-cd"[^>]*>剩 2m</, '右卡应展示剩余倒计时');
+  assert.match(detailHtml, /整号限流冷却中/, '右卡应展示整号限流说明');
   assert.match(detailHtml, /<section class="chart-card usage-trend-card usage-acct-chart" data-usage-trend-scope="account" data-usage-acct-engine="agy" data-usage-acct-id="agy-main" aria-label="每日用量趋势">/, '单账号详情应使用与总览同款的 .usage-trend-card.usage-acct-chart 结构');
   assert.match(detailHtml, /<div class="chart-head">[\s\S]*?<div class="chart-head-left"><strong>每日用量趋势<\/strong><\/div>[\s\S]*?<div class="usage-range-pills"/, '单账号趋势卡头部应统一为 .chart-head 且保留 .usage-range-pills');
   assert.match(detailHtml, /class="usage-trend-body"/, '单账号趋势卡缺少 .usage-trend-body');
@@ -391,6 +569,25 @@ function buildUsageData() {
   assert.ok(modelRows.length >= 1, '今日模型明细应至少有一行');
   for (const row of modelRows) {
     assert.match(row, /<div class="usage-mt-model-cell">\s*<div class="usage-mt-model-main">[\s\S]*?<\/div>\s*<div class="usage-mt-io mono">/, '模型明细行应为 .usage-mt-model-cell 两行防叠字结构');
+  }
+  const mtIoBlocks = detailHtml.match(/<div class="usage-mt-io mono">[\s\S]*?<\/div>/g) || [];
+  assert.equal(mtIoBlocks.length, 3, '近 7 天 3 个模型行均应渲染 .usage-mt-io 拆分容器');
+  for (const ioHtml of mtIoBlocks) {
+    assert.match(ioHtml, /<span class="usage-mt-io-item is-in"[^>]*><i class="usage-io-dot" aria-hidden="true"><\/i><span class="usage-io-k">输入<\/span> <em>[\d.,]+[kMB]?<\/em><\/span>/, '模型明细输入项应带语义色点与完整中文标签');
+    assert.match(ioHtml, /<span class="usage-mt-io-item is-cache"[^>]*><i class="usage-io-dot" aria-hidden="true"><\/i><span class="usage-io-k">缓存<\/span> <em>[\d.,]+[kMB]?<\/em><\/span>/, '模型明细缓存项应带语义色点与完整中文标签');
+    assert.match(ioHtml, /<span class="usage-mt-io-item is-out"[^>]*><i class="usage-io-dot" aria-hidden="true"><\/i><span class="usage-io-k">输出<\/span> <em>[\d.,]+[kMB]?<\/em><\/span>/, '模型明细输出项应带语义色点与完整中文标签');
+    assert.doesNotMatch(ioHtml, /入 <em>|缓 <em>|出 <em>|思 <em>/, '模型明细不应残留旧版单字词元标签');
+    assert.ok(!ioHtml.includes('is-think'), '无思考推理时不应渲染思考项');
+  }
+  // 含思考推理上报的模型行：思考作为独立胶囊并列展示。
+  {
+    const reasoningCache = JSON.parse(JSON.stringify(ctx.state.usageCache));
+    const todayRow = reasoningCache.analytics.daily.at(-1).by_account.find(row => row.engine === 'agy' && row.account_id === 'agy-main');
+    todayRow.models[0].reasoning_tokens = 320;
+    const reasoningModel = ctx.buildUsageWorkbenchModel(reasoningCache);
+    const reasoningHtml = ctx.renderUsageAccountDetail(reasoningCache, 'agy', 'agy-main', reasoningModel);
+    const reasoningIoBlocks = reasoningHtml.match(/<div class="usage-mt-io mono">[\s\S]*?<\/div>/g) || [];
+    assert.ok(reasoningIoBlocks.some(ioHtml => ioHtml.includes('<span class="usage-mt-io-item is-think"') && ioHtml.includes('<span class="usage-io-k">思考</span> <em>320</em>') && ioHtml.includes('<span class="usage-io-k">输出</span> <em>200</em>')), '存在思考推理时应渲染独立思考项，且输出数值保持独立不混入思考');
   }
   const modelCostSpans = detailHtml.match(/<span class="usage-mt-cost mono">[^<]+<\/span>/g) || [];
   assert.equal(modelCostSpans.length, 3, '近 7 天 3 个模型行均应渲染 .usage-mt-cost');
@@ -601,6 +798,42 @@ function buildUsageData() {
   assert.ok(afterHtml.includes(ctx.fmtTokens(beforeToday)), '总览仍应显示今日 Token');
   assert.ok(afterHtml.includes(ctx.fmtTokens(beforeAgyToday)), '左侧目录仍应显示账号今日 Token 消耗');
 
+  // 6.1 quotas_only 刷新合并保留已有 cycle_usage、token_usage 与 cd.cycle_usage。
+  {
+    const { ctx } = createFixture();
+    const cdCycle = {
+      scope: 'model', model: 'gemini-4-neon', bucket: 'gemini-4-neon:24h', window_label: '24h 限流周期',
+      since_ts: 1766235720, until_ts: 1766322120, total_tokens: 36800000, calls: 42, cost_usd: 12.34,
+    };
+    const oldCycle = {mode: 'exact', scope: 'model', model: 'gemini-4-neon', source: 'cooldown', since_ts: 1766235720, until_ts: 1766322120, total_tokens: 36800000, calls: 42, cost_usd: 12.34};
+    const oldToken = {total_tokens: 8888, calls: 2, models: []};
+    const oldCd = {scope: 'model', model: 'gemini-4-neon', bucket: 'gemini-4-neon:24h', until_iso: '2026-12-21T23:42:00+08:00', remaining_sec: 1200, is_429: true, cycle_usage: cdCycle};
+    const analytics = {...data.analytics};
+    ctx.state.usageCache = {
+      cache_schema_version: 2, analytics, usage: analytics,
+      quotas: [{
+        engine: 'agy', logged_in: true, active_account_id: 'agy-main', account_id: 'agy-main',
+        cycle_usage: oldCycle, token_usage: oldToken, cooldowns: [{...oldCd}],
+        accounts_quotas: [{account_id: 'agy-main', is_active: true, logged_in: true, partial_rate_limited: true, rate_limited: true, cycle_usage: oldCycle, token_usage: oldToken, cooldowns: [{...oldCd}]}],
+      }],
+      custom_providers: [], gateways: [], active_cooldowns: [],
+    };
+    const newCd = {scope: 'model', model: 'gemini-4-neon', bucket: 'gemini-4-neon:24h', until_iso: '2026-12-21T23:42:00+08:00', remaining_sec: 1200, is_429: true};
+    const newCard = {
+      engine: 'agy', logged_in: true, active_account_id: 'agy-main', account_id: 'agy-main',
+      partial_rate_limited: true, rate_limited: true, cooldowns: [{...newCd}],
+      accounts_quotas: [{account_id: 'agy-main', is_active: true, logged_in: true, partial_rate_limited: true, rate_limited: true, cooldowns: [{...newCd}]}],
+    };
+    ctx.applyUsageSummary({days: 7, quotas_only: true, analytics: null, usage: null, quotas: [newCard], custom_providers: [], gateways: [], active_cooldowns: []}, 0, 0);
+    const savedCard = ctx.state.usageCache.quotas[0];
+    const savedAcct = savedCard.accounts_quotas[0];
+    assert.equal(savedAcct.cycle_usage, oldCycle, 'quotas_only 应原位保留子卡 cycle_usage');
+    assert.equal(savedAcct.token_usage, oldToken, 'quotas_only 应保留子卡 token_usage');
+    assert.equal(savedAcct.cooldowns[0].cycle_usage, cdCycle, '同 bucket+until 冷却项应继承 cd.cycle_usage');
+    assert.equal(savedCard.cycle_usage, oldCycle, 'quotas_only 应原位保留顶层卡 cycle_usage');
+    assert.equal(savedCard.cooldowns[0].cycle_usage, cdCycle, '顶层卡冷却项应继承 cd.cycle_usage');
+  }
+
   // 7. 手机窄屏（window.innerWidth = 390）：点击目录项打开 .usage-mobile-drawer.is-open，关闭恢复。
   win.innerWidth = 390;
   ctx.innerWidth = 390;
@@ -685,7 +918,7 @@ function buildUsageData() {
     ctx.state.usageCache = {cache_schema_version: 2, analytics: d.analytics, usage: d.analytics, quotas: d.quotas, custom_providers: [], gateways: [], active_cooldowns: []};
     const heroHtml = ctx.renderUsageSheetContent();
     assert.match(heroHtml, /可用 1 \/ 共 2 号 · 1 限流/, 'Hero 脚注应扣减 429 限流号并标明限流数量，且分母不含免费/无积分号');
-    assert.match(heroHtml, /class="usage-hc-label" title="WorkBuddy 剩余积分">WorkBuddy 积分</, 'Hero 卡片标题应精简并补 title');
+    assert.match(heroHtml, /class="usage-hc-label" title="WorkBuddy 国内剩余积分">WorkBuddy 国内 · 积分</, 'Hero 卡片标题应写明站点并补 title');
     assert.match(heroHtml, /class="usage-dq-label" title="[^"]+"/, '订阅子项标题应补 title 防截断');
   }
 
@@ -699,13 +932,14 @@ function buildUsageData() {
       {...agy.accounts_quotas[0], is_active: false, rate_limited: true},
       {...agy.accounts_quotas[1], is_active: true, rate_limited: false, cooldowns: []},
     ];
-    d.activeCooldowns = [{ engine: 'agy', model: 'gemini-4-neon', account_id: 'agy-main', remaining_sec: 120, until_cn: '12:00', reason: '429' }];
+    d.activeCooldowns = [{ engine: 'agy', scope: 'account', bucket: 'all', model: '', account_id: 'agy-main', remaining_sec: 120, until_cn: '12:00', reason: '429' }];
     ctx.state.usageDays = 7;
     ctx.state.usageSelection = { kind: 'overview' };
     ctx.state.usageCache = {cache_schema_version: 2, analytics: d.analytics, usage: d.analytics, quotas: d.quotas, custom_providers: [], gateways: [], active_cooldowns: d.activeCooldowns};
     const alertPage = ctx.renderUsageSheetContent();
     assert.match(alertPage, /class="usage-focus-alert is-err"/, '应渲染异常告警卡');
-    assert.doesNotMatch(alertPage, /data-usage-switch-acct="agy-2"/, '告警卡不得推荐切换到当前已激活账号');
+    assert.doesNotMatch(alertPage, /data-usage-switch-acct/, '告警卡不再提供切至备用号按钮');
+    assert.doesNotMatch(alertPage, /class="usage-ab-actions"|data-usage-select="account:[^"]*"[^>]*>查看|切至/, '告警卡不得渲染查看/切至按钮');
   }
 
   // 11. 窗口标签不得出现双中点（如 Claude Opus · · 5 小时）。
@@ -841,8 +1075,9 @@ function buildUsageData() {
     ctx.state.usageCache = {cache_schema_version: 2, analytics: d.analytics, usage: d.analytics, quotas: d.quotas, custom_providers: [], gateways: [], active_cooldowns: []};
     const built = ctx.buildUsageWorkbenchModel(ctx.state.usageCache);
     const alertHtml = ctx.renderUsageFocusAlert(ctx.state.usageCache, built);
-    assert.doesNotMatch(alertHtml, /剩\s*剩/, '告警卡最早剩余时间不得出现重复「剩」');
-    assert.match(alertHtml, /最早剩 45m/, '告警卡应按真实剩余秒数排序取最早恢复时间');
+    assert.doesNotMatch(alertHtml, /剩\s*剩/, '告警卡剩余时间不得出现重复「剩」');
+    assert.doesNotMatch(alertHtml, /最早剩/, '告警卡不得使用模糊的最早剩');
+    assert.match(alertHtml, /<span class="usage-ab-strong">Antigravity 主号<\/span><span class="usage-ab-note">（<span class="usage-ab-nowrap">剩 45m<\/span>）<\/span>、<span class="usage-ab-strong">备用号<\/span><span class="usage-ab-note">（<span class="usage-ab-nowrap">剩 2h<\/span>）<\/span> 429/, '告警卡应逐个账号展示各自剩余时长');
     assert.doesNotMatch(alertHtml, /STEP STEP/, '耗尽项标题不得重复账号名前缀');
     assert.match(alertHtml, /STEP 5h 已用完/, '耗尽项应去掉重复 STEP 前缀后展示标签');
     const detailHtml = ctx.renderUsageAccountDetail(ctx.state.usageCache, 'pi', 'step', built);
@@ -1360,14 +1595,10 @@ function buildUsageData() {
     assert.match(singleHtml, /class="usage-ab-main"/, '健康提示栏应使用 .usage-ab-main 左对齐包裹徽章与文案');
     assert.match(singleHtml, /class="usage-ab-badge is-ok">提示</, '健康提示栏徽章应带 .is-ok 类');
     assert.match(singleHtml, /待签积分：WorkBuddy 国际 7/, '单个待签积分应显示具体服务名与账户名');
-    assert.match(singleHtml, /<div class="usage-ab-actions"><button type="button" class="soft-btn is-sm" data-usage-select="account:workbuddy_intl:wb-7">查看该号<\/button><\/div>/, '单个目标账号应提供「查看该号」直达按钮');
-    assert.equal(ctx.handleUsageChoice(clickDataset({ usageSelect: 'account:workbuddy_intl:wb-7' })), true, '点击快捷按钮应切换账号');
-    assert.equal(ctx.state.usageSelection.kind, 'account');
-    assert.equal(ctx.state.usageSelection.engine, 'workbuddy_intl');
-    assert.equal(ctx.state.usageSelection.accountId, 'wb-7');
-    assert.match(detailEl.innerHTML, /data-usage-acct-detail="workbuddy_intl:wb-7"/, '点击快捷按钮应打开对应账号详情');
+    assert.doesNotMatch(singleHtml, /class="usage-ab-actions"|data-usage-select|查看该号|查看 [^<]*<\/button>|切至/, '健康提示栏不得渲染查看/切至按钮');
+    assert.doesNotMatch(singleHtml, /<div class="usage-ab-actions">/, '健康提示栏不得包含按钮操作区');
 
-    // 21b. 健康态多账号分组、超过 3 个截断附完整 title、临期积分提示与前 2 个快捷跳转按钮。
+    // 21b. 健康态多账号分组完整列出全部账号、临期积分提示，不再截断或提供快捷跳转按钮。
     const multiPendingCache = {
       cache_schema_version: 2,
       analytics: data.analytics,
@@ -1393,12 +1624,11 @@ function buildUsageData() {
       custom_providers: [], gateways: [], active_cooldowns: [],
     };
     const multiHtml = ctx.renderUsageFocusAlert(multiPendingCache, ctx.buildUsageWorkbenchModel(multiPendingCache));
-    assert.match(multiHtml, /4 个待签积分：WorkBuddy 国际 1、3、5 等 4 个/, '超过 3 个待签账号应显示前 3 个并附「等 4 个」');
+    assert.match(multiHtml, /4 个待签积分：WorkBuddy 国际 1、3、5、WorkBuddy 国内 hym/, '超过 3 个待签账号应完整列出全部具体账号');
+    assert.doesNotMatch(multiHtml, /等\s*\d+\s*个/, '待签账号不得折叠为等 N 个');
     assert.match(multiHtml, /积分临期：WorkBuddy 国际 3/, '临期积分应显示具体服务名与账户名');
     assert.match(multiHtml, /title="4 个待签积分：WorkBuddy 国际 1、3、5、WorkBuddy 国内 hym · 积分临期：WorkBuddy 国际 3"/, 'title 属性应包含完整待签与临期账户列表');
-    assert.match(multiHtml, /data-usage-select="account:workbuddy_intl:wb-1" title="查看 WorkBuddy 国际 1">查看 1<\/button>/, '多账号应提供第 1 个紧凑跳转按钮');
-    assert.match(multiHtml, /data-usage-select="account:workbuddy_intl:wb-3" title="查看 WorkBuddy 国际 3">查看 3<\/button>/, '多账号应提供第 2 个紧凑跳转按钮');
-    assert.doesNotMatch(multiHtml, /data-usage-select="account:workbuddy_intl:wb-5"/, '多账号快捷跳转按钮最多显示前 2 个');
+    assert.doesNotMatch(multiHtml, /class="usage-ab-actions"|data-usage-select|查看 [^<]*<\/button>|切至/, '健康提示栏多账号时也不得渲染查看/切至按钮');
 
     // 21c. 存在 429 告警时，副文案 .usage-ab-sub 也应带具体待签与临期账户名单。
     const errWithCreditsCache = {
@@ -1421,7 +1651,7 @@ function buildUsageData() {
       ],
     };
     const errHtml = ctx.renderUsageFocusAlert(errWithCreditsCache, ctx.buildUsageWorkbenchModel(errWithCreditsCache));
-    assert.match(errHtml, /class="usage-focus-alert is-err"/);
+    assert.match(errHtml, /class="usage-focus-alert is-err is-multiline"/);
     assert.match(errHtml, /class="usage-ab-sub" title="待签积分：WorkBuddy 国际 7 · 积分临期：WorkBuddy 国际 7">待签积分：WorkBuddy 国际 7 · 积分临期：WorkBuddy 国际 7<\/span>/, '存在 429 时副文案也应列出具体待签与临期账户');
 
     // 21d. 模型明细 0 费用与小额费用（4 位小数）渲染校验。

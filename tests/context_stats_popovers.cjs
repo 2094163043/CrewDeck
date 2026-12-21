@@ -2,11 +2,14 @@
 const assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm');
 const nodes=new Map();
 function node(id){
-  if(!nodes.has(id))nodes.set(id,{hidden:true,style:{},dataset:{},events:{},classList:{toggle(){}},
+  if(!nodes.has(id))nodes.set(id,{hidden:true,style:{},dataset:{},events:{},classList:{toggle(){},add(){},remove(){},contains(){return false;}},
     addEventListener(type,callback){this.events[type]=callback;},setAttribute(name,value){this[name]=value;},
     focus(){},remove(){},getBoundingClientRect(){return {left:140,top:450};},offsetWidth:320});
   return nodes.get(id);
 }
+// 悬停气泡必须是「标题 + 已用/剩余占比 + Token 明细」三行结构。
+const indexHtml=fs.readFileSync(require.resolve('../static/index.html'),'utf8');
+assert.match(indexHtml,/id="contextHoverTip"[\s\S]*?ctx-tip-title[^>]*>上下文窗口：[\s\S]*?id="contextHoverTipPct"[\s\S]*?id="contextHoverTipTokens"/);
 const env={navigator:{},window:node('window'),document:Object.assign(node('document'),{getElementById:node}),
   localStorage:{getItem:()=>null},requestAnimationFrame(){},innerWidth:900,innerHeight:700};
 vm.runInNewContext(fs.readFileSync(require.resolve('../static/app.js'),'utf8').replace('  init();',
@@ -71,6 +74,22 @@ for(const depth of ['low','medium','high','xhigh'])assert.equal(env.pricingFor('
   env.updateConversationMeters();
   assert.equal(env.computeActiveContextStats().activeUsed,25);
   assert.match(node('contextChipText').textContent,/25%$/);
+  // 圆环进度弧按 25% 更新，三行气泡的两行动态文案同步展示已用/剩余与 Token 明细。
+  const arc25=String(node('contextWindowArc')['stroke-dasharray']).split(/\s+/).map(Number);
+  assert.equal(arc25.length,2);
+  assert.ok(Math.abs(arc25[0]-25*40.84/100)<0.05,`25% 圆环弧长异常：${arc25[0]}`);
+  assert.equal(arc25[1],40.84);
+  assert.equal(node('contextHoverTipPct').textContent,'25% 已用（剩余 75%）');
+  assert.equal(node('contextHoverTipTokens').textContent,'已用 25 Tokens，共 100');
+  // 若浮层处于打开态先正常收起，再在关闭态验证三行气泡悬停显隐。
+  if(!context.hidden)await ctxClick();
+  node('contextChipBtn').hidden=false;
+  node('contextChipBtn').events.pointerenter({pointerType:'mouse'});
+  assert.equal(node('contextHoverTip').hidden,false);
+  assert.equal(node('contextHoverTip')['aria-hidden'],'false');
+  node('contextChipBtn').events.pointerleave();
+  assert.equal(node('contextHoverTip').hidden,true);
+  assert.equal(node('contextHoverTip')['aria-hidden'],'true');
   let peekRequests=0;
   if(!context.hidden)await ctxClick();
   env.setBefore(1);
@@ -87,6 +106,12 @@ for(const depth of ['low','medium','high','xhigh'])assert.equal(env.pricingFor('
   state.messages=[...history,live];
   env.updateConversationMeters();
   assert.match(node('contextChipText').textContent,/60%$/);
+  // 60% 时圆环弧长与气泡文案继续同步刷新。
+  const arc60=String(node('contextWindowArc')['stroke-dasharray']).split(/\s+/).map(Number);
+  assert.ok(Math.abs(arc60[0]-60*40.84/100)<0.05,`60% 圆环弧长异常：${arc60[0]}`);
+  assert.equal(arc60[1],40.84);
+  assert.equal(node('contextHoverTipPct').textContent,'60% 已用（剩余 40%）');
+  assert.equal(node('contextHoverTipTokens').textContent,'已用 60 Tokens，共 100');
   assert.match(context.innerHTML,/已使用 60\.0%/);
   assert.match(context.innerHTML,/缓存复用上下文<\/span><b>40/);
   assert.equal(env.mergeLiveMessages([...history,shell]).at(-1).stage_metrics,live.stage_metrics);

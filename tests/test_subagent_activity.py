@@ -165,6 +165,7 @@ def test_natural_language_command_description(engine):
     ('node tools/build_js_bundle.mjs', '构建前端产物'),
     ('python3 scripts/compress_static_assets.py', '构建前端产物'),
     ('npm run build', '构建前端产物'),
+    ('bash scripts/bluegreen_deploy.sh --check', '执行蓝绿发布或巡检'),
     ('sha256sum static/app.js', '校验文件一致性'),
     ('cmp a.txt b.txt', '校验文件一致性'),
     ('podman exec app pytest -q', '容器内验证：podman exec app pytest -q'),
@@ -204,7 +205,7 @@ PY"""
     'Bearer abcdef123456',
     'sk-abcdefghijklmnop',
     'API_KEY=abcdef',
-    'MY_TOKEN="abcdef"',  # privacy-audit: ignore
+    'MY_TOKEN="abcdef"',
     "PASSWORD='abcdef'",
     'GITHUB_SECRET=abcdef',
 ])

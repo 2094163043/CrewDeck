@@ -70,7 +70,7 @@ function sourceApp() {
 function engineRows() {
   return [
     {
-      id: 'pi', name: 'Pi Coding Agent', installed: true, logged_in: true, default_exit: 'direct',
+      id: 'pi', name: 'Pi Coding Agent', installed: true, logged_in: true, default_exit: 'oracle_sg',
       default_model: 'google-ai-ultra/gemini-4-carbon',
       efforts: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
       preset_models: [
@@ -80,7 +80,7 @@ function engineRows() {
       ],
     },
     {
-      id: 'agy', name: 'AGY (Gemini)', installed: true, logged_in: true, default_exit: 'direct',
+      id: 'agy', name: 'AGY (Gemini)', installed: true, logged_in: true, default_exit: 'oracle_sg',
       default_model: 'gemini-4-neon-high', efforts: [''],
       preset_models: [
         { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (low)' },
@@ -90,7 +90,7 @@ function engineRows() {
       ],
     },
     {
-      id: 'codex', name: 'Codex', installed: true, logged_in: true, default_exit: 'direct',
+      id: 'codex', name: 'Codex', installed: true, logged_in: true, default_exit: 'oracle_sg',
       default_model: 'gpt-5', efforts: ['', 'low', 'high', 'xhigh'],
       preset_models: [{ id: 'gpt-5', label: 'GPT-5', efforts: ['', 'low', 'high', 'xhigh'] }],
     },
@@ -109,7 +109,7 @@ function createMock() {
       pi: {
         acc_step_pi: {
           name: 'STEP', provider_id: 'custom_step', provider_name: 'STEP', protocol: 'openai',
-          model: 'step-5', models: ['step-5', 'step-5-preview'], default_exit: 'direct',
+          model: 'step-5', models: ['step-5', 'step-5-preview'], default_exit: 'oracle_sg',
         },
       },
     },
@@ -125,7 +125,7 @@ function createMock() {
       { id: 'custom_step', name: 'STEP', protocol: 'openai', default_model: 'step-5', models: ['step-5', 'step-5-preview'], has_key: true },
     ],
     uiPrefs: {
-      last_engine: 'agy', last_model: 'gemini-4-neon-high', last_effort: '', last_permission_mode: 'auto', last_exit: 'direct',
+      last_engine: 'agy', last_model: 'gemini-4-neon-high', last_effort: '', last_permission_mode: 'auto', last_exit: 'oracle_sg',
       default_subagent: 'codex', default_subagent_model: 'gpt-5', default_subagent_effort: '', default_subagent_account: '',
       // 故意不写 Pi 锁表：验证旧偏好只有网关模型/账号引用时也能反查归属，不被默认账号承接。
       subagent_models: {
@@ -168,7 +168,7 @@ function bootstrapPayload() {
     threads: [],
     thread_history_enabled: true,
     workspaces: [{ id: 'demo', name: '测试项目', path: '/test/demo' }],
-    exits: [{ id: 'direct', name: '新加坡直出', short_name: '新加坡直出', mode: 'direct', active: true, ok: true }],
+    exits: [{ id: 'oracle_sg', name: '新加坡直出', short_name: '新加坡直出', mode: 'direct', active: true, ok: true }],
     ui_prefs: mock.uiPrefs,
     slash_capabilities: { compact: true, diff: true, native: true, discovery: true },
     subagent_runtime_defaults: { default_subagent_timeout: 300, delegate_review_rounds: 2, subagent_lock_wait_sec: 180, delegate_max_parallel: 4 },

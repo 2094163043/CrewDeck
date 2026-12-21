@@ -23,12 +23,12 @@ def normalized() -> dict:
 
 
 def test_builtin_snapshot_is_complete_and_slim():
-    """内置 47 项官方数据保留必要摘要，不含图标、下载归档与哈希。"""
+    """内置 46 项官方数据保留必要摘要，不含图标、下载归档与哈希。"""
     assert snapshot.ACP_REGISTRY_URL == 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json'
     assert snapshot.ACP_REGISTRY_SNAPSHOT_VERSION == '1.0.0'
     assert snapshot.ACP_REGISTRY_SNAPSHOT_AT.endswith('UTC+8')
     assert isinstance(snapshot.ACP_REGISTRY_BUILTIN_AGENTS, tuple)
-    assert len(snapshot.ACP_REGISTRY_BUILTIN_AGENTS) == 47
+    assert len(snapshot.ACP_REGISTRY_BUILTIN_AGENTS) == 46
     ids = [item['id'] for item in snapshot.ACP_REGISTRY_BUILTIN_AGENTS]
     assert len(ids) == len(set(ids))
     required = {'id', 'name', 'version', 'description', 'repository', 'website', 'authors', 'distribution'}
@@ -46,7 +46,7 @@ def test_builtin_snapshot_is_complete_and_slim():
 def test_full_snapshot_counts_and_unique_extensions(normalized):
     """核心去重及旧 ID 过滤后恰好得到 36 个扩展 ACP 代理。"""
     assert normalized['version'] == '1.0.0'
-    assert normalized['total_raw'] == 47
+    assert normalized['total_raw'] == 46
     assert len(normalized['entries']) == 36
     assert sum(item['arm64_compatible'] for item in normalized['entries']) == 34
     ids = [item['cli_id'] for item in normalized['entries']]
@@ -56,7 +56,7 @@ def test_full_snapshot_counts_and_unique_extensions(normalized):
 
 
 def test_core_engine_map_is_exact_and_not_duplicated(normalized):
-    """九个核心引擎映射完整，Kimi 两个官方 ID 合并且不进入扩展列表。"""
+    """八个核心引擎映射完整，Kimi 两个官方 ID 合并且不进入扩展列表。"""
     assert normalized['core_map'] == {
         'agy': ['antigravity-acp'],
         'claude': ['claude-acp'],
@@ -65,7 +65,6 @@ def test_core_engine_map_is_exact_and_not_duplicated(normalized):
         'kimi': ['kimi', 'kimi-code'],
         'glm': ['glm-acp-agent'],
         'workbuddy': ['codebuddy-code'],
-        'muse': ['muse-code'],
         'pi': ['pi-acp'],
     }
     extension_ids = {item['cli_id'] for item in normalized['entries']}

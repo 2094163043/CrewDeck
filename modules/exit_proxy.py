@@ -294,7 +294,7 @@ class LocalExitProxyRouter:
         self._renewals = {}
 
     def _direct_exit_id(self) -> str:
-        """按当前出口表动态识别默认直连出口（兼容 direct）。"""
+        """按当前出口表动态识别默认直连出口（兼容 oracle_sg）。"""
         return get_default_direct_exit_id(self.exits)
 
     def reload_exits(self, exits: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -646,7 +646,7 @@ class LocalExitProxyRouter:
             if snapshot is None:
                 snapshot = (self.snapshot.db.get_setting(self.snapshot.key) or {}).get('value', [])
             cached = next((item['probe'] for item in snapshot if item['id'] == exit_id), {})
-        direct = (self.exits.get(exit_id) or {}).get('mode') == 'direct' or exit_id == 'direct'
+        direct = (self.exits.get(exit_id) or {}).get('mode') == 'direct' or exit_id == 'oracle_sg'
         if direct or (cached.get('ok') and time.time() - cached.get('_ts', cached.get('checked_at', 0)) < 300):
             pending = self._renewals.get(exit_id)
             if not pending or pending.done():

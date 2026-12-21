@@ -41,6 +41,8 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(af, 'HOME_DIR', home)
     monkeypatch.setattr(cli_powertools, 'HOME_DIR', home)
     monkeypatch.setattr(gb, 'HOME_DIR', home)
+    # 验收进程可能继承线上 HUB_ACCESS_MODE=password，测试客户端统一按私网免登模式运行。
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
     af._MEM_EXHAUSTED.clear()
     # 积分快照按库路径隔离，但跨测试仍可能残留同名临时库，前后都清空。
     af._MEM_CREDIT_SNAPSHOTS.clear()
@@ -110,27 +112,27 @@ def test_cooldown_and_workbuddy_model_bucket(db):
     assert af.get_account_cooldown(db, 'workbuddy', A1, 'claude-sonnet') is None
     hit = af.get_account_cooldown(db, 'workbuddy', A1, 'deepseek-v4.1-flash')
     assert hit and hit['bucket'] == 'deepseek-v4.1-flash'
-    # 积分耗尽记成 all 桶，覆盖该账号全部模型。
+    # 积分耗尽写入独立 credits 桶，不再占用整号 429 的 all 桶。
     af.mark_account_exhausted(db, 'workbuddy', A2, 'claude-sonnet', reason='积分已用尽')
     all_hit = af.get_account_cooldown(db, 'workbuddy', A2, 'deepseek-v4.1-flash')
-    assert all_hit and all_hit['bucket'] == 'all'
+    assert all_hit and all_hit['bucket'] == '__credits__'
     af.clear_account_cooldown(db, 'workbuddy', A1)
     assert af.get_account_cooldown(db, 'workbuddy', A1, 'deepseek-v4.1-flash') is None
     assert af.get_account_cooldown(db, 'workbuddy', A2, 'claude-sonnet') is not None
 
 
 def test_workbuddy_plan_exhausted_all_bucket_and_rate_limit_isolation(db):
-    # 套餐/总积分耗尽文案：软失败与硬失败判定均命中，冷却必须记成 all 桶。
+    # 套餐/总积分耗尽文案：软失败与硬失败判定均命中，冷却写入独立 credits 桶。
     exhausted_msg = ('429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：'
                      'https://www.codebuddy.cn/profile/usage')
     assert af.is_soft_quota_exhausted_content(exhausted_msg) is True
     assert af.is_quota_exhausted_error(exhausted_msg) is True
     af.mark_account_exhausted(db, 'workbuddy', A1, 'deepseek-v4.1-flash', reason=exhausted_msg)
     hit = af.get_account_cooldown(db, 'workbuddy', A1, 'deepseek-v4.1-flash')
-    assert hit and hit['bucket'] == 'all'
-    # all 桶对同账号的其它模型同样生效。
+    assert hit and hit['bucket'] == '__credits__'
+    # credits 桶对同账号的其它付费模型同样生效。
     other = af.get_account_cooldown(db, 'workbuddy', A1, 'glm-5.3-flash')
-    assert other and other['bucket'] == 'all'
+    assert other and other['bucket'] == '__credits__'
 
     # 单模型频控文案不含套餐耗尽特征，仍只冷却触发模型，不影响其它模型。
     af.clear_account_cooldown(db, 'workbuddy', A1)
@@ -158,7 +160,7 @@ def test_workbuddy_international_english_credits_exhaustion(db):
         assert af.is_quota_exhausted_error(text) is True
         af.mark_account_exhausted(db, 'workbuddy', A1, 'deepseek-v4.1-flash', reason=text)
         hit = af.get_account_cooldown(db, 'workbuddy', A1, 'glm-5.3-flash')
-        assert hit and hit['bucket'] == 'all'
+        assert hit and hit['bucket'] == '__credits__'
     # 普通鉴权和网络错误不得被新增英文特征误判。
     for text in ('401 Unauthorized', 'Network connection failed', 'Please try again later'):
         assert af.is_soft_quota_exhausted_content(text) is False
@@ -457,7 +459,7 @@ def test_select_failover_account_prefers_earliest_credit_expiry(db, monkeypatch)
         login_workbuddy(ident)
     af.record_credit_quota_snapshots(db, 'workbuddy', [
         credit_card(A1, remain=500, expire_ts=now + 10 * 86400),
-        credit_card(A2, remain=20, expire_ts=now + 86400),
+        credit_card(A2, remain=40, expire_ts=now + 86400),
         credit_card(A3, remain=100, expire_ts=now + 2 * 86400),
     ], now=now)
     picked = asyncio.run(af.select_failover_account(db, 'workbuddy', A1))
@@ -566,7 +568,7 @@ def test_switch_next_available_account_prefers_earliest_credit(db):
         login_workbuddy(ident, 'International' if ident == A4 else 'China')
     af.record_credit_quota_snapshots(db, 'workbuddy', [
         credit_card('default', remain=500, expire_ts=now + 10 * 86400),
-        credit_card(A2, remain=20, expire_ts=now + 86400),
+        credit_card(A2, remain=40, expire_ts=now + 86400),
         credit_card(A3, remain=100, expire_ts=now + 2 * 86400),
         credit_card(A4, remain=100, expire_ts=now + 3600),  # 国际站更早但不同域
     ], now=now)
@@ -660,7 +662,7 @@ def test_zero_rate_model_skips_expiring_credits_pre_switch(db, tmp_path, monkeyp
         login_workbuddy(ident, 'China')
     af.record_credit_quota_snapshots(db, 'workbuddy', [
         credit_card(A1, remain=500, expire_ts=now + 10 * 86400),
-        credit_card(A2, remain=20, expire_ts=now + 86400),
+        credit_card(A2, remain=40, expire_ts=now + 86400),
         credit_card(A3, remain=100, expire_ts=now + 2 * 86400),
     ], now=now)
 

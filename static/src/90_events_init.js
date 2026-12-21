@@ -1,6 +1,79 @@
   // 页面事件、分支会话与初始化。
+  // 统一移动端返回栈桥接：优先取同作用域常量，兼容仅加载单模块源码的测试环境。
+  function tailaiOverlayHistoryApi() {
+    try {
+      if (typeof TailAIOverlayHistory !== 'undefined') return TailAIOverlayHistory;
+      if (typeof window !== 'undefined' && window.TailAIOverlayHistory) return window.TailAIOverlayHistory;
+      if (typeof globalThis !== 'undefined' && globalThis.TailAIOverlayHistory) return globalThis.TailAIOverlayHistory;
+    } catch (_) {}
+    return null;
+  }
+  // 问题快跳列表接入统一返回栈：打开压栈、主动关闭出栈，系统返回仅关闭栈顶一层。
+  (function installQuestionQuickSheetHistory() {
+    if (typeof openQuestionQuickSheet !== 'function' || typeof closeQuestionQuickSheet !== 'function') return;
+    if (openQuestionQuickSheet.__tailaiOverlayHistoryWrapped) return;
+    const originalOpen = openQuestionQuickSheet;
+    const originalClose = closeQuestionQuickSheet;
+    const quickSheetEl = () => {
+      try {
+        if (typeof $ === 'function') return $('questionQuickSheet');
+        if (typeof document !== 'undefined' && typeof document.getElementById === 'function') return document.getElementById('questionQuickSheet');
+      } catch (_) {}
+      return null;
+    };
+    const wrappedOpen = function () {
+      const sheet = quickSheetEl();
+      const wasHidden = !sheet || sheet.hidden;
+      const result = originalOpen.apply(this, arguments);
+      if (wasHidden && sheet && !sheet.hidden) {
+        tailaiOverlayHistoryApi()?.pushLayer?.('question-quick-sheet', () => {
+          if (typeof closeQuestionQuickSheet === 'function') closeQuestionQuickSheet({ fromPopstate: true });
+        });
+      }
+      return result;
+    };
+    wrappedOpen.__tailaiOverlayHistoryWrapped = true;
+    openQuestionQuickSheet = wrappedOpen;
+    const wrappedClose = function (opts = null) {
+      const sheet = quickSheetEl();
+      const wasOpen = Boolean(sheet && !sheet.hidden);
+      const result = originalClose.apply(this, arguments);
+      if (wasOpen && !(opts && (opts.fromPopstate || opts.fromPop || opts.fromStackCleanup))) {
+        tailaiOverlayHistoryApi()?.removeLayer?.('question-quick-sheet');
+      }
+      return result;
+    };
+    wrappedClose.__tailaiOverlayHistoryWrapped = true;
+    closeQuestionQuickSheet = wrappedClose;
+  })();
+  function bindChatJumpControls(){
+    const nav=msgNavState;if(nav.jumpBound)return;nav.jumpBound=true;
+    const sheet=$('questionQuickSheet'),closeBtn=$('questionQuickClose'),backdrop=$('questionQuickBackdrop'),list=$('questionQuickList');
+    const toggleSheet=()=>{if(!sheet)return;if(sheet.hidden)openQuestionQuickSheet();else closeQuestionQuickSheet();};
+    closeBtn?.addEventListener('click',()=>closeQuestionQuickSheet());
+    backdrop?.addEventListener('click',()=>closeQuestionQuickSheet());
+    list?.addEventListener('click',event=>{const button=event.target?.closest?.('button[data-q-index]');if(!button)return;navJumpQuestionIndex(button.dataset.qIndex);});
+    document.addEventListener('click',event=>{
+      const title=event.target?.closest?.('#activeThreadTitle');
+      if(!title||title.dataset?.hasQuestions!=='true')return;
+      event.preventDefault?.();event.stopPropagation?.();
+      toggleSheet();
+    });
+    window.addEventListener('resize',()=>{if(sheet&&!sheet.hidden&&typeof positionQuestionQuickSheet==='function')positionQuestionQuickSheet();});
+    if(sheet){
+      let touch=null;
+      const narrow=()=>Boolean(window.matchMedia?.('(max-width:600px)').matches);
+      const start=event=>{if(!narrow())return;const t=event.touches?.[0];if(!t)return;touch={y:t.clientY,dy:0};if(sheet.style)sheet.style.transition='none';};
+      const move=event=>{if(!touch)return;const t=event.touches?.[0];if(!t)return;const dy=Math.max(0,t.clientY-touch.y);touch.dy=dy;if(dy>0&&sheet.style)sheet.style.transform=`translateY(${dy}px)`;};
+      const end=()=>{if(!touch)return;const dy=touch.dy;touch=null;if(sheet.style){sheet.style.transition='';sheet.style.transform='';}if(dy>48)closeQuestionQuickSheet();};
+      for(const el of [sheet.querySelector?.('.q-quick-grab'),sheet.querySelector?.('header')]){
+        if(!el)continue;el.addEventListener('touchstart',start,{passive:true});el.addEventListener('touchmove',move,{passive:true});el.addEventListener('touchend',end,{passive:true});el.addEventListener('touchcancel',end,{passive:true});
+      }
+    }
+  }
   function bindMsgNav(){
     const nav=msgNavState,root=$('msgNav'),panel=$('msgNavPanel'),sc=$('chatScroll');if(!root||nav.bound)return;nav.bound=true;
+    bindChatJumpControls();
     const unlock=()=>{nav.lock=null;};
     for(const event of ['wheel','touchstart','pointerdown'])sc.addEventListener(event,unlock,{passive:true});
     sc.addEventListener('scroll',()=>scheduleMsgNav(),{passive:true});window.addEventListener('resize',()=>scheduleMsgNav(false,true));
@@ -52,12 +125,17 @@
       event.preventDefault();event.stopPropagation();if(event.timeStamp-lastWheel<90)return;lastWheel=event.timeStamp;navJump(nav.current+Math.sign(event.deltaY),true);
     },{passive:false});
     const close=(focus=true)=>{panel.hidden=true;if(focus)$('msgNavCount').focus();scheduleMsgNav(true);};
-    document.addEventListener('pointerdown',e=>{if(!panel.hidden&&!root.contains(e.target))close(false);});
+    document.addEventListener('pointerdown',e=>{
+      if(!panel.hidden&&!root.contains(e.target))close(false);
+      const quickSheet=$('questionQuickSheet'),quickTitle=$('activeThreadTitle');
+      if(quickSheet&&!quickSheet.hidden&&!quickSheet.contains(e.target)&&!(quickTitle&&quickTitle.contains?.(e.target)))closeQuestionQuickSheet();
+    });
     root.addEventListener('click',event=>{
       if(skip&&event.detail&&(skip===event.target||skip.contains(event.target))){skip=null;return;}
       const button=event.target.closest('button');if(!button)return;const action=button.dataset.nav;
       const index=button.dataset.navIndex??button.dataset.navTrackIndex;if(index!==undefined){navJump(nav.rows.findIndex(row=>row.index===Number(index)));return;}
       if(action==='prev'||action==='next'){navJump(nav.current+(action==='next'?1:-1));return;}
+      if(action==='prev-user'){navJumpPrevUser();return;}
       if(action==='top'||action==='bottom'){unlock();sc.scrollTo({top:action==='top'?0:sc.scrollHeight,behavior:'smooth'});return;}
       if(action==='older'){$('olderMessages').click();return;}
       if(action==='toggle'&&panel.hidden){panel.hidden=false;navPreview(null);$('msgNavSearch').focus();}
@@ -67,6 +145,13 @@
     });
     $('msgNavSearch').addEventListener('input',event=>{nav.query=event.target.value.trim().toLowerCase();unlock();scheduleMsgNav(true);});
     document.addEventListener('keydown',event=>{
+      if(event.key==='Escape'){const quickSheet=$('questionQuickSheet');if(quickSheet&&!quickSheet.hidden){event.preventDefault?.();closeQuestionQuickSheet();return;}}
+      const titleTrigger=event.target?.closest?.('#activeThreadTitle');
+      if(titleTrigger&&(event.key==='Enter'||event.key===' ')){
+        event.preventDefault?.();
+        if(titleTrigger.dataset?.hasQuestions==='true'){const quickSheet=$('questionQuickSheet');if(quickSheet){if(quickSheet.hidden)openQuestionQuickSheet();else closeQuestionQuickSheet();}}
+        return;
+      }
       if(root.hidden||event.defaultPrevented||event.isComposing)return;
       if(event.key==='Escape'&&!panel.hidden){close();return;}
       if(!['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(event.key))return;
@@ -130,7 +215,6 @@
     } else if (res.gateway_model_efforts) state.gatewayModelEfforts = res.gateway_model_efforts;
     if (res.glm_config) state.glmConfig = res.glm_config;
     if (res.kimi_config) state.kimiConfig = res.kimi_config;
-    if (res.muse_config) state.museConfig = res.muse_config;
     if (res.engines) {
       const spec=res.engines.find(row=>row.id===engine);
       const binding=spec?.gateway_binding || state.gatewayBindings?.[engine]?.[engineGroup(engine).active];
@@ -417,6 +501,11 @@
           // 已落盘的轻快照：跳过 36 个远端配额请求与 SQLite 统计，且不改变按钮反馈。
           if (typeof refreshUsageView === 'function') void refreshUsageView(false, false, false, true);
         }, msg.forced === true ? 180 : 400);
+      } else if (manualRefreshing) {
+        // 强刷 busy 期间保持不立即排定时器，仅把工作台流式广播记到在途请求上待收尾后回填。
+        if (typeof window !== 'undefined' && typeof window.noteWorkbenchStreamQuotaRefreshed === 'function') {
+          window.noteWorkbenchStreamQuotaRefreshed(msg.forced === true);
+        }
       }
       return true;
     }
@@ -1563,7 +1652,7 @@
         });
       } else if (action === 'remind_cfg') {
         closeSheet();
-        void relay.openReminderSettingsModal({ apiFetch, showToast });
+        void relay.openReminderSettingsModal({ apiFetch, showToast, threadId: thread.id });
       }
     } catch (_) { /* 动作失败不影响会话菜单 */ }
   }
@@ -2126,6 +2215,20 @@
     // 锁定用户手动点击展开/收起的思考与工具折叠状态，防止流式重绘弹回
     $('chatStream').addEventListener('click', handleChatStreamClick);
 
+    // 主对话消息融合卡片统一事件委托：覆盖消息流与侧边分支中的主对话卡片。
+    document.addEventListener('click', event => {
+      const button = event.target?.closest?.('[data-merge-revert-ask],[data-merge-revert-confirm],[data-merge-revert-cancel],[data-merge-switch-ask],[data-merge-switch-confirm],[data-merge-switch-cancel],[data-merge-retry],[data-merge-retry-send],[data-merge-retry-cancel]');
+      if (!button || !button.closest('.main-merge-card')) return;
+      void handleMainTurnMergeAction(event, button);
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      const input = event.target?.closest?.('.main-merge-card [data-merge-retry-input]');
+      if (!input) return;
+      event.preventDefault();
+      input.closest('.merge-retry-row')?.querySelector('[data-merge-retry-send]')?.click();
+    });
+
     bindQuoteSelection();
 
     // 设置内嵌页与独立用量弹窗共用外层容器，重绘后无需重新绑定。
@@ -2197,8 +2300,11 @@
         if(btn.disabled)return;
         btn.disabled=true;
         try{
-          // 带上当前主引擎，后端据此反向同步子代理账号偏好
-          const res=await apiFetch('/api/engine-accounts/'+encodeURIComponent(engine)+'/switch-next',{method:'POST',body:JSON.stringify({main_engine:state.selectedEngine || ''})});
+          // 读取按钮携带的当前模型；为空时回退当前会话/引擎的选中模型，供后端按模型筛选与清桶。
+          const switchModel=String(switchAcct.dataset.switchNextModel||'').trim()
+            || (String(engine)===String(state.selectedEngine||'')?String(state.selectedModel||'').trim():'');
+          // 带上当前主引擎与模型：后端据此反向同步子代理账号偏好，并按模型精确切号。
+          const res=await apiFetch('/api/engine-accounts/'+encodeURIComponent(engine)+'/switch-next',{method:'POST',body:JSON.stringify({main_engine:state.selectedEngine || '',model:switchModel})});
           syncDefaultAccountMeta(res?.default_account_meta);
           if(res?.switched){
             // ui_prefs 存在时一并合并进分组响应，交由 accountChanged 落地并触发子代理同步
@@ -2919,7 +3025,7 @@
 
       const udays = e.target.closest('[data-usage-days]');
       if (udays) {
-        window.TailMotion?.syncSliders?.(true);
+        // 点击切换只触发局部渲染，不再前置强制全页滑块同步回流。
         await changeUsageDays(Number(udays.dataset.usageDays));
         return;
       }
@@ -3025,17 +3131,47 @@
       const fileBadge = e.target.closest('[data-copy-path]');
       if(fileBadge){
         const badgePath=fileBadge.dataset.copyPath||'';
-        // 非目录文件胶囊且未按 Shift/Alt 强复制修饰键：先尝试右侧单标签预览直达。
-        const directPreview=!fileBadge.classList.contains('is-dir') && !e.shiftKey && !e.altKey && badgePath
-          && typeof window.TailAIPreviewBridge?.openPreviewByPath==='function';
-        if(directPreview){
+        const isDir=fileBadge.classList.contains('is-dir')||fileBadge.dataset.fileKind==='dir';
+        // 目录胶囊直接复制并明确提示目录路径，不进入预览。
+        if(isDir){
+          showToast(await copyTextSafe(badgePath)?'已复制目录路径':'复制失败');
+          return;
+        }
+        // 本地未同步 Windows 图片不可预览：保持复制并提示。
+        if(fileBadge.classList.contains('is-local-win-img')){
+          showToast(await copyTextSafe(badgePath)?'已复制文件路径':'复制失败');
+          return;
+        }
+        // Shift/Alt 强复制修饰键：直接复制文件路径。
+        if(e.shiftKey||e.altKey){
+          showToast(await copyTextSafe(badgePath)?'已复制文件路径':'复制失败');
+          return;
+        }
+        // Ctrl/Cmd+点击：在浏览器新标签页打开独立 /file-preview。
+        if(e.ctrlKey||e.metaKey){
+          const bridge=window.TailAIPreviewBridge;
+          if(badgePath && bridge && typeof bridge.openPreviewInNewTab==='function'){
+            e.preventDefault();
+            bridge.openPreviewInNewTab(badgePath,state.workspaceDir);
+            return;
+          }
+        }
+        // 普通单击：右侧预览面板新增/切换标签页；失败时降级复制并给出具体原因。
+        const bridge=window.TailAIPreviewBridge;
+        if(badgePath && bridge && typeof bridge.openPreviewByPath==='function'){
           try{
-            const res=await window.TailAIPreviewBridge.openPreviewByPath(badgePath,state.workspaceDir);
-            if(res && res.ok===true)return; // 预览已打开（单标签复用），直接完成
+            const res=await bridge.openPreviewByPath(badgePath,state.workspaceDir);
+            if(res && res.ok===true)return;
+            const copied=await copyTextSafe(badgePath);
+            const reason=res && res.reason ? res.reason : '';
+            if(copied) showToast(reason?(reason+'，已复制路径'):'无法预览，已复制文件路径');
+            else showToast(reason?(reason+'，复制失败'):'无法预览，复制失败');
+            return;
           }catch(_){/* 预览异常时走下方降级复制 */}
         }
-        // 目录胶囊、Shift/Alt 点击或预览失败（不在工作区等）：优雅降级走原逻辑复制路径。
-        showToast(await copyTextSafe(badgePath)?'已复制文件路径':'复制失败');
+        // 预览桥不可用或异常：优雅降级走原逻辑复制路径。
+        const copiedFallback=await copyTextSafe(badgePath);
+        showToast(copiedFallback?(bridge&&typeof bridge.openPreviewByPath==='function'?'无法预览，已复制文件路径':'已复制文件路径'):'复制失败');
         return;
       }
       const wrapBtn=e.target.closest('[data-wrap-code]');
@@ -3178,6 +3314,19 @@
         openAuthSheet();
         return;
       }
+    });
+
+    // 鼠标中键点击非目录文件胶囊：浏览器新标签页打开独立文件预览。
+    document.body.addEventListener('auxclick', (e) => {
+      if (e.button !== 1) return;
+      const fileBadge = e.target.closest && e.target.closest('[data-copy-path]');
+      if (!fileBadge) return;
+      if (fileBadge.classList.contains('is-dir') || fileBadge.dataset.fileKind === 'dir') return;
+      const badgePath = fileBadge.dataset.copyPath || '';
+      const bridge = window.TailAIPreviewBridge;
+      if (!badgePath || !bridge || typeof bridge.openPreviewInNewTab !== 'function') return;
+      e.preventDefault();
+      bridge.openPreviewInNewTab(badgePath, state.workspaceDir);
     });
 
     document.body.addEventListener('toggle', e => {
@@ -3741,6 +3890,17 @@
       holders.map(h=>typeof h==='object'&&h?(h.label||h.holder_label||h.id||''):String(h||'')).join(','),
       Array.isArray(wait.overlap_paths)?wait.overlap_paths.join(','):(wait.overlap_paths||''),
     ].join(':'):'';
+    // 并行隔离融合记录：仅纳入影响展示与交互的字段，状态或裁决变化时触发精准刷新。
+    const mr=run?.merge_record&&typeof run.merge_record==='object'?run.merge_record:null;
+    const mergeSig=mr?[
+      mr.id||'',mr.status||'',mr.arbiter_decision||'',mr.reverted_at||0,
+      mr.arbiter_model||'',mr.arbiter_rationale||'',mr.verify_passed==null?'':(mr.verify_passed?1:0),mr.verify_summary||'',
+      Array.isArray(mr.conflict_files)?mr.conflict_files.join(','):'',
+      Array.isArray(mr.merged_files)?mr.merged_files.join(','):'',
+      Array.isArray(mr.high_risk_reasons)?mr.high_risk_reasons.join(','):'',
+      mr.error_text||'',mr.isolation_mode||'',mr.side||'',
+      view?.merging?1:0,
+    ].join(':'):'';
     const cp=run?.stage_metrics?.checkpoint;
     const cpSig=cp?[cp.step_count||0,cp.elapsed_sec||0,cp.warning||'',cp.steer_note||''].join(':'):'';
     const replan=run?.stage_metrics?.replan;
@@ -3779,7 +3939,7 @@
       content.length,content.slice(-32),thinking.length,thinking.slice(-32),
       task.length,errorText.length,errorText.slice(0,32),
       run?.activity_kind||'',run?.activity_text||'',
-      run?.routing_reason||'',lockWaitSig,cpSig,replanSig,effSig,
+      run?.routing_reason||'',lockWaitSig,mergeSig,cpSig,replanSig,effSig,
       positive(run?.input_tokens),positive(run?.cached_tokens),positive(run?.output_tokens),positive(run?.reasoning_tokens),positive(run?.cost_usd),
       run?.round_index||0,run?.max_rounds||0,run?.resumed_from_run_id||'',
       Array.isArray(run?.ancestors)?run.ancestors.length:0,childSig,fileSig,
@@ -3824,9 +3984,16 @@
     syncSubagentHeader(view,run);
     paintSubagentBody(run,first||(wasSeed&&!view.isSummarySeed));
   }
-  function closeSubagent(){
+  function closeSubagent(opts = null){
     const view=subagentView;
     if(!view)return;
+    if(!(opts && (opts.fromPopstate || opts.fromStackCleanup))) {
+      if (opts && opts.replaceOverlayKey) {
+        tailaiOverlayHistoryApi()?.replaceLayer?.('subagent-pane', opts.replaceOverlayKey, null);
+      } else {
+        tailaiOverlayHistoryApi()?.removeLayer?.('subagent-pane');
+      }
+    }
     subagentView=null;clearTimeout(view.timer);view.request?.abort();
     resetSubagentRefreshFeedback();
     resetOperationButton($('subagentBack'));
@@ -3837,7 +4004,7 @@
     const previous=subagentView;
     if(previous){clearTimeout(previous.timer);previous.request?.abort();}
     resetSubagentRefreshFeedback();
-    if(side)closeBranch();
+    if(side)closeBranch({replaceOverlayKey:'subagent-pane'});
     if(state.uiPrefs.drawer_open)setOverview(false);
     const isElement=seedOrOpts&&(seedOrOpts.nodeType===1||typeof seedOrOpts.focus==='function');
     const opts=!isElement&&seedOrOpts&&typeof seedOrOpts==='object'?seedOrOpts:{};
@@ -3861,6 +4028,7 @@
     $('subagentBody').scrollTop=0;
     $('subagentPane').hidden=$('subagentShade').hidden=false;
     $('subagentPane').focus({preventScroll:true});
+    tailaiOverlayHistoryApi()?.pushLayer?.('subagent-pane', () => closeSubagent({ fromPopstate: true }));
     const cached=getSubagentRunCache(id);
     if(cached?.run){
       // 终态命中内存缓存且非强制刷新时 0ms 同步直出，免发阻塞请求也不清空 DOM。
@@ -4033,6 +4201,91 @@
     }
     return false;
   }
+  // 并行隔离融合与裁决卡片：按合并记录状态渲染紧凑信息条、裁决卡片或待决卡片。
+  // options 供主对话消息内嵌卡片复用：可覆盖忙碌态、附加样式类与消息级属性。
+  function renderSubagentMergeCard(run, options = {}){
+    const record=run?.merge_record&&typeof run.merge_record==='object'?run.merge_record:null;
+    if(!record)return '';
+    const activeView=subagentView&&subagentView.id===run.id?subagentView:null;
+    const busy=options.busy!==undefined?Boolean(options.busy):Boolean(activeView?.merging);
+    const extraClass=String(options.extraClass||'').trim();
+    const extraAttrs=String(options.extraAttrs||'');
+    const cardClass=extraClass?`merge-card ${extraClass}`:'merge-card';
+    const status=String(record.status||'pending').trim().toLowerCase();
+    const esc=escapeHtml;
+    const mergeId=String(record.id||'').trim();
+    const idAttr=esc(mergeId);
+    const listOf=value=>Array.isArray(value)?value.filter(item=>typeof item==='string'?item.trim():item!=null).map(String):[];
+    const mergedFiles=listOf(record.merged_files);
+    const conflictFiles=listOf(record.conflict_files);
+    const isolationRaw=String(record.isolation_mode||'').trim();
+    const isolationLabel=isolationRaw==='auto_merge'?'自动融合':(isolationRaw||'隔离工作区');
+    const filesHtml=items=>items.length?`<div class="merge-card-files" aria-label="涉及文件">${items.map(file=>`<span class="merge-file-pill" title="${esc(file)}">${esc(file)}</span>`).join('')}</div>`:'';
+    const disabledAttr=busy?' disabled':'';
+    const revertGroup=`<span class="merge-confirm-group"><button type="button" class="soft-btn" data-merge-revert-ask="${idAttr}"${disabledAttr}>一键撤回</button><span hidden>确认撤回？ <button type="button" class="solid-btn is-danger" data-merge-revert-confirm="${idAttr}"${disabledAttr}>确认</button> <button type="button" class="soft-btn" data-merge-revert-cancel>取消</button></span></span>`;
+    const switchGroup=(side,label)=>`<span class="merge-confirm-group"><button type="button" class="soft-btn" data-merge-switch-ask="${side}" data-merge-id="${idAttr}"${disabledAttr}>${esc(label)}</button><span hidden>确认${esc(label)}？ <button type="button" class="solid-btn" data-merge-switch-confirm="${side}" data-merge-id="${idAttr}"${disabledAttr}>确认</button> <button type="button" class="soft-btn" data-merge-switch-cancel>取消</button></span></span>`;
+    const retryRow=`<div class="merge-retry-row" data-merge-retry-row hidden><input class="clean-input merge-retry-input" type="text" data-merge-retry-input placeholder="补一句融合指令，例如：保留双方校验逻辑" aria-label="补充融合指令" maxlength="500"${disabledAttr}><button type="button" class="solid-btn" data-merge-retry-send="${idAttr}"${disabledAttr}>重新融合</button><button type="button" class="soft-btn" data-merge-retry-cancel>取消</button></div>`;
+    const retryAsk=(label)=>`<button type="button" class="soft-btn" data-merge-retry="${idAttr}"${disabledAttr}>${esc(label)}</button>`;
+    const busyText=busy?'<span class="merge-card-status">融合中…</span>':'';
+    const verifyText=record.verify_passed===true?'验测通过':record.verify_passed===false?'验测未通过':'';
+    const verifySummary=String(record.verify_summary||'').trim();
+    const verifyHtml=verifyText||verifySummary?`<div class="merge-card-verify" data-passed="${record.verify_passed===true?'true':record.verify_passed===false?'false':'unknown'}">${esc([verifyText,verifySummary].filter(Boolean).join(' · '))}</div>`:'';
+    const rationale=String(record.arbiter_rationale||'').trim();
+    const model=String(record.arbiter_model||'').trim();
+    const head=(title,meta)=>`<div class="merge-card-head"><span class="merge-card-title">${esc(title)}</span>${meta?`<span class="merge-card-meta">${esc(meta)}</span>`:''}${busyText}</div>`;
+    if(status==='clean_merged'){
+      const count=mergedFiles.length||positive(record.merged_count);
+      return `<section class="${cardClass}" data-merge-status="clean_merged" data-merge-id="${idAttr}"${extraAttrs}>
+        ${head('已隔离融合',`隔离模式：${isolationLabel} · 已融合 ${count} 个文件`)}
+        ${filesHtml(mergedFiles)}
+        <div class="merge-card-actions">${revertGroup}</div>
+      </section>`;
+    }
+    if(status==='arbiter_merged'){
+      return `<section class="${cardClass}" data-merge-status="arbiter_merged" data-merge-id="${idAttr}"${extraAttrs}>
+        ${head('新 AI 已自动裁决',model?`裁决模型：${model}`:'')}
+        ${rationale?`<p class="merge-card-reason">${esc(rationale)}</p>`:''}
+        ${filesHtml(conflictFiles)}
+        ${verifyHtml}
+        <div class="merge-card-actions">${revertGroup}${switchGroup('ours','改选先合入方')}${switchGroup('theirs','改选本任务')}${retryAsk('补指令重合')}</div>
+        ${retryRow}
+      </section>`;
+    }
+    if(status==='conflict_pending'||status==='pending'){
+      const reasons=listOf(record.high_risk_reasons).filter(Boolean);
+      const reasonText=[reasons.join('；'),rationale,String(record.error_text||'').trim()].filter(Boolean).join('；')
+        ||(record.verify_passed===false?'验测未通过，已升级人工处理':'等待人工确认合并方案');
+      return `<section class="${cardClass}" data-merge-status="conflict_pending" data-merge-id="${idAttr}"${extraAttrs}>
+        ${head('待决冲突',conflictFiles.length?`${conflictFiles.length} 个冲突文件`:'需要人工确认')}
+        <p class="merge-card-reason">${esc(reasonText)}</p>
+        ${filesHtml(conflictFiles)}
+        ${verifyHtml}
+        <div class="merge-card-actions">${switchGroup('ours','采用先合入方')}${switchGroup('theirs','采用本任务')}${retryAsk('补一句话重融合')}</div>
+        ${retryRow}
+      </section>`;
+    }
+    if(status==='reverted'||status==='switched'){
+      const side=String(record.side||record.switch_side||'').trim();
+      const meta=status==='reverted'?'合并改动已撤回':(side==='ours'?'当前采用先合入方':side==='theirs'?'当前采用本任务':'已改选合并方案');
+      return `<section class="${cardClass}" data-merge-status="${esc(status)}" data-merge-id="${idAttr}"${extraAttrs}>
+        ${head(status==='reverted'?'已撤回':'已切换',meta)}
+        ${filesHtml(mergedFiles.length?mergedFiles:conflictFiles)}
+        <div class="merge-card-actions">${switchGroup('ours','重新采用先合入方')}${switchGroup('theirs','重新采用本任务')}${retryAsk('补指令重合')}</div>
+        ${retryRow}
+      </section>`;
+    }
+    return `<section class="${cardClass}" data-merge-status="${esc(status)}" data-merge-id="${idAttr}"${extraAttrs}>
+      ${head(subagentMergeStatusLabel(status),isolationRaw?`隔离模式：${isolationLabel}`:'')}
+      <div class="merge-card-actions">${retryAsk('补指令重合')}</div>
+      ${retryRow}
+    </section>`;
+  }
+  function repaintSubagentMergeDetail(view){
+    if(!view||view!==subagentView)return;
+    const body=$('subagentBody');
+    if(body)subagentBodyPaintCache.delete(body);
+    if(view.run)paintSubagentBody(view.run);
+  }
   function renderSubagentDetail(run){
     const list=Array.isArray(run.children)?run.children:[];
     const normalizedStatus=String(run?.status||'').trim().toLowerCase();
@@ -4052,7 +4305,7 @@
     const hasText=value=>typeof value==='string'?Boolean(value.trim()):value!=null&&Boolean(String(value).trim());
     const placeholder=value=>!hasText(value)||['—','-','默认','default','未记录变更','执行结束后汇总'].includes(String(value).trim());
     const preview=(value,limit=72)=>{
-      const text=String(value||'').replace(/^#{1,6}[ \t]+/gm,'').replace(/\*\*(.+?)\*\*/g,'$1').replace(/`+([^`]+)`+/g,'$1').replace(/\s+/g,' ').trim();
+      const text=String(value||'').replace(/^#{1,6}[ \t]+/gm,'').replace(/\*\*(.+?)\*\*/g,'$1').replace(/\x60+([^\x60]+)\x60+/g,'$1').replace(/\s+/g,' ').trim();
       return text.length>limit?text.slice(0,limit).trimEnd()+'…':text;
     };
     const toolPreview=tool=>{
@@ -4162,8 +4415,10 @@
     const errorCard=hasText(run.error_text)?renderErrorCard({...run,engine:run.harness},false):'';
     // 顶部只放精简错误摘要；完整错误卡保留在末元素，兼容既有失败原因测试与错误操作入口。
     const errorSummary=hasText(run.error_text)?`<section class="subagent-error-card" role="alert"><h3>${escapeHtml(runStatus(normalizedStatus,run))}</h3><p>${escapeHtml(preview(failure?.detail||run.error_text,96))}</p></section>`:'';
+    // 融合与裁决卡片位于工作区变更区顶部，无合并记录时不渲染。
+    const mergeCard=renderSubagentMergeCard(run);
     return `<dl class="subagent-meta is-dense">${meta.map(([label,value,span,attrs=''])=>`<div${span?` class="${span}"`:''}><dt>${label}</dt><dd${attrs}>${escapeHtml(String(value))}</dd></div>`).join('')}</dl>${liveBar}${errorSummary}
-      ${changeSection}${contentSection}${toolSection}${childSection}${taskSection}${thinkSection}${errorCard}`;
+      ${mergeCard}${changeSection}${contentSection}${toolSection}${childSection}${taskSection}${thinkSection}${errorCard}`;
   }
   function paintSubagentBody(run,first=false){
     const body=$('subagentBody');
@@ -4288,13 +4543,236 @@
         view.timer=setTimeout(()=>refreshSubagent(view,false),1500);
     }
   }
+  // 统一合并动作请求：子代理详情与主对话消息卡片共用同一组后端端点与载荷格式。
+  function mergeApiRequest(mergeId, action, payload){
+    return apiFetch('/api/subagents/merges/'+encodeURIComponent(mergeId)+'/'+action,{method:'POST',body:JSON.stringify(payload||{})});
+  }
+  function findMainTurnMessageById(messageId){
+    const pools=[state.messages, typeof side!=='undefined'?side?.messages:null];
+    for(const messages of pools){
+      if(!Array.isArray(messages))continue;
+      const hit=messages.find(item=>item && String(item.id)===String(messageId));
+      if(hit)return hit;
+    }
+    return null;
+  }
+  // 主对话消息内融合卡片事件委托：在消息卡片内直接完成一键撤回、改选与补指令重融合。
+  async function handleMainTurnMergeAction(event, button){
+    const card=button?.closest?.('.main-merge-card');
+    if(!card)return false;
+    const article=button.closest('.turn-assistant[data-msg-id]');
+    const msgId=card.dataset.mergeMsgId??article?.dataset.msgId??'';
+    const msg=msgId!==''?findMainTurnMessageById(msgId):null;
+    if(!msg)return false;
+    event.preventDefault();
+    if(msg._mergeBusy)return true;
+    const data=button.dataset;
+    const record=msg.merge_record&&typeof msg.merge_record==='object'?msg.merge_record:null;
+    // 二次确认展开/收起与补指令输入行复用子代理卡片同一套 DOM 约定。
+    if(data.mergeRevertAsk!==undefined||data.mergeRevertCancel!==undefined||data.mergeSwitchAsk!==undefined||data.mergeSwitchCancel!==undefined){
+      const group=button.closest('.merge-confirm-group');
+      const ask=group?.querySelector('[data-merge-revert-ask],[data-merge-switch-ask]');
+      const confirmWrap=ask?.nextElementSibling;
+      if(!ask||!confirmWrap)return true;
+      const open=data.mergeRevertAsk!==undefined||data.mergeSwitchAsk!==undefined;
+      ask.hidden=open;confirmWrap.hidden=!open;
+      (open?confirmWrap.querySelector('button'):ask)?.focus?.({preventScroll:true});
+      return true;
+    }
+    if(data.mergeRetry!==undefined){
+      const retryCard=button.closest('.merge-card'),row=retryCard?.querySelector('[data-merge-retry-row]');
+      if(!row)return true;
+      row.hidden=false;button.hidden=true;
+      row.querySelector('[data-merge-retry-input]')?.focus?.({preventScroll:true});
+      return true;
+    }
+    if(data.mergeRetryCancel!==undefined){
+      const retryCard=button.closest('.merge-card'),row=retryCard?.querySelector('[data-merge-retry-row]');
+      if(row)row.hidden=true;
+      const ask=retryCard?.querySelector('[data-merge-retry]');
+      if(ask)ask.hidden=false;
+      return true;
+    }
+    const mergeConfirm=data.mergeRevertConfirm!==undefined||data.mergeSwitchConfirm!==undefined||data.mergeRetrySend!==undefined;
+    if(!mergeConfirm||!record)return true;
+    const mergeId=String(data.mergeRevertConfirm??data.mergeRetrySend??data.mergeId??record.id??'').trim();
+    if(!mergeId)return true;
+    const applyResponse=(res,fallbackStatus,side)=>{
+      const directRecord=res?.merge_record||res?.record||res?.run?.merge_record
+        ||(res?.result?.merge_record&&typeof res.result.merge_record==='object'?res.result.merge_record:null);
+      const statusList=['clean_merged','arbiter_merged','conflict_pending','pending','reverted','switched'];
+      const topStatus=typeof res?.status==='string'&&statusList.includes(res.status)?res.status:'';
+      const resultStatus=res?.result&&typeof res.result==='object'&&typeof res.result.status==='string'&&statusList.includes(res.result.status)?res.result.status:'';
+      const nextStatus=topStatus||resultStatus||fallbackStatus||'';
+      const prev=msg.merge_record&&typeof msg.merge_record==='object'?msg.merge_record:record;
+      if(directRecord)msg.merge_record={...prev,...directRecord};
+      else if(res?.result&&typeof res.result==='object'&&nextStatus)msg.merge_record={...prev,...res.result,status:nextStatus};
+      else if(nextStatus)msg.merge_record={...prev,status:nextStatus,...(nextStatus==='reverted'?{reverted_at:Date.now()/1000}:{})};
+      if(side)msg.merge_record={...msg.merge_record,side};
+      msg._mergeBusy=false;
+      refreshMainTurnMergeCard(msg);
+    };
+    try{
+      if(data.mergeRevertConfirm!==undefined){
+        msg._mergeBusy=true;refreshMainTurnMergeCard(msg);
+        const res=await mergeApiRequest(mergeId,'revert',{});
+        applyResponse(res,'reverted','');
+        showToast(res?.result?.message||res?.message||'已撤回融合变更');
+      }else if(data.mergeSwitchConfirm!==undefined){
+        const side=data.mergeSwitchConfirm==='theirs'?'theirs':'ours';
+        const label=side==='ours'?'改选先合入方':'改选本任务';
+        msg._mergeBusy=true;refreshMainTurnMergeCard(msg);
+        const res=await mergeApiRequest(mergeId,'switch-side',{side});
+        applyResponse(res,'switched',side);
+        showToast(res?.result?.message||res?.message||(side==='ours'?'已改选先合入方':'已改选本任务'));
+      }else if(data.mergeRetrySend!==undefined){
+        const retryCard=button.closest('.merge-card');
+        const input=retryCard?.querySelector('[data-merge-retry-input]');
+        const instruction=String(input?.value||'').trim();
+        if(!instruction){
+          showToast('请输入补充融合指令');
+          input?.focus?.({preventScroll:true});
+          return true;
+        }
+        msg._mergeBusy=true;refreshMainTurnMergeCard(msg);
+        const res=await mergeApiRequest(mergeId,'retry-arbiter',{instruction});
+        applyResponse(res,'','');
+        showToast(res?.result?.message||res?.message||'已提交补充指令，正在重新融合');
+      }
+    }catch(error){
+      msg._mergeBusy=false;
+      refreshMainTurnMergeCard(msg);
+      const conflict=error?.status===409;
+      const message=conflict?('无法完成操作：'+(error?.message||'存在冲突')):(error?.message||'操作失败，请重试');
+      showToast(message);
+    }
+    return true;
+  }
   async function handleSubagentFile(event){
-    const button=event.target.closest('[data-revert-ask],[data-revert-confirm],[data-revert-cancel],[data-load-full-diff],[data-checkpoint-stop]');
+    const button=event.target.closest('[data-revert-ask],[data-revert-confirm],[data-revert-cancel],[data-load-full-diff],[data-checkpoint-stop],[data-merge-revert-ask],[data-merge-revert-confirm],[data-merge-revert-cancel],[data-merge-switch-ask],[data-merge-switch-confirm],[data-merge-switch-cancel],[data-merge-retry],[data-merge-retry-send],[data-merge-retry-cancel]');
     const view=subagentView,run=view?.run;
     if(!button||!run)return;
     event.preventDefault();
-    if(view.reverting)return;
+    if(view.reverting||view.merging)return;
     const data=button.dataset,actions=button.closest('.subagent-file-actions');
+    const mergeRecord=run.merge_record&&typeof run.merge_record==='object'?run.merge_record:null;
+    // 并行隔离融合卡片：撤回/改选/重融合的二次确认展开与收起。
+    if(data.mergeRevertAsk!==undefined||data.mergeRevertCancel!==undefined||data.mergeSwitchAsk!==undefined||data.mergeSwitchCancel!==undefined){
+      const group=button.closest('.merge-confirm-group');
+      const ask=group?.querySelector('[data-merge-revert-ask],[data-merge-switch-ask]');
+      const confirmWrap=ask?.nextElementSibling;
+      if(!ask||!confirmWrap)return;
+      const open=data.mergeRevertAsk!==undefined||data.mergeSwitchAsk!==undefined;
+      ask.hidden=open;confirmWrap.hidden=!open;
+      (open?confirmWrap.querySelector('button'):ask)?.focus?.({preventScroll:true});
+      return;
+    }
+    // 补指令重融合：原地展开紧凑单行输入框，输入框字号由样式固定 >=16px。
+    if(data.mergeRetry!==undefined){
+      const card=button.closest('.merge-card'),row=card?.querySelector('[data-merge-retry-row]');
+      if(!row)return;
+      row.hidden=false;button.hidden=true;
+      row.querySelector('[data-merge-retry-input]')?.focus?.({preventScroll:true});
+      return;
+    }
+    if(data.mergeRetryCancel!==undefined){
+      const card=button.closest('.merge-card'),row=card?.querySelector('[data-merge-retry-row]');
+      if(row)row.hidden=true;
+      const ask=card?.querySelector('[data-merge-retry]');
+      if(ask)ask.hidden=false;
+      return;
+    }
+    // 合并记录接口动作：统一处理 loading、409 冲突提示与结果落盘刷新。
+    const mergeConfirm=data.mergeRevertConfirm!==undefined||data.mergeSwitchConfirm!==undefined||data.mergeRetrySend!==undefined;
+    if(mergeConfirm){
+      const mergeId=String(data.mergeRevertConfirm??data.mergeRetrySend??data.mergeId??mergeRecord?.id??'').trim();
+      if(!mergeId||!mergeRecord)return;
+      const applyMergeResponse=(res,fallbackStatus)=>{
+        if(view!==subagentView)return;
+        const nextRun=res?.run;
+        const directRecord=res?.merge_record||res?.record||(res?.result?.merge_record&&typeof res.result.merge_record==='object'?res.result.merge_record:null);
+        const topStatus=typeof res?.status==='string'&&['clean_merged','arbiter_merged','conflict_pending','pending','reverted','switched'].includes(res.status)?res.status:'';
+        const resultStatus=res?.result&&typeof res.result==='object'&&typeof res.result.status==='string'&&['clean_merged','arbiter_merged','conflict_pending','pending','reverted','switched'].includes(res.result.status)?res.result.status:'';
+        const nextStatus=topStatus||resultStatus||fallbackStatus||'';
+        if(nextRun&&typeof nextRun==='object'){
+          const nextVer=String(res.version||nextRun.version||view.version||'').trim();
+          if(nextVer)putSubagentRunCache(nextRun,nextVer);else subagentRunCache.delete(String(nextRun.id||view.id));
+          view.run=nextRun;view.version=nextVer;view.isSummarySeed=false;
+          if(directRecord)view.run.merge_record=directRecord;
+          else if(view.run.merge_record&&nextStatus)view.run.merge_record={...view.run.merge_record,status:nextStatus};
+          syncSubagentHeader(view,nextRun);
+        }else if(view.run){
+          if(directRecord){
+            view.run.merge_record={...(mergeRecord||{}),...directRecord};
+          }else if(res?.result&&typeof res.result==='object'&&nextStatus){
+            view.run.merge_record={...(mergeRecord||{}),...res.result,status:nextStatus};
+          }else if(nextStatus){
+            view.run.merge_record={...(mergeRecord||{}),status:nextStatus,...(nextStatus==='reverted'?{reverted_at:Date.now()/1000}:{})};
+          }
+          const cached=getSubagentRunCache(view.id);
+          if(cached?.run){cached.run.merge_record=view.run.merge_record;putSubagentRunCache(cached.run,cached.version);}
+          else putSubagentRunCache(view.run,view.version);
+        }
+      };
+      try{
+        if(data.mergeRevertConfirm!==undefined){
+          view.merging=true;view.request?.abort();view.request=null;
+          setOperationBusy(button,'正在撤回…','一键撤回');
+          const res=await mergeApiRequest(mergeId,'revert',{});
+          if(view!==subagentView)return;
+          applyMergeResponse(res,'reverted');
+          view.merging=false;
+          repaintSubagentMergeDetail(view);
+          showToast(res?.result?.message||res?.message||'已撤回融合变更');
+          view.forceFreshOnce=true;
+          void refreshSubagent(view,false);
+        }else if(data.mergeSwitchConfirm!==undefined){
+          const side=data.mergeSwitchConfirm==='theirs'?'theirs':'ours';
+          const label=side==='ours'?'改选先合入方':'改选本任务';
+          view.merging=true;view.request?.abort();view.request=null;
+          setOperationBusy(button,'正在切换…',label);
+          const res=await mergeApiRequest(mergeId,'switch-side',{side});
+          if(view!==subagentView)return;
+          applyMergeResponse(res,'switched');
+          if(view.run?.merge_record)view.run.merge_record={...view.run.merge_record,side};
+          view.merging=false;
+          repaintSubagentMergeDetail(view);
+          showToast(res?.result?.message||res?.message||(side==='ours'?'已改选先合入方':'已改选本任务'));
+          view.forceFreshOnce=true;
+          void refreshSubagent(view,false);
+        }else if(data.mergeRetrySend!==undefined){
+          const card=button.closest('.merge-card');
+          const input=card?.querySelector('[data-merge-retry-input]');
+          const instruction=String(input?.value||'').trim();
+          if(!instruction){
+            showToast('请输入补充融合指令');
+            input?.focus?.({preventScroll:true});
+            return;
+          }
+          view.merging=true;view.request?.abort();view.request=null;
+          setOperationBusy(button,'融合中…','重新融合');
+          // 立即重绘以展示融合中状态，避免等待期间重复点击。
+          repaintSubagentMergeDetail(view);
+          const res=await mergeApiRequest(mergeId,'retry-arbiter',{instruction});
+          if(view!==subagentView)return;
+          applyMergeResponse(res,'');
+          view.merging=false;
+          repaintSubagentMergeDetail(view);
+          showToast(res?.result?.message||res?.message||'已提交补充指令，正在重新融合');
+          view.forceFreshOnce=true;
+          void refreshSubagent(view,false);
+        }
+      }catch(error){
+        if(view===subagentView){
+          view.merging=false;
+          repaintSubagentMergeDetail(view);
+          const conflict=error?.status===409;
+          const message=conflict?('无法完成操作：'+(error?.message||'存在冲突')):(error?.message||'操作失败，请重试');
+          showToast(message);
+        }
+      }
+      return;
+    }
     // 中途收口：温和终止当前试错并请求子代理汇总变更交回主审，成功后立即刷新详情。
     if(data.checkpointStop!==undefined){
       const runId=data.checkpointStop;
@@ -4367,6 +4845,14 @@
   }
   function bindSubagentPane(){
     $('subagentPane').addEventListener('click',handleSubagentFile);
+    // 补指令重融合输入框支持回车直接提交。
+    $('subagentPane').addEventListener('keydown',event=>{
+      if(event.key!=='Enter')return;
+      const input=event.target.closest?.('[data-merge-retry-input]');
+      if(!input)return;
+      event.preventDefault();
+      input.closest('.merge-retry-row')?.querySelector('[data-merge-retry-send]')?.click();
+    });
     // 只记录用户对思考/工具分区的显式切换；默认开合由运行状态决定，轮询重绘据此保持不往返。
     $('subagentBody').addEventListener('click',event=>{
       const summary=event.target.closest?.('summary');
@@ -4629,6 +5115,13 @@
   function closeBranch(opts){
     branchComposing=false;
     if(!side)return;
+    if(!(opts && (opts.fromPopstate || opts.fromStackCleanup || opts.keepOverlayHistory))) {
+      if (opts && opts.replaceOverlayKey) {
+        tailaiOverlayHistoryApi()?.replaceLayer?.('branch-pane', opts.replaceOverlayKey, null);
+      } else {
+        tailaiOverlayHistoryApi()?.removeLayer?.('branch-pane');
+      }
+    }
     const old=side;side=null;sideDrafts.set(old.thread.id,$('branchInput').value);
     clearTimeout(old.retry);destroyBranchMessageView(old);old.socket?.close();$('branchPane').hidden=true;$('branchShade').hidden=true;
     $('branchPane').classList.remove('is-branch-drop-target');renderBranchFiles(null);
@@ -4670,15 +5163,16 @@
   function mergeBranchTurn(b,result){mergeBranchTurnView(b,result);}
   function openBranch(thread){
     branchComposing=false;
-    if(subagentView)closeSubagent();
+    if(subagentView)closeSubagent({replaceOverlayKey:'branch-pane'});
     if($('sidebar').classList?.contains('is-mobile-open'))toggleMobileSidebar(false);
     if(state.uiPrefs.drawer_open)setOverview(false);
     const prevBranchId=side?.thread?.id||'';
-    closeBranch({skipSidebarSync:true});
+    closeBranch({skipSidebarSync:true,keepOverlayHistory:true});
     const b=side={thread,messages:[],ready:false,pending:false,delay:500};
     createBranchMessageView(b);
     $('branchTitle').textContent=thread.title;
     $('branchPane').hidden=false;$('branchShade').hidden=false;
+    tailaiOverlayHistoryApi()?.pushLayer?.('branch-pane', () => closeBranch({ fromPopstate: true }));
     branchResizerController?.applySavedWidth();
     if (typeof syncShellOverlayStateClasses === 'function') syncShellOverlayStateClasses();
     $('branchInput').value=sideDrafts.get(thread.id)||'';
@@ -4891,7 +5385,10 @@
         engine_id: 'ext:' + id, id, name: text(row.name || id), vendor: text(row.vendor),
         binary: text(row.binary || row.binary_path), protocol: text(row.protocol, 30),
         default_exit: text(row.default_exit, 100), custom: row.custom === true,
-        enabled: row.enabled !== false, headless_args: texts(row.headless_args), acp_args: texts(row.acp_args),
+        enabled: row.enabled !== false, logged_in: row.logged_in === true,
+        auth_detail: text(row.auth_detail, 1000), login_cmd: text(row.login_cmd, 1000),
+        version: text(row.version || row.registry_version, 100),
+        headless_args: texts(row.headless_args), acp_args: texts(row.acp_args),
         default_model: text(row.default_model), efforts: texts(row.efforts),
         models: models.length ? models : (Array.isArray(row.preset_models) ? row.preset_models.slice(0, 300).map(model).filter(Boolean) : [])
       });
@@ -4916,7 +5413,9 @@
         id, engine_id: 'ext:' + id, name: text(row.name || id), vendor: text(row.vendor),
         installed: true, enabled: row.enabled === true, version: text(row.version, 100),
         protocol, acp: row.acp === true, binary_path: text(row.binary_path),
-        default_exit: text(row.default_exit, 100), custom: row.custom === true
+        default_exit: text(row.default_exit, 100), custom: row.custom === true,
+        logged_in: row.logged_in === true, auth_detail: text(row.auth_detail, 1000),
+        login_cmd: text(row.login_cmd, 1000)
       });
     }
     return clis;
@@ -5134,6 +5633,17 @@
     if (typeof isAuthLocked === 'function' && isAuthLocked()) return;
     applyThreadEventBeforeMultiChat(msg);
     window.MultiChatBoard?.handleWsEvent?.(msg);
+    // 并行隔离融合状态更新：全局事件同样同步卡片、缓存与已打开的详情抽屉。
+    if (msg && msg.type === 'subagent_merge_updated') {
+      try { handleSubagentMergeUpdated(msg); } catch (_) {}
+    }
+    // 主对话并发隔离状态与项目级策略更新：全局事件同样透传到实时会话处理器。
+    if (msg && msg.type === 'turn_isolation_active') {
+      try { handleTurnIsolationActive(msg); } catch (_) {}
+    }
+    if (msg && msg.type === 'workspace_merge_policy_updated') {
+      try { handleWorkspaceMergePolicyUpdated(msg); } catch (_) {}
+    }
     // 等待接力转发：relay_updated 由基础 applyThreadEvent 忽略，必须先在此把最新接力规则
     // 合并进 state.threads 与当前活跃会话（waiting/blocked 合并摘要，triggered/failed 等终态移除），
     // 再刷新侧栏与等待横条，避免只空跑 renderThreads 渲染旧数据。

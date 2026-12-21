@@ -34,6 +34,7 @@ from modules.exit_proxy import LocalExitProxyRouter
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """构造完全隔离的临时 HOME、账号根目录与 SQLite 数据库。"""
     monkeypatch.delenv("TAILAI_ENGINE_ACCOUNTS", raising=False)
+    monkeypatch.delenv("HUB_ACCESS_MODE", raising=False)
     home_dir = tmp_path / "home"
     home_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     accounts_root = home_dir / ".engine-accounts"
@@ -68,12 +69,11 @@ def _assert_no_secret(payload: Any, secret: str) -> None:
 def test_registry_and_unsupported_engine(env: dict[str, Any]) -> None:
     """验证注册表、对外辅助函数以及不支持引擎的明确返回。"""
     db = env["db"]
-    assert set(list_supported_key_engines()) == {"glm", "kimi", "muse"}
+    assert set(list_supported_key_engines()) == {"glm", "kimi"}
     assert is_key_engine_supported("glm") is True
     assert is_key_engine_supported("kimi") is True
-    assert is_key_engine_supported("muse") is True
     assert is_key_engine_supported("codex") is False
-    assert set(ACCOUNT_KEY_ADAPTERS.keys()) == {"glm", "kimi", "muse"}
+    assert set(ACCOUNT_KEY_ADAPTERS.keys()) == {"glm", "kimi"}
 
     state = describe_account_key(db, "codex", "default")
     assert state["supported"] is False
@@ -303,195 +303,6 @@ def test_kimi_dual_mode_and_isolation(env: dict[str, Any]) -> None:
     assert legacy_clear["auth_mode"] == "oauth"
 
 
-def test_muse_file_key_write_clear_archive_and_modes(env: dict[str, Any]) -> None:
-    """验证 Muse 文件态 Key 写入、0600 权限、归档清除、双模状态与账号隔离。"""
-    db = env["db"]
-    home_dir: Path = env["home_dir"]
-    accounts_root: Path = env["accounts_root"]
-
-    initial = describe_account_key(db, "muse", "default")
-    assert initial["supported"] is True
-    assert initial["has_key"] is False
-    assert initial["masked_key"] == ""
-    assert initial["logged_in"] is False
-    assert initial["auth_mode"] == "none"
-    assert initial["can_clear"] is False
-    assert initial["supports_oauth"] is True
-    assert "优先使用 API Key" in initial["hint"]
-    assert initial["options"] == {}
-    assert initial["option_schema"] == []
-    assert account_has_stored_key(db, "muse", "default") is False
-
-    default_key = "sk-REDACTED"
-    saved = set_account_key(db, "muse", "default", default_key)
-    assert saved["has_key"] is True
-    assert saved["logged_in"] is True
-    assert saved["auth_mode"] == "api_key"
-    assert saved["can_clear"] is True
-    assert saved["masked_key"] and saved["masked_key"] != default_key
-    _assert_no_secret(saved, default_key)
-    assert account_has_stored_key(db, "muse", "default") is True
-
-    default_auth_file = home_dir / ".config" / "muse" / "auth.json"
-    assert default_auth_file.is_file()
-    assert (default_auth_file.stat().st_mode & 0o777) == 0o600
-    saved_disk = json.loads(default_auth_file.read_text(encoding="utf-8"))
-    assert saved_disk["providers"]["meta"]["api_key"] == default_key
-
-    # 新接口校验：非空、字符串、无控制字符、≤4096、无空白、拒绝清除哨兵。
-    for bad_value in (
-        "__CLEAR__",
-        "",
-        "   ",
-        "sk-muse with space",
-        " sk-muse-leading-space",
-        "sk-muse\nnewline",
-        "sk-muse\x00null",
-        "x" * 4097,
-        12345,
-    ):
-        with pytest.raises(ValueError):
-            set_account_key(db, "muse", "default", bad_value)
-
-    other = _add_account(db, "muse", "二号 Muse")
-    other_home = accounts_root / "muse" / other
-    assert describe_account_key(db, "muse", other)["has_key"] is False
-    other_key = "sk-REDACTED"
-    other_state = set_account_key(db, "muse", other, other_key)
-    assert other_state["account"] == other
-    assert other_state["has_key"] is True
-    assert other_state["auth_mode"] == "api_key"
-    _assert_no_secret(other_state, other_key)
-    assert other_key not in json.dumps(other_state, ensure_ascii=False)
-
-    default_again = describe_account_key(db, "muse", "default")
-    assert default_again["has_key"] is True
-    assert default_again["masked_key"] == saved["masked_key"]
-    _assert_no_secret(default_again, default_key)
-    _assert_no_secret(default_again, other_key)
-    assert default_auth_file.is_file()
-    assert json.loads(default_auth_file.read_text(encoding="utf-8"))["providers"]["meta"]["api_key"] == default_key
-
-    other_auth_file = other_home / ".config" / "muse" / "auth.json"
-    assert other_auth_file.is_file()
-    cleared_other = clear_account_key(db, "muse", other)
-    assert cleared_other["has_key"] is False
-    assert cleared_other["logged_in"] is False
-    assert cleared_other["auth_mode"] == "none"
-    assert not other_auth_file.exists()
-    trash_dir = home_dir / ".engine-accounts-trash" / "muse"
-    archived = list(trash_dir.glob(f"{other}-*-auth.json"))
-    assert len(archived) == 1
-    assert (archived[0].stat().st_mode & 0o777) == 0o600
-    assert json.loads(archived[0].read_text(encoding="utf-8"))["providers"]["meta"]["api_key"] == other_key
-    assert account_has_stored_key(db, "muse", other) is False
-    assert account_has_stored_key(db, "muse", "default") is True
-
-    # OAuth 双模文件：无 API Key 时 has_key=False，logged_in=True，auth_mode=oauth。
-    oauth_secret = "tok-muse-oauth-SECRET-ABCDEF"
-    oauth_file = other_home / ".muse" / "auth.json"
-    oauth_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    oauth_file.write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "meta": {
-                        "mechanism": "oauth",
-                        "access_token": oauth_secret,
-                        "user_email": "muse-oauth@example.invalid",
-                        "subs_tier_name": "Muse Pro",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    oauth_state = describe_account_key(db, "muse", other)
-    assert oauth_state["has_key"] is False
-    assert oauth_state["masked_key"] == ""
-    assert oauth_state["logged_in"] is True
-    assert oauth_state["auth_mode"] == "oauth"
-    assert oauth_state["can_clear"] is False
-    assert account_has_stored_key(db, "muse", other) is False
-    _assert_no_secret(oauth_state, oauth_secret)
-
-    legacy_cfg = legacy_key_config(db, "muse", other)
-    assert legacy_cfg["has_key"] is False
-    assert legacy_cfg["logged_in"] is True
-    assert legacy_cfg["auth_mode"] == "oauth"
-    assert legacy_cfg["account"] == other
-    assert legacy_cfg["account_email"] == "muse-oauth@example.invalid"
-    assert legacy_cfg["plan"] == "Muse Pro"
-    _assert_no_secret(legacy_cfg, oauth_secret)
-
-    # 旧兼容哨兵清除会归档 OAuth 授权文件。
-    legacy_clear = set_account_key(db, "muse", other, "__CLEAR__", legacy_compat=True)
-    assert legacy_clear["has_key"] is False
-    assert legacy_clear["logged_in"] is False
-    assert legacy_clear["auth_mode"] == "none"
-    assert not oauth_file.exists()
-    archived_oauth = list(trash_dir.glob(f"{other}-*-auth.json"))
-    assert len(archived_oauth) == 2
-
-    # 旧兼容空值同样归档清除默认账号 Key。
-    legacy_empty = set_account_key(db, "muse", "default", "", legacy_compat=True)
-    assert legacy_empty["has_key"] is False
-    assert not default_auth_file.exists()
-    assert list(trash_dir.glob("default-*-auth.json"))
-
-    # 旧格式保存投影。
-    save_payload = legacy_save_payload(
-        db, "muse", "default", {"api_key": default_key}
-    )
-    assert save_payload["ok"] is True
-    assert save_payload["account"] == "default"
-    assert save_payload["muse_auth"]["logged_in"] is True
-    assert save_payload["muse_auth"]["auth_mode"] == "api_key"
-    assert save_payload["muse_config"]["has_key"] is True
-    assert save_payload["muse_config"]["has_auth"] is True
-    assert save_payload["muse_config"]["account"] == "default"
-    _assert_no_secret(save_payload, default_key)
-
-
-def test_muse_cli_stdin_has_no_plaintext_in_argv(
-    env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """验证 Muse 优先走 muse auth set --api-key-stdin，且明文 Key 不进入命令行参数。"""
-    db = env["db"]
-    argv_log = tmp_path / "argv.json"
-    stdin_log = tmp_path / "stdin.txt"
-    monkeypatch.setenv("FAKE_MUSE_ARGV_LOG", str(argv_log))
-    monkeypatch.setenv("FAKE_MUSE_STDIN_LOG", str(stdin_log))
-
-    script = tmp_path / "fake_muse.py"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        "from pathlib import Path\n"
-        "key = sys.stdin.read().strip()\n"
-        "Path(os.environ['FAKE_MUSE_ARGV_LOG']).write_text(json.dumps(sys.argv), encoding='utf-8')\n"
-        "Path(os.environ['FAKE_MUSE_STDIN_LOG']).write_text(key, encoding='utf-8')\n"
-        "home = Path(os.environ['HOME'])\n"
-        "target = home / '.config' / 'muse' / 'auth.json'\n"
-        "target.parent.mkdir(parents=True, exist_ok=True)\n"
-        "target.write_text(json.dumps({'providers': {'meta': {'mechanism': 'api_key', 'api_key': key}}}), encoding='utf-8')\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o700)
-    monkeypatch.setattr(cli_platform, "resolve_cli_binary", lambda *args, **kwargs: str(script))
-
-    secret = "sk-REDACTED"
-    state = set_account_key(db, "muse", "default", secret)
-    assert state["has_key"] is True
-    assert state["auth_mode"] == "api_key"
-    _assert_no_secret(state, secret)
-    assert argv_log.is_file()
-    argv_text = argv_log.read_text(encoding="utf-8")
-    assert "--api-key-stdin" in argv_text
-    assert secret not in argv_text
-    assert stdin_log.read_text(encoding="utf-8") == secret
-
-
 def _api_client(env, monkeypatch):
     """为统一 Key 路由构造隔离 API 客户端与确定性引擎状态。"""
     runner = ThreadRunManager(env["db"], LocalExitProxyRouter())
@@ -502,7 +313,7 @@ def _api_client(env, monkeypatch):
     ), runner
 
 
-@pytest.mark.parametrize("engine", ["glm", "kimi", "muse"])
+@pytest.mark.parametrize("engine", ["glm", "kimi"])
 def test_unified_api_key_http_lifecycle_and_no_plaintext(env, monkeypatch, engine):
     """GET/PUT/DELETE 统一路由完成账号 Key 生命周期且任何响应都不含明文。"""
     db = env["db"]
@@ -543,7 +354,6 @@ def test_unified_api_key_http_lifecycle_and_no_plaintext(env, monkeypatch, engin
 @pytest.mark.parametrize("engine,endpoint,config_key", [
     ("glm", "/api/providers/glm-key", "glm_config"),
     ("kimi", "/api/providers/kimi-key", "kimi_config"),
-    ("muse", "/api/providers/muse-key", "muse_config"),
 ])
 def test_legacy_key_routes_match_adapter_payloads(env, monkeypatch, engine, endpoint, config_key):
     """旧保存与 key-config 路由等价于统一适配器投影，并保留 __CLEAR__ 语义。"""

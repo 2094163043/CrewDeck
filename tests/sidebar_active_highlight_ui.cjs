@@ -13,8 +13,8 @@ const { setTimeout: pause } = require('node:timers/promises');
 
 const staticDir = path.resolve(__dirname, '../static');
 const shotDir = '/tmp/sidebar-active-verify';
-const wsOpen = '/opt/crewdeck/workspaces/default';
-const wsCollapsed = '/opt/crewdeck/workspaces/archive';
+const wsOpen = '/data/apps/tail-ai-hub/workspaces/default';
+const wsCollapsed = '/data/apps/tail-ai-hub/workspaces/archive';
 const ts = 1796880000;
 const threads = [
   { id: 'run-selected', title: '正在运行的选中对话', workspace_dir: wsOpen, running: true, last_status: 'running', last_started_at: ts - 60, created_at: ts - 600, updated_at: ts - 30, engine: 'codex', preferred_engine: 'codex', preferred_model: 'gpt-5.4' },
@@ -456,7 +456,7 @@ async function main() {
   assert.ok(css.includes('.thread-row.is-running-row.is-active::before'), '缺少运行中选中样式');
   const fixture = startServer();
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sidebar-active-ui-'));
-  const bin = process.env.CHROMIUM_BIN || '/opt/crewdeck/bin/chromium';
+  const bin = process.env.CHROMIUM_BIN || '/data/apps/tail-ai-hub/bin/chromium';
   let browser;
   try {
     fixture.server.listen(0, '127.0.0.1');

@@ -526,6 +526,183 @@
     }
   }
 
+  // 主对话并发隔离状态推送：记录对应消息/会话的隔离并行状态，并轻量刷新消息状态条。
+  function handleTurnIsolationActive(msg){
+    if(!msg || typeof msg!=='object') return;
+    const rawId=msg.message_id ?? msg.msg_id ?? msg.turn_id ?? msg.msgId;
+    const mid=rawId==null?'':String(rawId).trim();
+    const threadId=String(msg.thread_id ?? msg.threadId ?? '').trim();
+    const inactive=msg.active===false || msg.isolation_active===false || msg.isolated===false
+      || msg.turn_isolation_active===false || msg.status==='inactive' || msg.status==='ended' || msg.status==='off';
+    const active=!inactive;
+    const pools=[state.messages, typeof side!=='undefined'?side?.messages:null];
+    const touched=new Set();
+    for(const messages of pools){
+      if(!Array.isArray(messages)) continue;
+      let target=null;
+      if(mid) target=messages.find(m=>m && String(m.id)===mid) || null;
+      if(!target && (!mid || msg.holder_kind==='main_turn')){
+        // 未带消息级 id 或消息尚未入库时，回落到当前会话最后一条助手消息。
+        for(let i=messages.length-1;i>=0;i--){
+          if(messages[i] && messages[i].role==='assistant'){target=messages[i];break;}
+        }
+      }
+      if(!target) continue;
+      target._isolationActive=active;
+      target.turn_isolation_active=active;
+      if(msg.workspace_dir) target._isolationWorkspace=String(msg.workspace_dir);
+      if(msg.isolation_mode) target._isolationMode=String(msg.isolation_mode);
+      touched.add(target);
+    }
+    if(threadId && state.activeThread && String(state.activeThread.id)===threadId){
+      state.activeThread._turnIsolationActive=active;
+    }
+    if(msg.workspace_dir) state._turnIsolationWorkspace=String(msg.workspace_dir);
+    for(const m of touched){
+      try{
+        if(typeof cards!=='undefined' && cards.has(m.id)){
+          const entry=cards.get(m.id);if(entry)entry.sig=null;
+        }
+      }catch(_){}
+      const refreshed=typeof refreshTurnIsolationBanner==='function'?refreshTurnIsolationBanner(m):false;
+      if(!refreshed && typeof scheduleTurn==='function'){
+        try{scheduleTurn(m);}catch(_){}
+      }
+    }
+  }
+  // 项目级策略更新推送：清空对应工作区缓存，弹层展开时同步刷新面板。
+  function handleWorkspaceMergePolicyUpdated(msg){
+    const dir=String(msg?.workspace_dir||msg?.workspaceDir||'').trim();
+    try{
+      if(typeof invalidateWorkspaceMergePolicyCache==='function') invalidateWorkspaceMergePolicyCache(dir);
+    }catch(_){}
+    try{
+      const pop=$('modelPopover');
+      const open=Boolean(pop && !pop.hidden && pop.dataset.popoverTab==='subagent' && typeof modeMenu!=='undefined' && modeMenu && modeMenu.tab==='subagent');
+      if(!open) return;
+      const current=typeof currentProjectWorkspaceDir==='function'?currentProjectWorkspaceDir():'';
+      const sameWorkspace=!dir || !current || (typeof normWsPath==='function'?normWsPath(dir)===normWsPath(current):dir===current);
+      if(sameWorkspace && typeof refreshWorkspaceProjectPolicyPanel==='function'){
+        void refreshWorkspaceProjectPolicyPanel({force:true});
+      }
+    }catch(_){}
+  }
+  // 并行隔离融合状态推送：更新内存摘要、缓存与打开中的详情抽屉，并按需给出不阻塞操作的轻提示。
+  const subagentMergeToastSeen = new Map();
+  function handleSubagentMergeUpdated(msg){
+    if(!msg || typeof msg!=='object') return;
+    const rawRecord = msg.merge_record && typeof msg.merge_record==='object' ? msg.merge_record
+      : (msg.record && typeof msg.record==='object' ? msg.record : null);
+    const record = rawRecord || ((msg.run_id || msg.merge_id || msg.id || msg.message_id) && (msg.status || msg.merge_id) ? {...msg} : null);
+    if(!record) return;
+    const runId = String(msg.run_id || record.run_id || '').trim();
+    const status = String(record.status || msg.status || '').trim().toLowerCase();
+    const mergeInto = target => {
+      const prev = target.merge_record && typeof target.merge_record==='object' ? target.merge_record : {};
+      target.merge_record = {...prev, ...record};
+    };
+    let matchedSubagent=false;
+    // 1）更新当前主对话与侧边分支消息内的子代理摘要，并刷新对应消息卡片。
+    try {
+      const pools = [state.messages, typeof side !== 'undefined' ? side?.messages : null];
+      for(const messages of pools){
+        if(!Array.isArray(messages)) continue;
+        for(const m of messages){
+          const runs = m?.subagent_runs;
+          if(!Array.isArray(runs)) continue;
+          const hit = runs.find(r => r && String(r.id) === runId);
+          if(!hit) continue;
+          matchedSubagent=true;
+          mergeInto(hit);
+          m._lastSubagentVisualSig = undefined;
+          if(typeof cards !== 'undefined' && cards.has(m.id)){
+            const entry = cards.get(m.id);
+            if(entry) entry.sig = null;
+            if(typeof scheduleTurn === 'function') scheduleTurn(m);
+          }
+        }
+      }
+    } catch (_) {}
+    // 2）同步子代理运行缓存，保证再次打开详情时直接拿到最新合并记录。
+    if(runId){
+      try {
+        if(typeof getSubagentRunCache === 'function'){
+          const cached = getSubagentRunCache(runId);
+          if(cached?.run){
+            mergeInto(cached.run);
+            if(typeof putSubagentRunCache === 'function') putSubagentRunCache(cached.run, cached.version);
+          }
+        }
+      } catch (_) {}
+      // 3）若当前正打开该 run 详情抽屉，仅局部刷新详情内容。
+      try {
+        if(typeof subagentView !== 'undefined' && subagentView && String(subagentView.id) === runId && subagentView.run){
+          mergeInto(subagentView.run);
+          if(typeof subagentBodyPaintCache !== 'undefined') subagentBodyPaintCache.delete($('subagentBody'));
+          if(typeof paintSubagentBody === 'function') paintSubagentBody(subagentView.run);
+        }
+      } catch (_) {}
+    }
+    // 4）主对话消息级融合记录：无子代理 run 命中且属于主对话持有者或带消息级 id 时写入消息并局部刷新卡片。
+    let matchedMainTurn=false;
+    const holderKind=String(msg.holder_kind||record.holder_kind||'').trim();
+    const rawMessageId=msg.message_id ?? msg.msg_id ?? record.message_id ?? record.msg_id ?? (holderKind==='main_turn'?msg.holder_id:undefined);
+    const messageId=rawMessageId==null?'':String(rawMessageId).trim();
+    if(!matchedSubagent && (holderKind==='main_turn' || messageId)){
+      try {
+        const pools = [state.messages, typeof side !== 'undefined' ? side?.messages : null];
+        for(const messages of pools){
+          if(!Array.isArray(messages)) continue;
+          let target=null;
+          if(messageId){
+            target=messages.find(m=>m && String(m.id)===messageId && m.role==='assistant')
+              || messages.find(m=>m && String(m.id)===messageId)
+              || null;
+          }
+          if(!target && holderKind==='main_turn'){
+            for(let i=messages.length-1;i>=0;i--){
+              if(messages[i] && messages[i].role==='assistant'){target=messages[i];break;}
+            }
+          }
+          if(!target) continue;
+          mergeInto(target);
+          target._mergeBusy=false;
+          target._lastSubagentVisualSig=undefined;
+          matchedMainTurn=true;
+          try{
+            if(typeof cards!=='undefined' && cards.has(target.id)){
+              const entry=cards.get(target.id);if(entry)entry.sig=null;
+            }
+          }catch(_){}
+          try{
+            const refreshed=typeof refreshMainTurnMergeCard==='function'?refreshMainTurnMergeCard(target):false;
+            if(!refreshed && typeof scheduleTurn==='function') scheduleTurn(target);
+          }catch(_){}
+          break;
+        }
+      } catch (_) {}
+    }
+    // 5）裁决完成或待人工确认时给出轻提示，按记录指纹去重避免多路 WS 重复打扰。
+    if(status === 'arbiter_merged' || status === 'conflict_pending'){
+      const key = [record.id || msg.merge_id || '', status, record.updated_at || msg.updated_at || '', record.reverted_at || ''].join(':');
+      const now = Date.now();
+      const last = subagentMergeToastSeen.get(key) || 0;
+      if(now - last > 1500){
+        subagentMergeToastSeen.set(key, now);
+        if(subagentMergeToastSeen.size > 100){
+          for(const [k, t] of subagentMergeToastSeen) if(now - t > 10000) subagentMergeToastSeen.delete(k);
+        }
+        if(typeof showToast === 'function'){
+          if(status === 'arbiter_merged'){
+            showToast('新 AI 已自动裁决冲突并完成融合');
+          }else{
+            showToast(matchedMainTurn ? '检测到待决冲突，请在消息融合卡片中确认' : '检测到待决冲突，可在子代理详情中确认');
+          }
+        }
+      }
+    }
+  }
+
   // 全局事件也负责已打开会话的轮次能力，侧栏继续沿用原有更新逻辑。
   const applySidebarThreadEvent=applyThreadEvent;
   applyThreadEvent=function(msg){
@@ -572,6 +749,18 @@
         if (typeof window !== 'undefined') {
           try { window.TailAIBrowserPreview?.handleWsEvent?.(msg); } catch (_) {}
         }
+        return;
+      }
+      if (msg.type === 'subagent_merge_updated') {
+        handleSubagentMergeUpdated(msg);
+        return;
+      }
+      if (msg.type === 'turn_isolation_active') {
+        handleTurnIsolationActive(msg);
+        return;
+      }
+      if (msg.type === 'workspace_merge_policy_updated') {
+        handleWorkspaceMergePolicyUpdated(msg);
         return;
       }
       if(msg.type==='slot_redirect' && msg.thread_id===state.activeThreadId){
@@ -1008,8 +1197,32 @@
     };
   }
 
-  function cleanSessionTitle(title, fallback = '未命名会话') {
-    return String(title ?? '').replace(/^(?:\s*@\[Quote\])+\s*/i, '').trim() || fallback;
+  // 剥离自动生成标题开头的冗余品牌前缀（如 “CrewDeck Hub ”、“TailAI Hub：”）。
+  // 循环处理连续前缀；若剥离后有效字符不足 2 个，则保留剥离前文本，避免纯品牌标题被清空。
+  function stripRedundantTitlePrefix(title) {
+    const prefixRe = /^(?:crewdeck(?:[\s\-_]*hub)?|tailai(?:[\s\-_]*hub)?)(?:[\s\-_]*(?:工作台|项目|应用))?(?:[\s:：\-—–/·|]+|的(?=\s*[\p{L}\p{N}]))/iu;
+    const brandOnlyRe = /^(?:crewdeck(?:[\s\-_]*hub)?|tailai(?:[\s\-_]*hub)?)(?:[\s\-_]*(?:工作台|项目|应用))?$/iu;
+    let current = String(title ?? '').trim();
+    while (current) {
+      // 纯品牌名（如 “CrewDeck Hub”）不剥离，避免正则回溯后只剩 “Hub”。
+      if (brandOnlyRe.test(current)) break;
+      const stripped = current.replace(prefixRe, '').trim();
+      if (stripped === current) break;
+      // 兼容 “CrewDeck Hub 的蓝绿发布” 这类空格后再接 “的” 的写法。
+      const normalized = stripped.replace(/^的(?=\s*[\p{L}\p{N}])/u, '').trim();
+      const candidate = normalized || stripped;
+      if ((candidate.match(/[\p{L}\p{N}]/gu) || []).length < 2) break;
+      current = candidate;
+    }
+    return current;
+  }
+
+  function cleanSessionTitle(title, fallback = '未命名会话', options = null) {
+    const cleaned = String(title ?? '').replace(/^(?:\s*@\[Quote\])+\s*/i, '').trim();
+    if (!cleaned) return fallback;
+    // 手动命名或显式要求保留品牌词时，不改写展示文本。
+    if (options && (options.preserveBrand || options.titleSource === 'manual')) return cleaned;
+    return stripRedundantTitlePrefix(cleaned) || fallback;
   }
 
   function pcCompletionTiming(row, endedAt = Date.now()/1000) {

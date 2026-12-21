@@ -9,12 +9,12 @@ const os = require('node:os');
 const path = require('node:path');
 const {setTimeout: pause} = require('node:timers/promises');
 const {chromium} = require(process.env.MOBILE_COMPOSER_PLAYWRIGHT_MODULE
-  || '/opt/crewdeck/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
+  || '/data/apps/crewdeck-hub/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
 const {buildDefaultApiMocks} = require('./helpers/browser_fixture.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const STATIC_DIR = path.join(ROOT, 'static');
-const CHROMIUM = process.env.CHROMIUM_BIN || '/opt/crewdeck/bin/chromium';
+const CHROMIUM = process.env.CHROMIUM_BIN || '/data/apps/crewdeck-hub/bin/chromium';
 const SHOT_DIR = (process.env.QA_SCREENSHOT_DIR || '').trim();
 const DRAFT = '请补充当前轮约束';
 const TURN_ID = 101;

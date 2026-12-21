@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -52,13 +53,22 @@ class _TurnAborted(Exception):
 
 
 def _c(cli_id: str, name: str, vendor: str, binaries: list[str], tier: str, protocol: str,
-       headless_args: list[str], acp_args: list[str], homepage: str, description: str) -> dict[str, Any]:
-    return dict(id=cli_id, name=name, vendor=vendor, binaries=binaries, tier=tier,
+       headless_args: list[str], acp_args: list[str], homepage: str, description: str,
+       login_cmd: list[str] | None = None, status_cmd: list[str] | None = None,
+       config_dir_flag: str = "") -> dict[str, Any]:
+    item = dict(id=cli_id, name=name, vendor=vendor, binaries=binaries, tier=tier,
                 protocol=protocol, headless_args=headless_args, acp_args=acp_args,
                 homepage=homepage, description=description)
+    if login_cmd is not None:
+        item["login_cmd"] = list(login_cmd)
+    if status_cmd is not None:
+        item["status_cmd"] = list(status_cmd)
+    if config_dir_flag:
+        item["config_dir_flag"] = config_dir_flag
+    return item
 
 
-# 26 项内置目录：12 个核心引擎 + 14 个可发现外部 CLI。
+# 24 项内置目录：10 个核心引擎 + 14 个可发现外部 CLI。
 CLI_CATALOG: tuple[dict[str, Any], ...] = (
     _c("agy", "AGY (Gemini)", "Google Antigravity", ["agy"], "core", "headless", [], [], "https://antigravity.google", "Google Antigravity 智能体 CLI"),
     _c("codex", "Codex", "OpenAI", ["codex"], "core", "headless", [], [], "https://github.com/openai/codex", "OpenAI Codex 编程智能体"),
@@ -68,24 +78,22 @@ CLI_CATALOG: tuple[dict[str, Any], ...] = (
     _c("glm", "GLM Coding", "智谱 AI", ["glm"], "core", "headless", [], [], "https://z.ai", "智谱 GLM Coding Plan"),
     _c("workbuddy", "WorkBuddy 国内", "腾讯", ["workbuddy"], "core", "headless", [], [], "", "腾讯 WorkBuddy CLI（中国站）"),
     _c("workbuddy_intl", "WorkBuddy 国际", "腾讯", ["workbuddy"], "core", "headless", [], [], "", "腾讯 WorkBuddy CLI（国际站）"),
-    _c("muse", "Meta Muse", "Meta", ["muse"], "core", "headless", [], [], "", "Meta Muse Code CLI"),
     _c("pi", "Pi Coding Agent", "Pi", ["pi"], "core", "headless", [], [], "", "Pi 原生编程智能体"),
-    _c("openclaw", "OpenClaw", "OpenClaw", ["openclaw"], "core", "headless", [], [], "https://openclaw.ai", "OpenClaw 嵌入式智能体"),
     _c("deepseek", "DeepSeek Harness", "DeepSeek", ["dsh"], "core", "acp", [], [], "https://api-docs.deepseek.com", "DeepSeek 官方 Harness CLI（dsh）"),
-    _c("qwen", "Qwen Code", "阿里云", ["qwen"], "discovered", "acp", ["-p"], ["--acp"], "https://github.com/QwenLM/qwen-code", "通义千问编程 CLI"),
-    _c("opencode", "OpenCode", "SST", ["opencode"], "discovered", "acp", ["run"], ["acp"], "https://opencode.ai", "开源终端编程智能体"),
-    _c("goose", "Goose", "Block", ["goose"], "discovered", "acp", ["run", "-t"], ["acp"], "https://block.github.io/goose", "Block 开源 AI 智能体"),
-    _c("gemini", "Gemini CLI", "Google", ["gemini"], "discovered", "headless", ["-p"], [], "https://github.com/google-gemini/gemini-cli", "Google Gemini 终端智能体"),
-    _c("cursor-agent", "Cursor Agent", "Cursor", ["cursor-agent"], "discovered", "headless", ["-p"], [], "https://cursor.com/cli", "Cursor 命令行智能体"),
-    _c("copilot", "GitHub Copilot CLI", "GitHub", ["copilot"], "discovered", "headless", ["-p"], [], "https://github.com/github/copilot-cli", "GitHub Copilot 终端助手"),
-    _c("aider", "Aider", "Aider", ["aider"], "discovered", "headless", ["--message"], [], "https://aider.chat", "结对编程命令行工具"),
-    _c("hermes", "Hermes", "Nous Research", ["hermes"], "discovered", "headless", ["-p"], [], "", "Hermes 智能体 CLI"),
-    _c("auggie", "Auggie", "Augment Code", ["auggie"], "discovered", "headless", ["-p"], [], "https://www.augmentcode.com", "Augment Code CLI"),
-    _c("qoder", "Qoder", "Qoder", ["qoder"], "discovered", "headless", ["-p"], [], "https://qoder.com", "Qoder 编程智能体"),
-    _c("vibe", "Mistral Vibe", "Mistral AI", ["vibe"], "discovered", "headless", ["-p"], [], "https://github.com/mistralai/mistral-vibe", "Mistral Vibe CLI"),
-    _c("amp", "Amp", "Sourcegraph", ["amp"], "discovered", "headless", ["-p"], [], "https://ampcode.com", "Sourcegraph Amp 智能体"),
-    _c("cline", "Cline", "Cline", ["cline"], "discovered", "headless", ["-p"], [], "https://cline.bot", "Cline 命令行智能体"),
-    _c("kiro", "Kiro", "AWS", ["kiro"], "discovered", "headless", ["-p"], [], "https://kiro.dev", "AWS Kiro 智能体 CLI"),
+    _c("qwen", "Qwen Code", "阿里云", ["qwen"], "discovered", "acp", ["-p"], ["--acp"], "https://github.com/QwenLM/qwen-code", "通义千问编程 CLI", login_cmd=[], status_cmd=[]),
+    _c("opencode", "OpenCode", "SST", ["opencode"], "discovered", "acp", ["run"], ["acp"], "https://opencode.ai", "开源终端编程智能体", login_cmd=["auth", "login"], status_cmd=[]),
+    _c("goose", "Goose", "Block", ["goose"], "discovered", "acp", ["run", "-t"], ["acp"], "https://block.github.io/goose", "Block 开源 AI 智能体", login_cmd=["configure"], status_cmd=[]),
+    _c("gemini", "Gemini CLI", "Google", ["gemini"], "discovered", "headless", ["-p"], [], "https://github.com/google-gemini/gemini-cli", "Google Gemini 终端智能体", login_cmd=[], status_cmd=[]),
+    _c("cursor-agent", "Cursor Agent", "Cursor", ["cursor-agent"], "discovered", "headless", ["-p"], [], "https://cursor.com/cli", "Cursor 命令行智能体", login_cmd=["login"], status_cmd=[]),
+    _c("copilot", "GitHub Copilot CLI", "GitHub", ["copilot"], "discovered", "headless", ["-p"], [], "https://github.com/github/copilot-cli", "GitHub Copilot 终端助手", login_cmd=["login"], status_cmd=["auth", "status"]),
+    _c("aider", "Aider", "Aider", ["aider"], "discovered", "headless", ["--message"], [], "https://aider.chat", "结对编程命令行工具", login_cmd=[], status_cmd=[]),
+    _c("hermes", "Hermes", "Nous Research", ["hermes"], "discovered", "headless", ["-p"], [], "", "Hermes 智能体 CLI", login_cmd=[], status_cmd=[]),
+    _c("auggie", "Auggie", "Augment Code", ["auggie"], "discovered", "headless", ["-p"], [], "https://www.augmentcode.com", "Augment Code CLI", login_cmd=["login"], status_cmd=[]),
+    _c("qoder", "Qoder", "Qoder", ["qoder"], "discovered", "headless", ["-p"], [], "https://qoder.com", "Qoder 编程智能体", login_cmd=["login"], status_cmd=["status"], config_dir_flag="--config-dir"),
+    _c("vibe", "Mistral Vibe", "Mistral AI", ["vibe"], "discovered", "headless", ["-p"], [], "https://github.com/mistralai/mistral-vibe", "Mistral Vibe CLI", login_cmd=[], status_cmd=[]),
+    _c("amp", "Amp", "Sourcegraph", ["amp"], "discovered", "headless", ["-p"], [], "https://ampcode.com", "Sourcegraph Amp 智能体", login_cmd=["login"], status_cmd=[]),
+    _c("cline", "Cline", "Cline", ["cline"], "discovered", "headless", ["-p"], [], "https://cline.bot", "Cline 命令行智能体", login_cmd=["auth"], status_cmd=[]),
+    _c("kiro", "Kiro", "AWS", ["kiro"], "discovered", "headless", ["-p"], [], "https://kiro.dev", "AWS Kiro 智能体 CLI", login_cmd=["login"], status_cmd=["whoami"]),
 )
 
 # 公网主流 OpenAI 兼容预设；仅保存配置，不包含明文密钥。
@@ -529,6 +537,234 @@ def _detect(dirs: list[str], force: bool, specs: list[dict[str, Any]],
     return found
 
 
+_AUTH_FAILURE_MARKERS = (
+    "not logged in", "unauthenticated", "login required", "not authenticated",
+    "not signed in", "no credentials", "please login", "please log in",
+)
+_DISCOVERED_AUTH_ENV_ALIASES: dict[str, tuple[str, ...]] = {
+    "qoder": ("QODER_PERSONAL_ACCESS_TOKEN", "QODER_API_KEY", "QODER_TOKEN"),
+    "qwen": ("QWEN_API_KEY", "QWEN_ACCESS_TOKEN", "DASHSCOPE_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"),
+    "copilot": ("COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"),
+    "aider": ("AIDER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
+    "vibe": ("MISTRAL_API_KEY", "VIBE_API_KEY"),
+    "opencode": ("OPENCODE_API_KEY",),
+    "goose": ("GOOSE_API_KEY",),
+    "cline": ("CLINE_API_KEY",),
+    "kiro": ("KIRO_API_KEY",),
+    "cursor-agent": ("CURSOR_API_KEY",),
+    "auggie": ("AUGGIE_API_KEY", "AUGMENT_API_TOKEN"),
+    "amp": ("AMP_API_KEY",),
+    "hermes": ("HERMES_API_KEY",),
+}
+_DISCOVERED_AUTH_FILES: dict[str, tuple[str, ...]] = {
+    "qoder": (".qoder/auth.json", ".qoder/credentials.json", ".config/qoder/auth.json",
+              ".local/share/qoder/auth.json"),
+    "qwen": (".qwen/oauth_creds.json", ".qwen/auth.json", ".qwen/settings.json",
+             ".config/qwen/oauth_creds.json"),
+    "gemini": (".gemini/oauth_creds.json", ".gemini/google_accounts.json",
+               ".gemini/settings.json", ".config/gemini/oauth_creds.json"),
+    "copilot": (".copilot/auth.json", ".copilot/config.json",
+                ".config/github-copilot/hosts.json", ".config/github-copilot/apps.json"),
+    "aider": (".aider/auth.json", ".aider.conf.yml", ".aider/.aider.conf.yml",
+              ".config/aider/auth.json"),
+    "vibe": (".vibe/auth.json", ".vibe/config.json", ".config/vibe/config.json",
+             ".config/vibe/auth.json"),
+    "opencode": (".local/share/opencode/auth.json", ".config/opencode/auth.json",
+                 ".opencode/auth.json"),
+    "goose": (".config/goose/config.yaml", ".config/goose/credentials.json",
+              ".goose/auth.json", ".config/goose/auth.json"),
+    "cline": (".cline/auth.json", ".cline/credentials.json", ".config/cline/auth.json"),
+    "kiro": (".kiro/auth.json", ".kiro/credentials.json", ".config/kiro/auth.json"),
+    "cursor-agent": (".cursor-agent/auth.json", ".cursor/auth.json", ".config/cursor/auth.json"),
+    "auggie": (".auggie/auth.json", ".augment/auth.json", ".config/augment/auth.json"),
+    "amp": (".amp/auth.json", ".config/amp/auth.json", ".local/share/amp/auth.json"),
+    "hermes": (".hermes/auth.json", ".hermes/config.json", ".config/hermes/auth.json",
+               ".local/share/hermes/auth.json"),
+}
+_AUTH_FILE_RE = re.compile(r"(auth|cred|token|session|login|oauth|account)", re.IGNORECASE)
+_AUTH_KEY_RE = re.compile(r'"(?:access_?token|refresh_?token|api_?key|token|auth|oauth|session)"\s*:', re.IGNORECASE)
+
+
+def _first_output_line(text: str, limit: int = 160) -> str:
+    """提取命令输出首条非空行并截断，供中文登录态摘要展示。"""
+    for line in str(text or "").splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:limit]
+    return ""
+
+
+def _finalize_auth_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """规范化外部 CLI 登录元数据，并生成对外暴露的 login_cmd 命令字符串。"""
+    raw_login = row.get("login_cmd")
+    if isinstance(raw_login, (list, tuple)):
+        login_args = [str(x) for x in raw_login]
+    elif isinstance(raw_login, str) and raw_login.strip():
+        try:
+            tokens = shlex.split(raw_login)
+        except ValueError:
+            tokens = raw_login.split()
+        login_args = tokens[1:] if tokens else []
+    else:
+        existing = row.get("login_args")
+        login_args = [str(x) for x in existing] if isinstance(existing, (list, tuple)) else []
+    raw_status = row.get("status_cmd")
+    if isinstance(raw_status, (list, tuple)):
+        status_args = [str(x) for x in raw_status]
+    elif isinstance(raw_status, str) and raw_status.strip():
+        try:
+            status_args = shlex.split(raw_status)
+        except ValueError:
+            status_args = raw_status.split()
+    else:
+        existing_status = row.get("status_args")
+        status_args = [str(x) for x in existing_status] if isinstance(existing_status, (list, tuple)) else []
+    binary = str(row.get("binary_path") or row.get("binary") or "").strip()
+    if not binary:
+        binaries = row.get("binaries") or []
+        binary = str(binaries[0]) if binaries else str(row.get("id") or "")
+    parts = [binary] + login_args if binary else list(login_args)
+    row["login_args"] = login_args
+    row["status_args"] = status_args
+    row["status_cmd"] = status_args
+    row["login_cmd"] = " ".join(shlex.quote(part) if part else "''" for part in parts)
+    row["config_dir_flag"] = str(row.get("config_dir_flag") or "")
+    return row
+
+
+def _status_args_from_spec(spec: dict[str, Any]) -> list[str]:
+    raw_status = spec.get("status_cmd")
+    if isinstance(raw_status, (list, tuple)):
+        return [str(x) for x in raw_status if str(x)]
+    if isinstance(raw_status, str) and raw_status.strip():
+        try:
+            return [str(x) for x in shlex.split(raw_status)]
+        except ValueError:
+            return raw_status.split()
+    raw_args = spec.get("status_args")
+    if isinstance(raw_args, (list, tuple)):
+        return [str(x) for x in raw_args if str(x)]
+    return []
+
+
+def _file_has_auth_content(path: Path, *, strict: bool = False) -> bool:
+    """判断文件是否非空且具备凭据特征，避免空目录或空文件被误判为已登录。"""
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        raw = path.read_text(encoding="utf-8", errors="replace")[:65536]
+    except OSError:
+        return False
+    if not raw.strip():
+        return False
+    if strict:
+        # 仅靠通用配置文件不能直接算登录，必须含认证相关字段名。
+        return bool(_AUTH_KEY_RE.search(raw))
+    return True
+
+
+def _detect_local_auth(cli_id: str, spec: dict[str, Any], home_dir: Path | None,
+                       env: dict[str, str]) -> str:
+    """在目标 home 与认证环境变量中探测常见登录凭据，返回命中的中文描述。"""
+    cli = str(cli_id or "").strip().lower()
+    env_names: list[str] = []
+    if cli:
+        prefix = re.sub(r"[^A-Z0-9]+", "_", cli.upper()).strip("_")
+        if prefix:
+            env_names.extend((
+                f"{prefix}_PERSONAL_ACCESS_TOKEN", f"{prefix}_API_KEY", f"{prefix}_AUTH_TOKEN",
+                f"{prefix}_TOKEN", f"{prefix}_OAUTH_TOKEN", f"{prefix}_ACCESS_TOKEN",
+                f"{prefix}_SESSION_TOKEN", f"{prefix}_CREDENTIALS",
+            ))
+    env_names.extend(_DISCOVERED_AUTH_ENV_ALIASES.get(cli, ()))
+    seen_env: set[str] = set()
+    for name in env_names:
+        if name in seen_env:
+            continue
+        seen_env.add(name)
+        if str(env.get(name) or "").strip():
+            return f"环境变量 {name}"
+    if home_dir is None:
+        return ""
+    base = Path(home_dir)
+    explicit = _DISCOVERED_AUTH_FILES.get(cli, ())
+    for rel in explicit:
+        path = base / rel
+        strict = path.name in ("settings.json", "config.json", "config.yaml", "config.yml",
+                               ".aider.conf.yml", "config.toml")
+        if _file_has_auth_content(path, strict=strict):
+            return f"凭据文件 {rel}"
+    dir_names = [f".{cli}", f".config/{cli}", f".local/share/{cli}"]
+    compact = cli.replace("-", "")
+    if compact != cli:
+        dir_names.append(f".{compact}")
+    for rel_dir in dir_names:
+        directory = base / rel_dir
+        if not directory.is_dir():
+            continue
+        try:
+            candidates = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for path in candidates[:64]:
+            if not path.is_file():
+                continue
+            if _AUTH_FILE_RE.search(path.name) and _file_has_auth_content(path):
+                try:
+                    rel = path.relative_to(base).as_posix()
+                except ValueError:
+                    rel = path.name
+                return f"凭据文件 {rel}"
+    return ""
+
+
+def inspect_discovered_cli_auth(spec: dict[str, Any], env: dict[str, str] | None = None,
+                                home_dir: str | os.PathLike[str] | None = None,
+                                timeout: float = 3.0) -> dict[str, Any]:
+    """探测外部 CLI 真实登录态：优先隔离环境执行 status_cmd，否则检查本地凭据。"""
+    spec = spec if isinstance(spec, dict) else {}
+    cli_id = str(spec.get("id") or "").strip()
+    binary = str(spec.get("binary_path") or spec.get("binary") or "").strip()
+    if not binary:
+        binaries = spec.get("binaries") or []
+        binary = str(binaries[0]) if binaries else cli_id
+    if not binary:
+        return {"logged_in": False, "auth_detail": "缺少可执行文件，无法检测登录状态"}
+    base_home = Path(home_dir) if home_dir else None
+    probe_env = {str(k): str(v) for k, v in (env if isinstance(env, dict) else os.environ).items()}
+    if base_home is not None:
+        probe_env["HOME"] = str(base_home)
+        probe_env["XDG_CONFIG_HOME"] = str(base_home / ".config")
+        probe_env["XDG_DATA_HOME"] = str(base_home / ".local" / "share")
+        probe_env["XDG_CACHE_HOME"] = str(base_home / ".cache")
+        probe_env["XDG_STATE_HOME"] = str(base_home / ".local" / "state")
+    status_args = _status_args_from_spec(spec)
+    if status_args:
+        command = [binary, *status_args]
+        try:
+            proc = subprocess.run(
+                cli_platform.prepare_subprocess_command(command, env=probe_env),
+                capture_output=True, text=True, errors="replace", env=probe_env,
+                timeout=max(0.1, float(timeout)), stdin=subprocess.DEVNULL, check=False,
+                **cli_platform.subprocess_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"logged_in": False, "auth_detail": f"登录状态检测失败：{exc}"}
+        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        low = output.lower()
+        failed = proc.returncode != 0 or any(marker in low for marker in _AUTH_FAILURE_MARKERS)
+        summary = _first_output_line(output)
+        if failed:
+            detail = summary or f"退出码 {proc.returncode}"
+            return {"logged_in": False, "auth_detail": f"未登录：{detail}"}
+        return {"logged_in": True, "auth_detail": f"已登录：{summary or '状态命令返回成功'}"}
+    found = _detect_local_auth(cli_id, spec, base_home, probe_env)
+    if found:
+        return {"logged_in": True, "auth_detail": f"已检测到登录凭据（{found}）"}
+    return {"logged_in": False, "auth_detail": "未检测到登录凭据，请先在终端完成登录"}
+
+
 def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = None,
                          force: bool = False) -> dict[str, Any]:
     """扫描外部 CLI，融合官方 ACP 目录、自定义项与启停状态；探测缓存 30 秒。"""
@@ -563,6 +799,7 @@ def scan_discovered_clis(db: Any = None, extra_search_dirs: list[str] | None = N
             row["default_exit"] = stored if stored in exits else fallback
             row["source"] = ("acp_registry" if row.get("registry_id") else
                               "builtin" if any(spec["id"] == row["id"] for spec in CLI_CATALOG) else "catalog")
+            _finalize_auth_fields(row)
             if row["installed"]:
                 installed_count += 1
         items.append(row)
@@ -602,6 +839,7 @@ def _custom_row(rec: dict[str, Any], dirs: list[str], state: dict[str, Any],
                headless_args=list(rec.get("args_template") or []),
                acp_args=list(rec.get("acp_args") or (["acp"] if protocol == "acp" else [])),
                source="custom", version=fields["version"], acp=fields["acp"])
+    _finalize_auth_fields(row)
     return row
 
 
@@ -699,13 +937,55 @@ def delete_custom_cli(db: Any, cli_id: str) -> bool:
     return True
 
 
-def get_installed_discovered_clis(db: Any, extra_search_dirs: list[str] | None = None) -> list[dict[str, Any]]:
-    """返回全部已安装的非核心外部 CLI 轻量摘要，包含已手动停用项。"""
+def _discovered_probe_home(db: Any, engine_id: str) -> Path:
+    """解析外部引擎探活目录：优先活跃独立账号槽位，否则使用默认 CLI 主目录。"""
+    try:
+        from . import engine_accounts as ea
+        default_home = Path(ea._default_home(engine_id))
+        if db is None:
+            return default_home
+        raw = ea._raw_registry(db)
+        group = raw.get(engine_id)
+        if not isinstance(group, dict):
+            group = raw.get(ea._storage_engine(engine_id))
+        active = str((group or {}).get('active') or '').strip()
+        if active and active != 'default':
+            return Path(ea.home(engine_id, active, default_home))
+        return default_home
+    except Exception:
+        return Path(HOME_DIR)
+
+
+def _resolve_auth_state(db: Any, row: dict[str, Any],
+                        auth_map: dict[str, Any] | None) -> tuple[bool, str]:
+    """从 auth_map 或按默认/活跃账号探活，返回 (logged_in, auth_detail)。"""
+    cli_id = str(row.get("id") or "")
+    engine_id = f"ext:{cli_id}"
+    if isinstance(auth_map, dict):
+        entry = auth_map.get(engine_id)
+        if entry is None:
+            entry = auth_map.get(cli_id)
+        if isinstance(entry, dict):
+            return bool(entry.get("logged_in")), str(entry.get("auth_detail") or "")
+        if isinstance(entry, bool):
+            return entry, "已登录" if entry else "未登录"
+    if not row.get("installed"):
+        return False, "未安装或未检测到可执行文件"
+    probe_home = _discovered_probe_home(db, engine_id)
+    result = inspect_discovered_cli_auth(row, home_dir=probe_home)
+    return bool(result.get("logged_in")), str(result.get("auth_detail") or "")
+
+
+def get_installed_discovered_clis(db: Any, extra_search_dirs: list[str] | None = None,
+                                  auth_map: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """返回全部已安装的非核心外部 CLI 轻量摘要，包含已手动停用项与登录态。"""
     result = scan_discovered_clis(db, extra_search_dirs)
     clis: list[dict[str, Any]] = []
     for row in result["items"] + result["custom_clis"]:
         if row.get("tier") == "core" or not row.get("installed"):
             continue
+        _finalize_auth_fields(row)
+        logged_in, auth_detail = _resolve_auth_state(db, row, auth_map)
         clis.append({
             "id": row["id"], "engine_id": f"ext:{row['id']}",
             "name": row.get("name") or row["id"], "vendor": row.get("vendor") or "自定义 CLI",
@@ -714,18 +994,23 @@ def get_installed_discovered_clis(db: Any, extra_search_dirs: list[str] | None =
             "acp": bool(row.get("acp")), "binary_path": row.get("binary_path") or "",
             "default_exit": row.get("default_exit") or "",
             "custom": row.get("tier") == "custom",
+            "login_cmd": row.get("login_cmd") or "",
+            "logged_in": logged_in, "auth_detail": auth_detail,
         })
     return clis
 
 
-def get_enabled_discovered_engines(db: Any, extra_search_dirs: list[str] | None = None) -> list[dict[str, Any]]:
-    """返回已启用且已安装的外部引擎，engine_id 统一为 ext:<id>。"""
+def get_enabled_discovered_engines(db: Any, extra_search_dirs: list[str] | None = None,
+                                   auth_map: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """返回已启用且已安装的外部引擎，engine_id 统一为 ext:<id>，附登录态元数据。"""
     result = scan_discovered_clis(db, extra_search_dirs)
     rows = result["items"] + result["custom_clis"]
     engines: list[dict[str, Any]] = []
     for row in rows:
         if row.get("tier") == "core" or not row.get("enabled") or not row.get("installed"):
             continue
+        _finalize_auth_fields(row)
+        logged_in, auth_detail = _resolve_auth_state(db, row, auth_map)
         engines.append({
             "engine_id": f"ext:{row['id']}", "id": row["id"], "name": row.get("name") or row["id"],
             "vendor": row.get("vendor") or "自定义 CLI", "binary": row.get("binary_path") or "",
@@ -741,12 +1026,22 @@ def get_enabled_discovered_engines(db: Any, extra_search_dirs: list[str] | None 
             "host_compatible": bool(row.get("host_compatible")),
             "default_exit": row.get("default_exit") or _pick_exit("auto"),
             "custom": row.get("tier") == "custom",
+            "login_cmd": row.get("login_cmd") or "",
+            "status_cmd": list(row.get("status_cmd") or []),
+            "config_dir_flag": row.get("config_dir_flag") or "",
+            "logged_in": logged_in, "auth_detail": auth_detail,
         })
     return engines
 
 
 def get_builtin_agent_status(db: Any) -> dict[str, Any]:
     """读取内置 Agent 配置，只返回脱敏后的密钥。"""
+    if db is None:
+        return {
+            "id": BUILTIN_AGENT_ID, "configured": False, "name": "", "base_url": "",
+            "model": "", "default_exit": "", "masked_key": "", "has_key": False,
+            "preset_id": "", "presets": [dict(p) for p in BUILTIN_AGENT_PRESETS],
+        }
     provider = get_custom_provider(db, "custom_" + BUILTIN_AGENT_ID, include_secret=False) or {}
     base_url = str(provider.get("base_url") or "")
     preset_id = ""
@@ -767,7 +1062,7 @@ def get_builtin_agent_status(db: Any) -> dict[str, Any]:
 
 def configure_builtin_agent(db: Any, preset_id: str = "openai", api_key: str = "",
                             base_url: str = "", model: str = "",
-                            default_exit: str = "direct", name: str = "") -> dict[str, Any]:
+                            default_exit: str = "oracle_sg", name: str = "") -> dict[str, Any]:
     """按预设写入内置 Agent；api_key 为空时保留既有密钥。"""
     preset = next((p for p in BUILTIN_AGENT_PRESETS if p["id"] == preset_id), None)
     if preset is None:
@@ -871,12 +1166,25 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
         await proc.wait()
 
 
+_ISOLATION_ENV_KEYS = frozenset({
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+})
+
+
+def _is_isolation_env_key(key: str) -> bool:
+    """判断环境变量是否属于 HOME/XDG 隔离键，禁止被 acp_env 覆写。"""
+    text = str(key or "")
+    return text in _ISOLATION_ENV_KEYS or text.upper().startswith("XDG_")
+
+
 async def run_discovered_cli_turn(spec: dict[str, Any], prompt: str, workspace_dir: str,
                                   exit_proxy_env: dict[str, str] | None = None,
                                   timeout: float = 300.0,
                                   cancel_event: asyncio.Event | None = None, *,
                                   permission_mode: str = "auto",
-                                  resume_session_id: str = "") -> AsyncIterator[dict[str, Any]]:
+                                  resume_session_id: str = "",
+                                  base_env: dict[str, str] | None = None) -> AsyncIterator[dict[str, Any]]:
     """执行外部 CLI 轮次；ACP 委托通用客户端，Headless 保持原有无交互流。"""
     if cancel_event is not None and cancel_event.is_set():
         yield {"type": "done", "returncode": -1}
@@ -889,10 +1197,25 @@ async def run_discovered_cli_turn(spec: dict[str, Any], prompt: str, workspace_d
         command = [binary] + [str(x) for x in (spec.get("acp_args") or ["acp"])]
     else:
         command = [binary] + _headless_args(spec, prompt)
-    env = cli_platform.ensure_runner_env(os.environ.copy(), default_home=HOME_DIR)
-    env.update({str(k): str(v) for k, v in (spec.get("acp_env") or {}).items()})
+    # 优先继承调用方传入的隔离环境，禁止无条件改回 HOME_DIR。
+    source_env = ({str(k): str(v) for k, v in base_env.items()}
+                  if isinstance(base_env, dict) and base_env else os.environ.copy())
+    caller_home = str(source_env.get("HOME") or "").strip()
+    env = cli_platform.ensure_runner_env(source_env, default_home=caller_home or HOME_DIR)
+    for key, value in (spec.get("acp_env") or {}).items():
+        if _is_isolation_env_key(str(key)):
+            continue
+        env[str(key)] = str(value)
     if exit_proxy_env:
         env.update({str(k): str(v) for k, v in exit_proxy_env.items()})
+    # 独立隔离 HOME 下为声明 config_dir_flag 的外部 CLI 追加专属配置目录。
+    cli_id = str(spec.get("id") or "").strip()
+    isolated_home = str(env.get("HOME") or "").strip()
+    config_dir_flag = str(spec.get("config_dir_flag") or "").strip()
+    if config_dir_flag and cli_id and isolated_home and Path(isolated_home) != Path(HOME_DIR):
+        already = any(arg == config_dir_flag or arg.startswith(config_dir_flag + "=") for arg in command)
+        if not already:
+            command.extend([config_dir_flag, str(Path(isolated_home) / f".{cli_id}")])
     cwd = workspace_dir if workspace_dir and os.path.isdir(workspace_dir) else str(APP_ROOT)
     if protocol == "acp":
         # 完整 ACP 客户端负责权限、会话恢复、思考/工具/用量与进程组回收。

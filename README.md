@@ -4,23 +4,39 @@
 
 # CrewDeck
 
-**v1.4.0 · Dual-mode AI crew workbench for local desktop and VPS servers**
+**v1.4.3 · Dual-mode AI crew workbench for local desktop and VPS servers**
 
 [English](README.md) · [简体中文](README_zh_CN.md)
 
-[![Version](https://img.shields.io/badge/version-v1.4.0-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.4.0)
+[![Version](https://img.shields.io/badge/version-v1.4.3-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.4.3)
 [![Release](https://img.shields.io/github/v/release/2094163043/CrewDeck?style=flat-square&label=release)](https://github.com/2094163043/CrewDeck/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/2094163043/CrewDeck/total?style=flat-square&logo=github)](https://github.com/2094163043/CrewDeck/releases)
 [![License](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#6-run-from-source-docker--systemd)
 
-[AI setup](#ai-setup) · [Requirements](#requirements) · [Architecture & preview](#architecture) · [v1.4.0](#v140) · [Downloads](#downloads) · [Run](#run) · [Docs](#docs)
+[Why CrewDeck](#why) · [AI setup](#ai-setup) · [Requirements](#requirements) · [Architecture & preview](#architecture) · [v1.4.0](#v140) · [Downloads](#downloads) · [Run](#run) · [Docs](#docs)
 
 </div>
 
 <p align="center">
   <img alt="CrewDeck v1.4.0 3D Shiba Inu showcase hero: a dual-mode AI crew workbench for local desktop and VPS servers" src="docs/images/00-hero-showcase.png" width="100%">
 </p>
+
+<a id="why"></a>
+
+## Why CrewDeck Exists (Notes from Daily Use)
+
+Once I found myself juggling three or four native AI coding CLIs alongside a handful of API providers every day, something started feeling backward. Different models have obvious strengths—some are great at talking through fuzzy ideas and holding architectural context, while others are fast and cheap enough to grind through code in parallel. Yet each lived in its own terminal tab with its own 5-hour windows, weekly caps, and 429 cooldowns. Instead of directing AI, I was acting as a human router—copy-pasting context across windows, watching for rate limits to switch accounts manually, and babysitting diffs one by one.
+
+That's also why the "put five agents in a group chat and let them debate" style of multi-agent never clicked for me. In real engineering work, bot group chats mostly generate polite filler and context noise. What actually works feels much closer to running a small engineering crew—hence the name CrewDeck: keep one high-judgment model in the main thread as the **lead reviewer** where you align on intent in plain language, then let it split the plan into clean tasks and dispatch them in parallel across different CLI or API workers in the background.
+
+Running this workflow heavily burned enough tokens to teach me a few rules that are now wired directly into the workbench:
+
+First, **never trust a worker's self-report, and never let the same model review code it just wrote**. A model checking its own work almost always slides past the exact same blind spots—or claims "all fixed" before tests even pass. Here, worker submissions run against objective verification commands first; if a check fails, it gets bounced back inside the worker session automatically instead of flooding the main chat with broken half-measures and thousand-line logs. Only after passing automated checks and a read-only blind review does the lead inspect the actual net diff and make the final call.
+
+Second, **keep full context at the top, lock permissions per task, and keep token spend transparent**. Parallel runs fall apart fast if workers step on each other's files, so each task is pinned to explicit allowed paths, with automatic workspace isolation and three-way merge arbitration whenever concurrent edits overlap. And rather than trapping thousands of turns inside one endless thread just to retain memory—where constant worker replies shatter prefix caches and quietly torch your quota—long-term habits and shared rules (`AGENTS.md`) live across sessions, noisy execution logs stay inside worker runs, and auto-compaction plus a local ledger track cache hit rates and account cooldowns in plain sight.
+
+From there, making the exact same codebase run on both a local desktop and a 24/7 VPS was the natural next step: kick off a batch of tasks at your desk, close your laptop, and approve pending questions from your phone via QR relay, WeChat, Feishu, or Telegram while you're away. Open-sourcing CrewDeck is my way of sharing both the workbench and the workflow behind it—for anyone else tired of babysitting terminals.
 
 <a id="ai-setup"></a>
 
@@ -29,7 +45,7 @@
 **Copy this prompt to any AI coding assistant (Claude Code / Codex / Cursor / Antigravity / Pi, etc.):**
 
 ```text
-Please help me download, install, and get started with CrewDeck v1.4.0 on this computer or cloud server.
+Please help me download, install, and get started with CrewDeck v1.4.3 on this computer or cloud server.
 
 Before starting, read docs/AGENT_START.md and docs/WORKFLOW_INTERVIEW.md in the CrewDeck repository.
 Then inspect my hardware and software environment: operating system, CPU cores, available RAM,
@@ -38,7 +54,7 @@ Tell me in plain language which tier fits this machine and how much CPU / RAM / 
 
 Next, ask how I want to use it and help me choose one of two modes:
 1) Local computer (local mode): prefer downloading the Windows .exe, macOS .dmg,
-   or Linux .AppImage / .deb desktop installer directly from GitHub Releases v1.4.0
+   or Linux .AppImage / .deb desktop installer directly from GitHub Releases v1.4.3
    (the backend engine is bundled, so it runs on double-click); alternatively git clone
    the source and run start.bat / start.command / start.sh.
 2) Cloud server (vps mode): recommend Docker Compose or single-instance systemd
@@ -61,7 +77,7 @@ changing configuration, exposing public access, or performing high-risk actions.
 ```yaml
 repo: https://github.com/2094163043/CrewDeck
 release_latest: https://github.com/2094163043/CrewDeck/releases/latest
-release_tag_v1_4_0: https://github.com/2094163043/CrewDeck/releases/tag/v1.4.0
+release_tag_v1_4_3: https://github.com/2094163043/CrewDeck/releases/tag/v1.4.3
 modes:
   local:
     intent: local desktop / personal computer

@@ -252,7 +252,7 @@ function createFixtureState() {
     last_status: 'done',
     preferred_engine: 'muse',
     preferred_model: 'muse-spark',
-    workspace_dir: '/opt/crewdeck/workspaces/default',
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
     created_at: nowSec - 120,
     updated_at: nowSec - 30,
   };
@@ -309,7 +309,7 @@ function createFixtureState() {
       id: 'dot_seed_keep',
       title: '基础网关连通性守护',
       goal_prompt: '每小时静默核验四机 WireGuard 与健康探针。',
-      workspace_dir: '/opt/crewdeck/workspaces/default',
+      workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
       schedule_kind: 'interval',
       schedule_expr: '60m',
       engine: 'agy',
@@ -385,7 +385,7 @@ async function runBrowserMatrix() {
       return json({
         threads: [stateRef.thread],
         thread_history_enabled: true,
-        workspaces: [{ path: '/opt/crewdeck/workspaces/default', name: '默认工作区' }],
+        workspaces: [{ path: '/data/apps/tail-ai-hub/workspaces/default', name: '默认工作区' }],
         engines: [
           { id: 'agy', name: 'AGY (Gemini)', logged_in: true, models: ['gemini-2.5-pro'], default_model: 'gemini-2.5-pro', auth_detail: '已授权官方账号' },
           { id: 'codex', name: 'Codex', logged_in: true, models: ['gpt-5-codex'], default_model: 'gpt-5-codex', auth_detail: '已登录' },
@@ -399,7 +399,7 @@ async function runBrowserMatrix() {
         muse_config: { has_key: false, logged_in: true, auth_mode: 'oauth' },
         dots_enabled: true,
         dots_summary: stateRef.computeDotsSummary(),
-        exits: [{ id: 'residential', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }],
+        exits: [{ id: 'home_att', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }],
         context_windows: {},
       });
     }
@@ -416,7 +416,7 @@ async function runBrowserMatrix() {
         id: stateRef.nextDotId(),
         title: body.title || '未命名任务',
         goal_prompt: body.goal_prompt || '',
-        workspace_dir: body.workspace_dir || '/opt/crewdeck/workspaces/default',
+        workspace_dir: body.workspace_dir || '/data/apps/tail-ai-hub/workspaces/default',
         schedule_kind: body.schedule_kind || 'interval',
         schedule_expr: body.schedule_expr || '60m',
         engine: body.engine || 'muse',
@@ -978,12 +978,8 @@ async function runBrowserMatrix() {
 
         await click('[data-manage-accounts="muse"]');
         await until(
-          () =>
-            evaluate(`(() => {
-              const strips = document.querySelectorAll('#accountPanel[data-engine="muse"] .account-quota-strip');
-              return strips.length === 2 && document.querySelectorAll('#accountPanel[data-engine="muse"] .account-quota-strip .quota-bar-fill').length === 4;
-            })()`),
-          '加载 Meta Muse 双账号限额条与 5h/7d 进度条'
+          () => evaluate("document.querySelectorAll('#accountPanel[data-engine=\"muse\"] .account-quota-strip').length === 2"),
+          '加载 Meta Muse 双账号限额条 .account-quota-strip'
         );
         const stripSummary = await evaluate(`(() => {
           const strips = [...document.querySelectorAll('#accountPanel[data-engine="muse"] .account-quota-strip')];

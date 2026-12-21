@@ -14,8 +14,8 @@ const {setTimeout: pause} = require('node:timers/promises');
 
 const staticDir = path.resolve(__dirname, '../static');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
-const DEFAULT_WS = '/opt/crewdeck/workspaces/default';
-const THESIS_WS = '/opt/crewdeck/workspaces/thesis';
+const DEFAULT_WS = '/data/apps/tail-ai-hub/workspaces/default';
+const THESIS_WS = '/data/apps/tail-ai-hub/workspaces/thesis';
 const FOLDER_LIMIT = 10;
 const TOTAL_ROWS = 40;
 const EXPAND_TEXT = `还有 ${TOTAL_ROWS - FOLDER_LIMIT} 条 · 展开`;

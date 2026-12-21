@@ -31,7 +31,7 @@ const stepQuota = {
   remaining_text: '¥884.18', updated_at: '2026-12-07T02:20:00Z'
 };
 const step = {
-  id: 'custom_e76ed0e1', name: 'STEP', has_key: true, base_url: 'https://co.provider.example/v1',
+  id: 'custom_e76ed0e1', name: 'STEP', has_key: true, base_url: 'https://co.air-outer.com/v1',
   masked_key: '已保存', protocol: 'openai', models: ['gpt-5.1', 'claude-4.5-sonnet'],
   default_model: 'gpt-5.1',
   remote_quota_effective: {enabled: true, auto: true, preset: 'air_outer', label: 'Air Outer'},
@@ -110,8 +110,8 @@ const bootstrap = {
     {id: 'pi', name: 'Pi', logged_in: true, preset_models: []}
   ],
   exits: [
-    {id: 'direct', name: 'Oracle SG', short_name: '新加坡直出', mode: 'direct'},
-    {id: 'proxy_a', name: 'PROXY_LEGACY L2 美国', short_name: 'PROXY_LEGACY L2', mode: 'socks5', upstream_host: '127.0.0.1', upstream_port: 1080}
+    {id: 'oracle_sg', name: 'Oracle SG', short_name: '新加坡直出', mode: 'direct'},
+    {id: 'vmrack_us', name: 'VMRACK L2 美国', short_name: 'VMRACK L2', mode: 'socks5', upstream_host: '127.0.0.1', upstream_port: 1080}
   ],
   custom_providers: [official, step],
   remote_quota_presets: [

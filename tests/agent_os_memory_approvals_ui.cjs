@@ -65,7 +65,7 @@ function buildFixture() {
     { id: 'm1', scope: 'global', category: 'preference', title: '语言偏好', content: '始终用中文回复', pinned: true, enabled: true, updated_at: nowSec - 1000 },
     { id: 'm2', scope: 'workspace', category: 'project', title: '报表项目', content: '每周五同步进度', pinned: false, enabled: true, updated_at: nowSec - 200 },
     { id: 'm3', scope: 'global', category: 'rule', title: '命名规范', content: '模块文件用数字前缀', pinned: false, enabled: true, updated_at: nowSec - 300 },
-    { id: 'm4', scope: 'space', category: 'fact', title: '部署信息', content: '生产环境多实例', pinned: false, enabled: true, updated_at: nowSec - 400 },
+    { id: 'm4', scope: 'space', category: 'fact', title: '部署信息', content: '生产环境蓝绿双槽', pinned: false, enabled: true, updated_at: nowSec - 400 },
   ];
   // 审批夹具：3 条待审（含脱敏 payload）+ 1 条历史拒绝记录。
   const approvals = [

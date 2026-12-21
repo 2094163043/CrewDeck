@@ -482,9 +482,9 @@ def test_zip_limits_are_enforced(monkeypatch, tmp_path):
     "https://localhost/file",
     "https://foo.local/file",
     "https://127.0.0.1/file",
-    "https://10.1.2.3/file",  # privacy-audit: ignore
-    "https://172.16.0.1/file",  # privacy-audit: ignore
-    "https://192.168.1.1/file",  # privacy-audit: ignore
+    "https://10.1.2.3/file",
+    "https://172.16.0.1/file",
+    "https://192.168.1.1/file",
     "https://169.254.169.254/latest/meta-data",
     "https://0.0.0.0/file",
     "https://224.0.0.1/file",

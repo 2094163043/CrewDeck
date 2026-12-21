@@ -89,7 +89,9 @@ function createFixture() {
       state, renderUsageAnalyticsPane, renderUsageRankingCard, renderUsageRankingContent,
       renderTrendPanel, modelBill, formatFriendlyModelName, renderCreditsBadge, renderUsageCreditsSummary,
       setUsageRankTab, toggleUsageRankMore, updateUsageRankingDom, refreshUsageView, refreshUsageAnalyticsOnly,
-      openUsageSheet, changeUsageDays, applyUsageSummary, escapeHtml, __quotaCalls
+      openUsageSheet, changeUsageDays, applyUsageSummary, escapeHtml, __quotaCalls,
+      renderUsageAccountDetail, renderAccountModelSectionHtml, resolveUsageModelBilling,
+      normalizeUsageModels, getAccountRangeUsage, getAccountDailySeries
     });
   `;
   vm.runInNewContext("(() => {\n  'use strict';\n" + appSrc + '\n' + epilogue + '\n})();', Object.assign(ctx, { __quotaCalls: quotaCalls }));
@@ -363,7 +365,7 @@ assert.ok(!/transition:\s*all\b/.test(w8Css), 'W8 样式禁止 transition: all')
 
     const switchDays = ctx.changeUsageDays(30);
     assert.equal(pending.length, 3, '切换天数应发一次 analytics_only');
-    assert.equal(pending[2].url, '/api/usage/summary?days=30&analytics_only=1');
+    assert.equal(pending[2].url, '/api/usage/summary?days=30&analytics_only=1&include_cycles=0', '切换天数应携带 include_cycles=0 跳过周期冗余扫描');
     const analytics30 = { ...baseAnalytics(), days: 30 };
     pending[2].resolve({ days: 30, analytics: analytics30, usage: analytics30, analytics_only: true });
     assert.equal(await switchDays, true);
@@ -372,6 +374,104 @@ assert.ok(!/transition:\s*all\b/.test(w8Css), 'W8 样式禁止 transition: all')
     assert.equal(ctx.state.usageCache.quotas, before.quotas, '切换天数不得改动配额快照');
     assert.equal(quotaCalls.length, 0, '切换天数不应触发配额查询');
     assert.equal(pending.length, 3, '统计刷新与天数切换均不得顺带拉取全量配额');
+  }
+
+  // 7. WorkBuddy 原始模型 ID + 免费/付费计费徽标（含 site_models 回退与费用保留）。
+  {
+    const makeWbIntlCache = ({withBilling = true} = {}) => {
+      const analytics = baseAnalytics();
+      const models = [
+        {
+          model: 'deepseek-v4.1-flash', input_tokens: 2000, cached_tokens: 0, output_tokens: 1000,
+          total_tokens: 3000, calls: 2, cost_usd: 0.12,
+          ...(withBilling ? {billing: 'free', rate: 0, limited_free: true, rate_tag: '0× 限免'} : {}),
+        },
+        {
+          model: 'deepseek-v4.1-flash-sg', input_tokens: 1200, cached_tokens: 0, output_tokens: 800,
+          total_tokens: 2000, calls: 2, cost_usd: 0.56,
+          ...(withBilling ? {billing: 'paid', rate: 0.03, limited_free: false, rate_tag: '0.03×'} : {}),
+        },
+      ];
+      analytics.daily = analytics.daily.map((day, i) => (i === analytics.daily.length - 1
+        ? {...day, by_account: [{engine: 'workbuddy_intl', account_id: 'intl-1', account_name: 'Intl', total_tokens: 5000, calls: 4, cost_usd: 0.68, models}]}
+        : {...day, by_account: []}));
+      analytics.by_account = [{engine: 'workbuddy_intl', account_id: 'intl-1', account_name: 'Intl', total_tokens: 5000, calls: 4, models}];
+      analytics.totals = {...analytics.totals, total_tokens: 5000, tokens: 5000, input_tokens: 3200, cached_tokens: 0, output_tokens: 1800, cost_usd: 0.68, turns: 4};
+      const quotas = [
+        {engine: 'claude', name: 'Claude', logged_in: true, windows: []},
+        {
+          engine: 'workbuddy_intl', name: 'WorkBuddy Intl', logged_in: true, account_id: 'intl-1',
+          site: 'International', display_mode: 'credits', credits_used: 1, credits_total: 99,
+          credits_capacity: 100, credits_used_pct: 1, windows: [],
+        },
+      ];
+      return {cache_schema_version: 2, analytics, usage: analytics, quotas, custom_providers: [], gateways: [], exit_traffic: {proxy_bytes: 1}};
+    };
+    const engines = [{
+      id: 'workbuddy_intl',
+      preset_models: [{id: 'deepseek-v4.1-flash-sg', label: 'Deepseek-V4.1-Flash', name: 'Deepseek-V4.1-Flash'}],
+      site_models: {
+        International: [
+          {id: 'deepseek-v4.1-flash', label: 'Deepseek-V4.1-Flash', rate: 0, limited_free: true, billing: 'free', tag: '0× 限免'},
+          {id: 'deepseek-v4.1-flash-sg', label: 'Deepseek-V4.1-Flash-SG', rate: 0.03, limited_free: false, billing: 'paid', tag: '0.03×'},
+        ],
+      },
+    }];
+
+    // 7a. 元数据 label 不得吞掉原始 ID 的变体后缀。
+    {
+      const {ctx} = createFixture();
+      ctx.state.engines = engines;
+      assert.notEqual(ctx.formatFriendlyModelName('deepseek-v4.1-flash-sg'), 'Deepseek-V4.1-Flash', '带后缀的原始模型 ID 不得被丢后缀的目录 label 覆盖');
+      assert.match(ctx.formatFriendlyModelName('deepseek-v4.1-flash-sg'), /sg|Sg|SG/, '带后缀原始模型 ID 的变体后缀应保留');
+      assert.equal(ctx.formatFriendlyModelName('deepseek-v4.1-flash'), 'DeepSeek V4.1 Flash', '无引擎上下文基础模型名仍保持既有契约');
+    }
+
+    // 7b. 后端下发 billing 元数据时直接渲染原始 ID + 免费/付费徽标 + 等效费用。
+    {
+      const {ctx} = createFixture();
+      ctx.state.engines = engines;
+      ctx.state.usageDays = 7;
+      ctx.state.usageCache = makeWbIntlCache({withBilling: true});
+      const html = ctx.renderUsageAccountDetail(ctx.state.usageCache, 'workbuddy_intl', 'intl-1', null);
+      assert.match(html, /<span class="usage-mt-name"[^>]*>deepseek-v4\.1-flash<\/span><span class="usage-mt-billing is-free">免费 0×<\/span>/, '免费模型应展示原始 ID 与免费 0× 徽标');
+      assert.match(html, /<span class="usage-mt-name"[^>]*>deepseek-v4\.1-flash-sg<\/span><span class="usage-mt-billing is-paid">付费 0\.03×<\/span>/, '付费模型应展示原始 ID 与付费 0.03× 徽标');
+      assert.ok(!html.includes('DeepSeek V4.1 Flash<'), 'WorkBuddy 模型明细不得改用空格美化名');
+      assert.match(html, /\$0\.12/, '等效费用应正常显示');
+      assert.match(html, /\$0\.56/, '等效费用应正常显示');
+      assert.match(html, /title="deepseek-v4\.1-flash 免费 0× \d+(?:\.\d+)?%"/, '占比分段条 hover 应包含展示名与免费文案');
+      assert.match(html, /title="deepseek-v4\.1-flash-sg 付费 0\.03× \d+(?:\.\d+)?%"/, '占比分段条 hover 应包含展示名与付费文案');
+    }
+
+    // 7c. 后端未传 billing 时从 state.engines 的 site_models.International 回退解析。
+    {
+      const {ctx} = createFixture();
+      ctx.state.engines = engines;
+      ctx.state.usageDays = 7;
+      ctx.state.usageCache = makeWbIntlCache({withBilling: false});
+      const html = ctx.renderUsageAccountDetail(ctx.state.usageCache, 'workbuddy_intl', 'intl-1', null);
+      assert.match(html, /<span class="usage-mt-name"[^>]*>deepseek-v4\.1-flash<\/span><span class="usage-mt-billing is-free">免费 0×<\/span>/, '回退解析应得到免费 0× 徽标');
+      assert.match(html, /<span class="usage-mt-name"[^>]*>deepseek-v4\.1-flash-sg<\/span><span class="usage-mt-billing is-paid">付费 0\.03×<\/span>/, '回退解析应得到付费 0.03× 徽标');
+      const resolved = ctx.resolveUsageModelBilling('deepseek-v4.1-flash-sg', {engine: 'workbuddy_intl', accountId: 'intl-1'});
+      assert.equal(resolved?.kind, 'paid', 'resolveUsageModelBilling 应返回付费类型');
+      assert.equal(resolved?.text, '付费 0.03×', 'resolveUsageModelBilling 应返回付费 0.03×');
+    }
+
+    // 7d. 聚合复制模型行时保留计费元数据，跨天合并保留首个有效元数据。
+    {
+      const {ctx} = createFixture();
+      ctx.state.engines = engines;
+      const models = ctx.normalizeUsageModels([
+        {model: 'deepseek-v4.1-flash', input_tokens: 10, output_tokens: 5, total_tokens: 15, cost_usd: 0.1, billing: 'free', rate: 0, limited_free: true, rate_tag: '0× 限免'},
+        {model: 'deepseek-v4.1-flash', input_tokens: 20, output_tokens: 10, total_tokens: 30, cost_usd: 0.2, billing: 'paid', rate: 0.03, limited_free: false, rate_tag: '0.03×'},
+      ]);
+      assert.equal(models.length, 1);
+      assert.equal(models[0].billing, 'free', '跨条合并应保留首个有效 billing');
+      assert.equal(models[0].rate, 0, '跨条合并应保留首个有效 rate');
+      assert.equal(models[0].limited_free, true, '跨条合并应保留首个有效 limited_free');
+      assert.equal(models[0].rate_tag, '0× 限免', '跨条合并应保留首个有效 rate_tag');
+      assert.equal(models[0].total_tokens, 45);
+    }
   }
 
   console.log('W7-r2 + W8 统计页改版契约通过（15 秒逻辑移除 / 等效费用提示 / 积分展示 / 按引擎维度 / 友好模型名与转义 / analytics_only 独立请求）');

@@ -11,12 +11,16 @@ const path = require('node:path');
 const staticDir = path.resolve(__dirname, '../static');
 const read = file => fs.readFileSync(path.join(staticDir, file), 'utf8');
 
-// 静态源码契约：保留 slot_redirect 静默重连兼容。
+// 静态源码契约：移除蓝绿部署展示文案，保留 slot_redirect 静默重连兼容。
+const source20 = read('src/20_messages_modes.js');
+assert.ok(!source20.includes('bluegreen_deploy.sh'), '20_messages_modes.js 不应再出现 bluegreen_deploy.sh');
+assert.ok(!source20.includes('蓝绿发布'), '20_messages_modes.js 不应再出现蓝绿发布文案');
 const source50 = read('src/50_live_sessions.js');
 assert.ok(source50.includes("msg.type==='slot_redirect'"), '50_live_sessions.js 应保留 slot_redirect 兼容');
 const source95 = read('src/95_branch_view.js');
 assert.ok(source95.includes("event.type === 'slot_redirect'"), '95_branch_view.js 应保留 slot_redirect 兼容');
 const bundleSource = read('app.js');
+assert.ok(!bundleSource.includes('bluegreen_deploy.sh'), '构建产物不应暴露 bluegreen_deploy.sh');
 assert.ok(bundleSource.includes('slot_redirect'), '构建产物应保留 slot_redirect 兼容');
 
 const localRuntime = {
@@ -50,8 +54,8 @@ function makeBootstrap(runtime) {
     threads: [], engine_accounts: {}, context_windows: {}, engines: [],
     workspaces: [{id: 'demo', name: '测试项目', path: '/test/demo'}],
     exits: [
-      {id: 'direct', name: 'Oracle SG', short_name: '新加坡直出', mode: 'direct'},
-      {id: 'proxy_a', name: 'PROXY_LEGACY L2 美国', short_name: 'PROXY_LEGACY L2', mode: 'socks5'},
+      {id: 'oracle_sg', name: 'Oracle SG', short_name: '新加坡直出', mode: 'direct'},
+      {id: 'vmrack_us', name: 'VMRACK L2 美国', short_name: 'VMRACK L2', mode: 'socks5'},
     ],
     custom_providers: [], remote_quota_presets: [], provider_presets: [],
     local_title_models: [], model_metadata_overrides: {}, local_gateways: [],

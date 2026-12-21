@@ -11,8 +11,8 @@ import * as zlib from 'node:zlib';
 const base = new URL('../static/', import.meta.url);
 const modules = [
   '00_state_markdown', '10_shell_threads', '15_pc_local_files', '20_messages_modes', '21_thinking_view', '30_usage_analytics',
-  '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',
-  '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '88_motion_craft', '89_composer_enhancements', '89_composer_quota', '89_extensions_hub', '89_interactive_questions',   '90_events_init', '91_wait_relay', '92_memory_approvals', '93_spaces_workspace', '94_events_connectors', '95_branch_view', '96_jump_probe', '97_browser_preview_panel',
+  '40_settings_history', '41_settings_v2', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',
+  '80_cowork_preview_board', '81_cowork_mcp_cli_cron', '82_native_client_bridge', '83_im_channels', '84_ux_palette_undo', '85_diff_annotations', '86_multi_chat_board', '87_plugins_center', '88_motion_craft', '89_composer_enhancements', '89_composer_quota', '89_extensions_hub', '89_interactive_questions',   '90_events_init', '91_wait_relay', '92_memory_approvals', '93_spaces_workspace', '94_events_connectors', '95_branch_view', '96_jump_probe', '97_browser_preview_panel', '98_panel_resizers',
 ].map(name => `${name}.js`);
 
 // 前端模块顺序的单一真源：构建脚本与浏览器测试夹具共用，避免两份清单漂移。
@@ -121,53 +121,244 @@ async function compressedEquals(fileUrl, raw, decompress) {
   }
 }
 
-// 零语法风险的保守 JS 瘦身：仅剔除不在模板字面量中的纯整行单行注释、空行与行尾空白，
-// 完整保留行内代码与两格缩进锚点（如 "  init();"），确保全部测试与运行行为 100% 一致。
-function slimJs(source) {
+// 正则字面量前缀关键字：这些关键字之后出现的 / 应识别为正则而不是除法。
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new',
+  'yield', 'await', 'else', 'do', 'instanceof', 'default',
+]);
+
+// 零语法风险的保守 JS 瘦身：使用零依赖词法状态机识别字符串、注释、正则字面量与
+// 嵌套模板字符串（含 ${...} 花括号深度），仅在普通代码态剔除纯注释行、空行与行尾空白，
+// 模板文本与块注释内容原样保留，确保全部测试与运行行为 100% 一致。
+export function slimJs(source) {
   const lines = source.split('\n');
   const out = [];
-  let inTemplate = false;
+  // 模板栈：text 表示模板文本态，code 表示 ${...} 插值代码态并记录花括号深度。
+  const templateStack = [];
   let inBlockComment = false;
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!inTemplate && !inBlockComment) {
-      if (!trimmed || trimmed.startsWith('//')) continue;
-      if (trimmed.startsWith('/*') && trimmed.endsWith('*/') && !trimmed.slice(2, -2).includes('*/')) continue;
-    }
-    const line = inTemplate ? rawLine : rawLine.replace(/[ \t]+$/, '');
-    out.push(line);
+  let stringQuote = '';
+  // 上一个有效 token 的类别：op 表示其后 / 是正则，value 表示其后 / 是除法。
+  let prevToken = 'op';
 
-    // 轻量词法扫描更新行尾是否仍处于模板字符串或块注释中
-    let inSingle = false;
-    let inDouble = false;
-    for (let i = 0; i < rawLine.length; i++) {
+  const isIdentStart = code => (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    || code === 95 || code === 36 || code > 127;
+  const isIdentPart = code => isIdentStart(code) || (code >= 48 && code <= 57);
+  const isDigit = code => code >= 48 && code <= 57;
+  const isWhitespace = code => code === 32 || code === 9 || code === 13 || code === 11 || code === 12;
+
+  for (const rawLine of lines) {
+    const len = rawLine.length;
+    const startedInTemplateText = templateStack.length > 0
+      && templateStack[templateStack.length - 1].mode === 'text';
+    const startedInBlockComment = inBlockComment;
+    const startedInString = Boolean(stringQuote);
+    let hasCode = false;
+    let i = 0;
+
+    while (i < len) {
+      // 块注释态：只等待 */ 结束，期间不改变任何词法 token。
+      if (inBlockComment) {
+        if (rawLine[i] === '*' && rawLine[i + 1] === '/') {
+          inBlockComment = false;
+          i += 2;
+        } else {
+          i++;
+        }
+        continue;
+      }
+
+      // 字符串延续态：仅处理跨行反斜杠续行，字符串内容保持原样。
+      if (stringQuote) {
+        const ch = rawLine[i];
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === stringQuote) {
+          stringQuote = '';
+          hasCode = true;
+          prevToken = 'value';
+        }
+        i++;
+        continue;
+      }
+
+      const top = templateStack.length ? templateStack[templateStack.length - 1] : null;
+
+      // 模板文本态：反引号才结束模板，${ 进入插值代码态，其余字符（含 // 与空行）原样跳过。
+      if (top && top.mode === 'text') {
+        const ch = rawLine[i];
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === '`') {
+          templateStack.pop();
+          hasCode = true;
+          prevToken = 'value';
+          i++;
+          continue;
+        }
+        if (ch === '$' && rawLine[i + 1] === '{') {
+          top.mode = 'code';
+          top.depth = 0;
+          prevToken = 'op';
+          i += 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+
+      const code = rawLine.charCodeAt(i);
+      if (isWhitespace(code)) {
+        i++;
+        continue;
+      }
+
       const ch = rawLine[i];
       const next = rawLine[i + 1];
-      if (inBlockComment) {
-        if (ch === '*' && next === '/') { inBlockComment = false; i++; }
+
+      if (ch === '/') {
+        if (next === '/') break; // 单行注释持续到行尾，不改变词法状态
+        if (next === '*') {
+          inBlockComment = true;
+          i += 2;
+          continue;
+        }
+        if (prevToken === 'value') {
+          // 除法运算符：/ 或 /=。
+          prevToken = 'op';
+          hasCode = true;
+          i++;
+          continue;
+        }
+        // 正则字面量：字符类 [...] 内的 / 与反引号不结束正则，反斜杠转义下一个字符。
+        hasCode = true;
+        i++;
+        let inClass = false;
+        while (i < len) {
+          const rc = rawLine[i];
+          if (rc === '\\') {
+            i += 2;
+            continue;
+          }
+          if (rc === '[') inClass = true;
+          else if (rc === ']') inClass = false;
+          else if (rc === '/' && !inClass) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        // 跳过正则 flags。
+        while (i < len) {
+          const fc = rawLine.charCodeAt(i);
+          if ((fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122)) i++;
+          else break;
+        }
+        prevToken = 'value';
         continue;
       }
-      if (inSingle) {
-        if (ch === '\\') { i++; continue; }
-        if (ch === "'") inSingle = false;
+
+      if (ch === "'" || ch === '"') {
+        stringQuote = ch;
+        hasCode = true;
+        prevToken = 'value';
+        i++;
         continue;
       }
-      if (inDouble) {
-        if (ch === '\\') { i++; continue; }
-        if (ch === '"') inDouble = false;
+
+      if (ch === '`') {
+        templateStack.push({ mode: 'text', depth: 0 });
+        hasCode = true;
+        i++;
         continue;
       }
-      if (inTemplate) {
-        if (ch === '\\') { i++; continue; }
-        if (ch === '`') inTemplate = false;
+
+      if (ch === '}') {
+        // 模板插值内按花括号深度计数，深度归零的 } 回到模板文本态。
+        if (top && top.mode === 'code') {
+          if (top.depth > 0) {
+            top.depth--;
+          } else {
+            top.mode = 'text';
+            hasCode = true;
+            i++;
+            continue;
+          }
+        }
+        hasCode = true;
+        prevToken = 'op';
+        i++;
         continue;
       }
-      if (ch === '/' && next === '/') break;
-      if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
-      if (ch === "'") { inSingle = true; continue; }
-      if (ch === '"') { inDouble = true; continue; }
-      if (ch === '`') { inTemplate = true; continue; }
+
+      if (ch === '{') {
+        if (top && top.mode === 'code') top.depth++;
+        hasCode = true;
+        prevToken = 'op';
+        i++;
+        continue;
+      }
+
+      if (ch === ')' || ch === ']') {
+        hasCode = true;
+        prevToken = 'value';
+        i++;
+        continue;
+      }
+
+      if (ch === '+' || ch === '-') {
+        hasCode = true;
+        if (next === ch) {
+          prevToken = 'value';
+          i += 2;
+        } else {
+          prevToken = 'op';
+          i++;
+        }
+        continue;
+      }
+
+      if (isIdentStart(code)) {
+        let j = i + 1;
+        while (j < len && isIdentPart(rawLine.charCodeAt(j))) j++;
+        const word = rawLine.slice(i, j);
+        hasCode = true;
+        prevToken = REGEX_PREFIX_KEYWORDS.has(word) ? 'op' : 'value';
+        i = j;
+        continue;
+      }
+
+      if (isDigit(code) || (ch === '.' && isDigit(rawLine.charCodeAt(i + 1)))) {
+        let j = i + 1;
+        while (j < len) {
+          const nc = rawLine.charCodeAt(j);
+          if (isIdentPart(nc) || nc === 46) j++;
+          else break;
+        }
+        hasCode = true;
+        prevToken = 'value';
+        i = j;
+        continue;
+      }
+
+      // 其余运算符与标点均视为可接正则的前缀位置。
+      hasCode = true;
+      prevToken = 'op';
+      i++;
     }
+
+    const endsInTemplateText = templateStack.length > 0
+      && templateStack[templateStack.length - 1].mode === 'text';
+    const preserveLine = startedInTemplateText || startedInBlockComment || startedInString;
+    // 仅剥离普通代码态下的纯空行与纯注释行；跨行块注释起始行、模板文本与字符串续行保留。
+    if (!hasCode && !preserveLine && !inBlockComment) continue;
+    const line = !preserveLine && !endsInTemplateText && !inBlockComment
+      ? rawLine.replace(/[ \t]+$/, '')
+      : rawLine;
+    out.push(line);
   }
   return out.join('\n') + '\n';
 }

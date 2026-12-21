@@ -235,7 +235,7 @@ def test_harness_marks_readonly_write_as_failed_and_alerts(tmp_path, monkeypatch
     (ws / 'readme.txt').write_text('hello', encoding='utf-8')
     monkeypatch.setattr(harness, 'DB_PATH', tmp_path / 'unused.db')
     monkeypatch.setattr(cli, 'get_runner_user_env', lambda: ({'HOME': str(tmp_path)}, None))
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'oracle_sg')
 
     def fake_build(engine, prompt, workspace, model, effort, mode, **kwargs):
         script = (

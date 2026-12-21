@@ -67,7 +67,7 @@ async function scenario(activeId, official) {
   await waitFor(async () => (await records()).prefs.auto_title_enabled === true, '开启开关未保存');
   for (const [engine, recommended, extra, excluded] of [
     ['workbuddy', 'hy4flash-free', 'hy4flash', 'gemini-2.5-flash'],
-    ['agy', 'gemini-2.5-flash', 'gemini-4-carbon-low', 'hy4flash-free'],
+    ['agy', 'gemini-helium-low', 'gemini-4-hydrogen-low', 'hy4flash-free'],
     ['local', 'lfm25-q8_0', 'qwen35-q4_0', 'gpt-6-luna'],
     [official, 'gpt-6-luna', 'gpt-4o-mini', 'gemini-2.5-flash'],
   ]) {
@@ -113,6 +113,17 @@ async function scenario(activeId, official) {
     titleNode.textContent === title && one('#activeThreadTitle') === header && header.textContent === title;
   click('[data-history-menu="' + activeId + '"]');
   check(one('#historyRegenTitle').textContent === 'AI 总结标题', '侧栏菜单缺少总结按钮');
+  // 失败路径：加载态锁定宽度，结束后完整恢复内联双星 SVG 与文字。
+  const regenBtn = one('#historyRegenTitle');
+  const regenWidth = Math.ceil(regenBtn.getBoundingClientRect().width);
+  await fetch('/fixture/fail-title', {method:'POST'});
+  click('#historyRegenTitle');
+  check(one('#historyRegenTitle') === regenBtn && regenBtn.querySelector('.spin-ring') &&
+    !regenBtn.querySelector('svg') && regenBtn.disabled && regenBtn.getAttribute('aria-busy') === 'true',
+    '标题生成加载态结构错误');
+  check(Math.abs(Math.ceil(regenBtn.getBoundingClientRect().width) - regenWidth) <= 1, '标题生成加载态按钮宽度抖动');
+  await waitFor(() => !regenBtn.disabled && regenBtn.getAttribute('aria-busy') !== 'true' &&
+    regenBtn.querySelectorAll('svg').length === 1 && regenBtn.textContent === 'AI 总结标题', '标题生成失败后按钮图标未恢复');
   click('#historyRegenTitle');
   await waitFor(() => sameTitle('菜单生成标题') && one('#sheetTitle').textContent === '菜单生成标题', '侧栏菜单增量更新');
   if (one('#historyRename').getClientRects().length) {
@@ -171,7 +182,7 @@ function sampleThreads() {
 async function verify(viewport) {
   const threads = sampleThreads(), prefs = {}, singles = [], batches = [];
   const sockets = new Set(), eventSockets = new Set();
-  let releaseBatch;
+  let releaseBatch, failTitleOnce = false;
   const result = Promise.withResolvers();
   const bundle = read('app.js');
   assert.equal((bundle.match(/\n  init\(\);\n/g) || []).length, 1, '前端源码的初始化入口应唯一');
@@ -197,6 +208,7 @@ async function verify(viewport) {
       }
       if (pathname === '/fixture/records') return json({prefs, batches:batches.length});
       if (pathname === '/fixture/release') { releaseBatch(); return json({}); }
+      if (pathname === '/fixture/fail-title') { failTitleOnce = true; return json({}); }
       if (pathname === '/fixture/broadcast') {
         assert.equal(eventSockets.size, 1, '缺少全局事件连接');
         for (const [i, title] of ['广播更新标题', '后台广播更新'].entries()) {
@@ -209,9 +221,15 @@ async function verify(viewport) {
         }
         return json({});
       }
+      if (pathname === '/api/auth/status') return json({ok:true, unlocked:true, has_password:false, username:'admin'});
       if (pathname === '/api/bootstrap') return json({
         threads, workspaces:[{path:'/test/titles', name:'测试'}], exits:[], engine_accounts:{}, context_windows:{},
-        engines:['workbuddy','agy'].map(id => ({id, name:id, logged_in:true, preset_models:[]})),
+        engines:[
+          {id:'workbuddy', name:'workbuddy', logged_in:true, preset_models:[]},
+          {id:'agy', name:'agy', logged_in:true, preset_models:[
+            {id:'gemini-helium-low'}, {id:'gemini-4-hydrogen-low'}, {id:'gemini-4-carbon-low'},
+          ]},
+        ],
         custom_providers:[{id:official, name:'OpenAI 官方', has_key:true, models:['gpt-6-luna','gpt-4o-mini']}],
       });
       if (pathname === '/api/ui-prefs') {
@@ -222,6 +240,7 @@ async function verify(viewport) {
       if (pathname === '/api/threads/' + activeId) return json({thread:threads[0], messages:[]});
       if (pathname === '/api/threads/' + activeId + '/regenerate-title') {
         assert.equal(req.method, 'POST');
+        if (failTitleOnce) { failTitleOnce = false; return json({ok:false, error:'模拟标题生成失败'}); }
         singles.push(JSON.parse(body));
         return json({ok:true, thread:{id:activeId, title:singles.length === 1 ? '菜单生成标题' : '弹窗生成标题', title_source:'ai'}});
       }
@@ -286,6 +305,36 @@ async function verify(viewport) {
   }
 }
 
+// 标题清洗单测：直接从源码提取纯函数，校验冗余品牌前缀剥离与手动标题保护。
+function verifyCleanSessionTitleUnit() {
+  const source = fs.readFileSync(path.join(staticDir, 'src/50_live_sessions.js'), 'utf8');
+  const take = name => {
+    const lines = source.split('\n');
+    const start = lines.findIndex(line => line.startsWith(`  function ${name}(`));
+    assert.notEqual(start, -1, '缺少函数：' + name);
+    const end = lines.findIndex((line, index) => index > start && line === '  }');
+    assert.notEqual(end, -1, '函数体未闭合：' + name);
+    return lines.slice(start, end + 1).join('\n');
+  };
+  const cleanSessionTitle = new Function(
+    `${take('stripRedundantTitlePrefix')}\n${take('cleanSessionTitle')}\nreturn cleanSessionTitle;`,
+  )();
+  const cases = [
+    ['CrewDeck Hub 429 限流排查', '429 限流排查'],
+    ['Crewdeck Hub 额度统计排查', '额度统计排查'],
+    ['CrewDeck Hub：双槽发布', '双槽发布'],
+    ['CrewDeck Hub 的蓝绿发布', '蓝绿发布'],
+    ['CrewDeck Hub', 'CrewDeck Hub'],
+    ['更新 CrewDeck Hub 图标', '更新 CrewDeck Hub 图标'],
+    ['CrewDeck Hub 专属备注', 'CrewDeck Hub 专属备注', {titleSource: 'manual'}],
+    ['CrewDeck Hub 专属备注', 'CrewDeck Hub 专属备注', {preserveBrand: true}],
+  ];
+  for (const [input, expected, options] of cases) {
+    assert.equal(cleanSessionTitle(input, '未命名会话', options || null), expected, '标题清洗错误：' + input);
+  }
+}
+
 (async () => {
+  verifyCleanSessionTitleUnit();
   for (const viewport of [[1440,900], [1024,768], [820,1180], [390,844]]) await verify(viewport);
 })().catch(err => { console.error(err); process.exitCode = 1; });

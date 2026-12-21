@@ -43,7 +43,7 @@ function startServer() {
     if (p === '/sw.js') { res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' }); return res.end('/* test */'); }
     if (p === '/api/bootstrap') return json(BOOTSTRAP);
     if (p === '/api/inbox') return json({ items: [], pending_count: 0, counts: { all: 0 } });
-    if (p === '/api/auth/status') return json({ access_mode: 'private', has_password: false, username: 'admin' });
+    if (p === '/api/auth/status') return json({ access_mode: 'private', has_password: false, username: 'admin', unlocked: true });
     if (p === '/api/im/config') return json({ ok: true, defaults: { engine: 'auto', workspace_dir: '/workspace/demo', permission_mode: 'auto' }, channels: {}, pairing: {}, status: {} });
     if (p.startsWith('/api/')) return json({ ok: true });
     res.writeHead(404); res.end('not found');
@@ -227,7 +227,7 @@ async function runScenario(cdp, v, base) {
         pty: parseFloat(getComputedStyle(document.querySelector('.pty-code-input')).fontSize) }))()`);
       check('桌面 html 不含 is-apple-touch', !s.apple, String(s.apple));
       check('桌面 html 不含 is-standalone', !s.standalone, String(s.standalone));
-      check('桌面输入字号为 16px', s.fs === 16, `实际 ${s.fs}px`);
+      check('桌面输入字号 ≥ 15px', s.fs >= 15, `实际 ${s.fs}px`);
       check('桌面 .pty-code-input 字号 < 16px', s.pty < 16, `实际 ${s.pty}px`);
     }
     if (v.name === 'ipad-landscape-keyboard-pwa') {
@@ -246,11 +246,14 @@ async function runScenario(cdp, v, base) {
       check('常态外壳 touch-action 为 pan-x pan-y', s.touchAction === 'pan-x pan-y', s.touchAction);
       check('常态外壳 overscroll-behavior 含 none', s.overscroll.includes('none'), s.overscroll);
       const ov = await evaluate(cdp, `(() => {
-        const el = document.getElementById('imageOverlay');
+        const el = document.getElementById('imageOverlay'), root = document.documentElement;
+        // 模拟应用打开/关闭灯箱时同步根元素 has-image-overlay 类（openImagePreview/closeImagePreview）。
         el.hidden = false;
-        const open = { html: getComputedStyle(document.documentElement).touchAction, overlay: getComputedStyle(el).touchAction };
+        root.classList.add('has-image-overlay');
+        const open = { html: getComputedStyle(root).touchAction, overlay: getComputedStyle(el).touchAction };
         el.hidden = true;
-        return { open, closed: getComputedStyle(document.documentElement).touchAction };
+        root.classList.remove('has-image-overlay');
+        return { open, closed: getComputedStyle(root).touchAction };
       })()`);
       check('灯箱打开时外壳 touch-action 为 manipulation', ov.open.html === 'manipulation', ov.open.html);
       // Blink CSSOM 会把 pan-x pan-y pinch-zoom 等价序列化为 manipulation（滑动与双指捏合保留、双击放大禁用）

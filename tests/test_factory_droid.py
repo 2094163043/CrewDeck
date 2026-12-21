@@ -303,7 +303,7 @@ def test_execute_cli_once_injects_delegate_rules_into_non_native_channels(tmp_pa
     acc1, rc1, err1 = asyncio.run(manager._execute_cli_once(
         thread_id=thread['id'], assistant_msg_id=None, engine='droid', prompt_to_send='查一下什么原因',
         workspace_dir=str(ws), model='claude-opus-5-5', effort='high', permission_mode='delegate',
-        effective_exit='direct', resume_session_id=None, exit_ip='', progress=lambda: None))
+        effective_exit='oracle_sg', resume_session_id=None, exit_ip='', progress=lambda: None))
     assert (rc1, err1) == (0, '')
     droid_prompt_1 = spawned[-1][0][-1]
     assert '<workspace-rules>' in droid_prompt_1
@@ -314,7 +314,7 @@ def test_execute_cli_once_injects_delegate_rules_into_non_native_channels(tmp_pa
     _, rc2, err2 = asyncio.run(manager._execute_cli_once(
         thread_id=thread['id'], assistant_msg_id=None, engine='droid', prompt_to_send='可以，改一下',
         workspace_dir=str(ws), model='claude-opus-5-5', effort='high', permission_mode='delegate',
-        effective_exit='direct', resume_session_id='sess-droid-1', exit_ip='', progress=lambda: None))
+        effective_exit='oracle_sg', resume_session_id='sess-droid-1', exit_ip='', progress=lambda: None))
     assert (rc2, err2) == (0, '')
     droid_prompt_2 = spawned[-1][0][-1]
     assert '<workspace-rules>' in droid_prompt_2
@@ -326,7 +326,7 @@ def test_execute_cli_once_injects_delegate_rules_into_non_native_channels(tmp_pa
     _, rc3, err3 = asyncio.run(manager._execute_cli_once(
         thread_id=thread['id'], assistant_msg_id=None, engine='claude', prompt_to_send='查一下什么原因',
         workspace_dir=str(ws), model='claude-opus-4-6', effort='high', permission_mode='delegate',
-        effective_exit='direct', resume_session_id=None, exit_ip='', progress=lambda: None))
+        effective_exit='oracle_sg', resume_session_id=None, exit_ip='', progress=lambda: None))
     assert (rc3, err3) == (0, '')
     claude_cmd, claude_stdin = spawned[-1]
     idx = claude_cmd.index('--append-system-prompt')
@@ -346,7 +346,7 @@ def test_execute_cli_once_injects_delegate_rules_into_non_native_channels(tmp_pa
     _, rc4, err4 = asyncio.run(manager._execute_cli_once(
         thread_id=thread['id'], assistant_msg_id=None, engine='kimi', prompt_to_send='查一下什么原因',
         workspace_dir=str(ws), model='kimi-k2.5', effort='medium', permission_mode='delegate',
-        effective_exit='direct', resume_session_id=None, exit_ip='', progress=lambda: None))
+        effective_exit='oracle_sg', resume_session_id=None, exit_ip='', progress=lambda: None))
     assert (rc4, err4) == (0, '')
     assert '<workspace-rules>' in kimi_calls[-1]['prompt']
     assert '主审子做四步硬契约：' in kimi_calls[-1]['prompt']

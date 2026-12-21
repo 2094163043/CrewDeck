@@ -106,7 +106,7 @@ def test_post_checkin_rebuilds_pool_and_retries_once(tmp_path, monkeypatch, erro
 
     async def scenario():
         loop = asyncio.get_running_loop()
-        proxy = manager.exit_router.proxy_url_for("direct")
+        proxy = manager.exit_router.proxy_url_for("oracle_sg")
         first = _FakePooledClient([error_cls("上游连接已失效"), ok])
         second = _FakePooledClient([ok])
         manager._clients[(loop, proxy)] = first

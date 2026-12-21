@@ -261,9 +261,9 @@ function expectedFormatBits(ecl, mask) {
 function testQrSvgGenerator() {
   const h = makeHarness();
   const urls = [
-    'http://192.168.1.10:18880/api/lan-pairing/pair?token=' + 'abc123'.padEnd(43, 'x'),  // privacy-audit: ignore
-    'http://192.168.1.10:18880/api/lan-pairing/pair?token=abc123',  // privacy-audit: ignore
-    'http://100.64.0.103:18880/api/lan-pairing/pair?token=' + 'T'.repeat(43),  // privacy-audit: ignore
+    'http://192.168.1.10:18880/api/lan-pairing/pair?token=' + 'abc123'.padEnd(43, 'x'),
+    'http://192.168.1.10:18880/api/lan-pairing/pair?token=abc123',
+    'http://100.101.102.103:18880/api/lan-pairing/pair?token=' + 'T'.repeat(43),  // privacy-audit: ignore
   ];
   for (const url of urls) {
     const svg = h.api.lanQrSvg(url);
@@ -311,9 +311,9 @@ function testQrSvgGenerator() {
 async function testLanPairingCardAndActions() {
   const h = makeHarness();
   h.state.runtimeProfile = 'local';
-  const url1 = 'http://192.168.1.10:18880/api/lan-pairing/pair?token=first-token-abc123';  // privacy-audit: ignore
-  const url2 = 'http://192.168.1.10:18880/api/lan-pairing/pair?token=second-token-def456';  // privacy-audit: ignore
-  const ips = { lan_ips: ['192.168.1.10'], tailscale_ips: ['100.64.0.2'], preferred_ip: '192.168.1.10' };  // privacy-audit: ignore
+  const url1 = 'http://192.168.1.10:18880/api/lan-pairing/pair?token=first-token-abc123';
+  const url2 = 'http://192.168.1.10:18880/api/lan-pairing/pair?token=second-token-def456';
+  const ips = { lan_ips: ['192.168.1.10'], tailscale_ips: ['100.64.1.2'], preferred_ip: '192.168.1.10' };  // privacy-audit: ignore
   h.api.applyLanPairingStatus({ enabled: false, active_sessions: 0, ips });
   let initial = h.api.renderLanPairingCard();
   assert.match(initial, /手机扫码接力（局域网 \/ Tailscale）/);
@@ -388,11 +388,11 @@ async function testLanPairingCardAndActions() {
 
   // 动态 IP / URL 必须严格转义，禁止 XSS。
   const xss = {
-    lan_ips: ['192.168.1.10"><img src=x onerror=alert(1)>'],  // privacy-audit: ignore
+    lan_ips: ['192.168.1.10"><img src=x onerror=alert(1)>'],
     tailscale_ips: ['<script>alert(2)</script>'],
     preferred_ip: '"><svg onload=alert(3)>',
   };
-  const xssUrl = 'http://192.168.1.10:18880/api/lan-pairing/pair?token="><script>alert(4)</script>';  // privacy-audit: ignore
+  const xssUrl = 'http://192.168.1.10:18880/api/lan-pairing/pair?token="><script>alert(4)</script>';
   h.api.applyLanPairingStatus({
     enabled: true,
     pairing_url: xssUrl,

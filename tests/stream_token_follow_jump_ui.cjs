@@ -10,14 +10,14 @@ const http = require('node:http');
 const path = require('node:path');
 const {setTimeout: pause} = require('node:timers/promises');
 const {WebSocketServer, WebSocket} = require(process.env.GEOMETRY_WS_MODULE
-  || '/opt/crewdeck/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/ws');
+  || '/data/apps/crewdeck-hub/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/ws');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE
-  || '/opt/crewdeck/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
+  || '/data/apps/crewdeck-hub/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
 
 const ROOT = path.resolve(__dirname, '..');
 const DEFAULT_STATIC_DIR = path.join(ROOT, 'static');
 const STATIC_DIR = path.resolve(ROOT, process.env.APP_STATIC_DIR || 'static');
-const CHROMIUM = process.env.CHROMIUM_BIN || '/opt/crewdeck/bin/chromium';
+const CHROMIUM = process.env.CHROMIUM_BIN || '/data/apps/crewdeck-hub/bin/chromium';
 const SHOT_DIR = path.join(ROOT, 'qa-stream-token-follow');
 const THREAD_ID = 'c3d4e5f6a1b2';
 const USER_ID = 7000;
@@ -42,7 +42,7 @@ const THINK_PARAS = [
   'Filtered counts reveal a few cancelled sessions, while finished states might still mask pending user inputs.',
   'Cross-session handoff patterns suggest some threads continued elsewhere, which needs one more structural query.',
 ];
-const LONG_DIR = 'file:///opt/crewdeck/workspaces/default/opensource/modules/inbox_cleanup';
+const LONG_DIR = 'file:///data/apps/crewdeck-hub/workspaces/default/opensource/modules/inbox_cleanup';
 const COMMENTARY = `先核对改动位置：[routes.py](${LONG_DIR}/handlers/routes.py) 和 [db.py](${LONG_DIR}/storage/db.py)。`;
 const BODY_PARAS = [
   '统计结论：昨天以来共有若干会话，其中运行中两条，其余均已正常结束。',

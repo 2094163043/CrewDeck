@@ -8,20 +8,10 @@
 from __future__ import annotations
 
 import asyncio
-import errno
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-try:
-    import msvcrt
-except ImportError:
-    msvcrt = None
 import inspect
 import json
 import os
 import random
-import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -29,40 +19,146 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .compat_posix import SAFE_O_NOFOLLOW, lock_file, unlock_file
 from .config import DATA_DIR
-
-# Windows 缺少 O_NOFOLLOW；同进程锁操作串行化，避免线程同时操作文件锁。
-_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
-_PROCESS_FILE_LOCK = threading.RLock()
-_PROCESS_HELD_LOCKS: set[tuple[int, int]] = set()
-
-
-def _file_identity(fd: int) -> tuple[int, int]:
-    info = os.fstat(fd)
-    return info.st_dev, info.st_ino
-
-
-def _release_process_lock(fd: int) -> None:
-    with _PROCESS_FILE_LOCK:
-        _PROCESS_HELD_LOCKS.discard(_file_identity(fd))
 
 DEFAULT_ACCOUNT_MAX_CONCURRENCY = 2
 MIN_ACCOUNT_MAX_CONCURRENCY = 0
-MAX_ACCOUNT_MAX_CONCURRENCY = 6
+MAX_ACCOUNT_MAX_CONCURRENCY = 8
+
+# 单账号并发保底偏好：默认每号至少 4 路，可在设置页调整到 [1, 8]。
+DEFAULT_ACCOUNT_CONCURRENCY_FLOOR = 4
+MIN_ACCOUNT_CONCURRENCY_FLOOR = 1
+MAX_ACCOUNT_CONCURRENCY_FLOOR = 8
+
+# 只读轻任务快车道：默认每账号额外 1 个只读槽位，可用环境变量覆盖，0 表示关闭。
+DEFAULT_READONLY_CONCURRENCY_BONUS = 1
+MIN_READONLY_CONCURRENCY_BONUS = 0
+MAX_READONLY_CONCURRENCY_BONUS = 8
+READONLY_CONCURRENCY_BONUS_ENV = 'CREWDECK_READONLY_CONCURRENCY_BONUS'
 
 # 排队进度回调的最小间隔（秒）。
 _WAIT_NOTIFY_INTERVAL_SEC = 5.0
 
 
 def clamp_account_max_concurrency(value: Any) -> int:
-    """把单号并发上限夹取到 [0, 6]；空值或非法值回退默认值 2。"""
+    """把单号并发上限夹取到 [0, 8]；空值或非法值回退默认值 2。"""
     if value is None or isinstance(value, bool):
         return DEFAULT_ACCOUNT_MAX_CONCURRENCY
     try:
         num = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_ACCOUNT_MAX_CONCURRENCY
     return max(MIN_ACCOUNT_MAX_CONCURRENCY, min(MAX_ACCOUNT_MAX_CONCURRENCY, num))
+
+
+def clamp_account_concurrency_floor(value: Any) -> int:
+    """把单账号并发保底夹取到 [1, 8]；空值、布尔或非法值回退默认值 4。"""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_ACCOUNT_CONCURRENCY_FLOOR
+    if isinstance(value, str) and not value.strip():
+        return DEFAULT_ACCOUNT_CONCURRENCY_FLOOR
+    try:
+        num = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_ACCOUNT_CONCURRENCY_FLOOR
+    return max(MIN_ACCOUNT_CONCURRENCY_FLOOR, min(MAX_ACCOUNT_CONCURRENCY_FLOOR, num))
+
+
+def parse_account_max_concurrency_override(value: Any) -> int | None:
+    """解析显式单号并发覆盖值；auto/空值返回 None，非法值同样返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() == 'auto':
+            return None
+    try:
+        # 先校验能否转为数值，避免非法文本被 clamp 回退成默认数字而误判为显式覆盖。
+        int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return clamp_account_max_concurrency(value)
+
+
+def resolve_env_account_max_concurrency(env: dict | None = None) -> int | None:
+    """从指定环境映射或 os.environ 读取单号并发显式覆盖值。"""
+    source = os.environ if env is None else env
+    return parse_account_max_concurrency_override(
+        source.get('TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY'))
+
+
+def compute_coupled_account_concurrency(
+        total_parallel: Any, account_count: Any,
+        *, min_per_account: Any = DEFAULT_ACCOUNT_CONCURRENCY_FLOOR) -> int:
+    """按 ceil(并行拆分总路数 / 当前可用账号数) 计算单账号并发上限，并受单号保底约束。
+
+    串行模式（总路数 <= 1）固定返回 1；其余情况返回 min(8, max(保底值, ceil(total / count)))。
+    """
+    if isinstance(total_parallel, bool) or total_parallel is None:
+        total = 4
+    else:
+        try:
+            total = int(float(total_parallel))
+        except (TypeError, ValueError, OverflowError):
+            total = 4
+    total = max(1, min(MAX_ACCOUNT_MAX_CONCURRENCY, total))
+    # 严格尊重串行模式：并行拆分为 1 路时不叠加保底。
+    if total <= 1:
+        return 1
+    if isinstance(account_count, bool) or account_count is None:
+        count = 1
+    else:
+        try:
+            count = int(float(account_count))
+        except (TypeError, ValueError, OverflowError):
+            count = 1
+    count = max(1, count)
+    floor = clamp_account_concurrency_floor(min_per_account)
+    coupled = (total + count - 1) // count
+    return min(MAX_ACCOUNT_MAX_CONCURRENCY, max(floor, coupled))
+
+
+def clamp_readonly_concurrency_bonus(value: Any) -> int:
+    """把只读快车道额外配额夹取到 [0, 8]；空值、布尔或非法值回退默认 1。"""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_READONLY_CONCURRENCY_BONUS
+    if isinstance(value, str) and not value.strip():
+        return DEFAULT_READONLY_CONCURRENCY_BONUS
+    try:
+        num = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_READONLY_CONCURRENCY_BONUS
+    return max(MIN_READONLY_CONCURRENCY_BONUS, min(MAX_READONLY_CONCURRENCY_BONUS, num))
+
+
+def resolve_readonly_concurrency_bonus(
+    readonly_bonus: Any = None, env: dict | None = None,
+) -> int:
+    """解析只读快车道额外配额：显式参数优先，否则读取环境变量，默认 1；0 关闭。"""
+    if readonly_bonus is None:
+        source = os.environ if env is None else env
+        raw = source.get(READONLY_CONCURRENCY_BONUS_ENV)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return DEFAULT_READONLY_CONCURRENCY_BONUS
+        readonly_bonus = raw
+    return clamp_readonly_concurrency_bonus(readonly_bonus)
+
+
+def normalize_lane(lane: Any) -> str:
+    """把租约通道归一化为 'write' 或 'readonly'，未知值回退普通写通道。"""
+    return 'readonly' if str(lane or '').strip().lower() == 'readonly' else 'write'
+
+
+def _resolve_dynamic_limit(max_per_account: Any, candidates: list[str]) -> int:
+    """解析每轮的单号并发上限；支持传入按当前候选账号动态计算的 callable。"""
+    if callable(max_per_account):
+        try:
+            value = max_per_account(candidates)
+        except Exception:
+            return DEFAULT_ACCOUNT_MAX_CONCURRENCY
+        return clamp_account_max_concurrency(value)
+    return clamp_account_max_concurrency(max_per_account)
 
 
 def default_slot_root(db=None, slot_root: str | Path | None = None) -> Path:
@@ -92,27 +188,7 @@ def _engine_dir(engine: str, db=None, slot_root: str | Path | None = None) -> Pa
 
 def _try_lock(fd: int) -> bool:
     """尝试非阻塞独占加锁；已被其他打开实例持有时返回 False。"""
-    with _PROCESS_FILE_LOCK:
-        identity = _file_identity(fd)
-        if fcntl is None and identity in _PROCESS_HELD_LOCKS:
-            return False
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                # 非 Windows 且没有 fcntl 的极端环境仅协调本进程线程。
-                _PROCESS_HELD_LOCKS.add(identity)
-                return True
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                return False
-            raise
-        if fcntl is None:
-            _PROCESS_HELD_LOCKS.add(identity)
-    return True
+    return lock_file(fd, exclusive=True, nonblocking=True)
 
 
 @contextmanager
@@ -124,27 +200,15 @@ def _coordinated(directory: Path, *, create: bool = True):
         yield False
         return
     try:
-        fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+        fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | SAFE_O_NOFOLLOW, 0o600)
     except FileNotFoundError:
         yield False
         return
     try:
-        with _PROCESS_FILE_LOCK:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            yield True
+        lock_file(fd, exclusive=True)
+        yield True
     finally:
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
+        unlock_file(fd)
         try:
             os.close(fd)
         except OSError:
@@ -178,7 +242,7 @@ def _scan_active_leases(
         return active
     for path in paths:
         try:
-            fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+            fd = os.open(path, os.O_RDONLY | SAFE_O_NOFOLLOW)
         except OSError:
             continue
         try:
@@ -188,10 +252,10 @@ def _scan_active_leases(
                     path.unlink()
                 except OSError:
                     pass
+                unlock_file(fd)
                 continue
             meta = _read_lease_meta(fd)
         finally:
-            _release_process_lock(fd)
             try:
                 os.close(fd)
             except OSError:
@@ -204,7 +268,7 @@ def _scan_active_leases(
 
 
 def _count_by_account(active: list[dict[str, Any]]) -> dict[str, int]:
-    """把活跃 lease 列表汇总为 account_id -> 在跑数。"""
+    """把活跃 lease 列表汇总为 account_id -> 在跑数（含只读与写任务）。"""
     counts: dict[str, int] = {}
     for meta in active:
         account_id = str(meta.get('account_id') or '')
@@ -212,6 +276,26 @@ def _count_by_account(active: list[dict[str, Any]]) -> dict[str, int]:
             continue
         counts[account_id] = counts.get(account_id, 0) + 1
     return counts
+
+
+def _count_by_account_lane(
+    active: list[dict[str, Any]],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """把活跃 lease 汇总为 (account_id -> 写任务数, account_id -> 只读任务数)。
+
+    缺少 lane 字段的历史 lease 视为普通写任务。
+    """
+    write_counts: dict[str, int] = {}
+    readonly_counts: dict[str, int] = {}
+    for meta in active:
+        account_id = str(meta.get('account_id') or '')
+        if not account_id:
+            continue
+        if normalize_lane(meta.get('lane')) == 'readonly':
+            readonly_counts[account_id] = readonly_counts.get(account_id, 0) + 1
+        else:
+            write_counts[account_id] = write_counts.get(account_id, 0) + 1
+    return write_counts, readonly_counts
 
 
 @dataclass
@@ -228,6 +312,7 @@ class AccountSlotLease:
     waited_sec: float = 0.0
     queued: bool = False
     mode: str = 'primary'
+    lane: str = 'write'
     released: bool = False
     acquired_at: float = field(default_factory=time.time)
 
@@ -240,7 +325,7 @@ class AccountSlotLease:
             self.lease_path.unlink()
         except OSError:
             pass
-        _release_process_lock(self.fd)
+        unlock_file(self.fd)
         try:
             os.close(self.fd)
         except OSError:
@@ -265,10 +350,12 @@ def _create_lease(
     waited_sec: float,
     queued: bool,
     mode: str,
+    lane: str = 'write',
 ) -> AccountSlotLease:
     """在已持有协调锁的前提下创建并锁定一个 lease 文件。"""
     lease_path = directory / f'{uuid.uuid4().hex}.lease'
-    fd = os.open(lease_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    fd = os.open(
+        lease_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | SAFE_O_NOFOLLOW, 0o600)
     try:
         if not _try_lock(fd):
             raise OSError('无法锁定新建 lease 文件')
@@ -278,13 +365,14 @@ def _create_lease(
             'engine': str(engine or ''),
             'account_id': str(account_id or ''),
             'model': str(model or ''),
+            'lane': normalize_lane(lane),
             'acquired_at': time.time(),
         }
         data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, data)
     except BaseException:
-        _release_process_lock(fd)
+        unlock_file(fd)
         try:
             os.close(fd)
         except OSError:
@@ -305,6 +393,7 @@ def _create_lease(
         waited_sec=float(waited_sec),
         queued=bool(queued),
         mode=str(mode or 'primary'),
+        lane=normalize_lane(lane),
     )
 
 
@@ -349,6 +438,66 @@ def _choose_account(
     return chosen, ('primary' if chosen == prefer_account else 'balanced')
 
 
+def _choose_lane_account(
+    candidates: list[str],
+    write_counts: dict[str, int],
+    readonly_counts: dict[str, int],
+    *,
+    prefer_account: str,
+    max_per_account: int,
+    lane: str,
+    readonly_bonus: int,
+) -> tuple[str, str] | None:
+    """按通道挑选目标账号，返回 (account_id, mode)；无可用槽位返回 None。
+
+    - write：仅受普通写上限 max_per_account 与总容量 max_per_account + readonly_bonus 约束；
+    - readonly：普通槽位有空余时走常规容量，写槽已满时若该号只读活跃数
+      小于 readonly_bonus 可进入受控快车道，且总占用不突破 max+readonly_bonus。
+    - max_per_account <= 0 为历史不限并发模式，保持原有按总在跑数均衡语义。
+    """
+    index = {aid: pos for pos, aid in enumerate(candidates)}
+    if max_per_account <= 0:
+        total_counts = {
+            aid: write_counts.get(aid, 0) + readonly_counts.get(aid, 0)
+            for aid in candidates
+        }
+        if prefer_account in index and total_counts.get(prefer_account, 0) == 0:
+            return prefer_account, 'primary'
+        chosen = min(candidates, key=lambda aid: (total_counts.get(aid, 0), index[aid]))
+        return chosen, ('primary' if chosen == prefer_account else 'balanced')
+
+    bonus = max(0, int(readonly_bonus))
+    total_cap = max_per_account + bonus
+    effective_lane = lane if bonus > 0 else 'write'
+    eligible: list[str] = []
+    for aid in candidates:
+        writes = write_counts.get(aid, 0)
+        reads = readonly_counts.get(aid, 0)
+        total = writes + reads
+        if total >= total_cap:
+            continue
+        if effective_lane == 'readonly':
+            # 普通写槽未满时共享常规容量；写槽已满时只能使用受控只读快车道配额。
+            if writes < max_per_account or reads < bonus:
+                eligible.append(aid)
+        else:
+            if writes < max_per_account:
+                eligible.append(aid)
+    if not eligible:
+        return None
+    if effective_lane == 'readonly':
+        score = {
+            aid: write_counts.get(aid, 0) + readonly_counts.get(aid, 0)
+            for aid in eligible
+        }
+    else:
+        score = {aid: write_counts.get(aid, 0) for aid in eligible}
+    if prefer_account in score and score[prefer_account] == 0:
+        return prefer_account, 'primary'
+    chosen = min(eligible, key=lambda aid: (score[aid], index[aid]))
+    return chosen, ('primary' if chosen == prefer_account else 'balanced')
+
+
 def try_acquire_balanced_slot(
     engine: str,
     candidate_accounts,
@@ -360,8 +509,13 @@ def try_acquire_balanced_slot(
     db=None,
     slot_root: str | Path | None = None,
     ignore_run_ids: set[str] | frozenset[str] | None = None,
+    lane: str = 'write',
+    readonly_bonus: Any = None,
 ) -> AccountSlotLease | None:
-    """在协调锁保护下原子挑选最空闲账号并签发 lease；全满返回 None。"""
+    """在协调锁保护下原子挑选最空闲账号并签发 lease；全满返回 None。
+
+    lane='readonly' 时可使用受控只读快车道，readonly_bonus 默认按环境变量或 1 解析。
+    """
     candidates: list[str] = []
     seen: set[str] = set()
     for raw in candidate_accounts or ():
@@ -376,14 +530,18 @@ def try_acquire_balanced_slot(
     except (TypeError, ValueError):
         limit = DEFAULT_ACCOUNT_MAX_CONCURRENCY
     prefer = str(prefer_account or '')
+    resolved_lane = normalize_lane(lane)
+    bonus = resolve_readonly_concurrency_bonus(readonly_bonus)
     directory = _engine_dir(engine, db, slot_root)
     with _coordinated(directory, create=True):
         active = _scan_active_leases(directory, ignore_run_ids)
-        counts = _count_by_account(active)
-        inflight = {aid: counts.get(aid, 0) for aid in candidates}
-        picked = _choose_account(
-            candidates, inflight,
+        write_counts, readonly_counts = _count_by_account_lane(active)
+        total_counts = _count_by_account(active)
+        inflight = {aid: total_counts.get(aid, 0) for aid in candidates}
+        picked = _choose_lane_account(
+            candidates, write_counts, readonly_counts,
             prefer_account=prefer, max_per_account=limit,
+            lane=resolved_lane, readonly_bonus=bonus,
         )
         if picked is None:
             return None
@@ -398,6 +556,7 @@ def try_acquire_balanced_slot(
             waited_sec=0.0,
             queued=False,
             mode=mode,
+            lane=resolved_lane,
         )
 
 
@@ -410,6 +569,7 @@ def _force_overflow_lease(
     model: str,
     db=None,
     slot_root: str | Path | None = None,
+    lane: str = 'write',
 ) -> AccountSlotLease | None:
     """排队超时兜底：在当前候选中挑在跑数最小者强制签发 lease。"""
     if not candidates:
@@ -430,6 +590,7 @@ def _force_overflow_lease(
             waited_sec=float(waited_sec),
             queued=True,
             mode='overflow_timeout',
+            lane=lane,
         )
 
 
@@ -437,7 +598,7 @@ def acquire_account_slot_with_queue(
     engine: str,
     candidate_accounts_fn,
     *,
-    max_per_account: int = DEFAULT_ACCOUNT_MAX_CONCURRENCY,
+    max_per_account: Any = DEFAULT_ACCOUNT_MAX_CONCURRENCY,
     prefer_account: str = '',
     run_id: str = '',
     model: str = '',
@@ -447,6 +608,8 @@ def acquire_account_slot_with_queue(
     slot_root: str | Path | None = None,
     is_cancelled=None,
     on_wait=None,
+    lane: str = 'write',
+    readonly_bonus: Any = None,
 ) -> AccountSlotLease | None:
     """带排队削峰的同步槽位获取；超时兜底强制放行避免死锁。"""
     started = time.monotonic()
@@ -457,15 +620,19 @@ def acquire_account_slot_with_queue(
     timeout = float(wait_timeout_sec) if wait_timeout_sec is not None else 180.0
     while True:
         candidates = [str(aid) for aid in (candidate_accounts_fn() or ()) if str(aid or '')]
+        # 每轮按当前候选账号数动态重算单号并发上限，账号减少时可立即提额放行。
+        current_limit = _resolve_dynamic_limit(max_per_account, candidates)
         lease = try_acquire_balanced_slot(
             engine,
             candidates,
-            max_per_account=max_per_account,
+            max_per_account=current_limit,
             prefer_account=prefer_account,
             run_id=run_id,
             model=model,
             db=db,
             slot_root=slot_root,
+            lane=lane,
+            readonly_bonus=readonly_bonus,
         )
         if lease is not None:
             elapsed = time.monotonic() - started
@@ -490,13 +657,14 @@ def acquire_account_slot_with_queue(
                 model=model,
                 db=db,
                 slot_root=slot_root,
+                lane=lane,
             )
         if last_notify is None or elapsed - last_notify >= _WAIT_NOTIFY_INTERVAL_SEC:
             last_notify = elapsed
             if on_wait is not None:
                 inflight_map = get_engine_inflight_counts(engine, db=db, slot_root=slot_root)
                 try:
-                    on_wait(elapsed, inflight_map, max_per_account)
+                    on_wait(elapsed, inflight_map, current_limit)
                 except Exception:
                     pass
         sleep_for = poll * random.uniform(0.85, 1.15)
@@ -517,7 +685,7 @@ async def async_acquire_account_slot_with_queue(
     engine: str,
     candidate_accounts_fn,
     *,
-    max_per_account: int = DEFAULT_ACCOUNT_MAX_CONCURRENCY,
+    max_per_account: Any = DEFAULT_ACCOUNT_MAX_CONCURRENCY,
     prefer_account: str = '',
     run_id: str = '',
     model: str = '',
@@ -527,6 +695,8 @@ async def async_acquire_account_slot_with_queue(
     slot_root: str | Path | None = None,
     is_cancelled=None,
     on_wait=None,
+    lane: str = 'write',
+    readonly_bonus: Any = None,
 ) -> AccountSlotLease | None:
     """异步版槽位获取：等待期间使用 asyncio.sleep，不阻塞事件循环。"""
     started = time.monotonic()
@@ -538,15 +708,19 @@ async def async_acquire_account_slot_with_queue(
     while True:
         raw_candidates = await _maybe_await(candidate_accounts_fn())
         candidates = [str(aid) for aid in (raw_candidates or ()) if str(aid or '')]
+        # 每轮按当前候选账号数动态重算单号并发上限，账号减少时可立即提额放行。
+        current_limit = _resolve_dynamic_limit(max_per_account, candidates)
         lease = try_acquire_balanced_slot(
             engine,
             candidates,
-            max_per_account=max_per_account,
+            max_per_account=current_limit,
             prefer_account=prefer_account,
             run_id=run_id,
             model=model,
             db=db,
             slot_root=slot_root,
+            lane=lane,
+            readonly_bonus=readonly_bonus,
         )
         if lease is not None:
             elapsed = time.monotonic() - started
@@ -572,13 +746,14 @@ async def async_acquire_account_slot_with_queue(
                 model=model,
                 db=db,
                 slot_root=slot_root,
+                lane=lane,
             )
         if last_notify is None or elapsed - last_notify >= _WAIT_NOTIFY_INTERVAL_SEC:
             last_notify = elapsed
             if on_wait is not None:
                 inflight_map = get_engine_inflight_counts(engine, db=db, slot_root=slot_root)
                 try:
-                    await _maybe_await(on_wait(elapsed, inflight_map, max_per_account))
+                    await _maybe_await(on_wait(elapsed, inflight_map, current_limit))
                 except Exception:
                     pass
         sleep_for = poll * random.uniform(0.85, 1.15)

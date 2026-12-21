@@ -13,6 +13,7 @@ from modules.http_routes import build_api_app
 @pytest.fixture
 def hub(tmp_path, monkeypatch):
     """构建共享同一数据库的应用，模拟多个浏览器端连接同一个 Hub 槽。"""
+    monkeypatch.delenv('HUB_ACCESS_MODE', raising=False)
     db_path = tmp_path / 'ui-prefs-multisync.db'
     db = HubDatabase(db_path)
     router = LocalExitProxyRouter(host='127.0.0.1', port=0)

@@ -19,18 +19,18 @@ from modules.exit_proxy import LocalExitProxyRouter
 
 API_KEY = 'test-only-remote-quota-secret'
 OTHER_API_KEY = 'test-only-ordinary-provider-secret'
-BASE_URL = 'https://co.provider.example'
+BASE_URL = 'https://co.air-outer.com'
 UPSTREAM_TEXT = 'upstream-private-response-text'
 
 
-def make_provider(provider_id='provider', **overrides):
+def make_provider(provider_id='air-outer', **overrides):
     provider = dict(
         id=provider_id,
         name='测试渠道',
         base_url=BASE_URL,
         api_key=API_KEY,
         has_key=True,
-        default_exit='direct',
+        default_exit='oracle_sg',
     )
     provider.update(overrides)
     return provider
@@ -62,8 +62,8 @@ def mock_client(monkeypatch, handler):
     BASE_URL,
     BASE_URL + '/',
     BASE_URL + '/v1',
-    'https://CO.provider.example.',
-    '  https://co.provider.example  ',
+    'https://CO.AIR-OUTER.COM.',
+    '  https://co.air-outer.com  ',
 ])
 def test_supports_remote_quota_whitelist(base_url):
     assert quota.supports_remote_quota(make_provider(base_url=base_url))
@@ -72,11 +72,11 @@ def test_supports_remote_quota_whitelist(base_url):
 
 
 @pytest.mark.parametrize('base_url', [
-    'http://co.provider.example',
-    'https://sub.co.provider.example',
-    'https://co.provider.example.evil.example',
+    'http://co.air-outer.com',
+    'https://sub.co.air-outer.com',
+    'https://co.air-outer.com.evil.example',
     'https://other.example',
-    'https://co.provider.example@evil.example',
+    'https://co.air-outer.com@evil.example',
     'https://[invalid',
     '',
     None,
@@ -333,7 +333,7 @@ def test_fetch_uses_fixed_endpoint_proxy_timeout_and_exact_auth_headers(monkeypa
     router = SimpleNamespace(proxy_url_for=lambda exit_id: proxy_calls.append(exit_id) or 'http://proxy.test:8080')
     result = asyncio.run(quota.ProviderRemoteQuotaStore().fetch_provider(make_provider(), router))
     assert result['ok'] is True
-    assert proxy_calls == ['direct']
+    assert proxy_calls == ['oracle_sg']
     assert created[0]['proxy'] == 'http://proxy.test:8080'
     assert created[0]['timeout'] == httpx.Timeout(6.0, connect=4.0)
     assert created[0]['trust_env'] is False
@@ -351,12 +351,12 @@ def test_fetch_uses_fixed_endpoint_proxy_timeout_and_exact_auth_headers(monkeypa
 
 
 @pytest.mark.parametrize('default_exit,expected_exit', [
-    (None, 'direct'),
-    ('', 'direct'),
-    ('   ', 'direct'),
-    ('auto', 'direct'),
-    ('  auto  ', 'direct'),
-    ('direct', 'direct'),
+    (None, 'oracle_sg'),
+    ('', 'oracle_sg'),
+    ('   ', 'oracle_sg'),
+    ('auto', 'oracle_sg'),
+    ('  auto  ', 'oracle_sg'),
+    ('oracle_sg', 'oracle_sg'),
     ('pc_local', 'pc_local'),
 ])
 def test_fetch_normalizes_default_exit(monkeypatch, default_exit, expected_exit):
@@ -376,7 +376,7 @@ def test_fetch_unsupported_or_missing_key_never_opens_client(monkeypatch):
 
     monkeypatch.setattr(quota.httpx, 'AsyncClient', forbidden)
     store = quota.ProviderRemoteQuotaStore()
-    assert asyncio.run(store.fetch_provider(make_provider(base_url='http://co.provider.example'), None)) is None
+    assert asyncio.run(store.fetch_provider(make_provider(base_url='http://co.air-outer.com'), None)) is None
     missing = asyncio.run(store.fetch_provider(make_provider(has_key=True, api_key=''), None))
     assert missing['ok'] is False
     assert missing['error'] == '未配置渠道密钥'
@@ -672,12 +672,12 @@ def test_usage_summary_shares_remote_quota_cache(tmp_path, monkeypatch):
     runner = cli.ThreadRunManager(db, router)
     try:
         step = cp.upsert_custom_provider(
-            db, 'STEP', 'https://co.provider.example/v1', API_KEY,
-            'openai', 'direct', ['step-model'], provider_id='step',
+            db, 'STEP', 'https://co.air-outer.com/v1', API_KEY,
+            'openai', 'oracle_sg', ['step-model'], provider_id='step',
         )
         ordinary = cp.upsert_custom_provider(
             db, '普通外部渠道', 'https://example.test/v1', OTHER_API_KEY,
-            'openai', 'direct', ['ordinary-model'], provider_id='ordinary',
+            'openai', 'oracle_sg', ['ordinary-model'], provider_id='ordinary',
         )
         cp.set_provider_budget(
             db, step['id'], daily_limit_usd=10.0, total_limit_usd=100.0,
@@ -996,7 +996,7 @@ def test_normalize_remote_quota_config_custom_header_auth():
      'mapping': {'remaining_path': 'data.balance'}},
     {'enabled': True, 'preset': 'custom', 'url': 'https://127.0.0.1/x',
      'mapping': {'remaining_path': 'data.balance'}},
-    {'enabled': True, 'preset': 'custom', 'url': 'https://10.0.0.5/x',  # privacy-audit: ignore
+    {'enabled': True, 'preset': 'custom', 'url': 'https://10.0.0.5/x',
      'mapping': {'remaining_path': 'data.balance'}},
     {'enabled': True, 'preset': 'custom', 'url': 'https://2130706433/x',
      'mapping': {'remaining_path': 'data.balance'}},
@@ -1032,7 +1032,7 @@ def test_normalize_remote_quota_config_rejects_invalid(raw):
         quota.normalize_remote_quota_config(raw)
 
 
-@pytest.mark.parametrize('base_url', [BASE_URL, 'https://CO.provider.example.', BASE_URL + '/v1'])
+@pytest.mark.parametrize('base_url', [BASE_URL, 'https://CO.AIR-OUTER.COM.', BASE_URL + '/v1'])
 def test_resolve_legacy_air_outer_spec(base_url):
     provider = make_provider(base_url=base_url)
     spec = quota.resolve_remote_quota_spec(provider)

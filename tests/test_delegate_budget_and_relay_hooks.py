@@ -48,7 +48,7 @@ def db(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(('TAILAI_DEFAULT_SUBAGENT', 'TAILAI_PARENT_', 'TAILAI_DELEGATE_', 'TAILAI_SUBAGENT_')):
             monkeypatch.delenv(key)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setattr(ea, 'HOME_DIR', home)
@@ -159,7 +159,7 @@ def test_enqueue_turn_forwards_full_new_kwargs(db, tmp_path):
     async def fake_start_turn(thread_id, user_text, **options):
         captured.update(options, thread_id=thread_id)
         return {'thread': db.get_thread(thread_id), 'user_message': {}, 'assistant_message': {},
-                'effective_exit': 'direct', 'handoff_from': ''}
+                'effective_exit': 'oracle_sg', 'handoff_from': ''}
 
     manager.start_turn = fake_start_turn
     result = asyncio.run(manager.enqueue_turn(
@@ -330,7 +330,7 @@ def _run_terminal_turn(db, work_path, manager, tid, assistant_msg_id, plan, reco
     asyncio.run(manager._run_turn_task(
         thread_id=tid, assistant_msg_id=assistant_msg_id, user_text='派单任务',
         prior_messages=[], plan=plan, engine='codex', model='', effort='',
-        effective_exit='direct', permission_mode='plan', workspace_dir=str(work_path),
+        effective_exit='oracle_sg', permission_mode='plan', workspace_dir=str(work_path),
         on_turn_finished=recorder))
 
 
@@ -383,7 +383,7 @@ def test_run_turn_task_downgrades_only_silence_auto_ended_relay_result(db, tmp_p
     asyncio.run(manager._run_turn_task(
         thread_id=tid, assistant_msg_id=assistant_id, user_text='派单任务',
         prior_messages=[], plan=plan, engine='codex', model='', effort='',
-        effective_exit='direct', permission_mode='plan', workspace_dir=str(tmp_path / 'ws'),
+        effective_exit='oracle_sg', permission_mode='plan', workspace_dir=str(tmp_path / 'ws'),
         on_turn_finished=recorder))
 
     assert relay.calls == [(tid, 'interrupted' if auto_ended else 'done')]
@@ -448,7 +448,7 @@ def test_intermediate_turn_with_unpaused_queue_skips_relay_completion(db, tmp_pa
     asyncio.run(manager._run_turn_task(
         thread_id=tid, assistant_msg_id=assistant_id, user_text='派单任务',
         prior_messages=[], plan=plan, engine='codex', model='', effort='',
-        effective_exit='direct', permission_mode='plan', workspace_dir=str(tmp_path / 'ws')))
+        effective_exit='oracle_sg', permission_mode='plan', workspace_dir=str(tmp_path / 'ws')))
     assert relay.calls == []
     assert relay.started == []
     assert db.get_thread(tid)['last_status'] == 'done'
@@ -509,7 +509,7 @@ def test_run_turn_task_releases_lease_before_real_relay_claim(db, tmp_path, monk
         await manager._run_turn_task(
             thread_id=tid, assistant_msg_id=assistant_id, user_text='派单任务',
             prior_messages=[], plan=plan, engine='codex', model='', effort='',
-            effective_exit='direct', permission_mode='plan', workspace_dir=str(tmp_path / 'ws'))
+            effective_exit='oracle_sg', permission_mode='plan', workspace_dir=str(tmp_path / 'ws'))
 
     asyncio.run(scenario())
     assert db.get_thread_relay(relay['id'])['status'] == 'triggered'
@@ -549,7 +549,7 @@ def test_run_turn_task_keeps_lease_and_delays_relay_with_unpaused_queue(db, tmp_
         await manager._run_turn_task(
             thread_id=tid, assistant_msg_id=assistant_id, user_text='派单任务',
             prior_messages=[], plan=plan, engine='codex', model='', effort='',
-            effective_exit='direct', permission_mode='plan', workspace_dir=str(tmp_path / 'ws'))
+            effective_exit='oracle_sg', permission_mode='plan', workspace_dir=str(tmp_path / 'ws'))
 
     asyncio.run(scenario())
     assert tid in db.list_live_leased_thread_ids()

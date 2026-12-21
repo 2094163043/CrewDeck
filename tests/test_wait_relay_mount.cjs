@@ -165,7 +165,7 @@ assert.match(events,/relay\.openRelayModal\(\{ mode: 'from_upstream', upstreamTh
 assert.match(events,/wrApplyRelaySavedMemory\(savedRelay, newThread, ''\)/, '菜单接力 onSaved 应同步内存态且 explicitTargetId 传空串防徽标挂错');
 assert.match(events,/wrApplyReminderMemory\(tid, finalVal === true\)/, '跑完推我切换受理后应同步内存态');
 assert.match(events,/relay\.togglePushWhenDone\(thread\.id,/, '「跑完推我」应调用 togglePushWhenDone');
-assert.match(events,/relay\.openReminderSettingsModal\(\{ apiFetch, showToast \}\)/, '提醒设置应调用 openReminderSettingsModal');
+assert.match(events,/relay\.openReminderSettingsModal\(\{ apiFetch, showToast, threadId: thread\.id \}\)/, '提醒设置应调用 openReminderSettingsModal 并传入当前会话');
 // 仿 applyThreadEvent 包装范式：relay_updated / thread_state 转发给 handleGlobalEvent。
 assert.match(events,/const applyThreadEventBeforeMultiChat = applyThreadEvent;/, '应沿用 applyThreadEvent 包装范式');
 assert.match(events,/applyThreadEvent = function \(msg\) \{[\s\S]*?window\.TailAIWaitRelay\?\.handleGlobalEvent\?\.\(msg,[\s\S]*?refreshThreads:[\s\S]*?refreshBanner:/, 'applyThreadEvent 应把接力/会话事件转发给 handleGlobalEvent');

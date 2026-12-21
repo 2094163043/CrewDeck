@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
+import copy
 import hashlib
 import json
 import math
@@ -24,6 +26,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
+# 记录模块加载时的真实构造器，便于识别单测对 httpx.AsyncClient 的 monkeypatch。
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+
 from .agy_quota_probe import (
     cancel_agy_quota_probes, classify_agy_account_tier, has_agy_five_hour,
     probe_agy_quota_interactive, valid_agy_model,
@@ -43,9 +48,22 @@ from .workbuddy_models import catalog_windows
 from .telemetry_core import (MODEL_PRICING_PER_1M, estimate_text_tokens,
                              estimate_turn_cost_usd, resolve_model_rates)
 
+# WorkBuddy 可用端点亲和缓存有效期（秒）与内存缓存：键为 (站点, 账号主页作用域, 配置端点)。
+_WORKBUDDY_ENDPOINT_AFFINITY_TTL_SECONDS = 1800.0
+_WORKBUDDY_ENDPOINT_AFFINITY: dict[tuple[str, str, str], tuple[str, float]] = {}
+# 记录本轮强刷开始时的渠道代数快照，用于与并发自定义渠道强刷合并，避免重复请求上游。
+_FORCE_GENERATION_SNAPSHOT: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "usage_force_generation_snapshot", default=None,
+)
+
 AGY_DEFAULT_AUTO_COMPACT_TOKENS = 512_000
 AGY_MIN_AUTO_COMPACT_TOKENS = 64_000
 AGY_THEORETICAL_MAX_TOKENS = 1_048_576
+# 多引擎通用自动压缩阈值百分比：0 表示关闭（沿用各引擎默认），25~100 为有效百分比。
+AUTO_COMPACT_DEFAULT_PCT = 0
+AUTO_COMPACT_MIN_PCT = 25
+AUTO_COMPACT_MAX_PCT = 100
+AUTO_COMPACT_PRESET_PCTS = (0, 50, 75, 85, 95)
 # 单账号 AGY 实时查额的整体超时与失败后的自动预刷冷却时间。
 AGY_QUOTA_QUERY_TIMEOUT_SECONDS = 20.0
 AGY_QUERY_FAILURE_COOLDOWN_SECONDS = 30.0
@@ -169,13 +187,11 @@ ENGINE_REFRESH_COOLDOWN_SECONDS = 15.0
 
 DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
     'pi': 200_000,
-    'openclaw': 200_000,
     "agy": AGY_DEFAULT_AUTO_COMPACT_TOKENS,
     "codex": 272_000,
     "claude": 200_000,
     "kimi": 256_000,
     "glm": 200_000,
-    "muse": 256_000,
     "workbuddy": 200_000,
     "workbuddy_intl": 200_000,
     # DeepSeek 官方模型统一 128K 上下文窗口。
@@ -185,7 +201,7 @@ DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
 # 具备官方实时查额接口的引擎集合：仅这些引擎允许单账号按需即时探测。
 LIVE_QUOTA_ENGINES = frozenset({
     "agy", "codex", "claude", "kimi", "glm", "droid",
-    "workbuddy", "workbuddy_intl", "muse",
+    "workbuddy", "workbuddy_intl",
 })
 
 
@@ -212,6 +228,9 @@ QUOTA_BROADCAST_CARD_FIELDS = frozenset({
     "error_code", "account_id", "account_label", "is_active", "gateway_binding", "site",
     "exit_id", "queried_model", "forecasts", "token_usage", "billing_mode", "quota_known",
     "free_quota", "model", "status", "cooldowns", "rate_limited", "auth_mode",
+    # 429 冷却周期用量及其作用域摘要字段：广播/流式刷新必须保留，避免面板丢失周期消耗。
+    "cycle_usage", "account_rate_limited", "partial_rate_limited",
+    "cooldown_scope", "cooldown_models",
     "subscription", "tier", "live_query_error", "five_hour", "weekly", "limits",
     "remaining", "used", "total", "reset_at", "reset_at_iso", "expires_at_iso",
     "expiry", "detail", "label", "value_text", "used_pct", "remaining_pct", "level",
@@ -320,8 +339,126 @@ def parse_agy_auto_compact_tokens(value: Any) -> int | None:
         return None
 
 
+def parse_auto_compact_threshold_pct(value: Any) -> int | None:
+    """解析多引擎通用自动压缩百分比阈值，0 表示关闭，仅接受 25~100 的有效百分比。"""
+    if isinstance(value, (bool, dict, list)):
+        return None
+    if value is None:
+        return AUTO_COMPACT_DEFAULT_PCT
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if value == 0:
+            return AUTO_COMPACT_DEFAULT_PCT
+        number = float(value)
+    elif isinstance(value, str):
+        text = value.strip().lower()
+        if text in ('', '0', 'default', 'auto'):
+            return AUTO_COMPACT_DEFAULT_PCT
+        if text.endswith('%'):
+            text = text[:-1].strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number):
+            return None
+    else:
+        return None
+    if number < AUTO_COMPACT_MIN_PCT or number > AUTO_COMPACT_MAX_PCT:
+        return None
+    return int(round(number))
+
+
+def get_auto_compact_threshold_pct(db: HubDatabase | None) -> int:
+    """读取界面偏好中的通用自动压缩百分比，缺失或非法时返回关闭状态 0。"""
+    if db is None:
+        return AUTO_COMPACT_DEFAULT_PCT
+    prefs = db.get_setting('ui_prefs')
+    if isinstance(prefs, dict) and 'auto_compact_threshold_pct' in prefs:
+        parsed = parse_auto_compact_threshold_pct(prefs['auto_compact_threshold_pct'])
+        if parsed is not None:
+            return parsed
+    return AUTO_COMPACT_DEFAULT_PCT
+
+
+def _lookup_catalog_entry(entries: dict, engine: str, model: str) -> dict | None:
+    """在模型目录条目中查找目标模型，兼容大小写与常见思考档位后缀。"""
+    if not isinstance(entries, dict) or not model:
+        return None
+    if model in entries and isinstance(entries[model], dict):
+        return entries[model]
+    lowered = model.casefold()
+    for name, entry in entries.items():
+        if isinstance(name, str) and name.casefold() == lowered and isinstance(entry, dict):
+            return entry
+    if engine == 'agy':
+        for name, entry in entries.items():
+            if isinstance(name, str) and isinstance(entry, dict) and _agy_model_matches(name, model):
+                return entry
+    suffix = re.compile(r'-(?:minimal|low|medium|high|xhigh|max|ultra)$', re.I)
+    base = suffix.sub('', model)
+    if base != model:
+        for name, entry in entries.items():
+            if (isinstance(name, str) and isinstance(entry, dict)
+                    and suffix.sub('', name).casefold() == base.casefold()):
+                return entry
+    return None
+
+
+def resolve_model_window_tokens(db: HubDatabase | None, engine: str, model: str = '') -> int:
+    """解析指定引擎模型的真实上下文窗口，优先理论容量，其次生效值与引擎默认。"""
+    engine = str(engine or '').strip().lower()
+    model = str(model or '').strip()
+    if db is None:
+        if engine == 'agy':
+            return AGY_THEORETICAL_MAX_TOKENS
+        default = window_tokens(DEFAULT_CONTEXT_WINDOWS.get(engine))
+        return default if default > 0 else 200_000
+    catalog = context_catalog(db)
+    models = catalog.get('models') if isinstance(catalog.get('models'), dict) else {}
+    entries = models.get(engine) if isinstance(models.get(engine), dict) else {}
+    entry = _lookup_catalog_entry(entries, engine, model) if model and entries else None
+    if isinstance(entry, dict):
+        theoretical = window_tokens(entry.get('theoretical_tokens'))
+        if theoretical > 0:
+            return theoretical
+        tokens = window_tokens(entry.get('tokens'))
+        if tokens > 0:
+            return tokens
+    # AGY 未命中具体更小模型时按理论上限解析，避免被压缩档位本身当成窗口。
+    if engine == 'agy':
+        return AGY_THEORETICAL_MAX_TOKENS
+    defaults = catalog.get('defaults') if isinstance(catalog.get('defaults'), dict) else {}
+    default = window_tokens(defaults.get(engine))
+    if default > 0:
+        return default
+    fallback = window_tokens(catalog.get('fallback'))
+    return fallback if fallback > 0 else 200_000
+
+
+def compute_auto_compact_token_limit(window_tokens: int, pct: int) -> int:
+    """按模型真实窗口与百分比阈值计算触发自动压缩的 token 上限。"""
+    if isinstance(window_tokens, bool) or not isinstance(window_tokens, (int, float)):
+        return 0
+    if not math.isfinite(window_tokens) or window_tokens <= 0:
+        return 0
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+        return 0
+    if not math.isfinite(pct) or pct <= 0:
+        return 0
+    return int(round(window_tokens * pct / 100.0))
+
+
 def get_agy_auto_compact_tokens(db: HubDatabase | None) -> int:
-    """读取界面偏好中的 AGY 自动压缩窗口，缺失或非法时使用原生默认值。"""
+    """读取界面偏好中的 AGY 自动压缩窗口，通用百分比优先，缺失或非法时使用原生默认值。"""
+    pct = get_auto_compact_threshold_pct(db)
+    if pct > 0:
+        if pct >= AUTO_COMPACT_MAX_PCT:
+            return AGY_THEORETICAL_MAX_TOKENS
+        return _clamp_agy_auto_compact_tokens(AGY_THEORETICAL_MAX_TOKENS * pct / 100.0)
     if db is None:
         return AGY_DEFAULT_AUTO_COMPACT_TOKENS
     prefs = db.get_setting('ui_prefs')
@@ -338,8 +475,21 @@ def effective_agy_window(raw_tokens: int, compact_limit: int = AGY_DEFAULT_AUTO_
     return min(limit, raw_tokens) if type(raw_tokens) is int and raw_tokens > 0 else limit
 
 
+def _agy_percent_compact_tokens(size: int, pct: int) -> int:
+    """按 AGY 模型真实窗口与百分比折算压缩阈值，目录与环境变量统一采用 32_000 下限。"""
+    return int(min(size, max(32_000, round(size * pct / 100.0))))
+
+
 def build_agy_auto_compact_override_env(db: HubDatabase | None, model: str = '') -> str | None:
     """构建非默认 AGY 压缩档位的子代理环境变量，并按已知模型窗口夹紧。"""
+    pct = get_auto_compact_threshold_pct(db)
+    if pct > 0:
+        if db is not None and model:
+            rows = [window_tokens(tokens) for engine, name, tokens in db.reported_windows()
+                    if engine == 'agy' and _agy_model_matches(name, model)]
+            if rows and (reported := max(rows)) > 0:
+                return str(_agy_percent_compact_tokens(reported, pct))
+        return str(get_agy_auto_compact_tokens(db))
     limit = get_agy_auto_compact_tokens(db)
     if limit == AGY_DEFAULT_AUTO_COMPACT_TOKENS:
         return None
@@ -421,6 +571,7 @@ def context_catalog(db: HubDatabase):
     """合并上下文窗口目录，AGY 在上报理论值之上应用生效压缩窗口。"""
     models = {}
     agy_limit = get_agy_auto_compact_tokens(db)
+    auto_compact_pct = get_auto_compact_threshold_pct(db)
     # 1. 先铺静态兜底表，后续真实目录、用户覆盖与上游实报逐层覆盖。
     for engine, entries in MODEL_CONTEXT_WINDOWS.items():
         for model, size in entries.items():
@@ -445,13 +596,20 @@ def context_catalog(db: HubDatabase):
                 prev = models.get('agy', {}).get(model)
                 if isinstance(prev, dict) and prev.get('source') == 'override':
                     models['agy'][model] = dict(tokens=prev['tokens'], theoretical_tokens=size, source='override')
+                elif auto_compact_pct > 0:
+                    # 通用百分比优先：按模型真实窗口计算生效压缩阈值并保留理论容量，
+                    # 与 override 环境变量共用同一折算函数，确保小窗口模型下限一致。
+                    models.setdefault('agy', {})[model] = dict(
+                        tokens=_agy_percent_compact_tokens(size, auto_compact_pct),
+                        theoretical_tokens=size, source='reported')
                 else:
                     models.setdefault('agy', {})[model] = dict(
                         tokens=effective_agy_window(size, agy_limit), theoretical_tokens=size, source='reported')
             else:
                 models.setdefault(engine, {})[model] = dict(tokens=size, source='reported')
     return dict(models=models, defaults=dict(DEFAULT_CONTEXT_WINDOWS, agy=agy_limit), fallback=200_000,
-                agy_auto_compact_tokens=agy_limit, agy_theoretical_tokens=AGY_THEORETICAL_MAX_TOKENS)
+                agy_auto_compact_tokens=agy_limit, agy_theoretical_tokens=AGY_THEORETICAL_MAX_TOKENS,
+                auto_compact_threshold_pct=auto_compact_pct)
 
 
 AGY_QUOTA_SETTING_KEY = "agy_quota_snapshot"
@@ -486,7 +644,7 @@ def _get_tailai_home() -> Path:
             resolved = hub_config.get_default_cli_home()
         else:
             try:
-                resolved = Path(pwd.getpwnam("crewdeck").pw_dir)
+                resolved = Path(pwd.getpwnam("tailai").pw_dir)
             except KeyError:
                 resolved = HOME_DIR
         _TAILAI_HOME_CACHE[key] = resolved
@@ -1459,373 +1617,9 @@ def inspect_kimi_local_auth(home: Path, db: HubDatabase | None = None) -> dict[s
     return found or result
 
 
-def _scrub_muse_subs_usage(val: Any) -> Any:
-    """递归剔除订阅用量快照中可能夹带的敏感凭据字段，确保绝不外泄明文 token/key。"""
-    if isinstance(val, dict):
-        cleaned: dict[str, Any] = {}
-        for k, v in val.items():
-            k_low = str(k).lower()
-            if any(sec in k_low for sec in ("token", "api_key", "apikey", "secret", "password", "authorization")):
-                continue
-            if k_low == "key" and isinstance(v, str):
-                continue
-            cleaned[str(k)] = _scrub_muse_subs_usage(v)
-        return cleaned
-    if isinstance(val, list):
-        return [_scrub_muse_subs_usage(item) for item in val[:16]]
-    return val
-
-
-def inspect_muse_local_auth(home: Path) -> dict[str, Any]:
-    """检查本地 Muse CLI 授权文件，仅返回脱敏状态与套餐信息，严禁包含任何明文 token/key。"""
-    base = Path(home)
-    result: dict[str, Any] = {
-        "logged_in": False,
-        "auth_mode": "",
-        "account": "",
-        "plan": "",
-        "subs_usage": None,
-    }
-    candidates = (
-        base / ".config" / "muse" / "auth.json",
-        base / ".muse" / "auth.json",
-        base / ".local" / "share" / "muse" / "auth.json",
-    )
-
-    for fp in candidates:
-        if not fp.is_file():
-            continue
-        try:
-            raw = fp.read_text(encoding="utf-8", errors="replace").strip()
-            if not raw:
-                continue
-            data = json.loads(raw)
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-
-        providers = data.get("providers") if isinstance(data.get("providers"), dict) else {}
-        meta_prov = providers.get("meta") if isinstance(providers.get("meta"), dict) else {}
-        minted = (
-            meta_prov.get("minted_key")
-            if isinstance(meta_prov.get("minted_key"), dict)
-            else (
-                meta_prov.get("MintedKey")
-                if isinstance(meta_prov.get("MintedKey"), dict)
-                else (
-                    data.get("minted_key")
-                    if isinstance(data.get("minted_key"), dict)
-                    else (data.get("MintedKey") if isinstance(data.get("MintedKey"), dict) else {})
-                )
-            )
-        )
-        sources = [s for s in (meta_prov, minted, data) if isinstance(s, dict) and s]
-
-        mechanism = str(meta_prov.get("mechanism") or data.get("mechanism") or "").strip().lower()
-        has_oauth_tok = any(
-            isinstance(src.get(k), str) and bool(src.get(k).strip())
-            for src in (meta_prov, data)
-            for k in ("access_token", "accessToken", "refresh_token", "refreshToken")
-        )
-        has_api_key = any(
-            isinstance(src.get(k), str) and bool(src.get(k).strip())
-            for src in sources
-            for k in ("api_key", "apiKey")
-        ) or (isinstance(minted.get("key"), str) and bool(minted.get("key").strip()))
-
-        logged_in = False
-        auth_mode = ""
-        if mechanism == "api_key":
-            if has_api_key or has_oauth_tok:
-                logged_in = True
-                auth_mode = "api_key"
-        elif mechanism == "oauth":
-            if has_oauth_tok or has_api_key:
-                logged_in = True
-                auth_mode = "oauth"
-        elif has_oauth_tok:
-            logged_in = True
-            auth_mode = "oauth"
-        elif has_api_key:
-            logged_in = True
-            auth_mode = "api_key"
-
-        if not logged_in:
-            continue
-
-        acct = ""
-        for src in sources:
-            for k in ("user_email", "userEmail", "email", "user_full_name", "userFullName", "account"):
-                val = src.get(k)
-                if isinstance(val, str) and val.strip():
-                    acct = val.strip()
-                    break
-            if acct:
-                break
-
-        plan = ""
-        for src in sources:
-            for k in ("subs_tier_name", "subsTierName", "subs_tier_id", "subsTierId", "plan", "tier"):
-                val = src.get(k)
-                if isinstance(val, str) and val.strip():
-                    plan = val.strip()
-                    break
-            if plan:
-                break
-
-        subs_usage: dict[str, Any] | None = None
-        for src in sources:
-            su = src.get("subs_usage") if isinstance(src.get("subs_usage"), dict) else src.get("subsUsage")
-            if isinstance(su, dict):
-                subs_usage = _scrub_muse_subs_usage(su)
-                break
-
-        return {
-            "logged_in": True,
-            "auth_mode": auth_mode,
-            "account": acct,
-            "plan": plan,
-            "subs_usage": subs_usage,
-        }
-
-    return result
-
-
-def _apply_muse_reset(win: dict[str, Any], target: dict[str, Any]) -> None:
-    """统一提取 Muse 窗口的毫秒/秒级时间戳或 ISO 重置时间。"""
-    raw_reset = win.get("resetsAtMs")
-    if raw_reset is None:
-        raw_reset = win.get("resets_at")
-    if raw_reset is None:
-        raw_reset = win.get("resetsAt") if win.get("resetsAt") is not None else win.get("reset_at")
-    if isinstance(raw_reset, (int, float)) and not isinstance(raw_reset, bool):
-        v = float(raw_reset)
-        if math.isfinite(v):
-            if v > 1e11:
-                target["reset_at"] = int(v / 1000)
-            elif v > 1e9:
-                target["reset_at"] = int(v)
-    elif isinstance(raw_reset, str) and raw_reset.strip():
-        target["reset_at_iso"] = raw_reset.strip()
-
-
-def parse_muse_usage_payload(
-    ud: Any,
-    auth_meta: dict[str, Any] | None = None,
-    raw_txt: str = "",
-    *,
-    returncode: int | None = None,
-) -> dict[str, Any]:
-    """解析 muse-bin 1.4.25 SubscriptionUsageSnapshot 及旧版窗口结构。"""
-    meta = auth_meta if isinstance(auth_meta, dict) else {}
-    if isinstance(ud, str):
-        if not raw_txt:
-            raw_txt = ud
-        try:
-            ud = json.loads(ud)
-        except Exception:
-            ud = None
-    ud_dict = ud if isinstance(ud, dict) else {}
-
-    combined_low = " ".join(
-        part
-        for part in (
-            raw_txt or "",
-            json.dumps(ud_dict, ensure_ascii=False) if ud_dict else "",
-            str(meta.get("auth_mode") or ""),
-        )
-        if part
-    ).lower()
-
-    not_logged = "not logged in" in combined_low or "unauthenticated" in combined_low
-    no_usage_markers = ("the server sent no usage data", "server_sent_no_usage", "no_allowance")
-    has_no_usage_hint = any(m in combined_low for m in no_usage_markers)
-    is_api_key = meta.get("auth_mode") == "api_key" or "api_key" in combined_low
-
-    if meta.get("logged_in"):
-        logged_in = True
-    elif returncode is not None:
-        logged_in = returncode == 0 and not not_logged
-    else:
-        logged_in = not not_logged and bool(ud_dict or has_no_usage_hint or is_api_key)
-
-    from_cached_auth = False
-    if isinstance(ud_dict.get("allowance"), dict):
-        snap = ud_dict["allowance"]
-    elif isinstance(ud_dict.get("subs_usage"), dict):
-        snap = ud_dict["subs_usage"]
-    elif isinstance(ud_dict.get("subsUsage"), dict):
-        snap = ud_dict["subsUsage"]
-    elif isinstance(meta.get("subs_usage"), dict):
-        snap = meta["subs_usage"]
-        from_cached_auth = True
-    else:
-        snap = ud_dict
-    if isinstance(snap, dict) and isinstance(snap.get("allowance"), dict):
-        snap = snap["allowance"]
-    if not isinstance(snap, dict):
-        snap = {}
-
-    plan = ""
-    for src in (ud_dict, snap, meta):
-        if not isinstance(src, dict):
-            continue
-        for k in ("plan", "subs_tier_name", "subsTierName", "tier", "subscription", "subs_tier_id", "subsTierId"):
-            val = src.get(k)
-            if isinstance(val, str) and val.strip():
-                plan = val.strip()
-                break
-        if plan:
-            break
-
-    account = ""
-    for src in (ud_dict, snap, meta):
-        if not isinstance(src, dict):
-            continue
-        for k in ("user_email", "userEmail", "email", "account", "user", "user_full_name", "userFullName"):
-            val = src.get(k)
-            if isinstance(val, str) and val.strip():
-                account = val.strip()
-                break
-        if account:
-            break
-
-    windows: list[dict[str, Any]] = []
-    win = snap.get("window")
-    if isinstance(win, dict):
-        pct_raw = win.get("usedPercent") if win.get("usedPercent") is not None else win.get("used_percent")
-        if pct_raw is None:
-            pct_raw = win.get("utilization") if win.get("utilization") is not None else win.get("percent_used")
-        if pct_raw is not None:
-            raw_dur = (win.get("windowDurationMins") or win.get("windowDurationMinutes")
-                       or win.get("window_duration_mins"))
-            dur_mins = int(_safe_float(raw_dur)) if raw_dur is not None else 0
-            # 上游缺失窗口时长时不再伪造 300 分钟，优先使用上游名称或通用标签。
-            if dur_mins <= 0:
-                lbl = str(win.get("name") or win.get("label") or win.get("title") or "订阅配额窗口")
-                w_kind = str(win.get("window") or "")
-            elif dur_mins == 300:
-                lbl = "5 小时窗口"
-                w_kind = "5h"
-            elif dur_mins % 1440 == 0:
-                lbl = f"{dur_mins // 1440} 天窗口"
-                w_kind = f"{dur_mins // 1440}d"
-            elif dur_mins % 60 == 0:
-                lbl = f"{dur_mins // 60} 小时窗口"
-                w_kind = f"{dur_mins // 60}h"
-            else:
-                lbl = f"{dur_mins} 分钟窗口"
-                w_kind = f"{dur_mins}m"
-            w_item: dict[str, Any] = {
-                "label": lbl,
-                "used_pct": min(100.0, max(0.0, round(_safe_float(pct_raw), 1))),
-            }
-            if w_kind:
-                w_item["window"] = w_kind
-            _apply_muse_reset(win, w_item)
-            windows.append(w_item)
-
-    wk = snap.get("weekly")
-    if isinstance(wk, dict):
-        pct_raw = wk.get("usedPercent") if wk.get("usedPercent") is not None else wk.get("used_percent")
-        if pct_raw is None:
-            pct_raw = wk.get("utilization") if wk.get("utilization") is not None else wk.get("percent_used")
-        if pct_raw is not None:
-            wk_item: dict[str, Any] = {
-                "label": str(wk.get("name") or wk.get("label") or wk.get("title") or "7 天周限额"),
-                "window": "weekly",
-                "used_pct": min(100.0, max(0.0, round(_safe_float(pct_raw), 1))),
-            }
-            _apply_muse_reset(wk, wk_item)
-            windows.append(wk_item)
-
-    if not windows:
-        raw_wins = (
-            ud_dict.get("windows")
-            or ud_dict.get("allowances")
-            or ud_dict.get("limits")
-            or snap.get("windows")
-            or snap.get("allowances")
-            or snap.get("limits")
-            or []
-        )
-        if isinstance(raw_wins, list):
-            for w in raw_wins:
-                if isinstance(w, dict):
-                    pct = (
-                        w.get("usedPercent")
-                        if w.get("usedPercent") is not None
-                        else (
-                            w.get("used_percent")
-                            if w.get("used_percent") is not None
-                            else (w.get("utilization") if w.get("utilization") is not None else w.get("percent_used"))
-                        )
-                    )
-                    if pct is not None:
-                        w_entry: dict[str, Any] = {
-                            "label": str(w.get("label") or w.get("name") or w.get("title") or "订阅配额窗口"),
-                            "used_pct": min(100.0, max(0.0, round(_safe_float(pct), 1))),
-                        }
-                        if w.get("window"):
-                            w_entry["window"] = str(w["window"])
-                        _apply_muse_reset(w, w_entry)
-                        if "reset_at" not in w_entry and "reset_at_iso" not in w_entry:
-                            w_entry["reset_at_iso"] = ""
-                        windows.append(w_entry)
-        elif ud_dict.get("used_percent") is not None or ud_dict.get("usedPercent") is not None:
-            pct = ud_dict.get("used_percent") if ud_dict.get("used_percent") is not None else ud_dict.get("usedPercent")
-            w_entry = {
-                "label": "订阅配额窗口",
-                "used_pct": min(100.0, max(0.0, round(_safe_float(pct), 1))),
-            }
-            _apply_muse_reset(ud_dict, w_entry)
-            if "reset_at" not in w_entry and "reset_at_iso" not in w_entry:
-                w_entry["reset_at_iso"] = ""
-            windows.append(w_entry)
-
-    if windows:
-        logged_in = True
-
-    if not logged_in:
-        return {
-            "logged_in": False,
-            "plan": "",
-            "account": "",
-            "windows": [],
-            "source": "",
-            "note": "尚未登录 Meta Muse CLI",
-        }
-
-    if not plan:
-        plan = "API Key" if is_api_key else "Meta Muse"
-
-    if windows:
-        source = "本地凭据快照" if from_cached_auth else "官方 muse usage"
-        note = ""
-    elif is_api_key:
-        source = "API Key"
-        note = "API Key 模式已就绪（无订阅限额窗口）"
-    elif has_no_usage_hint:
-        source = "CLI 已授权"
-        note = "已授权就绪，当前周期尚未产生订阅消耗记录"
-    else:
-        source = "CLI 已授权"
-        note = ""
-
-    return {
-        "logged_in": True,
-        "plan": plan,
-        "account": account,
-        "windows": windows,
-        "source": source,
-        "note": note,
-    }
-
-
 def has_local_auth(home, engine):
     home = Path(home)
-    if engine in ('pi', 'openclaw'):
+    if engine == 'pi':
         from . import embedded_engines
         return embedded_engines.has_local_auth(engine, home)
     if engine == 'deepseek':
@@ -1850,8 +1644,6 @@ def has_local_auth(home, engine):
         if engine == 'workbuddy_intl':
             return str(auth.get('site') or '') == 'International'
         return str(auth.get('site') or 'China') != 'International'
-    if engine == 'muse':
-        return bool(inspect_muse_local_auth(home).get('logged_in'))
     if engine == 'droid' and all((home / '.factory' / name).is_file() for name in ('auth.v2.file', 'auth.v2.key')):
         return True
     candidates = {
@@ -1994,9 +1786,8 @@ class QuotaInspector:
     """Queries official plan & rate-limit/credits windows across all 7 built-in engines."""
 
     # 引擎配额适配器注册表：适配器方法名、账号查询是否透传 force、主刷新是否透传 force。
-    # 顺序以 ENGINE_SPECS 为准；Muse 主刷新沿用历史行为不强刷。
+    # 顺序以 ENGINE_SPECS 为准。
     _ENGINE_QUOTA_ADAPTERS: dict[str, tuple[str, bool, bool]] = {
-        'openclaw': ('_local_card', False, False),
         'pi': ('_inspect_gateway_card', True, True),
         'droid': ('_inspect_droid_quota', True, True),
         'agy': ('_inspect_agy_quota', False, False),
@@ -2006,7 +1797,6 @@ class QuotaInspector:
         'glm': ('_inspect_glm_quota', False, False),
         'workbuddy': ('_inspect_workbuddy_quota', True, True),
         'workbuddy_intl': ('_inspect_workbuddy_intl_quota', True, True),
-        'muse': ('_inspect_muse_quota', True, False),
         # DeepSeek 官方凭据无订阅窗口，状态卡只展示安装态与凭据配置态。
         'deepseek': ('_local_card', False, False),
     }
@@ -2028,7 +1818,8 @@ class QuotaInspector:
         self.wb_checkin = wb_checkin
         self.extensions = extensions
         self.remote_quota_store = ProviderRemoteQuotaStore()
-        self._remote_quota_force_lock = asyncio.Lock()
+        # 自定义渠道强刷按事件循环与 provider_id 粒度加锁，避免无关渠道互相阻塞。
+        self._remote_quota_force_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self._remote_quota_force_generations: dict[str, int] = {}
         self._agy_live_cache = {}
         self._agy_query_errors = {}
@@ -2045,11 +1836,12 @@ class QuotaInspector:
         self._engine_refresh_recent: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
         # 全局额度刷新并发信号量（每个事件循环独立持有，上限恒为 2）。
         self._quota_refresh_semaphores: dict[int, asyncio.Semaphore] = {}
+        # 多账号探测并发信号量（每个事件循环独立持有，上限恒为 8）。
+        self._account_probe_semaphores: dict[int, asyncio.Semaphore] = {}
 
         self._clients = {}
         self._pool_keepers = {}
         self._claude_status = {}
-        self._muse_signed_out = {}
 
     def _probe_exit_id(self, engine: str, account: str | None = None) -> str:
         """渠道出口优先；AGY 未绑定渠道时固定默认出口，其他引擎可复用账号出口。"""
@@ -2095,6 +1887,24 @@ class QuotaInspector:
         return client
 
     async def _quota_request(self, exit_id: str, method: str, url: str, **kwargs) -> httpx.Response:
+        factory = httpx.AsyncClient
+        if factory is httpx.AsyncClient and httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            # 单测 monkeypatch 了 httpx.AsyncClient 时退回一次性客户端，避免共享连接池跨测试污染。
+            proxy = self.exit_router.proxy_url_for(exit_id)
+
+            async def _one_shot_request() -> httpx.Response:
+                async with httpx.AsyncClient(
+                    proxy=proxy, trust_env=False,
+                    cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+                    limits=httpx.Limits(keepalive_expiry=180, max_keepalive_connections=12),
+                ) as client:
+                    return await client.request(method, url, **kwargs)
+
+            try:
+                return await _one_shot_request()
+            except (httpx.RemoteProtocolError, httpx.ReadError):
+                # 一次性客户端遇到空闲连接失效时重建客户端重试一次。
+                return await _one_shot_request()
         client = self._quota_client(exit_id)
         try:
             return await client.request(method, url, **kwargs)
@@ -2434,10 +2244,8 @@ class QuotaInspector:
             }
 
         def _clone_result(result: dict[str, Any]) -> dict[str, Any]:
-            cloned = dict(result)
-            if isinstance(cloned.get("card"), dict):
-                cloned["card"] = dict(cloned["card"])
-            return cloned
+            # 深拷贝避免多调用方并发复用单飞结果时原地修改嵌套结构互相污染。
+            return copy.deepcopy(result)
 
         existing = self._inflight_live_queries.get(key)
         if existing is not None and not existing.done():
@@ -2560,15 +2368,40 @@ class QuotaInspector:
 
     @ea.pinned
     async def inspect_engine_accounts(self, engine: str, force: bool = False, *, live_agy: bool = False) -> list[dict[str, Any]]:
-        """并发查询指定内置引擎下所有已登记账号的配额卡片与独立容量预测。"""
+        """并发查询指定引擎（含已发现外部 CLI）下所有已登记账号的配额卡片与独立容量预测。"""
         group = ea.accounts(self.db, engine)
         eng_bindings = gb.bindings(self.db).get(engine, {})
         active_id = group.get("active", ea.DEFAULT)
+        # 外部发现 CLI 暂不提供官方配额窗口，直接返回轻量多账号卡片避免索引 ENGINE_SPECS 抛错。
+        if ea.is_discovered_engine(engine):
+            display_name = engine.removeprefix("ext:")
+            return [
+                {
+                    "engine": engine,
+                    "name": display_name,
+                    "account_id": str(item["id"]),
+                    "account_label": str(item.get("name") or item["id"]),
+                    "is_active": str(item["id"]) == active_id,
+                    "gateway_binding": eng_bindings.get(str(item["id"])),
+                    "windows": [],
+                    "stale": False,
+                    "source": "external_cli",
+                }
+                for item in (group.get("items") or [])
+            ]
+
+        loop = asyncio.get_running_loop()
+        probe_semaphore = self._account_probe_semaphores.get(id(loop))
+        if probe_semaphore is None:
+            probe_semaphore = asyncio.Semaphore(8)
+            self._account_probe_semaphores[id(loop)] = probe_semaphore
 
         async def _inspect_single_account(item: dict[str, Any]) -> dict[str, Any]:
             acct_id = str(item["id"])
-            with ea.bound(self.db, engine, acct_id):
-                raw_card = await self._engine_quota_card(engine, force=force, live_agy=live_agy)
+            # 限制多账号瞬时探测并发，避免 14+ 账号同时打满代理隧道。
+            async with probe_semaphore:
+                with ea.bound(self.db, engine, acct_id):
+                    raw_card = await self._engine_quota_card(engine, force=force, live_agy=live_agy)
             card = dict(raw_card)
             card["account_id"] = acct_id
             card["account_label"] = str(item.get("name") or acct_id)
@@ -2590,7 +2423,8 @@ class QuotaInspector:
             if isinstance(result, Exception):
                 acct_id = str(item["id"])
                 binding = eng_bindings.get(acct_id)
-                result = dict(engine=engine, name=ENGINE_SPECS[engine]["name"], account_id=acct_id,
+                fallback_name = (ENGINE_SPECS.get(engine) or {}).get("name") or engine.removeprefix("ext:")
+                result = dict(engine=engine, name=fallback_name, account_id=acct_id,
                               account_label=str(item.get("name") or acct_id), is_active=acct_id == active_id,
                               gateway_binding=binding, windows=[], stale=True,
                               error="该账号配额查询失败")
@@ -2611,13 +2445,27 @@ class QuotaInspector:
         self._persist_credit_cards(engine, cards, prune=True)
         return enriched
 
+    def _remote_quota_force_provider_lock(self, provider_id: str) -> asyncio.Lock:
+        """按事件循环与 provider_id 取强刷锁，使不同渠道可以互不阻塞地并发刷新。"""
+        loop = asyncio.get_running_loop()
+        key = (id(loop), provider_id)
+        lock = self._remote_quota_force_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._remote_quota_force_locks[key] = lock
+        return lock
+
     async def _fetch_remote_provider_quota(self, provider: dict, *, force: bool) -> dict | None:
-        """查询单个渠道，并合并同一轮并发强刷，避免重复请求上游。"""
+        """查询单个渠道，并合并同一渠道的并发强刷，避免重复请求上游。"""
         if not force:
             return await self.remote_quota_store.fetch_provider(provider, self.exit_router, force=False)
         provider_id = str(provider.get('id') or '')
-        generation = self._remote_quota_force_generations.get(provider_id, 0)
-        async with self._remote_quota_force_lock:
+        snapshot = _FORCE_GENERATION_SNAPSHOT.get()
+        if snapshot is not None:
+            generation = snapshot.get(provider_id, 0)
+        else:
+            generation = self._remote_quota_force_generations.get(provider_id, 0)
+        async with self._remote_quota_force_provider_lock(provider_id):
             effective_force = self._remote_quota_force_generations.get(provider_id, 0) == generation
             result = await self.remote_quota_store.fetch_provider(
                 provider, self.exit_router, force=effective_force,
@@ -2633,27 +2481,29 @@ class QuotaInspector:
         providers = list_custom_providers(self.db, include_secret=True)
         if not force:
             return await self.remote_quota_store.fetch_all(providers, self.exit_router, force=False)
-        generations = {
-            str(provider.get('id') or ''): self._remote_quota_force_generations.get(
-                str(provider.get('id') or ''), 0,
-            )
-            for provider in providers
+        # 强刷时按 provider_id 去重并合并为单波次并发，避免串行等待与重复请求上游。
+        unique_providers: list[dict] = []
+        seen_ids: set[str] = set()
+        for provider in providers:
+            provider_id = str(provider.get('id') or '')
+            if provider_id in seen_ids:
+                continue
+            seen_ids.add(provider_id)
+            unique_providers.append(provider)
+        # 在单波次开始前记录渠道代数快照，使并发强刷可复用刚完成的结果。
+        snapshot_token = _FORCE_GENERATION_SNAPSHOT.set(dict(self._remote_quota_force_generations))
+        try:
+            results = await asyncio.gather(*(
+                self._fetch_remote_provider_quota(provider, force=True)
+                for provider in unique_providers
+            ))
+        finally:
+            _FORCE_GENERATION_SNAPSHOT.reset(snapshot_token)
+        return {
+            str(provider.get('id') or ''): result
+            for provider, result in zip(unique_providers, results)
+            if result is not None
         }
-        async with self._remote_quota_force_lock:
-            fresh, pending = [], []
-            for provider in providers:
-                provider_id = str(provider.get('id') or '')
-                target = fresh if self._remote_quota_force_generations.get(provider_id, 0) != generations[provider_id] else pending
-                target.append(provider)
-            results = {}
-            if fresh:
-                results.update(await self.remote_quota_store.fetch_all(fresh, self.exit_router, force=False))
-            if pending:
-                results.update(await self.remote_quota_store.fetch_all(pending, self.exit_router, force=True))
-                for provider in pending:
-                    provider_id = str(provider.get('id') or '')
-                    self._remote_quota_force_generations[provider_id] = generations[provider_id] + 1
-            return results
 
     @ea.pinned
     async def get_all_quotas(self, force: bool = False, *, warm_after: float | None = None,
@@ -2663,13 +2513,21 @@ class QuotaInspector:
         if auto_refresh is None:
             # 默认读取路径只读缓存，不再自动触发后台全量刷新；显式 force=True 才强刷。
             auto_refresh = bool(force)
-        cards = await snap.get(
-            initial,
-            lambda: self._refresh_quotas(bool(force)),
-            bool(force),
-            warm_after=None if force else warm_after,
-            auto_refresh=bool(auto_refresh),
-        )
+        snapshot_token = None
+        if force:
+            # 记录本轮强刷开始时的渠道代数，供并发网关卡片强刷复用刚完成的远端结果。
+            snapshot_token = _FORCE_GENERATION_SNAPSHOT.set(dict(self._remote_quota_force_generations))
+        try:
+            cards = await snap.get(
+                initial,
+                lambda: self._refresh_quotas(bool(force)),
+                bool(force),
+                warm_after=None if force else warm_after,
+                auto_refresh=bool(auto_refresh),
+            )
+        finally:
+            if snapshot_token is not None:
+                _FORCE_GENERATION_SNAPSHOT.reset(snapshot_token)
         if not isinstance(cards, list):
             cards = initial()
         # 不再在每次读取时无条件重跑 _inspect_agy_quota；仅强刷或单引擎刷新时更新。
@@ -2806,7 +2664,7 @@ class QuotaInspector:
             return dict(engine=key, name=ENGINE_SPECS[key]['name'], installed=False, logged_in=False,
                         windows=[], can_query_live=False, live_query_supported=live_supported,
                         display_mode='status', note='本机未安装')
-        if key in ('pi', 'openclaw'):
+        if key == 'pi':
             from .embedded_engines import status
             return dict(status(key, self._home(key)), installed=installed,
                         live_query_supported=live_supported)
@@ -2923,6 +2781,39 @@ class QuotaInspector:
             card['note'] = '本地凭据存在，配额响应格式异常'
         return card
 
+    @staticmethod
+    def _scan_codex_session_windows(home: Path) -> list[dict[str, Any]] | None:
+        """同步扫描 Codex 本地会话 jsonl，返回最近一条有效的额度窗口快照。"""
+        rollouts = sorted(home.glob(".codex/sessions/**/*.jsonl"))
+        for rf in reversed(rollouts[-5:]):
+            try:
+                for line in reversed(rf.read_text(encoding="utf-8", errors="replace").splitlines()):
+                    if "rate_limits" not in line:
+                        continue
+                    ev = json.loads(line)
+                    rl = (ev.get("payload") or {}).get("rate_limits") or ev.get("rate_limits")
+                    if isinstance(rl, dict):
+                        windows = []
+                        pri = rl.get("primary")
+                        if isinstance(pri, dict) and pri.get("used_percent") is not None:
+                            windows.append({
+                                "label": _window_label_from_seconds(pri.get("limit_window_seconds"), "5 小时窗口"),
+                                "used_pct": round(float(pri["used_percent"]), 1),
+                                "reset_at": int(pri.get("resets_at") or 0),
+                            })
+                        sec = rl.get("secondary")
+                        if isinstance(sec, dict) and sec.get("used_percent") is not None:
+                            windows.append({
+                                "label": _window_label_from_seconds(sec.get("limit_window_seconds"), "7 天周限额"),
+                                "used_pct": round(float(sec["used_percent"]), 1),
+                                "reset_at": int(sec.get("resets_at") or 0),
+                            })
+                        if windows:
+                            return windows
+            except Exception:
+                continue
+        return None
+
     async def _inspect_codex_quota(self, home: Path, force: bool = False) -> dict[str, Any]:
         if gb.binding(self.db, 'codex'):
             return await self._inspect_gateway_card('codex', force=force)
@@ -3020,42 +2911,18 @@ class QuotaInspector:
             except Exception as exc:
                 failure = f"配额请求异常（{type(exc).__name__}）"
 
-        rollouts = sorted(home.glob(".codex/sessions/**/*.jsonl"))
-        for rf in reversed(rollouts[-5:]):
-            try:
-                for line in reversed(rf.read_text(encoding="utf-8", errors="replace").splitlines()):
-                    if "rate_limits" not in line:
-                        continue
-                    ev = json.loads(line)
-                    rl = (ev.get("payload") or {}).get("rate_limits") or ev.get("rate_limits")
-                    if isinstance(rl, dict):
-                        windows = []
-                        pri = rl.get("primary")
-                        if isinstance(pri, dict) and pri.get("used_percent") is not None:
-                            windows.append({
-                                "label": _window_label_from_seconds(pri.get("limit_window_seconds"), "5 小时窗口"),
-                                "used_pct": round(float(pri["used_percent"]), 1),
-                                "reset_at": int(pri.get("resets_at") or 0),
-                            })
-                        sec = rl.get("secondary")
-                        if isinstance(sec, dict) and sec.get("used_percent") is not None:
-                            windows.append({
-                                "label": _window_label_from_seconds(sec.get("limit_window_seconds"), "7 天周限额"),
-                                "used_pct": round(float(sec["used_percent"]), 1),
-                                "reset_at": int(sec.get("resets_at") or 0),
-                            })
-                        if windows:
-                            base_info["windows"] = windows
-                            base_info["source"] = "最近会话快照"
-                            if failure:
-                                base_info["stale"] = True
-                                base_info["error"] = failure
-                                base_info["note"] = f"实时配额查询失败（{failure}），以下为最近会话快照"
-                            else:
-                                base_info["note"] = ""
-                            return base_info
-            except Exception:
-                continue
+        # 本地会话文件读取与解析放到后台线程，避免阻塞事件循环。
+        snapshot_windows = await asyncio.to_thread(self._scan_codex_session_windows, home)
+        if snapshot_windows:
+            base_info["windows"] = snapshot_windows
+            base_info["source"] = "最近会话快照"
+            if failure:
+                base_info["stale"] = True
+                base_info["error"] = failure
+                base_info["note"] = f"实时配额查询失败（{failure}），以下为最近会话快照"
+            else:
+                base_info["note"] = ""
+            return base_info
 
         base_info["source"] = "API Key" if api_key and not access_token else "已登录"
         if failure:
@@ -3624,6 +3491,25 @@ class QuotaInspector:
             if "https://copilot.tencent.com" not in endpoints:
                 endpoints.append("https://copilot.tencent.com")
 
+        # 亲和缓存键：站点、账号主页作用域与配置端点共同隔离，避免跨账号串用。
+        site_key = "International" if is_intl else (str(site or "") or "China")
+        affinity_key = (site_key, str(home), configured_ep)
+        cached_affinity = _WORKBUDDY_ENDPOINT_AFFINITY.get(affinity_key)
+        if cached_affinity is not None:
+            cached_base, cached_at = cached_affinity
+            now = time.monotonic()
+            if (now - cached_at < _WORKBUDDY_ENDPOINT_AFFINITY_TTL_SECONDS
+                    and cached_base in endpoints):
+                # 亲和端点仍在候选列表中且未过期时优先请求，减少回退耗时。
+                endpoints.remove(cached_base)
+                endpoints.insert(0, cached_base)
+            elif now - cached_at >= _WORKBUDDY_ENDPOINT_AFFINITY_TTL_SECONDS:
+                _WORKBUDDY_ENDPOINT_AFFINITY.pop(affinity_key, None)
+
+        def _remember_endpoint(base: str) -> None:
+            """记录最近成功拿到有效 payload 的端点及时间戳。"""
+            _WORKBUDDY_ENDPOINT_AFFINITY[affinity_key] = (base, time.monotonic())
+
         async def _fetch_checkin() -> Any:
             # 双站官方账号均附带签到卡片；下游仍保留国际站积分组与到期明细。
             if self.wb_checkin is None:
@@ -3648,13 +3534,18 @@ class QuotaInspector:
             # 国际站仅返回套餐名但限额未知时暂存为 best_partial，继续尝试后续回退端点。
             best_partial: dict[str, Any] | None = None
             probe_exit = self._probe_exit_id(eng)
-            for ep in endpoints:
+            for index, ep in enumerate(endpoints):
+                # 非末位候选使用更紧凑超时快速回退，最后一个兜底端点保留较宽裕超时。
+                if len(endpoints) > 1 and index < len(endpoints) - 1:
+                    timeout = httpx.Timeout(3.8, connect=2.0)
+                else:
+                    timeout = httpx.Timeout(5.0, connect=3.0)
                 try:
                     resp = await self._quota_request(
                         probe_exit, "POST", f"{ep}/billing/meter/{path}",
                         json={},
                         headers=headers,
-                        timeout=httpx.Timeout(5.0, connect=3.0),
+                        timeout=timeout,
                     )
                     if resp.status_code != 200:
                         fetch_errors[path] = f"HTTP {resp.status_code}"
@@ -3665,10 +3556,12 @@ class QuotaInspector:
                             # 国际站优先按积分摘要解析（TotalCredits/Packages/CreditGroups）。
                             parsed_credits = parse_workbuddy_resource_summary(payload)
                             if parsed_credits["credits_total"] is not None:
+                                _remember_endpoint(ep)
                                 return parsed_credits
                             # 无积分字段时再回退解析周期额度。
                             parsed = parse_workbuddy_international_quota(payload)
                             if parsed["quota_known"]:
+                                _remember_endpoint(ep)
                                 return parsed
                             if parsed["plan"]:
                                 # 记录部分结果，但不早停，继续尝试下一个回退端点。
@@ -3680,9 +3573,11 @@ class QuotaInspector:
                         else:
                             parsed = parse_workbuddy_resource_summary(payload)
                             if parsed["credits_total"] is not None:
+                                _remember_endpoint(ep)
                                 return parsed
                             fetch_errors[path] = "上游未返回积分明细"
                     elif isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                        _remember_endpoint(ep)
                         return payload
                     else:
                         fetch_errors[path] = "上游响应结构异常"
@@ -3800,116 +3695,4 @@ class QuotaInspector:
             base_info["note"] = f"官方积分接口暂未返回明细（{reason}）"
         else:
             base_info["note"] = "官方积分接口暂未返回明细，可点击右上角刷新重试"
-        return base_info
-
-    async def _inspect_muse_quota(self, home: Path, *, force: bool = False) -> dict[str, Any]:
-        print("MUSE_DEBUG enter", home, force, self._muse_signed_out.get(str(home)))
-        if gb.binding(self.db, "muse"):
-            # 绑定自定义渠道时统一走网关卡片，复用 provider_remote_quota 合并远端额度
-            return await self._inspect_gateway_card("muse", force=force)
-        spec = ENGINE_SPECS["muse"]
-        base_info: dict[str, Any] = {
-            "engine": "muse",
-            "name": spec["name"],
-            "display_mode": "windows",
-            "live_query_supported": True,
-            "logged_in": False,
-            "plan": "",
-            "account": "",
-            "windows": [],
-            "credits": None,
-            "source": "",
-            "tui_cmd": "muse usage",
-            "note": "尚未登录 Meta Muse CLI",
-        }
-
-        locations = ('.muse', '.config/muse', '.local/share/muse')
-        signature = tuple(_stat_signature(home / name / part) for name in locations for part in ('', 'auth.json'))
-        cached = self._muse_signed_out.get(str(home))
-        if not force and cached and cached[0] == signature and time.monotonic() < cached[1]:
-            return base_info
-        if not any(signature):
-            self._muse_signed_out[str(home)] = signature, time.monotonic() + 60
-            return base_info
-
-        auth_meta = inspect_muse_local_auth(home)
-        if auth_meta.get("auth_mode"):
-            base_info["auth_mode"] = auth_meta["auth_mode"]
-
-        env = self.exit_router.build_cli_env(
-            cli_platform.ensure_runner_env({
-                "HOME": str(home), "NO_COLOR": "1", "MUSE_NO_AUTO_UPDATE": "1",
-            }, default_home=home),
-            self._probe_exit_id("muse"),
-            pty_mode=False,
-        )
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cli_platform.prepare_subprocess_command([ENGINE_SPECS['muse']['binary'], 'usage', '--json'], env=env),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=env,
-                **cli_platform.subprocess_kwargs(),
-            )
-            out = await _probe_output(proc, 5.0)
-            raw_txt = out.decode("utf-8", errors="replace").strip()
-            if "not logged in" in raw_txt.lower() and not auth_meta.get("logged_in"):
-                self._muse_signed_out[str(home)] = signature, time.monotonic() + 60
-                return base_info
-
-            ud: Any = None
-            if raw_txt:
-                try:
-                    ud = json.loads(raw_txt)
-                except Exception:
-                    for line in reversed(raw_txt.splitlines()):
-                        s_line = line.strip()
-                        if s_line.startswith("{") and s_line.endswith("}"):
-                            try:
-                                ud = json.loads(s_line)
-                                break
-                            except Exception:
-                                continue
-
-            parsed = parse_muse_usage_payload(ud, auth_meta, raw_txt, returncode=proc.returncode)
-            print("MUSE_DEBUG parsed", proc.returncode, auth_meta, raw_txt[:80], parsed)
-            if not parsed["logged_in"]:
-                self._muse_signed_out[str(home)] = signature, time.monotonic() + 60
-                return base_info
-
-            self._muse_signed_out.pop(str(home), None)
-            base_info.update(
-                logged_in=True,
-                plan=parsed["plan"],
-                account=parsed["account"],
-                windows=parsed["windows"],
-                source=parsed["source"],
-                note=parsed["note"],
-            )
-            if parsed.get("source") == "本地凭据快照":
-                # 实时查询未产出可用数据，退回 auth.json 缓存时须明确标注 stale 与真实原因。
-                reason = (f"实时查询退出码 {proc.returncode}" if proc.returncode not in (0, None)
-                          else ("实时查询输出无法解析" if ud is None else "实时查询未返回有效数据"))
-                base_info["stale"] = True
-                base_info["error"] = reason
-                base_info["note"] = f"{reason}，以下为本地缓存凭据快照"
-            return base_info
-        except Exception as exc:
-            if auth_meta.get("logged_in"):
-                parsed = parse_muse_usage_payload(None, auth_meta, "")
-                base_info.update(
-                    logged_in=True,
-                    plan=parsed["plan"],
-                    account=parsed["account"],
-                    windows=parsed["windows"],
-                    source=parsed["source"] or "本地凭据已授权",
-                    note=parsed["note"],
-                )
-                if parsed.get("source") == "本地凭据快照":
-                    reason = f"实时查询失败（{type(exc).__name__}）"
-                    base_info["stale"] = True
-                    base_info["error"] = reason
-                    base_info["note"] = f"{reason}，以下为本地缓存凭据快照"
-                return base_info
-
         return base_info

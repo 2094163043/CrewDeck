@@ -13,7 +13,7 @@ const {setTimeout: pause} = require('node:timers/promises');
 
 const staticDir = path.resolve(__dirname, '../static');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
-const WORKSPACE = '/opt/crewdeck/workspaces/default';
+const WORKSPACE = '/data/apps/tail-ai-hub/workspaces/default';
 const THREAD_ID = 't_demo';
 const PREFS_KEY = 'tailai_ui_prefs_v1';
 const contentTypes = {

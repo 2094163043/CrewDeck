@@ -44,7 +44,7 @@ GENERIC_PROTOCOLS = ('openai', 'openai-responses', 'anthropic')
 GATEWAY_CONFIG_KEY = 'gateway_config'
 LOCAL_GATEWAYS_KEY = 'local_gateways'
 # 系统端口与面板管理端口不参与本机网关探测，防止误连数据库和内部服务。
-LOCAL_GATEWAY_DENY_PORTS = frozenset({22, 53, 18788, 18880, 18891, 18892})
+LOCAL_GATEWAY_DENY_PORTS = frozenset({22, 53, 18788, 18880, 18881, 18882, 18891, 18892})
 MAX_LOCAL_GATEWAYS = 20
 LOCAL_GATEWAY_TIMEOUT = 2.0
 _GATEWAY_ENV = {'panel_url': 'HUB_PANEL_URL', 'panel_host': 'HUB_PANEL_HOST',
@@ -448,7 +448,7 @@ SELF_HOSTED_EXIT_HOSTS = frozenset({
 
 
 def is_self_hosted_provider_url(base_url: str) -> bool:
-    """判断渠道地址是否指向本机回环或自建 example 域名。"""
+    """判断渠道地址是否指向本机回环或自建内部域名。"""
     raw = str(base_url or '').strip()
     if not raw:
         return False
@@ -1181,7 +1181,7 @@ class PanelError(ValueError):
 def _panel_cookie():
     # 会话由面板正常签发，仅接受工作台运行用户持有的私有文件。
     try:
-        fd = os.open(DATA_DIR / 'gateway-panel-session', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(DATA_DIR / 'gateway-panel-session', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
     except FileNotFoundError:
         return ''
     with os.fdopen(fd, 'rb') as stream:
@@ -1571,7 +1571,7 @@ async def import_gateway_provider(db, exit_router, body):
     protocol = body.get('protocol') or default_protocol
     if protocol not in GENERIC_PROTOCOLS:
         raise ValueError('不支持的网关协议')
-    exit_id = body.get('default_exit') or 'direct'
+    exit_id = body.get('default_exit') or 'oracle_sg'
     if not isinstance(exit_id, str):
         raise ValueError('无效的出口')
     name = str(body.get('name') or item['name'])

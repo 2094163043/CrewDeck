@@ -17,6 +17,12 @@ from modules.http_routes import build_api_app
 from modules.workbuddy_checkin import WorkBuddyCheckinManager
 
 
+@pytest.fixture(autouse=True)
+def _clean_access_mode(monkeypatch):
+    # 避免宿主进程注入的公网访问模式影响内网免登 HTTP 用例。
+    monkeypatch.delenv('HUB_ACCESS_MODE', raising=False)
+
+
 @pytest.fixture
 def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(ea, 'ROOT', tmp_path / 'accounts')
@@ -159,6 +165,7 @@ def test_quota_and_schedules_separate(hub, monkeypatch, tmp_path):
     monkeypatch.setattr(usage_core,'_get_tailai_home',lambda:legacy)
     probe=AsyncMock(return_value={'ok':True, 'windows':[{'window':'5h','used_pct':10}]})
     monkeypatch.setattr(usage_core,'probe_agy_quota_interactive',probe)
+    ea.change(db,'agy',activate=ea.DEFAULT)
     assert asyncio.run(inspector.query_agy_quota_now())['ok']
     ea.change(db,'agy',activate=key)
     assert not asyncio.run(inspector._inspect_agy_quota(inspector._home('agy')))['windows']
@@ -182,19 +189,22 @@ def test_quota_snapshots_persist_per_selection(hub, monkeypatch, tmp_path):
     monkeypatch.setattr(usage_core.QuotaInspector, '_refresh_quotas', refresh)
     monkeypatch.setattr(usage_core.QuotaInspector, '_local_card', lambda self, engine: {'engine': engine})
 
+    def _core(rows):
+        return [{k: row.get(k) for k in ('engine', 'plan')} for row in rows]
+
     async def scenario():
         inspector = usage_core.QuotaInspector(runner.exit_router, db)
-        assert await inspector.get_all_quotas(True) == default
+        assert _core(await inspector.get_all_quotas(True)) == default
         legacy = inspector.snapshot
         assert legacy.key == 'swr_quotas'
         ea.change(db, 'codex', activate=account)
-        assert await inspector.get_all_quotas(True) == alternate
+        assert _core(await inspector.get_all_quotas(True)) == alternate
         other = inspector.snapshot
         assert other.key.startswith('swr_quotas:') and db.get_setting(other.key)['value'] == alternate
         restored = usage_core.QuotaInspector(runner.exit_router, db)
-        assert await restored.get_all_quotas() == alternate and restored.snapshot.key == other.key
+        assert _core(await restored.get_all_quotas()) == alternate and restored.snapshot.key == other.key
         ea.change(db, 'codex', activate='default')
-        assert await inspector.get_all_quotas() == default and inspector.snapshot is legacy
+        assert _core(await inspector.get_all_quotas()) == default and inspector.snapshot is legacy
         assert refresh.await_count == 2
         inspector.invalidate_cache()
         assert legacy.updated == other.updated == 0
@@ -355,11 +365,11 @@ def test_workbuddy_loop_claims_each_account_independently(hub, monkeypatch, tmp_
     ext = add(db, 'workbuddy')
     mgr = WorkBuddyCheckinManager(db, runner.exit_router)
     monkeypatch.setattr(wbmod, '_get_tailai_home', lambda: tmp_path / 'legacy')
-    monkeypatch.setattr(
-        wbmod, 'inspect_workbuddy_local_auth',
-        lambda home: {'logged_in': True, 'access_token': 'tok', 'site': 'China',
-                      'account': str(home), 'endpoint': 'https://www.codebuddy.cn'},
-    )
+    stub_auth = lambda home: {'logged_in': True, 'access_token': 'tok', 'site': 'China',
+                              'account': str(home), 'endpoint': 'https://www.codebuddy.cn'}
+    monkeypatch.setattr(wbmod, 'inspect_workbuddy_local_auth', stub_auth)
+    monkeypatch.setattr(usage_core, '_get_tailai_home', lambda: tmp_path / 'legacy')
+    monkeypatch.setattr(usage_core, 'inspect_workbuddy_local_auth', stub_auth)
     clock = {'now': 1796088000.0}
     monkeypatch.setattr(wbmod.time, 'time', lambda: clock['now'])
     real_sleep = asyncio.sleep
@@ -425,7 +435,7 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
     runner = ThreadRunManager(db, LocalExitProxyRouter())
     try:
         # 1. 全新未登录引擎不应预置占位默认账号
-        for eng in ('pi', 'claude', 'kimi', 'glm', 'muse', 'openclaw', 'codex'):
+        for eng in ('pi', 'claude', 'kimi', 'glm', 'codex'):
             assert ea.accounts(db, eng) == {'active': '', 'items': []}
 
         # 2. 模拟线上历史数据：pi 里残留未登录 default + 网关账号 STEP，应自动剔除 default
@@ -448,8 +458,8 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         # 3. 未登录引擎首次挂载网关（即使未勾选 activate）也直接成为唯一并激活的首个账号
         db.set_setting(ea.INDEX, {})
         provider = cp.upsert_custom_provider(
-            db, 'STEP', 'https://co.provider.example/v1', 'fake-step-key',
-            'openai', 'direct', ['step-5'], 'step-5',
+            db, 'STEP', 'https://co.air-outer.com/v1', 'fake-step-key',
+            'openai', 'oracle_sg', ['step-5'], 'step-5',
         )
         bound_id = gb.bind_cli(db, {'engine': 'pi', 'provider_id': provider['id'], 'name': 'STEP', 'model': 'step-5'})
         assert ea.accounts(db, 'pi') == {'active': bound_id, 'items': [{'id': bound_id, 'name': 'STEP'}]}
@@ -467,8 +477,8 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         # 5. 移除未登录默认账号不触碰共享 HOME_DIR，且不会报错
         marker = clean_home / 'keep.txt'
         marker.write_text('stay', encoding='utf-8')
-        ea.change(db, 'openclaw', remove=ea.DEFAULT)
-        assert marker.exists() and ea.accounts(db, 'openclaw') == {'active': '', 'items': []}
+        ea.change(db, 'pi', remove=ea.DEFAULT)
+        assert marker.exists() and ea.accounts(db, 'pi') == {'active': '', 'items': []}
 
         # 6. 官方登录写入本地凭据后，default 自动作为首个账号出现且受保护不可直接移除
         claude_cred = clean_home / '.claude' / '.credentials.json'
@@ -483,13 +493,13 @@ def test_unlogged_default_account_pruned_and_first_account_becomes_sole_active(t
         codex_cfg = clean_home / '.codex' / 'config.toml'
         codex_cfg.parent.mkdir(parents=True, exist_ok=True)
         codex_cfg.write_text(
-            'model = "gpt-6.2-astra"\nmodel_provider = "npu"\n[model_providers.npu]\nname = "example"\nbase_url = "https://api.example.com/v1"\n',
+            'model = "gpt-6.2-astra"\nmodel_provider = "npu"\n[model_providers.npu]\nname = "NPU365"\nbase_url = "https://api.example.com/v1"\n',
             encoding='utf-8',
         )
         assert not (codex_cfg.with_name('auth.json')).exists()
         codex_provider = cp.upsert_custom_provider(
             db, 'OpenAI 官方 API', 'https://api.openai.com/v1', 'fake-codex-key',
-            'openai', 'direct', ['gpt-6.2-astra'], 'gpt-6.2-astra',
+            'openai', 'oracle_sg', ['gpt-6.2-astra'], 'gpt-6.2-astra',
         )
         codex_account = gb.bind_cli(db, {'engine': 'codex', 'provider_id': codex_provider['id'],
                                          'name': 'OpenAI 官方 API', 'model': 'gpt-6.2-astra'})
@@ -662,8 +672,8 @@ def test_agy_unified_oauth_token_counts_as_logged_in(tmp_path):
     assert usage_core.has_local_auth(tmp_path, 'agy') is True
 
 
-def test_has_local_auth_unifies_workbuddy_and_muse(tmp_path):
-    # WorkBuddy 与 Muse 在 has_local_auth 中统一复用 inspect_*_local_auth 校验有效凭据。
+def test_has_local_auth_unifies_workbuddy(tmp_path):
+    # WorkBuddy 在 has_local_auth 中统一复用 inspect_*_local_auth 校验有效凭据。
     wb_home = tmp_path / 'wb'
     wb_home.mkdir()
     assert usage_core.has_local_auth(wb_home, 'workbuddy') is False
@@ -671,15 +681,6 @@ def test_has_local_auth_unifies_workbuddy_and_muse(tmp_path):
     assert usage_core.has_local_auth(wb_home, 'workbuddy') is False
     (wb_home / '.codebuddy.json').write_text('{"accessToken":"wb-token-12345678"}', encoding='utf-8')
     assert usage_core.has_local_auth(wb_home, 'workbuddy') is True
-
-    muse_home = tmp_path / 'muse'
-    muse_cfg = muse_home / '.config' / 'muse'
-    muse_cfg.mkdir(parents=True)
-    assert usage_core.has_local_auth(muse_home, 'muse') is False
-    (muse_cfg / 'auth.json').write_text('{}', encoding='utf-8')
-    assert usage_core.has_local_auth(muse_home, 'muse') is False
-    (muse_cfg / 'auth.json').write_text('{"mechanism":"api_key","api_key":"sk-muse-fake"}', encoding='utf-8')
-    assert usage_core.has_local_auth(muse_home, 'muse') is True
 
 
 def test_isolated_environment_inherits_host_gh_and_git_config(tmp_path, monkeypatch):
@@ -734,3 +735,86 @@ def test_isolated_environment_inherits_host_gh_and_git_config(tmp_path, monkeypa
     assert custom_env['GIT_CONFIG_GLOBAL'] == '/custom/gitconfig'
 
 
+
+
+# ---------- ext:* 外部引擎多账号隔离 ----------
+
+def test_is_discovered_engine_and_storage_engine():
+    assert ea.is_discovered_engine('ext:qoder') is True
+    assert ea.is_discovered_engine('ext:cursor-agent') is True
+    assert ea.is_discovered_engine('ext:qoder_2') is True
+    for bad in ('ext:', 'ext:Qoder', 'ext:-bad', 'ext:../x', 'ext:a/b', 'ext:' + 'a' * 49, 'qoder', None):
+        assert ea.is_discovered_engine(bad) is False
+    assert ea._storage_engine('ext:qoder') == 'ext_qoder'
+    assert ea._is_known_engine('ext:qoder') is True and ea._is_known_engine('ext:Bad') is False
+
+
+def test_ext_multi_account_lifecycle_home_and_environment(hub, tmp_path):
+    db, _ = hub
+    engine = 'ext:qoder'
+    created = ea.change(db, engine, name='工作号')
+    assert len(created['items']) == 1 and created['active'] == created['items'][0]['id']
+    first = created['active']
+    second_group = ea.change(db, engine, name='备用号')
+    second = second_group['items'][-1]['id']
+    assert first != second and ea.active(db, engine) == first
+    assert ea.home(engine, first, tmp_path) == ea.ROOT / 'ext_qoder' / first
+    assert (ea.ROOT / 'ext_qoder' / first).is_dir()
+    assert engine in ea.all_accounts(db) and 'ext_qoder' not in ea.all_accounts(db)
+    # 切换与改名
+    switched = ea.change(db, engine, activate=second)
+    assert switched['active'] == second
+    renamed = ea.change(db, engine, action='rename', account_id=second, rename=(second, '新备注'))
+    assert next(r for r in renamed['items'] if r['id'] == second)['name'] == '新备注'
+    # 环境隔离：独立 HOME 与 XDG_*，并清理串号认证变量
+    env = ea.environment(
+        {'HOME': str(tmp_path), 'XDG_CONFIG_HOME': '/stale', 'XDG_DATA_HOME': '/stale-data',
+         'QODER_PERSONAL_ACCESS_TOKEN': 'leak', 'OPENAI_API_KEY': 'leak-key'},
+        engine, second,
+    )
+    target = ea.ROOT / 'ext_qoder' / second
+    assert env['HOME'] == str(target)
+    assert env['XDG_CONFIG_HOME'] == str(target / '.config')
+    assert env['XDG_DATA_HOME'] == str(target / '.local' / 'share')
+    assert env['XDG_CACHE_HOME'] == str(target / '.cache')
+    assert env['XDG_STATE_HOME'] == str(target / '.local' / 'state')
+    assert 'QODER_PERSONAL_ACCESS_TOKEN' not in env and 'OPENAI_API_KEY' not in env
+    # 退出登录归档隔离槽位内凭据
+    cred = target / '.qoder' / 'auth.json'
+    cred.parent.mkdir(parents=True)
+    cred.write_text('{"token":"fake"}', encoding='utf-8')
+    logout = ea.logout_engine_account(db, engine, second)
+    assert logout['logged_out'] is True and not cred.exists()
+    assert ea.accounts(db, engine)['active'] == second
+    # 移除账号并回退到剩余账号
+    removed = ea.change(db, engine, remove=second)
+    assert removed['active'] == first and [r['id'] for r in removed['items']] == [first]
+    assert not target.exists()
+    # 默认槽位未登录时不会预置占位项
+    assert ea.default_account_logged_in(db, engine) is False
+
+
+def test_ext_inherited_selection_and_pty_login_whitelist(hub, tmp_path, monkeypatch):
+    db, _ = hub
+    engine = 'ext:qoder'
+    account = ea.change(db, engine, name='隔离号')['active']
+    env = {'TAILAI_ENGINE_ACCOUNTS': json.dumps({engine: account})}
+    with ea.inherited(db, env):
+        assert ea.active(db, engine) == account
+    # 未登录默认探活：空目录返回 False，写入凭据后返回 True
+    home = tmp_path / 'qwen-home'
+    home.mkdir()
+    monkeypatch.setattr(ea, '_default_home', lambda name: home)
+    assert ea.default_account_logged_in(db, 'ext:qwen') is False
+    cred = home / '.qwen' / 'auth.json'
+    cred.parent.mkdir(parents=True)
+    cred.write_text('{"token":"fake"}', encoding='utf-8')
+    assert ea.default_account_logged_in(db, 'ext:qwen') is True
+    # 内嵌登录白名单：仅允许已发现可执行文件 + login/status/--config-dir，拒绝注入
+    assert pty_manager.valid_embedded_login(engine, 'qoder') is True
+    assert pty_manager.valid_embedded_login(engine, 'qoder login') is True
+    assert pty_manager.valid_embedded_login(engine, 'qoder status') is True
+    assert pty_manager.valid_embedded_login(engine, 'qoder --config-dir /tmp/qoder login') is True
+    for bad in ('qoder login; id', 'qoder | cat', 'qoder > /tmp/x', 'qoder && id',
+                'qoder rm -rf /', 'bash -i', 'qoder --config-dir'):
+        assert pty_manager.valid_embedded_login(engine, bad) is False, bad

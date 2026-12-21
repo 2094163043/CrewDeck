@@ -19,12 +19,12 @@ const views = [
   {label:'ipad-portrait',width:820,height:1180,theme:'light',touch:true},
   {label:'mobile-narrow',width:390,height:844,theme:'light',touch:true},
 ];
-function thread(id, running=false) { return {id,title:id==='t_lag'?'历史验收会话':'新发送验收',workspace_dir:'/opt/crewdeck/workspaces/default',pinned:0,running,compacting:false,queued_count:0,unread_done:0,last_status:running?'running':'done',last_started_at:1796810000,last_done_at:running?null:1796809000,created_at:1796808000,updated_at:1796810000,active_turn_id:running?4:null,preferred_engine:'agy',preferred_model:'gemini-4-carbon-high',preferred_effort:'medium',preferred_exit:'auto',permission_mode:'plan'}; }
+function thread(id, running=false) { return {id,title:id==='t_lag'?'历史验收会话':'新发送验收',workspace_dir:'/data/apps/tail-ai-hub/workspaces/default',pinned:0,running,compacting:false,queued_count:0,unread_done:0,last_status:running?'running':'done',last_started_at:1796810000,last_done_at:running?null:1796809000,created_at:1796808000,updated_at:1796810000,active_turn_id:running?4:null,preferred_engine:'agy',preferred_model:'gemini-4-carbon-high',preferred_effort:'medium',preferred_exit:'auto',permission_mode:'plan'}; }
 function fixture() {
   const hits = {};
   let threads = [thread('t_lag')];
   const hit = k => hits[k]=(hits[k]||0)+1;
-  const bootstrap = {threads,workspaces:[{path:'/opt/crewdeck/workspaces/default',name:'default'}],engines:[{id:'agy',name:'AGY',logged_in:true,models:['gemini-4-carbon-high'],default_model:'gemini-4-carbon-high'}],exits:[],context_windows:{},engine_accounts:{},gateway_bindings:{},thread_history_enabled:false,slash_capabilities:{},pc_status:{hosts:[],sessions:[],session_count:0,sessions_deferred:false},ui_prefs:{},custom_providers:[],native_orchestrator:{},model_pricing:{}};
+  const bootstrap = {threads,workspaces:[{path:'/data/apps/tail-ai-hub/workspaces/default',name:'default'}],engines:[{id:'agy',name:'AGY',logged_in:true,models:['gemini-4-carbon-high'],default_model:'gemini-4-carbon-high'}],exits:[],context_windows:{},engine_accounts:{},gateway_bindings:{},thread_history_enabled:false,slash_capabilities:{},pc_status:{hosts:[],sessions:[],session_count:0,sessions_deferred:false},ui_prefs:{},custom_providers:[],native_orchestrator:{},model_pricing:{}};
   const server = http.createServer(async (req,res) => {
     const u = new URL(req.url,'http://127.0.0.1');
     const p = u.pathname;

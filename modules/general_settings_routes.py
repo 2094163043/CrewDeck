@@ -515,14 +515,14 @@ def register_general_settings_routes(
                     raise ValueError('API Key 不能包含控制字符')
                 if not isinstance(remote_quota, dict):
                     raise ValueError('请填写远端额度配置')
-                default_exit = str(body.get('default_exit') or 'direct').strip()
+                default_exit = str(body.get('default_exit') or 'oracle_sg').strip()
                 provider = dict(
                     id='draft_remote_quota',
                     name='草稿渠道',
                     protocol='openai',
                     base_url=base_url,
                     api_key=api_key,
-                    default_exit=default_exit or 'direct',
+                    default_exit=default_exit or 'oracle_sg',
                     remote_quota=remote_quota,
                     has_key=True,
                 )

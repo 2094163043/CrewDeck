@@ -283,7 +283,7 @@ async def test_two_turns_same_thread_reuse_pid_and_stream_chunks(tmp_path):
         assert '第一段' in snapshots and '第一段第二段' in snapshots
         assert snapshots.index('第一段') < snapshots.index('第一段第二段') < snapshots.index('第一段第二段第三段')
 
-        env2 = dict(env, TAILAI_TURN_TOKEN='tok-wb-2')  # privacy-audit: ignore
+        env2 = dict(env, TAILAI_TURN_TOKEN='tok-wb-2')
         acc2 = StreamTurnAccumulator('workbuddy')
         _, rc2, err2 = await workbuddy_acp_server.run_workbuddy_acp_server(
             binary=str(binary), env=env2, preexec=None, workspace=str(workspace),
@@ -448,7 +448,7 @@ def test_pool_key_hashes_all_required_fields_without_plaintext(tmp_path):
         dict(env, ANTHROPIC_BASE_URL='https://anthropic-other.example'), **kwargs) != key
     assert workbuddy_acp_server._pool_key(
         str(binary), str(workspace), 'auto', 'account-secret',
-        dict(env, ANTHROPIC_AUTH_TOKEN='sk-anthropic-other'), **kwargs) != key  # privacy-audit: ignore
+        dict(env, ANTHROPIC_AUTH_TOKEN='sk-anthropic-other'), **kwargs) != key
     assert workbuddy_acp_server._pool_key(
         str(binary), str(workspace), 'auto', 'account-secret',
         dict(env, HTTPS_PROXY='http://route_user:other-secret@127.0.0.1:18891'), **kwargs) != key
@@ -651,7 +651,7 @@ async def test_handshake_failure_falls_back_to_one_shot_and_keeps_permission_map
         acc, rc, err = await manager._execute_cli_once(
             thread_id=thread['id'], assistant_msg_id=None, engine='workbuddy',
             prompt_to_send='检查一下', workspace_dir=str(ws), model='', effort='',
-            permission_mode=permission_mode, effective_exit='direct',
+            permission_mode=permission_mode, effective_exit='oracle_sg',
             resume_session_id=None, exit_ip='', progress=lambda: None)
         assert (rc, err) == (0, ''), (permission_mode, rc, err)
         # 每次先尝试 ACP 握手，失败后回退到一次性 codebuddy CLI。
@@ -704,7 +704,7 @@ async def test_handshake_failure_falls_back_to_one_shot_and_keeps_permission_map
     acc, rc, err = await manager._execute_cli_once(
         thread_id=thread['id'], assistant_msg_id=None, engine='workbuddy',
         prompt_to_send='/compact', workspace_dir=str(ws), model='', effort='',
-        permission_mode='plan', effective_exit='direct',
+        permission_mode='plan', effective_exit='oracle_sg',
         resume_session_id=None, exit_ip='', progress=lambda: None, native_slash=True)
     assert (rc, err) == (0, ''), (rc, err)
     assert len(spawned) == before + 1

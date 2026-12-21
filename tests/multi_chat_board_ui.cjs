@@ -339,6 +339,11 @@ function bootstrap(options = {}) {
   if (options.extractInlineThink) sandbox.extractInlineThink = options.extractInlineThink;
   if (options.streamProjection) sandbox.TailAIStreamProjection = options.streamProjection;
   if (options.streamParts) sandbox.streamParts = options.streamParts;
+  if (options.trimStreamTail) sandbox.trimStreamTail = options.trimStreamTail;
+  if (options.cleanSessionTitle) sandbox.cleanSessionTitle = options.cleanSessionTitle;
+  if (options.TailAIPreviewBridge) sandbox.TailAIPreviewBridge = options.TailAIPreviewBridge;
+  if (options.copyTextSafe) sandbox.copyTextSafe = options.copyTextSafe;
+  if (options.open) sandbox.open = options.open;
   sandbox.IconButtonFeedback = options.iconButtonFeedback || {
     setBusy(btn, opts = {}) {
       iconFeedbackCalls.push({ action: 'setBusy', btn, options: opts });
@@ -1324,6 +1329,252 @@ async function main() {
     await TICK();
     eq(failed.iconFeedbackCalls[1] && failed.iconFeedbackCalls[1].action, 'setError', '刷新失败委托 setError');
     ok(failed.toasts.some((text) => text.includes('boom')), '刷新失败仍保留错误提示');
+  }
+
+  // 31. 流式正文/思考尾部接入 trimStreamTail，终态整篇渲染不经过
+  {
+    const trimCalls = [], rendered = [];
+    const messages = [{
+      id: 'a1', role: 'assistant', status: 'streaming',
+      content: '说明 [文档](file:///tmp/a', thinking: '先分析\n- '
+    }];
+    const { MB, cardOf } = bootstrap({
+      trimStreamTail: (text) => {
+        trimCalls.push(text);
+        return String(text)
+          .replace(/(!?)\[([^[\]\n]*)\]\([^)\n]*$/, (_, bang, label) => (bang ? '' : label))
+          .replace(/\n?[ \t]*(?:(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$))*[-*+=_#>~\x60|: \t]*$/, '');
+      },
+      messagesFor: () => messages,
+      renderMarkdown: (text) => { rendered.push(String(text)); return '<p class="md">' + String(text) + '</p>'; }
+    });
+    MB.open();
+    await TICK();
+
+    ok(trimCalls.includes('说明 [文档](file:///tmp/a'), '流式正文尾段先交给 trimStreamTail');
+    ok(trimCalls.includes('先分析\n- '), '流式思考尾段先交给 trimStreamTail');
+    ok(rendered.some((text) => text.includes('说明 文档')), '半截链接清洗后再交给 renderMarkdown');
+    ok(!rendered.some((text) => text.includes('file:///tmp/a')), '流式渲染结果不保留半截文件地址');
+    ok(rendered.some((text) => text.includes('先分析')) && !rendered.some((text) => /-\s*$/.test(text)), '孤立列表标记清洗后再渲染');
+
+    const trimCountBeforeDone = trimCalls.length;
+    messages[0].status = 'done';
+    messages[0].content = '终态 [文档](file:///tmp/a';
+    cardOf('t1').querySelector('.mcb-refresh').click();
+    await TICK();
+    eq(trimCalls.length, trimCountBeforeDone, '终态不经过 trimStreamTail');
+    ok(rendered.includes('终态 [文档](file:///tmp/a'), '终态正文按原样完整渲染');
+
+    const streamBodies = [];
+    const streamTrimCalls = [];
+    const streamed = bootstrap({
+      trimStreamTail: (text) => {
+        streamTrimCalls.push(text);
+        return String(text).replace(/(!?)\[([^[\]\n]*)\]\([^)\n]*$/, (_, bang, label) => (bang ? '' : label));
+      },
+      streamParts: (body, key, previous) => {
+        streamBodies.push(body);
+        return { end: body.length, stable: '<p class="md">' + body + '</p>', added: '', tail: '', codeIndex: 0, imgIndex: 0, seenImages: new Map() };
+      },
+      messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'streaming', content: '正文 [文件](file:///tmp/x' }]
+    });
+    streamed.MB.open();
+    await TICK();
+    ok(streamTrimCalls.includes('正文 [文件](file:///tmp/x'), 'streamParts 路径同样先经 trimStreamTail');
+    ok(streamBodies.some((body) => body.includes('正文 文件') && !body.includes('file:///tmp/x')), 'streamParts 收到清洗后的流式正文');
+  }
+
+  // 32. 看板卡片、快捷下拉与搜索结果标题统一接入 cleanSessionTitle
+  {
+    const cleanCalls = [];
+    const cleanStub = (title, fallback = '未命名会话', options = null) => {
+      cleanCalls.push({ title, fallback, options });
+      const raw = String(title ?? '').replace(/^(?:\s*@\[Quote\])+\s*/i, '').trim();
+      if (!raw) return fallback;
+      if (options && options.titleSource === 'manual') return raw;
+      if (/^(?:CrewDeck|TailAI)(?:\s+Hub)?$/i.test(raw)) return raw;
+      return raw.replace(/^(?:CrewDeck|TailAI)(?:\s+Hub)?[\s:：-]+/i, '').trim() || raw;
+    };
+    const threads = [
+      { id: 't1', title: 'CrewDeck Hub 修复登录', engine: 'claude', title_source: 'auto' },
+      { id: 't2', title: 'TailAI Hub：整理文档', engine: 'gpt', title_source: 'auto' },
+      { id: 't3', title: 'CrewDeck Hub', engine: 'gemini', title_source: 'auto' },
+      { id: 't4', title: 'CrewDeck 手动标题', engine: 'claude', title_source: 'manual' },
+      { id: 't5', title: '@[Quote]', engine: 'claude', title_source: 'auto' }
+    ];
+    const { MB, cardOf, boardEl, ghostSlots } = bootstrap({ threads, cleanSessionTitle: cleanStub });
+    MB.open();
+    await TICK();
+
+    const titleEl = cardOf('t1').querySelector('.mcb-title');
+    eq(titleEl.textContent, '修复登录', '卡片标题剥离 CrewDeck 冗余前缀');
+    eq(titleEl.title, '修复登录', '卡片标题 title 属性同步清洗');
+    ok(cleanCalls.some((call) => call.title === 'CrewDeck Hub 修复登录' && call.options && call.options.titleSource === 'auto'),
+      'cleanSessionTitle 收到原始标题与 title_source');
+    ok(cleanCalls.length > 0 && cleanCalls.every((call) => typeof call.fallback === 'string' && call.fallback === '未命名会话'),
+      'cleanSessionTitle 第二参为字符串兜底文案而非 thread 对象');
+    ok(cleanCalls.every((call) => call.options && typeof call.options === 'object' && 'titleSource' in call.options),
+      'cleanSessionTitle 第三参为含 titleSource 的选项对象');
+    const quoteBoard = bootstrap({ threads, cleanSessionTitle: cleanStub });
+    quoteBoard.MB.open();
+    quoteBoard.MB.addThread('t5');
+    await TICK();
+    const quoteTitleEl = quoteBoard.cardOf('t5').querySelector('.mcb-title');
+    eq(quoteTitleEl.textContent, '未命名会话', '纯 @[Quote] 标题回退到未命名会话');
+    ok(!quoteTitleEl.textContent.includes('[object Object]'), '标题清洗兜底不出现 [object Object]');
+
+    const ghostHtml = ghostSlots()[0].innerHTML;
+    ok(ghostHtml.includes('整理文档'), '快捷下拉选项标题清洗');
+    ok(ghostHtml.includes('CrewDeck Hub'), '纯品牌标题完整保留');
+    ok(!ghostHtml.includes('TailAI Hub：整理文档'), '快捷下拉不展示冗余前缀原文');
+
+    boardEl().querySelector('#mcbAddBtn').click();
+    const searchHtml = boardEl().querySelector('#mcbSearchList').innerHTML;
+    ok(searchHtml.includes('整理文档') && searchHtml.includes('CrewDeck Hub') && searchHtml.includes('CrewDeck 手动标题'),
+      '搜索结果标题统一清洗并保留纯品牌名与手动标题');
+    ok(!searchHtml.includes('TailAI Hub：整理文档'), '搜索结果不展示冗余前缀原文');
+
+    const mobile = bootstrap({ width: 390, threads, cleanSessionTitle: cleanStub });
+    mobile.MB.addThread('t1');
+    mobile.MB.addThread('t2');
+    mobile.MB.open();
+    await TICK();
+    const tabsHtml = mobile.boardEl().querySelector('#mcbTabs').innerHTML;
+    ok(tabsHtml.includes('修复登录') && tabsHtml.includes('整理文档'), '手机标签条标题同样经过清洗');
+    ok(!tabsHtml.includes('CrewDeck Hub 修复登录') && !tabsHtml.includes('TailAI Hub：整理文档'), '标签条不展示冗余前缀原文');
+  }
+
+  // 33. 看板文件胶囊单击直达预览、修饰键/中键新标签页与失败降级复制
+  {
+    const previewCalls = [], newTabCalls = [], copyCalls = [], opened = [], toasts = [];
+    let previewResult = { ok: true };
+    const { MB, cardOf, toasts: boardToasts } = bootstrap({
+      threads: [{ id: 't1', title: '会话一', engine: 'claude', workspace_dir: '/ws/t1' }],
+      messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'done', content: '查看文件' }],
+      TailAIPreviewBridge: {
+        async openPreviewByPath(path, workspaceDir) {
+          previewCalls.push({ path, workspaceDir });
+          if (path.includes('throw')) throw new Error('bridge boom');
+          return previewResult;
+        },
+        openPreviewInNewTab(path, workspaceDir) { newTabCalls.push({ path, workspaceDir }); }
+      },
+      copyTextSafe: async (text) => { copyCalls.push(text); return true; },
+      open: (...args) => { opened.push(args); }
+    });
+    MB.open();
+    await TICK();
+    const body = cardOf('t1').querySelector('.mcb-body');
+    const makeChip = (dataset = {}, classes = []) => ({
+      dataset,
+      classList: { contains: (name) => classes.includes(name) },
+      closest(selector) { return selector.includes('.md-file-chip') || selector.includes('.file-badge') ? this : null; }
+    });
+    const fire = (target, props = {}) => {
+      const ev = Object.assign({
+        type: 'click', target, button: 0,
+        ctrlKey: false, metaKey: false, shiftKey: false, altKey: false,
+        defaultPrevented: false, propagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; }
+      }, props);
+      body.dispatchEvent(ev);
+      return ev;
+    };
+
+    let ev = fire(makeChip({ copyPath: 'src/a.js:12' }));
+    await TICK();
+    eq(previewCalls[0], { path: 'src/a.js:12', workspaceDir: '/ws/t1' }, '普通左键直达预览并传面板 workspace_dir 与路径行号');
+    ok(ev.defaultPrevented, '文件胶囊点击被看板消息容器委托拦截');
+    ok(ev.propagationStopped, '普通左键预览后阻断冒泡，避免主对话全局委托重复处理');
+    eq(copyCalls.length, 0, '预览成功不触发复制降级');
+    eq(boardToasts.length, 0, '预览成功不弹提示');
+
+    previewResult = { ok: false, reason: '文件不存在' };
+    ev = fire(makeChip({ copyPath: 'src/missing.js' }));
+    await TICK();
+    eq(copyCalls[0], 'src/missing.js', '预览失败降级复制路径');
+    ok(boardToasts.some((text) => text.includes('文件不存在') && text.includes('已复制路径')), '预览失败弹出带原因的复制提示');
+    ok(ev.propagationStopped, '预览失败降级分支同样阻断冒泡');
+
+    previewResult = { ok: true };
+    newTabCalls.length = 0;
+    ev = fire(makeChip({ copyPath: 'src/b.js:3' }), { ctrlKey: true });
+    await TICK();
+    eq(newTabCalls[0], { path: 'src/b.js:3', workspaceDir: '/ws/t1' }, 'Ctrl+点击在新标签页打开预览');
+    ok(ev.defaultPrevented, 'Ctrl+点击被拦截避免默认跳转');
+    ok(ev.propagationStopped, 'Ctrl+点击阻断冒泡避免新标签页双开');
+
+    newTabCalls.length = 0;
+    ev = fire(makeChip({ copyPath: 'src/c.js' }), { metaKey: true });
+    await TICK();
+    eq(newTabCalls[0], { path: 'src/c.js', workspaceDir: '/ws/t1' }, 'Cmd+点击在新标签页打开预览');
+    ok(ev.propagationStopped, 'Cmd+点击阻断冒泡');
+
+    newTabCalls.length = 0;
+    ev = fire(makeChip({ copyPath: 'src/d.js' }), { type: 'auxclick', button: 1 });
+    await TICK();
+    eq(newTabCalls[0], { path: 'src/d.js', workspaceDir: '/ws/t1' }, '中键 auxclick 在新标签页打开预览');
+    ok(ev.propagationStopped, '中键 auxclick 阻断冒泡');
+
+    const previewCountBeforeCopy = previewCalls.length;
+    copyCalls.length = 0;
+    boardToasts.length = 0;
+    ev = fire(makeChip({ copyPath: 'src/e.js' }), { shiftKey: true });
+    await TICK();
+    eq(copyCalls[0], 'src/e.js', 'Shift+点击直接复制文件路径');
+    eq(boardToasts[0], '已复制文件路径', 'Shift+点击提示已复制文件路径');
+    eq(previewCalls.length, previewCountBeforeCopy, 'Shift+点击不触发预览');
+    ok(ev.propagationStopped, 'Shift+点击复制分支阻断冒泡避免重复复制');
+
+    copyCalls.length = 0;
+    boardToasts.length = 0;
+    ev = fire(makeChip({ copyPath: 'src/dir', fileKind: 'dir' }, ['is-dir']));
+    await TICK();
+    eq(copyCalls[0], 'src/dir', '目录胶囊直接复制路径');
+    eq(boardToasts[0], '已复制目录路径', '目录胶囊提示已复制目录路径');
+    eq(previewCalls.length, previewCountBeforeCopy, '目录胶囊不进入预览');
+    ok(ev.propagationStopped, '目录胶囊复制分支阻断冒泡');
+
+    copyCalls.length = 0;
+    boardToasts.length = 0;
+    ev = fire(makeChip({ copyPath: 'src/throw.js' }));
+    await TICK();
+    eq(copyCalls[0], 'src/throw.js', '预览桥异常时降级复制路径');
+    ok(boardToasts.some((text) => text.includes('无法预览') && text.includes('已复制文件路径')), '预览桥异常时提示无法预览并已复制');
+    ok(ev.propagationStopped, '预览桥异常降级分支同样阻断冒泡');
+
+    // 无预览桥时 Ctrl/Cmd+点击仍直开 /file-preview?raw=...；普通点击降级复制路径。
+    const fallbackOpened = [], fallbackCopies = [], fallbackToasts = [];
+    const fallback = bootstrap({
+      threads: [{ id: 't1', title: '会话一', engine: 'claude', workspace_dir: '/ws/t1' }],
+      messagesFor: () => [{ id: 'a1', role: 'assistant', status: 'done', content: '查看文件' }],
+      copyTextSafe: async (text) => { fallbackCopies.push(text); return true; },
+      open: (...args) => { fallbackOpened.push(args); }
+    });
+    fallback.MB.open();
+    await TICK();
+    const fallbackBody = fallback.cardOf('t1').querySelector('.mcb-body');
+    const fallbackEv = (props = {}) => Object.assign({
+      type: 'click', target: makeChip({ copyPath: 'src/f.js:7' }), button: 0,
+      ctrlKey: true, metaKey: false, shiftKey: false, altKey: false,
+      defaultPrevented: false, propagationStopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; }
+    }, props);
+    const fallbackCtrlEv = fallbackEv();
+    fallbackBody.dispatchEvent(fallbackCtrlEv);
+    await TICK();
+    ok(fallbackOpened[0] && String(fallbackOpened[0][0]).startsWith('/file-preview?raw=src%2Ff.js%3A7'),
+      '无预览桥时修饰键直开 /file-preview?raw= 新标签页');
+    ok(String(fallbackOpened[0][0]).includes('workspace=%2Fws%2Ft1'), '新标签页预览地址携带面板 workspace_dir');
+    ok(fallbackCtrlEv.propagationStopped, '无预览桥时修饰键分支同样阻断冒泡');
+    const fallbackCopyEv = fallbackEv({ target: makeChip({ copyPath: 'src/g.js' }), ctrlKey: false });
+    fallbackBody.dispatchEvent(fallbackCopyEv);
+    await TICK();
+    eq(fallbackCopies[0], 'src/g.js', '无预览桥时普通点击降级复制路径');
+    ok(fallbackToasts.length === 0 && fallback.toasts.includes('已复制文件路径'), '无预览桥时普通点击提示已复制');
+    ok(fallbackCopyEv.propagationStopped, '无预览桥时普通点击降级分支阻断冒泡');
   }
 
   console.log('multi_chat_board_ui: 全部通过，共 ' + passed + ' 条断言');

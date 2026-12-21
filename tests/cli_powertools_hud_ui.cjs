@@ -76,7 +76,7 @@ async def engines(**kwargs):
     return [{'id': 'codex', 'name': 'Codex', 'logged_in': True, 'models': ['gpt-5.4'],
              'default_model': 'gpt-5.4', 'auth_detail': '已登录'}]
 async def exits_status(**kwargs):
-    return [{'id': 'residential', 'name': '美国 AT&T 家宽', 'short_name': 'AT&T 家宽',
+    return [{'id': 'home_att', 'name': '美国 AT&T 家宽', 'short_name': 'AT&T 家宽',
              'active': True, 'ok': True, 'probe': {'ok': True}}]
 async def whois(*args, **kwargs):
     return {}

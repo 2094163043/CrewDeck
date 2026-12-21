@@ -192,14 +192,14 @@ def test_nested_harness_progress_and_native_context(db, tmp_path, monkeypatch):
     work.mkdir()
     tid = db.create_thread()['id']
     mid = db.add_message(tid, 'assistant', status='streaming')['id']
-    engine = upsert_custom_provider(db, '测试引擎', 'https://example.test', 'test', 'openai', 'direct',
+    engine = upsert_custom_provider(db, '测试引擎', 'https://example.test', 'test', 'openai', 'oracle_sg',
                                     ['test-model'], 'test-model', 'custom_test')['id']
     monkeypatch.setattr(harness, 'DB_PATH', db.db_path)
     monkeypatch.setenv('TAILAI_THREAD_ID', tid)
     monkeypatch.setenv('TAILAI_MESSAGE_ID', str(mid))
     monkeypatch.setenv('TAILAI_SUBAGENT_DEPTH', '0')
     monkeypatch.delenv('TAILAI_PARENT_SUBAGENT_ID', raising=False)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     spawn = asyncio.create_subprocess_exec
     async def native(*cmd, **options):
         env = options['env']
@@ -244,7 +244,7 @@ def test_nested_harness_progress_and_native_context(db, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('selected', ['', '手选模型'])
 def test_detected_model_is_persisted(db, tmp_path, monkeypatch, selected):
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     detected = '实际模型'
     event = dict(type='item.started', model=detected, item=dict(id='one', type='command_execution', command='pwd'))
     spawn = asyncio.create_subprocess_exec
@@ -271,7 +271,7 @@ def test_detected_model_is_persisted(db, tmp_path, monkeypatch, selected):
 
 
 def test_store_failure_and_cancellation(db, tmp_path, monkeypatch):
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     monkeypatch.setenv('TAILAI_SUBAGENT_DEPTH', '0')
     kwargs = dict(harness='codex', task='检查', workspace_dir=str(tmp_path), db=db)
     result = asyncio.run(harness.run_harness_subagent(**kwargs, is_cancelled=lambda: True))

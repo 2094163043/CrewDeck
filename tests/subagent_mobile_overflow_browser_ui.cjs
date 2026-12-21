@@ -17,7 +17,7 @@ const {FRONTEND_MODULES} = require('../scripts/build_app_js.mjs');
 const frontendSource = "(() => {\n  'use strict';\n" + FRONTEND_MODULES
   .map(name => fs.readFileSync(path.join(srcDir, name), 'utf8')).join('') + '})();\n';
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
-const WORKSPACE = '/opt/crewdeck/workspaces/default';
+const WORKSPACE = '/data/apps/tail-ai-hub/workspaces/default';
 const THREAD_ID = 'a1b2c3d4e5f6';
 const QUEUE_REASON = '显式指定模型参数｜排队等锁：等待 sa_9c45f7cb78c2 释放（static/src/00_state_markdown.js, static/src/10_shell_threads.js, static/src/90_events_init.js, static/app.css, tests/inbox_notify.cjs）';
 const HOLDER_TITLE = '移动端持锁对话';

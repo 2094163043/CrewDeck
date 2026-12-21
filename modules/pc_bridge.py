@@ -28,10 +28,9 @@ from .attachments import (
     release_upload_dirs,
     touch_attachment_path,
 )
-from .cli_runners import ThreadRunManager, WireEvent, enqueue_ws_event
+from .cli_runners import ThreadRunManager, WireEvent, enqueue_ws_event, first_turn_title
 from .config import DEFAULT_WORKSPACES
 from .db import HubDatabase
-from .thread_titles import first_turn_title
 from .workbench_ops import authorize_remote_workspace
 
 ONLINE_WINDOW_SEC = 40.0
@@ -893,13 +892,13 @@ class PCBridgeManager:
                             }
                         )
 
+                    ws_dir = str(raw.get("workspace_dir") or "").strip()[:300]
                     title = str(raw.get("title") or "").strip()
                     if not title and norm_msgs:
                         first_u = next((x["content"] for x in norm_msgs if x["role"] == "user" and x["content"].strip()), "")
-                        title = first_turn_title(first_u) if first_u.strip() else raw_native[:16]
+                        title = first_turn_title(first_u, workspace_dir=ws_dir) if first_u.strip() else raw_native[:16]
                     title = (title or "本机对话")[:120]
 
-                    ws_dir = str(raw.get("workspace_dir") or "").strip()[:300]
                     model = str(raw.get("model") or "").strip()[:80]
                     src_ts = float(raw.get("source_updated_at") or now)
                     last_prev = ""

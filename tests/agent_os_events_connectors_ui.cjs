@@ -624,7 +624,7 @@ async function runBrowserMatrix() {
           "document.querySelector('[data-ec-secret-key=\"webhook_secret\"]').textContent");
         assert.match(hookCard, /未配置/);
 
-        const PLAINTEXT_SECRET = 'S3cret-pass-99';  // privacy-audit: ignore
+        const PLAINTEXT_SECRET = 'S3cret-pass-99';
         await fillField('[data-ec-field="secret_value"]', PLAINTEXT_SECRET, 'input');
         await click('[data-ec-action="save-secret"]');
         await until(() => evaluate(

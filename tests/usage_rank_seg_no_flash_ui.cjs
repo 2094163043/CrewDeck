@@ -143,7 +143,7 @@ function summary(days, analyticsOnly = false) {
   if (analyticsOnly) return {ok: true, days, analytics, usage: analytics, analytics_only: true};
   return {
     analytics, usage: analytics, by_model: byModel, quotas: quotas(), custom_providers: customProviders(), gateways: [],
-    exit_traffic: [{ id: 'residential', name: '美国 AT&T 家宽', ip: '127.0.0.1', tx_bytes: 2048, rx_bytes: 4096, total_conns: 2, ok: true }],
+    exit_traffic: [{ id: 'home_att', name: '美国 AT&T 家宽', ip: '127.0.0.1', tx_bytes: 2048, rx_bytes: 4096, total_conns: 2, ok: true }],
   };
 }
 
@@ -214,10 +214,10 @@ async function main() {
     if (url.pathname === '/api/auth/status') return json({ unlocked: true, has_password: false });
     if (url.pathname === '/api/bootstrap') return json({
       threads: [], thread_history_enabled: true,
-      workspaces: [{ path: '/opt/crewdeck/workspaces/default', name: '默认工作区' }],
+      workspaces: [{ path: '/data/apps/tail-ai-hub/workspaces/default', name: '默认工作区' }],
       engines: engines(), engine_accounts: { agy: { active: 'agy-main', items: [{ id: 'agy-main', name: 'AGY 主号' }] }, workbuddy: { active: 'wb-main', items: [{ id: 'wb-main', name: 'WorkBuddy 主号' }] } },
       default_account_meta: {}, custom_providers: customProviders(),
-      exits: [{ id: 'residential', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }], context_windows: {}, ui_prefs: {},
+      exits: [{ id: 'home_att', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }], context_windows: {}, ui_prefs: {},
     });
     if (url.pathname === '/api/usage/summary') {
       const days = Number(url.searchParams.get('days')) === 30 ? 30 : 7;

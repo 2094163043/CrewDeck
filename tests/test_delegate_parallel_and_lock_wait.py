@@ -179,7 +179,7 @@ def test_queued_turn_and_native_environment(db, tmp_path, monkeypatch):
         for parent, overrides, expected in [({}, {}, ('1', '120')), ({PARALLEL: '4', LOCK_WAIT: '30'}, options, ('2', '60'))]:
             ctx.write_text(json.dumps(parent))
             await runner._execute_cli_once(tid, None, 'codex', '检查', str(tmp_path), '', '', 'delegate',
-                                          'direct', None, '', progress=lambda: None, **overrides)
+                                          'oracle_sg', None, '', progress=lambda: None, **overrides)
             env = adapter.await_args.kwargs['env']
             assert TURN_CTX_FILE_ENV not in env
             assert tuple(get_turn_env(key, environ=env) for key in (PARALLEL, LOCK_WAIT)) == expected
@@ -207,11 +207,12 @@ def test_harness_lock_budget(db, tmp_path, monkeypatch, pref, explicit, raw, exp
         now += seconds
     monkeypatch.setattr(harness, 'time', SimpleNamespace(monotonic=lambda: now, time=time.time))
     monkeypatch.setattr(asyncio, 'sleep', sleep)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'oracle_sg')
     lock_root = harness.snap_mod.default_storage_root('subagent_locks', db, workspace)
     with harness.snap_mod.acquire_workspace_write_lock(workspace, 'holder', lock_root):
         result = asyncio.run(harness.run_harness_subagent('codex', '检查', str(workspace), db=db,
-                                                           timeout_sec=900, lock_wait_sec=explicit))
+                                                           timeout_sec=900, lock_wait_sec=explicit,
+                                                           isolation_mode='off'))
     assert not result['ok']
     if expected is None:
         assert result['error'] == '工作区写锁等待上限必须为非负有限秒数' and now == 0
@@ -347,7 +348,7 @@ def test_parallel_tools_and_review(db, tmp_path, monkeypatch, limit, protocol):
 
 
 def test_child_environment_is_per_run(db, tmp_path, monkeypatch):
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'oracle_sg')
     create = asyncio.create_subprocess_exec
     observed = {}
     async def spawn(*args, **options):

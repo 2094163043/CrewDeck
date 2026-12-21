@@ -81,7 +81,7 @@ def _provider(*, has_key: bool = True) -> dict:
         'name': '测试渠道',
         'protocol': 'openai',
         'base_url': 'https://example.test/v1',
-        'default_exit': 'direct',
+        'default_exit': 'oracle_sg',
         'models': [],
         'default_model': '',
         'has_key': has_key,

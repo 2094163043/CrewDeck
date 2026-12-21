@@ -37,7 +37,7 @@ def db(tmp_path, monkeypatch):
             monkeypatch.delenv(key)
     # 信号目录默认跟随数据库隔离，显式清空运行时目录避免写到线上目录。
     monkeypatch.delenv('HUB_RUNTIME_DIR', raising=False)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setattr(ea, 'HOME_DIR', home)

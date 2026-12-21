@@ -291,7 +291,7 @@ def test_turn_context_reuse_mark_ended_kills_real_group_and_blocks_acceptance(
     monkeypatch.setattr(harness, '_RUNNER_IDENTITY_CACHE', None)
     monkeypatch.setattr(harness, '_CLI_TURN_CTX_FILE', '')
     monkeypatch.setattr(harness, 'HOME_DIR', home)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'oracle_sg')
     monkeypatch.setattr(harness.af, 'is_auto_switch_enabled', lambda *args, **kwargs: False)
     monkeypatch.setattr(harness, 'resolve_routed_subagent_config', lambda *args, **kwargs: {
         'harness': 'codex', 'model': 'gpt-test', 'effort': '', 'account': '',

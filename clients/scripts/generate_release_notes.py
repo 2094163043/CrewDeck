@@ -38,7 +38,7 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
     if not ver:
         return ""
     heading_re = re.compile(
-        rf"^##\s+v?{re.escape(ver)}(?:\b|\s|\().*$",
+        rf"^##\s+\[?v?{re.escape(ver)}(?![0-9A-Za-z._-]).*$",
         re.IGNORECASE,
     )
     lines = changelog_text.splitlines()

@@ -60,7 +60,7 @@ function main() {
 
   // 1. 全引擎具体工具名提炼与凭据脱敏
   assert.equal(
-    rt.describeToolAction({ title: 'Tool: read_file', detail: JSON.stringify({ Path: '/opt/crewdeck/static/src/20_messages_modes.js' }) }).label,
+    rt.describeToolAction({ title: 'Tool: read_file', detail: JSON.stringify({ Path: '/data/apps/tail-ai-hub/static/src/20_messages_modes.js' }) }).label,
     '正在读取 src/20_messages_modes.js'
   );
   assert.equal(
@@ -69,7 +69,7 @@ function main() {
   );
   assert.match(
     rt.describeToolAction({
-      title: '/bin/bash -lc "timeout 75 env PYTHONDONTWRITEBYTECODE=1 .venv/bin/pytest -q tests/test_auth_login.py"',
+      title: '/bin/bash -lc "timeout 75 env PYTHONDONTWRITEBYTECODE=1 .venv/bin/pytest -q tests/test_bluegreen_drain.py"',
       detail: '{"type": "commandExecution", "command": "/bin/bash -lc \\"timeout 75 .venv/bin/pytest -q\\""}',
     }).label,
     /^正在运行测试：\.venv\/bin\/pytest -q/
@@ -77,21 +77,21 @@ function main() {
   assert.equal(
     rt.describeToolAction({
       title: 'fileChange',
-      detail: JSON.stringify({ type: 'fileChange', changes: [{ path: '/opt/crewdeck/static/src/20_messages_modes.js' }, { path: '/opt/crewdeck/static/app.css' }] }),
+      detail: JSON.stringify({ type: 'fileChange', changes: [{ path: '/data/apps/tail-ai-hub/static/src/20_messages_modes.js' }, { path: '/data/apps/tail-ai-hub/static/app.css' }] }),
     }).label,
     '正在编辑 src/20_messages_modes.js 等 2 个文件'
   );
   assert.equal(
     rt.describeToolAction({
       title: 'subAgentActivity',
-      detail: JSON.stringify({ type: 'subAgentActivity', kind: 'interacted', agentPath: '/root/model_api' }),  // privacy-audit: ignore
+      detail: JSON.stringify({ type: 'subAgentActivity', kind: 'interacted', agentPath: '/root/model_api' }),
     }).label,
     '正在与子代理交互（model_api）'
   );
   assert.equal(
     rt.describeToolAction({
       title: 'subAgentActivity',
-      detail: '{"type": "subAgentActivity", "kind": "spawned", "agentPath": "/root/frontend_worker", "truncated": "abc',  // privacy-audit: ignore
+      detail: '{"type": "subAgentActivity", "kind": "spawned", "agentPath": "/root/frontend_worker", "truncated": "abc',
     }).label,
     '正在委派子代理（frontend_worker）'
   );
@@ -116,7 +116,7 @@ function main() {
 
   // 2. renderToolStep 兼容 Codex 原始命令、驼峰 fileChange 与 subAgentActivity
   const subStepHtml = rt.renderToolStep({
-    tool: { id: 's1', title: 'subAgentActivity', status: 'running', detail: JSON.stringify({ type: 'subAgentActivity', kind: 'interacted', agentPath: '/root/model_api', model: 'gpt-6.2-astra' }) },  // privacy-audit: ignore
+    tool: { id: 's1', title: 'subAgentActivity', status: 'running', detail: JSON.stringify({ type: 'subAgentActivity', kind: 'interacted', agentPath: '/root/model_api', model: 'gpt-6.2-astra' }) },
     index: 0,
   }, () => '', '', {});
   assert.match(subStepHtml, /正在与子代理交互（model_api）/);
@@ -137,8 +137,8 @@ function main() {
   // 3. 截图核心场景：有正文但仍在跑工具 -> 底部显示具体工具名 + 已用耗时，且不提前露出「复制全文」
   const runningMsg = makeMsg({
     tool_events: [
-      { id: 't1', title: 'subAgentActivity', status: 'done', detail: JSON.stringify({ type: 'subAgentActivity', kind: 'spawned', agentPath: '/root/model_api' }) },  // privacy-audit: ignore
-      { id: 't2', title: '/bin/bash -lc "timeout 75 .venv/bin/pytest -q tests/test_auth_login.py"', status: 'running', detail: '{"type": "commandExecution"}' },
+      { id: 't1', title: 'subAgentActivity', status: 'done', detail: JSON.stringify({ type: 'subAgentActivity', kind: 'spawned', agentPath: '/root/model_api' }) },
+      { id: 't2', title: '/bin/bash -lc "timeout 75 .venv/bin/pytest -q tests/test_bluegreen_drain.py"', status: 'running', detail: '{"type": "commandExecution"}' },
     ],
     stage_metrics: { current_phase: 'answer', first_body_ms: 275000, trace_stream: [{ kind: 'tool', tool_id: 't2', ts_ms: 320000 }] },
   });
@@ -166,7 +166,7 @@ function main() {
     created_at: nowSec - 120,
     _lastProgressAt: Date.now() - 32000,
     tool_events: [
-      { id: 'g1', title: 'edit_file', status: 'done', detail: JSON.stringify({ Path: '/opt/crewdeck/static/src/20_messages_modes.js' }) },
+      { id: 'g1', title: 'edit_file', status: 'done', detail: JSON.stringify({ Path: '/data/apps/tail-ai-hub/static/src/20_messages_modes.js' }) },
     ],
     stage_metrics: { current_phase: 'answer', trace_stream: [{ kind: 'tool', tool_id: 'g1', ts_ms: 88000 }] },
   });
@@ -204,7 +204,7 @@ function main() {
   const runningMsg2 = makeMsg({
     tool_events: [
       runningMsg.tool_events[0],
-      { id: 't2', title: 'read_file', status: 'running', detail: JSON.stringify({ Path: '/opt/crewdeck/README.txt' }) },
+      { id: 't2', title: 'read_file', status: 'running', detail: JSON.stringify({ Path: '/data/apps/tail-ai-hub/README.txt' }) },
     ],
     stage_metrics: runningMsg.stage_metrics,
   });

@@ -631,7 +631,7 @@ def test_public_results_never_expose_any_private_material(manager, receiver_key)
 
 def test_public_base_url_helper_and_all_event_defaults(manager, db):
     expected_events = {'done', 'needs_confirm', 'error', 'dots', 'pc_done', 'remind',
-                       'relay', 'action_approval', 'event_trigger'}
+                       'question_remind', 'relay', 'action_approval', 'event_trigger'}
     assert manager.get_public_config()['events'] == {event: True for event in expected_events}
     assert manager.get_public_base_url() == 'https://ai.example.com'
     assert get_public_base_url() == 'https://ai.example.com'

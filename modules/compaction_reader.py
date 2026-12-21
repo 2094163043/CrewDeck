@@ -69,14 +69,14 @@ def _transcript(home, engine, sid):
 
 def _open_log(path):
     # 每一级都禁止跟随软链，防止会话路径指向凭据或其他文件。
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     directory = os.open(path.anchor, dir_flags)
     try:
         for part in path.parts[1:-1]:
             subdir = os.open(part, dir_flags, dir_fd=directory)
             os.close(directory)
             directory = subdir
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        fd = os.open(path.name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0), dir_fd=directory)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise OSError('会话日志不是普通文件')

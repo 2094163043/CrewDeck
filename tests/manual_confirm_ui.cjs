@@ -12,7 +12,7 @@ const {setTimeout: pause} = require('node:timers/promises');
 
 const staticDir = path.resolve(__dirname, '../static');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
-const workspace = '/opt/crewdeck/workspaces/default';
+const workspace = '/data/apps/tail-ai-hub/workspaces/default';
 const targetId = 'manual0000011';
 const now = Math.floor(Date.now() / 1000);
 const threads = Array.from({length: 30}, (_, index) => ({

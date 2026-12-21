@@ -111,11 +111,11 @@
   </script>
   <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/static/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="/static/app.css?v=a05290c422" />
+  <link rel="stylesheet" href="/static/app.css?v=f8e287031e" />
   <link rel="stylesheet" href="/static/styles.css?v=20261219-auth" />
   <link rel="preload" href="/static/vendor/markdown-it.min.js?v=20261206-perf" as="script" />
   <link rel="preload" href="/static/vendor/purify.min.js?v=20261206-perf" as="script" />
-  <script defer src="/static/app.js?v=bf45cc1e60"></script>
+  <script defer src="/static/app.js?v=dcfc932879"></script>
 </head>
 <body>
   <div id="loadBar" aria-hidden="true"></div>
@@ -258,6 +258,7 @@
 
       <nav id="msgNav" class="msg-nav-rail" aria-label="对话消息导航" hidden>
         <button data-nav="prev" aria-label="上一条" title="上一条（Alt+↑）">↑</button>
+        <button id="msgNavUser" data-nav="prev-user" aria-label="回到提问" title="回到本轮/上一条提问">问</button>
         <button id="msgNavCount" data-nav="toggle" aria-controls="msgNavPanel" aria-expanded="false" title="消息目录">0 / 0</button>
         <div id="msgNavTrack" role="group" aria-label="消息刻度"></div>
         <button data-nav="next" aria-label="下一条" title="下一条（Alt+↓）">↓</button>
@@ -270,6 +271,12 @@
           <footer class="msg-nav-status"><small id="msgNavStats" role="status"></small></footer>
         </section>
       </nav>
+      <div id="questionQuickBackdrop" class="q-quick-backdrop" hidden></div>
+      <section id="questionQuickSheet" class="q-quick-sheet" role="dialog" aria-label="本对话提问目录" hidden>
+        <div class="q-quick-grab" aria-hidden="true"></div>
+        <header><strong>本对话提问</strong><span id="questionQuickCount" class="q-quick-count"></span><button type="button" id="questionQuickClose" aria-label="关闭提问目录">收起</button></header>
+        <div id="questionQuickList" class="q-quick-list"></div>
+      </section>
       <!-- Centerpiece / Bottom Floating Composer Stage -->
       <div class="composer-stage">
         <button id="backBottom" class="soft-btn" hidden>↓ 回到底部</button>
@@ -373,14 +380,19 @@
                       <span class="mode-chip-ic" data-ic="layers" aria-hidden="true"></span><span id="modeChipText">读写执行</span><span class="chevron" data-ic="chevronDown" aria-hidden="true"></span>
                     </button>
                   </div>
-                  <button id="contextChipBtn" aria-expanded="false" aria-controls="contextPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前会话上下文窗口拆解 (/context)" hidden>
-                      <span id="contextChipText">已用 0</span>
-                      <span id="contextChipExtra" class="ctx-extra" aria-hidden="true"></span>
+                  <button id="contextChipBtn" aria-expanded="false" aria-controls="contextPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono context-window-btn" type="button" title="查看当前会话上下文窗口拆解 (/context)" hidden>
+                      <svg class="context-window-ring" viewBox="0 0 18 18" width="14" height="14" aria-hidden="true">
+                          <circle class="context-window-track" cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="2.1"/>
+                          <circle id="contextWindowArc" class="context-window-arc" cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-dasharray="0 40.84" transform="rotate(-90 9 9)"/>
+                      </svg>
+                      <span id="contextChipText" class="ctx-chip-sr">已用 0</span>
+                      <span id="contextChipExtra" class="ctx-extra" aria-hidden="true" hidden></span>
                   </button>
                   <button id="quotaChipBtn" aria-expanded="false" aria-controls="quotaPopover" aria-haspopup="dialog" class="pill-trigger is-subtle mono" type="button" title="查看当前引擎配额" hidden>
-                      <svg class="quota-ring" viewBox="0 0 18 18" width="13" height="13" aria-hidden="true">
-                          <circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="2.2"/>
-                          <circle id="quotaRingArc" cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="0 41" transform="rotate(-90 9 9)"/>
+                      <svg class="quota-battery" viewBox="0 0 20 12" width="16" height="11" aria-hidden="true">
+                          <rect class="quota-battery-body" x="1" y="1.75" width="14.5" height="8.5" rx="2.1" fill="none" stroke="currentColor" stroke-opacity="0.62" stroke-width="1.4"/>
+                          <path class="quota-battery-cap" d="M17.1 4.1v3.8" fill="none" stroke="currentColor" stroke-opacity="0.52" stroke-width="1.5" stroke-linecap="round"/>
+                          <rect id="quotaBatteryFill" class="quota-battery-fill" x="2.8" y="3.55" width="0" height="4.9" rx="1" fill="currentColor"/>
                       </svg>
                       <span id="quotaChipText">查配额</span>
                       <span id="quotaChipReset" class="quota-chip-reset" hidden></span>
@@ -654,6 +666,11 @@
 
 <section id="modePopover" role="dialog" aria-label="执行模式与子代理配置" aria-hidden="true" hidden></section>
 <section id="contextPopover" role="dialog" aria-label="上下文窗口" hidden></section>
+<div id="contextHoverTip" class="context-hover-tip" role="tooltip" aria-hidden="true" hidden>
+    <div class="ctx-tip-title">上下文窗口：</div>
+    <div id="contextHoverTipPct" class="ctx-tip-line mono"></div>
+    <div id="contextHoverTipTokens" class="ctx-tip-line mono"></div>
+</div>
 <section id="statsPopover" role="dialog" aria-label="会话统计" hidden></section>
 <section id="quotaPopover" role="dialog" aria-label="引擎配额" hidden></section>
 <section id="modelPopover" role="dialog" aria-label="模型与执行模式" hidden></section>

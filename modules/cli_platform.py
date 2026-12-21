@@ -114,7 +114,7 @@ def build_cli_search_path(
             extras.extend((r"/opt/homebrew/bin", r"/opt/homebrew/sbin"))
         extras.append(r"/usr/local/bin")
         if not macos and not getattr(sys, "frozen", False):
-            extras.append(r"/root/.local/bin")  # privacy-audit: ignore
+            extras.append(r"/root/.local/bin")
         extras.extend((r"/usr/bin", r"/bin"))
     separator = ";" if windows else os.pathsep
     return separator.join(_dedupe_paths((*original.split(separator), *extras)))

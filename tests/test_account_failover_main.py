@@ -84,7 +84,7 @@ async def _run_turn(runner, ws, tid, *, engine='agy', model=MODEL):
     """启动一轮并等待后台任务收尾；任务可能先于 start_turn 返回即完成并自行移除句柄。"""
     await runner.start_turn(
         tid, '你好', engine, model=model, effort='xhigh',
-        exit_choice='direct', permission_mode='auto', workspace_dir=str(ws))
+        exit_choice='oracle_sg', permission_mode='auto', workspace_dir=str(ws))
     task = runner._active_tasks.get(tid)
     if task is not None:
         await task

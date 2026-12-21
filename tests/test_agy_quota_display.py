@@ -73,7 +73,7 @@ def _install_fake_agy_cli(monkeypatch, outputs):
 def _run_probe_in_directory(tmp_path):
     return agy_quota_probe._probe_in_directory(
         _FakeExitRouter(), tmp_path / 'home', 'gemini-test-model', str(tmp_path / 'probe-cwd'),
-        exit_id='direct',
+        exit_id='oracle_sg',
     )
 
 
@@ -156,7 +156,7 @@ def test_same_account_different_model_reuses_single_flight(tmp_path, monkeypatch
         )
 
     results = asyncio.run(run())
-    assert calls == [('model-a', 'direct')]
+    assert calls == [('model-a', 'oracle_sg')]
     assert results[0] == results[1]
 
 

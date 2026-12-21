@@ -14,7 +14,7 @@ const {setTimeout: pause} = require('node:timers/promises');
 const staticDir = path.resolve(__dirname, '../static');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
 const shotDir = process.env.SHOT_DIR ? path.resolve(process.env.SHOT_DIR) : '';
-const WORKSPACE = '/opt/crewdeck/workspaces/default';
+const WORKSPACE = '/data/apps/tail-ai-hub/workspaces/default';
 const THREAD_ID = 't_codex';
 const PREFS_KEY = 'tailai_ui_prefs_v1';
 // 夹具时间戳随运行时刻平移，避免运行中的已用时长无限增长导致摘要与计时区域横向溢出。
@@ -104,7 +104,7 @@ function buildMessages() {
           title: 'Tool: read_file',
           status: 'done',
           detail: JSON.stringify({
-            Path: '/opt/crewdeck/static/src/20_messages_modes.js',
+            Path: '/data/apps/tail-ai-hub/static/src/20_messages_modes.js',
             StartLine: 140,
             EndLine: 340,
           }),
@@ -157,7 +157,7 @@ function buildMessages() {
           },
           {
             kind: 'commentary',
-            text: '我先只读读取 `20_messages_modes.js` 与 [app.css](file:///opt/crewdeck/static/app.css#L10-L30) 的工作流渲染结构，确认 **反引号胶囊** 与工具摘要逻辑。',
+            text: '我先只读读取 `20_messages_modes.js` 与 [app.css](file:///data/apps/tail-ai-hub/static/app.css#L10-L30) 的工作流渲染结构，确认 **反引号胶囊** 与工具摘要逻辑。',
             ts_ms: 20000,
           },
           {kind: 'tool', tool_id: 't1', ts_ms: 21000},

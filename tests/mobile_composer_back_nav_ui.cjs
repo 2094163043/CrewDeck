@@ -9,14 +9,14 @@ const os = require('node:os');
 const path = require('node:path');
 const {setTimeout: pause} = require('node:timers/promises');
 const {chromium} = require(process.env.MOBILE_COMPOSER_PLAYWRIGHT_MODULE
-  || '/opt/crewdeck/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
+  || '/data/apps/crewdeck-hub/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
 const {buildDefaultApiMocks} = require('./helpers/browser_fixture.cjs');
 
 const root = path.resolve(__dirname, '..');
 const staticDir = path.join(root, 'static');
 const shotDir = path.join(root, 'backups/mobile-composer-back-status-20261220/qa');
 const CHROMIUM = process.env.CHROMIUM_BIN
-  || ['/opt/crewdeck/bin/chromium', '/opt/crewdeck/bin/chromium', '/tmp/chromium'].find(p => fs.existsSync(p))
+  || ['/data/apps/crewdeck-hub/bin/chromium', '/data/apps/tail-ai-hub/bin/chromium', '/tmp/chromium'].find(p => fs.existsSync(p))
   || '/tmp/chromium';
 const THREAD_ID = 'a1b2c3d4e5f6';
 const WORKSPACE = '/fixture/workspace';
@@ -29,8 +29,8 @@ const CONTENT_TYPES = {
 function makeExits() {
   return [
     {id: 'auto', name: '智能分流', short_name: '智能分流', description: '按模型自动分流：默认走新加坡直连，仅 Claude 走静态家宽', probe: {ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 12}},
-    {id: 'direct', name: '新加坡直连', short_name: '新加坡直连', mode: 'direct', probe: {ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 18}},
-    {id: 'proxy_a', name: '美国 L3', short_name: '美国 L3', mode: 'socks5', probe: {ok: true, ip: '198.51.100.21', loc: 'US', latency_ms: 138}},
+    {id: 'oracle_sg', name: '新加坡直连', short_name: '新加坡直连', mode: 'direct', probe: {ok: true, ip: '203.0.113.10', loc: 'SG', latency_ms: 18}},
+    {id: 'vmrack_us', name: '美国 L3', short_name: '美国 L3', mode: 'socks5', probe: {ok: true, ip: '198.51.100.21', loc: 'US', latency_ms: 138}},
   ];
 }
 

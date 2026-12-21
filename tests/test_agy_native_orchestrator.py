@@ -219,7 +219,7 @@ def test_execute_cli_once_native_model_effort_prompt_and_env(db, tmp_path, monke
         acc, rc, error = await manager._execute_cli_once(
             thread_id=thread['id'], assistant_msg_id=None, engine='agy', prompt_to_send='实现并复核',
             workspace_dir=str(tmp_path), model='gemini-4-neon', effort='high', permission_mode='delegate',
-            effective_exit='direct', resume_session_id=None, exit_ip='', progress=lambda: None,
+            effective_exit='oracle_sg', resume_session_id=None, exit_ip='', progress=lambda: None,
             default_subagent='agy', default_subagent_model='gemini-4-hydrogen',
             default_subagent_effort='high', default_subagent_account=main_account if sub_account == 'same' else other_account,
             agy_native_orchestrator=enabled)
@@ -269,7 +269,7 @@ def test_run_turn_task_passes_switch_to_resume_fallback(db, tmp_path, monkeypatc
     asyncio.run(manager._run_turn_task(
         thread_id=thread['id'], assistant_msg_id=int(assistant['id']), user_text='执行任务',
         prior_messages=[], plan=plan, engine='agy', model='gemini-4-neon', effort='high',
-        effective_exit='direct', permission_mode='delegate', workspace_dir=str(tmp_path),
+        effective_exit='oracle_sg', permission_mode='delegate', workspace_dir=str(tmp_path),
         default_subagent='agy', default_subagent_model='gemini-4-hydrogen',
         agy_native_orchestrator=False))
     assert len(calls) == 2

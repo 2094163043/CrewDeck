@@ -1,6 +1,6 @@
 {
   "name": "entry",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "CrewDeck 鸿蒙主入口",
   "main": "ets/entryability/EntryAbility.ets",
   "types": "./ets/entryability/EntryAbility.d.ts",

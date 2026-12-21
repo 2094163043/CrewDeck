@@ -15,14 +15,14 @@ const {setTimeout: pause} = require('node:timers/promises');
 
 const ROOT = path.resolve(__dirname, '..');
 const STATIC_DIR = path.join(ROOT, 'static');
-const CHROMIUM = process.env.CHROMIUM_BIN || '/opt/crewdeck/bin/chromium';
+const CHROMIUM = process.env.CHROMIUM_BIN || '/data/apps/crewdeck-hub/bin/chromium';
 const SHOT_DIR = path.resolve((process.env.SCREENSHOT_DIR || '').trim()
   || path.join(ROOT, 'backups/inline-flicker-fix-20261218/qa'));
 const THREAD_ID = 'a1b2c3d4e5f6';
 const ASSISTANT_ID = 2;
 const QUESTION_ID = 'iq-heartbeat-file-chip';
 const QUESTION_TOOL_ID = 'tool-heartbeat-question';
-const FILE_PATH = '/opt/crewdeck/workspaces/default/clash_fronting.py';
+const FILE_PATH = '/data/apps/crewdeck-hub/workspaces/default/clash_fronting.py';
 const OTHER_TEXT = '需要保留回滚方案，并补充中文审计日志。';
 const HEARTBEAT_COUNT = 12;
 const HEARTBEAT_INTERVAL_MS = 800;

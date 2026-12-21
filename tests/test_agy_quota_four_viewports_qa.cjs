@@ -14,7 +14,7 @@ const { setTimeout: wait } = require('node:timers/promises');
 const ROOT = path.resolve(__dirname, '..');
 const STATIC_ROOT = path.join(ROOT, 'static');
 const CHROMIUM_BIN = process.env.CHROMIUM_BIN || '/tmp/chromium';
-const OUTPUT_DIR = '/opt/crewdeck/home/.engine-accounts/agy/c2696b3085554f1db894e08956e654fc/.gemini/antigravity-cli/brain/5a46bf1b-cf35-4c29-9029-fe9362a0f99b/scratch/agy-quota-qa';  // privacy-audit: ignore
+const OUTPUT_DIR = '/data/apps/tail-ai-hub/home/.engine-accounts/agy/c2696b3085554f1db894e08956e654fc/.gemini/antigravity-cli/brain/5a46bf1b-cf35-4c29-9029-fe9362a0f99b/scratch/agy-quota-qa';  // privacy-audit: ignore
 const TIMEOUT_ERROR = 'Antigravity 配额查询超时，请稍后重试';
 const VIEWPORTS = [
   { name: 'desktop', label: '桌面', width: 1440, height: 900, mobile: false },

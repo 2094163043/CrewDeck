@@ -306,6 +306,43 @@ def _json_value(raw, default):
     return value if isinstance(value, type(default)) else default
 
 
+# 合并记录 JSON 列与公开字段名映射，读写共用同一份白名单。
+_MERGE_RECORD_JSON_FIELDS = {
+    'ours_refs': 'ours_refs_json',
+    'conflict_files': 'conflict_files_json',
+    'merged_files': 'merged_files_json',
+    'high_risk_reasons': 'high_risk_reasons_json',
+}
+# 允许通过 update_subagent_merge_record 更新的白名单字段（id/created_at 不可改）。
+_MERGE_RECORD_UPDATE_FIELDS = frozenset({
+    'run_id', 'thread_id', 'message_id', 'workspace_dir', 'isolation_mode',
+    'policy', 'status', 'ours_refs', 'conflict_files', 'merged_files',
+    'arbiter_model', 'arbiter_decision', 'arbiter_rationale', 'high_risk_reasons',
+    'verify_passed', 'verify_summary', 'pre_merge_snap_dir', 'theirs_snap_dir',
+    'base_snap_dir', 'error_text', 'reverted_at',
+})
+
+
+def _merge_record(row) -> dict:
+    """规范化反序列化 subagent_merge_records 行：JSON 列转列表，verify_passed 转 None/bool。"""
+    data = dict(row)
+    for name, column in _MERGE_RECORD_JSON_FIELDS.items():
+        raw = data.pop(column, '[]')
+        data[name] = _json_value(raw, [])
+    verify_passed = data.get('verify_passed')
+    data['verify_passed'] = None if verify_passed is None else bool(verify_passed)
+    return data
+
+
+def _merge_record_json_list(value) -> str:
+    """将合并记录列表字段序列化为 JSON；非列表入参安全降级为空数组。"""
+    if isinstance(value, tuple):
+        value = list(value)
+    if not isinstance(value, list):
+        value = []
+    return json.dumps(value, ensure_ascii=False)
+
+
 def _read_proc_stat_info(pid: int) -> tuple[str, int] | None:
     """读取本机 proc 进程状态与启动节拍，兼容进程名中的括号和空格。"""
     stat_path = Path(f'/proc/{pid}/stat')
@@ -674,6 +711,78 @@ def _usage_rows_all(conn):
     return _hydrate_usage_rows(conn, rows)
 
 
+def _usage_source_checksum(conn):
+    """按主统计过滤谓词读取轻量 SQL 聚合，作为增量缓存零误差自校验基准。"""
+    m_row = conn.execute(
+        "SELECT COUNT(*), "
+        "COALESCE(SUM(CAST(COALESCE(input_tokens, 0) AS INTEGER)), 0), "
+        "COALESCE(SUM(CAST(COALESCE(cached_tokens, 0) AS INTEGER)), 0), "
+        "COALESCE(SUM(CAST(COALESCE(output_tokens, 0) AS INTEGER)), 0), "
+        "COALESCE(SUM(CAST(COALESCE(reasoning_tokens, 0) AS INTEGER)), 0), "
+        "COALESCE(SUM(COALESCE(cost_usd, 0)), 0) "
+        f"FROM messages WHERE {_USAGE_MESSAGE_WHERE}"
+    ).fetchone()
+    r_row = conn.execute(
+        "SELECT COUNT(*), "
+        "COALESCE(SUM(CAST(COALESCE(input_tokens, 0) AS INTEGER)), 0), "
+        "COALESCE(SUM(CAST(COALESCE(cached_tokens, 0) AS INTEGER)), 0), "
+        "COALESCE(SUM(CAST(COALESCE(output_tokens, 0) AS INTEGER)), 0), "
+        "COALESCE(SUM(CAST(COALESCE(reasoning_tokens, 0) AS INTEGER)), 0), "
+        "COALESCE(SUM(COALESCE(cost_usd, 0)), 0) "
+        f"FROM subagent_runs WHERE {_USAGE_RUN_WHERE}"
+    ).fetchone()
+    return m_row, r_row
+
+
+def _usage_raw_tuple(row):
+    """提取单行原始 token 与费用，供增量缓存维护自校验基线。"""
+    def _as_int(value):
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError, OverflowError):
+            try:
+                return int(float(value))
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+    try:
+        cost = float(row['cost_usd'] or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        cost = 0.0
+    if not math.isfinite(cost):
+        cost = 0.0
+    return (
+        _as_int(row['input_tokens']),
+        _as_int(row['cached_tokens']),
+        _as_int(row['output_tokens']),
+        _as_int(row['reasoning_tokens']),
+        cost,
+    )
+
+
+def _usage_raw_matches_checksum(msg_raw, run_raw, checksum):
+    """核对逐行原始累计与数据库同口径轻量 SUM 是否完全一致。"""
+    m_row, r_row = checksum
+    for raw_map, row in ((msg_raw, m_row), (run_raw, r_row)):
+        if len(raw_map) != int(row[0] or 0):
+            return False
+        sums = [0, 0, 0, 0]
+        cost = 0.0
+        for values in raw_map.values():
+            sums[0] += values[0]
+            sums[1] += values[1]
+            sums[2] += values[2]
+            sums[3] += values[3]
+            cost += values[4]
+        for idx in range(4):
+            if sums[idx] != int(row[idx + 1] or 0):
+                return False
+        sql_cost = float(row[5] or 0.0)
+        if abs(cost - sql_cost) > max(1e-4, abs(sql_cost) * 1e-9):
+            return False
+    return True
+
+
 def _usage_entries(rows, multipliers):
     for row in rows:
         engine, model = str(row['engine'] or 'agy'), str(row['model'] or '')
@@ -869,6 +978,8 @@ class HubDatabase:
         self._settings_cache_lock = threading.RLock()
         self._settings_rev: int = 0
         self._settings_cache: dict[str, tuple[tuple, Any]] = {}
+        # 轻量内部标记：任何经实例旁路写入 settings 的操作都会置位，_after_write 自动清理缓存。
+        self._pending_settings_dirty: bool = False
         self._list_watermark: tuple | None = None
         self._ui_prefs_watermark: float | None = None
         self._usage_watermark: tuple | None = None
@@ -1170,10 +1281,14 @@ class HubDatabase:
                 self._list_rev += 1
             if affects_usage:
                 self._usage_rev += 1
-            if affects_settings:
-                # settings 变更后递增本地版本号，确保配置缓存立即失效。
+            pending_settings = self._pending_settings_dirty
+            if affects_settings or pending_settings:
+                # settings 变更后递增本地版本号并清空缓存，旁路写入也不会遗漏失效。
                 with self._settings_cache_lock:
                     self._settings_rev += 1
+                    self._settings_cache.clear()
+                if committed:
+                    self._pending_settings_dirty = False
             if thread_id:
                 self._thread_revs[thread_id] = self._thread_revs.get(thread_id, 0) + 1
             if usage_mutation is not None or affects_usage or all_threads:
@@ -1362,6 +1477,37 @@ class HubDatabase:
                     file_changes_json TEXT NOT NULL DEFAULT '[]',
                     resume_context_json TEXT NOT NULL DEFAULT '[]'
                 );
+
+                -- 并行隔离融合与新 AI 裁决记录：记录每个子代理运行的合并策略、冲突与验证结果。
+                CREATE TABLE IF NOT EXISTS subagent_merge_records (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL DEFAULT '',
+                    message_id INTEGER,
+                    workspace_dir TEXT NOT NULL DEFAULT '',
+                    isolation_mode TEXT NOT NULL DEFAULT '',
+                    policy TEXT NOT NULL DEFAULT 'auto_last_intent',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    ours_refs_json TEXT NOT NULL DEFAULT '[]',
+                    conflict_files_json TEXT NOT NULL DEFAULT '[]',
+                    merged_files_json TEXT NOT NULL DEFAULT '[]',
+                    arbiter_model TEXT NOT NULL DEFAULT '',
+                    arbiter_decision TEXT NOT NULL DEFAULT '',
+                    arbiter_rationale TEXT NOT NULL DEFAULT '',
+                    high_risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+                    verify_passed INTEGER,
+                    verify_summary TEXT NOT NULL DEFAULT '',
+                    pre_merge_snap_dir TEXT NOT NULL DEFAULT '',
+                    theirs_snap_dir TEXT NOT NULL DEFAULT '',
+                    base_snap_dir TEXT NOT NULL DEFAULT '',
+                    error_text TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    reverted_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_subagent_merge_records_run ON subagent_merge_records(run_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_subagent_merge_records_thread ON subagent_merge_records(thread_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_subagent_merge_records_ws ON subagent_merge_records(workspace_dir, status, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS reported_context_windows (
                     engine TEXT NOT NULL, model TEXT NOT NULL, tokens INTEGER NOT NULL,
@@ -1566,7 +1712,7 @@ class HubDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_space_threads_thread ON space_threads(thread_id);
 
-                -- 事件触发器：poll 轮询型触发器带租约字段，支持多实例原子领取。
+                -- 事件触发器：poll 轮询型触发器带租约字段，支持蓝绿双槽原子领取。
                 CREATE TABLE IF NOT EXISTS event_triggers (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -1649,7 +1795,7 @@ class HubDatabase:
                     'snooze_until': 'REAL NOT NULL DEFAULT 0',
                     'engine_history_json': "TEXT NOT NULL DEFAULT '[]'",
                     'last_turn_changed_files_json': "TEXT NOT NULL DEFAULT '[]'",
-                    # 网页会话的 IM 来源元数据；空串兼容多实例与存量会话。
+                    # 网页会话的 IM 来源元数据；空串兼容蓝绿双槽与存量会话。
                     'im_source_json': "TEXT NOT NULL DEFAULT ''"}.items():
                 if name not in thread_cols:
                     conn.execute(f'ALTER TABLE threads ADD COLUMN {name} {definition}')
@@ -1939,6 +2085,16 @@ class HubDatabase:
                 updated_at=excluded.updated_at""",
                 ('thread_model_choice:' + thread_id, json.dumps(patch, ensure_ascii=False), time.time()))
 
+    def _write_thread_choice_for_conn(self, conn, thread_id, patch):
+        """实例级写入护栏：写 settings 表后置位标记，_after_write 自动失效配置缓存。
+
+        保留静态方法 ``_write_thread_choice`` 的原有签名，兼容外部直接调用。
+        """
+        self._write_thread_choice(conn, thread_id, patch)
+        if patch:
+            with self._revision_lock:
+                self._pending_settings_dirty = True
+
     @staticmethod
     def _parse_rel_path_list(raw) -> list[str]:
         """把 JSON 数组列解析为去空的相对路径字符串列表，非法内容安全回退为空列表。"""
@@ -2062,7 +2218,7 @@ class HubDatabase:
                     ),
                 )
                 if preferred_account_mode or preferred_account or subagent_override:
-                    self._write_thread_choice(conn, tid, dict(preferred_account_mode=preferred_account_mode,
+                    self._write_thread_choice_for_conn(conn, tid, dict(preferred_account_mode=preferred_account_mode,
                         preferred_account=preferred_account, subagent_override=subagent_override))
                 row = conn.execute("SELECT t.*, c.value_json AS _model_choice FROM threads t "
                     "LEFT JOIN settings c ON c.key='thread_model_choice:'||t.id WHERE t.id=?", (tid,)).fetchone()
@@ -2443,7 +2599,7 @@ class HubDatabase:
                 changed = conn.execute(f"UPDATE threads SET {', '.join(sets)} WHERE {condition}", vals)
                 if not changed.rowcount:
                     return None
-                self._write_thread_choice(conn, thread_id, choice)
+                self._write_thread_choice_for_conn(conn, thread_id, choice)
                 row = conn.execute(self._thread_query + " WHERE t.id = ?", (thread_id,)).fetchone()
                 updated = self._row_to_thread(row) if row else None
             self._after_write(thread_id=thread_id, affects_list=True, affects_settings=True)
@@ -3470,6 +3626,20 @@ class HubDatabase:
             if not rows:
                 return []
             run_ids = [row['id'] for row in rows]
+            # 批量挂载每个运行最新一条合并记录：单条 IN 查询，避免逐行 N+1。
+            latest_merges: dict[str, dict] = {}
+            for start in range(0, len(run_ids), 500):
+                batch = run_ids[start:start + 500]
+                marks = ','.join('?' for _ in batch)
+                merge_rows = conn.execute(
+                    f'SELECT * FROM subagent_merge_records WHERE run_id IN ({marks}) '
+                    'ORDER BY run_id ASC, created_at DESC, rowid DESC',
+                    batch,
+                ).fetchall()
+                for merge_row in merge_rows:
+                    key = str(merge_row['run_id'])
+                    if key not in latest_merges:
+                        latest_merges[key] = _merge_record(merge_row)
             children_by_parent: dict[str, list[dict]] = {}
             for start in range(0, len(run_ids), 500):
                 batch = run_ids[start:start + 500]
@@ -3525,6 +3695,7 @@ class HubDatabase:
         runs = []
         for row in rows:
             run = self._run_record(row, include_internal=include_internal, include_diff=include_diff)
+            run['merge_record'] = latest_merges.get(str(row['id']))
             children = children_by_parent.get(row['id'], [])
             run['children'] = children
             ancestors = []
@@ -3560,6 +3731,11 @@ class HubDatabase:
             row = conn.execute(self._run_detail_sql + ' WHERE r.id=?', (run_id,)).fetchone()
             if not row:
                 return None
+            merge_row = conn.execute(
+                'SELECT * FROM subagent_merge_records WHERE run_id=? '
+                'ORDER BY created_at DESC, rowid DESC LIMIT 1',
+                (run_id,),
+            ).fetchone()
             children = self._run_summaries(conn, 'r.parent_run_id=?', (run_id,))
             ancestors = conn.execute("""
                 WITH RECURSIVE chain(id, parent_run_id) AS (
@@ -3572,6 +3748,7 @@ class HubDatabase:
         run = self._run_record(row, include_internal=include_internal, include_diff=include_diff)
         run['children'] = children
         run['ancestors'] = [dict(item) for item in ancestors]
+        run['merge_record'] = _merge_record(merge_row) if merge_row else None
         child_updated_at = max((float(c.get('updated_at') or 0.0) for c in children), default=0.0)
         run['version'] = self._format_subagent_run_version(
             row['updated_at'], row['status'], row['tool_count'], row['finished_at'],
@@ -3580,6 +3757,238 @@ class HubDatabase:
             len(children), child_updated_at,
         )
         return run
+
+    # ---------- 并行隔离融合与新 AI 裁决记录（subagent_merge_records） ----------
+
+    _merge_record = staticmethod(_merge_record)
+
+    def create_subagent_merge_record(
+        self,
+        merge_id: str,
+        run_id: str,
+        *,
+        thread_id: str = '',
+        message_id: int | None = None,
+        workspace_dir: str = '',
+        isolation_mode: str = '',
+        policy: str = 'auto_last_intent',
+        status: str = 'pending',
+        ours_refs: list | None = None,
+        conflict_files: list | None = None,
+        merged_files: list | None = None,
+        arbiter_model: str = '',
+        arbiter_decision: str = '',
+        arbiter_rationale: str = '',
+        high_risk_reasons: list | None = None,
+        verify_passed: bool | None = None,
+        verify_summary: str = '',
+        pre_merge_snap_dir: str = '',
+        theirs_snap_dir: str = '',
+        base_snap_dir: str = '',
+        error_text: str = '',
+    ) -> dict:
+        """新建一条子代理合并记录并返回解码后的字典。"""
+        mid = str(merge_id or uuid.uuid4().hex[:16]).strip()
+        rid = str(run_id or '').strip()
+        if not rid:
+            raise ValueError('run_id 不能为空')
+        tid = str(thread_id or '').strip()
+        now = time.time()
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO subagent_merge_records (
+                        id, run_id, thread_id, message_id, workspace_dir, isolation_mode,
+                        policy, status, ours_refs_json, conflict_files_json, merged_files_json,
+                        arbiter_model, arbiter_decision, arbiter_rationale, high_risk_reasons_json,
+                        verify_passed, verify_summary, pre_merge_snap_dir, theirs_snap_dir,
+                        base_snap_dir, error_text, created_at, updated_at, reverted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        mid, rid, tid,
+                        None if message_id is None else int(message_id),
+                        str(workspace_dir or ''), str(isolation_mode or ''),
+                        str(policy or 'auto_last_intent'), str(status or 'pending'),
+                        _merge_record_json_list(ours_refs),
+                        _merge_record_json_list(conflict_files),
+                        _merge_record_json_list(merged_files),
+                        str(arbiter_model or ''), str(arbiter_decision or ''),
+                        str(arbiter_rationale or ''),
+                        _merge_record_json_list(high_risk_reasons),
+                        None if verify_passed is None else (1 if verify_passed else 0),
+                        str(verify_summary or ''), str(pre_merge_snap_dir or ''),
+                        str(theirs_snap_dir or ''), str(base_snap_dir or ''),
+                        str(error_text or ''), now, now,
+                    ),
+                )
+                row = conn.execute(
+                    'SELECT * FROM subagent_merge_records WHERE id=?', (mid,)
+                ).fetchone()
+                created = _merge_record(row)
+            # 涉及 thread_id 时同步递增对应会话修订号，保证双槽蓝绿可见。
+            self._after_write(thread_id=tid or None)
+            return created
+
+    def update_subagent_merge_record(self, merge_id: str, **fields) -> dict | None:
+        """按白名单字段更新合并记录，自动序列化 JSON 字段并刷新 updated_at。"""
+        mid = str(merge_id or '').strip()
+        sets: list[str] = []
+        vals: list[Any] = []
+        for key, value in fields.items():
+            if key not in _MERGE_RECORD_UPDATE_FIELDS:
+                continue
+            if key in _MERGE_RECORD_JSON_FIELDS:
+                sets.append(f'{_MERGE_RECORD_JSON_FIELDS[key]}=?')
+                vals.append(_merge_record_json_list(value))
+            elif key == 'verify_passed':
+                sets.append('verify_passed=?')
+                vals.append(None if value is None else (1 if value else 0))
+            elif key == 'message_id':
+                sets.append('message_id=?')
+                vals.append(None if value is None else int(value))
+            elif key == 'reverted_at':
+                sets.append('reverted_at=?')
+                vals.append(None if value is None else float(value))
+            else:
+                if value is None:
+                    continue
+                sets.append(f'{key}=?')
+                vals.append(str(value))
+        with self._lock:
+            self._before_write()
+            with self._connect() as conn:
+                row = conn.execute(
+                    'SELECT * FROM subagent_merge_records WHERE id=?', (mid,)
+                ).fetchone()
+                if row is None:
+                    return None
+                old_thread_id = str(row['thread_id'] or '').strip()
+                if not sets:
+                    return _merge_record(row)
+                sets.append('updated_at=?')
+                vals.append(time.time())
+                vals.append(mid)
+                conn.execute(
+                    f"UPDATE subagent_merge_records SET {', '.join(sets)} WHERE id=?",
+                    vals,
+                )
+                fresh = conn.execute(
+                    'SELECT * FROM subagent_merge_records WHERE id=?', (mid,)
+                ).fetchone()
+                updated = _merge_record(fresh) if fresh else None
+            if updated is not None:
+                new_thread_id = str(updated.get('thread_id') or '').strip()
+                # 只要更新成功就无条件刷新写入版本；thread_id 为空时传 None。
+                self._after_write(thread_id=new_thread_id or None)
+                if old_thread_id and old_thread_id != new_thread_id:
+                    self._after_write(thread_id=old_thread_id)
+            return updated
+
+    def get_subagent_merge_record(self, merge_id: str) -> dict | None:
+        """按主键查询单条合并记录。"""
+        mid = str(merge_id or '').strip()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM subagent_merge_records WHERE id=?', (mid,)
+            ).fetchone()
+            return _merge_record(row) if row else None
+
+    def get_latest_merge_for_run(self, run_id: str) -> dict | None:
+        """获取指定子代理运行最新一条合并记录。"""
+        rid = str(run_id or '').strip()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM subagent_merge_records WHERE run_id=? '
+                'ORDER BY created_at DESC, rowid DESC LIMIT 1',
+                (rid,),
+            ).fetchone()
+            return _merge_record(row) if row else None
+
+    def list_subagent_merge_records_for_run(self, run_id: str) -> list[dict]:
+        """按创建时间倒序列出指定运行的全部合并记录。"""
+        rid = str(run_id or '').strip()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                'SELECT * FROM subagent_merge_records WHERE run_id=? '
+                'ORDER BY created_at DESC, rowid DESC',
+                (rid,),
+            ).fetchall()
+            return [_merge_record(row) for row in rows]
+
+    def list_subagent_merge_records_for_thread(
+        self, thread_id: str, *, limit: int = 30
+    ) -> list[dict]:
+        """按创建时间倒序列出指定会话最近的合并记录。"""
+        tid = str(thread_id or '').strip()
+        try:
+            cap = max(1, min(int(limit), 1000))
+        except (TypeError, ValueError, OverflowError):
+            cap = 30
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                'SELECT * FROM subagent_merge_records WHERE thread_id=? '
+                'ORDER BY created_at DESC, rowid DESC LIMIT ?',
+                (tid, cap),
+            ).fetchall()
+            return [_merge_record(row) for row in rows]
+
+    def list_recent_merged_runs_for_workspace(
+        self,
+        workspace_dir: str,
+        *,
+        since_ts: float = 0.0,
+        exclude_run_id: str = '',
+        limit: int = 10,
+    ) -> list[dict]:
+        """查询工作区近期已合入记录，并关联 subagent_runs 补充任务指令与时间戳。
+
+        仅返回 clean_merged / arbiter_merged / switched 状态，供新 AI 裁决时
+        获知先合入方（Ours）的原始用户指令（task）、运行创建时间（run_created_at）、
+        变更摘要（change_summary）与变更文件（changed_files）。
+        """
+        ws = str(workspace_dir or '').strip()
+        if not ws:
+            return []
+        try:
+            since = float(since_ts)
+        except (TypeError, ValueError, OverflowError):
+            since = 0.0
+        try:
+            cap = max(1, min(int(limit), 1000))
+        except (TypeError, ValueError, OverflowError):
+            cap = 10
+        exclude = str(exclude_run_id or '').strip()
+        statuses = ('clean_merged', 'arbiter_merged', 'switched')
+        marks = ','.join('?' for _ in statuses)
+        sql = (
+            'SELECT m.*, r.task AS task, r.created_at AS run_created_at, '
+            'r.change_summary AS change_summary, r.changed_files_json AS changed_files_json '
+            'FROM subagent_merge_records m '
+            'LEFT JOIN subagent_runs r ON r.id = m.run_id '
+            f'WHERE m.workspace_dir=? AND m.status IN ({marks}) AND m.created_at >= ?'
+        )
+        params: list[Any] = [ws, *statuses, since]
+        if exclude:
+            sql += ' AND m.run_id != ?'
+            params.append(exclude)
+        sql += ' ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?'
+        params.append(cap)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out: list[dict] = []
+        for row in rows:
+            raw = dict(row)
+            changed_raw = raw.pop('changed_files_json', '[]')
+            item = _merge_record(raw)
+            item['task'] = str(item.get('task') or '')
+            item['run_created_at'] = item.get('run_created_at')
+            item['change_summary'] = str(item.get('change_summary') or '')
+            item['changed_files'] = _json_value(changed_raw, [])
+            out.append(item)
+        return out
 
     def _messages_with_runs(self, thread_id, rows):
         messages = [self._row_to_message(row) for row in rows]
@@ -3984,39 +4393,123 @@ class HubDatabase:
                 return None
         return msg_ids, run_ids
 
+    @staticmethod
+    def _read_usage_cursor_meta(conn):
+        """读取增量发现所需的水位元数据：表行数、最大主键与最大更新时间。"""
+        m_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM messages"
+        ).fetchone()
+        r_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(updated_at), 0) "
+            "FROM subagent_runs"
+        ).fetchone()
+        return (
+            int(m_row[0] or 0),
+            int(m_row[1] or 0),
+            int(r_row[0] or 0),
+            int(r_row[1] or 0),
+            float(r_row[2] or 0.0),
+        )
+
+    def _discover_external_usage_delta_ids(self, conn, state):
+        """跨进程增量发现：核对行数防止删除遗漏，再按主键与时间水位筛候选变更键。"""
+        cursor = self._read_usage_cursor_meta(conn)
+        prev_msg_count = state.get('msg_table_count')
+        prev_run_count = state.get('run_table_count')
+        if prev_msg_count is None or prev_run_count is None:
+            return None
+        msg_count, _max_msg_id, run_count, _max_run_rowid, _max_run_updated_at = cursor
+        if msg_count < int(prev_msg_count) or run_count < int(prev_run_count):
+            # 行数下降说明发生物理删除，直接回退全量重扫。
+            return None
+        max_msg_id = int(state.get('max_msg_id') or 0)
+        last_sync_ts = int(state.get('last_sync_ts') or 0)
+        thread_ts = max(0, last_sync_ts - 120)
+        tail_id = max(0, max_msg_id - 32)
+        cand_msg_ids: set[int] = set()
+        for row in conn.execute(
+            "SELECT id FROM messages WHERE role='assistant' AND id > ? "
+            "UNION "
+            "SELECT m.id FROM messages m WHERE m.role='assistant' AND ("
+            "m.thread_id IN (SELECT thread_id FROM active_run_leases) "
+            "OR m.thread_id IN (SELECT id FROM threads WHERE updated_at >= ?) "
+            "OR m.id > ?)",
+            (max_msg_id, thread_ts, tail_id),
+        ):
+            cand_msg_ids.add(int(row[0]))
+        max_run_rowid = int(state.get('max_run_rowid') or 0)
+        max_run_updated_at = float(state.get('max_run_updated_at') or 0.0)
+        run_ts = max(0.0, max_run_updated_at - 5.0)
+        cand_run_ids: set[str] = set()
+        for row in conn.execute(
+            "SELECT id FROM subagent_runs WHERE rowid > ? OR updated_at >= ?",
+            (max_run_rowid, run_ts),
+        ):
+            cand_run_ids.add(str(row[0]))
+        if len(cand_msg_ids) + len(cand_run_ids) > 800:
+            # 候选集合过大时直接全量重扫更稳妥，避免长事务占用。
+            return None
+        return cand_msg_ids, cand_run_ids, cursor
+
     def _refresh_usage_rows_state_locked(self, conn, rev):
-        """在持有 _usage_cache_lock 时维护全历史归一化计费行缓存，仅增量读取变更行。"""
+        """在持有 _usage_cache_lock 时维护全历史归一化计费行缓存，优先增量刷新并自校验。"""
         multipliers = _usage_multipliers(conn)
         state = self._usage_rows_state
         with self._revision_lock:
             current_seq = self._usage_mutation_seq
-        full = state is None or state['rev'][0] != rev[0] or state['multipliers'] != multipliers
-        hints = None
-        if not full:
+        full = (state is None or state['multipliers'] != multipliers
+                or state.get('msg_table_count') is None
+                or state.get('run_table_count') is None)
+        if not full and state is not None:
+            external_changed = rev != state['rev']
             pending = self._pending_usage_mutations(state['mutation_seq'])
             if pending is None:
                 full = True
             else:
                 current_seq, hints = pending
-                if rev != state['rev'] and not hints:
-                    full = True
-                elif hints:
+                if not hints and not external_changed:
+                    state['rev'] = rev
+                    state['mutation_seq'] = current_seq
+                    state['multipliers'] = dict(multipliers)
+                    return
+                msg_ids: set[int] = set()
+                run_ids: set[str] = set()
+                if hints:
                     parsed = self._split_usage_hints(hints)
                     if parsed is None:
                         full = True
                     else:
                         msg_ids, run_ids = parsed
-                        msg_records = state['msg_records']
-                        run_records = state['run_records']
-                        fetched = _usage_rows_by_keys(conn, sorted(msg_ids), sorted(run_ids))
+                cursor_meta = None
+                if not full and external_changed:
+                    # 跨进程写入优先按水位增量发现；候选为空或不可判定时回退全量。
+                    discovered = self._discover_external_usage_delta_ids(conn, state)
+                    if discovered is None:
+                        full = True
+                    else:
+                        delta_msgs, delta_runs, cursor_meta = discovered
+                        msg_ids |= delta_msgs
+                        run_ids |= delta_runs
+                        if not msg_ids and not run_ids:
+                            full = True
+                if not full:
+                    msg_records = state['msg_records']
+                    run_records = state['run_records']
+                    msg_raw = state.get('msg_raw')
+                    run_raw = state.get('run_raw')
+                    if not isinstance(msg_raw, dict) or not isinstance(run_raw, dict):
+                        full = True
+                    else:
                         all_time = state['all_time']
+                        fetched = _usage_rows_by_keys(
+                            conn, sorted(msg_ids), sorted(run_ids))
 
-                        def drop(records, key):
+                        def drop_record(records, key):
                             old_rec = records.pop(key, None)
                             if old_rec is not None:
                                 self._adjust_all_time(all_time, old_rec, -1)
 
-                        def upsert(records, key, new_rec):
+                        def upsert_record(records, key, new_rec):
                             old_rec = records.get(key)
                             if old_rec is not None:
                                 self._adjust_all_time(all_time, old_rec, -1)
@@ -4026,37 +4519,49 @@ class HubDatabase:
                         seen_msg: set[int] = set()
                         seen_run: set[str] = set()
                         for row in fetched:
+                            raw_values = _usage_raw_tuple(row)
                             if row['is_subagent']:
                                 rid = str(row['run_id'])
                                 seen_run.add(rid)
                                 rec = _usage_record(row, multipliers)
                                 if rec is None:
-                                    drop(run_records, rid)
+                                    drop_record(run_records, rid)
                                 else:
-                                    upsert(run_records, rid, rec)
+                                    upsert_record(run_records, rid, rec)
+                                run_raw[rid] = raw_values
                             else:
                                 mid = int(row['msg_id'])
                                 seen_msg.add(mid)
                                 rec = _usage_record(row, multipliers)
                                 if rec is None:
-                                    drop(msg_records, mid)
+                                    drop_record(msg_records, mid)
                                 else:
-                                    upsert(msg_records, mid, rec)
+                                    upsert_record(msg_records, mid, rec)
+                                msg_raw[mid] = raw_values
                         for mid in msg_ids:
                             if mid not in seen_msg:
-                                drop(msg_records, mid)
+                                drop_record(msg_records, mid)
+                                msg_raw.pop(mid, None)
                         for rid in run_ids:
                             if rid not in seen_run:
-                                drop(run_records, rid)
-                        state['rev'] = rev
-                        state['mutation_seq'] = current_seq
-                        state['multipliers'] = dict(multipliers)
-                        return
-                else:
-                    state['rev'] = rev
-                    state['mutation_seq'] = current_seq
-                    state['multipliers'] = dict(multipliers)
-                    return
+                                drop_record(run_records, rid)
+                                run_raw.pop(rid, None)
+                        if _usage_raw_matches_checksum(
+                                msg_raw, run_raw, _usage_source_checksum(conn)):
+                            if cursor_meta is None:
+                                cursor_meta = self._read_usage_cursor_meta(conn)
+                            state['rev'] = rev
+                            state['mutation_seq'] = current_seq
+                            state['multipliers'] = dict(multipliers)
+                            state['max_msg_id'] = cursor_meta[1]
+                            state['msg_table_count'] = cursor_meta[0]
+                            state['last_sync_ts'] = int(time.time())
+                            state['max_run_rowid'] = cursor_meta[3]
+                            state['max_run_updated_at'] = cursor_meta[4]
+                            state['run_table_count'] = cursor_meta[2]
+                            return
+                        # 增量结果与同口径 SQL 聚合不一致时，自动回退全量重扫。
+                        full = True
         if not full and state is not None:
             state['rev'] = rev
             state['mutation_seq'] = current_seq
@@ -4065,15 +4570,26 @@ class HubDatabase:
         msg_records: dict[int, dict[str, Any]] = {}
         run_records: dict[str, dict[str, Any]] = {}
         all_time: dict[str, dict[str, Any]] = {}
+        msg_raw: dict[int, tuple] = {}
+        run_raw: dict[str, tuple] = {}
         for row in _usage_rows_all(conn):
+            raw_values = _usage_raw_tuple(row)
             rec = _usage_record(row, multipliers)
-            if rec is None:
-                continue
-            if rec['is_subagent']:
-                run_records[str(rec['run_id'])] = rec
+            if row['is_subagent']:
+                rid = str(row['run_id'])
+                run_raw[rid] = raw_values
+                if rec is None:
+                    continue
+                run_records[rid] = rec
+                self._adjust_all_time(all_time, rec, 1)
             else:
-                msg_records[int(rec['msg_id'])] = rec
-            self._adjust_all_time(all_time, rec, 1)
+                mid = int(row['msg_id'])
+                msg_raw[mid] = raw_values
+                if rec is None:
+                    continue
+                msg_records[mid] = rec
+                self._adjust_all_time(all_time, rec, 1)
+        cursor_meta = self._read_usage_cursor_meta(conn)
         self._usage_rows_state = {
             'rev': rev,
             'mutation_seq': current_seq,
@@ -4081,6 +4597,14 @@ class HubDatabase:
             'msg_records': msg_records,
             'run_records': run_records,
             'all_time': all_time,
+            'msg_raw': msg_raw,
+            'run_raw': run_raw,
+            'max_msg_id': cursor_meta[1],
+            'msg_table_count': cursor_meta[0],
+            'last_sync_ts': int(time.time()),
+            'max_run_rowid': cursor_meta[3],
+            'max_run_updated_at': cursor_meta[4],
+            'run_table_count': cursor_meta[2],
         }
 
     @staticmethod
@@ -4137,15 +4661,19 @@ class HubDatabase:
                     THEN NULLIF(TRIM(json_extract(stage_metrics_json, '$.account_name')), '') END"""
     _ACCOUNT_BILLING_NAME_SQL = """CASE WHEN json_valid(stage_metrics_json)
                     THEN NULLIF(TRIM(json_extract(stage_metrics_json, '$.billing_provider_name')), '') END"""
+    _ACCOUNT_SEGMENTS_SQL = """CASE WHEN json_valid(stage_metrics_json)
+                    THEN json_extract(stage_metrics_json, '$.account_usage_segments') END"""
     _ACCOUNT_MESSAGE_COLUMNS = f"""id, {_ACCOUNT_ID_SQL} AS account_id,
                 {_ACCOUNT_LABEL_SQL} AS account_label,
                 {_ACCOUNT_NAME_SQL} AS account_name,
                 {_ACCOUNT_BILLING_NAME_SQL} AS billing_provider_name,
+                {_ACCOUNT_SEGMENTS_SQL} AS account_usage_segments_json,
                 created_at"""
     _ACCOUNT_RUN_COLUMNS = f"""id, {_ACCOUNT_ID_SQL} AS account_id,
                 {_ACCOUNT_LABEL_SQL} AS account_label,
                 {_ACCOUNT_NAME_SQL} AS account_name,
                 {_ACCOUNT_BILLING_NAME_SQL} AS billing_provider_name,
+                {_ACCOUNT_SEGMENTS_SQL} AS account_usage_segments_json,
                 created_at"""
 
     @staticmethod
@@ -4179,6 +4707,163 @@ class HubDatabase:
             'cost_usd': float(rec['cost'] or 0.0),
             'created_at': rec['created_at'],
         }
+
+    @staticmethod
+    def _segment_int(value) -> int:
+        """容错读取历史分段中的非负整数用量字段。"""
+        if value is None or isinstance(value, bool):
+            return 0
+        try:
+            num = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if not math.isfinite(num) or num <= 0:
+            return 0
+        return int(num)
+
+    @staticmethod
+    def _segment_cost(value) -> float:
+        """容错读取历史分段中的非负费用字段。"""
+        if value is None or isinstance(value, bool):
+            return 0.0
+        try:
+            num = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not math.isfinite(num) or num <= 0:
+            return 0.0
+        return num
+
+    @staticmethod
+    def _segment_timestamp(value) -> float | None:
+        """容错读取分段起止时间，仅接受有限正数（含数字字符串）。"""
+        if value is None or value == '' or isinstance(value, bool):
+            return None
+        try:
+            num = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(num) or num <= 0:
+            return None
+        return num
+
+    @classmethod
+    def _valid_historical_name(cls, candidate, account_id: str) -> str:
+        """过滤空值、占位名、与账号 ID 相同及 32 位十六进制 UUID 的历史名。"""
+        name = str(candidate or '').strip()
+        if (name and name != '__untracked__'
+                and name.lower() != 'default'
+                and name != account_id
+                and not re.fullmatch(r'[0-9a-fA-F]{32}', name)):
+            return name
+        return ''
+
+    @staticmethod
+    def _parse_account_usage_segments(raw) -> list:
+        """容错解析 stage_metrics_json.account_usage_segments 列。"""
+        if raw is None or raw == '':
+            return []
+        if isinstance(raw, (bytes, bytearray)):
+            try:
+                raw = raw.decode('utf-8', errors='replace')
+            except Exception:
+                return []
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return []
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                return []
+        elif isinstance(raw, (list, tuple)):
+            parsed = raw
+        else:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return parsed
+
+    @classmethod
+    def _account_records(cls, rec, meta_row) -> list[dict[str, Any]]:
+        """把单条统计记录按中途切号分段拆成多条账号归属记录，旧数据保持原单条口径。"""
+        base = cls._account_record(rec, meta_row)
+        raw_segments = None
+        if meta_row is not None:
+            try:
+                raw_segments = meta_row['account_usage_segments_json']
+            except (KeyError, IndexError, TypeError):
+                raw_segments = None
+        segments = cls._parse_account_usage_segments(raw_segments)
+        if not segments:
+            return [base]
+
+        counts = rec['counts']
+        total_counts = [int(counts[0] or 0), int(counts[1] or 0),
+                        int(counts[2] or 0), int(counts[3] or 0)]
+        total_cost = float(rec['cost'] or 0.0)
+        used_counts = [0, 0, 0, 0]
+        used_cost = 0.0
+        records: list[dict[str, Any]] = []
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            seg_account = str(seg.get('account_id') or '').strip()
+            seg_counts = [
+                cls._segment_int(seg.get('input_tokens')),
+                cls._segment_int(seg.get('cached_tokens')),
+                cls._segment_int(seg.get('output_tokens')),
+                cls._segment_int(seg.get('reasoning_tokens')),
+            ]
+            seg_cost = cls._segment_cost(seg.get('cost_usd'))
+            if not any(seg_counts) and seg_cost <= 0:
+                continue
+            # account_id 为空的历史段无法归属到具体账号：不生成记录，也不从当前增量扣减，
+            # 避免该部分消耗凭空丢失，确保各账号之和仍与全站总计一致。
+            if not seg_account:
+                continue
+            for idx in range(4):
+                used_counts[idx] += seg_counts[idx]
+            used_cost += seg_cost
+            seg_created = None
+            for ts_key in ('ended_at', 'started_at'):
+                ts = cls._segment_timestamp(seg.get(ts_key))
+                if ts is not None:
+                    seg_created = ts
+                    break
+            if seg_created is None:
+                seg_created = rec['created_at']
+            seg_model = seg.get('model') or rec['model']
+            records.append({
+                'account_id': seg_account,
+                'historical_account_name': cls._valid_historical_name(
+                    seg.get('account_label'), seg_account),
+                'engine': rec['engine'],
+                'model': str(seg_model or ''),
+                'input_tokens': seg_counts[0],
+                'cached_tokens': seg_counts[1],
+                'output_tokens': seg_counts[2],
+                'reasoning_tokens': seg_counts[3],
+                'cost_usd': seg_cost,
+                'created_at': seg_created,
+            })
+        if not records:
+            return [base]
+
+        # 当前账号增量 = 总值 - 全部已归属历史段之和，逐项截断到 >= 0。
+        rem_counts = [max(0, total_counts[idx] - used_counts[idx]) for idx in range(4)]
+        rem_cost = total_cost - used_cost
+        if not math.isfinite(rem_cost) or rem_cost <= 1e-9:
+            rem_cost = 0.0
+        if any(rem_counts) or rem_cost > 0:
+            remainder = dict(base)
+            remainder['input_tokens'] = rem_counts[0]
+            remainder['cached_tokens'] = rem_counts[1]
+            remainder['output_tokens'] = rem_counts[2]
+            remainder['reasoning_tokens'] = rem_counts[3]
+            remainder['cost_usd'] = rem_cost
+            records.append(remainder)
+        return records
 
     def _load_account_meta(self, conn, msg_ids=None, run_ids=None):
         """读取账号归属元数据；全量模式扫描全部符合条件的行，增量模式按主键补查。"""
@@ -4221,73 +4906,108 @@ class HubDatabase:
         return (int(m_row[0]), int(m_row[1]), int(r_row[0]), int(r_row[1]))
 
     def _refresh_account_usage_state_locked(self, conn, rev, current_seq, signature):
-        """维护按账号聚合的逐行缓存，复用主统计归一化结果确保过滤与计费口径一致。"""
+        """维护按账号聚合的逐行缓存，优先跨进程增量刷新并做同口径自校验。"""
         multipliers = _usage_multipliers(conn)
         state = self._account_usage_state
-        full = (state is None or state['rev'][0] != rev[0]
-                or state.get('multipliers') != multipliers)
-        hints = None
-        if not full:
+        full = (state is None or state.get('multipliers') != multipliers
+                or state.get('msg_table_count') is None
+                or state.get('run_table_count') is None)
+        if not full and state is not None:
+            external_changed = state['signature'] != signature or rev != state['rev']
             pending = self._pending_usage_mutations(state['mutation_seq'])
             if pending is None:
                 full = True
             else:
                 seq_now, hints = pending
                 current_seq = seq_now
-                if state['signature'] != signature and not hints:
-                    full = True
-                elif rev != state['rev'] and not hints:
-                    full = True
-                elif hints:
-                    parsed = self._split_usage_hints(hints)
-                    if parsed is None:
-                        full = True
-                    else:
-                        msg_ids, run_ids = parsed
-                        msg_records = state['msg_records']
-                        run_records = state['run_records']
-                        seen_msg: set[int] = set()
-                        seen_run: set[str] = set()
-                        fetched = _usage_rows_by_keys(conn, sorted(msg_ids), sorted(run_ids))
-                        msg_meta, run_meta = self._load_account_meta(conn, msg_ids, run_ids)
-                        for row in fetched:
-                            rec = _usage_record(row, multipliers)
-                            if row['is_subagent']:
-                                rid = str(row['run_id'])
-                                seen_run.add(rid)
-                                meta = run_meta.get(rid)
-                                if rec is None or meta is None:
-                                    run_records.pop(rid, None)
-                                else:
-                                    run_records[rid] = self._account_record(rec, meta)
-                            else:
-                                mid = int(row['msg_id'])
-                                seen_msg.add(mid)
-                                meta = msg_meta.get(mid)
-                                if rec is None or meta is None:
-                                    msg_records.pop(mid, None)
-                                else:
-                                    msg_records[mid] = self._account_record(rec, meta)
-                        for mid in msg_ids:
-                            if mid not in seen_msg:
-                                msg_records.pop(mid, None)
-                        for rid in run_ids:
-                            if rid not in seen_run:
-                                run_records.pop(rid, None)
-                        changed = bool(msg_ids or run_ids)
-                        state['rev'] = rev
-                        state['mutation_seq'] = current_seq
-                        state['signature'] = signature
-                        state['multipliers'] = dict(multipliers)
-                        if changed:
-                            self._account_usage_result_cache.clear()
-                        return
-                else:
+                if not hints and not external_changed:
                     state['rev'] = rev
                     state['mutation_seq'] = current_seq
                     state['signature'] = signature
                     state['multipliers'] = dict(multipliers)
                     return
+                msg_ids: set[int] = set()
+                run_ids: set[str] = set()
+                if hints:
+                    parsed = self._split_usage_hints(hints)
+                    if parsed is None:
+                        full = True
+                    else:
+                        msg_ids, run_ids = parsed
+                cursor_meta = None
+                if not full and external_changed:
+                    # 跨进程写入优先按水位增量发现；候选为空或不可判定时回退全量。
+                    discovered = self._discover_external_usage_delta_ids(conn, state)
+                    if discovered is None:
+                        full = True
+                    else:
+                        delta_msgs, delta_runs, cursor_meta = discovered
+                        msg_ids |= delta_msgs
+                        run_ids |= delta_runs
+                        if not msg_ids and not run_ids:
+                            full = True
+                if not full:
+                    msg_records = state['msg_records']
+                    run_records = state['run_records']
+                    msg_raw = state.get('msg_raw')
+                    run_raw = state.get('run_raw')
+                    if not isinstance(msg_raw, dict) or not isinstance(run_raw, dict):
+                        full = True
+                    else:
+                        seen_msg: set[int] = set()
+                        seen_run: set[str] = set()
+                        fetched = _usage_rows_by_keys(
+                            conn, sorted(msg_ids), sorted(run_ids))
+                        msg_meta, run_meta = self._load_account_meta(conn, msg_ids, run_ids)
+                        for row in fetched:
+                            raw_values = _usage_raw_tuple(row)
+                            rec = _usage_record(row, multipliers)
+                            if row['is_subagent']:
+                                rid = str(row['run_id'])
+                                seen_run.add(rid)
+                                run_raw[rid] = raw_values
+                                meta = run_meta.get(rid)
+                                if rec is None or meta is None:
+                                    run_records.pop(rid, None)
+                                else:
+                                    run_records[rid] = self._account_records(rec, meta)
+                            else:
+                                mid = int(row['msg_id'])
+                                seen_msg.add(mid)
+                                msg_raw[mid] = raw_values
+                                meta = msg_meta.get(mid)
+                                if rec is None or meta is None:
+                                    msg_records.pop(mid, None)
+                                else:
+                                    msg_records[mid] = self._account_records(rec, meta)
+                        for mid in msg_ids:
+                            if mid not in seen_msg:
+                                msg_records.pop(mid, None)
+                                msg_raw.pop(mid, None)
+                        for rid in run_ids:
+                            if rid not in seen_run:
+                                run_records.pop(rid, None)
+                                run_raw.pop(rid, None)
+                        if _usage_raw_matches_checksum(
+                                msg_raw, run_raw, _usage_source_checksum(conn)):
+                            if cursor_meta is None:
+                                cursor_meta = self._read_usage_cursor_meta(conn)
+                            changed = bool(msg_ids or run_ids)
+                            state['rev'] = rev
+                            state['mutation_seq'] = current_seq
+                            state['signature'] = signature
+                            state['multipliers'] = dict(multipliers)
+                            state['max_msg_id'] = cursor_meta[1]
+                            state['msg_table_count'] = cursor_meta[0]
+                            state['last_sync_ts'] = int(time.time())
+                            state['max_run_rowid'] = cursor_meta[3]
+                            state['max_run_updated_at'] = cursor_meta[4]
+                            state['run_table_count'] = cursor_meta[2]
+                            if changed:
+                                self._account_usage_result_cache.clear()
+                            return
+                        # 增量结果与同口径 SQL 聚合不一致时，自动回退全量重扫。
+                        full = True
         if not full and state is not None:
             state['rev'] = rev
             state['mutation_seq'] = current_seq
@@ -4303,17 +5023,19 @@ class HubDatabase:
             usage_seq = self._usage_mutation_seq
         if (usage_state is None or usage_state['rev'] != rev
                 or usage_state['mutation_seq'] != usage_seq
-                or usage_state.get('multipliers') != multipliers):
+                or usage_state.get('multipliers') != multipliers
+                or usage_state.get('msg_table_count') is None):
             self._refresh_usage_rows_state_locked(conn, rev)
             usage_state = self._usage_rows_state
         for mid, rec in usage_state['msg_records'].items():
             meta = msg_meta.get(mid)
             if meta is not None:
-                msg_records[mid] = self._account_record(rec, meta)
+                msg_records[mid] = self._account_records(rec, meta)
         for rid, rec in usage_state['run_records'].items():
             meta = run_meta.get(rid)
             if meta is not None:
-                run_records[rid] = self._account_record(rec, meta)
+                run_records[rid] = self._account_records(rec, meta)
+        cursor_meta = self._read_usage_cursor_meta(conn)
         self._account_usage_state = {
             'rev': rev,
             'mutation_seq': current_seq,
@@ -4321,8 +5043,31 @@ class HubDatabase:
             'multipliers': dict(multipliers),
             'msg_records': msg_records,
             'run_records': run_records,
+            'msg_raw': dict(usage_state.get('msg_raw') or {}),
+            'run_raw': dict(usage_state.get('run_raw') or {}),
+            'max_msg_id': cursor_meta[1],
+            'msg_table_count': cursor_meta[0],
+            'last_sync_ts': int(time.time()),
+            'max_run_rowid': cursor_meta[3],
+            'max_run_updated_at': cursor_meta[4],
+            'run_table_count': cursor_meta[2],
         }
         self._account_usage_result_cache.clear()
+
+    def _ensure_account_usage_state_locked(self, rev, signature):
+        """在持有 _usage_cache_lock 时确保账号逐行缓存与指定版本/签名同步。"""
+        state = self._account_usage_state
+        with self._revision_lock:
+            current_seq = self._usage_mutation_seq
+        need = (state is None or state['rev'] != rev
+                or state['mutation_seq'] != current_seq
+                or state['signature'] != signature)
+        if need:
+            with closing(self._reader()) as conn:
+                conn.execute('BEGIN')
+                self._refresh_account_usage_state_locked(conn, rev, current_seq, signature)
+            state = self._account_usage_state
+        return state
 
     @staticmethod
     def _clone_account_usage_rows(rows):
@@ -4331,45 +5076,49 @@ class HubDatabase:
     def _aggregate_account_usage(self, state, cutoff):
         groups: dict[tuple[str, str, str], list] = {}
         for records in (state['msg_records'], state['run_records']):
-            for rec in records.values():
-                created = rec['created_at']
-                if cutoff is not None:
-                    try:
-                        if not (float(created) >= cutoff):
-                            continue
-                    except (TypeError, ValueError):
+            for rec_or_list in records.values():
+                rec_items = rec_or_list if isinstance(rec_or_list, list) else (rec_or_list,)
+                for rec in rec_items:
+                    if not isinstance(rec, dict):
                         continue
-                key = (rec['account_id'], rec['engine'], rec['model'])
-                slot = groups.get(key)
-                if slot is None:
-                    try:
-                        historical_ts = float(created)
-                    except (TypeError, ValueError):
-                        historical_ts = float('-inf')
-                    groups[key] = [
-                        rec['input_tokens'], rec['cached_tokens'], rec['output_tokens'],
-                        rec['reasoning_tokens'], 1, rec['cost_usd'], created,
-                        rec.get('historical_account_name', ''), historical_ts,
-                    ]
-                else:
-                    slot[0] += rec['input_tokens']
-                    slot[1] += rec['cached_tokens']
-                    slot[2] += rec['output_tokens']
-                    slot[3] += rec['reasoning_tokens']
-                    slot[4] += 1
-                    slot[5] += rec['cost_usd']
-                    if created is not None and (slot[6] is None or created > slot[6]):
-                        slot[6] = created
-                    # 较新的无标签记录不能清空该账号模型组已提取的历史名。
-                    historical_name = rec.get('historical_account_name', '')
-                    if historical_name:
+                    created = rec['created_at']
+                    if cutoff is not None:
+                        try:
+                            if not (float(created) >= cutoff):
+                                continue
+                        except (TypeError, ValueError):
+                            continue
+                    key = (rec['account_id'], rec['engine'], rec['model'])
+                    slot = groups.get(key)
+                    if slot is None:
                         try:
                             historical_ts = float(created)
                         except (TypeError, ValueError):
                             historical_ts = float('-inf')
-                        if historical_ts >= slot[8]:
-                            slot[7] = historical_name
-                            slot[8] = historical_ts
+                        groups[key] = [
+                            rec['input_tokens'], rec['cached_tokens'], rec['output_tokens'],
+                            rec['reasoning_tokens'], 1, rec['cost_usd'], created,
+                            rec.get('historical_account_name', ''), historical_ts,
+                        ]
+                    else:
+                        slot[0] += rec['input_tokens']
+                        slot[1] += rec['cached_tokens']
+                        slot[2] += rec['output_tokens']
+                        slot[3] += rec['reasoning_tokens']
+                        slot[4] += 1
+                        slot[5] += rec['cost_usd']
+                        if created is not None and (slot[6] is None or created > slot[6]):
+                            slot[6] = created
+                        # 较新的无标签记录不能清空该账号模型组已提取的历史名。
+                        historical_name = rec.get('historical_account_name', '')
+                        if historical_name:
+                            try:
+                                historical_ts = float(created)
+                            except (TypeError, ValueError):
+                                historical_ts = float('-inf')
+                            if historical_ts >= slot[8]:
+                                slot[7] = historical_name
+                                slot[8] = historical_ts
         accounts: dict[tuple[str, str], dict[str, Any]] = {}
         for key in sorted(groups):
             account_id, engine, model = key
@@ -4478,7 +5227,6 @@ class HubDatabase:
                 # 调用方（如 http_routes）必须自行避免原地修改嵌套结构。
                 return cached[2]
         result = self._read_usage(days, rev)
-        result["by_account"] = self.query_account_model_usage(days)
         app_tz = _app_tz()
         start_dt = (datetime.datetime(day.year, day.month, day.day, tzinfo=app_tz)
                     - datetime.timedelta(days=days - 1))
@@ -4486,26 +5234,68 @@ class HubDatabase:
         # 避免对窗口外全部历史记录执行 fromtimestamp/strftime。
         start_ts = start_dt.timestamp()
         end_ts = (start_dt + datetime.timedelta(days=days)).timestamp()
+        # 同一次统计调用只读取一次账号签名并复用同一份锁内 state，避免重复开连接查询 SQLite。
+        signature = self._read_account_usage_signature()
         with self._usage_cache_lock:
-            # 与账号总量共用逐行缓存；每行只扫描一次，再按东八区日期聚合。
-            state = self._account_usage_state
+            state = self._ensure_account_usage_state_locked(rev, signature)
+            account_cache_key = (days, day, rev)
+            cached_accounts = self._account_usage_result_cache.get(account_cache_key)
+            need_top_accounts = cached_accounts is None or cached_accounts[0] != signature
             records_by_date = {
                 (start_dt + datetime.timedelta(days=i)).strftime('%Y-%m-%d'):
                 {'msg_records': {}, 'run_records': {}}
                 for i in range(days)
             }
+            # 一次遍历同时完成顶层窗口账号聚合与按日分桶，窗口外记录按数值时间戳快速短路跳过。
+            window_state = {'msg_records': {}, 'run_records': {}}
             for record_kind in ('msg_records', 'run_records'):
-                for row_id, rec in state[record_kind].items():
-                    try:
-                        cts = float(rec['created_at'])
+                for row_id, rec_or_list in state[record_kind].items():
+                    rec_items = rec_or_list if isinstance(rec_or_list, list) else (rec_or_list,)
+                    for rec in rec_items:
+                        if not isinstance(rec, dict):
+                            continue
+                        raw_created = rec.get('created_at')
+                        if isinstance(raw_created, (int, float)) and not isinstance(raw_created, bool):
+                            cts = float(raw_created)
+                        else:
+                            try:
+                                cts = float(raw_created)
+                            except (TypeError, ValueError, OSError, OverflowError):
+                                continue
+                        # 顶层账号窗口只要求 created >= start_ts，保持与 query_account_model_usage 一致。
+                        if need_top_accounts and cts >= start_ts:
+                            bucket = window_state[record_kind].get(row_id)
+                            if bucket is None:
+                                window_state[record_kind][row_id] = rec
+                            elif isinstance(bucket, list):
+                                bucket.append(rec)
+                            else:
+                                window_state[record_kind][row_id] = [bucket, rec]
                         if not math.isfinite(cts) or cts < start_ts or cts >= end_ts:
                             continue
-                        date_key = _usage_day_key(cts, app_tz)
-                    except (TypeError, ValueError, OSError, OverflowError):
-                        continue
-                    records = records_by_date.get(date_key)
-                    if records is not None:
-                        records[record_kind][row_id] = rec
+                        try:
+                            date_key = _usage_day_key(cts, app_tz)
+                        except (TypeError, ValueError, OSError, OverflowError):
+                            continue
+                        records = records_by_date.get(date_key)
+                        if records is not None:
+                            bucket = records[record_kind].get(row_id)
+                            if bucket is None:
+                                records[record_kind][row_id] = [rec]
+                            elif isinstance(bucket, list):
+                                bucket.append(rec)
+                            else:
+                                records[record_kind][row_id] = [bucket, rec]
+            if need_top_accounts:
+                aggregated = self._aggregate_account_usage(window_state, cutoff=None)
+                self._account_usage_result_cache = {
+                    key: val for key, val in self._account_usage_result_cache.items()
+                    if key[1] == day
+                }
+                self._account_usage_result_cache[account_cache_key] = (signature, aggregated)
+                result['by_account'] = self._clone_account_usage_rows(aggregated)
+            else:
+                result['by_account'] = self._clone_account_usage_rows(cached_accounts[1])
             for day_offset, daily in enumerate(result['daily']):
                 date_key = (start_dt + datetime.timedelta(days=day_offset)).strftime('%Y-%m-%d')
                 daily['by_account'] = self._aggregate_account_usage(
@@ -4525,17 +5315,7 @@ class HubDatabase:
         day = datetime.datetime.now(_app_tz()).date()
         signature = self._read_account_usage_signature()
         with self._usage_cache_lock:
-            state = self._account_usage_state
-            with self._revision_lock:
-                current_seq = self._usage_mutation_seq
-            need = (state is None or state['rev'] != rev
-                    or state['mutation_seq'] != current_seq
-                    or state['signature'] != signature)
-            if need:
-                with closing(self._reader()) as conn:
-                    conn.execute('BEGIN')
-                    self._refresh_account_usage_state_locked(conn, rev, current_seq, signature)
-                state = self._account_usage_state
+            state = self._ensure_account_usage_state_locked(rev, signature)
             cache_key = (days, day, rev)
             cached = self._account_usage_result_cache.get(cache_key)
             if cached is not None and cached[0] == signature:
@@ -4552,6 +5332,167 @@ class HubDatabase:
             }
             self._account_usage_result_cache[cache_key] = (signature, result)
             return self._clone_account_usage_rows(result)
+
+    def query_account_window_usage(self, window_specs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """复用内存账号逐行缓存，一次遍历批量聚合任意时间窗的账号用量。"""
+        specs = [spec for spec in (window_specs or []) if isinstance(spec, dict)]
+        if not specs:
+            return {}
+        accum: list[dict[str, Any]] = []
+        # (engine, account_id) -> 命中的 spec 下标列表，避免遍历每条记录时逐个匹配 spec。
+        specs_by_account: dict[tuple[str, str], list[int]] = {}
+        for spec in specs:
+            since = spec.get('since_ts')
+            until = spec.get('until_ts')
+            try:
+                since_ts = float(since) if since is not None else None
+            except (TypeError, ValueError, OverflowError):
+                since_ts = None
+            if since_ts is not None and not math.isfinite(since_ts):
+                since_ts = None
+            try:
+                until_ts = float(until) if until is not None else None
+            except (TypeError, ValueError, OverflowError):
+                until_ts = None
+            if until_ts is not None and not math.isfinite(until_ts):
+                until_ts = None
+            # 模型过滤：model_matcher 优先级最高（允许调用方按引擎分桶精确匹配模型组/族），
+            # 其次 model / models 做大小写不敏感精确匹配；均未提供时保持全账号汇总。
+            matcher = spec.get('model_matcher')
+            if not callable(matcher):
+                matcher = None
+            model_names: set[str] | None = None
+            if matcher is None:
+                raw_models: list[Any] = []
+                if spec.get('model') is not None:
+                    raw_models.append(spec.get('model'))
+                raw_multi = spec.get('models')
+                if isinstance(raw_multi, str):
+                    raw_models.append(raw_multi)
+                elif isinstance(raw_multi, (list, tuple, set, frozenset)):
+                    raw_models.extend(raw_multi)
+                names = {
+                    str(name).strip().lower()
+                    for name in raw_models
+                    if str(name or '').strip()
+                }
+                if names:
+                    model_names = names
+            idx = len(accum)
+            accum.append({
+                'since_ts': since_ts,
+                'until_ts': until_ts,
+                'model_matcher': matcher,
+                'model_names': model_names,
+                'input_tokens': 0,
+                'cached_tokens': 0,
+                'output_tokens': 0,
+                'reasoning_tokens': 0,
+                'calls': 0,
+                'cost_usd': 0.0,
+            })
+            engine = str(spec.get('engine') or '')
+            # 可选 engines 列表：WorkBuddy 国际站账号可能同时落在 workbuddy / workbuddy_intl
+            # 两种记录引擎名下，绑定同一个累加槽即可把两侧记录合并到同一周期且不重复累加。
+            raw_engines = spec.get('engines')
+            engine_names: list[str] = []
+            if isinstance(raw_engines, (list, tuple, set, frozenset)):
+                for raw_engine in raw_engines:
+                    eng_name = str(raw_engine or '').strip()
+                    if eng_name and eng_name not in engine_names:
+                        engine_names.append(eng_name)
+            engines_supplied = bool(engine_names)
+            account_ids: set[str] = set()
+            raw_ids = spec.get('account_ids')
+            if isinstance(raw_ids, str):
+                raw_ids = [raw_ids]
+            if isinstance(raw_ids, (list, tuple, set)):
+                for raw_id in raw_ids:
+                    aid = str(raw_id or '').strip()
+                    if aid:
+                        account_ids.add(aid)
+            single_id = str(spec.get('account_id') or '').strip()
+            if single_id:
+                account_ids.add(single_id)
+            for aid in account_ids:
+                # 仅在明确传入 engines 且为非 default 账号时启用多引擎名绑定；
+                # 其余情况保持原有的单引擎匹配语义。
+                target_engines = (
+                    engine_names
+                    if engines_supplied and aid and aid != 'default'
+                    else [engine]
+                )
+                for eng_key in target_engines:
+                    hit_indexes = specs_by_account.setdefault((eng_key, aid), [])
+                    if idx not in hit_indexes:
+                        hit_indexes.append(idx)
+
+        if specs_by_account:
+            rev = self.usage_revision()
+            signature = self._read_account_usage_signature()
+            with self._usage_cache_lock:
+                state = self._ensure_account_usage_state_locked(rev, signature)
+                if state is not None:
+                    for records in (state['msg_records'], state['run_records']):
+                        for rec_or_list in records.values():
+                            rec_items = rec_or_list if isinstance(rec_or_list, list) else (rec_or_list,)
+                            for rec in rec_items:
+                                if not isinstance(rec, dict):
+                                    continue
+                                account_key = (
+                                    str(rec.get('engine') or ''),
+                                    str(rec.get('account_id') or ''),
+                                )
+                                hit_indexes = specs_by_account.get(account_key)
+                                if not hit_indexes:
+                                    continue
+                                try:
+                                    cts = float(rec.get('created_at'))
+                                except (TypeError, ValueError, OverflowError):
+                                    continue
+                                if not math.isfinite(cts):
+                                    continue
+                                for idx in hit_indexes:
+                                    slot = accum[idx]
+                                    since_ts = slot['since_ts']
+                                    until_ts = slot['until_ts']
+                                    if since_ts is not None and cts < since_ts:
+                                        continue
+                                    if until_ts is not None and cts >= until_ts:
+                                        continue
+                                    matcher = slot['model_matcher']
+                                    if matcher is not None:
+                                        try:
+                                            if not matcher(str(rec.get('model') or '')):
+                                                continue
+                                        except Exception:
+                                            continue
+                                    elif slot['model_names'] is not None:
+                                        rec_model = str(rec.get('model') or '').strip().lower()
+                                        if rec_model not in slot['model_names']:
+                                            continue
+                                    slot['input_tokens'] += int(rec.get('input_tokens') or 0)
+                                    slot['cached_tokens'] += int(rec.get('cached_tokens') or 0)
+                                    slot['output_tokens'] += int(rec.get('output_tokens') or 0)
+                                    slot['reasoning_tokens'] += int(rec.get('reasoning_tokens') or 0)
+                                    slot['calls'] += 1
+                                    slot['cost_usd'] += float(rec.get('cost_usd') or 0.0)
+
+        result: dict[str, dict[str, Any]] = {}
+        for spec, slot in zip(specs, accum):
+            key = spec.get('key')
+            input_tokens = int(slot['input_tokens'])
+            output_tokens = int(slot['output_tokens'])
+            result[key] = {
+                'input_tokens': input_tokens,
+                'cached_tokens': int(slot['cached_tokens']),
+                'output_tokens': output_tokens,
+                'reasoning_tokens': int(slot['reasoning_tokens']),
+                'total_tokens': input_tokens + output_tokens,
+                'calls': int(slot['calls']),
+                'cost_usd': round(float(slot['cost_usd']), 6),
+            }
+        return result
 
     @staticmethod
     def _read_usage_before(conn, start_ts, multipliers):
@@ -4692,6 +5633,35 @@ class HubDatabase:
                 self._all_time_usage_cache = (rev, exp, all_copy, today_ts)
                 self._recent_usage_snapshot = (rev, exp, covered_since_ts, entries, {k: dict(v) for k, v in all_copy.items()}, today_ts)
         return entries, {k: dict(v) for k, v in all_time_by_engine.items()}
+
+    def _usage_revision_text(self, rev) -> str:
+        """生成跨实例一致的统计新鲜度修订串：外部修订号 + 数据库同源聚合签名。"""
+        watermark = self._usage_watermark
+        if (isinstance(watermark, tuple) and len(watermark) == 3
+                and isinstance(watermark[0], tuple) and isinstance(watermark[1], tuple)
+                and len(watermark[0]) >= 7 and len(watermark[1]) >= 6):
+            m_row, r_row = watermark[0], watermark[1]
+            try:
+                total = (
+                    int(m_row[0] or 0) + int(m_row[1] or 0)
+                    + sum(int(m_row[idx] or 0) for idx in range(2, 6))
+                    + int(r_row[0] or 0)
+                    + sum(int(r_row[idx] or 0) for idx in range(1, 5))
+                )
+                cost = float(m_row[6] or 0.0) + float(r_row[5] or 0.0)
+                if math.isfinite(cost):
+                    total += int(round(cost * 1_000_000))
+                settings_wm = watermark[2]
+                if isinstance(settings_wm, (tuple, list)):
+                    for item in settings_wm:
+                        try:
+                            total += int(float(item[1] or 0))
+                        except (TypeError, ValueError, IndexError, OverflowError):
+                            continue
+            except (TypeError, ValueError, OverflowError):
+                total = int(rev[1])
+            return f"{int(rev[0])}:{max(0, total)}"
+        return f"{int(rev[0])}:{int(rev[1])}"
 
     def _read_usage(self, days, rev):
         app_tz = _app_tz()
@@ -4883,6 +5853,10 @@ class HubDatabase:
             "by_engine": engine_list,
             "by_model": model_list,
             "all_time_by_engine": all_time_by_engine,
+            # 与本次统计同源的轻量新鲜度锚点：当日日期（应用时区 YYYY-MM-DD）与用量修订版本，
+            # 均由本次调用已有变量派生，不产生额外查询；同一修订下不同窗口的取值完全一致。
+            "date_key": today_start.date().isoformat(),
+            "revision": self._usage_revision_text(rev),
         }
 
     def query_window_usage(
@@ -5199,7 +6173,7 @@ class HubDatabase:
     def mutate_settings_json(self, keys, mutator):
         """在 BEGIN IMMEDIATE 事务中读取、修改并写回指定 settings JSON 键。
 
-        mutator 接收键到已解码值的映射；仅发生实际变化的键会写回，避免多实例
+        mutator 接收键到已解码值的映射；仅发生实际变化的键会写回，避免蓝绿双槽
         各自基于旧快照覆盖对方刚清理的冷却记录。
         """
         key_list = list(dict.fromkeys(keys))
@@ -6151,7 +7125,7 @@ class HubDatabase:
         lease_sec: float = 120.0,
         now_ts: float | None = None,
     ) -> dict[str, Any] | None:
-        """原子领取一条 waiting 接力规则：条件 UPDATE 写租约，防多实例重复触发。
+        """原子领取一条 waiting 接力规则：条件 UPDATE 写租约，防蓝绿双槽重复触发。
 
         仅当已齐活、无运行中上游、无有效运行租约且规则可领取时写入租约。
         """
@@ -7348,7 +8322,7 @@ class HubDatabase:
         lease_sec: float = 900.0,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """原子领取到期的 enabled 轮询触发器，写入租约防多实例重复触发。
+        """原子领取到期的 enabled 轮询触发器，写入租约防蓝绿双槽重复触发。
 
         到期判定：lease_until <= now 且 last_checked_at + poll_interval_sec <= now。
         轮询型类型覆盖 'poll'（既有约定）与 'email_imap' / 'web_watch'

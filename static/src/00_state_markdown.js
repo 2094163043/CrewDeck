@@ -1,4 +1,12 @@
   // 共享状态、偏好、正文排版与引用批注。
+  // 极简单测 DOM 环境可能缺少 classList，补一个无副作用桩避免视口同步报错。
+  if (typeof document !== 'undefined' && document.documentElement && !document.documentElement.classList) {
+    document.documentElement.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
+  }
+  // 部分单测不加载浏览器观察窗模块，提供最小事件订阅兜底，避免右侧工作台反复重试绑定定时器。
+  if (typeof window !== 'undefined' && !window.TailAIBrowserPreview) {
+    window.TailAIBrowserPreview = { onUpdate: () => () => {} };
+  }
 
   const ICONS = {
     bell: '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 17h16l-2-3V9a6 6 0 0 0-12 0v5l-2 3zm6 3a2 2 0 0 0 4 0"/></svg>',
@@ -193,11 +201,46 @@
     }
     return null;
   }
+  // 全引擎通用自动压缩阈值：0 表示跟随各引擎默认策略，其余为模型窗口百分比。
+  const AUTO_COMPACT_PRESET_PCTS = Object.freeze([[0, '默认'], [50, '50%'], [75, '75%'], [85, '85%'], [95, '95%']]);
+  // 解析自动压缩阈值比例：0/空值/默认/自动归零，25~100 之间的有限数值按整数百分比返回，其余非法值返回 null。
+  function parseAutoCompactThresholdPct(raw) {
+    if (typeof raw === 'boolean' || (raw && typeof raw === 'object')) return null;
+    if (raw === null || raw === undefined || raw === 0 || raw === '0') return 0;
+    if (typeof raw === 'string') {
+      const text = raw.trim().toLowerCase();
+      if (text === '' || text === '0' || text === 'default' || text === 'auto') return 0;
+      const match = text.match(/^(\d+(?:\.\d+)?)\s*%?$/);
+      if (!match) return null;
+      const num = Number(match[1]);
+      if (!Number.isFinite(num) || num < 25 || num > 100) return null;
+      return Math.round(num);
+    }
+    if (typeof raw !== 'number') return null;
+    if (!Number.isFinite(raw) || raw < 25 || raw > 100) return null;
+    return Math.round(raw);
+  }
+  function getAutoCompactThresholdPct() {
+    const localRaw = state.uiPrefs?.auto_compact_threshold_pct;
+    const local = parseAutoCompactThresholdPct(localRaw);
+    if (local !== null && localRaw !== undefined && localRaw !== null && localRaw !== '') return local;
+    const remoteRaw = state.contextWindows?.auto_compact_threshold_pct;
+    const remote = parseAutoCompactThresholdPct(remoteRaw);
+    if (remote !== null && remoteRaw !== undefined && remoteRaw !== null && remoteRaw !== '') return remote;
+    return 0;
+  }
   function getAgyAutoCompactTokens() {
+    const pct = getAutoCompactThresholdPct();
+    if (pct > 0) return agyAutoCompactTokensForPct(pct);
     const local = parseAgyAutoCompactTokens(state.uiPrefs?.agy_auto_compact_tokens);
     if (local !== null) return local;
     const remote = parseAgyAutoCompactTokens(state.contextWindows?.agy_auto_compact_tokens);
     return remote !== null ? remote : AGY_DEFAULT_AUTO_COMPACT_TOKENS;
+  }
+  // 按百分比折算 AGY 等效自动压缩上限：100% 直接取理论上限，其余限制在最小水位与理论容量之间。
+  function agyAutoCompactTokensForPct(pct) {
+    if (pct >= 100) return AGY_THEORETICAL_MAX_TOKENS;
+    return Math.max(AGY_MIN_AUTO_COMPACT_TOKENS, Math.min(AGY_THEORETICAL_MAX_TOKENS, Math.round(AGY_THEORETICAL_MAX_TOKENS * pct / 100)));
   }
   // 模型目录与用户覆盖共用候选键：兼容斜杠前缀、日期和思考档位后缀。
   function agyModelLookupKeys(model) {
@@ -270,7 +313,9 @@
   }
   function syncAgyAutoCompactCatalog(parsed) {
     if (!state.contextWindows || typeof state.contextWindows !== 'object') return;
-    state.contextWindows.agy_auto_compact_tokens = parsed;
+    const pct = getAutoCompactThresholdPct();
+    const effectiveLimit = pct > 0 ? agyAutoCompactTokensForPct(pct) : parsed;
+    state.contextWindows.agy_auto_compact_tokens = effectiveLimit;
     const rows = state.contextWindows.models?.agy;
     if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return;
     for (const row of Object.values(rows)) {
@@ -278,8 +323,195 @@
       const theoretical = Number(row.theoretical_tokens) > 0 ? Math.round(Number(row.theoretical_tokens))
         : (Number(row.tokens) > 0 ? Math.round(Number(row.tokens)) : AGY_THEORETICAL_MAX_TOKENS);
       row.theoretical_tokens = theoretical;
-      row.tokens = Math.min(parsed, theoretical);
+      row.tokens = pct > 0
+        ? Math.min(theoretical, Math.max(32000, Math.round(theoretical * pct / 100)))
+        : Math.min(parsed, theoretical);
     }
+  }
+  function applyAutoCompactThresholdPct(raw, {silent = false} = {}) {
+    const parsed = parseAutoCompactThresholdPct(raw);
+    if (parsed === null) {
+      if (!silent) showToast('请输入 25% ~ 100% 之间的有效比例');
+      return null;
+    }
+    if (!state.uiPrefs || typeof state.uiPrefs !== 'object') state.uiPrefs = {};
+    if (!state.contextWindows || typeof state.contextWindows !== 'object') state.contextWindows = {};
+    state.uiPrefs.auto_compact_threshold_pct = parsed;
+    state.contextWindows.auto_compact_threshold_pct = parsed;
+    const agyTokens = parsed > 0 ? agyAutoCompactTokensForPct(parsed)
+      : (parseAgyAutoCompactTokens(state.uiPrefs.agy_auto_compact_tokens) ?? AGY_DEFAULT_AUTO_COMPACT_TOKENS);
+    syncAgyAutoCompactCatalog(agyTokens);
+    saveUiPrefs({auto_compact_threshold_pct: parsed});
+    if (typeof updateConversationMeters === 'function') {
+      try { updateConversationMeters(); } catch (_) {}
+    }
+    if (typeof refreshOpenContextMeter === 'function') {
+      try { refreshOpenContextMeter(); } catch (_) {}
+    }
+    if (typeof refreshAutoCompactControls === 'function') {
+      try { refreshAutoCompactControls(parsed); } catch (_) {}
+    }
+    if (!silent && typeof showToast === 'function') {
+      try { showToast(parsed === 0 ? '自动压缩阈值已恢复各引擎默认' : '自动压缩阈值已设为 ' + parsed + '%'); } catch (_) {}
+    }
+    return parsed;
+  }
+  // 自动压缩阈值说明文案：结合当前选中引擎与模型真实容量，分别生成设置页与底部浮层的紧凑文案。
+  function describeAutoCompactThreshold(pct = getAutoCompactThresholdPct(), {compact = false} = {}) {
+    const parsed = parseAutoCompactThresholdPct(pct);
+    const value = parsed === null ? getAutoCompactThresholdPct() : parsed;
+    const isAgy = state.selectedEngine === 'agy';
+    let win = 0;
+    if (isAgy) {
+      const agyWin = selectedWindow();
+      win = Number(agyWin?.theoreticalTokens) > 0 ? Math.round(Number(agyWin.theoreticalTokens)) : AGY_THEORETICAL_MAX_TOKENS;
+    } else {
+      const otherWin = selectedWindow();
+      win = Number(otherWin?.tokens) > 0 ? Math.round(Number(otherWin.tokens)) : 0;
+    }
+    if (value === 0) {
+      if (compact) {
+        if (isAgy) return '默认约 ' + fmtWindowTokens(getAgyAutoCompactTokens()) + ' · 上限 ' + fmtWindowTokens(win);
+        return win > 0 ? '跟随引擎默认 · 上限 ' + fmtWindowTokens(win) : '跟随引擎默认策略';
+      }
+      return '跟随各引擎默认策略（AGY 约 512k）；可按窗口比例统一自动压缩';
+    }
+    if (compact) {
+      return win > 0
+        ? '约 ' + fmtWindowTokens(Math.round(win * value / 100)) + ' 触发 · 上限 ' + fmtWindowTokens(win)
+        : '达窗口 ' + value + '% 自动压缩';
+    }
+    return win > 0
+      ? '达模型窗口 ' + value + '% 自动压缩（当前模型约 ' + fmtWindowTokens(Math.round(win * value / 100)) + ' / ' + fmtWindowTokens(win) + '）'
+      : '达模型窗口 ' + value + '% 自动压缩；AGY / Codex / Claude 原生联动，其余回合后压缩';
+  }
+  // 同步单个自动压缩控件的选中态、自定义标签与说明文案。
+  function syncAutoCompactControlScope(scope, pct = getAutoCompactThresholdPct()) {
+    if (!scope || typeof scope.querySelectorAll !== 'function') return;
+    const isPreset = AUTO_COMPACT_PRESET_PCTS.some(([value]) => value === pct);
+    scope.querySelectorAll('[data-auto-compact-pct]').forEach(btn => {
+      const active = Number(btn.dataset?.autoCompactPct) === pct;
+      btn.setAttribute?.('aria-pressed', String(active));
+    });
+    const customBtn = scope.querySelector('[data-auto-compact-custom-open]');
+    if (customBtn) {
+      customBtn.setAttribute?.('aria-pressed', String(!isPreset));
+      customBtn.textContent = !isPreset ? pct + '%' : '自定义';
+    }
+    const mode = scope.dataset?.autoCompactScope === 'popover' ? 'popover' : 'settings';
+    const host = mode === 'settings'
+      ? (scope.closest?.('[data-setting-row-card]') || scope.parentElement)
+      : scope;
+    const summary = host?.querySelector?.(`[data-auto-compact-summary="${mode}"]`);
+    if (summary) summary.textContent = describeAutoCompactThreshold(pct, {compact: mode === 'popover'});
+  }
+  // 刷新页面上全部自动压缩阈值控件，设置弹窗与上下文浮层共用同一套状态。
+  function refreshAutoCompactControls(pct = getAutoCompactThresholdPct()) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('[data-auto-compact-scope]').forEach(scope => syncAutoCompactControlScope(scope, pct));
+  }
+  // 在单行槽位内原地展开自定义百分比编辑条，并自动聚焦选中输入框。
+  function openAutoCompactInlineEditor(scope) {
+    if (!scope) return;
+    const seg = scope.querySelector('.is-auto-compact-seg');
+    const editor = scope.querySelector('[data-auto-compact-editor]');
+    if (!seg || !editor) return;
+    const pct = getAutoCompactThresholdPct();
+    const isPreset = AUTO_COMPACT_PRESET_PCTS.some(([value]) => value === pct);
+    const input = editor.querySelector('[data-auto-compact-input]');
+    if (input) input.value = isPreset ? '' : String(pct);
+    seg.hidden = true;
+    editor.hidden = false;
+    if (input) {
+      try { input.focus?.(); input.select?.(); } catch (_) {}
+    }
+  }
+  // 收起自定义编辑条并切回分段胶囊，保持同一槽位高度不变。
+  function closeAutoCompactInlineEditor(scope) {
+    if (!scope) return;
+    const seg = scope.querySelector('.is-auto-compact-seg');
+    const editor = scope.querySelector('[data-auto-compact-editor]');
+    if (editor) editor.hidden = true;
+    if (seg) seg.hidden = false;
+    syncAutoCompactControlScope(scope);
+  }
+  // 提交自定义百分比：校验失败时保留编辑态并提示，成功后保存并切回分段胶囊。
+  function submitAutoCompactInlineEditor(scope) {
+    if (!scope) return false;
+    const input = scope.querySelector('[data-auto-compact-input]');
+    const raw = String(input?.value ?? '').trim();
+    if (!raw) {
+      if (typeof showToast === 'function') showToast('请输入 25% ~ 100% 之间的有效比例');
+      return false;
+    }
+    const parsed = applyAutoCompactThresholdPct(raw);
+    if (parsed === null) return false;
+    closeAutoCompactInlineEditor(scope);
+    refreshAutoCompactControls(parsed);
+    if (scope.dataset?.autoCompactScope === 'settings' && typeof markSettingsSavedFlash === 'function') {
+      markSettingsSavedFlash('已即时保存');
+    }
+    return true;
+  }
+  // 设置弹窗与上下文浮层共用的自动压缩按钮点击分发。
+  function handleAutoCompactButtonClick(button) {
+    if (!button || typeof button.closest !== 'function') return false;
+    const scope = button.closest('[data-auto-compact-scope]');
+    if (!scope) return false;
+    const hasAttr = name => {
+      if (typeof button.hasAttribute === 'function') return button.hasAttribute(name);
+      if (typeof button.getAttribute === 'function') {
+        const value = button.getAttribute(name);
+        return value !== null && value !== undefined;
+      }
+      const camel = name.replace(/^data-/, '').replace(/-([a-z])/g, (_, char) => char.toUpperCase());
+      return button.dataset?.[camel] !== undefined;
+    };
+    if (hasAttr('data-auto-compact-pct')) {
+      const raw = button.getAttribute?.('data-auto-compact-pct') ?? button.dataset?.autoCompactPct;
+      const parsed = parseAutoCompactThresholdPct(raw);
+      if (parsed === null) return true;
+      const res = applyAutoCompactThresholdPct(parsed);
+      if (res !== null) {
+        closeAutoCompactInlineEditor(scope);
+        refreshAutoCompactControls(res);
+        if (scope.dataset?.autoCompactScope === 'settings' && typeof markSettingsSavedFlash === 'function') markSettingsSavedFlash('已即时保存');
+      }
+      return true;
+    }
+    if (hasAttr('data-auto-compact-custom-open')) {
+      openAutoCompactInlineEditor(scope);
+      return true;
+    }
+    if (hasAttr('data-auto-compact-cancel')) {
+      closeAutoCompactInlineEditor(scope);
+      return true;
+    }
+    if (hasAttr('data-auto-compact-apply')) {
+      submitAutoCompactInlineEditor(scope);
+      return true;
+    }
+    return false;
+  }
+  // 自定义输入框键盘处理：Enter 提交，Escape 取消并切回分段胶囊。
+  function handleAutoCompactKeydown(event) {
+    const input = event?.target?.closest?.('[data-auto-compact-input]');
+    if (!input) return false;
+    const scope = input.closest('[data-auto-compact-scope]');
+    if (!scope) return false;
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      event.stopPropagation();
+      submitAutoCompactInlineEditor(scope);
+      return true;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAutoCompactInlineEditor(scope);
+      return true;
+    }
+    return false;
   }
   function applyAgyAutoCompactTokens(raw, {silent = false} = {}) {
     const parsed = parseAgyAutoCompactTokens(raw);
@@ -307,6 +539,19 @@
     const changed = state.uiPrefs.agy_auto_compact_tokens !== parsed;
     state.uiPrefs.agy_auto_compact_tokens = parsed;
     syncAgyAutoCompactCatalog(parsed);
+    return changed;
+  }
+  // 远端同步自动压缩阈值：本地无待发/在途改动时以服务端值为准，并同步刷新 AGY 等效上限。
+  function mergeAutoCompactThresholdPref(remote, blocked = () => false) {
+    if (!remote || typeof remote !== 'object' || !Object.hasOwn(remote, 'auto_compact_threshold_pct') || blocked('auto_compact_threshold_pct')) return false;
+    const parsed = parseAutoCompactThresholdPct(remote.auto_compact_threshold_pct);
+    if (parsed === null) return false;
+    if (!state.uiPrefs || typeof state.uiPrefs !== 'object') state.uiPrefs = {};
+    if (!state.contextWindows || typeof state.contextWindows !== 'object') state.contextWindows = {};
+    const changed = state.uiPrefs.auto_compact_threshold_pct !== parsed;
+    state.uiPrefs.auto_compact_threshold_pct = parsed;
+    state.contextWindows.auto_compact_threshold_pct = parsed;
+    syncAgyAutoCompactCatalog(getAgyAutoCompactTokens());
     return changed;
   }
 
@@ -447,6 +692,60 @@
     const fallback = state.subagentRuntimeDefaults?.[key];
     return Number.isInteger(fallback) ? fallback : null;
   }
+  // 单账号并发保底归一化：非整数或缺省回退为 4 路，合法整数夹取到 1~8 路。
+  function subagentAccountConcurrencyFloor(value) {
+    const parsed = typeof value === 'string' && /^-?\d+$/.test(value.trim()) ? Number(value.trim()) : value;
+    if (!Number.isInteger(parsed)) return 4;
+    return Math.max(1, Math.min(8, parsed));
+  }
+  // 付费模型最低可用积分归一化：缺省、空值或布尔值回退为 20；非法数值同样回退 20；
+  // 合法数值夹取到 0~1000 并保留最多 2 位小数，显式 0 必须原样保留（表示关闭水线）。
+  function normalizeMinUsableCredits(val) {
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') return 20;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 20;
+    const clamped = Math.max(0, Math.min(1000, n));
+    return Math.round(clamped * 100) / 100;
+  }
+  // 分渠道最低可用积分水线默认基准：WB 国际 0.03× 基准默认 10，WB 国内 0.11× 基准默认 36，
+  // Qoder 与其他积分渠道默认 15；按渠道独立计算，避免倍率差异导致误判残血。
+  const DEFAULT_MIN_USABLE_CREDITS_BY_CHANNEL = { workbuddy_intl: 10, workbuddy: 36, qoder: 15, other: 15 };
+  const MIN_USABLE_CREDITS_CHANNEL_KEYS = ['workbuddy_intl', 'workbuddy', 'qoder', 'other'];
+  // 单渠道水线归一化：空值、布尔值与非法数值回退 fallback；合法数值夹取 0~1000 并保留两位小数，
+  // 显式 0 必须保留为 0（表示单独关闭该渠道水线）。
+  function normalizeMinUsableCreditsChannelValue(val, fallback) {
+    const safeFallback = normalizeMinUsableCredits(fallback);
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') return safeFallback;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return safeFallback;
+    const clamped = Math.max(0, Math.min(1000, n));
+    return Math.round(clamped * 100) / 100;
+  }
+  // 四渠道映射归一化：raw 为非空对象时逐键按默认映射回退，始终产出完整四键对象；
+  // raw 缺省但旧单值偏好 legacySingle 为有效非布尔数值时，0 则四键全取 0，否则用该旧值覆盖四键；
+  // 两者都未设置时严格回退默认映射 { workbuddy_intl: 10, workbuddy: 36, qoder: 15, other: 15 }。
+  function normalizeMinUsableCreditsMap(raw, legacySingle) {
+    const hasRawMap = raw && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length > 0;
+    if (hasRawMap) {
+      const out = {};
+      for (const key of MIN_USABLE_CREDITS_CHANNEL_KEYS) {
+        out[key] = normalizeMinUsableCreditsChannelValue(raw[key], DEFAULT_MIN_USABLE_CREDITS_BY_CHANNEL[key]);
+      }
+      return out;
+    }
+    const legacyValid = legacySingle !== null && legacySingle !== undefined && legacySingle !== ''
+      && typeof legacySingle !== 'boolean' && Number.isFinite(Number(legacySingle));
+    if (legacyValid) {
+      const legacyValue = normalizeMinUsableCreditsChannelValue(legacySingle, 20);
+      const out = {};
+      for (const key of MIN_USABLE_CREDITS_CHANNEL_KEYS) {
+        // 旧单值显式为 0 时四键全取 0；其余合法旧值统一迁移到四个渠道。
+        out[key] = legacySingle === 0 || legacyValue === 0 ? 0 : legacyValue;
+      }
+      return out;
+    }
+    return { ...DEFAULT_MIN_USABLE_CREDITS_BY_CHANNEL };
+  }
   const THINKING_DISPLAY_MODES = ['auto', 'expanded', 'compact', 'hidden'];
   function cleanThinkingDisplay(value, legacyHide = false) {
     return THINKING_DISPLAY_MODES.includes(value) ? value : legacyHide === true ? 'hidden' : 'auto';
@@ -492,7 +791,8 @@
   const effectiveSidebarSortBy = () => sidebarChoice(sidebarSorts, state.uiPrefs.sidebar_sort_by) ? state.uiPrefs.sidebar_sort_by : 'manual';
   const sidebarSyncKeys = ['sidebar_group_by','sidebar_mode','sidebar_sort_by','sidebar_archived_only','sidebar_manual_order','archived_threads',
     'auto_title_enabled','auto_title_engine','auto_title_model','auto_title_priority','auto_switch_account','prefer_expiring_credits',
-    'account_locks','subagent_account_locks','thinking_display','hide_thinking','agy_auto_compact_tokens'];
+    'min_usable_credits','min_usable_credits_by_channel','subagent_account_concurrency_floor',
+    'account_locks','subagent_account_locks','thinking_display','hide_thinking','agy_auto_compact_tokens','auto_compact_threshold_pct'];
   const localSidebarEdits = new Set();
   function mergeSidebarPrefs(remote) {
     const group = remote.sidebar_group_by;
@@ -521,6 +821,20 @@
     if (typeof remote.prefer_expiring_credits === 'boolean' && !localSidebarEdits.has('prefer_expiring_credits')) {
       state.uiPrefs.prefer_expiring_credits = remote.prefer_expiring_credits;
     }
+    // 付费模型最低可用积分偏好同样跨端同步；显式 0 表示关闭水线，不得按默认 20 覆盖。
+    if (remote.min_usable_credits !== undefined && !localSidebarEdits.has('min_usable_credits')) {
+      state.uiPrefs.min_usable_credits = normalizeMinUsableCredits(remote.min_usable_credits);
+    }
+    // 分渠道最低可用积分水线同样跨端同步：本地有未同步编辑时保留本地四渠道映射，显式 0 不得被默认值覆盖。
+    if ((remote.min_usable_credits_by_channel !== undefined || remote.min_usable_credits !== undefined)
+      && !localSidebarEdits.has('min_usable_credits_by_channel')) {
+      state.uiPrefs.min_usable_credits_by_channel = normalizeMinUsableCreditsMap(
+        remote.min_usable_credits_by_channel, remote.min_usable_credits);
+    }
+    // 单账号并发保底偏好同样跨端同步；远端下发时统一按 1~8 路归一化。
+    if (remote.subagent_account_concurrency_floor !== undefined && !localSidebarEdits.has('subagent_account_concurrency_floor')) {
+      state.uiPrefs.subagent_account_concurrency_floor = subagentAccountConcurrencyFloor(remote.subagent_account_concurrency_floor);
+    }
     // 账号锁表：本地没有未同步改动时完全以服务端远端值为准。
     // 另一端解锁后服务端会返回空对象，若仍与本地旧锁合并会导致锁永远解不开。
     const mergeLock = key => {
@@ -539,6 +853,7 @@
     }
     mergeThinkingDisplayPrefs(remote, key => localSidebarEdits.has(key));
     mergeAgyAutoCompactPref(remote, key => localSidebarEdits.has(key));
+    mergeAutoCompactThresholdPref(remote, key => localSidebarEdits.has(key));
   }
 
   const RUNTIME_PROFILE_DEFAULTS = {
@@ -607,20 +922,29 @@
       accent_color: normalizeAccentColor(readThemeStorage('tailai_accent_color') ?? initPrefs.accent_color ?? ''),
       browser_notify: initPrefs.browser_notify === true,
       task_popup_notify: initPrefs.task_popup_notify !== false,
+      // 设置弹窗 V2 实验开关默认关闭，仅在显式开启时生效。
+      lab_settings_v2: initPrefs.lab_settings_v2 === true,
       client_update_channel: initPrefs.client_update_channel === 'beta' ? 'beta' : 'stable',
       default_relay_handoff_mode: ['none', 'links', 'summary'].includes(initPrefs.default_relay_handoff_mode)
         ? initPrefs.default_relay_handoff_mode : 'none',
       subagent_escalate_effort: initPrefs.subagent_escalate_effort !== false,
+      // 并行隔离写与冲突裁决：默认自动融合、新 AI 自动裁决；读取时统一做合法值归一化。
+      subagent_isolation_mode: subagentIsolationMode(initPrefs.subagent_isolation_mode),
+      subagent_conflict_policy: subagentConflictPolicy(initPrefs.subagent_conflict_policy),
       // AGY 同账号原生编排直通：旧偏好缺省时默认开启。
       agy_native_orchestrator: initPrefs.agy_native_orchestrator !== false,
       agy_auto_compact_tokens: parseAgyAutoCompactTokens(initPrefs.agy_auto_compact_tokens) ?? AGY_DEFAULT_AUTO_COMPACT_TOKENS,
+      auto_compact_threshold_pct: parseAutoCompactThresholdPct(initPrefs.auto_compact_threshold_pct) ?? 0,
       default_subagent_model:initPrefs.default_subagent_model||'', default_subagent_effort:initPrefs.default_subagent_effort||'',
       // 子代理运行参数：null 表示跟随服务端下发的出厂默认值。
       ...Object.fromEntries(SUBAGENT_RUNTIME_KEYS.map(key => [key, Number.isInteger(initPrefs[key]) ? initPrefs[key] : null])),
       subagent_models:initPrefs.subagent_models||{},
       delegate_max_parallel:delegateMaxParallel(initPrefs.delegate_max_parallel),
+      // 单账号并发保底：多账号并跑时每个账号至少保留的并发槽位，默认 4 路。
+      subagent_account_concurrency_floor:subagentAccountConcurrencyFloor(initPrefs.subagent_account_concurrency_floor),
       subagent_lock_wait_sec:subagentLockWait(initPrefs.subagent_lock_wait_sec),
-      subagent_account_max_concurrency:subagentAccountConcurrency(initPrefs.subagent_account_max_concurrency),
+      // 旧版固定并发档位已改为自动耦合，初始化统一置空，避免旧偏好固化成数字。
+      subagent_account_max_concurrency:null,
       default_subagent: initPrefs.default_subagent || 'codex',
       default_subagent_account: initPrefs.default_subagent_account || '',
       // 主模型与子代理的账号锁定表：值为空代表自动选号，落库前会清洗。
@@ -654,6 +978,10 @@
       auto_switch_account: initPrefs.auto_switch_account !== false,
       // 积分制优先消耗即将到期账号默认开启，旧版本无该值时保持开启。
       prefer_expiring_credits: initPrefs.prefer_expiring_credits !== false,
+      // 付费模型最低可用积分：默认 20，范围 0~1000，显式 0 表示关闭水线。
+      min_usable_credits: normalizeMinUsableCredits(initPrefs.min_usable_credits),
+      // 分渠道最低可用积分水线：四渠道独立配置，兼容旧单值偏好迁移，显式 0 保留为 0。
+      min_usable_credits_by_channel: normalizeMinUsableCreditsMap(initPrefs.min_usable_credits_by_channel, initPrefs.min_usable_credits),
       auto_title_enabled: initPrefs.auto_title_enabled !== false,
       auto_title_engine: typeof initPrefs.auto_title_engine === 'string' ? initPrefs.auto_title_engine : '',
       auto_title_model: typeof initPrefs.auto_title_model === 'string' ? initPrefs.auto_title_model : 'gpt-6-luna',
@@ -665,7 +993,7 @@
     thinkTranslatePending: new Set(),
     quotes: [],
     pendingSelection: null,
-    ptyExitId: 'direct',
+    ptyExitId: 'oracle_sg',
     peer: null,
     hasPasscode: false,
     authInfo: {
@@ -698,7 +1026,7 @@
       id: '',
       name: '',
       protocol: 'openai',
-      default_exit: 'direct',
+      default_exit: 'oracle_sg',
       base_url: '',
       api_key: '',
       models: [],
@@ -748,8 +1076,7 @@
     accountQuotas: {},
     acctQuotaLoading: {},
     // 账号固定出口策略按引擎维护；旧后端未下发时保持空表，由账号响应逐项合并。
-    accountExitPolicies: {},
-    museConfig: { logged_in: false }
+    accountExitPolicies: {}
   };
 
   // 运行时能力画像：缺省按 vps 兜底，旧后端未下发 runtime 时保持既有完整布局。
@@ -799,16 +1126,16 @@
   function defaultDirectExitId() {
     const list = Array.isArray(state.exits) ? state.exits : [];
     const direct = list.find(item => item && item.id && item.mode === 'direct');
-    return direct ? direct.id : 'direct';
+    return direct ? direct.id : 'oracle_sg';
   }
 
   // 出口展示兜底：接口未返回线路时仍能给出可读名称，避免把内部 ID 直接暴露给用户。
   const EXIT_FALLBACK_META = {
-    direct: { name: '甲骨文新加坡直出', short: '新加坡直出' },
-    residential: { name: '美国 AT&T 家宽', short: 'AT&T 家宽' },
-    proxy_a: { name: 'PROXY_LEGACY L2 美国', short: 'PROXY_LEGACY L2' },
-    proxy_b: { name: 'PROXY_LEGACY L3 美国', short: 'PROXY_LEGACY L3' },
-    proxy_c: { name: '家人云美国出口', short: '家人云出口' }
+    oracle_sg: { name: '甲骨文新加坡直出', short: '新加坡直出' },
+    home_att: { name: '美国 AT&T 家宽', short: 'AT&T 家宽' },
+    vmrack_us: { name: 'VMRACK L2 美国', short: 'VMRACK L2' },
+    vmrack_l3: { name: 'VMRACK L3 美国', short: 'VMRACK L3' },
+    jiaren_us: { name: '家人云美国出口', short: '家人云出口' }
   };
   // 出口名称统一出口：智能分流不再沿用后端旧工程名，避免界面出现内部术语。
   function exitDisplayName(ex) {
@@ -816,12 +1143,12 @@
     if (ex.id === 'auto') return '智能分流';
     return String(ex.name || ex.short_name || ex.id || '').trim();
   }
-  // 出口短名：顶栏与按钮统一展示口径，PROXY_LEGACY 统一标注线路代号。
+  // 出口短名：顶栏与按钮统一展示口径，VMRACK 统一标注线路代号。
   function exitDisplayShortName(ex) {
     if (!ex) return '';
     if (ex.id === 'auto') return '智能';
-    if (ex.id === 'proxy_a') return 'PROXY_LEGACY L2';
-    if (ex.id === 'proxy_b') return 'PROXY_LEGACY L3';
+    if (ex.id === 'vmrack_us') return 'VMRACK L2';
+    if (ex.id === 'vmrack_l3') return 'VMRACK L3';
     return String(ex.short_name || ex.name || ex.id || '').replace(/\s*原生$/, '').trim();
   }
   // 探针健康态：只有明确 ok===true 才算正常，未返回探针时保持中性待测。
@@ -884,7 +1211,7 @@
     const choice = String(rawChoice || '').trim() || 'auto';
     const exits = Array.isArray(state.exits) ? state.exits : [];
     const byId = new Map(exits.filter(ex => ex && ex.id).map(ex => [ex.id, ex]));
-    const directId = typeof defaultDirectExitId === 'function' ? defaultDirectExitId() : 'direct';
+    const directId = typeof defaultDirectExitId === 'function' ? defaultDirectExitId() : 'oracle_sg';
     const concrete = value => {
       const id = String(value || '').trim();
       if (!id || id === 'auto') return '';
@@ -967,8 +1294,8 @@
       if (directHost && !forcedProxy) return buildInfo(directId, '跟随渠道默认', 'channel');
       if (channelDefault) return buildInfo(channelDefault, '跟随渠道默认', 'channel');
       if (engine === 'custom_openai_official') {
-        const hasproxy_legacy = byId.has('proxy_a') || !byId.size;
-        return buildInfo(hasproxy_legacy ? 'proxy_a' : directId, '跟随渠道默认', 'channel');
+        const hasVmrack = byId.has('vmrack_us') || !byId.size;
+        return buildInfo(hasVmrack ? 'vmrack_us' : directId, '跟随渠道默认', 'channel');
       }
       if (isCustomEngine) return buildInfo(directId, '跟随渠道默认', 'channel');
     }
@@ -987,10 +1314,10 @@
     // d) 未固定出口时，才允许本对话临时出口覆盖引擎默认出口。
     const chosen = concrete(choice);
     if (chosen) return buildInfo(chosen, '本对话临时指定');
-    // e) OpenAI 官方 API 未指定出口时默认走 PROXY_LEGACY 美国。
+    // e) OpenAI 官方 API 未指定出口时默认走 VMRACK 美国。
     if (engine === 'custom_openai_official') {
-      const hasproxy_legacy = byId.has('proxy_a') || !byId.size;
-      return buildInfo(hasproxy_legacy ? 'proxy_a' : directId, '智能分流');
+      const hasVmrack = byId.has('vmrack_us') || !byId.size;
+      return buildInfo(hasVmrack ? 'vmrack_us' : directId, '智能分流');
     }
     // f) 其余自动模式：跟随当前工具默认出口。
     const spec = engines.find(row => row.id === engine) ||
@@ -1005,10 +1332,26 @@
   const usageStorageKey = 'tailai:usage:v1';
   try {
     const obj = JSON.parse(localStorage.getItem(usageStorageKey));
+    if (obj && typeof obj === 'object') {
+      // 兼容省略顶层 usage 的新快照与旧双副本快照，恢复后强制两别名同引用。
+      if (!obj.usage && obj.analytics) obj.usage = obj.analytics;
+      if (!obj.analytics && obj.usage) obj.analytics = obj.usage;
+      if (obj.analytics && obj.usage && obj.analytics !== obj.usage) obj.usage = obj.analytics;
+    }
     if (obj && Array.isArray(obj.quotas) && obj.analytics && typeof obj.analytics === 'object' && !Array.isArray(obj.analytics)) {
       state.usageCache = obj;
       const restoredDays = Number(obj.analytics?.days || obj.usage?.days);
       if ([7, 30].includes(restoredDays)) state.usageDays = restoredDays;
+      const selectedDays = Number(obj.selected_days);
+      if ([7, 30].includes(selectedDays)) {
+        state.usageDays = selectedDays;
+        const archived = obj.analytics_by_days?.[String(state.usageDays)];
+        // 仅当归档为有效同档对象时，才把主统计对齐到用户上次选择的窗口。
+        if (archived && typeof archived === 'object' && !Array.isArray(archived)
+          && Number(archived.days) === Number(state.usageDays)) {
+          obj.analytics = obj.usage = archived;
+        }
+      }
       state.usageStale = true;
       state.usageAnalyticsStale = true;
     }
@@ -1308,9 +1651,11 @@
   // 子代理相关字段清单：用于同步与变更检测。
   const SUBAGENT_SYNC_KEYS = [
     'default_subagent', 'default_subagent_model', 'default_subagent_effort', 'default_subagent_account',
-    ...SUBAGENT_RUNTIME_KEYS, 'delegate_max_parallel', 'subagent_lock_wait_sec',
+    ...SUBAGENT_RUNTIME_KEYS, 'delegate_max_parallel', 'subagent_account_concurrency_floor', 'min_usable_credits', 'min_usable_credits_by_channel', 'subagent_lock_wait_sec',
     'subagent_account_max_concurrency',
     'subagent_models', 'subagent_escalate_effort', 'agy_native_orchestrator',
+    // 并行隔离写与冲突裁决偏好同样纳入快照，远端变更后触发浮层与胶囊重绘。
+    'subagent_isolation_mode', 'subagent_conflict_policy',
     // 账号锁表变化同样影响胶囊与浮层摘要，纳入快照以触发安全重绘。
     'account_locks', 'subagent_account_locks'
   ];
@@ -1342,9 +1687,27 @@
     if (typeof rp.auto_switch_account === 'boolean' && !blocked('auto_switch_account')) {
       state.uiPrefs.auto_switch_account = rp.auto_switch_account;
     }
+    // 设置 V2 实验开关：远端布尔值同步，同样尊重本地待发或在途改动。
+    if (typeof rp.lab_settings_v2 === 'boolean' && !blocked('lab_settings_v2')) {
+      state.uiPrefs.lab_settings_v2 = rp.lab_settings_v2;
+    }
     // 积分制优先消耗即将到期账号偏好：同样尊重本地待发或在途改动。
     if (typeof rp.prefer_expiring_credits === 'boolean' && !blocked('prefer_expiring_credits')) {
       state.uiPrefs.prefer_expiring_credits = rp.prefer_expiring_credits;
+    }
+    // 付费模型最低可用积分偏好：显式 0 表示关闭水线，同步时不得按默认 20 覆盖。
+    if (rp.min_usable_credits !== undefined && !blocked('min_usable_credits')) {
+      state.uiPrefs.min_usable_credits = normalizeMinUsableCredits(rp.min_usable_credits);
+    }
+    // 分渠道最低可用积分水线：本地待发/在途改动优先，远端值统一归一化为完整四渠道映射。
+    if ((rp.min_usable_credits_by_channel !== undefined || rp.min_usable_credits !== undefined)
+      && !blocked('min_usable_credits_by_channel')) {
+      state.uiPrefs.min_usable_credits_by_channel = normalizeMinUsableCreditsMap(
+        rp.min_usable_credits_by_channel, rp.min_usable_credits);
+    }
+    // 单账号并发保底偏好：远端变更同样尊重本地待发或在途改动。
+    if (rp.subagent_account_concurrency_floor !== undefined && !blocked('subagent_account_concurrency_floor')) {
+      state.uiPrefs.subagent_account_concurrency_floor = subagentAccountConcurrencyFloor(rp.subagent_account_concurrency_floor);
     }
     if (Array.isArray(rp.hud_capsules) && !blocked('hud_capsules')) {
       state.uiPrefs.hud_capsules = cleanHudCapsules(rp.hud_capsules);
@@ -1354,6 +1717,7 @@
     }
     mergeThinkingDisplayPrefs(rp, blocked);
     mergeAgyAutoCompactPref(rp, blocked);
+    mergeAutoCompactThresholdPref(rp, blocked);
   }
 
   // 读取某个对象型偏好在途值（发送中）与待发值（防抖期内），用于三段式叠加。
@@ -1369,6 +1733,7 @@
     const isLocalProtected = key => Object.hasOwn(pendingRemotePrefs, key) || Object.hasOwn(inFlightRemotePrefs, key);
     const beforeSubagent = subagentPrefSnapshot();
     const beforeAgyCompact = state.uiPrefs.agy_auto_compact_tokens;
+    const beforeAutoCompactPct = state.uiPrefs.auto_compact_threshold_pct;
     let themeAppearanceChanged = false;
     // 主题偏好仅在后端确实下发对应键时对齐；本地待发/在途选择仍优先，避免旧快照回滚。
     if (Object.hasOwn(rp, 'theme_preset') && !isLocalProtected('theme_preset')) {
@@ -1380,6 +1745,10 @@
       state.uiPrefs.accent_color = normalizeAccentColor(rp.accent_color);
       if (typeof applyAccentColor === 'function') applyAccentColor(state.uiPrefs.accent_color, {persist: false, present: false});
       themeAppearanceChanged = true;
+    }
+    // 设置 V2 实验开关：仅在远端显式下发布尔值且本地无待发/在途改动时同步。
+    if (typeof rp.lab_settings_v2 === 'boolean' && !isLocalProtected('lab_settings_v2')) {
+      state.uiPrefs.lab_settings_v2 = rp.lab_settings_v2;
     }
 
     // 子代理全套字段：本地待发/在途的新值优先。
@@ -1396,11 +1765,31 @@
     if ('delegate_max_parallel' in rp && !isLocalProtected('delegate_max_parallel')) {
       state.uiPrefs.delegate_max_parallel = delegateMaxParallel(rp.delegate_max_parallel);
     }
+    // 付费模型最低可用积分同样纳入实时同步，本地待发/在途值优先，显式 0 表示关闭水线不得被默认值覆盖。
+    if ('min_usable_credits' in rp && !isLocalProtected('min_usable_credits')) {
+      state.uiPrefs.min_usable_credits = normalizeMinUsableCredits(rp.min_usable_credits);
+    }
+    // 分渠道最低可用积分水线：本地待发/在途优先，远端快照统一归一化为完整四渠道映射。
+    if (('min_usable_credits_by_channel' in rp || 'min_usable_credits' in rp) && !isLocalProtected('min_usable_credits_by_channel')) {
+      state.uiPrefs.min_usable_credits_by_channel = normalizeMinUsableCreditsMap(
+        rp.min_usable_credits_by_channel, rp.min_usable_credits);
+    }
+    // 单账号并发保底同样纳入实时同步，本地待发/在途值优先，远端值统一归一化到 1~8 路。
+    if ('subagent_account_concurrency_floor' in rp && !isLocalProtected('subagent_account_concurrency_floor')) {
+      state.uiPrefs.subagent_account_concurrency_floor = subagentAccountConcurrencyFloor(rp.subagent_account_concurrency_floor);
+    }
     if ('subagent_lock_wait_sec' in rp && !isLocalProtected('subagent_lock_wait_sec')) {
       state.uiPrefs.subagent_lock_wait_sec = subagentLockWait(rp.subagent_lock_wait_sec);
     }
     if ('subagent_account_max_concurrency' in rp && !isLocalProtected('subagent_account_max_concurrency')) {
       state.uiPrefs.subagent_account_max_concurrency = subagentAccountConcurrency(rp.subagent_account_max_concurrency);
+    }
+    // 隔离模式与裁决策略只接受后端约定枚举，非法值统一归一化回默认。
+    if ('subagent_isolation_mode' in rp && !isLocalProtected('subagent_isolation_mode')) {
+      state.uiPrefs.subagent_isolation_mode = subagentIsolationMode(rp.subagent_isolation_mode);
+    }
+    if ('subagent_conflict_policy' in rp && !isLocalProtected('subagent_conflict_policy')) {
+      state.uiPrefs.subagent_conflict_policy = subagentConflictPolicy(rp.subagent_conflict_policy);
     }
     if ('subagent_models' in rp && rp.subagent_models && typeof rp.subagent_models === 'object') {
       // 三段式叠加：服务端基准 → 在途值 → 待发值；bootstrap 首屏不再保留服务端已删除的本地旧引擎。
@@ -1515,10 +1904,12 @@
     // 仅持久化到本地，绝不触发 POST，避免远端推送与回写形成回环。
     if (themeAppearanceChanged && typeof refreshThemePresentation === 'function') refreshThemePresentation();
     saveUiPrefs({}, false);
-    if (beforeAgyCompact !== state.uiPrefs.agy_auto_compact_tokens) {
+    if (beforeAgyCompact !== state.uiPrefs.agy_auto_compact_tokens
+      || beforeAutoCompactPct !== state.uiPrefs.auto_compact_threshold_pct) {
       // 远端档位变化只刷新本地视图，不再回写服务端形成同步回环。
       try { if (typeof updateConversationMeters === 'function') updateConversationMeters(); } catch (_) {}
       try { if (typeof refreshOpenContextMeter === 'function') refreshOpenContextMeter(); } catch (_) {}
+      try { if (typeof refreshAutoCompactControls === 'function') refreshAutoCompactControls(); } catch (_) {}
     }
     if (subagentChanged) {
       // 无 DOM 的单测环境中安全降级：同步模式胶囊与浮层内容。
@@ -2548,7 +2939,11 @@
     const conversation=/^conversation:\/\/[\w.:-]+$/i,web=/^https?:\/\//i,local=/^\/(?:api|static)\//;
     engine.validateLink=url=>!!fileTarget(url)||conversation.test(url)||web.test(url)||local.test(url)||!!resolveImageSource(url,'');
     rules.link_open=(tokens,index)=>{const url=tokens[index].attrGet('href'),file=fileTarget(url);
-      if(file)return `<button class="md-file-chip file-badge"${isLikelyDirPath(url)?' data-file-kind="dir"':''} type="button" data-copy-path="${escapeHtml(file.path)}" title="复制 ${escapeHtml(file.path)}">`;
+      if(file){
+        const dir=isLikelyDirPath(url);
+        const title=dir?`目录：${escapeHtml(file.path)}（点击复制路径）`:`点击预览 ${escapeHtml(file.path)}（Ctrl/中键新标签页打开，Shift+点击复制路径）`;
+        return `<button class="md-file-chip file-badge"${dir?' data-file-kind="dir"':''} type="button" data-copy-path="${escapeHtml(file.path)}" title="${title}">`;
+      }
       if(conversation.test(url))return `<a class="md-file-chip" href="${escapeHtml(url)}">`;
       return web.test(url)?`<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">`:'<span>';
     };
@@ -2558,7 +2953,7 @@
     rules.image=(tokens,index,opts,env,renderer)=>{const token=tokens[index],url=token.attrGet('src')||'',rawAlt=renderer.renderInlineAsText(token.children||[],opts,env),resolved=resolveImageSource(url,env&&env.threadId,env&&env.workspace);return resolved?renderImageCard(resolved,rawAlt,false):escapeHtml(rawAlt);};
     return engine;
   }
-  const markdownPolicy={ALLOWED_TAGS:'p div span br hr h1 h2 h3 h4 h5 h6 strong em del kbd blockquote ul ol li input button small pre code a img table thead tbody tr th td'.split(' '),ALLOWED_ATTR:'class id href src alt loading decoding target rel title start type disabled checked style'.split(' '),ADD_URI_SAFE_ATTR:['type'],ALLOW_DATA_ATTR:true,ALLOW_ARIA_ATTR:true,ALLOWED_URI_REGEXP:/^(?:https?:\/\/|conversation:\/\/[\w.:-]+$|\/(?:api|static)\/)/i};
+  const markdownPolicy={ALLOWED_TAGS:'p div span br hr h1 h2 h3 h4 h5 h6 strong em del kbd blockquote ul ol li input button small pre code a img table thead tbody tr th td'.split(' '),ALLOWED_ATTR:'class id href src alt loading decoding target rel title start type disabled checked style'.split(' '),ADD_URI_SAFE_ATTR:['type','target','rel','loading','decoding','start','disabled','checked'],ALLOW_DATA_ATTR:true,ALLOW_ARIA_ATTR:true,ALLOWED_URI_REGEXP:/^(?:https?:\/\/|conversation:\/\/[\w.:-]+$|\/(?:api|static)\/)/i};
   // 渲染结果 LRU 缓存：键包含引擎就绪态、文本、消息槽位与影响输出的选项上下文，避免未加载引擎时的回退 HTML 被误缓存。
   const markdownRenderCache = new Map();
   const MARKDOWN_RENDER_CACHE_LIMIT = 400;
@@ -2633,8 +3028,10 @@
           const path=decodeURIComponent(file[2]).replace(/^\/(?=[A-Za-z]:\/)/,'');
           if(!/[\u0000-\u001f\u007f]/.test(path)) {
             const target=escapeHtml(path+(file[3]?':'+file[3]+(file[4]?'-'+file[4]:''):''));
-            const kind=!file[3]&&isLikelyDirPath(file[2])?' data-file-kind="dir"':'';
-            return {html:`<button class="md-file-chip file-badge"${kind} type="button" data-copy-path="${target}" title="复制 ${target}">${linkLabel(file[1])}${file[3]?` <small>· L${file[3]}${file[4]?'–'+file[4]:''}</small>`:''}</button>`,visible:true};
+            const isDir=!file[3]&&isLikelyDirPath(file[2]);
+            const kind=isDir?' data-file-kind="dir"':'';
+            const title=isDir?`目录：${target}（点击复制路径）`:`点击预览 ${target}（Ctrl/中键新标签页打开，Shift+点击复制路径）`;
+            return {html:`<button class="md-file-chip file-badge"${kind} type="button" data-copy-path="${target}" title="${title}">${linkLabel(file[1])}${file[3]?` <small>· L${file[3]}${file[4]?'–'+file[4]:''}</small>`:''}</button>`,visible:true};
           }
         } catch (_) {}
         const link = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);

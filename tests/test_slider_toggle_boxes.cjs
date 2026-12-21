@@ -17,7 +17,7 @@ const root = path.resolve(__dirname, '..');
 const staticDir = path.join(root, 'static');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
 // 截图只落在会话 scratch 目录，工作区内禁止残留临时截图文件。
-const shotDir = process.env.SLIDER_SHOT_DIR || '/opt/crewdeck/home/.engine-accounts/agy/79873c0ceec94a44b6cec621c5925d41/.gemini/antigravity-cli/brain/22096a21-5cb4-4636-9d9f-f9cc668d3ec5/scratch';  // privacy-audit: ignore
+const shotDir = process.env.SLIDER_SHOT_DIR || '/data/apps/tail-ai-hub/home/.engine-accounts/agy/79873c0ceec94a44b6cec621c5925d41/.gemini/antigravity-cli/brain/22096a21-5cb4-4636-9d9f-f9cc668d3ec5/scratch';  // privacy-audit: ignore
 const modules = [
   '00_state_markdown', '10_shell_threads', '20_messages_modes', '30_usage_analytics',
   '40_settings_history', '50_live_sessions', '60_composer_commands', '70_pty_bootstrap',

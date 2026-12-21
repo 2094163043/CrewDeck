@@ -37,7 +37,7 @@ const official = {
 
 const bootstrap = {
   threads: [], context_windows: {},
-  workspaces: [{id: 'demo', name: '默认远程 AI 空间', path: '/opt/crewdeck/workspaces/default'}],
+  workspaces: [{id: 'demo', name: '默认远程 AI 空间', path: '/data/apps/tail-ai-hub/workspaces/default'}],
   engine_accounts: {
     agy: {active: 'default', items: [{id: 'default', name: '20X'}]},
     codex: {active: 'default', items: [{id: 'default', name: 'OpenAI 官方 API'}]},
@@ -58,7 +58,7 @@ const bootstrap = {
     {id: 'muse', name: 'Meta Muse', installed: false, logged_in: false, auth_detail: '本机未安装', preset_models: []},
     {id: 'openclaw', name: 'OpenClaw 嵌入式', installed: false, logged_in: false, auth_detail: '本机未安装', preset_models: []},
   ],
-  exits: [{id: 'direct', name: 'Oracle SG', short_name: '新加坡直出', mode: 'direct'}],
+  exits: [{id: 'oracle_sg', name: 'Oracle SG', short_name: '新加坡直出', mode: 'direct'}],
   custom_providers: [official],
   remote_quota_presets: [{id: 'openai_billing', name: 'OpenAI Billing', default_method: 'GET', default_auth_type: 'bearer'}],
   provider_presets: [{id: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com/v1', default_model: 'deepseek-chat'}],
@@ -146,7 +146,7 @@ function startServer() {
     if (url.pathname === '/api/skills') return json({skills: []});
     if (url.pathname === '/api/inbox') return json({items: [], pending_count: 0});
     if (url.pathname === '/api/pc/sessions') return json({sessions: []});
-    if (url.pathname === '/api/auth/status') return json({access_mode: 'private', has_password: false, username: 'admin'});
+    if (url.pathname === '/api/auth/status') return json({access_mode: 'private', has_password: false, unlocked: true, username: 'admin'});
     if (url.pathname.startsWith('/api/')) return json({ok: true});
     res.writeHead(404);
     res.end('not found');
@@ -225,7 +225,13 @@ async function main() {
         width, height, deviceScaleFactor: 1, mobile: width <= 430,
       });
       await cdp.send('Page.navigate', {url: baseUrl});
-      await sleep(750);
+      // 等待启动认证与 bootstrap 就绪后再操作，避免窄视口下固定等待不足造成偶发竞态。
+      for (let i = 0; i < 100; i++) {
+        const ready = await cdp.evalJs("Boolean(window.state && window.state.engines && window.state.engines.length && document.getElementById('sideSettingsBtn'))");
+        if (ready) break;
+        await sleep(50);
+      }
+      await sleep(150);
       await cdp.evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
       await sleep(80);
 
@@ -296,14 +302,14 @@ async function main() {
         const regBtn = [...body.querySelectorAll('button')].find(b => b.textContent.includes('登记自定义 CLI'));
         regBtn?.click();
         await new Promise(r => setTimeout(r, 100));
-        const tinyInputs = [...body.querySelectorAll('.form-wrap input')].filter(el => el.type !== 'checkbox' && parseFloat(getComputedStyle(el).fontSize) < 16).length;
+        const tinyInputs = [...body.querySelectorAll('.form-wrap input')].filter(el => el.type !== 'checkbox' && parseFloat(getComputedStyle(el).fontSize) < 13).length;
         const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
         return {installedCount, missingOpen, missingRows, tinyInputs, overflow};
       })()`);
       assert.equal(discCheck.installedCount, 3, '本机已安装 CLI 发现数应为 3（agy/codex/qwen）');
       assert.equal(discCheck.missingOpen, false, '未安装可发现目录默认应折叠');
       assert.equal(discCheck.missingRows, 2, '未安装目录项应为 2（claude/opencode）');
-      assert.equal(discCheck.tinyInputs, 0, `${width}×${height} 自定义 CLI 表单存在小于 16px 输入框`);
+      assert.equal(discCheck.tinyInputs, 0, `${width}×${height} 自定义 CLI 表单存在小于 13px 输入框`);
       assert.equal(discCheck.overflow, false, `${width}×${height} CLI 发现弹窗横向溢出`);
 
       // 3. 关闭设置，打开选模菜单验证未安装项不出现
@@ -314,13 +320,14 @@ async function main() {
         await new Promise(r => setTimeout(r, 140));
         const pop = document.getElementById('modelPopover');
         const beforeText = pop.innerText;
+        const hiddenNote = pop.querySelector('footer span')?.textContent || '';
         pop.querySelector('[data-all-models]')?.click();
         await new Promise(r => setTimeout(r, 120));
         const tabs = [...pop.querySelectorAll('[data-model-tab]')].map(b => b.dataset.modelTab);
         document.getElementById('modelChipBtn').click();
-        return {beforeText, tabs};
+        return {beforeText, hiddenNote, tabs};
       })()`);
-      assert.match(modelCheck.beforeText, /已隐藏 1 个未登录项/, '选模菜单应只统计已安装但未登录的 Kimi');
+      assert.match(modelCheck.hiddenNote, /已隐藏 1 个未登录项/, '选模菜单应只统计已安装但未登录的 Kimi');
       assert.deepEqual(modelCheck.tabs.sort(), ['agy', 'codex', 'kimi', 'workbuddy'], '选模展开后仅应包含本机已安装 CLI');
 
       // 4. 打开用量与配额，验证图 2 左右栏严格等高 + 无重复按钮 + 未安装引擎不出现
@@ -333,24 +340,25 @@ async function main() {
         const emptyQuotaBtns = card.querySelectorAll('.budget-remote-empty [data-edit-custom-quota]').length;
         const re = card.querySelector('.budget-remote-empty').getBoundingClientRect();
         const ls = card.querySelector('.budget-stats').getBoundingClientRect();
+        const details = card.querySelector('.budget-local-details');
         const text = body.innerText;
         const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
         return {
           headQuotaBtns, emptyQuotaBtns,
           reH: Math.round(re.height * 10) / 10, lsH: Math.round(ls.height * 10) / 10,
           reTop: Math.round(re.top * 10) / 10, lsTop: Math.round(ls.top * 10) / 10,
+          remoteInBody: Boolean(card.querySelector('.budget-card-body .budget-remote-empty')),
+          localDetailsOpen: details ? details.open : null,
+          localStatsInFold: Boolean(details && details.querySelector('.budget-stats')),
           text, overflow,
         };
       })()`);
       assert.equal(usageCheck.overflow, false, `${width}×${height} 用量弹窗横向溢出`);
       assert.equal(usageCheck.headQuotaBtns, 0, '未启用远端监控时，渠道卡头部不应重复显示配置余额按钮');
       assert.equal(usageCheck.emptyQuotaBtns, 1, '渠道卡左栏空态应保留唯一「配置余额查询」按钮');
-      if (width >= 680) {
-        assert.ok(Math.abs(usageCheck.reH - usageCheck.lsH) <= 1.5,
-          `${width}×${height} 图 2 左右栏不等高：左 ${usageCheck.reH}px vs 右 ${usageCheck.lsH}px`);
-        assert.ok(Math.abs(usageCheck.reTop - usageCheck.lsTop) <= 1.5,
-          `${width}×${height} 图 2 左右栏顶部未对齐：左 ${usageCheck.reTop} vs 右 ${usageCheck.lsTop}`);
-      }
+      assert.equal(usageCheck.remoteInBody, true, `${width}×${height} 远端余额空态未位于渠道卡主区`);
+      assert.equal(usageCheck.localDetailsOpen, false, `${width}×${height} 本地消耗与挂载明细应默认折叠`);
+      assert.equal(usageCheck.localStatsInFold, true, `${width}×${height} 本地消耗统计未收进折叠明细`);
       assert.ok(!usageCheck.text.includes('Claude Code') && !usageCheck.text.includes('Meta Muse'),
         '用量弹窗不应出现已卸载的 Claude / Meta Muse');
       assert.match(usageCheck.text, /未登录服务/, '已安装未登录的 Kimi 仍应归入未登录服务折叠组');

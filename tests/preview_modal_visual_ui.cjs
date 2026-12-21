@@ -5,7 +5,7 @@
 const fs = require('node:fs'), http = require('node:http'), os = require('node:os'), path = require('node:path');
 const { spawn } = require('node:child_process');
 const root = path.resolve(__dirname, '../static');
-const SCRATCH = '/opt/crewdeck/home/.engine-accounts/agy/79873c0ceec94a44b6cec621c5925d41/.gemini/antigravity-cli/brain/230ed210-74f9-471d-a50b-ae163dfbef86/scratch';  // privacy-audit: ignore
+const SCRATCH = '/data/apps/tail-ai-hub/home/.engine-accounts/agy/79873c0ceec94a44b6cec621c5925d41/.gemini/antigravity-cli/brain/230ed210-74f9-471d-a50b-ae163dfbef86/scratch';  // privacy-audit: ignore
 const SAVE_SHOTS = !process.argv.includes('--no-screenshots');
 
 async function* scenario() {
@@ -219,7 +219,9 @@ async function* scenario() {
       await openApkScene(vp.label, { equalHeight: vp.width > 640 });
       if (vp.width <= 640) {
         const fs_ = parseFloat(getComputedStyle(one(sheetBody(), '#pvTreeSearch')).fontSize);
-        check(fs_ >= 16, vp.label + ' 搜索框字号 < 16px：' + fs_);
+        const appleTouch = document.documentElement.classList.contains('is-apple-touch');
+        const minFont = appleTouch ? 16 : 13.5;
+        check(fs_ >= minFont, vp.label + ' 搜索框字号 < ' + minFont + 'px：' + fs_);
         // 手机端按钮点击热区 >= 32px
         for (const el of all(sheetBody(), '.pops .pv-op-btn')) {
           const r = el.getBoundingClientRect();
@@ -249,6 +251,7 @@ const pvConsoleError=console.error.bind(console);console.error=(...args)=>{windo
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
   if (url === '/') res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page);
+  else if (url === '/api/auth/status') res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ unlocked: true }));
   else if (url === '/static/app.js') res.writeHead(200, { 'content-type': 'application/javascript' }).end(script);
   else if (url === '/static/app.css') res.writeHead(200, { 'content-type': 'text/css' }).end(fs.readFileSync(path.join(root, 'app.css')));
   else res.writeHead(404).end();
@@ -257,8 +260,8 @@ const server = http.createServer((req, res) => {
 async function runBrowser(origin) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'preview-modal-'));
   const bin = process.env.CHROMIUM_BIN || [
-    '/opt/crewdeck/bin/chromium', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/tmp/chromium',
-    '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
+    '/data/apps/tail-ai-hub/bin/chromium', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/tmp/chromium',
+    '/data/apps/tail-ai-hub/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
   ].find(fs.existsSync) || 'chromium';
   const browser = spawn(bin, [
     '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking',

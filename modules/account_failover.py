@@ -26,6 +26,8 @@ AUTO_SWITCH_PREF_KEY = 'auto_switch_account'
 ACCOUNT_LOCKS_PREF_KEY = 'account_locks'
 SUBAGENT_ACCOUNT_LOCKS_PREF_KEY = 'subagent_account_locks'
 EXHAUSTED_SETTING_KEY = 'account_exhausted_v1'
+# WorkBuddy 积分耗尽专用桶：与整号 429 的 all 桶隔离，避免短冷却互相覆盖。
+CREDITS_COOLDOWN_BUCKET = '__credits__'
 # 单向身份基线：engine -> account_id -> 'kind:sha256'，仅用于识别槽位换号。
 IDENTITY_FP_SETTING_KEY = 'account_identity_fp_v1'
 _COOLDOWN_429_RE = re.compile(
@@ -229,8 +231,21 @@ _SOFT_NATIVE_PHRASE_RE = re.compile(
     re.I,
 )
 
-# WorkBuddy 的积分或全账号套餐（额度）耗尽会同步影响全部模型，需要记成全账号桶。
-# 单模型频控文案（如“使用量已超出频率限制”）不含这些特征，仍按模型分桶。
+# WorkBuddy 纯积分/套餐余额耗尽特征：仅阻断付费积分模型，不阻断 0x 限免模型，也不视为 429 频控。
+_WORKBUDDY_CREDITS_ONLY_RE = re.compile(
+    r'积分(?:已)?(?:用尽|用完|不足)'
+    r'|额度(?:已)?(?:用尽|用完)'
+    r'|购买加量包'
+    r'|out\s+of\s+credits|credits?.*(?:exhausted|depleted|insufficient)'
+    r'|\binsufficient\s+credits?\b'
+    r'|\bupgrade\s+to\s+pro\b'
+    r'|\bno\s+credits?\s+remaining\b'
+    r'|credit\s+balance\s+is\s+too\s+low'
+    r'|insufficient\s+balance|余额不足|套餐(?:已)?(?:用尽|用完|耗尽|过期)',
+    re.I,
+)
+
+# 历史全账号特征集合（供非 WorkBuddy 引擎的通用账户级耗尽正则复用）。
 _WORKBUDDY_ALL_CREDITS_RE = re.compile(
     r'积分(?:已)?(?:用尽|用完|不足)'
     r'|额度(?:已)?(?:用尽|用完)'
@@ -240,12 +255,25 @@ _WORKBUDDY_ALL_CREDITS_RE = re.compile(
     r'|\bupgrade\s+to\s+pro\b'
     r'|\bno\s+credits?\s+remaining\b'
     r'|\bcredits?\s+(?:are\s+)?depleted\b'
-    # 国际站英文限额提示统一按全账号桶冷却，避免只冷却单模型。
     r'|\busage\s+limit\b|\bquota\s+(?:exceeded|reached|exhausted|depleted)\b'
     r'|\bindividual\s+quota\b|\blimit\s+(?:reached|exceeded|exhausted)\b'
     r'|\b(?:hit|reached|exceeded)\s+(?:your\s+)?(?:usage\s+)?limit\b'
     r'|\bout\s+of\s+quota\b|\bno\s+quota\s+remaining\b|\bfree\s+quota\b'
     r'|\baccount\s+limit\b|\bdaily\s+limit\b',
+    re.I,
+)
+
+# 通用账户级耗尽特征：余额、积分、套餐或配额等跨模型共享额度耗尽，需升格为全账号桶。
+_ACCOUNT_WIDE_EXHAUSTION_RE = re.compile(
+    _WORKBUDDY_ALL_CREDITS_RE.pattern
+    + r'|insufficient[_\s]+quota'
+    + r'|credit\s+balance\s+is\s+too\s+low'
+    + r'|billing\s+hard\s+limit'
+    + r'|余额不足|账户余额|套餐(?:已)?(?:用尽|用完|耗尽|过期)',
+    re.I,
+)
+_AGY_ACCOUNT_WIDE_RE = re.compile(
+    f'(?:{_AGY_VERIFICATION_ERR_RE.pattern})|(?:{_ACCOUNT_WIDE_EXHAUSTION_RE.pattern})',
     re.I,
 )
 
@@ -373,6 +401,259 @@ def is_prefer_expiring_credits_enabled(db) -> bool:
     if not isinstance(prefs, dict):
         return True
     return prefs.get(PREFER_EXPIRING_CREDITS_PREF_KEY) is not False
+
+
+# 付费积分模型的最低可用积分水线偏好：低于该水线视同耗尽，避免切到残血号后很快再次打回。
+MIN_USABLE_CREDITS_PREF_KEY = 'min_usable_credits'
+# 分渠道最低可用积分水线偏好：不同渠道积分价值不同，按渠道分别配置基准水线。
+MIN_USABLE_CREDITS_BY_CHANNEL_PREF_KEY = 'min_usable_credits_by_channel'
+CREDIT_CHANNEL_KEYS = ('workbuddy_intl', 'workbuddy', 'qoder', 'other')
+# 默认分渠道基准：WB 国际锚定 0.03× 倍率，WB 国内锚定 0.11× 倍率；Qoder 与其他渠道独立基准。
+DEFAULT_MIN_USABLE_CREDITS_BY_CHANNEL = {
+    'workbuddy_intl': 10.0,
+    'workbuddy': 36.0,
+    'qoder': 15.0,
+    'other': 15.0,
+}
+# WorkBuddy 双站倍率锚点：用于把渠道基准按当前模型官方倍率同比例缩放。
+WORKBUDDY_RATE_ANCHORS = {'workbuddy_intl': 0.03, 'workbuddy': 0.11}
+# 套餐总容量 20% 封顶：高倍率模型折算后的水线不得超过总容量的该比例，防止误锁满血账号。
+MIN_USABLE_CREDITS_CAPACITY_CAP_RATIO = 0.20
+# 通用/旧字段兼容回退默认值。
+DEFAULT_MIN_USABLE_CREDITS = 15.0
+MIN_USABLE_CREDITS_MIN = 0.0
+MIN_USABLE_CREDITS_MAX = 1000.0
+
+
+def _parse_min_usable_credits_value(value: Any) -> float | None:
+    """解析单个水线数值：非法值、空值与布尔返回 None，合法值夹取到 0~1000 并保留两位小数。"""
+    if value is None or value == '' or isinstance(value, bool):
+        return None
+    num = _safe_float(value)
+    if num is None:
+        return None
+    num = max(MIN_USABLE_CREDITS_MIN, min(MIN_USABLE_CREDITS_MAX, num))
+    return round(num, 2)
+
+
+def normalize_min_usable_credits(
+    value: Any, *, default: float = DEFAULT_MIN_USABLE_CREDITS,
+) -> float:
+    """规范化最低可用积分水线：非法值回退默认值，合法数值夹取到 0~1000 并保留两位小数。"""
+    parsed = _parse_min_usable_credits_value(value)
+    if parsed is None:
+        return float(default)
+    return parsed
+
+
+def normalize_min_usable_credits_map(
+    raw: Any, *, legacy_single: Any = None,
+) -> dict[str, float]:
+    """规范化分渠道水线映射，始终返回四个渠道的完整字典。
+
+    - raw 为 dict 时：显式给出的渠道键优先，值为 None/缺失/非法的渠道回退默认基准；
+    - raw 非 dict 时：若显式传入合法旧单值 legacy_single，则四渠道统一使用该旧值；
+      否则严格返回默认分渠道基准。
+    """
+    result = dict(DEFAULT_MIN_USABLE_CREDITS_BY_CHANNEL)
+    if isinstance(raw, dict):
+        for key in CREDIT_CHANNEL_KEYS:
+            if key not in raw or raw[key] is None:
+                continue
+            parsed = _parse_min_usable_credits_value(raw[key])
+            if parsed is not None:
+                result[key] = parsed
+        return result
+    if legacy_single is not None:
+        parsed = _parse_min_usable_credits_value(legacy_single)
+        if parsed is not None:
+            # 旧单值兼容：显式 0 关闭全部渠道水线，显式正值覆盖四渠道基准。
+            return {key: parsed for key in CREDIT_CHANNEL_KEYS}
+    return result
+
+
+def get_min_usable_credits_map(db) -> dict[str, float]:
+    """读取分渠道最低可用积分水线；兼容旧单值偏好并保证返回四渠道完整字典。"""
+    defaults = dict(DEFAULT_MIN_USABLE_CREDITS_BY_CHANNEL)
+    if db is None:
+        return defaults
+    try:
+        prefs = db.get_setting('ui_prefs')
+    except Exception:
+        return defaults
+    if not isinstance(prefs, dict):
+        return defaults
+    if MIN_USABLE_CREDITS_BY_CHANNEL_PREF_KEY in prefs:
+        raw_map = prefs.get(MIN_USABLE_CREDITS_BY_CHANNEL_PREF_KEY)
+        if isinstance(raw_map, dict):
+            return normalize_min_usable_credits_map(raw_map)
+        if raw_map is None:
+            # 显式重置为 None：恢复默认分渠道基准。
+            return defaults
+    # 未设置分渠道字典（或值非 dict）时，兼容显式设置的旧单值键。
+    if MIN_USABLE_CREDITS_PREF_KEY in prefs:
+        legacy = prefs.get(MIN_USABLE_CREDITS_PREF_KEY)
+        if legacy is not None:
+            return normalize_min_usable_credits_map(None, legacy_single=legacy)
+    return defaults
+
+
+def _normalize_credit_engine(engine: str) -> str:
+    """规范化引擎名：去空白转小写，并剥离外部引擎的 ext: 前缀。"""
+    eng = str(engine or '').strip().lower()
+    if eng.startswith('ext:'):
+        eng = eng[4:].strip()
+    return eng
+
+
+def _normalize_credit_site(value: Any) -> str:
+    """把站点标识规范化为 China / International，无法识别时返回空串。"""
+    try:
+        return workbuddy_models._normalize_site(value)
+    except Exception:
+        return ''
+
+
+def resolve_credit_channel_key(
+    db,
+    engine: str,
+    account_id: str = '',
+    *,
+    card: dict[str, Any] | None = None,
+) -> str:
+    """把引擎与账号归入积分渠道键：workbuddy_intl / workbuddy / qoder / other。"""
+    eng = _normalize_credit_engine(engine)
+    if not eng:
+        return 'other'
+    if eng == 'qoder' or eng.startswith('qoder'):
+        return 'qoder'
+    if is_workbuddy_engine(eng):
+        site = ''
+        # 依次检查卡片站点、账号原生站点、本地积分快照站点与引擎默认站点。
+        if isinstance(card, dict):
+            site = _normalize_credit_site(card.get('site'))
+        if not site:
+            try:
+                site = _normalize_credit_site(_workbuddy_native_site(db, str(account_id or '')))
+            except Exception:
+                site = ''
+        if not site:
+            try:
+                snapshot = get_credit_quota_snapshot(db, eng, str(account_id or ''))
+                if isinstance(snapshot, dict):
+                    site = _normalize_credit_site(snapshot.get('site'))
+            except Exception:
+                site = ''
+        if not site:
+            site = _normalize_credit_site(workbuddy_engine_site(eng))
+        return 'workbuddy_intl' if site == 'International' else 'workbuddy'
+    return 'other'
+
+
+def _resolve_trusted_model_rate(
+    db, engine: str, account_id: str, model: str,
+) -> float | None:
+    """复用与 is_zero_rate_model 同源的可信模型目录解析倍率，不发起任何网络请求。"""
+    model_name = str(model or '').strip()
+    if not model_name:
+        return None
+    raw_eng = str(engine or '').strip().lower()
+    eng = _normalize_credit_engine(engine)
+    if not eng:
+        return None
+    # 依次尝试原始引擎键与剥离 ext: 后的键，兼容按任一名注册的倍率目录。
+    candidates = tuple(dict.fromkeys(key for key in (raw_eng, eng) if key))
+    for candidate in candidates:
+        try:
+            policy = get_model_billing_policy(
+                candidate, model_name, db=db, account_id=str(account_id or ''),
+            )
+        except Exception:
+            continue
+        if not isinstance(policy, dict):
+            continue
+        rate = _safe_float(policy.get('rate'))
+        if rate is not None:
+            return rate
+    return None
+
+
+def resolve_effective_min_usable_credits(
+    db,
+    engine: str,
+    account_id: str = '',
+    model: str = '',
+    *,
+    card: dict[str, Any] | None = None,
+) -> float:
+    """按渠道基准、模型官方倍率与套餐总容量 20% 封顶计算当前生效的最低可用积分水线。"""
+    if is_zero_rate_model(db, engine, account_id, model):
+        return 0.0
+    channel = resolve_credit_channel_key(db, engine, account_id, card=card)
+    base = get_min_usable_credits_map(db).get(channel, DEFAULT_MIN_USABLE_CREDITS_BY_CHANNEL['other'])
+    if base <= 0:
+        return 0.0
+    rate = _resolve_trusted_model_rate(db, engine, account_id, model)
+    if rate is not None:
+        if rate <= 0:
+            return 0.0
+        anchor = WORKBUDDY_RATE_ANCHORS.get(channel)
+        if anchor and anchor > 0:
+            threshold = float(math.ceil(base * (rate / anchor) - 1e-9))
+        else:
+            # 其他接入倍率目录的渠道以 1.0× 为锚点同比例缩放。
+            threshold = float(math.ceil(base * rate - 1e-9))
+    else:
+        # 未知模型、空模型、自动路由或 Qoder 等无子模型倍率目录的渠道保持渠道基准。
+        threshold = float(base)
+    capacity = _safe_float(card.get('credits_capacity')) if isinstance(card, dict) else None
+    if capacity is None and db is not None:
+        try:
+            snapshot = get_credit_quota_snapshot(db, engine, str(account_id or ''))
+            if isinstance(snapshot, dict):
+                capacity = _safe_float(snapshot.get('credits_capacity'))
+        except Exception:
+            capacity = None
+    if capacity is not None and capacity > 0:
+        cap20 = round(capacity * MIN_USABLE_CREDITS_CAPACITY_CAP_RATIO, 2)
+        if capacity <= base:
+            # 极小容量体验包：水线不得超过容量的 20%，且至少保留 0.01 防止归零误放行。
+            threshold = min(threshold, max(0.01, cap20))
+        if threshold > base:
+            # 高倍率放大后超出渠道基准时，以总容量 20%（不低于渠道基准）封顶防误锁。
+            threshold = min(threshold, max(base, cap20))
+    return round(max(0.0, threshold), 2)
+
+
+def get_min_usable_credits(
+    db,
+    engine: str = '',
+    account_id: str = '',
+    model: str = '',
+    *,
+    card: dict[str, Any] | None = None,
+) -> float:
+    """读取生效的最低可用积分水线：传入引擎时按渠道与倍率折算，否则回退 other 渠道基准。"""
+    if str(engine or '').strip():
+        return resolve_effective_min_usable_credits(db, engine, account_id, model, card=card)
+    return get_min_usable_credits_map(db).get('other', DEFAULT_MIN_USABLE_CREDITS)
+
+
+def format_min_usable_credits_summary(db) -> str:
+    """生成当前分渠道水线规则摘要，供主审提示词展示各渠道与倍率独立计算口径。"""
+    credits_map = get_min_usable_credits_map(db)
+    intl = credits_map.get('workbuddy_intl', 0.0)
+    cn = credits_map.get('workbuddy', 0.0)
+    qoder = credits_map.get('qoder', 0.0)
+    other = credits_map.get('other', 0.0)
+    intl_txt = '已关闭' if intl <= 0 else f'{intl:g}@0.03×'
+    cn_txt = '已关闭' if cn <= 0 else f'{cn:g}@0.11×'
+    qoder_txt = '已关闭' if qoder <= 0 else f'{qoder:g}'
+    other_txt = '已关闭' if other <= 0 else f'{other:g}'
+    return (
+        f'WB国际 {intl_txt} / WB国内 {cn_txt}（按模型倍率缩放，总容量 20% 封顶）/ '
+        f'Qoder {qoder_txt} / 其他 {other_txt} 积分'
+    )
 
 
 # 各类 CLI 可能使用的可用积分字段，按可信度从高到低排列。
@@ -886,26 +1167,48 @@ ENGINE_COOLDOWN_POLICIES: dict[str, dict[str, Any]] = {
     'agy': {
         **_DEFAULT_ENGINE_COOLDOWN_POLICY,
         'bucket_mode': 'model_group',
-        # Google 账号二次核验影响该账号下全部模型。
-        'account_wide_error_re': _AGY_VERIFICATION_ERR_RE,
+        # Google 账号二次核验与共享额度耗尽均影响该账号下全部模型。
+        'account_wide_error_re': _AGY_ACCOUNT_WIDE_RE,
+        'parse_account_wide_reset': True,
     },
     'claude': {
         **_DEFAULT_ENGINE_COOLDOWN_POLICY,
         'bucket_mode': 'model_family',
+        'account_wide_error_re': _ACCOUNT_WIDE_EXHAUSTION_RE,
+        'parse_account_wide_reset': True,
+    },
+    'codex': {
+        **_DEFAULT_ENGINE_COOLDOWN_POLICY,
+        'bucket_mode': 'model',
+        'account_wide_error_re': _ACCOUNT_WIDE_EXHAUSTION_RE,
+        'parse_account_wide_reset': True,
+    },
+    'droid': {
+        **_DEFAULT_ENGINE_COOLDOWN_POLICY,
+        'bucket_mode': 'model',
+        'account_wide_error_re': _ACCOUNT_WIDE_EXHAUSTION_RE,
+        'parse_account_wide_reset': True,
+    },
+    'pi': {
+        **_DEFAULT_ENGINE_COOLDOWN_POLICY,
+        'bucket_mode': 'model',
+        'account_wide_error_re': _ACCOUNT_WIDE_EXHAUSTION_RE,
+        'parse_account_wide_reset': True,
     },
     'workbuddy': {
         **_DEFAULT_ENGINE_COOLDOWN_POLICY,
         'bucket_mode': 'model',
-        # 国际站与积分/额度耗尽按全账号桶冷却，并沿用限额重置时间。
-        'account_wide_sites': ('International',),
-        'account_wide_error_re': _WORKBUDDY_ALL_CREDITS_RE,
+        # 国内/国际站均按模型分桶；纯积分/套餐余额耗尽走 scope=credits（仅阻断付费模型、不标 429），
+        # 单模型 429 频控不连坐同账号下的其他模型，同时继续解析上游重置时间。
+        'account_wide_sites': (),
+        'account_wide_error_re': _WORKBUDDY_CREDITS_ONLY_RE,
         'parse_account_wide_reset': True,
     },
     'workbuddy_intl': {
         **_DEFAULT_ENGINE_COOLDOWN_POLICY,
         'bucket_mode': 'model',
-        'account_wide_sites': ('International',),
-        'account_wide_error_re': _WORKBUDDY_ALL_CREDITS_RE,
+        'account_wide_sites': (),
+        'account_wide_error_re': _WORKBUDDY_CREDITS_ONLY_RE,
         'parse_account_wide_reset': True,
     },
 }
@@ -934,11 +1237,96 @@ def model_bucket(engine: str, model: str = '') -> str:
     return str(bucket or 'all').replace(':', '_') or 'all'
 
 
+def _workbuddy_snapshot_zero_credits(db, engine: str, account_id: str) -> bool:
+    """检查本地积分快照是否已明确记录该 WorkBuddy 账号剩余积分为 0。"""
+    if db is None or not account_id or not is_workbuddy_engine(engine):
+        return False
+    for eng_name in ('workbuddy_intl', 'workbuddy') if engine == 'workbuddy_intl' else ('workbuddy', 'workbuddy_intl'):
+        snap = get_credit_quota_snapshot(db, eng_name, account_id)
+        if not isinstance(snap, dict):
+            continue
+        rem = _safe_float(snap.get('credits_remaining'))
+        if rem is not None:
+            return rem <= 0
+    return False
+
+
+def is_workbuddy_credits_exhausted_entry(
+    db,
+    engine: str,
+    entry: dict[str, Any] | None,
+    *,
+    account_id: str = '',
+) -> bool:
+    """识别 WorkBuddy 积分耗尽冷却项（新落盘 scope=credits 及历史 all 桶积分耗尽记录）。"""
+    if not isinstance(entry, dict):
+        return False
+    eng = str(entry.get('engine') or engine or '').strip()
+    if not is_workbuddy_engine(eng):
+        return False
+    bucket = str(entry.get('bucket') or '').strip().lower()
+    # 积分耗尽独立桶直接认定为 credits，不再依赖 kind/scope 推断。
+    if bucket == CREDITS_COOLDOWN_BUCKET:
+        return True
+    raw_scope = str(entry.get('scope') or '').strip().lower()
+    if raw_scope == 'credits':
+        return True
+    if str(entry.get('kind') or '').strip().lower() == 'rate_limit':
+        return False
+    reason = str(entry.get('reason') or '')
+    if reason and _WORKBUDDY_CREDITS_ONLY_RE.search(reason):
+        return True
+    aid = str(entry.get('account_id') or account_id or '').strip()
+    model = str(entry.get('model') or '').strip()
+    if (bucket in ('', 'all', CREDITS_COOLDOWN_BUCKET) or raw_scope == 'account') and aid and model:
+        if is_workbuddy_paid_model(db, eng, aid, model) and _workbuddy_snapshot_zero_credits(db, eng, aid):
+            return True
+    return False
+
+
+def _resolve_cooldown_scope(
+    engine: str,
+    entry: dict[str, Any],
+    bucket: str = '',
+    *,
+    db=None,
+    account_id: str = '',
+) -> str:
+    """解析冷却条目作用域：优先读取条目落盘的 scope，历史条目按引擎策略兜底。"""
+    raw_scope = str(entry.get('scope') or '').strip().lower()
+    bucket_name = str(bucket or entry.get('bucket') or '').strip()
+    if not bucket_name:
+        bucket_name = model_bucket(engine, str(entry.get('model') or ''))
+    # 积分耗尽独立桶或 WorkBuddy 积分耗尽条目必须先判为 credits，绝不能误判成 model。
+    if ((is_workbuddy_engine(engine) and bucket_name == CREDITS_COOLDOWN_BUCKET)
+            or is_workbuddy_credits_exhausted_entry(db, engine, entry, account_id=account_id)):
+        return 'credits'
+    if raw_scope in ('account', 'model', 'credits'):
+        return raw_scope
+    policy = get_engine_cooldown_policy(engine)
+    if policy.get('bucket_mode') == 'account':
+        return 'account'
+    account_wide_bucket = str(policy.get('account_wide_bucket') or 'all').replace(':', '_') or 'all'
+    if bucket_name != account_wide_bucket:
+        return 'model'
+    # 只有 all 桶且无具体模型，或原因命中账号级耗尽特征时才算整号受限。
+    model = str(entry.get('model') or '').strip()
+    if not model:
+        return 'account'
+    reason = str(entry.get('reason') or '')
+    account_wide_error_re = policy.get('account_wide_error_re')
+    if account_wide_error_re is not None and account_wide_error_re.search(reason):
+        return 'credits' if is_workbuddy_engine(engine) else 'account'
+    return 'model'
+
+
 def _cooldown_bucket_candidates(engine: str, model: str = '') -> tuple[str, ...]:
-    """返回查询命中顺序：精确模型桶优先，其次是策略声明的全账号桶。"""
+    """返回查询命中顺序：精确模型桶优先，其次全账号桶；WorkBuddy 额外兼容积分耗尽独立桶。"""
     bucket = model_bucket(engine, model)
     account_wide = str(get_engine_cooldown_policy(engine).get('account_wide_bucket') or 'all')
     account_wide = account_wide.replace(':', '_') or 'all'
+    if is_workbuddy_engine(engine):
+        return tuple(dict.fromkeys((bucket, account_wide, CREDITS_COOLDOWN_BUCKET)))
     return tuple(dict.fromkeys((bucket, account_wide)))
 
 
@@ -1315,10 +1703,126 @@ def _clear_memory(engine: str, account_id: str, model: str | None = None) -> Non
         _MEM_EXHAUSTED.pop(key, None)
 
 
+def _cooldown_entry_bucket(slot_engine: str, entry: dict[str, Any]) -> str:
+    """取冷却条目所属桶名；缺失时按引擎策略由模型名回推。"""
+    bucket = str(entry.get('bucket') or '').strip()
+    if not bucket:
+        bucket = model_bucket(slot_engine, str(entry.get('model') or ''))
+    return bucket or 'all'
+
+
+def _cooldown_entry_kind(entry: dict[str, Any]) -> str:
+    """归一化冷却类型：缺省按历史额度耗尽 exhausted 处理。"""
+    return str(entry.get('kind') or 'exhausted').strip().lower() or 'exhausted'
+
+
+def _merge_cooldown_entries(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """合并同一槽位同一桶的两条冷却：保留更大 until，相等取较新 marked_at。"""
+    until_existing = _safe_float(existing.get('until')) or 0.0
+    until_incoming = _safe_float(incoming.get('until')) or 0.0
+    if until_incoming > until_existing:
+        winner = incoming
+    elif until_existing > until_incoming:
+        winner = existing
+    else:
+        marked_existing = _safe_float(existing.get('marked_at')) or 0.0
+        marked_incoming = _safe_float(incoming.get('marked_at')) or 0.0
+        winner = incoming if marked_incoming >= marked_existing else existing
+    merged = dict(winner)
+    # 更大 until 对应长周期 exhausted 时保留 exhausted 语义，避免被瞬时频控降级。
+    if _cooldown_entry_kind(winner) == 'exhausted':
+        merged['kind'] = 'exhausted'
+    return merged
+
+
+def _normalize_cooldown_entries(entries_map: dict[str, Any], *, db=None) -> set[str]:
+    """幂等归一化冷却表：归位历史 all 桶单模型/积分记录，并合并 WorkBuddy 双别名同桶键。
+
+    返回被移除的旧键集合，供调用方同步清理进程内内存残留。
+    """
+    removed_keys: set[str] = set()
+    if not isinstance(entries_map, dict):
+        return removed_keys
+    # 1. 将存量落在 all 桶内的单模型 429 / WorkBuddy 积分耗尽迁移到专属桶。
+    for key in list(entries_map.keys()):
+        entry = entries_map.get(key)
+        if not isinstance(entry, dict):
+            continue
+        slot_engine, slot_account = _entry_slot(str(key), entry)
+        if not slot_engine:
+            continue
+        bucket = _cooldown_entry_bucket(slot_engine, entry)
+        if bucket != 'all':
+            continue
+        scope = _resolve_cooldown_scope(
+            slot_engine, entry, 'all', db=db, account_id=slot_account,
+        )
+        target_bucket = ''
+        if scope == 'model':
+            model = str(entry.get('model') or '').strip()
+            if not model:
+                continue
+            target_bucket = model_bucket(slot_engine, model)
+            if not target_bucket or target_bucket == 'all':
+                # 例如 claude haiku 的模型桶本身就是 all：留在原桶，仅补正 scope=model。
+                updated = {**entry, 'bucket': 'all', 'scope': 'model'}
+                if updated != entry:
+                    entries_map[key] = updated
+                continue
+        elif scope == 'credits' and is_workbuddy_engine(slot_engine):
+            target_bucket = CREDITS_COOLDOWN_BUCKET
+        else:
+            # 真正的整号 scope=account 保持在 all 桶不动。
+            continue
+        migrated = {**entry, 'bucket': target_bucket, 'scope': scope}
+        new_key = f'{slot_engine}:{slot_account}:{target_bucket}'
+        if new_key == str(key):
+            entries_map[key] = migrated
+            continue
+        existing = entries_map.get(new_key)
+        if isinstance(existing, dict):
+            entries_map[new_key] = _merge_cooldown_entries(existing, migrated)
+        else:
+            entries_map[new_key] = migrated
+        entries_map.pop(key, None)
+        removed_keys.add(str(key))
+    # 2. 合并 WorkBuddy 双别名（workbuddy / workbuddy_intl）同账号同桶冗余键。
+    groups: dict[tuple[str, str], list[str]] = {}
+    for key, entry in list(entries_map.items()):
+        if not isinstance(entry, dict):
+            continue
+        slot_engine, slot_account = _entry_slot(str(key), entry)
+        if not is_workbuddy_engine(slot_engine):
+            continue
+        bucket = _cooldown_entry_bucket(slot_engine, entry)
+        groups.setdefault((slot_account, bucket), []).append(str(key))
+    for keys in groups.values():
+        valid = [(k, entries_map[k]) for k in keys if isinstance(entries_map.get(k), dict)]
+        if len(valid) <= 1:
+            continue
+        valid.sort(
+            key=lambda pair: (
+                _safe_float(pair[1].get('until')) or 0.0,
+                _safe_float(pair[1].get('marked_at')) or 0.0,
+            ),
+            reverse=True,
+        )
+        winner_key, merged = valid[0][0], dict(valid[0][1])
+        for other_key, other_entry in valid[1:]:
+            merged = _merge_cooldown_entries(merged, other_entry)
+            entries_map.pop(other_key, None)
+            removed_keys.add(other_key)
+        entries_map[winner_key] = merged
+    return removed_keys
+
+
 def _merged_entries(db, now: float) -> dict[str, dict[str, Any]]:
     """有 db 时只读 SQLite；无 db 时才使用进程内表。"""
     source = _load_persisted(db) if db is not None else dict(_MEM_EXHAUSTED)
-    return _prune_entries(source, now)
+    entries = _prune_entries(source, now)
+    # 内存级非破坏性归位：reconcile 被 stub 时读路径同样能命中迁移后的专属桶。
+    _normalize_cooldown_entries(entries, db=db)
+    return _prune_entries(entries, now)
 
 
 def mark_account_exhausted(
@@ -1342,6 +1846,7 @@ def mark_account_exhausted(
 
     # 站点级或错误特征级的全账号桶由策略声明，避免各引擎在写入路径分叉。
     wb_site = ''
+    wb_credits_exhausted = False
     if is_workbuddy_engine(engine):
         try:
             wb_site = _workbuddy_native_site(db, account_id) or workbuddy_engine_site(engine)
@@ -1349,15 +1854,31 @@ def mark_account_exhausted(
             wb_site = workbuddy_engine_site(engine)
     account_wide_sites = policy.get('account_wide_sites') or ()
     account_wide_error_re = policy.get('account_wide_error_re')
+    # 非瞬时 rate_limit 的上游重置时间按策略信任边界统一解析，不再限定 WorkBuddy。
+    if (reset_at is None and kind_value != 'rate_limit'
+            and policy.get('trust_upstream_reset', True)):
+        reset_at = parse_reset_timestamp(reason_text, now=base)
+    if is_workbuddy_engine(engine) and kind_value != 'rate_limit':
+        if account_wide_error_re is not None and account_wide_error_re.search(reason_text):
+            wb_credits_exhausted = True
+        elif (reset_at is None
+              and model
+              and is_workbuddy_paid_model(db, engine, account_id, model, site=wb_site)
+              and _workbuddy_snapshot_zero_credits(db, engine, account_id)):
+            # 账号积分为 0 时调用付费积分模型触发的无重置时间报错，按积分耗尽处理而非 429 频控。
+            wb_credits_exhausted = True
     account_wide = bool(
-        (account_wide_sites and wb_site in account_wide_sites)
-        or (account_wide_error_re is not None and account_wide_error_re.search(reason_text))
+        wb_credits_exhausted
+        or (account_wide_sites and wb_site in account_wide_sites)
+        or (not is_workbuddy_engine(engine)
+            and account_wide_error_re is not None
+            and account_wide_error_re.search(reason_text))
     )
-    if account_wide:
+    if wb_credits_exhausted:
+        # WorkBuddy 积分耗尽写入独立桶，绝不覆盖整号 429 使用的 all 桶。
+        bucket = CREDITS_COOLDOWN_BUCKET
+    elif account_wide:
         bucket = str(policy.get('account_wide_bucket') or 'all').replace(':', '_') or 'all'
-        if (reset_at is None and policy.get('parse_account_wide_reset')
-                and policy.get('trust_upstream_reset', True)):
-            reset_at = parse_reset_timestamp(reason_text, now=base)
 
     trust_upstream_reset = bool(policy.get('trust_upstream_reset', True))
     until = _safe_float(reset_at) if trust_upstream_reset else None
@@ -1399,18 +1920,84 @@ def mark_account_exhausted(
 
     key = f'{engine}:{account_id}:{bucket}'
     identity = _current_identity_fp(db, engine, account_id)
+    # WorkBuddy 积分耗尽标记为 scope=credits（阻断付费积分模型、放行 0x 限免模型、不计入 429 限流）；
+    # 其余引擎真正触发账户级升格或本身为全账号模式时标记 scope=account。
+    if wb_credits_exhausted:
+        resolved_scope = 'credits'
+    elif bool(account_wide) or policy.get('bucket_mode') == 'account':
+        resolved_scope = 'account'
+    else:
+        resolved_scope = 'model'
     entry = {
         'engine': engine,
         'account_id': account_id,
         'model': str(model or ''),
         'bucket': bucket,
+        'scope': resolved_scope,
         'until': until,
         'marked_at': base,
         'reason': reason_text[:300],
         'kind': kind_value,
         'identity_fp': identity,
     }
+
+    aliases = _alias_engines(engine)
+
+    def _identity_changed(prev: dict[str, Any], values: Any) -> bool:
+        """仅在明确的身份变更时返回 True；指纹缺失按同一身份保守处理。"""
+        prev_fp = str(prev.get('identity_fp') or '').strip()
+        if identity and prev_fp and identity != prev_fp:
+            return True
+        if identity and isinstance(values, dict):
+            for alias in aliases:
+                baseline_fp = _baseline_get(values, alias, account_id)
+                if baseline_fp and baseline_fp != identity:
+                    return True
+        return False
+
+    def _prepare_entries(entries_map: dict[str, Any], values: Any = None) -> None:
+        # 写入前先幂等归位历史 all 桶单模型/积分记录，再执行同桶单调保护与双别名去重。
+        _normalize_cooldown_entries(entries_map, db=db)
+        max_prev_until = 0.0
+        max_prev_kind = ''
+        for existing_key, prev in list(entries_map.items()):
+            if not isinstance(prev, dict):
+                continue
+            slot_engine, slot_account = _entry_slot(str(existing_key), prev)
+            if slot_engine not in aliases or slot_account != str(account_id):
+                continue
+            if _cooldown_entry_bucket(slot_engine, prev) != bucket:
+                continue
+            prev_until = _safe_float(prev.get('until')) or 0.0
+            if prev_until <= base:
+                continue
+            if _identity_changed(prev, values):
+                continue
+            if prev_until > max_prev_until:
+                max_prev_until = prev_until
+                max_prev_kind = _cooldown_entry_kind(prev)
+        current_until = _safe_float(entry.get('until')) or 0.0
+        # 同一身份下目标桶 until 单调不缩短，长周期 exhausted 不被瞬时频控降级覆盖。
+        if max_prev_until > current_until:
+            entry['until'] = max_prev_until
+            if max_prev_kind == 'exhausted' and kind_value == 'rate_limit':
+                entry['kind'] = 'exhausted'
+        # 删除双别名同账号同桶的其他冗余键，仅保留本次写入键。
+        for existing_key in list(entries_map.keys()):
+            if str(existing_key) == key:
+                continue
+            prev = entries_map.get(existing_key)
+            if not isinstance(prev, dict):
+                continue
+            slot_engine, slot_account = _entry_slot(str(existing_key), prev)
+            if slot_engine not in aliases or slot_account != str(account_id):
+                continue
+            if _cooldown_entry_bucket(slot_engine, prev) != bucket:
+                continue
+            entries_map.pop(existing_key, None)
+
     if db is None:
+        _prepare_entries(_MEM_EXHAUSTED)
         _MEM_EXHAUSTED[key] = entry
     else:
         def _write(values):
@@ -1418,12 +2005,20 @@ def mark_account_exhausted(
             if not isinstance(entries, dict):
                 entries = {}
                 values[EXHAUSTED_SETTING_KEY] = entries
+            _prepare_entries(entries, values)
             entries[key] = entry
             if identity:
                 _baseline_set(values, engine, account_id, identity)
         _mutate_settings(db, (EXHAUSTED_SETTING_KEY, IDENTITY_FP_SETTING_KEY), _write)
-        # db 模式顺手清除本进程历史内存残留，绝不写回或覆盖 DB。
-        _MEM_EXHAUSTED.pop(key, None)
+        # db 模式顺手清除本进程历史内存残留（含另一别名同桶旧键），绝不写回或覆盖 DB。
+        for mem_key in list(_MEM_EXHAUSTED.keys()):
+            mem_entry = _MEM_EXHAUSTED.get(mem_key)
+            if not isinstance(mem_entry, dict):
+                continue
+            slot_engine, slot_account = _entry_slot(str(mem_key), mem_entry)
+            if (slot_engine in aliases and slot_account == str(account_id)
+                    and _cooldown_entry_bucket(slot_engine, mem_entry) == bucket):
+                _MEM_EXHAUSTED.pop(mem_key, None)
     return dict(entry)
 
 
@@ -1491,6 +2086,44 @@ def mark_account_rate_limited(
     )
 
 
+def _cooldown_entry_applies_to_model(
+    engine: str,
+    entry: dict[str, Any],
+    model: str,
+    *,
+    db=None,
+    account_id: str = '',
+) -> bool:
+    """按引擎冷却策略判断条目是否适用于目标模型，兼容历史误记入 all 桶的单模型频控。"""
+    policy = get_engine_cooldown_policy(engine)
+    if policy.get('bucket_mode') == 'account':
+        return True
+    queried_model = str(model or '').strip()
+    aid = str(entry.get('account_id') or account_id or '').strip()
+    # WorkBuddy 积分耗尽仅阻断付费积分模型：可信目录明确为 0x 限免的模型免积分，不受积分耗尽阻断。
+    if is_workbuddy_credits_exhausted_entry(db, engine, entry, account_id=aid):
+        if queried_model and is_zero_rate_model(db, engine, aid, queried_model):
+            return False
+        return True
+    account_wide_bucket = str(policy.get('account_wide_bucket') or 'all').replace(':', '_') or 'all'
+    if str(entry.get('bucket') or '') != account_wide_bucket:
+        return True
+    if not queried_model or queried_model.lower() == account_wide_bucket:
+        return True
+    entry_model = str(entry.get('model') or '').strip()
+    entry_reason = str(entry.get('reason') or '').strip()
+    if not entry_model or not entry_reason:
+        return True
+    if str(entry.get('scope') or '').strip().lower() == 'account':
+        return True
+    # 命中账户级余额/积分/套餐耗尽特征的 all 桶仍对全部模型生效；
+    # 历史仅因旧策略误升格为 all 桶的单模型频控仅对同模型桶生效。
+    account_wide_error_re = policy.get('account_wide_error_re')
+    if account_wide_error_re is not None and account_wide_error_re.search(entry_reason):
+        return True
+    return model_bucket(engine, queried_model) == model_bucket(engine, entry_model)
+
+
 def get_account_cooldown(
     db,
     engine: str,
@@ -1499,30 +2132,51 @@ def get_account_cooldown(
     *,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """取该账号当前仍生效的冷却项，精确桶优先于通用桶。"""
+    """取该账号当前仍生效的冷却项，精确桶优先于通用桶；WorkBuddy 双别名统一命中。"""
     base = float(now) if now is not None else time.time()
+    aliases = _alias_engines(engine)
+    bucket_names = _cooldown_bucket_candidates(engine, model)
     if db is not None:
-        # 仅当前账号有活跃桶时才做轻量存在性/身份核对，避免普通查询产生额外读。
-        bucket_names = _cooldown_bucket_candidates(engine, model)
-        if any(_entry_slot(key, entry) == (engine, account_id) and
-               (_safe_float(entry.get('until')) or 0.0) > base and
-               str(entry.get('bucket') or '') in bucket_names
-               for key, entry in _load_persisted(db).items() if isinstance(entry, dict)):
+        # 仅当前账号（含 WorkBuddy 双别名）有活跃桶时才做轻量存在性/身份核对，避免普通查询产生额外读。
+        def _has_active_match() -> bool:
+            for key, entry in _load_persisted(db).items():
+                if not isinstance(entry, dict):
+                    continue
+                slot_engine, slot_account = _entry_slot(key, entry)
+                if slot_engine not in aliases or slot_account != str(account_id):
+                    continue
+                if (_safe_float(entry.get('until')) or 0.0) <= base:
+                    continue
+                if _cooldown_entry_bucket(slot_engine, entry) not in bucket_names:
+                    continue
+                if _cooldown_entry_applies_to_model(
+                        slot_engine, entry, model, db=db, account_id=account_id):
+                    return True
+            return False
+        if _has_active_match():
             reconcile_account_cooldowns(db, engine=engine, account_id=account_id, active_only=True)
     entries = _merged_entries(db, base)
     candidates: list[dict[str, Any]] = []
-    for name in _cooldown_bucket_candidates(engine, model):
-        entry = entries.get(f'{engine}:{account_id}:{name}')
-        if entry is None:
-            continue
-        if _safe_float(entry.get('until')) is None or float(entry['until']) <= base:
-            continue
-        candidates.append(entry)
+    seen_ids: set[int] = set()
+    for alias_engine in aliases:
+        for name in bucket_names:
+            entry = entries.get(f'{alias_engine}:{account_id}:{name}')
+            if entry is None:
+                continue
+            if _safe_float(entry.get('until')) is None or float(entry['until']) <= base:
+                continue
+            if not _cooldown_entry_applies_to_model(
+                    alias_engine, entry, model, db=db, account_id=account_id):
+                continue
+            if id(entry) in seen_ids:
+                continue
+            seen_ids.add(id(entry))
+            candidates.append(entry)
     if not candidates:
         return None
     chosen = max(candidates, key=lambda row: (
-        _safe_float(row.get('marked_at')) or 0.0,
         _safe_float(row.get('until')) or 0.0,
+        _safe_float(row.get('marked_at')) or 0.0,
     ))
     result = dict(chosen)
     # 兼容历史冷却条目：未记录 kind 时默认视为额度耗尽。
@@ -1580,6 +2234,7 @@ def list_active_cooldowns(
             return ''
 
     out: list[dict[str, Any]] = []
+    dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
     for key, entry in entries.items():
         if not isinstance(entry, dict):
             continue
@@ -1603,26 +2258,34 @@ def list_active_cooldowns(
             if site not in ('China', 'International'):
                 site = workbuddy_engine_site(raw_engine) or 'China'
             mapped_engine = 'workbuddy_intl' if site == 'International' else 'workbuddy'
-        if engine_filter is not None and mapped_engine != engine_filter:
+        if engine_filter is not None and mapped_engine not in _alias_engines(engine_filter):
             continue
         if account_filter is not None and raw_account != account_filter:
             continue
         model = str(entry.get('model') or '')
         bucket = str(entry.get('bucket') or model_bucket(mapped_engine, model))
+        scope = _resolve_cooldown_scope(
+            mapped_engine, entry, bucket, db=db, account_id=raw_account,
+        )
+        # WorkBuddy 积分耗尽（scope=credits）属于余额用完而非 429 频控冷却，不作为 429 冷却透出。
+        if scope == 'credits':
+            continue
         marked_at = _safe_float(entry.get('marked_at'))
         if marked_at is None:
             marked_at = 0.0
         reason = str(entry.get('reason') or '')
+        kind_value = str(entry.get('kind') or 'exhausted')
         try:
             until_iso = _dt.datetime.fromtimestamp(until, _dt.timezone.utc).isoformat().replace('+00:00', 'Z')
         except (ValueError, OverflowError, OSError):
             until_iso = ''
-        out.append({
+        row = {
             'engine': mapped_engine,
             'account_id': raw_account,
             'account_name': _account_name(mapped_engine, raw_account),
             'model': model,
             'bucket': bucket,
+            'scope': scope,
             'until': until,
             'until_iso': until_iso,
             'until_cn': _cn_time(until),
@@ -1630,11 +2293,69 @@ def list_active_cooldowns(
             'marked_at': marked_at,
             'marked_at_cn': _cn_time(marked_at),
             'reason': reason,
-            'kind': str(entry.get('kind') or 'exhausted'),
-            'is_429': bool(_COOLDOWN_429_RE.search(reason)),
-        })
+            'kind': kind_value,
+            'is_429': bool(kind_value == 'rate_limit' or _COOLDOWN_429_RE.search(reason)),
+        }
+        if not is_workbuddy_engine(mapped_engine):
+            out.append(row)
+            continue
+        # WorkBuddy 双别名归一化后按 (engine, account_id, bucket) 去重，保留更大 until 的记录。
+        dedup_key = (mapped_engine, raw_account, bucket)
+        previous = dedup.get(dedup_key)
+        if previous is None or (until, marked_at) > (previous['until'], previous['marked_at']):
+            dedup[dedup_key] = row
+    out = list(out) + list(dedup.values())
     out.sort(key=lambda item: (item['engine'], item['account_id'], item['bucket'], item['model']))
     return out
+
+
+def summarize_account_cooldowns(cooldowns: list[dict], engine: str = '') -> dict[str, Any]:
+    """汇总活跃冷却的作用域，区分整号受限与单模型/模型组部分受限。"""
+    account_rate_limited = False
+    model_rate_limited = False
+    cooldown_models: list[str] = []
+    seen_models: set[str] = set()
+    for cd in cooldowns or []:
+        if not isinstance(cd, dict):
+            continue
+        entry_engine = str(cd.get('engine') or engine or '')
+        model = str(cd.get('model') or '').strip()
+        bucket = str(cd.get('bucket') or '').strip()
+        if not bucket:
+            bucket = model_bucket(entry_engine, model)
+        scope = _resolve_cooldown_scope(entry_engine, cd, bucket)
+        if scope == 'credits':
+            continue
+        if scope == 'account':
+            account_rate_limited = True
+            continue
+        if scope != 'model':
+            continue
+        model_rate_limited = True
+        # 受限模型名优先取具体模型，缺省时回退到桶名，并过滤纯全账号占位桶。
+        label = model or bucket
+        if not label:
+            continue
+        policy = get_engine_cooldown_policy(entry_engine)
+        account_wide_bucket = str(policy.get('account_wide_bucket') or 'all').replace(':', '_') or 'all'
+        if not model and label.lower() == account_wide_bucket.lower():
+            continue
+        if label in seen_models:
+            continue
+        seen_models.add(label)
+        cooldown_models.append(label)
+    if account_rate_limited:
+        cooldown_scope = 'account'
+    elif model_rate_limited:
+        cooldown_scope = 'model'
+    else:
+        cooldown_scope = 'none'
+    return {
+        'account_rate_limited': account_rate_limited,
+        'partial_rate_limited': bool(model_rate_limited and not account_rate_limited),
+        'cooldown_scope': cooldown_scope,
+        'cooldown_models': cooldown_models,
+    }
 
 
 def clear_account_cooldown(db, engine: str, account_id: str, model: str | None = None,
@@ -1697,7 +2418,8 @@ def reconcile_account_cooldowns(db, engine: str | None = None, account_id: str |
     engine_filter = str(engine).strip() if engine is not None else None
     account_filter = str(account_id) if account_id is not None else None
     slots: dict[tuple[str, str], list[tuple[str, str, float]]] = {}
-    for key, entry in _load_persisted(db).items():
+    persisted_entries = _load_persisted(db)
+    for key, entry in persisted_entries.items():
         if not isinstance(entry, dict):
             continue
         until = _safe_float(entry.get('until')) or 0.0
@@ -1744,7 +2466,12 @@ def reconcile_account_cooldowns(db, engine: str | None = None, account_id: str |
                               'reason': 'baseline', 'expected_baseline': prev_fp})
             baseline_updates += 1
     if not decisions:
-        return empty
+        # 即使无需清理，也要检测存量 all 桶归位或双别名冗余键合并是否产生变化。
+        before_entries = {str(k): dict(v) for k, v in persisted_entries.items() if isinstance(v, dict)}
+        preview_entries = {str(k): dict(v) for k, v in persisted_entries.items() if isinstance(v, dict)}
+        _normalize_cooldown_entries(preview_entries, db=db)
+        if preview_entries == before_entries:
+            return empty
     def _apply(values):
         cleared = 0
         updated = 0
@@ -1771,6 +2498,12 @@ def reconcile_account_cooldowns(db, engine: str | None = None, account_id: str |
                     updated += 1
             else:
                 _baseline_set(values, slot_engine, slot_account, '')
+        entries = values.get(EXHAUSTED_SETTING_KEY)
+        if isinstance(entries, dict):
+            # 对未被清理的存活条目做幂等归位与双别名去重，并同步清理进程内旧键残留。
+            removed_keys = _normalize_cooldown_entries(entries, db=db)
+            for old_key in removed_keys:
+                _MEM_EXHAUSTED.pop(old_key, None)
         for eng, aid in touched:
             _clear_memory(eng, aid)
         return {'cleared': cleared, 'affected_accounts': [f'{e}:{a}' for e, a in sorted(touched)],
@@ -1803,8 +2536,6 @@ def is_account_ready(db, engine: str, account_id: str) -> bool:
             return bool(usage_core.inspect_kimi_local_auth(target_home, db).get('logged_in'))
     if is_workbuddy_engine(engine):
         return bool(usage_core.inspect_workbuddy_local_auth(target_home).get('logged_in'))
-    if engine == 'muse':
-        return bool(usage_core.inspect_muse_local_auth(target_home).get('logged_in'))
     if engine == 'deepseek':
         # DeepSeek 独立槽位凭据位于 <home>/.dsh，由 usage_core 委托 dsh 状态模块判断。
         return bool(usage_core.has_local_auth(target_home, engine))
@@ -2059,6 +2790,245 @@ def is_zero_rate_model(db, engine: str, account_id: str, model: str = '', *, cat
         )
     except Exception:
         return False
+
+
+def is_workbuddy_paid_model(
+    db,
+    engine: str,
+    account_id: str = '',
+    model: str = '',
+    *,
+    site: str = '',
+) -> bool:
+    """判断指定 WorkBuddy 模型是否为扣积分的付费模型（rate > 0 或国际站 -sg 降级后缀）。"""
+    eng_key = str(engine or '').strip().lower()
+    if not is_workbuddy_engine(eng_key):
+        return False
+    model_name = str(model or '').strip()
+    if not model_name or model_name.lower() in ('default', 'default-model'):
+        return False
+    aid = str(account_id or '').strip()
+    if aid and _workbuddy_bound(db, aid):
+        return False
+    resolved_site = workbuddy_models._normalize_site(site)
+    if not resolved_site and aid:
+        try:
+            resolved_site = _workbuddy_native_site(db, aid)
+        except Exception:
+            resolved_site = ''
+    if resolved_site not in ('China', 'International'):
+        resolved_site = workbuddy_engine_site(eng_key) or 'China'
+    if resolved_site == 'International' and model_name.lower().endswith(_WORKBUDDY_INTL_FALLBACK_SUFFIX):
+        return True
+    try:
+        if aid:
+            policy = get_model_billing_policy(eng_key, model_name, db=db, account_id=aid)
+            mode = policy.get('billing_mode')
+            if mode == 'credits':
+                return True
+            if mode == 'free':
+                return False
+        binary = str((ENGINE_SPECS.get(eng_key) or ENGINE_SPECS.get('workbuddy') or {}).get('binary') or '')
+        meta = workbuddy_models.resolve_model_billing_meta(
+            model_name, site=resolved_site, binary=binary,
+        )
+        if isinstance(meta, dict):
+            if meta.get('billing') == 'paid':
+                return True
+            if meta.get('billing') == 'free':
+                return False
+    except Exception:
+        return False
+    return False
+
+
+_WORKBUDDY_INTL_FALLBACK_SUFFIX = '-sg'
+
+
+def workbuddy_intl_fallback_model(
+    db, engine: str, model: str, *, account_id: str = '',
+) -> str:
+    """返回 WorkBuddy 国际站 0×限免模型对应的付费降级模型。
+
+    仅当当前模型被可信目录明确标记为 0 倍率免费，且同名 ``-sg`` 变体存在并为付费模型时生效；
+    其他引擎、非国际站账号、已带 ``-sg`` 后缀或目录缺失的模型一律返回空串，避免误切。
+    """
+    engine_key = str(engine or '').strip().lower()
+    if engine_key not in ('workbuddy_intl', 'workbuddy'):
+        return ''
+    current = str(model or '').strip()
+    if not current or current.endswith(_WORKBUDDY_INTL_FALLBACK_SUFFIX):
+        return ''
+    acct = str(account_id or '').strip()
+    if not acct and db is not None:
+        try:
+            acct = str(ea.active(db, engine_key) or '')
+        except Exception:
+            acct = ''
+    if not acct:
+        return ''
+    if engine_key == 'workbuddy':
+        # 旧 workbuddy 入口仅当账号属于国际站时参与降级，避免误伤中国站账号。
+        try:
+            if ea.account_site(db, 'workbuddy', acct) != 'International':
+                return ''
+        except Exception:
+            return ''
+    try:
+        current_policy = get_model_billing_policy(
+            engine_key, current, db=db, account_id=acct,
+        )
+        if not current_policy.get('zero_rate'):
+            return ''
+        candidate = f'{current}{_WORKBUDDY_INTL_FALLBACK_SUFFIX}'
+        fallback_policy = get_model_billing_policy(
+            engine_key, candidate, db=db, account_id=acct,
+        )
+        if fallback_policy.get('billing_mode') != 'credits':
+            return ''
+        rate = fallback_policy.get('rate')
+        if rate is None or float(rate) <= 0:
+            return ''
+        return candidate
+    except Exception:
+        return ''
+
+
+def failover_switch_budget(
+    db,
+    engine: str,
+    current_account: str = '',
+    *,
+    has_model_fallback: bool = False,
+) -> int:
+    """计算单轮同渠道切号上限：国际站按账号池动态放宽以容纳免费与 -sg 双轮切换。"""
+    engine_key = str(engine or '').strip().lower()
+    is_intl = engine_key == 'workbuddy_intl'
+    if not is_intl and engine_key == 'workbuddy':
+        if has_model_fallback:
+            is_intl = True
+        elif current_account:
+            try:
+                is_intl = _workbuddy_native_site(db, current_account) == 'International'
+            except Exception:
+                is_intl = False
+    if not is_intl:
+        return 8
+    count = 0
+    if db is not None:
+        try:
+            count = len(ea.accounts(db, 'workbuddy_intl').get('items') or [])
+        except Exception:
+            count = 0
+    return max(16, count * 2 + 2)
+
+
+def pick_best_eligible_account(
+    db,
+    engine: str,
+    current_account: str = '',
+    model: str = '',
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """零网络为目标模型挑选最优可用账号；同分且当前号可用时保留当前号避免无谓抖动。"""
+    rows = list_eligible_accounts(
+        db, engine, current_account, model, include_current=True, now=now,
+    )
+    if not rows:
+        return None
+    best = rows[0]
+    current = str(current_account or '')
+    cur_row = next((row for row in rows if str(row.get('account_id') or '') == current), None)
+    if cur_row is None:
+        # 当前账号在目标模型上已冷却或积分耗尽，直接切换到排首位的可用账号。
+        return best
+    if str(best.get('account_id') or '') == current:
+        return cur_row
+    best_avail = best.get('status') == 'available'
+    cur_avail = cur_row.get('status') == 'available'
+    if best_avail != cur_avail:
+        return best if best_avail else cur_row
+    if is_prefer_expiring_credits_enabled(db) and best.get('billing_mode') == 'credits':
+        best_exp = _safe_float(best.get('nearest_expire_at'))
+        cur_exp = _safe_float(cur_row.get('nearest_expire_at'))
+        if best_exp is not None and cur_exp is None:
+            return best
+        if (best_exp is not None and cur_exp is not None
+                and best_exp < cur_exp - EXPIRY_SWITCH_MARGIN_SEC):
+            return best
+    best_score = _safe_float(best.get('score'))
+    cur_score = _safe_float(cur_row.get('score'))
+    if best_score is not None and (cur_score is None or best_score > cur_score + 1e-6):
+        return best
+    return cur_row
+
+
+def maybe_pre_fallback_workbuddy_intl_model(
+    db,
+    engine: str,
+    current_account: str,
+    model: str = '',
+    *,
+    now: float | None = None,
+    respect_lock: bool = True,
+    lock_scope: str = 'main',
+    activate: bool = True,
+) -> dict[str, Any] | None:
+    """发前零网络预降级：仅当免费模型全部同站账号均已冷却且 -sg 有可用号时直接预切。
+
+    只要仍有任一同站账号可跑免费模型，本函数一律返回 None，优先由 maybe_pre_switch_account
+    切到免费可用账号；activate=False 供子代理在自身运行作用域内降级而不改全局激活账号。
+    """
+    if not is_auto_switch_enabled(db) or engine not in ENGINE_SPECS:
+        return None
+    if respect_lock and is_account_locked(db, engine, scope=lock_scope):
+        return None
+    current = str(current_account or '').strip()
+    if not current:
+        return None
+    fallback_model = workbuddy_intl_fallback_model(
+        db, engine, model, account_id=current,
+    )
+    if not fallback_model:
+        return None
+    base = float(now) if now is not None else time.time()
+    current_eval = evaluate_account_quota(db, engine, current, model, now=base)
+    if current_eval.get('status') != 'exhausted':
+        return None
+    if list_eligible_accounts(db, engine, current, model, include_current=True, now=base):
+        return None
+    best_sg = pick_best_eligible_account(
+        db, engine, current, fallback_model, now=base,
+    )
+    if best_sg is None:
+        return None
+    target_account = str(best_sg.get('account_id') or current)
+    account_switched = bool(target_account and target_account != current)
+    activated = (
+        activate_failover_account(db, engine, target_account)
+        if (account_switched and activate) else None
+    )
+    to_label = (
+        activated['account_label']
+        if activated is not None
+        else str(best_sg.get('account_label') or account_label(db, engine, target_account))
+    )
+    payload: dict[str, Any] = {
+        'from_model': str(model or ''),
+        'to_model': fallback_model,
+        'from_account': current,
+        'from_label': account_label(db, engine, current),
+        'to_account': target_account,
+        'to_label': to_label,
+        'account_switched': account_switched,
+        'group': activated['group'] if activated is not None else None,
+        'trigger': 'precheck',
+        'reason': str(current_eval.get('reason') or f'免费模型 {model} 全部可用账号均处于冷却期'),
+    }
+    if activated is not None and activated.get('ui_prefs'):
+        payload['ui_prefs'] = activated['ui_prefs']
+    return payload
 
 
 def _workbuddy_legacy_unknown_group(db, items: list[dict[str, Any]]) -> bool:
@@ -2458,8 +3428,13 @@ def _evaluate_windows(windows: list[dict[str, Any]], engine: str, model: str, no
     return {'status': 'available', 'score': round(min(100.0 - used for used in used_values), 2)}
 
 
-def _evaluate_credits(card: dict[str, Any], *, now: float | None = None) -> dict[str, Any] | None:
-    """积分卡：按剩余积分判断是否耗尽，并附带最近到期信息供排序使用。"""
+def _evaluate_credits(
+    card: dict[str, Any],
+    *,
+    now: float | None = None,
+    min_usable_credits: float = 0.0,
+) -> dict[str, Any] | None:
+    """积分卡：按剩余积分与水线判断是否耗尽，并附带最近到期信息供排序使用。"""
     base = float(now) if now is not None else time.time()
     if not is_credit_card(card):
         return None
@@ -2470,6 +3445,9 @@ def _evaluate_credits(card: dict[str, Any], *, now: float | None = None) -> dict
             break
     if available is None:
         return None
+    threshold = _safe_float(min_usable_credits)
+    if threshold is None or threshold < 0:
+        threshold = 0.0
     nearest_ts, nearest_iso, expiring_remain = extract_nearest_credit_expiry(card, now=base)
     extra = {
         'billing_mode': 'credits',
@@ -2479,7 +3457,24 @@ def _evaluate_credits(card: dict[str, Any], *, now: float | None = None) -> dict
         'expiring_remain': expiring_remain,
     }
     if available <= 0:
-        return {'status': 'exhausted', 'score': 0.0, 'reason': '账号积分已用尽', **extra}
+        return {
+            'status': 'exhausted',
+            'score': 0.0,
+            'reason': '账号积分已用尽',
+            'low_credits_blocked': False,
+            'min_usable_credits': threshold,
+            **extra,
+        }
+    # 付费积分低于最低可用水线时同样视为耗尽，彻底排除残血号，避免切过去后很快再次打回。
+    if threshold > 0 and available < threshold:
+        return {
+            'status': 'exhausted',
+            'score': 0.0,
+            'reason': f'剩余积分 {available:g} 低于最低可用积分水线 {threshold:g}',
+            'low_credits_blocked': True,
+            'min_usable_credits': threshold,
+            **extra,
+        }
     capacity = _safe_float(card.get('credits_capacity'))
     if capacity is not None and capacity > 0:
         score = min(100.0, round(available / capacity * 100.0, 2))
@@ -2572,7 +3567,13 @@ def evaluate_account_quota(
         }
     # 步骤 C：积分、远端余额、额度窗口三条路径依次尝试。
     elif card_data is not None:
-        credits = _evaluate_credits(card_data, now=base)
+        # 付费积分接入最低可用水线；0x 限免模型已在上一分支豁免，不会走到这里。
+        credits = _evaluate_credits(
+            card_data, now=base,
+            min_usable_credits=resolve_effective_min_usable_credits(
+                db, engine, account_id, model, card=card_data,
+            ),
+        )
         if credits is not None:
             result = {**credits, 'observed_at': observed_at}
         else:
@@ -2635,6 +3636,132 @@ def evaluate_account_quota(
                 'observed_at': result.get('observed_at') or observed_at,
             }
     return result
+
+
+async def check_pre_turn_min_credits_block(
+    db,
+    engine: str,
+    account_id: str,
+    model: str = '',
+    *,
+    quota_inspector=None,
+    allow_auto_switch: bool = True,
+    account_locked: bool = False,
+    explicit_account: bool = False,
+    allow_live_refresh: bool = True,
+    probe_timeout: float = 5.0,
+    scope: str = 'main',
+) -> dict[str, Any] | None:
+    """发前残血硬停机检查：付费积分低于水线时切号或返回结构化停机结果。
+
+    无积分快照（unknown）、0x 限免模型与网关绑定账号一律放行，避免误拦截。
+    """
+    if db is None or not str(engine or '').strip():
+        return None
+    target = str(account_id or '').strip()
+    if not target:
+        return None
+    threshold = resolve_effective_min_usable_credits(db, engine, target, model)
+    if threshold <= 0:
+        return None
+    if is_zero_rate_model(db, engine, target, model):
+        return None
+    # 网关绑定账号由渠道统一计量，不参与积分水线拦截。
+    try:
+        bound = bool((gb.bindings(db) or {}).get(engine, {}).get(target))
+    except Exception:
+        bound = False
+    if bound:
+        return None
+    verdict = evaluate_account_quota(db, engine, target, model)
+    if not isinstance(verdict, dict) or verdict.get('billing_mode') != 'credits':
+        return None
+    remaining = _safe_float(verdict.get('credits_remaining'))
+    if remaining is None or remaining >= threshold:
+        return None
+
+    # 命中低于水线时允许短超时实时探测刷新，避免旧快照误锁仍有充足积分的账号。
+    if allow_live_refresh and quota_inspector is not None:
+        cards_by_id: dict[str, dict[str, Any]] = {}
+        try:
+            payload = await asyncio.wait_for(
+                quota_inspector.inspect_engine_accounts(engine, force=True, live_agy=False),
+                timeout=probe_timeout,
+            )
+            if isinstance(payload, dict):
+                if isinstance(payload.get('cards'), list):
+                    cards = payload['cards']
+                else:
+                    cards_by_id = {
+                        str(key): val for key, val in payload.items() if isinstance(val, dict)
+                    }
+                    cards = None
+                if isinstance(cards, list):
+                    for card in cards:
+                        if isinstance(card, dict) and card.get('account_id') is not None:
+                            cards_by_id[str(card['account_id'])] = card
+            if cards_by_id:
+                try:
+                    record_credit_quota_snapshots(db, engine, list(cards_by_id.values()))
+                except Exception:
+                    pass
+                refreshed = evaluate_account_quota(
+                    db, engine, target, model, card=cards_by_id.get(target),
+                )
+                if isinstance(refreshed, dict):
+                    # 用刷新后的卡片重新计算水线，拿到最新的套餐总容量用于 20% 封顶。
+                    threshold = resolve_effective_min_usable_credits(
+                        db, engine, target, model, card=cards_by_id.get(target),
+                    )
+                    if refreshed.get('billing_mode') != 'credits':
+                        return None
+                    new_remaining = _safe_float(refreshed.get('credits_remaining'))
+                    if new_remaining is None or new_remaining >= threshold:
+                        return None
+                    verdict = refreshed
+                    remaining = new_remaining
+        except Exception:
+            # 探测失败时保持旧快照判定，继续走后续切号或停机流程。
+            pass
+
+    reason = str(verdict.get('reason') or '')
+    # 统一先查同渠道充足备用号：仅内置引擎有账号索引，外部单账号引擎视为无备用号。
+    other_eligible = (
+        list_eligible_accounts(db, engine, target, model, include_current=False)
+        if engine in ENGINE_SPECS else []
+    )
+    if allow_auto_switch and not account_locked and not explicit_account and other_eligible:
+        cand = other_eligible[0]
+        return {
+            'blocked': False,
+            'switch_to': cand.get('account_id'),
+            'switch_to_label': cand.get('account_label'),
+            'reason': reason,
+        }
+    # 被拦截时精确标记全渠道耗尽：确有充足备用号但因锁定/显式指定/关闭自动切号未切换时为 False。
+    all_exhausted = (len(other_eligible) == 0)
+
+    label = account_label(db, engine, target)
+    if all_exhausted:
+        message = (
+            f'【渠道额度已耗尽】当前账号剩余积分 {remaining:g} 低于最低可用积分水线 {threshold:g}，'
+            '且同渠道没有可用充足备用号，已停止继续请求以免浪费主模型额度。'
+        )
+    else:
+        message = (
+            f'当前账号剩余积分 {remaining:g} 低于最低可用积分水线 {threshold:g}，'
+            '因账号已锁定或已关闭自动切号未自动切换，请解锁账号或调整最低可用积分水线后重试。'
+        )
+    return {
+        'blocked': True,
+        'all_accounts_exhausted': all_exhausted,
+        'account_id': target,
+        'account_label': label,
+        'credits_remaining': remaining,
+        'min_usable_credits': threshold,
+        'reason': reason,
+        'message': message,
+    }
 
 
 async def select_failover_account(

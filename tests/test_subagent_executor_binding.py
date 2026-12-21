@@ -62,7 +62,7 @@ def router(monkeypatch):
 def setup_provider(db, *, models, default_model):
     db.set_setting(cp.CUSTOM_PROVIDERS_KEY, [dict(
         id=PID, name='绑定测试渠道', base_url='https://example.test/v1', api_key=FAKE_KEY,
-        protocol='openai', default_exit='direct', models=list(models), default_model=default_model)])
+        protocol='openai', default_exit='oracle_sg', models=list(models), default_model=default_model)])
     return PID
 
 

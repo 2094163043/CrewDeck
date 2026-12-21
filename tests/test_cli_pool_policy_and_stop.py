@@ -1110,7 +1110,7 @@ def test_s8_gateway_change_closes_cli_pools(hub, monkeypatch):
     monkeypatch.setattr(hub.runner, 'inspect_engines_status', AsyncMock(return_value=[]))
     provider = cp.upsert_custom_provider(
         hub.db, 'S8 Gateway', 'https://example.invalid/v1', 'fake-s8-gateway-key',
-        'openai', 'direct', ['gpt-5.4'], 'gpt-5.4', provider_id='s8_gateway')
+        'openai', 'oracle_sg', ['gpt-5.4'], 'gpt-5.4', provider_id='s8_gateway')
     app = build_api_app(hub.db, hub.router, hub.runner)
     with TestClient(app, headers=TAILNET_HEADERS, client=('127.0.0.1', 50000)) as client:
         response = client.post('/api/gateways/bind-cli', json={

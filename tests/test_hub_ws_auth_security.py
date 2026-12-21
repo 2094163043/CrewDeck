@@ -17,7 +17,7 @@ from modules.http_routes import build_api_app
 from modules.pc_bridge import PCBridgeManager
 
 PASSWORD = "S3cureInitialPass!99"
-NEW_PASSWORD = "N3wStrongPassword!88"  # privacy-audit: ignore
+NEW_PASSWORD = "N3wStrongPassword!88"
 ORIGIN = "http://testserver"
 
 

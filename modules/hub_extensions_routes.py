@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -446,12 +448,33 @@ def register_hub_extension_routes(
         return get_allowed_workspaces()
 
     def _ws_arg(workspace: str | None) -> str | None:
+        # 产物与全局只读作用域哨兵值必须原样透传，交由 workspace_preview 做严格白名单校验。
+        if workspace in (wp.ARTIFACT_WORKSPACE_TOKEN, wp.GLOBAL_READONLY_WORKSPACE_TOKEN):
+            return workspace
         # 兼容按工作区 id 传参：命中允许列表的 id 时替换为对应路径
         if workspace:
             for item in _allowed():
                 if isinstance(item, dict) and item.get("id") == workspace:
                     return str(item.get("path") or workspace)
         return workspace
+
+    @app.get("/file-preview")
+    def file_preview_page() -> Response:
+        """返回轻量独立的浏览器新标签页文件预览页（不缓存 HTML 便于更新）。"""
+        candidates: list[Path] = []
+        if app_root is not None:
+            candidates.append(Path(app_root) / "static" / "file_preview.html")
+        candidates.extend([
+            Path(config.STATIC_DIR) / "file_preview.html",
+            Path(config.APP_ROOT) / "static" / "file_preview.html",
+            Path(__file__).resolve().parents[1] / "static" / "file_preview.html",
+        ])
+        for page in candidates:
+            if page.is_file():
+                return FileResponse(
+                    page, media_type="text/html", headers={"Cache-Control": "no-cache"},
+                )
+        raise HTTPException(status_code=404, detail="文件预览页不存在")
 
     @app.get("/api/preview/tools")
     def preview_tools() -> dict[str, Any]:
@@ -506,9 +529,12 @@ def register_hub_extension_routes(
         download: bool = Query(False),
     ) -> Response:
         # 解析目标并按类型返回原始内容；HTML 与 SVG 分别使用对应沙箱 CSP 头
-        _ws, target, _norm = _wrap_errors(
-            wp.resolve_preview_target, _ws_arg(workspace), path, _allowed(), require_exists=True,
+        info = _wrap_errors(
+            wp.resolve_authorized_readonly_file,
+            path, _ws_arg(workspace), _allowed(),
+            require_exists=True, strict=False,
         )
+        target = info["target"]
         kind, _lang = wp.classify_preview_kind(target)
         # download=True 时附加 RFC 5987 附件下载头（attachment），原 inline 行为保持不变
         download_headers = wp.build_download_headers(target) if download else {}
@@ -541,16 +567,79 @@ def register_hub_extension_routes(
         workspace_dir: str | None = Query(None),
         path: str = Query(""),
     ) -> dict[str, Any]:
-        """把正文中引用的本地文件胶囊（相对/绝对路径）解析为右侧预览可直接使用的定位信息。
+        """把本地文件路径解析为预览定位信息。
 
-        先经工作区白名单校验，再复用 resolve_file_within_workspace 做
-        realpath/软链逃逸/敏感文件复核；越界或敏感目标一律拒绝。
+        解析顺序：当前工作区 -> 跨已授权工作区兜底 -> HOME_DIR 只读产物白名单；
+        同时剥离 :line / #Lstart-Lend 行号锚点并返回 line_start/line_end。
         """
         raw_ws = _ws_arg(workspace_dir)
-        ws_root = _wrap_errors(wp.resolve_allowed_workspace, raw_ws, _allowed())
-        target, rel_path = _wrap_errors(wp.resolve_file_within_workspace, path, raw_ws, _allowed())
-        return {'ok': True, 'workspace_dir': str(ws_root), 'rel_path': rel_path,
-                'name': target.name, 'is_dir': False}
+        info = _wrap_errors(wp.resolve_preview_location, raw_ws, path, _allowed())
+        return {
+            'ok': True,
+            'scope': info['scope'],
+            'readonly': info['readonly'],
+            'workspace_dir': info['workspace_dir'],
+            'rel_path': info['rel_path'],
+            'full_path': info['full_path'],
+            'name': info['name'],
+            'is_dir': info['is_dir'],
+            'line_start': info['line_start'],
+            'line_end': info['line_end'],
+        }
+
+    def _allow_legacy_local_image_fallback(
+        raw_path: str, ws: str | None, allowed: list[dict[str, Any]],
+    ) -> bool:
+        """统一解析拒绝后，仅允许旧 local_media 白名单根（/tmp 等）继续走兼容校验。
+
+        位于 HOME_DIR、系统目录、任一已授权工作区（含软链逃逸前的词法路径）或
+        含 .. / 敏感路径片段的请求一律不回落，确保产物隐藏路径与越权软链仍被拒绝。
+        """
+        text = (raw_path or "").strip()
+        if not text or "\x00" in text or ".." in Path(text).parts:
+            return False
+        if (re.match(r"^(?:/[A-Za-z]:[\\/]|[A-Za-z]:[\\/])", text)
+                or text.startswith("\\\\")):
+            return True  # 交由 local_media 返回明确的 Windows 路径参数错误
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            return False
+        lexical = Path(os.path.normpath(text))
+        try:
+            real = candidate.resolve()
+        except (OSError, RuntimeError):
+            return False
+        try:
+            home = Path(wp.HOME_DIR).resolve()
+        except (OSError, RuntimeError):
+            return False
+        system_roots = tuple(
+            Path(item) for item in ("/etc", "/proc", "/sys", "/dev", "/boot", "/root")
+        )
+        workspace_roots: list[Path] = []
+        for item in allowed or ():
+            raw = item.get("path") if isinstance(item, dict) else item
+            if not raw:
+                continue
+            try:
+                workspace_roots.append(Path(str(raw)).expanduser().resolve())
+            except (OSError, RuntimeError):
+                continue
+        for probe in (lexical, real):
+            if probe == Path("/") or probe == home or probe.is_relative_to(home):
+                return False
+            if any(probe == root or probe.is_relative_to(root) for root in system_roots):
+                return False
+            if any(probe == root or probe.is_relative_to(root) for root in workspace_roots):
+                return False
+        try:
+            app_root = Path(config.APP_ROOT).resolve()
+        except (OSError, RuntimeError):
+            app_root = None
+        legacy_roots = [Path("/tmp"), Path("/var/tmp"), Path("/opt"), Path("/data/apps")]
+        if app_root is not None:
+            legacy_roots.append(app_root)
+        return any(real == root or real.is_relative_to(root) for root in legacy_roots)
 
     @app.get("/api/local-image")
     async def local_image(
@@ -559,17 +648,52 @@ def register_hub_extension_routes(
         workspace: str | None = Query(None),
         w: int | None = Query(None),
     ) -> FileResponse:
-        # 云端对话中的本机图片只读代理：按工作区白名单解析后沙箱返回
+        # 云端对话中的本机图片只读代理：统一走只读授权解析（工作区/跨工作区/产物白名单）
         thread_workspace = None
         if thread_id:
             thread = db.get_thread(thread_id)
             if isinstance(thread, dict):
                 thread_workspace = thread.get("workspace_dir")
         ws = thread_workspace or _ws_arg(workspace)
+        allowed = _allowed()
+        effective_ws = ws
+        if not effective_ws:
+            for item in allowed:
+                raw_ws = item.get("path") if isinstance(item, dict) else item
+                if raw_ws:
+                    effective_ws = str(raw_ws)
+                    break
+        normalized = wp.normalize_local_file_input(path)
+        target: Path | None = None
+        media_type = ""
+        unified_error: Exception | None = None
         try:
-            target, media_type = lm.resolve_local_image(
-                path, _allowed(), thread_workspace=ws,
+            info = wp.resolve_authorized_readonly_file(
+                normalized, effective_ws, allowed, require_exists=True,
             )
+            target = info["target"]
+        except (PermissionError, FileNotFoundError, ValueError) as exc:
+            unified_error = exc
+        try:
+            if target is not None:
+                suffix = target.suffix.lower()
+                if suffix not in lm.IMAGE_EXT_MIME:
+                    raise HTTPException(status_code=403, detail="没有访问权限：仅允许读取图片文件")
+                media_type = lm.IMAGE_EXT_MIME[suffix]
+                lm._check_name_safety(str(target))
+                lm._validate_file(target, max_bytes=lm.MAX_LOCAL_IMAGE_BYTES)
+            else:
+                if not _allow_legacy_local_image_fallback(normalized, effective_ws, allowed):
+                    if isinstance(unified_error, PermissionError):
+                        raise unified_error
+                    if isinstance(unified_error, FileNotFoundError):
+                        raise unified_error
+                    if isinstance(unified_error, ValueError):
+                        raise unified_error
+                    raise PermissionError("不允许访问该路径")
+                target, media_type = lm.resolve_local_image(
+                    path, allowed, thread_workspace=ws,
+                )
         except lm.LocalImageUnsupportedError as exc:
             raise HTTPException(status_code=415, detail=f"不支持的图片格式：{exc}") from exc
         except lm.LocalImageTooLargeError as exc:
@@ -704,7 +828,7 @@ def register_hub_extension_routes(
             api_key=str(body.get("api_key", "")),
             base_url=str(body.get("base_url", "")),
             model=str(body.get("model", "")),
-            default_exit=str(body.get("default_exit", "direct")),
+            default_exit=str(body.get("default_exit", "oracle_sg")),
             name=str(body.get("name", "")),
         )
         if isinstance(result, dict):

@@ -1381,9 +1381,10 @@ def switch_next_available_account(db, engine: str, *, model: str = '') -> dict[s
         new_group = ea.change(db, engine, activate=chosen['id'])
     except ValueError as exc:
         return dict(ok=False, switched=False, engine=engine, active_account=previous, reason=str(exc))
-    # 新账号可能残留过期冷却记录，切换成功后清除，避免刚切过去就被判定为限额。
+    # 切号成功后仅做冷却自愈校验，清理换绑或凭据失效遗留的脏记录；
+    # 保留目标账号未到期的真实 429 冷却，避免快捷切号误删仍生效的限流状态。
     try:
-        af.clear_account_cooldown(db, engine, chosen['id'], requested_model or None)
+        af.reconcile_account_cooldowns(db, engine=engine, account_id=chosen['id'], active_only=True)
     except Exception:
         pass
     # 快捷切号属于用户显式动作：清除该引擎的手动锁定，避免下一轮发对话被旧锁拉回。

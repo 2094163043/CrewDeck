@@ -533,6 +533,7 @@
     const engineField = el('label', 'plugin-field');
     engineField.append(el('span', 'plugin-field-label', '目标服务'));
     const select = el('select', 'soft-input plugin-engine-select');
+    select.style.fontSize = '16px';
     ENGINE_IDS.forEach((id) => {
       const option = el('option', '', engineLabel(id));
       option.value = id;
@@ -550,6 +551,7 @@
     targetField.append(el('span', 'plugin-field-label', '插件目标'));
     const target = el('input', 'soft-input plugin-target-input');
     target.type = 'text';
+    target.style.fontSize = '16px';
     target.placeholder = TARGET_PLACEHOLDERS[installEngine];
     target.value = installTarget;
     target.addEventListener('input', () => { installTarget = target.value; });
@@ -908,6 +910,7 @@
     const search = el('input', 'soft-input plugin-search');
     search.id = 'pluginSearch';
     search.type = 'search';
+    search.style.fontSize = '16px';
     search.placeholder = '搜索插件或组件';
     search.value = searchQuery;
     search.setAttribute('aria-label', '搜索插件');

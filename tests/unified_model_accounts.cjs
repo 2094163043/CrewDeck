@@ -24,7 +24,7 @@ const sourceWithoutFoldSelects = source
   .replace(/<form class="push-form"[^>]*>[\s\S]*?<\/form>/g, '')
   // 客户端应用镜像模式与 IM 默认引擎/工作区/权限模式属于显式允许的原生下拉。
   .replace(/<label class="client-apps-field"><span>镜像模式<\/span><select\b[\s\S]*?<\/select><\/label>/g, '')
-  .replace(/<label class="im-field">[\s\S]*?<select\b[\s\S]*?<\/select><\/label>/g, '');
+  .replace(/<label class="im-field[^"]*">[\s\S]*?<select\b[\s\S]*?<\/select><\/label>/g, '');
 for (const input of [sourceWithoutFoldSelects, html]) assert.doesNotMatch(input, /<select\b/i);
 const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
 assert.equal(new Set(ids).size, ids.length);
@@ -37,7 +37,8 @@ for (const ext of ['js', 'css']) assert.match(html, new RegExp(`/static/app\\.${
 // 验证选模原生标签、账号条、旧渠道映射与临时展开。
 // 新入口仍共用 modelPopover，补充旧 VM 桩缺失的 documentElement 与关闭浮层依赖。
 const sheet = {hidden:true,style:{},classList:{toggle(){},remove(){}},querySelector:()=>null,setAttribute(){}};
-const model = {dataset:{},setAttribute() {},style: {}, offsetWidth: 300, listeners: {}, querySelector: () => null,
+const model = {dataset:{},setAttribute() {},removeAttribute() {},getAttribute() { return null; },style: {}, offsetWidth: 300, listeners: {}, querySelector: () => null,
+  classList:{add(){},remove(){},toggle(){},contains(){return false;}},
   addEventListener(event, handler) { this.listeners[event] = handler; }};
 const button = {setAttribute() {}, getBoundingClientRect: () => ({left: 10, bottom: 600})};
 const ctx = {navigator: {}, window: {addEventListener() {}}, innerWidth: 900, innerHeight: 720,
@@ -94,7 +95,7 @@ async function browserAudit() {
     const catalog = (id,name,ready=true) => ({id,name,logged_in:ready,installed:true,default_model:'model-one',
       preset_models:[{id:'model-one',label:'模型一'},{id:'model-two',label:'模型二'}],efforts:['']});
     const provider = (id,name,models=['model-one','model-two']) => ({id,name,has_key:true,models,default_model:models[0],
-      default_exit:'residential',protocol:'openai-responses',base_url:'https://api.example.com/v1'});
+      default_exit:'home_att',protocol:'openai-responses',base_url:'https://api.example.com/v1'});
     const official = {...provider(officialId,'OpenAI 官方 API',['gpt-4.1-mini']),base_url:openAIBase};
     const bound = provider('custom_bound','已挂载测试网关');
     const independent = provider('custom_http','独立测试渠道');
@@ -288,7 +289,7 @@ async function browserAudit() {
       await click('#customProviderForm [type=submit]');
       await wait('#officialKeyStatus:has-text("模型已同步")');
       assert.deepEqual(await page.evaluate(()=>testCalls.find(x=>x.path==='/api/providers/openai-official').body),
-        {api_key:'',default_exit:'residential',daily_limit_usd:null,total_limit_usd:null});
+        {api_key:'',default_exit:'home_att',daily_limit_usd:null,total_limit_usd:null});
       await click('#sheetCloseBtn');
       if(width<=860)await page.locator('#sidebarBackdrop').click({position:{x:width-12,y:height/2}});
       await click('#modelChipBtn');

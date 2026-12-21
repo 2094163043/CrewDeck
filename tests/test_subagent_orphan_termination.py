@@ -166,6 +166,8 @@ def test_standalone_pid_rejects_unsafe_or_reused_process(monkeypatch):
     assert not tc.is_standalone_subagent_pid(4321)
     monkeypatch.setattr(tc, '_read_linux_proc_cmdline', lambda pid: 'python app.py --slot 1')
     assert not tc.is_standalone_subagent_pid(4321)
+    monkeypatch.setattr(tc, '_read_linux_proc_cmdline', lambda pid: 'python router.py --port 8000')
+    assert not tc.is_standalone_subagent_pid(4321)
     monkeypatch.setattr(tc, '_read_linux_proc_stat', lambda pid: ('Z', 1, 700, 12345))
     assert not tc.is_standalone_subagent_pid(4321)
 

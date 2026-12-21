@@ -6,20 +6,10 @@
 from __future__ import annotations
 
 import copy
-import json
-import os
-import secrets
-import shutil
-import subprocess
-import time
-from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from . import cli_platform
-from . import config as hub_config
 from . import engine_accounts as ea
 from . import usage_core
-from .config import ENGINE_SPECS
 from .custom_providers import (
     get_glm_config,
     get_kimi_config,
@@ -27,7 +17,7 @@ from .custom_providers import (
     set_glm_config,
     set_kimi_config,
 )
-from .usage_core import inspect_kimi_local_auth, inspect_muse_local_auth
+from .usage_core import inspect_kimi_local_auth
 
 # 旧路由沿用的清除哨兵；新接口禁止接收该哨兵，必须走显式 clear_account_key。
 _KEY_SENTINEL = "__CLEAR__"
@@ -47,14 +37,6 @@ _GLM_OPTION_SCHEMA: list[dict[str, Any]] = [
 
 _GLM_HINT = "智谱 GLM 使用专属 API Key 认证"
 _KIMI_HINT = "同时配置 API Key 与本地 OAuth 时，优先使用 API Key"
-_MUSE_HINT = "同时配置 API Key 与本地 OAuth 时，优先使用 API Key"
-
-# Muse 授权文件的三个兼容路径。
-_MUSE_AUTH_REL_PATHS: tuple[tuple[str, ...], ...] = (
-    (".config", "muse", "auth.json"),
-    (".muse", "auth.json"),
-    (".local", "share", "muse", "auth.json"),
-)
 
 
 def _normalized_state(
@@ -130,7 +112,6 @@ def _parse_key_input(
     label: str,
     legacy_compat: bool,
     allow_empty_preserve: bool = False,
-    muse_rules: bool = False,
 ) -> tuple[str, str]:
     """解析 Key 输入并返回 (动作, 清洗后的 Key)。
 
@@ -154,11 +135,6 @@ def _parse_key_input(
                 return "preserve", ""
             return "clear", ""
         raise ValueError(f"{label} API Key 不能为空")
-    if muse_rules:
-        # 新接口严格检查原始输入中的空白；旧接口保持先 strip 再检查的历史行为。
-        checked = raw if not legacy_compat else stripped
-        if len(stripped) > 4096 or not stripped.isprintable() or any(ch.isspace() for ch in checked):
-            raise ValueError(f"{label} API Key 格式无效：仅允许单行无空白可打印字符")
     return "set", stripped
 
 
@@ -202,166 +178,6 @@ def _extract_legacy_site(payload: Any, site: Any) -> Any:
     if isinstance(payload, dict):
         return payload.get("site")
     return None
-
-
-def _muse_home(account: str) -> Path:
-    """解析 Muse 账号槽位对应的隔离 HOME 目录。"""
-    return ea.home("muse", account, ea._default_home("muse"))
-
-
-def _read_muse_stored_key(home: Path) -> str:
-    """从 Muse 授权文件中读取明文 Key 仅供内部脱敏与落盘判断，绝不对外返回。"""
-    base = Path(home)
-    for rel_parts in _MUSE_AUTH_REL_PATHS:
-        fp = base.joinpath(*rel_parts)
-        if not fp.is_file():
-            continue
-        try:
-            raw = fp.read_text(encoding="utf-8", errors="replace").strip()
-            if not raw:
-                continue
-            data = json.loads(raw)
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-        providers = data.get("providers") if isinstance(data.get("providers"), dict) else {}
-        meta_prov = providers.get("meta") if isinstance(providers.get("meta"), dict) else {}
-        if isinstance(meta_prov.get("minted_key"), dict):
-            minted = meta_prov["minted_key"]
-        elif isinstance(meta_prov.get("MintedKey"), dict):
-            minted = meta_prov["MintedKey"]
-        elif isinstance(data.get("minted_key"), dict):
-            minted = data["minted_key"]
-        elif isinstance(data.get("MintedKey"), dict):
-            minted = data["MintedKey"]
-        else:
-            minted = {}
-        sources = [src for src in (meta_prov, minted, data) if isinstance(src, dict) and src]
-        for src in sources:
-            for key_name in ("api_key", "apiKey"):
-                val = src.get(key_name)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-        minted_key = minted.get("key")
-        if isinstance(minted_key, str) and minted_key.strip():
-            return minted_key.strip()
-    return ""
-
-
-def _muse_trash_base() -> Path:
-    """解析账号回收站根目录，兼容测试或部署替换 HOME_DIR 的场景。"""
-    if ea.HOME_DIR != ea._INIT_HOME_DIR:
-        return Path(ea.HOME_DIR) / ".engine-accounts-trash"
-    if hub_config.HOME_DIR != ea._INIT_HOME_DIR:
-        return Path(hub_config.HOME_DIR) / ".engine-accounts-trash"
-    return ea._trash_root()
-
-
-def _atomic_write_muse_auth(target_home: Path, api_key: str) -> None:
-    """按 Muse 标准结构以 0600 权限原子写入授权文件。"""
-    auth_dir = target_home / ".config" / "muse"
-    auth_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(auth_dir, 0o700)
-    except OSError:
-        pass
-    auth_file = auth_dir / "auth.json"
-    payload_bytes = (
-        json.dumps(
-            {"providers": {"meta": {"mechanism": "api_key", "api_key": api_key}}},
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n"
-    ).encode("utf-8")
-    tmp_file = auth_dir / f".auth.json.tmp.{secrets.token_hex(6)}"
-    try:
-        fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            handle = os.fdopen(fd, "wb")
-            fd = -1
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        with handle:
-            handle.write(payload_bytes)
-        os.replace(str(tmp_file), str(auth_file))
-        try:
-            os.chmod(auth_file, 0o600)
-        except OSError:
-            pass
-    except Exception:
-        try:
-            if tmp_file.exists():
-                tmp_file.unlink()
-        except OSError:
-            pass
-        raise
-
-
-def _write_muse_key(account: str, target_home: Path, api_key: str) -> None:
-    """写入 Muse Key：优先调用 CLI 的 stdin 模式，失败则原子写授权文件。"""
-    target_home.mkdir(parents=True, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(target_home, 0o700)
-    except OSError:
-        pass
-    legacy_home = ea._default_home("muse")
-    sub_env = dict(os.environ, HOME=str(legacy_home))
-    sub_env = ea.environment(sub_env, "muse", account)
-    for env_key in ("XDG_CONFIG_HOME", "MUSE_AUTH_PATH", "MUSE_API_KEY", "META_API_KEY"):
-        sub_env.pop(env_key, None)
-    sub_env["HOME"] = str(target_home)
-    sub_env["MUSE_NO_AUTO_UPDATE"] = "1"
-
-    cli_saved = False
-    try:
-        sub_env = cli_platform.ensure_runner_env(sub_env, default_home=target_home)
-        muse_bin = cli_platform.resolve_cli_binary(ENGINE_SPECS["muse"]["binary"], env=sub_env)
-        if muse_bin:
-            cmd = cli_platform.prepare_subprocess_command(
-                [muse_bin, "auth", "set", "--api-key-stdin"]
-            )
-            proc = subprocess.run(
-                cmd,
-                input=(api_key + "\n").encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=sub_env,
-                timeout=8.0,
-                **cli_platform.subprocess_kwargs(),
-            )
-            if proc.returncode == 0 and inspect_muse_local_auth(target_home).get("logged_in"):
-                cli_saved = True
-    except Exception:
-        cli_saved = False
-
-    if not cli_saved:
-        _atomic_write_muse_auth(target_home, api_key)
-
-
-def _clear_muse_home(account: str, target_home: Path) -> None:
-    """将 Muse 授权文件移入回收站归档，避免硬删除造成不可恢复。"""
-    trash_dir = _muse_trash_base() / "muse"
-    for rel_parts in _MUSE_AUTH_REL_PATHS:
-        cand = target_home.joinpath(*rel_parts)
-        if not cand.is_file():
-            continue
-        trash_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(trash_dir, 0o700)
-        except OSError:
-            pass
-        archived = trash_dir / f"{account}-{int(time.time() * 1000)}-{secrets.token_hex(4)}-auth.json"
-        shutil.move(str(cand), str(archived))
-        try:
-            os.chmod(archived, 0o600)
-        except OSError:
-            pass
 
 
 @runtime_checkable
@@ -594,133 +410,10 @@ class _KimiKeyAdapter:
         return {"ok": True, "kimi_config": {**cfg, "account": resolved}}
 
 
-class _MuseKeyAdapter:
-    """Muse 文件态 Key 与 OAuth 双模适配器。"""
-
-    engine = "muse"
-    supports_oauth = True
-
-    def describe(self, db, account: str | None = None) -> dict[str, Any]:
-        resolved = _resolve_account(db, self.engine, account)
-        home = _muse_home(resolved)
-        auth = inspect_muse_local_auth(home)
-        key = _read_muse_stored_key(home)
-        has_key = bool(key)
-        mode = str(auth.get("auth_mode") or "").strip()
-        if mode not in ("api_key", "oauth"):
-            mode = "api_key" if has_key else "none"
-        return _normalized_state(
-            supported=True,
-            engine=self.engine,
-            account=resolved,
-            has_key=has_key,
-            masked_key=mask_secret(key),
-            logged_in=bool(auth.get("logged_in")) or has_key,
-            auth_mode=mode,
-            supports_oauth=self.supports_oauth,
-            options={},
-            option_schema=[],
-            hint=_MUSE_HINT,
-        )
-
-    def set_key(
-        self,
-        db,
-        account: str | None,
-        api_key: Any,
-        options: dict[str, Any] | None = None,
-        *,
-        legacy_compat: bool = False,
-    ) -> dict[str, Any]:
-        resolved = _resolve_account(db, self.engine, account)
-        action, clean_key = _parse_key_input(
-            api_key,
-            label="Muse",
-            legacy_compat=legacy_compat,
-            allow_empty_preserve=False,
-            muse_rules=True,
-        )
-        home = _muse_home(resolved)
-        if action == "set":
-            _write_muse_key(resolved, home, clean_key)
-        else:
-            _clear_muse_home(resolved, home)
-        return self.describe(db, resolved)
-
-    def clear_key(self, db, account: str | None) -> dict[str, Any]:
-        resolved = _resolve_account(db, self.engine, account)
-        _clear_muse_home(resolved, _muse_home(resolved))
-        return self.describe(db, resolved)
-
-    def has_stored_key(self, db, account: str | None) -> bool:
-        resolved = _resolve_account(db, self.engine, account)
-        if _read_muse_stored_key(_muse_home(resolved)):
-            return True
-        # 兼容历史数据库字段，避免旧数据在迁移前被漏判。
-        if db is not None and callable(getattr(db, "get_setting", None)):
-            for key_name in ("muse_coding_config", "muse_config", "muse_key", "muse_api_key"):
-                try:
-                    raw = db.get_setting(ea.scoped(key_name, resolved))
-                except Exception:
-                    continue
-                if isinstance(raw, dict):
-                    if str(raw.get("api_key") or raw.get("apiKey") or raw.get("key") or "").strip():
-                        return True
-                elif isinstance(raw, str) and raw.strip():
-                    return True
-        return False
-
-    def legacy_key_config(self, db, account: str | None = None) -> dict[str, Any]:
-        resolved = _resolve_account(db, self.engine, account)
-        home = _muse_home(resolved)
-        auth = inspect_muse_local_auth(home)
-        state = self.describe(db, resolved)
-        return {
-            "has_key": state["has_key"],
-            "logged_in": state["logged_in"],
-            "auth_mode": str(auth.get("auth_mode") or ""),
-            "account_email": str(auth.get("account") or ""),
-            "plan": str(auth.get("plan") or ""),
-            "account": resolved,
-        }
-
-    def legacy_save_payload(
-        self,
-        db,
-        account: str | None = None,
-        payload: Any = None,
-        *,
-        api_key: Any = None,
-        site: Any = None,
-    ) -> dict[str, Any]:
-        resolved = _resolve_account(db, self.engine, account)
-        key_val = _extract_legacy_api_key(payload, api_key)
-        self.set_key(db, resolved, key_val, options=None, legacy_compat=True)
-        home = _muse_home(resolved)
-        auth = inspect_muse_local_auth(home)
-        state = self.describe(db, resolved)
-        muse_config = {
-            "has_auth": state["logged_in"],
-            "has_key": state["has_key"],
-            "logged_in": state["logged_in"],
-            "auth_mode": str(auth.get("auth_mode") or ""),
-            "account": resolved,
-            "account_email": str(auth.get("account") or ""),
-            "plan": str(auth.get("plan") or ""),
-        }
-        return {
-            "ok": True,
-            "account": resolved,
-            "muse_auth": auth,
-            "muse_config": muse_config,
-        }
-
-
 # 账号级 Key 适配器注册表：后续新增 Key 型或双模 CLI 只需登记适配器。
 ACCOUNT_KEY_ADAPTERS: dict[str, AccountKeyAdapter] = {
     "glm": _GlmKeyAdapter(),
     "kimi": _KimiKeyAdapter(),
-    "muse": _MuseKeyAdapter(),
 }
 
 
@@ -770,7 +463,7 @@ def clear_account_key(db, engine: str, account: str | None = None) -> dict[str, 
 
 
 def account_has_stored_key(db, engine: str, account: str | None = None) -> bool:
-    """统一判断指定账号槽位是否存有 Key，包含 Muse 授权文件状态。"""
+    """统一判断指定账号槽位是否存有 Key。"""
     eng = str(engine or "").strip()
     adapter = ACCOUNT_KEY_ADAPTERS.get(eng)
     if adapter is None:

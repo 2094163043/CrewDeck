@@ -242,8 +242,8 @@ def test_probe_exit_id_uses_account_and_default_fallback(hub, monkeypatch):
     assert inspector._probe_exit_id("workbuddy") == "acct_exit"
     assert seen[-1] == ("workbuddy", "active-x")
     # 非 WorkBuddy 且未绑定渠道时保持工具默认出口。
-    assert inspector._probe_exit_id("kimi") == "direct"
-    assert inspector._probe_exit_id("glm") == "direct"
+    assert inspector._probe_exit_id("kimi") == "oracle_sg"
+    assert inspector._probe_exit_id("glm") == "oracle_sg"
 
 
 def test_kimi_and_glm_quota_use_probe_exit_id(hub, monkeypatch):
@@ -270,12 +270,12 @@ def test_kimi_and_glm_quota_use_probe_exit_id(hub, monkeypatch):
 
     monkeypatch.setattr(inspector, "_quota_request", fake_request)
 
-    # 未配置固定出口时回退默认 direct。
-    assert inspector._probe_exit_id("kimi") == "direct"
-    assert inspector._probe_exit_id("glm") == "direct"
+    # 未配置固定出口时回退默认 oracle_sg。
+    assert inspector._probe_exit_id("kimi") == "oracle_sg"
+    assert inspector._probe_exit_id("glm") == "oracle_sg"
     asyncio.run(inspector._inspect_kimi_quota(tmp_path))
     asyncio.run(inspector._inspect_glm_quota())
-    assert exits == ["direct", "direct"]
+    assert exits == ["oracle_sg", "oracle_sg"]
 
     # 配置出口后必须尊重 _probe_exit_id 返回的出口。
     custom = iter(["exit_kimi", "exit_glm"])
@@ -383,10 +383,10 @@ def test_legacy_agy_query_alias_uses_generic_logic(hub, monkeypatch):
 
 
 def test_agy_unbound_quota_ignores_account_west_exit(hub, monkeypatch):
-    """AGY 未绑定渠道时固定 direct，不复用账号级 proxy_a 慢出口。"""
+    """AGY 未绑定渠道时固定 oracle_sg，不复用账号级 vmrack_us 慢出口。"""
     db, inspector, _ = hub
     monkeypatch.setattr(usage_core.gb, "binding", lambda _db, _engine: None)
-    monkeypatch.setattr(ea, "account_exit_id", lambda *_args: "proxy_a")
+    monkeypatch.setattr(ea, "account_exit_id", lambda *_args: "vmrack_us")
     seen = []
 
     async def fake_probe(_router, _home, *, model, db, exit_id):
@@ -397,7 +397,7 @@ def test_agy_unbound_quota_ignores_account_west_exit(hub, monkeypatch):
     result = asyncio.run(inspector.query_agy_quota_now(model="gemini-test"))
 
     assert result["ok"] is True
-    assert seen == [("gemini-test", "direct")]
+    assert seen == [("gemini-test", "oracle_sg")]
     # 绑定渠道后仍使用渠道有效出口。
     monkeypatch.setattr(usage_core.gb, "binding", lambda _db, _engine: {"id": "binding"})
     monkeypatch.setattr(usage_core.gb, "effective_exit", lambda *_args: "channel_exit")

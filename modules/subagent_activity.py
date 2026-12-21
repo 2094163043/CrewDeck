@@ -50,6 +50,77 @@ def _parse_queue_lock_reason(queue_reason: str) -> tuple[list[str], list[str], s
     return legacy_ids, overlap_paths, holder_segment
 
 
+_MERGE_STATUS_LABELS = {
+    'clean_merged': '已自动融合',
+    'arbiter_merged': 'AI 已裁决融合',
+    'conflict_pending': '待人工裁决',
+    'switched': '已改选合并侧',
+    'reverted': '已撤回融合',
+    'pending': '融合处理中',
+}
+_MERGE_STATUS_STATES = {
+    'clean_merged': 'merged',
+    'arbiter_merged': 'arbiter_merged',
+    'conflict_pending': 'pending_manual',
+    'switched': 'switched',
+    'reverted': 'reverted',
+    'pending': 'merging',
+}
+
+
+def derive_subagent_merge_state(run: Any) -> dict:
+    """从运行记录提炼轻量融合状态，供前端区分隔离运行/已融合/AI 已裁决/待人工裁决。"""
+    if not isinstance(run, dict):
+        return {}
+    metrics = run.get('stage_metrics') if isinstance(run.get('stage_metrics'), dict) else {}
+    isolation = metrics.get('isolation') if isinstance(metrics.get('isolation'), dict) else {}
+    merge_metrics = metrics.get('merge') if isinstance(metrics.get('merge'), dict) else {}
+    record = run.get('merge_record') if isinstance(run.get('merge_record'), dict) else {}
+    status = str(record.get('status') or merge_metrics.get('status') or '').strip()
+    isolation_mode = str(
+        record.get('isolation_mode') or isolation.get('mode') or merge_metrics.get('isolation_mode') or ''
+    ).strip()
+    if status:
+        state = _MERGE_STATUS_STATES.get(status, status)
+    elif isolation.get('enabled'):
+        # 隔离副本仍在运行或已结束但尚无融合记录（无改动时不会生成记录）。
+        state = 'isolated_running' if str(run.get('status') or '').lower() == 'running' else 'isolated'
+    elif isolation_mode == 'off':
+        state = 'off'
+    else:
+        state = ''
+    return {
+        'isolation_mode': isolation_mode,
+        'merge_status': status,
+        'merge_state': state,
+        'merge_id': str(record.get('id') or merge_metrics.get('merge_id') or ''),
+        'arbiter_decision': str(record.get('arbiter_decision') or merge_metrics.get('arbiter_decision') or ''),
+        'arbiter_rationale': str(record.get('arbiter_rationale') or merge_metrics.get('arbiter_rationale') or ''),
+        'conflict_files': list(record.get('conflict_files') or []) if isinstance(record.get('conflict_files'), list) else [],
+        'high_risk_reasons': list(record.get('high_risk_reasons') or []) if isinstance(record.get('high_risk_reasons'), list) else [],
+        'label': _MERGE_STATUS_LABELS.get(status, '隔离副本并行中' if state == 'isolated_running' else ''),
+    }
+
+
+def attach_subagent_merge_state(run: Any, db=None) -> Any:
+    """给运行记录附加 merge_state 轻量字段，不修改入参且不覆盖已有字段。"""
+    if not isinstance(run, dict):
+        return run
+    try:
+        if db is not None and not run.get('merge_record') and run.get('id'):
+            getter = getattr(db, 'get_latest_merge_for_run', None)
+            if callable(getter):
+                record = getter(str(run.get('id')))
+                if isinstance(record, dict):
+                    run = dict(run, merge_record=record)
+        state = derive_subagent_merge_state(run)
+        if state:
+            return dict(run, merge_state=state)
+    except Exception:
+        return run
+    return run
+
+
 def attach_subagent_lock_wait(run: Any, db=None) -> Any:
     """为排队等锁的子代理补充实时持锁归属，供运行器与 HTTP 心跳共用。"""
     if not isinstance(run, dict):
@@ -296,6 +367,8 @@ def _command_action(command: str, *, running: bool = True) -> str:
         return '执行编译检查'
     if re.search(r'build_app_js\.mjs|build_.*bundle|compress_static_assets|npm\s+run\s+build', lower):
         return '构建前端产物'
+    if 'bluegreen_deploy.sh' in lower:
+        return '执行蓝绿发布或巡检'
     if re.search(r'git\s+(?:diff|status)\b', lower):
         return '核对工作区变更'
     if 'sha256sum' in lower or re.search(r'\bcmp\s', lower):
@@ -407,6 +480,13 @@ def _changed_text(changed_files) -> tuple[str, str]:
     return 'done', f'已变更 {len(names)} 个文件：{shown}'
 
 
+def _merge_state_from_metrics(stage_metrics) -> dict:
+    """从阶段指标中读取隔离与融合轻量状态。"""
+    if not isinstance(stage_metrics, dict):
+        return {}
+    return derive_subagent_merge_state({'stage_metrics': stage_metrics})
+
+
 def summarize_subagent_activity(
     *,
     status: str = '',
@@ -454,6 +534,9 @@ def summarize_subagent_activity(
                             if not re.search(r'[{}[\]"`\\]|^(?:true|false|null|\d+)$', item)), '')
             return 'thinking', f'正在思考：{heading}' if heading else '正在思考方案…'
         if tool_count == 0:
+            merge_state = _merge_state_from_metrics(stage_metrics)
+            if merge_state.get('merge_state') == 'isolated_running':
+                return 'starting', '隔离副本并行中…'
             return 'starting', '正在启动并读取任务…'
         return '', ''
 
@@ -467,9 +550,26 @@ def summarize_subagent_activity(
             if isinstance(replan_metrics, dict) and replan_metrics.get('needed'):
                 reason = _clean(replan_metrics.get('reason', ''), 60)
                 return 'step', f'已早停回交主审：{reason}' if reason else '已早停回交主审'
+        merge_state = _merge_state_from_metrics(stage_metrics)
+        merge_status = merge_state.get('merge_status')
+        if merge_status == 'conflict_pending':
+            detail = _clean(merge_state.get('arbiter_rationale') or '', 60)
+            if not detail:
+                reasons = merge_state.get('high_risk_reasons') or []
+                if reasons:
+                    detail = _clean(reasons[0], 60)
+            if not detail:
+                count = len(merge_state.get('conflict_files') or [])
+                detail = f'{count} 个文件冲突' if count else ''
+            return 'step', f'待人工裁决：{detail}' if detail else '待人工裁决冲突'
+        if merge_status == 'arbiter_merged':
+            detail = _clean(merge_state.get('arbiter_rationale') or merge_state.get('arbiter_decision') or '', 60)
+            return 'done', f'AI 已裁决融合：{detail}' if detail else 'AI 已裁决融合'
         kind, text = _changed_text(changed_files)
         if kind:
             return kind, _clean(text)
+        if merge_status == 'clean_merged':
+            return 'done', '已自动融合'
         snippet = _snippet(content_head) or _snippet(content_tail)
         if snippet:
             return 'done', _clean(f'结果：{snippet}')

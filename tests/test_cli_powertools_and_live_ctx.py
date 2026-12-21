@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from modules import agy_acp_server
 from modules import http_routes, subagent_activity
+from modules import account_failover as af
 from modules import cli_powertools, custom_providers as cp, engine_accounts as ea, gateway_bridge as gb, usage_core
 from modules import cli_runners as cr
 from modules.cli_runners import StreamTurnAccumulator, ThreadRunManager, build_subagent_prompt_prefix
@@ -227,7 +228,7 @@ def test_resume_rule_prefix_deduplicated_by_fingerprint(mgmt):
 # 3. Codex 温热连接池：复用同一进程并在 close_codex_pool 后干净退出
 # ---------------------------------------------------------------------------
 
-_FAKE_SERVER = r'''#!/opt/crewdeck/.venv/bin/python
+_FAKE_SERVER = r'''#!/data/apps/tail-ai-hub/.venv/bin/python
 import json, os, sys
 pidfile = os.environ.get("FAKE_PID_FILE")
 if pidfile:
@@ -706,7 +707,7 @@ def _translate_provider_db(tmp_path):
     db.set_setting(cp.CUSTOM_PROVIDERS_KEY, [dict(
         id='custom_tr', name='翻译渠道', base_url='https://translate.invalid/api',
         api_key='sk-test-secret', protocol='openai', models=['tr-model'],
-        default_model='tr-model', default_exit='direct')])
+        default_model='tr-model', default_exit='oracle_sg')])
     return db
 
 
@@ -727,7 +728,7 @@ def test_translate_thinking_provider_mode_protects_code_and_caches(tmp_path, mon
         # 代码块以数字占位符先行保护，回执后再还原原文。
         assert '[[73910000]]' in payload['messages'][1]['content']
         client_kwargs = client.kwargs
-        assert client_kwargs['proxy'] == router.proxy_url_for('direct')
+        assert client_kwargs['proxy'] == router.proxy_url_for('oracle_sg')
         assert client_kwargs['timeout'] == 15 and client_kwargs['trust_env'] is False
         assert client_kwargs['follow_redirects'] is False
         # 相同文本与渠道命中 LRU 缓存，不再发起第二次请求。
@@ -764,7 +765,7 @@ def test_translate_thinking_reads_workbench_config(tmp_path, monkeypatch):
     try:
         db.set_setting('workbench_customization', {
             'translate_mode': 'provider', 'translate_provider': 'custom_tr',
-            'translate_model': 'tr-model', 'translate_exit': 'direct'})
+            'translate_model': 'tr-model', 'translate_exit': 'oracle_sg'})
         client = _provider_client([(200, {'choices': [{'message': {'content': '自动配置译文'}}]})])
         monkeypatch.setattr(cli_powertools.httpx, 'AsyncClient', client)
         router = LocalExitProxyRouter(port=0)
@@ -773,7 +774,7 @@ def test_translate_thinking_reads_workbench_config(tmp_path, monkeypatch):
             'Config driven translate text.', db=db, exit_router=router))
         assert result['ok'] and result['translated'] == '自动配置译文'
         assert client.calls[0][2]['model'] == 'tr-model'
-        assert client.kwargs['proxy'] == router.proxy_url_for('direct')
+        assert client.kwargs['proxy'] == router.proxy_url_for('oracle_sg')
     finally:
         db.close()
 
@@ -802,37 +803,37 @@ def test_translate_thinking_dynamic_exit_fallback(tmp_path, monkeypatch):
     try:
         monkeypatch.setattr(cli_powertools.httpx, 'AsyncClient', _FakeTranslateClient)
         router = LocalExitProxyRouter(exits={
-            'direct': {'id': 'direct', 'mode': 'direct'},
+            'oracle_sg': {'id': 'oracle_sg', 'mode': 'direct'},
             'nat_ai': {'id': 'nat_ai', 'mode': 'socks5'},
-            'proxy_a': {'id': 'proxy_a', 'mode': 'socks5'},
+            'vmrack_us': {'id': 'vmrack_us', 'mode': 'socks5'},
         })
-        # 未配置 translate_exit 时默认直连 direct，不再挑选探测可用的代理出口。
+        # 未配置 translate_exit 时默认直连 oracle_sg，不再挑选探测可用的代理出口。
         router._probe_cache['nat_ai'] = {'ok': False}
-        router._probe_cache['proxy_a'] = {'ok': True}
+        router._probe_cache['vmrack_us'] = {'ok': True}
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit alpha text.', db=db, exit_router=router))
-        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('direct')
+        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('oracle_sg')
         # translate_exit 显式设为 auto 时同样走默认直连出口。
         db.set_setting('workbench_customization', {'translate_exit': 'auto'})
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit auto text.', db=db, exit_router=router))
-        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('direct')
+        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('oracle_sg')
         # 显式指定代理出口时严格走指定出口。
-        db.set_setting('workbench_customization', {'translate_exit': 'proxy_a'})
+        db.set_setting('workbench_customization', {'translate_exit': 'vmrack_us'})
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit beta text.', db=db, exit_router=router))
-        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('proxy_a')
+        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('vmrack_us')
         # 显式指定直连出口时保持默认直连出口。
-        db.set_setting('workbench_customization', {'translate_exit': 'direct'})
+        db.set_setting('workbench_customization', {'translate_exit': 'oracle_sg'})
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit gamma text.', db=db, exit_router=router))
-        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('direct')
+        assert _FakeTranslateClient.kwargs['proxy'] == router.proxy_url_for('oracle_sg')
         # 没有任何代理出口时兜底默认直连出口。
         db.set_setting('workbench_customization', {})
-        direct = LocalExitProxyRouter(exits={'direct': {'id': 'direct', 'mode': 'direct'}})
+        direct = LocalExitProxyRouter(exits={'oracle_sg': {'id': 'oracle_sg', 'mode': 'direct'}})
         asyncio.run(cli_powertools.translate_thinking_text(
             'Dynamic exit delta text.', db=db, exit_router=direct))
-        assert _FakeTranslateClient.kwargs['proxy'] == direct.proxy_url_for('direct')
+        assert _FakeTranslateClient.kwargs['proxy'] == direct.proxy_url_for('oracle_sg')
     finally:
         db.close()
 
@@ -876,6 +877,64 @@ def test_switch_next_prefers_fresher_backup_account(tmp_path, monkeypatch):
         assert '备用账号' in single['reason']
     finally:
         db.close()
+
+
+def _prepare_codex_switch_db(tmp_path, monkeypatch, db_name):
+    """准备含默认账号与一个已登录备用账号的 codex 测试库。"""
+    home = tmp_path / 'home'
+    (home / '.codex').mkdir(parents=True)
+    (home / '.codex/auth.json').write_text(
+        '{"tokens":{"account_id":"default-account"}}', encoding='utf-8')
+    monkeypatch.setattr(ea, 'HOME_DIR', home)
+    monkeypatch.setattr(gb, 'HOME_DIR', home)
+    monkeypatch.setattr(usage_core, '_get_tailai_home', lambda: home)
+    monkeypatch.setattr(ea, 'ROOT', tmp_path / 'accounts')
+    db = HubDatabase(tmp_path / db_name)
+    backup = ea.change(db, 'codex', name='备用账号')['items'][-1]['id']
+    account_home = ea.home('codex', backup, ea.ROOT)
+    (account_home / '.codex').mkdir(parents=True, exist_ok=True)
+    (account_home / '.codex/auth.json').write_text(
+        '{"tokens":{"account_id":"backup-account"}}', encoding='utf-8')
+    return db, backup
+
+
+def test_switch_next_keeps_target_unexpired_model_429(tmp_path, monkeypatch):
+    db, backup = _prepare_codex_switch_db(tmp_path, monkeypatch, 'switch-keep-429.db')
+    af._MEM_EXHAUSTED.clear()
+    try:
+        # 为备用账号标记模型 m1 的未到期 429 冷却。
+        marked = af.mark_account_rate_limited(
+            db, 'codex', backup, 'm1', reason='HTTP 429 rate limit')
+        until = float(marked['until'])
+        # 空模型切号时 m1 单模型 429 不阻塞整体切换，切号成功后冷却必须保留。
+        result = cli_powertools.switch_next_available_account(db, 'codex')
+        assert result['ok'] and result['switched'] is True
+        assert result['active_account'] == backup
+        kept = af.get_account_cooldown(db, 'codex', backup, 'm1')
+        assert kept is not None
+        assert kept['until'] == until
+    finally:
+        db.close()
+        af._MEM_EXHAUSTED.clear()
+
+
+def test_switch_next_clears_stale_identity_cooldown(tmp_path, monkeypatch):
+    db, backup = _prepare_codex_switch_db(tmp_path, monkeypatch, 'switch-stale-identity.db')
+    af._MEM_EXHAUSTED.clear()
+    try:
+        # 旧身份下写入残留冷却记录，模拟换绑前的脏冷却。
+        monkeypatch.setattr(ea, 'account_identity', lambda *_args, **_kwargs: ('account', 'a' * 64))
+        af.mark_account_rate_limited(db, 'codex', backup, 'm1', reason='HTTP 429 rate limit')
+        assert af.get_account_cooldown(db, 'codex', backup, 'm1') is not None
+        # 当前真实账号身份已切换为新指纹，切号成功后自愈校验应清理旧身份脏冷却。
+        monkeypatch.setattr(ea, 'account_identity', lambda *_args, **_kwargs: ('account', 'b' * 64))
+        result = cli_powertools.switch_next_available_account(db, 'codex')
+        assert result['ok'] and result['switched'] is True
+        assert result['active_account'] == backup
+        assert af.get_account_cooldown(db, 'codex', backup, 'm1') is None
+    finally:
+        db.close()
+        af._MEM_EXHAUSTED.clear()
 
 
 # ---------------------------------------------------------------------------

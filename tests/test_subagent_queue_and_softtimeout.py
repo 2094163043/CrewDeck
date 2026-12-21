@@ -78,7 +78,7 @@ def work_db(tmp_path, monkeypatch):
     work.mkdir()
     with closing(HubDatabase(tmp_path / 'data' / 'hub.db')) as db:
         monkeypatch.setattr(harness, 'DB_PATH', db.db_path)
-        monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+        monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
         yield str(work), db
 
 
@@ -87,7 +87,7 @@ def test_harness_queue_persists_progress_and_restarts_exec_budget(work_db, monke
     ws, db = work_db
     budget = '2' if outcome == 'acquire' else '.95'
     monkeypatch.setenv('TAILAI_SUBAGENT_LOCK_WAIT_SEC', budget)
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args: 'oracle_sg')
     events, calls = [], []
     lock_root = snapshot.default_storage_root('subagent_locks', db, ws)
     owner_thread = db.create_thread(title='持锁对话')['id']
@@ -137,7 +137,8 @@ def test_harness_queue_persists_progress_and_restarts_exec_budget(work_db, monke
         with snapshot.acquire_workspace_write_lock(ws, 'sa_holder', lock_root, allowed_paths=['src']):
             task = asyncio.create_task(harness.run_harness_subagent(
                 'codex', '核验范围', ws, db=db, timeout_sec=1, run_id='sa_waiter', subagent_depth=0,
-                allowed_paths=['src/a'], routing_reason='主力槽', on_progress=progress, is_cancelled=lambda: cancelled))
+                allowed_paths=['src/a'], routing_reason='主力槽', on_progress=progress,
+                is_cancelled=lambda: cancelled, isolation_mode='off'))
             try:
                 async with asyncio.timeout(4):
                     while not events and not task.done():
@@ -185,7 +186,7 @@ import sys
 from pathlib import Path
 from modules import cli_runners as cli, config, engine_accounts as ea
 
-config.resolve_effective_exit_id = lambda *args: 'direct'
+config.resolve_effective_exit_id = lambda *args: 'oracle_sg'
 cli.get_runner_user_env = lambda: (os.environ.copy(), None)
 cli.local_rules_text = lambda *args: ''
 ea.environment = lambda *args: None
@@ -232,7 +233,8 @@ print(json.dumps(dict(type='item.completed', item=dict(type='agent_message', tex
         env = dict(os.environ, HUB_APP_ROOT=str(tmp_path), PYTHONPATH=os.pathsep.join(map(str, (tmp_path, project))),
                    PYTHONDONTWRITEBYTECODE='1', TAILAI_SUBAGENT_LOCK_WAIT_SEC='0')
         env.update(extra_env)
-        cmd = [sys.executable, '-m', 'modules.subagent_harness', '--json', '-H', engine, '-C', ws]
+        cmd = [sys.executable, '-m', 'modules.subagent_harness', '--json', '-H', engine, '-C', ws,
+               '--isolation-mode', 'off']
         if allowed_paths is not None:
             cmd += ['--allowed-paths', allowed_paths]
         with subprocess.Popen([*cmd, task], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

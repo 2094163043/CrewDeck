@@ -40,7 +40,7 @@ class _FakeExitRouter(LocalExitProxyRouter):
         super().__init__(
             host="127.0.0.1",
             port=0,
-            exits={"direct": dict(DEFAULT_EXITS["direct"])},
+            exits={"oracle_sg": dict(DEFAULT_EXITS["oracle_sg"])},
         )
 
     async def before_turn(self, exit_id: str) -> dict:
@@ -239,7 +239,7 @@ def test_thread_run_manager_ext_cli_streams_cowork_without_rewriting_user_messag
                 "binary": str(script),
                 "protocol": "headless",
                 "args_template": ["{prompt}"],
-                "default_exit": "direct",
+                "default_exit": "oracle_sg",
             },
         )
         assert registered["installed"] is True
@@ -279,7 +279,7 @@ def test_thread_run_manager_ext_cli_streams_cowork_without_rewriting_user_messag
                 thread_id,
                 user_text,
                 engine,
-                exit_choice="direct",
+                exit_choice="oracle_sg",
                 workspace_dir=str(workspace),
             )
             assert started["user_message"]["content"] == user_text
@@ -338,7 +338,7 @@ def test_builtin_agent_without_key_finishes_with_clear_chinese_error(tmp_path, i
             thread["id"],
             "这条消息应原样落库。",
             cd.BUILTIN_AGENT_ID,
-            exit_choice="direct",
+            exit_choice="oracle_sg",
             on_turn_finished=finished.append,
         )
         assert started["user_message"]["content"] == "这条消息应原样落库。"
@@ -639,14 +639,14 @@ def test_ext_acp_two_turn_resume_persists_session_and_plan_denies_write(tmp_path
         )
         script.chmod(0o700)
         registered = cd.register_custom_cli(db, {"id": "resume-acp", "binary": str(script),
-            "protocol": "acp", "acp_args": [], "default_exit": "direct"})
+            "protocol": "acp", "acp_args": [], "default_exit": "oracle_sg"})
         assert registered["installed"]
         engine = "ext:resume-acp"
         thread = db.create_thread(title="ACP 续聊", workspace_dir=str(isolated_paths["workspace"]),
                                   preferred_engine=engine)
         runner = cr.ThreadRunManager(db=db, exit_router=_FakeExitRouter())
         try:
-            await runner.start_turn(thread["id"], "第一轮", engine, exit_choice="direct",
+            await runner.start_turn(thread["id"], "第一轮", engine, exit_choice="oracle_sg",
                                     workspace_dir=str(isolated_paths["workspace"]))
             await _wait_for_turn(runner, thread["id"])
             first = db.list_messages(thread["id"])[1]
@@ -673,7 +673,7 @@ def test_ext_acp_two_turn_resume_persists_session_and_plan_denies_write(tmp_path
             # cd 已绑定函数符号，替换该符号即可保持真实 ACP 协议链路。
             cd.run_acp_turn = plan_client
             try:
-                await runner.start_turn(thread["id"], "第二轮", engine, exit_choice="direct",
+                await runner.start_turn(thread["id"], "第二轮", engine, exit_choice="oracle_sg",
                                         workspace_dir=str(isolated_paths["workspace"]),
                                         permission_mode="plan")
                 await _wait_for_turn(runner, thread["id"])

@@ -60,7 +60,7 @@ function makeFixture() {
     preferred_engine: 'codex',
     preferred_model: 'gpt-6.2-astra',
     preferred_effort: 'xhigh',
-    workspace_dir: '/opt/crewdeck/workspaces/default',
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
     created_at: startedSec - 600,
     updated_at: nowSec,
   };
@@ -78,21 +78,21 @@ function makeFixture() {
         id: 'sa-1',
         title: 'subAgentActivity',
         status: 'done',
-        detail: JSON.stringify({ type: 'subAgentActivity', kind: 'interacted', agentPath: '/root/model_api', model: 'gpt-6.2-astra' }),  // privacy-audit: ignore
+        detail: JSON.stringify({ type: 'subAgentActivity', kind: 'interacted', agentPath: '/root/model_api', model: 'gpt-6.2-astra' }),
         output: 'ok',
       },
       {
         id: 'fc-1',
         title: 'fileChange',
         status: 'done',
-        detail: JSON.stringify({ type: 'fileChange', changes: [{ path: '/opt/crewdeck/static/src/20_messages_modes.js' }] }),
+        detail: JSON.stringify({ type: 'fileChange', changes: [{ path: '/data/apps/tail-ai-hub/static/src/20_messages_modes.js' }] }),
         output: 'updated',
       },
       {
         id: 'cmd-1',
-        title: '/bin/bash -lc "timeout 75 .venv/bin/pytest -q tests/test_auth_login.py"',
+        title: '/bin/bash -lc "timeout 75 .venv/bin/pytest -q tests/test_bluegreen_drain.py"',
         status: 'running',
-        detail: JSON.stringify({ type: 'commandExecution', command: '/bin/bash -lc "timeout 75 .venv/bin/pytest -q tests/test_auth_login.py"' }),
+        detail: JSON.stringify({ type: 'commandExecution', command: '/bin/bash -lc "timeout 75 .venv/bin/pytest -q tests/test_bluegreen_drain.py"' }),
         output: '',
       },
     ],
@@ -116,9 +116,9 @@ function makeFixture() {
   const bootstrap = {
     threads: [thread],
     thread_history_enabled: true,
-    workspaces: [{ path: '/opt/crewdeck/workspaces/default', name: '默认远程 AI 空间' }],
+    workspaces: [{ path: '/data/apps/tail-ai-hub/workspaces/default', name: '默认远程 AI 空间' }],
     engines: [{ id: 'codex', name: 'Codex', models: ['gpt-6.2-astra'], default_model: 'gpt-6.2-astra' }],
-    exits: [{ id: 'proxy_legacy_cn', short_name: '家人云出口', name: '家人云出口' }],
+    exits: [{ id: 'jiaren', short_name: '家人云出口', name: '家人云出口' }],
     context_windows: { 'codex:gpt-6.2-astra': 258400 },
   };
   return { thread, messages: [userMsg, liveMsg], bootstrap, startedSec };

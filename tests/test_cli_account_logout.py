@@ -279,13 +279,6 @@ def _prepare_engine_home(engine: str, home: Path) -> dict:
         files['key'] = _write(home / '.factory' / 'auth.v2.key', 'fake-droid-key')
         files['auth'] = _write_json(home / '.factory' / 'auth.json', {'token': 'fake-droid-token'})
         files['keep'] = _write_json(home / '.factory' / 'settings.json', {'theme': 'dark'})
-    elif engine == 'muse':
-        files['config'] = _write_json(home / '.config' / 'muse' / 'auth.json',
-                                      {'access_token': 'fake-muse-token'})
-        files['dot'] = _write_json(home / '.muse' / 'auth.json', {'access_token': 'fake-muse-token-2'})
-        files['local'] = _write_json(home / '.local' / 'share' / 'muse' / 'auth.json',
-                                     {'api_key': 'fake-muse-token-3'})
-        files['keep'] = _write_json(home / '.config' / 'muse' / 'config.json', {'theme': 'dark'})
     elif engine == 'deepseek':
         files['creds'] = _write(home / '.dsh' / '.credentials.yaml', 'api_key: fake-dsh-key\n')
         files['env'] = _write(home / '.dsh' / '.env',
@@ -300,17 +293,6 @@ def _prepare_engine_home(engine: str, home: Path) -> dict:
                            'models': [{'id': 'fake-model'}]},
                 'other': {'baseUrl': 'https://other.invalid'},
             },
-            'theme': 'dark',
-        })
-    elif engine == 'openclaw':
-        files['profiles'] = _write_json(home / '.openclaw' / 'auth-profiles.json',
-                                        {'profiles': {'p1': {'token': 'fake-oc-token'}}})
-        files['agent'] = _write_json(home / '.openclaw' / 'agents' / 'a1' / 'agent'
-                                     / 'auth-profiles.json',
-                                     {'profiles': {'p1': {'token': 'fake-oc-agent-token'}}})
-        files['config'] = _write_json(home / '.openclaw' / 'openclaw.json', {
-            'auth': {'profiles': {'p1': {'token': 'fake-oc-token'}}, 'mode': 'oauth'},
-            'env': {'OPENAI_API_KEY': 'fake-oc-env-key', 'KEEP_VAR': 'keep'},
             'theme': 'dark',
         })
     else:
@@ -345,17 +327,6 @@ def _assert_engine_logout(engine: str, home: Path, result: dict, files: dict) ->
             assert not files[key].exists()
         assert json.loads(files['keep'].read_text(encoding='utf-8')) == {'theme': 'dark'}
         assert usage_core.has_local_auth(home, 'droid') is False
-    elif engine == 'muse':
-        expected = {
-            '.config/muse/auth.json',
-            '.muse/auth.json',
-            '.local/share/muse/auth.json',
-        }
-        assert expected <= rels
-        for key in ('config', 'dot', 'local'):
-            assert not files[key].exists()
-        assert json.loads(files['keep'].read_text(encoding='utf-8')) == {'theme': 'dark'}
-        assert usage_core.has_local_auth(home, 'muse') is False
     elif engine == 'deepseek':
         assert '.dsh/.credentials.yaml' in rels
         assert '.dsh/.env' in rels
@@ -379,26 +350,11 @@ def _assert_engine_logout(engine: str, home: Path, result: dict, files: dict) ->
         assert models['providers']['other'] == {'baseUrl': 'https://other.invalid'}
         backup_models = json.loads((trash / '.pi/agent/models.json').read_text(encoding='utf-8'))
         assert backup_models['providers']['openai']['apiKey'] == 'fake-pi-key'
-    elif engine == 'openclaw':
-        assert {
-            '.openclaw/auth-profiles.json',
-            '.openclaw/agents/a1/agent/auth-profiles.json',
-            '.openclaw/openclaw.json',
-        } <= rels
-        assert not files['profiles'].exists()
-        assert not files['agent'].exists()
-        config = json.loads(files['config'].read_text(encoding='utf-8'))
-        assert config['theme'] == 'dark'
-        assert config['auth'] == {'mode': 'oauth'}
-        assert config['env'] == {'KEEP_VAR': 'keep'}
-        backup_config = json.loads((trash / '.openclaw/openclaw.json').read_text(encoding='utf-8'))
-        assert backup_config['auth']['profiles']['p1']['token'] == 'fake-oc-token'
-        assert backup_config['env']['OPENAI_API_KEY'] == 'fake-oc-env-key'
     else:
         raise AssertionError(engine)
 
 
-@pytest.mark.parametrize('engine', ['codex', 'agy', 'droid', 'muse', 'deepseek', 'pi', 'openclaw'])
+@pytest.mark.parametrize('engine', ['codex', 'agy', 'droid', 'deepseek', 'pi'])
 def test_logout_engine_archives_and_cleans_config(engine, env):
     db, home = env
     # 默认槽位
@@ -434,7 +390,7 @@ def test_logout_workbuddy_default_and_slots(env):
 
 
 @pytest.mark.parametrize('engine', [
-    'kimi', 'claude', 'codex', 'agy', 'droid', 'muse', 'deepseek', 'pi', 'openclaw', 'workbuddy',
+    'kimi', 'claude', 'codex', 'agy', 'droid', 'deepseek', 'pi', 'workbuddy',
 ])
 def test_logout_without_credentials_is_lazy(engine, env):
     db, home = env
@@ -654,7 +610,7 @@ def test_account_inline_confirm_styles_are_distinct_and_motion_safe():
     assert '.account-row-edit-slot:empty { display: none; }' in inline
     assert 'background: color-mix(in srgb, var(--err) 8%, var(--surface));' in inline
     assert 'border: 1px solid color-mix(in srgb, var(--err) 42%, var(--line));' in inline
-    assert '.account-inline-confirm.is-inline-edit .clean-input { font-size: 16px;' in inline
+    assert '.account-inline-confirm.is-inline-edit .clean-input { font-size: 13px;' in inline
     assert '.account-inline-confirm.is-restored { animation: none; }' in inline
     assert '@media (prefers-reduced-motion: reduce)' in inline
     assert '@keyframes account-inline-confirm-enter' in inline

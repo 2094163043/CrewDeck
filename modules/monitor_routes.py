@@ -82,7 +82,7 @@ _SERVICE_NAMES = {
 }
 _PLANET_ORDER = (
     'agy', 'pi', 'codex', 'claude', 'workbuddy', 'workbuddy_intl', 'kimi',
-    'droid', 'glm', 'deepseek', 'openclaw', 'muse', 'local',
+    'droid', 'glm', 'deepseek', 'local',
 )
 _PLANET_SHORT_LABELS = {
     'agy': 'Antigravity', 'pi': 'Pi', 'codex': 'Codex', 'claude': 'Claude',

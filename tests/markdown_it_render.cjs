@@ -3,7 +3,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const root=path.resolve(__dirname,'..'),read=file=>fs.readFileSync(path.join(root,file),'utf8');
 const app=read('static/app.js').replace('  init();','  Object.assign(globalThis,{renderMarkdown,streamParts,enhanceRichContent,renderDiagram});');
 const sample='```mermaid\ngraph TD\nA-->B\n```\n\n$$a < b$$';
-const fileSample='[文件](file:///tmp/a#L2)',directorySample='[目录](file:///opt/crewdeck/backups/subagent-reap-20261210)';
+const fileSample='[文件](file:///tmp/a#L2)',directorySample='[目录](file:///data/apps/tail-ai-hub/backups/subagent-reap-20261210)';
 const hostile='<script>0</script> <img onerror="0"> <svg onload="0"></svg> [坏](javascript:void(0))';
 const ctx=vm.createContext({window:{},navigator:{},localStorage:{getItem:()=>null},crypto:require('node:crypto').webcrypto});
 vm.runInContext(read('static/vendor/markdown-it.min.js'),ctx);vm.runInContext(app,ctx);
@@ -13,7 +13,7 @@ ctx.DOMPurify={sanitize(html,policy){
   return html.replace(/ data-(?:mermaid-src|tex)="[^"]*(?:--&gt;|&lt;)[^"]*"/g,'').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'');
 }};
 for(let turn=0;turn<2;turn++){
-  const html=ctx.renderMarkdown(sample+'\n\n'+hostile);assert.match(html,/data-mermaid-src="graph TD\nA--&gt;B"/);assert.match(html,/data-tex="a &lt; b"/);assert.doesNotMatch(html,/<script|<img|<svg|href="javascript:|tailaimd/);
+  const html=ctx.renderMarkdown(sample+'\n\n'+hostile,'turn'+turn);assert.match(html,/data-mermaid-src="graph TD\nA--&gt;B"/);assert.match(html,/data-tex="a &lt; b"/);assert.doesNotMatch(html,/<script|<img|<svg|href="javascript:|tailaimd/);
   const fileHtml=ctx.renderMarkdown(fileSample);assert.match(fileHtml,/class="md-file-chip file-badge"/);assert.doesNotMatch(fileHtml,/📄|<svg|data-file-kind="dir"/);
   const directoryHtml=ctx.renderMarkdown(directorySample);assert.match(directoryHtml,/class="md-file-chip file-badge" data-file-kind="dir"/);assert.doesNotMatch(directoryHtml,/📄|<svg/);
 }
@@ -50,7 +50,7 @@ const launch='/tmp/idle-open-test/launch.cjs';
       check(one('[data-copy-path]')?.dataset.copyPath==='/tmp/a:2'&&one('a[href="conversation://abc"]'),'引用芯片');
       const fileChip=one('button.md-file-chip.file-badge'),directoryChip=one('button.md-file-chip.file-badge[data-file-kind="dir"]');
       check(fileChip?.dataset.copyPath==='/tmp/a:2'&&!fileChip.hasAttribute('data-file-kind')&&!fileChip.textContent.includes('📄'),'文件芯片无彩色 Emoji 与目录标注');
-      check(directoryChip?.dataset.copyPath==='/opt/crewdeck/backups/subagent-reap-20261210'&&!directoryChip.textContent.includes('📄'),'目录芯片类型标注');
+      check(directoryChip?.dataset.copyPath==='/data/apps/tail-ai-hub/backups/subagent-reap-20261210'&&!directoryChip.textContent.includes('📄'),'目录芯片类型标注');
       check(!one('svg'),'Markdown 输出禁止 SVG');
       const anchor=one('a[href="https://example.com/docs"]');check(anchor?.nextSibling?.textContent==='），继续','裸链接标点');
       check(box.innerHTML.includes('甲<br>乙<br>丙'),'精确换行');check(!one('script,img,svg,[onerror],[onload],[href^="javascript:"]'),'危险节点');
@@ -63,4 +63,49 @@ const launch='/tmp/idle-open-test/launch.cjs';
     },{sample,hostile,fileSample,directorySample});await page.waitForSelector('.mermaid-stage svg',{timeout:15000});await page.waitForSelector('.math-tex .katex',{timeout:15000});
     console.log('Node VM 与真实 Chromium：本地清洗、富内容、流式 DOM 通过');
   }finally{await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});
+// 真实 Chromium + 真实 DOMPurify：外链新标签页属性保留与恶意协议拦截回归。
+(async()=>{
+  const { withBrowserSession } = require('./helpers/browser_fixture.cjs');
+  const chromium = [
+    process.env.CHROMIUM_BIN,
+    process.env.TAILAI_CHROMIUM,
+    '/data/apps/crewdeck-hub/home/.cache/ms-playwright/chromium-1259/chrome-linux-arm64/chrome',  // privacy-audit: ignore
+    '/tmp/chromium',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser'
+  ].find(file => file && fs.existsSync(file));
+  if (!chromium) { console.log('真实 Chromium 不存在，跳过 DOMPurify 外链属性回归'); return; }
+  const page = '<!doctype html><meta charset="utf-8"><script src="/static/vendor/markdown-it.min.js"></script><script src="/static/vendor/purify.min.js"></script><script src="/runtime.js"></script><main></main>';
+  await withBrowserSession({ chromium, runtime: app, page, waitFor: "typeof renderMarkdown === 'function'" }, async session => {
+    const result = await session.evaluate(`(() => {
+      const parse = html => { const div = document.createElement('div'); div.innerHTML = html; return div; };
+      const linkHtml = renderMarkdown('- 登录链接 https://github.com/login/device\\n- [GitHub](https://github.com/login/device)');
+      const linkDiv = parse(linkHtml);
+      const anchors = [...linkDiv.querySelectorAll('a')].map(a => ({ href: a.getAttribute('href'), target: a.getAttribute('target'), rel: a.getAttribute('rel') }));
+      const badHtml = renderMarkdown('[坏](javascript:alert(1))');
+      const badDiv = parse(badHtml);
+      const badHrefs = [...badDiv.querySelectorAll('[href]')].map(el => el.getAttribute('href'));
+      const taskHtml = renderMarkdown('- [x] 完成\\n\\n![图](https://example.com/pic.png)');
+      const taskDiv = parse(taskHtml);
+      const input = taskDiv.querySelector('input[type="checkbox"]');
+      const img = taskDiv.querySelector('img');
+      return {
+        linkHtml, anchors, badHtml, badHrefs, taskHtml,
+        input: input ? { type: input.type, disabled: input.disabled, checked: input.checked } : null,
+        img: img ? { loading: img.getAttribute('loading'), decoding: img.getAttribute('decoding') } : null
+      };
+    })()`);
+    assert.equal(result.anchors.length, 2, '两个外链都应渲染为 <a>');
+    for (const anchor of result.anchors) {
+      assert.equal(anchor.href, 'https://github.com/login/device');
+      assert.equal(anchor.target, '_blank');
+      assert.equal(anchor.rel, 'noopener noreferrer');
+    }
+    assert.ok(!/href\s*=\s*["']?\s*javascript:/i.test(result.badHtml), 'javascript: 链接不得输出 href');
+    assert.ok(result.badHrefs.every(href => !/^\s*javascript:/i.test(href || '')), 'javascript: 链接不得保留 href');
+    assert.deepEqual(result.input, { type: 'checkbox', disabled: true, checked: true }, '任务列表复选框属性应保留');
+    assert.deepEqual(result.img, { loading: 'lazy', decoding: 'async' }, '图片 loading/decoding 属性应保留');
+    console.log('真实 Chromium + DOMPurify：外链 target/rel、恶意协议拦截、任务/图片属性通过');
+  });
 })().catch(error=>{console.error(error);process.exitCode=1;});

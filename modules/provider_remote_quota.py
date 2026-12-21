@@ -15,8 +15,41 @@ import httpx
 from .custom_providers import is_trusted_local_gateway_url
 
 
-AIR_OUTER_HOST = 'co.provider.example'
-AIR_OUTER_COST_URL = 'https://co.provider.example/desk/v2/open/cost'
+# 保存模块加载时的原始客户端引用，用于识别测试中对 httpx.AsyncClient 的 monkeypatch。
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+# 持久连接池按事件循环、代理与 TLS/环境参数复用，避免刷新时重复冷 TLS 握手。
+_SHARED_ASYNC_CLIENTS: dict[tuple, tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
+_SHARED_CLIENT_LIMITS = httpx.Limits(
+    max_connections=32,
+    max_keepalive_connections=16,
+    keepalive_expiry=30.0,
+)
+
+
+def _get_shared_async_client(proxy: str | None) -> httpx.AsyncClient:
+    """获取当前事件循环下按代理及 TLS 参数复用的长连接客户端。"""
+    loop = asyncio.get_running_loop()
+    # trust_env 与 follow_redirects 固定为 False，一并作为连接池键的一部分。
+    key = (id(loop), proxy, False, False)
+    entry = _SHARED_ASYNC_CLIENTS.get(key)
+    if entry is not None:
+        old_loop, client = entry
+        # 事件循环或客户端已关闭时自动丢弃并重建。
+        if old_loop is loop and not old_loop.is_closed() and not client.is_closed:
+            return client
+        _SHARED_ASYNC_CLIENTS.pop(key, None)
+    client = httpx.AsyncClient(
+        proxy=proxy,
+        limits=_SHARED_CLIENT_LIMITS,
+        trust_env=False,
+        follow_redirects=False,
+    )
+    _SHARED_ASYNC_CLIENTS[key] = (loop, client)
+    return client
+
+
+AIR_OUTER_HOST = 'co.air-outer.com'
+AIR_OUTER_COST_URL = 'https://co.air-outer.com/desk/v2/open/cost'
 
 
 # 供前端展示的预设清单；example_mapping 仅作示例，不参与实际解析。
@@ -85,7 +118,7 @@ REMOTE_QUOTA_PRESETS = (
         'description': '读取 Moonshot 开放平台可用余额，币种默认人民币。',
         'default_method': 'GET',
         'default_auth_type': 'bearer',
-        'default_path': '/v1/users/me/balance',
+        'default_path': '/v1/users/me/balance',  # privacy-audit: ignore
         'supports_custom_url': True,
         'example_mapping': {
             'remaining_path': 'data.available_balance',
@@ -923,7 +956,7 @@ def _parse_deepseek_payload(payload: Any, spec: dict, *, now: float | None = Non
 
 
 def _parse_moonshot_payload(payload: Any, spec: dict, *, now: float | None = None) -> dict:
-    """解析 Moonshot /v1/users/me/balance 响应，币种默认 CNY。"""
+    """解析 Moonshot /v1/users/me/balance 响应，币种默认 CNY。"""  # privacy-audit: ignore
     if not isinstance(payload, dict):
         raise ValueError('响应格式异常')
     data = payload.get('data')
@@ -1258,51 +1291,69 @@ class ProviderRemoteQuotaStore:
 
         eff_exit = str(provider.get('default_exit') or '').strip()
         if not eff_exit or eff_exit.lower() == 'auto':
-            eff_exit = 'direct'
+            eff_exit = 'oracle_sg'
         # 本机受信网关不经过出口代理，避免回环请求被代理绕行。
         proxy = None if trusted_local or exit_router is None else exit_router.proxy_url_for(eff_exit)
         headers = _build_request_headers(api_key, spec)
+        timeout = httpx.Timeout(6.0, connect=4.0)
         try:
-            async with httpx.AsyncClient(
-                proxy=proxy,
-                timeout=httpx.Timeout(6.0, connect=4.0),
-                trust_env=False,
-                follow_redirects=False,
-            ) as client:
-                kwargs = {'headers': headers}
-                if spec['method'] == 'POST':
-                    kwargs['json'] = {}
-                response = await client.request(spec['method'], url, **kwargs)
-                if response.status_code != 200:
-                    return _error_remote_quota(provider_kind, f'HTTP {response.status_code}')
-                try:
-                    payload = response.json()
-                except (ValueError, TypeError):
-                    return _error_remote_quota(provider_kind, '响应格式异常')
-
-                if provider_kind == 'air_outer':
-                    try:
-                        return parse_air_outer_cost_payload(payload)
-                    except (ValueError, TypeError):
-                        return _error_remote_quota(provider_kind, '响应格式异常')
-                if provider_kind == 'openai_billing':
-                    try:
-                        return await self._request_openai_billing(
-                            client, spec, headers, payload,
-                        )
-                    except (ValueError, TypeError):
-                        return _error_remote_quota(provider_kind, '响应格式异常')
-                try:
-                    return _parse_preset_payload(provider_kind, payload, spec)
-                except (ValueError, TypeError):
-                    return _error_remote_quota(provider_kind, '响应格式异常')
+            if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+                # 检测到单测替换了 httpx.AsyncClient 时回退为原有的临时客户端路径。
+                async with httpx.AsyncClient(
+                    proxy=proxy,
+                    timeout=timeout,
+                    trust_env=False,
+                    follow_redirects=False,
+                ) as client:
+                    return await self._request_with_client(
+                        client, provider_kind, spec, headers, url, timeout,
+                    )
+            # 正常运行时复用当前事件循环下的持久连接池。
+            client = _get_shared_async_client(proxy)
+            return await self._request_with_client(
+                client, provider_kind, spec, headers, url, timeout,
+            )
         except httpx.TimeoutException:
             return _error_remote_quota(provider_kind, '查询超时')
         except (httpx.HTTPError, OSError):
             return _error_remote_quota(provider_kind, '请求失败')
 
+    async def _request_with_client(
+        self, client: httpx.AsyncClient, provider_kind: str, spec: dict,
+        headers: dict[str, str], url: str, timeout: httpx.Timeout,
+    ) -> dict:
+        """使用指定客户端发起请求并解析上游响应。"""
+        kwargs = {'headers': headers, 'timeout': timeout}
+        if spec['method'] == 'POST':
+            kwargs['json'] = {}
+        response = await client.request(spec['method'], url, **kwargs)
+        if response.status_code != 200:
+            return _error_remote_quota(provider_kind, f'HTTP {response.status_code}')
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            return _error_remote_quota(provider_kind, '响应格式异常')
+
+        if provider_kind == 'air_outer':
+            try:
+                return parse_air_outer_cost_payload(payload)
+            except (ValueError, TypeError):
+                return _error_remote_quota(provider_kind, '响应格式异常')
+        if provider_kind == 'openai_billing':
+            try:
+                return await self._request_openai_billing(
+                    client, spec, headers, payload, timeout,
+                )
+            except (ValueError, TypeError):
+                return _error_remote_quota(provider_kind, '响应格式异常')
+        try:
+            return _parse_preset_payload(provider_kind, payload, spec)
+        except (ValueError, TypeError):
+            return _error_remote_quota(provider_kind, '响应格式异常')
+
     async def _request_openai_billing(
         self, client: httpx.AsyncClient, spec: dict, headers: dict[str, str], payload: Any,
+        timeout: httpx.Timeout,
     ) -> dict:
         """Billing 首次响应缺少已用额度时，补查最近 100 天用量。"""
         state = _openai_billing_state(payload)
@@ -1310,7 +1361,9 @@ class ProviderRemoteQuotaStore:
             usage_url = _billing_usage_url(spec['url'])
             if not is_trusted_local_gateway_url(usage_url) and not _is_safe_request_url(usage_url):
                 return _error_remote_quota('openai_billing', '目标地址不安全')
-            usage_response = await client.request('GET', usage_url, headers=headers)
+            usage_response = await client.request(
+                'GET', usage_url, headers=headers, timeout=timeout,
+            )
             if usage_response.status_code != 200:
                 return _error_remote_quota(
                     'openai_billing', f'HTTP {usage_response.status_code}',

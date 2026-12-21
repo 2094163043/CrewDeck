@@ -49,7 +49,10 @@ test('静态：两个源文件语法合法（vm 编译即 node --check 等价校
 function newBlock40() {
   const start = src40.indexOf('/* ==================== 概览抽屉扩展');
   assert.ok(start >= 0, '未找到 40 新增区块起始标记「概览抽屉扩展」');
-  return src40.slice(start);
+  // 扩展区块止于 stopDrawerSubagentTimer 之后的既有抽屉代码，避免把后续账号设置等存量 select 误算进本区块。
+  const tail = src40.slice(start);
+  const end = tail.search(/\n\s*function drawerRefreshEngine\b/);
+  return end > 0 ? tail.slice(0, end) : tail;
 }
 
 test('静态：80 全文件不含 backdrop-filter 与原生 <select> 控件', function () {

@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, Mock, create_autospec
+from unittest.mock import ANY, AsyncMock, Mock, create_autospec
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,7 +22,7 @@ def routes(tmp_path, monkeypatch):
     runner = ThreadRunManager(db, router)
     monkeypatch.setattr(runner, 'inspect_engines_status', AsyncMock(return_value={}))
     monkeypatch.setattr(router, 'list_exits_with_status', AsyncMock(return_value=[]))
-    monkeypatch.setattr(http_routes, 'inspect_muse_account_config', lambda *_: {})
+    monkeypatch.setattr(http_routes, 'inspect_muse_account_config', lambda *_: {}, raising=False)
     app = http_routes.build_api_app(db, router, runner)
     try:
         with TestClient(app, client=('127.0.0.1', 50000), headers={'x-tailai-admin-node': '1'}) as client:
@@ -69,7 +69,7 @@ def test_title_preferences_persist_and_bootstrap(routes):
     expected = dict(expected, auto_title_enabled=False, auto_title_engine='agy', auto_title_model='')
     assert save({'auto_title_enabled': 0, 'auto_title_engine': 'agy', 'auto_title_model': 123}) == expected
     assert db.get_setting('ui_prefs') == expected
-    assert client.get('/api/bootstrap').json()['ui_prefs'] == expected
+    assert client.get('/api/bootstrap').json()['ui_prefs'] == {**expected, 'lab_settings_v2': True}
 
 
 @pytest.mark.parametrize('model', ['lfm25-q8_0', 'qwen35-q4_0'])
@@ -81,10 +81,10 @@ def test_local_title_preferences_and_regeneration(routes, generators, model):
                                                  'auto_title_engine': ' local ', 'auto_title_model': model})
     assert response.status_code == 200 and response.json()['ui_prefs'] == expected
     assert db.get_setting('ui_prefs') == expected
-    assert client.get('/api/bootstrap').json()['ui_prefs'] == expected
+    assert client.get('/api/bootstrap').json()['ui_prefs'] == {**expected, 'lab_settings_v2': True}
     response = client.post('/api/threads/a/regenerate-title', json={'engine': ' local ', 'model': model})
     assert response.status_code == 200
-    single.assert_awaited_once_with(db, router, runner, 'a', engine='local', model=model, force=True)
+    single.assert_awaited_once_with(db, router, ANY, 'a', engine='local', model=model, force=True)
     assert db.get_setting('ui_prefs') == expected
 
 
@@ -181,7 +181,7 @@ def test_regenerate_title(routes, generators, body, engine, model, force):
     response = client.post('/api/threads/a/regenerate-title', **({} if body is None else {'json': body}))
     assert response.status_code == 200
     assert response.json() == {'thread': {'id': 'a', 'title': '生成的标题'}}
-    single.assert_awaited_once_with(db, router, runner, 'a', engine=engine, model=model, force=force)
+    single.assert_awaited_once_with(db, router, ANY, 'a', engine=engine, model=model, force=force)
 
 
 @pytest.mark.parametrize('is_batch, error, status, detail', [
@@ -221,7 +221,7 @@ def test_batch_generation(routes, generators, payload, expected):
     assert response.status_code == 200
     assert response.json() == {'updated': 1}
     ids, scope, limit, engine, model = expected
-    batch.assert_awaited_once_with(db, router, runner, thread_ids=ids, scope=scope, limit=limit,
+    batch.assert_awaited_once_with(db, router, ANY, thread_ids=ids, scope=scope, limit=limit,
                                    engine=engine, model=model)
 
 

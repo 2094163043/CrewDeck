@@ -73,7 +73,7 @@ assert.doesNotMatch(out,/📄|<svg|data-file-kind="dir"/);
 assert.doesNotMatch(out,/md-img-card/);
 
 // 5b. 无扩展名目录与常见无扩展名文件名：主引擎和降级引擎使用同一判定契约
-const directoryPath='/opt/crewdeck/backups/subagent-reap-20261210';
+const directoryPath='/data/apps/tail-ai-hub/backups/subagent-reap-20261210';
 for(const render of [html,api.fallbackMarkdown]){
   for(const target of [directoryPath,directoryPath+'/']){
     out=render(`[目录](file://${target})`);

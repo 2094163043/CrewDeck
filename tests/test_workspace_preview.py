@@ -20,9 +20,12 @@ def ws(tmp_path):
 
 def test_reject_traversal_and_denied_parts(ws):
     root, allowed = ws
-    for bad in ('../a.txt', '/etc/passwd', 'a/../../b', '.ssh/id_rsa', '.git/config'):
+    for bad in ('../a.txt', 'a/../../b', '.ssh/id_rsa', '.git/config'):
         with pytest.raises(ValueError):
             wp.resolve_preview_target(str(root), bad, allowed)
+    # 工作区外系统敏感根走全局只读黑名单，按越权拒绝。
+    with pytest.raises(PermissionError):
+        wp.resolve_preview_target(str(root), '/etc/passwd', allowed)
 
 
 def test_reject_symlink_escape(ws):

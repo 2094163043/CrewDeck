@@ -49,7 +49,7 @@ def hub(tmp_path, monkeypatch):
 
 def save(hub, *, pid='plan_b', protocol='openai', name='渠道账号', models=None, **kwargs):
     return cp.upsert_custom_provider(hub.db, name, kwargs.pop('base', 'https://example.test/v1'),
-        kwargs.pop('key', hub.key), protocol, kwargs.pop('exit_id', 'residential'),
+        kwargs.pop('key', hub.key), protocol, kwargs.pop('exit_id', 'home_att'),
         MODELS if models is None else models, provider_id=pid, **kwargs)
 
 
@@ -66,9 +66,9 @@ def test_complete_cli_catalog_and_explicit_switch(hub, engine, protocol):
     account = bind(hub, engine, provider, activate=True)
     row = gb.binding(hub.db, engine)
     ordered = [MODELS[1], MODELS[0], MODELS[2]]
-    assert row['models'] == ordered and row['default_exit'] == 'residential'
+    assert row['models'] == ordered and row['default_exit'] == 'home_att'
     status = gb.engine_status(hub.db, engine)
-    assert status['logged_in'] and status['default_exit'] == 'residential'
+    assert status['logged_in'] and status['default_exit'] == 'home_att'
     assert status['gateway_binding']['account_id'] == account
     assert [item['label'] for item in status['preset_models']] == ordered
     assert status['preset_models'][0]['tag'] == '默认'
@@ -99,12 +99,12 @@ def test_complete_cli_catalog_and_explicit_switch(hub, engine, protocol):
         assert [m['id'] for m in provider_cfg['models']] == ordered
     with pytest.raises(ValueError, match='支持的模型'):
         bind(hub, engine, provider, model='未知模型')
-    updated = save(hub, protocol=protocol, models=MODELS[1:], name='新渠道名称', exit_id='direct')
+    updated = save(hub, protocol=protocol, models=MODELS[1:], name='新渠道名称', exit_id='oracle_sg')
     gb.sync_accounts(hub.db, updated)
     assert ea.active(hub.db, engine) == account
     assert gb.binding(hub.db, engine)['models'] == MODELS[1:]
     assert gb.binding(hub.db, engine)['provider_name'] == '新渠道名称'
-    assert gb.engine_status(hub.db, engine)['default_exit'] == 'direct'
+    assert gb.engine_status(hub.db, engine)['default_exit'] == 'oracle_sg'
 
 
 @pytest.mark.parametrize('protocol', ['openai', 'responses', 'openai-responses'])
@@ -132,7 +132,7 @@ def test_official_sync_pool_and_delete_routes(hub, monkeypatch):
     headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
     client = TestClient(build_api_app(hub.db, hub.router, hub.runner), headers=headers, client=('127.0.0.1', 50001))
     url = '/api/providers/openai-official'
-    saved = client.post(url, json=dict(api_key=hub.key, default_exit='direct', daily_limit_usd=2, total_limit_usd=5))
+    saved = client.post(url, json=dict(api_key=hub.key, default_exit='oracle_sg', daily_limit_usd=2, total_limit_usd=5))
     assert saved.status_code == 200
     official = cp.official_provider(hub.db)
     assert (official['base_url'], official['protocol']) == (cp.OFFICIAL_BASE, 'openai')
@@ -146,13 +146,13 @@ def test_official_sync_pool_and_delete_routes(hub, monkeypatch):
     gb.configure_env(hub.db, 'codex', env, '')
     assert not {'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'CODEX_API_KEY'} & env.keys()
     pool_before = codex_server._pool_key('codex', hub.work, env)
-    updated = client.post(url, json=dict(default_exit='residential', total_limit_usd=6))
+    updated = client.post(url, json=dict(default_exit='home_att', total_limit_usd=6))
     assert updated.status_code == 200 and hub.key not in updated.text
     gb.configure_env(hub.db, 'codex', env, '')
     pool_after = codex_server._pool_key('codex', hub.work, env)
     assert pool_before != pool_after and hub.key not in repr(pool_after)
     row = gb.binding(hub.db, 'codex')
-    assert (row['base_url'], row['protocol'], row['default_exit']) == (cp.OFFICIAL_BASE, 'openai', 'residential')
+    assert (row['base_url'], row['protocol'], row['default_exit']) == (cp.OFFICIAL_BASE, 'openai', 'home_att')
     assert row['models'] == [MODELS[2], MODELS[1]]
     assert cp.official_provider(hub.db)['daily_limit_usd'] == 2
     bind(hub, 'pi', official, activate=True)
@@ -177,7 +177,7 @@ def test_custom_provider_routes_and_account_prefs(hub, monkeypatch):
     headers = {'X-Real-IP': '100.127.255.255', 'X-TailAI-Admin-Node': '1'}
     client = TestClient(build_api_app(hub.db, hub.router, hub.runner), headers=headers, client=('127.0.0.1', 50001))
     payload = dict(id=channel['id'], name=channel['name'], base_url=channel['base_url'],
-                   protocol='codex', models=MODELS[1:], default_exit='direct')
+                   protocol='codex', models=MODELS[1:], default_exit='oracle_sg')
     saved = client.post('/api/custom-providers', json=payload)
     assert saved.status_code == 200 and saved.json()['provider']['protocol'] == 'openai-responses'
     assert gb.binding(hub.db, 'codex')['models'] == MODELS[1:]
@@ -208,7 +208,7 @@ def test_custom_provider_routes_and_account_prefs(hub, monkeypatch):
 
 
 def test_main_turn_exit_billing_and_live_budget(hub, monkeypatch):
-    channel = save(hub, models=MODELS[:2], exit_id='direct', cost_multiplier=2, total_limit_usd=.001)
+    channel = save(hub, models=MODELS[:2], exit_id='oracle_sg', cost_multiplier=2, total_limit_usd=.001)
     account = bind(hub, 'codex', channel)
     seen = []
 
@@ -231,7 +231,7 @@ def test_main_turn_exit_billing_and_live_budget(hub, monkeypatch):
     first = asyncio.run(turn())
     blocked = asyncio.run(turn())
     assert seen == [MODELS[1]]
-    assert first['exit_id'] == blocked['exit_id'] == 'direct'
+    assert first['exit_id'] == blocked['exit_id'] == 'oracle_sg'
     assert first['status'] == blocked['status'] == 'error'
     assert '费用限额' in first['error_text'] and '费用限额' in blocked['error_text']
     assert blocked['input_tokens'] == 0
@@ -248,17 +248,17 @@ def test_main_turn_exit_billing_and_live_budget(hub, monkeypatch):
 
 
 def test_compact_local_exit_and_queue_account(hub, monkeypatch):
-    remote = save(hub, exit_id='direct')
+    remote = save(hub, exit_id='oracle_sg')
     account = bind(hub, 'codex', remote, activate=True)
     monkeypatch.setattr(cli, 'resolve_allowed_workspace', lambda *a: hub.work)
     execute = AsyncMock(return_value=(cli.StreamTurnAccumulator('codex'), 0, ''))
     monkeypatch.setattr(hub.runner, '_execute_cli_once', execute)
     thread = hub.db.create_thread(workspace_dir=str(hub.work), preferred_exit='auto')
     asyncio.run(hub.runner.native_compact(thread, 'codex', '测试会话'))
-    assert execute.await_args.kwargs['effective_exit'] == 'direct'
+    assert execute.await_args.kwargs['effective_exit'] == 'oracle_sg'
     local = save(hub, pid='local', base=gb.MAGPIE)
     bind(hub, 'codex', local, name='本机', activate=True)
-    assert gb.effective_exit(hub.db, 'codex', 'residential') == 'direct'
+    assert gb.effective_exit(hub.db, 'codex', 'home_att') == 'oracle_sg'
 
     async def queue():
         monkeypatch.setattr(hub.runner, 'is_running', lambda _: True)
@@ -297,7 +297,7 @@ def test_delegate_prompt_cost_controls_and_strict_mode():
 
 
 def test_subagent_account_cli_alias_prefs_and_billing(hub, monkeypatch, capsys):
-    channel = save(hub, cost_multiplier=2, exit_id='residential')
+    channel = save(hub, cost_multiplier=2, exit_id='home_att')
     account = bind(hub, 'codex', channel, activate=True, name='独立执行账号')
     bind(hub, 'pi', channel, activate=True)
     hub.db.set_setting('ui_prefs', dict(default_subagent='codex', default_subagent_account='独立执行账号',
@@ -326,7 +326,7 @@ def test_subagent_account_cli_alias_prefs_and_billing(hub, monkeypatch, capsys):
     result = asyncio.run(harness.run_harness_subagent(channel['id'], '测试任务', str(hub.work), 'plan',
                                                       MODELS[1], db=hub.db, exit_router=hub.router))
     assert result['ok'] and result['harness'] == 'codex' and result['executor'] == 'codex-cli'
-    assert result['harness_name'] == 'Codex（独立执行账号）' and result['exit_id'] == 'residential'
+    assert result['harness_name'] == 'Codex（独立执行账号）' and result['exit_id'] == 'home_att'
     row = hub.db.get_subagent_run(result['run_id'])
     assert row['stage_metrics']['billing_model'] == MODELS[1] and row['stage_metrics']['account_id'] == account
     priced = estimate_turn_cost_usd(channel['id'], MODELS[1], 10000, 0, 100, 2)
@@ -423,7 +423,7 @@ def test_wave2a_http_runner_and_dots_reject_standalone_channels(hub):
 
 
 def test_wave2a_bound_codex_continues_legacy_channel_thread(hub, monkeypatch):
-    channel = save(hub, exit_id='direct')
+    channel = save(hub, exit_id='oracle_sg')
     pid = channel['id']
     account = bind(hub, 'codex', channel, activate=True)
     tid = hub.db.create_thread(workspace_dir=str(hub.work), preferred_engine=pid)['id']

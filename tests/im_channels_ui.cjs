@@ -1,6 +1,6 @@
 'use strict';
 // IM 聊天通道：真实 headless Chromium、5 视口 / 双主题验收。
-// 仅在本文件内运行：node /opt/crewdeck/tests/im_channels_ui.cjs
+// 仅在本文件内运行：node /data/apps/tail-ai-hub/tests/im_channels_ui.cjs
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');

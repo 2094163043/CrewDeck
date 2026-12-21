@@ -17,7 +17,7 @@ const STATIC_DIR = path.join(ROOT, 'static');
 const CHROMIUM = process.env.CHROMIUM_BIN || '/tmp/chromium';
 const SHOT_DIR = (process.env.WB_INTL_SHOT_DIR || '/tmp/workbuddy-intl-verify').trim();
 const AUTH_URL = 'https://www.workbuddy.ai/login?client_id=wb_cli&state=xyz_123&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback';
-const WORKSPACE = '/opt/crewdeck/workspaces/default';
+const WORKSPACE = '/data/apps/tail-ai-hub/workspaces/default';
 
 const VIEWPORTS = [
   {label: '桌面', slug: 'desktop', width: 1440, height: 900, touch: false},
@@ -211,7 +211,7 @@ const WORKBUDDY_ENGINE = {
   logged_in: true,
   installed: true,
   login_cmd: 'workbuddy',
-  default_exit: 'direct',
+  default_exit: 'oracle_sg',
   default_model: 'gpt-5.6-luna',
   preset_models: [
     {id: 'gpt-5.6-luna', label: 'Luna'},
@@ -283,7 +283,7 @@ function fixtureServer() {
         workspaces: [{path: WORKSPACE, name: '默认工作区'}],
         engines: [clone(WORKBUDDY_ENGINE)],
         engine_accounts: {workbuddy: clone(WORKBUDDY_GROUP)},
-        exits: [{id: 'direct', name: '新加坡直出', short_name: '新加坡直出', mode: 'direct', active: true, ok: true}],
+        exits: [{id: 'oracle_sg', name: '新加坡直出', short_name: '新加坡直出', mode: 'direct', active: true, ok: true}],
         context_windows: {},
         turn_controls: 1,
         slash_capabilities: {},

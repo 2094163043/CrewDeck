@@ -79,6 +79,7 @@ from .config import (
     is_workbuddy_engine,
     is_trusted_admin_node_request,
     resolve_client_ip,
+    workbuddy_engine_site,
 )
 from .custom_providers import (
     BUDGET_INPUT_FIELDS,
@@ -104,10 +105,12 @@ from .db import HubDatabase, plan_event as _plan_event
 from .exit_proxy import LocalExitProxyRouter
 from .pc_bridge import DEFAULT_HANDOFF_ATTACHMENT_TEXT, PCBridgeManager
 from . import engine_accounts as ea
+from . import workbuddy_models
 from . import account_keys
 from . import account_model_sync as ams
 from . import gateway_bridge as gb
 from . import subagent_harness
+from . import merge_arbiter, workspace_merge
 from .subagent_activity import attach_subagent_lock_wait as _attach_subagent_lock_wait
 from .turn_control import close_cli_pools
 from .acp_runtime import is_pool_draining
@@ -122,7 +125,7 @@ from .swr import Snapshot
 from . import usage_core
 from . import account_failover as af
 from . import telemetry_core
-from .usage_core import QuotaInspector, _get_tailai_home, context_catalog, inspect_muse_local_auth
+from .usage_core import QuotaInspector, context_catalog
 from .quota_forecast import attach_quota_forecasts
 from .workbuddy_checkin import WorkBuddyCheckinManager, _resolve_engine
 from .engine_extensions import EngineExtensionRegistry
@@ -130,6 +133,13 @@ from . import general_settings_routes as gsr
 from .provider_remote_quota import REMOTE_QUOTA_PRESETS, describe_remote_quota, supports_remote_quota
 from . import thread_titles
 from .workspace_checkpoint import is_git_workspace
+# 项目级隔离与融合策略：解析、原子保存、删除与覆盖列表。
+from .workspace_merge_policy import (
+    delete_workspace_merge_policy,
+    list_workspace_merge_policies,
+    resolve_workspace_merge_policy,
+    save_workspace_merge_policy,
+)
 
 
 async def _terminate_subagents_for_runs(runs, *, reason='', grace_seconds=2.0) -> int:
@@ -344,12 +354,100 @@ _SUBAGENT_SLIM_KEYS = (
     'child_count',
     'activity_kind',
     'activity_text',
+    'merge_record',
     'created_at',
     'updated_at',
     'finished_at',
 )
 _SUBAGENT_TASK_MAX_CHARS = 240
 _SUBAGENT_METRICS_SCALAR_KEYS = ('cost_known', 'cost_usd', 'total_tokens', 'account_id', 'account_label')
+# 合并记录精简字段白名单：仅保留前端渲染与操作所需字段，绝不暴露本机快照绝对路径。
+_SUBAGENT_MERGE_SLIM_KEYS = (
+    'id',
+    'run_id',
+    'status',
+    'isolation_mode',
+    'policy',
+    'arbiter_model',
+    'arbiter_decision',
+    'arbiter_rationale',
+    'conflict_files',
+    'merged_files',
+    'high_risk_reasons',
+    'verify_passed',
+    'verify_summary',
+    'error_text',
+    'created_at',
+    'updated_at',
+    'reverted_at',
+)
+_SUBAGENT_MERGE_REVERTABLE_STATUSES = ('clean_merged', 'arbiter_merged', 'switched')
+_SUBAGENT_MERGE_SWITCHABLE_STATUSES = ('clean_merged', 'arbiter_merged', 'switched', 'conflict_pending')
+
+
+def _slim_merge_record(record: Any) -> Any:
+    """裁剪合并记录并计算前端可执行能力，剔除 pre_merge_snap_dir 等本机绝对快照路径。"""
+    if not isinstance(record, dict):
+        return record
+    slim: dict[str, Any] = {key: record.get(key) for key in _SUBAGENT_MERGE_SLIM_KEYS}
+    # 列表字段缺失时归一为空列表，便于前端稳定渲染。
+    for list_key in ('conflict_files', 'merged_files', 'high_risk_reasons'):
+        if not isinstance(slim.get(list_key), list):
+            slim[list_key] = []
+    status = str(record.get('status') or '')
+    # 是否可撤回/改选由隐藏快照目录是否存在决定，但目录路径本身不返回给前端。
+    slim['can_revert'] = bool(
+        status in _SUBAGENT_MERGE_REVERTABLE_STATUSES and str(record.get('pre_merge_snap_dir') or '').strip()
+    )
+    slim['can_switch'] = bool(
+        status in _SUBAGENT_MERGE_SWITCHABLE_STATUSES and str(record.get('theirs_snap_dir') or '').strip()
+    )
+    return _scrub_sensitive_fields(slim)
+
+
+def _attach_main_merge_records(db: Any, thread_id: str, messages: Any) -> None:
+    """批量查询线程合并记录并挂载到主对话助手消息的 merge_record 字段。
+
+    仅识别 run_id 为 main_{thread_id}_{msg_id} 的记录，单次批量查询避免 N+1，
+    且统一经 _slim_merge_record 脱敏，不暴露本机绝对快照路径。
+    """
+    if not isinstance(messages, list) or not messages:
+        return
+    lister = getattr(db, 'list_subagent_merge_records_for_thread', None)
+    if not callable(lister):
+        return
+    try:
+        records = lister(thread_id, limit=50)
+    except Exception:
+        return
+    if not isinstance(records, list) or not records:
+        return
+    prefix = f'main_{thread_id}_'
+    latest_by_msg: dict[str, dict] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        run_id = str(record.get('run_id') or '')
+        if not run_id.startswith(prefix):
+            continue
+        msg_key = run_id[len(prefix):]
+        if not msg_key or not msg_key.isdigit():
+            continue
+        # 记录按创建时间倒序返回，同一消息只保留最新一条。
+        if msg_key in latest_by_msg:
+            continue
+        latest_by_msg[msg_key] = _slim_merge_record(record)
+    if not latest_by_msg:
+        return
+    for message in messages:
+        if not isinstance(message, dict) or message.get('role') != 'assistant':
+            continue
+        msg_id = message.get('id')
+        if msg_id is None:
+            continue
+        record = latest_by_msg.get(str(msg_id))
+        if record is not None:
+            message['merge_record'] = record
 
 
 def _slim_subagent_run(run: Any, db=None) -> Any:
@@ -358,6 +456,8 @@ def _slim_subagent_run(run: Any, db=None) -> Any:
         return run
     run = _attach_subagent_lock_wait(run, db)
     slim: dict[str, Any] = {key: run[key] for key in _SUBAGENT_SLIM_KEYS if key in run}
+    if 'merge_record' in run:
+        slim['merge_record'] = _slim_merge_record(run.get('merge_record'))
     if 'task' in run:
         task = run['task']
         if isinstance(task, str) and len(task) > _SUBAGENT_TASK_MAX_CHARS:
@@ -809,23 +909,89 @@ def _permission_mode(value: Any) -> str:
     return mode if mode in ('auto', 'plan', 'delegate', 'managed_auto') else 'auto'
 
 
-def inspect_muse_account_config(db: HubDatabase, account: str | None = None) -> dict[str, Any]:
-    """检查指定 Muse 账号槽位的本地授权状态，仅返回脱敏布尔与文本元数据，严禁包含任何明文密钥。"""
-    try:
-        chosen = ea.choose(db, "muse", account or ea.active(db, "muse"))
-    except ValueError:
-        chosen = ea.DEFAULT
-    home = ea.home("muse", chosen, usage_core._get_tailai_home())
-    auth = usage_core.inspect_muse_local_auth(home)
-    return {
-        "has_auth": bool(auth.get("logged_in")),
-        "has_key": auth.get("auth_mode") == "api_key",
-        "logged_in": bool(auth.get("logged_in")),
-        "auth_mode": str(auth.get("auth_mode") or ""),
-        "account": chosen,
-        "account_email": str(auth.get("account") or ""),
-        "plan": str(auth.get("plan") or ""),
-    }
+# 跨端界面偏好中的布尔开关白名单：路由内清洗与模块级校验共用同一份清单。
+_UI_PREF_BOOL_KEYS = (
+    "show_unauth_engines",
+    "drawer_open",
+    "drawer_pinned",
+    "show_local_gateways",
+    "auto_switch_account",
+    "prefer_expiring_credits",
+    "auto_refresh_models_daily",
+    "task_popup_notify",
+    "browser_notify",
+    "lab_settings_v2",
+)
+
+
+# 分渠道最低可用积分水线合法渠道键：与 account_failover 常量保持一致。
+_UI_CREDIT_CHANNEL_KEYS = ('workbuddy_intl', 'workbuddy', 'qoder', 'other')
+
+
+def _sanitize_min_usable_credits_by_channel(raw: Any) -> dict[str, float | None]:
+    """清洗分渠道水线补丁：仅保留合法渠道键；None 表示删除该渠道覆盖恢复默认。"""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float | None] = {}
+    for key in _UI_CREDIT_CHANNEL_KEYS:
+        if key not in raw:
+            continue
+        raw_value = raw[key]
+        if raw_value is None:
+            out[key] = None
+            continue
+        if isinstance(raw_value, bool):
+            continue
+        num = None
+        if isinstance(raw_value, (int, float)):
+            num = float(raw_value)
+        elif isinstance(raw_value, str) and raw_value.strip():
+            try:
+                num = float(raw_value.strip())
+            except ValueError:
+                num = None
+        if num is not None and math.isfinite(num):
+            out[key] = af.normalize_min_usable_credits(num)
+    return out
+
+
+def _sanitize_ui_prefs(raw: Any, *, keep_empty_locks: bool = False) -> dict[str, Any]:
+    """模块级界面偏好清洗：校验布尔开关白名单，供路由与独立校验直接复用。"""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _UI_PREF_BOOL_KEYS:
+        # false 是有效显式值；null 表达删除覆盖并恢复缺省语义，不能被 bool(None) 吞掉。
+        if key in raw and raw[key] is None:
+            out[key] = None
+        elif isinstance(raw.get(key), bool):
+            out[key] = raw[key]
+    # 最低可用积分水线：null 表示重置默认；数字或数值字符串夹取到 0~1000，布尔与非法值忽略。
+    if 'min_usable_credits' in raw:
+        raw_value = raw['min_usable_credits']
+        if raw_value is None:
+            out['min_usable_credits'] = None
+        elif not isinstance(raw_value, bool):
+            num = None
+            if isinstance(raw_value, (int, float)):
+                num = float(raw_value)
+            elif isinstance(raw_value, str) and raw_value.strip():
+                try:
+                    num = float(raw_value.strip())
+                except ValueError:
+                    num = None
+            if num is not None and math.isfinite(num):
+                out['min_usable_credits'] = af.normalize_min_usable_credits(num)
+    # 分渠道最低可用积分水线：null 重置默认；dict 仅提取合法渠道键并保留 None 删除语义。
+    if 'min_usable_credits_by_channel' in raw:
+        raw_map = raw['min_usable_credits_by_channel']
+        if raw_map is None:
+            out['min_usable_credits_by_channel'] = None
+        elif isinstance(raw_map, dict):
+            cleaned_map = _sanitize_min_usable_credits_by_channel(raw_map)
+            if cleaned_map:
+                out['min_usable_credits_by_channel'] = cleaned_map
+    return out
 
 
 _WORKSPACE_GIT_TTL = 15.0
@@ -853,7 +1019,7 @@ def _read_git_marker(path: Path) -> str:
     # 只读小型普通文件；禁止跟随标记软链，也不因文件被替换成管道而阻塞请求。
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError('Git 标记不是普通文件')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
     with os.fdopen(fd, 'rb') as stream:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError('Git 标记不是普通文件')
@@ -918,6 +1084,413 @@ def _detect_workspace_git(raw_path: str) -> tuple[str, str, bool]:
         # 缺失、不可读或无效的标记不应影响侧栏加载。
         pass
     return ('', '', True) if managed else _NO_WORKSPACE_GIT
+
+
+def _cycle_to_float(value: Any) -> float | None:
+    """容错读取周期计算中的有限浮点数。"""
+    if value is None or value == '' or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _cycle_parse_timestamp(value: Any) -> float | None:
+    """解析秒/毫秒时间戳或 ISO 时间串，无时区按 UTC 解释。"""
+    if value is None or value == '' or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except (TypeError, ValueError):
+            candidate = text.replace('Z', '+00:00').replace('z', '+00:00')
+            try:
+                parsed = datetime.fromisoformat(candidate)
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            num = parsed.timestamp()
+    if not math.isfinite(num):
+        return None
+    if abs(num) >= 1e11:
+        num /= 1000.0
+    if num <= 0:
+        return None
+    return num
+
+
+def _cycle_window_reset_ts(win: dict[str, Any]) -> float | None:
+    """读取额度窗口的重置时间，reset_at 优先于 reset_at_iso。"""
+    for key in ('reset_at', 'reset_at_iso'):
+        ts = _cycle_parse_timestamp(win.get(key))
+        if ts is not None:
+            return ts
+    return None
+
+
+def _cycle_parse_window_duration(value: Any) -> float | None:
+    """从显式秒数或 5h/24h/7d/中文窗口描述中识别窗口时长（秒）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = _cycle_to_float(value)
+        return num if num is not None and num > 0 else None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    compact = text.replace(' ', '')
+    if compact in ('weekly', 'week', '7d', '7天', 'seven_day', '7天周限额'):
+        return 604800.0
+    if compact in ('daily', 'day', '24h', '1d', 'daily_limit'):
+        return 86400.0
+    if compact in ('five_hour', '5h'):
+        return 18000.0
+    match = re.search(r'(\d+(?:\.\d+)?)\s*(?:天|days?|d)', text)
+    if match:
+        return float(match.group(1)) * 86400.0
+    match = re.search(r'(\d+(?:\.\d+)?)\s*(?:小时|hours?|hrs?|h)', text)
+    if match:
+        return float(match.group(1)) * 3600.0
+    match = re.search(r'(\d+(?:\.\d+)?)\s*(?:分钟|minutes?|mins?|m(?![a-z]))', text)
+    if match:
+        return float(match.group(1)) * 60.0
+    if '周' in text or 'weekly' in text or 'week' in text:
+        return 604800.0
+    if '日' in text or 'daily' in text:
+        return 86400.0
+    if '月' in text or 'month' in text:
+        return 30.0 * 86400.0
+    return None
+
+
+def _cycle_window_duration_sec(win: dict[str, Any]) -> float | None:
+    """提取额度窗口自身声明的周期时长。"""
+    if not isinstance(win, dict):
+        return None
+    for key in ('window_sec', 'window_seconds', 'limit_window_seconds', 'windowSeconds'):
+        num = _cycle_to_float(win.get(key))
+        if num is not None and num > 0:
+            return num
+    for key in ('window_hours', 'windowHours'):
+        num = _cycle_to_float(win.get(key))
+        if num is not None and num > 0:
+            return num * 3600.0
+    for key in ('windowDurationMins', 'window_duration_mins', 'window_minutes'):
+        num = _cycle_to_float(win.get(key))
+        if num is not None and num > 0:
+            return num * 60.0
+    for key in ('window', 'window_kind', 'kind', 'window_type'):
+        duration = _cycle_parse_window_duration(win.get(key))
+        if duration is not None and duration > 0:
+            return duration
+    for key in ('label', 'name', 'title'):
+        duration = _cycle_parse_window_duration(win.get(key))
+        if duration is not None and duration > 0:
+            return duration
+    return None
+
+
+def _cycle_window_label(window_sec: float, *, cooldown: bool) -> str:
+    """生成周期窗口中文标签，如 5h 周期 / 7天周期 / 24h 限流周期。"""
+    try:
+        secs = float(window_sec)
+    except (TypeError, ValueError):
+        secs = 0.0
+    if secs == 86400:
+        core = '24h'
+    elif secs == 18000:
+        core = '5h'
+    elif secs == 604800:
+        core = '7天'
+    elif secs >= 86400 and secs % 86400 == 0:
+        core = f'{int(secs // 86400)}天'
+    elif secs >= 3600 and secs % 3600 == 0:
+        core = f'{int(secs // 3600)}h'
+    elif secs >= 60 and secs % 60 == 0:
+        core = f'{int(secs // 60)}m'
+    else:
+        core = f'{int(secs)}s'
+    if cooldown:
+        return f'{core}限流周期' if core.endswith('天') else f'{core} 限流周期'
+    return f'{core}周期' if core.endswith('天') else f'{core} 周期'
+
+
+def _cycle_match_window_sec(windows: Any, reset_until: float, tolerance: float = 1800.0) -> float | None:
+    """在额度窗口列表中匹配 reset_at 最接近冷却 until 的窗口时长。"""
+    best: tuple[tuple[float, int, float], float] | None = None
+    if not isinstance(windows, (list, tuple)):
+        return None
+    for win in windows:
+        if not isinstance(win, dict):
+            continue
+        reset_ts = _cycle_window_reset_ts(win)
+        if reset_ts is None:
+            continue
+        diff = abs(reset_ts - reset_until)
+        if diff > tolerance:
+            continue
+        duration = _cycle_window_duration_sec(win)
+        if duration is None or duration <= 0:
+            continue
+        score = (diff, 0 if win.get('is_primary') else 1, duration)
+        if best is None or score < best[0]:
+            best = (score, duration)
+    return best[1] if best is not None else None
+
+
+def _cooldown_bucket(cd: Any) -> str:
+    """读取冷却条目的分桶名，缺省或空白视为全账号 all 桶。"""
+    if not isinstance(cd, dict):
+        return 'all'
+    return str(cd.get('bucket') or 'all').strip() or 'all'
+
+
+def _cooldown_scope(cd: Any) -> str:
+    """读取冷却条目作用域：优先 scope 字段，历史条目按是否 all 桶兜底。"""
+    if isinstance(cd, dict):
+        scope = str(cd.get('scope') or '').strip().lower()
+        if scope in ('account', 'model', 'credits'):
+            return scope
+    return 'account' if _cooldown_bucket(cd) == 'all' else 'model'
+
+
+def _workbuddy_non_paid_model_matcher(
+    db: Any,
+    engine: str,
+    account_id: str,
+    target: dict[str, Any],
+):
+    """生成 WorkBuddy 周期统计专用的非付费积分模型过滤器，剔除扣积分付费模型。"""
+    engine_s = str(engine or '').strip()
+    if engine_s not in ('workbuddy', 'workbuddy_intl'):
+        return None
+    aid = str(account_id or '').strip()
+    site_s = str((target or {}).get('site') or '').strip()
+    verdict_cache: dict[str, bool] = {}
+
+    def _matches(model_name: str) -> bool:
+        raw = str(model_name or '').strip()
+        key = raw.lower()
+        cached = verdict_cache.get(key)
+        if cached is not None:
+            return cached
+        allowed = not af.is_workbuddy_paid_model(
+            db, engine_s, aid, raw, site=site_s,
+        )
+        verdict_cache[key] = allowed
+        return allowed
+
+    return _matches
+
+
+def _build_cooldown_cycle_spec(
+    engine: str,
+    target: Any,
+    cd: Any,
+    until: float,
+    *,
+    db: Any = None,
+    account_id: str = '',
+) -> dict[str, Any]:
+    """按单条活跃冷却构造周期窗口 spec；WorkBuddy 周期统计统一剔除付费积分模型。"""
+    engine_s = str(engine or '')
+    target_d = target if isinstance(target, dict) else {}
+    if engine_s in ('workbuddy', 'workbuddy_intl'):
+        window_sec = 86400.0
+    else:
+        matched = _cycle_match_window_sec(target_d.get('windows'), until, 1800.0)
+        window_sec = matched if matched is not None and matched > 0 else 18000.0
+    window_sec_out: int | float = int(window_sec) if float(window_sec).is_integer() else window_sec
+    bucket = _cooldown_bucket(cd)
+    cd_model = str((cd or {}).get('model') or '').strip() if isinstance(cd, dict) else ''
+    cd_scope = _cooldown_scope(cd)
+    wb_non_paid = _workbuddy_non_paid_model_matcher(db, engine_s, account_id, target_d)
+    spec: dict[str, Any] = {
+        'mode': 'exact',
+        'source': 'cooldown',
+        'since_ts': float(until) - float(window_sec),
+        'until_ts': float(until),
+        'window_sec': window_sec_out,
+        'window_hours': round(float(window_sec) / 3600.0, 6),
+        'window_label': _cycle_window_label(window_sec, cooldown=True),
+    }
+    if cd_scope != 'account':
+        # 单模型/模型组 429：优先按条目 scope 判定，兼容 bucket=all 但仅限单模型的场景。
+        spec['scope'] = 'model'
+        spec['model'] = cd_model or bucket
+        spec['bucket'] = bucket
+        account_wide_bucket = str(
+            af.get_engine_cooldown_policy(engine_s).get('account_wide_bucket') or 'all'
+        ).replace(':', '_') or 'all'
+        if bucket != account_wide_bucket:
+            base_matcher = (
+                lambda m, eng=engine_s, b=bucket, cm=cd_model:
+                af.model_bucket(eng, str(m or '')) == b
+                or (bool(cm) and str(m or '').strip().lower() == cm.lower())
+            )
+        elif cd_model:
+            # all 桶但 scope=model（如 Claude haiku / AGY 未分组模型）：只精确匹配该模型。
+            base_matcher = (
+                lambda m, cm=cd_model:
+                str(m or '').strip().lower() == cm.lower()
+            )
+        else:
+            base_matcher = (
+                lambda m, eng=engine_s, b=bucket:
+                af.model_bucket(eng, str(m or '')) == b
+            )
+        if wb_non_paid is not None:
+            spec['model_matcher'] = (
+                lambda m, bm=base_matcher, np=wb_non_paid:
+                bool(bm(m) and np(m))
+            )
+        else:
+            spec['model_matcher'] = base_matcher
+    else:
+        # 全账号冷却：非 WorkBuddy 聚合全部模型；WorkBuddy 剔除扣积分付费模型，仅统计限免模型。
+        spec['scope'] = 'account'
+        spec['model'] = ''
+        spec['bucket'] = 'all'
+        if wb_non_paid is not None:
+            spec['model_matcher'] = wb_non_paid
+    return spec
+
+
+def _resolve_account_cycle_spec(
+    engine: str,
+    target: Any,
+    cooldowns: Any,
+    expired_cooldown_until: Any,
+    now: Any,
+    *,
+    db: Any = None,
+    account_id: str = '',
+) -> dict[str, Any] | None:
+    """按三档自适应判定账号 429 限流周期窗口：精确冷却/配额窗、滚动 24h 预估、无周期。"""
+    now_f = _cycle_to_float(now)
+    if now_f is None:
+        now_f = time.time()
+    engine_s = str(engine or '')
+    target_d = target if isinstance(target, dict) else {}
+    wb_non_paid = _workbuddy_non_paid_model_matcher(db, engine_s, account_id, target_d)
+    active: list[tuple[dict[str, Any], float]] = []
+    expired_until: float | None = None
+    if isinstance(cooldowns, (list, tuple)):
+        for cd in cooldowns:
+            if not isinstance(cd, dict):
+                continue
+            # WorkBuddy 积分耗尽条目（scope=credits）并非 429 限流冷却，不参与 429 周期窗口或起算下界。
+            if (_cooldown_scope(cd) == 'credits'
+                    or af.is_workbuddy_credits_exhausted_entry(
+                        db, engine_s, cd, account_id=account_id)):
+                continue
+            until = _cycle_to_float(cd.get('until'))
+            if until is None:
+                continue
+            if until > now_f:
+                active.append((cd, until))
+            elif (str(cd.get('kind') or '') != 'rate_limit'
+                  and until > now_f - 86400.0
+                  and (expired_until is None or until > expired_until)):
+                expired_until = until
+    arg_expired = _cycle_to_float(expired_cooldown_until)
+    if arg_expired is not None and now_f - 86400.0 < arg_expired < now_f:
+        if expired_until is None or arg_expired > expired_until:
+            expired_until = arg_expired
+
+    # 档位 A(a)：存在活跃冷却，优先 429/额度耗尽桶；整号冷却优先于单模型冷却。
+    if active:
+        preferred = [
+            (cd, until) for cd, until in active
+            if cd.get('is_429') is not False or str(cd.get('kind') or '') == 'exhausted'
+        ]
+        pool = preferred or active
+        _chosen_cd, until = max(pool, key=lambda item: (
+            1 if _cooldown_scope(item[0]) == 'account' else 0,
+            item[1],
+            1 if item[0].get('is_429') is True else 0,
+            1 if str(item[0].get('kind') or '') == 'exhausted' else 0,
+        ))
+        return _build_cooldown_cycle_spec(
+            engine_s, target_d, _chosen_cd, until, db=db, account_id=account_id,
+        )
+
+    # 档位 A(b)：无活跃冷却，但配额卡含有效未来重置时间且可识别窗口时长，优先最短主周期窗。
+    windows = target_d.get('windows')
+    candidates: list[tuple[float, int, float, dict[str, Any]]] = []
+    if isinstance(windows, (list, tuple)):
+        for win in windows:
+            if not isinstance(win, dict):
+                continue
+            reset_ts = _cycle_window_reset_ts(win)
+            if reset_ts is None or reset_ts <= now_f:
+                continue
+            duration = _cycle_window_duration_sec(win)
+            if duration is None or duration <= 0:
+                continue
+            candidates.append((
+                float(duration),
+                0 if win.get('is_primary') else 1,
+                reset_ts,
+                win,
+            ))
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        duration, _primary_rank, reset_ts, _win = candidates[0]
+        window_sec_out = int(duration) if float(duration).is_integer() else duration
+        win_spec: dict[str, Any] = {
+            'mode': 'exact',
+            'source': 'quota_window',
+            'since_ts': float(reset_ts) - float(duration),
+            'until_ts': float(reset_ts),
+            'window_sec': window_sec_out,
+            'window_hours': round(float(duration) / 3600.0, 6),
+            'window_label': _cycle_window_label(duration, cooldown=False),
+            'scope': 'account',
+            'model': '',
+            'bucket': 'all',
+        }
+        if wb_non_paid is not None:
+            win_spec['model_matcher'] = wb_non_paid
+        return win_spec
+
+    # 档位 B：WorkBuddy 国际站未显式登出且无精确周期，按近 24h 滚动窗口预估（仅统计限免模型，剔除付费积分模型）。
+    # 兼容双引擎名：国际站账号可能以 engine=workbuddy + site=International 出现。
+    site_s = str(target_d.get('site') or '').strip().lower()
+    is_workbuddy_intl = bool(
+        engine_s == 'workbuddy_intl'
+        or (engine_s == 'workbuddy' and site_s in ('international', 'intl'))
+    )
+    if is_workbuddy_intl and target_d.get('logged_in') is not False:
+        since_ts = now_f - 86400.0
+        if expired_until is not None and since_ts < expired_until < now_f:
+            since_ts = expired_until
+        est_spec: dict[str, Any] = {
+            'mode': 'estimated',
+            'source': 'rolling_24h',
+            'since_ts': since_ts,
+            'until_ts': None,
+            'window_sec': 86400,
+            'window_hours': 24.0,
+            'window_label': '近 24h（预估周期）',
+            'scope': 'account',
+            'model': '',
+            'bucket': 'all',
+        }
+        if wb_non_paid is not None:
+            est_spec['model_matcher'] = wb_non_paid
+        return est_spec
+
+    # 档位 C：自定义 API、未登录或无窗口无冷却账号不提供周期用量。
+    return None
 
 
 def build_api_app(
@@ -1370,8 +1943,8 @@ def build_api_app(
                 removed_snapshot = True
         if removed_snapshot:
             _save_persisted_quota_snapshots()
-        for name in ([engine] if engine else quota_cache_versions):
-            quota_cache_versions[name] += 1
+        for name in ([engine] if engine else list(quota_cache_versions)):
+            quota_cache_versions[name] = quota_cache_versions.get(name, 0) + 1
 
     def account_quota_key(engine, group):
         return (engine, tuple((str(it["id"]), str(it.get("name"))) for it in group["items"]),
@@ -1379,37 +1952,11 @@ def build_api_app(
 
     async def fetch_account_quotas(key, *, force=False, live_agy=False):
         nonlocal multi_account_write_seq
-        version = quota_cache_versions[key[0]]
+        version = quota_cache_versions.setdefault(key[0], 0)
         before = multi_account_quotas_cache.get(key)
         # 本轮写入优先级：live_agy 最高，其次强刷，普通刷新最低。
         rank = 2 if live_agy else (1 if force else 0)
-        if key[0] == 'muse' and not quota_inspector._engine_installed('muse'):
-            # Muse 可能保留有效授权文件但 CLI 暂未安装；配额核心的安装态守卫会直接跳过，
-            # 账号路由在此复用统一单账号探测入口，避免把已登录账号误报为“本机未安装”。
-            group = ea.accounts(db, 'muse')
-            cards: list[dict[str, Any]] = []
-            for item in group.get('items') or []:
-                acct_id = str(item.get('id') or '')
-                result = await quota_inspector.inspect_engine_account(
-                    'muse', account=acct_id, force=force,
-                )
-                card = dict(result.get('card') or {}) if isinstance(result, dict) else {}
-                if not card:
-                    card = {
-                        'engine': 'muse', 'logged_in': False, 'windows': [],
-                        'error': str((result or {}).get('error') or 'Muse 配额探测失败'),
-                    }
-                card.update({
-                    'account_id': acct_id,
-                    'account_label': str(item.get('name') or acct_id),
-                    'is_active': acct_id == str(group.get('active') or ''),
-                    'gateway_binding': gb.bindings(db).get('muse', {}).get(acct_id),
-                })
-                cards.append(card)
-            enriched, _ = await asyncio.to_thread(attach_quota_forecasts, db, cards)
-            cards = [dict(card) for card in enriched if isinstance(card, dict)]
-        else:
-            cards = await quota_inspector.inspect_engine_accounts(key[0], force=force, live_agy=live_agy)
+        cards = await quota_inspector.inspect_engine_accounts(key[0], force=force, live_agy=live_agy)
         latest = multi_account_quotas_cache.get(key)
         latest_rank = multi_account_quotas_rank.get(key, (0, 0))
         # 较早的请求完成时，按优先级决定是否沿用期间已经提交的新结果。
@@ -1421,7 +1968,7 @@ def build_api_app(
                 # 强刷期间已写入更高优先级的 live_agy 结果，不做降级覆盖。
                 return latest[1]
             # 强刷期间只结束了普通后台刷新时，保留并写回自己的强刷结果。
-        if version == quota_cache_versions[key[0]]:
+        if version == quota_cache_versions.get(key[0], 0):
             multi_account_write_seq += 1
             multi_account_quotas_cache[key] = (time.monotonic(), cards)
             multi_account_quotas_rank[key] = (rank, multi_account_write_seq)
@@ -1662,8 +2209,8 @@ def build_api_app(
         return bg_task
 
     def _schedule_bg_quota_scope_refresh(scope: str):
-        """将主配额卡或渠道远端额度强刷放入后台单飞，并广播完成事件。"""
-        if control.draining or scope not in ('quotas', 'providers'):
+        """将主配额卡、渠道远端额度或网关状态强刷放入后台单飞，并广播完成事件。"""
+        if control.draining or scope not in ('quotas', 'providers', 'gateways'):
             return None
         existing = usage_quota_bg_tasks.get(scope)
         if existing is not None and not existing.done():
@@ -1673,8 +2220,17 @@ def build_api_app(
             try:
                 if scope == 'quotas':
                     await quota_inspector.get_all_quotas(force=True)
-                else:
+                elif scope == 'providers':
                     await quota_inspector.fetch_custom_provider_remote_quotas(force=True)
+                else:
+                    # 网关强刷在后台等待完整探测并写回共享快照，不阻塞主请求。
+                    await usage_gateways.get(
+                        lambda: None,
+                        lambda: gb.usage_gateways_snapshot(db, force=True),
+                        True,
+                        warm_after=None,
+                        auto_refresh=False,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -2229,7 +2785,8 @@ def build_api_app(
             'default_subagent_effort', 'default_subagent_account', 'default_subagent_timeout',
             'subagent_step_timeout', 'subagent_verify_rounds',
             'agy_native_orchestrator', 'delegate_review_rounds', 'delegate_max_parallel', 'subagent_lock_wait_sec',
-            'subagent_account_max_concurrency',
+            'subagent_account_max_concurrency', 'subagent_account_concurrency_floor',
+            'subagent_isolation_mode', 'subagent_conflict_policy',
             'advisor_enabled', 'advisor_harness', 'advisor_gate_limit', 'advisor_breaker_pct') if key in body})
         options = {key: value for key, value in options.items() if value is not None}
         # 子代理账号锁定是可选的显式布尔值：缺省 None 交给运行链路按锁定表自动判断。
@@ -2393,9 +2950,30 @@ def build_api_app(
                 else clamp_lock_wait_sec(raw['subagent_lock_wait_sec']))
         if 'subagent_account_max_concurrency' in raw:
             from .account_concurrency import clamp_account_max_concurrency
-            out['subagent_account_max_concurrency'] = (
-                None if raw['subagent_account_max_concurrency'] is None
-                else clamp_account_max_concurrency(raw['subagent_account_max_concurrency']))
+            raw_concurrency = raw['subagent_account_max_concurrency']
+            if raw_concurrency is None:
+                out['subagent_account_max_concurrency'] = None
+            elif isinstance(raw_concurrency, str) and (
+                    not raw_concurrency.strip() or raw_concurrency.strip().lower() == 'auto'):
+                # 空串或 auto（忽略大小写）统一归一为 None，表示自动耦合。
+                out['subagent_account_max_concurrency'] = None
+            else:
+                out['subagent_account_max_concurrency'] = clamp_account_max_concurrency(raw_concurrency)
+        if 'subagent_account_concurrency_floor' in raw:
+            from .account_concurrency import clamp_account_concurrency_floor
+            raw_floor = raw['subagent_account_concurrency_floor']
+            if raw_floor is None or (isinstance(raw_floor, str) and not raw_floor.strip()):
+                # 空值或空串归一为 None，表示回落默认保底 4 路。
+                out['subagent_account_concurrency_floor'] = None
+            else:
+                out['subagent_account_concurrency_floor'] = clamp_account_concurrency_floor(raw_floor)
+        # 并行隔离模式与冲突裁决策略：非法或空值按 merge_arbiter 默认值回退。
+        if 'subagent_isolation_mode' in raw:
+            out['subagent_isolation_mode'] = merge_arbiter.normalize_isolation_mode(
+                raw['subagent_isolation_mode'])
+        if 'subagent_conflict_policy' in raw:
+            out['subagent_conflict_policy'] = merge_arbiter.normalize_conflict_policy(
+                raw['subagent_conflict_policy'])
         # 稀缺顾问位（Advisor）偏好：仅当请求显式携带时参与清洗合并，
         # 缺省即默认语义（advisor_enabled=False、advisor_harness=''、
         # advisor_gate_limit=3、advisor_breaker_pct=30），
@@ -2421,10 +2999,24 @@ def build_api_app(
         for advisor_key in ('advisor_gate_limit', 'advisor_breaker_pct'):
             if advisor_key in raw:
                 out[advisor_key] = subagent_harness.clamp_advisor_runtime_value(advisor_key, raw[advisor_key])
+        # 通用自动压缩百分比：合法时落库，未显式传入旧字段时同步换算 AGY 压缩档位。
+        if 'auto_compact_threshold_pct' in raw:
+            parsed_pct = usage_core.parse_auto_compact_threshold_pct(raw['auto_compact_threshold_pct'])
+            if parsed_pct is not None:
+                out['auto_compact_threshold_pct'] = parsed_pct
+                if 'agy_auto_compact_tokens' not in raw:
+                    if parsed_pct == 0:
+                        out['agy_auto_compact_tokens'] = usage_core.AGY_DEFAULT_AUTO_COMPACT_TOKENS
+                    else:
+                        out['agy_auto_compact_tokens'] = usage_core._clamp_agy_auto_compact_tokens(
+                            usage_core.AGY_THEORETICAL_MAX_TOKENS * parsed_pct / 100.0)
         if 'agy_auto_compact_tokens' in raw:
             parsed = usage_core.parse_agy_auto_compact_tokens(raw['agy_auto_compact_tokens'])
             if parsed is not None:
                 out['agy_auto_compact_tokens'] = parsed
+                if 'auto_compact_threshold_pct' not in raw:
+                    # 旧接口只传 token 档位时显式关闭百分比，避免历史百分比遮蔽新档位。
+                    out['auto_compact_threshold_pct'] = usage_core.AUTO_COMPACT_DEFAULT_PCT
         if 'low_balance_thresholds' in raw:
             thresholds = _sanitize_low_balance_thresholds(raw['low_balance_thresholds'])
             if thresholds is not None:
@@ -2440,14 +3032,37 @@ def build_api_app(
                 out[key] = _sanitize_lock_map(raw[key], keep_empty=keep_empty_locks)
         if 'last_permission_mode' in out:
             out['last_permission_mode'] = _permission_mode(out['last_permission_mode'])
-        for key in ("show_unauth_engines", "drawer_open", "drawer_pinned", "show_local_gateways",
-                    "auto_switch_account", "prefer_expiring_credits", "auto_refresh_models_daily",
-                    "task_popup_notify", "browser_notify"):
+        for key in _UI_PREF_BOOL_KEYS:
             # false 是有效显式值；null 表达删除覆盖并恢复缺省语义，不能被 bool(None) 吞掉。
             if key in raw and raw[key] is None:
                 out[key] = None
             elif isinstance(raw.get(key), bool):
                 out[key] = raw[key]
+        # 最低可用积分水线：null 表示重置默认；数字或数值字符串夹取到 0~1000，布尔与非法值忽略。
+        if 'min_usable_credits' in raw:
+            raw_value = raw['min_usable_credits']
+            if raw_value is None:
+                out['min_usable_credits'] = None
+            elif not isinstance(raw_value, bool):
+                num = None
+                if isinstance(raw_value, (int, float)):
+                    num = float(raw_value)
+                elif isinstance(raw_value, str) and raw_value.strip():
+                    try:
+                        num = float(raw_value.strip())
+                    except ValueError:
+                        num = None
+                if num is not None and math.isfinite(num):
+                    out['min_usable_credits'] = af.normalize_min_usable_credits(num)
+        # 分渠道最低可用积分水线：null 重置默认；dict 仅提取合法渠道键并保留 None 删除语义。
+        if 'min_usable_credits_by_channel' in raw:
+            raw_map = raw['min_usable_credits_by_channel']
+            if raw_map is None:
+                out['min_usable_credits_by_channel'] = None
+            elif isinstance(raw_map, dict):
+                cleaned_map = _sanitize_min_usable_credits_by_channel(raw_map)
+                if cleaned_map:
+                    out['min_usable_credits_by_channel'] = cleaned_map
         if "hide_thinking" in raw:
             out["hide_thinking"] = bool(raw["hide_thinking"])
         thinking_display = raw.get('thinking_display')
@@ -2868,6 +3483,8 @@ def build_api_app(
                     marked_read = True
                 history = (db.message_page(owner, before, slim=slim) if page == 1
                            else dict(messages=db.list_messages(owner, slim=slim)))
+                # 批量挂载主对话并发融合记录，确保刷新页面后仍可展示融合卡片与操作入口。
+                _attach_main_merge_records(db, owner, history.get('messages'))
                 return current_thread, history, marked_read
 
             thread, history, marked_read = await asyncio.to_thread(load_cloud_history)
@@ -3001,6 +3618,10 @@ def build_api_app(
                 unlocked=True, admin_node_bypass=is_admin_tunnel,
                 local_bypass=_local_direct_bypass(request),
             )
+            discovered_auth_map = runner.get_discovered_auth_map()
+            ui_prefs = _sanitize_ui_prefs(db.get_setting("ui_prefs") or {})
+            if "lab_settings_v2" not in ui_prefs:
+                ui_prefs["lab_settings_v2"] = True
 
             return {
             "engine_ui_meta": get_engine_ui_meta(),
@@ -3010,8 +3631,10 @@ def build_api_app(
             "turn_controls": 1,
             "slash_capabilities": {"compact": True, "diff": True, "native": True, "discovery": True},
             "engines": engines,
-            "discovered_engines": cd.get_enabled_discovered_engines(db),
-            "installed_discovered_clis": cd.get_installed_discovered_clis(db),
+            "discovered_engines": cd.get_enabled_discovered_engines(
+                db, auth_map=discovered_auth_map),
+            "installed_discovered_clis": cd.get_installed_discovered_clis(
+                db, auth_map=discovered_auth_map),
             "builtin_agent": cd.get_builtin_agent_status(db),
             "engine_accounts": ea.all_accounts(db),
             "gateway_bindings": gb.bindings(db),
@@ -3020,7 +3643,6 @@ def build_api_app(
             "custom_providers": list_custom_providers(db, include_secret=False),
             "glm_config": dict(get_glm_config(db), account=ea.active(db, "glm")),
             "kimi_config": dict(get_kimi_config(db), account=ea.active(db, "kimi")),
-            "muse_config": inspect_muse_account_config(db, ea.active(db, "muse")),
             "dots_enabled": True,
             "dots_summary": (
                 cur_dots.public_summary()
@@ -3042,7 +3664,7 @@ def build_api_app(
             "peer": peer_info,
             "has_passcode": bool(auth_status["has_password"]),
             "auth": auth_status,
-            "ui_prefs": _sanitize_ui_prefs(db.get_setting("ui_prefs") or {}),
+            "ui_prefs": ui_prefs,
             "remote_quota_presets": list(REMOTE_QUOTA_PRESETS),
             "provider_presets": list(PROVIDER_PRESETS),
             "local_title_models": thread_titles.list_local_title_models(db),
@@ -3062,6 +3684,13 @@ def build_api_app(
             # 子代理运行参数出厂默认值与范围，前端「恢复默认」和缺省展示都以此为准。
             "subagent_runtime_defaults": dict(subagent_harness.SUBAGENT_RUNTIME_DEFAULTS),
             "subagent_runtime_limits": {key: list(value) for key, value in subagent_harness.SUBAGENT_RUNTIME_LIMITS.items()},
+            # 并行隔离与冲突裁决策略默认值，供前端在 ui_prefs 未显式保存时对齐。
+            "subagent_isolation_mode": merge_arbiter.DEFAULT_ISOLATION_MODE,
+            "subagent_conflict_policy": merge_arbiter.DEFAULT_CONFLICT_POLICY,
+            "subagent_merge_defaults": {
+                "isolation_mode": merge_arbiter.DEFAULT_ISOLATION_MODE,
+                "conflict_policy": merge_arbiter.DEFAULT_CONFLICT_POLICY,
+            },
                 "timezone": _hub_config.get_timezone_info() if hasattr(_hub_config, 'get_timezone_info') else {'name': 'Asia/Shanghai', 'offset_minutes': 480, 'label': '东八区'},
             }
 
@@ -3112,6 +3741,17 @@ def build_api_app(
                 else:
                     merged.pop(engine_key, None)
             patch[key] = merged
+        # 分渠道水线按渠道键增量合并：None 删除该渠道覆盖恢复默认，整值 null 重置整个字段。
+        raw_channel_map = body.get('min_usable_credits_by_channel') if isinstance(body, dict) else None
+        if isinstance(raw_channel_map, dict):
+            existing_map = existing.get('min_usable_credits_by_channel')
+            merged_map = dict(existing_map) if isinstance(existing_map, dict) else {}
+            for channel_key, channel_value in (patch.get('min_usable_credits_by_channel') or {}).items():
+                if channel_value is None:
+                    merged_map.pop(channel_key, None)
+                else:
+                    merged_map[channel_key] = channel_value
+            patch['min_usable_credits_by_channel'] = merged_map
         # 显式删键仅作用于已清洗白名单中的字段；未知键与敏感键既不会落库也不会被删除。
         remove_keys = body.get('remove_keys') if isinstance(body, dict) else None
         if isinstance(remove_keys, list):
@@ -3164,16 +3804,19 @@ def build_api_app(
 
     @app.post("/api/engines/refresh")
     async def api_refresh_engines() -> dict[str, Any]:
-        engine_accounts = ea.prune_unlogged_defaults(db)
+        ea.prune_unlogged_defaults(db)
         ea.sync_workbuddy_account_sites(db)
         cooldown_changes = af.reconcile_account_cooldowns(db, active_only=True)
-        engine_accounts = ea.all_accounts(db)
         if cooldown_changes.get('cleared'):
             _invalidate_quota_caches()
             runner.broadcast_global({'type': 'usage_updated', 'cooldowns_changed': True})
         engines = await runner.inspect_engines_status(force=True)
+        auth_map = runner.get_discovered_auth_map()
+        engine_accounts = ea.all_accounts(db)
         return {
             "engines": engines,
+            "discovered_engines": cd.get_enabled_discovered_engines(db, auth_map=auth_map),
+            "installed_discovered_clis": cd.get_installed_discovered_clis(db, auth_map=auth_map),
             "engine_accounts": engine_accounts,
             "gateway_bindings": gb.bindings(db),
             "gateway_model_efforts": gb.public_model_efforts(db),
@@ -3181,7 +3824,6 @@ def build_api_app(
             "custom_providers": list_custom_providers(db, include_secret=False),
             "glm_config": dict(get_glm_config(db), account=ea.active(db, "glm")),
             "kimi_config": dict(get_kimi_config(db), account=ea.active(db, "kimi")),
-            "muse_config": inspect_muse_account_config(db, ea.active(db, "muse")),
         }
 
     def _set_main_account_lock(engine: str, account: str, lock: bool) -> tuple[bool, dict[str, Any]]:
@@ -3263,6 +3905,89 @@ def build_api_app(
                 'international', 'intl', 'global', '国际', '国际站') else 'workbuddy'
             directory[(eng, aid)] = str(row.get('name') or aid)
         return directory
+
+    def _load_account_groups_and_directory() -> tuple[dict[str, dict[str, Any]],
+                                                     dict[tuple[str, str], str]]:
+        """一次性加载全引擎账号组并派生账号名称目录，避免同一请求重复扫描凭据目录。"""
+        groups: dict[str, dict[str, Any]] = {}
+        directory: dict[tuple[str, str], str] = {}
+        wb_storage: dict[str, Any] = {}
+        try:
+            raw_wb = ea.all_workbuddy_accounts(db)
+            if isinstance(raw_wb, dict):
+                wb_storage = raw_wb
+        except Exception:
+            wb_storage = {}
+        for name in ENGINE_SPECS:
+            if is_workbuddy_engine(name):
+                # WorkBuddy 双站共用一份底层存储，只规范化一次后切分逻辑引擎视图。
+                try:
+                    view_fn = getattr(ea, '_workbuddy_engine_view', None)
+                    group = (view_fn(db, name, wb_storage) if callable(view_fn)
+                             else ea.accounts(db, name))
+                except Exception:
+                    continue
+            else:
+                try:
+                    group = ea.accounts(db, name)
+                except Exception:
+                    # 单个引擎读取失败不影响其余引擎账号与统计响应。
+                    continue
+            if not isinstance(group, dict):
+                continue
+            groups[name] = group
+            if is_workbuddy_engine(name):
+                # WorkBuddy 名称统一由下方合并账号表按站点写入目录，避免双站重复键覆盖。
+                continue
+            for row in group.get('items') or []:
+                if not isinstance(row, dict):
+                    continue
+                aid = str(row.get('id') or '')
+                if not aid:
+                    continue
+                directory[(name, aid)] = str(row.get('name') or aid)
+        # 以合并账号表兜底补齐 WorkBuddy 站点归属与名称，保持与账号目录映射完全一致。
+        for row in wb_storage.get('items') or []:
+            if not isinstance(row, dict):
+                continue
+            aid = str(row.get('id') or '')
+            if not aid:
+                continue
+            site = str(row.get('site') or '').strip().lower()
+            eng = 'workbuddy_intl' if site in (
+                'international', 'intl', 'global', '国际', '国际站') else 'workbuddy'
+            directory[(eng, aid)] = str(row.get('name') or aid)
+        return groups, directory
+
+    def _workbuddy_usage_context(engine: str, account_id: str) -> tuple[str, Any, str]:
+        """解析账号用量明细的站点、HOME 与 WorkBuddy CLI 路径。"""
+        site = 'International' if engine == 'workbuddy_intl' else ''
+        if engine == 'workbuddy':
+            try:
+                detected = ea.account_site(db, 'workbuddy', account_id)
+                if detected in ('China', 'International'):
+                    site = detected
+            except Exception:
+                pass
+            if site not in ('China', 'International'):
+                for snap_engine in ('workbuddy', 'workbuddy_intl'):
+                    try:
+                        snapshot = af.get_credit_quota_snapshot(db, snap_engine, account_id)
+                    except Exception:
+                        snapshot = None
+                    snap_site = str((snapshot or {}).get('site') or '')
+                    if snap_site in ('China', 'International'):
+                        site = snap_site
+                        break
+        try:
+            legacy = ea._default_home(engine)
+            home = ea.home(engine, account_id, legacy)
+        except Exception:
+            home = ''
+        binary = str(
+            (ENGINE_SPECS.get(engine) or {}).get('binary')
+            or (ENGINE_SPECS.get('workbuddy') or {}).get('binary') or '')
+        return site, home, binary
 
     def _merge_account_usage_rows(rows: list[dict[str, Any]],
                                  directory: dict[tuple[str, str], str] | None = None
@@ -3401,6 +4126,21 @@ def build_api_app(
                     'cost_usd': round(mslot['cost_usd'], 6),
                     'last_used_at': mslot['last_used_at'],
                 })
+            if is_workbuddy_engine(slot['engine']):
+                acct_site, acct_home, wb_binary = _workbuddy_usage_context(
+                    slot['engine'], slot['account_id'])
+                meta_cache: dict[str, dict[str, Any] | None] = {}
+                for model in models:
+                    model_name = model['model']
+                    if model_name not in meta_cache:
+                        meta_cache[model_name] = workbuddy_models.resolve_model_billing_meta(
+                            model_name, site=acct_site, home=acct_home, binary=wb_binary)
+                    meta = meta_cache[model_name]
+                    if meta:
+                        model['billing'] = meta.get('billing', '')
+                        model['rate'] = meta.get('rate')
+                        model['limited_free'] = bool(meta.get('limited_free'))
+                        model['rate_tag'] = meta.get('rate_tag', '')
             models.sort(key=lambda item: (-item['total_tokens'], item['model']))
             result.append({
                 'engine': slot['engine'],
@@ -3424,6 +4164,320 @@ def build_api_app(
             item['account_id'],
         ))
         return result
+
+    # 积分池倍率提示缓存：按 (引擎, 站点, 活跃账号) 缓存 300 秒，避免快速额度刷新反复读磁盘目录。
+    _credit_rate_hint_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any] | None]] = {}
+    # 后台预热任务登记表：按缓存键单飞，防止 quotas_only 冷启动并发重复读取目录。
+    _credit_rate_hint_bg_tasks: dict[tuple[str, str, str], asyncio.Task[Any]] = {}
+    _CREDIT_RATE_HINT_TTL = 300.0
+    # 各站点目录中优先选取的 DeepSeek 付费模型顺序。
+    _WB_DEEPSEEK_RATE_PREFERENCE = (
+        'deepseek-v4.1-flash-sg',
+        'deepseek-v4.1-flash',
+        'deepseek-v3.1',
+    )
+
+    def _credit_rate_hint_cache_key(eng_name: str,
+                                    grp: dict[str, Any] | None) -> tuple[str, str, str]:
+        """生成积分池倍率提示缓存键，站点按逻辑引擎固定映射避免跨站混用。"""
+        target_site = workbuddy_engine_site(eng_name)
+        active_id = str((grp or {}).get('active') or '')
+        return str(eng_name or ''), target_site, active_id
+
+    def _peek_credit_rate_hint(eng_name: str,
+                               grp: dict[str, Any] | None) -> tuple[bool, dict[str, Any] | None]:
+        """命中未过期内存缓存时返回提示副本；未命中或过期时返回 (False, None)。"""
+        key = _credit_rate_hint_cache_key(eng_name, grp)
+        cached = _credit_rate_hint_cache.get(key)
+        if cached is None:
+            return False, None
+        cached_at, cached_hint = cached
+        if time.monotonic() - cached_at >= _CREDIT_RATE_HINT_TTL:
+            _credit_rate_hint_cache.pop(key, None)
+            return False, None
+        return True, (dict(cached_hint) if isinstance(cached_hint, dict) else None)
+
+    def _schedule_credit_rate_hint_prewarm(eng_name: str,
+                                           grp: dict[str, Any] | None) -> None:
+        """在后台线程预热积分池倍率提示缓存，不阻塞当前快速额度请求。"""
+        key = _credit_rate_hint_cache_key(eng_name, grp)
+        existing = _credit_rate_hint_bg_tasks.get(key)
+        if existing is not None and not existing.done():
+            # 同键已有在途预热任务时直接复用，避免重复读取磁盘目录。
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _bg_job() -> None:
+            try:
+                await asyncio.to_thread(_resolve_pool_credit_rate_hint, eng_name, grp, None)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None
+
+        try:
+            bg_task = loop.create_task(_bg_job())
+        except Exception:
+            return
+        _credit_rate_hint_bg_tasks[key] = bg_task
+
+        def _finished(done: asyncio.Task[Any]) -> None:
+            # 完成回调清理单飞登记并取回异常，避免未消费告警。
+            if _credit_rate_hint_bg_tasks.get(key) is done:
+                _credit_rate_hint_bg_tasks.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        bg_task.add_done_callback(_finished)
+
+    def _positive_paid_rate_meta(model_id: str, target_site: str,
+                                 acct_home: Any, wb_binary: str) -> dict[str, Any] | None:
+        """按目标站点解析模型计费元数据，仅接受正数且非限免的真实付费倍率。"""
+        if not model_id:
+            return None
+        try:
+            meta = workbuddy_models.resolve_model_billing_meta(
+                model_id, site=target_site, home=acct_home or '', binary=wb_binary or '')
+        except Exception:
+            return None
+        if not isinstance(meta, dict):
+            return None
+        rate = meta.get('rate')
+        if (not isinstance(rate, (int, float)) or isinstance(rate, bool)
+                or not math.isfinite(float(rate)) or float(rate) <= 0
+                or meta.get('limited_free')):
+            return None
+        return meta
+
+    def _credit_rate_hint_from_meta(model_id: str, meta: dict[str, Any],
+                                    source: str) -> dict[str, Any]:
+        """把模型计费元数据整理为前端展示用的倍率提示结构。"""
+        rate = float(meta.get('rate'))
+        return {
+            'model': str(model_id),
+            'rate': rate,
+            'rate_tag': str(meta.get('rate_tag') or f'{rate:g}×'),
+            'source': source,
+        }
+
+    def _configured_engine_models(eng_name: str) -> list[str]:
+        """读取系统设置中该引擎已配置的具体模型，按优先级去重返回。"""
+        try:
+            prefs = db.get_setting('ui_prefs') or {}
+        except Exception:
+            prefs = {}
+        if not isinstance(prefs, dict):
+            return []
+        names: list[str] = []
+
+        def _add(value: Any) -> None:
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if cleaned and cleaned not in names:
+                    names.append(cleaned)
+
+        engine_models = prefs.get('engine_models')
+        if isinstance(engine_models, dict):
+            entry = engine_models.get(eng_name)
+            if isinstance(entry, dict):
+                _add(entry.get('model'))
+        subagent_models = prefs.get('subagent_models')
+        if isinstance(subagent_models, dict):
+            entry = subagent_models.get(eng_name)
+            if isinstance(entry, dict):
+                _add(entry.get('model'))
+        if str(prefs.get('default_subagent') or '') == eng_name:
+            _add(prefs.get('default_subagent_model'))
+        if str(prefs.get('last_engine') or '') == eng_name:
+            _add(prefs.get('last_model'))
+        recent_models = prefs.get('recent_models')
+        if isinstance(recent_models, list):
+            for item in recent_models:
+                if isinstance(item, dict) and str(item.get('engine') or '') == eng_name:
+                    _add(item.get('model'))
+        return names
+
+    def _active_usage_credit_rate_hint(eng_name: str, target_site: str,
+                                       analytics_rows: Any) -> dict[str, Any] | None:
+        """从近期真实消耗记录中筛选归属该引擎与站点的最高消耗付费模型。"""
+        if not isinstance(analytics_rows, list):
+            return None
+        best_key: tuple[int, int] | None = None
+        best_hint: dict[str, Any] | None = None
+        for row in analytics_rows:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get('engine') or '') != eng_name:
+                continue
+            account_id = str(row.get('account_id') or '')
+            if not account_id or account_id == '__untracked__':
+                continue
+            try:
+                ctx_site, acct_home, wb_binary = _workbuddy_usage_context(eng_name, account_id)
+            except Exception:
+                continue
+            # 账号识别站点与目标站点不一致时跳过，防止国内站与国际站倍率混用。
+            if ctx_site in ('China', 'International') and ctx_site != target_site:
+                continue
+            for model in row.get('models') or []:
+                if not isinstance(model, dict):
+                    continue
+                model_name = str(model.get('model') or '').strip()
+                if not model_name:
+                    continue
+                meta = _positive_paid_rate_meta(model_name, target_site, acct_home, wb_binary)
+                if meta is None:
+                    continue
+                try:
+                    total_tokens = model.get('total_tokens')
+                    if total_tokens is None:
+                        total_tokens = (int(model.get('input_tokens') or 0)
+                                        + int(model.get('output_tokens') or 0))
+                    total_tokens = int(total_tokens or 0)
+                except (TypeError, ValueError):
+                    total_tokens = 0
+                try:
+                    calls = int(model.get('calls') or 0)
+                except (TypeError, ValueError):
+                    calls = 0
+                rank = (total_tokens, calls)
+                if best_key is None or rank > best_key:
+                    best_key = rank
+                    best_hint = _credit_rate_hint_from_meta(model_name, meta, 'active_usage')
+        return best_hint
+
+    def _catalog_credit_rate_hint(eng_name: str, target_site: str,
+                                  grp: dict[str, Any] | None) -> dict[str, Any] | None:
+        """从目标站点的账号目录或参考目录中解析付费模型倍率提示。"""
+        active_id = str((grp or {}).get('active') or '')
+        account_ids: list[str] = []
+        if active_id:
+            account_ids.append(active_id)
+        for item in (grp or {}).get('items') or []:
+            if isinstance(item, dict):
+                aid = str(item.get('id') or '')
+                if aid:
+                    account_ids.append(aid)
+        if not account_ids:
+            account_ids.append('')
+        seen: set[str] = set()
+        contexts: list[tuple[bool, str, str]] = []
+        for aid in account_ids:
+            if aid in seen:
+                continue
+            seen.add(aid)
+            try:
+                ctx_site, acct_home, wb_binary = _workbuddy_usage_context(eng_name, aid)
+            except Exception:
+                continue
+            if ctx_site in ('China', 'International') and ctx_site != target_site:
+                continue
+            home_text = str(acct_home or '')
+            has_cache = False
+            if home_text:
+                try:
+                    has_cache = (Path(home_text) / workbuddy_models.CACHE).is_file()
+                except OSError:
+                    has_cache = False
+            contexts.append((has_cache, home_text, str(wb_binary or '')))
+        # 优先尝试带本地目录缓存的账号，活跃账号保持最前。
+        ordered = ([item for item in contexts if item[0]]
+                   + [item for item in contexts if not item[0]])
+        catalog_ids: dict[str, str] = {}
+        selected_home = ''
+        selected_binary = ''
+        for _has_cache, home_text, binary_text in ordered:
+            home_path: Any = Path(home_text) if home_text else ''
+            try:
+                ids = workbuddy_models.catalog_model_ids(
+                    home_path, binary_text, site=target_site)
+            except Exception:
+                ids = set()
+            cleaned = {
+                str(mid).strip(): str(mid).strip()
+                for mid in (ids or [])
+                if isinstance(mid, str) and str(mid).strip()
+            }
+            if cleaned:
+                catalog_ids = {mid.lower(): mid for mid in sorted(cleaned.values())}
+                selected_home = home_path
+                selected_binary = binary_text
+                break
+        if not catalog_ids:
+            return None
+        # 优先采用系统设置中该引擎配置的具体模型（需属于目标站点目录且为正数付费倍率）。
+        for configured in _configured_engine_models(eng_name):
+            model_id = catalog_ids.get(configured.strip().lower())
+            if not model_id:
+                continue
+            meta = _positive_paid_rate_meta(
+                model_id, target_site, selected_home, selected_binary)
+            if meta is not None:
+                return _credit_rate_hint_from_meta(model_id, meta, 'catalog')
+        # 其次优先目标站点目录中的 DeepSeek 付费模型。
+        for preferred in _WB_DEEPSEEK_RATE_PREFERENCE:
+            model_id = catalog_ids.get(preferred.lower())
+            if not model_id:
+                continue
+            meta = _positive_paid_rate_meta(
+                model_id, target_site, selected_home, selected_binary)
+            if meta is not None:
+                return _credit_rate_hint_from_meta(model_id, meta, 'catalog')
+        for lowered in sorted(catalog_ids):
+            if not lowered.startswith('deepseek'):
+                continue
+            model_id = catalog_ids[lowered]
+            meta = _positive_paid_rate_meta(
+                model_id, target_site, selected_home, selected_binary)
+            if meta is not None:
+                return _credit_rate_hint_from_meta(model_id, meta, 'catalog')
+        # 最后回退到目标站点目录中倍率最低的正数付费模型。
+        best_rate: float | None = None
+        best_hint: dict[str, Any] | None = None
+        for lowered in sorted(catalog_ids):
+            model_id = catalog_ids[lowered]
+            meta = _positive_paid_rate_meta(
+                model_id, target_site, selected_home, selected_binary)
+            if meta is None:
+                continue
+            rate = float(meta.get('rate'))
+            if best_rate is None or (rate, model_id) < (best_rate, str((best_hint or {}).get('model') or '')):
+                best_rate = rate
+                best_hint = _credit_rate_hint_from_meta(model_id, meta, 'catalog')
+        return best_hint
+
+    def _resolve_pool_credit_rate_hint(eng_name: str, grp: dict[str, Any] | None,
+                                       analytics_rows: Any) -> dict[str, Any] | None:
+        """解析积分池引擎顶卡的真实付费模型倍率提示；解析不到时返回 None。"""
+        if not is_workbuddy_engine(eng_name):
+            return None
+        target_site = workbuddy_engine_site(eng_name)
+        if target_site not in ('China', 'International'):
+            return None
+        # 第一优先级：当前请求已装饰倍率后的近期真实付费消耗模型。
+        try:
+            active_hint = _active_usage_credit_rate_hint(eng_name, target_site, analytics_rows)
+        except Exception:
+            active_hint = None
+        if active_hint is not None:
+            return active_hint
+        # 第二优先级：带 300 秒内存缓存的目录参考付费模型。
+        key = _credit_rate_hint_cache_key(eng_name, grp)
+        cached = _credit_rate_hint_cache.get(key)
+        if cached is not None and time.monotonic() - cached[0] < _CREDIT_RATE_HINT_TTL:
+            hint = cached[1]
+            return dict(hint) if isinstance(hint, dict) else None
+        try:
+            hint = _catalog_credit_rate_hint(eng_name, target_site, grp)
+        except Exception:
+            hint = None
+        if len(_credit_rate_hint_cache) >= 64 and key not in _credit_rate_hint_cache:
+            _credit_rate_hint_cache.pop(next(iter(_credit_rate_hint_cache)))
+        _credit_rate_hint_cache[key] = (time.monotonic(), hint)
+        return dict(hint) if isinstance(hint, dict) else None
 
     def _decorate_analytics_accounts(analytics: Any,
                                      directory: dict[tuple[str, str], str] | None = None,
@@ -3514,8 +4568,230 @@ def build_api_app(
         aid = str(account_id or '')
         target['token_usage'] = usage_map.get((engine, aid)) if aid else None
         cooldowns = list(cooldown_map.get((engine, aid), [])) if aid else []
-        target['cooldowns'] = cooldowns
+        # 浅拷贝冷却条目，避免后续挂载 cycle_usage 时污染共享 cooldown_map。
+        target['cooldowns'] = [dict(cd) if isinstance(cd, dict) else cd for cd in cooldowns]
         target['rate_limited'] = bool(cooldowns)
+        scope_summary = af.summarize_account_cooldowns(cooldowns, engine)
+        target['account_rate_limited'] = scope_summary['account_rate_limited']
+        target['partial_rate_limited'] = scope_summary['partial_rate_limited']
+        target['cooldown_scope'] = scope_summary['cooldown_scope']
+        target['cooldown_models'] = scope_summary['cooldown_models']
+
+    def _expired_cooldown_map(now: float) -> dict[tuple[str, str], float]:
+        """读取近 24h 内已过期冷却的最近 until，供预估周期确定下界。"""
+        raw: Any = None
+        try:
+            loader = getattr(af, '_load_persisted', None)
+            if callable(loader):
+                raw = loader(db)
+        except Exception:
+            raw = None
+        if not isinstance(raw, dict):
+            try:
+                raw = db.get_setting(af.EXHAUSTED_SETTING_KEY)
+            except Exception:
+                raw = {}
+        expired: dict[tuple[str, str], float] = {}
+        if not isinstance(raw, dict):
+            return expired
+        for key, entry in raw.items():
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get('kind') or '') == 'rate_limit':
+                continue
+            until = _cycle_to_float(entry.get('until'))
+            if until is None or until > now or until <= now - 86400.0:
+                continue
+            eng = str(entry.get('engine') or '')
+            acc = str(entry.get('account_id') or '')
+            if (not eng or not acc) and isinstance(key, str):
+                parts = key.split(':', 2)
+                if len(parts) == 3:
+                    eng = eng or parts[0]
+                    acc = acc or parts[1]
+            if not eng or not acc:
+                continue
+            if af.is_workbuddy_credits_exhausted_entry(db, eng, entry, account_id=acc):
+                continue
+            engines = ('workbuddy', 'workbuddy_intl') if is_workbuddy_engine(eng) else (eng,)
+            for eng_name in engines:
+                slot_key = (eng_name, acc)
+                if until > expired.get(slot_key, 0.0):
+                    expired[slot_key] = until
+        return expired
+
+    async def _attach_cycle_usage(entries: list[tuple[str, str, dict[str, Any]]],
+                                  cooldown_map: dict[tuple[str, str], list[dict[str, Any]]],
+                                  expired_map: dict[tuple[str, str], float],
+                                  now: float) -> None:
+        """批量解析账号周期窗口并一次性查询内存用量，写入浅拷贝卡片与冷却浅拷贝。"""
+        now_f = _cycle_to_float(now)
+        if now_f is None:
+            now_f = time.time()
+        query_specs: list[dict[str, Any]] = []
+        specs_by_key: dict[str, dict[str, Any]] = {}
+        # 每个 entry 的活跃冷却分桶 -> 查询 key / spec，用于挂载 cd['cycle_usage'] 与 by_model。
+        entry_buckets: list[dict[str, Any]] = []
+
+        def _register_spec(spec: dict[str, Any], key: str, eng_name: str, aid: str) -> None:
+            query_spec = {
+                'key': key,
+                'engine': eng_name,
+                'account_id': aid,
+                'since_ts': spec.get('since_ts'),
+                'until_ts': spec.get('until_ts'),
+            }
+            # WorkBuddy 国际站账号的历史记录可能分属 workbuddy 与 workbuddy_intl
+            # 两个引擎名，非 default 账号同时绑定双引擎名以合并同一周期用量。
+            if is_workbuddy_engine(eng_name) and aid and aid != ea.DEFAULT:
+                query_spec['engines'] = ['workbuddy', 'workbuddy_intl']
+            if spec.get('model_matcher') is not None:
+                query_spec['model_matcher'] = spec.get('model_matcher')
+            query_specs.append(query_spec)
+            specs_by_key[key] = spec
+
+        for index, (eng_name, account_id, target) in enumerate(entries):
+            if not isinstance(target, dict):
+                entry_buckets.append({'buckets': {}})
+                continue
+            aid = str(account_id or '')
+            cooldowns = list(cooldown_map.get((eng_name, aid), [])) if aid else []
+            other_engine = ''
+            if aid and is_workbuddy_engine(eng_name):
+                # WorkBuddy 双引擎名下冷却互通：合并另一引擎名的同账号冷却并去重。
+                other_engine = 'workbuddy' if eng_name == 'workbuddy_intl' else 'workbuddy_intl'
+                for cd in cooldown_map.get((other_engine, aid), []):
+                    if cd not in cooldowns:
+                        cooldowns.append(cd)
+            expired_until = expired_map.get((eng_name, aid)) if aid else None
+            if aid and other_engine:
+                other_expired = expired_map.get((other_engine, aid))
+                if other_expired is not None and (
+                        expired_until is None or other_expired > expired_until):
+                    expired_until = other_expired
+            spec = _resolve_account_cycle_spec(
+                eng_name, target, cooldowns, expired_until, now_f,
+                db=db, account_id=aid)
+            if spec is None:
+                target['cycle_usage'] = None
+                entry_buckets.append({'buckets': {}})
+                continue
+            key = f'cycle_{index}'
+            _register_spec(spec, key, eng_name, aid)
+
+            # 收集该账号全部活跃冷却，按 bucket 去重并保留 until 最新的冷却项。
+            latest_by_bucket: dict[str, tuple[dict[str, Any], float]] = {}
+            for cd in cooldowns:
+                if not isinstance(cd, dict):
+                    continue
+                if (_cooldown_scope(cd) == 'credits'
+                        or af.is_workbuddy_credits_exhausted_entry(
+                            db, eng_name, cd, account_id=aid)):
+                    continue
+                until = _cycle_to_float(cd.get('until'))
+                if until is None or until <= now_f:
+                    continue
+                bucket = _cooldown_bucket(cd)
+                prev = latest_by_bucket.get(bucket)
+                if prev is None or until > prev[1]:
+                    latest_by_bucket[bucket] = (cd, until)
+            bucket_keys: dict[str, str] = {}
+            bucket_specs: dict[str, dict[str, Any]] = {}
+            extra_idx = 0
+            for bucket in sorted(latest_by_bucket):
+                cd, until = latest_by_bucket[bucket]
+                cd_spec = _build_cooldown_cycle_spec(
+                    eng_name, target, cd, until, db=db, account_id=aid)
+                same_as_main = (
+                    spec.get('source') == 'cooldown'
+                    and spec.get('scope') == cd_spec.get('scope')
+                    and spec.get('bucket') == cd_spec.get('bucket')
+                    and spec.get('until_ts') == cd_spec.get('until_ts')
+                )
+                if same_as_main:
+                    b_key = key
+                else:
+                    b_key = f'cycle_{index}_b{extra_idx}'
+                    extra_idx += 1
+                    _register_spec(cd_spec, b_key, eng_name, aid)
+                bucket_keys[bucket] = b_key
+                bucket_specs[bucket] = cd_spec
+            entry_buckets.append({
+                'target': target,
+                'main_key': key,
+                'buckets': bucket_keys,
+                'specs': bucket_specs,
+                'cooldowns': cooldowns,
+            })
+
+        if not query_specs:
+            return
+        usage_by_key = await asyncio.to_thread(db.query_account_window_usage, query_specs)
+        empty_usage = {
+            'input_tokens': 0,
+            'cached_tokens': 0,
+            'output_tokens': 0,
+            'reasoning_tokens': 0,
+            'total_tokens': 0,
+            'calls': 0,
+            'cost_usd': 0.0,
+        }
+        cycles_by_key: dict[str, dict[str, Any]] = {}
+        for key, spec in specs_by_key.items():
+            usage = usage_by_key.get(key) or dict(empty_usage)
+            cycle = {k: v for k, v in spec.items() if k != 'model_matcher'}
+            cycle.update(usage)
+            cycles_by_key[key] = cycle
+        for info in entry_buckets:
+            target = info.get('target')
+            if not isinstance(target, dict):
+                continue
+            main_key = info.get('main_key')
+            target['cycle_usage'] = cycles_by_key.get(main_key)
+            bucket_keys = info.get('buckets') or {}
+            bucket_specs = info.get('specs') or {}
+            # 冷却列表浅拷贝后再挂 cycle_usage，严禁原地修改 cooldown_map 原始 dict。
+            raw_cds = target.get('cooldowns')
+            if not isinstance(raw_cds, list):
+                raw_cds = []
+            if not raw_cds:
+                raw_cds = list(info.get('cooldowns') or [])
+            new_cds: list[Any] = []
+            for cd in raw_cds:
+                if not isinstance(cd, dict):
+                    new_cds.append(cd)
+                    continue
+                cd_copy = dict(cd)
+                until_cd = _cycle_to_float(cd_copy.get('until'))
+                if until_cd is not None and until_cd > now_f:
+                    bucket = _cooldown_bucket(cd_copy)
+                    b_key = bucket_keys.get(bucket)
+                    if b_key and b_key in cycles_by_key:
+                        cd_copy['cycle_usage'] = cycles_by_key[b_key]
+                new_cds.append(cd_copy)
+            target['cooldowns'] = new_cds
+
+            # 只要存在至少 1 个单模型活跃冷却，就附带全部单模型周期消耗摘要。
+            model_buckets = [
+                bucket for bucket in bucket_keys
+                if (bucket_specs.get(bucket) or {}).get('scope') == 'model'
+            ]
+            if model_buckets and isinstance(target.get('cycle_usage'), dict):
+                by_model: list[dict[str, Any]] = []
+                for bucket in model_buckets:
+                    cycle = cycles_by_key.get(bucket_keys.get(bucket)) or {}
+                    by_model.append({
+                        'model': cycle.get('model', ''),
+                        'bucket': bucket,
+                        'window_label': cycle.get('window_label', ''),
+                        'since_ts': cycle.get('since_ts'),
+                        'until_ts': cycle.get('until_ts'),
+                        'total_tokens': cycle.get('total_tokens', 0),
+                        'calls': cycle.get('calls', 0),
+                        'cost_usd': cycle.get('cost_usd', 0.0),
+                    })
+                by_model.sort(key=lambda item: float(item.get('until_ts') or 0.0), reverse=True)
+                target['cycle_usage']['by_model'] = by_model
 
     def _account_group_payload(engine_name: str, group_data: dict[str, Any]) -> dict[str, Any]:
         """组装账号列表响应，并统一下发账号固定出口策略与共享组占用。"""
@@ -3628,6 +4904,13 @@ def build_api_app(
         for card in accounts:
             if isinstance(card, dict):
                 _attach_account_activity(card, engine, str(card.get('account_id') or ''), usage_map, cooldown_map)
+        # accounts 已是缓存卡片的浅拷贝，可安全写入 cycle_usage 而不污染多账号缓存。
+        now_cycle = time.time()
+        expired_map = await asyncio.to_thread(_expired_cooldown_map, now_cycle)
+        await _attach_cycle_usage(
+            [(engine, str(card.get('account_id') or ''), card)
+             for card in accounts if isinstance(card, dict)],
+            cooldown_map, expired_map, now_cycle)
         payload = _account_group_payload(engine, group)
         return {
             "ok": True,
@@ -3704,7 +4987,7 @@ def build_api_app(
         body = await _optional_json(request)
         model = str(body.get('model') or '').strip()
         before_active = ''
-        if engine in ENGINE_SPECS:
+        if engine in ENGINE_SPECS or ea.is_discovered_engine(engine):
             try:
                 before_active = ea.accounts(db, engine)['active']
             except Exception:
@@ -3813,7 +5096,12 @@ def build_api_app(
         body = await request.json()
         # lock 仅在显式布尔时生效；缺省 None 表示沿用既有自动选号行为。
         lock_opt = body.get('lock') if isinstance(body, dict) and isinstance(body.get('lock'), bool) else None
-        before_active = ea.accounts(db, engine)['active'] if engine in ENGINE_SPECS else ''
+        before_active = ''
+        if engine in ENGINE_SPECS or ea.is_discovered_engine(engine):
+            try:
+                before_active = ea.accounts(db, engine)['active']
+            except Exception:
+                before_active = ''
         gateway_unbound = False
         updated_prefs: dict[str, Any] = {}
         rebind_archived = False
@@ -3945,6 +5233,13 @@ def build_api_app(
             )
         elif gateway_unbound:
             prefs_changed = updated_prefs is not None
+        if ea.is_discovered_engine(engine) and action in (
+                'add', 'create', 'switch', 'rename', 'edit', 'remove', 'rebind', 'logout'):
+            try:
+                # 账号切换/登出/移除等变更后立即刷新该外部 CLI 的登录态探活缓存。
+                await runner.refresh_discovered_cli_auth(engine)
+            except Exception:
+                logging.debug('刷新外部 CLI 登录态缓存失败 (%s/%s)', engine, action, exc_info=True)
         sanitized = None
         if prefs_changed:
             sanitized = _sanitize_ui_prefs(updated_prefs)
@@ -4126,7 +5421,7 @@ def build_api_app(
         raw_acct = account if account is not None else data.get('account')
         return await _live_account_quota_query('agy', account=raw_acct, model=selected)
 
-    # --- GLM / Kimi / Muse 内置 API Key 配置接口（统一生命周期适配器的旧路由薄包装） ---
+    # --- GLM / Kimi 内置 API Key 配置接口（统一生命周期适配器的旧路由薄包装） ---
     async def _save_legacy_account_key(engine: str, body: dict[str, Any]) -> dict[str, Any]:
         account = verified_account(engine, body, allow_initial_default=True)
         previous_fp = ea.account_identity_fp(db, engine, account)
@@ -4162,17 +5457,6 @@ def build_api_app(
             raise HTTPException(400, '请求格式无效')
         return await _save_legacy_account_key('kimi', body)
 
-    @app.post("/api/providers/muse-key")
-    async def api_save_muse_key(request: Request) -> dict[str, Any]:
-        """按统一适配器安全配置或归档清理 Muse API Key，严禁明文进入响应或日志。"""
-        try:
-            body = await request.json()
-        except ValueError as exc:
-            raise HTTPException(400, "请输入有效 JSON") from exc
-        if not isinstance(body, dict):
-            raise HTTPException(400, "请求格式无效")
-        return await _save_legacy_account_key('muse', body)
-
     # --- Multi-Channel Custom URL + Key CRUD & Auto Model Fetch ---
     @app.get("/api/custom-providers")
     async def api_list_custom_providers() -> dict[str, Any]:
@@ -4189,7 +5473,7 @@ def build_api_app(
             if "remote_quota" in body:
                 save_kwargs["remote_quota"] = body.get("remote_quota")
             await configure_official(db, exit_router, str(body.get("api_key") or ""),
-                                     str(body.get("default_exit") or "proxy_a"), **save_kwargs)
+                                     str(body.get("default_exit") or "vmrack_us"), **save_kwargs)
             try:
                 gb.sync_accounts(db, get_custom_provider(db, OFFICIAL_ID, include_secret=False))
             finally:
@@ -4286,7 +5570,7 @@ def build_api_app(
         provider_id = str(body.get("provider_id") or "").strip()
         if provider_id in (OFFICIAL_ID, OFFICIAL_ID.removeprefix("custom_")):
             raise HTTPException(status_code=400, detail="请使用 OpenAI 官方 API 专用入口")
-        exit_id = str(body.get("default_exit") or "direct").strip()
+        exit_id = str(body.get("default_exit") or "oracle_sg").strip()
 
         if not api_key and provider_id:
             existing = get_custom_provider(db, provider_id, include_secret=True)
@@ -4360,7 +5644,7 @@ def build_api_app(
         base_url = str(body.get("base_url") or "").strip()
         api_key = str(body.get("api_key") or "").strip()
         protocol = str(body.get("protocol") or "openai").strip()
-        default_exit = str(body.get("default_exit") or "direct").strip()
+        default_exit = str(body.get("default_exit") or "oracle_sg").strip()
         provider_id = str(body.get("id") or "").strip()
         if provider_id in (OFFICIAL_ID, OFFICIAL_ID.removeprefix("custom_")):
             raise HTTPException(status_code=400, detail="请使用 OpenAI 官方 API 专用入口")
@@ -4585,11 +5869,11 @@ def build_api_app(
     @app.post("/api/pty/exit")
     async def api_set_pty_exit(request: Request) -> dict[str, Any]:
         body = await request.json()
-        eid = str(body.get("exit_id") or "direct").strip()
+        eid = str(body.get("exit_id") or "oracle_sg").strip()
         valid_exits = getattr(exit_router, "exits", None) or DEFAULT_EXITS
         spec = valid_exits.get(eid)
         if eid == "auto" or not isinstance(spec, dict) or str(spec.get("mode") or "") == "auto":
-            eid = "direct"
+            eid = "oracle_sg"
         exit_router.pty_exit_id = eid
         probe = await exit_router.probe_exit(eid, force=False)
         return {"ok": True, "pty_exit_id": eid, "probe": probe}
@@ -5269,6 +6553,225 @@ def build_api_app(
             thread_id=str(internal_run.get('thread_id') or ''), db=db,
         )
         return {'ok': True, 'run_id': run_id, 'action': 'checkpoint_stop', 'note': note}
+
+    async def _load_merge_record_or_404(merge_id: str) -> dict:
+        """读取合并记录，不存在时返回 404。"""
+        record = await asyncio.to_thread(db.get_subagent_merge_record, merge_id)
+        if not record:
+            raise HTTPException(404, '合并记录不存在')
+        return record
+
+    def _merge_conflict_detail(res: dict, default_message: str) -> dict:
+        """统一整理工作区漂移冲突的 409 响应明细。"""
+        conflicts = res.get('conflicts') if isinstance(res.get('conflicts'), list) else []
+        conflict_files = list(res.get('conflicting_paths') or res.get('drifted_paths') or [])
+        if not conflict_files:
+            conflict_files = [
+                str(item.get('path') or '') for item in conflicts
+                if isinstance(item, dict) and str(item.get('path') or '').strip()
+            ]
+        return {
+            'message': res.get('message') or res.get('error') or default_message,
+            'conflict_files': conflict_files,
+            'conflicting_paths': conflict_files,
+            'drifted_paths': list(res.get('drifted_paths') or conflict_files),
+            'conflicts': conflicts,
+        }
+
+    def _scrub_merge_paths(value: Any) -> Any:
+        """递归剔除合并操作结果中的本机快照与工作区绝对路径字段。"""
+        hidden_keys = frozenset({
+            'pre_merge_snap_dir', 'theirs_snap_dir', 'base_snap_dir', 'workspace_dir',
+        })
+        if isinstance(value, dict):
+            return {
+                key: _scrub_merge_paths(item)
+                for key, item in value.items()
+                if str(key) not in hidden_keys
+            }
+        if isinstance(value, list):
+            return [_scrub_merge_paths(item) for item in value]
+        return value
+
+    def _broadcast_merge_updated(record: dict, slim: dict) -> None:
+        """广播合并记录更新事件，供前端即时刷新卡片操作状态。"""
+        runner.broadcast_global({
+            'type': 'subagent_merge_updated',
+            'merge': slim,
+            'thread_id': record.get('thread_id') or '',
+            'run_id': record.get('run_id') or '',
+        })
+
+    # 项目级合并策略路由允许覆盖的字段集合，与 workspace_merge_policy 保持一致。
+    _WORKSPACE_MERGE_POLICY_FIELDS = (
+        'isolation_mode', 'conflict_policy', 'isolate_main_turns',
+        'extra_skip_dirs', 'include_dirs', 'extra_high_risk_patterns', 'verify_cmds',
+    )
+
+    def _resolve_merge_policy_sync(workspace_dir: str) -> dict:
+        """结合数据库与当前 ui_prefs 解析工作区生效的合并策略。"""
+        current_prefs = db.get_setting('ui_prefs') or {}
+        return resolve_workspace_merge_policy(
+            workspace_dir, db=db, ui_prefs=current_prefs)
+
+    @app.get('/api/workspaces/merge-policy')
+    async def api_get_workspace_merge_policy(workspace_dir: str = ''):
+        target = str(workspace_dir or '').strip()
+
+        def _load():
+            overrides = list_workspace_merge_policies(db)
+            if not target:
+                return {'ok': True, 'overrides': overrides}
+            policy = _resolve_merge_policy_sync(target)
+            return {'ok': True, 'policy': policy, 'overrides': overrides}
+
+        return await asyncio.to_thread(_load)
+
+    @app.put('/api/workspaces/merge-policy')
+    async def api_put_workspace_merge_policy(body: Any = Body(...)):
+        if not isinstance(body, dict):
+            raise HTTPException(422, '请求体必须为 JSON 对象')
+        raw_workspace = body.get('workspace_dir')
+        if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+            raise HTTPException(422, 'workspace_dir 不能为空')
+        target = raw_workspace.strip()
+        # 仅提取策略白名单字段，未知字段不落库。
+        patch = {
+            key: body[key] for key in _WORKSPACE_MERGE_POLICY_FIELDS if key in body
+        }
+
+        def _save():
+            saved = save_workspace_merge_policy(db, target, patch)
+            policy = _resolve_merge_policy_sync(target)
+            overrides = list_workspace_merge_policies(db)
+            return saved, policy, overrides
+
+        try:
+            saved, policy, overrides = await asyncio.to_thread(_save)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        runner.broadcast_global({
+            'type': 'workspace_merge_policy_updated',
+            'workspace_dir': policy.get('workspace_dir') or saved.get('workspace_dir') or target,
+            'policy': policy,
+        })
+        return {'ok': True, 'policy': policy, 'overrides': overrides}
+
+    @app.delete('/api/workspaces/merge-policy')
+    async def api_delete_workspace_merge_policy(workspace_dir: str = ''):
+        target = str(workspace_dir or '').strip()
+        if not target:
+            raise HTTPException(422, 'workspace_dir 不能为空')
+
+        def _delete():
+            removed = delete_workspace_merge_policy(db, target)
+            policy = _resolve_merge_policy_sync(target)
+            overrides = list_workspace_merge_policies(db)
+            return removed, policy, overrides
+
+        try:
+            removed, policy, overrides = await asyncio.to_thread(_delete)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        runner.broadcast_global({
+            'type': 'workspace_merge_policy_updated',
+            'workspace_dir': policy.get('workspace_dir') or target,
+            'policy': policy,
+        })
+        return {'ok': True, 'removed': bool(removed), 'policy': policy,
+                'overrides': overrides}
+
+    @app.get('/api/subagents/merges/{merge_id}')
+    async def api_subagent_merge_get(merge_id: str):
+        record = await _load_merge_record_or_404(merge_id)
+        slim = _slim_merge_record(record)
+        # 同时提供顶层字段与 merge 包裹，兼容不同前端调用方式且不泄露快照路径。
+        payload = dict(slim)
+        payload['ok'] = True
+        payload['merge'] = slim
+        return payload
+
+    @app.post('/api/subagents/merges/{merge_id}/revert')
+    async def api_subagent_merge_revert(merge_id: str):
+        record = await _load_merge_record_or_404(merge_id)
+        if record.get('status') == 'running':
+            raise HTTPException(409, '子代理仍在执行中，暂不可撤回合并')
+        workspace = str(record.get('workspace_dir') or '')
+        if not workspace:
+            raise HTTPException(409, '合并记录缺少工作区路径')
+        from . import subagent_snapshot
+        lock_root = subagent_snapshot.default_storage_root('subagent_locks', db, workspace)
+        res = await asyncio.to_thread(
+            workspace_merge.revert_merge_transaction,
+            workspace, record, lock_root=lock_root,
+        )
+        if not res.get('ok'):
+            if res.get('conflict') or res.get('stale'):
+                raise HTTPException(409, detail=_merge_conflict_detail(res, '检测到后续修改，已拒绝回滚'))
+            raise HTTPException(409, detail=res.get('error') or res.get('message') or '合并回滚失败')
+        updated = await asyncio.to_thread(
+            db.update_subagent_merge_record, merge_id,
+            status='reverted', reverted_at=time.time(),
+        )
+        updated = updated or record
+        slim = _slim_merge_record(updated)
+        _broadcast_merge_updated(updated, slim)
+        return {'ok': True, 'merge': slim, 'result': _scrub_merge_paths(res)}
+
+    @app.post('/api/subagents/merges/{merge_id}/switch-side')
+    async def api_subagent_merge_switch_side(merge_id: str, body: dict = Body(...)):
+        side = body.get('side') if isinstance(body, dict) else None
+        if not isinstance(side, str) or side.strip().lower() not in ('ours', 'theirs'):
+            raise HTTPException(422, "side 仅允许 'ours' 或 'theirs'")
+        side = side.strip().lower()
+        record = await _load_merge_record_or_404(merge_id)
+        workspace = str(record.get('workspace_dir') or '')
+        if not workspace:
+            raise HTTPException(409, '合并记录缺少工作区路径')
+        from . import subagent_snapshot
+        lock_root = subagent_snapshot.default_storage_root('subagent_locks', db, workspace)
+        res = await asyncio.to_thread(
+            workspace_merge.switch_merge_side,
+            workspace, record, side, lock_root=lock_root,
+        )
+        if not res.get('ok'):
+            if res.get('stale') or res.get('conflict'):
+                raise HTTPException(409, detail=_merge_conflict_detail(res, '检测到后续修改，已拒绝切换'))
+            raise HTTPException(409, detail=res.get('error') or res.get('message') or '合并改选失败')
+        merged_files = res.get('merged_files')
+        if not isinstance(merged_files, list):
+            merged_files = []
+        updated = await asyncio.to_thread(
+            db.update_subagent_merge_record, merge_id,
+            status='switched', arbiter_decision=f'user_switch_{side}',
+            merged_files=merged_files,
+        )
+        updated = updated or record
+        slim = _slim_merge_record(updated)
+        _broadcast_merge_updated(updated, slim)
+        return {'ok': True, 'merge': slim, 'result': _scrub_merge_paths(res)}
+
+    @app.post('/api/subagents/merges/{merge_id}/retry-arbiter')
+    async def api_subagent_merge_retry_arbiter(merge_id: str, body: dict = Body(default={})):
+        instruction = body.get('instruction') if isinstance(body, dict) else None
+        if instruction is None:
+            instruction = ''
+        if not isinstance(instruction, str):
+            raise HTTPException(422, 'instruction 必须为字符串')
+        record = await _load_merge_record_or_404(merge_id)
+        # 延迟导入 harness，避免与并发开发的合并裁决入口产生模块级循环依赖。
+        from . import subagent_harness as _subagent_harness
+        result = await _subagent_harness.retry_merge_with_arbiter(
+            db, merge_id, instruction=instruction)
+        fresh = await asyncio.to_thread(db.get_subagent_merge_record, merge_id)
+        if fresh is None and isinstance(result, dict):
+            candidate = result.get('merge_record') or result.get('merge')
+            if isinstance(candidate, dict) and candidate.get('id'):
+                fresh = candidate
+        updated = fresh or record
+        slim = _slim_merge_record(updated)
+        _broadcast_merge_updated(updated, slim)
+        return {'ok': True, 'merge': slim, 'result': _scrub_merge_paths(result)}
 
     def _load_slim_thread_trace(tid, mid):
         trace = db.message_trace(tid, mid)
@@ -6935,7 +8438,8 @@ def build_api_app(
     @app.get("/api/usage/summary")
     async def api_usage_summary(days: int = 7, force_quota: bool = False,
                                 analytics_only: bool = False, quotas_only: bool = False,
-                                stream_multi: bool = False) -> dict[str, Any]:
+                                stream_multi: bool = False,
+                                include_cycles: bool = True) -> dict[str, Any]:
         if analytics_only:
             # 仅统计查询：在任何账号、配额、余额、出口或网关探测前早返回；
             # days 按与常规路径一致的合法范围 1..90 透传，不再把非 30 天强行压成 7 天。
@@ -6945,19 +8449,154 @@ def build_api_app(
                 analytics_days = 7
             analytics = await asyncio.to_thread(
                 db.query_usage_analytics, days=analytics_days)
+            if not include_cycles:
+                # 显式关闭周期补齐：只做统计与账号名称修饰，跳过冷却对账与周期重算。
+                if isinstance(analytics, dict):
+                    analytics = dict(analytics)
+                    analytics = await asyncio.to_thread(
+                        _decorate_analytics_accounts, analytics)
+                    analytics["days"] = analytics_days
+                return {
+                    "ok": True,
+                    "days": analytics_days,
+                    "analytics_only": True,
+                    "include_cycles": False,
+                    "analytics": analytics,
+                    "usage": analytics,
+                }
+            # 需要周期数据时一次性加载账号组与目录，账号名称修饰和周期卡片共用同一轮扫描结果。
+            groups, directory = await asyncio.to_thread(_load_account_groups_and_directory)
             if isinstance(analytics, dict):
                 # 浅拷贝外层新字典包装，避免后续写入 days 或装饰账号时原地修改缓存对象。
                 analytics = dict(analytics)
                 analytics = await asyncio.to_thread(
-                    _decorate_analytics_accounts, analytics)
+                    _decorate_analytics_accounts, analytics, directory)
                 analytics["days"] = analytics_days
-            return {
+
+            # 仅复用已登记账号组、内存/持久化多账号配额快照与活跃冷却，
+            # 在内存扫描级补齐各账号 429 周期消耗；绝不触发远端配额或余额探测。
+            account_cycles: list[dict[str, Any]] = []
+            try:
+                cycle_entries: list[tuple[str, str, dict[str, Any], str]] = []
+                covered_keys: set[tuple[str, str]] = set()
+                covered_workbuddy_accounts: set[str] = set()
+
+                def _snapshot_cards_for(eng: str, grp: dict[str, Any]) -> list[dict[str, Any]]:
+                    # 只读取内存缓存或持久化快照水合结果，不发起任何网络请求。
+                    try:
+                        c_key = account_quota_key(eng, grp)
+                        entry = _hydrate_multi_account_quota(c_key)
+                        if entry is not None and entry[1]:
+                            return [card for card in entry[1] if isinstance(card, dict)]
+                        for key, cached in list(multi_account_quotas_cache.items()):
+                            if key and key[0] == eng and cached and cached[1]:
+                                return [card for card in cached[1] if isinstance(card, dict)]
+                    except Exception:
+                        return []
+                    return []
+
+                for eng_name, grp in groups.items():
+                    if not isinstance(grp, dict):
+                        continue
+                    items = list(grp.get('items') or [])
+                    if not items:
+                        continue
+                    cards = _snapshot_cards_for(eng_name, grp)
+                    cards_by_id = {
+                        str(card.get('account_id') or ''): card for card in cards
+                    }
+                    active_id = str(grp.get('active') or '')
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        aid = str(item.get('id') or '')
+                        if not aid:
+                            continue
+                        cached_card = cards_by_id.get(aid)
+                        target = dict(cached_card) if isinstance(cached_card, dict) else {}
+                        # 冷却与周期统一按当前活跃状态重新挂载，避免沿用快照里的过期结果。
+                        target.pop('cooldowns', None)
+                        target.pop('cycle_usage', None)
+                        target['cooldowns'] = []
+                        card_engine = str(target.get('engine') or eng_name or '')
+                        if not card_engine:
+                            card_engine = eng_name
+                        target['engine'] = card_engine
+                        target['account_id'] = aid
+                        target.setdefault('account_label', str(item.get('name') or aid))
+                        target['is_active'] = aid == active_id
+                        site = str(target.get('site') or item.get('site') or '')
+                        if not site and is_workbuddy_engine(card_engine or eng_name):
+                            site = workbuddy_engine_site(card_engine or eng_name)
+                        target['site'] = site
+                        entry_key = (card_engine, aid)
+                        if entry_key in covered_keys:
+                            continue
+                        covered_keys.add(entry_key)
+                        if is_workbuddy_engine(card_engine) or is_workbuddy_engine(eng_name):
+                            covered_workbuddy_accounts.add(aid)
+                        cycle_entries.append((card_engine, aid, target, site))
+
+                cooldown_rows = await asyncio.to_thread(af.list_active_cooldowns, db)
+                cooldown_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                for cd in cooldown_rows:
+                    if not isinstance(cd, dict):
+                        continue
+                    cd_engine = str(cd.get('engine') or '')
+                    cd_aid = str(cd.get('account_id') or '')
+                    if not cd_engine or not cd_aid:
+                        continue
+                    cooldown_map.setdefault((cd_engine, cd_aid), []).append(cd)
+                    if (cd_engine, cd_aid) in covered_keys:
+                        continue
+                    # WorkBuddy 双引擎名视为同一账号，已登记过则不再重复追加。
+                    if is_workbuddy_engine(cd_engine) and cd_aid in covered_workbuddy_accounts:
+                        continue
+                    cd_site = (
+                        workbuddy_engine_site(cd_engine)
+                        if is_workbuddy_engine(cd_engine) else ''
+                    )
+                    target = {
+                        'engine': cd_engine,
+                        'account_id': cd_aid,
+                        'account_label': str(cd.get('account_name') or cd_aid),
+                        'site': cd_site,
+                        'cooldowns': [],
+                    }
+                    covered_keys.add((cd_engine, cd_aid))
+                    if is_workbuddy_engine(cd_engine):
+                        covered_workbuddy_accounts.add(cd_aid)
+                    cycle_entries.append((cd_engine, cd_aid, target, cd_site))
+
+                if cycle_entries:
+                    now_cycle = time.time()
+                    expired_map = await asyncio.to_thread(_expired_cooldown_map, now_cycle)
+                    await _attach_cycle_usage(
+                        [(eng_c, aid_c, target_c) for eng_c, aid_c, target_c, _site in cycle_entries],
+                        cooldown_map, expired_map, now_cycle)
+                    for eng_c, aid_c, target_c, site_c in cycle_entries:
+                        account_cycles.append({
+                            'engine': eng_c,
+                            'account_id': aid_c,
+                            'site': site_c,
+                            'cycle_usage': target_c.get('cycle_usage'),
+                            'cooldowns': target_c.get('cooldowns'),
+                        })
+            except Exception:
+                # 周期补齐只是增强信息，异常时保持原有 analytics_only 契约不变。
+                account_cycles = []
+
+            payload = {
                 "ok": True,
                 "days": analytics_days,
                 "analytics": analytics,
                 "usage": analytics,
                 "analytics_only": True,
             }
+            # 无任何已登记/活跃冷却账号时省略字段，保持既有轻量响应结构兼容。
+            if account_cycles:
+                payload["account_cycles"] = account_cycles
+            return payload
 
         # 预先识别多账号引擎以决定是否并入顶层并发查询；单账号引擎保持零额外子进程与零额外耗时
         stream_force = bool(stream_multi and force_quota)
@@ -7014,6 +8653,18 @@ def build_api_app(
             # 关闭显示且没有导入来源时完全跳过，既不探测本机网关，也不读写快照缓存。
             if not show_local_gateways and not imported_sources:
                 return None
+            if stream_force:
+                # 流式强刷只读已有缓存快照，命中后把强刷探测交给后台单飞任务。
+                cached_gateways = await usage_gateways.peek()
+                if cached_gateways is not None:
+                    nonlocal refresh_queued
+                    if _schedule_bg_quota_scope_refresh('gateways') is not None:
+                        refresh_queued = True
+                    return cached_gateways
+                # 纯冷启动没有任何缓存快照时才同步强刷兜底一次，避免返回空白网关状态。
+                return await usage_gateways.get(
+                    lambda: None, lambda: gb.usage_gateways_snapshot(db, force=True),
+                    True, warm_after=None, auto_refresh=False)
             return await usage_gateways.get(
                 lambda: None, lambda: gb.usage_gateways_snapshot(db, force=force_quota),
                 force_quota, warm_after=None, auto_refresh=bool(force_quota))
@@ -7123,9 +8774,14 @@ def build_api_app(
             if ex["id"] != "auto"
         ]
         quotas, quota_forecasts = await asyncio.to_thread(attach_quota_forecasts, db, quotas)
+        # 已装饰账号名称与模型倍率后的统计行，供 WorkBuddy 积分池解析近期真实付费模型。
+        analytics_rows = analytics.get("by_account") if isinstance(analytics, dict) else None
         enriched_quotas: list[dict[str, Any]] = []
         for raw_q in quotas:
             q = {k: v for k, v in raw_q.items() if k != "accounts_quotas"}
+            # 非 WorkBuddy 引擎若原始卡片自带合法的倍率提示字典，后续原样透传。
+            original_rate_hint = (q.get("credit_rate_hint")
+                                  if isinstance(q.get("credit_rate_hint"), dict) else None)
             eng_name = str(q.get("engine") or "")
             grp = engine_groups.get(eng_name)
             if grp is None and eng_name:
@@ -7197,8 +8853,50 @@ def build_api_app(
                     except Exception:
                         q_aid = ""
                 _attach_account_activity(q, str(q.get("engine") or eng_name), q_aid, usage_map, cooldown_map)
+            if is_workbuddy_engine(eng_name):
+                # WorkBuddy 家族按引擎固定站点独立解析真实付费模型倍率提示；
+                # 无统计行（quotas_only）时仅命中内存缓存即返回，冷缓存未命中改为后台预热不阻塞响应。
+                hint: dict[str, Any] | None = None
+                if analytics_rows is None:
+                    cache_hit, cached_hint = _peek_credit_rate_hint(eng_name, grp)
+                    if cache_hit:
+                        hint = cached_hint
+                    else:
+                        _schedule_credit_rate_hint_prewarm(eng_name, grp)
+                else:
+                    try:
+                        hint = await asyncio.to_thread(
+                            _resolve_pool_credit_rate_hint, eng_name, grp, analytics_rows)
+                    except Exception:
+                        hint = None
+                if isinstance(hint, dict):
+                    q["credit_rate_hint"] = hint
+            elif original_rate_hint is not None:
+                q["credit_rate_hint"] = original_rate_hint
             enriched_quotas.append(q)
         quotas = enriched_quotas
+        if not quotas_only:
+            # 非快速路径才补充周期用量；卡片已在上面浅拷贝，绝不原地写回多账号缓存。
+            cycle_entries: list[tuple[str, str, dict[str, Any]]] = []
+            for quota_card in quotas:
+                if not isinstance(quota_card, dict):
+                    continue
+                eng_q = str(quota_card.get("engine") or "")
+                for account_card in quota_card.get("accounts_quotas") or []:
+                    if isinstance(account_card, dict):
+                        cycle_entries.append((
+                            eng_q, str(account_card.get("account_id") or ""), account_card))
+                q_aid = str(quota_card.get("active_account_id") or quota_card.get("account_id") or "")
+                if not q_aid and eng_q:
+                    try:
+                        q_aid = str(ea.active(db, eng_q) or "")
+                    except Exception:
+                        q_aid = ""
+                cycle_entries.append((eng_q, q_aid, quota_card))
+            if cycle_entries:
+                now_cycle = time.time()
+                expired_map = await asyncio.to_thread(_expired_cooldown_map, now_cycle)
+                await _attach_cycle_usage(cycle_entries, cooldown_map, expired_map, now_cycle)
         providers_with_remote_quotas = []
         for provider in providers:
             # 合并前先固化渠道自身的额度配置，避免实时快照覆盖掉持久化配置。

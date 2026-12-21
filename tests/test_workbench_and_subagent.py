@@ -167,7 +167,7 @@ def test_subagent_native_stream_and_permission(workspace, monkeypatch, parent, r
         assert env['TAILAI_SUBAGENT_DEPTH'] == '1'
         if agent == 'claude':
             assert cmd[0] == '/usr/local/bin/claude'
-            assert env['TEST_EXIT'] == 'residential'
+            assert env['TEST_EXIT'] == 'home_att'
         else:
             assert cmd[:2] == ('/usr/local/bin/codex', 'exec')
             if agent == 'astra':
@@ -179,7 +179,7 @@ def test_subagent_native_stream_and_permission(workspace, monkeypatch, parent, r
     events = []
     report = asyncio.run(harness.run_harness_subagent(agent, '检查', str(workspace), requested,
                           exit_router=Router(agent == 'claude'), on_progress=events.append))
-    assert report['exit_id'] == ('residential' if agent == 'claude' else 'direct')
+    assert report['exit_id'] == ('home_att' if agent == 'claude' else 'oracle_sg')
     assert report['ok'] and report['permission_mode'] == expected and '子任务结果' in report['formatted_report'] and events
     if agent == 'claude':
         blocked = asyncio.run(harness.run_harness_subagent(agent, '检查', str(workspace), exit_router=Router(False)))
@@ -455,7 +455,7 @@ def test_custom_harness_lifecycle(workspace, monkeypatch, protocol):
     def save(exit_id):
         return providers.upsert_custom_provider(db, 'Example', 'https://example.test', 'test', protocol, exit_id,
                                                ['remote'], 'remote', 'custom_demo')['id']
-    pid = save('direct')
+    pid = save('oracle_sg')
     assert pid not in {row['id'] for row in harness.list_available_harnesses(db)}
     for name in (pid, 'example'):
         assert harness.resolve_harness_spec(name, db=db) == (pid, 'remote', '')
@@ -492,26 +492,26 @@ def test_exit_config_merge_and_env(monkeypatch):
     for key in ('HUB_EXITS_JSON', 'HUB_UPSTREAM_PROXY'):
         monkeypatch.delenv(key, raising=False)
     assert set(hub_config.merge_exits()) == set(hub_config.DEFAULT_EXITS)
-    assert hub_config.get_default_direct_exit_id() == 'direct'
+    assert hub_config.get_default_direct_exit_id() == 'oracle_sg'
     assert hub_config.get_default_direct_exit_id({'lan': {'mode': 'direct'}}) == 'lan'
     assert hub_config.get_default_direct_exit_id({'lan': {'mode': 'socks5'}}) == 'direct'
 
     monkeypatch.setenv('HUB_EXITS_JSON', json.dumps({
         'corp_http': {'mode': 'http', 'upstream_host': '127.0.0.1', 'upstream_port': 3128},
-        'residential': {'upstream_port': 1082},
+        'home_att': {'upstream_port': 1082},
     }))
     monkeypatch.setenv('HUB_UPSTREAM_PROXY', 'socks5://127.0.0.1:1080')
     merged = hub_config.merge_exits({
-        'residential': {'upstream_port': 1081},
-        'proxy_c': {'deleted': True},
-        'direct': {'deleted': True},
+        'home_att': {'upstream_port': 1081},
+        'jiaren_us': {'deleted': True},
+        'oracle_sg': {'deleted': True},
         'auto': {'deleted': True},
         'lan_direct': {'mode': 'direct', 'name': '局域网直连'},
     })
     assert merged['corp_http']['mode'] == 'http' and merged['corp_http']['fail_closed'] is True
-    assert merged['residential']['upstream_port'] == 1081 and merged['residential']['mode'] == 'socks5'
+    assert merged['home_att']['upstream_port'] == 1081 and merged['home_att']['mode'] == 'socks5'
     assert merged['upstream']['mode'] == 'socks5' and merged['upstream']['upstream_port'] == 1080
-    assert 'proxy_c' not in merged and 'direct' in merged and 'auto' in merged
+    assert 'jiaren_us' not in merged and 'oracle_sg' in merged and 'auto' in merged
     assert merged['lan_direct']['mode'] == 'direct' and merged['lan_direct']['upstream_port'] == 0
     # 默认出口表不被合并结果污染
     assert 'lan_direct' not in hub_config.DEFAULT_EXITS
@@ -544,9 +544,9 @@ def test_dynamic_exit_resolution():
     """resolve_effective_exit_id 支持动态出口表与 direct 别名。"""
     table = {
         'lan': {'mode': 'direct'},
-        'corp': {'mode': 'http', 'upstream_host': '10.0.0.2', 'upstream_port': 3128},  # privacy-audit: ignore
+        'corp': {'mode': 'http', 'upstream_host': '10.0.0.2', 'upstream_port': 3128},
     }
-    assert hub_config.resolve_effective_exit_id('direct', 'claude') == 'direct'
+    assert hub_config.resolve_effective_exit_id('direct', 'claude') == 'oracle_sg'
     assert hub_config.resolve_effective_exit_id(None, 'codex', None, exits=table) == 'lan'
     assert hub_config.resolve_effective_exit_id('direct', 'claude', exits=table) == 'lan'
     assert hub_config.resolve_effective_exit_id('corp', 'claude', exits=table) == 'corp'
@@ -578,7 +578,7 @@ def test_admin_panel_url_and_node_name(monkeypatch):
     monkeypatch.setenv('HUB_ADMIN_PANEL_URL', 'https://admin.example.test/console')
     assert hub_config.get_admin_panel_url() == 'https://admin.example.test/console'
     assert hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': ''})) == ''
-    assert hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': 'http://10.0.0.2:9443/'})) == 'http://10.0.0.2:9443/'  # privacy-audit: ignore
+    assert hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': 'http://10.0.0.2:9443/'})) == 'http://10.0.0.2:9443/'
     with pytest.raises(ValueError):
         hub_config.get_admin_panel_url(_FakeSettingsDB({'admin_panel_url': 'ftp://panel.test'}))
     monkeypatch.setenv('HUB_ADMIN_PANEL_URL', 'panel.example.test')
@@ -662,14 +662,14 @@ def test_thesis_rule_lock_override(workspace):
 def test_exit_router_reload_and_direct_fallback():
     """reload_exits 热更新出口并保留统计，默认直连出口随表变化。"""
     base = {
-        'direct': {'id': 'direct', 'name': '直出', 'mode': 'direct'},
+        'oracle_sg': {'id': 'oracle_sg', 'name': '直出', 'mode': 'direct'},
         'dead': {'id': 'dead', 'name': 'Dead', 'mode': 'socks5', 'upstream_host': '127.0.0.1', 'upstream_port': 19998},
     }
     router = LocalExitProxyRouter(port=0, exits=base)
-    assert router.pty_exit_id == 'direct'
+    assert router.pty_exit_id == 'oracle_sg'
     router._stats['dead']['tx_bytes'] = 42
     router.pty_exit_id = 'dead'
-    router.snapshot.value = [{'id': 'direct'}]
+    router.snapshot.value = [{'id': 'oracle_sg'}]
 
     router.reload_exits({'dead': dict(base['dead']), 'lan': {'id': 'lan', 'name': '局域网', 'mode': 'direct'}})
     assert set(router.exits) == {'dead', 'lan'} and router.pty_exit_id == 'dead'

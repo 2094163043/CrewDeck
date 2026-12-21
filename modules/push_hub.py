@@ -22,9 +22,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-# remind：长任务运行中/完工/待回答催办等精细提醒；relay：跨会话接力流转通知；
+# remind：长任务运行中/完工提醒；question_remind：待回答催办；relay：跨会话接力流转通知；
 # action_approval：高危动作待审批；event_trigger：事件触发器巡检通知。
-_EVENT_TYPES = ('done', 'needs_confirm', 'error', 'dots', 'pc_done', 'remind', 'relay',
+_EVENT_TYPES = ('done', 'needs_confirm', 'error', 'dots', 'pc_done', 'remind', 'question_remind', 'relay',
                 'action_approval', 'event_trigger')
 _LEVELS = ('timeSensitive', 'active', 'passive')
 _FORMATS = ('generic', 'ntfy', 'feishu')
@@ -265,6 +265,9 @@ class PushHubManager:
             _QUESTION_TIMEOUT_DEFAULT, *_QUESTION_TIMEOUT_RANGE)
         if isinstance(saved.get('events'), dict):
             config['events'].update({k: v for k, v in saved['events'].items() if k in _EVENT_TYPES})
+            # 旧配置只有合并的 remind 开关：拆出 question_remind 时沿用原开关值。
+            if 'question_remind' not in saved['events'] and isinstance(saved['events'].get('remind'), bool):
+                config['events']['question_remind'] = saved['events']['remind']
         for channel in ('bark', 'webhook'):
             if isinstance(saved.get(channel), dict):
                 config[channel].update({k: v for k, v in saved[channel].items()

@@ -4,23 +4,39 @@
 
 # CrewDeck
 
-**v1.4.0 · 本机桌面 & VPS 服务器双模式 AI 班组工作台**
+**v1.4.3 · 本机桌面 & VPS 服务器双模式 AI 班组工作台**
 
 [English](README.md) · **简体中文**
 
-[![版本](https://img.shields.io/badge/version-v1.4.0-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.4.0)
+[![版本](https://img.shields.io/badge/version-v1.4.3-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.4.3)
 [![Release](https://img.shields.io/github/v/release/2094163043/CrewDeck?style=flat-square&label=release)](https://github.com/2094163043/CrewDeck/releases/latest)
 [![下载量](https://img.shields.io/github/downloads/2094163043/CrewDeck/total?style=flat-square&logo=github)](https://github.com/2094163043/CrewDeck/releases)
 [![许可证](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#6-从源码docker-与-systemd-运行)
 
-[AI 安装](#ai-setup) · [运行条件](#requirements) · [架构与预览](#architecture) · [v1.4.0](#v140) · [下载](#downloads) · [运行](#run) · [文档](#docs)
+[为什么做它](#why) · [AI 安装](#ai-setup) · [运行条件](#requirements) · [架构与预览](#architecture) · [v1.4.0](#v140) · [下载](#downloads) · [运行](#run) · [文档](#docs)
 
 </div>
 
 <p align="center">
   <img alt="CrewDeck v1.4.0 3D 柴犬展台头图：本机桌面与 VPS 服务器双模式 AI 班组工作台" src="docs/images/00-hero-showcase.png" width="100%">
 </p>
+
+<a id="why"></a>
+
+## 为什么做这个工作台（一点折腾思路）
+
+手头同时用上三四个原生 AI 编程 CLI 和几家不同的 API 渠道之后，我越来越觉得日常干活的姿势不太对：不同模型脾气差很多，有的擅长把模糊想法聊透、把控架构边界，有的胜在速度快、额度划算，适合并发搬砖；但它们各自散在不同的终端黑框里，还各有各的 5 小时窗、周限额和 429 冷却周期。结果往往变成人坐在屏幕前开一堆窗口，来回复制粘贴背景、盯着哪家限流了手动切号、改完再挨个去核对。人不像是在用 AI，倒成了给几个 AI 跑腿的传话筒和调度员。
+
+这也是为什么我一直不太感冒“拉个群让几个 Agent 互相开会讨论”的那种多智能体——真正在项目里写代码，群聊只会制造一堆来回客套的废话和上下文噪音。我更顺手的配合方式像带一个开发班组（这也是 CrewDeck 名字的由来）：主对话里只坐一个最懂我意图、全局感最好的模型当**主审**，我只跟它一个人把目标聊透；方案定下来后，由它拆成互不干扰的子单，分头派给后台不同渠道的引擎去并行干活。
+
+重度跑这套模式之后，有几条交过不少 Token 学费才定下来的规矩，被我直接焊进了系统里：
+
+第一条是**别轻信子代理的嘴，也别让同一个模型审自己刚写的代码**。同一个模型写完再自审，几乎必然顺着同一套盲区滑过去，甚至测试没跑通就敢报“已全部修复”。所以我把验收卡成了硬闭环：子单交卷先在后台自动跑客观验证命令，没过直接在原会话打回重改，别拿半成品和几千行报错日志来塞满主对话；命令过了再做异构盲审，最后主审只看真实的文件净变更拍板。
+
+第二条是**视野归主控，权限归单子，额度得是明白账**。开多路并行最怕互相踩踏乱改文件，所以主对话虽然看得见全局，但派出去的每张单子都锁了路径范围，撞上同目录并发就自动隔离工作区、完工再做三方合并。至于多代理吃额度的问题，与其为了不断片去硬撑一个几千轮不关的超长对话、任由频繁回传的子任务消息打碎前缀缓存，不如把长期习惯和共享规则（`AGENTS.md`）抽出来跨会话复用，脏日志关在子任务内部消化，再用自动压缩和本地账本盯住每次调用的缓存命中率与账号冷却，花在哪一目了然。
+
+再往后就是顺理成章的偷懒了：把这套底座做成桌面和云服务器同源，在电脑前聊完派下去的大单，出门合上盖子，路上掏出手机扫个码，或者在微信、飞书、Telegram 里收到主审推过来的待确认项点一下，活儿就能接着往下跑。开源出来，也是想把这套“把人从 AI 保姆变回拍板人”的思路和现成底座分享给有同样痛点的朋友。
 
 <a id="ai-setup"></a>
 
@@ -29,7 +45,7 @@
 **直接复制下面这段提示词，发给任意 AI 编程助手（Claude Code / Codex / Cursor / Antigravity / Pi 等）：**
 
 ```text
-请帮我在这台电脑或云服务器上下载、安装并上手使用 CrewDeck v1.4.0。
+请帮我在这台电脑或云服务器上下载、安装并上手使用 CrewDeck v1.4.3。
 
 开始前先阅读 CrewDeck 仓库中的 docs/AGENT_START.md 与 docs/WORKFLOW_INTERVIEW.md。
 然后检测我的硬件与软件环境：操作系统、CPU 核心数、可用内存（运存 RAM）、
@@ -37,7 +53,7 @@
 用通俗的话告诉我这台机器适合哪一档配置、需要多少 CPU / 内存 / 硬盘。
 
 接着询问我希望怎么用，并帮我二选一：
-1) 本机电脑（local 模式）：优先从 GitHub Releases v1.4.0 直接下载 Windows .exe、
+1) 本机电脑（local 模式）：优先从 GitHub Releases v1.4.3 直接下载 Windows .exe、
    macOS .dmg 或 Linux .AppImage / .deb 桌面安装包（已内嵌后端引擎，双击即用）；
    也可以 git clone 源码后运行 start.bat / start.command / start.sh。
 2) 云服务器（vps 模式）：推荐用 Docker Compose 或单实例 systemd 部署（监听 18880），
@@ -57,7 +73,7 @@
 ```yaml
 repo: https://github.com/2094163043/CrewDeck
 release_latest: https://github.com/2094163043/CrewDeck/releases/latest
-release_tag_v1_4_0: https://github.com/2094163043/CrewDeck/releases/tag/v1.4.0
+release_tag_v1_4_3: https://github.com/2094163043/CrewDeck/releases/tag/v1.4.3
 modes:
   local:
     intent: 本机桌面 / 个人电脑

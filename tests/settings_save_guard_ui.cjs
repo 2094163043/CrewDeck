@@ -72,7 +72,7 @@ async function startServer() {
 }
 
 function findChromium() {
-  return [process.env.CHROMIUM_BIN, process.env.TAILAI_CHROMIUM, '/tmp/chromium', '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(file => file && fs.existsSync(file));  // privacy-audit: ignore
+  return [process.env.CHROMIUM_BIN, process.env.TAILAI_CHROMIUM, '/tmp/chromium', '/data/apps/tail-ai-hub/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(file => file && fs.existsSync(file));  // privacy-audit: ignore
 }
 
 async function launchChromium() {

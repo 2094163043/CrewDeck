@@ -52,9 +52,9 @@ async function testModePopover(gatewayAtStartup=false){
     positionModelMenu=()=>{testPop.style.maxHeight='624px';};syncModelPopoverScroll=()=>{};
     syncControlsUI=syncModeChip;saveUiPrefs=patch=>Object.assign(state.uiPrefs,patch);
     apiFetch=async()=>({harnesses:[{id:'codex',installed:true,logged_in:true}]});bindModePopover();Object.assign(globalThis,{state,subagentOptions,replaceEngines,nativeAccountCatalogs,nativeCliEngines,renderModePopover});`),env);
-  const engine=(id,models)=>({id,name:id,default_model:models[0],preset_models:models.map(id=>({id})),efforts:['','xhigh'],default_exit:'direct',installed:true,logged_in:true});
+  const engine=(id,models)=>({id,name:id,default_model:models[0],preset_models:models.map(id=>({id})),efforts:['','xhigh'],default_exit:'oracle_sg',installed:true,logged_in:true});
   env.state.engines=[{...engine('codex',['gpt-6.2-astra','other']),logged_in:false},engine('agy',['gemini-4-neon-low','gemini-4-neon-high']),{...engine('custom_example',['remote']),is_custom:true},{...engine('glm',['glm']),logged_in:false}];
-  env.state.exits=[{id:'direct',name:'甲骨文新加坡直出',label:'错误字段'}];env.state.uiPrefs.show_unauth_engines=false;
+  env.state.exits=[{id:'oracle_sg',name:'甲骨文新加坡直出',label:'错误字段'}];env.state.uiPrefs.show_unauth_engines=false;
   Object.assign(env.state.uiPrefs,{default_subagent:'codex',default_subagent_model:'gpt-6.2-astra',default_subagent_effort:'high'});
   env.state.defaultSubagent='agy';assert.equal(env.subagentOptions().default_subagent_model,'gemini-4-neon-low');assert.equal(env.subagentOptions().default_subagent_effort,'');env.state.defaultSubagent='codex';
   const choose=(key,val)=>{
@@ -67,7 +67,7 @@ async function testModePopover(gatewayAtStartup=false){
     const native=['','gpt-6.2-astra','gpt-5.4','gpt-5.3-codex','gpt-5.4-mini','o3','o4-mini']
       .map(id=>({id,label:id||'Codex 默认模型'}));
     native[5].efforts=['','low','high'];
-    env.state.engineAccounts={codex:{active:'key',items:[{id:'default',name:'默认账号'},{id:'key',name:'example'}]}};
+    env.state.engineAccounts={codex:{active:'key',items:[{id:'default',name:'默认账号'},{id:'key',name:'NPU365'}]}};
     env.state.gatewayBindings={codex:{key:binding}};
     env.state.selectedEngine='codex';env.state.selectedModel='remote';
     Object.assign(env.state.uiPrefs,{default_subagent_account:'default',subagent_account_locks:{codex:'default'},default_subagent_model:'',default_subagent_effort:''});

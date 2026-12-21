@@ -20,9 +20,9 @@ from modules.im_channels import IMChannelManager, render_question_for_im
 from modules.im_protocols import IMProtocolError, InboundIMMessage
 from modules.im_routes import register_im_routes
 
-WECHAT_SECRET = 'wechat-secret-1234567890'  # privacy-audit: ignore
-FEISHU_SECRET = 'feishu-secret-1234567890'  # privacy-audit: ignore
-TELEGRAM_SECRET = '123456:telegram-secret-1234567890'  # privacy-audit: ignore
+WECHAT_SECRET = 'wechat-secret-1234567890'
+FEISHU_SECRET = 'feishu-secret-1234567890'
+TELEGRAM_SECRET = '123456:telegram-secret-1234567890'
 
 
 def run(coro):
@@ -377,9 +377,6 @@ def test_merge_state_restores_invalid_known_fields_from_default_template():
 def test_current_hub_state_merges_through_readonly_connection():
     db_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                            'data', 'hub.db')
-    # 开源仓不携带本地运行态数据库，缺失时跳过现网状态兼容性校验。
-    if not os.path.exists(db_path):
-        pytest.skip('当前环境无本地 hub.db，跳过现网状态兼容性校验')
     # 只读连接与查询保护确保当前库不会在兼容性校验中被写入。
     connection = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
     try:

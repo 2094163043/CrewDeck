@@ -99,7 +99,7 @@ def test_today_timezone_fallback_for_legacy_config(monkeypatch):
 
 
 def test_native_model_probe_spec_registry():
-    expected = {'agy', 'codex', 'pi', 'openclaw', 'droid', 'workbuddy', 'workbuddy_intl'}
+    expected = {'agy', 'codex', 'pi', 'droid', 'workbuddy', 'workbuddy_intl'}
     assert is_dataclass(ams.ModelProbeSpec)
     assert set(ams.NATIVE_MODEL_PROBE_SPECS) == expected
     assert ams.NATIVE_SYNC_ENGINES == frozenset(expected)
@@ -184,7 +184,7 @@ def test_custom_provider_daily_first_use_dedup_next_day_and_manual(tmp_path, mon
         base_url='https://api.example.com/v1',
         api_key='sk-test-sync-key',
         protocol='openai-responses',
-        default_exit='direct',
+        default_exit='oracle_sg',
         models=['gpt-5.1'],
         default_model='gpt-5.1',
     )
@@ -263,7 +263,7 @@ def test_failure_backoff_and_manual_bypass(tmp_path, monkeypatch):
         base_url='https://api.example.com/v1',
         api_key='sk-test-backoff',
         protocol='openai-responses',
-        default_exit='direct',
+        default_exit='oracle_sg',
         models=['m1'],
         default_model='m1',
     )
@@ -343,6 +343,13 @@ def test_native_agy_and_static_claude_sync(tmp_path, monkeypatch):
 
 def test_droid_probe_cache_is_account_scoped_with_legacy_fallback(tmp_path, monkeypatch):
     db = HubDatabase(tmp_path / 'hub.db')
+
+    # 缺失哨兵需在 deepcopy 后保持单例身份，避免 get_setting 默认值拷贝影响兼容回退判断。
+    class _MissingSentinel:
+        def __deepcopy__(self, memo):
+            return self
+
+    monkeypatch.setattr(ams, '_MISSING_MODEL_CACHE', _MissingSentinel())
     fake_bin = tmp_path / 'droid'
     fake_bin.write_text('#!/bin/sh\n')
     monkeypatch.setitem(ams.ENGINE_SPECS['droid'], 'binary', str(fake_bin))
@@ -401,7 +408,7 @@ def test_http_routes_refresh_models_switch_and_official(tmp_path, monkeypatch):
         base_url='https://api.example.com/v1',
         api_key='sk-http-test',
         protocol='openai-responses',
-        default_exit='direct',
+        default_exit='oracle_sg',
         models=['gpt-5.1'],
         default_model='gpt-5.1',
     )
@@ -458,7 +465,7 @@ def test_http_routes_refresh_models_switch_and_official(tmp_path, monkeypatch):
     secret = 'sk-REDACTED'
     db.set_setting(
         cp.OFFICIAL_SETTING,
-        {'api_key': secret, 'default_exit': 'proxy_a', 'models': ['gpt-4.1-mini'], 'default_model': 'gpt-4.1-mini', 'updated_at': 1.0},
+        {'api_key': secret, 'default_exit': 'vmrack_us', 'models': ['gpt-4.1-mini'], 'default_model': 'gpt-4.1-mini', 'updated_at': 1.0},
     )
     transport = httpx.MockTransport(
         lambda req: httpx.Response(200, json={'data': [{'id': 'gpt-4.1-mini'}, {'id': 'gpt-6.2-sol'}]})

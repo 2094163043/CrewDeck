@@ -82,6 +82,30 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  // 剥离自动生成会话标题开头的冗余品牌前缀（如 “CrewDeck Hub ”、“TailAI Hub：”）。
+  // 与主对话 cleanSessionTitle 同口径：纯品牌名保留，剥离后有效字符不足 2 个则保留原文本。
+  function stripRedundantTitlePrefix(title) {
+    const prefixRe = /^(?:crewdeck(?:[\s\-_]*hub)?|tailai(?:[\s\-_]*hub)?)(?:[\s\-_]*(?:工作台|项目|应用))?(?:[\s:：\-—–/·|]+|的(?=\s*[\p{L}\p{N}]))/iu;
+    const brandOnlyRe = /^(?:crewdeck(?:[\s\-_]*hub)?|tailai(?:[\s\-_]*hub)?)(?:[\s\-_]*(?:工作台|项目|应用))?$/iu;
+    let current = String(title ?? '').trim();
+    while (current) {
+      if (brandOnlyRe.test(current)) break;
+      const stripped = current.replace(prefixRe, '').trim();
+      if (stripped === current) break;
+      const normalized = stripped.replace(/^的(?=\s*[\p{L}\p{N}])/u, '').trim();
+      const candidate = normalized || stripped;
+      if ((candidate.match(/[\p{L}\p{N}]/gu) || []).length < 2) break;
+      current = candidate;
+    }
+    return current;
+  }
+
+  function cleanMonitorTitle(title, fallback = '未命名会话') {
+    const cleaned = String(title ?? '').replace(/^(?:\s*@\[Quote\])+\s*/i, '').trim();
+    if (!cleaned) return fallback;
+    return stripRedundantTitlePrefix(cleaned) || fallback;
+  }
+
   // 统一东八区（UTC+8 / Asia/Shanghai）时间格式化
   function utc8Parts(ts) {
     // 服务端快照同时存在秒级与毫秒级时间戳，统一归一化后再转东八区
@@ -448,9 +472,10 @@
         : waitingDot + [previous ? '<span>耗时 ' + previous + '</span>' : '', updated ? '<span>更新 ' + updated + '</span>' : ''].filter(Boolean).join('<span class="job-time-sep">·</span>');
       const service = serviceDisplayName(t.engine, '');
       const serviceLine = [service, t.model || ''].filter(Boolean).join(' · ');
+      const jobTitle = cleanMonitorTitle(t.title, '未命名会话');
       html += '<article class="job-card' + wideClass + ' ' + (live ? 'is-live' : 'is-history') + ' ' + threadTone + '" data-thread="' + esc(t.id) + '">'
         + '<div class="job-head">'
-        + '<span class="job-title">' + threadLink(t.id, esc(t.title || '未命名会话')) + '</span>'
+        + '<span class="job-title">' + threadLink(t.id, esc(jobTitle)) + '</span>'
         + '<span class="job-status-pill ' + threadTone + '">' + esc(statusText) + '</span>'
         + '</div>'
         + '<div class="job-meta">'
@@ -549,9 +574,10 @@
         const upWaiting = !u.done && waiting;
         const upClass = u.done ? ' is-done' : upWaiting ? ' is-waiting' : ' is-running';
         const stateText = u.done ? '已完成' : upWaiting ? '等待接力' : '进行中';
-        html += '<div class="relay-upstream" title="' + esc(u.title || u.id || '上游') + '">'
+        const upTitle = cleanMonitorTitle(u.title || u.id || '上游', '上游');
+        html += '<div class="relay-upstream" title="' + esc(upTitle) + '">'
           + '<i class="relay-state-dot' + upClass + '" aria-hidden="true"></i>'
-          + '<span class="relay-upstream-title">' + esc(u.title || u.id || '上游') + '</span>'
+          + '<span class="relay-upstream-title">' + esc(upTitle) + '</span>'
           + '<span class="relay-upstream-state' + upClass + '">' + stateText + '</span></div>';
       });
       html += '</div><div class="relay-bridge' + bridgeClass + '"><svg viewBox="0 0 96 56" preserveAspectRatio="none" aria-hidden="true">';
@@ -562,7 +588,7 @@
       html += '<path class="relay-arrow-head" d="M85 22 L93 28 L85 34"/></svg>'
         + '<span class="relay-bridge-label">' + esc(bridgeText) + '</span></div>'
         + '<div class="relay-downstream" title="' + esc(relayMeta) + '">'
-        + '<span class="relay-downstream-title">' + esc(r.downstream && (r.downstream.title || r.downstream.id) || '下游') + '</span>'
+        + '<span class="relay-downstream-title">' + esc(cleanMonitorTitle(r.downstream && (r.downstream.title || r.downstream.id) || '下游', '下游')) + '</span>'
         + '<span class="relay-downstream-meta">' + esc(relayMeta) + '</span></div></div>';
     }
     wrap.innerHTML = html + '</div>';
@@ -903,7 +929,7 @@
           const p = ensurePlanet(t.engine, serviceDisplayName(t.engine, ''));
           const id = 'sat:thread:' + (t.id || ss.length);
           const live = isLiveThread(t);
-          smap.set(String(t.id), { id, kind: 'thread', planet_id: p.id, parent_planet_id: p.id, parent_sat_id: null, thread_id: t.id, run_id: '', label: t.title || '会话', engine: t.engine || p.engine, model: t.model || '', status: t.awaiting_input || t.needs_confirm ? 'waiting' : t.status || (live ? 'running' : 'idle'), task_kind: 'thread', round_index: 0, max_rounds: 0, is_rework: false, is_recent_terminal: !live && !!t.updated_at, alert: !!(t.awaiting_input || t.needs_confirm), tool_count: 0, changed_files_count: 0, elapsed_sec: t.elapsed_sec || 0, duration_ms: t.last_duration_ms || 0, activity_text: t.current_tool || '', created_at: t.created_at || 0, updated_at: t.updated_at || 0, finished_at: live ? null : t.updated_at });
+          smap.set(String(t.id), { id, kind: 'thread', planet_id: p.id, parent_planet_id: p.id, parent_sat_id: null, thread_id: t.id, run_id: '', label: cleanMonitorTitle(t.title, '会话'), engine: t.engine || p.engine, model: t.model || '', status: t.awaiting_input || t.needs_confirm ? 'waiting' : t.status || (live ? 'running' : 'idle'), task_kind: 'thread', round_index: 0, max_rounds: 0, is_rework: false, is_recent_terminal: !live && !!t.updated_at, alert: !!(t.awaiting_input || t.needs_confirm), tool_count: 0, changed_files_count: 0, elapsed_sec: t.elapsed_sec || 0, duration_ms: t.last_duration_ms || 0, activity_text: t.current_tool || '', created_at: t.created_at || 0, updated_at: t.updated_at || 0, finished_at: live ? null : t.updated_at });
           threadPlanet.set(String(t.id), p);
         }
         for (const wk of workers) {
@@ -961,7 +987,7 @@
       ps = ps.filter((p) => p.state !== 'idle' || Number(p.active_threads) > 0 || Number(p.running_subagents) > 0
         || Number(p.recent_returns) > 0 || Number(p.alert_count) > 0 || endpointOwners.has(p.id));
       const pids = new Set(ps.map((p) => p.id));
-      ss = ss.slice(0, MAX_SATELLITES).map((x, i) => ({ ...x, id: String(x.id || 'sat:' + i), planet_id: pids.has(x.planet_id) ? x.planet_id : ps[0]?.id, parent_planet_id: pids.has(x.parent_planet_id) ? x.parent_planet_id : ps[0]?.id }));
+      ss = ss.slice(0, MAX_SATELLITES).map((x, i) => ({ ...x, id: String(x.id || 'sat:' + i), planet_id: pids.has(x.planet_id) ? x.planet_id : ps[0]?.id, parent_planet_id: pids.has(x.parent_planet_id) ? x.parent_planet_id : ps[0]?.id, label: x.kind === 'thread' ? cleanMonitorTitle(x.label, '会话') : x.label }));
       ss = ss.filter((s) => pids.has(s.planet_id) && (isActiveStatus(s.status) || recentTerminal(s) || s.alert || streamEndpoints.has(s.id)));
       const sids = new Set(ss.map((x) => x.id));
       fs = fs.filter((f) => f && (pids.has(f.from_id) || sids.has(f.from_id)) && (pids.has(f.to_id) || sids.has(f.to_id))).slice(0, 128);
@@ -1307,7 +1333,10 @@
       const p = planets.find((x) => x.id === s.planet_id);
       const all = p ? p.allSats || [] : [];
       if (!all.length) return '<div class="tt-row"><span>会话</span><b>暂无环绕任务</b></div>';
-      return all.slice(0, 10).map((x) => '<div class="tt-row"><span>' + esc(x.kind === 'thread' ? '会话' : x.kind === 'review_subagent' ? '盲审子代理' : '子代理') + '</span><b title="' + esc(x.label || '') + '">' + esc(String(x.label || x.id).slice(0, 18)) + ' · ' + esc(statusDisplayName(x.status)) + '</b></div>').join('')
+      return all.slice(0, 10).map((x) => {
+        const label = x.kind === 'thread' ? cleanMonitorTitle(x.label, '会话') : String(x.label || '');
+        return '<div class="tt-row"><span>' + esc(x.kind === 'thread' ? '会话' : x.kind === 'review_subagent' ? '盲审子代理' : '子代理') + '</span><b title="' + esc(label) + '">' + esc(label.slice(0, 18)) + ' · ' + esc(statusDisplayName(x.status)) + '</b></div>';
+      }).join('')
         + (all.length > 10 ? '<div class="tt-row"><span>其余</span><b>+' + (all.length - 10) + '</b></div>' : '');
     }
     function streamRows(s) {
@@ -1445,8 +1474,178 @@
   }
   document.addEventListener('visibilitychange', onVisibility);
 
+  /* ───────── 副屏手动刷新按钮：纯图标旋转 → 短暂绿勾 → 自动复原 ───────── */
+  const REFRESH_FEEDBACK_STYLE_ID = 'mon-refresh-feedback-style';
+  function ensureRefreshFeedbackStyle() {
+    if (typeof document === 'undefined' || !document) return;
+    if (document.getElementById && document.getElementById(REFRESH_FEEDBACK_STYLE_ID)) return;
+    const head = document.head || document.documentElement;
+    if (!head || !head.appendChild || !document.createElement) return;
+    const style = document.createElement('style');
+    style.id = REFRESH_FEEDBACK_STYLE_ID;
+    style.textContent =
+      '@keyframes monRefreshSpin{to{transform:rotate(360deg)}}' +
+      '.mon-refresh-btn{width:28px;height:28px;min-width:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;overflow:hidden}' +
+      '.mon-refresh-btn .usage-refresh-ico{display:block;width:14px;height:14px;flex:0 0 auto}' +
+      '.mon-refresh-btn .usage-refresh-ico.is-spinning{animation:monRefreshSpin .8s linear infinite;transform-origin:50% 50%}' +
+      '.mon-refresh-btn.is-refresh-done{color:var(--ok);border-color:var(--ok)}' +
+      '.mon-refresh-btn.is-refresh-restoring{transition:none}' +
+      '@media (prefers-reduced-motion:reduce){.mon-refresh-btn .usage-refresh-ico.is-spinning{animation:none!important}}';
+    head.appendChild(style);
+  }
+
+  // 对齐共享 IconButtonFeedback 的纯图标反馈：只替换 SVG、不改按钮尺寸、完成态短暂绿勾后自动复原。
+  const monitorRefreshFeedback = (() => {
+    const DONE_MS = 1200;
+    const records = new WeakMap();
+    const reduced = () => {
+      try { return REDUCED_MOTION.matches === true; } catch (_) { return false; }
+    };
+    const motionStyle = () => (reduced() ? ' style="animation:none;will-change:auto"' : '');
+    const refreshSvg = (done = false, spinning = false) => {
+      const style = motionStyle();
+      if (done) {
+        return '<svg class="usage-refresh-ico usage-refresh-done-ico mon-refresh-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"' + style + '><path d="M3.5 8.5 6.5 11.5 12.5 5"/></svg>';
+      }
+      return '<svg class="usage-refresh-ico mon-refresh-ico' + (spinning ? ' is-spinning' : '') + '" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"' + style + '><path d="M13.5 6.5A5.5 5.5 0 1 0 13 11"/><path d="M13.5 2.5v4h-4"/></svg>';
+    };
+    const clearClasses = (btn) => {
+      btn.classList?.remove?.('is-busy', 'is-spinning', 'is-refresh-done', 'is-refresh-restoring', 'is-feedback-error');
+    };
+    const remember = (btn) => {
+      let record = records.get(btn);
+      if (!record) {
+        record = {
+          html: String(btn.innerHTML || '') || refreshSvg(),
+          title: btn.getAttribute?.('title') || '手动刷新快照',
+          aria: btn.getAttribute?.('aria-label') || '手动刷新快照',
+          timer: 0
+        };
+        records.set(btn, record);
+      }
+      return record;
+    };
+    const restore = (btn, opts = {}) => {
+      if (!btn || typeof btn !== 'object') return null;
+      const record = remember(btn);
+      if (record.timer) { clearTimeout(record.timer); record.timer = 0; }
+      clearClasses(btn);
+      btn.classList?.toggle?.('is-refresh-restoring', opts.restoring !== false);
+      btn.disabled = false;
+      btn.removeAttribute?.('aria-busy');
+      btn.setAttribute?.('title', record.title);
+      btn.setAttribute?.('aria-label', record.aria);
+      btn.innerHTML = record.html;
+      return btn;
+    };
+    const setBusy = (btn, opts = {}) => {
+      if (!btn || typeof btn !== 'object') return null;
+      const record = remember(btn);
+      if (record.timer) { clearTimeout(record.timer); record.timer = 0; }
+      clearClasses(btn);
+      btn.classList?.add?.('is-busy', 'is-spinning');
+      btn.disabled = true;
+      btn.setAttribute?.('aria-busy', 'true');
+      const tip = String(opts.busyTitle || '刷新中…');
+      btn.setAttribute?.('title', tip);
+      btn.setAttribute?.('aria-label', tip);
+      btn.innerHTML = refreshSvg(false, true);
+      return btn;
+    };
+    const setDone = (btn, opts = {}) => {
+      if (!btn || typeof btn !== 'object') return null;
+      const record = remember(btn);
+      if (record.timer) { clearTimeout(record.timer); record.timer = 0; }
+      clearClasses(btn);
+      btn.classList?.add?.('is-refresh-done');
+      btn.disabled = false;
+      btn.removeAttribute?.('aria-busy');
+      const tip = String(opts.doneTitle || '已刷新');
+      btn.setAttribute?.('title', tip);
+      btn.setAttribute?.('aria-label', tip);
+      btn.innerHTML = refreshSvg(true);
+      const requested = Number(opts.duration ?? opts.restoreMs ?? DONE_MS);
+      const duration = Number.isFinite(requested) ? Math.max(0, requested) : DONE_MS;
+      record.timer = setTimeout(() => {
+        if (records.get(btn) !== record) return;
+        restore(btn, { restoring: true });
+      }, duration);
+      return btn;
+    };
+    const setError = (btn, opts = {}) => {
+      if (!btn || typeof btn !== 'object') return null;
+      restore(btn, { restoring: false });
+      btn.classList?.add?.('is-feedback-error');
+      const tip = String(opts.errorTitle || opts.title || '刷新失败，请重试');
+      btn.setAttribute?.('title', tip);
+      btn.setAttribute?.('aria-label', tip);
+      return btn;
+    };
+    return Object.freeze({ setBusy, setDone, setError, restore });
+  })();
+
+  function monitorRefreshFeedbackTool() {
+    const shared = typeof globalThis !== 'undefined' ? globalThis.IconButtonFeedback : null;
+    if (shared && typeof shared.setBusy === 'function' && typeof shared.setDone === 'function') return shared;
+    return monitorRefreshFeedback;
+  }
+
+  function ensureMonitorRefreshButton() {
+    if (typeof document === 'undefined' || !document) return null;
+    let btn = document.getElementById ? document.getElementById('monRefreshBtn') : null;
+    if (!btn && document.querySelector) btn = document.querySelector('#monRefreshBtn');
+    if (!btn) {
+      const host = document.querySelector ? document.querySelector('.mon-top-right') : null;
+      if (!host || !document.createElement) return null;
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'monRefreshBtn';
+      btn.className = 'mon-top-btn mon-refresh-btn';
+      btn.setAttribute('title', '手动刷新快照');
+      btn.setAttribute('aria-label', '手动刷新快照');
+      btn.innerHTML = '<svg class="usage-refresh-ico mon-refresh-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13.5 6.5A5.5 5.5 0 1 0 13 11"/><path d="M13.5 2.5v4h-4"/></svg>';
+      const anchor = document.getElementById ? document.getElementById('themeBtn') : null;
+      if (anchor && anchor.parentNode && anchor.parentNode.insertBefore) anchor.parentNode.insertBefore(btn, anchor);
+      else if (host.appendChild) host.appendChild(btn);
+    }
+    // 纯图标 + 固定尺寸：忙碌/完成/复原只替换同尺寸 SVG，不写入文字、不撑宽按钮。
+    btn.setAttribute?.('data-icon-only', '1');
+    if (btn.style) {
+      btn.style.width = '28px';
+      btn.style.height = '28px';
+      btn.style.minWidth = '28px';
+      btn.style.padding = '0';
+      btn.style.display = 'inline-flex';
+      btn.style.alignItems = 'center';
+      btn.style.justifyContent = 'center';
+      btn.style.flex = '0 0 auto';
+      btn.style.overflow = 'hidden';
+    }
+    ensureRefreshFeedbackStyle();
+    if (!btn.__monRefreshBound && btn.addEventListener) {
+      btn.__monRefreshBound = true;
+      btn.addEventListener('click', () => { runMonitorManualRefresh(btn); });
+    }
+    return btn;
+  }
+
+  async function runMonitorManualRefresh(btn) {
+    if (!btn || btn.disabled) return false;
+    const feedback = monitorRefreshFeedbackTool();
+    feedback.setBusy(btn);
+    let ok = false;
+    try {
+      const data = await refresh();
+      ok = Boolean(data);
+    } catch (_) { ok = false; }
+    if (ok) feedback.setDone(btn, { duration: 1200 });
+    else feedback.setError(btn, { errorTitle: '刷新失败，请重试' });
+    return ok;
+  }
+
   /* ───────── 顶栏交互 ───────── */
   function bindTopbar() {
+    ensureMonitorRefreshButton();
     document.querySelectorAll('.seg-btn').forEach((b) => {
       b.addEventListener('click', () => setView(b.dataset.view));
     });

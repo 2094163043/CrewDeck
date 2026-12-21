@@ -519,7 +519,9 @@ html.mc-paused .ux-undo-toast{animation:none}
     const rows = selAll('.ux-palette-item', palette.list);
     rows.forEach((row, i) => row.classList.toggle('is-on', i === palette.index));
     const on = rows[palette.index];
-    if (on && typeof on.scrollIntoView === 'function') on.scrollIntoView({ block: 'nearest' });
+    if (on && typeof scrollChildIntoContainer === 'function') {
+      scrollChildIntoContainer(palette.list, on, { block: 'nearest' });
+    }
   }
 
   function runPaletteItem(item) {

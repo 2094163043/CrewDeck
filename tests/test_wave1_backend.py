@@ -179,7 +179,7 @@ def test_turn_exit_error(tmp_path, monkeypatch):
     tid = db.create_thread(workspace_dir=str(tmp_path))['id']
 
     async def run():
-        await runner.start_turn(tid, '问题', 'agy', exit_choice='direct')
+        await runner.start_turn(tid, '问题', 'agy', exit_choice='oracle_sg')
         await runner._active_tasks[tid]
 
     asyncio.run(run())

@@ -76,7 +76,7 @@ const bootstrap = {
   custom_providers: [],
   exits: [
     { id: 'auto', name: '智能分流', short_name: '智能分流', mode: 'direct' },
-    { id: 'direct', name: '新加坡直连', short_name: '新加坡直连', mode: 'direct' },
+    { id: 'oracle_sg', name: '新加坡直连', short_name: '新加坡直连', mode: 'direct' },
   ],
   pc_hosts: [],
   pc_sessions_deferred: true,
@@ -231,7 +231,7 @@ function findChromium() {
     process.env.CHROMIUM_BIN,
     process.env.TAILAI_CHROMIUM,
     '/tmp/chromium',
-    '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
+    '/data/apps/tail-ai-hub/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
   ].find(file => file && fs.existsSync(file));

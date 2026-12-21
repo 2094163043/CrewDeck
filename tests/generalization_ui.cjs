@@ -17,8 +17,8 @@ const bootstrap = {
   threads:[], engine_accounts:{}, context_windows:{}, engines:[],
   workspaces:[{id:'demo', name:'测试项目', path:'/test/demo'}],
   exits:[
-    {id:'direct', name:'Oracle SG', short_name:'新加坡直出', mode:'direct'},
-    {id:'proxy_a', name:'PROXY_LEGACY L2 美国', short_name:'PROXY_LEGACY L2', mode:'socks5', upstream_host:'127.0.0.1', upstream_port:1080},
+    {id:'oracle_sg', name:'Oracle SG', short_name:'新加坡直出', mode:'direct'},
+    {id:'vmrack_us', name:'VMRACK L2 美国', short_name:'VMRACK L2', mode:'socks5', upstream_host:'127.0.0.1', upstream_port:1080},
   ],
   custom_providers:[{id:'custom_deepseek', name:'DeepSeek 官方', has_key:true, base_url:'https://api.deepseek.com/v1', models:['deepseek-chat']}],
   remote_quota_presets:[
@@ -185,7 +185,7 @@ async function scenario(viewport) {
       return;
     }
     if (tab === 'network') {
-      check(!one('[data-del-exit="direct"]'), '默认直连出口不应出现隐藏/删除按钮');
+      check(!one('[data-del-exit="oracle_sg"]'), '默认直连出口不应出现隐藏/删除按钮');
       const form = one('form[data-custom-exit-form]');
       check(form, '自定义出口表单缺失');
       setField(form, 'id', 'corp_http');

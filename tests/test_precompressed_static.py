@@ -54,7 +54,7 @@ async def _raw_request(app, *, method="GET", headers=None, query=b""):
         "root_path": "",
         "headers": raw_headers,
         "client": ("127.0.0.1", 50000),
-        "server": ("127.0.0.1", 18889),
+        "server": ("127.0.0.1", 18881),
     }
     messages = []
 

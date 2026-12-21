@@ -54,14 +54,19 @@ def _make_exec(path: Path, content: str) -> str:
 
 # ---------- CLI_CATALOG 结构 ----------
 
-def test_catalog_has_26_items_and_tiers():
-    assert len(CLI_CATALOG) == 26
+def test_catalog_has_24_items_and_tiers():
+    assert len(CLI_CATALOG) == 24
     tiers = {"core": 0, "discovered": 0}
     for item in CLI_CATALOG:
         tiers[item["tier"]] += 1
-    assert tiers["core"] == 12
+    assert tiers["core"] == 10
     assert tiers["discovered"] == 14
+    catalog_ids = {item["id"] for item in CLI_CATALOG}
     assert "deepseek" in {item["id"] for item in CLI_CATALOG if item["tier"] == "core"}
+    assert "muse" not in catalog_ids and "openclaw" not in catalog_ids
+    qoder = next(item for item in CLI_CATALOG if item["id"] == "qoder")
+    assert qoder["login_cmd"] == ["login"] and qoder["status_cmd"] == ["status"]
+    assert qoder["config_dir_flag"] == "--config-dir"
 
 
 # ---------- 扫描与启停 ----------
@@ -76,7 +81,7 @@ def test_scan_with_fake_headless_and_acp(db, fake_bin_dir):
     _make_exec(fake_bin_dir / "qwen", acp_script)
 
     result = scan_discovered_clis(db, extra_search_dirs=[str(fake_bin_dir)])
-    assert result["core_count"] == 12
+    assert result["core_count"] == 10
     assert result["discovered_count"] == 38
 
     gemini = next(i for i in result["items"] if i["id"] == "gemini")
@@ -131,7 +136,9 @@ def test_explicit_disable_persists_and_installed_summary_includes_disabled_cli(d
     assert gemini["enabled"] is False
     assert "ext:gemini" not in {e["engine_id"] for e in get_enabled_discovered_engines(db, dirs)}
 
-    installed = get_installed_discovered_clis(db, dirs)
+    installed = get_installed_discovered_clis(
+        db, dirs, {"gemini": {"logged_in": False, "auth_detail": "未检测到登录凭据"}},
+    )
     summary = next(c for c in installed if c["id"] == "gemini")
     assert summary == {
         "id": "gemini", "engine_id": "ext:gemini", "name": gemini["name"],
@@ -139,6 +146,8 @@ def test_explicit_disable_persists_and_installed_summary_includes_disabled_cli(d
         "version": "1.0.0", "protocol": "acp", "acp": False,
         "binary_path": str(fake_bin_dir / "gemini"),
         "default_exit": gemini["default_exit"], "custom": False,
+        "login_cmd": str(fake_bin_dir / "gemini"),
+        "logged_in": False, "auth_detail": "未检测到登录凭据",
     }
 
     toggle_discovered_cli(db, "gemini", True)
@@ -162,16 +171,17 @@ def test_installed_summary_includes_custom_cli_and_excludes_core(db, fake_bin_di
     assert by_id["mytool"]["custom"] is True
     assert by_id["mytool"]["engine_id"] == "ext:mytool"
     assert all(set(row) == {"id", "engine_id", "name", "vendor", "installed", "enabled",
-                            "version", "protocol", "acp", "binary_path", "default_exit", "custom"}
+                            "version", "protocol", "acp", "binary_path", "default_exit", "custom",
+                            "login_cmd", "logged_in", "auth_detail"}
                for row in summaries)
     assert not any(cli_id in {item["id"] for item in CLI_CATALOG if item["tier"] == "core"}
                    for cli_id in by_id)
 
 
 def test_toggle_discovered_cli(db):
-    row = toggle_discovered_cli(db, "qwen", True, default_exit="direct")
+    row = toggle_discovered_cli(db, "qwen", True, default_exit="oracle_sg")
     assert row["enabled"] is True
-    assert row["default_exit"] == "direct"
+    assert row["default_exit"] == "oracle_sg"
 
     result = scan_discovered_clis(db)
     qwen = next(i for i in result["items"] if i["id"] == "qwen")
@@ -345,7 +355,7 @@ def test_run_discovered_cli_env_pass_through(fake_bin_dir, monkeypatch):
 def test_official_snapshot_merges_extensions_without_core_duplicates(db):
     result = scan_discovered_clis(db, force=True)
     registry = result["acp_registry"]
-    assert registry["total_count"] == 47
+    assert registry["total_count"] == 46
     assert registry["extension_count"] == 36
     assert registry["using_snapshot"] is True
     assert registry["synced_at"] is None
@@ -371,7 +381,8 @@ def test_official_snapshot_merges_extensions_without_core_duplicates(db):
         assert row["protocol"] == "acp" and row["install_hint"]
         assert isinstance(row["arm64_compatible"], bool)
     assert all(row["tier"] == "core" for row in result["items"] if row["id"] in {
-        "agy", "claude", "codex", "droid", "kimi", "glm", "workbuddy", "muse", "pi"})
+        "agy", "claude", "codex", "droid", "kimi", "glm", "workbuddy", "pi"})
+    assert not {"muse", "openclaw"} & set(ids)
     assert next(row for row in result["items"] if row["id"] == "codex")["registry_id"] == "codex-acp"
 
 
@@ -463,3 +474,107 @@ def test_get_builtin_agent_status_before_config(db):
     assert status["id"] == BUILTIN_AGENT_ID
     assert "presets" in status
     assert len(status["presets"]) == len(BUILTIN_AGENT_PRESETS)
+
+
+# ---------- 外部 CLI 登录态探测与隔离环境 ----------
+
+def test_inspect_discovered_cli_auth_status_command(fake_bin_dir):
+    ok_bin = _make_exec(
+        fake_bin_dir / "qoder-ok",
+        "#!/bin/sh\nif [ \"$1\" = 'status' ]; then echo 'Logged in as demo@example.com'; exit 0; fi\nexit 1\n",
+    )
+    ok = cd_module.inspect_discovered_cli_auth(
+        {"id": "qoder", "binary_path": ok_bin, "status_cmd": ["status"]},
+        env={"PATH": os.environ.get("PATH", "")}, home_dir=fake_bin_dir / "home",
+    )
+    assert ok["logged_in"] is True and "demo@example.com" in ok["auth_detail"]
+
+    bad_bin = _make_exec(
+        fake_bin_dir / "qoder-bad",
+        "#!/bin/sh\necho 'Not logged in, please run login'\nexit 1\n",
+    )
+    bad = cd_module.inspect_discovered_cli_auth(
+        {"id": "qoder", "binary_path": bad_bin, "status_cmd": ["status"]},
+        home_dir=fake_bin_dir / "home",
+    )
+    assert bad["logged_in"] is False and "未登录" in bad["auth_detail"]
+
+
+def test_inspect_discovered_cli_auth_without_status_checks_home_and_env(tmp_path, fake_bin_dir):
+    binary = _make_exec(fake_bin_dir / "qwen", "#!/bin/sh\nexit 0\n")
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    no_auth = cd_module.inspect_discovered_cli_auth(
+        {"id": "qwen", "binary_path": binary}, env={"PATH": os.environ.get("PATH", "")},
+        home_dir=empty_home,
+    )
+    assert no_auth["logged_in"] is False and "未检测到登录凭据" in no_auth["auth_detail"]
+
+    file_home = tmp_path / "file-home"
+    cred = file_home / ".qwen" / "oauth_creds.json"
+    cred.parent.mkdir(parents=True)
+    cred.write_text('{"access_token":"fake-token"}', encoding="utf-8")
+    by_file = cd_module.inspect_discovered_cli_auth(
+        {"id": "qwen", "binary_path": binary}, env={"PATH": os.environ.get("PATH", "")},
+        home_dir=file_home,
+    )
+    assert by_file["logged_in"] is True and "oauth_creds.json" in by_file["auth_detail"]
+
+    by_env = cd_module.inspect_discovered_cli_auth(
+        {"id": "qoder", "binary_path": binary},
+        env={"PATH": os.environ.get("PATH", ""), "QODER_PERSONAL_ACCESS_TOKEN": "fake-pat"},
+        home_dir=empty_home,
+    )
+    assert by_env["logged_in"] is True and "QODER_PERSONAL_ACCESS_TOKEN" in by_env["auth_detail"]
+
+
+def test_get_enabled_and_installed_expose_login_metadata(db, fake_bin_dir):
+    _make_exec(fake_bin_dir / "qoder", "#!/bin/sh\necho 1.0.0\n")
+    dirs = [str(fake_bin_dir)]
+    auth_map = {"ext:qoder": {"logged_in": True, "auth_detail": "已登录：测试账号"}}
+    engines = get_enabled_discovered_engines(db, dirs, auth_map)
+    qoder = next(e for e in engines if e["id"] == "qoder")
+    assert qoder["login_cmd"].endswith("qoder login")
+    assert qoder["status_cmd"] == ["status"] and qoder["config_dir_flag"] == "--config-dir"
+    assert qoder["logged_in"] is True and qoder["auth_detail"] == "已登录：测试账号"
+    installed = get_installed_discovered_clis(db, dirs, auth_map)
+    summary = next(c for c in installed if c["id"] == "qoder")
+    assert summary["login_cmd"].endswith("qoder login")
+    assert summary["logged_in"] is True and summary["auth_detail"] == "已登录：测试账号"
+
+
+def test_run_discovered_cli_preserves_isolated_env_and_appends_config_dir(fake_bin_dir, monkeypatch, tmp_path):
+    seen = {}
+
+    async def fake_acp_turn(command, prompt, cwd, **kwargs):
+        seen.update(command=command, env=kwargs.get("env") or {})
+        yield {"type": "done", "returncode": 0}
+
+    monkeypatch.setattr(cd_module, "run_acp_turn", fake_acp_turn)
+    executable = _make_exec(fake_bin_dir / "qoder", "#!/bin/sh\nexit 0\n")
+    isolated = tmp_path / "isolated-home"
+    isolated.mkdir()
+    spec = {
+        "id": "qoder", "binary_path": executable, "protocol": "acp", "acp_args": ["--acp"],
+        "config_dir_flag": "--config-dir",
+        "acp_env": {
+            "ACP_TEST": "yes", "HOME": "/evil-home",
+            "XDG_CONFIG_HOME": "/evil-config", "XDG_DATA_HOME": "/evil-data",
+        },
+    }
+
+    async def collect():
+        return [event async for event in run_discovered_cli_turn(
+            spec, "问题", str(fake_bin_dir),
+            base_env={"HOME": str(isolated), "XDG_CONFIG_HOME": str(isolated / "custom-xdg"),
+                      "PATH": os.environ.get("PATH", "")},
+        )]
+
+    events = asyncio.run(collect())
+    assert events[-1]["type"] == "done"
+    assert seen["env"]["HOME"] == str(isolated)
+    assert seen["env"]["XDG_CONFIG_HOME"] == str(isolated / "custom-xdg")
+    assert "XDG_DATA_HOME" not in seen["env"]
+    assert seen["env"]["ACP_TEST"] == "yes"
+    flag_index = seen["command"].index("--config-dir")
+    assert seen["command"][flag_index + 1] == str(isolated / ".qoder")

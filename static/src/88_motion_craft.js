@@ -661,8 +661,8 @@ function initMotionCraft() {
       if (item.classList && item.classList.contains('is-active') !== active) item.classList.toggle('is-active', active);
     });
     const current = csActiveOptionIndex >= 0 ? items[csActiveOptionIndex] : null;
-    if (current && typeof current.scrollIntoView === 'function') {
-      try { current.scrollIntoView({ block: 'nearest' }); } catch (_) { /* 静默 */ }
+    if (current && typeof scrollChildIntoContainer === 'function') {
+      try { scrollChildIntoContainer(csPopover, current, { block: 'nearest' }); } catch (_) { /* 静默 */ }
     }
   }
 

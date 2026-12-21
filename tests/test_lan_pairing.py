@@ -34,15 +34,15 @@ class TestIpClassification:
             "127.0.0.1",
             "127.10.20.30",
             "::1",
-            "10.0.0.1",  # privacy-audit: ignore
-            "10.255.255.254",  # privacy-audit: ignore
-            "172.16.0.1",  # privacy-audit: ignore
-            "172.31.255.254",  # privacy-audit: ignore
-            "192.168.0.1",  # privacy-audit: ignore
-            "192.168.50.23",  # privacy-audit: ignore
+            "10.0.0.1",
+            "10.255.255.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.0.1",
+            "192.168.50.23",
             "100.64.0.1",  # privacy-audit: ignore
-            "100.64.0.254",  # privacy-audit: ignore
-            "::ffff:192.168.1.10",  # privacy-audit: ignore
+            "100.127.255.254",  # privacy-audit: ignore
+            "::ffff:192.168.1.10",
         ],
     )
     def test_allows_loopback_lan_and_tailscale(self, ip):
@@ -80,22 +80,22 @@ class TestIpClassification:
             lambda: [
                 "127.0.0.1",
                 "169.254.10.20",
-                "172.17.0.1",  # privacy-audit: ignore
-                "192.168.1.88",  # privacy-audit: ignore
-                "100.64.0.103",  # privacy-audit: ignore
+                "172.17.0.1",
+                "192.168.1.88",
+                "100.101.102.103",  # privacy-audit: ignore
                 "8.8.8.8",
             ],
         )
         monkeypatch.setattr(
             lan_pairing,
             "_collect_ips_from_socket",
-            lambda: ["10.1.2.3", "192.168.1.88", "100.64.0.2", "100.200.0.1"],  # privacy-audit: ignore
+            lambda: ["10.1.2.3", "192.168.1.88", "100.64.1.2", "100.200.0.1"],  # privacy-audit: ignore
         )
         result = detect_local_access_ips()
         assert set(result.keys()) == {"lan_ips", "tailscale_ips", "preferred_ip"}
-        assert result["lan_ips"] == ["192.168.1.88", "10.1.2.3", "172.17.0.1"]  # privacy-audit: ignore
-        assert result["tailscale_ips"] == ["100.64.0.2", "100.64.0.103"]  # privacy-audit: ignore
-        assert result["preferred_ip"] == "192.168.1.88"  # privacy-audit: ignore
+        assert result["lan_ips"] == ["192.168.1.88", "10.1.2.3", "172.17.0.1"]
+        assert result["tailscale_ips"] == ["100.64.1.2", "100.101.102.103"]  # privacy-audit: ignore
+        assert result["preferred_ip"] == "192.168.1.88"
         assert "127.0.0.1" not in result["lan_ips"]
         assert "169.254.10.20" not in result["lan_ips"]
         assert "8.8.8.8" not in result["lan_ips"]
@@ -144,9 +144,9 @@ class TestLanPairingManager:
 
     def test_enable_issues_once_token_and_consumes_once(self):
         manager = LanPairingManager()
-        result = manager.enable(18880, ttl_sec=120, host_override="192.168.1.50")  # privacy-audit: ignore
+        result = manager.enable(18880, ttl_sec=120, host_override="192.168.1.50")
         assert result["enabled"] is True
-        assert result["pairing_url"].startswith("http://192.168.1.50:18880/api/lan-pairing/pair?token=")  # privacy-audit: ignore
+        assert result["pairing_url"].startswith("http://192.168.1.50:18880/api/lan-pairing/pair?token=")
         assert result["qr_payload"] == result["pairing_url"]
         raw_token = _token_from_url(result["pairing_url"])
         assert result["token_preview"].startswith(raw_token[:4])
@@ -182,7 +182,7 @@ class TestLanPairingManager:
 
     def test_expired_token_rejected(self):
         manager = LanPairingManager()
-        result = manager.enable(18880, ttl_sec=30, host_override="192.168.1.50")  # privacy-audit: ignore
+        result = manager.enable(18880, ttl_sec=30, host_override="192.168.1.50")
         raw_token = _token_from_url(result["pairing_url"])
         expires_at = result["expires_at"]
         ok, token, reason = manager.verify_and_consume_pairing_token(raw_token, now=expires_at + 0.001)
@@ -192,7 +192,7 @@ class TestLanPairingManager:
 
     def test_refresh_revokes_old_unconsumed_token(self):
         manager = LanPairingManager()
-        first = manager.enable(18880, ttl_sec=300, host_override="192.168.1.50")  # privacy-audit: ignore
+        first = manager.enable(18880, ttl_sec=300, host_override="192.168.1.50")
         old_token = _token_from_url(first["pairing_url"])
         second = manager.refresh_token()
         new_token = _token_from_url(second["pairing_url"])
@@ -215,7 +215,7 @@ class TestLanPairingManager:
 
     def test_disable_revokes_pending_tokens_and_sessions(self):
         manager = LanPairingManager()
-        first = manager.enable(18880, ttl_sec=300, host_override="192.168.1.50")  # privacy-audit: ignore
+        first = manager.enable(18880, ttl_sec=300, host_override="192.168.1.50")
         token1 = _token_from_url(first["pairing_url"])
         ok, session_token, _ = manager.verify_and_consume_pairing_token(token1)
         assert ok is True
@@ -239,7 +239,7 @@ class TestLanPairingManager:
 
     def test_status_never_leaks_plaintext_tokens(self):
         manager = LanPairingManager()
-        result = manager.enable(18880, ttl_sec=300, host_override="192.168.1.50")  # privacy-audit: ignore
+        result = manager.enable(18880, ttl_sec=300, host_override="192.168.1.50")
         raw_token = _token_from_url(result["pairing_url"])
         status = manager.status()
         assert status["enabled"] is True
@@ -296,10 +296,10 @@ class TestLanPairingRoutes:
     def test_local_mode_enable_pair_redirect_cookie_and_disable(self):
         manager = LanPairingManager()
         app, issued = _build_app(manager, local_mode=True, authorized=True)
-        with TestClient(app, client=("192.168.50.10", 50000), follow_redirects=False) as client:  # privacy-audit: ignore
+        with TestClient(app, client=("192.168.50.10", 50000), follow_redirects=False) as client:
             enable_resp = client.post(
                 "/api/lan-pairing/enable",
-                json={"port": 18880, "ttl_sec": 120, "host_override": "192.168.50.10"},  # privacy-audit: ignore
+                json={"port": 18880, "ttl_sec": 120, "host_override": "192.168.50.10"},
             )
             assert enable_resp.status_code == 200
             enable_data = enable_resp.json()
@@ -340,7 +340,7 @@ class TestLanPairingRoutes:
 
     def test_pair_rejects_public_source_ip(self):
         manager = LanPairingManager()
-        result = manager.enable(18880, ttl_sec=120, host_override="192.168.50.10")  # privacy-audit: ignore
+        result = manager.enable(18880, ttl_sec=120, host_override="192.168.50.10")
         token = _token_from_url(result["pairing_url"])
         app, _ = _build_app(manager, local_mode=True, authorized=True)
         with TestClient(app, client=("8.8.8.8", 40000), follow_redirects=False) as client:
@@ -354,12 +354,12 @@ class TestLanPairingRoutes:
     def test_pair_errors_are_clear(self):
         manager = LanPairingManager()
         app, _ = _build_app(manager, local_mode=True, authorized=True)
-        with TestClient(app, client=("192.168.50.10", 50000), follow_redirects=False) as client:  # privacy-audit: ignore
+        with TestClient(app, client=("192.168.50.10", 50000), follow_redirects=False) as client:
             disabled_resp = client.get("/api/lan-pairing/pair?token=abc")
             assert disabled_resp.status_code == 403
             assert disabled_resp.json()["reason"] == "disabled"
 
-            manager.enable(18880, ttl_sec=120, host_override="192.168.50.10")  # privacy-audit: ignore
+            manager.enable(18880, ttl_sec=120, host_override="192.168.50.10")
             invalid_resp = client.get("/api/lan-pairing/pair?token=abc")
             assert invalid_resp.status_code == 401
             assert invalid_resp.json()["reason"] == "invalid"
@@ -367,7 +367,7 @@ class TestLanPairingRoutes:
     def test_unauthorized_and_local_status_rules(self):
         manager = LanPairingManager()
         app, _ = _build_app(manager, local_mode=True, authorized=False)
-        with TestClient(app, client=("192.168.50.10", 50000)) as client:  # privacy-audit: ignore
+        with TestClient(app, client=("192.168.50.10", 50000)) as client:
             assert client.post("/api/lan-pairing/enable").status_code == 403
             assert client.post("/api/lan-pairing/disable").status_code == 403
             assert client.get("/api/lan-pairing/status").status_code == 403

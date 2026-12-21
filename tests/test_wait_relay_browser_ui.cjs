@@ -19,7 +19,7 @@ const staticRoot = path.resolve(__dirname, '../static');
 const shotDir = process.env.RELAY_SHOT_DIR ? path.resolve(process.env.RELAY_SHOT_DIR) : '/tmp/relay-ui-shots';
 // Chromium 二进制：优先环境变量，其次安装目录，最后回退 /tmp/chromium。
 const chromiumBin = process.env.CHROMIUM_BIN
-  || (existsSync('/opt/crewdeck/bin/chromium') ? '/opt/crewdeck/bin/chromium' : '')
+  || (existsSync('/data/apps/tail-ai-hub/bin/chromium') ? '/data/apps/tail-ai-hub/bin/chromium' : '')
   || '/tmp/chromium';
 
 // —— mock 会话 ID（全部 12 位十六进制，兼容 #thread= 深链正则）——
@@ -114,7 +114,7 @@ function buildThreads() {
   const base = (id, title, extra) => Object.assign({
     id,
     title,
-    workspace_dir: '/opt/crewdeck/workspaces/default',
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
     preferred_engine: 'agy',
     preferred_model: AGY_MODEL,
     preferred_effort: 'high',
@@ -186,7 +186,7 @@ function buildBootstrap(memory) {
     threads: memory.threads,
     threads_version: 'v1',
     thread_history_enabled: true,
-    workspaces: [{ path: '/opt/crewdeck/workspaces/default', name: '默认远程 AI 空间' }],
+    workspaces: [{ path: '/data/apps/tail-ai-hub/workspaces/default', name: '默认远程 AI 空间' }],
     engines: modelEngines(),
     exits: [{ id: 'auto', short_name: '自动', name: '自动出口' }],
     context_windows: { 'agy:gemini-4-neon-high': 1000000, 'codex:gpt-5-codex': 1000000 },
@@ -249,7 +249,7 @@ function handleRelayCreate(memory, body, files = [], contentType = 'application/
   const target = {
     id: newTid,
     title: '接力下游 · ' + (titles[0] || '前置任务'),
-    workspace_dir: '/opt/crewdeck/workspaces/default',
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
     preferred_engine: String(body.engine || 'agy'),
     preferred_model: String(body.model || AGY_MODEL),
     preferred_effort: String(body.reasoning_effort || ''),

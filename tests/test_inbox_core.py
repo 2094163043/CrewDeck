@@ -861,7 +861,7 @@ def test_turn_finished_push_and_thread_state_use_derived_kind(
     asyncio.run(manager._run_turn_task(
         thread_id=tid, assistant_msg_id=assistant['id'], user_text='派单任务',
         prior_messages=[], plan=plan, engine='codex', model='', effort='',
-        effective_exit='direct', permission_mode='plan', workspace_dir=str(workspace),
+        effective_exit='oracle_sg', permission_mode='plan', workspace_dir=str(workspace),
         on_turn_finished=None))
 
     state = next(event for event in events

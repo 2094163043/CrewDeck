@@ -78,13 +78,13 @@ function createMockState() {
   const thread = {
     id: TID, title: 'Spaces 验收主会话', running: false, last_status: 'done',
     preferred_engine: 'agy', preferred_model: 'gemini-2.5-pro',
-    workspace_dir: '/opt/crewdeck/workspaces/default',
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
     created_at: nowSec - 300, updated_at: nowSec - 30,
   };
   const thread2 = {
     id: TID2, title: '后端联调会话', running: false, last_status: 'done',
     preferred_engine: 'agy',
-    workspace_dir: '/opt/crewdeck/workspaces/default',
+    workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
     created_at: nowSec - 240, updated_at: nowSec - 90,
   };
   const detail = {
@@ -100,7 +100,7 @@ function createMockState() {
   const spaces = [
     {
       id: 'sp_seed', name: '官网改版', goal: '两周内上线新版官网并完成静态资源迁移',
-      workspace_dir: '/opt/crewdeck/workspaces/default',
+      workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
       pending_approvals: 0, created_at: nowSec - 86400, updated_at: nowSec - 600,
       cards: [
         { id: 'card_status', card_type: 'status', title: '总体状态', data: { state: '正常', summary: '空间运行平稳，各项巡检通过。', next_step: '复核归档清单' } },
@@ -123,7 +123,7 @@ function createMockState() {
     },
     {
       id: 'sp_ops', name: '运营盯守', goal: '持续盯守运营页与邮箱巡检',
-      workspace_dir: '/opt/crewdeck/workspaces/default',
+      workspace_dir: '/data/apps/tail-ai-hub/workspaces/default',
       pending_approvals: 0, created_at: nowSec - 172800, updated_at: nowSec - 3600,
       cards: [
         { id: 'card_ops_status', card_type: 'status', title: '盯守状态', data: { state: '正常', summary: '巡检全部通过。', next_step: '' } },
@@ -216,12 +216,12 @@ function createServer(mock) {
         return json({
           threads: [mock.thread, mock.thread2],
           thread_history_enabled: true,
-          workspaces: [{ path: '/opt/crewdeck/workspaces/default', name: '默认工作区' }],
+          workspaces: [{ path: '/data/apps/tail-ai-hub/workspaces/default', name: '默认工作区' }],
           engines: [
             { id: 'agy', name: 'AGY (Gemini)', logged_in: true, models: ['gemini-2.5-pro'], default_model: 'gemini-2.5-pro', auth_detail: '已授权官方账号' },
           ],
           engine_accounts: { agy: { active: 'default', items: [{ id: 'default', name: '默认账号' }] } },
-          exits: [{ id: 'residential', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }],
+          exits: [{ id: 'home_att', name: '美国 AT&T 家宽', short_name: 'AT&T 家宽', active: true, ok: true }],
           context_windows: {},
         });
       }

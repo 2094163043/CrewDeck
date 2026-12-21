@@ -77,16 +77,16 @@ router.list_exits_with_status = exits
 http_routes.QuotaInspector.get_all_quotas = quotas
 
 import asyncio
-asyncio.run(cp.configure_official(db, router, uuid4().hex, 'direct'))
-provider = cp.upsert_custom_provider(db, 'example', 'https://npu.example.test/v1', uuid4().hex,
-                                    'openai-responses', 'direct', npu, default_model=npu[0], provider_id='npu')
+asyncio.run(cp.configure_official(db, router, uuid4().hex, 'oracle_sg'))
+provider = cp.upsert_custom_provider(db, 'NPU365', 'https://npu.example.test/v1', uuid4().hex,
+                                    'openai-responses', 'oracle_sg', npu, default_model=npu[0], provider_id='npu')
 npu_id = gb.bind_cli(db, dict(engine='codex', provider_id=provider['id'], activate=True))
 official_id = gb.bind_cli(db, dict(engine='codex', provider_id=cp.OFFICIAL_ID))
 db.set_setting('ui_prefs', {'last_engine': 'codex', 'default_subagent': 'codex'})
 legacy = db.create_thread('已挂载的旧渠道', preferred_engine=provider['id'], preferred_model='gpt-6.2-sol')
 db.add_message(legacy['id'], 'assistant', '旧渠道的历史回复。', engine=provider['id'], model='gpt-6.2-sol')
 loose = cp.upsert_custom_provider(db, '未挂载的旧渠道', 'https://loose.example.test/v1', uuid4().hex,
-                                 'openai', 'direct', ['legacy-model'], provider_id='loose')
+                                 'openai', 'oracle_sg', ['legacy-model'], provider_id='loose')
 unbound = db.create_thread('未挂载的旧会话', preferred_engine=loose['id'], preferred_model='legacy-model')
 print('FIXTURE ' + json.dumps(dict(npu=npu_id, official=official_id, legacy=legacy['id'], unbound=unbound['id'])), flush=True)
 app = http_routes.build_api_app(db, router, runner)
@@ -241,8 +241,8 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     assert.equal(await evaluate('innerWidth'), width);
     assert.equal(await evaluate('innerHeight'), height);
     assert.equal(await evaluate('document.documentElement.dataset.theme'), theme);
-    assert.match(await textOf('#chatStream'), /example/);
-    assert.match(await textOf('#modelChipLabel'), /Codex · example/);
+    assert.match(await textOf('#chatStream'), /NPU365/);
+    assert.match(await textOf('#modelChipLabel'), /Codex · NPU365/);
 
     stage = '主账号与模型目录';
     await click(modelEntry);
@@ -253,7 +253,7 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     // 账号条默认收起，先展开再校验主账号与模型目录。
     await click(main+' [data-account-picker-toggle="model-account"]');
     await until(async () => await count(main+' '+npu) > 0,'主账号按钮排展开');
-    assert.match(await textOf(main+' '+npu), /example · Key/);
+    assert.match(await textOf(main+' '+npu), /NPU365 · Key/);
     assert.match(await textOf(main+' '+official), /OpenAI 官方 API · Key/);
     // 未登录的默认账号已被后端剔除，选模浮层不再出现「默认账号」项。
     assert.equal(await count(main+' [data-model-account="default"]'),0,'未登录默认账号不应出现');
@@ -275,8 +275,8 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     await click(main+' [data-account-picker-toggle="model-account"]');
     await until(async () => await count(main+' '+npu) > 0,'二次切换前展开主账号按钮排');
     await click(main+' '+npu);
-    await until(async () => await modelCount()===26,'example 账号 26 个模型');
-    assert.match(await textOf(main+' .cli-account-bar'),/已锁定 · example · Key/);
+    await until(async () => await modelCount()===26,'NPU365 账号 26 个模型');
+    assert.match(await textOf(main+' .cli-account-bar'),/已锁定 · NPU365 · Key/);
 
     stage = '执行模式与独立账号';
     // 手机端模式入口固定在左下角组合控件内，不再藏在更多工具中。
@@ -303,10 +303,10 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     await until(async () => await evaluate(`document.querySelector('${mode}')?.dataset.popoverTab==='subagent'`), '切入主审子做展开子代理页签');
     await click(mode+' [data-harness="codex"]');
     await until(async () => await count(mode+' [data-model]') === 26, '等待子代理切到 Codex 并加载 26 个模型');
-    // 未登录默认账号已剔除，子代理账号列表只保留已绑定的 example 与官方 Key；当前默认落在 example。
+    // 未登录默认账号已剔除，子代理账号列表只保留已绑定的 NPU365 与官方 Key；当前默认落在 NPU365。
     assert.equal(await count(mode+' [data-subagent-account="default"]'),0,'未登录默认账号不应出现');
-    assert.equal(await count(mode+' [data-model]'),26,'example 账号的原生预设模型数');
-    assert.match(await textOf('#modelChipLabel'),/Codex · example/);
+    assert.equal(await count(mode+' [data-model]'),26,'NPU365 账号的原生预设模型数');
+    assert.match(await textOf('#modelChipLabel'),/Codex · NPU365/);
     await layout('原生子代理目录',[mode,mode+' .cli-account-bar',mode+' .mode-models'],
       [mode+' .cli-account-bar',mode+' .mode-models',mode+' .mode-efforts'],['#promptInput']);
     await click(mode+' [data-account-picker-toggle="subagent-account"]');
@@ -317,15 +317,15 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     await click(mode+' [data-account-picker-toggle="subagent-account"]');
     await until(async () => await count(mode+' [data-subagent-account="'+fixture.npu+'"]') > 0,'二次切换前展开子代理账号按钮排');
     await click(mode+' [data-subagent-account="'+fixture.npu+'"]');
-    await until(async () => await count(mode+' [data-model]')===26,'子代理 example 账号 26 个模型');
-    assert.match(await textOf(mode+' .cli-account-bar'),/已锁定 · example · Key/);
+    await until(async () => await count(mode+' [data-model]')===26,'子代理 NPU365 账号 26 个模型');
+    assert.match(await textOf(mode+' .cli-account-bar'),/已锁定 · NPU365 · Key/);
     const model = await evaluate(`[...document.querySelectorAll('${mode} [data-model]')].find(el=>el.textContent.includes('gpt-6.2-sol')).dataset.model`);
     await click(mode+' [data-model="'+model+'"]');
     const high = await evaluate(`[...document.querySelectorAll('${mode} [data-level]')].find(el=>el.textContent==='High').dataset.level`);
     await click(mode+' [data-level="'+high+'"]');
     // 角色页签沿用紧凑摘要口径：锁定账号显示「锁:」，思考深度仅保留在左侧胶囊。
-    assert.match(await textOf(mode+' [data-popover-tab="subagent"] small'),/Codex · 锁:example · gpt-6\.2-sol/);
-    assert.match(await textOf('#modeChipText'),/Codex · 锁:example · gpt-6\.2-sol · High/);
+    assert.match(await textOf(mode+' [data-popover-tab="subagent"] small'),/Codex · 锁:NPU365 · gpt-6\.2-sol/);
+    assert.match(await textOf('#modeChipText'),/Codex · 锁:NPU365 · gpt-6\.2-sol · High/);
     assert.equal(await count(mode+' [data-harness^="custom_"]'),0);
     await layout(stage,[mode,mode+' .model-role-tabs',mode+' .mode-models'],
       [mode+' .cli-account-choices',mode+' .model-tabs',mode+' .mode-efforts',mode+' footer'],[mode+' [data-filter]']);
@@ -431,8 +431,8 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     await click(main+' [data-account-picker-toggle="model-account"]');
     await until(async () => await count(main+' '+npu) > 0,'恢复前展开主账号按钮排');
     await click(main+' '+npu);
-    await until(async () => await modelCount()===26,'恢复 example 活跃账号');
-    assert.match(await textOf(main+' .cli-account-bar'),/已锁定 · example · Key/);
+    await until(async () => await modelCount()===26,'恢复 NPU365 活跃账号');
+    assert.match(await textOf(main+' .cli-account-bar'),/已锁定 · NPU365 · Key/);
     if (width > 640 && !await evaluate("document.querySelector('#modelPopover')?.classList.contains('is-mobile-sheet')")) {
       await click(modelEntry);
     } else {

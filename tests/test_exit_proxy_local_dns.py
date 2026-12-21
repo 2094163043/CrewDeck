@@ -79,8 +79,8 @@ def test_open_exit_connection_passes_resolved_ipv4_for_codebuddy(monkeypatch):
 
     srv = exit_proxy.LocalExitProxyRouter(
         exits={
-            "proxy_a": {
-                "id": "proxy_a",
+            "vmrack_us": {
+                "id": "vmrack_us",
                 "mode": "socks5",
                 "upstream_host": "127.0.0.1",
                 "upstream_port": 39086,
@@ -89,8 +89,8 @@ def test_open_exit_connection_passes_resolved_ipv4_for_codebuddy(monkeypatch):
     )
 
     async def _run():
-        await srv._open_exit_connection("proxy_a", "www.codebuddy.ai", 443)
-        await srv._open_exit_connection("proxy_a", "api.openai.com", 443)
+        await srv._open_exit_connection("vmrack_us", "www.codebuddy.ai", 443)
+        await srv._open_exit_connection("vmrack_us", "api.openai.com", 443)
 
     asyncio.run(_run())
     assert recorded == [

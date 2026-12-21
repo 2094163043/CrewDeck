@@ -1,14 +1,6 @@
 from __future__ import annotations
 
 import errno
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-try:
-    import msvcrt
-except ImportError:
-    msvcrt = None
 import hashlib
 import json
 import math
@@ -22,8 +14,14 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from threading import RLock
 
+from .compat_posix import (
+    SAFE_O_DIRECTORY,
+    SAFE_O_NOFOLLOW,
+    fcntl,
+    lock_file,
+    unlock_file,
+)
 from .config import DATA_DIR
 
 # 与执行器保持相同的遍历边界，不反向导入执行器。
@@ -51,25 +49,13 @@ _RECENT_LOCKS_LIMIT = 200
 _BINARY = set('.png .jpg .jpeg .gif .webp .pdf .doc .docx .xls .xlsx .ppt .pptx .zip .gz .tar .sqlite .db .bin .woff .woff2 .so .exe'.split())
 _RUNTIME_DB_SUFFIXES = ('.db', '.db-wal', '.db-shm', '.db-journal', '.sqlite', '.sqlite3',
                         '.sqlite-wal', '.sqlite-shm', '.sqlite3-wal', '.sqlite3-shm')
-_SECRET = re.compile(r'sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{35}|ghp_[A-Za-z0-9]{36}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|REDACTED KEY')
+_SECRET = re.compile(r'sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{35}|ghp_[A-Za-z0-9]{36}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')
 _LIMIT = 2000
 _MIB = 1024 * 1024
 _BUSY = '当前工作区已有写模式子代理正在执行，请等待完成或改用只读模式'
 _CONFLICT = '文件在本轮结束后已被修改，已拒绝覆盖以保护新改动'
-# Windows 缺少 O_NOFOLLOW；同进程锁操作串行化，避免线程同时操作文件锁。
-_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
-_PROCESS_FILE_LOCK = RLock()
-_PROCESS_HELD_LOCKS: set[tuple[int, int]] = set()
-
-
-def _file_identity(fd):
-    info = os.fstat(fd)
-    return info.st_dev, info.st_ino
-
-
-def _release_process_lock(fd):
-    with _PROCESS_FILE_LOCK:
-        _PROCESS_HELD_LOCKS.discard(_file_identity(fd))
+# Windows 缺少 O_NOFOLLOW，统一使用兼容模块提供的安全标志。
+_NOFOLLOW = SAFE_O_NOFOLLOW
 
 
 def _relative(root, value, *, absolute=False, no_links=False):
@@ -146,27 +132,12 @@ def _lock_dir(workspace_dir, lock_root):
 
 
 def _try_lock(fd):
-    with _PROCESS_FILE_LOCK:
-        identity = _file_identity(fd)
-        if fcntl is None and identity in _PROCESS_HELD_LOCKS:
+    try:
+        return lock_file(fd, exclusive=True, nonblocking=True)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
             return False
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                # 非 Windows 且没有 fcntl 的极端环境仅协调本进程线程。
-                _PROCESS_HELD_LOCKS.add(identity)
-                return True
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                return False
-            raise
-        if fcntl is None:
-            _PROCESS_HELD_LOCKS.add(identity)
-    return True
+        raise
 
 
 def paths_overlap(paths_a: list[str] | None, paths_b: list[str] | None) -> bool:
@@ -179,13 +150,11 @@ def _coordinated(directory):
     # 协调锁文件不删除，避免并发调用锁住不同的索引节点。
     fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
     try:
-        with _PROCESS_FILE_LOCK:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        lock_file(fd, exclusive=True, nonblocking=False)
+        try:
             yield
+        finally:
+            unlock_file(fd)
     finally:
         os.close(fd)
 
@@ -196,7 +165,7 @@ def _held_workspace_locks(directory):
             continue
         with os.fdopen(os.open(path, os.O_RDONLY | _NOFOLLOW), 'r', encoding='utf-8') as stream:
             if _try_lock(stream.fileno()):
-                _release_process_lock(stream.fileno())
+                unlock_file(stream.fileno())
                 path.unlink()
                 continue
             try:
@@ -236,16 +205,7 @@ def is_pid_alive(pid: int | None) -> bool:
     try:
         status = Path(f'/proc/{pid}/status').read_text(encoding='utf-8', errors='replace')
     except OSError:
-        # Windows 没有 /proc，改用系统信号 0 探测进程是否存在。
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-        return True
+        return False
     for line in status.splitlines():
         if line.startswith('State:'):
             fields = line.split(':', 1)[1].split()
@@ -580,6 +540,7 @@ def acquire_workspace_write_lock(workspace_dir: str, run_id: str = '', lock_root
                                 subagent_index=(subagent_index if type(subagent_index) is int and subagent_index > 0 else None)), stream)
                 stream.flush()
             except BaseException:
+                unlock_file(fd)
                 path.unlink()
                 raise
         try:
@@ -587,8 +548,8 @@ def acquire_workspace_write_lock(workspace_dir: str, run_id: str = '', lock_root
         finally:
             with _coordinated(directory):
                 _record_recent_workspace_lock(directory, run_id, started_ts, time.time(), paths, str(root))
+                unlock_file(fd)
                 path.unlink(missing_ok=True)
-                _release_process_lock(fd)
 
 
 def _git(root, *args):
@@ -1042,7 +1003,7 @@ def inspect_run_change(file_changes: list[dict], file_path: str = '', max_chars:
 @contextmanager
 def _parent_fd(root, rel, create):
     # 固定父目录描述符，避免在检查后跟随被替换的目录链接。
-    flags = os.O_DIRECTORY | _NOFOLLOW | os.O_RDONLY
+    flags = SAFE_O_DIRECTORY | SAFE_O_NOFOLLOW | os.O_RDONLY
     fd = os.open(root, flags)
     try:
         for part in Path(rel).parts[:-1]:

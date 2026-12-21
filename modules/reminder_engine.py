@@ -1,4 +1,4 @@
-"""长任务精细提醒引擎：30 分钟运行中/完工提醒、待回答催办与接力流转通知。
+"""长任务精细提醒引擎：30 分钟运行中/完工提醒、待回答出现即催办与接力流转通知。
 
 由 5 秒异步巡检驱动，独立于 runner 层的 suppress_push / done 推送链路，
 使用独立 dedup_token 命名空间（remind: / relay:），互不冲突。
@@ -19,9 +19,9 @@ from typing import Any, Callable
 
 from . import config as hub_config
 
-# 与 push_hub 保持一致的兜底默认值：长任务 30 分钟、待回答催办 10 分钟。
+# 长任务默认阈值与待回答提示保留常量；待回答催办已改为出现即触发。
 _LONG_TASK_DEFAULT_MIN = 30
-_QUESTION_TIMEOUT_DEFAULT_MIN = 10
+_QUESTION_TIMEOUT_DEFAULT_MIN = 0
 # 首次催办后，最多允许重复催办的次数。
 _QUESTION_REPEAT_MAX = 3
 
@@ -179,14 +179,6 @@ class LongTaskReminderService:
             return per_thread
         return max(1, _safe_int(self._global_settings().get('long_task_threshold_min'),
                                 _LONG_TASK_DEFAULT_MIN))
-
-    def _effective_question_timeout(self, thread_id: str) -> int:
-        """单会话 question_timeout_min > 0 优先；全局 0 表示关闭催办。"""
-        per_thread = _safe_int(self._reminder_row(thread_id).get('question_timeout_min'))
-        if per_thread > 0:
-            return per_thread
-        return _safe_int(self._global_settings().get('question_timeout_min'),
-                         _QUESTION_TIMEOUT_DEFAULT_MIN)
 
     def _effective_question_repeat_min(self) -> int:
         """重复催办间隔（分钟）：实例级显式配置优先，否则读取全局配置。"""
@@ -384,15 +376,7 @@ class LongTaskReminderService:
 
     def _remind_if_question_pending(self, thread_id: str, question: dict, now: float,
                                     item: dict | None = None) -> int:
-        timeout_min = self._effective_question_timeout(thread_id)
-        if timeout_min <= 0:
-            return 0  # 0 表示关闭催办。
-        opened_at = _safe_float(question.get('created_at'))
-        if opened_at <= 0:
-            return 0
-        waiting_min = (now - opened_at) / 60
-        if waiting_min < timeout_min:
-            return 0
+        # 待回答提问一旦出现立即催办，不再等待超时阈值。
         question_key = str(question.get('id') or f"{thread_id}:{question.get('message_id') or ''}")
         row = self._reminder_row(thread_id)
         repeat_min = self._effective_question_repeat_min()
@@ -431,8 +415,8 @@ class LongTaskReminderService:
                 if item.get(key) is not None:
                     structured[key] = item[key]
         ok = self.push_hub.notify_task_event(
-            event_type='remind', scope='cloud', target_id=thread_id,
-            title=f'提问待回答已 {int(waiting_min)} 分钟：{thread_title or thread_id}',
+            event_type='question_remind', scope='cloud', target_id=thread_id,
+            title=f'提问待回答：{thread_title or thread_id}',
             body=_question_summary(question), status='awaiting_input', duration_ms=0,
             dedup_token=(f'remind:q:{thread_id}:{question_key}:{count}'
                         if repeat_min > 0 else f'remind:q:{thread_id}:{question_key}'),

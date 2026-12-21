@@ -239,7 +239,7 @@ def test_stage4_lan_pairing_local_flow_revoke_and_vps_zero_relax(
     ) as local:
         enable = local.post(
             "/api/lan-pairing/enable",
-            json={"port": 18880, "host_override": "192.168.1.50"},  # privacy-audit: ignore
+            json={"port": 18880, "host_override": "192.168.1.50"},
         )
         assert enable.status_code == 200, enable.text
         enable_data = enable.json()
@@ -249,7 +249,7 @@ def test_stage4_lan_pairing_local_flow_revoke_and_vps_zero_relax(
         with TestClient(
             app,
             base_url="http://testserver",
-            client=("192.168.1.50", 50001),  # privacy-audit: ignore
+            client=("192.168.1.50", 50001),
             follow_redirects=False,
         ) as phone:
             pair = phone.get(f"/api/lan-pairing/pair?token={token}")

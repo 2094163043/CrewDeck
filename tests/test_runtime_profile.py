@@ -137,7 +137,7 @@ def test_admin_panel_url_defaults_empty_and_env_injectable(monkeypatch):
 
 def _clear_builtin_text_env(monkeypatch):
     """清除内置出口与工作区的逐字段环境变量，确保验证默认中性文案。"""
-    for exit_id in ("auto", "residential", "proxy_a", "proxy_b", "proxy_c", "direct"):
+    for exit_id in ("auto", "home_att", "vmrack_us", "vmrack_l3", "jiaren_us", "oracle_sg"):
         for suffix in ("NAME", "SHORT_NAME", "EXPECTED_HINT", "DESCRIPTION"):
             monkeypatch.delenv(f"HUB_EXIT_{exit_id.upper()}_{suffix}", raising=False)
     for workspace_id in ("default", "thesis", "ops", "admin_panel", "schematic"):
@@ -149,14 +149,14 @@ def test_config_defaults_clean_private_infra_hardcoding(monkeypatch):
     _clear_builtin_text_env(monkeypatch)
     source = Path(config.__file__).read_text(encoding="utf-8")
     for token in ("192.0.2.1", "192.0.2.1", "192.0.2.1",
-                  "panel.example.com", "example-panel", "甲骨文", "家人云", "PROXY_LEGACY"):
+                  "panel.example.com", "npu" + "365" + "-panel", "甲骨文", "家人云", "VMRACK"):
         assert token not in source
-    assert "example" not in source.lower()
+    assert "npu" + "365" not in source.lower()
 
     forbidden = ("192.0.2.1", "192.0.2.1", "192.0.2.1",
-                 "example", "甲骨文", "家人云", "PROXY_LEGACY", "AT&T", "新加坡", "美国")
+                 "npu" + "365", "甲骨文", "家人云", "VMRACK", "AT&T", "新加坡", "美国")
     exits = config.merge_exits()
-    assert set(exits) >= {"auto", "residential", "proxy_a", "proxy_b", "proxy_c", "direct"}
+    assert set(exits) >= {"auto", "home_att", "vmrack_us", "vmrack_l3", "jiaren_us", "oracle_sg"}
     for spec in exits.values():
         text = " ".join(str(spec.get(key) or "") for key in
                         ("name", "short_name", "expected_hint", "description"))
@@ -174,23 +174,23 @@ def test_config_defaults_clean_private_infra_hardcoding(monkeypatch):
 
 def test_builtin_exit_and_workspace_texts_env_injectable(monkeypatch):
     _clear_builtin_text_env(monkeypatch)
-    monkeypatch.setenv("HUB_EXIT_DIRECT_NAME", "自定义直连出口")
-    monkeypatch.setenv("HUB_EXIT_DIRECT_EXPECTED_HINT", "自定义直连提示")
-    monkeypatch.setenv("HUB_EXIT_DIRECT_DESCRIPTION", "自定义直连描述")
-    monkeypatch.setenv("HUB_EXIT_PROXY_A_SHORT_NAME", "自定义出口一")
+    monkeypatch.setenv("HUB_EXIT_ORACLE_SG_NAME", "自定义直连出口")
+    monkeypatch.setenv("HUB_EXIT_ORACLE_SG_EXPECTED_HINT", "自定义直连提示")
+    monkeypatch.setenv("HUB_EXIT_ORACLE_SG_DESCRIPTION", "自定义直连描述")
+    monkeypatch.setenv("HUB_EXIT_VMRACK_US_SHORT_NAME", "自定义出口一")
     monkeypatch.setenv("HUB_EXITS_JSON", json.dumps({
-        "residential": {"name": "JSON 注入住宅出口", "expected_hint": "JSON 住宅提示"},
+        "home_att": {"name": "JSON 注入住宅出口", "expected_hint": "JSON 住宅提示"},
     }))
     exits = config.merge_exits()
     # 保留既有兼容出口 ID，同时环境变量与 HUB_EXITS_JSON 均可恢复文案。
-    assert exits["direct"]["id"] == "direct"
-    assert exits["direct"]["name"] == "自定义直连出口"
-    assert exits["direct"]["expected_hint"] == "自定义直连提示"
-    assert exits["direct"]["description"] == "自定义直连描述"
-    assert exits["proxy_a"]["short_name"] == "自定义出口一"
-    assert exits["proxy_a"]["mode"] == "socks5"
-    assert exits["residential"]["name"] == "JSON 注入住宅出口"
-    assert exits["residential"]["expected_hint"] == "JSON 住宅提示"
+    assert exits["oracle_sg"]["id"] == "oracle_sg"
+    assert exits["oracle_sg"]["name"] == "自定义直连出口"
+    assert exits["oracle_sg"]["expected_hint"] == "自定义直连提示"
+    assert exits["oracle_sg"]["description"] == "自定义直连描述"
+    assert exits["vmrack_us"]["short_name"] == "自定义出口一"
+    assert exits["vmrack_us"]["mode"] == "socks5"
+    assert exits["home_att"]["name"] == "JSON 注入住宅出口"
+    assert exits["home_att"]["expected_hint"] == "JSON 住宅提示"
 
     monkeypatch.setenv("HUB_WORKSPACE_OPS_NAME", "自定义运维区")
     monkeypatch.setenv("HUB_WORKSPACE_OPS_DESCRIPTION", "自定义运维描述")
@@ -332,7 +332,7 @@ def test_vps_bootstrap_and_auth_behavior_unchanged(app_factory, monkeypatch):
         assert exits_mock.await_count >= 1
 
 
-def test_single_slot_health_hides_dual_slot_fields(app_factory):
+def test_single_slot_health_hides_bluegreen_fields(app_factory):
     monkeypatch_slot = config.HUB_SLOT
     assert monkeypatch_slot == "single"
     app, _ = app_factory()
@@ -345,7 +345,7 @@ def test_single_slot_health_hides_dual_slot_fields(app_factory):
             assert key not in bootstrap
 
 
-def test_dual_slot_health_keeps_existing_fields(app_factory, monkeypatch):
+def test_bluegreen_slot_health_keeps_existing_fields(app_factory, monkeypatch):
     monkeypatch.setenv("HUB_SLOT", "blue")
     monkeypatch.setattr(config, "HUB_SLOT", "blue")
     monkeypatch.setattr(drain_control, "HUB_SLOT", "blue")
@@ -394,7 +394,7 @@ def test_single_slot_drain_is_silent_and_skips_cross_slot_peer_polling(monkeypat
         assert asyncio.run(
             drain_control.DrainControl._refresh_cross_slot_progress(control, DB())
         ) is None
-        assert asyncio.run(drain_control.DrainControl._fetch_peer_progress(None, {"http_port": 18889})) is None
+        assert asyncio.run(drain_control.DrainControl._fetch_peer_progress(None, {"http_port": 18881})) is None
         drain_control._drain_log(logging.ERROR, "排空静默测试日志")
         monkeypatch.setattr(control, "_refresh_cross_slot_progress", fail_refresh)
 
@@ -414,7 +414,7 @@ def test_single_slot_drain_is_silent_and_skips_cross_slot_peer_polling(monkeypat
                    for record in caplog.records)
 
 
-def test_dual_slot_keeps_cross_slot_polling_enabled(monkeypatch):
+def test_bluegreen_slot_keeps_cross_slot_polling_enabled(monkeypatch):
     monkeypatch.setenv("HUB_SLOT", "green")
     monkeypatch.setattr(config, "HUB_SLOT", "green")
     monkeypatch.setattr(drain_control, "HUB_SLOT", "green")

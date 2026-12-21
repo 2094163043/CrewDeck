@@ -15,7 +15,7 @@ const root = path.resolve(__dirname, '..');
 const staticDir = path.join(root, 'static');
 const shotDir = path.join(root, 'backups/sidebar-actions-overlap-20261217/qa-shots');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
-const ws = '/opt/crewdeck/workspaces/default';
+const ws = '/data/apps/tail-ai-hub/workspaces/default';
 const ts = 1796880000;
 const threads = [
   {id:'run-selected', title:'TailAI 术语重命名管理', workspace_dir:ws, running:true, last_status:'running', last_started_at:ts-60, created_at:ts-600, updated_at:ts-30, message_count:8, engine:'codex', preferred_engine:'codex', preferred_model:'gpt-5.4'},

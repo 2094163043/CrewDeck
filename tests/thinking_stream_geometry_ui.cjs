@@ -10,13 +10,13 @@ const path = require('node:path');
 const {spawn} = require('node:child_process');
 const {setTimeout: pause} = require('node:timers/promises');
 const {chromium} = require(process.env.GEOMETRY_PLAYWRIGHT_MODULE
-  || '/opt/crewdeck/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
+  || '/data/apps/crewdeck-hub/home/.local/mcp-tools/node_modules/playwright');  // privacy-audit: ignore
 const {createGeometryFixture, THINKING, ANSWER} = require('./helpers/thinking_geometry_fixture.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const STATIC_ROOT = path.resolve(process.env.GEOMETRY_STATIC_ROOT || path.join(ROOT, 'static'));
 const OUTPUT_DIR = path.resolve(process.env.GEOMETRY_OUTPUT_DIR || path.join(ROOT, 'qa-geometry/after'));
-const CHROMIUM = process.env.CHROMIUM_BIN || '/opt/crewdeck/bin/chromium';
+const CHROMIUM = process.env.CHROMIUM_BIN || '/data/apps/crewdeck-hub/bin/chromium';
 const CONCURRENCY = 1;
 const IPAD_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';

@@ -2,6 +2,33 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## [v1.4.3] - 2026-12-21
+
+### Settings Center V2 & cross-page search
+
+- **双栏设置中心 V2 与跨页搜索 (two-column Settings Center V2 & cross-page search)**: the settings experience is rebuilt as a two-column layout with grouped navigation, responsive panels, and a cross-page search that jumps directly to matching settings, account, channel, and workspace entries.
+- **Unified panel layout and resizers**: settings sections share consistent spacing, sticky actions, and collapsible groups across desktop and narrow viewports.
+
+### Parallel workspace isolation & merge arbitration
+
+- **并行工作区自动隔离与三方合并 / AI 裁决 (automatic parallel workspace isolation, three-way merge & AI arbitration)**: concurrent subagent tasks that touch overlapping paths are isolated into separate sandboxes automatically, then merged back with three-way merge arbitration; conflicting edits can be resolved by an AI arbiter with an auditable decision trail and reversible merge records.
+- **Workspace merge policy API & controls**: project-level merge policies (auto-merge, arbiter, manual review, and allowed paths) can be listed, saved, resolved, and deleted from the UI and API, with revert and worker-selection controls for completed merges.
+
+### File preview & panel resizing
+
+- **文件胶囊直达预览与新标签页预览 (direct file-capsule preview & new-tab preview)**: file capsules in messages and tool output open an inline or full preview directly, and any file can be opened in a dedicated new-tab preview with syntax highlighting, metadata, and safe path boundaries.
+- **全站六区面板拖拽缩放 (resizable drag handles across six panel regions site-wide)**: panel dividers can be dragged and persisted across the six main workbench regions, including sidebar, conversation, preview, side terminal, monitor, and inspector areas.
+
+### Compaction thresholds & usage analytics
+
+- **多引擎自动压缩阈值 (multi-engine auto-compaction thresholds)**: each engine can configure its own context auto-compaction threshold, with per-engine defaults, live threshold markers, and consistent compaction behavior across native CLI engines and custom providers.
+- **用量与配额流式刷新 / 独立积分池核算 / 四色词元拆分 (streaming usage & quota refresh, independent credit-pool accounting, four-color token breakdown)**: usage analytics and quota panels refresh incrementally over streaming updates without full reloads; WorkBuddy international and domestic credit pools are accounted independently with per-channel minimum usable credit floors; token statistics are split into four color-coded buckets (input, cache, output, and reasoning/total) across conversation, account, and billing views.
+- **异常告警卡移除折叠切换按钮改显全量具体账号模型与剩余冷却明细 (alert card cleanup with full account/model cooldown details)**: anomaly alert cards remove the fold/expand toggle button and directly show the full list of affected accounts, models, and remaining cooldown timers with exact scope and expiration details.
+
+### Six clients synced to v1.4.3
+
+- **v1.4.3 client rollout**: Windows, macOS, Linux, Android (`versionCode` 1040399), iOS (build 10), and HarmonyOS (`versionCode` 1040399) manifests, native bridges, release defaults, and docs are aligned to v1.4.3.
+
 ## [v1.4.2] - 2026-12-21
 
 ### Full-stack performance optimizations

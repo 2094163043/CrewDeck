@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const {WebSocketServer, WebSocket} = require(process.env.GEOMETRY_WS_MODULE
-  || '/opt/crewdeck/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/ws');
+  || '/data/apps/crewdeck-hub/.node24-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/ws');
 
 const THREAD_ID = 'a1b2c3d4e5f6';
 const MESSAGE_ID = 3728;

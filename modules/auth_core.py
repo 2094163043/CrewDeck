@@ -253,7 +253,7 @@ class AuthManager:
         self._ensure_auth_sessions_table()
 
     def _ensure_auth_sessions_table(self) -> None:
-        """在共享 SQLite 中建立独立会话表，供多实例实时吊销。"""
+        """在共享 SQLite 中建立独立会话表，供蓝绿双槽实时吊销。"""
         with self.db._lock, self.db._connect() as conn:
             conn.execute(
                 """
@@ -518,7 +518,7 @@ class AuthManager:
             # 默认 private 模式且未配置密码：保持开箱内网免登。
             return {"initialized": False, "source": "none", "username": username, "generated_password": "", "password_file": ""}
 
-        # 原子写入：防止多实例同时冷启时互相覆盖刚生成的初始密码。
+        # 原子写入：防止蓝绿双槽同时冷启时互相覆盖刚生成的初始密码。
         if hasattr(self.db, "set_auth_if_absent"):
             created = bool(self.db.set_auth_if_absent(username, new_hash))
         else:

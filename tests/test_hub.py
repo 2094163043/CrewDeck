@@ -51,19 +51,19 @@ def test_tailnet_ip_boundary():
 @pytest.mark.parametrize("chosen", ["auto", "unknown"])
 def test_smart_exit_resolution(chosen):
     for engine in ENGINE_SPECS:
-        expected = "residential" if engine == "claude" else "direct"
+        expected = "home_att" if engine == "claude" else "oracle_sg"
         assert resolve_effective_exit_id(chosen, engine) == expected
-    assert resolve_effective_exit_id(chosen, "unknown") == "direct"
+    assert resolve_effective_exit_id(chosen, "unknown") == "oracle_sg"
     for configured in (None, "", "auto", "unknown"):
-        assert resolve_effective_exit_id(chosen, OFFICIAL_ID, configured) == "proxy_a"
-        assert resolve_effective_exit_id(chosen, "custom_abc123", configured) == "direct"
-    assert resolve_effective_exit_id(chosen, OFFICIAL_ID, "direct") == "direct"
-    assert resolve_effective_exit_id(chosen, "custom_abc123", "residential") == "residential"
-    assert resolve_effective_exit_id("proxy_c", OFFICIAL_ID, "residential") == "proxy_c"
-    assert resolve_effective_exit_id("proxy_b", OFFICIAL_ID, "residential") == "proxy_b"
-    assert resolve_effective_exit_id("proxy_b", "workbuddy") == "proxy_b"
-    assert resolve_effective_exit_id("residential", "workbuddy") == "residential"
-    assert resolve_effective_exit_id("direct", "claude") == "direct"
+        assert resolve_effective_exit_id(chosen, OFFICIAL_ID, configured) == "vmrack_us"
+        assert resolve_effective_exit_id(chosen, "custom_abc123", configured) == "oracle_sg"
+    assert resolve_effective_exit_id(chosen, OFFICIAL_ID, "oracle_sg") == "oracle_sg"
+    assert resolve_effective_exit_id(chosen, "custom_abc123", "home_att") == "home_att"
+    assert resolve_effective_exit_id("jiaren_us", OFFICIAL_ID, "home_att") == "jiaren_us"
+    assert resolve_effective_exit_id("vmrack_l3", OFFICIAL_ID, "home_att") == "vmrack_l3"
+    assert resolve_effective_exit_id("vmrack_l3", "workbuddy") == "vmrack_l3"
+    assert resolve_effective_exit_id("home_att", "workbuddy") == "home_att"
+    assert resolve_effective_exit_id("oracle_sg", "claude") == "oracle_sg"
 
 
 @pytest.mark.parametrize("engine,supported,display_mode,group_mode,remote_balance", [
@@ -125,10 +125,10 @@ def test_engine_ui_meta_defaults_for_undeclared_capabilities(monkeypatch):
 
 def test_pty_default_exit():
     router = LocalExitProxyRouter()
-    assert router.pty_exit_id == "direct"
+    assert router.pty_exit_id == "oracle_sg"
     auth = base64.b64encode(f"pty_active:{router.secret}".encode()).decode()
     router.pty_exit_id = "unknown"
-    assert router._resolve_route_from_auth({"proxy-authorization": f"Basic {auth}"}) == "direct"
+    assert router._resolve_route_from_auth({"proxy-authorization": f"Basic {auth}"}) == "oracle_sg"
 
 
 def test_official_provider_default_exit(tmp_path, monkeypatch):
@@ -137,11 +137,11 @@ def test_official_provider_default_exit(tmp_path, monkeypatch):
     model = "gpt-4.1-mini"
     key = "测试用密钥"
     db.set_setting(OFFICIAL_SETTING, dict(api_key=key, models=[model], default_model=model, updated_at=1))
-    assert official_provider(db)["default_exit"] == "proxy_a"
+    assert official_provider(db)["default_exit"] == "vmrack_us"
     fetch = AsyncMock(return_value=[model])
     monkeypatch.setattr("modules.custom_providers.fetch_remote_models", fetch)
-    for args, expected in [((), "proxy_a"), (("direct",), "direct"), (("",), "proxy_a"),
-                           (("proxy_b",), "proxy_b")]:
+    for args, expected in [((), "vmrack_us"), (("oracle_sg",), "oracle_sg"), (("",), "vmrack_us"),
+                           (("vmrack_l3",), "vmrack_l3")]:
         asyncio.run(configure_official(db, router, key, *args))
         fetch.assert_awaited_with(OFFICIAL_BASE, key, router, expected)
         assert db.get_setting(OFFICIAL_SETTING)["default_exit"] == expected
@@ -355,7 +355,7 @@ def test_workbuddy_random_schedule_and_custom_providers(tmp_path: Path):
 
     p1 = upsert_custom_provider(
         db=db,
-        name="example 主站",
+        name="NPU365 主站",
         base_url="https://api.example.com/v1",
         api_key="sk-example-secret-9999",
         protocol="openai",
@@ -379,24 +379,24 @@ def test_workbuddy_random_schedule_and_custom_providers(tmp_path: Path):
     assert g_cfg["has_key"] is True and "glm_secret" not in g_cfg["masked_key"]
 
 
-def test_proxy_b_exit_config_and_fail_closed():
-    """内置 proxy_b 出口指向 127.0.0.1:39088 且隧道异常时 fail-closed 阻断连接。"""
-    spec = DEFAULT_EXITS["proxy_b"]
-    assert spec["id"] == "proxy_b"
+def test_vmrack_l3_exit_config_and_fail_closed():
+    """内置 vmrack_l3 出口指向 127.0.0.1:39088 且隧道异常时 fail-closed 阻断连接。"""
+    spec = DEFAULT_EXITS["vmrack_l3"]
+    assert spec["id"] == "vmrack_l3"
     assert spec["mode"] == "socks5"
     assert spec["upstream_host"] == "127.0.0.1"
     assert spec["upstream_port"] == 39088
     assert spec["fail_closed"] is True
 
     async def _run():
-        exits = {"proxy_b": {**spec, "upstream_port": 19998}}
+        exits = {"vmrack_l3": {**spec, "upstream_port": 19998}}
         router = LocalExitProxyRouter(port=0, exits=exits)
         await router.start()
         try:
-            async with httpx.AsyncClient(proxy=router.proxy_url_for("proxy_b"), trust_env=False, timeout=3.0) as client:
+            async with httpx.AsyncClient(proxy=router.proxy_url_for("vmrack_l3"), trust_env=False, timeout=3.0) as client:
                 with pytest.raises(Exception):
                     await client.get("https://example.com")
-            assert router._stats["proxy_b"]["blocked_conns"] >= 1
+            assert router._stats["vmrack_l3"]["blocked_conns"] >= 1
         finally:
             await router.stop()
 
@@ -452,7 +452,7 @@ def test_http_api_security_and_custom_routes(tmp_path: Path, monkeypatch):
     r_cp = client.post(
         "/api/custom-providers",
         json={
-            "name": "example 主站",
+            "name": "NPU365 主站",
             "base_url": "https://api.example.com/v1",
             "api_key": "sk-test-1234567890",
             "protocol": "openai",

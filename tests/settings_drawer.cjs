@@ -9,39 +9,32 @@ const cssRule = (selector, declarationPattern) => {
   const rules = Array.from(appCss.matchAll(new RegExp(escaped + '\\s*\\{([^}]*)\\}', 'g')), match => match[1]);
   return (declarationPattern ? rules.find(rule => declarationPattern.test(rule)) : rules[0]) || '';
 };
-const solidSmallRule = cssRule('.solid-btn.is-sm');
-for (const declaration of ['height: 28px;', 'padding: 0 10px;', 'font-size: 11.8px;', 'border-radius: 8px;']) {
-  assert.ok(solidSmallRule.includes(declaration), `全局 .solid-btn.is-sm 缺少 ${declaration}`);
+// 现网原版全局按钮契约：.soft-btn.is-sm 小号规格与 .solid-btn 基础规格。
+const softSmallRule = cssRule('.soft-btn.is-sm');
+for (const declaration of ['height: 28px;', 'padding: 0 9px;', 'font-size: 11.8px;', 'border-radius: 8px;']) {
+  assert.ok(softSmallRule.includes(declaration), `全局 .soft-btn.is-sm 缺少 ${declaration}`);
 }
-assert.ok(appCss.indexOf('.solid-btn.is-sm {') < appCss.indexOf('#settingsSaveBar button {'), '全局小号按钮规则应位于保存栏高优先级规则之前');
+const solidBaseRule = cssRule('.solid-btn');
+for (const declaration of ['height: 36px;', 'padding: 0 15px;', 'border-radius: 10px;', 'font-size: 13px;']) {
+  assert.ok(solidBaseRule.includes(declaration), `全局 .solid-btn 缺少 ${declaration}`);
+}
+assert.ok(appCss.indexOf('.soft-btn.is-sm {') < appCss.indexOf('#settingsSaveBar button {'), '全局小号按钮规则应位于保存栏高优先级规则之前');
 assert.match(cssRule('#settingsSaveBar button'), /height:\s*36px;/);
-const bannerRule = cssRule('body .ext-hub-banner', /padding:\s*12px 14px;/);
-assert.match(bannerRule, /padding:\s*12px 14px;/);
-assert.match(bannerRule, /gap:\s*10px 12px;/);
+// 扩展中心横幅：对齐现网 V1 现行间距、文案排版与移动端折行契约。
+const bannerRule = cssRule('body .ext-hub-banner', /padding:\s*14px;/);
+assert.match(bannerRule, /padding:\s*14px;/);
+assert.match(bannerRule, /gap:\s*12px;/);
 const bannerCopyRule = cssRule('body .ext-hub-banner-copy');
-for (const declaration of ['flex: 1 1 240px;', 'gap: 3px;', 'font-size: 12.5px;', 'line-height: 1.5;']) {
+for (const declaration of ['flex: 1 1 260px;', 'gap: 5px;', 'font-size: 13px;', 'line-height: 1.6;']) {
   assert.ok(bannerCopyRule.includes(declaration), `扩展中心横幅文案缺少 ${declaration}`);
 }
-assert.match(cssRule('body .ext-hub-banner-copy strong'), /font-size:\s*14px;/);
-assert.match(cssRule('body .ext-hub-banner-copy strong'), /line-height:\s*1\.4;/);
-const bannerActionsRule = cssRule('body .ext-hub-banner-actions');
-assert.match(bannerActionsRule, /gap:\s*6px;/);
-assert.match(bannerActionsRule, /flex:\s*0 1 auto;/);
-const bannerButtonRule = cssRule('body .ext-hub-banner-actions > button');
-for (const declaration of ['height: 28px;', 'min-height: 28px;', 'padding: 0 10px;', 'font-size: 12px;', 'border-radius: 8px;', 'line-height: 1;']) {
-  assert.ok(bannerButtonRule.includes(declaration), `扩展中心横幅按钮缺少 ${declaration}`);
-}
-const bannerPrimaryRule = cssRule('body .ext-hub-banner-actions .solid-btn');
-assert.match(bannerPrimaryRule, /background:\s*var\(--accent-soft\);/);
-assert.match(bannerPrimaryRule, /color:\s*var\(--accent\);/);
-assert.match(cssRule('body .ext-hub-banner-actions .solid-btn:hover'), /background:\s*var\(--accent\);/);
-assert.match(cssRule('body .ext-hub-banner-actions .solid-btn:hover'), /color:\s*#fff;/);
-assert.match(cssRule('body .ext-hub-banner-actions .solid-btn::before'), /box-shadow:\s*none;/);
-assert.match(cssRule('body .ext-hub-banner-actions .solid-btn::after'), /display:\s*none;/);
-assert.match(cssRule('body .ext-hub-banner-actions .soft-btn'), /background:\s*var\(--surface\);/);
-assert.match(cssRule('body .ext-hub-banner-actions .soft-btn:hover'), /background:\s*var\(--hover\);/);
-assert.match(appCss, /@media \(max-width: 640px\) \{\s*body \.ext-hub-banner \{[^}]*\}\s*body \.ext-hub-banner-actions > button \{ min-height: 32px; height: auto; padding: 5px 10px; flex: 1 1 110px; \}/);
-assert.match(appCss, /@media \(max-width: 390px\) \{[\s\S]*?\.ext-hub-banner-actions\) > \* \{ flex: 1 1 100%; \}/);
+assert.match(cssRule('body .ext-hub-banner-copy strong'), /font-size:\s*15px;/);
+const bannerActionsMatch = appCss.match(/body \.ext-hub-banner-actions,\s*#sheetBody \.ext-market-card-actions\s*\{([^}]*)\}/);
+assert.ok(bannerActionsMatch, '缺少扩展中心横幅动作区样式');
+assert.match(bannerActionsMatch[1], /gap:\s*8px;/);
+assert.match(bannerActionsMatch[1], /flex-wrap:\s*wrap;/);
+assert.match(appCss, /@media \(max-width: 640px\) \{[\s\S]*?body \.ext-hub-banner \{ align-items: stretch; padding: 12px; \}[\s\S]*?body \.ext-hub-banner-actions > button \{ flex: 1 1 120px; \}/);
+assert.match(appCss, /@media \(max-width: 390px\) \{[\s\S]*?#sheetBody :is\(\.ext-market-toolbar, \.ext-repo-import-bar, \.ext-hub-banner-actions\) > \* \{ flex: 1 1 100%; \}/);
 const androidEntry = /TailAIAndroid|TailAI\.apk|settingsApk|apkContent|\/api\/app\/info/i;
 assert.doesNotMatch(source, androidEntry);
 for (const file of ['index.html', 'app.css']) {
@@ -64,24 +57,24 @@ assert.equal(nodes.modelPopover.style.top,'auto');assert.equal(nodes.modelPopove
 anchorTop=175;nodes.modelChipBtn.getBoundingClientRect=()=>({left:80,bottom:240});
 assert.match(menu('workbuddy'),/model-rate-badge mono">参考 1\.5×/);assert.equal(nodes.modelPopover.style.top,'248px');
 assert.match(menu('claude'),/data-model-tab="claude"/);ctx.state.uiPrefs.show_unauth_engines=true;assert.match(menu('droid'),/data-model-tab="claude"/);
-const stale=/外观与阅读|铺满主区|推理折叠块|出正文|防裸连|实时验真|中转站/;
+const stale=/外观与阅读|铺满主区|推理折叠块|出正文|防裸连|实时验真|中转站|宿主机终端/;
 function pane(tab){
   ctx.openSettingsSheet(tab);
   const content=nodes.sheetBody.innerHTML, [nav,body]=content.split('</nav>');
   const tabs=Array.from(nav.matchAll(/data-settings-tab="([^"]+)"[^>]*>.*?<span>([^<]+)<\/span><\/button>/g),m=>[m[1],m[2]]);
-  assert.deepEqual(tabs,[['general','通用与外观'],['channels','推送与通道'],['auth','模型与账号'],['cowork','扩展与自动化'],['network','网络与本机'],['system','安全与管理']]);
+  assert.deepEqual(tabs,[['general','通用与外观'],['auth','模型与账号'],['channels','推送与通道'],['cowork','扩展与自动化'],['network','本机与网络'],['system','安全与管理']]);
   assert.equal((nav.match(/data-settings-tab=/g)||[]).length,6);
   assert.doesNotMatch(nav,/settings-nav-foot|data-open-pty="1"|↗|settings-ext|data-open-usage|data-settings-tab="(?:custom|usage)"/);
   const authTab=['auth','custom'].includes(tab);
   if(authTab){
     assert.match(body,/data-setting="show_local_gateways"/);
     if(ctx.state.uiPrefs.show_local_gateways){
-      assert.match(body,/管理官方账号登录、API Key 接入与本机网关[\s\S]*API Key 凭据池与本机网关/);
+      assert.match(body,/仅显示已安装 CLI；API Key 可从下方凭据池挂载。[\s\S]*<summary>API Key 凭据池与本机网关<\/summary>/);
       assert.match(body,/id="gatewayDiscoverCard"/);
       assert.match(body,/保存的 Key 与本机网关须挂载到 Codex、Claude Code、Factory Droid 或 Pi 后使用。/);
     }else{
-      assert.match(body,/管理官方账号登录与 API Key 接入[\s\S]*<summary>API Key 凭据池<\/summary>/);
-      assert.doesNotMatch(body,/管理官方账号登录、API Key 接入与本机网关|API Key 凭据池与本机网关|id="gatewayDiscoverCard"|保存的 Key 与本机网关/);
+      assert.match(body,/仅显示已安装 CLI；API Key 可从下方凭据池挂载。[\s\S]*<summary>API Key 凭据池<\/summary>/);
+      assert.doesNotMatch(body,/API Key 凭据池与本机网关|id="gatewayDiscoverCard"|保存的 Key 与本机网关/);
       assert.match(body,/保存的 API Key 须挂载到 Codex、Claude Code、Factory Droid 或 Pi 后使用。/);
     }
   }
@@ -89,7 +82,9 @@ function pane(tab){
   // 标题总结与通用化配置折叠区允许原生下拉，其余设置区仍拒绝意外引入的 select。
   const contentWithoutTitleSelects=content
     .replace(/<select\b[^>]*id="autoTitle(?:Engine|Model)Sel"[\s\S]*?<\/select>/g,'')
-    .replace(/<details\b[^>]*id="(?:translateConfigFold|customExitsFold|modelMetadataFold|localGatewaysFold|workbenchCustomFold|remoteQuotaDetails|clientSyncFold|pushExternalChannels|imDefaultsFold|imWechatAdvancedFold|imFeishuAdvancedFold|imTelegramAdvancedFold)"[^>]*>[\s\S]*?<\/details>/g,'');
+    // 83_im_channels.js 现行契约：IM 实例路由设置位于 div.im-route-body 内，允许其路由下拉。
+    .replace(/<div class="im-route-body"[\s\S]*?<\/section>/g,'')
+    .replace(/<details\b[^>]*id="(?:translateConfigFold|customExitsFold|modelMetadataFold|localGatewaysFold|workbenchCustomFold|remoteQuotaDetails|clientSyncFold|pushExternalChannels|pushBarkFold|pushWebhookFold|imDefaultsFold|imWechatAdvancedFold|imFeishuAdvancedFold|imTelegramAdvancedFold)"[^>]*>[\s\S]*?<\/details>/g,'');
   assert.doesNotMatch(contentWithoutTitleSelects,/<select\b/i);
   assert.equal(body.includes('data-setting="show_unauth_engines"'),authTab);
   if(tab==='cowork'){
@@ -97,9 +92,9 @@ function pane(tab){
     assert.equal((body.match(/class="cowork-entry-card"/g)||[]).length,2);
     assert.deepEqual(Array.from(body.matchAll(/data-cowork-open="([^"]+)"/g),m=>m[1]),['cli','cron']);
     assert.doesNotMatch(body,/data-cowork-open="(?:mcp|skills|plugins)"/);
-    assert.match(body,/class="ext-hub-banner"[\s\S]*扩展中心（Skill · 市场 · MCP · 插件）[\s\S]*管理助手、技能、MCP 与插件[\s\S]*探索技能与 MCP 市场[\s\S]*data-open-ext-hub="skills"[^>]*>打开扩展中心</);
-    assert.match(body,/data-open-ext-hub="skill-market"[^>]*>探索技能市场</);
-    assert.match(body,/data-open-ext-hub="mcp-market"[^>]*>MCP 市场</);
+    assert.match(body,/class="ext-hub-banner"[\s\S]*扩展中心（Skill · 市场 · MCP · 插件）[\s\S]*管理助手、技能、MCP 与插件，探索技能与 MCP 市场[\s\S]*data-open-ext-hub="skills"[^>]*>打开扩展中心</);
+    assert.doesNotMatch(body,/data-open-ext-hub="(?:skill-market|mcp-market)"/);
+    assert.match(body,/class="cowork-overview-strip"[\s\S]*data-cowork-overview="skills"[\s\S]*data-cowork-overview="mcp"[\s\S]*data-cowork-overview="plugins"[\s\S]*data-cowork-overview="cron"[\s\S]*data-cowork-overview="cli"/);
     assert.match(body,/CLI 发现与内置 Agent[\s\S]*可视化 Cron 速填/);
   }
   return body;
@@ -137,14 +132,17 @@ for(const [tab,marker] of Object.entries({general:'通用与外观',channels:'IM
     assert.match(body,/出口线路实况与默认分流规则/);
     assert.match(body,/物理线路/);
     assert.match(body,/默认分流规则/);
-    assert.match(body,/自建与国内渠道 \/ 思考翻译 → 甲骨文新加坡直出/);
+    assert.match(body,/id="pcBridgeCard"/);
+    assert.ok(body.indexOf('本机连接') > -1 && body.indexOf('本机连接') < body.indexOf('网络与出口'));
+    assert.ok(body.indexOf('id="pcBridgeCard"') > -1 && body.indexOf('id="pcBridgeCard"') < body.indexOf('id="exitNetworkCard"'));
+    assert.match(body,/<span class="network-rule-source">Antigravity \/ WorkBuddy \/ 自建与国内渠道 \/ 思考翻译<\/span>[\s\S]*?<span class="network-exit-pill"[^>]*>[\s\S]*?<span>甲骨文新加坡直出<\/span>/);
     assert.doesNotMatch(body,/data-set-exit="auto"/);
     assert.match(body,/id="customExitsFold"/);
   }
 }
 ctx.state.uiPrefs.show_local_gateways=true;
 const enabledAuth=pane('auth');
-assert.match(enabledAuth,/管理官方账号登录、API Key 接入与本机网关[\s\S]*API Key 凭据池与本机网关/);
+assert.match(enabledAuth,/仅显示已安装 CLI；API Key 可从下方凭据池挂载。[\s\S]*<summary>API Key 凭据池与本机网关<\/summary>/);
 assert.match(enabledAuth,/id="gatewayDiscoverCard"/);
 ctx.state.uiPrefs.show_local_gateways=false;
 for(const [online,mode,marker] of [[false,'A','电脑离线'],[true,'A','pcUnlockBForm'],[true,'B','pcSheetLockABtn']]){
@@ -184,11 +182,13 @@ async function standaloneUsage(){
   assert.ok(request);
   request.resolve({analytics:{days:7}});
   await new Promise(resolve=>setImmediate(resolve));
-  assert.match(nodes.sheetBody.innerHTML,/data-usage-tab="quotas"/);
+  // 现网独立用量弹窗已升级为 usage-workbench 工作台，保留独立弹窗与数据刷新核心断言。
+  assert.match(nodes.sheetBody.innerHTML,/data-usage-workbench/);
+  assert.match(nodes.sheetBody.innerHTML,/data-usage-select="overview"/);
   const change=ctx.changeUsageDays(30);
   pending.at(-1).resolve({analytics:{days:30}});
   await change;
   assert.equal(ctx.state.usageCache.analytics.days,30);
-  assert.match(nodes.sheetBody.innerHTML,/data-usage-tab="quotas"/);
+  assert.match(nodes.sheetBody.innerHTML,/data-usage-workbench/);
 }
 standaloneUsage().then(()=>console.log('设置导航、本机状态、独立用量刷新与选模测试通过')).catch(err=>{console.error(err);process.exitCode=1;});

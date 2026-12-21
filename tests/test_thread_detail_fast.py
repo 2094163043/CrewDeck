@@ -76,7 +76,7 @@ def test_slim_subagent_run_and_message_immutability():
         'model': 'gpt-5',
         'effort': 'high',
         'permission_mode': 'auto',
-        'exit_id': 'direct',
+        'exit_id': 'oracle_sg',
         'status': 'done',
         'round_index': 2,
         'max_rounds': 3,

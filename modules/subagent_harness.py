@@ -3,15 +3,18 @@
 import argparse
 import asyncio
 import contextlib
+import contextvars
 import inspect
 import json
 import math
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -37,6 +40,7 @@ from . import readonly_policy as rp
 from . import subagent_questions
 from . import usage_core
 from . import workbuddy_models as wb
+from .live_usage_sink import ThrottledLiveUsageSink
 from .config import (
     DB_PATH,
     ENGINE_SPECS,
@@ -48,6 +52,16 @@ from .config import (
 from .db import HubDatabase
 from .exit_proxy import LocalExitProxyRouter
 from .turn_control import TURN_CTX_FILE_ENV, apply_turn_context_to_env, channel_cli_preference, get_turn_env
+from . import workspace_isolation
+from . import workspace_merge
+from .workspace_merge_policy import resolve_workspace_merge_policy
+from .merge_arbiter import (
+    DEFAULT_CONFLICT_POLICY,
+    DEFAULT_ISOLATION_MODE,
+    normalize_conflict_policy,
+    normalize_isolation_mode,
+    run_merge_arbiter,
+)
 
 ALIASES = {
     'codex': ('codex', 'openai', '6.2astra', '62astra', 'gpt-6.2-astra', 'astra'),
@@ -56,18 +70,79 @@ ALIASES = {
     'kimi': ('kimi',), 'glm': ('glm',),
     'workbuddy': ('workbuddy', 'wb', 'workbuddy-cn', 'workbuddy_cn', 'wb-cn'),
     'workbuddy_intl': ('workbuddy_intl', 'workbuddy-intl', 'wb-intl', 'wb_intl', 'workbuddy-international'),
-    'muse': ('muse',),
-    'pi': ('pi',), 'openclaw': ('openclaw', 'open-claw', 'claw'),
+    'pi': ('pi',),
     'deepseek': ('deepseek', 'dsh', 'deepseek-harness'),
 }
 
 # S9 硬红线与只读白名单统一由 readonly_policy 提供；保留原模块符号兼容既有导入。
 FORBIDDEN_READONLY_FLAGS = rp.FORBIDDEN_READONLY_FLAGS
-OPENCLAW_READONLY_ERROR = 'OpenClaw 无原生只读沙箱，plan/只读模式禁止运行'
 READONLY_TOOL_NAMES = rp.READONLY_TOOL_NAMES
 READONLY_BASH_ALLOWLIST = rp.READONLY_BASH_ALLOWLIST
 READONLY_DISALLOWED_TOOLS = rp.READONLY_DISALLOWED_TOOLS
 DROID_READONLY_TOOLS = rp.DROID_READONLY_TOOLS
+
+# 切号分段封账：五项计费字段与 persist 遥测保持同一口径，避免重建累加器后旧账号用量丢失。
+_USAGE_SEGMENT_FIELDS = ('input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd')
+
+
+def _usage_segment_values(acc_obj, model_name: str, *, user_prompt: str = '', final_prompt: str = '') -> dict[str, Any]:
+    """提取累加器当前段的真实消耗，token 取原始计数字段，费用优先按 build_telemetry 口径计算。"""
+    input_tokens = int(getattr(acc_obj, 'input_tokens', 0) or 0)
+    cached_tokens = int(getattr(acc_obj, 'cached_tokens', 0) or 0)
+    output_tokens = int(getattr(acc_obj, 'output_tokens', 0) or 0)
+    reasoning_tokens = int(getattr(acc_obj, 'reasoning_tokens', 0) or 0)
+    multiplier = float(getattr(acc_obj, 'gateway_multiplier', 1.0) or 1.0)
+    raw_cost = float(getattr(acc_obj, 'cost_usd', 0.0) or 0.0)
+    cost_usd = raw_cost * multiplier
+    # 仅在确有 token 消耗时调用遥测计费，避免把空账号的错误正文估算成虚假消耗。
+    if input_tokens or cached_tokens or output_tokens or reasoning_tokens:
+        try:
+            stage = acc_obj.build_telemetry(
+                model=model_name, user_prompt=user_prompt, final_prompt=final_prompt, duration_ms=0)
+            telemetry_cost = float(stage.get('cost_usd') or 0.0)
+            if telemetry_cost > 0 or raw_cost <= 0:
+                cost_usd = telemetry_cost
+        except Exception:
+            cost_usd = raw_cost * multiplier
+    return {
+        'input_tokens': input_tokens,
+        'cached_tokens': cached_tokens,
+        'output_tokens': output_tokens,
+        'reasoning_tokens': reasoning_tokens,
+        'cost_usd': cost_usd,
+    }
+
+
+def _sum_usage_segments(segments: list[dict[str, Any]]) -> dict[str, Any]:
+    """累加历史已封账段的五项计费字段。"""
+    totals: dict[str, Any] = {key: (0.0 if key == 'cost_usd' else 0) for key in _USAGE_SEGMENT_FIELDS}
+    for segment in segments or []:
+        if not isinstance(segment, dict):
+            continue
+        for key in _USAGE_SEGMENT_FIELDS:
+            value = segment.get(key) or 0
+            if key == 'cost_usd':
+                totals[key] += float(value)
+            else:
+                totals[key] += int(value)
+    totals['cost_usd'] = round(totals['cost_usd'], 6)
+    return totals
+
+
+def _apply_usage_segments(metrics: dict[str, Any], segments: list[dict[str, Any]]) -> dict[str, Any]:
+    """把历史已封账段累加到当前遥测顶层并写入分段明细，避免切号瞬间用量归零或重复。"""
+    if not segments:
+        return metrics
+    totals = _sum_usage_segments(segments)
+    for key in _USAGE_SEGMENT_FIELDS:
+        if key == 'cost_usd':
+            metrics[key] = round(float(metrics.get(key) or 0.0) + totals[key], 6)
+        else:
+            metrics[key] = int(metrics.get(key) or 0) + totals[key]
+    if 'total_tokens' in metrics:
+        metrics['total_tokens'] = int(metrics.get('input_tokens') or 0) + int(metrics.get('output_tokens') or 0)
+    metrics['account_usage_segments'] = [dict(segment) for segment in segments if isinstance(segment, dict)]
+    return metrics
 
 
 def _is_forbidden_readonly_token(token: str) -> bool:
@@ -80,8 +155,6 @@ def _assert_no_forbidden_readonly_flags(cmd: list[str]) -> None:
 
 def _apply_readonly_command_policy(engine: str, cmd: list[str]) -> list[str]:
     """按 S9 把各引擎 plan 命令收敛为只读工具/沙箱策略，绝不引入提权参数。"""
-    if engine == 'openclaw':
-        raise ValueError(OPENCLAW_READONLY_ERROR)
     out = list(cmd)
     if engine in ('workbuddy', 'workbuddy_intl', 'claude', 'glm'):
         permission_mode = rp.get_engine_readonly_permission_mode(engine)
@@ -376,6 +449,785 @@ def _resolve_pref_then_env(pref_value, env_name: str):
     if env_value is not None and str(env_value).strip():
         return env_value
     return None
+
+
+def resolve_isolation_mode(db=None, value=None, workspace_dir=None) -> str:
+    """解析子代理隔离模式。
+
+    提供 workspace_dir 时按项目级策略解析（显式参数 > .crewdeck-merge.json >
+    DB 项目覆盖 > ui_prefs > 默认 auto_merge）；未提供时保留原有偏好与环境兜底逻辑。
+    """
+    if workspace_dir:
+        with _settings_db(db) as settings:
+            resolved_policy = resolve_workspace_merge_policy(
+                workspace_dir, db=settings,
+                explicit_isolation_mode=(value if value is not None and str(value).strip() else None))
+        if resolved_policy.get('source') != 'default':
+            return normalize_isolation_mode(
+                resolved_policy.get('isolation_mode'), default=DEFAULT_ISOLATION_MODE)
+        # 项目、数据库与 ui_prefs 均未配置时，保留环境变量兜底兼容旧行为。
+        chosen = _resolve_pref_then_env(None, 'TAILAI_SUBAGENT_ISOLATION_MODE')
+        return normalize_isolation_mode(
+            chosen or resolved_policy.get('isolation_mode'), default=DEFAULT_ISOLATION_MODE)
+    if value is not None and str(value).strip():
+        return normalize_isolation_mode(value, default=DEFAULT_ISOLATION_MODE)
+    pref_value = None
+    with _settings_db(db) as settings:
+        if settings:
+            prefs = settings.get_setting('ui_prefs') or {}
+            if isinstance(prefs, dict):
+                pref_value = prefs.get('subagent_isolation_mode')
+    chosen = _resolve_pref_then_env(pref_value, 'TAILAI_SUBAGENT_ISOLATION_MODE')
+    return normalize_isolation_mode(chosen, default=DEFAULT_ISOLATION_MODE)
+
+
+def resolve_conflict_policy(db=None, value=None, workspace_dir=None) -> str:
+    """解析冲突裁决策略。
+
+    提供 workspace_dir 时按项目级策略解析（显式参数 > .crewdeck-merge.json >
+    DB 项目覆盖 > ui_prefs > 默认 auto_last_intent）；未提供时保留原有逻辑。
+    """
+    if workspace_dir:
+        with _settings_db(db) as settings:
+            resolved_policy = resolve_workspace_merge_policy(
+                workspace_dir, db=settings,
+                explicit_conflict_policy=(value if value is not None and str(value).strip() else None))
+        if resolved_policy.get('source') != 'default':
+            return normalize_conflict_policy(
+                resolved_policy.get('conflict_policy'), default=DEFAULT_CONFLICT_POLICY)
+        chosen = _resolve_pref_then_env(None, 'TAILAI_SUBAGENT_CONFLICT_POLICY')
+        return normalize_conflict_policy(
+            chosen or resolved_policy.get('conflict_policy'), default=DEFAULT_CONFLICT_POLICY)
+    if value is not None and str(value).strip():
+        return normalize_conflict_policy(value, default=DEFAULT_CONFLICT_POLICY)
+    pref_value = None
+    with _settings_db(db) as settings:
+        if settings:
+            prefs = settings.get_setting('ui_prefs') or {}
+            if isinstance(prefs, dict):
+                pref_value = prefs.get('subagent_conflict_policy')
+    chosen = _resolve_pref_then_env(pref_value, 'TAILAI_SUBAGENT_CONFLICT_POLICY')
+    return normalize_conflict_policy(chosen, default=DEFAULT_CONFLICT_POLICY)
+
+
+# 系统根保护目录：绝不把整机关键目录当作隔离副本来源。
+_SYSTEM_PROTECTED_DIRS = frozenset(
+    Path(item).resolve()
+    for item in ('/', '/bin', '/sbin', '/boot', '/dev', '/etc', '/lib', '/lib64',
+                 '/proc', '/root', '/run', '/sys', '/usr', '/var')
+)
+
+
+def _is_system_protected_workspace(path) -> bool:
+    """判断工作区是否非真实目录或命中系统根保护目录。"""
+    try:
+        candidate = Path(str(path))
+        if candidate.is_symlink() or not candidate.is_dir():
+            return True
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return True
+    return resolved in _SYSTEM_PROTECTED_DIRS
+
+
+# 当前进程内活跃的隔离沙箱注册表：供同一进程的验收整改轮次复用与收口清理。
+_ISOLATION_SANDBOXES: dict[str, Any] = {}
+
+# 合并记录允许写入数据库的字段集合（与 db 层白名单保持一致）。
+_MERGE_RECORD_CREATE_FIELDS = (
+    'thread_id', 'message_id', 'workspace_dir', 'isolation_mode', 'policy', 'status',
+    'ours_refs', 'conflict_files', 'merged_files', 'arbiter_model', 'arbiter_decision',
+    'arbiter_rationale', 'high_risk_reasons', 'verify_passed', 'verify_summary',
+    'pre_merge_snap_dir', 'theirs_snap_dir', 'base_snap_dir', 'error_text',
+)
+
+
+def _merge_snap_root(db, workspace_dir) -> Path:
+    """解析合并快照根目录（位于工作区之外）。"""
+    if snap_mod is not None:
+        return Path(snap_mod.default_storage_root('subagent_snaps', db, workspace_dir)).resolve()
+    return Path(workspace_isolation.default_storage_root(
+        'subagent_snaps', db=db, workspace_dir=workspace_dir)).resolve()
+
+
+def _copy_backup_file(src: Path, dst: Path) -> None:
+    """把单个常规文件备份到目标位置，保留权限位。"""
+    try:
+        if src.is_symlink() or not src.is_file():
+            return
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists() and not dst.is_symlink():
+            try:
+                if os.path.samefile(src, dst):
+                    return
+            except OSError:
+                pass
+        shutil.copy2(src, dst)
+    except OSError:
+        return
+
+
+def _snapshot_conflict_backups(workspace_dir, sandbox_ctx, affected_paths, snap_root,
+                               merge_id: str, *, tag: str = '') -> dict:
+    """止损时备份主目录当前文件、沙箱产物与基线文件，供人工裁决与后续重试。"""
+    root = Path(workspace_dir).resolve()
+    merge_dir = Path(snap_root) / 'merges' / merge_id
+    if tag:
+        merge_dir = merge_dir / tag
+    pre_dir = merge_dir / 'pre_merge'
+    theirs_dir = merge_dir / 'theirs'
+    base_dir = merge_dir / 'base'
+    for directory in (pre_dir, theirs_dir, base_dir):
+        if directory.is_symlink():
+            directory.unlink(missing_ok=True)
+        elif directory.exists():
+            shutil.rmtree(directory, ignore_errors=True)
+        directory.mkdir(parents=True, exist_ok=True)
+    work_root = Path(getattr(sandbox_ctx, 'work_dir', '') or '')
+    base_root = Path(getattr(sandbox_ctx, 'base_dir', '') or '')
+    for raw_rel in sorted({str(item) for item in (affected_paths or []) if str(item).strip()}):
+        rel = raw_rel.replace('\\', '/').lstrip('/')
+        if not rel or '..' in Path(rel).parts:
+            continue
+        _copy_backup_file(root / rel, pre_dir / rel)
+        _copy_backup_file(work_root / rel, theirs_dir / rel)
+        _copy_backup_file(base_root / rel, base_dir / rel)
+    return dict(
+        pre_merge_snap_dir=str(pre_dir),
+        theirs_snap_dir=str(theirs_dir),
+        base_snap_dir=str(base_dir),
+    )
+
+
+def _merge_theirs_spec(entry: dict) -> dict:
+    """把融合规划条目转换为 apply_merge_atomically 的 Theirs 原始产物描述。"""
+    rel = entry['path']
+    if not entry.get('theirs_exists'):
+        return {'path': rel, 'action': 'delete'}
+    return {
+        'path': rel,
+        'action': 'write',
+        'content_bytes': entry.get('theirs_content_bytes') or b'',
+        'mode': entry.get('mode') or 0o644,
+    }
+
+
+def _merge_clean_final_spec(entry: dict) -> dict:
+    """把无冲突条目转换为最终落盘描述。"""
+    rel = entry['path']
+    if entry.get('action') == 'delete':
+        return {'path': rel, 'action': 'delete'}
+    return {
+        'path': rel,
+        'action': 'write',
+        'content_bytes': entry.get('content_bytes') or b'',
+        'mode': entry.get('mode') or 0o644,
+    }
+
+
+def _merge_staged_final_specs(stage_dir, entries: list[dict]) -> list[dict]:
+    """从临时合并沙箱读取裁决后的最终文件内容，生成原子落盘描述。"""
+    stage = Path(stage_dir)
+    specs: list[dict] = []
+    for entry in entries:
+        rel = entry['path']
+        path = stage / rel
+        if path.is_symlink() or not path.is_file():
+            specs.append({'path': rel, 'action': 'delete'})
+            continue
+        try:
+            data = path.read_bytes()
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            specs.append({'path': rel, 'action': 'delete'})
+            continue
+        specs.append({
+            'path': rel,
+            'action': 'write',
+            'content_bytes': data,
+            'mode': mode or entry.get('mode') or 0o644,
+        })
+    return specs
+
+
+def _merge_expected_hashes(entries: list[dict]) -> dict:
+    """从规划条目提取主工作区落盘前期望哈希。"""
+    return {entry['path']: entry.get('ours_sha256') for entry in entries}
+
+
+def _merge_plan_entries(plan: dict) -> list[dict]:
+    """合并返回规划中的全部受影响条目（无冲突 + 冲突）。"""
+    return list(plan.get('clean_entries') or []) + list(plan.get('conflict_entries') or [])
+
+
+def _build_ours_context(db, workspace_dir: str, exclude_run_id: str = '') -> tuple[dict, list[dict]]:
+    """从近期已合入记录组装先合入方上下文与引用摘要。"""
+    recent: list[dict] = []
+    try:
+        getter = getattr(db, 'list_recent_merged_runs_for_workspace', None)
+        if callable(getter):
+            recent = getter(str(workspace_dir), exclude_run_id=str(exclude_run_id or ''), limit=5) or []
+    except Exception:
+        recent = []
+    ours_refs = []
+    for item in recent:
+        if not isinstance(item, dict):
+            continue
+        ours_refs.append({
+            'merge_id': str(item.get('id') or ''),
+            'run_id': str(item.get('run_id') or ''),
+            'status': str(item.get('status') or ''),
+        })
+    if recent:
+        tasks = []
+        summaries = []
+        for item in recent:
+            if not isinstance(item, dict):
+                continue
+            task_text = str(item.get('task') or '').strip()
+            if task_text:
+                tasks.append(task_text)
+            summary_text = str(item.get('change_summary') or '').strip()
+            changed = item.get('changed_files') or []
+            if not summary_text and isinstance(changed, list) and changed:
+                summary_text = '改动文件：' + '、'.join(str(path) for path in changed[:10])
+            if summary_text:
+                summaries.append(summary_text)
+        latest = recent[0] if isinstance(recent[0], dict) else {}
+        context = {
+            'task': '；'.join(tasks) or '先合入方已完成子任务',
+            'started_at': latest.get('run_created_at') or latest.get('created_at'),
+            'change_summary': '；'.join(summaries) or '已完成改动并合入主工作区',
+        }
+        return context, ours_refs
+    return {
+        'task': '主工作区当前版本（无近期合并记录）',
+        'started_at': None,
+        'change_summary': '主工作区当前已有内容',
+    }, ours_refs
+
+
+def _write_merge_record(db, merge_id: str, run_id: str, payload: dict, *, update: bool = False):
+    """写入或更新合并记录，忽略数据库不支持的扩展字段。"""
+    if db is None:
+        return None
+    if update:
+        updater = getattr(db, 'update_subagent_merge_record', None)
+        if callable(updater):
+            fields = {key: value for key, value in payload.items()
+                      if key in _MERGE_RECORD_CREATE_FIELDS}
+            return updater(merge_id, **fields)
+        return None
+    creator = getattr(db, 'create_subagent_merge_record', None)
+    if not callable(creator):
+        return None
+    kwargs = {key: payload[key] for key in _MERGE_RECORD_CREATE_FIELDS if key in payload}
+    return creator(merge_id, run_id, **kwargs)
+
+
+@contextlib.contextmanager
+def _writable_merge_db(db):
+    """确保合并记录写入使用可写数据库连接，只读连接时临时打开可写副本。"""
+    if db is not None and not getattr(db, 'read_only', False) and hasattr(db, 'create_subagent_merge_record'):
+        yield db
+        return
+    path = getattr(db, 'db_path', None) or DB_PATH
+    owned = None
+    try:
+        owned = HubDatabase(path, read_only=False)
+        yield owned
+    finally:
+        if owned is not None:
+            with contextlib.suppress(Exception):
+                owned.close()
+
+
+def _attach_merge_summary_to_result(result: dict, merge_result: dict, isolation_mode: str) -> None:
+    """把融合摘要写入子代理回传结果与回传文本。"""
+    if not isinstance(result, dict) or not isinstance(merge_result, dict):
+        return
+    result['merge_id'] = str(merge_result.get('merge_id') or '')
+    result['merge_status'] = str(merge_result.get('status') or '')
+    result['arbiter_decision'] = str(merge_result.get('arbiter_decision') or '')
+    result['arbiter_rationale'] = str(merge_result.get('arbiter_rationale') or '')
+    result['merge_high_risk_reasons'] = list(merge_result.get('high_risk_reasons') or [])
+    result['merge_record'] = merge_result.get('record')
+    result['merge_isolation_mode'] = str(isolation_mode or '')
+    summary_text = _format_merge_summary_text(merge_result)
+    if summary_text:
+        report = str(result.get('formatted_report') or '')
+        if summary_text not in report:
+            result['formatted_report'] = f'{report}\n{summary_text}' if report else summary_text
+
+
+async def _persist_result_merge_metrics(db, run_id: str, result: dict) -> None:
+    """把隔离与融合轻量摘要同步到 subagent_runs.stage_metrics，供前端即时展示。"""
+    if db is None or not run_id:
+        return
+    try:
+        current = await asyncio.to_thread(db.get_subagent_run, run_id)
+        if not isinstance(current, dict):
+            return
+        metrics = dict(current.get('stage_metrics') or {})
+        info = result.get('isolation') if isinstance(result.get('isolation'), dict) else {}
+        if info:
+            metrics['isolation'] = dict(info)
+        metrics['merge'] = dict(
+            merge_id=str(result.get('merge_id') or ''),
+            status=str(result.get('merge_status') or ''),
+            isolation_mode=str(result.get('merge_isolation_mode') or ''),
+            arbiter_decision=str(result.get('arbiter_decision') or ''),
+            arbiter_rationale=str(result.get('arbiter_rationale') or ''),
+        )
+        await asyncio.to_thread(db.update_subagent_run, run_id, stage_metrics=metrics)
+    except Exception:
+        return
+
+
+def _format_merge_summary_text(merge_result: dict | None) -> str:
+    """生成回传文本中的融合摘要行。"""
+    if not isinstance(merge_result, dict) or not merge_result:
+        return ''
+    status = str(merge_result.get('status') or '')
+    merge_id = str(merge_result.get('merge_id') or '')
+    if not status and not merge_id:
+        return ''
+    parts = [f'merge_id={merge_id}', f'状态={status}']
+    decision = str(merge_result.get('arbiter_decision') or '')
+    if decision:
+        parts.append(f'裁决={decision}')
+    rationale = str(merge_result.get('arbiter_rationale') or '')
+    if rationale:
+        parts.append(f'理由={rationale}')
+    high_risk = merge_result.get('high_risk_reasons') or []
+    if high_risk:
+        parts.append('高风险=' + '；'.join(str(item) for item in high_risk))
+    return '【隔离融合】' + '｜'.join(parts)
+
+
+async def _finalize_sandbox_merge(
+    db,
+    workspace_dir,
+    sandbox_ctx,
+    sandbox_changes: dict,
+    *,
+    run_id: str,
+    thread_id: str = '',
+    message_id: int | None = None,
+    task: str = '',
+    change_summary: str = '',
+    started_at: float | None = None,
+    conflict_policy: str = DEFAULT_CONFLICT_POLICY,
+    user_instruction: str = '',
+    verify_cmds=None,
+    invoke_ai_fn=None,
+    launcher=None,
+    run_verify_fn=None,
+    existing_merge_id: str = '',
+    is_retry: bool = False,
+    backup_tag: str = '',
+    verify_passed: bool | None = None,
+    verify_summary: str = '',
+    resolved_policy: dict | None = None,
+) -> dict | None:
+    """对隔离沙箱变更执行短锁三方融合、新 AI 裁决与事务落库。
+
+    无实际文件改动时返回 None；任何冲突或高风险分支都只写快照备份，绝不污染主工作区。
+    """
+    changed_files = sorted({str(item) for item in (sandbox_changes or {}).get('changed_files') or []
+                            if str(item).strip()})
+    if not changed_files:
+        return None
+    root = Path(workspace_dir).resolve()
+    snap_root = _merge_snap_root(db, root)
+    merge_id = str(existing_merge_id or f'mg_{uuid.uuid4().hex[:12]}')
+    policy = normalize_conflict_policy(conflict_policy, default=DEFAULT_CONFLICT_POLICY)
+    # 解析项目级策略：未显式传入时按工作区实时读取，供多语言高风险与验测透传。
+    if not isinstance(resolved_policy, dict) or not resolved_policy:
+        try:
+            resolved_policy = resolve_workspace_merge_policy(
+                str(root), db=db, explicit_conflict_policy=conflict_policy)
+        except Exception:
+            resolved_policy = {}
+    policy_ecosystems = list(resolved_policy.get('ecosystems') or [])
+    policy_extra_patterns = list(resolved_policy.get('extra_high_risk_patterns') or [])
+    policy_verify_cmds = _normalize_verify_cmds(resolved_policy.get('verify_cmds'))
+    explicit_verify_cmds = _normalize_verify_cmds(verify_cmds) if verify_cmds is not None else []
+    effective_verify_cmds = explicit_verify_cmds or policy_verify_cmds
+    ours_context, ours_refs = _build_ours_context(db, str(root), exclude_run_id=str(run_id or ''))
+    if started_at is None:
+        started_at = time.time()
+    theirs_context = {
+        'task': str(task or '').strip() or '当前隔离子任务',
+        'started_at': started_at,
+        'change_summary': (str(change_summary or '').strip()
+                           or '改动文件：' + '、'.join(changed_files[:12])),
+    }
+    workspace_str = str(root)
+    isolation_mode = str(getattr(sandbox_ctx, 'isolation_mode', '') or 'copy')
+    message_value = int(message_id) if message_id not in (None, '') else None
+
+    def _payload_base(**overrides) -> dict:
+        payload = {
+            'thread_id': str(thread_id or ''),
+            'message_id': message_value,
+            'workspace_dir': workspace_str,
+            'isolation_mode': isolation_mode,
+            'policy': policy,
+            'status': 'pending',
+            'ours_refs': ours_refs,
+            'conflict_files': [],
+            'merged_files': [],
+            'arbiter_model': '',
+            'arbiter_decision': '',
+            'arbiter_rationale': '',
+            'high_risk_reasons': [],
+            'verify_passed': verify_passed,
+            'verify_summary': str(verify_summary or ''),
+            'pre_merge_snap_dir': '',
+            'theirs_snap_dir': '',
+            'base_snap_dir': '',
+            'error_text': '',
+        }
+        payload.update(overrides)
+        return payload
+
+    async def _record_pending(plan: dict | None, arbiter: dict | None, rationale: str,
+                              *, tag: str = '') -> dict:
+        conflict_entries = list((plan or {}).get('conflict_entries') or [])
+        conflict_paths = [str(entry.get('path')) for entry in conflict_entries if entry.get('path')]
+        affected = sorted(set(changed_files) | set(conflict_paths))
+        backups = await asyncio.to_thread(
+            _snapshot_conflict_backups, str(root), sandbox_ctx, affected, snap_root, merge_id, tag=tag)
+        arbiter = arbiter or {}
+        high_risk = list(arbiter.get('high_risk_reasons') or [])
+        decision = str(arbiter.get('decision') or '')
+        model = str(arbiter.get('model') or '')
+        verify_summary_text = (str(arbiter.get('verify_failure_log') or '').strip()
+                               or str(arbiter.get('message') or '').strip()
+                               or rationale)
+        payload = _payload_base(
+            status='conflict_pending',
+            conflict_files=conflict_paths or changed_files,
+            merged_files=[],
+            arbiter_model=model,
+            arbiter_decision=decision,
+            arbiter_rationale=rationale,
+            high_risk_reasons=high_risk,
+            verify_passed=False,
+            verify_summary=verify_summary_text,
+            pre_merge_snap_dir=backups['pre_merge_snap_dir'],
+            theirs_snap_dir=backups['theirs_snap_dir'],
+            base_snap_dir=backups['base_snap_dir'],
+            error_text='',
+        )
+        written = await asyncio.to_thread(
+            _write_merge_record, db, merge_id, run_id, payload, update=is_retry)
+        record = dict(written or {}, **{k: v for k, v in payload.items() if k not in ('thread_id', 'message_id')})
+        record['id'] = merge_id
+        record['run_id'] = run_id
+        return {
+            'ok': False,
+            'merge_id': merge_id,
+            'status': 'conflict_pending',
+            'arbiter_decision': decision,
+            'arbiter_rationale': rationale,
+            'arbiter_model': model,
+            'high_risk_reasons': high_risk,
+            'conflict_files': payload['conflict_files'],
+            'pre_merge_snap_dir': backups['pre_merge_snap_dir'],
+            'theirs_snap_dir': backups['theirs_snap_dir'],
+            'base_snap_dir': backups['base_snap_dir'],
+            'record': record,
+        }
+
+    stale_retries = 0
+    busy_retries = 0
+    while True:
+        plan = await asyncio.to_thread(
+            workspace_merge.plan_three_way_merge, str(root), sandbox_ctx, sandbox_changes)
+        clean_entries = list(plan.get('clean_entries') or [])
+        conflict_entries = list(plan.get('conflict_entries') or [])
+        if not clean_entries and not conflict_entries:
+            # 三方规划后无任何需要落盘的变更，不建立无意义的合并记录。
+            return None
+        if not conflict_entries:
+            final_files = [_merge_clean_final_spec(entry) for entry in clean_entries]
+            expected = _merge_expected_hashes(clean_entries)
+            theirs_files = [_merge_theirs_spec(entry) for entry in clean_entries]
+            try:
+                applied = await asyncio.to_thread(
+                    workspace_merge.apply_merge_atomically,
+                    str(root), merge_id, final_files,
+                    expected_ours_hashes=expected, snap_root=str(snap_root),
+                    theirs_files=theirs_files, run_id=str(run_id or ''), thread_id=str(thread_id or ''))
+            except ValueError as exc:
+                # 短锁被其他融合/写锁占用时短暂退避后重新规划，绝不长持锁等待。
+                if '写模式子代理' not in str(exc):
+                    raise
+                busy_retries += 1
+                if busy_retries > 6:
+                    return await _record_pending(
+                        plan, None, '主工作区短锁持续被占用，已止损升级人工处理', tag=backup_tag)
+                await asyncio.sleep(min(0.05 * busy_retries, 0.5))
+                continue
+            if applied.get('stale'):
+                stale_retries += 1
+                if stale_retries > 2:
+                    return await _record_pending(
+                        None, None, '主工作区并发漂移重试 2 次仍失败，已止损升级人工处理', tag=backup_tag)
+                await asyncio.sleep(0.05)
+                continue
+            if not applied.get('ok'):
+                return await _record_pending(
+                    plan, None, f"原子落盘失败，已止损升级人工处理：{applied.get('error') or '未知错误'}",
+                    tag=backup_tag)
+            payload = _payload_base(
+                status='clean_merged',
+                conflict_files=[],
+                merged_files=list(applied.get('merged_files') or []),
+                verify_passed=verify_passed,
+                verify_summary=str(verify_summary or ''),
+                pre_merge_snap_dir=str(applied.get('pre_merge_snap_dir') or ''),
+                theirs_snap_dir=str(applied.get('theirs_snap_dir') or ''),
+                base_snap_dir='',
+            )
+            written = await asyncio.to_thread(
+                _write_merge_record, db, merge_id, run_id, payload, update=is_retry)
+            record = dict(written or {}, **{k: v for k, v in payload.items() if k not in ('thread_id', 'message_id')})
+            record.update({
+                'id': merge_id,
+                'run_id': run_id,
+                'pre_manifest': applied.get('pre_manifest') or {},
+                'theirs_manifest': applied.get('theirs_manifest') or {},
+                'post_merge_hashes': applied.get('post_merge_hashes') or {},
+            })
+            return {
+                'ok': True,
+                'merge_id': merge_id,
+                'status': 'clean_merged',
+                'arbiter_decision': '',
+                'arbiter_rationale': '',
+                'high_risk_reasons': [],
+                'conflict_files': [],
+                'merged_files': list(applied.get('merged_files') or []),
+                'pre_merge_snap_dir': str(applied.get('pre_merge_snap_dir') or ''),
+                'theirs_snap_dir': str(applied.get('theirs_snap_dir') or ''),
+                'record': record,
+            }
+
+        # 存在冲突：先在临时合并沙箱里等待独立新 AI 裁决，绝不在主目录持锁等待。
+        conflict_paths = [str(entry.get('path')) for entry in conflict_entries if entry.get('path')]
+        stage_dir = Path(getattr(sandbox_ctx, 'sandbox_dir', snap_root)) / 'merge_stage'
+        staged = await asyncio.to_thread(
+            workspace_merge.stage_merge_sandbox, str(root), sandbox_ctx,
+            clean_entries, conflict_entries, stage_dir=str(stage_dir))
+
+        async def _ai_invoke(prompt, cwd=None, _paths=conflict_paths, _stage=str(staged)):
+            target_cwd = cwd or _stage
+            if invoke_ai_fn is not None:
+                invoked = invoke_ai_fn(prompt, cwd=target_cwd)
+                if inspect.isawaitable(invoked):
+                    invoked = await invoked
+                return invoked
+            return await launcher(prompt, target_cwd, _paths)
+
+        async def _default_verify(staged_dir_arg, verify_list):
+            cmds_local = (_normalize_verify_cmds(verify_list)
+                          or effective_verify_cmds
+                          or _normalize_verify_cmds(verify_cmds))
+            if not cmds_local:
+                return True, ''
+            ok, _results, detail = await _run_verify_commands(
+                cmds_local, str(staged_dir_arg), timeout_sec=180.0,
+                original_workspace_dir=str(root))
+            return ok, ('' if ok else detail)
+
+        def _high_risk_checker(conflict_paths, deleted_paths=None, extra_patterns=None):
+            """把项目自定义高风险模式透传给高风险红线判定器。"""
+            patterns = extra_patterns if extra_patterns is not None else policy_extra_patterns
+            return workspace_merge.detect_high_risk_conflicts(
+                conflict_paths, deleted_paths, extra_patterns=patterns)
+
+        arbiter = await run_merge_arbiter(
+            staged_dir=str(staged),
+            workspace_dir=str(root),
+            conflict_entries=conflict_entries,
+            ours_context=ours_context,
+            theirs_context=theirs_context,
+            policy=policy,
+            deleted_paths=list((sandbox_changes or {}).get('deleted') or []),
+            verify_cmds=(effective_verify_cmds or None),
+            user_instruction=str(user_instruction or ''),
+            invoke_ai_fn=_ai_invoke if (invoke_ai_fn is not None or launcher is not None) else None,
+            run_verify_fn=run_verify_fn or _default_verify,
+            high_risk_checker=_high_risk_checker,
+            ecosystems=policy_ecosystems,
+            extra_high_risk_patterns=policy_extra_patterns,
+            default_verify_cmds=policy_verify_cmds,
+        )
+        if arbiter.get('status') == 'arbiter_merged':
+            entries = _merge_plan_entries(plan)
+            final_files = await asyncio.to_thread(
+                _merge_staged_final_specs, str(staged), entries)
+            expected = _merge_expected_hashes(entries)
+            theirs_files = [_merge_theirs_spec(entry) for entry in entries]
+            try:
+                applied = await asyncio.to_thread(
+                    workspace_merge.apply_merge_atomically,
+                    str(root), merge_id, final_files,
+                    expected_ours_hashes=expected, snap_root=str(snap_root),
+                    theirs_files=theirs_files, run_id=str(run_id or ''), thread_id=str(thread_id or ''))
+            except ValueError as exc:
+                # 短锁被其他融合/写锁占用时短暂退避后重新规划，绝不长持锁等待。
+                if '写模式子代理' not in str(exc):
+                    raise
+                busy_retries += 1
+                if busy_retries > 6:
+                    return await _record_pending(
+                        plan, None, '主工作区短锁持续被占用，已止损升级人工处理', tag=backup_tag)
+                await asyncio.sleep(min(0.05 * busy_retries, 0.5))
+                continue
+            if applied.get('stale'):
+                stale_retries += 1
+                if stale_retries > 2:
+                    return await _record_pending(
+                        None, None, '主工作区并发漂移重试 2 次仍失败，已止损升级人工处理', tag=backup_tag)
+                await asyncio.sleep(0.05)
+                continue
+            if not applied.get('ok'):
+                return await _record_pending(
+                    plan, arbiter,
+                    f"AI 裁决后原子落盘失败，已止损升级人工处理：{applied.get('error') or '未知错误'}",
+                    tag=backup_tag)
+            decision = str(arbiter.get('decision') or '')
+            rationale = str(arbiter.get('rationale') or '')
+            model = str(arbiter.get('model') or '')
+            arbiter_verify_passed = bool(arbiter.get('verify_passed'))
+            arbiter_verify_summary = str(arbiter.get('message') or '').strip()
+            payload = _payload_base(
+                status='arbiter_merged',
+                conflict_files=[],
+                merged_files=list(applied.get('merged_files') or []),
+                arbiter_model=model,
+                arbiter_decision=decision,
+                arbiter_rationale=rationale,
+                high_risk_reasons=[],
+                verify_passed=arbiter_verify_passed,
+                verify_summary=arbiter_verify_summary,
+                pre_merge_snap_dir=str(applied.get('pre_merge_snap_dir') or ''),
+                theirs_snap_dir=str(applied.get('theirs_snap_dir') or ''),
+                base_snap_dir='',
+            )
+            written = await asyncio.to_thread(
+                _write_merge_record, db, merge_id, run_id, payload, update=is_retry)
+            record = dict(written or {}, **{k: v for k, v in payload.items() if k not in ('thread_id', 'message_id')})
+            record.update({
+                'id': merge_id,
+                'run_id': run_id,
+                'pre_manifest': applied.get('pre_manifest') or {},
+                'theirs_manifest': applied.get('theirs_manifest') or {},
+                'post_merge_hashes': applied.get('post_merge_hashes') or {},
+            })
+            return {
+                'ok': True,
+                'merge_id': merge_id,
+                'status': 'arbiter_merged',
+                'arbiter_decision': decision,
+                'arbiter_rationale': rationale,
+                'arbiter_model': model,
+                'high_risk_reasons': [],
+                'conflict_files': [],
+                'merged_files': list(applied.get('merged_files') or []),
+                'pre_merge_snap_dir': str(applied.get('pre_merge_snap_dir') or ''),
+                'theirs_snap_dir': str(applied.get('theirs_snap_dir') or ''),
+                'record': record,
+            }
+        rationale = str(arbiter.get('rationale') or arbiter.get('message') or '冲突需要人工裁决')
+        return await _record_pending(plan, arbiter, rationale, tag=backup_tag)
+
+
+
+async def finalize_external_sandbox_merge(
+    db,
+    *,
+    workspace_dir,
+    sandbox_ctx,
+    run_id,
+    thread_id: str = '',
+    message_id: int | None = None,
+    task: str = '',
+    policy=None,
+    started_at: float | None = None,
+    invoke_ai_fn=None,
+) -> dict | None:
+    """供并发主对话（main_turn）完工后复用的外部沙箱融合收口入口。
+
+    完整复用 _finalize_sandbox_merge 的短锁三方融合、独立新 AI 裁决与落库逻辑；
+    若沙箱无文件改动则直接清理沙箱并返回 None，不产生多余合并记录。
+    """
+    if sandbox_ctx is None:
+        return None
+    try:
+        try:
+            sandbox_changes = await asyncio.to_thread(
+                workspace_isolation.collect_sandbox_changes, sandbox_ctx)
+        except Exception:
+            sandbox_changes = {}
+        changed_files = sorted({
+            str(item) for item in (sandbox_changes or {}).get('changed_files') or []
+            if str(item).strip()
+        })
+        if not changed_files:
+            # 无文件改动：不建立合并记录，直接清理隔离副本。
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(workspace_isolation.cleanup_sandbox, sandbox_ctx)
+            return None
+        conflict_policy = normalize_conflict_policy(policy, default=DEFAULT_CONFLICT_POLICY)
+        try:
+            resolved_policy = resolve_workspace_merge_policy(
+                workspace_dir, db=db, explicit_conflict_policy=conflict_policy)
+        except Exception:
+            resolved_policy = {}
+        launcher = None
+        if invoke_ai_fn is None:
+            async def _launch_default_arbiter(prompt_text, cwd, conflict_paths):
+                """按全局默认子代理配置拉起独立新 AI 合并裁判。"""
+                cfg = {}
+                try:
+                    cfg = resolve_default_subagent_config(db, strict=False) or {}
+                except Exception:
+                    cfg = {}
+                arb_res = await _run_harness_subagent_once(
+                    str(cfg.get('harness') or 'codex'), prompt_text, str(cwd), 'auto',
+                    model=str(cfg.get('model') or ''),
+                    effort=str(cfg.get('effort') or ''),
+                    timeout_sec=float(
+                        cfg.get('timeout')
+                        or SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout']),
+                    db=db, thread_id=str(thread_id or ''),
+                    message_id=message_id, parent_run_id=str(run_id or ''),
+                    account=str(cfg.get('account') or ''), task_kind='merge_arbiter',
+                    allowed_paths=list(conflict_paths or []), isolation_mode='off',
+                    conflict_policy=conflict_policy, subagent_depth=0,
+                    routing_reason='主对话隔离副本独立合并裁判（新 AI 裁决冲突）')
+                if not arb_res.get('ok'):
+                    raise RuntimeError(str(arb_res.get('error') or '合并裁判子代理执行失败'))
+                return {'text': arb_res.get('content') or '', 'model': arb_res.get('model') or ''}
+            launcher = _launch_default_arbiter
+        change_summary = '改动文件：' + '、'.join(changed_files[:12])
+        with _writable_merge_db(db) as writable_db:
+            merge_result = await _finalize_sandbox_merge(
+                writable_db, workspace_dir, sandbox_ctx, sandbox_changes,
+                run_id=run_id, thread_id=thread_id, message_id=message_id,
+                task=task, change_summary=change_summary, started_at=started_at,
+                conflict_policy=conflict_policy, invoke_ai_fn=invoke_ai_fn,
+                launcher=launcher, resolved_policy=resolved_policy)
+        return merge_result
+    finally:
+        # 无论成功、失败还是无改动，都可靠清理隔离副本，避免泄露 worktree 或临时目录。
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(workspace_isolation.cleanup_sandbox, sandbox_ctx)
 
 
 def resolve_harness_spec(raw_harness: str, model: str = '', effort: str = '', db: HubDatabase | None = None) -> tuple[str, str, str]:
@@ -771,15 +1623,58 @@ def resolve_lock_wait_sec(db=None, lock_wait_sec=None) -> int:
     return clamp_lock_wait_sec(lock_wait_sec)
 
 
-def resolve_account_max_concurrency(db=None, max_concurrency=None) -> int:
-    """按 显式参数 > 数据库实时 ui_prefs > 环境变量 > 出厂默认 2 解析单号并发上限。"""
-    if max_concurrency is None:
+def resolve_account_max_concurrency_override(db=None, max_concurrency=None) -> int | None:
+    """解析显式单号并发覆盖：仅认显式参数与环境变量，不再读取历史 ui_prefs 残留值。
+
+    历史数据库中残留的 subagent_account_max_concurrency 数字会锁死自动耦合，
+    因此这里忽略 ui_prefs；无显式覆盖时返回 None，交由调用方按自动耦合计算。
+    """
+    explicit = ac.parse_account_max_concurrency_override(max_concurrency)
+    if explicit is not None:
+        return explicit
+    return ac.resolve_env_account_max_concurrency()
+
+
+# 请求级单号并发保底覆盖：用于进程内内置 Agent 在同一任务上下文中沿用父轮解析结果。
+_ACCOUNT_CONCURRENCY_FLOOR_OVERRIDE: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    'tailai_account_concurrency_floor_override', default=None)
+
+
+@contextlib.contextmanager
+def account_concurrency_floor_override(floor):
+    """在当前异步任务上下文内临时固定单号并发保底，退出时自动恢复。"""
+    token = _ACCOUNT_CONCURRENCY_FLOOR_OVERRIDE.set(
+        None if floor is None else ac.clamp_account_concurrency_floor(floor))
+    try:
+        yield
+    finally:
+        _ACCOUNT_CONCURRENCY_FLOOR_OVERRIDE.reset(token)
+
+
+def resolve_account_concurrency_floor(db=None, floor=None) -> int:
+    """解析单账号并发保底：显式参数 > 请求上下文覆盖 > 数据库 ui_prefs > 环境变量 > 默认 4。"""
+    if floor is None:
+        floor = _ACCOUNT_CONCURRENCY_FLOOR_OVERRIDE.get()
+    if floor is None:
         with _settings_db(db) as settings:
             prefs = (settings.get_setting('ui_prefs') or {}) if settings else {}
-            max_concurrency = _resolve_pref_then_env(
-                prefs.get('subagent_account_max_concurrency'),
-                'TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY')
-    return ac.clamp_account_max_concurrency(max_concurrency)
+            floor = _resolve_pref_then_env(
+                prefs.get('subagent_account_concurrency_floor'),
+                'TAILAI_SUBAGENT_ACCOUNT_CONCURRENCY_FLOOR')
+    return ac.clamp_account_concurrency_floor(floor)
+
+
+def resolve_account_max_concurrency(
+        db=None, max_concurrency=None, *, delegate_max_parallel=None, account_count=None,
+        concurrency_floor=None) -> int:
+    """解析单号并发上限：显式参数/环境变量覆盖优先，否则按 ceil(总并行数/可用账号数) 自动耦合并叠加保底。"""
+    override = resolve_account_max_concurrency_override(db, max_concurrency)
+    if override is not None:
+        return override
+    total_parallel = resolve_delegate_max_parallel(db, delegate_max_parallel)
+    floor = resolve_account_concurrency_floor(db, concurrency_floor)
+    return ac.compute_coupled_account_concurrency(
+        total_parallel, 1 if account_count is None else account_count, min_per_account=floor)
 
 
 def delegate_parallel_strategy(max_parallel, paths_option='--allowed-paths') -> str:
@@ -1115,12 +2010,12 @@ def _schedule_snapshot_prune(snap_root) -> None:
 
 
 _TASK_KINDS = ('implement', 'review', 'debug')
-# 直连出口默认值：配置模块可定义 DEFAULT_DIRECT_EXIT_ID 覆盖，未定义时保持历史 direct。
-_DIRECT_EXIT_FALLBACK = 'direct'
+# 直连出口默认值：配置模块可定义 DEFAULT_DIRECT_EXIT_ID 覆盖，未定义时保持历史 oracle_sg。
+_DIRECT_EXIT_FALLBACK = 'oracle_sg'
 
 
 def _default_direct_exit() -> str:
-    """读取配置模块的直连出口常量，缺省回落到 direct。"""
+    """读取配置模块的直连出口常量，缺省回落到 oracle_sg。"""
     return str(getattr(hub_config, 'DEFAULT_DIRECT_EXIT_ID', _DIRECT_EXIT_FALLBACK) or _DIRECT_EXIT_FALLBACK)
 
 
@@ -2592,7 +3487,11 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         step_timeout_sec: float | None = None, idle_timeout_sec: float | None = None,
         # 无实质推进提醒预算与最多次数：默认按单步超时推导，显式传参便于低耗时单测覆盖。
         nudge_timeout_sec: float | None = None, max_stall_nudges: int | None = None,
-        origin_turn_ctx_file: str = '', expected_turn_token: str = '') -> dict[str, Any]:
+        origin_turn_ctx_file: str = '', expected_turn_token: str = '',
+        # 隔离并行写与冲突裁决配置：全链路透传，off 时退回原有排队写锁逻辑。
+        isolation_mode: str = '', conflict_policy: str = '',
+        defer_merge: bool = False, sandbox_run_id: str = '',
+        verify_cmds: list[str] | tuple[str, ...] | str | None = None) -> dict[str, Any]:
     try:
         depth = subagent_depth if subagent_depth is not None else int(get_turn_env('TAILAI_SUBAGENT_DEPTH') or '0')
     except ValueError:
@@ -2601,16 +3500,36 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         return {'ok': False, 'error': '已达子代理最大嵌套深度 (2)，禁止继续递归调用子代理'}
     run_id = run_id or f'sa_{uuid.uuid4().hex[:12]}'
     task_kind = str(task_kind).strip().lower()
-    task_kind = task_kind if task_kind in _TASK_KINDS else 'implement'
+    # merge_arbiter 为内部独立裁决任务类型，必须保留用于关闭隔离与递归保护。
+    if task_kind not in _TASK_KINDS and task_kind != 'merge_arbiter':
+        task_kind = 'implement'
     resume_run_id = resume_run_id.strip()
     # 未显式传入时按 account 是否非空推断，保持直接调用（如 account='default'）的向后兼容
     explicit_account = bool(account.strip()) if explicit_account is None else bool(explicit_account)
+    resolved_isolation_mode = DEFAULT_ISOLATION_MODE
+    resolved_conflict_policy = DEFAULT_CONFLICT_POLICY
+    resolved_policy: dict[str, Any] = {}
     resume_account_locked = False
     prev_session_id, prior_context = '', []
     root_run_id, round_index = run_id, 1
     try:
         with _settings_db(db) as settings:
             prefs = settings.get_setting('ui_prefs') or {} if settings else {}
+            # 结合当前工作区解析项目级隔离与融合策略（显式参数 > 项目文件 > DB 覆盖 > ui_prefs > 默认）。
+            resolved_isolation_mode = resolve_isolation_mode(
+                settings, isolation_mode, workspace_dir=workspace_dir)
+            resolved_conflict_policy = resolve_conflict_policy(
+                settings, conflict_policy, workspace_dir=workspace_dir)
+            try:
+                resolved_policy = resolve_workspace_merge_policy(
+                    workspace_dir, db=settings,
+                    explicit_isolation_mode=(isolation_mode if str(isolation_mode or '').strip() else None),
+                    explicit_conflict_policy=(conflict_policy if str(conflict_policy or '').strip() else None))
+            except Exception:
+                resolved_policy = {}
+            resolved_policy = dict(resolved_policy or {})
+            resolved_policy['isolation_mode'] = resolved_isolation_mode
+            resolved_policy['conflict_policy'] = resolved_conflict_policy
             if lock_wait_sec is None:
                 # 锁等待预算：仅当数据库 ui_prefs 显式设置 subagent_lock_wait_sec 时才按库值夹取赋值；
                 # 未设置时保持 None 交给 _queue_workspace_write_lock 读环境变量兜底（保留 0.95 等浮点短秒数），
@@ -2770,6 +3689,34 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         return {'ok': False, 'error': str(exc)}
     thread_id = thread_id or get_turn_env('TAILAI_THREAD_ID', '')
     parent_run_id = parent_run_id or get_turn_env('TAILAI_PARENT_SUBAGENT_ID', '')
+    # 隔离模式下父任务不持写锁，子任务通过环境变量继承父任务白名单边界。
+    inherited_parent_paths: list[str] = []
+    inherited_raw = str(get_turn_env('TAILAI_PARENT_ALLOWED_PATHS') or '').strip()
+    if depth == 1 and parent_run_id and inherited_raw:
+        try:
+            parsed_inherited = json.loads(inherited_raw)
+        except (ValueError, TypeError, RecursionError):
+            parsed_inherited = None
+        if isinstance(parsed_inherited, list) and all(isinstance(item, str) for item in parsed_inherited):
+            try:
+                if snap_mod:
+                    inherited_parent_paths = snap_mod.normalize_allowed_paths(workspace_dir, parsed_inherited)
+                else:
+                    root = Path(workspace_dir).resolve()
+                    inherited_parent_paths = [
+                        str((root / item.strip()).resolve().relative_to(root))
+                        for item in parsed_inherited if item.strip()
+                    ]
+            except (ValueError, TypeError):
+                inherited_parent_paths = []
+            if inherited_parent_paths:
+                if not allowed_list:
+                    allowed_list = list(inherited_parent_paths)
+                elif not all(
+                        (snap_mod.is_path_allowed(path, inherited_parent_paths) if snap_mod else
+                         any(path == base or path.startswith(base.rstrip('/') + '/') for base in inherited_parent_paths))
+                        for path in allowed_list):
+                    return {'ok': False, 'error': '子任务白名单超出父任务的允许修改路径'}
     if message_id is None:
         try:
             message_id = int(get_turn_env('TAILAI_MESSAGE_ID') or 0)
@@ -2779,8 +3726,6 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     mode = 'auto' if permission_mode == 'delegate' else permission_mode
     if parent_mode == 'plan' or read_only or task_kind == 'review':
         mode = 'plan'
-    if mode == 'plan' and engine == 'openclaw':
-        return {'ok': False, 'status': 'failed', 'error': OPENCLAW_READONLY_ERROR}
     exit_id = resolve_effective_exit_id('auto', engine)
     direct_exit = _default_direct_exit()
     start = time.monotonic()
@@ -2793,6 +3738,13 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     lock_root = None
     ignore_run_ids = set()
     before = {}
+    # 隔离沙箱与融合状态：用于提示词、环境变量、进度落库与最终回传摘要。
+    sandbox_ctx = None
+    sandbox_key = ''
+    isolation_fallback_reason = ''
+    isolation_meta: dict[str, Any] = {}
+    merge_info: dict[str, Any] = {}
+    merge_result: dict[str, Any] | None = None
     acc = cli.StreamTurnAccumulator(engine, model=model)
     acc.requested_effort = (effort or '').strip()
     prompt = task
@@ -2806,6 +3758,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     last_flush, last_count, last_usage = start, -1, None
     last_persist_sig: tuple[Any, ...] | None = None
     last_progress_state_sig: tuple[Any, ...] | None = None
+    last_notified_sig: tuple[Any, ...] | None = None
     last_usage_broadcast_sig: tuple[Any, ...] | None = None
     # 按当前 run 实例缓存账号元数据查询结果，避免每次 persist() 重复查库。
     run_account_meta_cache: dict[tuple[Any, ...], tuple[str, str]] = {}
@@ -2834,21 +3787,89 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         return (id(acc), tool_state, len(acc.errors))
     # 切号轨迹、已尝试账号与原始请求模型：网关账号会改写 cli 模型，切号匹配须用原模型。
     account_switches: list[dict[str, Any]] = []
+    # 切号分段封账：每段记录旧账号在切换前的实际消耗，重建累加器后继续累加保留。
+    account_usage_segments: list[dict[str, Any]] = []
+    segment_started_at = time.time()
+
+    def _seal_account_usage_segment(prev_acct: str, prev_lbl: str) -> None:
+        """切号重置累加器前封账旧账号本段消耗，零消耗不写空段。"""
+        nonlocal segment_started_at
+        now = time.time()
+        if prev_acct:
+            seg_model = model or getattr(acc, 'detected_model', '') or getattr(acc, 'model', '')
+            values = _usage_segment_values(
+                acc, seg_model, user_prompt=task, final_prompt=prompt)
+            if any(values[key] > 0 for key in _USAGE_SEGMENT_FIELDS):
+                account_usage_segments.append({
+                    'account_id': prev_acct,
+                    'account_label': prev_lbl,
+                    'model': seg_model,
+                    'input_tokens': int(values['input_tokens']),
+                    'cached_tokens': int(values['cached_tokens']),
+                    'output_tokens': int(values['output_tokens']),
+                    'reasoning_tokens': int(values['reasoning_tokens']),
+                    'cost_usd': float(values['cost_usd']),
+                    'started_at': float(segment_started_at),
+                    'ended_at': float(now),
+                })
+        segment_started_at = now
     # 全渠道账号耗尽强停机信号：置位后由 persist() 落库并在最终报告回显，交由用户决定是否切换渠道。
     all_accounts_exhausted = False
+    # 发前最低积分水线硬拦截标记：命中后零 CLI 启动并显式落库停机信号，供外层验收循环立即终止。
+    preblock_blocked = False
     # 跨进程账号并发槽位租约与瞬时 429 短退避计数：主 try/finally 保证任何退出路径都释放租约。
     slot_lease = None
     rate_limit_wait_retries = 0
     account_slot_metrics: dict[str, Any] = {}
     tried_accounts: set[str] = set()
     requested_model = model
+    # WB国际免费模型降级轨迹：同一子任务最多从免费模型降级到付费 -sg 模型一次。
+    model_fallbacks: list[dict[str, Any]] = []
     usage_broadcaster = _get_usage_broadcaster(on_progress)
+    live_usage_sink: ThrottledLiveUsageSink | None = None
+
+    def _live_usage_payload() -> dict[str, Any]:
+        seg_totals = _sum_usage_segments(account_usage_segments)
+        return {
+            'input_tokens': int(acc.input_tokens + seg_totals['input_tokens']),
+            'cached_tokens': int(acc.cached_tokens + seg_totals['cached_tokens']),
+            'output_tokens': int(acc.output_tokens + seg_totals['output_tokens']),
+            'reasoning_tokens': int(acc.reasoning_tokens + seg_totals['reasoning_tokens']),
+            'cost_usd': round(float(acc.cost_usd + seg_totals['cost_usd']), 6),
+            'model': model or getattr(acc, 'detected_model', '') or getattr(acc, 'model', ''),
+        }
+
+    def _ensure_live_usage_sink() -> ThrottledLiveUsageSink | None:
+        nonlocal live_usage_sink
+        if live_usage_sink is not None:
+            return live_usage_sink
+        target_db = store if (store is not None and not getattr(store, 'read_only', False)) else (
+            db if (db is not None and not getattr(db, 'read_only', False)) else None)
+        if target_db is None or not run_id:
+            return None
+        try:
+            live_usage_sink = ThrottledLiveUsageSink.for_subagent_run(
+                target_db, run_id, broadcast_fn=usage_broadcaster, interval_sec=1.0)
+        except Exception:
+            live_usage_sink = None
+        return live_usage_sink
+
+    def record_live_usage() -> None:
+        sink = _ensure_live_usage_sink()
+        if sink is None:
+            return
+        with contextlib.suppress(Exception):
+            sink.record(_live_usage_payload())
 
     def broadcast_usage_update(is_finished=False):
         """子代理用量写入数据库后广播 usage_updated；无真实用量或签名未变时静默跳过。"""
         nonlocal last_usage_broadcast_sig
-        usage_counts = (acc.input_tokens, acc.cached_tokens, acc.output_tokens,
-                        acc.reasoning_tokens, acc.cost_usd)
+        seg_totals = _sum_usage_segments(account_usage_segments)
+        usage_counts = (acc.input_tokens + seg_totals['input_tokens'],
+                        acc.cached_tokens + seg_totals['cached_tokens'],
+                        acc.output_tokens + seg_totals['output_tokens'],
+                        acc.reasoning_tokens + seg_totals['reasoning_tokens'],
+                        round(acc.cost_usd + seg_totals['cost_usd'], 6))
         if not any(usage_counts):
             return
         sig = (*usage_counts, bool(is_finished))
@@ -2973,14 +3994,19 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                               tool_count=len(acc.tool_events), duration_ms=int((time.monotonic()-start)*1000))
                 # 记录始终以当前真实生效出口落库，切号/继承父会话后避免保留初始默认值。
                 fields.setdefault('exit_id', exit_id)
-                used = bool(acc.api_steps or acc.input_tokens or acc.output_tokens or acc.cost_usd
-                            or acc.content or acc.thinking or acc.tool_events)
+                # 已封账段非空时即使当前累加器刚重置也要落库，避免顶层用量归零。
+                has_current = bool(acc.api_steps or acc.input_tokens or acc.output_tokens or acc.cost_usd
+                                   or acc.content or acc.thinking or acc.tool_events)
+                used = has_current or bool(account_usage_segments)
                 if used or gateway or local_provider:
-                    stage = acc.build_telemetry(model=effective_model, user_prompt=task if used else '',
-                        final_prompt=prompt if used else '',
+                    # 仅当前累加器确有内容时才用提示词估算 token，避免切号瞬间把旧段之外再估一份。
+                    stage = acc.build_telemetry(model=effective_model, user_prompt=task if has_current else '',
+                        final_prompt=prompt if has_current else '',
                         duration_ms=fields['duration_ms'],
                         finished=is_finished)
                     stage['executor'] = executor
+                    # 顶层与 stage_metrics 均落「历史已封账段 + 当前累加器实时值」，并保留分段明细。
+                    _apply_usage_segments(stage, account_usage_segments)
                     fields.update(stage_metrics=stage, **{key: stage[key] for key in
                         ('input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd')})
                 # 遥测会重建 stage_metrics，随后补回运行标识，确保多次 persist 不会丢失。
@@ -3000,6 +4026,9 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     # 切号轨迹与当前生效账号一并落库，供前端展示与续跑沿用。
                     metrics = fields.setdefault('stage_metrics', {})
                     metrics['account_switches'] = list(account_switches)
+                if model_fallbacks:
+                    # 免费模型降级轨迹随阶段指标落库，供排障与主审了解实际执行模型。
+                    fields.setdefault('stage_metrics', {})['model_fallbacks'] = list(model_fallbacks)
                 if replan_needed or checkpoint:
                     # 早停结论与检查点随每次落库同步，前端和主审都能看到最新状态。
                     metrics = fields.get('stage_metrics')
@@ -3013,9 +4042,18 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if all_accounts_exhausted:
                     # 全渠道账号耗尽：随每次落库同步强停机信号，供前端与主审及时感知。
                     fields.setdefault('stage_metrics', {})['all_accounts_exhausted'] = True
+                if preblock_blocked:
+                    # 发前积分水线硬拦截：无论是否全渠道耗尽都显式落库标记，便于前端与主审识别停机原因。
+                    fields.setdefault('stage_metrics', {})['all_accounts_exhausted'] = bool(all_accounts_exhausted)
+                    fields.setdefault('stage_metrics', {})['min_credits_preblocked'] = True
                 effort_adj = getattr(acc, 'effort_adjustment', None)
                 if isinstance(effort_adj, dict) and effort_adj:
                     fields.setdefault('stage_metrics', {})['effort_adjustment'] = dict(effort_adj)
+                if isolation_meta:
+                    # 隔离运行状态与融合摘要随每次落库同步，供前端区分隔离/已融合/待裁决。
+                    fields.setdefault('stage_metrics', {})['isolation'] = dict(isolation_meta)
+                if merge_info:
+                    fields.setdefault('stage_metrics', {})['merge'] = dict(merge_info)
                 def inspect_update(row):
                     if row is None:
                         if guard_db is None:
@@ -3056,12 +4094,15 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     finished_at=time.time(), duration_ms=int((time.monotonic() - start) * 1000))
 
     def progress():
-        nonlocal last_flush, last_count, last_usage, last_persist_sig, last_progress_state_sig
+        nonlocal last_flush, last_count, last_usage, last_persist_sig, last_progress_state_sig, last_notified_sig
         now, count = time.monotonic(), len(acc.tool_events)
         usage = (len(acc.api_steps), acc.input_tokens, acc.cached_tokens, acc.output_tokens, acc.reasoning_tokens, acc.cost_usd)
         sig = _acc_progress_signature()
-        # 与上次落盘签名完全一致时跳过无意义重写。
+        # 与上次落盘签名完全一致时跳过无意义重写；但首次进入该签名仍通知一次进度回调。
         if sig == last_persist_sig:
+            if on_progress and sig != last_notified_sig:
+                last_notified_sig = sig
+                on_progress(dict(harness_name=name, tool_count=count, run_id=run_id))
             return
         state_sig = _acc_progress_state_sig()
         # 工具状态变更、错误出现或轮次累加器切换时立即落盘，常规进度按 1.2s 节流。
@@ -3072,6 +4113,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         last_persist_sig = sig
         last_progress_state_sig = state_sig
         persist()
+        last_notified_sig = sig
         if on_progress:
             on_progress(dict(harness_name=name, tool_count=count, run_id=run_id))
 
@@ -3105,7 +4147,15 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         if engine not in af.ENGINE_SPECS or not account:
             return True
         db_handle = store or db
-        max_per_account = resolve_account_max_concurrency(db_handle, account_max_concurrency)
+        explicit_limit = resolve_account_max_concurrency_override(db_handle, account_max_concurrency)
+        if explicit_limit is not None:
+            max_per_account_spec = explicit_limit
+        else:
+            # 自动耦合：每轮按当前候选账号数动态计算 ceil(并行拆分总路数 / 可用账号数)，并叠加单号保底。
+            effective_parallel = resolve_delegate_max_parallel(db_handle, delegate_max_parallel)
+            effective_floor = resolve_account_concurrency_floor(db_handle)
+            max_per_account_spec = lambda cands: ac.compute_coupled_account_concurrency(
+                effective_parallel, len(cands) or 1, min_per_account=effective_floor)
         balance_allowed = bool(
             allow_auto_switch and not explicit_account
             and not account_locked and not resume_account_locked
@@ -3142,10 +4192,15 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
 
         effective_wait = (float(lock_wait_sec) if lock_wait_sec is not None
                           else float(resolve_lock_wait_sec(db_handle)))
+        readonly_lane = (
+            bool(read_only)
+            or str(permission_mode or '').lower() == 'plan'
+            or str(task_kind or '').lower() == 'review'
+        )
         lease = await ac.async_acquire_account_slot_with_queue(
             engine,
             candidate_accounts,
-            max_per_account=max_per_account,
+            max_per_account=max_per_account_spec,
             prefer_account=prefer,
             run_id=run_id,
             model=requested_model,
@@ -3153,6 +4208,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             db=db_handle,
             is_cancelled=execution_cancelled,
             on_wait=on_wait,
+            lane='readonly' if readonly_lane else 'write',
         )
         if lease is None:
             return False
@@ -3292,6 +4348,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     skip_record = True
                 else:
                     begin_record()
+                    if recorded:
+                        _ensure_live_usage_sink()
         if upstream_cancelled or db_rejected:
             return upstream_cancelled_result()
         billing_provider = gateway or local_provider
@@ -3314,6 +4372,16 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 pre_kwargs = {}
             pre = await af.maybe_pre_switch_account(
                 store or db, engine, account, model=requested_model, **pre_kwargs)
+            pre_fb = None
+            if not pre and not explicit_account:
+                # 免费模型在同站全部账号均已冷却时，发前直接降级至 -sg 并仅在本次子代理作用域内择优选号。
+                pre_fb_kwargs = {
+                    key: val for key, val in pre_kwargs.items()
+                    if key in ('lock_scope', 'respect_lock')
+                }
+                pre_fb = af.maybe_pre_fallback_workbuddy_intl_model(
+                    store or db, engine, account, model=requested_model,
+                    activate=False, **pre_fb_kwargs)
             if pre:
                 # 区分“额度耗尽预检”与“优先消耗即将到期积分”，前端与记录需展示不同原因。
                 switch_trigger = str(pre.get('trigger') or 'precheck')
@@ -3356,6 +4424,59 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     billing_provider = gateway or local_provider
                 tried_accounts.add(account)
                 persist(routing_reason=routing_reason, exit_id=exit_id)
+            elif pre_fb:
+                prev_model = requested_model
+                requested_model = pre_fb['to_model']
+                model = requested_model
+                acc.model = model
+                to_acct = str(pre_fb.get('to_account') or account)
+                to_label = str(pre_fb.get('to_label') or af.account_label(store or db, engine, to_acct))
+                model_fallbacks.append(dict(
+                    from_model=prev_model, to_model=requested_model,
+                    account_id=to_acct, account_label=to_label,
+                    trigger='precheck', reason=str(pre_fb.get('reason') or '')[:240],
+                    at=time.time(),
+                ))
+                fb_note = f'免费模型「{prev_model}」全部账号冷却中，已发前自动降级至「{requested_model}」'
+                if pre_fb.get('account_switched') and to_acct != account:
+                    from_acct = account
+                    from_lbl = str(pre_fb.get('from_label') or af.account_label(store or db, engine, from_acct))
+                    account = to_acct
+                    account_switches.append(dict(
+                        from_account=from_acct, from_label=from_lbl,
+                        to_account=account, to_label=to_label,
+                        trigger='model_fallback',
+                        reason=f'降级至 {requested_model} 后切换至积分更优账号',
+                    ))
+                    fb_note += f'（选用「{to_label}」）'
+                routing_reason = f'{routing_reason}｜{fb_note}'.lstrip('｜')
+                base_routing_reason = routing_reason
+                with ea.bound(db, engine, account):
+                    gateway = gb.provider_for_engine(db, engine)
+                    local_provider = None
+                    raw_model = ''
+                    name = ENGINE_SPECS.get(engine, {}).get('name', engine)
+                    executor = 'native-cli'
+                    if gateway:
+                        raw_model = gb.resolve_raw_model(db, engine, requested_model)
+                        model = gb.cli_model(engine, gb.binding(db, engine), raw_model)
+                        executor = f'{engine}-cli'
+                        acc.gateway_billing = gb.billing_fields(db, engine, gateway, raw_model)
+                        acc.gateway_multiplier = gateway['cost_multiplier']
+                        name = f"{name}（{gb.binding(db, engine)['name']}）"
+                    else:
+                        local_provider = gb.local_provider_for_default(db, engine)
+                        if local_provider:
+                            raw_model = requested_model or local_provider['local_model']
+                            acc.gateway_billing = gb.local_billing_fields(db, engine, local_provider, raw_model)
+                            acc.gateway_multiplier = local_provider['cost_multiplier']
+                    exit_id = _resolve_subagent_exit(db, engine, gateway, local_provider, thread_id)
+                    local = gb.local_gateway(db, engine, gateway or local_provider)
+                    if local:
+                        exit_id = direct_exit
+                    billing_provider = gateway or local_provider
+                tried_accounts = {account}
+                persist(routing_reason=routing_reason, exit_id=exit_id)
 
         if engine in af.ENGINE_SPECS and account:
             # 预检之后、拉起 CLI 子进程之前占用账号并发槽位；允许自动切号时按在跑数均衡打散。
@@ -3391,14 +4512,65 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         apply_turn_context_to_env(base_env)
         base_env.pop(TURN_CTX_FILE_ENV, None)
         base_env['TAILAI_DELEGATE_MAX_PARALLEL'] = str(delegate_max_parallel)
-        base_env['TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY'] = str(
-            resolve_account_max_concurrency(store or db, account_max_concurrency))
+        explicit_limit = resolve_account_max_concurrency_override(store or db, account_max_concurrency)
+        if explicit_limit is not None:
+            base_env['TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY'] = str(explicit_limit)
+        else:
+            # 未显式覆盖时不向下注入数字，保持子进程自动耦合语义。
+            base_env.pop('TAILAI_SUBAGENT_ACCOUNT_MAX_CONCURRENCY', None)
+        # 向子进程注入单号并发保底偏好，保证嵌套子代理沿用同一保底配置。
+        base_env['TAILAI_SUBAGENT_ACCOUNT_CONCURRENCY_FLOOR'] = str(
+            resolve_account_concurrency_floor(store or db))
+        # 全链路向子进程注入隔离与裁决配置，便于后续嵌套子代理沿用同一策略。
+        base_env['TAILAI_SUBAGENT_ISOLATION_MODE'] = resolved_isolation_mode
+        base_env['TAILAI_SUBAGENT_CONFLICT_POLICY'] = resolved_conflict_policy
         if not base_env.get('TAILAI_SUBAGENT_LOCK_WAIT_SEC', '').strip():
             # lock_wait_sec 为 None（未显式传参且库偏好未设置）时按「库偏好 > 环境变量 > 默认 180」补齐子进程兜底值。
             base_env['TAILAI_SUBAGENT_LOCK_WAIT_SEC'] = str(lock_wait_sec) if lock_wait_sec is not None \
                 else str(resolve_lock_wait_sec(store or db))
         exec_budget = max(15.0, min(float(timeout_sec), 1800.0))
-        if snap_mod:
+        isolation_eligible = (
+            mode == 'auto' and resolved_isolation_mode == 'auto_merge'
+            and task_kind != 'merge_arbiter'
+            and not _is_system_protected_workspace(workspace_dir)
+        )
+        if isolation_eligible:
+            reuse_key = str(sandbox_run_id or '').strip()
+            reuse_ctx = _ISOLATION_SANDBOXES.get(reuse_key) if reuse_key else None
+            try:
+                if reuse_ctx is not None and getattr(reuse_ctx, 'isolation_mode', '') != 'fallback_lock':
+                    sandbox_ctx = reuse_ctx
+                else:
+                    sandbox_ctx = await asyncio.to_thread(
+                        workspace_isolation.create_isolated_sandbox, workspace_dir,
+                        reuse_key or run_id, allowed_paths=allowed_list, db=store or db)
+            except Exception as exc:
+                isolation_fallback_reason = f'创建隔离沙箱失败：{exc}'
+                sandbox_ctx = None
+            if sandbox_ctx is not None and getattr(sandbox_ctx, 'isolation_mode', '') == 'fallback_lock':
+                isolation_fallback_reason = str(
+                    getattr(sandbox_ctx, 'fallback_reason', '') or '非 Git 工作区超过隔离阈值')
+                sandbox_ctx = None
+            if sandbox_ctx is not None:
+                sandbox_key = str(getattr(sandbox_ctx, 'run_id', '') or reuse_key or run_id)
+                _ISOLATION_SANDBOXES[sandbox_key] = sandbox_ctx
+                isolation_meta = dict(
+                    enabled=True, mode=str(sandbox_ctx.isolation_mode),
+                    work_dir=str(sandbox_ctx.work_dir), sandbox_run_id=sandbox_key,
+                    deferred_merge=bool(defer_merge), conflict_policy=resolved_conflict_policy,
+                    original_workspace=str(Path(workspace_dir).resolve()))
+                routing_reason = f'{routing_reason}｜隔离副本：{sandbox_ctx.isolation_mode}'.lstrip('｜')
+                persist(routing_reason=routing_reason)
+            else:
+                # 隔离降级：回退原有排队写锁，并在 routing_reason 记录降级原因。
+                isolation_meta = dict(
+                    enabled=False, mode='fallback_lock', fallback_reason=isolation_fallback_reason,
+                    conflict_policy=resolved_conflict_policy)
+                routing_reason = (f'{routing_reason}｜隔离降级为写锁：{isolation_fallback_reason}').lstrip('｜')
+                persist(routing_reason=routing_reason)
+        elif resolved_isolation_mode == 'off':
+            isolation_meta = dict(enabled=False, mode='off', conflict_policy=resolved_conflict_policy)
+        if sandbox_ctx is None and snap_mod:
             if mode == 'auto':
                 # 获锁才开始计入执行预算；排队期间仍保留总耗时供前端展示。
                 exec_started, waited = await _queue_workspace_write_lock(lock_stack, workspace_dir, run_id,
@@ -3413,14 +4585,19 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                          lock_acquired=True, waited_lock_sec=round(waited, 2)))
             before = await asyncio.to_thread(snap_mod.capture_run_baseline, workspace_dir, run_id, allowed_paths=allowed_list,
                 read_only=(mode == 'plan'), snap_root=_storage_root('subagent_snaps', db, workspace_dir))
-        else:
+        elif sandbox_ctx is None:
             before = await asyncio.to_thread(_snapshot_workspace, workspace_dir)
+        run_workspace = str(sandbox_ctx.work_dir) if sandbox_ctx is not None else workspace_dir
         bounded_task = task
         if str(handoff or '').strip():
             # 结构化交接计划放在任务最前面，子代理先读主审给出的上下文与边界。
             bounded_task = '【结构化交接计划】\n' + str(handoff).strip() + '\n\n' + bounded_task
         if allowed_list:
             bounded_task += '\n安全边界：仅允许修改以下白名单路径：' + json.dumps(allowed_list, ensure_ascii=False) + '；禁止执行 git commit / git push / git reset --hard。'
+        if sandbox_ctx is not None:
+            # 隔离副本内工作提醒：一律使用相对路径，避免绝对路径直接改写原始主工作区。
+            bounded_task += ('\n【隔离副本工作提醒】当前在隔离副本中工作，请一律使用相对路径或当前目录读写，'
+                             '不要用绝对路径直接改写原始主工作区。')
         if waited > 0 and mode == 'auto' and not read_only:
             bounded_task += ('\n【锁释放通知】前序持锁任务刚结束并释放写锁，目标文件可能已更新；'
                              '动手改动前请先重新读取目标文件最新内容，避免覆盖前序变更。')
@@ -3429,7 +4606,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             bounded_task += ('\n早停回交约定：若同一验证或命令连续失败 2 次、前置假设/接口与实际不符、'
                              '或遇到未约定的设计取舍，请立即停止继续试错，不要空耗到超时；直接以 '
                              + REPLAN_MARKER + ' 开头简洁说明已完成改动、报错原文与待主审裁决的问题。')
-        supplement = cli.local_rules_text(workspace_dir).strip()
+        supplement = cli.local_rules_text(run_workspace).strip()
         base_prompt = f'当前工作区补充规则：\n{supplement[:128000]}\n\n{bounded_task}' if supplement else bounded_task
         attempt_prompt = ''
         # 两类 Pi 上游 400 均只允许本单自愈一次，避免失败时无限重跑。
@@ -3459,6 +4636,85 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if not await _ensure_account_slot():
                     error = '子任务已取消'
                     return upstream_cancelled_result()
+            # 发前最低可用积分水线硬拦截：选定并发槽位后、正式启动 CLI 子进程前校验当前账号，
+            # 低于水线视同耗尽，优先同渠道切换充足账号，全渠道不足则直接停机。
+            pre_checker = getattr(af, 'check_pre_turn_min_credits_block', None)
+            if callable(pre_checker):
+                pre_res = None
+                try:
+                    pre_res = await pre_checker(
+                        store or db, engine, account, requested_model,
+                        quota_inspector=None,
+                        allow_auto_switch=bool(allow_auto_switch and not resume_account_locked),
+                        account_locked=bool(account_locked or resume_account_locked),
+                        explicit_account=bool(explicit_account),
+                        scope='subagent',
+                    )
+                except Exception:
+                    pre_res = None
+                if isinstance(pre_res, dict):
+                    switch_to = str(pre_res.get('switch_to') or '').strip()
+                    if switch_to and switch_to != account:
+                        prev_account = account
+                        prev_label = af.account_label(store or db, engine, prev_account)
+                        # 先释放旧账号并发槽位，避免切换后仍占用旧号名额。
+                        _release_account_slot()
+                        account = switch_to
+                        tried_accounts.add(account)
+                        switch_reason = str(pre_res.get('reason') or '发前积分水线预检切换至充足账号')
+                        to_label = str(pre_res.get('switch_to_label')
+                                       or af.account_label(store or db, engine, account))
+                        account_switches.append(dict(
+                            from_account=prev_account, from_label=prev_label,
+                            to_account=account, to_label=to_label,
+                            trigger='min_credits_preblock', reason=switch_reason,
+                        ))
+                        switch_note = f'原账号「{prev_label}」低于最低可用积分水线，自动切至「{to_label}」'
+                        routing_reason = f'{routing_reason}｜{switch_note}'.lstrip('｜')
+                        base_routing_reason = routing_reason
+                        with ea.bound(db, engine, account):
+                            gateway = gb.provider_for_engine(db, engine)
+                            local_provider = None
+                            raw_model = ''
+                            name = ENGINE_SPECS.get(engine, {}).get('name', engine)
+                            executor = 'native-cli'
+                            if gateway:
+                                raw_model = gb.resolve_raw_model(db, engine, requested_model)
+                                model = gb.cli_model(engine, gb.binding(db, engine), raw_model)
+                                executor = f'{engine}-cli'
+                                acc.gateway_billing = gb.billing_fields(db, engine, gateway, raw_model)
+                                acc.gateway_multiplier = gateway['cost_multiplier']
+                                name = f"{name}（{gb.binding(db, engine)['name']}）"
+                            else:
+                                local_provider = gb.local_provider_for_default(db, engine)
+                                if local_provider:
+                                    raw_model = requested_model or local_provider['local_model']
+                                    acc.gateway_billing = gb.local_billing_fields(db, engine, local_provider, raw_model)
+                                    acc.gateway_multiplier = local_provider['cost_multiplier']
+                            exit_id = _resolve_subagent_exit(db, engine, gateway, local_provider, thread_id)
+                            billing_provider = gateway or local_provider
+                            local = gb.local_gateway(db, engine, billing_provider)
+                            if local:
+                                exit_id = direct_exit
+                        persist(routing_reason=routing_reason, exit_id=exit_id)
+                        # 按新账号重新获取并发槽位，失败则按取消收尾。
+                        if engine in af.ENGINE_SPECS and account:
+                            if not await _ensure_account_slot():
+                                error = '子任务已取消'
+                                return upstream_cancelled_result()
+                        continue
+                    elif pre_res.get('blocked'):
+                        # 发前硬停机：立即释放并发槽位，绝不启动 CLI 子进程，交由统一收尾落库 error。
+                        _release_account_slot()
+                        all_accounts_exhausted = bool(pre_res.get('all_accounts_exhausted'))
+                        preblock_blocked = True
+                        error = str(
+                            pre_res.get('message')
+                            or '当前账号剩余积分低于最低可用积分水线，已发前停机')
+                        replan_needed = True
+                        replan_trigger = 'min_credits_preblock'
+                        replan_reason = error
+                        break
             # 每轮尝试开始时快照进度规模，用于判定 nudge 原会话续跑是否产生了新进展。
             nudge_resume_tools, nudge_resume_len = len(acc.tool_events), len(acc.content)
             with ea.bound(db, engine, account):
@@ -3498,6 +4754,17 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 env.update(TAILAI_SUBAGENT_DEPTH=str(depth + 1), TAILAI_PARENT_PERMISSION_MODE=mode,
                            TAILAI_PARENT_SUBAGENT_ID=run_id, TAILAI_THREAD_ID=thread_id, TAILAI_MESSAGE_ID=str(message_id or ''),
                            TAILAI_SUBAGENT_RUN_ID=str(run_id or ''))
+                if sandbox_ctx is not None:
+                    # 隔离副本路径与原始工作区路径显式注入子进程环境。
+                    env.update(TAILAI_SANDBOX_DIR=str(sandbox_ctx.work_dir),
+                               TAILAI_ORIGINAL_WORKSPACE_DIR=str(Path(workspace_dir).resolve()),
+                               TAILAI_ISOLATION_MODE=str(sandbox_ctx.isolation_mode))
+                    # 隔离副本内优先从沙箱目录导入 Python 模块，并剔除原始工作区路径。
+                    _prioritize_sandbox_pythonpath(env, sandbox_ctx.work_dir, workspace_dir)
+                    if allowed_list:
+                        env['TAILAI_PARENT_ALLOWED_PATHS'] = json.dumps(allowed_list, ensure_ascii=False)
+                    else:
+                        env.pop('TAILAI_PARENT_ALLOWED_PATHS', None)
                 if not str(env.get('TAILAI_PARENT_THREAD_ID') or '').strip():
                     # 自动透传父线程 ID（若尚未透传），供子代理 --ask-question 冒泡提问定位展示会话。
                     env['TAILAI_PARENT_THREAD_ID'] = str(thread_id or '')
@@ -3515,6 +4782,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         env['AGY_CLI_AUTO_COMPACT_OVERRIDE'] = override
                     else:
                         env.pop('AGY_CLI_AUTO_COMPACT_OVERRIDE', None)
+                elif engine in ('claude', 'glm'):
+                    cli._apply_claude_auto_compact_env(env, db)
                 kimi_mode = 'oauth'
                 kimi_auth = None
                 if engine in ('glm', 'kimi'):
@@ -3537,6 +4806,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                             raise ValueError('子代理未配置密钥')
                         env.update(CLAUDE_CONFIG_DIR=cli.ThreadRunManager._ensure_isolated_claude_home(env['HOME'], '.claude-' + engine),
                                    ANTHROPIC_BASE_URL=base, ANTHROPIC_AUTH_TOKEN=token, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+                        # 重建累加器前封账当前账号已有消耗，避免同账号重试丢账。
+                        _seal_account_usage_segment(account, af.account_label(store or db, engine, account))
                         acc = cli.StreamTurnAccumulator('claude', model=model)
                         acc.requested_effort = (effort or '').strip()
                 prompt = attempt_prompt or base_prompt
@@ -3552,15 +4823,17 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if use_pooled_acp:
                     executor = 'kimi-acp' if use_kimi_acp else 'dsh-acp'
                     cmd, payload = [], None
-                elif engine in ('pi', 'openclaw'):
-                    if mode == 'plan' and engine == 'openclaw':
-                        raise ValueError(OPENCLAW_READONLY_ERROR)
-                    cmd, payload = await asyncio.to_thread(cli.build_cli_command, engine, prompt, workspace_dir, model, effort, mode, env=env, **resume_options)
+                elif engine == 'pi':
+                    cmd, payload = await asyncio.to_thread(cli.build_cli_command, engine, prompt, run_workspace, model, effort, mode, env=env, **resume_options)
                     if mode == 'plan':
                         cmd = _apply_readonly_command_policy(engine, cmd)
                     acc.session_id = cmd[cmd.index('--session-id') + 1]
                 else:
-                    cmd, payload = cli.build_cli_command(engine, prompt, workspace_dir, model, effort, mode, kimi_mode=kimi_mode, **resume_options)
+                    # Codex 构建命令时传入数据库以注入原生自动压缩阈值参数。
+                    build_kwargs = dict(kimi_mode=kimi_mode, **resume_options)
+                    if engine == 'codex':
+                        build_kwargs['db'] = db
+                    cmd, payload = cli.build_cli_command(engine, prompt, run_workspace, model, effort, mode, **build_kwargs)
                     if mode == 'plan':
                         cmd = _apply_readonly_command_policy(engine, cmd)
                 stderr_text = ''
@@ -3583,6 +4856,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                         def _on_acp_progress():
                             nonlocal last_progress_at
                             last_progress_at = time.monotonic()
+                            record_live_usage()
                             progress()
 
                         def _on_acp_register(handle):
@@ -3593,7 +4867,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                             binary=ENGINE_SPECS[engine]['binary'],
                             env=env,
                             preexec=preexec,
-                            workspace=workspace_dir,
+                            workspace=run_workspace,
                             prompt=prompt,
                             model=model,
                             effort=effort,
@@ -3634,6 +4908,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                 if billing_provider and 'usage' in changed:
                                     check_budget(live=True)
                                 if changed:
+                                    if 'usage' in changed:
+                                        record_live_usage()
                                     progress()
                             rc = await proc.wait()
                             # 进程退出后 stderr 随即 EOF，等收尾让额度文本完整。
@@ -3648,7 +4924,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     if not use_pooled_acp:
                         # 启动途中被取消也要拿到进程句柄，才能回收整个进程组。
                         launch = asyncio.create_task(asyncio.create_subprocess_exec(
-                            *cli_platform.prepare_subprocess_command(cmd, env=env), cwd=workspace_dir, env=env,
+                            *cli_platform.prepare_subprocess_command(cmd, env=env), cwd=run_workspace, env=env,
                             **({} if cli_platform.is_windows_platform() else {'preexec_fn': preexec, 'start_new_session': preexec is None}),
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE, limit=4*1024*1024, **cli_platform.subprocess_kwargs()))
@@ -4016,6 +5292,55 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                             ))
                         alt_id = str(best_row.get('account_id') or '')
                         alt_label = str(best_row.get('account_label') or alt_id)
+                    if not alt_id and can_temp_switch and not model_fallbacks:
+                        fb_model = af.workbuddy_intl_fallback_model(
+                            store or db, engine, requested_model, account_id=account)
+                        if fb_model:
+                            prev_model = requested_model
+                            prev_label = af.account_label(store or db, engine, account)
+                            _seal_account_usage_segment(account, prev_label)
+                            model_fallbacks.append(dict(
+                                from_model=prev_model, to_model=fb_model,
+                                account_id=account, account_label=prev_label,
+                                trigger='rate_limit', reason=err_blob[:240],
+                                at=time.time(),
+                            ))
+                            requested_model = fb_model
+                            model = fb_model
+                            best_sg = af.pick_best_eligible_account(
+                                store or db, engine, account, model)
+                            target_sg_acct = str((best_sg or {}).get('account_id') or '')
+                            if target_sg_acct and target_sg_acct != account:
+                                prev_acct = account
+                                account = target_sg_acct
+                                to_lbl = str((best_sg or {}).get('account_label')
+                                             or af.account_label(store or db, engine, account))
+                                account_switches.append(dict(
+                                    from_account=prev_acct, from_label=prev_label,
+                                    to_account=account, to_label=to_lbl,
+                                    trigger='model_fallback',
+                                    reason=f'降级至 {model} 后切换至积分更优账号',
+                                ))
+                                model_fallbacks[-1]['account_id'] = account
+                                model_fallbacks[-1]['account_label'] = to_lbl
+                            tried_accounts = {account}
+                            rate_limit_wait_retries = 0
+                            prev_session_id = ''
+                            useful_content = '' if soft_quota_detected else acc.content
+                            if useful_content.strip() or acc.tool_events:
+                                attempt_prompt = af.build_midturn_continuation_prompt(
+                                    base_prompt, useful_content, acc.tool_events,
+                                    from_label=f'{prev_model}（免费）', to_label=fb_model)
+                            else:
+                                attempt_prompt = ''
+                            acc = cli.StreamTurnAccumulator(engine, model=model)
+                            acc.requested_effort = (effort or '').strip()
+                            error = ''
+                            routing_reason = (
+                                f'{routing_reason}｜免费模型「{prev_model}」触发 429 限流，'
+                                f'已自动降级至「{fb_model}」').lstrip('｜')
+                            persist(routing_reason=routing_reason)
+                            continue
                     if alt_id:
                         prev_account, prev_label = account, af.account_label(store or db, engine, account)
                         account = alt_id
@@ -4037,6 +5362,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                                 from_label=prev_label, to_label=alt_label)
                         else:
                             attempt_prompt = ''
+                        # 先封账旧账号本段消耗再重置累加器，避免临时切号丢账。
+                        _seal_account_usage_segment(prev_account, prev_label)
                         acc = cli.StreamTurnAccumulator(engine, model=model)
                         acc.requested_effort = (effort or '').strip()
                         error = ''
@@ -4101,10 +5428,65 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if proc:
                     await _stop_group(proc)
                     proc = None
-                # 到达 8 次上限时不再选号，统一走「无可用备用号」分支保留真实错误。
+                # 到达上限时不再选号，统一走「无可用备用号」分支保留真实错误；国际站按账号池动态放宽。
+                switch_budget = af.failover_switch_budget(
+                    store or db, engine, account, has_model_fallback=bool(model_fallbacks))
                 cand = (await af.select_failover_account(store or db, engine, account, requested_model,
-                    exclude_accounts=tried_accounts)) if len(account_switches) < 8 else None
+                    exclude_accounts=tried_accounts)) if len(account_switches) < switch_budget else None
                 if not cand:
+                    # WB国际免费模型：本模型账号已全部耗尽/429 时自动降级到同系 -sg 付费模型重试。
+                    fallback_model = ''
+                    if (allow_auto_switch and (quota_exhausted or soft_quota)
+                            and not model_fallbacks):
+                        fallback_model = af.workbuddy_intl_fallback_model(
+                            store or db, engine, requested_model, account_id=account)
+                    if fallback_model:
+                        prev_model = requested_model
+                        prev_label = af.account_label(store or db, engine, account)
+                        _seal_account_usage_segment(account, prev_label)
+                        model_fallbacks.append(dict(
+                            from_model=prev_model, to_model=fallback_model,
+                            account_id=account, account_label=prev_label,
+                            trigger='quota_exhausted', reason=err_blob[:240],
+                            at=time.time(),
+                        ))
+                        requested_model = fallback_model
+                        model = fallback_model
+                        best_sg = af.pick_best_eligible_account(
+                            store or db, engine, account, model)
+                        target_sg_acct = str((best_sg or {}).get('account_id') or '')
+                        if target_sg_acct and target_sg_acct != account:
+                            prev_acct = account
+                            account = target_sg_acct
+                            to_lbl = str((best_sg or {}).get('account_label')
+                                         or af.account_label(store or db, engine, account))
+                            account_switches.append(dict(
+                                from_account=prev_acct, from_label=prev_label,
+                                to_account=account, to_label=to_lbl,
+                                trigger='model_fallback',
+                                reason=f'降级至 {model} 后切换至积分更优账号',
+                            ))
+                            model_fallbacks[-1]['account_id'] = account
+                            model_fallbacks[-1]['account_label'] = to_lbl
+                        # 新模型按独立模型桶重新轮换全部国际站账号。
+                        tried_accounts = {account}
+                        rate_limit_wait_retries = 0
+                        prev_session_id = ''
+                        useful_content = '' if soft_quota else acc.content
+                        if useful_content.strip() or acc.tool_events:
+                            attempt_prompt = af.build_midturn_continuation_prompt(
+                                base_prompt, useful_content, acc.tool_events,
+                                from_label=f'{prev_model}（免费）', to_label=fallback_model)
+                        else:
+                            attempt_prompt = ''
+                        acc = cli.StreamTurnAccumulator(engine, model=model)
+                        acc.requested_effort = (effort or '').strip()
+                        error = ''
+                        routing_reason = (
+                            f'{routing_reason}｜免费模型「{prev_model}」额度已耗尽，'
+                            f'已自动降级至「{fallback_model}」').lstrip('｜')
+                        persist(routing_reason=routing_reason)
+                        continue
                     if agy_verify_err and not quota_exhausted:
                         # 核验拦截没有同渠道备用号：交回主审重规划，但绝不改派其他渠道。
                         replan_needed = True
@@ -4157,6 +5539,8 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 else:
                     # 无有效正文和工具事件时直接以 base_prompt 重跑。
                     attempt_prompt = ''
+                # 先封账旧账号本段消耗再重置累加器，确保新账号从零记账且旧账号用量保留。
+                _seal_account_usage_segment(prev_account, prev_label)
                 acc = cli.StreamTurnAccumulator(engine, model=model)
                 acc.requested_effort = (effort or '').strip()
                 error = ''
@@ -4185,12 +5569,39 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     except Exception as exc:
         error = str(exc) or type(exc).__name__
     finally:
+        if live_usage_sink is not None:
+            with contextlib.suppress(Exception):
+                live_usage_sink.force_flush()
         async def finish():
-            nonlocal error, replan_needed, replan_reason, replan_trigger
+            nonlocal error, replan_needed, replan_reason, replan_trigger, merge_result, merge_info
             if proc and (error or proc.returncode is None):
                 await _stop_group(proc)
             changes = dict(changed_files=[], summary='快照不完整，需独立核查工作区', diff_excerpt='')
-            if before and snap_mod:
+            sandbox_changes = None
+            if sandbox_ctx is not None:
+                try:
+                    sandbox_changes = await asyncio.to_thread(
+                        workspace_isolation.collect_sandbox_changes, sandbox_ctx)
+                    changed_list = list(sandbox_changes.get('changed_files') or [])
+                    added_set = set(sandbox_changes.get('added') or [])
+                    deleted_set = set(sandbox_changes.get('deleted') or [])
+                    file_changes = [
+                        dict(path=rel,
+                             change_type=('added' if rel in added_set else
+                                          'deleted' if rel in deleted_set else 'modified'))
+                        for rel in changed_list
+                    ]
+                    summary_text = (
+                        f'隔离副本改动 {len(changed_list)} 个文件：'
+                        + '、'.join(changed_list[:12]) + (' 等' if len(changed_list) > 12 else '')
+                    ) if changed_list else '隔离副本无文件改动'
+                    changes = dict(
+                        changed_files=changed_list, file_changes=file_changes,
+                        summary=summary_text, diff_excerpt='', out_of_scope_files=[],
+                        secret_warning_files=[], head_changed=False)
+                except Exception as exc:
+                    error = error or f'隔离副本变更核验失败：{exc}'
+            elif before and snap_mod:
                 try:
                     change_kwargs = {}
                     if mode == 'plan':
@@ -4245,6 +5656,46 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             status = ('failed' if read_only_violation else
                       upstream_terminal_status if upstream_cancelled else
                       'cancelled' if error == '子任务已取消' else 'error' if error else 'done')
+            # 非延迟融合场景在完工收口时直接执行短锁三方融合与独立 AI 裁决。
+            if (sandbox_ctx is not None and not defer_merge and not error
+                    and not upstream_cancelled and sandbox_changes is not None):
+                async def _launch_arbiter(prompt_text, cwd, conflict_paths):
+                    arb_res = await _run_harness_subagent_once(
+                        harness or engine, prompt_text, str(cwd), 'auto',
+                        model=model, effort=effort, timeout_sec=timeout_sec, db=db,
+                        thread_id=thread_id, message_id=message_id, parent_run_id=run_id,
+                        task_kind='merge_arbiter', allowed_paths=list(conflict_paths or []),
+                        isolation_mode='off', conflict_policy=resolved_conflict_policy,
+                        account=account or '', subagent_depth=min(depth + 1, 1),
+                        routing_reason='独立合并裁判（新 AI 裁决冲突）')
+                    if not arb_res.get('ok'):
+                        raise RuntimeError(str(arb_res.get('error') or '合并裁判子代理执行失败'))
+                    return {'text': arb_res.get('content') or '', 'model': arb_res.get('model') or ''}
+
+                base_merge_db = store if (store is not None and not getattr(store, 'read_only', False)) else db
+                with _writable_merge_db(base_merge_db) as merge_db:
+                    merge_result = await _finalize_sandbox_merge(
+                        merge_db, workspace_dir, sandbox_ctx, sandbox_changes,
+                        run_id=run_id, thread_id=thread_id, message_id=message_id,
+                        task=task, change_summary=changes.get('summary') or '',
+                        started_at=started_wall, conflict_policy=resolved_conflict_policy,
+                        verify_cmds=verify_cmds, launcher=_launch_arbiter,
+                        resolved_policy=resolved_policy)
+                if merge_result:
+                    merge_info = dict(
+                        merge_id=merge_result.get('merge_id'),
+                        status=merge_result.get('status'),
+                        isolation_mode=sandbox_ctx.isolation_mode,
+                        arbiter_decision=merge_result.get('arbiter_decision') or '',
+                        arbiter_rationale=merge_result.get('arbiter_rationale') or '')
+                    if merge_result.get('status') in ('clean_merged', 'arbiter_merged'):
+                        merged_paths = [
+                            str(item.get('path')) for item in merge_result.get('merged_files') or []
+                            if isinstance(item, dict) and item.get('path')
+                        ]
+                        if merged_paths:
+                            changes['changed_files'] = sorted(
+                                set(changes.get('changed_files') or []) | set(merged_paths))
             extra = dict(file_changes=changes.get('file_changes', []), allowed_paths=allowed_list, engine_session_id=acc.session_id or prev_session_id,
                          effort=effort, routing_reason=routing_reason,
                          resume_context=_compact_context(task, acc.content, changes=changes, replan_reason=replan_reason))
@@ -4273,6 +5724,11 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
             # 先清理信号文件，避免下一次续跑误读上一轮的收口/追加指令。
             clear_subagent_signal(run_id, db=store or db)
             lock_stack.close()
+            if sandbox_ctx is not None and not defer_merge:
+                # 无论成功、报错、取消还是超时，都可靠清理隔离副本且保留外部融合快照。
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(workspace_isolation.cleanup_sandbox, sandbox_ctx)
+                _ISOLATION_SANDBOXES.pop(sandbox_key, None)
             if owns_store and store:
                 with contextlib.suppress(Exception):
                     store.close()
@@ -4307,22 +5763,46 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     result_status = ('failed' if (mode == 'plan' and changes.get('read_only_violation')) else
                      upstream_terminal_status if upstream_cancelled else
                      'cancelled' if error == '子任务已取消' else 'error' if error else 'done')
+    merge_summary_text = _format_merge_summary_text(merge_result)
+    isolation_result = dict(isolation_meta) if isolation_meta else {}
+    if sandbox_ctx is not None:
+        isolation_result.update(
+            enabled=True, mode=str(sandbox_ctx.isolation_mode),
+            work_dir=str(sandbox_ctx.work_dir), sandbox_run_id=sandbox_key,
+            deferred_merge=bool(defer_merge), conflict_policy=resolved_conflict_policy)
+    effective_isolation_mode = (
+        str(sandbox_ctx.isolation_mode) if sandbox_ctx is not None else
+        ('fallback_lock' if isolation_fallback_reason else resolved_isolation_mode))
+    merge_record_full = (merge_result or {}).get('record')
     return dict(ok=not error, status=result_status, read_only_violation=bool(changes.get('read_only_violation')),
                 read_only_violation_files=list(changes.get('read_only_violation_files') or []), run_id=run_id, parent_run_id=parent_run_id, depth=depth+1, harness=engine, harness_name=name, model=model, effort=effort, permission_mode=mode,
                 account=account, exit_id=exit_id, duration_ms=duration, tool_count=len(acc.tool_events), tools=tools, content=acc.content, executor=executor,
                 round_index=round_index, max_rounds=max_rounds, root_run_id=root_run_id, routing_reason=routing_reason,
+                model_fallbacks=list(model_fallbacks),
                 thinking_chars=len(acc.thinking), error=error,
                 upstream_end_reason=upstream_reason,
                 replan_needed=replan_needed, replan_reason=replan_reason, checkpoint_stopped=checkpoint_stopped,
                 all_accounts_exhausted=all_accounts_exhausted,
+                min_credits_preblocked=preblock_blocked,
                 timed_out=hard_timed_out, step_timed_out=step_timed_out, stalled=idle_stalled,
                 effective_tool_count=sum(1 for item in acc.tool_events
                                          if not _tool_event_failed(item) and str(item.get('status') or '') != 'running'),
                 changed_files=paths, change_summary=changes['summary'], diff_excerpt=changes['diff_excerpt'],
+                isolation_mode=effective_isolation_mode,
+                isolation=isolation_result,
+                merge_id=(merge_result or {}).get('merge_id') or '',
+                merge_status=(merge_result or {}).get('status') or '',
+                arbiter_decision=(merge_result or {}).get('arbiter_decision') or '',
+                arbiter_rationale=(merge_result or {}).get('arbiter_rationale') or '',
+                merge_high_risk_reasons=list((merge_result or {}).get('high_risk_reasons') or []),
+                merge_isolation_mode=str(sandbox_ctx.isolation_mode) if sandbox_ctx is not None else '',
+                merge_record=merge_record_full,
                 formatted_report=(f'子代理：{name}｜会话：{run_id}｜模式：{mode}｜出口：{exit_id}｜耗时：{duration} 毫秒｜轮次：{round_index}/{max_rounds}\n'
                                   + (f'【渠道额度已耗尽 · 必须停下询问用户】当前渠道（{name}）全部已登录可用账号均暂无可用额度，系统未自动切换至其他渠道。严禁擅自改派其他渠道，请立即暂停任务并告知用户，由用户决定切换至哪个渠道或模型。\n' if all_accounts_exhausted else '')
+                                  + (f'【发前积分水线停机】{error}\n' if preblock_blocked else '')
                                   + (f'【建议主审重规划】{replan_reason}\n' if replan_needed else '')
                                   + (f'【运行期间用户追加指示】{steer_note}\n' if steer_note else '')
+                                  + (merge_summary_text + '\n' if merge_summary_text else '')
                                   + f'【工作区客观变更】{evidence}\n【子代理自述】\n' + report_body))
 
 
@@ -4425,9 +5905,40 @@ async def _run_single_verify_cmd(cmd: str, workspace_dir: str, env: dict[str, st
                     duration_ms=int((time.monotonic() - started) * 1000), output=str(exc))
 
 
+def _prioritize_sandbox_pythonpath(env: dict[str, str], sandbox_dir: str | Path,
+                                   original_workspace_dir: str | Path | None = None) -> None:
+    """将隔离副本目录置为 PYTHONPATH 首项，并剔除原始工作区路径，防止误导入旧模块。"""
+    sandbox_text = str(Path(sandbox_dir).resolve())
+    workspace_text = ''
+    if original_workspace_dir:
+        try:
+            workspace_text = str(Path(original_workspace_dir).resolve())
+        except OSError:
+            workspace_text = str(original_workspace_dir)
+    existing = str(env.get('PYTHONPATH') or '')
+    items: list[str] = []
+    seen = {sandbox_text}
+    for raw in existing.split(os.pathsep):
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            resolved = str(Path(item).resolve())
+        except OSError:
+            resolved = item
+        if workspace_text and resolved == workspace_text:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        items.append(item)
+    env['PYTHONPATH'] = os.pathsep.join([sandbox_text, *items])
+
+
 async def _run_verify_commands(cmds: list[str], workspace_dir: str, *, timeout_sec: float,
                                is_cancelled: Callable[[], bool] | None = None,
-                               upstream_guard: _UpstreamGuard | None = None) -> tuple[bool, list[dict[str, Any]], str]:
+                               upstream_guard: _UpstreamGuard | None = None,
+                               original_workspace_dir: str | None = None) -> tuple[bool, list[dict[str, Any]], str]:
     """顺序执行全部客观验收命令，遇失败或取消立即返回客观日志。"""
     base_env, preexec = cli.get_runner_user_env()
     if upstream_guard is not None:
@@ -4439,6 +5950,9 @@ async def _run_verify_commands(cmds: list[str], workspace_dir: str, *, timeout_s
                 upstream_guard.expected_turn_token = str(payload.get('TAILAI_TURN_TOKEN') or '').strip()
     apply_turn_context_to_env(base_env)
     base_env.pop(TURN_CTX_FILE_ENV, None)
+    if original_workspace_dir:
+        # 验收命令运行在隔离副本目录时，确保 Python 优先加载副本内修改后的模块。
+        _prioritize_sandbox_pythonpath(base_env, workspace_dir, original_workspace_dir)
     results: list[dict[str, Any]] = []
     for cmd in cmds:
         item = await _run_single_verify_cmd(cmd, workspace_dir, base_env, preexec,
@@ -4615,7 +6129,7 @@ async def run_harness_subagent(*args, verify_cmds: list[str] | tuple[str, ...] |
                 cancel_pending_subagent_questions_for_run(run_id, reason='子代理已结束或已取消')
 
 
-async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str, ...] | str | None = None,
+async def _run_harness_subagent_gated_impl(*args, verify_cmds: list[str] | tuple[str, ...] | str | None = None,
                                       acceptance: str = '', verify_rounds: int | None = None,
                                       verify_cmd_timeout_sec: float | None = None,
                                       origin_turn_ctx_file: str = '', expected_turn_token: str = '',
@@ -4641,6 +6155,19 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
     original_task = str(params.get('task') or '')
     if gate_active:
         params['task'] = original_task + _build_acceptance_task_note(cmds, criteria)
+    # 配置了验收门禁且满足隔离条件时延迟融合：保留沙箱到验收通过或收口时统一落盘。
+    gate_isolation_candidate = False
+    if gate_active and effective_mode == 'auto':
+        gate_isolation_mode = resolve_isolation_mode(
+            params.get('db'), params.get('isolation_mode'), workspace_dir=params.get('workspace_dir'))
+        gate_isolation_candidate = (
+            gate_isolation_mode == 'auto_merge'
+            and str(params.get('task_kind') or '').strip().lower() != 'merge_arbiter'
+            and not _is_system_protected_workspace(params.get('workspace_dir'))
+        )
+        if gate_isolation_candidate:
+            params['defer_merge'] = True
+            params['verify_cmds'] = cmds
 
     gate_limit = 0
     # 验后残留检测的轮内状态：默认为降级占位；仅当配置了客观验收命令时被真实比对结果覆盖。
@@ -4667,9 +6194,15 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
         return cancelled_by_upstream({}, reason)
 
     result = await _run_harness_subagent_once(**params)
+    result_isolation = result.get('isolation') if isinstance(result.get('isolation'), dict) else {}
+    isolation_work_dir = (str(result_isolation.get('work_dir') or '')
+                          if result_isolation.get('enabled') else '')
+    isolation_sandbox_run_id = str(result_isolation.get('sandbox_run_id') or '')
+    verify_workspace = isolation_work_dir or params['workspace_dir']
     is_cancelled = params.get('is_cancelled')
     if (not gate_active or not result.get('ok') or result.get('replan_needed')
             or result.get('checkpoint_stopped') or result.get('all_accounts_exhausted')
+            or result.get('min_credits_preblocked')
             or (is_cancelled and is_cancelled())):
         return result
 
@@ -4730,13 +6263,14 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
         cmd_ok, cmd_results, cmd_text = True, [], ''
         if cmds:
             # 客观验收命令执行前采集工作区快照，用于命令结束后比对验后新增残留文件。
-            before_snap = await asyncio.to_thread(_snapshot_workspace, params['workspace_dir'])
+            before_snap = await asyncio.to_thread(_snapshot_workspace, verify_workspace)
             cmd_ok, cmd_results, cmd_text = await _run_verify_commands(
-                cmds, params['workspace_dir'], timeout_sec=cmd_timeout, is_cancelled=is_cancelled,
-                upstream_guard=upstream_guard)
+                cmds, verify_workspace, timeout_sec=cmd_timeout, is_cancelled=is_cancelled,
+                upstream_guard=upstream_guard,
+                original_workspace_dir=params['workspace_dir'] if isolation_work_dir else None)
             # 执行后再次快照并比对新增文件；任一快照缺失/异常时优雅降级放行，绝不阻断验收主流程。
             verify_residue = _diff_verify_residue(
-                before_snap, await asyncio.to_thread(_snapshot_workspace, params['workspace_dir']))
+                before_snap, await asyncio.to_thread(_snapshot_workspace, verify_workspace))
             round_entry['verify_residue'] = dict(verify_residue)
             verify_cmd_ms += sum(int(item.get('duration_ms') or 0) for item in cmd_results)
             round_entry['verify_cmds'] = [dict(cmd=item['cmd'], ok=item['ok'], rc=item['rc'],
@@ -4809,6 +6343,10 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
                     timeout_sec=min(float(params['timeout_sec']), 600.0),
                     routing_reason=f"子代理侧只读盲审（验收 {last_exec.get('run_id', '')}）",
                 )
+                if isolation_work_dir:
+                    # 隔离模式下盲审同样读取隔离副本，避免看不到尚未融合的改动。
+                    review_params['workspace_dir'] = verify_workspace
+                review_params['defer_merge'] = False
                 exec_harness = str(last_exec.get('harness') or '').strip()
                 original_harness = str(params.get('harness') or '').strip()
                 if exec_harness and (not original_harness or original_harness.startswith('custom_')):
@@ -4897,6 +6435,12 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
             continuation=False,
             verify_rework=True,
         )
+        if isolation_sandbox_run_id:
+            # 整改轮次直接复用同一隔离沙箱，最终统一三方融合与清理。
+            rework_params['sandbox_run_id'] = isolation_sandbox_run_id
+            rework_params['defer_merge'] = True
+            rework_params['isolation_mode'] = params.get('isolation_mode', '')
+            rework_params['verify_cmds'] = cmds
         original_account = str(params.get('account') or '').strip()
         exec_account = str(last_exec.get('account') or '').strip()
         if original_account and original_account != exec_account and _is_ignored_cross_engine_account(
@@ -4908,13 +6452,17 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
         next_exec = await _run_harness_subagent_once(**rework_params)
         exec_runs.append(next_exec)
         if (not next_exec.get('ok') or next_exec.get('replan_needed')
-                or next_exec.get('checkpoint_stopped') or next_exec.get('all_accounts_exhausted')):
+                or next_exec.get('checkpoint_stopped') or next_exec.get('all_accounts_exhausted')
+                or next_exec.get('min_credits_preblocked')):
             if next_exec.get('error') == '子任务已取消':
                 aborted_by_cancel = True
             stop_reason = (next_exec.get('replan_reason') or next_exec.get('error') or '整改轮次提前中止')
             break
 
     final = dict(exec_runs[-1])
+    if not final.get('isolation') and exec_runs and isinstance(exec_runs[0].get('isolation'), dict):
+        final['isolation'] = dict(exec_runs[0]['isolation'])
+        final.setdefault('isolation_mode', exec_runs[0].get('isolation_mode'))
     files = list(dict.fromkeys(path for item in exec_runs for path in (item.get('changed_files') or [])))
     final['changed_files'] = files
     final['duration_ms'] = (sum(int(item.get('duration_ms') or 0) for item in exec_runs)
@@ -4977,6 +6525,237 @@ async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str,
         final['formatted_report'] = _compact_passed_formatted_report(
             final['formatted_report'], run_id=str(final.get('run_id') or ''))
     return final
+
+
+async def _finalize_gated_isolation_result(result: dict, args, kwargs, verify_cmds) -> dict:
+    """验收闭环收口：延迟融合场景统一执行三方融合、落库与沙箱清理。"""
+    if not isinstance(result, dict):
+        return result
+    info = result.get('isolation') if isinstance(result.get('isolation'), dict) else {}
+    if not info.get('enabled') or not info.get('deferred_merge'):
+        return result
+    sandbox_key = str(info.get('sandbox_run_id') or '')
+    ctx = _ISOLATION_SANDBOXES.get(sandbox_key)
+    try:
+        if ctx is None:
+            return result
+        try:
+            bound = _ONCE_SIGNATURE.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            params = dict(bound.arguments)
+        except TypeError:
+            params = {}
+        db = params.get('db')
+        workspace_dir = str(params.get('workspace_dir') or info.get('original_workspace') or '')
+        run_id = str(result.get('run_id') or params.get('run_id') or '')
+        thread_id = str(params.get('thread_id') or '')
+        message_id = params.get('message_id')
+        task = str(params.get('task') or '')
+        status = str(result.get('status') or '')
+        should_merge = (
+            bool(result.get('ok')) and not result.get('error')
+            and not result.get('replan_needed') and not result.get('checkpoint_stopped')
+            and status not in ('cancelled', 'error', 'failed')
+        )
+        if should_merge and workspace_dir:
+            sandbox_changes = await asyncio.to_thread(
+                workspace_isolation.collect_sandbox_changes, ctx)
+            if sandbox_changes.get('changed_files'):
+                conflict_policy = str(info.get('conflict_policy') or resolve_conflict_policy(
+                    db, workspace_dir=workspace_dir))
+                arbiter_depth = min(int(result.get('depth') or 1), 1)
+                harness_name = str(result.get('harness') or '')
+                model_name = str(result.get('model') or '')
+                effort_value = str(result.get('effort') or '')
+                account_value = str(result.get('account') or '')
+                timeout_value = float(params.get('timeout_sec')
+                                      or SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout'])
+
+                async def _launch_arbiter(prompt_text, cwd, conflict_paths):
+                    arb_res = await _run_harness_subagent_once(
+                        harness_name, prompt_text, str(cwd), 'auto',
+                        model=model_name, effort=effort_value, timeout_sec=timeout_value,
+                        db=db, thread_id=thread_id, message_id=message_id, parent_run_id=run_id,
+                        account=account_value, task_kind='merge_arbiter',
+                        allowed_paths=list(conflict_paths or []), isolation_mode='off',
+                        conflict_policy=conflict_policy, subagent_depth=arbiter_depth,
+                        routing_reason='独立合并裁判（新 AI 裁决冲突）')
+                    if not arb_res.get('ok'):
+                        raise RuntimeError(str(arb_res.get('error') or '合并裁判子代理执行失败'))
+                    return {'text': arb_res.get('content') or '', 'model': arb_res.get('model') or ''}
+
+                gate_passed = bool((result.get('acceptance_gate') or {}).get('passed'))
+                with _writable_merge_db(db) as writable_db:
+                    merge_result = await _finalize_sandbox_merge(
+                        writable_db, workspace_dir, ctx, sandbox_changes,
+                        run_id=run_id, thread_id=thread_id, message_id=message_id,
+                        task=task, change_summary=str(result.get('change_summary') or ''),
+                        conflict_policy=conflict_policy, verify_cmds=verify_cmds,
+                        launcher=_launch_arbiter, verify_passed=gate_passed)
+                    if merge_result:
+                        _attach_merge_summary_to_result(result, merge_result, ctx.isolation_mode)
+                        await _persist_result_merge_metrics(writable_db, run_id, result)
+    finally:
+        if ctx is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(workspace_isolation.cleanup_sandbox, ctx)
+            _ISOLATION_SANDBOXES.pop(sandbox_key, None)
+    return result
+
+
+async def _run_harness_subagent_gated(*args, verify_cmds: list[str] | tuple[str, ...] | str | None = None,
+                                      acceptance: str = '', verify_rounds: int | None = None,
+                                      verify_cmd_timeout_sec: float | None = None,
+                                      origin_turn_ctx_file: str = '', expected_turn_token: str = '',
+                                      **kwargs) -> dict[str, Any]:
+    """验收闭环入口：执行子代理并在隔离模式下统一收口融合与沙箱清理。"""
+    try:
+        result = await _run_harness_subagent_gated_impl(
+            *args, verify_cmds=verify_cmds, acceptance=acceptance, verify_rounds=verify_rounds,
+            verify_cmd_timeout_sec=verify_cmd_timeout_sec, origin_turn_ctx_file=origin_turn_ctx_file,
+            expected_turn_token=expected_turn_token, **kwargs)
+    except BaseException:
+        # 异常路径下也尽力回收本次显式 run_id 对应的延迟融合沙箱。
+        try:
+            bound = _ONCE_SIGNATURE.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            known_run_id = str(bound.arguments.get('run_id') or '')
+        except TypeError:
+            known_run_id = ''
+        if known_run_id and known_run_id in _ISOLATION_SANDBOXES:
+            ctx = _ISOLATION_SANDBOXES.pop(known_run_id, None)
+            if ctx is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(workspace_isolation.cleanup_sandbox, ctx)
+        raise
+    return await _finalize_gated_isolation_result(result, args, kwargs, verify_cmds)
+
+
+async def retry_merge_with_arbiter(db, merge_id: str, *, instruction: str = '',
+                                   invoke_ai_fn=None, run_verify_fn=None) -> dict:
+    """按用户补充指令重建临时合并沙箱，拉起独立新 AI 重新融合验测并原子合入主目录。"""
+    mid = str(merge_id or '').strip()
+    if not mid:
+        return {'ok': False, 'status': 'invalid', 'error': '合并记录编号不能为空'}
+    record = None
+    try:
+        getter = getattr(db, 'get_subagent_merge_record', None)
+        if callable(getter):
+            record = getter(mid)
+    except Exception:
+        record = None
+    if not isinstance(record, dict):
+        return {'ok': False, 'status': 'not_found', 'error': f'未找到合并记录：{mid}'}
+    workspace_raw = str(record.get('workspace_dir') or '').strip()
+    if not workspace_raw or not Path(workspace_raw).is_dir():
+        return {'ok': False, 'status': 'invalid', 'error': '合并记录对应的工作区不存在'}
+    conflict_files = [
+        str(item).strip() for item in (record.get('conflict_files') or [])
+        if str(item).strip()
+    ]
+    if not conflict_files:
+        return {
+            'ok': False, 'status': str(record.get('status') or ''),
+            'error': '该合并记录没有待裁决冲突文件，无需重试', 'merge_record': record,
+        }
+    theirs_snap_dir = Path(str(record.get('theirs_snap_dir') or ''))
+    base_snap_dir = Path(str(record.get('base_snap_dir') or ''))
+    if not str(theirs_snap_dir) or not theirs_snap_dir.is_dir():
+        return {'ok': False, 'status': 'invalid', 'error': '缺少 Theirs 快照目录，无法重建合并沙箱'}
+    if not str(base_snap_dir) or not base_snap_dir.is_dir():
+        return {'ok': False, 'status': 'invalid', 'error': '缺少基线快照目录，无法重建合并沙箱'}
+    root = Path(workspace_raw).resolve()
+    snap_root = _merge_snap_root(db, root)
+    merge_root = snap_root / 'merges' / mid
+    synthetic_ctx = workspace_isolation.SandboxContext(
+        run_id=f'{mid}_retry',
+        workspace_dir=root,
+        sandbox_root=snap_root,
+        sandbox_dir=merge_root,
+        work_dir=theirs_snap_dir,
+        base_dir=base_snap_dir,
+        isolation_mode=str(record.get('isolation_mode') or 'copy'),
+        is_git=False,
+        base_manifest={},
+        allowed_paths=[],
+        created_at=time.time(),
+    )
+    added, modified, deleted = [], [], []
+    for rel in conflict_files:
+        ours_path = root / rel
+        theirs_path = theirs_snap_dir / rel
+        if theirs_path.is_file() and not theirs_path.is_symlink():
+            if ours_path.is_file() and not ours_path.is_symlink():
+                modified.append(rel)
+            else:
+                added.append(rel)
+        else:
+            deleted.append(rel)
+    sandbox_changes = dict(
+        added=sorted(added), modified=sorted(modified), deleted=sorted(deleted),
+        changed_files=sorted(set(added) | set(modified) | set(deleted)),
+        isolation_mode=synthetic_ctx.isolation_mode,
+        work_dir=str(theirs_snap_dir), base_dir=str(base_snap_dir),
+    )
+    run_id = str(record.get('run_id') or '')
+    run_task = ''
+    run_summary = ''
+    try:
+        getter = getattr(db, 'get_subagent_run', None)
+        if callable(getter) and run_id:
+            run_row = getter(run_id)
+            if isinstance(run_row, dict):
+                run_task = str(run_row.get('task') or '')
+                run_summary = str(run_row.get('change_summary') or '')
+    except Exception:
+        run_task = run_task
+    conflict_policy = str(record.get('policy') or DEFAULT_CONFLICT_POLICY)
+
+    async def _default_launcher(prompt_text, cwd, conflict_paths):
+        cfg = {}
+        try:
+            cfg = resolve_default_subagent_config(db, strict=False) or {}
+        except Exception:
+            cfg = {}
+        arb_res = await _run_harness_subagent_once(
+            str(cfg.get('harness') or 'codex'), prompt_text, str(cwd), 'auto',
+            model=str(cfg.get('model') or ''), effort=str(cfg.get('effort') or ''),
+            timeout_sec=float(cfg.get('timeout') or SUBAGENT_RUNTIME_DEFAULTS['default_subagent_timeout']),
+            db=db, thread_id=str(record.get('thread_id') or ''),
+            message_id=record.get('message_id'), parent_run_id=run_id,
+            account=str(cfg.get('account') or ''), task_kind='merge_arbiter',
+            allowed_paths=list(conflict_paths or []), isolation_mode='off',
+            conflict_policy=conflict_policy, subagent_depth=0,
+            routing_reason='用户补充指令重新融合裁决')
+        if not arb_res.get('ok'):
+            raise RuntimeError(str(arb_res.get('error') or '合并裁判子代理执行失败'))
+        return {'text': arb_res.get('content') or '', 'model': arb_res.get('model') or ''}
+
+    with _writable_merge_db(db) as writable_db:
+        merge_result = await _finalize_sandbox_merge(
+            writable_db, str(root), synthetic_ctx, sandbox_changes,
+            run_id=run_id, thread_id=str(record.get('thread_id') or ''),
+            message_id=record.get('message_id'), task=run_task,
+            change_summary=run_summary, started_at=record.get('created_at'),
+            conflict_policy=conflict_policy, user_instruction=str(instruction or ''),
+            invoke_ai_fn=invoke_ai_fn,
+            launcher=_default_launcher if invoke_ai_fn is None else None,
+            run_verify_fn=run_verify_fn, existing_merge_id=mid, is_retry=True,
+            backup_tag=f'retry_{int(time.time() * 1000)}')
+    if not merge_result:
+        return {'ok': True, 'status': 'no_changes', 'merge_id': mid, 'merge_record': record}
+    final_status = str(merge_result.get('status') or '')
+    return {
+        'ok': final_status in ('clean_merged', 'arbiter_merged'),
+        'status': final_status,
+        'merge_id': str(merge_result.get('merge_id') or mid),
+        'arbiter_decision': str(merge_result.get('arbiter_decision') or ''),
+        'arbiter_rationale': str(merge_result.get('arbiter_rationale') or ''),
+        'high_risk_reasons': list(merge_result.get('high_risk_reasons') or []),
+        'pre_merge_snap_dir': str(merge_result.get('pre_merge_snap_dir') or ''),
+        'theirs_snap_dir': str(merge_result.get('theirs_snap_dir') or ''),
+        'merge_record': merge_result.get('record'),
+    }
 
 
 def _parse_ask_question_payload(raw: str) -> dict:
@@ -5151,6 +6930,10 @@ def _main_with_cli_identity(origin_turn_ctx_file: str):
     parser.add_argument('--handoff', default='')
     parser.add_argument('--task-kind', choices=_TASK_KINDS, default='implement')
     parser.add_argument('--allowed-paths', default='')
+    parser.add_argument('--isolation-mode', default='',
+                        help='并行写隔离模式：off（退回排队写锁）或 auto_merge（默认隔离副本并行写）')
+    parser.add_argument('--conflict-policy', default='',
+                        help='冲突裁决策略：auto_last_intent / auto_compat_only / manual')
     parser.add_argument('--read-only', action='store_true')
     parser.add_argument('--inspect', default='')
     parser.add_argument('--full', action='store_true', help='配合 --inspect 输出指定运行的完整未截断回复正文')
@@ -5246,6 +7029,10 @@ def _main(args, parser, db, *, origin_turn_ctx_file: str = ''):
             options['handoff'] = args.handoff
         if args.allowed_paths or args.read_only or args.task_kind != 'implement':
             options.update(allowed_paths=args.allowed_paths or None, read_only=args.read_only, task_kind=args.task_kind)
+        if str(getattr(args, 'isolation_mode', '') or '').strip():
+            options['isolation_mode'] = str(args.isolation_mode).strip()
+        if str(getattr(args, 'conflict_policy', '') or '').strip():
+            options['conflict_policy'] = str(args.conflict_policy).strip()
         if getattr(args, 'step_timeout', None) is not None:
             options['step_timeout_sec'] = clamp_runtime_value('subagent_step_timeout', args.step_timeout)
         if getattr(args, 'verify_cmd', None):

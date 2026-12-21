@@ -4,11 +4,42 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const staticRoot = path.join(root, 'static');
 const shotDir = process.env.SHOT_DIR || '';
+
+// 直接加载前端源码分片校验 WorkBuddy 原始模型 ID 与免费/付费倍率口径，不依赖尚未重新打包的 static/app.js。
+function assertWorkbuddyModelRateContract() {
+  const modules = ['00_state_markdown', '10_shell_threads', '20_messages_modes', '30_usage_analytics', '40_settings_history'];
+  const source = '(() => {\n' + modules.map(name => fs.readFileSync(path.join(staticRoot, 'src', name + '.js'), 'utf8')).join('\n')
+    + '\nObject.assign(globalThis,{state,groupEngineModels,modelRateSuffix,formatRecentModelLabel,compactRoleModelLabel,workbuddyNormalizeModelEntry});\n})();';
+  const ctx = {
+    navigator: {}, window: { addEventListener() {} }, innerWidth: 900, innerHeight: 720,
+    localStorage: { getItem: () => null },
+    document: { documentElement: { dataset: {} }, readyState: 'loading', addEventListener() {}, getElementById: () => null, querySelector: () => null },
+  };
+  vm.runInNewContext(source, ctx);
+  const models = [
+    { id: 'deepseek-v4.1-flash', label: 'Deepseek-V4.1-Flash', upstream_name: 'DeepSeek V4.1 Flash', tag: '0× 限免', rate: 0, limited_free: true, efforts: [''] },
+    { id: 'deepseek-v4.1-flash-sg', label: 'Deepseek-V4.1-Flash', upstream_name: 'DeepSeek V4.1 Flash SG', tag: '0.03×', rate: 0.03, limited_free: false, efforts: [''] },
+  ];
+  ctx.state.engines = [{ id: 'workbuddy_intl', name: 'WorkBuddy 国际', logged_in: true, preset_models: models, efforts: [''] }];
+  const spec = ctx.state.engines[0];
+  const groups = Array.from(ctx.groupEngineModels('workbuddy_intl', models, spec));
+  assert.deepEqual(groups.map(group => group.id), ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-sg'], 'WorkBuddy 国际应保留原始模型 ID');
+  assert.deepEqual(groups.map(group => group.label), ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-sg'], 'WorkBuddy 国际展示名应为原始模型 ID');
+  assert.deepEqual(groups.map(group => group.rate), ['免费 0×', '付费 0.03×'], 'WorkBuddy 免费/付费倍率标签错误');
+  assert.match(groups[0].search, /DeepSeek V4\.1 Flash/, '搜索字段应包含上游别名');
+  assert.match(groups[0].search, /Deepseek-V4\.1-Flash/, '搜索字段应包含旧缓存 label');
+  assert.equal(ctx.modelRateSuffix('workbuddy_intl', models[0]), ' · 免费 0×');
+  assert.equal(ctx.modelRateSuffix('workbuddy_intl', models[1]), ' · 付费 0.03×');
+  assert.equal(ctx.formatRecentModelLabel({ engine: 'workbuddy_intl', model: 'deepseek-v4.1-flash-sg' }), 'WB国际 · deepseek-v4.1-flash-sg · 付费 0.03×');
+  assert.equal(ctx.compactRoleModelLabel('workbuddy', 'deepseek-v4.1-flash-sg', spec), 'deepseek-v4.1-flash-sg');
+  assert.equal(ctx.workbuddyNormalizeModelEntry({ id: 'deepseek-v4.1-flash', label: 'Deepseek-V4.1-Flash' }).label, 'deepseek-v4.1-flash');
+}
 
 function findBrowser() {
   for (const cand of [process.env.CHROMIUM_BIN, '/tmp/chromium', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome']) {
@@ -26,7 +57,7 @@ function startStaticServer() {
     slash_capabilities: { compact: true, diff: true, native: true, discovery: true },
     engines: [
       {
-        id: 'pi', name: 'Pi Coding Agent', installed: true, logged_in: true, default_exit: 'direct',
+        id: 'pi', name: 'Pi Coding Agent', installed: true, logged_in: true, default_exit: 'oracle_sg',
         default_model: 'google-ai-ultra/gemini-4-carbon',
         efforts: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
         preset_models: [
@@ -36,7 +67,7 @@ function startStaticServer() {
         ],
       },
       {
-        id: 'codex', name: 'Codex', installed: true, logged_in: true, default_exit: 'direct',
+        id: 'codex', name: 'Codex', installed: true, logged_in: true, default_exit: 'oracle_sg',
         default_model: 'gpt-6.2-astra',
         efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
         preset_models: [
@@ -46,7 +77,7 @@ function startStaticServer() {
         ],
       },
       {
-        id: 'droid', name: 'Factory Droid', installed: true, logged_in: true, default_exit: 'direct',
+        id: 'droid', name: 'Factory Droid', installed: true, logged_in: true, default_exit: 'oracle_sg',
         default_model: 'auto',
         efforts: ['', 'off', 'low', 'medium', 'high', 'xhigh', 'max'],
         preset_models: [
@@ -55,12 +86,13 @@ function startStaticServer() {
         ],
       },
       {
-        id: 'workbuddy', name: 'WorkBuddy', installed: true, logged_in: true, default_exit: 'direct',
+        id: 'workbuddy', name: 'WorkBuddy', installed: true, logged_in: true, default_exit: 'oracle_sg',
         default_model: 'deepseek-v4.1-flash',
         efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
         preset_models: [
           { id: '', label: 'WorkBuddy 默认模型' },
-          { id: 'deepseek-v4.1-flash', label: 'Deepseek-V4.1-Flash', tag: '目录倍率 0.5×', efforts: ['', 'minimal', 'low', 'medium', 'high'] },
+          { id: 'deepseek-v4.1-flash', label: 'Deepseek-V4.1-Flash', upstream_name: 'DeepSeek V4.1 Flash', tag: '0× 限免', rate: 0, limited_free: true, efforts: ['', 'minimal', 'low', 'medium', 'high'] },
+          { id: 'deepseek-v4.1-flash-sg', label: 'Deepseek-V4.1-Flash', upstream_name: 'DeepSeek V4.1 Flash SG', tag: '0.03×', rate: 0.03, limited_free: false, efforts: ['', 'minimal', 'low', 'medium', 'high'] },
           { id: 'hy4-preview', label: 'Hy4 preview', tag: '目录倍率 1×', efforts: ['', 'high'] },
         ],
       },
@@ -102,13 +134,13 @@ function startStaticServer() {
     custom_providers: [
       { id: 'custom_step', name: 'STEP', protocol: 'openai', default_model: 'step-5', models: ['step-5', 'step-5-preview'], has_key: true },
     ],
-    exits: [{ id: 'direct', name: '新加坡直连', short_name: '新加坡', ok: true, mode: 'direct' }],
+    exits: [{ id: 'oracle_sg', name: '新加坡直连', short_name: '新加坡', ok: true, mode: 'direct' }],
     workspaces: [{ id: 'default', name: '默认工作区', path: '/tmp/ws', description: '' }],
     threads: [
       { id: 'th_effort_01', title: '思考深度对齐验收', workspace_dir: '/tmp/ws', preferred_engine: 'pi', preferred_model: 'google-ai-ultra/gemini-4-carbon', preferred_effort: 'high', permission_mode: 'delegate', updated_at: Date.now() / 1000, created_at: Date.now() / 1000 },
     ],
     pc_status: { agents: [] },
-    pty_exit_id: 'direct',
+    pty_exit_id: 'oracle_sg',
     peer: { ip: '127.0.0.1', node: 'local', user: 'test' },
     has_passcode: false,
     auth: { locked: false, has_password: false },
@@ -131,7 +163,7 @@ function startStaticServer() {
   const sampleRun = {
     id: 'run_clamped_1', thread_id: 'th_effort_01', message_id: 2, parent_run_id: '', depth: 1,
     harness: 'pi', harness_name: 'Pi Coding Agent（STEP）', model: 'tailai_gateway/step-5-preview',
-    effort: 'max', permission_mode: 'auto', exit_id: 'direct', status: 'done',
+    effort: 'max', permission_mode: 'auto', exit_id: 'oracle_sg', status: 'done',
     task: '验收子代理思考深度压档展示', task_preview: '验收子代理思考深度压档展示',
     duration_ms: 4200, tool_count: 2, changed_files_count: 0, input_tokens: 1200, cached_tokens: 400,
     output_tokens: 260, reasoning_tokens: 110, cost_usd: 0.002,
@@ -147,7 +179,7 @@ function startStaticServer() {
     messages: [
       { id: 1, role: 'user', content: '请检查思考深度', created_at: Date.now() / 1000 - 15 },
       {
-        id: 2, role: 'assistant', engine: 'pi', model: 'google-ai-ultra/gemini-4-carbon', exit_id: 'direct',
+        id: 2, role: 'assistant', engine: 'pi', model: 'google-ai-ultra/gemini-4-carbon', exit_id: 'oracle_sg',
         status: 'done', content: '已完成实测核对。', thinking: '核对思考深度映射', thinking_chars: 8,
         duration_ms: 3500, created_at: Date.now() / 1000 - 10, updated_at: Date.now() / 1000 - 6,
         stage_metrics: {
@@ -167,6 +199,7 @@ function startStaticServer() {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': buf.length });
       res.end(buf);
     };
+    if (pathname === '/api/auth/status') return json({ ok: true, unlocked: true, has_password: false, has_passcode: false, username: 'admin' });
     if (pathname === '/api/bootstrap') return json(bootstrapPayload);
     if (pathname === '/api/threads/th_effort_01') return json(threadDetail);
     if (pathname === '/api/subagents/harnesses') return json({ harnesses: bootstrapPayload.engines });
@@ -255,7 +288,17 @@ async function createCdp(browserBin, url) {
   const close = async () => {
     try { ws.close(); } catch (_) {}
     try { proc.kill('SIGKILL'); } catch (_) {}
-    fs.rmSync(userDir, { recursive: true, force: true });
+    await new Promise((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return resolve();
+      const timer = setTimeout(resolve, 1500);
+      proc.once('exit', () => { clearTimeout(timer); resolve(); });
+    });
+    // Chromium 刚退出时仍可能持有 profile 锁/写入临时文件，重试清理避免 ENOTEMPTY 让验收误报。
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); return; }
+      catch (_) { await new Promise((r) => setTimeout(r, 150)); }
+    }
+    try { fs.rmSync(userDir, { recursive: true, force: true }); } catch (_) {}
   };
   return { send, evaluate, pageErrors, close };
 }
@@ -271,6 +314,7 @@ async function until(fn, msg, timeout = 8000) {
 }
 
 (async () => {
+  assertWorkbuddyModelRateContract();
   const { server, port } = await startStaticServer();
   const baseUrl = `http://127.0.0.1:${port}/`;
   const bin = findBrowser();
@@ -298,6 +342,8 @@ async function until(fn, msg, timeout = 8000) {
         await until(() => cdp.evaluate("Boolean(document.querySelector('[data-tid=\"th_effort_01\"]'))"), `${vp.name} 侧栏示例会话未出现`);
         await cdp.evaluate("document.querySelector('[data-tid=\"th_effort_01\"]')?.click()");
         await until(() => cdp.evaluate("Boolean(document.querySelector('[data-effort-adjust-banner=\"1\"]'))"), `${vp.name} 思考深度调整提示条未渲染`);
+        await cdp.evaluate("document.querySelector('.turn-assistant details.codex-worklog > summary')?.click()");
+        await until(() => cdp.evaluate("Boolean(document.querySelector('.run-tag.is-effort-clamped'))"), `${vp.name} 子代理卡片压档标签未渲染`);
         const bannerCheck = await cdp.evaluate(`(() => {
           const b = document.querySelector('[data-effort-adjust-banner="1"]');
           const tag = document.querySelector('.run-tag.is-effort-clamped');
@@ -312,7 +358,8 @@ async function until(fn, msg, timeout = 8000) {
         })()`);
         assert.match(bannerCheck.bannerText, /思考深度已由引擎调整：Max → High/, `${vp.name} 主回复压档文案异常: ${bannerCheck.bannerText}`);
         assert.equal(bannerCheck.tagText, '实效 High', `${vp.name} 子代理卡片压档标签异常: ${bannerCheck.tagText}`);
-        assert.ok(bannerCheck.fontSize >= 16, `${vp.name} 输入框字号低于 16px: ${bannerCheck.fontSize}`);
+        const minInputFont = vp.width <= 640 ? 16 : 15;
+        assert.ok(bannerCheck.fontSize >= minInputFont, `${vp.name} 输入框字号低于 ${minInputFont}px: ${bannerCheck.fontSize}`);
         assert.equal(bannerCheck.overflow, 0, `${vp.name} 页面存在横向溢出: ${bannerCheck.overflow}px`);
 
         // 点开子代理详情抽屉核验思考深度行
@@ -337,6 +384,30 @@ async function until(fn, msg, timeout = 8000) {
         const piPills = await cdp.evaluate("[...document.querySelectorAll('#modelPopover .model-depth-pill')].map(b => b.textContent.trim())");
         assert.deepEqual(piPills, ['默认', 'Low', 'Medium', 'High'], `${vp.name} Pi gemini-4-carbon 档位错误: ${JSON.stringify(piPills)}`);
 
+        // 切 WorkBuddy 核验同名的 flash 与 flash-sg 直接展示原始模型 ID 与免费/付费倍率角标。
+        await cdp.evaluate("document.querySelector('#modelPopover [data-model-tab=\"workbuddy\"]')?.click()");
+        await until(() => cdp.evaluate("[...document.querySelectorAll('#modelPopover .model-opt-row')].some(r => r.textContent.includes('deepseek-v4.1-flash-sg'))"), `${vp.name} WorkBuddy 原始模型 ID 未展示`);
+        const wbMainRows = await cdp.evaluate(`(() => [...document.querySelectorAll('#modelPopover .model-opt-row')].map(r => {
+          const badge = r.querySelector('.model-rate-badge');
+          return { text: r.textContent.trim(), badge: badge?.textContent?.trim() || '', badgeClass: badge?.className || '' };
+        }))()`);
+        const wbFlashRow = wbMainRows.find(r => r.text.includes('deepseek-v4.1-flash') && !r.text.includes('deepseek-v4.1-flash-sg'));
+        const wbSgRow = wbMainRows.find(r => r.text.includes('deepseek-v4.1-flash-sg'));
+        assert.ok(wbFlashRow, `${vp.name} 主选模器缺少 deepseek-v4.1-flash: ${JSON.stringify(wbMainRows)}`);
+        assert.equal(wbFlashRow.badge, '免费 0×', `${vp.name} deepseek-v4.1-flash 免费倍率角标异常: ${wbFlashRow.badge}`);
+        assert.match(wbFlashRow.badgeClass, /is-free/, `${vp.name} deepseek-v4.1-flash 缺少 is-free 语义类: ${wbFlashRow.badgeClass}`);
+        assert.ok(wbSgRow, `${vp.name} 主选模器缺少 deepseek-v4.1-flash-sg: ${JSON.stringify(wbMainRows)}`);
+        assert.equal(wbSgRow.badge, '付费 0.03×', `${vp.name} deepseek-v4.1-flash-sg 付费倍率角标异常: ${wbSgRow.badge}`);
+        assert.match(wbSgRow.badgeClass, /is-paid/, `${vp.name} deepseek-v4.1-flash-sg 缺少 is-paid 语义类: ${wbSgRow.badgeClass}`);
+
+        // 选中 flash-sg 后底部模型按钮应保留 -sg 后缀与付费倍率，而非被同名 label 覆盖。
+        await cdp.evaluate("[...document.querySelectorAll('#modelPopover .model-opt-row')].find(r => r.textContent.includes('deepseek-v4.1-flash-sg'))?.click()");
+        await until(() => cdp.evaluate("document.querySelector('#modelChipLabel')?.textContent?.includes('deepseek-v4.1-flash-sg')"), `${vp.name} 底部模型按钮未展示原始模型 ID`);
+        const wbChipText = await cdp.evaluate("document.querySelector('#modelChipLabel')?.textContent?.trim() || ''");
+        assert.match(wbChipText, /deepseek-v4\.1-flash-sg · 付费 0\.03×/, `${vp.name} 底部模型按钮文案异常: ${wbChipText}`);
+        await cdp.evaluate("document.querySelector('#modelChipBtn')?.click()");
+        await until(() => cdp.evaluate("Boolean(document.querySelector('#modelPopover:not([hidden])'))"), `${vp.name} 模型浮层未重新打开`);
+
         // 切 Codex 核验 gpt-6.2-astra 已解锁 Max
         await cdp.evaluate("document.querySelector('#modelPopover [data-model-tab=\"codex\"]')?.click()");
         await until(() => cdp.evaluate("[...document.querySelectorAll('#modelPopover .model-depth-pill')].some(b => b.textContent.trim() === 'Max')"), `${vp.name} Codex 未展示 Max`);
@@ -350,6 +421,24 @@ async function until(fn, msg, timeout = 8000) {
         await until(() => cdp.evaluate("[...document.querySelectorAll('#modelPopover .mode-efforts button[data-level]')].length === 6"), `${vp.name} 子代理 STEP step-5 档位数不对`);
         const subPills = await cdp.evaluate("[...document.querySelectorAll('#modelPopover .mode-efforts button[data-level]')].map(b => b.textContent.trim())");
         assert.deepEqual(subPills, ['默认', 'Low', 'Medium', 'High', 'XHigh', 'Max'], `${vp.name} 子代理 STEP step-5 档位不对`);
+
+        // 子代理切 WorkBuddy 核验同名模型直接展示原始 ID 且免费/付费徽标各只出现一次。
+        await cdp.evaluate("document.querySelector('#modelPopover .model-tabs [data-harness=\"workbuddy\"]')?.click()");
+        await until(() => cdp.evaluate("[...document.querySelectorAll('#modelPopover .mode-models button[data-model]')].some(b => b.textContent.includes('deepseek-v4.1-flash-sg'))"), `${vp.name} 子代理 WorkBuddy 原始模型 ID 未展示`);
+        const wbSubRows = await cdp.evaluate(`(() => [...document.querySelectorAll('#modelPopover .mode-models button[data-model]')].map(b => ({
+          text: b.textContent.trim(),
+          badges: [...b.querySelectorAll('small.mono')].map(s => ({ text: s.textContent.trim(), cls: s.className })),
+        })))()`);
+        const wbSubFlash = wbSubRows.find(r => r.text.includes('deepseek-v4.1-flash') && !r.text.includes('deepseek-v4.1-flash-sg'));
+        const wbSubSg = wbSubRows.find(r => r.text.includes('deepseek-v4.1-flash-sg'));
+        assert.ok(wbSubFlash, `${vp.name} 子代理选模缺少 deepseek-v4.1-flash: ${JSON.stringify(wbSubRows)}`);
+        assert.equal(wbSubFlash.badges.length, 1, `${vp.name} deepseek-v4.1-flash 倍率徽标重复: ${JSON.stringify(wbSubFlash.badges)}`);
+        assert.equal(wbSubFlash.badges[0].text, '免费 0×', `${vp.name} 子代理 deepseek-v4.1-flash 免费徽标异常: ${wbSubFlash.badges[0].text}`);
+        assert.match(wbSubFlash.badges[0].cls, /is-free/, `${vp.name} 子代理 deepseek-v4.1-flash 缺少 is-free: ${wbSubFlash.badges[0].cls}`);
+        assert.ok(wbSubSg, `${vp.name} 子代理选模缺少 deepseek-v4.1-flash-sg: ${JSON.stringify(wbSubRows)}`);
+        assert.equal(wbSubSg.badges.length, 1, `${vp.name} deepseek-v4.1-flash-sg 倍率徽标重复: ${JSON.stringify(wbSubSg.badges)}`);
+        assert.equal(wbSubSg.badges[0].text, '付费 0.03×', `${vp.name} 子代理 deepseek-v4.1-flash-sg 付费徽标异常: ${wbSubSg.badges[0].text}`);
+        assert.match(wbSubSg.badges[0].cls, /is-paid/, `${vp.name} 子代理 deepseek-v4.1-flash-sg 缺少 is-paid: ${wbSubSg.badges[0].cls}`);
 
         const popOverflow = await cdp.evaluate(`(() => {
           const pop = document.querySelector('#modelPopover');

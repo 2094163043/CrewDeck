@@ -6,7 +6,7 @@
 //   PATCH/DELETE /api/threads/{tid}/relays/{rid}           编辑 / 取消等待中的接力
 //   POST         /api/threads/{tid}/relays/{rid}/trigger-now  立即强制触发
 //   GET/POST     /api/threads/{tid}/reminder               单会话提醒（push_when_done 等）
-//   GET/POST     /api/reminders/settings                   全局提醒阈值（长任务默认 30 分钟，催办默认 10 分钟）
+//   GET/POST     /api/reminders/settings                   全局提醒阈值（长任务默认 30 分钟；待回答出现即催办）
 // 视觉规范：全部颜色/阴影来自 static/app.css 双主题变量；动效仅用 transform/opacity 纯 GPU 合成。
 function initWaitRelay() {
   if (typeof window === 'undefined' || typeof document === 'undefined') return null;
@@ -18,7 +18,6 @@ function initWaitRelay() {
   const RELAY_MODAL_ID = 'wr-relay-modal';
   const REMINDER_MODAL_ID = 'wr-reminder-modal';
   const DEFAULT_THRESHOLD_MIN = 30; // 长任务提醒阈值默认值，与后端 push_hub 默认一致。
-  const DEFAULT_TIMEOUT_MIN = 10;   // 待回答催办超时默认值，0 表示关闭。
   // 等待横条折叠态的 sessionStorage 键前缀，按 relayId 区分。
   const COLLAPSE_KEY_PREFIX = 'tailai_wr_banner_collapsed_';
   // 停靠宿主识别：横条固定停靠在输入框正上方（紧贴 #queueTray）。
@@ -344,6 +343,22 @@ function initWaitRelay() {
 .wr-pill-btn{display:inline-flex;align-items:center;justify-content:center;min-height:40px;min-width:56px;padding:7px 12px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12px;font-weight:600;cursor:pointer;transition:transform .12s ease}
 .wr-pill-btn:active:not(:disabled){transform:scale(.96)}
 .wr-pill-btn.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+/* ===== 提醒设置弹窗：紧凑分区、同行阈值控件与低调提示条 ===== */
+.wr-remind-section{min-width:0;max-width:100%;margin:0 0 12px;padding:12px;border:0;border-radius:12px;background:var(--surface-soft)}
+.wr-remind-section .wr-field-label{margin:0 0 9px}
+.wr-remind-section .wr-field-hint{margin:8px 0 0}
+.wr-threshold-control-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;min-width:0;max-width:100%}
+.wr-threshold-control-row .wr-pill-group{margin:0;gap:6px;flex:0 1 auto}
+.wr-threshold-control-row .wr-pill-btn{min-width:0;min-height:36px;padding:5px 10px;font-size:11.5px;line-height:1.2}
+.wr-threshold-control-row .wr-pill-group+.wr-num-unit-wrap{margin-left:auto}
+.wr-num-unit-wrap{position:relative;display:inline-flex;align-items:center;flex:0 0 auto;min-width:0;max-width:100%}
+.wr-num-unit-wrap .wr-num{width:112px;min-height:36px;padding:6px 38px 6px 10px;border-radius:10px;background:var(--surface);text-align:right;font-variant-numeric:tabular-nums}
+.wr-num-unit-wrap .wr-num-thread-threshold{width:200px;max-width:100%;text-align:left;padding-left:11px}
+.wr-num-unit{position:absolute;right:10px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--ink-3);font-size:11px;font-weight:600;line-height:1;white-space:nowrap}
+.wr-threshold-control-row .wr-quick-btn{margin-left:auto;min-height:36px}
+.wr-remind-note-bar{display:flex;align-items:flex-start;gap:8px;min-width:0;max-width:100%;margin:0 0 12px;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink-2);font-size:11.5px;line-height:1.5;overflow-wrap:anywhere}
+.wr-remind-dot{flex:none;width:6px;height:6px;margin-top:5px;border-radius:50%;background:var(--accent)}
+.wr-remind-note-text{min-width:0;flex:1 1 auto}
 .wr-modal-error{margin:0 0 12px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--err) 28%,var(--line));border-radius:9px;background:color-mix(in srgb,var(--err) 8%,var(--surface));color:var(--err);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .wr-modal-error[hidden]{display:none!important}
 .wr-modal-foot{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:9px;flex:none;padding:12px 16px;border-top:1px solid var(--line)}
@@ -406,21 +421,23 @@ function initWaitRelay() {
   .wr-modal-body{padding:10px 14px}
   .wr-modal-foot{padding:10px 14px;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
   .wr-modal-foot .wr-btn{flex:1 1 auto;min-width:0}
-  .wr-filter,.wr-prompt,.wr-num{font-size:13px}
+  .wr-filter,.wr-prompt,.wr-num,.wr-modal .wr-num-unit-wrap .wr-num{font-size:16px}
   .wr-field-head{gap:6px}
   .wr-quick-btn{min-height:36px;max-width:62%;padding-left:8px;padding-right:8px}
+  .wr-threshold-control-row .wr-pill-btn,.wr-num-unit-wrap .wr-num,.wr-threshold-control-row .wr-quick-btn{min-height:40px}
+  .wr-num-unit-wrap .wr-num-thread-threshold{width:220px}
   .wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:42px}
   .wr-wait-actions .wr-btn{flex:1 1 auto;min-width:0}
   .wr-wait-title{font-size:12px}
   .wr-cand-name{max-width:60%}
 }
-@media (pointer:coarse){.wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:44px}.wr-quick-btn{min-height:40px}}
+@media (pointer:coarse){.wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:44px}.wr-quick-btn{min-height:40px}.wr-threshold-control-row .wr-pill-btn,.wr-num-unit-wrap .wr-num,.wr-threshold-control-row .wr-quick-btn{min-height:44px}}
 /* 减少动态效果：关闭全部过渡与动画，状态变化仍以文字与颜色明确表达。 */
 @media (prefers-reduced-motion:reduce){
   .wr-wait-banner,.wr-wait-body,.wr-wait-dot,.wr-modal-mask,.wr-modal,.wr-btn,.wr-seg-btn,.wr-quick-btn,.wr-cand,.wr-cand-check span,.wr-switch,.wr-switch::after,.wr-pill-btn,.wr-wait-toggle,.wr-modal-close,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-arrow,.wr-model-panel{transition:none!important;animation:none!important}
 }
 /* 框内字号智能分端自适应：桌面 13px、非苹果触屏 13.5px、苹果触屏文本输入 16px 防放大。 */
-@media (pointer:coarse){:root:not(.is-apple-touch) :is(.wr-filter,.wr-prompt,.wr-num){font-size:13.5px !important}}
+@media (pointer:coarse){:root:not(.is-apple-touch) :is(.wr-filter,.wr-prompt,.wr-num){font-size:16px !important}}
 :root.is-apple-touch :is(.wr-filter,.wr-prompt,.wr-num){font-size:16px !important}
 `;
     const host = document.head || document.documentElement;
@@ -2303,15 +2320,16 @@ function initWaitRelay() {
     return num;
   }
 
-  // ===== 5. 全局提醒阈值设置：长任务默认 30 分钟（快捷胶囊 15/30/60 + 精细输入），催办默认 10 分钟 =====
-  async function openReminderSettingsModal(hooks) {
+  // ===== 5. 提醒设置：全局长任务阈值 30 分钟 + 可选单会话覆盖；待回答出现即催办 =====
+  async function openReminderSettingsModal(hooks, threadIdArg) {
     const hk = hooks && typeof hooks === 'object' ? hooks : {};
     ensureStyles();
     closeModalById(REMINDER_MODAL_ID);
+    const threadId = String(threadIdArg || hk.threadId || '').trim();
 
-    // 读取当前全局设置；读取失败也按默认值打开，保存时再如实报错。
+    // 读取当前全局设置与单会话覆盖；读取失败也按默认值打开，保存时再如实报错。
     let threshold = DEFAULT_THRESHOLD_MIN;
-    let timeout = DEFAULT_TIMEOUT_MIN;
+    let threadThreshold = 0;
     let loadHint = '';
     try {
       const data = await apiCall('/api/reminders/settings', { method: 'GET' });
@@ -2319,13 +2337,18 @@ function initWaitRelay() {
         if (data.long_task_threshold_min != null) {
           threshold = clampInt(data.long_task_threshold_min, 5, 240, DEFAULT_THRESHOLD_MIN);
         }
-        if (data.question_timeout_min != null) {
-          timeout = clampInt(data.question_timeout_min, 0, 120, DEFAULT_TIMEOUT_MIN);
-        }
       }
     } catch (error) {
       const reason = error && error.message ? String(error.message) : '';
       loadHint = reason ? '读取当前设置失败：' + reason + '，已按默认值展示。' : '';
+    }
+    if (threadId) {
+      try {
+        const threadData = await apiCall('/api/threads/' + encodeURIComponent(threadId) + '/reminder', { method: 'GET' });
+        if (threadData && threadData.reminder && threadData.reminder.long_task_threshold_min != null) {
+          threadThreshold = clampInt(threadData.reminder.long_task_threshold_min, 0, 240, 0);
+        }
+      } catch (_) { /* 单会话读取失败时保持跟随全局，不阻断全局设置 */ }
     }
 
     const mask = makeElement('div', 'wr-mask wr-modal-mask');
@@ -2338,8 +2361,10 @@ function initWaitRelay() {
 
     const head = makeElement('div', 'wr-modal-head');
     const headText = makeElement('div', 'wr-modal-head-text');
-    headText.appendChild(makeElement('h2', 'wr-modal-title', '提醒设置'));
-    headText.appendChild(makeElement('p', 'wr-modal-sub', '长任务与待回答催办的全局默认阈值，对所有会话生效。'));
+    headText.appendChild(makeElement('h2', 'wr-modal-title', threadId ? '本会话提醒设置' : '提醒设置'));
+    headText.appendChild(makeElement('p', 'wr-modal-sub', threadId
+      ? '全局默认阈值对所有会话生效；下方可为本会话单独覆盖。'
+      : '长任务运行中与完工提醒阈值，对所有会话生效；待回答提问出现后立即催办。'));
     head.appendChild(headText);
     const closeBtn = makeElement('button', 'wr-modal-close');
     closeBtn.type = 'button';
@@ -2365,9 +2390,10 @@ function initWaitRelay() {
       errorBox.hidden = !text;
     }
 
-    // —— 长任务阈值：快捷胶囊 15/30/60 + 精细数字输入 ——
-    const fieldThreshold = makeElement('div', 'wr-field');
-    fieldThreshold.appendChild(makeElement('span', 'wr-field-label', '长任务阈值（分钟）'));
+    // —— 长任务阈值：紧凑分区，左侧快捷胶囊 15/30/60 + 右侧带单位后缀数字输入 ——
+    const fieldThreshold = makeElement('div', 'wr-remind-section');
+    fieldThreshold.appendChild(makeElement('span', 'wr-field-label', '长任务阈值'));
+    const controlRow = makeElement('div', 'wr-threshold-control-row');
     const pillGroup = makeElement('div', 'wr-pill-group');
     pillGroup.setAttribute('role', 'group');
     pillGroup.setAttribute('aria-label', '长任务阈值快捷选项');
@@ -2378,6 +2404,9 @@ function initWaitRelay() {
     thresholdInput.setAttribute('min', '5');
     thresholdInput.setAttribute('max', '240');
     thresholdInput.setAttribute('aria-label', '长任务阈值（分钟）');
+    const thresholdWrap = makeElement('div', 'wr-num-unit-wrap');
+    thresholdWrap.appendChild(thresholdInput);
+    thresholdWrap.appendChild(makeElement('span', 'wr-num-unit', '分钟'));
     function syncPills() {
       const value = String(thresholdInput.value || '').trim();
       Array.from(pillGroup.children || []).forEach((btn) => {
@@ -2392,33 +2421,84 @@ function initWaitRelay() {
       pill.textContent = minutes + ' 分钟';
       pill.addEventListener('click', () => {
         thresholdInput.value = String(minutes);
+        threshold = minutes;
         syncPills();
+        syncThreadPlaceholder();
         showError('');
       });
       pillGroup.appendChild(pill);
     });
-    thresholdInput.addEventListener('input', () => { syncPills(); showError(''); });
-    fieldThreshold.appendChild(pillGroup);
-    fieldThreshold.appendChild(thresholdInput);
+    thresholdInput.addEventListener('input', () => {
+      syncPills();
+      syncThreadPlaceholder();
+      showError('');
+    });
+    controlRow.appendChild(pillGroup);
+    controlRow.appendChild(thresholdWrap);
+    fieldThreshold.appendChild(controlRow);
     fieldThreshold.appendChild(makeElement('p', 'wr-field-hint',
       '任务运行超过该时长且完成时推送提醒，5–240 分钟（默认 30 分钟）。'));
     body.appendChild(fieldThreshold);
     syncPills();
 
-    // —— 待回答催办超时：0 表示关闭 ——
-    const fieldTimeout = makeElement('div', 'wr-field');
-    fieldTimeout.appendChild(makeElement('span', 'wr-field-label', '待回答超时催办（分钟）'));
-    const timeoutInput = makeElement('input', 'wr-num wr-num-timeout');
-    timeoutInput.type = 'number';
-    timeoutInput.inputMode = 'numeric';
-    timeoutInput.value = String(timeout);
-    timeoutInput.setAttribute('min', '0');
-    timeoutInput.setAttribute('max', '120');
-    timeoutInput.setAttribute('aria-label', '待回答超时催办（分钟）');
-    fieldTimeout.appendChild(timeoutInput);
-    fieldTimeout.appendChild(makeElement('p', 'wr-field-hint',
-      '会话提问超过该时长未回答时催办一次，0–120 分钟；0 表示关闭（默认 10 分钟）。'));
-    body.appendChild(fieldTimeout);
+    // —— 待回答提问：出现即催办，收拢为一条低调提示条 ——
+    const answerNote = makeElement('div', 'wr-remind-note-bar');
+    const answerDot = makeElement('span', 'wr-remind-dot');
+    answerDot.setAttribute('aria-hidden', 'true');
+    answerNote.appendChild(answerDot);
+    answerNote.appendChild(makeElement('span', 'wr-remind-note-text',
+      '待回答提问出现后立即催办；可在「设置 → 通知」统一管理全部开关与全局阈值。'));
+    body.appendChild(answerNote);
+
+    // —— 单会话覆盖：0 或留空表示跟随全局默认阈值，可一键恢复跟随全局 ——
+    let threadThresholdInput = null;
+    let threadResetBtn = null;
+    function syncThreadPlaceholder() {
+      if (!threadThresholdInput) return;
+      const next = parseMinutes(thresholdInput.value, 5, 240);
+      if (Number.isFinite(next)) threshold = next;
+      const text = '跟随全局（' + threshold + ' 分钟）';
+      threadThresholdInput.setAttribute('placeholder', text);
+      threadThresholdInput.placeholder = text;
+    }
+    if (threadId) {
+      const fieldThread = makeElement('div', 'wr-remind-section');
+      fieldThread.appendChild(makeElement('span', 'wr-field-label', '本会话长任务阈值'));
+      const threadRow = makeElement('div', 'wr-threshold-control-row');
+      threadThresholdInput = makeElement('input', 'wr-num wr-num-thread-threshold');
+      threadThresholdInput.type = 'number';
+      threadThresholdInput.inputMode = 'numeric';
+      threadThresholdInput.value = threadThreshold > 0 ? String(threadThreshold) : '';
+      threadThresholdInput.setAttribute('min', '0');
+      threadThresholdInput.setAttribute('max', '240');
+      const followText = '跟随全局（' + threshold + ' 分钟）';
+      threadThresholdInput.setAttribute('placeholder', followText);
+      threadThresholdInput.placeholder = followText;
+      threadThresholdInput.setAttribute('aria-label', '本会话长任务阈值（分钟）');
+      const threadWrap = makeElement('div', 'wr-num-unit-wrap');
+      threadWrap.appendChild(threadThresholdInput);
+      threadWrap.appendChild(makeElement('span', 'wr-num-unit', '分钟'));
+      threadResetBtn = makeElement('button', 'wr-quick-btn');
+      threadResetBtn.type = 'button';
+      threadResetBtn.textContent = '恢复跟随全局';
+      threadResetBtn.disabled = !String(threadThresholdInput.value || '').trim();
+      threadResetBtn.addEventListener('click', () => {
+        threadThresholdInput.value = '';
+        syncThreadPlaceholder();
+        threadResetBtn.disabled = true;
+        showError('');
+      });
+      threadThresholdInput.addEventListener('input', () => {
+        threadResetBtn.disabled = !String(threadThresholdInput.value || '').trim();
+        showError('');
+      });
+      threadRow.appendChild(threadWrap);
+      threadRow.appendChild(threadResetBtn);
+      fieldThread.appendChild(threadRow);
+      fieldThread.appendChild(makeElement('p', 'wr-field-hint',
+        '仅对当前会话生效，5–240 分钟；留空或填 0 表示跟随全局默认。'));
+      body.appendChild(fieldThread);
+    }
 
     const foot = makeElement('div', 'wr-modal-foot');
     const cancelBtn = makeElement('button', 'wr-btn');
@@ -2456,10 +2536,20 @@ function initWaitRelay() {
         showError('长任务阈值需为 5–240 的整数分钟');
         return;
       }
-      const nextTimeout = parseMinutes(timeoutInput.value, 0, 120);
-      if (!Number.isFinite(nextTimeout)) {
-        showError('催办超时需为 0–120 的整数分钟，0 表示关闭');
-        return;
+      let nextThreadThreshold = 0;
+      if (threadThresholdInput) {
+        const raw = String(threadThresholdInput.value == null ? '' : threadThresholdInput.value).trim();
+        if (raw) {
+          nextThreadThreshold = parseMinutes(raw, 0, 240);
+          if (!Number.isFinite(nextThreadThreshold)) {
+            showError('本会话阈值需为 0–240 的整数分钟，留空或 0 表示跟随全局');
+            return;
+          }
+          if (nextThreadThreshold > 0 && nextThreadThreshold < 5) {
+            showError('本会话阈值需为 5–240 的整数分钟，或填 0 跟随全局');
+            return;
+          }
+        }
       }
       busy = true;
       submitBtn.disabled = true;
@@ -2469,14 +2559,27 @@ function initWaitRelay() {
       try {
         const data = await apiCall('/api/reminders/settings', {
           method: 'POST',
-          body: JSON.stringify({ long_task_threshold_min: nextThreshold, question_timeout_min: nextTimeout }),
+          body: JSON.stringify({ long_task_threshold_min: nextThreshold }),
         });
+        if (threadId && threadThresholdInput) {
+          await apiCall('/api/threads/' + encodeURIComponent(threadId) + '/reminder', {
+            method: 'POST',
+            body: JSON.stringify({ long_task_threshold_min: nextThreadThreshold }),
+          });
+        }
         close();
+        try {
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('tailai:reminder-settings-updated', {
+              detail: data && typeof data === 'object' ? data : { long_task_threshold_min: nextThreshold },
+            }));
+          }
+        } catch (_) { /* 沙箱或宿主缺少 CustomEvent/dispatchEvent 时静默降级 */ }
         toast('提醒设置已保存', 'ok', hk);
         if (typeof hk.onSaved === 'function') {
           try { hk.onSaved(data && typeof data === 'object' ? data : {}); } catch (_) { /* 回调异常不影响保存结果 */ }
         }
-        if (typeof hk.onRefresh === 'function') { try { hk.onRefresh('reminder_settings'); } catch (_) {} }
+        if (typeof hk.onRefresh === 'function') { try { hk.onRefresh('reminder_settings', threadId); } catch (_) {} }
       } catch (error) {
         busy = false;
         submitBtn.disabled = false;

@@ -196,7 +196,7 @@ async function run() {
     state.selectedEngine = 'codex';
     state.selectedModel = 'gpt-6.2-astra';
     state.selectedEffort = 'high';
-    state.workspaceDir = '/opt/crewdeck/workspaces/default';
+    state.workspaceDir = '/data/apps/tail-ai-hub/workspaces/default';
     state.pcHosts = [{ host_id: 'pc1', online: true, mode: 'B', ws_connected: true }];
     const pcSess = { id: 'pc:pc1:codex:run1', engine: 'codex', workspace_dir: 'C:/repo', running: true, active_turn_id: 'r1' };
     state.pcSessions = [pcSess];

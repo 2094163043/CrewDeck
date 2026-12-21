@@ -13,15 +13,15 @@ const ctx = {window:{}, localStorage:{getItem:()=>null}, document:{documentEleme
 vm.runInNewContext(source.replace(start, 'Object.assign(globalThis,{state,authContent,modelBill});'), ctx);
 ctx.state.engines = [
   {id:'codex', auth_detail:' None '}, {id:'agy', login_hint:'not logged in'},
-  {id:'kimi', auth_detail:'自定义渠道 · example · example · 备用 · example'}
+  {id:'kimi', auth_detail:'自定义渠道 · NPU365 · NPU365 · 备用 · NPU365'}
 ];
 const subtexts = [...ctx.authContent().matchAll(/class="opt-sub">([^<]*)</g)].map(match => match[1]);
-assert.deepEqual(subtexts, ['未登录','未登录','自定义渠道 · example · 备用 · example']);
-ctx.state.customProviders = [{id:'custom_fb4a4a20',name:'example'}, {id:'custom_openai_official',name:'OpenAI 官方'}];
+assert.deepEqual(subtexts, ['未登录','未登录','自定义渠道 · NPU365 · 备用 · NPU365']);
+ctx.state.customProviders = [{id:'custom_fb4a4a20',name:'NPU365'}, {id:'custom_openai_official',name:'OpenAI 官方'}];
 const bill = ctx.modelBill([...ctx.state.customProviders, {id:'custom_removed'}].map(({id}) => ({
   engine:id, model:'示例模型', pricing:{}, cost_usd:1, cost_known:true
 })));
-for (const name of ['example','OpenAI 官方','旧 API 渠道']) assert.ok(bill.includes('<strong>示例模型</strong><small>' + name + '</small>'));
+for (const name of ['NPU365','OpenAI 官方','旧 API 渠道']) assert.ok(bill.includes('<strong>示例模型</strong><small>' + name + '</small>'));
 assert.doesNotMatch(bill, /custom_/);
 assert.match(html, /app\.css\?v=[0-9a-f]{8,}"/);
 assert.match(html, /app\.js\?v=[0-9a-f]{8,}"/);

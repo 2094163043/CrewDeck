@@ -115,7 +115,7 @@ with db._connect() as con:
     for name, _, created, updated in seeds:
         con.execute('UPDATE threads SET created_at=?, updated_at=? WHERE id=?', (now-created, now-updated, threads[name]))
     con.execute('UPDATE threads SET parent_thread_id=? WHERE id=?', (threads['done'], threads['child']))
-bridge.upsert_synced_sessions('test-host', '测试本机', '100.64.0.2', [{  // privacy-audit: ignore
+bridge.upsert_synced_sessions('test-host', '测试本机', '100.64.1.2', [{  // privacy-audit: ignore
     'engine':'codex','native_session_id':'test-one','title':'测试本机会话','workspace_dir':'C:/fixture',
     'messages':[{'role':'user','content':'测试'},{'role':'assistant','content':'完成'}],
 }])

@@ -44,7 +44,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(harness, 'snap_mod', None)
     monkeypatch.setattr(harness, 'keepalive_mod', None)
     monkeypatch.setattr(harness, '_stop_group', AsyncMock())
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'oracle_sg')
     monkeypatch.setattr(harness.cli, 'get_runner_user_env', lambda: ({'HOME': str(home)}, None))
     monkeypatch.setattr(harness.wb, 'turn_credits', lambda *args, **kwargs: None)
     af._MEM_EXHAUSTED.clear()
@@ -53,7 +53,7 @@ def hub(tmp_path, monkeypatch):
         monkeypatch.setattr(harness, 'DB_PATH', db.db_path)
         provider = cp.upsert_custom_provider(
             db, 'STEP', 'https://example.test/v1', 'test-only-secret', 'openai',
-            'direct', ['step-5'], 'step-5', provider_id=PROVIDER_ID,
+            'oracle_sg', ['step-5'], 'step-5', provider_id=PROVIDER_ID,
         )
         created = ea.change(db, 'workbuddy', name='WorkBuddy STEP')
         wb_account = [item['id'] for item in created['items'] if item['name'] == 'WorkBuddy STEP'][0]

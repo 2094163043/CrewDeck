@@ -54,7 +54,6 @@ WARM_CACHE_TTL_BY_ENGINE: dict[str, float] = {
     "openai": 3600.0,
     "pi": 3600.0,
     "droid": 3600.0,
-    "muse": 3600.0,
     "deepseek": 3600.0,
 }
 # 未知引擎回退长窗口默认 TTL

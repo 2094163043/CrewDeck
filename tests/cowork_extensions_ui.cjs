@@ -59,9 +59,9 @@ async function* scenario() {
     { id: 'filesystem', name: '文件系统 MCP', transport: 'stdio', command: 'npx', args: ['-y', 'server-filesystem', '/tmp'], target_cli: 'Claude', enabled: true, env: { ROOT: '/tmp' }, targets: ['claude', 'gemini'] }
   ];
   const detectedMcp = {
-    claude: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], description: 'Colab MCP', source_path: '/home/mock/.claude.json' }]  // privacy-audit: ignore,
-    codex: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], source_path: '/home/mock/.codex/config.toml' }]  // privacy-audit: ignore,
-    gemini: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], source_path: '/home/mock/.gemini/settings.json' }]  // privacy-audit: ignore,
+    claude: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], description: 'Colab MCP', source_path: '/home/mock/.claude.json' }],  // privacy-audit: ignore
+    codex: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], source_path: '/home/mock/.codex/config.toml' }],  // privacy-audit: ignore
+    gemini: [{ id: 'google-colab', name: 'Google Colab', transport: 'stdio', command: 'uvx', args: ['google-colab-mcp'], source_path: '/home/mock/.gemini/settings.json' }],  // privacy-audit: ignore
     droid: [{ id: 'droid-extra', name: 'Droid 扩展', transport: 'http', url: 'https://example.test/mcp', targets: ['droid'] }]
   };
   const fileData = {
@@ -147,10 +147,29 @@ async function* scenario() {
       { label: '每天午夜', expr: '0 0 * * *' }, { label: '每周日晚上8点', expr: '0 20 * * 0' },
       { label: '每月1号', expr: '0 9 1 * *' }, { label: '工作日早上8点', expr: '0 8 * * 1-5' }
     ] });
-    if (url === '/api/cron/parse-natural') return json({ expr: '0 9 * * 1' });
-    if (url === '/api/cron/preview') return json({ description: '每周一 09:00 执行', next_times: [
-      '2026-12-14 09:00', '2026-12-21 09:00', '2026-12-28 09:00', '2027-01-04 09:00', '2027-01-11 09:00'
-    ] });
+    if (url === '/api/cron/parse-natural') return json({
+      ok: true, schedule_kind: 'cron', schedule_expr: '0 9 * * 1', human_desc: '每周一 09:00 执行',
+      next_runs: [{ local_text: '2026-12-28 09:00' }]
+    });
+    if (url === '/api/cron/preview') {
+      // 对齐后端真实契约：按 schedule_kind 校验对应表达式字段
+      const kind = body?.schedule_kind;
+      const exprField = { cron: 'cron_expr', daily: 'daily_time', interval: 'interval_minutes', once: 'run_at' }[kind];
+      if (!kind || !exprField || body?.[exprField] === undefined || body?.[exprField] === '') {
+        return Response.json({ detail: '调度参数无效' }, { status: 400 });
+      }
+      return json({
+        ok: true, schedule_kind: kind, schedule_expr: String(body?.[exprField] || ''),
+        human_desc: '每周一 09:00 执行',
+        next_runs: [{ local_text: '2026-12-28 09:00' }, { local_text: '2027-01-04 09:00' }]
+      });
+    }
+    if (url === '/api/dots' && method === 'POST') {
+      if (!body?.title || !body?.goal_prompt || !body?.schedule_kind || !body?.schedule_expr) {
+        return Response.json({ detail: '任务字段不完整' }, { status: 400 });
+      }
+      return json({ ok: true, task: { id: 'dot_cron_1', title: body.title } });
+    }
     return json({});
   };
 
@@ -411,8 +430,25 @@ async function* scenario() {
     cronInputs[0].dispatchEvent(new Event('input', { bubbles: true }));
     await tapSel('button.soft-btn:not(.chip)', width + ' Cron 智能解析', sheetBody());
     await until(() => calls.some(c => c.url === '/api/cron/parse-natural' && c.body?.text === '每周一上午9点'), width + ' Cron 自然语言解析未执行');
-    await until(() => sheetBody().querySelectorAll('.next-list li').length === 5, width + ' Cron 未来 5 次预览未展示');
+    await until(() => calls.some(c => c.url === '/api/cron/preview' && c.body?.schedule_kind === 'cron' && c.body?.cron_expr === '0 9 * * 1'), width + ' Cron 试算请求未携带真实契约字段');
+    await until(() => sheetBody().querySelectorAll('.next-list li').length === 2, width + ' Cron 未来触发时间预览未展示');
     check(cronInputs[1].value === '0 9 * * 1', width + ' Cron 解析表达式未回填');
+
+    // 创建定时任务：请求体对齐 /api/dots 真实契约，重复点击不重复插入管理按钮。
+    cronInputs[2].value = '汇总今日工作进展';
+    cronInputs[2].dispatchEvent(new Event('input', { bubbles: true }));
+    const dotsBefore = calls.filter(c => c.url === '/api/dots' && c.method === 'POST').length;
+    const createCronBtn = all(sheetBody(), 'button').find(b => b.textContent === '创建定时任务');
+    check(createCronBtn, width + ' 找不到创建定时任务按钮');
+    await tap(createCronBtn, width + ' Cron 创建定时任务');
+    await until(() => calls.filter(c => c.url === '/api/dots' && c.method === 'POST').length > dotsBefore, width + ' Cron 创建请求未执行');
+    const dotPayload = calls.filter(c => c.url === '/api/dots' && c.method === 'POST').at(-1).body;
+    check(dotPayload.title && dotPayload.title.length <= 80 && dotPayload.goal_prompt === '汇总今日工作进展' && dotPayload.schedule_kind === 'cron' && dotPayload.schedule_expr === '0 9 * * 1', width + ' Cron 创建请求字段不完整');
+    check(dotPayload.engine === 'claude' && dotPayload.account_id === 'default' && dotPayload.enabled === true && dotPayload.workspace_dir === '/tmp/cowork-ui', width + ' Cron 创建未默认跟随引擎账号与工作区');
+    await until(() => all(sheetBody(), '.cron-inline-row button').some(b => b.textContent === '管理全部定时任务'), width + ' Cron 创建后未插入管理全部定时任务按钮');
+    await tap(createCronBtn, width + ' Cron 再次创建定时任务');
+    await until(() => calls.filter(c => c.url === '/api/dots' && c.method === 'POST').length > dotsBefore + 1, width + ' Cron 再次创建请求未执行');
+    check(all(sheetBody(), '.cron-inline-row button').filter(b => b.textContent === '管理全部定时任务').length === 1, width + ' Cron 重复点击插入了多个管理按钮');
     overflow(sheet(), width + ' Cron 弹窗');
     await tapSel('#sheetCloseBtn', width + ' 关闭 Cron');
 
@@ -447,7 +483,7 @@ async function runBrowser(origin) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'cowork-ext-'));
   const bin = process.env.CHROMIUM_BIN || [
     '/usr/bin/chromium', '/usr/bin/chromium-browser', '/tmp/chromium',
-    '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
+    '/data/apps/tail-ai-hub/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
   ].find(fs.existsSync) || 'chromium';
   const browser = spawn(bin, [
     '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking',

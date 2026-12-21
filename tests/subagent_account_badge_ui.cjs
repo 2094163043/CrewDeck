@@ -74,7 +74,7 @@ const runs = [
   },
   {
     // 网关渠道名由后端以全角括号拼接，卡片不再重复展示账户胶囊。
-    id: 'sa_codex_gw', depth: 1, status: 'done', harness: 'codex', harness_name: 'Codex（example）',
+    id: 'sa_codex_gw', depth: 1, status: 'done', harness: 'codex', harness_name: 'Codex（NPU365）',
     model: 'codex-model', permission_mode: 'auto', task: '核对带网关括号名的 Codex 卡片',
     account_id: 'default', stage_metrics: {account_id: 'default'},
     duration_ms: 4400, tool_count: 3, child_count: 0,
@@ -117,7 +117,7 @@ const bootstrap = {
   exits: [], context_windows: {},
   engine_accounts: engineAccounts,
   gateway_bindings: {
-    codex: {default: {name: 'example', provider_name: 'example', provider_id: 'provider-example'}},
+    codex: {default: {name: 'NPU365', provider_name: 'NPU365', provider_id: 'provider-npu365'}},  // privacy-audit: ignore
   },
 };
 const viewports = [
@@ -579,10 +579,10 @@ async function verify(browser, origin, fixture) {
         await evaluate(`(${auditLayout})(true)`);
         await closeDrawer();
 
-        // 全角括号网关名只保留在引擎行，抽屉账户行展示渠道 example。
+        // 全角括号网关名只保留在引擎行，抽屉账户行展示渠道 NPU365。
         const gatewayDrawer = await openDrawer('sa_codex_gw');
-        assert.equal(gatewayDrawer.engine, 'Codex（example）');
-        assert.equal(gatewayDrawer.account, 'example');
+        assert.equal(gatewayDrawer.engine, 'Codex（NPU365）');
+        assert.equal(gatewayDrawer.account, 'NPU365');
         await evaluate(`(${auditLayout})(true)`);
         await closeDrawer();
 

@@ -398,7 +398,7 @@
   function ptyDefaultExitId() {
     if (state.ptyExitId) return state.ptyExitId;
     if (typeof defaultDirectExitId === 'function') return defaultDirectExitId();
-    return 'direct';
+    return 'oracle_sg';
   }
 
   function ptyFormatEngineTitle(engine, account) {
@@ -1304,6 +1304,7 @@
 
   async function refreshAfterPtyClose(loginEngine, accountEngine) {
     if (typeof apiFetch !== 'function') return;
+    const isExternal = String(loginEngine || '').startsWith('ext:') || String(accountEngine || '').startsWith('ext:');
     const res = await apiFetch('/api/engines/refresh', { method: 'POST', silent: true }).catch(() => null);
     if (typeof syncDefaultAccountMeta === 'function') syncDefaultAccountMeta(res?.default_account_meta);
     if (res && res.engines) {
@@ -1313,10 +1314,13 @@
       if (res.custom_providers) state.customProviders = res.custom_providers;
       if (res.glm_config) state.glmConfig = res.glm_config;
       if (res.kimi_config) state.kimiConfig = res.kimi_config;
-      if (res.muse_config) state.museConfig = res.muse_config;
       if (typeof replaceEngines === 'function') replaceEngines(res.engines);
       if (typeof syncControlsUI === 'function') syncControlsUI();
       if (accountEngine && typeof refreshAuthAccounts === 'function') refreshAuthAccounts(accountEngine);
+    }
+    // 外部 CLI 登录态存放在发现摘要中，终端退出后重新拉取 bootstrap 同步 logged_in/auth_detail 与账号分组。
+    if (isExternal && typeof loadBootstrap === 'function') {
+      try { await loadBootstrap(); } catch (_) {}
     }
     // 身份 reconcile 后只让快照失效，再以最新摘要覆盖；同号重登的真实 429 不由前端预删。
     if (typeof invalidateUsageSnapshot === 'function') invalidateUsageSnapshot({ refresh: false });
@@ -1325,6 +1329,8 @@
     else if (!loginEngine && typeof refreshUsageView === 'function') await refreshUsageView(true, false, true);
     // 摘要与单账号配额是两份缓存，再用权威账号配额校正已移除的旧冷却。
     if (loginEngine && typeof loadEngineAccountQuotas === 'function') await loadEngineAccountQuotas(loginEngine, true, false);
+    if (accountEngine && typeof refreshAuthAccounts === 'function') refreshAuthAccounts(accountEngine);
+    if (loginEngine && loginEngine !== accountEngine && typeof refreshAuthAccounts === 'function') refreshAuthAccounts(loginEngine);
   }
 
   async function closePtySession(sid) {
@@ -1493,6 +1499,14 @@
       return;
     }
     const spec = getEngineSpec(eid);
+    // 外部 CLI 优先使用后端下发的 login_cmd，缺失时回退到 `<cli> login`。
+    if (String(eid).startsWith('ext:')) {
+      const ownSpec = spec && (spec.id === eid || spec.engine_id === eid) ? spec : {};
+      const cliId = String(eid).replace(/^ext:/, '');
+      const loginCmd = String(ownSpec.login_cmd || '').trim() || (cliId + ' login');
+      openPtyDrawer(loginCmd, ownSpec.default_exit || defaultDirectExitId(), '', eid, account);
+      return;
+    }
     openPtyDrawer(spec.login_cmd || eid, spec.default_exit || defaultDirectExitId(), '', eid, account);
   }
 
@@ -1601,7 +1615,7 @@
       Object.assign(state.customDraft, {
         id: officialId,
         base_url: openAIBase,
-        default_exit: found?.default_exit || 'proxy_a',
+        default_exit: found?.default_exit || 'vmrack_us',
         remote_quota: officialQuota ? JSON.parse(JSON.stringify(officialQuota)) : null
       });
       return;
@@ -1704,19 +1718,30 @@
   async function loadBootstrap() {
     const data = await fetchBootstrapData();
     if (typeof applyRuntimeProfile === 'function') applyRuntimeProfile(data?.runtime);
+    // 外部 CLI 摘要完整保留登录态、授权说明、登录命令与启用状态，供设置页与登录终端共用。
+    const normalizeExternalCli = row => ({
+      ...row,
+      logged_in: row.logged_in === true,
+      auth_detail: typeof row.auth_detail === 'string' ? row.auth_detail : '',
+      login_cmd: typeof row.login_cmd === 'string' ? row.login_cmd : '',
+      enabled: row.enabled !== false,
+    });
     const discoveredEngines = Array.isArray(data.discovered_engines)
-      ? data.discovered_engines.filter(row => row && typeof row === 'object' && !Array.isArray(row))
+      ? data.discovered_engines.filter(row => row && typeof row === 'object' && !Array.isArray(row)).map(normalizeExternalCli)
       : [];
     // 新后端返回全部已安装外部 CLI；旧后端仅返回已启用引擎时，用 ext:* 摘要兼容。
     const installedDiscoveredClis = Array.isArray(data.installed_discovered_clis)
-      ? data.installed_discovered_clis.filter(row => row && typeof row === 'object' && !Array.isArray(row))
+      ? data.installed_discovered_clis.filter(row => row && typeof row === 'object' && !Array.isArray(row)).map(normalizeExternalCli)
       : discoveredEngines.filter(row => String(row.engine_id || '').startsWith('ext:')).map(row => ({
           id: row.id || String(row.engine_id).slice(4),
           engine_id: row.engine_id,
           name: row.name || row.id || row.engine_id,
           vendor: row.vendor || '',
           installed: true,
-          enabled: true,
+          enabled: row.enabled !== false,
+          logged_in: row.logged_in === true,
+          auth_detail: row.auth_detail || '',
+          login_cmd: row.login_cmd || '',
           version: row.version || row.registry_version || '',
           protocol: row.protocol || '',
         }));
@@ -1762,10 +1787,9 @@
     state.workbenchCustomization = bootstrapObject(data.workbench_customization) ? data.workbench_customization : {};
     // 自定义登录项依赖配置；首屏之后空闲重建登录菜单，首次打开终端前仍会按需同步补齐。
     deferAfterFirstFrame(() => renderPtyLoginMenu());
-    // 同步常驻主动任务 (Dots) 开关、汇总统计与 Muse 授权配置
+    // 同步常驻主动任务 (Dots) 开关与汇总统计
     if (data.dots_enabled !== undefined) state.dotsEnabled = Boolean(data.dots_enabled);
     if (data.dots_summary) state.dotsSummary = data.dots_summary;
-    if (data.muse_config) state.museConfig = data.muse_config;
     state.exits = data.exits || [];
     state.workspaces = data.workspaces || [];
     state.threads = data.threads || [];
@@ -1961,25 +1985,47 @@
         const bottomOffset = Math.max(0, Math.round((h || 0) - (vTop + vh)));
         const room = Math.max(220, Math.round(vh * 0.86));
         pop.setAttribute('data-responsive-placement', '');
+        pop.removeAttribute('data-placement-dir');
         pop.style.setProperty('--model-top', 'auto');
         pop.style.setProperty('--model-bottom', `${bottomOffset}px`);
         pop.style.setProperty('--model-room', `${room}px`);
         if (typeof syncModelPopoverScroll === 'function') syncModelPopoverScroll();
         return;
       }
-      const below = rect.bottom + 8, above = Math.min(bounds.bottom, rect.top - 8);
-      // 空白页仅当下方空间真正充足（>=320px 或不小于上方可用高度）时才放下方，否则回退上方。
-      const spaceBelow = bounds.bottom - below, spaceAbove = above - bounds.top;
-      const useBelow = stage.classList.contains('is-empty') && (spaceBelow >= 320 || spaceBelow >= spaceAbove);
-      const useAbove = !useBelow && phone && spaceAbove >= 160;
-      pop.toggleAttribute('data-responsive-placement', useBelow || useAbove);
-      if (useBelow || useAbove) {
-        // 充分利用顶栏与输入岛之间的可用高度，不再按 0.62 视口比例硬截断导致手机端模型列表被挤扁。
-        const available = Math.max(0, useBelow ? spaceBelow : spaceAbove);
-        pop.style.setProperty('--model-top', useBelow ? `${below}px` : 'auto');
-        pop.style.setProperty('--model-bottom', useAbove ? `${innerHeight - above}px` : 'auto');
-        pop.style.setProperty('--model-room', `${available}px`);
+      const combo = $('modelModeCombo') || $('modelChipBtn');
+      const mobileTop = $('mobileTopModelBtn');
+      const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects?.().length));
+      const mobileTopAnchor = Boolean(mobileTop && visible(mobileTop) && (!visible(combo) || modelMenu?.openedBy === 'mobileTop' || modelMenu?.openedBy === 'mobileTopModelBtn'));
+      // 顶栏入口在桌面/宽屏下始终按按钮锚定，不参与空白首屏输入岛下方定位。
+      if (mobileTopAnchor) {
+        if (typeof clearModelPopoverPlacementState === 'function') clearModelPopoverPlacementState(pop);
+        else {
+          pop.removeAttribute('data-responsive-placement');
+          pop.removeAttribute('data-placement-dir');
+          ['--model-top', '--model-bottom', '--model-room'].forEach(prop => pop.style.removeProperty?.(prop));
+        }
+        const topRect = mobileTop.getBoundingClientRect();
+        if (typeof placeComposerPopover === 'function') placeComposerPopover(pop, topRect, topRect);
+        if (typeof syncModelPopoverScroll === 'function') syncModelPopoverScroll();
+        return;
       }
+      const empty = stage.classList.contains('is-empty');
+      const below = rect.bottom + 8;
+      const spaceBelow = bounds.bottom - below;
+      // 空白首屏与 positionModelMenu 共用同一口径：下方可用高度 >=220px 即贴在输入岛正下方展开。
+      if (empty && spaceBelow >= 220 && typeof placeModelPopoverBelowIsland === 'function') {
+        placeModelPopoverBelowIsland(pop, combo, island, spaceBelow, bounds);
+        if (typeof syncModelPopoverScroll === 'function') syncModelPopoverScroll();
+        return;
+      }
+      // 非空白对话页（或空白页下方空间不足）清理空白首屏属性与变量，沿用 placeComposerPopover 紧贴锚点展开。
+      if (typeof clearModelPopoverPlacementState === 'function') clearModelPopoverPlacementState(pop);
+      else {
+        pop.removeAttribute('data-responsive-placement');
+        pop.removeAttribute('data-placement-dir');
+        ['--model-top', '--model-bottom', '--model-room'].forEach(prop => pop.style.removeProperty?.(prop));
+      }
+      if (combo && typeof placeComposerPopover === 'function') placeComposerPopover(pop, combo.getBoundingClientRect(), rect);
       if (typeof syncModelPopoverScroll === 'function') syncModelPopoverScroll();
     };
     new MutationObserver(place).observe(pop, {attributes: true, attributeFilter: ['hidden']});
@@ -2726,3 +2772,231 @@
       }
     });
   }
+
+  // ===== 全站统一移动端浮层返回栈 =====
+  // 将主弹层、侧边对话、子代理抽屉、问题快跳以及既有 5 个子浮层纳入同一后进先出栈，
+  // 系统返回手势每次只弹出栈顶一层；压栈只写 history.state，绝不改动当前 URL。
+  const TailAIOverlayHistory = (() => {
+    const stack = [];
+    let seq = 0;
+    let suppressPopCount = 0;
+    let handlingPop = false;
+    let testEnvironment = null;
+    const boundWindows = new WeakSet();
+
+    function envWindow() {
+      if (testEnvironment && testEnvironment.window) return testEnvironment.window;
+      return typeof window !== 'undefined' ? window : null;
+    }
+    function envHistory() {
+      if (testEnvironment && testEnvironment.history) return testEnvironment.history;
+      const win = envWindow();
+      if (win && win.history) return win.history;
+      return typeof history !== 'undefined' ? history : null;
+    }
+    function envLocation() {
+      if (testEnvironment && testEnvironment.location) return testEnvironment.location;
+      const win = envWindow();
+      if (win && win.location) return win.location;
+      return typeof location !== 'undefined' ? location : null;
+    }
+    // 仅在窄屏/触控等移动端环境接管历史记录，桌面端不污染浏览器返回栈。
+    function shouldTrackHistory() {
+      if (testEnvironment) {
+        if (typeof testEnvironment.shouldUseHistory === 'function') {
+          try { return Boolean(testEnvironment.shouldUseHistory()); } catch (_) {}
+        }
+        if (typeof testEnvironment.isMobile === 'boolean') return testEnvironment.isMobile;
+        if (typeof testEnvironment.mobile === 'boolean') return testEnvironment.mobile;
+        if (typeof testEnvironment.narrow === 'boolean') return testEnvironment.narrow;
+      }
+      try {
+        const win = envWindow();
+        if (!win) return false;
+        if (typeof win.matchMedia === 'function') {
+          if (win.matchMedia('(pointer: coarse)').matches) return true;
+          if (win.matchMedia('(hover: none)').matches) return true;
+          if (win.matchMedia('(max-width: 860px)').matches) return true;
+        }
+        if (typeof win.innerWidth === 'number' && win.innerWidth > 0 && win.innerWidth <= 860) return true;
+        if (typeof navigator !== 'undefined' && Number(navigator.maxTouchPoints || 0) > 0) return true;
+      } catch (_) {}
+      return false;
+    }
+    function canUseHistory() {
+      const hist = envHistory();
+      const loc = envLocation();
+      return Boolean(hist && typeof hist.pushState === 'function' && loc);
+    }
+    function canSafelyGoBack() {
+      const hist = envHistory();
+      if (!hist || typeof hist.go !== 'function') return false;
+      try {
+        const current = hist.state;
+        return Boolean(current && typeof current === 'object' && current.__tailaiOverlay);
+      } catch (_) {
+        return false;
+      }
+    }
+    function handlePopState() {
+      if (suppressPopCount > 0) {
+        suppressPopCount--;
+        return null;
+      }
+      if (handlingPop || !stack.length) return null;
+      const top = stack.pop();
+      handlingPop = true;
+      try {
+        if (typeof top.onClose === 'function') top.onClose({ fromPopstate: true });
+      } finally {
+        handlingPop = false;
+      }
+      return top.key;
+    }
+    function bindWindow(win) {
+      if (!win || typeof win.addEventListener !== 'function') return;
+      if (boundWindows.has(win)) return;
+      boundWindows.add(win);
+      win.addEventListener('popstate', handlePopState);
+    }
+    function ensureListener() {
+      bindWindow(envWindow());
+    }
+    function pushLayer(key, onClose, opts = {}) {
+      const id = String(key || '').trim();
+      if (!id) return false;
+      const handler = typeof onClose === 'function' ? onClose : null;
+      ensureListener();
+      const existing = stack.find(item => item.key === id);
+      if (existing) {
+        existing.onClose = handler;
+        return false;
+      }
+      const entry = { key: id, onClose: handler, hasHistory: false, depth: stack.length + 1, legacy: Boolean(opts && opts.legacy) };
+      stack.push(entry);
+      if (shouldTrackHistory() && canUseHistory()) {
+        try {
+          const hist = envHistory();
+          const loc = envLocation();
+          hist.pushState({ __tailaiOverlay: id, depth: stack.length, __tailaiSeq: ++seq }, '', loc.href);
+          entry.hasHistory = true;
+        } catch (_) {}
+      }
+      return true;
+    }
+    function removeLayer(key, opts = {}) {
+      const id = String(key || '').trim();
+      if (!id) return false;
+      const index = stack.findIndex(item => item.key === id);
+      if (index < 0) return false;
+      if (opts.onlyIfTop && index !== stack.length - 1) return false;
+      const removed = stack.splice(index);
+      // 被一并移除的上层新浮层主动收起，避免只清栈而遗留 DOM；当前层由调用方自行关闭。
+      // 既有 5 子浮层回调可能带“返回/重开抽屉”语义，跳过以免在移除主层时误重开。
+      for (let i = removed.length - 1; i >= 1; i--) {
+        if (removed[i].legacy) continue;
+        try { removed[i].onClose?.({ fromPopstate: true, fromStackCleanup: true }); } catch (_) {}
+      }
+      const historyCount = removed.filter(item => item.hasHistory).length;
+      if (!opts.fromPopstate && !handlingPop && historyCount > 0 && canUseHistory()) {
+        // history.go(-N) 跨多级回退只触发一次 popstate，抑制计数按一次遍历记，避免残留吞掉后续系统返回。
+        if (canSafelyGoBack()) {
+          suppressPopCount += 1;
+          try { envHistory().go(-historyCount); } catch (_) { suppressPopCount = Math.max(0, suppressPopCount - 1); }
+        }
+      }
+      return true;
+    }
+    function replaceLayer(oldKey, newKey, onClose) {
+      const fromId = String(oldKey || '').trim();
+      const toId = String(newKey || '').trim();
+      if (!fromId || !toId) return false;
+      const entry = stack.find(item => item.key === fromId);
+      if (!entry) return false;
+      entry.key = toId;
+      entry.onClose = typeof onClose === 'function' ? onClose : null;
+      if (entry.hasHistory && canUseHistory()) {
+        try {
+          envHistory().replaceState({ __tailaiOverlay: toId, depth: entry.depth, __tailaiSeq: ++seq }, '', envLocation().href);
+        } catch (_) {}
+      }
+      return true;
+    }
+    function stackIds() { return stack.map(item => item.key); }
+    function isHandlingPop() { return handlingPop; }
+    function setEnvironmentForTests(env) {
+      testEnvironment = env && typeof env === 'object' ? env : null;
+      if (testEnvironment) ensureListener();
+      return api;
+    }
+    function resetForTests() {
+      stack.length = 0;
+      seq = 0;
+      suppressPopCount = 0;
+      handlingPop = false;
+      testEnvironment = null;
+      return api;
+    }
+    const api = Object.freeze({
+      pushLayer,
+      removeLayer,
+      replaceLayer,
+      handlePopState,
+      shouldTrackHistory,
+      stackIds,
+      isHandlingPop,
+      setEnvironmentForTests,
+      resetForTests,
+      ensureListener,
+    });
+    return api;
+  })();
+  if (typeof globalThis !== 'undefined') globalThis.TailAIOverlayHistory = TailAIOverlayHistory;
+  if (typeof window !== 'undefined') window.TailAIOverlayHistory = TailAIOverlayHistory;
+
+  // 将既有的 CrewDeckOverlayNav（5 个子浮层）桥接到统一栈，保留其对外 API 与调用方语义。
+  function bridgeLegacyOverlayNav() {
+    const win = typeof window !== 'undefined' ? window : null;
+    const legacy = win?.CrewDeckOverlayNav || (typeof globalThis !== 'undefined' ? globalThis.CrewDeckOverlayNav : null);
+    if (!legacy || legacy.__tailaiUnifiedBridge) return;
+    legacy.push = function (id, closeFromPop) {
+      return TailAIOverlayHistory.pushLayer(id, typeof closeFromPop === 'function' ? () => closeFromPop() : null, { legacy: true });
+    };
+    legacy.remove = function (id) { return TailAIOverlayHistory.removeLayer(id); };
+    legacy.removeTopIf = function (id) { return TailAIOverlayHistory.removeLayer(id, { onlyIfTop: true }); };
+    legacy.isHandlingPop = function () { return TailAIOverlayHistory.isHandlingPop(); };
+    legacy.stackIds = function () { return TailAIOverlayHistory.stackIds(); };
+    legacy.__tailaiUnifiedBridge = true;
+  }
+
+  // 主弹层 #sheetOverlay 的通用打开/关闭路径接入统一栈；带 overlayId 的 5 子浮层保持各自栈键。
+  function installUnifiedSheetHistory() {
+    if (typeof openSheet !== 'function' || typeof closeSheet !== 'function') return;
+    if (openSheet.__tailaiOverlayHistoryWrapped) return;
+    const originalOpenSheet = openSheet;
+    const originalCloseSheet = closeSheet;
+    const wrappedOpen = function (title, html, wide = false, opts = null) {
+      const result = originalOpenSheet.apply(this, arguments);
+      const overlayId = opts && typeof opts === 'object' ? String(opts.overlayId || '').trim() : '';
+      if (!overlayId) {
+        TailAIOverlayHistory.pushLayer('sheet-overlay', () => {
+          if (typeof closeSheet === 'function') closeSheet({ fromPop: true, fromPopstate: true });
+        });
+      }
+      return result;
+    };
+    wrappedOpen.__tailaiOverlayHistoryWrapped = true;
+    openSheet = wrappedOpen;
+    const wrappedClose = function (opts = null) {
+      const result = originalCloseSheet.apply(this, arguments);
+      const skipRemove = Boolean(opts && (opts.fromPopstate || opts.fromPop || opts.fromStackCleanup || opts.keepOverlayStack));
+      if (!skipRemove) TailAIOverlayHistory.removeLayer('sheet-overlay');
+      return result;
+    };
+    wrappedClose.__tailaiOverlayHistoryWrapped = true;
+    closeSheet = wrappedClose;
+  }
+
+  TailAIOverlayHistory.ensureListener();
+  bridgeLegacyOverlayNav();
+  installUnifiedSheetHistory();

@@ -11,7 +11,7 @@ const {spawn} = require('node:child_process');
 const {setTimeout: pause} = require('node:timers/promises');
 const staticDir = path.resolve(__dirname, '../static');
 const chromium = process.env.CHROMIUM_BIN || '/tmp/chromium';
-const workspace = '/opt/crewdeck/workspaces/default';
+const workspace = '/data/apps/tail-ai-hub/workspaces/default';
 const types = {'.html':'text/html; charset=utf-8','.js':'application/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.json':'application/json'};
 const base = {workspace_dir:workspace,pinned:0,compacting:false,queued_count:0,preferred_engine:'agy',preferred_model:'test-model',permission_mode:'auto'};
 const threads = [

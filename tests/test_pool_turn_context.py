@@ -192,7 +192,7 @@ def test_grandchild_environment(tmp_path, monkeypatch):
     monkeypatch.setenv(TURN_CTX_FILE_ENV, str(ctx.path))
     monkeypatch.setenv('TAILAI_SUBAGENT_DEPTH', '2')
     monkeypatch.setenv('TAILAI_DEFAULT_SUBAGENT_MODEL', 'stale')
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *_: 'oracle_sg')
     spawn = asyncio.create_subprocess_exec
     captured = []
 

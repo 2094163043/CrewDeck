@@ -60,18 +60,32 @@ def _all_entries(db):
 def test_identity_change_clears_all_buckets_and_workbuddy_aliases(env, monkeypatch):
     db, _home = env
     account = _add(db, 'workbuddy_intl')
-    # WorkBuddy 两套历史别名下各有两个桶，换号后必须一次清空。
-    for engine in ('workbuddy', 'workbuddy_intl'):
-        _mark(db, engine, account, model='model-a')
-        _mark(db, engine, account, model='model-b')
-        _mark(db, engine, account, model='', kind='rate_limit')
+    # WorkBuddy 两套历史别名下各有 3 个桶（model-a / model-b / all），换号后必须一次清空。
+    # 先建立身份基线，再直接注入历史双别名记录，避免写入路径主动合并同桶别名键影响清理计数场景。
     monkeypatch.setattr(ea, 'account_identity', _identity_a)
-    af.reconcile_account_cooldowns(db, active_only=True)  # 建立基线，不误清
-    assert len(_all_entries(db)) == 2
+    af.reconcile_account_cooldowns(db, engine='workbuddy_intl', account_id=account,
+                                   active_only=False)
+    now = time.time()
+    seeded = {}
+    for engine in ('workbuddy', 'workbuddy_intl'):
+        for bucket, model in (('model-a', 'model-a'), ('model-b', 'model-b'), ('all', '')):
+            seeded[f'{engine}:{account}:{bucket}'] = {
+                'engine': engine,
+                'account_id': account,
+                'model': model,
+                'bucket': bucket,
+                'scope': 'account' if bucket == 'all' else 'model',
+                'until': now + 3600,
+                'marked_at': now,
+                'reason': 'HTTP 429',
+                'kind': 'exhausted',
+            }
+    db.set_setting(af.EXHAUSTED_SETTING_KEY, seeded)
+    assert len(_all_entries(db)) == 6
     monkeypatch.setattr(ea, 'account_identity', _identity_b)
     result = af.reconcile_account_cooldowns(db, engine='workbuddy_intl', account_id=account,
                                             active_only=True)
-    assert result['cleared'] == 2
+    assert result['cleared'] == 6
     assert result['affected_accounts'] == [f'workbuddy:{account}']
     assert _all_entries(db) == {}
     # 新基线已更新；同号刷新不会再次触发清理。
@@ -178,7 +192,7 @@ def test_gateway_unbind_and_rebind_clear_old_cooldowns(env):
     db, _home = env
     provider = cp.upsert_custom_provider(
         db, 'Lifecycle', 'https://example.invalid/v1', 'fake-lifecycle-key',
-        'openai', 'direct', ['step-5'], 'step-5')
+        'openai', 'oracle_sg', ['step-5'], 'step-5')
     account = gb.bind_cli(db, dict(engine='pi', provider_id=provider['id'], name='Lifecycle'))
     _mark(db, 'pi', account)
     gb.unbind_cli(db, 'pi', account)

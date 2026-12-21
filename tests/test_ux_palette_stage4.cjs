@@ -184,11 +184,11 @@ const windowListeners = {};
 let ptyCalls = 0;
 const state = {
   threads: [
-    { id: 't1', title: '修复登录 Bug 的会话', workspace_dir: '/opt/crewdeck' },
+    { id: 't1', title: '修复登录 Bug 的会话', workspace_dir: '/data/apps/crewdeck-hub' },
     { id: 't2', title: '部署脚本', workspace_dir: '/data/ops/deploy' },
   ],
   workspaces: [
-    { name: 'CrewDeck Hub', path: '/opt/crewdeck' },
+    { name: 'CrewDeck Hub', path: '/data/apps/crewdeck-hub' },
     { name: 'Paper Lab', path: '/data/labs/paper' },
   ],
   engines: [
@@ -207,7 +207,7 @@ const state = {
   },
   selectedEngine: 'codex',
   selectedModel: 'gpt-5',
-  workspaceDir: '/opt/crewdeck',
+  workspaceDir: '/data/apps/crewdeck-hub',
   uiPrefs: { theme_preset: 'default', engine_models: {} },
 };
 const window = {
@@ -258,7 +258,7 @@ assert.strictEqual(fuzzyScore('不存在的关键字zzz', 'CrewDeck Hub'), 0, '�
 assert(fuzzyScore('登录', '修复登录 Bug') > 0, '中文子串应命中');
 assert(fuzzyScore('修复 登录', '修复登录 Bug') > 0, '多词分词应全部命中');
 assert(fuzzyScore('cdh', 'CrewDeck Hub') > 0, '英文首字母缩写应命中');
-assert(fuzzyScore('static/src', '/opt/crewdeck/static/src/84.js') > 0, '路径应命中');
+assert(fuzzyScore('static/src', '/data/apps/crewdeck-hub/static/src/84.js') > 0, '路径应命中');
 assert(fuzzyScore('终端', '打开终端（PTY 终端抽屉）') > fuzzyScore('终端', '打 开 终 端'), '直接命中应排在子序列命中之前');
 
 // 各类动作模糊命中

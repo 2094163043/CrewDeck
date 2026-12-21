@@ -16,7 +16,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const root = path.resolve(__dirname, '..');
 const staticRoot = fs.realpathSync(path.join(root, 'static'));
 const workspace = path.join(root, 'workspaces/default');
-const shotDir = '/opt/crewdeck/home/.engine-accounts/agy/c2696b3085554f1db894e08956e654fc/.gemini/antigravity-cli/brain/def2736c-32ee-40d7-80ab-73d3548f52a4/scratch';  // privacy-audit: ignore
+const shotDir = '/data/apps/crewdeck-hub/home/.engine-accounts/agy/c2696b3085554f1db894e08956e654fc/.gemini/antigravity-cli/brain/def2736c-32ee-40d7-80ab-73d3548f52a4/scratch';  // privacy-audit: ignore
 
 const mime = {
   '.html': 'text/html; charset=utf-8',
@@ -341,7 +341,7 @@ async function runBrowser() {
   });
   const origin = `http://127.0.0.1:${server.address().port}`;
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'slash-after-lock-ui-'));
-  const chromiumBin = process.env.CHROMIUM_BIN || (fs.existsSync('/opt/crewdeck/bin/chromium') ? '/opt/crewdeck/bin/chromium' : '/tmp/chromium');
+  const chromiumBin = process.env.CHROMIUM_BIN || (fs.existsSync('/data/apps/crewdeck-hub/bin/chromium') ? '/data/apps/crewdeck-hub/bin/chromium' : '/tmp/chromium');
   const browser = spawn(
     chromiumBin,
     [

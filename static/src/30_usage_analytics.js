@@ -38,6 +38,20 @@
     return candidates.find(item => item && typeof item === 'object' && Number(item.days) === Number(state.usageDays))
       || direct || {};
   }
+  // 统计视图窗口天数真源：与当前展示统计快照一致，无有效统计时才回退按钮所选天数。
+  function usageAnalyticsWindowDays(an, fallback = state.usageDays) {
+    const actual = Number(an?.days);
+    if ([7, 30].includes(actual)) return actual;
+    const selected = Number(fallback);
+    return [7, 30].includes(selected) ? selected : 7;
+  }
+  // 天数切换在途或按钮所选窗口与当前渲染快照尚未对齐时，重绘仍须保持切换忙态。
+  function usageDaysSwitchBusy(an = currentUsageAnalytics()) {
+    const selected = Number(state.usageDays);
+    if (![7, 30].includes(selected)) return false;
+    if (usageDaysSwitch && usageDaysSwitch.days === selected && !usageDaysSwitch.settled) return true;
+    return [7, 30].includes(Number(an?.days)) && Number(an?.days) !== selected;
+  }
   // 所有统计写回统一归一化两个别名字段，并把该窗口归档供下一次 0ms 切换。
   function withUsageAnalytics(cache, analytics, days = state.usageDays) {
     if (!cache || !analytics || typeof analytics !== 'object' || Number(analytics.days) !== Number(days)) return null;
@@ -88,6 +102,17 @@
   });
   function syncMotionSliders() {
     window.TailMotion?.syncSliders?.(true);
+  }
+  // 与 88_motion_craft 滑块宿主选择器保持一致，用于判断局部更新是否新增或销毁了宿主。
+  const usageSliderHostSelector = '.side-scope-tabs,.sheet-tabs,.seg-group,.seg-tabs,.setting-seg,.pc-eng-chips,.ext-hub-tabs,.mcp-subtabs,.mode-scope-bar,.mode-segments,.model-tabs,.model-depth-pills,.mode-efforts,.mode-timeout-group,.effort-pills,.budget-presets,.budget-since-modes,.ctx-preset-seg,.mcb-cols,.mcb-tabs,.ptabs,.client-artifact-pills,.cli-diag-filters,.inbox-filters,.cli-account-choices,[role="tablist"],.settings-nav-list';
+  function captureUsageSliderHosts(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    try { return [...root.querySelectorAll(usageSliderHostSelector)]; } catch (_) { return []; }
+  }
+  function usageSliderHostsChanged(before, root) {
+    const after = captureUsageSliderHosts(root);
+    if (!Array.isArray(before) || after.length !== before.length) return true;
+    return before.some((host, index) => after[index] !== host);
   }
   function dayParts(day) {
     const input=positive(day.input_tokens), hits=positive(day.cached_tokens), output=positive(day.output_tokens);
@@ -141,7 +166,7 @@
     return -1;
   }
   function buildAccountTrendContext(data, engine, accountId, days = state.usageDays, series = null, rangeUsage = null) {
-    const targetDays = Number(days) === 30 ? 30 : 7;
+    const targetDays = usageAnalyticsWindowDays(currentUsageAnalytics(data), days);
     const rawSeries = Array.isArray(series) ? series : getAccountDailySeries(data, engine, accountId, targetDays);
     const rawRange = rangeUsage && typeof rangeUsage === 'object' ? rangeUsage : getAccountRangeUsage(data, engine, accountId, targetDays);
     const todayKey = getTodayDateKeyCn();
@@ -203,7 +228,7 @@
   }
   // 统一解析当前用量范围：选中某天则按当天，否则按周期汇总。
   function resolveUsageScope(an, fallbackModels = []) {
-    const daily = an?.daily || [], tot = an?.totals || {}, days = Number(an?.days || state.usageDays || 7);
+    const daily = an?.daily || [], tot = an?.totals || {}, days = usageAnalyticsWindowDays(an);
     const index = selectedUsageIndex(daily);
     if (index >= 0) {
       const day = daily[index];
@@ -439,7 +464,7 @@
     if (isAccount) {
       engine = String(card.dataset?.usageAcctEngine || '').trim();
       accountId = String(card.dataset?.usageAcctId || '').trim();
-      days = Number(state.usageDays) === 30 ? 30 : 7;
+      days = usageAnalyticsWindowDays(currentUsageAnalytics(), state.usageDays);
       todayKey = getTodayDateKeyCn();
       acctCtx = buildAccountTrendContext(state.usageCache, engine, accountId, days);
       daily = acctCtx.daily;
@@ -448,7 +473,7 @@
       an = currentUsageAnalytics();
       daily = an.daily || [];
       totals = an.totals || {};
-      days = Number(an.days || state.usageDays || 7);
+      days = usageAnalyticsWindowDays(an, state.usageDays);
     }
     if (!panel || (!clear && index !== undefined && !daily[index])) return;
     let changed = false;
@@ -562,6 +587,7 @@
           const colorMap = buildModelColorMap(acctCtx.rangeUsage.models);
           const nextModelHtml = renderAccountModelSectionHtml({
             days, scope: nextScope, selectedDayKey: nextDayKey, todayKey, activeUsage: nextActiveUsage, colorMap,
+            engine, accountId,
           });
           if ('outerHTML' in modelSec) modelSec.outerHTML = nextModelHtml;
           if (prevScroll !== null) scroller.scrollTop = prevScroll;
@@ -689,15 +715,26 @@
     };
     const overrideHit = findInTable(appState.modelMetadataOverrides);
     if (overrideHit) return overrideHit;
+    const normalizeSuffixKey = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    // 目录 label 若只是剥掉原始 ID 尾部变体后缀（如 -sg / -x）的基础名，不得覆盖带后缀的原始模型 ID。
+    const hitDropsVariantSuffix = (rawId, hit) => {
+      const rawNorm = normalizeSuffixKey(rawId);
+      const hitNorm = normalizeSuffixKey(hit);
+      return Boolean(hitNorm && rawNorm && hitNorm.length < rawNorm.length && rawNorm.startsWith(hitNorm));
+    };
     for (const engine of Array.isArray(appState.engines) ? appState.engines : []) {
       const rows = Array.isArray(engine?.preset_models) ? engine.preset_models
         : (Array.isArray(engine?.models) ? engine.models : []);
+      const wbEngine = uiWorkbuddyFamily(String(engine?.id ?? engine?.engine ?? '').trim());
       for (const row of rows) {
         const id = typeof row === 'string' ? row : String(row?.id ?? row?.model ?? row?.name ?? '').trim();
         if (!id || !lowered.has(id.toLowerCase())) continue;
         if (row && typeof row === 'object') {
           const hit = metadataDisplayName(row, id);
-          if (hit && hit.toLowerCase() !== id.toLowerCase()) return hit;
+          if (hit && hit.toLowerCase() !== id.toLowerCase()) {
+            if (hitDropsVariantSuffix(raw, hit) || (wbEngine && hitDropsVariantSuffix(id, hit))) continue;
+            return hit;
+          }
         }
       }
     }
@@ -1132,7 +1169,22 @@
               ? modelRows.map(m => {
                   const rawModel = String(m.model || '默认');
                   const friendlyModel = formatFriendlyModelName(rawModel, m.display_name || m.model_label);
-                  return `<div class="usage-by-account-model-row"><span class="usage-by-account-model-name" title="${escapeHtml(rawModel)}">${escapeHtml(friendlyModel)}</span><span class="usage-by-account-model-fig">入 <b class="mono">${fmtTokens(m.input_tokens || 0)}</b></span><span class="usage-by-account-model-fig">缓存 <b class="mono">${fmtTokens(m.cached_tokens || 0)}</b></span><span class="usage-by-account-model-fig">出 <b class="mono">${fmtTokens(m.output_tokens || 0)}</b></span><span class="usage-by-account-model-fig is-total">总 <b class="mono">${fmtTokens(m.total_tokens || 0)}</b></span></div>`;
+                  const modelInput = fmtTokens(m.input_tokens || 0);
+                  const modelCached = fmtTokens(m.cached_tokens || 0);
+                  const modelOutput = fmtTokens(m.output_tokens || 0);
+                  const modelTotal = fmtTokens(m.total_tokens || 0);
+                  const modelRowParts = [
+                    `<span class="usage-by-account-model-fig is-in" title="${escapeHtml(`输入 Token ${modelInput}（含缓存命中 ${modelCached}）`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">输入</span> <b class="mono">${escapeHtml(modelInput)}</b></span>`,
+                    `<span class="usage-by-account-model-fig is-cache" title="${escapeHtml(`缓存命中 Token ${modelCached}（复用已有上下文前缀）`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">缓存</span> <b class="mono">${escapeHtml(modelCached)}</b></span>`,
+                    `<span class="usage-by-account-model-fig is-out" title="${escapeHtml(`输出 Token ${modelOutput}`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">输出</span> <b class="mono">${escapeHtml(modelOutput)}</b></span>`,
+                  ];
+                  // 思考推理为独立上报字段，仅在有值时单独展示，不并入输出，也不写成输出子集。
+                  if (positive(m.reasoning_tokens) > 0) {
+                    const modelReasoning = fmtTokens(m.reasoning_tokens);
+                    modelRowParts.push(`<span class="usage-by-account-model-fig is-think" title="${escapeHtml(`思考推理 Token ${modelReasoning}（独立上报字段，模型思维链消耗，非输出子集）`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">思考</span> <b class="mono">${escapeHtml(modelReasoning)}</b></span>`);
+                  }
+                  modelRowParts.push(`<span class="usage-by-account-model-fig is-total" title="${escapeHtml(`总 Token ${modelTotal}（输入 + 输出，缓存命中包含在输入内）`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">总计</span> <b class="mono">${escapeHtml(modelTotal)}</b></span>`);
+                  return `<div class="usage-by-account-model-row"><span class="usage-by-account-model-name" title="${escapeHtml(rawModel)}">${escapeHtml(friendlyModel)}</span>${modelRowParts.join('')}</div>`;
                 }).join('')
               : '<div class="usage-by-account-empty">暂无模型明细</div>';
             return `<details class="usage-rank-account${untracked ? ' is-untracked' : ''}">
@@ -1429,6 +1481,39 @@
       <div class="gw-usage-grid${cards.length === 1 ? ' is-single' : ''}">${cards.join('')}</div>${panel}</section>`;
   }
 
+  // 仅在最近可滚祖先容器内做局部滚位，绝不牵动页面或外层弹窗滚动。
+  function scrollUsageChildIntoContainer(target) {
+    if (!target) return;
+    if (typeof scrollChildIntoContainer === 'function') {
+      try { scrollChildIntoContainer(target); return; } catch (_) {}
+    }
+    const styleOf = el => {
+      try {
+        if (typeof getComputedStyle === 'function') return getComputedStyle(el);
+      } catch (_) {}
+      return el?.style || {};
+    };
+    const doc = typeof document !== 'undefined' ? document : null;
+    let container = target.parentElement || target.parentNode || null;
+    while (container && container !== doc?.body && container !== doc?.documentElement) {
+      const style = styleOf(container);
+      const overflowY = String(style?.overflowY || style?.overflow || '');
+      const scrollHeight = Number(container.scrollHeight || 0);
+      const clientHeight = Number(container.clientHeight || 0);
+      if (/(auto|scroll|overlay)/.test(overflowY) && scrollHeight > clientHeight) {
+        const rect = typeof target.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
+        const box = typeof container.getBoundingClientRect === 'function' ? container.getBoundingClientRect() : null;
+        if (rect && box) {
+          const top = Number(container.scrollTop || 0);
+          if (rect.top < box.top) container.scrollTop = Math.max(0, top + rect.top - box.top);
+          else if (rect.bottom > box.bottom) container.scrollTop = top + rect.bottom - box.bottom;
+        }
+        return;
+      }
+      container = container.parentElement || container.parentNode || null;
+    }
+  }
+
   function setGatewayDetailOpen(open) {
     const body = usageBody(), section = body?.querySelector('.gw-usage-section');
     if (!section || !state.usageCache?.gateways) return;
@@ -1436,7 +1521,7 @@
     section.outerHTML = renderGatewayUsageCards(state.usageCache.gateways);
     const target = body.querySelector(open ? '[data-gw-detail-close]' : '[data-gw-detail-toggle]');
     target?.focus?.({preventScroll:true});
-    target?.closest?.('.gw-detail-panel, .gw-usage-card')?.scrollIntoView?.({block:'nearest'});
+    scrollUsageChildIntoContainer(target?.closest?.('.gw-detail-panel, .gw-usage-card'));
   }
 
   const budgetFields = {daily_limit_usd:'每日费用限额', total_limit_usd:'累计总限额'};
@@ -1870,7 +1955,7 @@
     const target = id ? body.querySelector('.budget-amount') :
       [...body.querySelectorAll('[data-budget-toggle]')].find(button => button.dataset.budgetToggle === previous);
     target?.focus({preventScroll:true});
-    target?.closest('.budget-panel, .budget-card')?.scrollIntoView({block:'nearest'});
+    scrollUsageChildIntoContainer(target?.closest?.('.budget-panel, .budget-card'));
     return true;
   }
   async function openUsageBudget(id) {
@@ -2077,7 +2162,7 @@
     // 官方预设始终保留在首位：后端未下发时自动补齐，确保 OpenAI 官方接口可选。
     if (!valid.some(item => item.id === 'openai_official')) {
       valid.unshift({id: 'openai_official', name: 'OpenAI 官方', protocol: 'openai-responses', base_url: openAIBase,
-        default_exit: 'proxy_a', remote_quota_preset: 'openai_billing', hint: 'OpenAI 官方 API Key'});
+        default_exit: 'vmrack_us', remote_quota_preset: 'openai_billing', hint: 'OpenAI 官方 API Key'});
     }
     return valid;
   }
@@ -2092,11 +2177,11 @@
     const exits = Array.isArray(state.exits) ? state.exits.filter(ex => ex && ex.id && ex.id !== 'auto') : [];
     if (exits.length) return exits.map(ex => ({id: ex.id, label: ex.short_name || ex.name || ex.id}));
     return [
-      { id: 'direct', label: '新加坡直出' },
-      { id: 'residential', label: 'AT&T 家宽' },
-      { id: 'proxy_a', label: 'PROXY_LEGACY L2' },
-      { id: 'proxy_b', label: 'PROXY_LEGACY L3' },
-      { id: 'proxy_c', label: '家人云出口' }
+      { id: 'oracle_sg', label: '新加坡直出' },
+      { id: 'home_att', label: 'AT&T 家宽' },
+      { id: 'vmrack_us', label: 'VMRACK L2' },
+      { id: 'vmrack_l3', label: 'VMRACK L3' },
+      { id: 'jiaren_us', label: '家人云出口' }
     ];
   }
   function renderProviderPresetBar(draft) {
@@ -2782,20 +2867,39 @@
       </div>
     `;
   }
+  // 后端统计新鲜度锚点：date_key 跨日或 revision 变更后，旧窗口归档一律淘汰。
+  function analyticsFreshnessStamp(an) {
+    return {dateKey: String(an?.date_key || ''), revision: String(an?.revision || '')};
+  }
+  function analyticsFreshnessMatches(a, b) {
+    if (!a || !b) return true;
+    const left = analyticsFreshnessStamp(a), right = analyticsFreshnessStamp(b);
+    if (!left.dateKey && !left.revision && !right.dateKey && !right.revision) return true;
+    return left.dateKey === right.dateKey && left.revision === right.revision;
+  }
   // 同源归档各窗口统计，外部整体重设 usageCache 时不会读到全局旧缓存。
   function mergeUsageAnalyticsByDays(prevCache, nextData) {
     if (!nextData || typeof nextData !== 'object') return;
+    const todayKey = getTodayDateKeyCn();
+    const quotasOnly = nextData?.quotas_only === true;
+    const incoming = nextData?.analytics || nextData?.usage;
     const map = {};
+    const keep = item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const days = Number(item.days);
+      if (!(days > 0)) return false;
+      // 任何跨天旧档都不得进入新缓存与 localStorage。
+      if (isUsageAnalyticsStaleDay(item, todayKey)) return false;
+      if (!quotasOnly && incoming && item !== incoming
+        && !isUsageAnalyticsCompatible(item, incoming, todayKey)) return false;
+      return true;
+    };
     for (const item of Object.values(isCurrentUsageCacheSnapshot(prevCache) ? prevCache.analytics_by_days || {} : {})) {
-      if (item && typeof item === 'object' && !Array.isArray(item)) {
-        const key = String(Number(item.days));
-        if (Number(item.days) > 0) map[key] = item;
-      }
+      if (keep(item)) map[String(Number(item.days))] = item;
     }
     const previousAnalytics = isCurrentUsageCacheSnapshot(prevCache) ? prevCache.analytics || prevCache.usage : null;
-    for (const item of [previousAnalytics, nextData?.analytics || nextData?.usage]) {
-      const days = Number(item?.days);
-      if (days > 0) map[String(days)] = item;
+    for (const item of [previousAnalytics, incoming]) {
+      if (keep(item)) map[String(Number(item.days))] = item;
     }
     if (Object.keys(map).length) nextData.analytics_by_days = map;
   }
@@ -2817,11 +2921,17 @@
         }
         const row = rows.get(id);
         for (const name of numericFields) {
-          if (Number.isFinite(Number(item[name]))) row[name] = positive(row[name]) + positive(item[name]);
+          const raw = Number(item[name]);
+          if (Number.isFinite(raw)) {
+            const prev = Number(row[name]);
+            row[name] = (prev > 0 ? prev : 0) + (raw > 0 ? raw : 0);
+          }
         }
         // 任意一天的费用已知即视为费用已知，避免首日 cost_known=false 覆盖后续真实费用。
         if (item.cost_known === true) row.cost_known = true;
-        row._weighted_ms = (row._weighted_ms || 0) + positive(item.avg_ms) * positive(item.turns ?? item.turn_count);
+        const avgMs = Number(item.avg_ms), turns = Number(item.turns ?? item.turn_count);
+        row._weighted_ms = (row._weighted_ms || 0)
+          + (Number.isFinite(avgMs) && avgMs > 0 ? avgMs : 0) * (Number.isFinite(turns) && turns > 0 ? turns : 0);
       }
     }
     const totalTokens = [...rows.values()].reduce((sum, row) => sum + positive(row.tokens), 0);
@@ -2835,25 +2945,108 @@
     }).sort((a, b) => positive(b.tokens) - positive(a.tokens));
   }
 
+  // 按账号汇总区间消耗并保留展示元数据，供宽窗口派生 7 天时补齐 by_account。
+  function deriveUsageAccountBreakdown(daily, lastIsToday, lastDay) {
+    const rows = new Map();
+    const sumFields = ['tokens', 'total_tokens', 'input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd', 'turns', 'calls'];
+    for (const day of Array.isArray(daily) ? daily : []) {
+      for (const item of Array.isArray(day?.by_account) ? day.by_account : []) {
+        if (!item || typeof item !== 'object') continue;
+        const rawId = String(item.account_id ?? item.accountId ?? '').trim();
+        const id = rawId || `${String(item.engine || '')}\0${String(item.account_label || item.account_name || '')}`;
+        let row = rows.get(id);
+        if (!row) {
+          // 首次出现时保留账号展示元数据（名称、邮箱、激活态等），只拷贝原始标量避免嵌套数组共享。
+          row = {account_id: item.account_id ?? '', _weighted_ms: 0};
+          for (const [key, value] of Object.entries(item)) {
+            if (sumFields.includes(key) || key === 'models' || key === '_weighted_ms') continue;
+            if (value === null || typeof value !== 'object') row[key] = value;
+          }
+          for (const field of sumFields) row[field] = 0;
+          rows.set(id, row);
+        }
+        for (const field of sumFields) {
+          const raw = Number(item[field]);
+          if (Number.isFinite(raw) && raw > 0) row[field] += raw;
+        }
+        if (item.cost_known === true) row.cost_known = true;
+        row._weighted_ms += positive(item.avg_ms) * positive(item.turns ?? item.turn_count ?? item.calls);
+      }
+    }
+    const lastRows = lastIsToday && Array.isArray(lastDay?.by_account) ? lastDay.by_account : [];
+    const result = [...rows.values()].map(row => {
+      const lastRow = lastRows.find(item => {
+        if (!item || typeof item !== 'object') return false;
+        const sameId = String(item.account_id ?? item.accountId ?? '').trim() === String(row.account_id ?? '').trim();
+        if (!sameId) return false;
+        const a = String(item.engine || '').trim(), b = String(row.engine || '').trim();
+        return !a || !b || a === b || (uiWorkbuddyFamily(a) && uiWorkbuddyFamily(b));
+      });
+      const {_weighted_ms, ...clean} = row;
+      const turns = positive(clean.turns ?? clean.calls);
+      const totalTokens = positive(clean.tokens) || positive(clean.total_tokens);
+      return {
+        ...clean,
+        cost_usd: Number(positive(clean.cost_usd).toFixed(6)),
+        turns: positive(clean.turns),
+        cache_hit_pct: positive(clean.input_tokens) ? Number((positive(clean.cached_tokens) * 100 / positive(clean.input_tokens)).toFixed(1)) : 0,
+        total_tokens: positive(clean.total_tokens) || positive(clean.tokens),
+        tokens: totalTokens,
+        avg_ms: turns ? Math.round((_weighted_ms || 0) / turns) : 0,
+        today_tokens: lastRow ? positive(lastRow.tokens ?? lastRow.total_tokens) : 0,
+        today_turns: lastRow ? positive(lastRow.turns ?? lastRow.turn_count ?? lastRow.calls) : 0,
+        today_cost_usd: lastRow ? positive(lastRow.cost_usd) : 0,
+      };
+    }).sort((a, b) => positive(b.total_tokens) - positive(a.total_tokens));
+    const totalTokens = result.reduce((sum, row) => sum + positive(row.total_tokens), 0);
+    return result.map(row => ({
+      ...row,
+      share_pct: totalTokens ? Number((positive(row.total_tokens) * 100 / totalTokens).toFixed(1)) : 0,
+    }));
+  }
+
+  // 宽窗口派生结果按快照对象与当日键缓存，连续切回同一窗口时避免重复汇总。
+  const usageDerivedWindowCache = new WeakMap();
   // 命中同档快照；仅有更宽窗口时按天精确派生，避免等待网络。
   function resolveCachedUsageAnalytics(cache, targetDays) {
     if (!cache || typeof cache !== 'object') return {hit: null, exact: false};
+    const todayKey = getTodayDateKeyCn();
     const currentAnalytics = cache.analytics || cache.usage;
-    if (Number(currentAnalytics?.days) === targetDays) return {hit: currentAnalytics, exact: true};
+    const reference = currentAnalytics && typeof currentAnalytics === 'object' ? currentAnalytics : null;
+    const usable = item => Boolean(item && typeof item === 'object' && !Array.isArray(item))
+      && !isUsageAnalyticsStaleDay(item, todayKey)
+      && (!reference || item === reference || isUsageAnalyticsCompatible(item, reference, todayKey));
+    if (usable(currentAnalytics) && Number(currentAnalytics?.days) === targetDays) return {hit: currentAnalytics, exact: true};
     const key = String(targetDays);
     const archived = cache.analytics_by_days?.[key];
-    if (archived && typeof archived === 'object' && !Array.isArray(archived)) return {hit: archived, exact: true};
-    const wider = [cache.analytics || cache.usage, ...Object.values(cache.analytics_by_days || {})].find(item =>
-      Number(item?.days) > targetDays && Array.isArray(item?.daily) && item.daily.length >= targetDays);
-    if (!wider) return {hit: null, exact: false};
+    if (usable(archived) && Number(archived?.days) === targetDays) return {hit: archived, exact: true};
+    const widerCandidates = [currentAnalytics || cache.usage, ...Object.values(cache.analytics_by_days || {})];
+    const isWiderCandidate = item => Boolean(item && typeof item === 'object' && !Array.isArray(item))
+      && Number(item?.days) > targetDays && Array.isArray(item?.daily) && item.daily.length >= targetDays;
+    // 优先今日宽窗口；无今日宽窗口时允许用跨天旧快照降级派生（exact 仍为 false，并触发刷新）。
+    const wider = widerCandidates.find(item =>
+      isWiderCandidate(item) && !isUsageAnalyticsStaleDay(item, todayKey))
+      || widerCandidates.find(isWiderCandidate);
+    if (!wider) {
+      // 无更宽窗口可用时，同日另一档旧 revision 归档可作乐观首帧兜底；仍以 exact:false 触发后台刷新。
+      const fallback = cache.analytics_by_days?.[key];
+      if (fallback && typeof fallback === 'object' && !Array.isArray(fallback)
+        && Number(fallback.days) === targetDays && !isUsageAnalyticsStaleDay(fallback, todayKey)) {
+        return {hit: fallback, exact: false};
+      }
+      return {hit: null, exact: false};
+    }
+    const derivedCacheKey = `${targetDays}|${todayKey}`;
+    const cachedDerived = usageDerivedWindowCache.get(wider)?.get(derivedCacheKey);
+    if (cachedDerived) return {hit: cachedDerived, exact: false};
     const daily = wider.daily.slice(-targetDays);
     const sum = field => daily.reduce((total, day) => total + positive(day?.[field]), 0);
     // 只有末日确为当前应用时区今日时才把末日桶当作 today_tokens，避免 30 天旧快照误报今日消耗。
-    const todayKey = getTodayDateKeyCn();
     const lastDay = daily.at(-1);
+    const lastIsToday = normalizeUsageDayKey(lastDay?.date, todayKey) === todayKey;
     const totals = {
       turns: sum('turns'),
-      today_tokens: normalizeUsageDayKey(lastDay?.date, todayKey) === todayKey ? positive(lastDay?.tokens) : 0,
+      today_tokens: lastIsToday ? positive(lastDay?.tokens) : 0,
       total_tokens: sum('tokens'),
       input_tokens: sum('input_tokens'),
       cached_tokens: sum('cached_tokens'),
@@ -2861,16 +3054,42 @@
       cost_usd: Number(sum('cost_usd').toFixed(6)),
       cache_hit_pct: sum('input_tokens') ? Number((sum('cached_tokens') * 100 / sum('input_tokens')).toFixed(1)) : 0,
     };
-    return {hit: {
+    const matchEngine = (a, b) => {
+      const ea = String(a || '').trim(), eb = String(b || '').trim();
+      return ea === eb || (uiWorkbuddyFamily(ea) && uiWorkbuddyFamily(eb));
+    };
+    const lastDayEngines = lastIsToday && Array.isArray(lastDay?.by_engine) ? lastDay.by_engine : [];
+    // 派生汇总的今日口径必须与末日桶严格一致，避免与今日总消耗、活跃账号和环比自相矛盾。
+    const byEngine = deriveUsageBreakdown(daily, 'by_engine', 'engine').map(row => {
+      const lastRow = lastDayEngines.find(item => item && matchEngine(item.engine, row?.engine));
+      return {
+        ...row,
+        today_tokens: lastRow ? positive(lastRow.tokens ?? lastRow.total_tokens) : 0,
+        today_turns: lastRow ? positive(lastRow.turns ?? lastRow.turn_count) : 0,
+        today_cost_usd: lastRow ? positive(lastRow.cost_usd) : 0,
+      };
+    });
+    const hit = {
       days: targetDays, totals, daily,
-      by_engine: deriveUsageBreakdown(daily, 'by_engine', 'engine'),
+      by_engine: byEngine,
       by_model: deriveUsageBreakdown(daily, 'by_model', 'model'),
+      by_account: deriveUsageAccountBreakdown(daily, lastIsToday, lastDay),
       all_time_by_engine: wider.all_time_by_engine,
-    }, exact: false};
+      date_key: usageAnalyticsDateKey(wider, todayKey) || todayKey,
+      revision: wider.revision || '',
+    };
+    let entries = usageDerivedWindowCache.get(wider);
+    if (!entries) {
+      entries = new Map();
+      usageDerivedWindowCache.set(wider, entries);
+    }
+    entries.set(derivedCacheKey, hit);
+    return {hit, exact: false};
   }
 
   let usageDaysAbort = null;
   let usageDaysSwitch = null;
+  let usageDaysSwitchSeq = 0;
   let usageDaysPrefetchAbort = null;
   let usageDaysPrefetchTimer = null;
   let usageAnalyticsSeq = 0;
@@ -2880,13 +3099,13 @@
   async function prefetchUsageAnalyticsDays(days) {
     const targetDays = Number(days) === 30 ? 30 : 7;
     if (!state.usageCache || targetDays === state.usageDays) return false;
-    if (resolveCachedUsageAnalytics(state.usageCache, targetDays).exact) return true;
+    if (state.usageAnalyticsStale !== true && resolveCachedUsageAnalytics(state.usageCache, targetDays).exact) return true;
     usageDaysPrefetchAbort?.abort();
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     usageDaysPrefetchAbort = controller;
     const identity = usageIdentity;
     try {
-      const res = await apiFetch(`/api/usage/summary?days=${targetDays}&analytics_only=1`, {
+      const res = await apiFetch(`/api/usage/summary?days=${targetDays}&analytics_only=1&include_cycles=0`, {
         silent: true, signal: controller?.signal, timeoutMs: 15000,
         timeoutMessage: '用量统计预取超时',
       });
@@ -2895,7 +3114,17 @@
         || Number(res?.days ?? analytics?.days) !== targetDays
         || Number(analytics?.days) !== targetDays) return false;
       state.usageCache = archiveUsageAnalytics(state.usageCache, analytics);
+      // 预取完成时若用户已切到该窗口但主统计尚未对齐，自动合入并重绘消除旧窗口滞留。
+      let mergedMain = false;
+      if (state.usageDays === targetDays && Number(state.usageCache?.analytics?.days) !== targetDays) {
+        const merged = withUsageAnalytics(state.usageCache, analytics, targetDays);
+        if (merged) {
+          state.usageCache = merged;
+          mergedMain = true;
+        }
+      }
       persistUsageSnapshot();
+      if (mergedMain) redrawUsageAnalyticsPane();
       return true;
     } catch (_) {
       return false;
@@ -2906,7 +3135,8 @@
 
   function scheduleUsageDaysPrefetch(currentDays = state.usageDays, delay = 200) {
     const targetDays = Number(currentDays) === 30 ? 7 : 30;
-    if (!state.usageCache || resolveCachedUsageAnalytics(state.usageCache, targetDays).exact) return;
+    if (!state.usageCache) return;
+    if (state.usageAnalyticsStale !== true && resolveCachedUsageAnalytics(state.usageCache, targetDays).exact) return;
     if (usageDaysPrefetchTimer && typeof clearTimeout === 'function') clearTimeout(usageDaysPrefetchTimer);
     usageDaysPrefetchTimer = setTimeout(() => {
       usageDaysPrefetchTimer = null;
@@ -2922,43 +3152,83 @@
   async function changeUsageDays(days) {
     const targetDays = Number(days);
     if (![7, 30].includes(targetDays)) return;
-    // 新切换立即使旧统计请求失效；WS 汇总也会因 usageReqSeq 改变而放弃旧结果。
+    // 新切换立即取消旧统计请求与后台预取，并推进独立切换序号取代旧切换。
     usageDaysAbort?.abort();
+    usageDaysPrefetchAbort?.abort();
     ++usageAnalyticsSeq;
+    const switchSeq = ++usageDaysSwitchSeq;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     usageDaysAbort = controller;
-    const seq = ++state.usageReqSeq, previous = state.usageDays;
+    // 仍推进全局请求序号使旧汇总响应失效，但本切换响应只认独立切换序号，不被其它失效动作静默丢弃。
+    ++state.usageReqSeq;
+    const previous = state.usageDays;
     const previousCache = state.usageCache;
     const prevAnalytics = currentUsageAnalytics(previousCache);
+    // 回滚基准取切换前实际匹配的缓存窗口，避免连点 30 天后失败回滚到 30 高亮 + 7 天数据。
+    const cachedPreviousDays = Number(previousCache?.analytics?.days);
+    const committedDays = [7, 30].includes(cachedPreviousDays)
+      ? cachedPreviousDays
+      : ([7, 30].includes(Number(previous)) && Number(previous) !== targetDays
+        ? Number(previous)
+        : (targetDays === 30 ? 7 : 30));
+    const committedAnalytics = (previousCache?.analytics && Number(previousCache.analytics.days) === committedDays
+      ? previousCache.analytics
+      : null)
+      || (previousCache?.usage && Number(previousCache.usage.days) === committedDays ? previousCache.usage : null)
+      || (previousCache?.analytics_by_days?.[String(committedDays)]
+        && Number(previousCache.analytics_by_days[String(committedDays)].days) === committedDays
+        ? previousCache.analytics_by_days[String(committedDays)] : null)
+      || (prevAnalytics && Number(prevAnalytics.days) === committedDays ? prevAnalytics : null);
     // 请求前保存日期锁，异步响应返回时恢复仍属于目标窗口的选择。
     const desiredSelectedDate = state.usageSelectedDate;
     state.usageDays = targetDays;
     const {hit: cachedAnalytics, exact} = resolveCachedUsageAnalytics(state.usageCache, targetDays);
     let optimisticSig = '';
+    let optimisticContentSig = '';
+    let appliedCache = false;
     if (cachedAnalytics && state.usageCache) {
       const nextCache = withUsageAnalytics(state.usageCache, cachedAnalytics, targetDays);
-      if (!nextCache) return;
-      state.usageCache = nextCache;
-      optimisticSig = exact ? usageAnalyticsSignature(cachedAnalytics) : '';
-      // 命中缓存：按钮、徽标、KPI、SVG 与排行在同一次同步提交中原子更新。
-      redrawUsageAnalyticsPane();
-      if (!exact) syncUsageDaysControlsDom(targetDays, true);
-    } else {
-      // 冷窗口也必须在首个 await 前反馈按钮状态，不伪造旧窗口统计。
+      if (nextCache) {
+        state.usageCache = nextCache;
+        optimisticSig = exact ? usageAnalyticsSignature(cachedAnalytics) : '';
+        // 无论精确命中还是宽窗口派生，都记录不含 revision 的实质内容签名，供响应返回时跳过无变化重绘。
+        optimisticContentSig = usageAnalyticsContentSignature(cachedAnalytics);
+        appliedCache = true;
+        // 命中缓存：按钮、徽标、KPI、SVG 与排行在同一次同步提交中原子更新。
+        redrawUsageAnalyticsPane();
+        if (!exact) syncUsageDaysControlsDom(targetDays, true);
+      }
+    }
+    if (!appliedCache) {
+      // 冷窗口或归档校验失败时也必须在首个 await 前反馈按钮状态，不伪造旧窗口统计。
       syncUsageDaysControlsDom(targetDays, true);
     }
-    const flight = {days: targetDays, promise: null};
+    const flight = {days: targetDays, promise: null, settled: false};
     usageDaysSwitch = flight;
     flight.promise = (async () => {
       try {
-        const res = await apiFetch(`/api/usage/summary?days=${targetDays}&analytics_only=1`, {
+        const res = await apiFetch(`/api/usage/summary?days=${targetDays}&analytics_only=1&include_cycles=0`, {
           silent: true, signal: controller?.signal, timeoutMs: 15000,
           timeoutMessage: '用量统计切换超时，请重试',
         });
-        if (seq !== state.usageReqSeq || state.usageDays !== targetDays) return false;
+        if (switchSeq !== usageDaysSwitchSeq || state.usageDays !== targetDays) return false;
         const nextAnalytics = res?.analytics || res?.usage;
         if (Number(res?.days ?? nextAnalytics?.days) !== targetDays
-          || Number(nextAnalytics?.days) !== targetDays || !state.usageCache) return false;
+          || Number(nextAnalytics?.days) !== targetDays) {
+          throw new Error('用量统计窗口数据校验失败，请重试');
+        }
+        // 飞行期间缓存被清空时主动拉取目标窗口完整快照，避免按钮高亮却无对应统计。
+        if (!state.usageCache) {
+          await refreshUsageView(true, false, false);
+          if (switchSeq !== usageDaysSwitchSeq || state.usageDays !== targetDays) return false;
+          if (!state.usageCache || Number(currentUsageAnalytics(state.usageCache)?.days) !== targetDays) {
+            throw new Error('用量统计窗口数据校验失败，请重试');
+          }
+          flight.settled = true;
+          redrawUsageAnalyticsPane();
+          syncUsageDaysControlsDom(targetDays, false);
+          return true;
+        }
         let restoredDate = false;
         if (desiredSelectedDate && !state.usageSelectedDate && Array.isArray(nextAnalytics.daily)
           && nextAnalytics.daily.some(d => d?.date === desiredSelectedDate)) {
@@ -2967,28 +3237,41 @@
         }
         // 轻量响应只合并统计字段，保留原缓存中的配额、渠道、出口与网关数据。
         const nextCache = withUsageAnalytics(state.usageCache, nextAnalytics, targetDays);
-        if (!nextCache) return false;
+        if (!nextCache) throw new Error('用量统计窗口数据校验失败，请重试');
         state.usageCache = nextCache;
         state.usageAnalyticsStale = false;
         persistUsageSnapshot();
-        const paneMounted = typeof window !== 'undefined' && Boolean(window.HTMLElement && usageBody()?.querySelector?.('#usageAnalyticsPane') instanceof window.HTMLElement);
-        if (paneMounted && optimisticSig && !restoredDate && optimisticSig === usageAnalyticsSignature(nextAnalytics)) {
-          // 缓存窗口的后台统计未变化时只更新控件，保留鼠标悬浮态并避免重建 SVG。
+        flight.settled = true;
+        const bodyEl = usageBody();
+        const viewMounted = typeof window !== 'undefined' && Boolean(window.HTMLElement && bodyEl
+          && ((bodyEl.querySelector?.('#usageAnalyticsPane') instanceof window.HTMLElement)
+            || (bodyEl.querySelector?.('[data-usage-workbench]') instanceof window.HTMLElement)));
+        const contentUnchanged = Boolean(optimisticContentSig
+          && optimisticContentSig === usageAnalyticsContentSignature(nextAnalytics));
+        const exactUnchanged = Boolean(!optimisticContentSig && optimisticSig
+          && optimisticSig === usageAnalyticsSignature(nextAnalytics));
+        if (viewMounted && !restoredDate && (contentUnchanged || exactUnchanged)) {
+          // 后台响应仅 revision 更新或窗口派生内容一致时，保留首次渲染的 DOM/SVG 与鼠标悬浮态。
           syncUsageDaysControlsDom(targetDays, false);
         } else {
           redrawUsageAnalyticsPane();
         }
         return true;
       } catch (error) {
-        if (seq === state.usageReqSeq && state.usageDays === targetDays) {
+        if (switchSeq === usageDaysSwitchSeq && state.usageDays === targetDays) {
           const base = state.usageCache || previousCache;
-          if (base && prevAnalytics && typeof prevAnalytics === 'object') {
-            state.usageCache = withUsageAnalytics(base, prevAnalytics, previous) || previousCache;
+          if (base && committedAnalytics) {
+            state.usageCache = withUsageAnalytics(base, committedAnalytics, committedDays) || previousCache || base;
+          } else if (previousCache && Number(previousCache.analytics?.days) === committedDays) {
+            state.usageCache = previousCache;
+          } else if (base) {
+            state.usageCache = base;
           }
-          state.usageDays = previous;
+          state.usageDays = committedDays;
+          flight.settled = true;
           if (desiredSelectedDate && !state.usageSelectedDate) state.usageSelectedDate = desiredSelectedDate;
           redrawUsageAnalyticsPane();
-          syncUsageDaysControlsDom(previous, false);
+          syncUsageDaysControlsDom(committedDays, false);
           showToast(error.message);
         }
         return false;
@@ -3031,11 +3314,6 @@
       selectUsageWorkbenchItem(button.dataset.usageSelect || 'overview');
       return true;
     }
-    if (button.dataset.usageAcctDay !== undefined) {
-      if (button.closest?.('.usage-trend-card')) return false;
-      selectUsageAccountDay(button.dataset.usageAcctDay || '');
-      return true;
-    }
     if (button.dataset.usageAcctScope !== undefined) {
       selectUsageAccountScope(button.dataset.usageAcctScope || 'range');
       return true;
@@ -3071,9 +3349,10 @@
       button.disabled = true;
       void (async () => {
         try {
+          const switchModel = button.dataset.switchModel || "";
           const data = await apiFetch(`/api/engine-accounts/${encodeURIComponent(eng)}/switch`, {
             method: "POST",
-            body: JSON.stringify({ account: acctId, main_engine: state.selectedEngine || "" }),
+            body: JSON.stringify({ account: acctId, main_engine: state.selectedEngine || "", ...(switchModel ? { model: switchModel } : {}) }),
           });
           if (data?.ok === false) {
             throw new Error(data?.detail || data?.error || data?.message || "切换账号失败");
@@ -3263,7 +3542,7 @@
 
   function accountQuotaIssue(card) {
     if (card.error) return String(card.error);
-    if (!card.logged_in || card.gateway_binding || ['pi','openclaw'].includes(card.engine)) return '';
+    if (!card.logged_in || card.gateway_binding || ['pi'].includes(card.engine)) return '';
     if (card.stale || (!card.windows?.length && card.credits_total == null && card.credits == null))
       return card.note || '未取得有效额度';
     return '';
@@ -3675,19 +3954,145 @@
     if (Array.isArray(extraCooldowns) && extraCooldowns.some(Boolean)) return true;
     return false;
   }
-  // 账号健康分档判定：返回 {tier:'is-critical'|'is-active'|'is-idle', remPct, snap, cooldown, exhausted}
-  // 1 档 is-critical：429 冷却 或 任意核心窗口余量 <= 10%。
+  // ===== 双层冷却判定（整号受限 / 仅部分模型 429）=====
+  // 冷却作用域：优先显式 scope；缺省时仅在无模型且桶为空/all 时视为整号，其余按模型桶处理。
+  function getCooldownScope(cd) {
+    if (!cd || typeof cd !== 'object') return 'model';
+    const scope = String(cd.scope ?? '').trim().toLowerCase();
+    if (scope === 'account' || scope === 'model' || scope === 'credits') return scope;
+    const bucket = String(cd.bucket ?? '').trim().toLowerCase();
+    // 兼容 '__credits__' 桶：WorkBuddy 积分耗尽冷却按 credits 作用域处理，不参与 429 判定。
+    if (bucket === '__credits__') return 'credits';
+    const model = String(cd.model ?? '').trim();
+    // 过渡期缺省 scope 的积分耗尽短冷却按 reason 识别为 credits 作用域，避免误判为整号 429。
+    if (String(cd.kind ?? '') !== 'rate_limit'
+      && /credits?\s+exhausted|purchase\s+add-on\s+packs|积分(?:已)?(?:用尽|耗尽)/i.test(String(cd.reason ?? ''))) {
+      return 'credits';
+    }
+    if ((!bucket || bucket === 'all') && !model) return 'account';
+    return 'model';
+  }
+  // 旧版前端伪造的 {model:'当前账号'} 占位冷却（无真实恢复时间/桶信息），统一剔除。
+  function isPlaceholderCooldown(cd) {
+    if (!cd || typeof cd !== 'object') return true;
+    if (String(cd.model ?? '').trim() !== '当前账号') return false;
+    if (String(cd.scope ?? '').trim()) return false;
+    if (cd.bucket && String(cd.bucket).trim() !== 'all') return false;
+    return cd.until == null && cd.until_iso == null && cd.until_cn == null && cd.remaining_sec == null;
+  }
+  function cooldownRemainingSeconds(cd) {
+    const raw = Number(cd?.remaining_sec);
+    if (Number.isFinite(raw)) return raw;
+    const ms = quotaTimestamp(cd?.until ?? cd?.until_iso);
+    return ms === null ? Infinity : Math.max(0, (ms - Date.now()) / 1000);
+  }
+  // 冷却对应的模型展示名：优先真实模型名，其次模型组桶名；整号桶返回空串。
+  function cooldownModelDisplayName(cd) {
+    if (!cd || typeof cd !== 'object' || getCooldownScope(cd) === 'account') return '';
+    const raw = String(cd.model || '').trim();
+    const bucket = String(cd.bucket || '').trim();
+    const key = raw || (bucket && bucket.toLowerCase() !== 'all' ? bucket : '');
+    if (!key) return '';
+    return formatFriendlyModelName(key);
+  }
+  function cooldownModelShortName(cd, maxLen = 10) {
+    const full = cooldownModelDisplayName(cd);
+    if (!full) return '';
+    return full.length > maxLen ? `${full.slice(0, Math.max(1, maxLen - 1))}…` : full;
+  }
+  // 账号级冷却汇总：合并去重真实冷却，拆分整号受限与仅部分模型 429，不把单模型 429 算作整号不可用。
+  function getAccountCooldownState(acct, extraCooldowns = null) {
+    const merged = [];
+    const seen = new Set();
+    const push = cd => {
+      if (!cd || typeof cd !== 'object' || isPlaceholderCooldown(cd)) return;
+      // WorkBuddy 积分耗尽（scope=credits）属于余额用尽而非 429 频控冷却，不混入 429 判定。
+      if (getCooldownScope(cd) === 'credits' || String(cd.kind || '') === 'credits_exhausted') return;
+      const key = `${getCooldownScope(cd)}|${cd.model || ''}|${cd.bucket || ''}|${cd.until_iso || cd.until || ''}|${cd.reason || ''}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      merged.push(cd);
+    };
+    if (Array.isArray(acct?.cooldowns)) for (const cd of acct.cooldowns) push(cd);
+    if (Array.isArray(extraCooldowns)) for (const cd of extraCooldowns) push(cd);
+    const cooldowns = merged.slice().sort((a, b) => cooldownRemainingSeconds(a) - cooldownRemainingSeconds(b));
+    const accountCds = cooldowns.filter(cd => getCooldownScope(cd) === 'account');
+    const modelCds = cooldowns.filter(cd => getCooldownScope(cd) === 'model');
+    let accountLimited = accountCds.length > 0 || acct?.account_rate_limited === true;
+    let partialLimited = false;
+    if (!accountLimited) {
+      if (!cooldowns.length && acct?.rate_limited === true && acct?.partial_rate_limited !== true) {
+        // 兼容旧数据：无冷却明细、仅下发 rate_limited=true 且未声明 partial 时按整号受限兜底。
+        accountLimited = true;
+      } else if (modelCds.length > 0 || acct?.partial_rate_limited === true) {
+        partialLimited = true;
+      }
+    }
+    const modelKeys = [];
+    const models = [];
+    const modelTitles = [];
+    const seenModel = new Set();
+    for (const cd of modelCds) {
+      const raw = String(cd.model || cd.bucket || '').trim();
+      const rawKey = raw.toLowerCase();
+      if (rawKey && !seenModel.has(`raw:${rawKey}`)) {
+        seenModel.add(`raw:${rawKey}`);
+        modelKeys.push(raw);
+      }
+      const full = cooldownModelDisplayName(cd) || raw;
+      if (full && !seenModel.has(`name:${full.toLowerCase()}`)) {
+        seenModel.add(`name:${full.toLowerCase()}`);
+        modelTitles.push(full);
+        const short = cooldownModelShortName(cd);
+        if (short) models.push(short);
+      }
+    }
+    const primary = accountCds[0] || cooldowns[0] || null;
+    return {
+      cooldowns,
+      accountLimited,
+      partialLimited,
+      anyLimited: accountLimited || partialLimited,
+      models,
+      modelTitles,
+      modelKeys,
+      primary,
+    };
+  }
+  // 部分模型 429 的脚注提示：仅作温和琥珀提示，不把整张配额卡或窗口标红。
+  function partialCooldownHintText(cdState, { exhausted = false } = {}) {
+    if (!cdState || cdState.accountLimited || !cdState.partialLimited) return null;
+    const fullNames = (cdState.modelTitles || []).filter(Boolean);
+    const rawKeys = (cdState.modelKeys || []).filter(Boolean);
+    const label = fullNames.join('、') || rawKeys.join('、') || '部分模型';
+    const remain = cdState.primary ? cooldownRemainingText(cdState.primary) : '';
+    return {
+      text: `部分模型 429：${label}${remain ? ` · ${remain}` : ''}${exhausted ? '' : ' · 其余可用'}`,
+      title: `部分模型 429：${label}${remain ? ` · ${remain}` : ''} · 仅下列模型限流，其余/付费模型仍可用`,
+    };
+  }
+  // 跨模块只读复用入口：统一双层冷却判定，保留既有渲染入口兼容。
+  if (typeof window !== 'undefined') {
+    window.__tailaiGetCooldownScope = getCooldownScope;
+    window.__tailaiGetAccountCooldownState = getAccountCooldownState;
+  }
+  // 账号健康分档判定：返回 {tier:'is-critical'|'is-partial'|'is-active'|'is-idle', remPct, snap, cooldown, exhausted}
+  // 1 档 is-critical：整号 429 或 任意核心窗口余量 <= 10%/已耗尽。
+  // 1.5 档 is-partial：仅部分模型 429 且余量健康，温和琥珀提示，进度条保持正常健康色。
   // 2 档 is-active：未触发 1 档但当前使用/子代理/今日有消耗/低余量(<=35%)/待签或临期积分。
   // 3 档 is-idle：未限流、余量充裕(>35%)、非当前/子代理、今日消耗为 0、无待签。
   function classifyAccountTier(engine, q, acct, snap, todayTokens, isSubagent = false, extraCooldowns = null) {
-    const rateLimited = isAccountRateLimited(acct, extraCooldowns);
-    const cooldown = (Array.isArray(acct?.cooldowns) ? acct.cooldowns.find(Boolean) : null)
-      || (Array.isArray(extraCooldowns) ? extraCooldowns.find(Boolean) : null)
-      || (acct?.rate_limited ? {is_429: true} : null);
+    const cdState = getAccountCooldownState(acct, extraCooldowns);
+    const rateLimited = cdState.anyLimited;
+    const cooldown = cdState.primary;
     const remPct = snap?.pct == null ? null : Math.max(0, Math.min(100, snap.pct));
     const exhausted = typeof snap?.exhausted === 'boolean' ? snap.exhausted : remPct !== null && remPct <= 10;
-    if (rateLimited || exhausted) {
-      return {tier: 'is-critical', remPct, snap, cooldown, exhausted, rateLimited, remainText: cooldown ? cooldownRemainingText(cooldown) : ''};
+    const remainText = cooldown ? cooldownRemainingText(cooldown) : '';
+    if (cdState.accountLimited || exhausted) {
+      return {tier: 'is-critical', remPct, snap, cooldown, exhausted, rateLimited, accountLimited: cdState.accountLimited, partialLimited: cdState.partialLimited, cdState, remainText};
+    }
+    if (cdState.partialLimited) {
+      return {tier: 'is-partial', remPct, snap, cooldown, exhausted: false, rateLimited: true, accountLimited: false, partialLimited: true, cdState, remainText};
     }
     const checkin = acct?.checkin || (q?.checkin && acct?.is_active ? q.checkin : null);
     const pendingClaim = checkin && uiCheckinSupported(engine) && checkin.active !== false && !checkin.today_checked_in;
@@ -3695,9 +4100,9 @@
     const active = Boolean(acct?.is_active);
     const hasToday = todayTokens > 0;
     if (active || isSubagent || hasToday || lowRem || pendingClaim) {
-      return {tier: 'is-active', remPct, snap, cooldown: null, exhausted: false, rateLimited: false, pendingClaim};
+      return {tier: 'is-active', remPct, snap, cooldown: null, exhausted: false, rateLimited: false, accountLimited: false, partialLimited: false, cdState, pendingClaim};
     }
-    return {tier: 'is-idle', remPct, snap, cooldown: null, exhausted: false, rateLimited: false, pendingClaim: false};
+    return {tier: 'is-idle', remPct, snap, cooldown: null, exhausted: false, rateLimited: false, accountLimited: false, partialLimited: false, cdState, pendingClaim: false};
   }
 
   // 将窗口标签精炼为短标签，例如 "Gemini · 5 小时" -> "Gem 5h"。
@@ -3777,6 +4182,12 @@
   // showPlanTag 仅在多账号套餐不一致时开启，避免相同套餐标签重复刷屏。
   function wbSiteLabel(site) {
     return site === 'International' ? '国际站' : (site === 'China' ? '中国站' : '');
+  }
+  function isWorkbuddyNativeCredits(engine, acct, snap = null) {
+    if (!uiWorkbuddyFamily(engine) || !acct || snap?.provider) return false;
+    if (isWorkbuddyIntlFree(engine, acct)) return false;
+    const avail = parseQuotaNum(acct.credits_total ?? acct.credits);
+    return avail !== null || snap?.label === '可用积分';
   }
   function isWorkbuddyIntlFree(engine, acct) {
     if (!uiWorkbuddyFamily(engine) || !acct) return false;
@@ -4027,9 +4438,15 @@
         ? '<span class="multi-acct-lock-badge" data-account-locked-badge="1">已锁定</span>'
         : '';
       const issue = accountQuotaIssue(acct);
-      const issueText = issue || (acct.rate_limited ? '429 限流中' : '');
+      const acctCdState = getAccountCooldownState(acct);
+      const acctPartialTitle = acctCdState.partialLimited
+        ? `部分模型 429：${(acctCdState.modelTitles || []).join('、') || '部分模型'}${acctCdState.primary ? ` · ${cooldownRemainingText(acctCdState.primary)}` : ''} · 其余/付费模型仍可用`
+        : '';
+      const issueText = issue || (acctCdState.accountLimited
+        ? '整号 429 限流中'
+        : (acctCdState.partialLimited ? `部分模型 429（${(acctCdState.modelTitles || []).join('、') || '部分模型'}）` : ''));
       const issueDot = issueText
-        ? `<span class="multi-acct-issue-dot" title="${escapeHtml(issueText)}" aria-label="额度异常"></span>`
+        ? `<span class="multi-acct-issue-dot${!issue && acctCdState.partialLimited && !acctCdState.accountLimited ? ' is-partial' : ''}" title="${escapeHtml(issueText)}" aria-label="额度异常"></span>`
         : '';
       const metricsHtml = renderCompactAccountMetrics(q.engine, acct, showPlanTag);
       // 紧凑行右侧操作区独立于展开按钮，避免点击操作时误触折叠。
@@ -4072,8 +4489,13 @@
         : '';
       // 详情区沿用原有字段组织方式，便于保持既有信息密度与测试契约。
       const loginTag = `<span class="subtle-tag">${acct.logged_in ? "已登录" : "未登录"}</span>`;
-      const rateLimitedTag = acct.rate_limited ? '<span class="subtle-tag is-warn acct-rate-limited">429 限流中</span>' : '';
-      const cooldownHtml = renderCooldownBadges(acct.cooldowns);
+      // 整号 429 红色、仅部分模型 429 温和琥珀，并附具体受限模型与恢复时间。
+      const rateLimitedTag = acctCdState.accountLimited
+        ? '<span class="subtle-tag is-err acct-rate-limited acct-429-tag is-account">整号 429 限流</span>'
+        : (acctCdState.partialLimited
+          ? `<span class="subtle-tag is-warn acct-rate-limited acct-429-tag is-partial" title="${escapeHtml(acctPartialTitle)}">部分模型 429</span>`
+          : '');
+      const cooldownHtml = renderCooldownBadges(acctCdState.cooldowns);
       const tokenUsageHtml = renderAccountTokenUsage(acct.token_usage);
       const planPill = acct.plan ? `<span class="plan-pill mono">${escapeHtml(acct.plan)}</span>` : "";
       const acctInfo = acct.account ? `<span class="mono">${escapeHtml(acct.account)}</span>` : "";
@@ -4216,14 +4638,20 @@
 
   function renderCooldownBadges(cooldowns) {
     if (!Array.isArray(cooldowns) || !cooldowns.length) return '';
-    const items = cooldowns.filter(Boolean).map((cd) => {
-      const label = cd.is_429 === false ? '冷却中' : '429 限流';
-      const model = String(cd.model || '未知模型');
+    const items = cooldowns.filter(cd => cd && typeof cd === 'object' && !isPlaceholderCooldown(cd)).map((cd) => {
+      const scope = getCooldownScope(cd);
+      const isAccountScope = scope === 'account';
+      const label = isAccountScope
+        ? (cd.is_429 === false ? '整号冷却' : '整号 429')
+        : (cd.is_429 === false ? '模型冷却' : '模型 429');
+      const rawModel = String(cd.model || '').trim();
+      const model = isAccountScope ? '全部模型' : (cooldownModelDisplayName(cd) || rawModel || '未知模型');
       const untilCn = String(cd.until_cn || cd.until_iso || '').trim();
       const remain = cooldownRemainingText(cd);
       const reason = String(cd.reason || '').trim();
-      const title = [reason, untilCn ? `重置 ${untilCn}` : '', remain].filter(Boolean).join(' · ');
-      return `<span class="acct-cooldown-badge" title="${escapeHtml(title || label)}"><b>${escapeHtml(label)}</b><span class="acct-cooldown-model">${escapeHtml(model)}</span>${untilCn ? `<span class="acct-cooldown-reset">重置 ${escapeHtml(shortCooldownUntil(untilCn))}</span>` : ''}${remain ? `<span class="acct-cooldown-remain mono">${escapeHtml(remain)}</span>` : ''}</span>`;
+      const title = [isAccountScope ? '整号受限' : (rawModel || model), reason, untilCn ? `重置 ${untilCn}` : '', remain].filter(Boolean).join(' · ');
+      const cls = `acct-cooldown-badge ${isAccountScope ? 'is-account' : 'is-partial'}`;
+      return `<span class="${cls}" title="${escapeHtml(title || label)}"><b>${escapeHtml(label)}</b><span class="acct-cooldown-model">${escapeHtml(model)}</span>${untilCn ? `<span class="acct-cooldown-reset">重置 ${escapeHtml(shortCooldownUntil(untilCn))}</span>` : ''}${remain ? `<span class="acct-cooldown-remain mono">${escapeHtml(remain)}</span>` : ''}</span>`;
     }).join('');
     if (!items) return '';
     return `<div class="acct-cooldown-list" role="status">${items}</div>`;
@@ -4340,9 +4768,17 @@
 
   function renderQuotaCard(q) {
     const iconSvg = iconForEngine(q.engine);
-    const cooldownHtml = renderCooldownBadges(q.cooldowns);
+    const qCdState = getAccountCooldownState(q);
+    const cooldownHtml = renderCooldownBadges(qCdState.cooldowns.length ? qCdState.cooldowns : q.cooldowns);
     const tokenUsageHtml = renderAccountTokenUsage(q.token_usage);
-    const rateLimitedTag = q.rate_limited ? '<span class="subtle-tag is-warn acct-rate-limited">429 限流中</span>' : '';
+    const qPartialTitle = qCdState.partialLimited
+      ? `部分模型 429：${(qCdState.modelTitles || []).join('、') || '部分模型'}${qCdState.primary ? ` · ${cooldownRemainingText(qCdState.primary)}` : ''} · 其余/付费模型仍可用`
+      : '';
+    let rateLimitedTag = qCdState.accountLimited
+      ? '<span class="subtle-tag is-err acct-rate-limited acct-429-tag is-account">整号 429 限流</span>'
+      : (qCdState.partialLimited
+        ? `<span class="subtle-tag is-warn acct-rate-limited acct-429-tag is-partial" title="${escapeHtml(qPartialTitle)}">部分模型 429</span>`
+        : '');
     const isIntlWb = isWorkbuddyIntlFree(q.engine, q);
     // 右上角多账号管理快捷按钮（幽灵态，避免与刷新、查额争夺视觉重心）
     const manageAcctBtn = !q.is_custom && state.engineAccounts
@@ -4393,6 +4829,26 @@
 
     // 多账号列表解析放在分支前，单账号场景仍走原有完整渲染。
     const multi = resolveMultiAccountList(q);
+    // 多账号卡头按全组汇总：红色整号不可用数量、琥珀仅部分模型限流数量。
+    if (multi.isMulti && multi.list.length) {
+      const listStates = multi.list.map(a => getAccountCooldownState(a));
+      const blockedCount = listStates.filter(s => s.accountLimited).length;
+      const partialCount = listStates.filter(s => s.partialLimited).length;
+      if (blockedCount > 0) {
+        rateLimitedTag = `<span class="subtle-tag is-err acct-rate-limited acct-429-tag is-account">${blockedCount > 1 ? `${blockedCount} 个整号 429 限流` : '整号 429 限流'}</span>`;
+      } else if (partialCount > 0) {
+        const partialModels = [];
+        const seenPm = new Set();
+        for (const s of listStates) {
+          for (const m of s.modelTitles || []) {
+            const key = String(m).toLowerCase();
+            if (key && !seenPm.has(key)) { seenPm.add(key); partialModels.push(m); }
+          }
+        }
+        const title = `部分模型 429：${partialModels.join('、') || '部分模型'} · 其余/付费模型仍可用`;
+        rateLimitedTag = `<span class="subtle-tag is-warn acct-rate-limited acct-429-tag is-partial" title="${escapeHtml(title)}">${partialCount > 1 ? `${partialCount} 个部分模型 429` : '部分模型 429'}</span>`;
+      }
+    }
 
     // 积分制/周期额度通用卡片：WorkBuddy 国内与国际各自独立一张卡，也复用即时查额能力。
     if (q.display_mode === 'credits' || q.display_mode === 'free_quota' || uiWorkbuddyFamily(q.engine)) {
@@ -4807,7 +5263,13 @@
     }
     state.usageCache = { ...state.usageCache };
     persistUsageSnapshot();
-    if (usageVisible()) redrawUsageView();
+    if (usageVisible()) {
+      redrawUsageView();
+      // 配额局部更新发生在天数切换飞行中时，重绘后必须继续保持目标按钮与切换忙态。
+      if (usageDaysSwitch && usageDaysSwitch.days === Number(state.usageDays) && !usageDaysSwitch.settled) {
+        syncUsageDaysControlsDom(state.usageDays, true);
+      }
+    }
     refreshOverview();
     return true;
   }
@@ -4891,6 +5353,16 @@
   let usageIdentity = 0;
   let accountQuotaRevision = 0;
   let usageLoad = null;
+  let usageWorkbenchBackfillTimer = null;
+  // 供事件层在强刷 busy 期间登记工作台流式广播，收尾后据此补发轻量配额回填。
+  if (typeof window !== 'undefined' && window) {
+    window.noteWorkbenchStreamQuotaRefreshed = forced => {
+      if (usageLoad?.workbenchStream === true) {
+        usageLoad.wsRefreshedDuringFlight = true;
+        if (forced) usageLoad.wsRefreshedForced = true;
+      }
+    };
+  }
   const agyCard = data => data?.quotas?.find(q => q.engine === 'agy');
   const inStandaloneUsage = () => !$('sheetOverlay')?.hidden && /用量与配额|Usage/.test($('sheetTitle')?.textContent || '');
   const usageVisible = inStandaloneUsage;
@@ -5009,12 +5481,49 @@
     syncUsageRefreshFeedback(body);
   }
 
+  // 非真实 DOM 兜底整区渲染缓存：同一统计快照对象与视图状态重复切换时直接复用 HTML，避免双档秒切重复拼接与解析。
+  const usageAnalyticsPaneHtmlCache = new WeakMap();
+  function usageAnalyticsPaneHtmlCacheKey(cache, an, days) {
+    // 仅缓存默认模型排行；账号排行依赖实时账号目录，服务排行依赖配额积分，且价格覆写会改变单价明细。
+    if (usageRankTab() !== 'model') return '';
+    if (!Array.isArray(an?.by_model) || !an.by_model.length) return '';
+    const overrides = state.modelMetadataOverrides;
+    if (overrides && typeof overrides === 'object' && Object.keys(overrides).length) return '';
+    const exitTraffic = Array.isArray(cache?.exit_traffic) ? cache.exit_traffic : [];
+    const exitSig = exitTraffic.map(item => [
+      item?.id, item?.name, item?.short_name, item?.ip, item?.ok === false ? 0 : 1,
+      item?.tx_bytes, item?.rx_bytes, item?.total_conns, item?.blocked_conns,
+    ].join(':')).join('|');
+    return [
+      Number(state.usageDays), Number(days), String(state.usageSelectedDate || ''),
+      usageRankShowAll('model') ? 1 : 0, usageDaysSwitchBusy(an) ? 1 : 0, exitSig,
+    ].join('|');
+  }
+  function cachedUsageAnalyticsPaneHtml(cache, an, days) {
+    const key = usageAnalyticsPaneHtmlCacheKey(cache, an, days);
+    if (!key || !an || typeof an !== 'object') return renderUsageAnalyticsPane(cache);
+    let entries = usageAnalyticsPaneHtmlCache.get(an);
+    const cached = entries?.get(key);
+    if (typeof cached === 'string') return cached;
+    const html = renderUsageAnalyticsPane(cache);
+    if (!entries) {
+      entries = new Map();
+      usageAnalyticsPaneHtmlCache.set(an, entries);
+    }
+    // 单份统计快照只保留少量视图状态缓存，避免长时间交互累积过多字符串。
+    if (entries.size >= 8) entries.delete(entries.keys().next().value);
+    entries.set(key, html);
+    return html;
+  }
+
   // 仅更新消耗统计区域，保留顶部页签栏与两个分段控件的 DOM 节点。
   function redrawUsageAnalyticsPane() {
     const body = usageBody();
     if (!body) return;
     if (body.querySelector?.('[data-usage-workbench]')) {
-      // 新工作台：概览与单账号图表都依赖 analytics，切换天数/统计刷新后局部更新即可。
+      // 新工作台：真实 DOM 下切换天数只局部重绘右侧详情并同步左栏概览副标题，保留目录节点与滚动位置；非真实 DOM 兜底整区重建。
+      const workbenchRoot = body.querySelector('[data-usage-workbench]');
+      if (typeof workbenchRoot?.getBoundingClientRect === 'function' && redrawUsageDetailOnly()) return;
       redrawUsageWorkbench();
       return;
     }
@@ -5026,21 +5535,24 @@
     const prevScrollTop = typeof body.scrollTop === 'number' && body.scrollTop > 0 ? body.scrollTop : 0;
     const detailsState = captureUsageDetailsState(pane);
     const previousNumbers = captureUsageNumbers(pane);
+    const sliderHostsBefore = captureUsageSliderHosts(pane);
     const trendBody = pane.querySelector?.('.usage-trend-body');
     const details = pane.querySelector?.('#usageScopeDetails');
     const rankingBody = details?.querySelector?.('.usage-ranking-body');
     if (isRealDom && trendBody && details && rankingBody) {
       const an = currentUsageAnalytics(state.usageCache);
-      trendBody.innerHTML = `${renderTrendPanel(an.daily || [], an.totals || {}, Number(an.days || state.usageDays || 7))}${renderTrendSvg(an.daily || [])}`;
-      syncUsageDaysControlsDom(state.usageDays, false);
+      trendBody.innerHTML = `${renderTrendPanel(an.daily || [], an.totals || {}, usageAnalyticsWindowDays(an, state.usageDays))}${renderTrendSvg(an.daily || [])}`;
+      syncUsageDaysControlsDom(state.usageDays, usageDaysSwitchBusy(an));
       updateUsageRankingDom(details, an, state.usageCache.by_model, an);
     } else {
-      // 首次渲染或非真实 DOM 环境没有可保活的骨架，保留整区渲染兜底。
-      pane.innerHTML = renderUsageAnalyticsPane(state.usageCache);
+      // 首次渲染或非真实 DOM 环境没有可保活的骨架，保留整区渲染兜底并复用同快照 HTML。
+      const an = currentUsageAnalytics(state.usageCache);
+      pane.innerHTML = cachedUsageAnalyticsPaneHtml(state.usageCache, an, usageAnalyticsWindowDays(an, state.usageDays));
     }
     restoreUsageDetailsState(pane, detailsState);
     syncUsageMotionNumbers(pane, previousNumbers);
-    syncMotionSliders();
+    // 局部 patch 未新增/销毁滑块宿主时跳过全页强制同步回流。
+    if (usageSliderHostsChanged(sliderHostsBefore, pane)) syncMotionSliders();
     if (prevScrollTop > 0) body.scrollTop = prevScrollTop;
   }
 
@@ -5048,15 +5560,112 @@
   function usageAnalyticsSignature(an) {
     if (!an || typeof an !== 'object') return '';
     const last = Array.isArray(an.daily) ? an.daily.at(-1) : null;
-    return JSON.stringify([Number(an.days || 0), an.totals || null, Array.isArray(an.daily) ? an.daily.length : 0, last?.date || '', last?.tokens || 0, last?.cost_usd || 0, Array.isArray(an.by_model) ? an.by_model.length : 0]);
+    return JSON.stringify([Number(an.days || 0), an.totals || null, Array.isArray(an.daily) ? an.daily.length : 0, last?.date || '', last?.tokens || 0, last?.cost_usd || 0, Array.isArray(an.by_model) ? an.by_model.length : 0, an.date_key || '', an.revision || '']);
+  }
+  // 不含 revision 的实质内容签名：后台仅 revision 递增而数据未变时可跳过第二次 DOM 重绘。
+  function usageAnalyticsContentSignature(an) {
+    if (!an || typeof an !== 'object') return '';
+    const last = Array.isArray(an.daily) ? an.daily.at(-1) : null;
+    const tot = an.totals || {};
+    return JSON.stringify([
+      Number(an.days || 0),
+      positive(tot.turns),
+      positive(tot.today_tokens),
+      positive(tot.total_tokens ?? tot.tokens),
+      positive(tot.input_tokens),
+      positive(tot.cached_tokens),
+      positive(tot.output_tokens),
+      positive(tot.cost_usd),
+      positive(tot.cache_hit_pct),
+      Array.isArray(an.daily) ? an.daily.length : 0,
+      last?.date || '',
+      positive(last?.tokens),
+      positive(last?.turns),
+      positive(last?.cost_usd),
+      Array.isArray(an.by_model) ? an.by_model.length : 0,
+      Array.isArray(an.by_engine) ? an.by_engine.length : 0,
+      Array.isArray(an.by_account) ? an.by_account.length : 0,
+    ]);
   }
 
   function persistUsageSnapshot() {
     try {
       if (!state.usageCache) return;
       state.usageCache.cache_schema_version = USAGE_CACHE_SCHEMA_VERSION;
-      localStorage.setItem(usageStorageKey, JSON.stringify(state.usageCache));
+      // 记录当前选中的窗口天数，供重开弹窗时恢复按钮与归档快照一致。
+      state.usageCache.selected_days = state.usageDays;
+      if (!usagePersistIsRealBrowser()) {
+        // Node VM 单测无真实 DOM，保持同步落盘便于断言与即时恢复。
+        localStorage.setItem(usageStorageKey, serializeUsageSnapshot());
+        return;
+      }
+      scheduleUsageSnapshotPersist();
     } catch (_) {}
+  }
+  // 真实浏览器判定：仅当存在 HTMLElement 且 body 为真实节点时才启用空闲异步落盘。
+  function usagePersistIsRealBrowser() {
+    return typeof window !== 'undefined' && typeof document !== 'undefined'
+      && Boolean(window.HTMLElement) && document.body instanceof window.HTMLElement;
+  }
+  let usagePersistTimer = null;
+  let usagePersistIdleHandle = null;
+  let usagePersistPending = false;
+  function serializeUsageSnapshot() {
+    if (!state.usageCache) return '';
+    // 序列化时省略与 analytics 同引用的顶层 usage 副本，内存别名关系不变。
+    const {usage: _omitUsage, ...snapshot} = state.usageCache;
+    return JSON.stringify(snapshot);
+  }
+  function cancelScheduledUsagePersist() {
+    if (usagePersistTimer !== null && typeof clearTimeout === 'function') clearTimeout(usagePersistTimer);
+    usagePersistTimer = null;
+    if (usagePersistIdleHandle !== null && typeof window !== 'undefined'
+      && typeof window.cancelIdleCallback === 'function') {
+      try { window.cancelIdleCallback(usagePersistIdleHandle); } catch (_) {}
+    }
+    usagePersistIdleHandle = null;
+  }
+  function flushUsageSnapshotSync() {
+    cancelScheduledUsagePersist();
+    usagePersistPending = false;
+    try {
+      if (!state.usageCache) return;
+      state.usageCache.cache_schema_version = USAGE_CACHE_SCHEMA_VERSION;
+      state.usageCache.selected_days = state.usageDays;
+      const serialized = serializeUsageSnapshot();
+      if (serialized) localStorage.setItem(usageStorageKey, serialized);
+    } catch (_) {}
+  }
+  function scheduleUsageSnapshotPersist() {
+    usagePersistPending = true;
+    // 重复调用合并为一次落盘，避免连续切换天数时反复序列化大快照。
+    cancelScheduledUsagePersist();
+    const run = () => {
+      usagePersistTimer = null;
+      usagePersistIdleHandle = null;
+      if (!usagePersistPending) return;
+      usagePersistPending = false;
+      try {
+        const serialized = serializeUsageSnapshot();
+        if (serialized) localStorage.setItem(usageStorageKey, serialized);
+      } catch (_) {}
+    };
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      usagePersistIdleHandle = window.requestIdleCallback(run, {timeout: 600});
+    } else if (typeof setTimeout === 'function') {
+      usagePersistTimer = setTimeout(run, 80);
+    } else {
+      run();
+    }
+  }
+  // 页面隐藏或卸载前同步冲刷待落盘快照，避免异步空闲回调丢失最后一次切换。
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', flushUsageSnapshotSync);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) flushUsageSnapshotSync();
+    });
   }
 
   // 身份变更只清理目标账号的旧 429：保留其他账号冷却与 SWR 首屏，避免整个用量缓存被清空。
@@ -5229,12 +5838,141 @@
     return syncEngineAccountQuota('agy', quota);
   }
 
+  // 冷却匹配键：按 bucket + until 对齐新旧冷却项，用于继承 cd.cycle_usage。
+  function cooldownMergeKey(cd) {
+    if (!cd || typeof cd !== 'object') return '';
+    const bucket = String(cd.bucket ?? cd.model ?? '').trim();
+    const until = String(cd.until ?? cd.until_iso ?? '').trim();
+    return `${bucket}|${until}`;
+  }
+  // 活跃冷却判定：剔除占位冷却与已过期项，避免把过期 429 周期继续上屏。
+  function isActiveCooldownEntry(cd) {
+    if (!cd || typeof cd !== 'object' || isPlaceholderCooldown(cd)) return false;
+    return cooldownRemainingSeconds(cd) > 0;
+  }
+  // 新卡是否仍处于 429 活跃态：冷却明细非空或仍带限流标记。
+  function hasActive429State(card) {
+    if (!card || typeof card !== 'object') return false;
+    if (Array.isArray(card.cooldowns) && card.cooldowns.some(isActiveCooldownEntry)) return true;
+    if (card.account_rate_limited === true || card.partial_rate_limited === true) return true;
+    return card.rate_limited === true && !(Array.isArray(card.cooldowns) && card.cooldowns.length);
+  }
+  // 引擎归属匹配：WorkBuddy 家族的中国站与国际站账号互通。
+  function usageEngineFamilyMatch(left, right) {
+    const a = String(left || '').trim();
+    const b = String(right || '').trim();
+    if (!a || !b) return false;
+    return a === b || (uiWorkbuddyFamily(a) && uiWorkbuddyFamily(b));
+  }
+  // 账号归属匹配：兼容 account_id、id 与顶层激活账号字段。
+  function usageAccountIdMatch(card, accountId) {
+    const target = String(accountId ?? '').trim();
+    if (!target || !card || typeof card !== 'object') return false;
+    return [card.account_id, card.id, card.active_account_id]
+      .some(value => String(value ?? '').trim() === target);
+  }
+  // 将 analytics_only 返回的 account_cycles 原位合并回配额缓存，补齐周期消耗与冷却周期。
+  function applyAccountCyclesToCache(cache, accountCycles) {
+    if (!cache || typeof cache !== 'object' || !Array.isArray(accountCycles) || !accountCycles.length) return false;
+    let changed = false;
+    const applyToTarget = (target, item) => {
+      if (!target || typeof target !== 'object' || !item) return;
+      const incomingCycle = item.cycle_usage && typeof item.cycle_usage === 'object' ? item.cycle_usage : null;
+      if (incomingCycle) {
+        target.cycle_usage = incomingCycle;
+        changed = true;
+      }
+      const incomingCds = Array.isArray(item.cooldowns)
+        ? item.cooldowns.filter(cd => cd && typeof cd === 'object' && cd.cycle_usage && isActiveCooldownEntry(cd))
+        : [];
+      if (!incomingCds.length) return;
+      if (!Array.isArray(target.cooldowns)) target.cooldowns = [];
+      for (const incoming of incomingCds) {
+        const key = cooldownMergeKey(incoming);
+        const hit = target.cooldowns.find(cd => cd && typeof cd === 'object' && cooldownMergeKey(cd) === key);
+        if (!hit) {
+          target.cooldowns.push({...incoming});
+          changed = true;
+        } else if (hit.cycle_usage !== incoming.cycle_usage) {
+          hit.cycle_usage = incoming.cycle_usage;
+          changed = true;
+        }
+      }
+    };
+    const quotas = Array.isArray(cache.quotas) ? cache.quotas : [];
+    for (const item of accountCycles) {
+      if (!item || typeof item !== 'object') continue;
+      const itemEngine = String(item.engine || '').trim();
+      const itemAccount = String(item.account_id ?? '').trim();
+      if (!itemAccount) continue;
+      for (const q of quotas) {
+        if (!q || !usageEngineFamilyMatch(q.engine, itemEngine)) continue;
+        // 顶层激活卡仅在账号归属一致时回填，避免多账号卡串号。
+        if (usageAccountIdMatch(q, itemAccount)) applyToTarget(q, item);
+        for (const child of Array.isArray(q.accounts_quotas) ? q.accounts_quotas : []) {
+          if (child && typeof child === 'object' && usageAccountIdMatch(child, itemAccount)) applyToTarget(child, item);
+        }
+      }
+      for (const [engineId, bucket] of Object.entries(state.accountQuotas || {})) {
+        if (!usageEngineFamilyMatch(engineId, itemEngine)) continue;
+        for (const acct of Array.isArray(bucket?.accounts) ? bucket.accounts : []) {
+          if (acct && typeof acct === 'object' && usageAccountIdMatch(acct, itemAccount)) applyToTarget(acct, item);
+        }
+      }
+    }
+    return changed;
+  }
+  // quotas_only 响应缺失周期与 Token 明细时，从同账号旧卡继承，防止 429 周期被回填冲掉。
+  function preserveQuotaCycleFields(nextCard, oldCards) {
+    if (!nextCard || typeof nextCard !== 'object') return;
+    const olds = (Array.isArray(oldCards) ? oldCards : [oldCards])
+      .filter(card => card && typeof card === 'object');
+    if (!olds.length) return;
+    if (nextCard.token_usage == null) {
+      const oldToken = olds.find(card => card.token_usage != null)?.token_usage;
+      if (oldToken != null) nextCard.token_usage = oldToken;
+    }
+    if (nextCard.cycle_usage == null) {
+      const oldCycle = olds.find(card => card.cycle_usage != null)?.cycle_usage;
+      if (oldCycle != null) {
+        // 429 已解除时不再保留基于旧冷却推算的精确周期。
+        const staleCooldownCycle = oldCycle.source === 'cooldown' && !hasActive429State(nextCard);
+        if (!staleCooldownCycle) nextCard.cycle_usage = oldCycle;
+      }
+    }
+    if (!Array.isArray(nextCard.cooldowns) || !nextCard.cooldowns.length) return;
+    for (const cd of nextCard.cooldowns) {
+      if (!cd || typeof cd !== 'object' || cd.cycle_usage) continue;
+      const key = cooldownMergeKey(cd);
+      if (!key) continue;
+      for (const old of olds) {
+        const hit = (Array.isArray(old.cooldowns) ? old.cooldowns : [])
+          .find(oldCd => oldCd && typeof oldCd === 'object' && oldCd.cycle_usage && cooldownMergeKey(oldCd) === key);
+        if (hit) {
+          cd.cycle_usage = hit.cycle_usage;
+          break;
+        }
+      }
+    }
+  }
+  // 仅在用量工作台已挂载时重绘详情区，避免纯数据调用触发无 DOM 异常。
+  function redrawUsageDetailIfMounted() {
+    try {
+      if (typeof usageVisible === 'function' && usageVisible()
+        && usageBody()?.querySelector?.('[data-usage-workbench]')) {
+        redrawUsageDetailOnly();
+      }
+    } catch (_) {}
+  }
+
   function applyUsageSummary(data, revision, acctRev) {
     if (!data || typeof data !== 'object') return;
     // 必须在 quotas_only 回填旧统计之前判断是否真正带回新统计，避免把旧快照误当新鲜数据清脏。
     const quotasOnly = data.quotas_only === true;
     const hasFreshAnalytics = Boolean(data.analytics || data.usage);
     const previousCache = state.usageCache;
+    const previousAnalyticsStale = state.usageAnalyticsStale === true;
+    const previousAnalyticsForQuota = previousCache?.analytics || previousCache?.usage || null;
     // 配额轻量响应不带统计：原位保留统计与多窗口归档，切回统计页无需重算。
     // 并行统计先回时 analytics 可能已合并进来，缺失的归档与出口仍须沿用旧快照。
     if (quotasOnly && previousCache) {
@@ -5252,6 +5990,54 @@
       if (data.gateways === undefined) data.gateways = previousCache.gateways;
       if (data.active_cooldowns === undefined) data.active_cooldowns = previousCache.active_cooldowns;
       if (data.custom_providers === undefined) data.custom_providers = previousCache.custom_providers;
+      // quotas_only=1 卡片不含 cycle_usage 与 token_usage：按同引擎同账号从旧缓存找回并原位保留。
+      const previousQuotas = Array.isArray(previousCache.quotas) ? previousCache.quotas : [];
+      const findOldCards = (engine, accountId) => {
+        const targetId = String(accountId ?? '').trim();
+        const cards = [];
+        const pushCard = card => {
+          if (card && typeof card === 'object' && !cards.includes(card)) cards.push(card);
+        };
+        for (const oldQ of previousQuotas) {
+          if (!oldQ || !usageEngineFamilyMatch(oldQ.engine, engine)) continue;
+          if (targetId && usageAccountIdMatch(oldQ, targetId)) pushCard(oldQ);
+          for (const child of Array.isArray(oldQ.accounts_quotas) ? oldQ.accounts_quotas : []) {
+            if (!child || typeof child !== 'object') continue;
+            const childId = String(child.account_id ?? child.id ?? '').trim();
+            if (targetId && childId === targetId) pushCard(child);
+          }
+        }
+        for (const [engineId, bucket] of Object.entries(state.accountQuotas || {})) {
+          if (!usageEngineFamilyMatch(engineId, engine)) continue;
+          for (const acct of Array.isArray(bucket?.accounts) ? bucket.accounts : []) {
+            if (!acct || typeof acct !== 'object') continue;
+            const acctId = String(acct.account_id ?? acct.id ?? '').trim();
+            if (targetId && acctId === targetId) pushCard(acct);
+          }
+        }
+        return cards;
+      };
+      for (const nextQ of Array.isArray(data.quotas) ? data.quotas : []) {
+        if (!nextQ || typeof nextQ !== 'object') continue;
+        const nextAccounts = Array.isArray(nextQ.accounts_quotas) ? nextQ.accounts_quotas : [];
+        const activeChild = nextAccounts.find(child => child && child.is_active === true);
+        const topId = String(nextQ.active_account_id || nextQ.account_id
+          || activeChild?.account_id || activeChild?.id
+          || (nextAccounts.length === 1 ? (nextAccounts[0]?.account_id ?? nextAccounts[0]?.id ?? '') : '') || '').trim();
+        const topOld = findOldCards(nextQ.engine, topId);
+        // 单账号旧卡缺少账号标识时，按同引擎顶层卡兜底继承。
+        if (!topOld.length && !topId) {
+          const fallback = previousQuotas.find(oldQ => oldQ && usageEngineFamilyMatch(oldQ.engine, nextQ.engine));
+          if (fallback) topOld.push(fallback);
+        }
+        preserveQuotaCycleFields(nextQ, topOld);
+        for (const nextChild of nextAccounts) {
+          if (!nextChild || typeof nextChild !== 'object') continue;
+          const childId = String(nextChild.account_id ?? nextChild.id ?? '').trim();
+          const oldCards = childId ? findOldCards(nextQ.engine, childId) : [];
+          if (oldCards.length) preserveQuotaCycleFields(nextChild, oldCards);
+        }
+      }
     }
     data.cache_schema_version = USAGE_CACHE_SCHEMA_VERSION;
     // 后端新旧字段兼容：usage 与 analytics 始终指向同一份统计对象。
@@ -5276,15 +6062,36 @@
     }
     mergeUsageAnalyticsByDays(state.usageCache, data);
     state.usageCache = data;
+    if (Array.isArray(data.account_cycles) && data.account_cycles.length) {
+      // 完整汇总若携带 account_cycles，同样原位回填并刷新已挂载详情。
+      applyAccountCyclesToCache(state.usageCache, data.account_cycles);
+      redrawUsageDetailIfMounted();
+    }
     state.usageStale = false;
     if (hasFreshAnalytics) {
       state.usageAnalyticsStale = false;
       ++usageAnalyticsSeq;
     } else if (quotasOnly) {
-      // quotas_only 只代表配额新鲜，统计仍需在首次打开面板时单独拉取。
-      state.usageAnalyticsStale = true;
+      // quotas_only 只代表配额新鲜：继承的统计必须与当前窗口同日同档、可证明为今日数据且原本新鲜时才保持新鲜。
+      const inherited = previousAnalyticsForQuota;
+      const todayKey = getTodayDateKeyCn();
+      const sameWindow = Boolean(inherited) && Number(inherited?.days) === Number(state.usageDays);
+      const sameDay = Boolean(inherited) && usageAnalyticsDateKey(inherited, todayKey) === todayKey;
+      state.usageAnalyticsStale = !(sameWindow && sameDay && !previousAnalyticsStale);
     }
     persistUsageSnapshot();
+    // 统计视图可见但缓存统计与按钮窗口不一致且没有同目标切换在途时，自动补拉轻量统计自愈对齐。
+    const currentDays = Number(state.usageDays);
+    const cachedAnalytics = state.usageCache?.analytics || state.usageCache?.usage;
+    const sameTargetSwitch = Boolean(usageDaysSwitch && Number(usageDaysSwitch.days) === currentDays && !usageDaysSwitch.settled);
+    // 仅完整页面环境可判断弹窗可见性；孤立加载本模块的单测缺少 $ 助手时跳过自动补拉。
+    const analyticsViewVisible = typeof $ === 'function' && usageVisible()
+      && (state.usageTab === 'analytics' || Boolean(usageBody()?.querySelector?.('[data-usage-workbench]')));
+    if (analyticsViewVisible && [7, 30].includes(currentDays)
+      && Number(cachedAnalytics?.days) !== currentDays && !sameTargetSwitch
+      && typeof refreshUsageAnalyticsOnly === 'function') {
+      void refreshUsageAnalyticsOnly({force: true, days: currentDays});
+    }
   }
 
   function redrawEngineQuota() {
@@ -5402,6 +6209,7 @@
     window.quotaCardRefreshing = quotaCardRefreshing;
     window.refreshUsageAnalyticsOnly = refreshUsageAnalyticsOnly;
     window.formatFriendlyModelName = formatFriendlyModelName;
+    window.resolveUsageModelBilling = resolveUsageModelBilling;
   }
   if (typeof globalThis !== 'undefined') {
     globalThis.applyQuotaCardUpdate = applyQuotaCardUpdate;
@@ -5413,6 +6221,7 @@
     globalThis.syncUsageRefreshFeedback = syncUsageRefreshFeedback;
     globalThis.refreshUsageAnalyticsOnly = refreshUsageAnalyticsOnly;
     globalThis.formatFriendlyModelName = formatFriendlyModelName;
+    globalThis.resolveUsageModelBilling = resolveUsageModelBilling;
   }
 
   function usageRefreshButtonState() {
@@ -5540,11 +6349,92 @@
     }
     return candidate;
   }
+  // 用量统计新鲜度校验：跨天旧档与同日漂移旧档都不得当作同源缓存复用。
+  function usageAnalyticsDateKey(an, todayKey = getTodayDateKeyCn()) {
+    const explicit = String(an?.date_key ?? '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(explicit)) return explicit;
+    const daily = Array.isArray(an?.daily) ? an.daily : [];
+    const last = daily.at(-1);
+    if (!last) return '';
+    return normalizeUsageDayKey(last?.date, todayKey);
+  }
+  // 后端 revision 形如 "<ext>:<local>"，解析为两个整数用于先后比较。
+  function parseUsageRevision(rev) {
+    if (typeof rev !== 'string') return null;
+    const m = rev.trim().match(/^(\d+):(\d+)$/);
+    if (!m) return null;
+    const ext = Number(m[1]);
+    const local = Number(m[2]);
+    if (!Number.isSafeInteger(ext) || !Number.isSafeInteger(local)) return null;
+    return [ext, local];
+  }
+  function compareUsageRevision(a, b) {
+    const pa = Array.isArray(a) ? a : parseUsageRevision(a);
+    const pb = Array.isArray(b) ? b : parseUsageRevision(b);
+    if (!pa || !pb) return 0;
+    if (pa[0] !== pb[0]) return pa[0] < pb[0] ? -1 : 1;
+    if (pa[1] !== pb[1]) return pa[1] < pb[1] ? -1 : 1;
+    return 0;
+  }
+  // 旧 localStorage 快照可能既无 date_key 也无 revision，只要 daily 末日不是今天同样视为跨天过期。
+  function isUsageAnalyticsStaleDay(an, todayKey = getTodayDateKeyCn()) {
+    if (!an || typeof an !== 'object') return false;
+    const dateKey = usageAnalyticsDateKey(an, todayKey);
+    if (dateKey && dateKey !== todayKey) return true;
+    return false;
+  }
+  // 判断旧归档 candidate 相对最新参考 reference 是否新鲜同源。
+  function isUsageAnalyticsCompatible(candidate, reference, todayKey = getTodayDateKeyCn()) {
+    if (!candidate || typeof candidate !== 'object') return false;
+    if (!reference || typeof reference !== 'object') return true;
+    if (isUsageAnalyticsStaleDay(candidate, todayKey)) return false;
+    const candKey = usageAnalyticsDateKey(candidate, todayKey);
+    const refKey = usageAnalyticsDateKey(reference, todayKey);
+    if (candKey && refKey && candKey !== refKey) return false;
+    const candRev = parseUsageRevision(candidate.revision);
+    const refRev = parseUsageRevision(reference.revision);
+    if (refRev) {
+      if (!candRev || compareUsageRevision(candRev, refRev) < 0) return false;
+    } else if (!candRev) {
+      // 双方均无 revision 时只能靠同日末日桶核对是否发生漂移。
+      const candLast = Array.isArray(candidate.daily) && candidate.daily.length ? candidate.daily.at(-1) : null;
+      const refLast = Array.isArray(reference.daily) && reference.daily.length ? reference.daily.at(-1) : null;
+      if (candKey && refKey && candKey === refKey && candLast && refLast) {
+        const drifted = ['tokens', 'turns', 'cost_usd'].some(field =>
+          positive(candLast[field]) !== positive(refLast[field]));
+        if (drifted) return false;
+      }
+    }
+    return true;
+  }
   function usageDateKeysCn(days, todayKey = getTodayDateKeyCn()) {
     const count = Math.max(1, Number(days) === 30 ? 30 : 7);
     const keys = [];
     for (let i = count - 1; i >= 0; i -= 1) keys.push(shiftUsageDateKeyCn(todayKey, -i));
     return keys;
+  }
+  function usageRateNumber(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+  }
+  function usageBillingMetaFromRow(row) {
+    const src = row && typeof row === 'object' ? row : {};
+    return {
+      billing: String(src.billing ?? '').trim(),
+      rate: usageRateNumber(src.rate),
+      limited_free: src.limited_free === true,
+      rate_tag: String(src.rate_tag ?? '').trim(),
+    };
+  }
+  function mergeUsageBillingMeta(target, source) {
+    if (!target || !source) return target;
+    const src = usageBillingMetaFromRow(source);
+    if (!target.billing && src.billing) target.billing = src.billing;
+    if (target.rate == null && src.rate != null) target.rate = src.rate;
+    if (!target.limited_free && src.limited_free) target.limited_free = true;
+    if (!target.rate_tag && src.rate_tag) target.rate_tag = src.rate_tag;
+    return target;
   }
   function normalizeUsageModels(models) {
     const map = new Map();
@@ -5558,6 +6448,7 @@
       const total = positive(item.total_tokens ?? item.tokens) || (input + output);
       const calls = positive(item.calls ?? item.turns ?? item.turn_count);
       const cost = positive(item.cost_usd);
+      const meta = usageBillingMetaFromRow(item);
       const slot = map.get(model);
       if (slot) {
         slot.input_tokens += input;
@@ -5567,8 +6458,9 @@
         slot.total_tokens += total;
         slot.calls += calls;
         slot.cost_usd += cost;
+        mergeUsageBillingMeta(slot, meta);
       } else {
-        map.set(model, {model, input_tokens: input, cached_tokens: cached, output_tokens: output, reasoning_tokens: reasoning, total_tokens: total, calls, cost_usd: cost});
+        map.set(model, {model, input_tokens: input, cached_tokens: cached, output_tokens: output, reasoning_tokens: reasoning, total_tokens: total, calls, cost_usd: cost, ...meta});
       }
     }
     return [...map.values()]
@@ -5656,7 +6548,7 @@
     };
   }
   function getAccountDailySeries(data, engine, accountId, days = state.usageDays) {
-    const targetDays = Number(days) === 30 ? 30 : 7;
+    const targetDays = usageAnalyticsWindowDays(currentUsageAnalytics(data), days);
     const todayKey = getTodayDateKeyCn();
     const keys = usageDateKeysCn(targetDays, todayKey);
     const an = currentUsageAnalytics(data);
@@ -5687,8 +6579,11 @@
   }
   function resolveUsageTodayTokens(data, todayKey = getTodayDateKeyCn()) {
     const an = currentUsageAnalytics(data);
-    const totals = an?.totals || {};
+    const daily = Array.isArray(an?.daily) ? an.daily : [];
     const todayDay = findUsageTodayDay(data, todayKey);
+    // 有每日明细却找不到今日桶时今日消耗就是 0，绝不回读 totals.today_tokens 制造矛盾。
+    if (daily.length && !todayDay) return 0;
+    const totals = an?.totals || {};
     const candidates = [positive(totals.today_tokens), positive(todayDay?.tokens)];
     if (todayDay && Array.isArray(todayDay.by_account)) {
       candidates.push(todayDay.by_account.reduce((sum, row) => sum + positive(row?.total_tokens ?? row?.tokens), 0));
@@ -5697,6 +6592,10 @@
   }
   function resolveUsageEngineTodayTokens(data, engine, accounts = [], todayKey = getTodayDateKeyCn()) {
     const an = currentUsageAnalytics(data);
+    const daily = Array.isArray(an?.daily) ? an.daily : [];
+    const todayDay = findUsageTodayDay(data, todayKey);
+    // 有每日明细却缺今日桶时引擎今日消耗同样归零，不再回读 by_engine.today_tokens。
+    if (daily.length && !todayDay) return 0;
     const targetEngine = String(engine || '').trim();
     const matchEngine = value => {
       const e = String(value || '').trim();
@@ -5707,7 +6606,6 @@
     if (byEngine && byEngine.today_tokens != null && Number.isFinite(Number(byEngine.today_tokens))) {
       candidates.push(positive(byEngine.today_tokens));
     }
-    const todayDay = findUsageTodayDay(data, todayKey);
     if (todayDay) {
       const dayEngineRow = (Array.isArray(todayDay.by_engine) ? todayDay.by_engine : []).find(row => row && matchEngine(row.engine));
       if (dayEngineRow) {
@@ -5726,7 +6624,7 @@
     return candidates.length ? Math.max(0, ...candidates) : 0;
   }
   function getAccountRangeUsage(data, engine, accountId, days = state.usageDays) {
-    const targetDays = Number(days) === 30 ? 30 : 7;
+    const targetDays = usageAnalyticsWindowDays(currentUsageAnalytics(data), days);
     const series = getAccountDailySeries(data, engine, accountId, targetDays);
     const modelMap = new Map();
     let totalTokens = 0, costUsd = 0, calls = 0, inputTokens = 0, cachedTokens = 0, outputTokens = 0, reasoningTokens = 0;
@@ -5748,6 +6646,7 @@
           slot.total_tokens += positive(model.total_tokens);
           slot.calls += positive(model.calls);
           slot.cost_usd += positive(model.cost_usd);
+          mergeUsageBillingMeta(slot, model);
         } else {
           modelMap.set(model.model, {...model});
         }
@@ -5823,7 +6722,15 @@
       else if (Array.isArray(q.accounts_quotas) && q.accounts_quotas.length) rawAccounts = q.accounts_quotas;
       let accounts;
       if (rawAccounts.length > 1) {
-        accounts = rawAccounts.filter(Boolean).map(acct => ({...q, ...acct, engine}));
+        accounts = rawAccounts.filter(Boolean).map(acct => {
+          const merged = {...q, ...acct, engine};
+          // 仅活跃账号可继承卡级 429 标记；非活跃账号自身未显式下发时清零，避免整卡限流串号。
+          const isActiveAcct = merged.is_active === true;
+          if (!Object.prototype.hasOwnProperty.call(acct, 'rate_limited')) merged.rate_limited = isActiveAcct ? q.rate_limited === true : false;
+          if (!Object.prototype.hasOwnProperty.call(acct, 'account_rate_limited')) merged.account_rate_limited = isActiveAcct ? q.account_rate_limited === true : false;
+          if (!Object.prototype.hasOwnProperty.call(acct, 'partial_rate_limited')) merged.partial_rate_limited = isActiveAcct ? q.partial_rate_limited === true : false;
+          return merged;
+        });
       } else if (rawAccounts.length === 1) {
         accounts = [{...q, ...rawAccounts[0], engine, is_active: rawAccounts[0].is_active !== undefined ? rawAccounts[0].is_active : true}];
       } else {
@@ -5858,6 +6765,10 @@
             credits: id === activeId ? q.credits : undefined,
             checkin: id === activeId ? q.checkin : undefined,
             cooldowns: id === activeId ? q.cooldowns : [],
+            // 非活跃账号严禁通过 ...q 继承卡级 429 标记，显式清零避免伪造「当前账号」占位限流。
+            rate_limited: id === activeId ? q.rate_limited === true : false,
+            account_rate_limited: id === activeId ? q.account_rate_limited === true : false,
+            partial_rate_limited: id === activeId ? q.partial_rate_limited === true : false,
           });
           existingIds.add(id);
         }
@@ -6231,7 +7142,7 @@
   }
   function accountRowSubText(engine, q, acct, data) {
     const parts = [];
-    const days = Number(state.usageDays) === 30 ? 30 : 7;
+    const days = usageAnalyticsWindowDays(currentUsageAnalytics(data), state.usageDays);
     const range = getAccountRangeUsage(data, engine, workbenchAccountId(acct), days);
     const topModel = range.models[0];
     if (topModel) {
@@ -6276,25 +7187,21 @@
     if (Array.isArray(data?.active_cooldowns)) for (const cd of data.active_cooldowns) push(cd);
     for (const entry of model?.engineEntries || []) {
       const q = entry.quota;
-      if (q?.rate_limited && !(Array.isArray(q.cooldowns) && q.cooldowns.length)) {
-        push({engine: entry.engine, account_id: q.active_account_id || entry.accounts.find(a => a.is_active)?.account_id || '', is_429: true, model: '当前账号'});
+      // 旧数据无冷却明细时仅兜底真实整号受限，不再伪造 {model:'当前账号'} 占位对象。
+      if (q?.rate_limited && q?.partial_rate_limited !== true && !(Array.isArray(q.cooldowns) && q.cooldowns.length)) {
+        push({engine: entry.engine, account_id: q.active_account_id || entry.accounts.find(a => a.is_active)?.account_id || '', is_429: true, scope: 'account', bucket: 'all', model: ''});
       }
       if (Array.isArray(q?.cooldowns) && entry.accounts.length <= 1) {
         for (const cd of q.cooldowns) push(cd, entry.engine, entry.accounts[0]?.account_id || '');
       }
       for (const acct of entry.accounts) {
         if (Array.isArray(acct.cooldowns)) for (const cd of acct.cooldowns) push(cd, entry.engine, acct.account_id);
-        if (acct.rate_limited && !(Array.isArray(acct.cooldowns) && acct.cooldowns.length)) {
-          push({engine: entry.engine, account_id: acct.account_id, is_429: true, model: '当前账号'}, entry.engine, acct.account_id);
+        if (acct.rate_limited && acct.partial_rate_limited !== true && !(Array.isArray(acct.cooldowns) && acct.cooldowns.length)) {
+          push({engine: entry.engine, account_id: acct.account_id, is_429: true, scope: 'account', bucket: 'all', model: ''}, entry.engine, acct.account_id);
         }
       }
     }
-    const seconds = cd => {
-      const raw = Number(cd?.remaining_sec);
-      if (Number.isFinite(raw)) return raw;
-      const ms = quotaTimestamp(cd?.until ?? cd?.until_iso);
-      return ms === null ? Infinity : Math.max(0, (ms - Date.now()) / 1000);
-    };
+    const seconds = cd => cooldownRemainingSeconds(cd);
     return list.sort((a, b) => seconds(a) - seconds(b));
   }
   function collectAccountCooldowns(data, engine, q, acct) {
@@ -6307,9 +7214,21 @@
       seen.add(key);
       list.push(cd);
     };
-    if (Array.isArray(acct?.cooldowns)) for (const cd of acct.cooldowns) push(cd);
-    if ((!acct?.cooldowns || !acct.cooldowns.length) && Array.isArray(q?.cooldowns)) for (const cd of q.cooldowns) push(cd);
     const targetId = workbenchAccountId(acct);
+    const matchesTarget = cd => {
+      const cdAccount = String(cd?.account_id ?? cd?.account ?? '').trim();
+      if (cdAccount) {
+        return cdAccount === targetId || cdAccount === String(acct?.account_id ?? '').trim();
+      }
+      return Boolean(acct?.is_active) || !(Array.isArray(q?.accounts_quotas) && q.accounts_quotas.length > 1);
+    };
+    if (Array.isArray(acct?.cooldowns)) {
+      for (const cd of acct.cooldowns) push(cd);
+    } else if (Array.isArray(q?.cooldowns)) {
+      for (const cd of q.cooldowns) {
+        if (matchesTarget(cd)) push(cd);
+      }
+    }
     for (const cd of Array.isArray(data?.active_cooldowns) ? data.active_cooldowns : []) {
       if (!cd || typeof cd !== 'object') continue;
       const cdEngine = String(cd.engine || '').trim();
@@ -6320,42 +7239,178 @@
     }
     return list;
   }
+  // 紧凑折算次数：不足 1 次显示 <1 次，万次以内带千分位，过万折算为 54.7k 次。
+  function formatApproxCallsShort(approxCalls, credits) {
+    if (!(Number(credits) > 0)) return '0 次';
+    if (!(approxCalls >= 1)) return '<1 次';
+    if (approxCalls < 10000) return `${approxCalls.toLocaleString('en-US')} 次`;
+    const k = (approxCalls / 1000).toFixed(1).replace(/\.0$/, '');
+    return `${k}k 次`;
+  }
+  // 折算行模型名紧凑化：长品牌名简写为 DS，完整原名仍保留在 title 中，避免挤出核心倍率。
+  function formatCompactCreditModelName(name) {
+    const raw = String(name ?? '').trim();
+    if (!raw) return '主力模型';
+    return raw.replace(/\bDeepSeek\b/gi, 'DS').replace(/\s+/g, ' ').trim() || raw;
+  }
+  // 独立积分池收集器：按「引擎 + 站点」识别所有上报积分余额的账号，绝不跨池相加。
+  // 供焦点 Hero 卡组与手机端顶栏摘要条共用，后续任意积分引擎接入积分字段即自动独立成池。
+  function collectIndependentCreditPools(data, model) {
+    const pools = [];
+    const poolMap = new Map();
+    const an = data ? currentUsageAnalytics(data) : {};
+    const byAccountRows = Array.isArray(an?.by_account) ? an.by_account : [];
+    for (const item of model?.loggedInAccounts || []) {
+      const acct = item?.acct;
+      if (!acct) continue;
+      const snap = accountQuotaSnapshot(item.engine, item.quota, acct, model?.providers);
+      // 跳过绑定自定义金额渠道的账号，以及国际站纯周期免费额度号。
+      if (snap?.provider) continue;
+      if (isWorkbuddyIntlFree(item.engine, acct)) continue;
+      const avail = parseQuotaNum(acct.credits_total ?? acct.credits);
+      if (avail === null) continue;
+      let poolKey = '';
+      let poolEngine = item.engine;
+      let poolSite = '';
+      let poolLabel = '';
+      let poolTitle = '';
+      if (uiWorkbuddyFamily(item.engine)) {
+        const isIntl = uiWorkbuddyIntl(item.engine)
+          || String(acct.site || item.quota?.site || '').trim().toLowerCase() === 'international';
+        poolKey = isIntl ? 'workbuddy_intl' : 'workbuddy';
+        poolEngine = poolKey;
+        poolSite = isIntl ? 'International' : 'China';
+        poolLabel = isIntl ? 'WorkBuddy 国际 · 积分' : 'WorkBuddy 国内 · 积分';
+        poolTitle = isIntl ? 'WorkBuddy 国际剩余积分' : 'WorkBuddy 国内剩余积分';
+      } else {
+        const rawSite = String(acct.site || item.quota?.site || '').trim();
+        poolKey = rawSite ? `${item.engine}:${rawSite.toLowerCase()}` : item.engine;
+        const baseTitle = cleanEngineTitle(item.engine) || item.quota?.name || item.engine;
+        poolLabel = rawSite ? `${baseTitle} (${rawSite}) · 积分` : `${baseTitle} · 积分`;
+        poolTitle = `${baseTitle} 剩余积分`;
+      }
+      let pool = poolMap.get(poolKey);
+      if (!pool) {
+        pool = {
+          key: poolKey, engine: poolEngine, site: poolSite, label: poolLabel, title: poolTitle,
+          credits: 0, cap: 0, accountCount: 0, blocked: 0, partial: 0, partialModels: [], pending: 0,
+          mainAcct: null, mainEngine: '', mainEntry: null, accounts: [], rateHint: null, rateInfo: null,
+        };
+        poolMap.set(poolKey, pool);
+        pools.push(pool);
+      }
+      // 每个池只累加本池内账号，严禁跨 poolKey 混加积分或容量。
+      pool.credits += avail;
+      pool.accountCount += 1;
+      const cap = parseQuotaNum(acct.credits_capacity);
+      if (cap !== null) pool.cap += cap;
+      const cdState = getAccountCooldownState(acct, collectAccountCooldowns(data, item.engine, item.quota, acct));
+      if (cdState.accountLimited || avail <= 0) pool.blocked += 1;
+      else if (cdState.partialLimited) {
+        pool.partial += 1;
+        for (const m of cdState.modelTitles || []) {
+          const key = String(m).toLowerCase();
+          if (key && !pool.partialModels.some(existing => String(existing).toLowerCase() === key)) pool.partialModels.push(m);
+        }
+      }
+      const ck = acct.checkin || (acct.is_active ? item.quota?.checkin : null);
+      if (ck && uiCheckinSupported(item.engine) && ck.active !== false && !ck.today_checked_in) pool.pending += 1;
+      if (!pool.mainAcct || acct.is_active) { pool.mainAcct = acct; pool.mainEngine = item.engine; pool.mainEntry = item; }
+      pool.accounts.push({engine: String(item.engine || '').trim(), accountId: workbenchAccountId(acct)});
+      // 优先读取后端挂载的同站点真实付费模型倍率提示。
+      for (const hint of [item.quota?.credit_rate_hint, acct.credit_rate_hint]) {
+        if (pool.rateHint || !hint || typeof hint !== 'object') continue;
+        const rate = Number(hint.rate);
+        if (!Number.isFinite(rate) || rate <= 0) continue;
+        pool.rateHint = {model: String(hint.model ?? '').trim(), rate, rate_tag: String(hint.rate_tag ?? '').trim()};
+      }
+    }
+    // 解析每池真实模型倍率并生成折算摘要；无倍率元数据时不渲染折算行，绝不臆造。
+    for (const pool of pools) {
+      let rateInfo = null;
+      if (pool.rateHint) {
+        rateInfo = {model: pool.rateHint.model, rate: pool.rateHint.rate, rateTag: pool.rateHint.rate_tag || `${pool.rateHint.rate}×`};
+      } else {
+        let best = null;
+        for (const row of byAccountRows) {
+          if (!row || typeof row !== 'object') continue;
+          const rowEngine = String(row.engine ?? '').trim();
+          const rowAccount = String(row.account_id ?? row.accountId ?? '').trim();
+          if (!pool.accounts.some(a => a.engine === rowEngine && a.accountId === rowAccount)) continue;
+          for (const m of Array.isArray(row.models) ? row.models : []) {
+            if (!m || typeof m !== 'object') continue;
+            const rate = Number(m.rate);
+            if (!Number.isFinite(rate) || rate <= 0 || m.limited_free === true) continue;
+            const tokens = positive(m.total_tokens ?? m.tokens);
+            if (!best || tokens > best.tokens) {
+              best = {tokens, model: String(m.model ?? m.name ?? '').trim(), rate, rateTag: String(m.rate_tag ?? '').trim() || `${rate}×`};
+            }
+          }
+        }
+        if (best) rateInfo = best;
+      }
+      if (!rateInfo) continue;
+      const approxCalls = Math.max(0, Math.floor(pool.credits / rateInfo.rate));
+      const callsShort = formatApproxCallsShort(approxCalls, pool.credits);
+      const friendlyModel = (formatFriendlyModelName(rateInfo.model) || '主力模型').replace(/\bSg\b/g, 'SG');
+      const compactModel = formatCompactCreditModelName(friendlyModel);
+      const rateTag = rateInfo.rateTag || `${rateInfo.rate}×`;
+      pool.rateInfo = {
+        ...rateInfo,
+        approxCalls,
+        callsShort,
+        friendlyModel,
+        compactModel,
+        rateTag,
+        text: `约可调 ${callsShort} · ${friendlyModel} ${rateTag}`,
+        title: `按 ${friendlyModel} (${rateTag}) 折算约可调用 ${approxCalls.toLocaleString('en-US')} 次`,
+      };
+    }
+    return pools;
+  }
   function renderUsageGlobalBar(data, model) {
     const an = data ? currentUsageAnalytics(data) : {};
     const totals = an?.totals || {};
     const daily = Array.isArray(an?.daily) ? an.daily : [];
     const todayKey = getTodayDateKeyCn();
     const todayDay = findUsageTodayDay(data, todayKey) || {};
-    const days = Number(state.usageDays) === 30 ? 30 : 7;
+    const days = usageAnalyticsWindowDays(an, state.usageDays);
     const todayTokens = resolveUsageTodayTokens(data, todayKey);
     const todayTurns = positive(todayDay.turns);
     const todayCost = positive(todayDay.cost_usd);
     const loggedInCount = model?.loggedInAccounts?.length || 0;
     const totalCount = loggedInCount + (model?.loggedOutAccounts?.length || 0);
-    let wbCredits = 0, wbCreditAccounts = 0, wbPending = 0, wbHasAccount = false;
-    for (const item of model?.loggedInAccounts || []) {
-      if (!uiWorkbuddyFamily(item.engine)) continue;
-      wbHasAccount = true;
-      if (isWorkbuddyIntlFree(item.engine, item.acct)) continue;
-      const avail = parseQuotaNum(item.acct.credits_total ?? item.acct.credits);
-      if (avail !== null) { wbCredits += avail; wbCreditAccounts += 1; }
-      const ck = item.acct.checkin || (item.acct.is_active ? item.quota?.checkin : null);
-      if (ck && uiCheckinSupported(item.engine) && ck.active !== false && !ck.today_checked_in) wbPending += 1;
-    }
-    // 健康信号胶囊：统计 429 限流号、余量 <=10% 耗尽号、待签提示。
-    let rlCount = 0, exhaustCount = 0, firstExhausted = null;
+    // 独立积分池：手机端摘要条按池展示，严禁把国内与国际或第三方积分相加。
+    const creditPools = collectIndependentCreditPools(data, model);
+    // 健康信号胶囊：拆分整号受限（红）、仅部分模型限流（琥珀）、余量耗尽与待签提示。
+    let blockedCount = 0, partialCount = 0, exhaustCount = 0, firstExhausted = null;
+    const blockedItems = [];
+    const partialItems = [];
+    const partialModels = [];
+    const seenPartialModel = new Set();
     const cooldowns = collectActiveCooldowns(data, model);
     const rlEngines = new Set();
     for (const cd of cooldowns) {
       const eng = String(cd.engine || '').trim();
-      if (eng) rlEngines.add(eng);
+      if (eng && getCooldownScope(cd) === 'account') rlEngines.add(eng);
     }
     for (const item of model?.loggedInAccounts || []) {
       const snap = accountQuotaSnapshot(item.engine, item.quota, item.acct);
-      const remPct = snap?.pct == null ? null : Math.max(0, Math.min(100, snap.pct));
       const itemCooldowns = collectAccountCooldowns(data, item.engine, item.quota, item.acct);
-      if (isAccountRateLimited(item.acct, itemCooldowns)) rlCount += 1;
-      else if (snap?.exhausted === true) {
+      const cdState = getAccountCooldownState(item.acct, itemCooldowns);
+      if (cdState.accountLimited) {
+        blockedCount += 1;
+        blockedItems.push({engine: item.engine, accountId: workbenchAccountId(item.acct), cdState});
+      } else if (cdState.partialLimited) {
+        partialCount += 1;
+        partialItems.push({engine: item.engine, accountId: workbenchAccountId(item.acct), cdState});
+        for (const m of cdState.modelTitles || []) {
+          const key = String(m).toLowerCase();
+          if (key && !seenPartialModel.has(key)) { seenPartialModel.add(key); partialModels.push(m); }
+        }
+      }
+      // 已用完独立于整号 429 计数：账号同时整号 429 与余额/积分耗尽时两项均需统计，避免 else 互斥漏算。
+      if (snap?.exhausted === true) {
         exhaustCount += 1;
         if (!firstExhausted) firstExhausted = item;
       }
@@ -6369,28 +7424,77 @@
       } catch (_) { return ''; }
     })();
     let pillHtml = '';
-    if (rlCount > 0 || exhaustCount > 0) {
-      const bits = [];
-      if (rlCount > 0) bits.push(`${rlCount} 个 429`);
-      if (exhaustCount > 0) bits.push(`${exhaustCount} 个已用完`);
-      const cd = cooldowns[0];
-      const jumpItem = cd ? null : firstExhausted;
-      const jumpEngine = String(cd?.engine || jumpItem?.engine || '').trim();
-      const found = jumpEngine ? model?.engineEntries?.find(entry => entry.engine === jumpEngine || (uiWorkbuddyFamily(entry.engine) && uiWorkbuddyFamily(jumpEngine))) : null;
-      let jumpAccount = String(cd?.account_id || (jumpItem ? workbenchAccountId(jumpItem.acct) : '') || '').trim();
-      if (!jumpAccount) {
-        const active = found?.accounts?.find(acct => acct.is_active) || found?.accounts?.[0];
-        jumpAccount = active ? workbenchAccountId(active) : '';
+    if (blockedCount > 0 || exhaustCount > 0 || partialCount > 0) {
+      const pills = [];
+      if (blockedCount > 0 || exhaustCount > 0) {
+        const bits = [];
+        if (blockedCount > 0) bits.push(`${blockedCount} 个整号 429`);
+        if (exhaustCount > 0) bits.push(`${exhaustCount} 个已用完`);
+        const target = blockedItems[0];
+        const cd = cooldowns.find(cdItem => getCooldownScope(cdItem) === 'account') || cooldowns[0];
+        const jumpItem = target ? null : (cd ? null : firstExhausted);
+        const jumpEngine = String(target?.engine || cd?.engine || jumpItem?.engine || '').trim();
+        const found = jumpEngine ? model?.engineEntries?.find(entry => entry.engine === jumpEngine || (uiWorkbuddyFamily(entry.engine) && uiWorkbuddyFamily(jumpEngine))) : null;
+        let jumpAccount = String(target?.accountId || cd?.account_id || (jumpItem ? workbenchAccountId(jumpItem.acct) : '') || '').trim();
+        if (!jumpAccount) {
+          const active = found?.accounts?.find(acct => acct.is_active) || found?.accounts?.[0];
+          jumpAccount = active ? workbenchAccountId(active) : '';
+        }
+        pills.push(`<button type="button" class="usage-status-pill is-err" data-usage-alert-jump="${escapeHtml(jumpEngine)}:${escapeHtml(jumpAccount)}" title="点击查看异常账号">● ${escapeHtml(bits.join(' · '))}</button>`);
       }
-      pillHtml = `<button type="button" class="usage-status-pill is-err" data-usage-alert-jump="${escapeHtml(jumpEngine)}:${escapeHtml(jumpAccount)}" title="点击查看异常账号">● ${escapeHtml(bits.join(' · '))}</button>`;
+      if (partialCount > 0) {
+        const target = partialItems[0];
+        const modelTitle = partialModels.length
+          ? `受限模型：${partialModels.join('、')} · 其余模型与付费模型仍可用`
+          : '仅部分模型受限 · 其余模型与付费模型仍可用';
+        const jumpEngine = String(target?.engine || '').trim();
+        const jumpAccount = String(target?.accountId || '').trim();
+        pills.push(`<button type="button" class="usage-status-pill is-partial" data-usage-alert-jump="${escapeHtml(jumpEngine)}:${escapeHtml(jumpAccount)}" title="${escapeHtml(modelTitle)}">● ${partialCount} 个部分模型 429</button>`);
+      }
+      pillHtml = pills.join('');
     } else {
       pillHtml = `<span class="usage-status-pill is-ok">● 全部账号健康</span>`;
+    }
+    // 手机端积分摘要：0 池显示 —，1 池显示原积分，多池紧凑分列展示各池积分，绝不跨池相加。
+    // >=1000 压为 k 简写（6015→6k、12500→12.5k），<1000 保持整数，确保窄视口零省略截断。
+    const fmtMobilePoolCredit = val => {
+      const num = parseQuotaNum(val);
+      if (num === null) return '—';
+      if (Math.abs(num) >= 1000) {
+        return `${(num / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+      }
+      return String(Math.round(num));
+    };
+    const fullPoolName = pool => String(pool.label || '').replace(/\s*·\s*积分$/, '').trim() || pool.title || pool.key;
+    const mobCreditLabel = creditPools.length >= 3 ? '分池积分' : '积分';
+    let mobCreditHtml = '<span class="usage-mob-kpi-val mono">—</span>';
+    let mobCreditTitle = '';
+    if (creditPools.length === 1) {
+      const pool = creditPools[0];
+      const pendingHtml = pool.pending > 0 ? `<em class="usage-mob-kpi-pending">+${pool.pending}</em>` : '';
+      mobCreditHtml = `<span class="usage-mob-kpi-val mono" title="${escapeHtml(`${pool.title} ${fmtFocusCredit(pool.credits)}${pool.rateInfo ? ` · ${pool.rateInfo.text}` : ''}`)}">${escapeHtml(fmtFocusCredit(pool.credits))}${pendingHtml}</span>`;
+    } else if (creditPools.length >= 2) {
+      const compactVals = creditPools.map(pool => fmtMobilePoolCredit(pool.credits));
+      let text = '';
+      if (creditPools.length === 2) {
+        const poolMap = new Map(creditPools.map(pool => [pool.key, pool]));
+        const dualWb = poolMap.has('workbuddy') && poolMap.has('workbuddy_intl');
+        text = dualWb
+          ? `国 ${fmtMobilePoolCredit(poolMap.get('workbuddy').credits)} · 际 ${fmtMobilePoolCredit(poolMap.get('workbuddy_intl').credits)}`
+          : `${compactVals[0]} / ${compactVals[1]}`;
+      } else {
+        text = compactVals.slice(0, 3).join(' / ');
+        if (creditPools.length > 3) text += ` +${creditPools.length - 3}`;
+      }
+      // 多池 title 保留完整池名与精确积分，不混加、不缩写。
+      mobCreditTitle = creditPools.map(pool => `${fullPoolName(pool)} ${fmtFocusCredit(pool.credits)}`).join(' · ');
+      mobCreditHtml = `<span class="usage-mob-kpi-val mono is-pools" title="${escapeHtml(mobCreditTitle)}">${escapeHtml(text)}</span>`;
     }
     // 手机端精简 3 列无截断摘要条（桌面端隐藏）。
     const mobStrip = `<div class="usage-mob-kpi-strip" aria-hidden="false">
       <div class="usage-mob-kpi"><span class="usage-mob-kpi-label">今日</span><span class="usage-mob-kpi-val mono">${data ? fmtTokens(todayTokens) : '—'}</span></div>
-      <div class="usage-mob-kpi"><span class="usage-mob-kpi-label">活跃</span><span class="usage-mob-kpi-val mono">${data ? loggedInCount : '—'}/${totalCount}</span></div>
-      <div class="usage-mob-kpi"><span class="usage-mob-kpi-label">积分</span><span class="usage-mob-kpi-val mono">${wbHasAccount && wbCreditAccounts ? fmtFocusCredit(wbCredits) : '—'}${wbPending > 0 ? `<em class="usage-mob-kpi-pending">+${wbPending}</em>` : ''}</span></div>
+      <div class="usage-mob-kpi"><span class="usage-mob-kpi-label">已登录</span><span class="usage-mob-kpi-val mono">${data ? loggedInCount : '—'}/${totalCount}</span></div>
+      <div class="usage-mob-kpi"><span class="usage-mob-kpi-label">${escapeHtml(mobCreditLabel)}</span>${mobCreditHtml}</div>
     </div>`;
     return `<div class="usage-topbar" data-usage-global-bar>
       <div class="usage-topbar-left">${pillHtml}${dateStr ? `<span class="usage-topbar-date mono">${escapeHtml(dateStr)}</span>` : ''}</div>
@@ -6398,8 +7502,8 @@
     </div>${mobStrip}`;
   }
   function renderUsageMasterPaneHtml(data, model, selection) {
-    const days = Number(state.usageDays) === 30 ? 30 : 7;
     const an = data ? currentUsageAnalytics(data) : {};
+    const days = usageAnalyticsWindowDays(an, state.usageDays);
     const overviewSelected = selection.kind === 'overview';
     const overviewSub = data
       ? `近 ${days} 天 ${fmtTokens(positive(an?.totals?.total_tokens))} Tokens · ${model?.loggedInAccounts?.length || 0} 个账号`
@@ -6454,24 +7558,45 @@
         if (loggedIn && acct.is_active) tags.push('<span class="usage-tag is-ok">当前</span>');
         if (isSubagent) tags.push('<span class="usage-tag is-accent">子代理</span>');
         const isCritical = tier.tier === 'is-critical';
+        const isPartial = tier.tier === 'is-partial';
         const isIdle = tier.tier === 'is-idle';
+        const cdState = tier.cdState || getAccountCooldownState(acct, accountCooldowns);
+        const wbNativeCredits = isWorkbuddyNativeCredits(engine, acct, snap);
         const compactIdle = isIdle && !snap?.provider && !snap?.lowBalance;
-        // 状态点与标签：critical 用红、active 正常、idle 灰点降噪。
-        const dotTone = isCritical ? 'is-err' : isIdle ? 'is-muted' : (snap?.tone && snap.tone !== 'is-ok' ? snap.tone : 'is-ok');
-        if (isCritical) {
-          if (tier.rateLimited) tags.push('<span class="usage-tag is-err">429</span>');
-          else if (tier.exhausted) tags.push('<span class="usage-tag is-err">已用完</span>');
+        // 状态点与标签：critical 用红、partial 用琥珀、active 正常、idle 灰点降噪。
+        const dotTone = isCritical ? 'is-err' : isPartial ? 'is-warn' : isIdle ? 'is-muted' : (snap?.tone && snap.tone !== 'is-ok' ? snap.tone : 'is-ok');
+        if (isPartial) {
+          tags.push('<span class="usage-tag is-warn">部分 429</span>');
+        } else if (isCritical) {
+          if (tier.accountLimited) tags.push('<span class="usage-tag is-err">整号 429</span>');
+          else if (tier.partialLimited) tags.push('<span class="usage-tag is-warn">部分 429</span>');
+          if (tier.exhausted) tags.push(`<span class="usage-tag is-err">${wbNativeCredits ? '积分已用完' : '已用完'}</span>`);
         }
-        // 右上角焦点值：critical 标红、active 标翠绿/琥珀、idle 不显示大值。
+        // 右上角焦点值：critical 标红、partial 标琥珀、active 标翠绿/琥珀、idle 不显示大值。
         let heroVal = '', heroCls = 'usage-nav-hero-val mono';
-        if (snap?.provider && !tier.rateLimited) {
+        if (isPartial) {
+          heroCls += ' is-partial';
+          const remain = (tier.remainText || (tier.cooldown ? cooldownRemainingText(tier.cooldown) : '')).replace(/^剩\s*/, '');
+          const modelCount = cdState.models.length;
+          // 左侧已有「部分 429」标签，右侧紧凑展示完整倒计时（多模型附数量），避免硬截断出现双省略号。
+          if (modelCount > 1) {
+            heroVal = remain ? `${modelCount} 模型 · ${remain}` : `${modelCount} 模型 429`;
+          } else {
+            heroVal = remain ? `剩 ${remain}` : '部分 429';
+          }
+        } else if (snap?.provider && !tier.rateLimited) {
           heroCls += snap.tone && snap.tone !== 'is-ok' ? ` ${snap.tone}` : ' is-ok';
           heroVal = snap.heroText || '';
         } else if (isCritical) {
           heroCls += ' is-err';
-          if (tier.rateLimited && tier.cooldown) {
-            const remain = tier.remainText || cooldownRemainingText(tier.cooldown);
-            heroVal = remain ? `429 · ${remain.replace(/^剩\s*/, '')}` : '429 限流';
+          if (tier.accountLimited) {
+            const remain = tier.remainText || (tier.cooldown ? cooldownRemainingText(tier.cooldown) : '');
+            if (tier.exhausted) {
+              // 整号 429 叠加积分耗尽时，左侧已有双红标（甚至三标），右侧仅紧凑展示剩余时间，避免叠字。
+              heroVal = remain ? `剩 ${remain.replace(/^剩\s*/, '')}` : '整号 429';
+            } else {
+              heroVal = remain ? `整号 429 · ${remain.replace(/^剩\s*/, '')}` : '整号 429';
+            }
           } else if (tier.exhausted) {
             heroVal = '已用完';
           }
@@ -6502,21 +7627,36 @@
         }
         // 1 档 / 2 档：双行布局。
         const pct = snap.pct == null ? null : Math.max(0, Math.min(100, snap.pct));
-        // critical 进度条严禁翠绿：用 is-err 色调。
-        const miniBarTone = isCritical ? 'is-err' : (snap.tone && snap.tone !== 'is-ok' ? snap.tone : '');
+        // critical 进度条严禁翠绿：用 is-err 色调；partial 保持正常健康色不刺红。
+        const miniBarTone = isCritical ? 'is-err' : (isPartial ? (snap.tone === 'is-warn' ? 'is-warn' : '') : (snap.tone && snap.tone !== 'is-ok' ? snap.tone : ''));
         const miniBar = pct === null ? '' : `<span class="usage-mini-bar" aria-hidden="true"><i class="${miniBarTone}" style="width:${pct.toFixed(1)}%"></i></span>`;
-        // 第二行左侧：精简余量（critical 标红显示核心问题）。
+        // 第二行左侧：精简余量（critical 标红显示核心问题；partial 明确其余仍可用）。
         let quotaText;
         if (snap?.provider) {
           quotaText = snap.text;
+        } else if (isPartial) {
+          const avail = parseQuotaNum(acct.credits_total ?? acct.credits);
+          const isCredits = snap?.label === '可用积分' || snap?.label === '周期额度';
+          if (isCredits && avail !== null) quotaText = `${fmtFocusCredit(avail)} 积分 · 其余可用`;
+          else if (snap?.hasQuota && snap.text) quotaText = `${snap.text} · 其余可用`;
+          else quotaText = '部分模型 429 · 其余可用';
         } else if (isCritical) {
-          if (tier.rateLimited) {
+          // 积分已用完叠加部分 429 时，第二行保留受限模型恢复倒计时，避免需悬停才能看到。
+          const partialCd = tier.cooldown || cdState?.primary || (Array.isArray(cdState?.cooldowns) ? cdState.cooldowns[0] : null);
+          const rawRemain = String(tier.remainText || (partialCd ? cooldownRemainingText(partialCd) : '') || '').trim();
+          const partialRemainTxt = (!tier.accountLimited && tier.partialLimited)
+            ? (rawRemain ? (rawRemain === '即将恢复' || rawRemain.startsWith('剩') ? rawRemain : `剩 ${rawRemain}`) : '部分 429')
+            : '';
+          if (tier.accountLimited) {
             const avail = parseQuotaNum(acct.credits_total ?? acct.credits);
-            quotaText = avail !== null ? `${fmtFocusCredit(avail)} 积分 · 限流` : '429 限流中';
+            quotaText = avail !== null ? `${fmtFocusCredit(avail)} 积分 · 整号 429` : '整号 429 限流中';
+          } else if (wbNativeCredits) {
+            const avail = parseQuotaNum(acct.credits_total ?? acct.credits);
+            quotaText = `${fmtFocusCredit(avail ?? 0)} 积分 · ${tier.partialLimited ? partialRemainTxt : '限免可用'}`;
           } else {
             const label = snap?.label || '额度';
             const pctTxt = tier.remPct != null ? fmtFocusPct(tier.remPct) : '0';
-            quotaText = `${label} ${pctTxt}% · 已用完`;
+            quotaText = `${label} ${pctTxt}% · ${tier.partialLimited ? partialRemainTxt : '已用完'}`;
           }
         } else if (!snap?.provider && snap?.resetText && snap?.label && snap?.pct != null) {
           // 右上角已展示剩余百分比，左栏第二行直接给「窗口 · 具体重置时刻」，避免被进度条挤断时间。
@@ -6528,7 +7668,19 @@
           quotaText = snap.text;
           if (!snap?.provider && snap?.resetText) quotaText += ` · ${snap.resetText}`;
         }
-        const rowTitle = [name, snap?.title, snap?.resetTitle].filter(Boolean).join(' · ');
+        const cdTitleBits = [];
+        if (wbNativeCredits && tier.exhausted && !cdState.accountLimited) {
+          cdTitleBits.push(`积分已用完（付费积分模型不可用${cdState.partialLimited ? '' : '，0× 限免模型仍可用'}）`);
+        }
+        if (cdState.partialLimited) {
+          const modelNames = (cdState.modelTitles || []).join('、') || '部分模型';
+          const remainTxt = tier.remainText || (tier.cooldown ? cooldownRemainingText(tier.cooldown) : '');
+          cdTitleBits.push(`部分模型 429：${modelNames}${remainTxt ? ` · ${remainTxt}` : ''}${wbNativeCredits && tier.exhausted ? ' · 其余限免模型可用' : ' · 其余/付费模型可用'}`);
+        } else if (cdState.accountLimited) {
+          const remainTxt = tier.remainText || (tier.cooldown ? cooldownRemainingText(tier.cooldown) : '');
+          cdTitleBits.push(`整号 429 限流${remainTxt ? ` · ${remainTxt}` : ''}`);
+        }
+        const rowTitle = [name, ...cdTitleBits, snap?.title, snap?.resetTitle].filter(Boolean).join(' · ');
         // 第二行右侧：今日 Token（彻底删除截断的模型长名）。
         const todayTxt = today.total_tokens > 0 ? `今日 ${fmtTokens(today.total_tokens)}` : '';
         return `<button type="button" class="usage-nav-item ${tier.tier}${selected ? ' is-selected' : ''}${acct.is_active ? ' is-active-acct' : ''}" data-usage-select="${escapeHtml(value)}" aria-pressed="${selected}"${selected ? ' aria-current="true"' : ''} title="${escapeHtml(rowTitle)}">
@@ -6537,21 +7689,27 @@
             ${heroValHtml}
           </div>
           <div class="usage-nav-row2">
-            <span class="usage-nav-quota mono${isCritical ? ' is-err' : ''}">${escapeHtml(quotaText)}</span>
+            <span class="usage-nav-quota mono${isCritical ? ' is-err' : (isPartial ? ' is-warn' : '')}">${escapeHtml(quotaText)}</span>
             ${miniBar}
             ${todayTxt ? `<span class="usage-nav-today mono">${escapeHtml(todayTxt)}</span>` : ''}
           </div>
         </button>`;
       }).join('');
-      // 引擎组头智能健康摘要。
-      let groupCritical = 0, groupRl = 0, groupOk = 0, groupCredits = 0, groupLow = 0;
+      // 引擎组头智能健康摘要：拆分整号不可用（红）与仅部分模型限流（琥珀）。
+      let groupBlocked = 0, groupPartial = 0, groupExhaust = 0, groupOk = 0, groupCredits = 0, groupLow = 0;
       for (const acct of visibleAccounts) {
         const snap = accountQuotaSnapshot(engine, q, acct, model?.providers);
-        const remPct = snap?.pct == null ? null : Math.max(0, Math.min(100, snap.pct));
-        const rl = isAccountRateLimited(acct, collectAccountCooldowns(data, engine, q, acct));
-        if (rl) { groupRl += 1; groupCritical += 1; }
-        else if (snap?.exhausted === true) groupCritical += 1;
-        else if (snap?.lowBalance === true) groupLow += 1;
+        const cdState = getAccountCooldownState(acct, collectAccountCooldowns(data, engine, q, acct));
+        if (cdState.accountLimited) {
+          groupBlocked += 1;
+        } else if (snap?.exhausted === true) {
+          groupExhaust += 1;
+          if (cdState.partialLimited) groupPartial += 1;
+        } else if (cdState.partialLimited) {
+          groupPartial += 1;
+          if (snap?.lowBalance === true) groupLow += 1;
+          else groupOk += 1;
+        } else if (snap?.lowBalance === true) groupLow += 1;
         else groupOk += 1;
         if (snap?.label === '可用积分' || snap?.label === '周期额度') {
           const avail = parseQuotaNum(acct.credits_total ?? acct.credits);
@@ -6559,12 +7717,11 @@
         }
       }
       let groupSum = '';
-      if (groupCritical > 0) {
-        const bits = [];
-        if (groupRl > 0) bits.push(`${groupRl} 限流`);
-        const exhaust = groupCritical - groupRl;
-        if (exhaust > 0) bits.push(`${exhaust} 已用完`);
-        groupSum = `<span class="usage-nav-group-sum is-err">${escapeHtml(bits.join(' · '))}</span>`;
+      const groupBits = [];
+      if (groupBlocked + groupExhaust > 0) groupBits.push(`<span class="usage-nav-group-sum is-err">${groupBlocked + groupExhaust} 不可用</span>`);
+      if (groupPartial > 0) groupBits.push(`<span class="usage-nav-group-sum is-partial">${groupPartial} 部分限流</span>`);
+      if (groupBits.length) {
+        groupSum = groupBits.join('');
       } else if (groupLow > 0) {
         groupSum = `<span class="usage-nav-group-sum is-warn">${groupLow} 个余量偏低</span>`;
       } else if (groupCredits > 0) {
@@ -6615,7 +7772,7 @@
       ? `<button type="button" class="soft-btn is-sm usage-btn" data-pty-usage="${engineAttr}">打开终端</button>`
       : `<button type="button" class="soft-btn is-sm is-accent usage-btn" data-login-engine="${engineAttr}">一键登录</button>`;
   }
-  function renderAccountWindowMetric(data, engine, q, acct, win, forecastRows) {
+  function renderAccountWindowMetric(data, engine, q, acct, win, forecastRows, cdState = null) {
     const usedPct = win?.used_pct != null && Number.isFinite(Number(win.used_pct)) ? Number(win.used_pct) : null;
     let rem = usedPct !== null ? Math.max(0, 100 - Math.min(100, Math.max(0, usedPct))) : null;
     if (rem === null && win?.remaining_pct != null && Number.isFinite(Number(win.remaining_pct))) rem = quotaClampPct(win.remaining_pct);
@@ -6631,7 +7788,9 @@
       if (m) rem = quotaClampPct(Number(m[1]));
     }
     const longCycle = isLongCycleQuotaWindow(win, false);
-    const rateLimited = isAccountRateLimited(acct);
+    const cd = cdState || getAccountCooldownState(acct);
+    // 仅整号 429 标红；仅部分模型 429 时窗口保持健康色，重复脚注已合并到置顶双栏卡。
+    const rateLimited = cd.accountLimited === true;
     const tone = rateLimited ? 'is-err' : (rem === null ? '' : quotaRemainingTone(rem, {longCycle}));
     const remText = rem === null ? '—' : `${fmtFocusPct(rem)}%`;
     const width = rem === null ? 0 : Math.max(0, Math.min(100, rem));
@@ -6661,10 +7820,10 @@
     return `<div class="usage-quota-metric">
       <div class="usage-qm-head"><span class="usage-qm-label">${escapeHtml(label)}</span><span class="usage-qm-pct mono ${tone}">${escapeHtml(remText)}</span></div>
       <div class="usage-qm-track"><i class="usage-qm-fill ${tone}" style="width:${width}%"></i></div>
-      <div class="usage-qm-foot">${footParts.map(part => `<span${part.title ? ` title="${escapeHtml(part.title)}"` : ''}>${escapeHtml(part.text)}</span>`).join('')}</div>
+      <div class="usage-qm-foot">${footParts.map(part => `<span${part.cls ? ` class="${part.cls}"` : ''}${part.title ? ` title="${escapeHtml(part.title)}"` : ''}>${escapeHtml(part.text)}</span>`).join('')}</div>
     </div>`;
   }
-  function renderAccountCreditsMetric(engine, q, acct) {
+  function renderAccountCreditsMetric(engine, q, acct, cdState = null) {
     const avail = parseQuotaNum(acct.credits_total ?? acct.credits);
     if (avail === null) {
       return `<div class="usage-quota-pair is-single"><div class="usage-quota-metric">
@@ -6676,7 +7835,9 @@
     const cap = parseQuotaNum(acct.credits_capacity);
     let remPct = quotaCreditsRemainingPct(acct);
     if (remPct == null && cap !== null && cap > 0) remPct = quotaClampPct(avail * 100 / cap);
-    const rateLimited = isAccountRateLimited(acct);
+    const cd = cdState || getAccountCooldownState(acct);
+    // 仅整号 429 标红；仅部分模型 429 时积分数字/进度条/窗口保持健康色，重复脚注已合并到置顶双栏卡。
+    const rateLimited = cd.accountLimited === true;
     const exhausted = avail <= 0;
     const lowBalance = !exhausted && avail <= resolveLowCreditThreshold(acct);
     const tone = rateLimited || exhausted ? 'is-err' : lowBalance ? 'is-warn' : (remPct == null ? '' : quotaRemainingTone(remPct, {longCycle: true, lowRemainingWarning: false}));
@@ -6686,7 +7847,10 @@
     const usedTxt = usedPct != null ? ` · 已用 ${Number(usedPct).toFixed(0)}%` : (remPct != null ? ` · 剩余 ${Number(remPct.toFixed(0))}%` : '');
     const pendingCredit = acct.checkin && uiCheckinSupported(engine) && acct.checkin.active !== false && !acct.checkin.today_checked_in
       ? wbCheckinFallbackCredit(acct.checkin, engine) : 0;
-    const stateTxt = exhausted ? '已用完' : lowBalance ? `积分偏低${pendingCredit ? ` · 可签到 +${pendingCredit}` : ''}` : '';
+    const wbExhaustTxt = uiWorkbuddyFamily(engine) && !isWorkbuddyIntlFree(engine, acct) && !cd.accountLimited
+      ? (cd.partialLimited ? '积分已用完 · 付费模型不可用' : '积分已用完 · 0× 限免仍可用')
+      : '已用完';
+    const stateTxt = exhausted ? wbExhaustTxt : lowBalance ? `积分偏低${pendingCredit ? ` · 可签到 +${pendingCredit}` : ''}` : '';
     const nearestMs = nearestCreditExpiryMs(acct);
     const expiryTxt = nearestMs !== null ? `最近到期 ${fmtCreditExpiry(nearestMs)}` : '';
     const wbWins = Array.isArray(acct.windows) ? acct.windows : [];
@@ -6805,11 +7969,13 @@
     }
     const boundProvider = accountProviderContext(acct, providers);
     if (boundProvider) return renderBoundProviderQuotaCard(acct, providers);
+    // 统一双层冷却判定：仅整号 429 标红，部分模型 429 保留健康色并在配额卡脚注提示。
+    const cdState = getAccountCooldownState(acct, collectAccountCooldowns(data, engine, q, acct));
     const mode = String(acct.display_mode || acct.billing_mode || acct.quota_mode || '');
     const avail = parseQuotaNum(acct.credits_total ?? acct.credits);
     const isIntlFree = isWorkbuddyIntlFree(engine, acct);
     if (!isIntlFree && (mode === 'credits' || avail !== null)) {
-      return renderAccountCreditsMetric(engine, q, acct);
+      return renderAccountCreditsMetric(engine, q, acct, cdState);
     }
     let wins = normalizeQuotaWindows(engine, Array.isArray(acct.windows) ? acct.windows : (Array.isArray(q?.windows) ? q.windows : []));
     if (isIntlFree && (!Array.isArray(wins) || !wins.length)) {
@@ -6819,7 +7985,7 @@
       }
     }
     if (Array.isArray(wins) && wins.length) {
-      const cards = wins.map(win => renderAccountWindowMetric(data, engine, q, acct, win, forecastRows)).join('');
+      const cards = wins.map(win => renderAccountWindowMetric(data, engine, q, acct, win, forecastRows, cdState)).join('');
       return `<div class="usage-quota-pair${wins.length <= 1 ? ' is-single' : ''}">${cards}</div>`;
     }
     const issue = accountQuotaIssue(acct) || accountQuotaIssue(q) || '暂未获取到额度窗口';
@@ -6849,11 +8015,530 @@
       <div class="wb-checkin-right"><button type="button" class="soft-btn is-sm" data-wb-toggle="${ck.auto_enabled ? '0' : '1'}" data-wb-acct="${escapeHtml(mainAcct)}" data-wb-engine="${escapeHtml(engine)}" title="当天使用该账号时在使用过程中自动签到，未使用时按随机时间兜底">${escapeHtml(autoTxt)}</button></div>
     </div>${ck.paused_reason ? `<div class="quota-note" style="color:var(--warn);">风控保护: ${escapeHtml(ck.paused_reason)}</div>` : ''}`;
   }
-  function renderAccountModelSectionHtml({days, scope, selectedDayKey, todayKey, activeUsage, colorMap}) {
+  // 账号周期消耗契约解析：优先账号级 cycle_usage，单账号回退配额级 cycle_usage；仅接受 exact / estimated。
+  function resolveAccountCycleUsage(acct, q) {
+    const raw = acct?.cycle_usage != null ? acct.cycle_usage : q?.cycle_usage;
+    if (!raw || typeof raw !== 'object') return null;
+    const mode = String(raw.mode || '');
+    if (mode !== 'exact' && mode !== 'estimated') return null;
+    return raw;
+  }
+  // 收集单模型限流的精确周期条目：优先活跃冷却上的 cd.cycle_usage，再回退 cycleUsage.by_model / 单模型 cycleUsage。
+  function collectModelCycleEntries(cooldowns, cycleUsage) {
+    const entries = [];
+    const seen = new Set();
+    const push = (cu, fallbackModel) => {
+      if (!cu || typeof cu !== 'object') return;
+      if (cu.mode && cu.mode !== 'exact') return;
+      if (String(cu.scope || 'account') !== 'model') return;
+      const model = String(cu.model || fallbackModel || '').trim();
+      if (!model) return;
+      const key = `${model}|${cu.bucket || ''}|${Number(cu.since_ts) || 0}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      entries.push({...cu, scope: 'model', model});
+    };
+    if (Array.isArray(cooldowns)) {
+      for (const cd of cooldowns) {
+        if (cd && typeof cd === 'object' && cd.cycle_usage) push(cd.cycle_usage, cd.model);
+      }
+    }
+    if (!entries.length && cycleUsage?.mode === 'exact' && cycleUsage.scope === 'model' && Array.isArray(cycleUsage.by_model)) {
+      for (const item of cycleUsage.by_model) {
+        if (item && typeof item === 'object') push({...item, scope: 'model'}, item.model);
+      }
+    }
+    if (!entries.length && cycleUsage?.mode === 'exact' && cycleUsage.scope === 'model' && cycleUsage.model) {
+      push(cycleUsage, cycleUsage.model);
+    }
+    return entries;
+  }
+  // 周期窗口统一按东八区 UTC+8 格式化到分钟：'MM-DD HH:mm 起' 或 'MM-DD HH:mm ~ MM-DD HH:mm'。
+  function formatCycleWindowRangeCn(sinceTs, untilTs) {
+    const fmt = ts => {
+      const sec = Number(ts);
+      if (!Number.isFinite(sec) || sec <= 0) return '';
+      const date = new Date(sec * 1000 + 8 * 3600 * 1000);
+      const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+      const dd = String(date.getUTCDate()).padStart(2, '0');
+      const hh = String(date.getUTCHours()).padStart(2, '0');
+      const mi = String(date.getUTCMinutes()).padStart(2, '0');
+      return `${mm}-${dd} ${hh}:${mi}`;
+    };
+    const since = fmt(sinceTs);
+    const until = fmt(untilTs);
+    if (!since) return '';
+    return until ? `${since} ~ ${until}` : `${since} 起`;
+  }
+  // 东八区短时间（MM-DD HH:mm），用于 429 重置点与周期起止展示。
+  function formatCycleTimeCn(ts) {
+    const text = formatCycleWindowRangeCn(ts, null);
+    return text ? text.replace(/\s*起$/, '') : '';
+  }
+  function cooldownUntilTimestamp(cd) {
+    const ms = quotaTimestamp(cd?.until ?? cd?.until_iso);
+    return ms === null ? null : ms / 1000;
+  }
+  function renderAccountConsumptionStrip({todayKey, todayUsage, cycleUsage, cdState = null, cooldowns = null, engine = '', acct = null, quota = null, colorMap = null} = {}) {
+    const today = todayUsage || {};
+    const todayTokens = positive(today.total_tokens);
+    const todayCalls = positive(today.calls);
+    const todayCost = positive(today.cost_usd);
+    const todayInput = positive(today.input_tokens);
+    const todayCached = Math.min(todayInput, positive(today.cached_tokens));
+    const todayOutput = positive(today.output_tokens);
+    const todayReasoning = positive(today.reasoning_tokens);
+    const todayMeta = `${todayCalls} 次调用 · 约 ${fmtUsd(todayCost)}`;
+    // 右上角缓存命中率胶囊：仅在有输入词元记录时展示；高命中柔和绿调，中低保持中性灰态避免与 429 告警撞色。
+    const todayCachePct = todayInput > 0 ? modelCacheHitPct(today) : null;
+    const todayCacheTone = todayCachePct != null && todayCachePct >= 85 ? ' is-high' : '';
+    const todayCacheTitle = todayCachePct != null
+      ? `缓存命中 ${fmtTokens(todayCached)} / 输入 ${fmtTokens(todayInput)}（${fmtCacheHitPct(todayCachePct)}）`
+      : '';
+    const todayPillHtml = todayCachePct != null
+      ? `<span class="usage-today-pill${todayCacheTone} mono" title="${escapeHtml(todayCacheTitle)}">缓存 ${escapeHtml(fmtCacheHitPct(todayCachePct))}</span>`
+      : '';
+    // 今日输入 / 缓存 / 输出（及思考）词元拆分格；零消耗时不渲染冗余 0 值。
+    const hasTodayIo = todayTokens > 0 && (todayInput > 0 || todayCached > 0 || todayOutput > 0 || todayReasoning > 0);
+    let todayIoHtml = '';
+    if (hasTodayIo) {
+      const ioItems = [
+        `<span class="usage-today-io-item is-in" title="${escapeHtml(`输入 Token ${fmtTokens(todayInput)}（含缓存命中 ${fmtTokens(todayCached)}）`)}"><span class="usage-io-k"><i class="usage-io-dot" aria-hidden="true"></i>输入</span><b class="usage-io-v mono">${escapeHtml(fmtTokens(todayInput))}</b></span>`,
+        `<span class="usage-today-io-item is-cache" title="${escapeHtml(`缓存命中 Token ${fmtTokens(todayCached)}（复用已有上下文前缀）`)}"><span class="usage-io-k"><i class="usage-io-dot" aria-hidden="true"></i>缓存</span><b class="usage-io-v mono">${escapeHtml(fmtTokens(todayCached))}</b></span>`,
+        `<span class="usage-today-io-item is-out" title="${escapeHtml(`输出 Token ${fmtTokens(todayOutput)}`)}"><span class="usage-io-k"><i class="usage-io-dot" aria-hidden="true"></i>输出</span><b class="usage-io-v mono">${escapeHtml(fmtTokens(todayOutput))}</b></span>`,
+      ];
+      const ioTitleParts = [
+        `输入 ${fmtTokens(todayInput)}（含缓存命中 ${fmtTokens(todayCached)}）`,
+        `输出 ${fmtTokens(todayOutput)}`,
+      ];
+      if (todayReasoning > 0) {
+        ioItems.push(`<span class="usage-today-io-item is-think" title="${escapeHtml(`思考推理 Token ${fmtTokens(todayReasoning)}（模型思维链消耗）`)}"><span class="usage-io-k"><i class="usage-io-dot" aria-hidden="true"></i>思考</span><b class="usage-io-v mono">${escapeHtml(fmtTokens(todayReasoning))}</b></span>`);
+        ioTitleParts.push(`思考推理 ${fmtTokens(todayReasoning)}`);
+      }
+      todayIoHtml = `<div class="usage-today-io mono${todayReasoning > 0 ? ' has-reasoning' : ''}" title="${escapeHtml(ioTitleParts.join(' · '))}">${ioItems.join('')}</div>`;
+    }
+    // 今日主力模型占比细条与底栏摘要，色板与下方模型消耗明细表共用同一映射。
+    const rawTodayModels = Array.isArray(today.models) ? normalizeUsageModels(today.models) : [];
+    const todayModels = rawTodayModels.filter(item => positive(item.total_tokens) > 0);
+    const todayModelsSum = todayModels.reduce((sum, item) => sum + positive(item.total_tokens), 0);
+    let todayModelBarHtml = '';
+    let todayFootLeftHtml = '';
+    if (todayTokens > 0 && todayModels.length && todayModelsSum > 0) {
+      const resolvedColors = colorMap || buildModelColorMap(todayModels);
+      const accountId = acct ? workbenchAccountId(acct) : '';
+      const site = String(quota?.site || acct?.site || '');
+      const fmtShare = pct => (pct >= 10 || Number.isInteger(pct) ? String(Math.round(pct)) : pct.toFixed(1));
+      const segments = todayModels.map(item => {
+        const rawModel = String(item.model || '默认');
+        const friendly = formatFriendlyModelName(rawModel);
+        const share = positive(item.total_tokens) * 100 / todayModelsSum;
+        const color = usageModelColor(rawModel, resolvedColors);
+        const billing = resolveUsageModelBilling(rawModel, {engine, accountId, site, modelRow: item});
+        const segTitle = [
+          friendly,
+          rawModel !== friendly ? `(${rawModel})` : '',
+          billing ? billing.text : '',
+          `${fmtTokens(item.total_tokens)} (${share.toFixed(1)}%)`,
+        ].filter(Boolean).join(' ');
+        return {rawModel, friendly, share, shareTxt: fmtShare(share), color, segTitle, tokens: positive(item.total_tokens)};
+      });
+      todayModelBarHtml = `<div class="usage-today-bar" aria-label="今日模型消耗占比">${segments.map(seg => `<i style="flex:${Math.max(seg.share, 1).toFixed(2)} 1 0%;background:${escapeHtml(seg.color)}" title="${escapeHtml(seg.segTitle)}"></i>`).join('')}</div>`;
+      const topSeg = segments[0];
+      const extraCount = segments.length - 1;
+      const topItemHtml = `<span class="usage-today-top-item"><i class="usage-today-dot" style="background:${escapeHtml(topSeg.color)}"></i><span class="usage-today-top-name">${escapeHtml(topSeg.friendly)}</span><b class="mono">${escapeHtml(topSeg.shareTxt)}%</b></span>${extraCount > 0 ? `<span class="usage-today-top-more mono">+${extraCount}</span>` : ''}`;
+      const fullTopTitle = segments.map(seg => `${seg.friendly} ${seg.shareTxt}%（${fmtTokens(seg.tokens)}）`).join(' · ');
+      todayFootLeftHtml = `<span class="usage-today-top" title="${escapeHtml(fullTopTitle)}">${topItemHtml}</span>`;
+    }
+    const todayFootHtml = todayFootLeftHtml
+      ? `${todayFootLeftHtml}<span class="usage-today-since">今日 00:00 起</span>`
+      : '<span>今日 00:00 起</span>';
+    const todayCard = `<div class="usage-consume-card is-today" data-usage-today-key="${escapeHtml(todayKey || '')}">
+      <div class="usage-consume-head">
+        <span class="usage-consume-label" title="今日消耗">今日消耗</span>${todayPillHtml}
+      </div>
+      <div class="usage-consume-value mono">${fmtTokens(todayTokens)}</div>
+      <div class="usage-consume-meta mono" title="${escapeHtml(todayMeta)}">${escapeHtml(todayMeta)}</div>
+      ${todayIoHtml}
+      ${todayModelBarHtml}
+      <div class="usage-consume-foot">
+        ${todayFootHtml}
+      </div>
+    </div>`;
+    let cycleCard = '';
+    const limited = cdState?.anyLimited === true;
+    const accountLimited = cdState?.accountLimited === true;
+    const partialLimited = limited && !accountLimited;
+    if (limited) {
+      // 429 限流态：无论周期消耗是否已返回，右卡都固定渲染并融合限流模型、倒计时与周期区间。
+      const cooldownList = Array.isArray(cooldowns) && cooldowns.length
+        ? cooldowns
+        : (Array.isArray(cdState?.cooldowns) ? cdState.cooldowns : []);
+      const exactCycle = cycleUsage?.mode === 'exact' ? cycleUsage : null;
+      const modelEntries = partialLimited ? collectModelCycleEntries(cooldownList, cycleUsage) : [];
+      const primaryCd = cdState?.primary || cooldownList[0] || null;
+      const exactModelCycle = exactCycle && String(exactCycle.scope || 'account') === 'model' ? exactCycle : null;
+      const preferredModelKey = String(exactCycle?.model || '').trim().toLowerCase();
+      const primaryEntry = (preferredModelKey
+        && modelEntries.find(entry => String(entry.model || '').trim().toLowerCase() === preferredModelKey))
+        || modelEntries[0] || null;
+      const mainEntry = primaryEntry || exactModelCycle || exactCycle || null;
+      const hasExact = Boolean(mainEntry && (!mainEntry.mode || mainEntry.mode === 'exact'));
+      const tokens = hasExact ? positive(mainEntry.total_tokens) : null;
+      const calls = hasExact ? positive(mainEntry.calls) : 0;
+      const cost = hasExact ? positive(mainEntry.cost_usd) : 0;
+      // 汇总限流模型原始标识，保留原始模型 ID 供悬停查看。
+      const rawModels = [];
+      const seenModels = new Set();
+      const pushRawModel = value => {
+        const raw = String(value || '').trim();
+        if (!raw) return;
+        const key = raw.toLowerCase();
+        if (seenModels.has(key)) return;
+        seenModels.add(key);
+        rawModels.push(raw);
+      };
+      if (partialLimited) {
+        if (exactModelCycle) pushRawModel(exactModelCycle.model);
+        for (const entry of modelEntries) pushRawModel(entry.model);
+        for (const cd of cooldownList) {
+          if (getCooldownScope(cd) !== 'model') continue;
+          const bucket = String(cd.bucket || '').trim();
+          pushRawModel(cd.model || (bucket.toLowerCase() !== 'all' ? bucket : ''));
+        }
+        for (const key of cdState?.modelKeys || []) pushRawModel(key);
+      } else if (exactCycle?.model) {
+        pushRawModel(exactCycle.model);
+      } else if (primaryCd && getCooldownScope(primaryCd) === 'model') {
+        pushRawModel(primaryCd.model || primaryCd.bucket);
+      }
+      const primaryRawModel = rawModels[0] || '';
+      const primaryModelName = primaryRawModel
+        ? formatFriendlyModelName(primaryRawModel)
+        : (partialLimited ? (cdState?.modelTitles?.[0] || '部分模型') : '');
+      // 解析重置时间、起算时间与限流窗口；WorkBuddy 家族缺省按 24h 回推周期起点。
+      const pickTs = (...values) => {
+        for (const value of values) {
+          const num = Number(value);
+          if (Number.isFinite(num) && num > 0) return num;
+        }
+        return null;
+      };
+      let untilTs = pickTs(
+        primaryEntry?.until_ts,
+        exactModelCycle?.until_ts,
+        mainEntry?.until_ts,
+        cooldownUntilTimestamp(primaryCd)
+      );
+      let sinceTs = pickTs(
+        primaryEntry?.since_ts,
+        exactModelCycle?.since_ts,
+        mainEntry?.since_ts,
+        exactCycle?.since_ts
+      );
+      const wbFamily = uiWorkbuddyFamily(engine);
+      if (!sinceTs && untilTs && wbFamily) sinceTs = untilTs - 86400;
+      if (!untilTs && sinceTs && hasExact) {
+        const windowHours = Number(mainEntry?.window_hours ?? exactCycle?.window_hours);
+        if (Number.isFinite(windowHours) && windowHours > 0) untilTs = sinceTs + windowHours * 3600;
+        else if (wbFamily) untilTs = sinceTs + 86400;
+      }
+      const windowHours = Number(mainEntry?.window_hours ?? exactCycle?.window_hours);
+      let windowLabel = String(primaryEntry?.window_label || mainEntry?.window_label || exactCycle?.window_label || '').trim();
+      if (!windowLabel && untilTs && wbFamily) windowLabel = '24h 限流周期';
+      if (!windowLabel && Number.isFinite(windowHours) && windowHours > 0) windowLabel = `${windowHours}h 限流周期`;
+      if (!windowLabel) windowLabel = '限流周期';
+      const rangeText = sinceTs && untilTs
+        ? formatCycleWindowRangeCn(sinceTs, untilTs)
+        : (sinceTs ? formatCycleWindowRangeCn(sinceTs, null) : '');
+      const remainText = cooldownRemainingText(primaryCd);
+      const badgeText = remainText || windowLabel;
+      const badgeClass = remainText ? 'usage-consume-tag is-cd' : 'usage-consume-tag';
+      const badgeTitle = remainText ? windowLabel : windowLabel;
+      const labelText = partialLimited ? '部分模型 429 · 本周期消耗' : '整号 429 · 本周期消耗';
+      const callsCostText = hasExact ? `${calls} 次调用 · 约 ${fmtUsd(cost)}` : '';
+      let metaHtml = '';
+      let metaTitle = '';
+      if (partialLimited) {
+        const rawListText = rawModels.join('、');
+        if (hasExact) {
+          metaHtml = `限流 ${escapeHtml(primaryModelName)}（其余可用） · ${escapeHtml(callsCostText)}`;
+          metaTitle = [rawListText ? `模型 ${rawListText}` : '', '仅限流模型受影响，其余/付费模型仍可用', callsCostText].filter(Boolean).join(' · ');
+        } else {
+          metaHtml = `限流 ${escapeHtml(primaryModelName)} · 其余/付费模型仍可用`;
+          metaTitle = [rawListText ? `模型 ${rawListText}` : '', '仅限流模型受影响，其余/付费模型仍可用'].filter(Boolean).join(' · ');
+        }
+      } else {
+        const triggerRaw = String(exactCycle?.model || primaryRawModel || '').trim();
+        const triggerName = triggerRaw ? formatFriendlyModelName(triggerRaw) : '';
+        const triggerText = triggerName ? ` · 触发模型 ${escapeHtml(triggerName)}` : '';
+        if (hasExact) {
+          metaHtml = `整号限流冷却中${triggerText} · ${escapeHtml(callsCostText)}`;
+          metaTitle = [triggerRaw ? `触发模型 ${triggerRaw}` : '', '整号 429 限流冷却中', callsCostText].filter(Boolean).join(' · ');
+        } else {
+          metaHtml = `整号限流冷却中${triggerText}`;
+          metaTitle = [triggerRaw ? `触发模型 ${triggerRaw}` : '', '整号 429 限流冷却中'].filter(Boolean).join(' · ');
+        }
+      }
+      // 多模型同时 429 时保留紧凑胶囊列，逐项展示模型名、剩余时间与各自周期 Token。
+      let modelsRow = '';
+      if (partialLimited) {
+        const cdByModel = new Map();
+        for (const cd of cooldownList) {
+          if (getCooldownScope(cd) !== 'model') continue;
+          const bucket = String(cd.bucket || '').trim();
+          const raw = String(cd.model || (bucket.toLowerCase() !== 'all' ? bucket : '')).trim();
+          if (!raw) continue;
+          const key = raw.toLowerCase();
+          if (!cdByModel.has(key) || cooldownRemainingSeconds(cd) < cooldownRemainingSeconds(cdByModel.get(key))) {
+            cdByModel.set(key, cd);
+          }
+        }
+        const entryByModel = new Map();
+        for (const entry of modelEntries) {
+          const key = String(entry.model || '').trim().toLowerCase();
+          if (key && !entryByModel.has(key)) entryByModel.set(key, entry);
+        }
+        const rawList = [];
+        const seenRaw = new Set();
+        for (const candidate of [...rawModels, ...cdByModel.keys(), ...entryByModel.keys()]) {
+          const raw = String(candidate || '').trim();
+          if (!raw) continue;
+          const lower = raw.toLowerCase();
+          if (seenRaw.has(lower)) continue;
+          seenRaw.add(lower);
+          rawList.push(raw);
+        }
+        if (rawList.length > 1) {
+          modelsRow = `<div class="usage-consume-models mono">${rawList.map(raw => {
+            const key = raw.toLowerCase();
+            const entry = entryByModel.get(key) || null;
+            const cd = cdByModel.get(key) || null;
+            const friendly = formatFriendlyModelName(raw);
+            const itemRemain = cooldownRemainingText(cd);
+            const itemTokens = entry && (!entry.mode || entry.mode === 'exact') ? positive(entry.total_tokens) : null;
+            const itemTokensText = itemTokens != null ? fmtTokens(itemTokens) : '—';
+            const itemRange = entry ? formatCycleWindowRangeCn(entry.since_ts, entry.until_ts) : '';
+            const itemTitle = [
+              raw,
+              itemRange,
+              itemRemain,
+              itemTokens != null ? `本周期已用 ${fmtTokens(itemTokens)}` : '周期消耗待同步',
+            ].filter(Boolean).join(' · ');
+            return `<span class="usage-consume-model-item" title="${escapeHtml(itemTitle)}">${escapeHtml(friendly)}${itemRemain ? ` <em class="usage-consume-model-cd mono">${escapeHtml(itemRemain)}</em>` : ''} <b class="mono">${escapeHtml(itemTokensText)}</b></span>`;
+          }).join('')}</div>`;
+        }
+      }
+      const footLeft = rangeText
+        ? `<span class="mono" title="429 消耗周期起止时间（UTC+8）">周期 ${escapeHtml(rangeText)}</span>`
+        : (untilTs
+          ? `<span class="mono" title="429 重置时间（UTC+8）">重置 ${escapeHtml(formatCycleTimeCn(untilTs))}</span>`
+          : '<span>限流周期起止时间待同步</span>');
+      const footRightParts = [];
+      if (windowLabel) footRightParts.push(`<span title="${escapeHtml(windowLabel)}">${escapeHtml(windowLabel)}</span>`);
+      if (untilTs && rangeText) {
+        footRightParts.push(`<span class="mono" title="429 重置时间（UTC+8）">重置 ${escapeHtml(formatCycleTimeCn(untilTs))}</span>`);
+      }
+      const footRight = footRightParts.length
+        ? `<span class="usage-consume-foot-right">${footRightParts.join('')}</span>`
+        : '';
+      cycleCard = `<div class="usage-consume-card is-cycle is-exact is-rate-limited ${accountLimited ? 'is-err' : 'is-partial'}" role="status">
+        <div class="usage-consume-head">
+          <span class="usage-consume-label" title="${escapeHtml(labelText)}">${escapeHtml(labelText)}</span>
+          <span class="${badgeClass}"${badgeTitle ? ` title="${escapeHtml(badgeTitle)}"` : ''}>${escapeHtml(badgeText)}</span>
+        </div>
+        <div class="usage-consume-value mono">${tokens != null ? escapeHtml(fmtTokens(tokens)) : '—'}</div>
+        <div class="usage-consume-meta mono"${metaTitle ? ` title="${escapeHtml(metaTitle)}"` : ''}>${metaHtml}</div>
+        <div class="usage-consume-foot mono">${footLeft}${footRight}</div>
+        ${modelsRow}
+      </div>`;
+    } else if (cycleUsage) {
+      const tokens = positive(cycleUsage.total_tokens);
+      const calls = positive(cycleUsage.calls);
+      const cost = positive(cycleUsage.cost_usd);
+      if (cycleUsage.mode === 'exact') {
+        const windowLabel = String(cycleUsage.window_label || '').trim() || '限流周期';
+        const rangeText = formatCycleWindowRangeCn(cycleUsage.since_ts, cycleUsage.until_ts);
+        const exactMeta = `${calls} 次调用 · 约 ${fmtUsd(cost)}`;
+        const scopeKind = String(cycleUsage.scope || 'account');
+        const rawScopeModel = String(cycleUsage.model || '').trim();
+        const byModel = Array.isArray(cycleUsage.by_model)
+          ? cycleUsage.by_model.filter(item => item && typeof item === 'object' && String(item.model || '').trim())
+          : [];
+        if (scopeKind === 'model' && rawScopeModel) {
+          const multiModel = byModel.length > 1;
+          const primary = multiModel
+            ? (byModel.find(item => String(item.model || '').trim().toLowerCase() === rawScopeModel.toLowerCase()) || byModel[0])
+            : null;
+          const mainModel = String((primary && primary.model) || rawScopeModel).trim();
+          const mainFriendly = formatFriendlyModelName(mainModel);
+          const mainTokens = primary ? positive(primary.total_tokens) : tokens;
+          const mainCalls = primary ? positive(primary.calls) : calls;
+          const mainCost = primary ? positive(primary.cost_usd) : cost;
+          const mainWindowLabel = String((primary && primary.window_label) || windowLabel).trim() || '限流周期';
+          const mainRangeText = primary
+            ? formatCycleWindowRangeCn(primary.since_ts ?? cycleUsage.since_ts, primary.until_ts ?? cycleUsage.until_ts)
+            : rangeText;
+          const scopeTitle = `${mainModel} · 仅该模型限流周期统计${mainWindowLabel ? ` · ${mainWindowLabel}` : ''}`;
+          const modelsRow = multiModel
+            ? `<div class="usage-consume-models mono">${byModel.map(item => {
+                const rawModel = String(item.model || '').trim();
+                const friendly = formatFriendlyModelName(rawModel);
+                const itemRange = formatCycleWindowRangeCn(item.since_ts, item.until_ts);
+                const itemCalls = positive(item.calls);
+                const itemCost = positive(item.cost_usd);
+                const itemTitle = [rawModel, itemRange || String(item.window_label || '').trim(), `${itemCalls} 次调用`, `约 ${fmtUsd(itemCost)}`].filter(Boolean).join(' · ');
+                return `<span class="usage-consume-model-item" title="${escapeHtml(itemTitle)}">${escapeHtml(friendly)} <b class="mono">${escapeHtml(fmtTokens(positive(item.total_tokens)))}</b></span>`;
+              }).join('')}</div>`
+            : '';
+          cycleCard = `<div class="usage-consume-card is-cycle is-exact">
+            <div class="usage-consume-head">
+              <span class="usage-consume-label" title="本周期消耗">本周期消耗</span>
+              <span class="usage-consume-tag" title="${escapeHtml(mainWindowLabel)}">${escapeHtml(mainWindowLabel)}</span>
+            </div>
+            <div class="usage-consume-value mono">${fmtTokens(mainTokens)}</div>
+            <div class="usage-consume-meta usage-consume-scope mono" title="${escapeHtml(scopeTitle)}">仅 <span class="usage-consume-scope-model">${escapeHtml(mainFriendly)}</span> · ${escapeHtml(mainCalls)} 次调用 · 约 ${escapeHtml(fmtUsd(mainCost))}</div>
+            <div class="usage-consume-foot">${mainRangeText ? `<span class="mono" title="本周期起止时间（UTC+8）">${escapeHtml(mainRangeText)}</span>` : ''}</div>
+            ${modelsRow}
+          </div>`;
+        } else {
+          cycleCard = `<div class="usage-consume-card is-cycle is-exact">
+          <div class="usage-consume-head">
+            <span class="usage-consume-label" title="本周期消耗">本周期消耗</span>
+            <span class="usage-consume-tag" title="${escapeHtml(windowLabel)}">${escapeHtml(windowLabel)}</span>
+          </div>
+          <div class="usage-consume-value mono">${fmtTokens(tokens)}</div>
+          <div class="usage-consume-meta mono" title="${escapeHtml(exactMeta)}">${escapeHtml(exactMeta)}</div>
+          <div class="usage-consume-foot">${rangeText ? `<span class="mono" title="本周期起止时间（UTC+8）">${escapeHtml(rangeText)}</span>` : ''}</div>
+        </div>`;
+        }
+      } else if (cycleUsage.mode === 'estimated') {
+        const sinceText = formatCycleWindowRangeCn(cycleUsage.since_ts, null);
+        const wbFreeOnly = uiWorkbuddyFamily(engine);
+        const estimatedMeta = wbFreeOnly ? `${calls} 次调用 · 0× 限免不含付费` : `${calls} 次调用`;
+        const estimatedTitle = wbFreeOnly ? `${calls} 次调用 · 统计 0× 限免模型，不含付费积分消耗` : estimatedMeta;
+        cycleCard = `<div class="usage-consume-card is-cycle is-estimated">
+          <div class="usage-consume-head">
+            <span class="usage-consume-label" title="近 24h 消耗">近 24h 消耗</span>
+            <span class="usage-consume-tag is-soft" title="当前未触发 429，按近 24 小时滚动窗口推算">预估周期</span>
+          </div>
+          <div class="usage-consume-value mono">${fmtTokens(tokens)}</div>
+          <div class="usage-consume-meta mono" title="${escapeHtml(estimatedTitle)}">${escapeHtml(estimatedMeta)}</div>
+          <div class="usage-consume-foot">${sinceText ? `<span class="mono" title="起算时间（UTC+8）">${escapeHtml(sinceText)}</span>` : '<span>近 24 小时滚动窗口</span>'}</div>
+        </div>`;
+      }
+    }
+    const single = !cycleCard;
+    const layoutAttr = !single && limited ? ' data-strip-layout="weighted"' : '';
+    return `<div class="usage-acct-consumption-strip${single ? ' is-single' : ''}"${layoutAttr}>${todayCard}${cycleCard}</div>`;
+  }
+  function usageModelSiteFromState(engine, accountId) {
+    const target = String(engine || '').trim();
+    const aid = String(accountId || '').trim();
+    const group = state.engineAccounts?.[target];
+    const items = Array.isArray(group?.items) ? group.items : [];
+    if (aid) {
+      const item = items.find(row => row && String(row.id ?? row.account_id ?? '').trim() === aid);
+      if (item?.site) return String(item.site);
+    } else if (group?.active_site) return String(group.active_site);
+    const quotaAccounts = state.accountQuotas?.[target]?.accounts;
+    if (aid && Array.isArray(quotaAccounts)) {
+      const hit = quotaAccounts.find(row => row && String(row.account_id ?? row.id ?? '').trim() === aid);
+      if (hit?.site) return String(hit.site);
+    }
+    const cacheQuotas = Array.isArray(state.usageCache?.quotas) ? state.usageCache.quotas : [];
+    for (const q of cacheQuotas) {
+      if (!q || String(q.engine || '').trim() !== target) continue;
+      if (aid) {
+        const pool = [...(Array.isArray(q.accounts_quotas) ? q.accounts_quotas : []), ...(Array.isArray(q.accounts) ? q.accounts : [])];
+        const hit = pool.find(row => row && String(row.account_id ?? row.id ?? '').trim() === aid);
+        if (hit?.site) return String(hit.site);
+      } else if (q.site) return String(q.site);
+    }
+    const spec = (Array.isArray(state.engines) ? state.engines : []).find(row => row && String(row.id ?? '').trim() === target);
+    if (spec?.active_site) return String(spec.active_site);
+    return '';
+  }
+  function resolveUsageModelBilling(rawModel, options = {}) {
+    const raw = String(rawModel ?? '').trim();
+    const engine = String(options?.engine ?? '').trim();
+    const accountId = String(options?.accountId ?? '').trim();
+    const site = String(options?.site ?? '').trim();
+    const modelRow = options?.modelRow && typeof options.modelRow === 'object' ? options.modelRow : {};
+    const meta = usageBillingMetaFromRow(modelRow);
+    let billing = meta.billing;
+    let rate = meta.rate;
+    let limitedFree = meta.limited_free;
+    let rateTag = meta.rate_tag;
+    const engineList = Array.isArray(state?.engines) ? state.engines : [];
+    const wbFamily = uiWorkbuddyFamily(engine);
+    const hasWbCatalog = engineList.some(row => uiWorkbuddyFamily(String(row?.id ?? row?.engine ?? '').trim()));
+    const metaMissing = !billing && rate === null && !limitedFree && !rateTag;
+    if (metaMissing && raw && (wbFamily || hasWbCatalog)) {
+      const targetEngine = wbFamily ? engine : (engine || 'workbuddy');
+      const resolvedSite = uiWorkbuddyIntl(targetEngine)
+        ? 'International'
+        : (site || usageModelSiteFromState(targetEngine, accountId));
+      const specs = [];
+      const pushSpec = row => { if (row && typeof row === 'object' && !specs.includes(row)) specs.push(row); };
+      pushSpec(engineList.find(row => String(row?.id ?? row?.engine ?? '').trim() === targetEngine));
+      for (const row of engineList) {
+        if (uiWorkbuddyFamily(String(row?.id ?? row?.engine ?? '').trim())) pushSpec(row);
+      }
+      for (const spec of specs) {
+        const tables = [];
+        const siteMap = spec?.site_models && typeof spec.site_models === 'object' ? spec.site_models : null;
+        if (siteMap) {
+          if (resolvedSite && Array.isArray(siteMap[resolvedSite])) tables.push(siteMap[resolvedSite]);
+          if (!resolvedSite) {
+            for (const list of Object.values(siteMap)) if (Array.isArray(list)) tables.push(list);
+          }
+        }
+        if (Array.isArray(spec?.preset_models)) tables.push(spec.preset_models);
+        let matched = null;
+        for (const list of tables) {
+          for (const entry of list) {
+            const id = typeof entry === 'string' ? entry.trim() : String(entry?.id ?? entry?.model ?? entry?.name ?? '').trim();
+            if (id && id === raw) { matched = entry; break; }
+          }
+          if (matched) break;
+        }
+        if (!matched) continue;
+        if (typeof matched === 'object') {
+          const entryMeta = usageBillingMetaFromRow({...matched, rate_tag: matched.rate_tag ?? matched.tag});
+          if (!billing && entryMeta.billing) billing = entryMeta.billing;
+          if (rate === null && entryMeta.rate !== null) rate = entryMeta.rate;
+          if (!limitedFree && entryMeta.limited_free) limitedFree = true;
+          if (!rateTag && entryMeta.rate_tag) rateTag = entryMeta.rate_tag;
+        }
+        if (billing || rate !== null || limitedFree || rateTag) break;
+      }
+    }
+    if (billing === 'free' || limitedFree === true || (typeof rate === 'number' && Math.abs(rate) < 1e-9)
+      || /^(?:0(?:\.0+)?×\s*限免|免费\s*0×)$/i.test(String(rateTag || '').trim())) {
+      return { kind: 'free', text: '免费 0×' };
+    }
+    if (typeof rate === 'number' && Number.isFinite(rate) && rate > 0) {
+      return { kind: 'paid', text: '付费 ' + Number(rate.toPrecision(6)) + '×' };
+    }
+    if (billing === 'paid') {
+      const match = String(rateTag || '').trim().match(/^(\d+(?:\.\d+)?)×$/);
+      if (match) return { kind: 'paid', text: '付费 ' + match[1] + '×' };
+    }
+    return null;
+  }
+  function renderAccountModelSectionHtml({days, scope, selectedDayKey, todayKey, activeUsage, colorMap, engine = '', accountId = '', site = ''}) {
     const scopeModels = activeUsage?.models || [];
     const scopeTotal = positive(activeUsage?.total_tokens);
     const scopeCalls = positive(activeUsage?.calls);
     const scopeCost = positive(activeUsage?.cost_usd);
+    const wbFamily = uiWorkbuddyFamily(engine);
+    const resolveModelDisplay = (rawModel, modelRow) => {
+      const displayName = wbFamily && rawModel && rawModel !== '默认'
+        ? rawModel
+        : formatFriendlyModelName(rawModel);
+      const billing = resolveUsageModelBilling(rawModel, {engine, accountId, site, modelRow});
+      return {displayName, billing};
+    };
     const scopePill = scope === 'range'
       ? `近 ${days} 天汇总`
       : (selectedDayKey === todayKey ? `今日 · ${selectedDayKey.slice(5)}` : `已选 ${selectedDayKey.slice(5)}`);
@@ -6861,24 +8546,35 @@
       ? `<div class="usage-seg-bar" aria-label="模型消耗占比">${scopeModels.map(model => {
           const share = positive(model.total_tokens) * 100 / scopeTotal;
           const color = usageModelColor(model.model, colorMap);
-          return `<i style="width:${share.toFixed(2)}%;background:${escapeHtml(color)}" title="${escapeHtml(`${formatFriendlyModelName(model.model)} ${share.toFixed(1)}%`)}"></i>`;
+          const rawModel = String(model.model || '默认');
+          const {displayName, billing} = resolveModelDisplay(rawModel, model);
+          const titleParts = [displayName, billing ? billing.text : '', `${share.toFixed(1)}%`].filter(Boolean).join(' ');
+          return `<i style="width:${share.toFixed(2)}%;background:${escapeHtml(color)}" title="${escapeHtml(titleParts)}"></i>`;
         }).join('')}</div>`
       : '';
     const modelRows = scopeModels.map(model => {
       const share = scopeTotal > 0 ? positive(model.total_tokens) * 100 / scopeTotal : 0;
       const rawModel = String(model.model || '默认');
-      const friendly = formatFriendlyModelName(rawModel);
+      const {displayName, billing} = resolveModelDisplay(rawModel, model);
+      const billingHtml = billing
+        ? `<span class="usage-mt-billing ${billing.kind === 'free' ? 'is-free' : 'is-paid'}">${escapeHtml(billing.text)}</span>`
+        : '';
       const color = usageModelColor(rawModel, colorMap);
       const reasoning = positive(model.reasoning_tokens);
       const shareTxt = share >= 10 || Number.isInteger(share) ? String(Math.round(share)) : share.toFixed(1);
-      const ioParts = [`入 <em>${fmtTokens(model.input_tokens)}</em>`, `缓 <em>${fmtTokens(model.cached_tokens)}</em>`, `出 <em>${fmtTokens(model.output_tokens)}</em>`];
-      if (reasoning > 0) ioParts.push(`思 <em>${fmtTokens(reasoning)}</em>`);
+      const ioParts = [
+        `<span class="usage-mt-io-item is-in" title="${escapeHtml(`输入 Token ${fmtTokens(model.input_tokens)}`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">输入</span> <em>${escapeHtml(fmtTokens(model.input_tokens))}</em></span>`,
+        `<span class="usage-mt-io-item is-cache" title="${escapeHtml(`缓存命中 Token ${fmtTokens(model.cached_tokens)}`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">缓存</span> <em>${escapeHtml(fmtTokens(model.cached_tokens))}</em></span>`,
+        `<span class="usage-mt-io-item is-out" title="${escapeHtml(`输出 Token ${fmtTokens(model.output_tokens)}`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">输出</span> <em>${escapeHtml(fmtTokens(model.output_tokens))}</em></span>`,
+      ];
+      // 思考推理为独立上报指标，仅在存在消耗时追加，避免误写成输出子集。
+      if (reasoning > 0) ioParts.push(`<span class="usage-mt-io-item is-think" title="${escapeHtml(`思考推理 Token ${fmtTokens(reasoning)}`)}"><i class="usage-io-dot" aria-hidden="true"></i><span class="usage-io-k">思考</span> <em>${escapeHtml(fmtTokens(reasoning))}</em></span>`);
       const callsTxt = `${positive(model.calls)} 次`;
       const costTxt = fmtUsd(positive(model.cost_usd));
       return `<div class="usage-mt-row">
         <div class="usage-mt-model-cell">
-          <div class="usage-mt-model-main"><span class="usage-swatch" style="background:${escapeHtml(color)}"></span><span class="usage-mt-name" title="${escapeHtml(rawModel)}">${escapeHtml(friendly)}</span><span class="usage-mt-share-inline mono">${escapeHtml(shareTxt)}%</span></div>
-          <div class="usage-mt-io mono">${ioParts.join(' · ')}</div>
+          <div class="usage-mt-model-main"><span class="usage-swatch" style="background:${escapeHtml(color)}"></span><span class="usage-mt-name" title="${escapeHtml(rawModel)}">${escapeHtml(displayName)}</span>${billingHtml}<span class="usage-mt-share-inline mono">${escapeHtml(shareTxt)}%</span></div>
+          <div class="usage-mt-io mono">${ioParts.join('')}</div>
         </div>
         <span class="usage-mt-pct mono">${escapeHtml(shareTxt)}%</span>
         <span class="usage-mt-tot mono">${fmtTokens(model.total_tokens)}</span>
@@ -6905,36 +8601,8 @@
       ${modelTableHtml}
     </section>`;
   }
-  function renderUsageAccountDetail(data, engine, accountId, model) {
-    const found = findWorkbenchAccount(data, engine, accountId, model);
-    if (!found) return renderUsageOverviewDetail(data, model);
-    const {entry, acct} = found;
-    const q = entry.quota;
-    const resolvedEngine = entry.engine;
-    const resolvedId = workbenchAccountId(acct);
-    const loggedIn = acct.logged_in === true;
-    const name = workbenchAccountDisplayName(resolvedEngine, acct);
-    const todayKey = getTodayDateKeyCn();
-    const days = Number(state.usageDays) === 30 ? 30 : 7;
-    const series = getAccountDailySeries(data, resolvedEngine, resolvedId, days);
-    const rangeUsage = getAccountRangeUsage(data, resolvedEngine, resolvedId, days);
-    const colorMap = buildModelColorMap(rangeUsage.models);
-    const wantedDayKey = normalizeUsageDayKey(state.usageAcctDay, todayKey);
-    const isDayScope = state.usageAcctScope === 'day' && Boolean(wantedDayKey) && series.some(day => day.dateKey === wantedDayKey);
-    const scope = isDayScope ? 'day' : 'range';
-    const selectedDayKey = isDayScope ? wantedDayKey : '';
-    const dayUsage = isDayScope
-      ? (series.find(day => day.dateKey === selectedDayKey) || getAccountDayUsage(data, resolvedEngine, resolvedId, selectedDayKey))
-      : null;
-    const activeUsage = scope === 'range' ? rangeUsage : dayUsage;
-    const tags = [];
-    if (loggedIn && acct.is_active) tags.push('<span class="usage-tag is-ok">当前</span>');
-    const subagent = typeof resolveUsageSubagentAccount === 'function' ? resolveUsageSubagentAccount(resolvedEngine, entry.accounts) : null;
-    if (!acct.is_active && subagent && String(subagent.account_id || '') === String(acct.account_id || '')) tags.push('<span class="usage-tag is-accent">子代理</span>');
-    const accountCooldowns = collectAccountCooldowns(data, resolvedEngine, q, acct);
-    const rateLimited = isAccountRateLimited(acct, accountCooldowns);
-    if (rateLimited) tags.push('<span class="usage-tag is-err">429</span>');
-    if (!loggedIn) tags.push('<span class="usage-tag">未登录</span>');
+  // 单账号详情头部副文案统一生成，供整块渲染与切天数局部更新共用。
+  function usageAccountDetailSubText(entry, acct, q, resolvedEngine, name, loggedIn) {
     const subParts = [];
     const seenSubParts = new Set([String(name || '').trim().toLowerCase()].filter(Boolean));
     const pushSubPart = value => {
@@ -6959,6 +8627,48 @@
     const updatedRaw = acct.updated_at ?? q?.updated_at;
     if (quotaTimestamp(updatedRaw) !== null) pushSubPart(formatRelativeMinutes(updatedRaw));
     if (!subParts.length) pushSubPart(loggedIn ? '已登录' : '未登录');
+    return subParts.join(' · ');
+  }
+  function renderUsageAccountDetail(data, engine, accountId, model) {
+    const found = findWorkbenchAccount(data, engine, accountId, model);
+    if (!found) return renderUsageOverviewDetail(data, model);
+    const {entry, acct} = found;
+    const q = entry.quota;
+    const resolvedEngine = entry.engine;
+    const resolvedId = workbenchAccountId(acct);
+    const loggedIn = acct.logged_in === true;
+    const name = workbenchAccountDisplayName(resolvedEngine, acct);
+    const todayKey = getTodayDateKeyCn();
+    const days = usageAnalyticsWindowDays(currentUsageAnalytics(data), state.usageDays);
+    const series = getAccountDailySeries(data, resolvedEngine, resolvedId, days);
+    const rangeUsage = getAccountRangeUsage(data, resolvedEngine, resolvedId, days);
+    const colorMap = buildModelColorMap(rangeUsage.models);
+    const wantedDayKey = normalizeUsageDayKey(state.usageAcctDay, todayKey);
+    const isDayScope = state.usageAcctScope === 'day' && Boolean(wantedDayKey) && series.some(day => day.dateKey === wantedDayKey);
+    const scope = isDayScope ? 'day' : 'range';
+    const selectedDayKey = isDayScope ? wantedDayKey : '';
+    const dayUsage = isDayScope
+      ? (series.find(day => day.dateKey === selectedDayKey) || getAccountDayUsage(data, resolvedEngine, resolvedId, selectedDayKey))
+      : null;
+    const activeUsage = scope === 'range' ? rangeUsage : dayUsage;
+    const todayUsage = getAccountDayUsage(data, resolvedEngine, resolvedId, todayKey);
+    const cycleUsage = resolveAccountCycleUsage(acct, q);
+    const tags = [];
+    if (loggedIn && acct.is_active) tags.push('<span class="usage-tag is-ok">当前</span>');
+    const subagent = typeof resolveUsageSubagentAccount === 'function' ? resolveUsageSubagentAccount(resolvedEngine, entry.accounts) : null;
+    if (!acct.is_active && subagent && String(subagent.account_id || '') === String(acct.account_id || '')) tags.push('<span class="usage-tag is-accent">子代理</span>');
+    const accountCooldowns = collectAccountCooldowns(data, resolvedEngine, q, acct);
+    const cdState = getAccountCooldownState(acct, accountCooldowns);
+    const acctSnap = accountQuotaSnapshot(resolvedEngine, q, acct, model?.providers);
+    const wbNativeCredits = isWorkbuddyNativeCredits(resolvedEngine, acct, acctSnap);
+    const rateLimited = cdState.anyLimited;
+    if (cdState.accountLimited) tags.push('<span class="usage-tag is-err">整号 429</span>');
+    else if (cdState.partialLimited) tags.push('<span class="usage-tag is-warn">部分 429</span>');
+    if (loggedIn && acctSnap?.exhausted) {
+      tags.push(`<span class="usage-tag is-err">${wbNativeCredits ? '积分已用完' : '已用完'}</span>`);
+    }
+    if (!loggedIn) tags.push('<span class="usage-tag">未登录</span>');
+    const subText = usageAccountDetailSubText(entry, acct, q, resolvedEngine, name, loggedIn);
     const actions = [];
     if (entry.accounts.length > 1 && !acct.is_active) {
       actions.push(`<button type="button" class="soft-btn is-sm" data-usage-switch-acct="${escapeHtml(acct.account_id || '')}" data-engine="${escapeHtml(resolvedEngine)}">切换使用</button>`);
@@ -6979,10 +8689,7 @@
       const accountCount = engineGroup(resolvedEngine)?.items?.length || entry.accounts.length;
       actions.push(`<button type="button" class="soft-btn is-sm" data-manage-accounts="${escapeHtml(resolvedEngine)}">账号管理${accountCount > 1 ? ` (${accountCount})` : ''}</button>`);
     }
-    const cooldowns = accountCooldowns;
-    const cooldownHtml = rateLimited
-      ? `<div class="usage-detail-cooldowns is-err" role="status"><strong class="usage-cd-title">429 限流</strong>${renderCooldownBadges(cooldowns) || '<span class="usage-cd-item">当前处于限流冷却中</span>'}</div>`
-      : '';
+    const cooldowns = cdState.cooldowns.length ? cdState.cooldowns : accountCooldowns;
     const quotaError = String(acct.error || q?.error || '').trim();
     const quotaErrorHtml = quotaError
       ? `<div class="quota-note usage-detail-error" role="status" style="color:var(--warn);">${escapeHtml(quotaError)}${acct.stale || q?.stale ? '（以下为上次成功查询结果）' : ''}</div>`
@@ -6991,14 +8698,28 @@
     try { forecastRows = forecastsForQuota(combinedQuota, data) || []; } catch (_) { forecastRows = []; }
     const quotaSection = renderAccountQuotaSection(data, resolvedEngine, q, acct, loggedIn, forecastRows, model?.providers);
     const checkinSection = renderAccountCheckinSection(resolvedEngine, q, acct, loggedIn);
+    // 首屏置顶双栏：紧接账号标题与错误提示，并排展示今日消耗与 429 限流周期消耗。
+    const consumptionStripHtml = renderAccountConsumptionStrip({
+      todayKey,
+      todayUsage,
+      cycleUsage,
+      cdState,
+      cooldowns,
+      engine: resolvedEngine,
+      acct,
+      quota: q,
+      colorMap,
+    });
     const trendCtx = buildAccountTrendContext(data, resolvedEngine, resolvedId, days, series, rangeUsage);
-    const chartHtml = `<section class="chart-card usage-trend-card usage-acct-chart" data-usage-trend-scope="account" data-usage-acct-engine="${escapeHtml(resolvedEngine)}" data-usage-acct-id="${escapeHtml(resolvedId)}" aria-label="每日用量趋势">
+    const switchingDays = usageDaysSwitchBusy(currentUsageAnalytics(data));
+    const selectedDays = Number(state.usageDays);
+    const chartHtml = `<section class="chart-card usage-trend-card usage-acct-chart${switchingDays ? ' is-switching-days' : ''}" data-usage-trend-scope="account" data-usage-acct-engine="${escapeHtml(resolvedEngine)}" data-usage-acct-id="${escapeHtml(resolvedId)}" aria-label="每日用量趋势"${switchingDays ? ' aria-busy="true"' : ''}>
       <div class="chart-head">
         <div class="chart-head-left"><strong>每日用量趋势</strong></div>
         <div class="chart-head-controls">
           <div class="usage-range-pills" role="group" aria-label="趋势范围">
-            <button type="button" class="usage-range-pill${days === 7 ? ' is-active' : ''}" data-usage-days="7" aria-pressed="${days === 7}">近 7 天</button>
-            <button type="button" class="usage-range-pill${days === 30 ? ' is-active' : ''}" data-usage-days="30" aria-pressed="${days === 30}">近 30 天</button>
+            <button type="button" class="usage-range-pill${selectedDays === 7 ? ' is-active' : ''}" data-usage-days="7" aria-pressed="${selectedDays === 7}">近 7 天</button>
+            <button type="button" class="usage-range-pill${selectedDays === 30 ? ' is-active' : ''}" data-usage-days="30" aria-pressed="${selectedDays === 30}">近 30 天</button>
           </div>
         </div>
       </div>
@@ -7007,29 +8728,32 @@
         ${renderTrendSvg(trendCtx.daily, {selectedDate: selectedDayKey, clipPrefix: 'usage-acct-bar-clip-', dayAttr: 'data-usage-acct-day'})}
       </div>
     </section>`;
-    const modelSecHtml = renderAccountModelSectionHtml({days, scope, selectedDayKey, todayKey, activeUsage, colorMap});
+    const modelSecHtml = renderAccountModelSectionHtml({
+      days, scope, selectedDayKey, todayKey, activeUsage, colorMap,
+      engine: resolvedEngine, accountId: resolvedId, site: q?.site || acct?.site || '',
+    });
     return `<div class="usage-acct-detail" data-usage-acct-detail="${escapeHtml(resolvedEngine)}:${escapeHtml(resolvedId)}" style="display:flex;flex-direction:column;gap:14px;min-width:0;">
       <div class="usage-detail-head">
         <div class="usage-detail-ident usage-detail-id">
           <span class="usage-detail-ico">${safeEngineIcon(resolvedEngine)}</span>
           <div class="usage-detail-titles">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;"><strong class="usage-detail-name">${escapeHtml(name)}</strong>${tags.join('')}</div>
-            <span class="usage-detail-sub mono">${escapeHtml(subParts.join(' · '))}</span>
+            <span class="usage-detail-sub mono">${escapeHtml(subText)}</span>
           </div>
         </div>
         <div class="usage-detail-actions">${actions.join('')}</div>
       </div>
       ${quotaErrorHtml}
-      ${cooldownHtml}
+      ${consumptionStripHtml}
       ${quotaSection}
       ${checkinSection}
       ${chartHtml}
       ${modelSecHtml}
     </div>`;
   }
-  // 焦点层 1 — 异常置顶告警卡：扫描全部已登录账号，汇总 429/耗尽/临期/待签。
+  // 焦点层 1 — 异常置顶告警卡：扫描全部已登录账号，汇总整号 429 / 部分模型 429 / 耗尽 / 临期 / 待签。
   function collectUsageFocusAlerts(data, model) {
-    const alerts = {rateLimited: [], exhausted: [], pending: [], expiring: []};
+    const alerts = {rateLimited: [], partialLimited: [], exhausted: [], pending: [], expiring: []};
     const todayKey = getTodayDateKeyCn();
     for (const item of model?.loggedInAccounts || []) {
       const engine = item.engine;
@@ -7040,14 +8764,20 @@
       const snap = accountQuotaSnapshot(engine, q, acct);
       const remPct = snap?.pct == null ? null : Math.max(0, Math.min(100, snap.pct));
       const cooldowns = collectAccountCooldowns(data, engine, q, acct);
-      const rl = isAccountRateLimited(acct, cooldowns);
+      const cdState = getAccountCooldownState(acct, cooldowns);
       const name = workbenchAccountDisplayName(engine, acct);
-      const row = {engine, accountId, acct, q, name, snap, remPct, cooldowns, rl};
-      if (rl) {
-        const cd = cooldowns.find(Boolean) || (acct.rate_limited ? {is_429: true} : null);
+      const row = {engine, accountId, acct, q, name, snap, remPct, cooldowns, cdState, rl: cdState.anyLimited, accountLimited: cdState.accountLimited, partialLimited: cdState.partialLimited};
+      if (cdState.accountLimited) {
+        const cd = cdState.primary || (acct.rate_limited ? {is_429: true, scope: 'account', bucket: 'all'} : null);
         alerts.rateLimited.push({...row, cooldown: cd, remainText: cd ? cooldownRemainingText(cd) : ''});
-      } else if (snap?.exhausted === true) {
-        alerts.exhausted.push(row);
+      } else {
+        if (snap?.exhausted === true) {
+          alerts.exhausted.push(row);
+        }
+        if (cdState.partialLimited) {
+          const cd = cdState.primary;
+          alerts.partialLimited.push({...row, cooldown: cd, remainText: cd ? cooldownRemainingText(cd) : ''});
+        }
       }
       const ck = acct.checkin || (q?.checkin && acct.is_active ? q.checkin : null);
       if (ck && uiCheckinSupported(engine) && ck.active !== false && !ck.today_checked_in) {
@@ -7069,7 +8799,7 @@
     }
     return {engineTitle, acctName};
   }
-  function formatUsageAlertAccounts(rows, maxItems = 3) {
+  function formatUsageAlertAccounts(rows) {
     const unique = [];
     const seen = new Set();
     for (const row of Array.isArray(rows) ? rows : []) {
@@ -7092,16 +8822,16 @@
       }).join('、');
     };
     const fullText = buildText(unique);
-    const total = unique.length;
-    const text = total > maxItems ? `${buildText(unique.slice(0, maxItems))} 等 ${total} 个` : fullText;
-    return {text, fullText, total, items: unique};
+    return {text: fullText, fullText, total: unique.length, items: unique};
   }
   function renderUsageFocusAlert(data, model) {
     if (!data || !model) return '';
     const alerts = collectUsageFocusAlerts(data, model);
     const rlCount = alerts.rateLimited.length;
+    const partialCount = alerts.partialLimited.length;
     const exhaustCount = alerts.exhausted.length;
     const hasErr = rlCount > 0 || exhaustCount > 0;
+    const hasPartial = partialCount > 0;
     const pendingInfo = formatUsageAlertAccounts(alerts.pending);
     const expiringInfo = formatUsageAlertAccounts(alerts.expiring);
     const creditBits = [];
@@ -7116,109 +8846,233 @@
       creditBits.push(`${prefix}：${expiringInfo.text}`);
       creditFullBits.push(`${prefix}：${expiringInfo.fullText}`);
     }
-    if (!hasErr) {
-      // 全部健康：对待签或临期积分列出具体账户并提供快捷直达。
+    if (!hasErr && !hasPartial) {
+      // 全部健康：对待签或临期积分完整列出具体账户。
       if (!creditBits.length) return '';
-      const targets = [];
-      const seenTargets = new Set();
-      for (const row of [...pendingInfo.items, ...expiringInfo.items]) {
-        if (!row?.accountId) continue;
-        const key = `${row.engine || ''}:${row.accountId}`;
-        if (seenTargets.has(key)) continue;
-        seenTargets.add(key);
-        targets.push(row);
-      }
-      const actionBtns = targets.length === 1
-        ? `<button type="button" class="soft-btn is-sm" data-usage-select="${escapeHtml(`account:${targets[0].engine}:${targets[0].accountId}`)}">查看该号</button>`
-        : targets.slice(0, 2).map(row => {
-            const {engineTitle, acctName} = formatUsageAlertAccountLabel(row);
-            const fullName = acctName.toLowerCase() === engineTitle.toLowerCase() ? engineTitle : `${engineTitle} ${acctName}`;
-            return `<button type="button" class="soft-btn is-sm" data-usage-select="${escapeHtml(`account:${row.engine}:${row.accountId}`)}" title="${escapeHtml(`查看 ${fullName}`)}">查看 ${escapeHtml(acctName)}</button>`;
-          }).join('');
-      const actionsHtml = actionBtns ? `<div class="usage-ab-actions">${actionBtns}</div>` : '';
       return `<div class="usage-focus-alert is-ok">
         <div class="usage-ab-main">
           <span class="usage-ab-badge is-ok">提示</span>
           <span class="usage-ab-title" title="${escapeHtml(creditFullBits.join(' · '))}">${escapeHtml(creditBits.join(' · '))}</span>
         </div>
-        ${actionsHtml}
       </div>`;
     }
-    // 构建主标题与操作组。
-    const titleParts = [];
-    // 按 engine 聚合 429 账号。
-    const rlByEngine = new Map();
-    for (const row of alerts.rateLimited) {
-      const key = uiWorkbuddyFamily(row.engine) ? 'workbuddy' : row.engine;
-      if (!rlByEngine.has(key)) rlByEngine.set(key, {engine: row.engine, items: []});
-      rlByEngine.get(key).items.push(row);
-    }
-    const remainingSeconds = cd => {
-      const raw = Number(cd?.remaining_sec);
-      if (Number.isFinite(raw)) return raw;
-      const ms = quotaTimestamp(cd?.until ?? cd?.until_iso);
-      return ms === null ? Infinity : Math.max(0, (ms - Date.now()) / 1000);
+    // 分行聚合：按异常类型拆成独立行并合并同渠道账号，避免长段粗体与重复流水账。
+    const alertRows = [];
+    const sepHtml = '<span class="usage-ab-sep"> · </span>';
+    const joinFullName = (title, acctName) => acctName.toLowerCase() === title.toLowerCase() ? title : `${title} ${acctName}`;
+    const groupAlertRows = rows => {
+      const groups = new Map();
+      for (const row of rows) {
+        const title = String(cleanEngineTitle(row.engine) || row.engine || '').trim() || '账号';
+        if (!groups.has(title)) groups.set(title, {title, items: []});
+        groups.get(title).items.push(row);
+      }
+      return Array.from(groups.values());
     };
-    for (const [, group] of rlByEngine) {
-      const title = cleanEngineTitle(group.engine);
-      const names = group.items.map(r => r.name).join('、');
-      const sortedByRemain = group.items.slice().sort((a, b) => remainingSeconds(a.cooldown) - remainingSeconds(b.cooldown));
-      const earliestRaw = sortedByRemain.map(r => r.remainText).find(Boolean) || '';
-      const earliest = earliestRaw.replace(/^剩\s*/, '').trim();
-      titleParts.push(`${title} ${group.items.length > 1 ? `${group.items.length} 个账号 429` : names + ' 429'}${earliest ? `（最早剩 ${earliest}）` : ''}`);
-    }
-    for (const row of alerts.exhausted) {
-      const title = cleanEngineTitle(row.engine);
-      const name = String(row.name || '').trim();
-      let label = String(row.snap?.label || '额度').trim() || '额度';
-      // 标签若以账号名开头（如 STEP 额度），去掉重复前缀，避免「STEP STEP 额度」。
-      if (name && label.toLowerCase().startsWith(name.toLowerCase())) {
-        label = label.slice(name.length).replace(/^[\s·:：\-]+/, '').trim() || '额度';
+    const remainingRaw = row => String(row?.remainText || '').replace(/^剩\s*/, '').trim();
+    const remainPlain = raw => {
+      const value = String(raw || '').trim();
+      if (!value) return '';
+      return value.split(' / ').filter(Boolean).map(part => part === '即将恢复' ? part : `剩 ${part}`).join(' / ');
+    };
+    const remainInlineFor = raw => {
+      const value = String(raw || '').trim();
+      if (!value) return '';
+      const parts = value.split(' / ').filter(Boolean).map(part => part === '即将恢复' ? part : `剩 ${part}`);
+      return `<span class="usage-ab-nowrap">${escapeHtml(parts.join(' / '))}</span>`;
+    };
+    const joinRemainRaws = raws => {
+      const unique = [];
+      for (const raw of raws) {
+        const value = String(raw || '').trim();
+        if (value && !unique.includes(value)) unique.push(value);
       }
-      titleParts.push(`${title} ${name} ${label} 已用完`);
+      return unique.join(' / ');
+    };
+    // 提取单账号全部受限模型标题与各自剩余时长（不截断、不去重合并不同模型）。
+    const rowRestrictedModels = row => {
+      const cdState = row?.cdState || {};
+      const list = [];
+      const seen = new Set();
+      const pushModel = (title, remain) => {
+        const cleanTitle = String(title || '').trim();
+        const key = cleanTitle.toLowerCase();
+        if (!cleanTitle || seen.has(key)) return;
+        seen.add(key);
+        list.push({title: cleanTitle, remain: String(remain || '').trim()});
+      };
+      for (const cd of cdState.cooldowns || []) {
+        if (!cd || typeof cd !== 'object' || getCooldownScope(cd) !== 'model') continue;
+        pushModel(cooldownModelDisplayName(cd) || cd.model || cd.bucket || '', cooldownRemainingText(cd).replace(/^剩\s*/, ''));
+      }
+      if (!list.length) {
+        const fallbackRemain = remainingRaw(row);
+        for (const title of cdState.modelTitles || []) pushModel(title, fallbackRemain);
+      }
+      if (!list.length) {
+        const fallbackRemain = remainingRaw(row);
+        for (const title of cdState.modelKeys || []) pushModel(title, fallbackRemain);
+      }
+      return list;
+    };
+    // 行类 A：整号 429（完整列出同渠道全部账号与各自剩余时长）。
+    if (alerts.rateLimited.length) {
+      const parts = [];
+      const fullParts = [];
+      for (const group of groupAlertRows(alerts.rateLimited)) {
+        const title = group.title;
+        const items = group.items.map(row => ({
+          acctName: formatUsageAlertAccountLabel(row).acctName,
+          remain: remainingRaw(row),
+        }));
+        const remainValues = items.map(it => it.remain || '');
+        const sameRemain = items.length <= 1 || remainValues.every(v => v === remainValues[0]);
+        const commonRemain = sameRemain ? (remainValues[0] || '') : '';
+        if (sameRemain) {
+          const names = items.map(it => it.acctName);
+          const head = names.length === 1 ? joinFullName(title, names[0]) : `${title} ${names.join('、')}`;
+          parts.push(`<span class="usage-ab-strong">${escapeHtml(head)}</span> 429${commonRemain ? `<span class="usage-ab-note">（${remainInlineFor(commonRemain)}）</span>` : ''}`);
+          fullParts.push(`${head} 429${commonRemain ? `（${remainPlain(commonRemain)}）` : ''}`);
+        } else {
+          const accountHtml = items.map((it, idx) => {
+            const label = idx === 0 ? joinFullName(title, it.acctName) : it.acctName;
+            return `<span class="usage-ab-strong">${escapeHtml(label)}</span>${it.remain ? `<span class="usage-ab-note">（${remainInlineFor(it.remain)}）</span>` : ''}`;
+          }).join('、');
+          const accountPlain = items.map((it, idx) => {
+            const label = idx === 0 ? joinFullName(title, it.acctName) : it.acctName;
+            return `${label}${it.remain ? `（${remainPlain(it.remain)}）` : ''}`;
+          }).join('、');
+          parts.push(`${accountHtml} 429`);
+          fullParts.push(`${accountPlain} 429`);
+        }
+      }
+      alertRows.push({badgeCls: 'is-err', badgeText: '429 限流', html: parts.join(sepHtml), fullText: fullParts.join(' · ')});
     }
-    const mainTitle = titleParts.join(' · ');
-    const subHtml = creditBits.length ? `<span class="usage-ab-sub" title="${escapeHtml(creditFullBits.join(' · '))}">${escapeHtml(creditBits.join(' · '))}</span>` : '';
-    // 操作组：查看该号 + 切至可用号。
-    const firstRow = alerts.rateLimited[0] || alerts.exhausted[0];
-    const viewBtn = firstRow
-      ? `<button type="button" class="soft-btn is-sm is-accent" data-usage-select="${escapeHtml(`account:${firstRow.engine}:${firstRow.accountId}`)}">查看该号</button>`
-      : '';
-    // 找同引擎可用备用号。
-    let switchBtn = '';
-    if (firstRow) {
-      const entry = model.engineEntries?.find(e => e.engine === firstRow.engine || (uiWorkbuddyFamily(e.engine) && uiWorkbuddyFamily(firstRow.engine)));
-      const alt = entry?.accounts?.find(a => {
-        if (!a || a.logged_in === false || a.is_active) return false;
-        const aid = workbenchAccountId(a);
-        if (aid === firstRow.accountId) return false;
-        const s = accountQuotaSnapshot(entry.engine, entry.quota, a);
-        const rp = s?.pct == null ? null : Math.max(0, Math.min(100, s.pct));
-        const rl = isAccountRateLimited(a);
-        return !rl && (rp === null || rp > 10);
+    // 行类 B：部分模型 429（完整列出受限模型与全部账号；按渠道 + 模型组合聚合）。
+    if (alerts.partialLimited.length) {
+      const parts = [];
+      const fullParts = [];
+      for (const group of groupAlertRows(alerts.partialLimited)) {
+        const title = group.title;
+        const comboGroups = new Map();
+        for (const row of group.items) {
+          const models = rowRestrictedModels(row);
+          const comboKey = models.map(m => m.title.toLowerCase()).sort().join('\u0000') || '__partial__';
+          if (!comboGroups.has(comboKey)) comboGroups.set(comboKey, {models, items: []});
+          const combo = comboGroups.get(comboKey);
+          if (!combo.models.length && models.length) combo.models = models;
+          const acctName = formatUsageAlertAccountLabel(row).acctName;
+          const remain = joinRemainRaws(models.map(m => m.remain)) || remainingRaw(row);
+          combo.items.push({acctName, remain});
+        }
+        for (const combo of comboGroups.values()) {
+          const models = combo.models;
+          const modelHtml = models.length
+            ? models.map(m => {
+                const text = String(m.title || '');
+                return text.length <= 28 ? `<span class="usage-ab-model">「${escapeHtml(text)}」</span>` : `「${escapeHtml(text)}」`;
+              }).join('、')
+            : '部分模型';
+          const rawModelText = models.length ? models.map(m => `「${m.title}」`).join('、') : '部分模型';
+          const items = combo.items;
+          const remainValues = items.map(it => it.remain || '');
+          const sameRemain = items.length <= 1 || remainValues.every(v => v === remainValues[0]);
+          const commonRemain = sameRemain ? (remainValues[0] || '') : '';
+          if (sameRemain) {
+            const names = items.map(it => it.acctName);
+            const head = names.length === 1 ? joinFullName(title, names[0]) : `${title} ${names.join('、')}`;
+            parts.push(`<span class="usage-ab-strong">${escapeHtml(head)}</span> ${modelHtml}429<span class="usage-ab-note">（其余可用${commonRemain ? ` · ${remainInlineFor(commonRemain)}` : ''}）</span>`);
+            fullParts.push(`${head} ${rawModelText}429（其余可用${commonRemain ? ` · ${remainPlain(commonRemain)}` : ''}）`);
+          } else {
+            const accountHtml = items.map((it, idx) => {
+              const label = idx === 0 ? joinFullName(title, it.acctName) : it.acctName;
+              return `<span class="usage-ab-strong">${escapeHtml(label)}</span>${it.remain ? `<span class="usage-ab-note">（${remainInlineFor(it.remain)}）</span>` : ''}`;
+            }).join('、');
+            const accountPlain = items.map((it, idx) => {
+              const label = idx === 0 ? joinFullName(title, it.acctName) : it.acctName;
+              return `${label}${it.remain ? `（${remainPlain(it.remain)}）` : ''}`;
+            }).join('、');
+            parts.push(`${accountHtml} ${modelHtml}429<span class="usage-ab-note">（其余可用）</span>`);
+            fullParts.push(`${accountPlain} ${rawModelText}429（其余可用）`);
+          }
+        }
+      }
+      alertRows.push({badgeCls: 'is-partial', badgeText: '部分模型 429', html: parts.join(sepHtml), fullText: fullParts.join(' · ')});
+    }
+    // 行类 C：额度/积分已用完，按渠道与额度类型聚合，完整列出全部账号。
+    if (alerts.exhausted.length) {
+      const allWbCreditsExhausted = alerts.exhausted.every(row => isWorkbuddyNativeCredits(row.engine, row.acct, row.snap));
+      const parts = [];
+      const fullParts = [];
+      // WorkBuddy 原生积分：按渠道合并并完整列出全部账号。
+      const nativeGroups = groupAlertRows(alerts.exhausted.filter(row => isWorkbuddyNativeCredits(row.engine, row.acct, row.snap)));
+      for (const group of nativeGroups) {
+        const title = group.title;
+        const acctNames = [];
+        const seenNames = new Set();
+        for (const row of group.items) {
+          const {acctName} = formatUsageAlertAccountLabel(row);
+          const key = acctName.toLowerCase();
+          if (seenNames.has(key)) continue;
+          seenNames.add(key);
+          acctNames.push(acctName);
+        }
+        const head = acctNames.length === 1 ? joinFullName(title, acctNames[0]) : `${title} ${acctNames.join('、')}`;
+        const freeNote = group.items.some(row => !row.partialLimited) ? '<span class="usage-ab-note">（限免可用）</span>' : '';
+        parts.push(`<span class="usage-ab-strong">${escapeHtml(head)}</span><span class="usage-ab-nowrap">积分已用完</span>${freeNote}`);
+        fullParts.push(`${head} 积分已用完`);
+      }
+      // 其他渠道：按 (title, label) 合并同额度类型账号，保留原去重复前缀逻辑。
+      const otherGroups = new Map();
+      for (const row of alerts.exhausted) {
+        if (isWorkbuddyNativeCredits(row.engine, row.acct, row.snap)) continue;
+        const {engineTitle, acctName} = formatUsageAlertAccountLabel(row);
+        const title = engineTitle;
+        const rawName = String(row.name || '').trim();
+        let label = String(row.snap?.label || '额度').trim() || '额度';
+        if (rawName && label.toLowerCase().startsWith(rawName.toLowerCase())) {
+          label = label.slice(rawName.length).replace(/^[\s·:：\-]+/, '').trim() || '额度';
+        }
+        const key = `${title}\u0000${label}`;
+        if (!otherGroups.has(key)) otherGroups.set(key, {title, label, names: [], seen: new Set()});
+        const group = otherGroups.get(key);
+        if (!group.seen.has(acctName.toLowerCase())) {
+          group.seen.add(acctName.toLowerCase());
+          group.names.push(acctName);
+        }
+      }
+      for (const group of otherGroups.values()) {
+        const {title, label, names} = group;
+        const head = names.length === 1 ? joinFullName(title, names[0]) : `${title} ${names.join('、')}`;
+        parts.push(`<span class="usage-ab-strong">${escapeHtml(head)}</span> ${escapeHtml(label)} <span class="usage-ab-nowrap">已用完</span>`);
+        fullParts.push(`${head} ${label} 已用完`);
+      }
+      alertRows.push({
+        badgeCls: 'is-err',
+        badgeText: allWbCreditsExhausted ? '积分已用完' : '已用完',
+        html: parts.join(sepHtml),
+        fullText: fullParts.join(' · '),
       });
-      if (alt) {
-        const altName = workbenchAccountDisplayName(entry.engine, alt);
-        switchBtn = `<button type="button" class="soft-btn is-sm" data-usage-switch-acct="${escapeHtml(alt.account_id || '')}" data-engine="${escapeHtml(entry.engine)}" title="切换到 ${escapeHtml(altName)}">切至 ${escapeHtml(altName)}</button>`;
-      }
     }
-    const badgeText = rlCount && exhaustCount ? '429 · 已用完' : rlCount ? '429 限流' : '已用完';
-    return `<div class="usage-focus-alert is-err" role="status">
-      <div class="usage-ab-main">
-        <span class="usage-ab-badge is-err">${escapeHtml(badgeText)}</span>
-        <div class="usage-ab-titles"><strong class="usage-ab-title">${escapeHtml(mainTitle)}</strong>${subHtml}</div>
-      </div>
-      <div class="usage-ab-actions">${viewBtn}${switchBtn}</div>
+    // 行类 D：待签/临期积分作为独立副行，保留 .usage-ab-sub 结构兼容单测。
+    const subRowHtml = creditBits.length
+      ? `<div class="usage-ab-row is-sub"><span class="usage-ab-badge is-ok">提示</span><span class="usage-ab-sub" title="${escapeHtml(creditFullBits.join(' · '))}">${escapeHtml(creditBits.join(' · '))}</span></div>`
+      : '';
+    const rowsHtml = alertRows.map(row => `<div class="usage-ab-row" title="${escapeHtml(row.fullText)}"><span class="usage-ab-badge ${row.badgeCls}">${escapeHtml(row.badgeText)}</span><div class="usage-ab-title">${row.html}</div></div>`).join('') + subRowHtml;
+    const totalRowCount = alertRows.length + (creditBits.length ? 1 : 0);
+    const alertCls = hasErr ? 'is-err' : 'is-partial';
+    return `<div class="usage-focus-alert ${alertCls}${totalRowCount > 1 ? ' is-multiline' : ''}" role="status">
+      <div class="usage-ab-rows">${rowsHtml}</div>
     </div>`;
   }
-  // 焦点层 2 — 大字家底 Hero 卡组：积分核心 / 主力余量 / 今日消耗。
+  // 焦点层 2 — 大字家底 Hero 卡组：每个独立积分池各一张 / 主力余量 / 今日消耗。
   function renderUsageHeroGrid(data, model) {
     const an = data ? currentUsageAnalytics(data) : {};
     const totals = an?.totals || {};
     const daily = Array.isArray(an?.daily) ? an.daily : [];
     const todayKey = getTodayDateKeyCn();
     const todayDay = findUsageTodayDay(data, todayKey) || {};
-    const days = Number(state.usageDays) === 30 ? 30 : 7;
+    const days = usageAnalyticsWindowDays(an, state.usageDays);
     const todayTokens = resolveUsageTodayTokens(data, todayKey);
     const todayTurns = positive(todayDay.turns);
     const todayCost = positive(todayDay.cost_usd);
@@ -7226,48 +9080,46 @@
     const periodTokens = positive(totals.total_tokens ?? totals.tokens);
     const loggedInCount = model?.loggedInAccounts?.length || 0;
     const totalCount = loggedInCount + (model?.loggedOutAccounts?.length || 0);
-    // 卡 1：积分核心卡（或第二引擎余量）。
-    let card1 = '';
-    let wbCredits = 0, wbCreditAccounts = 0, wbRateLimited = 0, wbPending = 0, wbHasAccount = false, wbCap = 0;
-    let wbMainEngine = '', wbMainAcct = null, wbMainEntry = null;
-    for (const item of model?.loggedInAccounts || []) {
-      if (!uiWorkbuddyFamily(item.engine)) continue;
-      wbHasAccount = true;
-      if (isWorkbuddyIntlFree(item.engine, item.acct)) continue;
-      const avail = parseQuotaNum(item.acct.credits_total ?? item.acct.credits);
-      // 可用、总数与限流数只统计同一批有积分数据的 WorkBuddy 账号，避免无积分/免费号混入分母。
-      if (avail !== null) {
-        wbCredits += avail; wbCreditAccounts += 1;
-        if (isAccountRateLimited(item.acct, collectAccountCooldowns(data, item.engine, item.quota, item.acct))) wbRateLimited += 1;
-        if (!wbMainAcct || item.acct.is_active) { wbMainAcct = item.acct; wbMainEngine = item.engine; wbMainEntry = item; }
-      }
-      const cap = parseQuotaNum(item.acct.credits_capacity);
-      if (cap !== null) wbCap += cap;
-      const ck = item.acct.checkin || (item.acct.is_active ? item.quota?.checkin : null);
-      if (ck && uiCheckinSupported(item.engine) && ck.active !== false && !ck.today_checked_in) wbPending += 1;
-    }
-    if (wbHasAccount && wbCreditAccounts) {
-      const wbAvail = Math.max(0, wbCreditAccounts - wbRateLimited);
-      const remPct = wbCap > 0 ? Math.max(0, Math.min(100, wbCredits * 100 / wbCap)) : null;
-      const tone = remPct == null ? 'is-ok' : quotaRemainingTone(remPct, {longCycle: true, lowRemainingWarning: false});
-      const trackW = remPct == null ? 0 : Math.max(0, Math.min(100, remPct));
-      const claimBtn = wbPending > 0
-        ? `<button type="button" class="soft-btn is-sm is-accent usage-hero-claim" data-wb-claim-acct="${escapeHtml(wbMainAcct?.account_id || wbMainEntry?.quota?.active_account_id || '')}" data-wb-engine="${escapeHtml(wbMainEngine)}">领 +${wbPending}</button>`
-        : '';
-      const footTxt = wbMainAcct
-        ? `可用 ${wbAvail} / 共 ${wbCreditAccounts} 号${wbRateLimited > 0 ? ` · ${wbRateLimited} 限流` : ''}`
-        : `${wbCreditAccounts} 个积分号`;
-      card1 = `<div class="usage-hero-card">
-        <div class="usage-hc-head"><span class="usage-hc-label" title="WorkBuddy 剩余积分">WorkBuddy 积分</span>${claimBtn}</div>
+    const creditPools = collectIndependentCreditPools(data, model);
+    const heroCards = [];
+    // 独立积分池卡：按池顺序逐个渲染，每个池只展示本池积分与真实倍率折算。
+    if (creditPools.length > 0) {
+      for (const pool of creditPools) {
+        const availCount = Math.max(0, pool.accountCount - pool.blocked);
+        const remPct = pool.cap > 0 ? Math.max(0, Math.min(100, pool.credits * 100 / pool.cap)) : null;
+        const tone = remPct == null ? 'is-ok' : quotaRemainingTone(remPct, {longCycle: true, lowRemainingWarning: false});
+        const trackW = remPct == null ? 0 : Math.max(0, Math.min(100, remPct));
+        const claimBtn = pool.pending > 0
+          ? `<button type="button" class="soft-btn is-sm is-accent usage-hero-claim" data-wb-claim-acct="${escapeHtml(pool.mainAcct?.account_id || pool.mainEntry?.quota?.active_account_id || '')}" data-wb-engine="${escapeHtml(pool.mainEngine || pool.engine)}">领 +${pool.pending}</button>`
+          : '';
+        let footTxt = '';
+        if (pool.partial > 0 && pool.blocked === 0) {
+          footTxt = `可用 ${availCount} / 共 ${pool.accountCount} 号 · ${pool.partial} 号部分模型 429（其余可用）`;
+        } else if (pool.partial > 0 && pool.blocked > 0) {
+          footTxt = `可用 ${availCount} / 共 ${pool.accountCount} 号 · ${pool.blocked} 不可用 · ${pool.partial} 部分模型 429`;
+        } else if (pool.blocked > 0) {
+          footTxt = `可用 ${availCount} / 共 ${pool.accountCount} 号 · ${pool.blocked} 不可用`;
+        } else {
+          footTxt = `可用 ${availCount} / 共 ${pool.accountCount} 号`;
+        }
+        if (!pool.mainAcct) footTxt = `${pool.accountCount} 个积分号`;
+        const footTitle = pool.partial > 0 && pool.partialModels.length ? `${footTxt} · 受限模型：${pool.partialModels.join('、')}` : footTxt;
+        const rateHtml = pool.rateInfo
+          ? `<div class="usage-hc-rate mono" title="${escapeHtml(pool.rateInfo.title)}"><span class="usage-hc-rate-core">约可调 ${escapeHtml(pool.rateInfo.callsShort)} · ${escapeHtml(pool.rateInfo.rateTag)}</span><span class="usage-hc-rate-model">· ${escapeHtml(pool.rateInfo.compactModel)}</span></div>`
+          : '';
+        heroCards.push(`<div class="usage-hero-card" data-credit-pool="${escapeHtml(pool.key)}">
+        <div class="usage-hc-head"><span class="usage-hc-label" title="${escapeHtml(pool.title)}">${escapeHtml(pool.label)}</span>${claimBtn}</div>
         <div class="usage-hc-main">
-          <div class="usage-hc-big ${tone} mono">${escapeHtml(fmtFocusCredit(wbCredits))}</div>
-          <div class="usage-hc-cap mono">${wbCap > 0 ? `/ ${escapeHtml(fmtFocusCredit(wbCap))}` : '官方实时同步'}</div>
+          <div class="usage-hc-big ${tone} mono">${escapeHtml(fmtFocusCredit(pool.credits))}</div>
+          <div class="usage-hc-cap mono">${pool.cap > 0 ? `/ ${escapeHtml(fmtFocusCredit(pool.cap))}` : '官方实时同步'}</div>
         </div>
         <div class="usage-hc-track"><i class="usage-hc-fill ${tone}" style="width:${trackW}%"></i></div>
-        <div class="usage-hc-foot" title="${escapeHtml(footTxt)}">${escapeHtml(footTxt)}</div>
-      </div>`;
+        ${rateHtml}
+        <div class="usage-hc-foot${pool.partial > 0 ? ' is-partial' : ''}" title="${escapeHtml(footTitle)}">${escapeHtml(footTxt)}</div>
+      </div>`);
+      }
     } else {
-      // 无积分制引擎：展示第二个高频引擎余量。
+      // 无任何积分池时沿用第二引擎余量兜底卡。
       const nonWb = (model?.loggedInAccounts || []).filter(item => !uiWorkbuddyFamily(item.engine));
       const pick = nonWb.find(item => item.acct.is_active) || nonWb[0];
       if (pick) {
@@ -7277,21 +9129,24 @@
         const trackW = remPct == null ? 0 : Math.max(0, Math.min(100, remPct));
         const pctTxt = remPct == null ? '—' : fmtFocusPct(remPct);
         const pickTitle = `${cleanEngineTitle(pick.engine)} · ${pick.acct?.account_label || '主力账号'}`;
-        card1 = `<div class="usage-hero-card">
+        heroCards.push(`<div class="usage-hero-card">
           <div class="usage-hc-head"><span class="usage-hc-label" title="${escapeHtml(pickTitle)}">${escapeHtml(pickTitle)}</span></div>
           <div class="usage-hc-big ${tone} mono">${escapeHtml(pctTxt)}${remPct != null ? '<span class="usage-hc-unit">%</span>' : ''}</div>
           <div class="usage-hc-cap mono">${escapeHtml(snap?.text || '余量')}</div>
           <div class="usage-hc-track"><i class="usage-hc-fill ${tone}" style="width:${trackW}%"></i></div>
           <div class="usage-hc-foot">${escapeHtml(snap?.label || '实时额度')}</div>
-        </div>`;
+        </div>`);
       } else {
-        card1 = `<div class="usage-hero-card"><div class="usage-hc-head"><span class="usage-hc-label" title="暂无积分账号">暂无积分账号</span></div><div class="usage-hc-big mono">—</div><div class="usage-hc-foot">登录 WorkBuddy 后显示</div></div>`;
+        heroCards.push(`<div class="usage-hero-card"><div class="usage-hc-head"><span class="usage-hc-label" title="暂无积分账号">暂无积分账号</span></div><div class="usage-hc-big mono">—</div><div class="usage-hc-foot">登录 WorkBuddy 后显示</div></div>`);
       }
     }
-    // 卡 2：主力订阅余量卡。
+    // 主力订阅余量卡：过滤所有已归入积分池的账号与 WorkBuddy 家族，防止积分号被误当订阅百分比卡。
     let card2 = '';
+    const creditPoolAccountKeys = new Set();
+    for (const pool of creditPools) for (const acct of pool.accounts) creditPoolAccountKeys.add(`${acct.engine}|${acct.accountId}`);
     const subAccounts = (model?.loggedInAccounts || []).filter(item => {
       if (uiWorkbuddyFamily(item.engine)) return false;
+      if (creditPoolAccountKeys.has(`${String(item.engine || '').trim()}|${workbenchAccountId(item.acct)}`)) return false;
       const snap = accountQuotaSnapshot(item.engine, item.quota, item.acct);
       return snap?.hasQuota;
     });
@@ -7328,7 +9183,8 @@
     } else {
       card2 = `<div class="usage-hero-card"><div class="usage-hc-head"><span class="usage-hc-label" title="订阅余量">订阅余量</span></div><div class="usage-hc-foot">暂无订阅制账号</div></div>`;
     }
-    // 卡 3：今日总消耗卡。
+    heroCards.push(card2);
+    // 今日总消耗卡。
     const activeCount = (model?.loggedInAccounts || []).filter(item => {
       const today = getAccountDayUsage(data, item.engine, workbenchAccountId(item.acct), todayKey);
       return today.total_tokens > 0;
@@ -7343,13 +9199,16 @@
         <span class="usage-hc-foot-line" title="${escapeHtml(periodFootLine)}">${escapeHtml(periodFootLine)}</span>
       </div>
     </div>`;
-    return `<div class="usage-hero-grid">${card1}${card2}${card3}</div>`;
+    heroCards.push(card3);
+    const totalHeroCards = heroCards.length;
+    const gridCls = totalHeroCards === 4 ? ' is-cols-2' : (totalHeroCards >= 5 ? ' is-cols-many' : '');
+    return `<div class="usage-hero-grid${gridCls}">${heroCards.join('')}</div>`;
   }
   function renderUsageOverviewDetail(data, model) {
     const built = model || buildUsageWorkbenchModel(data);
     const an = currentUsageAnalytics(data);
     const tot = an?.totals || {};
-    const days = Number(an?.days || state.usageDays || 7);
+    const days = usageAnalyticsWindowDays(an, state.usageDays);
     const totalTokens = positive(tot.total_tokens ?? tot.tokens);
     const turns = positive(tot.turns);
     const cost = positive(tot.cost_usd);
@@ -7565,30 +9424,124 @@
       state.usageAcctScope = 'range';
     }
   }
+  // 单账号详情切换天数时只局部更新副文案、趋势图与模型明细，保留外层容器与配额卡节点。
+  function patchUsageAccountDetailDom(container, data, selection, model, an, days) {
+    const found = findWorkbenchAccount(data, selection.engine, selection.accountId, model);
+    if (!found) return false;
+    const {entry, acct} = found;
+    const q = entry.quota;
+    const resolvedEngine = entry.engine;
+    const resolvedId = workbenchAccountId(acct);
+    const detailRoot = container?.querySelector?.('.usage-acct-detail');
+    if (!detailRoot || String(detailRoot.getAttribute?.('data-usage-acct-detail') || '') !== `${resolvedEngine}:${resolvedId}`) return false;
+    const chartCard = detailRoot.querySelector?.('.usage-acct-chart');
+    const trendBody = chartCard?.querySelector?.('.usage-trend-body') || detailRoot.querySelector?.('.usage-trend-body');
+    const modelSec = detailRoot.querySelector?.('.usage-model-sec');
+    if (!trendBody || !modelSec) return false;
+    const todayKey = getTodayDateKeyCn();
+    const series = getAccountDailySeries(data, resolvedEngine, resolvedId, days);
+    const rangeUsage = getAccountRangeUsage(data, resolvedEngine, resolvedId, days);
+    const colorMap = buildModelColorMap(rangeUsage.models);
+    const wantedDayKey = normalizeUsageDayKey(state.usageAcctDay, todayKey);
+    const isDayScope = state.usageAcctScope === 'day' && Boolean(wantedDayKey) && series.some(day => day.dateKey === wantedDayKey);
+    const scope = isDayScope ? 'day' : 'range';
+    const selectedDayKey = isDayScope ? wantedDayKey : '';
+    const dayUsage = isDayScope
+      ? (series.find(day => day.dateKey === selectedDayKey) || getAccountDayUsage(data, resolvedEngine, resolvedId, selectedDayKey))
+      : null;
+    const activeUsage = scope === 'range' ? rangeUsage : dayUsage;
+    const sub = detailRoot.querySelector?.('.usage-detail-sub');
+    if (sub) {
+      sub.textContent = usageAccountDetailSubText(
+        entry, acct, q, resolvedEngine,
+        workbenchAccountDisplayName(resolvedEngine, acct), acct.logged_in === true,
+      );
+    }
+    const trendCtx = buildAccountTrendContext(data, resolvedEngine, resolvedId, days, series, rangeUsage);
+    trendBody.innerHTML = `${renderTrendPanel(trendCtx.daily, trendCtx.totals, days, {panelId: '', selectedDate: selectedDayKey, clearAttr: 'data-usage-clear-day'})}${renderTrendSvg(trendCtx.daily, {selectedDate: selectedDayKey, clipPrefix: 'usage-acct-bar-clip-', dayAttr: 'data-usage-acct-day'})}`;
+    if (chartCard) {
+      const switchingDays = usageDaysSwitchBusy(an);
+      chartCard.classList?.toggle?.('is-switching-days', switchingDays);
+      if (switchingDays) chartCard.setAttribute?.('aria-busy', 'true');
+      else chartCard.removeAttribute?.('aria-busy');
+    }
+    const nextModelHtml = renderAccountModelSectionHtml({
+      days, scope, selectedDayKey, todayKey, activeUsage, colorMap,
+      engine: resolvedEngine, accountId: resolvedId, site: q?.site || acct?.site || '',
+    });
+    if ('outerHTML' in modelSec) modelSec.outerHTML = nextModelHtml;
+    return true;
+  }
   function updateUsageDetailDom({resetScroll = false} = {}) {
     const body = usageBody();
     const root = body?.querySelector?.('[data-usage-workbench]');
     if (!root) return false;
+    const sliderHostsBefore = captureUsageSliderHosts(root);
     const data = state.usageCache;
     const model = buildUsageWorkbenchModel(data);
     const selection = resolveUsageSelection(data, model);
-    const detailHtml = renderUsageDetailHtml(data, selection, model);
     const mobile = isUsageMobileLayout();
     const detail = root.querySelector?.('[data-usage-detail]');
     const mobileBody = root.querySelector?.('.usage-mobile-sheet-body');
-    if (mobile) {
-      if (detail) detail.innerHTML = '';
-      if (mobileBody) {
-        const prev = mobileBody.scrollTop;
-        mobileBody.innerHTML = detailHtml;
-        mobileBody.scrollTop = resetScroll ? 0 : prev;
+    const an = currentUsageAnalytics(data);
+    const days = usageAnalyticsWindowDays(an, state.usageDays);
+    // 概览态切换天数时只局部替换趋势、排行、总消耗卡与标题副文案，跳过未变化的渠道/网关/出口卡片。
+    const activeContainer = mobile ? mobileBody : detail;
+    const canPatchOverview = selection.kind === 'overview' && Boolean(activeContainer)
+      && Boolean(activeContainer.querySelector?.('[data-usage-detail-overview]'))
+      && Boolean(activeContainer.querySelector?.('.usage-hero-grid'))
+      && Boolean(activeContainer.querySelector?.('.usage-trend-body'))
+      && Boolean(activeContainer.querySelector?.('.usage-ranking-body'));
+    const accountDetailKey = selection.kind === 'account' ? `${selection.engine}:${selection.accountId}` : '';
+    const mountedAccountDetail = selection.kind === 'account' ? activeContainer?.querySelector?.('.usage-acct-detail') : null;
+    const canPatchAccount = selection.kind === 'account' && Boolean(activeContainer) && Boolean(mountedAccountDetail)
+      && String(mountedAccountDetail.getAttribute?.('data-usage-acct-detail') || '') === accountDetailKey
+      && Boolean(activeContainer.querySelector?.('.usage-trend-body'))
+      && Boolean(activeContainer.querySelector?.('.usage-model-sec'));
+    if (canPatchOverview) {
+      const tot = an?.totals || {};
+      const daily = Array.isArray(an?.daily) ? an.daily : [];
+      const totalTokens = positive(tot.total_tokens ?? tot.tokens);
+      const turns = positive(tot.turns);
+      const cost = positive(tot.cost_usd);
+      const sub = activeContainer.querySelector('.usage-detail-sub');
+      if (sub) sub.textContent = `近 ${days} 天 · ${fmtTokens(totalTokens)} Tokens · ${turns} 轮 · 约 ${fmtUsd(cost)}`;
+      const hero = activeContainer.querySelector('.usage-hero-grid');
+      if (hero) hero.outerHTML = renderUsageHeroGrid(data, model);
+      const trendBody = activeContainer.querySelector('.usage-trend-body');
+      if (trendBody) trendBody.innerHTML = `${renderTrendPanel(daily, tot, days)}${renderTrendSvg(daily)}`;
+      const scopeDetails = activeContainer.querySelector('#usageScopeDetails');
+      if (scopeDetails) {
+        const detailsState = captureUsageDetailsState(scopeDetails);
+        if (updateUsageRankingDom(scopeDetails, an, data?.by_model, an)) {
+          restoreUsageDetailsState(scopeDetails, detailsState);
+        } else {
+          scopeDetails.innerHTML = renderUsageRankingCard(an, data?.by_model, an);
+        }
       }
+      syncUsageDaysControlsDom(state.usageDays, usageDaysSwitchBusy(an));
+    } else if (canPatchAccount && patchUsageAccountDetailDom(activeContainer, data, selection, model, an, days)) {
+      syncUsageDaysControlsDom(state.usageDays, usageDaysSwitchBusy(an));
     } else {
-      if (mobileBody) mobileBody.innerHTML = '';
-      if (detail) {
-        const prev = detail.scrollTop;
-        detail.innerHTML = detailHtml;
-        detail.scrollTop = resetScroll ? 0 : prev;
+      const detailHtml = renderUsageDetailHtml(data, selection, model);
+      if (mobile) {
+        if (detail) detail.innerHTML = '';
+        if (mobileBody) {
+          const prev = mobileBody.scrollTop;
+          const detailsState = captureUsageDetailsState(mobileBody);
+          mobileBody.innerHTML = detailHtml;
+          restoreUsageDetailsState(mobileBody, detailsState);
+          mobileBody.scrollTop = resetScroll ? 0 : prev;
+        }
+      } else {
+        if (mobileBody) mobileBody.innerHTML = '';
+        if (detail) {
+          const prev = detail.scrollTop;
+          const detailsState = captureUsageDetailsState(detail);
+          detail.innerHTML = detailHtml;
+          restoreUsageDetailsState(detail, detailsState);
+          detail.scrollTop = resetScroll ? 0 : prev;
+        }
       }
     }
     const drawer = root.querySelector?.('[data-usage-mobile-drawer]');
@@ -7599,13 +9552,25 @@
       const title = drawer.querySelector?.('.usage-mobile-title');
       if (title) title.textContent = usageSelectionTitle(selection, model);
     }
+    // 左栏概览副标题与右侧统计同源同步，只改文案不重建目录节点也不触碰滚动位置。
+    const master = root.querySelector?.('[data-usage-master]');
+    const overviewSubEl = master?.querySelector?.('[data-usage-select="overview"] .usage-ov-sub');
+    if (overviewSubEl) {
+      const an = currentUsageAnalytics(data);
+      const days = usageAnalyticsWindowDays(an, state.usageDays);
+      const overviewSub = data
+        ? `近 ${days} 天 ${fmtTokens(positive(an?.totals?.total_tokens))} Tokens · ${model?.loggedInAccounts?.length || 0} 个账号`
+        : '全局统计与排行';
+      if (overviewSubEl.textContent !== overviewSub) overviewSubEl.textContent = overviewSub;
+    }
     syncUsageRefreshFeedback(root);
+    // 仅当局部更新真正新增/销毁滑块宿主时才触发全页滑块同步回流。
+    if (usageSliderHostsChanged(sliderHostsBefore, root)) syncMotionSliders();
     return true;
   }
   function redrawUsageDetailOnly() {
-    const updated = updateUsageDetailDom({resetScroll: false});
-    if (updated) syncMotionSliders();
-    return updated;
+    // 滑块同步已由 updateUsageDetailDom 按宿主变化按需触发，这里不再无条件回流。
+    return updateUsageDetailDom({resetScroll: false});
   }
   function redrawUsageSelectionDom({resetScroll = true} = {}) {
     const body = usageBody();
@@ -7617,6 +9582,7 @@
     const currentValue = usageSelectionValue(selection);
     const master = root.querySelector?.('[data-usage-master]');
     const masterScroll = master?.scrollTop || 0;
+    const sliderHostsBefore = captureUsageSliderHosts(root);
     for (const btn of master?.querySelectorAll?.('[data-usage-select]') || []) {
       const value = btn.dataset?.usageSelect ?? btn.getAttribute?.('data-usage-select') ?? '';
       const selected = value === currentValue;
@@ -7627,7 +9593,7 @@
     }
     updateUsageDetailDom({resetScroll});
     if (master) master.scrollTop = masterScroll;
-    syncMotionSliders();
+    if (usageSliderHostsChanged(sliderHostsBefore, root)) syncMotionSliders();
     return true;
   }
   function redrawUsageWorkbench() {
@@ -7695,21 +9661,6 @@
     if (body?.querySelector?.('[data-usage-workbench]')) redrawUsageSelectionDom({resetScroll: true});
     else redrawUsageView();
   }
-  function selectUsageAccountDay(day) {
-    const raw = String(day || '').trim();
-    if (!raw) return;
-    const todayKey = getTodayDateKeyCn();
-    const normalized = normalizeUsageDayKey(raw, todayKey) || raw;
-    const currentNormalized = normalizeUsageDayKey(state.usageAcctDay, todayKey) || String(state.usageAcctDay || '').trim();
-    if (state.usageAcctScope === 'day' && currentNormalized === normalized) {
-      state.usageAcctDay = '';
-      state.usageAcctScope = 'range';
-    } else {
-      state.usageAcctDay = normalized;
-      state.usageAcctScope = 'day';
-    }
-    if (!redrawUsageDetailOnly()) redrawUsageWorkbench();
-  }
   function selectUsageAccountScope(scope) {
     if (scope === 'range') {
       state.usageAcctDay = '';
@@ -7722,7 +9673,7 @@
         const model = buildUsageWorkbenchModel(data);
         const sel = resolveUsageSelection(data, model);
         if (sel?.kind === 'account') {
-          const days = Number(state.usageDays) === 30 ? 30 : 7;
+          const days = usageAnalyticsWindowDays(currentUsageAnalytics(data), state.usageDays);
           const series = getAccountDailySeries(data, sel.engine, sel.accountId, days);
           nextDay = series.some(d => d.dateKey === todayKey) ? todayKey : (series.at(-1)?.dateKey || todayKey);
         } else {
@@ -7876,10 +9827,11 @@
     const an = currentUsageAnalytics(data);
     const tot = an.totals || {};
     const daily = an.daily || [];
-    const days = Number(an.days || state.usageDays || 7);
+    const days = usageAnalyticsWindowDays(an, state.usageDays);
+    const switchingDays = usageDaysSwitchBusy(an);
 
     return `
-      <div class="chart-card usage-trend-card">
+      <div class="chart-card usage-trend-card${switchingDays ? ' is-switching-days' : ''}"${switchingDays ? ' aria-busy="true"' : ''}>
         <div class="chart-head">
           <div class="chart-head-left"><strong>每日用量趋势</strong></div>
           <div class="chart-head-controls">
@@ -7951,13 +9903,56 @@
       && (Array.isArray(analytics.daily) || analytics.totals || analytics.days != null));
     const days = Number(state.usageDays) === 30 ? 30 : 7;
     const staleDays = hasAnalytics && Number(analytics.days) !== days;
+    const staleDay = hasAnalytics && isUsageAnalyticsStaleDay(analytics, getTodayDateKeyCn());
     // 无有效统计时自动拉取完整 /api/usage/summary?days=<days>，避免 analytics_only 返回空统计。
     if (!hasAnalytics || staleDays) return refreshUsageView(forceRefresh, queryAgy, false);
+    if (staleDay && !state.usageAnalyticsStale && !forceRefresh && state.usageStale) {
+      // 配额与统计同时过期时跨天旧统计视为过期：在下一微任务立即触发刷新，不阻塞弹窗首帧渲染。
+      state.usageAnalyticsStale = true;
+      const refresh = () => refreshUsageView(forceRefresh, queryAgy, false);
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(() => { void refresh(); });
+        return true;
+      }
+      return refresh();
+    }
+    if (staleDay) state.usageAnalyticsStale = true;
     if (forceRefresh) return refreshUsageView(true, queryAgy, true);
     // 配额与统计同时过期时优先拉完整汇总，一次同时刷新配额与统计。
     if (state.usageStale) return refreshUsageView(false, queryAgy, false);
     // 仅统计过期（如首屏 quotas_only 预热完成后）时只补拉 analytics_only 统计。
     if (state.usageAnalyticsStale) return refreshUsageAnalyticsOnly({force: false, manual: false});
+    // 缓存已新鲜但缺少周期消耗数据时，自动补拉一次 analytics_only，补齐 429 与国际站周期。
+    if (!state.usageStale && !state.usageAnalyticsStale) {
+      const cachedQuotas = Array.isArray(state.usageCache?.quotas) ? state.usageCache.quotas : [];
+      const needsCycleRefresh = cachedQuotas.some(card => {
+        if (!card || typeof card !== 'object') return false;
+        const engine = String(card.engine || '').trim();
+        if (card.logged_in === true && hasActive429State(card)) return true;
+        const cardIsIntl = uiWorkbuddyIntl(engine)
+          || (uiWorkbuddyFamily(engine) && String(card.site || '').trim().toLowerCase() === 'international');
+        const hasChildAccounts = Array.isArray(card.accounts_quotas) && card.accounts_quotas.length > 0;
+        if (!hasChildAccounts && card.logged_in === true && cardIsIntl && !resolveAccountCycleUsage(card, null)) return true;
+        const accounts = hasChildAccounts
+          ? card.accounts_quotas
+          : (Array.isArray(card.accounts) && card.accounts.length ? card.accounts : [card]);
+        return accounts.some(acct => {
+          if (!acct || typeof acct !== 'object') return false;
+          const logged = acct.logged_in === true
+            || (acct.logged_in === undefined && card.logged_in === true);
+          if (!logged) return false;
+          const cdState = getAccountCooldownState(acct, Array.isArray(acct.cooldowns) ? acct.cooldowns : null);
+          if (cdState.anyLimited || hasActive429State(acct)) return true;
+          const cycle = resolveAccountCycleUsage(acct, card);
+          const acctIsIntl = uiWorkbuddyIntl(engine)
+            || (uiWorkbuddyFamily(engine) && String(acct.site || card.site || '').trim().toLowerCase() === 'international');
+          return acctIsIntl && !cycle;
+        });
+      });
+      if (needsCycleRefresh) {
+        void refreshUsageAnalyticsOnly({force: false, manual: false});
+      }
+    }
     return true;
   }
 
@@ -7965,12 +9960,17 @@
   async function refreshUsageAnalyticsOnly(opts = {}) {
     const force = opts?.force === true;
     const manual = opts?.manual === true;
-    const days = state.usageDays;
+    const requestedDays = Number(opts?.days);
+    const days = [7, 30].includes(requestedDays) ? requestedDays : state.usageDays;
     if (!force && usageDaysSwitch?.days === days) {
       const switched = await usageDaysSwitch.promise;
-      if (!switched || state.usageDays !== days) return Boolean(switched);
+      if (state.usageDays !== days) return Boolean(switched);
+      if (switched) return true;
+      // 切换失败但窗口未回滚且缓存仍未对齐时，继续发起本次轻量统计请求自愈补齐。
+      if (Number(currentUsageAnalytics()?.days) === days) return false;
     }
-    const active = usageAnalyticsLoad?.days === days ? usageAnalyticsLoad : null;
+    const active = usageAnalyticsLoad?.days === days && usageAnalyticsLoad.seq === usageAnalyticsSeq
+      ? usageAnalyticsLoad : null;
     if (active && (!force || active.force)) {
       if (manual && (usageFeedback?.seq !== active.seq || usageFeedback.phase !== 'busy')) {
         const feedback = beginUsageFeedback(active.seq);
@@ -8001,10 +10001,17 @@
           mergeUsageAnalyticsByDays(null, nextCache);
           state.usageCache = nextCache;
         }
+        if (Array.isArray(res?.account_cycles) && res.account_cycles.length) {
+          // analytics_only 响应带回账号周期时，原位回填配额缓存并同步账号配额桶。
+          applyAccountCyclesToCache(state.usageCache, res.account_cycles);
+        }
         state.usageAnalyticsStale = false;
         persistUsageSnapshot();
         refreshOverview();
-        if (usageVisible() && (state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) redrawUsageAnalyticsPane();
+        if (usageVisible() && (state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) {
+          if (usageBody()?.querySelector?.('[data-usage-workbench]')) redrawUsageDetailOnly();
+          else redrawUsageAnalyticsPane();
+        }
         scheduleUsageDaysPrefetch(days);
         phase = 'done';
         return true;
@@ -8035,12 +10042,18 @@
       const currentAnalytics = state.usageCache?.analytics || state.usageCache?.usage || {};
       const needsAnalytics = Boolean(state.usageAnalyticsStale) || Number(currentAnalytics.days) !== days;
       if (!forceRefresh && !needsAnalytics) return true;
-      return refreshUsageAnalyticsOnly({ force: forceRefresh, manual: forceRefresh });
+      return refreshUsageAnalyticsOnly({ force: forceRefresh, manual: forceRefresh, days });
     }
     // WS 刷新等待当前天数切换落盘后再发全量请求，避免其序号让轻量切换结果被丢弃。
     if (!forceRefresh && !forceQuota && usageDaysSwitch?.days === days) {
       const switched = await usageDaysSwitch.promise;
-      if (!switched || state.usageDays !== days) return switched;
+      if (state.usageDays !== days) return switched;
+      if (switched) return switched;
+      const aligned = typeof currentUsageAnalytics === 'function'
+        ? currentUsageAnalytics()
+        : (state.usageCache?.analytics || state.usageCache?.usage || {});
+      // 切换未成功但窗口仍停留目标且缓存未对齐时，继续走后续请求自愈补齐。
+      if (Number(aligned?.days) === days) return false;
     }
     const currentAnalytics = typeof currentUsageAnalytics === 'function'
       ? currentUsageAnalytics()
@@ -8062,6 +10075,8 @@
     const seq = quotaSnapshotOnly || parallelStats ? state.usageReqSeq : ++state.usageReqSeq, revision = agyRevision, acctRev = accountQuotaRevision, budgetRev = providerBudgetRevision;
     const manualQuotas = forceRefresh && forceQuota && state.usageTab === 'quotas' && !workbenchMounted;
     const quotasOnly = quotaSnapshotOnly || manualQuotas;
+    // 新用量工作台手动「刷新全部」开启流式多引擎刷新，仍保持 quotasOnly 原逻辑不变。
+    const streamMulti = manualQuotas || (workbenchMounted && forceRefresh && forceQuota);
     let wantsAgy = false, startedAgy = false;
     const startAgy = wanted => {
       wantsAgy ||= wanted;
@@ -8110,7 +10125,10 @@
         void queryAgyQuota();
       }
     };
-    const flight = {seq, days, force:forceQuota, startAgy};
+    const flight = {seq, days, force:forceQuota, startAgy,
+      workbenchStream: Boolean(workbenchMounted && streamMulti),
+      wsRefreshedDuringFlight: false,
+      wsRefreshedForced: false};
     if (quotaSnapshotOnly) state.usageQuotaBackfill = flight;
     else if (!parallelStats) usageLoad = flight;
     const feedback = forceRefresh ? beginUsageFeedback(seq) : null;
@@ -8118,7 +10136,7 @@
     flight.promise = (async () => {
       let phase = 'error';
       try {
-        const summaryUrl = `/api/usage/summary?days=${days}&force_quota=${forceQuota ? 'true' : 'false'}${quotasOnly ? '&quotas_only=1' : ''}${manualQuotas ? '&stream_multi=1' : ''}`;
+        const summaryUrl = `/api/usage/summary?days=${days}&force_quota=${forceQuota ? 'true' : 'false'}${quotasOnly ? '&quotas_only=1' : ''}${streamMulti ? '&stream_multi=1' : ''}`;
         const res = await apiFetch(summaryUrl, {silent:true});
         if (seq !== state.usageReqSeq || state.usageDays !== days) return false;
         const resAnalytics = res?.analytics || res?.usage;
@@ -8159,6 +10177,17 @@
         if (usageLoad === flight) usageLoad = null;
         if (state.usageQuotaBackfill === flight) state.usageQuotaBackfill = null;
         if (feedback) finishUsageFeedback(feedback, phase);
+        // 工作台流式请求在途期间已收到 WS 广播：解除 busy 后延迟补拉轻量配额快照，避免极速后端漏回填。
+        if (flight.workbenchStream && flight.wsRefreshedDuringFlight && usageVisible()) {
+          if (usageWorkbenchBackfillTimer && typeof clearTimeout === 'function') clearTimeout(usageWorkbenchBackfillTimer);
+          usageWorkbenchBackfillTimer = setTimeout(() => {
+            usageWorkbenchBackfillTimer = null;
+            if (!usageVisible()) return;
+            // 展示期允许回填；仅新的 busy 或远端强刷在途时让路。
+            if (usageFeedback?.phase === 'busy' || usageLoad?.force) return;
+            void refreshUsageView(false, false, false, true);
+          }, flight.wsRefreshedForced ? 180 : 400);
+        }
       }
     })();
     return flight.promise;
@@ -8174,8 +10203,45 @@
       try {
         const res = await apiFetch(`/api/usage/summary?days=${state.usageDays}&quotas_only=1`, { silent: true });
         if (!res || typeof res !== 'object') return false;
+        const switching = Boolean(usageDaysSwitch && usageDaysSwitch.days === Number(state.usageDays) && !usageDaysSwitch.settled);
+        const localFresh = Boolean(state.usageCache && state.usageAnalyticsStale !== true
+          && Number(currentUsageAnalytics()?.days) === Number(state.usageDays));
+        if (state.usageCache && (switching || localFresh)) {
+          // 切换在途或本地已有新鲜统计时仅安全合并配额，保留统计引用、归档与新鲜度标记。
+          const previousAnalytics = state.usageCache.analytics;
+          const previousUsage = state.usageCache.usage;
+          const previousByDays = state.usageCache.analytics_by_days;
+          const previousStale = state.usageAnalyticsStale;
+          const quotaOnlyRes = {
+            ...res,
+            quotas_only: true,
+            analytics: previousAnalytics,
+            usage: previousUsage,
+            ...(previousByDays !== undefined ? {analytics_by_days: previousByDays} : {}),
+          };
+          applyUsageSummary(quotaOnlyRes, revision, acctRev);
+          if (state.usageCache) {
+            state.usageCache.analytics = previousAnalytics;
+            state.usageCache.usage = previousUsage;
+            if (previousByDays !== undefined) state.usageCache.analytics_by_days = previousByDays;
+            else delete state.usageCache.analytics_by_days;
+          }
+          state.usageAnalyticsStale = previousStale;
+          persistUsageSnapshot();
+          if (usageVisible()) {
+            redrawUsageView();
+            if (switching) syncUsageDaysControlsDom(state.usageDays, true);
+          }
+          refreshOverview();
+          return true;
+        }
         applyUsageSummary(res, revision, acctRev);
-        if (usageVisible()) redrawUsageView();
+        if (usageVisible()) {
+          redrawUsageView();
+          if (usageDaysSwitch && usageDaysSwitch.days === Number(state.usageDays) && !usageDaysSwitch.settled) {
+            syncUsageDaysControlsDom(state.usageDays, true);
+          }
+        }
         refreshOverview();
         return true;
       } catch (_) {

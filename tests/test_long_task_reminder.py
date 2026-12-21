@@ -315,21 +315,23 @@ def _pending_question(created_min_ago: float, qid: str = 'qreq_1') -> dict:
                                         'options': [{'label': '灰度发布'}, {'label': '全量发布'}]}]}}
 
 
-def test_pending_question_timeout_notifies_once(db, runner, requests):
+def test_pending_question_notifies_immediately_once(db, runner, requests):
     hub = webhook_hub(db, requests)
     tid, _ = make_running_thread(db, started_min_ago=1, with_streaming=False)
-    item = _pending_question(11)
+    # 刚出现的提问（0 分钟）就应立即催办，无需等待超时。
+    item = _pending_question(0)
     item['thread_id'] = tid
     service = LongTaskReminderService(db, runner, hub, slot='single',
                                       question_lookup=lambda: [item])
     assert asyncio.run(_tick(service, hub)) == 1
     assert len(requests) == 1
     payload = json.loads(requests[0].content)
-    assert payload['event_type'] == 'remind' and payload['status'] == 'awaiting_input'
+    assert payload['event_type'] == 'question_remind' and payload['status'] == 'awaiting_input'
     assert payload['thread_id'] == tid and payload['scope'] == 'cloud'
     assert payload['question_id'] == 'qreq_1'
     assert payload['questions'] == item['question']['questions']
     assert payload['dedup_token'] == f'remind:q:{tid}:qreq_1'
+    assert payload['title'].startswith('提问待回答：')
     assert '灰度发布' in payload['body'] and '全量发布' in payload['body']
     assert db.get_thread_reminder(tid)['last_question_notified_key'] == 'qreq_1'
     # 同一问题不重复催办。
@@ -337,15 +339,15 @@ def test_pending_question_timeout_notifies_once(db, runner, requests):
     assert len(requests) == 1
 
 
-def test_pending_question_respects_global_disable(db, runner, requests):
+def test_pending_question_respects_event_toggle_disable(db, runner, requests):
     hub = webhook_hub(db, requests)
-    hub.update_reminder_settings({'question_timeout_min': 0})
+    hub.update_config({'events': {'question_remind': False}})
     tid, _ = make_running_thread(db, with_streaming=False)
-    item = _pending_question(30)
+    item = _pending_question(0)
     item['thread_id'] = tid
     service = LongTaskReminderService(db, runner, hub, slot='single',
                                       question_lookup=lambda: [item])
-    # 全局 0 表示关闭催办，挂起再久也不提醒。
+    # 关闭「待回答催办」事件开关后不提醒。
     assert asyncio.run(_tick(service, hub)) == 0
     assert requests == []
 

@@ -26,6 +26,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from modules.compat_posix import (
+    SAFE_O_CLOEXEC,
+    SAFE_O_DIRECTORY,
+    SAFE_O_NOFOLLOW,
+    SAFE_O_NONBLOCK,
+)
 from modules.config import APP_ROOT, ENGINE_SPECS, HOME_DIR
 from modules.db import HubDatabase
 
@@ -978,9 +984,9 @@ def sync_skill_links(
     }
 
 
-_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-_READ_FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-_WRITE_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+_DIR_OPEN_FLAGS = os.O_RDONLY | SAFE_O_DIRECTORY | SAFE_O_NOFOLLOW | SAFE_O_CLOEXEC
+_READ_FILE_FLAGS = os.O_RDONLY | SAFE_O_NOFOLLOW | SAFE_O_NONBLOCK | SAFE_O_CLOEXEC
+_WRITE_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | SAFE_O_NOFOLLOW | SAFE_O_NONBLOCK | SAFE_O_CLOEXEC
 _NEW_SKILL_FILE_MODE = 0o600
 
 

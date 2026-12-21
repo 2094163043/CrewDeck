@@ -200,7 +200,7 @@ async function waitForPushPost(calls) {
   assert.match(empty, /id="pushExternalChannels" class="setting-fold push-external-fold"(?! open)/);
   // iPad 非 PWA 仍保留开启入口，点击后由 B1 展示主屏引导，不因空配置锁死。
   assert.match(empty, /id="pushSubscribeBtn"(?![^>]* disabled)/);
-  assert.match(empty, /value="https:\/\/ai\.example\.com"/);
+  assert.match(empty, /value="https:\/\/ai\.npu365\.com"/);  // privacy-audit: ignore
   assert.doesNotMatch(empty, /id="pushDeviceTitle"/, '无设备时不显示空列表');
 
   const attack = '\"><img src=x onerror=alert(1)><script>alert(2)</script>';

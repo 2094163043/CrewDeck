@@ -120,7 +120,7 @@ async def test_saved_model_and_subagent_reach_each_queued_turn(hub, monkeypatch,
     monkeypatch.setattr(ea, 'default_account_logged_in', lambda db, engine, **kwargs: engine == 'pi')
     hub.db.set_setting(ea.INDEX, {'pi': {'active': ea.DEFAULT, 'items': [{'id': ea.DEFAULT, 'name': '原生'}]}})
     provider = cp.upsert_custom_provider(hub.db, 'STEP', 'https://example.test/v1', 'fixture', 'openai',
-                                         'direct', ['step-5'], 'step-5', provider_id='fixture-step')
+                                         'oracle_sg', ['step-5'], 'step-5', provider_id='fixture-step')
     step = gb.bind_cli(hub.db, dict(engine='pi', provider_id=provider['id'], name='STEP', model='step-5', activate=True))
     model = 'tailai_gateway/step-5' if main_engine == 'pi' else 'gemini-4-neon-xhigh'
     choice = dict(harness='pi', model='tailai_gateway/step-5', effort='max', account=step, account_locked=True)
@@ -283,7 +283,7 @@ async def test_pooled_main_dispatch_and_command_fallback(hub, monkeypatch, engin
     await asyncio.wait_for(hub.runner._active_tasks[hub.tid], 3)
     _, rc, error = await asyncio.wait_for(hub.runner._execute_cli_once(
         thread_id=hub.tid, assistant_msg_id=None, engine=engine, prompt_to_send='/compact',
-        workspace_dir=str(hub.ws), model='', effort='', permission_mode='plan', effective_exit='residential',
+        workspace_dir=str(hub.ws), model='', effort='', permission_mode='plan', effective_exit='home_att',
         resume_session_id='compact-session', exit_ip='', native_slash=True, compact_only=True), 3)
     assert (rc, error) == (0, '') and calls.empty()
     assert commands == [('/fixture', None), ('/compact', 'compact-session')]
@@ -488,7 +488,7 @@ async def test_account_gateway_and_drain_close_all_pools(hub, monkeypatch):
     assert [close.await_count for close in closures] == [1, 1, 1, 1, 1]
 
     provider = cp.upsert_custom_provider(hub.db, '测试渠道', 'https://example.test/v1',
-                                         'test-only', 'openai', 'direct', ['test-model'], provider_id='fixture')
+                                         'test-only', 'openai', 'oracle_sg', ['test-model'], provider_id='fixture')
     changed = await hub.client.post('/api/gateways/bind-cli', json={'engine': 'pi', 'provider_id': provider['id']})
     assert changed.status_code == 200, changed.text
     assert [close.await_count for close in closures] == [2, 2, 2, 2, 2]

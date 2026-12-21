@@ -27,6 +27,12 @@ from .attachments import image_paths
 from .telemetry_core import estimate_model_usage_cost_usd, estimate_text_tokens, estimate_turn_cost_usd, resolve_model_rates
 from .db import HubDatabase
 from .exit_proxy import LocalExitProxyRouter
+from .live_usage_sink import (
+    AsyncSinkGuard,
+    ThrottledLiveUsageSink,
+    record_provider_or_engine_429,
+    resolve_usage_broadcaster,
+)
 
 try:
     import pwd
@@ -36,7 +42,7 @@ except ImportError:
 CUSTOM_PROVIDERS_KEY = "custom_providers"
 OFFICIAL_ID = "custom_openai_official"
 OFFICIAL_BASE = "https://api.openai.com/v1"
-OFFICIAL_DEFAULT_EXIT = "proxy_a"
+OFFICIAL_DEFAULT_EXIT = "vmrack_us"
 OFFICIAL_SETTING = "openai_official_config"
 BUDGET_FIELDS = ("daily_limit_usd", "total_limit_usd")
 BUDGET_INPUT_FIELDS = ("daily_limit_usd", "total_limit_usd", "total_limit_since")
@@ -47,46 +53,88 @@ _MAX_PROVIDER_MODELS = 2000
 GLM_CONFIG_KEY = "glm_coding_config"
 KIMI_CONFIG_KEY = "kimi_coding_config"
 
+# 429/明确限流错误特征：用于自定义渠道命中限流时统一落库冷却。
+_RATE_LIMIT_429_TEXT_RE = re.compile(
+    r'(?<!\d)429(?!\d)|too\s+many\s+requests|rate[\s_-]*limit|频率限制|限流', re.I)
+
+
+def _stream_error_text(value: Any) -> str:
+    """把流式错误载荷归一化为文本，供限流特征识别与冷却落库。"""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except Exception:
+        return str(value)
+
+
+def _looks_like_rate_limit_error(err_text: str, status_code: int | None = None) -> bool:
+    """判断 HTTP 状态或错误文本是否属于 429/明确限流错误。"""
+    if status_code == 429:
+        return True
+    text = str(err_text or '')
+    if not text:
+        return False
+    if _RATE_LIMIT_429_TEXT_RE.search(text):
+        return True
+    try:
+        from . import account_failover as af
+        return bool(af.is_rate_limit_429_error(text))
+    except Exception:
+        return False
+
+
+def _record_custom_rate_limit(db, provider_id, model, err_text, broadcast_fn=None):
+    """容错记录自定义渠道 429 冷却；任何异常都不影响原有错误返回。"""
+    if db is None or not provider_id:
+        return None
+    try:
+        return record_provider_or_engine_429(
+            db, f'custom:{provider_id}', 'default', str(model or ''), str(err_text or ''),
+            broadcast_fn=broadcast_fn)
+    except Exception:
+        return None
+
 # 供应商一键预设：只含公开地址与建议参数，供前端新建渠道时带出，绝不包含密钥。
 PROVIDER_PRESETS = (
     dict(id="openai_official", name="OpenAI 官方 API", protocol="openai",
-         base_url="https://api.openai.com/v1", default_exit="proxy_a",
+         base_url="https://api.openai.com/v1", default_exit="vmrack_us",
          remote_quota_preset="openai_billing", suggested_cli="codex",
          hint="官方 Key 建议优先使用专用官方入口，可启用预算与模型白名单。"),
     dict(id="deepseek", name="DeepSeek", protocol="openai",
-         base_url="https://api.deepseek.com/v1", default_exit="direct",
+         base_url="https://api.deepseek.com/v1", default_exit="oracle_sg",
          remote_quota_preset="deepseek", suggested_cli="codex",
          hint="OpenAI 兼容，余额查询走 DeepSeek 官方接口。"),
     dict(id="openrouter", name="OpenRouter", protocol="openai",
-         base_url="https://openrouter.ai/api/v1", default_exit="direct",
+         base_url="https://openrouter.ai/api/v1", default_exit="oracle_sg",
          remote_quota_preset="openrouter", suggested_cli="codex",
          hint="聚合多模型，按单 Token 计价的模型会自动换算为每百万 Token 单价。"),
     dict(id="moonshot", name="Moonshot 开放平台", protocol="openai",
-         base_url="https://api.moonshot.cn/v1", default_exit="direct",
+         base_url="https://api.moonshot.cn/v1", default_exit="oracle_sg",
          remote_quota_preset="moonshot", suggested_cli="codex",
          hint="Moonshot 开放平台，余额默认以人民币展示。"),
     dict(id="glm_cn", name="智谱 GLM 国内站", protocol="anthropic",
-         base_url="https://open.bigmodel.cn/api/anthropic", default_exit="direct",
+         base_url="https://open.bigmodel.cn/api/anthropic", default_exit="oracle_sg",
          remote_quota_preset="", suggested_cli="claude",
          hint="Anthropic 兼容入口，适合 Claude Code 直接调用。"),
     dict(id="glm_intl", name="智谱 GLM 国际站", protocol="anthropic",
-         base_url="https://api.z.ai/api/anthropic", default_exit="direct",
+         base_url="https://api.z.ai/api/anthropic", default_exit="oracle_sg",
          remote_quota_preset="", suggested_cli="claude",
          hint="z.ai 国际站 Anthropic 兼容入口，Key 与国内站不通用。"),
     dict(id="kimi_coding", name="Kimi 编程套餐", protocol="anthropic",
-         base_url="https://api.kimi.com/coding", default_exit="direct",
+         base_url="https://api.kimi.com/coding", default_exit="oracle_sg",
          remote_quota_preset="", suggested_cli="claude",
          hint="Kimi 编程套餐 Anthropic 兼容入口，仅限订阅账号使用。"),
     dict(id="air_outer", name="Air Outer", protocol="openai",
-         base_url="https://co.provider.example/v1", default_exit="direct",
+         base_url="https://co.air-outer.com/v1", default_exit="oracle_sg",
          remote_quota_preset="air_outer", suggested_cli="codex",
          hint="自动识别桌面端用量汇总，支持限额与不限额两种展示。"),
     dict(id="anthropic_official", name="Anthropic 官方 API", protocol="anthropic",
-         base_url="https://api.anthropic.com", default_exit="residential",
+         base_url="https://api.anthropic.com", default_exit="home_att",
          remote_quota_preset="", suggested_cli="claude",
          hint="官方 Key 默认走美国 AT&T 家宽出口，避免风控拦截。"),
     dict(id="one_api", name="One-API / New-API 中转", protocol="openai",
-         base_url="", default_exit="direct",
+         base_url="", default_exit="oracle_sg",
          remote_quota_preset="openai_billing", suggested_cli="codex",
          hint="通用中转站，填好 Base URL 后可启用账单额度查询。"),
 )
@@ -94,7 +142,7 @@ PROVIDER_PRESETS = (
 # 默认放行的本机网关（Magpie / Sub2API 本地端口），动态登记只允许 127.0.0.1 的普通端口。
 _DEFAULT_LOCAL_GATEWAY_NETLOCS = ("127.0.0.1:3430", "127.0.0.1:8080")
 # 管理面板、SSH、DNS 等敏感端口严禁作为模型网关目标。
-_SENSITIVE_LOCAL_PORTS = frozenset({22, 53, 18788, 18880, 18891, 18892})
+_SENSITIVE_LOCAL_PORTS = frozenset({22, 53, 18788, 18880, 18881, 18882, 18891, 18892})
 _trusted_local_gateway_netlocs: tuple[str, ...] = ()
 
 
@@ -439,7 +487,7 @@ def list_custom_providers(db: HubDatabase, include_secret: bool = False, *, incl
             "name": str(item.get("name") or "自定义渠道"),
             "protocol": str(item.get("protocol") or "openai"),
             "base_url": str(item.get("base_url") or ""),
-            "default_exit": str(item.get("default_exit") or "direct"),
+            "default_exit": str(item.get("default_exit") or "oracle_sg"),
             "models": [str(m) for m in (item.get("models") or []) if str(m).strip()],
             "default_model": str(item.get("default_model") or ""),
             "cost_multiplier": _multiplier(item.get("cost_multiplier", 1.0)),
@@ -686,7 +734,7 @@ def upsert_custom_provider(
     base_url: str,
     api_key: str = "",
     protocol: str = "openai",
-    default_exit: str = "direct",
+    default_exit: str = "oracle_sg",
     models: list[str] | None = None,
     default_model: str = "",
     provider_id: str = "",
@@ -907,7 +955,7 @@ async def _fetch_models_and_meta(
         candidates.append(f"{clean_url}/v1/models")
         candidates.append(f"{clean_url}/models")
 
-    eff_exit = exit_id if exit_id in DEFAULT_EXITS and exit_id != "auto" else "direct"
+    eff_exit = exit_id if exit_id in DEFAULT_EXITS and exit_id != "auto" else "oracle_sg"
     headers = {
         "Authorization": f"Bearer {key}",
         "x-api-key": key,
@@ -970,7 +1018,7 @@ async def fetch_remote_models(
     base_url: str,
     api_key: str,
     exit_router: LocalExitProxyRouter,
-    exit_id: str = "direct",
+    exit_id: str = "oracle_sg",
 ) -> list[str]:
     """保持原有签名与行为：仅返回模型 ID 列表。"""
     models, _ = await _fetch_models_and_meta(base_url, api_key, exit_router, exit_id)
@@ -981,7 +1029,7 @@ async def fetch_remote_models_with_meta(
     base_url: str,
     api_key: str,
     exit_router: LocalExitProxyRouter,
-    exit_id: str = "direct",
+    exit_id: str = "oracle_sg",
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """返回模型 ID 列表与可选的上下文、最大输出及每百万 Token 单价元数据。"""
     return await _fetch_models_and_meta(base_url, api_key, exit_router, exit_id)
@@ -1069,7 +1117,7 @@ def build_dynamic_engine_spec(provider: dict[str, Any]) -> dict[str, Any]:
         "name": provider["name"],
         "vendor": f"自定义 API · {proto_label}",
         "binary": cli_platform.resolve_engine_binary('claude') or config.ENGINE_SPECS['claude']['binary'],
-        "default_exit": provider.get("default_exit") or "direct",
+        "default_exit": provider.get("default_exit") or "oracle_sg",
         "login_cmd": "",
         "login_hint": f"自定义渠道 ({provider.get('base_url', '')})，支持一键刷新 /models 模型列表。",
         "preset_models": preset_models,
@@ -1164,7 +1212,7 @@ async def _exec_local_tool(
             env = cli_platform.ensure_runner_env(os.environ.copy(), default_home=config.get_default_cli_home())
             preexec = None if cli_platform.is_windows_platform() else os.setsid
             try:
-                pw = pwd.getpwnam("crewdeck")
+                pw = pwd.getpwnam("tailai")
                 env["HOME"] = pw.pw_dir
                 env["USER"] = pw.pw_name
                 if hasattr(os, 'geteuid') and os.geteuid() == 0:
@@ -1401,11 +1449,14 @@ async def run_openai_chat_agent_turn(
     soft_deadline_mono: float | None = None, billing_run_id: str = '', billing_message_id: int | None = None,
     default_subagent_account: str = '',
     delegate_max_parallel: int = 4, subagent_lock_wait_sec: int | None = None,
+    subagent_isolation_mode: str | None = None,
+    subagent_conflict_policy: str | None = None,
     subagent_account_max_concurrency: int | None = None,
     subagent_step_timeout: int | None = None, subagent_verify_rounds: int | None = None,
     advisor_enabled: bool = False,
     advisor_harness: str = '', advisor_gate_limit: int = 3, advisor_breaker_pct: float = 30,
     action_gate: Any = None, workspace_root: str = '',
+    on_live_usage: Callable[[dict[str, Any]], Any] | None = None,
 ) -> tuple[int, str]:
     """流式调用 OpenAI 兼容接口，执行并回传工作区工具结果。"""
     v1_base = normalize_openai_v1_base(provider["base_url"])
@@ -1472,7 +1523,7 @@ async def run_openai_chat_agent_turn(
         Path(workspace_dir) / "AGENTS.md",
         Path(workspace_dir) / "CLAUDE.md",
         Path(workspace_dir) / "GEMINI.md",
-        Path(os.environ.get("HOME", "/opt/crewdeck/home")) / ".agents" / "AGENTS.md",
+        Path(os.environ.get("HOME", "/data/apps/crewdeck-hub/home")) / ".agents" / "AGENTS.md",
     ):
         try:
             if _cand.is_file():
@@ -1548,11 +1599,54 @@ async def run_openai_chat_agent_turn(
         return provider_budget_error(db, provider_id, acc=acc if live else None, model=chosen_model,
                                      pending=pending, exclude_run_id=billing_run_id, exclude_message_id=billing_message_id)
 
-    async with httpx.AsyncClient(
+    usage_broadcast_fn = resolve_usage_broadcaster(on_progress, on_live_usage)
+    live_usage_sink: ThrottledLiveUsageSink | None = None
+    if callable(on_live_usage):
+        live_usage_sink = ThrottledLiveUsageSink(
+            on_live_usage, broadcast_fn=usage_broadcast_fn, interval_sec=1.0)
+    elif db is not None and message_id is not None:
+        try:
+            live_usage_sink = ThrottledLiveUsageSink.for_message(
+                db, message_id, thread_id=thread_id or None,
+                broadcast_fn=usage_broadcast_fn, interval_sec=1.0)
+        except Exception:
+            live_usage_sink = None
+
+    live_cost_multiplier = float(provider.get('cost_multiplier') or 1.0)
+    def _live_usage_payload(extra_in=0, extra_cache=0, extra_out=0, extra_reason=0):
+        total_in = int(getattr(acc, 'input_tokens', 0) or 0) + int(extra_in or 0)
+        total_cache = int(getattr(acc, 'cached_tokens', 0) or 0) + int(extra_cache or 0)
+        total_out = int(getattr(acc, 'output_tokens', 0) or 0) + int(extra_out or 0)
+        total_reason = int(getattr(acc, 'reasoning_tokens', 0) or 0) + int(extra_reason or 0)
+        try:
+            cost = float(getattr(acc, 'cost_usd', 0.0) or 0.0) * live_cost_multiplier
+        except (TypeError, ValueError):
+            cost = 0.0
+        if cost <= 0 and (total_in or total_out):
+            try:
+                cost = float(estimate_turn_cost_usd(
+                    provider_id or 'custom', chosen_model, total_in, total_cache, total_out,
+                    live_cost_multiplier))
+            except Exception:
+                cost = 0.0
+        return {'input_tokens': total_in, 'cached_tokens': total_cache,
+                'output_tokens': total_out, 'reasoning_tokens': total_reason,
+                'cost_usd': round(cost, 6), 'model': chosen_model}
+
+    def _push_live_usage(*, force=False, extra_in=0, extra_cache=0, extra_out=0, extra_reason=0):
+        if live_usage_sink is None:
+            return False
+        payload = _live_usage_payload(extra_in, extra_cache, extra_out, extra_reason)
+        try:
+            return live_usage_sink.force_flush(payload) if force else live_usage_sink.update(payload)
+        except Exception:
+            return False
+
+    async with AsyncSinkGuard(httpx.AsyncClient(
         proxy=None if is_trusted_local_gateway_url(provider["base_url"]) else proxy_url,
         timeout=httpx.Timeout(180.0, connect=10.0),
         trust_env=False,
-    ) as client:
+    ), live_usage_sink) as client:
         from .turn_control import instruction_text
         unconfirmed = []
         requested_effort = (effort or "").strip()
@@ -1571,6 +1665,9 @@ async def run_openai_chat_agent_turn(
                 step_reason = max(step_reason, int(details.get('reasoning_tokens') or 0))
                 if step_in or step_out:
                     budget_stop = check_budget(live=True, pending=(step_in, step_cache, step_out))
+                if step_in or step_cache or step_out or step_reason:
+                    _push_live_usage(extra_in=step_in, extra_cache=step_cache,
+                                     extra_out=step_out, extra_reason=step_reason)
 
             if is_cancelled():
                 return 0, ""
@@ -1680,6 +1777,9 @@ async def run_openai_chat_agent_turn(
             async with client.stream("POST", endpoint, headers=headers, json=req_body) as resp:
                 if resp.status_code != 200:
                     err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                    if resp.status_code == 429 or _looks_like_rate_limit_error(err_body):
+                        _record_custom_rate_limit(db, provider_id, chosen_model,
+                            f"HTTP {resp.status_code} {err_body}"[:1000], usage_broadcast_fn)
                     if official:
                         interface = 'Responses' if responses else 'Chat Completions'
                         if resp.status_code in (400, 422):
@@ -1719,6 +1819,11 @@ async def run_openai_chat_agent_turn(
                         return 1, 'OpenAI 官方 API（Responses）未返回流式响应；未降级为纯聊天。'
                     raw_bytes = await resp.aread()
                     data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                    data_error = data.get('error') if isinstance(data, dict) else None
+                    if data_error:
+                        err_detail = _stream_error_text(data_error)
+                        if _looks_like_rate_limit_error(err_detail):
+                            _record_custom_rate_limit(db, provider_id, chosen_model, err_detail, usage_broadcast_fn)
                     u = data.get("usage") or {}
                     if isinstance(u, dict):
                         capture_usage(u)
@@ -1756,6 +1861,11 @@ async def run_openai_chat_agent_turn(
                             continue
                         if not isinstance(chunk, dict):
                             continue
+                        chunk_error = chunk.get('error')
+                        if chunk_error:
+                            err_detail = _stream_error_text(chunk_error)
+                            if _looks_like_rate_limit_error(err_detail):
+                                _record_custom_rate_limit(db, provider_id, chosen_model, err_detail, usage_broadcast_fn)
                         if responses:
                             kind = chunk.get('type')
                             index = chunk.get('output_index', 0)
@@ -1786,6 +1896,10 @@ async def run_openai_chat_agent_turn(
                             elif kind in ('error','response.failed','response.incomplete'):
                                 capture_usage((chunk.get('response') or {}).get('usage') or {})
                                 stream_error = f'Responses 流未成功结束：{kind}'
+                                err_detail = _stream_error_text(
+                                    chunk.get('error') or (chunk.get('response') or {}).get('error') or stream_error)
+                                if _looks_like_rate_limit_error(err_detail):
+                                    _record_custom_rate_limit(db, provider_id, chosen_model, err_detail, usage_broadcast_fn)
                             on_progress()
                             if budget_stop or stream_error:
                                 break
@@ -1847,6 +1961,7 @@ async def run_openai_chat_agent_turn(
                                                 + ''.join(item['arguments'] for item in tool_calls_acc.values()))
             acc.record_api_step(step_in, step_out, step_cache, step_reason,
                                 int((time.perf_counter()-step_t0)*1000), exact)
+            _push_live_usage()
             on_progress()
             budget_stop = budget_stop or (check_budget(live=True) if not exact else '')
             if budget_stop or stream_error:
@@ -1974,6 +2089,8 @@ async def run_openai_chat_agent_turn(
                             **({'account': config['account']} if config.get('account') and not resume else {}),
                             delegate_max_parallel=max_parallel,
                             **({'lock_wait_sec': subagent_lock_wait_sec} if subagent_lock_wait_sec is not None else {}),
+                            **({'isolation_mode': subagent_isolation_mode} if subagent_isolation_mode is not None else {}),
+                            **({'conflict_policy': subagent_conflict_policy} if subagent_conflict_policy is not None else {}),
                             **({'account_max_concurrency': subagent_account_max_concurrency} if subagent_account_max_concurrency is not None else {}),
                             allowed_paths=paths, routing_reason=reason, timeout_sec=config['timeout'], subagent_depth=depth, db=db, exit_router=exit_router or LocalExitProxyRouter(),
                             **({'step_timeout_sec': float(step_timeout_val)} if isinstance(step_timeout_val, (int, float)) and not isinstance(step_timeout_val, bool) else {}),

@@ -470,7 +470,7 @@ def test_subagent_alias_resolves_custom_model(tmp_path, monkeypatch):
     monkeypatch.setattr(subagent_harness, '_CUSTOM_ALIASES_RUNTIME', {})
     monkeypatch.delenv('HUB_SUBAGENT_ALIASES_JSON', raising=False)
     pid = providers.upsert_custom_provider(
-        db, '聚合渠道', 'https://example.test', 'test', 'openai', 'direct',
+        db, '聚合渠道', 'https://example.test', 'test', 'openai', 'oracle_sg',
         ['直连模型-X', '备份模型'], '直连模型-X', 'custom_demo_alias')['id']
     assert pid == 'custom_demo_alias'
     assert subagent_harness.resolve_harness_spec('直连模型-X', db=db) == (pid, '直连模型-X', '')

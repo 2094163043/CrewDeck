@@ -1130,7 +1130,7 @@ async function testTogglePushWhenDone() {
   );
 }
 
-// ===== 全局提醒设置：读取默认 30 分钟、快捷胶囊与保存 =====
+// ===== 全局提醒设置：读取默认 30 分钟、快捷胶囊、单会话覆盖与保存 =====
 async function testReminderSettingsModal() {
   const app = boot();
   const { api, document, calls, toasts } = app;
@@ -1159,9 +1159,9 @@ async function testReminderSettingsModal() {
   assert.match(mask.querySelector('.wr-modal-title').textContent, /提醒设置/);
 
   const thresholdInput = mask.querySelector('.wr-num-threshold');
-  const timeoutInput = mask.querySelector('.wr-num-timeout');
   assert.equal(thresholdInput.value, '30', '长任务阈值默认必须回显 30 分钟');
-  assert.equal(timeoutInput.value, '10', '催办超时默认必须回显 10 分钟');
+  assert.equal(mask.querySelector('.wr-num-timeout'), null, '待回答已改为出现即催办，不再有超时输入');
+  assert.match(mask.textContent, /待回答提问出现后立即催办/, '弹窗需说明待回答立即催办');
   const getCalls = calls.filter((call) => call.path === '/api/reminders/settings' && call.method === 'GET');
   assert.equal(getCalls.length, 1, '打开设置必须先读取全局阈值');
 
@@ -1175,16 +1175,15 @@ async function testReminderSettingsModal() {
 
   mask.querySelector('[data-wr-action="submit"]').click();
   await flush();
-  assert.deepEqual(posts[0], { long_task_threshold_min: 15, question_timeout_min: 10 }, '保存必须提交阈值与催办分钟数');
-  assert.deepEqual(savedPayload, { ok: true, long_task_threshold_min: 15, question_timeout_min: 10 });
+  assert.deepEqual(posts[0], { long_task_threshold_min: 15 }, '保存必须提交长任务阈值');
+  assert.deepEqual(savedPayload, { ok: true, long_task_threshold_min: 15 });
   assert.match(toasts.at(-1).text, /提醒设置已保存/);
   assert.equal(document.getElementById('wr-reminder-modal'), null, '保存成功后必须关闭弹层');
 
-  // 读取失败时按默认值打开（30 / 10）。
+  // 读取失败时按默认值打开（30 分钟）。
   app.setResponder(() => { throw new Error('后端离线'); });
   const fallback = await api.openReminderSettingsModal({});
   assert.equal(fallback.querySelector('.wr-num-threshold').value, '30', '读取失败必须回退默认 30 分钟');
-  assert.equal(fallback.querySelector('.wr-num-timeout').value, '10');
   assert.match(fallback.querySelector('.wr-modal-error').textContent, /读取当前设置失败/);
 
   // 非法输入必须在本地拦截，不发出请求。
@@ -1196,6 +1195,35 @@ async function testReminderSettingsModal() {
   assert.equal(savedBodies.length, before, '非法输入不得发请求');
   fallback.querySelector('.wr-modal-close').click();
   assert.equal(document.getElementById('wr-reminder-modal'), null);
+
+  // 单会话覆盖：读取本会话配置并随全局一起保存。
+  const threadPosts = [];
+  app.setResponder((url, opts) => {
+    if (url === '/api/reminders/settings' && opts.method === 'GET') {
+      return jsonReply({ ok: true, long_task_threshold_min: 30, question_timeout_min: 10 });
+    }
+    if (url === '/api/reminders/settings' && opts.method === 'POST') {
+      const body = typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body;
+      return jsonReply({ ok: true, ...body });
+    }
+    if (url === '/api/threads/t9/reminder' && opts.method === 'GET') {
+      return jsonReply({ ok: true, reminder: { push_when_done: false, long_task_threshold_min: 45, question_timeout_min: 0 }, global: { long_task_threshold_min: 30 } });
+    }
+    if (url === '/api/threads/t9/reminder' && opts.method === 'POST') {
+      threadPosts.push(typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body);
+      return jsonReply({ ok: true, reminder: { long_task_threshold_min: 45 } });
+    }
+    return jsonReply({ ok: true });
+  });
+  const scoped = await api.openReminderSettingsModal({ onToast() {} }, 't9');
+  assert.match(scoped.querySelector('.wr-modal-title').textContent, /本会话提醒设置/);
+  const threadInput = scoped.querySelector('.wr-num-thread-threshold');
+  assert.equal(threadInput.value, '45', '本会话阈值必须回显已覆盖的 45 分钟');
+  assert.equal(threadInput.getAttribute('placeholder'), '跟随全局（30 分钟）');
+  threadInput.value = '';
+  scoped.querySelector('[data-wr-action="submit"]').click();
+  await flush();
+  assert.deepEqual(threadPosts[0], { long_task_threshold_min: 0 }, '留空提交 0 表示跟随全局');
 }
 
 // ===== 全局事件响应 =====

@@ -313,8 +313,8 @@ function loadBridgeForOrigin(origin) {
 async function verifyTailscaleAndSameOriginUrls() {
   const apkName = 'CrewDeck_1.2.1_android.apk';
   const origins = [
-    'http://node_a:18880',
-    'http://node_a.taila474a6.ts.net:18880',
+    'http://jiaguwen:18880',
+    'http://jiaguwen.taila474a6.ts.net:18880',
     'http://[fd7a:115c:a1e0::283a:2f50]:18880',
   ];
   for (const origin of origins) {
@@ -351,7 +351,7 @@ async function verifyTailscaleAndSameOriginUrls() {
   }
 
   // 外部明文 http 直链被拦截，本地缓存产物自动回退同源相对镜像。
-  const bridge = loadBridgeForOrigin('http://node_a:18880');
+  const bridge = loadBridgeForOrigin('http://jiaguwen:18880');
   const mirrorPath = `/api/client/download/android/${apkName}`;
   const evilUrl = 'http://evil.example.com/CrewDeck.apk';
   const entry = {
@@ -359,7 +359,7 @@ async function verifyTailscaleAndSameOriginUrls() {
     artifacts: [{ version: '1.2.1', arch: 'arm64', format: 'apk', filename: apkName, size: 48 * 1024 * 1024, kind: 'installer', remote_url: evilUrl, download_url: evilUrl, local_cached: true }],
   };
   const fallbackUrl = bridge.clientArtifactUrl(entry.artifacts[0], entry, 'android');
-  assert.ok(fallbackUrl.startsWith('http://node_a:18880' + mirrorPath), `异常直链回退同源镜像 ${fallbackUrl}`);
+  assert.ok(fallbackUrl.startsWith('http://jiaguwen:18880' + mirrorPath), `异常直链回退同源镜像 ${fallbackUrl}`);
   assert.equal(bridge.safeClientUrl(evilUrl), '', '外部明文 http 直链被拦截');
   assert.equal(bridge.safeClientUrl('javascript:alert(1)'), '', 'javascript: 协议被拦截');
   assert.equal(bridge.safeClientUrl('data:text/html;base64,AAA'), '', 'data: 协议被拦截');
@@ -368,9 +368,9 @@ async function verifyTailscaleAndSameOriginUrls() {
     version: '1.2.1', download_url: evilUrl, store_url: '', notes: '',
     artifacts: [{ version: '1.2.1', arch: 'arm64', format: 'apk', filename: apkName, size: 48 * 1024 * 1024, kind: 'installer', remote_url: mirrorPath, download_url: evilUrl, local_cached: true }],
   };
-  assert.equal(bridge.releaseDownload(trustedEntry), 'http://node_a:18880' + mirrorPath, 'releaseDownload 跳过异常直链回退可信候选');
+  assert.equal(bridge.releaseDownload(trustedEntry), 'http://jiaguwen:18880' + mirrorPath, 'releaseDownload 跳过异常直链回退可信候选');
   const payload = bridge.updatePayload(null, { download_url: evilUrl, artifact: { remote_url: mirrorPath } });
-  assert.ok(payload.url.startsWith('http://node_a:18880' + mirrorPath), `updatePayload 回退相对镜像 ${payload.url}`);
+  assert.ok(payload.url.startsWith('http://jiaguwen:18880' + mirrorPath), `updatePayload 回退相对镜像 ${payload.url}`);
   console.log('通过｜外部明文 http 拦截｜异常直链自动回退同源镜像（clientArtifactUrl/releaseDownload/updatePayload）');
 }
 
@@ -379,7 +379,7 @@ function findChromium() {
     process.env.CHROMIUM_BIN,
     process.env.TAILAI_CHROMIUM,
     '/tmp/chromium',
-    '/opt/crewdeck/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
+    '/data/apps/tail-ai-hub/home/.cache/ms-playwright/chromium-1179/chrome-linux/chrome',  // privacy-audit: ignore
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
   ].find(file => file && fs.existsSync(file));

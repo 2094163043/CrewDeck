@@ -13,19 +13,21 @@
     droid: { composer_quota_supported: true, quota_display_mode: 'windows', quota_model_group_mode: 'none', supports_remote_balance: true },
     kimi: { composer_quota_supported: true, quota_display_mode: 'windows', quota_model_group_mode: 'none', supports_remote_balance: false },
     glm: { composer_quota_supported: true, quota_display_mode: 'windows', quota_model_group_mode: 'none', supports_remote_balance: false },
+    muse: { composer_quota_supported: true, quota_display_mode: 'windows', quota_model_group_mode: 'none', supports_remote_balance: false },
     workbuddy: { composer_quota_supported: true, quota_display_mode: 'credits', quota_model_group_mode: 'none', supports_remote_balance: false },
     workbuddy_intl: { composer_quota_supported: true, quota_display_mode: 'credits', quota_model_group_mode: 'none', supports_remote_balance: false },
-    muse: { composer_quota_supported: true, quota_display_mode: 'windows', quota_model_group_mode: 'none', supports_remote_balance: true },
     pi: { composer_quota_supported: true, quota_display_mode: 'remote_balance', quota_model_group_mode: 'none', supports_remote_balance: true },
     deepseek: { composer_quota_supported: true, quota_display_mode: 'remote_balance', quota_model_group_mode: 'none', supports_remote_balance: true },
   };
   const DEFAULT_QUOTA_CAPABILITIES = { composer_quota_supported: false, quota_display_mode: 'none', quota_model_group_mode: 'none', supports_remote_balance: false };
   const ENGINE_NAMES = {
     codex: 'Codex', agy: 'Antigravity', claude: 'Claude', droid: 'Droid',
-    kimi: 'Kimi', glm: 'GLM', workbuddy: 'WorkBuddy', workbuddy_intl: 'WorkBuddy 国际站', muse: 'Muse',
+    kimi: 'Kimi', glm: 'GLM', workbuddy: 'WorkBuddy', workbuddy_intl: 'WorkBuddy 国际站',
     pi: 'Pi', deepseek: 'DeepSeek',
   };
   const RESET_KEYS = ['resets_at', 'reset_at', 'reset_time', 'reset_at_iso', 'reset_timestamp', 'reset_epoch'];
+  // 电池电芯矩形的最大可用宽度，与 #quotaBatteryFill 的满电宽度保持一致。
+  const MAX_BATTERY_FILL = 10.9;
   const previous = root.CrewDeckComposerQuota;
   if (previous && typeof previous.unmount === 'function') previous.unmount();
 
@@ -208,20 +210,111 @@
       || card;
     return selected && typeof selected === 'object' ? selected : card || {};
   }
-  function cooldownFor(state, engine, account, source) {
-    const found = [];
+  // 冷却条目的模型桶规则与后端 modules/account_failover.py 的 engine 策略对齐。
+  function lowerText(value) {
+    return String(value ?? '').trim().toLowerCase();
+  }
+  // AGY 双组：Claude/GPT 归 claude_gpt，Gemini 与空模型归 gemini，其余按 all 兜底。
+  function agyBucketFor(model) {
+    const low = lowerText(model);
+    if (!low) return 'gemini';
+    if (['claude', 'gpt', 'o1', 'o3', 'o4'].some(tag => low.includes(tag))) return 'claude_gpt';
+    if (low.includes('gemini')) return 'gemini';
+    return 'all';
+  }
+  // Claude 按 opus / sonnet 模型族分组，其余模型按规范化后的完整模型名精确比较。
+  function claudeBucketFor(model) {
+    const low = lowerText(model);
+    if (!low) return '';
+    const base = low.includes('/') ? low.slice(low.lastIndexOf('/') + 1) : low;
+    if (base.includes('opus')) return 'opus';
+    if (base.includes('sonnet')) return 'sonnet';
+    return base;
+  }
+  // 判断一条冷却是否阻塞当前所选模型；整号冷却阻塞所有模型，模型级冷却只命中同桶/同模型。
+  function cooldownMatchesCurrentModel(cd, engine, currentModel) {
+    if (!cd) return false;
+    const scope = lowerText(cd.scope);
+    if (scope === 'credits') return false;
+    // 显式整号冷却阻塞所有模型。
+    if (scope === 'account') return true;
+    const bucket = lowerText(cd.bucket);
+    const cdModel = String(cd.model ?? '').trim();
+    const model = String(currentModel ?? '').trim();
+    // 兜底兼容旧整号条目：缺省 scope、无模型且桶为空或 all。
+    if (!scope && (!bucket || bucket === 'all') && !cdModel) return true;
+    // 未选模型时，只有确定属于整号冷却才阻塞；带明确模型或非 all 桶的归入其他冷却。
+    if (!model) return false;
+    const eng = lowerText(engine);
+    const currentLow = lowerText(model);
+    if (eng === 'agy') {
+      const target = agyBucketFor(model);
+      // 桶为 all 但带 model 的历史条目按 model 推导实际模型组。
+      const cdBucket = bucket && bucket !== 'all' ? bucket : (cdModel ? agyBucketFor(cdModel) : bucket);
+      return Boolean(cdBucket) && cdBucket === target;
+    }
+    if (eng === 'claude') {
+      const target = claudeBucketFor(model);
+      let cdBucket = '';
+      if (bucket && bucket !== 'all') cdBucket = bucket;
+      else if (cdModel) cdBucket = claudeBucketFor(cdModel);
+      else cdBucket = bucket;
+      return Boolean(cdBucket) && cdBucket === target;
+    }
+    // 其他引擎（workbuddy / codex / droid / pi 等）按模型名或非 all 桶大小写不敏感匹配。
+    const modelMatches = Boolean(cdModel) && lowerText(cdModel) === currentLow;
+    const bucketMatches = Boolean(bucket) && bucket !== 'all' && bucket === currentLow;
+    return modelMatches || bucketMatches;
+  }
+  // 判断冷却项是否为整号级（scope=account 或旧整号兜底条目）。
+  function cooldownIsAccountWide(item) {
+    if (!item) return false;
+    if (typeof item.accountWide === 'boolean') return item.accountWide;
+    const cd = item.raw || item;
+    const scope = lowerText(cd.scope);
+    if (scope === 'credits') return false;
+    if (scope === 'account') return true;
+    if (scope === 'model') return false;
+    const bucket = lowerText(cd.bucket);
+    return (!bucket || bucket === 'all') && !String(cd.model ?? '').trim();
+  }
+  function cooldownFor(state, engine, account, source, model) {
+    const blocking = [];
+    const others = [];
+    const seenOthers = new Set();
+    let hasActive = false;
     const activeCooldowns = Array.isArray(state?.active_cooldowns) ? state.active_cooldowns
       : Array.isArray(state?.usageCache?.active_cooldowns) ? state.usageCache.active_cooldowns : [];
     for (const cd of [...(Array.isArray(source?.cooldowns) ? source.cooldowns : []), ...activeCooldowns]) {
       if (!cd) continue;
+      if (lowerText(cd.scope) === 'credits' || lowerText(cd.kind) === 'credits_exhausted') continue;
       if (cd.engine && cd.engine !== engine) continue;
       if (cd.account_id && account && !accountMatches(cd.account_id, account)) continue;
       const until = timestamp(cd.until || cd.cooldown_until || cd.reset_at || cd.reset_at_iso || cd.expires_at);
-      if (until === null || until > Date.now()) found.push({ until, raw: cd });
+      if (until !== null && until <= Date.now()) continue;
+      hasActive = true;
+      const item = { until, raw: cd };
+      if (cooldownMatchesCurrentModel(cd, engine, model)) {
+        blocking.push(item);
+        continue;
+      }
+      // 其他模型冷却按模型/桶/作用域/到期时间去重，仅用于温和提示。
+      const key = [lowerText(cd.model), lowerText(cd.bucket), lowerText(cd.scope), until ?? ''].join('|');
+      if (seenOthers.has(key)) continue;
+      seenOthers.add(key);
+      others.push(item);
     }
-    if (!found.length && source?.rate_limited) found.push({ until: null, raw: source });
-    found.sort((a, b) => (a.until || Infinity) - (b.until || Infinity));
-    return found[0] || null;
+    if (!hasActive && source?.rate_limited) {
+      // 仅账号级限流或旧数据（无 partial 标记）才兜底合成整号冷却；
+      // 明确为部分模型限流时不得把当前模型胶囊染成冷却态。
+      const accountWide = source.account_rate_limited === true || source.partial_rate_limited !== true;
+      const item = { until: null, raw: source, accountWide };
+      if (accountWide) blocking.push(item);
+      else others.push(item);
+    }
+    blocking.sort((a, b) => (a.until ?? Infinity) - (b.until ?? Infinity));
+    others.sort((a, b) => (a.until ?? Infinity) - (b.until ?? Infinity));
+    return { cooldown: blocking[0] || null, otherCooldowns: others };
   }
   function creditFields(source, card) {
     const cap = num(source?.credits_capacity ?? card?.credits_capacity);
@@ -359,7 +452,9 @@
     const source = selectAccount(card, st, engine, account);
     const remote = supported ? resolveRemoteBalance(source, card, st, engine, account, pc, thread) : null;
     const windows = buildWindows(engine, source, card, model, capabilities);
-    const cooldown = cooldownFor(st, engine, account, source);
+    const cooldownCtx = cooldownFor(st, engine, account, source, model);
+    const cooldown = cooldownCtx.cooldown;
+    const otherCooldowns = cooldownCtx.otherCooldowns;
     const group = capabilities.quota_model_group_mode === 'agy_family' ? modelGroup(model) : '';
     const accountName = source?.account_label || source?.account || card?.account_label || card?.account || source?.account_id || card?.active_account_id || '默认账号';
     const primary = windows.find(win => win.window === '5h' || /5\s*h|5\s*小时/.test(win.label || ''))
@@ -367,40 +462,49 @@
     const remoteOnly = capabilities.quota_display_mode === 'remote_balance';
     const hasSnapshot = Boolean(card && !card.error && (windows.length || creditFields(source, card).available !== null || remote));
     const visible = supported && (!remoteOnly || Boolean(remote));
-    return { engine, supported, visible, custom, capabilities, model, account, card, source, remote, windows, cooldown, group, accountName, primary, hasSnapshot,
+    return { engine, supported, visible, custom, capabilities, model, account, card, source, remote, windows, cooldown, otherCooldowns, group, accountName, primary, hasSnapshot,
       groupLabel: group ? `${group === 'gpt' ? 'GPT' : group[0].toUpperCase() + group.slice(1)} 模型组` : '' };
   }
   function refreshText(win, now = Date.now()) {
     const ms = timestamp(win?.expires_at_iso ?? win?.nearest_expire_at_iso);
     return ms !== null && ms > now ? `${countdown(ms, now)} 后到期 · ${eastEightClock(ms).text}` : formatReset(win, now).text;
   }
+  // 当前模型可用但同账号其他模型 429 时，仅在 title 末尾追加温和提示，不改变胶囊主文案与色调。
+  function withOtherCooldownHint(title, ctx) {
+    if (!Array.isArray(ctx?.otherCooldowns) || !ctx.otherCooldowns.length) return title;
+    return `${title}\n其他模型 429 冷却中，当前模型仍可用`;
+  }
   function chipCopy(ctx, now = Date.now()) {
     if (!ctx.supported || ctx.visible === false) return { text: '', period: '', reset: '', title: '', tone: 'is-empty', remaining: null };
     if (ctx.cooldown) {
       const until = ctx.cooldown.until;
       const text = until === null ? '冷却中' : `冷却 ${countdown(until, now)}`;
-      return { text, period: '', reset: '', title: `${engineLabel(ctx)} · 429 冷却${until ? `至东八区 ${eastEightClock(until).full}` : ''}`, tone: 'is-cooldown', remaining: 0 };
+      // 区分整号冷却与仅当前模型冷却，便于用户判断切换模型是否可绕过。
+      const scopeText = cooldownIsAccountWide(ctx.cooldown)
+        ? '账号整号 429 冷却'
+        : `当前模型${ctx.model ? ` ${ctx.model}` : ''} 429 冷却`;
+      return { text, period: '', reset: '', title: `${engineLabel(ctx)} · ${scopeText}${until ? `至东八区 ${eastEightClock(until).full}` : ''}`, tone: 'is-cooldown', remaining: 0 };
     }
     if (ctx.remote) {
       const value = remoteRemainingText(ctx.remote);
       const total = moneyText(ctx.remote, 'total') || '—';
       const used = moneyText(ctx.remote, 'used') || '—';
       const updated = remoteUpdatedText(ctx.remote);
-      const title = `${engineLabel(ctx)} · ${ctx.accountName}${ctx.remote.provider_name ? ` · ${ctx.remote.provider_name}` : ''} · 渠道余额\n剩余：${value}\n总额：${total}\n已用：${used}${updated ? `\n更新时间：${updated}` : ''}`;
+      const title = withOtherCooldownHint(`${engineLabel(ctx)} · ${ctx.accountName}${ctx.remote.provider_name ? ` · ${ctx.remote.provider_name}` : ''} · 渠道余额\n剩余：${value}\n总额：${total}\n已用：${used}${updated ? `\n更新时间：${updated}` : ''}`, ctx);
       return { text: ctx.remote.unlimited ? '不限额' : `余 ${value}`, period: '', reset: '', title, tone: remoteTone(ctx.remote), remaining: remotePct(ctx.remote) };
     }
-    if (!ctx.hasSnapshot) return { text: '查配额', period: '', reset: '', title: `${engineLabel(ctx)} 暂无配额快照，点击探测`, tone: 'is-empty', remaining: null };
+    if (!ctx.hasSnapshot) return { text: '查配额', period: '', reset: '', title: withOtherCooldownHint(`${engineLabel(ctx)} 暂无配额快照，点击探测`, ctx), tone: 'is-empty', remaining: null };
     if (ctx.primary?.credits && ctx.primary.remaining_pct === null) {
       const value = ctx.primary.value_text || '';
       const expiry = expiryInfo(ctx.source, ctx.card);
-      return { text: value, period: '', reset: expiry ? countdown(expiry, now) : '', title: `${engineLabel(ctx)} · ${value}${expiry ? ` · ${eastEightClock(expiry).full} 到期` : ''}`, tone: 'is-ok', remaining: null };
+      return { text: value, period: '', reset: expiry ? countdown(expiry, now) : '', title: withOtherCooldownHint(`${engineLabel(ctx)} · ${value}${expiry ? ` · ${eastEightClock(expiry).full} 到期` : ''}`, ctx), tone: 'is-ok', remaining: null };
     }
     const pct = ctx.primary?.remaining_pct;
-    if (pct === null || pct === undefined) return { text: '查配额', period: '', reset: '', title: `${engineLabel(ctx)} 暂无有效配额，点击探测`, tone: 'is-empty', remaining: null };
+    if (pct === null || pct === undefined) return { text: '查配额', period: '', reset: '', title: withOtherCooldownHint(`${engineLabel(ctx)} 暂无有效配额，点击探测`, ctx), tone: 'is-empty', remaining: null };
     const clock = refreshText(ctx.primary, now);
-    const title = `${engineLabel(ctx)} · ${ctx.accountName}${ctx.groupLabel ? ` · ${ctx.groupLabel}` : ''}\n${compactLabel(ctx.primary.label || ctx.primary.window)}：剩余 ${pctText(pct)}% · 已用 ${pctText(100 - pct)}%${clock ? `\n${clock}` : ''}`;
-    // 正常百分比态只保留整数余量短胶囊（如「余86%」），周期前缀与重置倒计时留在 title / popover。
-    return { text: `余${Math.round(pct)}%`, period: '', reset: '', title, tone: toneFor(pct, longCycle(ctx.primary), ctx.primary.credits), remaining: pct };
+    const title = withOtherCooldownHint(`${engineLabel(ctx)} · ${ctx.accountName}${ctx.groupLabel ? ` · ${ctx.groupLabel}` : ''}\n${compactLabel(ctx.primary.label || ctx.primary.window)}：剩余 ${pctText(pct)}% · 已用 ${pctText(100 - pct)}%${clock ? `\n${clock}` : ''}`, ctx);
+    // 正常百分比态只保留精简整数百分比短胶囊（如「79%」），周期前缀与重置倒计时留在 title / popover。
+    return { text: `${Math.round(pct)}%`, period: '', reset: '', title, tone: toneFor(pct, longCycle(ctx.primary), ctx.primary.credits), remaining: pct };
   }
   function windowHtml(win, now) {
     const rem = win.remaining_pct;
@@ -430,14 +534,26 @@
       <div class="quota-detail-window-meta"><span>剩余 ${escapeHtml(rq.unlimited ? '不限额' : value)}</span><span>更新时间 ${escapeHtml(updated || '未知')}</span></div>
     </div>`;
   }
+  function cooldownSignature(ctx) {
+    const one = cd => cd ? [cd.until ?? '', cd.raw?.model || '', cd.raw?.bucket || '', cd.raw?.scope || '', cooldownIsAccountWide(cd) ? 'account' : 'model'].join(':') : '';
+    return `${one(ctx.cooldown)}|${(ctx.otherCooldowns || []).map(one).join(',')}`;
+  }
   function popoverHtml(ctx, now = Date.now()) {
     const names = ctx.windows.map(win => `${win.label}:${win.used_pct}:${win.reset_at}:${win.reset_at_iso}`).join('|');
     const remote = ctx.remote ? JSON.stringify([ctx.remote.remaining_text, ctx.remote.remaining, ctx.remote.used_text, ctx.remote.total_text, ctx.remote.unlimited, ctx.remote.updated_at, ctx.remote.provider_id]) : '';
-    const signature = JSON.stringify([ctx.engine, ctx.accountName, ctx.groupLabel, names, remote, ctx.cooldown?.until || ctx.cooldown?.raw?.model || 'cd', ctx.card?.stale, ctx.card?.error, busy, returnToMobileComposer]);
+    const signature = JSON.stringify([ctx.engine, ctx.accountName, ctx.groupLabel, names, remote, cooldownSignature(ctx), ctx.card?.stale, ctx.card?.error, busy, returnToMobileComposer]);
     const pop = byId('quotaPopover');
     if (pop && lastPopupSignature === signature && pop.childElementCount) { position(); return; }
     lastPopupSignature = signature;
-    const cooldown = ctx.cooldown ? `<div class="quota-detail-alert is-cooldown" role="status"><strong>429 冷却中</strong><span>${ctx.cooldown.until ? `${countdown(ctx.cooldown.until, now)}后恢复 · 东八区 ${escapeHtml(eastEightClock(ctx.cooldown.until).full)}` : '恢复时间待上游返回'}</span></div>` : '';
+    let cooldown = '';
+    if (ctx.cooldown) {
+      // 整号冷却与仅当前模型冷却使用不同标题；模型级冷却说明切到其他模型可能恢复可用。
+      const strong = cooldownIsAccountWide(ctx.cooldown) ? '账号整号 429 冷却中' : `当前模型${ctx.model ? ` ${escapeHtml(ctx.model)}` : ''} 429 冷却中`;
+      cooldown = `<div class="quota-detail-alert is-cooldown" role="status"><strong>${strong}</strong><span>${ctx.cooldown.until ? `${countdown(ctx.cooldown.until, now)}后恢复 · 东八区 ${escapeHtml(eastEightClock(ctx.cooldown.until).full)}` : '恢复时间待上游返回'}</span></div>`;
+    } else if (Array.isArray(ctx.otherCooldowns) && ctx.otherCooldowns.length) {
+      // 仅其他模型 429 时保持当前模型额度展示，用柔和提示告知其他模型冷却、当前模型可用。
+      cooldown = '<div class="quota-detail-alert is-partial" role="status"><strong>其他模型 429 冷却中</strong><span>当前模型可用，下方照常展示当前模型的可用额度与积分。</span></div>';
+    }
     const stale = ctx.card?.stale ? '<div class="quota-detail-alert is-stale">当前为历史快照，重置倒计时仅按快照时刻估算，请手动刷新。</div>' : '';
     const error = ctx.card?.error ? `<div class="quota-detail-alert is-stale">${escapeHtml(ctx.card.error)}</div>` : '';
     const empty = !ctx.windows.length && !ctx.remote ? '<div class="quota-detail-empty">暂无可展示的配额窗口。点击下方按钮查询最新用量。</div>' : '';
@@ -504,9 +620,11 @@
   function chipText(copy) {
     const mobile = typeof root.matchMedia === 'function' && root.matchMedia('(max-width: 640px)').matches;
     if (!mobile) return copy.text;
-    // 手机端仅留核心余量 / 冷却时长，完整窗口名和账号仍保留在 title 中。
+    // 手机端仅留核心百分比 / 冷却时长，完整窗口名和账号仍保留在 title 中。
     if (copy.tone === 'is-cooldown') return copy.text.replace(/^冷却\s*/, '');
-    return copy.text.replace(/^.*?余(?=[\d.]+%)/, '余');
+    // 兼容精简百分比「79%」与旧版带「余」字的「余79%」，仅提取百分比片段。
+    const match = copy.text.match(/(?:余)?\d+(?:\.\d+)?%/);
+    return match ? match[0] : copy.text;
   }
   function render() {
     const chip = byId('quotaChipBtn'), pop = byId('quotaPopover');
@@ -517,11 +635,27 @@
     const copy = chipCopy(current);
     chip.className = `pill-trigger is-subtle mono quota-chip-btn ${copy.tone}`;
     chip.title = copy.title || `查看 ${engineLabel(current)} 配额`;
-    const text = byId('quotaChipText'), reset = byId('quotaChipReset'), arc = byId('quotaRingArc');
+    const text = byId('quotaChipText'), reset = byId('quotaChipReset');
     if (text) renderChipText(text, copy);
     if (reset) { reset.textContent = copy.reset ? `· ${copy.reset}` : ''; reset.hidden = !copy.reset; }
-    if (arc) arc.setAttribute('stroke-dasharray', `${copy.remaining === null ? 0 : pctText(copy.remaining * 41 / 100)} 41`);
-    const signature = JSON.stringify([current.engine, current.account, current.model, copy.text, copy.reset, current.card?.stale, current.card?.error, current.windows.length, current.cooldown?.until || '', current.remote?.updated_at || '']);
+    // 计算电池有效电量比例：有剩余比例时按比例取值；不限额或有效纯积分正常态视为满电；其余空态保持未知。
+    let batteryPct = null;
+    if (copy.remaining !== null && copy.remaining !== undefined) {
+      batteryPct = Math.max(0, Math.min(100, Number(copy.remaining) || 0));
+    } else if (current?.remote?.unlimited || (copy.tone === 'is-ok' && copy.text && copy.text !== '查配额')) {
+      batteryPct = 100;
+    }
+    // 电芯宽度按比例映射到最大宽度；低电量保留最小可见宽度，空态与 0% 收为 0。
+    const fillW = batteryPct === null || batteryPct <= 0
+      ? 0
+      : Math.max(1.4, Number((batteryPct * MAX_BATTERY_FILL / 100).toFixed(2)));
+    // 严格判空兼容新旧沙箱节点：缺失时静默跳过，不因旧夹具只有圆环节点而抛错。
+    const batteryFill = byId('quotaBatteryFill');
+    const legacyArc = byId('quotaRingArc');
+    if (batteryFill && typeof batteryFill.setAttribute === 'function') batteryFill.setAttribute('width', pctText(fillW));
+    if (legacyArc && typeof legacyArc.setAttribute === 'function') legacyArc.setAttribute('stroke-dasharray', `${copy.remaining === null ? 0 : pctText(copy.remaining * 41 / 100)} 41`);
+    if (typeof chip.setAttribute === 'function') chip.setAttribute('data-battery-pct', batteryPct === null ? '' : String(Math.round(batteryPct)));
+    const signature = JSON.stringify([current.engine, current.account, current.model, copy.text, copy.reset, current.card?.stale, current.card?.error, current.windows.length, cooldownSignature(current), current.remote?.updated_at || '']);
     if (signature !== lastSignature) { lastSignature = signature; if (pop && !pop.hidden) popoverHtml(current); }
   }
   function syncSoon(force) {
@@ -769,6 +903,7 @@
     ENGINE_NAMES: { ...ENGINE_NAMES },
     resolve: resolve, capabilitiesFor: capabilitiesFor, normalizeWindows: normalizeWindows, remaining: remaining, formatReset: formatReset,
     countdown: countdown, eastEightClock: eastEightClock, chipCopy: chipCopy, chipText: chipText, popoverHtml: popoverHtml,
+    cooldownMatchesCurrentModel: cooldownMatchesCurrentModel, cooldownFor: cooldownFor,
     render: render, mount: mount, unmount: unmount, open: open, close: close, refresh: refresh, ensureSummary: ensureSummary,
     startTimer: startTimer, stopTimer: stopTimer, position: position,
     get installed() { return installed; }, get busy() { return busy; }, get current() { return current; },

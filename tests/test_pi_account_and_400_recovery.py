@@ -43,7 +43,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(harness, 'snap_mod', None)
     monkeypatch.setattr(harness, 'keepalive_mod', None)
     monkeypatch.setattr(harness, '_stop_group', AsyncMock())
-    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'direct')
+    monkeypatch.setattr(harness, 'resolve_effective_exit_id', lambda *args, **kwargs: 'oracle_sg')
     monkeypatch.setattr(harness.cli, 'get_runner_user_env', lambda: ({'HOME': str(home)}, None))
     af._MEM_EXHAUSTED.clear()
     af._MEM_CREDIT_SNAPSHOTS.clear()
@@ -54,7 +54,7 @@ def hub(tmp_path, monkeypatch):
         ]}})
         provider = cp.upsert_custom_provider(
             db, 'STEP', 'https://example.test/v1', 'test-only-gateway-secret', 'openai',
-            'direct', ['step-5'], 'step-5', provider_id='step_gateway',
+            'oracle_sg', ['step-5'], 'step-5', provider_id='step_gateway',
         )
         step = gb.bind_cli(db, dict(engine='pi', provider_id=provider['id'], name='STEP',
                                     model='step-5', activate=False))

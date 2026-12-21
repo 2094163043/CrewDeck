@@ -22,7 +22,7 @@ const { setTimeout: pause } = require('node:timers/promises');
 
 const staticRoot = path.resolve(__dirname, '../static');
 const verifyDir = '/tmp/monitor-multiacc-verify';
-const chromium = process.env.CHROMIUM_BIN || '/opt/crewdeck/bin/chromium';
+const chromium = process.env.CHROMIUM_BIN || '/data/apps/tail-ai-hub/bin/chromium';
 const contentTypes = {
   '.js': 'application/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',

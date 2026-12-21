@@ -28,8 +28,8 @@ def test_engine_spec_fields():
     assert spec['name'] == 'DeepSeek Harness'
     assert spec['vendor'] == 'DeepSeek Harness CLI (dsh)'
     assert spec['binary'] == '/usr/local/bin/dsh'
-    assert spec['default_exit'] == 'direct'
-    assert spec['login_cmd'] == '/opt/crewdeck/bin/dsh-auth'
+    assert spec['default_exit'] == 'oracle_sg'
+    assert spec['login_cmd'] == '/data/apps/tail-ai-hub/bin/dsh-auth'
     ids = [row['id'] for row in spec['preset_models']]
     assert ids == ['', 'deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-chat', 'deepseek-reasoner']
     assert spec['efforts'] == ['', 'low', 'medium', 'high']
@@ -65,7 +65,7 @@ def test_engine_accounts_isolates_dsh_home(tmp_path, monkeypatch):
 
 def test_pty_whitelist_allows_only_dsh_auth_commands():
     """PTY 登录白名单只放行 dsh 专用脚本与只读诊断命令。"""
-    assert pty_manager.valid_embedded_login('deepseek', '/opt/crewdeck/bin/dsh-auth')
+    assert pty_manager.valid_embedded_login('deepseek', '/data/apps/tail-ai-hub/bin/dsh-auth')
     assert pty_manager.valid_embedded_login('deepseek', 'dsh --version')
     assert pty_manager.valid_embedded_login('deepseek', 'dsh web --no-open')
     assert not pty_manager.valid_embedded_login('deepseek', 'bash -i')

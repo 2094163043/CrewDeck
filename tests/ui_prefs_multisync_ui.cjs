@@ -75,7 +75,7 @@ function makeDom(elements = {}) {
   const document = {
     visibilityState: 'visible',
     hidden: false,
-    documentElement: { style: { setProperty() {} } },
+    documentElement: { style: { setProperty() {} }, getAttribute() { return null; }, setAttribute() {}, hasAttribute() { return false; } },
     getElementById(id) { return elements[id] || (elements[id] = makeEl()); },
     querySelector() { return null; },
     querySelectorAll() { return []; },
@@ -123,7 +123,7 @@ async function testIncrementalPayload() {
 
   // 发消息记住模型：只提交引擎级单条记录，不携带任何子代理偏好。
   Object.assign(state, { selectedEngine: 'workbuddy', selectedModel: 'deepseek-v4.1-flash', selectedEffort: 'xhigh' });
-  state.selectedExit = 'direct';
+  state.selectedExit = 'oracle_sg';
   sandbox.rememberModelChoice(false);
   await timers.flush();
   assert.equal(calls.length, 1);
@@ -243,7 +243,7 @@ async function testLiveUpdate() {
   const chip = makeEl({ classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } } });
   const label = makeEl();
   const pop = makeEl();
-  const { document } = makeDom({ modeChipBtn: chip, modeChipText: label, modePopover: pop });
+  const { document } = makeDom({ modeChipBtn: chip, modeChipText: label, modelPopover: pop });
   const sandbox = {
     window: { innerWidth: 390, innerHeight: 800 }, navigator: {}, innerWidth: 390, innerHeight: 800,
     localStorage: makeStorage(), document,
@@ -262,11 +262,11 @@ async function testLiveUpdate() {
   const state = sandbox.state;
   Object.assign(state, { permissionMode: 'delegate', selectedEngine: 'codex', selectedModel: 'gpt-6.2-astra', selectedEffort: 'high' });
   state.engines = [
-    { id: 'workbuddy', name: 'WorkBuddy', default_model: 'deepseek-v4.1-flash', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', efforts: ['', 'low', 'xhigh'] }] },
-    { id: 'codex', name: 'Codex', default_model: 'gpt-6.2-astra', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'gpt-6.2-astra', label: '6.2 Astra' }] },
+    { id: 'workbuddy', name: 'WorkBuddy', default_model: 'deepseek-v4.1-flash', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', efforts: ['', 'low', 'xhigh'] }] },
+    { id: 'codex', name: 'Codex', default_model: 'gpt-6.2-astra', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'gpt-6.2-astra', label: '6.2 Astra' }] },
   ];
   state.engineAccounts = { workbuddy: { active: 'zyd', items: [{ id: 'zyd', name: 'ZYD' }] }, codex: { active: 'default', items: [{ id: 'default', name: '默认账号' }] } };
-  state.exits = [{ id: 'direct', name: '甲骨文新加坡直出' }];
+  state.exits = [{ id: 'oracle_sg', name: '甲骨文新加坡直出' }];
   state.uiPrefs.default_subagent = 'workbuddy';
   state.uiPrefs.default_subagent_account = 'zyd';
 
@@ -330,11 +330,11 @@ async function testDebounceProtection() {
   const state = sandbox.state;
   Object.assign(state, { permissionMode: 'delegate' });
   state.engines = [
-    { id: 'codex', name: 'Codex', default_model: 'gpt-6.2-astra', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'gpt-6.2-astra', label: '6.2 Astra', efforts: ['', 'high', 'xhigh'] }] },
-    { id: 'droid', name: 'Droid', default_model: 'droid-model', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'droid-model', label: 'Droid' }] },
+    { id: 'codex', name: 'Codex', default_model: 'gpt-6.2-astra', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'gpt-6.2-astra', label: '6.2 Astra', efforts: ['', 'high', 'xhigh'] }] },
+    { id: 'droid', name: 'Droid', default_model: 'droid-model', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'droid-model', label: 'Droid' }] },
   ];
   state.engineAccounts = { codex: { active: 'default', items: [{ id: 'default', name: '默认账号' }] }, droid: { active: 'default', items: [{ id: 'default', name: '默认账号' }] } };
-  state.exits = [{ id: 'direct', name: '甲骨文新加坡直出' }];
+  state.exits = [{ id: 'oracle_sg', name: '甲骨文新加坡直出' }];
   state.uiPrefs.subagent_models = { agy: { model: 'gemini', effort: '' } };
 
   sandbox.commitSubagent('codex', 'gpt-6.2-astra', 'high', 'default');
@@ -407,9 +407,9 @@ async function testVisibilityAndReconnect() {
     state.permissionMode = 'delegate';
     state.defaultSubagent = 'droid';
     state.uiPrefs.default_subagent = 'droid';
-    state.engines = [{ id: 'workbuddy', name: 'WorkBuddy', default_model: 'deepseek-v4.1-flash', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', efforts: ['', 'low', 'xhigh'] }] }];
+    state.engines = [{ id: 'workbuddy', name: 'WorkBuddy', default_model: 'deepseek-v4.1-flash', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', efforts: ['', 'low', 'xhigh'] }] }];
     state.engineAccounts = { workbuddy: { active: 'zyd', items: [{ id: 'zyd', name: 'ZYD' }] } };
-    state.exits = [{ id: 'direct', name: '甲骨文新加坡直出' }];
+    state.exits = [{ id: 'oracle_sg', name: '甲骨文新加坡直出' }];
     state.activeThreadId = null;
     state.activePcSessionId = null;
 
@@ -474,9 +474,9 @@ async function testVisibilityAndReconnect() {
     state.permissionMode = 'delegate';
     state.defaultSubagent = 'droid';
     state.uiPrefs.default_subagent = 'droid';
-    state.engines = [{ id: 'workbuddy', name: 'WorkBuddy', default_model: 'deepseek-v4.1-flash', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', efforts: ['', 'low', 'xhigh'] }] }];
+    state.engines = [{ id: 'workbuddy', name: 'WorkBuddy', default_model: 'deepseek-v4.1-flash', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', efforts: ['', 'low', 'xhigh'] }] }];
     state.engineAccounts = { workbuddy: { active: 'zyd', items: [{ id: 'zyd', name: 'ZYD' }] } };
-    state.exits = [{ id: 'direct', name: '甲骨文新加坡直出' }];
+    state.exits = [{ id: 'oracle_sg', name: '甲骨文新加坡直出' }];
 
     sandbox.connectEventsWs();
     assert.equal(sockets.length, 1);
@@ -528,11 +528,11 @@ async function testInflightProtection() {
   const state = sandbox.state;
   state.permissionMode = 'delegate';
   state.engines = [
-    { id: 'codex', name: 'Codex', default_model: 'gpt-6.2-astra', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'gpt-6.2-astra', label: '6.2 Astra', efforts: ['', 'high', 'xhigh'] }] },
-    { id: 'droid', name: 'Droid', default_model: 'droid-model', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'droid-model', label: 'Droid' }] },
+    { id: 'codex', name: 'Codex', default_model: 'gpt-6.2-astra', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'gpt-6.2-astra', label: '6.2 Astra', efforts: ['', 'high', 'xhigh'] }] },
+    { id: 'droid', name: 'Droid', default_model: 'droid-model', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'droid-model', label: 'Droid' }] },
   ];
   state.engineAccounts = { codex: { active: 'default', items: [{ id: 'default', name: '默认账号' }] }, droid: { active: 'default', items: [{ id: 'default', name: '默认账号' }] } };
-  state.exits = [{ id: 'direct', name: '甲骨文新加坡直出' }];
+  state.exits = [{ id: 'oracle_sg', name: '甲骨文新加坡直出' }];
 
   sandbox.commitSubagent('codex', 'gpt-6.2-astra', 'high', 'default');
   await timers.flush();
@@ -622,9 +622,9 @@ async function testReconnectWithinThrottle() {
   `, sandbox);
   const state = sandbox.state;
   state.permissionMode = 'delegate';
-  state.engines = [{ id: 'workbuddy', name: 'WorkBuddy', default_model: 'deepseek-v4.1-flash', default_exit: 'direct', installed: true, logged_in: true, preset_models: [{ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', efforts: ['', 'low', 'xhigh'] }] }];
+  state.engines = [{ id: 'workbuddy', name: 'WorkBuddy', default_model: 'deepseek-v4.1-flash', default_exit: 'oracle_sg', installed: true, logged_in: true, preset_models: [{ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', efforts: ['', 'low', 'xhigh'] }] }];
   state.engineAccounts = { workbuddy: { active: 'zyd', items: [{ id: 'zyd', name: 'ZYD' }] } };
-  state.exits = [{ id: 'direct', name: '甲骨文新加坡直出' }];
+  state.exits = [{ id: 'oracle_sg', name: '甲骨文新加坡直出' }];
 
   await sandbox.loadBootstrap();
   await tick();
@@ -692,6 +692,65 @@ async function testBootstrapNormalization() {
   console.log('(6) loadBootstrap 越界/非法值归一化兼容通过');
 }
 
+// ---------------------------------------------------------------------------
+// (9) 单账号并发保底：默认 4 路、范围归一化与跨端实时同步
+// ---------------------------------------------------------------------------
+async function testAccountConcurrencyFloorSync() {
+  const calls = [];
+  const timers = makeTimers();
+  const chip = makeEl();
+  const label = makeEl();
+  const { document } = makeDom({ modeChipBtn: chip, modeChipText: label });
+  const sandbox = {
+    window: { innerWidth: 390, innerHeight: 800 }, navigator: {}, innerWidth: 390, innerHeight: 800,
+    localStorage: makeStorage(), document,
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    __apiFetch: async (url, opts = {}) => {
+      calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+      return { ok: true };
+    },
+  };
+  boot(`
+    closeModelMenu = () => {};
+    syncControlsUI = () => {};
+    apiFetch = __apiFetch;
+    Object.assign(globalThis, {state, applyThreadEvent, saveUiPrefs, subagentAccountConcurrencyFloor});
+  `, sandbox);
+  const state = sandbox.state;
+  // 缺省与非法值归一化：默认 4 路，合法整数夹取到 1~8 路。
+  assert.equal(state.uiPrefs.subagent_account_concurrency_floor, 4, '单账号并发保底默认应为 4 路');
+  assert.equal(sandbox.subagentAccountConcurrencyFloor(undefined), 4);
+  assert.equal(sandbox.subagentAccountConcurrencyFloor('bad'), 4);
+  assert.equal(sandbox.subagentAccountConcurrencyFloor(1.5), 4);
+  assert.equal(sandbox.subagentAccountConcurrencyFloor(0), 1);
+  assert.equal(sandbox.subagentAccountConcurrencyFloor(99), 8);
+
+  // 另一端修改后经 WS 推送同步：本地状态与缓存立即更新且零反向 POST。
+  sandbox.applyThreadEvent({ type: 'ui_prefs_updated', ui_prefs: { subagent_account_concurrency_floor: 6 } });
+  await tick();
+  assert.equal(state.uiPrefs.subagent_account_concurrency_floor, 6);
+  assert.equal(JSON.parse(sandbox.localStorage.getItem(PREFS_KEY)).subagent_account_concurrency_floor, 6);
+  assert.equal(calls.filter(call => call.url === '/api/ui-prefs').length, 0, '实时同步不得产生 ui-prefs 请求');
+
+  // 越界与非法远端值同样按 1~8 归一化。
+  sandbox.applyThreadEvent({ type: 'ui_prefs_updated', ui_prefs: { subagent_account_concurrency_floor: 99 } });
+  await tick();
+  assert.equal(state.uiPrefs.subagent_account_concurrency_floor, 8);
+  sandbox.applyThreadEvent({ type: 'ui_prefs_updated', ui_prefs: { subagent_account_concurrency_floor: 'bad' } });
+  await tick();
+  assert.equal(state.uiPrefs.subagent_account_concurrency_floor, 4);
+
+  // 本端设置变更只提交单键增量。
+  sandbox.saveUiPrefs({ subagent_account_concurrency_floor: 2 });
+  await timers.flush();
+  const post = calls.find(call => call.url === '/api/ui-prefs' && call.method === 'POST');
+  assert.ok(post, '应已发出 ui-prefs POST');
+  sameJson(post.body, { subagent_account_concurrency_floor: 2 });
+  assert.equal(state.uiPrefs.subagent_account_concurrency_floor, 2);
+
+  console.log('(9) 单账号并发保底默认 4 路与跨端同步通过');
+}
+
 (async () => {
   await testIncrementalPayload();
   await testColdStartNoWriteBack();
@@ -701,6 +760,7 @@ async function testBootstrapNormalization() {
   await testInflightProtection();
   await testReconnectWithinThrottle();
   await testBootstrapNormalization();
+  await testAccountConcurrencyFloorSync();
   console.log('多手机子代理偏好同步专项测试全部通过');
 })().catch(error => {
   console.error(error);

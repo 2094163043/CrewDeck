@@ -115,15 +115,25 @@ def _legacy_daily_by_account(db: HubDatabase, days: int) -> list[list[dict]]:
     }
     state = db._account_usage_state
     for record_kind in ('msg_records', 'run_records'):
-        for row_id, rec in state[record_kind].items():
-            try:
-                date_key = datetime.datetime.fromtimestamp(
-                    float(rec['created_at']), tz).strftime('%Y-%m-%d')
-            except (TypeError, ValueError, OSError, OverflowError):
-                continue
-            records = records_by_date.get(date_key)
-            if records is not None:
-                records[record_kind][row_id] = rec
+        for row_id, rec_or_list in state[record_kind].items():
+            rec_items = rec_or_list if isinstance(rec_or_list, list) else (rec_or_list,)
+            for rec in rec_items:
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    date_key = datetime.datetime.fromtimestamp(
+                        float(rec['created_at']), tz).strftime('%Y-%m-%d')
+                except (TypeError, ValueError, OSError, OverflowError):
+                    continue
+                records = records_by_date.get(date_key)
+                if records is not None:
+                    bucket = records[record_kind].get(row_id)
+                    if bucket is None:
+                        records[record_kind][row_id] = rec
+                    elif isinstance(bucket, list):
+                        bucket.append(rec)
+                    else:
+                        records[record_kind][row_id] = [bucket, rec]
     return [
         db._aggregate_account_usage(records_by_date[key], cutoff=None)
         for key in date_keys
@@ -271,14 +281,18 @@ def test_out_of_window_history_skips_date_conversion_and_speeds_up_7d(tmp_path, 
         for i in range(7):
             date_keys.add((start_dt + datetime.timedelta(days=i)).strftime('%Y-%m-%d'))
         for record_kind in ('msg_records', 'run_records'):
-            for rec in state[record_kind].values():
-                try:
-                    date_key = datetime.datetime.fromtimestamp(
-                        float(rec['created_at']), tz).strftime('%Y-%m-%d')
-                except (TypeError, ValueError, OSError, OverflowError):
-                    continue
-                if date_key in date_keys:
-                    pass
+            for rec_or_list in state[record_kind].values():
+                rec_items = rec_or_list if isinstance(rec_or_list, list) else (rec_or_list,)
+                for rec in rec_items:
+                    if not isinstance(rec, dict):
+                        continue
+                    try:
+                        date_key = datetime.datetime.fromtimestamp(
+                            float(rec['created_at']), tz).strftime('%Y-%m-%d')
+                    except (TypeError, ValueError, OSError, OverflowError):
+                        continue
+                    if date_key in date_keys:
+                        pass
         legacy_elapsed = time.perf_counter() - legacy_started
         assert elapsed < legacy_elapsed * 0.5, (
             f'剪枝后 7 天查询 {elapsed:.4f}s 未显著低于全量日期转换基准 {legacy_elapsed:.4f}s'
@@ -434,3 +448,93 @@ def test_account_usage_filters_and_natural_day_window_match_main_stats(tmp_path)
         assert sum(row['total_tokens'] for row in daily_accounts) == analytics['totals']['total_tokens']
     finally:
         db.close()
+
+
+def test_cross_process_incremental_refresh_matches_full_and_falls_back_on_delete(tmp_path, monkeypatch):
+    """双实例跨进程写入走水位增量刷新且与冷启动全量一致，物理删除时自动回退全量。"""
+    db_a = HubDatabase(tmp_path / 'cross-process.db')
+    db_b = None
+    try:
+        now = time.time()
+        tid = db_a.create_thread('跨进程增量')['id']
+        _insert_message(db_a, tid, created_at=now - 3600, input_tokens=100, output_tokens=20,
+                        account_id='acct-cross')
+        _insert_run(db_a, 'run-cross-base', tid, created_at=now - 3500,
+                    input_tokens=200, output_tokens=40, account_id='acct-cross')
+        with sqlite3.connect(str(db_a.db_path), timeout=10) as conn:
+            base_msg_id = int(conn.execute(
+                'SELECT id FROM messages ORDER BY id LIMIT 1').fetchone()[0])
+
+        # 实例 A 先预热 7 天与 30 天统计缓存。
+        db_a.query_usage_analytics(7)
+        db_a.query_usage_analytics(30)
+
+        # 实例 B 模拟另一蓝绿槽或独立子代理进程，写入同一 SQLite 文件。
+        db_b = HubDatabase(db_a.db_path, initialize=False)
+        stream_tid = db_b.create_thread('跨进程流式')['id']
+        streaming_msg = db_b.add_message(
+            stream_tid, 'assistant', '', engine='codex', model='gpt-5',
+            status='streaming')
+        db_b.update_message_progress(
+            streaming_msg['id'], thread_id=stream_tid,
+            input_tokens=321, output_tokens=45, cost_usd=0.03)
+        done_msg = db_b.add_message(
+            stream_tid, 'assistant', '跨进程新消息', engine='agy', model='gemini-2.5-pro',
+            status='done')
+        db_b.update_message(
+            done_msg['id'], input_tokens=150, output_tokens=30, cost_usd=0.02)
+        # 更新既有消息 Token，模拟流式终态落账。
+        db_b.update_message(
+            base_msg_id, input_tokens=180, output_tokens=36, cost_usd=0.015)
+        run = db_b.create_subagent_run(
+            'run-cross-new', thread_id=stream_tid, message_id=streaming_msg['id'],
+            harness='codex', model='gpt-5', task='跨进程子代理')
+        db_b.update_subagent_run(
+            run['id'], status='done', input_tokens=400, output_tokens=80,
+            cost_usd=0.05, finished_at=time.time())
+
+        # 全新冷实例按全量口径计算结果，作为逐字段对照基准。
+        cold = HubDatabase(db_a.db_path, read_only=True, initialize=False)
+        try:
+            expected7 = cold.query_usage_analytics(7)
+            expected30 = cold.query_usage_analytics(30)
+        finally:
+            cold.close()
+
+        original_scan = db_module._usage_rows_all
+        scans = []
+
+        def counted_scan(conn):
+            scans.append(1)
+            return original_scan(conn)
+
+        monkeypatch.setattr(db_module, '_usage_rows_all', counted_scan)
+        scans.clear()
+        warm7 = db_a.query_usage_analytics(7)
+        warm30 = db_a.query_usage_analytics(30)
+        assert scans == [], '跨进程增量刷新不应触发 _usage_rows_all 全表重扫'
+        for warm, expected in ((warm7, expected7), (warm30, expected30)):
+            for field in ('totals', 'daily', 'by_model', 'by_engine', 'by_account'):
+                assert warm[field] == expected[field], f'跨进程增量字段 {field} 与全量不一致'
+
+        # 物理删除消息导致表行数下降，必须自动回退全量重扫并保持口径一致。
+        with sqlite3.connect(str(db_a.db_path), timeout=10) as conn:
+            conn.execute('DELETE FROM messages WHERE id = ?', (streaming_msg['id'],))
+            conn.commit()
+        cold_deleted = HubDatabase(db_a.db_path, read_only=True, initialize=False)
+        try:
+            expected_deleted7 = cold_deleted.query_usage_analytics(7)
+            expected_deleted30 = cold_deleted.query_usage_analytics(30)
+        finally:
+            cold_deleted.close()
+        scans.clear()
+        fallback7 = db_a.query_usage_analytics(7)
+        fallback30 = db_a.query_usage_analytics(30)
+        assert scans, '删除消息后应自动回退 _usage_rows_all 全量重扫'
+        for warm, expected in ((fallback7, expected_deleted7), (fallback30, expected_deleted30)):
+            for field in ('totals', 'daily', 'by_model', 'by_engine', 'by_account'):
+                assert warm[field] == expected[field], f'删除回退字段 {field} 与全量不一致'
+    finally:
+        if db_b is not None:
+            db_b.close()
+        db_a.close()

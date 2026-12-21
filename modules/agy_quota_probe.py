@@ -1443,7 +1443,7 @@ async def _probe_in_directory(exit_router, home, model, probe_cwd, exit_id: str 
     try:
         if pwd is None:
             raise KeyError
-        pw = pwd.getpwnam("crewdeck")
+        pw = pwd.getpwnam("tailai")
         env["USER"] = pw.pw_name
         env["LOGNAME"] = pw.pw_name
         if hasattr(os, 'geteuid') and os.geteuid() == 0:
@@ -1538,7 +1538,7 @@ async def _probe_in_directory(exit_router, home, model, probe_cwd, exit_id: str 
 
     os.close(slave_fd)
     fl = fcntl.fcntl(master_fd, fcntl.F_GETFL)
-    fcntl.fcntl(master_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+    fcntl.fcntl(master_fd, fcntl.F_SETFL, fl | getattr(os, 'O_NONBLOCK', 0))
 
     chunks: list[str] = []
 
