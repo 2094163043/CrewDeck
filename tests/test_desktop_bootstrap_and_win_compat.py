@@ -26,9 +26,6 @@ def desktop_client(tmp_path, monkeypatch):
     router = LocalExitProxyRouter(port=0)
     runner = ThreadRunManager(db=db, exit_router=router)
     app = build_api_app(db, router, runner)
-    # 桌面免密令牌入口是生产版新增能力；开源版尚未提供时保留用例并明确跳过。
-    if not any(getattr(route, 'path', None) == '/api/auth/desktop-bootstrap' for route in app.routes):
-        pytest.skip('开源版尚未提供 /api/auth/desktop-bootstrap，保留生产版契约用例')
     client = TestClient(app, client=('127.0.0.1', 50000))
     try:
         yield client, db
@@ -111,11 +108,6 @@ def test_desktop_bootstrap_without_password_does_not_set_cookie(desktop_client):
 
 
 def test_windows_imports_without_pwd_and_fcntl(tmp_path):
-    # 生产版已把 pwd/fcntl 改为可选导入；开源版尚无该能力时保留完整场景并明确跳过。
-    import modules.workbuddy_checkin as checkin
-    import modules.subagent_snapshot as snapshot
-    if checkin.pwd is not None or snapshot.fcntl is not None:
-        pytest.skip('开源版 workbuddy_checkin/subagent_snapshot 尚未支持可选 Unix 模块导入')
     # 模拟 Windows 缺少 Unix 模块，同时执行主目录降级与工作区锁回退。
     env = os.environ.copy()
     env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), HUB_USER_DATA_DIR=str(tmp_path / 'user-data'))

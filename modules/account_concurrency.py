@@ -9,11 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import inspect
 import json
 import os
 import random
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -22,6 +30,21 @@ from pathlib import Path
 from typing import Any
 
 from .config import DATA_DIR
+
+# Windows 缺少 O_NOFOLLOW；同进程锁操作串行化，避免线程同时操作文件锁。
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_PROCESS_FILE_LOCK = threading.RLock()
+_PROCESS_HELD_LOCKS: set[tuple[int, int]] = set()
+
+
+def _file_identity(fd: int) -> tuple[int, int]:
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+def _release_process_lock(fd: int) -> None:
+    with _PROCESS_FILE_LOCK:
+        _PROCESS_HELD_LOCKS.discard(_file_identity(fd))
 
 DEFAULT_ACCOUNT_MAX_CONCURRENCY = 2
 MIN_ACCOUNT_MAX_CONCURRENCY = 0
@@ -69,12 +92,26 @@ def _engine_dir(engine: str, db=None, slot_root: str | Path | None = None) -> Pa
 
 def _try_lock(fd: int) -> bool:
     """尝试非阻塞独占加锁；已被其他打开实例持有时返回 False。"""
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        if exc.errno in (errno.EACCES, errno.EAGAIN):
+    with _PROCESS_FILE_LOCK:
+        identity = _file_identity(fd)
+        if fcntl is None and identity in _PROCESS_HELD_LOCKS:
             return False
-        raise
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                # 非 Windows 且没有 fcntl 的极端环境仅协调本进程线程。
+                _PROCESS_HELD_LOCKS.add(identity)
+                return True
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                return False
+            raise
+        if fcntl is None:
+            _PROCESS_HELD_LOCKS.add(identity)
     return True
 
 
@@ -87,16 +124,25 @@ def _coordinated(directory: Path, *, create: bool = True):
         yield False
         return
     try:
-        fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(directory / '.coord.lock', os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
     except FileNotFoundError:
         yield False
         return
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield True
+        with _PROCESS_FILE_LOCK:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            yield True
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         except OSError:
             pass
         try:
@@ -132,7 +178,7 @@ def _scan_active_leases(
         return active
     for path in paths:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
         except OSError:
             continue
         try:
@@ -145,6 +191,7 @@ def _scan_active_leases(
                 continue
             meta = _read_lease_meta(fd)
         finally:
+            _release_process_lock(fd)
             try:
                 os.close(fd)
             except OSError:
@@ -193,6 +240,7 @@ class AccountSlotLease:
             self.lease_path.unlink()
         except OSError:
             pass
+        _release_process_lock(self.fd)
         try:
             os.close(self.fd)
         except OSError:
@@ -220,7 +268,7 @@ def _create_lease(
 ) -> AccountSlotLease:
     """在已持有协调锁的前提下创建并锁定一个 lease 文件。"""
     lease_path = directory / f'{uuid.uuid4().hex}.lease'
-    fd = os.open(lease_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(lease_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
     try:
         if not _try_lock(fd):
             raise OSError('无法锁定新建 lease 文件')
@@ -236,6 +284,7 @@ def _create_lease(
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, data)
     except BaseException:
+        _release_process_lock(fd)
         try:
             os.close(fd)
         except OSError:

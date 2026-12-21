@@ -14,15 +14,72 @@ import inspect
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 from . import config
+
+# Windows 缺少 fcntl 时用进程内可重入锁串行化文件锁操作。
+_PROCESS_FILE_LOCK = threading.RLock()
+
+
+def _lock_file(handle, *, exclusive: bool = True, nonblocking: bool = False) -> bool:
+    """对文件句柄加锁；Windows 无 fcntl 时降级到 msvcrt 与进程内锁。"""
+    if fcntl is not None:
+        flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if nonblocking:
+            flags |= fcntl.LOCK_NB
+        try:
+            fcntl.flock(handle.fileno(), flags)
+        except BlockingIOError:
+            if nonblocking:
+                return False
+            raise
+        return True
+    _PROCESS_FILE_LOCK.acquire()
+    try:
+        if msvcrt is not None:
+            handle.seek(0)
+            mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+            try:
+                msvcrt.locking(handle.fileno(), mode, 1)
+            except OSError:
+                if nonblocking:
+                    _PROCESS_FILE_LOCK.release()
+                    return False
+                raise
+        return True
+    except BaseException:
+        _PROCESS_FILE_LOCK.release()
+        raise
+
+
+def _unlock_file(handle) -> None:
+    """释放与 _lock_file 对应的文件锁。"""
+    if fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return
+    try:
+        if msvcrt is not None:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    finally:
+        _PROCESS_FILE_LOCK.release()
 
 # 提问记录 ID 统一前缀与文件名安全校验（防止路径穿越）
 QID_PREFIX = "saq_"
@@ -90,11 +147,11 @@ def _storage_guard(root: Path, *, exclusive: bool = False):
     """
     root.mkdir(parents=True, exist_ok=True)
     with open(_storage_guard_path(root), "a+b") as guard_fh:
-        fcntl.flock(guard_fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        _lock_file(guard_fh, exclusive=exclusive)
         try:
             yield
         finally:
-            fcntl.flock(guard_fh.fileno(), fcntl.LOCK_UN)
+            _unlock_file(guard_fh)
 
 
 @contextmanager
@@ -108,11 +165,11 @@ def _question_lock(path: Path):
     lock_path = path.with_suffix(".lock")
     with _storage_guard(path.parent):
         with open(lock_path, "a+b") as lock_fh:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            _lock_file(lock_fh, exclusive=True)
             try:
                 yield
             finally:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                _unlock_file(lock_fh)
 
 
 def _read_record(path: Path) -> dict | None:
@@ -462,16 +519,14 @@ def _cleanup_orphan_locks(root: Path) -> None:
                 continue
             try:
                 with open(lock_path, "a+b") as lock_fh:
-                    try:
-                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
+                    if not _lock_file(lock_fh, exclusive=True, nonblocking=True):
                         continue
                     try:
                         lock_path.unlink()
                     except FileNotFoundError:
                         pass
                     finally:
-                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                        _unlock_file(lock_fh)
             except OSError:
                 continue
 

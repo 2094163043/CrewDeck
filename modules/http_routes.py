@@ -58,7 +58,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from .precompressed_static import PrecompressedStaticFiles
 
 from .cli_runners import CUSTOM_MAIN_ENGINE_ERROR, ThreadRunManager, strip_prepended_question_briefs
@@ -1914,6 +1914,7 @@ def build_api_app(
                 return ro_resp
             public_client_read = request.method in ("GET", "HEAD") and (
                 path == "/api/client/releases"
+                or path == "/api/auth/desktop-bootstrap"
                 or path.startswith("/api/client/tauri-updater/")
                 or path.startswith("/api/client/download/")
             )
@@ -1937,6 +1938,33 @@ def build_api_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         return response
+
+    def _desktop_bootstrap_allowed(request: Request) -> bool:
+        """仅允许持有共享令牌的真实回环客户端，拒绝代理转发头伪造来源。"""
+        expected = (os.environ.get('HUB_DESKTOP_BOOTSTRAP_TOKEN') or '').strip()
+        client_host = request.client.host if request.client else ''
+        if not expected or client_host not in ('127.0.0.1', '::1'):
+            return False
+        if any(name == 'forwarded' or name.startswith('x-forwarded-') or name == 'x-real-ip'
+               for name in request.headers):
+            return False
+        authorization = request.headers.get('authorization', '')
+        supplied = (authorization[7:].strip() if authorization.lower().startswith('bearer ') else
+                    request.headers.get('x-tailai-desktop-bootstrap-token', '').strip())
+        if not supplied:
+            # Tauri 顶层跳转通过查询参数传递一次性引导令牌。
+            supplied = (request.query_params.get('token') or '').strip()
+        return hmac.compare_digest(supplied.encode('utf-8'), expected.encode('utf-8'))
+
+    @app.get('/api/auth/desktop-bootstrap')
+    async def api_auth_desktop_bootstrap(request: Request) -> RedirectResponse:
+        if not _desktop_bootstrap_allowed(request):
+            raise HTTPException(status_code=403, detail='Invalid desktop bootstrap request')
+        redirect = RedirectResponse(url='/', status_code=302)
+        redirect.headers['Cache-Control'] = 'no-store'
+        if auth_mgr.is_password_required():
+            _set_auth_cookie(request, redirect, auth_mgr.create_session_token())
+        return redirect
 
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:

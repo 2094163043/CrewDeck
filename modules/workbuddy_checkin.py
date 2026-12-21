@@ -4,7 +4,10 @@ import asyncio
 import datetime
 import inspect
 import os
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None
 import random
 import threading
 import time
@@ -192,12 +195,15 @@ def _get_tailai_home() -> Path:
         cached = _TAILAI_HOME_CACHE.get(key)
         if cached is not None:
             return cached
-        if hub_config.is_desktop_local_mode() or pwd is None:
+        if pwd is None:
+            # Windows 没有 pwd 模块，按桌面端环境变量与系统主目录降级。
+            resolved = Path(os.environ.get('USERPROFILE') or Path.home()).expanduser()
+        elif hub_config.is_desktop_local_mode():
             resolved = hub_config.get_default_cli_home()
         else:
             try:
                 resolved = Path(pwd.getpwnam("crewdeck").pw_dir)
-            except KeyError:
+            except (KeyError, OSError):
                 resolved = HOME_DIR
         _TAILAI_HOME_CACHE[key] = resolved
         return resolved
